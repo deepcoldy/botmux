@@ -489,6 +489,7 @@ describe('dashboard scoped API tokens', () => {
 
   it('serves legacy-owner-only HTTP management API and fires onRevoked callback', async () => {
     const revokedIds: string[] = [];
+    let failRevocationPublication = false;
     let legacyOwner = true;
     let csrfOk = true;
 
@@ -505,7 +506,10 @@ describe('dashboard scoped API tokens', () => {
           return true;
         },
         tokensPath,
-        onRevoked: (id) => revokedIds.push(id),
+        onRevoked: async (id) => {
+          if (failRevocationPublication) throw new Error('injected revocation publication failure');
+          revokedIds.push(id);
+        },
         now: () => nowMs,
       });
       if (!handled) {
@@ -558,6 +562,19 @@ describe('dashboard scoped API tokens', () => {
       expect(delRes.status).toBe(200);
       expect(revokedIds).toEqual([created.record.id]);
       expect(apiTokenAuthSessionId(created.record.id)).toBe(`api-token:${created.record.id}`);
+
+      // A failed durable publication is retryable even though the token file
+      // already says alreadyRevoked. The callback runs again before a 200.
+      failRevocationPublication = true;
+      const failedRetry = await fetch(`${srv.baseUrl}/api/tokens/${created.record.id}`, { method: 'DELETE' });
+      expect(failedRetry.status).toBe(503);
+      expect(await failedRetry.json()).toMatchObject({ ok: false, error: 'revocation_sync_unavailable' });
+      expect(revokedIds).toEqual([created.record.id]);
+      failRevocationPublication = false;
+      const retried = await fetch(`${srv.baseUrl}/api/tokens/${created.record.id}`, { method: 'DELETE' });
+      expect(retried.status).toBe(200);
+      expect(await retried.json()).toMatchObject({ ok: true, alreadyRevoked: true });
+      expect(revokedIds).toEqual([created.record.id, created.record.id]);
 
       // Revoking unknown valid-format ID returns 404.
       const missingRes = await fetch(`${srv.baseUrl}/api/tokens/tok_0000000000000000`, { method: 'DELETE' });

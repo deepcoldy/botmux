@@ -183,6 +183,7 @@ import {
   DashboardSessionStore,
   resolveDashboardH5AuthConfig,
   dashboardH5LoginUsable,
+  dashboardH5SessionPolicyAllows,
 } from './dashboard/h5-auth.js';
 import { PluginResultArtifactStore } from './core/plugins/mcp/result-artifact-store.js';
 import { listLatestDiagnosticFiles } from './core/plugins/mcp/diagnostics-files.js';
@@ -208,7 +209,7 @@ import {
   workbenchTicketGeneration,
 } from './dashboard/workbench-ticket.js';
 import { handleWorkbenchStandingLink } from './dashboard/standing-link.js';
-import { createTerminalFrontProxy } from './dashboard/terminal-front-proxy.js';
+import { createTerminalFrontProxy, parseTerminalFrontPath } from './dashboard/terminal-front-proxy.js';
 import { signTerminalWakeProof } from './core/terminal-control-grant.js';
 import {
   centralViewLinkPath,
@@ -474,6 +475,10 @@ import {
   resolveReplicaIdFromEnv,
 } from './services/durable-replica-pool.js';
 import { startDurableHostReplicaHeartbeat } from './services/durable-replica-pool-runtime.js';
+import {
+  createDurableDashboardSessionSync,
+  type DurableDashboardSessionSync,
+} from './services/durable-dashboard-session.js';
 import { startDurableAuxiliaryGcRuntime } from './services/durable-auxiliary-gc.js';
 import { createDurableWebhookIdempotency } from './services/durable-webhook-idempotency.js';
 import { readPluginRegistry } from './services/plugin-registry-store.js';
@@ -577,11 +582,16 @@ const SECRET = loadOrCreateSecret();
 
 const dashboardControlAudit = new FileControlAuditSink();
 const dashboardH5AuthConfig = resolveDashboardH5AuthConfig();
-const dashboardSessions = new DashboardSessionStore({ ttlMs: dashboardH5AuthConfig.sessionTtlMs });
+const dashboardSessions = new DashboardSessionStore({
+  ttlMs: dashboardH5AuthConfig.sessionTtlMs,
+  acceptIdentity: identity => dashboardH5SessionPolicyAllows(dashboardH5AuthConfig, identity),
+});
+let durableDashboardSessionSync: DurableDashboardSessionSync | undefined;
 const dashboardH5Auth = createDashboardH5AuthController({
   config: dashboardH5AuthConfig,
   sessions: dashboardSessions,
   audit: dashboardControlAudit,
+  sessionSync: () => durableDashboardSessionSync,
 });
 const pluginResultArtifacts = new PluginResultArtifactStore({ dataDir: resolveBotmuxDataDir() });
 const workflowSidebarMembership = new WorkflowSidebarMembershipCache();
@@ -653,6 +663,7 @@ function platformDashboardActorScope(machineId: string): string {
  * though its signature/expiry would still verify at the worker.
  */
 function terminalAuthSessionLive(authSessionId: string): boolean {
+  if (dashboardSessions.isRevoked(authSessionId)) return false;
   const apiTokenId = parseApiTokenAuthSessionId(authSessionId);
   if (apiTokenId) return isApiTokenLive(apiTokenId, { tokensPath: API_TOKENS_PATH });
   if (dashboardSessions.liveAuthSession(authSessionId)) return true;
@@ -1104,6 +1115,24 @@ const durableWebhookIdempotency = dashboardCoordinationRuntime?.mode === 'primar
       onWarn: message => logger.warn(`[webhook-idempotency] ${message}`),
     })
   : undefined;
+durableDashboardSessionSync = dashboardCoordinationRuntime?.mode === 'primary'
+  ? createDurableDashboardSessionSync({
+      store: dashboardCoordinationRuntime.store,
+      sessions: dashboardSessions,
+      ownerId: `dashboard-session:${replicaPoolConfig.replicaId}:${process.pid}`,
+      localReplicaId: replicaPoolConfig.replicaId,
+      listActiveAuthSessionIds: () => [
+        ...dashboardSessions.authSessionIds(),
+        ...terminalControl.authSessionIds(),
+        ...previewInteraction.authSessionIds(),
+        ...authSessionConnections.authSessionIds(),
+        ...controlCsrfTokens.authSessionIds(),
+      ],
+      onSessionRevoked: authSessionId => endDashboardAuthSession(authSessionId),
+      onWarn: message => logger.warn(`[dashboard-session-sync] ${message}`),
+    })
+  : undefined;
+durableDashboardSessionSync?.startPolling();
 const terminalFrontProxy = createTerminalFrontProxy({
   resolvePort: sessionId => (
     aggregator.terminalProxyPortOf(sessionId) ?? liveV3TerminalPortForSession(v3RunsDir(), sessionId)
@@ -1127,6 +1156,15 @@ const terminalFrontProxy = createTerminalFrontProxy({
   viewCapabilityAuthSession: (sessionId, viewToken) =>
     terminalViewCapabilityAuthSession(SECRET, sessionId, viewToken),
   isAuthSessionLive: terminalAuthSessionLive,
+  ...(durableDashboardSessionSync
+    ? {
+        revalidateAuthSession: async (authSessionId: string) => {
+          const status = await durableDashboardSessionSync!.syncAuthSession(authSessionId);
+          if (status === 'revoked') return false;
+          return terminalAuthSessionLive(authSessionId);
+        },
+      }
+    : {}),
   // P1-5: this proxy is the ONLY consumer allowed to spend a view capability.
   // The countersignature proves the loopback hop passed through here — and
   // therefore through the liveness check above — so a raw view URL aimed at the
@@ -4633,6 +4671,12 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    // In primary multi-replica mode, lazily hydrate / revalidate an inbound H5
+    // session cookie from the shared coordination store before identity checks.
+    if (durableDashboardSessionSync) {
+      await durableDashboardSessionSync.hydrateRequest(req);
+    }
+
     // Configurable Feishu/Lark H5 passwordless entry and code exchange. It is
     // self-authenticating and must run before the ordinary Dashboard cookie
     // gate; no authorization code or session capability is ever put in a URL.
@@ -4699,6 +4743,16 @@ const server = createServer(async (req, res) => {
     // any other way. That is why the view-link API hands out a same-origin path
     // instead of the daemon/worker origin — this is the only door.
     if (await wecom.terminalHttp(req, res, url)) return;
+    if (durableDashboardSessionSync) {
+      const parsedTerm = parseTerminalFrontPath(url.pathname);
+      const viewToken = parsedTerm ? url.searchParams.get('viewToken') : null;
+      if (parsedTerm && viewToken) {
+        const boundAuthSession = terminalViewCapabilityAuthSession(SECRET, parsedTerm.sessionId, viewToken);
+        if (boundAuthSession) {
+          await durableDashboardSessionSync.syncAuthSession(boundAuthSession);
+        }
+      }
+    }
     if (terminalFrontProxy.handleHttp(req, res, url)) return;
 
     if (await pluginWebhookRoutes.handle(req, res, url)) {
@@ -4794,7 +4848,18 @@ const server = createServer(async (req, res) => {
         // Ordered after the durable write so a failed rotation keeps both the
         // old token and its live grants intact.
         if (previousToken && previousToken !== token) {
-          endDashboardAuthSession(legacyDashboardAuthSessionId(previousToken));
+          const prevAuthSessionId = legacyDashboardAuthSessionId(previousToken);
+          let publishFailure: unknown;
+          try {
+            await durableDashboardSessionSync?.publishAuthSessionRevocation(prevAuthSessionId, 'logout');
+          } catch (error) {
+            publishFailure = error;
+          }
+          endDashboardAuthSession(prevAuthSessionId);
+          if (publishFailure) {
+            logger.warn(`[dashboard-session-sync] failed to persist token rotation revocation intent: ${publishFailure instanceof Error ? publishFailure.message : String(publishFailure)}`);
+            return jsonRes(res, 503, { ok: false, error: 'revocation_sync_unavailable' });
+          }
         }
         // P1-6: the same reasoning covers the workbench entry tickets sitting in
         // Feishu card history. They redeem into "whatever token is active now",
@@ -5022,7 +5087,17 @@ const server = createServer(async (req, res) => {
       legacyOwner: legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
       csrfValid: () => Boolean(requestIdentity && enforceControlCsrf(req, res, requestIdentity)),
       tokensPath: API_TOKENS_PATH,
-      onRevoked: (tokenId) => endDashboardAuthSession(apiTokenAuthSessionId(tokenId)),
+      onRevoked: async (tokenId) => {
+        const authSessionId = apiTokenAuthSessionId(tokenId);
+        try {
+          await durableDashboardSessionSync?.publishAuthSessionRevocation(authSessionId, 'logout');
+        } catch (error) {
+          logger.warn(`[dashboard-session-sync] failed to persist api-token revocation intent: ${error instanceof Error ? error.message : String(error)}`);
+          throw error;
+        } finally {
+          endDashboardAuthSession(authSessionId);
+        }
+      },
     })) {
       return;
     }
@@ -9450,6 +9525,18 @@ oauthCallbackServer.listen(9768, '127.0.0.1', () => {
 server.on('upgrade', async (req: IncomingMessage, clientSocket: Duplex, head: Buffer) => {
   try {
     const rawUrl = req.url ?? '/';
+    if (durableDashboardSessionSync) {
+      await durableDashboardSessionSync.hydrateRequest(req);
+      const parsedUpgradeUrl = new URL(rawUrl, `http://${req.headers.host ?? 'localhost'}`);
+      const parsedTerm = parseTerminalFrontPath(parsedUpgradeUrl.pathname);
+      const viewToken = parsedTerm ? parsedUpgradeUrl.searchParams.get('viewToken') : null;
+      if (parsedTerm && viewToken) {
+        const boundAuthSession = terminalViewCapabilityAuthSession(SECRET, parsedTerm.sessionId, viewToken);
+        if (boundAuthSession) {
+          await durableDashboardSessionSync.syncAuthSession(boundAuthSession);
+        }
+      }
+    }
     // Preview 的 WS 必须第一个判：沙箱化之后它来自不透明来源（`Origin: null`），
     // 凭据是路径里的 content capability，绝不能被下面的管理类 Origin 校验误杀。
     if (sessionPreviewProxy.handleUpgrade(req, clientSocket, head)) return;
@@ -9748,6 +9835,7 @@ function handlePlatformTeamSync(payload: PlatformTeamSyncMessage): void {
 async function shutdown(): Promise<void> {
   dashboardShuttingDown = true;
   replicaReadinessProbe.invalidate();
+  durableDashboardSessionSync?.stop();
   await auxiliaryGcRuntime?.stop();
   codexNotifierAbort.abort();
   stopAutoCleanup();

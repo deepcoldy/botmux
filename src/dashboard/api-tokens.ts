@@ -574,7 +574,7 @@ export async function handleDashboardApiTokensRoute(
     legacyOwner: boolean;
     csrfValid: () => boolean;
     tokensPath?: string;
-    onRevoked?: (tokenId: string) => void;
+    onRevoked?: (tokenId: string) => void | Promise<void>;
     now?: () => number;
   },
 ): Promise<boolean> {
@@ -633,7 +633,14 @@ export async function handleDashboardApiTokensRoute(
         jsonRes(res, 404, { ok: false, error: 'token_not_found', id: tokenId });
         return true;
       }
-      deps.onRevoked?.(tokenId);
+      // alreadyRevoked must publish too: an earlier attempt may have changed the
+      // token file but failed before its durable cluster-revocation intent.
+      try {
+        await deps.onRevoked?.(tokenId);
+      } catch {
+        jsonRes(res, 503, { ok: false, error: 'revocation_sync_unavailable', id: tokenId });
+        return true;
+      }
       jsonRes(res, 200, { ok: true, ...result });
     } catch (err: any) {
       jsonRes(res, 400, { ok: false, error: 'invalid_token_id', message: err?.message ?? 'invalid token id' });
