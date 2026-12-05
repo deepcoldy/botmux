@@ -527,6 +527,17 @@ describe('two-phase turn reactions', () => {
     expect(mocks.addReaction).toHaveBeenCalledWith(APP, 'om_a', 'GoGoGo');
     expect(mocks.addReaction).not.toHaveBeenCalledWith(APP, 'om_a', 'DONE');
   });
+
+  it('uses a changed completion emoji for an in-flight turn without revisiting its received marker', async () => {
+    registerWith(true, { receivedReactionEmoji: 'Get', doneReactionEmoji: 'DONE' });
+    const ds = makeDs();
+    await noteTurnReceived(ds, 'om_settings_change');
+    expect(mocks.addReaction).toHaveBeenLastCalledWith(APP, 'om_settings_change', 'Get');
+    getBot(APP).config.doneReactionEmoji = 'THUMBSUP';
+    expect(mocks.removeReaction).not.toHaveBeenCalled();
+    await finishTurnReactions(ds);
+    expect(mocks.addReaction).toHaveBeenLastCalledWith(APP, 'om_settings_change', 'THUMBSUP');
+  });
 });
 
 /**
