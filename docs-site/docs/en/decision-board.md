@@ -149,7 +149,7 @@ Every item links the Feishu chat where the work happens, so the board can take y
 
 ## Private-chat task board card
 
-A steward can use the owner's private chat as its steward conversation. Set `enabled: true`, that private chat's `chatId`, and `taskBoardCard: true` with `/botconfig set steward` to enable the card. The field defaults to off and has no Dashboard switch. Turning it or the steward off changes an existing card to the disabled form at the next sync.
+A steward can use the owner's private chat as its steward conversation. Enable the card with the "Unfinished task board card" toggle in the Dashboard Bot defaults → Steward section (or set `enabled: true`, that private chat's `chatId`, and `taskBoardCard: true` via `/botconfig set steward`). The field defaults to off. Turning it or the steward off changes an existing card to the disabled form at the next sync.
 
 The card lists up to eight unfinished items, oldest first, with their number, title, and elapsed time. A title linked to a topic opens that topic. The card shows how many more items remain and provides an All link to the board. Only the owner can mark an item done; the action records the change in history without creating a batch.
 

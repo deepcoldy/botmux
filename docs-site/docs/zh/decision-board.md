@@ -149,7 +149,7 @@ PR 早就合了、依赖的事早就办完了，看板上却还挂着「进行�
 
 ## 私聊任务看板卡片
 
-管家也可以把 owner 的私聊作为管家会话。通过 `/botconfig set steward` 配置 `enabled: true`、该私聊的 `chatId` 和 `taskBoardCard: true`，即可开启任务看板卡片；`taskBoardCard` 默认关闭，不在 Dashboard 显示开关。关闭此字段或管家后，已有卡片在下次同步时显示停用状态。
+管家也可以把 owner 的私聊作为管家会话。在 Dashboard「Bot 配置 → 管家」分组打开「未完成任务看板卡片」开关即可（也可通过 `/botconfig set steward` 配置 `enabled: true`、该私聊的 `chatId` 和 `taskBoardCard: true`）；`taskBoardCard` 默认关闭。关闭此字段或管家后，已有卡片在下次同步时显示停用状态。
 
 卡片列出最多 8 条未完成事项，按创建时间从早到晚排序，并显示编号、标题和已进行时长；关联了话题的标题可直接打开话题。还有更多事项时会显示数量，「全部」链接可打开看板。owner 点击「完成」会把事项标为完成并记入历史，不创建批次；其他人不能操作。
 
