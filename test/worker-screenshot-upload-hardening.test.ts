@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { isCodexAppCliId } from '../src/adapters/cli/types.js';
@@ -63,6 +64,11 @@ function executeProductionCapture(deps: Record<string, unknown>): CaptureHarness
     let larkAppIdForUpload = 'app';
     let larkAppSecretForUpload = 'secret';
     let larkBrandForUpload = 'feishu';
+    // 与 src/worker.ts 的模块级上传身份变量保持一致：captureAndUpload 的上传
+    // 调用会把它作为第 5 参传给 uploadImageBuffer；源码切片求值时该自由变量
+    // 必须在 harness 作用域内声明（测试默认 undefined，等价于未配置自定义基址）。
+    // 注意：这里是 new Function 的原始 JS 函数字符串，不能写 TS 类型标注。
+    let larkOpenApiBaseUrlForUpload;
     let screenshotCaptureInFlight = false;
     let lastShotHash = '';
     let lastUploadLogAtMs = 0;
@@ -546,7 +552,7 @@ describe('V3 setCaptureIdentity (single identity writer)', () => {
       { compilerOptions: { module: ts.ModuleKind.None, target: ts.ScriptTarget.ES2022 } },
     ).outputText;
     const send = vi.fn();
-    const harness = new Function('send', 'isCodexAppCliId', `
+    const harness = new Function('send', 'isCodexAppCliId', 'randomBytes', `
       const workerSessionEventScope = undefined;
       let currentBotmuxTurnId, currentBotmuxDispatchAttempt, currentVcMeetingImTurnOrigin;
       let captureRevision = 0, captureIdentityAnnounced = false, currentTurnSteerPromoted = false;
@@ -579,6 +585,7 @@ describe('V3 setCaptureIdentity (single identity writer)', () => {
       const noteCliInputWritten = () => {};
       const ordinaryImTurnDedupe = { commit: () => {} };
       let normalWritePrepared = false, item, durableWrite = false, durableTurnInFlight = false;
+      let typeAheadWriteId;
       let promptReadyAtFlushStart = false, itemsWrittenInThisFlush = 0, turnSeq = 0, bridgeTurnId;
       let cliGenerationTurnWrites = 0;
       let webTerminalInputGeneration = 0, cliInterruptGeneration = 0;
@@ -605,7 +612,7 @@ describe('V3 setCaptureIdentity (single identity writer)', () => {
         state: () => ({ turnId: currentBotmuxTurnId, attempt: currentBotmuxDispatchAttempt,
           revision: captureRevision, queued: queuedTypeAheadTurns, retired: [...retiredTurnIds], started }),
       };
-    `)(send, isCodexAppCliId) as {
+    `)(send, isCodexAppCliId, randomBytes) as {
       enqueue(record: { turnId: string; dispatchAttempt: number }): void;
       acknowledge(turnId: string): void;
       advance(): boolean;
@@ -620,7 +627,7 @@ describe('V3 setCaptureIdentity (single identity writer)', () => {
       retired: [], started: [],
     });
     expect(send.mock.calls.map(call => call[0])).toEqual([
-      { type: 'type_ahead_queued', turnId: 'om_queued' },
+      { type: 'type_ahead_queued', turnId: 'om_queued', writeId: expect.any(String) },
       { type: 'turn_input_committed', turnId: 'om_queued' },
     ]);
 

@@ -1,4 +1,4 @@
-import { mkdirSync, existsSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, existsSync, readFileSync, readdirSync, rmSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { config } from '../config.js';
@@ -155,25 +155,63 @@ export function readHeadlessSession(idOrSessionId: string): HeadlessSessionRecor
 }
 
 export function listHeadlessSessions(): HeadlessSessionRecord[] {
+  return readHeadlessInventory().sessions;
+}
+
+export function readHeadlessInventory(bot?: string): {
+  sessions: HeadlessSessionRecord[];
+  error?: 'headless_inventory_unavailable' | 'headless_inventory_partial';
+} {
   const d = dir();
-  if (!existsSync(d)) return [];
-  let names: string[] = [];
+  let names: string[];
   try {
     names = readdirSync(d);
-  } catch {
-    return [];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      return { sessions: [], error: 'headless_inventory_unavailable' };
+    }
+    // readdir ENOENT means the path cannot be traversed. The path may be truly
+    // absent (first install → empty success) or a dangling symlink whose target
+    // is missing: lstat does not follow symlinks, so it succeeds for the link
+    // itself and fails ENOENT only when the path is really gone.
+    try {
+      lstatSync(d);
+    } catch (lstatError) {
+      if ((lstatError as NodeJS.ErrnoException).code === 'ENOENT') return { sessions: [] };
+    }
+    return { sessions: [], error: 'headless_inventory_unavailable' };
   }
-  const out: HeadlessSessionRecord[] = [];
+  const sessions: HeadlessSessionRecord[] = [];
+  let partial = false;
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
+    let raw: unknown;
     try {
-      const parsed = parseRecord(JSON.parse(readFileSync(join(d, name), 'utf-8')));
-      if (parsed) out.push(parsed);
-    } catch {
-      // Keep listing best-effort; a corrupt row should not hide healthy rows.
+      raw = JSON.parse(readFileSync(join(d, name), 'utf-8'));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        // readFile ENOENT has two causes: the entry was removed concurrently
+        // (lstat also fails ENOENT → skip it), or it is a dangling symlink
+        // (the directory entry itself still exists, so lstat succeeds). For a
+        // dangling entry, fall through with raw undefined and let the record
+        // name gate report it as an unreadable row (partial).
+        try {
+          lstatSync(join(d, name));
+        } catch (lstatError) {
+          if ((lstatError as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        }
+      }
+    }
+    const parsed = parseRecord(raw);
+    if (parsed) {
+      if (!bot || parsed.larkAppId === bot) sessions.push(parsed);
+    } else if (isHeadlessId(name.slice(0, -5)) && (!bot || (isRecord(raw) && raw.larkAppId === bot))) {
+      // A bot-filtered listing cannot attribute an unreadable row to its scope.
+      partial = true;
     }
   }
-  return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return partial ? { sessions, error: 'headless_inventory_partial' } : { sessions };
 }
 
 export function updateHeadlessSession(

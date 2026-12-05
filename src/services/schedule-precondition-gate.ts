@@ -4,7 +4,7 @@ import { expandHomePath } from '../utils/working-dir.js';
 import { logger } from '../utils/logger.js';
 import { readSchedulePreconditionFile } from './schedule-precondition-file.js';
 import { resolveSchedulePrecondition } from './schedule-precondition-store.js';
-import { scheduledWorkingDirSwapReason } from '../core/scheduler.js';
+import { recoverRuntimeTaskRootBinding, scheduledWorkingDirSwapReason } from '../core/scheduler.js';
 import {
   runSchedulePrecondition,
   SchedulePreconditionError,
@@ -40,6 +40,8 @@ interface SchedulePreconditionGateDependencies {
   /** Defaults to the real authority-backed check even when a caller injects
    *  only the precondition stand-ins. */
   workingDirSwapReason?: typeof scheduledWorkingDirSwapReason;
+  /** Replays an exact pending root transition before resolving its sidecar. */
+  recoverRootBinding?: typeof recoverRuntimeTaskRootBinding;
 }
 
 const defaultDependencies: SchedulePreconditionGateDependencies = {
@@ -47,6 +49,7 @@ const defaultDependencies: SchedulePreconditionGateDependencies = {
   readFile: readSchedulePreconditionFile,
   run: runSchedulePrecondition,
   workingDirSwapReason: scheduledWorkingDirSwapReason,
+  recoverRootBinding: recoverRuntimeTaskRootBinding,
 };
 
 function resolvePreconditionWorkingDir(workingDir: string): string {
@@ -108,6 +111,7 @@ export async function executeScheduledTaskWithPrecondition(
   }
   let condition: ReturnType<typeof resolveSchedulePrecondition>;
   try {
+    (dependencies.recoverRootBinding ?? recoverRuntimeTaskRootBinding)(task, effectiveAppId);
     condition = dependencies.resolve(task, effectiveAppId);
   } catch (error) {
     observePreconditionSafely(task, observer, {

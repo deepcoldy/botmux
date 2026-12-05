@@ -19,6 +19,11 @@ import { REPLY_FOOTER_KEYS, normalizeReplyFooter, type ReplyFooterPreferences } 
  *                                  the trigger message in card-off sessions, and
  *                                  suppress Codex App steer acknowledgement
  *                                  messages in any card mode
+ *   • suppressResumeSuccessNotice — omit the ordinary "session resumed" text
+ *                                  receipt from the resume button, /resume,
+ *                                  /adopt <id> and Dashboard resume; card
+ *                                  updates, progress, errors and the fresh
+ *                                  history warning still appear (opt-in, off)
  *   • writableTerminalLinkInCard — embed a directly-usable writable terminal
  *                                  link in the streaming card body
  *   • goalStatusCard            — Codex / TRAE native-goal status card
@@ -42,6 +47,7 @@ import { REPLY_FOOTER_KEYS, normalizeReplyFooter, type ReplyFooterPreferences } 
  *                                  (see chat-reply-mode-store). Default 'chat'.
  */
 import { rmwBotEntry } from './config-store.js';
+import { REACTION_EMOJI_KEYS, parseReactionEmoji, readReactionEmoji, type ReactionEmojiKey } from '../core/reaction-emoji.js';
 import {
   getBot,
   normalizeUsageDisplay,
@@ -59,6 +65,7 @@ import {
 } from './pin-streaming-card-change.js';
 import { notifyFollowUpReplyChanged } from './follow-up-reply-change.js';
 import { notifyFoldBackgroundUpdatesChanged } from './fold-background-updates-change.js';
+import { notifyStreamingCardAutoTitleChanged } from './streaming-card-auto-title-change.js';
 import {
   normalizeHiddenStreamingCardButtons,
   resolveStreamingCardFoldedLayout,
@@ -83,8 +90,21 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   hiddenStreamingCardButtons: StreamingCardButtonId[];
   /** Default true; only false is persisted to restore the classic live-card layout. */
   streamingCardFoldedLayout: boolean;
+  /** Claude Code: a live-card effort pick reloads the idle session in place.
+   *  Default false; only true persists. */
+  claudeEffortApplyNow: boolean;
+  /** Claude Code: live-card Advisor button. Default false; only true persists. */
+  claudeAdvisorButton: boolean;
+  /** Prefer manual or CLI auto-summarized session title in streaming card headers. Default false; only true persists. */
+  streamingCardAutoTitle: boolean;
   pinStreamingCard: boolean;
   silentTurnReactions: boolean;
+  receivedReactionEmoji: string | null;
+  doneReactionEmoji: string | null;
+  /** Suppress the ordinary Feishu "session resumed" success receipt.
+   *  Card updates, recovery progress, failures and the fresh-history warning
+   *  are unaffected. Default false; only an explicit true persists. */
+  suppressResumeSuccessNotice: boolean;
   /** Experimental Codex App presentation mode. Default false preserves the
    * legacy full-prompt UserMessage; true moves Botmux metadata to hidden
    * app-server context for newly dispatched turns. */
@@ -110,6 +130,10 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   /** Collapsed「本轮回顾」panel on the last reply card of a turn.
    *  Default false; only an explicit true enables it. */
   replyCardRecap: boolean;
+  /** Per-bot override for in-card task & sub-session progress: null = inherit global, true = on, false = off. */
+  taskProgressInCard: boolean | null;
+  /** Per-bot step threshold override (2..10): null = inherit global. */
+  taskProgressMinSteps: number | null;
   /** In-card activity in unified replies, native CoT in legacy replies.
    *  Default TRUE (absent = on; only explicit false persists). Per-chat
    *  opt-out lives in noCotChats (`/cot off`), not here. */
@@ -185,8 +209,14 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       replyCardMode: normalizeReplyCardMode(c.replyCardMode),
       hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(c.hiddenStreamingCardButtons) ?? [],
       streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(c),
+      claudeEffortApplyNow: c.claudeEffortApplyNow === true,
+      claudeAdvisorButton: c.claudeAdvisorButton === true,
+      streamingCardAutoTitle: c.streamingCardAutoTitle === true,
       pinStreamingCard: c.pinStreamingCard === true,
       silentTurnReactions: c.silentTurnReactions === true,
+      receivedReactionEmoji: readReactionEmoji(c.receivedReactionEmoji),
+      doneReactionEmoji: readReactionEmoji(c.doneReactionEmoji),
+      suppressResumeSuccessNotice: c.suppressResumeSuccessNotice === true,
       codexAppCleanInput: c.codexAppCleanInput === true,
       codexBrowser: c.codexBrowser?.enabled === true,
       codexBrowserAutoApproveOrigins: c.codexBrowser?.autoApproveOrigins === true,
@@ -201,6 +231,12 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       replyCardActions: c.replyCardActions === true,
       replyCardNextStep: c.replyCardNextStep === true,
       replyCardRecap: c.replyCardRecap === true,
+      taskProgressInCard: typeof c.taskProgressInCard === 'boolean' ? c.taskProgressInCard : null,
+      taskProgressMinSteps: typeof c.taskProgressMinSteps === 'number'
+        && Number.isFinite(c.taskProgressMinSteps)
+        && c.taskProgressMinSteps >= 2 && c.taskProgressMinSteps <= 10
+        ? Math.round(c.taskProgressMinSteps)
+        : null,
       cotEnabled: c.cotEnabled !== false,
       senderTag: c.senderTag !== false,
       senderTagHideEmail: c.senderTagHideEmail === true,
@@ -234,8 +270,14 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       replyCardMode: 'legacy',
       hiddenStreamingCardButtons: [],
       streamingCardFoldedLayout: true,
+      claudeEffortApplyNow: false,
+      claudeAdvisorButton: false,
+      streamingCardAutoTitle: false,
       pinStreamingCard: false,
       silentTurnReactions: false,
+      receivedReactionEmoji: null,
+      doneReactionEmoji: null,
+      suppressResumeSuccessNotice: false,
       codexAppCleanInput: false,
       codexBrowser: false,
       codexBrowserAutoApproveOrigins: false,
@@ -250,6 +292,8 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       replyCardActions: false,
       replyCardNextStep: false,
       replyCardRecap: false,
+      taskProgressInCard: null,
+      taskProgressMinSteps: null,
       cotEnabled: true,
       senderTag: true,
       senderTagHideEmail: false,
@@ -299,6 +343,15 @@ async function updateBotCardPrefsInternal(
 ): Promise<{ ok: true; prefs: BotCardPrefs } | { ok: false; reason: string }> {
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
+  // Validate the whole submitted pair before entering the write transaction.
+  // Omitted fields never clear existing (including legacy/custom) values.
+  patch = { ...patch };
+  for (const key of REACTION_EMOJI_KEYS) {
+    if (patch[key] === undefined) continue;
+    const parsed = parseReactionEmoji(patch[key]);
+    if (!parsed.ok) return { ok: false, reason: `invalid_${key}` };
+    patch[key] = parsed.value;
+  }
   const previousPinStreamingCard = bot.config.pinStreamingCard === true;
   let savedBrowser: CodexBrowserConfig | undefined = bot.config.codexBrowser;
 
@@ -355,6 +408,7 @@ async function updateBotCardPrefsInternal(
     else delete entry.hiddenStreamingCardButtons;
   };
 
+  let committedReactionEmojis: Record<ReactionEmojiKey, string | null> | undefined;
   const r = await rmwBotEntry<BotCardPrefs>(larkAppId, (entry) => {
     if (entry.replyCardMode === 'final-only') {
       entry.replyCardMode = 'unified';
@@ -371,8 +425,17 @@ async function updateBotCardPrefsInternal(
     }
     applyHiddenButtons(entry, patch.hiddenStreamingCardButtons);
     applyDefaultTrue(entry, 'streamingCardFoldedLayout', patch.streamingCardFoldedLayout);
+    apply(entry, 'claudeEffortApplyNow', patch.claudeEffortApplyNow);
+    apply(entry, 'claudeAdvisorButton', patch.claudeAdvisorButton);
+    apply(entry, 'streamingCardAutoTitle', patch.streamingCardAutoTitle);
     apply(entry, 'pinStreamingCard', patch.pinStreamingCard);
     apply(entry, 'silentTurnReactions', patch.silentTurnReactions);
+    for (const key of REACTION_EMOJI_KEYS) {
+      if (patch[key] === undefined) continue;
+      if (patch[key] === null) delete entry[key];
+      else entry[key] = patch[key];
+    }
+    apply(entry, 'suppressResumeSuccessNotice', patch.suppressResumeSuccessNotice);
     apply(entry, 'codexAppCleanInput', patch.codexAppCleanInput);
     if (patch.codexBrowser === false) delete entry.codexBrowser;
     else if (patch.codexBrowser === true && !entry.codexBrowser) entry.codexBrowser = true;
@@ -396,6 +459,19 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'replyCardActions', patch.replyCardActions);
     apply(entry, 'replyCardNextStep', patch.replyCardNextStep);
     apply(entry, 'replyCardRecap', patch.replyCardRecap);
+    if (patch.taskProgressInCard !== undefined) {
+      if (typeof patch.taskProgressInCard === 'boolean') entry.taskProgressInCard = patch.taskProgressInCard;
+      else delete entry.taskProgressInCard;
+    }
+    if (patch.taskProgressMinSteps !== undefined) {
+      if (typeof patch.taskProgressMinSteps === 'number'
+        && Number.isFinite(patch.taskProgressMinSteps)
+        && patch.taskProgressMinSteps >= 2 && patch.taskProgressMinSteps <= 10) {
+        entry.taskProgressMinSteps = Math.round(patch.taskProgressMinSteps);
+      } else {
+        delete entry.taskProgressMinSteps;
+      }
+    }
     // [legacy-thinkingCard] 显式拨开关时清旧名（懒迁移）；随 normalizeCotEnabled 一并移除（不早于 v3.33.0）。
     if (patch.cotEnabled !== undefined) delete entry.thinkingCard;
     applyDefaultTrue(entry, 'cotEnabled', patch.cotEnabled);
@@ -422,6 +498,10 @@ async function updateBotCardPrefsInternal(
     applyDocMode(entry, 'docSubscribeDefaultMode', patch.docSubscribeDefaultMode);
     apply(entry, 'summaryMemory', patch.summaryMemory);
     applyStr(entry, 'summaryMemoryPath', patch.summaryMemoryPath);
+    committedReactionEmojis = {
+      receivedReactionEmoji: readReactionEmoji(entry.receivedReactionEmoji),
+      doneReactionEmoji: readReactionEmoji(entry.doneReactionEmoji),
+    };
     return {
       write: true,
       result: {
@@ -433,8 +513,14 @@ async function updateBotCardPrefsInternal(
         replyCardMode: normalizeReplyCardMode(entry.replyCardMode),
         hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(entry.hiddenStreamingCardButtons) ?? [],
         streamingCardFoldedLayout: entry.streamingCardFoldedLayout !== false,
+        claudeEffortApplyNow: entry.claudeEffortApplyNow === true,
+        claudeAdvisorButton: entry.claudeAdvisorButton === true,
+        streamingCardAutoTitle: entry.streamingCardAutoTitle === true,
         pinStreamingCard: entry.pinStreamingCard === true,
         silentTurnReactions: entry.silentTurnReactions === true,
+        receivedReactionEmoji: readReactionEmoji(entry.receivedReactionEmoji),
+        doneReactionEmoji: readReactionEmoji(entry.doneReactionEmoji),
+        suppressResumeSuccessNotice: entry.suppressResumeSuccessNotice === true,
         codexAppCleanInput: entry.codexAppCleanInput === true,
         codexBrowser: entry.codexBrowser === true
           || (typeof entry.codexBrowser === 'object' && entry.codexBrowser?.enabled === true),
@@ -450,6 +536,12 @@ async function updateBotCardPrefsInternal(
         replyCardActions: entry.replyCardActions === true,
         replyCardNextStep: entry.replyCardNextStep === true,
         replyCardRecap: entry.replyCardRecap === true,
+        taskProgressInCard: typeof entry.taskProgressInCard === 'boolean' ? entry.taskProgressInCard : null,
+        taskProgressMinSteps: typeof entry.taskProgressMinSteps === 'number'
+          && Number.isFinite(entry.taskProgressMinSteps)
+          && entry.taskProgressMinSteps >= 2 && entry.taskProgressMinSteps <= 10
+          ? Math.round(entry.taskProgressMinSteps)
+          : null,
         cotEnabled: normalizeCotEnabled(entry),
         senderTag: entry.senderTag !== false,
         senderTagHideEmail: entry.senderTagHideEmail === true,
@@ -477,7 +569,13 @@ async function updateBotCardPrefsInternal(
         summaryMemoryPath: typeof entry.summaryMemoryPath === 'string' && entry.summaryMemoryPath.trim() ? entry.summaryMemoryPath.trim() : 'summary.md',
       },
     };
-  }).catch(error => {
+  }, { onCommitted: () => {
+    // Publish the actual locked-file generation before releasing the file lock
+    // and before the durable coordinator's post-write bookkeeping. A registry
+    // reload during the await must update the current bot, not the old object.
+    const currentBot = getBot(larkAppId);
+    for (const key of REACTION_EMOJI_KEYS) currentBot.config[key] = committedReactionEmojis![key] ?? undefined;
+  } }).catch(error => {
     if (error instanceof BrowserBridgeDisabledError) return { ok: false as const, reason: 'codex_browser_not_enabled' };
     throw error;
   });
@@ -510,11 +608,23 @@ async function updateBotCardPrefsInternal(
   if (patch.streamingCardFoldedLayout !== undefined) {
     bot.config.streamingCardFoldedLayout = patch.streamingCardFoldedLayout ? undefined : false;
   }
+  if (patch.claudeEffortApplyNow !== undefined) {
+    bot.config.claudeEffortApplyNow = patch.claudeEffortApplyNow || undefined;
+  }
+  if (patch.claudeAdvisorButton !== undefined) {
+    bot.config.claudeAdvisorButton = patch.claudeAdvisorButton || undefined;
+  }
+  if (patch.streamingCardAutoTitle !== undefined) {
+    bot.config.streamingCardAutoTitle = patch.streamingCardAutoTitle || undefined;
+  }
   if (patch.pinStreamingCard !== undefined) {
     bot.config.pinStreamingCard = patch.pinStreamingCard || undefined;
   }
   if (patch.silentTurnReactions !== undefined) {
     bot.config.silentTurnReactions = patch.silentTurnReactions || undefined;
+  }
+  if (patch.suppressResumeSuccessNotice !== undefined) {
+    bot.config.suppressResumeSuccessNotice = patch.suppressResumeSuccessNotice || undefined;
   }
   if (patch.codexAppCleanInput !== undefined) {
     bot.config.codexAppCleanInput = patch.codexAppCleanInput || undefined;
@@ -545,6 +655,16 @@ async function updateBotCardPrefsInternal(
   }
   if (patch.replyCardRecap !== undefined) {
     bot.config.replyCardRecap = patch.replyCardRecap || undefined;
+  }
+  if (patch.taskProgressInCard !== undefined) {
+    bot.config.taskProgressInCard = typeof patch.taskProgressInCard === 'boolean' ? patch.taskProgressInCard : undefined;
+  }
+  if (patch.taskProgressMinSteps !== undefined) {
+    bot.config.taskProgressMinSteps = typeof patch.taskProgressMinSteps === 'number'
+      && Number.isFinite(patch.taskProgressMinSteps)
+      && patch.taskProgressMinSteps >= 2 && patch.taskProgressMinSteps <= 10
+      ? Math.round(patch.taskProgressMinSteps)
+      : undefined;
   }
   if (patch.thinkingCardToolResult !== undefined) {
     bot.config.thinkingCardToolResult = patch.thinkingCardToolResult === false ? false : undefined;
@@ -638,11 +758,15 @@ async function updateBotCardPrefsInternal(
   if (patch.foldBackgroundUpdates !== undefined) {
     notifyFoldBackgroundUpdatesChanged(larkAppId, r.result.foldBackgroundUpdates);
   }
+  if (patch.streamingCardAutoTitle !== undefined) {
+    notifyStreamingCardAutoTitleChanged(larkAppId, r.result.streamingCardAutoTitle);
+  }
   logger.info(
     `[card-prefs:${larkAppId}] usageDisplay=${r.result.usageDisplay} ` +
     `showUsageQuota=${r.result.showUsageQuota} ` +
     `disableStreamingCard=${r.result.disableStreamingCard} ` +
     `hiddenStreamingCardButtons=${r.result.hiddenStreamingCardButtons.join(',') || '-'} ` +
+    `streamingCardAutoTitle=${r.result.streamingCardAutoTitle} ` +
     `pinStreamingCard=${r.result.pinStreamingCard} ` +
     `silentTurnReactions=${r.result.silentTurnReactions} ` +
     `codexAppCleanInput=${r.result.codexAppCleanInput} ` +

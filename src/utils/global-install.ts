@@ -12,6 +12,7 @@ import { readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { posix, win32 } from 'node:path';
 import { botmuxInstallRoot } from './install-info.js';
+import { redactChildEnv } from './child-env.js';
 // Import the SHAPE CLASSIFIER only (pure, no network / no release logic), not the
 // whole self-update module: binary-self-update.ts pulls in restart-report →
 // install-info, and importing that side of it from here would close an import
@@ -94,6 +95,7 @@ function pnpmGlobalDir(
     timeout: 5_000,
     killSignal: 'SIGKILL',
     maxBuffer: 256 * 1024,
+    env: redactChildEnv(process.env),
   });
   if (result.status !== 0 || typeof result.stdout !== 'string') return undefined;
   let globalRoot: string | undefined;

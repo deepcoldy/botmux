@@ -2,8 +2,7 @@
 // CI 安装类命令的网络重试包装：`node scripts/ci-net-retry.mjs <command> [args...]`。
 //
 // GitHub 网关 / npm registry 偶发 504、连接被重置时，各工具自带的重试都在几秒到半分钟内打完：
-// bun install 约 1 秒内连发 6 次，electron 的 postinstall 一次都不重试，setup-bun 的下载是
-// 10s/18s 三次。扛不住持续一两分钟的抖动，整个 job 就红了（#3193）。本脚本在命令外面再包一层
+// bun install 约 1 秒内连发 6 次，setup-bun 的下载是 10s/18s 三次。扛不住持续一两分钟的抖动，整个 job 就红了（#3193）。本脚本在命令外面再包一层
 // 有界重试：
 //   - 次数与间隔写死：最多 5 次，间隔 10s/20s/40s/80s，最坏多等 150 秒。不读环境变量、不收参数，
 //     要改只能改下面的常量并过评审。
@@ -34,7 +33,7 @@ export const TRANSIENT = Object.freeze([
   new RegExp(`\\bcode E${STATUS}\\b`),
   // pnpm：ERR_PNPM_FETCH_504  GET …: Gateway Time-out - 504
   new RegExp(`\\bERR_PNPM_FETCH_${STATUS}\\b`),
-  // electron postinstall：HTTPError: Response code 504 (Gateway Time-out)
+  // HTTP 客户端：HTTPError: Response code 504 (Gateway Time-out)
   new RegExp(`\\bResponse code ${STATUS}\\b`),
   // @actions/tool-cache（setup-bun 的下载）：Unexpected HTTP response: 504
   new RegExp(`\\bUnexpected HTTP response: ${STATUS}\\b`),
@@ -42,7 +41,7 @@ export const TRANSIENT = Object.freeze([
   new RegExp(`\\breturned error: ${STATUS}\\b`),
   // curl 连接类：(7) 连不上 (18) 传输中断 (28) 超时 (35) TLS 握手 (52) 空响应 (55)(56) 收发失败 (92) HTTP/2 流
   /\bcurl: \((?:7|18|28|35|52|55|56|92)\)/,
-  // Node 系（npm / pnpm / electron）套接字层
+  // Node 系（npm / pnpm）套接字层
   /\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|ESOCKETTIMEDOUT|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|EPIPE|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT)\b/,
   /\bsocket hang up\b/,
   // Docker's registry/CDN pull reports the Go socket error without ECONNRESET.
@@ -68,7 +67,7 @@ export const DETERMINISTIC = Object.freeze([
   /\bGET \S+ - 40[134]\b/, // bun
   /\bcode E40[134]\b/, // npm
   /\bERR_PNPM_FETCH_40[134]\b/,
-  /\bResponse code 40[134]\b/, // electron postinstall
+  /\bResponse code 40[134]\b/, // HTTP 客户端
   /\breturned error: 40[134]\b/, // curl
   // apt：不能把缺包、签名或权限错误混同为临时 DNS 失败。
   /\b(?:Unable to locate package|has no installation candidate|Hash Sum mismatch|NO_PUBKEY|EXPKEYSIG|BADSIG)\b/,

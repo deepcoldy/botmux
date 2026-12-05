@@ -29,6 +29,39 @@ You can also edit `~/.botmux/config.json` directly. Every item below lists its J
 | Let Claude carry on by itself after a transient model-service failure | General → Auto-continue after provider failures | `providerRecovery` | Off |
 | Download new versions through a proxy | System & Maintenance → Auto Maintenance → GitHub download proxy | `httpProxy` | Not set |
 | Skip pasting the callback URL after `/login` | General → Access → OAuth callback base URL | `oauthRedirectBase` | Not set |
+| Use custom Feishu / Lark OpenAPI gateways | General → OpenAPI base URLs | `larkOpenApiBaseUrls` | Official public endpoints |
+
+## Custom OpenAPI base URLs
+
+Private deployments, enterprise gateways, and custom reverse proxies can set OpenAPI origins independently for Feishu and Lark. Brands are **strictly isolated**: configuring one never reroutes Bots on the other.
+
+- Dashboard: edit Feishu and Lark separately under "General → OpenAPI base URLs". Blank means no user-wide override.
+- CLI:
+
+```bash
+botmux lark-openapi set feishu https://open-api.example.com
+botmux lark-openapi show
+botmux lark-openapi clear feishu
+```
+
+- Config file (preserve other existing fields):
+
+```json
+{
+  "larkOpenApiBaseUrls": {
+    "feishu": "https://open-api.example.com",
+    "lark": "https://open-api.example.com"
+  }
+}
+```
+
+Highest-to-lowest precedence: per-Bot `openApiBaseUrl` in `bots.json` → brand-specific `BOTMUX_FEISHU_OPEN_API_BASE_URL` / `BOTMUX_LARK_OPEN_API_BASE_URL` → user `larkOpenApiBaseUrls[brand]` in `config.json` → bound-platform default → official `https://open.feishu.cn` / `https://open.larksuite.com`.
+
+Only an origin is accepted. HTTPS is required except for `127.0.0.1`, `localhost`, and `[::1]`, where HTTP is allowed. One trailing `/` is stripped; userinfo, paths, query strings, fragments, whitespace, and control characters are rejected. Dashboard and CLI writes fail closed. Invalid hand-edited files or environment values produce one warning and fall back without preventing daemon startup.
+
+Saving immediately replaces the SDK Client/uploadClient and rebuilds the WSClient on online daemons. **No restart is needed and running sessions, workers, and tmux are not interrupted.** CLI writes and platform updates broadcast best-effort; a daemon's 30-second reconciliation covers manual edits or missed notifications. `NO_PROXY` / `HTTPS_PROXY` selection is recomputed for the new origin.
+
+Platform defaults live separately in `~/.botmux/data/platform-client-defaults.json` and never overwrite user `config.json`. An empty platform value, an `unbound` control frame, or `botmux unbind` clears this cache and hot-switches back to user configuration or official defaults. The web Open Platform console, `accounts.*`, and `applink.*` always retain their official hosts.
 
 ## Auto update and auto restart
 
@@ -161,6 +194,8 @@ An invalid timezone name is skipped and the next level is used. The auto-update 
 - **`/g` group name prefix** (General → Group Creation, `groupNamePrefix`): groups created with `/group` or `/g` get this text in front of their name, e.g. `AI-chat·`. Other ways of creating groups don't. Clear it and save to turn it off; takes effect within about 2 seconds. See [Create a session group](/en/group).
 - **Repo picker card mode** (General → Repo Picker, `repoPickerMode`): `all` (default, repos plus their worktrees) or `repos` (main repos only). With `repos`, `/repo <worktree path>` still takes you into a worktree.
 - **Worktree directory** (General → Worktrees, `worktreeRoot`): botmux creates new worktrees under this directory, e.g. `/data00/worktrees`. Useful when the system disk is small and a larger data disk is mounted. Worktrees are laid out under it by the main repo's own path: a worktree of `/root/iserver/botmux` becomes `/data00/worktrees/root/iserver/botmux-wt-…`, so repos with the same name in different places don't collide. Use an absolute path (may start with `~/`) to an existing, writable directory. Only affects worktrees created from then on; existing ones stay where they are and keep working, also if you change the directory again later. If the directory later goes missing or stops being writable (e.g. the data disk isn't mounted, or was remounted read-only), new worktrees are created next to the main repo instead and a warning is logged. Clear it and save to go back to creating them next to the main repo; takes effect within about 2 seconds.
+
+A pending `/tw` or `/repo wt` request and a deleted-worktree recovery retain the recorded path. If it is under the current `worktreeRoot` and that directory is missing or unwritable, restore the volume and retry. Botmux checks whether the directory exists and is writable. A writable, empty mount point left on the system disk after unmounting passes that check. Set `worktreeRoot` to a subdirectory on the data volume, such as `/data00/worktrees`, that disappears when the volume is unmounted.
 
 ## Auto-continue after provider failures {#provider-recovery}
 

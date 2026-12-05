@@ -512,14 +512,17 @@ botmux send --urgent=phone --mention-back "P0 故障，请立即上线处理"
 
 **正文输入契约**：\`botmux send [content]\` 接收原始正文，不是 JSON；只有 \`--card-json\` / \`--card-file\` 的卡片输入才按 JSON 解析。不要先对普通正文执行 \`JSON.stringify\`、把换行手动替换成 \`\\n\`，再把结果塞进位置参数；外层工具协议会自行编码命令字符串，shell / botmux 也不会把字面量 \`\\n\` 反解成换行。仅纯位置参数的单行文本会把字面量 \`\\n\\n\` 还原为段落空行；多行正文仍应使用 heredoc / stdin 或 \`--content-file\`。
 
-位置参数只用于单行正文。多行正文不要写成 \`botmux send "第一行\\n第二行"\`，必须直接走 quoted heredoc / stdin；在 Windows/PowerShell 里发送包含中文或 emoji 的多行内容时，必须先写 UTF-8 文件，再用 \`--content-file\`，不要把中文直接通过 here-string、\`echo\` 或管道送进 stdin。
+短单行正文可以直接用位置参数，优先用单引号 \`botmux send '...'\`：单引号内的反引号/\`$\` 不会被 shell 展开或执行（下文「正确」示例就含反引号）；但正文本身含单引号/apostrophe（例如英文 \`user's\`）时，单引号位置参数会提前闭合引号、触发 unmatched quote 错误且 botmux send 不会被调用、消息发不出去，必须改用 \`<<'EOF'\` heredoc 或 \`--content-file\`。**正文包含反引号（\`code\`）、\`$\`、\`$(...)\` 或双引号时，哪怕只有一行也禁止放进双引号 \`botmux send "..."\`**——bash/zsh 会把双引号里的反引号当作命令替换执行、\`$var\` 当作变量展开，导致代码名被吞空甚至误执行命令；请改用单引号 heredoc \`<<'EOF'\`、单引号位置参数（正文不含单引号时）或 \`--content-file\`。多行正文不要写成 \`botmux send "第一行\\n第二行"\`，必须直接走 quoted heredoc / stdin；在 Windows/PowerShell 里发送包含中文或 emoji 的多行内容时，必须先写 UTF-8 文件，再用 \`--content-file\`，不要把中文直接通过 here-string、\`echo\` 或管道送进 stdin。
 
 \`\`\`bash
+# 错误：双引号里的反引号 / $ 会被 shell 当作命令替换或变量展开吞掉甚至误执行
+botmux send --no-mention "已排查 \`service_name\` 的 $env 配置"
+
 # 错误：JSON.stringify / 二次转义后的外层引号和 \\n 会被原样发送
 botmux send --mention-back '"第一行\\n第二行"'
 
-# 直接传参
-botmux send "分析完成，核心问题是 X"
+# 正确：短单行直接传参（单引号不触发命令替换/变量展开；正文含单引号时改用 <<'EOF'）
+botmux send '分析完成，核心问题是 \`service_name\` 配置缺失'
 
 # Unix shell: heredoc
 botmux send <<'EOF'
@@ -532,7 +535,7 @@ botmux send <<'EOF'
 EOF
 
 # 管道
-echo "构建成功 ✅" | botmux send
+echo '构建成功 ✅' | botmux send
 \`\`\`
 
 \`\`\`powershell
@@ -771,6 +774,8 @@ botmux send --mention ou_xxx "帮忙看下这段代码"
 
 > ⚠️ \`--mention-back\` / \`--no-mention\` 是开关，后面不跟任何参数；要 @ 具体的人用 \`--mention <open_id:名字>\`。正文来源按 \`--content-file > 位置参数 > stdin\` 选择，多行正文推荐只放在 heredoc/stdin 中。
 
+飞书正文需要原样保留 \`@名字\` 时，可以同时传 \`--no-auto-mention\`。显式收件人仍按 \`--mention\` 或 \`--mention-back\` 正常发送，不受此开关影响（bot 收件人按当前卡片规则渲染在正文 @ 前缀，真人收件人在卡片尾注）。
+
 决策规则（**先按内容价值决定要不要 @，再按收件人是谁选 @ 方式**）：
 - **有实质结论、需要对方继续看 / 确认 / 决策** → 需要 @：收件人就是触发这轮的那个人/bot 用 \`--mention-back\`；收件人是别人用 \`--mention\` 点名。⚠️ 多人 / 多 bot 会话里，回复对象常常**不是**触发这轮的人——这种情况别用 \`--mention-back\`（它只会 @ 触发者），要用 \`--mention <open_id:名字>\` 显式点名你真正想回的人。
 - **纯记录 / 低优先级进度 / 简短确认（"收到""在看"）** → \`--no-mention\`，别打扰。
@@ -867,6 +872,7 @@ sandbox 内也可以用 \`--into <om_话题根消息id>\` 往已有话题追加�
 | \`--mention <open_id[:name]>\` | @mention，可重复。带 \`:name\` 时文本里的 \`@name\` 会被替换成 \<at\> 标签；只传 open_id 则在消息末尾追加 @。用 \`botmux bots list\` 查 open_id |
 | \`--mention-back\` | @ 回本次回复目标消息的发送者（open_id 自动从会话取，保留多参与者歧义检查）。满足 @ 硬门 |
 | \`--no-mention\` | 明确声明本条不 @ 任何人。满足 @ 硬门 |
+| \`--no-auto-mention\` | 飞书正文和自定义卡片 Markdown 中的 \`@名字\` 保留为普通文本；显式收件人仍按现有规则渲染并通知。与一项 @ 决策同用 |
 | \`--quote <message_id>\` | 引用指定消息（普通群）。默认跟随最近已注入消息的位置；需要回复较早消息时用 --reply-to |
 | \`--reply-to <message_id>\` | 按当前会话已接收消息的位置回复；不改变 final 归属。不能与显式 --quote / --top-level / --chat-id / --into 混用 |
 | \`--no-quote\` | 不引用，发独立消息（普通群） |
@@ -1017,7 +1023,8 @@ description: 把当前任务交棒给团队里另一个机器人时使用（多�
 1. 用 \`botmux bots list\`（见 botmux-bots 技能）查群内协作花名册：
    - 按 \`capability\` 挑**合适**的接手机器人；
    - 确认它 \`mentionable: true\`（若为 false，先让它/用户 \`/introduce\` 一次再点名）。
-2. 用 \`botmux send --mention\` 发一条**结构化交接**给它。
+2. 如需在当前话题给尚无会话的同机 Bot 指定工作目录，用 \`botmux dispatch --into <当前话题根消息id> --bot-app <目标AppID> --repo <目标机绝对目录> --brief "首轮任务"\`。可重复 --bot-app；各目标使用自己的 CLI 配置在已校验的本机目录启动并独立返回结果；远端工作区或仅能接管已有会话的后端会报告原因，需授权来源 Bot 选仓。目录须在目标配置的范围内。已有目标会话会返回冲突。
+3. 其他接力用 \`botmux send --mention\` 发一条**结构化交接**给它。
 
 ## 话题规则
 

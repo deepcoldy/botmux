@@ -11,15 +11,18 @@
  */
 import { createHash } from 'node:crypto';
 import type { Locale } from '../../i18n/types.js';
+import { threadAppLink, type Brand } from '../../im/lark/lark-hosts.js';
 import type { BoardCardRecord, DecisionBoardStore } from '../../services/decision-board-store.js';
 import {
   BOARD_STATE_LABELS,
   DECISION_CARD_MAX_OPTIONS,
   stewardDecisionCardsOn,
+  stewardTaskBoardCardOn,
   type BatchSource,
   type BoardBatch,
   type BoardDecision,
   type BoardItem,
+  type BoardLink,
   type StewardConfig,
 } from './model.js';
 import { decisionAskKey } from './ask-key.js';
@@ -330,6 +333,67 @@ export function buildDecisionCard(input: DecisionCardInput): Record<string, unkn
   return card;
 }
 
+export const TASK_BOARD_ACTION_DONE = 'board_card_task_done';
+
+export interface TaskBoardCardInput {
+  appId: string;
+  locale: Locale;
+  now: number;
+  items: Array<{ item: BoardItem; links: readonly BoardLink[] }>;
+  summaryUrl?: string;
+  brand?: Brand;
+  retired?: 'collapsed' | 'disabled';
+}
+
+/** 渲染已进行时长，只显示最大的一个单位。 */
+function taskDuration(createdAt: number, now: number, locale: Locale): string {
+  const minutes = Math.max(0, Math.floor((now - createdAt) / 60_000));
+  if (minutes === 0) return locale === 'en' ? 'just now' : '刚刚';
+  const value = minutes >= 1440 ? Math.floor(minutes / 1440) : minutes >= 60 ? Math.floor(minutes / 60) : minutes;
+  if (locale === 'en') {
+    const unit = minutes >= 1440 ? 'day' : minutes >= 60 ? 'hour' : 'minute';
+    return `${value} ${unit}${value === 1 ? '' : 's'}`;
+  }
+  return `${value}${minutes >= 1440 ? '天' : minutes >= 60 ? '小时' : '分钟'}`;
+}
+
+/** 任务看板内容；事项关联由调用方从 store 读取，不改变 BoardItem。 */
+export function buildTaskBoardCard(input: TaskBoardCardInput): Record<string, unknown> {
+  const en = input.locale === 'en';
+  const shell = (elements: unknown[]) => ({
+    schema: '2.0', config: { update_multi: true, width_mode: 'fill' },
+    body: { direction: 'vertical', elements },
+  });
+  const line = (content: string) => ({ tag: 'markdown', content });
+  if (input.retired) return shell([line(input.retired === 'collapsed'
+    ? (en ? '📋 Board updated; see below' : '📋 看板已更新，见下方')
+    : (en ? '📋 Board disabled' : '📋 看板已停用'))]);
+  const active = input.items.filter(({ item }) => item.state !== 'done' && item.state !== 'closed')
+    .sort((a, b) => a.item.createdAt - b.item.createdAt);
+  if (!active.length) return shell([line(en ? '📋 No unfinished tasks' : '📋 没有未完成的任务')]);
+  const all = input.summaryUrl ? ` · [${en ? 'All' : '全部'}](${input.summaryUrl})` : '';
+  const elements: unknown[] = [line(`📋 ${en ? `Unfinished ${active.length}` : `未完成 ${active.length}`}${all}`)];
+  const positions = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣', '6️⃣', '7️⃣', '8️⃣'];
+  for (const [index, { item, links }] of active.slice(0, 8).entries()) {
+    const thread = links.find(link => link.kind === 'thread');
+    const [chatId, threadId] = thread?.ref.split('/') ?? [];
+    const title = md(oneLine(item.title));
+    const displayTitle = chatId && threadId ? `[${title}](${threadAppLink(chatId, threadId, input.brand)})` : title;
+    elements.push({
+      tag: 'column_set', flex_mode: 'none',
+      columns: [
+        { tag: 'column', width: 'weighted', weight: 1, elements: [line(`${positions[index]} ${displayTitle} · ${taskDuration(item.createdAt, input.now, input.locale)}`)] },
+        { tag: 'column', width: 'auto', elements: [{
+          tag: 'button', type: 'default', size: 'small', text: { tag: 'plain_text', content: en ? 'Done' : '完成' },
+          behaviors: [{ type: 'callback', value: { action: TASK_BOARD_ACTION_DONE, app: input.appId, kind: 'task_done', seq: item.seq, card: 'task_board' } }],
+        }] },
+      ],
+    });
+  }
+  if (active.length > 8) elements.push(line(en ? `${active.length - 8} more` : `还有 ${active.length - 8} 项`));
+  return shell(elements);
+}
+
 /** 卡片内容指纹：没变就不 PATCH。 */
 export function decisionCardHash(card: Record<string, unknown>): string {
   return createHash('sha256').update(JSON.stringify(card)).digest('hex').slice(0, 16);
@@ -431,7 +495,7 @@ export class DecisionCards {
       this.deps.log('warn', `[decision-board] card reconcile skipped: ${error instanceof Error ? error.message : String(error)}`);
       return;
     }
-    for (const rec of records) await this.sync(rec.seq, { create: false });
+    for (const rec of records) if (rec.seq !== 0) await this.sync(rec.seq, { create: false });
   }
 
   /** 停掉还没到点的重试（关停 / 测试用）。 */
@@ -458,6 +522,7 @@ export class DecisionCards {
    * 发卡失败只记日志：看板写入不因为卡片失败而失败。
    */
   sync(seq: number, opts: { create: boolean }, retryAttempt?: number): Promise<void> {
+    if (seq === 0) return Promise.resolve();
     const prev = this.chains.get(seq) ?? Promise.resolve();
     const run = prev.then(async () => {
       // 新的一次同步接管：之前排着的重试作废（重试本身进来时保留计数）。
@@ -548,6 +613,126 @@ export class DecisionCards {
     const messageId = await this.deps.sendCard(chatId, JSON.stringify(rendered.card), uuid);
     store.putCard(app, { seq, chatId, messageId, hash: rendered.hash });
     this.deps.log('info', `[decision-board] posted decision card for #${seq} in ${chatId} (${messageId})`);
+  }
+}
+
+export interface TaskBoardCardDeps extends DecisionCardDeps {
+  summaryUrl(): string | undefined;
+  brand(): Brand;
+}
+
+/** seq=0 is reserved for the single task board card. */
+export class TaskBoardCard {
+  private chain: Promise<void> = Promise.resolve();
+  private retry?: { attempt: number; timer: ReturnType<typeof setTimeout> };
+  /** stop() 之后不再安排新的重试（关停 / 测试收尾）；已排队的显式同步仍可执行。 */
+  private stopped = false;
+
+  constructor(private readonly deps: TaskBoardCardDeps) {}
+
+  render(retired?: TaskBoardCardInput['retired']): { card: Record<string, unknown>; hash: string } {
+    const app = this.deps.appId();
+    const store = this.deps.store();
+    const items = retired ? [] : store.listItems(app, 'all')
+      .filter(item => item.state !== 'done' && item.state !== 'closed')
+      .map(item => ({ item, links: store.links(app, item.seq) }));
+    const card = buildTaskBoardCard({ appId: app, locale: this.deps.locale(), now: Date.now(), items,
+      summaryUrl: this.deps.summaryUrl(), brand: this.deps.brand(), ...(retired ? { retired } : {}) });
+    return { card, hash: decisionCardHash(card) };
+  }
+
+  noteRendered(messageId: string, hash: string): void {
+    const store = this.deps.store();
+    const rec = store.getCard(this.deps.appId(), 0);
+    if (rec?.messageId === messageId) store.putCard(this.deps.appId(), { ...rec, hash });
+  }
+
+  isCurrentCard(messageId: string): boolean {
+    return this.deps.store().getCard(this.deps.appId(), 0)?.messageId === messageId;
+  }
+
+  refresh(): Promise<void> { return this.enqueue('refresh'); }
+  bottom(activity: { lastMessageAt?: number; lastTurnAt?: number }): Promise<void> { return this.enqueue('bottom', activity); }
+  reconcile(): Promise<void> { return this.refresh(); }
+  async idle(): Promise<void> { await this.chain; }
+  stop(): void {
+    this.stopped = true;
+    if (this.retry) clearTimeout(this.retry.timer);
+    this.retry = undefined;
+  }
+
+  private enqueue(mode: 'refresh' | 'bottom', activity?: { lastMessageAt?: number; lastTurnAt?: number }, attempt?: number): Promise<void> {
+    const run = this.chain.then(async () => {
+      await this.syncOnce(mode, activity);
+      if (this.retry?.attempt === attempt) this.retry = undefined;
+    }).catch(error => {
+      this.deps.log('warn', `[decision-board] task board card sync failed: ${error instanceof Error ? error.message : String(error)}`);
+      if (this.stopped) { this.retry = undefined; return; }
+      if (attempt === undefined && this.retry) return;
+      const delays = this.deps.retryDelays ?? RETRY_DELAYS_MS;
+      const next = (attempt ?? -1) + 1;
+      if (this.retry) clearTimeout(this.retry.timer);
+      if (next >= delays.length) { this.retry = undefined; return; }
+      const timer = setTimeout(() => { if (!this.stopped) void this.enqueue(mode, activity, next); }, delays[next]);
+      timer.unref?.();
+      this.retry = { attempt: next, timer };
+    });
+    this.chain = run;
+    return run;
+  }
+
+  private async syncOnce(mode: 'refresh' | 'bottom', activity?: { lastMessageAt?: number; lastTurnAt?: number }): Promise<void> {
+    const store = this.deps.store();
+    const app = this.deps.appId();
+    const rec = store.getCard(app, 0);
+    const steward = this.deps.steward();
+    if (!stewardTaskBoardCardOn(steward)) {
+      if (rec?.messageId) await this.patch(rec, this.render('disabled'));
+      return;
+    }
+    // 没有可认出的 owner 时不发新卡 / 不换卡：卡片上的完成按钮点了也只会被拒
+    // （与 DecisionCards 的 hasOwner 口径一致）。已有卡片的原地刷新照常；
+    // owner 解析出来后的下一次同步会补发或把卡移到新会话。
+    const canPost = this.deps.hasOwner();
+    if (!rec || !rec.messageId) { if (canPost) await this.post(steward.chatId, rec); return; }
+    if (canPost && (rec.chatId !== steward.chatId || (mode === 'bottom' && Math.max(activity?.lastMessageAt ?? 0, activity?.lastTurnAt ?? 0) > rec.createdAt))) {
+      await this.post(steward.chatId, rec);
+      return;
+    }
+    const rendered = this.render();
+    if (rendered.hash === rec.hash && mode !== 'bottom') return;
+    try {
+      await this.patch(rec, rendered, mode === 'bottom');
+    } catch (error) {
+      if (!this.deps.isCardGone(error)) throw error;
+      if (this.deps.hasOwner()) await this.post(steward.chatId, rec);
+    }
+  }
+
+  private async patch(rec: BoardCardRecord, rendered: { card: Record<string, unknown>; hash: string }, force = false): Promise<void> {
+    if (!force && rec.hash === rendered.hash) return;
+    await this.deps.updateCard(rec.messageId, JSON.stringify(rendered.card));
+    this.deps.store().putCard(this.deps.appId(), { ...rec, hash: rendered.hash });
+  }
+
+  private async post(chatId: string, previous?: BoardCardRecord): Promise<void> {
+    const store = this.deps.store();
+    const app = this.deps.appId();
+    const rendered = this.render();
+    let slot = previous;
+    if (!slot || (!slot.messageId && slot.chatId !== chatId)) {
+      store.putCard(app, { seq: 0, chatId, messageId: '', hash: '' });
+      slot = store.getCard(app, 0)!;
+    }
+    const uuid = createHash('sha256').update(slot.messageId
+      ? `${app}:task-board:${slot.messageId}`
+      : `${app}:task-board:${chatId}:${slot.createdAt}`).digest('hex').slice(0, 40);
+    const messageId = await this.deps.sendCard(chatId, JSON.stringify(rendered.card), uuid);
+    store.putCard(app, { seq: 0, chatId, messageId, hash: rendered.hash });
+    if (slot.messageId && slot.messageId !== messageId) {
+      try { await this.deps.updateCard(slot.messageId, JSON.stringify(this.render('collapsed').card)); }
+      catch (error) { this.deps.log('warn', `[decision-board] cannot collapse old task board card: ${error instanceof Error ? error.message : String(error)}`); }
+    }
   }
 }
 

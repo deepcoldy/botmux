@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import { t } from '../src/i18n/index.js';
+import { getCliDisplayName } from '../src/im/lark/card-builder.js';
 
 const mocks = vi.hoisted(() => ({ request: vi.fn(), create: vi.fn(), reply: vi.fn(), patch: vi.fn(), upload: vi.fn() }));
 vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {
@@ -381,7 +382,12 @@ describe('activity-triggered refresh boundaries', () => {
       await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
       expect(mocks.patch).toHaveBeenCalledTimes(1);
       expect(ds.usageRefreshTimer).toBeDefined();
-      expect(patchedWaitingContent()).toContain(t('card.wait.elapsed', { seconds: 0 }, 'zh'));
+      // First observation lands on elapsedSeconds === 0: the card shows the
+      // hint only, never the "已等待 0 秒 ·" prefix.
+      const firstWaitingLine = patchedWaitingContent()!;
+      expect(firstWaitingLine).toContain(t('card.wait.hint.host_memory', undefined, 'zh'));
+      expect(firstWaitingLine).not.toContain(t('card.wait.elapsed', { seconds: 0 }, 'zh'));
+      expect(firstWaitingLine).not.toContain('已等待');
 
       await vi.advanceTimersByTimeAsync(USAGE_REFRESH_INTERVAL_MS);
       await vi.waitFor(() => expect(mocks.patch).toHaveBeenCalledTimes(2));
@@ -456,6 +462,76 @@ describe('activity-triggered refresh boundaries', () => {
       await vi.advanceTimersByTimeAsync(USAGE_REFRESH_INTERVAL_MS);
       await vi.waitFor(() => expect(mocks.patch).toHaveBeenCalledTimes(2));
       expect(patchedWaitingContent()).toContain(t('card.wait.elapsed', { seconds: 12 }, 'zh'));
+    });
+  });
+
+  it('fans out Pending → Steer only after the completed-write receipt arrives', async () => {
+    await withActivityClock(async () => {
+      // Default beforeEach bot is claude-code (Claude family → Steer delivery class).
+      ds.currentTurnId = 'om_next';
+      ds.session.cliId = 'claude-code';
+      ds.captureIdentity = { workerGeneration: ds.workerGeneration!, revision: 1, turnId: 'om_turn', dispatchAttempt: 1 };
+      ds.streamCardDisplayTarget = { messageId: 'om_card', publication: 1,
+        mode: 'waiting-exact-turn', turnId: 'om_next' };
+      // Mirror the Dashboard store: seed the row, then merge SSE patches over JSON.
+      let row: Record<string, any> = JSON.parse(JSON.stringify(composeRowFromActive(ds, { includeTokenUsage: false })));
+      const stopView = dashboardEventBus.subscribe((event: any) => {
+        if (event.type !== 'session.update' || event.body.sessionId !== ds.session.sessionId) return;
+        row = { ...row, ...JSON.parse(JSON.stringify(event.body.patch)) };
+      });
+      try {
+        // Before the worker reports the queue observation: still in Botmux buffer → Pending.
+        refreshStreamingCardUsage(ds, { stateChange: true });
+        await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+        expect(mocks.patch).toHaveBeenCalledTimes(1);
+        expect(patchedHeaders().at(-1)).toContain(t('card.wait.dispatch.pending', undefined, 'zh'));
+        expect(patchedWaitingContent()).toContain(
+          t('card.wait.hint.dispatch.pending', { cliName: getCliDisplayName('claude-code') }, 'zh'));
+        expect(row.waiting).toMatchObject({ reason: 'previous_turn', dispatch: { state: 'pending' } });
+
+        // The pre-write queue observation alone must keep every surface Pending.
+        await worker.listeners('message')[0]({ type: 'type_ahead_queued', turnId: 'om_next', writeId: 'write-next' });
+        await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+        expect(ds.typeAheadPromptTurnIds).toEqual(['om_next']);
+        expect(mocks.patch).toHaveBeenCalledTimes(2);
+        expect(patchedHeaders().at(-1)).toContain(t('card.wait.dispatch.pending', undefined, 'zh'));
+        expect(row.waiting).toMatchObject({ reason: 'previous_turn', dispatch: { state: 'pending' } });
+
+        // Only the completed-write receipt moves the projection to Steer.
+        await worker.listeners('message')[0]({
+          type: 'type_ahead_delivered', turnId: 'om_next', writeId: 'write-next', delivery: { channel: 'adapter-write' },
+        });
+        await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+        expect(mocks.patch).toHaveBeenCalledTimes(3);
+        expect(patchedHeaders().at(-1)).toContain(t('card.wait.dispatch.steer', undefined, 'zh'));
+        expect(patchedWaitingContent()).toContain(
+          t('card.wait.hint.dispatch.steer', { cliName: getCliDisplayName('claude-code') }, 'zh'));
+        expect(row.waiting).toMatchObject({
+          reason: 'previous_turn', dispatch: { state: 'steer', cliId: 'claude-code' },
+        });
+      } finally {
+        stopView();
+      }
+    });
+  });
+
+  it('renders the Queued state for a CLI without a native steer channel on the delivery edge', async () => {
+    await withActivityClock(async () => {
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'doubao', replyCardMode: 'legacy' });
+      ds.session.cliId = 'doubao';
+      ds.currentTurnId = 'om_next';
+      ds.captureIdentity = { workerGeneration: ds.workerGeneration!, revision: 1, turnId: 'om_turn', dispatchAttempt: 1 };
+      ds.streamCardDisplayTarget = { messageId: 'om_card', publication: 1,
+        mode: 'waiting-exact-turn', turnId: 'om_next' };
+      await worker.listeners('message')[0]({ type: 'type_ahead_queued', turnId: 'om_next', writeId: 'write-next' });
+      await worker.listeners('message')[0]({
+        type: 'type_ahead_delivered', turnId: 'om_next', writeId: 'write-next', delivery: { channel: 'adapter-write' },
+      });
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      expect(patchedHeaders().at(-1)).toContain(t('card.wait.dispatch.queued', undefined, 'zh'));
+      expect(patchedWaitingContent()).toContain(
+        t('card.wait.hint.dispatch.queued', { cliName: getCliDisplayName('doubao') }, 'zh'));
+      expect(sessionWaiting(ds)?.dispatch).toMatchObject({ state: 'queued', cliId: 'doubao' });
     });
   });
 

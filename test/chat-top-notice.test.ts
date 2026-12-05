@@ -1,17 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { putTopNotice, lookupMessageChatId } = vi.hoisted(() => ({
-  putTopNotice: vi.fn(),
-  lookupMessageChatId: vi.fn(),
-}));
+const putTopNotice = vi.fn();
+const lookupMessageChatId = vi.fn();
 
 vi.mock('../src/bot-registry.js', () => ({
-  getBotClient: () => ({ im: { v1: { chatTopNotice: { putTopNotice } } } }),
+  getBotClient: () => ({ im: { v1: { chatTopNotice: { putTopNotice: (...a: any[]) => putTopNotice(...a) } } } }),
 }));
 
 vi.mock('../src/im/lark/client.js', () => ({
   assertLarkTransport: vi.fn(),
-  lookupMessageChatId,
+  lookupMessageChatId: (...a: any[]) => lookupMessageChatId(...a),
 }));
 
 import { putChatTopNotice } from '../src/im/lark/chat-top-notice.js';

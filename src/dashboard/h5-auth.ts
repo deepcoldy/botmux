@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Brand } from '../im/lark/lark-hosts.js';
-import { larkHosts } from '../im/lark/lark-hosts.js';
+import { larkHosts } from '../im/lark/lark-runtime-hosts.js';
 import {
   controlAuditRecord,
   type ControlAuditAction,
@@ -15,6 +15,9 @@ export const DEFAULT_DASHBOARD_SESSION_TTL_MS = 30 * 60_000;
 export const DASHBOARD_H5_CLIENT_TIMEOUT_MS = 8_000;
 const MAX_AUTH_BODY_BYTES = 4 * 1024;
 const DEFAULT_EXCHANGE_TIMEOUT_MS = 8_000;
+const MAX_LOCAL_REVOKED_IDS = 10_000;
+const MIN_LOCAL_REVOCATION_RETENTION_MS = 60_000;
+const MAX_LOCAL_REVOCATION_RETENTION_MS = 24 * 60 * 60_000;
 
 /** Upper bound for the configured reverse-proxy hop count. Deployments chain a
  *  handful of proxies at most; a typo of `99` must not turn into "trust the
@@ -65,6 +68,18 @@ export function dashboardH5LoginUsable(config: Pick<DashboardH5AuthConfig, 'enab
   return config.enabled && !!config.appId && !!config.appSecret && config.allowedOpenIds.length > 0;
 }
 
+/** Re-apply the current process policy wherever a persisted session is used.
+ * Full Dashboard sessions require both H5 enablement and a current allowlist
+ * entry. Path-scoped result/workflow sessions deliberately remain available to
+ * viewers outside that allowlist, but disabling H5 ends them too. */
+export function dashboardH5SessionPolicyAllows(
+  config: Pick<DashboardH5AuthConfig, 'enabled' | 'allowedOpenIds'>,
+  identity: Pick<DashboardAuthIdentity, 'userId' | 'resultOnly' | 'workflowViewOnly'>,
+): boolean {
+  if (!config.enabled) return false;
+  return identity.resultOnly === true || identity.workflowViewOnly === true || config.allowedOpenIds.includes(identity.userId);
+}
+
 export interface FeishuH5CodeExchanger {
   exchange(code: string, signal?: AbortSignal): Promise<{ openId: string; unionId?: string }>;
 }
@@ -85,10 +100,17 @@ export interface DashboardSessionStoreOptions {
   randomToken?: () => string;
   setTimer?: typeof setTimeout;
   clearTimer?: typeof clearTimeout;
+  /** Current-process admission policy, applied to local resolution, capability
+   * liveness and durable hydration alike. Defaults to the legacy allow behavior. */
+  acceptIdentity?: (identity: DashboardAuthIdentity) => boolean;
+}
+
+export function hashDashboardSessionToken(token: string): string {
+  return createHash('sha256').update('botmux-dashboard-h5-session-v1\0').update(token).digest('base64url');
 }
 
 function tokenHash(token: string): string {
-  return createHash('sha256').update('botmux-dashboard-h5-session-v1\0').update(token).digest('base64url');
+  return hashDashboardSessionToken(token);
 }
 
 /** Single-flight map key. Codes are one-time secrets — only digests may be
@@ -109,12 +131,14 @@ function validTtl(ttlMs: number): boolean {
 export class DashboardSessionStore {
   private readonly sessionsByHash = new Map<string, StoredDashboardSession>();
   private readonly hashesById = new Map<string, string>();
+  private readonly revokedIds = new Map<string, number>();
   private readonly listeners = new Set<(identity: DashboardAuthIdentity, reason: DashboardSessionEndReason) => void>();
   private readonly ttlMs: number;
   private readonly now: () => number;
   private readonly randomToken: () => string;
   private readonly schedule: typeof setTimeout;
   private readonly cancel: typeof clearTimeout;
+  private readonly acceptIdentity: (identity: DashboardAuthIdentity) => boolean;
 
   constructor(opts: DashboardSessionStoreOptions = {}) {
     this.ttlMs = opts.ttlMs ?? DEFAULT_DASHBOARD_SESSION_TTL_MS;
@@ -123,6 +147,7 @@ export class DashboardSessionStore {
     this.randomToken = opts.randomToken ?? (() => randomBytes(32).toString('base64url'));
     this.schedule = opts.setTimer ?? setTimeout;
     this.cancel = opts.clearTimer ?? clearTimeout;
+    this.acceptIdentity = opts.acceptIdentity ?? (() => true);
   }
 
   /** `scope` narrows a session minted for someone outside the allowlist to
@@ -163,7 +188,15 @@ export class DashboardSessionStore {
       this.expireHash(hash);
       return null;
     }
-    return this.publicIdentity(stored);
+    // Defense in depth for any residue left by a historical rekey or an
+    // interrupted multi-map update: a locally revoked authSessionId invalidates
+    // every hash, not only the hash currently indexed by hashesById.
+    const revokedUntil = this.revokedIds.get(stored.authSessionId);
+    if (revokedUntil !== undefined && revokedUntil > this.now()) {
+      this.endHash(hash, 'logout');
+      return null;
+    }
+    return this.acceptIdentity(stored) ? this.publicIdentity(stored) : null;
   }
 
   revokeToken(token: string | undefined): boolean {
@@ -180,6 +213,8 @@ export class DashboardSessionStore {
    *  the revocation check for capabilities minted under the session (P1-5); a
    *  due-but-unswept session is expired inline so the answer is authoritative. */
   liveAuthSession(authSessionId: string): boolean {
+    const revokedUntil = this.revokedIds.get(authSessionId);
+    if (revokedUntil !== undefined && revokedUntil > this.now()) return false;
     const hash = this.hashesById.get(authSessionId);
     if (!hash) return false;
     const stored = this.sessionsByHash.get(hash);
@@ -188,7 +223,7 @@ export class DashboardSessionStore {
       this.expireHash(hash);
       return false;
     }
-    return true;
+    return this.acceptIdentity(stored);
   }
 
   sweepExpired(): number {
@@ -199,9 +234,109 @@ export class DashboardSessionStore {
     return before - this.sessionsByHash.size;
   }
 
+  /** Hydrate a verified session record loaded from a shared durable store.
+   *  Refuses expired records and any authSessionId already marked locally
+   *  revoked so an in-flight read can never resurrect a logged-out session. */
+  hydrate(input: { tokenHash: string; identity: DashboardAuthIdentity }): boolean {
+    const hash = input.tokenHash;
+    const { identity } = input;
+    if (!/^[A-Za-z0-9_-]{32,128}$/.test(hash)) return false;
+    if (!validOpenId(identity.userId)) return false;
+    if (identity.unionId !== undefined && !/^on_[A-Za-z0-9_-]{6,128}$/.test(identity.unionId)) return false;
+    if (!identity.authSessionId || identity.authSessionId.length > 256 || /[\s\0]/.test(identity.authSessionId)) {
+      return false;
+    }
+    const now = this.now();
+    if (!Number.isSafeInteger(identity.expiresAt) || identity.expiresAt <= now) return false;
+    if (this.isRevoked(identity.authSessionId)) return false;
+    if (!this.acceptIdentity(identity)) return false;
+
+    // Rekeying an authSessionId replaces its previous token locally as well.
+    // Otherwise hashesById points only at the new token and a later revocation
+    // cannot find the old sessionsByHash entry, leaving the old cookie alive.
+    const previousHash = this.hashesById.get(identity.authSessionId);
+    if (previousHash && previousHash !== hash) {
+      const previous = this.sessionsByHash.get(previousHash);
+      if (previous?.timer) this.cancel(previous.timer);
+      this.sessionsByHash.delete(previousHash);
+    }
+
+    const existing = this.sessionsByHash.get(hash);
+    if (existing) {
+      if (existing.authSessionId === identity.authSessionId && existing.expiresAt > now) {
+        this.hashesById.set(identity.authSessionId, hash);
+        return true;
+      }
+      if (existing.timer) this.cancel(existing.timer);
+      if (this.hashesById.get(existing.authSessionId) === hash) {
+        this.hashesById.delete(existing.authSessionId);
+      }
+      this.sessionsByHash.delete(hash);
+    }
+
+    const remainingMs = Math.max(1, identity.expiresAt - now);
+    const stored: StoredDashboardSession = {
+      kind: 'feishu-h5',
+      userId: identity.userId,
+      ...(identity.unionId ? { unionId: identity.unionId } : {}),
+      ...(identity.resultOnly ? { resultOnly: true as const } : {}),
+      ...(identity.workflowViewOnly ? { workflowViewOnly: true as const } : {}),
+      authSessionId: identity.authSessionId,
+      issuedAt: identity.issuedAt,
+      expiresAt: identity.expiresAt,
+      tokenHash: hash,
+    };
+    stored.timer = this.schedule(() => { this.expireHash(hash); }, remainingMs);
+    stored.timer.unref?.();
+    this.sessionsByHash.set(hash, stored);
+    this.hashesById.set(identity.authSessionId, hash);
+    return true;
+  }
+
+  /** Record a monotonic local revocation tombstone for `authSessionId` and end
+   *  any active local session under that ID. */
+  markRevoked(authSessionId: string, expiresAt?: number, reason: DashboardSessionEndReason = 'logout'): boolean {
+    if (!authSessionId || authSessionId.length > 256 || /[\s\0]/.test(authSessionId)) return false;
+    this.recordRevokedId(authSessionId, expiresAt);
+    return this.revokeAuthSession(authSessionId, reason);
+  }
+
+  isRevoked(authSessionId: string): boolean {
+    const now = this.now();
+    this.sweepRevokedIds(now);
+    const until = this.revokedIds.get(authSessionId);
+    return until !== undefined && until > now;
+  }
+
+  authSessionIds(): string[] {
+    return [...this.hashesById.keys()];
+  }
+
   onEnd(listener: (identity: DashboardAuthIdentity, reason: DashboardSessionEndReason) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  private sweepRevokedIds(now: number): void {
+    for (const [id, until] of this.revokedIds) {
+      if (until <= now) this.revokedIds.delete(id);
+    }
+  }
+
+  private recordRevokedId(authSessionId: string, expiresAt?: number): void {
+    const now = this.now();
+    this.sweepRevokedIds(now);
+    const targetUntil = Math.min(
+      now + MAX_LOCAL_REVOCATION_RETENTION_MS,
+      Math.max(now + MIN_LOCAL_REVOCATION_RETENTION_MS, expiresAt ?? (now + this.ttlMs)),
+    );
+    if (this.revokedIds.has(authSessionId)) this.revokedIds.delete(authSessionId);
+    while (this.revokedIds.size >= MAX_LOCAL_REVOKED_IDS) {
+      const oldest = this.revokedIds.keys().next().value;
+      if (oldest === undefined) break;
+      this.revokedIds.delete(oldest);
+    }
+    this.revokedIds.set(authSessionId, targetUntil);
   }
 
   private expireHash(hash: string): boolean {
@@ -211,8 +346,13 @@ export class DashboardSessionStore {
   private endHash(hash: string, reason: DashboardSessionEndReason): boolean {
     const stored = this.sessionsByHash.get(hash);
     if (!stored) return false;
+    if (reason === 'logout') {
+      this.recordRevokedId(stored.authSessionId, stored.expiresAt);
+    }
     this.sessionsByHash.delete(hash);
-    this.hashesById.delete(stored.authSessionId);
+    if (this.hashesById.get(stored.authSessionId) === hash) {
+      this.hashesById.delete(stored.authSessionId);
+    }
     if (stored.timer) this.cancel(stored.timer);
     const identity = this.publicIdentity(stored);
     for (const listener of this.listeners) {
@@ -310,10 +450,12 @@ export function createFeishuH5CodeExchanger(
 ): FeishuH5CodeExchanger {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_EXCHANGE_TIMEOUT_MS;
-  const base = larkHosts(config.brand).openApi;
   return {
     async exchange(code: string, outerSignal?: AbortSignal): Promise<{ openId: string; unionId?: string }> {
       if (!config.appId || !config.appSecret) throw new Error('auth_not_configured');
+      // 每次交换都重新解析 effective origin：全局/config/平台基址热切后，
+      // 下一次 H5 登录的授权码交换必须走新域，而不是控制器创建时冻结的旧域。
+      const base = larkHosts(config.brand).openApi;
       const controller = new AbortController();
       const onAbort = () => controller.abort();
       outerSignal?.addEventListener('abort', onAbort, { once: true });
@@ -644,12 +786,22 @@ export class DashboardH5ExchangeGate {
   sweepCount(): number { return this.sweeps; }
 }
 
+export interface DashboardH5SessionSync {
+  /** Persist a newly minted session before Set-Cookie is returned. */
+  persistSession(tokenHash: string, identity: DashboardAuthIdentity): Promise<void>;
+  /** Hydrate local memory from shared durable storage when missing or stale. */
+  hydrateToken(token: string | undefined): Promise<void>;
+  /** Persist revocation monotonically before logout returns Clear-Cookie. */
+  revokeSession(tokenHash: string | undefined, authSessionId: string, reason: DashboardSessionEndReason): Promise<void>;
+}
+
 export interface DashboardH5AuthControllerOptions {
   config: DashboardH5AuthConfig;
   sessions: DashboardSessionStore;
   exchanger?: FeishuH5CodeExchanger;
   exchangeGate?: DashboardH5ExchangeGate;
   audit: ControlAuditSink;
+  sessionSync?: DashboardH5SessionSync | (() => DashboardH5SessionSync | undefined);
 }
 
 export interface DashboardH5AuthController {
@@ -773,6 +925,9 @@ function describeFailure(reason: unknown): string {
 
 export function createDashboardH5AuthController(opts: DashboardH5AuthControllerOptions): DashboardH5AuthController {
   const { config, sessions, audit } = opts;
+  const resolveSessionSync = (): DashboardH5SessionSync | undefined => (
+    typeof opts.sessionSync === 'function' ? opts.sessionSync() : opts.sessionSync
+  );
   const exchanger = opts.exchanger ?? createFeishuH5CodeExchanger(config);
   const exchangeGate = opts.exchangeGate ?? new DashboardH5ExchangeGate();
   const allowed = new Set(config.allowedOpenIds);
@@ -780,9 +935,10 @@ export function createDashboardH5AuthController(opts: DashboardH5AuthControllerO
   const exchangePath = `${entryPath}/exchange`;
   const sessionPath = `${entryPath}/session`;
   const logoutPath = `${entryPath}/logout`;
-  const resolve = (req: IncomingMessage) => sessions.resolveToken(
-    parseNamedCookie(req.headers.cookie, DASHBOARD_SESSION_COOKIE),
-  );
+  const resolve = (req: IncomingMessage): DashboardAuthIdentity | null => {
+    const identity = sessions.resolveToken(parseNamedCookie(req.headers.cookie, DASHBOARD_SESSION_COOKIE));
+    return identity && dashboardH5SessionPolicyAllows(config, identity) ? identity : null;
+  };
 
   /** 落日志前抹掉 appSecret：错因只进本机 daemon 日志，但上游客户端的错误串万一
    *  带上凭据，也不能就这么写进日志文件。 */
@@ -839,6 +995,15 @@ export function createDashboardH5AuthController(opts: DashboardH5AuthControllerO
       created = sessions.create(openId, unionId, allowed.has(openId) ? undefined : scope);
     } catch (error) {
       throw new DashboardH5LocalFailure('session create', error);
+    }
+    const sync = resolveSessionSync();
+    if (sync) {
+      try {
+        await sync.persistSession(hashDashboardSessionToken(created.token), created.identity);
+      } catch (error) {
+        sessions.revokeAuthSession(created.identity.authSessionId, 'logout');
+        throw new DashboardH5LocalFailure('session persist', error);
+      }
     }
     // Burn the code the moment it becomes a session: a later, non-concurrent
     // replay must not mint a second one even if the provider would answer
@@ -945,6 +1110,13 @@ export function createDashboardH5AuthController(opts: DashboardH5AuthControllerO
     }
 
     if (req.method === 'GET' && url.pathname === sessionPath) {
+      const token = parseNamedCookie(req.headers.cookie, DASHBOARD_SESSION_COOKIE);
+      const sync = resolveSessionSync();
+      if (sync && token) {
+        await sync.hydrateToken(token).catch(error => {
+          logger.warn(`[dashboard-h5] durable session hydrate failed: ${describeForLog(error)}`);
+        });
+      }
       const identity = resolve(req);
       // A workflow-sidebar session is no Dashboard login: answer exactly what
       // an anonymous request gets (its owner's open_id is not echoed either).
@@ -957,16 +1129,39 @@ export function createDashboardH5AuthController(opts: DashboardH5AuthControllerO
     }
 
     if (req.method === 'POST' && url.pathname === logoutPath) {
+      const token = parseNamedCookie(req.headers.cookie, DASHBOARD_SESSION_COOKIE);
+      const sync = resolveSessionSync();
+      if (sync && token) {
+        await sync.hydrateToken(token).catch(error => {
+          logger.warn(`[dashboard-h5] durable session hydrate before logout failed: ${describeForLog(error)}`);
+        });
+      }
       const identity = resolve(req);
       if (!identity) {
         json(res, 401, { ok: false, error: 'authentication_required' });
         return true;
       }
-      const token = parseNamedCookie(req.headers.cookie, DASHBOARD_SESSION_COOKIE);
       // 撤销在前（登出的安全动作已经完成、不可撤回），审计写失败不能再把清
       // Cookie 的成功响应吞掉：否则浏览器留着一枚已死的 cookie，页面还以为自己
       // 没登出。审计失败单独落日志，运维照样看得见。
-      sessions.revokeToken(token);
+      // Primary 模式先把撤销 intent 持久化，再结束本地会话；入队失败时保留
+      // 会话且不 Clear-Cookie，调用方可以安全重试。intent 一旦落盘，后续
+      // sid/tok 写失败由 outbox 后台重放，不再阻塞登出成功响应。
+      if (sync) {
+        try {
+          await sync.revokeSession(
+            token ? hashDashboardSessionToken(token) : undefined,
+            identity.authSessionId,
+            'logout',
+          );
+        } catch (error) {
+          logger.error(`[dashboard-h5] durable logout intent failed: ${describeForLog(error)}`);
+          json(res, 503, { ok: false, error: 'logout_unavailable' });
+          return true;
+        }
+      } else {
+        sessions.revokeToken(token);
+      }
       try {
         audit.append(controlAuditRecord(identity.userId, 'dashboard', 'auth.logout'));
       } catch (error) {

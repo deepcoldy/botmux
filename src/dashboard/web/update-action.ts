@@ -29,6 +29,51 @@ export function updateResponseNeedsRestart(
   return body.restartRequired === true || body.changed === true;
 }
 
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function optionalText(value: unknown): boolean {
+  return value == null || typeof value === 'string';
+}
+
+/** Validate fields read directly by the two version controls. Optional metadata
+ * from newer daemons is not required to show an older version snapshot. Every
+ * field that reaches a React child, a template-literal key, or i18n
+ * interpolation is type-checked: a value like `{ toString: null }` passes a
+ * mere truthiness check but throws "Cannot convert object to primitive value"
+ * when coerced, which would crash the very card this guard keeps usable. */
+export function hasDashboardVersionData(value: unknown): boolean {
+  if (!isObject(value) || typeof value.current !== 'string' || !value.current.trim()
+    || typeof value.behind !== 'boolean'
+    || !optionalText(value.latest) || !optionalText(value.runningDaemonRestartHint)
+    || !optionalText(value.sourceReleaseBackup) || !optionalText(value.updateCommand)
+    || (value.versionLookupOk != null && typeof value.versionLookupOk !== 'boolean')
+    || !isObject(value.node) || typeof value.node.ok !== 'boolean'
+    || !optionalText(value.node.version)
+    || (value.node.required != null && typeof value.node.required !== 'number' && typeof value.node.required !== 'string')
+    || !isObject(value.installs) || typeof value.installs.multiple !== 'boolean') return false;
+
+  const capabilities = ['updateSupported', 'rollbackSupported', 'localDevInstall', 'localDevUpdatable',
+    'sourceReleaseAvailable', 'sourceReleasePending'];
+  return capabilities.every(key => value[key] == null || typeof value[key] === 'boolean')
+    && Array.isArray(value.installs.entries)
+    && value.installs.entries.every(entry => isObject(entry)
+      && typeof entry.binPath === 'string' && optionalText(entry.root))
+    && (value.cliUpdates == null || (Array.isArray(value.cliUpdates)
+      && value.cliUpdates.every(entry => isObject(entry)
+        // The dashboard only renders Codex runtime rows and every producer
+        // pins cliId to the literal 'codex' (CliRuntimeUpdateEntry). Checking
+        // it for ALL entries guarantees the `displayName ?? cliId` and
+        // `runtimeId ?? cliId` render fallbacks can never receive a coerced
+        // object. Legacy Codex rows may omit runtimeId/displayName.
+        && entry.cliId === 'codex'
+        && (typeof entry.runtimeId === 'string' || entry.runtimeId === undefined)
+        && optionalText(entry.displayName)
+        && optionalText(entry.binPath) && optionalText(entry.updateCommand)
+        && optionalText(entry.current) && optionalText(entry.latest))));
+}
+
 async function responseBody(response: Response): Promise<Record<string, unknown>> {
   const body = await response.json().catch(() => null);
   return body && typeof body === 'object' ? body as Record<string, unknown> : {};

@@ -34,6 +34,7 @@ vi.mock('../src/services/bytedcli-auth.js', () => ({
   beginBytedcliLogin: (openId: string) => beginBytedcliLogin(openId),
   bytedcliHomeFor: (openId: string) => join(tmpdir(), 'mock-bytedcli-home', openId),
   bytedcliLoginFingerprint: () => undefined,
+  bytedcliAccountBindingFingerprint: () => undefined,
   parseEnvelope: () => null,
   serializedCredentialWork: async (_openId: string, run: () => Promise<unknown>) => run(),
 }));
