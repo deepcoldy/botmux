@@ -444,6 +444,8 @@ export interface StewardConfig {
   chatId?: string;
   guideMode?: StewardGuideMode;
   guideText?: string;
+  taskBoardCard?: boolean;
+  vars?: Record<string, string>;
   /**
    * botmux 拉新群时，新群里有管家的 owner 就把管家一起拉进去（管家只是进群，不发言、不开会话），
    * 让它之后能用自己的 bot 身份在群里推进。默认开，只在关掉时写 `false`。
@@ -472,6 +474,9 @@ export interface StewardConfig {
 }
 
 export const STEWARD_GUIDE_TEXT_MAX = 20_000;
+const STEWARD_VAR_KEY = /[\p{Script=Han}A-Za-z0-9_]{1,32}/u;
+const STEWARD_VAR_KEY_EXACT = new RegExp(`^${STEWARD_VAR_KEY.source}$`, 'u');
+const STEWARD_VAR_PLACEHOLDER = new RegExp(`\\{\\{(${STEWARD_VAR_KEY.source})\\}\\}`, 'gu');
 
 /**
  * bots.json / Dashboard 写入的统一校验。等于默认（关、无群、无自定义、拉群带管家）时返回 null，
@@ -483,7 +488,7 @@ export function normalizeStewardConfig(raw: unknown):
   if (raw === null || raw === undefined) return { ok: true, value: null };
   if (typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'steward 必须是对象' };
   const r = raw as Record<string, unknown>;
-  const known = new Set(['enabled', 'chatId', 'guideMode', 'guideText', 'autoJoinNewGroups', 'autoJoinSoloGroups', 'closeHints', 'decisionCards', 'taskHints']);
+  const known = new Set(['enabled', 'chatId', 'guideMode', 'guideText', 'autoJoinNewGroups', 'autoJoinSoloGroups', 'closeHints', 'decisionCards', 'taskHints', 'taskBoardCard', 'vars']);
   const unknown = Object.keys(r).filter(k => !known.has(k));
   if (unknown.length) return { ok: false, reason: `steward 有未知字段：${unknown.join(', ')}` };
   if (r.enabled !== undefined && typeof r.enabled !== 'boolean') return { ok: false, reason: 'steward.enabled 必须是布尔值' };
@@ -501,6 +506,22 @@ export function normalizeStewardConfig(raw: unknown):
   }
   if (r.taskHints !== undefined && r.taskHints !== null && typeof r.taskHints !== 'boolean') {
     return { ok: false, reason: 'steward.taskHints 必须是布尔值' };
+  }
+  if (r.taskBoardCard !== undefined && r.taskBoardCard !== null && typeof r.taskBoardCard !== 'boolean') {
+    return { ok: false, reason: 'steward.taskBoardCard 必须是布尔值' };
+  }
+  let vars: Record<string, string> | undefined;
+  if (r.vars !== undefined) {
+    if (r.vars === null || typeof r.vars !== 'object' || Array.isArray(r.vars)) {
+      return { ok: false, reason: 'steward.vars 必须是键值对象' };
+    }
+    const entries = Object.entries(r.vars);
+    if (entries.length > 20) return { ok: false, reason: 'steward.vars 最多 20 个键' };
+    for (const [key, value] of entries) {
+      if (!STEWARD_VAR_KEY_EXACT.test(key)) return { ok: false, reason: `steward.vars 键不合法：${key}` };
+      if (typeof value !== 'string' || value.length > 2000) return { ok: false, reason: `steward.vars 的值必须是最多 2000 字符的字符串：${key}` };
+    }
+    if (entries.length) vars = Object.fromEntries(entries) as Record<string, string>;
   }
   let chatId: string | undefined;
   if (r.chatId !== undefined && r.chatId !== null && r.chatId !== '') {
@@ -534,10 +555,12 @@ export function normalizeStewardConfig(raw: unknown):
     ...(r.decisionCards === false ? { decisionCards: false } : {}),
     ...(r.closeHints === true ? { closeHints: true } : {}),
     ...(r.taskHints === true ? { taskHints: true } : {}),
+    ...(r.taskBoardCard === true ? { taskBoardCard: true } : {}),
+    ...(vars ? { vars } : {}),
   };
   if (!value.enabled && !value.chatId && !value.guideMode && !value.guideText
     && value.autoJoinNewGroups !== false && value.autoJoinSoloGroups !== true && value.closeHints !== true
-    && value.decisionCards !== false && value.taskHints !== true) {
+    && value.decisionCards !== false && value.taskHints !== true && value.taskBoardCard !== true && !value.vars) {
     return { ok: true, value: null };
   }
   return { ok: true, value };
@@ -560,6 +583,11 @@ export function stewardReady(cfg: StewardConfig | undefined): cfg is StewardConf
 /** 要不要往管家群发拍板卡片：管家可用（开关开 + 选了管家群）且没关「飞书卡片拍板」。 */
 export function stewardDecisionCardsOn(cfg: StewardConfig | undefined): cfg is StewardConfig & { chatId: string } {
   return stewardReady(cfg) && cfg.decisionCards !== false;
+}
+
+/** 私聊任务看板卡片只在管家可用并明确开启时发送。 */
+export function stewardTaskBoardCardOn(cfg: StewardConfig | undefined): cfg is StewardConfig & { chatId: string } {
+  return stewardReady(cfg) && cfg.taskBoardCard === true;
 }
 
 /** 后台巡检开着：管家开着、选了管家群（通知要有地方投）、且打开了 closeHints。 */
@@ -812,11 +840,23 @@ export function stewardGuidePreset(locale: Locale, cfg?: StewardConfig): string 
 export function composeStewardGuide(cfg: StewardConfig | undefined, locale: Locale): string {
   const preset = stewardGuidePreset(locale, cfg);
   const custom = cfg?.guideText?.trim();
-  if (!custom) return preset;
-  if (cfg?.guideMode === 'replace') return custom;
-  const cut = preset.lastIndexOf(STANDARD_HEADING[locale]);
-  const head = (cut >= 0 ? preset.slice(0, cut) : preset).trimEnd();
-  return `${head}\n\n${CUSTOM_HEADING[locale]}\n${custom}`;
+  let text: string;
+  if (!custom) text = preset;
+  else if (cfg?.guideMode === 'replace') text = custom;
+  else {
+    const cut = preset.lastIndexOf(STANDARD_HEADING[locale]);
+    const head = (cut >= 0 ? preset.slice(0, cut) : preset).trimEnd();
+    text = `${head}\n\n${CUSTOM_HEADING[locale]}\n${custom}`;
+  }
+  const missing = new Set<string>();
+  const rendered = text.replace(STEWARD_VAR_PLACEHOLDER, (match, key: string) => {
+    if (cfg?.vars && Object.hasOwn(cfg.vars, key)) return cfg.vars[key]!;
+    missing.add(key);
+    return match;
+  });
+  if (!missing.size) return rendered;
+  const names = [...missing].join(locale === 'en' ? ', ' : '、');
+  return `${rendered}\n${locale === 'en' ? `Unset variables: ${names}; ask the owner first` : `未设置的变量：${names}，先问 owner`}`;
 }
 
 /**
