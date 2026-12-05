@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   createDurableWebhookIdempotency,
   DURABLE_WEBHOOK_IDEMPOTENCY_PREFIX,
+  hashWebhookIdempotencyKey,
   parseDurableWebhookIdempotencyRecord,
 } from '../src/services/durable-webhook-idempotency.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
@@ -170,9 +171,67 @@ describe('cross-replica durable webhook idempotency', () => {
     await replicaA.settle('conn-1', 'evt-aba', firstA.reservationToken, undefined);
     await replicaA.settle('conn-1', 'evt-aba', firstA.reservationToken, 'trg_stale_a');
 
+    // Assert the clobbering window directly, BEFORE Replica B settles: the token
+    // guard must have rejected both stale writes, so B's reservation is still the
+    // live in-flight slot. The final duplicate assertion alone cannot see this —
+    // B's own later settle would overwrite any stale label and mask a missing guard.
+    const abaKeyHash = hashWebhookIdempotencyKey('conn-1', 'evt-aba');
+    const staleWindowRaw = await store.readAuxiliaryState(
+      `${DURABLE_WEBHOOK_IDEMPOTENCY_PREFIX}${abaKeyHash}`,
+    );
+    expect(staleWindowRaw).toBeDefined();
+    const staleWindow = parseDurableWebhookIdempotencyRecord(staleWindowRaw!.value, abaKeyHash);
+    expect(staleWindow.status).toBe('in_flight');
+    expect(staleWindow.reservationToken).toBe(reclaimedB.reservationToken);
+    expect(staleWindow.triggerId).toBeUndefined();
+
     // Replica B settles its real triggerId -> wins cleanly!
     await replicaB.settle('conn-1', 'evt-aba', reclaimedB.reservationToken, 'trg_real_b');
     const verify = await replicaA.inspect('conn-1', 'evt-aba', body);
     expect(verify).toEqual({ kind: 'duplicate', key: 'evt-aba', firstTriggerId: 'trg_real_b' });
+  });
+
+  it('scopes the joined ran outcome triggerId by user email across replicas', async () => {
+    const nowMs = 4_000_000;
+    const store = createTestStore(() => nowMs);
+    const replicaA = createDurableWebhookIdempotency({
+      store,
+      ownerId: 'replica-a',
+      pollIntervalMs: 15,
+      now: () => nowMs,
+    });
+    const replicaB = createDurableWebhookIdempotency({
+      store,
+      ownerId: 'replica-b',
+      pollIntervalMs: 15,
+      now: () => nowMs,
+    });
+
+    const body = Buffer.from('{"event":"join-user"}');
+
+    // Alice owns the first delivery under her identity.
+    const firstA = await replicaA.inspect('conn-1', 'evt-join-user', body, 'alice@example.com');
+    expect(firstA.kind).toBe('first');
+    if (firstA.kind !== 'first') return;
+
+    // Bob's retry of the same event lands on Replica B and parks on the cross-replica join.
+    const waiterB = await replicaB.inspect('conn-1', 'evt-join-user', body, 'bob@example.com');
+    expect(waiterB.kind).toBe('in_flight');
+    if (waiterB.kind !== 'in_flight') return;
+
+    const joined = waiterB.join();
+    setTimeout(() => {
+      void replicaA.settle('conn-1', 'evt-join-user', firstA.reservationToken, 'trg_alice_only');
+    }, 30);
+    // Different identity hash: the folded ran outcome must not carry Alice's triggerId.
+    expect(await joined).toEqual({ kind: 'ran' });
+
+    // A retry under the same identity (case-insensitive normalization) reads the echo directly.
+    const sameUser = await replicaB.inspect('conn-1', 'evt-join-user', body, 'ALICE@example.com');
+    expect(sameUser).toEqual({
+      kind: 'duplicate',
+      key: 'evt-join-user',
+      firstTriggerId: 'trg_alice_only',
+    });
   });
 });
