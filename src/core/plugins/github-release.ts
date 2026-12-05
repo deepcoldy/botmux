@@ -5,6 +5,7 @@ import { open } from 'node:fs/promises';
 import { basename } from 'node:path';
 import { githubAuthHeaders } from '../github-auth.js';
 import { requestReleaseHop, resolveHttpProxy } from '../release-download.js';
+import { redactChildEnv } from '../../utils/child-env.js';
 
 export const ALLOWED_GITHUB_RELEASE_HOSTS = new Set([
   'api.github.com',
@@ -255,6 +256,13 @@ function readGhAuthTokenAsync(): Promise<string | null> {
       execFile('gh', ['auth', 'token', '--hostname', 'github.com'], {
         timeout: 5_000,
         encoding: 'utf8',
+        env: {
+          ...redactChildEnv(process.env),
+          // gh itself is the consumer of these two credentials; everything
+          // unrelated, including the Dashboard-only peer key, stays out.
+          ...(process.env.GITHUB_TOKEN ? { GITHUB_TOKEN: process.env.GITHUB_TOKEN } : {}),
+          ...(process.env.GH_TOKEN ? { GH_TOKEN: process.env.GH_TOKEN } : {}),
+        },
       }, (error, stdout) => {
         resolve(error ? null : String(stdout).trim() || null);
       });

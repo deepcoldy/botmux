@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { shellProbeCacheTtlMs } from '../../src/desktop/main/external-runtime.js';
+import { shellProbeCacheTtlMs } from '../../src/desktop/host/external-runtime.js';
 
 /**
- * Regression for the 5s state-poll amplification in the Electron fleet-owner
- * path: `createElectronFleetOwner` calls `probeShellPathEnv()` on every poll,
+ * Regression for the 5s state-poll amplification in the desktop host
+ * path: `probeShellPathEnv()` runs on every poll,
  * and the shared probe cache used to grant the 5-minute TTL only when the
  * shell's `which -a botmux` found a bin. A source checkout or an
  * absolute-path owner can recover a valid shell PATH while finding no

@@ -409,7 +409,7 @@ function signedReadinessHarness() {
     pendingMessages: [], pendingRawInputs: [], pendingAdoptMessages: [], pendingSessionRename: null, pendingInjections: [],
     ptyOutputGeneration: { snapshot: () => 1 }, queuedTypeAheadTurns: [], promptReadyEdges: 0,
     decideQueuedReadyTransition: () => ({ releaseActiveTurnAuthority: false, advanceQueuedTurn: false }),
-    inflightInputs: { onTurnComplete: vi.fn() }, backgroundTaskTracker: { pendingTurnAgents: () => 0 },
+    inflightInputs: { onTurnComplete: vi.fn(), takeStartedCarryOver: () => [] }, backgroundTaskTracker: { pendingTurnAgents: () => 0 },
     freshnessInputQueue: { onPromptReady: () => 'continue' }, bridgeQueue: { cliQueueDrained: vi.fn() },
     readyGate: { shouldHold: () => false },
   });

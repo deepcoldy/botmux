@@ -92,6 +92,7 @@ vi.mock('../src/services/traex-transcript.js', () => ({
 
 vi.mock('../src/services/pi-transcript.js', () => ({
   findPiTranscriptBySessionId: vi.fn(() => undefined),
+  piPreviousTranscriptDir: vi.fn(() => undefined),
 }));
 
 vi.mock('../src/services/aiden-checkpoints.js', () => ({
@@ -926,7 +927,7 @@ describe('getSessionTokenUsage', () => {
       out: 6,
     });
     expect(findTraexSessionIdByBotmuxSessionId).toHaveBeenCalledWith('botmux-sid');
-    expect(findTraexRolloutBySessionId).toHaveBeenCalledWith('mapped-traex-sid');
+    expect(findTraexRolloutBySessionId).toHaveBeenCalledWith('mapped-traex-sid', undefined);
   });
 
   it('reports TraeX rollouts via the codex fold, capturing the turn_context model', () => {
@@ -968,7 +969,7 @@ describe('getSessionTokenUsage', () => {
       turns: 0,
       model: 'openrouter-1',
     });
-    expect(findTraexRolloutBySessionId).toHaveBeenCalledWith('traex-sid');
+    expect(findTraexRolloutBySessionId).toHaveBeenCalledWith('traex-sid', undefined);
   });
 
   it('clamps Codex cache buckets to raw input before deriving uncached input', () => {
@@ -1032,7 +1033,7 @@ describe('getSessionTokenUsage', () => {
       turns: 1,
       model: 'claude-sonnet-4-20250514',
     });
-    expect(findPiTranscriptBySessionId).toHaveBeenCalledWith('pi-sid', '/tmp');
+    expect(findPiTranscriptBySessionId).toHaveBeenCalledWith('pi-sid', '/tmp', undefined, undefined);
   });
 
   it('reports Pi context usage without window when models.json is unavailable', () => {

@@ -138,7 +138,7 @@ export async function recordZcodeLifecycle(input: {
     marker.lastStopAt = updatedAt;
   }
 
-  // Electron/Windows rename over an existing file can fail transiently; retry once.
+  // Windows rename over an existing file can fail transiently; retry once.
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
   await writeFile(temporary, `${JSON.stringify(marker)}\n`, { encoding: 'utf8', mode: 0o600 });
   await rename(temporary, file);

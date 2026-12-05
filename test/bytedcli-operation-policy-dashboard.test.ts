@@ -49,8 +49,58 @@ async function panel(initial:any, status:any, presets:any={presets:[],issues:[]}
   function Harness(){const [bot,setBot]=React.useState<any>({larkAppId:'cli_dashboard_policy',triggerUserAuth:initial});return React.createElement(TriggerUserAuthSection,{bot,patchBot:(_id,patch)=>setBot((old:any)=>({...old,...patch}))});}
   let renderer!:TestRenderer.ReactTestRenderer;await act(async()=>{renderer=TestRenderer.create(React.createElement(Harness));});
   const control=(action:string)=>renderer.root.findByProps({'data-action':action});
-  return {requests,reads,renderer,control,close:async()=>{await act(async()=>renderer.unmount());}};
+  const search=async(value:string)=>{await act(async()=>control('bytedcli-policy-search').props.onChange({currentTarget:{value}}));};
+  const visible=()=>renderer.root.findAllByType('select')
+    .map(select=>String(select.props['data-action']??'')).filter(action=>action.startsWith('bytedcli-policy-'))
+    .map(action=>action.slice('bytedcli-policy-'.length));
+  return {requests,reads,renderer,control,search,visible,close:async()=>{await act(async()=>renderer.unmount());}};
 }
+it('starts with 20 commands and reveals each next batch without changing stored rules',async()=>{
+ const p=await panel(full,summary());try{
+  const all=BYTEDCLI_OPERATION_CATALOG.filter(row=>row.effect==='read'||row.effect==='write').map(row=>row.id);
+  expect(p.visible()).toEqual(all.slice(0,20));
+  await act(async()=>p.control('bytedcli-policy-show-more').props.onClick());
+  expect(p.visible()).toEqual(all.slice(0,40));
+  while(p.renderer.root.findAllByProps({'data-action':'bytedcli-policy-show-more'}).length){
+   await act(async()=>p.control('bytedcli-policy-show-more').props.onClick());
+  }
+  expect(p.visible()).toEqual(all);
+  await p.search('codebase');
+  await p.search('');
+  expect(p.visible()).toEqual(all.slice(0,20));
+  await act(async()=>p.control('bytedcli-policy-show-more').props.onClick());
+  await act(async()=>p.control('bytedcli-policy-filter-machine').props.onClick());
+  expect(p.visible()).toEqual(['codebase.mr.list']);
+  await act(async()=>p.control('bytedcli-policy-filter-all').props.onClick());
+  expect(p.visible()).toEqual(all.slice(0,20));
+  expect(p.requests).toEqual([]);
+ }finally{await p.close();}
+});
+it('searches the full catalog and custom commands, combines identity filters and preserves hidden rules on edits',async()=>{
+ const customCommands=[{path:['new-service','inspect'],rule:'machine'}];
+ const initial=parseTriggerUserAuthConfig({...full,bytedcliOperationPolicy:{...full.bytedcliOperationPolicy,customCommands}})!;
+ const p=await panel(initial,summary(initial));try{
+  expect(p.visible()).not.toContain('codebase.mr.list');
+  await p.search('  BYTEDCLI  CODEBASE MR LIST  ');
+  expect(p.visible()).toEqual(['codebase.mr.list']);
+  expect(p.control('bytedcli-policy-codebase.mr.list').props.value).toBe('machine');
+  await act(async()=>p.control('bytedcli-policy-codebase.mr.list').props.onChange({currentTarget:{value:'actor'}}));
+  expect(p.requests[0].bytedcliOperationPolicy).toEqual({...initial.bytedcliOperationPolicy,rules:{'codebase.mr.list':'actor','codebase.mr.close':'deny'}});
+  await act(async()=>p.control('bytedcli-policy-filter-machine').props.onClick());
+  expect(p.visible()).toEqual([]);
+  expect(p.control('bytedcli-policy-empty')).toBeDefined();
+  await p.search('NEW-SERVICE inspect');
+  expect(p.visible()).toEqual(['custom.new-service.inspect']);
+  await act(async()=>p.control('bytedcli-policy-filter-all').props.onClick());
+  await p.search('codebase.mr.close');
+  expect(p.visible()).toEqual(['codebase.mr.close']);
+  await p.search('manual_check');
+  expect(p.visible()).toEqual(['api-test.rpc-call.picko-troubleshoot','api-test.rpc-call.picko-troubleshoot-ticket']);
+  await p.search('no-such-command');
+  expect(p.visible()).toEqual([]);
+  expect(p.renderer.root.findAllByProps({'data-action':'bytedcli-policy-show-more'})).toHaveLength(0);
+ }finally{await p.close();}
+});
 it('keeps host Git pushes personal while allowing an explicit administrator denial',async()=>{
  const p=await panel(full,summary());try{
   const push=p.control('bytedcli-policy-git.push');
@@ -63,6 +113,7 @@ it('keeps host Git pushes personal while allowing an explicit administrator deni
 });
 it('command controls expose true effect and the global floor; writes expose explicit machine exceptions',async()=>{
  const p=await panel(full,summary());try{
+  await p.search('codebase');
   const read=p.control('bytedcli-policy-codebase.mr.list');expect(read.props.value).toBe('machine');
   expect(p.control('bytedcli-effective-codebase.mr.list').props['data-identity']).toBe('actor');
   expect(p.control('bytedcli-effective-codebase.repo.list').props['data-enabled']).toBe(false);
@@ -91,7 +142,7 @@ it('identity tabs filter explicit Bot rules and filtered edits preserve hidden r
  try{
   const all=p.control('bytedcli-policy-filter-all');expect(all.props['aria-selected']).toBe(true);
   const total=BYTEDCLI_OPERATION_CATALOG.filter(row=>row.effect==='read'||row.effect==='write').length;
-  expect(visible()).toHaveLength(total);expect(text(all)).toContain(`(${total})`);
+  expect(visible()).toHaveLength(20);expect(text(all)).toContain(`(${total})`);
   await act(async()=>p.control('bytedcli-policy-filter-machine').props.onClick());
   expect(visible()).toEqual(['codebase.mr.list']);expect(text(p.control('bytedcli-policy-filter-machine'))).toContain('(1)');
   expect(p.control('bytedcli-effective-codebase.mr.list').props['data-identity']).toBe('actor');
@@ -106,7 +157,9 @@ it('identity tabs filter explicit Bot rules and filtered edits preserve hidden r
   expect(visible().sort()).toEqual(['codebase.mr.files','codebase.mr.list']);
   expect(text(p.control('bytedcli-policy-filter-machine'))).toContain('(2)');
   await act(async()=>p.control('bytedcli-policy-filter-all').props.onClick());
-  expect(visible()).toHaveLength(total);expect(visible()).toContain('codebase.mr.close');expect(visible()).toContain('codebase.repo.list');
+  expect(visible()).toHaveLength(20);
+  await p.search('codebase');
+  expect(visible()).toContain('codebase.mr.close');expect(visible()).toContain('codebase.repo.list');
  }finally{await p.close();}
 });
 it('creates an undeclared command even with a fully configured catalog and preserves identity settings', async()=>{
@@ -237,6 +290,7 @@ it('failed custom saves roll back and retain the draft', async()=>{
 it('old hosts block custom creation while still allowing built-in rule editing',async()=>{
  const status={...summary(),customCommandsSupported:undefined};
  const p=await panel(full,status);try{
+  await p.search('codebase');
   expect(p.control('bytedcli-rule-add').props.disabled).toBe(true);
   await act(async()=>p.control('bytedcli-rule-add').props.onClick());expect(p.renderer.root.findAllByProps({'data-action':'bytedcli-rule-form'})).toHaveLength(0);
   await act(async()=>p.control('bytedcli-policy-codebase.mr.close').props.onChange({currentTarget:{value:'actor'}}));
@@ -247,10 +301,12 @@ it('built-in edits and identity mode changes retain custom commands; failed dele
  const customCommands=[{path:['new-service','inspect'],rule:'machine'}];
  const initial={...full,bytedcliOperationPolicy:{...config(full.bytedcliOperationPolicy!.rules),customCommands}};
  const p=await panel(initial,summary(initial));try{
+  await p.search('codebase');
   await act(async()=>p.control('bytedcli-policy-codebase.mr.close').props.onChange({currentTarget:{value:'actor'}}));
   expect(p.requests.at(-1).bytedcliOperationPolicy.customCommands).toEqual(customCommands);
   await act(async()=>p.control('cli-identity-mode-machine').props.onClick());expect(p.requests.at(-1).bytedcliOperationPolicy.customCommands).toEqual(customCommands);
-  await act(async()=>p.control('cli-identity-mode-mixed').props.onClick());expect(p.control('bytedcli-custom-row-new-service inspect')).toBeDefined();
+  await act(async()=>p.control('cli-identity-mode-mixed').props.onClick());
+  await p.search('');expect(p.control('bytedcli-custom-row-new-service inspect')).toBeDefined();
  }finally{await p.close();}
  const failed=await panel(initial,summary(initial),undefined,true);try{
   await act(async()=>failed.control('bytedcli-custom-delete-new-service inspect').props.onClick());
@@ -285,6 +341,7 @@ it('switching between three modes preserves command rules and hidden identity se
   await act(async()=>p.control('cli-identity-mode-mixed').props.onClick());
   expect(p.requests.at(-1)).toMatchObject(full);
   expect(p.control('bytedcli-policy-state').props['data-state']).toBe('ready');
+  await p.search('codebase');
   expect(p.control('bytedcli-policy-codebase.mr.list').props.value).toBe('machine');
  }finally{await p.close();}
 });
@@ -333,6 +390,7 @@ it('mixed mode refreshes host rules after the policy save has committed',async()
  try{
   await act(async()=>p.control('cli-identity-mode-mixed').props.onClick());
   expect(p.control('cli-identity-mode-mixed').props['aria-checked']).toBe(true);
+  await p.search('codebase');
   expect(p.control('bytedcli-policy-codebase.mr.list').props.disabled).toBe(true);
   await act(async()=>commit());
   expect(p.control('bytedcli-policy-state').props['data-state']).toBe('ready');
@@ -350,6 +408,7 @@ it('failed mode changes roll back to machine with all saved rules hidden',async(
 });
 it.each([{label:'old daemon',status:undefined},{label:'v1 daemon',status:{...summary(),schema:'botmux.bytedcli-operation-policy-status.v1'}},{label:'unknown catalog',status:{...summary(),catalogVersion:'old'}},{label:'invalid global',status:{...summary(),global:{state:'invalid',revision:'invalid',errorCode:'operation_policy_invalid'}}}])('unavailable or invalid host state blocks rule saves but permits emergency disable ($label)',async ({status})=>{
  const p=await panel(full,status);try{
+  await p.search('codebase');
   const select=p.control('bytedcli-policy-codebase.mr.list');expect(select.props.disabled).toBe(true);
   expect(p.control('bytedcli-rule-add').props.disabled).toBe(true);
   await act(async()=>p.control('bytedcli-rule-add').props.onClick());
@@ -449,6 +508,7 @@ it('writes saved by the real HTTP route keep machine effect and migrate valid le
 });
 it('global actor floors remain visible when a write row saves machine',async()=>{
  const p=await panel(full,summary(full,{'codebase.mr.close':'actor'}));try{
+  await p.search('codebase');
   await act(async()=>p.control('bytedcli-policy-codebase.mr.close').props.onChange({currentTarget:{value:'machine'}}));
   expect(p.requests.at(-1).bytedcliOperationPolicy.rules['codebase.mr.close']).toBe('machine');
   expect(p.control('bytedcli-effective-codebase.mr.close').props['data-identity']).toBe('actor');
@@ -464,6 +524,7 @@ it('renders external plugin presets, applies only a source reference and keeps g
  const presets=installSupportPreset(),row=presets.presets[0]!;
  const p=await panel(full,summary(full,{'codebase.mr.close':'actor'}),presets);
  try{
+  await p.search('codebase');
   const buttons=p.renderer.root.findAllByProps({'data-action':'bytedcli-policy-plugin-preset'});expect(buttons).toHaveLength(1);
   await act(async()=>buttons[0]!.props.onClick());
   expect(p.requests).toEqual([{bytedcliOperationPreset:{pluginId:'support',presetId:'support',revision:row.revision}}]);
@@ -481,6 +542,7 @@ it('has no built-in business preset when no enabled plugin contributes one',asyn
 it('a stale preset application keeps the current rules and does not retry the write',async()=>{
  const presets=installSupportPreset(),p=await panel(full,summary(),presets,true);
  try{
+  await p.search('codebase');
   await act(async()=>p.control('bytedcli-policy-plugin-preset').props.onClick());
   expect(p.requests).toHaveLength(1);expect(p.control('bytedcli-policy-codebase.mr.close').props.value).toBe('deny');
  }finally{await p.close();removeInstalledPlugin('support');}
@@ -542,6 +604,7 @@ it('same-path RPC rules have distinct visible and accessible identities and save
  const p=await panel(initial,summary(initial,{[ids[0]!]: 'actor'}));
  const text=(node:any):string=>typeof node==='string'?node:(node.children??[]).map(text).join(' ');
  try {
+  await p.search('api-test rpc-call');
   const controls=ids.map(id=>{
    const named=p.renderer.root.findAllByType('select').filter(select=>String(select.props['aria-label']??'').includes(id));
    expect(named).toHaveLength(1);

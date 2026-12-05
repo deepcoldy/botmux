@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { PersistentBackendTarget } from '../adapters/backend/types.js';
+import { terminalViewerHoldsWorker } from './terminal-viewer-presence.js';
 import type { DaemonSession } from './types.js';
 import {
   cliReportsTurnTerminals,
@@ -8,6 +9,7 @@ import {
   hasUnsettledAcceptedInput,
   isSessionTransferring,
   latestUnsettledAcceptedInput,
+  protectedMcpCallHoldUntil,
   suspendWorker,
   suspendWorkerAsync,
 } from './worker-pool.js';
@@ -19,6 +21,7 @@ import {
   persistentBackendTargetKey,
 } from './persistent-backend.js';
 import { tryWithBotTurnMutation } from './bot-turn-mutation-gate.js';
+import { controllerForSession } from './session-controller.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
 import { logger } from '../utils/logger.js';
 import { hasDurableIngressWaiting } from './durable-ingress-wait.js';
@@ -143,6 +146,12 @@ export interface IdleAgeSweepOptions {
   maxCandidates?: number;
   /** Checked before each candidate (daemon shutdown fence). */
   shouldAbort?: () => boolean;
+  /** Policy-specific live proof checked after the last yield and immediately before suspension. */
+  recheckBeforeSuspend?: (ds: DaemonSession) => boolean;
+  /** Collect newly scheduled primary suspensions. A timeout waits outside the bot gate. */
+  primaryConfirmation?: {
+    timeoutMs?: number;
+  };
 }
 
 export interface IdleAgeSweepFailure {
@@ -370,12 +379,12 @@ function expectedReleasedProcessTypes(ds: DaemonSession, backendType: string): s
  * never proposed. Selection uses daemon-owned runtime state, not `botmux list`
  * process guesses.
  */
-function strictIdleCandidateState(ds: DaemonSession, olderThanMs: number, now: number) {
+function strictIdleCandidateState(ds: DaemonSession, olderThanMs: number, now: number, workerReady = ds.workerReady === true) {
   if (!Number.isFinite(olderThanMs) || olderThanMs <= 0 || !Number.isFinite(now) || now <= 0) return;
   if (ds.session.status !== 'active' || ds.adoptedFrom || ds.session.adoptedFrom
     || ds.initConfig?.adoptMode || ds.session.locked === true
     || getSessionPersistentBackendType(ds) === undefined
-    || ds.workerReady !== true || ds.lastScreenStatus !== 'idle'
+    || !workerReady || ds.lastScreenStatus !== 'idle'
     || hasUnsettledIdleSuspendState(ds)) return;
   const lastActivityAt = conservativeIdleActivityAt(ds);
   if (lastActivityAt === undefined || lastActivityAt > now || now - lastActivityAt < olderThanMs) return;
@@ -510,6 +519,7 @@ export async function suspendSelectedIdleCandidatesAsync(
   selectIds: ReadonlySet<string> | undefined,
   opts: IdleAgeSweepOptions,
   yieldBetweenCandidates: () => Promise<void> = () => new Promise<void>(resolve => setImmediate(resolve)),
+  observePrimary?: (candidate: IdleSuspendCandidate, confirmation: Promise<boolean>) => void,
 ): Promise<IdleAgeSweepResult> {
   const reason = opts.reason ?? 'idle_timeout';
   const maxCandidates = opts.maxCandidates !== undefined && Number.isFinite(opts.maxCandidates)
@@ -529,25 +539,45 @@ export async function suspendSelectedIdleCandidatesAsync(
     await yieldBetweenCandidates();
     if (opts.shouldAbort?.()) break;
     const { candidate, ds } = target;
-    const stillEligible = stillOwnsLiveWorker(activeSessions, target)
-      && isUniqueLiveWorkerRepresentative(activeSessions, target)
-      && (selectIds === undefined || selectIds.has(target.sessionId))
-      && strictIdleCandidateState(ds, opts.olderThanMs, opts.now ?? Date.now());
+    const stillEligible = (workerReady?: boolean) => {
+      const current = stillOwnsLiveWorker(activeSessions, target)
+        && isUniqueLiveWorkerRepresentative(activeSessions, target)
+        && (selectIds === undefined || selectIds.has(target.sessionId))
+        && strictIdleCandidateState(ds, opts.olderThanMs, opts.now ?? Date.now(), workerReady);
+      return !!current && isDeepStrictEqual(current.backend, target.backing);
+    };
     // The same worker can publish a new backing address over IPC. Leave it
     // for the next sweep rather than suspend that target with the old preview.
-    if (!stillEligible || !isDeepStrictEqual(stillEligible.backend, target.backing)) {
+    if (!stillEligible()) {
       failures.push({ candidate, error: 'session_changed' });
       continue;
     }
+    const recheck = opts.recheckBeforeSuspend;
+    const ownsAtEffect = recheck && ((operationId?: string) => {
+      if (operationId) {
+        // A primary intent can outlive the turn-drain callback. Its own
+        // operation masks workerReady while the same Worker is still online.
+        const controller = controllerForSession(ds);
+        const state = controller?.store.read(controller.ref);
+        const workerOnline = state?.activeOperationId === operationId && state.workerOnline;
+        if (opts.shouldAbort?.() || !stillEligible(workerOnline)) return false;
+      }
+      return recheck(ds);
+    });
     try {
-      if (suspendWorker(ds, reason)) {
+      let observing = false;
+      const onPrimary = (observePrimary || opts.primaryConfirmation) && ((confirmation: Promise<boolean>) => {
+        observing = true;
+        observePrimary?.(candidate, confirmation);
+      });
+      if (suspendWorker(ds, reason, ownsAtEffect, undefined, onPrimary)) {
         suspended.push({
           ...candidate,
           backingReleased: true,
           workerRetirementRequested: true,
         });
       }
-      else failures.push({ candidate, error: 'suspend_refused' });
+      else if (!observing) failures.push({ candidate, error: 'suspend_refused' });
     } catch (error) {
       failures.push({ candidate, error: 'suspend_failed' });
       logger.error(
@@ -572,31 +602,63 @@ export function sweepIdleWorkersByAgeAfterTurnDrain(
 }
 
 /** Mutation-gated variant for CPU / host-pressure policies that act on a
- *  subset of the strict candidates. Returns null when the bot gate stayed busy;
- *  the caller retries on the next sampling tick. */
-export function suspendSelectedIdleCandidatesAfterTurnDrain(
+ *  subset of the strict candidates. Returns null when the bot gate or deferred
+ *  confirmation is unavailable, so the caller can retry on the next sample. */
+export async function suspendSelectedIdleCandidatesAfterTurnDrain(
   larkAppId: string,
   activeSessions: Map<string, DaemonSession>,
   selectIds: ReadonlySet<string> | undefined,
   opts: IdleAgeSweepOptions,
 ): Promise<IdleAgeSweepResult | null> {
-  return tryWithBotTurnMutation(
-    larkAppId,
-    opts.mutationAcquireTimeoutMs ?? IDLE_WORKER_SWEEP_MUTATION_ACQUIRE_TIMEOUT_MS,
-    () => suspendSelectedIdleCandidatesAsync(activeSessions, selectIds, opts),
-  ).then(result => result.acquired ? result.value : null);
+  const acquireTimeoutMs = opts.mutationAcquireTimeoutMs ?? IDLE_WORKER_SWEEP_MUTATION_ACQUIRE_TIMEOUT_MS;
+  const confirmationTimeoutMs = opts.primaryConfirmation?.timeoutMs;
+  if (confirmationTimeoutMs === undefined) {
+    const result = await tryWithBotTurnMutation(larkAppId, acquireTimeoutMs,
+      () => suspendSelectedIdleCandidatesAsync(activeSessions, selectIds, opts));
+    return result.acquired ? result.value : null;
+  }
+
+  const pending: Array<{ candidate: IdleSuspendCandidate; confirmed?: boolean }> = [];
+  const confirmations: Promise<void>[] = [];
+  const initial = await tryWithBotTurnMutation(larkAppId, acquireTimeoutMs,
+    () => suspendSelectedIdleCandidatesAsync(activeSessions, selectIds, opts, undefined, (candidate, confirmation) => {
+      const entry: typeof pending[number] = { candidate };
+      pending.push(entry);
+      confirmations.push(confirmation.then(confirmed => { entry.confirmed = confirmed; }, () => {}));
+    }));
+  if (!initial.acquired) return null;
+  if (pending.length === 0) return initial.value;
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([Promise.all(confirmations),
+      new Promise<void>(resolve => { timer = setTimeout(resolve, confirmationTimeoutMs); timer.unref?.(); })]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+
+  const { suspended, failures } = initial.value;
+  for (const { confirmed, candidate } of pending) {
+    if (confirmed === true) suspended.push({ ...candidate, backingReleased: true, workerRetirementRequested: true });
+    else if (confirmed === false) failures.push({ candidate, error: 'suspend_refused' });
+  }
+  // An unconfirmed pass may still have freed memory. Retry on the next sample
+  // instead of treating uncertainty as a zero-result pass and starting cooldown.
+  return suspended.length === 0 && pending.some(entry => entry.confirmed === undefined) ? null : initial.value;
 }
 
 interface UnsettledTurnHold {
   /** What is still outstanding. */
-  waitingOn: 'final_delivery' | 'turn_terminal';
-  /** When the wait began; the hold ends at `since + graceMs`. */
-  since: number;
-  graceMs: number;
+  waitingOn: 'final_delivery' | 'turn_terminal' | 'protected_mcp_call';
+  /** Existing waits have a start; protected calls already carry an absolute bound. */
+  since?: number;
+  until: number;
 }
 
 /**
  * Why reclaiming this session now could lose the reply to its last turn:
+ *  - an admitted protected MCP call is still running, up to its original
+ *    absolute deadline; or
  *  - the daemon is still delivering a final answer: a suspend makes the
  *    delivery's ownership re-check fail before its next Lark write, and the
  *    answer is dropped; or
@@ -609,20 +671,22 @@ interface UnsettledTurnHold {
  * e.g. after an explicit `botmux send`). Each wait is bounded, so a stuck
  * delivery or bridge cannot keep the session live.
  */
-function unsettledTurnHold(ds: DaemonSession): UnsettledTurnHold | undefined {
+function unsettledTurnHold(ds: DaemonSession, now: number): UnsettledTurnHold | undefined {
+  const deadlineMs = protectedMcpCallHoldUntil(ds, now);
+  if (deadlineMs !== undefined) {
+    // Use the admitted call's absolute deadline, never a renewed grace period.
+    return { waitingOn: 'protected_mcp_call', until: deadlineMs };
+  }
   const deliverySince = oldestFinalOutputDeliveryStartedAt(ds);
   if (deliverySince !== undefined) {
-    return { waitingOn: 'final_delivery', since: deliverySince, graceMs: FINAL_DELIVERY_RECLAIM_GRACE_MS };
+    return { waitingOn: 'final_delivery', since: deliverySince, until: deliverySince + FINAL_DELIVERY_RECLAIM_GRACE_MS };
   }
   if (!cliReportsTurnTerminals(ds)) return undefined;
   const latest = latestUnsettledAcceptedInput(ds);
   if (!latest) return undefined;
   // A turn that never showed as working keeps an old idle edge.
-  return {
-    waitingOn: 'turn_terminal',
-    since: Math.max(ds.idleSinceAt ?? 0, latest.at),
-    graceMs: UNSETTLED_TURN_RECLAIM_GRACE_MS,
-  };
+  const since = Math.max(ds.idleSinceAt ?? 0, latest.at);
+  return { waitingOn: 'turn_terminal', since, until: since + UNSETTLED_TURN_RECLAIM_GRACE_MS };
 }
 
 /** Holds already logged, so repeated sweeps log a hold and its expiry once. */
@@ -635,23 +699,22 @@ const loggedUnsettledHold = new WeakMap<DaemonSession, string>();
  * reply settles).
  */
 export function unsettledReplyHoldUntil(ds: DaemonSession, now: number = Date.now()): number | undefined {
-  const hold = unsettledTurnHold(ds);
+  const hold = unsettledTurnHold(ds, now);
   if (!hold) return undefined;
-  const until = hold.since + hold.graceMs;
-  return now < until ? until : undefined;
+  return now < hold.until ? hold.until : undefined;
 }
 
 function holdsReclaimForUnsettledTurn(ds: DaemonSession, now: number): boolean {
-  const hold = unsettledTurnHold(ds);
+  const hold = unsettledTurnHold(ds, now);
   if (!hold) return false;
-  const expired = now - hold.since >= hold.graceMs;
-  const logKey = `${hold.waitingOn}:${hold.since}:${expired}`;
+  const expired = now >= hold.until;
+  const logKey = `${hold.waitingOn}:${hold.until}:${expired}`;
   if (loggedUnsettledHold.get(ds) !== logKey) {
     loggedUnsettledHold.set(ds, logKey);
     if (expired) {
       logger.warn(
         `[idle-worker-sweeper] session=${ds.session.sessionId} still waiting on ${hold.waitingOn} `
-        + `after ${Math.round((now - hold.since) / 1000)}s; no longer holding reclaim`,
+        + `after ${Math.round((now - (hold.since ?? hold.until)) / 1000)}s; no longer holding reclaim`,
       );
     } else {
       logger.info(`[idle-worker-sweeper] holding reclaim of session=${ds.session.sessionId}: waiting on ${hold.waitingOn}`);
@@ -788,7 +851,7 @@ export function sweepIdleWorkers(
     // fills the count backfill while still over cap (TTL suspensions lower
     // liveCount too, so the cap may be reached early). `continue` (not break):
     // later TTL-due entries must still be visited.
-    if (!isTtl && (cap <= 0 || liveCount <= cap)) continue;
+    if (!isTtl && (cap <= 0 || liveCount <= cap || terminalViewerHoldsWorker(ds.worker, now))) continue;
     const reason = isTtl ? IDLE_TTL_REASON : 'live_worker_cap';
     if (!suspendWorker(ds, reason)) continue;
     suspended.push({ sessionId: ds.session.sessionId, reason });
@@ -823,7 +886,7 @@ export async function sweepIdleWorkersAsync(
     if (!stillOwnsLiveWorker(activeSessions, target)
       || !canReclaimIdleWorker(candidate, opts.now ?? Date.now())) continue;
     const isTtl = idleTtlExpiredNow(candidate, opts);
-    if (!isTtl && (cap <= 0 || !exceedsLiveWorkerCap(activeSessions, cap))) continue;
+    if (!isTtl && (cap <= 0 || !exceedsLiveWorkerCap(activeSessions, cap) || terminalViewerHoldsWorker(candidate.worker, opts.now ?? Date.now()))) continue;
     const reason = isTtl ? IDLE_TTL_REASON : 'live_worker_cap';
     if (!suspendAutomaticCandidate(candidate, reason, 'cap_ttl')) continue;
     suspended.push({ sessionId: candidate.session.sessionId, reason });

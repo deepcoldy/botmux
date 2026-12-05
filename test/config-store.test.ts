@@ -2,7 +2,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, writeFileSync, statSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readRawConfig, writeRawConfigAtomic, findEntryIndex } from '../src/services/config-store.js';
+import { readRawConfig, writeRawConfigAtomic, findEntryIndex, rmwBotEntry } from '../src/services/config-store.js';
+import { registerAwaySummaryFocusRevocationHandler } from '../src/services/away-summary-focus-revocation.js';
 
 let dir: string; let cfg: string;
 beforeEach(() => {
@@ -39,6 +40,25 @@ describe('config-store', () => {
     await expect(writeRawConfigAtomic(cfg, [{ larkAppId: 'a1', sandboxNetworkPolicy: policy, sandbox: false }])).rejects.toThrow('sandbox_network_policy_requires_local_pty_oncall');
     await expect(writeRawConfigAtomic(cfg, [{ larkAppId: 'a1', sandboxNetworkPolicy: { ...policy, proxy: 'http://example.org' }, sandbox: true }])).rejects.toThrow('invalid_sandbox_network_policy');
     expect(readFileSync(cfg, 'utf8')).toBe(before);
+  });
+
+  it('keeps live recap revocation ahead of a failing post-rename hook', async () => {
+    const raw = await readRawConfig(cfg);
+    raw[0].replyCardRecap = true;
+    writeFileSync(cfg, JSON.stringify(raw));
+    const events: string[] = [];
+    const dispose = registerAwaySummaryFocusRevocationHandler(appId => { events.push(`notify:${appId}`); });
+    try {
+      await expect(rmwBotEntry('a1', entry => {
+        delete entry.replyCardRecap;
+        return { write: true, result: null };
+      }, {
+        path: cfg,
+        onCommitted: () => { events.push('hook'); throw new Error('fixture hook failure'); },
+      })).rejects.toThrow('fixture hook failure');
+      expect(events).toEqual(['notify:a1', 'hook']);
+      expect((await readRawConfig(cfg))[0]).not.toHaveProperty('replyCardRecap');
+    } finally { dispose(); }
   });
 
   it('findEntryIndex matches by larkAppId', async () => {

@@ -1,3 +1,4 @@
+import { DutySessionsPage } from './duty-sessions-page.js';
 import type React from 'react';
 import { useEffect, useState } from 'react';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
@@ -17,9 +18,15 @@ function AgentWorkbenchRoutePage(): React.JSX.Element {
   const route = parseWorkbenchHash(window.location.hash);
   const initialSessionId = route?.surface === 'main' ? route.sessionId : null;
   const linkedSession = useWorkbenchLinkedSession(initialSessionId, snapshot);
-  return (
+  const sessions = [...snapshot.sessions.values()] as WorkbenchSessionRow[];
+  const canGuide = ui.authed || ui.workbenchCapabilities.canRequestGuidance;
+  if (new URLSearchParams(location.search).get('duty') === '1') {
+    return canGuide ? <DutySessionsPage sessions={sessions} /> : <p>请使用值班管理身份打开此页面。</p>;
+  }
+  return (<>
+    {canGuide && <a className="wg-entry" href="?duty=1#/agent-workbench">值班会话</a>}
     <AgentWorkbenchView
-      sessions={[...snapshot.sessions.values()] as WorkbenchSessionRow[]}
+      sessions={sessions}
       online={snapshot.online}
       authenticated={ui.workbenchAuthed}
       // P1-4：写操作入口（定位/接管/交互）各看服务端投影的对应布尔，不再由
@@ -33,7 +40,7 @@ function AgentWorkbenchRoutePage(): React.JSX.Element {
       locale="zh-CN"
       now={now}
     />
-  );
+  </>);
 }
 
 export function renderAgentWorkbenchPage(root: HTMLElement): PageDisposer {

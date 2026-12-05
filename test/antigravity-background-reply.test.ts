@@ -1,0 +1,623 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { appendFileSync, existsSync, readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { AntigravityBackgroundReplyPreview, antigravityPreviewSuppressedByFinalSend, isAntigravityBackgroundReply } from '../src/services/antigravity-background-reply.js';
+import { drainAntigravityTranscript, hasAntigravityPendingTasks } from '../src/services/antigravity-transcript.js';
+import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
+import { createAntigravityAdapter, isAntigravityInterruptedScreen, parseAntigravityFooterCounts, parseAntigravityFooterEvidence, parseAntigravityFooterSubagents } from '../src/adapters/cli/antigravity.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+
+afterEach(() => vi.useRealTimers());
+
+function rig() {
+  const root = mkdtempSync(join(tmpdir(), 'agy-background-reply-'));
+  const path = join(root, 'transcript.jsonl');
+  const markerPath = join(root, 'turn-sends.jsonl');
+  const queue = new CodexBridgeQueue();
+  const scope: Record<string, any> = {
+    structuredBridgeIs: (id: string) => id === 'antigravity',
+    antigravityPendingRebind: false,
+    antigravityBridgeState: () => scope.state,
+    state: {},
+    hasAntigravityPendingTasks,
+    antigravityBackgroundReplyPreview: new AntigravityBackgroundReplyPreview(),
+    codexBridgeFallbackActive: () => true,
+    sessionId: 'sid-background',
+    replyDeliveryMode: () => 'send',
+    bridgeMarkerPath: () => markerPath,
+    closeRequested: false,
+    existsSync, readFileSync,
+    codexBridgeQueue: queue,
+    codexBridgeOffset: 0,
+    codexBridgePendingTail: '',
+    backend: {},
+    backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+    cliAdapter: createAntigravityAdapter(),
+    screen: '>\n────────\n? for shortcuts · 1 task(s) · /tasks',
+    captureAntigravityFooterScreen: () => scope.screen,
+    busyProbeRegion: (s: string) => s,
+    stripAnsiScreenText: (s: string) => s,
+    isAntigravityInterruptedScreen,
+    parseAntigravityFooterCounts, parseAntigravityFooterEvidence, parseAntigravityFooterSubagents,
+    antigravityInterruptedFallbackWatchdog: { observe: () => false },
+    antigravityFooterSubagents: 0,
+    antigravityHeldForFooterSubagents: false,
+    antigravityFooterTaskEvidenceForActiveTurn: () => scope.newTask,
+    newTask: true,
+    shouldDeferAntigravityQuietFinalForProgramStatus: () => false,
+    shouldFireIdleAfterAntigravityQuietFlush: () => false,
+    STALE_PROGRAM_STATUS_QUIET_MS: 1000,
+    lastInitConfig: { cliId: 'antigravity', chatId: 'oc_test', rootMessageId: 'om_root', promptInjection: 'default' },
+    send: vi.fn(),
+    log: vi.fn(),
+    codexBridgeIngest: vi.fn((options: any) => {
+      const result = drainAntigravityTranscript(path, scope.codexBridgeOffset, scope.state, {
+        flushTrailingFinal: options.flushAntigravityTrailingFinal,
+        expectedTrailingFinal: options.expectedAntigravityTrailingFinal,
+      });
+      scope.state = result.state;
+      queue.ingest(result.events);
+      options.onDrainedEvents(result.events);
+    }),
+  };
+  scope.readSendMarkers = loadWorkerFunction('readSendMarkers', scope);
+  scope.publishAntigravityBackgroundReply = loadWorkerFunction('publishAntigravityBackgroundReply', scope);
+  const tick = loadWorkerFunction<() => void>('maybeFlushAntigravityTrailingFinalOnQuietTick', scope);
+  const observe = loadWorkerFunction<(event: any, turn: any) => void>('observeCodexMidTurnReply', scope);
+  queue.setMidTurnReplyObserver(observe);
+  let step = 0;
+  const append = (...records: object[]) => {
+    appendFileSync(path, records.map(record => JSON.stringify({ step_index: step++, created_at: new Date().toISOString(), ...record }) + '\n').join(''));
+    const result = drainAntigravityTranscript(path, scope.codexBridgeOffset, scope.state);
+    scope.state = result.state;
+    scope.codexBridgeOffset = result.newOffset;
+    scope.codexBridgePendingTail = result.pendingTail;
+    queue.ingest(result.events);
+  };
+  return { scope, queue, append, tick,
+    markers: (records: object[]) => writeFileSync(markerPath, records.map(record => JSON.stringify(record) + '\n').join('')),
+    close: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+const user = (content: string) => ({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content });
+const answer = (content: string) => ({ type: 'PLANNER_RESPONSE', content });
+const running = { type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: native/task-watcher' };
+
+describe('Antigravity replies while background work is still running', () => {
+  it('publishes the ready answer without settling work and lets a new turn finish over the old footer count', () => {
+    vi.useFakeTimers();
+    const h = rig();
+    try {
+      h.queue.mark('om_first', 'Start watcher', Date.now());
+      h.append(user('Start watcher'), running, answer('Watcher started. Here is the completed report.'));
+      h.tick();
+      expect(h.scope.send).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1000);
+      h.tick();
+      expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'absorbed_reply', turnId: 'om_first', answer: 'Watcher started. Here is the completed report.',
+        progress: true, backgroundProgress: true,
+      }));
+      expect(hasAntigravityPendingTasks(h.scope.state)).toBe(true);
+      expect(h.queue.drainEmittable()).toEqual([]);
+      h.tick();
+      expect(h.scope.send).toHaveBeenCalledTimes(1);
+      h.queue.mark('om_second', 'Status?', Date.now());
+      h.append(user('Status?'), answer('Still watching; the report is ready.'));
+      h.scope.newTask = false;
+      h.tick();
+      vi.advanceTimersByTime(1000);
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([
+        expect.objectContaining({ turnId: 'om_first', terminalErrorCode: 'antigravity_turn_superseded' }),
+        expect.objectContaining({ turnId: 'om_second', finalText: 'Still watching; the report is ready.' }),
+      ]);
+    } finally { h.close(); }
+  });
+
+  it('does not publish while busy, blocked, torn or locally owned; a completion still emits its own final', () => {
+    const h = rig();
+    try {
+      h.queue.mark('om_first', 'Start watcher', Date.now());
+      h.append(user('Start watcher'), running, answer('Waiting for watcher'));
+      h.tick();
+      h.scope.screen = 'esc to cancel\n? for shortcuts';
+      h.scope.noteAntigravityWorkingOwner = () => {};
+      h.tick();
+      h.scope.screen = '? for shortcuts · 1 task(s)';
+      h.scope.codexBridgePendingTail = '{';
+      h.tick();
+      h.scope.codexBridgePendingTail = '';
+      h.scope.shouldDeferAntigravityQuietFinalForProgramStatus = () => true;
+      h.tick();
+      expect(h.scope.send).not.toHaveBeenCalled();
+      h.scope.shouldDeferAntigravityQuietFinalForProgramStatus = () => false;
+      h.append({ type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' }, answer('Watcher finished with its result.'));
+      h.scope.screen = '? for shortcuts';
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([{ turnId: 'om_first', finalText: 'Watcher finished with its result.' }]);
+    } finally { h.close(); }
+  });
+
+  it('retains the previous answer when a follow-up arrives before any quiet tick, including one-batch replay', () => {
+    const h = rig();
+    try {
+      h.queue.mark('om_first', 'Start watcher', Date.now());
+      h.queue.mark('om_second', 'Status?', Date.now());
+      h.append(user('Start watcher'), running, answer('Report ready.'), user('Status?'), answer('Still running.'));
+      expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({ turnId: 'om_first', answer: 'Report ready.', backgroundProgress: true }));
+      expect(h.scope.send).toHaveBeenCalledTimes(1);
+      h.scope.newTask = false;
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([
+        { turnId: 'om_first', terminalErrorCode: 'antigravity_turn_superseded' },
+        { turnId: 'om_second', finalText: 'Still running.' },
+      ]);
+    } finally { h.close(); }
+  });
+
+  it('retries an unacknowledged preview, fences receipts by owner/attempt and suppresses the silence sentinel', () => {
+    vi.useFakeTimers();
+    const previews = new AntigravityBackgroundReplyPreview();
+    const owner = { turnId: 'om_first', dispatchAttempt: 2 };
+    const candidate = { kind: 'assistant_final' as const, uuid: 'file:100', timestampMs: Date.now(), text: 'Report' };
+    const first = previews.take(owner, candidate)!;
+    expect(isAntigravityBackgroundReply('antigravity', first)).toBe(true);
+    expect(isAntigravityBackgroundReply('codex', first)).toBe(false);
+    expect(previews.take(owner, candidate)).toBeUndefined();
+    previews.acknowledge(owner.turnId, 1, candidate.uuid);
+    vi.advanceTimersByTime(60_000);
+    expect(previews.take(owner, candidate)).toEqual(first);
+    previews.acknowledge(owner.turnId, 2, candidate.uuid);
+    vi.advanceTimersByTime(60_000);
+    expect(previews.take(owner, candidate)).toBeUndefined();
+    expect(previews.take({ ...owner, isLocal: true }, candidate)).toBeUndefined();
+    expect(previews.take(owner, { ...candidate, uuid: 'file:200', text: 'BOTMUX_NOTHING_TO_SEND' })).toBeUndefined();
+  });
+
+  it('does not preview on screen-only footer evidence; the held answer flushes once after the footer clears', () => {
+    // Regression: when the transcript has no outstanding task/subagent but the
+    // TUI footer still shows a count (e.g. a reused subagent exiting via a
+    // differential redraw with no transcript record), the held candidate is
+    // released once through the normal trailing-final flush after the footer
+    // clears. Emitting a preview for the same uuid first would post the same
+    // body as two cards.
+    vi.useFakeTimers();
+    const h = rig();
+    try {
+      h.queue.mark('om_footer_only', 'Status?', Date.now());
+      h.append(user('Status?'), answer('Footer-only report body.'));
+      expect(hasAntigravityPendingTasks(h.scope.state)).toBe(false);
+      h.tick(); // arm the two-tick candidate latch
+      vi.advanceTimersByTime(1000);
+      h.tick(); // stable tick: footer count blocks the flush, but no transcript work
+      expect(h.scope.send).not.toHaveBeenCalled();
+      // Footer evidence clears without any new transcript record.
+      h.scope.screen = '? for shortcuts';
+      h.scope.newTask = false;
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([
+        expect.objectContaining({ turnId: 'om_footer_only', finalText: 'Footer-only report body.' }),
+      ]);
+    } finally { h.close(); }
+  });
+
+  it('arms idle recovery when the quiet tick observes a silent subagent exit before the screen sampler', () => {
+    const h = rig();
+    try {
+      h.queue.mark('om_silent_exit', 'Status?', Date.now());
+      h.append(user('Status?'), answer('Subagent completed.'));
+      h.scope.antigravityFooterSubagents = 1;
+      h.scope.antigravityHeldForFooterSubagents = true;
+      h.scope.screen = '>\n────────\n? for shortcuts   auto · Gemini 4 Neon · xhigh';
+      h.scope.newTask = false;
+      h.scope.isPromptReady = false;
+      h.scope.isFlushing = false;
+      h.scope.cliName = () => 'Antigravity';
+      h.scope.scheduleBusyPatternIdleProbe = vi.fn();
+      h.scope.observeAntigravityFooterBackgroundTasks = loadWorkerFunction('observeAntigravityFooterBackgroundTasks', h.scope);
+      h.tick(); h.tick();
+      expect(h.scope.scheduleBusyPatternIdleProbe).toHaveBeenCalledWith('Antigravity subagent-idle');
+      expect(h.scope.antigravityFooterSubagents).toBe(0);
+      expect(h.scope.send).not.toHaveBeenCalled();
+      expect(h.queue.drainEmittable()).toMatchObject([
+        { turnId: 'om_silent_exit', finalText: 'Subagent completed.' },
+      ]);
+    } finally { h.close(); }
+  });
+
+  it.each([['task', 1], ['task', 2], ['subagent', 1], ['subagent', 2]] as const)('re-arms after a %s footer clears following %i blocked ticks, preserving the callback final', (kind, blockedTicks) => {
+    vi.useFakeTimers();
+    const h = rig();
+    try {
+      h.queue.mark('om_callback', 'Status?', Date.now());
+      h.append(user('Status?'), answer('INTERIM_WAITING_NARRATION'));
+      h.scope.screen = `>\n────────\n? for shortcuts · 1 ${kind}(s)`;
+      for (let i = 0; i < blockedTicks; i++) h.tick();
+      h.scope.screen = '>\n────────\n? for shortcuts';
+      h.scope.newTask = false;
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      h.append(answer('REAL_FINAL_AFTER_CALLBACK'));
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([{ turnId: 'om_callback', finalText: 'REAL_FINAL_AFTER_CALLBACK' }]);
+      expect(h.scope.send).not.toHaveBeenCalled();
+    } finally { h.close(); }
+  });
+
+  describe.each(['quiet', 'fold'] as const)('%s entry delivery policy', entry => {
+    const drive = (h: ReturnType<typeof rig>, text: string) => {
+      h.queue.mark('om_report', 'Report', Date.now(), 2);
+      h.append(user('Report'), running, answer(text));
+      if (entry === 'quiet') { h.tick(); h.tick(); }
+      else {
+        h.queue.mark('om_next', 'Next', Date.now());
+        h.append(user('Next'));
+      }
+    };
+
+    it.each([
+      ['same source', {}, false],
+      ['different session', { sessionId: 'another-session' }, true],
+      ['different turn', { turnId: 'another-turn' }, true],
+      ['different attempt', { dispatchAttempt: 1 }, true],
+      ['different chat', { targetChatId: 'oc_elsewhere', deliveryKind: 'detoured_send' }, true],
+    ] as const)('uses exact send receipts: %s', (_name, override, emits) => {
+      const h = rig();
+      try {
+        h.markers([{ sessionId: 'sid-background', turnId: 'om_report', dispatchAttempt: 2,
+          sentAtMs: Date.now(), responseKind: 'final', deliveryKind: 'current_session_send',
+          targetChatId: 'oc_test', targetRootMessageId: 'om_root', ...override }]);
+        drive(h, 'Already explicitly delivered report.');
+        expect(h.scope.send).toHaveBeenCalledTimes(emits ? 1 : 0);
+      } finally { h.close(); }
+    });
+
+    it.each([
+      ['Report ready.\n\nBOTMUX_NOTHING_TO_SEND', 'Report ready.'],
+      ['BOTMUX_NOTHING_TO_SEND\n\nBOTMUX_NOTHING_TO_SEND', ''],
+      ['BOTMUX_NO_REPLY', ''],
+    ])('normalizes public text for %s', (text, visible) => {
+      const h = rig();
+      try {
+        drive(h, text);
+        if (visible) expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({ answer: visible }));
+        else expect(h.scope.send).not.toHaveBeenCalled();
+      } finally { h.close(); }
+    });
+
+    it('keeps adopt text literal rather than interpreting the managed send sentinel', () => {
+      const h = rig();
+      try {
+        h.scope.lastInitConfig.adoptMode = true;
+        drive(h, 'Report ready.\n\nBOTMUX_NOTHING_TO_SEND');
+        expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({ answer: 'Report ready.\n\nBOTMUX_NOTHING_TO_SEND' }));
+      } finally { h.close(); }
+    });
+  });
+
+  it.each(['busy', 'blocked'] as const)('requires a new quiet interval after a %s viewport veto', veto => {
+    const h = rig();
+    try {
+      h.queue.mark('om_veto', 'Status?', Date.now());
+      h.append(user('Status?'), answer('INTERIM'));
+      h.scope.screen = '>\n────────\n? for shortcuts · 1 task(s)\nesc to cancel';
+      h.scope.noteAntigravityWorkingOwner = () => {};
+      h.scope.shouldDeferAntigravityQuietFinalForProgramStatus = () => veto === 'blocked';
+      if (veto === 'blocked') h.scope.screen = '>\n────────\n? for shortcuts · 1 task(s)';
+      h.tick(); h.tick();
+      h.scope.shouldDeferAntigravityQuietFinalForProgramStatus = () => false;
+      h.scope.screen = '>\n────────\n? for shortcuts';
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      h.append(answer('REAL_FINAL'));
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([{ turnId: 'om_veto', finalText: 'REAL_FINAL' }]);
+    } finally { h.close(); }
+  });
+
+  it('retains a known task hold across unknown footer frames until an authoritative zero arrives', () => {
+    const h = rig();
+    try {
+      h.queue.mark('om_unknown', 'Status?', Date.now());
+      h.append(user('Status?'), answer('INTERIM'));
+      h.tick(); h.tick();
+      h.scope.screen = '? for shortcuts';
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      h.scope.screen = '>\n────────\n? for shortcuts';
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      h.append(answer('REAL_FINAL'));
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([{ turnId: 'om_unknown', finalText: 'REAL_FINAL' }]);
+    } finally { h.close(); }
+  });
+
+  it('tracks screen tasks before any candidate exists and waits across an unknown frame', () => {
+    const h = rig();
+    try {
+      h.queue.mark('om_before_answer', 'Status?', Date.now());
+      h.append(user('Status?'));
+      h.tick();
+      h.scope.screen = '? for shortcuts';
+      h.append(answer('INTERIM_AFTER_PREVIOUS_FOOTER'));
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      h.scope.screen = '>\n────────\n? for shortcuts';
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      h.append(answer('REAL_FINAL'));
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([{ finalText: 'REAL_FINAL' }]);
+    } finally { h.close(); }
+  });
+
+  it.each([false, true])('hands screen waits to transcript completion, including one-drain completion (fast: %s)', fast => {
+    const h = rig();
+    try {
+      h.queue.mark('om_handoff', 'Status?', Date.now());
+      h.append(user('Status?'), answer('INTERIM'));
+      h.tick(); h.tick();
+      const launch = [{ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: {} }] }, running];
+      const completion = [{ type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' }, answer('REAL_FINAL')];
+      if (fast) h.append(...launch, ...completion);
+      else {
+        h.append(...launch);
+        expect(h.scope.state.provisionalFinal).toBeUndefined();
+        h.tick();
+        h.append(...completion);
+      }
+      h.scope.screen = '? for shortcuts';
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([{ finalText: 'REAL_FINAL' }]);
+    } finally { h.close(); }
+  });
+  it.each([
+    {
+      label: 'manage_task kill',
+      start: [{ type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: native/task-kill' }],
+      kill: { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: 'native/task-kill' } }] },
+    },
+    {
+      label: 'manage_subagents kill_all',
+      start: [{ type: 'GENERIC', status: 'DONE', content: 'Created the following subagent:\n{ "conversationId": "sub-kill-1" }' }],
+      kill: { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'manage_subagents', args: { Action: 'kill_all' } }] },
+    },
+  ])('records settlement for explicit kill: $label and releases the post-kill final across an unknown footer frame', ({ start, kill }) => {
+    // backgroundWorkSettledUuid originally only tracked SYSTEM_MESSAGE
+    // completions. Explicit manage_task/manage_subagents kills also clear the
+    // pending waits (abandonCommandWaits/abandonSubagentWaits); without a
+    // settlement identity the per-owner screen task hold survives an
+    // unparseable ready frame and blocks the real post-kill final forever.
+    const h = rig();
+    try {
+      h.queue.mark('om_kill', 'Stop the watcher', Date.now());
+      // Establish a screen-side task hold from the positive default footer frame.
+      h.append(user('Stop the watcher'), answer('INTERIM_WAITING'));
+      h.tick(); h.tick();
+      expect(h.scope.send).not.toHaveBeenCalled();
+      // One drain: the work starts, is explicitly killed, then the real final lands.
+      h.append(...start, kill, answer('REAL_FINAL_AFTER_KILL'));
+      expect(hasAntigravityPendingTasks(h.scope.state)).toBe(false);
+      expect(h.scope.state.backgroundWorkSettledUuid).toBeTruthy();
+      // Ready viewport whose footer counts cannot be parsed: the stale screen
+      // hold must be invalidated by the kill settlement, not block the flush.
+      h.scope.screen = '? for shortcuts';
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([
+        { turnId: 'om_kill', finalText: 'REAL_FINAL_AFTER_KILL' },
+      ]);
+    } finally { h.close(); }
+  });
+
+  it.each([
+    ['task', { name: 'manage_task', args: { Action: 'kill', TaskId: 'native/task-watcher' } }],
+    ['task', { function: { name: 'manage_task', arguments: JSON.stringify({ Action: '"kill"', TaskId: '"native/task-watcher"' }) } }],
+    ['subagent', { name: 'manage_subagents', args: { Action: 'kill', ConversationIds: ['agent-one'] } }],
+    ['subagent', { name: 'manage_subagents', args: { Action: '"kill_all"' } }],
+    ['subagent', { function: { name: 'manage_subagents', arguments: JSON.stringify({ Action: '"kill"', ConversationIds: '["agent-one"]' }) } }],
+  ] as const)('settles an explicit %s kill in one drain and releases the real final', (kind, kill) => {
+    const h = rig();
+    try {
+      h.queue.mark('om_kill', 'Status?', Date.now());
+      h.append(user('Status?'), answer('INTERIM'));
+      h.tick(); h.tick();
+      const launch = kind === 'task' ? running : {
+        type: 'GENERIC', status: 'DONE', content: 'Created the following subagent:\n{"conversationId":"agent-one"}',
+      };
+      h.append(launch, { type: 'PLANNER_RESPONSE', tool_calls: [kill] }, answer('REAL_FINAL_AFTER_KILL'));
+      expect(hasAntigravityPendingTasks(h.scope.state)).toBe(false);
+      expect(h.scope.state.backgroundWorkSettledUuid).toBeDefined();
+      h.scope.screen = '? for shortcuts';
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([{ turnId: 'om_kill', finalText: 'REAL_FINAL_AFTER_KILL' }]);
+    } finally { h.close(); }
+  });
+
+  it.each([
+    { name: 'manage_task', args: { Action: 'kill', TaskId: 'native/task-other' } },
+    { name: 'manage_task', args: { Action: 'kill' } },
+    { name: 'manage_task', args: { Action: 'poll', TaskId: 'native/task-watcher' } },
+  ])('does not treat an unrelated or invalid task action as settlement: %j', call => {
+    const h = rig();
+    try {
+      h.queue.mark('om_unrelated_kill', 'Status?', Date.now());
+      h.append(user('Status?'), answer('INTERIM'));
+      h.tick(); h.tick();
+      h.append(running, { type: 'PLANNER_RESPONSE', tool_calls: [call] }, answer('STILL_WAITING'));
+      expect(hasAntigravityPendingTasks(h.scope.state)).toBe(true);
+      expect(h.scope.state.backgroundWorkSettledUuid).toBeUndefined();
+      h.scope.screen = '? for shortcuts';
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+    } finally { h.close(); }
+  });
+
+  it.each(['task', 'subagent'] as const)(
+    're-arms the quiet latch after %s footer evidence clears so the interim is not released early',
+    (kind) => {
+      // The latch only proves candidate uuid/offset stability,
+      // not that the viewport footer evidence stayed clear. On the first tick
+      // after a non-zero footer becomes authoritative zero the old interim must
+      // not flush; a later transcript callback final wins after re-stabilisation.
+      vi.useFakeTimers();
+      const h = rig();
+      try {
+        h.queue.mark('om_rearm', 'Review status?', Date.now());
+        h.append(user('Review status?'), answer('INTERIM_WAITING_NARRATION'));
+        expect(hasAntigravityPendingTasks(h.scope.state)).toBe(false);
+        if (kind === 'subagent') {
+          h.scope.screen = '>\n────────\n? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 subagent(s)';
+        }
+        h.tick(); // arm the candidate latch
+        vi.advanceTimersByTime(1000);
+        h.tick(); // stable tick blocked by screen-only footer evidence -> latch cleared
+        expect(h.scope.send).not.toHaveBeenCalled();
+        // Footer evidence clears on one tick: this tick only re-arms. Use a
+        // complete ready viewport (the parser only treats a full footer line as
+        // an authoritative zero; the bare marker substring is not a frame).
+        h.scope.screen = '>\n────────\n? for shortcuts   auto · Gemini 4 Neon · xhigh';
+        h.scope.newTask = false;
+        h.tick();
+        expect(h.queue.drainEmittable()).toEqual([]);
+        // The real callback final lands and becomes the current candidate.
+        h.append(answer('REAL_FINAL_AFTER_CALLBACK'));
+        h.tick(); // arm the new candidate
+        vi.advanceTimersByTime(1000);
+        h.tick(); // stable -> release the real final exactly once
+        expect(h.queue.drainEmittable().map((event: any) => event.finalText))
+          .toEqual(['REAL_FINAL_AFTER_CALLBACK']);
+      } finally { h.close(); }
+    },
+  );
+
+  it.each(['task', 'subagent'] as const)('does not settle a partial %s kill while another wait remains', kind => {
+    const h = rig();
+    try {
+      h.queue.mark('om_partial_kill', 'Status?', Date.now());
+      h.append(user('Status?'));
+      const created = (id: string) => ({ type: 'GENERIC', status: 'DONE', content: `Created the following subagent:\n{"conversationId":"${id}"}` });
+      const launches = kind === 'task'
+        ? [running, { ...running, content: 'Tool is running as a background task with task id: native/task-other' }]
+        : [created('agent-one'), created('agent-two')];
+      const kill = kind === 'task'
+        ? { name: 'manage_task', args: { Action: 'kill', TaskId: 'native/task-watcher' } }
+        : { name: 'manage_subagents', args: { Action: 'kill', ConversationIds: ['agent-one'] } };
+      h.append(...launches, { type: 'PLANNER_RESPONSE', tool_calls: [kill] }, answer('STILL_WAITING'));
+      expect(hasAntigravityPendingTasks(h.scope.state)).toBe(true);
+      expect(h.scope.state.backgroundWorkSettledUuid).toBeUndefined();
+      expect(h.queue.drainEmittable()).toEqual([]);
+    } finally { h.close(); }
+  });
+
+  it.each(['ERROR', 'FAILED'])('does not use a %s planner kill as settlement evidence', status => {
+    const h = rig();
+    try {
+      h.queue.mark('om_failed_kill', 'Status?', Date.now());
+      h.append(user('Status?'), running, { type: 'PLANNER_RESPONSE', status,
+        tool_calls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: 'native/task-watcher' } }] });
+      expect(h.scope.state.backgroundWorkSettledUuid).toBeUndefined();
+      expect(h.queue.drainEmittable()).toEqual([]);
+    } finally { h.close(); }
+  });
+
+  it.each([false, true])('does not promote heuristic foreground recovery to explicit settlement (unrelated kill: %s)', includeKill => {
+    const h = rig();
+    try {
+      h.queue.mark('om_heuristic', 'Status?', Date.now());
+      const calls: object[] = [{ name: 'read_file', args: {} }];
+      if (includeKill) calls.unshift({ name: 'manage_task', args: { Action: 'kill', TaskId: 'unrelated-task' } });
+      h.append(user('Status?'), { type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task' },
+        { type: 'PLANNER_RESPONSE', tool_calls: calls });
+      expect(hasAntigravityPendingTasks(h.scope.state)).toBe(false);
+      expect(h.scope.state.backgroundWorkSettledUuid).toBeUndefined();
+    } finally { h.close(); }
+  });
+
+  it('suppresses the quiet-tick preview when the exact turn already sent a final marker', () => {
+    // In default send mode, an explicit final send for
+    // the same turn/thread deduplicates the automatic preview via the shared gate.
+    vi.useFakeTimers();
+    const h = rig();
+    try {
+      h.queue.mark('om_sent_quiet', 'Report?', Date.now());
+      h.append(user('Report?'), running, answer('Already explicitly delivered report.'));
+      h.markers([
+        { responseKind: 'final', turnId: 'om_sent_quiet', sentAtMs: Date.now() },
+      ]);
+      h.tick();
+      vi.advanceTimersByTime(1000);
+      h.tick();
+      expect(h.scope.send).not.toHaveBeenCalled();
+    } finally { h.close(); }
+  });
+
+  it('suppresses the fold new-input preview when the old turn already sent a final marker', () => {
+    // The fast new-input fold entry point must apply the same exact-turn dedup.
+    const h = rig();
+    try {
+      h.queue.mark('om_first', 'Start watcher', Date.now());
+      h.queue.mark('om_second', 'Status?', Date.now());
+      h.markers([
+        { responseKind: 'final', turnId: 'om_first', sentAtMs: Date.now() },
+      ]);
+      h.append(user('Start watcher'), running, answer('Report ready.'), user('Status?'), answer('Still running.'));
+      expect(h.scope.send).not.toHaveBeenCalled();
+    } finally { h.close(); }
+  });
+
+  it('normalizes trailing, repeated and legacy sentinels before emitting preview text', () => {
+    // Internal protocol tokens must not reach the user via
+    // the preview card; reuse the normal final visible-text rules.
+    const previews = new AntigravityBackgroundReplyPreview();
+    const owner = { turnId: 'om_sentinel', dispatchAttempt: 0 };
+    const candidate = (text: string, uuid: string) =>
+      ({ kind: 'assistant_final' as const, uuid, timestampMs: Date.now(), text });
+    expect(previews.take(owner, candidate('Report ready.\n\nBOTMUX_NOTHING_TO_SEND', 'a'))?.answer)
+      .toBe('Report ready.');
+    expect(previews.take(owner, candidate('BOTMUX_NOTHING_TO_SEND\n\nBOTMUX_NOTHING_TO_SEND', 'b')))
+      .toBeUndefined();
+    expect(previews.take(owner, candidate('BOTMUX_NO_REPLY', 'c'))).toBeUndefined();
+    expect(previews.take(owner, candidate('Report done.\nBOTMUX_NO_REPLY', 'd'))?.answer)
+      .toBe('Report done.');
+    // adopt mode keeps the transcript channel's sentinel convention.
+    const adopt = new AntigravityBackgroundReplyPreview();
+    expect(adopt.take(owner, candidate('Report ok.\nBOTMUX_NOTHING_TO_SEND', 'e'), { adoptMode: true })?.answer)
+      .toBe('Report ok.\nBOTMUX_NOTHING_TO_SEND');
+  });
+
+  it('exposes the exact-turn final-send suppression predicate', () => {
+    const markers = [
+      { responseKind: 'final' as const, turnId: 'om_x', dispatchAttempt: 0, sentAtMs: 1 },
+    ];
+    expect(antigravityPreviewSuppressedByFinalSend({
+      turnId: 'om_x', dispatchAttempt: 0, text: 'same body', markers,
+    })).toBe(true);
+    expect(antigravityPreviewSuppressedByFinalSend({
+      turnId: 'om_other', dispatchAttempt: 0, text: 'same body', markers,
+    })).toBe(false);
+    expect(antigravityPreviewSuppressedByFinalSend({
+      turnId: 'om_x', dispatchAttempt: 0, text: 'same body', markers, adoptMode: true,
+    })).toBe(false);
+  });
+
+  it('remembers positive explicit-delivery evidence even if a later marker read is unavailable', () => {
+    vi.useFakeTimers();
+    const previews = new AntigravityBackgroundReplyPreview();
+    const owner = { turnId: 'om_delivered', dispatchAttempt: 2 };
+    const candidate = { kind: 'assistant_final' as const, uuid: 'report:1', timestampMs: Date.now(), text: 'Report' };
+    expect(previews.take(owner, candidate)).toBeDefined();
+    vi.advanceTimersByTime(6000);
+    expect(previews.take(owner, candidate, { markers: [
+      { turnId: owner.turnId, dispatchAttempt: 2, sentAtMs: Date.now(), responseKind: 'final' },
+    ] })).toBeUndefined();
+    vi.advanceTimersByTime(6000);
+    expect(previews.take(owner, candidate)).toBeUndefined();
+  });
+
+
+});

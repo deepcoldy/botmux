@@ -22,7 +22,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { wecomFleetMemberEnvFromDotEnv } from '../../im/wecom/config/fleet-members.js';
-import { stripDashboardH5Env } from '../../utils/child-env.js';
+import { stripDashboardH5Env, stripPeerForwardEnv } from '../../utils/child-env.js';
 import { createHash,randomUUID } from 'node:crypto';
 import { ALL_CLI_IDS } from '../../adapters/cli/registry.js';
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from '../../core/core-only-bot-profile.js';
@@ -43,6 +43,7 @@ const revision = (text: string) => createHash('sha256').update(text).digest('hex
 export function wecomFleetMemberEnvironment(baseEnv: NodeJS.ProcessEnv, envFileText: string | undefined): NodeJS.ProcessEnv {
   const base: NodeJS.ProcessEnv = { ...baseEnv };
   stripDashboardH5Env(base);
+  stripPeerForwardEnv(base);
   return { ...base, ...wecomFleetMemberEnvFromDotEnv(envFileText, base) };
 }
 

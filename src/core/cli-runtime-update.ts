@@ -114,7 +114,21 @@ export interface CodexUpdateProbeDeps {
   resolveNpmPackage?: (binPath: string) => NpmPackageProvenance | null;
 }
 
+export type BuiltinCodexUpdateSource = 'internal' | 'none';
+export type ReadBuiltinCodexUpdateSource = () =>
+  | BuiltinCodexUpdateSource
+  | undefined
+  | Promise<BuiltinCodexUpdateSource | undefined>;
+
+export async function cliRuntimeUpdateEnabled(
+  target: CliRuntimeUpdateTarget,
+  readSource?: ReadBuiltinCodexUpdateSource,
+): Promise<boolean> {
+  return target.provider !== 'internal' || (await readSource?.()) !== 'none';
+}
+
 export interface CliRuntimeUpdateAuditDeps {
+  builtinCodexUpdateSource?: ReadBuiltinCodexUpdateSource;
   now: () => number;
   targets: () => CliRuntimeUpdateTarget[];
   readStore: () => CliRuntimeUpdateStore;
@@ -127,6 +141,7 @@ export interface CliRuntimeUpdateAuditDeps {
 }
 
 export interface CliRuntimeUpdateMonitorWiring {
+  builtinCodexUpdateSource?: ReadBuiltinCodexUpdateSource;
   dataDir: string;
   primaryLarkAppId: string;
   ownerOpenId: () => string | undefined;
@@ -760,9 +775,11 @@ export async function runCliRuntimeUpdateAudit(deps: CliRuntimeUpdateAuditDeps):
   // Local ownership is intentionally refreshed on every hourly tick, before
   // the 24h network TTL. This makes a symlink/package switch a new update source
   // immediately instead of inheriting stale latest/command/notification state.
-  const refreshedTargets = deps.targets().map((target) => (
-    refreshAutoTargetProvenance(target, resolveAutoPackage)
-  ));
+  const refreshedTargets: CliRuntimeUpdateTarget[] = [];
+  for (const target of deps.targets()) {
+    if (!await cliRuntimeUpdateEnabled(target, deps.builtinCodexUpdateSource)) continue;
+    refreshedTargets.push(refreshAutoTargetProvenance(target, resolveAutoPackage));
+  }
   const targets = dedupeTargets(refreshedTargets);
   const configuredKeys = new Set(targets.map(targetKey));
 
@@ -857,8 +874,18 @@ export async function runCliRuntimeUpdateAudit(deps: CliRuntimeUpdateAuditDeps):
   }
   if (pruned || storeChanged) deps.writeStore(store);
 
+  // Other probes may await network I/O while the host setting changes.
+  async function skipDisabled(target: CliRuntimeUpdateTarget, key: string): Promise<boolean> {
+    if (await cliRuntimeUpdateEnabled(target, deps.builtinCodexUpdateSource)) return false;
+    if (store.entries[key]) {
+      delete store.entries[key];
+      deps.writeStore(store);
+    }
+    return true;
+  }
   for (const target of targets) {
     const key = targetKey(target);
+    if (await skipDisabled(target, key)) continue;
     const installationPath = canonicalInstallationPath(target.binPath);
     const previous = store.entries[key];
     const sourceFingerprint = updateSourceFingerprint(target.provider, target.packageName);
@@ -923,6 +950,8 @@ export async function runCliRuntimeUpdateAudit(deps: CliRuntimeUpdateAuditDeps):
       };
       log(`check failed for ${target.displayName} (${target.binPath}): ${error instanceof Error ? error.message : error}`);
     }
+    // A setting saved while a probe was in flight also applies to its result.
+    if (await skipDisabled(target, key)) continue;
     store.entries[key] = next;
     deps.writeStore(store);
 
@@ -936,6 +965,20 @@ export async function runCliRuntimeUpdateAudit(deps: CliRuntimeUpdateAuditDeps):
     } catch (error) {
       log(`owner notification failed for ${target.displayName}: ${error instanceof Error ? error.message : error}`);
     }
+  }
+
+  // A later target's probe or notification can outlive an earlier target's
+  // fresh-cache TTL continue. Re-read after all awaited work so opt-out cleanup
+  // does not depend on target order or stop at the last per-target check.
+  const hasInternalEntries = Object.values(store.entries).some(entry => entry.provider === 'internal');
+  if (hasInternalEntries && (await deps.builtinCodexUpdateSource?.()) === 'none') {
+    let swept = false;
+    for (const [key, entry] of Object.entries(store.entries)) {
+      if (entry.provider !== 'internal') continue;
+      delete store.entries[key];
+      swept = true;
+    }
+    if (swept) deps.writeStore(store);
   }
 }
 
@@ -995,6 +1038,7 @@ export function startCliRuntimeUpdateMonitor(wiring: CliRuntimeUpdateMonitorWiri
       await runCliRuntimeUpdateAudit({
         now: () => Date.now(),
         targets: wiring.targets,
+        builtinCodexUpdateSource: wiring.builtinCodexUpdateSource,
         readStore: () => readCliRuntimeUpdateStoreFrom(wiring.dataDir),
         writeStore: (store) => writeCliRuntimeUpdateStoreTo(wiring.dataDir, store),
         probe: (target) => probeCliRuntimeUpdate(target),

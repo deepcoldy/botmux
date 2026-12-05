@@ -113,7 +113,7 @@ const CHAT = 'oc_dispatch_rx_chat';
 const OWNER = 'ou_dispatch_rx_human';
 const ROOT = 'om_dispatch_rx_root';
 const NOW = new Date().toISOString();
-const REPORT = `botmux report --dispatch-root ${ROOT} "子项目完成 + 产出位置/摘要"`;
+const reportCommand = (kickoffId: string) => `botmux report --dispatch-root ${ROOT} --dispatch-kickoff ${kickoffId} "子项目完成 + 产出位置/摘要"`;
 
 let home: string;
 
@@ -189,7 +189,7 @@ describe('dispatch completion protocol reaches the target turn as hidden context
     const input = (mocks.forkWorker.mock.calls[0]?.[1] as any)?.content as string;
     expect(input).toContain('完成任务：修复登录页');
     expect(input).toContain('— 完成回报 —');
-    expect(input).toContain(REPORT);
+    expect(input).toContain(reportCommand('om_kickoff_new'));
     expect(mocks.protocolInput).toHaveBeenCalledWith(expect.objectContaining({ appId: APP, chatId: CHAT }));
   });
 
@@ -216,7 +216,8 @@ describe('dispatch completion protocol reaches the target turn as hidden context
     expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(1);
     const input = (mocks.sendWorkerInput.mock.calls[0]?.[1] as any)?.content as string;
     expect(input).toContain('完成任务：修复登录页');
-    expect(input.includes(REPORT)).toBe(bound);
+    expect(input.includes(reportCommand(messageId))).toBe(bound);
+    if (!bound) expect(input).not.toContain('完成回报');
     expect(mocks.protocolInput).toHaveBeenCalledWith(expect.objectContaining({ appId: APP, chatId: CHAT }));
   });
 });

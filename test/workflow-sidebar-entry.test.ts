@@ -14,7 +14,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { buildCanonicalFinalReplyCard } from '../src/im/lark/md-card.js';
+import { buildCanonicalFinalReplyCard, REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/md-card.js';
 import { extractCardContent } from '../src/im/lark/message-parser.js';
 import { buildV3HandoffCard, buildV3NodeCard, buildV3NodeReportCard, type V3HandoffCardInput, type V3NodeCardView } from '../src/im/lark/v3-node-card.js';
 import { buildV3ProgressCard, v3ProgressWorkflowEntry } from '../src/im/lark/v3-progress-card.js';
@@ -35,6 +35,19 @@ afterEach(() => cleanupBotRuns());
 
 /** 改动前（0260feeaa）各构建器对下列同一组输入的输出。 */
 const BEFORE = JSON.parse(readFileSync(resolve('test/fixtures/workflow-sidebar-cards-before.json'), 'utf-8')) as Record<string, string>;
+
+/** Intentional #4569 migration: a handoff's executable bot @ moved out of the
+ * informational footer into the body. Apply exactly that delta to the frozen
+ * pre-sidebar fixture; every other card remains byte-identical. */
+function expectedBefore(name: string): string {
+  const before = BEFORE[name]!;
+  if (name !== 'handoffBot') return before;
+  const card = JSON.parse(before);
+  card.body.elements.unshift({ tag: 'markdown', content: '<at id=ou_bot_a></at>' });
+  const footer = card.body.elements.find((element: any) => element.element_id === 'botmux_reply_footer');
+  footer.content = footer.content.replace(` ·${REPLY_CARD_FOOTER_MARKER} 发送给：<at id=ou_bot_a></at>`, '');
+  return JSON.stringify(card);
+}
 
 const ORIGIN = 'https://dash.example.test';
 const entry = (brand: 'feishu' | 'lark' = 'feishu', runId = 'risk-261103-1010') =>
@@ -112,7 +125,7 @@ describe('entry link', () => {
   });
 });
 
-describe('without an entry every card is byte-identical to before', () => {
+describe('without an entry cards keep their prior content apart from the intentional handoff mention migration', () => {
   it.each([
     ['nodeCard', () => buildV3NodeCard(VIEW)],
     ['nodeCardBlocked', () => buildV3NodeCard({ ...VIEW, status: { kind: 'blocked', errorCode: 'BOT_REPORTED_BLOCKED', message: 'no access' } })],
@@ -126,7 +139,7 @@ describe('without an entry every card is byte-identical to before', () => {
       buildCanonicalFinalReplyCard({ markdown: 'hi', recipientOpenId: 'ou_x', locale: 'zh', cardActions: { larkAppId: 'cli_x', chatId: 'oc_x', rootId: 'om_r', sessionId: 's1' } }), undefined)],
   ])('%s', (name, build) => {
     expect(BEFORE[name]).toBeTypeOf('string');
-    expect(build()).toBe(BEFORE[name]);
+    expect(build()).toBe(expectedBefore(name));
   });
 
   it('progress card: only a run pinned to nodeExecutor "bot" gets the entry', () => {
@@ -173,7 +186,7 @@ describe('with an entry each card is its old self plus exactly one button, byte 
   const entryColumn = (mode: keyof typeof MODES) => ({ tag: 'column', width: 'auto', vertical_align: 'center', elements: [button(mode)] });
   /** The old card with its signature element folded into one row with the entry. */
   const folded = (name: string, mode: keyof typeof MODES, isSignature: (el: any) => boolean) => {
-    const card = JSON.parse(BEFORE[name]!);
+    const card = JSON.parse(expectedBefore(name));
     const index = card.body.elements.findIndex(isSignature);
     expect(index, name).toBeGreaterThan(-1);
     card.body.elements[index] = {
@@ -242,11 +255,12 @@ describe('with an entry the button is the signature row\'s rightmost column', ()
     expect(signatureRow(card)![0]!.elements[0].content).toMatch(/botmux/);
   });
 
-  it('the handoff\'s mention stays in its signed footer next to the entry', () => {
+  it('the handoff keeps its bot-waking @ in the body, not in the signed footer', () => {
     const card = buildV3HandoffCard({ ...HANDOFF, target: { kind: 'bot', openId: 'ou_bot_a' }, entry: entry() });
     const footer = signatureRow(card)![0]!.elements[0];
     expect(footer.element_id).toBe('botmux_reply_footer');
-    expect(footer.content).toContain('<at id=ou_bot_a></at>');
+    expect(footer.content).not.toContain('<at id=ou_bot_a></at>');
+    expect(JSON.parse(card).body.elements[0]).toMatchObject({ tag: 'markdown', content: '<at id=ou_bot_a></at>' });
   });
 
   it('a reply card with other controls gets the entry after them; attaching twice is a no-op', () => {

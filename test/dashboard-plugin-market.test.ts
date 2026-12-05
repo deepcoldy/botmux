@@ -61,6 +61,41 @@ describe('native plugin market', () => {
     const f = fixture({ fetchCatalog: async () => { throw new Error('offline'); } });
     expect(await f.market.catalog()).toEqual({ items: [], stale: true, available: false });
   });
+  it('can check an unchanged installed archive without stopping a running service or reserving a confirmation', async () => {
+    const f = fixture();
+    f.installed.set('sample', { id: 'sample', packageName: entry.package, version: '1.2.3', integrity,
+      source: { type: 'npm', spec: entry.package + '@1.2.3' } });
+    f.stop(false);
+    for (let i = 0; i < 101; i++) {
+      await expect(f.market.prepare('sample', 'owner', true)).resolves.toEqual({ currentVersion: '1.2.3' });
+    }
+    expect(f.deps.install).not.toHaveBeenCalled();
+    await expect(f.market.prepare('sample', 'owner')).rejects.toThrow('停止');
+  });
+
+  it.each(['different version', 'different integrity', 'local source', 'unverified install'] as const)(
+    'still requires confirmation for a %s', async difference => {
+      const f = fixture();
+      f.installed.set('sample', { id: 'sample', packageName: entry.package, version: difference === 'different version' ? '1.1.0' : '1.2.3',
+        source: { type: difference === 'local source' ? 'local' : 'npm', spec: entry.package },
+        integrity: difference === 'different integrity' ? 'another archive' : difference === 'unverified install' ? undefined : integrity });
+      const result = await f.market.prepare('sample', 'owner', true);
+      expect(result).toMatchObject({ version: '1.2.3', expectedState: expect.any(String), nonce: expect.any(String) });
+      expect(f.deps.install).not.toHaveBeenCalled();
+    });
+
+  it('rejects a removed installation or registry change during the check', async () => {
+    const f = fixture();
+    await expect(f.market.prepare('sample', 'owner', true)).rejects.toThrow('已变化');
+    f.installed.set('sample', { id: 'sample', packageName: entry.package, version: '1.2.3', integrity,
+      source: { type: 'npm', spec: entry.package } });
+    vi.mocked(f.deps.metadata).mockImplementationOnce(async () => {
+      f.installed.delete('sample');
+      return { version: '1.2.3', integrity };
+    });
+    await expect(f.market.prepare('sample', 'owner', true)).rejects.toThrow('已变化');
+  });
+
   it('installs a fixed version only after explicit confirmation by its original principal', async () => {
     const f = fixture();
     const plan = await f.market.prepare('sample', 'owner-A');
@@ -245,6 +280,15 @@ describe('native plugin market', () => {
     // Confirming installs strictly from the locked plan without calling resolveGithubRelease again.
     expect(await f.market.install(ghPlan.nonce, true, 'owner-A')).toEqual({ id: 'github', version: '0.1.0' });
     expect(resolveGithubRelease).toHaveBeenCalledTimes(1);
+    const pinnedSource = { type: 'github-release' as const, repo: ghPlan.releaseRepo!,
+      tag: ghPlan.releaseTag!, asset: ghPlan.releaseAsset!, integrity: ghPlan.integrity };
+    const current = { id: 'github', packageName: ghPlan.packageName, version: ghPlan.version, source: pinnedSource };
+    f.installed.set('github', current);
+    await expect(f.market.prepare('github', 'owner-A', true)).resolves.toEqual({ currentVersion: ghPlan.version });
+    for (const different of [{ repo: 'other/repo' }, { tag: 'different' }, { asset: 'other.tgz' }, { integrity: 'different' }]) {
+      f.installed.set('github', { ...current, source: { ...pinnedSource, ...different } });
+      await expect(f.market.prepare('github', 'owner-A', true)).resolves.toMatchObject({ nonce: expect.any(String) });
+    }
     expect(f.deps.install).toHaveBeenCalledWith(expect.objectContaining({
       sourceType: 'github-release',
       downloadUrl,

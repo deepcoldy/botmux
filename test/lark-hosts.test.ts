@@ -26,6 +26,7 @@ describe('lark-hosts', () => {
     it('returns the feishu (China) host triad', () => {
       expect(larkHosts('feishu')).toEqual({
         openApi: 'https://open.feishu.cn',
+        console: 'https://open.feishu.cn',
         accounts: 'https://accounts.feishu.cn',
         applink: 'applink.feishu.cn',
       });
@@ -33,9 +34,21 @@ describe('lark-hosts', () => {
     it('returns the lark (international) host triad', () => {
       expect(larkHosts('lark')).toEqual({
         openApi: 'https://open.larksuite.com',
+        console: 'https://open.larksuite.com',
         accounts: 'https://accounts.larksuite.com',
         applink: 'applink.larksuite.com',
       });
+    });
+    it('overrides only openApi while console/accounts/applink remain official', () => {
+      const hosts = larkHosts('feishu', 'https://open-api.example.com/');
+      expect(hosts).toEqual({
+        openApi: 'https://open-api.example.com',
+        console: 'https://open.feishu.cn',
+        accounts: 'https://accounts.feishu.cn',
+        applink: 'applink.feishu.cn',
+      });
+      expect(larkHosts('lark', 'https://open-api.example.com').openApi).toBe('https://open-api.example.com');
+      expect(larkHosts('lark').openApi).toBe('https://open.larksuite.com');
     });
     it('defaults to feishu when brand is omitted', () => {
       expect(larkHosts().openApi).toBe('https://open.feishu.cn');

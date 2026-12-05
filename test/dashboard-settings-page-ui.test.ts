@@ -81,6 +81,18 @@ describe('UpdateCard & UpdateBadge controls', () => {
     const pending = renderUpdateCard({ sourceReleaseAvailable: false, sourceReleasePending: true }).renderer;
     expect(pending.root.findAllByProps({ 'data-source-release-pending': true })).toHaveLength(1);
     expect(pending.root.findByProps({ 'data-up': 'restart' }).props.disabled).toBe(false);
+
+    // 真实待重启载荷中后端策略被特判为 self-replace：updateSupported 仍为 true、
+    // localDevInstall 为 false。更新按钮必须仅凭 sourceReleasePending 禁用，
+    // 检查更新 / 更新日志 / 重启入口保持可用。
+    const pendingReal = renderUpdateCard({
+      sourceReleaseAvailable: false, sourceReleasePending: true,
+      localDevInstall: false, updateSupported: true,
+    }).renderer;
+    expect(pendingReal.root.findByProps({ 'data-up': 'update' }).props.disabled).toBe(true);
+    expect(pendingReal.root.findByProps({ 'data-up': 'check' }).props.disabled).toBe(false);
+    expect(pendingReal.root.findByProps({ 'data-up': 'changelog' }).props.disabled).toBe(false);
+    expect(pendingReal.root.findByProps({ 'data-up': 'restart' }).props.disabled).toBe(false);
   });
 
   it('UpdateBadge distinguishes mirror fallback from authoritative public latest in zh and en', () => {
@@ -414,6 +426,22 @@ describe('SettingsBody switches, nav order, and SettingsPage task-routing reconc
     return { settings, onSave, renderer };
   }
 
+  it('reads brand-scoped OpenAPI origins, clears them, and blocks invalid input', () => {
+    const view = renderBody({ larkOpenApiBaseUrls: {
+      feishu: 'https://open-api.example.com', lark: 'https://open-api.example.com:8443',
+    } });
+    expect(view.renderer.root.findByProps({ 'data-input': 'feishuOpenApiBaseUrl' }).props.value).toBe('https://open-api.example.com');
+    expect(view.renderer.root.findByProps({ 'data-input': 'larkOpenApiBaseUrl' }).props.value).toBe('https://open-api.example.com:8443');
+    const input = view.renderer.root.findByProps({ 'data-input': 'feishuOpenApiBaseUrl' });
+    const save = () => view.renderer.root.findByProps({ 'data-action': 'feishu-open-api-save' });
+    act(() => input.props.onChange({ currentTarget: { value: '' } }));
+    expect(save().props.disabled).toBe(false);
+    act(() => save().props.onClick());
+    expect(view.onSave).toHaveBeenCalledWith('larkOpenApiBaseUrls', { larkOpenApiBaseUrls: { feishu: '' } }, expect.any(Function));
+    act(() => input.props.onChange({ currentTarget: { value: 'https://open-api.example.com/path' } }));
+    expect(save().props.disabled).toBe(true);
+  });
+
   it('groupOwnerNotice, modelQueueNotify, and notifyOnNewVersion switches toggle, update optimistically, and respect readonly/saving', () => {
     // groupOwnerNotice (default ON)
     const g1 = renderBody({});
@@ -456,6 +484,52 @@ describe('SettingsBody switches, nav order, and SettingsPage task-routing reconc
     expect(n2.onSave).toHaveBeenCalledWith('notifyOnNewVersion', { maintenance: { notifyOnNewVersion: false } }, expect.any(Function));
     expect(renderBody({ maintenance: { notifyOnNewVersion: false }, localDevInstall: true, autoUpdateSupported: false }, false, null).renderer.root.findByProps({ 'data-action': 'toggle-new-version-notify' }).props.disabled).toBe(true);
     expect(renderBody({ maintenance: { notifyOnNewVersion: false }, localDevInstall: true, autoUpdateSupported: false }, true, 'notifyOnNewVersion').renderer.root.findByProps({ 'data-action': 'toggle-new-version-notify' }).props.disabled).toBe(true);
+  });
+
+  describe('built-in Codex update source', () => {
+    const sourceInstall = { localDevInstall: true, autoUpdateSupported: false };
+
+    function sourceMenu(renderer: TestRenderer.ReactTestRenderer) {
+      return renderer.root.findAllByType(DropdownMenu).find(menu =>
+        (menu.props.options as DropdownOption<string>[]).some(option => option.value === 'internal'),
+      )!;
+    }
+
+    it('defaults to official releases and saves the source without changing Botmux reminders', () => {
+      const { settings, onSave, renderer } = renderBody({
+        ...sourceInstall,
+        maintenance: { notifyOnNewVersion: true },
+      });
+      const menu = sourceMenu(renderer);
+
+      expect(menu.props.value).toBe('internal');
+      expect(menu.props.disabled).toBe(false);
+      act(() => menu.props.onChange('none'));
+
+      expect(onSave).toHaveBeenCalledWith(
+        'builtinCodexUpdateSource',
+        { maintenance: { builtinCodexUpdateSource: 'none' } },
+        expect.any(Function),
+      );
+      expect(onSave.mock.calls[0][2](settings).maintenance).toEqual({
+        notifyOnNewVersion: true,
+        builtinCodexUpdateSource: 'none',
+      });
+    });
+
+    it.each([[false, null], [true, 'builtinCodexUpdateSource']] as const)(
+      'shows the saved choice and disables writes (canWrite=%s, savingKey=%s)',
+      (canWrite, savingKey) => {
+        const { renderer } = renderBody({
+          ...sourceInstall,
+          maintenance: { notifyOnNewVersion: false, builtinCodexUpdateSource: 'none' },
+        }, canWrite, savingKey);
+        const menu = sourceMenu(renderer);
+
+        expect(menu.props.value).toBe('none');
+        expect(menu.props.disabled).toBe(true);
+      },
+    );
   });
 
   it('SettingsNav mirrors SettingsBody modules/blocks/order, and stuckCardInitiatorKeys / taskRouting / scheduleChildOneShot save cleanly', async () => {
