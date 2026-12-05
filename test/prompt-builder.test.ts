@@ -667,6 +667,32 @@ describe('local-address prompt rule removed', () => {
 describe('buildFollowUpContent', () => {
   const SESSION_ID = 'follow-up-session-456';
 
+  it.each(['codex-app', 'codex', 'claude-code', 'pi', 'traex', 'grok'] as const)(
+    'tells %s to look up missing earlier messages after the Dashboard has joined the conversation', (cliId) => {
+      const opts = { cliId, larkAppId: 'app_test', locale: 'zh' as const };
+      const ask = '那下一步呢？';
+      const original = mockGetSession.getMockImplementation();
+      try {
+        mockGetSession.mockReturnValue({ sessionId: SESSION_ID });
+        const ordinary = buildFollowUpCliInput(ask, SESSION_ID, opts);
+        expect(ordinary.content).not.toContain('后台发布或授权代发');
+        mockGetSession.mockReturnValue({ sessionId: SESSION_ID, dutyPrivateTranscript: true });
+        const resumed = buildFollowUpCliInput(ask, SESSION_ID, opts);
+        expect(resumed.content).toContain('用 `botmux history` 按需回查');
+        expect(resumed.content).toContain('后台发布或授权代发');
+        if (cliId === 'codex-app') {
+          expect(resumed.codexAppInput?.text).toBe(ask);
+          expect(resumed.codexAppInput?.additionalContext?.botmux_application_context).toEqual({
+            kind: 'application', value: expect.stringContaining('用 `botmux history` 按需回查'),
+          });
+        }
+      } finally {
+        if (original) mockGetSession.mockImplementation(original);
+        else mockGetSession.mockReset();
+      }
+    },
+  );
+
   it('includes <session_id> only for CLIs that depend on per-turn session markers', () => {
     for (const cliId of ['kimi', 'hermes', 'doubao', 'opencode', 'opencode2', 'mimocode'] as const) {
       expect(needsFollowUpSessionIdMarker(cliId)).toBe(true);

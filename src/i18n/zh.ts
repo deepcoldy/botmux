@@ -1806,7 +1806,7 @@ export const messages: Record<string, string> = {
   'ai.shell.how_to_send': "把消息发给用户（唯一方式）：用 Bash 执行 `botmux send '消息内容'`；附带图片用 `--images /path`，附带文件用 `--files /path`，附带视频预览用 `--videos /path.mp4 --video-covers /cover.png`。",
   'ai.shell.multiline_heredoc': "多行正文，或包含反引号（`code`）/`$`/`$(...)`/双引号的正文（哪怕只有一行），必须走单引号 heredoc（`<<'EOF'`）/ stdin 或 UTF-8 `--content-file`（不含单引号的短单行也可用单引号 `botmux send '...'`）；禁止把反引号或 `$` 放进双引号 `botmux send \"...\"`（会被 shell 当作命令替换或变量展开吞掉甚至误执行），禁止写成 `botmux send \"第一行\\n第二行\"`，也不要先 `JSON.stringify` / JSON 转义再传位置参数，shell / botmux 不会把字面量 `\\n` 还原成换行。",
   'ai.shell.heredoc_example': "正确多行示例：\n```bash\nbotmux send <<'EOF'\n第一行\n第二行\nEOF\n```",
-  'ai.shell.helpers': '辅助命令：`botmux history`（读此会话历史；thread/话题会话拉话题内，普通群 chat-scope 会话拉整群）、`botmux quoted <message_id>`（按需读取被引用的消息，仅在 prompt 头部出现 `[用户引用了消息 ...]` 提示时使用）、`botmux bots list`（查群内其他机器人）。',
+  'ai.shell.helpers': '辅助命令：缺少前文时用 `botmux history` 按需回查当前会话；飞书范围按当前话题或整群，后台私密前文可用时也会包含。`botmux quoted <message_id>` 按需读取被引用的飞书消息，仅在 prompt 头部出现 `[用户引用了消息 ...]` 提示时使用。`botmux bots list` 查群内其他机器人。',
   'ai.shell.when_to_send': '对于需要回复的请求，必须通过 Bash 执行 botmux send --response-kind final 交付完整结果或具体阻碍，并核验发送成功后再结束；查询完成或只发进度不算交付。已成功交付不要重复发送。只有根本不是发给你的消息才让最终 assistant message 只输出 `BOTMUX_NOTHING_TO_SEND` 这一个词。',
   'ai.shell.no_visible_output_ok': '只有最终答复已通过 botmux send --response-kind final 成功交付（退出码 0），才可无终端正文地结束；progress 发送成功不代表任务完成。不要因“无输出”提示重发已交付的答案；发送结果未知先核对，不能直接当作成功或失败。',
   // replyDelivery=transcript（自动转发最终回复）的 shell-hints 变体：只用 intro /
@@ -1826,6 +1826,7 @@ export const messages: Record<string, string> = {
   'ai.available_bots.hint': '要跟这里的某个 bot 沟通或协作必须 --mention 它的 open_id（botmux send --mention ou_xxx ...），不 --mention 对方 bot 完全收不到消息',
   'ai.available_bots.hint_collapsed': '要跟别的 bot 沟通或协作先 `botmux bots list` 查 open_id 再 --mention，不 --mention 对方收不到',
   'ai.available_bots.collapsed_line': '群里有 {count} 个可协作 bot：{names}。',
+  'ai.followup.session_history': '飞书和后台的消息都属于当前任务的前文。直接沿用已有上下文。缺少能影响当前答复或工作的细节时，用 `botmux history` 按需回查。后台私密消息可用于内部工作。引用或转发后台内容须走现有的后台发布或授权代发流程。',
   'ai.followup.reminder': '需要回复的请求，结束前必须用 botmux send --response-kind final 交付结果或具体阻碍并核验成功；查询完成、发过进度不等于交付。已交付勿重发；只有根本不是发给你的消息才让 final 只输出 BOTMUX_NOTHING_TO_SEND。',
   'ai.followup.reminder_hook': '本会话通过 botmux 桥接飞书，用户看不到终端输出。需要回复的请求，结束前必须用 botmux send --response-kind final 交付结果或具体阻碍并核验成功；查询完成、发过进度不等于交付。已交付勿重发；只有根本不是发给你的消息才让 final 只输出 BOTMUX_NOTHING_TO_SEND。',
   'ai.followup.reminder_no_resend': '需要回复的请求，结束前必须用 botmux send --response-kind final 交付结果或具体阻碍并核验成功；查询完成、发过进度不等于交付。最终答复已成功交付时，终端无正文是正常的，不要重复发送；发送结果未知先核对。只有根本不是发给你的消息才让 final 只输出 BOTMUX_NOTHING_TO_SEND。',
