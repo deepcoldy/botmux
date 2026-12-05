@@ -58,7 +58,7 @@ import { pluginCommandGateway, renderPluginCommandHelp } from './plugins/command
 import { closeResidualIsLocal, describeCloseResidual, parseCloseResidual } from './close-residual.js';
 import * as sessionStore from '../services/session-store.js';
 import { markReportReplyInput } from './report-source-reply.js';
-import { findEffortTaskConfirmation, recordEffortTaskConfirmation } from '../services/codex-effort-task-state.js';
+import { findEffortTaskConfirmation, recordEffortTaskConfirmation, effortTaskSenderFingerprint, recordEffortTaskSenderFlip, parseEffortTaskCommand } from '../services/codex-effort-task-state.js';
 import * as scheduleStore from '../services/schedule-store.js';
 import * as scheduler from './scheduler.js';
 import { scheduledTaskRunAs } from './schedule-run-as.js';
@@ -2350,6 +2350,48 @@ function canOperateForCommandMessage(larkAppId: string, chatId: string | undefin
     : canOperate(larkAppId, chatId, message.senderId, message.senderUnionId);
 }
 
+/** The existing exact confirmation retirement/receipt path is also used before
+ * receiver birth admission. A retired input never authorizes a new actor or run. */
+export async function reconcileRetiredEffortTaskInput(
+  ds: DaemonSession, rootId: string, message: LarkMessage, deps: CommandHandlerDeps, larkAppId: string, nativeAudit?: { original: string; observed: string },
+): Promise<boolean> {
+  const replay = deps.effortTaskReplay;
+  const confirmation = replay && findEffortTaskConfirmation(ds.session, message.messageId);
+  const command = parseEffortTaskCommand(message.content);
+  const senderChanged = confirmation?.senderIdentityHash
+    ? confirmation.senderIdentityHash !== effortTaskSenderFingerprint(message)
+    : nativeAudit !== undefined && nativeAudit.original !== nativeAudit.observed;
+  if (!replay || !confirmation || (!command?.task && confirmation.terminal !== 'ignored' && !senderChanged)) return false;
+  const worker = ds.worker, workerGeneration = ds.workerGeneration;
+  const generation = ds.session.workerGeneration, nativeId = ds.session.cliSessionId, sessionId = ds.session.sessionId;
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
+  const committed = ds.session.durablePrimaryInputCommits?.some(proof => proof.turnId === message.messageId);
+  const current = () => deps.activeSessions.get(sessionKey(rootId, larkAppId)) === ds
+    && ds.session.sessionId === sessionId && ds.worker === worker && ds.workerGeneration === workerGeneration
+    && ds.session.workerGeneration === generation
+    && ((cliId === 'atomcode' && nativeId === undefined) || ds.session.cliSessionId === nativeId)
+    && ds.session.status === 'active';
+  if (confirmation.terminal && confirmation.inputHash === replay.inputHash) {
+    try { await replay.checkpoint(ds.session, current); }
+    catch { replay.retry('terminal effort task checkpoint is not yet durable'); return true; }
+    if (confirmation.terminal === 'admitted') replay.complete();
+    return true;
+  }
+  if (confirmation.inputHash === replay.inputHash && confirmation.effort === command?.effort
+    && (committed || (confirmation.cliId === cliId
+      && (!(cliId === 'atomcode' && confirmation.nativeId === undefined) && confirmation.nativeId === nativeId)
+      && confirmation.workerGeneration === workerGeneration && confirmation.sessionWorkerGeneration === generation))) return false;
+  const auditedSenderFlip = recordEffortTaskSenderFlip(confirmation, message, nativeAudit);
+  if (auditedSenderFlip) logger.warn(`[${larkAppId}] retired effort sender flip ${message.messageId}: ${JSON.stringify(confirmation.senderFlipAudit)}`);
+  try {
+    confirmation.terminal = 'ignored';
+    sessionStore.updateSession(ds.session);
+    await replay.checkpoint(ds.session, current);
+  } catch { replay.retry('retired effort task checkpoint is not yet durable'); return true; }
+  await deps.sessionReply(rootId, t('cmd.effort.task_not_submitted', { task: command?.task ?? '' }, localeForBot(larkAppId)));
+  return true;
+}
+
 type QueuedFork = {
   rootId: string;
   message: LarkMessage;
@@ -3103,46 +3145,24 @@ export async function handleCommand(
           break;
         }
         const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
-        const match = /^\/effort\s+(low|medium|high|xhigh|max|ultra)(?:\s+([\s\S]*))?$/i.exec(message.content.trim());
-        if (!match) {
+        const effortCommand = parseEffortTaskCommand(message.content);
+        if (!effortCommand) {
           await sessionReply(rootId, t(cliId === 'atomcode' ? 'cmd.effort.atomcode_usage' : 'cmd.effort.usage', undefined, loc));
           break;
         }
-        const effort = match[1]!.toLowerCase();
-        const task = match[2]?.trim();
+        const { effort, task } = effortCommand;
         const worker = ds.worker;
         const workerGeneration = ds.workerGeneration;
         const generation = ds.session.workerGeneration;
         const nativeId = ds.session.cliSessionId;
         const replay = task ? deps.effortTaskReplay : undefined;
         const confirmation = replay ? findEffortTaskConfirmation(ds.session, message.messageId) : undefined;
-        const committed = !!confirmation && ds.session.durablePrimaryInputCommits?.some(proof => proof.turnId === message.messageId);
         const current = () => activeSessions.get(sessionKey(rootId, larkAppId!)) === ds
           && ds.worker === worker && ds.workerGeneration === workerGeneration
           && ds.session.workerGeneration === generation
-          && ((cliId === 'atomcode' && nativeId === undefined) || ds.session.cliSessionId === nativeId)
-          && ds.session.status === 'active';
-        if (confirmation?.terminal && confirmation.inputHash === replay!.inputHash) {
-          try { await replay!.checkpoint(ds.session, current); }
-          catch { replay!.retry('terminal effort task checkpoint is not yet durable'); break; }
-          if (confirmation.terminal === 'admitted') replay!.complete();
-          break;
-        }
-        if (confirmation && (confirmation.inputHash !== replay!.inputHash || confirmation.effort !== effort
-          || (!committed && (confirmation.cliId !== cliId
-            || (!(cliId === 'atomcode' && confirmation.nativeId === undefined) && confirmation.nativeId !== nativeId)
-            || confirmation.workerGeneration !== workerGeneration || confirmation.sessionWorkerGeneration !== generation)))) {
-          try {
-            confirmation.terminal = 'ignored';
-            sessionStore.updateSession(ds.session);
-            await replay!.checkpoint(ds.session, current);
-          } catch {
-            replay!.retry('retired effort task checkpoint is not yet durable');
-            break;
-          }
-          await sessionReply(rootId, t('cmd.effort.task_not_submitted', { task }, loc));
-          break;
-        }
+          && ((cliId === 'atomcode' && nativeId === undefined) || ds.session.cliSessionId === nativeId) && ds.session.status === 'active';
+        // Unconfirmed commands keep their original first-await/native IPC order.
+        if (confirmation && await reconcileRetiredEffortTaskInput(ds, rootId, message, deps, larkAppId!)) break;
         if (replay && !confirmation && (ds.session.codexEffortTaskConfirmations?.length ?? 0) >= 64
           && !ds.session.codexEffortTaskConfirmations?.some(entry => entry.terminal || ds.session.durablePrimaryInputCommits?.some(proof => proof.turnId === entry.messageId))) {
           try { await replay.checkpoint(ds.session, current); }
@@ -3159,6 +3179,7 @@ export async function handleCommand(
         if (replay && saved && current()) {
           try {
             recordEffortTaskConfirmation(ds.session, { messageId: message.messageId, inputHash: replay.inputHash,
+              senderIdentityHash: effortTaskSenderFingerprint(message),
               effort: effort as NonNullable<import('../types.js').Session['reasoningEffort']>, cliId: cliId!,
               nativeId: ds.session.cliSessionId ?? nativeId, workerGeneration, sessionWorkerGeneration: generation });
             sessionStore.updateSession(ds.session);

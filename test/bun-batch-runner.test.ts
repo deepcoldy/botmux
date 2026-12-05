@@ -31,6 +31,15 @@ describe('conservative Bun batch classification', () => {
   });
 
   it.each([
+    'test/execution-capacity-birth-fixture-hygiene.test.ts',
+    'test/guard-adequacy-224a.test.ts',
+  ])('keeps real receiver lifecycle fixture out of shared batches: %s', file => {
+    expect(classifyBunTestFile(file, 'it("owns its process", () => {});')).toMatchObject({
+      batchable: false, reasons: ['BUN_ISOLATED_FILES'],
+    });
+  });
+
+  it.each([
     'vi.mock("module", () => ({}));',
     'mock.module("module", () => ({}));',
     'vi.doMock("module");',

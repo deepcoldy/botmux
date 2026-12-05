@@ -88,6 +88,10 @@ const transferState = vi.hoisted(() => ({
 vi.mock('../src/core/worker-pool.js', () => ({
   dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
   forkWorker: vi.fn(),
+  // These legacy restore controls keep capacity disabled. The real capacity
+  // journal/dispatch contract is exercised separately with real SQLite.
+  reconcileExecutionCapacityBeforeRestore: vi.fn(),
+  resumeExecutionCapacityQueue: vi.fn(),
   settleOfflineReconciledQueuedActivation: vi.fn(),
   forkAdoptWorker: vi.fn(),
   // Faithful union: any isolation source (live bot flag or the session's frozen

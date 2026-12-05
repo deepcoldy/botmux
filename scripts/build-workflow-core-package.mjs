@@ -129,6 +129,12 @@ function assertBundleInputsAllowed(metafile) {
     'src/workflows/v3/dag.ts',
     'src/workflows/v3/dag-loader.ts',                 // node:fs + dag.ts
     'src/workflows/v3/dag-revision.ts',               // node:fs/crypto/path + allowlisted v3 modules
+    // PR #4408 capacity settlement helpers: only node builtins + fs-durability/
+    // file-lock + allowlisted v3 siblings (preparation/journal/attempt-ledger/
+    // runtime-host-contract types); no daemon/Lark/session/worker code.
+    'src/workflows/v3/execution-capacity-preparation.ts',
+    'src/workflows/v3/execution-capacity-rollback.ts',
+    'src/workflows/v3/execution-capacity-settlement.ts',
     'src/workflows/v3/external-attempt-ledger.ts',    // pure journal fold
     'src/workflows/v3/external-control.ts',           // node built-ins + allowlisted v3 modules
     'src/workflows/v3/external-executor.ts',          // transport-neutral seam (constants + types)

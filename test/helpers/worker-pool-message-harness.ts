@@ -54,6 +54,7 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // worker-pool function; extracted IPC clauses run under a plain `with(scope)`
   // and cannot see module-scope declarations, so wire the real implementation.
   if (!('clearRemoteTurnTiming' in scope)) scope.clearRemoteTurnTiming = loadWorkerPoolFunction('clearRemoteTurnTiming', scope);
+  if (!('observeCapacity' in scope)) scope.observeCapacity = loadWorkerPoolFunction('observeCapacity', scope);
   // Required-reply terminal settlement crosses these module-level seams. Inject
   // the real extracted functions without importing worker-pool itself: that
   // would load the full daemon graph and conflict with isolated test mocks.

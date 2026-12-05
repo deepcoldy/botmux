@@ -1,0 +1,747 @@
+import { randomUUID, createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { creatorBirthKey, type CreatorBirth } from './creator-birth.js';
+import type { ExecutionCapacitySubject, ExecutionCapacityGrant } from '../workflows/v3/runtime-host-contract.js';
+import type { CliTurnPayload, FrozenSessionReplyContext, Session, TrustedCaller } from '../types.js';
+import type { ForkResumeOrTurnId, ForkWorkerOptions } from '../core/worker-pool.js';
+import type { ExecutionConcurrencyPolicy } from '../core/execution-capacity-policy.js';
+import { mutateExecutionCapacity, readExecutionCapacityState, freezeLegacySessionCreatorBirth, getOwnedSession } from './session-store.js';
+
+export type ExecutionCapacityPhase = 'reserved' | 'executing' | 'waiting_for_capacity' | 'idle' | 'reconciliation_required' | 'cancelled' | 'rejected';
+export interface ExecutionCapacityProjection {
+  phase: ExecutionCapacityPhase;
+  initiator: string;
+  token?: string;
+  queuedAt?: number;
+  reason?: string;
+  pendingInputs: number;
+  queuePosition?: number;
+}
+export interface CapacityQueueNotice {
+  requestId: string; position: number; queuedAt: number; uuid: string;
+  state: 'pending' | 'unknown' | 'sent' | 'suppressed';
+  messageId?: string;
+}
+export interface CapacityRequest {
+  id: string;
+  kind: 'fork' | 'input' | 'adopt' | 'v3_attempt';
+  snapshot?: Record<string, unknown>;
+  executionKind?: 'scheduled';
+  adoptOptions?: { restoredFromMetadata?: boolean; atMostOnce?: boolean; trustedCaller?: TrustedCaller };
+  payload: CliTurnPayload;
+  /** Frozen action caller, distinct from the session's immutable creator. */
+  trustedCaller?: TrustedCaller;
+  turnId: string;
+  dispatchAttempt?: number;
+  resume?: ForkResumeOrTurnId;
+  forkOptions?: Pick<ForkWorkerOptions, 'memoryNoticeAudience' | 'deferDuringDeviceIsolation' | 'reattachLiveBackend' | 'deploymentContinuation'>;
+  inputOptions?: { atMostOnce?: true; durablePrimaryInbox?: true; codexAppSteerable?: true; trustedCaller?: TrustedCaller; queueAfterActiveTurn?: true; purgeUndersizedImages?: true; notifyRejection?: false; failedTurnResendOf?: string };
+  replyContext?: FrozenSessionReplyContext;
+  state: 'prepared' | 'attempted' | 'submitted' | 'terminal';
+  generation?: number;
+  admittedAt: number;
+  outcome?: 'not_started' | 'cancelled' | 'rejected';
+}
+export function executionCapacityTrustedCaller(request: CapacityRequest): TrustedCaller | undefined {
+  // Legacy queued forks/adopts already carry their authenticated caller in
+  // these envelopes. Never substitute creator/owner/history for a missing one.
+  const resumeCaller = typeof request.resume === 'object' && request.resume !== null
+    ? request.resume.trustedCaller : undefined;
+  const callers = [request.trustedCaller, request.inputOptions?.trustedCaller,
+    resumeCaller, request.adoptOptions?.trustedCaller, request.payload.trustedCaller]
+    .filter((caller): caller is TrustedCaller => caller !== undefined);
+  if (callers.some(caller => !isDeepStrictEqual(caller, callers[0]))) {
+    throw new Error('execution capacity caller identity conflict');
+  }
+  return callers[0];
+}
+
+export interface ExecutionCapacityRecord {
+  sessionId: string;
+  /** Internal CAS metadata; never projected as a quota or configuration value. */
+  revision?: number;
+  subject?: ExecutionCapacitySubject;
+  launchStage?: 'planned' | 'create_intent' | 'bound' | 'spawn_intent' | 'init_intent' | 'input_intent' | 'native_accepted' | 'main_terminal' | 'outer_closed' | 'settled';
+  ownerEpoch?: string;
+  recoveryFence?: { bootId: string; backendKey: string };
+  leaseIdentity?: string;
+  stopProof?: string;
+  terminalProof?: string;
+  creatorBirth?: CreatorBirth;
+  creatorOpenId?: string;
+  scheduled?: boolean;
+  initiator: string;
+  phase: ExecutionCapacityPhase;
+  token?: string;
+  order: number;
+  queuedAt?: number;
+  reason?: string;
+  pending: CapacityRequest[];
+  inFlight: CapacityRequest[];
+  history: CapacityRequest[];
+  workerGeneration?: number;
+  workerPid?: number;
+  workerProcStart?: string;
+  spawnAttempted?: boolean;
+  reservedAt?: number;
+  backgroundTasks?: number;
+  sawWorking?: boolean;
+  bootId?: string;
+  queueNotice?: CapacityQueueNotice;
+  priorQueueNotices?: CapacityQueueNotice[];
+}
+export interface ExecutionCapacityState {
+  version: 1;
+  botId: string;
+  nextOrder: number;
+  cursor?: string;
+  initiators?: string[];
+  records: Record<string, ExecutionCapacityRecord>;
+}
+export type CapacityAdmission =
+  | { kind: 'dispatch'; token: string; ownerEpoch?: string; request: CapacityRequest }
+  | { kind: 'waiting' | 'duplicate' }
+  | { kind: 'rejected'; reason: string };
+
+const held = (record: ExecutionCapacityRecord): boolean => record.token !== undefined;
+const creatorId = (row: Session): string | undefined => row.creatorBirth
+  ? row.creatorBirth.kind === 'unattributed' ? undefined : row.creatorBirth.stableId : row.creatorOpenId;
+const initiatorFor = (botId: string, row: Session): string => row.creatorBirth
+  ? creatorBirthKey(botId, row.creatorBirth) : JSON.stringify([botId, row.creatorOpenId ?? null]);
+const perCreatorLimit = (policy: ExecutionConcurrencyPolicy, creator: string | undefined, scheduled = false): number =>
+  scheduled && policy.exemptScheduledPerCreator ? Infinity : policy.perInitiator[creator ?? '__missing_creator__'] ?? policy.defaultPerInitiator;
+const projection = (record: ExecutionCapacityRecord): ExecutionCapacityProjection => ({
+  phase: record.phase, initiator: record.initiator, token: record.token,
+  queuedAt: record.queuedAt, reason: record.reason, pendingInputs: record.pending.length,
+  queuePosition: record.queueNotice?.position,
+});
+function publish(rows: Map<string, Session>, record: ExecutionCapacityRecord): void {
+  const row = rows.get(record.sessionId);
+  if (row) row.executionCapacity = projection(record);
+}
+function room(state: ExecutionCapacityState, initiator: string, creator: string | undefined, policy: ExecutionConcurrencyPolicy, scheduled = false): boolean {
+  const active = Object.values(state.records).filter(held);
+  return active.length < policy.totalPerBot && active.filter(record => record.initiator === initiator
+    && !(record.scheduled && policy.exemptScheduledPerCreator)).length < perCreatorLimit(policy, creator, scheduled);
+}
+function reserve(state: ExecutionCapacityState, record: ExecutionCapacityRecord, request: CapacityRequest, bootId: string): CapacityAdmission {
+  record.token = randomUUID();
+  record.ownerEpoch = randomUUID();
+  record.recoveryFence = undefined;
+  record.reservedAt = Date.now();
+  record.phase = 'reserved';
+  record.reason = undefined;
+  record.bootId = bootId;
+  record.backgroundTasks = undefined;
+  record.sawWorking = false;
+  record.spawnAttempted = false;
+  record.workerGeneration = undefined;
+  record.workerPid = undefined;
+  record.workerProcStart = undefined;
+  if (record.subject?.kind === 'v3_attempt') {
+    record.launchStage = 'planned'; record.ownerEpoch = randomUUID();
+    record.leaseIdentity = undefined; record.stopProof = undefined; record.terminalProof = undefined;
+  }
+  record.inFlight.push(request);
+  record.queuedAt = undefined;
+  state.cursor = record.initiator;
+  return { kind: 'dispatch', token: record.token, ownerEpoch: record.ownerEpoch, request: structuredClone(request) };
+}
+function retainLatestResolved<T>(values: T[], resolved: (value: T) => boolean): T[] {
+  let remaining = 128;
+  // Unresolved responsibility is never charged to or evicted by this window.
+  return [...values].reverse().filter(value => !resolved(value) || remaining-- > 0).reverse();
+}
+function appendExecutionCapacityHistory(record: ExecutionCapacityRecord, requests: CapacityRequest[]): void {
+  record.history.push(...requests);
+  // Existing native turn/idempotency ledgers remain the stronger authority.
+  record.history = retainLatestResolved(record.history, input => input.state === 'terminal' || input.outcome !== undefined);
+}
+function trimExecutionCapacityPriorNotices(record: ExecutionCapacityRecord): void {
+  if (record.priorQueueNotices) record.priorQueueNotices = retainLatestResolved(record.priorQueueNotices,
+    notice => notice.state === 'sent' || notice.state === 'suppressed');
+}
+function archive(record: ExecutionCapacityRecord, request: CapacityRequest): void {
+  appendExecutionCapacityHistory(record, [{ ...request, state: 'terminal' }]);
+}
+function releaseIfSettled(record: ExecutionCapacityRecord): boolean {
+  if (!record.token || record.pending.length > 0 || record.inFlight.length > 0 || record.backgroundTasks !== 0) return false;
+  record.token = undefined;
+  record.phase = record.pending.length ? 'waiting_for_capacity' : 'idle';
+  record.spawnAttempted = false;
+  if (record.pending.length) record.queuedAt ??= record.pending[0].admittedAt;
+  return true;
+}
+export function seedExistingExecutionCapacity(botId: string, live: Array<{ sessionId: string; generation?: number; backgroundTasks?: number }>, bootId: string): void {
+  if (!live.length) return;
+  for (const fact of live) {
+    const row = getOwnedSession(fact.sessionId);
+    if (row?.status === 'active' && !row.creatorBirth) freezeLegacySessionCreatorBirth(fact.sessionId);
+  }
+  mutateExecutionCapacity(botId, (state, rows) => {
+    for (const fact of live) {
+      const row = rows.get(fact.sessionId);
+      if (!row || row.status !== 'active') continue;
+      const prior = state.records[fact.sessionId];
+      if (prior) {
+        if (!prior.creatorBirth && row.creatorBirth) {
+          prior.creatorBirth = row.creatorBirth; prior.creatorOpenId = creatorId(row); prior.initiator = initiatorFor(botId, row);
+          prior.reason ??= 'legacy_birth_grandfathered'; publish(rows, prior);
+        }
+        continue;
+      }
+      const record: ExecutionCapacityRecord = { sessionId: row.sessionId, creatorOpenId: creatorId(row), creatorBirth: row.creatorBirth, scheduled: row.creationSource === 'schedule',
+        initiator: initiatorFor(botId, row), phase: 'executing', token: randomUUID(),
+        order: state.nextOrder++, pending: [], inFlight: [], history: [], workerGeneration: fact.generation,
+        backgroundTasks: fact.backgroundTasks, sawWorking: true, spawnAttempted: true, reservedAt: Date.now(), bootId };
+      state.records[row.sessionId] = record;
+      publish(rows, record);
+    }
+  });
+}
+
+export function admitExecutionCapacity(args: {
+  botId: string; sessionId: string; request: CapacityRequest; policy: ExecutionConcurrencyPolicy; bootId: string;
+  subject?: ExecutionCapacitySubject; creatorBirth?: CreatorBirth;
+}): CapacityAdmission {
+  return mutateExecutionCapacity(args.botId, (state, rows) => {
+    const row = rows.get(args.sessionId);
+    const v3 = args.subject?.kind === 'v3_attempt';
+    if (v3 && (args.subject!.receiverBot !== args.botId || args.subject!.subjectId !== args.sessionId
+      || !args.subject!.runId || !args.subject!.attemptId)) return { kind: 'rejected', reason: 'execution_subject_mismatch' };
+    if (!v3 && (!row || row.status !== 'active')) return { kind: 'rejected', reason: 'session_closed_or_missing' };
+    if (v3 && row) return { kind: 'rejected', reason: 'execution_subject_session_collision' };
+    const birth = v3 ? args.creatorBirth : row?.creatorBirth;
+    if (birth && birth.receiverBot !== args.botId) return { kind: 'rejected', reason: 'creator_receiver_mismatch' };
+    const creator = v3 ? birth?.kind === 'unattributed' ? undefined : birth?.stableId : creatorId(row!);
+    const scheduled = row?.creationSource === 'schedule' || args.request.executionKind === 'scheduled';
+    // Bots use exactly the same app-scoped creator key as people. All legacy
+    // creator-less rows share one explicit, capped bucket; never borrow owner.
+    const initiator = v3 ? birth ? creatorBirthKey(args.botId, birth) : creatorBirthKey(args.botId, { kind: 'unattributed', stableId: '__unattributed__' }) : initiatorFor(args.botId, row!);
+    let record = state.records[args.sessionId];
+    if (record && v3 && (record.subject?.kind !== 'v3_attempt' || JSON.stringify(record.subject) !== JSON.stringify(args.subject)))
+      return { kind: 'rejected', reason: 'execution_subject_changed' };
+    if (record && !record.creatorBirth && birth) {
+      record.creatorBirth = birth; record.creatorOpenId = creator; record.initiator = initiator;
+    }
+    if (record && record.initiator !== initiator) return { kind: 'rejected', reason: 'creator_identity_changed' };
+    if (record && !record.token) record.scheduled = scheduled;
+    const previous = record && [...record.pending, ...record.inFlight, ...record.history].find(request => request.id === args.request.id);
+    // Request identity is immutable in every state. Check content before the
+    // held/queued duplicate fast path so edited input is never silently dropped.
+    if (previous && JSON.stringify(previous.payload) !== JSON.stringify(args.request.payload)) return { kind: 'rejected', reason: 'input_id_conflict' };
+    if (previous && (previous.outcome !== 'not_started' || held(record!))) return { kind: 'duplicate' };
+    const input: CapacityRequest = previous ? { ...structuredClone(previous), state: 'prepared', outcome: undefined,
+      generation: undefined, admittedAt: args.request.admittedAt } : structuredClone(args.request);
+    input.trustedCaller = structuredClone(executionCapacityTrustedCaller(input));
+    if (record?.phase === 'reconciliation_required') return { kind: 'rejected', reason: 'submission_requires_reconciliation' };
+    if (Buffer.byteLength(JSON.stringify(args.request), 'utf8') > args.policy.maxInputBytes) return { kind: 'rejected', reason: 'input_too_large' };
+    if (record && record.pending.length + record.inFlight.length >= args.policy.maxInputsPerSession) return { kind: 'rejected', reason: 'session_input_queue_full' };
+    if (args.policy.enabled && !record?.token && (perCreatorLimit(args.policy, creator, scheduled) === 0 || args.policy.totalPerBot === 0)) return { kind: 'rejected', reason: 'execution_disabled_by_limit' };
+    if (!record) {
+      record = { sessionId: args.sessionId, subject: args.subject, creatorOpenId: creator, creatorBirth: birth, scheduled, initiator, phase: 'idle',
+        order: state.nextOrder++, pending: [], inFlight: [], history: [] };
+      state.records[args.sessionId] = record;
+    }
+    if (held(record)) {
+      if (record.pending.length || record.inFlight.some(request => request.state === 'prepared')) {
+        record.pending.push(structuredClone(input));
+        publish(rows, record);
+        return { kind: 'waiting' };
+      }
+      record.inFlight.push(structuredClone(input));
+      // Every new main task must observe its own background state before release.
+      record.backgroundTasks = undefined;
+      publish(rows, record);
+      return { kind: 'dispatch', token: record.token!, ownerEpoch: record.ownerEpoch, request: structuredClone(input) };
+    }
+    const sameCreatorWaiting = Object.values(state.records).some(other => other !== record
+      && other.initiator === initiator && other.phase === 'waiting_for_capacity' && other.pending.length > 0);
+    // A new creator cannot steal a shared total slot from existing waiters.
+    const anyWaiting = Object.values(state.records).some(other => other !== record && other.phase === 'waiting_for_capacity' && other.pending.length > 0);
+    // A same-session arrival cannot bypass its own durable head while a slot
+    // becomes available. Only the shared dequeuer may reserve that head.
+    if (record.pending.length === 0 && !sameCreatorWaiting && !anyWaiting
+      && (!args.policy.enabled || room(state, initiator, creator, args.policy, scheduled))) {
+      if (previous) record.history = record.history.filter(candidate => candidate !== previous);
+      const result = reserve(state, record, structuredClone(input), args.bootId);
+      publish(rows, record);
+      return result;
+    }
+    if (record.phase !== 'waiting_for_capacity'
+      && Object.values(state.records).filter(other => other.phase === 'waiting_for_capacity').length >= args.policy.maxQueuedSessions) return { kind: 'rejected', reason: 'capacity_queue_full' };
+    if (record.phase !== 'waiting_for_capacity') {
+      record.order = state.nextOrder++;
+      record.queuedAt = args.request.admittedAt;
+      if (record.queueNotice) {
+        (record.priorQueueNotices ??= []).push(record.queueNotice);
+        trimExecutionCapacityPriorNotices(record);
+      }
+      record.queueNotice = { requestId: input.id, position: 1 + Object.values(state.records).filter(other =>
+        other !== record && other.phase === 'waiting_for_capacity' && other.pending.length > 0).length,
+        queuedAt: input.admittedAt, uuid: randomUUID(), state: 'pending' };
+    }
+    if (previous) record.history = record.history.filter(candidate => candidate !== previous);
+    record.phase = 'waiting_for_capacity';
+    record.pending.push(structuredClone(input));
+    publish(rows, record);
+    return { kind: 'waiting' };
+  });
+}
+
+/** Select exactly one durable head. The caller dispatches outside this SQLite
+ * transaction. Configuration/access are rechecked on every dequeue. */
+export function dequeueExecutionCapacity(args: {
+  botId: string; policy: ExecutionConcurrencyPolicy; bootId: string; now: number;
+  allowed: (row: Session, request: CapacityRequest) => boolean;
+  allowedSubject?: (record: ExecutionCapacityRecord, request: CapacityRequest) => boolean;
+  registered: (sessionId: string) => boolean;
+  canSendFollowup: (sessionId: string) => boolean;
+}): { sessionId: string; token: string; ownerEpoch?: string; request: CapacityRequest } | undefined {
+  return mutateExecutionCapacity(args.botId, (state, rows) => {
+    for (const record of Object.values(state.records)) {
+      const row = rows.get(record.sessionId);
+      if (record.phase !== 'waiting_for_capacity' || !record.pending.length) continue;
+      const v3 = record.subject?.kind === 'v3_attempt';
+      const reason = !v3 && (!row || row.status !== 'active') ? 'session_closed'
+        : args.now - (record.queuedAt ?? record.pending[0].admittedAt) >= args.policy.maxWaitMs ? 'capacity_wait_expired'
+        : !v3 && record.initiator !== initiatorFor(args.botId, row!) ? 'creator_identity_changed'
+        : (v3 ? args.allowedSubject && !args.allowedSubject(record, record.pending[0]) : !args.allowed(row!, record.pending[0])) ? 'permission_revoked'
+        : args.policy.enabled && (perCreatorLimit(args.policy, record.creatorOpenId, record.scheduled) === 0 || args.policy.totalPerBot === 0) ? 'execution_disabled_by_limit' : undefined;
+      if (reason) {
+        appendExecutionCapacityHistory(record, record.pending.map(input => ({ ...input, state: 'terminal' as const,
+          outcome: reason === 'session_closed' ? 'cancelled' as const : 'rejected' as const })));
+        record.pending = [];
+        record.phase = reason === 'session_closed' ? 'cancelled' : 'rejected';
+        record.reason = reason;
+        publish(rows, record);
+      }
+    }
+    const followup = Object.values(state.records).filter(record => record.subject?.kind !== 'v3_attempt' && held(record) && record.phase !== 'reconciliation_required'
+      && record.pending.length && record.inFlight.every(request => request.state !== 'prepared') && args.canSendFollowup(record.sessionId))
+      .sort((a, b) => a.pending[0].admittedAt - b.pending[0].admittedAt)[0];
+    if (followup) {
+      const row = rows.get(followup.sessionId);
+      const request = followup.pending[0];
+      if (row?.status === 'active' && args.allowed(row, request)) {
+        followup.pending.shift();
+        followup.inFlight.push(request);
+        followup.backgroundTasks = undefined;
+        publish(rows, followup);
+        return { sessionId: followup.sessionId, token: followup.token!, ownerEpoch: followup.ownerEpoch, request: structuredClone(request) };
+      }
+      followup.reason = 'permission_revoked';
+      // Preserve rejected exact inputs, not a synthetic replay.
+      appendExecutionCapacityHistory(followup, followup.pending.map(input => ({ ...input, state: 'terminal' as const, outcome: 'rejected' as const })));
+      followup.pending = [];
+      publish(rows, followup);
+    }
+    const waiters = Object.values(state.records).filter(record => record.phase === 'waiting_for_capacity'
+      && record.pending.length).sort((a, b) => a.order - b.order);
+    const creators = state.initiators ??= [...new Set(Object.values(state.records).sort((a, b) => a.order - b.order).map(record => record.initiator))];
+    for (const record of waiters) if (!creators.includes(record.initiator)) creators.push(record.initiator);
+    // Keep the cursor in the complete creator ring even when its queue is empty:
+    // deleting it here would repeatedly restart at the oldest creator and starve others.
+    const cursorIndex = creators.indexOf(state.cursor ?? '');
+    const roundRobin = cursorIndex < 0 ? creators : [...creators.slice(cursorIndex + 1), ...creators.slice(0, cursorIndex + 1)];
+    for (const initiator of roundRobin) {
+      const record = waiters.find(candidate => candidate.initiator === initiator);
+      if (!record || !args.registered(record.sessionId)) continue;
+      if (args.policy.enabled && !room(state, record.initiator, record.creatorOpenId, args.policy, record.scheduled)) continue;
+      const request = record.pending.shift()!;
+      const result = reserve(state, record, request, args.bootId);
+      publish(rows, record);
+      if (result.kind === 'dispatch') return { sessionId: record.sessionId, token: result.token, ownerEpoch: result.ownerEpoch, request: result.request };
+    }
+    return undefined;
+  });
+}
+export function markExecutionCapacityDispatch(botId: string, sessionId: string, token: string, requestId: string, generation?: number, worker?: { pid?: number; procStart?: string; ownerEpoch?: string }): void {
+  mutateExecutionCapacity(botId, (state, rows) => {
+    const record = state.records[sessionId];
+    const request = record?.inFlight.find(input => input.id === requestId);
+    if (!record || record.token !== token || !request || !capacityEpochMatches(record, worker?.ownerEpoch)
+      || record.phase === 'reconciliation_required') throw new Error('execution capacity reservation lost before IPC');
+    request.state = 'attempted';
+    request.generation = generation;
+    record.workerGeneration = generation;
+    record.workerPid = worker?.pid;
+    record.workerProcStart = worker?.procStart;
+    record.phase = 'executing';
+    publish(rows, record);
+  });
+}
+/** Revalidate after any user/runtime callback, immediately before native IPC.
+ * This is a current owned-store barrier, not another dispatch or release. */
+export function assertExecutionCapacityDispatch(botId: string, sessionId: string, token: string, requestId: string,
+  generation: number, worker: { pid?: number; procStart?: string; ownerEpoch?: string }): void {
+  mutateExecutionCapacity(botId, state => {
+    const record = state.records[sessionId];
+    const input = record?.inFlight.find(request => request.id === requestId);
+    if (!record || record.token !== token || !capacityEpochMatches(record, worker.ownerEpoch)
+      || record.phase === 'reconciliation_required' || record.workerGeneration !== generation
+      || record.workerPid !== worker.pid || record.workerProcStart !== worker.procStart || !input
+      || input.generation !== generation || (input.state !== 'attempted' && input.state !== 'submitted')) {
+      throw new Error('execution capacity reservation lost at native IPC boundary');
+    }
+  });
+}
+export function markExecutionCapacitySpawn(botId: string, sessionId: string, token: string, generation: number, ownerEpoch?: string): void {
+  mutateExecutionCapacity(botId, (state, rows) => {
+    const record = state.records[sessionId];
+    if (!record || record.token !== token || !capacityEpochMatches(record, ownerEpoch)
+      || record.phase === 'reconciliation_required') throw new Error('execution capacity reservation lost before spawn');
+    record.spawnAttempted = true;
+    record.workerPid = undefined;
+    record.workerProcStart = undefined;
+    record.workerGeneration = generation;
+    publish(rows, record);
+  });
+}
+/** Bind the process actually returned by fork; an unbound intent is UNKNOWN. */
+export function bindExecutionCapacityWorker(botId: string, sessionId: string, token: string, generation: number,
+  worker: { pid?: number; procStart?: string }, ownerEpoch?: string): void {
+  mutateExecutionCapacity(botId, (state, rows) => {
+    const record = state.records[sessionId];
+    if (!record || record.token !== token || !record.spawnAttempted || record.workerGeneration !== generation
+      || !capacityEpochMatches(record, ownerEpoch) || record.phase === 'reconciliation_required') {
+      throw new Error('execution capacity reservation lost before worker binding');
+    }
+    record.workerPid = worker.pid;
+    record.workerProcStart = worker.procStart;
+    publish(rows, record);
+  });
+}
+export function failExecutionCapacityStart(botId: string, sessionId: string, token: string, reason: string, ownerEpoch?: string): void {
+  mutateExecutionCapacity(botId, (state, rows) => {
+    const record = state.records[sessionId];
+    if (!record || record.token !== token || !capacityEpochMatches(record, ownerEpoch)) return;
+    // Prepared describes input delivery, not process absence. A spawn intent
+    // can already own a live worker before bootstrap/IPC; only the existing
+    // exact recovery/teardown proof may release that reservation.
+    if (record.spawnAttempted || record.inFlight.some(request => request.state === 'attempted' || request.state === 'submitted')) {
+      record.phase = 'reconciliation_required';
+      record.reason = reason;
+    } else {
+      appendExecutionCapacityHistory(record, record.inFlight.map(input => ({ ...input, outcome: 'not_started' as const })));
+      record.inFlight = [];
+      record.token = undefined;
+      record.phase = record.pending.length ? 'waiting_for_capacity' : 'rejected';
+      if (record.pending.length) {
+        record.order = state.nextOrder++;
+        record.queuedAt ??= record.pending[0].admittedAt;
+      }
+      record.spawnAttempted = false;
+      record.reason = reason;
+    }
+    publish(rows, record);
+  });
+}
+export function observeExecutionCapacityInput(botId: string, sessionId: string, turnId: string, generation: number, dispatchAttempt?: number, ownerEpoch?: string): void {
+  mutateExecutionCapacity(botId, (state, rows) => {
+    const record = state.records[sessionId];
+    if (!record?.token || record.workerGeneration !== generation || !capacityEpochMatches(record, ownerEpoch)) return;
+    for (const request of record.inFlight) if (request.turnId === turnId && request.dispatchAttempt === dispatchAttempt) {
+      request.state = 'submitted';
+      request.generation = generation;
+    }
+    publish(rows, record);
+  });
+}
+export function settleExecutionCapacityTurn(botId: string, sessionId: string, turnId: string, generation: number, dispatchAttempt?: number, ownerEpoch?: string): boolean {
+  return mutateExecutionCapacity(botId, (state, rows) => {
+    const record = state.records[sessionId];
+    if (!record?.token || record.workerGeneration !== generation || !capacityEpochMatches(record, ownerEpoch)) return false;
+    const completed = record.inFlight.filter(request => request.turnId === turnId
+      && request.generation === generation && request.dispatchAttempt === dispatchAttempt);
+    for (const request of completed) archive(record, request);
+    record.inFlight = record.inFlight.filter(request => !completed.includes(request));
+    // Require a subsequent background observation: a terminal can precede the
+    // worker's final backgroundTasks frame and is not itself proof of zero.
+    if (completed.length) record.backgroundTasks = undefined;
+    publish(rows, record);
+    return completed.length > 0;
+  });
+}
+export function observeExecutionCapacityScreen(botId: string, sessionId: string, generation: number, status: string, backgroundTasks: number, options: { mainSettled?: boolean; inputsPending?: boolean; ownerEpoch?: string } = {}): boolean {
+  return mutateExecutionCapacity(botId, (state, rows) => {
+    const record = state.records[sessionId];
+    if (!record?.token || record.workerGeneration !== generation || !capacityEpochMatches(record, options.ownerEpoch)) return false;
+    if (status === 'working' || status === 'analyzing') record.sawWorking = true;
+    record.backgroundTasks = Math.max(0, Math.floor(backgroundTasks));
+    if (status === 'idle' && options.mainSettled && record.sawWorking) {
+      // A display hint can settle dispatched work, never an unsent opening.
+      const completed = record.inFlight.filter(request => request.state !== 'prepared');
+      for (const request of completed) archive(record, request);
+      record.inFlight = record.inFlight.filter(request => !completed.includes(request));
+    }
+    if (status === 'idle' && record.inFlight.length > 0 && record.inFlight.every(request =>
+      request.payload.content === '' && !request.payload.codexAppInput)) {
+      for (const request of record.inFlight) archive(record, request);
+      record.inFlight = [];
+    }
+    // Empty restore/wake starts have no main input to submit. Their first real
+    // idle frame ends startup, but a nonempty prepared opening remains held.
+    const released = status === 'idle' && !options.inputsPending && releaseIfSettled(record);
+    publish(rows, record);
+    return released;
+  });
+}
+export function cancelWaitingExecutionCapacity(botId: string, sessionId: string): boolean {
+  return mutateExecutionCapacity(botId, (state, rows) => {
+    const record = state.records[sessionId];
+    if (!record || held(record) || record.phase === 'reconciliation_required' || record.inFlight.length) return false;
+    appendExecutionCapacityHistory(record, record.pending.map(input => ({ ...input, state: 'terminal' as const, outcome: 'cancelled' as const })));
+    record.pending = [];
+    record.phase = 'cancelled';
+    record.reason = 'capacity_wait_cancelled';
+    publish(rows, record);
+    return true;
+  });
+}
+/** Primitive exact snapshot of recovery authority, not an execution counter. */
+export interface ExecutionCapacityRecoveryReceipt {
+  token: string; ownerEpoch?: string; revision: number;
+  workerGeneration?: number; workerPid?: number; workerProcStart?: string;
+  spawnAttempted?: boolean; preparedOnly: boolean; staleSnapshot?: boolean;
+  backendKey: string; sessionBackendKey: string; digest: string;
+}
+function capacityBackendKey(row?: Session): string {
+  return JSON.stringify([row?.backendType ?? null, row?.persistentBackendTarget ?? null,
+    row?.adoptedFrom ?? null, row?.larkAppId ?? null]);
+}
+export function executionCapacityRecoveryReceipt(record: ExecutionCapacityRecord, row?: Session, backendKey = record.recoveryFence?.backendKey ?? ''): ExecutionCapacityRecoveryReceipt {
+  if (!record.token) throw new Error('execution capacity recovery has no held token');
+  return Object.freeze({ token: record.token, ownerEpoch: record.ownerEpoch, revision: record.revision ?? 0,
+    workerGeneration: record.workerGeneration, workerPid: record.workerPid, workerProcStart: record.workerProcStart,
+    spawnAttempted: record.spawnAttempted, preparedOnly: record.inFlight.length > 0 && record.inFlight.every(input => input.state === 'prepared'),
+    backendKey, sessionBackendKey: capacityBackendKey(row),
+    digest: createHash('sha256').update(JSON.stringify({ record: { ...record, revision: record.revision ?? 0 }, backendKey })).digest('hex') });
+}
+function recoveryExecutionIdentityMatches(current: ExecutionCapacityRecoveryReceipt, receipt: ExecutionCapacityRecoveryReceipt): boolean {
+  return current.backendKey === receipt.backendKey && current.token === receipt.token && current.ownerEpoch === receipt.ownerEpoch
+    && current.workerGeneration === receipt.workerGeneration && current.workerPid === receipt.workerPid
+    && current.workerProcStart === receipt.workerProcStart && current.spawnAttempted === receipt.spawnAttempted
+    && current.sessionBackendKey === receipt.sessionBackendKey;
+}
+function recoveryReceiptMatches(record: ExecutionCapacityRecord, receipt: ExecutionCapacityRecoveryReceipt, row?: Session): boolean {
+  const current = executionCapacityRecoveryReceipt(record, row, record.recoveryFence?.backendKey ?? receipt.backendKey);
+  return recoveryExecutionIdentityMatches(current, receipt) && current.revision === receipt.revision && current.digest === receipt.digest;
+}
+/**
+ * Remote close can await provider cancellation while the still-current worker
+ * settles a terminal. That legitimate write advances revision/digest without
+ * changing the execution being closed. Re-stamp only after the close path has
+ * proved teardown, and only when every immutable execution identity field still
+ * matches. Generic recovery/replay continues to require the exact old digest.
+ */
+export function refreshExecutionCapacityCloseReceipt(record: ExecutionCapacityRecord, row: Session | undefined,
+  receipt: ExecutionCapacityRecoveryReceipt): ExecutionCapacityRecoveryReceipt | undefined {
+  const current = executionCapacityRecoveryReceipt(record, row, record.recoveryFence?.backendKey ?? receipt.backendKey);
+  return recoveryExecutionIdentityMatches(current, receipt)
+    ? executionCapacityRecoveryReceipt(record, row, receipt.backendKey) : undefined;
+}
+/** Commit the old-owner fence before any external liveness/backing probe. */
+export function beginExecutionCapacityRecovery(botId: string, sessionId: string, snapshot: ExecutionCapacityRecoveryReceipt,
+  bootId: string): ExecutionCapacityRecoveryReceipt | undefined {
+  return mutateExecutionCapacity(botId, (state, rows) => {
+    const record = state.records[sessionId];
+    if (!record?.token || record.subject?.kind === 'v3_attempt' || record.token !== snapshot.token
+      || record.ownerEpoch !== snapshot.ownerEpoch) return undefined;
+    const staleSnapshot = !recoveryReceiptMatches(record, snapshot, rows.get(sessionId));
+    if (!staleSnapshot && record.recoveryFence?.bootId === bootId && record.recoveryFence.backendKey === snapshot.backendKey) {
+      return executionCapacityRecoveryReceipt(record, rows.get(sessionId), snapshot.backendKey);
+    }
+    record.ownerEpoch = randomUUID();
+    record.recoveryFence = { bootId, backendKey: snapshot.backendKey };
+    record.bootId = bootId;
+    record.phase = 'reconciliation_required';
+    record.reason = 'capacity_recovery_fenced';
+    publish(rows, record);
+    // The central writer advances a changed record exactly once on commit.
+    return { ...executionCapacityRecoveryReceipt({ ...record, revision: (record.revision ?? 0) + 1 }, rows.get(sessionId), snapshot.backendKey), staleSnapshot };
+  });
+}
+function capacityEpochMatches(record: ExecutionCapacityRecord, ownerEpoch?: string): boolean {
+  // Legacy direct helpers remain usable before any recovery fence. Runtime
+  // producers always propagate their original receipt, never borrow fresh epochs.
+  return ownerEpoch === undefined ? !record.recoveryFence : record.ownerEpoch === ownerEpoch;
+}
+/** Recovery never guesses delivery. Absence proof releases execution capacity
+ * but keeps uncertain input fenced. A pre-spawn/pre-IPC reservation is replayable.
+ * Live/unknown persistent backends retain their single reservation. */
+export function reconcileExecutionCapacity(botId: string, sessionId: string, proof: 'live' | 'absent' | 'unknown', bootId: string, expectedToken?: string,
+  exact?: { receipt: ExecutionCapacityRecoveryReceipt; kind: 'never_spawned' | 'backing_absent' | 'unknown' }): void {
+  mutateExecutionCapacity(botId, (state, rows) => {
+    const record = state.records[sessionId];
+    // Stale evidence retains every byte of the newer execution receipt.
+    if (!record?.token || (expectedToken !== undefined && record.token !== expectedToken)) return;
+    if (exact && (!recoveryReceiptMatches(record, exact.receipt, rows.get(sessionId))
+      || record.recoveryFence?.bootId !== bootId || record.recoveryFence.backendKey !== exact.receipt.backendKey)) return;
+    if (!exact && record.recoveryFence) return;
+    if (record.subject?.kind === 'v3_attempt') {
+      record.reason = 'subject_requires_exact_lease_reconciliation'; publish(rows, record); return;
+    }
+    const attempted = record.inFlight.some(request => request.state !== 'prepared');
+    if (proof === 'absent') {
+      const neverSpawned = !record.spawnAttempted && record.inFlight.length > 0 && !attempted;
+      if (exact ? (exact.kind === 'never_spawned' ? !neverSpawned : exact.kind !== 'backing_absent') : !neverSpawned) return;
+      // An unbound spawn intent is UNKNOWN, not an old-PID absence proof.
+      if (exact?.kind === 'backing_absent' && record.spawnAttempted && (!record.workerPid || !record.workerProcStart)) return;
+      record.token = undefined;
+      if (attempted) {
+        record.phase = 'reconciliation_required';
+        record.reason = 'submission_outcome_unknown';
+      } else {
+        record.pending.unshift(...record.inFlight);
+        record.inFlight = [];
+        record.phase = 'waiting_for_capacity';
+        record.queuedAt ??= record.pending[0]?.admittedAt;
+      }
+    } else {
+      record.phase = attempted ? 'reconciliation_required' : 'reserved';
+      record.reason = proof === 'unknown' ? 'backing_process_unreconciled' : attempted ? 'submission_outcome_unknown' : undefined;
+    }
+    record.bootId = bootId;
+    publish(rows, record);
+  });
+}
+/** Only authoritative teardown (not .killed, registry removal, or worker loss)
+ * proves there can be no main/background execution left. */
+export function releaseExecutionCapacityAfterTeardown(botId: string, sessionId: string, generation?: number, expectedToken?: string | null,
+  receipt?: ExecutionCapacityRecoveryReceipt): boolean {
+  return mutateExecutionCapacity(botId, (state, rows) => {
+    const record = state.records[sessionId];
+    if (!record || (expectedToken !== undefined && (record.token ?? null) !== expectedToken)) return false;
+    if (record.subject?.kind === 'v3_attempt' && (!receipt || !record.stopProof)) return false;
+    if (receipt && (!record.token || !recoveryReceiptMatches(record, receipt, rows.get(sessionId)))) return false;
+    if (!receipt && (record.recoveryFence || record.spawnAttempted || record.inFlight.some(input => input.state !== 'prepared'))) {
+      // A teardown declaration without an exact proof cannot keep scheduling
+      // old-owner work. Quarantine it; retaining the token is not a stop proof.
+      if (record.token) {
+        record.ownerEpoch = randomUUID();
+        record.recoveryFence = { bootId: record.bootId ?? '', backendKey: '' };
+        record.phase = 'reconciliation_required';
+        record.reason = 'teardown_exact_receipt_required';
+        publish(rows, record);
+      }
+      return false;
+    }
+    if (record.workerGeneration !== generation) return false;
+    const wasHeld = record.token !== undefined;
+    appendExecutionCapacityHistory(record, [...record.inFlight, ...record.pending].map(input => ({ ...input, state: 'terminal' as const, outcome: 'cancelled' as const })));
+    record.inFlight = [];
+    record.pending = [];
+    record.token = undefined;
+    record.phase = 'cancelled';
+    record.reason = 'execution_teardown_confirmed';
+    publish(rows, record);
+    return wasHeld;
+  });
+}
+
+/** Exact-token/owner-epoch durable transitions shared by every v3 producer. */
+export function transitionExecutionCapacitySubject(grant: ExecutionCapacityGrant, event: 'create' | 'bind' | 'spawn' | 'init' | 'input' | 'native' | 'main' | 'closed' | 'complete' | 'fail' | 'reconcile', detail?: string): boolean {
+  return mutateExecutionCapacity(grant.receiverBot, (state, rows) => {
+    const record = state.records[grant.subjectId];
+    if (!record || record.subject?.kind !== 'v3_attempt' || record.token !== grant.token || record.ownerEpoch !== grant.ownerEpoch
+      || !record.inFlight.some(input => input.id === grant.requestId)) throw new Error('execution subject reservation changed');
+    const launchOp = event === 'create' || event === 'bind' || event === 'spawn' || event === 'init' || event === 'input';
+    const executionPrefix = !!record.spawnAttempted
+      || record.inFlight.some(input => input.state === 'attempted' || input.state === 'submitted');
+    if (record.phase === 'reconciliation_required' && executionPrefix && launchOp) {
+      throw new Error('execution subject requires reconciliation before launch');
+    }
+    const resumeWithoutPrefix = record.phase === 'reconciliation_required' && !executionPrefix && launchOp;
+    const publishTransition = (): void => {
+      // Normalize only the pre-check unexecuted classification, after a launch op
+      // succeeds. Its new spawn prefix must never make the following init self-seal.
+      if (resumeWithoutPrefix && record.phase === 'reconciliation_required') {
+        record.phase = 'reserved'; record.reason = undefined;
+      }
+      publish(rows, record);
+    };
+    const stage = record.launchStage;
+    if (event === 'create') {
+      if (stage !== 'planned' && stage !== 'create_intent') throw new Error('execution subject is not planned');
+      record.launchStage = 'create_intent';
+    } else if (event === 'bind') {
+      if (stage === 'bound' && record.leaseIdentity === detail) { if (resumeWithoutPrefix) publishTransition(); return false; }
+      if (stage !== 'create_intent' || !detail) throw new Error('execution subject cannot bind this lease');
+      record.leaseIdentity = detail; record.launchStage = 'bound';
+    } else if (event === 'spawn') {
+      if (stage !== 'bound' || record.spawnAttempted) throw new Error('execution subject cannot spawn twice or before lease binding');
+      record.launchStage = 'spawn_intent'; record.spawnAttempted = true;
+    } else if (event === 'init' || event === 'input') {
+      if (!record.leaseIdentity || !record.spawnAttempted || record.stopProof) throw new Error('execution subject cannot dispatch without a live bound lease');
+      record.launchStage = event === 'init' ? 'init_intent' : 'input_intent';
+      record.inFlight[0].state = 'attempted'; record.phase = 'executing';
+    } else if (event === 'native') {
+      if (!record.inFlight.some(input => input.state === 'attempted') || record.stopProof) return false;
+      record.inFlight[0].state = 'submitted'; record.launchStage = 'native_accepted';
+    } else if (event === 'main') {
+      record.launchStage = 'main_terminal'; // Not an outer-stop proof, never release.
+    } else if (event === 'closed') {
+      record.stopProof = `${record.leaseIdentity ?? 'no_lease'}:${grant.ownerEpoch}:closed`; record.launchStage = 'outer_closed';
+    } else if (event === 'reconcile') {
+      if (detail !== 'restored_no_dispatch_requires_reconciliation') throw new Error('execution subject reconciliation reason unavailable');
+      if (record.phase === 'reconciliation_required' && record.reason === detail) return false;
+      record.phase = 'reconciliation_required'; record.reason = detail; // Classification only: retain every receipt/input/lease field.
+    } else if (event === 'complete') {
+      if (!record.stopProof || !detail) throw new Error('execution subject still lacks durable stop/terminal proof');
+      record.terminalProof = detail;
+      appendExecutionCapacityHistory(record, record.inFlight.map(input => ({ ...input, state: 'terminal' as const })));
+      record.inFlight = []; record.pending = []; record.token = undefined; record.phase = 'idle'; record.launchStage = 'settled';
+      publish(rows, record); return true;
+    } else {
+      if (record.spawnAttempted || record.leaseIdentity || record.inFlight.some(input => input.state !== 'prepared')) throw new Error('possible execution must drain before release');
+      record.stopProof = `unexecuted:${createHash('sha256').update(JSON.stringify({ receiverBot: grant.receiverBot, subjectId: grant.subjectId, requestId: grant.requestId, token: grant.token, ownerEpoch: grant.ownerEpoch })).digest('hex')}`;
+      appendExecutionCapacityHistory(record, record.inFlight.map(input => ({ ...input, outcome: 'not_started' as const })));
+      record.inFlight = []; record.token = undefined; record.phase = 'rejected'; record.reason = detail;
+    }
+    publishTransition(); return false;
+  });
+}
+
+/** Metadata-only query for every held or waiting execution subject, including
+ * non-Session subjects. Never return exact input, attachments or native tokens. */
+export function queryExecutionCapacity(botId: string, now = Date.now()) {
+  return Object.values(readExecutionCapacityState(botId)?.records ?? {}).map(record => ({
+    subject: record.subject ?? { kind: 'session' as const, receiverBot: botId, subjectId: record.sessionId },
+    token: record.token, initiator: record.initiator,
+    creator: record.creatorBirth ?? { kind: 'unattributed' as const, receiverBot: botId, reason: 'legacy_birth_missing' },
+    phase: record.phase, queuePosition: record.queueNotice?.position, queuedAt: record.queuedAt,
+    occupiedMs: record.token ? Math.max(0, now - (record.reservedAt ?? now)) : 0,
+    heldReason: !record.token ? record.reason ?? record.phase
+      : record.phase === 'reconciliation_required' ? record.reason ?? 'reconciliation_required'
+      : record.inFlight.some(input => input.state === 'attempted') ? 'native_ack_unknown'
+      : record.phase === 'reserved' ? 'startup_reservation'
+      : record.inFlight.length ? 'main_execution'
+      : record.backgroundTasks === undefined ? 'background_unconfirmed' : record.backgroundTasks > 0 ? 'background_execution' : 'settlement_pending',
+  }));
+}
+
+/** Claim a one-shot native queue notification before any provider side effect.
+ * UNKNOWN includes an interrupted/ACK-lost send and is never automatically retried. */
+export function claimExecutionCapacityQueueNotice(botId: string, sessionId: string): (CapacityQueueNotice & { turnId: string; replyContext?: FrozenSessionReplyContext }) | undefined {
+  return mutateExecutionCapacity(botId, (state, rows) => {
+    const record = state.records[sessionId];
+    if (record?.phase !== 'waiting_for_capacity' || record.queueNotice?.state !== 'pending') return undefined;
+    const input = record.pending.find(request => request.id === record.queueNotice!.requestId);
+    if (!input) return undefined;
+    record.queueNotice.state = 'unknown';
+    publish(rows, record);
+    return { ...structuredClone(record.queueNotice), turnId: input.turnId, replyContext: structuredClone(input.replyContext) };
+  });
+}
+export function finishExecutionCapacityQueueNotice(botId: string, sessionId: string, uuid: string, messageId: string): void {
+  mutateExecutionCapacity(botId, (state, rows) => {
+    const record = state.records[sessionId];
+    const notice = record?.queueNotice?.uuid === uuid ? record.queueNotice : record?.priorQueueNotices?.find(entry => entry.uuid === uuid);
+    if (!record || notice?.state !== 'unknown') return;
+    notice.state = messageId ? 'sent' : 'suppressed';
+    notice.messageId = messageId || undefined;
+    trimExecutionCapacityPriorNotices(record);
+    publish(rows, record);
+  });
+}
