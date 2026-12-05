@@ -1147,6 +1147,16 @@ export interface DaemonSession {
   antigravityQuotaCursor?: import('../services/antigravity-quota-state.js').AntigravityQuotaRecoveryCursor;
   /** Logical turn / direct-input scope that produced `ds.usageLimit` (in-memory only). */
   usageLimitTurnScope?: string;
+  /** Daemon clock when the current `usageLimit` episode was first recorded
+   *  (or restored). A completed turn clears the limit only when it was
+   *  accepted after this instant (in-memory only). */
+  usageLimitRecordedAtMs?: number;
+  /** Daemon clock of the latest direct (pane / Web Terminal) submission. */
+  lastDirectSubmitSeenAtMs?: number;
+  /** `usageLimitStateKey` of the limit a completed turn just cleared. An
+   *  identical report before the next turn is accepted is a replay from a
+   *  worker that predates the worker-side fix (in-memory only). */
+  usageLimitClearedReplayKey?: string;
   /** Monotonic counter incremented on each direct Web Terminal `submitted=true` input. */
   directInputEpoch?: number;
   /** Latest timestamp of a direct Web Terminal submission (cancels pending recovery/replay). */

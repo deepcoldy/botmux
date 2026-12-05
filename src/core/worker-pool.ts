@@ -453,7 +453,7 @@ import { attachWorkflowSidebarEntry, workflowNodeSessionEntry } from '../im/lark
 import { resolveWorkflowEntryLink } from './workflow-entry-link.js';
 import { beginFinalOutputDelivery, onFinalOutputDeliverySettled, waitForTurnFinalOutputDeliveryDrain } from './final-output-delivery-drain.js';
 import { BUSY_RUNTIME_STATUSES } from './session-task-status.js';
-import { hasCompletedTurn, holdLastTurnThroughExcludedTerminal, isTurnOutcomeExcluded, noteFinalOutputReceipt, noteLateFinalReply, recordTurnOutcome, recordUnstartedTurnExpiry } from './turn-outcome.js';
+import { hasCompletedTurn, holdLastTurnThroughExcludedTerminal, isTurnOutcomeExcluded, noteFinalOutputReceipt, noteLateFinalReply, recordTurnOutcome, recordUnstartedTurnExpiry, turnStartedAt } from './turn-outcome.js';
 import { validateFinalOutputSnapshot, type FinalOutputOffer } from '../services/final-output-handoff.js';
 import { FinalOutputHandoffStore, type StoredFinalOutput } from '../services/final-output-handoff-store.js';
 import { FinalOutputHandoffHost, FinalOutputRejectedError, type FinalOutputDeliveryControl } from '../services/final-output-handoff-host.js';
@@ -1501,6 +1501,7 @@ import {
   sameAntigravityTranscriptWriteBoundary,
   sameUsageLimit,
   usageLimitStateKey,
+  parseUsageLimitTurnScope,
   type CliUsageLimitState,
   type UsageLimitTriggerEdge,
 } from '../utils/cli-usage-limit.js';
@@ -6315,6 +6316,8 @@ export function resetUsageLimitForNewTurn(ds: DaemonSession): void {
   ds.antigravityExhaustedNotifiedKey = undefined;
   ds.quotaFallbackAttemptToken = undefined;
   ds.usageLimitTurnScope = undefined;
+  ds.usageLimitRecordedAtMs = undefined;
+  ds.usageLimitClearedReplayKey = undefined;
 }
 
 /** Schedule a fenced background persistence retry after a caller-side
@@ -6478,8 +6481,25 @@ export function restoreUsageLimitRuntimeState(ds: DaemonSession): void {
       : undefined;
     ds.usageLimitTurnScope = computeUsageLimitTurnScope(restoredTurn, restoredAttempt, ds.directInputEpoch);
   }
+  // The original record time is not persisted: count from the restore, so
+  // only turns accepted after it can prove recovery.
+  ds.usageLimitRecordedAtMs = Date.now();
   ds.lastScreenStatus = 'limited';
   armUsageLimitRetryTimer(ds);
+}
+
+/** Shared self-heal once a turn proves the CLI is no longer blocked
+ *  (`final_output`, completed `turn_terminal`): clear the limit, leave
+ *  `limited`, and let the caller publish the recovered status. Throws when the
+ *  clear cannot be persisted; the limit is then left in place. */
+function settleUsageLimitRecovered(ds: DaemonSession, onRecovered?: () => void): void {
+  if (!ds.usageLimit) return;
+  clearUsageLimitState(ds);
+  if (ds.lastScreenStatus === 'limited') {
+    ds.lastScreenStatus = 'idle';
+    stampIdleSinceAt(ds, 'limited');
+    onRecovered?.();
+  }
 }
 
 function usageLimitPersistenceDigest(ds: DaemonSession): string {
@@ -6564,6 +6584,8 @@ function updateUsageLimitState(
     return;
   }
 
+  if (!previous || !isSameUsageLimitEpisode(previous, usageLimit)) ds.usageLimitRecordedAtMs = Date.now();
+  ds.usageLimitClearedReplayKey = undefined;
   ds.usageLimit = usageLimit;
   if (opts?.turnScope !== undefined) ds.usageLimitTurnScope = opts.turnScope;
   rememberSessionAntigravityQuota(ds, usageLimit);
@@ -15194,6 +15216,10 @@ function noteAcceptedInputTurn(
   phase: 'queue-commit' | 'native-submit',
 ): void {
   if (!turnId) return;
+  // A newly accepted turn may hit the same limit again for real (#4501).
+  if (!ds.settledInputTurns?.has(acceptedInputTurnKey(turnId, dispatchAttempt))) {
+    ds.usageLimitClearedReplayKey = undefined;
+  }
   // Overflow is a conservative block for the rest of the generation; tracking
   // more individually cannot make the reclaim decision any safer.
   if (ds.acceptedInputOverflow) return;
@@ -27245,6 +27271,51 @@ function setupWorkerHandlers(
     });
   };
 
+  /** A turn that completed normally is proof the CLI is no longer blocked by
+   *  a limit recorded before it started. final_output already self-heals, but
+   *  silent closes (BOTMUX_NOTHING_TO_SEND, silent schedules, answers sent via
+   *  `botmux send`) have no final_output and left the limit pinned (#4501).
+   *  Called before the accepted-input guard of the turn is settled. */
+  const clearUsageLimitOnCompletedTerminal = (msg: {
+    turnId: string; dispatchAttempt?: number; status: string;
+  }): void => {
+    const limit = ds.usageLimit;
+    if (msg.status !== 'completed' || !limit || !ownsLifecycleMutation()) return;
+    // An in-flight Antigravity account rotation settles the limit itself.
+    if (ds.antigravityRotation?.inFlightToken) return;
+    const hw = ds.turnDispatchAttemptHighWater;
+    if (msg.dispatchAttempt !== undefined && hw?.turnId === msg.turnId && msg.dispatchAttempt < hw.dispatchAttempt) return;
+    const scope = parseUsageLimitTurnScope(ds.usageLimitTurnScope);
+    const recordedAt = ds.usageLimitRecordedAtMs;
+    // 1. The very turn (and attempt) that recorded the limit finished normally.
+    const sameTurn = !!scope && scope.turnId === msg.turnId
+      && (scope.dispatchAttempt === null || msg.dispatchAttempt === undefined
+        || scope.dispatchAttempt === msg.dispatchAttempt);
+    // 2. A turn accepted after the limit was recorded finished normally.
+    //    Both instants are daemon clock; a late terminal from an older turn
+    //    (accepted before the limit) never qualifies.
+    const accepted = ds.acceptedInputTurns?.get(acceptedInputTurnKey(msg.turnId, msg.dispatchAttempt))
+      ?? ds.acceptedInputTurns?.get(acceptedInputTurnKey(msg.turnId, undefined));
+    const acceptedAt = accepted?.at ?? turnStartedAt(ds, msg.turnId);
+    // Antigravity native quota episodes only settle through their own turn
+    // finishing or the ready-composer recovery, never through a later turn.
+    const laterTurnMayClear = !isAntigravityNativeLimit(limit) && recordedAt !== undefined;
+    const startedAfter = laterTurnMayClear && acceptedAt !== undefined && acceptedAt > recordedAt!;
+    // 3. A typed turn (`local-*`) submitted after the limit was recorded.
+    const typedAfter = laterTurnMayClear && isTerminalTypedTurnId(msg.turnId)
+      && (ds.lastDirectSubmitSeenAtMs ?? 0) > recordedAt!;
+    if (!sameTurn && !startedAfter && !typedAfter) return;
+    try {
+      settleUsageLimitRecovered(ds, () => publishUsageLimitRecovery('idle', msg.turnId));
+    } catch (err: any) {
+      logger.warn(`[${t}] usage-limit clear after completed turn failed: ${err?.message ?? err}`);
+      return;
+    }
+    // Workers that predate the worker-side fix keep re-sending this state;
+    // treat an identical report as a replay until the next turn is accepted.
+    if (!isAntigravityNativeLimit(limit)) ds.usageLimitClearedReplayKey = usageLimitStateKey(limit);
+  };
+
   interface UsageLimitFrameInput {
     status: ScreenStatus;
     usageLimit?: CliUsageLimitState;
@@ -27444,9 +27515,21 @@ function setupWorkerHandlers(
       }
     }
 
-    const effectiveFrame: UsageLimitFrameInput = expiredConsumed
-      ? { ...frame, expiredAntigravityQuota: undefined }
-      : frame;
+    // An identical re-report of the limit a completed turn just cleared is a
+    // replay (#4501): drop it before it can write `usageLimit` / `limited`.
+    const replayOfCleared = frame.usageLimit !== undefined
+      && ds.usageLimitClearedReplayKey !== undefined
+      && !isAntigravityNativeLimit(frame.usageLimit)
+      && usageLimitStateKey(frame.usageLimit) === ds.usageLimitClearedReplayKey;
+    let effectiveFrame: UsageLimitFrameInput = frame;
+    if (expiredConsumed) effectiveFrame = { ...effectiveFrame, expiredAntigravityQuota: undefined };
+    if (replayOfCleared) {
+      effectiveFrame = {
+        ...effectiveFrame,
+        usageLimit: undefined,
+        status: effectiveFrame.status === 'limited' ? 'idle' : effectiveFrame.status,
+      };
+    }
 
     const resolvedTurn = provenTurn ?? ds.lastCliInputTurnId;
     const prevScopeParsed = (() => {
@@ -28500,11 +28583,7 @@ function setupWorkerHandlers(
         // model is plainly working again. Clear the stale limit so the card /
         // Dashboard「需要你」 don't stay pinned with a dead retry countdown.
         if (ds.usageLimit && ownsLifecycleMutation()) {
-          clearUsageLimitState(ds);
-          if (ds.lastScreenStatus === 'limited') {
-            ds.lastScreenStatus = 'idle';
-            stampIdleSinceAt(ds, 'limited');
-          }
+          settleUsageLimitRecovered(ds, () => publishUsageLimitRecovery('idle', msg.turnId));
         }
         if (msg.turnId.startsWith('mlrp_turn_')) {
           markMessageListenerRunPreviewRunning(msg.turnId);
@@ -29304,6 +29383,8 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Ignored direct_submit_started from stale worker generation`);
           break;
         }
+        ds.lastDirectSubmitSeenAtMs = Date.now();
+        ds.usageLimitClearedReplayKey = undefined;
         // Provenance-only: open the live-work episode even when no prompt_ready
         // / working screen frame follows (stuck-after-terminal). No card write.
         markDirectSubmitEpisode(ds);
@@ -31349,6 +31430,8 @@ function setupWorkerHandlers(
           }
         }
         if (msg.submitted) {
+          ds.lastDirectSubmitSeenAtMs = Date.now();
+          ds.usageLimitClearedReplayKey = undefined;
           ds.directInputEpoch = (ds.directInputEpoch ?? 0) + 1;
           ds.lastDirectTerminalInputAt = Math.max(ds.lastDirectTerminalInputAt ?? 0, msg.at);
           callbacks?.onTerminalInputSubmitted?.(ds, msg.at);
@@ -34417,6 +34500,9 @@ function setupWorkerHandlers(
             senderOpenId: frozenSink.context.requesterOpenId, chatId: frozenSink.chatId,
             completedAtMs: msg.completedAtMs, durationMs: msg.durationMs });
         }
+        // Reads this turn's accepted-input record, so it runs before the guard
+        // below releases it.
+        clearUsageLimitOnCompletedTerminal(msg);
         // The exact turn is over. This is the only boundary that releases the
         // accepted-input guard for it, and only for the exact attempt it names:
         // a late terminal from an older attempt must not release a newer one.

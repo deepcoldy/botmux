@@ -54928,6 +54928,15 @@ function emitTurnTerminal(
     ...(remoteMeta?.recoveredRemoteTurn ? { recoveredRemoteTurn: true as const } : {}),
     ...(remoteMeta?.failureAfterFinalDelivered ? { failureAfterFinalDelivered: true as const } : {}),
   };
+  // A completed current turn (silent closes included) proves the CLI is not
+  // blocked by the structured limit it was re-emitting (#4501). Only the
+  // current turn: a type-ahead predecessor's late terminal must not drop a
+  // limit the successor just hit.
+  if (status === 'completed' && turnId === currentBotmuxTurnId
+    && typeof usageLimitTracker !== 'undefined'
+    && typeof usageLimitTracker.noteTurnSettled === 'function') {
+    usageLimitTracker.noteTurnSettled();
+  }
   const scope = workerSessionEventScope;
   if (continuationFailure && scope) {
     scope.reportContinuationFailure(continuationFailure, () => {
