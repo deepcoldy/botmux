@@ -15,6 +15,7 @@ import { dutyStreamingCardSuppressed, isDutyOwnerTurn, isDutyTurn } from '../uti
 import { linkRecoveryOutcomeContinuation, observeRecoveryStarted } from './recovery-outcome.js';
 import { finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
 import { canonicalPathNearest } from './cli-identity.js';
+import { isAntigravityBackgroundReply } from '../services/antigravity-background-reply.js';
 import { freezeBytedcliHostLayout } from './bytedcli-host-layout.js';
 import { bytecloudExportBlocked, persistBytedcliStrictSession, bytedcliStrictMarkerRoot } from './bytedcli-strict-session.js';
 import { markBytedcliStrictSession, acceptBytedcliWorkerContainment } from './bytedcli-broker-containment.js';
@@ -36941,14 +36942,15 @@ function setupWorkerHandlers(
         // Replied under that message, which the reply quotes, so the card
         // omits the question. Presentation only: the turn's lifecycle is
         // unchanged.
-        if (!ds.adoptedFrom && effectiveCliId !== 'codex') {
+        const backgroundProgress = isAntigravityBackgroundReply(effectiveCliId, msg);
+        if (!backgroundProgress && !ds.adoptedFrom && effectiveCliId !== 'codex') {
           logger.warn(`[${t}] Ignored absorbed_reply from a session that cannot fold input`);
           break;
         }
         // Opt-in per bot, read live: turning it off stops posting at once.
         let followUpReply = false;
         try { followUpReply = getBot(ds.larkAppId).config.followUpReply === true; } catch { /* bot gone */ }
-        if (!followUpReply) {
+        if (!backgroundProgress && !followUpReply) {
           logger.info(`[${t}] Follow-up reply not posted: followUpReply is off`);
           break;
         }
@@ -36984,7 +36986,7 @@ function setupWorkerHandlers(
           ? undefined
           : frozenReplyContextForTurn(ds, fallbackTurnId(ds, msg.turnId)).target;
         const uuid = absorbedReplyUuid(ds.session.sessionId, msg.turnId, msg.replyUuid);
-        if (msg.progress) {
+        if (msg.progress && !backgroundProgress) {
           // Progress is best effort: the turn's final does not wait for it,
           // nor does a graceful shutdown. A newer progress or the exact turn
           // terminal supersedes every older queued retry.
@@ -37003,14 +37005,30 @@ function setupWorkerHandlers(
           if (!result.delivered) logger.warn(`[${t}] Progress reply for turn ${msg.turnId.substring(0, 8)} not delivered`);
           break;
         }
-        // The worker sends this reply once. Retry it like a bridge final — a
+        // Retry this reply like a bridge final — a
         // daemon-owned delivery a graceful shutdown waits for — and let the
         // provider key keep an attempt whose response was lost from posting a
         // second copy.
         const finishDelivery = beginFinalOutputDelivery(ds, msg.turnId);
+        let backgroundReplyFile: PreparedReplyFile | undefined;
         try {
           const result = await deliverWithRetry(
-            () => scopedReply(cardJson, 'interactive', msg.turnId, { uuid, ...(replyTarget ? { replyTarget } : {}) }),
+            async () => {
+              const messageId = await scopedReply(cardJson, 'interactive', msg.turnId, { uuid, ...(replyTarget ? { replyTarget } : {}) });
+              // 后台等待正文可能是用户最终需要的完整报告。新输入会结束旧轮次，
+              // 因此卡片截断时必须同时交付全文，且两者均送达后才确认。
+              if (backgroundProgress && msg.answer.length > ABSORBED_REPLY_MAX_CHARS) {
+                backgroundReplyFile = await prepareReplyFile(msg.answer,
+                  localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir), backgroundReplyFile);
+                backgroundReplyFile.key ??= await uploadFile(ds.larkAppId, { name: 'reply.md', bytes: backgroundReplyFile.bytes });
+                if (!ownsLifecycleMutation()) throw new Error('Background reply owner changed');
+                await scopedReply(JSON.stringify({ file_key: backgroundReplyFile.key }), 'file', msg.turnId, {
+                  uuid: absorbedReplyUuid(ds.session.sessionId, msg.turnId, `${msg.replyUuid}:file`),
+                  ...(replyTarget ? { replyTarget } : {}),
+                });
+              }
+              return messageId;
+            },
             ownsLifecycleMutation,
             (attempt, err) => logger.warn(`[${t}] Follow-up reply attempt ${attempt} failed: ${err instanceof Error ? err.message : String(err)}`),
           );
