@@ -6050,7 +6050,15 @@ function automaticRequesterEvidence(
   }
 }
 
-function finalReplyFooterRecipientIsBot(
+/**
+ * Whether the final-reply footer recipient is a Bot (so the footer <at> must
+ * not be emitted for it). Exported as the real production binding for
+ * source-sliced handler harnesses: the extracted `handleWorkerMessage` closure
+ * resolves this free variable through its injected scope, and tests must bind
+ * the real function (with its module-scope evidence helpers) rather than a
+ * stub or an undefined global.
+ */
+export function finalReplyFooterRecipientIsBot(
   ds: DaemonSession,
   msg: { turnId: string; replyTurnId?: string },
   openId: string,
