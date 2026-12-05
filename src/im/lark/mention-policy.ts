@@ -41,6 +41,37 @@ function mentionlessOption<T>(option: T): T {
     [key, key === 'value' ? child : mentionlessNode(child)])) as T;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Chart data rows are scalar records (Vega-Lite rows), not card nodes: keep
+ * their keys and shape and clean only string display values. Applying card-node
+ * semantics here would turn an ordinary `{ tag: 'at', n: 1 }` data row into an
+ * at-mention node and drop its numeric fields, breaking the chart binding. */
+function mentionlessChartRow(row: unknown): unknown {
+  if (!isRecord(row)) return row;
+  return Object.fromEntries(Object.entries(row).map(([key, value]) =>
+    [key, typeof value === 'string' ? mentionlessText(value) : value]));
+}
+
+/** Traverse a native chart's `chart_spec` with schema context. The five
+ * `*Field` slots at the spec root are bindings to data-row keys and stay
+ * verbatim — the exemption is scoped here so a data column that happens to be
+ * named `xField` still has its visible cell values cleaned. `data.values` uses
+ * the data-row traversal; titles/legends/axes go through the normal card-node
+ * walk so visible text is still mention-cleaned. */
+function mentionlessChartSpec(spec: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(spec).map(([key, child]) => {
+    if (CHART_FIELD_REFERENCE_KEYS.has(key)) return [key, child];
+    if (key === 'data' && isRecord(child) && Array.isArray((child as Record<string, unknown>).values)) {
+      const data = child as Record<string, unknown>;
+      return [key, { ...data, values: (data.values as unknown[]).map(mentionlessChartRow) }];
+    }
+    return [key, mentionlessNode(child)];
+  }));
+}
+
 function mentionlessNode<T>(node: T): T {
   if (typeof node === 'string') return mentionlessText(node) as T;
   if (Array.isArray(node)) return node.map(child => mentionlessNode(child)) as T;
@@ -51,10 +82,13 @@ function mentionlessNode<T>(node: T): T {
     return { tag: 'text', text: mentionlessText(typeof value.user_name === 'string'
       ? value.user_name : typeof value.text === 'string' ? value.text : '用户') } as T;
   }
+  // Native chart element: traverse chart_spec with chart-specific context
+  // (data rows are records, root *Field slots are bindings), not as a card tree.
+  if (value.tag === 'chart' && isRecord(value.chart_spec)) {
+    return { ...value, chart_spec: mentionlessChartSpec(value.chart_spec) } as T;
+  }
   const legacyCallbackControl = (LEGACY_CALLBACK_CONTROL_TAGS as readonly string[]).includes(String(value.tag));
   return Object.fromEntries(Object.entries(value).map(([key, child]) => {
-    // Chart field references bind to data row keys: keep verbatim.
-    if (CHART_FIELD_REFERENCE_KEYS.has(key)) return [key, child];
     // Legacy controls: `value` is the callback payload — an object, array, or
     // JSON-encoded string (card-action-data normalizes all three). It is machine
     // data, not rendered text, so keep the whole subtree verbatim.

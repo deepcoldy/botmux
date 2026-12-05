@@ -203,6 +203,56 @@ describe('Lark mention suppression at the provider write boundary', () => {
     expect(bottomAxisTitle).toBe('Owner');
   });
 
+  it('keeps chart data rows as scalar records instead of interpreting them as card nodes', async () => {
+    const { app, writes } = capture();
+    // Kimi R5 probe A: no <at> anywhere; `tag:'at'` is an ordinary category
+    // value and must not be mistaken for a structured at-mention card node.
+    const fence = JSON.stringify({
+      data: { values: [{ tag: 'at', n: 1 }, { tag: 'text', n: 2 }] },
+      mark: 'bar',
+      encoding: {
+        x: { field: 'tag', type: 'nominal' },
+        y: { field: 'n', type: 'quantitative' },
+      },
+    });
+    const converted = convertVegaLiteFence(fence);
+    expect(converted.ok).toBe(true);
+    await sendMessage(app, 'oc_test',
+      JSON.stringify({ schema: '2.0', body: { elements: [(converted as { element: unknown }).element] } }), 'interactive');
+    const chartSpec: any = JSON.parse(writes[0].data.content).body.elements[0].chart_spec;
+    expect(chartSpec.data.values).toEqual([{ tag: 'at', n: 1 }, { tag: 'text', n: 2 }]);
+    // The numeric binding still resolves to the preserved row key.
+    expect(chartSpec.yField).toBe('n');
+    expect(Object.hasOwn(chartSpec.data.values[0], chartSpec.yField)).toBe(true);
+  });
+
+  it('cleans chart data cell values under a column named xField while keeping the root binding', async () => {
+    const { app, writes } = capture();
+    const atValue = '<at id=ou_owner>Owner</at>';
+    // Kimi R5 probe B: a data column literally named `xField` carries a visible
+    // at-shaped display value; the chart root binding is the column NAME.
+    const fence = JSON.stringify({
+      title: 'Chart',
+      data: { values: [{ xField: atValue, y: 1 }] },
+      mark: 'bar',
+      encoding: {
+        x: { field: 'xField', type: 'nominal' },
+        y: { field: 'y', type: 'quantitative' },
+      },
+    });
+    const converted = convertVegaLiteFence(fence);
+    expect(converted.ok).toBe(true);
+    await sendMessage(app, 'oc_test',
+      JSON.stringify({ schema: '2.0', body: { elements: [(converted as { element: unknown }).element] } }), 'interactive');
+    const chartSpec: any = JSON.parse(writes[0].data.content).body.elements[0].chart_spec;
+    // Root binding slot names the column key and is preserved ...
+    expect(chartSpec.xField).toBe('xField');
+    expect(Object.hasOwn(chartSpec.data.values[0], chartSpec.xField)).toBe(true);
+    // ... while the same-named data column's display value is cleaned.
+    expect(chartSpec.data.values[0].xField).toBe('Owner');
+    expect(chartSpec.data.values[0].y).toBe(1);
+  });
+
   it('suppresses the owner mention on an automatically rendered failure card', async () => {
     const { app, writes } = capture();
     const failed = buildTurnFailedCard({ rootId: 'om_root', sessionId: 'fixture', cliId: 'codex',
