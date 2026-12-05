@@ -4,6 +4,7 @@ import { getStrictOwnerOpenId, ownerUnionIdVerdict } from '../bot-registry.js';
 import { modelRemovalObservation, shouldInterruptRemovedModel, type ModelRemovalTarget } from './model-removal-interrupt.js';
 import { turnResultBinding, observeTurnResultDelivery } from './turn-result-session.js';
 import { recoveryOutcomeView } from './recovery-outcome.js';
+import { terminalSessionSuspended } from './terminal-wake-policy.js';
 import { freezeBytedcliHostLayout } from './bytedcli-host-layout.js';
 import { MachineLarkCredentialError, resolveMachineLarkUserCredential } from '../services/lark-machine-user-credential.js';
 import { bytecloudExportBlocked } from './bytedcli-strict-session.js';
@@ -352,7 +353,7 @@ import {
   normalizeQuotaFallbackBotConfig,
   type QuotaFallbackBotConfig,
 } from '../services/quota-fallback.js';
-import { normalizeQuotaFallbackChainConfig } from '../services/quota-fallback-chain.js';
+import { normalizeQuotaFallbackChainConfig, QUOTA_FALLBACK_NOTICES } from '../services/quota-fallback-chain.js';
 import { setDefaultLocale, localeForBot, t } from '../i18n/index.js';
 import { isLocale, type Locale } from '../i18n/types.js';
 import { globalConfigPath, readGlobalConfig, isDispatchTaskTreeCardEnabled, isWorkflowFeatureEnabled, workflowNodeExecutorMode, repoPickerScanOptions } from '../global-config.js';
@@ -9694,6 +9695,7 @@ ipcRoute('GET', '/api/sessions/:sessionId/view-link', (req, res, params) => {
   if (!ipcHmacAuthorized(req)) return jsonRes(res, 401, { ok: false, error: 'unauthorized' });
   const ds = findActiveBySessionId(params.sessionId);
   if (!ds) return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
+  if (terminalSessionSuspended(ds)) return jsonRes(res, 503, { ok: false, error: 'terminal_suspended' });
   const port = ds.workerPort ?? ds.session.webPort;
   if (!port || !ds.workerViewToken) return jsonRes(res, 409, { ok: false, error: 'terminal_unavailable' });
   jsonRes(res, 200, { ok: true, url: buildTerminalUrl(ds, { viewScope: 'worker' }) });
@@ -13638,6 +13640,16 @@ ipcRoute('PUT', '/api/bot-quota-fallback-chain', requireBoundBot(async (req, res
     : {};
   if (body.enabled === true && !normalized.config) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_quota_fallback_chain', reason: normalized.error });
+  }
+  // bots.json tolerates an unknown notice at load (warn + thread fallback); a
+  // dashboard write rejects the typo and leaves the stored config unchanged, so
+  // the reason must not claim a fallback that did not happen.
+  if ('warning' in normalized && normalized.warning) {
+    return jsonRes(res, 400, {
+      ok: false,
+      error: 'invalid_quota_fallback_chain',
+      reason: `quotaFallbackChain.notice must be one of ${QUOTA_FALLBACK_NOTICES.join(', ')}`,
+    });
   }
   const config = normalized.config ?? null;
   try {

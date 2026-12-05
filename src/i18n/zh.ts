@@ -364,6 +364,7 @@ export const messages: Record<string, string> = {
   'worker.quota_chain.request_label': '被打断的请求原文：',
   'worker.quota_chain.retrying': '⏳ {from} 被限流，先在原 CLI 上自动重试（最多 {max} 次），仍不行再切换到 {to}。',
   'worker.quota_chain.reset_unknown': '恢复时间未知',
+  'worker.quota_chain.owner_dm_context': '会话「{title}」',
   'worker.codex_capacity_fallback.prompt': '⚠️ 当前 Codex 模型 {fromModel} 算力已满，已进入内部退避重试（{retryDetail}）。是否允许降级到 {toModel} 并基于原上下文继续当前请求？',
   'worker.codex_capacity_fallback.retry_detail': '第 {attempt}/{max} 次，约 {wait} 秒',
   'worker.codex_capacity_fallback.retry_detail_generic': '预计等待数分钟',

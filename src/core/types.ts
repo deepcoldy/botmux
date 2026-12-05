@@ -1096,6 +1096,9 @@ export interface DaemonSession {
     dispatchAttempt?: number;
     phase: 'queue-commit' | 'native-submit';
     at: number;
+    /** First-acceptance order in the session-local usage-limit recovery ledger.
+     *  Optional only for legacy/test-restored entries; absent never proves recovery. */
+    order?: number;
   }>;
   /** Executions that already reached a terminal/rejection in this generation,
    *  keyed the same way. The worker deliberately re-ACKs a committed duplicate
@@ -1147,6 +1150,28 @@ export interface DaemonSession {
   antigravityQuotaCursor?: import('../services/antigravity-quota-state.js').AntigravityQuotaRecoveryCursor;
   /** Logical turn / direct-input scope that produced `ds.usageLimit` (in-memory only). */
   usageLimitTurnScope?: string;
+  /** Daemon clock when the current `usageLimit` episode was first recorded
+   *  (or restored). Diagnostic only: wall-clock ties are not ordering evidence. */
+  usageLimitRecordedAtMs?: number;
+  /** Last allocated session-local recovery event order. In-memory only; a
+   *  restored limit takes the next order so later inputs sort after it. */
+  usageLimitEventOrder?: number;
+  /** Order assigned when the current limit episode was recorded/restored. */
+  usageLimitRecordedOrder?: number;
+  /** Immutable origin of the current Antigravity native episode. Ordinary
+   *  `usageLimitTurnScope` may follow re-reports; this scope may not. */
+  usageLimitNativeOriginScope?: string;
+  /** Direct submissions observed from this worker generation, keyed by an
+   *  opaque worker-issued ID. Entries double as replay tombstones until LRU
+   *  eviction, so a duplicate submit cannot become new recovery evidence. */
+  directInputSubmissions?: Map<string, { order: number; at: number }>;
+  /** Daemon clock of the latest direct (pane / Web Terminal) submission.
+   *  Diagnostic only; never compare this session-wide timestamp to a local turn. */
+  lastDirectSubmitSeenAtMs?: number;
+  /** `usageLimitStateKey` of the limit a completed turn just cleared. An
+   *  identical report before the next turn is accepted is a replay from a
+   *  worker that predates the worker-side fix (in-memory only). */
+  usageLimitClearedReplayKey?: string;
   /** Monotonic counter incremented on each direct Web Terminal `submitted=true` input. */
   directInputEpoch?: number;
   /** Latest timestamp of a direct Web Terminal submission (cancels pending recovery/replay). */

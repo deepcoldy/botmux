@@ -3094,6 +3094,7 @@ function QuotaFallbackSection(props: { bot: BotDefaultsRow; bots: BotDefaultsRow
 }
 
 type QuotaFallbackChainStepDraft = { cliId: string; model: string };
+type QuotaFallbackChainNotice = 'thread' | 'owner-dm' | 'off';
 
 function quotaFallbackChainDraft(config: BotDefaultsRow['quotaFallbackChain']): QuotaFallbackChainStepDraft[] {
   const steps = config?.steps.map(step => ({ cliId: step.cliId, model: step.model ?? '' })) ?? [];
@@ -3106,6 +3107,7 @@ export function QuotaFallbackChainSection(props: { bot: BotDefaultsRow; cliState
   const [enabled, setEnabled] = useState(initial?.enabled === true);
   const [kinds, setKinds] = useState<QuotaFallbackKind[]>(initial?.kinds ?? ['usage', 'rate']);
   const [steps, setSteps] = useState<QuotaFallbackChainStepDraft[]>(() => quotaFallbackChainDraft(initial));
+  const [notice, setNotice] = useState<QuotaFallbackChainNotice>(initial?.notice ?? 'thread');
   const [detected, setDetected] = useState<Record<string, readonly string[]>>({});
   const requestedModels = useRef(new Set<string>());
   const [status, setStatus] = useState<StatusMessage>(null);
@@ -3116,6 +3118,7 @@ export function QuotaFallbackChainSection(props: { bot: BotDefaultsRow; cliState
     setEnabled(next?.enabled === true);
     setKinds(next?.kinds ?? ['usage', 'rate']);
     setSteps(quotaFallbackChainDraft(next));
+    setNotice(next?.notice ?? 'thread');
   }, [props.bot.quotaFallbackChain]);
 
   // A step launches the stock CLI, so its catalogue is probed without this bot's runtime.
@@ -3174,6 +3177,7 @@ export function QuotaFallbackChainSection(props: { bot: BotDefaultsRow; cliState
           enabled,
           kinds,
           steps: steps.map(step => ({ cliId: step.cliId, ...(step.model.trim() ? { model: step.model.trim() } : {}) })),
+          ...(notice !== 'thread' ? { notice } : {}),
         },
       );
       if (res.ok && res.body.ok) {
@@ -3269,6 +3273,21 @@ export function QuotaFallbackChainSection(props: { bot: BotDefaultsRow; cliState
             </label>
           ))}
         </div>
+      </div>
+      <div className="bd-row">
+        <FieldTitle help={tr('botDefaults.quotaFallbackChainNoticeHelp')}>{tr('botDefaults.quotaFallbackChainNotice')}</FieldTitle>
+        <DropdownField<QuotaFallbackChainNotice>
+          dataInput="quotaFallbackChainNotice"
+          ariaLabel={tr('botDefaults.quotaFallbackChainNotice')}
+          value={notice}
+          disabled={busy || !enabled}
+          options={[
+            { value: 'thread', label: tr('botDefaults.quotaFallbackChainNoticeThread') },
+            { value: 'owner-dm', label: tr('botDefaults.quotaFallbackChainNoticeOwnerDm') },
+            { value: 'off', label: tr('botDefaults.quotaFallbackChainNoticeOff') },
+          ]}
+          onChange={setNotice}
+        />
       </div>
       <small className="bd-section-note">{tr('botDefaults.quotaFallbackChainNote')}</small>
       <div className="actions">
