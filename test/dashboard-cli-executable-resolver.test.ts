@@ -62,3 +62,23 @@ describe('Dashboard asynchronous executable discovery', () => {
     expect(official[0]).toMatchObject({ binPath: '/test/bin/codex', runtimeId: 'codex' });
   });
 });
+
+it('hides both built-in adapters immediately while leaving an independent custom runtime visible', async () => {
+  const configs = [
+    { cliId: 'codex' }, { cliId: 'codex-app' },
+    { cliId: 'codex', cliPathOverride: '/tmp/vendor/codex' },
+  ];
+  const resolve = async (command: string) => command === 'codex' ? '/tmp/official/codex' : command;
+  const visible = await resolveDashboardRuntimeUpdateTargets(configs, resolve, () => 'none');
+  expect(visible.map(target => target.binPath)).toEqual(['/tmp/vendor/codex']);
+  expect(await resolveDashboardRuntimeUpdateTargets(configs, resolve, () => 'internal')).toHaveLength(2);
+});
+
+
+it.each(['none', 'internal'] as const)('preserves the conflict policy on one shared executable (built-in source %s)', async source => {
+  const targets = await resolveDashboardRuntimeUpdateTargets([
+    { cliId: 'codex-app' },
+    { cliId: 'codex', cliRuntime: { id: 'vendor', executable: 'vendor', update: { provider: 'self' } } },
+  ], async () => '/same/install/codex', () => source);
+  expect(targets).toEqual([]);
+});

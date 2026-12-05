@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
-import { resolveCommandReal } from './registry.js';
+import { resolveCommandEntry } from './registry.js';
 import type { CliAdapter, PtyHandle } from './types.js';
 import { writeRunnerInput } from './runner-input.js';
 import { runnerArgv0 } from '../../core/self-spawn.js';
@@ -45,15 +45,10 @@ export function createDshAdapter(pathOverride?: string): CliAdapter {
     get authPaths(): string[] { return dshAuthPaths(); },
     resolvedBin: process.execPath,
 
-    // resolvedBin is node-running-the-runner; the real dsh runtime is spawned
-    // by the runner. Declare its CANONICAL path so the file sandbox re-exposes
-    // its bin dir when it lives under /run (fnm/nvm) — else --tmpfs /run masks
-    // it and the in-sandbox spawn ENOENTs into a crash-loop. Must match the
-    // path handed to --dsh-bin below (both canonical via resolveCommandReal) so
-    // the authorized dir and the spawned path agree. Same lazy resolve+cache as
-    // buildArgs; only an executable path, never the cwd.
+    // Declare the named second-stage entry. Sandbox grants use its canonical
+    // target; alias topology preserves the path handed to --dsh-bin.
     sandboxExtraExecPaths() {
-      return [(cachedDshBin ??= resolveCommandReal(rawDshBin))];
+      return [(cachedDshBin ??= resolveCommandEntry(rawDshBin))];
     },
 
     sandboxReadonlyPaths() {
@@ -75,7 +70,7 @@ export function createDshAdapter(pathOverride?: string): CliAdapter {
       const args = [
         runnerArgv0('dsh-runner', resolveRunnerPath('dsh-runner.js', { testOverrideEnv: 'BOTMUX_TEST_DSH_RUNNER_PATH' })),
         '--session-id', sessionId,
-        '--dsh-bin', (cachedDshBin ??= resolveCommandReal(rawDshBin)),
+        '--dsh-bin', (cachedDshBin ??= resolveCommandEntry(rawDshBin)),
       ];
       if (resume) {
         args.push('--resume');

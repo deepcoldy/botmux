@@ -1,9 +1,14 @@
 import { createHash } from 'node:crypto';
+import { localeForBot, t } from '../i18n/index.js';
 import { normalizeRemoteRunnerBackendState } from '../adapters/backend/remote-runner-protocol.js';
 import type { DaemonSession } from '../core/types.js';
 import { larkTransportEnabled, sessionAnchorId, sessionKey } from '../core/types.js';
 import type { Session } from '../types.js';
-import type { DurableCoordinationStore, DurableJson } from './durable-coordination.js';
+import {
+  DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND,
+  type DurableCoordinationStore,
+  type DurableJson,
+} from './durable-coordination.js';
 import {
   durableLarkOutboxMessage,
   parseDurableLarkOutboxRecord,
@@ -593,6 +598,12 @@ export function createDurableLarkSessionControlRuntime(
       sessionId: control.sessionId,
       status,
       ...(cardJson ? { cardJson } : {}),
+      // Reply at the end of the public topic even if the old card cannot be updated.
+      ...(source === 'lark-command' && control.action === 'close' && status === 'closed'
+        && !options.privateCard && session.chatType !== 'p2p' && session.scope !== 'chat'
+        && control.rootId === session.rootMessageId && control.rootId.startsWith('om_')
+        ? { noticeText: t('card.status.session_closed', undefined, localeForBot(options.larkAppId)) }
+        : {}),
       ...extra,
     }) as unknown as DurableJson;
 
@@ -976,6 +987,32 @@ export function createDurableLarkSessionControlRuntime(
               throw new Error(`durable control ${label} output failed: ${enqueued.kind}`);
             }
           };
+          const closeCommandFeedback = source === 'lark-command'
+            && control.action === 'close' && status === 'closed';
+          const enqueueNotice = async () => {
+            if (typeof parsed.noticeText === 'string' && parsed.noticeText && fallbackTarget) {
+              await enqueue({
+                ...durableLarkOutboxMessage({
+                  messageId: `control_notice_${digest}`,
+                  sessionKey: canonicalKey,
+                  larkAppId: options.larkAppId,
+                  target: fallbackTarget,
+                  content: parsed.noticeText,
+                  msgType: 'text',
+                  providerUuid: `bcn_${digest.slice(0, 40)}`,
+                  createdAt: context.claim.event.createdAt,
+                  visibleAt: now(),
+                }),
+                ...(closeCommandFeedback
+                  ? { fifoLane: DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND }
+                  : {}),
+              }, 'notice');
+            }
+          };
+          // A completed close's feedback must not be fenced behind an optional
+          // old-card PATCH that can stay ambiguous. Other controls retain their order.
+          const noticeBeforeCard = control.action === 'close' && status === 'closed';
+          if (noticeBeforeCard) await enqueueNotice();
           if (larkTransportEnabled({ chatId: current.chatId })
               && typeof parsed.cardJson === 'string' && parsed.cardJson
               && typeof effectiveCardMessageId === 'string'
@@ -992,19 +1029,7 @@ export function createDurableLarkSessionControlRuntime(
               visibleAt: now(),
             }), 'card');
           }
-          if (typeof parsed.noticeText === 'string' && parsed.noticeText && fallbackTarget) {
-            await enqueue(durableLarkOutboxMessage({
-              messageId: `control_notice_${digest}`,
-              sessionKey: canonicalKey,
-              larkAppId: options.larkAppId,
-              target: fallbackTarget,
-              content: parsed.noticeText,
-              msgType: 'text',
-              providerUuid: `bcn_${digest.slice(0, 40)}`,
-              createdAt: context.claim.event.createdAt,
-              visibleAt: now(),
-            }), 'notice');
-          }
+          if (!noticeBeforeCard) await enqueueNotice();
           if (status !== 'active') {
             await options.facade().releaseLease(canonicalKey);
           }

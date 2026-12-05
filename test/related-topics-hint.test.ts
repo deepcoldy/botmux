@@ -37,7 +37,8 @@ vi.mock('../src/core/worker-pool.js', () => ({
 vi.mock('../src/adapters/hook-installer.js', () => ({ hasInstalledPromptHookCached: vi.fn(() => true) }));
 vi.mock('../src/core/protected-http-egress.js', () => ({ collectProtectedHttpEgressPolicies: vi.fn(() => []) }));
 
-import { normalizeSessionTagConfig, type SessionTagState } from '../src/services/session-tag-config.js';
+import { normalizeSessionTagConfig } from '../src/services/session-tag-config-validation.js';
+import type { SessionTagState } from '../src/services/session-tag-config.js';
 import {
   buildRelatedTopicsHint, fitRelatedTopicsHintToBudget, relatedTopicsHintForSession,
   RELATED_TOPICS_MAX_CHARS, RELATED_TOPICS_MAX_ITEMS,

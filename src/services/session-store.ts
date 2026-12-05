@@ -8,8 +8,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { config } from '../config.js';
 import { logger } from '../utils/logger.js';
+import type { EntryAgentStatsRow } from '../core/entry-agent.js';
 import { pidExistsEpermAlive } from '../utils/process-alive.js';
 import { withFileLockSync } from '../utils/file-lock.js';
+import {
+  withChatSessionCreationFenceSync,
+  withChatSessionCreationTransactionSync,
+} from './chat-deletion-guard.js';
 import { DAEMON_HEARTBEAT_STALE_MS } from '../utils/daemon-heartbeat.js';
 import { cleanupMaterializedDashboardImages } from '../core/dashboard-images.js';
 import { getSessionTokenUsage } from '../core/cost-calculator.js';
@@ -30,6 +35,7 @@ import {
 import {
   openDatabaseSyncOrThrow,
   sqliteEngineAvailable,
+  sqliteTransactionIsOpen,
   type DatabaseSyncLike,
   type StatementLike,
 } from './sqlite-compat.js';
@@ -44,6 +50,7 @@ import type {
   PrincipalLaneSourceState,
   PrincipalLaneWorktreeProof,
   Session,
+  SessionEntryAgentHit,
 } from '../types.js';
 import {
   decideLegacySourceMigration,
@@ -616,28 +623,30 @@ function runOwnedWriteTransaction<T>(
   nonblocking: boolean,
   operation: () => T,
 ): T {
-  if (nonblocking) store.db.exec('PRAGMA busy_timeout = 0;');
-  try {
-    let committed = false;
-    store.db.exec('BEGIN IMMEDIATE');
+  return withChatSessionCreationTransactionSync(() => {
+    if (nonblocking) store.db.exec('PRAGMA busy_timeout = 0;');
     try {
-      const result = operation();
-      store.db.exec('COMMIT');
-      committed = true;
-      return result;
-    } finally {
-      if (!committed) {
-        try { store.db.exec('ROLLBACK'); } catch { /* transaction already ended */ }
+      let committed = false;
+      store.db.exec('BEGIN IMMEDIATE');
+      try {
+        const result = operation();
+        store.db.exec('COMMIT');
+        committed = true;
+        return result;
+      } finally {
+        if (!committed) {
+          try { store.db.exec('ROLLBACK'); } catch { /* transaction already ended */ }
+        }
       }
+    } catch (error) {
+      if (nonblocking && isTransientStoreContentionError(error)) {
+        throw new SessionStoreBusyError(error);
+      }
+      throw error;
+    } finally {
+      if (nonblocking) store.db.exec(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS};`);
     }
-  } catch (error) {
-    if (nonblocking && isTransientStoreContentionError(error)) {
-      throw new SessionStoreBusyError(error);
-    }
-    throw error;
-  } finally {
-    if (nonblocking) store.db.exec(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS};`);
-  }
+  }, nonblocking ? { maxWaitMs: 0 } : undefined);
 }
 
 function attachOwnStore(path: string): OwnSqliteStore {
@@ -803,6 +812,7 @@ function sessionStatusText(value: unknown): string {
 }
 
 let testOnlyBeforeRowPersist: ((sessionId: string) => void) | undefined;
+let testOnlyAfterChatCreationFence: ((sessionId: string) => void) | undefined;
 let testOnlyBeforePrincipalLaneCreateTransaction: (() => void) | undefined;
 let testOnlyBeforePrincipalLaneWorktreeCommit: (() => void) | undefined;
 let testOnlyAfterPrincipalLaneWorktreeCommit: (() => void) | undefined;
@@ -810,6 +820,11 @@ let testOnlyAfterPrincipalLaneWorktreeCommit: (() => void) | undefined;
  *  through a node:fs mock; the sqlite-compat handle bypasses node:fs). */
 export function __testOnly_setBeforeRowPersist(hook: ((sessionId: string) => void) | undefined): void {
   testOnlyBeforeRowPersist = hook;
+}
+
+/** Runs after the fenced row write and before any outer transaction commits. */
+export function __testOnly_setAfterChatCreationFence(hook: ((sessionId: string) => void) | undefined): void {
+  testOnlyAfterChatCreationFence = hook;
 }
 
 /** Failure/race injection between the authority snapshot and the write
@@ -2180,7 +2195,14 @@ export function persistActiveRemoteLineagesExactBatch(
  *  the serialized row identical skips the write — the daemon fires several
  *  updateSession() calls per inbound message (activity bump, pid, stream-card
  *  state, …) and many of them change nothing. */
-function persistRow(session: Session, modelPinWrite = false, sharedThreadOpeningWrite = false, sessionTagWrite = false): void {
+function persistRow(session: Session, options: {
+  modelPinWrite?: true;
+  sharedThreadOpeningWrite?: true;
+  sessionTagWrite?: true;
+  initialEntryAgentHit?: SessionEntryAgentHit;
+  promptInjectionWrite?: true;
+} = {}): void {
+  const { modelPinWrite, sharedThreadOpeningWrite, sessionTagWrite, promptInjectionWrite } = options;
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   if (!ownStore) {
     throw new SessionStoreUnavailableError(
@@ -2191,8 +2213,16 @@ function persistRow(session: Session, modelPinWrite = false, sharedThreadOpening
   if (session.workspaceRetirement && session.status !== 'closed') throw new Error('workspace_retired');
   testOnlyBeforeRowPersist?.(session.sessionId);
   const existing = ownStore.selectRow.get(session.sessionId) as { row: string } | undefined;
+  let durableWasActive = false;
+  let durableChatId: string | undefined;
   if (existing) {
     const durable = JSON.parse(existing.row) as Session;
+    durableWasActive = durable.status === 'active';
+    durableChatId = durable.chatId;
+    // Attribution belongs to the first insert. Keep the in-memory row canonical
+    // as well: atomic mutations publish this same object after commit.
+    if (durable.entryAgentHit) session.entryAgentHit = durable.entryAgentHit;
+    else delete session.entryAgentHit;
     if (durable.bytecloudBrokerStrict) session = { ...session, bytecloudBrokerStrict: true };
     if (durable.bytecloudBrokerColdStart) session = { ...session, bytecloudBrokerColdStart: true };
     // Late metadata must not rewind creation or erase a received identity.
@@ -2223,8 +2253,10 @@ function persistRow(session: Session, modelPinWrite = false, sharedThreadOpening
       nativeStatusRelayWitness: durable.nativeStatusRelayWitness,
     };
     // Pre-migration whole-row writers must not erase the frozen input policy.
-    if (session.promptInjection === undefined && durable.promptInjection !== undefined) {
-      session = { ...session, promptInjection: durable.promptInjection };
+    if (!promptInjectionWrite) {
+      session = { ...session,
+        promptInjection: durable.promptInjectionUpdate ? durable.promptInjection : session.promptInjection ?? durable.promptInjection,
+        promptInjectionUpdate: durable.promptInjectionUpdate };
     }
     if (durable.codexProfile !== undefined) {
       session = { ...session, codexProfile: durable.codexProfile, codexProfileHome: durable.codexProfileHome };
@@ -2259,6 +2291,8 @@ function persistRow(session: Session, modelPinWrite = false, sharedThreadOpening
         wrapperCli: durable.wrapperCli, cliLaunchMode: durable.cliLaunchMode, agentFrozen: durable.agentFrozen };
     }
   } else {
+    if (options.initialEntryAgentHit) session.entryAgentHit = options.initialEntryAgentHit;
+    else delete session.entryAgentHit;
     if (session.nativeStatusRelayWitness !== undefined) {
       // A copied row cannot introduce a local process checkpoint.
       session = { ...session, nativeStatusRelayWitness: undefined };
@@ -2279,14 +2313,55 @@ function persistRow(session: Session, modelPinWrite = false, sharedThreadOpening
       session = { ...session, sessionLifecycle: canonical.lifecycle, sessionContractRevision: hit.revision };
     }
   }
-  const json = JSON.stringify(session);
-  if (existing?.row === json) return;
-  // Compare-and-set across the read/merge/write boundary. An offline writer
-  // must not install a binding between our SELECT and an unconditional UPSERT.
-  const result = existing
-    ? ownStore.updateExact.run(sessionStatusText(session), json, session.sessionId, existing.row)
-    : ownStore.insertNew.run(session.sessionId, sessionStatusText(session), json);
-  if (Number(result.changes) !== 1) throw new Error('Session changed concurrently; routing write refused');
+  const store = ownStore;
+  const writeRow = (): void => {
+    const json = JSON.stringify(session);
+    if (existing?.row === json) return;
+    // Compare-and-set across the read/merge/write boundary. An offline writer
+    // must not install a binding between our SELECT and an unconditional UPSERT.
+    const result = existing
+      ? store.updateExact.run(sessionStatusText(session), json, session.sessionId, existing.row)
+      : store.insertNew.run(session.sessionId, sessionStatusText(session), json);
+    if (Number(result.changes) !== 1) throw new Error('Session changed concurrently; routing write refused');
+  };
+  if (session.status === 'active' && (!durableWasActive || durableChatId !== session.chatId)) {
+    withChatSessionCreationFenceSync(
+      config.session.dataDir,
+      session.chatId,
+      sqliteTransactionIsOpen(ownStore.db),
+      writeRow,
+    );
+    // Test hook: after the fenced row write, but still inside any outer transaction.
+    testOnlyAfterChatCreationFence?.(session.sessionId);
+    return;
+  }
+  writeRow();
+}
+
+interface SessionCreationIntent {
+  source?: SessionCreationSource;
+  inherit?: Session;
+  messageListenerRun?: Session['messageListenerRun'];
+  cliLaunchSnapshot?: Session['cliLaunchSnapshot'];
+  entryAgentModel?: string;
+  webhookEntry?: { connectorId: string; groupChatId?: string };
+}
+
+function initialEntryAgentHit(
+  intent: SessionCreationIntent, chatId: string, chatType?: 'group' | 'p2p',
+): SessionEntryAgentHit | undefined {
+  const snapshot = intent.cliLaunchSnapshot;
+  if (!snapshot?.entryAgent || intent.inherit) return;
+  const selection = {
+    agent: structuredClone(snapshot.entryAgent), cliId: snapshot.cliId,
+    model: intent.entryAgentModel ?? snapshot.model,
+  };
+  if (intent.source === 'ordinary-feishu' && chatType === 'group') {
+    return { ...selection, source: 'feishu-mention', groupChatId: chatId };
+  }
+  if (intent.source === 'http' && intent.webhookEntry) {
+    return { ...selection, source: 'webhook', ...intent.webhookEntry };
+  }
 }
 
 function buildNewSession(
@@ -2295,15 +2370,18 @@ function buildNewSession(
   title: string,
   chatType?: 'group' | 'p2p',
   scope?: 'thread' | 'chat',
-  intent: { source?: SessionCreationSource; inherit?: Session; messageListenerRun?: Session['messageListenerRun'] } = {},
+  intent: SessionCreationIntent = {},
 ): Session {
   const bot = configuredCodexInstanceBot(currentAppId);
   const source = intent.source ?? 'other';
+  const selected = intent.cliLaunchSnapshot;
+  const effectiveCliId = selected?.cliId ?? bot?.cliId;
+  const useBotCodex = bot?.cliId === 'codex' && effectiveCliId === 'codex' && !selected?.wrapperCli;
   const initial = intent.inherit ? {
     cliInstanceBinding: intent.inherit.cliInstanceBinding,
     cliId: intent.inherit.cliId, cliRuntime: intent.inherit.cliRuntime, cliPathOverride: intent.inherit.cliPathOverride,
     wrapperCli: intent.inherit.wrapperCli, cliLaunchMode: intent.inherit.cliLaunchMode, agentFrozen: intent.inherit.agentFrozen, creationSource: 'fork' as const,
-  } : bot ? newSessionCodexInstanceState(bot, source) : {};
+  } : bot && (!selected || useBotCodex) ? newSessionCodexInstanceState(bot, source) : {};
   const session: Session = {
     sessionId: randomUUID(),
     ...(intent.messageListenerRun ? { messageListenerRun: { ...intent.messageListenerRun } } : {}),
@@ -2315,18 +2393,29 @@ function buildNewSession(
     status: 'active',
     createdAt: new Date().toISOString(),
     creationSource: source,
-    codexProfile: intent.inherit ? intent.inherit.codexProfile ?? null : source === 'external' ? null : bot?.codexProfile ?? null,
-    codexProfileHome: intent.inherit ? intent.inherit.codexProfileHome : source !== 'external' && bot?.codexProfile ? resolveCodexProfileHome(bot) : undefined,
+    codexProfile: intent.inherit ? intent.inherit.codexProfile ?? null : source === 'external' || selected ? null : bot?.codexProfile ?? null,
+    codexProfileHome: intent.inherit ? intent.inherit.codexProfileHome : source !== 'external' && !selected && bot?.codexProfile ? resolveCodexProfileHome(bot) : undefined,
     promptInjection: intent.inherit ? intent.inherit.promptInjection ?? 'default'
       : bot?.promptInjection ?? 'default',
     ...initial,
+    ...(selected ? {
+      cliLaunchSnapshot: { ...selected, launchShell: bot?.launchShell ?? null, startupCommands: [...(bot?.startupCommands ?? [])] },
+      cliId: selected.cliId,
+      cliRuntime: selected.cliRuntime ?? undefined,
+      cliPathOverride: selected.cliPathOverride ?? undefined,
+      wrapperCli: selected.wrapperCli ?? undefined,
+      cliLaunchMode: selected.cliLaunchMode ?? undefined,
+      cliConfigDir: selected.cliConfigDir ?? undefined,
+      model: selected.model ?? undefined,
+      reasoningEffort: selected.reasoningEffort ?? undefined,
+    } : {}),
   };
-  if (!intent.inherit && source === 'ordinary-feishu' && bot?.cliId === 'codex'
-    && bot.existingAppServer?.newTopics === 'create') {
+  if (!intent.inherit && source === 'ordinary-feishu' && useBotCodex
+    && bot?.existingAppServer?.newTopics === 'create') {
     session.cliId = 'codex';
     session.sharedThreadOpening = { endpoint: bot.existingAppServer.endpoint };
   }
-  if (source !== 'external' && isCodexServiceTierCliId(bot?.cliId)) {
+  if (source !== 'external' && isCodexServiceTierCliId(effectiveCliId)) {
     session.serviceTier = bot?.serviceTier ?? 'inherit';
   } else {
     delete session.serviceTier;
@@ -2344,11 +2433,11 @@ export function createSession(
   title: string,
   chatType?: 'group' | 'p2p',
   scope?: 'thread' | 'chat',
-  intent: { source?: SessionCreationSource; inherit?: Session; messageListenerRun?: Session['messageListenerRun'] } = {},
+  intent: SessionCreationIntent = {},
 ): Session {
   loadForWrite();
   const session = buildNewSession(chatId, rootMessageId, title, chatType, scope, intent);
-  persistRow(session);
+  persistRow(session, { initialEntryAgentHit: initialEntryAgentHit(intent, chatId, chatType) });
   sessions.set(session.sessionId, session);
   logger.info(`Created session ${session.sessionId} (thread: ${rootMessageId})`);
   return session;
@@ -2450,8 +2539,8 @@ export function createDispatchLaunchSession(input: {
       effective: input.effectiveOverride, createdAt: input.createdAt, expiresAt: input.expiresAt,
     };
   }
-  sessions.set(session.sessionId, session);
   persistRow(session);
+  sessions.set(session.sessionId, session);
   logger.info(`Created dispatch launch session ${session.sessionId} (thread: ${input.rootMessageId})`);
   return session;
 }
@@ -3089,7 +3178,7 @@ export function clearSessionPidsIfUnchanged(
 
 export function updateSession(session: Session, options: { modelPinWrite?: true } = {}): void {
   loadForWrite();
-  try { persistRow(session, options.modelPinWrite); }
+  try { persistRow(session, options); }
   catch (error) {
     const row = ownStore?.selectRow.get(session.sessionId) as { row: string } | undefined;
     if (row) {
@@ -3228,6 +3317,8 @@ export function mutateOwnedSessionsAtomically<T>(
     sharedThreadOpeningWrite?: true;
     /** Dedicated sessionTag writer; ordinary atomic mutations stay read-only for it. */
     sessionTagWrite?: true;
+    /** Dedicated injection-mode update; ordinary metadata cannot rewind it. */
+    promptInjectionWrite?: true;
   } = {},
 ): { result: T; rows: Map<string, Session> } {
   loadForWrite();
@@ -3248,7 +3339,7 @@ export function mutateOwnedSessionsAtomically<T>(
       fresh.set(sessionId, structuredClone(JSON.parse(hit.row) as Session));
     }
     result = mutate(fresh);
-    for (const row of fresh.values()) persistRow(row, options.modelPinWrite, options.sharedThreadOpeningWrite, options.sessionTagWrite);
+    for (const row of fresh.values()) persistRow(row, options);
   });
   for (const [sessionId, row] of fresh) {
     const cached = sessions.get(sessionId);
@@ -4989,7 +5080,8 @@ export function ensureShadowPrincipalLane(args: {
       return { status: 'ready', created: true, lane: binding, session: child, worktree };
     };
     result = args.worktree
-      ? runPrincipalLaneWorktreePublicationTransaction(store, args.worktree, operation)
+      ? withChatSessionCreationTransactionSync(() =>
+        runPrincipalLaneWorktreePublicationTransaction(store, args.worktree!, operation))
       : runOwnedWriteTransaction(store, false, operation);
   } catch (error) {
     if (error instanceof PrincipalLaneAuthorityChangedError) {
@@ -5962,6 +6054,31 @@ export function listSessionsStrict(): Session[] {
   return [...sessions.values()];
 }
 
+/**
+ * Rows of the store this process already holds in memory, and nothing more.
+ * Unlike the list/get readers this never loads, bootstraps, recovers or
+ * migrates. Undefined when nothing was loaded here or that load failed, so a
+ * caller that must not write host state fails closed instead of reading.
+ */
+export function peekLoadedSessions(): Session[] | undefined {
+  return loaded && !loadFailure ? [...sessions.values()] : undefined;
+}
+
+/** One first-routing receipt per durable session primary key, including closed sessions. */
+export function readEntryAgentStats(appId: string): EntryAgentStatsRow[] {
+  if (currentAppId !== appId) throw new Error('session store is not bound to the requested bot');
+  load();
+  if (loadFailure || !ownStore) throw new SessionStoreUnavailableError(loadFailure ?? new Error('session store is not attached'));
+  const rows = ownStore.db.prepare(`
+    WITH hits AS (
+      SELECT json_extract(row, '$.entryAgentHit') AS hit FROM sessions
+    )
+    SELECT hit, count(*) AS count FROM hits WHERE hit IS NOT NULL
+    GROUP BY json_extract(hit, '$.source', '$.connectorId', '$.groupChatId',
+                          '$.agent.kind', '$.agent.selectionKey', '$.agent.agentId', '$.cliId', '$.model')
+  `).all() as { hit: string; count: number }[];
+  return rows.map(({ hit, count }) => ({ ...JSON.parse(hit), count }));
+}
 /** Read-only configuration-change guard; unlike display snapshots, malformed rows fail closed. */
 export function readBotSessionsStrict(appId: string, dataDir = config.session.dataDir): Session[] {
   if (classifyStorePresence(appId, dataDir) === 'unmigrated') {
@@ -6058,15 +6175,38 @@ export function findActiveSessionsByChatStrict(chatId: string): Session[] {
       );
     }
   }
-  const matches = [...sessions.values()].filter(s => s.chatId === chatId && s.status === 'active');
+  const matches = new Map<string, Session>();
+  const ownDurableIds = new Set<string>();
+  const keyOf = (appId: string | undefined, sessionId: string) => `${appId ?? ''}\0${sessionId}`;
+  // The process cache may predate another daemon's commit. Read the current
+  // store fresh too, then let durable rows win over same-id cached projections;
+  // only a genuinely unpersisted runtime row is added from the cache.
+  const ownRef = currentAppId ? resolveStoreFile(currentAppId, dataDir) : undefined;
+  if (ownRef) {
+    for (const [sessionId, session] of readStoreEntries(ownRef, true)) {
+      ownDurableIds.add(sessionId);
+      if (session.chatId === chatId && session.status === 'active') {
+        const stamped = { ...session, larkAppId: ownRef.appId ?? session.larkAppId };
+        matches.set(keyOf(stamped.larkAppId, sessionId), stamped);
+      }
+    }
+  }
+  for (const session of sessions.values()) {
+    if (session.chatId === chatId && session.status === 'active' && !ownDurableIds.has(session.sessionId)) {
+      matches.set(keyOf(session.larkAppId ?? currentAppId, session.sessionId), session);
+    }
+  }
   for (const ref of listStoreRefs(dataDir, { strict: true })) {
     if (ref.appId === currentAppId) continue;
     for (const session of readStoreActiveRows(ref, undefined, { strict: true })) {
       // The store filename owns legacy rows that predate larkAppId persistence.
-      if (session.chatId === chatId) matches.push({ ...session, larkAppId: ref.appId ?? session.larkAppId });
+      if (session.chatId === chatId) {
+        const stamped = { ...session, larkAppId: ref.appId ?? session.larkAppId };
+        matches.set(keyOf(stamped.larkAppId, session.sessionId), stamped);
+      }
     }
   }
-  return matches;
+  return [...matches.values()];
 }
 
 export function findActiveSessionsByWorkingDir(workingDir: string): Session[] {
@@ -6460,6 +6600,14 @@ function runUnownedRowTxn<T>(
   options: UnownedRowOptions,
   step: UnownedRowStep<T>,
 ): T | UnownedRowBlocked {
+  return withChatSessionCreationTransactionSync(() => runUnownedRowTxnWithFence(target, options, step));
+}
+
+function runUnownedRowTxnWithFence<T>(
+  target: { sessionId: string; larkAppId: string },
+  options: UnownedRowOptions,
+  step: UnownedRowStep<T>,
+): T | UnownedRowBlocked {
   const dataDir = options.dataDir ?? config.session.dataDir;
   const presence = classifyStorePresence(target.larkAppId, dataDir);
   if (presence === 'unmigrated') return { outcome: 'unmigrated' };
@@ -6495,10 +6643,18 @@ function runUnownedRowTxn<T>(
     if (!hit) return { outcome: 'missing' };
     const current = JSON.parse(hit.row) as Session;
     const previousStatus = current.status;
+    const previousChatId = current.chatId;
     const { publish, result } = step(current);
     if (!publish) return result;
-    const write = () => db!.prepare('UPDATE sessions SET status = ?, row = ? WHERE session_id = ?')
-      .run(sessionStatusText(current), JSON.stringify(current), target.sessionId);
+    const write = () => {
+      const persist = () => db!.prepare('UPDATE sessions SET status = ?, row = ? WHERE session_id = ?')
+        .run(sessionStatusText(current), JSON.stringify(current), target.sessionId);
+      if (current.status === 'active' && (previousStatus !== 'active' || previousChatId !== current.chatId)) {
+        withChatSessionCreationFenceSync(dataDir, current.chatId, sqliteTransactionIsOpen(db!), persist);
+        return;
+      }
+      persist();
+    };
     if (contract && current.status !== previousStatus) contract.usingDatabase(db, () => {
       const ref = { appId: target.larkAppId, sessionId: target.sessionId };
       contract.ensure(ref, { closed: previousStatus === 'closed' });

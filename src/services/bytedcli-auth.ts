@@ -36,7 +36,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { logger } from '../utils/logger.js';
-import { isUsableOpenId } from '../utils/user-token.js';
+import { isUsableOpenId } from '../utils/open-id.js';
 import { scrubSessionTurnMarkerEnv } from '../utils/child-env.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
 import { cliAuthEpochAllows, readCliAuthEpoch, stampCliAuthEpoch } from './cli-auth-epoch.js';

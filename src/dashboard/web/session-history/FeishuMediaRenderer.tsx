@@ -45,7 +45,7 @@ function FileGlyph(props: { kind: ReturnType<typeof fileCategory> }): React.JSX.
   );
 }
 
-export function FeishuImageThumb(props: {
+interface ImageThumbProps {
   sessionId: string;
   messageId: string;
   imageKey: string;
@@ -54,9 +54,16 @@ export function FeishuImageThumb(props: {
   height?: number;
   compact?: boolean;
   onOpenLightbox?: (img: LightboxImage) => void;
-}): React.JSX.Element {
-  const [failed, setFailed] = useState(false);
+}
+
+export function FeishuImageThumb(props: ImageThumbProps): React.JSX.Element {
   const src = mediaProxyUrl(props.sessionId, props.messageId, props.imageKey, 'image');
+  return <ImageThumb key={src} {...props} src={src} />;
+}
+
+function ImageThumb(props: ImageThumbProps & { src: string }): React.JSX.Element {
+  const { src } = props;
+  const [failed, setFailed] = useState(false);
   // No forged extension: the proxy sniffs the real MIME, and the Feishu image
   // key carries no type information (a .png name would lie for JPEG/GIF/WebP).
   const downloadUrl = mediaProxyUrl(props.sessionId, props.messageId, props.imageKey, 'image', {
@@ -66,13 +73,13 @@ export function FeishuImageThumb(props: {
 
   if (failed) {
     return (
-      <span className="fh-media-error" role="img" aria-label={props.alt || t('sessions.history.imageLoadFail')}>
+      <button type="button" className="fh-media-error" onClick={() => setFailed(false)}>
         <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
           <rect x="2.5" y="3.5" width="15" height="13" rx="2" />
           <path d="M5.5 13.5 8.5 10l2.5 2.5 2-2 2.5 3" strokeLinecap="round" strokeLinejoin="round" />
         </svg>
-        <span>{t('sessions.history.imageLoadFail')}</span>
-      </span>
+        <span>{t('sessions.history.imageLoadFail')}{props.alt ? ` · ${props.alt}` : ''}</span>
+      </button>
     );
   }
 

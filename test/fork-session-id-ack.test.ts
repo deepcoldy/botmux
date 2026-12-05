@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-harness.js';
-import { loadWorkerPoolClosure } from './helpers/worker-pool-function-harness.js';
+import { loadWorkerPoolClosure, loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 import {
   applyCliAutoTitleToSession,
   createCliAutoTitlePoller,
@@ -122,6 +122,126 @@ describe('fork identity acknowledgement', () => {
     manual.handle({ type: 'cli_session_id', cliSessionId: 'child' });
     expect(resolveStreamingCardTitle(manual.ds.session as any, manual.ds.currentTurnTitle, 'Claude', { autoTitle: true }))
       .toBe('手动标题');
+  });
+});
+
+describe('shared resume-import identity acknowledgement', () => {
+  function sharedHandler(ds: any, workerGeneration: number, update: ReturnType<typeof vi.fn>) {
+    const scope: Record<string, unknown> = {
+      ds, workerGeneration, effectiveCliId: 'antigravity', isLocalCliOpenReady: () => false,
+      sessionStore: { updateSession: update }, recordOwnershipForDaemonSession: vi.fn(),
+      noteProjectAssociationChanged: vi.fn(), managedAuxUiSuppressed: () => true,
+      syncAntigravityGroupTitle: vi.fn(), cliAutoTitlePoller: { trigger: vi.fn() },
+      scheduleStreamingCardTitlePatch: vi.fn(),
+    };
+    scope.sharedResumeImportReceiptAuthorized = loadWorkerPoolFunction('sharedResumeImportReceiptAuthorized', scope);
+    scope.clearSharedResumeImportIntent = loadWorkerPoolFunction('clearSharedResumeImportIntent', scope);
+    scope.restoreSharedResumeImportIntent = loadWorkerPoolFunction('restoreSharedResumeImportIntent', scope);
+    return loadWorkerPoolMessageHandlers(['cli_session_id'], scope);
+  }
+
+  function sharedSetup(overrides: {
+    target?: string;
+    initTarget?: string;
+    receiptGeneration?: number;
+    boundGeneration?: number;
+    allow?: boolean;
+  } = {}) {
+    const target = overrides.target ?? 'native-b';
+    const workerGeneration = overrides.receiptGeneration ?? 2;
+    const update = vi.fn();
+    const ds: any = {
+      workerGeneration,
+      initConfig: {
+        allowSharedResumeImport: overrides.allow ?? true,
+        cliSessionId: overrides.initTarget ?? target,
+      },
+      currentTurnTitle: '当前轮输入',
+      session: {
+        workerGeneration,
+        cliSessionId: target,
+        pendingSharedResumeImport: target,
+        pendingSharedResumeImportGeneration: overrides.boundGeneration ?? 2,
+        title: '导入会话', titleSource: 'initial', projectRouteRevision: 1, projectImportPending: true,
+      },
+    };
+    const handle = sharedHandler(ds, workerGeneration, update);
+    return { ds, handle, update };
+  }
+
+  it('an authorized replacement consumes its exact same-id acknowledgement', () => {
+    const h = sharedSetup();
+    h.handle({ type: 'cli_session_id', cliSessionId: 'native-b' });
+    expect(h.ds.session.cliSessionId).toBe('native-b');
+    expect(h.ds.session.pendingSharedResumeImport).toBeUndefined();
+    expect(h.ds.session.pendingSharedResumeImportGeneration).toBeUndefined();
+    expect(h.ds.initConfig.allowSharedResumeImport).toBe(false);
+    expect(h.update).toHaveBeenCalledTimes(1);
+  });
+
+  it('restores the capability and pending generation when receipt persistence fails, then retries', () => {
+    const h = sharedSetup();
+    h.update.mockImplementationOnce(() => { throw new Error('receipt disk full'); });
+
+    expect(() => h.handle({ type: 'cli_session_id', cliSessionId: 'native-b' })).toThrow('receipt disk full');
+    expect(h.ds.session.pendingSharedResumeImport).toBe('native-b');
+    expect(h.ds.session.pendingSharedResumeImportGeneration).toBe(2);
+    expect(h.ds.initConfig.allowSharedResumeImport).toBe(true);
+
+    h.handle({ type: 'cli_session_id', cliSessionId: 'native-b' });
+    expect(h.ds.session.pendingSharedResumeImport).toBeUndefined();
+    expect(h.ds.session.pendingSharedResumeImportGeneration).toBeUndefined();
+    expect(h.ds.initConfig.allowSharedResumeImport).toBe(false);
+    expect(h.update).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    {
+      name: 'a previous A worker during a deferred A→B replacement',
+      overrides: { receiptGeneration: 1, boundGeneration: 2, initTarget: 'native-a' },
+      messageId: 'native-a',
+    },
+    {
+      name: 'a generation mismatch even when the native id matches',
+      overrides: { receiptGeneration: 1, boundGeneration: 2 },
+      messageId: 'native-b',
+    },
+    {
+      name: 'a replacement without the one-shot capability',
+      overrides: { allow: false },
+      messageId: 'native-b',
+    },
+  ])('rejects $name before writing the session', ({ overrides, messageId }) => {
+    const h = sharedSetup(overrides);
+    const before = structuredClone(h.ds);
+    h.handle({ type: 'cli_session_id', cliSessionId: messageId });
+    expect(h.ds).toEqual(before);
+    expect(h.update).not.toHaveBeenCalled();
+  });
+
+  it('rejects a different native id from the authorized replacement', () => {
+    const h = sharedSetup();
+    const before = structuredClone(h.ds);
+    h.handle({ type: 'cli_session_id', cliSessionId: 'native-c' });
+    expect(h.ds).toEqual(before);
+    expect(h.update).not.toHaveBeenCalled();
+  });
+
+  it('preserves B across a late A acknowledgement, then lets the B replacement consume it', () => {
+    const h = sharedSetup({ receiptGeneration: 1, boundGeneration: 2, initTarget: 'native-a' });
+    h.handle({ type: 'cli_session_id', cliSessionId: 'native-a' });
+    expect(h.ds.session.cliSessionId).toBe('native-b');
+    expect(h.ds.session.pendingSharedResumeImport).toBe('native-b');
+    expect(h.ds.initConfig.allowSharedResumeImport).toBe(true);
+
+    h.ds.workerGeneration = 2;
+    h.ds.session.workerGeneration = 2;
+    h.ds.initConfig = { allowSharedResumeImport: true, cliSessionId: 'native-b' };
+    sharedHandler(h.ds, 2, h.update)({ type: 'cli_session_id', cliSessionId: 'native-b' });
+    expect(h.ds.session.pendingSharedResumeImport).toBeUndefined();
+    expect(h.ds.session.pendingSharedResumeImportGeneration).toBeUndefined();
+    expect(h.ds.initConfig.allowSharedResumeImport).toBe(false);
+    expect(h.update).toHaveBeenCalledTimes(1);
   });
 });
 

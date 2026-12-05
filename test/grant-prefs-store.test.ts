@@ -171,6 +171,7 @@ describe('grant-prefs store', () => {
       grantDefaultDurationMs: null,
       trustSameOwnerBots: true,
       grantDelegateBots: [],
+      allowArbitraryMention: false,
       scheduleCreateByTalkers: false,
       workflowAutoApproveHumanGates: false,
       autoApprovePermissionRequests: false,

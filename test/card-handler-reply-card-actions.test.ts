@@ -78,7 +78,7 @@ const isSessionTransferringMock = vi.fn(() => false);
 const sessionAcceptsDirectCommandMock = vi.fn(() => true);
 const closeSessionMock = vi.fn(async () => ({ ok: true, outcome: 'closed', alreadyClosed: false }));
 const deliverWriteLinkCardMock = vi.fn();
-const deliverEphemeralOrReplyMock = vi.fn(async (_ds: any, _who: string, card: string) => card);
+const deliverEphemeralOrReplyMock = vi.fn<typeof import('../src/core/worker-pool.js').deliverEphemeralOrReply>(async () => {});
 
 const writeSessionModelPinMock = vi.fn((ds: any, pin: any) => { ds.session.modelPin = pin; return true; });
 vi.mock('../src/core/worker-pool.js', () => ({
@@ -109,7 +109,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
   liveReadableTerminalUrlFor: (...args: any[]) => liveReadableTerminalUrlMock(...args),
   resolvePrivateCardAudience: vi.fn(() => []),
   deliverWriteLinkCard: (...args: any[]) => deliverWriteLinkCardMock(...args),
-  deliverEphemeralOrReply: (...args: any[]) => deliverEphemeralOrReplyMock(...args),
+  deliverEphemeralOrReply: (...args: Parameters<typeof deliverEphemeralOrReplyMock>) => deliverEphemeralOrReplyMock(...args),
   CARD_POSTING_SENTINEL: '__posting__',
   requestSessionRestart: (...a: any[]) => requestSessionRestartMock(...a),
   isSessionTransferring: (...args: any[]) => isSessionTransferringMock(...args),
@@ -183,7 +183,8 @@ vi.mock('../src/services/model-catalog.js', () => ({
   detectModels: (...args: any[]) => detectModelsMock(...args),
   // 真实服务的 detectModelCatalog 返回与 models 同源的目录元数据；委托
   // detectModelsMock 列表并按测试开关附加 replace 严格标记。
-  detectModelCatalog: (...args: any[]) => detectModelsMock(...args).then((models: any) => ({
+  // Promise.resolve 兼容把 detectModelsMock 实现成同步返回值的用例。
+  detectModelCatalog: (...args: any[]) => Promise.resolve(detectModelsMock(...args)).then((models: any) => ({
     models: Array.isArray(models) ? models : [],
     ...(catalogReplaceBuiltIn ? { claudePickerReplace: true } : {}),
   })),
@@ -201,6 +202,8 @@ vi.mock('../src/dashboard/model-catalog-request.js', () => ({
 
 import { buildDefaultModelPickerCard, buildSessionModelPickerCard, claudeSettingsPickerVersion, showSessionModelPicker } from '../src/im/lark/session-model-picker.js';
 import { handleCommand } from '../src/core/command-handler.js';
+import * as botMutation from '../src/core/bot-turn-mutation-gate.js';
+import { deferred } from './helpers/feedback-deferred.js';
 import { handleCardAction } from '../src/im/lark/card-handler.js';
 import { deleteEphemeralCard, sendEphemeralCard } from '../src/im/lark/client.js';
 import { setTerminalProxyPort, resetTerminalProxy } from '../src/core/terminal-url.js';
@@ -553,6 +556,30 @@ describe('reply_model_pick action', () => {
     expect(deliver).not.toHaveBeenCalled();
   });
 
+  it('refuses the reply-card model pick before pin/delivery/restart when /model is disabled (R2 blocker 2)', async () => {
+    enableMenu('antigravity');
+    vi.mocked(getBot).mockReturnValue({
+      config: {
+        larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'antigravity', replyCardActions: true,
+        disabledPassthroughCommands: ['/model'],
+      },
+      resolvedAllowedUsers: [],
+      botName: 'testbot',
+      botOpenId: 'ou_bot',
+    } as any);
+    const ds = makeDs({ sessionOverrides: { cliId: 'antigravity' } });
+    // The delivery seam would itself reject (R1 fix); the card handler must
+    // not reach it or write the pin / request the restart either.
+    const deliver = vi.fn(async () => false);
+    const result = await handleCardAction(pickData('sonnet'), depsWith(ds, deliver), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(result.toast.content).toContain('禁用');
+    expect(writeSessionModelPinMock).not.toHaveBeenCalled();
+    expect(requestSessionRestartMock).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
+    expect(ds.session.modelPin).toBeUndefined();
+  });
+
   it('reports a timed-out restart after saving the model pin', async () => {
     enableMenu('codex');
     const ds = makeDs({ sessionOverrides: { cliId: 'codex' } });
@@ -588,6 +615,7 @@ describe('reply_model_pick action', () => {
       expect(deps.deliverPassthroughCommand).not.toHaveBeenCalled();
     },
   );
+
 
   it('rejects a Claude picker callback after a session switches runtimes', async () => {
     const ds = makeDs();
@@ -626,6 +654,89 @@ describe('reply_model_pick action', () => {
       expect(vi.mocked(sendEphemeralCard).mock.invocationCallOrder[0])
         .toBeLessThan(vi.mocked(deleteEphemeralCard).mock.invocationCallOrder[0]);
     }
+  });
+
+  it('does not pin an old account model if the provider changes while the Claude callback waits to write', async () => {
+    enableMenu();
+    const bot = getBot(LARK_APP_ID);
+    const firstGateway = 'https://first.example.com';
+    const secondGateway = 'https://second.example.com';
+    bot.config.env = { ANTHROPIC_BASE_URL: firstGateway };
+    // 合并后 model-catalog-request 在本文件被 mock：让 probe 模拟真实上下文，
+    // 把 Bot env 叠进 probeEnv，并用 env 内容作 fingerprint 身份（真实实现是
+    // 规范化 env 的 sha256），快照键才能感知等锁期间的网关切换。
+    modelCatalogProbeContextMock.mockImplementation((_key: string, botConfig: any) => ({
+      cliId: 'claude-code',
+      runtimeExecutable: undefined,
+      runtimeContext: 'mock-probe-runtime-context',
+      probeEnv: { ...(botConfig?.env ?? {}) },
+      probeSettingsEnv: {},
+      fingerprint: JSON.stringify(botConfig?.env ?? {}),
+      configDir: botConfig?.cliConfigDir,
+      canProbe: true,
+    }));
+    detectModelsMock.mockImplementation(async (_key, opts) => {
+      const gateway = opts?.probeEnv?.ANTHROPIC_BASE_URL;
+      if (gateway === firstGateway) return ['model-first'];
+      if (gateway === secondGateway) return ['model-second'];
+      return [];
+    });
+    const ds = makeDs();
+
+    const entered = deferred<void>();
+    const switchAccount = deferred<void>();
+    const configWrite = botMutation.withBotTurnMutation(LARK_APP_ID, async () => {
+      entered.resolve();
+      await switchAccount.promise;
+      bot.config.env = { ANTHROPIC_BASE_URL: secondGateway };
+    });
+    await entered.promise;
+    const acquire = botMutation.tryWithBotTurnMutation;
+    const waiting = vi.spyOn(botMutation, 'tryWithBotTurnMutation').mockImplementationOnce((appId, timeout, action) => {
+      const pending = acquire(appId, timeout, action);
+      switchAccount.resolve();
+      return pending;
+    });
+    try {
+      const result = await handleCardAction(pickData('model-first', ds), depsWith(ds), LARK_APP_ID);
+      expect(ds.session.modelPin).toBeUndefined();
+      expect(result.toast.type).toBe('warning');
+    } finally {
+      switchAccount.resolve();
+      await configWrite;
+      waiting.mockRestore();
+    }
+    const fresh = await handleCardAction(pickData('model-second', ds), depsWith(ds), LARK_APP_ID);
+    expect(fresh.toast.type).toBe('success');
+    expect(ds.session.modelPin?.model).toBe('model-second');
+  });
+
+  it('does not replace a private picker with options removed between save and acknowledgement', async () => {
+    enableMenu();
+    const bot = getBot(LARK_APP_ID);
+    bot.config.customModelsOnly = true;
+    bot.config.customModels = ['old-model', 'selected-model'];
+    const ds = makeDs({ scope: 'chat', sessionOverrides: { scope: 'chat' } });
+    const card = JSON.parse(buildSessionModelPickerCard(ds, ds.chatId, bot.config.customModels, undefined,
+      'en', 'reply_model_pick', undefined, OWNER));
+    const select = card.elements.find((element: any) => element.tag === 'action').actions[0];
+    const data = { ...pickData('selected-model'), action: { value: select.value, option: 'selected-model' } };
+    vi.mocked(sendEphemeralCard).mockClear();
+    vi.mocked(deleteEphemeralCard).mockClear();
+    const saved = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(saved.toast.type).toBe('success');
+    expect(ds.session.modelPin?.model).toBe('selected-model');
+
+    bot.config.customModels = ['selected-model'];
+    await saved.afterAck();
+    // Suppressing the stale refresh and rebuilding from the new list are both valid.
+    const replacements = vi.mocked(sendEphemeralCard).mock.calls;
+    for (const [, , , payload] of replacements) {
+      const actions = JSON.parse(payload).elements.flatMap((element: any) => element.actions ?? []);
+      const select = actions.find((action: any) => action.value?.action === 'reply_model_pick');
+      expect(select.options.map((option: any) => option.value)).not.toContain('old-model');
+    }
+    if (!replacements.length) expect(deleteEphemeralCard).not.toHaveBeenCalled();
   });
 
   it('renders a configured gateway model once and accepts that same model on callback', async () => {
@@ -819,6 +930,34 @@ describe('/models shortcut', () => {
     const select = card.elements.find((e: any) => e.tag === 'action').actions[0];
     expect(select.options[0].value).toBe('GPT-5.4');
     expect(select.options[0].text.content).toMatch(/\b67%/);
+  });
+
+  it('keeps a removed strict model out of the public reply after private delivery fails', async () => {
+    const bot = getBot(LARK_APP_ID);
+    bot.config.customModelsOnly = true;
+    bot.config.customModels = ['retired-model', 'remaining-model'];
+    const ds = makeDs({ scope: 'chat', sessionOverrides: { scope: 'chat' } });
+    const transport = await vi.importActual<typeof import('../src/core/worker-pool.js')>('../src/core/worker-pool.js');
+    deliverEphemeralOrReplyMock.mockImplementationOnce(transport.deliverEphemeralOrReply);
+    const attempted = deferred<string>();
+    const failDelivery = deferred<void>();
+    vi.mocked(sendEphemeralCard).mockImplementationOnce(async (_app, _chat, _user, card) => {
+      attempted.resolve(card);
+      await failDelivery.promise;
+      throw new Error('Private card delivery failed');
+    });
+    const reply = vi.fn(async (_root: string, _content: string, _type?: string) => 'om_public');
+    const pending = showSessionModelPicker(ds, ds.chatId, OWNER, undefined, reply, 'en');
+    expect(await attempted.promise).toContain('retired-model');
+    bot.config.customModels = ['remaining-model'];
+    failDelivery.resolve();
+    await pending;
+
+    expect(reply).toHaveBeenCalledTimes(1);
+    const [root, content] = reply.mock.calls[0];
+    expect(root).toBe(ds.chatId);
+    expect(content.trim()).not.toBe('');
+    expect(content).not.toContain('retired-model');
   });
 
   it.each(['permission', 'worker-generation', 'transfer', 'worker-killed'])(
