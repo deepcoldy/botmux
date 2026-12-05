@@ -760,15 +760,16 @@ import {
 import {
   createDispatchReportBinding,
   resolveVerifiedDispatchReportTarget,
+  readDispatchReportBindingSecret,
   verifyDispatchReportBinding,
   dispatchRootRegistration,
   loadOrCreateDispatchReportBindingSecret,
   DISPATCH_REPORT_REGISTER_MAX_BYTES,
   DISPATCH_REPORT_REGISTER_ROUTE,
   DISPATCH_REPORT_CONTINUE_ROUTE,
-  readDispatchReportBindingSecret,
   resolveDispatchReportContinuation,
 } from './core/dispatch-report-binding.js';
+import { buildDispatchHandoffRequest, resolveDispatchHandoffThreadRoot } from './core/dispatch-handoff.js';
 import { recordDispatchRegistryEntry, updateDispatchRegistry, updateDispatchRegistrySync } from './core/dispatch-registry.js';
 import { recordDispatchLastReport } from './core/dispatch-task-tree.js';
 import { initialDispatchLifecycle } from './core/dispatch-lifecycle.js';
@@ -13864,6 +13865,158 @@ ipcRoute('POST', '/api/sessions/:sessionId/self-continue', async (req, res, para
     const delivered = admitted.delivered;
     logger.info(`[self-continue] ${ds.session.sessionId} queued ${delivered.turnId} from turn ${activeTurnId}: ${prompt.slice(0, 60)}${admitted.replayed ? ' (replayed)' : ''}`);
     return jsonRes(res, 200, { ok: true, sessionId: delivered.sessionId, created: delivered.created, turnId: delivered.turnId });
+  } catch (err) {
+    return jsonRes(res, 409, { ok: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// 跨会话派发交回：原话题的回报绑定属于同 app 的另一会话时，调用方不能代派。
+// 本机 IPC 只接受结构化 argv；daemon 用签名绑定复核落点，并从同一 canonical
+// 载荷和权威 origin 重建 prompt/turnId，拒绝任意指令文本和自报的独立幂等键。
+ipcRoute('POST', '/api/sessions/:sessionId/dispatch-handoff', async (req, res, params) => {
+  let body: Record<string, unknown>;
+  try {
+    body = await readJsonBody<Record<string, unknown>>(req, 256 * 1024);
+  } catch (error) {
+    return jsonRes(res, error instanceof JsonBodyTooLargeError ? 413 : 400, {
+      ok: false, error: error instanceof JsonBodyTooLargeError ? 'body_too_large' : 'bad_json',
+    });
+  }
+  const caller = findActiveBySessionId(params.sessionId);
+  const auth = sessionCliIpcAuth(req, caller, params.sessionId, body);
+  if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
+  if (!caller) return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
+  const root = typeof body.rootMessageId === 'string' ? body.rootMessageId.trim() : '';
+  const requestedTurnId = typeof body.turnId === 'string' ? body.turnId.trim() : '';
+  if (!/^om_[A-Za-z0-9_-]{1,128}$/.test(root)) return jsonRes(res, 400, { ok: false, error: 'invalid_root' });
+  if (Object.hasOwn(body, 'prompt')) return jsonRes(res, 400, { ok: false, error: 'invalid_prompt' });
+  if (!/^handoff:[0-9a-f]{12,32}$/.test(requestedTurnId)) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_turn_id' });
+  }
+  if (!Array.isArray(body.argv) || body.argv.some(arg => typeof arg !== 'string')) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_argv' });
+  }
+  const argv = body.argv as string[];
+  const secret = readDispatchReportBindingSecret(config.session.dataDir) ?? '';
+  if (!secret) return jsonRes(res, 409, { ok: false, error: 'binding_secret_missing' });
+  let registry: unknown;
+  try {
+    registry = JSON.parse(readFileSync(join(config.session.dataDir, 'orchestrate-dispatch.json'), 'utf-8'));
+  } catch {
+    return jsonRes(res, 409, { ok: false, error: 'binding_registry_unavailable' });
+  }
+  if (!registry || typeof registry !== 'object' || Array.isArray(registry)) {
+    return jsonRes(res, 409, { ok: false, error: 'binding_registry_unavailable' });
+  }
+  const resolved = resolveVerifiedDispatchReportTarget({
+    registry: registry as Record<string, unknown>, dispatchRoot: root, secret,
+  });
+  if (!resolved.ok) return jsonRes(res, 409, { ok: false, error: resolved.error });
+  if (resolved.binding.targetSessionId === params.sessionId) {
+    return jsonRes(res, 409, { ok: false, error: 'binding_owned_by_caller' });
+  }
+  if (caller.larkAppId !== resolved.binding.targetLarkAppId) {
+    return jsonRes(res, 403, { ok: false, error: 'binding_caller_app_mismatch' });
+  }
+  const ds = findActiveBySessionId(resolved.binding.targetSessionId);
+  if (!ds || ds.session.status !== 'active') return jsonRes(res, 409, { ok: false, error: 'binding_session_inactive' });
+  if (ds.larkAppId !== resolved.binding.targetLarkAppId) return jsonRes(res, 403, { ok: false, error: 'binding_other_app' });
+
+  // A capability proves the caller's CURRENT live origin; its visible turn claim
+  // is not authoritative. Trusted-host CLI calls instead carry the already
+  // process-tree-proven ancestor identity frozen into the canonical request.
+  const trustedHost = isTrustedHostIpcRequest(req);
+  const callerOrigin = trustedHost || !caller.managedTurnOrigin ? undefined : {
+    capability: caller.managedTurnOrigin.capability,
+    turnId: caller.managedTurnOrigin.turnId,
+    ...(caller.managedTurnOrigin.dispatchAttempt !== undefined
+      ? { dispatchAttempt: caller.managedTurnOrigin.dispatchAttempt } : {}),
+  };
+  const callerAppId = caller.larkAppId;
+  const targetAppId = ds.larkAppId;
+  const originTurnId = trustedHost
+    ? (typeof body.originTurnId === 'string' ? body.originTurnId : '')
+    : callerOrigin?.turnId ?? '';
+  const originDispatchAttempt = trustedHost ? body.originDispatchAttempt : callerOrigin?.dispatchAttempt;
+  const handoff = buildDispatchHandoffRequest({
+    dispatchRoot: root,
+    argv,
+    origin: {
+      sessionId: params.sessionId,
+      larkAppId: caller.larkAppId,
+      turnId: originTurnId,
+      ...(originDispatchAttempt !== undefined ? { dispatchAttempt: originDispatchAttempt as number } : {}),
+    },
+  });
+  if (!handoff.ok) return jsonRes(res, 400, { ok: false, error: handoff.error });
+  if (handoff.value.turnId !== requestedTurnId) {
+    return jsonRes(res, 409, { ok: false, error: 'handoff_turn_id_mismatch' });
+  }
+
+  const location = resolveDispatchHandoffThreadRoot({
+    dispatchRoot: root,
+    ...(resolved.binding.targetScope ? { bindingScope: resolved.binding.targetScope } : {}),
+    ...(ds.scope ?? ds.session.scope ? { targetScope: ds.scope ?? ds.session.scope } : {}),
+    targetRootMessageId: ds.session.rootMessageId,
+  });
+  if (!location.ok) return jsonRes(res, 409, { ok: false, error: location.error });
+  const chatId = resolved.binding.targetChatId ?? ds.session.chatId;
+  if (!chatId) return jsonRes(res, 409, { ok: false, error: 'binding_chat_missing' });
+  try {
+    const delivered = await withBotTurnAdmission(ds.larkAppId, () => deliverOwnerBatchTurn({
+      larkAppId: ds.larkAppId,
+      chatId,
+      turnId: handoff.value.turnId,
+      prompt: handoff.value.prompt,
+      announcement: { texts: [], images: [] },
+      attachments: [],
+      sessionTitle: 'dispatch-handoff',
+      expectedSessionId: ds.session.sessionId,
+      ...(location.threadRootId ? { threadRootId: location.threadRootId } : {}),
+      silent: true,
+      queueAfterActiveTurn: true,
+    }, activeSessions, refreshCliVersion, {
+      prepareTurnIdentity: (session, id) => prepareTurnCliIdentity(session, id),
+      assertTurnAdmission: session => {
+        if (session !== ds) throw new Error('dispatch_handoff_binding_changed');
+        if (!trustedHost) {
+          const currentCaller = findActiveBySessionId(params.sessionId);
+          const live = currentCaller?.managedTurnOrigin;
+          if (currentCaller !== caller || caller.larkAppId !== callerAppId
+            || live?.capability !== callerOrigin?.capability
+            || live?.turnId !== callerOrigin?.turnId
+            || (live?.dispatchAttempt ?? null) !== (callerOrigin?.dispatchAttempt ?? null)) {
+            throw new Error('dispatch_handoff_caller_changed');
+          }
+        }
+        const currentTarget = findActiveBySessionId(ds.session.sessionId);
+        if (currentTarget !== ds || ds.session.status !== 'active' || ds.larkAppId !== targetAppId) {
+          throw new Error('dispatch_handoff_binding_changed');
+        }
+        let current: ReturnType<typeof resolveVerifiedDispatchReportTarget>;
+        try {
+          const currentSecret = readDispatchReportBindingSecret(config.session.dataDir) ?? '';
+          const currentRegistry = JSON.parse(readFileSync(join(config.session.dataDir, 'orchestrate-dispatch.json'), 'utf-8')) as unknown;
+          if (!currentSecret || !currentRegistry || typeof currentRegistry !== 'object' || Array.isArray(currentRegistry)) {
+            throw new Error('binding_unavailable');
+          }
+          current = resolveVerifiedDispatchReportTarget({
+            registry: currentRegistry as Record<string, unknown>, dispatchRoot: root, secret: currentSecret,
+          });
+        } catch {
+          throw new Error('dispatch_handoff_binding_changed');
+        }
+        if (!current.ok
+          || current.binding.targetSessionId !== ds.session.sessionId
+          || current.binding.targetLarkAppId !== targetAppId
+          || current.binding.targetScope !== resolved.binding.targetScope
+          || current.binding.targetChatId !== resolved.binding.targetChatId) {
+          throw new Error('dispatch_handoff_binding_changed');
+        }
+      },
+    }));
+    logger.info(`[dispatch-handoff] ${root} -> ${delivered.sessionId} ${handoff.value.turnId}`);
+    return jsonRes(res, 200, { ok: true, sessionId: delivered.sessionId, turnId: handoff.value.turnId, created: delivered.created });
   } catch (err) {
     return jsonRes(res, 409, { ok: false, error: err instanceof Error ? err.message : String(err) });
   }

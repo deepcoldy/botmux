@@ -110,6 +110,7 @@
   "test/delegated-grant.test.ts",
   "test/dismiss-card.test.ts",
   "test/dismiss-command.test.ts",
+  "test/dispatch-handoff-ipc.test.ts",
   "test/dispatch-launch-reasoning-effort.test.ts",
   "test/dispatch-protocol-receive-wiring.test.ts",
   "test/dispatch-report-continuation-route.test.ts",
