@@ -57,6 +57,7 @@ Frequently used buttons sit on the card's main row. The low-frequency buttons ma
 | 🗜️ Compact | Send `/compact` to the CLI to compress context (shown only when the CLI supports it) |
 | ⏲️ Idle auto-compact: on/off | More Actions. Compact automatically after the session sits idle, same as [`/idlecompact`](/en/slash-commands) |
 | ⏹ Stop | Interrupt the current turn (same as ^C); the session stays. Only shown while the turn is still running |
+| 🔄 Restart | Restart the CLI process while preserving session context, same as `/restart`. Hidden for adopted and remote sessions |
 | ❌ Close Session | Close the session; adopted sessions show "⏏ Disconnect" here. Admins can close any session; talk-only users can close the **topics they opened themselves** (per-topic direct messages included) |
 | 🔁 Retry Last Task | Appears when the quota recovers and the status becomes "Ready to retry" |
 | Reasoning effort dropdown | Codex sessions (tmux backend, no sandbox, not using RPC input) can change reasoning effort while running; it applies from the next turn. For managed local Claude Code sessions, saves made while idle or suspended apply after the next restart or cold resume. `CLAUDE_CODE_EFFORT_LEVEL` and startup commands that set `/effort` take precedence |
@@ -74,7 +75,6 @@ You can hide buttons you don't need in the Dashboard (see "Hiding card buttons" 
 
 - **A new card each turn**: the previous card freezes as an archive, so history stays easy to follow. After a session is moved to another chat with [`/relay`](/en/relay), the original card also freezes and loses its buttons.
 - **Resumable after close**: the close card has a "▶️ Resume Session" button. When the CLI supports native resume, it also shows the native command (e.g. `claude --resume <id>`) for manual recovery.
-- Management buttons such as "🔄 Restart" live on the session card, not on each turn's status card.
 
 ## Cards that need a click from you
 

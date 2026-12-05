@@ -2200,8 +2200,9 @@ function persistRow(session: Session, options: {
   sharedThreadOpeningWrite?: true;
   sessionTagWrite?: true;
   initialEntryAgentHit?: SessionEntryAgentHit;
+  promptInjectionWrite?: true;
 } = {}): void {
-  const { modelPinWrite, sharedThreadOpeningWrite, sessionTagWrite } = options;
+  const { modelPinWrite, sharedThreadOpeningWrite, sessionTagWrite, promptInjectionWrite } = options;
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   if (!ownStore) {
     throw new SessionStoreUnavailableError(
@@ -2252,8 +2253,10 @@ function persistRow(session: Session, options: {
       nativeStatusRelayWitness: durable.nativeStatusRelayWitness,
     };
     // Pre-migration whole-row writers must not erase the frozen input policy.
-    if (session.promptInjection === undefined && durable.promptInjection !== undefined) {
-      session = { ...session, promptInjection: durable.promptInjection };
+    if (!promptInjectionWrite) {
+      session = { ...session,
+        promptInjection: durable.promptInjectionUpdate ? durable.promptInjection : session.promptInjection ?? durable.promptInjection,
+        promptInjectionUpdate: durable.promptInjectionUpdate };
     }
     if (durable.codexProfile !== undefined) {
       session = { ...session, codexProfile: durable.codexProfile, codexProfileHome: durable.codexProfileHome };
@@ -3314,6 +3317,8 @@ export function mutateOwnedSessionsAtomically<T>(
     sharedThreadOpeningWrite?: true;
     /** Dedicated sessionTag writer; ordinary atomic mutations stay read-only for it. */
     sessionTagWrite?: true;
+    /** Dedicated injection-mode update; ordinary metadata cannot rewind it. */
+    promptInjectionWrite?: true;
   } = {},
 ): { result: T; rows: Map<string, Session> } {
   loadForWrite();

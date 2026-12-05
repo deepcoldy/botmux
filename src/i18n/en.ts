@@ -361,6 +361,7 @@ export const messages: Record<string, string> = {
   'worker.quota_chain.request_label': 'Interrupted request:',
   'worker.quota_chain.retrying': '⏳ {from} is rate limited. Retrying on the same CLI first (up to {max} times), then switching to {to} if it still fails.',
   'worker.quota_chain.reset_unknown': 'reset time unknown',
+  'worker.quota_chain.owner_dm_context': 'Session "{title}"',
   'worker.codex_capacity_fallback.prompt': '⚠️ Codex model {fromModel} is at capacity and entered internal retry backoff ({retryDetail}). Allow downgrading to {toModel} and resuming the current request with existing context?',
   'worker.codex_capacity_fallback.retry_detail': 'attempt {attempt}/{max}, ~{wait}s',
   'worker.codex_capacity_fallback.retry_detail_generic': 'waiting several minutes',

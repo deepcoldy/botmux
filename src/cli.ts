@@ -9538,6 +9538,7 @@ const SEND_HELP_BODY = [
   '                                       自动解析并校验其为目标群成员，否则拒发',
   '       --mention-back                  @回本轮触发消息的发送者（open_id 自动取自会话）',
   '       --no-mention                    明确声明本条不@任何人',
+  '       --no-auto-mention               保留正文的 @名字 原文；显式点名仍正常通知',
   '       --quote <message_id>            指定引用某条消息（普通群，默认引用本轮触发消息）',
   '       --reply-to <message_id>         按当前会话已接收消息的位置回复（不改变 final 轮次）',
   '       --no-quote                      不引用，发独立消息（普通群）',
@@ -9704,7 +9705,7 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
 ${SCHEDULE_HELP_BODY}
 
 飞书主动发送（宿主 shell）:
-  post --bot <cli_...> --chat-id <oc_...> --text <正文>
+  post --bot <cli_...> --chat-id <oc_...> (--text <正文> | --card-file <路径> | --card-json <JSON>)
                        用指定 Bot 发到群、话题或私聊，详见 botmux post --help
 
 飞书消息（在 CLI 会话内自动推断 session）:
@@ -12273,7 +12274,7 @@ async function relaySend(
   // identity and the routing wish (must match the watcher's allowlist); path
   // and --session-id flags are dropped — content/attachments come from the
   // outbox and session-id is forced host-side.
-  const FLAGS_NOVAL = new Set(['--mention-back', '--no-mention', '--no-quote', '--voice', '--slash', '--urgent', '--schedule-remove-self', '--top-level', '--follow-thread-at', '--no-follow-thread']);
+  const FLAGS_NOVAL = new Set(['--mention-back', '--no-mention', '--no-auto-mention', '--no-quote', '--voice', '--slash', '--urgent', '--schedule-remove-self', '--top-level', '--follow-thread-at', '--no-follow-thread']);
   const FLAGS_VAL = new Set(['--mention', '--quote', '--reply-to', '--response-kind', '--expected-link', '--as', '--plugin-card-action', '--chat-id', '--into']);
   const flags: string[] = [];
   for (let i = 0; i < rest.length; i++) {
@@ -13731,6 +13732,8 @@ async function cmdSend(
   // @ hard-gate: every reply must explicitly choose one of these.
   const mentionBack = rest.includes('--mention-back');
   const noMention = rest.includes('--no-mention');
+  // Prose conversion is independent of the explicit addressing decision.
+  const noAutoMention = rest.includes('--no-auto-mention');
   // --attention[=kind]: raise a hand — post this message AND light the dashboard
   // needs-you column for this session. Parsed specially (not argValue) so a bare
   // `--attention "我卡住了"` doesn't eat the message as the flag value.
@@ -15142,6 +15145,7 @@ async function cmdSend(
       mentions: mentionArgs,
       mentionBack,
       noMention,
+      ...(noAutoMention ? { noAutoMention: true } : {}),
       replyTargetSenderOpenId,
     },
     presentation: {
@@ -17085,7 +17089,7 @@ async function cmdSend(
       // bot（正是要避免的循环 @）。botEntries/crossRef 仍需加载供 footer 寻址用。
       // --slash 同理跳过：斜杠命令正文（如 `/clear`）不该被扫成 @，收件人只认
       // 显式 --mention（下面的 slash 分支只用 explicit mentions 拼 <at> 前缀）。
-      if (!noMention && !isSlashSend && !customCard && !vcMeetingManagedSendOrigin) {
+      if (!noMention && !noAutoMention && !isSlashSend && !customCard && !vcMeetingManagedSendOrigin) {
       // Bots actively in THIS conversation (thread root for thread-scope, chat for
       // chat-scope). Used to gate the type-generic `cliId` alias so prose "@codex"
       // resolves to the codex bot collaborating HERE, not every same-type bot
@@ -17294,9 +17298,11 @@ async function cmdSend(
     const readReplyRenderSnapshot = async () => replyRenderSnapshot ??= await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt);
     let customCardUsedIds = new Set<string>();
     if (customCard) {
-      const inlineResult = applyInlineMentionsToCard(customCard, mentions);
-      customCardUsedIds = inlineResult.usedIds;
-      customCard = inlineResult.card;
+      if (!noAutoMention) {
+        const inlineResult = applyInlineMentionsToCard(customCard, mentions);
+        customCardUsedIds = inlineResult.usedIds;
+        customCard = inlineResult.card;
+      }
       // A known bot's explicit --mention is an executable dispatch, not footer
       // chrome. Put any not already named in the prose at the start of the body;
       // receivers can then distinguish it from an automatic reply's implicit
@@ -17319,7 +17325,7 @@ async function cmdSend(
         sendTo: footerAddressing.sendTo,
         mentionIds: mentions.map(m => m.open_id),
         cc: footerAddressing.cc,
-        inlinedIds: inlineResult.usedIds,
+        inlinedIds: customCardUsedIds,
       });
       const withFooter = customFinal ? { ok: true as const, card: customCard } : withCustomCardMentionFooter(
         customCard,
@@ -17486,7 +17492,7 @@ async function cmdSend(
         : undefined;
       const inlineLayoutMentions = customCard
         ? { text: '', usedIds: customCardUsedIds }
-        : applyInlineMentions(layoutBody.markdown, mentions);
+        : applyInlineMentions(layoutBody.markdown, noAutoMention ? [] : mentions);
       // Dedupe by open_id (first occurrence wins) so repeated --mention args
       // do not render the same bot @ twice in the body prefix.
       const bodyBotMentions = customCard ? [] : [...new Map(mentions
