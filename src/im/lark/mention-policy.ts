@@ -19,6 +19,13 @@ function mentionlessText(text: string): string {
 // for visible lark_md cells and must keep being cleaned.
 const LEGACY_CALLBACK_CONTROL_TAGS = ['button', 'overflow', 'select_static', 'multi_select_static'] as const;
 
+// VChart `chart_spec` field bindings: these string values name keys in
+// `chart_spec.data.values` rows (the walk transforms values, never object
+// keys), so they are machine references. Rewriting them while row keys stay
+// intact breaks the chart's data binding (Object.hasOwn(row, xField) false).
+// Chart/axis/legend titles live under `title.text` and are still cleaned.
+const CHART_FIELD_REFERENCE_KEYS = new Set(['xField', 'yField', 'seriesField', 'valueField', 'categoryField']);
+
 function isCallbackBehavior(node: unknown): node is Record<string, unknown> {
   return Boolean(node && typeof node === 'object' && !Array.isArray(node)
     && (node as Record<string, unknown>).type === 'callback');
@@ -46,6 +53,8 @@ function mentionlessNode<T>(node: T): T {
   }
   const legacyCallbackControl = (LEGACY_CALLBACK_CONTROL_TAGS as readonly string[]).includes(String(value.tag));
   return Object.fromEntries(Object.entries(value).map(([key, child]) => {
+    // Chart field references bind to data row keys: keep verbatim.
+    if (CHART_FIELD_REFERENCE_KEYS.has(key)) return [key, child];
     // Legacy controls: `value` is the callback payload — an object, array, or
     // JSON-encoded string (card-action-data normalizes all three). It is machine
     // data, not rendered text, so keep the whole subtree verbatim.

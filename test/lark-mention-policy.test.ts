@@ -4,6 +4,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {} }));
 
 import { getBot, registerBot } from '../src/bot-registry.js';
 import { buildRelayPickerCard, buildSessionTagCard, buildTurnFailedCard } from '../src/im/lark/card-builder.js';
+import { convertVegaLiteFence } from '../src/im/lark/vega-lite-chart.js';
 import {
   insertCardElements, patchCardStreamElement, replaceCardElement, replyMessage,
   sendEphemeralCard, sendMessage, sendUserMessage, updateCardJson,
@@ -168,6 +169,38 @@ describe('Lark mention suppression at the provider write boundary', () => {
     expect(mw.options[0].value).toBe(identity);
     expect(mw.selected_values).toEqual([identity]);
     expect(mw.options[0].text.content).toBe('Owner');
+  });
+
+  it('preserves chart field references that bind to data row keys while cleaning chart titles', async () => {
+    const { app, writes } = capture();
+    const field = '<at id=ou_owner>Owner</at>';
+    // Real Vega-Lite fence -> native chart. An at-shaped column name is a legal
+    // data field key (parseRows only bounds length/charset); the same string is
+    // used as the visible chart/axis title.
+    const fence = JSON.stringify({
+      title: field,
+      data: { values: [{ category: 'A', [field]: 7 }] },
+      mark: 'bar',
+      encoding: {
+        x: { field, type: 'quantitative', title: field },
+        y: { field: 'category', type: 'nominal', title: 'Category' },
+      },
+    });
+    const converted = convertVegaLiteFence(fence);
+    expect(converted.ok).toBe(true);
+    const chartElement = (converted as { element: Record<string, unknown> }).element;
+    await sendMessage(app, 'oc_test', JSON.stringify({ schema: '2.0', body: { elements: [chartElement] } }), 'interactive');
+    const wire = JSON.parse(writes[0].data.content);
+    const chartSpec: any = wire.body.elements[0].chart_spec;
+    // Machine field references stay byte-identical and still resolve to the
+    // untouched data row object keys ...
+    expect(chartSpec.xField).toBe(field);
+    expect(Object.hasOwn(chartSpec.data.values[0], chartSpec.xField)).toBe(true);
+    expect(chartSpec.data.values[0][field]).toBe(7);
+    // ... while visible chart and axis titles are mention-neutralized.
+    expect(chartSpec.title.text).toBe('Owner');
+    const bottomAxisTitle = chartSpec.axes?.find((a: any) => a.orient === 'bottom')?.title?.text;
+    expect(bottomAxisTitle).toBe('Owner');
   });
 
   it('suppresses the owner mention on an automatically rendered failure card', async () => {
