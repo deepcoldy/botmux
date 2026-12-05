@@ -1,3 +1,4 @@
+import { holdTerminalWakeForHandshake, recordTerminalViewerPresence } from '../src/core/terminal-viewer-presence.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../src/services/session-store.js', () => ({
@@ -78,6 +79,46 @@ const now = Date.UTC(2026, 9, 19, 12, 0, 0);
 
 beforeEach(() => __testOnly_setSuspendBackingVerifier(() => true));
 afterEach(() => __testOnly_setSuspendBackingVerifier());
+
+describe.each([sweepIdleWorkers, sweepIdleWorkersAsync])('terminal viewers and the live worker cap', sweep => {
+  it('keeps a cold wake through the handshake and connection, then reclaims after disconnect', async () => {
+    const watched = ds('watched', 'tmux', now - 80_000);
+    const busy = ds('busy', 'tmux', now);
+    busy.lastScreenStatus = 'working';
+    const sessions = new Map([['w', watched], ['b', busy]]);
+    holdTerminalWakeForHandshake(watched.worker, now + 5_000);
+    expect(await sweep(sessions, { maxLiveWorkers: 1, now })).toEqual([]);
+    recordTerminalViewerPresence(watched.worker, true);
+    expect(await sweep(sessions, { maxLiveWorkers: 1, now: now + 60_000 })).toEqual([]);
+    recordTerminalViewerPresence(watched.worker, false);
+    expect(await sweep(sessions, { maxLiveWorkers: 1, now: now + 60_001 })).toEqual([
+      { sessionId: 'watched', reason: 'live_worker_cap' },
+    ]);
+  });
+
+  it('still applies the configured idle TTL to a connected viewer', async () => {
+    const watched = ds('watched', 'tmux', now - 120_000);
+    watched.idleSinceAt = now - 60_000;
+    recordTerminalViewerPresence(watched.worker, true);
+    expect(await sweep(new Map([['w', watched]]), { maxLiveWorkers: 1, idleTtlMs: 60_000, now })).toEqual([
+      { sessionId: 'watched', reason: 'idle_ttl' },
+    ]);
+  });
+
+  it('reclaims abandoned handshakes and replacement workers without inheriting old sockets', async () => {
+    const abandoned = ds('abandoned', 'tmux', now - 80_000);
+    const replaced = ds('replaced', 'tmux', now - 60_000);
+    const busy = ds('busy', 'tmux', now);
+    busy.lastScreenStatus = 'working';
+    holdTerminalWakeForHandshake(abandoned.worker, now - 1);
+    recordTerminalViewerPresence(replaced.worker, true);
+    replaced.worker = ds('new-process', 'tmux', now).worker;
+    expect(await sweep(new Map([['a', abandoned], ['r', replaced], ['b', busy]]), { maxLiveWorkers: 1, now })).toEqual([
+      { sessionId: 'abandoned', reason: 'live_worker_cap' },
+      { sessionId: 'replaced', reason: 'live_worker_cap' },
+    ]);
+  });
+});
 
 describe('maintenance idle suspension', () => {
   const day = 24 * 60 * 60 * 1_000;

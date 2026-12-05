@@ -1,4 +1,5 @@
 import { isDutyTurn } from '../utils/duty-turn.js';
+import { cancelTerminalWakeHoldForFork } from './terminal-viewer-presence.js';
 import { sessionCliPathOverride } from './cli-selection-snapshot.js';
 import { recentRepoChoices } from './recent-repo-choices.js';
 import { createdGroupWorkingDir } from '../services/created-groups-store.js';
@@ -4768,35 +4769,51 @@ export async function ensureTerminalWorkerPort(ds: DaemonSession): Promise<numbe
   // live we are just waiting for its port, which is the re-attach budget no
   // matter what the pane probe said.
   let forkedCold = false;
-  if (!ds.worker) {
-    logger.info(
-      `[${ds.session.sessionId.substring(0, 8)}] terminal accessed with no live worker — `
-      + (coldWake ? 'backing pane is gone, waking cold' : 'waking to re-attach'),
-    );
-    // Lazy-wake is a fork boundary too. The central guard inside forkWorker
-    // refuses (returns false) for a quarantined tail-only owner whose promotion
-    // still fails — waking a blank worker beside an unpromoted tail would wedge
-    // the FIFO gate. Report unavailable (the terminal retries / 502s) instead of
-    // blocking for a port that will never arrive.
-    if (!forkWorker(ds, '', true)) {
-      logger.warn(`[${ds.session.sessionId.substring(0, 8)}] terminal wake refused (quarantined tail-only owner); serving unavailable`);
-      return undefined;
+  const terminalWakeHold = coldWake && !ds.worker
+    ? {
+      holdMs: TERMINAL_COLD_WAKE_TIMEOUT_MS + TERMINAL_REATTACH_TIMEOUT_MS,
+      token: Symbol('terminal cold wake'),
+      active: true,
     }
-    forkedCold = coldWake;
-  }
+    : undefined;
+  try {
+    if (!ds.worker) {
+      logger.info(
+        `[${ds.session.sessionId.substring(0, 8)}] terminal accessed with no live worker — `
+        + (coldWake ? 'backing pane is gone, waking cold' : 'waking to re-attach'),
+      );
+      // Lazy-wake is a fork boundary too. The central guard inside forkWorker
+      // refuses (returns false) for a quarantined tail-only owner whose promotion
+      // still fails — waking a blank worker beside an unpromoted tail would wedge
+      // the FIFO gate. Report unavailable (the terminal retries / 502s) instead of
+      // blocking for a port that will never arrive.
+      // Carry the hold through deferred admission retries. The worker-pool arms it
+      // at the actual attach, which may happen after the original fork returned.
+      const forkOptions = terminalWakeHold ? { terminalWakeHold } : {};
+      if (!forkWorker(ds, '', true, forkOptions)) {
+        logger.warn(`[${ds.session.sessionId.substring(0, 8)}] terminal wake refused (quarantined tail-only owner); serving unavailable`);
+        return undefined;
+      }
+      forkedCold = coldWake;
+    }
 
-  // Wait (bounded) for the re-forked worker to report its HTTP port via `ready`.
-  // Re-attach is fast (~1-2s in practice); 10s covers a slow CLI restart.
-  // A cold wake is a different, slower operation — it has to create the pane and
-  // boot the CLI before `ready` can be sent — so it gets its own bound instead
-  // of widening the re-attach one.
-  const deadlineMs = Date.now()
-    + (forkedCold ? TERMINAL_COLD_WAKE_TIMEOUT_MS : TERMINAL_REATTACH_TIMEOUT_MS);
-  while (Date.now() < deadlineMs) {
-    if (ds.workerPort) return ds.workerPort;
-    await new Promise((r) => setTimeout(r, 100));
+    // Wait (bounded) for the re-forked worker to report its HTTP port via `ready`.
+    // Re-attach is fast (~1-2s in practice); 10s covers a slow CLI restart.
+    // A cold wake is a different, slower operation — it has to create the pane and
+    // boot the CLI before `ready` can be sent — so it gets its own bound instead
+    // of widening the re-attach one.
+    const deadlineMs = Date.now()
+      + (forkedCold ? TERMINAL_COLD_WAKE_TIMEOUT_MS : TERMINAL_REATTACH_TIMEOUT_MS);
+    while (Date.now() < deadlineMs) {
+      if (ds.workerPort) return ds.workerPort;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return ds.workerPort ?? undefined;
+  } finally {
+    // Rejection, exception and timeout must not protect a later ordinary fork.
+    // A successful attach has already consumed the request, so this is a no-op.
+    if (terminalWakeHold) cancelTerminalWakeHoldForFork(ds, terminalWakeHold);
   }
-  return ds.workerPort ?? undefined;
 }
 
 export interface DurableActiveSessionTakeoverOptions {
