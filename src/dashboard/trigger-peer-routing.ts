@@ -24,7 +24,7 @@ export interface TriggerPeerRouterDeps {
   secret: string;
   peerEndpoints: Pick<
     ReturnType<typeof createDurablePeerEndpointRegistry>,
-    'resolve' | 'listLive' | 'publishTriggerSessionOwner' | 'resolveTriggerSessionOwner'
+    'resolve' | 'listLive' | 'publishTriggerSessionOwner' | 'resolveTriggerSessionOwner' | 'renewTriggerSessionOwner'
   >;
   replicaPool: Pick<ReturnType<typeof createDurableReplicaPoolRegistry>, 'listClusterSnapshot' | 'readControl'>;
   terminalRoute?: Pick<ReturnType<typeof createDurableTerminalRouteRegistry>, 'resolveSession'>;
@@ -217,6 +217,7 @@ export function createTriggerPeerRouter(deps: TriggerPeerRouterDeps): TriggerPee
       let ownerPeer: DurablePeerEndpoint | undefined;
       let botId: string | undefined;
       let ownerKnown = false;
+      let renewalEvidence: { ownerReplicaId: string; revision: number } | undefined;
 
       if (deps.terminalRoute) {
         try {
@@ -237,6 +238,9 @@ export function createTriggerPeerRouter(deps: TriggerPeerRouterDeps): TriggerPee
           if (triggerOwner) {
             ownerKnown = true;
             botId = triggerOwner.larkAppId;
+            if (triggerOwner.revision !== undefined) {
+              renewalEvidence = { ownerReplicaId: triggerOwner.ownerReplicaId, revision: triggerOwner.revision };
+            }
             ownerPeer = await deps.peerEndpoints.resolve(triggerOwner.ownerReplicaId, localReplicaId);
           }
         } catch (error) {
@@ -268,14 +272,18 @@ export function createTriggerPeerRouter(deps: TriggerPeerRouterDeps): TriggerPee
         clock,
       });
       if (queried.kind === 'responded') {
-        if (queried.status >= 200 && queried.status < 300 && botId) {
+        if (queried.status >= 200 && queried.status < 300 && botId && renewalEvidence
+            && renewalEvidence.ownerReplicaId === ownerPeer.replicaId) {
           try {
-            const renewed = await deps.peerEndpoints.publishTriggerSessionOwner({
+            // A late response may renew only the exact owner+revision it
+            // revalidated. A newer dispatch's committed replacement must win.
+            await deps.peerEndpoints.renewTriggerSessionOwner({
               sessionId: sid,
               ownerReplicaId: ownerPeer.replicaId,
               larkAppId: botId,
+              expectedOwnerReplicaId: renewalEvidence.ownerReplicaId,
+              expectedRevision: renewalEvidence.revision,
             });
-            if (!renewed) deps.onWarn?.(`failed to renew trigger session owner for ${sid}`);
           } catch (error) {
             deps.onWarn?.(`failed to renew trigger session owner for ${sid}: ${error instanceof Error ? error.message : String(error)}`);
           }

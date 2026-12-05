@@ -230,6 +230,8 @@ export interface DurableTriggerSessionOwner {
   larkAppId: string;
   updatedAt: number;
   expiresAt: number;
+  /** Coordination-record revision used only to fence query renewals. */
+  revision?: number;
 }
 
 function boundedSessionSegment(value: unknown, name: string): string {
@@ -425,6 +427,57 @@ export function createDurablePeerEndpointRegistry(input: {
       }
     },
 
+    async renewTriggerSessionOwner(ownerInput: {
+      sessionId: string;
+      ownerReplicaId: string;
+      larkAppId: string;
+      expectedOwnerReplicaId: string;
+      expectedRevision: number;
+      ttlMs?: number;
+    }): Promise<boolean> {
+      if (!Number.isSafeInteger(ownerInput.expectedRevision) || ownerInput.expectedRevision < 1) return false;
+      const ts = now();
+      const sessionTtl = ownerInput.ttlMs ?? DURABLE_TRIGGER_SESSION_OWNER_TTL_MS;
+      const expectedOwnerReplicaId = normalizeReplicaId(ownerInput.expectedOwnerReplicaId);
+      const ownerReplicaId = normalizeReplicaId(ownerInput.ownerReplicaId);
+      if (expectedOwnerReplicaId !== ownerReplicaId) return false;
+      const record = parseDurableTriggerSessionOwner({
+        version: DURABLE_PEER_ENDPOINT_VERSION,
+        type: 'botmux.replica-pool.trigger-session',
+        sessionId: ownerInput.sessionId,
+        ownerReplicaId,
+        larkAppId: ownerInput.larkAppId,
+        updatedAt: ts,
+        expiresAt: ts + sessionTtl,
+      });
+      const key = durableTriggerSessionOwnerKey(record.sessionId);
+      const acquired = await input.store.acquireSessionLease({
+        sessionKey: key,
+        ownerId,
+        leaseDurationMs,
+      });
+      if (acquired.kind !== 'acquired') return false;
+      try {
+        const current = await input.store.readAuxiliaryState(key);
+        if (!current || current.revision !== ownerInput.expectedRevision) return false;
+        let currentOwner: DurableTriggerSessionOwner;
+        try {
+          currentOwner = parseDurableTriggerSessionOwner(current.value, record.sessionId);
+        } catch {
+          return false;
+        }
+        if (currentOwner.ownerReplicaId !== expectedOwnerReplicaId) return false;
+        const written = await input.store.writeAuxiliaryState({
+          lease: acquired.lease,
+          expectedRevision: current.revision,
+          value: record as unknown as DurableJson,
+        });
+        return written.kind === 'written';
+      } finally {
+        await input.store.releaseSessionLease(acquired.lease).catch(() => undefined);
+      }
+    },
+
     async resolveTriggerSessionOwner(
       sessionId: string,
       localReplicaId?: string,
@@ -447,7 +500,7 @@ export function createDurablePeerEndpointRegistry(input: {
       // absence of the durable result. The caller may revalidate it with the
       // owner replica and renew expiresAt after a successful query.
       if (localReplicaId && parsed.ownerReplicaId === localReplicaId) return undefined;
-      return parsed;
+      return { ...parsed, revision: record.revision };
     },
 
     async resolve(

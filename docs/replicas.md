@@ -140,8 +140,8 @@ Dashboard 会自动启用单跳签名跨副本转发（`POST /__peer/trigger`，
 
 - 已有会话的后续 `POST /api/trigger`（携带 `target.sessionId`）若本地无活跃 worker，
   会按 `durable-terminal-route` 解析会话所属副本并直接转发。`GET trigger-result`
-  异步轮询复用同一签名 peer 通道；结果 owner 在成功查询后续期，索引过期只表示
-  需要重新核验，不会被当成结果不存在。已知 owner 不可达时返回可重试的 503。
+  异步轮询复用同一签名 peer 通道；结果 owner 在成功查询后以 owner+revision 栅栏续期，
+  旧响应不能覆盖较新的 owner，索引过期只表示需要重新核验，不会被当成结果不存在。已知 owner 不可达时返回可重试的 503。
 - peer 响应同样带域分离 HMAC。缺失签名、签名不匹配或响应状态/body/nonce 被篡改时，
   一律按模糊故障处理，绝不会进入「可安全换候选」分支。
 - 处于 `draining` / `shutting_down`、缺少目标 Bot、达到 `capacity_full` 或触发 `load_skew`

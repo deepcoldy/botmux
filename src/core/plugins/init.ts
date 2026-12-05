@@ -304,13 +304,13 @@ function runSelfTest(targetDir: string): void {
   execFileSync('npm', ['install'], {
     cwd: targetDir,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, npm_config_audit: 'false', npm_config_fund: 'false' },
+    env: { ...redactChildEnv(process.env), npm_config_audit: 'false', npm_config_fund: 'false' },
     timeout: 180_000,
   });
   execFileSync('npm', ['test'], {
     cwd: targetDir,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, npm_config_audit: 'false', npm_config_fund: 'false' },
+    env: { ...redactChildEnv(process.env), npm_config_audit: 'false', npm_config_fund: 'false' },
     timeout: 180_000,
   });
 }

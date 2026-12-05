@@ -435,7 +435,7 @@ export function prepareRestartDriverContext(
 
 function setsidAvailable(): boolean {
   try {
-    execSync('command -v setsid', { stdio: 'ignore' });
+    execSync('command -v setsid', { stdio: 'ignore', env: redactChildEnv(process.env) });
     return true;
   } catch {
     return false;
