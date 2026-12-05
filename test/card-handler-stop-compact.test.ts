@@ -1560,7 +1560,7 @@ describe('live card rendering of command buttons and the apply-now effort note',
     const card = build({ folded: false, usage: usage(), hidden: HIDDEN });
     const row = card.elements.find((e: any) => e.tag === 'action' && e.actions?.some((a: any) => a.value?.action === 'close'));
     expect(row.actions.map((b: any) => b.value?.action ?? 'terminal'))
-      .toEqual(['terminal', 'get_write_link', 'run_card_command', 'close']);
+      .toEqual(['terminal', 'get_write_link', 'run_card_command', 'restart', 'close']);
     const button = row.actions[2];
     expect(button.text.content).toBe(ADVISOR.label);
     expect(button.value).toMatchObject({ action: 'run_card_command', command_index: '0',
@@ -1571,7 +1571,7 @@ describe('live card rendering of command buttons and the apply-now effort note',
   it('folded layout: the command button sits in the primary row before close', () => {
     const card = build({ folded: true, usage: usage(), hidden: HIDDEN });
     const primary = card.elements.find((e: any) => e.tag === 'action' && e.layout === 'flow');
-    expect(primary.actions.map((b: any) => b.value?.action ?? 'terminal')).toEqual(['terminal', 'run_card_command', 'close']);
+    expect(primary.actions.map((b: any) => b.value?.action ?? 'terminal')).toEqual(['terminal', 'run_card_command', 'restart', 'close']);
   });
 
   it('renders no command button without configured buttons or for an adopted pane', () => {
