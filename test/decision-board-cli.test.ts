@@ -128,6 +128,14 @@ describe('parseBoardArgs', () => {
     expect(parseBoardArgs(['show', '5', '--handled'])).toMatchObject({ ok: false });
   });
 
+  it('history 可显式记录上报回执，回执不能标决定已执行', () => {
+    expect(parsed(['history', '5', '已报 owner', '--receipt']).request)
+      .toEqual({ action: 'history-receipt', ref: '5', text: '已报 owner' });
+    expect(parseBoardArgs(['history', '5', '已报', '--receipt', '--handled'])).toMatchObject({ ok: false });
+    expect(parseBoardArgs(['show', '5', '--receipt'])).toMatchObject({ ok: false });
+    expect(parseBoardArgs(['history', '5', '已报', '--receipt=false'])).toMatchObject({ ok: false });
+  });
+
   it('attach：图片路径进 attachPaths，不进请求体', () => {
     const p = parsed(['attach', '5', 'a.png', 'b.jpg', '--note', '复现截图']);
     expect(p.attachPaths).toEqual(['a.png', 'b.jpg']);

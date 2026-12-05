@@ -19,6 +19,7 @@ import {
 } from '../src/utils/codex-app-control.js';
 import { tsRunnerPrefix } from './helpers/ts-runner.js';
 import { readPidFile } from './helpers/pid-file.js';
+import { seedFeishuEmphasisOverride } from './helpers/prompt-override-store.js';
 
 /**
  * The developer instructions the real codex-app runner sends on thread/start,
@@ -82,8 +83,9 @@ function adapterArgv(mode: 'native' | 'bare-core', locale: 'zh' | 'en', botName 
 }
 
 /** Run the runner with the adapter's flags until it sends thread/start; return its developerInstructions. */
-async function developerInstructions(argv: string[]): Promise<string> {
+async function developerInstructions(argv: string[], promptOverride?: string): Promise<string> {
   const dir = mkdtempSync(join(tmpdir(), 'botmux-runner-native-'));
+  if (promptOverride !== undefined) seedFeishuEmphasisOverride(dir, 'zh', promptOverride);
   const sockDir = mkdtempSync('/tmp/bca-sock-');
   cleanups.push(() => { rmSync(dir, { recursive: true, force: true }); rmSync(sockDir, { recursive: true, force: true }); });
   const fake = join(dir, 'fake-codex');
@@ -125,7 +127,8 @@ async function developerInstructions(argv: string[]): Promise<string> {
   }
   const { command, prefixArgs } = tsRunnerPrefix();
   const env: NodeJS.ProcessEnv = { ...process.env, FAKE_CODEX_LOG: log, FAKE_CODEX_PID_PATH: pidPath, FAKE_CODEX_VERSION: '0.146.1', FAKE_CODEX_BEHAVIOR: 'success',
-    NODE_ENV: 'test', BOTMUX_CODEX_APP_CONTROL_BOOTSTRAP: bootstrap.path };
+    NODE_ENV: 'test', BOTMUX_CODEX_APP_CONTROL_BOOTSTRAP: bootstrap.path,
+    ...(promptOverride !== undefined ? { SESSION_DATA_DIR: dir } : {}) };
   delete env.BOTMUX_CODEX_APP_CONTROL_NONCE;
   delete env.BOTMUX_NATIVE_GATEWAY_CORE;
   const child = spawn(command, [...prefixArgs, RUNNER, '--session-id', SESSION_ID, '--codex-bin', fake, '--cwd', cwd, ...flags],
@@ -177,10 +180,25 @@ describe('codex-app runner instructions in a native gateway core', () => {
     expect(native).toContain('request_user_input');
     expect(native).not.toContain('open_id');
     expect(native).not.toContain(APP);
-    // Same runner, same identity, without the flag: the existing instructions.
+    // Same runner, same identity, without the flag: the existing instructions
+    // plus the session-level Feishu formatting guidance (omitted on native).
     const bare = await developerInstructions(adapterArgv('bare-core', locale));
     expect(bare).not.toBe(native);
     expect(bare).toMatch(/Lark/);
+    if (locale === 'zh') {
+      expect(bare).toContain('短进度优先纯文本');
+      expect(native).not.toContain('短进度优先纯文本');
+    } else {
+      expect(bare).toContain('Prefer plain text for short progress updates');
+      expect(native).not.toContain('Prefer plain text for short progress updates');
+    }
+  });
+
+  it('honours a Feishu emphasis prompt override from the runner data dir', async () => {
+    const custom = 'CUSTOM_CODEX_APP_FEISHU_EMPHASIS';
+    const instructions = await developerInstructions(adapterArgv('bare-core', 'zh'), custom);
+    expect(instructions).toContain(custom);
+    expect(instructions).not.toContain('短进度优先纯文本');
   });
 
   it('a configured display name still reaches the identity', async () => {

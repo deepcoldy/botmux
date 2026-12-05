@@ -8,6 +8,8 @@ import {
   refreshCodexTerminalSession,
   codexTerminalSessionIsBound,
   bindCodexSessionFromCorrelatedInput,
+  codexEmptyComposerFooter,
+  codexNativeComposerState,
 } from '../src/services/codex-terminal-session.js';
 
 vi.mock('../src/services/codex-transcript.js', () => ({ findCodexRolloutSetByPid: vi.fn() }));
@@ -31,6 +33,61 @@ function terminal(id = sid) {
 }
 
 afterEach(() => { vi.useRealTimers(); vi.resetAllMocks(); });
+
+describe('Codex 0.174 bordered composer', () => {
+  const border = '─'.repeat(160);
+  const prompt = '› Ask Codex to do anything';
+  const status = '  GPT-6.2-Sol xhigh · ~/project';
+  const hints = '  ← for agents · ? for shortcuts             ⚠ 2 warnings · f2 to view';
+  const state = (rows: string[], y = 1, x = 2) => ({ viewport: rows.join('\n'), cursor: { x, y } });
+
+  it.each([
+    { name: 'status and hints', rows: [status, hints] },
+    { name: 'status and warning', rows: [status, '  ⚠ 2 warnings · f2 to view'] },
+    { name: 'single status line', rows: [status] },
+  ])('recognises the empty composer with paired rules and $name', ({ rows }) => {
+    const input = state([border, prompt, border, ...rows]);
+    expect(codexNativeComposerState(input)).toBe('empty');
+    expect(codexEmptyComposerFooter(input)).toBe(rows.map(row => row.trim()).join('\n'));
+  });
+
+  it('also recognises the older borderless composer', () => {
+    expect(codexNativeComposerState(state(['', prompt, '', status, hints]))).toBe('empty');
+  });
+
+  it.each([
+    ['draft with cursor at Home', [border, '› human draft', border, status, hints], 1, 2],
+    ['draft with cursor after text', [border, '› human draft', border, status, hints], 1, 13],
+    ['multiline draft', [border, prompt, '  continuation of draft', border, status, hints], 2, 8],
+    ['additional non-footer content', [border, prompt, border, status, hints, '  extra row'], 1, 2],
+    ['unpaired lower rule', ['', prompt, border, status, hints], 1, 2],
+    ['mismatched rule widths', [border, prompt, border.slice(1), status, hints], 1, 2],
+    ['non-adjacent lower rule', [border, prompt, '', border, status, hints], 1, 2],
+    ['model picker', [border, '› 1. Select model', border, status, hints], 1, 2],
+  ] as const)('does not admit %s', (_name, rows, y, x) => {
+    expect(codexNativeComposerState(state([...rows], y, x))).not.toBe('empty');
+  });
+
+  it.each([false, true])('keeps a centered selection dialog authoritative over a bordered backdrop (blank line: %s)', (blankLine) => {
+    const gap = blankLine ? [''] : [];
+    const input = state([
+      'A command needs permission to run',
+      '› 1. Yes, proceed (y)',
+      '  2. No, tell Codex what to do differently',
+      '  Press enter to confirm or esc to cancel',
+      ...gap, border, prompt, border, status, hints,
+    ], 5 + gap.length);
+    expect(codexNativeComposerState(input)).not.toBe('empty');
+  });
+
+  it('reads the thread ID from the bordered footer without writing to the terminal', async () => {
+    vi.mocked(findCodexRolloutSetByPid).mockReturnValue(new Set());
+    const t = terminal();
+    t.pty.captureInputState = () => state([border, prompt, border, `  GPT-6 · ${sid}`, hints]);
+    expect(await refreshCodexTerminalSession(t.pty)).toEqual({ kind: 'terminal', sessionId: sid });
+    expect(t.pty.write).not.toHaveBeenCalled();
+  });
+});
 
 describe('Codex terminal session identity', () => {
   it('uses the submitted ZMX handle when the worker checks correlated ownership without readable fds', () => {

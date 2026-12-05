@@ -3,16 +3,16 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const supervisor = vi.hoisted(() => ({
+const supervisor = {
   capture: vi.fn<(...args: any[]) => any[]>(),
   run: vi.fn(),
   shutdown: vi.fn(),
-}));
+};
 
 vi.mock('../src/core/plugins/supervisor-client.js', () => ({
-  readPluginProcesses: supervisor.capture,
-  changePluginService: supervisor.run,
-  shutdownPluginSupervisor: supervisor.shutdown,
+  readPluginProcesses: (...a: any[]) => supervisor.capture(...a),
+  changePluginService: (...a: any[]) => supervisor.run(...a),
+  shutdownPluginSupervisor: (...a: any[]) => supervisor.shutdown(...a),
 }));
 
 import {

@@ -211,6 +211,9 @@ export interface PromptCacheKeepaliveState {
   lastPingAt?: number;
   /** Set while a keep-alive is on its way / running; cleared on its idle edge. */
   inFlightSince?: number;
+  /** Worker generation that received the in-flight prompt. A replacement may
+   *  rebind this only after proving it reattached the same persistent CLI. */
+  inFlightWorkerGeneration?: number;
   /** The `idleSinceAt` of the real idle stretch. A keep-alive's own
    *  working→idle edge would otherwise restart the idle-suspend clock. */
   idleSinceAt: number;

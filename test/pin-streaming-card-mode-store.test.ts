@@ -1,27 +1,26 @@
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
-async function freshModules() {
-  vi.resetModules();
-  const registry = await import('../src/bot-registry.js');
-  const store = await import('../src/services/pin-streaming-card-mode-store.js');
-  const change = await import('../src/services/pin-streaming-card-change.js');
-  return { registry, store, change };
-}
+import * as registry from '../src/bot-registry.js';
+import * as store from '../src/services/pin-streaming-card-mode-store.js';
+import * as change from '../src/services/pin-streaming-card-change.js';
 
 describe('pin-streaming-card mode store', () => {
+  let dir: string;
   let configPath: string;
 
   beforeEach(() => {
-    const dir = mkdtempSync(join(tmpdir(), 'botmux-pin-chat-'));
+    registry.__testOnly_resetBotRegistry();
+    dir = mkdtempSync(join(tmpdir(), 'botmux-pin-chat-'));
     configPath = join(dir, 'bots.json');
-    process.env.BOTS_CONFIG = configPath;
+    vi.stubEnv('BOTS_CONFIG', configPath);
   });
 
   afterEach(() => {
-    delete process.env.BOTS_CONFIG;
+    registry.__testOnly_resetBotRegistry();
+    vi.unstubAllEnvs();
+    rmSync(dir, { recursive: true, force: true });
   });
 
   function writeConfig(entries: Array<Record<string, unknown>>) {
@@ -33,8 +32,8 @@ describe('pin-streaming-card mode store', () => {
   }
 
   async function loaded(entries: Array<Record<string, unknown>>) {
+    registry.__testOnly_resetBotRegistry();
     writeConfig(entries);
-    const { registry, store, change } = await freshModules();
     registry.loadBotConfigs().forEach((cfg: any) => registry.registerBot(cfg));
     return { registry, store, change };
   }

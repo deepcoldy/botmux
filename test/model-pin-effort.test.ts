@@ -94,6 +94,17 @@ it('Claude card saves while suspended and refuses busy or environment-shadowed s
   expect(__testOnly_sessionAgentConfig({ ...ds, session: row }, bot).reasoningEffort).toBe('xhigh');
 });
 
+it('Claude card offers the in-place apply only when the bot turned it on', () => {
+  const { ds } = fixture('claude-code');
+  expect(sessionReasoningControl(ds)?.claude?.applyNow).toBeUndefined();
+  bot.claudeEffortApplyNow = false;
+  expect(sessionReasoningControl(ds)?.claude?.applyNow).toBeUndefined();
+  bot.claudeEffortApplyNow = true;
+  expect(sessionReasoningControl(ds)?.claude?.applyNow).toBe(true);
+  const codex = fixture('codex');
+  expect(sessionReasoningControl(codex.ds)?.claude).toBeUndefined();
+});
+
 it('Claude effort preserves concurrent metadata and refuses to overwrite a newer preference', () => {
   const { ds } = fixture('claude-code');
   delete ds.session.modelPin;
@@ -311,6 +322,23 @@ it('the actual /effort command rechecks operator permission before committing it
   expect(ds.session.modelPin.effort).toBe('high'); expect(store.getOwnedSession(ds.session.sessionId)?.modelPin?.effort).toBe('high');
 });
 
+it.each([false, true])('the /effort reply distinguishes shared ownership from a temporarily unavailable menu (shared=%s)', async shared => {
+  const { handleCommand } = await import('../src/core/command-handler.js');
+  const { sessionKey } = await import('../src/core/types.js');
+  const { t } = await import('../src/i18n/index.js');
+  const dispatcher = await import('../src/im/lark/event-dispatcher.js');
+  vi.spyOn(dispatcher, 'canOperate').mockReturnValue(true);
+  const { ds, worker } = fixture();
+  if (shared) ds.session.existingAppServerEndpoint = 'ws://localhost:9912';
+  else ds.workerReady = false;
+  const root = ds.session.rootMessageId;
+  const reply = vi.fn(async () => 'reply');
+  const deps: any = { activeSessions: new Map([[sessionKey(root, app), ds]]), sessionReply: reply };
+  await handleCommand('/effort', root, { messageId: 'demo-command', senderId: 'owner', content: '/effort low', msgType: 'text' } as any, deps, app);
+  expect(reply.mock.calls[0]).toContain(t(shared ? 'cmd.effort.shared_adopt' : 'cmd.effort.cli_menu_unavailable', undefined, 'zh'));
+  expect(worker.send).not.toHaveBeenCalled();
+});
+
 it('a restart begun while the native setting is pending invalidates its late receipt', async () => {
   const { ds, worker } = fixture(); const pending = updateCodexCliEffort(ds, 'low');
   const requestId = worker.send.mock.calls[0][0].requestId;
@@ -455,6 +483,44 @@ it.each([
   expect(store.getOwnedSession(ds.session.sessionId)?.modelPin?.model).toBe(model);
   expect(writeSessionModelPin(ds, undefined)).toBe(true);
   expect(ds.session.modelPin).toBeUndefined();
+});
+
+it('keeps a remote Codex viewer from offering or changing the parked topic effort', async () => {
+  const { ds, worker } = fixture('codex');
+  ds.session.existingAppServerEndpoint = 'ws://localhost:9912';
+  store.updateSession(ds.session);
+  const before = store.getSessionFresh(ds.session.sessionId);
+  expect(sessionReasoningControl(ds)).toBeUndefined();
+  expect(setSessionReasoningEffort(ds, 'medium')).toBe('unsupported');
+  expect(await updateCodexCliEffort(ds, 'medium', 10)).toMatchObject({ status: 'unavailable' });
+  expect(worker.send).not.toHaveBeenCalled();
+  expect(store.getSessionFresh(ds.session.sessionId)).toEqual(before);
+});
+
+it.each(['codex-app', 'traex'])('%s keeps controls unavailable on a traditionally adopted pane', async cliId => {
+  const { ds, worker } = fixture(cliId);
+  ds.initConfig.adoptMode = true;
+  if (cliId === 'traex') {
+    ds.activeModel = 'gpt-5.4';
+    expect(setTopicReasoningEffort(ds, 'low')).toBe('unsupported');
+  } else {
+    expect(await updateCodexAppEffort(ds, 'low')).toMatchObject({ status: 'unavailable' });
+  }
+  expect(worker.send).not.toHaveBeenCalled();
+  expect(store.getSessionFresh(ds.session.sessionId)?.modelPin?.effort).toBe('high');
+});
+
+it.each(['codex', 'codex-app'])('%s discards a native receipt after the session is shared', async cliId => {
+  const { ds, worker } = fixture(cliId);
+  const update = cliId === 'codex' ? updateCodexCliEffort : updateCodexAppEffort;
+  const pending = update(ds, 'low', 1000);
+  ds.session.existingAppServerEndpoint = 'ws://localhost:9912';
+  store.updateSession(ds.session);
+  const before = store.getSessionFresh(ds.session.sessionId);
+  receipt(worker, cliId === 'codex' ? 'codex_cli_effort_result' : 'codex_app_effort_result');
+  expect(await pending).toEqual({ status: 'error' });
+  expect(ds.initConfig.reasoningEffort).toBe('high');
+  expect(store.getSessionFresh(ds.session.sessionId)).toEqual(before);
 });
 
 it('a pin already stored when a shared adopt begins stays on the row but is suspended from launch, view and respawn', () => {

@@ -34,6 +34,9 @@ export const CLAUDE_REASONING_EFFORTS = CLAUDE_ALL_REASONING_EFFORTS;
 const MINIMAX_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 /** AtomCode's ACP reasoning_effort select accepts off (unset), high, and max. */
 export const ATOMCODE_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['high', 'max'];
+/** CodeBuddy Code `--effort` levels shared with botmux's vocabulary (its own
+ *  `minimal` has no botmux name; botmux's `ultra` has no CodeBuddy level). */
+export const CODEBUDDY_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 /** Only Haiku is withheld: it takes no effort parameter at all, yet the adapter
  *  lists it in `modelChoices` (both `haiku` and the pinned `claude-haiku-4-5-…`),
@@ -124,7 +127,7 @@ export function isBackendVariantCliId(cliId: string | undefined): boolean {
 
 export function isConfigurableReasoningCliId(cliId: string | undefined): boolean {
   return isCodexReasoningCliId(cliId) || cliId === 'grok' || isBackendVariantCliId(cliId)
-    || cliId === 'claude-code' || cliId === 'kimi' || cliId === 'minimax' || cliId === 'atomcode' || cliId === 'doubao'
+    || cliId === 'claude-code' || cliId === 'kimi' || cliId === 'minimax' || cliId === 'atomcode' || cliId === 'doubao' || cliId === 'codebuddy'
     // ZCode's per-model levels are declared in its own provider catalog and can
     // differ per model (grok-4.6 tops out at xhigh, GLM/Opus go to max, MiMo is
     // a switch). The launch path resolves the closest supported level, so the
@@ -245,6 +248,7 @@ export interface CodexReasoningEffortDrop {
   effort: CodexReasoningEffort;
   supported: readonly CodexReasoningEffort[];
   catalog: boolean;
+  unconfirmed?: true;
 }
 
 export type CodexLaunchReasoningEffort =
@@ -259,6 +263,7 @@ export function codexReasoningEffortDroppedNotice(
   dropped: CodexReasoningEffortDrop,
 ): string {
   const name = model?.trim() || '(CLI default)';
+  if (dropped.unconfirmed) return `本次启动暂未使用思考强度 ${dropped.effort}：启动器尚未确认 ${name} 支持该档位，已按 CLI 默认强度启动；设置未改动。`;
   return `本次启动未使用思考强度 ${dropped.effort}：${dropped.catalog
     ? `codex 模型目录显示 ${name} 不支持该档位`
     : `拿不到可用于 ${name} 的 codex 模型目录，按内置档位表该档位不受支持`}，已按 CLI 默认强度启动；设置未改动。`;
@@ -281,22 +286,25 @@ export async function resolveCodexLaunchReasoningEffort(input: {
   model: string | undefined;
   effort: CodexReasoningEffort | undefined;
   loadCatalog: (() => Promise<ReasoningCatalog | null>) | null;
+  requireCatalog?: boolean;
 }): Promise<CodexLaunchReasoningEffort> {
   const { effort } = input;
-  if (!effort || !isCodexReasoningCliId(input.cliId) || CODEX_COMMON_REASONING_EFFORTS.includes(effort)) {
+  if (!effort || !isCodexReasoningCliId(input.cliId) || (!input.requireCatalog && CODEX_COMMON_REASONING_EFFORTS.includes(effort))) {
     return { effort };
   }
   let catalog: ReasoningCatalog | null = null;
   if (input.loadCatalog) {
     try { catalog = await input.loadCatalog(); } catch { catalog = null; }
   }
-  const supported = codexReasoningEffortsForModel(input.model, catalog);
+  const supported = input.requireCatalog && !catalogReasoningEffortsForModel(input.model, catalog)
+    ? [] : codexReasoningEffortsForModel(input.model, catalog);
   if (supported.includes(effort)) return { effort };
   return {
     dropped: {
       effort,
       supported,
       catalog: catalogReasoningEffortsForModel(input.model, catalog) !== undefined,
+      ...(input.requireCatalog && !catalogReasoningEffortsForModel(input.model, catalog) ? { unconfirmed: true as const } : {}),
     },
   };
 }
@@ -328,6 +336,7 @@ export function reasoningEffortsForCliModel(
 ): readonly CodexReasoningEffort[] {
   if (cliId === 'antigravity') return ANTIGRAVITY_REASONING_EFFORTS;
   if (cliId === 'atomcode') return ATOMCODE_REASONING_EFFORTS;
+  if (cliId === 'codebuddy') return CODEBUDDY_REASONING_EFFORTS;
   if (cliId === 'doubao') return DOUBAO_REASONING_EFFORTS;
   if (cliId === 'pi') return PI_REASONING_EFFORTS;
   if (cliId === 'grok') return grokReasoningEffortsForModel(model);

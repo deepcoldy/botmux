@@ -22,8 +22,13 @@ import {
   backgroundTaskSettledIds,
   hasTranscriptRole,
   isClaudeApiRequestBlob,
+  isClaudeEmptyOutputContinuationEvent,
+  isClaudeStopHookContinuationEvent,
+  isClaudeStopHookStoppedContinuationEvent,
+  isClaudeTurnDurationEvent,
   isClaudeTurnTerminalEvent,
   isClaudeUserInterruptEvent,
+  isMainThreadApiRequestEvent,
   isMeaningfulQueuedCommand,
   isMeaningfulUserEvent,
   isScheduledTurnStartEvent,
@@ -195,6 +200,12 @@ export function claudeInterruptedWork(
   opts: { processEndedAtMs?: number } = {},
 ): InterruptedWork {
   let turnOpen = false;
+  // True once an authoritative turn boundary (turn_duration / interrupt /
+  // halted Stop continuation) has been read for the current segment. The
+  // empty assistant `end_turn` is only provisional and does NOT set this, so
+  // the empty-output nudge can still reopen the turn in the nudge-only
+  // window; a late nudge after a duration must not.
+  let authoritativeTurnClosed = false;
   const toolUses = new Map<string, string | undefined>();
   const legacyAwaitingAck = new Map<string, string | undefined>();
   const live = new Map<string, TrackedTask>();
@@ -249,12 +260,34 @@ export function claudeInterruptedWork(
 
     const isUser = hasTranscriptRole(ev, 'user');
     const isAssistant = hasTranscriptRole(ev, 'assistant');
-    if (isClaudeUserInterruptEvent(ev)) {
+    if (isClaudeUserInterruptEvent(ev) || isClaudeStopHookStoppedContinuationEvent(ev)) {
       turnOpen = false;
+      authoritativeTurnClosed = true;
     } else if (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev) || isScheduledTurnStartEvent(ev)) {
+      // A genuine new turn starts: clear the previous segment's authoritative
+      // boundary so continuation signals apply to the new turn.
       turnOpen = true;
+      authoritativeTurnClosed = false;
+    } else if (isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)) {
+      turnOpen = true;
+    } else if (isClaudeEmptyOutputContinuationEvent(ev)) {
+      // The built-in empty-output nudge continues the same turn only from a
+      // provisional end_turn (no authoritative duration yet). After a
+      // duration/interrupt with no intervening provisional end the record
+      // is late/replayed and must not fabricate interrupted work; a tail
+      // orphan with no boundary in window leaves the flag false and stays open.
+      if (!authoritativeTurnClosed) turnOpen = true;
     } else if (isClaudeTurnTerminalEvent(ev)) {
       turnOpen = false;
+      if (isClaudeTurnDurationEvent(ev)) {
+        authoritativeTurnClosed = true;
+      } else {
+        // A provisional assistant end_turn is the anchor the nudge reopens
+        // from. After an older turn_duration in a multi-turn / tail-truncated
+        // scan it also marks the start of a fresh segment, so it clears the
+        // stale authoritative flag (the following nudge then reopens).
+        authoritativeTurnClosed = false;
+      }
     } else if (isAssistant) {
       turnOpen = true;
     }
@@ -353,6 +386,20 @@ export function structuredTurnOpen(
     }
   }
   return open;
+}
+
+/** Whether an Antigravity restart-scan result leaves an open turn before
+ *  `beforeMs`. Composes `structuredTurnOpen` over the flushed pre-restart
+ *  events with `hasUnclosedTailActivity` when `transcriptTailOffset` cut off
+ *  the opening `USER_INPUT`. */
+export function antigravityRestartTurnOpen(
+  scan: {
+    events: ReadonlyArray<Pick<CodexBridgeEvent, 'kind' | 'timestampMs'>>;
+    hasUnclosedTailActivity: boolean;
+  },
+  beforeMs: number,
+): boolean {
+  return structuredTurnOpen(scan.events, beforeMs) || scan.hasUnclosedTailActivity;
 }
 
 /** First line boundary of the last `maxBytes` of `path` (0 for a smaller

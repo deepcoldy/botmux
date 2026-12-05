@@ -68,6 +68,7 @@ export const CAPABILITY_CATALOG: readonly CapabilityDescriptor[] = [
   capability('collaboration', 'decision-board', ['管家', '拍板', '待决策', 'steward', 'approvals', 'decisions']),
   capability('collaboration', 'task-routing', ['派活', '分配任务', '派单', 'assign', 'delegate', 'routing'], '#/settings?section=settings-task-routing'),
   capability('collaboration', 'agents', ['智能体', '团队', 'bot roster', 'team']),
+  capability('collaboration', 'federation', ['跨机', '多机', '联邦', 'federation', 'cross-machine', 'hub']),
   capability('collaboration', 'whiteboards', ['画布', '流程图', 'diagram', 'canvas']),
   capability('extensions', 'skills', ['技能', '指令', '安装', 'skill', 'install']),
   capability('extensions', 'customization', ['提示词', '命令', 'prompt', 'slash command']),

@@ -20,6 +20,7 @@ import {
 } from '../src/core/fleet-process-identity.js';
 import { readFleetDurableProcessIdentity } from '../src/utils/process-identity.js';
 import { pidAlive } from '../src/core/fleet-supervisor.js';
+import { sessionTempDir } from '../src/core/session-temp.js';
 import { userSystemdBusEnv } from '../src/core/session-scope.js';
 
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -34,7 +35,15 @@ async function until(check: () => boolean, label: string, timeout = 12_000): Pro
 describe('plugin services on the built-in supervisor', () => {
   let home: string;
   beforeEach(() => {
-    home = mkdtempSync(join(tmpdir(), 'plugin-supervisor-'));
+    // Build the fake HOME under a neutral parent, not os.tmpdir(): when this
+    // suite is launched from inside a botmux review session the ambient TMPDIR is
+    // the session's own /tmp/bm<uid>/<alias>/<profile>/<key> scratch, so a fake
+    // HOME nested under it would itself match the session-tmp layout that
+    // scrubSessionTempEnv recognises and the operator-TMPDIR positive control
+    // would be stripped. /tmp is the shared temp root on the Linux/macOS hosts
+    // this integration suite targets; Windows keeps os.tmpdir().
+    const tempParent = process.platform === 'win32' ? tmpdir() : '/tmp';
+    home = mkdtempSync(join(tempParent, 'plugin-supervisor-'));
     vi.stubEnv('HOME', home);
     // The supervisor launched below is the real entry. Started from inside a
     // bot session it moves itself into a new scope over the host's user bus
@@ -493,6 +502,96 @@ describe('plugin services on the built-in supervisor', () => {
         unrelated.kill('SIGKILL');
         await exited;
       }
+    }
+  }, 30_000);
+
+  it('scrubs session-scoped TMPDIR/TMP/TEMP when launched from an agent session but keeps operator TMPDIR', async () => {
+    const sessionScratch = sessionTempDir(join(home, '.botmux', 'data'), 'sess-origin');
+    vi.stubEnv('TMPDIR', sessionScratch);
+    vi.stubEnv('TMP', sessionScratch);
+    vi.stubEnv('TEMP', sessionScratch);
+    fixture('from-session');
+    expect((await startPluginServices(['from-session']))[0].action).toBe('started');
+    await ready('from-session');
+    const seenSession = JSON.parse(readFileSync(join(home, 'from-session.ready'), 'utf8'));
+    expect(seenSession.env.TMPDIR).toBeUndefined();
+    expect(seenSession.env.TMP).toBeUndefined();
+    expect(seenSession.env.TEMP).toBeUndefined();
+
+    // Tear down the supervisor so the next launch starts fresh with an operator TMPDIR.
+    const state = readFleetState(pluginSupervisorStatePath());
+    if (state && state.supervisorPid > 1 && pidAlive(state.supervisorPid)) {
+      process.kill(state.supervisorPid, 'SIGTERM');
+      await until(() => !pidAlive(state.supervisorPid), 'supervisor shutdown for operator tmpdir check');
+    }
+
+    const operatorTmp = join(home, 'operator-tmp');
+    mkdirSync(operatorTmp, { recursive: true });
+    vi.stubEnv('TMPDIR', operatorTmp);
+    vi.stubEnv('TMP', operatorTmp);
+    vi.stubEnv('TEMP', operatorTmp);
+    fixture('from-operator');
+    expect((await startPluginServices(['from-operator']))[0].action).toBe('started');
+    await ready('from-operator');
+    const seenOperator = JSON.parse(readFileSync(join(home, 'from-operator.ready'), 'utf8'));
+    expect(seenOperator.env.TMPDIR).toBe(operatorTmp);
+    expect(seenOperator.env.TMP).toBe(operatorTmp);
+    expect(seenOperator.env.TEMP).toBe(operatorTmp);
+  }, 30_000);
+
+  it('scrubs a session TMPDIR minted under the worker HOME when the CLI HOME is overridden per-bot', async () => {
+    // Regression: a supported per-bot `env.HOME` override means the nested
+    // `botmux plugin` process has a HOME different from the worker HOME that
+    // minted the session scratch. The path must be recognised by its layout, not
+    // by recomputing roots from the scrubber's HOME. The fixture HOME stays
+    // `home` so plugin install, supervisor state and marker paths keep working;
+    // only the TMPDIR value's origin HOME differs (the harness-safe shape of the
+    // production mismatch).
+    const workerHome = mkdtempSync(join(tmpdir(), 'plugin-worker-home-'));
+    try {
+      vi.stubEnv('HOME', workerHome);
+      const foreignScratch = sessionTempDir(join(workerHome, '.botmux', 'data'), 'sess-home-override');
+      vi.stubEnv('HOME', home);
+      vi.stubEnv('TMPDIR', foreignScratch);
+      vi.stubEnv('TMP', foreignScratch);
+      vi.stubEnv('TEMP', foreignScratch);
+
+      fixture('home-override');
+      expect((await startPluginServices(['home-override']))[0].action).toBe('started');
+      await ready('home-override');
+      const seen = JSON.parse(readFileSync(join(home, 'home-override.ready'), 'utf8'));
+      expect(seen.env.TMPDIR, 'cross-HOME session TMPDIR must be scrubbed').toBeUndefined();
+      expect(seen.env.TMP).toBeUndefined();
+      expect(seen.env.TEMP).toBeUndefined();
+    } finally {
+      rmSync(workerHome, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('scrubs a nested session-tmp cache descendant through the real plugin chain', async () => {
+    // R4 review 6141033366: a cache spelling whose scratch descendant itself
+    // contains a segment named `session-tmp` must still be recognised via the
+    // outer `.cache/botmux/session-tmp` root (the predicate must scan every
+    // three-component sequence, not only the last `session-tmp` segment).
+    const nestedWorkerParent = process.platform === 'win32' ? tmpdir() : '/tmp';
+    const workerHome = mkdtempSync(join(nestedWorkerParent, 'plugin-nested-worker-'));
+    try {
+      const cacheRoot = join(workerHome, '.cache', 'botmux', 'session-tmp');
+      const scratchLeaf = sessionTempDir(join(workerHome, '.botmux', 'data'), 'sess-nested', cacheRoot);
+      const nestedScratch = join(scratchLeaf, 'session-tmp', 'nested');
+      vi.stubEnv('TMPDIR', nestedScratch);
+      vi.stubEnv('TMP', nestedScratch);
+      vi.stubEnv('TEMP', nestedScratch);
+
+      fixture('nested-cache');
+      expect((await startPluginServices(['nested-cache']))[0].action).toBe('started');
+      await ready('nested-cache');
+      const seen = JSON.parse(readFileSync(join(home, 'nested-cache.ready'), 'utf8'));
+      expect(seen.env.TMPDIR, 'nested session-tmp cache descendant must be scrubbed').toBeUndefined();
+      expect(seen.env.TMP).toBeUndefined();
+      expect(seen.env.TEMP).toBeUndefined();
+    } finally {
+      rmSync(workerHome, { recursive: true, force: true });
     }
   }, 30_000);
 });

@@ -146,7 +146,8 @@ describe('Oncall configuration and platform adapters', () => {
   it('retains legacy defaults and validates both display choices without duplicating form fields', () => {
     expect(normalizeOncallGroupPolicy({})).toEqual({ enabled: false, chatIds: [] });
     for (const forwardMode of ['none', 'individual', 'merge']) expect(normalizeOncallGroupPolicy({ forwardMode })).toMatchObject({ forwardMode });
-    for (const formDisplay of ['native', 'private_card', 'thread_card']) expect(normalizeOncallGroupPolicy({ flowMode: 'classify', formDisplay, button: { timing: 'first', minTurns: 3 } })).toMatchObject({ flowMode: 'classify', formDisplay });
+    for (const formDisplay of ['native', 'thread_card']) expect(normalizeOncallGroupPolicy({ flowMode: 'classify', formDisplay, button: { timing: 'first', minTurns: 3 } })).toMatchObject({ flowMode: 'classify', formDisplay });
+    expect(normalizeOncallGroupPolicy({ flowMode: 'classify', formDisplay: 'private_card', button: { timing: 'first', minTurns: 3 } })).toMatchObject({ flowMode: 'classify', formDisplay: 'thread_card' });
     for (const customFormMode of ['native', 'botmux']) expect(normalizeOncallGroupPolicy({ customFormMode })).toMatchObject({ customFormMode });
     for (const bad of [{ forwardMode: 'invalid' }, { formDisplay: 'public' }, { customFormMode: 'invalid' }, { button: { minTurns: 0 } }, { button: { minTurns: 1.5 } }, { button: { minTurns: 101 } }, { button: { text: 'other' } }, { defaultCategory: 5 }]) expect(() => normalizeOncallGroupPolicy(bad)).toThrow();
   });

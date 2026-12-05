@@ -35,7 +35,7 @@ export const EXPECTED_CORE_BOOT_HEADER = 'x-botmux-expected-core-boot';
  * (core/core-only-bot-profile.ts), so nothing of the gateway's own namespace
  * reaches the core's sessions through configuration.
  */
-export const NATIVE_GATEWAY_RESERVED_ENV_PREFIXES = ['WECOM_'] as const;
+export const NATIVE_GATEWAY_RESERVED_ENV_PREFIXES = ['WECOM_', 'DINGTALK_'] as const;
 
 /** Whether `key` belongs to a native gateway's own environment namespace. */
 export function isNativeGatewayReservedEnvKey(key: string): boolean {

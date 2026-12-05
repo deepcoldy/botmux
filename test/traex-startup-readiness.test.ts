@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
 import { IdleDetector } from '../src/utils/idle-detector.js';
+import { TerminalRenderer } from '../src/utils/terminal-renderer.js';
 import { traexRestoredComposerReady } from '../src/adapters/cli/traex-footer.js';
 
 // Real PTY frames sampled from traex 0.205.1-alpha.3 with node-pty +
@@ -405,6 +406,13 @@ const INITIALIZED_COMPOSER = [
   '  GPT-6-Astra xhigh · /tmp/project · Context —',
   '  ☢ Full Access · ? for shortcuts',
 ];
+const NARROW_INITIALIZED_COMPOSER = [
+  '────────',
+  '❯ Ask TRAE CLI to do anything',
+  '────────',
+  '  m · Context 99% left',
+  '  ? for shortcuts',
+];
 
 describe('TraeX initialized composer', () => {
   it.each([
@@ -425,6 +433,70 @@ describe('TraeX initialized composer', () => {
   ].map(login => [login]))('holds an initialized composer while a login surface above it still owns input: %j', login => {
     expect(traexRestoredComposerReady([...login, ...INITIALIZED_COMPOSER].join('\n'))).toBe(false);
   });
+
+  it.each([
+    ['429 error reply', '◆ Error 429: Too many requests', true],
+    ['bare rate-limit text', '◆ Too many requests', true],
+    ['bare 0.218 rate-limit prefix', '◆ Too many current requests', true],
+    ['old complete queue notice', "  └ Too many requests right now. You're in the queue at position 12.", false],
+    ['new complete queue notice', '  └ Too many current requests. Your queue position is 321.', false],
+  ])('distinguishes queue notices from terminal rate-limit text: %s', (_name, row, expected) => {
+    expect(traexRestoredComposerReady([row, ...INITIALIZED_COMPOSER].join('\n'))).toBe(expected);
+  });
+
+  it.each([
+    [
+      'branch-prefixed 0.218 notice',
+      '  └ Too many current requests. Your queue posi',
+      '  └ Too many current requests. Your queue position is 321.',
+    ],
+    [
+      'standalone 0.218 notice',
+      'Too many current requests. Your queue posi',
+      'Too many current requests. Your queue position is 321.',
+    ],
+    [
+      'standalone legacy notice',
+      "Too many requests right now. You're in t",
+      "Too many requests right now. You're in the queue.",
+    ],
+  ])('does not complete startup on a partially redrawn %s', (_name, partialRow, completeRow) => {
+    detector.feed(LOADING);
+    const partial = [partialRow, ...INITIALIZED_COMPOSER].join('\n');
+    const complete = [completeRow, ...INITIALIZED_COMPOSER].join('\n');
+    expect(detector.observeStartupHistory(partial)).toBe(false);
+    expect(detector.isStartupComplete()).toBe(false);
+    expect(detector.isStartupPending()).toBe(true);
+    expect(detector.observeStartupHistory(complete)).toBe(false);
+    expect(detector.isStartupComplete()).toBe(false);
+  });
+
+  // xterm-headless writes use async tasks; use real timers for this renderer
+  // probe and keep the Bun leg out of its known fake-timer interleaving.
+  it.skipIf(!!process.versions.bun).each([40, 48])(
+    'keeps soft-wrapped native queue notices busy at %s columns', async cols => {
+      vi.useRealTimers();
+      const render = async (rows: string[]): Promise<string> => {
+        const renderer = new TerminalRenderer(cols, 12);
+        try {
+          await renderer.writeAndFlush(rows.join('\n').replace(/\n/g, '\r\n'));
+          return renderer.rawSnapshot({ preserveFormatting: true });
+        } finally {
+          renderer.dispose();
+        }
+      };
+      expect(traexRestoredComposerReady(await render(NARROW_INITIALIZED_COMPOSER))).toBe(true);
+      for (const notice of [
+        "  └ Too many requests right now. You're in the queue at position 12.",
+        '  └ Too many current requests. Your queue position is 321.',
+        "Too many requests right now. You're in the queue.",
+        '  Too many current requests. Your queue position is 321.',
+      ]) {
+        const screen = await render([notice, ...NARROW_INITIALIZED_COMPOSER]);
+        expect(traexRestoredComposerReady(screen)).toBe(false);
+      }
+    },
+  );
 
   it('does not treat a completed reply mentioning login as an active login surface', () => {
     expect(traexRestoredComposerReady([
@@ -527,6 +599,8 @@ describe('TraeX 0.214.1 managed-config footer variants', () => {
 
   it.each([
     ['ascii dots are not native truncation', LONG_CWD_TRUNCATED.replace('…', '...')],
+    ['text after the ellipsis', LONG_CWD_TRUNCATED.replace('…', '… unexpected text')],
+    ['loading model before truncated cwd', LONG_CWD_TRUNCATED.replace(/^[ \t]*[^·]+ · /, '  loading · ')],
     ['truncated row without cell separators', '  some truncated row without separators…'],
     ['bordered banner row is not a footer cell', '  │ GPT-6.1-Sol · /tmp/repo/compo…'],
     ['unknown label on the second row', '  qdh-topic something unknown'],

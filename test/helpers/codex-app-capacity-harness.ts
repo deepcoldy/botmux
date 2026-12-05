@@ -1,5 +1,6 @@
 import { vi } from 'vitest';
-import { codexAppRecoveryCaller, codexCapacityRecoveryCli } from '../../src/services/codex-app-failure.js';
+import * as codexAppFailure from '../../src/services/codex-app-failure.js';
+const { codexAppRecoveryCaller, codexCapacityRecoveryCli } = codexAppFailure;
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
 import * as recovery from '../../src/services/ordinary-turn-recovery.js';
 import { CODEX_CAPACITY_ERROR_CODE } from '../../src/services/codex-transcript.js';
@@ -15,13 +16,14 @@ export function appRecoveryHarness(config: Record<string, any> = {}, sessionOver
   } };
   const send = vi.fn(() => true), prepare = vi.fn(async () => {}), persist = vi.fn(), warn = vi.fn();
   const scope: Record<string, any> = {
-    ...recovery, CODEX_CAPACITY_ERROR_CODE, codexAppRecoveryCaller, codexCapacityRecoveryCli, isCodexAppCliId,
+    ...recovery, ...codexAppFailure, CODEX_CAPACITY_ERROR_CODE, codexAppRecoveryCaller, codexCapacityRecoveryCli, isCodexAppCliId,
     getBot: () => ({ config: botCfg }), sessionCliId: () => botCfg.cliId,
     isSharedAdoptSession: () => false, larkTransportEnabled: () => true,
     ordinaryTurnRecoveryStillOwnsSession: () => true,
     parseScheduledTurnId: () => null, mintScheduledContinuationTurnId: () => undefined,
     isSilentScheduledTurn: () => false, armSilentScheduledTurn: vi.fn(), disarmSilentScheduledTurn: vi.fn(),
     sessionStore: { updateSession: persist, updateDeploymentContinuation: vi.fn() }, sendWorkerInput: send, forkWorker: send,
+    linkRecoveryOutcomeContinuation: () => undefined,
     // sendWorkerSessionInput also cancels any deployment continuation on stop /
     // new input (#2442); these recovery tests have no continuation, so stub the
     // authority as absent and the cancel as a no-op.
@@ -37,6 +39,7 @@ export function appRecoveryHarness(config: Record<string, any> = {}, sessionOver
     refreshOrdinaryRecoveryWaitCard: vi.fn(),
   };
   scope.ordinaryTurnRecoveryEligible = loadWorkerPoolFunction('ordinaryTurnRecoveryEligible', scope);
+  scope.codexSessionOwnedErrorCodes = loadWorkerPoolFunction('codexSessionOwnedErrorCodes', scope);
   const attach = loadWorkerPoolFunction('ensureOrdinaryTurnRecoveryAttached', scope);
   const attached = attach(ds, botCfg);
   const fail = () => recovery.handleOrdinaryTurnRecoveryTerminal(ds.session, {
@@ -48,5 +51,5 @@ export function appRecoveryHarness(config: Record<string, any> = {}, sessionOver
     afterWorkerIpcBootstrap: (_worker: any, run: any) => run(),
   });
   ds.worker.send = vi.fn();
-  return { ds, botCfg, attached, send, prepare, persist, warn, fail, stop };
+  return { ds, botCfg, attached, send, prepare, persist, warn, fail, stop, scope };
 }

@@ -67,6 +67,7 @@ async function main(): Promise<void> {
     resolveFleetMembers,
     resolveFleetDaemonEnv,
     resolveWecomGroup,
+    resolveDingtalkGroup,
     fleetDaemonNodeArgs,
   } = await import('./core/fleet-runtime.js');
   const { drainFleetCommands, recordFleetCommandResult } = await import('./core/fleet-command-queue.js');
@@ -86,6 +87,7 @@ async function main(): Promise<void> {
   const members = resolveFleetMembers({ baseEnv: daemonEnv, log });
   const botCount = resolveFleetBots().length;
   const wecomCount = members.filter((m) => m.group === 'wecom').length;
+  const dingtalkCount = members.filter((m) => m.group === 'dingtalk').length;
 
   const supervisor = new FleetSupervisor({
     statePath: fleetStatePath(),
@@ -98,9 +100,9 @@ async function main(): Promise<void> {
     log,
     // WeCom connections can be added, started and stopped while the supervisor
     // runs: start-member / stop-member and the SIGHUP reconcile re-read them.
-    resolveGroup: () => {
-      const resolution = resolveWecomGroup(daemonEnv);
-      for (const note of resolution.notes) log(`wecom: ${note}`);
+    resolveGroup: group => {
+      const resolution = group === 'dingtalk' ? resolveDingtalkGroup(daemonEnv) : resolveWecomGroup(daemonEnv);
+      for (const note of resolution.notes) log(`${group}: ${note}`);
       return resolution;
     },
     onMemberCommandResult: (result) => {
@@ -149,6 +151,7 @@ async function main(): Promise<void> {
           await supervisor.drainCommands(commands);
         }
         await supervisor.reconcileGroup('wecom');
+        await supervisor.reconcileGroup('dingtalk');
       } while (drainAgain);
     } finally {
       draining = false;
@@ -164,7 +167,7 @@ async function main(): Promise<void> {
   else if (scope.action === 'failed') logger.warn(`[supervisor] staying in ${scope.unit}: could not create an own systemd scope (${scope.reason})`);
   else if (scope.action === 'unsupported' && process.platform === 'linux') logger.info(`[supervisor] no own systemd scope: ${scope.reason}`);
 
-  logger.info(`[supervisor] starting fleet: ${botCount} bot(s) + dashboard${process.env.BOTMUX_TOPIC_SEARCH === '0' ? '' : ' + topic-index'}${wecomCount > 0 ? ` + ${wecomCount} wecom connection(s)` : ''}`);
+  logger.info(`[supervisor] starting fleet: ${botCount} bot(s) + dashboard${process.env.BOTMUX_TOPIC_SEARCH === '0' ? '' : ' + topic-index'}${wecomCount > 0 ? ` + ${wecomCount} wecom connection(s)` : ''}${dingtalkCount > 0 ? ` + ${dingtalkCount} dingtalk connection(s)` : ''}`);
   if (!supervisor.start(members)) {
     // Another live supervisor already owns the fleet (two `botmux start`s
     // overlapped, e.g. the autostart watchdog and a slow first start). It keeps

@@ -99,4 +99,44 @@ describe('ForwardFollowupBuffer', () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(flush).toHaveBeenCalledOnce();
   });
+
+  it('peeks a held seed without consuming it or cancelling its flush timer', async () => {
+    const flush = vi.fn().mockResolvedValue(undefined);
+    const buffer = new ForwardFollowupBuffer<string>(700);
+    buffer.hold({
+      larkAppId: 'app-1',
+      chatId: 'chat-1',
+      senderOpenId: 'user-1',
+      messageId: 'seed-peek',
+      payload: 'peeked',
+      flush,
+    });
+
+    expect(buffer.peek({ larkAppId: 'app-1', chatId: 'chat-1', senderOpenId: 'user-2', rootId: 'seed-peek' })).toBeUndefined();
+    expect(buffer.peek({ larkAppId: 'app-1', chatId: 'chat-1', senderOpenId: 'user-1', rootId: 'seed-peek' })?.payload).toBe('peeked');
+    expect(buffer.size).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(700);
+    expect(flush).toHaveBeenCalledOnce();
+    expect(buffer.size).toBe(0);
+  });
+
+  it('drains matching seeds in FIFO order via takeMatching and cancels their timers', async () => {
+    const flush1 = vi.fn();
+    const flush2 = vi.fn();
+    const flushOther = vi.fn();
+    const buffer = new ForwardFollowupBuffer<string>(700);
+    buffer.hold({ larkAppId: 'app-1', chatId: 'chat-1', senderOpenId: 'user-1', messageId: 'seed-a', payload: 'A', flush: flush1 });
+    buffer.hold({ larkAppId: 'app-1', chatId: 'chat-1', senderOpenId: 'user-2', messageId: 'seed-other', payload: 'OTHER', flush: flushOther });
+    buffer.hold({ larkAppId: 'app-1', chatId: 'chat-1', senderOpenId: 'user-1', messageId: 'seed-b', payload: 'B', flush: flush2 });
+
+    const drained = buffer.takeMatching(s => s.chatId === 'chat-1' && s.senderOpenId === 'user-1');
+    expect(drained.map(s => s.payload)).toEqual(['A', 'B']);
+    expect(buffer.size).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(700);
+    expect(flush1).not.toHaveBeenCalled();
+    expect(flush2).not.toHaveBeenCalled();
+    expect(flushOther).toHaveBeenCalledOnce();
+  });
 });
