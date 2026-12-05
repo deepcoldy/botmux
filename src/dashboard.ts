@@ -470,6 +470,7 @@ import {
   resolveReplicaIdFromEnv,
 } from './services/durable-replica-pool.js';
 import { startDurableHostReplicaHeartbeat } from './services/durable-replica-pool-runtime.js';
+import { startDurableAuxiliaryGcRuntime } from './services/durable-auxiliary-gc.js';
 import { readPluginRegistry } from './services/plugin-registry-store.js';
 import { pluginRuntimeDir, resolvePluginPath } from './core/plugins/paths.js';
 import { isValidPluginId, normalizePluginIdList } from './core/plugins/ids.js';
@@ -1082,6 +1083,13 @@ const terminalRouteRegistry = dashboardCoordinationRuntime?.mode === 'primary'
   ? createDurableTerminalRouteRegistry({
       store: dashboardCoordinationRuntime.store,
       ownerId: `terminal-route-dashboard:${terminalRouteInstanceId}:${process.pid}`,
+    })
+  : undefined;
+const auxiliaryGcRuntime = dashboardCoordinationRuntime?.mode === 'primary'
+  ? startDurableAuxiliaryGcRuntime({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `auxiliary-gc-dashboard:${replicaPoolConfig.replicaId}:${process.pid}`,
+      onWarn: message => logger.warn(`[auxiliary-gc] ${message}`),
     })
   : undefined;
 const terminalFrontProxy = createTerminalFrontProxy({
@@ -9726,6 +9734,7 @@ function handlePlatformTeamSync(payload: PlatformTeamSyncMessage): void {
 async function shutdown(): Promise<void> {
   dashboardShuttingDown = true;
   replicaReadinessProbe.invalidate();
+  await auxiliaryGcRuntime?.stop();
   codexNotifierAbort.abort();
   stopAutoCleanup();
   for (const sub of subs.values()) sub.off();
