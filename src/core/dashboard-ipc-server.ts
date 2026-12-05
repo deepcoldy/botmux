@@ -736,7 +736,7 @@ import { getBotBrand, getBot, getBotClient, getBotOpenId, getOwnerOpenId, getLoa
 import { generateAuthUrl, tryHandleCallbackUrl, getFeedGroupAuthStatus, isUsableOpenId, listAuthorizedUsers, FEED_GROUP_OAUTH_SCOPES, requestUserAuthorization, type UserAuthorizationPollResult } from '../utils/user-token.js';
 import { describeMissingUserScopes, type AppVersionReviewLookup } from '../utils/lark-app-version.js';
 import { queryTriggerUserAuthStatus } from '../services/trigger-user-auth-status.js';
-import { listTriggerUserAuthUsers } from '../services/trigger-user-auth-users.js';
+import { listConfiguredAuthorizationUsers, revokePlatformAuthorizationUser, PlatformAuthorizationError } from '../services/platform-authorization-users.js';
 import { readPluginBytedcliOperationPresets } from './plugins/bytedcli-operation-presets.js';
 import { BytedcliCommandDiscoveryError } from './bytedcli-command-discovery.js';
 import { applyPluginBytedcliOperationPreset } from '../services/bytedcli-operation-preset-store.js';
@@ -16157,8 +16157,8 @@ ipcRoute('GET', '/api/bot-trigger-user-auth/users', requireBoundBot(async (req, 
   if (req.aborted || res.destroyed) abort();
   try {
     const bot = getBot(cachedLarkAppId), cfg = bot.config;
-    const roster = await listTriggerUserAuthUsers({
-      appId: cfg.larkAppId, brand: normalizeBrand(cfg.brand), knownOpenIds: bot.resolvedAllowedUsers, signal: controller.signal,
+    const roster = await listConfiguredAuthorizationUsers({
+      appId: cfg.larkAppId, brand: normalizeBrand(cfg.brand), policy: cfg.triggerUserAuth, knownOpenIds: bot.resolvedAllowedUsers, signal: controller.signal,
     });
     const platformUrl = platformCredentialsUrl();
     jsonRes(res, 200, { ok: true, ...roster,
@@ -16168,18 +16168,24 @@ ipcRoute('GET', '/api/bot-trigger-user-auth/users', requireBoundBot(async (req, 
         bytecloud: credentialSourceOf(cfg.triggerUserAuth, 'bytecloud'),
       },
     });
-  } catch {
-    if (!controller.signal.aborted) jsonRes(res, 503, { ok: false, error: 'authorization_inventory_unavailable' });
+  } catch (error) {
+    if (!controller.signal.aborted) jsonRes(res, 503, { ok: false, error: error instanceof PlatformAuthorizationError ? error.code : 'authorization_inventory_unavailable' });
   } finally {
     req.off('aborted', abort); res.off('close', closed);
   }
 }));
 
-// DELETE /api/bot-trigger-user-auth/users/:openId — 撤销这一个成员在本机上的
-// 触发人凭据（本 daemon 所属应用的 user token、该 open_id 的 lark-cli / bytedcli
-// HOME、已经发布的轮次身份）。平台侧 grant 不在本进程里，撤不掉。
+// union_id withdraws machine platform permission; legacy open_id clears local stores.
 ipcRoute('DELETE', '/api/bot-trigger-user-auth/users/:openId', requireBoundBot(async (_req, res, params) => {
   const openId = params.openId ?? '';
+  if (openId.startsWith('on_')) {
+    try {
+      const result = await revokePlatformAuthorizationUser({ unionId: openId, sessionDataDir: config.session.dataDir });
+      return jsonRes(res, 200, result);
+    } catch (error) {
+      return jsonRes(res, 503, { ok: false, error: error instanceof PlatformAuthorizationError ? error.code : 'authorization_revocation_unavailable' });
+    }
+  }
   if (!isUsableOpenId(openId)) return jsonRes(res, 400, { ok: false, error: 'invalid_open_id' });
   let cfg;
   try { cfg = getBot(cachedLarkAppId).config; }

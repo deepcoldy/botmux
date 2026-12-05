@@ -13,6 +13,21 @@ export interface TriggerUserAuthRosterUser extends TriggerUserAuthUserStatus {
   userName?: string;
   stores: { bytedcli: boolean; larkCli: boolean; userToken: boolean };
 }
+export interface PlatformTriggerUserAuthRosterUser {
+  unionId: string;
+  openId?: string;
+  association: 'bot';
+  userName?: string;
+  coverage: 'platform-authorizations';
+  tools: { bytedcli: TriggerUserAuthUserStatus['tools']['bytedcli']; 'lark-cli': TriggerUserAuthUserStatus['tools']['lark-cli']; 'user-token'?: never };
+}
+export type AuthorizationRosterUser = TriggerUserAuthRosterUser | PlatformTriggerUserAuthRosterUser;
+export interface PlatformTriggerUserAuthRoster {
+  coverage: 'platform-authorizations';
+  users: PlatformTriggerUserAuthRosterUser[];
+  summary: TriggerUserAuthRoster['summary'];
+}
+export type AuthorizationRoster = TriggerUserAuthRoster | PlatformTriggerUserAuthRoster;
 export interface TriggerUserAuthRoster {
   coverage: 'local-stores';
   users: TriggerUserAuthRosterUser[];

@@ -29,7 +29,7 @@ export async function handleTriggerUserAuthProxy(
   let appId: string, openId = '';
   try { appId = decodeURIComponent(match[1]!); openId = deleting ? decodeURIComponent(match[2]!) : ''; }
   catch { jsonRes(res, 400, { ok: false, error: 'invalid_identifier' }); return true; }
-  if (!/^cli_[A-Za-z0-9_-]{1,128}$/.test(appId) || (deleting && (!openId.startsWith('ou_') || !isUsableOpenId(openId)))) {
+  if (!/^cli_[A-Za-z0-9_-]{1,128}$/.test(appId) || (deleting && (!/^(?:ou_|on_)[A-Za-z0-9_-]{1,128}$/.test(openId) || !isUsableOpenId(openId)))) {
     jsonRes(res, 400, { ok: false, error: 'invalid_identifier' });
     return true;
   }

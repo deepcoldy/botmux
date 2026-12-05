@@ -730,7 +730,10 @@ describe('transient local bytedcli refusal within a turn', () => {
     expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='local-recovered-jwt'");
     expect(current('codebase')).not.toContain("BOTMUX_IDENTITY_MODE='denied'");
     expect(localTrackRenewal).toHaveBeenCalledTimes(1);
-    expect(localTrackRenewal).toHaveBeenCalledWith(expect.objectContaining({ validateBeforeWrite }));
+    const renewalFence = localTrackRenewal.mock.calls.at(-1)![0].validateBeforeWrite;
+    expect(renewalFence()).toBe(true);
+    validateBeforeWrite.mockReturnValue(false);
+    expect(renewalFence()).toBe(false);
 
     // Recovered: no further mints on later calls.
     later();
@@ -743,7 +746,10 @@ describe('transient local bytedcli refusal within a turn', () => {
     const validateBeforeWrite = vi.fn(() => true);
     await prepareLocal({ validateBeforeWrite });
     expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='initial-local-jwt'");
-    expect(localTrackRenewal).toHaveBeenCalledWith(expect.objectContaining({ validateBeforeWrite }));
+    const renewalFence = localTrackRenewal.mock.calls.at(-1)![0].validateBeforeWrite;
+    expect(renewalFence()).toBe(true);
+    validateBeforeWrite.mockReturnValue(false);
+    expect(renewalFence()).toBe(false);
   });
 
   it('stops retrying after TRANSIENT_REFUSAL_MAX_RETRIES while the local provider stays unavailable', async () => {

@@ -59,6 +59,40 @@ afterEach(async () => {
 });
 
 describe('authorization management page', () => {
+  it('reports an undeployed platform API without inventing empty authorization counts', async () => {
+    api();
+    const original = globalThis.fetch;
+    vi.stubGlobal('fetch', (input: string, init?: RequestInit) => input === '/api/bots' ? original(input, init)
+      : Promise.resolve(Response.json({ ok: false, error: 'platform_authorization_api_unavailable' }, { status: 503 })));
+    await load();
+    expect(renderer.root.findAllByProps({ 'data-auth-load-error': 'platform_authorization_api_unavailable' })).toHaveLength(1);
+    expect(renderer.root.findAllByProps({ 'data-auth-stat': 'bytedcliAuthorized' })).toHaveLength(0);
+  });
+  it('shows platform-authorized people without local homes and revokes their machine permission by union id', async () => {
+    const UNION = 'on_auth_platform_bob';
+    const backend = api();
+    let revoked = false;
+    const platformFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+      if (input === '/api/bots') return platformFetch(input, init);
+      if (init?.method === 'DELETE') {
+        backend.deletes.push(input); revoked = true;
+        return Response.json({ ok: true, unionId: UNION, scope: 'machine', revoked: true, cacheInvalidated: true, identitiesDropped: 0 });
+      }
+      return Response.json({ ok: true, coverage: 'platform-authorizations', summary: {
+        total: 1, bytedcliAuthorized: Number(!revoked), bytedcliUnknown: 0, larkAuthorized: 0, unattributed: 0,
+      }, users: [{ unionId: UNION, userName: 'Bob', association: 'bot', coverage: 'platform-authorizations', tools: {
+        bytedcli: { state: revoked ? 'revoked' : 'authorized', basis: 'platform-record' },
+        'lark-cli': { state: 'needs-login', basis: 'platform-record' },
+      } }] });
+    });
+    await load();
+    expect(renderer.root.findByProps({ 'data-auth-stat': 'bytedcliAuthorized' }).children).toEqual(['1']);
+    await act(async () => { await renderer.root.findByProps({ 'data-revoke-user': UNION }).props.onClick(); });
+    expect(backend.deletes).toEqual([`/api/bots/${APP}/trigger-user-auth/users/${UNION}`]);
+    expect(renderer.root.findByProps({ 'data-auth-stat': 'bytedcliAuthorized' }).children).toEqual(['0']);
+    expect(renderer.root.findAllByProps({ 'data-auth-notice': 'success' })).toHaveLength(1);
+  });
   it('cancels without a write and refreshes actual authorization counts after a confirmed revoke', async () => {
     const backend = api(); await load();
     confirmation.run.mockResolvedValueOnce(false);

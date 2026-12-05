@@ -58,6 +58,8 @@ describe('authorization roster management boundary', () => {
     }]);
   });
   it('validates the target ID before reaching the daemon and forwards the roster separately from aggregate status', async () => {
+    expect((await run('DELETE', manager, true, false, 'on_inventory_alice')).calls).toEqual([{ appId: 'cli_inventory', path: '/api/bot-trigger-user-auth/users/on_inventory_alice', method: 'DELETE' }]);
+    expect((await run('DELETE', manager, true, false, 'on_bad/path')).calls).toEqual([]);
     expect((await run('DELETE', manager, true, false, '../bad')).calls).toEqual([]);
     expect((await run('GET', manager, false)).calls).toEqual([{
       appId: 'cli_inventory', path: '/api/bot-trigger-user-auth/users', method: 'GET',
