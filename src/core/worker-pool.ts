@@ -33289,6 +33289,20 @@ function setupWorkerHandlers(
         // Read before any later step can move the screen state.
         const turnRunningAtExit = ds.lastScreenStatus === 'working';
         const idleAtExit = ds.lastScreenStatus === 'idle';
+        // A replacement Claude process can repaint working → idle without a model request.
+        // Reset the old stretch/arm/retry on every confirmed current-process exit, even
+        // while a compact claim is unsettled: keep that inFlight claim and its turnId
+        // witnesses so the compact's own terminal/refusal receipt still settles it, but a
+        // newer overlapping turn's arm must not leak into the replacement's boot repaint.
+        if (effectiveCliId === 'claude-code' && sessionSupportsIdleAutoCompact(ds)
+          && clearIdleAutoCompactStretch(ds, { keepInFlight: true })) {
+          try { sessionStore.updateSession(ds.session); }
+          catch (err) {
+            // updateSession restores the durable row on failure. Keep this live CLI cold.
+            clearIdleAutoCompactStretch(ds, { keepInFlight: true });
+            logger.warn(`[${t}] Failed to save idle auto-compact reset on CLI exit: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
         // The original opted-in turn has no dispatchAttempt, so worker.ts's
         // durable-delivery terminal path cannot report its CLI exit. Bind the
         // exit here to the exact live turn + worker generation. Synthetic
