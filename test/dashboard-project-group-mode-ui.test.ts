@@ -327,3 +327,138 @@ it('flags a rejected refresh while keeping the edited card draft and save action
     await act(async () => renderer.unmount());
   }
 });
+
+// Kimi R2（review 6144145174）第 2 项：真实接线里群从快照消失时 ManageDialog 传
+// disabled=true，但只读刷新的重试入口不能被这个写操作门禁用掉。
+it('keeps the read-only refresh button enabled while the dialog disables write controls', async () => {
+  const group = { ...chat, collaborationMode: 'project' as const };
+  const onSaved = vi.fn(async (): Promise<GroupsSnapshot> => ({ chats: [], bots: [] }));
+  let renderer!: TestRenderer.ReactTestRenderer;
+  await act(async () => {
+    renderer = TestRenderer.create(React.createElement(ProjectGroupModeSection, { chat: group, members, tr, onSaved, disabled: true }));
+  });
+  try {
+    expect(findRefreshButton(renderer).props.disabled).toBe(false);
+    await act(async () => { findRefreshButton(renderer).props.onClick(); });
+    await flushRefresh();
+    expect(renderer.root.findAllByProps({ role: 'alert' })).toHaveLength(1);
+    // 失败提示出现后按钮仍可再次点击重试。
+    expect(findRefreshButton(renderer).props.disabled).toBe(false);
+    expect(onSaved).toHaveBeenCalledTimes(1);
+    // 写操作仍受 unavailable 门控（保存按钮禁用）。
+    const saveButton = renderer.root.findAllByType('button')
+      .find(candidate => candidate.children.join('') === 'groups.projectModeSave');
+    expect(saveButton?.props.disabled).toBe(true);
+  } finally {
+    await act(async () => renderer.unmount());
+  }
+});
+
+// Kimi R2 第 3 项：标准群切到项目模式并保存成功（PUT 返回 project:null）后，
+// 跟随快照读取失败时，父级 props 仍是 standard、runtime 为 null，刷新入口必须按
+// 「最后成功保存的 mode」保留，而不是消失。
+it('keeps the refresh entry after a project-mode save whose follow-up snapshot read fails', async () => {
+  const group = { ...chat, collaborationMode: 'standard' as const };
+  const savedConfig = {
+    chatId: 'oc_project', mode: 'project' as const, coordinatorAppId: 'cli_coordinator',
+    workerAppIds: ['cli_worker'], autoEnrollWorkers: true, importedSessionPolicy: 'ignore' as const,
+    progressCard: {
+      schemaVersion: 1 as const, templateId: 'compact-list' as const,
+      sections: ['goal', 'blockers', 'workstreams', 'milestones'] as const, milestonesExpanded: false,
+    },
+  };
+  const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method === 'PUT') return { ok: true, status: 200, json: async () => ({ ok: true, config: savedConfig, project: null }) };
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  const onSaved = vi.fn(async (): Promise<GroupsSnapshot> => { throw new Error('snapshot 503'); });
+  let renderer!: TestRenderer.ReactTestRenderer;
+  await act(async () => {
+    renderer = TestRenderer.create(React.createElement(ProjectGroupModeSection, { chat: group, members, tr, onSaved }));
+  });
+  try {
+    expect(renderer.root.findAllByType('button').some(b => b.children.join('') === 'groups.refreshProjectProgress')).toBe(false);
+    act(() => renderer.root.findByProps({ value: 'project' }).props.onChange());
+    act(() => renderer.root.findByProps({ value: 'compact-list' }).props.onChange());
+    const saveButton = renderer.root.findAllByType('button')
+      .find(candidate => candidate.children.join('') === 'groups.projectModeSave')!;
+    expect(saveButton.props.disabled).toBe(false);
+    await act(async () => { saveButton.props.onClick(); });
+    await flushRefresh();
+    expect(onSaved).toHaveBeenCalledTimes(1); // 保存后的跟随刷新
+    const refresh = renderer.root.findAllByType('button')
+      .find(candidate => candidate.children.join('') === 'groups.refreshProjectProgress');
+    expect(refresh).toBeTruthy();
+    expect(refresh!.props.disabled).toBe(false);
+    await act(async () => { refresh!.props.onClick(); });
+    await flushRefresh();
+    expect(onSaved).toHaveBeenCalledTimes(2); // 入口重试
+    expect(renderer.root.findAllByProps({ role: 'alert' })).toHaveLength(1);
+  } finally {
+    vi.unstubAllGlobals();
+    await act(async () => renderer.unmount());
+  }
+});
+
+const progressTr = (key: string, values?: Record<string, unknown>) =>
+  key === 'groups.projectRuntimeSummary' ? `${values?.completed}/${values?.total}` : key;
+
+const runtimeAt = (updatedAt: string, phase: string, completed: number) => ({
+  status: 'active' as const, phase, focus: '', progress: 0, remaining: '', cardPinned: false,
+  workstreamCount: 4, completedWorkstreamCount: completed, blockerCount: completed === 4 ? 0 : 2, updatedAt,
+});
+
+// Kimi R2 第 1 项（组件侧第二道防护）：交错到达的旧快照（updatedAt 更早）
+// 不能覆盖保存接口刚返回的新进度。
+it('keeps a newer applied runtime when an older snapshot prop arrives', async () => {
+  const newer = runtimeAt('2026-12-01T09:00:00Z', 'Released', 4);
+  const older = runtimeAt('2026-12-01T08:00:00Z', 'Review', 0);
+  const group = { ...chat, collaborationMode: 'project' as const, projectRuntime: newer };
+  const onSaved = vi.fn(async (): Promise<GroupsSnapshot> => ({ chats: [], bots: [] }));
+  let renderer!: TestRenderer.ReactTestRenderer;
+  await act(async () => {
+    renderer = TestRenderer.create(React.createElement(ProjectGroupModeSection, { chat: group, members, tr: progressTr, onSaved }));
+  });
+  try {
+    await act(async () => {
+      renderer.update(React.createElement(ProjectGroupModeSection, {
+        chat: { ...group, projectRuntime: older }, members, tr: progressTr, onSaved,
+      }));
+    });
+    const panel = renderer.root.findByProps({ 'data-project-runtime': 'active' });
+    expect(panel.findByType('small').children.join('')).toBe('4/4');
+    expect(panel.findByType('span').children.join('')).toBe('Released');
+  } finally {
+    await act(async () => renderer.unmount());
+  }
+});
+
+// Kimi R2 非阻断清理第 5 项：手动刷新失败留下的 alert，在父级随后提交含新进度的
+// 快照后必须清除，不能让成功数据与失败提示并存。
+it('clears the read-failure alert once a newer snapshot runtime is applied', async () => {
+  const oldRuntime = runtimeAt('2026-12-01T08:00:00Z', 'Review', 0);
+  const group = { ...chat, collaborationMode: 'project' as const, projectRuntime: oldRuntime };
+  const onSaved = vi.fn(async (): Promise<GroupsSnapshot> => { throw new Error('503'); });
+  let renderer!: TestRenderer.ReactTestRenderer;
+  await act(async () => {
+    renderer = TestRenderer.create(React.createElement(ProjectGroupModeSection, { chat: group, members, tr: progressTr, onSaved }));
+  });
+  try {
+    await act(async () => { findRefreshButton(renderer).props.onClick(); });
+    await flushRefresh();
+    expect(renderer.root.findAllByProps({ role: 'alert' })).toHaveLength(1);
+    const nextRuntime = runtimeAt('2026-12-01T09:00:00Z', 'Released', 4);
+    await act(async () => {
+      renderer.update(React.createElement(ProjectGroupModeSection, {
+        chat: { ...group, projectRuntime: nextRuntime }, members, tr: progressTr, onSaved,
+      }));
+    });
+    const panel = renderer.root.findByProps({ 'data-project-runtime': 'active' });
+    expect(panel.findByType('small').children.join('')).toBe('4/4');
+    expect(panel.findByType('span').children.join('')).toBe('Released');
+    expect(renderer.root.findAllByProps({ role: 'alert' })).toHaveLength(0);
+  } finally {
+    await act(async () => renderer.unmount());
+  }
+});

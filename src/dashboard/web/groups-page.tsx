@@ -1107,8 +1107,23 @@ export function ProjectGroupModeSection(props: {
   const [runtime, setRuntime] = useState<ProjectGroupRuntimeSummary | null>(chat.projectRuntime ?? null);
   const [refreshingRuntime, setRefreshingRuntime] = useState(false);
   const [runtimeReadFailed, setRuntimeReadFailed] = useState(false);
+  // 最近一次由本组件保存成功确认的协作模式。保存后的跟随刷新可能失败，父级快照仍是旧
+  // collaborationMode；刷新入口按这个已保存模式显示，不能只看未保存的单选草稿或旧 props。
+  const [savedMode, setSavedMode] = useState<'standard' | 'project'>(chat.collaborationMode ?? 'standard');
   useEffect(() => {
-    setRuntime(chat.projectRuntime ?? null);
+    const incoming = chat.projectRuntime ?? null;
+    // 交错到达的旧快照可能带着更早的 updatedAt：保存接口刚返回的新进度不能被旧快照覆盖。
+    // 提交顺序的根因由 GroupsPage.reloadGroups 的请求代际守卫保证，这里是组件侧第二道防护；
+    // updatedAt 是后端项目状态的同一时钟 ISO 时间，缺失或不可比时退回直接应用。
+    setRuntime(current => {
+      if (incoming && current?.updatedAt && incoming.updatedAt && incoming.updatedAt < current.updatedAt) {
+        return current;
+      }
+      return incoming;
+    });
+    // 父级快照能提交到这里说明读取链路成功：清掉上一次手动刷新留下的失败提示，
+    // 避免面板已显示新进度、旧的「读取失败」alert 却还在。
+    setRuntimeReadFailed(false);
   }, [chat.chatId, chat.projectRuntime]);
 
   async function refreshRuntime(): Promise<void> {
@@ -1208,6 +1223,7 @@ export function ProjectGroupModeSection(props: {
       savedSignatureRef.current = collaborationModeSignature(
         response.config.mode, nextCoordinator, nextWorkers, nextAutoEnrollWorkers, nextImportNotify, nextProgressCard,
       );
+      setSavedMode(response.config.mode === 'project' ? 'project' : 'standard');
       setRuntime(response.project);
       setStatus(response.cardRefresh === 'deferred'
         ? { text: tr('groups.projectModeSavedCardDeferred'), tone: 'warn' }
@@ -1433,8 +1449,14 @@ export function ProjectGroupModeSection(props: {
           ) : <small>{tr('groups.projectRuntimeEmpty')}</small>}
         </div>
         {runtime ? <span className={runtime.blockerCount > 0 ? 'warn' : ''}>{runtime.phase}</span> : null}
-        {chat.collaborationMode === 'project' || runtime ? (
-          <button type="button" disabled={props.disabled || saving || refreshingRuntime} onClick={() => void refreshRuntime()}>
+        {savedMode === 'project' || chat.collaborationMode === 'project' || runtime ? (
+          <button
+            type="button"
+            // 刷新是只读请求：群从最新列表消失时 ManageDialog 会以 disabled 禁用全部写操作，
+            // 但「读取失败请重试」的入口必须仍可点击，否则 alert 与禁用按钮并存、只能关抽屉。
+            disabled={saving || refreshingRuntime}
+            onClick={() => void refreshRuntime()}
+          >
             {tr('groups.refreshProjectProgress')}
           </button>
         ) : null}
@@ -1620,7 +1642,7 @@ export function ManageDialog(props: {
   initialBotId?: string;
   tr: Translator;
   onClose(): void;
-  onReloadGroups(options?: { force?: boolean }): Promise<GroupsSnapshot>;
+  onReloadGroups(options?: { force?: boolean; strictStaleFailure?: boolean }): Promise<GroupsSnapshot>;
 }) {
   const { chat, tr } = props;
   const available = props.available !== false;
@@ -1910,7 +1932,9 @@ export function ManageDialog(props: {
             members={inChat}
             disabled={!available}
             tr={tr}
-            onSaved={reload}
+            // 进度刷新/保存后的跟随重读需要区分「自己这一代请求失败」（含被更新请求
+            // 取代的旧代际），否则交错 503 会被 reloadGroups 的默认归一吞掉（R2 第 4 项）。
+            onSaved={() => props.onReloadGroups({ force: true, strictStaleFailure: true })}
           />
         </section>
 
@@ -1970,7 +1994,7 @@ function DialogHost(props: {
   tr: Translator;
   onClose(): void;
   onCreated(resp: any, selectedIds: string[], name: string): void;
-  onReloadGroups(options?: { force?: boolean }): Promise<GroupsSnapshot>;
+  onReloadGroups(options?: { force?: boolean; strictStaleFailure?: boolean }): Promise<GroupsSnapshot>;
   onBotsAdded(chatId: string, okIds: string[]): void;
   setTimer(fn: () => void, ms: number): number;
 }) {
@@ -2111,7 +2135,7 @@ function GroupsPage() {
     delayResolversRef.current.set(id, resolve);
   }), []);
 
-  const reloadGroups = useCallback(async (options?: { force?: boolean }): Promise<GroupsSnapshot> => {
+  const reloadGroups = useCallback(async (options?: { force?: boolean; strictStaleFailure?: boolean }): Promise<GroupsSnapshot> => {
     const runId = ++snapshotRequestRunRef.current;
     try {
       const next = await fetchGroupsSnapshot({ force: options?.force });
@@ -2121,7 +2145,12 @@ function GroupsPage() {
       setLoadError(null);
       return next;
     } catch (error) {
-      if (!mountedRef.current || runId !== snapshotRequestRunRef.current) return snapshotRef.current;
+      if (!mountedRef.current) return snapshotRef.current;
+      // 默认保持既有代际策略：非最新一代请求的失败归一为最后快照（更新的请求已在
+      // 接管，避免旧错误打扰其它调用方）。项目进度刷新这条只读路径需要区分自己的失败
+      // （Kimi R2 第 4 项：A 刷新与 B 保存刷新交错、A 503 时不能静默成功），
+      // 由调用方显式传 strictStaleFailure 让旧代际失败也上抛。
+      if (runId !== snapshotRequestRunRef.current && !options?.strictStaleFailure) return snapshotRef.current;
       throw error;
     }
   }, [setSnapshot]);
