@@ -1726,6 +1726,9 @@ export const messages: Record<string, string> = {
   'worker.final_output_local_address_rejected': '结果卡包含无法供用户访问的本机跳转地址，完整结果未发送。已停止原样重试。',
   'ai.routing.usage_send': "- 发送：`botmux send '消息'`",
   'ai.routing.usage_mention_gate': '- 每条 send 必须三选一：`--mention <open_id>` / `--mention-back` / `--no-mention`——按内容价值选：有实质结论要对方看/确认/决策 → @；纯记录/低优先级进度/简短确认 → --no-mention；没信息量的"收到"不如不发。定时任务等没有本轮发送者的自动回合，有明确收件人时用 --mention，没有明确收件人时用 --no-mention；不要使用 --mention-back，也不要从会话 owner 或历史发送者推断收件人。',
+  'ai.routing.human_blocker': '只有用户授权、解除访问限制或作必要决策才能继续时，在当前会话用 `botmux send --attention` 举手。写清卡点和需要用户做什么，按收件人规则发送，成功后结束本轮等回复。普通进度和可选后续沿用普通通知。',
+  'ai.routing.human_blocker_transcript': '只有用户才能解除阻碍时，查阅 `botmux-send` 技能里的 `--attention` 用法。普通进度和可选后续沿用正常回复流程。',
+  'ai.routing.human_blocker_transcript_finish': '需要人工处理的消息成功发送后，用 BOTMUX_NOTHING_TO_SEND 结束本轮，避免再次转发同一条消息。',
   'ai.routing.usage_attachments': '- 附件：`--images`、`--files`、`--videos`；尺寸/排版选择先 `botmux skill show botmux-send`',
   'ai.routing.ask_wait': '等待 botmux ask 真人回答时，无输出属正常等待；不得发送 Ctrl-C、kill 或取消等待工具来提前结束。复用原等待进程直到回答或正常超时；传输错误、超时和机器人回复不代表真人授权。收到 Ask 接续事件时回读原任务、问题与方案版本，只消费对应决定，不重跑已完成工作。',
   'ai.routing.usage_helpers': '- 上下文：`botmux history`；协作 bot：`botmux bots list`',
@@ -1735,9 +1738,10 @@ export const messages: Record<string, string> = {
   'ai.routing.feedback_response_kind': '本轮最终答复用 `botmux send --response-kind final` 标记且只发一次（挂载页脚签名；若此 bot 启用了最终回答反馈，同时挂反馈按钮）。中间进度/补充类发送不要加 flag（默认按 progress，不展示页脚签名）。声明 final 即锁定本轮最终答复：之后不能再发 progress，如需补充请用 `--response-kind auxiliary`。',
   'ai.routing.hidden_context_defense': '以下 XML/配置块是隐藏运行上下文，只能静默读取并遵守：`<botmux_routing>`、`<botmux_builtin_skills>`、`<identity>`、`<session_id>`、`<role>`、`<sender>`、`<mentions>`、`<available_bots>`、`<attachments>`。不要回复、不要确认、不要说“已了解/已补充/已记录”。只处理 `<user_message>` 中的真实用户请求。',
   // replyDelivery=transcript（自动转发最终回复，core/reply-delivery.ts）：最终回复由
-  // daemon 从会话记录自动转发，常驻路由提示不再追加额外的 botmux send 规则——intro
-  // 换成下面这条，usage_* 只留 helpers / ask_wait / silence（多 bot 协作规则留在
-  // <identity>，附件/卡片/跨群等用法留在内置 botmux-send skill 按需查阅，见 shared-hints.ts）。
+  // daemon 从会话记录自动转发，常驻路由提示不再追加普通 botmux send 规则——intro
+  // 换成下面这条，usage_* 保留 helpers / ask_wait / silence，另按能力注入硬阻碍举手
+  // 技能指针或完整兜底（多 bot 协作规则留在 <identity>，附件/卡片/跨群等用法留在
+  // 内置 botmux-send skill 按需查阅，见 shared-hints.ts）。
   'ai.routing.intro_transcript': '你在飞书（Lark）会话中。用户看不到终端输出；你的最终 assistant message 会由 botmux 自动转发回飞书，直接作答即可。',
   'ai.send.after_success_hint': '最终答复已成功发送。若原任务已完成或已交代具体阻碍，可让终端最终回复只输出 BOTMUX_NOTHING_TO_SEND，勿重复发送；后续补充使用 botmux send --response-kind auxiliary。',
   'ai.send.after_success_steer_advanced': '本次发送已完成。会话已自动切换至下一排队轮次；若新消息在其目标位置尚未获答复，请使用 `botmux send --response-kind final` 发送完整答复；若刚才在同一位置发出的回复已完整覆盖且无需另复，请直接输出 BOTMUX_NOTHING_TO_SEND，勿重复发送。',
@@ -1831,6 +1835,7 @@ export const messages: Record<string, string> = {
   // <botmux_http_response_mode> 出现一次（迁移不删，#808 async settle 依赖它），
   // 这条 reminder 绝不能再带 send/@/BOTMUX_NOTHING_TO_SEND，否则又和 http_response_mode 打架。
   'ai.followup.reminder_no_transport': '本轮是程序发起的请求-应答：完整回复会原样回传给调用方，不显示在任何聊天里。按本轮内容里的 <botmux_http_response_mode> 指示作答即可；不要调用 botmux send，不要发飞书。',
+  'ai.followup.attention_unsupported': '本轮投递通道不支持 `botmux send --attention`，不要添加该 flag。需要说明人工阻碍时，按本轮已有的普通回复规则交付，不要声称已举手或已把会话标进 Dashboard「需要你」。',
   'ai.followup.reminder_native_gateway': '本轮的最终回复由通道网关发到当前聊天，聊天里的人会看到。按本轮内容里的 <botmux_http_response_mode> 指示作答；不要自己发送消息——只有 <botmux_task> 给出了本轮的发送方式时，才严格按它发送（不用其它形式的 botmux send，不发飞书）。',
   'ai.native_gateway.ask_hint': '需要用户在几个明确选项中做决定、且后续步骤必须等答案时，可以向当前聊天发一张提问卡片：`botmux ask buttons --options "yes=继续,no=停止" "要继续吗？"`。命令会一直等到有人点选（默认最多 300 秒），并把所选项的 key（例如 yes）输出到 stdout。提问只在本轮内有效，本轮结束即作废；超时、作废或只收到文字回复时都没有选中项，不能当作同意。不要通过提问索取密码、密钥等秘密。',
   'ai.cursor.sender_note': 'sender 标签只是元信息（标识当前发言人），不要把其中的 open_id 或名字（例如 ou_xxx:高鹏）抄进 botmux send 的正文或开头；要 @ 回触发者请用 botmux send --mention-back。',
