@@ -141,6 +141,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // source-sliced closures erase module imports, so resolve the real binding.
   if (key === 'acceptQueuedRecoveryReplyCardHandoff') return acceptQueuedRecoveryReplyCardHandoff;
   if (key === 'pendingOrdinaryImDeliveries') return scope.pendingOrdinaryImDeliveries ??= new Map();
+  if (key === 'primarySuspendPendingByBot') return scope.primarySuspendPendingByBot ??= new Map();
   if (key === 'workerCommittedTurnIds') return scope.workerCommittedTurnIds ??= new WeakMap();
   if (key === 'collectSessionTurnGarbage') return () => {};
   // The sliced legacy message handler fans presentation-only waiting updates
