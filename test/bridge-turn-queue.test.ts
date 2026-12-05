@@ -2131,7 +2131,61 @@ describe('BridgeTurnQueue', () => {
       expect(ready[0].replyAnchorTurnId).toBe('om_A');
     });
 
-    it('keeps the create-time topic when OTHER topics receive messages before a fire', () => {
+    it('holds a scheduled turn at the idle terminalBoundary while its split tool is unresolved and keeps the create-topic anchor', () => {
+    // R8 P2: the wake idle hold must also cover isScheduled headless turns,
+    // which carry replyAnchorTurnId to the topic where the CronCreate task was
+    // created. An early idle pop would detach the later final into an ordinary
+    // local-headless turn and lose isScheduled/replyAnchorTurnId.
+    const q = new BridgeTurnQueue();
+    q.mark('om_anchor', makeFingerprint('create a cron please'));
+    q.ingest([
+      user('uA', 'create a cron please full text'),
+      cronCreateCall('block-1'),
+      cronCreateAck('block-1', 'job1'),
+      assistant('aA', 'scheduled it'),
+    ]);
+    q.drainEmittable({ terminalBoundary: true }); // registers job1 -> om_anchor
+
+    q.ingest([scheduledFire('sf1', { taskId: 'job1', fireId: 'fire1' })]);
+    q.ingest([{
+      type: 'assistant', uuid: 'sched-tool', parentUuid: 'sf1',
+      message: { id: 'm1', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+        content: [{ type: 'tool_use', id: 'tu-sched', name: 'Bash', input: { command: 'pwd' } }] },
+    }] as TranscriptEvent);
+    q.ingest([{
+      type: 'assistant', uuid: 'sched-suffix', parentUuid: 'sched-tool',
+      message: { id: 'm1', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+        content: [{ type: 'text', text: 'Checking.' }] },
+    }] as TranscriptEvent);
+
+    const schedHead = q.peek()[0];
+    expect(schedHead).toMatchObject({ turnId: 'scheduled-fire1', isScheduled: true, isLocal: true, replyAnchorTurnId: 'om_anchor' });
+    expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
+    // The screen-idle terminalBoundary drain must not pop the scheduled turn mid-tool.
+    expect(q.drainEmittable({ terminalBoundary: true })).toEqual([]);
+    expect(q.peek()[0]).toBe(schedHead);
+
+    q.ingest([{
+      type: 'user', uuid: 'sched-result', parentUuid: 'sched-tool',
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-sched', content: 'ok' }] },
+    }] as TranscriptEvent);
+    q.ingest([{
+      type: 'assistant', uuid: 'sched-final', parentUuid: 'sched-result',
+      message: { id: 'm2', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done.' }] },
+    }] as TranscriptEvent);
+
+    const ready = q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+    const scheduled = ready.find(turn => turn.isScheduled);
+    expect(scheduled).toMatchObject({
+      turnId: 'scheduled-fire1',
+      isScheduled: true,
+      replyAnchorTurnId: 'om_anchor',
+      terminalOutcome: { status: 'completed' },
+    });
+    expect(scheduled?.assistantUuids).toEqual(['sched-suffix', 'sched-final']);
+  });
+
+  it('keeps the create-time topic when OTHER topics receive messages before a fire', () => {
       const q = new BridgeTurnQueue();
       // Task created inside topic A.
       q.mark('om_A', makeFingerprint('set up cron in A'));
@@ -3292,6 +3346,282 @@ describe('Claude background-task wake turns', () => {
     expect(later?.turnId).toBe('local-headless-later-a');
     expect(later?.isBackgroundWake).toBeFalsy();
     expect(later?.replyAnchorTurnId).toBeUndefined();
+  });
+
+  it('marker-less wake keeps a pre-text tool response open across its same-ID visible suffix', () => {
+    // While a background wake is armed, a text-less leading tool_use must
+    // buffer the response id and pending tool ids; the first visible suffix
+    // synthesises the headless wake turn and must correlate back to that tool
+    // block. Otherwise the suffix is accepted as completed while the tool has
+    // not returned.
+    const q = new BridgeTurnQueue();
+    markLark(q, 'om_wake_split_tool', '盯一下后台任务');
+    const t = Date.now();
+    const isoAt = (ms: number) => new Date(ms).toISOString();
+    q.ingest([
+      user('w2-launch-user', '盯一下后台任务', isoAt(t)),
+      { type: 'assistant', uuid: 'w2-launch-tool', timestamp: isoAt(t + 10), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', id: 'call-task', name: 'Bash', input: { command: 'watch' } }] } } as TranscriptEvent,
+      { type: 'user', uuid: 'w2-launch-ack', timestamp: isoAt(t + 20), isSidechain: false,
+        toolUseResult: { backgroundTaskId: 'task-w2' },
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call-task', content: 'running' }] } } as TranscriptEvent,
+      { type: 'assistant', uuid: 'w2-launch-final', timestamp: isoAt(t + 30), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '已启动' }] } } as TranscriptEvent,
+    ]);
+    q.noteDurationMarkerWaitExpired();
+    expect(q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true })
+      .map(turn => turn.turnId)).toEqual(['om_wake_split_tool']);
+
+    // The settled task's completion notice opens the background wake.
+    q.ingest([{ type: 'user', uuid: 'w2-wake-notice', timestamp: isoAt(t + 1_000), isSidechain: false,
+      promptSource: 'system',
+      message: { role: 'user', content: '<task-notification>\n<task-id>task-w2</task-id>\n<status>completed</status>\n</task-notification>' } } as TranscriptEvent]);
+
+    // Text-less leading tool block of the wake response (shared message id).
+    q.ingest([{ type: 'assistant', uuid: 'w2-wake-tool', timestamp: isoAt(t + 1_100), isSidechain: false,
+      message: { id: 'w2-resp', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+        content: [{ type: 'tool_use', id: 'w2-call', name: 'Bash', input: { command: 'check' } }] } } as TranscriptEvent]);
+    // Visible suffix of the SAME response; no tool result yet.
+    q.ingest([{ type: 'assistant', uuid: 'w2-wake-suffix', parentUuid: 'w2-wake-tool', timestamp: isoAt(t + 1_200), isSidechain: false,
+      message: { id: 'w2-resp', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+        content: [{ type: 'text', text: 'Checking the result.' }] } } as TranscriptEvent]);
+
+    const wakeHead = q.peek()[0];
+    expect(wakeHead).toMatchObject({ isBackgroundWake: true, replyAnchorTurnId: 'om_wake_split_tool' });
+    expect(q.getOpenTurnEvidence(wakeHead!).unmatchedToolUseCount).toBe(1);
+    expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
+
+    // Tool result, then the next response closes the wake on its duration marker.
+    q.ingest([{ type: 'user', uuid: 'w2-wake-result', parentUuid: 'w2-wake-tool', timestamp: isoAt(t + 8_000), isSidechain: false,
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'w2-call', content: 'ok' }] } } as TranscriptEvent]);
+    q.ingest([
+      { type: 'assistant', uuid: 'w2-wake-final', parentUuid: 'w2-wake-result', timestamp: isoAt(t + 8_200), isSidechain: false,
+        message: { id: 'w2-resp-final', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'All done.' }] } } as TranscriptEvent,
+      { type: 'system', subtype: 'turn_duration', uuid: 'w2-wake-duration', parentUuid: 'w2-wake-final', timestamp: isoAt(t + 8_200), isSidechain: false } as TranscriptEvent,
+    ]);
+    const ready = q.drainEmittable({ explicitTerminalOnly: true });
+    const wake = ready.find(turn => turn.isBackgroundWake);
+    expect(wake).toMatchObject({
+      isBackgroundWake: true,
+      replyAnchorTurnId: 'om_wake_split_tool',
+      terminalOutcome: { status: 'completed' },
+    });
+    expect(wake?.assistantUuids).toEqual(['w2-wake-suffix', 'w2-wake-final']);
+  });
+
+  it('marker-less wake resets the pre-text tool response identity at a new api-request boundary', () => {
+    // A text-less tool response is buffered on the armed wake. Its tool result
+    // arrives, then an authoritative main-thread api-request starts the next
+    // model request. A final that reuses the same message id (proxy id reuse)
+    // after that boundary must settle as the new response instead of being
+    // correlated as a sibling of the pre-request tool block.
+    const q = new BridgeTurnQueue();
+    markLark(q, 'om_r3_request_boundary', '盯一下后台任务');
+    const t = Date.now();
+    const isoAt = (ms: number) => new Date(ms).toISOString();
+    q.ingest([
+      user('r3b-launch-user', '盯一下后台任务', isoAt(t)),
+      { type: 'assistant', uuid: 'r3b-launch-tool', timestamp: isoAt(t + 10), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', id: 'call-task', name: 'Bash', input: { command: 'watch' } }] } } as TranscriptEvent,
+      { type: 'user', uuid: 'r3b-launch-ack', timestamp: isoAt(t + 20), isSidechain: false,
+        toolUseResult: { backgroundTaskId: 'task-r3b' },
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call-task', content: 'running' }] } } as TranscriptEvent,
+      { type: 'assistant', uuid: 'r3b-launch-final', timestamp: isoAt(t + 30), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '已启动' }] } } as TranscriptEvent,
+    ]);
+    q.noteDurationMarkerWaitExpired();
+    expect(q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true })
+      .map(turn => turn.turnId)).toEqual(['om_r3_request_boundary']);
+
+    q.ingest([{ type: 'user', uuid: 'r3b-wake-notice', timestamp: isoAt(t + 1_000), isSidechain: false,
+      promptSource: 'system',
+      message: { role: 'user', content: '<task-notification>\n<task-id>task-r3b</task-id>\n<status>completed</status>\n</task-notification>' } } as TranscriptEvent]);
+
+    q.ingest([{ type: 'assistant', uuid: 'r3b-wake-tool', timestamp: isoAt(t + 1_100), isSidechain: false,
+      message: { id: 'w1', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+        content: [{ type: 'tool_use', id: 'tu-tool', name: 'Bash', input: { command: 'check' } }] } } as TranscriptEvent]);
+    q.ingest([{ type: 'user', uuid: 'r3b-wake-result', timestamp: isoAt(t + 1_200), isSidechain: false,
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-tool', content: 'ok' }] } } as TranscriptEvent]);
+    q.ingest([{ type: 'api-request', id: 'req-new-r3b', timestamp: isoAt(t + 1_300), querySource: 'repl_main_thread' } as TranscriptEvent]);
+    q.ingest([{ type: 'assistant', uuid: 'r3b-wake-final', timestamp: isoAt(t + 1_400), isSidechain: false,
+      message: { id: 'w1', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'All done.' }] } } as TranscriptEvent]);
+
+    const ready = q.drainEmittable({ explicitTerminalOnly: true });
+    const wake = ready.find(turn => turn.isBackgroundWake);
+    expect(wake).toMatchObject({
+      isBackgroundWake: true,
+      replyAnchorTurnId: 'om_r3_request_boundary',
+      terminalOutcome: { status: 'completed' },
+    });
+    expect(wake?.assistantUuids).toEqual(['r3b-wake-final']);
+  });
+
+  it.each([
+    ['Stop hook feedback', {
+      type: 'user', uuid: 'w-hook-feedback', isMeta: true,
+      message: { role: 'user', content: 'Stop hook feedback: rewrite the answer.' },
+    }],
+    ['continuation attachment', {
+      type: 'attachment', uuid: 'w-hook-attachment',
+      attachment: { type: 'hook_blocking_error', hookEvent: 'Stop', hookName: 'Stop' },
+    }],
+    ['blocking summary', {
+      type: 'system', subtype: 'stop_hook_summary', uuid: 'w-hook-summary',
+      preventedContinuation: false, hookAdditionalContext: ['Continue.'],
+    }],
+  ] satisfies [string, TranscriptEvent][])(
+    'pre-text wake clears the buffered tool identity at the %s boundary before headless synthesis',
+    (_label, hookEv) => {
+      // The wake is armed but has no visible text yet (collecting === null);
+      // the split tool response identity lives on pendingBackgroundWake. A
+      // Stop-hook forced continuation is a response boundary there too: the
+      // buffered id must be dropped so the same-id final synthesises a
+      // settleable headless wake turn instead of sticking to the old tool.
+      const q = new BridgeTurnQueue();
+      markLark(q, 'om_r5_wake_hook', '盯一下后台任务');
+      const t = Date.now();
+      const isoAt = (ms: number) => new Date(ms).toISOString();
+      q.ingest([
+        user('r5-launch-user', '盯一下后台任务', isoAt(t)),
+        { type: 'assistant', uuid: 'r5-launch-tool', timestamp: isoAt(t + 10), isSidechain: false,
+          message: { role: 'assistant', stop_reason: 'tool_use',
+            content: [{ type: 'tool_use', id: 'call-task', name: 'Bash', input: { command: 'watch' } }] } } as TranscriptEvent,
+        { type: 'user', uuid: 'r5-launch-ack', timestamp: isoAt(t + 20), isSidechain: false,
+          toolUseResult: { backgroundTaskId: 'task-r5' },
+          message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call-task', content: 'running' }] } } as TranscriptEvent,
+        { type: 'assistant', uuid: 'r5-launch-final', timestamp: isoAt(t + 30), isSidechain: false,
+          message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '已启动' }] } } as TranscriptEvent,
+      ]);
+      q.noteDurationMarkerWaitExpired();
+      q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+
+      q.ingest([{ type: 'user', uuid: 'r5-wake-notice', timestamp: isoAt(t + 1_000), isSidechain: false,
+        promptSource: 'system',
+        message: { role: 'user', content: '<task-notification>\n<task-id>task-r5</task-id>\n<status>completed</status>\n</task-notification>' } } as TranscriptEvent]);
+
+      // Text-less tool block of the wake response is buffered on the wake.
+      q.ingest([{ type: 'assistant', uuid: 'r5-wake-tool', timestamp: isoAt(t + 1_100), isSidechain: false,
+        message: { id: 'w1', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+          content: [{ type: 'tool_use', id: 'tu-tool', name: 'Bash', input: { command: 'check' } }] } } as TranscriptEvent]);
+      // Stop-hook forced continuation arrives while still pre-text.
+      q.ingest([hookEv]);
+      // The post-continuation visible final reuses message id w1.
+      q.ingest([{ type: 'assistant', uuid: 'r5-wake-final', timestamp: isoAt(t + 1_400), isSidechain: false,
+        message: { id: 'w1', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'All done.' }] } } as TranscriptEvent]);
+
+      const ready = q.drainEmittable({ explicitTerminalOnly: true });
+      const wake = ready.find(turn => turn.isBackgroundWake);
+      expect(wake).toMatchObject({
+        isBackgroundWake: true,
+        replyAnchorTurnId: 'om_r5_wake_hook',
+        terminalOutcome: { status: 'completed' },
+      });
+      expect(wake?.assistantUuids).toEqual(['r5-wake-final']);
+    },
+  );
+
+  it('holds a background wake at the idle terminalBoundary while its split tool is unresolved and keeps the final anchored', () => {
+    // R7 P2: ingest-side correlation only suppresses terminalObserved. The
+    // idle terminalBoundary drain can still pop the local isBackgroundWake
+    // headless turn mid-tool (local turns skip the non-local open-turn and
+    // Scenario3 re-attached holds). The later real final would then synthesise
+    // a fresh local-headless turn and lose isBackgroundWake/replyAnchorTurnId.
+    // The idle drain must hold the wake (bounded) through tool result -> final.
+    const q = new BridgeTurnQueue();
+    markLark(q, 'om_r7_chain', '盯一下后台任务');
+    const t = Date.now();
+    const isoAt = (ms: number) => new Date(ms).toISOString();
+    q.ingest([
+      user('r7-launch-user', '盯一下后台任务', isoAt(t)),
+      { type: 'assistant', uuid: 'r7-launch-tool', timestamp: isoAt(t + 10), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', id: 'call-task', name: 'Bash', input: { command: 'watch' } }] } } as TranscriptEvent,
+      { type: 'user', uuid: 'r7-launch-ack', timestamp: isoAt(t + 20), isSidechain: false,
+        toolUseResult: { backgroundTaskId: 'task-r7' },
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call-task', content: 'running' }] } } as TranscriptEvent,
+      { type: 'assistant', uuid: 'r7-launch-final', timestamp: isoAt(t + 30), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '已启动' }] } } as TranscriptEvent,
+    ]);
+    q.noteDurationMarkerWaitExpired();
+    q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+
+    q.ingest([{ type: 'user', uuid: 'r7-wake-notice', timestamp: isoAt(t + 1_000), isSidechain: false,
+      promptSource: 'system',
+      message: { role: 'user', content: '<task-notification>\n<task-id>task-r7</task-id>\n<status>completed</status>\n</task-notification>' } } as TranscriptEvent]);
+
+    // Text-less tool response buffered on the wake.
+    q.ingest([{ type: 'assistant', uuid: 'r7-wake-tool', timestamp: isoAt(t + 1_100), isSidechain: false,
+      message: { id: 'm1', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+        content: [{ type: 'tool_use', id: 'tu-tool', name: 'Bash', input: { command: 'check' } }] } } as TranscriptEvent]);
+    // Same-ID visible suffix synthesises the local background-wake headless turn.
+    q.ingest([{ type: 'assistant', uuid: 'r7-wake-suffix', parentUuid: 'r7-wake-tool', timestamp: isoAt(t + 1_200), isSidechain: false,
+      message: { id: 'm1', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+        content: [{ type: 'text', text: 'Checking the result.' }] } } as TranscriptEvent]);
+
+    const wakeHead = q.peek()[0];
+    expect(wakeHead).toMatchObject({ isBackgroundWake: true, replyAnchorTurnId: 'om_r7_chain' });
+    expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
+    // The screen-idle terminalBoundary drain must not pop the wake mid-tool.
+    expect(q.drainEmittable({ terminalBoundary: true })).toEqual([]);
+    expect(q.peek()[0]).toBe(wakeHead);
+
+    // Tool result resolves the pending tool; the next response final closes it.
+    q.ingest([{ type: 'user', uuid: 'r7-wake-result', parentUuid: 'r7-wake-tool', timestamp: isoAt(t + 8_000), isSidechain: false,
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-tool', content: 'ok' }] } } as TranscriptEvent]);
+    q.ingest([{ type: 'assistant', uuid: 'r7-wake-final', parentUuid: 'r7-wake-result', timestamp: isoAt(t + 8_200), isSidechain: false,
+      message: { id: 'm2', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'All done.' }] } } as TranscriptEvent]);
+
+    const ready = q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+    const wake = ready.find(turn => turn.isBackgroundWake);
+    expect(wake).toMatchObject({
+      isBackgroundWake: true,
+      replyAnchorTurnId: 'om_r7_chain',
+      terminalOutcome: { status: 'completed' },
+    });
+    expect(wake?.assistantUuids).toEqual(['r7-wake-suffix', 'r7-wake-final']);
+  });
+
+  it('reconciles a pre-text tool result against the armed wake buffer before suffix synthesis', () => {
+    // When the tool result lands while the wake is still in its text-less
+    // pre-text phase, its tool id must leave the wake buffer so the headless
+    // turn synthesised from the later same-response suffix does not inherit a
+    // stale unmatched-tool count.
+    const q = new BridgeTurnQueue();
+    markLark(q, 'om_r3_result_align', '盯一下后台任务');
+    const t = Date.now();
+    const isoAt = (ms: number) => new Date(ms).toISOString();
+    q.ingest([
+      user('r3c-launch-user', '盯一下后台任务', isoAt(t)),
+      { type: 'assistant', uuid: 'r3c-launch-tool', timestamp: isoAt(t + 10), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', id: 'call-task', name: 'Bash', input: { command: 'watch' } }] } } as TranscriptEvent,
+      { type: 'user', uuid: 'r3c-launch-ack', timestamp: isoAt(t + 20), isSidechain: false,
+        toolUseResult: { backgroundTaskId: 'task-r3c' },
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call-task', content: 'running' }] } } as TranscriptEvent,
+      { type: 'assistant', uuid: 'r3c-launch-final', timestamp: isoAt(t + 30), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '已启动' }] } } as TranscriptEvent,
+    ]);
+    q.noteDurationMarkerWaitExpired();
+    q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+
+    q.ingest([{ type: 'user', uuid: 'r3c-wake-notice', timestamp: isoAt(t + 1_000), isSidechain: false,
+      promptSource: 'system',
+      message: { role: 'user', content: '<task-notification>\n<task-id>task-r3c</task-id>\n<status>completed</status>\n</task-notification>' } } as TranscriptEvent]);
+    q.ingest([{ type: 'assistant', uuid: 'r3c-wake-tool', timestamp: isoAt(t + 1_100), isSidechain: false,
+      message: { id: 'w1', role: 'assistant', stop_reason: 'prohibited_content',
+        content: [{ type: 'tool_use', id: 'tu-tool', name: 'Bash', input: { command: 'check' } }] } } as TranscriptEvent]);
+    q.ingest([{ type: 'user', uuid: 'r3c-wake-result', timestamp: isoAt(t + 1_200), isSidechain: false,
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-tool', content: 'ok' }] } } as TranscriptEvent]);
+    q.ingest([{ type: 'assistant', uuid: 'r3c-wake-suffix', parentUuid: 'r3c-wake-tool', timestamp: isoAt(t + 1_300), isSidechain: false,
+      message: { id: 'w1', role: 'assistant', stop_reason: 'prohibited_content',
+        content: [{ type: 'text', text: 'Checking the result.' }] } } as TranscriptEvent]);
+
+    const head = q.peek()[0];
+    expect(head).toMatchObject({ isBackgroundWake: true, replyAnchorTurnId: 'om_r3_result_align' });
+    expect(q.getOpenTurnEvidence(head!).unmatchedToolUseCount).toBe(0);
+    expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
   });
 
   it('a wake cut by a provider error before any text lends nothing to a later headless turn (marker-writing transcript)', () => {
@@ -4763,6 +5093,115 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
     expect(q.openLiveNonLocalTurn()).toBeUndefined();
   });
 
+  it.each([true, false])('keeps later blocks of a tool response open (observed result: %s)', observedResult => {
+    const q = new BridgeTurnQueue();
+    const prompt = 'check the working directory';
+    const path = '/t/s.jsonl';
+    q.mark('om_tool_response', makeFingerprint(prompt), Date.now(), prompt);
+    q.ingest([mkUser('u1', prompt)], path);
+    const head = q.peek()[0];
+    const response = { id: 'm1', role: 'assistant', model: 'proxy-model', stop_reason: 'max_tokens' };
+
+    q.ingest([{
+      type: 'assistant', uuid: 'a_tool', parentUuid: 'u1',
+      message: { ...response, content: [{ type: 'tool_use', id: 'tu1', name: 'Bash', input: { command: 'pwd' } }] },
+    }], path);
+    q.ingest([{
+      type: 'assistant', uuid: 'a_note', parentUuid: 'a_tool',
+      message: { ...response, content: [{ type: 'text', text: 'Checking the current directory.' }] },
+    }], path);
+    expect(q.openLiveNonLocalTurn()).toBe(head);
+    expect(q.getOpenTurnEvidence(head).unmatchedToolUseCount).toBe(1);
+    expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
+
+    if (observedResult) {
+      q.ingest([mkToolResult('tr1', 'a_note', 'tu1')], path);
+      expect(q.getOpenTurnEvidence(head)).toMatchObject({ unmatchedToolUseCount: 0, awaitingPostToolAssistant: true });
+    }
+    q.ingest([{
+      type: 'assistant', uuid: 'a_final', parentUuid: observedResult ? 'tr1' : 'a_note',
+      message: { ...response, id: 'm2', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done.' }] },
+    }], path);
+    expect(head.terminalOutcome).toEqual({ status: 'completed' });
+    const ready = q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+    expect(ready).toEqual([head]);
+  });
+
+  it('accepts a terminal with a reused message ID after a new main-thread request', () => {
+    const q = new BridgeTurnQueue();
+    q.mark('om_new_request', makeFingerprint('check'), Date.now(), 'check');
+    const message = { id: 'm1', role: 'assistant', stop_reason: 'end_turn' };
+    q.ingest([
+      mkUser('u1', 'check'),
+      { type: 'assistant', uuid: 'a_tool', message: { ...message, content: [{ type: 'tool_use', id: 'tu1', name: 'Read' }] } },
+      mkToolResult('tr1', 'a_tool', 'tu1'),
+    ]);
+    const head = q.peek()[0];
+    q.ingest([{
+      type: 'assistant', uuid: 'a_suffix',
+      message: { ...message, content: [{ type: 'thinking', thinking: 'Checking.' }] },
+    }]);
+    expect(q.getOpenTurnEvidence(head).awaitingPostToolAssistant).toBe(true);
+
+    q.ingest([
+      { type: 'api-request', id: 'req2', querySource: 'repl_main_thread' },
+      { type: 'assistant', uuid: 'a_final', message: { ...message, content: [{ type: 'text', text: 'Done.' }] } },
+    ]);
+    expect(q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true })).toEqual([head]);
+    expect(head.terminalOutcome).toEqual({ status: 'completed' });
+  });
+
+  it.each([
+    ['Stop hook feedback', {
+      type: 'user', uuid: 'hook-feedback', isMeta: true,
+      message: { role: 'user', content: 'Stop hook feedback: the answer must be rewritten to include the check result.' },
+    }],
+    ['continuation attachment', {
+      type: 'attachment', uuid: 'hook-attachment',
+      attachment: { type: 'hook_blocking_error', hookEvent: 'Stop', hookName: 'Stop' },
+    }],
+    ['blocking summary', {
+      type: 'system', subtype: 'stop_hook_summary', uuid: 'hook-summary',
+      preventedContinuation: false, hookAdditionalContext: ['Continue and rewrite the final answer.'],
+    }],
+  ] satisfies [string, TranscriptEvent][])(
+    'clears the split tool response identity at the %s boundary so a reused-id final settles',
+    (_label, hookEv) => {
+      // A Stop-hook forced continuation is an explicit old-response-end /
+      // continuation-start boundary, just like api-request. Without resetting
+      // live.toolResponseId, a post-continuation final that reuses the message
+      // id is correlated as a sibling of the pre-hook tool response and the
+      // turn never reaches terminalObserved.
+      const q = new BridgeTurnQueue();
+      const prompt = 'check the working directory';
+      const path = '/t/s.jsonl';
+      q.mark('om_hook_boundary', makeFingerprint(prompt), Date.now(), prompt);
+      q.ingest([mkUser('u1', prompt)], path);
+      const head = q.peek()[0];
+      const response = { id: 'm1', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content' };
+      q.ingest([{
+        type: 'assistant', uuid: 'a_tool', parentUuid: 'u1',
+        message: { ...response, content: [{ type: 'tool_use', id: 'tu1', name: 'Bash', input: { command: 'pwd' } }] },
+      }], path);
+      q.ingest([{
+        type: 'assistant', uuid: 'a_suffix', parentUuid: 'a_tool',
+        message: { ...response, content: [{ type: 'text', text: 'Checking.' }] },
+      }], path);
+      expect(q.openLiveNonLocalTurn()).toBe(head);
+      expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
+
+      q.ingest([hookEv], path);
+      q.ingest([{
+        type: 'assistant', uuid: 'a_final',
+        message: { id: 'm1', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done.' }] },
+      }], path);
+
+      const ready = q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+      expect(ready).toEqual([head]);
+      expect(head.terminalOutcome).toEqual({ status: 'completed' });
+    },
+  );
+
   it('closes collecting turn as cancelled/user_interrupted on Esc/Ctrl-C markers without synthesising local-*', () => {
     for (const interruptEv of [
       mkUser('int1', [{ type: 'text', text: '[Request interrupted by user]' }], { parentUuid: 'a1' }),
@@ -4837,6 +5276,94 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
       expect(extra[0].isLocal).toBe(true);
     }
   });
+
+  it.each([true, false])('retains tool response identity through an unobserved close (tool already read: %s)', toolAlreadyRead => {
+    const q = new BridgeTurnQueue();
+    const path = '/t/s.jsonl';
+    q.mark('om_tool_recover', makeFingerprint('check'), Date.now(), 'check');
+    q.ingest([mkUser('u1', 'check')], path);
+    const message = { id: 'm1', role: 'assistant', stop_reason: 'prohibited_content' };
+    const tool: TranscriptEvent = {
+      type: 'assistant', uuid: 'a_tool', parentUuid: 'u1',
+      message: { ...message, content: [{ type: 'tool_use', id: 'tu1', name: 'Read' }] },
+    };
+    if (toolAlreadyRead) q.ingest([tool], path);
+    expect(q.drainEmittable({ terminalBoundary: true })[0]?.turnId).toBe('om_tool_recover');
+    if (!toolAlreadyRead) q.ingest([tool], path);
+    q.ingest([{
+      type: 'assistant', uuid: 'a_suffix', parentUuid: 'a_tool',
+      message: { ...message, content: [{ type: 'text', text: 'Checking.' }] },
+    }], path);
+
+    const reopened = q.openLiveNonLocalTurn();
+    expect(reopened?.turnId).toBe('om_tool_recover');
+    expect(q.getOpenTurnEvidence(reopened!).unmatchedToolUseCount).toBe(1);
+    expect(q.drainEmittable({ terminalBoundary: true })).toEqual([]);
+  });
+
+  it.each([
+    ['Stop hook feedback', {
+      type: 'user', uuid: 's3-hook-feedback', isMeta: true,
+      message: { role: 'user', content: 'Stop hook feedback: rewrite the answer.' },
+    }, false],
+    ['continuation attachment', {
+      type: 'attachment', uuid: 's3-hook-attachment',
+      attachment: { type: 'hook_blocking_error', hookEvent: 'Stop', hookName: 'Stop' },
+    }, true],
+    ['blocking summary', {
+      type: 'system', subtype: 'stop_hook_summary', uuid: 's3-hook-summary',
+      preventedContinuation: false, hookAdditionalContext: ['Continue.'],
+    }, true],
+  ] satisfies [string, TranscriptEvent, boolean][])(
+    'Scenario3 anchor drops the tool identity at the %s boundary so the reused-id final settles',
+    (_label, hookEv, recoversAnchor) => {
+      // Kimi R6: the bounded unobserved drain snapshots recentUnobservedTurn
+      // with toolResponseId=m1 from the original split response. A Stop-hook
+      // continuation while only the anchor exists must invalidate that id;
+      // otherwise the same-ID final recovers the Scenario3 turn and promotes
+      // the stale id, sticking the final as a tool-response sibling.
+      const q = new BridgeTurnQueue();
+      const path = '/t/s.jsonl';
+      q.mark('om_r6_s3', makeFingerprint('check'), Date.now(), 'check');
+      q.ingest([mkUser('u1', 'check')], path);
+      const message = { id: 'm1', role: 'assistant', stop_reason: 'prohibited_content' };
+      q.ingest([
+        {
+          type: 'assistant', uuid: 'a_tool', parentUuid: 'u1',
+          message: { ...message, content: [{ type: 'tool_use', id: 'tu1', name: 'Read' }] },
+        },
+        {
+          type: 'assistant', uuid: 'a_text', parentUuid: 'a_tool',
+          message: { ...message, content: [{ type: 'text', text: 'Checking.' }] },
+        },
+      ], path);
+      const popped = q.drainEmittable({ terminalBoundary: true });
+      expect(popped[0]?.turnId).toBe('om_r6_s3');
+      expect(q.openLiveNonLocalTurn()).toBeUndefined();
+
+      q.ingest([hookEv], path);
+      q.ingest([{
+        type: 'assistant', uuid: 'a_final', parentUuid: 'a_text',
+        message: { id: 'm1', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done.' }] },
+      }], path);
+
+      const ready = q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+      expect(ready).toHaveLength(1);
+      expect(ready[0].terminalOutcome).toEqual({ status: 'completed' });
+      if (recoversAnchor) {
+        // The anchor already carried trailing text at the bounded drain, so the
+        // late final restores as a `late-recovery-*` turn anchored to the
+        // original Lark turn (Scenario 3A in-place card patching).
+        expect(ready[0].turnId).toBe('late-recovery-a_final');
+        expect(ready[0].replyAnchorTurnId).toBe('om_r6_s3');
+      } else {
+        // The feedback user record is a non-tool user event that invalidates
+        // the late-recovery anchor (Wall 1); the final then synthesises a
+        // local headless turn, which still settles completed.
+        expect(ready[0].turnId.startsWith('local-headless-')).toBe(true);
+      }
+    },
+  );
 
   it('Scenario 3 re-attachment restores execution evidence and survives another idle before the final', () => {
     for (const resultFirst of [false, true]) {

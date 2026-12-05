@@ -20,6 +20,7 @@ import {
   backgroundTaskDispatchToolUseIds,
   backgroundTaskLaunches,
   backgroundTaskSettledIds,
+  claudeToolResponseId,
   hasTranscriptRole,
   isClaudeApiRequestBlob,
   isClaudeEmptyOutputContinuationEvent,
@@ -178,9 +179,10 @@ interface TrackedTask extends InterruptedBackgroundTask {
  * fire, or any main-thread assistant record; closed by Claude Code's terminal
  * record ({@link isClaudeTurnTerminalEvent}) or an Esc interrupt (a user
  * record carrying `interruptedMessageId` — the user stopped it, nothing was
- * cut off). A delivered `<task-notification>` does not open it by itself: the
- * model's reply does. That keeps a resume-time orphan notice that the model
- * never answered from reading as an interrupted turn at the next restart.
+ * cut off). Split records of a response that contains a client tool call
+ * keep the turn open. A turn triggered by a delivered `<task-notification>`
+ * opens when the model replies. An unanswered resume-time orphan notice
+ * therefore leaves the turn closed at the next restart.
  *
  * Background tasks: launches read from `toolUseResult` (Agent / Bash /
  * Monitor, see {@link backgroundTaskLaunches}) plus the legacy Agent
@@ -200,11 +202,13 @@ export function claudeInterruptedWork(
   opts: { processEndedAtMs?: number } = {},
 ): InterruptedWork {
   let turnOpen = false;
-  // True once an authoritative turn boundary (turn_duration / interrupt /
-  // halted Stop continuation) has been read for the current segment. The
-  // empty assistant `end_turn` is only provisional and does NOT set this, so
-  // the empty-output nudge can still reopen the turn in the nudge-only
-  // window; a late nudge after a duration must not.
+  /** Split-response tool correlation (this PR) for the backward scan. */
+  let toolResponseId: string | undefined;
+  /** Master #4575: true once an authoritative turn boundary (turn_duration /
+   *  interrupt / halted Stop continuation) has been read for the current
+   *  segment. The empty assistant `end_turn` is only provisional and does NOT
+   *  set this, so the empty-output nudge can still reopen the turn in the
+   *  nudge-only window; a late nudge after a duration must not. */
   let authoritativeTurnClosed = false;
   const toolUses = new Map<string, string | undefined>();
   const legacyAwaitingAck = new Map<string, string | undefined>();
@@ -260,36 +264,45 @@ export function claudeInterruptedWork(
 
     const isUser = hasTranscriptRole(ev, 'user');
     const isAssistant = hasTranscriptRole(ev, 'assistant');
-    if (isClaudeUserInterruptEvent(ev) || isClaudeStopHookStoppedContinuationEvent(ev)) {
+    if (isClaudeUserInterruptEvent(ev) || isClaudeStopHookStoppedContinuationEvent(ev) || isClaudeTurnDurationEvent(ev)) {
+      toolResponseId = undefined;
       turnOpen = false;
       authoritativeTurnClosed = true;
-    } else if (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev) || isScheduledTurnStartEvent(ev)) {
-      // A genuine new turn starts: clear the previous segment's authoritative
-      // boundary so continuation signals apply to the new turn.
-      turnOpen = true;
-      authoritativeTurnClosed = false;
-    } else if (isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)) {
-      turnOpen = true;
-    } else if (isClaudeEmptyOutputContinuationEvent(ev)) {
-      // The built-in empty-output nudge continues the same turn only from a
-      // provisional end_turn (no authoritative duration yet). After a
-      // duration/interrupt with no intervening provisional end the record
-      // is late/replayed and must not fabricate interrupted work; a tail
-      // orphan with no boundary in window leaves the flag false and stays open.
-      if (!authoritativeTurnClosed) turnOpen = true;
-    } else if (isClaudeTurnTerminalEvent(ev)) {
-      turnOpen = false;
-      if (isClaudeTurnDurationEvent(ev)) {
-        authoritativeTurnClosed = true;
-      } else {
-        // A provisional assistant end_turn is the anchor the nudge reopens
-        // from. After an older turn_duration in a multi-turn / tail-truncated
-        // scan it also marks the start of a fresh segment, so it clears the
-        // stale authoritative flag (the following nudge then reopens).
+    } else if (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev) || isScheduledTurnStartEvent(ev)
+      || isMainThreadApiRequestEvent(ev)) {
+      // A genuine new turn / scheduled fire / main-thread api request starts a
+      // fresh segment; reset the split-response identity. New human/scheduled
+      // turns also clear the previous authoritative boundary.
+      toolResponseId = undefined;
+      if (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev) || isScheduledTurnStartEvent(ev)) {
         authoritativeTurnClosed = false;
       }
-    } else if (isAssistant) {
       turnOpen = true;
+    } else if (isClaudeStopHookContinuationEvent(ev)) {
+      // Stop-hook forced continuation begins a new response (feedback,
+      // continuation attachment, or blocking summary); reset the split-response
+      // identity so a reused-id final is judged as the continuation's terminal.
+      toolResponseId = undefined;
+      turnOpen = true;
+    } else if (isClaudeEmptyOutputContinuationEvent(ev)) {
+      // Master #4575: the built-in empty-output nudge continues the same turn
+      // only from a provisional end_turn (no authoritative duration yet). After
+      // a duration/interrupt with no intervening provisional end the record is
+      // late/replayed and must not fabricate interrupted work; a tail orphan
+      // with no boundary in window leaves the flag false and stays open.
+      if (!authoritativeTurnClosed) turnOpen = true;
+    } else if (isAssistant) {
+      toolResponseId = claudeToolResponseId(ev, toolResponseId);
+      turnOpen = toolResponseId !== undefined || !isClaudeTurnTerminalEvent(ev);
+      // Keep the split-response correlation as the routing authority for
+      // assistant records (this PR); mirror master's authoritative-boundary
+      // bookkeeping: duration closes authoritatively, a provisional end_turn
+      // is the anchor the empty-output nudge reopens from.
+      if (isClaudeTurnDurationEvent(ev)) {
+        authoritativeTurnClosed = true;
+      } else if (isClaudeTurnTerminalEvent(ev)) {
+        authoritativeTurnClosed = false;
+      }
     }
 
     if (isAssistant && Array.isArray(ev.message?.content)) {

@@ -8639,7 +8639,7 @@ async function readCardUsageSnapshotForSend(
       let botCliId: CliId | undefined;
       try { botCliId = larkAppId ? getBot(larkAppId).config.cliId : undefined; } catch { /* sandbox / unknown bot */ }
       const resolvedCliId = (session.cliId ?? session.adoptedFrom?.cliId ?? botCliId ?? 'unknown') as CliId | 'unknown';
-      if (resolvedCliId === 'claude-code' || resolvedCliId === 'antigravity') {
+      if (cliReportsStatuslineQuota(resolvedCliId)) {
         const launchGen = process.env.BOTMUX_STATUSLINE_GEN?.trim() || undefined;
         const snap = readStatuslineSnapshot(resolveDataDir(), session.sessionId, { launchGen });
         const observedModel = snapshot.tokens?.model?.trim();
@@ -12049,6 +12049,7 @@ import { getSessionUsageSnapshot } from './core/cost-calculator.js';
 import { normalizeCardUsageSnapshot } from './cli/card-usage-normalize.js';
 import {
   classifyStatuslineClaudeSession,
+  cliReportsStatuslineQuota,
   isStatuslineModelCompatible,
   readStatuslineSnapshot,
   shouldSuppressStaleTranscriptContext,

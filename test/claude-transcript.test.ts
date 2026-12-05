@@ -36,6 +36,7 @@ import {
   isTranscriptRateLimitEvent,
   transcriptFilesSignature,
   classifyClaudeTerminalEvent,
+  isClaudeTurnTerminalEvent,
   isSyntheticNoModelReplyEvent,
   apiErrorMessageText,
   claudeGoalAbortNotice,
@@ -370,6 +371,30 @@ describe('synthetic no-model-reply records', () => {
 });
 
 describe('classifyClaudeTerminalEvent', () => {
+  it.each(['prohibited_content', 'end_turn', 'stop_sequence'])('keeps client tool calls open with stop_reason=%s', stopReason => {
+    const call: TranscriptEvent = {
+      type: 'assistant',
+      message: {
+        role: 'assistant', model: 'proxy-model', stop_reason: stopReason,
+        content: [{ type: 'text', text: 'Checking.' }, { type: 'tool_use', id: 'call_1', name: 'Bash' }],
+      },
+    };
+    expect(classifyClaudeTerminalEvent(call)).toBeUndefined();
+  });
+
+  it('honors structured errors and terminal responses containing server-side tool blocks', () => {
+    const call: TranscriptEvent = {
+      type: 'assistant',
+      message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'tool_use', id: 'call_1', name: 'Bash' }] },
+    };
+    expect(isClaudeTurnTerminalEvent({ ...call, isApiErrorMessage: true })).toBe(true);
+    expect(isClaudeTurnTerminalEvent({ ...call, apiErrorStatus: 429 })).toBe(true);
+    expect(classifyClaudeTerminalEvent({
+      type: 'assistant',
+      message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'server_tool_use', id: 'srv_1', name: 'web_search' }] },
+    })).toEqual({ status: 'completed' });
+  });
+
   it('classifies the observed unknown + unexpected EOF fixture as retryable failure', () => {
     const ev: TranscriptEvent = {
       type: 'assistant',

@@ -69,6 +69,7 @@ import {
   QUOTA_FALLBACK_TURN_PREFIX,
   startQuotaFallbackChainSwitch,
 } from '../src/core/quota-fallback-chain-switch.js';
+import { STATED_RESET_EXHAUSTED_MIN_WAIT_MS } from '../src/utils/cli-usage-limit.js';
 
 const APP = 'cli_chainsource';
 const TURN = 'om_interrupted';
@@ -519,6 +520,8 @@ describe('quota fallback chain switch', () => {
         expect(startQuotaFallbackChainSwitch(ds, { ...first.args, sourceTurnId: retryTurn })).toBe(true);
       }
       expect(delays).toEqual([30_000, 60_000, 120_000, 240_000, 480_000]);
+      // A stated reset shorter than this whole retry run must stay transient.
+      expect(STATED_RESET_EXHAUSTED_MIN_WAIT_MS).toBeGreaterThanOrEqual(delays.reduce((sum, d) => sum + d, 0));
       expect(killWorkerMock).toHaveBeenCalledTimes(0);
       await vi.advanceTimersByTimeAsync(0);
       await vi.runOnlyPendingTimersAsync();

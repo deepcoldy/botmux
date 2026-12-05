@@ -186,6 +186,7 @@ import { cliSupportsNativeUsage, resolveSessionTranscriptPath } from '../service
 import { confirmCodexModelLaunch, confirmCodexModelPinApplication, readCodexModelLaunchReceipt, readCodexModelSettingsCursor, refreshCodexModelSelection, recordCodexModelLaunch, resetCodexModelSelection, supportsCodexModelSelection } from '../services/codex-model-selection.js';
 import {
   classifyStatuslineClaudeSession,
+  cliReportsStatuslineQuota,
   isStatuslineModelCompatible,
   readStatuslineSnapshot,
   shouldSuppressStaleTranscriptContext,
@@ -959,7 +960,7 @@ function readDaemonSessionUsageSnapshot(
     // 校验启动代际时间下界（statuslineNotBeforeMs）与当前期望模型兼容性，避免切换模型后
     // 新 CLI 尚未产出帧时继续展示旧模型周额度。独立 try/catch：快照读取失败不能拖垮
     // transcript 用量。无文件 / 陈旧 / 模型不匹配 ⇒ 不带 key，卡片与无 statusline 时逐字节相同。
-    if (resolvedCliId === 'claude-code' || resolvedCliId === 'antigravity') {
+    if (cliReportsStatuslineQuota(resolvedCliId)) {
       try {
         const snap = readStatuslineSnapshot(config.session.dataDir, ds.session.sessionId, {
           notBefore: ds.statuslineNotBeforeMs,
