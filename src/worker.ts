@@ -1177,17 +1177,12 @@ import { AsyncSerialQueue } from './utils/async-serial-queue.js';
 import { type CodexAuthSyncMode } from './services/codex-auth-sync.js';
 import {
   CLAUDE_AUTH_OVERRIDE_ENV_KEYS,
-  claudeAuthOverrideKeys,
-  claudeAuthOverridesInSettingsLayers,
-  claudeStateAuthOverrides,
   planCredentialSource,
   credentialSourceForcesBotHome,
-  mergePreservedClaudeCredentialKeys,
-  nonAccountClaudeCredentialKeys,
-  purgeClaudeKeychainCredential,
+  preflightClaudeCredentialSource,
+  provisionClaudeCredentialSourceForColdSpawn,
   readCredentialSource,
   readCredentialSourceStamp,
-  reconcileClaudeAccountState,
   writeCredentialSourceStamp,
   writeFileAtomic0600,
 } from './services/cli-credential-source.js';
@@ -43054,7 +43049,7 @@ async function spawnCliBody(
       return source === protectedRoot || source.startsWith(protectedRoot + '/') || protectedRoot.startsWith(source + '/');
     })) throw new Error('Model credential source overlaps a protected ByteCloud root');
   }
-  const credentialSourceFiles = credentialSourcePlan.kind === 'copy'
+  let credentialSourceFiles = credentialSourcePlan.kind === 'copy'
     ? (() => {
         try {
           return readCredentialSource(credentialSourcePlan.sourceDir, credentialSourcePlan.family);
@@ -43063,6 +43058,7 @@ async function spawnCliBody(
         }
       })()
     : undefined;
+  let credentialSourcePreflight: ReturnType<typeof preflightClaudeCredentialSource> | undefined;
   if (isolatedCodexHomeRequested && !willRedirectCliData) {
     const reason = cfg.wrapperCli
       ? 'wrapperCli cannot guarantee CODEX_HOME propagation'
@@ -43173,11 +43169,10 @@ async function spawnCliBody(
     if (isClaudeFam) claudeDataDir = join(isolationBotHome, 'claude');
     // Provision the per-bot config dir (auth + onboarding/trust seed + hooks for claude;
     // auth/config copy for codex/atomcode) so the CLI starts fully set up under the sandbox.
-    // Every writer of the per-bot data root runs inside one closure: in
-    // credential-source mode it is serialized per bot (sibling sessions share
-    // <BOT_HOME>/claude), so a concurrent spawn cannot re-install a stale
-    // snapshot (shared oauthAccount / primaryApiKey) after this one's
-    // reconcile, and the post-check below sees the final state.
+    // General per-bot provisioning is serialized here. The credential-source
+    // stage deliberately runs LATER under the same per-bot lock, after the
+    // persistent-pane decision proves this is a cold spawn; a warm reattach
+    // must not purge or replace the login still used by the live CLI.
     const botHome = isolationBotHome;
     const adapter = cliAdapter;
     const provisionBotHome = (): void => {
@@ -43195,54 +43190,16 @@ async function spawnCliBody(
         atomcodeHostSourceDir,
       );
       if (credentialSourceFiles && claudeDataDir) {
-        // Outside provisionIsolatedBotHome's best-effort catch on purpose: a
-        // failed copy must stop the spawn, not leave an older (possibly shared-
-        // account) credential in place. Atomic 0600 replace: never writes
-        // through a planted leaf symlink, never keeps a loose mode.
-        let keychainPreserved: Record<string, unknown> = {};
-        let keychainRefusal: string | undefined;
-        if (!sandboxRequested) {
-          // An unsandboxed claude on macOS prefers its keychain copy over the
-          // file (see purgeClaudeKeychainCredential): drop it so the copy below
-          // is the login the CLI starts with. Key = the CLAUDE_CONFIG_DIR value
-          // passed to the child (unsandboxed → claudeDataDir, not realpath'd).
-          // Non-account state (mcpOAuth…) is kept from the current file and the
-          // keychain item: a sibling reattach after an earlier purge finds it
-          // only in the file, which this loop is about to overwrite.
-          let current = '';
-          try { current = readFileSync(join(claudeDataDir, '.credentials.json'), 'utf-8'); } catch { /* none yet */ }
-          const childUser = typeof cfg.env?.USER === 'string'
-            ? cfg.env.USER
-            : cfg.envUnset?.includes('USER') ? (() => { try { return userInfo().username; } catch { return undefined; } })() : undefined;
-          const purge = purgeClaudeKeychainCredential(claudeDataDir, { account: childUser });
-          keychainPreserved = {
-            ...nonAccountClaudeCredentialKeys(current),
-            ...(purge.kind === 'deleted' || purge.kind === 'failed' ? purge.preserved : {}),
-          };
-          if (purge.kind === 'deleted') {
-            log(`[credentials-source] removed ${purge.count} stale keychain login(s) "${purge.service}"`);
-          } else if (purge.kind === 'failed') {
-            // A keychain this process cannot read is equally closed to the CLI
-            // it spawns; anything else could leave the old login in charge.
-            // Refuse only after the files are written, so whatever was read
-            // out of a partly deleted item is not lost.
-            if (!purge.unreachable) {
-              keychainRefusal = `[credentials-source] refusing to start bot ${cfg.larkAppId}: could not remove keychain login `
-                + `"${purge.service}" that would shadow ${credentialSourceDir}: ${purge.detail}`;
-            } else {
-              log(`[credentials-source] WARN keychain unavailable, left "${purge.service}" as is: ${purge.detail}`);
-            }
-          }
-        }
-        for (const [name, raw] of Object.entries(credentialSourceFiles)) {
-          const merged = name === '.credentials.json' ? mergePreservedClaudeCredentialKeys(raw, keychainPreserved) : raw;
-          const body = assistantUserHomeDir !== undefined && name === '.credentials.json' ? stripRefreshToken(merged) : merged;
-          writeFileAtomic0600(join(claudeDataDir, name), `${body}\n`);
-        }
-        if (keychainRefusal) throw new Error(keychainRefusal);
-        // The per-bot .claude.json was seeded once from the global state: align
-        // its account identity with the source and drop any API-key login.
-        reconcileClaudeAccountState(join(claudeDataDir, '.claude.json'), credentialSourceDir!);
+        // Refuse malformed source/state and every auth override BEFORE any
+        // persistent-pane teardown. This is read-only: only the final cold
+        // publication may reconcile state, purge keychain or copy credentials.
+        credentialSourcePreflight = preflightClaudeCredentialSource({
+          sourceDir: credentialSourceDir!,
+          claudeDataDir,
+          workingDir: cfg.workingDir,
+          larkAppId: cfg.larkAppId,
+        });
+        credentialSourceFiles = credentialSourcePreflight.sourceFiles;
       }
       if (isClaudeFam && effectiveReadyHookInstall) {
         effectiveReadyHookInstall = {
@@ -43261,25 +43218,6 @@ async function spawnCliBody(
           mcpGateway: { ...adapter.mcpGateway, configPath: isolatedConfigPath },
         });
         if (report.warning) log(`[mcp-gateway] WARN ${report.warning}`);
-      }
-      if (credentialSourceFiles && claudeDataDir) {
-        // Post-condition, independent of the (best-effort) settings merge: no
-        // auth override may remain where the CLI reads it.
-        const overrides = [
-          ...claudeAuthOverridesInSettingsLayers({
-            userSettingsPath: join(claudeDataDir, 'settings.json'),
-            workingDir: cfg.workingDir,
-          }),
-          ...claudeStateAuthOverrides(join(claudeDataDir, '.claude.json')).map((k) => `.claude.json:${k}`),
-          ...claudeAuthOverrideKeys(process.env).map((k) => `worker env:${k}`),
-        ];
-        if (overrides.length) {
-          throw new Error(
-            `[credentials-source] refusing to start bot ${cfg.larkAppId}: auth overrides would bypass `
-            + `${credentialSourceDir}: ${overrides.join(', ')}`,
-          );
-        }
-        log(`[credentials-source] copied ${Object.keys(credentialSourceFiles).join(', ')} from ${credentialSourceDir}`);
       }
     };
     if (credentialSourceFiles || isAtomcode) {
@@ -43856,8 +43794,8 @@ async function spawnCliBody(
   if (willReattachPersistent && persistentSessionName && effectiveBackendType !== 'pty') {
     const launchedWith = readCredentialSourceStamp(config.session.dataDir, cfg.sessionId);
     const envPolicyChanged = envPolicyRequiresColdStart(readEnvPolicyStamp(config.session.dataDir, cfg.sessionId), cfg.envPolicy);
-    if (launchedWith !== (credentialSourceDir ?? null) || envPolicyChanged) {
-      log(`[credentials-source] persistent pane ${cfg.sessionId} has a different credential source or environment policy — killing + cold-spawning`);
+    if (launchedWith !== (credentialSourceDir ?? null) || envPolicyChanged || credentialSourcePreflight?.requiresColdStart) {
+      log(`[credentials-source] persistent pane ${cfg.sessionId} has a different credential source, environment policy or API-key login — killing + cold-spawning`);
       // Only an authoritative `missing` proves the old-account CLI is gone.
       retireSelectedPersistentPane(persistentSessionName, `[credentials-source] refusing to start session ${cfg.sessionId}`);
     }
@@ -43876,12 +43814,10 @@ async function spawnCliBody(
     retireSelectedPersistentPane(persistentSessionName, `Refusing unauthenticated Codex App reattach for session ${cfg.sessionId}`);
   }
 
-  // Record which credential source this CLI generation launches with, before
-  // spawn, so the next worker's reattach gate above can compare. A reattach
-  // keeps the existing record (it was verified equal).
-  if (!willReattachPersistent) {
-    writeCredentialSourceStamp(config.session.dataDir, cfg.sessionId, credentialSourceDir);
-  }
+  // Record which credential source this CLI generation launches with. The write
+  // is deferred until final validation/publication succeeds, so a late refusal
+  // cannot leave a new stamp describing a generation that never launched. A
+  // verified reattach keeps the existing record.
 
   // ── TRAE shared-cache runtime gate ────────────────────────────────────────
   // Every managed TRAE spawn that can write <TRAE_HOME>/skills/.system must be
@@ -48011,6 +47947,30 @@ async function spawnCliBody(
           sandboxDirectCliIdentityAtSpawn = undefined;
           sandboxWrapperExecutableIdentityAtSpawn = undefined;
         }
+        // Publish credentials at the last host-side point before backend.spawn.
+        // A warm reattach is read-only; a cold spawn re-takes the per-bot lock,
+        // reconciles state, then purges/copies. Backends receiving
+        // expectedReattach must reject a late outcome flip instead of launching
+        // a fresh CLI with credentials prepared only for reattach (or vice versa).
+        if (credentialSourceFiles && claudeDataDir) {
+          provisionClaudeCredentialSourceForColdSpawn({
+            willReattachPersistent,
+            sourceDir: credentialSourceDir!,
+            sourceFiles: credentialSourceFiles,
+            state: credentialSourcePreflight!.state,
+            claudeDataDir,
+            provisionLock: join(config.session.dataDir, 'credentials-source', `${cfg.larkAppId}.provision`),
+            sandboxRequested,
+            larkAppId: cfg.larkAppId,
+            perBotEnv: cfg.env,
+            envUnset: cfg.envUnset,
+            stripRefreshTokenInCopy: assistantUserHomeDir !== undefined,
+            log,
+          });
+        }
+        if (!willReattachPersistent) {
+          writeCredentialSourceStamp(config.session.dataDir, cfg.sessionId, credentialSourceDir);
+        }
         backend.spawn(spawnBin, spawnArgs, {
           cwd: spawnCwd,
           cols: PTY_COLS,
@@ -48031,6 +47991,7 @@ async function spawnCliBody(
           paneLaunchDir: paneLaunchDir(config.session.dataDir, cfg.sessionId),
           strictEnv: cfg.envPolicy?.mode === 'strict',
           strictEnvReattach: willReattachPersistent,
+          ...(credentialSourceFiles ? { expectedReattach: willReattachPersistent } : {}),
           remoteResumeMode: cfg.remoteResumeMode,
           // spawnBin may now be a launch wrapper (session scope / wrapperCli /
           // credential sandbox); the Herdr facade still needs the real CLI name.

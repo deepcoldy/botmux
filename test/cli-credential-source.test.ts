@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -8,10 +8,14 @@ import {
   credentialSourceForcesBotHome,
   normalizeCredentialsSourceDir,
   planCredentialSource,
+  planClaudeAccountStateReconciliation,
+  preflightClaudeCredentialSource,
+  provisionClaudeCredentialSourceForColdSpawn,
   mergePreservedClaudeCredentialKeys,
   nonAccountClaudeCredentialKeys,
   purgeClaudeKeychainCredential,
   readCredentialSource,
+  writeFileAtomic0600,
 } from '../src/services/cli-credential-source.js';
 import { parseBotConfigsFromText } from '../src/bot-registry.js';
 
@@ -304,16 +308,20 @@ describe('fail-closed hardening: settings layers, parent directory, temp cleanup
   });
 });
 
-describe('reconcileClaudeAccountState', () => {
+describe('planClaudeAccountStateReconciliation', () => {
   const setup = async (perBot: unknown, source: string | null) => {
-    const { reconcileClaudeAccountState } = await import('../src/services/cli-credential-source.js');
     const src = account(null);
     mkdirSync(join(src, 'claude'), { recursive: true });
     if (source !== null) writeFileSync(join(src, 'claude', '.claude.json'), source);
     const botDir = account(null);
     const state = join(botDir, '.claude.json');
     if (perBot !== undefined) writeFileSync(state, typeof perBot === 'string' ? perBot : JSON.stringify(perBot));
-    return { run: () => reconcileClaudeAccountState(state, src), state, src };
+    return {
+      run: () => planClaudeAccountStateReconciliation(state, src).commit(),
+      plan: () => planClaudeAccountStateReconciliation(state, src),
+      state,
+      src,
+    };
   };
   const read = async (p: string) => JSON.parse((await import('node:fs')).readFileSync(p, 'utf-8'));
   const seeded = {
@@ -367,15 +375,238 @@ describe('reconcileClaudeAccountState', () => {
     expect(await read(t.state)).toEqual({ oauthAccount: { emailAddress: 'b@b' } });
   });
 
-  it('claudeStateAuthOverrides flags an API-key login', async () => {
-    const { claudeStateAuthOverrides } = await import('../src/services/cli-credential-source.js');
-    const d = account(null);
-    const p = join(d, 's.json');
-    expect(claudeStateAuthOverrides(p)).toEqual([]);
-    writeFileSync(p, JSON.stringify({ primaryApiKey: 'sk' }));
-    expect(claudeStateAuthOverrides(p)).toEqual(['primaryApiKey']);
-    writeFileSync(p, 'nope');
-    expect(claudeStateAuthOverrides(p)).toEqual(['<unreadable>']);
+  it('keeps the existing state byte-for-byte unchanged until commit', async () => {
+    const t = await setup(seeded, JSON.stringify({ oauthAccount: { emailAddress: 'b@b' } }));
+    const before = readFileSync(t.state, 'utf-8');
+    const planned = t.plan();
+    expect(readFileSync(t.state, 'utf-8')).toBe(before);
+    planned.commit();
+    expect((await read(t.state)).oauthAccount).toEqual({ emailAddress: 'b@b' });
+  });
+});
+
+describe('Claude credential-source preflight + cold publication', () => {
+  function fixture() {
+    const sourceDir = account(VALID);
+    writeFileSync(join(sourceDir, 'claude', '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: 'b@b' } }));
+    const botDir = account(JSON.stringify({
+      claudeAiOauth: { accessToken: 'live-at', refreshToken: 'live-rt' },
+      mcpOAuth: { fromFile: true },
+    }));
+    const claudeDataDir = join(botDir, 'claude');
+    const credentialPath = join(claudeDataDir, '.credentials.json');
+    const statePath = join(claudeDataDir, '.claude.json');
+    writeFileSync(statePath, JSON.stringify({ oauthAccount: { emailAddress: 'old@a' }, projects: { '/w': {} } }));
+    const workingDir = join(botDir, 'work');
+    mkdirSync(workingDir);
+    let keychain: string | null = JSON.stringify({
+      claudeAiOauth: { accessToken: 'new-live-at', refreshToken: 'new-live-rt' },
+      mcpOAuth: { fromKeychain: true },
+    });
+    let onFirstDelete: (() => void) | undefined;
+    let failFirstDelete = false;
+    const calls: string[][] = [];
+    const options: Parameters<typeof provisionClaudeCredentialSourceForColdSpawn>[0] = {
+      willReattachPersistent: false,
+      sourceDir,
+      sourceFiles: readCredentialSource(sourceDir, 'claude'),
+      state: { sourceIdentity: 'null', hasPrimaryApiKey: false, commit: () => { throw new Error('preflight not run'); } },
+      claudeDataDir,
+      provisionLock: join(botDir, 'locks', 'cli_test.provision'),
+      sandboxRequested: false,
+      larkAppId: 'cli_test',
+      perBotEnv: { USER: 'u' },
+      log: () => {},
+      keychain: {
+        platform: 'darwin',
+        run: (args) => {
+          calls.push(args);
+          if (args[0] === 'find-generic-password') {
+            return keychain === null ? { status: 44 } : { status: 0, stdout: keychain };
+          }
+          if (keychain === null) return { status: 44 };
+          if (failFirstDelete) return { status: 1, stderr: 'injected delete failure' };
+          keychain = null;
+          onFirstDelete?.();
+          onFirstDelete = undefined;
+          return { status: 0 };
+        },
+      },
+    };
+    const preflightOptions: Parameters<typeof preflightClaudeCredentialSource>[0] = {
+      sourceDir,
+      claudeDataDir,
+      workingDir,
+      larkAppId: 'cli_test',
+      workerEnv: { USER: 'u' },
+      managedSettingsPaths: [],
+    };
+    return {
+      options, preflightOptions, calls, sourceDir, credentialPath, statePath, workingDir,
+      keychain: () => keychain,
+      setReattach: (value: boolean) => { options.willReattachPersistent = value; },
+      onFirstDelete: (fn: () => void) => { onFirstDelete = fn; },
+      failFirstDelete: () => { failFirstDelete = true; },
+      run: () => {
+        const prepared = preflightClaudeCredentialSource(preflightOptions);
+        options.sourceFiles = prepared.sourceFiles;
+        options.state = prepared.state;
+        if (prepared.requiresColdStart) options.willReattachPersistent = false;
+        provisionClaudeCredentialSourceForColdSpawn(options);
+      },
+      readCredential: () => readFileSync(credentialPath, 'utf-8'),
+      readState: () => readFileSync(statePath, 'utf-8'),
+      writeState: (value: unknown) => writeFileSync(statePath, typeof value === 'string' ? value : JSON.stringify(value)),
+    };
+  }
+
+  it('a verified warm reattach does not call security or change credential/state files', () => {
+    const f = fixture();
+    f.setReattach(true);
+    const before = { credential: f.readCredential(), state: f.readState(), keychain: f.keychain() };
+    f.run();
+    expect(f.calls).toEqual([]);
+    expect({ credential: f.readCredential(), state: f.readState(), keychain: f.keychain() }).toEqual(before);
+  });
+
+  it('a final cold decision (including the stamp-mismatch path) still purges and publishes', () => {
+    const f = fixture();
+    f.writeState({ oauthAccount: { emailAddress: 'old@a' }, primaryApiKey: 'old-key', projects: { '/w': {} } });
+    f.run();
+    expect(f.keychain()).toBeNull();
+    expect(f.calls.filter(a => a[0] === 'delete-generic-password')).toHaveLength(2);
+    expect(JSON.parse(f.readCredential())).toEqual({
+      ...JSON.parse(VALID),
+      mcpOAuth: { fromKeychain: true },
+    });
+    expect(JSON.parse(f.readState())).toEqual({ oauthAccount: { emailAddress: 'b@b' }, projects: { '/w': {} } });
+  });
+
+  it('an actual primaryApiKey turns an early warm prediction into cold reconciliation', () => {
+    const f = fixture();
+    f.setReattach(true);
+    f.writeState({ oauthAccount: { emailAddress: 'other@a' }, primaryApiKey: 'sk-other', projects: { '/w': {} } });
+    f.run();
+    expect(f.options.willReattachPersistent).toBe(false);
+    expect(f.calls.filter(a => a[0] === 'delete-generic-password')).toHaveLength(2);
+    expect(JSON.parse(f.readState())).toEqual({ oauthAccount: { emailAddress: 'b@b' }, projects: { '/w': {} } });
+    expect(JSON.parse(f.readCredential()).claudeAiOauth.accessToken).toBe('at-b');
+  });
+
+  it('a primaryApiKey arriving at the verification read also forces cold reconciliation', () => {
+    const f = fixture();
+    f.setReattach(true);
+    f.preflightOptions.onSourceRead = (stage) => {
+      if (stage !== 'verify') return;
+      f.preflightOptions.onSourceRead = undefined;
+      f.writeState({ oauthAccount: { emailAddress: 'other@a' }, primaryApiKey: 'sk-late', projects: { '/w': {} } });
+    };
+    f.run();
+    expect(f.options.willReattachPersistent).toBe(false);
+    expect(JSON.parse(f.readState())).toEqual({ oauthAccount: { emailAddress: 'b@b' }, projects: { '/w': {} } });
+    expect(JSON.parse(f.readCredential()).claudeAiOauth.accessToken).toBe('at-b');
+  });
+
+  it.each([['cold', false], ['warm', true]])('an auth-override %s refusal happens before any security call or file mutation', (_kind, reattach) => {
+    const f = fixture();
+    f.setReattach(reattach);
+    mkdirSync(join(f.workingDir, '.claude'));
+    writeFileSync(join(f.workingDir, '.claude', 'settings.json'), JSON.stringify({ env: { ANTHROPIC_API_KEY: 'project-key' } }));
+    const before = { credential: f.readCredential(), state: f.readState(), keychain: f.keychain() };
+    expect(f.run).toThrow(/auth overrides would bypass/);
+    expect(f.calls).toEqual([]);
+    expect({ credential: f.readCredential(), state: f.readState(), keychain: f.keychain() }).toEqual(before);
+  });
+
+  it('a purge refusal writes the source credential but does not publish source account state', () => {
+    const f = fixture();
+    f.failFirstDelete();
+    const before = { state: f.readState(), keychain: f.keychain() };
+    expect(f.run).toThrow(/could not remove keychain login/);
+    expect(f.keychain()).toBe(before.keychain);
+    expect(f.readState()).toBe(before.state);
+    expect(JSON.parse(f.readCredential()).claudeAiOauth.accessToken).toBe('at-b');
+  });
+
+  it.each([['cold', false], ['warm', true]])('a malformed source .claude.json %s refusal happens before any security call or file mutation', (_kind, reattach) => {
+    const f = fixture();
+    f.setReattach(reattach);
+    writeFileSync(join(f.sourceDir, 'claude', '.claude.json'), '{broken');
+    const before = { credential: f.readCredential(), state: f.readState(), keychain: f.keychain() };
+    expect(f.run).toThrow(/not a JSON object/);
+    expect(f.calls).toEqual([]);
+    expect({ credential: f.readCredential(), state: f.readState(), keychain: f.keychain() }).toEqual(before);
+  });
+
+  it('retries onto one consistent account when the source changes between credential/state reads', () => {
+    const f = fixture();
+    let changed = false;
+    f.preflightOptions.onSourceRead = (stage) => {
+      if (stage !== 'snapshot' || changed) return;
+      changed = true;
+      writeFileSync(join(f.sourceDir, 'claude', '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'at-c', refreshToken: 'rt-c' } }));
+      writeFileSync(join(f.sourceDir, 'claude', '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: 'c@c' } }));
+    };
+    f.run();
+    expect(JSON.parse(f.readCredential()).claudeAiOauth.accessToken).toBe('at-c');
+    expect(JSON.parse(f.readState()).oauthAccount).toEqual({ emailAddress: 'c@c' });
+  });
+
+  it('refuses repeatedly changing source snapshots before any security call or file mutation', () => {
+    const f = fixture();
+    let generation = 0;
+    f.preflightOptions.onSourceRead = () => {
+      generation++;
+      writeFileSync(join(f.sourceDir, 'claude', '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: `at-${generation}` } }));
+      writeFileSync(join(f.sourceDir, 'claude', '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: `${generation}@x` } }));
+    };
+    const before = { credential: f.readCredential(), state: f.readState(), keychain: f.keychain() };
+    expect(f.run).toThrow(/changed repeatedly during preflight/);
+    expect(f.calls).toEqual([]);
+    expect({ credential: f.readCredential(), state: f.readState(), keychain: f.keychain() }).toEqual(before);
+  });
+
+  it.each([
+    ['changes account', JSON.stringify({ oauthAccount: { emailAddress: 'c@c' } })],
+    ['becomes malformed', '{late-broken'],
+  ])('keeps one immutable source snapshot when source state %s during purge', (_kind, contents) => {
+    const f = fixture();
+    f.onFirstDelete(() => writeFileSync(join(f.sourceDir, 'claude', '.claude.json'), contents));
+    f.run();
+    expect(JSON.parse(f.readCredential()).claudeAiOauth.accessToken).toBe('at-b');
+    expect(JSON.parse(f.readState()).oauthAccount).toEqual({ emailAddress: 'b@b' });
+  });
+
+  it('does not overwrite a live sibling state update that lands during the keychain purge', () => {
+    const f = fixture();
+    f.onFirstDelete(() => {
+      const current = JSON.parse(f.readState());
+      writeFileAtomic0600(f.statePath, `${JSON.stringify({
+        ...current,
+        generation: 'written-during-purge',
+        liveSiblingMarker: true,
+        projects: { ...current.projects, '/live-sibling': { hasTrustDialogAccepted: true } },
+      }, null, 2)}\n`);
+    });
+    f.run();
+    expect(JSON.parse(f.readState())).toMatchObject({
+      generation: 'written-during-purge',
+      liveSiblingMarker: true,
+      projects: { '/live-sibling': { hasTrustDialogAccepted: true } },
+    });
+  });
+
+  it('keeps sandboxed cold publication off security while applying assistant RT stripping', () => {
+    const f = fixture();
+    f.options.sandboxRequested = true;
+    f.options.stripRefreshTokenInCopy = true;
+    const keychain = f.keychain();
+    f.run();
+    expect(f.calls).toEqual([]);
+    expect(f.keychain()).toBe(keychain);
+    const credential = JSON.parse(f.readCredential());
+    expect(credential.claudeAiOauth.accessToken).toBe('at-b');
+    expect(credential.claudeAiOauth.refreshToken).not.toBe('rt-b');
   });
 });
 

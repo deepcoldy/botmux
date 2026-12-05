@@ -124,6 +124,22 @@ describe('ZellijBackend frozen reattach decision', () => {
     expect(args).not.toContain('attach');
   });
 
+  it('rejects a credential-source warm prediction that downgrades to fresh', () => {
+    mockedExecFileSync.mockReturnValue('' as unknown as Buffer);
+    const be = new ZellijBackend(SESSION, { ownsSession: true, isReattach: true, reattachDecision: 'frozen' });
+    expect(() => be.spawn('claude', [], { ...spawnOpts, expectedReattach: true })).toThrow(/reattach outcome changed/);
+    expect(be.isReattach).toBe(false);
+    expect(mockedPtySpawn).not.toHaveBeenCalled();
+  });
+
+  it('rejects a credential-source fresh prediction that flips to reattach', () => {
+    listSessionsReportsLive();
+    const be = new ZellijBackend(SESSION, { ownsSession: true, isReattach: false });
+    expect(() => be.spawn('claude', [], { ...spawnOpts, expectedReattach: false })).toThrow(/reattach outcome changed/);
+    expect(be.isReattach).toBe(true);
+    expect(mockedPtySpawn).not.toHaveBeenCalled();
+  });
+
   it('keeps the native wake Mod in the fresh layout after a predicted reattach is downgraded', () => {
     mockedExecFileSync.mockReturnValue('' as unknown as Buffer); // authoritative: no live sessions
     const adapter = createClaudeCodeAdapter('/usr/bin/claude');
