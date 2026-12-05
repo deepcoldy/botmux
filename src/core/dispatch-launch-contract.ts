@@ -83,7 +83,7 @@ export interface DispatchLaunchEffectiveOverride {
 export interface DispatchLaunchKickoffPayloadV1 {
   schemaVersion: typeof DISPATCH_LAUNCH_SCHEMA_VERSION;
   protocol: typeof DISPATCH_LAUNCH_PROTOCOL;
-  topicStart?: { rootMessageId: string; workingDir: string };
+  topicStart?: { rootMessageId: string; workingDir: string; shared?: true };
   title: string;
   brief: string;
   role?: string;
@@ -327,6 +327,7 @@ export const effectiveOverrideSchema = z.object({
 }).strict();
 
 const topicStartSchema = z.object({
+  shared: z.literal(true).optional(),
   rootMessageId: z.string().regex(/^om_[A-Za-z0-9_-]{1,128}$/),
   workingDir: controlledString(DISPATCH_LAUNCH_CONTROL_LIMITS.workingDirChars),
 }).strict();

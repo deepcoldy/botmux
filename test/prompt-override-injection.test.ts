@@ -6,8 +6,10 @@ import { join } from 'node:path';
 import { buildBotmuxSystemPromptText, buildBotmuxShellHints } from '../src/adapters/cli/shared-hints.js';
 import { registerPromptOverrideResolver } from '../src/skills/effective-builtins.js';
 import { setPromptOverrideResolver, t } from '../src/i18n/index.js';
+import { escapeXmlTagLikeTokens } from '../src/utils/xml.js';
 import {
   setPromptOverride,
+  setSkillDisabled,
   setCustomizationEnabled,
   resetAllToFactory,
   invalidateCustomizationCache,
@@ -90,5 +92,23 @@ describe('prompt-override resolver wired into t() (RED LINE)', () => {
     // Must not throw; returns the shipped dictionary value.
     expect(() => t('ai.routing.intro', undefined, 'zh')).not.toThrow();
     expect(t('ai.routing.intro', undefined, 'zh')).toContain('botmux send');
+  });
+});
+
+describe('botmux-send skill availability in transcript routing', () => {
+  it.each(['zh', 'en'] as const)('falls back to the complete blocker flow when the send skill is disabled in %s', locale => {
+    setSkillDisabled('botmux-send', true);
+    invalidateCustomizationCache();
+
+    const system = buildBotmuxSystemPromptText({ locale, cliId: 'grok', replyDelivery: 'transcript' });
+    const nativeShell = buildBotmuxShellHints(locale, false, 'transcript', 'codex').join('\n');
+    const noNativeShell = buildBotmuxShellHints(locale, false, 'transcript', 'hermes', { hasNativeSkillChannel: false }).join('\n');
+    for (const prompt of [system, nativeShell, noNativeShell]) {
+      expect(prompt).toContain('botmux send --attention');
+      expect(prompt).toContain(t('ai.routing.human_blocker_transcript_finish', undefined, locale));
+      expect(prompt).not.toContain(t('ai.routing.human_blocker_transcript', undefined, locale));
+    }
+    // The no-native path keeps its existing minimal send contract as well.
+    expect(noNativeShell).toContain(escapeXmlTagLikeTokens(t('ai.shell.send_without_skill_transcript', undefined, locale)));
   });
 });

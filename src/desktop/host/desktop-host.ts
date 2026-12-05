@@ -36,9 +36,9 @@ import { appRuntimeBinaryPath } from '../../core/binary-install-shape.js';
 import { resolveBotmuxWrapperBinDir } from '../../core/botmux-wrapper.js';
 import { botmuxVersion } from '../../utils/install-info.js';
 import { ensurePathEntry } from '../../../scripts/install-path-entry.mjs';
-import { shouldAutoStartCliRuntime, shouldAutoStartEmptyOnboardingRuntime } from '../main/auto-start.js';
-import { probeShellPathEnv } from '../main/external-runtime.js';
-import { listFleetApps } from '../main/fleet-apps.js';
+import { shouldAutoStartCliRuntime, shouldAutoStartEmptyOnboardingRuntime } from './auto-start.js';
+import { probeShellPathEnv } from './external-runtime.js';
+import { listFleetApps } from './fleet-apps.js';
 import {
   createRuntimeStateMonitor,
   listTargets,
@@ -46,15 +46,15 @@ import {
   runRuntimeAction,
   selectDesktopDashboardUrl,
   tailLogTarget,
-} from '../main/runtime-actions.js';
-import { createRuntimeService, type BundledRuntimeCandidate } from '../main/runtime-service.js';
+} from './runtime-actions.js';
+import { createRuntimeService, type BundledRuntimeCandidate } from './runtime-service.js';
 import {
   createFileZeroBotOwnershipStore,
   createZeroBotLifecycle,
   isSupervisorOwnedByBundledRuntime,
   readLiveSupervisorSnapshot,
-} from '../main/zero-bot-lifecycle.js';
-import type { DesktopPaths, DesktopRuntimeState } from '../shared/types.js';
+} from './zero-bot-lifecycle.js';
+import type { DesktopPaths, DesktopRuntimeState } from './types.js';
 import { fetchReleaseLatestVersion, isNewerVersion } from '../../core/update-check.js';
 import { computeFleetAlignment, type FleetAlignment } from './alignment.js';
 import { readGlobalConfig, type MaintenanceConfig } from '../../global-config.js';

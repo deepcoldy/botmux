@@ -1,0 +1,799 @@
+import { isIP } from 'node:net';
+import type {
+  DurableAuxiliaryStateRecord,
+  DurableCoordinationStore,
+  DurableJson,
+  SessionLease,
+} from './durable-coordination.js';
+import { normalizeReplicaId } from './durable-replica-pool.js';
+import {
+  durableTerminalRouteSessionKey,
+  parseDurableTerminalRoute,
+} from './durable-terminal-route.js';
+
+export const DURABLE_AUXILIARY_GC_LEASE_KEY = 'auxiliary::cluster-gc::lease' as const;
+/**
+ * One cursor record shares the cluster lease's state key. Checkpoint writes use
+ * the active cluster lease itself, so the provider atomically rejects a stale
+ * owner+epoch instead of allowing an older pass to overwrite newer progress.
+ * The record lives outside every data-namespace prefix and is not a GC target.
+ */
+export const DURABLE_AUXILIARY_GC_CURSOR_KEY = DURABLE_AUXILIARY_GC_LEASE_KEY;
+export const DURABLE_AUXILIARY_GC_CURSOR_TYPE = 'botmux.auxiliary-gc-cursor' as const;
+/** After this many advancing checkpoints, force the next scan to wrap. */
+export const DURABLE_AUXILIARY_GC_MAX_ADVANCING_PASSES = 4;
+export const DURABLE_AUXILIARY_GC_INTERVAL_DEFAULT_MS = 15 * 60_000;
+export const DURABLE_AUXILIARY_GC_INITIAL_DELAY_DEFAULT_MS = 60_000;
+export const DURABLE_AUXILIARY_GC_CORRUPT_RETENTION_DEFAULT_MS = 24 * 60 * 60_000;
+export const DURABLE_AUXILIARY_GC_LEASE_DURATION_DEFAULT_MS = 30_000;
+export const DURABLE_AUXILIARY_GC_KEY_LEASE_DURATION_DEFAULT_MS = 10_000;
+export const DURABLE_AUXILIARY_GC_MAX_DELETES_DEFAULT = 128;
+export const DURABLE_AUXILIARY_GC_PAGE_LIMIT_DEFAULT = 256;
+export const DURABLE_AUXILIARY_GC_MAX_PAGES_PER_NS_DEFAULT = 32;
+/** Bounded drain for stop(): wait at most this long for an in-flight sweep. */
+export const DURABLE_AUXILIARY_GC_STOP_DRAIN_MS = 5_000;
+
+export const TERMINAL_ROUTE_RETENTION_GRACE_MS = 10 * 60_000;
+export const PEER_ENDPOINT_RETENTION_GRACE_MS = 10 * 60_000;
+export const DASHBOARD_SESSION_RETENTION_GRACE_MS = 15 * 60_000;
+export const WEBHOOK_IDEMPOTENCY_RETENTION_GRACE_MS = 10 * 60_000;
+export const TRIGGER_SESSION_RETENTION_GRACE_MS = 10 * 60_000;
+
+export const TERMINAL_ROUTE_GC_PREFIX = 'auxiliary::terminal-route::session::' as const;
+export const PEER_ENDPOINT_GC_PREFIX = 'auxiliary::replica-pool::peer::' as const;
+export const TRIGGER_SESSION_GC_PREFIX = 'auxiliary::replica-pool::trigger-session::' as const;
+export const DASHBOARD_SESSION_TOK_GC_PREFIX = 'auxiliary::dashboard-session::tok::' as const;
+export const DASHBOARD_SESSION_SID_GC_PREFIX = 'auxiliary::dashboard-session::sid::' as const;
+export const WEBHOOK_IDEMPOTENCY_GC_PREFIX = 'auxiliary::webhook-idempotency::' as const;
+
+export type DeleteAuxiliaryStateFn = (input: {
+  lease: SessionLease;
+  expectedRevision: number;
+}) => Promise<{ kind: string }>;
+
+export interface DurableAuxiliaryGcNamespacePolicy {
+  name: string;
+  prefix: string;
+  retentionGraceMs: number;
+  corruptRetentionMs: number;
+  isExpired(
+    record: DurableAuxiliaryStateRecord,
+    now: number,
+    policy: { retentionGraceMs: number; corruptRetentionMs: number },
+  ): boolean;
+}
+
+function asObject(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
+}
+
+function safeNonNegativeInt(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return undefined;
+  return value;
+}
+
+/** Mirrors the bounded-text rules of the canonical record parsers. */
+function boundedText(value: unknown, maximum = 256): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && trimmed.length <= maximum && !/[\r\n\0]/.test(trimmed);
+}
+
+function validPort(value: unknown): boolean {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= 65_535;
+}
+
+function validLiteralIp(value: unknown): boolean {
+  return typeof value === 'string' && isIP(value.trim()) !== 0;
+}
+
+function corruptExpired(record: DurableAuxiliaryStateRecord, now: number, corruptRetentionMs: number): boolean {
+  return record.updatedAt + corruptRetentionMs <= now;
+}
+
+/**
+ * Every policy validates BOTH the payload against the canonical producer
+ * contract and the record key against the canonical key derived from the
+ * payload identity. Any value/key mismatch is treated as corrupt and retained
+ * for `corruptRetentionMs` from the store row's `updatedAt`, instead of being
+ * classified by an attacker- or bug-controlled `expiresAt`.
+ */
+
+function terminalExpiry(record: DurableAuxiliaryStateRecord, now: number, graceMs: number, corruptMs: number): boolean {
+  const raw = asObject(record.value);
+  let expiresAt: number | undefined;
+  if (raw) {
+    try {
+      // Reuse the shipped parser so the GC cannot drift from the producer.
+      const parsed = parseDurableTerminalRoute(raw);
+      if (record.stateKey === durableTerminalRouteSessionKey(parsed.sessionId)) {
+        expiresAt = parsed.expiresAt;
+      }
+    } catch {
+      expiresAt = undefined;
+    }
+  }
+  if (expiresAt === undefined) return corruptExpired(record, now, corruptMs);
+  return expiresAt + graceMs <= now;
+}
+
+function peerExpiry(record: DurableAuxiliaryStateRecord, now: number, graceMs: number, corruptMs: number): boolean {
+  const raw = asObject(record.value);
+  let expiresAt: number | undefined;
+  if (raw) {
+    try {
+      if (raw.version === 1 && raw.type === 'botmux.replica-pool.peer') {
+        const replicaId = normalizeReplicaId(raw.replicaId);
+        const heartbeatAt = safeNonNegativeInt(raw.heartbeatAt);
+        const candidateExpiresAt = safeNonNegativeInt(raw.expiresAt);
+        if (
+          boundedText(raw.host, 128) && validLiteralIp(raw.host)
+          && validPort(raw.port)
+          && (raw.status === 'online' || raw.status === 'offline')
+          && heartbeatAt !== undefined && candidateExpiresAt !== undefined
+          && candidateExpiresAt >= heartbeatAt
+          && record.stateKey === PEER_ENDPOINT_GC_PREFIX + replicaId
+        ) {
+          expiresAt = candidateExpiresAt;
+        }
+      }
+    } catch {
+      expiresAt = undefined;
+    }
+  }
+  if (expiresAt === undefined) return corruptExpired(record, now, corruptMs);
+  return expiresAt + graceMs <= now;
+}
+
+function triggerSessionExpiry(record: DurableAuxiliaryStateRecord, now: number, graceMs: number, corruptMs: number): boolean {
+  const raw = asObject(record.value);
+  let expiresAt: number | undefined;
+  if (raw) {
+    try {
+      if (
+        raw.version === 1 && raw.type === 'botmux.replica-pool.trigger-session'
+        && boundedText(raw.sessionId) && !String(raw.sessionId).includes('::')
+        && boundedText(raw.larkAppId) && !String(raw.larkAppId).includes('::')
+      ) {
+        const sessionId = String(raw.sessionId).trim();
+        // Validate the owner replica id with the producer's safe-ID rule
+        // (the trigger record key is session-based, so the value is not used
+        // for the key identity check below).
+        normalizeReplicaId(raw.ownerReplicaId);
+        const updatedAt = safeNonNegativeInt(raw.updatedAt);
+        const candidateExpiresAt = safeNonNegativeInt(raw.expiresAt);
+        if (
+          updatedAt !== undefined && candidateExpiresAt !== undefined
+          && candidateExpiresAt >= updatedAt
+          && record.stateKey === TRIGGER_SESSION_GC_PREFIX + sessionId
+        ) {
+          expiresAt = candidateExpiresAt;
+        }
+      }
+    } catch {
+      expiresAt = undefined;
+    }
+  }
+  if (expiresAt === undefined) return corruptExpired(record, now, corruptMs);
+  return expiresAt + graceMs <= now;
+}
+
+const DASHBOARD_TOKEN_HASH_RE = /^[A-Za-z0-9_-]{32,128}$/;
+const DASHBOARD_AUTH_SESSION_ID_RE = /^[A-Za-z0-9_.:-]{8,256}$/;
+const DASHBOARD_UNION_ID_RE = /^on_[A-Za-z0-9_-]{6,128}$/;
+const DASHBOARD_MAX_SESSION_LIFETIME_MS = 24 * 60 * 60_000;
+
+function validDashboardAuthSessionId(value: unknown): value is string {
+  return typeof value === 'string'
+    && DASHBOARD_AUTH_SESSION_ID_RE.test(value)
+    && !value.includes('::');
+}
+
+function validDashboardOpenId(value: unknown): value is string {
+  return typeof value === 'string' && value.length >= 3 && value.length <= 256 && !/[\s\0]/.test(value);
+}
+
+/** Mirrors parseDurableDashboardSessionRecord in the durable dashboard session store. */
+function dashboardTokExpiry(record: DurableAuxiliaryStateRecord, now: number, graceMs: number, corruptMs: number): boolean {
+  const raw = asObject(record.value);
+  let expiresAt: number | undefined;
+  if (raw) {
+    try {
+      const issuedAt = safeNonNegativeInt(raw.issuedAt);
+      const candidateExpiresAt = safeNonNegativeInt(raw.expiresAt);
+      const revokedAtValid = raw.revokedAt === undefined || safeNonNegativeInt(raw.revokedAt) !== undefined;
+      const reasonValid = raw.revokedReason === undefined
+        || raw.revokedReason === 'logout' || raw.revokedReason === 'expired';
+      const sourceValid = raw.sourceReplicaId === undefined
+        || (boundedText(raw.sourceReplicaId, 128) && !String(raw.sourceReplicaId).includes('::'));
+      const optionalFlagsValid = (raw.resultOnly === undefined || raw.resultOnly === true)
+        && (raw.workflowViewOnly === undefined || raw.workflowViewOnly === true)
+        && !(raw.resultOnly === true && raw.workflowViewOnly === true);
+      const unionValid = raw.unionId === undefined
+        || (typeof raw.unionId === 'string' && DASHBOARD_UNION_ID_RE.test(raw.unionId));
+      if (
+        raw.version === 1 && raw.type === 'botmux.dashboard-session'
+        && typeof raw.tokenHash === 'string' && DASHBOARD_TOKEN_HASH_RE.test(raw.tokenHash)
+        && validDashboardAuthSessionId(raw.authSessionId)
+        && validDashboardOpenId(raw.userId)
+        && unionValid && optionalFlagsValid
+        && issuedAt !== undefined && candidateExpiresAt !== undefined
+        && candidateExpiresAt > issuedAt
+        && candidateExpiresAt - issuedAt <= DASHBOARD_MAX_SESSION_LIFETIME_MS
+        && (raw.status === 'active' || raw.status === 'revoked')
+        && revokedAtValid && reasonValid && sourceValid
+        && record.stateKey === DASHBOARD_SESSION_TOK_GC_PREFIX + raw.tokenHash
+      ) {
+        expiresAt = candidateExpiresAt;
+      }
+    } catch {
+      expiresAt = undefined;
+    }
+  }
+  if (expiresAt === undefined) return corruptExpired(record, now, corruptMs);
+  // Retain active sessions and revocation tombstones until expiresAt + grace so
+  // peer replica freshness caches observe revocations reliably.
+  return expiresAt + graceMs <= now;
+}
+
+/** Mirrors parseDurableDashboardSessionIndex in the durable dashboard session store. */
+function dashboardSidExpiry(record: DurableAuxiliaryStateRecord, now: number, graceMs: number, corruptMs: number): boolean {
+  const raw = asObject(record.value);
+  let expiresAt: number | undefined;
+  if (raw) {
+    try {
+      const candidateExpiresAt = safeNonNegativeInt(raw.expiresAt);
+      const tokenHashValid = raw.tokenHash === undefined
+        || (typeof raw.tokenHash === 'string' && DASHBOARD_TOKEN_HASH_RE.test(raw.tokenHash));
+      const revokedAtValid = raw.revokedAt === undefined || safeNonNegativeInt(raw.revokedAt) !== undefined;
+      const reasonValid = raw.revokedReason === undefined
+        || raw.revokedReason === 'logout' || raw.revokedReason === 'expired';
+      const sourceValid = raw.sourceReplicaId === undefined
+        || (boundedText(raw.sourceReplicaId, 128) && !String(raw.sourceReplicaId).includes('::'));
+      if (
+        raw.version === 1 && raw.type === 'botmux.dashboard-session.sid'
+        && validDashboardAuthSessionId(raw.authSessionId)
+        && tokenHashValid
+        && (raw.status === 'active' || raw.status === 'revoked')
+        && candidateExpiresAt !== undefined
+        && revokedAtValid && reasonValid && sourceValid
+        && record.stateKey === DASHBOARD_SESSION_SID_GC_PREFIX + raw.authSessionId
+      ) {
+        expiresAt = candidateExpiresAt;
+      }
+    } catch {
+      expiresAt = undefined;
+    }
+  }
+  if (expiresAt === undefined) return corruptExpired(record, now, corruptMs);
+  return expiresAt + graceMs <= now;
+}
+
+function webhookIdempotencyExpiry(record: DurableAuxiliaryStateRecord, now: number, graceMs: number, corruptMs: number): boolean {
+  const raw = asObject(record.value);
+  const expiresAt = raw ? safeNonNegativeInt(raw.expiresAt) : undefined;
+  if (!raw || raw.version !== 1 || raw.type !== 'botmux.webhook-idempotency' || expiresAt === undefined) {
+    return corruptExpired(record, now, corruptMs);
+  }
+  return expiresAt + graceMs <= now;
+}
+
+export function createDefaultAuxiliaryGcNamespaces(options?: {
+  corruptRetentionMs?: number;
+}): DurableAuxiliaryGcNamespacePolicy[] {
+  const corruptRetentionMs = options?.corruptRetentionMs ?? DURABLE_AUXILIARY_GC_CORRUPT_RETENTION_DEFAULT_MS;
+  return [
+    {
+      name: 'terminal-route',
+      prefix: TERMINAL_ROUTE_GC_PREFIX,
+      retentionGraceMs: TERMINAL_ROUTE_RETENTION_GRACE_MS,
+      corruptRetentionMs,
+      isExpired: (rec, now, policy) => terminalExpiry(rec, now, policy.retentionGraceMs, policy.corruptRetentionMs),
+    },
+    {
+      name: 'peer-endpoint',
+      prefix: PEER_ENDPOINT_GC_PREFIX,
+      retentionGraceMs: PEER_ENDPOINT_RETENTION_GRACE_MS,
+      corruptRetentionMs,
+      isExpired: (rec, now, policy) => peerExpiry(rec, now, policy.retentionGraceMs, policy.corruptRetentionMs),
+    },
+    {
+      name: 'trigger-session',
+      prefix: TRIGGER_SESSION_GC_PREFIX,
+      retentionGraceMs: TRIGGER_SESSION_RETENTION_GRACE_MS,
+      corruptRetentionMs,
+      isExpired: (rec, now, policy) => triggerSessionExpiry(rec, now, policy.retentionGraceMs, policy.corruptRetentionMs),
+    },
+    {
+      name: 'dashboard-session-tok',
+      prefix: DASHBOARD_SESSION_TOK_GC_PREFIX,
+      retentionGraceMs: DASHBOARD_SESSION_RETENTION_GRACE_MS,
+      corruptRetentionMs,
+      isExpired: (rec, now, policy) => dashboardTokExpiry(rec, now, policy.retentionGraceMs, policy.corruptRetentionMs),
+    },
+    {
+      name: 'dashboard-session-sid',
+      prefix: DASHBOARD_SESSION_SID_GC_PREFIX,
+      retentionGraceMs: DASHBOARD_SESSION_RETENTION_GRACE_MS,
+      corruptRetentionMs,
+      isExpired: (rec, now, policy) => dashboardSidExpiry(rec, now, policy.retentionGraceMs, policy.corruptRetentionMs),
+    },
+    {
+      name: 'webhook-idempotency',
+      prefix: WEBHOOK_IDEMPOTENCY_GC_PREFIX,
+      retentionGraceMs: WEBHOOK_IDEMPOTENCY_RETENTION_GRACE_MS,
+      corruptRetentionMs,
+      isExpired: (rec, now, policy) => webhookIdempotencyExpiry(rec, now, policy.retentionGraceMs, policy.corruptRetentionMs),
+    },
+  ];
+}
+
+export interface DurableAuxiliaryGcNamespaceStats {
+  scanned: number;
+  deleted: number;
+  skippedLive: number;
+  skippedConflict: number;
+  skippedOccupied: number;
+}
+
+export interface DurableAuxiliaryGcSweepResult {
+  supported: boolean;
+  skippedReason?: 'occupied' | 'lease_lost';
+  scanned: number;
+  deleted: number;
+  skippedLive: number;
+  skippedConflict: number;
+  skippedOccupied: number;
+  byNamespace: Record<string, DurableAuxiliaryGcNamespaceStats>;
+}
+
+function boundedOwnerId(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 256 || /[\r\n\0]/.test(trimmed)) {
+    throw new Error('ownerId must be bounded non-empty text');
+  }
+  return trimmed;
+}
+
+function unsupportedResult(): DurableAuxiliaryGcSweepResult {
+  return {
+    supported: false,
+    scanned: 0,
+    deleted: 0,
+    skippedLive: 0,
+    skippedConflict: 0,
+    skippedOccupied: 0,
+    byNamespace: {},
+  };
+}
+
+function occupiedResult(): DurableAuxiliaryGcSweepResult {
+  return {
+    supported: true,
+    skippedReason: 'occupied',
+    scanned: 0,
+    deleted: 0,
+    skippedLive: 0,
+    skippedConflict: 0,
+    skippedOccupied: 0,
+    byNamespace: {},
+  };
+}
+
+function emptySweepResult(): DurableAuxiliaryGcSweepResult {
+  return {
+    supported: true,
+    scanned: 0,
+    deleted: 0,
+    skippedLive: 0,
+    skippedConflict: 0,
+    skippedOccupied: 0,
+    byNamespace: {},
+  };
+}
+
+interface CursorNamespaceState {
+  afterStateKey: string | null;
+  nonWrapPasses: number;
+}
+
+type CursorNamespaces = Record<string, CursorNamespaceState>;
+
+function parseCursorNamespaces(record: DurableAuxiliaryStateRecord | undefined): CursorNamespaces {
+  const root = asObject(record?.value);
+  const rawNamespaces = asObject(root?.namespaces);
+  if (!root || root.version !== 1 || root.type !== DURABLE_AUXILIARY_GC_CURSOR_TYPE || !rawNamespaces) return {};
+  const result: CursorNamespaces = {};
+  for (const [name, value] of Object.entries(rawNamespaces)) {
+    const raw = asObject(value);
+    if (!raw) continue;
+    const afterStateKey = raw.afterStateKey;
+    const nonWrapPasses = safeNonNegativeInt(raw.nonWrapPasses);
+    if (
+      (afterStateKey === null || (typeof afterStateKey === 'string' && afterStateKey.length > 0))
+      && nonWrapPasses !== undefined
+    ) {
+      result[name] = { afterStateKey, nonWrapPasses };
+    }
+  }
+  return result;
+}
+
+/**
+ * Unified cluster-wide auxiliary retention GC.
+ * Acquires a single coordination lease (`auxiliary::cluster-gc::lease`),
+ * pages each namespace from a persisted resume cursor, allocates a fair
+ * deletion budget across namespaces, renews/fences the cluster lease around
+ * every blocking boundary, and re-verifies expiry + revision under a per-key
+ * lease immediately before deleting each row.
+ */
+export function createDurableAuxiliaryGc(input: {
+  store: DurableCoordinationStore;
+  ownerId: string;
+  namespaces?: readonly DurableAuxiliaryGcNamespacePolicy[];
+  now?: () => number;
+  gcLeaseDurationMs?: number;
+  keyLeaseDurationMs?: number;
+  maxDeletesPerPass?: number;
+  pageLimit?: number;
+  maxPagesPerNamespace?: number;
+}) {
+  const ownerId = boundedOwnerId(input.ownerId);
+  const now = input.now ?? Date.now;
+  const namespaces = input.namespaces ?? createDefaultAuxiliaryGcNamespaces();
+  const gcLeaseDurationMs = input.gcLeaseDurationMs ?? DURABLE_AUXILIARY_GC_LEASE_DURATION_DEFAULT_MS;
+  const keyLeaseDurationMs = input.keyLeaseDurationMs ?? DURABLE_AUXILIARY_GC_KEY_LEASE_DURATION_DEFAULT_MS;
+  const defaultMaxDeletes = input.maxDeletesPerPass ?? DURABLE_AUXILIARY_GC_MAX_DELETES_DEFAULT;
+  const defaultPageLimit = input.pageLimit ?? DURABLE_AUXILIARY_GC_PAGE_LIMIT_DEFAULT;
+  const defaultMaxPages = input.maxPagesPerNamespace ?? DURABLE_AUXILIARY_GC_MAX_PAGES_PER_NS_DEFAULT;
+
+  async function sweepOnce(options?: {
+    maxDeletesPerPass?: number;
+    pageLimit?: number;
+    maxPagesPerNamespace?: number;
+  }): Promise<DurableAuxiliaryGcSweepResult> {
+    const deleteAuxiliaryState = (input.store as DurableCoordinationStore & {
+      deleteAuxiliaryState?: DeleteAuxiliaryStateFn;
+    }).deleteAuxiliaryState;
+    if (typeof deleteAuxiliaryState !== 'function' || typeof input.store.listAuxiliaryStates !== 'function') {
+      return unsupportedResult();
+    }
+
+    const gcLeaseAcquisition = await input.store.acquireSessionLease({
+      sessionKey: DURABLE_AUXILIARY_GC_LEASE_KEY,
+      ownerId,
+      leaseDurationMs: gcLeaseDurationMs,
+    });
+    if (gcLeaseAcquisition.kind !== 'acquired') {
+      return occupiedResult();
+    }
+    let activeGcLease: SessionLease = gcLeaseAcquisition.lease;
+    let gcLeaseLost = false;
+
+    /**
+     * Renew the cluster lease (also a liveness/fencing check at blocking
+     * boundaries). A stale result means another owner took over; the caller
+     * must stop processing and must not checkpoint cursors.
+     */
+    async function ensureGcLease(): Promise<boolean> {
+      const renewAt = activeGcLease.leaseUntil - Math.max(1, Math.floor(gcLeaseDurationMs / 2));
+      if (now() < renewAt) return true;
+      const renewal = await input.store.renewSessionLease({
+        lease: activeGcLease,
+        leaseDurationMs: gcLeaseDurationMs,
+      });
+      if (renewal.kind !== 'applied') {
+        gcLeaseLost = true;
+        return false;
+      }
+      activeGcLease = renewal.lease;
+      return true;
+    }
+
+    const maxDeletesPerPass = Math.max(1, options?.maxDeletesPerPass ?? defaultMaxDeletes);
+    const pageLimit = Math.max(1, options?.pageLimit ?? defaultPageLimit);
+    const maxPagesPerNamespace = Math.max(1, options?.maxPagesPerNamespace ?? defaultMaxPages);
+
+    const byNamespace: Record<string, DurableAuxiliaryGcNamespaceStats> = {};
+    let totalScanned = 0;
+    let totalDeleted = 0;
+    let totalSkippedLive = 0;
+    let totalSkippedConflict = 0;
+    let totalSkippedOccupied = 0;
+    let remainingBudget = maxDeletesPerPass;
+
+    let cursorRevision: number | null = null;
+    let persistedCursorNamespaces: CursorNamespaces = {};
+    const pendingCursorUpdates = new Map<string, CursorNamespaceState>();
+
+    /**
+     * Checkpoint through the active cluster lease itself. Provider-side
+     * owner+epoch validation fences stale owners; a current owner gets a
+     * bounded CAS retry after reading the latest cursor revision.
+     */
+    async function checkpointCursor(namespaceName: string, state: CursorNamespaceState): Promise<void> {
+      pendingCursorUpdates.set(namespaceName, state);
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (!(await ensureGcLease())) return;
+        const candidateNamespaces: CursorNamespaces = { ...persistedCursorNamespaces };
+        for (const [name, update] of pendingCursorUpdates) candidateNamespaces[name] = update;
+        const written = await input.store.writeAuxiliaryState({
+          lease: activeGcLease,
+          expectedRevision: cursorRevision,
+          value: {
+            version: 1,
+            type: DURABLE_AUXILIARY_GC_CURSOR_TYPE,
+            namespaces: candidateNamespaces,
+          } as unknown as DurableJson,
+        });
+        if (written.kind === 'written') {
+          cursorRevision = written.record.revision;
+          persistedCursorNamespaces = candidateNamespaces;
+          pendingCursorUpdates.clear();
+          return;
+        }
+        if (written.kind === 'stale_lease' || written.kind === 'fenced') {
+          gcLeaseLost = true;
+          return;
+        }
+        const latest = await input.store.readAuxiliaryState(DURABLE_AUXILIARY_GC_CURSOR_KEY);
+        cursorRevision = latest?.revision ?? null;
+        persistedCursorNamespaces = parseCursorNamespaces(latest);
+      }
+      throw new Error(`auxiliary GC cursor ${namespaceName} conflicted after 3 checkpoint attempts`);
+    }
+
+    try {
+      const initialCursor = await input.store.readAuxiliaryState(DURABLE_AUXILIARY_GC_CURSOR_KEY);
+      cursorRevision = initialCursor?.revision ?? null;
+      persistedCursorNamespaces = parseCursorNamespaces(initialCursor);
+
+      for (let nsIdx = 0; nsIdx < namespaces.length && remainingBudget > 0 && !gcLeaseLost; nsIdx += 1) {
+        const ns = namespaces[nsIdx]!;
+        const remainingNamespaces = namespaces.length - nsIdx;
+        // Fair share per namespace so one noisy namespace cannot starve others;
+        // unused budget automatically rolls forward to subsequent namespaces.
+        const nsBudget = Math.max(1, Math.ceil(remainingBudget / remainingNamespaces));
+        const stats: DurableAuxiliaryGcNamespaceStats = {
+          scanned: 0,
+          deleted: 0,
+          skippedLive: 0,
+          skippedConflict: 0,
+          skippedOccupied: 0,
+        };
+        byNamespace[ns.name] = stats;
+
+        let nsAttempted = 0;
+        // Resume from this namespace's persisted high-water mark. Checkpoint
+        // CAS uses the single cursor row's revision, fenced by the GC lease.
+        const cursor = persistedCursorNamespaces[ns.name];
+        let pageAfter: string | undefined = cursor?.afterStateKey ?? undefined;
+        const nonWrapPassesAtStart = cursor?.nonWrapPasses ?? 0;
+        let lastHandledKey: string | undefined;
+        let budgetInterrupted = false;
+        let reachedEnd = false;
+
+        for (
+          let page = 0;
+          page < maxPagesPerNamespace && nsAttempted < nsBudget && remainingBudget > 0 && !gcLeaseLost;
+          page += 1
+        ) {
+          // Heartbeat/fence before the (potentially slow) page RPC.
+          if (!(await ensureGcLease())) break;
+
+          const res = await input.store.listAuxiliaryStates({
+            prefix: ns.prefix,
+            ...(pageAfter !== undefined ? { afterStateKey: pageAfter } : {}),
+            limit: pageLimit,
+          });
+          // The list RPC may have blocked past the lease TTL; re-check before
+          // touching the returned page so a stale owner never processes work.
+          if (!(await ensureGcLease())) break;
+
+          const checkNow = now();
+
+          for (const rec of res.records) {
+            if (!rec.stateKey.startsWith(ns.prefix)) continue;
+            if (rec.stateKey === DURABLE_AUXILIARY_GC_LEASE_KEY) continue;
+            stats.scanned += 1;
+            totalScanned += 1;
+
+            if (!ns.isExpired(rec, checkNow, ns)) {
+              stats.skippedLive += 1;
+              totalSkippedLive += 1;
+              lastHandledKey = rec.stateKey;
+              continue;
+            }
+            if (nsAttempted >= nsBudget || remainingBudget <= 0) {
+              // This record is NOT handled; the high-water cursor stays at the
+              // last handled key so the next pass resumes before this record.
+              budgetInterrupted = true;
+              break;
+            }
+
+            nsAttempted += 1;
+            remainingBudget -= 1;
+
+            const keyLease = await input.store.acquireSessionLease({
+              sessionKey: rec.stateKey,
+              ownerId,
+              leaseDurationMs: keyLeaseDurationMs,
+            });
+            if (keyLease.kind !== 'acquired') {
+              stats.skippedOccupied += 1;
+              totalSkippedOccupied += 1;
+              lastHandledKey = rec.stateKey;
+              continue;
+            }
+            try {
+              if (!(await ensureGcLease())) break;
+              const latest = await input.store.readAuxiliaryState(rec.stateKey);
+              // A slow key read may span a lease handoff. Do not continue to a
+              // later key even when this key has already disappeared.
+              if (!(await ensureGcLease())) break;
+              if (!latest) {
+                lastHandledKey = rec.stateKey;
+                continue;
+              }
+              if (latest.revision !== rec.revision || !ns.isExpired(latest, now(), ns)) {
+                stats.skippedConflict += 1;
+                totalSkippedConflict += 1;
+                lastHandledKey = rec.stateKey;
+                continue;
+              }
+              if (!(await ensureGcLease())) break;
+              const delRes = await deleteAuxiliaryState.call(input.store, {
+                lease: keyLease.lease,
+                expectedRevision: latest.revision,
+              });
+              if (delRes.kind === 'deleted') {
+                stats.deleted += 1;
+                totalDeleted += 1;
+              } else if (delRes.kind === 'conflict' || delRes.kind === 'stale_lease' || delRes.kind === 'fenced') {
+                stats.skippedConflict += 1;
+                totalSkippedConflict += 1;
+              }
+              lastHandledKey = rec.stateKey;
+            } finally {
+              await input.store.releaseSessionLease(keyLease.lease).catch(() => undefined);
+            }
+          }
+
+          if (gcLeaseLost || budgetInterrupted) break;
+
+          if (!res.nextStateKey || (pageAfter !== undefined && res.nextStateKey <= pageAfter)) {
+            reachedEnd = true;
+            break;
+          }
+          pageAfter = res.nextStateKey;
+        }
+
+        // Never checkpoint after losing the cluster lease. Otherwise persist
+        // the last handled high-water mark, with a guaranteed periodic wrap so
+        // transient failures behind the cursor are retried even under a
+        // continually appended tail. The write itself is cluster-lease fenced.
+        if (!gcLeaseLost) {
+          let exitCursor: string | null;
+          let nonWrapPasses: number;
+          if (reachedEnd) {
+            exitCursor = null;
+            nonWrapPasses = 0;
+          } else {
+            nonWrapPasses = nonWrapPassesAtStart + 1;
+            exitCursor = lastHandledKey ?? pageAfter ?? null;
+            if (nonWrapPasses >= DURABLE_AUXILIARY_GC_MAX_ADVANCING_PASSES) {
+              exitCursor = null;
+              nonWrapPasses = 0;
+            }
+          }
+          await checkpointCursor(ns.name, { afterStateKey: exitCursor, nonWrapPasses });
+        }
+      }
+
+      return {
+        supported: true,
+        ...(gcLeaseLost ? { skippedReason: 'lease_lost' as const } : {}),
+        scanned: totalScanned,
+        deleted: totalDeleted,
+        skippedLive: totalSkippedLive,
+        skippedConflict: totalSkippedConflict,
+        skippedOccupied: totalSkippedOccupied,
+        byNamespace,
+      };
+    } finally {
+      // Release is owner+epoch scoped in the store; if the lease was lost and
+      // another owner took over, this is a no-op rather than releasing theirs.
+      await input.store.releaseSessionLease(activeGcLease).catch(() => undefined);
+    }
+  }
+
+  return { sweepOnce };
+}
+
+export interface DurableAuxiliaryGcRuntime {
+  runNow(): Promise<DurableAuxiliaryGcSweepResult>;
+  /** Stops timers and bounded-waits for an in-flight sweep to settle. */
+  stop(): Promise<void>;
+}
+
+/**
+ * Periodic background runner for unified auxiliary retention GC.
+ * Serializes overlapping ticks and stops cleanly during graceful shutdown.
+ */
+export function startDurableAuxiliaryGcRuntime(input: {
+  store: DurableCoordinationStore;
+  ownerId: string;
+  namespaces?: readonly DurableAuxiliaryGcNamespacePolicy[];
+  intervalMs?: number;
+  initialDelayMs?: number;
+  now?: () => number;
+  onWarn?: (message: string) => void;
+  stopDrainMs?: number;
+}): DurableAuxiliaryGcRuntime {
+  const intervalMs = Math.max(1_000, input.intervalMs ?? DURABLE_AUXILIARY_GC_INTERVAL_DEFAULT_MS);
+  const initialDelayMs = Math.max(0, input.initialDelayMs ?? DURABLE_AUXILIARY_GC_INITIAL_DELAY_DEFAULT_MS);
+  const stopDrainMs = Math.max(0, input.stopDrainMs ?? DURABLE_AUXILIARY_GC_STOP_DRAIN_MS);
+  const gc = createDurableAuxiliaryGc({
+    store: input.store,
+    ownerId: input.ownerId,
+    ...(input.namespaces ? { namespaces: input.namespaces } : {}),
+    ...(input.now ? { now: input.now } : {}),
+  });
+
+  let stopped = false;
+  let inFlight: Promise<DurableAuxiliaryGcSweepResult> | undefined;
+  let initialTimer: ReturnType<typeof setTimeout> | undefined;
+  let periodicTimer: ReturnType<typeof setInterval> | undefined;
+
+  const runNow = (): Promise<DurableAuxiliaryGcSweepResult> => {
+    if (stopped) {
+      return Promise.resolve(unsupportedResult());
+    }
+    if (inFlight) return inFlight;
+    const work = gc.sweepOnce().catch(error => {
+      input.onWarn?.(`auxiliary GC sweep failed: ${error instanceof Error ? error.message : String(error)}`);
+      return emptySweepResult();
+    }).finally(() => {
+      if (inFlight === work) inFlight = undefined;
+    });
+    inFlight = work;
+    return work;
+  };
+
+  initialTimer = setTimeout(() => {
+    initialTimer = undefined;
+    if (stopped) return;
+    void runNow();
+    periodicTimer = setInterval(() => {
+      if (!stopped) void runNow();
+    }, intervalMs);
+    periodicTimer.unref?.();
+  }, initialDelayMs);
+  initialTimer.unref?.();
+
+  return {
+    runNow,
+    async stop(): Promise<void> {
+      stopped = true;
+      if (initialTimer) {
+        clearTimeout(initialTimer);
+        initialTimer = undefined;
+      }
+      if (periodicTimer) {
+        clearInterval(periodicTimer);
+        periodicTimer = undefined;
+      }
+      if (!inFlight) return;
+      // Bounded drain: let a sweep already in progress finish (its own error
+      // handling never rejects), but do not block shutdown indefinitely.
+      await Promise.race([
+        inFlight.then(() => undefined, () => undefined),
+        new Promise<void>(resolve => {
+          const timer = setTimeout(resolve, stopDrainMs);
+          timer.unref?.();
+        }),
+      ]);
+    },
+  };
+}
