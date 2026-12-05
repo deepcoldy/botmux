@@ -3812,6 +3812,12 @@ export type WorkerToDaemonBase =
        *  provider answered before this failure — when its prompt cache was last
        *  refreshed. Bounds how long a recovery is worth waiting. */
       providerLastSuccessAtMs?: number;
+      /** `failed` Claude Code terminals only: the turn ended on Claude Code's
+       *  API safety-refusal error frame (services/claude-transcript.ts
+       *  isClaudeRefusalErrorEvent). The error code stays the generic
+       *  `provider_invalid_request`; only an opt-in `quotaFallbackChain`
+       *  `refusal` kind reads this. */
+      safetyRefusal?: true;
       /** `failed` Claude Code terminals only: the transcript's last turn is this
        *  turn's input answered by API errors alone — no tool call, no text. The
        *  next input may cut it out instead of stacking on top (see

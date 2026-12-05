@@ -3467,6 +3467,12 @@ function persistDerivedAsyncCompletion(
  *  larger than any plausible replay window within one session's lifetime. */
 const SILENT_RECEIPT_DEDUPE_MAX = 64;
 const TERMINAL_RECEIPT_DEDUPE_MAX = 64;
+/** Non-enumerable mark on a held safety-refusal terminal replayed through the
+ *  same handler once the quota fallback chain decided: `switched` = the switch
+ *  passed its point of no return (the turn retires quietly, its continuation
+ *  answers), `failed` = it did not (the turn fails exactly as if never held).
+ *  Never sent over IPC. */
+const REFUSAL_REPLAY_MARK = 'botmuxRefusalReplay';
 const TERMINAL_RECEIPT_RETRY_BACKOFF_MS = [0, 1000, 5000] as const;
 const TURN_TERMINAL_CARRIER_MAX = 64;
 
@@ -29946,7 +29952,13 @@ function setupWorkerHandlers(
     // A replaced worker can drain queued messages after the new child has been
     // installed; never let those stale events mutate the replacement's cards,
     // tokens, readiness, transcript metadata, or durable turn state.
-    if (ds.worker !== worker) {
+    // The one exception is a safety-refusal terminal this handler held for the
+    // quota fallback chain and now fails (see the turn_terminal case): it is
+    // this worker's own turn, whatever replaced the worker meanwhile. The mark
+    // is a non-enumerable property, which no IPC message can carry.
+    if (ds.worker !== worker && !(msg.type === 'turn_terminal'
+      && Object.getOwnPropertyDescriptor(msg, 'botmuxRefusalReplay')?.enumerable === false
+      && Object.getOwnPropertyDescriptor(msg, 'botmuxRefusalReplay')?.value === 'failed')) {
       // A retiring worker's own COMMIT ACK still settles the ordinary
       // deliveries tracked against THAT worker object: suspend detaches
       // ds.worker and a replacement advances the generation BEFORE the old
@@ -35529,7 +35541,19 @@ function setupWorkerHandlers(
       }
 
       case 'turn_terminal': {
-        if (ds.worker !== worker) {
+        // Set only on a held safety-refusal terminal replayed by this handler
+        // (non-enumerable, so never from IPC); see the hold below.
+        const refusalReplayMark = Object.getOwnPropertyDescriptor(msg, 'botmuxRefusalReplay');
+        const refusalReplay: 'switched' | 'failed' | undefined = refusalReplayMark?.enumerable === false
+          && (refusalReplayMark.value === 'switched' || refusalReplayMark.value === 'failed')
+          ? refusalReplayMark.value : undefined;
+        // A held refusal that fails is this worker's own turn even if the
+        // session moved to another worker while the switch was pending: it gets
+        // the display it would have had without the chain, for this turn only.
+        const ownsTerminalLifecycle = (): boolean => ownsLifecycleMutation()
+          || (refusalReplay === 'failed' && ds.session === handlerSession && ds.session.status === 'active'
+            && !isSessionTransferring(ds));
+        if (ds.worker !== worker && refusalReplay !== 'failed') {
           logger.warn(`[${t}] Ignored turn_terminal from stale worker generation`);
           break;
         }
@@ -35540,6 +35564,49 @@ function setupWorkerHandlers(
           );
           break;
         }
+        // A Claude turn that ended on an API safety refusal (after Claude Code's
+        // own retry). If the bot's chain takes it (opt-in `refusal`, same CLI,
+        // once per turn), hold the whole terminal untouched — no card, recovery
+        // or outcome — until the switch is decided; the switch then replays it
+        // through this same handler. Only Lark turns: an HTTP / async / duty
+        // caller needs its failure at once.
+        if (refusalReplay === undefined && msg.status === 'failed' && msg.safetyRefusal === true
+          && !msg.continuationFailure
+          && sessionCliId(ds, botCfg) === 'claude-code' && !ds.session.vcMeetingReceiver
+          && ownsLifecycleMutation() && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
+          && !ds.pendingWaitPromises?.has(msg.turnId) && !ds.asyncTriggerResults?.has(msg.turnId)
+          && !ds.settledHttpTerminalTurns?.has(msg.turnId) && !isDutyTurn(msg.turnId)
+          && virtualDeliverySinkForChatId(ds.chatId) === undefined) {
+          const held = msg;
+          let settled = false;
+          const settleRefusedTurn = async (resolution: 'switched' | 'failed'): Promise<void> => {
+            if (settled) return;
+            settled = true;
+            const replay = { ...held };
+            Object.defineProperty(replay, REFUSAL_REPLAY_MARK, { value: resolution, enumerable: false });
+            logger.info(`[${t}] Settling held safety-refusal turn ${held.turnId.substring(0, 8)} as ${resolution}`);
+            await handleLegacyWorkerMessage(replay);
+          };
+          if (callbacks?.startQuotaFallbackChainSwitch?.(ds, {
+            kind: 'refusal',
+            sourceTurnId: held.turnId,
+            worker,
+            reply: text => scopedReply(text, 'text', held.turnId),
+            notifyOwner: quotaChainOwnerDm(ds),
+            settleRefusedTurn,
+          }) === true) {
+            logger.info(`[${t}] Held safety-refusal turn ${held.turnId.substring(0, 8)} for the fallback chain`);
+            break;
+          }
+        }
+        // Replayed after the switch passed its point of no return: the
+        // continuation is this turn's answer, so its failure UI stays out.
+        const refusalSwitched = refusalReplay === 'switched';
+        // A held refusal failed after the session took newer input (on this or
+        // a replacement worker): show this turn's failure, but leave the
+        // session-level status (last turn, attention) to the newer turn.
+        const refusalReplayBehindNewerTurn = refusalReplay === 'failed'
+          && ds.lastCliInputTurnId !== undefined && ds.lastCliInputTurnId !== msg.turnId;
         releaseRawInputFenceOnTerminal(ds, msg.turnId);
         if (effectiveCliId === 'codex') terminateProgressDelivery(ds, msg.turnId, msg.dispatchAttempt);
         cliAutoTitlePoller.trigger();
@@ -35653,7 +35720,7 @@ function setupWorkerHandlers(
           && !msg.backgroundTasks && !answered()
           && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) {
           const key = { larkAppId: ds.larkAppId, sessionId: msg.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt };
-          const isCurrent = () => ownsLifecycleMutation() && recoveryTurnIsCurrent(ds, msg.turnId, msg.dispatchAttempt)
+          const isCurrent = () => ownsTerminalLifecycle() && recoveryTurnIsCurrent(ds, msg.turnId, msg.dispatchAttempt)
             && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt);
           const assertCurrent = () => {
             if (!isCurrent()) throw new Error('im_reply_recovery_superseded');
@@ -35675,7 +35742,7 @@ function setupWorkerHandlers(
           });
           logger.info(`[${t}] IM reply recovery turn=${msg.turnId.substring(0, 16)} result=${recovery.kind}`);
           if (recovery.kind === 'ineligible') { recovery = undefined; verifyRecoveryWrite = undefined; }
-          if (!ownsLifecycleMutation()) break;
+          if (!ownsTerminalLifecycle()) break;
         }
         // An existing journal entry owns the real final's delivery and reconciliation.
         const deferredDelivery = !!(journal && frozenSink?.kind === 'im' && frozenSink.recoverEmptyReply
@@ -35803,7 +35870,7 @@ function setupWorkerHandlers(
             + `(turn=${msg.turnId.substring(0, 8)}, code=link_ref_ledger_unavailable)`,
           );
         }
-        if (ownsLifecycleMutation()) cliNotices.finish(msg.turnId, msg.dispatchAttempt);
+        if (ownsTerminalLifecycle()) cliNotices.finish(msg.turnId, msg.dispatchAttempt);
         forgetScheduledTurnCaller(ds, msg.turnId);
         // Mark the turn terminal for identity-decision replay gating (bounded;
         // the generation gate above makes stale-worker terminals harmless).
@@ -36007,7 +36074,7 @@ function setupWorkerHandlers(
           if (foldAbsorbedReplyCard || retireUnshownSupersededFinal) {
             forgetDeferredUnifiedReply(ds, msg.turnId);
           }
-          const settleCard = (foldAbsorbedReplyCard || retireUnshownSupersededFinal)
+          const settleCard = (foldAbsorbedReplyCard || retireUnshownSupersededFinal || refusalSwitched)
             ? retireReplyCardDisplay(ds, {
                 turnId: msg.turnId,
                 dispatchAttempt: msg.dispatchAttempt,
@@ -36020,23 +36087,23 @@ function setupWorkerHandlers(
                       completedAtMs: cardTerminal.completedAtMs,
                     }
                   : {}),
-              }, replyCardSend, ownsLifecycleMutation)
+              }, replyCardSend, ownsTerminalLifecycle)
             : waitingForReply
               ? retireReplyCardDisplay(ds, { ...msg, preserveCot: true, message: tr('worker.required_reply_pending', undefined, localeForBot(ds.larkAppId)) },
-                replyCardSend, ownsLifecycleMutation)
+                replyCardSend, ownsTerminalLifecycle)
               : markVisibleSupersededExternalFinal
                 ? replyCardStore.noteExternalFinal(replyCardKey(ds, msg.turnId, msg.dispatchAttempt), ds.chatId)
                   .catch(() => false)
-                  .then(() => settleTurnReplyCardTerminal(ds, cardTerminal, replyCardSend, ownsLifecycleMutation))
-                : settleTurnReplyCardTerminal(ds, cardTerminal, replyCardSend, ownsLifecycleMutation);
+                  .then(() => settleTurnReplyCardTerminal(ds, cardTerminal, replyCardSend, ownsTerminalLifecycle))
+                : settleTurnReplyCardTerminal(ds, cardTerminal, replyCardSend, ownsTerminalLifecycle);
           terminalCardSettlement = settleCard;
           void settleCard
             .then(async () => {
-              if (foldAbsorbedReplyCard || retireUnshownSupersededFinal
+              if (foldAbsorbedReplyCard || retireUnshownSupersededFinal || refusalSwitched
                 || cardTerminal.status !== 'completed' || waitingForReply) return;
               if (nextStepIo.enabled(ds) && isCodexFamilyCliId(terminalCliId)) {
                 await waitForTurnFinalOutputDeliveryDrain(ds, msg.turnId);
-                if (!ownsLifecycleMutation()) return;
+                if (!ownsTerminalLifecycle()) return;
               }
               // The row outlives this worker: its removal runs when the next
               // turn starts, possibly on a replacement worker (suspend,
@@ -36069,7 +36136,8 @@ function setupWorkerHandlers(
         };
         const currentDisplay = settleCurrentTurnDisplay(ds, msg, journal,
           (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.turnId, { uuid, beforeWrite }),
-          ownsLifecycleMutation, terminalAuxUiSuppressed || recovery?.kind === 'superseded', publishRequiredReplyMissing,
+          ownsTerminalLifecycle, terminalAuxUiSuppressed || recovery?.kind === 'superseded' || refusalSwitched,
+          publishRequiredReplyMissing,
           { cardHandled: true, decision: requiredDisplay });
         const { requiredReplyMissing, requiredReplyMissingNeeded } = currentDisplay;
         ds.cotForced = undefined;
@@ -36166,11 +36234,11 @@ function setupWorkerHandlers(
             const send = terminalReplyCardSend;
             void terminalCardSettlement
               .then(() => updateTurnReplyCard(ds, msg.turnId, { kind: 'refresh' }, send, {
-                dispatchAttempt: msg.dispatchAttempt, owns: ownsLifecycleMutation,
+                dispatchAttempt: msg.dispatchAttempt, owns: ownsTerminalLifecycle,
               }))
               .catch(error => logger.warn(`[${t}] failed-prompt reply-card refresh: ${error.message}`));
           } else if (replyCardModeFor(ds, msg.turnId) === 'legacy') {
-            void patchLegacyFailedPromptCarrier(ds, msg, ownsLifecycleMutation)
+            void patchLegacyFailedPromptCarrier(ds, msg, ownsTerminalLifecycle)
               .catch(error => logger.warn(`[${t}] failed-prompt legacy-card patch: ${error.message}`));
           }
         }
@@ -36187,8 +36255,10 @@ function setupWorkerHandlers(
           markMessageListenerRunPreviewCompleted(msg.turnId);
         }
         try {
-          if (!ordinaryHttpTerminal) handleOrdinaryTurnRecoveryTerminal(ds.session, ordinaryRecoveryTerminal);
-          recoveryHandled = recoveryOwnsTerminal;
+          // A switched safety refusal is answered by its continuation: no
+          // recovery notice and (via recoveryHandled) no failure card.
+          if (!ordinaryHttpTerminal && !refusalSwitched) handleOrdinaryTurnRecoveryTerminal(ds.session, ordinaryRecoveryTerminal);
+          recoveryHandled = recoveryOwnsTerminal || refusalSwitched;
         } catch (err) {
           // Recovery projection is durable fail-closed state, but a temporary
           // session-store failure must not escape the worker IPC handler. The
@@ -36211,7 +36281,7 @@ function setupWorkerHandlers(
           );
         }
         // TraeX reports exhausted quota only as this terminal, never as a limited screen.
-        if (msg.status === 'failed' && msg.errorCode === TRAEX_QUOTA_ERROR_CODE && ownsLifecycleMutation()
+        if (msg.status === 'failed' && msg.errorCode === TRAEX_QUOTA_ERROR_CODE && ownsTerminalLifecycle()
           && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) {
           const providerRetryAtMs = msg.providerRetryAtMs !== undefined && Number.isFinite(msg.providerRetryAtMs)
             ? msg.providerRetryAtMs : undefined;
@@ -36226,7 +36296,7 @@ function setupWorkerHandlers(
               : tr('worker.quota_chain.reset_unknown', undefined, loc),
             retryReady: providerRetryAtMs !== undefined && providerRetryAtMs <= Date.now(),
           };
-          const ownsTerminalEpisode = (): boolean => ownsLifecycleMutation()
+          const ownsTerminalEpisode = (): boolean => ownsTerminalLifecycle()
             && ds.lastCliInputTurnId === msg.turnId
             && ds.session.lastFailedTurn?.turnId === msg.turnId;
           const fallThrough = (): void => {
@@ -36383,13 +36453,15 @@ function setupWorkerHandlers(
             { errorCode: failureCode },
             loc,
           );
-          ds.agentAttention = { kind: 'blocked', reason: warning, at: Date.now() };
-          publishAttentionPatch(ds);
-          emitSessionLifecycleHook(ds, 'session.requires_attention', {
-            reason: 'claude_terminal_failure_unrecovered',
-            errorCode: failureCode,
-            turnId: msg.turnId,
-          });
+          if (refusalReplay !== 'failed' || (!refusalReplayBehindNewerTurn && ds.session.status === 'active')) {
+            ds.agentAttention = { kind: 'blocked', reason: warning, at: Date.now() };
+            publishAttentionPatch(ds);
+            emitSessionLifecycleHook(ds, 'session.requires_attention', {
+              reason: 'claude_terminal_failure_unrecovered',
+              errorCode: failureCode,
+              turnId: msg.turnId,
+            });
+          }
           try {
             await deliverTurnFailureCard(
               ds,
@@ -36644,7 +36716,8 @@ function setupWorkerHandlers(
             }
           }
         }
-        if (!outcomeExcluded && !nonLarkFailureHandled && !ordinaryHttpTerminal) {
+        if (!outcomeExcluded && !nonLarkFailureHandled && !ordinaryHttpTerminal && !refusalSwitched
+          && !refusalReplayBehindNewerTurn) {
           let delivered = false;
           void recordTurnOutcome(ds, msg, {
             recoveryHandled,
@@ -36659,8 +36732,8 @@ function setupWorkerHandlers(
             await finishTurnReactions(ds, {
               turnId: msg.turnId,
               delivered,
-              owns: () => ds.worker === worker && ds.workerGeneration === workerGeneration
-                && ds.session.status === 'active',
+              owns: () => (ds.worker === worker && ds.workerGeneration === workerGeneration
+                && ds.session.status === 'active') || (refusalReplay === 'failed' && ownsTerminalLifecycle()),
             });
           }).catch((err: unknown) => {
             logger.warn(`[${t}] turn outcome: ${err instanceof Error ? err.message : String(err)}`);
@@ -36957,7 +37030,7 @@ function setupWorkerHandlers(
               for (let attempt = 0; attempt < TERMINAL_RECEIPT_RETRY_BACKOFF_MS.length; attempt++) {
                 const delayMs = TERMINAL_RECEIPT_RETRY_BACKOFF_MS[attempt];
                 if (delayMs > 0) await new Promise<void>(resolve => setTimeout(resolve, delayMs));
-                if (!ownsLifecycleMutation() || protectedReceiptBlocked()) return undefined;
+                if (!ownsTerminalLifecycle() || protectedReceiptBlocked()) return undefined;
                 // Lineage is read at the write itself: a newer turn may start
                 // during the backoff or the reads. A write that already landed is
                 // caught by the readback (any receipt counts as applied) and the
@@ -37040,7 +37113,7 @@ function setupWorkerHandlers(
             for (let attempt = 0; attempt < TERMINAL_RECEIPT_RETRY_BACKOFF_MS.length; attempt++) {
               const delayMs = TERMINAL_RECEIPT_RETRY_BACKOFF_MS[attempt];
               if (delayMs > 0) await new Promise<void>(resolve => setTimeout(resolve, delayMs));
-              if (protectedReceiptBlocked() || !ownsLifecycleMutation()
+              if (protectedReceiptBlocked() || !ownsTerminalLifecycle()
                 || (ds.currentTurnId && !sameMergedTurnGroup(ds, ds.currentTurnId, msg.turnId))) {
                 logger.debug(
                   `[${t}] Skipped stale terminal receipt for ${msg.turnId.substring(0, 8)}`,
@@ -37089,7 +37162,7 @@ function setupWorkerHandlers(
                   // ordered terminal IPC arrives. Never settle the UI before its
                   // delivery has either succeeded or exhausted retries.
                   await waitForTurnFinalOutputDeliveryDrain(ds, msg.turnId);
-                  if (!ownsLifecycleMutation()) return;
+                  if (!ownsTerminalLifecycle()) return;
                   const outcome = await routeAfterDrain(terminalReceiptKind);
                   // A dispatched (explicitly @'d) silent turn still owes the
                   // thread its closure when a newer turn took the card.
@@ -37119,7 +37192,7 @@ function setupWorkerHandlers(
             void (async () => {
               try {
                 await waitForTurnFinalOutputDeliveryDrain(ds, msg.turnId);
-                if (!ownsLifecycleMutation()) return;
+                if (!ownsTerminalLifecycle()) return;
                 // Re-decide against the carrier as it stands after the drain.
                 // Only an authoritative final that actually landed may receive
                 // the completion footer; a still-interim turn stays quiet.
@@ -37160,7 +37233,7 @@ function setupWorkerHandlers(
           void (async () => {
             try {
               await waitForTurnFinalOutputDeliveryDrain(ds, msg.turnId);
-              if (!ownsLifecycleMutation()) return;
+              if (!ownsTerminalLifecycle()) return;
               const carrier = ds.turnTerminalCarriers?.get(msg.turnId);
               if (isFinalTurnTerminalCarrier(carrier) && carrier.kind === 'standard_reply_card') {
                 noteSettledReplyCard(carrier.messageId);

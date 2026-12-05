@@ -73,21 +73,24 @@ export type QuotaFallbackConfigNormalization =
 const LARK_APP_ID_RE = /^cli_[A-Za-z0-9]+$/;
 const NATIVE_AT_TAG_RE = /<\/?at(?:\s|>|$)/i;
 
-/** Limit kinds that trigger a quota fallback; missing means both. */
-export function normalizeQuotaFallbackKinds(
+/** Limit kinds that trigger a quota fallback; missing means usage and rate.
+ *  `allowed` widens the accepted set for a caller with extra opt-in kinds. */
+export function normalizeQuotaFallbackKinds<K extends string = QuotaFallbackKind>(
   raw: unknown,
   field: string,
-): { kinds: QuotaFallbackKind[] } | { error: string } {
-  if (raw === undefined) return { kinds: ['usage', 'rate'] };
+  allowed: readonly K[] = ['usage', 'rate'] as unknown as readonly K[],
+): { kinds: K[] } | { error: string } {
+  if (raw === undefined) return { kinds: ['usage', 'rate'] as K[] };
+  const listed = (last: string): string => `${allowed.slice(0, -1).join(', ')} ${last} ${allowed.at(-1)}`;
   if (!Array.isArray(raw)) {
-    return { error: `${field}.kinds must be an array containing usage and/or rate` };
+    return { error: `${field}.kinds must be an array containing ${listed('and/or')}` };
   }
-  const kinds: QuotaFallbackKind[] = [];
+  const kinds: K[] = [];
   for (const kind of raw) {
-    if (kind !== 'usage' && kind !== 'rate') {
-      return { error: `${field}.kinds accepts only usage and rate` };
+    if (!allowed.includes(kind as K)) {
+      return { error: `${field}.kinds accepts only ${listed('and')}` };
     }
-    if (!kinds.includes(kind)) kinds.push(kind);
+    if (!kinds.includes(kind as K)) kinds.push(kind as K);
   }
   if (kinds.length === 0) {
     return { error: `${field}.kinds must contain at least one limit kind` };

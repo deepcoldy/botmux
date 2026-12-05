@@ -3337,6 +3337,13 @@ function QuotaFallbackSection(props: { bot: BotDefaultsRow; bots: BotDefaultsRow
 
 type QuotaFallbackChainStepDraft = { cliId: string; model: string };
 type QuotaFallbackChainNotice = 'thread' | 'owner-dm' | 'off';
+/** `refusal` is opt-in for the chain only; the backup-bot handoff never takes it. */
+type QuotaFallbackChainKind = QuotaFallbackKind | 'refusal';
+const QUOTA_FALLBACK_CHAIN_KIND_LABELS = {
+  usage: 'botDefaults.quotaFallbackKindUsage',
+  rate: 'botDefaults.quotaFallbackKindRate',
+  refusal: 'botDefaults.quotaFallbackKindRefusal',
+} as const satisfies Record<QuotaFallbackChainKind, string>;
 
 function quotaFallbackChainDraft(config: BotDefaultsRow['quotaFallbackChain']): QuotaFallbackChainStepDraft[] {
   const steps = config?.steps.map(step => ({ cliId: step.cliId, model: step.model ?? '' })) ?? [];
@@ -3347,7 +3354,7 @@ export function QuotaFallbackChainSection(props: { bot: BotDefaultsRow; cliState
   const tr = useT();
   const initial = props.bot.quotaFallbackChain ?? null;
   const [enabled, setEnabled] = useState(initial?.enabled === true);
-  const [kinds, setKinds] = useState<QuotaFallbackKind[]>(initial?.kinds ?? ['usage', 'rate']);
+  const [kinds, setKinds] = useState<QuotaFallbackChainKind[]>(initial?.kinds ?? ['usage', 'rate']);
   const [steps, setSteps] = useState<QuotaFallbackChainStepDraft[]>(() => quotaFallbackChainDraft(initial));
   const [notice, setNotice] = useState<QuotaFallbackChainNotice>(initial?.notice ?? 'thread');
   const [detected, setDetected] = useState<Record<string, readonly string[]>>({});
@@ -3382,6 +3389,8 @@ export function QuotaFallbackChainSection(props: { bot: BotDefaultsRow; cliState
       .map(option => ({ value: option.id, label: `${option.label}（${option.id}）` })),
   ], [props.cliState.options, tr]);
 
+  // The refusal signal only exists for Claude Code, and only switches within it.
+  const refusalApplies = props.startCli === 'claude-code' || steps.some(step => step.cliId === 'claude-code');
   const startCliLabel = selectedCliOption(props.cliState.options, props.startCli)?.label ?? props.startCli;
   const startAgent = props.bot.model ? `${startCliLabel} · ${props.bot.model}` : startCliLabel;
 
@@ -3394,7 +3403,7 @@ export function QuotaFallbackChainSection(props: { bot: BotDefaultsRow; cliState
     setSteps(current => current.map((step, i) => i === index ? { ...step, ...patch } : step));
   }
 
-  function toggleKind(kind: QuotaFallbackKind, checked: boolean): void {
+  function toggleKind(kind: QuotaFallbackChainKind, checked: boolean): void {
     setKinds(current => checked
       ? (current.includes(kind) ? current : [...current, kind])
       : current.filter(item => item !== kind));
@@ -3508,13 +3517,14 @@ export function QuotaFallbackChainSection(props: { bot: BotDefaultsRow; cliState
       <div className="bd-subsection">
         <h4 className="bd-subsection-title">{tr('botDefaults.quotaFallbackKinds')}</h4>
         <div className="bd-owner-reminder-states">
-          {(['usage', 'rate'] as const).map(kind => (
+          {(['usage', 'rate', 'refusal'] as const).map(kind => (
             <label key={kind}>
-              <input type="checkbox" checked={kinds.includes(kind)} disabled={busy || !enabled} onChange={event => toggleKind(kind, event.currentTarget.checked)} />
-              <span>{tr(kind === 'usage' ? 'botDefaults.quotaFallbackKindUsage' : 'botDefaults.quotaFallbackKindRate')}</span>
+              <input type="checkbox" data-quota-fallback-chain-kind={kind} checked={kinds.includes(kind)} disabled={busy || !enabled || (kind === 'refusal' && !refusalApplies && !kinds.includes(kind))} onChange={event => toggleKind(kind, event.currentTarget.checked)} />
+              <span>{tr(QUOTA_FALLBACK_CHAIN_KIND_LABELS[kind])}</span>
             </label>
           ))}
         </div>
+        <small className="bd-section-note">{tr(refusalApplies ? 'botDefaults.quotaFallbackKindRefusalNote' : 'botDefaults.quotaFallbackKindRefusalNotApplicable')}</small>
       </div>
       <div className="bd-row">
         <FieldTitle help={tr('botDefaults.quotaFallbackChainNoticeHelp')}>{tr('botDefaults.quotaFallbackChainNotice')}</FieldTitle>

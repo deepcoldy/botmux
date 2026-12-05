@@ -21485,6 +21485,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       const terminalErrorCode = hasDeliveredFinal ? undefined : outcome.errorCode;
       const providerTiming = hasDeliveredFinal ? {} : {
         ...(outcome.status === 'failed' && outcome.retryAtMs !== undefined ? { retryAtMs: outcome.retryAtMs } : {}),
+        ...(outcome.status === 'failed' && outcome.safetyRefusal ? { safetyRefusal: true as const } : {}),
         ...(turn.terminalProviderLastSuccessAtMs !== undefined
           ? { lastSuccessAtMs: turn.terminalProviderLastSuccessAtMs } : {}),
       };
@@ -55253,7 +55254,7 @@ function emitTurnTerminal(
   continuationFailure?: RuntimeExecutionContinuationFailure,
   /** Non-completed terminals only: the provider's retry hint and the last
    *  request it answered (see the turn_terminal fields of the same names). */
-  providerTiming?: { retryAtMs?: number; lastSuccessAtMs?: number },
+  providerTiming?: { retryAtMs?: number; lastSuccessAtMs?: number; safetyRefusal?: true },
   /** `safe_composer_required` only: why the unattended write was refused. */
   composerRefusal?: PromptCacheKeepaliveRefusal,
   /** Merged/absorbed execution membership & coverage facts for the daemon. */
@@ -55375,6 +55376,7 @@ function emitTurnTerminal(
       ? { providerRetryAtMs: providerTiming!.retryAtMs } : {}),
     ...(status !== 'completed' && Number.isFinite(providerTiming?.lastSuccessAtMs)
       ? { providerLastSuccessAtMs: providerTiming!.lastSuccessAtMs } : {}),
+    ...(status === 'failed' && providerTiming?.safetyRefusal ? { safetyRefusal: true as const } : {}),
     ...(directFailure ? { directFailure: true as const } : {}),
     ...(directFailure && lastInitConfig?.cliId === "traex" && lastTraexPromptCheckpoint
       ? { traexPromptCheckpoint: { ...lastTraexPromptCheckpoint.checkpoint } } : {}),
