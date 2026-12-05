@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { EntryAgent } from '../../core/entry-agent.js';
+import type { EntryAgent, EntryAgentChoice, WeightedEntryCandidate } from '../../core/entry-agent.js';
 import { fetchAgents } from './agents-api.js';
 import { cliSearchTerms, fetchCliOptions, type CliOption } from './bot-defaults.js';
 import { sendJson } from './dashboard-api.js';
@@ -8,9 +8,58 @@ import { useT } from './react-hooks.js';
 
 export function entryAgentKey(agent?: EntryAgent | null): string {
   if (!agent) return '';
+  if (agent.kind === 'weighted') return JSON.stringify(agent);
   return agent.kind === 'cli' ? 'cli:' + agent.selectionKey : 'template:' + agent.agentId;
 }
 
+function choiceFromKey(key: string): EntryAgentChoice {
+  return key.startsWith('cli:')
+    ? { kind: 'cli', selectionKey: key.slice(4) }
+    : { kind: 'template', agentId: key.slice(9) };
+}
+
+type AgentOption = DropdownFieldOption<string>;
+type WeightedRule = Extract<EntryAgent, { kind: 'weighted' }>;
+
+function CandidateList(props: {
+  id: string;
+  candidates: WeightedEntryCandidate[];
+  options: AgentOption[];
+  menuClassName?: string;
+  disabled?: boolean;
+  onChange(next: WeightedEntryCandidate[]): void;
+}) {
+  const tr = useT();
+  const { candidates, options } = props;
+  const keys = new Set(candidates.map(item => entryAgentKey(item.agent)));
+  const available = options.filter(option => !option.disabled && !keys.has(option.value));
+  const total = candidates.reduce((sum, item) => sum + item.weight, 0);
+  return <div className="entry-agent-candidates">
+    {candidates.map(({ agent, weight }, index) => {
+      const key = entryAgentKey(agent);
+      const update = (candidate: WeightedEntryCandidate) =>
+        props.onChange(candidates.map((item, i) => i === index ? candidate : item));
+      return <div className="entry-agent-candidate" key={key}>
+        <DropdownField dataInput={props.id + '-agent-' + index} value={key} ariaLabel={tr('entryAgent.candidate')}
+          options={options.filter(option => option.value === key || (!option.disabled && !keys.has(option.value)))}
+          searchable className={props.menuClassName} disabled={props.disabled}
+          onChange={value => update({ agent: choiceFromKey(value), weight })} />
+        <label>{tr('entryAgent.weight')}
+          <input type="number" min={1} step={1} value={weight || ''} disabled={props.disabled}
+            onChange={event => update({ agent, weight: Number(event.currentTarget.value) })} />
+        </label>
+        <small>{total > 0 && weight > 0 ? (100 * weight / total).toLocaleString(undefined, { maximumFractionDigits: 1 }) + '%' : '—'}</small>
+        <button type="button" disabled={props.disabled} onClick={() => props.onChange(candidates.filter((_, i) => i !== index))}>
+          {tr('entryAgent.remove')}
+        </button>
+      </div>;
+    })}
+    <DropdownField dataInput={props.id + '-add'} value="" ariaLabel={tr('entryAgent.addCandidate')}
+      options={[{ value: '', label: tr('entryAgent.addCandidate'), disabled: true }, ...available]}
+      className={props.menuClassName} searchable disabled={props.disabled || available.length === 0}
+      onChange={key => props.onChange([...candidates, { agent: choiceFromKey(key), weight: 1 }])} />
+  </div>;
+}
 type TemplateOption = { id: string; name: string; cli: string };
 
 export function EntryAgentField(props: {
@@ -41,25 +90,64 @@ export function EntryAgentField(props: {
     }).catch(() => { if (active) setTemplateStatus('error'); });
     return () => { active = false; };
   }, []);
-  const options: DropdownFieldOption<string>[] = [
-    { value: '', label: tr('entryAgent.inherit') },
+  const options: AgentOption[] = [
     ...(props.cliOptions ?? clis).map(cli => ({ value: 'cli:' + cli.id, label: cli.label, searchTerms: cliSearchTerms(cli) })),
     ...templates.map(agent => ({ value: 'template:' + agent.id, label: tr('entryAgent.template', { name: agent.name }), hint: agent.cli, searchTerms: [agent.name, agent.cli] })),
   ];
-  const value = entryAgentKey(props.value);
-  if (props.value && !options.some(option => option.value === value)) {
-    const name = props.value.kind === 'cli' ? props.value.selectionKey : props.value.agentId;
-    const label = props.value.kind === 'template' && templateStatus === 'ready' ? tr('entryAgent.missing', { name }) : name;
+  const rule = props.value;
+  const groups = rule?.kind === 'weighted' ? rule.groups ?? [] : [];
+  const selected = rule?.kind === 'weighted'
+    ? [...rule.candidates, ...groups.flatMap(group => group.candidates)].map(item => item.agent)
+    : rule ? [rule] : [];
+  for (const agent of selected) {
+    const value = entryAgentKey(agent);
+    if (options.some(option => option.value === value)) continue;
+    const name = agent.kind === 'cli' ? agent.selectionKey : agent.agentId;
+    const label = agent.kind === 'template' && templateStatus === 'ready' ? tr('entryAgent.missing', { name }) : name;
     options.push({ value, label, disabled: true });
   }
-  return <div className="bd-field">
+  const listProps = { options, menuClassName: props.menuClassName, disabled: props.disabled };
+  function changeGroups(groups: NonNullable<WeightedRule['groups']>) {
+    if (rule?.kind === 'weighted') props.onChange({ ...rule, groups: groups.length ? groups : undefined });
+  }
+  return <div className="bd-field entry-agent-field">
     <span>{props.label}</span>
-    <DropdownField dataInput={props.dataInput} value={value} ariaLabel={props.label} options={options}
-      searchable className={props.menuClassName} disabled={props.disabled} onChange={key => {
-        if (!key) props.onChange(null);
-        else if (key.startsWith('cli:')) props.onChange({ kind: 'cli', selectionKey: key.slice(4) });
-        else props.onChange({ kind: 'template', agentId: key.slice(9) });
+    <DropdownField dataInput={props.dataInput} value={rule?.kind === 'weighted' ? 'weighted' : entryAgentKey(rule)}
+      ariaLabel={props.label} options={[
+        { value: '', label: tr('entryAgent.inherit') },
+        { value: 'weighted', label: tr('entryAgent.weighted') },
+        ...options,
+      ]} searchable className={props.menuClassName} disabled={props.disabled} onChange={key => {
+        if (key === 'weighted') props.onChange({ kind: 'weighted', candidates: rule && rule.kind !== 'weighted' ? [{ agent: rule, weight: 1 }] : [] });
+        else props.onChange(key ? choiceFromKey(key) : null);
       }} />
+    {rule?.kind === 'weighted' && <>
+      <fieldset className="entry-agent-pool">
+        <legend>{tr('entryAgent.defaultPool')}</legend>
+        <CandidateList {...listProps} id={props.dataInput + '-default'} candidates={rule.candidates}
+          onChange={candidates => props.onChange({ ...rule, candidates })} />
+        {!rule.candidates.length && <small>{tr('entryAgent.defaultPoolEmpty')}</small>}
+      </fieldset>
+      {groups.map((group, index) => {
+        const updateGroup = (patch: Partial<typeof group>) => changeGroups(groups.map((item, i) => i === index ? { ...item, ...patch } : item));
+        return <fieldset className="entry-agent-pool" key={index}>
+          <legend>{tr('entryAgent.groupPool')}</legend>
+          <div className="entry-agent-group-id">
+            <label>{tr('entryAgent.chatId')}
+              <input type="text" placeholder="oc_…" value={group.chatId} disabled={props.disabled}
+                onChange={event => updateGroup({ chatId: event.currentTarget.value })} />
+            </label>
+            <button type="button" disabled={props.disabled} onClick={() => changeGroups(groups.filter((_, i) => i !== index))}>
+              {tr('entryAgent.removeGroup')}
+            </button>
+          </div>
+          <CandidateList {...listProps} id={props.dataInput + '-group-' + index} candidates={group.candidates}
+            onChange={candidates => updateGroup({ candidates })} />
+        </fieldset>;
+      })}
+      <button type="button" className="entry-agent-add-group" disabled={props.disabled}
+        onClick={() => changeGroups([...groups, { chatId: '', candidates: [] }])}>{tr('entryAgent.addGroup')}</button>
+    </>}
     <small>{tr('entryAgent.help')}</small>
     {templateStatus === 'error' && <small role="status">{tr('entryAgent.templatesFailed')}</small>}
   </div>;

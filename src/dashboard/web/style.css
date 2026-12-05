@@ -37727,3 +37727,36 @@ dialog.workspace-agents-dialog[open] { display: flex; flex-direction: column; ga
   dialog.workspace-agents-dialog { width: calc(100vw - 16px); max-height: calc(100dvh - 16px); padding: 12px; }
   .workspace-agents-body textarea { font-size: 16px; }
 }
+
+/* Shared by the bot mention settings and the Webhook editor. */
+.entry-agent-field { display: grid; gap: 8px; min-width: 0; }
+.entry-agent-pool {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+}
+.entry-agent-pool legend { padding: 0 4px; color: var(--fg); font-weight: 600; }
+.entry-agent-candidates { display: grid; gap: 8px; min-width: 0; }
+.entry-agent-candidate, .entry-agent-group-id { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
+.entry-agent-candidate > .bd-field-menu, .entry-agent-group-id > label { flex: 1 1 150px; min-width: 0; }
+.entry-agent-candidate > label { display: grid; gap: 4px; width: 5em; }
+.entry-agent-candidate input { width: 100%; box-sizing: border-box; }
+.entry-agent-candidate small { align-self: end; line-height: var(--button-height); min-width: 4ch; text-align: right; }
+.entry-agent-add-group { justify-self: start; }
+
+.entry-stats { min-width: 0; margin-block: 10px; padding: 12px; border: 1px solid var(--border-soft); border-radius: var(--radius-md); }
+.entry-stats summary { cursor: pointer; color: var(--fg); font-weight: 600; }
+.entry-stats-body { display: grid; gap: 10px; margin-top: 10px; }
+.entry-stats-body p { margin: 0; color: var(--muted); font-size: 12px; }
+.entry-stats-controls { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; }
+.entry-stats-controls label { display: grid; gap: 4px; flex: 1 1 125px; min-width: 0; font-size: 12px; }
+.entry-stats-controls select { min-width: 0; max-width: 100%; }
+.entry-stats-scroll { overflow-x: auto; }
+.entry-stats table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.entry-stats th, .entry-stats td { border-bottom: 1px solid var(--border-soft); padding: 7px 5px; text-align: start; }
+.entry-stats th { color: var(--muted); white-space: nowrap; }
+.entry-stats td:nth-last-child(-n+2), .entry-stats th:nth-last-child(-n+2) { text-align: end; font-variant-numeric: tabular-nums; }
