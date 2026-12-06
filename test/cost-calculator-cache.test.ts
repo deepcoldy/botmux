@@ -857,6 +857,9 @@ describe('readSessionTokenUsageFile caching', () => {
       const first = getSessionUsageSnapshot({ cliId: 'codex', sessionId: 'bot', fresh: true });
       expect(first.tokens).toMatchObject({ in: 500, out: 60, cacheReadTokens: 200 });
       expect(first.tokens?.model).toBeFalsy();
+      expect(first.tokens?.modelRecoveryIncomplete).toBe(true);
+      expect(Object.keys(first.tokens ?? {})).not.toContain('modelRecoveryIncomplete');
+      expect(JSON.stringify(first.tokens)).not.toContain('modelRecoveryIncomplete');
       expect(backscanWarns()).toBe(1);
 
       // Two ordinary non-fresh unchanged reads inside the throttle window:
