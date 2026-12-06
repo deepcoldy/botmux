@@ -25,6 +25,7 @@ import type { PackageManager, PlatformInfo } from './detect-platform.js';
 import {
   buildTmuxUpgradeArgv,
   nonInteractivePrivilegedArgv,
+  tmuxClientEnv,
   tmuxEnv,
 } from './ensure-tmux.js';
 import {
@@ -528,7 +529,7 @@ export function whichOnPath(name: string, pathValue: string | undefined): string
 function quietExec(bin: string, args: string[], timeoutMs = 10_000): Promise<string | null> {
   return new Promise(resolve => {
     try {
-      execFile(bin, args, { encoding: 'utf-8', timeout: timeoutMs, env: tmuxEnv(), maxBuffer: 1 << 20 }, (error, stdout) => {
+      execFile(bin, args, { encoding: 'utf-8', timeout: timeoutMs, env: tmuxClientEnv(), maxBuffer: 1 << 20 }, (error, stdout) => {
         resolve(error ? null : String(stdout ?? ''));
       });
     } catch {
@@ -538,7 +539,7 @@ function quietExec(bin: string, args: string[], timeoutMs = 10_000): Promise<str
 }
 
 export function defaultTmuxUpgradeProbe(platform: PlatformInfo): TmuxUpgradeProbe {
-  const pathValue = tmuxEnv().PATH;
+  const pathValue = tmuxClientEnv().PATH;
   const managedRoot = managedTmuxRoot();
   return {
     platform,

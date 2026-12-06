@@ -134,6 +134,14 @@ async function awaitWithin<T>(promise: Promise<T>, timeoutMs: number, label: str
   }
 }
 
+/** Resolves when the given abort signal fires; resolves immediately if already aborted. */
+function waitForSignalAbort(signal: AbortSignal | undefined): Promise<void> {
+  if (!signal || signal.aborted) return Promise.resolve();
+  return new Promise<void>(resolve => {
+    signal.addEventListener('abort', () => resolve(), { once: true });
+  });
+}
+
 describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/sessions/:sessionId/send-as-user)', () => {
   const servers: Server[] = [];
 
@@ -1013,15 +1021,29 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
   it('enforces end-to-end send deadline: skips anchor when tight, stops before send on expiry, and refuses late send responses', async () => {
     const bridgeToken = 'deadline_bridge_token_0123456789abcdefghijk';
     let pluginSendHits = 0;
-    let pluginDelayMs = 0;
+    // Segment 3 barrier: hold the plugin POST open until the caller's deadline
+    // aborts the loopback fetch, so in-flight expiry is driven by the real abort
+    // chain instead of a fixed 300ms-mock-delay vs 80ms-deadline ordering guess.
+    let holdPluginResponseUntilAbort = false;
 
     const bridgeServer = createServer(async (req, res) => {
       if (req.method === 'POST') {
         pluginSendHits += 1;
-        if (pluginDelayMs > 0) {
-          await new Promise(resolve => setTimeout(resolve, pluginDelayMs));
+        if (holdPluginResponseUntilAbort) {
+          await new Promise<void>(resolve => {
+            if (res.destroyed) {
+              resolve();
+              return;
+            }
+            res.on('close', () => resolve());
+          });
+          // The deadline already aborted the gateway request; the late 200 must
+          // never be written to the closed socket.
+          if (res.destroyed || res.writableEnded) return;
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, platform: 'lark', messageId: `om_deadline_late_${pluginSendHits}` }));
+          return;
         }
-        if (res.destroyed || res.writableEnded) return;
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ ok: true, platform: 'lark', messageId: `om_deadline_${pluginSendHits}` }));
         return;
@@ -1056,7 +1078,11 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
       senderName: 'Starter',
       textSnippet: 'Hello',
     }));
-    let detailDelayMs = 0;
+    // Segment 2 barrier: block the reply-target detail fetch until the
+    // verification abort signal fires. The returned item is a complete,
+    // session-matching target (including thread_id), so the deadline is the
+    // only reason verification rejects.
+    let detailHoldUntilAbort = false;
     let currentDeadlineMs = 1200;
 
     const ipcServer = createServer(async (req, res) => {
@@ -1069,11 +1095,18 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
           resolveEnabledPluginIds: () => ['bridge-a'],
           resolveBotInfo: () => ({ appId: 'cli_demo_app', botName: 'DeadlineBot', mentionMode: 'always' }),
           fetchRootMessageAnchor: fetchAnchorMock,
-          fetchMessageDetail: async () => {
-            if (detailDelayMs > 0) {
-              await new Promise(resolve => setTimeout(resolve, detailDelayMs));
+          fetchMessageDetail: async (_appId, _messageId, options) => {
+            if (detailHoldUntilAbort) {
+              await waitForSignalAbort(options?.signal);
             }
-            return { items: [{ message_id: 'om_reply_slow', chat_id: 'oc_deadline', root_id: 'om_deadline_root' }] };
+            return {
+              items: [{
+                message_id: 'om_reply_slow',
+                chat_id: 'oc_deadline',
+                root_id: 'om_deadline_root',
+                thread_id: 'omt_deadline_thread',
+              }],
+            };
           },
           sendDeadlineMs: currentDeadlineMs,
         });
@@ -1087,8 +1120,8 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
 
     // 1. Tight budget (<= 3000ms): skips decorative anchor enrichment and reserves budget for plugin send.
     currentDeadlineMs = 1200;
-    detailDelayMs = 0;
-    pluginDelayMs = 0;
+    detailHoldUntilAbort = false;
+    holdPluginResponseUntilAbort = false;
     const tightRes = await httpJson(ipcPort, {
       method: 'POST',
       path: '/api/sessions/sess-deadline/send-as-user',
@@ -1099,9 +1132,10 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
     expect(pluginSendHits).toBe(1);
 
     // 2. Total deadline expires during pre-send check: returns 504 and NEVER invokes plugin send.
+    //    The detail mock is released by the abort signal itself; there is no competing 220ms timer.
     currentDeadlineMs = 80;
-    detailDelayMs = 220;
-    pluginDelayMs = 0;
+    detailHoldUntilAbort = true;
+    holdPluginResponseUntilAbort = false;
     const preExpiredRes = await httpJson(ipcPort, {
       method: 'POST',
       path: '/api/sessions/sess-deadline/send-as-user',
@@ -1113,8 +1147,8 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
 
     // 3. Total deadline expires while plugin POST /send is in-flight: aborts & returns 504, never accepts late 200.
     currentDeadlineMs = 80;
-    detailDelayMs = 0;
-    pluginDelayMs = 300;
+    detailHoldUntilAbort = false;
+    holdPluginResponseUntilAbort = true;
     const inflightExpiredRes = await httpJson(ipcPort, {
       method: 'POST',
       path: '/api/sessions/sess-deadline/send-as-user',
@@ -1124,5 +1158,205 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
     expect(inflightExpiredRes.json.code).toBe('plugin_im_user_bridge_timeout');
     expect(inflightExpiredRes.json.ok).toBe(false);
     expect(pluginSendHits).toBe(2);
+  });
+
+  it('classifies a verification sub-deadline abort as 504 while the parent deadline predicate is still false', async () => {
+    // Regression for #4309: verifyReplyTargetInSession arms its own sub-deadline
+    // for the reply-target fetch. That sub-timer can fire a moment before the
+    // outer deadline's wall-clock predicate flips (integer-ms clock rounding and
+    // timer ordering under load). The abort is a deadline expiry by construction
+    // and must surface as 504 plugin_im_user_bridge_timeout, never as the 400
+    // reply_target_not_in_session classification from the catch block.
+    //
+    // The ordering is forced with a wide margin instead of relying on the ~1ms
+    // natural inversion: the injected logical clock keeps parentDeadlineAt 5000
+    // fake-ms ahead (and the real outer timer is 5000ms), while the handler
+    // derives a 25ms verification budget that drives a real sub-deadline timer.
+    const bridgeToken = 'sub_race_bridge_token_0123456789abcdefghijk';
+    let pluginSendHits = 0;
+
+    const bridgeServer = createServer((req, res) => {
+      if (req.method === 'POST') {
+        pluginSendHits += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, platform: 'lark', messageId: 'om_sub_race_sent' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, platform: 'lark', ready: true, authenticated: true }));
+    });
+    servers.push(bridgeServer);
+    const bridgePort = await listen(bridgeServer);
+
+    const gateway = createImUserBridgeGateway({
+      readRegistry: () => ({ schemaVersion: 1, plugins: { 'bridge-a': makeBridgeRecord('bridge-a') } }),
+      resolveTarget: () => ({
+        ok: true,
+        host: '127.0.0.1',
+        port: bridgePort,
+        token: bridgeToken,
+        pid: 1,
+        processStart: 's',
+      }),
+    });
+
+    const session = makeSession({
+      sessionId: 'sess-sub-deadline-race',
+      chatId: 'oc_sub_deadline_race',
+      rootMessageId: 'om_sub_race_root',
+      scope: 'thread',
+    });
+
+    const clockStart = 2_000_000;
+    const parentDeadlineMs = 5_000;
+    const verifyBudgetMs = 25;
+    let fakeNow = clockStart;
+
+    const ipcServer = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/send-as-user$/);
+      if (req.method === 'POST' && m) {
+        await handleSendAsUserRequest(req, res, decodeURIComponent(m[1]), {
+          gateway,
+          findSessionRecord: id => {
+            // Advance the logical clock to parentDeadlineAt - verifyBudgetMs so
+            // the handler derives a short verify budget while parentDeadlineAt
+            // stays verifyBudgetMs ahead on the injected clock.
+            fakeNow = clockStart + parentDeadlineMs - verifyBudgetMs;
+            return id === session.sessionId ? session : undefined;
+          },
+          resolveEnabledPluginIds: () => ['bridge-a'],
+          resolveBotInfo: () => ({ appId: 'cli_demo_app', botName: 'SubRaceBot', mentionMode: 'always' }),
+          sendDeadlineMs: parentDeadlineMs,
+          now: () => fakeNow,
+          fetchMessageDetail: async (_appId, _messageId, options) => {
+            // Keep the detail fetch pending until the verification sub-signal
+            // aborts; the abort chain, not the mock resolving, drives the result.
+            await waitForSignalAbort(options?.signal);
+            return {
+              items: [{
+                message_id: 'om_sub_race_reply',
+                chat_id: 'oc_sub_deadline_race',
+                root_id: 'om_sub_race_root',
+                thread_id: 'omt_sub_race_thread',
+              }],
+            };
+          },
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    servers.push(ipcServer);
+    const ipcPort = await listen(ipcServer);
+
+    const raceRes = await httpJson(ipcPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-sub-deadline-race/send-as-user',
+      body: { text: 'sub deadline race', replyToMessageId: 'om_sub_race_reply', bridgePluginId: 'bridge-a' },
+    });
+    expect(raceRes.status).toBe(504);
+    expect(raceRes.json.code).toBe('plugin_im_user_bridge_timeout');
+    expect(pluginSendHits).toBe(0);
+  });
+
+  it('classifies an exhausted root-thread resolve budget as 504 when the verify sub-budget expires before the parent deadline', async () => {
+    // Review R2 for #4705: after the reply detail returns a valid in-session
+    // target, the thread-scope root thread-id lookup passes through a budget
+    // gate (`rootResolveBudgetMs <= 0`). When the verify sub-budget (2500ms)
+    // is the binding cap while the parent deadline (5000ms here, 18s in
+    // production) is still alive, the old ternary returned not_in_session and
+    // the handler answered 400. A exhausted verify window is a deadline
+    // expiry by construction, so it must be 504; the root lookup and the plugin
+    // send must never start. Genuine target mismatches still use the explicit
+    // not_in_session returns and stay 400.
+    const bridgeToken = 'root_budget_bridge_token_0123456789abcdefghijk';
+    let pluginSendHits = 0;
+    const fetchThreadIdMock = vi.fn(async () => 'omt_should_not_be_called');
+
+    const bridgeServer = createServer((req, res) => {
+      if (req.method === 'POST') {
+        pluginSendHits += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, platform: 'lark', messageId: 'om_root_budget_sent' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, platform: 'lark', ready: true, authenticated: true }));
+    });
+    servers.push(bridgeServer);
+    const bridgePort = await listen(bridgeServer);
+
+    const gateway = createImUserBridgeGateway({
+      readRegistry: () => ({ schemaVersion: 1, plugins: { 'bridge-a': makeBridgeRecord('bridge-a') } }),
+      resolveTarget: () => ({
+        ok: true,
+        host: '127.0.0.1',
+        port: bridgePort,
+        token: bridgeToken,
+        pid: 1,
+        processStart: 's',
+      }),
+    });
+
+    const session = makeSession({
+      sessionId: 'sess-root-budget',
+      chatId: 'oc_root_budget',
+      rootMessageId: 'om_root_budget_root',
+      scope: 'thread',
+    });
+    const replyMessageId = 'om_root_budget_reply';
+
+    const clockStart = 3_000_000;
+    const parentDeadlineMs = 5_000;
+    const verifyBudgetMs = 2_500;
+    let fakeNow = clockStart;
+
+    const ipcServer = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/send-as-user$/);
+      if (req.method === 'POST' && m) {
+        await handleSendAsUserRequest(req, res, decodeURIComponent(m[1]), {
+          gateway,
+          findSessionRecord: id => (id === session.sessionId ? session : undefined),
+          resolveEnabledPluginIds: () => ['bridge-a'],
+          resolveBotInfo: () => ({ appId: 'cli_demo_app', botName: 'RootBudgetBot', mentionMode: 'always' }),
+          sendDeadlineMs: parentDeadlineMs,
+          now: () => fakeNow,
+          fetchMessageDetail: async () => {
+            // The detail return consumes the whole 2500ms verify budget on the
+            // injected clock while the 5000ms parent deadline stays 2500ms
+            // ahead; the real sub/parent timers do not fire during this fast
+            // mock sequence and are cleared by the handler/verify finallys.
+            fakeNow = clockStart + verifyBudgetMs;
+            return {
+              items: [{
+                message_id: replyMessageId,
+                chat_id: 'oc_root_budget',
+                root_id: 'om_root_budget_root',
+                thread_id: 'omt_root_budget_thread',
+              }],
+            };
+          },
+          fetchMessageThreadId: fetchThreadIdMock,
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    servers.push(ipcServer);
+    const ipcPort = await listen(ipcServer);
+
+    const rootBudgetRes = await httpJson(ipcPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-root-budget/send-as-user',
+      body: { text: 'root budget exhausted', replyToMessageId: replyMessageId, bridgePluginId: 'bridge-a' },
+    });
+    expect(rootBudgetRes.status).toBe(504);
+    expect(rootBudgetRes.json.code).toBe('plugin_im_user_bridge_timeout');
+    expect(fetchThreadIdMock).not.toHaveBeenCalled();
+    expect(pluginSendHits).toBe(0);
   });
 });

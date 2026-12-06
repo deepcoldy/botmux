@@ -134,16 +134,60 @@ describe('Qoder worker read-isolation production integration', () => {
       type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root', workingDir: home,
       cliId: 'qodercli', cliPathOverride: '/bin/true', backendType: 'pty', prompt: '', turnId: 'om_test',
       larkAppId: 'cli_qoder_custom', larkAppSecret: 'test-secret', sandbox: true, env: { CUSTOM_FLAG: 'kept' },
+      model: 'byok/custom-fast', reasoningEffort: 'high', reasoningEffortOptional: true,
     });
     await waitForCaptures(join(home, 'capture.jsonl'), 1, logs);
     worker.send({ type: 'restart', attemptId: 'custom-respawn' });
     const rows = await waitForCaptures(join(home, 'capture.jsonl'), 2, logs);
+    const isolatedConfigDir = realpathSync(join(botmuxHome, 'bots', 'cli_qoder_custom', 'qoder'));
     for (const row of rows) {
       expect(row.customAuth).toBeNull();
       expect(row.defaultAuth).toBeNull();
       expect(row.isolatedAuth).toBe('CUSTOM_AUTH');
       expect(row.customFlag).toBe('kept');
-      expect(row.configDirEnv).toBe(realpathSync(join(botmuxHome, 'bots', 'cli_qoder_custom', 'qoder')));
+      expect(row.configDirEnv).toBe(isolatedConfigDir);
+      const configDirIdx = row.argv.indexOf('--config-dir');
+      const effortIdx = row.argv.indexOf('--effort');
+      expect(configDirIdx).toBeGreaterThanOrEqual(0);
+      expect(row.argv[configDirIdx + 1]).toBe(isolatedConfigDir);
+      expect(effortIdx).toBeGreaterThanOrEqual(0);
+      expect(row.argv[effortIdx + 1]).toBe('high');
+      expect(row.argv).toContain('--effort-optional');
+    }
+  }, 60_000);
+
+  it.skipIf(!sandboxRuntime)('keeps explicit effort strict across isolated same-worker respawn', async () => {
+    const root = makeTemp('botmux-qoder-worker-explicit-');
+    const botmuxHome = join(root, '.botmux');
+    const dataDir = join(botmuxHome, 'data');
+    const home = join(root, 'home');
+    const custom = join(root, 'qoder-custom');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    seedHost(custom, 'CUSTOM_AUTH');
+    const runnerPath = join(home, 'fake-qoder-runner.mjs');
+    writeProbeRunner(runnerPath);
+    const sessionId = 'qoder-explicit-respawn';
+    const { worker, logs } = startWorker({ sessionId, dataDir, home, runnerPath, customQoder: custom, ambientQoder: custom });
+    worker.send({
+      type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root', workingDir: home,
+      cliId: 'qodercli', cliPathOverride: '/bin/true', backendType: 'pty', prompt: '', turnId: 'om_test',
+      larkAppId: 'cli_qoder_explicit', larkAppSecret: 'test-secret', sandbox: true,
+      model: 'byok/custom-fast', reasoningEffort: 'high', reasoningEffortOptional: false,
+    });
+    await waitForCaptures(join(home, 'capture.jsonl'), 1, logs);
+    worker.send({ type: 'restart', attemptId: 'explicit-respawn' });
+    const rows = await waitForCaptures(join(home, 'capture.jsonl'), 2, logs);
+    const isolatedConfigDir = realpathSync(join(botmuxHome, 'bots', 'cli_qoder_explicit', 'qoder'));
+    for (const row of rows) {
+      const configDirIdx = row.argv.indexOf('--config-dir');
+      const effortIdx = row.argv.indexOf('--effort');
+      expect(configDirIdx).toBeGreaterThanOrEqual(0);
+      expect(row.argv[configDirIdx + 1]).toBe(isolatedConfigDir);
+      expect(row.configDirEnv).toBe(isolatedConfigDir);
+      expect(effortIdx).toBeGreaterThanOrEqual(0);
+      expect(row.argv[effortIdx + 1]).toBe('high');
+      expect(row.argv).not.toContain('--effort-optional');
     }
   }, 60_000);
 

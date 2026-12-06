@@ -115,6 +115,20 @@ describe('quotaFallbackChain config', () => {
     }
   });
 
+  it('takes refusal only when listed, and rejects unknown kinds as a unit', () => {
+    const steps = [{ cliId: 'claude-code', model: 'claude-opus-4-8' }];
+    expect(normalizeQuotaFallbackChainConfig({ enabled: true, steps }, CLAUDE_BOT).config?.kinds).toEqual(['usage', 'rate']);
+    expect(normalizeQuotaFallbackChainConfig({ enabled: true, kinds: ['rate', 'refusal', 'refusal'], steps }, CLAUDE_BOT).config?.kinds)
+      .toEqual(['rate', 'refusal']);
+    expect(normalizeQuotaFallbackChainConfig({ enabled: true, kinds: ['refusal'], steps }, CLAUDE_BOT).config?.kinds)
+      .toEqual(['refusal']);
+    const bad = normalizeQuotaFallbackChainConfig({ enabled: true, kinds: ['usage', 'safety'], steps }, CLAUDE_BOT);
+    expect(bad.config).toBeUndefined();
+    expect(bad.error).toBe('quotaFallbackChain.kinds accepts only usage, rate and refusal');
+    expect(normalizeQuotaFallbackChainConfig({ enabled: true, kinds: 'refusal', steps }, CLAUDE_BOT).error)
+      .toBe('quotaFallbackChain.kinds must be an array containing usage, rate and/or refusal');
+  });
+
   it('applies the bot-level launch constraints of a per-session CLI choice', () => {
     expect(normalizeQuotaFallbackChainConfig({ enabled: true, steps: [{ cliId: 'claude-code' }] },
       { cliId: 'codex', codexRpcInput: true }).error).toMatch(/codexRpcInput/);
@@ -142,6 +156,7 @@ describe('quotaFallbackChain progression', () => {
 
   it('only reacts to the configured limit kinds', () => {
     expect(nextQuotaFallbackStep(config, undefined, 'rate')).toBeUndefined();
+    expect(nextQuotaFallbackStep(config, undefined, 'refusal')).toBeUndefined();
     expect(nextQuotaFallbackStep(undefined, undefined, 'usage')).toBeUndefined();
   });
 
@@ -177,6 +192,15 @@ describe('quotaFallbackChain handoff prompt', () => {
     const prompt = buildQuotaFallbackPrompt({ ...base, freshCli: true });
     expect(prompt).toContain('会话记录没找到');
     expect(prompt).toContain('botmux history');
+  });
+
+  it('tells a resumed conversation that a safety refusal, not quota, caused the switch', () => {
+    const quota = buildQuotaFallbackPrompt({ ...base, freshCli: false });
+    const refusal = buildQuotaFallbackPrompt({ ...base, freshCli: false, kind: 'refusal' });
+    expect(quota).toContain('额度');
+    expect(refusal).toContain('安全拦截');
+    expect(refusal).not.toContain('额度');
+    expect(refusal.endsWith('把登录页的报错修掉')).toBe(true);
   });
 
   it('asks a resumed conversation only to continue the interrupted request', () => {
