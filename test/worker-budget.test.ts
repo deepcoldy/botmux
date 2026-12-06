@@ -26,7 +26,7 @@ function hostPressure(overrides: Partial<HostMemoryPressure> = {}): HostMemoryPr
 function fixtureReader(files: Record<string, string>): (path: string) => string {
   return path => {
     if (path in files) return files[path];
-    throw new Error(`missing fixture: ${path}`);
+    throw Object.assign(new Error(`missing fixture: ${path}`), { code: 'ENOENT' });
   };
 }
 
@@ -35,7 +35,7 @@ function fixtureReader(files: Record<string, string>): (path: string) => string 
 function recordingReader(files: Record<string, string>) {
   return vi.fn((path: string): string => {
     if (path in files) return files[path];
-    throw new Error(`missing fixture: ${path}`);
+    throw Object.assign(new Error(`missing fixture: ${path}`), { code: 'ENOENT' });
   });
 }
 
@@ -44,6 +44,300 @@ const V1_SENTINEL = '9223372036854771712';
 const V1_ROOT = '/sys/fs/cgroup/memory';
 
 describe('worker memory admission', () => {
+  it.each(['/', '/user.slice/session.scope'])(
+    'enforces host reserve when the v2 root has no memory.max (membership %s)', membership => {
+      const files: Record<string, string> = {
+        '/proc/self/cgroup': `0::${membership}\n`,
+        '/proc/self/mountinfo': '29 23 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n',
+        '/sys/fs/cgroup/user.slice/session.scope/memory.max': 'max\n',
+        '/sys/fs/cgroup/user.slice/memory.max': 'max\n',
+        '/proc/meminfo': 'MemAvailable: 262144 kB\n',
+        '/proc/pressure/memory': 'full avg10=1.00 avg60=0.00 avg300=0.00 total=0\n',
+      };
+      const pressure = readHostMemoryPressure({
+        platform: 'linux', totalMemoryBytes: 3 * GIB,
+        readFile: path => {
+          if (path === '/sys/fs/cgroup/memory.max') throw Object.assign(new Error('missing root limit'), { code: 'ENOENT' });
+          if (path in files) return files[path]!;
+          // Real readFileSync reports ENOENT for absent files (e.g. the
+          // non-root-only cgroup.events probe at the genuine v2 root).
+          throw Object.assign(new Error(`ENOENT: no such file: ${path}`), { code: 'ENOENT' });
+        },
+      });
+      expect(pressure).toMatchObject({ availableMemoryBytes: GIB / 4,
+        availableMemorySource: 'host', memoryFullAvg10Source: 'host', warnings: [] });
+      expect(evaluateWorkerAdmission(pressure,
+        { minAvailableMemoryBytes: GIB / 2 }).allowed).toBe(false);
+    },
+  );
+
+  it.each([
+    { mountRoot: '/', code: 'EACCES', missing: '/sys/fs/cgroup/memory.max' },
+    { mountRoot: '/tenant', code: 'ENOENT', missing: '/sys/fs/cgroup/memory.max' },
+    { mountRoot: '/', code: 'ENOENT', missing: '/sys/fs/cgroup/user.slice/memory.max' },
+  ])('does not treat inaccessible or partial v2 limits as an unlimited host: %o', ({ mountRoot, code, missing }) => {
+    const files: Record<string, string> = {
+      '/proc/self/cgroup': '0::/user.slice\n',
+      '/proc/self/mountinfo': `29 23 0:26 ${mountRoot} /sys/fs/cgroup rw - cgroup2 cgroup rw\n`,
+      '/sys/fs/cgroup/user.slice/memory.max': 'max\n',
+      '/sys/fs/cgroup/memory.max': 'max\n',
+    };
+    const pressure = readHostMemoryPressure({ platform: 'linux', totalMemoryBytes: 3 * GIB,
+      readFile: path => {
+        if (path === missing) throw Object.assign(new Error('unreadable limit'), { code });
+        return fixtureReader(files)(path);
+      },
+    });
+    expect(pressure.availableMemorySource).toBe('unavailable');
+    expect(pressure.warnings.length).toBeGreaterThan(0);
+  });
+
+  it('does not treat a cgroup-namespace root carrying cgroup.events as the real v2 root', () => {
+    // A child cgroup namespace or delegated bind mount can report mountinfo
+    // root `/` while the mount point is a non-root cgroup: the non-root-only
+    // cgroup.events file exists there (verified on kernel 5.15: the genuine
+    // root lacks both memory.max and cgroup.events; a child has cgroup.events
+    // even without the memory controller). Hidden ancestor limits still apply,
+    // so host metrics must not be substituted.
+    const files: Record<string, string> = {
+      '/proc/self/cgroup': '0::/\n',
+      '/proc/self/mountinfo': '29 23 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n',
+      '/sys/fs/cgroup/cgroup.events': 'populated 1\nfrozen 0\n',
+      '/proc/meminfo': 'MemAvailable: 1048576 kB\n',
+      '/proc/pressure/memory': 'full avg10=99.00 avg60=0.00 avg300=0.00 total=0\n',
+    };
+    const reads: string[] = [];
+    const pressure = readHostMemoryPressure({
+      platform: 'linux', totalMemoryBytes: 8 * GIB,
+      readFile: path => {
+        reads.push(path);
+        if (path === '/sys/fs/cgroup/memory.max') {
+          throw Object.assign(new Error('missing root limit'), { code: 'ENOENT' });
+        }
+        if (path in files) return files[path]!;
+        throw Object.assign(new Error(`ENOENT: no such file: ${path}`), { code: 'ENOENT' });
+      },
+    });
+    expect(pressure.availableMemorySource).toBe('unavailable');
+    expect(pressure.memoryFullAvg10Source).toBe('unavailable');
+    expect(pressure.warnings.length).toBeGreaterThan(0);
+    expect(reads).not.toContain('/proc/meminfo');
+    expect(reads).not.toContain('/proc/pressure/memory');
+  });
+
+  describe('visible limits in a partial cgroup hierarchy', () => {
+    const mountPoint = '/sys/fs/cgroup';
+    const v2Mount = `29 23 0:26 /tenant ${mountPoint} rw - cgroup2 cgroup rw`;
+
+    function v2Check(membership: string, mountinfo: string, data: Record<string, string>) {
+      const readFile = recordingReader({
+        '/proc/self/cgroup': `0::${membership}\n`,
+        '/proc/self/mountinfo': mountinfo,
+        '/proc/meminfo': 'MemAvailable: 1 kB\n',
+        '/proc/pressure/memory': 'full avg10=99.00 avg60=0.00 avg300=0.00 total=0\n',
+        ...data,
+      });
+      const decision = checkWorkerAdmission(undefined, { platform: 'linux', totalMemoryBytes: 16 * GIB, readFile });
+      expect(readFile).not.toHaveBeenCalledWith('/proc/meminfo');
+      expect(readFile).not.toHaveBeenCalledWith('/proc/pressure/memory');
+      return decision;
+    }
+
+    function v2Limit(path: string, total: number, current: number, psi = 0) {
+      return {
+        [`${path}/memory.max`]: String(total),
+        [`${path}/memory.current`]: String(current),
+        [`${path}/memory.stat`]: 'inactive_file 0\n',
+        [`${path}/memory.pressure`]: `full avg10=${psi}.00 avg60=0.00 avg300=0.00 total=0\n`,
+      };
+    }
+
+    it('rejects at the mounted cgroup root when its membership is an exact match', () => {
+      const decision = v2Check('/tenant', v2Mount, v2Limit(mountPoint, 2 * GIB, 31 * GIB / 16));
+      expect(decision.allowed).toBe(false);
+      expect(decision.pressure).toMatchObject({ cgroupPath: mountPoint, availableMemoryBytes: GIB / 16 });
+      expect(decision.policy.minAvailableMemoryBytes).toBe(GIB / 2);
+      expect(tierWorkerAdmission(decision)).toBe('hard');
+    });
+
+    it('reads the visible cgroup mount on a verified stack', () => {
+      const mounts = [
+        '27 23 0:24 / /sys rw - sysfs sysfs rw',
+        `28 27 0:26 /other ${mountPoint} rw - cgroup2 cgroup rw`,
+        v2Mount.replace('29 23', '29 28'),
+      ];
+      const decision = v2Check('/tenant', mounts.join('\n'), v2Limit(mountPoint, 2 * GIB, 31 * GIB / 16));
+      expect(decision.allowed).toBe(false);
+      expect(decision.pressure.cgroupPath).toBe(mountPoint);
+    });
+
+    it('uses the proven ancestor pressure for marginal admission through both mount views', () => {
+      const narrower = '30 23 0:26 /tenant/app /run/app-cgroup rw - cgroup2 cgroup rw';
+      const decision = v2Check('/tenant/app', `${narrower}\n${v2Mount}`, {
+        ...v2Limit('/run/app-cgroup', GIB, GIB / 2),
+        ...v2Limit(`${mountPoint}/app`, GIB, GIB / 2),
+        ...v2Limit(mountPoint, 4 * GIB, 49 * GIB / 16),
+      });
+      expect(decision.allowed).toBe(false);
+      expect(decision.pressure).toMatchObject({ cgroupPath: mountPoint, availableMemoryBytes: 15 * GIB / 16 });
+      expect(decision.policy.minAvailableMemoryBytes).toBe(GIB);
+      expect(tierWorkerAdmission(decision)).toBe('marginal');
+    });
+
+    it('honours PSI at a verified visible limit alongside healthy local headroom', () => {
+      const decision = v2Check('/tenant', v2Mount, v2Limit(mountPoint, 2 * GIB, GIB / 2, 25));
+      expect(decision.allowed).toBe(false);
+      expect(decision.pressure.memoryFullAvg10).toBe(25);
+      expect(decision.pressure.availableMemoryBytes).toBeUndefined();
+      expect(tierWorkerAdmission(decision)).toBe('hard');
+    });
+
+    it('attributes a PSI-only rejection to the PSI-worst boundary across hierarchy levels', () => {
+      // One delegated mount walk yields two verified boundaries: the leaf has
+      // the tightest relative available score but stays above its own reserve
+      // (no available reason); the mount root carries the PSI trigger. The
+      // reported cgroupPath/policy must follow the PSI-selected boundary.
+      const decision = v2Check('/tenant/app', v2Mount, {
+        ...v2Limit(`${mountPoint}/app`, 4 * GIB, 3 * GIB, 0),
+        ...v2Limit(mountPoint, 2 * GIB, GIB / 2, 25),
+      });
+      expect(decision.allowed).toBe(false);
+      expect(decision.reasons).toEqual(['memory full PSI avg10 25.00% reached 20.00%']);
+      expect(decision.pressure.cgroupPath).toBe(mountPoint);
+      expect(decision.policy.minAvailableMemoryBytes).toBe(GIB / 2);
+      expect(decision.pressure.memoryFullAvg10).toBe(25);
+      expect(tierWorkerAdmission(decision)).toBe('hard');
+    });
+
+    it('does not veto on working-set headroom when the visible cache count is unknown', () => {
+      const data = v2Limit(mountPoint, 2 * GIB, 31 * GIB / 16);
+      delete data[`${mountPoint}/memory.stat`];
+      expect(v2Check('/tenant', v2Mount, data).allowed).toBe(true);
+    });
+
+    it.each([
+      ['delegated bind mount', '/tenant/app', v2Mount, ''],
+      ['cgroup namespace remount', '/app', v2Mount.replace('/tenant', '/'), 'populated 1\nfrozen 0\n'],
+    ])('keeps effective headroom unavailable when %s hides ancestors and local pressure passes',
+      (_name, membership, mountinfo, events) => {
+        const decision = v2Check(membership, mountinfo, {
+          ...v2Limit(`${mountPoint}/app`, GIB, GIB / 2),
+          ...v2Limit(mountPoint, 4 * GIB, GIB),
+          [`${mountPoint}/cgroup.events`]: events,
+        });
+        expect(decision.allowed).toBe(true);
+        expect(decision.pressure.availableMemoryBytes).toBeUndefined();
+        expect(decision.pressure.memoryFullAvg10).toBeUndefined();
+      });
+
+    it.each([
+      ['unrelated subtree', '/other/app', v2Mount, '/other/app'],
+      ['shared path prefix only', '/tenant2/app', v2Mount, '/tenant2/app'],
+      ['trailing space aliases a sibling', '/tenant/app ', v2Mount, '/app'],
+      ['namespace parent traversal', '/../tenant/app', v2Mount, '/app'],
+      ['stacked mount at the candidate root', '/tenant/app', `${v2Mount}\n30 23 0:26 /other ${mountPoint} rw - cgroup2 cgroup rw`, '/app'],
+      ['nested mount over the candidate child', '/tenant/app', `${v2Mount}\n30 29 0:26 /other ${mountPoint}/app rw - cgroup2 cgroup rw`, '/app'],
+      ['file mount over the candidate metric', '/tenant/app', `${v2Mount}\n30 29 0:26 /other/memory.current ${mountPoint}/app/memory.current rw - cgroup2 cgroup rw`, '/app'],
+    ])('ignores a finite limit from an ambiguous mount (%s)', (_name, membership, mountinfo, leaf) => {
+      const decision = v2Check(membership, mountinfo, {
+        [`${mountPoint}/memory.max`]: 'max\n',
+        ...v2Limit(`${mountPoint}${leaf}`, 2 * GIB, 31 * GIB / 16),
+      });
+      expect(decision.allowed).toBe(true);
+      expect(decision.pressure.availableMemorySource).toBe('unavailable');
+    });
+
+    it('does not read cgroup files through a mount covering the candidate parent', () => {
+      const lower = '28 23 0:25 / /sub rw - tmpfs tmpfs rw';
+      const hidden = '29 28 0:26 /tenant /sub/cg rw - cgroup2 cgroup rw';
+      const upper = '30 28 0:27 / /sub rw - tmpfs tmpfs rw';
+      const decision = v2Check('/tenant/app', [lower, hidden, upper].join('\n'), {
+        ...v2Limit('/sub/cg/app', 2 * GIB, 31 * GIB / 16),
+        '/sub/cg/memory.max': 'max\n',
+      });
+      expect(decision.allowed).toBe(true);
+      expect(decision.pressure.availableMemorySource).toBe('unavailable');
+    });
+
+    it('ignores a mount hidden by a nearer mount on its path', () => {
+      const parent = '28 23 0:25 / /outer rw - tmpfs tmpfs rw';
+      const hidden = '29 28 0:26 /tenant /outer/sub/cg rw - cgroup2 cgroup rw';
+      const covering = '30 28 0:27 / /outer/sub rw - tmpfs tmpfs rw';
+      const decision = v2Check('/tenant/app', [parent, hidden, covering].join('\n'), {
+        ...v2Limit('/outer/sub/cg/app', 2 * GIB, 31 * GIB / 16),
+        '/outer/sub/cg/memory.max': 'max\n',
+      });
+      expect(decision.allowed).toBe(true);
+    });
+
+    it('honours a finite, explicitly mapped v1 ancestor on a hybrid host', () => {
+      const readFile = recordingReader({
+        '/proc/self/cgroup': '0::/\n4:cpu,memory:/tenant/app\n',
+        '/proc/self/mountinfo': [
+          `29 23 0:26 / ${mountPoint} rw - cgroup2 cgroup rw`,
+          `30 29 0:31 /tenant ${V1_ROOT} rw - cgroup cgroup rw,cpu,memory`,
+        ].join('\n'),
+        [`${mountPoint}/memory.max`]: 'max\n',
+        [`${V1_ROOT}/app/memory.limit_in_bytes`]: V1_SENTINEL,
+        [`${V1_ROOT}/memory.limit_in_bytes`]: String(2 * GIB),
+        [`${V1_ROOT}/memory.usage_in_bytes`]: String(31 * GIB / 16),
+        [`${V1_ROOT}/memory.stat`]: 'inactive_file 0\ntotal_inactive_file 0\n',
+      });
+      const decision = checkWorkerAdmission(undefined, { platform: 'linux', totalMemoryBytes: 16 * GIB, readFile });
+      expect(decision.allowed).toBe(false);
+      expect(decision.pressure).toMatchObject({ cgroupPath: V1_ROOT, availableMemorySource: 'cgroup-v1' });
+      expect(readFile).not.toHaveBeenCalledWith('/proc/meminfo');
+      expect(readFile).not.toHaveBeenCalledWith('/proc/pressure/memory');
+    });
+  });
+
+  it.each([
+    {
+      name: 'delegated v1 memory mount with a finite leaf limit',
+      cgroup: '0::/\n4:memory:/docker/demo\n',
+      mountinfo: '29 23 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n'
+        + '30 29 0:30 /docker /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n',
+      v1LimitPath: '/sys/fs/cgroup/memory/demo/memory.limit_in_bytes',
+      v1Limit: String(8 * GIB),
+    },
+    {
+      name: 'v1 root memory limit unreadable (EACCES)',
+      cgroup: '0::/\n9:memory:/\n',
+      mountinfo: '29 23 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n'
+        + '30 29 0:31 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n',
+      v1LimitPath: '/sys/fs/cgroup/memory/memory.limit_in_bytes',
+      v1Limit: undefined as string | undefined,
+    },
+  ])('keeps host metrics off when v2 proves unlimited but v1 is unavailable: $name', shape => {
+    const files: Record<string, string> = {
+      '/proc/self/cgroup': shape.cgroup,
+      '/proc/self/mountinfo': shape.mountinfo,
+      '/proc/meminfo': 'MemAvailable: 1048576 kB\n',
+      '/proc/pressure/memory': 'full avg10=99.00 avg60=0.00 avg300=0.00 total=0\n',
+    };
+    if (shape.v1Limit !== undefined) files[shape.v1LimitPath] = shape.v1Limit;
+    const reads: string[] = [];
+    const pressure = readHostMemoryPressure({
+      platform: 'linux', totalMemoryBytes: 8 * GIB,
+      readFile: path => {
+        reads.push(path);
+        if (path === '/sys/fs/cgroup/memory.max') {
+          throw Object.assign(new Error('missing v2 root limit'), { code: 'ENOENT' });
+        }
+        if (path === shape.v1LimitPath && shape.v1Limit === undefined) {
+          throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+        }
+        if (path in files) return files[path]!;
+        throw Object.assign(new Error(`ENOENT: no such file: ${path}`), { code: 'ENOENT' });
+      },
+    });
+    expect(pressure.availableMemorySource).toBe('unavailable');
+    expect(pressure.memoryFullAvg10Source).toBe('unavailable');
+    expect(pressure.warnings.length).toBeGreaterThan(0);
+    expect(reads).not.toContain('/proc/meminfo');
+    expect(reads).not.toContain('/proc/pressure/memory');
+  });
+
   it('parses host MemAvailable and memory full PSI fixtures', () => {
     const pressure = readHostMemoryPressure({
       platform: 'linux',

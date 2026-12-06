@@ -16,6 +16,8 @@ export const DISPATCH_LAUNCH_IPC_HEADERS = {
   timestamp: 'x-botmux-dispatch-launch-ipc-ts',
   nonce: 'x-botmux-dispatch-launch-ipc-nonce',
   signature: 'x-botmux-dispatch-launch-ipc-signature',
+  sourceAppId: 'x-botmux-dispatch-launch-ipc-source-app',
+  sourceSignature: 'x-botmux-dispatch-launch-ipc-source-signature',
   responseSignature: 'x-botmux-dispatch-launch-ipc-response-signature',
 } as const;
 
@@ -26,6 +28,11 @@ export interface DispatchLaunchIpcTarget {
   larkAppId: string;
   ipcPort: number;
   bootInstanceId: string;
+}
+
+export interface DispatchLaunchIpcSourceCredential {
+  larkAppId: string;
+  secret: string;
 }
 
 export interface DispatchLaunchIpcSignInput {
@@ -72,7 +79,7 @@ export type DispatchLaunchIpcVerifyReason =
   | 'replay';
 
 export type DispatchLaunchIpcVerifyResult =
-  | { ok: true; bodyRaw: string; nonce: string; target: DispatchLaunchIpcTarget }
+  | { ok: true; bodyRaw: string; nonce: string; target: DispatchLaunchIpcTarget; sourceLarkAppId?: string }
   | { ok: false; reason: DispatchLaunchIpcVerifyReason; httpStatus: number };
 
 export interface DispatchLaunchIpcVerifyOptions {
@@ -82,6 +89,8 @@ export interface DispatchLaunchIpcVerifyOptions {
   clock?: DispatchLaunchIpcClock;
   maxBodyBytes?: number;
   bodyReadTimeoutMs?: number;
+  /** Per-app credential lookup for the optional source proof. */
+  resolveSourceCredential?(sourceLarkAppId: string): string | undefined;
 }
 
 export const dispatchLaunchIpcRealClock: DispatchLaunchIpcClock = { now: () => Date.now() };
@@ -225,6 +234,48 @@ export function verifyDispatchLaunchIpcRequestSignature(input: DispatchLaunchIpc
   }
 }
 
+/**
+ * Optional per-source-app proof for capabilities that elevate the body's
+ * source identity into target-side bot authority. The shared daemon secret
+ * authenticates the channel; this separate app secret authenticates the source.
+ */
+export function signDispatchLaunchIpcSourceProof(input: DispatchLaunchIpcSignInput & {
+  sourceLarkAppId: string;
+}): string {
+  if (!input.secret) throw new Error('dispatch launch source credential is empty');
+  if (!/^cli_[A-Za-z0-9]+$/.test(input.sourceLarkAppId)) throw new Error('invalid source app id');
+  const material = JSON.stringify([
+    `${DISPATCH_LAUNCH_IPC_DOMAIN}/source`,
+    input.sourceLarkAppId,
+    canonicalDispatchLaunchIpcMaterial(input),
+  ]);
+  return createHmac('sha256', input.secret).update(material, 'utf8').digest('base64url');
+}
+
+export function verifyDispatchLaunchIpcSourceProof(input: DispatchLaunchIpcSignInput & {
+  sourceLarkAppId: string;
+  signature: string | undefined;
+}): boolean {
+  if (!input.signature) return false;
+  try {
+    const expected = signDispatchLaunchIpcSourceProof(input);
+    return wireEqual(input.signature, expected);
+  } catch {
+    return false;
+  }
+}
+
+/** A supplied proof must match the request identity; topicStart requires it. */
+export function dispatchLaunchIpcSourceAccepted(input: {
+  authenticatedSourceLarkAppId?: string;
+  claimedSourceLarkAppId: string;
+  topicStart: boolean;
+}): boolean {
+  if (input.authenticatedSourceLarkAppId
+      && input.authenticatedSourceLarkAppId !== input.claimedSourceLarkAppId) return false;
+  return !input.topicStart || input.authenticatedSourceLarkAppId === input.claimedSourceLarkAppId;
+}
+
 export function canonicalDispatchLaunchIpcResponseMaterial(
   input: Omit<DispatchLaunchIpcResponseSignInput, 'secret'>,
 ): string {
@@ -320,8 +371,26 @@ export async function verifyDispatchLaunchIpcRequest(
   })) {
     return { ok: false, reason: 'signature_mismatch', httpStatus: 401 };
   }
+  const claimedSourceAppId = headerString(req, DISPATCH_LAUNCH_IPC_HEADERS.sourceAppId);
+  const sourceSignature = headerString(req, DISPATCH_LAUNCH_IPC_HEADERS.sourceSignature);
+  let sourceLarkAppId: string | undefined;
+  if (claimedSourceAppId !== undefined || sourceSignature !== undefined) {
+    if (!claimedSourceAppId || !/^cli_[A-Za-z0-9]+$/.test(claimedSourceAppId)
+        || !sourceSignature || !B64URL_32_BYTES_RE.test(sourceSignature)) {
+      return { ok: false, reason: 'missing_or_malformed_header', httpStatus: 401 };
+    }
+    const sourceCredential = options.resolveSourceCredential?.(claimedSourceAppId);
+    if (!sourceCredential || !verifyDispatchLaunchIpcSourceProof({
+      secret: sourceCredential, sourceLarkAppId: claimedSourceAppId,
+      timestamp, nonce, method: req.method ?? 'GET', pathWithQuery: req.url ?? '/',
+      body: read.bytes, target, signature: sourceSignature,
+    })) {
+      return { ok: false, reason: 'signature_mismatch', httpStatus: 401 };
+    }
+    sourceLarkAppId = claimedSourceAppId;
+  }
   options.nonceStore.add(nonce, clock.now() + DISPATCH_LAUNCH_IPC_NONCE_TTL_MS);
-  return { ok: true, bodyRaw, nonce, target };
+  return { ok: true, bodyRaw, nonce, target, ...(sourceLarkAppId ? { sourceLarkAppId } : {}) };
 }
 
 export function generateDispatchLaunchIpcNonce(): string {
@@ -342,6 +411,7 @@ export function dispatchLaunchIpcHeaders(input: {
   target: DispatchLaunchIpcTarget;
   timestamp?: string;
   nonce?: string;
+  sourceCredential?: DispatchLaunchIpcSourceCredential;
 }): Record<string, string> {
   const timestamp = input.timestamp ?? String(Date.now());
   const nonce = input.nonce ?? generateDispatchLaunchIpcNonce();
@@ -353,5 +423,13 @@ export function dispatchLaunchIpcHeaders(input: {
     'X-Botmux-Dispatch-Launch-Ipc-Ts': timestamp,
     'X-Botmux-Dispatch-Launch-Ipc-Nonce': nonce,
     'X-Botmux-Dispatch-Launch-Ipc-Signature': signature,
+    ...(input.sourceCredential ? {
+      'X-Botmux-Dispatch-Launch-Ipc-Source-App': input.sourceCredential.larkAppId,
+      'X-Botmux-Dispatch-Launch-Ipc-Source-Signature': signDispatchLaunchIpcSourceProof({
+        secret: input.sourceCredential.secret, sourceLarkAppId: input.sourceCredential.larkAppId,
+        timestamp, nonce, method: input.method, pathWithQuery: input.pathWithQuery,
+        body: input.bodyRaw, target: input.target,
+      }),
+    } : {}),
   };
 }

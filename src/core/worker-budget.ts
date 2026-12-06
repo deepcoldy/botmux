@@ -45,6 +45,8 @@ export interface HostMemoryPressure {
   memoryFullAvg10Source: MemoryMetricSource;
   cgroupPath?: string;
   cgroupBoundaries?: CgroupMemoryBoundary[];
+  /** Verified boundaries below hidden ancestors can veto admission without establishing effective headroom. */
+  visibleCgroupBoundaries?: CgroupMemoryBoundary[];
   warnings: string[];
 }
 
@@ -73,14 +75,19 @@ interface MemoryPressureReadOptions {
   cgroupRoot?: string;
 }
 
-interface CgroupMount {
-  root: string;
+interface MountLocation {
+  id: string;
+  parentId: string;
   mountPoint: string;
+}
+
+interface CgroupMount extends MountLocation {
+  root: string;
 }
 
 type CgroupMemoryResult =
   | { kind: 'none' | 'unlimited' }
-  | { kind: 'unavailable'; warnings: string[] }
+  | { kind: 'unavailable'; warnings: string[]; visibleBoundaries?: CgroupMemoryBoundary[] }
   | { kind: 'finite'; boundaries: CgroupMemoryBoundary[]; warnings: string[] };
 
 function parseMemAvailable(raw: string): number | undefined {
@@ -140,9 +147,9 @@ function parseInactiveFile(raw: string, version: 1 | 2): number | undefined {
 
 function parseUnifiedCgroupPath(raw: string): string | undefined {
   for (const line of raw.split('\n')) {
-    const match = /^0::(\/.*)$/.exec(line.trim());
+    const match = /^0::(\/.*)$/.exec(line);
     if (!match) continue;
-    return posix.normalize(match[1]);
+    return match[1];
   }
   return undefined;
 }
@@ -155,14 +162,14 @@ function parseUnifiedCgroupPath(raw: string): string | undefined {
  */
 function parseV1MemoryCgroupPath(raw: string): string | undefined {
   for (const line of raw.split('\n')) {
-    const fields = line.trim().split(':');
+    const fields = line.split(':');
     if (fields.length !== 3) continue;
     const [hierarchyId, controllers, path] = fields;
     if (!/^\d+$/.test(hierarchyId) || hierarchyId === '0') continue;
     const hasMemory = controllers.split(',').some(controller => controller === 'memory');
     if (!hasMemory) continue;
     if (path === '') return '/';
-    if (path.startsWith('/')) return posix.normalize(path);
+    if (path.startsWith('/')) return path;
   }
   return undefined;
 }
@@ -176,63 +183,94 @@ function decodeMountInfoPath(value: string): string {
   });
 }
 
-type CgroupMountFilter =
-  | { fstype: 'cgroup2' }
-  | { fstype: 'cgroup'; controller: string };
-
-function parseCgroupMounts(raw: string, filter: CgroupMountFilter): CgroupMount[] {
-  const mounts: CgroupMount[] = [];
+function parseCgroupMounts(raw: string) {
+  const v2: CgroupMount[] = [];
+  const v1Memory: CgroupMount[] = [];
+  const mountsByPoint = new Map<string, MountLocation[]>();
+  const mountsById = new Map<string, MountLocation>();
   for (const line of raw.split('\n')) {
     const separator = line.indexOf(' - ');
     if (separator < 0) continue;
     const before = line.slice(0, separator).split(' ');
     const after = line.slice(separator + 3).split(' ');
-    if (before.length < 5 || after[0] !== filter.fstype) continue;
-    if (filter.fstype === 'cgroup') {
-      // cgroup-v1 super-block options list the co-mounted controllers, e.g.
-      // `cgroup cgroup rw,memory` or `cgroup cgroup rw,cpu,memory`. Named
-      // hierarchies carry `name=systemd` and never a bare controller name.
-      const superOptions = after.slice(2).flatMap(value => value.split(','));
-      if (!superOptions.includes(filter.controller)) continue;
-    }
-    mounts.push({
-      root: posix.normalize(decodeMountInfoPath(before[3])),
+    if (before.length < 5) continue;
+    const mount = {
+      id: before[0],
+      parentId: before[1],
+      root: decodeMountInfoPath(before[3]),
       mountPoint: posix.normalize(decodeMountInfoPath(before[4])),
-    });
+    };
+    const stack = mountsByPoint.get(mount.mountPoint);
+    if (stack) stack.push(mount);
+    else mountsByPoint.set(mount.mountPoint, [mount]);
+    mountsById.set(mount.id, mount);
+    if (after[0] === 'cgroup2') v2.push(mount);
+    // The v1 superblock options contain the actual co-mounted controller names.
+    if (after[0] === 'cgroup' && after[2]?.split(',').includes('memory')) v1Memory.push(mount);
   }
-  return mounts;
+  return { v2, v1Memory, mountsByPoint, mountsById };
+}
+
+type CgroupMountTable = ReturnType<typeof parseCgroupMounts>;
+
+function hasParentTraversal(path: string): boolean {
+  return path.split('/').includes('..');
+}
+
+function isAtOrBelow(path: string, directory: string): boolean {
+  return path === directory || path.startsWith(directory === '/' ? '/' : `${directory}/`);
+}
+
+function isVisibleMount(mount: MountLocation, table: CgroupMountTable): boolean {
+  // A stacked mount has the covered mount as its parent. A higher mount on
+  // this chain is expected only when the candidate was reached through it.
+  let through: MountLocation | undefined;
+  for (let current: MountLocation | undefined = mount; current; current = table.mountsById.get(current.parentId)) {
+    const { id, parentId, mountPoint } = current;
+    const siblings = table.mountsByPoint.get(mountPoint) ?? [];
+    if (siblings.some(other => other.id !== id && (
+      other.parentId === parentId || (other.parentId === id && other.id !== through?.id)
+    ))) return false;
+    if (id === parentId) break;
+    const parent = table.mountsById.get(parentId);
+    if (parent && mountPoint !== parent.mountPoint) {
+      if (!isAtOrBelow(mountPoint, parent.mountPoint)) return false;
+      for (let path = posix.dirname(mountPoint); path !== parent.mountPoint; path = posix.dirname(path)) {
+        if (table.mountsByPoint.get(path)?.some(other => other.parentId === parentId)) return false;
+      }
+    }
+    through = current;
+  }
+  return true;
 }
 
 function cgroupCandidates(
   membershipPath: string,
   mounts: CgroupMount[],
   fallbackRoot: string,
-): Array<{ directory: string; mountPoint: string; hierarchyComplete: boolean }> {
+  table: CgroupMountTable,
+): Array<{ directory: string; mountPoint: string; verified: boolean; hierarchyComplete: boolean }> {
+  // /../ paths identify cgroups outside the process's namespace root. Keep
+  // them from becoming apparent matches through path normalization.
+  if (hasParentTraversal(membershipPath)) return [];
+  membershipPath = posix.normalize(membershipPath);
   if (mounts.length === 0) {
     return [{
       directory: posix.join(fallbackRoot, membershipPath),
       mountPoint: fallbackRoot,
+      verified: false,
       hierarchyComplete: false,
     }];
   }
-  return mounts.map(mount => {
-    const membershipWithinRoot = membershipPath === mount.root || membershipPath.startsWith(`${mount.root}/`);
-    const relative = membershipWithinRoot
-      ? posix.relative(mount.root, membershipPath)
-      : membershipPath.slice(1);
-    return {
-      directory: posix.join(mount.mountPoint, relative),
-      mountPoint: mount.mountPoint,
-      // hierarchyComplete is true only for a mount rooted at '/'. When the
-      // cgroup fs is bind-mounted from a nested sub-root (e.g. root '/docker'
-      // inside a container), ancestors ABOVE the mount point are not visible
-      // in this namespace, so we cannot prove there is no tighter limit
-      // toward the hierarchy root. A candidate that finds no finite limit on
-      // such a mount degrades to 'unavailable' (fail-open) instead of
-      // 'unlimited', and the ancestor walk stops at the mount point. This
-      // applies to v1 and v2 alike; v2 already behaved this way on master.
-      hierarchyComplete: mount.root === '/',
-    };
+  return mounts.flatMap(mount => {
+    if (hasParentTraversal(mount.root) || !mount.root.startsWith('/') || !mount.mountPoint.startsWith('/')) return [];
+    const root = posix.normalize(mount.root);
+    if (!isAtOrBelow(membershipPath, root) || !isVisibleMount(mount, table)) return [];
+    const directory = posix.join(mount.mountPoint, posix.relative(root, membershipPath));
+    for (let path = directory; path !== mount.mountPoint; path = posix.dirname(path)) {
+      if (table.mountsByPoint.has(path)) return [];
+    }
+    return [{ directory, mountPoint: mount.mountPoint, verified: true, hierarchyComplete: root === '/' }];
   }).sort((a, b) => Number(b.hierarchyComplete) - Number(a.hierarchyComplete));
 }
 
@@ -265,18 +303,21 @@ function readBoundary(
   readFile: (path: string) => string,
   warnings: string[],
   files: CgroupFileNames,
+  requireWorkingSet: boolean,
 ): CgroupMemoryBoundary | undefined {
   if (memoryMax > hostTotalMemoryBytes) return undefined;
   let availableMemoryBytes: number | undefined;
   try {
     const current = parseCgroupValue(readFile(posix.join(directory, files.current)));
     if (typeof current === 'number') {
-      let inactiveFile = 0;
+      let inactiveFile: number | undefined;
       try {
-        inactiveFile = parseInactiveFile(readFile(posix.join(directory, files.stat)), version) ?? 0;
+        inactiveFile = parseInactiveFile(readFile(posix.join(directory, files.stat)), version);
       } catch {}
-      const workingSet = Math.max(0, current - Math.min(inactiveFile, current));
-      availableMemoryBytes = Math.max(0, Math.min(memoryMax, memoryMax - workingSet));
+      if (!requireWorkingSet || inactiveFile !== undefined || current === 0) {
+        const workingSet = Math.max(0, current - Math.min(inactiveFile ?? 0, current));
+        availableMemoryBytes = Math.max(0, Math.min(memoryMax, memoryMax - workingSet));
+      }
     } else {
       warnings.push(`${directory}/${files.current} has no valid byte value`);
     }
@@ -311,10 +352,32 @@ function readBoundary(
   };
 }
 
+/**
+ * Prove that a cgroup-v2 mount point is the INITIAL hierarchy root rather
+ * than a non-root cgroup presented as a mount root by a cgroup namespace or a
+ * delegated bind mount. mountinfo's root field is `/` in both shapes, and a
+ * namespace root can be a non-root cgroup whose parent never delegated the
+ * memory controller (so `memory.max` is absent there too).
+ *
+ * The genuine v2 root lacks the non-root-only `cgroup.events` file (verified on
+ * kernel 5.15: root has neither memory.max nor cgroup.events; a child cgroup
+ * has cgroup.events even without the memory controller). Returns true only
+ * when the probe read fails with ENOENT.
+ */
+function isProvenCgroupV2Root(directory: string, readFile: (path: string) => string): boolean {
+  try {
+    readFile(posix.join(directory, 'cgroup.events'));
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'ENOENT';
+  }
+}
+
 function resolveCgroupMemoryHierarchy(
   version: 1 | 2,
   membershipPath: string,
   mounts: CgroupMount[],
+  table: CgroupMountTable,
   fallbackRoot: string,
   hostTotalMemoryBytes: number,
   readFile: (path: string) => string,
@@ -322,16 +385,32 @@ function resolveCgroupMemoryHierarchy(
   parseLimit: (raw: string) => number | 'max' | undefined,
 ): CgroupMemoryResult {
   const unavailableWarnings: string[] = [];
-  for (const candidate of cgroupCandidates(membershipPath, mounts, fallbackRoot)) {
+  const visibleBoundaries: CgroupMemoryBoundary[] = [];
+  const counterFiles = Object.values(files);
+  for (const candidate of cgroupCandidates(membershipPath, mounts, fallbackRoot, table)) {
     const boundaries: CgroupMemoryBoundary[] = [];
     const warnings: string[] = [];
+    const hierarchyComplete = candidate.hierarchyComplete && (version === 1
+      || (!table.mountsByPoint.has(posix.join(candidate.mountPoint, 'cgroup.events'))
+        && isProvenCgroupV2Root(candidate.mountPoint, readFile)));
     let directory = candidate.directory;
     let complete = true;
-    while (directory === candidate.mountPoint || directory.startsWith(`${candidate.mountPoint}/`)) {
+    while (isAtOrBelow(directory, candidate.mountPoint)) {
       let memoryMax: number | 'max' | undefined;
       try {
-        memoryMax = parseLimit(readFile(posix.join(directory, files.limit)));
+        if (!counterFiles.some(file => table.mountsByPoint.has(posix.join(directory, file)))) {
+          memoryMax = parseLimit(readFile(posix.join(directory, files.limit)));
+        }
       } catch (error) {
+        // cgroup v2 exposes memory.max only on non-root cgroups. ENOENT at the
+        // proven hierarchy root is normal, not missing pressure data. The
+        // cgroup.events probe rules out a cgroup-namespace/delegated root that
+        // is actually a non-root cgroup with hidden ancestor limits. Keep
+        // partial/delegated hierarchies and every other read error on the
+        // existing unavailable path; never substitute host metrics there.
+        if (version === 2 && hierarchyComplete
+          && directory === candidate.mountPoint
+          && (error as NodeJS.ErrnoException)?.code === 'ENOENT') break;
         complete = false;
         warnings.push(`cannot read ${directory}/${files.limit}: ${error instanceof Error ? error.message : String(error)}`);
         if (directory === candidate.mountPoint) break;
@@ -342,20 +421,23 @@ function resolveCgroupMemoryHierarchy(
         complete = false;
         warnings.push(`${directory}/${files.limit} has no valid byte value or max token`);
       } else if (typeof memoryMax === 'number') {
-        const boundary = readBoundary(version, directory, memoryMax, hostTotalMemoryBytes, readFile, warnings, files);
+        const boundary = readBoundary(version, directory, memoryMax, hostTotalMemoryBytes, readFile, warnings, files, !hierarchyComplete);
         if (boundary) boundaries.push(boundary);
       }
       if (directory === candidate.mountPoint) break;
       directory = posix.dirname(directory);
     }
-    if (boundaries.length > 0 && candidate.hierarchyComplete) return { kind: 'finite', boundaries, warnings };
-    if (boundaries.length > 0) warnings.push(`${candidate.mountPoint} does not expose finite ancestor limits`);
-    if (complete && candidate.hierarchyComplete) return { kind: 'unlimited' };
-    if (complete) warnings.push(`${candidate.mountPoint} does not expose the full cgroup-v${version} hierarchy`);
+    if (boundaries.length > 0 && hierarchyComplete) return { kind: 'finite', boundaries, warnings };
+    if (complete && hierarchyComplete) return { kind: 'unlimited' };
+    if (candidate.verified) visibleBoundaries.push(...boundaries.filter(
+      boundary => boundary.availableMemoryBytes !== undefined || boundary.memoryFullAvg10 !== undefined,
+    ));
+    if (!hierarchyComplete) warnings.push(`${candidate.mountPoint} does not expose the full cgroup-v${version} hierarchy`);
     unavailableWarnings.push(...warnings);
   }
   return {
     kind: 'unavailable',
+    ...(visibleBoundaries.length > 0 && { visibleBoundaries }),
     warnings: unavailableWarnings.length > 0
       ? unavailableWarnings
       : [`cgroup-v${version} memory hierarchy could not be resolved`],
@@ -366,13 +448,13 @@ function readCgroupV2MemoryPressure(
   hostTotalMemoryBytes: number,
   readFile: (path: string) => string,
   membershipRaw: string,
-  mounts: CgroupMount[],
+  table: CgroupMountTable,
   cgroupRoot: string,
 ): CgroupMemoryResult {
   const membershipPath = parseUnifiedCgroupPath(membershipRaw);
   if (!membershipPath) return { kind: 'none' };
   return resolveCgroupMemoryHierarchy(
-    2, membershipPath, mounts, cgroupRoot, hostTotalMemoryBytes, readFile,
+    2, membershipPath, table.v2, table, cgroupRoot, hostTotalMemoryBytes, readFile,
     CGROUP_V2_FILES, parseCgroupValue,
   );
 }
@@ -381,20 +463,20 @@ function readCgroupV1MemoryPressure(
   hostTotalMemoryBytes: number,
   readFile: (path: string) => string,
   membershipRaw: string,
-  mounts: CgroupMount[],
+  table: CgroupMountTable,
   cgroupRoot: string,
 ): CgroupMemoryResult {
   const membershipPath = parseV1MemoryCgroupPath(membershipRaw);
   if (!membershipPath) return { kind: 'none' };
   return resolveCgroupMemoryHierarchy(
-    1, membershipPath, mounts, posix.join(cgroupRoot, 'memory'), hostTotalMemoryBytes, readFile,
+    1, membershipPath, table.v1Memory, table, posix.join(cgroupRoot, 'memory'), hostTotalMemoryBytes, readFile,
     CGROUP_V1_FILES, parseV1ByteValue,
   );
 }
 
 function pressureFromBoundary(
   boundary: CgroupMemoryBoundary,
-  boundaries: CgroupMemoryBoundary[],
+  boundaries: CgroupMemoryBoundary[] | undefined,
   warnings: string[],
 ): HostMemoryPressure {
   const cgroupSource: MemoryMetricSource = boundary.version === 2 ? 'cgroup-v2' : 'cgroup-v1';
@@ -406,7 +488,7 @@ function pressureFromBoundary(
     availableMemorySource: boundary.availableMemoryBytes === undefined ? 'unavailable' : cgroupSource,
     memoryFullAvg10Source: boundary.memoryFullAvg10 === undefined ? 'unavailable' : cgroupSource,
     cgroupPath: boundary.cgroupPath,
-    cgroupBoundaries: boundaries,
+    ...(boundaries && { cgroupBoundaries: boundaries }),
     warnings,
   };
 }
@@ -450,28 +532,31 @@ export function readHostMemoryPressure(options: MemoryPressureReadOptions = {}):
   // mountinfo is read once and resolved against both hierarchy versions: a
   // pure v1 host has no `0::` record, while a hybrid host may expose a cgroup2
   // mount whose memory controller remains on v1 (memory.max then ENOENT).
-  let v2Mounts: CgroupMount[] = [];
-  let v1MemoryMounts: CgroupMount[] = [];
+  let mountinfo = '';
   try {
-    const mountinfo = readFile(posix.join(procRoot, 'self/mountinfo'));
-    v2Mounts = parseCgroupMounts(mountinfo, { fstype: 'cgroup2' });
-    v1MemoryMounts = parseCgroupMounts(mountinfo, { fstype: 'cgroup', controller: 'memory' });
+    mountinfo = readFile(posix.join(procRoot, 'self/mountinfo'));
   } catch {}
+  const table = parseCgroupMounts(mountinfo);
 
-  const v2 = readCgroupV2MemoryPressure(totalMemoryBytes, readFile, membershipRaw, v2Mounts, cgroupRoot);
+  const v2 = readCgroupV2MemoryPressure(totalMemoryBytes, readFile, membershipRaw, table, cgroupRoot);
   if (v2.kind === 'finite') return finiteCgroupPressure(v2);
-  const v1 = readCgroupV1MemoryPressure(totalMemoryBytes, readFile, membershipRaw, v1MemoryMounts, cgroupRoot);
+  const v1 = readCgroupV1MemoryPressure(totalMemoryBytes, readFile, membershipRaw, table, cgroupRoot);
   if (v1.kind === 'finite') return finiteCgroupPressure(v1);
 
-  // No finite container limit. Read host-wide /proc metrics only when a
-  // hierarchy positively proved unlimited (bare metal / unlimited cgroup),
-  // or when no memory-controller membership exists at all. If resolution
-  // merely degraded (kind 'unavailable'), host PSI must NOT be substituted
-  // for the missing container signal — that rejected healthy v1 containers
-  // whenever an unrelated tenant stressed the host (PSI ~35% at the gate).
-  const hierarchyProvedUnlimited = v2.kind === 'unlimited' || v1.kind === 'unlimited';
-  const noMemoryHierarchy = v2.kind === 'none' && v1.kind === 'none';
-  if (!hierarchyProvedUnlimited && !noMemoryHierarchy) {
+  // No finite container limit. Read host-wide /proc metrics only when every
+  // memory hierarchy that exists positively resolved to none/unlimited (bare
+  // metal / unlimited cgroup, including the cgroup-v2 root without
+  // memory.max). If ANY hierarchy merely degraded (kind 'unavailable' —
+  // delegated mount, permission error, partial hierarchy, or a cgroup
+  // namespace root that could not be proven to be the real root), host PSI must
+  // NOT be substituted for the missing container signal: on a hybrid host the
+  // unresolved v1 memory hierarchy may own the real limit, and a busy neighbour
+  // on the host would reject container spawns with ample cgroup headroom.
+  if (v2.kind === 'unavailable' || v1.kind === 'unavailable') {
+    const visibleCgroupBoundaries = [
+      ...(v2.kind === 'unavailable' ? v2.visibleBoundaries ?? [] : []),
+      ...(v1.kind === 'unavailable' ? v1.visibleBoundaries ?? [] : []),
+    ];
     const warnings = [
       ...(v2.kind === 'unavailable' ? v2.warnings : []),
       ...(v1.kind === 'unavailable' ? v1.warnings : []),
@@ -481,6 +566,7 @@ export function readHostMemoryPressure(options: MemoryPressureReadOptions = {}):
       totalMemorySource: 'host',
       availableMemorySource: 'unavailable',
       memoryFullAvg10Source: 'unavailable',
+      ...(visibleCgroupBoundaries.length > 0 && { visibleCgroupBoundaries }),
       warnings: [...new Set(warnings)],
     };
   }
@@ -540,7 +626,7 @@ export function evaluateWorkerAdmission(
   pressure: HostMemoryPressure,
   config?: WorkerConfig,
 ): WorkerAdmissionDecision {
-  const boundaries = pressure.cgroupBoundaries;
+  const boundaries = pressure.cgroupBoundaries ?? pressure.visibleCgroupBoundaries;
   if (!boundaries || boundaries.length === 0) {
     const policy = resolveWorkerPressurePolicy(config, pressure.totalMemoryBytes);
     const reasons = evaluatePressureReasons(pressure, policy);
@@ -548,7 +634,7 @@ export function evaluateWorkerAdmission(
   }
 
   const evaluated = boundaries.map(boundary => {
-    const candidate = pressureFromBoundary(boundary, boundaries, pressure.warnings);
+    const candidate = pressureFromBoundary(boundary, pressure.cgroupBoundaries, pressure.warnings);
     const policy = resolveWorkerPressurePolicy(config, boundary.totalMemoryBytes);
     const availableScore = boundary.availableMemoryBytes === undefined
       ? Number.POSITIVE_INFINITY
@@ -562,23 +648,28 @@ export function evaluateWorkerAdmission(
     value.availableScore < selected.availableScore ? value : selected
   ));
   const psi = evaluated.reduce((selected, value) => value.psiScore > selected.psiScore ? value : selected);
-  const reasons = [
-    ...evaluateAvailableReason(available.candidate, available.policy),
-    ...evaluatePsiReason(psi.candidate, psi.policy),
-  ];
-  const selected = available;
+  const availableReasons = evaluateAvailableReason(available.candidate, available.policy);
+  const psiReasons = evaluatePsiReason(psi.candidate, psi.policy);
+  const reasons = [...availableReasons, ...psiReasons];
+  if (!pressure.cgroupBoundaries && reasons.length === 0) {
+    return { allowed: true, reasons, pressure, policy: resolveWorkerPressurePolicy(config, pressure.totalMemoryBytes) };
+  }
+  const selected = !pressure.cgroupBoundaries && availableReasons.length === 0 ? psi : available;
+  const availablePressure = pressure.cgroupBoundaries || availableReasons.length > 0 ? available.candidate : undefined;
+  const psiPressure = pressure.cgroupBoundaries || psiReasons.length > 0 ? psi.candidate : undefined;
   const effectivePressure: HostMemoryPressure = {
     ...selected.candidate,
-    ...(available.candidate.availableMemoryBytes !== undefined
+    ...(pressure.visibleCgroupBoundaries && { visibleCgroupBoundaries: pressure.visibleCgroupBoundaries }),
+    ...(availablePressure?.availableMemoryBytes !== undefined
       ? {
-          availableMemoryBytes: available.candidate.availableMemoryBytes,
-          availableMemorySource: available.candidate.availableMemorySource,
+          availableMemoryBytes: availablePressure.availableMemoryBytes,
+          availableMemorySource: availablePressure.availableMemorySource,
         }
       : { availableMemoryBytes: undefined, availableMemorySource: 'unavailable' as const }),
-    ...(psi.candidate.memoryFullAvg10 !== undefined
+    ...(psiPressure?.memoryFullAvg10 !== undefined
       ? {
-          memoryFullAvg10: psi.candidate.memoryFullAvg10,
-          memoryFullAvg10Source: psi.candidate.memoryFullAvg10Source,
+          memoryFullAvg10: psiPressure.memoryFullAvg10,
+          memoryFullAvg10Source: psiPressure.memoryFullAvg10Source,
         }
       : { memoryFullAvg10: undefined, memoryFullAvg10Source: 'unavailable' as const }),
   };

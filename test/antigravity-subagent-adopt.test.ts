@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { drainAntigravityTranscript, hasAntigravityPendingTasks, type AntigravityTranscriptState } from '../src/services/antigravity-transcript.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
+import { shouldNotifyTurnFailure, turnRetryOffer } from '../src/services/turn-failure-notice.js';
 
 let root: string;
 let path: string;
@@ -47,16 +48,400 @@ describe('Antigravity subagent waits in adopt mode', () => {
     const oldSource = state.sourceTurnId;
     expect(drain(true, true)).toEqual([]);
     append(user('Terminal follow-up'), final('Local reply'));
-    const events = drain(true, true);
-    expect(events[0]).toMatchObject({ kind: 'turn_aborted', sourceTurnId: oldSource });
+    const allEvents = drain(true, true);
+    expect(allEvents[0]).toMatchObject({ kind: 'cot', assistantMessage: 'Waiting', antigravityBackgroundProgress: true, sourceTurnId: oldSource });
+    const events = allEvents.filter(e => e.kind !== 'cot');
+    expect(events[0]).toMatchObject({
+      kind: 'turn_aborted',
+      sourceTurnId: oldSource,
+      terminalErrorCode: 'antigravity_turn_superseded',
+    });
     expect(events[2]).toMatchObject({ kind: 'assistant_final', text: 'Local reply', sourceTurnId: events[1].sourceTurnId });
     queue.ingest(events);
     const delivered = queue.drainEmittable();
-    expect(delivered[0]).toMatchObject({ turnId: 'lark-1', finalText: '', terminalStatus: 'ambiguous' });
+    expect(delivered[0]).toMatchObject({
+      turnId: 'lark-1',
+      finalText: '',
+      terminalStatus: 'ambiguous',
+      terminalErrorCode: 'antigravity_turn_superseded',
+    });
+    expect(shouldNotifyTurnFailure({
+      status: delivered[0]!.terminalStatus!,
+      errorCode: delivered[0]!.terminalErrorCode,
+    })).toBe(false);
+    expect(turnRetryOffer({
+      status: delivered[0]!.terminalStatus!,
+      errorCode: delivered[0]!.terminalErrorCode,
+    })).toBe('none');
     expect(delivered[1]).toMatchObject({ finalText: 'Local reply', isLocal: true });
     append(reply('a'), reply('b'), final('Old callback narration'));
     queue.ingest(drain(true, true));
     expect(queue.drainEmittable()).toEqual([]);
+  });
+
+  it('marks an unfinalized adopt turn without pending tasks as superseded on explicit follow-up', () => {
+    const queue = new CodexBridgeQueue();
+    queue.setLocalTurns(true, time);
+    queue.mark('lark-1', 'Lark question', time, undefined, undefined, undefined, true);
+    append(user('Lark question'), tools('read_file'));
+    queue.ingest(drain());
+    const oldSource = state.sourceTurnId;
+    expect(hasAntigravityPendingTasks(state)).toBe(false);
+    expect(state.provisionalFinal).toBeUndefined();
+    append(user('Terminal follow-up'), final('Follow-up answer'));
+    const events = drain(true, true);
+    expect(events[0]).toMatchObject({
+      kind: 'turn_aborted',
+      sourceTurnId: oldSource,
+      terminalErrorCode: 'antigravity_turn_superseded',
+    });
+    queue.ingest(events);
+    const delivered = queue.drainEmittable();
+    expect(delivered[0]).toMatchObject({
+      turnId: 'lark-1',
+      finalText: '',
+      terminalStatus: 'ambiguous',
+      terminalErrorCode: 'antigravity_turn_superseded',
+    });
+    expect(shouldNotifyTurnFailure({
+      status: delivered[0]!.terminalStatus!,
+      errorCode: delivered[0]!.terminalErrorCode,
+    })).toBe(false);
+    expect(delivered[1]).toMatchObject({ finalText: 'Follow-up answer', isLocal: true });
+  });
+
+  it('keeps an unrecovered ERROR_MESSAGE turn untyped so a follow-up still surfaces the failure', () => {
+    const queue = new CodexBridgeQueue();
+    queue.setLocalTurns(true, time);
+    queue.mark('lark-err', 'Lark question', time, undefined, undefined, undefined, true);
+    append(
+      user('Lark question'),
+      { type: 'ERROR_MESSAGE', content: 'error: generation failed' },
+      { type: 'CHECKPOINT' },
+    );
+    queue.ingest(drain());
+    const oldSource = state.sourceTurnId;
+    // State survives serialization between drains.
+    state = JSON.parse(JSON.stringify(state));
+    append(user('Follow-up after error'), final('Second answer'));
+    const events = drain(true, true);
+    expect(events[0]).toMatchObject({ kind: 'turn_aborted', sourceTurnId: oldSource });
+    expect(events[0]!.terminalErrorCode).toBeUndefined();
+    queue.ingest(events);
+    const delivered = queue.drainEmittable();
+    expect(delivered[0]).toMatchObject({
+      turnId: 'lark-err',
+      finalText: '',
+      terminalStatus: 'ambiguous',
+      terminalErrorCode: 'structured_turn_aborted',
+    });
+    expect(shouldNotifyTurnFailure({
+      status: delivered[0]!.terminalStatus!,
+      errorCode: delivered[0]!.terminalErrorCode,
+    })).toBe(true);
+    expect(delivered[1]).toMatchObject({ finalText: 'Second answer', isLocal: true });
+  });
+
+  it.each([
+    ['foreground planner tool', { ...tools('read_file'), step_index: 10 }],
+    ['task-poll planner tool', { ...tools('manage_task', { Action: '"status"' }), step_index: 10 }],
+    ['background RUNNING', { type: 'GENERIC', status: 'RUNNING', step_index: 10, content: 'Tool is running as a background task with task id: conv/task-10' }],
+    ['GENERIC DONE', { type: 'GENERIC', status: 'DONE', step_index: 10, content: 'ok' }],
+    ['waking SYSTEM_MESSAGE', { ...reply('conv/task-1'), step_index: 10 }],
+  ])('clears the error latch on a strictly newer logical %s so a follow-up marks the turn superseded', (_label, recoveryRecord) => {
+    const queue = new CodexBridgeQueue();
+    queue.setLocalTurns(true, time);
+    queue.mark('lark-recovered', 'Lark question', time, undefined, undefined, undefined, true);
+    append(
+      { ...user('Lark question'), step_index: 1 },
+      { type: 'ERROR_MESSAGE', step_index: 9, content: 'retry the model' },
+      recoveryRecord,
+    );
+    queue.ingest(drain());
+    expect(state.endedWithError).toBeUndefined();
+    expect(state.errorStep).toBeUndefined();
+    append({ ...user('Follow-up after recovery'), step_index: 11 }, { ...final('Follow-up answer'), step_index: 12 });
+    const events = drain(true, true);
+    expect(events[0]).toMatchObject({
+      kind: 'turn_aborted',
+      terminalErrorCode: 'antigravity_turn_superseded',
+    });
+    queue.ingest(events);
+    const delivered = queue.drainEmittable();
+    expect(delivered[0]).toMatchObject({
+      turnId: 'lark-recovered',
+      terminalStatus: 'ambiguous',
+      terminalErrorCode: 'antigravity_turn_superseded',
+    });
+    expect(shouldNotifyTurnFailure({
+      status: delivered[0]!.terminalStatus!,
+      errorCode: delivered[0]!.terminalErrorCode,
+    })).toBe(false);
+  });
+
+  it.each([
+    ['older out-of-order RUNNING', 9, { type: 'GENERIC', status: 'RUNNING', step_index: 2, content: 'Tool is running as a background task with task id: conv/task-1' }],
+    ['older out-of-order task-poll', 9, { ...tools('manage_task', { Action: '"status"' }), step_index: 3 }],
+    ['older out-of-order foreground tool', 9, { ...tools('read_file'), step_index: 4 }],
+    ['older out-of-order GENERIC DONE', 9, { type: 'GENERIC', status: 'DONE', step_index: 5, content: 'late tool output' }],
+    ['older out-of-order waking SYSTEM_MESSAGE', 9, { ...reply('conv/task-1'), step_index: 6 }],
+    ['recovery missing step_index', 9, tools('read_file')],
+    ['error missing step_index', undefined, { ...tools('read_file'), step_index: 10 }],
+  ])('preserves the error latch across %s so a follow-up still surfaces the failure', (_label, errorStep, lateRecord) => {
+    const queue = new CodexBridgeQueue();
+    queue.setLocalTurns(true, time);
+    queue.mark('lark-late', 'first', time, undefined, undefined, undefined, true);
+    append(
+      { ...user('first'), step_index: 1 },
+      { type: 'ERROR_MESSAGE', ...(errorStep !== undefined ? { step_index: errorStep } : {}), content: 'generation failed' },
+    );
+    queue.ingest(drain());
+    expect(state.endedWithError).toBe(true);
+    expect(state.errorStep).toBe(errorStep);
+    // Survive serialization before the late record lands.
+    state = JSON.parse(JSON.stringify(state));
+    append(lateRecord);
+    queue.ingest(drain());
+    expect(state.endedWithError).toBe(true);
+    expect(state.errorStep).toBe(errorStep);
+
+    append({ ...user('second'), step_index: 10 }, { ...final('Second answer'), step_index: 11 });
+    const events = drain(true, true);
+    expect(events[0]).toMatchObject({ kind: 'turn_aborted' });
+    expect(events[0]!.terminalErrorCode).toBeUndefined();
+    queue.ingest(events);
+    const delivered = queue.drainEmittable();
+    expect(delivered[0]).toMatchObject({
+      turnId: 'lark-late',
+      finalText: '',
+      terminalStatus: 'ambiguous',
+      terminalErrorCode: 'structured_turn_aborted',
+    });
+    expect(shouldNotifyTurnFailure({
+      status: delivered[0]!.terminalStatus!,
+      errorCode: delivered[0]!.terminalErrorCode,
+    })).toBe(true);
+  });
+
+  it.each([
+    ['older out-of-order content', 9, { ...final('Stale pre-error text'), step_index: 8 }],
+    ['unindexed content after step-indexed error', 9, final('Unindexed text')],
+    ['step-indexed content after unindexed error', undefined, { ...final('Mismatched step text'), step_index: 10 }],
+  ])('does not let %s promote an errored turn to completed via flush or follow-up', (_label, errorStep, lateContent) => {
+    const queue = new CodexBridgeQueue();
+    queue.setLocalTurns(true, time);
+    queue.mark('lark-err-content', 'first', time, undefined, undefined, undefined, true);
+    append(
+      { ...user('first'), step_index: 1 },
+      { type: 'ERROR_MESSAGE', ...(errorStep !== undefined ? { step_index: errorStep } : {}), content: 'generation failed' },
+      lateContent,
+    );
+    queue.ingest(drain(true, true));
+    expect(state.provisionalFinal).toBeUndefined();
+    expect(state.endedWithError).toBe(true);
+    expect(state.errorStep).toBe(errorStep);
+    expect(queue.drainEmittable()).toEqual([]);
+
+    append({ ...user('second'), step_index: 10 }, { ...final('Second answer'), step_index: 11 });
+    const events = drain(true, true);
+    expect(events[0]).toMatchObject({ kind: 'turn_aborted' });
+    expect(events[0]!.terminalErrorCode).toBeUndefined();
+    queue.ingest(events);
+    const delivered = queue.drainEmittable();
+    expect(delivered[0]).toMatchObject({
+      turnId: 'lark-err-content',
+      finalText: '',
+      terminalStatus: 'ambiguous',
+      terminalErrorCode: 'structured_turn_aborted',
+    });
+    expect(shouldNotifyTurnFailure({
+      status: delivered[0]!.terminalStatus!,
+      errorCode: delivered[0]!.terminalErrorCode,
+    })).toBe(true);
+    expect(delivered[1]).toMatchObject({ finalText: 'Second answer', isLocal: true });
+  });
+
+  it('allows a strictly newer content-only recovery step after ERROR_MESSAGE to complete normally', () => {
+    const queue = new CodexBridgeQueue();
+    queue.setLocalTurns(true, time);
+    queue.mark('lark-content-recovered', 'first', time, undefined, undefined, undefined, true);
+    append(
+      { ...user('first'), step_index: 1 },
+      { type: 'ERROR_MESSAGE', step_index: 9, content: 'retry the model' },
+      { ...final('Recovered answer'), step_index: 10 },
+    );
+    const events = drain(true, true);
+    expect(state.endedWithError).toBeUndefined();
+    expect(state.errorStep).toBeUndefined();
+    queue.ingest(events);
+    expect(queue.drainEmittable()).toMatchObject([{
+      turnId: 'lark-content-recovered',
+      finalText: 'Recovered answer',
+    }]);
+  });
+
+  it.each([
+    [
+      'indexed error followed by unindexed error',
+      { type: 'ERROR_MESSAGE', step_index: 9, content: 'indexed failure' },
+      { type: 'ERROR_MESSAGE', content: 'unindexed failure' },
+    ],
+    [
+      'unindexed error followed by indexed error',
+      { type: 'ERROR_MESSAGE', content: 'unindexed failure' },
+      { type: 'ERROR_MESSAGE', step_index: 9, content: 'indexed failure' },
+    ],
+  ])('keeps errorStep uncomparable across %s so a later numeric step cannot clear the latch', (_label, firstError, secondError) => {
+    const queue = new CodexBridgeQueue();
+    queue.setLocalTurns(true, time);
+    queue.mark('lark-mixed-err', 'first', time, undefined, undefined, undefined, true);
+    append(
+      { ...user('first'), step_index: 1 },
+      firstError,
+      secondError,
+    );
+    queue.ingest(drain());
+    expect(state.endedWithError).toBe(true);
+    expect(state.errorStep).toBeUndefined();
+
+    append({ ...tools('read_file'), step_index: 10 });
+    queue.ingest(drain());
+    expect(state.endedWithError).toBe(true);
+    expect(state.errorStep).toBeUndefined();
+
+    append({ ...user('second'), step_index: 11 }, { ...final('Second answer'), step_index: 12 });
+    const events = drain(true, true);
+    expect(events[0]).toMatchObject({ kind: 'turn_aborted' });
+    expect(events[0]!.terminalErrorCode).toBeUndefined();
+    queue.ingest(events);
+    const delivered = queue.drainEmittable();
+    expect(delivered[0]).toMatchObject({
+      turnId: 'lark-mixed-err',
+      finalText: '',
+      terminalStatus: 'ambiguous',
+      terminalErrorCode: 'structured_turn_aborted',
+    });
+    expect(shouldNotifyTurnFailure({
+      status: delivered[0]!.terminalStatus!,
+      errorCode: delivered[0]!.terminalErrorCode,
+    })).toBe(true);
+  });
+
+  it.each([
+    [
+      'indexed error followed by unindexed error',
+      { type: 'ERROR_MESSAGE', step_index: 9, content: 'indexed failure' },
+      { type: 'ERROR_MESSAGE', content: 'unindexed failure' },
+    ],
+    [
+      'unindexed error followed by indexed error',
+      { type: 'ERROR_MESSAGE', content: 'unindexed failure' },
+      { type: 'ERROR_MESSAGE', step_index: 9, content: 'indexed failure' },
+    ],
+  ])('blocks unindexed content-only flush after mixed %s', (_label, firstError, secondError) => {
+    const queue = new CodexBridgeQueue();
+    queue.setLocalTurns(true, time);
+    queue.mark('lark-mixed-content', 'first', time, undefined, undefined, undefined, true);
+    append(
+      { ...user('first'), step_index: 1 },
+      firstError,
+      secondError,
+    );
+    queue.ingest(drain());
+    expect(state.endedWithError).toBe(true);
+    expect(state.errorStep).toBeUndefined();
+    expect(state.errorLatchMixed).toBe(true);
+    // Survive JSON serialization before unindexed content lands.
+    state = JSON.parse(JSON.stringify(state));
+    append(final('unproven answer'));
+    queue.ingest(drain(true, true));
+    expect(state.provisionalFinal).toBeUndefined();
+    expect(state.endedWithError).toBe(true);
+    expect(state.errorLatchMixed).toBe(true);
+    expect(queue.drainEmittable()).toEqual([]);
+
+    append({ ...user('second'), step_index: 11 }, { ...final('Second answer'), step_index: 12 });
+    const events = drain(true, true);
+    expect(events[0]).toMatchObject({ kind: 'turn_aborted' });
+    expect(events[0]!.terminalErrorCode).toBeUndefined();
+    queue.ingest(events);
+    const delivered = queue.drainEmittable();
+    expect(delivered[0]).toMatchObject({
+      turnId: 'lark-mixed-content',
+      finalText: '',
+      terminalStatus: 'ambiguous',
+      terminalErrorCode: 'structured_turn_aborted',
+    });
+    expect(shouldNotifyTurnFailure({
+      status: delivered[0]!.terminalStatus!,
+      errorCode: delivered[0]!.terminalErrorCode,
+    })).toBe(true);
+    expect(delivered[1]).toMatchObject({ finalText: 'Second answer', isLocal: true });
+  });
+
+  it('keeps pure legacy step-less content recovery working when no indexed error occurred', () => {
+    const queue = new CodexBridgeQueue();
+    queue.setLocalTurns(true, time);
+    queue.mark('lark-legacy-content', 'first', time, undefined, undefined, undefined, true);
+    append(
+      user('first'),
+      { type: 'ERROR_MESSAGE', content: 'legacy transient error' },
+    );
+    queue.ingest(drain());
+    expect(state.endedWithError).toBe(true);
+    expect(state.errorStep).toBeUndefined();
+    expect(state.errorLatchMixed).toBeUndefined();
+
+    append(final('Legacy recovered answer'));
+    queue.ingest(drain(true, true));
+    expect(queue.drainEmittable()).toMatchObject([{
+      turnId: 'lark-legacy-content',
+      finalText: 'Legacy recovered answer',
+    }]);
+  });
+
+  it('retains the highest errorStep across out-of-order numeric errors before allowing recovery', () => {
+    const queue = new CodexBridgeQueue();
+    queue.setLocalTurns(true, time);
+    queue.mark('lark-max-err', 'first', time, undefined, undefined, undefined, true);
+    append(
+      { ...user('first'), step_index: 1 },
+      { type: 'ERROR_MESSAGE', step_index: 12, content: 'newer failure' },
+      { type: 'ERROR_MESSAGE', step_index: 9, content: 'older late failure' },
+    );
+    queue.ingest(drain());
+    expect(state.endedWithError).toBe(true);
+    expect(state.errorStep).toBe(12);
+
+    // step 10 is newer than 9 but older than max errorStep 12 → stays latched.
+    append({ ...tools('read_file'), step_index: 10 });
+    queue.ingest(drain());
+    expect(state.endedWithError).toBe(true);
+    expect(state.errorStep).toBe(12);
+
+    // step 13 is strictly newer than 12 → clears latch so follow-up marks superseded.
+    append({ ...tools('read_file'), step_index: 13 });
+    queue.ingest(drain());
+    expect(state.endedWithError).toBeUndefined();
+    expect(state.errorStep).toBeUndefined();
+
+    append({ ...user('second'), step_index: 14 }, { ...final('Second answer'), step_index: 15 });
+    const events = drain(true, true);
+    expect(events[0]).toMatchObject({
+      kind: 'turn_aborted',
+      terminalErrorCode: 'antigravity_turn_superseded',
+    });
+    queue.ingest(events);
+    const delivered = queue.drainEmittable();
+    expect(delivered[0]).toMatchObject({
+      turnId: 'lark-max-err',
+      terminalStatus: 'ambiguous',
+      terminalErrorCode: 'antigravity_turn_superseded',
+    });
+    expect(shouldNotifyTurnFailure({
+      status: delivered[0]!.terminalStatus!,
+      errorCode: delivered[0]!.terminalErrorCode,
+    })).toBe(false);
   });
 
   it('cancels one agent while preserving the other and a command wait after state serialization', () => {
@@ -122,7 +507,9 @@ describe('Antigravity subagent waits in adopt mode', () => {
     expect(pendingTail).not.toBe('');
     state = JSON.parse(JSON.stringify(state));
     appendFileSync(path, bytes.subarray(split));
-    const events = drain(true, true);
+    const allEvents = drain(true, true);
+    expect(allEvents[0]).toMatchObject({ kind: 'cot', assistantMessage: 'Waiting', antigravityBackgroundProgress: true });
+    const events = allEvents.filter(e => e.kind !== 'cot');
     expect(events.map(e => e.kind)).toEqual(['turn_aborted', 'user']);
     expect(events[1].text).toBe('第二问😀');
     expect(state.sourceTurnId).toBe(events[1].sourceTurnId);

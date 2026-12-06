@@ -1,4 +1,8 @@
+import './helpers/require-fenced-data-dir.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const h = vi.hoisted(() => ({
   bot: undefined as any,
@@ -8,7 +12,30 @@ const h = vi.hoisted(() => ({
   hints: vi.fn(),
   dm: vi.fn(),
   persistDeferred: vi.fn(),
+  denyReceiptRemoval: false,
+  denyReceiptWrite: false,
 }));
+
+vi.mock('node:fs', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, rmSync: (...args: Parameters<typeof actual.rmSync>) => {
+    if (h.denyReceiptRemoval && String(args[0]).includes('required-scope-notified-')) {
+      h.denyReceiptRemoval = false;
+      throw Object.assign(new Error('cannot remove receipt'), { code: 'EACCES' });
+    }
+    return actual.rmSync(...args);
+  } };
+});
+vi.mock('../src/utils/atomic-write.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/utils/atomic-write.js')>();
+  return { ...actual, atomicWriteFileSync: (...args: Parameters<typeof actual.atomicWriteFileSync>) => {
+    if (h.denyReceiptWrite && args[0].includes('required-scope-notified-')) {
+      h.denyReceiptWrite = false;
+      throw Object.assign(new Error('cannot replace receipt'), { code: 'EROFS' });
+    }
+    return actual.atomicWriteFileSync(...args);
+  } };
+});
 
 vi.mock('../src/bot-registry.js', async (importOriginal) => ({
   ...(await importOriginal() as object),
@@ -34,8 +61,9 @@ vi.mock('../src/im/lark/client.js', async (importOriginal) => ({
 import { checkRequiredScopes, ensureVcMeetingEventsSubscribed } from '../src/im/lark/event-dispatcher.js';
 import { readDefaultScopeManifest } from '../src/setup/open-platform-automation.js';
 import type { RegisterAppOptions } from '../src/setup/register-app.js';
-import { BOTMUX_REQUIRED_SCOPES, VC_MEETING_FEATURE_SCOPES } from '../src/setup/verify-permissions.js';
+import { BOTMUX_REQUIRED_SCOPES, VC_MEETING_FEATURE_SCOPES, VC_MEETING_REALTIME_VOICE_SCOPES } from '../src/setup/verify-permissions.js';
 import { logger } from '../src/utils/logger.js';
+import { config } from '../src/config.js';
 
 const APP = 'cli_scope_selfcheck';
 const makeBot = (config: Record<string, unknown> = {}) => ({
@@ -45,10 +73,11 @@ const makeBot = (config: Record<string, unknown> = {}) => ({
 });
 
 /** Lark app-info stub: `granted` scopes in both token buckets, or an error `code`. */
-function stubLark(app: { granted?: string[]; code?: number; reviewVersion?: string; approveRepair?: boolean; userOnly?: string; tenantOnly?: boolean; legacy?: boolean }): void {
+function stubLark(app: { granted?: string[]; code?: number; reviewVersion?: string; approveRepair?: boolean | 'unavailable'; userOnly?: string; tenantOnly?: boolean; legacy?: boolean }): void {
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
     if (String(url).includes('tenant_access_token')) return Response.json({ code: 0, tenant_access_token: 't' });
     if (String(url).endsWith('/v6/scopes')) {
+      if (app.approveRepair === 'unavailable') return Response.json({ code: 99991672 });
       const buckets = h.register.mock.lastCall?.[0]?.addons.scopes;
       const scopes = app.approveRepair ? ['tenant', 'user'].flatMap(scope_type =>
         (buckets?.[scope_type] ?? []).map((scope_name: string) => ({ scope_name, scope_type, grant_status: 1 }))) : [];
@@ -96,6 +125,206 @@ beforeEach(() => {
   });
 });
 afterEach(() => { vi.unstubAllGlobals(); });
+
+describe('required-scope manual warning', () => {
+  const all = [...critical, ...optional];
+  const otherMissing = critical.find(name => name !== missingCriticalScope)!;
+  let dataDir: string;
+  beforeEach(() => {
+    dataDir = mkdtempSync(join(tmpdir(), 'botmux-scope-warning-'));
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    // Neither the web session nor the official link service can offer repair.
+    h.register.mockResolvedValue({ ok: false, reason: 'network_error' });
+    h.denyReceiptRemoval = false;
+    h.denyReceiptWrite = false;
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(dataDir, { force: true, recursive: true });
+  });
+
+  it('records the delivered manual warning once and sends again when scopes, recipient, or confirmed health change', async () => {
+    stubLark({ granted: all.filter(scope => scope !== missingCriticalScope) });
+    await checkRequiredScopes(APP);
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(1);
+    expect(h.dm.mock.lastCall?.[2]).toContain(missingCriticalScope);
+    expect(h.automate).toHaveBeenCalledTimes(2);
+    expect(h.register).toHaveBeenCalledTimes(2);
+
+    stubLark({ granted: all.filter(scope => scope !== otherMissing) });
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(2);
+    expect(h.dm.mock.lastCall?.[2]).toContain(otherMissing);
+
+    h.bot.resolvedAllowedUsers = ['ou_other_admin'];
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(3);
+    expect(h.dm.mock.lastCall?.[1]).toBe('ou_other_admin');
+
+    stubLark({ granted: all });
+    await checkRequiredScopes(APP);
+    stubLark({ granted: all.filter(scope => scope !== otherMissing) });
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(4);
+  });
+
+  it('allows another manual warning after transport failure and an inconclusive check still preserves the later receipt', async () => {
+    stubLark({ granted: all.filter(scope => scope !== missingCriticalScope) });
+    h.dm.mockRejectedValueOnce(new Error('temporary delivery failure'));
+    await checkRequiredScopes(APP);
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(2);
+
+    stubLark({ granted: [] });
+    await checkRequiredScopes(APP);
+    stubLark({ granted: all.filter(scope => scope !== missingCriticalScope) });
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(2);
+  });
+
+  it('checks the recipient again before a queued write and preserves the new admin receipt', async () => {
+    stubLark({ granted: all.filter(scope => scope !== missingCriticalScope) });
+    const deliveredTo: string[] = [];
+    let releaseOldWrite!: () => void;
+    const oldWrite = new Promise<void>(resolve => { releaseOldWrite = resolve; });
+    const recordWrite = async (...args: any[]) => {
+      args[6]?.beforeWrite?.();
+      deliveredTo.push(args[1]);
+    };
+    h.dm.mockImplementationOnce(async (...args: any[]) => {
+      await oldWrite;
+      return recordWrite(...args);
+    }).mockImplementation(recordWrite);
+
+    const inFlight = checkRequiredScopes(APP);
+    try {
+      await vi.waitFor(() => expect(h.dm).toHaveBeenCalledTimes(1));
+      h.bot.resolvedAllowedUsers = ['ou_new_admin'];
+      await checkRequiredScopes(APP);
+      expect(deliveredTo).toEqual(['ou_new_admin']);
+    } finally {
+      releaseOldWrite();
+      await inFlight;
+    }
+    await checkRequiredScopes(APP);
+    expect(deliveredTo).toEqual(['ou_new_admin']);
+  });
+
+  it('allows a recurrence after a healthy check even if the old receipt cannot be removed', async () => {
+    const missing = all.filter(scope => scope !== missingCriticalScope);
+    stubLark({ granted: missing });
+    await checkRequiredScopes(APP);
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(1);
+
+    h.denyReceiptRemoval = true;
+    stubLark({ granted: all });
+    await checkRequiredScopes(APP);
+    expect(h.denyReceiptRemoval).toBe(false);
+
+    stubLark({ granted: missing });
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(2);
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses the latest delivered warning when replacing the previous disk receipt fails', async () => {
+    const missing = all.filter(scope => scope !== missingCriticalScope);
+    stubLark({ granted: missing });
+    await checkRequiredScopes(APP);
+    h.denyReceiptWrite = true;
+    stubLark({ granted: all.filter(scope => scope !== otherMissing) });
+    await checkRequiredScopes(APP);
+    expect(h.denyReceiptWrite).toBe(false);
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(2);
+
+    stubLark({ granted: missing });
+    await checkRequiredScopes(APP);
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('checkRequiredScopes — VC permission notification deduplication', () => {
+  const voiceScope = 'vc:meeting.bot.realtime:write';
+  const vcScopes = [...VC_MEETING_FEATURE_SCOPES, ...VC_MEETING_REALTIME_VOICE_SCOPES].map(scope => scope.name);
+  const grantExcept = (...missing: string[]) => stubLark({
+    granted: [...critical, ...optional, ...vcScopes.filter(scope => !missing.includes(scope))],
+  });
+  let dataDir: string;
+  let originalDataDir: string;
+
+  beforeEach(() => {
+    dataDir = mkdtempSync(join(tmpdir(), 'botmux-vc-scope-notify-'));
+    originalDataDir = config.session.dataDir;
+    config.session.dataDir = dataDir;
+    h.bot = makeBot({ vcMeetingAgent: { enabled: true } });
+    grantExcept(voiceScope);
+  });
+
+  afterEach(() => {
+    config.session.dataDir = originalDataDir;
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('notifies once for an unchanged missing-scope set across repeated startup checks', async () => {
+    await checkRequiredScopes(APP);
+    h.bot = makeBot({ vcMeetingAgent: { enabled: true } });
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(1);
+    expect(h.dm.mock.calls[0]![2]).toContain(voiceScope);
+  });
+
+  it('does not silence a failed delivery and records only successful notification', async () => {
+    h.dm.mockRejectedValueOnce(new Error('network unavailable'));
+    await checkRequiredScopes(APP);
+    await checkRequiredScopes(APP);
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(2);
+  });
+
+  it('notifies the new administrator after a recipient change', async () => {
+    await checkRequiredScopes(APP);
+    h.bot.resolvedAllowedUsers = ['ou_new_admin'];
+    await checkRequiredScopes(APP);
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(2);
+    expect(h.dm.mock.calls[1]![1]).toBe('ou_new_admin');
+  });
+
+  it('notifies when the missing set changes and when a fixed permission regresses', async () => {
+    await checkRequiredScopes(APP);
+    grantExcept(voiceScope, vcScopes.find(scope => scope !== voiceScope)!);
+    await checkRequiredScopes(APP);
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(2);
+    grantExcept();
+    await checkRequiredScopes(APP);
+    grantExcept(voiceScope);
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(3);
+  });
+
+  it('serializes overlapping startup checks while notification is still in flight', async () => {
+    let releaseDelivery!: () => void;
+    let deliveryStarted!: () => void;
+    const started = new Promise<void>(resolve => { deliveryStarted = resolve; });
+    const pending = new Promise<void>(resolve => { releaseDelivery = resolve; });
+    h.dm.mockImplementationOnce(() => { deliveryStarted(); return pending; });
+    const first = checkRequiredScopes(APP);
+    await started;
+    const second = checkRequiredScopes(APP);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    const callsWhilePending = h.dm.mock.calls.length;
+    releaseDelivery();
+    await Promise.all([first, second]);
+    expect(callsWhilePending).toBe(1);
+    expect(h.dm).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('checkRequiredScopes — 官方增量确认', () => {
   it('有有效网页登录态时缺关键权限静默补齐，不发确认链接', async () => {
@@ -348,6 +577,60 @@ describe('checkRequiredScopes — 官方增量确认', () => {
     stubLark({ code: 99991672, approveRepair: true });
     await checkRequiredScopes(APP);
     expect(requested()).toEqual(['application:application:self_manage']);
+  });
+
+  it('权限修复确认后的 scopes 回读沿用单 Bot 自定义 OpenAPI 基址', async () => {
+    h.bot = makeBot({ openApiBaseUrl: 'https://open-api.example.com' });
+    stubLark({ code: 99991672, approveRepair: true });
+    await checkRequiredScopes(APP);
+    const scopesCalls = vi.mocked(fetch).mock.calls
+      .map(([url]) => String(url))
+      .filter(url => url.endsWith('/v6/scopes'));
+    expect(scopesCalls.length).toBeGreaterThan(0);
+    // 修复确认后的回读是最后一次 /v6/scopes 调用；R2 发现该 identity 漏传
+    // openApiBaseUrl，回读落到官方域，私有网关 Bot 会得到错误的权限结论。
+    expect(scopesCalls.at(-1)).toBe('https://open-api.example.com/open-apis/application/v6/scopes');
+  });
+
+  it.each([true, false, 'unavailable'] as const)('notifies the owner about restarting only after self_manage is confirmed (readback=%s)', async readbackState => {
+    stubLark({ code: 99991672, approveRepair: readbackState });
+    await checkRequiredScopes(APP);
+    expect(requested()).toEqual(['application:application:self_manage']);
+    expect(h.dm.mock.calls.map(call => call[1])).toEqual(['ou_admin', 'ou_admin']);
+    expect(h.dm.mock.calls[0]![2]).toContain(link);
+    const readback = h.dm.mock.calls[1]![2];
+    if (readbackState === true) {
+      expect(readback).toContain('`botmux restart`');
+      expect(readback).toContain('整组 Bot');
+    } else expect(readback).not.toContain('`botmux restart`');
+  });
+
+  it('does not request a restart when the startup scan could read the scope list', async () => {
+    stubLark({ granted: [...critical, ...optional].filter(name => name !== missingCriticalScope), approveRepair: true });
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(2);
+    expect(h.dm.mock.calls[1]![2]).not.toContain('`botmux restart`');
+  });
+
+  it('does not send the self-check result to a previous owner after readback', async () => {
+    stubLark({ code: 99991672, approveRepair: true });
+    const fetcher = vi.mocked(fetch);
+    const respond = fetcher.getMockImplementation()!;
+    const resumeReadback = Promise.withResolvers<void>();
+    fetcher.mockImplementation(async (url, init) => {
+      if (String(url).endsWith('/v6/scopes')) await resumeReadback.promise;
+      return respond(url, init);
+    });
+    const check = checkRequiredScopes(APP);
+    try {
+      await vi.waitFor(() => expect(fetcher.mock.calls.some(([url]) => String(url).endsWith('/v6/scopes'))).toBe(true));
+      h.bot.resolvedAllowedUsers = ['ou_new_owner'];
+    } finally {
+      resumeReadback.resolve();
+      await check;
+    }
+    expect(h.dm).toHaveBeenCalledTimes(1);
+    expect(h.dm.mock.calls[0]![2]).toContain(link);
   });
 
   it('确认链接生成失败时保留手动 self_manage 链接', async () => {

@@ -40,7 +40,7 @@ function wokenClaudeWorker(opts: { promptReady?: boolean; transcriptPath?: strin
     bridgeIngest: vi.fn(),
     bridgeMarkPendingTurn: (content: string, turnId: string, dispatchAttempt?: number) =>
       bridgeQueue.mark(turnId, undefined, Date.now(), content, dispatchAttempt),
-    idleDetector: { isStartupPending: () => false, reset: vi.fn(), feed: vi.fn(), fireIdle: vi.fn() },
+    idleDetector: { ...scope.idleDetector, reset: vi.fn(), feed: vi.fn(), fireIdle: vi.fn() },
     traexFirstPromptViewportRejects: () => false,
     remoteRunnerRecoveredTurnInFlight: false,
     bareShellLaunchBlocked: false,

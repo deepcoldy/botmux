@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { getBot, getBotBrand } from '../bot-registry.js';
+import { effectiveBotDisplayName, getBot, getBotBrand } from '../bot-registry.js';
 import { fetchDaemonIpc } from '../core/daemon-ipc-auth.js';
 import type { SessionTaskFacts } from '../core/session-task-status.js';
 import {
@@ -41,7 +41,7 @@ function resolveStoredDaemonBotName(appId: string, dataDir: string): string | un
 
 export function resolveBotDisplayNameForProjectCard(appId: string, dataDir: string): string {
   try {
-    const local = getBot(appId)?.botName?.trim();
+    const local = effectiveBotDisplayName(getBot(appId), '').trim();
     if (local) return local;
   } catch { /* peer bot not registered in this daemon */ }
   const online = findOnlineDaemon(appId, dataDir)?.botName?.trim();

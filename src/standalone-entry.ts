@@ -8,12 +8,31 @@ if (process.argv[2] === '__worker' && typeof process.send === 'function') {
     process,
     STANDALONE_WORKER_FIRST_IPC_TIMEOUT_MS,
   );
-}
-
-// statusline 每条 assistant 消息都会被 Claude 调一次：跳过 cli.js 整张模块图的求值，
-// 只跑叶子模块（与 Node/Bun 源码态的 statusline-entry.js 同一实现）。
-if (process.argv[2] === 'statusline') {
+  // The source worker is also entered directly by its parent. Once the
+  // preload owns the first IPC message, the command-line dispatcher has
+  // no work to do for this worker.
+  await import('./worker.js');
+} else if (process.argv[2] === 'statusline') {
+  // statusline 每条 assistant 消息都会被 Claude 调一次：跳过 cli.js 整张模块图的求值，
+  // 只跑叶子模块（与 Node/Bun 源码态的 statusline-entry.js 同一实现）。
   await (await import('./services/statusline-command.js')).runStatusline();
+} else if (process.argv[2] === 'session-ready' && process.env.BOTMUX_RIFF_HOST_TOOLS !== '1') {
+  // SessionStart hooks block the composer. Riff host-tool routing stays in
+  // the full dispatcher; local and daemon-bound hooks only need this command.
+  await (await import('./services/session-ready-command.js')).runSessionReady();
+  process.exit(0);
+} else if (process.argv[2] === '__sandbox-network-runner') {
+  // sandbox-network-runner 在隔离 namespace 内外各启动一次，不需要 cli.js 的完整模块图；
+  // 在入口层直连叶子模块，与源码态行为一致，同时让 src/cli.ts 脱离沙盒网络运行时链路。
+  await import('./sandbox-network-runner.js');
+} else if (process.argv[2] === '__program-status-relay') {
+  // Each Claude tmux pane keeps this relay for its lifetime. Enter it just as
+  // the Node launcher does, without retaining the command dispatch graph.
+  await import('./program-status-relay.js');
+} else if (process.argv[2] === 'user-prompt-hook' && process.env.BOTMUX_RIFF_HOST_TOOLS !== '1') {
+  // Claude waits for the context claim on each prompt. Riff keeps its host
+  // dispatch in the full CLI, and this local hook owns its stdout flush.
+  await (await import('./services/user-prompt-hook-command.js')).runUserPromptHook();
 } else {
   await import('./cli.js');
 }

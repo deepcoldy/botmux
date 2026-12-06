@@ -87,6 +87,9 @@ export interface CodexCapacityFallbackState {
   switching?: boolean;
   /** The source turn completed naturally while a confirmed switch was in flight. */
   terminalSettled?: boolean;
+  /** A newer explicit model choice superseded this switch, including while
+   * its mutation is still waiting for an existing admission to drain. */
+  modelPinChanged?: boolean;
 }
 
 export interface CodexCapacityFallbackTrigger {
@@ -246,6 +249,7 @@ export function settleCodexCapacityFallback(
     // A natural answer is an external cancellation, unlike the kill/new-generation
     // notifications produced by this switch itself. Keep the state as the switch's
     // ownership token, but make every subsequent checkpoint refuse the resume.
+    if (reason === 'model_pin_changed') state.modelPinChanged = true;
     if (reason === 'final_output' || reason.startsWith('turn_terminal:')) {
       state.terminalSettled = true;
     }
@@ -294,14 +298,16 @@ async function runDowngrade(
     dashboardEventBus.publish({ type: 'session.update', body: { sessionId, patch } });
   });
 
-  const switchCancelled = (): boolean => state.terminalSettled === true || ds.codexCapacityFallback !== state;
-  const cancelledOutcome = (): DowngradeOutcome => switchCancelled() ? 'gone' : 'declined';
+  const switchCancelled = (): boolean => state.terminalSettled === true || state.modelPinChanged === true || ds.codexCapacityFallback !== state;
+  const registered = (): boolean => findActive(ds.session.sessionId) === ds && ds.session.status === 'active';
+  const ownsSourceTurn = (): boolean => registered() && ds.worker === trigger.worker && !trigger.worker.killed
+    && ds.lastCliInputTurnId === plan.sourceTurnId;
+  // Only used before the switch retires its worker. If it disappeared while
+  // admission was draining, the old fallback state has no live source.
+  const cancelledOutcome = (): DowngradeOutcome => switchCancelled() || !ownsSourceTurn() ? 'gone' : 'declined';
 
   const gate = await withMutation(ds.larkAppId, MUTATION_ACQUIRE_TIMEOUT_MS, async (): Promise<DowngradeOutcome> => {
-    const registered = (): boolean => findActive(ds.session.sessionId) === ds && ds.session.status === 'active';
-    const owned = (): boolean => !switchCancelled() && registered() && ds.worker === trigger.worker && !trigger.worker.killed
-      && ds.lastCliInputTurnId === plan.sourceTurnId && !hasNewerInput(ds)
-      && Boolean(ds.session.cliSessionId);
+    const owned = (): boolean => !switchCancelled() && ownsSourceTurn() && !hasNewerInput(ds) && Boolean(ds.session.cliSessionId);
     if (!owned()) return cancelledOutcome();
 
     const botCfg = getBotConfig(ds.larkAppId);
@@ -349,6 +355,7 @@ async function runDowngrade(
       reply: ds.currentReplyTarget,
       failedTurnRecovery: ds.session.failedTurnRecovery,
       spawnModelOverride: ds.spawnModelOverride,
+      codexCapacityOverride: ds.codexCapacityOverride,
       modelPinCleared: ds.modelPinCleared,
       launch: structuredClone(Object.fromEntries(SWITCHED_SESSION_FIELDS.map(key => [key, ds.session[key]]))),
     };
@@ -386,6 +393,7 @@ async function runDowngrade(
       }
       ds.hasHistory = true;
       ds.spawnModelOverride = previous.spawnModelOverride;
+      ds.codexCapacityOverride = previous.codexCapacityOverride;
       ds.modelPinCleared = previous.modelPinCleared;
     };
     const persistBestEffort = (): void => {
@@ -475,11 +483,17 @@ async function runDowngrade(
         resetCodexModelSelection(ds.session);
         ds.session.modelPin = nextPin;
         ds.spawnModelOverride = undefined;
+        delete ds.codexCapacityOverride;
         delete ds.modelPinCleared;
         if (ds.session.quotaFallback?.cliId === cliId) {
           ds.session.quotaFallback = { ...ds.session.quotaFallback, model: plan.toModel };
         }
       } else {
+        ds.codexCapacityOverride = {
+          model: plan.toModel,
+          previousSpawnModelOverride: ds.codexCapacityOverride && ds.codexCapacityOverride.model === ds.spawnModelOverride
+            ? ds.codexCapacityOverride.previousSpawnModelOverride : ds.spawnModelOverride,
+        };
         ds.spawnModelOverride = plan.toModel;
       }
       ds.hasHistory = true;

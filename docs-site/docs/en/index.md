@@ -34,7 +34,7 @@ Add the bot to a Lark group and @ it with “How do I build this project?” or 
 
 ➡️ Installing for the first time? Follow the [Quickstart](/en/quickstart) and check [Prerequisites](/en/prerequisites) for the CLI, tmux, and other requirements.
 
-> Mac users can also install the signed and notarized [Botmux Desktop app](/en/desktop). In the current version, first-time use still requires one command-line initialization; an existing configuration opens directly.
+> Mac users can also install the signed and notarized native Swift [Botmux Desktop app](/en/desktop) (Apple Silicon `arm64` and Intel `x64`, macOS 13.0+): double-click to set up your first bot locally with no terminal setup required, with automatic runtime updates and a `~/.botmux/bin/botmux` CLI shim.
 
 ## Everyday uses
 

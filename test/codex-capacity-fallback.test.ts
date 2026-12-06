@@ -11,6 +11,7 @@ import {
   setCardDispatcher,
 } from '../src/core/ask-broker.js';
 import type { AskResult, CreateAskInput } from '../src/core/ask-types.js';
+import { tryWithBotTurnMutation, withBotTurnAdmission } from '../src/core/bot-turn-mutation-gate.js';
 import { recordFailedTurnTerminal } from '../src/core/failed-turn-recovery.js';
 import {
   buildCodexCapacityFallbackPrompt,
@@ -335,6 +336,7 @@ describe('handleCodexCapacityRetry', () => {
 
     const fork = harness.forkedCalls[0];
     expect(fork.spawnModelOverride).toBe('gpt-5.4');
+    expect(ds.codexCapacityOverride).toEqual({ model: 'gpt-5.4', previousSpawnModelOverride: undefined });
     expect(fork.modelPin).toBeUndefined();
     expect(fork.opts.resume).toBe(true);
     expect(fork.opts.turnId).toMatch(new RegExp(`^${CODEX_CAPACITY_FALLBACK_TURN_PREFIX}`));
@@ -359,6 +361,21 @@ describe('handleCodexCapacityRetry', () => {
     expect(harness.askInputs).toHaveLength(2);
     expect(harness.askInputs[1]?.requestId).toBe(`${nextTurnId}:gpt-5.4:gpt-5.3-codex`);
     expect(harness.forkedCalls[1]?.spawnModelOverride).toBe('gpt-5.3-codex');
+    expect(ds.codexCapacityOverride).toEqual({ model: 'gpt-5.3-codex', previousSpawnModelOverride: undefined });
+    settleCodexCapacityFallback(ds, 'turn_terminal:completed', ds.lastCliInputTurnId);
+    expect(ds.codexCapacityFallback).toBeUndefined();
+    expect(ds.codexCapacityOverride?.model).toBe('gpt-5.3-codex');
+  });
+
+  it('retains the original trigger override across repeated temporary downgrades', async () => {
+    const ds = makeDs({ spawnModelOverride: 'trigger-model' });
+    const harness = makeDeps(ds);
+    handleCodexCapacityRetry(ds, makeTrigger(ds).trigger, harness.deps);
+    await flushMicrotasks();
+    expect(ds.codexCapacityOverride).toEqual({ model: 'gpt-5.4', previousSpawnModelOverride: 'trigger-model' });
+    handleCodexCapacityRetry(ds, makeTrigger(ds, { turnId: ds.lastCliInputTurnId, model: 'gpt-5.4', worker: ds.worker }).trigger, harness.deps);
+    await flushMicrotasks();
+    expect(ds.codexCapacityOverride).toEqual({ model: 'gpt-5.3-codex', previousSpawnModelOverride: 'trigger-model' });
   });
 
   it('moves both current and pending turn to the hop turn and rotates slots so the new card never reuses the prior uuid', async () => {
@@ -596,6 +613,7 @@ describe('handleCodexCapacityRetry', () => {
     await flushMicrotasks();
 
     expect(ds.spawnModelOverride).toBe('gpt-6.1-sol');
+    expect(ds.codexCapacityOverride).toBeUndefined();
     expect(ds.activeInteractiveTurn?.turnId).toBe(TURN);
     expect(ds.codexCapacityFallback?.declinedForTurn).toBe(true);
     expect(reply).toHaveBeenCalledWith(expect.stringContaining('失败'));
@@ -676,6 +694,51 @@ describe('handleCodexCapacityRetry', () => {
     expect(ds.codexCapacityFallback).toBeUndefined();
     expect(reply).not.toHaveBeenCalled();
   });
+
+  it.each(['killWorker', 'worker_exit'])(
+    'clears an externally retired source on %s while the downgrade waits for admission to drain',
+    async reason => {
+      const ds = makeDs();
+      const oldWorker = ds.worker;
+      const mutationRequested = vi.fn();
+      const mutationEntered = vi.fn();
+      let releaseAdmission!: () => void;
+      const admissionHeld = new Promise<void>(resolve => { releaseAdmission = resolve; });
+      const admission = withBotTurnAdmission(APP, () => admissionHeld);
+      const harness = makeDeps(ds, {
+        withBotTurnMutation: (appId, timeoutMs, action) => {
+          const queued = tryWithBotTurnMutation(appId, timeoutMs, () => {
+            mutationEntered();
+            return action();
+          });
+          mutationRequested();
+          return queued;
+        },
+      });
+      const { trigger, reply } = makeTrigger(ds);
+
+      try {
+        expect(handleCodexCapacityRetry(ds, trigger, harness.deps)).toBe(true);
+        await vi.waitFor(() => expect(mutationRequested).toHaveBeenCalledOnce());
+        expect(mutationEntered).not.toHaveBeenCalled();
+        expect(ds.codexCapacityFallback?.switching).toBe(true);
+        settleCodexCapacityFallback(ds, reason, undefined, { invalidateAsk: harness.deps.invalidateAsk });
+        if (reason === 'killWorker') oldWorker.killed = true;
+        else oldWorker.exitCode = 0;
+        ds.worker = null;
+      } finally {
+        releaseAdmission();
+        await admission;
+      }
+      await vi.waitFor(() => expect(mutationEntered).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(ds.codexCapacityFallback).toBeUndefined());
+      expect(harness.updatedSessions).toHaveLength(0);
+      expect(harness.killed).toHaveLength(0);
+      expect(harness.destroyedPanes).toHaveLength(0);
+      expect(harness.forkedCalls).toHaveLength(0);
+      expect(reply).not.toHaveBeenCalled();
+    },
+  );
 
   it('does not mistake the switch-owned kill and new generation for external terminal cancellation', async () => {
     const ds = makeDs();

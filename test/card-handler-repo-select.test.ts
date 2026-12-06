@@ -56,6 +56,7 @@ vi.mock('../src/config.js', () => ({
 }));
 
 vi.mock('../src/services/session-store.js', () => ({
+  listSessions: vi.fn(() => []),
   registerSessionBridgeSendMarkerCleanupFence: vi.fn(),
   cleanupSessionBridgeSendMarkers: vi.fn(),
   cleanupSessionBridgeSendMarkersNow: vi.fn(),
@@ -492,6 +493,29 @@ describe('repo select card — plain switch', () => {
     expect(deliverEphemeralOrReply).not.toHaveBeenCalled();
     // The buffered message IS the first real user turn — nothing left pending.
     expect(ds.session.initialUserTurnPending).toBeUndefined();
+  });
+
+  it('settles a selected opening only after the repo-card fork accepts it', async () => {
+    const ds = makeDs({
+      hasHistory: false,
+      pendingRepo: true,
+      pendingPrompt: 'hello world',
+      pendingTurnId: 'om_initial_turn',
+      worker: null,
+    });
+    ds.session.initialUserTurnPending = true;
+    const { deps } = makeDeps(ds);
+
+    vi.mocked(forkWorker).mockReturnValueOnce(false);
+    await handleCardAction(makeSelectEvent('repo_switch', '/repos/alpha'), deps, APP_ID);
+    expect(ds.session.initialUserTurnPending).toBe(true);
+    expect(ds.pendingRepo).toBe(true);
+    expect(ds.pendingPrompt).toBe('hello world');
+
+    await handleCardAction(makeSelectEvent('repo_switch', '/repos/alpha'), deps, APP_ID);
+    expect(ds.session.initialUserTurnPending).toBeUndefined();
+    expect(ds.pendingRepo).toBe(false);
+    expect(forkWorker).toHaveBeenCalledTimes(2);
   });
 
   it('uses the selected CLI snapshot when pendingRepo is submitted from the card', async () => {

@@ -201,6 +201,7 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
       sessionId,
       resume,
       resumeSessionId,
+      onResumeTarget,
       forkSession,
       workingDir,
       model,
@@ -212,9 +213,9 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
       locale,
       larkAppId,
       noTransport,
+      attentionSendSupported,
       triggerUserAuth,
       larkToolAppId,
-      hideLocalAddresses,
       promptInjection,
       replyDelivery,
       solo,
@@ -241,6 +242,7 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
           // `--session-id <botmux-uuid>` (below), so the botmux id IS the
           // grok session id.
           args.push('--resume', sid);
+          onResumeTarget?.(sid);
         }
         // No --continue fallback (#927): it would resume the globally most
         // recent grok session, which is shared across every botmux session of
@@ -273,13 +275,13 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
           botOpenId,
           larkAppId,
           noTransport,
+          attentionSendSupported,
           triggerUserAuth,
           larkToolAppId,
           builtinSkillBlock: builtinSkillBlockForInjectsSessionContext(larkAppId, locale, {
             asksViaHook: false,
             whiteboardEnabled: whiteboardEnabled(),
           }),
-          hideLocalAddresses,
           // replyDelivery / solo frozen by the daemon for this session, like the
           // claude / pi / omp system prompts: without them a transcript-default
           // grok session would be told to `botmux send` every answer while the

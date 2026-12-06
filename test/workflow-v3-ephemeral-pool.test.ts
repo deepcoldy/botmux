@@ -3,6 +3,7 @@ import { PassThrough } from 'node:stream';
 import { BoundedLogFile } from '../src/utils/bounded-log-file.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
+import type { RuntimeIdentity } from '../src/services/session-contract.js';
 import { chmodSync, existsSync, mkdtempSync, truncateSync, statSync, rmSync, writeFileSync, mkdirSync, readFileSync, realpathSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -17,6 +18,7 @@ import { readV3AttemptWorkerFence } from '../src/workflows/v3/worker-fence.js';
 import { botToSnapshot, parseFrozenBotSnapshots } from '../src/workflows/v3/bot-resolve.js';
 import { getBot, loadBotConfigsCached, registerBot, __testOnly_resetBotRegistry, type BotConfig } from '../src/bot-registry.js';
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 
 // The default factory delegates to self-spawn's spawnWorker, which is the only
 // path that gets the compiled-binary case right. Mock node:child_process so we
@@ -1466,6 +1468,54 @@ describe('v3 ephemeral pool', () => {
     await promise;
   });
 
+  it.each([
+    { transition: 'relay to its CLI', sameCli: true },
+    { transition: 'CLI replacement', sameCli: false },
+  ])('handles prompt_ready from the original binding after $transition', async ({ sameCli }) => {
+    const worker = new ScriptedWorker({
+      initialRuntimeIdentity: { backend: 'tmux', physicalId: '123:relay-start', proof: 'process_start' },
+    });
+    const req = request();
+    const pool = createEphemeralPool({
+      factory: factoryFor(worker),
+      workerPath: '/tmp/worker.js',
+      resolveLarkAppSecret: () => 'secret',
+    });
+    const running = pool.runNode(req);
+    await worker.waitForInit();
+    try {
+      worker.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
+      const scope = worker.contractScope!;
+      const original = scope.currentBinding()!;
+      const current = scope.beginRuntime(undefined, sameCli ? original.physicalId : undefined);
+      scope.enterRuntime(current);
+      worker.emitMessage({ type: 'runtime_binding_started', bindingId: current.bindingId });
+      worker.emitMessage({
+        type: 'runtime_binding',
+        bindingId: current.bindingId,
+        identity: { backend: 'tmux', physicalId: '456:cli-start', proof: 'process_start' },
+        ...(sameCli ? { continuesBindingId: original.bindingId } : {}),
+      });
+      expect(current.runtime).toBeDefined();
+      expect(current.runtime).not.toEqual(original.runtime);
+      expect(worker.rawInputs).toEqual([]);
+
+      // The post-SessionStart readiness callback can still hold the relay's
+      // binding after the worker has resolved the real CLI behind it.
+      worker.emit('message', {
+        type: 'prompt_ready',
+        sessionContract: scope.envelope({ bindingId: original.bindingId, runtime: original.runtime }),
+      });
+      expect(worker.rawInputs).toEqual(sameCli ? [buildGoalCommand(req)] : []);
+
+      worker.emitMessage({ type: 'prompt_ready' });
+      expect(worker.rawInputs).toEqual([buildGoalCommand(req)]);
+    } finally {
+      worker.emitExit(0);
+      await running;
+    }
+  });
+
   it('buildGoalCommand uses a short native /goal line that points to file-backed instructions', () => {
     const cmd = buildGoalCommand(request());
     expect(cmd.startsWith(`${GOAL_COMMAND} `)).toBe(true);
@@ -1735,6 +1785,60 @@ describe('v3 default worker factory (spawnWorkerFactory) across runtime shapes',
     child.emit('close', 0);
     await promise.catch(() => { /* fence teardown on a fake pid may reject; irrelevant here */ });
   });
+});
+
+describe('optional scheduler current query preserves the legacy absent-field wire', () => {
+  for (const form of ['absent', 'undefined', 'disabled-present'] as const) {
+    it(`ACK current-query ${form}: unchanged default init and exact goal bytes without an extra query`, async () => {
+      const req = request();
+      const query = vi.fn(() => false);
+      if (form === 'undefined') Object.assign(req, { isExecutionCurrent: undefined });
+      if (form === 'disabled-present') Object.assign(req, { isExecutionCurrent: query });
+      expect(req.executionCapacityGrant).toBeUndefined();
+      const worker = new ScriptedWorker();
+      const pool = createEphemeralPool({ factory: factoryFor(worker), workerPath: '/not-executed-query-worker.js',
+        quiesceMs: 1, cancelGraceMs: 10000, resolveLarkAppSecret: () => 'fixture-not-network' });
+      const running = pool.runNode(req).then(result => ({ result }), error => ({ error: String(error) }));
+      try {
+        await Promise.race([worker.waitForInit(), running]);
+        expect(worker.init, 'an absent optional callback must not suppress legacy init').toBeDefined();
+        const sessionId = syntheticSessionUuid(`v3-${req.runId}-${req.attemptId}`);
+        // Read the actual contract independently: workerId is the only volatile
+        // field in the captured default wire, never an expected value from init.
+        const observer = openDatabaseSyncOrThrow(join(config.session.dataDir, 'session-stores', 'cli_app', 'sessions.db'), { readOnly: true });
+        let originalWorkerId: string;
+        try {
+          const row = observer.prepare('SELECT value FROM contracts WHERE session_key=?').get(JSON.stringify(['cli_app', sessionId])) as { value: string };
+          originalWorkerId = JSON.parse(row.value).worker.workerId;
+          expect(originalWorkerId).toMatch(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
+        } finally { observer.close(); }
+        expect(JSON.parse(JSON.stringify(worker.init))).toEqual({
+          type: 'init', sessionId, chatId: `v3-chat-${req.runId}`, rootMessageId: `v3-root-${req.attemptId}`,
+          workingDir: '/work/repo', cliId: 'claude-code',
+          protectedMcpPolicy: { capabilities: [], protectedHomePaths: [], redactEnv: ['BOTMUX_PROTECTED_SECRET_FD'] },
+          disableCliBypass: false, sandboxHidePaths: [], sandboxReadonlyPaths: [], sandboxNetwork: true,
+          backendType: config.daemon.backendType === 'tmux' ? 'tmux' : 'pty', prompt: '', resume: false,
+          larkAppId: 'cli_app', larkAppSecret: 'fixture-not-network', botName: 'cli_app', locale: 'zh',
+          sessionContract: { version: 2, session: { appId: 'cli_app', sessionId }, worker: { workerId: originalWorkerId, generation: 1 },
+            executionContinuations: true, executionContinuationFailures: true, executions: [] },
+          // master 线协议重构后 sessionCommand.execution 随首轮 input 发送，不再挂在 init 上；
+          // 本用例只验证可选 isExecutionCurrent 查询不改变 legacy init/goal 线。
+        });
+        worker.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
+        worker.emitMessage({ type: 'prompt_ready' });
+        await waitFor(() => worker.rawInputs.length === 1);
+        expect(Buffer.from(worker.rawInputs[0], 'utf8')).toEqual(Buffer.from(`${GOAL_COMMAND} ${GOAL_COMMAND_OBJECTIVE}`, 'utf8'));
+        expect(query).not.toHaveBeenCalled();
+        worker.emitMessage({ type: 'final_output', content: 'done', lastUuid: 'query-wire', turnId: req.attemptId });
+        await waitFor(() => worker.kills.includes('SIGTERM'));
+        worker.emitExit(0);
+        expect(await running).toMatchObject({ result: { status: 'ok' } });
+      } finally {
+        worker.emitExit(0);
+        await running;
+      }
+    });
+  }
 });
 
 describe('workflow node startup: folder trust and startup blockers', () => {
@@ -2126,6 +2230,7 @@ class ScriptedWorker extends EventEmitter implements WorkerHandle {
   readonly kills: string[] = [];
   readonly rawInputs: string[] = [];
   readonly autoReadyAfterInit: boolean;
+  private readonly initialRuntimeIdentity: RuntimeIdentity;
   closeRequests = 0;
   init: any;
   contractScope?: WorkerSessionEventScope;
@@ -2133,9 +2238,10 @@ class ScriptedWorker extends EventEmitter implements WorkerHandle {
   private initResolve?: () => void;
   private initPromise = new Promise<void>((resolve) => { this.initResolve = resolve; });
 
-  constructor(opts: { autoReadyAfterInit?: boolean } = {}) {
+  constructor(opts: { autoReadyAfterInit?: boolean; initialRuntimeIdentity?: RuntimeIdentity } = {}) {
     super();
     this.autoReadyAfterInit = opts.autoReadyAfterInit ?? false;
+    this.initialRuntimeIdentity = opts.initialRuntimeIdentity ?? { backend: 'tmux', physicalId: 'fake-worker', proof: 'opaque' };
   }
 
   send(msg: unknown): void {
@@ -2148,7 +2254,7 @@ class ScriptedWorker extends EventEmitter implements WorkerHandle {
         const binding = this.contractScope.beginRuntime();
         this.contractScope.enterRuntime(binding);
         this.emitMessage({ type: 'runtime_binding_started', bindingId: binding.bindingId });
-        this.emitMessage({ type: 'runtime_binding', bindingId: binding.bindingId, identity: { backend: 'tmux', physicalId: 'fake-worker', proof: 'opaque' } });
+        this.emitMessage({ type: 'runtime_binding', bindingId: binding.bindingId, identity: this.initialRuntimeIdentity });
       }
       this.initResolve?.();
       if (this.autoReadyAfterInit) {
@@ -2209,3 +2315,57 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+describe('capacity closure probe: v3 must share the Bot total limit', () => {
+  // Scoped receiver fixture: this probe drives the real cli_app SQLite authority.
+  // It must NOT be a file-level beforeEach — the minimal registration (no
+  // cliConfigDir) would shadow the richer BOTS_CONFIG fixture used by the
+  // log-limit tests earlier in this file and change their pre-spawn folder-trust
+  // path (a synthetic /work/repo cwd warning would trip the pre-filled 64MB log
+  // before the worker is spawned, leaving waitForInit hanging).
+  beforeEach(() => {
+    registerCapacityFixtureBot({ larkAppId: 'cli_app', larkAppSecret: '', apiOnly: true, cliId: 'claude-code' });
+    capacityFixtureStore.init('cli_app');
+  });
+  it('never spawns a second live ephemeral worker when Bot total is one', async () => {
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(dir, 'capacity-global.json'));
+    writeFileSync(join(dir, 'capacity-global.json'), JSON.stringify({ executionConcurrency: { enabled: true, defaultPerInitiator: 1, totalPerBot: 1 } }));
+    invalidateGlobalConfigCache();
+    const workers: ScriptedWorker[] = [];
+    const factory: WorkerProcessFactory = { spawn: () => { const worker = new ScriptedWorker(); workers.push(worker); return worker; } };
+    const pool = createEphemeralPool({ factory, workerPath: '/not-executed-worker.js', quiesceMs: 1, resolveLarkAppSecret: () => 'fixture-not-network' });
+    const controllers = [new AbortController(), new AbortController()];
+    const first = request();
+    const second = request();
+    second.attemptId = 'research/attempts/002';
+    second.attemptDir = second.attemptDir.replace(/001$/, '002');
+    second.env = Object.fromEntries(Object.entries(second.env).map(([key, value]) => [key, value.replaceAll('/001', '/002')]));
+    // Approved direct-pool boundary (om_x100b60ce4b23d8a4dd531179418f4b7):
+    // keep the original spawn-count assertion, but supply its durable owner.
+    const { runWorkflow } = await import('../src/workflows/v3/runtime.js');
+    const { validateDag } = await import('../src/workflows/v3/dag.js');
+    const running = [first, second].map((req, index) => runWorkflow(
+      validateDag({ runId: `capacity-pool-${index}`, nodes: [{ id: 'research', type: 'goal', goal: 'original pool capacity control' }] }),
+      { runNode: pool.runNode, resolveBotSnapshot: () => req.botSnapshot, validateManifest: async () => ({ ok: false }) },
+      { baseDir: join(dir, 'managed-runs'), cancelSignal: controllers[index].signal },
+    ));
+    try {
+      await waitFor(() => workers.length >= 1);
+      await sleep(100);
+      expect(workers).toHaveLength(1);
+    } finally {
+      for (const controller of controllers) controller.abort('test-cleanup');
+      await sleep(5);
+      for (const worker of workers) worker.emitExit(130);
+      await Promise.allSettled(running);
+      invalidateGlobalConfigCache();
+    }
+  });
+});
+
+
+// External receiver fixture only: native SQLite authority; all original controls
+// and the preserved external spawn assertion remain byte-identical. The fixture
+// registration is scoped to the capacity closure describe above.
+import * as capacityFixtureStore from '../src/services/session-store.js';
+import { registerBot as registerCapacityFixtureBot } from '../src/bot-registry.js';

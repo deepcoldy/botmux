@@ -1,8 +1,10 @@
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
+import * as registry from '../src/bot-registry.js';
 import { DEFAULT_GROUP_IDLE_CLOSE, groupIdleCloseMs, normalizeGroupIdleClose, parseGroupIdleClose } from '../src/core/group-idle-close.js';
+import { setGroupIdleClose } from '../src/services/group-idle-close-store.js';
 
 const settings = { enabled: true, duration: 2, unit: 'hours' as const };
 
@@ -23,16 +25,13 @@ it('defaults off, converts units and rejects invalid durations without coercion'
 it('persists per-bot/group policies, preserves other fields and reloads exact values', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'group-idle-close-'));
   const path = join(dir, 'bots.json');
-  const previous = process.env.BOTS_CONFIG;
-  process.env.BOTS_CONFIG = path;
+  vi.stubEnv('BOTS_CONFIG', path);
+  registry.__testOnly_resetBotRegistry();
   try {
     writeFileSync(path, JSON.stringify([
       { larkAppId: 'app-a', larkAppSecret: 'test', cliId: 'codex', groupSerialInput: { oc_a: true } },
       { larkAppId: 'app-b', larkAppSecret: 'test', cliId: 'claude-code' },
     ]));
-    vi.resetModules();
-    const registry = await import('../src/bot-registry.js');
-    const { setGroupIdleClose } = await import('../src/services/group-idle-close-store.js');
     registry.loadBotConfigs().forEach(config => registry.registerBot(config));
     expect(registry.getBot('app-a').config.groupIdleClose).toEqual({});
     await Promise.all([
@@ -52,8 +51,8 @@ it('persists per-bot/group policies, preserves other fields and reloads exact va
     await expect(setGroupIdleClose('app-a', 'oc_a', { ...settings, duration: 1.2 })).rejects.toThrow();
     expect(readFileSync(path, 'utf8')).toBe(before);
   } finally {
-    if (previous === undefined) delete process.env.BOTS_CONFIG;
-    else process.env.BOTS_CONFIG = previous;
+    registry.__testOnly_resetBotRegistry();
+    vi.unstubAllEnvs();
     rmSync(dir, { recursive: true, force: true });
   }
 });

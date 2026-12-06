@@ -107,13 +107,16 @@ export function appendDispatchReportProtocolWithDelivery(
   brief: string,
   dispatchRootId: string,
   delivery: DispatchResultDelivery,
+  kickoffId?: string,
 ): string {
   const root = dispatchRootId.trim();
   if (!DISPATCH_ROOT_ID_RE.test(root)) throw new Error('dispatch report protocol requires a valid om_ root id');
+  if (kickoffId !== undefined && !DISPATCH_ROOT_ID_RE.test(kickoffId)) throw new Error('invalid dispatch kickoff id');
+  const kickoffFlag = kickoffId ? ` --dispatch-kickoff ${kickoffId}` : '';
   const deliveryFlag = delivery === 'reply' ? ' --status completed' : delivery === 'relay' ? '' : ` --delivery ${delivery}`;
   return brief.trimEnd()
     + '\n\n— 完成回报 —\n'
-    + `干完后运行 \`botmux report --dispatch-root ${root}${deliveryFlag} "子项目完成 + 产出位置/摘要"\`。`
+    + `干完后运行 \`botmux report --dispatch-root ${root}${kickoffFlag}${deliveryFlag} "子项目完成 + 产出位置/摘要"\`。`
     + (delivery === 'reply'
       ? '最终结果由运行层原样投递到派单来源话题，不启动来源 Bot 的模型。仅最终完成才用 completed；澄清或阻碍用 --status blocked，进度用 --status in_progress，仍沿原会话回传。'
       : delivery === 'relay'
@@ -139,21 +142,74 @@ export function buildDispatchCompletionBrief(input: {
   exactReportRootEnabled: boolean;
   sameTopicSendEnabled: boolean;
   resultDelivery?: DispatchResultDelivery;
+  kickoffId?: string;
 }): string {
   const resultDelivery = input.resultDelivery ?? 'relay';
   const withReport = input.exactReportRootEnabled || resultDelivery !== 'relay'
-    ? appendDispatchReportProtocolWithDelivery(input.brief, input.dispatchRootId, resultDelivery)
+    ? appendDispatchReportProtocolWithDelivery(input.brief, input.dispatchRootId, resultDelivery, input.kickoffId)
     : appendLegacyDispatchReportProtocol(input.brief);
   return input.sameTopicSendEnabled && resultDelivery === 'relay'
     ? appendDispatchCompletionProtocol(withReport)
     : withReport;
 }
 
+export interface DispatchKickoffDelivery {
+  /** Rich post with the completion protocol inline. An older source daemon
+   *  that does not know the hidden lane posts this field as-is. */
+  content: string;
+  /** Rich post carrying the brief only. The source daemon posts it when the
+   *  protocol travels as hidden turn context, or when the root is not a
+   *  registered dispatch (then there is no report destination to name). */
+  visibleContent: string;
+  /** Structured protocol the source daemon binds to the posted message. */
+  completionProtocol?: {
+    dispatchRoot: string;
+    resultDelivery: DispatchResultDelivery;
+    sameTopicSendEnabled: boolean;
+  };
+}
+
+/**
+ * Build the kickoff body sent to the source daemon's delivery route.
+ *
+ * Exact-root (`--bot-app`) dispatches target bots on this machine, whose
+ * daemons share the data dir the hidden protocol is stored in, so the topic
+ * shows the brief only. Legacy `--bot` dispatches may land on another machine
+ * and keep the inline footer: there the message is the only channel. Either
+ * way the source daemon drops the protocol when the root is not a registered
+ * dispatch (`--into` an ordinary topic), see selectDispatchKickoffContent.
+ */
+export function buildDispatchKickoffDelivery(input: {
+  title: string;
+  brief: string;
+  bots: DispatchBot[];
+  dispatchRootId: string;
+  exactReportRootEnabled: boolean;
+  sameTopicSendEnabled: boolean;
+  resultDelivery?: DispatchResultDelivery;
+}): DispatchKickoffDelivery {
+  const resultDelivery = input.resultDelivery ?? 'relay';
+  const post = (brief: string): string => JSON.stringify({ zh_cn: { title: '',
+    content: buildDispatchMessages({ title: input.title, brief, bots: input.bots }).threadContent } });
+  const content = post(buildDispatchCompletionBrief({ ...input, resultDelivery }));
+  const visibleContent = post(input.brief);
+  if (!input.exactReportRootEnabled) return { content, visibleContent };
+  return {
+    content,
+    visibleContent,
+    completionProtocol: {
+      dispatchRoot: input.dispatchRootId.trim(),
+      resultDelivery,
+      sameTopicSendEnabled: input.sameTopicSendEnabled,
+    },
+  };
+}
+
 /** Remove only our exact generated suffix, after the receiver has verified the
  * dispatch binding. Never strip user-authored XML or arbitrary instructions. */
 export function stripDispatchCompletionProtocol(content: string, dispatchRoot: string): string {
   const trimmed = content.trimEnd();
-  for (const resultDelivery of ['relay', 'publish', 'publish-and-relay'] as const) {
+  for (const resultDelivery of ['relay', 'publish', 'publish-and-relay', 'reply'] as const) {
     for (const exactReportRootEnabled of [true, false]) {
       for (const sameTopicSendEnabled of [true, false]) {
         const suffix = buildDispatchCompletionBrief({ brief: '', dispatchRootId: dispatchRoot,
@@ -624,6 +680,7 @@ export interface DispatchAcceptanceSession {
     rootMessageId?: string;
     committedAt?: string;
     workerGeneration?: number;
+    dispatchAttempt?: number;
   }>;
 }
 
@@ -639,6 +696,7 @@ export function recordDispatchInputCommit(
   turnId: string,
   workerGeneration: number,
   committedAt = new Date().toISOString(),
+  dispatchAttempt?: number,
 ): boolean {
   const exactTurnId = turnId.trim();
   if (!exactTurnId) return false;
@@ -657,7 +715,8 @@ export function recordDispatchInputCommit(
   if (!Number.isFinite(committedAtMs)) return false;
 
   const receipts = { ...(session.dispatchInputReceipts ?? {}) };
-  receipts[exactTurnId] = { rootMessageId, committedAt, workerGeneration };
+  receipts[exactTurnId] = { rootMessageId, committedAt, workerGeneration,
+    ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}) };
   const ordered = Object.entries(receipts)
     .sort((a, b) => {
       const aMs = Date.parse(a[1].committedAt ?? '');
@@ -866,4 +925,13 @@ export function resolveProseBotMentions(input: {
     }
   }
   return { mentions, unresolved };
+}
+
+/** 派发落帖失败时给调用方看的一行原因：错误码之外带上 daemon 回传的 detail，
+ *  否则 `dispatch_delivery_failed` 这类兜底码看不出真实原因。 */
+export function dispatchDeliveryFailure(result: unknown, status: number): string {
+  const body = (result ?? {}) as { error?: unknown; detail?: unknown };
+  const code = typeof body.error === 'string' && body.error ? body.error : String(status);
+  const detail = typeof body.detail === 'string' ? Array.from(body.detail.replace(/\s+/g, ' ').trim()).slice(0, 300).join('') : '';
+  return `dispatch delivery failed: ${code}${detail && detail !== code ? ` (${detail})` : ''}`;
 }

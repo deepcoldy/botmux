@@ -8,6 +8,7 @@ dist-bin/
 # Per-run Bun test duration checkpoints and merged CI artifacts.
 /artifacts/bun-shard-*.json
 /artifacts/bun-shards/
+/artifacts/busy-input-16/
 packages/workflow-core/dist/
 packages/workflow-core/.packs/
 data/
@@ -37,9 +38,7 @@ docs-site/.magic-token
 .playwright-mcp/
 dashboard-substitute*.png
 
-# Desktop packaging staging/generated raster assets
-build/desktop-node/
-build/desktop-runtime/
+# Desktop packaging generated raster assets
 build/icon.png
 src/desktop/assets/*.png
 

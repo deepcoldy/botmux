@@ -1,11 +1,10 @@
 /**
  * Minimal Lark image uploader callable from worker process.
- * Worker doesn't load bot-registry — it gets larkAppId/larkAppSecret/brand from
- * the daemon's init message (see worker-pool.ts forkWorker / worker.ts init).
+ * It authenticates with the app credentials and brand from the daemon's
+ * init message (see worker-pool.ts forkWorker / worker.ts init).
  */
-import { Client, LoggerLevel } from '@larksuiteoapi/node-sdk';
-import * as Lark from '@larksuiteoapi/node-sdk';
-import { type Brand, sdkDomain } from '../im/lark/lark-hosts.js';
+import { larkSdk } from '../im/lark/lark-sdk.js';
+import { type Brand, sdkDomain } from '../im/lark/lark-runtime-hosts.js';
 import {
   createLarkUploadHttpPool,
   isLarkTransportError,
@@ -17,35 +16,38 @@ import {
 const UPLOAD_TIMEOUT_MS = 30_000;
 
 let cachedPool: LarkUploadHttpPool | null | undefined;
-let cached: { client: any; appId: string; brand: Brand } | null = null;
+let cached: { client: any; appId: string; domain: string } | null = null;
 
-function getClient(appId: string, secret: string, brand: Brand) {
-  // 缓存 key 含 brand：同 appId 不同 brand 不复用打错域的客户端。
-  if (cached && cached.appId === appId && cached.brand === brand) return cached.client;
+function getClient(appId: string, secret: string, brand: Brand, openApiBaseUrl?: string) {
+  const domain = sdkDomain(brand, openApiBaseUrl);
+  // Cache the fully resolved domain so an environment/config hot switch cannot
+  // leave the worker uploading through its previous gateway.
+  if (cached && cached.appId === appId && cached.domain === domain) return cached.client;
+  const sdk = larkSdk();
   if (cachedPool === undefined) {
     cachedPool = createLarkUploadHttpPool(
-      Lark as unknown as { defaultHttpInstance?: any },
+      sdk as unknown as { defaultHttpInstance?: any },
       { timeoutMs: UPLOAD_TIMEOUT_MS },
     );
   }
   cached = {
     appId,
-    brand,
+    domain,
     // brand → 域名。Lark bot 截图上传必须打 larksuite.com，否则 image.create 失败。
     // cachedPool 为 null（SDK 改了导出形态）时回落共享实例。
-    client: new Client({
+    client: new sdk.Client({
       appId,
       appSecret: secret,
-      domain: sdkDomain(brand),
-      loggerLevel: LoggerLevel.error,
+      domain,
+      loggerLevel: sdk.LoggerLevel.error,
       ...(cachedPool ? { httpInstance: cachedPool.instance } : {}),
     }),
   };
   return cached.client;
 }
 
-export async function uploadImageBuffer(appId: string, secret: string, buf: Buffer, brand: Brand = 'feishu'): Promise<string> {
-  const c = getClient(appId, secret, brand);
+export async function uploadImageBuffer(appId: string, secret: string, buf: Buffer, brand: Brand = 'feishu', openApiBaseUrl?: string): Promise<string> {
+  const c = getClient(appId, secret, brand, openApiBaseUrl);
   try {
     const res = await c.im.v1.image.create({
       data: { image_type: 'message', image: buf },

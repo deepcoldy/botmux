@@ -5,22 +5,66 @@ on:
   push:
     branches:
       - master
+  workflow_call:
+    inputs:
+      pr_number:
+        description: "Dispatched pull request number (empty on direct push/pull_request runs)"
+        required: false
+        type: string
+        default: ""
+      base_sha:
+        description: "Verified trusted base commit SHA (origin/master ancestor) for dispatched PRs"
+        required: false
+        type: string
+        default: ""
+      base_ref:
+        description: "Pull request base branch name (e.g. master)"
+        required: false
+        type: string
+        default: ""
+      head_sha:
+        description: "Verified exact 40-char PR head SHA for dispatched PRs"
+        required: false
+        type: string
+        default: ""
+      use_self_hosted:
+        description: "Route eligible Linux jobs to self-hosted botmux-ci pool (honored only on issue_comment from master when kill-switch is enabled)"
+        required: false
+        type: boolean
+        default: false
+      dispatch_generation:
+        description: "Dispatch generation used to isolate reusable-CI concurrency across independent dispatches"
+        required: false
+        type: string
+        default: ""
+    outputs:
+      build_result:
+        description: "Outcome of build job ('success' when green, empty otherwise)"
+        value: ${{ jobs.build.outputs.result }}
+      test_result:
+        description: "Outcome of test aggregator ('success' when green, empty otherwise)"
+        value: ${{ jobs.test-ok.outputs.result }}
+      bun_test_result:
+        description: "Outcome of bun-test aggregator ('success' when green, empty otherwise)"
+        value: ${{ jobs.bun-test.outputs.result }}
+      run_binaries:
+        description: "Whether standalone binary jobs were required"
+        value: ${{ jobs.build.outputs.run_binaries }}
+      docs_only:
+        description: "Whether the PR qualified for docs-only fast-path"
+        value: ${{ jobs.build.outputs.docs_only }}
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  # A new push to a PR replaces the run for the old head. On master every
-  # merge used to cancel the run before it, so no master run finished; there
-  # the running one now completes and only the newest pending one waits.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  # No job runs the Electron binary that electron's postinstall downloads (the
-  # desktop release lets electron-builder fetch its own copy), and that download
-  # has no retry: one 504 fails the whole bun install (#3193).
-  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+  group: ${{ inputs.pr_number != '' && format('ci-dispatch-pr-{0}-{1}', inputs.pr_number, inputs.dispatch_generation) || format('ci-{0}-{1}', github.workflow, github.ref) }}
+  # A new push to a PR replaces the run for its old head. Re-running one dispatch
+  # replaces only that same generation; an obsolete attempt cannot cancel a newer
+  # dispatch for the PR. On master every merge used to cancel the run before it,
+  # so no master run finished; there the running one now completes and only the
+  # newest pending one waits.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || inputs.pr_number != '' }}
 
 jobs:
   # Compile + workflow-core only. The unit suite used to live here and dominated
@@ -28,36 +72,173 @@ jobs:
   # independent shards (job `test` below); this job stays a compile gate.
   #
   # Ruleset "Require CI green on master" requires `build` and the aggregator
-  # job named `test` — never the per-shard names (`test (1/4)` …), which change
+  # job named `test` — never the per-shard names (`test (1/3)` …), which change
   # with the shard count.
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.SELF_HOSTED_TEST_RUNNERS == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor == 'deepcoldy') || (github.event_name == 'issue_comment' && inputs.use_self_hosted == true)) && '["self-hosted","Linux","X64","botmux-ci"]' || '"ubuntu-latest"') }}
     timeout-minutes: 15
+    outputs:
+      run_binaries: ${{ steps.binary-gate.outputs.run_binaries }}
+      docs_only: ${{ steps.binary-gate.outputs.docs_only }}
+      result: ${{ steps.status.outputs.result }}
 
     steps:
+      # fetch-depth: 2 fetches the synthetic PR merge commit plus both parents
+      # (`HEAD^1` = base tip, `HEAD^2` = PR head), letting ci-binary-trigger.mjs
+      # compute the exact PR diff in milliseconds without cloning full history.
+      # In workflow_call dispatch mode, check out trusted `inputs.base_sha` first
+      # and locally synthesize a verified 2-parent merge commit with `inputs.head_sha`.
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.base_sha || '' }}
+          fetch-depth: 2
 
       - uses: actions/setup-node@v6
         with:
           node-version: 22
+
+      - name: Synthesize verified PR test merge
+        if: inputs.head_sha != ''
+        env:
+          DISPATCH_BASE_SHA: ${{ inputs.base_sha }}
+          DISPATCH_HEAD_SHA: ${{ inputs.head_sha }}
+          DISPATCH_PR_NUMBER: ${{ inputs.pr_number }}
+          DISPATCH_TRUSTED_SHA: ${{ github.sha }}
+        run: |
+          set -e
+          if [ -f scripts/ci-checkout-pr-merge.mjs ]; then
+            node scripts/ci-checkout-pr-merge.mjs
+          else
+            git fetch --no-tags --depth=1 origin "${DISPATCH_TRUSTED_SHA}"
+            git show "${DISPATCH_TRUSTED_SHA}:scripts/ci-checkout-pr-merge.mjs" > "$RUNNER_TEMP/ci-checkout-pr-merge.mjs"
+            node "$RUNNER_TEMP/ci-checkout-pr-merge.mjs"
+          fi
+
+      - name: Classify PR paths (binary & docs-only gates)
+        id: binary-gate
+        env:
+          GITHUB_EVENT_NAME: ${{ inputs.head_sha != '' && 'pull_request' || github.event_name }}
+          PR_BASE_REF: ${{ inputs.base_ref || github.base_ref }}
+          PR_BASE_SHA: ${{ inputs.base_sha || github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ inputs.head_sha || github.event.pull_request.head.sha }}
+        run: |
+          set -e
+          emit() {
+            printf 'run_binaries=%s\ndocs_only=%s\nbun_mode=%s\nvitest_mode=%s\nvitest_partition=%s\n' \
+              "$1" "$2" "$3" "$4" "$5" >> "$GITHUB_OUTPUT"
+          }
+          fallback() {
+            emit true false full full allowlist
+          }
+          # Never let the PR version of the classifier approve its own changes.
+          # A pull_request checkout must be GitHub's verified two-parent merge;
+          # HEAD^1 is then the trusted base revision. Any other shape runs full CI.
+          if [ "${GITHUB_EVENT_NAME}" = 'pull_request' ]; then
+            head="$(git rev-parse HEAD)"
+            parent2="$(git rev-parse --verify --quiet 'HEAD^2^{commit}' || true)"
+            parent3="$(git rev-parse --verify --quiet 'HEAD^3^{commit}' || true)"
+            if [ -z "${PR_HEAD_SHA:-}" ] || [ "$head" = "$PR_HEAD_SHA" ] || [ "$parent2" != "$PR_HEAD_SHA" ] || [ -n "$parent3" ]; then
+              echo "::warning::Cannot verify the PR merge parents; failing safe to full CI and all binary jobs"
+              fallback
+              exit 0
+            fi
+          fi
+          if ! git show 'HEAD^1:scripts/ci-binary-trigger.mjs' > "$RUNNER_TEMP/ci-binary-trigger-base.mjs"; then
+            echo "::warning::Cannot read the base CI classifier; failing safe to full CI and all binary jobs"
+            fallback
+            exit 0
+          fi
+          raw_out="$RUNNER_TEMP/ci-gate-raw.out"
+          : > "$raw_out"
+          GITHUB_OUTPUT="$raw_out" node "$RUNNER_TEMP/ci-binary-trigger-base.mjs"
+          read_out() {
+            awk -F= -v k="$1" '$1 == k { v = substr($0, length(k) + 2) } END { print v }' "$raw_out"
+          }
+          run_binaries="$(read_out run_binaries)"
+          docs_only="$(read_out docs_only)"
+          bun_mode="$(read_out bun_mode)"
+          vitest_mode="$(read_out vitest_mode)"
+          vitest_partition="$(read_out vitest_partition)"
+          # Missing outputs always mean full CI, never an implicit fast-path.
+          if [ -z "$run_binaries" ]; then
+            run_binaries=true
+          fi
+          if [ -z "$docs_only" ]; then
+            docs_only=false
+            echo '[ci-gate] base classifier has no docs_only output; failing safe to full suite'
+          fi
+          if [ -z "$bun_mode" ]; then
+            bun_mode=full
+            echo '[ci-gate] base classifier has no bun_mode output; failing safe to full Bun shards'
+          fi
+          if [ -z "$vitest_mode" ]; then
+            vitest_mode=full
+            echo '[ci-gate] base classifier has no vitest_mode output; failing safe to full Vitest shards'
+          fi
+          # A base classifier predating split-engine partitioning (`vitest_partition=allowlist`)
+          # assumes Vitest `full` still runs non-allowlist tests and may emit `bun_mode=targeted`
+          # without reverse-dependency coverage. Under allowlist-only Vitest, fail safe to full on
+          # both legs for any non-docs run until the base revision carries the split classifier.
+          if [ "$vitest_partition" != 'allowlist' ]; then
+            vitest_partition=allowlist
+            if [ "$docs_only" != 'true' ]; then
+              bun_mode=full
+              vitest_mode=full
+              echo '[ci-gate] base classifier predates vitest_partition=allowlist; failing safe to full Bun + Vitest allowlist'
+            fi
+          fi
+          # Belt-and-suspenders: on non-docs runs, any full Vitest or invalid mode promotes both legs to full.
+          if [ "$docs_only" != 'true' ]; then
+            if [ "$bun_mode" = 'skip' ] || [ "$vitest_mode" = 'skip' ]; then
+              bun_mode=full
+              vitest_mode=full
+              echo '[ci-gate] invalid skip mode on non-docs run; failing safe to full Bun + Vitest allowlist'
+            elif [ "$vitest_mode" = 'full' ] && [ "$bun_mode" != 'full' ]; then
+              bun_mode=full
+              echo '[ci-gate] promoting bun_mode=full to match allowlist-only Vitest full mode'
+            fi
+          fi
+          emit "$run_binaries" "$docs_only" "$bun_mode" "$vitest_mode" "$vitest_partition"
+
+      # Even pure documentation PRs must pass the public domain leak check
+      # (audit-public-domains.mjs scans README*.md, docs/, and docs-site/ using
+      # Node built-ins only, requiring no dependency install).
+      - name: Public domain audit (docs-only fast-path)
+        if: steps.binary-gate.outputs.docs_only == 'true'
+        run: node scripts/audit-public-domains.mjs
 
       # Bun is the package manager (packageManager: bun@1.4.4). node-pty's install
       # script runs only because it is in `trustedDependencies` — bun skips
       # dependency lifecycle scripts otherwise, and the sandbox/PTY tests below
       # need a loadable pty.node (here node-pty's own linux-x64 prebuild).
       - uses: ./.github/actions/setup-bun
+        if: steps.binary-gate.outputs.docs_only != 'true'
         with:
           bun-version: 1.4.4
-      - run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
-      - run: bun run build
-      - run: bun run workflow-core:test
+      - if: steps.binary-gate.outputs.docs_only != 'true'
+        run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
+      # Partition completeness gate (R2/R3 review fixes): file-set reconciliation
+      # plus the REAL Bun deferral-vs-allowlist equality scan. Runs after setup-bun
+      # so the content scan can use the repo's selector; fails the required build
+      # job if the guard suite is deleted OR itself becomes deferred, or if a new
+      # deferred test is missing from the allowlist.
+      - if: steps.binary-gate.outputs.docs_only != 'true'
+        name: Verify Vitest/Bun partition completeness
+        run: node scripts/check-vitest-partition.mjs
+      - if: steps.binary-gate.outputs.docs_only != 'true'
+        run: bun run build
+      - if: steps.binary-gate.outputs.docs_only != 'true'
+        run: bun run workflow-core:test
+      - name: Record build success
+        id: status
+        run: echo "result=success" >> "$GITHUB_OUTPUT"
 
   # Same unit project as `bun run test`, split across runners with vitest
   # `--shard=i/N`. Each shard still file-parallel internally (forks). They do
   # NOT `needs: build` — waiting on tsc would serialize the start; a few files
   # spawn `dist/cli.js`, so each shard rebuilds (~45s) and starts immediately.
   # fail-fast is off so a red shard still lets the others report their wall.
-  # Four shards, split by recorded per-file duration (vitest.config.ts →
+  # Shards are split by recorded per-file duration (vitest.config.ts →
   # scripts/duration-shards.mjs; table test/shard-timings.json) rather than
   # vitest's equal-file-count hash split, which left one shard at 19–20 of its
   # limit while another finished in 9.
@@ -85,21 +266,162 @@ jobs:
   # still bounding a genuinely hung shard; shard count stays at 4 to avoid
   # adding runner queue pressure. `bun-test` shards finish in 13–21 min, so
   # their 30-min cap is left unchanged.
+  # 2026-11-30: reduced from 4 to 3 shards to cut per-PR runner queue pressure
+  # under GitHub's 20-Linux concurrency cap. Across 5 recent green runs, 4
+  # shards ran 23.9–33.8 min each (~95–116 min total pure vitest + ~1.5 min
+  # setup/shard). At 3 shards, expected wall is ~33–40 min/shard (slow-runner
+  # tail ~45 min), well inside a 55-min cap; 2 shards would hit ~49–60+ min and
+  # risk routine timeouts.
+  # 2026-12-02 (de-Vitest Step 3): eliminate dual-engine duplicate execution.
+  # All ~2,950 Bun-compatible unit tests execute on `bun-test` alone; Vitest now
+  # covers ONLY the locked `test/vitest-only-allowlist.json` slice (513 files,
+  # ~11% of total recorded duration → 1 shard instead of 3, ~8–14 min wall vs
+  # ~120+ runner-min across 3 shards before, saving 2 runner slots per run):
+  #   - `docs_only=true`: shard 1 runs every registered doc consistency test;
+  #   - `vitest_mode=targeted-empty`: localized PRs with 0 affected allowlist
+  #     files fast-pass in ~5s (all affected non-allowlist tests + canaries run
+  #     on `bun-test`);
+  #   - `vitest_mode=targeted`: localized PRs run ONLY the affected allowlist
+  #     subset in shard 1 while `bun-test` runs all non-allowlist affected tests
+  #     + canaries (0 overlap, 100% partition coverage);
+  #   - `vitest_mode=full` (all master pushes, core/infra/high-fan-out PRs, or
+  #     any classifier/allowlist uncertainty): runs all 513 allowlist files with
+  #     `BOTMUX_VITEST_ALLOWLIST_ONLY=1` while `bun-test` runs full non-allowlist
+  #     shards (union = 100% of unit suite, 0 gaps).
   test:
-    name: test (${{ matrix.shard }}/4)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    name: test (${{ matrix.shard }}/1)
+    runs-on: ${{ fromJSON(vars.SELF_HOSTED_TEST_RUNNERS == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor == 'deepcoldy') || (github.event_name == 'issue_comment' && inputs.use_self_hosted == true)) && '["self-hosted","Linux","X64","botmux-ci"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1]
 
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.base_sha || '' }}
+          fetch-depth: 2
 
       - uses: actions/setup-node@v6
         with:
           node-version: 22
+
+      - name: Synthesize verified PR test merge
+        if: inputs.head_sha != ''
+        env:
+          DISPATCH_BASE_SHA: ${{ inputs.base_sha }}
+          DISPATCH_HEAD_SHA: ${{ inputs.head_sha }}
+          DISPATCH_PR_NUMBER: ${{ inputs.pr_number }}
+          DISPATCH_TRUSTED_SHA: ${{ github.sha }}
+        run: |
+          set -e
+          if [ -f scripts/ci-checkout-pr-merge.mjs ]; then
+            node scripts/ci-checkout-pr-merge.mjs
+          else
+            git fetch --no-tags --depth=1 origin "${DISPATCH_TRUSTED_SHA}"
+            git show "${DISPATCH_TRUSTED_SHA}:scripts/ci-checkout-pr-merge.mjs" > "$RUNNER_TEMP/ci-checkout-pr-merge.mjs"
+            node "$RUNNER_TEMP/ci-checkout-pr-merge.mjs"
+          fi
+
+      - name: Check docs-only and Vitest test scope
+        id: pr-gate
+        env:
+          GITHUB_EVENT_NAME: ${{ inputs.head_sha != '' && 'pull_request' || github.event_name }}
+          PR_BASE_REF: ${{ inputs.base_ref || github.base_ref }}
+          PR_BASE_SHA: ${{ inputs.base_sha || github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ inputs.head_sha || github.event.pull_request.head.sha }}
+          VITEST_TARGET_FILES_OUT: ${{ runner.temp }}/vitest-target-files.txt
+        run: |
+          set -e
+          emit() {
+            printf 'run_binaries=%s\ndocs_only=%s\nbun_mode=%s\nvitest_mode=%s\nvitest_partition=%s\n' \
+              "$1" "$2" "$3" "$4" "$5" >> "$GITHUB_OUTPUT"
+          }
+          fallback() {
+            emit true false full full allowlist
+          }
+          # Never let the PR version of the classifier approve its own changes.
+          # A pull_request checkout must be GitHub's verified two-parent merge;
+          # HEAD^1 is then the trusted base revision. Any other shape runs full CI.
+          if [ "${GITHUB_EVENT_NAME}" = 'pull_request' ]; then
+            head="$(git rev-parse HEAD)"
+            parent2="$(git rev-parse --verify --quiet 'HEAD^2^{commit}' || true)"
+            parent3="$(git rev-parse --verify --quiet 'HEAD^3^{commit}' || true)"
+            if [ -z "${PR_HEAD_SHA:-}" ] || [ "$head" = "$PR_HEAD_SHA" ] || [ "$parent2" != "$PR_HEAD_SHA" ] || [ -n "$parent3" ]; then
+              echo "::warning::Cannot verify the PR merge parents; failing safe to full CI and all binary jobs"
+              fallback
+              exit 0
+            fi
+          fi
+          if ! git show 'HEAD^1:scripts/ci-binary-trigger.mjs' > "$RUNNER_TEMP/ci-binary-trigger-base.mjs"; then
+            echo "::warning::Cannot read the base CI classifier; failing safe to full CI and all binary jobs"
+            fallback
+            exit 0
+          fi
+          raw_out="$RUNNER_TEMP/ci-gate-raw.out"
+          : > "$raw_out"
+          GITHUB_OUTPUT="$raw_out" node "$RUNNER_TEMP/ci-binary-trigger-base.mjs"
+          read_out() {
+            awk -F= -v k="$1" '$1 == k { v = substr($0, length(k) + 2) } END { print v }' "$raw_out"
+          }
+          run_binaries="$(read_out run_binaries)"
+          docs_only="$(read_out docs_only)"
+          bun_mode="$(read_out bun_mode)"
+          vitest_mode="$(read_out vitest_mode)"
+          vitest_partition="$(read_out vitest_partition)"
+          # Missing outputs always mean full CI, never an implicit fast-path.
+          if [ -z "$run_binaries" ]; then
+            run_binaries=true
+          fi
+          if [ -z "$docs_only" ]; then
+            docs_only=false
+            echo '[ci-gate] base classifier has no docs_only output; failing safe to full suite'
+          fi
+          if [ -z "$bun_mode" ]; then
+            bun_mode=full
+            echo '[ci-gate] base classifier has no bun_mode output; failing safe to full Bun shards'
+          fi
+          if [ -z "$vitest_mode" ]; then
+            vitest_mode=full
+            echo '[ci-gate] base classifier has no vitest_mode output; failing safe to full Vitest shards'
+          fi
+          # A base classifier predating split-engine partitioning (`vitest_partition=allowlist`)
+          # assumes Vitest `full` still runs non-allowlist tests and may emit `bun_mode=targeted`
+          # without reverse-dependency coverage. Under allowlist-only Vitest, fail safe to full on
+          # both legs for any non-docs run until the base revision carries the split classifier.
+          if [ "$vitest_partition" != 'allowlist' ]; then
+            vitest_partition=allowlist
+            if [ "$docs_only" != 'true' ]; then
+              bun_mode=full
+              vitest_mode=full
+              echo '[ci-gate] base classifier predates vitest_partition=allowlist; failing safe to full Bun + Vitest allowlist'
+            fi
+          fi
+          # Belt-and-suspenders: on non-docs runs, any full Vitest or invalid mode promotes both legs to full.
+          if [ "$docs_only" != 'true' ]; then
+            if [ "$bun_mode" = 'skip' ] || [ "$vitest_mode" = 'skip' ]; then
+              bun_mode=full
+              vitest_mode=full
+              echo '[ci-gate] invalid skip mode on non-docs run; failing safe to full Bun + Vitest allowlist'
+            elif [ "$vitest_mode" = 'full' ] && [ "$bun_mode" != 'full' ]; then
+              bun_mode=full
+              echo '[ci-gate] promoting bun_mode=full to match allowlist-only Vitest full mode'
+            fi
+          fi
+          emit "$run_binaries" "$docs_only" "$bun_mode" "$vitest_mode" "$vitest_partition"
+
+      - name: Docs-only fast-path skip (shard ${{ matrix.shard }}/1)
+        if: steps.pr-gate.outputs.docs_only == 'true' && matrix.shard != 1
+        run: echo "[docs-only] Skipping unit suite on shard ${{ matrix.shard }}/1 (doc consistency tests run in shard 1/1)."
+
+      - name: Targeted Vitest fast-path skip (shard ${{ matrix.shard }}/1)
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode == 'targeted' && matrix.shard != 1
+        run: echo "[vitest-targeted] Skipping Vitest shard ${{ matrix.shard }}/1 (affected allowlist tests run in shard 1/1)."
+
+      - name: Targeted Vitest fast-pass (0 allowlist files affected)
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode == 'targeted-empty'
+        run: echo "[vitest-targeted] 0 allowlist files affected (all targeted non-allowlist unit tests run in bun-test); fast-passing shard ${{ matrix.shard }}/1."
 
       # dsh 沙盒、linux-isolation 等集成用例要在 runner 上真跑 bwrap(含 bwrap
       # 里再起 bwrap 的嵌套形态)。各镜像要补的系统设置(放开
@@ -109,20 +431,53 @@ jobs:
       # ::warning:: 注解。整步 best-effort,不阻塞:测试侧有运行时探测 gate,
       # 跑不了会 loud skip。
       - name: Enable bwrap sandbox for integration tests (best-effort)
-        run: bash scripts/ci-enable-bwrap.sh
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1)
+        env:
+          VITEST_MODE: ${{ steps.pr-gate.outputs.vitest_mode }}
+        run: |
+          if [ "${VITEST_MODE:-}" = 'targeted' ]; then
+            if [ -f "$RUNNER_TEMP/vitest-target-files.txt" ] && ! grep -Eqi '(\.integration\.test\.ts$|sandbox|bwrap|isolation|containment|fs-policy|protected-provider-loopback|scratch)' "$RUNNER_TEMP/vitest-target-files.txt"; then
+              echo "[vitest-targeted] Skipping bwrap setup (no integration or sandbox tests in target list)."
+              exit 0
+            fi
+          fi
+          bash scripts/ci-enable-bwrap.sh
 
       - uses: ./.github/actions/setup-bun
+        if: (steps.pr-gate.outputs.docs_only == 'true' && matrix.shard == 1) || (steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1))
         with:
           bun-version: 1.4.4
-      - run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
-      - run: bun run build
-      # No rerun on failure: a shard spends most of its cap in vitest, so a
-      # second pass cannot finish anyway, and a flake must surface to be fixed
-      # rather than be retried away (#2464).
-      - name: Unit tests (shard ${{ matrix.shard }}/4)
-        run: bun run test -- --shard=${{ matrix.shard }}/4
+      - if: (steps.pr-gate.outputs.docs_only == 'true' && matrix.shard == 1) || (steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1))
+        run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
+      - if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1)
+        run: bun run build
+      - name: Doc consistency tests (docs-only fast-path)
+        if: steps.pr-gate.outputs.docs_only == 'true' && matrix.shard == 1
+        run: bun run test test/slash-commands-doc-sync.test.ts test/update-badges.test.ts
+      - name: Unit tests (targeted fast-path)
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode == 'targeted' && matrix.shard == 1
+        run: node scripts/run-vitest-targeted.mjs --files-from "$RUNNER_TEMP/vitest-target-files.txt"
+      # No rerun on failure: a flake must surface to be fixed rather than be
+      # retried away (#2464). Runs ONLY test/vitest-only-allowlist.json via
+      # BOTMUX_VITEST_ALLOWLIST_ONLY=1 (Bun covers the remaining 2,950+ files).
+      - name: Unit tests (shard ${{ matrix.shard }}/1)
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty'
+        env:
+          BOTMUX_VITEST_ALLOWLIST_ONLY: "1"
+        # The self-hosted slots are 32-core hosts with each slot pinned to 8
+        # exclusive cores (CPUAffinity), but os.cpus().length still reports 32,
+        # so Vitest's default worker count oversubscribes the slot ~4x and the
+        # PTY/tmux/CLI integration tests time out under contention. Cap workers
+        # at 6 on self-hosted (headroom for test-spawned tmux/bwrap/node
+        # children); GitHub-hosted runners keep Vitest's default.
+        run: |
+          worker_flag=""
+          if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ]; then
+            worker_flag="--maxWorkers=6"
+          fi
+          bun run test -- --shard=${{ matrix.shard }}/1 $worker_flag
 
-  # One stable check name for the ruleset. Matrix names (`test (1/4)` …)
+  # One stable check name for the ruleset. Matrix names (`test (1/3)` …)
   # must not be required — they change if the shard count changes. This
   # job is AND-of-shards (`if: always()` + fail on any non-success).
   # Ruleset "Require CI green on master" must list context `test`.
@@ -130,7 +485,9 @@ jobs:
     name: test
     needs: test
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.SELF_HOSTED_TEST_RUNNERS == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor == 'deepcoldy') || (github.event_name == 'issue_comment' && inputs.use_self_hosted == true)) && '["self-hosted","Linux","X64","botmux-ci"]' || '"ubuntu-latest"') }}
+    outputs:
+      result: ${{ steps.status.outputs.result }}
     steps:
       - name: Require every shard
         run: |
@@ -138,6 +495,9 @@ jobs:
             success) exit 0 ;;
             *) echo "shards: ${{ needs.test.result }}"; exit 1 ;;
           esac
+      - name: Record test success
+        id: status
+        run: echo "result=success" >> "$GITHUB_OUTPUT"
 
   # Second runner leg: the SAME unit files executed on Bun instead of Node.
   #
@@ -177,25 +537,152 @@ jobs:
   # If a future environmental flake shows up, fix the cause (or gate the offending
   # test to a blocking sub-job); do not quietly flip this back to advisory.
   #
-  # Keep ONE process PER FILE: batching leaks module mocks across files.
-  # Four independent duration-balanced shards shorten the 46–51 minute Bun leg.
-  # First run uses Node timing estimates; subsequent runs can use the separate
-  # test/bun-shard-timings.json generated from the Bun timing artifacts.
+  # Keep ONE process PER FILE for stateful tests: batching leaks module mocks
+  # across files. Three independent duration-balanced shards keep per-PR
+  # concurrency bounded while leaving ample headroom under timeout-minutes: 55.
+  # test/bun-shard-timings.json keeps heaviest files first on separate shards.
+  # Dual-pool runner routing (shared by `build`, `test`, `test-ok`,
+  # `bun-test-shards`, and `bun-test`; packaging jobs `bun-binary*` stay on
+  # GitHub-hosted runners):
+  # Route eligible Linux jobs to the self-hosted `botmux-ci` pool ONLY when the
+  # repo kill-switch `vars.SELF_HOSTED_TEST_RUNNERS == 'true'` AND the trigger
+  # is strictly trusted:
+  #   • a `master` push,
+  #   • a same-repo PR authored/triggered by `deepcoldy`, OR
+  #   • an `issue_comment` `/ci <sha>` dispatch loaded from `master` whose
+  #     4-stage gate approved `inputs.use_self_hosted == true`.
+  # Every untrusted trigger, external fork `pull_request`, or disabled kill-switch
+  # fails closed to `ubuntu-latest`.
   bun-test-shards:
-    name: bun-test (${{ matrix.shard }}/4)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    name: bun-test (${{ matrix.shard }}/3)
+    runs-on: ${{ fromJSON(vars.SELF_HOSTED_TEST_RUNNERS == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor == 'deepcoldy') || (github.event_name == 'issue_comment' && inputs.use_self_hosted == true)) && '["self-hosted","Linux","X64","botmux-ci"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3]
 
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.base_sha || '' }}
+          fetch-depth: 2
 
       - uses: actions/setup-node@v6
         with:
           node-version: 22
+
+      - name: Synthesize verified PR test merge
+        if: inputs.head_sha != ''
+        env:
+          DISPATCH_BASE_SHA: ${{ inputs.base_sha }}
+          DISPATCH_HEAD_SHA: ${{ inputs.head_sha }}
+          DISPATCH_PR_NUMBER: ${{ inputs.pr_number }}
+          DISPATCH_TRUSTED_SHA: ${{ github.sha }}
+        run: |
+          set -e
+          if [ -f scripts/ci-checkout-pr-merge.mjs ]; then
+            node scripts/ci-checkout-pr-merge.mjs
+          else
+            git fetch --no-tags --depth=1 origin "${DISPATCH_TRUSTED_SHA}"
+            git show "${DISPATCH_TRUSTED_SHA}:scripts/ci-checkout-pr-merge.mjs" > "$RUNNER_TEMP/ci-checkout-pr-merge.mjs"
+            node "$RUNNER_TEMP/ci-checkout-pr-merge.mjs"
+          fi
+
+      - name: Check docs-only and Bun test scope
+        id: pr-gate
+        env:
+          GITHUB_EVENT_NAME: ${{ inputs.head_sha != '' && 'pull_request' || github.event_name }}
+          PR_BASE_REF: ${{ inputs.base_ref || github.base_ref }}
+          PR_BASE_SHA: ${{ inputs.base_sha || github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ inputs.head_sha || github.event.pull_request.head.sha }}
+          BUN_TARGET_FILES_OUT: ${{ runner.temp }}/bun-target-files.txt
+        run: |
+          set -e
+          emit() {
+            printf 'run_binaries=%s\ndocs_only=%s\nbun_mode=%s\nvitest_mode=%s\nvitest_partition=%s\n' \
+              "$1" "$2" "$3" "$4" "$5" >> "$GITHUB_OUTPUT"
+          }
+          fallback() {
+            emit true false full full allowlist
+          }
+          # Never let the PR version of the classifier approve its own changes.
+          # A pull_request checkout must be GitHub's verified two-parent merge;
+          # HEAD^1 is then the trusted base revision. Any other shape runs full CI.
+          if [ "${GITHUB_EVENT_NAME}" = 'pull_request' ]; then
+            head="$(git rev-parse HEAD)"
+            parent2="$(git rev-parse --verify --quiet 'HEAD^2^{commit}' || true)"
+            parent3="$(git rev-parse --verify --quiet 'HEAD^3^{commit}' || true)"
+            if [ -z "${PR_HEAD_SHA:-}" ] || [ "$head" = "$PR_HEAD_SHA" ] || [ "$parent2" != "$PR_HEAD_SHA" ] || [ -n "$parent3" ]; then
+              echo "::warning::Cannot verify the PR merge parents; failing safe to full CI and all binary jobs"
+              fallback
+              exit 0
+            fi
+          fi
+          if ! git show 'HEAD^1:scripts/ci-binary-trigger.mjs' > "$RUNNER_TEMP/ci-binary-trigger-base.mjs"; then
+            echo "::warning::Cannot read the base CI classifier; failing safe to full CI and all binary jobs"
+            fallback
+            exit 0
+          fi
+          raw_out="$RUNNER_TEMP/ci-gate-raw.out"
+          : > "$raw_out"
+          GITHUB_OUTPUT="$raw_out" node "$RUNNER_TEMP/ci-binary-trigger-base.mjs"
+          read_out() {
+            awk -F= -v k="$1" '$1 == k { v = substr($0, length(k) + 2) } END { print v }' "$raw_out"
+          }
+          run_binaries="$(read_out run_binaries)"
+          docs_only="$(read_out docs_only)"
+          bun_mode="$(read_out bun_mode)"
+          vitest_mode="$(read_out vitest_mode)"
+          vitest_partition="$(read_out vitest_partition)"
+          # Missing outputs always mean full CI, never an implicit fast-path.
+          if [ -z "$run_binaries" ]; then
+            run_binaries=true
+          fi
+          if [ -z "$docs_only" ]; then
+            docs_only=false
+            echo '[ci-gate] base classifier has no docs_only output; failing safe to full suite'
+          fi
+          if [ -z "$bun_mode" ]; then
+            bun_mode=full
+            echo '[ci-gate] base classifier has no bun_mode output; failing safe to full Bun shards'
+          fi
+          if [ -z "$vitest_mode" ]; then
+            vitest_mode=full
+            echo '[ci-gate] base classifier has no vitest_mode output; failing safe to full Vitest shards'
+          fi
+          # A base classifier predating split-engine partitioning (`vitest_partition=allowlist`)
+          # assumes Vitest `full` still runs non-allowlist tests and may emit `bun_mode=targeted`
+          # without reverse-dependency coverage. Under allowlist-only Vitest, fail safe to full on
+          # both legs for any non-docs run until the base revision carries the split classifier.
+          if [ "$vitest_partition" != 'allowlist' ]; then
+            vitest_partition=allowlist
+            if [ "$docs_only" != 'true' ]; then
+              bun_mode=full
+              vitest_mode=full
+              echo '[ci-gate] base classifier predates vitest_partition=allowlist; failing safe to full Bun + Vitest allowlist'
+            fi
+          fi
+          # Belt-and-suspenders: on non-docs runs, any full Vitest or invalid mode promotes both legs to full.
+          if [ "$docs_only" != 'true' ]; then
+            if [ "$bun_mode" = 'skip' ] || [ "$vitest_mode" = 'skip' ]; then
+              bun_mode=full
+              vitest_mode=full
+              echo '[ci-gate] invalid skip mode on non-docs run; failing safe to full Bun + Vitest allowlist'
+            elif [ "$vitest_mode" = 'full' ] && [ "$bun_mode" != 'full' ]; then
+              bun_mode=full
+              echo '[ci-gate] promoting bun_mode=full to match allowlist-only Vitest full mode'
+            fi
+          fi
+          emit "$run_binaries" "$docs_only" "$bun_mode" "$vitest_mode" "$vitest_partition"
+
+      - name: Docs-only fast-path skip (shard ${{ matrix.shard }}/3)
+        if: steps.pr-gate.outputs.docs_only == 'true' || steps.pr-gate.outputs.bun_mode == 'skip'
+        run: echo "[docs-only] Skipping Bun shard ${{ matrix.shard }}/3 (doc consistency tests run in test 1/1)."
+
+      - name: Targeted Bun fast-path skip (shard ${{ matrix.shard }}/3)
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode == 'targeted' && matrix.shard != 1
+        run: echo "[bun-targeted] Skipping Bun shard ${{ matrix.shard }}/3 (affected non-allowlist tests + runtime canaries run in shard 1/3)."
 
       # Same step as the `test` job above (it moved there with the 3-way unit
       # shard, #1288), repeated because jobs share no filesystem. WITHOUT IT this
@@ -212,13 +699,17 @@ jobs:
       # linux runner and can only fail once bwrap is absent. Both jobs run the
       # same script, so the two copies cannot drift apart.
       - name: Enable bwrap sandbox for integration tests (best-effort)
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
         run: bash scripts/ci-enable-bwrap.sh
 
       - uses: ./.github/actions/setup-bun
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
         with:
           bun-version: 1.4.4
-      - run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
-      - run: bun run build
+      - if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
+        run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
+      - if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
+        run: bun run build
       # Exercise the runner itself before the sharded suite. `node --check` cannot
       # catch a missing binding (a ReferenceError is a RUNTIME error, verified), so a
       # commit that deleted two constants still printed `994 files` and then ran ZERO
@@ -228,11 +719,24 @@ jobs:
       # This job is a blocking gate; if this self-check fails the suite result
       # below is meaningless, so it runs first and its failure is the one worth
       # reading.
-      - run: bun run test:bun:self-check
-      - name: Bun tests (shard ${{ matrix.shard }}/4)
-        run: bun run test:bun -- --shard=${{ matrix.shard }}/4 --timings-output=artifacts/bun-shard-${{ matrix.shard }}.json
+      - if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
+        run: bun run test:bun:self-check
+      - name: Bun targeted tests (changed tests + runtime canaries)
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode == 'targeted' && matrix.shard == 1
+        run: bun run test:bun -- --files-from "$RUNNER_TEMP/bun-target-files.txt"
+      - name: Bun tests (shard ${{ matrix.shard }}/3)
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip'
+        # Keep the runner's default file concurrency (the formula clamps to 4 on
+        # the 8-core affinity slots). Raising it to 6 put the planner's
+        # heaviest first-wave integration files (Traex/Grok/AGY worker fixtures)
+        # six-at-a-time on one slot; run 47111895453 lost 7 heavy files across
+        # shards 1/2 to fixture/hook timeouts, while the same code at 4
+        # concurrency passed them (master run 47101747801, same slot). The 3-way
+        # duration split is the 55-minute timeout fix; do not re-add a pool cap
+        # without re-running the full sharded suite under load.
+        run: bun run test:bun -- --shard=${{ matrix.shard }}/3 --timings-output=artifacts/bun-shard-${{ matrix.shard }}.json
       - name: Upload Bun file timings (including partial failures)
-        if: always()
+        if: ${{ always() && steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip' }}
         uses: actions/upload-artifact@v4
         with:
           name: bun-test-timings-${{ matrix.shard }}
@@ -241,11 +745,16 @@ jobs:
           overwrite: true
 
   # Preserve the required check name and verify actual cross-shard coverage.
+  # On docs-only PRs, shards intentionally skip the Bun suite and upload no
+  # timings artifacts; after confirming every shard succeeded, this aggregator
+  # evaluates the same deterministic docs-only gate and skips artifact merge.
   bun-test:
     needs: bun-test-shards
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.SELF_HOSTED_TEST_RUNNERS == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor == 'deepcoldy') || (github.event_name == 'issue_comment' && inputs.use_self_hosted == true)) && '["self-hosted","Linux","X64","botmux-ci"]' || '"ubuntu-latest"') }}
     timeout-minutes: 10
+    outputs:
+      result: ${{ steps.status.outputs.result }}
     steps:
       - name: Require every Bun shard
         run: |
@@ -254,22 +763,135 @@ jobs:
             *) echo "Bun shards: ${{ needs.bun-test-shards.result }}"; exit 1 ;;
           esac
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.base_sha || '' }}
+          fetch-depth: 2
       - uses: actions/setup-node@v6
         with:
           node-version: 22
+      - name: Synthesize verified PR test merge
+        if: inputs.head_sha != ''
+        env:
+          DISPATCH_BASE_SHA: ${{ inputs.base_sha }}
+          DISPATCH_HEAD_SHA: ${{ inputs.head_sha }}
+          DISPATCH_PR_NUMBER: ${{ inputs.pr_number }}
+          DISPATCH_TRUSTED_SHA: ${{ github.sha }}
+        run: |
+          set -e
+          if [ -f scripts/ci-checkout-pr-merge.mjs ]; then
+            node scripts/ci-checkout-pr-merge.mjs
+          else
+            git fetch --no-tags --depth=1 origin "${DISPATCH_TRUSTED_SHA}"
+            git show "${DISPATCH_TRUSTED_SHA}:scripts/ci-checkout-pr-merge.mjs" > "$RUNNER_TEMP/ci-checkout-pr-merge.mjs"
+            node "$RUNNER_TEMP/ci-checkout-pr-merge.mjs"
+          fi
+      - name: Check docs-only fast-path
+        id: pr-gate
+        env:
+          GITHUB_EVENT_NAME: ${{ inputs.head_sha != '' && 'pull_request' || github.event_name }}
+          PR_BASE_REF: ${{ inputs.base_ref || github.base_ref }}
+          PR_BASE_SHA: ${{ inputs.base_sha || github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ inputs.head_sha || github.event.pull_request.head.sha }}
+        run: |
+          set -e
+          emit() {
+            printf 'run_binaries=%s\ndocs_only=%s\nbun_mode=%s\nvitest_mode=%s\nvitest_partition=%s\n' \
+              "$1" "$2" "$3" "$4" "$5" >> "$GITHUB_OUTPUT"
+          }
+          fallback() {
+            emit true false full full allowlist
+          }
+          # Never let the PR version of the classifier approve its own changes.
+          # A pull_request checkout must be GitHub's verified two-parent merge;
+          # HEAD^1 is then the trusted base revision. Any other shape runs full CI.
+          if [ "${GITHUB_EVENT_NAME}" = 'pull_request' ]; then
+            head="$(git rev-parse HEAD)"
+            parent2="$(git rev-parse --verify --quiet 'HEAD^2^{commit}' || true)"
+            parent3="$(git rev-parse --verify --quiet 'HEAD^3^{commit}' || true)"
+            if [ -z "${PR_HEAD_SHA:-}" ] || [ "$head" = "$PR_HEAD_SHA" ] || [ "$parent2" != "$PR_HEAD_SHA" ] || [ -n "$parent3" ]; then
+              echo "::warning::Cannot verify the PR merge parents; failing safe to full CI and all binary jobs"
+              fallback
+              exit 0
+            fi
+          fi
+          if ! git show 'HEAD^1:scripts/ci-binary-trigger.mjs' > "$RUNNER_TEMP/ci-binary-trigger-base.mjs"; then
+            echo "::warning::Cannot read the base CI classifier; failing safe to full CI and all binary jobs"
+            fallback
+            exit 0
+          fi
+          raw_out="$RUNNER_TEMP/ci-gate-raw.out"
+          : > "$raw_out"
+          GITHUB_OUTPUT="$raw_out" node "$RUNNER_TEMP/ci-binary-trigger-base.mjs"
+          read_out() {
+            awk -F= -v k="$1" '$1 == k { v = substr($0, length(k) + 2) } END { print v }' "$raw_out"
+          }
+          run_binaries="$(read_out run_binaries)"
+          docs_only="$(read_out docs_only)"
+          bun_mode="$(read_out bun_mode)"
+          vitest_mode="$(read_out vitest_mode)"
+          vitest_partition="$(read_out vitest_partition)"
+          # Missing outputs always mean full CI, never an implicit fast-path.
+          if [ -z "$run_binaries" ]; then
+            run_binaries=true
+          fi
+          if [ -z "$docs_only" ]; then
+            docs_only=false
+            echo '[ci-gate] base classifier has no docs_only output; failing safe to full suite'
+          fi
+          if [ -z "$bun_mode" ]; then
+            bun_mode=full
+            echo '[ci-gate] base classifier has no bun_mode output; failing safe to full Bun shards'
+          fi
+          if [ -z "$vitest_mode" ]; then
+            vitest_mode=full
+            echo '[ci-gate] base classifier has no vitest_mode output; failing safe to full Vitest shards'
+          fi
+          # A base classifier predating split-engine partitioning (`vitest_partition=allowlist`)
+          # assumes Vitest `full` still runs non-allowlist tests and may emit `bun_mode=targeted`
+          # without reverse-dependency coverage. Under allowlist-only Vitest, fail safe to full on
+          # both legs for any non-docs run until the base revision carries the split classifier.
+          if [ "$vitest_partition" != 'allowlist' ]; then
+            vitest_partition=allowlist
+            if [ "$docs_only" != 'true' ]; then
+              bun_mode=full
+              vitest_mode=full
+              echo '[ci-gate] base classifier predates vitest_partition=allowlist; failing safe to full Bun + Vitest allowlist'
+            fi
+          fi
+          # Belt-and-suspenders: on non-docs runs, any full Vitest or invalid mode promotes both legs to full.
+          if [ "$docs_only" != 'true' ]; then
+            if [ "$bun_mode" = 'skip' ] || [ "$vitest_mode" = 'skip' ]; then
+              bun_mode=full
+              vitest_mode=full
+              echo '[ci-gate] invalid skip mode on non-docs run; failing safe to full Bun + Vitest allowlist'
+            elif [ "$vitest_mode" = 'full' ] && [ "$bun_mode" != 'full' ]; then
+              bun_mode=full
+              echo '[ci-gate] promoting bun_mode=full to match allowlist-only Vitest full mode'
+            fi
+          fi
+          emit "$run_binaries" "$docs_only" "$bun_mode" "$vitest_mode" "$vitest_partition"
+      - name: Fast-path summary (docs-only or targeted Bun)
+        if: steps.pr-gate.outputs.docs_only == 'true' || steps.pr-gate.outputs.bun_mode == 'targeted' || steps.pr-gate.outputs.bun_mode == 'skip'
+        run: echo "[bun-gate] Bun ran in mode=${{ steps.pr-gate.outputs.bun_mode }} (docs_only=${{ steps.pr-gate.outputs.docs_only }}); skipping full-shard timing artifact merge."
       - uses: actions/download-artifact@v4
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip'
         with:
           pattern: bun-test-timings-*
           path: artifacts/bun-shards
           merge-multiple: true
       - name: Verify complete coverage and merge Bun timings
-        run: node scripts/merge-bun-test-timings.mjs artifacts/bun-shards --shards=4 --output=artifacts/bun-shard-timings.json
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip'
+        run: node scripts/merge-bun-test-timings.mjs artifacts/bun-shards --shards=3 --output=artifacts/bun-shard-timings.json
       - uses: actions/upload-artifact@v4
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip'
         with:
           name: bun-test-timings
           path: artifacts/bun-shard-timings.json
           if-no-files-found: error
           overwrite: true
+      - name: Record bun-test success
+        id: status
+        run: echo "result=success" >> "$GITHUB_OUTPUT"
 
   # The Bun single-file executable is a SHIPPED artifact (attached to every
   # GitHub Release), but until this job existed nothing built or ran it before a
@@ -285,17 +907,42 @@ jobs:
   # member booting with its embedded modules, and its HTTP listener.
   #
   # Kept a separate job (not steps appended to `build`) so a Bun-only failure is
-  # legible at a glance and does not mask unit-test results.
+  # legible at a glance and does not mask unit-test results. Gated on `build`
+  # (~1.5 min) so broken compiles do not occupy heavy packaging runners, and on
+  # pull requests runs only when packaging/native/embedded paths change (master
+  # pushes always run all three binary jobs unconditionally).
   bun-binary:
+    needs: build
+    if: ${{ (github.event_name != 'pull_request' && github.event_name != 'issue_comment') || needs.build.outputs.run_binaries != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.base_sha || '' }}
+          fetch-depth: 1
 
       - uses: actions/setup-node@v6
         with:
           node-version: 22
+
+      - name: Synthesize verified PR test merge
+        if: inputs.head_sha != ''
+        env:
+          DISPATCH_BASE_SHA: ${{ inputs.base_sha }}
+          DISPATCH_HEAD_SHA: ${{ inputs.head_sha }}
+          DISPATCH_PR_NUMBER: ${{ inputs.pr_number }}
+          DISPATCH_TRUSTED_SHA: ${{ github.sha }}
+        run: |
+          set -e
+          if [ -f scripts/ci-checkout-pr-merge.mjs ]; then
+            node scripts/ci-checkout-pr-merge.mjs
+          else
+            git fetch --no-tags --depth=1 origin "${DISPATCH_TRUSTED_SHA}"
+            git show "${DISPATCH_TRUSTED_SHA}:scripts/ci-checkout-pr-merge.mjs" > "$RUNNER_TEMP/ci-checkout-pr-merge.mjs"
+            node "$RUNNER_TEMP/ci-checkout-pr-merge.mjs"
+          fi
       # Only image download is retried. The glibc build and binary smoke still
       # execute once, so their deterministic failures cannot be retried away.
       - name: Pull the glibc builder image with network retries
@@ -338,12 +985,34 @@ jobs:
   # and it is used here too so both workflows stay on ONE shape: if this leg ever
   # gains an arch, it will not re-learn the same lesson.
   bun-binary-musl:
+    needs: build
+    if: ${{ (github.event_name != 'pull_request' && github.event_name != 'issue_comment') || needs.build.outputs.run_binaries != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
     steps:
       # Runs on the HOST (glibc), which is what keeps this arch-portable.
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.base_sha || '' }}
+          fetch-depth: 1
+
+      - name: Synthesize verified PR test merge
+        if: inputs.head_sha != ''
+        env:
+          DISPATCH_BASE_SHA: ${{ inputs.base_sha }}
+          DISPATCH_HEAD_SHA: ${{ inputs.head_sha }}
+          DISPATCH_PR_NUMBER: ${{ inputs.pr_number }}
+          DISPATCH_TRUSTED_SHA: ${{ github.sha }}
+        run: |
+          set -e
+          if [ -f scripts/ci-checkout-pr-merge.mjs ]; then
+            node scripts/ci-checkout-pr-merge.mjs
+          else
+            git fetch --no-tags --depth=1 origin "${DISPATCH_TRUSTED_SHA}"
+            git show "${DISPATCH_TRUSTED_SHA}:scripts/ci-checkout-pr-merge.mjs" > "$RUNNER_TEMP/ci-checkout-pr-merge.mjs"
+            node "$RUNNER_TEMP/ci-checkout-pr-merge.mjs"
+          fi
 
       - name: Build and smoke the musl binary inside Alpine
         # Every musl-side step in one container invocation. `--platform` is
@@ -354,7 +1023,6 @@ jobs:
             -v "$PWD:/work" -w /work \
             -e CI_RUN_NUMBER="${{ github.run_number }}" \
             -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
-            -e ELECTRON_SKIP_BINARY_DOWNLOAD=1 \
             node:22-alpine sh -euc '
               # python3/make/g++ are node-gyp'"'"'s toolchain: node-pty must compile
               # here because its linux prebuilds are glibc-only. binutils supplies
@@ -486,15 +1154,37 @@ jobs:
   # freshly created re-run supersedes a newer run that is still queued
   # (cancel-in-progress:false protects only the run that already started).
   bun-binary-darwin:
+    needs: build
+    if: ${{ (github.event_name != 'pull_request' && github.event_name != 'issue_comment') || needs.build.outputs.run_binaries != 'false' }}
     runs-on: macos-15
     timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.base_sha || '' }}
+          fetch-depth: 1
 
       - uses: actions/setup-node@v6
         with:
           node-version: 22
+
+      - name: Synthesize verified PR test merge
+        if: inputs.head_sha != ''
+        env:
+          DISPATCH_BASE_SHA: ${{ inputs.base_sha }}
+          DISPATCH_HEAD_SHA: ${{ inputs.head_sha }}
+          DISPATCH_PR_NUMBER: ${{ inputs.pr_number }}
+          DISPATCH_TRUSTED_SHA: ${{ github.sha }}
+        run: |
+          set -e
+          if [ -f scripts/ci-checkout-pr-merge.mjs ]; then
+            node scripts/ci-checkout-pr-merge.mjs
+          else
+            git fetch --no-tags --depth=1 origin "${DISPATCH_TRUSTED_SHA}"
+            git show "${DISPATCH_TRUSTED_SHA}:scripts/ci-checkout-pr-merge.mjs" > "$RUNNER_TEMP/ci-checkout-pr-merge.mjs"
+            node "$RUNNER_TEMP/ci-checkout-pr-merge.mjs"
+          fi
 
       - uses: ./.github/actions/setup-bun
         with:
@@ -627,3 +1317,19 @@ jobs:
           BIN="dist-bin/botmux-darwin-$(node -e 'process.stdout.write(process.arch)')"
           test -x "$BIN" || { echo "host-arch binary $BIN not built on this runner"; exit 1; }
           node scripts/smoke-bun-binary.mjs "$BIN"
+
+      - name: Build and verify native macOS Swift app (arm64 + x64, ad-hoc)
+        # Reuses the darwin CLI binaries compiled above to verify that all Swift
+        # shell sources compile cleanly for both arm64 and x64 on macOS 13.0+,
+        # assemble with Info.plist/icons/status page, preserve `--identifier com.botmux.cli`
+        # on Contents/Resources/bin/botmux, pass `codesign --verify --deep --strict`,
+        # and emit both DMG (with /Applications symlink) and ZIP archives.
+        run: |
+          for arch in arm64 x64; do
+            bun scripts/build-native-desktop.mjs \
+              --arch "$arch" \
+              --binary "dist-bin/botmux-darwin-$arch" \
+              --out-dir dist/native-desktop \
+              --dmg \
+              --zip
+          done

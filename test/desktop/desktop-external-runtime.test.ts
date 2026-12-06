@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { discoverExternalRuntimeCandidate, selectExternalRuntimeCandidate } from '../../src/desktop/main/external-runtime.js';
+import { discoverExternalRuntimeCandidate, selectExternalRuntimeCandidate } from '../../src/desktop/host/external-runtime.js';
 
 const paths = {
   botmuxHome: '/home/.botmux',

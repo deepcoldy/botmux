@@ -26,11 +26,13 @@ import {
   __testOnly_setupWorkerHandlers,
 } from '../src/core/worker-pool.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { botLocale, localeForBot, t as tr } from '../src/i18n/index.js';
 import { stuckCardFallbackText, stuckKeyResultText } from '../src/core/stuck-warning-card.js';
 import { config } from '../src/config.js';
 import { getBot } from '../src/bot-registry.js';
-import { registerAsk, setCanTalkChecker, setCardDispatcher, _resetForTest as resetAsks } from '../src/core/ask-broker.js';
+import { AskDispatchError, type CreateAskInput } from '../src/core/ask-types.js';
+import { listPendingAsks, registerAsk, setCanTalkChecker, setCardDispatcher, _resetForTest as resetAsks } from '../src/core/ask-broker.js';
 
 // ─── Mocks ─────────────────────────────────────────────────────────────────
 
@@ -91,6 +93,7 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
 }));
 
 vi.mock('../src/core/session-manager.js', () => ({
+  prepareFollowUpReforkInput: (_ds: unknown, input: unknown) => input,
   persistStreamCardState: vi.fn(),
   ensureSessionWhiteboard: vi.fn(),
   rememberLastCliInput: vi.fn(),
@@ -166,6 +169,17 @@ function makeDs(overrides?: Partial<DaemonSession>): DaemonSession {
 
 function flush(): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, 0));
+}
+
+/** Latest SSE attention patch carrying tuiPromptActive (the dashboard's
+ *  derived "a terminal prompt/stuck card is open" signal). */
+function lastTuiPromptActivePatch(): boolean | undefined {
+  const calls = vi.mocked(dashboardEventBus.publish).mock.calls;
+  for (let i = calls.length - 1; i >= 0; i--) {
+    const patch = (calls[i]?.[0] as { body?: { patch?: Record<string, unknown> } } | undefined)?.body?.patch;
+    if (patch && typeof patch.tuiPromptActive === 'boolean') return patch.tuiPromptActive as boolean;
+  }
+  return undefined;
 }
 
 // ─── Tests ─────────────────────────────────────────────────────────────────
@@ -283,6 +297,8 @@ describe('stuck-warning state machine (integration)', () => {
     expect(ds.stuckWarningNonce).toBeUndefined();
     // Counter preserved
     expect(ds.stuckWarningNonceCounter).toBe(1);
+    // The dashboard projection must drop tuiPromptActive with the nonce.
+    expect(lastTuiPromptActivePatch()).toBe(false);
   });
 
   it('stuck_warning_expired with matching nonce resolves card and clears authority', async () => {
@@ -313,6 +329,8 @@ describe('stuck-warning state machine (integration)', () => {
     expect(updateMessageMock).toHaveBeenCalledTimes(1);
     expect(ds.stuckWarningCardId).toBeUndefined();
     expect(ds.stuckWarningNonce).toBeUndefined();
+    // The dashboard projection must drop tuiPromptActive with the nonce.
+    expect(lastTuiPromptActivePatch()).toBe(false);
   });
 
   it('backend delivery failure renders a failure state and clears stuck-card authority', async () => {
@@ -684,6 +702,56 @@ describe('stuck-page card content and result reporting (integration)', () => {
   function postedCard(call = 0): Record<string, any> {
     return JSON.parse(sessionReplyMock.mock.calls[call][1] as string);
   }
+
+  it('publishes Claude blocking attention before card delivery and clears it on recovery', async () => {
+    const { ds, fakeWorker } = setup();
+    sessionReplyMock.mockImplementationOnce(() => new Promise(() => {}));
+    fakeWorker.emit('message', {
+      type: 'stuck_warning', elapsedMs: 15000, snapshot: '',
+      matchedPattern: 'claude auto mode billing', turnId: 'turn_1', cliLifetime: 1,
+    });
+    await flush();
+    expect(ds.agentAttention?.kind).toBe('blocked');
+    expect(ds.agentAttention?.reason).toContain('Claude Code');
+    expect(ds.stuckWarningNonce).toBe(1);
+    const { publishAttentionPatch } = await import('../src/core/session-activity.js');
+    const { dashboardEventBus } = await import('../src/core/dashboard-events.js');
+    publishAttentionPatch(ds);
+    expect(vi.mocked(dashboardEventBus.publish).mock.calls.at(-1)?.[0]).toMatchObject({
+      body: { patch: { tuiPromptActive: true } },
+    });
+    const { invalidateStuckWarning } = await import('../src/core/worker-pool.js');
+    invalidateStuckWarning(ds, 'prompt_ready');
+    expect(ds.agentAttention).toBeUndefined();
+    expect(ds.stuckWarningNonce).toBeUndefined();
+  });
+
+  it('keeps blocking attention after a refused card until a fresh viewport proves recovery', async () => {
+    vi.mocked(getBot).mockReturnValueOnce({ config: { cliId: 'claude-code' } } as any);
+    const { ds, fakeWorker } = setup();
+    sessionReplyMock.mockRejectedValue(new Error('card delivery failed'));
+    fakeWorker.emit('message', {
+      type: 'stuck_warning', elapsedMs: 15000, snapshot: '',
+      matchedPattern: 'claude auto mode billing', turnId: 'turn_1', cliLifetime: 1,
+    });
+    await flush();
+    expect(ds.agentAttention?.kind).toBe('blocked');
+    expect(ds.stuckWarningNonce).toBeUndefined();
+    fakeWorker.emit('message', { type: 'screen_update', content: 'working', status: 'working' });
+    await flush();
+    expect(ds.agentAttention?.kind).toBe('blocked');
+    fakeWorker.emit('message', { type: 'screen_update', content: 'working', status: 'working', claudeBillingPromptActive: false });
+    await flush();
+    expect(ds.agentAttention).toBeUndefined();
+  });
+
+  it('keeps unrelated attention when clearing a stuck page', async () => {
+    const { ds } = setup({ agentAttention: { kind: 'blocked', reason: 'independent delivery failure', at: 10 } });
+    ds.stuckWarningPageType = 'claude auto mode billing';
+    const { clearStuckWarningAuthority } = await import('../src/core/worker-pool.js');
+    clearStuckWarningAuthority(ds);
+    expect(ds.agentAttention?.reason).toBe('independent delivery failure');
+  });
 
   it('posts the keyed card for the classified page with notice, screen tail and nonce', async () => {
     const { ds, fakeWorker } = setup();
@@ -1100,14 +1168,57 @@ describe('Claude permission dialog notice (integration)', () => {
     const notice = (permissionPromptStable = false) => fakeWorker.emit('message', {
       type: 'user_notify', kind: 'claude_permission_prompt', message: 'Claude 正等待你确认', turnId: 'turn_1', permissionPromptStable,
     });
-    const hookAsk = (options = ALLOW_DENY, sessionId = ds.session.sessionId, kind: 'permission' | 'question' = 'permission') => void registerAsk({
+    const hookAsk = (options = ALLOW_DENY, sessionId = ds.session.sessionId, kind: 'permission' | 'question' = 'permission', overrides: Partial<CreateAskInput> = {}) => registerAsk({
       larkAppId: ds.larkAppId, chatId: ds.chatId, rootMessageId: 'om_root', sessionId, originKind: 'hook', timeoutMs: 600_000,
       questions: [{ prompt: 'Claude 请求执行一个需要人工确认的操作', multiSelect: false, options,
         ...(kind === 'permission' ? { allowCustom: false } : {}) }],
+      ...overrides,
     });
     return { notice, hookAsk, ds, fakeWorker };
   }
   const texts = () => sessionReplyMock.mock.calls.filter(c => c[2] === 'text').map(c => c[1]);
+
+  it.each([false, true])('falls back to text when card delivery keeps failing (stable worker prompt: %s)', async stable => {
+    const { notice, hookAsk } = setup();
+    const send = vi.fn().mockRejectedValue(new AskDispatchError('temporary send failure', true));
+    setCardDispatcher({ send });
+    const result = hookAsk();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(listPendingAsks()).toHaveLength(1);
+    expect(listPendingAsks()[0].cardMessageId).toBeUndefined();
+    notice(stable);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(texts()).toEqual(stable ? ['Claude 正等待你确认'] : []);
+    // Each rejected send schedules its next backoff in a promise continuation.
+    for (const backoff of [500, 1_000, 1_500]) await vi.advanceTimersByTimeAsync(backoff);
+    expect(send).toHaveBeenCalledTimes(4);
+    await expect(result).resolves.toMatchObject({ kind: 'invalidated', failureCode: 'card_delivery_failed' });
+    expect(texts()).toEqual(['Claude 正等待你确认']);
+  });
+
+  it('suppresses the legacy notice if a retry delivers the card during grace', async () => {
+    const { notice, hookAsk } = setup();
+    const send = vi.fn().mockRejectedValueOnce(new AskDispatchError('temporary send failure', true))
+      .mockResolvedValue({ messageId: 'om_retry' });
+    setCardDispatcher({ send });
+    hookAsk(); notice();
+    await vi.waitFor(() => expect(listPendingAsks()[0].cardMessageId).toBe('om_retry'));
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(texts()).toEqual([]);
+  });
+
+  it.each([
+    { originKind: 'explicit' },
+    { questions: Array.from({ length: 2 }, () => ({ prompt: 'Confirm?', multiSelect: false, options: ALLOW_DENY, allowCustom: false })) },
+  ])('keeps the notice for a delivered lookalike card: %j', async overrides => {
+    const { notice, hookAsk } = setup();
+    hookAsk(ALLOW_DENY, undefined, 'permission', overrides);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(listPendingAsks()[0].cardMessageId).toBe('om_card');
+    notice(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(texts()).toEqual(['Claude 正等待你确认']);
+  });
 
   it('is dropped while the PermissionRequest card for the session is pending', async () => {
     const { notice, hookAsk } = setup();
@@ -1134,7 +1245,9 @@ describe('Claude permission dialog notice (integration)', () => {
 
   it('still suppresses a worker-revalidated prompt when a native card is pending', async () => {
     const { notice, hookAsk } = setup();
-    hookAsk(); notice(true);
+    hookAsk();
+    await vi.advanceTimersByTimeAsync(0);
+    notice(true);
     await vi.advanceTimersByTimeAsync(0);
     expect(texts()).toEqual([]);
   });

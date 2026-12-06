@@ -967,3 +967,39 @@ describe('closed history survives the reconciles a normal visit triggers', () =>
     expect(store.sessions.size).toBe(269);
   });
 });
+
+describe('content search request ownership', () => {
+  it('keeps the newest same-query result and separates an unavailable result in the other surface', async () => {
+    const { Store, contentSearchForQuery } = await import('../src/dashboard/web/store.js');
+    const requests: Array<{ path: string; reply: ReturnType<typeof deferred<Response>> }> = [];
+    const searchStore = new Store(path => {
+      const reply = deferred<Response>();
+      requests.push({ path, reply });
+      return reply.promise;
+    });
+    const first = searchStore.searchContent('deploy', 'workbench');
+    const middle = searchStore.searchContent('build', 'workbench');
+    const newest = searchStore.searchContent('deploy', 'workbench');
+    const other = searchStore.searchContent('deploy', 'command-palette');
+    expect(requests.map(({ path }) => new URL(path, 'http://localhost').searchParams.get('q')))
+      .toEqual(['deploy', 'build', 'deploy', 'deploy']);
+    const inFlight = searchStore.getSnapshot().contentSearch;
+    const result = { sessionId: 'newest', snippet: 'deployed yesterday', time: null };
+    requests[2].reply.resolve(jsonResponse({ contentSearch: 'ok', contentMatches: [result], sessions: [] }));
+    await newest;
+    requests[3].reply.resolve(new Response(null, { status: 503 }));
+    await other;
+    requests[1].reply.resolve(jsonResponse({ contentSearch: 'unavailable', sessions: [] }));
+    requests[0].reply.resolve(new Response(null, { status: 503 }));
+    await Promise.all([first, middle]);
+
+    const final = searchStore.getSnapshot().contentSearch;
+    expect(contentSearchForQuery(inFlight, 'deploy', 'workbench')?.status).toBe('loading');
+    expect(contentSearchForQuery(final, 'deploy', 'workbench')?.matches.get('newest')).toEqual({
+      snippet: result.snippet, time: null, rank: 0,
+    });
+    expect(contentSearchForQuery(final, 'build', 'workbench')).toBeUndefined();
+    expect(contentSearchForQuery(final, 'deploy', 'command-palette')?.status).toBe('unavailable');
+    expect(requests).toHaveLength(4);
+  });
+});

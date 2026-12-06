@@ -10,6 +10,7 @@ import { recordLimitedFailedTurn, clearLimitedFailedTurn } from '../src/core/fai
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { reconcileUsageLimitState, isSameUsageLimitEpisode } from '../src/utils/cli-usage-limit.js';
 import { beginReplyTargetTurn } from '../src/core/reply-target.js';
+import * as larkClient from '../src/im/lark/client.js';
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -21,6 +22,7 @@ async function setupRotationScenario(input: {
   directFailure: boolean;
   accountCount?: number;
   boundary?: 'zero' | 'eof' | 'missing';
+  liveCard?: boolean;
 }) {
   const root = mkdtempSync(join(tmpdir(), 'botmux-agy-worker-rotation-'));
   const previousHome = process.env.HOME;
@@ -41,7 +43,7 @@ async function setupRotationScenario(input: {
     larkAppSecret: 'test-secret',
     cliId: 'antigravity',
     allowedUsers: ['ou_owner'],
-    disableStreamingCard: true,
+    disableStreamingCard: !input.liveCard,
   } as never);
   sessionStore.init(app);
   const replies: unknown[][] = [];
@@ -126,6 +128,7 @@ async function setupRotationScenario(input: {
     lastUserPrompt: 'do work',
     lastCliInputTurnId: 'turn-1',
     antigravityAccountId: 'acc1',
+    ...(input.liveCard ? { streamCardId: 'om_live_rotation_card', currentTurnId: 'turn-1', displayMode: 'hidden' } : {}),
     ...(input.directFailure && procStart ? {
       localProcessAttestation: {
         cliPid: process.pid,
@@ -211,6 +214,96 @@ async function emitQuotaAndStart(
 }
 
 describe('Antigravity worker-pool replay safety', () => {
+  it.each(['succeeded', 'failed'] as const)('projects a manual continuation only after durable rotation settlement (%s)', async settlement => {
+    const writes: Array<{ id: string; json: string }> = [];
+    const mockedPatch = vi.spyOn(larkClient, 'updateMessage').mockImplementation(async (_, id, json, opts) => {
+      opts?.beforeWrite?.();
+      writes.push({ id, json });
+    });
+    cleanups.push(() => mockedPatch.mockRestore());
+    const h = await setupRotationScenario({ directFailure: false, liveCard: true });
+    const sessionStore = await import('../src/services/session-store.js');
+    const statuses: string[] = [];
+    cleanups.push(dashboardEventBus.subscribe(ev => {
+      if (ev.type === 'session.update' && ev.body.sessionId === h.ds.session.sessionId && ev.body.patch.status) {
+        statuses.push(ev.body.patch.status);
+      }
+    }));
+
+    const restart = (await emitQuotaAndStart(h))!;
+    expect(statuses.at(-1)).toBe('limited');
+    const limitedCard = writes.at(-1);
+    expect(limitedCard?.id).toBe('om_live_rotation_card');
+    expect(limitedCard?.json).toContain('限额');
+    writes.length = 0;
+    statuses.length = 0;
+
+    h.worker.emit('message', { type: 'antigravity_account', accountId: 'acc2', attemptId: restart.attemptId });
+    if (settlement === 'failed') {
+      sessionStore.__testOnly_setBeforeRowPersist(() => { throw new Error('settlement unavailable'); });
+      cleanups.push(() => sessionStore.__testOnly_setBeforeRowPersist(undefined));
+    }
+    h.worker.emit('message', { type: 'restart_result', attemptId: restart.attemptId, status: 'succeeded', category: 'prompt_ready' });
+    await h.flush();
+    expect(h.sent.map(msg => msg.type)).toEqual(['restart']);
+
+    if (settlement === 'failed') {
+      expect(h.ds.session.antigravityAccountId).toBe('acc1');
+      expect(writes).toEqual([]);
+      expect(statuses).toEqual([]);
+      return;
+    }
+    expect(h.ds.session.antigravityAccountId).toBe('acc2');
+    expect(statuses).toEqual(['idle']);
+    expect(writes).toHaveLength(1);
+    expect(writes[0]?.id).toBe('om_live_rotation_card');
+    expect(writes[0]?.json).not.toContain('限额');
+  });
+
+  it.each([false, true])('retries a transient recovered-card PATCH only while the recovered status is current (new work=%s)', async newerWork => {
+    const writes: Array<{ id: string; json: string }> = [];
+    let failNextPatch = false;
+    const mock = vi.spyOn(larkClient, 'updateMessage').mockImplementation(async (_, id, json, opts) => {
+      opts?.beforeWrite?.();
+      if (failNextPatch) {
+        failNextPatch = false;
+        throw Object.assign(new Error('test transport temporarily unavailable'), { response: { status: 503 } });
+      }
+      writes.push({ id, json });
+    });
+    cleanups.push(() => mock.mockRestore());
+    const h = await setupRotationScenario({ directFailure: false, liveCard: true });
+    const restart = (await emitQuotaAndStart(h))!;
+    writes.length = 0;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    cleanups.push(() => vi.useRealTimers());
+    failNextPatch = true;
+    h.worker.emit('message', { type: 'antigravity_account', accountId: 'acc2', attemptId: restart.attemptId });
+    h.worker.emit('message', { type: 'restart_result', attemptId: restart.attemptId, status: 'succeeded', category: 'prompt_ready' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(failNextPatch).toBe(false);
+    // The rejected PATCH schedules its retry when the in-flight write settles.
+    await vi.waitFor(() => expect(h.ds).toHaveProperty('cardPatchInFlight', false));
+    expect(writes).toEqual([]);
+
+    if (newerWork) {
+      h.worker.emit('message', { type: 'screen_update', content: 'working\nesc to cancel', status: 'working', turnId: 'turn-1' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.ds.lastScreenStatus).toBe('working');
+      expect(writes).toHaveLength(1);
+    }
+    const beforeRetry = [...writes];
+    await vi.advanceTimersByTimeAsync(12_000);
+    if (newerWork) {
+      expect(writes).toEqual(beforeRetry);
+    } else {
+      expect(writes).toHaveLength(1);
+      expect(writes[0]?.id).toBe('om_live_rotation_card');
+      expect(writes[0]?.json).not.toContain('限额');
+    }
+    expect(h.sent.map(msg => msg.type)).toEqual(['restart']);
+  });
+
   it('does not replay an agy turn without a durable no-progress proof', async () => {
     const h = await setupRotationScenario({ directFailure: false });
     const restart = await emitQuotaAndStart(h);
@@ -821,7 +914,7 @@ describe('Antigravity worker-pool replay safety', () => {
       participants: [{ openId: 'ou_owner', isBot: false }],
     });
     h.ds.session.lastFailedTurn = {
-      turnId: 'turn-1', originalTurnId: 'turn-1', cliInput: 'do work', userPrompt: 'do work',
+      turnId: 'turn-1', originalTurnId: 'turn-1', cliInput: 'do work', isFollowUp: true, userPrompt: 'do work',
       failedAt: new Date().toISOString(), status: 'failed', retryCount: 0,
       limitedSnapshot: true, directFailure: true,
       ...(h.writeBoundary ? { antigravityWriteBoundary: h.writeBoundary } : {}),
@@ -844,10 +937,24 @@ describe('Antigravity worker-pool replay safety', () => {
 
     const replay1 = h.sent.find(m => m.type === 'message') as any;
     expect(replay1?.turnId).toMatch(/^agy-rotate-/);
+    expect(replay1?.content).toContain(`<session_id>${h.ds.session.sessionId}</session_id>`);
+    expect(replay1?.content).toContain('<botmux_formatting>');
+    expect(replay1?.content).toContain('do work');
     expect(h.ds.session.failedTurnRecovery?.originalTurnId).toBe('turn-1');
     expect(h.ds.session.failedTurnRecovery?.turnId).toBe(replay1.turnId);
 
     // Hop 2: acc2 immediately hits a new quota refusal on replay1.turnId -> records lastFailedTurn and replays onto acc3!
+    // The native proof must contain the exact compensated text that hop 1
+    // actually submitted, not the pre-compensation fixture prompt.
+    const replay1TranscriptLine = JSON.stringify({
+      step_index: 1,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      content: `<USER_REQUEST>\n${replay1.content}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>`,
+    }) + '\n';
+    writeFileSync(h.fullTranscriptPath, replay1TranscriptLine);
+    writeFileSync(h.compactTranscriptPath, replay1TranscriptLine);
     (h.ds as any).streamCardPending = false;
     const ep2 = {
       limited: true as const, kind: 'usage' as const, retryAtMs: h.nowMs + 3_600_000,
