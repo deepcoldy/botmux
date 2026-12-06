@@ -18,6 +18,7 @@ import {
   type ScopeManifest,
 } from './open-platform-automation.js';
 import type { RegisterAppOk, RegisterAppOptions } from './register-app.js';
+import { LARK_UNSUPPORTED_IMPORT_SCOPES } from '../utils/lark-scope-catalog.js';
 
 type ScopeBuckets = { tenant: string[]; user: string[] };
 type ScopeGrant = { scope_name?: string; scope_type?: string; grant_status?: number };
@@ -181,6 +182,20 @@ function missingRedirects(app: AppInfo | undefined, wanted: string[]): string[] 
 
 type WebAutomation = (options: OpenPlatformAutomationOptions) => Promise<OpenPlatformAutomationResult>;
 
+/**
+ * 注册后回读缺失里值得提示用户的部分。Lark 国际版后台没有 {@link LARK_UNSUPPORTED_IMPORT_SCOPES}
+ * 里的权限，扫码注册时会被静默丢弃；照样提示只会让用户去开不存在的权限。
+ * 只过滤回读缺失提示；分类、重读和网页补配仍按完整注册清单判断。
+ */
+function reportableMissingScopes(missing: ScopeBuckets, brand: RegistrationIdentity['brand']): ScopeBuckets {
+  if (brand !== 'lark') return missing;
+  const keep = (bucket: 'tenant' | 'user') => {
+    const absent = new Set(LARK_UNSUPPORTED_IMPORT_SCOPES[bucket]);
+    return missing[bucket].filter(name => !absent.has(name));
+  };
+  return { tenant: keep('tenant'), user: keep('user') };
+}
+
 /** 优先用线上回读确认注册页已生效。回读不足时按实际缺口补配置。 */
 export async function completeRegisteredApp(
   identity: RegistrationIdentity,
@@ -214,8 +229,9 @@ export async function completeRegisteredApp(
   }
   const readback = scopeRead?.grants;
   const status = readback ? classifyCreationGrants(wanted, readback) : 'unverified';
-  const warning = status === 'complete' ? undefined
-    : readback ? `注册权限回读缺失 ${scopeBucketCount(readback.missing)} 项（${describeMissingScopes(readback.missing)}）`
+  const reportable = readback && reportableMissingScopes(readback.missing, brand);
+  const warning = status === 'complete' || (reportable && scopeBucketCount(reportable) === 0) ? undefined
+    : reportable ? `注册权限回读缺失 ${scopeBucketCount(reportable)} 项（${describeMissingScopes(reportable)}）`
     : '无法回读应用授权状态，请到开放平台确认权限';
   const needsScopeFallback = status === 'likely_ignored' || scopeRead?.denied === true;
   await options.onStatus?.(status === 'likely_ignored'

@@ -255,6 +255,11 @@ import {
 import { effectiveReplyDelivery, resolveLegacyReplyDeliveryForSession } from './reply-delivery.js';
 import { fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, isSubstituteTurn, normalizeBackgroundTaskPins, pickTurnReplyTarget, reconcileCronTaskReplyAnchors, rehomeReplyTargetState, replyTargetKey, resolveSessionReplyTarget } from './reply-target.js';
 import { updateMessage, deleteMessage, listChatMessages, listThreadMessages, pinMessage, unpinMessage, listChatPins, sendEphemeralCard, sendUserMessage, addReaction, removeReaction, getMessageChatId, resolveCurrentChatBotOpenIdsByLarkAppIds, MessageWithdrawnError, MessageUpdateExpiredError, type LarkPinRecord } from '../im/lark/client.js';
+import {
+  externalAuthorizationTerminalReceiptKindFor,
+  notifyExternalAuthorizationWaitCard,
+  recordExternalAuthorizationWaitCard,
+} from './external-authorization-wait-footer.js';
 import { buildTurnTerminalFooterPatch, buildStreamingCard, buildPrivateSnapshotCard, buildSessionCard, buildTuiPromptResolvedCard, buildTuiPromptFailedCard, buildStuckPageCard, buildStuckKeyResultCard, buildInputNotSubmittedCard, buildRelayedFrozenCard, buildTurnFailedCard, buildRecoveryFailedCard, buildTurnTerminalReceiptCard, getCliDisplayName, type IdleCardLabel, type StreamCardLabel, type TurnTerminalReceiptKind } from '../im/lark/card-builder.js';
 import { buildClosedSessionCard } from './closed-session-card.js';
 import { cardMessageTitle, staleWorkingCardIds, streamingCardTitleClaimsWork } from './restored-card-status.js';
@@ -1844,6 +1849,9 @@ export interface WorkerPoolCallbacks {
   /** Host memory diagnostics go to the bot owner, independently of turn replies. */
   onMemoryAdmissionBlocked?: (ds: DaemonSession, decision: WorkerAdmissionDecision) => void;
   onTurnResult?: (result: Readonly<TurnResult>) => void | Promise<void>;
+  /** A Remote Runner's accepted turn needs the requesting actor's external
+   * authorization. The daemon owns card delivery and the durable continuation. */
+  onExternalAuthorizationRequested?: (ds: DaemonSession, turnId: string) => void | Promise<void>;
   /** Host-owned return path for zero-injection sub-bots. */
   onZeroPromptFinal?: (ds: DaemonSession, input: {
     turnId: string; content: string; dispatchRoot?: string;
@@ -3592,6 +3600,16 @@ async function patchTurnTerminalCarrier(
   return 'patched';
 }
 
+/** Close the durable authorization wait's reply card through the same footer
+ * read/fence/write path used by the terminal pipeline. */
+export async function settleExternalAuthorizationWaitCard(
+  ds: DaemonSession,
+  card: { turnId: string; messageId: string },
+  kind: 'authorized' | 'completed',
+): Promise<void> {
+  await patchTurnTerminalCarrier(ds, card.messageId, kind, () => false);
+}
+
 /** After a failed footer write: does the card show a receipt anyway? A card
  * that cannot be read counts as yes — the write may have landed. A card that
  * was read counts only when its footer carries one. */
@@ -4128,6 +4146,17 @@ function scheduledContinuationTrustedCaller(
 ): TrustedCaller | undefined {
   const task = callbacks?.loadScheduledTaskForIdentity?.(ds.larkAppId, taskId);
   return task ? trustedCallerForScheduledTask(task, ds.larkAppId) : undefined;
+}
+
+/** External-authorization waits can outlive the original terminal and its
+ * in-memory scheduled-caller cache. Re-read the same authority record used by
+ * ordinary scheduled recovery; a deleted or identity-less task fails closed. */
+export function externalAuthorizationScheduledTurnCaller(
+  ds: DaemonSession,
+  turnId: string,
+): TrustedCaller | undefined {
+  const taskId = parseScheduledTurnId(turnId);
+  return taskId ? scheduledContinuationTrustedCaller(ds, taskId) : undefined;
 }
 
 function ordinaryTurnRecoveryStillOwnsSession(ds: DaemonSession): boolean {
@@ -22272,7 +22301,7 @@ function rememberScheduledTurnCaller(
   (ds.scheduledTurnCallers ??= new Map()).set(turnId, { ...expected });
 }
 
-function forgetScheduledTurnCaller(ds: DaemonSession, turnId: string | undefined): void {
+export function forgetScheduledTurnCaller(ds: DaemonSession, turnId: string | undefined): void {
   if (!turnId) return;
   ds.scheduledTurnCallers?.delete(turnId);
   if (ds.scheduledTurnCallers?.size === 0) ds.scheduledTurnCallers = undefined;
@@ -22935,6 +22964,9 @@ function sendWorkerInputUnmetered(
      * onto an auto-restarted CLI after a crash+terminalize (turn-level PR #71).
      * The dormant-fork path rides `atMostOnce` on the fork init instead. */
     atMostOnce?: true;
+    /** Preserve a transport exception for callers that must distinguish an
+     * uncertain possibly-accepted send from a provable pre-IPC rejection. */
+    throwOnSendError?: true;
     /** Recovery from a poisoned-history image 400: the worker rewrites the
      *  session transcript (drops undersized image blocks), respawns with
      *  --resume, and this turn is delivered only after the fresh CLI is ready. */
@@ -23256,7 +23288,7 @@ function sendWorkerInputUnmetered(
       return false;
     }
     if (ds.crashDiagnosticParked) ds.cliStartupFailureReason = undefined;
-  } catch {
+  } catch (error) {
     rollbackAcceptedCodexAppDispatch(
       ds,
       codexAppDispatchId,
@@ -23264,6 +23296,7 @@ function sendWorkerInputUnmetered(
       opts.dispatchAttempt,
     );
     rollbackIdleRetry();
+    if (opts.throwOnSendError) throw error;
     return false;
   }
   commitAcceptedInputTitle(ds, automaticTitlePlan);
@@ -34765,6 +34798,12 @@ function setupWorkerHandlers(
         break;
       }
 
+      case 'external_authorization_requested': {
+        if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
+        await callbacks?.onExternalAuthorizationRequested?.(ds, msg.turnId);
+        break;
+      }
+
       case 'remote_turn_activity': {
         if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
         ds.remoteTurnActivity = {
@@ -36775,6 +36814,10 @@ function setupWorkerHandlers(
           terminalReceiptKind = msg.outputDisposition === 'nothing_to_send' && !terminalCarrier
             ? 'silent'
             : 'completed';
+          terminalReceiptKind = externalAuthorizationTerminalReceiptKindFor(ds, msg.turnId, terminalReceiptKind);
+        }
+        if (msg.status === 'completed' && ds.authorizationWaitTurns?.has(msg.turnId)) {
+          terminalReceiptKind = 'awaiting_authorization';
         }
         // Where this turn's terminal UI goes on a legacy reply card, or why it
         // goes nowhere. Evaluated in the original short-circuit order:
@@ -36968,6 +37011,17 @@ function setupWorkerHandlers(
                   const patched = await patchTurnTerminalCarrier(ds, carrier.messageId, kind, superseded,
                     () => { footerWriteAttempted = true; });
                   if (patched === 'patched') {
+                    if (kind === 'awaiting_authorization') {
+                      const outcome = recordExternalAuthorizationWaitCard(ds, msg.turnId, carrier.messageId);
+                      if (outcome === undefined) {
+                        notifyExternalAuthorizationWaitCard(ds, { turnId: msg.turnId, messageId: carrier.messageId });
+                      } else {
+                        // Authorization settled while the waiting footer was
+                        // being written. Close that race with the final state.
+                        await patchTurnTerminalCarrier(ds, carrier.messageId, outcome, superseded);
+                        if (outcome === 'completed') noteSettledReplyCard(carrier.messageId);
+                      }
+                    }
                     // The footer receipt is this card's first CardKit write;
                     // the next-step row only goes on after it.
                     if (kind === 'completed') noteSettledReplyCard(carrier.messageId);
@@ -37130,7 +37184,7 @@ function setupWorkerHandlers(
                 if (settled.has(msg.turnId)) return;
                 settled.add(msg.turnId);
                 trimOldest(settled, TERMINAL_RECEIPT_DEDUPE_MAX);
-                await routeAfterDrain('completed');
+                await routeAfterDrain(externalAuthorizationTerminalReceiptKindFor(ds, msg.turnId, 'completed'));
               } catch (err) {
                 // Release a claim taken after the drain so a replay can retry.
                 settled.delete(msg.turnId);

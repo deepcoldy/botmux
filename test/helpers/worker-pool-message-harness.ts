@@ -9,6 +9,11 @@ import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-tu
 import { recordLateGuidanceFailure, recordLateGuidanceFinal } from '../../src/services/private-guidance.js';
 import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from '../../src/core/task-progress-display.js';
 import { taskProgressDigest } from '../../src/services/session-task-progress.js';
+import {
+  externalAuthorizationTerminalReceiptKindFor,
+  notifyExternalAuthorizationWaitCard,
+  recordExternalAuthorizationWaitCard,
+} from '../../src/core/external-authorization-wait-footer.js';
 
 // Execute the pool's actual IPC branches without starting a daemon/fleet.
 export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<string, unknown>, asynchronous = false) {
@@ -79,6 +84,19 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('isBotTaskProgressEnabled' in scope)) scope.isBotTaskProgressEnabled = isBotTaskProgressEnabled;
   if (!('readRenderableSessionTaskProgress' in scope)) scope.readRenderableSessionTaskProgress = readRenderableSessionTaskProgress;
   if (!('taskProgressDigest' in scope)) scope.taskProgressDigest = taskProgressDigest;
+  // The turn_terminal clause calls the external-authorization waiting-footer
+  // seams added by the external-actor authorization feature. The sliced clause
+  // runs under `with(scope)` and cannot see worker-pool's module imports, so the
+  // real pure helpers must be injected like the other terminal-path bindings.
+  if (!('externalAuthorizationTerminalReceiptKindFor' in scope)) {
+    scope.externalAuthorizationTerminalReceiptKindFor = externalAuthorizationTerminalReceiptKindFor;
+  }
+  if (!('recordExternalAuthorizationWaitCard' in scope)) {
+    scope.recordExternalAuthorizationWaitCard = recordExternalAuthorizationWaitCard;
+  }
+  if (!('notifyExternalAuthorizationWaitCard' in scope)) {
+    scope.notifyExternalAuthorizationWaitCard = notifyExternalAuthorizationWaitCard;
+  }
   const pool = ts.createSourceFile('worker-pool.ts', readFileSync(new URL('../../src/core/worker-pool.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
   const clauses: string[] = [];
   function visit(node: ts.Node) {

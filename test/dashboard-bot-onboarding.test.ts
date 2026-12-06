@@ -1585,6 +1585,7 @@ describe('BotOnboardingManager', () => {
       registerApp: async () => ({ ok: true, appId: 'cli_f', appSecret: 's', brand: 'feishu' }),
       validateCredentials: async () => ({ ok: true }),
       automateOpenPlatform: async () => ({ ok: false, reason: 'missing_csrf', message: 'no csrf' }),
+      scopeImportDir: dir,
       renderQrDataUrl: () => 'data:image/svg+xml;base64,qr',
     });
 
@@ -1598,6 +1599,8 @@ describe('BotOnboardingManager', () => {
     expect(Array.isArray(status?.remainingSteps)).toBe(true);
     expect(status!.remainingSteps!.length).toBeGreaterThan(0);
     expect(status!.remainingSteps!.every(s => typeof s.url === 'string' && s.url.includes('cli_f'))).toBe(true);
+    // 手动步骤让用户粘贴的权限清单此时已写出。
+    expect(JSON.parse(readFileSync(join(dir, 'lark-scopes.json'), 'utf-8')).scopes.tenant.length).toBeGreaterThan(0);
     expect(existsSync(join(dir, 'bots.json'))).toBe(false);
 
     // 手动填 owner 后才落盘——权限手动步骤不影响 bot 最终被加入（带 owner）。
