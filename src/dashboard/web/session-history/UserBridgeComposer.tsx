@@ -347,13 +347,23 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       setAttachmentError('附件总大小不能超过 25 MiB，请减少或压缩后重试');
       return;
     }
+    // The dedicated pickers state their intent: the image picker only accepts
+    // images, while the file picker sends everything as kind:"file" — the
+    // protocol allows a file attachment to carry an image/* MIME, so a
+    // file-only bridge can still receive a PNG chosen via 选文件. Drag/drop
+    // and paste fall back to MIME-based classification.
+    const classifyKind = (file: File): 'image' | 'file' => {
+      if (expectedKind === 'image') return 'image';
+      if (expectedKind === 'file') return 'file';
+      return file.type.toLowerCase().startsWith('image/') ? 'image' : 'file';
+    };
     for (const file of files) {
-      const isImage = file.type.toLowerCase().startsWith('image/');
-      if (expectedKind === 'image' && !isImage) {
+      const isImageMime = file.type.toLowerCase().startsWith('image/');
+      if (expectedKind === 'image' && !isImageMime) {
         setAttachmentError(`“${file.name}”不是图片文件`);
         return;
       }
-      const kind = isImage ? 'image' : 'file';
+      const kind = classifyKind(file);
       if (kind === 'image' && !canImage) {
         setAttachmentError('当前桥接不支持发送图片');
         return;
@@ -370,7 +380,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     }
 
     const additions = files.map<PendingBridgeAttachment>((file) => {
-      const kind = file.type.toLowerCase().startsWith('image/') ? 'image' : 'file';
+      const kind = classifyKind(file);
       let previewUrl: string | undefined;
       if (kind === 'image' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
         try { previewUrl = URL.createObjectURL(file); } catch { /* preview is optional */ }
@@ -734,7 +744,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
             onChange={event => {
               const files = Array.from(event.currentTarget.files ?? []);
               event.currentTarget.value = '';
-              addAttachments(files);
+              addAttachments(files, 'file');
             }}
           />
           {canImage ? (

@@ -629,6 +629,57 @@ describe('UserBridgeComposer (HistoryModal bottom user-identity composer)', () =
     expect(revokeObjectURL).toHaveBeenCalled();
   });
 
+  it('sends an image-MIME file chosen via the file picker as kind=file for a file-only bridge', async () => {
+    // P3 (R2 #5): the protocol allows kind:"file" with image/* MIME. A bridge
+    // that advertises only file capability must still accept a PNG picked via
+    // the dedicated file entry; the image picker keeps image semantics.
+    const sentBodies: any[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith('/api/im-user-bridge/status')) {
+        return jsonResponse({
+          ok: true,
+          available: true,
+          bridges: [{
+            pluginId: 'file-only-bridge', displayName: 'File Only', platform: 'lark', ready: true,
+            authenticated: true, user: { id: 'ou_actor', name: 'Actor' },
+            features: { file: true, image: false, maxFileBytes: 1024, maxAttachments: 3 },
+          }],
+          sessionContext: {
+            supported: true, platform: 'lark', scope: 'chat', chatType: 'group',
+            requireMention: false, canSend: true,
+          },
+        });
+      }
+      sentBodies.push(JSON.parse(String(init?.body ?? '{}')));
+      return jsonResponse({ ok: true, messageId: 'om_file_png' });
+    }));
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(UserBridgeComposer, {
+        sessionId: 'sess-file-only', open: true,
+      }));
+    });
+    await flush();
+
+    const filePicker = () => renderer!.root.findByProps({ 'data-testid': 'user-bridge-file-picker' });
+    await act(async () => {
+      filePicker().props.onChange({ currentTarget: { files: [uploadFile('pic.png', 'image/png', [1, 2, 3])], value: 'selected' } });
+    });
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'user-bridge-attachment' })).toHaveLength(1);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'user-bridge-attachment-error' })).toHaveLength(0);
+
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'user-bridge-send' }).props.onClick();
+    });
+    await flush();
+    expect(sentBodies).toHaveLength(1);
+    expect(sentBodies[0].attachments).toHaveLength(1);
+    expect(sentBodies[0].attachments[0]).toMatchObject({
+      kind: 'file', name: 'pic.png', mimeType: 'image/png', dataBase64: 'AQID', size: 3,
+    });
+  });
+
   it('shows a clearable quote target, sends replyToMessageId, and clears it after success', async () => {
     const sentBodies: any[] = [];
     const onMessageSent = vi.fn();

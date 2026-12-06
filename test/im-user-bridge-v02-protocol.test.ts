@@ -374,4 +374,55 @@ describe('imUserBridge v0.2 protocol capabilities and attachment bounds', () => 
     expect(reactBodies).toHaveLength(2);
     expect(reactBodies[1]).not.toHaveProperty('action');
   });
+
+  it('narrows v1 quote-send and react-add when features explicitly disable them', async () => {
+    const sendBodies: any[] = [];
+    const reactBodies: any[] = [];
+    const request = vi.fn(async (url: string, init: any) => {
+      if (url.endsWith('/status?platform=lark')) {
+        return jsonResponse({
+          ok: true,
+          ready: true,
+          authenticated: true,
+          capabilities: ['status', 'send', 'react'],
+          features: { quote: false, react: false },
+        });
+      }
+      if (url.endsWith('/send')) {
+        sendBodies.push(JSON.parse(String(init.body)));
+        return jsonResponse({ ok: true, messageId: 'om_quoted' });
+      }
+      if (url.endsWith('/react')) {
+        reactBodies.push(JSON.parse(String(init.body)));
+        return jsonResponse({ ok: true });
+      }
+      throw new Error(`unexpected URL: ${url}`);
+    });
+    const gateway = gatewayWithRequest(request);
+    const opts = { enabledPluginIds: ['bridge-a'], bridgePluginId: 'bridge-a' };
+
+    // Quote/reply is a v1 operation, but an explicit features.quote=false narrows it.
+    const quoteSend = await gateway.send('lark', {
+      platform: 'lark',
+      sessionId: 'sess-1',
+      chatId: 'oc_1',
+      scope: 'chat',
+      text: 'reply body',
+      replyToMessageId: 'om_target',
+    }, opts);
+    expect(quoteSend).toMatchObject({ ok: false, status: 400, code: 'quote_unsupported' });
+    expect(sendBodies).toHaveLength(0);
+
+    // React add on a plugin that explicitly disables react is rejected before /react.
+    const reactAdd = await gateway.react('lark', {
+      platform: 'lark', chatId: 'oc_1', messageId: 'om_1', emojiType: 'THUMBSUP', action: 'add',
+    }, opts);
+    expect(reactAdd).toMatchObject({ ok: false, status: 400, code: 'react_unsupported' });
+    expect(reactBodies).toHaveLength(0);
+
+    // Control: a plain text send without quote/attachments keeps the fast path.
+    const plainSend = await gateway.send('lark', sendPayload(), opts);
+    expect(plainSend).toMatchObject({ ok: true, status: 200 });
+    expect(sendBodies).toHaveLength(1);
+  });
 });

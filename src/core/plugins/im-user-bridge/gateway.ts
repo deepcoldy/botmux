@@ -534,7 +534,10 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
     const { record, contribution } = selection.candidate;
     const pluginId = record.id;
 
-    if (hasAttachments) {
+    // Attachments and explicit quote/reply both depend on runtime feature
+    // advertisement; plain text sends keep the original no-probe fast path.
+    const needsFeatureProbe = hasAttachments || Boolean(payload.replyToMessageId);
+    if (needsFeatureProbe) {
       const probe = selection.probe ?? await probeOne(platform, selection.candidate, {
         signal: opts.signal,
         timeoutMs: Math.min(statusTimeoutMs, remainingMs()),
@@ -563,6 +566,18 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
           status: 400,
           code: featureCheck.code,
           message,
+          pluginId,
+        };
+      }
+      // Quote/reply is a v1 operation, but an explicit features.quote === false
+      // narrows it (mirrors the Dashboard predicate `features.quote !== false`);
+      // an absent features descriptor keeps legacy plugin compatibility.
+      if (payload.replyToMessageId && probe.features?.quote === false) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'quote_unsupported',
+          message: '该桥接插件未声明支持引用回复',
           pluginId,
         };
       }
@@ -771,27 +786,28 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       };
     }
 
-    // Removing a reaction is a v0.2 enhancement: only a plugin whose status
-    // advertises `features.react === true` may receive `action: 'remove'`.
-    // The Dashboard hides the control for legacy plugins, but the gateway is
-    // the protocol boundary, so a crafted remove request is rejected here
-    // before any byte reaches the plugin (mirrors the attachment feature gate).
+    // Runtime feature narrowing at the protocol boundary. Legacy plugins omit
+    // `features` and keep the v1 add behavior; an explicit
+    // `features.react === false` narrows even the v1 add operation. `remove`
+    // is a v0.2 enhancement that requires an explicit `react: true`. The
+    // Dashboard hides the controls accordingly, but crafted requests are
+    // rejected here before any byte reaches the plugin.
+    const reactProbe = selection.probe ?? await probeOne(platform, selection.candidate, {
+      signal: opts.signal,
+      timeoutMs: Math.min(statusTimeoutMs, remainingMs()),
+    });
+    if (!reactProbe.ready || !reactProbe.authenticated || !reactProbe.capabilities.includes('react')) {
+      const timedOut = reactProbe.reason === 'plugin_im_user_bridge_timeout' || opts.signal?.aborted;
+      return {
+        ok: false,
+        status: timedOut ? 504 : 503,
+        code: timedOut ? 'plugin_im_user_bridge_timeout' : 'bridge_not_ready',
+        message: timedOut ? '桥接插件能力探测已超时' : '用户身份桥接插件未就绪或未完成登录',
+        pluginId,
+      };
+    }
     if (payload.action === 'remove') {
-      const probe = selection.probe ?? await probeOne(platform, selection.candidate, {
-        signal: opts.signal,
-        timeoutMs: Math.min(statusTimeoutMs, remainingMs()),
-      });
-      if (!probe.ready || !probe.authenticated || !probe.capabilities.includes('react')) {
-        const timedOut = probe.reason === 'plugin_im_user_bridge_timeout' || opts.signal?.aborted;
-        return {
-          ok: false,
-          status: timedOut ? 504 : 503,
-          code: timedOut ? 'plugin_im_user_bridge_timeout' : 'bridge_not_ready',
-          message: timedOut ? '桥接插件能力探测已超时' : '用户身份桥接插件未就绪或未完成登录',
-          pluginId,
-        };
-      }
-      if (probe.features?.react !== true) {
+      if (reactProbe.features?.react !== true) {
         return {
           ok: false,
           status: 400,
@@ -800,6 +816,14 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
           pluginId,
         };
       }
+    } else if (reactProbe.features?.react === false) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'react_unsupported',
+        message: '该桥接插件未声明支持表情回应',
+        pluginId,
+      };
     }
 
     const target = resolveTarget(pluginId);
