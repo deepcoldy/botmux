@@ -22,6 +22,7 @@ export const messages: Record<string, string> = {
   "dingtalk.field.cli": "CLI",
   "dingtalk.field.backend": "Backend",
   "dingtalk.field.groupSessionMode": "Group session mode",
+  "dingtalk.field.hideLocalAddresses": "Hide local machine addresses in replies (default; no restart required)",
   "dingtalk.field.allowedUsers": "Allowed users (one ID per line; keep all admins)",
   "dingtalk.admins": "Admins (read-only)",
   "dingtalk.mode.per_user": "Per user",
