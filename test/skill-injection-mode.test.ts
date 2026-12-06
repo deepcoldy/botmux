@@ -17,6 +17,8 @@ import {
   isSkillInjectionMode,
 } from '../src/skills/injection-mode.js';
 import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
+import { createQodercliAdapter } from '../src/adapters/cli/qodercli.js';
+import { qoderReadIsolationRedirectSupported } from '../src/adapters/cli/read-isolation.js';
 import { buildNewTopicPrompt } from '../src/core/session-manager.js';
 import { runSkillsAdminCommand } from '../src/core/skills/cli-admin-command.js';
 import { readFileSync } from 'node:fs';
@@ -131,6 +133,52 @@ describe('skill injection-mode resolution', () => {
     writeBots([atom()], home);
     vi.stubEnv('SESSION_DATA_DIR', '');
     expect(resolveSkillInjectionModeForApp(APP, { cliId: 'atomcode', backendType: 'pty' })).toBe('global');
+  });
+
+  it('redirected Qoder CLI changes only global delivery to prompt for the effective launch', () => {
+    const qoder = (extra: Record<string, unknown> = {}) => codexBot({
+      cliId: 'qodercli', sandbox: true, skillInjection: 'global', ...extra,
+    });
+    const redirectedMode = qoderReadIsolationRedirectSupported('qodercli', process.platform) ? 'prompt' : 'global';
+    vi.stubEnv('SESSION_DATA_DIR', join(home, '.botmux', 'data'));
+    vi.stubEnv('BOTMUX_SANDBOX', '');
+
+    writeBots([qoder({ readIsolation: true, sandbox: true })], home);
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'qodercli', backendType: 'pty' })).toBe(redirectedMode);
+    writeBots([qoder({ sandbox: 'oncall' })], home);
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'qodercli', backendType: 'pty' })).toBe(redirectedMode);
+    writeBots([qoder({ readIsolation: true, sandbox: false })], home);
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'qodercli', backendType: 'pty' })).toBe(redirectedMode);
+    writeBots([qoder({ assistantMode: true, sandbox: false })], home);
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'qodercli', backendType: 'pty' })).toBe(redirectedMode);
+
+    writeBots([qoder({ skillInjection: 'off', readIsolation: true })], home);
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'qodercli', backendType: 'pty' })).toBe('off');
+
+    writeBots([qoder({ readIsolation: false, sandbox: false })], home);
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'qodercli', backendType: 'pty' })).toBe('global');
+    writeBots([qoder({ sandbox: 'scratch' })], home);
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'qodercli', backendType: 'pty' })).toBe('global');
+    writeBots([qoder({ wrapperCli: 'shim' })], home);
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'qodercli', backendType: 'pty' })).toBe('global');
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'qodercli', backendType: 'pty', wrapperCli: null })).toBe(redirectedMode);
+
+    // Remote backends never run the local bwrap redirect.
+    writeBots([qoder({ readIsolation: true, sandbox: true })], home);
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'qodercli', backendType: 'riff' })).toBe('global');
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'qodercli', backendType: 'remote-runner' })).toBe('global');
+
+    // /cli launch overrides: qodercli selected on another bot, or another CLI selected on a qodercli bot.
+    writeBots([codexBot({ sandbox: true, skillInjection: 'global' })], home);
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'qodercli', backendType: 'pty' })).toBe(redirectedMode);
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'codex', backendType: 'pty' })).toBe('global');
+
+    writeBots([qoder({ readIsolation: true, sandbox: true })], home);
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'claude-code', backendType: 'pty' })).toBe('global');
+
+    // Without SESSION_DATA_DIR the worker cannot redirect either.
+    vi.stubEnv('SESSION_DATA_DIR', '');
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'qodercli', backendType: 'pty' })).toBe('global');
   });
 
   describe('shouldInstallGlobalSkills (per shared dir, union across bots)', () => {
@@ -580,6 +628,81 @@ describe('buildNewTopicPrompt AtomCode redirected skill delivery', () => {
       expect(p).not.toContain('botmux --help');
     } finally {
       getSession.mockRestore();
+    }
+  });
+});
+
+describe('qodercli redirected skill delivery (system-prompt path)', () => {
+  let home: string;
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'botmux-qodercli-prompt-mode-'));
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('SESSION_DATA_DIR', join(home, '.botmux', 'data'));
+    vi.stubEnv('BOTMUX_SANDBOX', '');
+    invalidateGlobalConfigCache();
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    invalidateGlobalConfigCache();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const redirected = qoderReadIsolationRedirectSupported('qodercli', process.platform);
+
+  const systemPrompt = (opts: { readIsolation?: boolean } = {}) => {
+    const adapter = createQodercliAdapter('/bin/true');
+    const args = adapter.buildArgs({
+      sessionId: 'sess-qodercli',
+      resume: false,
+      workingDir: home,
+      botName: 'Qoder',
+      botOpenId: 'ou_bot',
+      larkAppId: APP,
+      locale: 'en',
+      readIsolation: opts.readIsolation,
+      env: { QODER_CONFIG_DIR: join(home, 'isolated-qoder') },
+    });
+    const idx = args.indexOf('--append-system-prompt');
+    return idx >= 0 ? args[idx + 1] : '';
+  };
+
+  it('global mode falls back to the prompt catalog in --append-system-prompt when Qoder CLI will redirect', () => {
+    writeBots([codexBot({ cliId: 'qodercli', sandbox: true, readIsolation: true, skillInjection: 'global' })], home);
+    const p = systemPrompt({ readIsolation: redirected });
+    if (redirected) {
+      expect(p).toContain('<botmux_builtin_skills>');
+      expect(p).toContain('- botmux-schedule:');
+      expect(p).toContain('- botmux-send:');
+      expect(p).not.toContain('botmux --help');
+    } else {
+      expect(p).not.toContain('<botmux_builtin_skills>');
+    }
+  });
+
+  it('off remains help-only even when Qoder CLI will redirect', () => {
+    writeBots([codexBot({ cliId: 'qodercli', sandbox: true, readIsolation: true, skillInjection: 'off' })], home);
+    const p = systemPrompt({ readIsolation: redirected });
+    expect(p).toContain('<botmux_builtin_skills>');
+    expect(p).toContain('botmux --help');
+    expect(p).not.toContain('- botmux-schedule:');
+  });
+
+  it('non-redirected Qoder CLI keeps native global delivery', () => {
+    writeBots([codexBot({ cliId: 'qodercli', sandbox: false, readIsolation: false, skillInjection: 'global' })], home);
+    const p = systemPrompt({ readIsolation: false });
+    expect(p).not.toContain('<botmux_builtin_skills>');
+    expect(p).not.toContain('- botmux-schedule:');
+  });
+
+  it('honors /cli qodercli on another bot and cleared wrapperCli before choosing prompt delivery', () => {
+    writeBots([codexBot({ cliId: 'codex', sandbox: true, skillInjection: 'global', wrapperCli: 'shim' })], home);
+    const p = systemPrompt({ readIsolation: redirected });
+    if (redirected) {
+      expect(p).toContain('<botmux_builtin_skills>');
+      expect(p).toContain('- botmux-schedule:');
+      expect(p).not.toContain('botmux --help');
+    } else {
+      expect(p).not.toContain('<botmux_builtin_skills>');
     }
   });
 });
