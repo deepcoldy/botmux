@@ -524,7 +524,7 @@ export const REDACTED_CHILD_ENV_KEYS = [
  * scrubbing it on any single side would split-brain that documented
  * configuration channel.
  */
-export const SESSION_CLI_HOME_ENV_KEYS = ['CLAUDE_CONFIG_DIR', 'CODEX_HOME'] as const;
+export const SESSION_CLI_HOME_ENV_KEYS = ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'QODER_CONFIG_DIR'] as const;
 
 /**
  * Pin the daemon-selected session owner under the public BOTMUX_* contract and
@@ -892,9 +892,10 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   'HERMES_HOME',
   'HERMES_BOTMUX_SOURCE_HOME',
   'HERMES_BOTMUX_PROFILES_ROOT',
-  // Per-bot isolated data roots for Claude/Codex.
+  // Per-bot isolated data roots for Claude/Codex/Qoder.
   'CLAUDE_CONFIG_DIR',
   'CODEX_HOME',
+  'QODER_CONFIG_DIR',
   'BOTMUX_CODEX_INSTANCE_BINDING',
   // CLI-specific non-interactive/resume startup controls.
   'CLAUDE_CODE_RESUME_TOKEN_THRESHOLD',

@@ -136,10 +136,17 @@ import {
   botHomePath,
   shouldRedirectCliData,
   buildCliExecutableReadCarveOuts,
+  resolveQoderReadIsolationPlan,
   isolationPaneMarkerContent,
   isolationPanePolicyDigest,
   type IsolationCapability,
 } from './adapters/cli/read-isolation.js';
+import {
+  UnsafeQoderIsolatedHomeError,
+  hostQoderConfigDir,
+  provisionQoderIsolatedHome,
+  secureQoderHome,
+} from './services/qoder-isolated-home.js';
 import {
   buildsSandboxWrapperLaunch,
   cliNameLink,
@@ -3950,6 +3957,8 @@ function provisionIsolatedBotHome(
   stripRefreshTokenInCopy = false,
   /** Host AtomCode data dir captured before redirect (seeds `<BOT_HOME>/atomcode`). */
   atomcodeSourceDir?: string,
+  /** Effective env for Qoder PAT detection (worker env overlaid with per-bot env). */
+  qoderEnv?: Readonly<Record<string, string | undefined>>,
 ): void {
   try {
     if (isClaude) {
@@ -4012,6 +4021,26 @@ function provisionIsolatedBotHome(
         stripRefreshTokenInCopy,
         log,
       });
+    } else if (cliId === 'qodercli') {
+      const assistantMode = stripRefreshTokenInCopy;
+      const result = provisionQoderIsolatedHome({
+        botHome,
+        sourceConfigDir: hostQoderConfigDir(),
+        workingDirs: workingDir ? [workingDir] : [],
+        assistantMode,
+        env: qoderEnv ?? process.env,
+        log,
+      });
+      if (assistantMode && result.authMode === 'unauthenticated') {
+        const msg = '[read-isolation] refusing to start qodercli in assistantMode: '
+          + 'host ~/.qoder/.auth/user cannot be copied safely (opaque encrypted blob with refresh token); '
+          + 'configure an explicit PAT env var (QODER_PERSONAL_ACCESS_TOKEN, QODER_PAT, or QODER_SDK_ACCESS_TOKEN)';
+        log(msg);
+        throw new Error(msg);
+      }
+      if (!assistantMode && result.authMode === 'unauthenticated') {
+        log('[read-isolation] WARN no Qoder auth found (host ~/.qoder/.auth/user or QODER_PERSONAL_ACCESS_TOKEN/QODER_PAT/QODER_SDK_ACCESS_TOKEN) — bot may fail authentication');
+      }
     } else {
       // config.toml / AGENTS.md: seed ONCE (they may carry per-bot customizations
       // afterwards). The Dashboard's "re-sync from host" is the explicit way to
@@ -4020,6 +4049,12 @@ function provisionIsolatedBotHome(
     }
   } catch (e) {
     if (cliId === 'atomcode') throw e;
+    if (
+      cliId === 'qodercli'
+      && (e instanceof UnsafeQoderIsolatedHomeError || stripRefreshTokenInCopy)
+    ) {
+      throw e;
+    }
     log(`[read-isolation] WARN provisioning bot home failed: ${(e as Error).message}`);
   }
 }
@@ -43026,7 +43061,11 @@ async function spawnCliBody(
         sessionDataDir: canonicalPolicyPath(isolationRuntimeDataDir),
         currentAppId: cfg.larkAppId,
         cliId: cfg.cliId,
-        resolvedBin: canonicalPolicyPath(cliAdapter.resolvedBin),
+        resolvedBin: canonicalPolicyPath(
+          cfg.cliId === 'qodercli'
+            ? (cliAdapter.sandboxExtraExecPaths?.()[0] ?? cliAdapter.resolvedBin)
+            : cliAdapter.resolvedBin,
+        ),
       })
     : undefined;
   const managedOriginChannelRequired = willReadIsolate
@@ -43291,8 +43330,8 @@ async function spawnCliBody(
       for (const p of [ownBotHome!, assistantUserHomeDir, expectedWork]) {
         if (lstatSync(p).isSymbolicLink()) refuse(`${p} is a symlink`);
       }
-      // provisioning 往 claude/ codex/ atomcode/ 写凭证与配置，先清掉 owner 预埋的顶层链接（见 removeTopLevelSymlinks）。
-      for (const sub of ['claude', 'codex', 'atomcode']) {
+      // provisioning 往 claude/ codex/ atomcode/ qoder/ 写凭证与配置，先清掉 owner 预埋的顶层链接（见 removeTopLevelSymlinks）。
+      for (const sub of ['claude', 'codex', 'atomcode', 'qoder']) {
         const removed = removeTopLevelSymlinks(join(assistantUserHomeDir, sub));
         if (removed.length) log(`[assistant-mode] removed planted symlinks in ${sub}/: ${removed.join(', ')}`);
       }
@@ -43314,10 +43353,12 @@ async function spawnCliBody(
   let isolatedCodexHome: string | undefined;
   let isolatedAtomcodeHome: string | undefined;
   let atomcodeHostSourceDir: string | undefined;
+  let isolatedQoderHome: string | undefined;
   if (willRedirectCliData) {
     isolationBotHome = assistantUserHomeDir ?? ownBotHome!;
     const isClaudeFam = !!claudeDataDir;
     const isAtomcode = cfg.cliId === 'atomcode';
+    const isQoder = cfg.cliId === 'qodercli';
     if (isAtomcode) {
       // Captured before the redirect below: if the bot/environment points
       // ATOMCODE_HOME at a custom host dir, seed BOT_HOME/atomcode from it
@@ -43346,13 +43387,20 @@ async function spawnCliBody(
     const claudeProfileDir = isClaudeFam && cfg.cliConfigDir ? claudeDataDir : undefined;
     if (isClaudeFam) claudeDataDir = join(isolationBotHome, 'claude');
     // Provision the per-bot config dir (auth + onboarding/trust seed + hooks for claude;
-    // auth/config copy for codex/atomcode) so the CLI starts fully set up under the sandbox.
+    // auth/config copy for codex/atomcode; isolated QODER_CONFIG_DIR for qodercli) so
+    // the CLI starts fully set up under the sandbox.
     // General per-bot provisioning is serialized here. The credential-source
     // stage deliberately runs LATER under the same per-bot lock, after the
     // persistent-pane decision proves this is a cold spawn; a warm reattach
     // must not purge or replace the login still used by the live CLI.
     const botHome = isolationBotHome;
     const adapter = cliAdapter;
+    const qoderEffectiveEnv = isQoder
+      ? {
+          ...buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy),
+          ...botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy),
+        }
+      : undefined;
     const provisionBotHome = (): void => {
       provisionIsolatedBotHome(
         botHome,
@@ -43366,6 +43414,7 @@ async function spawnCliBody(
         claudeProfileDir,
         assistantUserHomeDir !== undefined,
         atomcodeHostSourceDir,
+        qoderEffectiveEnv,
       );
       if (credentialSourceFiles && claudeDataDir) {
         // Refuse malformed source/state and every auth override BEFORE any
@@ -43385,7 +43434,7 @@ async function spawnCliBody(
           configPath: join(claudeDataDir!, 'settings.json'),
         };
       }
-      if (adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
+      if (adapter.mcpGateway && !isQoder && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
         const isolatedConfigPath = isClaudeFam
           ? join(claudeDataDir!, '.claude.json')
           : isAtomcode
@@ -43398,16 +43447,16 @@ async function spawnCliBody(
         if (report.warning) log(`[mcp-gateway] WARN ${report.warning}`);
       }
     };
-    if (credentialSourceFiles || isAtomcode) {
+    if (credentialSourceFiles || isAtomcode || isQoder) {
       // Locks live in the worker data dir, outside the sandbox's reach. AtomCode
-      // serializes the complete host-read -> isolated-write section per actual
-      // bot/assistant home, so an older cold spawn cannot overwrite a newer
+      // and Qoder serialize the complete host-read -> isolated-write section per
+      // actual bot/assistant home, so an older cold spawn cannot overwrite a newer
       // credential merely because it finishes later.
       const provisionLock = credentialSourceFiles
         ? join(config.session.dataDir, 'credentials-source', `${cfg.larkAppId}.provision`)
         : join(
             config.session.dataDir,
-            'atomcode-provision',
+            isAtomcode ? 'atomcode-provision' : 'qoder-provision',
             `${createHash('sha256').update(canonicalPathNearest(botHome)).digest('hex')}.provision`,
           );
       mkdirSync(dirname(provisionLock), { recursive: true, mode: 0o700 });
@@ -43420,6 +43469,12 @@ async function spawnCliBody(
       // sandboxed agent can write inside BOT_HOME and could replace `atomcode`
       // with a symlink to host ~/.atomcode; never resolve or launch against it.
       isolatedAtomcodeHome = secureAtomcodeHome(isolationBotHome);
+    } else if (isQoder) {
+      // Fail closed outside provisionIsolatedBotHome's best-effort catch: a
+      // sandboxed agent can write inside BOT_HOME and could replace `qoder`
+      // with a symlink to host ~/.qoder; never resolve or launch against it.
+      isolatedQoderHome = secureQoderHome(isolationBotHome);
+      process.env.QODER_CONFIG_DIR = isolatedQoderHome;
     } else if (!isClaudeFam) {
       isolatedCodexHome = join(isolationBotHome, 'codex');
       // The CLI child and its dedicated worker must resolve the same Codex data
@@ -44981,6 +45036,11 @@ async function spawnCliBody(
   }
   const perBotInjectEnv = botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy);
   if (isolatedAtomcodeHome) delete perBotInjectEnv.ATOMCODE_HOME;
+  if (isolatedQoderHome) {
+    // Under read isolation, QODER_CONFIG_DIR is pinned to <BOT_HOME>/qoder;
+    // per-bot env must not redirect the child back to host ~/.qoder.
+    delete perBotInjectEnv.QODER_CONFIG_DIR;
+  }
   delete perBotInjectEnv[CLAUDE_NATIVE_WAKE_MARKER];
   if (cfg.bytedcliContainment) scrubBytedcliBrokerEnv(perBotInjectEnv);
   const boundLark = !!process.env.SESSION_DATA_DIR && usesLarkToolBinding(cfg, process.env.SESSION_DATA_DIR, isWorkflowWorker());
@@ -45160,6 +45220,9 @@ async function spawnCliBody(
   if (isolatedAtomcodeHome && secureAtomcodeHome(isolationBotHome!) !== isolatedAtomcodeHome) {
     throw new Error('[read-isolation] per-bot AtomCode home changed during launch');
   }
+  if (isolatedQoderHome && secureQoderHome(isolationBotHome!) !== isolatedQoderHome) {
+    throw new Error('[read-isolation] per-bot Qoder home changed during launch');
+  }
   const antigravityVersionFenceEnabled = cfg.cliId === 'antigravity'
     && !cliAdapter.runnerFramedInput
     && !cfg.adoptMode
@@ -45186,6 +45249,21 @@ async function spawnCliBody(
       throw new Error(`Antigravity CLI version generation fence failed: cannot invalidate the previous version record: ${String(err)}`);
     }
   }
+  const buildArgsEnv = isolatedAtomcodeHome
+    ? { ...perBotInjectEnv, ATOMCODE_HOME: isolatedAtomcodeHome }
+    : isolatedQoderHome
+      ? {
+          ...perBotInjectEnv,
+          QODER_CONFIG_DIR: sandboxRequested
+            ? canonicalPathNearest(isolatedQoderHome)
+            : isolatedQoderHome,
+        }
+      : perBotInjectEnv;
+  const buildArgsEnvUnset = isolatedAtomcodeHome
+    ? cfg.envUnset?.filter(key => key !== 'ATOMCODE_HOME')
+    : isolatedQoderHome
+      ? cfg.envUnset?.filter(key => key !== 'QODER_CONFIG_DIR')
+      : cfg.envUnset;
   const args = cliAdapter.buildArgs({
     sessionId: effectiveAdapterSessionId,
     resume: effectiveResume,
@@ -45198,12 +45276,8 @@ async function spawnCliBody(
     onResumeTarget: target => { nativeResumeTarget = target; },
     quietResume: codexAutoUpgrade?.stage === 'restoring',
     baseEnv: buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy),
-    env: isolatedAtomcodeHome
-      ? { ...perBotInjectEnv, ATOMCODE_HOME: isolatedAtomcodeHome }
-      : perBotInjectEnv,
-    envUnset: isolatedAtomcodeHome
-      ? cfg.envUnset?.filter(key => key !== 'ATOMCODE_HOME')
-      : cfg.envUnset,
+    env: buildArgsEnv,
+    envUnset: buildArgsEnvUnset,
     extraArgs: cliExtraArgs,
     // Native session fork (Claude --fork-session / codex fork): resume the
     // source transcript but branch into a fresh CLI-minted id. Only on the
@@ -45294,6 +45368,12 @@ async function spawnCliBody(
     const dataDirIdx = args.indexOf('--data-dir');
     if (dataDirIdx === -1 || args[dataDirIdx + 1] !== isolatedAtomcodeHome) {
       throw new Error('[read-isolation] per-bot AtomCode --data-dir diverged from isolated home');
+    }
+  }
+  if (isolatedQoderHome) {
+    const configDirIdx = args.indexOf('--config-dir');
+    if (configDirIdx === -1 || args[configDirIdx + 1] !== isolatedQoderHome) {
+      throw new Error('[read-isolation] per-bot Qoder --config-dir diverged from isolated home');
     }
   }
   if (agyTransport === 'acp') verifyAntigravityTransport({
@@ -45754,6 +45834,7 @@ async function spawnCliBody(
     };
     if (claudeDataDir) childEnv.CLAUDE_CONFIG_DIR = canonicalizeForSandbox(claudeDataDir); // = <BOT_HOME>/claude
     else if (isolatedAtomcodeHome) childEnv.ATOMCODE_HOME = isolatedAtomcodeHome;
+    else if (isolatedQoderHome) childEnv.QODER_CONFIG_DIR = canonicalizeForSandbox(isolatedQoderHome); // = <BOT_HOME>/qoder
     else childEnv.CODEX_HOME = canonicalizeForSandbox(isolatedCodexHome!);
   }
   applyCodexInstanceEnv(childEnv, cfg.cliInstanceBinding);
@@ -46154,7 +46235,7 @@ async function spawnCliBody(
 
     // Every executable spawned INSIDE the sandbox must be readable: the CLI
     // binary's dir, the daemon's own node (fnm farms under /run land here),
-    // adapter second-stage bins, plus the standalone-codex package tree.
+    // adapter second-stage bins, plus the standalone-codex / qodercli carve-outs.
     // Resolve the adapter's extra exec entries ONCE: the canonicalized snapshot
     // feeds the sandbox grant dirs below, and the same lexical snapshot feeds
     // executableLinks topology reconstruction in prepareDirectSandbox. Calling
@@ -46162,14 +46243,31 @@ async function spawnCliBody(
     // resolvers (e.g. CodeM's per-call shell probe) or a version-manager switch
     // between the two calls (grant A / links B → ENOENT).
     const adapterExtraExecPaths = cliAdapter.sandboxExtraExecPaths?.() ?? [];
+    const qoderIsolationPlan = isolatedQoderHome && isolationBotHome
+      ? resolveQoderReadIsolationPlan({
+          botHome: isolationBotHome,
+          hostQoderDir: hostQoderConfigDir(lexicalHome),
+          rawQoderBin: adapterExtraExecPaths[0] ?? cliAdapter.versionCommand?.()?.bin,
+        })
+      : null;
     const execDirs = [cliAdapter.resolvedBin, process.execPath, ...adapterExtraExecPaths]
       .filter((p): p is string => typeof p === 'string' && !!p)
-      .map(p => dirname(canonical(p)));
-    const execCarve = buildCliExecutableReadCarveOuts({
-      homeDir: sandboxHome,
-      cliId: cliAdapter.id,
-      resolvedBin: canonical(cliAdapter.resolvedBin),
-    }).map(canonical);
+      .map(p => dirname(canonical(p)))
+      .filter(dir => {
+        // Under Qoder read isolation, host ~/.qoder (and any symlinked alias) is masked;
+        // only the verified ~/.qoder/bin carve-out (added via qoderIsolationPlan below) may pierce it.
+        const deniedQoderRoots = qoderIsolationPlan?.denyPaths;
+        if (!deniedQoderRoots?.length) return true;
+        return !deniedQoderRoots.some(root => dir === root || dir.startsWith(`${root}/`));
+      });
+    const execCarve = [
+      ...buildCliExecutableReadCarveOuts({
+        homeDir: sandboxHome,
+        cliId: cliAdapter.id,
+        resolvedBin: canonical(cliAdapter.resolvedBin),
+      }).map(canonical),
+      ...(qoderIsolationPlan?.readOnlyCarveOutPaths ?? []),
+    ];
 
     // Seatbelt also needs host-side send: its confined CLI cannot execute the
     // system ps used to acquire feedback send leases, even with bot credentials.
@@ -46258,6 +46356,9 @@ async function spawnCliBody(
     if (isolatedAtomcodeHome && secureAtomcodeHome(isolationBotHome!) !== isolatedAtomcodeHome) {
       throw new Error('[read-isolation] per-bot AtomCode home changed before sandbox setup');
     }
+    if (isolatedQoderHome && secureQoderHome(isolationBotHome!) !== isolatedQoderHome) {
+      throw new Error('[read-isolation] per-bot Qoder home changed before sandbox setup');
+    }
     const atomcodeRehomedRoots = isolatedAtomcodeHome
       ? [
           atomcodeHostSourceDir,
@@ -46326,6 +46427,14 @@ async function spawnCliBody(
     // the child can't see them.
     if (process.platform === 'linux') {
       mandatoryDenyPaths.push(join(canonical(dataDir), 'sandboxes', cfg.sessionId));
+    }
+    if (qoderIsolationPlan?.denyPaths.length) {
+      // Mask host ~/.qoder (and its symlink path if ~/.qoder is itself a symlink)
+      // under both Linux bwrap (--tmpfs + --remount-ro) and macOS Seatbelt so host
+      // .auth/projects/settings.json stay invisible even under broad workingDir=~
+      // grants; only the verified ~/.qoder/bin carve-out (added via execCarve above)
+      // re-opens read-only at a deeper prefix.
+      mandatoryDenyPaths.push(...qoderIsolationPlan.denyPaths);
     }
     if (canonicalManagedSessionsRoot) {
       mandatoryDenyPaths.push(canonicalManagedSessionsRoot);
@@ -46652,6 +46761,9 @@ async function spawnCliBody(
           cliAdapter.claudeDataDir,
           isolatedCodexHome ? `${lexicalHome}/.codex` : undefined,
           ...atomcodeRehomedRoots,
+          ...(isolatedQoderHome
+            ? [hostQoderConfigDir(lexicalHome), ...(qoderIsolationPlan?.denyPaths ?? [])]
+            : []),
         ]
           .filter((r): r is string => !!r)
           .map(expandTildeLexical),
@@ -47954,13 +48066,15 @@ async function spawnCliBody(
       scrubBytedcliBrokerEnv(childEnv, true);
       scrubBytedcliBrokerEnv(perBotInjectEnv);
     }
+    const protectedSpawnEnvKeys = [
+      ...appliedAdapterSpawnEnvKeys,
+      ...(isolatedAtomcodeHome ? ['ATOMCODE_HOME'] : []),
+      ...(isolatedQoderHome ? ['QODER_CONFIG_DIR'] : []),
+    ];
     const spawnEnvPlan = planChildSpawnEnv({
       baseEnv: childEnv,
       botEnv: perBotInjectKeys.length ? perBotInjectEnv : undefined,
-      envUnset: filterAppliedAdapterEnvUnset(
-        cfg.envUnset,
-        isolatedAtomcodeHome ? [...appliedAdapterSpawnEnvKeys, 'ATOMCODE_HOME'] : appliedAdapterSpawnEnvKeys,
-      ),
+      envUnset: filterAppliedAdapterEnvUnset(cfg.envUnset, protectedSpawnEnvKeys),
       scope: dshTuiResumeScope({
         resume: effectiveResume,
         cliId: cliAdapter.id,

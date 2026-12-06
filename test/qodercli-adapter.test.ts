@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { buildQoderSpawnEnv, createQodercliAdapter, qoderConfigDir } from '../src/adapters/cli/qodercli.js';
+import { createQodercliAdapter, qoderConfigDir } from '../src/adapters/cli/qodercli.js';
 import {
   createCliAdapterSync,
   createQodercliAdapter as registryCreateQodercliAdapter,
@@ -67,7 +67,7 @@ describe('Qoder CLI adapter', () => {
     expect(adapter.supportsTypeAhead).toBe(false);
     expect(adapter.allowExtraArgs).toBe(false);
     expect(adapter.resumeRequiresCliSessionId).toBe(true);
-    expect(adapter.supportsReadIsolation).toBeUndefined();
+    expect(adapter.supportsReadIsolation).toBe(true);
     expect(adapter.injectsSessionContext).toBe(true);
   });
 
@@ -177,9 +177,6 @@ describe('Qoder CLI adapter', () => {
       envUnset: ['QODER_CONFIG_DIR'],
     });
     expect(explicitArgs[explicitArgs.indexOf('--config-dir') + 1]).toBe(realpathSync(explicit));
-    expect(buildQoderSpawnEnv({ QODER_CONFIG_DIR: explicit }, ['QODER_CONFIG_DIR'])).toEqual({
-      QODER_CONFIG_DIR: realpathSync(explicit),
-    });
     expect(qoderConfigDir({ HOME: realHome, QODER_CONFIG_DIR: '   ' })).toBe(join(realHome, '.qoder'));
   });
 
