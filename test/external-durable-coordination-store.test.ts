@@ -286,6 +286,25 @@ describe('external durable coordination provider', () => {
     expect(stderrLines.join('\n')).toContain('[redacted]');
     await store.close();
   });
+
+  it('exposes deleteAuxiliaryState only when advertised by provider hello capabilities', async () => {
+    const legacy = await ExternalDurableCoordinationStore.connect(providerCommand());
+    expect(legacy.deleteAuxiliaryState).toBeUndefined();
+    await legacy.close();
+
+    const modern = await ExternalDurableCoordinationStore.connect(
+      providerCommand(['--delete-auxiliary-capability']),
+    );
+    expect(typeof modern.deleteAuxiliaryState).toBe('function');
+    const lease = { sessionKey: 'auxiliary::k', ownerId: 'o', epoch: 1, leaseUntil: 9_999 };
+    await expect(modern.deleteAuxiliaryState!({ lease, expectedRevision: 1 }))
+      .resolves.toEqual({ kind: 'deleted' });
+    await expect(modern.deleteAuxiliaryState!({ lease, expectedRevision: 2 }))
+      .resolves.toEqual({ kind: 'not_found' });
+    await expect(modern.deleteAuxiliaryState!({ lease, expectedRevision: 3 }))
+      .resolves.toMatchObject({ kind: 'conflict', current: { stateKey: 'auxiliary::k', revision: 9 } });
+    await modern.close();
+  });
 });
 
 describe('durable coordination runtime configuration', () => {
