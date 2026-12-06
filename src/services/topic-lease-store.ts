@@ -504,12 +504,13 @@ export function initTopicLeaseStoreForDaemon(input: {
   dataDir: string;
   sweepIntervalMs?: number;
   nowFn?: () => number;
-}): SqliteTopicLeaseStore {
-  if (coordinationModeIsPrimary()) {
-    closeTopicLeaseStore();
-    throw new Error('topic_leases_unsupported: topic leases are disabled in primary coordination mode');
-  }
+  env?: NodeJS.ProcessEnv;
+}): SqliteTopicLeaseStore | null {
   closeTopicLeaseStore();
+  if (coordinationModeIsPrimary(input.env)) {
+    logger.info('[topic-lease] disabled in BOTMUX_COORDINATION_MODE=primary; replica-local grants.sqlite is not shared');
+    return null;
+  }
   const store = SqliteTopicLeaseStore.open(input.dataDir);
   try {
     const nowFn = input.nowFn ?? Date.now;
@@ -546,8 +547,9 @@ export function readTopicLeaseActivity(
   chatId: string,
   rootId: string,
   now: number = Date.now(),
+  env: NodeJS.ProcessEnv = process.env,
 ): TopicLeaseActivity {
-  if (coordinationModeIsPrimary()) return 'inactive';
+  if (coordinationModeIsPrimary(env)) return 'inactive';
   if (!activeStore) return 'unknown';
   try {
     return activeStore.isActive(appId, chatId, rootId, now) ? 'active' : 'inactive';
@@ -582,8 +584,9 @@ export function isTopicLeaseActive(
   chatId: string,
   rootId: string,
   now: number = Date.now(),
+  env: NodeJS.ProcessEnv = process.env,
 ): boolean {
-  return readTopicLeaseActivity(appId, chatId, rootId, now) === 'active';
+  return readTopicLeaseActivity(appId, chatId, rootId, now, env) === 'active';
 }
 
 export type TopicLeaseMessageClaimRead = 'claimed' | 'unclaimed' | 'unknown';
@@ -633,14 +636,14 @@ export function resolveMentionlessAnswerWithTopicLease(
 
 export function applyTopicLeaseRequest(
   input: TopicLeaseRequestInput,
-  deps?: { store?: SqliteTopicLeaseStore | null; now?: () => number },
+  deps?: { store?: SqliteTopicLeaseStore | null; now?: () => number; env?: NodeJS.ProcessEnv },
 ): TopicLeaseResponse {
-  if (coordinationModeIsPrimary()) {
+  if (coordinationModeIsPrimary(deps?.env)) {
     return {
       ok: false,
       status: 501,
-      error: 'topic_leases_unsupported',
-      message: 'Topic leases are disabled when BOTMUX_COORDINATION_MODE=primary',
+      error: 'unsupported_in_primary_mode',
+      message: 'topic_leases are disabled in BOTMUX_COORDINATION_MODE=primary because replica-local SQLite is not shared',
     };
   }
   if (input.operation !== 'grant' && input.operation !== 'revoke' && input.operation !== 'list') {

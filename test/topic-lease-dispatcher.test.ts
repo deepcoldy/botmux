@@ -318,7 +318,7 @@ beforeEach(() => {
   });
   setBotOpenId(APP_ID, BOT_OPEN_ID);
   attachFakeLarkClient(APP_ID);
-  leaseStore = initTopicLeaseStoreForDaemon({ dataDir: dir });
+  leaseStore = initTopicLeaseStoreForDaemon({ dataDir: dir })!;
 });
 
 afterEach(() => {
@@ -457,7 +457,7 @@ describe('event-dispatcher single-topic mentionless lease gating', () => {
     vi.setSystemTime(baseTime);
 
     // Re-init store with a very long sweep interval so expiry is proven via lazy check.
-    leaseStore = initTopicLeaseStoreForDaemon({ dataDir: dir, sweepIntervalMs: 24 * 60 * 60 * 1000 });
+    leaseStore = initTopicLeaseStoreForDaemon({ dataDir: dir, sweepIntervalMs: 24 * 60 * 60 * 1000 })!;
     const handlers = makeHandlers(new Set([LEASED_ROOT]));
     startLarkEventDispatcher(APP_ID, 'test-secret', handlers as any);
 

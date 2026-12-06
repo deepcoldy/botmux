@@ -1,5 +1,5 @@
 import { createHmac, randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,6 +13,7 @@ import {
   type IpcServerHandle,
 } from '../src/core/dashboard-ipc-server.js';
 import { cliAuthBind } from '../src/dashboard/auth.js';
+import { grantStateDbPath } from '../src/services/grant-state-store.js';
 import {
   TOPIC_LEASE_MAX_DURATION_MS,
   TOPIC_LEASE_MIN_DURATION_MS,
@@ -111,7 +112,7 @@ describe('POST /api/topic-leases auth & boundaries', () => {
       durationMs: 60_000,
     });
     expect(response.status).toBe(501);
-    expect(response.json).toMatchObject({ ok: false, error: 'topic_leases_unsupported' });
+    expect(response.json).toMatchObject({ ok: false, error: 'unsupported_in_primary_mode' });
   });
 
   it('rejects missing auth, bare legacy HMAC, wrong-route HMAC, wrong secret, and nonce replay', async () => {
@@ -227,7 +228,7 @@ describe('POST /api/topic-leases auth & boundaries', () => {
 describe('POST /api/topic-leases CRUD and parameter validation', () => {
   it('supports grant, refresh upsert, list (all & filtered), expiry hiding, and revoke', async () => {
     let now = 1_760_000_000_000;
-    const store = initTopicLeaseStoreForDaemon({ dataDir: dir, nowFn: () => now });
+    const store = initTopicLeaseStoreForDaemon({ dataDir: dir, nowFn: () => now })!;
     setTopicLeaseHandler(input => applyTopicLeaseRequest(input, { store, now: () => now }));
     handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
 
@@ -325,7 +326,7 @@ describe('POST /api/topic-leases CRUD and parameter validation', () => {
   });
 
   it('rejects invalid operations, IDs, and out-of-range or permanent durations with 400', async () => {
-    const store = initTopicLeaseStoreForDaemon({ dataDir: dir });
+    const store = initTopicLeaseStoreForDaemon({ dataDir: dir })!;
     handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
 
     const cases: Array<[string, Record<string, unknown>, string]> = [
@@ -352,5 +353,49 @@ describe('POST /api/topic-leases CRUD and parameter validation', () => {
     }
 
     expect(store.list(RECEIVER)).toEqual([]);
+  });
+
+  it('returns 501 unsupported_in_primary_mode without touching local grants.sqlite when BOTMUX_COORDINATION_MODE=primary', async () => {
+    const prevMode = process.env.BOTMUX_COORDINATION_MODE;
+    try {
+      process.env.BOTMUX_COORDINATION_MODE = 'primary';
+      expect(initTopicLeaseStoreForDaemon({ dataDir: dir })).toBeNull();
+      expect(existsSync(grantStateDbPath(dir))).toBe(false);
+
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+
+      const grantRes = await postJson(handle.port, {
+        operation: 'grant',
+        receiverLarkAppId: RECEIVER,
+        chatId: CHAT_1,
+        rootId: ROOT_1,
+        durationMs: 60_000,
+        createdBy: 'ou_owner',
+      });
+      expect(grantRes.status).toBe(501);
+      expect(grantRes.json).toMatchObject({ ok: false, error: 'unsupported_in_primary_mode' });
+
+      const listRes = await postJson(handle.port, {
+        operation: 'list',
+        receiverLarkAppId: RECEIVER,
+      });
+      expect(listRes.status).toBe(501);
+      expect(listRes.json).toMatchObject({ ok: false, error: 'unsupported_in_primary_mode' });
+
+      const revokeRes = await postJson(handle.port, {
+        operation: 'revoke',
+        receiverLarkAppId: RECEIVER,
+        chatId: CHAT_1,
+        rootId: ROOT_1,
+      });
+      expect(revokeRes.status).toBe(501);
+      expect(revokeRes.json).toMatchObject({ ok: false, error: 'unsupported_in_primary_mode' });
+
+      // Never creates replica-local grants.sqlite in primary mode.
+      expect(existsSync(grantStateDbPath(dir))).toBe(false);
+    } finally {
+      if (prevMode === undefined) delete process.env.BOTMUX_COORDINATION_MODE;
+      else process.env.BOTMUX_COORDINATION_MODE = prevMode;
+    }
   });
 });
