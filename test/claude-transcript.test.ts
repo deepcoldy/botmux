@@ -37,6 +37,7 @@ import {
   transcriptFilesSignature,
   classifyClaudeTerminalEvent,
   isClaudeTurnTerminalEvent,
+  isClaudeRefusalErrorEvent,
   isSyntheticNoModelReplyEvent,
   apiErrorMessageText,
   claudeGoalAbortNotice,
@@ -438,6 +439,53 @@ describe('classifyClaudeTerminalEvent', () => {
       status: 'failed',
       errorCode,
       retryable: false,
+    });
+  });
+
+  describe('API safety refusal', () => {
+    // Claude Code's terminal refusal frame (no fallback retry ran, or its own
+    // fallback refused too): `error:"invalid_request"` plus the stream's
+    // `stop_reason:"refusal"` and `stop_details`.
+    const refusal = (extra: Partial<TranscriptEvent> = {}, message: Record<string, unknown> = {}): TranscriptEvent => ({
+      type: 'assistant',
+      uuid: 'refused-1',
+      isApiErrorMessage: true,
+      error: 'invalid_request',
+      message: {
+        role: 'assistant',
+        model: '<synthetic>',
+        stop_reason: 'refusal',
+        stop_details: { category: 'cyber', explanation: null },
+        content: [{ type: 'text', text: "API Error: Claude Code can't help with this. Start a new session to continue." }],
+        ...message,
+      } as any,
+      ...extra,
+    });
+
+    it('flags the refusal frame on the unchanged invalid-request failure', () => {
+      expect(isClaudeRefusalErrorEvent(refusal())).toBe(true);
+      expect(classifyClaudeTerminalEvent(refusal())).toEqual({
+        status: 'failed', errorCode: 'provider_invalid_request', retryable: false, safetyRefusal: true,
+      });
+    });
+
+    it.each([
+      ['a model declining in an ordinary reply', refusal({ isApiErrorMessage: false, error: undefined },
+        { model: 'claude-opus-4-8', stop_reason: 'end_turn', content: [{ type: 'text', text: "I can't help with that." }] }),
+      'completed'],
+      ['a gateway error that names a refusal only in text', refusal({ apiErrorStatus: 400 },
+        { stop_reason: 'stop_sequence', stop_details: undefined, content: [{ type: 'text', text: 'API Error: 400 content refused by safety policy' }] }),
+      'provider_invalid_request'],
+      ['a sub-agent refusal', refusal({ isSidechain: true }), undefined],
+    ])('does not read %s as the turn refusal', (_name, ev, expected) => {
+      expect(isClaudeRefusalErrorEvent(ev)).toBe(false);
+      const outcome = classifyClaudeTerminalEvent(ev);
+      if (expected === undefined) expect(outcome).toBeUndefined();
+      else if (expected === 'completed') expect(outcome).toEqual({ status: 'completed' });
+      else {
+        expect(outcome).toMatchObject({ status: 'failed', errorCode: expected });
+        expect(outcome).not.toHaveProperty('safetyRefusal');
+      }
     });
   });
 
