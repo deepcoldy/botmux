@@ -140,6 +140,65 @@ describe('OrdinaryTurnRecoveryCoordinator', () => {
     expect(warn).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    { terminalStatus: 'cancelled', errorCode: 'user_interrupted', status: 'cancelled', warned: 0 },
+    { terminalStatus: 'ambiguous', errorCode: 'provider_unknown_error', status: 'attention_required', warned: 1 },
+  ] as const)('a $terminalStatus terminal of the running owner ends as $status', ({ terminalStatus, errorCode, status, warned }) => {
+    const warn = vi.fn();
+    const enqueue = vi.fn(() => true);
+    const schedule = vi.fn((_delayMs: number, run: () => void) => run);
+    const coordinator = new OrdinaryTurnRecoveryCoordinator({
+      schedule,
+      cancel: vi.fn(),
+      persist: vi.fn(),
+      enqueue,
+      warn,
+      now: () => 1_000,
+      randomId: () => 'unused',
+      backoffMs: [2_000, 8_000],
+    });
+
+    const next = coordinator.onTerminal(state(), {
+      turnId: 'om_original', status: terminalStatus, errorCode, retryable: false,
+    });
+
+    expect(next.status).toBe(status);
+    expect(warn).toHaveBeenCalledTimes(warned);
+    expect(schedule).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it('stopping the owner keeps a queued successor recoverable with its own input', () => {
+    const warn = vi.fn();
+    const coordinator = new OrdinaryTurnRecoveryCoordinator({
+      schedule: (_delayMs, run) => run,
+      cancel: vi.fn(),
+      persist: vi.fn(),
+      enqueue: vi.fn(() => true),
+      warn,
+      now: () => 1_000,
+      randomId: () => 'unused',
+      backoffMs: [2_000, 8_000],
+    });
+    coordinator.restore(state({ retryInputs: { om_original: { cliInput: 'A' } } }));
+    const queued = coordinator.begin('om_type_ahead', { input: { cliInput: 'B' } });
+
+    const afterStop = coordinator.onTerminal(queued, {
+      turnId: 'om_original', status: 'cancelled', errorCode: 'user_interrupted', retryable: false,
+    });
+    expect(warn).not.toHaveBeenCalled();
+    expect(afterStop).toEqual(expect.objectContaining({ logicalTurnId: 'om_type_ahead', status: 'running' }));
+
+    coordinator.onTerminal(afterStop, {
+      turnId: 'om_type_ahead', status: 'failed', errorCode: 'provider_invalid_request', retryable: false,
+    });
+    expect(warn).toHaveBeenCalledOnce();
+    expect(warn.mock.calls[0][0]).toEqual(expect.objectContaining({
+      logicalTurnId: 'om_type_ahead',
+      retryInputs: { om_type_ahead: { cliInput: 'B' } },
+    }));
+  });
+
   it('cancels pending recovery when a new user turn arrives', () => {
     const cancel = vi.fn();
     const persist = vi.fn();

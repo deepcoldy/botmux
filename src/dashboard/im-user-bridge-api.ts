@@ -668,7 +668,15 @@ async function verifyReplyTargetInSession(params: {
 
   const verifyDeadlineAt = Math.min(params.now() + params.timeoutMs, params.parentDeadlineAt);
   const remainingVerifyMs = () => Math.max(0, verifyDeadlineAt - params.now());
-  const { controller, cleanup } = createSubDeadlineController(params.timeoutMs, params.parentSignal);
+  // Arm the sub-deadline with the *truncated* remaining window rather than the
+  // caller's budget: the caller computed timeoutMs before the body/target
+  // resolution awaits, so passing it verbatim can schedule the sub-timer a
+  // millisecond past the effective verify deadline.
+  const verifyBudgetMs = remainingVerifyMs();
+  if (verifyBudgetMs <= 0 || isParentDeadlineExpired()) {
+    return { ok: false, kind: 'deadline' };
+  }
+  const { controller, cleanup } = createSubDeadlineController(verifyBudgetMs, params.parentSignal);
   try {
     const detail = await raceWithSignal(
       params.fetchMessageDetail(params.appId, params.replyToMessageId, {
@@ -724,7 +732,11 @@ async function verifyReplyTargetInSession(params: {
       if (isParentDeadlineExpired()) return { ok: false, kind: 'deadline' };
       const rootResolveBudgetMs = remainingVerifyMs();
       if (rootResolveBudgetMs <= 0) {
-        return { ok: false, kind: isParentDeadlineExpired() ? 'deadline' : 'not_in_session' };
+        // The verify window is exhausted before the root-thread lookup starts.
+        // Whether the cap is the verify sub-budget itself or the parent
+        // deadline, this is a deadline expiry, not evidence that the target
+        // is outside the session (#4309 review R2).
+        return { ok: false, kind: 'deadline' };
       }
 
       const rootThreadId = await raceWithSignal(
@@ -741,7 +753,15 @@ async function verifyReplyTargetInSession(params: {
     }
     return { ok: true, ...(anchor ? { anchor } : {}) };
   } catch {
-    if (isParentDeadlineExpired()) return { ok: false, kind: 'deadline' };
+    // The verification controller aborts only from its own budget timer or from
+    // the parent deadline signal; both are end-to-end deadline expiries. Its
+    // timer can fire a moment before the parent's wall-clock predicate flips
+    // (integer-ms clock rounding / timer ordering under load), so checking only
+    // isParentDeadlineExpired() would misclassify that timeout as
+    // not_in_session and answer 400 instead of 504 (#4309).
+    if (isParentDeadlineExpired() || controller.signal.aborted) {
+      return { ok: false, kind: 'deadline' };
+    }
     return { ok: false, kind: 'not_in_session' };
   } finally {
     cleanup();

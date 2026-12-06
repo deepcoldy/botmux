@@ -440,5 +440,127 @@ describe('subtopic-mentionless-handoff service', () => {
         sourceAnswersWithoutMention: false, isProjectCoordinator: true,
       });
     });
+
+    it('passes rootId into doesBotAnswerTopicWithoutMention so root-scoped topic leases arbitrate cleanly', () => {
+      const leasedRoots = new Map<string, Set<string>>([[WORKER_ALWAYS, new Set([ROOT])]]);
+      const rootAwareDeps: ResolveSubtopicHandoffDeps = {
+        ...makeDeps(),
+        doesBotAnswerTopicWithoutMention: (appId, _chatId, rootId) =>
+          Boolean(rootId && leasedRoots.get(appId)?.has(rootId)),
+      };
+
+      // Coordinator sees the leased worker as live免@ owner at ROOT and yields;
+      // worker itself gets null so it keeps answering its own thread.
+      expect(resolveManagedSubtopicMentionlessHandoff(rootAwareDeps, ROOT, CHAT_PROJECT, COORD_APP)).toEqual({
+        kind: 'imported',
+        sourceLarkAppId: WORKER_ALWAYS,
+        sourceAnswersWithoutMention: true,
+        hasProjectCoordinator: true,
+        isProjectCoordinator: true,
+      });
+      expect(resolveManagedSubtopicMentionlessHandoff(rootAwareDeps, ROOT, CHAT_PROJECT, WORKER_ALWAYS)).toBeNull();
+      expect(findLiveMentionlessSubtopicOwner(rootAwareDeps, ROOT, CHAT_PROJECT, COORD_APP)).toBe(WORKER_ALWAYS);
+
+      // Once the lease is revoked for ROOT, coordinator resumes fold ownership.
+      leasedRoots.clear();
+      expect(resolveManagedSubtopicMentionlessHandoff(rootAwareDeps, ROOT, CHAT_PROJECT, COORD_APP)).toEqual({
+        kind: 'imported',
+        sourceLarkAppId: WORKER_ALWAYS,
+        sourceAnswersWithoutMention: false,
+        hasProjectCoordinator: true,
+        isProjectCoordinator: true,
+      });
+      expect(findLiveMentionlessSubtopicOwner(rootAwareDeps, ROOT, CHAT_PROJECT, COORD_APP)).toBeUndefined();
+    });
+  });
+
+  it('passes the exact root through non-project, live-worker, unknown-worker, and alias policy probes', async () => {
+    const observedRoots: string[] = [];
+    const answers = new Map<string, boolean | 'unknown'>();
+    const aliasPeer = 'cli_root_policy_alias_peer';
+    let expectedRoot = 'om_plain_policy_root';
+    const deps: ResolveSubtopicHandoffDeps = {
+      ...makeDeps(),
+      doesBotAnswerTopicWithoutMention: (appId, _chatId, rootId) => {
+        observedRoots.push(rootId);
+        return answers.get(appId) ?? false;
+      },
+    };
+    const expectRoots = () => {
+      expect(observedRoots.length).toBeGreaterThan(0);
+      expect(observedRoots.every(rootId => rootId === expectedRoot)).toBe(true);
+      observedRoots.length = 0;
+    };
+
+    diskActiveSessions = [{
+      sessionId: 's-plain-policy', larkAppId: WORKER_ALWAYS, chatId: CHAT_OTHER, scope: 'thread',
+      rootMessageId: expectedRoot, status: 'active', projectImportSource: 'relay',
+    }];
+    resolveManagedSubtopicMentionlessHandoff(deps, expectedRoot, CHAT_OTHER, COORD_APP);
+    expectRoots();
+
+    await enableProjectGroup();
+    expectedRoot = 'om_project_policy_root';
+    liveSessions = [{
+      sessionId: 's-project-policy', larkAppId: WORKER_TOPIC, chatId: CHAT_PROJECT, scope: 'thread',
+      rootMessageId: expectedRoot, status: 'active', projectImportSource: 'relay',
+    }];
+    answers.set(WORKER_TOPIC, true);
+    resolveManagedSubtopicMentionlessHandoff(deps, expectedRoot, CHAT_PROJECT, COORD_APP);
+    expectRoots();
+
+    answers.set(WORKER_TOPIC, 'unknown');
+    resolveManagedSubtopicMentionlessHandoff(deps, expectedRoot, CHAT_PROJECT, COORD_APP);
+    expectRoots();
+
+    answers.set(WORKER_TOPIC, false);
+    answers.set(aliasPeer, true);
+    const aliasDeps: ResolveSubtopicHandoffDeps = {
+      ...deps,
+      findActiveChatScopeSessionsByChat: () => [{
+        sessionId: 's-alias-policy', larkAppId: aliasPeer, chatId: CHAT_PROJECT, scope: 'chat',
+        rootMessageId: 'om_alias_own_root', status: 'active',
+        replyThreadAliases: { [expectedRoot]: { createdAt: '2026-11-14T00:00:00.000Z', lastUsedAt: '2026-11-14T00:00:00.000Z' } },
+      }],
+    };
+    resolveManagedSubtopicMentionlessHandoff(aliasDeps, expectedRoot, CHAT_PROJECT, COORD_APP);
+    expectRoots();
+  });
+
+  it('elects the same double-imported worker from opposite local-first daemon views', async () => {
+    const rootId = 'om_double_imported_root';
+    mentionlessBots.add(WORKER_ALWAYS);
+    const sessionsFor = (chatId: string): SubtopicSessionSnapshot[] => [
+      {
+        sessionId: 's-double-a', larkAppId: WORKER_ALWAYS, chatId, scope: 'thread',
+        rootMessageId: rootId, status: 'active', projectImportSource: 'relay',
+      },
+      {
+        sessionId: 's-double-b', larkAppId: WORKER_TOPIC, chatId, scope: 'thread',
+        rootMessageId: rootId, status: 'active', projectImportSource: 'relay',
+      },
+    ];
+    const depsFor = (currentAppId: string, chatId: string): ResolveSubtopicHandoffDeps => {
+      const sessions = sessionsFor(chatId);
+      return {
+        ...makeDeps(),
+        getLiveThreadSessionsAtRoot: () => [
+          ...sessions.filter(s => s.larkAppId === currentAppId),
+          ...sessions.filter(s => s.larkAppId !== currentAppId),
+        ],
+        findActiveSessionsByRoot: () => [],
+      };
+    };
+
+    for (const chatId of [CHAT_OTHER, CHAT_PROJECT]) {
+      if (chatId === CHAT_PROJECT) await enableProjectGroup(chatId);
+      expect(resolveManagedSubtopicMentionlessHandoff(depsFor(WORKER_ALWAYS, chatId), rootId, chatId, WORKER_ALWAYS)).toBeNull();
+      for (const observer of [WORKER_TOPIC, COORD_APP]) {
+        expect(resolveManagedSubtopicMentionlessHandoff(depsFor(observer, chatId), rootId, chatId, observer)).toMatchObject({
+          sourceLarkAppId: WORKER_ALWAYS,
+          sourceAnswersWithoutMention: true,
+        });
+      }
+    }
   });
 });

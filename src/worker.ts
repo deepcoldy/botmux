@@ -423,6 +423,7 @@ import {
   ensureAtomcodeGatewayForEnv,
   ensureEffectiveHomeGatewayEntry,
   ensureGatewayEntry,
+  ensureQoderGatewayForEnv,
   shouldEnsureAntigravityGatewayOnSpawn,
 } from './core/plugins/mcp/gateway-installer.js';
 import {
@@ -43767,12 +43768,14 @@ async function spawnCliBody(
           configPath: join(claudeDataDir!, 'settings.json'),
         };
       }
-      if (adapter.mcpGateway && !isQoder && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
+      if (adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
         const isolatedConfigPath = isClaudeFam
           ? join(claudeDataDir!, '.claude.json')
           : isAtomcode
             ? join(botHome, 'atomcode', 'mcp.json')
-            : join(botHome, 'codex', 'config.toml');
+            : isQoder
+              ? join(botHome, 'qoder', 'settings.json')
+              : join(botHome, 'codex', 'config.toml');
         const report = ensureGatewayEntry({
           id: adapter.id,
           mcpGateway: { ...adapter.mcpGateway, configPath: isolatedConfigPath },
@@ -48548,7 +48551,7 @@ async function spawnCliBody(
       }
     }
     if (
-      cfg.cliId === 'atomcode'
+      (cfg.cliId === 'atomcode' || cfg.cliId === 'qodercli')
       && !cfg.adoptMode
       && !scratchRequested
       && !isRemoteBackendType(effectiveBackendType)
@@ -48558,14 +48561,25 @@ async function spawnCliBody(
       for (const key of spawnEnvPlan.unsetEnv ?? []) {
         if (!(key in (spawnEnvPlan.injectEnv ?? {}))) delete effectiveChildEnv[key];
       }
-      // On cold spawn, reuse the canonical data dir already pinned by buildArgs()
-      // so `--data-dir`, `authPaths`, and pre-spawn `mcp.json` agree by construction
-      // even for relative ATOMCODE_HOME or strict envPolicy.
-      const atomcodeEnv = !willReattachPersistent && cliAdapter.mcpGateway?.configPath
-        ? { ...effectiveChildEnv, ATOMCODE_HOME: dirname(cliAdapter.mcpGateway.configPath) }
-        : effectiveChildEnv;
-      const report = ensureAtomcodeGatewayForEnv(cliAdapter, atomcodeEnv);
-      if (report?.warning) log(`[mcp-gateway] WARN ${report.warning}`);
+      if (cfg.cliId === 'atomcode') {
+        // On cold spawn, reuse the canonical data dir already pinned by buildArgs()
+        // so `--data-dir`, `authPaths`, and pre-spawn `mcp.json` agree by construction
+        // even for relative ATOMCODE_HOME or strict envPolicy.
+        const atomcodeEnv = !willReattachPersistent && cliAdapter.mcpGateway?.configPath
+          ? { ...effectiveChildEnv, ATOMCODE_HOME: dirname(cliAdapter.mcpGateway.configPath) }
+          : effectiveChildEnv;
+        const report = ensureAtomcodeGatewayForEnv(cliAdapter, atomcodeEnv);
+        if (report?.warning) log(`[mcp-gateway] WARN ${report.warning}`);
+      } else {
+        // On cold spawn, reuse the canonical config dir already pinned by buildArgs()
+        // so `--config-dir`, `authPaths`, and pre-spawn `settings.json` agree by construction
+        // even for relative QODER_CONFIG_DIR or strict envPolicy.
+        const qoderEnv = !willReattachPersistent && cliAdapter.mcpGateway?.configPath
+          ? { ...effectiveChildEnv, QODER_CONFIG_DIR: dirname(cliAdapter.mcpGateway.configPath) }
+          : effectiveChildEnv;
+        const report = ensureQoderGatewayForEnv(cliAdapter, qoderEnv);
+        if (report?.warning) log(`[mcp-gateway] WARN ${report.warning}`);
+      }
     }
     spawnWithCodexModelLaunch({
       dataDir: config.session.dataDir, sessionId: cfg.sessionId, launch: nativeModelLaunch,
