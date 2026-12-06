@@ -19,6 +19,8 @@ import { SessionsPage } from '../src/dashboard/web/sessions-page.js';
 import { publishProviderRoster } from '../src/dashboard/web/provider-roster.js';
 import { store } from '../src/dashboard/web/store.js';
 import { t } from '../src/dashboard/web/ui.js';
+import { DropdownMenu } from '../src/dashboard/web/dashboard-components.js';
+import { SESSION_SCOPE_ANY, SESSION_SCOPE_OPEN, SESSION_SCOPE_RESIDENT } from '../src/dashboard/web/sessions.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -28,6 +30,8 @@ afterEach(async () => {
   if (renderer) await act(async () => renderer!.unmount());
   renderer = undefined;
   kanbanRenders.length = 0;
+  vi.restoreAllMocks();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -59,6 +63,111 @@ function stubBrowser(): void {
 }
 
 describe('sessions page wiring', () => {
+  it('queries closed history only when the scope and task filter can include closed rows', async () => {
+    stubBrowser();
+    vi.useFakeTimers();
+    const search = vi.spyOn(store, 'searchClosedSessions').mockResolvedValue(undefined);
+    store.replaceSessionsSnapshot([{ sessionId: 'sample', status: 'working', workerPid: 101 }], { closedCursor: 'next', closedTotal: 100 });
+    await act(async () => { renderer = TestRenderer.create(React.createElement(SessionsPage)); });
+    const statusMenu = () => renderer!.root.find(node => node.type === DropdownMenu && String(node.props.className).includes('sessions-status-filter'));
+    await act(async () => { statusMenu().props.onChange('working'); });
+    await act(async () => { renderer!.root.findByProps({ name: 'q' }).props.onChange({ currentTarget: { value: 'sample' } }); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(search).not.toHaveBeenCalled();
+    await act(async () => { statusMenu().props.onChange(''); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(search).toHaveBeenCalledExactlyOnceWith('sample');
+    await act(async () => { renderer!.root.find(node => node.type === 'button' && node.props['data-runtime-filter'] === 'resident').props.onClick(); });
+    await act(async () => { renderer!.root.findByProps({ name: 'q' }).props.onChange({ currentTarget: { value: 'other' } }); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(search).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels a pending closed-history search when a task filter is applied before its debounce expires', async () => {
+    stubBrowser();
+    vi.useFakeTimers();
+    const search = vi.spyOn(store, 'searchClosedSessions').mockResolvedValue(undefined);
+    store.replaceSessionsSnapshot([{ sessionId: 'sample', status: 'working', workerPid: 101 }], { closedCursor: 'next', closedTotal: 100 });
+    await act(async () => { renderer = TestRenderer.create(React.createElement(SessionsPage)); });
+    await act(async () => { renderer!.root.findByProps({ name: 'q' }).props.onChange({ currentTarget: { value: 'sample' } }); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    await act(async () => {
+      renderer!.root.find(node => node.type === DropdownMenu && String(node.props.className).includes('sessions-status-filter')).props.onChange('working');
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(search).not.toHaveBeenCalled();
+  });
+
+  it('combines independent scope and task filters, with synchronized chips and live counts across views', async () => {
+    stubBrowser();
+    const rows = [
+      { sessionId: 'idle', status: 'idle', workerPid: 101, cliId: 'claude', title: 'alpha' },
+      { sessionId: 'work', status: 'working', workerPid: 102, cliId: 'codex', title: 'beta' },
+      { sessionId: 'sleep', status: 'dormant', workerPid: null, cliId: 'codex', title: 'beta' },
+      { sessionId: 'closed', status: 'closed', workerPid: 103, cliId: 'codex', title: 'beta' },
+    ];
+    store.replaceSnapshot(rows, null);
+    await act(async () => { renderer = TestRenderer.create(React.createElement(SessionsPage)); });
+    const chip = (kind: string) => renderer!.root.find(node => node.type === 'button' && node.props['data-runtime-filter'] === kind);
+    const statusMenu = () => renderer!.root.find(node => node.type === DropdownMenu && String(node.props.className).includes('sessions-status-filter'));
+    const scopeMenu = () => renderer!.root.find(node => node.type === DropdownMenu && String(node.props.className).includes('sessions-scope-filter'));
+    const boardIds = () => (kanbanRenders.at(-1)!.rows as Array<{ sessionId: string }>).map(row => row.sessionId);
+    const count = (kind: string) => chip(kind).findByType('b').children[0];
+    expect(count('logical')).toBe('3');
+    expect(chip('logical').props['aria-pressed']).toBe(false);
+    await act(async () => { chip('resident').props.onClick(); });
+    expect(scopeMenu().props.value).toBe(SESSION_SCOPE_RESIDENT);
+    expect(statusMenu().props.value).toBe('');
+    expect(boardIds()).toEqual(expect.arrayContaining(['idle', 'work']));
+    expect(boardIds()).toHaveLength(2);
+    expect(count('dormant')).toBe('1');
+
+    await act(async () => { statusMenu().props.onChange('working'); });
+    expect(chip('resident').props['aria-pressed']).toBe(true);
+    expect(scopeMenu().props.value).toBe(SESSION_SCOPE_RESIDENT);
+    expect(boardIds()).toEqual(['work']);
+    expect(count('logical')).toBe('1');
+    expect(count('dormant')).toBe('0');
+
+    await act(async () => { chip('dormant').props.onClick(); });
+    expect(statusMenu().props.value).toBe('working');
+    expect(renderer!.root.findAllByProps({ className: 'sessions-filter-empty' })).toHaveLength(1);
+    await act(async () => {
+      renderer!.root.find(node => node.type === 'button' && node.children.includes(t('sessions.runtime.clearTaskStatus'))).props.onClick();
+    });
+    expect(scopeMenu().props.value).toBe('dormant');
+    expect(boardIds()).toEqual(['sleep']);
+    await act(async () => { chip('resident').props.onClick(); });
+
+    await act(async () => { chip('dormant').props.onClick(); });
+    expect(boardIds()).toEqual(['sleep']);
+    await act(async () => { chip('dormant').props.onClick(); });
+    expect(scopeMenu().props.value).toBe(SESSION_SCOPE_OPEN);
+    expect(boardIds()).toHaveLength(3);
+    await act(async () => { renderer!.root.find(node => node.type === 'button' && node.props['data-view'] === 'table').props.onClick(); });
+    expect(scopeMenu().props.value).toBe(SESSION_SCOPE_OPEN);
+    expect(renderer!.root.findAll(node => node.type === 'tr' && node.props['data-id']).map(node => node.props['data-id'])).not.toContain('closed');
+
+    await act(async () => { scopeMenu().props.onChange(SESSION_SCOPE_ANY); });
+    await act(async () => { renderer!.root.find(node => node.type === 'button' && node.props['data-view'] === 'kanban').props.onClick(); });
+    expect(scopeMenu().props.value).toBe(SESSION_SCOPE_ANY);
+    await act(async () => { renderer!.root.find(node => node.type === 'button' && node.props['data-view'] === 'table').props.onClick(); });
+    expect(renderer!.root.findAll(node => node.type === 'tr' && node.props['data-id']).map(node => node.props['data-id'])).toContain('closed');
+
+    await act(async () => { renderer!.root.findByProps({ name: 'q' }).props.onChange({ currentTarget: { value: 'beta' } }); });
+    expect(count('logical')).toBe('2');
+    await act(async () => { store.applySse('session.update', { sessionId: 'work', patch: { status: 'dormant', workerPid: null } }); });
+    expect(count('resident')).toBe('0');
+    await act(async () => { chip('resident').props.onClick(); });
+    expect(scopeMenu().props.value).toBe(SESSION_SCOPE_RESIDENT);
+    expect(renderer!.root.findAllByProps({ className: 'sessions-filter-empty' })).toHaveLength(1);
+    await act(async () => {
+      renderer!.root.find(node => node.type === 'button' && node.children.includes(t('sessions.runtime.showOpen'))).props.onClick();
+    });
+    expect(renderer!.root.findByProps({ name: 'q' }).props.value).toBe('beta');
+    expect(renderer!.root.findAllByProps({ className: 'sessions-filter-empty' })).toHaveLength(0);
+  });
+
   // KanbanCard 的 memo 比较器逐个比较回调引用（卡片多时全量重渲染一次点选阻塞约 2s）。
   // 会话页每次重渲染（每条 SSE、每次 store emit）都必须交出同一组函数，否则 memo 全部失效。
   it('hands the kanban the same callback references across page re-renders', async () => {
