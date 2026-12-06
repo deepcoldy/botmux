@@ -227,6 +227,8 @@ export interface CardHandlerDeps {
   /** 定时任务身份认领卡的「认领 / 改为我认领 / 重新执行」。authority 记录与调度器由
    *  daemon 单点持有；操作人身份与 canOperate 在 core/schedule-identity-claim 里校验。 */
   scheduleIdentityClaimCardAction?: (data: CardActionData, larkAppId: string) => Promise<any>;
+  /** Provider-neutral external actor authorization cards. */
+  externalAuthorizationCardAction?: (data: CardActionData, larkAppId: string) => Promise<any>;
   /** 授权成功后重放之前被拦截的消息，让用户无需再 @ 一遍。 */
   replayGrantedMessage?: (data: any, larkAppId: string) => void;
   /** 把 passthrough 命令（如 /compact）透传到仍存活的会话。由 daemon 接线到
@@ -1799,6 +1801,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       `[card] app=${larkAppId ?? '?'} op=${data?.operator?.open_id ?? '?'} ` +
       `action=${value?.action ?? action?.option ?? '?'} root=${value?.root_id ?? '?'}`,
     );
+  }
+
+  if (value?.action?.startsWith('external_actor_authorization_') && deps.externalAuthorizationCardAction && larkAppId) {
+    return deps.externalAuthorizationCardAction(data, larkAppId);
   }
 
   // Check ALLOWED_USERS for sensitive actions.

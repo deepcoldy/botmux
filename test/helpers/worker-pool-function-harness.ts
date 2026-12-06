@@ -150,6 +150,10 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'workerCommittedTurnIds') return scope.workerCommittedTurnIds ??= new WeakMap();
   // PR #4408 capacity observation queue (module-scope Map in worker-pool.ts).
   if (key === 'executionCapacityObservations') return scope.executionCapacityObservations ??= new Map();
+  // PR #4650 R19 untouched-restart readiness snapshots (module-scope Map in
+  // worker-pool.ts); sliced requestSessionRestart references it, so the AST
+  // closure needs a fresh per-scope Map instead of a globalThis miss.
+  if (key === 'untouchedRestartReadiness') return scope.untouchedRestartReadiness ??= new Map();
   if (key === 'collectSessionTurnGarbage') return () => {};
   // The sliced legacy message handler fans presentation-only waiting updates
   // (Dashboard patch + card repaint) through this module-local function. Slice

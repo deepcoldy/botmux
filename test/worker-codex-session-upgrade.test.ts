@@ -70,6 +70,9 @@ function harness() {
     replacementSpawnInProgress: false,
     rawInputRestartGate: false,
     cliSpawnGeneration: 9,
+    // R16 stable restart-episode token state read/mutated by autoUpgradeCodex.
+    restartEpisodeSeq: 0,
+    activeRestartEpisode: 0,
     intentionalRestartBackend: undefined,
     awaitingFirstPrompt: false,
     isPromptReady: true,
