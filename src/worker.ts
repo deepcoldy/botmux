@@ -33490,9 +33490,16 @@ function cancelAmbiguousSubmissionAfterFailure(
 }
 
 /** Consume Pi's native session_start submit-ready proof. It is not a turn-idle
- *  report: only this gate opens, and queued work is re-driven on a microtask so
- *  the write lands after the PTY chunk has been fully processed. */
+ *  report: only this gate opens. The ready edge is re-driven on a microtask so
+ *  the write lands after the PTY chunk has been fully processed; the queue is
+ *  flushed only when markPromptReady actually admitted the edge, because other
+ *  startup gates (notably the argv-baked first-turn start evidence) can still
+ *  reject it and flushPending has no equivalent gate of its own. */
 function handlePiSubmitReadyMarker(event: { id?: string }): void {
+  // closeRequested is terminal: the close handler sets it and only tears the
+  // backend down / bumps the generation after an awaited flush and destroy, so
+  // a proof arriving in that window must not release input for a dying session.
+  if (closeRequested) return;
   const gateAtSignal = piSubmitReadyGate;
   const backendAtSignal = backend;
   const generationAtSignal = cliSpawnGeneration;
@@ -33503,10 +33510,15 @@ function handlePiSubmitReadyMarker(event: { id?: string }): void {
   log('Pi session_start submit-ready marker received — releasing the first prompt');
   queueMicrotask(() => {
     // A close/restart can retire the proof before this microtask runs.
-    if (piSubmitReadyGate !== gateAtSignal || backend !== backendAtSignal
+    if (closeRequested || piSubmitReadyGate !== gateAtSignal || backend !== backendAtSignal
       || cliSpawnGeneration !== generationAtSignal || cliRestartInProgress) return;
     markPromptReady('external');
-    void flushPending();
+    // markPromptReady's accepted tail already flushes; this re-drive only
+    // covers the mocked/extracted seams and any re-entry timing. When the
+    // edge was rejected (isPromptReady still false), do NOT flush: an
+    // unconditional flush could type-ahead a follow-up past an argv-baked
+    // first turn that has not visibly started yet.
+    if (isPromptReady) void flushPending();
   });
 }
 

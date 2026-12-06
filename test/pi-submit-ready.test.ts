@@ -133,6 +133,10 @@ function ptyScope(opts: { programStatus?: ProgramStatusFramingStream | null } = 
     backend: { write: vi.fn() },
     cliSpawnGeneration: 1,
     cliRestartInProgress: false,
+    closeRequested: false,
+    // The microtask only re-drives flush after markPromptReady admitted the
+    // edge and latched isPromptReady; individual tests flip it to simulate.
+    isPromptReady: false,
     isPiSubmitReadyEvent,
     noteAntigravityWorkingOwner: vi.fn(),
     holdStructuredStartLeasesWhileProgramStatusBusy: vi.fn(),
@@ -154,6 +158,9 @@ describe('worker consumes the marker before the ordinary idle lifecycle', () => 
     h.onPtyData(`before${marker('stale-nonce')}middle${marker(NONCE)}after`);
     expect(h.scope.handlePtyDataChunk.mock.calls.map((c: any[]) => c[0]).join('')).toBe('beforemiddleafter');
     expect(h.gate.shouldHold()).toBe(false);
+    // The ready edge was admitted (the real markPromptReady latches this before
+    // its own tail flush); the handler's microtask re-drives one flush.
+    h.scope.isPromptReady = true;
     // Redrive is a microtask: one ready edge and one flush, after the chunk.
     expect(h.markPromptReady).not.toHaveBeenCalled();
     await Promise.resolve();
@@ -161,13 +168,34 @@ describe('worker consumes the marker before the ordinary idle lifecycle', () => 
     expect(h.flushPending).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['backend', 'generation', 'gate', 'restart'])('does not redrive a retired startup proof (%s)', async change => {
+  it('does not flush when markPromptReady rejects the edge (argv turn-start gate still holds)', async () => {
+    const h = ptyScope();
+    // scope.isPromptReady stays false and markPromptReady is a no-op mock,
+    // simulating the argv-baked first-turn gate rejecting the ready edge.
+    h.onPtyData(marker(NONCE));
+    await Promise.resolve();
+    expect(h.markPromptReady).toHaveBeenCalledTimes(1);
+    expect(h.flushPending).not.toHaveBeenCalled();
+  });
+
+  it('fences a close requested before the proof: the gate stays armed and nothing is redriven', async () => {
+    const h = ptyScope();
+    h.scope.closeRequested = true;
+    h.onPtyData(marker(NONCE));
+    expect(h.gate.shouldHold()).toBe(true);
+    await Promise.resolve();
+    expect(h.markPromptReady).not.toHaveBeenCalled();
+    expect(h.flushPending).not.toHaveBeenCalled();
+  });
+
+  it.each(['backend', 'generation', 'gate', 'restart', 'close'])('does not redrive a retired startup proof (%s)', async change => {
     const h = ptyScope();
     h.onPtyData(marker(NONCE));
     if (change === 'backend') h.scope.backend = { write: vi.fn() };
     if (change === 'generation') h.scope.cliSpawnGeneration++;
     if (change === 'gate') h.scope.piSubmitReadyGate = new PiSubmitReadyGate();
     if (change === 'restart') h.scope.cliRestartInProgress = true;
+    if (change === 'close') h.scope.closeRequested = true;
     await Promise.resolve();
     expect(h.markPromptReady).not.toHaveBeenCalled();
     expect(h.flushPending).not.toHaveBeenCalled();
