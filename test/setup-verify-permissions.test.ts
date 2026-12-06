@@ -613,7 +613,8 @@ describe('checkVcMeetingPreflightScopes', () => {
     expect(result.larkUnavailable).toBe(true);
     expect(result.error).toContain('vc:meeting.bot.realtime:write');
     expect(result.error).not.toContain('缺少权限');
-    expect(result.error).toContain('「保存预设」');
+    // 锁定恢复路径（关掉实时语音），不钉具体按钮文案。
+    expect(result.error).toContain('取消勾选');
     expect(LARK_UNSUPPORTED_IMPORT_SCOPES.tenant).toContain('vc:meeting.bot.realtime:write');
   });
 
@@ -628,5 +629,23 @@ describe('checkVcMeetingPreflightScopes', () => {
 
   it('is ready on Lark when realtime voice is explicitly disabled', () => {
     expect(checkVcMeetingPreflightScopes('lark', false, new Set(feature))).toEqual({ ok: true });
+  });
+
+  it('skips the realtime scope when the VC agent master switch is explicitly off (R2 P2 regression)', () => {
+    const grantedFeature = new Set(feature);
+    // P2 夹具：Lark bot，vcMeetingAgent.enabled=false，realtimeVoice 未配置，三项基础权限已授予。
+    // 修复前误报 larkUnavailable；修复后与改动前一致返回就绪。
+    expect(checkVcMeetingPreflightScopes('lark', undefined, grantedFeature, false)).toEqual({ ok: true });
+    // 父级总开关关闭优先于 realtimeVoice.enabled 的显式 true。
+    expect(checkVcMeetingPreflightScopes('lark', true, grantedFeature, false)).toEqual({ ok: true });
+    // 总开关关闭时三项基础会议权限仍按预检职责核对（按钮是独立的前置配置动作）。
+    expect(checkVcMeetingPreflightScopes('lark', undefined, new Set(feature.slice(1)), false))
+      .toEqual({ ok: false, error: `缺少权限: ${feature[0]}` });
+    // 父级显式开启/未配置时，Lark 未配置实时语音仍走默认开启的平台限制判定。
+    const active = checkVcMeetingPreflightScopes('lark', undefined, grantedFeature, true);
+    expect(active.ok).toBe(false);
+    if (!active.ok) expect(active.larkUnavailable).toBe(true);
+    // 飞书在父开关关闭时同样跳过实时语音核对，即使 realtimeVoice.enabled 显式 true。
+    expect(checkVcMeetingPreflightScopes('feishu', true, grantedFeature, false)).toEqual({ ok: true });
   });
 });

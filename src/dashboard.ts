@@ -2092,7 +2092,8 @@ async function fetchGrantedScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'lark
 
 /**
  * Validate that a bot has the required VC meeting scopes granted.
- * Checks both VC_MEETING_FEATURE_SCOPES and (if realtimeVoice is enabled)
+ * Checks both VC_MEETING_FEATURE_SCOPES and (if realtime voice is on under the
+ * brand/default rules, and the vcMeetingAgent master switch is not explicitly off)
  * VC_MEETING_REALTIME_VOICE_SCOPES. On Lark, scopes its developer console does not
  * offer are reported as a platform limit (`larkUnavailable`), not as missing.
  */
@@ -2103,6 +2104,7 @@ async function validateVcMeetingScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 
     bot.brand === 'lark' ? 'lark' : 'feishu',
     bot.vcMeetingAgent?.realtimeVoice?.enabled,
     result.granted,
+    bot.vcMeetingAgent?.enabled,
   );
 }
 
