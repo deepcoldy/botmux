@@ -13,9 +13,13 @@ import {
 import {
   BOT_BASELINE_APP_EVENTS,
   BOT_BASELINE_CALLBACKS,
+  BOT_CRITICAL_APP_EVENTS,
   BOT_OPTIONAL_APP_EVENTS,
+  VC_MEETING_APP_EVENTS,
+  VC_MEETING_USER_EVENTS,
   collectBotmuxRedirectUrls,
 } from '../src/setup/open-platform-automation.js';
+import { LARK_UNSUPPORTED_IMPORT_SCOPES } from '../src/utils/lark-scope-catalog.js';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -243,12 +247,249 @@ describe('注册后补配', () => {
     expect(web).not.toHaveBeenCalled();
   });
 
+  // Lark 后台没有这些权限，扫码注册时会被静默丢弃（与手动批量导入拒收的是同一份清单）。
+  const larkAbsent = { tenant: 'vc:meeting.bot.realtime:write', user: 'docs:component' };
+  const addonsWithLarkAbsent = { scopes: { tenant: [...wanted.tenant, larkAbsent.tenant], user: [...wanted.user, larkAbsent.user] } };
+
+  it('Lark 回读不把后台不存在的权限算作缺失', async () => {
+    stubOpenApi([scopeResponse(grantedRows)]);
+    const web = vi.fn();
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addonsWithLarkAbsent, web);
+    expect(result).toMatchObject({ ok: true, scopeCount: 13, scopeWarning: undefined });
+    expect(web).not.toHaveBeenCalled();
+  });
+
+  it('Lark 仍报告后台存在但未授予的权限，且不夹带后台不存在的项', async () => {
+    stubOpenApi([scopeResponse(grantedRows.slice(0, -1))]);
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addonsWithLarkAbsent, vi.fn());
+    const warning = result.ok ? String(result.scopeWarning) : '';
+    expect(result).toMatchObject({ ok: true, scopeCount: 12 });
+    expect([warning.includes('user: scope:0'), warning.includes(larkAbsent.tenant), warning.includes(larkAbsent.user)]).toEqual([true, false, false]);
+  });
+
+  it('飞书照旧把这些权限算作缺失', async () => {
+    stubOpenApi([scopeResponse(grantedRows)]);
+    const result = await completeRegisteredApp(identity, addonsWithLarkAbsent, vi.fn());
+    const warning = result.ok ? String(result.scopeWarning) : '';
+    expect(result).toMatchObject({ ok: true, scopeCount: 13 });
+    expect([warning.includes(larkAbsent.tenant), warning.includes(larkAbsent.user)]).toEqual([true, true]);
+  });
+
+  it('Lark 是否重读与补配仍按完整注册清单判断', async () => {
+    // 20 个普通 + 10 个 Lark 后台不存在的 tenant 权限：完整清单门槛 3 项，只算普通权限会降到 2 项。
+    const tenant = [...Array.from({ length: 20 }, (_, index) => `scope:${index}`), ...LARK_UNSUPPORTED_IMPORT_SCOPES.tenant.slice(0, 10)];
+    const threeGranted = scopeResponse(tenant.slice(0, 3).map(scope_name => ({ scope_name, scope_type: 'tenant', grant_status: 1 })));
+    const fetcher = stubOpenApi([threeGranted, threeGranted]);
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, { scopes: { tenant, user: [] } }, vi.fn());
+    expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith('/v6/scopes'))).toHaveLength(2);
+    expect(result).toMatchObject({ ok: false, reason: 'unsupported_brand' });
+  });
+
   it('Lark 的清单疑似未授予时提示手动检查', async () => {
     stubOpenApi([scopeResponse([]), scopeResponse([])]);
     const web = vi.fn();
     const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addons, web);
     expect(result).toMatchObject({ ok: false, reason: 'unsupported_brand' });
     expect(web).not.toHaveBeenCalled();
+  });
+
+  // Lark 国际版的应用信息接口不返回 event 字段（只有 callback_info），2026-12-06 真机回读。
+  function stubLarkAppInfo(app: Record<string, unknown>) {
+    const fetcher = stubOpenApi([scopeResponse(grantedRows.slice(0, -1))]);
+    const original = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation((url, init) => url.includes('/v6/applications/') && init?.method !== 'PATCH'
+      ? Promise.resolve(Response.json({ code: 0, data: { app } }))
+      : original(url, init));
+  }
+  const larkLiveApp = {
+    online_version_id: 'published',
+    redirect_urls: collectBotmuxRedirectUrls(),
+    callback_info: { callback_type: 'websocket', subscribed_callbacks: BOT_BASELINE_CALLBACKS },
+  };
+
+  // 控制 PATCH 前后两次应用回读的响应序列，并记录回读次数与 PATCH 次数。
+  function stubLarkReadSequence(apps: [Record<string, unknown>, Record<string, unknown>], patchCode = 1) {
+    const fetcher = stubOpenApi([scopeResponse(grantedRows)]);
+    const original = fetcher.getMockImplementation()!;
+    const appReads: number[] = [];
+    const patches: Array<{ url: string; body?: string }> = [];
+    fetcher.mockImplementation((url: string, init?: RequestInit) => {
+      if (url.includes('/v6/applications/') && init?.method !== 'PATCH') {
+        appReads.push(appReads.length + 1);
+        return Promise.resolve(Response.json({ code: 0, data: { app: apps[appReads.length - 1] } }));
+      }
+      if (url.includes('/applications/') && init?.method === 'PATCH') {
+        patches.push({ url, body: typeof init?.body === 'string' ? init.body : undefined });
+        return Promise.resolve(Response.json({ code: patchCode, msg: 'patch rejected' }));
+      }
+      return original(url, init);
+    });
+    return { fetcher, appReads, patches };
+  }
+
+  it('Lark 回读没有 event 字段时不误报事件未就绪，也不列出全部事件缺失', async () => {
+    stubLarkAppInfo(larkLiveApp);
+    const web = vi.fn();
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addons, web);
+    expect(result).toMatchObject({ ok: true, scopeWarning: expect.stringContaining('user: scope:0'), missingVcEvents: [] });
+    expect(result.ok && result.eventWarning).toContain('无法回读');
+    expect(result.ok && result.eventWarning).not.toContain('事件回读缺失');
+    expect(web).not.toHaveBeenCalled();
+  });
+
+  it('飞书回读同样缺 event 字段时仍走网页补配（行为不变）', async () => {
+    stubLarkAppInfo(larkLiveApp);
+    const web = vi.fn().mockResolvedValue({ ok: false, reason: 'invalid_session', redirectConfigured: false });
+    const result = await completeRegisteredApp(identity, addons, web);
+    expect(web).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ ok: false, reason: 'invalid_session' });
+  });
+
+  it('Lark 应用信息回读为 null 时仍提示手动检查而不抛错', async () => {
+    stubLarkAppInfo(null as unknown as Record<string, unknown>);
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addons, vi.fn());
+    expect(result).toMatchObject({ ok: false, reason: 'unsupported_brand' });
+  });
+
+  it('Lark 回读没有 event 字段但未发布时仍提示手动检查', async () => {
+    stubLarkAppInfo({ ...larkLiveApp, online_version_id: undefined });
+    const web = vi.fn();
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addons, web);
+    expect(result).toMatchObject({ ok: false, reason: 'unsupported_brand' });
+  });
+
+  it('Lark 首次回读为 webhook 且 PATCH 失败、二次回读无 event 时仍判手动，负面证据不被覆盖', async () => {
+    const firstApp = {
+      online_version_id: 'published',
+      redirect_urls: collectBotmuxRedirectUrls(),
+      event: { subscription_type: 'webhook', subscribed_events: [...BOT_CRITICAL_APP_EVENTS] },
+      callback_info: larkLiveApp.callback_info,
+    };
+    const secondApp = { ...larkLiveApp };
+    const seq = stubLarkReadSequence([firstApp, secondApp], 1);
+    const web = vi.fn();
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addons, web);
+    expect(result).toMatchObject({ ok: false, reason: 'unsupported_brand' });
+    expect(web).not.toHaveBeenCalled();
+    expect(seq.appReads).toEqual([1, 2]);
+    // 首次模式非长连接触发一次 socket-mode PATCH；mock 返回非 0，修复未生效。
+    expect(seq.patches).toHaveLength(1);
+    expect(JSON.parse(seq.patches[0].body ?? '{}')).toMatchObject({
+      event: { subscription_type: 'websocket' },
+      callback: { callback_type: 'websocket' },
+    });
+  });
+
+  it('Lark 首次回读缺关键事件且借 redirect 补写触发二次回读、二次无 event 时仍判手动', async () => {
+    const firstApp = {
+      online_version_id: 'published',
+      // 不带 redirect_urls：redirect 缺口触发 PATCH 与第二次回读。
+      event: { subscription_type: 'websocket', subscribed_events: [] },
+      callback_info: larkLiveApp.callback_info,
+    };
+    const secondApp = { ...larkLiveApp };
+    const seq = stubLarkReadSequence([firstApp, secondApp], 0);
+    const web = vi.fn();
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addons, web);
+    expect(result).toMatchObject({ ok: false, reason: 'unsupported_brand' });
+    expect(web).not.toHaveBeenCalled();
+    expect(seq.appReads).toEqual([1, 2]);
+  });
+
+  it('Lark 无 event 回读但卡片回调缺少 card.action.trigger 时仍拒绝（保留硬门负例）', async () => {
+    const app = {
+      online_version_id: 'published',
+      redirect_urls: collectBotmuxRedirectUrls(),
+      callback_info: { callback_type: 'websocket', subscribed_callbacks: ['some.other.callback'] },
+    };
+    stubLarkAppInfo(app);
+    const web = vi.fn();
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addons, web);
+    expect(result).toMatchObject({ ok: false, reason: 'unsupported_brand' });
+    expect(web).not.toHaveBeenCalled();
+  });
+
+  it('Lark 首读仅有关键事件、二读无 event 时保留首读快照的 VC/基线缺失清单，不抹成空', async () => {
+    const firstApp = {
+      online_version_id: 'published',
+      // 不带 redirect_urls：redirect 缺口触发 PATCH 与第二次回读。
+      event: { subscription_type: 'websocket', subscribed_events: [...BOT_CRITICAL_APP_EVENTS] },
+      callback_info: larkLiveApp.callback_info,
+    };
+    const secondApp = { ...larkLiveApp };
+    const seq = stubLarkReadSequence([firstApp, secondApp], 0);
+    const web = vi.fn();
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addons, web);
+    const r = result as unknown as { ok: true; missingVcEvents: string[]; eventWarning?: string };
+    expect(r.ok).toBe(true);
+    expect(web).not.toHaveBeenCalled();
+    expect(seq.appReads).toEqual([1, 2]);
+    // 首读已给出确定清单：4 个 VC 事件明确缺失，必须原样保留，不能因二读无 event 置空。
+    expect(r.missingVcEvents).toEqual([...VC_MEETING_APP_EVENTS, ...VC_MEETING_USER_EVENTS]);
+    const missingBaseline = BOT_BASELINE_APP_EVENTS.find(name => !BOT_CRITICAL_APP_EVENTS.includes(name));
+    expect(r.eventWarning).toContain('事件回读缺失');
+    expect(r.eventWarning).toContain(missingBaseline);
+    expect(r.eventWarning).not.toContain('无法回读确认');
+  });
+
+  it('Lark 首读事件清单完整、二读无 event 时以首读快照为准：缺失列表为空且无缺失警告', async () => {
+    const completeEvents = [
+      ...BOT_BASELINE_APP_EVENTS,
+      ...BOT_OPTIONAL_APP_EVENTS,
+      ...VC_MEETING_APP_EVENTS,
+      ...VC_MEETING_USER_EVENTS,
+    ];
+    const firstApp = {
+      online_version_id: 'published',
+      event: { subscription_type: 'websocket', subscribed_events: completeEvents },
+      callback_info: larkLiveApp.callback_info,
+    };
+    const secondApp = { ...larkLiveApp };
+    const seq = stubLarkReadSequence([firstApp, secondApp], 0);
+    const web = vi.fn();
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addons, web);
+    const r = result as unknown as { ok: true; missingVcEvents: string[]; eventWarning?: string };
+    expect(r.ok).toBe(true);
+    expect(r.missingVcEvents).toEqual([]);
+    expect(r.eventWarning).toBeUndefined();
+    expect(seq.appReads).toEqual([1, 2]);
+    expect(web).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['首读只有关键事件、二读事件清单完整', 'partial', 'complete'],
+    ['首读事件清单完整、二读只有关键事件', 'complete', 'partial'],
+  ] as const)('Lark 两次回读都有事件清单但不同时以二读为准：%s', async (_label, first, second) => {
+    const completeEvents = [
+      ...BOT_BASELINE_APP_EVENTS,
+      ...BOT_OPTIONAL_APP_EVENTS,
+      ...VC_MEETING_APP_EVENTS,
+      ...VC_MEETING_USER_EVENTS,
+    ];
+    const events = { partial: [...BOT_CRITICAL_APP_EVENTS], complete: completeEvents };
+    const firstApp = {
+      online_version_id: 'published',
+      // 不带 redirect_urls：redirect 缺口触发 PATCH 与第二次回读。
+      event: { subscription_type: 'websocket', subscribed_events: events[first] },
+      callback_info: larkLiveApp.callback_info,
+    };
+    const secondApp = { ...larkLiveApp, event: { subscription_type: 'websocket', subscribed_events: events[second] } };
+    const seq = stubLarkReadSequence([firstApp, secondApp], 0);
+    const web = vi.fn();
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addons, web);
+    const r = result as unknown as { ok: true; missingVcEvents: string[]; eventWarning?: string };
+    expect(r.ok).toBe(true);
+    expect(seq.appReads).toEqual([1, 2]);
+    expect(web).not.toHaveBeenCalled();
+    if (second === 'complete') {
+      expect(r.missingVcEvents).toEqual([]);
+      expect(r.eventWarning).toBeUndefined();
+    } else {
+      expect(r.missingVcEvents).toEqual([...VC_MEETING_APP_EVENTS, ...VC_MEETING_USER_EVENTS]);
+      const missing = [...BOT_BASELINE_APP_EVENTS, ...BOT_OPTIONAL_APP_EVENTS].filter(name => !BOT_CRITICAL_APP_EVENTS.includes(name));
+      expect(missing.length).toBeGreaterThan(0);
+      for (const name of missing) expect(r.eventWarning).toContain(name);
+    }
   });
 });
 

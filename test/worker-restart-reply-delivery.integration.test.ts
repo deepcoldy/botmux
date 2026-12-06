@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { expect, it } from 'vitest';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { FAKE_PI_SUBMIT_READY_EMIT } from './helpers/fake-pi-submit-ready.js';
 import { t } from '../src/i18n/index.js';
 
 const WAIT_MS = 60_000;
@@ -22,6 +23,7 @@ it.each([
   const output = join(root, 'spawns.jsonl');
   const fakeCli = join(root, 'fake-pi');
   writeFileSync(fakeCli, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 fs.appendFileSync(${JSON.stringify(output)}, JSON.stringify({pid:process.pid,prompt:process.env.BOTMUX_APPEND_SYSTEM_PROMPT,snapshot:process.env.BOTMUX_REPLY_DELIVERY ?? null})+'\\n');
 process.stdout.write('Ready\\n');

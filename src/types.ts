@@ -645,6 +645,7 @@ export type SessionEntryAgentHit = (
   | { source: 'webhook'; connectorId: string }
 ) & {
   groupChatId?: string;
+  entryAlias?: string;
   agent: import('./core/entry-agent.js').EntryAgentChoice;
   cliId: CliId;
   /** Requested opening model; null leaves selection to the CLI. */
@@ -1856,6 +1857,7 @@ export interface TaskContinuationDispatchMarker {
 
 export interface SessionCliLaunchSnapshotV1 {
   /** Entry-selected executions freeze their model and config directory at admission. */
+  entryAlias?: string;
   entryAgent?: import('./core/entry-agent.js').EntryAgentChoice;
   cliConfigDir?: string | null;
   version: 1;
@@ -3307,6 +3309,18 @@ export type WorkerToDaemonBase =
       seeded?: boolean;
     }
   | { type: 'native_session_title_generated'; title: string }
+  /** Worker-side CLI incarnation is about to restart through a path that
+   *  suppresses `claude_exit` and keeps the daemon workerGeneration (shared
+   *  `restartCliProcess` callers, Codex auto-upgrade). The daemon tears down
+   *  stale auto-compact arms via the restart-begin callback. */
+  | { type: 'cli_restart_begin'; reason?: string; /** Stable restart-episode token minted once for this begin→ready/settled sequence (NOT the per-spawn cliSpawnGeneration). */ episode?: number }
+  /** Worker-side restart episode reached its verified terminal (Codex
+   *  auto-upgrade fully verified after all restore passes). The daemon releases
+   *  verification-gated restart holds; ordinary restarts release on prompt_ready.
+   *  `episode` is the stable restart-episode token shared with that episode's
+   *  begin/ready (invariant across kill/spawn counter increments); a stale
+   *  episode's settled cannot release a newer hold within one worker generation. */
+  | { type: 'cli_restart_settled'; outcome: 'verified_ready' | 'failed' | 'aborted' | 'superseded'; reason?: string; episode?: number }
   | {
     type: 'claude_exit';
     code: number | null;
@@ -3342,6 +3356,15 @@ export type WorkerToDaemonBase =
     }
   | {
       type: 'prompt_ready';
+      /** Worker-local CLI spawn counter (increments on every kill/spawn,
+       *  including retries inside one restart sequence); telemetry/fences. */
+      cliGeneration?: number;
+      /** Stable restart-episode token minted once per begin→kill/spawn→
+       *  ready/settled sequence and carried unchanged by that episode's IPC.
+       *  The daemon matches it against the restart hold only within one
+       *  workerGeneration; across worker replacements the generation fence
+       *  supersedes local tokens. 0/absent means an initial worker boot. */
+      episode?: number;
       /** Set ONLY by PTY adapters without an explicit turn_terminal producer
        *  (e.g. Antigravity in default mode) when a started turn finishes at
        *  an idle prompt and releases active turn authority. */
@@ -3812,6 +3835,12 @@ export type WorkerToDaemonBase =
        *  provider answered before this failure — when its prompt cache was last
        *  refreshed. Bounds how long a recovery is worth waiting. */
       providerLastSuccessAtMs?: number;
+      /** `failed` Claude Code terminals only: the turn ended on Claude Code's
+       *  API safety-refusal error frame (services/claude-transcript.ts
+       *  isClaudeRefusalErrorEvent). The error code stays the generic
+       *  `provider_invalid_request`; only an opt-in `quotaFallbackChain`
+       *  `refusal` kind reads this. */
+      safetyRefusal?: true;
       /** `failed` Claude Code terminals only: the transcript's last turn is this
        *  turn's input answered by API errors alone — no tool call, no text. The
        *  next input may cut it out instead of stacking on top (see
@@ -3854,6 +3883,7 @@ export type WorkerToDaemonBase =
   | { type: 'remote_final_acknowledged'; turnId: string; ok: boolean }
   | { type: 'remote_startup_progress'; stage: string | null; turnId?: string; dispatchAttempt?: number }
   | { type: 'remote_turn_notice'; turnId?: string; notice: 'model_slow' | 'model_retrying' }
+  | { type: 'external_authorization_requested'; turnId: string }
   | { type: 'remote_turn_activity'; turnId?: string; kind: string }
   | { type: 'remote_turn_todos'; turnId?: string; todos: import('./adapters/backend/remote-runner-protocol.js').RemoteRunnerTurnTodos }
   | { type: 'remote_usage'; usage: RemoteRunnerUsageReport }

@@ -4,11 +4,18 @@ import {afterEach,beforeEach,describe,it,expect,vi} from 'vitest';
 // 所以让那类探测直接执行，不占用 requestAnimationFrame。
 vi.mock('../src/dashboard/web/deferred-task.js',()=>({afterNextPaint:(task:()=>void)=>{task();return ()=>{};}}));
 import {useWecomConnections} from '../src/dashboard/web/wecom-connections-section.js';
-import {useWecomBotConfiguration} from '../src/dashboard/web/wecom-bot-config.js';
+import {useWecomBotConfiguration,wecomProfilePatch} from '../src/dashboard/web/wecom-bot-config.js';
+import {validateCoreOnlyBotProfile} from '../src/core/core-only-bot-profile.js';
 import {BotModelField} from '../src/dashboard/web/bot-profile-ui.js';
 import {BOT_PROFILE_SHARED_PARTS,BotDefaultsPage} from '../src/dashboard/web/bot-defaults-page.js';
 import {WecomBotDefaultsCard} from '../src/dashboard/web/wecom-bot-defaults-card.js';
 import {publishProviderRoster} from '../src/dashboard/web/provider-roster.js';
+import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {WecomDashboardConfig} from '../src/dashboard/wecom/config.js';
+import {commitWecomConfiguration,type WecomConfig} from '../src/im/wecom/config/config.js';
+import {wecomConfigId} from '../src/im/wecom/config/discovery.js';
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT=true;
 let renderer:TestRenderer.ReactTestRenderer|undefined;
 // 这些用例模拟的是已有企业微信连接的部署：名册（看板快照里的连接数）先说有企业微信，企业微信名单才会去拉。
@@ -19,6 +26,63 @@ function deferred<T>(){let resolve!:(value:T)=>void;const promise=new Promise<T>
 const connection={id:'fixture',label:'Fixture bot',botIdHint:'…fixture',allowedUserCount:1,coreMode:'managed' as const,configuration:'ready' as const,gateway:'stopped' as const,connection:'unknown' as const,ownership:'none' as const,canStart:true,canStop:false};
 const config={editable:true,revision:'r1',displayName:'Fixture bot',cli:'codex',backend:'pty',model:'',workingDirectory:'/workspace/demo',requiresRestart:true};
 describe('provider adapters behind the common bot configuration UI',()=>{
+ it('reports success when worktree notices are re-enabled after real configuration normalization',async()=>{
+  const root=mkdtempSync(join(tmpdir(),'wecom-notice-roundtrip-')),file=join(root,'config.json');
+  try{
+   const initial:WecomConfig={botId:'fixture',secretEnv:'FIXTURE_SECRET',coreUrl:'http://127.0.0.1:19670',allowedUsers:['fixture-user'],
+    managedCore:{cli:'codex',backend:'pty',botId:'local_fixture',port:19670,workingDirectory:root,stateDir:join(root,'state'),
+     botConfig:{defaultWorkingDir:root,defaultWorkingDirAutoWorktree:true,defaultWorkingDirAutoWorktreeNotify:false}}};
+   await commitWecomConfiguration({file,previous:undefined,config:initial});
+   const service=new WecomDashboardConfig(root),id=wecomConfigId(file);
+   let saved=deferred<void>();
+   const writes:Record<string,unknown>[]=[];
+   vi.stubGlobal('fetch',vi.fn(async(url:any,init:any)=>{
+    if(String(url)===`/api/wecom/connections/${id}/config`){
+     if(init?.method==='PATCH'){
+      const body=JSON.parse(init.body);writes.push(body);
+      const result=await service.patch(id,body);saved.resolve();
+      return {status:200,ok:true,json:async()=>result};
+     }
+     return {status:200,ok:true,json:async()=>service.get(id)};
+    }
+    return {status:200,ok:true,json:async()=>({models:[],options:[],items:[]})};
+   }));
+   await mount(React.createElement(WecomBotDefaultsCard,{shared:BOT_PROFILE_SHARED_PARTS,connection:{...connection,id},
+    cliState:{options:[{id:'codex',label:'Codex'}],ttadkModelDefault:'',ttadkModelSuggestions:[]},activeTab:'common',
+    onTabChange:()=>{},onRefresh:()=>{},onAction:()=>{}}));
+   const section=()=>renderer!.root.findByType(BOT_PROFILE_SHARED_PARTS.WorkingDirSection);
+   expect(section().findByProps({'data-input':'autoWorktreeNotify'}).props.checked).toBe(false);
+   for(const enabled of [true,false,true]){
+    saved=deferred<void>();
+    await act(async()=>section().findByProps({'data-input':'autoWorktreeNotify'}).props.onChange({currentTarget:{checked:enabled}}));
+    await act(async()=>{
+     section().findByProps({'data-action':'save-working-dir'}).props.onClick();
+     await saved.promise;
+     for(let tick=0;tick<12;tick++)await Promise.resolve();
+    });
+    const persisted=JSON.parse(readFileSync(file,'utf8')).managedCore;
+    expect(persisted.botConfig?.defaultWorkingDirAutoWorktreeNotify!==false).toBe(enabled);
+    expect(section().findByProps({'data-input':'autoWorktreeNotify'}).props.checked).toBe(enabled);
+    const status=section().findAll(node=>node.props.attr?.['data-status']!==undefined)[0];
+    expect(status.props.status?.ok).toBe(true);
+    expect(persisted).toMatchObject({cli:'codex',backend:'pty',workingDirectory:root});
+   }
+   expect(writes).toHaveLength(3);
+  }finally{
+   await act(async()=>renderer?.unmount());renderer=undefined;
+   rmSync(root,{recursive:true,force:true});
+  }
+ });
+
+ it('carries explicit worktree notice preferences through the shared provider save and preserves omissions',()=>{
+  const body={mode:'default',workingDir:'/repo',autoWorktree:true};
+  expect(wecomProfilePatch('working-dir-mode',body).botConfig).not.toHaveProperty('defaultWorkingDirAutoWorktreeNotify');
+  for(const enabled of [false,true]){
+   const patch=wecomProfilePatch('working-dir-mode',{...body,autoWorktreeNotify:enabled});
+   expect(validateCoreOnlyBotProfile(patch.botConfig)).toMatchObject({defaultWorkingDirAutoWorktreeNotify:enabled});
+  }
+  expect(()=>validateCoreOnlyBotProfile({defaultWorkingDirAutoWorktreeNotify:'false'})).toThrow();
+ });
  it('deduplicates lifecycle requests synchronously and refreshes actual state without inferring authentication',async()=>{
   let observed!:ReturnType<typeof useWecomConnections>;const waiting=deferred<{ok:boolean;status:number}>(),action=vi.fn(()=>waiting.promise),list=vi.fn().mockResolvedValueOnce({status:200,body:{connections:[connection]}}).mockResolvedValue({status:200,body:{connections:[{...connection,gateway:'starting',connection:'connecting',canStart:false,canStop:true}]}});
   const client={list,action};function StableProbe(){observed=useWecomConnections({client});return null;}

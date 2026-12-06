@@ -6,12 +6,16 @@ import { fileURLToPath } from 'node:url';
 import type { CliAdapter, CliId } from '../adapters/cli/types.js';
 import { decorateResumeForCliLaunchMode } from '../core/cli-launch-mode.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
+import { withResumeCommandEnv } from '../adapters/cli/resume-command-env.js';
+import { getBot } from '../bot-registry.js';
+import { config } from '../config.js';
 import { localTerminalCapable } from '../core/local-terminal-opener.js';
 import type { DaemonSession } from '../core/types.js';
 import { getSessionPersistentBackendType, persistentBackendTargetForSession } from '../core/persistent-backend.js';
 import { readGlobalConfig, type LocalCliOpenMode } from '../global-config.js';
 import { resolveCliSpawn } from '../core/self-spawn.js';
 import { probeHcAvailability } from '../setup/ensure-hc.js';
+import { qoderLocalResumeConfigDirForSession } from './qoder-launch-home.js';
 
 export const LOCAL_CLI_IDS = [
   'claude-code',
@@ -37,6 +41,7 @@ export const LOCAL_CLI_IDS = [
   'zcode',
   'doubao',
   'codebuddy',
+  'qodercli',
 ] as const satisfies readonly CliId[];
 
 export type LocalCliId = typeof LOCAL_CLI_IDS[number];
@@ -67,6 +72,7 @@ const RESUME_COMMAND_PREFIXES: Record<Exclude<LocalCliId, 'oh-my-pi'>, string> =
   'zcode': 'zcode --resume',
   'doubao': 'doubao --resume',
   'codebuddy': 'codebuddy --resume',
+  'qodercli': 'qodercli --resume',
 };
 
 type AdoptedMetadata = NonNullable<DaemonSession['adoptedFrom']> | NonNullable<DaemonSession['session']['adoptedFrom']>;
@@ -89,7 +95,9 @@ export type LocalCliPreflightResult = LocalCliOpenResult;
 export interface LocalCliOpenerDeps {
   platform?: NodeJS.Platform;
   mode?: LocalCliOpenMode;
-  adapterFactory?: (cliId: LocalCliId) => Pick<CliAdapter, 'buildResumeCommand'>;
+  adapterFactory?: (
+    cliId: LocalCliId,
+  ) => Pick<CliAdapter, 'buildResumeCommand' | 'buildResumeCommandEnv' | 'buildResumeCommandEnvUnset'>;
   runOsascript?: (args: string[]) => Promise<{ ok: boolean; stderr?: string }>;
   /** Launch-Services fallback: opens a .command file with a terminal app.
    *  Used when AppleScript is blocked by missing Automation permission
@@ -219,6 +227,20 @@ function quoteKnownResumeCommand(cliId: LocalCliId, raw: string): string | null 
     const decode = (token: string): string => token.slice(1, -1).split("'\\''").join("'");
     const dir = decode(match[2]);
     return decode(match[1]) && isAbsolute(dir) && shellQuote(dir) === match[2] ? raw : null;
+  }
+  if (cliId === 'qodercli') {
+    const quoted = String.raw`'(?:[^']|'\\'')*'`;
+    const quotedMatch = new RegExp(`^qodercli --resume([= ])(${quoted})(?![\\s\\S])`).exec(raw);
+    if (quotedMatch) {
+      const sid = quotedMatch[2].slice(1, -1).split("'\\''").join("'");
+      return sid && shellQuote(sid) === quotedMatch[2] ? raw : null;
+    }
+    const spacePrefix = `${RESUME_COMMAND_PREFIXES.qodercli} `;
+    if (!raw.startsWith(spacePrefix)) return null;
+    const sid = raw.slice(spacePrefix.length).trim();
+    // Reject malformed/trailing-payload single-quoted forms (e.g. `'sid'; pwn`).
+    if (!sid || sid.startsWith("'")) return null;
+    return `${RESUME_COMMAND_PREFIXES.qodercli} ${shellQuote(sid)}`;
   }
   const prefix = `${RESUME_COMMAND_PREFIXES[cliId]} `;
   if (!raw.startsWith(prefix)) return null;
@@ -400,7 +422,53 @@ function buildLocalCliResumeCommand(
   const launchMode = ds.session.cliLaunchMode ?? ds.initConfig?.cliLaunchMode;
   const decoratedResumeCommand = decorateResumeForCliLaunchMode(resumeCommand, launchMode);
 
-  return { ok: true, command: `cd ${shellQuote(workingDir)} && ${decoratedResumeCommand}` };
+  let botCfg: {
+    env?: Record<string, string>;
+    envUnset?: readonly string[];
+    wrapperCli?: string;
+    readIsolation?: boolean;
+  } | undefined;
+  try { botCfg = getBot(ds.larkAppId).config; } catch { /* tests / deregistered bot */ }
+  const skipBotSet = !!(ds.session.cliLaunchSnapshot || ds.session.cliInstanceBinding);
+  const configuredEnv = ds.initConfig?.env ?? (skipBotSet ? undefined : botCfg?.env);
+  const configuredEnvUnset = ds.initConfig?.envUnset ?? botCfg?.envUnset;
+  const sessionDataDir = process.env.SESSION_DATA_DIR ?? config.session.dataDir;
+  const localQoderHome = cliId === 'qodercli'
+    ? qoderLocalResumeConfigDirForSession({
+        larkAppId: ds.larkAppId,
+        session: ds.session,
+        initConfig: ds.initConfig,
+        cliId,
+        // Uniform live-bot fallback across all three surfaces; the resolver
+        // honors explicit initConfig.readIsolation:false precedence itself.
+        botReadIsolation: botCfg?.readIsolation,
+        botWrapperCli: botCfg?.wrapperCli,
+        sessionDataDir,
+        env: configuredEnv,
+        envUnset: configuredEnvUnset,
+        // Use the same adopt-aware id/cwd the raw resume command and `cd` use.
+        cliSessionIdOverride: nativeResumeId(ds),
+        workingDirOverride: workingDir,
+      })
+    : undefined;
+  // A redirected Qoder session with an unsafe path chain or no conclusively
+  // valid target must not emit an exact-resume against the host default root.
+  if (localQoderHome === null) {
+    return fail('missing_resume_id', 'Qoder isolated resume root is unavailable or unsafe; exact resume suppressed.');
+  }
+  const envOpts = {
+    env: localQoderHome
+      ? { ...configuredEnv, QODER_CONFIG_DIR: localQoderHome }
+      : configuredEnv,
+    envUnset: configuredEnvUnset,
+  };
+  const finalResumeCommand = withResumeCommandEnv(
+    decoratedResumeCommand,
+    adapter.buildResumeCommandEnv?.(envOpts),
+    adapter.buildResumeCommandEnvUnset?.(envOpts),
+  );
+
+  return { ok: true, command: `cd ${shellQuote(workingDir)} && ${finalResumeCommand}` };
 }
 
 /** Pure preflight for local CLI opening. It performs the same attach/resume

@@ -644,10 +644,35 @@ export type ClaudeTerminalOutcome =
      *  request may be retried (gateway "available at", Retry-After, "try
      *  again in 30s"). Absent when it names no usable time. */
     retryAtMs?: number;
+    /** The failure is Claude Code's API safety-refusal frame
+     *  ({@link isClaudeRefusalErrorEvent}). The error code stays the generic
+     *  one; only an opt-in quota fallback chain reads this. */
+    safetyRefusal?: true;
   }
   | { status: 'ambiguous'; errorCode: string; retryable: false }
   | { status: 'cancelled'; errorCode: 'user_interrupted'; retryable: false }
   | { status: 'rate_limited'; errorCode: 'provider_rate_limited'; retryable: false };
+
+/**
+ * Claude Code's own structured record of a turn ending on an API safety
+ * refusal: the assistant error frame it writes when the stream stops with
+ * `stop_reason: "refusal"` and no fallback retry runs, either because none is
+ * configured or because its own fallback model refused too. Same predicate
+ * Claude Code applies to its turn result:
+ *
+ *     {"type":"assistant","isApiErrorMessage":true,"error":"invalid_request",
+ *      "message":{"stop_reason":"refusal","stop_details":{"category":"cyber",…},…}}
+ *
+ * A refusal its fallback retried leaves a `system/model_refusal_fallback`
+ * record instead, and a model answering "I can't help with that" in text is an
+ * ordinary reply; neither matches. A gateway that rewrites the refusal into a
+ * plain API error drops `stop_reason` and does not match either.
+ */
+export function isClaudeRefusalErrorEvent(ev: TranscriptEvent | null | undefined): boolean {
+  if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev) || ev.isSidechain === true) return false;
+  return ev.isApiErrorMessage === true && hasTranscriptRole(ev, 'assistant')
+    && ev.message?.stop_reason === 'refusal';
+}
 
 function normalizedApiErrorCode(ev: TranscriptEvent): string {
   return String(ev.error ?? '').trim().toLowerCase();
@@ -716,6 +741,11 @@ export function classifyClaudeTerminalEvent(
     };
   }
   if (ev.isApiErrorMessage === true) {
+    // Before the generic 4xx branch, with the code that branch gives the
+    // frame's `invalid_request`: callers that predate the flag see no change.
+    if (isClaudeRefusalErrorEvent(ev)) {
+      return { status: 'failed', errorCode: 'provider_invalid_request', retryable: false, safetyRefusal: true };
+    }
     const code = normalizedApiErrorCode(ev);
     const status = ev.apiErrorStatus;
     if (code.includes('auth') || status === 401 || status === 407) {

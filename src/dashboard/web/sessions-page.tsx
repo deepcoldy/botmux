@@ -63,8 +63,10 @@ import {
   cssToken,
   filterSessionRows,
   hasActiveSessionFilters,
-  normalizeStatusFilterForView,
-  SESSION_STATUS_ANY,
+  SESSION_SCOPE_ANY,
+  SESSION_SCOPE_OPEN,
+  SESSION_SCOPE_RESIDENT,
+  resolveSessionScope,
   type SessionRowFilters,
   fetchPickerBots,
   formatTokenCount,
@@ -152,7 +154,7 @@ type ChatFilterOption = { value: string; label: string };
 type SessionLinkState = { id: string; state: 'loading' | 'unavailable' | 'failed' };
 
 function initialFilters(q: string, showUnknownChats: boolean): FiltersState {
-  return { q, status: '', adopt: '', bot: '', chat: '', cli: '', showUnknownChats };
+  return { q, scope: '', status: '', adopt: '', bot: '', chat: '', cli: '', showUnknownChats };
 }
 
 /**
@@ -780,6 +782,7 @@ function LocateButton(props: { row: any; locateSession: (row: any) => Promise<bo
  *  复用全站的 DropdownMenu（自绘弹层 + 视口内定位 + 可搜索），不再用原生 <select>。 */
 function FilterChip(props: {
   name: string;
+  className?: string;
   value: string;
   options: ChatFilterOption[];
   allLabel: string;
@@ -790,7 +793,7 @@ function FilterChip(props: {
   const active = props.value !== '' && !!current;
   return (
     <DropdownMenu
-      className={`sessions-filter-chip${active ? ' is-active' : ''}`}
+      className={`sessions-filter-chip ${props.className ?? ''}${active ? ' is-active' : ''}`}
       ariaLabel={props.name}
       label={active ? `${props.name}${ui.locale === 'zh' ? '：' : ': '}${current!.label}` : props.name}
       value={props.value}
@@ -834,16 +837,20 @@ function SessionsFilters(props: {
   setFilters: (updater: (prev: FiltersState) => FiltersState) => void;
 }): React.JSX.Element {
   const { filters, setFilters } = props;
-  // 看板恒保留已关闭会话（给「已完成」列），状态下拉里「全部」本就含已关闭，
-  // 不再提供与默认项完全等价的「全部（含已关闭）」；默认项文案也按视图区分。
-  const kanbanKeepsClosed = props.viewMode === 'kanban';
-  const statusOptions: ChatFilterOption[] = [
-    ...SESSION_STATUS_OPTIONS.map(status => ({ value: status, label: statusFilterLabel(status) })),
-    ...(kanbanKeepsClosed ? [] : [{ value: SESSION_STATUS_ANY, label: t('sessions.filters.statusAnyInclClosed') }]),
+  const scopeName = t('sessions.filters.runtimeGroup');
+  const scopeOptions: ChatFilterOption[] = [
+    { value: SESSION_SCOPE_OPEN, label: t('sessions.filters.scopeOpen') },
+    { value: SESSION_SCOPE_RESIDENT, label: t('sessions.filters.scopeResident') },
+    { value: 'dormant', label: t('sessions.status.dormant') },
+    { value: 'closed', label: t('sessions.status.closed') },
+    { value: SESSION_SCOPE_ANY, label: t('sessions.filters.statusAnyInclClosed') },
   ];
+  const effectiveScope = resolveSessionScope(filters.scope, props.viewMode === 'kanban');
+  const currentScope = scopeOptions.find(option => option.value === effectiveScope)?.label;
+  const statusOptions = SESSION_STATUS_OPTIONS.map(status => ({ value: status, label: statusFilterLabel(status) }));
   const cliOptions: ChatFilterOption[] = CLI_FILTER_OPTIONS.map(cli => ({ value: cli, label: cli }));
   const adoptOptions = sessionSourceFilterOptions(props.showProviderSources === true);
-  const set = (key: 'status' | 'bot' | 'chat' | 'cli' | 'adopt') => (value: string) =>
+  const set = (key: 'scope' | 'status' | 'bot' | 'chat' | 'cli' | 'adopt') => (value: string) =>
     setFilters(prev => ({ ...prev, [key]: value }));
   const hasActive = hasActiveSessionFilters(filters);
 
@@ -860,7 +867,23 @@ function SessionsFilters(props: {
         }}
       />
       <div className="sessions-filter-chips" role="group" aria-label={t('sessions.filters.title')}>
-        <FilterChip name={t('sessions.status')} value={filters.status} options={statusOptions} allLabel={kanbanKeepsClosed ? t('sessions.filters.all') : t('sessions.filters.statusOpen')} onChange={set('status')} />
+        <DropdownMenu
+          className={`sessions-filter-chip sessions-scope-filter${filters.scope ? ' is-active' : ''}`}
+          ariaLabel={scopeName}
+          label={filters.scope ? `${scopeName}${ui.locale === 'zh' ? '：' : ': '}${currentScope}` : scopeName}
+          value={effectiveScope}
+          options={scopeOptions}
+          onChange={set('scope')}
+          notifyOnReselect
+        />
+        <FilterChip
+          className="sessions-status-filter"
+          name={t('sessions.filters.taskGroup')}
+          value={filters.status}
+          options={statusOptions}
+          allLabel={t('sessions.filters.all')}
+          onChange={set('status')}
+        />
         <FilterChip name={t('sessions.filters.bot')} value={filters.bot} options={props.botOptions} allLabel={t('sessions.filters.all')} searchable onChange={set('bot')} />
         <FilterChip name={t('sessions.location')} value={filters.chat} options={props.chatOptions} allLabel={t('sessions.filters.all')} searchable onChange={set('chat')} />
         <FilterChip name={t('sessions.cli')} value={filters.cli} options={cliOptions} allLabel={t('sessions.filters.all')} searchable onChange={set('cli')} />
@@ -1713,6 +1736,7 @@ export function SessionDetailsDrawer(props: {
             <p><b>{t('sessions.bot')}:</b> {botDisplayName(row)} · <b>{t('sessions.cli')}:</b> {sessionCliDisplayName(row)}</p>
             {row.entryAgent && <p><b>{t('sessions.entryAgent')}:</b>{' '}
               {row.entryAgent.kind === 'template' ? t('entryAgent.template', { name: row.entryAgent.agentId }) : row.entryAgent.selectionKey}
+              {row.entryAgentHit?.entryAlias && <> · {t('entryAgent.explicit')} {row.entryAgentHit.entryAlias}</>}
               {row.entryAgentHit && <> · {row.entryAgentHit.source === 'webhook'
                 ? row.entryAgentHit.connectorId : t('entryAgent.feishu')}{row.entryAgentHit.model && <> · {row.entryAgentHit.model}</>}</>}
             </p>}
@@ -2523,8 +2547,9 @@ export function SessionsPage(): React.JSX.Element {
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [hiddenColumns, setHiddenColumns] = useState<Set<string>>(() => new Set(readStoredHiddenTableColumns(windowStorage())));
   const [viewMode, setViewMode] = useState<SessionsViewMode>(() => readStoredSessionsViewMode(windowStorage()));
-  const mayShowClosed = filters.status === 'closed' || filters.status === SESSION_STATUS_ANY
-    || (viewMode === 'kanban' && filters.status === '');
+  const effectiveScope = resolveSessionScope(filters.scope, viewMode === 'kanban');
+  // 已关闭行的任务态固定为 closed；任务筛选非空时，它们不可能进入结果。
+  const mayShowClosed = filters.status === '' && (effectiveScope === 'closed' || effectiveScope === SESSION_SCOPE_ANY);
   useClosedHistorySearch(bootstrapped && closedCursor !== null && mayShowClosed ? filters.q : '', undefined, null);
   const [tableLimit, setTableLimit] = useState(TABLE_PAGE_SIZE);
   const viewStageInitialRef = useRef(true);
@@ -2625,17 +2650,28 @@ export function SessionsPage(): React.JSX.Element {
   }, [chatOptions, filters.chat]);
 
   const rows = useMemo(() => (
-    // 看板要留着已关闭会话给「已完成」列；表格默认只看未关闭的（状态选「全部（含已关闭）」才带上）。
+    // 范围与任务状态取交集；默认看板含已关闭，默认表格只看未关闭。
     filterSessionRows(storeRows, filters, { keepClosed: viewMode === 'kanban' })
       .sort((a, b) => compareRows(a, b, sortKey, sortDir))
   ), [filters, revision, sortDir, sortKey, storeRows, viewMode]);
-  const runtimeCounts = useMemo(() => sessionRuntimeCounts(storeRows), [storeRows]);
+  // 统计忽略会话范围，但保留任务状态及其它条件，数量就是点击胶囊后的匹配数。
+  const runtimeCounts = useMemo(() => sessionRuntimeCounts(
+    filterSessionRows(storeRows, { ...filters, scope: SESSION_SCOPE_OPEN }, { keepClosed: true }),
+  ), [filters, revision, storeRows]);
+  const selectRuntimeScope = (scope: string): void => {
+    setFilters(prev => ({
+      ...prev,
+      scope: resolveSessionScope(prev.scope, viewMode === 'kanban') === scope ? SESSION_SCOPE_OPEN : scope,
+    }));
+  };
 
   // 看板只放「还在手上」的会话：休眠会话（进程已退出、等下条消息冷恢复）动辄几千个，
   // 全铺上去既看不过来、又让看板卡顿。手动拖进过某列的休眠会话例外，照旧留在原列。
-  // 明确筛了「休眠」状态时也照常显示，否则筛选结果会是一块空板。
+  // 显式选择会话范围时不再收起，保证胶囊对应的会话可达；列内分页仍限制渲染数量。
   const { kanbanRows, dormantOffBoard } = useMemo(() => {
-    if (viewMode !== 'kanban' || filters.status === 'dormant') return { kanbanRows: rows, dormantOffBoard: 0 };
+    if (viewMode !== 'kanban' || filters.scope !== '') {
+      return { kanbanRows: rows, dormantOffBoard: 0 };
+    }
     const onBoard: SessionRow[] = [];
     let off = 0;
     for (const row of rows) {
@@ -2643,7 +2679,7 @@ export function SessionsPage(): React.JSX.Element {
       else onBoard.push(row);
     }
     return { kanbanRows: onBoard, dormantOffBoard: off };
-  }, [filters.status, rows, viewMode]);
+  }, [filters.scope, filters.status, rows, viewMode]);
 
   useEffect(() => {
     setTableLimit(TABLE_PAGE_SIZE);
@@ -3201,11 +3237,6 @@ export function SessionsPage(): React.JSX.Element {
     if (next === viewMode) return;
     setViewMode(next);
     writeStoredSessionsViewMode(windowStorage(), next);
-    // 看板下「全部（含已关闭）」没有对应选项，切过去时归一化，避免状态芯片悬空。
-    setFilters(prev => {
-      const status = normalizeStatusFilterForView(prev.status, next === 'kanban');
-      return status === prev.status ? prev : { ...prev, status };
-    });
   };
   // 表格表头排序与筛选条排序下拉共用同一套 state 切换逻辑。
   const handleSort = useCallback((key: string) => {
@@ -3216,7 +3247,7 @@ export function SessionsPage(): React.JSX.Element {
     }
   }, [sortKey]);
   const showDormantInTable = useCallback(() => {
-    setFilters(prev => ({ ...prev, status: '' }));
+    setFilters(prev => ({ ...prev, scope: SESSION_SCOPE_OPEN }));
     setViewMode('table');
     writeStoredSessionsViewMode(windowStorage(), 'table');
   }, []);
@@ -3378,10 +3409,24 @@ export function SessionsPage(): React.JSX.Element {
         </div>
       ) : null}
 
-      <div className="session-runtime-stats" aria-live="polite">
-        <span><b>{runtimeCounts.logical}</b>{t('sessions.runtime.logical')}</span>
-        <span><b>{runtimeCounts.resident}</b>{t('sessions.runtime.resident')}</span>
-        <span><b>{runtimeCounts.dormant}</b>{t('sessions.runtime.dormant')}</span>
+      <div className="session-runtime-stats" role="group" aria-label={t('sessions.filters.runtimeGroup')} aria-live="polite">
+        {([
+          ['logical', SESSION_SCOPE_OPEN],
+          ['resident', SESSION_SCOPE_RESIDENT],
+          ['dormant', 'dormant'],
+        ] as const).map(([kind, scope]) => (
+          <button
+            key={kind}
+            type="button"
+            data-runtime-filter={kind}
+            aria-pressed={effectiveScope === scope}
+            title={t(`sessions.runtime.${kind}Hint`)}
+            onClick={() => selectRuntimeScope(scope)}
+          >
+            <span className="session-runtime-check" aria-hidden="true">✓</span>
+            <b>{runtimeCounts[kind]}</b>{t(`sessions.runtime.${kind}`)}
+          </button>
+        ))}
       </div>
 
       <SessionsFilters
@@ -3411,6 +3456,7 @@ export function SessionsPage(): React.JSX.Element {
           </button>
         </div>
       ) : null}
+      {bootstrapped ? <p className="sessions-result-count" role="status">{t('sessions.runtime.matching', { count: rows.length })}</p> : null}
       <BulkBar
         // The close action operates on the closeable subset (runBulkClose
         // filters selectedRows by capability), so the button stays available
@@ -3438,7 +3484,27 @@ export function SessionsPage(): React.JSX.Element {
         data-view={viewMode}
       >
         {!bootstrapped ? <SessionsSkeleton /> : null}
-        {bootstrapped && viewMode === 'table' ? (
+        {bootstrapped && rows.length === 0 ? (
+          <div className="sessions-filter-empty" role="status">
+            <p>{t(filters.scope === 'dormant' ? 'sessions.runtime.dormantEmpty' : 'sessions.empty')}</p>
+            {effectiveScope !== SESSION_SCOPE_OPEN ? (
+              <button type="button" onClick={() => setFilters(prev => ({ ...prev, scope: SESSION_SCOPE_OPEN }))}>
+                {t('sessions.runtime.showOpen')}
+              </button>
+            ) : null}
+            {filters.status ? (
+              <button type="button" onClick={() => setFilters(prev => ({ ...prev, status: '' }))}>
+                {t('sessions.runtime.clearTaskStatus')}
+              </button>
+            ) : null}
+            {filters.q || filters.status || filters.bot || filters.chat || filters.cli || filters.adopt ? (
+              <button type="button" onClick={() => setFilters(prev => ({ ...clearSessionFilters(prev), q: '' }))}>
+                {t('sessions.runtime.clearSearchFilters')}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+        {bootstrapped && rows.length > 0 && viewMode === 'table' ? (
         <SessionsTable
           rows={rows}
           limit={tableLimit}
@@ -3460,7 +3526,7 @@ export function SessionsPage(): React.JSX.Element {
         />
         ) : null}
 
-        {bootstrapped && viewMode === 'kanban' ? (
+        {bootstrapped && rows.length > 0 && viewMode === 'kanban' ? (
         <div
           id="sessions-kanban"
           ref={setKanbanHost}

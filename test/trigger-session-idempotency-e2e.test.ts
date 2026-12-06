@@ -137,6 +137,18 @@ describe('triggerSessionTurn — idempotency dispatch (real stores)', () => {
     expect(mockForkWorker).toHaveBeenCalledTimes(1); // still ONE fork
   });
 
+  it('replays an accepted key after alias removal and refuses a fresh delivery', async () => {
+    const deps = { larkAppId: APP, activeSessions: new Map() };
+    const first = await triggerSessionTurn(freshAsyncReq('accepted'), deps);
+    const revoked = { ...deps, connectorAgent: { kind: 'template-replay-only' as const } };
+    expect(await triggerSessionTurn(freshAsyncReq('accepted'), revoked)).toMatchObject({
+      idempotent: true, target: { sessionId: first.target!.sessionId },
+    });
+    expect(await triggerSessionTurn(freshAsyncReq('fresh'), revoked)).toMatchObject({ ok: false, errorCode: 'bad_request' });
+    expect(mockForkWorker).toHaveBeenCalledTimes(1);
+    expect(idempotencyStore.lookup(APP, 'fresh')).toBeUndefined();
+  });
+
   it('same key + DIFFERENT payload → 409 idempotency_conflict, no second fork', async () => {
     await triggerSessionTurn(freshAsyncReq('k-3', 'payload A'), { larkAppId: APP, activeSessions: new Map() });
     const conflict = await triggerSessionTurn(freshAsyncReq('k-3', 'payload B'), { larkAppId: APP, activeSessions: new Map() });

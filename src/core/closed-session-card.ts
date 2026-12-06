@@ -1,6 +1,7 @@
 import { getBot } from '../bot-registry.js';
 import { config } from '../config.js';
 import { isolatedAtomcodeHomeForSession } from '../services/atomcode-launch-home.js';
+import { qoderLocalResumeConfigDirForSession } from '../services/qoder-launch-home.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import { withResumeCommandEnv } from '../adapters/cli/resume-command-env.js';
 import { resolveCliRuntime, runtimePathOverride } from '../adapters/cli/runtime.js';
@@ -120,10 +121,33 @@ export function buildClosedSessionCard(
             sessionDataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
           }))
         : null;
+      const localQoderHome = closedCliId === 'qodercli'
+        ? qoderLocalResumeConfigDirForSession({
+            larkAppId,
+            session,
+            initConfig: live?.initConfig,
+            cliId: closedCliId,
+            // Always pass the live bot fallback; the resolver honors an explicit
+            // initConfig.readIsolation:false precedence itself.
+            botReadIsolation: botCfg.readIsolation,
+            botWrapperCli: botCfg.wrapperCli,
+            sessionDataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
+            env: configuredEnv,
+            envUnset: live?.initConfig?.envUnset ?? botCfg.envUnset,
+            // Probes must use the same id/cwd the printed resume command uses.
+            cliSessionIdOverride: session.cliSessionId,
+            workingDirOverride: live?.workingDir ?? session.workingDir,
+          })
+        : undefined;
+      // No valid target in either the isolated or legacy host store: do not
+      // claim that an exact native resume is available against an empty root.
+      if (localQoderHome === null) return null;
       const envOpts = {
         env: localResumeDataDir
           ? { ...configuredEnv, ATOMCODE_HOME: localResumeDataDir }
-          : configuredEnv,
+          : localQoderHome
+            ? { ...configuredEnv, QODER_CONFIG_DIR: localQoderHome }
+            : configuredEnv,
         envUnset: live?.initConfig?.envUnset ?? botCfg.envUnset,
       };
       return withResumeCommandEnv(

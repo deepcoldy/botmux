@@ -1,5 +1,6 @@
 import { hasDutyPublishPermission, isDutyTurn } from '../../src/utils/duty-turn.js';
 import { ActiveTurnAuthority } from '../../src/core/active-turn-authority.js';
+import { PiSubmitReadyGate, isPiSubmitReadyEvent, shouldArmPiSubmitReadyGate } from '../../src/adapters/cli/pi-submit-ready.js';
 import { PurgeContinuationLease } from '../../src/services/image-purge-recovery.js';
 import { parseTestMsEnv } from '../../src/utils/timing.js';
 import { captureTraexPromptCheckpoint, inspectTraexFailedPrompt, withTraexFailedPrompt } from '../../src/services/traex-prompt-checkpoint.js';
@@ -73,7 +74,7 @@ import { readNativeReasoningFooter } from '../../src/utils/native-reasoning-foot
 import { readGrokRuntimeObservation } from '../../src/services/grok-runtime-observer.js';
 import { ClaudeEffortObserver } from '../../src/services/claude-effort-observer.js';
 import { TerminalEffortChoiceTracker } from '../../src/services/terminal-effort-choice.js';
-import { shouldSkipAtomcodeScratchResumeProbe } from '../../src/services/atomcode-sessions.js';
+import { shouldSkipScratchResumeProbe } from '../../src/services/atomcode-sessions.js';
 import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel } from '../../src/core/model-removal-interrupt.js';
 import { takeCodexModelPinApply } from '../../src/core/worker-launch-model.js';
 import { CODEX_MODEL_UNAVAILABLE_ERROR_CODE } from '../../src/services/codex-transcript.js';
@@ -480,6 +481,11 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
   const resolve = (key: string | symbol): unknown => {
     if (key in scope) return scope[key as string];
     if (key === 'activeTurnAuthority') return scope.activeTurnAuthority ??= new ActiveTurnAuthority();
+    // Non-startup fixtures retain a real, unarmed per-spawn Pi gate.
+    if (key === 'piSubmitReadyGate') return scope.piSubmitReadyGate ??= new PiSubmitReadyGate();
+    if (key === 'PiSubmitReadyGate') return PiSubmitReadyGate;
+    if (key === 'isPiSubmitReadyEvent') return isPiSubmitReadyEvent;
+    if (key === 'shouldArmPiSubmitReadyGate') return shouldArmPiSubmitReadyGate;
     if (key === 'ClaudePermissionNoticeTracker') return ClaudePermissionNoticeTracker;
     if (key === 'captureClaudePermissionNoticeScreen' || key === 'settleTimeoutRestartBeforeFlush' || key === 'settleRestartAtFirstPrompt' || key === 'retireStartedCarryForConfirmedPrompt') {
       if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
@@ -646,7 +652,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // #4103 made spawnCliBody call this atomcode predicate; the extracted
     // function's free variable must resolve to the real pure implementation
     // (returns false for non-atomcode cli ids such as the TraeX gate tests).
-    if (key === 'shouldSkipAtomcodeScratchResumeProbe') return shouldSkipAtomcodeScratchResumeProbe;
+    if (key === 'shouldSkipScratchResumeProbe') return shouldSkipScratchResumeProbe;
     // #3952 added model-removal evidence calls inside emitReadyCodexTurns /
     // handleExactTurnInterrupt; extracted-function harnesses resolve the real
     // pure policy instead of falling back to an undefined global.

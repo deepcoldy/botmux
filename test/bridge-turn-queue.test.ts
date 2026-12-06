@@ -5739,3 +5739,138 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
     expect(q.getOpenTurnEvidence(head).activitySeq).toBe(before);
   });
 });
+
+describe('BridgeTurnQueue API safety refusal terminal', () => {
+  // The shape Claude Code writes when a turn ends on a refusal it does not
+  // retry: an API-error frame carrying the stream's `stop_reason`.
+  const refusalFrame = (uuid: string): TranscriptEvent => ({
+    type: 'assistant', uuid, timestamp: '2026-12-05T10:00:05.000Z',
+    isApiErrorMessage: true, error: 'invalid_request',
+    message: {
+      role: 'assistant', model: '<synthetic>', stop_reason: 'refusal',
+      stop_details: { category: 'cyber', explanation: null },
+      content: [{ type: 'text', text: "API Error: Claude Code can't help with this. Start a new session to continue." }],
+    } as any,
+  });
+  const reply = (uuid: string, text: string): TranscriptEvent => ({
+    type: 'assistant', uuid, timestamp: '2026-12-05T10:00:09.000Z',
+    message: { role: 'assistant', model: 'claude-opus-4-8', stop_reason: 'end_turn', content: [{ type: 'text', text }] },
+  });
+  const duration = (uuid: string): TranscriptEvent => ({ type: 'system', subtype: 'turn_duration', uuid });
+
+  it('ends the turn as a non-retryable refusal failure', () => {
+    const q = new BridgeTurnQueue();
+    q.mark('t1');
+    q.ingest([user('u1'), refusalFrame('r1'), duration('d1')]);
+    const [failed] = q.drainEmittable({ explicitTerminalOnly: true });
+    expect(failed.turnId).toBe('t1');
+    expect(failed.assistantUuids).toEqual([]);
+    expect(failed.terminalOutcome).toEqual({ status: 'failed', errorCode: 'provider_invalid_request', retryable: false, safetyRefusal: true });
+  });
+
+  it('completes a turn whose refusal Claude Code itself retried on a fallback model', () => {
+    const q = new BridgeTurnQueue();
+    q.mark('t1');
+    q.ingest([
+      user('u1'),
+      {
+        type: 'system', subtype: 'model_refusal_fallback', uuid: 'fb1', timestamp: '2026-12-05T10:00:05.000Z',
+        originalModel: 'claude-fable-5-1[1m]', fallbackModel: 'claude-opus-4-8[1m]', trigger: 'refusal',
+        apiRefusalCategory: 'cyber',
+      } as TranscriptEvent,
+      reply('a1', 'Fixed the login error.'),
+      duration('d1'),
+    ]);
+    const [done] = q.drainEmittable({ explicitTerminalOnly: true });
+    expect(done.terminalOutcome).toEqual({ status: 'completed' });
+  });
+
+  it('completes a turn where the model declined in an ordinary reply', () => {
+    const q = new BridgeTurnQueue();
+    q.mark('t1');
+    q.ingest([user('u1'), reply('a1', "I can't help with that request."), duration('d1')]);
+    const [done] = q.drainEmittable({ explicitTerminalOnly: true });
+    expect(done.terminalOutcome).toEqual({ status: 'completed' });
+  });
+});
+
+describe('BridgeTurnQueue safety refusal, recorded shapes (Claude Code 2.1.299–2.1.332)', () => {
+  // De-identified from real transcripts: Claude Code first retries a refused
+  // reply once on the same model (a notice plus a meta user record), and only
+  // when that is refused too writes model_refusal_no_fallback and the
+  // synthetic error frame that ends the turn.
+  const ts = (s: number) => `2026-10-16T01:59:${String(s).padStart(2, '0')}.000Z`;
+  const plainRefusal = (uuid: string, s: number): TranscriptEvent => ({
+    type: 'assistant', uuid, timestamp: ts(s), requestId: `req_${uuid}`,
+    message: {
+      role: 'assistant', model: 'claude-opus-5-5', stop_reason: 'refusal',
+      stop_details: { type: 'refusal', category: 'cyber', explanation: null },
+      content: [{ type: 'thinking', thinking: '…', signature: 'sig' }],
+    } as any,
+  } as TranscriptEvent);
+  const continueOnce = (n: number, s: number): TranscriptEvent[] => [
+    {
+      type: 'system', subtype: 'informational', uuid: `notice-${n}`, timestamp: ts(s), level: 'notice',
+      content: "Opus's safeguards stopped the response above · continuing once with that noted",
+    } as TranscriptEvent,
+    {
+      type: 'user', uuid: `meta-${n}`, timestamp: ts(s), isMeta: true,
+      message: { role: 'user', content: 'Your response above was stopped by a safety classifier.' },
+    },
+  ];
+  const noFallback = (s: number): TranscriptEvent => ({
+    type: 'system', subtype: 'model_refusal_no_fallback', uuid: 'nofb', timestamp: ts(s), level: 'warning',
+    originalModel: 'Opus', apiRefusalCategory: 'cyber', refusedUserMessageUuid: null, content: '…',
+  } as TranscriptEvent);
+  const syntheticFrame = (s: number, stopDetails = true): TranscriptEvent => ({
+    type: 'assistant', uuid: 'synthetic', timestamp: ts(s), isApiErrorMessage: true, error: 'invalid_request',
+    message: {
+      role: 'assistant', model: '<synthetic>', stop_reason: 'refusal',
+      ...(stopDetails ? { stop_details: { type: 'refusal', category: 'cyber', explanation: null } } : {}),
+      content: [{ type: 'text', text: "API Error: Claude Code can't help with this." }],
+    } as any,
+  });
+  const answer = (s: number): TranscriptEvent => ({
+    type: 'assistant', uuid: 'answer', timestamp: ts(s),
+    message: { role: 'assistant', model: 'claude-opus-5-5', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done.' }] },
+  });
+  const duration = (s: number): TranscriptEvent => ({ type: 'system', subtype: 'turn_duration', uuid: 'dur', timestamp: ts(s) });
+
+  /** Feed one record at a time and drain after each, as the worker does. */
+  function play(events: TranscriptEvent[], opts: { explicitTerminalOnly?: boolean }) {
+    const q = new BridgeTurnQueue();
+    q.mark('t1');
+    const emitted: ReturnType<BridgeTurnQueue['drainEmittable']> = [];
+    for (const ev of [user('u1', 'fix the login error'), ...events]) {
+      q.ingest([ev]);
+      emitted.push(...q.drainEmittable(opts));
+    }
+    return emitted;
+  }
+
+  it.each([
+    ['with the turn_duration marker', { explicitTerminalOnly: true }],
+    ['without it', {}],
+  ])('ends a twice-refused turn on the synthetic frame as a refusal (%s)', (_name, opts) => {
+    const emitted = play([
+      plainRefusal('r1', 2), ...continueOnce(1, 3), plainRefusal('r2', 17), noFallback(17), syntheticFrame(17), duration(18),
+    ], opts);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]!.turnId).toBe('t1');
+    expect(emitted[0]!.terminalOutcome).toEqual({ status: 'failed', errorCode: 'provider_invalid_request', retryable: false, safetyRefusal: true });
+  });
+
+  it.each([
+    ['with the turn_duration marker', { explicitTerminalOnly: true }],
+    ['without it', {}],
+  ])('completes a turn the same model answered after one refused reply (%s)', (_name, opts) => {
+    const emitted = play([plainRefusal('r1', 2), ...continueOnce(1, 3), answer(30), duration(31)], opts);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]!.terminalOutcome).toEqual({ status: 'completed' });
+  });
+
+  it('reads a synthetic frame without stop_details as a refusal (a gateway on 2.1.303 omits it)', () => {
+    const emitted = play([...continueOnce(1, 3), noFallback(5), syntheticFrame(5, false), duration(6)], { explicitTerminalOnly: true });
+    expect(emitted[0]!.terminalOutcome).toEqual({ status: 'failed', errorCode: 'provider_invalid_request', retryable: false, safetyRefusal: true });
+  });
+});

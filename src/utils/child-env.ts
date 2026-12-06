@@ -523,6 +523,14 @@ export const REDACTED_CHILD_ENV_KEYS = [
  * hooks and drains transcripts under it — see services/grok-paths.ts), so
  * scrubbing it on any single side would split-brain that documented
  * configuration channel.
+ *
+ * QODER_CONFIG_DIR is likewise ABSENT from the unconditional list: Qoder's
+ * adapter/session/usage layers all honor an operator-supplied ambient root
+ * (daemon environment / trusted .env / per-bot env) for non-isolated
+ * sessions, and the read-isolation path pins the per-bot `<BOT_HOME>/qoder`
+ * itself. Like ATOMCODE_HOME, only a value that already points at a
+ * botmux-managed per-bot qoder root is scrubbed (see
+ * isManagedBotHomeQoderPath), so an operator ambient root is preserved.
  */
 export const SESSION_CLI_HOME_ENV_KEYS = ['CLAUDE_CONFIG_DIR', 'CODEX_HOME'] as const;
 
@@ -625,6 +633,30 @@ export function isManagedBotHomeAtomcodePath(
   sessionDataDir?: string,
   home?: string,
 ): boolean {
+  return isManagedBotHomeCliDataPath(value, 'atomcode', sessionDataDir, home);
+}
+
+/**
+ * Same exact-root predicate for the per-bot Qoder isolation root:
+ *   `<botsRoot>/<appId>/qoder`
+ *   `<botsRoot>/<appId>/users/<openId>/qoder`
+ * Operator-supplied ambient QODER_CONFIG_DIR values (daemon env / trusted .env
+ * / per-bot env pointing at an arbitrary root) do not match and are preserved.
+ */
+export function isManagedBotHomeQoderPath(
+  value: string | undefined,
+  sessionDataDir?: string,
+  home?: string,
+): boolean {
+  return isManagedBotHomeCliDataPath(value, 'qoder', sessionDataDir, home);
+}
+
+function isManagedBotHomeCliDataPath(
+  value: string | undefined,
+  cliSubdir: string,
+  sessionDataDir?: string,
+  home?: string,
+): boolean {
   if (!value) return false;
   const trimmedValue = value.trim();
   if (!trimmedValue) return false;
@@ -649,11 +681,11 @@ export function isManagedBotHomeAtomcodePath(
       const parts = rel.split(sep).filter(Boolean);
       const exactRoot =
         (parts.length === 2
-          && parts[1] === 'atomcode'
+          && parts[1] === cliSubdir
           && isSafeRootSegment(parts[0]!))
         || (parts.length === 4
           && parts[1] === 'users'
-          && parts[3] === 'atomcode'
+          && parts[3] === cliSubdir
           && isSafeRootSegment(parts[0]!)
           && isSafeRootSegment(parts[2]!));
       if (exactRoot) return true;
@@ -666,6 +698,12 @@ export function scrubSessionCliHomeEnv(env: NodeJS.ProcessEnv): void {
   for (const key of SESSION_CLI_HOME_ENV_KEYS) delete env[key];
   if (isManagedBotHomeAtomcodePath(env.ATOMCODE_HOME, env.SESSION_DATA_DIR, env.HOME)) {
     delete env.ATOMCODE_HOME;
+  }
+  // Qoder keeps its operator ambient QODER_CONFIG_DIR for non-isolated
+  // sessions; only a stale value pointing at another bot's managed qoder root
+  // is removed (same cross-bot boundary as AtomCode).
+  if (isManagedBotHomeQoderPath(env.QODER_CONFIG_DIR, env.SESSION_DATA_DIR, env.HOME)) {
+    delete env.QODER_CONFIG_DIR;
   }
 }
 
@@ -859,6 +897,10 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // Structured end-of-turn idle report command, injected per session for
   // adapters that opt in (dsh-tui). Not a credential and not fatal when absent.
   'BOTMUX_TURN_IDLE_COMMAND',
+  // Per-Pi-process native session_start proof nonce: injected past config env,
+  // scrubbed for every other CLI and at each session boundary. A stale copy
+  // would let another pane's startup proof release this spawn's first prompt.
+  'BOTMUX_PI_SUBMIT_READY_NONCE',
   // Per-session computed shell command string: the user's own statusLine
   // command that `botmux statusline` chains to after persisting the snapshot.
   // Not a credential — it is what the user already put in their settings.json.
@@ -1005,6 +1047,10 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   // as BOTMUX_READY_COMMAND: a stale inherited copy would make a pane report
   // against another session's turn, so it is scrubbed at every boundary.
   'BOTMUX_TURN_IDLE_COMMAND',
+  // Per-Pi-process native session_start proof nonce: injected past config env,
+  // scrubbed for every other CLI and at each session boundary. A stale copy
+  // would let another pane's startup proof release this spawn's first prompt.
+  'BOTMUX_PI_SUBMIT_READY_NONCE',
   // Shadowed user statusLine command, resolved per session from the spawn cwd
   // + user settings (worker.ts); an inherited copy points at another project.
   'BOTMUX_STATUSLINE_CHAIN',
@@ -1242,6 +1288,9 @@ export function scrubSessionTurnMarkerEnv(env: NodeJS.ProcessEnv): void {
   // so `botmux restart` from inside a bot session cannot poison the fleet.
   if (env.BOTMUX === '1' || env.BOTMUX_SESSION_ID) {
     delete env.ATOMCODE_HOME;
+    // Qoder has the same restart-from-a-pane boundary. This must happen BEFORE
+    // the trusted ~/.botmux/.env load: dotenv does not overwrite existing keys.
+    delete env.QODER_CONFIG_DIR;
   }
   for (const key of SESSION_TURN_MARKER_ENV_KEYS) delete env[key];
 }
@@ -1325,6 +1374,12 @@ export const ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS = [
  *  when set on childEnv. */
 export const ATOMCODE_HOME_TRANSPORT_ENV_KEYS = ['ATOMCODE_HOME'] as const;
 
+/** Qoder data-root pointer. Same transport boundary as ATOMCODE_HOME: strip the
+ *  tmux CLIENT value so a per-bot isolated root cannot seed a shared server,
+ *  then forward the computed value per pane. Deliberately excluded from
+ *  BOTMUX_INJECTED_ENV_KEYS so user-owned server-global / rcfile values survive. */
+export const QODER_CONFIG_DIR_TRANSPORT_ENV_KEYS = ['QODER_CONFIG_DIR'] as const;
+
 const TMUX_CLIENT_STRIP_KEYS: ReadonlySet<string> = new Set([
   ...BOTMUX_INJECTED_ENV_KEYS,
   ...REDACTED_CHILD_ENV_KEYS,
@@ -1348,6 +1403,8 @@ const TMUX_CLIENT_STRIP_KEYS: ReadonlySet<string> = new Set([
   // Keep per-bot isolated ATOMCODE_HOME out of a shared tmux server's global
   // env without scrubbing user-owned server or rcfile values.
   ...ATOMCODE_HOME_TRANSPORT_ENV_KEYS,
+  // Qoder has the same operator-ambient contract as AtomCode.
+  ...QODER_CONFIG_DIR_TRANSPORT_ENV_KEYS,
 ]);
 
 const TMUX_SERVER_GLOBAL_SCRUB_KEYS: ReadonlySet<string> = new Set([

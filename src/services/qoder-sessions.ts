@@ -46,8 +46,12 @@ const FILE_INSPECT_CONCURRENCY = 16;
 const DISCOVER_META_CACHE_MAX_ENTRIES = 1024;
 const RESUME_INSPECT_CACHE_MAX_ENTRIES = 512;
 
-const OPEN_NOFOLLOW_FLAGS =
-  constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+// Compute open(2) flags lazily rather than at module evaluation time so test
+// suites that partially mock `node:fs` without `constants` can safely import
+// this module (matching `atomcode-sessions.ts`).
+function openNoFollowFlags(): number {
+  return constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+}
 
 interface FileStatSignature {
   readonly dev: bigint;
@@ -341,7 +345,7 @@ function probeRegularFileSync(filePath: string): RegularFileProbeSync {
   try {
     const lst = lstatSync(filePath);
     if (lst.isSymbolicLink() || !lst.isFile()) return { kind: 'absent_or_invalid' };
-    fd = openSync(filePath, OPEN_NOFOLLOW_FLAGS);
+    fd = openSync(filePath, openNoFollowFlags());
     const st = fstatSync(fd);
     if (!st.isFile()) return { kind: 'absent_or_invalid' };
     return { kind: 'ok', size: st.size, mtimeMs: st.mtimeMs };
@@ -556,7 +560,7 @@ function inspectJsonlForResumeSync(
   resumeCacheMisses += 1;
   let fd: number | undefined;
   try {
-    fd = openSync(filePath, OPEN_NOFOLLOW_FLAGS);
+    fd = openSync(filePath, openNoFollowFlags());
     const stBefore = fstatSync(fd, { bigint: true });
     if (!stBefore.isFile() || stBefore.size <= 0n) {
       resumeInspectCache.delete(cacheKey);
@@ -997,7 +1001,7 @@ async function inspectQoderJsonlCandidate(
   discoverCacheMisses += 1;
   let handle: fs.FileHandle | undefined;
   try {
-    handle = await fs.open(candidate.filePath, OPEN_NOFOLLOW_FLAGS);
+    handle = await fs.open(candidate.filePath, openNoFollowFlags());
     const stBefore = await handle.stat({ bigint: true });
     if (!stBefore.isFile() || stBefore.size <= 0n) {
       discoverMetaCache.delete(cacheKey);

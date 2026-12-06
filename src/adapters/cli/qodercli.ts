@@ -196,6 +196,7 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
   return {
     id: 'qodercli',
     resolvedBin: process.execPath,
+    supportsReadIsolation: true,
     get authPaths() {
       return [activeDataDir()];
     },
@@ -246,6 +247,7 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
       turnTimeoutMs,
       forkSession,
       skillPluginDir,
+      readIsolation,
       baseEnv,
       env,
       envUnset,
@@ -254,7 +256,12 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
       if (resume && forkSession && !trimmedResumeSessionId) {
         throw new Error('Qoder CLI ACP requires a source session ID to fork.');
       }
-      const nativeEnv = effectiveQoderEnv(env, envUnset, baseEnv);
+      // Under read isolation, QODER_CONFIG_DIR is pinned to <BOT_HOME>/qoder by the
+      // worker and must not be stripped by a per-bot envUnset entry.
+      const effectiveUnset = readIsolation
+        ? envUnset?.filter(key => key !== 'QODER_CONFIG_DIR')
+        : envUnset;
+      const nativeEnv = effectiveQoderEnv(env, effectiveUnset, baseEnv);
       const resolvedDir = qoderConfigDir(nativeEnv);
       // #4360: refuse a symlinked QODER_CONFIG_DIR leaf before creating it.
       assertNotSymlinkConfigDir(resolvedDir);

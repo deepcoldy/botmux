@@ -432,7 +432,7 @@ describe('automatic reclaim of a session whose last answer may still be on its w
     expect(cap(sessions, idleAt + UNSETTLED_TURN_RECLAIM_GRACE_MS - 1)).toEqual([]);
     expect(answering.worker).toBe(worker);
     expect(await sweepIdleWorkersAsync(sessions, { maxLiveWorkers: 0, idleTtlMs: 1, now: idleAt + UNSETTLED_TURN_RECLAIM_GRACE_MS }, async () => {}))
-      .toEqual([{ sessionId: 'answering', reason: 'idle_ttl' }]);
+      .toEqual([{ sessionId: 'answering', reason: 'idle_ttl', workerGeneration: 1 }]);
     expect(answering.worker).toBe(null);
   });
 
