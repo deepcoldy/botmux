@@ -2622,6 +2622,10 @@ export interface CodexAppEffortResult {
   status: 'applied' | 'future_only' | 'invalid' | 'unavailable' | 'error';
   choices?: string[];
   reason?: 'step_model_switching_disabled' | 'target_unavailable' | 'cli_next_turn' | 'cli_menu_unavailable' | 'shared_adopt';
+  /** Qoder only: outcome of compensating an ambiguous native effort write. */
+  rollback?: 'succeeded' | 'failed';
+  observedModel?: string;
+  observedReasoningEffort?: string | null;
 }
 
 export interface QoderConfigResult {
@@ -2673,7 +2677,8 @@ type DaemonToWorkerBase =
   | { type: 'codex_app_effort'; requestId: string; effort: string }
   | { type: 'atomcode_effort'; requestId: string; effort: string }
   | { type: 'atomcode_config'; requestId: string; model?: string; effort?: string }
-  | { type: 'qoder_effort'; requestId: string; effort: string }
+  | { type: 'qoder_effort'; requestId: string; effort: string; awaitApply?: boolean }
+  | { type: 'qoder_control_cancel'; requestId: string }
   | { type: 'qoder_config'; requestId: string; model?: string; effort?: string; effortOptional?: boolean }
   | { type: 'codex_app_guide_queue'; requestId: string; generation: string; turnEpoch: number; tailId: string }
   | { type: 'codex_app_interrupt'; requestId: string; generation: string; turnEpoch: number }

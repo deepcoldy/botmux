@@ -2988,7 +2988,12 @@ export async function handleCommand(
             && ds.worker && !ds.worker.killed && ds.workerReady && ds.cliReady
             && ds.session.status === 'active'
             && !ds.adoptedFrom && !ds.initConfig?.adoptMode && !isRemoteBackendSession(ds);
+          const hotWorker = ds.worker;
+          const hotGeneration = ds.workerGeneration;
+          const hotNativeId = ds.session.cliSessionId;
           const stillAuthorized = () => activeSessions.get(sessionKey(rootId, larkAppId!)) === ds
+            && ds.worker === hotWorker && ds.workerGeneration === hotGeneration
+            && (hotNativeId === undefined || ds.session.cliSessionId === hotNativeId)
             && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message);
           if (canHotSwitchQoder) {
             const targetModel = ds.session.modelPin
@@ -3006,7 +3011,7 @@ export async function handleCommand(
                 undefined,
                 stillAuthorized,
                 async deferred => {
-                  if (deferred.status === 'applied') return;
+                  if (deferred.status === 'applied' || deferred.status === 'superseded' || !stillAuthorized()) return;
                   const actualModel = deferred.observedModel ?? deferred.model ?? '未知';
                   const actualEffort = deferred.observedReasoningEffort ?? deferred.reasoningEffort;
                   await sessionReply(rootId, `Qoder 模型/推理强度延迟应用失败：${deferred.reason ?? deferred.status}；当前运行 ${actualModel}${actualEffort ? ` · ${actualEffort}` : ''}。设置已保留，将在下次启动时重试；也可修正后重新执行 /modelpin。`);
@@ -3260,23 +3265,53 @@ export async function handleCommand(
             break;
           }
         }
-        const result: import('../types.js').CodexAppEffortResult = confirmation
+        let resolveQoderDeferred: ((result: import('../types.js').QoderConfigResult) => void) | undefined;
+        const qoderDeferredOutcome = task && cliId === 'qodercli'
+          ? new Promise<import('../types.js').QoderConfigResult>(resolve => { resolveQoderDeferred = resolve; })
+          : undefined;
+        let result: import('../types.js').CodexAppEffortResult = confirmation
           ? { status: 'future_only', reason: cliId === 'codex' || cliId === 'atomcode' ? 'cli_next_turn' : undefined }
           : cliId === 'qodercli'
             ? await updateQoderEffort(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message),
               { source: 'command', setBy: message.senderId }, async deferred => {
-                if (deferred.status === 'applied') return;
-                await sessionReply(rootId, t('cmd.effort.qoder_deferred_error', {
-                  effort, detail: deferred.reason ?? deferred.status,
-                }, loc));
-              })
+                resolveQoderDeferred?.(deferred);
+                if (deferred.status === 'applied' || deferred.status === 'superseded') return;
+                // Attached tasks get their result and task_not_submitted reply
+                // after this wait below; do not send a duplicate deferred error.
+                if (!task && current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message)) {
+                  await sessionReply(rootId, t('cmd.effort.qoder_deferred_error', {
+                    effort, detail: deferred.reason ?? deferred.status,
+                  }, loc));
+                }
+              }, task !== undefined)
             : await (cliId === 'codex'
               ? updateCodexCliEffort
               : cliId === 'atomcode'
                 ? updateAtomcodeEffort
                 : updateCodexAppEffort)(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message), { source: 'command', setBy: message.senderId });
+        const selectionAtConfirmation = JSON.stringify([
+          ds.session.modelPin, ds.session.reasoningEffort, ds.initConfig?.model, ds.initConfig?.reasoningEffort,
+        ]);
+        const canSubmitAttachedTask = () => current()
+          && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message)
+          && selectionAtConfirmation === JSON.stringify([
+            ds.session.modelPin, ds.session.reasoningEffort, ds.initConfig?.model, ds.initConfig?.reasoningEffort,
+          ]);
+        if (task && cliId === 'qodercli' && result.status === 'future_only' && !confirmation) {
+          const deferred = await qoderDeferredOutcome!;
+          if (deferred.status === 'applied') {
+            result = { ...result, status: 'applied' };
+          } else {
+            result = {
+              ...result,
+              status: deferred.status === 'superseded' ? 'error' : deferred.status,
+              choices: deferred.choices,
+              reason: undefined,
+            };
+          }
+        }
         const saved = result.status === 'applied' || result.status === 'future_only';
-        if (replay && saved && current()) {
+        if (replay && saved && canSubmitAttachedTask()) {
           try {
             recordEffortTaskConfirmation(ds.session, { messageId: message.messageId, inputHash: replay.inputHash,
               senderIdentityHash: effortTaskSenderFingerprint(message),
@@ -3314,7 +3349,7 @@ export async function handleCommand(
         }
         if (task) {
           let accepted = false;
-          if (saved && current() && deps.submitEffortTask) {
+          if (saved && canSubmitAttachedTask() && deps.submitEffortTask) {
             try { accepted = await deps.submitEffortTask(ds, message, task, deps.invocationReplyTarget); }
             catch (error) {
               // The callback has not confirmed acceptance; do not silently

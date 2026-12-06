@@ -265,6 +265,8 @@ interface DeferredQoderConfig {
   effortOptional?: boolean;
   /** Only the newest intent owns the patch; older requests settle as superseded. */
   requestId: string;
+  /** Set when a newer request wins while this patch is already applying. */
+  superseded?: boolean;
 }
 
 let active: AbortController | undefined;
@@ -279,6 +281,7 @@ let shutdownExiting = false;
 let processing = false;
 let configUpdateTail: Promise<void> = Promise.resolve();
 let deferredConfig: DeferredQoderConfig | undefined;
+let applyingConfig: DeferredQoderConfig | undefined;
 let buffer = '';
 let bufferBytes = 0;
 let discardingOversized = false;
@@ -669,6 +672,14 @@ function emitDeferredFinal(requestIds: readonly string[], result: Omit<QoderConf
 }
 
 function queueDeferredConfig(requestId: string, patch: Omit<DeferredQoderConfig, 'requestId'>): void {
+  if (applyingConfig) {
+    applyingConfig.superseded = true;
+    emitDeferredFinal([applyingConfig.requestId], {
+      status: 'superseded',
+      reason: `Superseded by Qoder config request ${requestId}.`,
+    });
+    applyingConfig = undefined;
+  }
   if (deferredConfig) {
     emitDeferredFinal([deferredConfig.requestId], {
       status: 'superseded',
@@ -676,6 +687,12 @@ function queueDeferredConfig(requestId: string, patch: Omit<DeferredQoderConfig,
     });
   }
   deferredConfig = { ...patch, requestId };
+}
+
+function emitDeferredConfigResult(patch: DeferredQoderConfig, result: Parameters<typeof emitDeferredFinal>[1]): void {
+  if (patch.superseded) return;
+  if (applyingConfig === patch) applyingConfig = undefined;
+  emitDeferredFinal([patch.requestId], result);
 }
 
 function toAcpModelInfos(): QoderAcpModelInfo[] {
@@ -722,6 +739,7 @@ async function applyDeferredConfigIfNeeded(): Promise<void> {
   while (deferredConfig && !closing) {
     const patch = deferredConfig;
     deferredConfig = undefined;
+    applyingConfig = patch;
     let previousModelId: string | undefined;
     let previousEffort: string | undefined;
     try {
@@ -747,7 +765,7 @@ async function applyDeferredConfigIfNeeded(): Promise<void> {
         if (!check.ok) {
           if (!patch.effortOptional) {
             const rollback = await rollbackQoderRuntime({ previousModelId, previousEffort });
-            emitDeferredFinal([patch.requestId], {
+            emitDeferredConfigResult(patch, {
               status: 'invalid', choices: check.supported, reason: check.reason, rollback,
               ...observedQoderConfigFields(),
             });
@@ -759,7 +777,7 @@ async function applyDeferredConfigIfNeeded(): Promise<void> {
           } catch (error) {
             if (!patch.effortOptional || !isRpcInvalidError(error)) {
               const rollback = await rollbackQoderRuntime({ previousModelId, previousEffort });
-              emitDeferredFinal([patch.requestId], {
+              emitDeferredConfigResult(patch, {
                 status: isRpcInvalidError(error) ? 'invalid' : 'error',
                 choices: publicQoderEffortChoices(currentState.availableReasoningEfforts.map(opt => opt.value)),
                 reason: error instanceof Error ? error.message : String(error), rollback,
@@ -771,7 +789,7 @@ async function applyDeferredConfigIfNeeded(): Promise<void> {
         }
       }
       const observed = observedQoderConfigFields();
-      emitDeferredFinal([patch.requestId], {
+      emitDeferredConfigResult(patch, {
         status: 'applied',
         model: session.getState().currentModelId ?? patch.model,
         reasoningEffort: observed.observedReasoningEffort,
@@ -780,7 +798,7 @@ async function applyDeferredConfigIfNeeded(): Promise<void> {
       });
     } catch (error) {
       const rollback = await rollbackQoderRuntime({ previousModelId, previousEffort });
-      emitDeferredFinal([patch.requestId], {
+      emitDeferredConfigResult(patch, {
         status: isRpcInvalidError(error) ? 'invalid' : 'error',
         reason: error instanceof Error ? error.message : String(error), rollback,
         ...observedQoderConfigFields(),
@@ -789,7 +807,7 @@ async function applyDeferredConfigIfNeeded(): Promise<void> {
   }
 }
 
-async function handleEffortCommand(requestId: string, rawEffort: string): Promise<void> {
+async function handleEffortCommand(requestId: string, rawEffort: string, awaitApplyWhenCold = false): Promise<void> {
   if (closing) {
     output.marker('effort_result', { requestId, status: 'unavailable' });
     return;
@@ -798,6 +816,34 @@ async function handleEffortCommand(requestId: string, rawEffort: string): Promis
   const check = validateQoderCommandEffort(rawEffort, supported);
   if (!check.ok) {
     output.marker('effort_result', { requestId, status: 'invalid', choices: check.supported });
+    return;
+  }
+  if (!session.isConnected() && awaitApplyWhenCold && !processing) {
+    try {
+      // An attached task is the only turn that could drain a cold deferred
+      // patch. Open it here so confirmation precedes daemon-side submission.
+      await session.open();
+    } catch (error) {
+      output.marker('effort_result', {
+        requestId,
+        status: isRpcInvalidError(error) ? 'invalid' : 'error',
+        choices: publicQoderEffortChoices(session.getState().availableReasoningEfforts.map(opt => opt.value)),
+        ...observedQoderConfigFields(),
+      });
+      return;
+    }
+  }
+  if (awaitApplyWhenCold && deferredConfig && !processing) {
+    // A cold deferred intent from a previous command must never execute before
+    // this attached task. Register the newest intent first, then settle it now
+    // instead of taking the immediate effort-only branch.
+    output.marker('effort_result', { requestId, status: 'future_only' });
+    queueDeferredConfig(requestId, {
+      ...(deferredConfig.model !== undefined ? { model: deferredConfig.model } : {}),
+      effort: check.normalized,
+      effortOptional: false,
+    });
+    await applyDeferredConfigIfNeeded();
     return;
   }
   if (!session.isConnected() || processing) {
@@ -809,17 +855,22 @@ async function handleEffortCommand(requestId: string, rawEffort: string): Promis
     output.marker('effort_result', { requestId, status: 'future_only' });
     return;
   }
+  const stateBefore = session.getState();
+  const previousModelId = stateBefore.currentModelId;
+  const previousEffort = stateBefore.currentReasoningEffort;
   try {
     const nextState = await session.setConfigOption('reasoning_effort', check.normalized);
     emitObservedEffortFromState(nextState);
     output.marker('effort_result', { requestId, status: 'applied' });
   } catch (error) {
-    if (isRpcInvalidError(error)) {
-      const latestSupported = publicQoderEffortChoices(session.getState().availableReasoningEfforts.map(opt => opt.value));
-      output.marker('effort_result', { requestId, status: 'invalid', choices: latestSupported });
-      return;
-    }
-    output.marker('effort_result', { requestId, status: 'error' });
+    const rollback = await rollbackQoderRuntime({ previousModelId, previousEffort });
+    output.marker('effort_result', {
+      requestId,
+      status: isRpcInvalidError(error) ? 'invalid' : 'error',
+      choices: publicQoderEffortChoices(session.getState().availableReasoningEfforts.map(opt => opt.value)),
+      rollback,
+      ...observedQoderConfigFields(),
+    });
   }
 }
 
@@ -866,6 +917,9 @@ async function handleConfigCommand(
       });
       return;
     }
+    const stateBefore = session.getState();
+    const previousModelId = stateBefore.currentModelId;
+    const previousEffort = stateBefore.currentReasoningEffort;
     try {
       const nextState = await session.setConfigOption('reasoning_effort', check.normalized);
       const observedEffort = emitObservedEffortFromState(nextState);
@@ -877,11 +931,14 @@ async function handleConfigCommand(
         choices: nextState.availableReasoningEfforts.map(opt => opt.value),
       });
     } catch (error) {
+      const rollback = await rollbackQoderRuntime({ previousModelId, previousEffort });
       output.marker('config_result', {
         requestId,
         status: isRpcInvalidError(error) ? 'invalid' : 'error',
         choices: publicQoderEffortChoices(session.getState().availableReasoningEfforts.map(opt => opt.value)),
         reason: error instanceof Error ? error.message : String(error),
+        rollback,
+        ...observedQoderConfigFields(),
       });
     }
     return;
@@ -1057,13 +1114,15 @@ function receiveLine(line: string): void {
       if (typeof frame.requestId !== 'string' || !frame.requestId || frame.requestId.length > 128) {
         throw new Error('invalid effort frame');
       }
-      if (typeof frame.effort !== 'string') {
+      if (typeof frame.effort !== 'string'
+        || (frame.awaitApply !== undefined && typeof frame.awaitApply !== 'boolean')) {
         output.marker('effort_result', { requestId: frame.requestId, status: 'invalid' });
         return;
       }
       const requestId = frame.requestId;
       const effort = frame.effort;
-      configUpdateTail = configUpdateTail.catch(() => {}).then(() => handleEffortCommand(requestId, effort));
+      const awaitApply = frame.awaitApply === true;
+      configUpdateTail = configUpdateTail.catch(() => {}).then(() => handleEffortCommand(requestId, effort, awaitApply));
       return;
     }
     if (frame.type === 'config') {

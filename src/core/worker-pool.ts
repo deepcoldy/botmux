@@ -19966,11 +19966,14 @@ function watchQoderDeferredResult(
     });
   };
   const notify = (result: import('../types.js').QoderConfigResult): void => {
-    if (onResult && effortAuthorityAllowed(canApply)) {
+    // Every correlated outcome must settle listeners: attached tasks wait for
+    // applied, while supersession, failure and lifecycle loss also end the wait.
+    // User-visible callbacks apply their own current-session/permission fence.
+    if (onResult) {
       void Promise.resolve().then(() => onResult(result)).catch(error => {
         logger.warn(`[${tag(ds)}] Qoder deferred result notification failed: ${String(error)}`);
       });
-    } else if (result.status !== 'applied' && result.status !== 'superseded') {
+    } else if (result.status !== 'applied' && result.status !== 'superseded' && effortAuthorityAllowed(canApply)) {
       logger.warn(`[${tag(ds)}] Qoder deferred configuration ended as ${result.status}: ${result.reason ?? 'no detail'}`);
     }
   };
@@ -19980,12 +19983,16 @@ function watchQoderDeferredResult(
       || (nativeId !== undefined && ds.session.cliSessionId !== nativeId)
       || ds.session.status !== 'active' || isSharedAdoptSession(ds) || isSessionRestartInFlight(ds)) {
       cleanup();
+      notify({ status: 'error', deferredFinal: true, reason: 'Qoder session changed before deferred configuration settled.' });
       return;
     }
     cleanup();
     // A newer explicit intent owns the saved setting; supersession is a terminal
     // acknowledgment, not a failure and not evidence about the live runtime.
-    if (msg.status === 'superseded') return;
+    if (msg.status === 'superseded') {
+      notify(msg);
+      return;
+    }
     const observedModel = msg.observedModel ?? msg.model;
     if (typeof observedModel === 'string' && observedModel.trim()) ds.activeModel = observedModel.trim();
     const observedEffort = msg.observedReasoningEffort !== undefined
@@ -19998,6 +20005,10 @@ function watchQoderDeferredResult(
   worker.on('message', onMessage);
   worker.once('exit', onExit);
   worker.once('disconnect', onExit);
+}
+
+function cancelQoderControlRequest(worker: NonNullable<DaemonSession['worker']>, requestId: string): void {
+  try { worker.send({ type: 'qoder_control_cancel', requestId } satisfies DaemonToWorker); } catch { /* timeout receipt remains local */ }
 }
 
 /** A native menu receipt saves a future-turn preference, never activeRuntime. */
@@ -20347,6 +20358,7 @@ export function updateQoderEffort(
   canApply: () => boolean = () => true,
   actor?: PinEffortActor,
   onDeferredResult?: QoderDeferredResultCallback,
+  awaitApplyWhenCold = false,
 ): Promise<import('../types.js').CodexAppEffortResult> {
   const worker = ds.worker;
   if (isSharedAdoptSession(ds)) return Promise.resolve({ status: 'unavailable', reason: 'shared_adopt' });
@@ -20399,6 +20411,20 @@ export function updateQoderEffort(
         || !effortAuthorityAllowed(canApply) || !sameSelection()) {
         return finish({ status: 'error' });
       }
+      if (msg.status !== 'future_only') {
+        if (typeof msg.observedModel === 'string' && msg.observedModel.trim()) ds.activeModel = msg.observedModel.trim();
+        const observedEffort = msg.observedReasoningEffort;
+        if (observedEffort !== undefined) ds.activeReasoningEffort = observedEffort ?? undefined;
+        if (msg.rollback === 'failed' && observedEffort === effort && isCodexReasoningEffort(observedEffort)) {
+          // The native write committed but compensation failed. Preserve the
+          // actually observed user-requested value so restart cannot resurrect
+          // the older preference; a successful rollback takes the other branch.
+          try { persistEffortSelection(ds, observedEffort, selectedModel, actor); }
+          catch { return finish({ status: 'error' }); }
+          if (ds.initConfig) ds.initConfig.reasoningEffort = observedEffort;
+        }
+        try { scheduleActiveRuntimePatch(ds); } catch { /* ignore */ }
+      }
       if (msg.status === 'applied' || msg.status === 'future_only') {
         if (isCodexReasoningEffort(effort)) {
           try { persistEffortSelection(ds, effort, selectedModel, actor); }
@@ -20414,7 +20440,10 @@ export function updateQoderEffort(
       finish(msg);
     };
     const onExit = (): void => finish({ status: 'error' });
-    const timer = setTimeout(() => finish({ status: 'error' }), timeoutMs);
+    const timer = setTimeout(() => {
+      cancelQoderControlRequest(worker, requestId);
+      finish({ status: 'error' });
+    }, timeoutMs);
     timer.unref?.();
     worker.on('message', onMessage);
     worker.once('exit', onExit);
@@ -20424,7 +20453,7 @@ export function updateQoderEffort(
         if (settled) return;
         if (ds.worker !== worker || isSharedAdoptSession(ds)) return finish({ status: 'unavailable' });
         try {
-          worker.send({ type: 'qoder_effort', requestId, effort } satisfies DaemonToWorker);
+          worker.send({ type: 'qoder_effort', requestId, effort, ...(awaitApplyWhenCold ? { awaitApply: true } : {}) } satisfies DaemonToWorker);
         } catch {
           finish({ status: 'error' });
         }
@@ -20563,7 +20592,10 @@ export function updateQoderConfig(
       finish(msg);
     };
     const onExit = (): void => finish({ status: 'error' });
-    const timer = setTimeout(() => finish({ status: 'error' }), timeoutMs);
+    const timer = setTimeout(() => {
+      cancelQoderControlRequest(worker, requestId);
+      finish({ status: 'error' });
+    }, timeoutMs);
     timer.unref?.();
     worker.on('message', onMessage);
     worker.once('exit', onExit);

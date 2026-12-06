@@ -32068,19 +32068,34 @@ async function handleTrustedCodexAppMarker(
     if (typeof payload.requestId !== 'string'
       || !['applied', 'future_only', 'invalid', 'unavailable', 'error'].includes(String(payload.status))
       || (payload.choices !== undefined && (!Array.isArray(payload.choices)
-        || !payload.choices.every(choice => typeof choice === 'string')))) return false;
+        || !payload.choices.every(choice => typeof choice === 'string')))
+      || (payload.rollback !== undefined && !['succeeded', 'failed'].includes(String(payload.rollback)))
+      || (payload.observedModel !== undefined && (typeof payload.observedModel !== 'string' || payload.observedModel.length > 256))
+      || (payload.observedReasoningEffort !== undefined && payload.observedReasoningEffort !== null
+        && (typeof payload.observedReasoningEffort !== 'string' || payload.observedReasoningEffort.length > 32))) return false;
     const requestedEffort = pendingQoderEffort.get(payload.requestId);
+    if (!pendingQoderEffort.has(payload.requestId)) return false;
     pendingQoderEffort.delete(payload.requestId);
     if (payload.status === 'future_only') pendingQoderDeferred.add(payload.requestId);
     if ((payload.status === 'applied' || payload.status === 'future_only')
       && lastInitConfig && isCodexReasoningEffort(requestedEffort)) {
       lastInitConfig.reasoningEffort = requestedEffort;
     }
+    if (payload.rollback === 'failed' && lastInitConfig) {
+      if (payload.observedReasoningEffort === null) delete lastInitConfig.reasoningEffort;
+      else if (isCodexReasoningEffort(payload.observedReasoningEffort)) {
+        lastInitConfig.reasoningEffort = payload.observedReasoningEffort;
+      }
+    }
     send({
       type: 'qoder_effort_result',
       requestId: payload.requestId,
       status: payload.status as import('./types.js').CodexAppEffortResult['status'],
       ...(payload.choices ? { choices: payload.choices as string[] } : {}),
+      ...(typeof payload.rollback === 'string' ? { rollback: payload.rollback as 'succeeded' | 'failed' } : {}),
+      ...(typeof payload.observedModel === 'string' ? { observedModel: payload.observedModel } : {}),
+      ...(payload.observedReasoningEffort !== undefined
+        ? { observedReasoningEffort: payload.observedReasoningEffort as string | null } : {}),
     });
     return true;
   }
@@ -32099,9 +32114,15 @@ async function handleTrustedCodexAppMarker(
       || (payload.observedModel !== undefined && (typeof payload.observedModel !== 'string' || payload.observedModel.length > 256))
       || (payload.observedReasoningEffort !== undefined && payload.observedReasoningEffort !== null
         && (typeof payload.observedReasoningEffort !== 'string' || payload.observedReasoningEffort.length > 32))) return false;
+    const deferredFinal = payload.deferredFinal === true;
+    // Initial results and deferred finals have different lifetimes. A timeout,
+    // backend failure or an earlier terminal must invalidate the id for both.
+    if (deferredFinal
+      ? !pendingQoderDeferred.has(payload.requestId)
+      : !pendingQoderConfig.has(payload.requestId)) return false;
     pendingQoderConfig.delete(payload.requestId);
     if (payload.status === 'future_only') pendingQoderDeferred.add(payload.requestId);
-    if (payload.deferredFinal === true) pendingQoderDeferred.delete(payload.requestId);
+    if (deferredFinal) pendingQoderDeferred.delete(payload.requestId);
     if ((payload.status === 'applied' || payload.status === 'future_only') && lastInitConfig) {
       if (typeof payload.model === 'string' && payload.model.trim()) {
         lastInitConfig.model = payload.model.trim();
@@ -32110,6 +32131,15 @@ async function handleTrustedCodexAppMarker(
         delete lastInitConfig.reasoningEffort;
       } else if (typeof payload.reasoningEffort === 'string' && isCodexReasoningEffort(payload.reasoningEffort)) {
         lastInitConfig.reasoningEffort = payload.reasoningEffort;
+      }
+    }
+    if (payload.rollback === 'failed' && lastInitConfig) {
+      if (typeof payload.observedModel === 'string' && payload.observedModel.trim()) {
+        lastInitConfig.model = payload.observedModel.trim();
+      }
+      if (payload.observedReasoningEffort === null) delete lastInitConfig.reasoningEffort;
+      else if (isCodexReasoningEffort(payload.observedReasoningEffort)) {
+        lastInitConfig.reasoningEffort = payload.observedReasoningEffort;
       }
     }
     send({
@@ -58498,6 +58528,15 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       break;
     }
 
+    case 'qoder_control_cancel': {
+      // daemon's timeout has already produced its local error receipt. Invalidate
+      // every correlated id so a late applied cannot rewrite launch state.
+      pendingQoderEffort.delete(msg.requestId);
+      pendingQoderConfig.delete(msg.requestId);
+      pendingQoderDeferred.delete(msg.requestId);
+      break;
+    }
+
     case 'qoder_effort': {
       if (lastInitConfig?.cliId !== 'qodercli' || !cliAdapter?.runnerFramedInput || !backend
         || isFlushing || commandLineWritesPending > 0 || cliRestartInProgress || lastInitConfig.adoptMode) {
@@ -58505,7 +58544,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         break;
       }
       const frame = Buffer.from(JSON.stringify({
-        type: 'effort', requestId: msg.requestId, effort: msg.effort,
+        type: 'effort', requestId: msg.requestId, effort: msg.effort, ...(msg.awaitApply ? { awaitApply: true } : {}),
       })).toString('base64');
       try {
         if (backend.write(`::botmux-qodercli:${frame}\n`) === false) {

@@ -1076,12 +1076,24 @@ class QoderAcpConnection {
     if (!this.isAlive()) throw this.failure ?? new Error('qoder_acp_closed');
     const trimmed = modelId.trim();
     if (!trimmed) throw new Error('qoder_acp_model_invalid');
+    const previousModelId = this.state.currentModelId;
     await this.request('session/set_model', {
       sessionId: this.sessionId,
       modelId: trimmed,
     }, this.requestTimeoutMs, result => {
       this.state.currentModelId = trimmed;
       applyPayloadToObservedState(this.state, result);
+      if (trimmed !== previousModelId) {
+        const modelConfig = findConfigOption(this.state.configOptions, 'model', 'model');
+        if (!modelConfig || modelConfig.currentValue?.trim() !== trimmed) {
+          // An early set_model result carries only the old model's options. Do
+          // not mistake that stale non-empty array for the target's verified
+          // capabilities: unknown must fall back to target metadata / explicit RPC.
+          this.state.configOptions = [];
+          delete this.state.currentReasoningEffort;
+          this.state.availableReasoningEfforts = [];
+        }
+      }
       this.announceState();
     });
     return this.getObservedState();
@@ -1988,11 +2000,24 @@ export class QoderAcpSession {
           this.desiredModeId = value;
         }
       };
-      const state = await this.awaitExclusiveOperation(
-        conn, () => conn.setConfigOption(configId, value), opSignal, applyConfig,
-      );
-      applyConfig();
-      return state;
+      try {
+        const state = await this.awaitExclusiveOperation(
+          conn, () => conn.setConfigOption(configId, value), opSignal, applyConfig,
+        );
+        applyConfig();
+        return state;
+      } catch (error) {
+        // A transport/RPC error is not proof that the native write lost. If the
+        // observed state already matches the requested value, retain it for a
+        // transparent reconnect instead of resurrecting the older desired value.
+        const observed = conn.getObservedState();
+        if (configId.trim() === 'reasoning_effort' && observed.currentReasoningEffort === value) {
+          this.desiredEffort = value;
+        } else if (configId.trim() === 'model' && observed.currentModelId === value) {
+          this.desiredModel = value;
+        }
+        throw error;
+      }
     } finally {
       this.endExclusiveOperation();
     }

@@ -40,7 +40,8 @@ import { classifySlash } from '../src/core/command-router.js';
 import { sessionKey } from '../src/core/types.js';
 import { ProgramStatusFramingStream, type ProgramStatusEvent } from '../src/utils/program-status-parser.js';
 import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
-import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
+import { QoderAcpSession } from '../src/services/qoder-acp.js';
 
 const FAKE_QODER_LIVE_ACP = `
 import { appendFileSync } from 'node:fs';
@@ -832,10 +833,150 @@ describe('qoder-runner live effort & config framed commands', () => {
     expect(markers.find(m => m.kind === 'final' && m.payload.turnId === 'after-optional-coalesce')?.payload.content)
       .toBe('reply:after-optional-coalesce|model=byok/rpc-reject-effort|effort=high');
   });
+  it('accepts a valid target effort when set_model result precedes the target config update', async () => {
+    const fixture = createFakeQoderFixture();
+    const scriptPath = join(fixture.root, 'fake-qoder-live-acp.mjs');
+    const original = readFileSync(scriptPath, 'utf8');
+    const needle = "    emitConfigUpdate();\n    send({ id, result: {} });\n    return;\n  }\n  if (method === 'session/set_config_option')";
+    const patched = original.replace(needle, "    send({ id, result: {} });\n    emitConfigUpdate();\n    return;\n  }\n  if (method === 'session/set_config_option')");
+    expect(patched).not.toBe(original);
+    writeFileSync(scriptPath, patched);
+    const r = startRunner(['--model', 'gmodel_latest', '--effort', 'high'], fixture);
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'prompt', text: 'before-late-config', turnId: 'before-late-config' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'before-late-config'));
+    await waitFor(() => parseOsc7501Events(r.h.stdout).filter(e => e.state === 'idle').length >= 2);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    r.sendFrame({ type: 'config', requestId: 'late-target-config', model: 'ultimate', effort: 'medium' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'config_result' && m.payload.requestId === 'late-target-config'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'config_result' && m.payload.requestId === 'late-target-config')?.payload)
+      .toMatchObject({ status: 'applied', model: 'ultimate', reasoningEffort: 'medium' });
+  });
+
+  it('applies a valid startup effort when set_model result precedes the target config update', async () => {
+    const fixture = createFakeQoderFixture();
+    const scriptPath = join(fixture.root, 'fake-qoder-live-acp.mjs');
+    const original = readFileSync(scriptPath, 'utf8');
+    const orderNeedle = "    emitConfigUpdate();\n    send({ id, result: {} });\n    return;\n  }\n  if (method === 'session/set_config_option')";
+    const patched = original
+      .replace(orderNeedle, "    send({ id, result: {} });\n    emitConfigUpdate();\n    return;\n  }\n  if (method === 'session/set_config_option')")
+      .replace("let model = 'ultimate';", "let model = 'gmodel_latest';")
+      .replace("let effort = 'xhigh';", "let effort = 'high';");
+    expect(patched).not.toBe(original);
+    writeFileSync(scriptPath, patched);
+    const r = startRunner(['--model', 'ultimate', '--effort', 'medium'], fixture);
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'prompt', text: 'startup-late-config', turnId: 'startup-late-config' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'startup-late-config'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'startup-late-config')?.payload.content)
+      .toBe('reply:startup-late-config|model=ultimate|effort=medium');
+  });
+
+  it('compensates an effort-only ambiguous commit and reports the observed previous effort', async () => {
+    const fixture = createFakeQoderFixture();
+    const scriptPath = join(fixture.root, 'fake-qoder-live-acp.mjs');
+    const original = readFileSync(scriptPath, 'utf8');
+    const needle = "      effort = params.value;\n    }\n    emitConfigUpdate();";
+    const patched = original.replace(needle, "      effort = params.value;\n      if (params.value === 'low') {\n        emitConfigUpdate();\n        send({ id, error: { code: -32602, message: 'Ambiguous effort commit' } });\n        return;\n      }\n    }\n    emitConfigUpdate();");
+    expect(patched).not.toBe(original);
+    writeFileSync(scriptPath, patched);
+    const r = startRunner(['--model', 'ultimate', '--effort', 'high'], fixture);
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'prompt', text: 'before-effort-ambiguous', turnId: 'before-effort-ambiguous' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'before-effort-ambiguous'));
+    await waitFor(() => parseOsc7501Events(r.h.stdout).filter(e => e.state === 'idle').length >= 2);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    r.sendFrame({ type: 'effort', requestId: 'ambiguous-effort-only', effort: 'low' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === 'ambiguous-effort-only'));
+    r.sendFrame({ type: 'prompt', text: 'after-effort-ambiguous', turnId: 'after-effort-ambiguous' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'after-effort-ambiguous'));
+    const markers = parseOsc777Markers(r.h.stdout);
+    expect(markers.find(m => m.kind === 'effort_result' && m.payload.requestId === 'ambiguous-effort-only')?.payload)
+      .toMatchObject({ status: 'invalid', observedModel: 'ultimate', observedReasoningEffort: 'high', rollback: 'succeeded' });
+    expect(markers.find(m => m.kind === 'final' && m.payload.turnId === 'after-effort-ambiguous')?.payload.content)
+      .toBe('reply:after-effort-ambiguous|model=ultimate|effort=high');
+  });
+  it('supersedes an older cold deferred intent before applying an attached task', async () => {
+    const r = startRunner();
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'effort', requestId: 'cold-older-medium', effort: 'medium' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === 'cold-older-medium'));
+    r.sendFrame({ type: 'effort', requestId: 'cold-new-low', effort: 'low', awaitApply: true });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === 'cold-new-low'));
+    r.sendFrame({ type: 'prompt', text: 'cold-new-attached-task', turnId: 'cold-new-attached-task' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'cold-new-attached-task'));
+    const markers = parseOsc777Markers(r.h.stdout);
+    expect(markers.filter(m => (m.kind === 'config_result' || m.kind === 'effort_result') && m.payload.requestId === 'cold-older-medium').map(m => m.payload.status))
+      .toEqual(['future_only', 'superseded']);
+    expect(markers.filter(m => (m.kind === 'config_result' || m.kind === 'effort_result') && m.payload.requestId === 'cold-new-low').map(m => m.payload.status))
+      .toEqual(['future_only', 'applied']);
+    expect(markers.find(m => m.kind === 'final' && m.payload.turnId === 'cold-new-attached-task')?.payload.content)
+      .toBe('reply:cold-new-attached-task|model=ultimate|effort=low');
+  });
+
+  it('defers instead of racing an in-flight session/new open for an attached task', async () => {
+    const fixture = createFakeQoderFixture();
+    const scriptPath = join(fixture.root, 'fake-qoder-live-acp.mjs');
+    const original = readFileSync(scriptPath, 'utf8');
+    const needle = "  if (method === 'session/new') {\n    send({ id, result: envelope() });\n    return;\n  }";
+    const patched = original.replace(needle, "  if (method === 'session/new') {\n    setTimeout(() => send({ id, result: envelope() }), 200);\n    return;\n  }");
+    expect(patched).not.toBe(original);
+    writeFileSync(scriptPath, patched);
+    const r = startRunner([], fixture);
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'prompt', text: 'opening-turn', turnId: 'opening-turn' });
+    await waitFor(() => readLog(r.h.log).some(e => e.type === 'rpc' && e.msg.method === 'session/new'));
+    r.sendFrame({ type: 'effort', requestId: 'open-race-low', effort: 'low', awaitApply: true });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === 'open-race-low'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'open-race-low')?.payload)
+      .toMatchObject({ status: 'future_only' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'config_result' && m.payload.requestId === 'open-race-low' && m.payload.deferredFinal === true));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'config_result' && m.payload.requestId === 'open-race-low' && m.payload.deferredFinal === true)?.payload)
+      .toMatchObject({ status: 'applied', observedReasoningEffort: 'low' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'opening-turn'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'opening-turn')?.payload.content)
+      .toBe('reply:opening-turn|model=ultimate|effort=xhigh');
+    r.sendFrame({ type: 'prompt', text: 'after-open-race', turnId: 'after-open-race' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'after-open-race'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'after-open-race')?.payload.content)
+      .toBe('reply:after-open-race|model=ultimate|effort=low');
+  });
+
+  it('supersedes an applying deferred effort instead of releasing it with the older intent', async () => {
+    const fixture = createFakeQoderFixture();
+    const scriptPath = join(fixture.root, 'fake-qoder-live-acp.mjs');
+    const original = readFileSync(scriptPath, 'utf8');
+    const needle = "      effort = params.value;\n    }\n    emitConfigUpdate();";
+    const patched = original.replace(needle, "      if (params.value === 'low') {\n        setTimeout(() => { effort = 'low'; emitConfigUpdate(); send({ id, result: { configOptions: buildConfigOptions() } }); }, 500);\n        return;\n      }\n      effort = params.value;\n    }\n    emitConfigUpdate();");
+    expect(patched).not.toBe(original);
+    writeFileSync(scriptPath, patched);
+    const r = startRunner(['--model', 'ultimate', '--effort', 'high'], fixture);
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'prompt', text: 'warm-up', turnId: 'warm-up' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'warm-up'));
+    await waitFor(() => parseOsc7501Events(r.h.stdout).filter(e => e.state === 'idle').length >= 2);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    r.sendFrame({ type: 'prompt', text: 'slow-turn', turnId: 'slow-before-supersede' });
+    await waitFor(() => r.h.stdout.includes('working...'));
+    r.sendFrame({ type: 'effort', requestId: 'apply-low-first', effort: 'low' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'slow-before-supersede'));
+    await waitFor(() => readLog(r.h.log).some(e => e.type === 'rpc' && e.msg.method === 'session/set_config_option' && e.msg.params.value === 'low'));
+    r.sendFrame({ type: 'effort', requestId: 'apply-medium-second', effort: 'medium' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'config_result' && m.payload.requestId === 'apply-medium-second' && m.payload.deferredFinal === true));
+    const markers = parseOsc777Markers(r.h.stdout);
+    expect(markers.filter(m => (m.kind === 'config_result' || m.kind === 'effort_result') && m.payload.requestId === 'apply-low-first').map(m => m.payload.status))
+      .toEqual(['future_only', 'superseded']);
+    expect(markers.filter(m => (m.kind === 'config_result' || m.kind === 'effort_result') && m.payload.requestId === 'apply-medium-second').map(m => m.payload.status))
+      .toEqual(['future_only', 'applied']);
+    r.sendFrame({ type: 'prompt', text: 'after-supersede', turnId: 'after-supersede' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'after-supersede'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'after-supersede')?.payload.content)
+      .toBe('reply:after-supersede|model=ultimate|effort=medium');
+  });
 });
 
 describe('Qoder worker deferred control-result forwarding', () => {
-  it('forwards terminal deferred metadata without mutating saved config on rejection', async () => {
+  it('forwards terminal deferred metadata and synchronizes observed state on rejection', async () => {
     const sent: any[] = [];
     const scope: Record<string, any> = {
       lastInitConfig: { cliId: 'qodercli' },
@@ -849,6 +990,7 @@ describe('Qoder worker deferred control-result forwarding', () => {
     const handle = loadWorkerFunction<(kind: string, payload: Record<string, unknown>) => Promise<boolean>>(
       'handleTrustedCodexAppMarker', scope,
     );
+    scope.pendingQoderConfig.add('deferred-wire');
     expect(await handle('config_result', {
       requestId: 'deferred-wire', status: 'future_only', model: 'gmodel_latest', reasoningEffort: 'high',
     })).toBe(true);
@@ -861,7 +1003,7 @@ describe('Qoder worker deferred control-result forwarding', () => {
       type: 'qoder_config_result', requestId: 'deferred-wire', status: 'invalid', deferredFinal: true,
       rollback: 'failed', observedModel: 'byok/rpc-reject-effort', observedReasoningEffort: 'high', reason: 'rollback refused',
     });
-    expect(scope.lastInitConfig).toMatchObject({ model: 'gmodel_latest', reasoningEffort: 'high' });
+    expect(scope.lastInitConfig).toMatchObject({ model: 'byok/rpc-reject-effort', reasoningEffort: 'high' });
     expect(await handle('config_result', {
       requestId: 'bad-rollback', status: 'invalid', rollback: 'unknown',
     })).toBe(false);
@@ -885,6 +1027,7 @@ describe('Qoder worker deferred control-result forwarding', () => {
     const failPending = loadWorkerFunction<(status?: 'error' | 'unavailable') => void>(
       'failPendingQoderControlRequests', scope,
     );
+    scope.pendingQoderConfig.add('deferred-backend-exit');
     expect(await handle('config_result', {
       requestId: 'deferred-backend-exit', status: 'future_only', model: 'gmodel_latest', reasoningEffort: 'low',
     })).toBe(true);
@@ -1417,6 +1560,312 @@ describe('worker-pool & command-handler live zero-restart Qoder /modelpin and /e
     worker.emit('exit', 1, null);
     await waitFor(() => deferred.mock.calls.length === 1);
     expect(deferred.mock.calls[0]?.[0]).toMatchObject({ status: 'error', deferredFinal: true });
+  });
+
+  it('synchronizes observed requested effort into ACP desired state and worker launch config on rollback failure', async () => {
+    const fixture = createFakeQoderFixture();
+    const scriptPath = join(fixture.root, 'fake-qoder-live-acp.mjs');
+    const original = readFileSync(scriptPath, 'utf8');
+    const needle = "      effort = params.value;\n    }\n    emitConfigUpdate();";
+    const patched = original.replace(needle, "      effort = params.value;\n      if (params.value === 'low') {\n        emitConfigUpdate();\n        send({ id, error: { code: -32602, message: 'Ambiguous effort commit' } });\n        return;\n      }\n    }\n    emitConfigUpdate();");
+    expect(patched).not.toBe(original);
+    writeFileSync(scriptPath, patched);
+    const session = new QoderAcpSession({
+      executable: fixture.executable,
+      cwd: fixture.root,
+      env: { ...process.env, QODER_LIVE_TEST_LOG: fixture.log },
+      model: 'ultimate', effort: 'high', idleTimeoutMs: 0,
+    });
+    try {
+      await session.open();
+      await expect(session.setConfigOption('reasoning_effort', 'low')).rejects.toThrow('Ambiguous effort commit');
+      expect(session.getDesiredConfig()).toMatchObject({ effort: 'low' });
+    } finally {
+      await session.close(true);
+    }
+
+    const scope: Record<string, any> = {
+      lastInitConfig: { cliId: 'qodercli', reasoningEffort: 'high' },
+      cliAdapter: { runnerFramedInput: true },
+      pendingQoderEffort: new Map([['rollback-failed-sync', 'low']]),
+      pendingQoderConfig: new Set<string>(),
+      pendingQoderDeferred: new Set<string>(),
+      isCodexReasoningEffort,
+      send: () => {},
+    };
+    const handle = loadWorkerFunction<(kind: string, payload: Record<string, unknown>) => Promise<boolean>>(
+      'handleTrustedCodexAppMarker', scope,
+    );
+    expect(await handle('effort_result', {
+      requestId: 'rollback-failed-sync', status: 'invalid', rollback: 'failed', observedReasoningEffort: 'low',
+    })).toBe(true);
+    expect(scope.lastInitConfig.reasoningEffort).toBe('low');
+  });
+
+  it('expires worker pending ids on a real daemon timeout and rejects the late result', async () => {
+    const { ds, worker } = makeQoderSession('ultimate', 'high');
+    const result = await updateQoderEffort(ds, 'low', 5);
+    expect(result).toMatchObject({ status: 'error' });
+    const cancel = worker.send.mock.calls.map(call => call[0]).find((msg: any) => msg.type === 'qoder_control_cancel');
+    expect(cancel).toBeDefined();
+    const scope: Record<string, any> = {
+      pendingQoderEffort: new Map([[cancel.requestId, 'low']]),
+      pendingQoderConfig: new Set([cancel.requestId]),
+      pendingQoderDeferred: new Set([cancel.requestId]),
+    };
+    await loadWorkerMessageHandler('qoder_control_cancel', scope)({ type: 'qoder_control_cancel', requestId: cancel.requestId });
+    expect(scope.pendingQoderEffort.size).toBe(0);
+    expect(scope.pendingQoderConfig.size).toBe(0);
+    expect(scope.pendingQoderDeferred.size).toBe(0);
+  });
+
+  it('does not emit a stale modelpin failure after its worker generation is replaced', async () => {
+    const { ds, worker, rootId } = makeQoderSession('ultimate', 'high');
+    const replies: string[] = [];
+    const deps: any = {
+      activeSessions: new Map([[sessionKey(rootId, app), ds]]),
+      sessionReply: async (_rootId: string, text: string) => { replies.push(text); },
+    };
+    let requestId = '';
+    worker.send.mockImplementation((msg: any) => {
+      if (msg.type !== 'qoder_config') return;
+      requestId = msg.requestId;
+      queueMicrotask(() => worker.emit('message', {
+        type: 'qoder_config_result', requestId, status: 'future_only', model: 'gmodel_latest', reasoningEffort: 'low',
+      }));
+    });
+    await handleCommand('/modelpin', rootId, {
+      messageId: 'stale-generation', senderId: 'ou_owner', content: '/modelpin gmodel_latest low', msgType: 'text',
+    } as any, deps, app);
+    ds.worker = Object.assign(new EventEmitter(), { killed: false, send: vi.fn() }) as any;
+    ds.workerGeneration += 1;
+    worker.emit('message', {
+      type: 'qoder_config_result', requestId, status: 'invalid', deferredFinal: true, reason: 'stale worker',
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(replies.some(text => text.includes('延迟应用失败'))).toBe(false);
+  });
+
+  it('opens a cold ACP for an attached task instead of deadlocking before confirmation', async () => {
+    const r = startRunner();
+    const { ds, worker, rootId } = makeQoderSession('ultimate', 'high');
+    ds.session.cliSessionId = undefined;
+    const submitted: string[] = [];
+    const deps: any = {
+      activeSessions: new Map([[sessionKey(rootId, app), ds]]),
+      sessionReply: async () => {},
+      submitEffortTask: async (_session: any, message: any, task: string) => {
+        submitted.push(task);
+        r.sendFrame({ type: 'prompt', text: task, turnId: `turn-${message.messageId}` });
+        return true;
+      },
+    };
+    r.h.child.stdout.on('data', () => {
+      for (const marker of parseOsc777Markers(r.h.stdout)) {
+        if (marker.kind === 'thread') ds.session.cliSessionId = marker.payload.threadId;
+        if (marker.kind === 'effort_result' || marker.kind === 'config_result') {
+          worker.emit('message', { type: `qoder_${marker.kind}`, ...marker.payload });
+        }
+      }
+    });
+    worker.send.mockImplementation((msg: any) => {
+      if (msg.type === 'qoder_effort') {
+        r.sendFrame({ type: 'effort', requestId: msg.requestId, effort: msg.effort, awaitApply: msg.awaitApply });
+      }
+    });
+    const command = handleCommand('/effort', rootId, {
+      messageId: 'cold-bridge-task', senderId: 'ou_owner', content: '/effort low bridge-task', msgType: 'text',
+    } as any, deps, app);
+    await command;
+    expect(submitted).toEqual(['bridge-task']);
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-cold-bridge-task'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'turn-cold-bridge-task')?.payload.content)
+      .toBe('reply:bridge-task|model=ultimate|effort=low');
+  });
+
+  it('rechecks operate permission after deferred effort applies before submitting the task', async () => {
+    const { ds, worker, rootId } = makeQoderSession('ultimate', 'high');
+    const submitEffortTask = vi.fn(async () => true);
+    const deps: any = {
+      activeSessions: new Map([[sessionKey(rootId, app), ds]]),
+      sessionReply: async () => {},
+      submitEffortTask,
+    };
+    let requestId = '';
+    worker.send.mockImplementation((msg: any) => {
+      if (msg.type !== 'qoder_effort') return;
+      requestId = msg.requestId;
+      queueMicrotask(() => worker.emit('message', {
+        type: 'qoder_effort_result', requestId, status: 'future_only',
+      }));
+    });
+    const command = handleCommand('/effort', rootId, {
+      messageId: 'revoke-before-final', senderId: 'ou_owner', content: '/effort low protected-task', msgType: 'text',
+    } as any, deps, app);
+    await waitFor(() => requestId.length > 0);
+    vi.mocked(dispatcher.canOperate).mockReturnValue(false);
+    worker.emit('message', {
+      type: 'qoder_config_result', requestId, status: 'applied', deferredFinal: true,
+      observedModel: 'ultimate', observedReasoningEffort: 'low',
+    });
+    await command;
+    expect(submitEffortTask).not.toHaveBeenCalled();
+  });
+
+  it('does not submit an earlier attached task after a newer selection wins', async () => {
+    const { ds, worker, rootId } = makeQoderSession('ultimate', 'high');
+    const submitted: string[] = [];
+    const deps: any = {
+      activeSessions: new Map([[sessionKey(rootId, app), ds]]),
+      sessionReply: async () => {},
+      submitEffortTask: async (_session: any, _message: any, task: string) => { submitted.push(task); return true; },
+    };
+    const requestIds: string[] = [];
+    worker.send.mockImplementation((msg: any) => {
+      if (msg.type !== 'qoder_effort') return;
+      requestIds.push(msg.requestId);
+      queueMicrotask(() => worker.emit('message', {
+        type: 'qoder_effort_result', requestId: msg.requestId, status: 'future_only',
+      }));
+    });
+    const first = handleCommand('/effort', rootId, {
+      messageId: 'task-low', senderId: 'ou_owner', content: '/effort low task-low', msgType: 'text',
+    } as any, deps, app);
+    await waitFor(() => requestIds.length === 1);
+    const second = handleCommand('/effort', rootId, {
+      messageId: 'task-medium', senderId: 'ou_owner', content: '/effort medium task-medium', msgType: 'text',
+    } as any, deps, app);
+    await waitFor(() => requestIds.length === 2);
+    worker.emit('message', {
+      type: 'qoder_config_result', requestId: requestIds[0], status: 'applied', deferredFinal: true,
+      observedModel: 'ultimate', observedReasoningEffort: 'low',
+    });
+    await first;
+    expect(submitted).not.toContain('task-low');
+    worker.emit('message', {
+      type: 'qoder_config_result', requestId: requestIds[1], status: 'applied', deferredFinal: true,
+      observedModel: 'ultimate', observedReasoningEffort: 'medium',
+    });
+    await second;
+    expect(submitted).toEqual(['task-medium']);
+  });
+
+  it('holds an attached task until deferred effort applies and leaves it unsubmitted on rejection', async () => {
+    const { ds, worker, rootId } = makeQoderSession('ultimate', 'high');
+    const replies: string[] = [];
+    const submitEffortTask = vi.fn(async () => true);
+    const deps: any = {
+      activeSessions: new Map([[sessionKey(rootId, app), ds]]),
+      sessionReply: async (_rootId: string, text: string) => { replies.push(text); },
+      submitEffortTask,
+    };
+    let requestId = '';
+    worker.send.mockImplementation((msg: any) => {
+      if (msg.type !== 'qoder_effort') return;
+      requestId = msg.requestId;
+      queueMicrotask(() => worker.emit('message', {
+        type: 'qoder_effort_result', requestId, status: 'future_only',
+      }));
+    });
+    const command = handleCommand('/effort', rootId, {
+      messageId: 'deferred-task', senderId: 'ou_owner', content: '/effort high do-the-work', msgType: 'text',
+    } as any, deps, app);
+    await waitFor(() => requestId.length > 0);
+    expect(submitEffortTask).not.toHaveBeenCalled();
+    worker.emit('message', {
+      type: 'qoder_config_result', requestId, status: 'invalid', deferredFinal: true,
+      rollback: 'succeeded', observedModel: 'ultimate', observedReasoningEffort: 'high', reason: 'not supported',
+    });
+    await command;
+    expect(submitEffortTask).not.toHaveBeenCalled();
+    expect(replies.some(text => text.includes('附带任务未投递'))).toBe(true);
+  });
+
+  it.each([
+    { finalStatus: 'applied', shouldSubmit: true },
+    { finalStatus: 'superseded', shouldSubmit: false },
+  ] as const)('settles an attached task only after deferred $finalStatus', async ({ finalStatus, shouldSubmit }) => {
+    const { ds, worker, rootId } = makeQoderSession('ultimate', 'high');
+    const replies: string[] = [];
+    const submitEffortTask = vi.fn(async () => true);
+    const deps: any = {
+      activeSessions: new Map([[sessionKey(rootId, app), ds]]),
+      sessionReply: async (_rootId: string, text: string) => { replies.push(text); },
+      submitEffortTask,
+    };
+    let requestId = '';
+    worker.send.mockImplementation((msg: any) => {
+      if (msg.type !== 'qoder_effort') return;
+      requestId = msg.requestId;
+      queueMicrotask(() => worker.emit('message', {
+        type: 'qoder_effort_result', requestId, status: 'future_only',
+      }));
+    });
+    const command = handleCommand('/effort', rootId, {
+      messageId: `deferred-task-${finalStatus}`, senderId: 'ou_owner', content: '/effort high do-the-work', msgType: 'text',
+    } as any, deps, app);
+    await waitFor(() => requestId.length > 0);
+    expect(submitEffortTask).not.toHaveBeenCalled();
+    worker.emit('message', {
+      type: 'qoder_config_result', requestId, status: finalStatus, deferredFinal: true,
+      ...(finalStatus === 'applied'
+        ? { observedModel: 'ultimate', observedReasoningEffort: 'high' }
+        : { reason: 'superseded by a newer command' }),
+    });
+    await command;
+    expect(submitEffortTask).toHaveBeenCalledTimes(shouldSubmit ? 1 : 0);
+    if (!shouldSubmit) expect(replies.some(text => text.includes('附带任务未投递'))).toBe(true);
+  });
+
+  it('persists the requested observed effort when native compensation fails', async () => {
+    const { ds, worker } = makeQoderSession('ultimate', 'high');
+    const pending = updateQoderEffort(ds, 'low', 2000);
+    const sent = worker.send.mock.calls[0]?.[0];
+    worker.emit('message', {
+      type: 'qoder_effort_result', requestId: sent.requestId, status: 'invalid', rollback: 'failed',
+      observedModel: 'ultimate', observedReasoningEffort: 'low', reason: 'rollback refused',
+    });
+    expect(await pending).toMatchObject({ status: 'invalid', rollback: 'failed', observedReasoningEffort: 'low' });
+    expect(ds.activeReasoningEffort).toBe('low');
+    expect(ds.session.reasoningEffort).toBe('low');
+    expect(ds.session.modelPin).toMatchObject({ model: 'ultimate', effort: 'low' });
+    expect(store.getSessionFresh(ds.session.sessionId)?.modelPin).toMatchObject({ model: 'ultimate', effort: 'low' });
+  });
+
+  it('reconciles daemon effort with observed state after an effort-only rollback', async () => {
+    const { ds, worker } = makeQoderSession('ultimate', 'high');
+    const pending = updateQoderEffort(ds, 'low', 2000);
+    const sent = worker.send.mock.calls[0]?.[0];
+    ds.activeReasoningEffort = 'low';
+    worker.emit('message', {
+      type: 'qoder_effort_result', requestId: sent.requestId, status: 'invalid', rollback: 'succeeded',
+      observedModel: 'ultimate', observedReasoningEffort: 'high', reason: 'ambiguous effort commit',
+    });
+    expect(await pending).toMatchObject({ status: 'invalid', rollback: 'succeeded', observedReasoningEffort: 'high' });
+    expect(ds.activeReasoningEffort).toBe('high');
+    expect(ds.session.reasoningEffort).toBe('high');
+    expect(ds.session.modelPin).toMatchObject({ model: 'ultimate', effort: 'high' });
+  });
+
+  it('rejects a late config result whose request is no longer pending', async () => {
+    const sent: any[] = [];
+    const scope: Record<string, any> = {
+      lastInitConfig: { cliId: 'qodercli', model: 'ultimate', reasoningEffort: 'high' },
+      cliAdapter: { runnerFramedInput: true },
+      pendingQoderEffort: new Map<string, string>(),
+      pendingQoderConfig: new Set<string>(),
+      pendingQoderDeferred: new Set<string>(),
+      isCodexReasoningEffort,
+      send: (msg: any) => sent.push(msg),
+    };
+    const handle = loadWorkerFunction<(kind: string, payload: Record<string, unknown>) => Promise<boolean>>(
+      'handleTrustedCodexAppMarker', scope,
+    );
+    expect(await handle('config_result', {
+      requestId: 'stale-after-timeout', status: 'applied', model: 'gmodel_latest', reasoningEffort: 'low',
+    })).toBe(false);
+    expect(sent).toHaveLength(0);
+    expect(scope.lastInitConfig).toMatchObject({ model: 'ultimate', reasoningEffort: 'high' });
   });
 
   it('uses the Qoder-specific effort line in /help', async () => {
