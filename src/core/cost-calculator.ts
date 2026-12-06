@@ -1182,12 +1182,25 @@ function readCodexTokenAggregateCached(
       if (widenedBaseOffset < baseOffset) {
         const widened = scanFromWindow(widenedBaseOffset, false);
         if (!widened) {
-          closeSync(fd);
-          usageFileCache.delete(key);
-          return null;
+          // The widen is best-effort enrichment. When the fast tail already
+          // recovered both billing metrics (cumulative + context), the only
+          // missing metric is the model; a read failure in the extra scan must
+          // not discard the usable tail result. Keep the tail window (model
+          // stays empty, fail-closed) and continue through the stat/cache
+          // path. A tail that still lacks a billing metric keeps the historical
+          // fail-closed null, since the widen was the only recovery path.
+          const tailHasAllUsage = !!win.previewAgg.latestCodexUsage
+            && !!win.previewAgg.latestContextUsage;
+          if (!tailHasAllUsage) {
+            closeSync(fd);
+            usageFileCache.delete(key);
+            return null;
+          }
+          logger.warn(`Codex transcript back-scan failed for ${path}; keeping the tail window without a recovered model`);
+        } else {
+          baseOffset = widenedBaseOffset;
+          win = widened;
         }
-        baseOffset = widenedBaseOffset;
-        win = widened;
       }
     }
     ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
