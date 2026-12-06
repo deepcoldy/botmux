@@ -790,7 +790,7 @@ export interface CliAdapter {
   readonly skillsDir?: string;
 
   /** Optional: resolve the effective global skills directory for a spawn's
-   *  child env override (e.g. per-bot `ATOMCODE_HOME`/`HOME` or `envUnset`).
+   *  child env override (e.g. per-bot `ATOMCODE_HOME`/`QODER_CONFIG_DIR`/`HOME` or `envUnset`).
    *  Used by zero-prompt preflight so an isolated home is neither falsely
    *  rejected nor skipped when contaminated. */
   resolveSkillsDir?(opts: { baseEnv?: NodeJS.ProcessEnv; env?: NodeJS.ProcessEnv; envUnset?: readonly string[] }): string | undefined;
