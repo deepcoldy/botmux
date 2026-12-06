@@ -1,3 +1,8 @@
+import {
+  normalizeOpenApiBaseUrl,
+  resolveOpenApiBaseUrl,
+} from './open-api-base-url.js';
+
 /**
  * 飞书中国版 (Feishu) ↔ 国际版 (Lark) 的 host 单一事实源。
  *
@@ -14,12 +19,10 @@
 export type Brand = 'feishu' | 'lark';
 
 export interface LarkHosts {
-  /**
-   * open-apis 基址 + 开放平台控制台 (`/app/...` 深链)。也是传给 SDK
-   * `Lark.Client({ domain })` / `Lark.WSClient({ domain })` 的值
-   * （见 {@link sdkDomain}）。
-   */
+  /** OpenAPI 基址，也用于 WSClient 的 `/callback/ws/endpoint` 握手。 */
   openApi: string;
+  /** 开放平台网页控制台。永远使用官方域名，不随 OpenAPI 网关覆盖。 */
+  console: string;
   /** OAuth authorize host (`accounts.*`)——`/login` 用户授权码流程用。 */
   accounts: string;
   /** 客户端 AppLink host（不含 scheme）——拼"打开群聊"等深链用。 */
@@ -28,12 +31,14 @@ export interface LarkHosts {
 
 const FEISHU: LarkHosts = {
   openApi: 'https://open.feishu.cn',
+  console: 'https://open.feishu.cn',
   accounts: 'https://accounts.feishu.cn',
   applink: 'applink.feishu.cn',
 };
 
 const LARK: LarkHosts = {
   openApi: 'https://open.larksuite.com',
+  console: 'https://open.larksuite.com',
   accounts: 'https://accounts.larksuite.com',
   applink: 'applink.larksuite.com',
 };
@@ -47,9 +52,36 @@ export function normalizeBrand(v: unknown): Brand {
   return v === 'lark' ? 'lark' : 'feishu';
 }
 
-/** 取指定 brand 的 host 三元组，缺省 feishu。 */
-export function larkHosts(brand: Brand = 'feishu'): LarkHosts {
-  return brand === 'lark' ? LARK : FEISHU;
+const warnedInvalidOpenApiValues = new Set<string>();
+
+function forgivingOpenApiOverride(raw: unknown, source: string): string | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  try { return normalizeOpenApiBaseUrl(raw); }
+  catch {
+    // Do not print the value: rejected input may contain embedded credentials.
+    const key = `${source}:${typeof raw}:${String(raw)}`;
+    if (!warnedInvalidOpenApiValues.has(key)) {
+      warnedInvalidOpenApiValues.add(key);
+      console.warn(`[lark] 忽略非法的 ${source}；继续使用下一优先级或官方默认基址`);
+    }
+    return undefined;
+  }
+}
+
+/** Test cleanup for warning de-duplication; no configuration state is changed. */
+export function __testOnly_resetOpenApiBaseUrlWarnings(): void {
+  warnedInvalidOpenApiValues.clear();
+}
+
+/**
+ * Pure host projection, safe for browser bundles. `openApiBaseUrl` is an
+ * explicit per-call override; Node-only env/config/platform layering lives in
+ * lark-runtime-hosts.ts. Console / accounts / applink always stay official.
+ */
+export function larkHosts(brand: Brand = 'feishu', openApiBaseUrl?: string): LarkHosts {
+  const base = brand === 'lark' ? LARK : FEISHU;
+  const bot = forgivingOpenApiOverride(openApiBaseUrl, `${brand} Bot openApiBaseUrl`);
+  return { ...base, openApi: resolveOpenApiBaseUrl(brand, { bot }) };
 }
 
 /**
@@ -59,8 +91,8 @@ export function larkHosts(brand: Brand = 'feishu'): LarkHosts {
  * `default: return domain`——所以直接给 openApi URL 字符串与给
  * `Domain.Lark` 枚举完全等价，且本模块无需依赖 SDK（也让单测无需 mock SDK）。
  */
-export function sdkDomain(brand: Brand = 'feishu'): string {
-  return larkHosts(brand).openApi;
+export function sdkDomain(brand: Brand = 'feishu', openApiBaseUrl?: string): string {
+  return larkHosts(brand, openApiBaseUrl).openApi;
 }
 
 /** 构造"在客户端打开群聊"的 AppLink，按 brand 选 applink host。 */

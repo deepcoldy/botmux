@@ -131,6 +131,14 @@ const CONSUMERS: Record<string, Rule> = {
       + 'replays the residual.',
     count: 2,
   },
+  'core/dashboard-ipc-server.ts::stop::closeSession': {
+    category: 'infrastructure',
+    why: 'The administrative capacity route reuses closeSession with its exact token; it returns the whole refused/residual outcome and occupied snapshot, never an accounting reset.',
+  },
+  'core/worker-pool.ts::work::closeSession': {
+    category: 'infrastructure',
+    why: 'The administrative stop wrapper retains refusal/residual and timeout outcomes, releases only the captured token after independently confirmed teardown, and returns the complete close result.',
+  },
   'core/dashboard-ipc-server.ts::closeCurrentGeneration::closeSession': {
     category: 'infrastructure',
     why: 'The close route returns the complete refusal/residual result unchanged; this wrapper only captures the pool-selected generation release ticket.',
@@ -218,7 +226,10 @@ const CONSUMERS: Record<string, Rule> = {
     category: 'background',
     why: 'Loser cleanup on an idempotency race; wrapper logs both.',
   },
-  'core/trigger-session.ts::triggerSessionTurnAdmitted::closeSessionForBackgroundCleanup': {
+  // PR #4055 split this function: the webhook-credential wrapper keeps the name
+  // triggerSessionTurnAdmitted, while the former admission/dispatch body (and
+  // these four close call sites) was renamed dispatchSessionTurn.
+  'core/trigger-session.ts::dispatchSessionTurn::closeSessionForBackgroundCleanup': {
     category: 'background',
     why: 'Admission failure cleanup; wrapper logs both.',
     count: 4,
@@ -245,7 +256,7 @@ const CONSUMERS: Record<string, Rule> = {
     why: 'Assistant-mode owner left / mode enabled: stops workers that cannot be suspended; '
       + 'no UI is waiting, the wrapper logs refusal and residual.',
   },
-  'daemon.ts::handleThreadReplyAdmitted::closeSession': {
+  'daemon.ts::handleThreadReplyAdmittedInner::closeSession': {
     category: 'user_surface',
     why: '`@session fresh` (dispatch --into --session-mode fresh) on a live topic session: a refusal '
       + 'keeps the session and replies error + remote taskId in the topic; a residual is replied with '
@@ -319,6 +330,15 @@ const CONSUMERS: Record<string, Rule> = {
   'daemon.ts::retireVcMeetingCodexAppDispatchAfterBackingMissing::closeCliMismatchedSessionsForBot': {
     category: 'background',
     why: 'VC retire path resweep; the sweep counts residual and failed.',
+  },
+  'daemon.ts::terminalizeOrphanSession::closeSession': {
+    category: 'background',
+    why: 'Orphan-reconciliation terminalization runs only after the provider '
+      + 'authoritatively proves the remote lineage is gone (missing-remote proof), so '
+      + 'there is no residual remote session; closeSession failures return {ok:false} and '
+      + 'the remote control resolver settles the control as not_applied for retry while '
+      + 'the proof owner is abandoned/retried. The user-facing orphaned card is emitted '
+      + 'by the resolver through the control outbox, not by this close call itself.',
   },
 };
 

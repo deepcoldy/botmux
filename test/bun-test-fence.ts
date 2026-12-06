@@ -48,6 +48,12 @@ import {
  * behaviour rather than inventing a third semantic.
  */
 
+// Same fenced-run markers as test/unit-setup.ts: the capacity/recovery adversarial
+// suites gate real-subprocess probes on them, and the standard `bun test` entry
+// (scripts/run-bun-tests.mjs via this preload) must provide them.
+process.env.BOTMUX_FENCED_RUN = '1';
+process.env.BOTMUX_NO_CLAIM = '1';
+
 // DATA-DIR + MOJO FENCE — shared with vitest's unit-setup.ts / e2e-setup.ts via
 // test/helpers/session-data-dir-fence.ts. Bun resolves the real `vitest`
 // package at this preload position (ahead of bun-test-shim.ts), and the

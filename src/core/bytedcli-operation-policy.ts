@@ -283,7 +283,9 @@ export function parseBytedcliOperation(argv: readonly string[], inputs?: Bytedcl
           staged.push({ id: id === '-' ? 'stdin' : id, flag: flag as '--file' | '--attachment', argvIndex, dataBase64, encoding: 'binary' });
         }
         if (snapshots.stdinBase64 !== undefined && !business.argv.includes('-') || snapshots.files?.some(file => !staged.some(input => input.id === file.id))) deny();
-        return result(business.entry.id, business.entry.effect, business.argv, {}, staged, 'isolated-native', business.entry.requiredRuntime);
+        const executionArgv = business.entry.execution === 'host-api'
+          ? matchSkillApi(business.argv, snapshots)?.argv ?? deny() : business.argv;
+        return result(business.entry.id, business.entry.effect, executionArgv, {}, staged, business.entry.execution, business.entry.requiredRuntime);
       }
       const canonical = declaredCanonical ?? parseBytedcliFallbackArgv(args);
       const staged: BytedcliStagedInput[] = [];

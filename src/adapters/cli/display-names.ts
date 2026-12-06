@@ -43,6 +43,8 @@ export const CLI_DISPLAY_NAMES: Readonly<Record<CliId, string>> = {
   'doubao': 'Doubao',
   nca: 'NCA',
   atomcode: 'AtomCode',
+  codebuddy: 'CodeBuddy',
+  qodercli: 'Qoder CLI',
 };
 
 /** Display name for a possibly-unknown id (persisted / runtime-supplied). */

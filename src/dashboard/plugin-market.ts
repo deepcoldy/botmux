@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import { resolveCliSpawn } from '../core/self-spawn.js';
+import type { InstalledPluginSource } from '../core/plugins/types.js';
 import { parsePluginPackageManifest } from '../core/plugins/manifest.js';
 import { assertPluginServiceStopped } from '../core/plugins/service-manager.js';
 import { getInstalledPlugin } from '../services/plugin-registry-store.js';
@@ -23,6 +24,7 @@ import {
   type GithubReleaseClientOptions,
 } from '../core/plugins/github-release.js';
 import { readPackageManifestFromTgz } from '../core/plugins/tar-archive.js';
+import { redactChildEnv } from '../utils/child-env.js';
 
 const CATALOG_URL = 'https://raw.githubusercontent.com/botmux-ai/plugin-market/main/index.json';
 const REGISTRY = '--registry=https://registry.npmjs.org/';
@@ -74,7 +76,11 @@ export interface PluginInstallPlan {
   authorityDigest?: string;
 }
 interface PendingPlan extends PluginInstallPlan { principal: string }
-export interface MarketInstalledPlugin { id: string; packageName: string; version: string }
+export interface MarketInstalledPlugin {
+  id: string; packageName: string; version: string;
+  source?: InstalledPluginSource;
+  integrity?: string;
+}
 export interface GithubReleasePlanMetadata {
   version: string;
   integrity: string;
@@ -146,14 +152,17 @@ export function createPluginMarket(deps: PluginMarketDependencies) {
     try { deps.assertStopped(id); }
     catch { throw new PluginMarketError(409, '请先停止插件后台服务，再更新或卸载'); }
   }
-  async function prepare(rawId: unknown, principal: string) {
+  type CurrentRelease = { currentVersion: string };
+  function prepare(rawId: unknown, principal: string): Promise<PluginInstallPlan>;
+  function prepare(rawId: unknown, principal: string, checkInstalled: true): Promise<PluginInstallPlan | CurrentRelease>;
+  async function prepare(rawId: unknown, principal: string, checkInstalled = false): Promise<PluginInstallPlan | CurrentRelease> {
     if (!pluginId.safeParse(rawId).success) throw new PluginMarketError(400, '插件 ID 无效');
     const entry = (await catalog()).items.find(item => item.id === rawId);
     if (!entry) throw new PluginMarketError(404, '目录中找不到此插件');
     assertPackageIdentity(entry.id, entry.package);
     const expectedState = pluginRecordHash(deps.installed(entry.id));
     const expectedRevision = deps.revision();
-    if (deps.installed(entry.id)) stopped(entry.id);
+    if (!checkInstalled && deps.installed(entry.id)) stopped(entry.id);
 
     let planFields: Omit<PendingPlan, 'nonce' | 'id' | 'packageName' | 'expiresAt' | 'principal' | 'expectedState' | 'expectedRevision'>;
     if (entry.distribution?.type === 'github-release') {
@@ -202,6 +211,22 @@ export function createPluginMarket(deps: PluginMarketDependencies) {
         integrity: metadata.integrity,
         sourceType: 'npm',
       };
+    }
+    if (checkInstalled) {
+      const current = deps.installed(entry.id);
+      if (!current || pluginRecordHash(current) !== expectedState || deps.revision() !== expectedRevision) {
+        throw new PluginMarketError(409, '插件安装状态已变化，请重新检查更新');
+      }
+      const source = current.source;
+      const sameArchive = planFields.sourceType === 'github-release'
+        ? source?.type === 'github-release' && source.repo === planFields.releaseRepo
+          && source.tag === planFields.releaseTag && source.asset === planFields.releaseAsset
+          && source.integrity === planFields.integrity
+        : source?.type === 'npm' && current.integrity === planFields.integrity;
+      if (current.packageName === entry.package && current.version === planFields.version && sameArchive) {
+        return { currentVersion: current.version };
+      }
+      stopped(entry.id);
     }
     prune();
     if (plans.size >= 100) throw new PluginMarketError(429, '待确认的安装过多，请稍后重试');
@@ -270,7 +295,7 @@ const exec = promisify(execFile);
 async function run(command: string, args: string[], timeout = 120_000) {
   return exec(command, args, {
     timeout, maxBuffer: 2 * 1024 * 1024, shell: false,
-    env: { ...process.env, npm_config_audit: 'false', npm_config_fund: 'false', npm_config_registry: 'https://registry.npmjs.org/' },
+    env: { ...redactChildEnv(process.env), npm_config_audit: 'false', npm_config_fund: 'false', npm_config_registry: 'https://registry.npmjs.org/' },
   });
 }
 async function runCli(args: string[]) {

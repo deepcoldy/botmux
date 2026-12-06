@@ -317,7 +317,34 @@ function codexAsyncQuestionRecord(payload: any): CodexAsyncQuestionRecord | unde
   };
 }
 
+export function isCursorInputMarker(value: string | undefined): value is string {
+  return value !== undefined
+    && /^<botmux_routing>botmux_input_id: [0-9a-f]{32}<\/botmux_routing>$/.test(value);
+}
+
+/** Cursor's raw PTY can leave a backslash on the preceding line. Keep the
+ * correlation block on its own single line so the marker is unchanged.
+ *
+ * Real Cursor transcript user records are wrapped by Cursor itself in a
+ * `<timestamp>…</timestamp>` prefix and a `<user_query>…</user_query>`
+ * envelope whose closing tag is the record's last line (observed on
+ * cursor-agent 2026.08–2026.09 transcripts: every user row has this shape),
+ * so the marker is not the final line of `event.text`. Scan from the last
+ * line and take the last marker-shaped line: the write's own marker is
+ * appended after the prompt and therefore outranks any marker-shaped text
+ * the prompt itself may contain. The raw submitted message passed to
+ * `CodexBridgeQueue.mark` has no envelope and still resolves to its marker. */
+export function readCursorInputMarker(text: string): string | undefined {
+  const lines = text.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const candidate = lines[i]!.trim();
+    if (isCursorInputMarker(candidate)) return candidate;
+  }
+  return undefined;
+}
+
 export interface CodexBridgeEvent {
+  verifiedCursorHcInput?: true;
   /** Synthetic uuid for dedup: `<absPath>:<byteOffset>` of the line start.
    *  Stable across re-drains because rollout files are append-only. The
    *  cross-generation bridge rewrites this to a content id (see
@@ -373,6 +400,9 @@ export interface CodexBridgeEvent {
    * shares this object with the matching final so an ambiguous turn can be
    * ignored as a unit, including during buffered replay. */
   softNewlineInput?: { candidate: string };
+  /** Managed Cursor correlation. A terminal carries the same user record's
+   * marker and byte position. It identifies the reply route, not exact input. */
+  cursorInputMarker?: { value: string; userUuid: string; jsonlPath: string; userOffset: number };
   /** For kind 'cot': the thinking / tool-call entries parsed from this line. */
   cotEntries?: CodexCotEntry[];
   /** For kind 'async_question': a non-blocking question the model asked. The
@@ -383,6 +413,8 @@ export interface CodexBridgeEvent {
    *  Never a turn boundary and never part of the thinking timeline; it lets
    *  the worker see what the model said right after a same-turn steer. */
   assistantMessage?: string;
+  /** Antigravity 在新输入边界交付上一轮后台等待期间已生成的正文。 */
+  antigravityBackgroundProgress?: true;
   /** For kind 'cot' (Codex): the model called a tool here, but the call's
    *  thinking-timeline entry is deferred (a wrapped shell call surfaces when
    *  its command completes, or at the turn's end). Marks the moment only. */
@@ -545,6 +577,7 @@ export function codexCotEntriesFromResponseItem(p: any): CodexCotEntry[] {
 export const CODEX_RATE_LIMIT_ERROR_CODE = 'codex_rate_limited';
 export const CODEX_AUTH_ERROR_CODE = 'codex_auth_failed';
 export const CODEX_INVALID_REQUEST_ERROR_CODE = 'codex_invalid_request';
+export const CODEX_MODEL_UNAVAILABLE_ERROR_CODE = 'codex_model_unavailable';
 export const CODEX_CONNECTION_ERROR_CODE = 'codex_connection_failed';
 /** Model gateway / upstream service failure (5xx, gRPC stream cancel, …):
  *  the request reached the model service but the SERVER side failed. Distinct
@@ -613,29 +646,28 @@ function parseEmbeddedJson(value: unknown): unknown {
   try { return JSON.parse(trimmed); } catch { return undefined; }
 }
 
-/** Peel provider wrappers such as `{ message: "{\"error\":{...}}" }`. */
-function codexFailureLeaf(error: unknown): unknown {
+/** Visit only provider error wrappers, never arbitrary request payload or metadata. */
+function codexFailureEnvelopes(error: unknown): unknown[] {
+  const envelopes = [error];
   let current = error;
   for (let depth = 0; depth < 6; depth++) {
     const parsed = parseEmbeddedJson(current);
     if (parsed !== undefined) {
       current = parsed;
-      continue;
+    } else {
+      if (!current || typeof current !== 'object') break;
+      const value = current as Record<string, unknown>;
+      const next = value.error !== undefined ? value.error : parseEmbeddedJson(value.message);
+      if (next === undefined) break;
+      current = next;
     }
-    if (!current || typeof current !== 'object') break;
-    const value = current as Record<string, unknown>;
-    if (value.error !== undefined) {
-      current = value.error;
-      continue;
-    }
-    const parsedMessage = parseEmbeddedJson(value.message);
-    if (parsedMessage !== undefined) {
-      current = parsedMessage;
-      continue;
-    }
-    break;
+    envelopes.push(current);
   }
-  return current;
+  return envelopes;
+}
+
+function codexFailureLeaf(error: unknown): unknown {
+  return codexFailureEnvelopes(error).at(-1);
 }
 
 /** Opt-in capacity discriminator for Codex recovery, separate from the shared
@@ -744,12 +776,78 @@ export function safeFailureSummary(error: unknown): string | undefined {
  *  Shared with the TRAE drainer (traex-transcript.ts), whose task_complete
  *  error payloads use the same Codex-family shape — keep one classifier so
  *  both bridges map e.g. connection failures to the same code. */
+const CODEX_HTTP_FAILURES: Readonly<Record<string, string>> = {
+  '400': CODEX_INVALID_REQUEST_ERROR_CODE,
+  '401': CODEX_AUTH_ERROR_CODE,
+  '403': CODEX_AUTH_ERROR_CODE,
+  '413': CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE,
+  '429': CODEX_RATE_LIMIT_ERROR_CODE,
+  '500': CODEX_UPSTREAM_ERROR_CODE,
+  '502': CODEX_UPSTREAM_ERROR_CODE,
+  '503': CODEX_UPSTREAM_ERROR_CODE,
+  '504': CODEX_UPSTREAM_ERROR_CODE,
+};
+
+type CodexHttpStatusFields = {
+  status?: unknown;
+  status_code?: unknown;
+  statusCode?: unknown;
+};
+
+function codexMappedHttpFailure(raw: unknown): string | undefined {
+  if ((typeof raw !== 'number' && typeof raw !== 'string') || !/^\d{3}$/.test(String(raw))) return undefined;
+  return CODEX_HTTP_FAILURES[String(raw)];
+}
+
+type CodexHttpEnvelope = CodexHttpStatusFields & {
+  codex_error_info?: { http_connection_failed?: { http_status_code?: unknown } };
+  codexErrorInfo?: { httpConnectionFailed?: { httpStatusCode?: unknown } };
+  response?: unknown;
+};
+
+function codexStructuredHttpFailure(record: CodexHttpEnvelope): string | undefined {
+  const raw = record.codex_error_info?.http_connection_failed?.http_status_code
+    ?? record.codexErrorInfo?.httpConnectionFailed?.httpStatusCode
+    ?? record.status_code ?? record.statusCode ?? record.status;
+  const failure = codexMappedHttpFailure(raw);
+  if (failure) return failure;
+
+  // SDK errors commonly keep the HTTP status on a response wrapper. Read only
+  // its explicit status fields; never descend into request or metadata.
+  const response = record.response;
+  if (!response || typeof response !== 'object') return undefined;
+  const fields = response as CodexHttpStatusFields;
+  return codexMappedHttpFailure(fields.status_code ?? fields.statusCode ?? fields.status);
+}
+
+function codexHttpFailure(error: unknown): string | undefined {
+  const envelopes = codexFailureEnvelopes(error);
+  for (const item of envelopes) {
+    if (!item || typeof item !== 'object') continue;
+    const failure = codexStructuredHttpFailure(item as CodexHttpEnvelope);
+    if (failure) return failure;
+  }
+  for (const item of envelopes) {
+    const message = typeof item === 'string' ? item : (item as { message?: unknown } | null)?.message;
+    if (typeof message !== 'string') continue;
+    // Match HTTP diagnostics and SDK status-line/body prefixes, never an array
+    // index, duration, or arbitrary numeric fragment elsewhere in a message.
+    const match = /\b(?:http(?:\/\d+(?:\.\d+)?)?(?: status(?: code)?)?|unexpected status(?: code)?|(?:response )?status(?: code)?)(?:\s*[:=]\s*|\s+)([45]\d\d)\b/i.exec(message)
+      ?? /^\s*([45]\d\d)(?=:|\s*$|\s+[{<]|\s+(?:bad request|unauthorized|forbidden|access denied|request entity too large|payload too large|too many requests|internal server error|server error|bad gateway|service unavailable|gateway timeout)\b)/i.exec(message);
+    if (match && CODEX_HTTP_FAILURES[match[1]!]) return CODEX_HTTP_FAILURES[match[1]!];
+  }
+  return envelopes.some(item => (item as { type?: unknown } | null)?.type === 'request_too_large')
+    ? CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE : undefined;
+}
+
 export function codexTaskFailureCode(error: unknown): string {
+  const httpFailure = codexHttpFailure(error);
+  if (httpFailure) return httpFailure;
   let serialized = '';
-  try { serialized = JSON.stringify(error); } catch { serialized = String(error ?? ''); }
+  try { serialized = JSON.stringify(error) ?? ''; } catch { serialized = String(error ?? ''); }
   const normalized = serialized.toLowerCase();
-  if (/\b429\b|too many requests|rate[_ -]?limit/.test(normalized)) return CODEX_RATE_LIMIT_ERROR_CODE;
-  if (/\b401\b|\b403\b|unauthorized|forbidden|authentication|invalid[_ -]?(?:api[_ -]?)?key/.test(normalized)) {
+  if (/too many requests|rate[_ -]?limit/.test(normalized)) return CODEX_RATE_LIMIT_ERROR_CODE;
+  if (/unauthorized|forbidden|authentication|invalid[_ -]?(?:api[_ -]?)?key/.test(normalized)) {
     return CODEX_AUTH_ERROR_CODE;
   }
   // Request body over the gateway's byte cap. Checked before the generic
@@ -758,10 +856,10 @@ export function codexTaskFailureCode(error: unknown): string {
   // is actively misleading here — the service answered, it just refused the
   // size). Matches both the status code and the openresty/nginx body text,
   // because some gateways only put it in the HTML title.
-  if (/\b413\b|payload too large|request entity too large|body too large|entity too large/.test(normalized)) {
+  if (/payload too large|request entity too large|body too large|entity too large/.test(normalized)) {
     return CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE;
   }
-  if (/invalid_request|invalid request|validation|empty_string|\b400\b|\b-4003\b/.test(normalized)) {
+  if (/invalid_request|invalid request|validation|empty_string|\b-4003\b/.test(normalized)) {
     return CODEX_INVALID_REQUEST_ERROR_CODE;
   }
   // Model gateway / upstream failures: the service answered but failed
@@ -770,7 +868,7 @@ export function codexTaskFailureCode(error: unknown): string {
   // upstream rather than a local connectivity problem. Observed live:
   // "upstream stream error: rpc error: code = 1 desc = Cancelled by backend
   // [biz error]" (model gateway cancelling the stream mid-turn).
-  if (/upstream|rpc error|cancell?ed by backend|gateway|\b50[0234]\b|service unavailable|internal server error|overloaded/.test(normalized)) {
+  if (/upstream|rpc error|cancell?ed by backend|gateway|service unavailable|internal server error|overloaded/.test(normalized)) {
     return CODEX_UPSTREAM_ERROR_CODE;
   }
   if (/econn|connection|network|socket|timed?\s*out|timeout|dns|enotfound/.test(normalized)) {
@@ -788,6 +886,16 @@ export function codexTaskFailureCode(error: unknown): string {
  *  so TRAE / pi keep their taxonomy (TraeX continuation would otherwise start
  *  retrying an exhausted quota as a transient rate limit). */
 export function codexRolloutFailureCode(error: unknown): string {
+  // Only an exact, structured provider code is evidence of model rejection.
+  // Do not classify a transient 503, an arbitrary message, or a tool's output
+  // as a withdrawn model. Keep the shared TraeX classifier unchanged.
+  const leaf = codexFailureLeaf(error);
+  if (leaf && typeof leaf === 'object') {
+    const code = (leaf as Record<string, unknown>).code;
+    if (typeof code === 'string' && /^(model_not_found|model_not_available|model_unavailable)$/.test(code)) {
+      return CODEX_MODEL_UNAVAILABLE_ERROR_CODE;
+    }
+  }
   if (isCodexUsageLimitError(error)) return CODEX_RATE_LIMIT_ERROR_CODE;
   if (isCodexCapacityError(error)) return CODEX_CAPACITY_ERROR_CODE;
   return codexTaskFailureCode(error);

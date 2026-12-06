@@ -17,7 +17,10 @@
  * `docs/design/2026-06-01-v3-mvp-engine-split.md`.
  */
 
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
+import { unexecutedCapacityPreparations } from './execution-capacity-rollback.js';
+import { prepareExecutionCapacityRequest, readExecutionCapacityPreparation } from './execution-capacity-preparation.js';
+import { readExecutionCapacitySettlement } from './execution-capacity-settlement.js';
 import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { join, dirname, relative, isAbsolute, resolve, sep } from 'node:path';
 import { computeInputHash } from '../../utils/canonical-input-hash.js';
@@ -141,6 +144,7 @@ import {
 } from './host-bindings.js';
 import type {
   AttemptLeaseAcquisition,
+  ExecutionCapacityPort, ExecutionCapacityGrant,
   AttemptLeaseBinding,
   AttemptLeaseProvider,
   ExecutionContextSnapshot,
@@ -379,6 +383,7 @@ export interface V3RuntimeDeps {
   validateExecutionSnapshot?: (snapshot: BotSnapshot, selector: string) => void;
   /** Owns attempt resource acquisition, crash recovery, and close proof. */
   attemptLeaseProvider: AttemptLeaseProvider;
+  executionCapacity?: ExecutionCapacityPort;
   /** Trusted deterministic host executors. Required when the DAG has host nodes. */
   hostExecutors?: HostExecutorRegistry;
   /** Authorize a fully parsed host input before its prepared artifact is
@@ -439,6 +444,8 @@ export interface V3RuntimeOptions {
    *  RunNodeRequest so worker CLI children get real BOTMUX_* identity env.
    *  See RunNodeRequest.chatBinding. */
   chatBinding?: RunChatBinding;
+  /** Reference to the receiver-sealed immutable run authorization birth. */
+  creatorBirthRef?: import('./runtime-host-contract.js').ExecutionCreatorBirthReference;
   /** Frozen from `run.json`. `bot` = goal nodes are handed off to bot sessions
    *  through `deps.externalExecutor` and wait on disk for their settle event.
    *  Absent = ephemeral workers via `deps.runNode` (historical behaviour). */
@@ -692,6 +699,20 @@ export async function runWorkflow(
     return snap;
   };
 
+  // A directly injected remote adapter needs the same receiver-authoritative
+  // negotiation as the Botmux facade. Resolve only actual goal selectors; old
+  // recovery-only snapshots must not become new-admission authorities.
+  if (deps.executionCapacity?.resolveReceiver) {
+    const receivers = new Set<string>();
+    for (const node of dag.nodes) {
+      if (isGoalNode(node)) receivers.add(botSnapshotFor(node.bot).larkAppId);
+      if (isLoopNode(node)) for (const body of node.body.nodes) {
+        receivers.add(botSnapshotFor(body.bot ?? node.bot).larkAppId);
+      }
+    }
+    for (const receiver of receivers) await deps.executionCapacity.resolveReceiver(receiver);
+  }
+
   /**
    * Fold the journal's flow revisions into the effective DAG. Without any
    * revision this is a no-op (the authorized DAG, no extra IO). A digest or
@@ -804,6 +825,12 @@ export async function runWorkflow(
   // In-flight bookkeeping.  Work uses the nodeId as the key; gates use
   // `${nodeId}::gate` so a gated node's work + gate never collide.
   const inFlight = new Map<string, Promise<void>>();
+  // Readiness only: waiting admission is durable in the receiver's ledger and
+  // owns no workflow execution slot or attempt lease. Launch stays on the
+  // scheduler tick so current caps, revision and proposal gates are rechecked.
+  const pendingCapacity = new Map<string, { nodeId: string; attemptId: string; loopId?: string; instanceId?: string; revision: number;
+    ready: boolean; starting?: boolean; task: Promise<void>; start(): boolean | Promise<boolean>; withdraw(): Promise<void> }>();
+  const capacityStarts = new Map<string, { task: Promise<void>; attemptId: string; botKey: string; cliId: string }>();
   const botInFlight = new Map<string, number>();
   const cliInFlight = new Map<string, number>();
   const nodeControllers = new Map<string, AbortController>();
@@ -899,13 +926,25 @@ export async function runWorkflow(
       : undefined;
   };
 
+  const capacityOrphansRecovering = new Set<string>();
   while (true) {
     const events = readJournal(journalPath);
     refreshEffectiveDag(events);
+    if (quarantineChargedOrphanPrefixes()) continue;
     refreshCheckpointHolds(events);
     if (reconcileRevisionFollowUps(events)) continue;
     const snap = materialize(events);
     writeState(statePath, snap);
+    const capacityRecoveryPending = !await reconcileUnexecutedCapacity(events) || !reconcileClosedCapacityOrphans(events);
+    // An unsettled durable duty blocks NEW execution while the run is active.
+    // It must not prevent cancellation or its terminal publication: the durable
+    // duty remains available to a later owner instead of trapping this run forever.
+    // Successful/failed/blocked terminals still wait for an unknown recovery.
+    if (capacityRecoveryPending && snap.runStatus !== 'cancelling' && snap.runStatus !== 'cancelled'
+      && !opts.cancelSignal?.aborted) {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      continue;
+    }
 
     // An AbortSignal is only the low-latency delivery channel. Turn a bare
     // signal into the same durable journal intent so a direct/dev caller also
@@ -919,6 +958,25 @@ export async function runWorkflow(
       requestRuntimeCancellation();
       continue;
     }
+
+    let admissionWithdrawn = false;
+    for (const [key, pending] of [...pendingCapacity]) {
+      // Its continuation rechecks durable authority after each real ACK. Never
+      // block the scheduler (or release before that continuation) on IPC.
+      if (pending.starting) continue;
+      const definition = snap.nodes.get(pending.nodeId);
+      const state = pending.instanceId ? snap.instances.get(pending.instanceId) ?? definition : definition;
+      if (snap.runStatus !== 'running' || opts.cancelSignal?.aborted || pending.revision !== dagRevision
+        || heldByProposal(pending.nodeId, pending.loopId) || (state?.status ?? 'pending') !== 'pending'
+        || (pending.instanceId && definition?.effectiveInstanceId && definition.effectiveInstanceId !== pending.instanceId)) {
+        await pending.withdraw();
+        if (pendingCapacity.get(key) === pending) pendingCapacity.delete(key);
+        admissionWithdrawn = true;
+      }
+    }
+    // Withdrawal durably consumes its preparation number; never build a new
+    // attempt from the tick snapshot captured before that journal append.
+    if (admissionWithdrawn) continue;
 
     // A host intent means an external effect may already exist. Reconcile it
     // before cancellation, worker orphan recovery, gates, or run terminal
@@ -958,8 +1016,8 @@ export async function runWorkflow(
         inFlight.delete(key);
       }
 
-      if (inFlight.size > 0) {
-        await Promise.race(inFlight.values());
+      if (inFlight.size > 0 || capacityStarts.size > 0) {
+        await Promise.race([...inFlight.values(), ...[...capacityStarts.values()].map(s => s.task)]);
         continue;
       }
 
@@ -1048,7 +1106,7 @@ export async function runWorkflow(
     // let AttemptDrained requeue a fresh, monotonically numbered attempt.
     const orphaned = openV3WorkerAttempts(events).filter((attempt) => {
       const key = attempt.instanceId ?? attempt.nodeId;
-      return controllerAttemptIds.get(key) !== attempt.attemptId;
+      return controllerAttemptIds.get(key) !== attempt.attemptId && capacityStarts.get(key)?.attemptId !== attempt.attemptId;
     });
     if (orphaned.length > 0) {
       const drained = await quiesceAttempts(orphaned, 'orphanRecovery');
@@ -1167,7 +1225,8 @@ export async function runWorkflow(
       externalByBot.set(attempt.targetLarkAppId, (externalByBot.get(attempt.targetLarkAppId) ?? 0) + 1);
     }
     const occupancy = (): number =>
-      inFlight.size - [...inFlight.keys()].filter((key) => key.endsWith('::handoff')).length + externalOccupancy;
+      inFlight.size - [...inFlight.keys()].filter((key) => key.endsWith('::handoff')).length + externalOccupancy
+      + [...capacityStarts.keys()].filter(key => !inFlight.has(key)).length;
 
     let startedThisTick = 0;
     let heldThisTick = heldControls;
@@ -1203,9 +1262,10 @@ export async function runWorkflow(
           // The per-bot cap is per Lark app, not per selector string: two
           // selectors resolving to the same bot share its slot.
           const botKey = botSnap.larkAppId;
-          if ((botInFlight.get(botKey) ?? 0) >= perBotCap) continue;
-          if ((cliInFlight.get(botSnap.cliId) ?? 0) >= perCliCap(botSnap.cliId)) continue;
-          if (startWork(node, botSnap, botKey, events, a.loop, a.omitted, a.instanceId)) {
+          if ((botInFlight.get(botKey) ?? 0) + [...capacityStarts].filter(([key, s]) => s.botKey === botKey && !inFlight.has(key)).length >= perBotCap) continue;
+          if ((cliInFlight.get(botSnap.cliId) ?? 0) + [...capacityStarts].filter(([key, s]) => s.cliId === botSnap.cliId && !inFlight.has(key)).length >= perCliCap(botSnap.cliId)) continue;
+          const started = startWork(node, botSnap, botKey, events, a.loop, a.omitted, a.instanceId);
+          if (typeof started === 'boolean' ? started : await started) {
             startedThisTick++;
           }
         }
@@ -1235,7 +1295,11 @@ export async function runWorkflow(
         // A submission / acceptance / reassignment can be appended by another
         // caller while this tick decided on an older journal: decide again
         // rather than report a stale suspension (or a false "no progress").
-        if (externalMode && latestEvents.length !== events.length) continue;
+        if (latestEvents.length !== events.length) continue;
+        if (pendingCapacity.size > 0) {
+          await waitForInFlightOrDurableCancellation();
+          continue;
+        }
         const waitingExternal = openV3ExternalAttempts(latestEvents);
         // A proposal can arrive after this tick read the journal: re-decide
         // rather than report a stale suspension.
@@ -1264,7 +1328,7 @@ export async function runWorkflow(
     // Wait for a unit to settle OR for another daemon/process to append the
     // durable cancellation boundary. AbortSignal is the fast path, but the
     // journal poll is what makes cancellation delivery survive daemon handoff.
-    if (inFlight.size > 0) await waitForInFlightOrDurableCancellation();
+    if (inFlight.size > 0 || pendingCapacity.size > 0) await waitForInFlightOrDurableCancellation();
   }
 
   // Every external binding is closed at a run boundary (the terminal sweep
@@ -1411,13 +1475,17 @@ export async function runWorkflow(
    * timeout even though cancellation was already fsynced.
    */
   async function waitForInFlightOrDurableCancellation(): Promise<void> {
-    const active = [...inFlight.values()];
+    const active = [...inFlight.values(), ...[...capacityStarts.values()].map(s => s.task), ...[...pendingCapacity.values()].filter(pending => !pending.ready).map(pending => pending.task)];
     if (active.length === 0) return;
     // A flow revision (or a proposal decision) appended while workers run
     // must be acted on now — e.g. stop a worker whose instance it superseded
     // — not when an unrelated worker happens to settle. Runs that never
     // revise keep a constant signature, so their wake-ups are unchanged.
-    const revisionSignatureAtStart = revisionSignature(readJournal(journalPath));
+    const journalAtStart = readJournal(journalPath);
+    const revisionSignatureAtStart = revisionSignature(journalAtStart);
+    // A queued node owns no worker promise. Other journal controls (for
+    // example a free peer's gate resolution) must wake this live scheduler too.
+    const pendingJournalLength = pendingCapacity.size > 0 ? journalAtStart.length : undefined;
     await new Promise<void>((resolve, reject) => {
       let done = false;
       let timer: NodeJS.Timeout | undefined;
@@ -1437,7 +1505,8 @@ export async function runWorkflow(
           if (
             signal?.aborted ||
             materialize(latest).runStatus === 'cancelling' ||
-            revisionSignature(latest) !== revisionSignatureAtStart
+            revisionSignature(latest) !== revisionSignatureAtStart ||
+            (pendingJournalLength !== undefined && latest.length !== pendingJournalLength)
           ) {
             finish();
             return;
@@ -1548,6 +1617,86 @@ export async function runWorkflow(
     });
   }
 
+  async function reconcileUnexecutedCapacity(events: readonly StoredEvent[]): Promise<boolean> {
+    if (!deps.executionCapacity?.recoverUnexecuted) return true;
+    let settled = true;
+    for (const prepared of unexecutedCapacityPreparations(runDir, dag.runId, events)) {
+      // A live pending owner still serializes its create/bind continuation.
+      if ([...pendingCapacity.values()].some(p => prepared.subject.attemptId === p.attemptId)) continue;
+      // A retained external lease remains a durable reconciliation obligation,
+      // not permission to fake a worker close or prevent cancellation reporting.
+      try {
+        if (!await deps.executionCapacity.recoverUnexecuted(prepared)) settled = false;
+      } catch (error) { settled = false; console.warn('[capacity] durable rollback retry pending', String(error)); }
+    }
+    return settled;
+  }
+
+  function reconcileClosedCapacityOrphans(events: readonly StoredEvent[]): boolean {
+    if (!deps.executionCapacity?.recoverClosed) return true;
+    // The resource ledger validates post-open close identity and generation.
+    // Normal success/failure/cancellation closes are obligations too: a failed
+    // SQLite release can outlive the process that owned its in-memory retry.
+    const open = new Set(openV3WorkerAttempts(events).map(attempt => attempt.attemptId));
+    const attempts = events.filter(event => (event.type === 'nodeDispatched' && event.nodeExecutor !== 'bot')
+      || event.type === 'nodeWorkerFenceArmed');
+    let closed = true;
+    for (const event of attempts) {
+      if (!('attemptId' in event) || !event.attemptId || open.has(event.attemptId) || capacityOrphansRecovering.has(event.attemptId)) continue;
+      const binding = { runId: dag.runId, attemptId: event.attemptId, attemptDir: safeAttemptDirFromId(event.attemptId) };
+      if (!readExecutionCapacityPreparation(binding)) continue;
+      if (readExecutionCapacitySettlement(binding)?.status === 'finalized') continue;
+      // Enrollment plus a durable verdict is not physical death. The receiver
+      // recovers only its actual held exact-token receipt; never replay input.
+      const drain = deps.attemptLeaseProvider.drainExternallyOwned(binding);
+      if (drain.status !== 'closed') { closed = false; continue; }
+      deps.executionCapacity.recoverClosed(binding, createHash('sha256').update(readFileSync(journalPath)).digest('hex'), drain.finalizeAfterProof);
+      capacityOrphansRecovering.add(event.attemptId);
+    }
+    return closed;
+  }
+
+  function capacityEnrolledAttempt(events: readonly StoredEvent[], attemptId: string): boolean {
+    const prepared = readExecutionCapacityPreparation({ runId: dag.runId, attemptId, attemptDir: safeAttemptDirFromId(attemptId) });
+    if (prepared) return true;
+    // Older hosts may not have a preparation. Never look a synthesized body
+    // ID up as a top-level node (and thereby substitute the default executor).
+    const dispatch = events.find(event => event.type === 'nodeDispatched' && event.attemptId === attemptId);
+    if (dispatch?.type !== 'nodeDispatched') return false;
+    const node = dispatch.loop ? instanceNodeFor(dispatch.loop) : nodesById.get(dispatch.nodeId);
+    return !!node && !!deps.executionCapacity?.enabled(botSnapshotFor(node.bot).larkAppId);
+  }
+
+  /** Upgrade old drained→pending histories BEFORE scheduling. Token release in
+   * the other database does not erase the original input's UNKNOWN disposition.
+   * Only an explicit retry resets it; terminalPeer drains retain their existing
+   * semantics (the durable peer verdict is already a scheduling barrier). */
+  function quarantineChargedOrphanPrefixes(): boolean {
+    return withJournalMutationSync(journalPath, ({ events, append }) => {
+      const snap = materialize([...events]);
+      if (snap.runStatus !== 'running') return false;
+      const unknown = new Map<string, Extract<StoredEvent, { type: 'nodeAttemptDrained' }>>();
+      for (const event of events) {
+        if (event.type === 'nodeRetryRequested') unknown.delete(event.instanceId ?? event.nodeId);
+        if (event.type === 'nodeAttemptDrained' && event.reason === 'orphanRecovery'
+          && capacityEnrolledAttempt(events, event.attemptId)) unknown.set(event.instanceId ?? event.nodeId, event);
+      }
+      for (const [key, orphan] of unknown) {
+        const state = orphan.instanceId ? snap.instances.get(key) : snap.nodes.get(key);
+        if (state?.status !== 'pending') continue;
+        const attemptId = latestAttemptIdFor([...events], key);
+        if (!attemptId) continue;
+        append({ type: 'nodeBlocked', nodeId: orphan.nodeId,
+          ...(orphan.instanceId ? { instanceId: orphan.instanceId } : {}), attemptId,
+          errorClass: 'workerError', errorCode: 'EXECUTION_CAPACITY_OUTCOME_UNKNOWN',
+          message: `capacity-managed orphan ${orphan.attemptId} has an unknown input outcome; explicit reconciliation is required, no automatic replay`,
+        }, { durable: true });
+        return true;
+      }
+      return false;
+    });
+  }
+
   /** Persist the resource-close proof before a fence is removed. Idempotent:
    *  a normal verdict or an earlier drain event already closes the ledger. */
   function appendAttemptDrained(
@@ -1573,7 +1722,8 @@ export async function runWorkflow(
       // third close writes a node verdict that is itself post-close proof and
       // asks a human to retry explicitly. One durable event avoids a crash gap
       // between "drained to pending" and "block".
-      if (reason === 'orphanRecovery' && priorOrphanRecoveries >= 2) {
+      const capacityManaged = capacityEnrolledAttempt(events, attemptId);
+      if (reason === 'orphanRecovery' && (capacityManaged || priorOrphanRecoveries >= 2)) {
         const before = materialize([...events]);
         const state = instanceId ? before.instances.get(instanceId) : before.nodes.get(nodeId);
         if (
@@ -1587,8 +1737,8 @@ export async function runWorkflow(
             ...(instanceId ? { instanceId } : {}),
             attemptId,
             errorClass: 'workerError',
-            errorCode: 'ORPHAN_RECOVERY_EXHAUSTED',
-            message: 'worker became orphaned repeatedly; retry manually after checking daemon/CLI stability',
+            errorCode: capacityManaged ? 'EXECUTION_CAPACITY_OUTCOME_UNKNOWN' : 'ORPHAN_RECOVERY_EXHAUSTED',
+            message: capacityManaged ? 'capacity-managed orphan has an unknown input outcome; explicit reconciliation is required, no automatic replay' : 'worker became orphaned repeatedly; retry manually after checking daemon/CLI stability',
           }, { durable: true });
           return;
         }
@@ -1634,6 +1784,10 @@ export async function runWorkflow(
           const latest = materialize(readJournal(journalPath));
           const state = instanceId ? latest.instances.get(instanceId) : latest.nodes.get(nodeId);
           if (state?.status === 'running') appendCancelledAttempt(nodeId, instanceId, attemptId);
+        }
+        if (deps.executionCapacity?.recoverClosed) {
+          return deps.executionCapacity.recoverClosed({ runId: dag.runId, attemptId, attemptDir: safeAttemptDirFromId(attemptId) },
+            createHash('sha256').update(readFileSync(journalPath)).digest('hex'), finalize);
         }
         finalize();
         return true;
@@ -3103,7 +3257,7 @@ export async function runWorkflow(
           message: attempt.startPending
             // Main topic (§5.5): accepted into a busy session's queue, and its
             // own turn never started within the backstop (timeout + grace).
-            ? '到期限还没收到这一轮开始的信号：多半是一直在执行 Bot 的主话题会话里排队（它前面的回合一直没结束），也可能是开始信号没送到；可以重试，或把节点改成节点话题'
+            ? '到期限还没收到这一轮开始的信号：多半是一直在执行 Bot 的主话题会话里排队（它前面的回合一直没结束），也可能是开始信号没送到。请确认主话题空闲后再重试本节点。'
             : 'the node did not submit a valid result before its timeout',
         });
         progressed = true;
@@ -3240,12 +3394,17 @@ export async function runWorkflow(
     loopRef?: V3LoopRef,
     omitted?: GoalInputs['omitted'],
     instanceId?: string,
-  ): boolean {
+  ): boolean | Promise<boolean> {
     // The dispatch key namespaces the attempt dir + journal events.  For a
     // plain node it's the runtime instance (`A#001`); for a loop body it's the
     // expanded node.id (`loopId.i001.code`); legacy/no-instance falls back to
     // node.id.  attempt dir = `<runDir>/<key>/attempts/NNN`.
     const dispatchKey = instanceId ?? node.id;
+    const pending = pendingCapacity.get(dispatchKey);
+    if (pending) {
+      if (!pending.ready) return false;
+      return pending.start();
+    }
     // Attempt number derived from the journal: 001 on first dispatch, the
     // reserved nextAttemptId after a blocked retry (no hardcoded 001 — a retry
     // must not overwrite the previous attempt's logs/manifest/pty).
@@ -3296,66 +3455,98 @@ export async function runWorkflow(
       [GOAL_ENV.V3_MARKER]: '1',
     };
 
-    if (!claimDispatch({
+    const capacity = deps.executionCapacity?.enabled(botSnap.larkAppId) ? deps.executionCapacity : undefined;
+    const executionStillCurrent = (latest: readonly StoredEvent[]): boolean => {
+      const current = materialize([...latest]);
+      const definition = current.nodes.get(node.id);
+      const state = instanceId ? current.instances.get(instanceId) : definition;
+      const pending = foldV3Revisions(latest).pending;
+      // Revisions atomically carry exact instance invalidations. An unrelated
+      // revision does not revoke this still-current instance's original lease.
+      return !opts.cancelSignal?.aborted && current.runStatus === 'running'
+        && state?.status === 'running'
+        && latestAttemptIdFor([...latest], instanceId ?? node.id) === attemptId
+        && (!instanceId || !definition?.effectiveInstanceId || definition.effectiveInstanceId === instanceId)
+        && (!pending || !v3NodeHeldByProposal(new Set(pending.touched), node.id, loopRef?.loopId));
+    };
+    const launch = (capacityGrant?: ExecutionCapacityGrant, prebound?: AttemptLeaseAcquisition, dispatchClaimed = false): boolean | Promise<boolean> => {
+    if (!dispatchClaimed && !claimDispatch({
       type: 'nodeDispatched',
       nodeId: node.id,
       ...(instanceId ? { instanceId } : {}),
       attemptId,
       loop: loopRef,
       ...(dagRevision > 1 ? { revision: dagRevision } : {}),
-    })) return false;
+    })) {
+      // The pending owner performs exact rollback and consumes the immutable
+      // preparation number; a denied claim is not a worker dispatch.
+      return false;
+    }
 
-    const leaseBinding: AttemptLeaseBinding = {
-      attemptDir,
-      runId: dag.runId,
-      attemptId,
-    };
+    const leaseBinding: AttemptLeaseBinding = { attemptDir, runId: dag.runId, attemptId };
     let leaseAcquisition: AttemptLeaseAcquisition | undefined;
+    const failedSetup = (err: unknown): boolean | Promise<boolean> => {
+      const settle = async (noExecutionProven: boolean): Promise<boolean> => {
+        (capacityGrant ? appendEventDurable : appendEvent)(journalPath, {
+          type: 'nodeFailed', nodeId: node.id, ...(instanceId ? { instanceId } : {}), attemptId,
+          errorClass: 'workerError', errorCode: 'WORKER_FENCE_ARM_FAILED', message: err instanceof Error ? err.message : String(err),
+        });
+        if (capacityGrant) {
+          if (noExecutionProven) {
+            try {
+              const rollback = await capacity!.failUnexecuted(capacityGrant, String(err));
+              if (rollback.status !== 'retained') capacityOrphansRecovering.add(attemptId);
+            } catch { /* durable rollback duty, not a completed ACK */ }
+          }
+          else {
+            capacity!.complete(capacityGrant, createHash('sha256').update(readFileSync(journalPath)).digest('hex'), () => {
+              deps.attemptLeaseProvider.cleanupSettled(leaseBinding, leaseAcquisition);
+            });
+            capacityOrphansRecovering.add(attemptId); // this adapter owns any pending exact settlement
+          }
+        }
+        return true;
+      };
+      if (leaseAcquisition) {
+        try { deps.attemptLeaseProvider.closeBeforeExecution(leaseBinding, leaseAcquisition, 'setup_failed'); }
+        catch { /* exact ownership uncertainty retains the durable drain */ }
+      } else if (capacityGrant) {
+        let lookup: ReturnType<NonNullable<AttemptLeaseProvider['lookup']>> | undefined;
+        try { lookup = deps.attemptLeaseProvider.lookup?.(leaseBinding); } catch { lookup = { status: 'unknown' }; }
+        if (lookup?.status === 'absent') return settle(true);
+        if (lookup?.status === 'present') {
+          leaseAcquisition = lookup.acquisition;
+          try {
+            const binding = capacity!.bind(capacityGrant, lookup.acquisition);
+            if (binding) return binding.then(() => settle(false), () => settle(false));
+          } catch { /* stale token never authorizes input */ }
+        }
+      }
+      return settle(false);
+    };
     try {
-      leaseAcquisition = deps.attemptLeaseProvider.acquire(leaseBinding);
+      leaseAcquisition = prebound ?? capacityGrant?.restoredLease ?? deps.attemptLeaseProvider.acquire(leaseBinding);
+      if (capacityGrant && !capacityGrant.restoredLease && !prebound) {
+        const binding = capacity!.bind(capacityGrant, leaseAcquisition);
+        // Only the enabled remote path awaits authorization. The disabled and
+        // local legacy launch remains synchronous through acquire and dispatch.
+        if (binding) return binding.then(() => launch(capacityGrant, leaseAcquisition, true), failedSetup);
+      }
       const maySpawn = withJournalMutationSync(journalPath, ({ events: latest, append }) => {
         const current = materialize([...latest]);
-        if (leaseAcquisition?.auditKind === 'workerFence') {
-          append({
-            type: 'nodeWorkerFenceArmed',
-            nodeId: node.id,
-            ...(instanceId ? { instanceId } : {}),
-            attemptId,
-          }, { durable: true });
-        }
-        return current.runStatus === 'running';
+        if (leaseAcquisition?.auditKind === 'workerFence') append({ type: 'nodeWorkerFenceArmed', nodeId: node.id, ...(instanceId ? { instanceId } : {}), attemptId }, { durable: true });
+        return capacityGrant ? executionStillCurrent(latest) : current.runStatus === 'running';
       });
       if (!maySpawn) {
-        deps.attemptLeaseProvider.closeBeforeExecution(
-          leaseBinding,
-          leaseAcquisition,
-          'pre_aborted',
-        );
+        deps.attemptLeaseProvider.closeBeforeExecution(leaseBinding, leaseAcquisition, 'pre_aborted');
+        if (capacityGrant) {
+          // An acquired lease is not an absent reservation. Publish its exact
+          // existing close proof before the original token/finalize tail settles.
+          drainExternallyOwnedAttempts({ kind: 'quiescence', attemptIds: new Set([attemptId]), reason: 'obsoleteAttempt' });
+        }
         return true;
       }
-    } catch (err) {
-      if (leaseAcquisition) {
-        try {
-          deps.attemptLeaseProvider.closeBeforeExecution(
-            leaseBinding,
-            leaseAcquisition,
-            'setup_failed',
-          );
-        } catch {
-          // Preserve unknown resource ownership for fail-safe recovery.
-        }
-      }
-      appendEvent(journalPath, {
-        type: 'nodeFailed',
-        nodeId: node.id,
-        ...(instanceId ? { instanceId } : {}),
-        attemptId,
-        errorClass: 'workerError',
-        errorCode: 'WORKER_FENCE_ARM_FAILED',
-        message: err instanceof Error ? err.message : String(err),
-      });
-      return true;
-    }
+    } catch (err) { return failedSetup(err); }
     botInFlight.set(botKey, (botInFlight.get(botKey) ?? 0) + 1);
     cliInFlight.set(botSnap.cliId, (cliInFlight.get(botSnap.cliId) ?? 0) + 1);
 
@@ -3386,6 +3577,21 @@ export async function runWorkflow(
     const req: RunNodeRequest = {
       runId: dag.runId,
       attemptId,
+      ...(capacityGrant ? {
+        executionCapacityGrant: capacityGrant,
+        isExecutionCurrent: (): boolean => {
+          const decision = withJournalMutationSync(journalPath, ({ events: latest }) => {
+            const current = materialize([...latest]);
+            return { valid: !controller.signal.aborted && executionStillCurrent(latest),
+              reason: current.runStatus === 'cancelling' || opts.cancelSignal?.aborted ? 'runCancellation' : 'obsoleteAttempt' };
+          });
+          if (!decision.valid && !controller.signal.aborted) {
+            controller.abort({ kind: 'attemptDrain', drainReason: decision.reason });
+          }
+          return decision.valid;
+        },
+      } : {}),
+      ...(opts.creatorBirthRef ? { creatorBirthRef: opts.creatorBirthRef } : {}),
       attemptLease: {
         attemptId,
         signal: controller.signal,
@@ -3643,7 +3849,16 @@ export async function runWorkflow(
       })
       .finally(() => {
         if (closeProofPersisted) {
-          deps.attemptLeaseProvider.cleanupSettled(leaseBinding, leaseAcquisition);
+          if (capacityGrant) {
+            const closed = deps.attemptLeaseProvider.drainExternallyOwned(leaseBinding);
+            if (closed.status === 'closed') {
+              capacity!.outerClosed(capacityGrant);
+              capacity!.complete(capacityGrant, createHash('sha256').update(readFileSync(journalPath)).digest('hex'), () => {
+                closed.finalizeAfterProof(); deps.attemptLeaseProvider.cleanupSettled(leaseBinding, leaseAcquisition);
+              });
+              capacityOrphansRecovering.add(attemptId); // same-owner retry remains in the capacity adapter
+            }
+          } else deps.attemptLeaseProvider.cleanupSettled(leaseBinding, leaseAcquisition);
         }
         // Key by dispatchKey (instance-scoped), NOT node.id: after a cross-node
         // revisit, D#001 and D#002 can be in-flight at once under the same
@@ -3661,6 +3876,151 @@ export async function runWorkflow(
         releaseSlots(botKey, botSnap.cliId);
       });
     inFlight.set(dispatchKey, p);
+    return true;
+    };
+    if (!capacity) return launch(); // Preserve original synchronous host calls when disabled.
+    let grant: ExecutionCapacityGrant | undefined;
+    let reserveError: unknown;
+    const controller = new AbortController();
+    const relayAbort = (): void => controller.abort(opts.cancelSignal?.reason);
+    if (opts.cancelSignal?.aborted) relayAbort();
+    else opts.cancelSignal?.addEventListener('abort', relayAbort, { once: true });
+    const cleanup = (): void => opts.cancelSignal?.removeEventListener('abort', relayAbort);
+    const failPreparation = async (error: unknown): Promise<boolean> => {
+      if (grant) {
+        // A journal/transport exception after acquire is not absence. Preserve
+        // the token and the durable dispatched prefix for exact recovery.
+        let absent = false;
+        try { absent = deps.attemptLeaseProvider.lookup?.({ attemptDir, runId: dag.runId, attemptId })?.status === 'absent'; } catch { /* unknown retains quota */ }
+        if (absent) { try { await capacity.failUnexecuted(grant, String(error)); } catch { /* durable duty remains pending */ } }
+      }
+      withJournalMutationSync(journalPath, ({ events: latest, append }) => {
+        if (!latest.some(e => e.type === 'nodeCapacityAdmissionWithdrawn' && e.attemptId === attemptId)) {
+          append({ type: 'nodeCapacityAdmissionWithdrawn', nodeId: node.id, ...(instanceId ? { instanceId } : {}), attemptId }, { durable: true });
+        }
+      });
+      return true;
+    };
+    let withdrawal: Promise<void> | undefined;
+    const entry = { nodeId: node.id, attemptId, loopId: loopRef?.loopId, instanceId, revision: dagRevision,
+      ready: false, starting: false, task: Promise.resolve(),
+      withdraw(): Promise<void> {
+        if (withdrawal) return withdrawal;
+        withdrawal = (async () => {
+        controller.abort('execution capacity admission superseded');
+        await entry.task;
+        try {
+          if (grant) {
+            const binding = { runId: dag.runId, attemptId, attemptDir };
+            let lookup: ReturnType<NonNullable<AttemptLeaseProvider['lookup']>> = { status: 'unknown' };
+            try { lookup = deps.attemptLeaseProvider.lookup?.(binding) ?? lookup; }
+            catch { console.warn('[capacity] original lease lookup uncertain; reservation retained', attemptId); }
+            if (grant.restoredLease) {
+              // The receiver restored this original, already-bound acquisition.
+              // Neither a later absence nor a new lookup can replace its identity.
+              if (lookup.status === 'present') {
+                try {
+                  deps.attemptLeaseProvider.closeBeforeExecution(binding, grant.restoredLease, 'pre_aborted');
+                  const drained = deps.attemptLeaseProvider.drainExternallyOwned(binding);
+                  if (drained.status === 'closed') {
+                    const latest = readJournal(journalPath);
+                    const open = openV3WorkerAttempts(latest).some(attempt => attempt.attemptId === attemptId);
+                    if (open) {
+                      capacity.outerClosed(grant);
+                      appendAttemptDrained(node.id, instanceId, attemptId, 'obsoleteAttempt');
+                      capacity.complete(grant, createHash('sha256').update(readFileSync(journalPath)).digest('hex'), () => {
+                        drained.finalizeAfterProof();
+                        deps.attemptLeaseProvider.cleanupSettled(binding, grant!.restoredLease);
+                      });
+                    } else {
+                      // Scheduling withdrawal is not a native journal open/close.
+                      // Retain the exact quota and closed lease tombstone rather
+                      // than manufacture a worker event to qualify P4 settlement.
+                      if (!capacity.reconciliationRequired) throw new Error('capacity receiver reconciliation classification unavailable');
+                      await capacity.reconciliationRequired(grant, 'restored_no_dispatch_requires_reconciliation');
+                    }
+                  } else console.warn('[capacity] original restored lease close pending/unknown; quota retained', attemptId);
+                } catch (error) {
+                  console.warn('[capacity] original restored lease settlement pending; quota retained', attemptId, error instanceof Error ? error.name : 'unknown');
+                }
+              } else console.warn('[capacity] original restored lease proof uncertain; quota retained', attemptId);
+            } else if (lookup.status === 'absent') {
+              try { await capacity.failUnexecuted(grant, 'pending_admission_authority_revoked'); }
+              catch (error) { console.warn('[capacity] withdrawal rollback pending; durable duty retained', String(error)); }
+            } else console.warn('[capacity] pending admission lease not proven absent; quota retained', attemptId);
+          }
+          // A revised target must not overwrite the old immutable preparation
+          // at attempts/001. Consume its number without inventing a worker
+          // dispatch/stop event; only the receiver ledger settles its quota.
+          withJournalMutationSync(journalPath, ({ events: latest, append }) => {
+            if (!latest.some(event => event.type === 'nodeCapacityAdmissionWithdrawn' && event.attemptId === attemptId)) {
+              append({ type: 'nodeCapacityAdmissionWithdrawn', nodeId: node.id,
+                ...(instanceId ? { instanceId } : {}), attemptId }, { durable: true });
+            }
+          });
+        } finally { cleanup(); }
+        })();
+        return withdrawal;
+      },
+      start(): boolean | Promise<boolean> {
+        if (entry.starting) return false;
+        const finishPending = (): void => {
+          if (pendingCapacity.get(dispatchKey) === entry) pendingCapacity.delete(dispatchKey);
+          cleanup();
+        };
+        const current = (): boolean => withJournalMutationSync(journalPath, ({ events: latest }) => {
+          const current = materialize([...latest]);
+          const definition = current.nodes.get(node.id);
+          // First dispatch ids are prospective until nodeDispatched; absence
+          // of an instance is not revocation. A real superseded/running state is.
+          const state = instanceId ? current.instances.get(instanceId) ?? definition : definition;
+          return !controller.signal.aborted && !opts.cancelSignal?.aborted && current.runStatus === 'running'
+            && currentV3Revision(latest) === entry.revision && decisionStillCurrent(latest, node.id, loopRef?.loopId)
+            && (state?.status ?? 'pending') === 'pending'
+            && (!instanceId || !definition?.effectiveInstanceId || definition.effectiveInstanceId === instanceId);
+        });
+        if (!current()) return entry.withdraw().then(() => false).finally(finishPending);
+        if (reserveError !== undefined) {
+          try { return failPreparation(reserveError); } finally { finishPending(); }
+        }
+        entry.starting = true;
+        const launchTask = (async () => {
+          try {
+            if (!grant!.restoredLease) await capacity.createIntent(grant!);
+            // The receiving store can commit before its acknowledgement arrives.
+            // Keep the original pending owner through that wait and recheck the
+            // current journal before acquiring any lease or launching a worker.
+            if (!current()) { await entry.withdraw(); return false; }
+            const accepted = await launch(grant!);
+            if (!accepted) await entry.withdraw();
+            return accepted;
+          } catch (error) {
+            if (grant?.restoredLease) {
+              await entry.withdraw();
+              throw error; // Do not create artificial worker history for a restored prefix.
+            }
+            return failPreparation(error);
+          }
+          finally { finishPending(); }
+        })();
+        const task = launchTask.then(() => {}, error => { console.warn('[capacity] asynchronous startup failed; original duty retained', String(error)); })
+          .finally(() => { if (capacityStarts.get(dispatchKey)?.task === task) capacityStarts.delete(dispatchKey); });
+        capacityStarts.set(dispatchKey, { task, attemptId, botKey, cliId: botSnap.cliId });
+        return true;
+      },
+    };
+    pendingCapacity.set(dispatchKey, entry);
+    entry.task = (async () => {
+      try {
+        const prepared = prepareExecutionCapacityRequest({ receiverBot: botSnap.larkAppId, runId: dag.runId, attemptId, attemptDir,
+          input: readFileSync(goalPath, 'utf8'), snapshot: { node, botSnapshot: effSnap, runDir, inputsPath, outputDir, env,
+            goalText: readFileSync(goalPath, 'utf8'), inputsText: readFileSync(inputsPath, 'utf8'), chatBinding: opts.chatBinding,
+            ...(opts.creatorBirthRef ? { creatorBirthRef: opts.creatorBirthRef } : {}) },
+          ...(opts.creatorBirthRef ? { creatorBirthRef: opts.creatorBirthRef } : {}) });
+        grant = await capacity.reserve(prepared, controller.signal);
+      } catch (error) { reserveError = error; }
+      finally { entry.ready = true; }
+    })();
     return true;
   }
 

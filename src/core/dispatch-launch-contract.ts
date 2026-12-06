@@ -83,6 +83,7 @@ export interface DispatchLaunchEffectiveOverride {
 export interface DispatchLaunchKickoffPayloadV1 {
   schemaVersion: typeof DISPATCH_LAUNCH_SCHEMA_VERSION;
   protocol: typeof DISPATCH_LAUNCH_PROTOCOL;
+  topicStart?: { rootMessageId: string; workingDir: string; shared?: true };
   title: string;
   brief: string;
   role?: string;
@@ -115,12 +116,12 @@ export const DISPATCH_LAUNCH_BACKEND_TYPES = ['pty', 'tmux', 'herdr', 'zellij', 
 export type DispatchLaunchBackendType = typeof DISPATCH_LAUNCH_BACKEND_TYPES[number];
 
 export interface DispatchLaunchIdentityV1 {
-  cliId: 'codex';
+  cliId: string;
   cliRuntimeDigest: string;
   executable: string;
   wrapperCli?: string;
   backendType: DispatchLaunchBackendType;
-  codexRpcInput: false;
+  codexRpcInput: boolean;
   existingAppServer: false;
   botConfigDigest: string;
   policyDigest: string;
@@ -145,7 +146,7 @@ export interface DispatchLaunchPrepareRequestV1 {
   targetLarkAppId: string;
   chatId: string;
   kickoff: CanonicalDispatchLaunchKickoff;
-  requestedOverride: DispatchLaunchRequestedOverride;
+  requestedOverride: DispatchLaunchRequestedOverride | null;
   expiresAt: string;
 }
 
@@ -173,7 +174,7 @@ export interface DispatchLaunchCancelRequestV1 {
 export function dispatchLaunchInspection(operation: DispatchLaunchOperationV1): {
   dispatchId: string;
   state: DispatchLaunchOperationState;
-  requestedLaunch: DispatchLaunchRequestedOverride;
+  requestedLaunch: DispatchLaunchRequestedOverride | null;
 } {
   return {
     dispatchId: operation.dispatchId,
@@ -204,10 +205,12 @@ interface DispatchLaunchOperationBaseV1 {
   sourceTurnId: string;
   /** Frozen source testimony; never a target-verified bot identity. */
   callerUnionId?: string;
+  /** Target-side proof that this operation's source app credential verified. */
+  sourceProofVerified?: true;
   targetLarkAppId: string;
   chatId: string;
   kickoff: CanonicalDispatchLaunchKickoff;
-  requestedOverride: DispatchLaunchRequestedOverride;
+  requestedOverride: DispatchLaunchRequestedOverride | null;
   createdAt: string;
   updatedAt: string;
   expiresAt: string;
@@ -219,13 +222,13 @@ type DispatchLaunchPreAdmissionOperationV1 = DispatchLaunchOperationBaseV1 & {
 
 type DispatchLaunchPreparedOperationV1 = DispatchLaunchOperationBaseV1 & {
   state: 'prepared';
-  effectiveOverride: DispatchLaunchEffectiveOverride;
+  effectiveOverride: DispatchLaunchEffectiveOverride | null;
   launchIdentity: DispatchLaunchIdentityV1;
 };
 
 type DispatchLaunchStartingOperationV1 = DispatchLaunchOperationBaseV1 & {
   state: 'starting';
-  effectiveOverride: DispatchLaunchEffectiveOverride;
+  effectiveOverride: DispatchLaunchEffectiveOverride | null;
   launchIdentity: DispatchLaunchIdentityV1;
   rootMessageId?: string;
   targetSessionId?: string;
@@ -234,7 +237,7 @@ type DispatchLaunchStartingOperationV1 = DispatchLaunchOperationBaseV1 & {
 };
 
 type DispatchLaunchLaunchedOperationV1 = DispatchLaunchOperationBaseV1 & {
-  effectiveOverride: DispatchLaunchEffectiveOverride;
+  effectiveOverride: DispatchLaunchEffectiveOverride | null;
   launchIdentity: DispatchLaunchIdentityV1;
   rootMessageId: string;
   targetSessionId: string;
@@ -250,7 +253,7 @@ type DispatchLaunchAwaitingProofOperationV1 = DispatchLaunchLaunchedOperationV1 
 type DispatchLaunchUnsuccessfulOperationV1 = DispatchLaunchOperationBaseV1 & {
   state: 'failed' | 'cancelled' | 'delivery_unknown';
   errorCode: DispatchLaunchErrorCode;
-  effectiveOverride?: DispatchLaunchEffectiveOverride;
+  effectiveOverride?: DispatchLaunchEffectiveOverride | null;
   launchIdentity?: DispatchLaunchIdentityV1;
   rootMessageId?: string;
   targetSessionId?: string;
@@ -284,7 +287,7 @@ export interface DispatchLaunchAdmissionReceiptV1 {
   chatId: string;
   targetLarkAppId: string;
   policyDigest: string;
-  effectiveOverride?: DispatchLaunchEffectiveOverride;
+  effectiveOverride?: DispatchLaunchEffectiveOverride | null;
   launchIdentity?: DispatchLaunchIdentityV1;
   talkAuthorizationReceiptId: string;
   quotaReceiptId: string;
@@ -323,9 +326,16 @@ export const effectiveOverrideSchema = z.object({
   reasoningEffort: reasoningEffortSchema.optional(),
 }).strict();
 
+const topicStartSchema = z.object({
+  shared: z.literal(true).optional(),
+  rootMessageId: z.string().regex(/^om_[A-Za-z0-9_-]{1,128}$/),
+  workingDir: controlledString(DISPATCH_LAUNCH_CONTROL_LIMITS.workingDirChars),
+}).strict();
+
 const kickoffPayloadSchema = z.object({
   schemaVersion: z.literal(DISPATCH_LAUNCH_SCHEMA_VERSION),
   protocol: z.literal(DISPATCH_LAUNCH_PROTOCOL),
+  topicStart: topicStartSchema.optional(),
   title: z.string(),
   brief: z.string(),
   role: z.string().optional(),
@@ -340,12 +350,12 @@ const canonicalKickoffSchema = z.object({
 }).strict();
 
 const launchIdentitySchema = z.object({
-  cliId: z.literal('codex'),
+  cliId: identifierSchema,
   cliRuntimeDigest: digestSchema,
   executable: controlledString(DISPATCH_LAUNCH_CONTROL_LIMITS.executableChars),
   wrapperCli: controlledString(DISPATCH_LAUNCH_CONTROL_LIMITS.wrapperChars).optional(),
   backendType: z.enum(DISPATCH_LAUNCH_BACKEND_TYPES),
-  codexRpcInput: z.literal(false),
+  codexRpcInput: z.boolean(),
   existingAppServer: z.literal(false),
   botConfigDigest: digestSchema,
   policyDigest: digestSchema,
@@ -367,7 +377,7 @@ export const DispatchLaunchPrepareRequestSchema = z.object({
   targetLarkAppId: larkAppIdSchema,
   chatId: identifierSchema,
   kickoff: canonicalKickoffSchema,
-  requestedOverride: requestedOverrideSchema,
+  requestedOverride: requestedOverrideSchema.nullable(),
   expiresAt: timestampSchema,
 }).strict();
 
@@ -406,17 +416,18 @@ const dispatchLaunchOperationBaseShape = {
     .max(DISPATCH_LAUNCH_CONTROL_LIMITS.callerUnionIdChars)
     .regex(/^on_[A-Za-z0-9]+$/, 'must be a Lark union_id')
     .optional(),
+  sourceProofVerified: z.literal(true).optional(),
   targetLarkAppId: larkAppIdSchema,
   chatId: identifierSchema,
   kickoff: canonicalKickoffSchema,
-  requestedOverride: requestedOverrideSchema,
+  requestedOverride: requestedOverrideSchema.nullable(),
   createdAt: timestampSchema,
   updatedAt: timestampSchema,
   expiresAt: timestampSchema,
 } as const;
 
 const dispatchLaunchFieldsShape = {
-  effectiveOverride: effectiveOverrideSchema,
+  effectiveOverride: effectiveOverrideSchema.nullable(),
   launchIdentity: launchIdentitySchema,
 } as const;
 
@@ -428,7 +439,7 @@ const dispatchLaunchRuntimeFieldsShape = {
 } as const;
 
 const dispatchLaunchOptionalTerminalFieldsShape = {
-  effectiveOverride: effectiveOverrideSchema.optional(),
+  effectiveOverride: effectiveOverrideSchema.nullable().optional(),
   launchIdentity: launchIdentitySchema.optional(),
   rootMessageId: identifierSchema.optional(),
   targetSessionId: identifierSchema.optional(),
@@ -502,6 +513,12 @@ export const DispatchLaunchOperationSchema = z.discriminatedUnion('state', [
 ]).superRefine((value, context) => {
   const effectiveOverride = 'effectiveOverride' in value ? value.effectiveOverride : undefined;
   const launchIdentity = 'launchIdentity' in value ? value.launchIdentity : undefined;
+  const targetDefaults = value.requestedOverride === null;
+  if ((targetDefaults && (!value.kickoff.payload.topicStart || value.callerUnionId))
+      || (effectiveOverride !== undefined && (effectiveOverride === null) !== targetDefaults)
+      || (!targetDefaults && launchIdentity && (launchIdentity.cliId !== 'codex' || launchIdentity.codexRpcInput))) {
+    context.addIssue({ code: z.ZodIssueCode.custom, message: 'invalid target-default topic launch' });
+  }
   if ((effectiveOverride === undefined) !== (launchIdentity === undefined)) {
     context.addIssue({
       code: z.ZodIssueCode.custom,
@@ -545,7 +562,7 @@ export const DispatchLaunchAdmissionReceiptSchema = z.object({
   chatId: identifierSchema,
   targetLarkAppId: larkAppIdSchema,
   policyDigest: digestSchema,
-  effectiveOverride: effectiveOverrideSchema.optional(),
+  effectiveOverride: effectiveOverrideSchema.nullable().optional(),
   launchIdentity: launchIdentitySchema.optional(),
   talkAuthorizationReceiptId: identifierSchema,
   quotaReceiptId: identifierSchema,
@@ -597,6 +614,7 @@ export function canonicalizeDispatchLaunchKickoff(
   const payload: DispatchLaunchKickoffPayloadV1 = {
     schemaVersion: DISPATCH_LAUNCH_SCHEMA_VERSION,
     protocol: DISPATCH_LAUNCH_PROTOCOL,
+    ...(input.topicStart ? { topicStart: topicStartSchema.parse(input.topicStart) } : {}),
     title: requiredText(input.title, 'title', DISPATCH_LAUNCH_KICKOFF_LIMITS.titleBytes),
     brief: requiredText(input.brief, 'brief', DISPATCH_LAUNCH_KICKOFF_LIMITS.briefBytes),
     ...(role ? { role } : {}),
@@ -728,6 +746,7 @@ function parsedOrThrow<T>(schema: z.ZodType<T>, raw: unknown, label: string): T 
 export function parseDispatchLaunchOperation(raw: unknown): DispatchLaunchOperationV1 {
   const parsed = parsedOrThrow(DispatchLaunchOperationSchema, raw, 'dispatch launch operation');
   const recomputed = canonicalizeDispatchLaunchKickoff({
+    topicStart: parsed.kickoff.payload.topicStart,
     title: parsed.kickoff.payload.title,
     brief: parsed.kickoff.payload.brief,
     role: parsed.kickoff.payload.role,
@@ -745,7 +764,7 @@ export function parseDispatchLaunchOperation(raw: unknown): DispatchLaunchOperat
     throw new Error('invalid dispatch launch operation: expiresAt must follow createdAt');
   }
   const effectiveOverride = 'effectiveOverride' in parsed ? parsed.effectiveOverride : undefined;
-  if (effectiveOverride !== undefined
+  if (effectiveOverride && parsed.requestedOverride
       && !dispatchLaunchRequestedOverrideSatisfied(parsed.requestedOverride, effectiveOverride)) {
     throw new Error('invalid dispatch launch operation: effective override does not satisfy requested override');
   }
@@ -754,7 +773,11 @@ export function parseDispatchLaunchOperation(raw: unknown): DispatchLaunchOperat
 
 export function parseDispatchLaunchPrepareRequest(raw: unknown): DispatchLaunchPrepareRequestV1 {
   const parsed = parsedOrThrow(DispatchLaunchPrepareRequestSchema, raw, 'dispatch launch prepare request');
+  if (parsed.requestedOverride === null && (!parsed.kickoff.payload.topicStart || parsed.source.callerUnionId)) {
+    throw new Error('target defaults require a topic start without delegated caller identity');
+  }
   const recomputed = canonicalizeDispatchLaunchKickoff({
+    topicStart: parsed.kickoff.payload.topicStart,
     title: parsed.kickoff.payload.title,
     brief: parsed.kickoff.payload.brief,
     role: parsed.kickoff.payload.role,

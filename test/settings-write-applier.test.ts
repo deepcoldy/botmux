@@ -28,6 +28,7 @@ import {
 } from '../src/global-config.js';
 import { config } from '../src/config.js';
 import { validateGlobalTaskRoutingConfig } from '../src/core/task-routing/model.js';
+import { normalizeOpenApiBaseUrl } from '../src/im/lark/open-api-base-url.js';
 import {
   applySettingsWrite,
   resolveGroupCreationSettings,
@@ -70,6 +71,7 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     vcMeetingAgent: { enabled: true },
     workflow: { enabled: true },
     sessionCleanup: { enabled: false, olderThanHours: 168, intervalMinutes: 60 },
+    executionConcurrency: null,
     promptCache: null,
     providerRecovery: null,
     multiTopic: { enabled: true },
@@ -107,6 +109,17 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
       if (!validated.ok) return validated;
       storedGlobal.taskRouting = validated.value ?? undefined;
       return { ok: true as const, value: storedGlobal.taskRouting };
+    }),
+    writeGlobalLarkOpenApiBaseUrls: vi.fn((patch) => {
+      const next = { ...(storedGlobal.larkOpenApiBaseUrls ?? {}) } as Record<string, unknown>;
+      for (const brand of ['feishu', 'lark'] as const) {
+        if (!Object.hasOwn(patch, brand)) continue;
+        const value = patch[brand];
+        if (value === null || value === '') delete next[brand];
+        else next[brand] = value;
+      }
+      storedGlobal.larkOpenApiBaseUrls = next;
+      return next;
     }),
     mergeMaintenanceConfig: vi.fn((patch) => {
       Object.assign(storedMaintenance, patch);
@@ -1223,6 +1236,35 @@ describe('applySettingsWrite — oauthRedirectBase', () => {
   }
 });
 
+describe('applySettingsWrite — larkOpenApiBaseUrls', () => {
+  it('writes and clears brand-scoped origins through the locked writer', async () => {
+    const deps = makeDeps();
+    expect(await applySettingsWrite({ larkOpenApiBaseUrls: { feishu: 'https://open-api.example.com/' } }, deps)).toMatchObject({ ok: true });
+    expect(deps.writeGlobalLarkOpenApiBaseUrls).toHaveBeenCalledWith({ feishu: 'https://open-api.example.com/' });
+    expect(await applySettingsWrite({ larkOpenApiBaseUrls: { lark: '' } }, deps)).toMatchObject({ ok: true });
+    expect(deps.writeGlobalLarkOpenApiBaseUrls).toHaveBeenLastCalledWith({ lark: '' });
+  });
+
+  it.each(['feishu', 'lark'] as const)('rejects an invalid %s origin without writing', async brand => {
+    const write = vi.fn((patch: { feishu?: unknown; lark?: unknown }) => {
+      try { normalizeOpenApiBaseUrl(patch[brand]); }
+      catch { throw new Error(`invalid_larkOpenApiBaseUrls_${brand}`); }
+      return {};
+    });
+    const deps = makeDeps({ writeGlobalLarkOpenApiBaseUrls: write });
+    const result = await applySettingsWrite({ larkOpenApiBaseUrls: { [brand]: 'https://open-api.example.com/path' } }, deps);
+    expect(result).toEqual({ ok: false, error: `invalid_larkOpenApiBaseUrls_${brand}` });
+    expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+
+  it('rejects a non-object settings block', async () => {
+    const deps = makeDeps();
+    expect(await applySettingsWrite({ larkOpenApiBaseUrls: 'https://open-api.example.com' }, deps))
+      .toEqual({ ok: false, error: 'invalid_larkOpenApiBaseUrls' });
+    expect(deps.writeGlobalLarkOpenApiBaseUrls).not.toHaveBeenCalled();
+  });
+});
+
 // httpProxy 是二进制自更新从 GitHub Releases 下载时的出站代理（release-download 用它建
 // CONNECT 隧道，且总是以明文 HTTP 连代理）。只收 http://[user:pass@]host[:port]，凭证允许，
 // https:// / 路径 / query 拒。
@@ -1489,6 +1531,25 @@ describe('applySettingsWrite providerRecovery', () => {
     const deps = makeDeps();
     expect(await applySettingsWrite({ providerRecovery: { enabled: true, maxWaitMinutes: 999 } }, deps))
       .toEqual({ ok: false, error: 'invalid_providerRecovery' });
+    expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+});
+
+describe('applySettingsWrite executionConcurrency', () => {
+  it('validates and replaces the global layer, and clears it with null', async () => {
+    const deps = makeDeps();
+    const value = { enabled: true, defaultPerInitiator: 2, totalPerBot: 4,
+      perInitiator: { ou_example: 1 }, maxQueuedSessions: 20, maxWaitMs: 30_000 };
+    expect((await applySettingsWrite({ executionConcurrency: value }, deps)).ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ executionConcurrency: value });
+    expect((await applySettingsWrite({ executionConcurrency: null }, deps)).ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenLastCalledWith({ executionConcurrency: null });
+  });
+
+  it('rejects invalid limits instead of writing an unlimited fallback', async () => {
+    const deps = makeDeps();
+    expect(await applySettingsWrite({ executionConcurrency: { enabled: true, totalPerBot: -1 } }, deps))
+      .toEqual({ ok: false, error: 'invalid_executionConcurrency' });
     expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
   });
 });

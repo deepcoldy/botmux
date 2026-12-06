@@ -564,6 +564,10 @@ describe('restoreUsageLimitRuntimeState', () => {
       // 27th arg: retry-ready redraw preserves the per-bot layout preference,
       // including the legacy/default configuration where the key is absent.
       expected,
+      // 28th arg: safe daemon-owned startup diagnosis — absent on this restore redraw.
+      undefined,
+      // 29th arg: shared More-Actions panel pin state — no pin persisted in this fixture.
+      false,
     );
     expect(updateMessageMock).toHaveBeenCalledWith(APP_ID, 'om_live_limit', '{}');
   });

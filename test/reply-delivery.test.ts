@@ -101,6 +101,7 @@ describe('supportsTranscriptReplyDelivery', () => {
     ['grok', true],
     // cursor 的转写兜底自 #932 起在普通 spawn 下也始终开启；codex-app 天然转写模式。
     ['cursor', true],
+    ['atomcode', true],
     ['codex-app', false],
     ['opencode', false],
     [undefined, false],
@@ -127,6 +128,7 @@ describe('defaultReplyDeliveryFor', () => {
     ['ebsd', 'send'],
     ['grok', 'send'],
     ['cursor', 'send'],
+    ['atomcode', 'send'],
     // 唯一例外：doubao 的工具命令跑在共享常驻 service 进程里，`botmux send` 无法
     // 可靠归属到当前会话，缺省改走 transcript（#2828）。
     ['doubao', 'transcript'],
@@ -167,8 +169,8 @@ describe('effectiveReplyDelivery', () => {
     vi.mocked(getBot).mockReturnValue({ config } as any);
   }
 
-  it('未配置 + 支持的 CLI（claude-code / codex / cursor / traex / pi / grok / hermes 等）→ send（默认关闭，需显式开启）', () => {
-    for (const cliId of ['claude-code', 'codex', 'traex', 'coco', 'hermes', 'mtr', 'pi', 'oh-my-pi', 'ebsd', 'grok', 'cursor']) {
+  it('未配置 + 支持的 CLI（claude-code / atomcode / codex / cursor / traex / pi / grok / hermes 等）→ send（默认关闭，需显式开启）', () => {
+    for (const cliId of ['claude-code', 'atomcode', 'codex', 'traex', 'coco', 'hermes', 'mtr', 'pi', 'oh-my-pi', 'ebsd', 'grok', 'cursor']) {
       expect(effectiveReplyDelivery('app_a', cliId)).toBe('send');
     }
     expect(resolveReplyDelivery).toHaveBeenCalledWith('app_a');
@@ -176,9 +178,20 @@ describe('effectiveReplyDelivery', () => {
 
   it('显式开启 transcript + 支持的 CLI → transcript（不受默认关闭影响）', () => {
     vi.mocked(resolveReplyDelivery).mockReturnValue('transcript');
-    for (const cliId of ['claude-code', 'codex', 'traex', 'coco', 'hermes', 'mtr', 'pi', 'oh-my-pi', 'ebsd', 'grok', 'cursor', 'doubao']) {
+    for (const cliId of ['claude-code', 'atomcode', 'codex', 'traex', 'coco', 'hermes', 'mtr', 'pi', 'oh-my-pi', 'ebsd', 'grok', 'cursor', 'doubao']) {
       expect(effectiveReplyDelivery('app_a', cliId)).toBe('transcript');
     }
+  });
+
+  it('atomcode 在 oncall / scratch 沙箱与零注入下均支持自动转发最终回复', () => {
+    vi.mocked(resolveReplyDelivery).mockReturnValue('transcript');
+    mockBotConfig({ sandbox: 'oncall' });
+    expect(effectiveReplyDelivery('app_a', 'atomcode')).toBe('transcript');
+    mockBotConfig({ sandbox: 'scratch' });
+    expect(effectiveReplyDelivery('app_a', 'atomcode')).toBe('transcript');
+    vi.mocked(resolveReplyDelivery).mockReturnValue(undefined);
+    mockBotConfig({ sandbox: 'scratch', promptInjection: 'none' });
+    expect(effectiveReplyDelivery('app_a', 'atomcode')).toBe('transcript');
   });
 
   it('未配置 + 不支持自动转发的 CLI → send（antigravity / opencode / relay / codex-app）', () => {
@@ -281,11 +294,14 @@ describe('effectiveReplyDelivery', () => {
     expect(effectiveReplyDelivery('app_a', 'cursor')).toBe('transcript');
   });
 
-  it('supportsTranscriptReplyDeliveryForBot: scratch 下只有宿主视图可读的 claude-code/codex/traex 保留 transcript', async () => {
+  it('supportsTranscriptReplyDeliveryForBot: scratch 下只有宿主视图可读的 claude-code/atomcode/codex/traex 保留 transcript', async () => {
     const { supportsTranscriptReplyDeliveryForBot } = await import('../src/core/reply-delivery.js');
-    // worker 把 CODEX_HOME / TRAE_HOME 指向 merged 的宿主视图，claude 桥收到重映射后的数据目录。
-    for (const cliId of ['claude-code', 'codex', 'traex']) {
+    // worker 把 CODEX_HOME / TRAE_HOME 指向 merged 的宿主视图，claude 桥收到重映射后的数据目录，
+    // atomcode 通过 runner PTY OSC 通道直接上报终态，三类在 scratch 下均可靠采集。
+    for (const cliId of ['claude-code', 'atomcode', 'codex', 'traex']) {
       expect(supportsTranscriptReplyDeliveryForBot(cliId, { sandbox: 'scratch' })).toBe(true);
+      expect(supportsTranscriptReplyDeliveryForBot(cliId, { sandbox: 'oncall' })).toBe(true);
+      expect(supportsTranscriptReplyDeliveryForBot(cliId)).toBe(true);
     }
     // 其余转写 CLI 按真实 HOME 找文件，读不到 overlay 里的写入：scratch 下回落 send。
     // 除 hermes 外，这些适配器也声明了 oncall 的宿主状态目录 bind。
@@ -341,7 +357,7 @@ describe('effectiveReplyDelivery', () => {
     const { createCliAdapterSync } = await import('../src/adapters/cli/registry.js');
     const { STRUCTURED_BRIDGE_ALWAYS_CLI_IDS } = await import('../src/services/structured-bridge-clis.js');
     const { ONCALL_HOST_VIEW_TRANSCRIPT_CLI_IDS } = await import('../src/core/zero-prompt-support.js');
-    const allTranscriptClis = ['claude-code', ...STRUCTURED_BRIDGE_ALWAYS_CLI_IDS] as const;
+    const allTranscriptClis = ['claude-code', 'atomcode', ...STRUCTURED_BRIDGE_ALWAYS_CLI_IDS] as const;
     for (const cliId of allTranscriptClis) {
       const adapter = createCliAdapterSync(cliId);
       const hasHostStateMount = cliId === 'claude-code' || (adapter.authPaths?.length ?? 0) > 0;

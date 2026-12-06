@@ -59,9 +59,12 @@ beforeEach(() => {
   h.peers = [];
   h.inventory.mockImplementation(() => [...h.rows, ...h.peers].filter(s => s.status === 'active'));
   h.close.mockImplementation(async (id: string) => {
-    const row = h.rows.find(r => r.sessionId === id); if (row) row.status = 'closed';
+    const row = h.rows.find(r => r.sessionId === id);
+    const wasOpen = row?.status === 'active'
+      || [...active.values()].some(ds => ds.session.sessionId === id);
+    if (row) row.status = 'closed';
     for (const [key, ds] of active) if (ds.session.sessionId === id) active.delete(key);
-    return { ok: true, known: true, alreadyClosed: false, outcome: 'closed' };
+    return { ok: true, known: true, alreadyClosed: !wasOpen, outcome: 'closed' };
   });
   h.online.mockImplementation((app: string) => ({ larkAppId: app, ipcPort: 4100 }));
   h.ipc.mockImplementation(async (_port: number, path: string) => {
@@ -81,7 +84,7 @@ describe('dismissSessionGroup', () => {
   });
   it('closes the exact session before deleting only its current group', async () => {
     const state = await confirmation();
-    expect(await dismissSessionGroup({ ...request, confirmedState: state })).toEqual({ status: 'dismissed', workingDirs: [] });
+    expect(await dismissSessionGroup({ ...request, confirmedState: state })).toEqual({ status: 'dismissed', workingDirs: [], closedSessionCount: 1 });
     expect(h.close).toHaveBeenCalledWith('s1');
     expect(h.disband).toHaveBeenCalledWith(APP, CHAT);
     expect(h.close.mock.invocationCallOrder[0]).toBeLessThan(h.disband.mock.invocationCallOrder[0]);
@@ -127,7 +130,7 @@ describe('dismissSessionGroup', () => {
     const state = await confirmation();
     // Every closed session's working dir, once each, for the receipt's cleanup offer.
     expect(await dismissSessionGroup({ ...request, confirmedState: state }))
-      .toEqual({ status: 'dismissed', workingDirs: ['/repo-wt-a', '/repo-wt-b'] });
+      .toEqual({ status: 'dismissed', workingDirs: ['/repo-wt-a', '/repo-wt-b'], closedSessionCount: 3 });
     expect(h.close.mock.calls.map(c => c[0])).toEqual(['s3', 's1']);
     expect(h.ipc).toHaveBeenCalledWith(4100, '/api/sessions/s2/close', expect.objectContaining({ method: 'POST' }));
     expect(h.online).toHaveBeenCalledWith('cli_other');
@@ -137,6 +140,39 @@ describe('dismissSessionGroup', () => {
   it('lists a group with only a closed resident as having nothing to close', async () => {
     h.rows[0].status = 'closed';
     expect((await confirmed()).sessions).toEqual([]);
+  });
+  it('reports no newly closed session when the resident was already closed', async () => {
+    h.rows[0].status = 'closed';
+    const state = await confirmation();
+    expect(await dismissSessionGroup({ ...request, confirmedState: state }))
+      .toEqual({ status: 'dismissed', workingDirs: [], closedSessionCount: 0 });
+  });
+  it('does not count a peer co-resident whose close reports alreadyClosed', async () => {
+    // The peer session was closed by its own control path in the race window;
+    // its IPC close replays alreadyClosed: true (as the real endpoint does).
+    h.peers = [peer('s2')];
+    h.ipc.mockImplementation(async (_port: number, path: string) => {
+      const id = decodeURIComponent(path.split('/')[3]);
+      const row = h.peers.find(p => p.sessionId === id);
+      if (row) row.status = 'closed';
+      return peerReply(200, { ok: true, outcome: 'closed', alreadyClosed: true, known: true });
+    });
+    const state = await confirmation();
+    expect(await dismissSessionGroup({ ...request, confirmedState: state }))
+      .toEqual({ status: 'dismissed', workingDirs: [], closedSessionCount: 1 });
+    expect(h.ipc).toHaveBeenCalledTimes(1);
+  });
+  it('does not count an own co-resident whose close reports alreadyClosed', async () => {
+    h.rows.push({ ...h.rows[0], sessionId: 's3', scope: 'thread', rootMessageId: 'om_topic' });
+    // The first close call is the own co-resident s3; another path closed it first.
+    h.close.mockImplementationOnce(async (id: string) => {
+      const row = h.rows.find(r => r.sessionId === id);
+      if (row) row.status = 'closed';
+      return { ok: true, known: true, alreadyClosed: true, outcome: 'closed' };
+    });
+    const state = await confirmation();
+    expect(await dismissSessionGroup({ ...request, confirmedState: state }))
+      .toEqual({ status: 'dismissed', workingDirs: [], closedSessionCount: 1 });
   });
   it('refuses before confirmation when a peer bot is offline', async () => {
     h.peers = [peer('s2'), peer('s4', 'cli_third')];
@@ -283,7 +319,12 @@ describe('dismissSessionGroup in an ordinary group', () => {
     h.peers = [{ ...peer('p1'), workingDir: '/repo-wt-c' }];
     const { state } = await groupConfirmed();
     expect(await dismissSessionGroup({ ...group, confirmedState: state }))
-      .toEqual({ status: 'dismissed', workingDirs: ['/repo-wt-a', '/repo-wt-b', '/repo-wt-c'], ordinaryGroup: true });
+      .toEqual({
+        status: 'dismissed',
+        workingDirs: ['/repo-wt-a', '/repo-wt-b', '/repo-wt-c'],
+        closedSessionCount: 4,
+        ordinaryGroup: true,
+      });
     expect(h.close.mock.calls.map(c => c[0])).toEqual(['t1', 't2', 't3']);
     expect(h.ipc).toHaveBeenCalledWith(4100, '/api/sessions/p1/close', expect.objectContaining({ method: 'POST' }));
     expect(h.disband).toHaveBeenCalledWith(APP, CHAT);
@@ -296,8 +337,27 @@ describe('dismissSessionGroup in an ordinary group', () => {
     h.rows = [];
     const { state, sessions } = await groupConfirmed();
     expect(sessions).toEqual([]);
-    expect((await dismissSessionGroup({ ...group, confirmedState: state })).status).toBe('dismissed');
+    expect(await dismissSessionGroup({ ...group, confirmedState: state })).toEqual({
+      status: 'dismissed', workingDirs: [], closedSessionCount: 0, ordinaryGroup: true,
+    });
     expect(h.disband).toHaveBeenCalledTimes(1);
+  });
+  it('counts only targets closed from an open state when a peer reports alreadyClosed', async () => {
+    h.peers = [{ ...peer('p1'), workingDir: '/repo-wt-c' }];
+    h.ipc.mockImplementation(async (_port: number, path: string) => {
+      const id = decodeURIComponent(path.split('/')[3]);
+      const row = h.peers.find(p => p.sessionId === id);
+      if (row) row.status = 'closed';
+      return peerReply(200, { ok: true, outcome: 'closed', alreadyClosed: true, known: true });
+    });
+    const { state } = await groupConfirmed();
+    expect(await dismissSessionGroup({ ...group, confirmedState: state }))
+      .toEqual({
+        status: 'dismissed',
+        workingDirs: ['/repo-wt-a', '/repo-wt-b', '/repo-wt-c'],
+        closedSessionCount: 2,
+        ordinaryGroup: true,
+      });
   });
   it('closes nothing and shows no card when ownership cannot be proven', async () => {
     h.owns.mockResolvedValue(false);

@@ -145,6 +145,26 @@ describe('opencode2 buildArgs resume', () => {
     expect(adapter.buildArgs({ sessionId: BOTMUX_SESSION_ID, resume: false })).toEqual(['--auto']);
   });
 
+  it.each([
+    '0.0.0-next-14598', '0.0.0-next-16334', '2 v0.0.0-next-16396',
+  ])('launches a known older nightly %s with its native permission prompts', cliVersion => {
+    const adapter = createOpenCode2Adapter();
+    expect(adapter.buildArgs({ sessionId: BOTMUX_SESSION_ID, cliVersion, resume: false })).toEqual([]);
+    expect(adapter.buildArgs({
+      sessionId: BOTMUX_SESSION_ID, cliVersion, resume: true, resumeSessionId: 'ses_persisted',
+    })).toEqual(['--session', 'ses_persisted']);
+  });
+
+  it.each([
+    '2 v0.0.0-next-16413', '0.0.0-beta-17823', '0.0.0-other-16334',
+    '0.0.0-next-14597', '0.0.0-next-16397', '0.0.0-next-16334-custom', 'unknown', undefined,
+  ])('preserves the existing launch options for %s', cliVersion => {
+    const adapter = createOpenCode2Adapter();
+    const context = { sessionId: BOTMUX_SESSION_ID, resume: false, cliVersion };
+    expect(adapter.buildArgs(context)).toEqual(['--auto']);
+    expect(adapter.buildArgs({ ...context, disableCliBypass: true })).toEqual([]);
+  });
+
   it('omits --auto when disableCliBypass is set', () => {
     const adapter = createOpenCode2Adapter();
     const args = adapter.buildArgs({ sessionId: BOTMUX_SESSION_ID, resume: false, disableCliBypass: true });

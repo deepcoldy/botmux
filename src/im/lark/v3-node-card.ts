@@ -5,9 +5,10 @@
  *   mentioning anyone and patched in place as the node's state changes;
  * - the HANDOFF CARD is the first reply in that topic. It carries everything
  *   the executing bot needs (goal, acceptance, inputs, required outputs,
- *   deadline, exact `botmux report` commands) and mentions the target bot in
- *   the same signed footer `botmux send --mention` uses, which is what makes
- *   the target's daemon receive it;
+ *   deadline, exact `botmux report` commands) and puts the target bot's wake
+ *   `<at>` in the card BODY (the signed footer is human-facing chrome and must
+ *   not carry the executable mention), which is what makes the target's daemon
+ *   receive it;
  * - the REPORT CARD is posted by the executing bot's daemon after the run
  *   accepted a structured submission. Its summary is bot-written text and is
  *   rendered as plain text, never markdown.
@@ -395,8 +396,14 @@ export function buildV3HandoffCard(input: V3HandoffCardInput): string {
     );
     return JSON.stringify(card);
   }
-  const withFooter = appendReplyCardFooterToV2Card(card, { recipientOpenIds: [input.target.openId], locale: 'zh' });
-  if (!withFooter) throw new Error('v3 handoff card: cannot attach the mention footer');
+  // A workflow handoff deliberately wakes the target bot. Keep that executable
+  // mention in the body so it is distinguishable from an automatic reply's
+  // informational footer recipient (and survives footer-only loop suppression).
+  (card.body as { elements: unknown[] }).elements.unshift({
+    tag: 'markdown', content: `<at id=${input.target.openId}></at>`,
+  });
+  const withFooter = appendReplyCardFooterToV2Card(card, { locale: 'zh' });
+  if (!withFooter) throw new Error('v3 handoff card: cannot attach the reply footer');
   return attachWorkflowSidebarEntry(JSON.stringify(withFooter), input.entry);
 }
 

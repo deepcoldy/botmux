@@ -17,6 +17,8 @@ import {
   loadDaemonIpcSecret,
 } from '../core/daemon-ipc-auth.js';
 import { loadBotConfigsCached } from '../bot-registry.js';
+import { isBoundedObserveTail, observeTerminalTailPath } from './observe-terminal-tail-ipc.js';
+import { OBSERVE_TAIL_MAX_BYTES } from './observe-terminal-tail.js';
 import {
   listOnlineDaemons,
   type OnlineDaemonInfo,
@@ -43,6 +45,8 @@ export interface ObserveFetchQuery {
   includeRaw?: boolean;
   /** Add the `task` block (shared task-status derivation) to every session. */
   includeTask?: boolean;
+  /** Single session only: additionally request a fresh, redacted terminal tail. */
+  tailLines?: number;
   /** List only: keep sessions that are not closed and either alive or had
    *  activity within this many milliseconds before `observedAt`. */
   activeWithinMs?: number;
@@ -277,13 +281,16 @@ export async function fetchObserveSessionImplementation(
 
   const outcomes = await Promise.all(targets.map(async daemon => {
     const ctx: DaemonProbeContext = { daemon, fetch: fetchFn, secret, timeoutMs };
-    return await probeDaemonSession(ctx, sessionId, observedAt, output);
+    return { ctx, outcome: await probeDaemonSession(ctx, sessionId, observedAt, output) };
   }));
-  const hit = outcomes.find((outcome): outcome is Extract<SessionProbeOutcome, { kind: 'ok' }> => (
-    outcome.kind === 'ok'
-  ));
-  if (hit) return hit.session;
-  const failures = outcomes.filter((outcome): outcome is Exclude<SessionProbeOutcome, { kind: 'ok' }> => (
+  const hit = outcomes.find(({ outcome }) => outcome.kind === 'ok');
+  if (hit?.outcome.kind === 'ok') {
+    if (options.tailLines !== undefined) {
+      hit.outcome.session.terminalTail = await fetchTerminalTail(hit.ctx, sessionId, options.tailLines);
+    }
+    return hit.outcome.session;
+  }
+  const failures = outcomes.map(({ outcome }) => outcome).filter((outcome): outcome is Exclude<SessionProbeOutcome, { kind: 'ok' }> => (
     outcome.kind !== 'ok'
   ));
   const failurePrecedence: ObserveProbeStatus[] = [
@@ -348,6 +355,45 @@ async function probeDaemonSession(
       probe: probeFrom('unreachable', ctx.daemon, err instanceof Error ? err.message : String(err)),
     };
   }
+}
+
+// JSON escapes quotes and backslashes; allow framing and UTF-16 escape expansion.
+const maxTailJsonBytes = OBSERVE_TAIL_MAX_BYTES * 6 + 1024;
+
+async function fetchTerminalTail(ctx: DaemonProbeContext, sessionId: string, lines: number): Promise<NonNullable<ObserveSession['terminalTail']>> {
+  try {
+    const body = await withTimeout(async signal => {
+      const res = await ctx.fetch(ctx.daemon.ipcPort, observeTerminalTailPath(sessionId, lines), { method: 'GET', signal }, ctx.secret);
+      if (!res.ok || !res.body || Number(res.headers.get('content-length')) > maxTailJsonBytes) {
+        void res.body?.cancel().catch(() => {});
+        return undefined;
+      }
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let bytes = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          bytes += value.byteLength;
+          if (bytes > maxTailJsonBytes) {
+            void reader.cancel().catch(() => {});
+            return undefined;
+          }
+          chunks.push(value);
+        }
+        return JSON.parse(Buffer.concat(chunks, bytes).toString('utf8')) as unknown;
+      } finally {
+        reader.releaseLock();
+      }
+    }, ctx.timeoutMs);
+    if (body && typeof body === 'object' && 'lines' in body && isBoundedObserveTail(body.lines, lines)) {
+      return { status: 'ok', lines: body.lines };
+    }
+  } catch {
+    // A failed optional probe must not downgrade the ordinary session read.
+  }
+  return { status: 'unavailable' };
 }
 
 function extractSessionRow(body: unknown): RawSessionRow | undefined {

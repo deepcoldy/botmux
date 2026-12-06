@@ -84,6 +84,13 @@ vi.mock('../src/bot-registry.js', () => ({
 }));
 
 const mockGetSession = vi.fn(() => undefined as any);
+const evaluateVcMeetingManagedSendMock = vi.fn(() => ({ ok: true as const, kind: 'ordinary' as const }));
+vi.mock('../src/services/vc-meeting-send-policy.js', () => ({
+  evaluateVcMeetingManagedSend: (...args: any[]) => evaluateVcMeetingManagedSendMock(...args),
+}));
+vi.mock('../src/services/vc-meeting-delivery-store.js', () => ({
+  findVcMeetingDeliveryByKey: vi.fn(() => undefined),
+}));
 vi.mock('../src/services/session-store.js', () => ({
   getSession: (...args: any[]) => mockGetSession(...args),
   registerSessionBridgeSendMarkerCleanupFence: vi.fn(),
@@ -164,16 +171,36 @@ describe('buildNewTopicPrompt', () => {
     expect(prompt).not.toContain('botmux send');
   });
 
-  it('should include heredoc guidance for non-Claude CLIs', () => {
-    const prompt = buildNewTopicPrompt('hello', SESSION_ID, 'codex');
-    expect(prompt).toContain("botmux send <<'EOF'");
-    expect(prompt).not.toContain("botmux send &lt;&lt;'EOF'");
-    expect(prompt).toContain('第一行');
-    expect(prompt).toContain('第二行');
-    expect(prompt).toContain('botmux send "第一行\\n第二行"');
-    expect(prompt).toContain('字面量');
-    expect(prompt).toContain('JSON.stringify');
-    expect(prompt).toContain('--content-file');
+  it('should include heredoc and shell-quoting guidance for non-Claude CLIs', () => {
+    for (const cliId of ['codex', 'antigravity'] as const) {
+      const prompt = buildNewTopicPrompt('hello', SESSION_ID, cliId);
+      expect(prompt).toContain("botmux send '消息内容'");
+      expect(prompt).not.toContain('botmux send "消息内容"');
+      expect(prompt).toContain("botmux send <<'EOF'");
+      expect(prompt).not.toContain("botmux send &lt;&lt;'EOF'");
+      expect(prompt).toContain('第一行');
+      expect(prompt).toContain('第二行');
+      expect(prompt).toContain('反引号');
+      expect(prompt).toContain('botmux send "..."');
+      expect(prompt).toContain('botmux send "第一行\\n第二行"');
+      expect(prompt).toContain('字面量');
+      expect(prompt).toContain('JSON.stringify');
+      expect(prompt).toContain('--content-file');
+    }
+
+    const traexZh = buildNewTopicPrompt(
+      'hello', SESSION_ID, 'traex', undefined, undefined, undefined, undefined, undefined, undefined, 'zh', undefined,
+      { traexRpcContextEnabled: true },
+    );
+    expect(traexZh).toContain('反引号/`$`');
+    expect(traexZh).toContain('禁止把反引号/`$` 放进双引号参数');
+
+    const traexEn = buildNewTopicPrompt(
+      'hello', SESSION_ID, 'traex', undefined, undefined, undefined, undefined, undefined, undefined, 'en', undefined,
+      { traexRpcContextEnabled: true },
+    );
+    expect(traexEn).toContain('backticks/`$`');
+    expect(traexEn).toContain('never put backticks/`$` inside double quotes');
   });
 
   it('tells non-injecting CLIs to silently obey hidden launch context and answer only user_message', () => {
@@ -199,6 +226,7 @@ describe('buildNewTopicPrompt', () => {
     expect(output).toContain('<botmux_builtin_skills>');
     expect(output).toContain('botmux-schedule');
     expect(output).toContain('Remote Runner 临时环境');
+    expect(output).not.toContain('botmux send --attention');
     expect(output).toContain('必须使用持久化的 `botmux schedule`');
     expect(output).toContain('cron_create');
     expect(output).not.toContain('<botmux_schedule_policy>');
@@ -239,6 +267,110 @@ describe('buildNewTopicPrompt', () => {
     );
     expect(output).toBe('帮我定个提醒');
     expect(output).not.toContain('Remote Runner 临时环境');
+  });
+
+  describe('attention-send opening gates', () => {
+    const previousCoordinationMode = process.env.BOTMUX_COORDINATION_MODE;
+    afterEach(() => {
+      mockGetSession.mockReset();
+      evaluateVcMeetingManagedSendMock.mockReturnValue({ ok: true, kind: 'ordinary' });
+      if (previousCoordinationMode === undefined) delete process.env.BOTMUX_COORDINATION_MODE;
+      else process.env.BOTMUX_COORDINATION_MODE = previousCoordinationMode;
+    });
+
+    const opening = (opts: {
+      chatId?: string;
+      turnId?: string;
+      sessionBackendType?: 'remote-runner';
+    } = {}) => buildNewTopicPrompt(
+      '需要授权才能继续', SESSION_ID, 'codex', undefined, undefined, undefined, undefined, undefined,
+      { name: 'Bot', openId: 'ou_bot' }, 'zh', undefined,
+      { larkAppId: 'app_test', chatId: 'oc_1', ...opts },
+    );
+
+    it('keeps the guidance in an ordinary session', () => {
+      expect(opening()).toContain('botmux send --attention');
+    });
+
+    it('drops it in durable primary while preserving ordinary send guidance', () => {
+      process.env.BOTMUX_COORDINATION_MODE = 'primary';
+      const output = opening();
+      expect(output).not.toContain('botmux send --attention');
+      expect(output).toContain("botmux send '消息内容'");
+    });
+
+    it('drops it for a Remote Runner backend even when the CLI id is different', () => {
+      expect(opening({ sessionBackendType: 'remote-runner' })).not.toContain('botmux send --attention');
+    });
+
+    it('drops it for a document-comment sink', () => {
+      const output = opening({ chatId: 'doc:file-token' });
+      expect(output).not.toContain('botmux send --attention');
+      expect(output).toContain("botmux send '消息内容'");
+    });
+
+    it('drops it for a stamped VC receiver session', () => {
+      mockGetSession.mockReturnValue({ sessionId: SESSION_ID, chatId: 'oc_1', vcMeetingReceiver: {} });
+      expect(opening()).not.toContain('botmux send --attention');
+    });
+
+    it('drops it for an exact VC origin turn without gating unrelated sessions', () => {
+      mockGetSession.mockReturnValue({ sessionId: SESSION_ID, chatId: 'oc_1', vcMeetingImTurnOrigins: { om_vc: {} } });
+      expect(opening({ turnId: 'om_vc' })).not.toContain('botmux send --attention');
+    });
+
+    it('drops launch-lived guidance when any document target is outstanding on a shared group session', () => {
+      mockGetSession.mockReturnValue({ sessionId: SESSION_ID, chatId: 'oc_1', docCommentTargets: { om_doc: {} } });
+      expect(opening({ turnId: 'om_other' })).not.toContain('botmux send --attention');
+    });
+
+    it.each(['zh', 'en'] as const)('adds an authoritative negative reminder only to unsupported follow-ups in %s', locale => {
+      const unsupported = buildFollowUpContent('需要人工授权', SESSION_ID, {
+        cliId: 'claude-code', locale, attentionSendSupported: false,
+      });
+      expect(unsupported).toContain(`<botmux_reminder>${t('ai.followup.attention_unsupported', undefined, locale)}</botmux_reminder>`);
+      const ordinary = buildFollowUpContent('继续', SESSION_ID, { cliId: 'claude-code', locale });
+      expect(ordinary).not.toContain(t('ai.followup.attention_unsupported', undefined, locale));
+    });
+
+    it('suppresses stale positive guidance on a live-stamped VC receiver follow-up only for a managed turn', () => {
+      mockGetSession.mockReturnValue({ sessionId: SESSION_ID, chatId: 'oc_1', vcMeetingReceiver: {} });
+      evaluateVcMeetingManagedSendMock.mockReturnValue({ ok: true, kind: 'listener_thread' } as any);
+      const output = buildFollowUpContent('会议追问', SESSION_ID, {
+        cliId: 'claude-code', larkAppId: 'app_test', chatId: 'oc_1', turnId: 'om_vc_live',
+      });
+      expect(output).toContain(`<botmux_reminder>${t('ai.followup.attention_unsupported', undefined, 'zh')}</botmux_reminder>`);
+      expect(output).toContain('会议追问');
+    });
+
+    it('does not forbid attention on an inactive receiver whose real policy is ordinary', () => {
+      mockGetSession.mockReturnValue({ sessionId: SESSION_ID, chatId: 'oc_1', vcMeetingReceiver: {} });
+      evaluateVcMeetingManagedSendMock.mockReturnValue({ ok: true, kind: 'ordinary' });
+      const output = buildFollowUpContent('普通追问', SESSION_ID, {
+        cliId: 'claude-code', larkAppId: 'app_test', chatId: 'oc_1', turnId: 'om_plain',
+      });
+      expect(output).not.toContain(t('ai.followup.attention_unsupported', undefined, 'zh'));
+    });
+
+    it('applies document suppression only to the exact document turn', () => {
+      mockGetSession.mockReturnValue({ sessionId: SESSION_ID, chatId: 'oc_1', docCommentTargets: { om_doc: {} } });
+      const ordinary = buildFollowUpContent('普通追问', SESSION_ID, {
+        cliId: 'claude-code', larkAppId: 'app_test', chatId: 'oc_1', turnId: 'om_other',
+      });
+      expect(ordinary).not.toContain(t('ai.followup.attention_unsupported', undefined, 'zh'));
+      const document = buildFollowUpContent('文档追问', SESSION_ID, {
+        cliId: 'claude-code', larkAppId: 'app_test', chatId: 'oc_1', turnId: 'om_doc',
+      });
+      expect(document).toContain(t('ai.followup.attention_unsupported', undefined, 'zh'));
+    });
+
+    it('keeps the no-transport reminder instead of adding the attention-negative reminder', () => {
+      const output = buildFollowUpContent('program request', SESSION_ID, {
+        cliId: 'claude-code', chatId: 'http_wait_test',
+      });
+      expect(output).toContain(t('ai.followup.reminder_no_transport', undefined, 'zh'));
+      expect(output).not.toContain(t('ai.followup.attention_unsupported', undefined, 'zh'));
+    });
   });
 
   it('puts the Cursor background-task note inside <botmux_routing> for cursor only (#1504)', () => {
@@ -1652,7 +1784,7 @@ describe('replyDelivery=transcript envelope', () => {
     // 这些不是反进度劝说，而是缺少 skill catalog 时必须自足的协议规则。
     for (const token of [
       'botmux send', 'botmux skill show botmux-send', '--images', '--files', '--videos',
-      'heredoc', '--content-file', '--mention-back', '--no-mention', '--response-kind final',
+      'heredoc', '反引号/`$`', '--content-file', '--mention-back', '--no-mention', '--response-kind final',
       'BOTMUX_NOTHING_TO_SEND', '最后一次工具调用之后',
     ]) expect(hermes).toContain(token);
 

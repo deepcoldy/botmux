@@ -25,6 +25,7 @@ import type { ObserveContext } from '../services/session-observe.js';
 import { readStatuslineSnapshot } from '../services/statusline-snapshot.js';
 import { config } from '../config.js';
 import { readSessionOpenTodos } from '../services/todo-state.js';
+import { normalizeRemoteRunnerTurnTodos } from '../adapters/backend/remote-runner-protocol.js';
 import { getIdentity } from '../im/lark/identity-cache.js';
 import { safeSessionPreviewTarget, type SessionPreviewTarget } from './session-preview.js';
 import {
@@ -35,6 +36,7 @@ import { isSuspendableBackendType, resolvePersistentBackendTarget } from './pers
 import { isNativeTopicId } from './native-topic-id.js';
 import { sessionExecutionActivity } from './session-execution-activity.js';
 import type { ExecutionActivity } from './execution-activity.js';
+import { supportsSessionPrivateGuidance } from '../utils/duty-turn.js';
 import { isActiveTurnSilentSchedule } from './silent-schedule-turns.js';
 
 export interface SessionRow extends SessionMessagePreview {
@@ -77,6 +79,8 @@ export interface SessionRow extends SessionMessagePreview {
    * sessions expose a basename-derived legacy identity. */
   runtimeId?: string;
   runtimeDisplayName?: string;
+  entryAgent?: NonNullable<Session['cliLaunchSnapshot']>['entryAgent'];
+  entryAgentHit?: Session['entryAgentHit'];
   status: StreamStatus | 'closed' | 'dormant';
   adopt: boolean;
   spawnedAt: number;
@@ -107,6 +111,7 @@ export interface SessionRow extends SessionMessagePreview {
   titleSource?: Session['titleSource'];
   /** Backend stamped at spawn time. Exposed so external surfaces can filter zmx/tmux/etc. */
   backendType?: Session['backendType'];
+  privateGuidanceAllowed?: boolean;
   /** Persisted backing multiplexer host name, not proof the target is currently live. */
   backendSessionName?: string;
   /** 看板视图的手动放置（列 id / 列内排序位置），用户拖拽后持久化在 Session 上。
@@ -139,6 +144,7 @@ export interface SessionRow extends SessionMessagePreview {
   /** Dashboard「创建会话」入待办池：会话已建但 CLI 未起（parked），等激活才开跑。
    *  前端据此在卡片上显示「待开始 / 开始」入口、并把卡片钉在待办池列。 */
   queued?: boolean;
+  executionCapacity?: Session['executionCapacity'];
   /** Live or dormant row waiting for its opening / promoted-tail submission ACK
    *  to clear the durable queued-activation gate. Omitted once settled. */
   queuedActivationPending?: boolean;
@@ -316,6 +322,8 @@ function readSessionRowUsage(s: Session, workingDir?: string): SessionRowUsage {
 }
 
 function sessionOpenTodos(s: Session, workingDir?: string, fresh?: boolean): SessionRow['openTodos'] {
+  const remotePersisted = normalizeRemoteRunnerTurnTodos(s.openTodos);
+  if (remotePersisted) return remotePersisted;
   return readSessionOpenTodos({
     cliId: s.cliId ?? 'unknown',
     sessionId: s.sessionId,
@@ -381,6 +389,12 @@ function sandboxDriftField(s: Session): Pick<SessionRow, 'sandboxDrift'> {
   return drift ? { sandboxDrift: drift } : {};
 }
 
+function privateGuidanceAllowed(s: Session): boolean {
+  try {
+    return s.larkAppId ? supportsSessionPrivateGuidance(s, getBot(s.larkAppId).config) : false;
+  } catch { return false; }
+}
+
 export interface DashboardRowOptions {
   fresh?: boolean;
   /**
@@ -431,6 +445,8 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     cliInstanceId: ds.session.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: ds.session.cliInstanceBinding?.source,
     creationSource: ds.session.creationSource,
+    entryAgent: ds.session.entryAgentHit?.agent ?? ds.session.cliLaunchSnapshot?.entryAgent,
+    entryAgentHit: ds.session.entryAgentHit,
     ...sessionRuntimeFields(ds.session),
     ...modelPinField(ds.session, ds),
     // 待办池(queued)会话 CLI 没起，不该算「忙」——报 'idle' 免得 overview 的忙碌
@@ -462,6 +478,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     titleUpdatedAt: ds.session.titleUpdatedAt,
     titleSource: ds.session.titleSource,
     backendType: ds.session.backendType,
+    privateGuidanceAllowed: !ds.adoptedFrom && privateGuidanceAllowed(ds.session),
     backendSessionName: backendSessionNameForRow(ds.session),
     kanbanColumn: ds.session.kanbanColumn,
     kanbanColumnAt: ds.session.kanbanColumnAt,
@@ -484,6 +501,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     ...(topicId ? { threadId: topicId } : {}),
     pendingRepo: !!ds.pendingRepo,
     queued: !!ds.session.queued,
+    executionCapacity: ds.session.executionCapacity,
     ...queuedActivationRowFields(ds.session),
     tuiPromptActive: !!ds.tuiPromptCardId || ds.stuckWarningNonce !== undefined,
     agentAttention: ds.agentAttention
@@ -526,6 +544,8 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
     cliInstanceId: s.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: s.cliInstanceBinding?.source,
     creationSource: s.creationSource,
+    entryAgent: s.entryAgentHit?.agent ?? s.cliLaunchSnapshot?.entryAgent,
+    entryAgentHit: s.entryAgentHit,
     ...sessionRuntimeFields(s),
     ...modelPinField(s),
     status: 'closed',
@@ -548,6 +568,7 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
     titleUpdatedAt: s.titleUpdatedAt,
     titleSource: s.titleSource,
     backendType: s.backendType,
+    privateGuidanceAllowed: privateGuidanceAllowed(s),
     backendSessionName: backendSessionNameForRow(s),
     kanbanColumn: s.kanbanColumn,
     kanbanColumnAt: s.kanbanColumnAt,
@@ -591,6 +612,8 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     cliInstanceId: s.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: s.cliInstanceBinding?.source,
     creationSource: s.creationSource,
+    entryAgent: s.entryAgentHit?.agent ?? s.cliLaunchSnapshot?.entryAgent,
+    entryAgentHit: s.entryAgentHit,
     ...sessionRuntimeFields(s),
     ...modelPinField(s),
     status: s.queued ? 'idle' : 'dormant',
@@ -610,6 +633,7 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     titleUpdatedAt: s.titleUpdatedAt,
     titleSource: s.titleSource,
     backendType: s.backendType,
+    privateGuidanceAllowed: privateGuidanceAllowed(s),
     backendSessionName: backendSessionNameForRow(s),
     kanbanColumn: s.kanbanColumn,
     kanbanColumnAt: s.kanbanColumnAt,
@@ -621,6 +645,7 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     ...(topicLink ? { feishuThreadLink: topicLink } : {}),
     ...(topicId ? { threadId: topicId } : {}),
     queued: !!s.queued,
+    executionCapacity: s.executionCapacity,
     ...queuedActivationRowFields(s),
     ...(s.lastTurn ? { lastTurn: s.lastTurn } : {}),
     hasHistory: !!(s.cliId || s.lastCliInput || s.backendType || s.adoptedFrom),

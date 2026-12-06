@@ -9,6 +9,7 @@ import {
   type KeyObject,
 } from 'node:crypto';
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
+import { validCodexAppSideQuestion } from '../services/codex-app-side-question.js';
 import {
   chmodSync,
   closeSync,
@@ -2645,6 +2646,22 @@ export interface CodexAppControlInterrupt {
   turnEpoch: number;
 }
 
+export interface CodexAppControlGuide extends Omit<CodexAppControlInterrupt, 'type'> {
+  type: 'guide_queue';
+  tailId: string;
+}
+
+export interface CodexAppControlSideQuestion {
+  version: typeof CONTROL_WIRE_VERSION;
+  type: 'side-question';
+  sessionId: string;
+  generation: string;
+  challenge: string;
+  requestId: string;
+  threadId: string;
+  question: string;
+}
+
 export interface CodexAppSignedControlMarker {
   version: typeof CONTROL_WIRE_VERSION;
   type: 'marker';
@@ -2663,10 +2680,20 @@ export type CodexAppControlWireRecord =
   | CodexAppControlAccepted
   | CodexAppControlAck
   | CodexAppControlInterrupt
+  | CodexAppControlGuide
+  | CodexAppControlSideQuestion
   | CodexAppSignedControlMarker;
 
 export function encodeCodexAppControlInterrupt(input: Omit<CodexAppControlInterrupt, 'version' | 'type'>): string {
   return JSON.stringify({ version: CONTROL_WIRE_VERSION, type: 'interrupt', ...input });
+}
+
+export function encodeCodexAppControlGuide(input: Omit<CodexAppControlGuide, 'version' | 'type'>): string {
+  return JSON.stringify({ version: CONTROL_WIRE_VERSION, type: 'guide_queue', ...input });
+}
+
+export function encodeCodexAppControlSideQuestion(input: Omit<CodexAppControlSideQuestion, 'version' | 'type'>): string {
+  return JSON.stringify({ version: CONTROL_WIRE_VERSION, type: 'side-question', ...input });
 }
 
 export function encodeCodexAppControlChallenge(sessionId: string, challenge: string): string {
@@ -2795,12 +2822,16 @@ export function parseCodexAppControlWireRecord(line: string): CodexAppControlWir
         && Number.isSafeInteger(value.seq) && Number(value.seq) > 0) {
       return value as unknown as CodexAppControlAck;
     }
-    if (value.type === 'interrupt' && isValidGeneration(value.generation)
+    if ((value.type === 'interrupt' || (value.type === 'guide_queue' && typeof value.tailId === 'string' && value.tailId.length > 0 && value.tailId.length <= 256)) && isValidGeneration(value.generation)
         && isValidChallenge(value.challenge)
         && typeof value.requestId === 'string' && value.requestId.length > 0 && value.requestId.length <= 128
         && Number.isSafeInteger(value.turnEpoch) && Number(value.turnEpoch) > 0) {
-      return value as unknown as CodexAppControlInterrupt;
+      return value as unknown as CodexAppControlInterrupt | CodexAppControlGuide;
     }
+    if (value.type === 'side-question' && isValidGeneration(value.generation) && isValidChallenge(value.challenge)
+        && typeof value.requestId === 'string' && value.requestId.length > 0 && value.requestId.length <= 128
+        && typeof value.threadId === 'string' && value.threadId.length > 0 && value.threadId.length <= 128
+        && validCodexAppSideQuestion(value.question)) return value as unknown as CodexAppControlSideQuestion;
     if (value.type === 'marker' && isValidGeneration(value.generation)
         && isValidChallenge(value.challenge)
         && Number.isSafeInteger(value.seq) && Number(value.seq) > 0
@@ -2820,6 +2851,8 @@ export type CodexAppControlRunnerHandshakeAction =
   | { type: 'accepted'; challenge: string; turnInterrupt?: true }
   | { type: 'ack'; seq: number }
   | { type: 'interrupt'; requestId: string; turnEpoch: number }
+  | { type: 'guide_queue'; requestId: string; turnEpoch: number; tailId: string }
+  | { type: 'side-question'; requestId: string; threadId: string; question: string }
   | { type: 'reject' };
 
 /**
@@ -2864,9 +2897,14 @@ export class CodexAppControlRunnerHandshake {
         && record.seq <= sentThrough) {
       return { type: 'ack', seq: record.seq };
     }
-    if (this.phase === 'active' && record.type === 'interrupt'
+    if (this.phase === 'active' && (record.type === 'interrupt' || record.type === 'guide_queue')
         && record.generation === this.expectedGeneration && record.challenge === this.challengeValue) {
+      if (record.type === 'guide_queue') return { type: record.type, requestId: record.requestId, turnEpoch: record.turnEpoch, tailId: record.tailId };
       return { type: 'interrupt', requestId: record.requestId, turnEpoch: record.turnEpoch };
+    }
+    if (this.phase === 'active' && record.type === 'side-question'
+        && record.generation === this.expectedGeneration && record.challenge === this.challengeValue) {
+      return { type: 'side-question', requestId: record.requestId, threadId: record.threadId, question: record.question };
     }
     return { type: 'reject' };
   }

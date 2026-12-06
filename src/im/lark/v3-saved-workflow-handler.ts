@@ -23,6 +23,8 @@ import {
   safeRunDir,
 } from '../../workflows/v3/daemon-run.js';
 import type { V3NodeExecutorPolicy } from '../../workflows/v3/node-executor-mode.js';
+import type { V3WorkflowGateApproval, V3WorkflowGateOrigin } from '../../workflows/v3/event-contract.js';
+import { workflowGateApproval } from '../../workflows/v3/human-gate-policy.js';
 import type { V3SavedWorkflowCommand } from './v3-saved-workflow-command.js';
 import { v3SavedWorkflowAdHocRunEscapeHint } from './v3-saved-workflow-command.js';
 import { isHumanInboundTurnId } from '../../core/reply-target.js';
@@ -90,6 +92,30 @@ export function v3SavedWorkflowMessageContext(input: {
   };
 }
 
+/** Trusted origin for a native Lark /workflow run message. This function is
+ * called by the daemon with event-authenticated fields, never IPC body data.
+ * A direct command may have no live session; policy later requires the frozen
+ * run binding to omit sessionId too. Every gate still re-checks canOperate. */
+export function v3DirectImWorkflowGateOrigin(input: {
+  initiatorOpenId: string;
+  larkAppId: string;
+  chatId: string;
+  messageId: string;
+  botSender: boolean | undefined;
+  operatorCanOperate: boolean;
+}): V3WorkflowGateOrigin | undefined {
+  if (input.operatorCanOperate !== true || input.botSender !== false || !isHumanInboundTurnId(input.messageId)) {
+    return undefined;
+  }
+  return {
+    kind: 'chat',
+    turnId: input.messageId,
+    ownerOpenId: input.initiatorOpenId,
+    larkAppId: input.larkAppId,
+    chatId: input.chatId,
+  };
+}
+
 export type V3SavedWorkflowPolicyResult =
   | { ok: true }
   | { ok: false; reason: 'global_requires_operate' | 'quota_denied' };
@@ -124,6 +150,10 @@ export interface V3SavedWorkflowExecutionInput {
   /** Host-authorized operate permission for run-level mutations. Ownership is
    * checked independently against the immutable run binding. */
   operatorCanOperate?: boolean;
+  /** Receiver-native action issuer; actor context alone never proves a creator. */
+  authorizeCreatorBirth?: Parameters<typeof instantiatePublishedSavedWorkflow>[0]['authorizeCreatorBirth'];
+  /** Daemon-derived native IM origin. Never accepted from an IPC payload. */
+  workflowGateOrigin?: V3WorkflowGateOrigin;
 }
 
 export interface V3SavedWorkflowExecutionDeps {
@@ -133,7 +163,7 @@ export interface V3SavedWorkflowExecutionDeps {
   saveRun: typeof saveTerminalRunAsWorkflow;
   instantiate: typeof instantiatePublishedSavedWorkflow;
   loadBots(): BotConfig[];
-  persistStartIntent(runId: string, runDir: string): void;
+  persistStartIntent(runId: string, runDir: string, workflowGateApproval?: V3WorkflowGateApproval): void;
   driveDetached(runId: string): void;
   readRunBinding(runDir: string): RunChatBinding | undefined;
   requestCancel: typeof requestV3RunCancel;
@@ -313,11 +343,20 @@ export async function executeV3SavedWorkflowCommand(
       rawParams,
       bots: deps.loadBots(),
       baseDir,
+      ...(input.authorizeCreatorBirth ? { authorizeCreatorBirth: input.authorizeCreatorBirth } : {}),
       ...(nodeExecutorPolicy ? { nodeExecutorPolicy } : {}),
     });
     const executorNote = materialized.executorNote ? `\n${materialized.executorNote}` : '';
     try {
-      deps.persistStartIntent(materialized.runId, materialized.runDir);
+      const binding = materialized.envelope.chatBinding;
+      const gateApproval = input.workflowGateOrigin
+        ? workflowGateApproval(
+            deps.loadBots().find(bot => bot.larkAppId === binding?.larkAppId),
+            input.workflowGateOrigin,
+            binding,
+          )
+        : undefined;
+      deps.persistStartIntent(materialized.runId, materialized.runDir, gateApproval);
       deps.driveDetached(materialized.runId);
     } catch (err) {
       return {

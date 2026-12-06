@@ -13,6 +13,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { createTakeoverFailureBudget, TAKEOVER_PRE_READY_FAILURE_LIMIT } from '../src/core/takeover-failure-budget.js';
 
 const archiveRpc = vi.hoisted(() => vi.fn());
 vi.mock('../src/services/codex-app-threads.js', async importOriginal => ({
@@ -60,6 +61,8 @@ vi.mock('../src/core/worker-pool.js', () => ({
   killStalePids: vi.fn(),
   sweepDeadPidMarkers: vi.fn(),
   getCurrentCliVersion: vi.fn(() => '1.0.0-test'),
+  reconcileExecutionCapacityBeforeRestore: vi.fn(),
+  resumeExecutionCapacityQueue: vi.fn(),
   restoreUsageLimitRuntimeState: vi.fn(),
   ensureOrdinaryTurnRecoveryAttached: vi.fn(),
   resumeTurnNotices: vi.fn(),
@@ -291,7 +294,8 @@ describe('takeOverDurableActiveRemoteSession', () => {
     const map = new Map<string, DaemonSession>();
     vi.mocked(forkWorker).mockImplementationOnce((ds: any, prompt: any, resume: any, opts: any) => {
       expect(prompt).toBe('');
-      expect(resume).toEqual({ resume: true, remoteResumeMode: 'reattach' });
+      expect(resume).toEqual({ resume: true });
+      expect(opts?.remoteResumeMode).toBe('reattach');
       ds.worker = { killed: false };
       opts?.onAdmission?.('accepted');
       return true;
@@ -315,6 +319,59 @@ describe('takeOverDurableActiveRemoteSession', () => {
     expect(map.get(sessionKey('om_remote_root', 'app_test'))?.session.sessionId)
       .toBe(canonical.sessionId);
     expect(sessionStore.getOwnedSession(canonical.sessionId)?.status).toBe('active');
+  });
+
+  it('counts real pre-ready exits and clears the budget only at worker readiness', async () => {
+    let clock = 1_700_000_000_000;
+    const budget = createTakeoverFailureBudget(() => clock);
+    const runTakeover = async (attempt: number, edge: 'preReadyExit' | 'ready') => {
+      const canonical = activeRemoteCanonical({
+        sessionId: `session-pre-ready-${attempt}`,
+        rootMessageId: `om_pre_ready_${attempt}`,
+      });
+      let forkOptions: any;
+      vi.mocked(forkWorker).mockImplementationOnce((ds: any, _prompt: any, _resume: any, opts: any) => {
+        forkOptions = opts;
+        ds.worker = { killed: false };
+        opts?.onAdmission?.('accepted');
+        return true;
+      });
+      const result = await takeOverDurableActiveRemoteSession(canonical, new Map(), {
+        remoteResumeMode: 'reattach',
+        failureBudget: { budget, sessionKey: 'stable-session-key' },
+      });
+      expect(result.ok).toBe(true);
+      expect(budget.exhausted('stable-session-key')).toBeUndefined();
+      if (edge === 'preReadyExit') forkOptions.onPreReadyExit();
+      else forkOptions.onWorkerReady();
+      clock += 1_000;
+    };
+
+    await runTakeover(0, 'preReadyExit');
+    await runTakeover(1, 'ready');
+    expect(budget.exhausted('stable-session-key')).toBeUndefined();
+    for (let attempt = 2; attempt < TAKEOVER_PRE_READY_FAILURE_LIMIT + 2; attempt += 1) {
+      await runTakeover(attempt, 'preReadyExit');
+    }
+    expect(budget.exhausted('stable-session-key')).toBe(TAKEOVER_PRE_READY_FAILURE_LIMIT);
+  });
+
+  it('reattaches generation-zero provider state instead of requiring a published remote id', async () => {
+    const canonical = activeRemoteCanonical({
+      remoteBackendState: { version: 1 as const, provider: 'takeover-provider', generation: 0 },
+    });
+    vi.mocked(forkWorker).mockImplementationOnce((ds: any, _prompt: any, resume: any, opts: any) => {
+      expect(resume).toEqual({ resume: true });
+      expect(opts.remoteResumeMode).toBe('reattach');
+      ds.worker = { killed: false };
+      opts.onAdmission?.('accepted');
+      return true;
+    });
+    await expect(takeOverDurableActiveRemoteSession(
+      canonical,
+      new Map(),
+      { remoteResumeMode: 'reattach' },
+    )).resolves.toMatchObject({ ok: true });
   });
 
   it('rejects non-remote or incomplete canonical state before materialization', async () => {

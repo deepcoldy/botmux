@@ -20,6 +20,10 @@ import { mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 
+export function cliReportsStatuslineQuota(cliId: string | undefined): cliId is 'claude-code' | 'antigravity' {
+  return cliId === 'claude-code' || cliId === 'antigravity';
+}
+
 export interface StatuslineSnapshot {
   /** context_window.used_percentage，0–100。 */
   contextPercent?: number;

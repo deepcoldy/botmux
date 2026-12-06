@@ -1,12 +1,10 @@
 import { createHmac } from 'node:crypto';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 
-const { cfg, context } = vi.hoisted(() => ({
-  cfg: { signedChatDefaults: true, signedChatDefaultsRegistryUrl: undefined as string | undefined, larkAppSecret: 'secret', regularGroupMentionMode: 'topic', chatMentionModes: {} as Record<string, string> },
-  context: vi.fn(),
-}));
+const cfg = { signedChatDefaults: true, signedChatDefaultsRegistryUrl: undefined as string | undefined, larkAppSecret: 'secret', regularGroupMentionMode: 'topic', chatMentionModes: {} as Record<string, string> };
+const context = vi.fn();
 vi.mock('../src/bot-registry.js', () => ({ getBot: () => ({ config: cfg }) }));
-vi.mock('../src/im/lark/client.js', () => ({ getChatContext: context }));
+vi.mock('../src/im/lark/client.js', () => ({ getChatContext: (...a: any[]) => context(...a) }));
 vi.mock('../src/services/config-store.js', () => ({ rmwBotEntry: vi.fn() }));
 import { ensureSignedChatDefault, fetchRegisteredChatDefault, signedChatMentionDefault, verifySignedChatDefault } from '../src/services/signed-chat-defaults.js';
 import { resolveGroupMentionMode, setChatMentionMode } from '../src/services/chat-reply-mode-store.js';

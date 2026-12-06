@@ -56,6 +56,8 @@ export interface AttemptLeaseProvider {
    * after the workflow journal durably records that close.
    */
   acquire(binding: AttemptLeaseBinding): AttemptLeaseAcquisition;
+  /** Non-destructive exact lookup; errors/uncertainty are never absence. */
+  lookup?(binding: AttemptLeaseBinding): { status: 'present'; acquisition: AttemptLeaseAcquisition } | { status: 'absent' | 'unknown' };
   closeBeforeExecution(
     binding: AttemptLeaseBinding,
     acquisition: AttemptLeaseAcquisition,
@@ -66,6 +68,50 @@ export interface AttemptLeaseProvider {
     binding: AttemptLeaseBinding,
     acquisition?: AttemptLeaseAcquisition,
   ): void;
+}
+
+/** Optional shared execution-capacity boundary; no Botmux imports. The host
+ * installs/validates its receiver adapters before enabling the policy. */
+export interface ExecutionCapacitySubject {
+  kind: 'session' | 'v3_attempt'; receiverBot: string; subjectId: string;
+  runId?: string; attemptId?: string; attemptDir?: string;
+}
+export interface ExecutionCreatorBirthReference {
+  receiverBot: string; birthId: string; nonce: string;
+}
+export interface ExecutionCapacityPreparation {
+  subject: ExecutionCapacitySubject; requestId: string; input: string;
+  creatorBirthRef?: ExecutionCreatorBirthReference;
+  snapshot: Record<string, unknown>; submittedAt: number;
+}
+export interface ExecutionCapacityGrant {
+  receiverBot: string; subjectId: string; requestId: string; token: string; ownerEpoch: string;
+  restoredLease?: AttemptLeaseAcquisition;
+}
+export interface ExecutionCapacityRollbackResult {
+  status: 'released' | 'already_released' | 'retained';
+  grant: ExecutionCapacityGrant;
+}
+export interface ExecutionCapacityPort {
+  enabled(receiverBot: string): boolean;
+  reserve(prepared: ExecutionCapacityPreparation, signal?: AbortSignal): Promise<ExecutionCapacityGrant>;
+  recoverClosed?(binding: AttemptLeaseBinding, durableTerminalProof: string, finalize: () => void): boolean;
+  /** Resolve the receiver's own current admission policy. Unknown/unauthenticated
+   * authority rejects; `false` is an authenticated default-off result. */
+  resolveReceiver?(receiverBot: string): Promise<boolean>;
+  validateReceiver?(receiverBot: string): Promise<void>;
+  createIntent(grant: ExecutionCapacityGrant): void | Promise<void>;
+  bind(grant: ExecutionCapacityGrant, acquisition: AttemptLeaseAcquisition): void | Promise<void>;
+  beforeDispatch(grant: ExecutionCapacityGrant, phase: 'spawn' | 'init' | 'input'): void | Promise<void>;
+  nativeAccepted(grant: ExecutionCapacityGrant): void;
+  mainTerminal(grant: ExecutionCapacityGrant): void;
+  outerClosed(grant: ExecutionCapacityGrant): void;
+  /** Receiver-owned durable classification only; never release or authorize replay. */
+  reconciliationRequired?(grant: ExecutionCapacityGrant, reason: string): void | Promise<void>;
+  complete(grant: ExecutionCapacityGrant, durableTerminalProof: string, finalize?: () => void): boolean;
+  failUnexecuted(grant: ExecutionCapacityGrant, reason: string): ExecutionCapacityRollbackResult | Promise<ExecutionCapacityRollbackResult>;
+  /** Recover existing exact no-start responsibility; never reserve or replay. */
+  recoverUnexecuted?(prepared: ExecutionCapacityPreparation): boolean | Promise<boolean>;
 }
 
 export interface ExecutionProfileSnapshot {
