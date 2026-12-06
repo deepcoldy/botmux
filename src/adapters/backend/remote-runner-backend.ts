@@ -229,6 +229,7 @@ export class RemoteRunnerBackend implements SessionBackend {
   private accessUrlCb: ((url: string) => void) | null = null;
   private startupProgressCb: ((stage: string) => void) | null = null;
   private turnNoticeCb: ((notice: string) => void) | null = null;
+  private externalAuthorizationCb: ((turnId: string) => void) | null = null;
   private turnActivityCb: ((kind: string) => void) | null = null;
   private turnTodosCb: ((todos: RemoteRunnerTurnTodos) => void) | null = null;
   private terminalHistoryCb: ((history: RemoteRunnerTerminalHistorySnapshot) => void) | null = null;
@@ -795,6 +796,9 @@ export class RemoteRunnerBackend implements SessionBackend {
   onTurnNotice(cb: (notice: string) => void): void {
     this.turnNoticeCb = cb;
   }
+  onExternalAuthorizationRequested(cb: (turnId: string) => void): void {
+    this.externalAuthorizationCb = cb;
+  }
   onTurnActivity(cb: (kind: string) => void): void {
     this.turnActivityCb = cb;
   }
@@ -1080,7 +1084,7 @@ export class RemoteRunnerBackend implements SessionBackend {
     if (this.recoveredTurnHostContextPending
       && 'turnId' in event
       && event.turnId === this.activeTurnId
-      && ['progress', 'outbound_message', 'session_tool', 'turn_notice', 'turn_activity', 'turn_todos', 'final', 'failure'].includes(event.type)) {
+      && ['progress', 'outbound_message', 'session_tool', 'turn_notice', 'external_actor_authorization_requested', 'turn_activity', 'turn_todos', 'final', 'failure'].includes(event.type)) {
       if (this.deferredRecoveredEvents.length >= MAX_DEFERRED_RECOVERED_EVENTS) {
         this.failProtocol('remote runner emitted too many events before recovered host context was restored');
         return;
@@ -1097,6 +1101,12 @@ export class RemoteRunnerBackend implements SessionBackend {
       if (!this.providerCapabilities.has('turn_notice')) return;
       if (event.turnId !== this.activeTurnId || !this.activeTurnAccepted) return;
       this.turnNoticeCb?.(event.notice);
+      return;
+    }
+    if (event.type === 'external_actor_authorization_requested') {
+      if (!this.providerCapabilities.has('external_actor_authorization')) return;
+      if (event.turnId !== this.activeTurnId || !this.activeTurnAccepted) return;
+      this.externalAuthorizationCb?.(event.turnId);
       return;
     }
     if (event.type === 'turn_activity') {

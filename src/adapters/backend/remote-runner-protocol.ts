@@ -115,6 +115,9 @@ export const REMOTE_RUNNER_STARTUP_PROGRESS_CAPABILITIES = [
  * interrupted the request and resubmitted it once (`model_retrying`).
  * Display-only: the host shows it on the live card. */
 export const REMOTE_RUNNER_TURN_NOTICE_CAPABILITIES = ['turn_notice'] as const;
+/** Optional host-owned per-actor authorization. The event carries only a turn
+ * id; links, accounts, credentials, and raw scopes never cross this protocol. */
+export const REMOTE_RUNNER_EXTERNAL_AUTHORIZATION_CAPABILITIES = ['external_actor_authorization'] as const;
 export const REMOTE_RUNNER_TURN_NOTICES = ['model_slow', 'model_retrying'] as const;
 export type RemoteRunnerTurnNotice = typeof REMOTE_RUNNER_TURN_NOTICES[number];
 
@@ -374,6 +377,7 @@ export const REMOTE_RUNNER_CAPABILITIES = [
   ...REMOTE_RUNNER_TURN_STEER_CAPABILITIES,
   ...REMOTE_RUNNER_STARTUP_PROGRESS_CAPABILITIES,
   ...REMOTE_RUNNER_TURN_NOTICE_CAPABILITIES,
+  ...REMOTE_RUNNER_EXTERNAL_AUTHORIZATION_CAPABILITIES,
   ...REMOTE_RUNNER_TURN_ACTIVITY_CAPABILITIES,
   ...REMOTE_RUNNER_TURN_TODOS_CAPABILITIES,
   ...REMOTE_RUNNER_TERMINAL_HISTORY_CAPABILITIES,
@@ -884,6 +888,10 @@ export type RemoteRunnerEvent =
       type: 'turn_notice';
       turnId: string;
       notice: RemoteRunnerTurnNotice;
+    })
+  | (RemoteRunnerEventBase & {
+      type: 'external_actor_authorization_requested';
+      turnId: string;
     })
   | (RemoteRunnerEventBase & {
       /** The accepted `turnId` just made a tool call of this kind (`turn_activity`). */
@@ -1878,6 +1886,13 @@ export function parseRemoteRunnerEvent(value: unknown): RemoteRunnerEvent | unde
     }
     return { protocol: REMOTE_RUNNER_PROTOCOL, version: REMOTE_RUNNER_PROTOCOL_VERSION,
       type: 'turn_notice', turnId, notice: raw.notice as RemoteRunnerTurnNotice };
+  }
+
+  if (raw.type === 'external_actor_authorization_requested') {
+    const turnId = nonEmptyString(raw.turnId, 256);
+    if (!turnId || !ID_RE.test(turnId)) return undefined;
+    return { protocol: REMOTE_RUNNER_PROTOCOL, version: REMOTE_RUNNER_PROTOCOL_VERSION,
+      type: 'external_actor_authorization_requested', turnId };
   }
 
   if (raw.type === 'turn_activity') {

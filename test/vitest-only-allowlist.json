@@ -123,6 +123,8 @@
   "test/dsh-process-attestation.test.ts",
   "test/ensure-herdr-integrations.test.ts",
   "test/event-dispatcher.test.ts",
+  "test/external-authorization-continuation-dispatch.test.ts",
+  "test/external-authorization-slash.test.ts",
   "test/execution-capacity-admin.test.ts",
   "test/execution-capacity-adopt.test.ts",
   "test/execution-capacity-birth.test.ts",
