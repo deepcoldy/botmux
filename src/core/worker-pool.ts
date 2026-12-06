@@ -2033,6 +2033,13 @@ export interface WorkerPoolCallbacks {
     ds: DaemonSession,
     context: { sessionId: string; workerGeneration: number; code: number | null; signal: string | null },
   ) => void | Promise<void>;
+  /** The replacement CLI of an in-worker restart reached prompt_ready (the
+   *  authoritative readiness edge). The daemon releases any restart-window
+   *  hold so the new CLI's first idle observation can arm maintenance. */
+  onCliReady?: (
+    ds: DaemonSession,
+    context: { workerGeneration: number },
+  ) => void;
   /** An intentional in-worker restart (`/restart`, crash recovery, model/effort
    *  /config restart) is about to execute at the shared requestSessionRestart
    *  choke point. The worker suppresses `claude_exit` on this path and the Node
@@ -31780,6 +31787,14 @@ function setupWorkerHandlers(
         if (waitingBeforeReady?.reason === 'cli_start') publishWaitingStateChange(ds);
         logger.info(`[${t}] ${sessionCliDisplayName(ds, botCfg)} is ready for input`);
         backendOutage.onPromptReady(ds.session.sessionId);
+        // Release restart-window holds (auto-compact arm suppression) at the
+        // authoritative replacement-ready edge. The case guard above ensures
+        // this is the current worker/generation.
+        try {
+          callbacks?.onCliReady?.(ds, { workerGeneration });
+        } catch (hookError) {
+          logger.warn(`[${t}] cli-ready callback failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
+        }
         // Advisor note (bots.json claudeAdvisorButton): an `/advisor` sent from IM
         // or the card may have just run; its output line can trail this edge.
         if (botCfg.claudeAdvisorButton === true && sessionTakesCardCommands(ds)) {

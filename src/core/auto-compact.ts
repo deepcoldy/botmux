@@ -17,6 +17,9 @@ export const AUTO_COMPACT_DEFAULT_COOLDOWN_MS = 10 * 60_000;
  *  delivery/turn/recap settlement, far shorter than the idle-TTL reclaim. */
 export const AUTO_COMPACT_DEFAULT_RETRY_DELAY_MS = 10_000;
 export const AUTO_COMPACT_DEFAULT_MAX_RETRIES = 3;
+/** Backstop for a restart hold whose ready/release signal was lost: a restart
+ *  window (including Codex upgrade restore passes) is far shorter than this. */
+export const AUTO_COMPACT_RESTART_HOLD_MAX_MS = 10 * 60_000;
 
 /** CLIs whose native interactive command set is known to include `/compact`.
  * Human passthrough remains intentionally best-effort across a wider roster;
@@ -347,6 +350,10 @@ interface AutoCompactState {
   attempt: number;
   /** Worker generation that armed the current chain; matches teardown tokens. */
   generation?: number;
+  /** Non-null while a CLI/worker restart window suppresses new arms. Set by
+   *  restart-begin teardown and released on the replacement's prompt_ready;
+   *  auto-expires after {@link AUTO_COMPACT_RESTART_HOLD_MAX_MS}. */
+  restartHold?: { reason: string; since: number };
 }
 
 export interface AutoCompactRetryConfig {
@@ -402,6 +409,10 @@ export class AutoCompactCoordinator {
     }
 
     const state = this.states.get(input.sessionId) ?? { attempt: 0 };
+    // A restart/upgrade window is open: late or stale idle observations must
+    // not re-arm a chain that could fire against the restoring CLI. The hold
+    // is released when the replacement reports prompt_ready (or by TTL).
+    if (this.restartHoldActive(state)) return;
     if (state.timer) {
       // The single timer slot coalesces repeated observations of the SAME
       // worker generation (screen-status spam must not reset or postpone the
@@ -434,6 +445,42 @@ export class AutoCompactCoordinator {
     const state = this.states.get(sessionId);
     if (state?.timer) clearTimeout(state.timer);
     this.states.delete(sessionId);
+  }
+
+  /**
+   * Open a restart-window hold for a session at restart-begin (daemon
+   * requestSessionRestart choke or worker cli_restart_begin IPC, including
+   * every auto-upgrade restore pass). Clears the pending arm and suppresses
+   * any re-arm from late idle observations until {@link releaseArmHold}
+   * (the replacement's prompt_ready) or the hold TTL backstop. Cooldown is
+   * preserved. Repeated begin notifications re-set the window.
+   */
+  holdArm(sessionId: string, reason: string): void {
+    const state = this.states.get(sessionId) ?? { attempt: 0 };
+    if (state.timer) {
+      clearTimeout(state.timer);
+      state.timer = undefined;
+    }
+    state.attempt = 0;
+    state.restartHold = { reason, since: this.now() };
+    this.states.set(sessionId, state);
+  }
+
+  /** Release a restart hold when the replacement CLI is ready (prompt_ready).
+   *  The next idle observation then arms a full debounce. No-op without hold. */
+  releaseArmHold(sessionId: string): void {
+    const state = this.states.get(sessionId);
+    if (state) state.restartHold = undefined;
+  }
+
+  private restartHoldActive(state: AutoCompactState): boolean {
+    const hold = state.restartHold;
+    if (!hold) return false;
+    if (this.now() - hold.since > AUTO_COMPACT_RESTART_HOLD_MAX_MS) {
+      state.restartHold = undefined;
+      return false;
+    }
+    return true;
   }
 
   /** An away-summary refusal is a deferral, not a spent compact attempt. Clear
@@ -474,6 +521,10 @@ export class AutoCompactCoordinator {
       clearTimeout(state.timer);
       state.timer = undefined;
     }
+    // A worker-level teardown (worker exit / sweep suspension / transfer
+    // detach) ends any restart hold tied to the outgoing incarnation; the
+    // replacement's ready edge or a fresh restart-begin re-establishes it.
+    state.restartHold = undefined;
     // The busy/teardown edge ends this idle arm's chain; the next idle
     // observation arms a fresh debounce and a fresh retry budget.
     state.attempt = 0;
@@ -497,6 +548,9 @@ export class AutoCompactCoordinator {
     const attempt = state.attempt;
     const maxAttempts = 1 + this.retry.maxRetries;
     try {
+      // A restart hold is active: a leftover arm must not fire against the
+      // restoring CLI. The hold is released on the replacement prompt_ready.
+      if (this.restartHoldActive(state)) return;
       // Defense-in-depth generation fence: if this arm was armed by a worker
       // generation that has since been replaced through a lifecycle entry whose
       // teardown hook was missed (e.g. routing transfer), do not evaluate the

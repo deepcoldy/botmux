@@ -39346,10 +39346,19 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     },
     onSessionRestartBegin(ds, context) {
       // Intentional in-worker restart (/restart, crash/model/effort/config
-      // restart) keeps workerGeneration and suppresses claude_exit, so neither
-      // exit teardown runs. Drop the old CLI's pending compact arm at the
-      // shared restart choke point by current generation; cooldown preserved.
-      autoCompactCoordinator.cancelArm(ds.session.sessionId, context.workerGeneration);
+      // restart, worker restartCliProcess, Codex auto-upgrade restore passes)
+      // keeps workerGeneration and suppresses claude_exit, so exit teardown
+      // does not run. Open a restart-window hold: clear the old arm and block
+      // late idle re-arms until the replacement's prompt_ready releases it.
+      autoCompactCoordinator.holdArm(
+        ds.session.sessionId,
+        `restart-begin:${context.source ?? 'unknown'}`,
+      );
+    },
+    onCliReady(ds) {
+      // Replacement CLI is ready: release the restart hold so its first idle
+      // observation arms a full debounce. No-op when no hold is active.
+      autoCompactCoordinator.releaseArmHold(ds.session.sessionId);
     },
     onTransferDetach(ds, context) {
       // Routing transfer retirement bypasses onWorkerExit and persistent detach

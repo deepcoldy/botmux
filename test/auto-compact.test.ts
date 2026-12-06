@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import {
+  AUTO_COMPACT_RESTART_HOLD_MAX_MS,
   AutoCompactCoordinator,
   autoCompactBlockers,
   formatAutoCompactSkipLog,
@@ -783,6 +784,46 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     expect(h.trigger).toHaveBeenCalledTimes(1);
     expect(h.onSkip).not.toHaveBeenCalled();
   });
+
+  it('restart hold blocks late idle re-arm and releaseArmHold restores a full debounce (R8 P2)', () => {
+    const h = makeTeardownHarness({ generation: 1, blockers: ['final_delivery_in_flight'] });
+    h.coordinator.observe(h.observation);
+    vi.advanceTimersByTime(5_000); // initial miss -> bounded retry pending
+    expect(h.onSkip).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Restart-begin opens the hold and clears the chain; repeated begin
+    // notifications (function entry + restore pass) are idempotent.
+    h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade');
+    h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade_restore_pass_1');
+    expect(vi.getTimerCount()).toBe(0);
+
+    // A late/queued idle observation during restoring must not re-arm even
+    // though the projection would be healthy by fire time.
+    h.setBlockers([]);
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Replacement prompt_ready releases the hold; its first idle arms a full
+    // 5s debounce and fires exactly once.
+    h.coordinator.releaseArmHold('s1');
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(4_999);
+    expect(h.trigger).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(h.trigger).toHaveBeenCalledTimes(1);
+  });
+
+  it('restart hold auto-expires after the TTL backstop so a lost release cannot disable compaction', () => {
+    const h = makeTeardownHarness();
+    h.coordinator.holdArm('s1', 'lost-ready-signal');
+    expect(vi.getTimerCount()).toBe(0);
+
+    vi.advanceTimersByTime(AUTO_COMPACT_RESTART_HOLD_MAX_MS + 1);
+    h.coordinator.observe(h.observation); // hold expired -> observation arms
+    expect(vi.getTimerCount()).toBe(1);
+  });
 });
 
 describe('auto-compact blocker transient classification', () => {
@@ -1203,19 +1244,23 @@ describe('auto-compact unattended worker write gate', () => {
     // Fire-time blocker projection + one-line skip diagnostics feed the coordinator.
     expect(daemon).toContain('blockers: () => autoCompactBlockers(autoCompactSnapshot(ds))');
     expect(daemon).toContain('formatAutoCompactSkipLog(event)');
-    // Four lifecycle boundaries tear down via the exiting/current generation
-    // token with the identical call text: onCliExit (in-worker CLI restart),
-    // onWorkerExit (dead Node worker), onSessionRestartBegin (intentional
-    // /restart that suppresses claude_exit), onTransferDetach (routing
-    // transfer retirement bypasses onWorkerExit).
-    expect(daemon.split('autoCompactCoordinator.cancelArm(ds.session.sessionId, context.workerGeneration)').length - 1).toBe(4);
+    // Three exit/transfer boundaries tear down via the generation-token
+    // cancelArm call text: onCliExit, onWorkerExit, onTransferDetach. The
+    // restart-begin boundary instead opens a restart-window hold (below).
+    expect(daemon.split('autoCompactCoordinator.cancelArm(ds.session.sessionId, context.workerGeneration)').length - 1).toBe(3);
     // Sweep cleanup matches the suspended worker generation and keeps cooldown.
     expect(daemon).toContain('autoCompactCoordinator.cancelArm(entry.sessionId, entry.workerGeneration)');
     // Every armed chain records its owning worker generation for that match,
     // and each fire reads the live generation for the stale-arm fence.
     expect(daemon).toContain('workerGeneration: ds.workerGeneration');
     expect(daemon).toContain('readCurrentWorkerGeneration: () => ds.workerGeneration');
-    // The daemon implements the two extra lifecycle hooks.
+    // Restart-begin opens a hold that blocks late idle re-arms; the
+    // replacement prompt_ready releases it via onCliReady.
+    expect(daemon).toContain('autoCompactCoordinator.holdArm(');
+    expect(daemon).toContain('autoCompactCoordinator.releaseArmHold(');
+    expect(daemon).toContain('onCliReady(ds)');
+    expect(workerPool).toContain('callbacks?.onCliReady?.(');
+    // The daemon implements the lifecycle hooks.
     expect(daemon).toContain('onSessionRestartBegin(ds, context)');
     expect(daemon).toContain('onTransferDetach(ds, context)');
     // worker-pool invokes those hooks at the shared choke points.
