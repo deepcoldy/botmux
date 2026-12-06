@@ -25,6 +25,7 @@ import {
   classifyMacScratchHomeDir,
   CORE_CLONE_HOME_DIRS,
   extractMacCliFlagValue,
+  findMacQoderSealedOverlap,
   macLarkKeystoreDenies,
   planMacQoderConfigRoot,
   remapMacScratchCliArgs,
@@ -681,6 +682,74 @@ describe('macOS scratch Qoder non-standard config root (R2 P2: actual root must 
       expect(oldProfile).toContain(`(deny file-write* (subpath "${hostRoot}"))`);
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('macOS scratch Qoder sealed-root guard (R3 P1: dedicated clone must not reopen deny boundaries)', () => {
+  const sealed = [
+    '/Users/u/.botmux',
+    '/Users/u/.botmux/data',
+    '/Users/u/.qoder',
+    '/Users/u/Library/Application Support/lark-cli',
+    '/Users/u/.lark-cli',
+    '/Users/u/.local/share/bytedcli/data',
+  ];
+
+  it('returns the overlapping sealed root for exact and nested containment in both directions', () => {
+    // qoder root IS a sealed root (explicitly denied ~/.qoder).
+    expect(findMacQoderSealedOverlap('/Users/u/.qoder', sealed)).toBe('/Users/u/.qoder');
+    // qoder root INSIDE a sealed authority root (QODER_CONFIG_DIR under ~/.botmux).
+    expect(findMacQoderSealedOverlap('/Users/u/.botmux/qoder-cfg', sealed)).toBe('/Users/u/.botmux');
+    expect(findMacQoderSealedOverlap('/Users/u/.botmux/data/qoder', sealed)).toBe('/Users/u/.botmux/data');
+    // a sealed path INSIDE the qoder root (denied secret subtree of ~/.qoder).
+    expect(findMacQoderSealedOverlap('/Users/u/.qoder', ['/Users/u/.qoder/.auth-user.json'])).toBe('/Users/u/.qoder/.auth-user.json');
+    // trailing-separator tolerance.
+    expect(findMacQoderSealedOverlap('/Users/u/.qoder/', ['/Users/u/.qoder'])).toBe('/Users/u/.qoder');
+  });
+
+  it('is disjoint for the normal deployment seal set when qoder uses the default root', () => {
+    // The production seal set does NOT include ~/.qoder unless an operator deny
+    // or secret enumeration puts it there; the default qoder root must pass.
+    const normalSeals = [
+      '/Users/u/.botmux',
+      '/Users/u/.botmux/data',
+      '/Users/u/Library/Application Support/lark-cli',
+      '/Users/u/.lark-cli',
+      '/Users/u/.lark-cli-bots',
+      '/Users/u/.local/share/bytedcli/data',
+    ];
+    expect(findMacQoderSealedOverlap('/Users/u/.qoder', normalSeals)).toBeNull();
+    // R2 custom roots (write-sealed farm dirs, NOT read+write credential seals) pass.
+    expect(findMacQoderSealedOverlap('/Users/u/.qoder-custom', normalSeals)).toBeNull();
+    expect(findMacQoderSealedOverlap('/Users/u/qoder-custom', normalSeals)).toBeNull();
+    expect(findMacQoderSealedOverlap('/private/tmp/qoder-custom', normalSeals)).toBeNull();
+    expect(findMacQoderSealedOverlap('/opt/qoder-custom', normalSeals)).toBeNull();
+  });
+
+  it('ignores empty/relative/non-absolute inputs', () => {
+    expect(findMacQoderSealedOverlap('', sealed)).toBeNull();
+    expect(findMacQoderSealedOverlap('.qoder', sealed)).toBeNull();
+    expect(findMacQoderSealedOverlap('/Users/u/.qoder', ['', 'relative/path', '/tmp/other'])).toBeNull();
+  });
+
+  it('fails closed end-to-end at the planning seam for the R3 probe shapes', () => {
+    // Mirrors the prepare wiring: plan the root, then the guard decides. The
+    // three R3 P1 probe shapes must all be rejected before any clone.
+    const p1Shapes: Array<{ host: string; seals: string[] }> = [
+      { host: '/home/u/.qoder', seals: ['/home/u/.botmux', '/home/u/.qoder'] },
+      { host: '/home/u/.qoder', seals: ['/home/u/.botmux', '/home/u/.qoder/.auth-user.json'] },
+      { host: '/home/u/.botmux', seals: ['/home/u/.botmux'] },
+      { host: '/home/u/.botmux/qoder-cfg', seals: ['/home/u/.botmux'] },
+    ];
+    for (const s of p1Shapes) {
+      expect(findMacQoderSealedOverlap(s.host, s.seals), s.host).not.toBeNull();
+    }
+    // The five R2 legit shapes stay allowed.
+    const legit = ['/home/u/.qoder', '/home/u/.qoder-custom', '/home/u/qoder-custom', '/private/tmp/qoder-custom', '/opt/qoder-custom'];
+    const legitSeals = ['/home/u/.botmux', '/home/u/Library/Application Support/lark-cli'];
+    for (const h of legit) {
+      expect(findMacQoderSealedOverlap(h, legitSeals), h).toBeNull();
     }
   });
 });

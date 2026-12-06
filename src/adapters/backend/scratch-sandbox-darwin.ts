@@ -567,6 +567,40 @@ export function planMacQoderConfigRoot(input: {
   return { hostRoot, cloneRoot: join(input.sessionRoot, 'qoder-config'), reuseFarmCoreClone: false };
 }
 
+/**
+ * Bidirectional containment check between the planned qoder source root and
+ * the REAL paths the Seatbelt profile seals read+write (authority roots,
+ * caller deny paths, macOS lark-keystore paths, nested subpath denies).
+ *
+ * A qoder root that overlaps a sealed path in EITHER direction must not be
+ * COW-cloned into a reopened session tree: cloning copies the sealed content
+ * (e.g. an explicitly denied `~/.qoder`, or `QODER_CONFIG_DIR` under
+ * `~/.botmux`), and the deeper writable grant on the clone would re-open it
+ * with no matching deny. Returns the overlapping sealed root for the failure
+ * detail, or null when the root is disjoint from every seal.
+ *
+ * Note: write-only farm-degraded seals (non-core custom dirs whose host writes
+ * are denied while a COW clone is the intended writable copy) are NOT part of
+ * `sealedRoots` — callers pass only read+write credential/authority seals.
+ */
+export function findMacQoderSealedOverlap(
+  hostRoot: string,
+  sealedRoots: readonly string[],
+): string | null {
+  const norm = (p: string): string => (p.length > 1 && p.endsWith(sep) ? p.slice(0, -1) : p);
+  const root = norm(hostRoot);
+  if (!root || !isAbsolute(root)) return null;
+  // Return the most specific (longest) overlapping seal for actionable detail.
+  let best: string | null = null;
+  for (const raw of sealedRoots) {
+    const s = norm(raw);
+    if (!s || !isAbsolute(s)) continue;
+    const overlaps = root === s || root.startsWith(s + sep) || s.startsWith(root + sep);
+    if (overlaps && (best === null || s.length > best.length)) best = s;
+  }
+  return best;
+}
+
 /** prepareMacScratchSandboxDetailed without the reason: null on any failure. */
 export function prepareMacScratchSandbox(opts: PrepareMacScratchOpts): MacScratchSandboxSpawn | null {
   const r = prepareMacScratchSandboxDetailed(opts);
@@ -811,6 +845,33 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
   });
   let qoderConfigClone: string | undefined;
   if (qoderPlan) {
+    // P1 guard (R3 review #6208557136): the qoder clone must never copy a
+    // path the profile seals read+write. Build the sealed real-path set from
+    // the same sources the profile later denies (authority roots, caller deny
+    // paths, macOS lark keystores, nested subpath denies). The session's own
+    // tree is excluded (caller denies exclude it too). Write-only farm
+    // degraded seals are deliberately absent: a non-core custom config root
+    // is supposed to get a writable COW clone while its host stays write-sealed.
+    const qoderSealedRoots: string[] = [];
+    const addQoderSealed = (p: string | undefined): void => {
+      if (!p) return;
+      const c = canonical(p);
+      if (!c || !isAbsolute(c)) return;
+      if (c === sessionRoot || c.startsWith(sessionRoot + sep)) return;
+      qoderSealedRoots.push(c);
+    };
+    for (const r of authorityRoots) addQoderSealed(r);
+    for (const p of opts.denyPaths ?? []) addQoderSealed(p);
+    for (const p of macLarkKeystoreDenies(homeReal)) addQoderSealed(p);
+    for (const p of opts.subpathDenyPaths ?? []) addQoderSealed(p);
+    const overlap = findMacQoderSealedOverlap(qoderPlan.hostRoot, qoderSealedRoots);
+    if (overlap) {
+      console.error(`[scratch-darwin] qoder config root ${qoderPlan.hostRoot} overlaps sealed path ${overlap} — refusing (fail closed)`);
+      return fail('qoder-root-sealed', {
+        reason: 'mac-qoder-root-sealed',
+        detail: `${qoderPlan.hostRoot} overlaps ${overlap}`,
+      });
+    }
     qoderConfigClone = qoderPlan.cloneRoot;
     if (!qoderPlan.reuseFarmCoreClone) {
       cloneOrDegrade(qoderPlan.hostRoot, qoderConfigClone, 'core');

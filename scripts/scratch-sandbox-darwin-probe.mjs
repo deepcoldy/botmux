@@ -152,7 +152,10 @@ try {
 //    QODER_CONFIG_DIR passed as --config-dir must get a session-owned required
 //    COW clone and both env and argv must point at it — never at the host root
 //    (which is either write-sealed as a farm symlink or, under /private/tmp,
-//    host-writable). Uses a second prepare with qoder-shaped argv.
+//    host-writable). Uses INDEPENDENT temp dirs: the main probe's finally
+//    block already deleted dataDir/workDir above.
+const qoderDataDir = mkdtempSync(join(osTmpdir(), 'botmux-scratch-mac-qoder-data-'));
+const qoderWorkDir = mkdtempSync(join(osTmpdir(), 'botmux-scratch-mac-qoder-cwd-'));
 const qoderCfgHost = join(osTmpdir(), `botmux-probe-qoder-cfg-${sid}`);
 mkdirSync(qoderCfgHost, { recursive: true });
 writeFileSync(join(qoderCfgHost, 'STATE'), 'qoder-probe-state\n');
@@ -161,8 +164,8 @@ let sbxQ = null;
 try {
   sbxQ = prepareMacScratchSandbox({
     sessionId: sidQ,
-    dataDir,
-    chdir: workDir,
+    dataDir: qoderDataDir,
+    chdir: qoderWorkDir,
     home: homedir(),
     cliBin: '/bin/sh',
     cliArgs: ['qoder-runner.js', '--qoder-bin', '/bin/true', '--config-dir', qoderCfgHost],
@@ -170,9 +173,15 @@ try {
   });
   check('qoder prepare ok with a custom --config-dir root', !!sbxQ);
   if (sbxQ) {
-    const expectedQoderClone = join(dataDir, 'sandboxes', sidQ, 'qoder-config');
+    const expectedQoderClone = join(qoderDataDir, 'sandboxes', sidQ, 'qoder-config');
     check('qoder QODER_CONFIG_DIR points at the dedicated session clone',
       sbxQ.env.QODER_CONFIG_DIR === expectedQoderClone, `got ${sbxQ.env.QODER_CONFIG_DIR}`);
+    // The runner lets --config-dir override the env, so the FINAL argv must
+    // carry the same clone path (space form; prepare rewrites it).
+    const cfgIdx = sbxQ.args.indexOf('--config-dir');
+    check('qoder final argv rewrites --config-dir to the clone',
+      cfgIdx >= 0 && sbxQ.args[cfgIdx + 1] === expectedQoderClone,
+      `cfgIdx=${cfgIdx} value=${cfgIdx >= 0 ? sbxQ.args[cfgIdx + 1] : 'missing'}`);
     check('qoder clone carries the host config state', existsSync(join(expectedQoderClone, 'STATE')));
     const runQ = (script) => spawnSync(sbxQ.bin, [...sbxQ.args.slice(0, 2), '/bin/sh', '-c', script],
       { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', cwd: sbxQ.chdirInSandbox, env: sbxQ.env, timeout: 30_000 });
@@ -184,7 +193,41 @@ try {
 } finally {
   if (sbxQ) sbxQ.cleanup();
   rmSync(qoderCfgHost, { recursive: true, force: true });
-  check('qoder session tree cleaned up', !existsSync(join(dataDir, 'sandboxes', sidQ)));
+  rmSync(qoderWorkDir, { recursive: true, force: true });
+  rmSync(qoderDataDir, { recursive: true, force: true });
+  check('qoder session tree cleaned up', !existsSync(join(qoderDataDir, 'sandboxes', sidQ)));
+}
+
+// 9. P1 guard (review finding 6208557136): a qoder config root overlapping a
+//    sealed deny/authority root must FAIL CLOSED (prepare returns null) rather
+//    than copy the sealed content into a reopened qoder-config clone. The
+//    deny path is a top-level HOME entry, so prepare's authority walk seals
+//    it and the qoder overlap guard refuses before any clone.
+const sealedDataDir = mkdtempSync(join(osTmpdir(), 'botmux-scratch-mac-sealed-data-'));
+const sealedQoderRoot = join(homedir(), `.botmux-probe-qoder-sealed-${sid}`);
+mkdirSync(sealedQoderRoot, { recursive: true });
+writeFileSync(join(sealedQoderRoot, 'SECRET'), 'fake-secret\n');
+const sidS = `${sid}-sealed`;
+let sbxS = null;
+try {
+  sbxS = prepareMacScratchSandbox({
+    sessionId: sidS,
+    dataDir: sealedDataDir,
+    chdir: osTmpdir(),
+    home: homedir(),
+    cliBin: '/bin/sh',
+    cliArgs: ['qoder-runner.js', '--qoder-bin', '/bin/true', '--config-dir', sealedQoderRoot],
+    denyPaths: [sealedQoderRoot],
+    net: true,
+  });
+  check('qoder root overlapping a sealed deny root is refused (fail closed)', sbxS === null);
+  check('sealed host root content was not cloned into a qoder-config tree',
+    !existsSync(join(sealedDataDir, 'sandboxes', sidS, 'qoder-config', 'SECRET')));
+  check('sealed host root still present after refusal', existsSync(join(sealedQoderRoot, 'SECRET')));
+} finally {
+  if (sbxS) sbxS.cleanup();
+  rmSync(sealedQoderRoot, { recursive: true, force: true });
+  rmSync(sealedDataDir, { recursive: true, force: true });
 }
 
 console.log(failures.length ? `\n${failures.length} FAILURE(S): ${failures.join('; ')}` : '\nALL CHECKS PASSED');
