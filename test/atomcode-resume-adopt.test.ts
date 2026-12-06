@@ -20,7 +20,7 @@ import {
   atomcodeWorkingDirsMatch,
   discoverAtomcodeSessions,
   parseAtomcodeWireSessionId,
-  shouldSkipAtomcodeScratchResumeProbe,
+  shouldSkipScratchResumeProbe,
 } from '../src/services/atomcode-sessions.js';
 import { collectAdoptCandidates } from '../src/services/adopt-picker.js';
 import { resolveAtomcodeAdoptEnv } from '../src/core/session-env-resolve.js';
@@ -176,11 +176,13 @@ describe('AtomCode wire ID, workingDir, scratch gate, & env helpers', () => {
     expect(atomcodeWorkingDirsMatch(workDir, '   ')).toBe(false);
   });
 
-  it('skips Tier-1 host probe only for AtomCode scratch sessions', () => {
-    expect(shouldSkipAtomcodeScratchResumeProbe('atomcode', true)).toBe(true);
-    expect(shouldSkipAtomcodeScratchResumeProbe('atomcode', false)).toBe(false);
-    expect(shouldSkipAtomcodeScratchResumeProbe('claude-code', true)).toBe(false);
-    expect(shouldSkipAtomcodeScratchResumeProbe(undefined, true)).toBe(false);
+  it('skips the Tier-1 host probe for AtomCode and Qoder scratch sessions only', () => {
+    expect(shouldSkipScratchResumeProbe('atomcode', true)).toBe(true);
+    expect(shouldSkipScratchResumeProbe('qodercli', true)).toBe(true);
+    expect(shouldSkipScratchResumeProbe('atomcode', false)).toBe(false);
+    expect(shouldSkipScratchResumeProbe('qodercli', false)).toBe(false);
+    expect(shouldSkipScratchResumeProbe('claude-code', true)).toBe(false);
+    expect(shouldSkipScratchResumeProbe(undefined, true)).toBe(false);
   });
 
   it('resolves AtomCode adopt env with envUnset, strict envPolicy, and skipBotSet for /cli snapshots', () => {

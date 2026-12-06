@@ -1,3 +1,6 @@
+import { validateEntryAgent } from '../core/resolve-entry-agent.js';
+import { explicitTemplate, type ConnectorAgent } from '../core/agent-template-selector.js';
+import { getJsonPathValue } from '../services/webhook-lifecycle-extractors.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { connectorPayloadTrustBlocker, getConnector, listConnectors, type ConnectorDefinition } from '../services/connector-store.js';
@@ -899,6 +902,21 @@ async function handleWebhookRouteImpl(
     }
   }
 
+  let connectorAgent: ConnectorAgent | undefined = connector.target.agent;
+  if (connector.target.agentAliases?.length) {
+    const alias = getJsonPathValue(parsed.payload, connector.target.agentAliasPath ?? 'botmux.agent');
+    if (alias !== undefined) {
+      try { connectorAgent = explicitTemplate(connector.target.agentAliases, alias); }
+      catch {
+        if (!durableKey) {
+          fail(400, 'bad_request', 'Unknown Agent alias for this connector');
+          return true;
+        }
+        connectorAgent = { kind: 'template-replay-only' };
+      }
+    }
+  }
+
   // The limiter runs only for deliveries we are actually going to act on, so a
   // collapsed duplicate never consumes quota (and never gets a retry-provoking
   // 429). Placed after the idempotency gate for exactly that reason.
@@ -920,7 +938,9 @@ async function handleWebhookRouteImpl(
     try {
       // Only the verified path can select the person. Event bytes keep the
       // ordinary external-event envelope even for a user-bound turn.
-      const result = await dispatchTriggerRequest(trigger, deps, auditMeta(), webhookUser, connector.target.agent);
+      const result = deps.peerRouter && !durableKey
+        ? await deps.peerRouter.dispatch({ request: trigger, allowOwnerActor: false, webhookUser, connectorAgent, logContext: auditMeta() })
+        : await dispatchTriggerRequest(trigger, deps, auditMeta(), webhookUser, connectorAgent);
       if (idempotency.kind === 'first' && settleIdempotency) {
         guard.release = undefined;
         await settleIdempotency(
@@ -1054,6 +1074,16 @@ async function handleWebhookRouteImpl(
       dedupKey = value;
     }
 
+    const validNewGroupTemplate = () => {
+      if (connectorAgent?.kind !== 'explicit-template') return true;
+      try {
+        validateEntryAgent({ kind: 'template', agentId: connectorAgent.agentId });
+        return true;
+      } catch (error) {
+        fail(400, 'bad_request', String(error));
+        return false;
+      }
+    };
     if (dedupPath) {
       // Extraction above either returned or assigned this value. Keep the
       // narrowed alias local to the lifecycle branch so every side-effecting
@@ -1071,6 +1101,10 @@ async function handleWebhookRouteImpl(
         action = 'reuse';
         chatId = begun.record.chatId;
       } else {
+        if (!validNewGroupTemplate()) {
+          await failWebhookLifecycleGroup(connector.id, lifecycleDedupKey, begun.record.lifecycleId);
+          return true;
+        }
         if (!deps.createLifecycleGroup) {
           await failWebhookLifecycleGroup(connector.id, lifecycleDedupKey, begun.record.lifecycleId);
           fail(501, 'group_create_failed', 'createLifecycleGroup hook not configured');
@@ -1106,6 +1140,7 @@ async function handleWebhookRouteImpl(
     } else {
       // No dedup: a brand-new group per event (the group name uses the requestId
       // for uniqueness). No lifecycle store record is kept — nothing to reuse.
+      if (!validNewGroupTemplate()) return true;
       if (!deps.createLifecycleGroup) {
         fail(501, 'group_create_failed', 'createLifecycleGroup hook not configured');
         return true;

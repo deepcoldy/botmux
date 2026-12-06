@@ -36,6 +36,10 @@ const assemble = new Function('cfg', 'process', 'sessionIdentityBinDir', 'join',
   // The extracted assembly's pre-buildArgs re-check reads the spawn-local
   // AtomCode isolation pin (worker.ts `isolatedAtomcodeHome`).
   'isolatedAtomcodeHome',
+  // PR #4362 added the sibling Qoder pin (`else if (isolatedQoderHome)`) in the
+  // same childEnv block inside this slice; the shell-env scenarios never launch
+  // Qoder, so the injected value is inert but the binding must exist.
+  'isolatedQoderHome',
   // The slice now also spans the Antigravity terminal launch-prep block
   // (PR #4543), which reads spawn-local transport/cli identity. These shell-env
   // contract scenarios never launch Antigravity; inert values make every
@@ -55,6 +59,8 @@ function workerShellEnv(sessionDataDir: string | undefined, enabled = true, tool
     isMessageListenerTaskAnchor, capabilityOn,
     // These shell-env contract scenarios never launch AtomCode read isolation;
     // the `isolatedAtomcodeHome && ...` guard short-circuits on undefined.
+    undefined,
+    // Inert Qoder isolation pin for the PR #4362 branch in the same slice.
     undefined,
     // Inert Antigravity spawn locals (see the Function parameter list).
     undefined, undefined,

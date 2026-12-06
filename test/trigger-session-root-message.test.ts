@@ -292,6 +292,22 @@ describe('triggerSessionTurn rootMessageId target', () => {
     expect(mockBuildFollowUpCliInput.mock.calls.at(-1)?.[2]).toMatchObject({ cliId: 'codex', cliPathOverride: undefined });
   });
 
+  it.each([false, true])('checks the original template ID when targeting an existing thread (dryRun %s)', async dryRun => {
+    const ds = existingDs();
+    ds.session.entryAgentHit = { source: 'feishu-mention', groupChatId: CHAT,
+      agent: { kind: 'template', agentId: 'ag_original' }, cliId: 'codex', model: null };
+    const activeSessions = new Map([[sessionKey(ROOT, APP), ds]]);
+    const req = { ...request(), options: { dryRun } };
+    const deps = { larkAppId: APP, activeSessions, connectorAgent: {
+      kind: 'explicit-template' as const, alias: 'review', agentId: 'ag_other',
+    } };
+    expect(await triggerSessionTurn(req, deps)).toMatchObject({ ok: false, errorCode: 'agent_template_conflict' });
+    expect(mockForkWorker).not.toHaveBeenCalled();
+    deps.connectorAgent.agentId = 'ag_original';
+    expect(await triggerSessionTurn(req, deps)).toMatchObject({ ok: true });
+    expect(mockCreateSession).not.toHaveBeenCalled();
+  });
+
   it('fails before creating a topic or session if its configured agent template is gone', async () => {
     const result = await triggerSessionTurn(request({ rootMessageId: undefined }), {
       larkAppId: APP, activeSessions: new Map(), connectorAgent: { kind: 'template', agentId: 'deleted-template' },
