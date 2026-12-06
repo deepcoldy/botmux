@@ -645,6 +645,7 @@ export type SessionEntryAgentHit = (
   | { source: 'webhook'; connectorId: string }
 ) & {
   groupChatId?: string;
+  entryAlias?: string;
   agent: import('./core/entry-agent.js').EntryAgentChoice;
   cliId: CliId;
   /** Requested opening model; null leaves selection to the CLI. */
@@ -1856,6 +1857,7 @@ export interface TaskContinuationDispatchMarker {
 
 export interface SessionCliLaunchSnapshotV1 {
   /** Entry-selected executions freeze their model and config directory at admission. */
+  entryAlias?: string;
   entryAgent?: import('./core/entry-agent.js').EntryAgentChoice;
   cliConfigDir?: string | null;
   version: 1;

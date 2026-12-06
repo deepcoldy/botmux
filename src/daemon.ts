@@ -811,7 +811,7 @@ import { parseTopicHeader, isTopicHeader, isTopicHeaderError, topicHeaderDeclare
 import { EntryAgentConfigError } from './core/resolve-entry-agent.js';
 import { threadDeliveryKey, entryCreationKey } from './core/thread-delivery-key.js';
 import { sessionCliPathOverride } from './core/cli-selection-snapshot.js';
-import { feishuMentionLaunchSnapshot, mentionOpeningBotConfig } from './im/lark/mention-entry-agent.js';
+import { explicitOpeningSnapshot, feishuTemplateRequest, feishuMentionLaunchSnapshot, mentionOpeningBotConfig } from './im/lark/mention-entry-agent.js';
 import { applyTopicModelSpec, resolveTopicSpec, type TopicSpec } from './core/topic-spec.js';
 import { topicHeaderErrorText, topicHeaderReadyText, topicSpecErrorText } from './core/topic-header-messages.js';
 import { SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
@@ -30609,12 +30609,18 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 本身。若让解析器看渲染结果，用户发 `/solve /clear` 就能让 `/clear` 占住命令
   // 位，绕过「保留命令必须 @」这条闸。cmdContent 因此始终取闸门校验过的触发词
   // 原文——它必然不是保留命令，解析后会落到正常 spawn 路径。
+  const explicit = feishuTemplateRequest(ctx, data, isForeignBotSender, getBot(larkAppId), resources.length);
+  if (explicit && 'error' in explicit) {
+    await sessionReply(ctx.anchor, explicit.error!, 'text', larkAppId);
+    return;
+  }
   const newTopicCommandPrompt = ctx.commandTrigger
     ? renderCommandTriggerPrompt(ctx.commandTrigger)
     : undefined;
   // 改写前的原文 = 命令解析车道。没有模板时它与 followupContent 逐字相同，
   // 所以这里不需要分支。
-  const newTopicCommandLane = parsed.content.trim();
+  const newTopicCommandLane = explicit ? '' : parsed.content.trim();
+  if (explicit) parsed.content = explicit.body;
   if (newTopicCommandPrompt) parsed.content = newTopicCommandPrompt;
 
   const followupContent = parsed.content.trim();
@@ -30665,6 +30671,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     return;
   }
   const openingSnapshot = (text: string) => {
+    if (explicit) return explicitOpeningSnapshot(selfBotForHeader.config, explicit.selected);
     if (!selfBotForHeader.config.feishuMentionAgent
       || isCliIndependentNoSessionCommand(text, multilineCommandsForRouting(larkAppId, text, parsed.mentions))) {
       return undefined;
@@ -33428,10 +33435,16 @@ async function handleThreadReplyAdmittedInner(
   }
   // 免@ 斜杠命令（续聊路径）：与新话题路径同源、同理由——模板渲染结果只进 CLI
   // 正文，命令解析车道（下面的 cmdContent）保留闸门校验过的触发词原文。
+  const explicit = feishuTemplateRequest(ctx, data, isForeignBot, getBot(larkAppId), resources.length, activeSessions.get(runtimeSessionKey)?.session);
+  if (explicit && 'error' in explicit) {
+    await sessionReply(ctx.anchor, explicit.error!, 'text', larkAppId);
+    return;
+  }
   const threadCommandPrompt = ctx.commandTrigger
     ? renderCommandTriggerPrompt(ctx.commandTrigger)
     : undefined;
-  let threadCommandLane = parsed.content.trim();
+  let threadCommandLane = explicit ? '' : parsed.content.trim();
+  if (explicit) parsed.content = explicit.body;
   if (threadCommandPrompt) parsed.content = threadCommandPrompt;
   if (forwardSeedContent) {
     parsed.content = composeForwardFollowupContent(forwardSeedContent, parsed.content);
@@ -33816,7 +33829,9 @@ async function handleThreadReplyAdmittedInner(
     // An unmatched group inherits the Bot default (undefined). Keep that
     // decision across slash classification and creation just like a selection.
     if (mentionSnapshot === null) {
-      mentionSnapshot = feishuMentionLaunchSnapshot(ctx, data, isForeignBot, getBot(larkAppId));
+      mentionSnapshot = explicit
+        ? explicitOpeningSnapshot(getBot(larkAppId).config, explicit.selected)
+        : feishuMentionLaunchSnapshot(ctx, data, isForeignBot, getBot(larkAppId));
     }
     return mentionSnapshot;
   };

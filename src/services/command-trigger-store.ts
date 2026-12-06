@@ -98,6 +98,9 @@ export async function updateCommandTriggerConfig(
   }
 
   const normalized = normalizeCommandTriggers(patch);
+  if (normalized?.commands.some(cmd => cmd.prompt && bot.config.agentAliases?.some(item => cmd.cmd === '/agent_' + item.alias))) {
+    return { ok: false, reason: 'agent_alias_command_conflict' };
+  }
 
   const result = await rmwBotEntry<CommandTriggerConfig | null>(larkAppId, (entry) => {
     if (!normalized) {

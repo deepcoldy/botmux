@@ -1,3 +1,4 @@
+import { parseAgentAliases, type AgentAlias } from './core/agent-template-selector.js';
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
 import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from './services/oncall-improvement/policy.js';
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only-bot-profile.js';
@@ -1528,6 +1529,7 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   botActorOwnerBindings?: BotActorOwnerBinding[];
   /** Agent for new Feishu topics started by a human mentioning this bot. */
+  agentAliases?: AgentAlias[];
   feishuMentionAgent?: EntryAgent;
   /** Per-Bot LinkRef rollout override. Missing inherits the global setting. */
   linkRefs?: LinkRefConfig;
@@ -5093,6 +5095,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       clientAssertion,
       botActorOwnerBindings,
       executionConcurrency: normalizeExecutionConcurrencyConfig(entry.executionConcurrency),
+      agentAliases: parseAgentAliases(entry.agentAliases),
       feishuMentionAgent: parseEntryAgent(entry.feishuMentionAgent),
       linkRefs: normalizeLinkRefConfig(entry.linkRefs),
       apiOnly: entry.apiOnly === true || undefined,
