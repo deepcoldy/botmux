@@ -365,6 +365,11 @@ interface AutoCompactState {
      *  runtime/thread verification) release only on the verified settled edge. */
     releaseOn: 'prompt_ready' | 'settled';
   };
+  /** Backstop timer that expires a stuck hold and replays the last idle
+   *  observation so auto-compact recovers without a new screen event. */
+  holdTtlTimer?: NodeJS.Timeout;
+  /** Most recent observation for TTL replay / release re-arm. */
+  lastObservation?: AutoCompactObservation;
 }
 
 export interface AutoCompactRetryConfig {
@@ -396,12 +401,15 @@ export class AutoCompactCoordinator {
   }
 
   observe(input: AutoCompactObservation): void {
+    // Cache the latest observation (including ones arriving during a hold) so
+    // the hold TTL backstop can replay an idle arm without a new screen event.
+    const entryState = this.states.get(input.sessionId);
+    if (entryState) entryState.lastObservation = input;
     // Entry gate: while a restart hold is active, EVERY observation (including
     // busy / unknown-percent / below-threshold ones) is a no-op. Otherwise the
     // busy and percent-error paths would call cancelArm/cancel and clear the
     // hold, letting a late idle re-arm inside the restart window.
-    const heldState = this.states.get(input.sessionId);
-    if (heldState && this.restartHoldActive(heldState)) return;
+    if (entryState && this.restartHoldActive(entryState)) return;
     const threshold = input.threshold;
     if (threshold === undefined || !Number.isFinite(threshold)
       || threshold < 1 || threshold > 100) {
@@ -450,6 +458,7 @@ export class AutoCompactCoordinator {
     // debounce with the full retry budget.
     state.attempt = 0;
     state.generation = input.workerGeneration;
+    state.lastObservation = input;
     state.timer = this.scheduleCheck(input, state, this.delayMs);
     this.states.set(input.sessionId, state);
   }
@@ -457,6 +466,7 @@ export class AutoCompactCoordinator {
   cancel(sessionId: string): void {
     const state = this.states.get(sessionId);
     if (state?.timer) clearTimeout(state.timer);
+    if (state?.holdTtlTimer) clearTimeout(state.holdTtlTimer);
     this.states.delete(sessionId);
   }
 
@@ -491,14 +501,44 @@ export class AutoCompactCoordinator {
       clearTimeout(state.timer);
       state.timer = undefined;
     }
+    if (state.holdTtlTimer) clearTimeout(state.holdTtlTimer);
     state.attempt = 0;
-    // Once a verification-gated ('settled') hold is active, a same-generation
-    // begin (e.g. a /restart folded into the upgrade window) must not downgrade
-    // it to the weaker prompt_ready release class.
+    // Once a verification-gated ('settled') hold is active for the SAME owner
+    // generation, a same-generation begin (e.g. a /restart folded into the
+    // upgrade window) must not downgrade it to the weaker prompt_ready class.
+    // A newer generation starts with the new begin's release class.
+    const sameOwner = existingHold?.ownerGeneration === undefined
+      || ownerGeneration === undefined
+      || existingHold.ownerGeneration === ownerGeneration;
     const effectiveReleaseOn: 'prompt_ready' | 'settled' =
-      existingHold?.releaseOn === 'settled' ? 'settled' : releaseOn;
+      existingHold?.releaseOn === 'settled' && sameOwner ? 'settled' : releaseOn;
     state.restartHold = { reason, since: this.now(), ownerGeneration, releaseOn: effectiveReleaseOn };
+    // Proactive backstop: if the ready/settled release is lost, expire the hold
+    // and replay the last idle observation so compaction recovers on a quiet
+    // session without waiting for the next screen event.
+    state.holdTtlTimer = setTimeout(() => this.onHoldTtlExpired(sessionId), AUTO_COMPACT_RESTART_HOLD_MAX_MS);
+    state.holdTtlTimer.unref?.();
     this.states.set(sessionId, state);
+  }
+
+  /** Clear the hold and its backstop timer; returns whether a hold was cleared. */
+  private clearRestartHold(state: AutoCompactState): boolean {
+    if (!state.restartHold) return false;
+    state.restartHold = undefined;
+    if (state.holdTtlTimer) {
+      clearTimeout(state.holdTtlTimer);
+      state.holdTtlTimer = undefined;
+    }
+    return true;
+  }
+
+  /** TTL backstop terminal: drop the hold and re-arm from the last idle obs. */
+  private onHoldTtlExpired(sessionId: string): void {
+    const state = this.states.get(sessionId);
+    if (!state?.restartHold) return; // released or replaced
+    this.clearRestartHold(state);
+    const cached = state.lastObservation;
+    if (cached?.idle) this.observe(cached);
   }
 
   /**
@@ -513,13 +553,13 @@ export class AutoCompactCoordinator {
   ): boolean {
     const state = this.states.get(sessionId);
     const hold = state?.restartHold;
-    if (!hold || hold.releaseOn !== mode) return false;
+    if (!state || !hold || hold.releaseOn !== mode) return false;
     if (ownerGeneration !== undefined
       && hold.ownerGeneration !== undefined
       && ownerGeneration !== hold.ownerGeneration) {
       return false;
     }
-    state.restartHold = undefined;
+    this.clearRestartHold(state);
     return true;
   }
 
@@ -527,7 +567,7 @@ export class AutoCompactCoordinator {
     const hold = state.restartHold;
     if (!hold) return false;
     if (this.now() - hold.since > AUTO_COMPACT_RESTART_HOLD_MAX_MS) {
-      state.restartHold = undefined;
+      this.clearRestartHold(state);
       return false;
     }
     return true;
@@ -577,7 +617,7 @@ export class AutoCompactCoordinator {
     if (state.restartHold) {
       const holdOwner = state.restartHold.ownerGeneration;
       if (ownerGeneration === undefined || holdOwner === undefined || holdOwner === ownerGeneration) {
-        state.restartHold = undefined;
+        this.clearRestartHold(state);
       }
     }
     // The busy/teardown edge ends this idle arm's chain; the next idle

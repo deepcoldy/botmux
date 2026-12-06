@@ -793,20 +793,22 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     expect(vi.getTimerCount()).toBe(1);
 
     // Restart-begin opens the hold and clears the chain; repeated begin
-    // notifications (function entry + restore pass) are idempotent.
+    // notifications (function entry + restore pass) are idempotent. The only
+    // pending timer is the hold TTL backstop.
     h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade');
     h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade_restore_pass_1');
-    expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(1);
 
     // A late/queued idle observation during restoring must not re-arm even
     // though the projection would be healthy by fire time.
     h.setBlockers([]);
     h.coordinator.observe(h.observation);
-    expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(1);
 
-    // Replacement prompt_ready releases the hold; its first idle arms a full
-    // 5s debounce and fires exactly once.
-    h.coordinator.releaseArmHold('s1');
+    // Replacement prompt_ready releases the hold (and its TTL); its first idle
+    // arms a full 5s debounce and fires exactly once.
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready')).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
     h.coordinator.observe(h.observation);
     expect(vi.getTimerCount()).toBe(1);
     vi.advanceTimersByTime(4_999);
@@ -815,25 +817,34 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     expect(h.trigger).toHaveBeenCalledTimes(1);
   });
 
-  it('restart hold auto-expires after the TTL backstop so a lost release cannot disable compaction', () => {
+  it('hold TTL backstop expires a stuck hold and replays the cached idle observation', () => {
     const h = makeTeardownHarness();
-    h.coordinator.holdArm('s1', 'lost-ready-signal');
-    expect(vi.getTimerCount()).toBe(0);
-
-    vi.advanceTimersByTime(AUTO_COMPACT_RESTART_HOLD_MAX_MS + 1);
-    h.coordinator.observe(h.observation); // hold expired -> observation arms
+    // An idle observation caches the armable input and arms the debounce.
+    h.coordinator.observe(h.observation);
     expect(vi.getTimerCount()).toBe(1);
+
+    // A lost-release hold clears the arm and schedules the TTL backstop.
+    h.coordinator.holdArm('s1', 'lost-ready-signal');
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Advance past the TTL with no explicit release: the backstop clears the
+    // hold and replays the cached idle observation, re-arming the compact
+    // debounce without a new screen event.
+    vi.advanceTimersByTime(AUTO_COMPACT_RESTART_HOLD_MAX_MS + 1);
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(5_000);
+    expect(h.trigger).toHaveBeenCalledTimes(1);
   });
 
   it('hold entry gate ignores busy and percent-error observations without clearing the hold (R9 P2-1)', () => {
     const h = makeTeardownHarness();
     h.coordinator.holdArm('s1', 'restart');
-    expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(1); // hold TTL backstop
 
     // A busy observation would normally run cancelArm (which clears holds);
     // the entry hold gate must swallow it first.
     h.coordinator.observe({ ...h.observation, idle: false });
-    expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(1);
 
     // An observation whose percent read throws would normally full-cancel.
     const throwing: AutoCompactObservation = {
@@ -841,15 +852,15 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
       readPercent: () => { throw new Error('store unavailable'); },
     };
     expect(() => h.coordinator.observe(throwing)).not.toThrow();
-    expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(1);
 
     // Hold still active: a normal idle observation is still blocked.
     h.coordinator.observe(h.observation);
-    expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(1);
 
     h.coordinator.releaseArmHold('s1', 'prompt_ready');
     h.coordinator.observe(h.observation);
-    expect(vi.getTimerCount()).toBe(1);
+    expect(vi.getTimerCount()).toBe(1); // fresh compact arm (TTL cleared on release)
   });
 
   it('hold ownership is generation-scoped with monotonic supersession (R10 P2-1)', () => {
@@ -858,9 +869,9 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     expect(vi.getTimerCount()).toBe(1);
 
     // A legitimate newer-generation restart supersedes the old arm: the gen-2
-    // begin clears the gen-1 timer and owns the hold.
+    // begin clears the gen-1 timer and owns the hold (TTL timer remains).
     h.coordinator.holdArm('s1', 'restart-begin:slash', 2, 'prompt_ready');
-    expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(1);
 
     // A stale older begin (old worker late IPC) must not replace the newer hold.
     h.coordinator.holdArm('s1', 'restart-begin:cli_restart:old', 1, 'prompt_ready');
@@ -869,10 +880,11 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     h.coordinator.cancelArm('s1', 1);
     // The gen-2 hold still blocks observations.
     h.coordinator.observe(h.observation);
-    expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(1);
 
-    // The matching owner release clears the hold and the next idle arms.
+    // The matching owner release clears the hold+TTL and the next idle arms.
     expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 2)).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
     h.coordinator.observe(h.observation);
     expect(vi.getTimerCount()).toBe(1);
   });
@@ -881,15 +893,16 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     const h = makeTeardownHarness();
     // Gen-2 hold with no pending arm.
     h.coordinator.holdArm('s1', 'restart-begin:transfer', 2, 'prompt_ready');
-    expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(1); // hold TTL
 
     // Stale gen-1 teardown (e.g. old worker exit) is a wildcard-free mismatch.
     h.coordinator.cancelArm('s1', 1);
     h.coordinator.observe(h.observation); // hold still active -> no arm
-    expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(1);
 
-    // Matching gen-2 teardown clears the hold.
+    // Matching gen-2 teardown clears the hold+TTL.
     h.coordinator.cancelArm('s1', 2);
+    expect(vi.getTimerCount()).toBe(0);
     h.coordinator.observe(h.observation);
     expect(vi.getTimerCount()).toBe(1);
   });
@@ -897,15 +910,16 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
   it('upgrade hold is not released by prompt_ready mode but by settled mode (R9 P2-3)', () => {
     const h = makeTeardownHarness();
     h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade_restore_pass_1', 1, 'settled');
-    expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(1); // hold TTL
 
     // Intermediate prompt_ready release (mode prompt_ready) must not clear it.
     h.coordinator.releaseArmHold('s1', 'prompt_ready');
     h.coordinator.observe(h.observation); // still held -> no arm
-    expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(1);
 
-    // Verified settled edge releases; idle arms the full debounce.
-    h.coordinator.releaseArmHold('s1', 'settled');
+    // Verified settled edge releases (TTL cleared); idle arms the full debounce.
+    expect(h.coordinator.releaseArmHold('s1', 'settled')).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
     h.coordinator.observe(h.observation);
     expect(vi.getTimerCount()).toBe(1);
   });
