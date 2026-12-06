@@ -7,6 +7,7 @@ import {
   formatAutoCompactSkipLog,
   isAutoCompactEligible,
   isStaleTakeoverExitToken,
+  isWorkerEmittedRestartBeginReason,
   isTransientAutoCompactBlocker,
   reconcileAutoCompactAwaySummaryDeferral,
   settleAutoCompactSafeComposerRefusal,
@@ -1150,6 +1151,34 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     expect(h.coordinator.abortRestartHold('s2', 2)).toBe(true);
   });
 
+  it('legacy worker episode-less cli_restart begin keeps tolerant token-less release (R19 review 6210668190)', () => {
+    // Classifier boundaries: worker reason prefixes (raw and daemon-wrapped)
+    // vs the daemon choke observer reason.
+    expect(isWorkerEmittedRestartBeginReason('cli_restart:legacy-worker-without-episode')).toBe(true);
+    expect(isWorkerEmittedRestartBeginReason('codex_auto_upgrade')).toBe(true);
+    expect(isWorkerEmittedRestartBeginReason('codex_auto_upgrade_restore_pass_2')).toBe(true);
+    expect(isWorkerEmittedRestartBeginReason('restart-begin:cli_restart:slash')).toBe(true);
+    expect(isWorkerEmittedRestartBeginReason('restart-begin:codex_auto_upgrade')).toBe(true);
+    expect(isWorkerEmittedRestartBeginReason('restart-begin:slash')).toBe(false);
+    expect(isWorkerEmittedRestartBeginReason('restart-begin:card')).toBe(false);
+    expect(isWorkerEmittedRestartBeginReason('restart-begin:cli_crash')).toBe(false);
+
+    const h = makeTeardownHarness();
+    // Kimi's exact legacy probe: a worker begin without an episode token must
+    // still be releasable by a same-generation token-less prompt_ready.
+    h.coordinator.holdArm('s1', 'cli_restart:legacy-worker-without-episode', 1, 'prompt_ready');
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1)).toBe(true);
+
+    // Daemon-wrapped form of the same legacy worker begin.
+    h.coordinator.holdArm('s2', 'restart-begin:cli_restart:old-worker', 2, 'prompt_ready');
+    expect(h.coordinator.releaseArmHold('s2', 'prompt_ready', 2)).toBe(true);
+
+    // The daemon choke reason still arms the await barrier.
+    h.coordinator.holdArm('s3', 'restart-begin:slash', 3, 'prompt_ready');
+    expect(h.coordinator.releaseArmHold('s3', 'prompt_ready', 3)).toBe(false);
+    expect(h.coordinator.abortRestartHold('s3', 3)).toBe(true);
+  });
+
   it('stale episode verified settled cannot release the current settled hold (R14 review 6209964262)', () => {
     const h = makeTeardownHarness();
     // Current upgrade episode 11 owns a verification-gated hold.
@@ -1675,6 +1704,10 @@ describe('auto-compact unattended worker write gate', () => {
     // untouched-readiness snapshot restoration in the pool.
     expect(autoCompact).toContain('awaitWorkerEpisode');
     expect(autoCompact).toContain('abortRestartHold(sessionId: string, ownerGeneration?: number)');
+    // R20: the await barrier excludes worker-emitted reason prefixes so legacy
+    // episode-less cli_restart begins keep tolerant token-less release.
+    expect(autoCompact).toContain('export function isWorkerEmittedRestartBeginReason');
+    expect(autoCompact).toContain('awaitWorkerEpisode: episodeToken === undefined && !isWorkerEmittedRestartBeginReason(reason)');
     expect(daemon).toContain('autoCompactCoordinator.abortRestartHold(');
     expect(workerPool).toContain('untouchedRestartReadiness');
     expect(workerPool).toContain('untouchedRestartReadiness.set(attemptId, { workerReady: !!ds.workerReady, cliReady: !!ds.cliReady })');

@@ -425,6 +425,20 @@ export function isStaleTakeoverExitToken(
     && exitWorkerGeneration < liveWorkerGeneration;
 }
 
+/**
+ * Classify a holdArm `reason` as a WORKER-EMITTED restart begin. Worker IPC
+ * reasons use the canonical prefixes `cli_restart:` (restartCliProcess) and
+ * `codex_auto_upgrade` (auto-upgrade entry / restore passes). The daemon
+ * lifecycle callback wraps every reason as `restart-begin:<source>`, so the
+ * substring check matches both raw coordinator calls and the wired strings
+ * (`restart-begin:cli_restart:…`, `restart-begin:codex_auto_upgrade…`).
+ * The daemon-side choke begin uses an observer source (slash/card/operator/
+ * cli_crash/…) and is not classified here.
+ */
+export function isWorkerEmittedRestartBeginReason(reason: string): boolean {
+  return reason.includes('cli_restart:') || reason.includes('codex_auto_upgrade');
+}
+
 export class AutoCompactCoordinator {
   private readonly states = new Map<string, AutoCompactState>();
   private readonly retry: ResolvedAutoCompactRetry;
@@ -575,9 +589,13 @@ export class AutoCompactCoordinator {
       since: this.now(),
       ownerGeneration,
       episodeToken: episodeToken ?? existingHold?.episodeToken,
-      // Only an episode-bearing worker begin establishes the restart episode.
-      // An episode-less daemon choke begin leaves the hold awaiting it.
-      awaitWorkerEpisode: episodeToken === undefined,
+      // The await barrier is specific to the episode-LESS DAEMON choke begin
+      // (it precedes the worker's episode-bearing cli_restart_begin). Worker-
+      // emitted begins — including legacy workers that send no episode token
+      // (cli_restart:*/codex_auto_upgrade*) — keep the tolerant missing-token
+      // release compatibility (R19 review 6210668190); arming the barrier for
+      // them would strand their token-less prompt_ready until the TTL.
+      awaitWorkerEpisode: episodeToken === undefined && !isWorkerEmittedRestartBeginReason(reason),
       releaseOn: effectiveReleaseOn,
     };
     // Proactive backstop: if the ready/settled release is lost, expire the hold
