@@ -6,6 +6,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -20,6 +21,7 @@ import { resolveCommandReal } from '../src/adapters/cli/registry.js';
 import {
   ensureGatewayEntry,
   ensureQoderConfigGatewayEntry,
+  ensureQoderGatewayForAcpSession,
   inspectGatewayEntry,
   resolveQoderGatewayConfigPath,
 } from '../src/core/plugins/mcp/gateway-installer.js';
@@ -525,6 +527,50 @@ describe('Qoder CLI MCP Gateway installer & wiring', () => {
     });
     expect(adapter.authPaths).toEqual([realpathSync(sessionCfgDir)]);
     expect(adapter.mcpGateway?.configPath).toBe(join(realpathSync(sessionCfgDir), 'settings.json'));
+  });
+
+  it('ACP per-spawn hook is a no-op without BOTMUX_MCP_GATEWAY_REQUIRED: returns undefined, creates nothing, leaves config byte-identical', () => {
+    // R3 gate: the per-spawn reconcile must never write a standalone qoder
+    // config when the worker did not freeze a live MCP gateway host.
+    const cfgDir = join(root, 'no-required-qoder');
+    const settingsPath = join(cfgDir, 'settings.json');
+    const existing = {
+      model: 'qoder-pro',
+      security: { trustedPaths: ['/workspace'] },
+      permissions: { allow: ['Read'] },
+      mcpServers: { keep: { command: '/bin/true', args: [] } },
+    };
+    mkdirSync(cfgDir, { recursive: true });
+    writeFileSync(settingsPath, `${JSON.stringify(existing, null, 2)}\n`, { mode: 0o600 });
+    const beforeRaw = readFileSync(settingsPath, 'utf8');
+
+    const adapter = {
+      id: 'qodercli',
+      mcpGateway: { format: 'qoder-json' as const, configPath: settingsPath },
+    };
+    // The env passed to QoderAcpConnection.open is the child env; a direct /
+    // standalone runner launch carries no REQUIRED marker.
+    const report = ensureQoderGatewayForAcpSession(adapter, {
+      QODER_CONFIG_DIR: cfgDir,
+      HOME: home,
+    });
+    expect(report).toBeUndefined();
+
+    expect(existsSync(`${settingsPath}.lock`)).toBe(false);
+    expect(readdirSync(cfgDir)).toEqual(['settings.json']);
+    expect(readFileSync(settingsPath, 'utf8')).toBe(beforeRaw);
+    const unchanged = JSON.parse(readFileSync(settingsPath, 'utf8'));
+    expect(unchanged.mcpServers).toEqual({ keep: { command: '/bin/true', args: [] } });
+    expect(unchanged.mcpServers.botmux).toBeUndefined();
+
+    // A missing config directory must not be created either.
+    const absentDir = join(root, 'no-required-absent-qoder');
+    const absentAdapter = {
+      id: 'qodercli',
+      mcpGateway: { format: 'qoder-json' as const, configPath: join(absentDir, 'settings.json') },
+    };
+    expect(ensureQoderGatewayForAcpSession(absentAdapter, {})).toBeUndefined();
+    expect(existsSync(absentDir)).toBe(false);
   });
 
   it('normalizes --mcp-servers-json and BOTMUX_QODER_MCP_SERVERS_JSON into ACP wire format for session/new and session/resume', async () => {
