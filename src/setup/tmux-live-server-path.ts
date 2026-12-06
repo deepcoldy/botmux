@@ -480,10 +480,20 @@ function preserveShimOnProbeFailure(
   now: number,
   stateKey: string,
 ): string | undefined {
-  if (!previous?.shimDir) return undefined;
-  if (previous.serverPid !== serverPid) return undefined;
-  if (previous.serverStartTicks !== undefined && previous.serverStartTicks !== null
-    && previous.serverStartTicks !== serverStartTicks) {
+  // The state key binds the cached decision to the exact search PATH and the
+  // client binary identity. A PATH/client change (e.g. the PATH tmux upgraded
+  // to a newer release) must re-run the gate; inheriting the old shim would
+  // keep serving a decision made for a different client.
+  if (!previous || previous.key !== stateKey) return undefined;
+  if (!previous.shimDir) return undefined;
+  if (previous.serverPid === undefined || previous.serverPid !== serverPid) return undefined;
+  // A recycled PID can keep the same numeric pid and exe path while the
+  // starttime changes. Identity is established ONLY when both start ticks are
+  // known and strictly equal; an unknown tick (null) is a wildcard and must
+  // not preserve the old shim (the next sweep could then delete a directory
+  // carrying a stale tombstone from the previous occupant).
+  if (previous.serverStartTicks == null || serverStartTicks == null
+    || previous.serverStartTicks !== serverStartTicks) {
     return undefined;
   }
   if (previous.serverExe && previous.serverExe !== serverExe) return undefined;

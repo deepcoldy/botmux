@@ -15,13 +15,14 @@ import {
   writeFileSync,
 } from 'node:fs';
 import net from 'node:net';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { realTmuxBinary } from './helpers/tmux-fence.js';
 import { refreshTmuxVersion, tmuxClientEnv, tmuxEnv } from '../src/setup/ensure-tmux.js';
 import {
   isLiveServerTmuxShimDir,
   liveServerTmuxBinDirIfNewer,
+  readLinuxProcStartTicks,
   resolveLinuxListeningTmuxExecutable,
   resolveLinuxProcTmuxExe,
   resetLiveServerTmuxPathCacheForTests,
@@ -356,6 +357,9 @@ describe('liveServerTmuxBinDirIfNewer & tmuxEnv protocol-skew protection', () =>
     });
     expect(startOrphan.status, startOrphan.stderr?.toString()).toBe(0);
     const orphanPid = Number(execFileSync(realTmux, ['-S', sockPath, 'display-message', '-p', '#{pid}'], { encoding: 'utf8' }).trim());
+    // Identity fingerprint of the exact orphan generation this test spawned, so
+    // teardown never signals a PID that the host has recycled.
+    const orphanTicks = readLinuxProcStartTicks(orphanPid);
 
     // Unlink socket under live orphan, wait a tick so starttime advances, then start active server 2 on same sockPath.
     unlinkSync(sockPath);
@@ -386,8 +390,20 @@ describe('liveServerTmuxBinDirIfNewer & tmuxEnv protocol-skew protection', () =>
       }).trim();
       expect(parseTmuxRelease(versionOut)).toEqual(parsed);
     } finally {
+      // sockPath now belongs to the active (second) server; kill it via socket.
       spawnSync(realTmux, ['-S', sockPath, 'kill-server'], { stdio: 'ignore' });
-      try { process.kill(orphanPid, 'SIGKILL'); } catch { /* already gone */ }
+      // The displaced orphan holds the unlinked socket inode and is unreachable
+      // via the path. Signal it ONLY if it is still the exact generation this
+      // test spawned (same starttime + tmux exe); a recycled PID is left alone
+      // (its `sleep 30` session bounds any residue).
+      let sameGeneration = false;
+      try {
+        sameGeneration = readLinuxProcStartTicks(orphanPid) === orphanTicks
+          && basename(readlinkSync(`/proc/${orphanPid}/exe`)) === 'tmux';
+      } catch { sameGeneration = false; }
+      if (sameGeneration) {
+        try { process.kill(orphanPid, 'SIGKILL'); } catch { /* already gone */ }
+      }
     }
   });
 
@@ -472,7 +488,9 @@ describe('liveServerTmuxBinDirIfNewer & tmuxEnv protocol-skew protection', () =>
     const searchPath = `${olderBinDir}:/usr/bin:/bin`;
 
     const startGen = (session: string): number => {
-      const r = spawnSync(realTmux, ['-S', sockPath, 'new-session', '-d', '-s', session, 'sleep 5'], {
+      // Long-lived session command: under slow CI the server must stay up for
+      // the whole switch/probe sequence; teardown is socket kill-server.
+      const r = spawnSync(realTmux, ['-S', sockPath, 'new-session', '-d', '-s', session, 'sleep 60'], {
         stdio: 'pipe', env: childEnv,
       });
       expect(r.status, r.stderr?.toString()).toBe(0);
@@ -490,19 +508,20 @@ describe('liveServerTmuxBinDirIfNewer & tmuxEnv protocol-skew protection', () =>
       return false;
     };
 
-    // Generation A and the PATH its caller saved.
+    // Generation A starts first; every step after that (including the shim
+    // derivation and assertions) is inside the socket-only cleanup guard so a
+    // failure cannot leave a private tmux server behind. Never signal a
+    // numeric PID after it may have been recycled by the host.
     const pidA = startGen('bmx-gen-a');
-    for (const k of FENCE_KEYS) delete process.env[k];
-    process.env.TMUX_TMPDIR = sockRoot;
-    resetLiveServerTmuxPathCacheForTests();
-    const aShimDir = liveServerTmuxBinDirIfNewer(searchPath, { TMUX_TMPDIR: sockRoot, PATH: searchPath });
-    expect(aShimDir).toBe(join(uidDir, '.botmux-server-bin', String(pidA)));
-    const savedAPath = `${aShimDir}:${searchPath}`;
-
-    // Every step after A starts is covered by socket-only cleanup: never signal
-    // a numeric PID after it may have been recycled by the host.
     let pidB = 0;
     try {
+      for (const k of FENCE_KEYS) delete process.env[k];
+      process.env.TMUX_TMPDIR = sockRoot;
+      resetLiveServerTmuxPathCacheForTests();
+      const aShimDir = liveServerTmuxBinDirIfNewer(searchPath, { TMUX_TMPDIR: sockRoot, PATH: searchPath });
+      expect(aShimDir).toBe(join(uidDir, '.botmux-server-bin', String(pidA)));
+      const savedAPath = `${aShimDir}:${searchPath}`;
+
       // Switch to generation B on the same socket path.
       killGen();
       // Explicit failure on timeout: a silently-continuing wait would let a
@@ -525,10 +544,12 @@ describe('liveServerTmuxBinDirIfNewer & tmuxEnv protocol-skew protection', () =>
       expect(probe.status, probe.stderr).toBe(0);
       expect(parseTmuxRelease(probe.stdout.trim())).toEqual(parsed);
     } finally {
-      // Socket-only teardown for the live generation(s). The private root is
-      // removed by afterEach; no process.kill on PIDs that may be recycled.
+      // Socket-only teardown for whichever generation owns the path now. The
+      // private root is removed by afterEach; no process.kill on PIDs that
+      // may be recycled.
       killGen();
       if (pidB) waitPidGone(pidB);
+      else waitPidGone(pidA);
     }
   });
 
@@ -711,5 +732,89 @@ describe('liveServerTmuxBinDirIfNewer & tmuxEnv protocol-skew protection', () =>
     serverProbeOk = true;
     expect(call()).toBe(first);
     expect(serverProbeCalls).toBe(3);
+  });
+
+  it('rejects preserving a prior shim when server identity or the state key cannot be strictly matched', async () => {
+    const { sockRoot, sockPath } = setupSocketRoot();
+    await bindUnixSocket(sockPath);
+
+    const sysBin = join(root, 'sys-bin-matrix');
+    makeFakeTmux(sysBin, '3.3a');
+    const condaTmux = makeFakeTmux(join(root, 'conda-bin-matrix'), '3.6a', 'python');
+    const newerClient = makeFakeTmux(join(root, 'newer-client-matrix'), '3.7a');
+    const otherExe = makeFakeTmux(join(root, 'other-server-matrix'), '3.6a');
+    const selfPid = process.pid;
+
+    type Id = { pid: number; ticks: number | null; exe: string };
+    const baseSeed = (): Id => ({ pid: selfPid, ticks: 100, exe: condaTmux });
+    const baseRefresh = (): Id => ({ pid: selfPid, ticks: 100, exe: condaTmux });
+
+    // Every case seeds a valid positive shim at now=0, advances past the 30s
+    // positive TTL, then refreshes with a failing server probe under one
+    // identity/state mutation. Preservation must be rejected in every case.
+    const cases: Array<{
+      name: string;
+      seed?: (id: Id) => void;
+      refresh: (id: Id) => void;
+      searchPath?: string;
+      corruptLink?: boolean;
+    }> = [
+      { name: 'pid mismatch', refresh: id => { id.pid = 999999994; } },
+      { name: 'cached startTicks unknown', seed: id => { id.ticks = null; }, refresh: id => { id.ticks = 200; } },
+      { name: 'current startTicks unknown', refresh: id => { id.ticks = null; } },
+      { name: 'startTicks mismatch (recycled pid)', refresh: id => { id.ticks = 200; } },
+      { name: 'exe mismatch', refresh: id => { id.exe = otherExe; } },
+      { name: 'symlink invalid', refresh: () => { /* link corrupted after seed */ }, corruptLink: true },
+      { name: 'state key changed (newer client PATH)', refresh: () => { /* path changes */ }, searchPath: `${newerClient}:/bin` },
+    ];
+
+    for (const c of cases) {
+      resetLiveServerTmuxPathCacheForTests();
+      const seedId = baseSeed();
+      const refreshId = baseRefresh();
+      c.seed?.(seedId);
+      c.refresh(refreshId);
+      let now = 0;
+      let phase: 'seed' | 'refresh' = 'seed';
+      let probeOk = true;
+      const io = {
+        platform: 'linux' as const,
+        uid: () => uid,
+        now: () => now,
+        processStartTicks: () => (phase === 'seed' ? seedId.ticks : refreshId.ticks),
+        resolveSocketServerPidAndExe: () => {
+          const id = phase === 'seed' ? seedId : refreshId;
+          return { pid: id.pid, exe: id.exe, startTicks: id.ticks };
+        },
+        readTmuxRelease: (binPath: string) => {
+          const serverExe = phase === 'seed' ? seedId.exe : refreshId.exe;
+          if (binPath === serverExe) return probeOk ? '3.6a' : null;
+          return '3.3a';
+        },
+      };
+      const seedPath = `${sysBin}:/bin`;
+      const call = (pathValue: string) => liveServerTmuxBinDirIfNewer(
+        pathValue,
+        { TMUX_TMPDIR: sockRoot, PATH: pathValue },
+        { allowInFenceForTests: true, io },
+      );
+
+      phase = 'seed';
+      now = 0;
+      probeOk = true;
+      const seeded = call(seedPath);
+      expect(seeded, `seed should build shim for ${c.name}`).toBeDefined();
+      const linkPath = join(seeded!, 'tmux');
+      if (c.corruptLink) {
+        unlinkSync(linkPath);
+        symlinkSync(join(root, `dangling-${c.name.replace(/\W/g, '')}`), linkPath);
+      }
+
+      phase = 'refresh';
+      now = 30_001;
+      probeOk = false;
+      const result = call(c.searchPath ?? seedPath);
+      expect(result, `preserve must be rejected for ${c.name}`).toBeUndefined();
+    }
   });
 });
