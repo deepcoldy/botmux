@@ -86,10 +86,8 @@ function applyReactionAction(
  * Count-based optimistic patch for identity namespaces where the local
  * synthetic operator cannot be matched against authoritative operators after
  * hydration (e.g. the generic bridge reports a numeric userId while history
- * operators are bot-app-scoped ou_ ids). Unlike {@link applyReactionAction},
- * the delta never depends on a specific operator id surviving a refresh: the
- * count is adjusted directly and the patch is reversible by applying the
- * opposite delta to the latest list on failure.
+ * operators are bot-app-scoped ou_ ids). The count is adjusted directly and
+ * never depends on a specific operator id surviving a refresh.
  */
 function applyCountDelta(
   list: readonly HistoryReaction[],
@@ -122,6 +120,30 @@ function applyCountDelta(
     : reaction);
 }
 
+/**
+ * One in-flight (or accepted-but-not-yet-reconciled) optimistic mutation.
+ * The rendered list is always `authoritative + overlay`; authoritative state
+ * may be replaced by hydration while the request is pending, and the overlay
+ * is re-applied on top of the newest authoritative list. On failure the
+ * overlay is discarded so the UI settles to the latest authoritative list
+ * instead of arithmetically rolling back a mixed array.
+ */
+interface PendingOverlay {
+  emojiType: string;
+  action: 'add' | 'remove';
+  operator: ReactionOperator;
+  mode: 'operator' | 'count';
+  /** pending = request in flight; accepted = server accepted, waiting for the next authoritative hydration. */
+  phase: 'pending' | 'accepted';
+}
+
+function applyOverlayPatch(base: readonly HistoryReaction[], overlay: PendingOverlay): HistoryReaction[] {
+  if (overlay.mode === 'count') {
+    return applyCountDelta(base, overlay.emojiType, overlay.action === 'add' ? 1 : -1, overlay.operator);
+  }
+  return applyReactionAction(base, overlay.emojiType, overlay.operator, overlay.action);
+}
+
 export function FeishuReactionBar(props: {
   reactions?: readonly HistoryReaction[];
   sessionId?: string;
@@ -140,8 +162,16 @@ export function FeishuReactionBar(props: {
     && props.bridge
     && userBridgeFeatureEnabled(props.bridge, 'react'),
   );
-  const [localReactions, setLocalReactions] = useState<HistoryReaction[]>(() => [...(props.reactions ?? [])]);
-  const localReactionsRef = useRef<HistoryReaction[]>(localReactions);
+  // Authoritative reactions come from props (server hydration / parent store).
+  // undefined means "not hydrated yet" and must not replace a known list.
+  const [authoritative, setAuthoritative] = useState<HistoryReaction[]>(() => [...(props.reactions ?? [])]);
+  const authoritativeRef = useRef<HistoryReaction[]>(authoritative);
+  const [overlay, setOverlay] = useState<PendingOverlay | null>(null);
+  const overlayRef = useRef<PendingOverlay | null>(null);
+  const updateOverlay = (next: PendingOverlay | null): void => {
+    overlayRef.current = next;
+    setOverlay(next);
+  };
   // When the bridge user id is not a bot-app-scoped ou_ (the generic Open Lark
   // user-side bridge reports a numeric userId), history operators cannot be
   // matched to the bridge identity. For enhanced react we track this round's
@@ -157,23 +187,27 @@ export function FeishuReactionBar(props: {
   useEffect(() => {
     // /history and /history/reactions are separate requests. Undefined means
     // "not hydrated yet", not an authoritative empty list; preserve the
-    // current/optimistic state until an actual reactions array arrives.
+    // current authoritative state until an actual reactions array arrives.
     if (props.reactions === undefined) return;
     const next = [...props.reactions];
-    localReactionsRef.current = next;
-    setLocalReactions(next);
-    // NOTE: selfAddedEmojis is intentionally NOT pruned from a single hydrated
-    // array. A refresh triggered right after our add can still return a stale
-    // empty/partial snapshot due to IM read-after-write lag; treating absence
-    // as "the round is over" would flip the next click back to add. Markers
-    // clear on successful self-remove or session/message/plugin identity change.
+    authoritativeRef.current = next;
+    setAuthoritative(next);
+    // An accepted overlay (request succeeded) is reconciled by the next
+    // authoritative snapshot; a still-pending overlay survives hydration and
+    // is re-applied on top of the newest authoritative list.
+    if (overlayRef.current?.phase === 'accepted') updateOverlay(null);
+    // NOTE: selfAddedEmojis is intentionally not pruned from a single hydrated
+    // array. A refresh right after our add can still return a stale empty /
+    // partial snapshot due to IM read-after-write lag; markers clear on
+    // successful self-remove or session/message/plugin identity change.
   }, [props.reactions]);
   useEffect(() => {
     // React may reuse this component instance for another message. Only that
-    // identity transition resets the list; a same-message refresh must not.
+    // identity transition resets the authoritative list and any overlay.
     const next = [...(props.reactions ?? [])];
-    localReactionsRef.current = next;
-    setLocalReactions(next);
+    authoritativeRef.current = next;
+    setAuthoritative(next);
+    updateOverlay(null);
   }, [props.sessionId, props.messageId]);
   useEffect(() => {
     requestSeqRef.current += 1;
@@ -182,30 +216,25 @@ export function FeishuReactionBar(props: {
     setPaletteOpen(false);
     setErrorText(null);
     setSelfAddedEmojis(new Set());
+    updateOverlay(null);
   }, [props.sessionId, props.messageId, props.bridge?.pluginId]);
   useEffect(() => () => {
     requestSeqRef.current += 1;
   }, []);
-
-  const applyReactions = (next: HistoryReaction[]): void => {
-    localReactionsRef.current = next;
-    setLocalReactions(next);
-    props.onReactionsChange?.(next);
-  };
 
   const handleReaction = async (emojiType: string): Promise<void> => {
     if (!canReact || pendingRef.current || !props.sessionId || !props.messageId || !props.bridge) return;
     const bridge = props.bridge;
     const trustedOuId = reactionOperatorOpenId(bridge);
     const operator = {
-      // With a non-ou bridge identity this synthetic id only reconciles the
-      // local optimistic delta; it is never used to infer remote ownership.
+      // With a non-ou bridge identity this synthetic id only labels the local
+      // overlay operator bookkeeping; it is never used to infer remote ownership.
       id: trustedOuId ?? `bridge:${bridge.pluginId}`,
       type: 'user',
       ...(bridge.user?.name ? { name: bridge.user.name } : {}),
     };
-    const previous = localReactionsRef.current;
-    const targetReaction = previous.find(reaction => reaction.emojiType === emojiType);
+    const base = authoritativeRef.current;
+    const targetReaction = base.find(reaction => reaction.emojiType === emojiType);
     // Trusted namespace: history operators are bot-app ou_ ids and the bridge
     // reported the same shape, so ownership matches exactly.
     const historicalOwns = trustedOuId !== null
@@ -224,44 +253,14 @@ export function FeishuReactionBar(props: {
     const action: 'add' | 'remove' = (historicalOwns && enhancedReact) || selfTrackedRemove
       ? 'remove'
       : 'add';
-    // The non-ou enhanced round tracks ownership locally. Patch by count delta
-    // so the optimistic decrement and its rollback stay correct after an
-    // authoritative hydration replaces the synthetic operator with unmapped
-    // bot-app ou_ operators (the operator-id-based patch would no-op or inflate).
-    const countPatchPath = enhancedReact && trustedOuId === null;
-    let next: HistoryReaction[];
-    let rollbackPatch: (latest: readonly HistoryReaction[]) => HistoryReaction[];
-    if (countPatchPath) {
-      const delta: 1 | -1 = action === 'add' ? 1 : -1;
-      next = applyCountDelta(previous, emojiType, delta, operator);
-      rollbackPatch = latest => applyCountDelta(latest, emojiType, delta === 1 ? -1 : 1, operator);
-    } else {
-      const restoreOperatorIndex = action === 'remove'
-        ? previous.find(reaction => reaction.emojiType === emojiType)
-          ?.operators?.findIndex(item => item.id === operator.id)
-        : undefined;
-      const previousOperator = action === 'remove'
-        ? previous.find(reaction => reaction.emojiType === emojiType)
-          ?.operators?.find(item => item.id === operator.id)
-        : undefined;
-      next = applyReactionAction(previous, emojiType, operator, action);
-      rollbackPatch = latest => applyReactionAction(
-        latest,
-        emojiType,
-        previousOperator ?? operator,
-        action === 'add' ? 'remove' : 'add',
-        restoreOperatorIndex !== undefined && restoreOperatorIndex >= 0 ? restoreOperatorIndex : undefined,
-      );
-    }
-    const rollback = (): void => {
-      const latest = localReactionsRef.current;
-      applyReactions(rollbackPatch(latest));
-    };
+    // The non-ou enhanced round patches by count delta so the optimistic update
+    // stays correct across authoritative hydration replacing synthetic operators.
+    const mode: PendingOverlay['mode'] = enhancedReact && trustedOuId === null ? 'count' : 'operator';
     const seq = ++requestSeqRef.current;
     pendingRef.current = emojiType;
     setPendingEmoji(emojiType);
     setErrorText(null);
-    applyReactions(next);
+    updateOverlay({ emojiType, action, operator, mode, phase: 'pending' });
 
     try {
       const response = await fetch(`/api/sessions/${encodeURIComponent(props.sessionId)}/react-as-user`, {
@@ -277,11 +276,22 @@ export function FeishuReactionBar(props: {
       const body = await response.json().catch(() => ({})) as Record<string, any>;
       if (requestSeqRef.current !== seq) return;
       if (!response.ok || body?.ok === false) {
-        rollback();
+        // Discard the overlay: the rendered list settles to the latest
+        // authoritative list (which hydration may have updated mid-request).
+        updateOverlay(null);
         setErrorText(reactionErrorText(response.status, body));
         return;
       }
-      if (Array.isArray(body.reactions)) applyReactions(body.reactions as HistoryReaction[]);
+      if (Array.isArray(body.reactions)) {
+        const next = [...body.reactions];
+        authoritativeRef.current = next;
+        setAuthoritative(next);
+        updateOverlay(null);
+      } else {
+        // Keep the accepted optimistic overlay until the next authoritative
+        // hydration reconciles it (avoids a count snap-back before refresh).
+        updateOverlay({ emojiType, action, operator, mode, phase: 'accepted' });
+      }
       if (enhancedReact && trustedOuId === null) {
         // Arm/disarm the component-local toggle round for the non-ou identity.
         setSelfAddedEmojis(prev => {
@@ -294,7 +304,7 @@ export function FeishuReactionBar(props: {
       void props.onRefreshHistory?.();
     } catch (error) {
       if (requestSeqRef.current !== seq) return;
-      rollback();
+      updateOverlay(null);
       setErrorText(`表情回复失败：${error instanceof Error ? error.message : String(error)}`);
     } finally {
       if (requestSeqRef.current === seq) {
@@ -304,7 +314,7 @@ export function FeishuReactionBar(props: {
     }
   };
 
-  const list = localReactions;
+  const list = overlay ? applyOverlayPatch(authoritative, overlay) : authoritative;
   if (!canReact) {
     if (!list || list.length === 0) return null;
     return (

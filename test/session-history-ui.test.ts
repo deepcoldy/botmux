@@ -8,7 +8,7 @@ import { FeishuHistoryView } from '../src/dashboard/web/session-history/FeishuHi
 import { FeishuQuoteBar } from '../src/dashboard/web/session-history/FeishuQuoteBar.js';
 import { FeishuReactionBar } from '../src/dashboard/web/session-history/FeishuReactionBar.js';
 import { renderFeishuMarkdownHtml } from '../src/dashboard/web/session-history/markdown.js';
-import type { HistoryMessageItem, HistoryReaction, HistoryState } from '../src/dashboard/web/session-history/types.js';
+import type { HistoryMessageItem, HistoryState } from '../src/dashboard/web/session-history/types.js';
 import { t } from '../src/dashboard/web/ui.js';
 import { HistoryModal } from '../src/dashboard/web/sessions-page.js';
 import { buildGrantCard } from '../src/im/lark/card-builder.js';
@@ -312,10 +312,11 @@ describe('FeishuHistoryView & message renderers', () => {
     expect(palette.findAllByType('button')).toHaveLength(10);
     const addThumbsUp = palette.findAllByProps({ 'aria-label': '添加 THUMBSUP 表情回复' })[0]!;
     await act(async () => { addThumbsUp.props.onClick(); });
-    expect(onReactionsChange).toHaveBeenLastCalledWith('om_interactive', [{
-      emojiType: 'THUMBSUP', count: 1,
-      operators: [{ id: 'ou_actor', type: 'user', name: 'Actor' }],
-    }]);
+    // The pending overlay renders the new THUMBSUP capsule optimistically.
+    const optimisticPills = renderer!.root.findAllByType('button').filter(
+      button => button.props.className?.includes('fh-reaction-pill'),
+    );
+    expect(optimisticPills.some(button => String(button.props['aria-label'] ?? '').includes('THUMBSUP'))).toBe(true);
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
       messageId: 'om_interactive', emojiType: 'THUMBSUP', action: 'add', bridgePluginId: 'legacy-bridge',
     });
@@ -401,10 +402,11 @@ describe('FeishuHistoryView & message renderers', () => {
     const capsule = renderer!.root.findAllByType('button').find(button => button.props.className?.includes('fh-reaction-pill'))!;
     await act(async () => { capsule.props.onClick(); });
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ action: 'remove', emojiType: 'DONE' });
-    expect(onReactionsChange.mock.calls[0][1]).toEqual([{
-      emojiType: 'DONE', count: 1, operators: [{ id: 'ou_other', type: 'user' }],
-    }]);
-    expect(onReactionsChange).toHaveBeenLastCalledWith('om_done', reactions);
+    // The failed remove discards the overlay and settles to the authoritative
+    // snapshot (count 2 with both operators), never a mixed rollback list.
+    const settledCounts = renderer!.root.findAllByProps({ className: 'fh-reaction-count' });
+    expect(settledCounts).toHaveLength(1);
+    expect(settledCounts[0]!.children).toEqual(['2']);
     expect(JSON.stringify(renderer!.toJSON())).toContain('表情回复失败');
     expect(JSON.stringify(renderer!.toJSON())).toContain('暂时不可用');
   });
@@ -495,15 +497,14 @@ describe('FeishuHistoryView & message renderers', () => {
     await flushMicrotasks();
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ action: 'add' });
 
-    // Remove fails with 503 -> inverse-delta rollback restores the optimistic
-    // add list (count 2 with the synthetic bridge operator).
+    // Remove fails with 503 -> overlay discarded; the capsule settles to the
+    // authoritative count 1 (original fixture), never inflated to 2/3.
     await act(async () => { capsule().props.onClick(); });
     await flushMicrotasks();
     expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({ action: 'remove' });
-    const restored = onReactionsChange.mock.calls.at(-1)?.[1] as HistoryReaction[];
-    const done = restored?.find(reaction => reaction.emojiType === 'DONE');
-    expect(done?.count).toBe(2);
-    expect(done?.operators?.some(operator => operator.id === 'bridge:open-lark-v02')).toBe(true);
+    const settledCounts = renderer!.root.findAllByProps({ className: 'fh-reaction-count' });
+    expect(settledCounts).toHaveLength(1);
+    expect(settledCounts[0]!.children).toEqual(['1']);
 
     // The marker survives the failed remove: the next click retries remove.
     await act(async () => { capsule().props.onClick(); });
@@ -565,43 +566,42 @@ describe('FeishuHistoryView & message renderers', () => {
     });
   });
 
-  it('keeps the optimistic count delta reversible across authoritative hydration in the non-ou path', async () => {
-    // Kimi R4 P2-2: after add + hydration with authoritative ou_ operators
-    // (the synthetic operator is gone), a self-tracked remove must decrement
-    // count 2 -> 1, and a failed remove rollback must restore 2 (not inflate 3).
+  it('settles a failed remove overlay to the mid-pending authoritative snapshot (R5 overlap 1)', async () => {
+    // Kimi R5 P2 sequence 1: add reconciled to authoritative count 2; the
+    // remove optimistic patch shows 1; a count-2 hydration arrives while the
+    // remove is pending; 503 must drop the overlay and settle to count 2 —
+    // never a mixed inverse rollback inflating to 3.
     stubBrowserWindow();
-    let call = 0;
-    const fetchMock = vi.fn(async () => {
-      call += 1;
-      if (call === 1) return Response.json({ ok: true });
-      return Response.json({ ok: false, message: '暂时不可用' }, { status: 503 });
-    });
+    let resolveReaction!: (response: Response) => void;
+    const fetchMock = vi.fn(() => new Promise<Response>(resolve => { resolveReaction = resolve; }));
     vi.stubGlobal('fetch', fetchMock);
-    const onReactionsChange = vi.fn();
     const bridge = {
       pluginId: 'open-lark-v02', displayName: 'Open Lark Bridge', platform: 'lark', ready: true,
       authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true },
       user: { id: '1002384756', name: 'Numeric User' },
     };
+    const countNode = () => renderer!.root.findAllByProps({ className: 'fh-reaction-count' })[0]!;
+    const rowPill = () => renderer!.root.findAllByType('button').find(
+      button => button.props.className?.includes('fh-reaction-pill'),
+    )!;
+
+    // Start from the reconciled count-2 state and arm the self-remove round
+    // with one successful add cycle (the marker is component-local state).
     const initial: HistoryMessageItem[] = [{
-      messageId: 'om_hydration_rollback', msgType: 'text', content: 'hydration rollback',
+      messageId: 'om_r5_remove', msgType: 'text', content: 'r5 remove',
       reactions: [{ emojiType: 'DONE', count: 1, operators: [{ id: 'ou_actor', type: 'user' }] }],
     }];
     await act(async () => {
       renderer = TestRenderer.create(React.createElement(FeishuHistoryView, {
-        sessionId: 'sess-hydration-rollback', messages: initial, onReactionsChange, userBridge: bridge,
+        sessionId: 'sess-r5-remove', messages: initial, userBridge: bridge,
       }));
     });
-    const firstPill = () => renderer!.root.findAllByType('button').find(
-      button => button.props.className?.includes('fh-reaction-pill'),
-    )!;
-    await act(async () => { firstPill().props.onClick(); }); // add DONE
+    await act(async () => { rowPill().props.onClick(); }); // add (call 1)
+    await act(async () => { resolveReaction(Response.json({ ok: true })); });
     await flushMicrotasks();
-    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ action: 'add' });
 
-    // Authoritative hydration replaces the optimistic synthetic operator with
-    // real ou_ operators and count 2.
-    const hydrated: HistoryMessageItem[] = [{
+    // Reconcile to the authoritative count-2 snapshot (synthetic operator gone).
+    const countTwo: HistoryMessageItem[] = [{
       ...initial[0],
       reactions: [{
         emojiType: 'DONE', count: 2,
@@ -610,22 +610,33 @@ describe('FeishuHistoryView & message renderers', () => {
     }];
     await act(async () => {
       renderer!.update(React.createElement(FeishuHistoryView, {
-        sessionId: 'sess-hydration-rollback', messages: hydrated, onReactionsChange, userBridge: bridge,
+        sessionId: 'sess-r5-remove', messages: countTwo, userBridge: bridge,
       }));
     });
     await flushMicrotasks();
-    onReactionsChange.mockClear();
+    expect(countNode().children).toEqual(['2']);
 
-    // Click the row DONE capsule -> self-tracked remove; count patch 2 -> 1.
-    await act(async () => { firstPill().props.onClick(); });
+    // Click remove (call 2): optimistic count patch 2 -> 1.
+    await act(async () => { rowPill().props.onClick(); });
     await flushMicrotasks();
-    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({ action: 'remove' });
-    const removeOptimistic = onReactionsChange.mock.calls[0]?.[1] as HistoryReaction[];
-    expect(removeOptimistic?.find(reaction => reaction.emojiType === 'DONE')?.count).toBe(1);
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toMatchObject({ action: 'remove' });
+    expect(countNode().children).toEqual(['1']);
 
-    // 503 -> rollback restores the inverse delta: count back to 2 (never 3).
-    const lastRestored = onReactionsChange.mock.calls.at(-1)?.[1] as HistoryReaction[];
-    expect(lastRestored?.find(reaction => reaction.emojiType === 'DONE')?.count).toBe(2);
+    // A pre-remove count-2 hydration lands while the remove is still pending;
+    // the pending overlay stays applied on top of the newest authoritative list.
+    await act(async () => {
+      renderer!.update(React.createElement(FeishuHistoryView, {
+        sessionId: 'sess-r5-remove', messages: countTwo, userBridge: bridge,
+      }));
+    });
+    await flushMicrotasks();
+    expect(countNode().children).toEqual(['1']);
+
+    // Failure settles to the latest authoritative count 2 (no mixed rollback).
+    await act(async () => { resolveReaction(Response.json({ ok: false, message: '暂时不可用' }, { status: 503 })); });
+    await flushMicrotasks();
+    expect(countNode().children).toEqual(['2']);
+    expect(JSON.stringify(renderer!.toJSON())).toContain('暂时不可用');
   });
 
   it('still toggles remove by exact ou_ operator match when the bridge reports an ou_ id', async () => {
@@ -722,7 +733,17 @@ describe('FeishuHistoryView & message renderers', () => {
         rejectReaction(new Error('network_reset'));
       }
     });
-    expect(onReactionsChange).toHaveBeenLastCalledWith('om_overlap', hydrated);
+    // The failed add overlay is discarded; the UI settles to the latest
+    // authoritative snapshot, preserving the remote DONE (others') and HEART.
+    const settledCounts = renderer!.root.findAllByProps({ className: 'fh-reaction-count' })
+      .map(node => node.children.join(''));
+    expect(settledCounts).toEqual(['1', '1']);
+    const rowPills = renderer!.root.findAllByType('button').filter(button =>
+      button.props.className?.includes('fh-reaction-pill')
+      && String(button.props['aria-label'] ?? '').includes('当前 1 次'));
+    expect(rowPills).toHaveLength(2);
+    expect(rowPills.some(button => String(button.props['aria-label']).includes('DONE'))).toBe(true);
+    expect(rowPills.some(button => String(button.props['aria-label']).includes('HEART'))).toBe(true);
   });
 
   it('preserves reactions through an unhydrated or failed refresh and resets only on message identity change', async () => {
