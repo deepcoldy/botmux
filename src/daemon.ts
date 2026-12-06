@@ -39307,6 +39307,12 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     },
     onCliExit(ds, context) {
       ds.messageListenerCompletedTurnId = undefined;
+      // A managed CLI can exit and auto-restart inside the SAME live Node
+      // worker, so workerGeneration is unchanged. Without this teardown the new
+      // CLI's first idle observation would coalesce (same generation) into the
+      // old CLI's pending retry chain and fire before the new CLI's own debounce.
+      // Generation matching tears down the old CLI arm; cooldown is preserved.
+      autoCompactCoordinator.cancelArm(ds.session.sessionId, context.workerGeneration);
       const hadInteractiveTurn = !!ds.activeInteractiveTurn;
       ds.activeInteractiveTurn = undefined;
       if (hadInteractiveTurn) {
@@ -39339,14 +39345,16 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     },
     onWorkerExit(ds, context) {
       ds.messageListenerCompletedTurnId = undefined;
-      // A dead generation cannot run the unattended compact write: tear down
-      // its pending bounded recheck chain (covers idle-TTL/manual suspend that
-      // kills the worker). The pool may deliver a superseded worker's delayed
-      // exit after the replacement is assigned (context.currentWorker=false);
-      // cancelArmForWorkerExit ignores that stale exit so the replacement's
-      // chain survives. The cooldown claimed before dispatch is preserved;
-      // the next idle screen status re-arms. Session close does the full cancel.
-      autoCompactCoordinator.cancelArmForWorkerExit(ds.session.sessionId, context);
+      // Tear down the dead generation's pending bounded recheck chain (covers
+      // idle-TTL/manual suspend that kills the worker). The exiting worker's
+      // generation token makes every takeover ordering safe without a
+      // currentWorker gate: if the coordinator still holds this generation's
+      // arm (including the window where a replacement is assigned but has not
+      // yet observed idle), the token matches and the old chain is removed; if
+      // the replacement already re-armed under a new generation, the token
+      // mismatches and its chain survives. Cooldown is preserved; session
+      // close does the full cancel.
+      autoCompactCoordinator.cancelArm(ds.session.sessionId, context.workerGeneration);
       // A scheduled turn held behind the TRAE runtime handoff can never be
       // accepted once its worker is gone. Settle that parked run now instead of
       // waiting for the handoff timeout; the same single-exit helper is used by

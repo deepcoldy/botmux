@@ -657,34 +657,67 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     expect(h.onSkip).toHaveBeenCalledTimes(1);
   });
 
-  it('cancelArmForWorkerExit ignores a stale superseded exit and cancels on the current exit (R2 P2-A1)', () => {
-    // Generation A's transient chain runs to exhaustion; takeover B then arms a
-    // fresh healthy chain.
-    const h = makeTeardownHarness({ generation: 2 });
-    h.setBlockers(['final_delivery_in_flight']);
-    h.coordinator.observe(h.observation);
-    vi.advanceTimersByTime(35_000); // four checks (5/15/25/35s) exhausted
-    expect(h.onSkip).toHaveBeenCalledTimes(4);
-
-    h.setBlockers([]);
-    h.coordinator.observe(h.observation); // B arms the fresh 5s chain
+  it('worker exit teardown by generation token handles takeover before and after the replacement observes (R4 P2-1)', () => {
+    // Ordering (a): replacement B already re-armed under generation 2; A's
+    // delayed exit carries token 1 -> mismatch -> B's chain survives.
+    const armed = makeTeardownHarness({ generation: 2 });
+    armed.setBlockers(['final_delivery_in_flight']);
+    armed.coordinator.observe(armed.observation);
+    vi.advanceTimersByTime(35_000); // A-era chain exhausted (four checks)
+    expect(armed.onSkip).toHaveBeenCalledTimes(4);
+    armed.setBlockers([]);
+    armed.coordinator.observe(armed.observation); // B arms the gen-2 chain
     expect(vi.getTimerCount()).toBe(1);
-
-    // A's delayed exit arrives after B is assigned: currentWorker=false.
-    h.coordinator.cancelArmForWorkerExit('s1', { currentWorker: false });
+    armed.coordinator.cancelArm('s1', 1); // A's stale exit token
     expect(vi.getTimerCount()).toBe(1);
     vi.advanceTimersByTime(5_000);
-    expect(h.trigger).toHaveBeenCalledTimes(1); // B's compact is not lost
+    expect(armed.trigger).toHaveBeenCalledTimes(1);
 
-    // The current generation's own exit still tears its pending chain down.
-    const current = makeTeardownHarness({ blockers: ['pending_turns'] });
-    current.coordinator.observe(current.observation);
-    vi.advanceTimersByTime(5_000);
+    // Ordering (b): B is assigned but has NOT yet observed; the coordinator
+    // still holds A's pending retry under generation 1. A's exit token 1
+    // matches and must remove the old chain so it cannot fire against B before
+    // B's own fresh debounce.
+    const pending = makeTeardownHarness({ generation: 1, blockers: ['final_delivery_in_flight'] });
+    pending.coordinator.observe(pending.observation);
+    vi.advanceTimersByTime(5_000); // A initial miss -> retry pending
+    expect(pending.onSkip).toHaveBeenCalledTimes(1);
     expect(vi.getTimerCount()).toBe(1);
-    current.coordinator.cancelArmForWorkerExit('s1', { currentWorker: true });
+    pending.setBlockers([]); // B's live closures are now eligible
+    pending.coordinator.cancelArm('s1', 1); // A's delayed exit (currentWorker=false in pool)
     expect(vi.getTimerCount()).toBe(0);
-    vi.advanceTimersByTime(30_000);
-    expect(current.trigger).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(60_000); // the old retry must not dispatch
+    expect(pending.trigger).not.toHaveBeenCalled();
+
+    // B's first idle observation under generation 2 gets a full fresh debounce.
+    const obsB: AutoCompactObservation = { ...pending.observation, workerGeneration: 2 };
+    pending.coordinator.observe(obsB);
+    vi.advanceTimersByTime(4_999);
+    expect(pending.trigger).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(pending.trigger).toHaveBeenCalledTimes(1);
+  });
+
+  it('onCliExit generation-token teardown gives a same-generation restarted CLI a full debounce (R4 P2-2)', () => {
+    const h = makeTeardownHarness({ generation: 7, blockers: ['final_delivery_in_flight'] });
+    h.coordinator.observe(h.observation);
+    vi.advanceTimersByTime(5_000); // old CLI initial miss -> retry pending
+    expect(h.onSkip).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(1);
+
+    // The managed CLI exits and auto-restarts inside the same live Node worker:
+    // the daemon onCliExit hook tears down by the unchanged generation token.
+    h.coordinator.cancelArm('s1', 7);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // The restarted CLI is healthy and reports idle with the SAME generation:
+    // it must arm a full fresh debounce instead of coalescing into the old chain.
+    h.setBlockers([]);
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(4_999);
+    expect(h.trigger).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(h.trigger).toHaveBeenCalledTimes(1);
   });
 
   it('hands the pending timer slot to a cross-generation observation so a stale gen teardown cannot delete it (R3 P2)', () => {
@@ -1143,10 +1176,11 @@ describe('auto-compact unattended worker write gate', () => {
     // Fire-time blocker projection + one-line skip diagnostics feed the coordinator.
     expect(daemon).toContain('blockers: () => autoCompactBlockers(autoCompactSnapshot(ds))');
     expect(daemon).toContain('formatAutoCompactSkipLog(event)');
-    // Worker-exit teardown goes through the generation-guarded seam: a stale
-    // delayed exit of a superseded worker (currentWorker=false) must not cancel
-    // the replacement's chain; the current generation's exit still tears down.
-    expect(daemon).toContain('autoCompactCoordinator.cancelArmForWorkerExit(ds.session.sessionId, context)');
+    // Both lifecycle exits tear down via the exiting generation token:
+    // onWorkerExit (dead Node worker) and onCliExit (CLI restart in a live
+    // worker). Generation matching covers stale takeover exits and the
+    // unchanged-generation CLI restart; the call text must exist at both sites.
+    expect(daemon.split('autoCompactCoordinator.cancelArm(ds.session.sessionId, context.workerGeneration)').length - 1).toBe(2);
     // Sweep cleanup matches the suspended worker generation and keeps cooldown.
     expect(daemon).toContain('autoCompactCoordinator.cancelArm(entry.sessionId, entry.workerGeneration)');
     // Every armed chain records its owning worker generation for that match.
