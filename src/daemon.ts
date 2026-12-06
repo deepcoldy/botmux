@@ -39376,14 +39376,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       if (released) observeAutoCompact(ds, 'idle');
     },
     onCliRestartSettled(ds, context) {
-      // Codex auto-upgrade reached its verified-ready terminal: release the
-      // verification-gated hold (generation-matched) and re-observe idle so
-      // the post-upgrade compact gets its full debounce even without a new
-      // screen event. Failure terminals keep the hold (TTL/next begin/exit).
+      // Codex auto-upgrade reached a terminal state (verified-ready or failed):
+      // release the verification-gated hold (generation-monotonic). Only the
+      // verified-ready terminal re-observes idle to re-arm immediately; a failed
+      // upgrade leaves recovery to the next /restart or worker-exit path.
       const released = autoCompactCoordinator.releaseArmHold(
         ds.session.sessionId, 'settled', context.workerGeneration,
       );
-      if (released) observeAutoCompact(ds, 'idle');
+      if (released && context.outcome === 'verified_ready') observeAutoCompact(ds, 'idle');
     },
     onTransferDetach(ds, context) {
       // Routing transfer retirement bypasses onWorkerExit and persistent detach

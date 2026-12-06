@@ -923,6 +923,54 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     h.coordinator.observe(h.observation);
     expect(vi.getTimerCount()).toBe(1);
   });
+
+  it('cancelArm clears a matching-owner hold even when the arm generation differs (R12 P2-1)', () => {
+    const h = makeTeardownHarness({ generation: 1 });
+    h.coordinator.observe(h.observation); // gen-1 arm (state.generation = 1)
+    // Gen-2 restart establishes a hold before its first idle observation.
+    h.coordinator.holdArm('s1', 'restart-begin:gen2', 2, 'prompt_ready');
+    expect(vi.getTimerCount()).toBe(1); // hold TTL only
+    // Gen-2 worker exit token mismatches the stale gen-1 ARM but matches the
+    // hold owner: the hold must be cleared independently of the arm guard.
+    h.coordinator.cancelArm('s1', 2);
+    const obsGen2: AutoCompactObservation = { ...h.observation, workerGeneration: 2 };
+    h.coordinator.observe(obsGen2);
+    expect(vi.getTimerCount()).toBe(1); // gen-2 arm armed after hold release
+  });
+
+  it('TTL replay refreshes the cached observation generation from the live reader (R12 P2-2)', () => {
+    const h = makeTeardownHarness({ generation: 1 });
+    // The cached gen-1 observation reads the live generation, now gen-2.
+    (h.observation as AutoCompactObservation).readCurrentWorkerGeneration = () => 2;
+    h.coordinator.observe(h.observation); // caches gen-1 obs with live reader
+    h.coordinator.holdArm('s1', 'gen2-hold', 2, 'prompt_ready');
+    vi.advanceTimersByTime(AUTO_COMPACT_RESTART_HOLD_MAX_MS + 1); // TTL replay
+    vi.advanceTimersByTime(5_000); // replayed arm fires with refreshed gen
+    expect(h.trigger).toHaveBeenCalledTimes(1); // not fenced as generation_superseded
+  });
+
+  it('prompt_ready release from a newer replacement generation clears an older hold (cold refork, R12 P2-3)', () => {
+    const h = makeTeardownHarness();
+    // Workerless restart binds the pre-fork generation 4; forkWorker reserves gen 5.
+    h.coordinator.holdArm('s1', 'workerless-restart', 4, 'prompt_ready');
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 5)).toBe(true);
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it('failed-upgrade terminal release lets a same-gen recovery restart use prompt_ready (R12 P2-4)', () => {
+    const h = makeTeardownHarness();
+    // Failed upgrade episode's verification-gated hold (owner gen1, settled).
+    h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade', 1, 'settled');
+    // Worker emits cli_restart_settled outcome=failed at the terminal; daemon
+    // releases the settled hold (generation-monotonic).
+    expect(h.coordinator.releaseArmHold('s1', 'settled', 1)).toBe(true);
+    // A new ordinary recovery /restart begins same generation, prompt_ready class.
+    h.coordinator.holdArm('s1', 'restart-begin:slash', 1, 'prompt_ready');
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1)).toBe(true);
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(1);
+  });
 });
 
 describe('auto-compact blocker transient classification', () => {

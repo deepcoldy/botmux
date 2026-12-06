@@ -5526,6 +5526,12 @@ async function autoUpgradeCodex(target: CodexExecutable, running: CodexProcess[]
       activeRestartAttemptId = undefined;
     }
     send({ type: 'user_notify', message: `Codex 会话自动升级未完成，原会话和待处理消息已保留。请检查后在当前会话发送 /restart 重启。原因：${error instanceof Error ? error.message : String(error)}` });
+    // Terminal failure of the upgrade episode: release the verification-gated
+    // hold so the subsequent ordinary recovery /restart can arm its own
+    // prompt_ready hold. (Mid-pass verification failures throw into this same
+    // terminal catch; the per-pass begin notifications re-set holds only for
+    // passes that actually start.)
+    try { process.send?.({ type: 'cli_restart_settled', outcome: 'failed', reason: 'codex_auto_upgrade' }); } catch { /* IPC unavailable */ }
     throw error;
   } finally {
     replacementSpawnInProgress = false;

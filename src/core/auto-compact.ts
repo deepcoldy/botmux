@@ -538,13 +538,23 @@ export class AutoCompactCoordinator {
     if (!state?.restartHold) return; // released or replaced
     this.clearRestartHold(state);
     const cached = state.lastObservation;
-    if (cached?.idle) this.observe(cached);
+    if (cached?.idle) {
+      // The cached observation may carry a stale workerGeneration (e.g. a
+      // gen-1 idle cached before a gen-2 hold). Refresh it from the live
+      // generation reader so the replayed arm's fire-time fence matches.
+      const liveGeneration = cached.readCurrentWorkerGeneration?.();
+      const refreshed: AutoCompactObservation = liveGeneration !== undefined
+        ? { ...cached, workerGeneration: liveGeneration }
+        : cached;
+      this.observe(refreshed);
+    }
   }
 
   /**
    * Release a restart hold at the matching edge. `mode` selects the release
-   * class; `ownerGeneration` (when both sides define it) must match the hold
-   * owner so a stale worker's ready/settled cannot clear a newer hold.
+   * class; `ownerGeneration` must be at least the hold owner (a ready/settled
+   * edge from the same or a newer incarnation; a stale older worker's release
+   * is ignored). Returns whether a hold was cleared.
    */
   releaseArmHold(
     sessionId: string,
@@ -556,7 +566,7 @@ export class AutoCompactCoordinator {
     if (!state || !hold || hold.releaseOn !== mode) return false;
     if (ownerGeneration !== undefined
       && hold.ownerGeneration !== undefined
-      && ownerGeneration !== hold.ownerGeneration) {
+      && ownerGeneration < hold.ownerGeneration) {
       return false;
     }
     this.clearRestartHold(state);
@@ -602,27 +612,28 @@ export class AutoCompactCoordinator {
   cancelArm(sessionId: string, ownerGeneration?: number): void {
     const state = this.states.get(sessionId);
     if (!state) return;
-    if (ownerGeneration !== undefined
-      && state.generation !== undefined
-      && state.generation !== ownerGeneration) {
-      return;
-    }
-    if (state.timer) {
+    // Arm-timer ownership and hold ownership are independent: a teardown
+    // token that mismatches the ARM's generation must not remove a newer arm
+    // timer, but the same token may still clear a HOLD owned by that teardown
+    // generation (e.g. old arm gen1 + gen2 hold + gen2 exit).
+    const armOwnerMatches = ownerGeneration === undefined
+      || state.generation === undefined
+      || state.generation === ownerGeneration;
+    if (armOwnerMatches && state.timer) {
       clearTimeout(state.timer);
       state.timer = undefined;
     }
     // A worker-level teardown (worker exit / sweep suspension / transfer
-    // detach) ends a restart hold only when the token matches the HOLD owner;
-    // a stale worker's teardown must not clear a newer generation's hold.
+    // detach) ends a restart hold when the token is at least the hold owner;
+    // a stale older worker's teardown must not clear a newer generation hold.
     if (state.restartHold) {
       const holdOwner = state.restartHold.ownerGeneration;
-      if (ownerGeneration === undefined || holdOwner === undefined || holdOwner === ownerGeneration) {
-        this.clearRestartHold(state);
-      }
+      const holdMatches = ownerGeneration === undefined
+        || holdOwner === undefined
+        || ownerGeneration >= holdOwner;
+      if (holdMatches) this.clearRestartHold(state);
     }
-    // The busy/teardown edge ends this idle arm's chain; the next idle
-    // observation arms a fresh debounce and a fresh retry budget.
-    state.attempt = 0;
+    if (armOwnerMatches) state.attempt = 0;
   }
 
   private scheduleCheck(
