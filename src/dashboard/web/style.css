@@ -12696,6 +12696,9 @@ button.contrast:hover { background: var(--danger-soft); border-color: var(--dang
 }
 .toggle-tx small:hover { color: var(--muted); }
 .toggle-tx small.open { -webkit-line-clamp: unset; color: var(--muted); }
+.bot-defaults-page [data-wd-worktree-notify-row] { padding-left: 24px; }
+.bot-defaults-page [data-wd-worktree-notify-row][hidden] { display: none; }
+.bot-defaults-page [data-wd-worktree-notify-row] small { -webkit-line-clamp: unset; }
 .streaming-card-pin-toggle {
   display: grid;
   gap: 6px;

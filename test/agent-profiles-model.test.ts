@@ -39,6 +39,28 @@ const fullAgent: AgentSectionsConfig = {
 };
 
 describe('agent profile normalization', () => {
+  it('preserves an omitted notice preference for legacy profiles and carries explicit values through normalization and push', () => {
+    const workspace = { mode: 'default' as const, workingDir: '/repo', autoWorktree: true };
+    const legacy = normalizeAgentInput({ name: 'legacy', workspace });
+    expect(legacy.ok).toBe(true);
+    if (!legacy.ok) return;
+    expect(legacy.value.workspace).not.toHaveProperty('autoWorktreeNotify');
+    expect(agentPushRequests(legacy.value, 'cli_a')[0].body).not.toHaveProperty('autoWorktreeNotify');
+    expect(diffAgentSections(legacy.value, bot({ defaultWorkingDirAutoWorktree: true, defaultWorkingDirAutoWorktreeNotify: false }))).toEqual([]);
+    for (const enabled of [true, false]) {
+      const result = normalizeAgentInput({ name: 'explicit', workspace: { ...workspace, autoWorktreeNotify: enabled } });
+      expect(result.ok).toBe(true);
+      if (!result.ok) continue;
+      expect(result.value.workspace?.autoWorktreeNotify).toBe(enabled);
+      expect(agentPushRequests(result.value, 'cli_a')[0].body.autoWorktreeNotify).toBe(enabled);
+      const current = bot({ defaultWorkingDirAutoWorktree: true, defaultWorkingDirAutoWorktreeNotify: !enabled });
+      expect(diffAgentSections(result.value, current).map(diff => diff.field)).toEqual(['autoWorktreeNotify']);
+      expect(diffAgentSections(result.value, { ...current, defaultWorkingDirAutoWorktreeNotify: enabled })).toEqual([]);
+      expect(botSectionValues({ ...current, defaultWorkingDirAutoWorktreeNotify: enabled }).workspace.autoWorktreeNotify).toBe(enabled);
+    }
+    expect(normalizeAgentInput({ name: 'invalid', workspace: { ...workspace, autoWorktreeNotify: 'false' } }))
+      .toEqual({ ok: false, error: 'workspace:invalid_auto_worktree_notify' });
+  });
   it('keeps backend choices aligned with the daemon editable backend list', () => {
     expect([...AGENT_BACKEND_TYPES]).toEqual([...EDITABLE_BACKEND_TYPES]);
   });
@@ -106,11 +128,11 @@ describe('agent profile normalization', () => {
 
 describe('bot projection and drift', () => {
   it('projects the three working-dir shapes the bot config page uses', () => {
-    expect(botSectionValues(bot()).workspace).toEqual({ mode: 'default', workingDir: '/repo', autoWorktree: false });
+    expect(botSectionValues(bot()).workspace).toEqual({ mode: 'default', workingDir: '/repo', autoWorktree: false, autoWorktreeNotify: true });
     expect(botSectionValues(bot({ defaultOncall: { enabled: true, workingDir: '/oncall' }, defaultWorkingDir: null })).workspace)
-      .toEqual({ mode: 'oncall', workingDir: '/oncall', autoWorktree: false });
+      .toEqual({ mode: 'oncall', workingDir: '/oncall', autoWorktree: false, autoWorktreeNotify: true });
     expect(botSectionValues(bot({ defaultWorkingDir: null, defaultOncall: { enabled: false, workingDir: '/kept-for-roundtrip' } })).workspace)
-      .toEqual({ mode: 'off', workingDir: '', autoWorktree: false });
+      .toEqual({ mode: 'off', workingDir: '', autoWorktree: false, autoWorktreeNotify: true });
   });
 
   it('prefers the wrapper-aware selection key over the bare cliId', () => {

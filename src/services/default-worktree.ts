@@ -195,6 +195,9 @@ export async function maybeCreateDefaultWorktree(
   }
   // Decided ONCE, before any await, from the session's frozen snapshot.
   const failClosed = !ctx.force && autoWorktreeMustFailClosed(larkAppId, ctx.sandboxSnapshot);
+  // Freeze the presentation preference before any await. Explicit commands keep
+  // their feedback; only normal automatic progress/success notices are optional.
+  const notifyProgress = ctx.force || getBot(larkAppId).config.defaultWorkingDirAutoWorktreeNotify !== false;
   const notify = async (msg: string) => {
     if (!ctx.notify) return;
     try { await ctx.notify(msg); } catch { /* notices are best-effort — never fail a session start */ }
@@ -219,7 +222,7 @@ export async function maybeCreateDefaultWorktree(
     return { dir: baseDir };
   }
 
-  await notify(t('worktree.auto_creating', undefined, ctx.locale));
+  if (notifyProgress) await notify(t('worktree.auto_creating', undefined, ctx.locale));
   try {
     const slug = ctx.branch ? undefined : await worktreeSlugFromContextAI(ctx.title, ctx.prompt);
     const createOpts = {
@@ -253,7 +256,7 @@ export async function maybeCreateDefaultWorktree(
         await notify(t('card.repo.riff_worktree_push_failed', { branch: creation.branch, error: perr }, ctx.locale));
       }
     }
-    await notify(t('worktree.auto_created', {
+    if (notifyProgress) await notify(t('worktree.auto_created', {
       path: creation.path, branch: creation.branch, base: creation.baseRef,
     }, ctx.locale));
     return { dir: creation.path };

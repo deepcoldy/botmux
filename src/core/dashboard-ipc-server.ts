@@ -13308,10 +13308,12 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
   // current mode from (defaultOncall.enabled ? oncall : defaultWorkingDir ? default : off).
   let defaultWorkingDir: string | null = null;
   let defaultWorkingDirAutoWorktree = false;
+  let defaultWorkingDirAutoWorktreeNotify = true;
   try {
     const cfg = getBot(cachedLarkAppId).config;
     if (typeof cfg.defaultWorkingDir === 'string' && cfg.defaultWorkingDir.trim()) defaultWorkingDir = cfg.defaultWorkingDir;
     defaultWorkingDirAutoWorktree = cfg.defaultWorkingDirAutoWorktree === true;
+    defaultWorkingDirAutoWorktreeNotify = cfg.defaultWorkingDirAutoWorktreeNotify !== false;
   } catch { /* none */ }
   // 展示名编辑框数据：displayName = 自定义备注名（null = 未设，跟随飞书名称）；
   // larkBotName = 飞书探测到的应用名（供 placeholder /「恢复默认」提示用）。
@@ -13367,6 +13369,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     schedulePreconditionFileRoot: schedulePreconditionTrustedFilesRoot(),
     defaultWorkingDir,
     defaultWorkingDirAutoWorktree,
+    defaultWorkingDirAutoWorktreeNotify,
     // 「自动绑定机会已用过」的群数（含已解绑 / 切模式释放的），不是当前绑定数；
     // 当前绑定数是 oncallChatCount。
     autoboundChatCount: autoboundChats.length,
@@ -16815,7 +16818,7 @@ ipcRoute('POST', '/api/bot-config/reload', requireBoundBot(async (_req, res) => 
 // effectiveDefaultWorkingDir 优先用 defaultWorkingDir → UI 与实际目录背离；PR #311 Codex 评审）。
 // next-session 生效（运行中会话需 /restart）。
 ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) => {
-  const body = await readJsonBodyOrBadJson<{ mode?: unknown; workingDir?: unknown; autoWorktree?: unknown }>(req, res);
+  const body = await readJsonBodyOrBadJson<{ mode?: unknown; workingDir?: unknown; autoWorktree?: unknown; autoWorktreeNotify?: unknown }>(req, res);
   if (body === BAD_JSON) return;
 
   const mode = body.mode;
@@ -16825,6 +16828,9 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
   const workingDir = typeof body.workingDir === 'string' ? body.workingDir.trim() : '';
   // 「仅默认目录」模式下的「自动创建 worktree」开关；其余模式 setWorkingDirMode 会强制清掉。
   const autoWorktree = body.autoWorktree === true;
+  if (body.autoWorktreeNotify !== undefined && typeof body.autoWorktreeNotify !== 'boolean') {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_auto_worktree_notify' });
+  }
 
   // 非「关闭」模式必须给一个真实存在的目录。
   let resolvedPath = '';
@@ -16835,12 +16841,13 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
     resolvedPath = v.resolvedPath;
   }
 
-  const r = await oncallStore.setWorkingDirMode(cachedLarkAppId, mode, workingDir, autoWorktree);
+  const r = await oncallStore.setWorkingDirMode(cachedLarkAppId, mode, workingDir, autoWorktree, body.autoWorktreeNotify);
   if (!r.ok) return jsonRes(res, 400, r);
   return jsonRes(res, 200, {
     ok: true, mode,
     defaultWorkingDir: r.defaultWorkingDir,
     defaultWorkingDirAutoWorktree: r.defaultWorkingDirAutoWorktree,
+    defaultWorkingDirAutoWorktreeNotify: r.defaultWorkingDirAutoWorktreeNotify,
     defaultOncall: r.defaultOncall,
     resolvedPath: resolvedPath || undefined,
   });

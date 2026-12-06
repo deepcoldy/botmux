@@ -3,7 +3,7 @@
  *
  * Run: pnpm vitest run test/oncall-store.test.ts
  */
-import { mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { promises as fsp, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -38,6 +38,7 @@ describe('default-oncall store persistence', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     registry.__testOnly_resetBotRegistry();
     vi.useRealTimers();
     vi.unstubAllEnvs();
@@ -389,6 +390,84 @@ describe('default-oncall store persistence', () => {
   });
 
   // ── setWorkingDirMode: leaving oncall mode releases auto-bound chats ─────────
+  it('persists silent worktree creation, preserves it for older callers and mode changes, and reloads it', async () => {
+    writeConfig({});
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    expect(registry.getBot('app_default').config.defaultWorkingDirAutoWorktreeNotify).toBeUndefined();
+    const saved = await store.setWorkingDirMode('app_default', 'default', '/repos/dwd', true, false);
+    expect(saved).toMatchObject({ ok: true, defaultWorkingDirAutoWorktreeNotify: false });
+    expect(readConfig().defaultWorkingDirAutoWorktreeNotify).toBe(false);
+    expect(registry.getBot('app_default').config.defaultWorkingDirAutoWorktreeNotify).toBe(false);
+    for (const mode of ['oncall', 'off', 'default'] as const) {
+      await store.setWorkingDirMode('app_default', mode, '/repos/changed', true);
+      expect(readConfig().defaultWorkingDirAutoWorktreeNotify).toBe(false);
+    }
+    registry.__testOnly_resetBotRegistry();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    expect(registry.getBot('app_default').config.defaultWorkingDirAutoWorktreeNotify).toBe(false);
+    const enabled = await store.setWorkingDirMode('app_default', 'default', '/repos/dwd', true, true);
+    expect(enabled).toMatchObject({ ok: true, defaultWorkingDirAutoWorktreeNotify: true });
+    expect(readConfig()).not.toHaveProperty('defaultWorkingDirAutoWorktreeNotify');
+    expect(registry.getBot('app_default').config.defaultWorkingDirAutoWorktreeNotify).toBeUndefined();
+  });
+
+  it('keeps disk and live workspace settings on the latest save when an earlier lock close returns late', async () => {
+    writeConfig({});
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    let closing!: () => void;
+    const lockReleased = new Promise<void>(resolve => { closing = resolve; });
+    const open = fsp.open;
+    let delayed = false;
+    vi.spyOn(fsp, 'open').mockImplementation(async (...args: Parameters<typeof fsp.open>) => {
+      const handle = await open(...args);
+      if (String(args[0]) === `${configPath}.lock` && args[1] === 'wx' && !delayed) {
+        delayed = true;
+        const close = handle.close.bind(handle);
+        handle.close = async () => {
+          await close();
+          closing();
+          await new Promise<void>(resolve => setTimeout(resolve, 1000));
+        };
+      }
+      return handle;
+    });
+    const first = store.setWorkingDirMode('app_default', 'default', '/first', true, false);
+    await lockReleased;
+    const second = await store.setWorkingDirMode('app_default', 'oncall', '/second', false, true);
+    expect(second.ok).toBe(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect((await first).ok).toBe(true);
+    const live = registry.getBot('app_default').config;
+    const saved = readConfig();
+    expect(live.defaultWorkingDirAutoWorktreeNotify).toBe(saved.defaultWorkingDirAutoWorktreeNotify);
+    expect(live.defaultWorkingDir).toBe(saved.defaultWorkingDir);
+    expect(live.defaultWorkingDirAutoWorktree).toBe(saved.defaultWorkingDirAutoWorktree);
+    expect(live.defaultOncall).toEqual(saved.defaultOncall);
+    expect(live.defaultOncall).toMatchObject({ enabled: true, workingDir: '/second' });
+  });
+
+  it('keeps live settings unchanged when persistence fails and can save again', async () => {
+    writeConfig({ defaultWorkingDir: '/before', defaultWorkingDirAutoWorktreeNotify: false });
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    const before = readConfig();
+    const rename = fsp.rename;
+    let failed = false;
+    vi.spyOn(fsp, 'rename').mockImplementation(async (from, to) => {
+      if (String(to) === configPath && !failed) {
+        failed = true;
+        throw new Error('disk unavailable');
+      }
+      return rename(from, to);
+    });
+    await expect(store.setWorkingDirMode('app_default', 'default', '/after', true, true)).rejects.toThrow('disk unavailable');
+    expect(readConfig()).toEqual(before);
+    expect(registry.getBot('app_default').config).toMatchObject({ defaultWorkingDir: '/before', defaultWorkingDirAutoWorktreeNotify: false });
+    vi.mocked(fsp.rename).mockImplementation(rename);
+    expect((await store.setWorkingDirMode('app_default', 'default', '/after', true, true)).ok).toBe(true);
+    expect(registry.getBot('app_default').config.defaultWorkingDir).toBe('/after');
+    expect(registry.getBot('app_default').config.defaultWorkingDirAutoWorktreeNotify).toBeUndefined();
+  });
+
   it('setWorkingDirMode default releases auto-bound chats but keeps manually bound chats', async () => {
     writeConfig({
       oncallChats: [
