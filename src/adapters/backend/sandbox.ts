@@ -1,4 +1,4 @@
-import { executableLinks } from '../../utils/executable-links.js';
+import { executableDirectoryPath, executableLinks } from '../../utils/executable-links.js';
 /**
  * Linux file sandbox: bwrap DIRECT mode (fs-policy three-tier whitelist).
  *
@@ -30,7 +30,7 @@ import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
-import { accessForPath, compileToBwrap, relocateSymlinkedBaselineRules, type FsPolicy, type FsRule } from '../cli/fs-policy.js';
+import { accessForPath, compileToBwrap, mergeFsRules, relocateSymlinkedBaselineRules, type FsPolicy, type FsRule } from '../cli/fs-policy.js';
 import { bwrapExecutable, bwrapNamespaceDocUrl, classifyBwrapNamespaceFailure, type BwrapNamespaceFailure } from '../../core/system-bwrap.js';
 import { CA_BUNDLE_ENV_KEYS, PROXY_ENV_KEYS } from '../../utils/child-env.js';
 import { isStandaloneBinary } from '../../core/self-spawn.js';
@@ -1408,7 +1408,15 @@ export function prepareDirectSandbox(opts: {
   for (const link of executableLinks([...(opts.extraExecEntries ?? []), ...(opts.trustedBotmuxCommandPaths ?? [])])) {
     if (!symlinks.some(existing => existing.path === link.path)) symlinks.push(link);
   }
-  const policy: FsPolicy = { ...opts.policy, rules: relocated.rules };
+  const directoryAliases = symlinks.filter(link => {
+    try { return statSync(link.path).isDirectory(); } catch { return false; }
+  });
+  // Lexical host-tool roots can be shallower than their canonical aliases.
+  // Bind only canonical destinations, then merge/sort again so a later parent
+  // bind cannot re-expose an earlier deny through the alternate spelling.
+  const policy: FsPolicy = { ...opts.policy, rules: mergeFsRules(relocated.rules.map(rule => ({
+    ...rule, path: executableDirectoryPath(rule.path, directoryAliases),
+  }))) };
   if (opts.bytedcliBroker) {
     policy.rules = policy.rules.filter(rule => {
       if (rule.access !== 'readOnly' || !opts.policy.protectedReadOnlyPaths?.includes(rule.path)) return true;
