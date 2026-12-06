@@ -1,4 +1,4 @@
-import { findQoderBuiltinModel, resolveQoderModelId } from './qoder-models.js';
+import { findQoderBuiltinModel, resolveQoderModelId } from './qoder-model-catalog.js';
 
 export const CODEX_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
 /** Common verified effort levels honored by both Antigravity terminal and ACP. */

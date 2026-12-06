@@ -3213,7 +3213,12 @@ export async function handleCommand(
         const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
         const effortCommand = parseEffortTaskCommand(message.content);
         if (!effortCommand) {
-          await sessionReply(rootId, t(cliId === 'atomcode' ? 'cmd.effort.atomcode_usage' : 'cmd.effort.usage', undefined, loc));
+          const usageKey = cliId === 'atomcode'
+            ? 'cmd.effort.atomcode_usage'
+            : cliId === 'qodercli'
+              ? 'cmd.effort.qoder_usage'
+              : 'cmd.effort.usage';
+          await sessionReply(rootId, t(usageKey, undefined, loc));
           break;
         }
         const { effort, task } = effortCommand;
@@ -3273,7 +3278,9 @@ export async function handleCommand(
             ? 'cmd.effort.invalid_without_choices'
             : result.status === 'unavailable' && cliId === 'atomcode'
               ? 'cmd.effort.atomcode_unavailable'
-              : `cmd.effort.${result.status}`;
+              : result.status === 'unavailable' && cliId === 'qodercli'
+                ? 'cmd.effort.qoder_unavailable'
+                : `cmd.effort.${result.status}`;
         try {
           await sessionReply(rootId, t(replyKey, {
             effort, choices: result.choices?.join(', ') ?? '',

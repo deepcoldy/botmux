@@ -1,5 +1,5 @@
 import type { CliId } from './types.js';
-import { QODER_MODEL_CHOICES } from '../../services/qoder-models.js';
+import { QODER_MODEL_CHOICES } from '../../services/qoder-model-catalog.js';
 
 /** Static model metadata shared by adapters and the Dashboard.
  * Keep this module free of adapter construction, executable lookup and I/O:

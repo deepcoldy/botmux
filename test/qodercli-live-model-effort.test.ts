@@ -36,6 +36,7 @@ import {
   updateQoderEffort,
 } from '../src/core/worker-pool.js';
 import { handleCommand } from '../src/core/command-handler.js';
+import { classifySlash } from '../src/core/command-router.js';
 import { sessionKey } from '../src/core/types.js';
 import { ProgramStatusFramingStream, type ProgramStatusEvent } from '../src/utils/program-status-parser.js';
 import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
@@ -990,5 +991,45 @@ describe('worker-pool & command-handler live zero-restart Qoder /modelpin and /e
     worker2.emit('disconnect');
     expect(await pConfig).toEqual({ status: 'error' });
     expect(isSessionEffortChangeInFlight(ds2)).toBe(false);
+  });
+});
+
+// 评审增量回归：/effort 的 schema cliId 门控必须包含 qodercli。否则路由器把
+// `/effort low` 判成 forward/unknown_slash 当普通正文注入，command-handler 里的
+// qoder 热切分支在真实飞书入口不可达（直接调 handleCommand 的用例发现不了这层）。
+describe('Qoder /effort router registration (review regression)', () => {
+  function route(text: string, cliId: string) {
+    return classifySlash({
+      cliId,
+      text,
+      context: 'thread',
+      phase: {} as any,
+      // qodercli 在 NO_RAW_PASSTHROUGH_CLI_IDS 内，resolvePassthroughCommands 对它返回空集。
+      passthrough: new Set<string>(),
+      coldStartPassthrough: new Set<string>(),
+      senderIsBot: false,
+      acceptSlashFromBots: true,
+    } as any);
+  }
+
+  it('routes /effort levels on qodercli to the daemon handler with existing_only policy', () => {
+    for (const text of ['/effort low', '/effort medium', '/effort high', '/effort xhigh', '/effort max']) {
+      const decision = route(text, 'qodercli');
+      expect(decision.kind, text).toBe('daemon');
+      if (decision.kind === 'daemon') {
+        expect(decision.cmd, text).toBe('/effort');
+        expect(decision.sessionPolicy, text).toBe('existing_only');
+      }
+    }
+  });
+
+  it('keeps /effort on codex/atomcode and the global /modelpin command on qodercli', () => {
+    expect(route('/effort high', 'codex')).toMatchObject({ kind: 'daemon', cmd: '/effort' });
+    expect(route('/effort high', 'atomcode')).toMatchObject({ kind: 'daemon', cmd: '/effort' });
+    expect(route('/modelpin GLM-5.4', 'qodercli')).toMatchObject({ kind: 'daemon', cmd: '/modelpin' });
+  });
+
+  it('still forwards an unregistered /qoder-* token as unknown_slash', () => {
+    expect(route('/qoder-xyz', 'qodercli')).toMatchObject({ kind: 'forward', reason: 'unknown_slash' });
   });
 });
