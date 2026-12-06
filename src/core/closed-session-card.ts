@@ -127,13 +127,16 @@ export function buildClosedSessionCard(
             session,
             initConfig: live?.initConfig,
             cliId: closedCliId,
-            botReadIsolation: live?.initConfig
-              ? live.initConfig.readIsolation
-              : botCfg.readIsolation,
+            // Always pass the live bot fallback; the resolver honors an explicit
+            // initConfig.readIsolation:false precedence itself.
+            botReadIsolation: botCfg.readIsolation,
             botWrapperCli: botCfg.wrapperCli,
             sessionDataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
             env: configuredEnv,
             envUnset: live?.initConfig?.envUnset ?? botCfg.envUnset,
+            // Probes must use the same id/cwd the printed resume command uses.
+            cliSessionIdOverride: session.cliSessionId,
+            workingDirOverride: live?.workingDir ?? session.workingDir,
           })
         : undefined;
       // No valid target in either the isolated or legacy host store: do not

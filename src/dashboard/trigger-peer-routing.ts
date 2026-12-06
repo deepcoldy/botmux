@@ -1,4 +1,5 @@
-import type { EntryAgent } from '../core/entry-agent.js';
+import { requiresTemplateProtocol } from '../core/agent-template-selector.js';
+import type { ConnectorAgent } from '../core/agent-template-selector.js';
 import type { DurablePeerEndpoint, createDurablePeerEndpointRegistry } from '../services/durable-peer-endpoint.js';
 import {
   forwardTriggerResultQueryToPeer,
@@ -35,7 +36,7 @@ export interface TriggerPeerRouterDeps {
     request: TriggerRequest,
     logContext?: TriggerDispatchLogContext,
     webhookUser?: { email: string; credentialProof?: string },
-    connectorAgent?: EntryAgent,
+    connectorAgent?: ConnectorAgent,
   ) => Promise<{ status: number; body: TriggerResponse }>;
   snapshotCacheTtlMs?: number;
   maxForwardAttempts?: number;
@@ -49,7 +50,7 @@ export interface TriggerPeerDispatchInput {
   allowOwnerActor: boolean;
   logContext?: TriggerDispatchLogContext;
   webhookUser?: { email: string; credentialProof?: string };
-  connectorAgent?: EntryAgent;
+  connectorAgent?: ConnectorAgent;
   signal?: AbortSignal;
 }
 
@@ -69,6 +70,7 @@ export interface TriggerPeerResultQueryOutcome {
 export interface TriggerPeerRouter {
   dispatch(input: TriggerPeerDispatchInput): Promise<TriggerPeerDispatchResult>;
   queryTriggerResult(input: {
+    expectedBotId?: string;
     sessionId: string;
     triggerId?: string;
     signal?: AbortSignal;
@@ -150,7 +152,7 @@ export function createTriggerPeerRouter(deps: TriggerPeerRouterDeps): TriggerPee
   };
 
   const buildPayload = (input: TriggerPeerDispatchInput): PeerTriggerForwardPayload => ({
-    version: 1,
+    version: requiresTemplateProtocol(input.connectorAgent) ? 2 : 1,
     type: 'botmux.peer.trigger',
     request: input.request,
     allowOwnerActor: input.allowOwnerActor,
@@ -207,6 +209,7 @@ export function createTriggerPeerRouter(deps: TriggerPeerRouterDeps): TriggerPee
     isLocalDraining,
 
     async queryTriggerResult(input: {
+      expectedBotId?: string;
       sessionId: string;
       triggerId?: string;
       signal?: AbortSignal;
@@ -222,7 +225,7 @@ export function createTriggerPeerRouter(deps: TriggerPeerRouterDeps): TriggerPee
       if (deps.terminalRoute) {
         try {
           const route = await deps.terminalRoute.resolveSession(sid, localReplicaId);
-          if (route) {
+          if (route && (!input.expectedBotId || route.larkAppId === input.expectedBotId)) {
             ownerKnown = true;
             botId = route.larkAppId;
             ownerPeer = await resolvePeerForTerminalRoute(route);
@@ -235,7 +238,7 @@ export function createTriggerPeerRouter(deps: TriggerPeerRouterDeps): TriggerPee
       if (!ownerPeer) {
         try {
           const triggerOwner = await deps.peerEndpoints.resolveTriggerSessionOwner(sid, localReplicaId);
-          if (triggerOwner) {
+          if (triggerOwner && (!input.expectedBotId || triggerOwner.larkAppId === input.expectedBotId)) {
             ownerKnown = true;
             botId = triggerOwner.larkAppId;
             if (triggerOwner.revision !== undefined) {

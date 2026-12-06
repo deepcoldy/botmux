@@ -1,3 +1,4 @@
+import { agentCommand } from './mention-entry-agent.js';
 import { redactProtectedLarkEvent } from './protected-event.js';
 import { OwnerGroupFollowStore } from '../../services/owner-group-follow-store.js';
 import { canInviterTalkToMeeting } from '../../services/vc-meeting-inviter-access.js';
@@ -8490,10 +8491,16 @@ export function createLarkEventDispatcherRuntime(
         //     冲本 bot 来的，所以用 commandLeadsMessage 放行（见其定义处）。
         //   • 只认普通群顶层（regular-group-*）：话题群（topic-chat）与话题内回复
         //     （real-thread）各有自己的续话规则，不该被一条裸命令另开一路。
+        const aliasBot = getBot(larkAppId);
+        const aliasCommand = isAllowed && isControlCommand && aliasBot.config.agentAliases?.length && data.sender?.sender_type === 'user'
+          ? agentCommand(data, larkAppId, aliasBot.botOpenId) : undefined;
+        const boundAlias = aliasCommand && aliasBot.config.agentAliases?.some(item => item.alias === aliasCommand.alias)
+          ? '/agent_' + aliasCommand.alias : undefined;
+        const triggerToken = boundAlias ?? triggeredCommand;
         const commandTriggerCandidate = !crossChatFollowUp && isAllowed
-          && (routingSource === 'regular-group-chat' || routingSource === 'regular-group-thread')
-          && triggeredCommand
-          ? matchCommandTrigger(larkAppId, chatId, triggeredCommand, resolvePassthroughCommands(larkAppId))
+          && (boundAlias || routingSource === 'regular-group-chat' || routingSource === 'regular-group-thread')
+          && triggerToken
+          ? matchCommandTrigger(larkAppId, chatId, triggerToken, resolvePassthroughCommands(larkAppId))
           : undefined;
         const commandTriggerEntry = commandTriggerCandidate && !(await commandYieldsToMention())
           ? commandTriggerCandidate

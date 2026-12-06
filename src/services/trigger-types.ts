@@ -178,6 +178,7 @@ export type TriggerErrorCode =
   | 'daemon_offline'
   | 'daemon_upgrade_required'
   | 'dry_run'
+  | 'agent_template_conflict'
   | 'idempotency_conflict'
   | 'invalid_signature'
   | 'chat_not_allowed'

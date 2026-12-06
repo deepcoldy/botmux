@@ -6399,6 +6399,7 @@ function WorkingDirSection(props: {
   const [mode, setMode] = useState(initial.mode);
   const [workingDir, setWorkingDir] = useState(initial.workingDir);
   const [autoWorktree, setAutoWorktree] = useState(bot.defaultWorkingDirAutoWorktree === true);
+  const [autoWorktreeNotify, setAutoWorktreeNotify] = useState(bot.defaultWorkingDirAutoWorktreeNotify !== false);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
 
@@ -6407,11 +6408,13 @@ function WorkingDirSection(props: {
     setMode(next.mode);
     setWorkingDir(next.workingDir);
     setAutoWorktree(bot.defaultWorkingDirAutoWorktree === true);
+    setAutoWorktreeNotify(bot.defaultWorkingDirAutoWorktreeNotify !== false);
   }, [
     bot.defaultOncall?.enabled,
     bot.defaultOncall?.workingDir,
     bot.defaultWorkingDir,
     bot.defaultWorkingDirAutoWorktree,
+    bot.defaultWorkingDirAutoWorktreeNotify,
   ]);
 
   async function save(): Promise<void> {
@@ -6427,15 +6430,27 @@ function WorkingDirSection(props: {
         mode,
         workingDir: dir,
         autoWorktree: nextAutoWorktree,
+        autoWorktreeNotify,
       }),
       setStatus,
       setBusy,
       saved: body => `${tr('botDefaults.workingDirSaved')}${body.resolvedPath ? ` → ${body.resolvedPath}` : ''}`,
-      onSaved: body => patchBot(providerBotKey(bot), {
-        defaultOncall: body.defaultOncall ?? bot.defaultOncall,
-        defaultWorkingDir: body.defaultWorkingDir ?? null,
-        defaultWorkingDirAutoWorktree: body.defaultWorkingDirAutoWorktree === true,
-      }),
+      onSaved: body => {
+        const confirmedNotify = typeof body.defaultWorkingDirAutoWorktreeNotify === 'boolean'
+          ? body.defaultWorkingDirAutoWorktreeNotify : undefined;
+        // Older daemons ignore the new request field. A plain directory save
+        // remains compatible, but changing notices must not report false success.
+        if (autoWorktreeNotify !== (bot.defaultWorkingDirAutoWorktreeNotify !== false)
+          && confirmedNotify !== autoWorktreeNotify) {
+          throw new Error(tr('botDefaults.autoWorktreeNotifyUnconfirmed'));
+        }
+        patchBot(providerBotKey(bot), {
+          defaultOncall: body.defaultOncall ?? bot.defaultOncall,
+          defaultWorkingDir: body.defaultWorkingDir ?? null,
+          defaultWorkingDirAutoWorktree: body.defaultWorkingDirAutoWorktree === true,
+          defaultWorkingDirAutoWorktreeNotify: confirmedNotify ?? autoWorktreeNotify,
+        });
+      },
     });
   }
 
@@ -6448,11 +6463,13 @@ function WorkingDirSection(props: {
         mode={mode}
         workingDir={workingDir}
         autoWorktree={autoWorktree}
+        autoWorktreeNotify={autoWorktreeNotify}
         disabled={busy}
         onChange={patch => {
           if (patch.mode !== undefined) setMode(patch.mode);
           if (patch.workingDir !== undefined) setWorkingDir(patch.workingDir);
           if (patch.autoWorktree !== undefined) setAutoWorktree(patch.autoWorktree);
+          if (patch.autoWorktreeNotify !== undefined) setAutoWorktreeNotify(patch.autoWorktreeNotify);
         }}
       >
         <div className="bd-mode-group-side"><StatusSpan status={status} attr={{ 'data-status': '' }} /></div>
@@ -6480,8 +6497,9 @@ export function WorkingDirModeFields(props: {
   mode: WorkingDirMode;
   workingDir: string;
   autoWorktree: boolean;
+  autoWorktreeNotify?: boolean;
   disabled?: boolean;
-  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; autoWorktree?: boolean }): void;
+  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; autoWorktree?: boolean; autoWorktreeNotify?: boolean }): void;
   /** 模式组标题行右侧的附加内容（如保存状态）。 */
   children?: ReactNode;
 }) {
@@ -6534,6 +6552,14 @@ export function WorkingDirModeFields(props: {
         <input type="checkbox" data-input="autoWorktree" checked={autoWorktree} disabled={disabled} onChange={event => props.onChange({ autoWorktree: event.currentTarget.checked })} />
         <span className="switch" aria-hidden="true" />
         <span className="toggle-tx"><strong><FieldTitle help={tr('botDefaults.autoWorktreeHelp')}>{tr('botDefaults.autoWorktree')}</FieldTitle></strong></span>
+      </label>:null}
+      {props.supportsAutoWorktree!==false?<label className="toggle-row" data-wd-worktree-notify-row hidden={mode !== 'default' || !autoWorktree}>
+        <input type="checkbox" data-input="autoWorktreeNotify" checked={props.autoWorktreeNotify !== false} disabled={disabled} onChange={event => props.onChange({ autoWorktreeNotify: event.currentTarget.checked })} />
+        <span className="switch" aria-hidden="true" />
+        <span className="toggle-tx">
+          <strong><FieldTitle help={tr('botDefaults.autoWorktreeNotifyHelp')}>{tr('botDefaults.autoWorktreeNotify')}</FieldTitle></strong>
+          <small>{tr(props.autoWorktreeNotify === undefined ? 'botDefaults.autoWorktreeNotifyInherited' : 'botDefaults.autoWorktreeNotifyHelp')}</small>
+        </span>
       </label>:null}
     </>
   );

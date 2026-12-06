@@ -1,3 +1,4 @@
+import type { AgentAlias } from '../core/agent-template-selector.js';
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -40,6 +41,8 @@ export interface ConnectorDefinition {
   target: {
     mode: ConnectorTargetMode;
     kind: ConnectorTargetKind;
+    agentAliases?: AgentAlias[];
+    agentAliasPath?: string;
     agent?: EntryAgent;
     botId: string;
     botIds?: string[];

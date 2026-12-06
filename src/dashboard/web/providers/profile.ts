@@ -136,10 +136,10 @@ export function botProfileFieldSupported(
   if (section === 'working-dir' && !caps.workingDirectoryModes) {
     return [
       'botDefaults.groupWorkingDir', 'botDefaults.workingDirField',
-      ...(caps.worktree ? ['botDefaults.autoWorktree'] : []),
+      ...(caps.worktree ? ['botDefaults.autoWorktree', 'botDefaults.autoWorktreeNotify'] : []),
     ].includes(key);
   }
-  if (!caps.worktree && key === 'botDefaults.autoWorktree') return false;
+  if (!caps.worktree && (key === 'botDefaults.autoWorktree' || key === 'botDefaults.autoWorktreeNotify')) return false;
   return true;
 }
 

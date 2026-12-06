@@ -1,3 +1,4 @@
+import { parseAgentAliases, parseAlias, type ConnectorAgent } from './agent-template-selector.js';
 import { resolveEntryAgent, validateEntryAgent } from './resolve-entry-agent.js';
 import { getOncallImprovementRuntime, saveOncallImprovementConfig } from '../services/oncall-improvement/runtime.js';
 import { getStrictOwnerOpenId, ownerUnionIdVerdict } from '../bot-registry.js';
@@ -11220,11 +11221,15 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
   } catch {
     return jsonRes(res, 400, { ok: false, errorCode: 'bad_json', error: 'invalid JSON body' });
   }
-  let connectorAgent: EntryAgent | undefined;
+  let connectorAgent: ConnectorAgent | undefined;
   if (connectorAgentEndpoint) {
     try {
       if (!body || typeof body !== 'object' || !('agent' in body) || !('trigger' in body)) throw new Error('configured webhook agent required');
-      connectorAgent = parseEntryAgent(body.agent);
+      const agent = body.agent;
+      const kind = agent && typeof agent === 'object' && 'kind' in agent ? agent.kind : undefined;
+      if (kind === 'template-replay-only') connectorAgent = { kind };
+      else if (kind === 'explicit-template') connectorAgent = { kind, ...parseAlias(agent) };
+      else connectorAgent = parseEntryAgent(agent);
       if (!connectorAgent) throw new Error('configured webhook agent required');
       body = body.trigger;
     } catch (error) {
@@ -11296,7 +11301,7 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
       // queued), not a request error — surface it 200 so the caller reads `state`.
       : result.state === 'failed'
         ? 200
-      : result.errorCode === 'idempotency_conflict'
+      : result.errorCode === 'idempotency_conflict' || result.errorCode === 'agent_template_conflict'
         ? 409
       : (ownerActorEndpoint || (hostFieldsEndpoint && valid.request.actor === 'owner')) && result.errorCode === 'session_not_runnable'
         ? 409
@@ -11324,6 +11329,8 @@ ipcRoute('POST', '/api/trigger/owner', requireBoundBot((req, res) => handleTrigg
 ipcRoute('POST', '/api/trigger/host', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'host'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/owner-union', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'owner-union'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/webhook-user', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'webhook-user'), unboundTriggerResponse));
+ipcRoute('POST', '/api/trigger/webhook-template', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'webhook-agent'), unboundTriggerResponse));
+ipcRoute('POST', '/api/trigger/webhook-user-template', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'webhook-user-agent'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/webhook-agent', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'webhook-agent'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/webhook-user-agent', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'webhook-user-agent'), unboundTriggerResponse));
 
@@ -13369,10 +13376,12 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
   // current mode from (defaultOncall.enabled ? oncall : defaultWorkingDir ? default : off).
   let defaultWorkingDir: string | null = null;
   let defaultWorkingDirAutoWorktree = false;
+  let defaultWorkingDirAutoWorktreeNotify = true;
   try {
     const cfg = getBot(cachedLarkAppId).config;
     if (typeof cfg.defaultWorkingDir === 'string' && cfg.defaultWorkingDir.trim()) defaultWorkingDir = cfg.defaultWorkingDir;
     defaultWorkingDirAutoWorktree = cfg.defaultWorkingDirAutoWorktree === true;
+    defaultWorkingDirAutoWorktreeNotify = cfg.defaultWorkingDirAutoWorktreeNotify !== false;
   } catch { /* none */ }
   // 展示名编辑框数据：displayName = 自定义备注名（null = 未设，跟随飞书名称）；
   // larkBotName = 飞书探测到的应用名（供 placeholder /「恢复默认」提示用）。
@@ -13428,6 +13437,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     schedulePreconditionFileRoot: schedulePreconditionTrustedFilesRoot(),
     defaultWorkingDir,
     defaultWorkingDirAutoWorktree,
+    defaultWorkingDirAutoWorktreeNotify,
     // 「自动绑定机会已用过」的群数（含已解绑 / 切模式释放的），不是当前绑定数；
     // 当前绑定数是 oncallChatCount。
     autoboundChatCount: autoboundChats.length,
@@ -15255,21 +15265,31 @@ ipcRoute('GET', '/api/entry-agent-stats', requireBoundBot(async (_req, res) => {
 
 ipcRoute('GET', '/api/feishu-mention-agent', requireBoundBot(async (_req, res) => {
   const agent = getBot(cachedLarkAppId).config.feishuMentionAgent;
-  jsonRes(res, 200, { ok: true, agent: agent ?? null });
+  jsonRes(res, 200, { ok: true, agent: agent ?? null, ...(getBot(cachedLarkAppId).config.agentAliases ? { aliases: getBot(cachedLarkAppId).config.agentAliases } : {}) });
 }));
 
 ipcRoute('PUT', '/api/feishu-mention-agent', requireBoundBot(async (req, res) => {
-  const body = await readJsonBodyOrBadJson<{ agent?: unknown }>(req, res);
+  const body = await readJsonBodyOrBadJson<{ agent?: unknown; aliases?: unknown }>(req, res);
   if (body === BAD_JSON) return;
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_entry_agent' });
   }
   const bot = getBot(cachedLarkAppId);
-  if (!Object.hasOwn(body, 'agent')) {
+  if (!Object.hasOwn(body, 'agent') && !Object.hasOwn(body, 'aliases')) {
     return jsonRes(res, 200, { ok: true, agent: bot.config.feishuMentionAgent ?? null });
   }
+  let aliases: ReturnType<typeof parseAgentAliases>;
   let agent: EntryAgent | undefined;
   try {
+    aliases = parseAgentAliases(body.aliases);
+    for (const { alias, agentId } of aliases ?? []) {
+      const cmd = '/agent_' + alias;
+      if (reservedCommandKind(cmd, resolvePassthroughCommands(cachedLarkAppId))
+        || bot.config.commandTriggers?.commands.some(item => item.cmd === cmd && item.prompt)) throw new Error('Command already in use: ' + cmd);
+      if (!bot.config.agentAliases?.some(old => old.agentId === agentId)) {
+        assertEntryAgentBackend(bot.config, resolveEntryAgent({ kind: 'template', agentId }).cliId);
+      }
+    }
     agent = parseEntryAgent(body.agent);
     if (agent) {
       // Weighted-aware validation: every candidate's template/effort/config dir.
@@ -15288,13 +15308,20 @@ ipcRoute('PUT', '/api/feishu-mention-agent', requireBoundBot(async (req, res) =>
   }
   try {
     const saved = await rmwBotEntry(cachedLarkAppId, entry => {
-      if (agent) entry.feishuMentionAgent = agent;
-      else delete entry.feishuMentionAgent;
-      return { write: true, result: agent };
+      if (Object.hasOwn(body, 'agent')) {
+        if (agent) entry.feishuMentionAgent = agent;
+        else delete entry.feishuMentionAgent;
+      }
+      if (Object.hasOwn(body, 'aliases')) {
+        if (aliases) entry.agentAliases = aliases;
+        else delete entry.agentAliases;
+      }
+      return { write: true, result: { agent: parseEntryAgent(entry.feishuMentionAgent), aliases: parseAgentAliases(entry.agentAliases) } };
     });
     if (!saved.ok) return jsonRes(res, 400, { ok: false, error: saved.reason });
-    bot.config.feishuMentionAgent = saved.result;
-    jsonRes(res, 200, { ok: true, agent: saved.result ?? null });
+    bot.config.feishuMentionAgent = saved.result.agent;
+    bot.config.agentAliases = saved.result.aliases;
+    jsonRes(res, 200, { ok: true, agent: saved.result.agent ?? null, ...(saved.result.aliases ? { aliases: saved.result.aliases } : {}) });
   } catch (error) {
     jsonRes(res, 500, { ok: false, error: error instanceof Error ? error.message : 'save_failed' });
   }
@@ -16876,7 +16903,7 @@ ipcRoute('POST', '/api/bot-config/reload', requireBoundBot(async (_req, res) => 
 // effectiveDefaultWorkingDir 优先用 defaultWorkingDir → UI 与实际目录背离；PR #311 Codex 评审）。
 // next-session 生效（运行中会话需 /restart）。
 ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) => {
-  const body = await readJsonBodyOrBadJson<{ mode?: unknown; workingDir?: unknown; autoWorktree?: unknown }>(req, res);
+  const body = await readJsonBodyOrBadJson<{ mode?: unknown; workingDir?: unknown; autoWorktree?: unknown; autoWorktreeNotify?: unknown }>(req, res);
   if (body === BAD_JSON) return;
 
   const mode = body.mode;
@@ -16886,6 +16913,9 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
   const workingDir = typeof body.workingDir === 'string' ? body.workingDir.trim() : '';
   // 「仅默认目录」模式下的「自动创建 worktree」开关；其余模式 setWorkingDirMode 会强制清掉。
   const autoWorktree = body.autoWorktree === true;
+  if (body.autoWorktreeNotify !== undefined && typeof body.autoWorktreeNotify !== 'boolean') {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_auto_worktree_notify' });
+  }
 
   // 非「关闭」模式必须给一个真实存在的目录。
   let resolvedPath = '';
@@ -16896,12 +16926,13 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
     resolvedPath = v.resolvedPath;
   }
 
-  const r = await oncallStore.setWorkingDirMode(cachedLarkAppId, mode, workingDir, autoWorktree);
+  const r = await oncallStore.setWorkingDirMode(cachedLarkAppId, mode, workingDir, autoWorktree, body.autoWorktreeNotify);
   if (!r.ok) return jsonRes(res, 400, r);
   return jsonRes(res, 200, {
     ok: true, mode,
     defaultWorkingDir: r.defaultWorkingDir,
     defaultWorkingDirAutoWorktree: r.defaultWorkingDirAutoWorktree,
+    defaultWorkingDirAutoWorktreeNotify: r.defaultWorkingDirAutoWorktreeNotify,
     defaultOncall: r.defaultOncall,
     resolvedPath: resolvedPath || undefined,
   });

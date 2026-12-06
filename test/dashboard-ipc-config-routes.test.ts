@@ -258,6 +258,32 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(live.allowArbitraryMention).toBeUndefined();
   });
 
+  it('saves and echoes automatic worktree notices, preserves missing fields, and rejects invalid values without writes', async () => {
+    const path = '/api/bot-working-dir-mode';
+    const save = (extra: object) => put(path, JSON.stringify({ mode: 'default', workingDir: dir, autoWorktree: true, ...extra }));
+    const initial = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+    expect(await initial.json()).toMatchObject({ defaultWorkingDirAutoWorktreeNotify: true });
+    for (const extra of [{ autoWorktreeNotify: false }, {}]) {
+      const response = await save(extra);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ defaultWorkingDirAutoWorktreeNotify: false });
+      expect(persistedBot().defaultWorkingDirAutoWorktreeNotify).toBe(false);
+      expect(getBot(APP_ID).config.defaultWorkingDirAutoWorktreeNotify).toBe(false);
+    }
+    const defaults = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+    expect(await defaults.json()).toMatchObject({ defaultWorkingDirAutoWorktreeNotify: false });
+    for (const invalid of ['false', null, 0, {}]) {
+      const before = readFileSync(configPath, 'utf8');
+      const response = await save({ autoWorktreeNotify: invalid });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: 'invalid_auto_worktree_notify' });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+    }
+    const enabled = await save({ autoWorktreeNotify: true });
+    expect(await enabled.json()).toMatchObject({ defaultWorkingDirAutoWorktreeNotify: true });
+    expect(persistedBot()).not.toHaveProperty('defaultWorkingDirAutoWorktreeNotify');
+  });
+
   it('triggers a task board card refresh after a successful steward config PUT', async () => {
     const refresh = vi.fn();
     setDecisionBoardService({ taskBoardCard: { refresh } } as unknown as DecisionBoardService);
