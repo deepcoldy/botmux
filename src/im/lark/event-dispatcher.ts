@@ -4758,7 +4758,16 @@ function claimTopicLeaseForDispatch(payload: PendingForwardTopicPayload, appId: 
     logger.debug(`[topic-lease:${appId}] message already claimed post-admission; yielding msg=${messageId.substring(0, 12)}`);
     return false;
   }
-  logger.warn(`[topic-lease:${appId}] post-admission claim unavailable (${result}); yielding msg=${messageId.substring(0, 12)}`);
+  if (result === 'unavailable') {
+    // The claim subsystem is disabled by design: BOTMUX_COORDINATION_MODE=primary
+    // (leases explicitly 501/off) or the store is not initialized. The lease
+    // feature is inactive there, so fall back to ordinary mention-policy /
+    // managed-subtopic dispatch rather than silently switching legacy routing
+    // off. Only 'unknown' (a real SQLite read/write failure) fails closed.
+    logger.debug(`[topic-lease:${appId}] claim subsystem unavailable (${result}); legacy dispatch proceeds msg=${messageId.substring(0, 12)}`);
+    return true;
+  }
+  logger.warn(`[topic-lease:${appId}] post-admission claim write failed (${result}); yielding msg=${messageId.substring(0, 12)}`);
   return false;
 }
 

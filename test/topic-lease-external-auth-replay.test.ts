@@ -130,6 +130,7 @@ interface BotHarness {
   handlers: Record<string, any>;
   receive: (event: any) => Promise<void>;
   handleThreadReply: ReturnType<typeof vi.fn>;
+  handleNewTopic: ReturnType<typeof vi.fn>;
   authorize: ReturnType<typeof vi.fn>;
   resume: (data: any, input: { larkAppId: string; messageId: string }) => Promise<void>;
 }
@@ -171,7 +172,7 @@ function startBot(opts: {
   if (typeof receive !== 'function') throw new Error('receive_v1 handler not captured');
   const resume = handlers.resumeExternalAuthorizedMessage as BotHarness['resume'];
   if (typeof resume !== 'function') throw new Error('resumeExternalAuthorizedMessage not wired');
-  return { appId: opts.appId, handlers, receive, handleThreadReply, authorize, resume };
+  return { appId: opts.appId, handlers, receive, handleThreadReply, handleNewTopic, authorize, resume };
 }
 
 beforeEach(() => {
@@ -290,5 +291,36 @@ describe('topic-lease claim deferred past external-authorization admission', () 
     const totalDeliveries = botA.handleThreadReply.mock.calls.length + botB.handleThreadReply.mock.calls.length;
     expect(totalDeliveries).toBe(1);
     expect(readTopicLeaseMessageClaim(mid)).toBe('claimed');
+  });
+
+  it('primary mode with no lease keeps legacy managed-subtopic dispatch (unavailable claim falls back)', async () => {
+    // R6 P1 (review 6211876557): in primary mode the lease-claim subsystem is
+    // disabled and claimTopicLeaseMessage returns 'unavailable'. A managed handoff
+    // match still forms a claim candidate via `candidate ||= !!handoff`; the
+    // post-admission helper must treat 'unavailable' as "claim subsystem off ->
+    // legacy dispatch", not as a fail-closed yield that silences managed routing.
+    const prevMode = process.env.BOTMUX_COORDINATION_MODE;
+    process.env.BOTMUX_COORDINATION_MODE = 'primary';
+    try {
+      // No lease is granted. APP_A is a topic-mode bot that owns the root; the
+      // handoff stub returns the non-yielding managed match shape that sets the
+      // candidate while `continuesRoot` keeps this bot on its own thread.
+      const bot = startBot({ appId: APP_A, botOpenId: BOT_A_OPEN, mentionMode: 'topic', authMode: 'pass' });
+      bot.handlers.resolveSubtopicMentionlessHandoff = vi.fn(() => ({
+        kind: 'imported' as const,
+        sourceLarkAppId: APP_B,
+        sourceAnswersWithoutMention: false,
+        hasProjectCoordinator: false,
+        isProjectCoordinator: false,
+      }));
+      const event = makeEvent();
+      await bot.receive(event);
+      await flushTicks(30);
+      expect(bot.handleThreadReply).toHaveBeenCalledTimes(1);
+      expect(bot.handleNewTopic).not.toHaveBeenCalled();
+    } finally {
+      if (prevMode === undefined) delete process.env.BOTMUX_COORDINATION_MODE;
+      else process.env.BOTMUX_COORDINATION_MODE = prevMode;
+    }
   });
 });
