@@ -861,7 +861,11 @@ describe('setup add --extra-scopes-file', () => {
 });
 
 describe('setup configure 手动步骤写出的权限 JSON', () => {
-  const written = () => JSON.parse(readFileSync(join(homedir(), '.botmux', 'lark-scopes.json'), 'utf8'));
+  // 两个品牌的清单内容不同，必须各写各的文件；飞书沿用历史路径。
+  const scopeFile = (brand: 'feishu' | 'lark'): string =>
+    join(homedir(), '.botmux', brand === 'lark' ? 'lark-scopes.lark.json' : 'lark-scopes.json');
+  const readScopes = (brand: 'feishu' | 'lark'): { tenant: string[]; user: string[] } =>
+    JSON.parse(readFileSync(scopeFile(brand), 'utf8')).scopes;
 
   it('Lark 机器人：去掉 Lark 批量导入不接受的权限项，其余照常', async () => {
     writeBots([botEntry('cli_a', { brand: 'lark' })]);
@@ -869,20 +873,69 @@ describe('setup configure 手动步骤写出的权限 JSON', () => {
 
     await cmdSetupScripted(['configure', 'cli_a']);
 
-    const { scopes } = written();
+    const scopes = readScopes('lark');
     expect(scopes.tenant).not.toContain('vc:meeting.bot.realtime:write');
     expect(scopes.user).not.toContain('im:message.urgent.status:write');
     expect(scopes.tenant).toContain('im:message:send_as_bot');
+    expect(scopes.tenant).toHaveLength(210);
+    expect(scopes.user).toHaveLength(173);
   });
 
-  it('飞书机器人：清单保持完整', async () => {
+  it('飞书机器人：清单保持完整并写历史路径', async () => {
     writeBots([botEntry('cli_a')]);
     mocks.automateOpenPlatformSetup.mockResolvedValue({ ok: false, reason: 'event_verification_failed', message: 'feishu' });
 
     await cmdSetupScripted(['configure', 'cli_a']);
 
-    const { scopes } = written();
+    const scopes = readScopes('feishu');
     expect(scopes.tenant).toContain('vc:meeting.bot.realtime:write');
     expect(scopes.user).toContain('im:message.urgent.status:write');
+    expect(scopes.tenant).toHaveLength(225);
+    expect(scopes.user).toHaveLength(183);
+  });
+
+  it('混合品牌顺序 setup（Lark → 飞书 → Lark）：两个品牌文件互不覆盖', async () => {
+    writeBots([botEntry('cli_lark', { brand: 'lark' }), botEntry('cli_feishu')]);
+    mocks.automateOpenPlatformSetup.mockResolvedValue({ ok: false, reason: 'automation_unavailable', message: 'seq' });
+
+    await cmdSetupScripted(['configure', 'cli_lark']);
+    expect(readScopes('lark').tenant).toHaveLength(210);
+    expect(readScopes('lark').user).toHaveLength(173);
+
+    await cmdSetupScripted(['configure', 'cli_feishu']);
+    expect(readScopes('feishu').tenant).toHaveLength(225);
+    expect(readScopes('feishu').user).toHaveLength(183);
+    // Lark 文件不能被随后的飞书 setup 覆盖回全量清单。
+    expect(readScopes('lark').tenant).toHaveLength(210);
+    expect(readScopes('lark').user).toHaveLength(173);
+    expect(readScopes('lark').tenant).not.toContain('vc:meeting.bot.realtime:write');
+
+    await cmdSetupScripted(['configure', 'cli_lark']);
+    expect(readScopes('lark').tenant).toHaveLength(210);
+    expect(readScopes('lark').user).toHaveLength(173);
+    expect(readScopes('feishu').tenant).toHaveLength(225);
+    expect(readScopes('feishu').user).toHaveLength(183);
+    expect(readScopes('feishu').tenant).toContain('vc:meeting.bot.realtime:write');
+  });
+
+  it('混合品牌顺序 setup（飞书 → Lark → 飞书）：反向顺序同样隔离', async () => {
+    writeBots([botEntry('cli_feishu'), botEntry('cli_lark', { brand: 'lark' })]);
+    mocks.automateOpenPlatformSetup.mockResolvedValue({ ok: false, reason: 'automation_unavailable', message: 'seq-rev' });
+
+    await cmdSetupScripted(['configure', 'cli_feishu']);
+    expect(readScopes('feishu').tenant).toHaveLength(225);
+
+    await cmdSetupScripted(['configure', 'cli_lark']);
+    expect(readScopes('lark').tenant).toHaveLength(210);
+    expect(readScopes('lark').user).toHaveLength(173);
+    // 飞书历史路径不能被随后的 Lark setup 覆盖成过滤版。
+    expect(readScopes('feishu').tenant).toHaveLength(225);
+    expect(readScopes('feishu').user).toHaveLength(183);
+    expect(readScopes('feishu').tenant).toContain('vc:meeting.bot.realtime:write');
+
+    await cmdSetupScripted(['configure', 'cli_feishu']);
+    expect(readScopes('feishu').tenant).toHaveLength(225);
+    expect(readScopes('lark').tenant).toHaveLength(210);
+    expect(readScopes('lark').tenant).not.toContain('im:message.urgent.status:write');
   });
 });

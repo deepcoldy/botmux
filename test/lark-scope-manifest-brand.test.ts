@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import scopeManifest from '../src/setup/lark-scopes.json' with { type: 'json' };
-import { importScopeManifestForBrand, LARK_UNSUPPORTED_IMPORT_SCOPES } from '../src/utils/lark-scope-catalog.js';
+import { importScopeManifestForBrand, LARK_UNSUPPORTED_IMPORT_SCOPES, scopeImportFileNameForBrand } from '../src/utils/lark-scope-catalog.js';
+
+describe('scopeImportFileNameForBrand', () => {
+  it('飞书沿用历史路径，Lark 国际版使用独立品牌文件', () => {
+    expect(scopeImportFileNameForBrand('feishu')).toBe('lark-scopes.json');
+    expect(scopeImportFileNameForBrand('lark')).toBe('lark-scopes.lark.json');
+    expect(scopeImportFileNameForBrand('lark')).not.toBe(scopeImportFileNameForBrand('feishu'));
+  });
+});
 
 describe('importScopeManifestForBrand', () => {
   it('leaves the Feishu manifest exactly as bundled', () => {

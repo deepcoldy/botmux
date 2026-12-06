@@ -106,6 +106,18 @@ export function importScopeManifestForBrand(brand: Brand): typeof scopeManifest 
   return { ...scopeManifest, scopes: { ...scopeManifest.scopes, tenant: keep('tenant'), user: keep('user') } };
 }
 
+/**
+ * 手动导入清单写到用户配置目录（`~/.botmux/`）时的文件名。
+ *
+ * 飞书沿用历史路径 `lark-scopes.json`（`__selfcheck`、fs-policy 白名单、既有文档
+ * 与用户习惯都认它）；Lark 国际版的清单内容不同（剔除后台不接受的项），必须用
+ * 独立文件。同一台机器可以同时挂飞书和 Lark 两个品牌的 bot，顺序跑 setup 时
+ * 共写一个路径会让后一次写出的清单覆盖前一次打印给用户的那份。
+ */
+export function scopeImportFileNameForBrand(brand: Brand): string {
+  return brand === 'lark' ? 'lark-scopes.lark.json' : 'lark-scopes.json';
+}
+
 export function isValidLarkScopeSyntax(scope: string): boolean {
   return /^[a-z0-9_]+(:[a-z0-9_.-]+)+$/i.test(scope) || scope === 'offline_access';
 }

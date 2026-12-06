@@ -185,7 +185,7 @@ import {
 } from './setup/owner-identity.js';
 import { interactiveSelect, pickChoice, pickCliSelection } from './setup/interactive-select.js';
 import { buildPreset, serializePreset, presetFilename } from './setup/agent-preset.js';
-import { importScopeManifestForBrand } from './utils/lark-scope-catalog.js';
+import { importScopeManifestForBrand, scopeImportFileNameForBrand } from './utils/lark-scope-catalog.js';
 import type { CliId } from './adapters/cli/types.js';
 import { validateCliLaunchModeConfig, type CliLaunchMode } from './core/cli-launch-mode.js';
 import type { CodexAppDispatchLedgerEntry } from './types.js';
@@ -915,7 +915,7 @@ function botBrand(b: any): Brand {
  * Returns: 写出的 JSON 文件绝对路径.
  */
 function writeScopesJsonToConfigDir(brand: Brand = 'feishu'): string {
-  const destPath = join(CONFIG_DIR, 'lark-scopes.json');
+  const destPath = join(CONFIG_DIR, scopeImportFileNameForBrand(brand));
   writeFileSync(destPath, `${JSON.stringify(importScopeManifestForBrand(brand), null, 2)}\n`);
   return destPath;
 }
@@ -1176,7 +1176,7 @@ async function finishOpenPlatformSetup(
       say(`   ⚠️ 权限注册未全部成功（部分租户对个别权限有限制）：${result.scopeWarning}`);
       say('      可稍后到开放平台「权限管理」手动补齐缺失权限。');
     } else if (result.scopeCount === 0 && !result.publishSkipped) {
-      say('   ⚠️ 本次没有成功导入任何权限，请到开放平台「权限管理」手动导入 ~/.botmux/lark-scopes.json。');
+      say(`   ⚠️ 本次没有成功导入任何权限，请到开放平台「权限管理」手动导入 ${join(CONFIG_DIR, scopeImportFileNameForBrand(brand))}。`);
     }
     if (result.eventWarning) say(`   ⚠️ ${result.eventWarning}`);
     // redirect 白名单是独立的一步，失败不阻断建 bot —— 但也绝不能无条件报「已配置」。
