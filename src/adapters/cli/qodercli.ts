@@ -76,15 +76,6 @@ function effectiveQoderEnv(
   return { ...inherited, ...env };
 }
 
-/** Resolve Qoder CLI's user-level settings.json path for the effective env. */
-export function qoderSettingsPath(
-  env?: NodeJS.ProcessEnv,
-  envUnset?: readonly string[],
-): string {
-  const nativeEnv = effectiveQoderEnv(env, envUnset);
-  return join(canonicalizeConfigDir(qoderConfigDir(nativeEnv)), 'settings.json');
-}
-
 /** Build the spawn env slice forwarded into the Qoder runner (`QODER_CONFIG_DIR`). */
 export function buildQoderSpawnEnv(
   env?: NodeJS.ProcessEnv,

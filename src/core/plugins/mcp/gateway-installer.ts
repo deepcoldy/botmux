@@ -612,111 +612,6 @@ function ensureQoderEntry(path: string, entry: GatewayEntry): boolean {
   });
 }
 
-function removeCodexEntry(path: string): boolean {
-  if (!existsSync(path)) return false;
-  const current = readFileSync(path, 'utf-8');
-  if (!hasCodexBotmuxTable(current)) return false;
-  const withoutOwned = dropMarkerLines(current, GATEWAY_START, GATEWAY_END);
-  const cleaned = stripCodexBotmuxSections(withoutOwned);
-  const next = cleaned ? `${cleaned}\n` : '';
-  if (next === current) return false;
-  mkdirSync(dirname(path), { recursive: true });
-  atomicWriteFileSync(path, next, { mode: 0o600 });
-  return true;
-}
-
-function removeClaudeEntry(path: string): boolean {
-  const before = readJsonConfigSnapshot(path);
-  if (before.raw === undefined) return false;
-  const data = before.data;
-  const servers = data.mcpServers && typeof data.mcpServers === 'object' && !Array.isArray(data.mcpServers)
-    ? data.mcpServers as Record<string, unknown>
-    : undefined;
-  if (!servers || !Object.prototype.hasOwnProperty.call(servers, 'botmux') || !isOwnedJsonEntry(servers.botmux)) {
-    return false;
-  }
-  const nextServers = { ...servers };
-  delete nextServers.botmux;
-  const next = { ...data, mcpServers: nextServers };
-  assertSafeJsonWriteTarget(path);
-  mkdirSync(dirname(path), { recursive: true });
-  atomicWriteFileSync(path, `${JSON.stringify(next, null, 2)}\n`, {
-    mode: 0o600,
-    followTargetSymlink: false,
-  });
-  return true;
-}
-
-function removeManagedJsonServerEntry(path: string): boolean {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const before = readJsonConfigSnapshot(path, true);
-    if (before.raw === undefined) return false;
-    const servers = managedJsonServers(before.data);
-    if (!Object.prototype.hasOwnProperty.call(servers, 'botmux') || !isOwnedJsonEntry(servers.botmux)) {
-      return false;
-    }
-    const nextServers = { ...servers };
-    delete nextServers.botmux;
-    const next = { ...before.data, mcpServers: nextServers };
-    const beforeWrite = readJsonConfigSnapshot(path, true);
-    managedJsonServers(beforeWrite.data);
-    if (beforeWrite.raw !== before.raw) continue;
-    assertSafeJsonWriteTarget(path);
-    mkdirSync(dirname(path), { recursive: true });
-    atomicWriteFileSync(path, `${JSON.stringify(next, null, 2)}\n`, {
-      mode: 0o600,
-      followTargetSymlink: false,
-    });
-    return true;
-  }
-  throw new Error('cli_mcp_json_config_changed');
-}
-
-function removeAntigravityEntry(path: string): boolean {
-  return removeManagedJsonServerEntry(path);
-}
-
-function removeAtomcodeEntry(path: string): boolean {
-  const precheck = readJsonConfigSnapshot(path, true);
-  if (precheck.raw === undefined) return false;
-  const servers = managedJsonServers(precheck.data);
-  if (!Object.prototype.hasOwnProperty.call(servers, 'botmux') || !isOwnedJsonEntry(servers.botmux)) {
-    return false;
-  }
-  const lockTarget = join(canonicalOrResolved(dirname(path)), basename(path));
-  return withFileLockSync(lockTarget, () => removeManagedJsonServerEntry(path));
-}
-
-function removeQoderEntry(path: string): boolean {
-  const normalized = resolve(path);
-  // Refuse symlinked config dir or settings.json; return false without creating
-  // directories or lock files when the config does not exist.
-  if (!assertNotSymlinkConfig(normalized)) return false;
-  return withFileLockSync(normalized, () => {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const before = readQoderJsonConfigSnapshot(normalized);
-      if (before.raw === undefined) return false;
-      const servers = qoderServers(before.data);
-      if (!Object.prototype.hasOwnProperty.call(servers, 'botmux') || !isOwnedJsonEntry(servers.botmux)) {
-        return false;
-      }
-      const nextServers = { ...servers };
-      delete nextServers.botmux;
-      const next = { ...before.data, mcpServers: nextServers };
-      const beforeWrite = readQoderJsonConfigSnapshot(normalized);
-      qoderServers(beforeWrite.data);
-      if (beforeWrite.raw !== before.raw) continue;
-      assertNotSymlinkConfig(normalized);
-      atomicWriteFileSync(normalized, `${JSON.stringify(next, null, 2)}\n`, {
-        mode: 0o600,
-        followTargetSymlink: false,
-      });
-      return true;
-    }
-    throw new Error('cli_mcp_json_config_changed');
-  });
-}
-
 function isOwnedJsonEntry(value: unknown): boolean {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const env = (value as Record<string, unknown>).env;
@@ -767,46 +662,6 @@ export function ensureGatewayEntry(
       }
     }
     return { cliId: adapter.id, state: changed ? 'installed' : 'unchanged', configPath: path };
-  } catch (err) {
-    return {
-      cliId: adapter.id,
-      state: 'adapter-required',
-      configPath: path,
-      warning: err instanceof Error ? err.message : String(err),
-    };
-  }
-}
-
-export function removeGatewayEntry(
-  adapter: Pick<CliAdapter, 'id' | 'mcpGateway'>,
-): GatewayEntryReport {
-  const spec = adapter.mcpGateway;
-  if (!spec) return { cliId: adapter.id, state: 'adapter-required' };
-  const path = configPath(spec);
-  try {
-    let removed: boolean;
-    switch (spec.format) {
-      case 'codex-toml':
-        removed = removeCodexEntry(path);
-        break;
-      case 'claude-json':
-        removed = removeClaudeEntry(path);
-        break;
-      case 'antigravity-json':
-        removed = removeAntigravityEntry(path);
-        break;
-      case 'atomcode-json':
-        removed = removeAtomcodeEntry(path);
-        break;
-      case 'qoder-json':
-        removed = removeQoderEntry(path);
-        break;
-      default: {
-        const _exhaustive: never = spec.format;
-        throw new Error(`unsupported_mcp_gateway_format:${String(_exhaustive)}`);
-      }
-    }
-    return { cliId: adapter.id, state: removed ? 'removed' : 'absent', configPath: path };
   } catch (err) {
     return {
       cliId: adapter.id,
@@ -1087,4 +942,26 @@ export function ensureQoderConfigGatewayEntry(
     { id: adapter.id, mcpGateway: { ...spec, configPath: targetPath } },
     entry,
   );
+}
+
+/**
+ * Per-native-ACP-child-spawn reconcile for the long-lived Qoder runner.
+ *
+ * The runner keeps one framed process but releases its idle `qodercli --acp`
+ * child after `idleTimeoutMs` (default 120s) and rebuilds it with
+ * `session/resume` on the next turn; a connection can also be rebuilt after a
+ * transport failure. Each fresh native child re-reads `settings.json`, so the
+ * gateway entry must be reconciled immediately before every spawn — a single
+ * pre-runner install cannot cover an entry deleted externally or a first
+ * install that warned and failed. Only acts while the worker froze a live MCP
+ * gateway host for this session (`BOTMUX_MCP_GATEWAY_REQUIRED=1`), and reuses
+ * the frozen install entry so the rebuilt config matches the worker's.
+ */
+export function ensureQoderGatewayForAcpSession(
+  adapter: Pick<CliAdapter, 'id' | 'mcpGateway'>,
+  env: NodeJS.ProcessEnv,
+  entry?: GatewayEntry,
+): GatewayEntryReport | undefined {
+  if (env[MCP_GATEWAY_REQUIRED_ENV] !== '1') return undefined;
+  return ensureQoderConfigGatewayEntry(adapter, env, undefined, entry ?? frozenAcpGatewayEntry(env));
 }

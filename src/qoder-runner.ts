@@ -212,6 +212,11 @@ const session = new QoderAcpSession({
   onReasoningEffort(reasoningEffort) {
     publishReasoningEffort(reasoningEffort);
   },
+  onWarning(warning) {
+    // Non-fatal gateway reconcile diagnostic (the turn still runs; the
+    // gateway entry may be absent, e.g. a refused symlink path).
+    output.error(`[mcp-gateway] WARN ${warning}\n`);
+  },
 });
 
 interface QueuedTurn {

@@ -15,13 +15,12 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
-import { createQodercliAdapter, qoderSettingsPath } from '../src/adapters/cli/qodercli.js';
+import { createQodercliAdapter } from '../src/adapters/cli/qodercli.js';
 import { resolveCommandReal } from '../src/adapters/cli/registry.js';
 import {
   ensureGatewayEntry,
   ensureQoderConfigGatewayEntry,
   inspectGatewayEntry,
-  removeGatewayEntry,
   resolveQoderGatewayConfigPath,
 } from '../src/core/plugins/mcp/gateway-installer.js';
 import {
@@ -31,7 +30,8 @@ import {
 import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
 
 const FAKE_QODER_ACP_MCP_CAPTURE = `
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
 const logFile = process.env.QODER_MCP_TEST_LOG;
@@ -43,9 +43,17 @@ const send = (obj) => {
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
 };
 
+let hasBotmuxEntry = false;
+try {
+  const settingsPath = join(process.env.QODER_CONFIG_DIR ?? '', 'settings.json');
+  const cfg = JSON.parse(readFileSync(settingsPath, 'utf8'));
+  hasBotmuxEntry = !!(cfg && cfg.mcpServers && cfg.mcpServers.botmux);
+} catch { hasBotmuxEntry = false; }
+
 log({
   type: 'spawn',
   hasMcpEnvVar: 'BOTMUX_QODER_MCP_SERVERS_JSON' in process.env,
+  hasBotmuxEntry,
   configDirEnv: process.env.QODER_CONFIG_DIR ?? null,
 });
 
@@ -296,35 +304,6 @@ describe('Qoder CLI MCP Gateway installer & wiring', () => {
     expect(inspectGatewayEntry(adapter).state).toBe('configured');
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).mcpServers.botmux.disabled).toBeUndefined();
 
-    // Clean uninstall removes ONLY botmux and preserves userServer + top-level settings
-    expect(removeGatewayEntry(adapter)).toEqual({
-      cliId: 'qodercli',
-      state: 'removed',
-      configPath: settingsPath,
-    });
-    expect(removeGatewayEntry(adapter)).toEqual({
-      cliId: 'qodercli',
-      state: 'absent',
-      configPath: settingsPath,
-    });
-    expect(inspectGatewayEntry(adapter).state).toBe('absent');
-
-    const afterRemove = JSON.parse(readFileSync(settingsPath, 'utf8'));
-    expect(afterRemove.security).toEqual({ trustedPaths: ['/repo'] });
-    expect(afterRemove.model).toBe('auto');
-    expect(afterRemove.mcpServers).toEqual({ userServer: { command: '/bin/cat', args: [] } });
-
-    // Unowned user server named "botmux" is never removed by removeGatewayEntry
-    const unownedPayload = `${JSON.stringify({
-      mcpServers: {
-        botmux: { command: '/usr/local/bin/user-custom-botmux', args: [] },
-      },
-    }, null, 2)}\n`;
-    writeFileSync(settingsPath, unownedPayload);
-    expect(inspectGatewayEntry(adapter).state).toBe('absent');
-    expect(removeGatewayEntry(adapter).state).toBe('absent');
-    expect(readFileSync(settingsPath, 'utf8')).toBe(unownedPayload);
-
     // Malformed JSON or non-object mcpServers (including null, array, primitives, truncated) fail closed without clobbering
     for (const malformed of [
       '{broken',
@@ -338,7 +317,6 @@ describe('Qoder CLI MCP Gateway installer & wiring', () => {
       writeFileSync(settingsPath, malformed);
       expect(inspectGatewayEntry(adapter).state).toBe('adapter-required');
       expect(ensureGatewayEntry(adapter, entry).state).toBe('adapter-required');
-      expect(removeGatewayEntry(adapter).state).toBe('adapter-required');
       expect(readFileSync(settingsPath, 'utf8')).toBe(malformed);
     }
 
@@ -357,21 +335,6 @@ describe('Qoder CLI MCP Gateway installer & wiring', () => {
       expect(ensureGatewayEntry(adapter, entry).state).toBe('installed');
       expect(inspectGatewayEntry(adapter).state).toBe('configured');
     }
-
-    // removeGatewayEntry on settings.json without mcpServers leaves file untouched
-    const noServersPayload = `${JSON.stringify({ model: 'auto' }, null, 2)}\n`;
-    writeFileSync(settingsPath, noServersPayload);
-    expect(removeGatewayEntry(adapter).state).toBe('absent');
-    expect(readFileSync(settingsPath, 'utf8')).toBe(noServersPayload);
-
-    // removeGatewayEntry when config dir / settings.json do not exist creates nothing (no dir, no lock)
-    const nonexistentDir = join(root, 'never-created-qoder');
-    const nonexistentAdapter = {
-      id: 'qodercli',
-      mcpGateway: { format: 'qoder-json' as const, configPath: join(nonexistentDir, 'settings.json') },
-    };
-    expect(removeGatewayEntry(nonexistentAdapter).state).toBe('absent');
-    expect(existsSync(nonexistentDir)).toBe(false);
   });
 
   it('rejects symlinked settings.json AND symlinked QODER_CONFIG_DIR (live and dangling) fail-closed across install, inspect, remove, and buildArgs', () => {
@@ -392,7 +355,6 @@ describe('Qoder CLI MCP Gateway installer & wiring', () => {
     for (const report of [
       inspectGatewayEntry(adapter),
       ensureGatewayEntry(adapter),
-      removeGatewayEntry(adapter),
     ]) {
       expect(report.state).toBe('adapter-required');
       expect(report.warning).toBe('qoder_mcp_config_symlink_refused');
@@ -406,7 +368,6 @@ describe('Qoder CLI MCP Gateway installer & wiring', () => {
     for (const report of [
       inspectGatewayEntry(adapter),
       ensureGatewayEntry(adapter),
-      removeGatewayEntry(adapter),
     ]) {
       expect(report.state).toBe('adapter-required');
       expect(report.warning).toBe('qoder_mcp_config_symlink_refused');
@@ -430,7 +391,6 @@ describe('Qoder CLI MCP Gateway installer & wiring', () => {
     for (const report of [
       inspectGatewayEntry(liveDirDirect),
       ensureGatewayEntry(liveDirDirect),
-      removeGatewayEntry(liveDirDirect),
       ensureQoderConfigGatewayEntry(liveDirAdapter, { QODER_CONFIG_DIR: liveLinkDir }),
       ensureQoderConfigGatewayEntry(liveDirAdapter, { QODER_CONFIG_DIR: `${liveLinkDir}/` }),
     ]) {
@@ -456,7 +416,6 @@ describe('Qoder CLI MCP Gateway installer & wiring', () => {
     for (const report of [
       inspectGatewayEntry(danglingDirDirect),
       ensureGatewayEntry(danglingDirDirect),
-      removeGatewayEntry(danglingDirDirect),
       ensureQoderConfigGatewayEntry(liveDirAdapter, { QODER_CONFIG_DIR: danglingLinkDir }),
     ]) {
       expect(report?.state).toBe('adapter-required');
@@ -536,7 +495,7 @@ describe('Qoder CLI MCP Gateway installer & wiring', () => {
     mkdirSync(isolatedDir, { recursive: true });
     vi.stubEnv('QODER_CONFIG_DIR', isolatedDir);
     expect(adapter.mcpGateway?.configPath).toBe(join(realpathSync(isolatedDir), 'settings.json'));
-    expect(qoderSettingsPath()).toBe(join(realpathSync(isolatedDir), 'settings.json'));
+    expect(resolveQoderGatewayConfigPath()).toBe(join(realpathSync(isolatedDir), 'settings.json'));
 
     // Tilde expansion against per-bot HOME
     const perBotHome = join(root, 'bot-b-home');
@@ -714,6 +673,108 @@ describe('Qoder CLI MCP Gateway installer & wiring', () => {
     expect(oversizedRun.stderr).toContain('--mcp-servers-json exceeds limit');
   }, 30_000);
 
+  it('reconciles the gateway entry before every native ACP child spawn, including the idle-rebuild session/resume', async () => {
+    // R2 P1 regression: the long-lived runner releases the idle native ACP child
+    // (--idle-timeout-ms 0 closes the connection after each turn here) and the
+    // next turn rebuilds it with session/resume. The gateway entry must be
+    // reconciled before EVERY native child spawn, not only once before the
+    // runner process starts.
+    const fakeBin = join(root, 'fake-qoder-acp-respawn.mjs');
+    const runnerScript = resolve('src/qoder-runner.ts');
+    const { command: tsCmd } = tsRunnerPrefix();
+    writeFileSync(fakeBin, `#!${tsCmd}\n${FAKE_QODER_ACP_MCP_CAPTURE}`, { mode: 0o755 });
+    chmodSync(fakeBin, 0o755);
+
+    const logFile = join(root, `acp-respawn-${Math.random().toString(16).slice(2)}.jsonl`);
+    const cfgDir = join(root, `cfg-respawn-${Math.random().toString(16).slice(2)}`);
+    mkdirSync(cfgDir, { recursive: true });
+    const settingsPath = join(cfgDir, 'settings.json');
+    const frozenEntry = { command: '/usr/local/bin/botmux', args: ['mcp', 'serve'], maxToolTimeoutMs: 600_000 };
+
+    // Simulate the worker's cold-spawn install before the runner starts.
+    const preInstall = ensureGatewayEntry(
+      { id: 'qodercli', mcpGateway: { format: 'qoder-json' as const, configPath: settingsPath } },
+      frozenEntry,
+    );
+    expect(preInstall.state).toBe('installed');
+
+    const child = spawnTsScript(runnerScript, [
+      '--qoder-bin', fakeBin,
+      '--config-dir', cfgDir,
+      '--cwd', root,
+      '--permission-mode', 'yolo',
+      '--idle-timeout-ms', '0',
+    ], {
+      cwd: resolve('.'),
+      env: {
+        ...process.env,
+        QODER_MCP_TEST_LOG: logFile,
+        BOTMUX_MCP_GATEWAY_REQUIRED: '1',
+        BOTMUX_MCP_GATEWAY_INSTALL_ENTRY: JSON.stringify(frozenEntry),
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    spawnedChildren.push(child);
+
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    child.stdout.on('data', chunk => { stdoutBuf += chunk.toString('utf8'); });
+    child.stderr.on('data', chunk => { stderrBuf += chunk.toString('utf8'); });
+
+    const readEvents = () => (existsSync(logFile)
+      ? readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      : []);
+    const waitFor = async (predicate: () => boolean, label: string, timeoutMs = 20_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (predicate()) return;
+        if (child.exitCode !== null) {
+          throw new Error(`runner exited early (${child.exitCode}) waiting for ${label}: ${stderrBuf.slice(-800)}`);
+        }
+        await new Promise(r => setTimeout(r, 50));
+      }
+      throw new Error(`timed out waiting for ${label}; stderr=${stderrBuf.slice(-800)}`);
+    };
+
+    await waitFor(() => stdoutBuf.includes('Qoder CLI runner ready'), 'runner ready');
+
+    // Turn 1: fresh connection -> session/new; the cold-installed entry is visible.
+    child.stdin.write(frameMessage('ping-one', 'turn-respawn-1'));
+    await waitFor(() => (stdoutBuf.match(/mcp-ok/g)?.length ?? 0) >= 1, 'turn 1 mcp-ok');
+    await waitFor(() => readEvents().filter(e => e.type === 'spawn').length >= 1, 'spawn #1');
+    await waitFor(() => readEvents().some(e => e.method === 'session/new'), 'session/new');
+
+    // The entry disappears between native-child generations (external deletion
+    // or a failed first install); turn 2 forces a rebuilt child + session/resume.
+    rmSync(settingsPath, { force: true });
+    child.stdin.write(frameMessage('ping-two', 'turn-respawn-2'));
+    await waitFor(() => readEvents().filter(e => e.type === 'spawn').length >= 2, 'spawn #2');
+    await waitFor(() => readEvents().some(e => e.method === 'session/resume'), 'session/resume');
+    // The per-spawn ensure completes before the child is spawned, so the spawn
+    // log's settings read already observes the reconciled entry.
+    await new Promise(r => setTimeout(r, 200));
+
+    const events = readEvents();
+    const spawns = events.filter(e => e.type === 'spawn');
+    expect(spawns).toHaveLength(2);
+    expect(spawns[0].hasBotmuxEntry).toBe(true);
+    expect(spawns[1].hasBotmuxEntry).toBe(true);
+    expect(events.some(e => e.type === 'rpc' && e.method === 'session/new')).toBe(true);
+    expect(events.some(e => e.type === 'rpc' && e.method === 'session/resume')).toBe(true);
+    const reconciled = JSON.parse(readFileSync(settingsPath, 'utf8'));
+    expect(reconciled.mcpServers.botmux.command).toBe('/usr/local/bin/botmux');
+    expect(stderrBuf).not.toContain('qoder_mcp_config_symlink_refused');
+
+    child.kill('SIGTERM');
+    await new Promise<void>((done) => {
+      const timer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch { /* exited */ }
+        done();
+      }, 3_000);
+      child.once('exit', () => { clearTimeout(timer); done(); });
+    });
+  }, 45_000);
+
   const realQoderBin = resolveCommandReal('qodercli');
   const hasRealQoder = isAbsolute(realQoderBin) && existsSync(realQoderBin);
 
@@ -772,26 +833,5 @@ describe('Qoder CLI MCP Gateway installer & wiring', () => {
     expect(getOutput).toContain('BOTMUX_MCP_GATEWAY=1');
     expect(getOutput).toContain('BOTMUX_SESSION_ID=e2e-sess-1');
     expect(getOutput).toContain('BOTMUX_MCP_GATEWAY_REQUIRED=1');
-
-    // Clean removal leaves user's keep server + top-level settings intact
-    const removeReport = removeGatewayEntry({
-      id: 'qodercli',
-      mcpGateway: { format: 'qoder-json', configPath: settingsPath },
-    });
-    expect(removeReport.state).toBe('removed');
-
-    const listAfterRemove = execFileSync(qoderBin, ['mcp', 'list'], {
-      env: baseEnv,
-      encoding: 'utf8',
-      timeout: 15_000,
-    });
-    expect(listAfterRemove).not.toContain('botmux:');
-    expect(listAfterRemove).toContain('keep');
-
-    const remaining = JSON.parse(readFileSync(settingsPath, 'utf8'));
-    expect(remaining.security).toEqual({ trustedPaths: [root] });
-    expect(remaining.permissions).toEqual({ allow: ['Read'] });
-    expect(remaining.model).toBe('auto');
-    expect(remaining.hooks).toEqual({});
   }, 30_000);
 });
