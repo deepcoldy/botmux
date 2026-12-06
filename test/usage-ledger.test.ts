@@ -911,4 +911,445 @@ describe('ownership records', () => {
       cliSessionId: 'aee4d7b5-966f-4c04-87fa-9d08aca80a92',
     });
   });
+
+  describe('qodercli cross-path nativeCheckpoint monotonic guard', () => {
+    const qoderUsage = (
+      inputTokens: number,
+      outputTokens: number,
+      nativeCheckpoint: string,
+      cacheReadTokens = 0,
+    ) => ({
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      cacheCreateTokens: 0,
+      in: inputTokens + cacheReadTokens,
+      out: outputTokens,
+      model: 'claude-sonnet-4',
+      turns: 1,
+      nativeCheckpoint,
+    });
+
+    it('retains persisted cross-path high-water when a stale duplicate JSONL has lower totals', () => {
+      const base = baseArgs({
+        sessionId: 'qoder-cross-path-hwm',
+        cliId: 'qodercli',
+        cliSessionId: 'qoder-native-1',
+      });
+      anchorSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(100, 10, 'qoder-ckpt-host'),
+        now: new Date('2026-06-10T10:00:00Z'),
+      });
+
+      // Advance on BOT_HOME copy
+      expect(recordSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(300, 30, 'qoder-ckpt-bothome', 50),
+        now: new Date('2026-06-10T10:01:00Z'),
+      })).toMatchObject({ inputTokens: 200, outputTokens: 20, cacheReadTokens: 50 });
+
+      // Simulate daemon restart so baseline is loaded from disk
+      __resetUsageLedgerMemoryForTest();
+
+      // Stale host copy has lower cumulative totals (input, output, or cache) -> ignored, no reset
+      expect(recordSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(100, 10, 'qoder-ckpt-host', 0),
+        now: new Date('2026-06-10T10:02:00Z'),
+      })).toBeNull();
+      expect(recordSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(300, 20, 'qoder-ckpt-host', 50),
+        now: new Date('2026-06-10T10:02:30Z'),
+      })).toBeNull();
+
+      // Switching back to higher BOT_HOME copy must NOT double-bill
+      expect(recordSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(300, 30, 'qoder-ckpt-bothome', 50),
+        now: new Date('2026-06-10T10:03:00Z'),
+      })).toBeNull();
+
+      // Real further growth bills only the genuine delta
+      expect(recordSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(450, 50, 'qoder-ckpt-bothome', 80),
+        now: new Date('2026-06-10T10:04:00Z'),
+      })).toMatchObject({ inputTokens: 150, outputTokens: 20, cacheReadTokens: 30 });
+
+      const rows = ledgerLines(dir);
+      expect(rows.filter(row => row.kind === 'reset')).toHaveLength(0);
+      expect(rows.filter(row => row.kind !== 'reset').map(row => row.inputTokens)).toEqual([200, 150]);
+    });
+
+    it('preserves ordinary reset semantics on same-checkpoint truncation/rotation', () => {
+      const base = baseArgs({
+        sessionId: 'qoder-same-ckpt-reset',
+        cliId: 'qodercli',
+        cliSessionId: 'qoder-native-same',
+      });
+      recordSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(300, 30, 'qoder-ckpt-a'),
+        now: new Date('2026-06-10T10:00:00Z'),
+      });
+
+      // Same path truncated -> writes reset marker and bumps epoch
+      expect(recordSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(50, 5, 'qoder-ckpt-a'),
+        now: new Date('2026-06-10T10:01:00Z'),
+      })).toBeNull();
+
+      // Growth from post-truncation baseline is billed normally
+      expect(recordSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(120, 15, 'qoder-ckpt-a'),
+        now: new Date('2026-06-10T10:02:00Z'),
+      })).toMatchObject({ inputTokens: 70, outputTokens: 10, epoch: 1 });
+
+      const rows = ledgerLines(dir);
+      expect(rows.filter(row => row.kind === 'reset')).toHaveLength(1);
+    });
+
+    it('preserves ordinary reset semantics when cliSessionId changes (native /new)', () => {
+      const oldBase = baseArgs({
+        sessionId: 'qoder-new-gen',
+        cliId: 'qodercli',
+        cliSessionId: 'qoder-old-sid',
+      });
+      const newBase = baseArgs({
+        sessionId: 'qoder-new-gen',
+        cliId: 'qodercli',
+        cliSessionId: 'qoder-new-sid',
+      });
+
+      anchorSessionUsage({
+        ...oldBase,
+        ledgerDir: dir,
+        usage: qoderUsage(1000, 100, 'qoder-ckpt-old'),
+        now: new Date('2026-06-10T10:00:00Z'),
+      });
+
+      // New native session starts at 10 -> re-anchors with reset record
+      expect(recordSessionUsage({
+        ...newBase,
+        ledgerDir: dir,
+        usage: qoderUsage(10, 2, 'qoder-ckpt-new'),
+        now: new Date('2026-06-10T10:01:00Z'),
+      })).toBeNull();
+
+      // Subsequent turns bill against the new session baseline, not old 1000
+      expect(recordSessionUsage({
+        ...newBase,
+        ledgerDir: dir,
+        usage: qoderUsage(40, 8, 'qoder-ckpt-new'),
+        now: new Date('2026-06-10T10:02:00Z'),
+      })).toMatchObject({ inputTokens: 30, outputTokens: 6 });
+
+      expect(ledgerLines(dir).filter(row => row.kind === 'reset')).toHaveLength(1);
+    });
+
+    it('advances the persisted checkpoint on an equal-total path switch so a later truncation of the current copy still resets', () => {
+      const base = baseArgs({
+        sessionId: 'qoder-equal-switch-truncate',
+        cliId: 'qodercli',
+        cliSessionId: 'qoder-native-eq',
+      });
+      // Baseline anchored on copy A at 100 (the worker-spawn re-anchor shape).
+      anchorSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(100, 10, 'qoder-ckpt-A'),
+        now: new Date('2026-06-10T11:00:00Z'),
+      });
+
+      // Equal-total switch to a different path B (a duplicate copy the resolver
+      // now selects by mtime): zero delta must still advance the identity.
+      expect(recordSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(100, 10, 'qoder-ckpt-B'),
+        now: new Date('2026-06-10T11:01:00Z'),
+      })).toBeNull();
+
+      // The CURRENT copy B truncates 100 -> 50 at the same checkpoint B:
+      // ordinary same-checkpoint reset, not a stale cross-path duplicate.
+      expect(recordSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(50, 5, 'qoder-ckpt-B'),
+        now: new Date('2026-06-10T11:02:00Z'),
+      })).toBeNull();
+
+      // Growth after the reset bills the full post-truncation delta 50 -> 150.
+      expect(recordSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(150, 15, 'qoder-ckpt-B'),
+        now: new Date('2026-06-10T11:03:00Z'),
+      })).toMatchObject({ inputTokens: 100, outputTokens: 10 });
+
+      const rows = ledgerLines(dir);
+      expect(rows.filter(row => row.kind === 'reset')).toHaveLength(1);
+      expect(rows.filter(row => row.kind !== 'reset' && row.kind !== 'checkpoint' && row.kind !== 'ownership')
+        .map(row => row.inputTokens)).toEqual([100]);
+    });
+
+    it('keeps the advanced checkpoint when a state save fails and the stale state file is restored', () => {
+      const base = baseArgs({
+        sessionId: 'qoder-eisdir-state-tie',
+        cliId: 'qodercli',
+        cliSessionId: 'qoder-eisdir-sid',
+      });
+      const t1 = new Date('2026-06-10T11:00:00Z');
+      const t2 = new Date('2026-06-10T11:01:00Z');
+      const t3 = new Date('2026-06-10T11:02:00Z');
+      const t4 = new Date('2026-06-10T11:03:00Z');
+      const statePath = join(dir, 'state-cli_app.json');
+      const backupPath = join(dir, 'state-cli_app.backup.json');
+      const billableInputs = (rows: UsageLedgerRecord[]) =>
+        rows.filter(row => row.kind !== 'reset' && row.kind !== 'checkpoint' && row.kind !== 'ownership')
+          .map(row => row.inputTokens);
+
+      // Step 1: positive record at A=100/cpA -> billable ledger line + healthy state cpA.
+      expect(recordSessionUsage({
+        ...base, ledgerDir: dir, usage: qoderUsage(100, 10, 'qoder-ckpt-A'), now: t1,
+      })).toMatchObject({ inputTokens: 100, outputTokens: 10 });
+
+      // Inject atomic state-write failure for the identity switch: move the
+      // state file aside and put a directory at its path (rename over a dir
+      // fails EISDIR). The durable checkpoint control line is still appended.
+      renameSync(statePath, backupPath);
+      mkdirSync(statePath);
+      expect(recordSessionUsage({
+        ...base, ledgerDir: dir, usage: qoderUsage(100, 10, 'qoder-ckpt-B'), now: t2,
+      })).toBeNull();
+      expect(ledgerLines(dir).some(r => r.kind === 'checkpoint' && r.nativeCheckpoint === 'qoder-ckpt-B')).toBe(true);
+
+      // Restore the OLD state file (cpA) while process memory keeps cpB: the
+      // next baseline resolution must prefer the newer identity, not the stale
+      // state copy on the equal-epoch/equal-sum tie.
+      rmdirSync(statePath);
+      renameSync(backupPath, statePath);
+
+      // Current copy B truncates 100 -> 50 at the same checkpoint B -> reset.
+      expect(recordSessionUsage({
+        ...base, ledgerDir: dir, usage: qoderUsage(50, 5, 'qoder-ckpt-B'), now: t3,
+      })).toBeNull();
+
+      // Regrowth 50 -> 150 bills the full post-reset delta.
+      expect(recordSessionUsage({
+        ...base, ledgerDir: dir, usage: qoderUsage(150, 15, 'qoder-ckpt-B'), now: t4,
+      })).toMatchObject({ inputTokens: 100, outputTokens: 10 });
+
+      const rows = ledgerLines(dir);
+      expect(rows.filter(row => row.kind === 'checkpoint')).toHaveLength(1);
+      expect(rows.filter(row => row.kind === 'reset')).toHaveLength(1);
+      expect(billableInputs(rows)).toEqual([100, 100]);
+    });
+
+    it('replays the durable checkpoint control line after state loss and memory reset', () => {
+      const base = baseArgs({
+        sessionId: 'qoder-ledger-only-checkpoint',
+        cliId: 'qodercli',
+        cliSessionId: 'qoder-ledger-sid',
+      });
+      const t1 = new Date('2026-06-10T11:00:00Z');
+      const t2 = new Date('2026-06-10T11:01:00Z');
+      const t3 = new Date('2026-06-10T11:02:00Z');
+      const t4 = new Date('2026-06-10T11:03:00Z');
+      const statePath = join(dir, 'state-cli_app.json');
+      const billableInputs = (rows: UsageLedgerRecord[]) =>
+        rows.filter(row => row.kind !== 'reset' && row.kind !== 'checkpoint' && row.kind !== 'ownership')
+          .map(row => row.inputTokens);
+
+      recordSessionUsage({
+        ...base, ledgerDir: dir, usage: qoderUsage(100, 10, 'qoder-ckpt-A'), now: t1,
+      });
+      // Equal switch to B with healthy persistence: checkpoint control line + state cpB.
+      expect(recordSessionUsage({
+        ...base, ledgerDir: dir, usage: qoderUsage(100, 10, 'qoder-ckpt-B'), now: t2,
+      })).toBeNull();
+
+      // State advance lost + process restart: baseline reconstructs from ledger only.
+      rmSync(statePath, { force: true });
+      __resetUsageLedgerMemoryForTest();
+
+      // Ledger replay must land on cpB (later identity wins the equal tie), so
+      // the same-checkpoint truncation writes a reset instead of being swallowed.
+      expect(recordSessionUsage({
+        ...base, ledgerDir: dir, usage: qoderUsage(50, 5, 'qoder-ckpt-B'), now: t3,
+      })).toBeNull();
+      expect(recordSessionUsage({
+        ...base, ledgerDir: dir, usage: qoderUsage(150, 15, 'qoder-ckpt-B'), now: t4,
+      })).toMatchObject({ inputTokens: 100, outputTokens: 10 });
+
+      const rows = ledgerLines(dir);
+      expect(rows.filter(row => row.kind === 'checkpoint')).toHaveLength(1);
+      expect(rows.filter(row => row.kind === 'reset')).toHaveLength(1);
+      expect(billableInputs(rows)).toEqual([100, 100]);
+    });
+
+    it('restores per-model attribution from the checkpoint control line after ledger-only restart', () => {
+      const base = baseArgs({
+        sessionId: 'qoder-r5-model-attrib',
+        cliId: 'qodercli',
+        cliSessionId: 'qoder-r5-model-sid',
+      });
+      const t1 = new Date('2026-06-10T11:00:00Z');
+      const t2 = new Date('2026-06-10T11:01:00Z');
+      const t3 = new Date('2026-06-10T11:02:00Z');
+      const withModels = (input: number, output: number, cp: string) => ({
+        ...qoderUsage(input, output, cp),
+        models: [{
+          model: 'claude-sonnet-4', inputTokens: input, outputTokens: output,
+          cacheReadTokens: 0, cacheCreateTokens: 0,
+        }],
+      });
+      const statePath = join(dir, 'state-cli_app.json');
+
+      expect(recordSessionUsage({
+        ...base, ledgerDir: dir, usage: withModels(100, 10, 'cp-A'), now: t1,
+      })).toMatchObject({ inputTokens: 100, outputTokens: 10, model: 'claude-sonnet-4' });
+
+      // Equal identity switch to B; the checkpoint control line must carry modelTotals.
+      expect(recordSessionUsage({
+        ...base, ledgerDir: dir, usage: withModels(100, 10, 'cp-B'), now: t2,
+      })).toBeNull();
+      const cpLine = ledgerLines(dir).find(r => r.kind === 'checkpoint');
+      expect(cpLine?.modelTotals).toEqual([{
+        model: 'claude-sonnet-4', inputTokens: 100, outputTokens: 10,
+        cacheReadTokens: 0, cacheCreateTokens: 0,
+      }]);
+
+      // State loss + restart: replay from the ledger only, then grow B directly.
+      rmSync(statePath, { force: true });
+      __resetUsageLedgerMemoryForTest();
+      const grown = recordSessionUsage({
+        ...base, ledgerDir: dir, usage: withModels(150, 15, 'cp-B'), now: t3,
+      });
+      expect(grown).toMatchObject({ inputTokens: 50, outputTokens: 5, model: 'claude-sonnet-4' });
+      expect(grown?.models).toEqual([{
+        model: 'claude-sonnet-4', inputTokens: 50, outputTokens: 5,
+        cacheReadTokens: 0, cacheCreateTokens: 0,
+      }]);
+    });
+
+    it('orders a newer-day checkpoint with models over an older-day billable baseline during replay', () => {
+      const base = baseArgs({
+        sessionId: 'qoder-r5-crossday',
+        cliId: 'qodercli',
+        cliSessionId: 'qoder-r5-crossday-sid',
+      });
+      const d1 = new Date('2026-06-09T10:00:00Z');
+      const d2t1 = new Date('2026-06-10T11:01:00Z');
+      const d2t2 = new Date('2026-06-10T11:02:00Z');
+      const d2t3 = new Date('2026-06-10T11:03:00Z');
+      const withModels = (input: number, output: number, cp: string) => ({
+        ...qoderUsage(input, output, cp),
+        models: [{
+          model: 'claude-sonnet-4', inputTokens: input, outputTokens: output,
+          cacheReadTokens: 0, cacheCreateTokens: 0,
+        }],
+      });
+      const statePath = join(dir, 'state-cli_app.json');
+      const billableInputs = (rows: UsageLedgerRecord[]) =>
+        rows.filter(row => row.kind !== 'reset' && row.kind !== 'checkpoint' && row.kind !== 'ownership')
+          .map(row => row.inputTokens);
+
+      // Day 1: positive A=100/cpA with models -> usage-2026-06-09.jsonl + state.
+      recordSessionUsage({ ...base, ledgerDir: dir, usage: withModels(100, 10, 'cp-A'), now: d1 });
+      // Day 2: equal checkpoint B=100/cpB in a new date file.
+      expect(recordSessionUsage({
+        ...base, ledgerDir: dir, usage: withModels(100, 10, 'cp-B'), now: d2t1,
+      })).toBeNull();
+
+      rmSync(statePath, { force: true });
+      __resetUsageLedgerMemoryForTest();
+
+      // Cross-day replay must land on day-2 cpB (epoch order), so truncation resets.
+      expect(recordSessionUsage({
+        ...base, ledgerDir: dir, usage: withModels(50, 5, 'cp-B'), now: d2t2,
+      })).toBeNull();
+      expect(recordSessionUsage({
+        ...base, ledgerDir: dir, usage: withModels(150, 15, 'cp-B'), now: d2t3,
+      })).toMatchObject({ inputTokens: 100, outputTokens: 10 });
+
+      const day2 = ledgerLines(dir, '2026-06-10');
+      expect(day2.filter(r => r.kind === 'reset')).toHaveLength(1);
+      const allRows = [...ledgerLines(dir, '2026-06-09'), ...day2];
+      expect(billableInputs(allRows)).toEqual([100, 100]);
+    });
+
+    it('gives each cyclic identity advance a distinct epoch and recordId even at identical timestamps', () => {
+      const base = baseArgs({
+        sessionId: 'qoder-r5-cycle-id',
+        cliId: 'qodercli',
+        cliSessionId: 'qoder-r5-cycle-sid',
+      });
+      const same = new Date('2026-06-10T12:00:00Z');
+
+      recordSessionUsage({ ...base, ledgerDir: dir, usage: qoderUsage(100, 10, 'cp-A'), now: same });
+      for (const cp of ['cp-B', 'cp-A', 'cp-C']) {
+        expect(recordSessionUsage({
+          ...base, ledgerDir: dir, usage: qoderUsage(100, 10, cp), now: same,
+        })).toBeNull();
+      }
+
+      const cps = ledgerLines(dir).filter(r => r.kind === 'checkpoint');
+      expect(cps).toHaveLength(3);
+      expect(new Set(cps.map(r => r.recordId)).size).toBe(3);
+      expect(cps.map(r => r.epoch)).toEqual([1, 2, 3]);
+
+      // Equal timestamps do not weaken ordering: the current cp-C truncates and regrows.
+      expect(recordSessionUsage({
+        ...base, ledgerDir: dir, usage: qoderUsage(50, 5, 'cp-C'), now: same,
+      })).toBeNull();
+      expect(recordSessionUsage({
+        ...base, ledgerDir: dir, usage: qoderUsage(150, 15, 'cp-C'), now: same,
+      })).toMatchObject({ inputTokens: 100, outputTokens: 10 });
+      expect(ledgerLines(dir).filter(r => r.kind === 'reset')).toHaveLength(1);
+    });
+
+    it('bumps epoch for a cliSessionId-only identity advance and keeps same-checkpoint truncation reset', () => {
+      const base = baseArgs({
+        sessionId: 'qoder-r5-sid',
+        cliId: 'qodercli',
+        cliSessionId: 'sid-old',
+      });
+      const t1 = new Date('2026-06-10T13:00:00Z');
+      const t2 = new Date('2026-06-10T13:01:00Z');
+      const t3 = new Date('2026-06-10T13:02:00Z');
+      const t4 = new Date('2026-06-10T13:03:00Z');
+
+      // Shared path checkpoint across a native generation (atomcode-style index).
+      recordSessionUsage({ ...base, ledgerDir: dir, usage: qoderUsage(100, 10, 'cp-shared'), now: t1 });
+      const newBase = { ...base, cliSessionId: 'sid-new' };
+      expect(recordSessionUsage({
+        ...newBase, ledgerDir: dir, usage: qoderUsage(100, 10, 'cp-shared'), now: t2,
+      })).toBeNull();
+      const cpLine = ledgerLines(dir).filter(r => r.kind === 'checkpoint').at(-1);
+      expect(cpLine).toMatchObject({ cliSessionId: 'sid-new', epoch: 1 });
+
+      // Same checkpoint under the new sid: guard sid equality holds and cp is equal -> reset.
+      expect(recordSessionUsage({
+        ...newBase, ledgerDir: dir, usage: qoderUsage(50, 5, 'cp-shared'), now: t3,
+      })).toBeNull();
+      expect(recordSessionUsage({
+        ...newBase, ledgerDir: dir, usage: qoderUsage(150, 15, 'cp-shared'), now: t4,
+      })).toMatchObject({ inputTokens: 100 });
+      expect(ledgerLines(dir).filter(r => r.kind === 'reset')).toHaveLength(1);
+    });
+  });
 });
