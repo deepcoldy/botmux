@@ -70,8 +70,12 @@ function isDirectoryNoFollow(path: string): boolean {
  * symlink or non-directory. Missing (`ENOENT`) segments are allowed because a
  * session may be closed before creating its leaf directory; any existing
  * symlink or non-directory fails closed.
+ *
+ * Exported for the `/adopt` resume-import preflight (`isIsolatedResumeImportTargetUnavailable`),
+ * which must apply the same chain gate as `qoderLocalResumeConfigDirForSession`
+ * and the worker's `secureQoderHome` before accepting an isolated target.
  */
-function isSafeUntrustedDirChain(paths: readonly string[]): boolean {
+export function isSafeUntrustedDirChain(paths: readonly string[]): boolean {
   for (const p of paths) {
     try {
       const st = lstatSync(p);
@@ -155,7 +159,7 @@ function assistantBotHomeQoderDir(
   }
 }
 
-function buildUntrustedChainForIsolatedDir(
+export function buildUntrustedChainForIsolatedDir(
   resolvedIsolated: string,
   larkAppId: string | undefined,
   assistantOwnerOpenId: string | undefined,

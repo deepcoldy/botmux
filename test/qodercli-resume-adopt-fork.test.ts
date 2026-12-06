@@ -17,7 +17,7 @@ import {
   createQodercliAdapter,
   forkQoderSession,
 } from '../src/adapters/cli/qodercli.js';
-import { qoderProjectSlug } from '../src/services/qoder-sessions.js';
+import { qoderProjectSlug, qoderResumeTargetExists } from '../src/services/qoder-sessions.js';
 import { QoderAcpSession } from '../src/services/qoder-acp.js';
 import { isIsolatedResumeImportTargetUnavailable } from '../src/core/command-handler.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -31,6 +31,8 @@ const UUID_1 = '11111111-2222-4333-8444-555555555555';
 const UUID_2 = '22222222-3333-4444-8555-666666666666';
 const UUID_3 = '33333333-4444-4555-8666-777777777777';
 const UUID_4 = '44444444-5555-4666-8777-888888888888';
+const UUID_5 = '55555555-6666-4777-8888-999999999999';
+const UUID_6 = '66666666-7777-4888-9999-aaaaaaaaaaaa';
 
 let root: string;
 let configDir: string;
@@ -934,6 +936,84 @@ describe('qodercli read-isolation /adopt target guard', () => {
         sessionDataDir: dataDir,
         envSandbox: '',
         target: { cliSessionId: UUID_2, cwd: workDir },
+      })).toBe(true);
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'fails closed when the isolated <BOT_HOME>/qoder root itself is a symlink to a real Qoder dir',
+    () => {
+      const dataDir = join(root, 'symlink-root-data');
+      const botHome = join(root, 'bots', LARK_APP_ID);
+      const linkedQoderRoot = join(botHome, 'qoder');
+      const realQoderRoot = join(root, 'real-qoder-root');
+
+      // A valid transcript sits behind the symlinked root. The plain target
+      // probe follows the link and accepts it (positive control): the gap is
+      // the missing no-follow chain gate, not a missing/mismatched target.
+      writeQoderJsonl(realQoderRoot, qoderProjectSlug(workDir), UUID_5, [
+        { type: 'workspace-directories', directories: [workDir] },
+        { type: 'user', cwd: workDir, message: { role: 'user', content: 'behind root symlink' } },
+      ]);
+      mkdirSync(botHome, { recursive: true });
+      symlinkSync(realQoderRoot, linkedQoderRoot);
+
+      expect(qoderResumeTargetExists({
+        cliSessionId: UUID_5,
+        workingDir: workDir,
+        configDir: linkedQoderRoot,
+      })).toBe(true);
+
+      // The worker's secureQoderHome rejects this same symlink root, so the
+      // import preflight must refuse BEFORE any durable state is rewritten.
+      expect(isIsolatedResumeImportTargetUnavailable({
+        larkAppId: LARK_APP_ID,
+        session: makeQoderSession(),
+        initConfig: { cliId: 'qodercli', readIsolation: true, backendType: 'pty' } as DaemonSession['initConfig'],
+        sessionDataDir: dataDir,
+        envSandbox: '',
+        target: { cliSessionId: UUID_5, cwd: workDir },
+      })).toBe(true);
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'fails closed when the assistantMode users/<owner> chain component is a symlink',
+    () => {
+      const dataDir = join(root, 'assistant-symlink-data');
+      const botHome = join(root, 'bots', LARK_APP_ID);
+      const usersDir = join(botHome, 'users');
+      const ownerLink = join(usersDir, OWNER_OPEN_ID);
+      const realOwnerHome = join(root, 'real-owner-home');
+
+      // Valid owner-scoped transcript behind a symlinked users/<owner> component.
+      writeQoderJsonl(join(realOwnerHome, 'qoder'), qoderProjectSlug(workDir), UUID_6, [
+        { type: 'workspace-directories', directories: [workDir] },
+        { type: 'user', cwd: workDir, message: { role: 'user', content: 'behind owner symlink' } },
+      ]);
+      mkdirSync(usersDir, { recursive: true });
+      symlinkSync(realOwnerHome, ownerLink);
+
+      expect(qoderResumeTargetExists({
+        cliSessionId: UUID_6,
+        workingDir: workDir,
+        configDir: join(ownerLink, 'qoder'),
+      })).toBe(true);
+
+      const assistantSession = makeQoderSession({ assistantOwnerOpenId: OWNER_OPEN_ID });
+      const assistantInit = {
+        cliId: 'qodercli',
+        backendType: 'pty',
+        assistantOwnerOpenId: OWNER_OPEN_ID,
+      } as DaemonSession['initConfig'];
+
+      expect(isIsolatedResumeImportTargetUnavailable({
+        larkAppId: LARK_APP_ID,
+        session: assistantSession,
+        initConfig: assistantInit,
+        sessionDataDir: dataDir,
+        envSandbox: '',
+        target: { cliSessionId: UUID_6, cwd: workDir },
       })).toBe(true);
     },
   );

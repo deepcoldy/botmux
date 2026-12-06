@@ -10366,6 +10366,72 @@ describe('handleCommand', () => {
     );
 
     it.skipIf(process.platform !== 'linux')(
+      'refuses a Qoder import when the isolated BOT_HOME/qoder root is a symlink, with zero writes and zero fork',
+      async () => {
+        const root = mkdtempSync(join(tmpdir(), 'botmux-qoder-adopt-symlink-root-'));
+        const previousDataDir = process.env.SESSION_DATA_DIR;
+        const previousBotmuxSandbox = process.env.BOTMUX_SANDBOX;
+        const realFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+        const targetCwd = join(root, 'project-symlink-root');
+        const symlinkRootId = '77777777-8888-4999-aaaa-bbbbbbbbbbbb';
+        const realQoderRoot = join(root, 'real-qoder-root');
+        const botHome = join(root, 'bots', LARK_APP_ID);
+        realFs.mkdirSync(targetCwd, { recursive: true });
+        const realProjDir = join(realQoderRoot, 'projects', qoderProjectSlug(targetCwd));
+        realFs.mkdirSync(realProjDir, { recursive: true });
+        realFs.writeFileSync(
+          join(realProjDir, `${symlinkRootId}.jsonl`),
+          `${JSON.stringify({ type: 'workspace-directories', directories: [targetCwd] })}\n`
+          + `${JSON.stringify({ type: 'user', cwd: targetCwd, message: { role: 'user', content: 'behind root symlink' } })}\n`,
+        );
+        // <BOT_HOME>/qoder itself is a symlink to a real Qoder root that holds
+        // a valid matching transcript. The raw target probe follows the link;
+        // the worker's secureQoderHome rejects this root.
+        realFs.mkdirSync(botHome, { recursive: true });
+        realFs.symlinkSync(realQoderRoot, join(botHome, 'qoder'));
+        process.env.SESSION_DATA_DIR = join(root, 'data');
+        delete process.env.BOTMUX_SANDBOX;
+
+        const ds = makeDaemonSession({
+          workingDir: '/repo',
+          initConfig: { cliId: 'qodercli', readIsolation: true, backendType: 'pty' } as DaemonSession['initConfig'],
+          session: makeSession({
+            cliId: 'qodercli',
+            workingDir: '/repo',
+            cliSessionId: 'qoder-current',
+            projectRouteRevision: 7,
+          }),
+        });
+        const deps = makeDeps(ds);
+        vi.mocked(forkWorker).mockClear();
+        vi.mocked(sessionStore.updateSession).mockClear();
+        try {
+          await startResumeImportSession({
+            cliSessionId: symlinkRootId, cwd: targetCwd, title: 'Symlink root Qoder', lastActivityAt: 1,
+          }, ds, deps, LARK_APP_ID);
+
+          expect(forkWorker).not.toHaveBeenCalled();
+          expect(sessionStore.updateSession).not.toHaveBeenCalled();
+          expect(ds.workingDir).toBe('/repo');
+          expect(ds.session.workingDir).toBe('/repo');
+          expect(ds.session.cliSessionId).toBe('qoder-current');
+          expect(ds.session.projectRouteRevision).toBe(7);
+          expect(ds.session.projectImportSource).toBeUndefined();
+          const reply = vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1] as string;
+          expect(reply).toContain('qodercli');
+          expect(reply).not.toContain('AtomCode');
+          expect(reply).toContain('已取消导入');
+        } finally {
+          if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+          else process.env.SESSION_DATA_DIR = previousDataDir;
+          if (previousBotmuxSandbox === undefined) delete process.env.BOTMUX_SANDBOX;
+          else process.env.BOTMUX_SANDBOX = previousBotmuxSandbox;
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it.skipIf(process.platform !== 'linux')(
       'allows a read-isolated Qoder CLI import when the target exists in BOT_HOME/qoder with matching cwd',
       async () => {
         const root = mkdtempSync(join(tmpdir(), 'botmux-qoder-adopt-isolated-ok-'));

@@ -199,7 +199,7 @@ import { resolveSessionTranscriptPath } from '../services/transcript-resolver.js
 import { atomcodeResumeTargetExists } from '../services/atomcode-sessions.js';
 import { isolatedAtomcodeHomeForSession } from '../services/atomcode-launch-home.js';
 import { qoderResumeTargetExists } from '../services/qoder-sessions.js';
-import { isolatedQoderHomeForSession } from '../services/qoder-launch-home.js';
+import { isolatedQoderHomeForSession, buildUntrustedChainForIsolatedDir, isSafeUntrustedDirChain } from '../services/qoder-launch-home.js';
 import { coordinationModeIsPrimary } from '../services/durable-coordination-runtime.js';
 import { acquireChatDeletionGuardSync } from '../services/chat-deletion-guard.js';
 import { rehomeReplyTargetState, inheritTurnReplyRouting } from './reply-target.js';
@@ -9370,12 +9370,31 @@ export function isIsolatedResumeImportTargetUnavailable(input: {
     return true;
   }
   const isolatedQoderHome = isolatedQoderHomeForSession(common);
-  if (isolatedQoderHome && qoderResumeTargetExists({
-    cliSessionId: input.target.cliSessionId,
-    workingDir: input.target.cwd,
-    configDir: isolatedQoderHome,
-  }) !== true) {
-    return true;
+  if (isolatedQoderHome) {
+    // Apply the same no-follow chain gate as qoderLocalResumeConfigDirForSession
+    // and the worker's secureQoderHome: a symlink or non-directory anywhere in
+    // <BOT_HOME> → optional users/<owner> → <qoder> must fail closed. Otherwise
+    // qoderResumeTargetExists follows a symlinked <BOT_HOME>/qoder and accepts a
+    // host transcript while the worker rejects that root — durable import state
+    // would be rewritten for a resume the worker cannot start.
+    const assistantOwnerOpenId = input.session.assistantOwnerOpenId
+      ?? input.initConfig?.assistantOwnerOpenId;
+    const untrustedChain = buildUntrustedChainForIsolatedDir(
+      resolve(isolatedQoderHome),
+      input.larkAppId,
+      assistantOwnerOpenId,
+      sessionDataDir,
+    );
+    if (!isSafeUntrustedDirChain(untrustedChain)) {
+      return true;
+    }
+    if (qoderResumeTargetExists({
+      cliSessionId: input.target.cliSessionId,
+      workingDir: input.target.cwd,
+      configDir: isolatedQoderHome,
+    }) !== true) {
+      return true;
+    }
   }
   return false;
 }
