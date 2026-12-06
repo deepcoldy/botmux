@@ -454,7 +454,7 @@ import { automateOpenPlatformSetup, withOpenPlatformAppLock, vcListenerEventGate
 import { approvalAutomationOptionsForBot, mergeApprovalDeferredScopeBuckets, persistNewApprovalDeferredScopes } from './services/approval-deferred-scopes-store.js';
 import { buildApprovalConsoleUrl } from './setup/approval-scope-resolver.js';
 import { repairOpenPlatformRedirects } from './setup/open-platform-redirect-repair.js';
-import { VC_MEETING_FEATURE_SCOPES, VC_MEETING_REALTIME_VOICE_SCOPES } from './setup/verify-permissions.js';
+import { checkVcMeetingPreflightScopes } from './setup/verify-permissions.js';
 import { maybeInstallTraexPluginOnSettingsChange, TRAEX_RECOMMENDED_SOURCE, TRAEX_RECOMMENDED_REF } from './setup/ensure-herdr-integrations.js';
 import { deriveCreateGroupName, selectCreateSessionTargets } from './core/session-create.js';
 import { DASHBOARD_IMAGE_JSON_LIMIT, parseDashboardImageUploads } from './core/dashboard-images.js';
@@ -2093,20 +2093,17 @@ async function fetchGrantedScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'lark
 /**
  * Validate that a bot has the required VC meeting scopes granted.
  * Checks both VC_MEETING_FEATURE_SCOPES and (if realtimeVoice is enabled)
- * VC_MEETING_REALTIME_VOICE_SCOPES.
+ * VC_MEETING_REALTIME_VOICE_SCOPES. On Lark, scopes its developer console does not
+ * offer are reported as a platform limit (`larkUnavailable`), not as missing.
  */
-async function validateVcMeetingScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'apiOnly' | 'clientAssertion' | 'vcMeetingAgent'>): Promise<{ ok: true } | { ok: false; error: string }> {
+async function validateVcMeetingScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'apiOnly' | 'clientAssertion' | 'vcMeetingAgent'>): Promise<{ ok: true } | { ok: false; error: string; larkUnavailable?: true }> {
   const result = await fetchGrantedScopesForBot(bot);
   if (!result.ok) return { ok: false, error: result.error };
-  const needsRealtime = bot.vcMeetingAgent?.realtimeVoice?.enabled === true;
-  const required = needsRealtime
-    ? [...VC_MEETING_FEATURE_SCOPES, ...VC_MEETING_REALTIME_VOICE_SCOPES]
-    : VC_MEETING_FEATURE_SCOPES;
-  const missing = required.filter(s => !result.granted.has(s.name));
-  if (missing.length > 0) {
-    return { ok: false, error: `缺少权限: ${missing.map(s => s.name).join(', ')}` };
-  }
-  return { ok: true };
+  return checkVcMeetingPreflightScopes(
+    bot.brand === 'lark' ? 'lark' : 'feishu',
+    bot.vcMeetingAgent?.realtimeVoice?.enabled,
+    result.granted,
+  );
 }
 
 /**
@@ -2178,7 +2175,8 @@ async function preflightVcMeetingBot(appId: string): Promise<{ ok: true } | { ok
     logger.info(`[vc-agent] skipping open-platform automation for lark-brand bot ${targetAppId} (feishu.cn only)`);
     const scopeCheck = await validateVcMeetingScopesForBot(bot);
     if (!scopeCheck.ok) {
-      return { ok: false, error: `vcMeetingBot_preflight_missing_scopes: ${scopeCheck.error}` };
+      const code = scopeCheck.larkUnavailable ? 'vcMeetingBot_preflight_lark_scope_unavailable' : 'vcMeetingBot_preflight_missing_scopes';
+      return { ok: false, error: `${code}: ${scopeCheck.error}` };
     }
   } else {
     try {
