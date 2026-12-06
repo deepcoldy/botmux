@@ -105,6 +105,7 @@
   "test/dashboard-session-group-tag-repair.test.ts",
   "test/dashboard-sessions-page-wiring.test.ts",
   "test/dashboard-store-bootstrap.test.ts",
+  "test/dashboard-trigger-user-auth-page.test.ts",
   "test/decision-board-delivery.test.ts",
   "test/deferred-suspend.test.ts",
   "test/delegated-grant.test.ts",

@@ -95,6 +95,8 @@ describe('Pi worker: a turn Pi accepted while busy and persists late', () => {
 const { appendFileSync, readFileSync } = require('node:fs');
 const transcript = ${JSON.stringify(transcript)};
 process.stdout.write('Working...\\n');
+const submitReady = process.env.BOTMUX_PI_SUBMIT_READY_NONCE;
+if (submitReady) process.stdout.write('\\x1b]7501;state=idle:kind=botmux-submit-ready:id=' + submitReady + '\\x07');
 const settle = setInterval(() => {
   let rows = '';
   try { rows = readFileSync(transcript, 'utf8'); } catch {}

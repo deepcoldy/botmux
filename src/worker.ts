@@ -347,6 +347,12 @@ import { runRemoteRunnerSessionTool } from './services/remote-runner-session-too
 import { shouldSuppressRemoteRunnerFailureNotice } from './services/bridge-fallback-gate.js';
 import type { ActiveTurnInterruptResult } from './adapters/backend/types.js';
 import { ReadyGate, shouldArmReadyGate } from './utils/ready-gate.js';
+import {
+  PI_SUBMIT_READY_NONCE_ENV,
+  PiSubmitReadyGate,
+  isPiSubmitReadyEvent,
+  shouldArmPiSubmitReadyGate,
+} from './adapters/cli/pi-submit-ready.js';
 import { shouldRunStartupCommandsOnSpawn, shouldDeferInitialPromptForStartup, shouldDeferInitialPromptForReattach, judgeStartupCommandAck, STARTUP_COMMAND_ACK_TIMEOUT_MS as DEFAULT_STARTUP_COMMAND_ACK_TIMEOUT_MS } from './core/startup-commands.js';
 import {
   classifyStartupCommandComposer,
@@ -707,6 +713,7 @@ import { CODEX_APP_BTW_WORKER_TIMEOUT_MS, validCodexAppSideQuestion, type CodexA
 import { normalizeCodexAppCotMarker } from './services/codex-app-cot.js';
 import { normalizeDshCotMarker } from './services/dsh-cot.js';
 import { normalizeAtomcodeCotMarker } from './services/atomcode-cot.js';
+import { normalizeQoderCotMarker } from './services/qoder-cot.js';
 import { t, setDefaultLocale } from './i18n/index.js';
 import { registerPromptOverrideResolver } from './skills/effective-builtins.js';
 import { TerminalRenderer } from './utils/terminal-renderer.js';
@@ -5663,6 +5670,15 @@ let bareShellCheckInProgress = false;
  *  fresh post-hook prompt evidence because sibling hooks may still be running.
  *  Recreated + armed per spawn; disarmed on signal or fallback timeout. */
 let readyGate = new ReadyGate();
+/** Pi: native session_start submit-ready proof. Pi's editor exists before its
+ *  startup submit handler is installed, so screen idle is not enough. Fresh /
+ *  cold-resume Pi spawns only (adopt and warm reattach follow readyGate's
+ *  no-arm convention); recreated per spawn. */
+let piSubmitReadyGate = new PiSubmitReadyGate();
+/** Dedicated 7501 framer used ONLY when programStatusStream is disabled: the
+ *  marker must still be recognized, but ordinary reports must not regain
+ *  authority through a forced parser. */
+let piSubmitReadyMarkerStream: ProgramStatusFramingStream | null = null;
 /** Per-spawn: when the real SessionStart hook signal arrived (not the gate's
  *  timeout fallback, which also marks readyGate received); undefined = not yet. */
 let sessionStartSignalAtMs: number | undefined;
@@ -19512,6 +19528,10 @@ function deferClaudePtyReadyWhileStarting(expectedWrite?: CurrentClaudePtyStartE
         return;
       }
       releaseActiveTurnAuthority('claude_pty_start_timeout', { turnId: head.turnId });
+      // The bounded start wait has ended. Release the detector's folded
+      // predecessor hold so a later child closure or root terminal takes the
+      // normal publish path instead of staying suppressed with no timer.
+      detector.releasePredecessorHold();
     }
     if (busy) return;
     if (ptyOutputGeneration.isCurrent(outputGeneration) && noInterveningInput) {
@@ -19521,6 +19541,11 @@ function deferClaudePtyReadyWhileStarting(expectedWrite?: CurrentClaudePtyStartE
       // A repaint may have invalidated the saved edge. Rediscover readiness
       // from the new viewport and let quiescence/busy detection decide again.
       detector.feed(screen);
+      // In OSC 7501 authority mode feed() only tracks the heuristic tail and
+      // never emits an idle edge. When no intervening input superseded this
+      // write, the bounded recheck is the designated takeover for a folded
+      // predecessor hold: settle through the normal idle path.
+      if (noInterveningInput && detector.programStatusActive()) detector.fireIdle();
     }
   }
 }
@@ -32068,6 +32093,9 @@ async function handleTrustedCodexAppMarker(
     return true;
   }
   if (kind === 'thread' && typeof payload.threadId === 'string') {
+    if (lastInitConfig?.forkSession && payload.threadId && payload.threadId !== lastInitConfig.cliSessionId) {
+      lastInitConfig.forkSession = false;
+    }
     persistCliSessionId(payload.threadId);
     return true;
   }
@@ -32091,8 +32119,10 @@ async function handleTrustedCodexAppMarker(
   }
 
   if (kind === 'cot') {
-    if (lastInitConfig?.cliId === 'atomcode') {
-      const marker = normalizeAtomcodeCotMarker(lastInitConfig.cliId, payload);
+    if (lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli') {
+      const marker = lastInitConfig.cliId === 'qodercli'
+        ? normalizeQoderCotMarker(lastInitConfig.cliId, payload)
+        : normalizeAtomcodeCotMarker(lastInitConfig.cliId, payload);
       if (!marker) {
         log(`${cliName()} dropped untrusted or malformed cot control marker`);
         return true;
@@ -32655,9 +32685,9 @@ async function handleTrustedCodexAppMarker(
         return false;
       }
       if (finalContent && !suppressDelivery && outcome.status !== 'cancelled') {
-      // Drain AtomCode's throttled CoT buffer before final_output so short turns still
-      // land completed tool results and reasoning on the reply card before it settles.
-      if (lastInitConfig?.cliId === 'atomcode'
+      // Drain AtomCode / Qoder CLI's throttled CoT buffer before final_output so short
+      // turns still land completed tool results and reasoning on the reply card before it settles.
+      if ((lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli')
         && typeof flushThinkingUpdate === 'function'
         && typeof thinkingTurn !== 'undefined'
         && thinkingTurn?.turnId === turnId
@@ -33471,8 +33501,57 @@ function cancelAmbiguousSubmissionAfterFailure(
   }
 }
 
+/** Consume Pi's native session_start submit-ready proof. It is not a turn-idle
+ *  report: only this gate opens. The ready edge is re-driven on a microtask so
+ *  the write lands after the PTY chunk has been fully processed; the queue is
+ *  flushed only when markPromptReady actually admitted the edge, because other
+ *  startup gates (notably the argv-baked first-turn start evidence) can still
+ *  reject it and flushPending has no equivalent gate of its own. */
+function handlePiSubmitReadyMarker(event: { id?: string }): void {
+  // closeRequested is terminal: the close handler sets it and only tears the
+  // backend down / bumps the generation after an awaited flush and destroy, so
+  // a proof arriving in that window must not release input for a dying session.
+  if (closeRequested) return;
+  const gateAtSignal = piSubmitReadyGate;
+  const backendAtSignal = backend;
+  const generationAtSignal = cliSpawnGeneration;
+  if (!gateAtSignal.receive(event.id)) {
+    log(`Ignoring Pi submit-ready marker (${event.id ? 'stale or duplicate nonce' : 'missing id'})`);
+    return;
+  }
+  log('Pi session_start submit-ready marker received — releasing the first prompt');
+  queueMicrotask(() => {
+    // A close/restart can retire the proof before this microtask runs.
+    if (closeRequested || piSubmitReadyGate !== gateAtSignal || backend !== backendAtSignal
+      || cliSpawnGeneration !== generationAtSignal || cliRestartInProgress) return;
+    markPromptReady('external');
+    // markPromptReady's accepted tail already flushes; this re-drive only
+    // covers the mocked/extracted seams and any re-entry timing. When the
+    // edge was rejected (isPromptReady still false), do NOT flush: an
+    // unconditional flush could type-ahead a follow-up past an argv-baked
+    // first turn that has not visibly started yet.
+    if (isPromptReady) void flushPending();
+  });
+}
+
 function onPtyData(data: string, isLiveStream = true): void {
   if (!programStatusStream) {
+    // Program Status parsing is off for this launch. A dedicated framer may
+    // still recognize the transient submit-ready marker, but it deliberately
+    // drops probe/ordinary status parts: a forced parser must not regain the
+    // ordinary program-status authority the config disabled.
+    if (piSubmitReadyMarkerStream) {
+      for (const part of piSubmitReadyMarkerStream.feed(data)) {
+        if (part.type === 'data') {
+          handlePtyDataChunk(part.text);
+        } else if (part.type === 'status' && isPiSubmitReadyEvent(part.event)) {
+          lastPtyActivityAtMs = Date.now();
+          lastPtyProgressAtMs = lastPtyActivityAtMs;
+          handlePiSubmitReadyMarker(part.event);
+        }
+      }
+      return;
+    }
     handlePtyDataChunk(data);
     return;
   }
@@ -33493,6 +33572,12 @@ function onPtyData(data: string, isLiveStream = true): void {
     } else if (part.type === 'status') {
       lastPtyActivityAtMs = Date.now();
       lastPtyProgressAtMs = lastPtyActivityAtMs;
+      // A submit-ready marker is startup proof, never a turn status: consume it
+      // before IdleDetector, matched nonce or not, so it cannot become idle.
+      if (isPiSubmitReadyEvent(part.event)) {
+        handlePiSubmitReadyMarker(part.event);
+        continue;
+      }
       if (spawnArgvNeedsWorkingSeed && !spawnArgvTurnStartEvidenceSeen && part.event.state === 'working') {
         spawnArgvTurnStartEvidenceSeen = true;
         spawnArgvTurnStartBusyScanTail = '';
@@ -34474,6 +34559,14 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
     return;
   }
   stopBusyPatternIdleProbe();
+  // Pi: the editor is on screen before its startup submit handler exists, so
+  // quiescence here is not a usable input box. Hold until the native
+  // session_start marker opens this gate (see pi-submit-ready.ts). Applies at
+  // the hard timeout too: a blind write would be restored into the editor.
+  if (piSubmitReadyGate.shouldHold()) {
+    log('Idle detected but holding the first prompt for Pi native session_start submit-ready signal');
+    return;
+  }
   // Ready-gate: a startup selector's ❯ (cjadk et al.) falsely matches
   // readyPattern → the IdleDetector fires idle while the CLI is NOT actually at
   // its input box. Hold off declaring ready until the SessionStart hook signal
@@ -36920,6 +37013,12 @@ async function flushPending(): Promise<void> {
   if (!traexQuestionDeliveryOwnsInput()
     && (lastInitConfig?.cliId !== 'codex' || codexDirectWriteNeedsHardGuard) && sessionInputBlocksDeliveryNow()) {
     holdNativeInputForHardBlock();
+    return;
+  }
+  // Pi: same native startup boundary as markPromptReady, checked independently
+  // because type-ahead flush paths and the first-prompt timeout can bypass it.
+  if (piSubmitReadyGate.shouldHold()) {
+    log(`Holding ${pendingMessages.length} pending message(s) until Pi native session_start submit-ready signal`);
     return;
   }
   // Ready-gate: hold the FIRST prompt until the SessionStart hook fires a true-
@@ -39627,6 +39726,7 @@ function sendToPty(
     awaitingFirstPrompt,
     startupComplete: reattachSteerReady || idleDetector?.isStartupComplete(),
     holdForRunnerReload: shouldHoldCodexRunnerInput(codexRunnerFreshness),
+    holdForPiSubmitReady: piSubmitReadyGate.shouldHold(),
   }) && cliAdapter.mergeQueuedInput === true;
   const mergedQueued = shouldMergeQueued && mergeQueuedCliInput(pendingMessages, next);
   if (mergedQueued) {
@@ -39679,6 +39779,7 @@ function sendToPty(
     awaitingFirstPrompt,
     startupComplete: reattachSteerReady || idleDetector?.isStartupComplete(),
     holdForRunnerReload: shouldHoldCodexRunnerInput(codexRunnerFreshness),
+    holdForPiSubmitReady: piSubmitReadyGate.shouldHold(),
   })) {
     if (!mergedQueued) {
       if (activeTurnBlocks(next)) {
@@ -44608,6 +44709,7 @@ async function spawnCliBody(
       workingDir: cfg.workingDir,
       dataDir: isolatedAtomcodeHome ?? claudeDataDir,
       stateDbPath: zcodeResumeDbPath ?? hermesResumeStateDbPath,
+      scratchMode: scratchRequested,
       env: {
         ...buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy),
         ...botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy),
@@ -44647,6 +44749,12 @@ async function spawnCliBody(
     effectiveResume = false;
     effectiveCliSessionId = undefined;
     effectiveAdapterSessionId = cfg.sessionId;
+    if (cfg.forkSession) {
+      cfg.forkSession = false;
+      if (lastInitConfig && lastInitConfig.sessionId === cfg.sessionId) {
+        lastInitConfig.forkSession = false;
+      }
+    }
     if (effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') {
       // AtomCode creates its replacement ACP session lazily on the next turn;
       // clear the stale wire ID now so an interim /cd, /model, or /restart
@@ -45673,6 +45781,29 @@ async function spawnCliBody(
   // adapter flag (and scrubbed at every session boundary, see child-env.ts).
   if (cliAdapter.injectsTurnIdleHook) childEnv.BOTMUX_TURN_IDLE_COMMAND = turnIdleHookCommand();
   else delete childEnv.BOTMUX_TURN_IDLE_COMMAND;
+  // Pi: hold the first submit until the native session_start proof. A fresh
+  // nonce is minted per real CLI process and injected AFTER configurable env,
+  // then scrubbed for every other CLI (oh-my-pi shares the extension). The
+  // gate is created here, before backend.spawn(), and never outlives this
+  // generation. Adopt / warm persistent reattach arm nothing, matching the
+  // existing readyGate convention.
+  piSubmitReadyGate = new PiSubmitReadyGate();
+  piSubmitReadyMarkerStream = null;
+  delete childEnv[PI_SUBMIT_READY_NONCE_ENV];
+  if (shouldArmPiSubmitReadyGate({
+    cliId: cliAdapter.id,
+    adoptMode: cfg.adoptMode === true,
+    willReattachPersistent,
+    backendType: effectiveBackendType,
+  })) {
+    const submitReadyNonce = randomBytes(16).toString('hex');
+    childEnv[PI_SUBMIT_READY_NONCE_ENV] = submitReadyNonce;
+    piSubmitReadyGate.arm(submitReadyNonce);
+    // When Program Status parsing is disabled for this launch, still recognize
+    // ONLY the transient marker; ordinary 7501 reports stay without authority.
+    if (!programStatusStream) piSubmitReadyMarkerStream = new ProgramStatusFramingStream();
+    log('Pi submit-ready gate armed — holding the first prompt until native session_start');
+  }
   // Claude Code statusline 链：botmux 的进程级 --settings 会遮蔽用户自己的 statusLine
   // （单值、不合并），这里按 Claude 的优先级把它找回来，交给 `botmux statusline` 在落盘
   // 后转发。只对真 claude-code 做（seed / relay 不注入 statusLine）。不按 wrapperCli 分流：
@@ -50546,6 +50677,8 @@ async function spawnCliBody(
   let programStatusFirstPromptHoldLogged = false;
   let programStatusFirstPromptHardTimeoutLogged = false;
   let programStatusFirstPromptHardTimeoutNotified = false;
+  let piSubmitReadyDeadlineScheduled = false;
+  let piSubmitReadyHardTimeoutNotified = false;
   let programStatusFirstPromptRecheckTimer: ReturnType<typeof setTimeout> | null = null;
   // A trust / sign-in / update dialog is waiting for a human. Never force the
   // queue into it (pasted text can even answer it: Grok's trust dialog takes a
@@ -50593,6 +50726,29 @@ async function spawnCliBody(
     if (!awaitingFirstPrompt || backend !== firstPromptBackend || cliSpawnGeneration !== firstPromptGeneration
       || (cliRestartInProgress && !replacementSpawnInProgress)) return;
     if (holdFirstPromptForStartupBlocker(elapsedMs, forced)) return;
+    // The native proof is a one-shot frame. A lost frame must not turn the
+    // queue into permanent silence, but a timeout cannot make an early Enter
+    // safe either: keep the queue and tell the owner how to recover once.
+    if (piSubmitReadyGate.shouldHold()) {
+      const remainingMs = Math.max(0, FIRST_PROMPT_HARD_TIMEOUT_MS - elapsedMs);
+      if (remainingMs > 0 && !piSubmitReadyDeadlineScheduled) {
+        piSubmitReadyDeadlineScheduled = true;
+        const timer = setTimeout(() => releaseFirstPromptTimeout(FIRST_PROMPT_HARD_TIMEOUT_MS, true), remainingMs);
+        timer.unref?.();
+      } else if (remainingMs === 0 && !piSubmitReadyHardTimeoutNotified) {
+        piSubmitReadyHardTimeoutNotified = true;
+        const head = pendingMessages[0];
+        const turnId = head?.turnId ?? currentBotmuxTurnId;
+        const dispatchAttempt = head?.turnId !== undefined ? head.dispatchAttempt : currentBotmuxDispatchAttempt;
+        log('WARN Pi native submit-ready proof did not arrive before the startup deadline; preserving queued input');
+        send({
+          type: 'user_notify', turnId,
+          ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+          message: 'Pi 尚未收到原生启动就绪确认；待投递消息仍保留在队列中，未进行盲目提交。请检查 Web 终端的启动状态；若终端已正常可用，可重启会话恢复投递，不要重复发送原任务。',
+        });
+      }
+      return;
+    }
     // A timeout can recover missing prompt evidence, never contradict explicit
     // loading evidence. Keep the queue/startup flag; the loaded frame re-drives
     // normal idle detection and flushes it without replaying a pasted draft.
@@ -50953,6 +51109,10 @@ function killCli(opts: {
   // remaining cleanup is synchronous today, but generation ownership must not
   // depend on that implementation detail.
   cliSpawnGeneration++;
+  // A killed generation's submit-ready nonce must never release a replacement's
+  // first prompt; the next spawn minting its own nonce re-arms from scratch.
+  piSubmitReadyGate = new PiSubmitReadyGate();
+  piSubmitReadyMarkerStream = null;
   // A TRAE start that reserved the shared-cache domain but has not exec'd yet
   // must not leave a permanent `starting` occupancy behind.
   stopTraexLeaseHeartbeat();

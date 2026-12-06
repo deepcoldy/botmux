@@ -186,7 +186,7 @@ function linkStatusText(tr: Translate, status: AgentLinkStatus): string {
   return tr('agents.stateSynced');
 }
 
-function summarizeSync(tr: Translate, results: readonly BotSyncResult[], bots: readonly BotDefaultsRow[]): { text: string; ok: boolean } {
+export function summarizeSync(tr: Translate, results: readonly BotSyncResult[], bots: readonly BotDefaultsRow[]): { text: string; ok: boolean } {
   const failed = results.filter(result => result.failures.length > 0);
   const closed = results.reduce((sum, result) => sum + result.closedSessions, 0);
   const residual = results.reduce((sum, result) => sum + result.residualSessions, 0);
@@ -198,7 +198,8 @@ function summarizeSync(tr: Translate, results: readonly BotSyncResult[], bots: r
     const error = first.failures[0]!.error;
     const reason = error === 'offline' ? tr('agents.stateOffline')
       : error === 'zero_prompt_unsupported' ? tr('agents.syncZeroPromptUnsupported')
-        : error;
+        : error === 'reply_delivery_unsupported' ? tr('botDefaults.replyDeliverySaveUnsupported')
+          : error;
     parts.push(tr('agents.syncSomeFailed', { failed: failed.length, total: results.length, name, reason }));
   }
   if (closed > 0) parts.push(tr('botDefaults.agentClosedCount', { count: closed }));
