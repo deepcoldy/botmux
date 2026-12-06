@@ -586,10 +586,20 @@ function ensureQoderEntry(path: string, entry: GatewayEntry): boolean {
   const dir = dirname(normalized);
   // Refuse symlinked config dir or settings.json BEFORE creating dirs or lock files.
   assertNotSymlinkConfig(normalized);
+  const desired = qoderGatewayJsonValue(entry);
+  // Fast read-only pre-check: avoid creating a lock file (or failing on a
+  // read-only mount) when settings.json already carries the exact entry.
+  const precheck = readQoderJsonConfigSnapshot(normalized);
+  if (precheck.raw !== undefined) {
+    const servers = qoderServers(precheck.data);
+    if (isDeepStrictEqual(servers.botmux, desired)) return false;
+  }
   mkdirSync(dir, { recursive: true });
   assertNotSymlinkQoderConfigDir(dir);
-  const desired = qoderGatewayJsonValue(entry);
-  return withFileLockSync(normalized, () => {
+  // Canonicalize only the parent directory for the lock target (preserving leaf)
+  // so symlinked-$HOME callers and canonicalized runners share one lock file.
+  const lockTarget = join(canonicalizeParentPreservingLeaf(dir), basename(normalized));
+  return withFileLockSync(lockTarget, () => {
     for (let attempt = 0; attempt < 3; attempt++) {
       const before = readQoderJsonConfigSnapshot(normalized);
       const servers = qoderServers(before.data);
@@ -944,6 +954,54 @@ export function ensureQoderConfigGatewayEntry(
   );
 }
 
+function resolveQoderGatewayConfigPathForEnv(env: NodeJS.ProcessEnv): string | undefined {
+  // Mirror qoderConfigDir + ensureAtomcodeGatewayForEnv: read strictly from the
+  // supplied effective env (never resurrecting keys stripped from process.env by
+  // envPolicy or envUnset) and never write to relative paths.
+  const effectiveHome = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+  const configured = env.QODER_CONFIG_DIR?.trim();
+  let dir: string;
+  if (configured) {
+    if (configured === '~') {
+      if (!isAbsolute(effectiveHome)) return undefined;
+      dir = effectiveHome;
+    } else if (configured.startsWith('~/')) {
+      if (!isAbsolute(effectiveHome)) return undefined;
+      dir = resolve(effectiveHome, configured.slice(2));
+    } else {
+      if (!isAbsolute(configured)) return undefined;
+      dir = configured;
+    }
+  } else {
+    if (!isAbsolute(effectiveHome)) return undefined;
+    dir = join(effectiveHome, '.qoder');
+  }
+  return join(canonicalizeParentPreservingLeaf(dir), 'settings.json');
+}
+
+/**
+ * Ensure `<QODER_CONFIG_DIR>/settings.json` (or `<HOME>/.qoder/settings.json`)
+ * for a managed Qoder CLI launch environment before spawning or reattaching.
+ * Reads strictly from `env` (never resurrecting stripped `process.env` keys),
+ * rejects relative paths, preserves symlink fail-closed semantics, and prefers
+ * the spawn-frozen gateway entry when present in `env`.
+ */
+export function ensureQoderGatewayForEnv(
+  adapter: Pick<CliAdapter, 'id' | 'mcpGateway'>,
+  env: NodeJS.ProcessEnv,
+  entry?: GatewayEntry,
+): GatewayEntryReport | undefined {
+  const spec = adapter.mcpGateway;
+  if (!spec || spec.format !== 'qoder-json') return undefined;
+  const targetPath = resolveQoderGatewayConfigPathForEnv(env);
+  if (!targetPath) return undefined;
+  const desiredEntry = entry ?? frozenAcpGatewayEntry(env);
+  return ensureGatewayEntry(
+    { id: adapter.id, mcpGateway: { ...spec, configPath: targetPath } },
+    desiredEntry,
+  );
+}
+
 /**
  * Per-native-ACP-child-spawn reconcile for the long-lived Qoder runner.
  *
@@ -963,5 +1021,5 @@ export function ensureQoderGatewayForAcpSession(
   entry?: GatewayEntry,
 ): GatewayEntryReport | undefined {
   if (env[MCP_GATEWAY_REQUIRED_ENV] !== '1') return undefined;
-  return ensureQoderConfigGatewayEntry(adapter, env, undefined, entry ?? frozenAcpGatewayEntry(env));
+  return ensureQoderGatewayForEnv(adapter, env, entry);
 }

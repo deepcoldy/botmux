@@ -53,6 +53,8 @@ describe('quota fallback config normalization', () => {
     [{ enabled: true, targetAppId: 'cli_source' }, /current bot/],
     [{ enabled: true, targetAppId: 'cli_target', kinds: [] }, /at least one/],
     [{ enabled: true, targetAppId: 'cli_target', kinds: ['daily'] }, /usage and rate/],
+    // `refusal` is a same-bot chain kind; the backup-bot handoff never takes it.
+    [{ enabled: true, targetAppId: 'cli_target', kinds: ['refusal'] }, /accepts only usage and rate$/],
     [{ enabled: true, targetAppId: 'cli_target', message: '   ' }, /non-blank/],
     [{ enabled: true, targetAppId: 'cli_target', message: '<at id=ou_x></at> hi' }, /native <at>/],
     [{ enabled: true, targetAppId: 'cli_target', message: 'x'.repeat(MAX_QUOTA_FALLBACK_MESSAGE_LENGTH + 1) }, /at most/],

@@ -39,7 +39,7 @@ describe('QuotaFallbackChainSection', () => {
     ttadkModelSuggestions: [],
   };
 
-  function renderSection(bot: Record<string, unknown>) {
+  function renderSection(bot: Record<string, unknown>, startCli = 'claude-code') {
     const calls: Array<{ url: string; body?: any }> = [];
     vi.stubGlobal('fetch', vi.fn(async (url: any, init?: RequestInit) => {
       const body = init?.body ? JSON.parse(init.body as string) : undefined;
@@ -57,7 +57,7 @@ describe('QuotaFallbackChainSection', () => {
       renderer = TestRenderer.create(createElement(QuotaFallbackChainSection, {
         bot: { larkAppId: 'cli_chain', cliId: 'claude-code', model: 'opus', ...bot } as any,
         cliState: CLI_STATE as any,
-        startCli: 'claude-code',
+        startCli,
         patchBot,
       }));
     });
@@ -106,6 +106,32 @@ describe('QuotaFallbackChainSection', () => {
     await act(async () => { notice().props.onChange('thread'); });
     await act(async () => { await h.root.findByProps({ 'data-action': 'save-quota-fallback-chain' }).props.onClick(); });
     expect(h.saves().at(-1)!.body).not.toHaveProperty('notice');
+  });
+
+  it('leaves the safety-refusal kind off by default and saves it once ticked', async () => {
+    const h = renderSection({
+      quotaFallbackChain: { enabled: true, kinds: ['usage', 'rate'], steps: [{ cliId: 'claude-code', model: 'gateway-model-a' }] },
+    });
+    const box = () => h.root.findByProps({ 'data-quota-fallback-chain-kind': 'refusal' });
+    expect(box().props.checked).toBe(false);
+    await act(async () => { box().props.onChange({ currentTarget: { checked: true }, target: { checked: true } }); });
+    expect(box().props.checked).toBe(true);
+    await act(async () => { await h.root.findByProps({ 'data-action': 'save-quota-fallback-chain' }).props.onClick(); });
+    expect(h.saves()).toEqual([{
+      url: '/api/bots/cli_chain/quota-fallback-chain',
+      body: { enabled: true, kinds: ['usage', 'rate', 'refusal'], steps: [{ cliId: 'claude-code', model: 'gateway-model-a' }] },
+    }]);
+  });
+
+  it('greys out the safety-refusal kind when neither the bot nor a step runs Claude Code', async () => {
+    const h = renderSection({
+      cliId: 'traex', model: 'GPT-6.1-Sol',
+      quotaFallbackChain: { enabled: true, kinds: ['usage', 'rate'], steps: [{ cliId: 'traex', model: 'DeepSeek-V4.1-Flash' }] },
+    }, 'traex');
+    expect(h.root.findByProps({ 'data-quota-fallback-chain-kind': 'refusal' }).props.disabled).toBe(true);
+    expect(h.root.findByProps({ 'data-quota-fallback-chain-kind': 'rate' }).props.disabled).toBe(false);
+    await act(async () => { h.root.findAll(node => node.props.dataInput === 'quotaFallbackChainCli0')[0]!.props.onChange('claude-code'); });
+    expect(h.root.findByProps({ 'data-quota-fallback-chain-kind': 'refusal' }).props.disabled).toBe(false);
   });
 
   it('refuses to save an enabled chain with a step that has no CLI', async () => {
