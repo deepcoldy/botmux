@@ -64,6 +64,8 @@ export interface AgentWorkspaceConfig {
   workingDir: string;
   /** 仅 mode 为 default 时有意义。 */
   autoWorktree: boolean;
+  /** 未设置时保留各 Bot 当前提示偏好；显式设置时随工作区下发。 */
+  autoWorktreeNotify?: boolean;
 }
 
 export interface AgentSandboxConfig { mode: AgentSandboxMode }
@@ -146,12 +148,16 @@ function normalizeWorkspace(raw: unknown): NormalizeResult<AgentWorkspaceConfig>
   const workingDir = str(raw.workingDir);
   if (workingDir.length > AGENT_WORKING_DIR_MAX) return { ok: false, error: 'working_dir_too_long' };
   if (mode !== 'off' && !workingDir) return { ok: false, error: 'working_dir_required' };
+  if (raw.autoWorktreeNotify !== undefined && typeof raw.autoWorktreeNotify !== 'boolean') {
+    return { ok: false, error: 'invalid_auto_worktree_notify' };
+  }
   return {
     ok: true,
     value: {
       mode: mode as AgentWorkspaceMode,
       workingDir: mode === 'off' ? '' : workingDir,
       autoWorktree: mode === 'default' && raw.autoWorktree === true,
+      ...(raw.autoWorktreeNotify !== undefined ? { autoWorktreeNotify: raw.autoWorktreeNotify } : {}),
     },
   };
 }
@@ -272,6 +278,7 @@ export interface AgentBotSnapshot {
   defaultOncall?: { enabled?: boolean; workingDir?: string };
   defaultWorkingDir?: string | null;
   defaultWorkingDirAutoWorktree?: boolean;
+  defaultWorkingDirAutoWorktreeNotify?: boolean;
   sandbox?: boolean;
   sandboxMode?: string | null;
   backendType?: string | null;
@@ -300,6 +307,7 @@ export function botSectionValues(bot: AgentBotSnapshot): Required<AgentSectionsC
       mode,
       workingDir: mode === 'off' ? '' : str(mode === 'oncall' ? oncall.workingDir : bot.defaultWorkingDir),
       autoWorktree: mode === 'default' && bot.defaultWorkingDirAutoWorktree === true,
+      autoWorktreeNotify: bot.defaultWorkingDirAutoWorktreeNotify !== false,
     },
     sandbox: { mode: sandboxMode },
     backend: {
@@ -316,7 +324,7 @@ export function botSectionValues(bot: AgentBotSnapshot): Required<AgentSectionsC
 
 export type AgentDiffField =
   | 'cliId' | 'model' | 'reasoningEffort' | 'configDir'
-  | 'workspaceMode' | 'workingDir' | 'autoWorktree'
+  | 'workspaceMode' | 'workingDir' | 'autoWorktree' | 'autoWorktreeNotify'
   | 'sandboxMode' | 'backendType' | 'startupCommands' | 'promptInjection';
 
 export interface AgentFieldDiff {
@@ -366,6 +374,9 @@ export function diffAgentSections(agent: AgentSectionsConfig, bot: AgentBotSnaps
     }
     if (agent.workspace.mode === 'default' && agent.workspace.autoWorktree !== cur.autoWorktree) {
       push('workspace', 'autoWorktree', String(agent.workspace.autoWorktree), String(cur.autoWorktree));
+    }
+    if (agent.workspace.autoWorktreeNotify !== undefined && agent.workspace.autoWorktreeNotify !== cur.autoWorktreeNotify) {
+      push('workspace', 'autoWorktreeNotify', String(agent.workspace.autoWorktreeNotify), String(cur.autoWorktreeNotify));
     }
   }
   if (agent.sandbox && sectionAppliesTo('sandbox', agent, current) && agent.sandbox.mode !== current.sandbox.mode) {
@@ -498,6 +509,7 @@ export function agentPushRequests(
         mode: agent.workspace.mode,
         workingDir: agent.workspace.workingDir,
         autoWorktree: agent.workspace.mode === 'default' && agent.workspace.autoWorktree,
+        ...(agent.workspace.autoWorktreeNotify !== undefined ? { autoWorktreeNotify: agent.workspace.autoWorktreeNotify } : {}),
       },
     });
   }
