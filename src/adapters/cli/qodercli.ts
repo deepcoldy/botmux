@@ -9,8 +9,15 @@ import { runnerArgv0 } from '../../core/self-spawn.js';
 import { resolveRunnerPath } from './runner-path.js';
 import { builtinSkillBlockForInjectsSessionContext } from '../../skills/injection-mode.js';
 import { whiteboardEnabled } from '../../services/whiteboard-store.js';
-import { qoderResumeTargetExists } from '../../services/qoder-sessions.js';
+import {
+  discoverQoderSessions,
+  isValidQoderSessionId,
+  qoderResumeTargetExists,
+} from '../../services/qoder-sessions.js';
+import { QoderAcpSession, type QoderAcpObservedState } from '../../services/qoder-acp.js';
 import type { CliAdapter } from './types.js';
+
+const DEFAULT_QODER_FORK_TIMEOUT_MS = 15_000;
 
 function resolveHome(env: NodeJS.ProcessEnv = process.env): string {
   return env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
@@ -45,6 +52,85 @@ function effectiveQoderEnv(
   const inherited = { ...process.env };
   for (const key of envUnset ?? []) delete inherited[key];
   return { ...inherited, ...env };
+}
+
+/** Build the spawn env slice forwarded into the Qoder runner (`QODER_CONFIG_DIR`). */
+export function buildQoderSpawnEnv(
+  env?: NodeJS.ProcessEnv,
+  envUnset?: readonly string[],
+): Record<string, string> {
+  const nativeEnv = effectiveQoderEnv(env, envUnset);
+  return {
+    QODER_CONFIG_DIR: canonicalizePath(qoderConfigDir(nativeEnv)),
+  };
+}
+
+export interface ForkQoderSessionOptions {
+  sourceSessionId: string;
+  workingDir: string;
+  configDir?: string;
+  env?: NodeJS.ProcessEnv;
+  envUnset?: readonly string[];
+  bin?: string;
+  timeoutMs?: number;
+}
+
+export interface ForkQoderSessionResult {
+  sessionId: string;
+  state: QoderAcpObservedState;
+}
+
+/** Fork a persisted Qoder session via native ACP `session/fork` using a short-lived
+ *  subprocess with bounded timeout, isolated `QODER_CONFIG_DIR`, and graceful close. */
+export async function forkQoderSession(
+  opts: ForkQoderSessionOptions,
+): Promise<ForkQoderSessionResult> {
+  const sourceSessionId = typeof opts.sourceSessionId === 'string' ? opts.sourceSessionId.trim() : '';
+  if (!isValidQoderSessionId(sourceSessionId)) {
+    throw new Error('Invalid Qoder source session ID');
+  }
+  const workingDir = opts.workingDir?.trim();
+  if (!workingDir) {
+    throw new Error('Invalid Qoder working directory');
+  }
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_QODER_FORK_TIMEOUT_MS;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) {
+    throw new Error('Invalid Qoder fork timeout');
+  }
+  const nativeEnv = effectiveQoderEnv(opts.env, opts.envUnset);
+  const explicitConfigDir = opts.configDir?.trim();
+  const resolvedConfigDir = canonicalizePath(
+    explicitConfigDir
+      ? qoderConfigDir({ ...nativeEnv, QODER_CONFIG_DIR: explicitConfigDir })
+      : qoderConfigDir(nativeEnv),
+  );
+  const executable = resolveCommandEntry(opts.bin?.trim() || 'qodercli');
+
+  const session = new QoderAcpSession({
+    executable,
+    cwd: resolve(workingDir),
+    env: { ...nativeEnv, QODER_CONFIG_DIR: resolvedConfigDir },
+    extraCliArgs: ['--config-dir', resolvedConfigDir],
+    nativeSessionId: sourceSessionId,
+    forkSession: true,
+    idleTimeoutMs: 0,
+    requestTimeoutMs: timeoutMs,
+  });
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('qoder_fork_timeout')), timeoutMs);
+  timer.unref?.();
+  try {
+    const state = await session.open(controller.signal);
+    const forkedId = session.sessionId;
+    if (!forkedId || forkedId === sourceSessionId || !isValidQoderSessionId(forkedId)) {
+      throw new Error('qoder_acp_fork_invalid');
+    }
+    return { sessionId: forkedId, state };
+  } finally {
+    clearTimeout(timer);
+    await session.close(true).catch(() => {});
+  }
 }
 
 /** Long-lived framed runner reusing a session-scoped native `qodercli --acp`
@@ -110,8 +196,9 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
       env,
       envUnset,
     }) {
-      if (resume && forkSession) {
-        throw new Error('Qoder CLI ACP does not support session forks via buildArgs yet; create a new topic instead.');
+      const trimmedResumeSessionId = resumeSessionId?.trim() || undefined;
+      if (resume && forkSession && !trimmedResumeSessionId) {
+        throw new Error('Qoder CLI ACP requires a source session ID to fork.');
       }
       // Under read isolation, QODER_CONFIG_DIR is pinned to <BOT_HOME>/qoder by the
       // worker and must not be stripped by a per-bot envUnset entry.
@@ -134,7 +221,10 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
         '--config-dir', dataDir,
       ];
       if (workingDir) args.push('--cwd', workingDir);
-      if (resume && resumeSessionId) args.push('--native-session-id', resumeSessionId);
+      if (resume && trimmedResumeSessionId) {
+        args.push('--native-session-id', trimmedResumeSessionId);
+        if (forkSession) args.push('--fork-session');
+      }
       if (model?.trim()) args.push('--model', model.trim());
       if (reasoningEffort) args.push('--effort', reasoningEffort);
       args.push('--permission-mode', disableCliBypass ? 'default' : 'yolo');
@@ -162,14 +252,28 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
       return args;
     },
     resumeRequiresCliSessionId: true,
-    // Tier-1 resume preflight against the SAME root the spawn uses: the worker
-    // passes the pinned isolated <BOT_HOME>/qoder as dataDir. A stale native id
-    // from a pre-isolation session (whose projects/ was not migrated) probes
-    // false, so the worker drops --native-session-id and starts a fresh session
-    // with the existing user-visible fallback instead of failing ACP resume
-    // on every turn.
-    checkResumeTargetExists({ sessionId, cliSessionId, workingDir, dataDir, env }) {
-      return qoderResumeTargetExists({ sessionId, cliSessionId, workingDir, dataDir, env });
+    checkResumeTargetExists({ cliSessionId, workingDir, dataDir: explicitDataDir, env, scratchMode }) {
+      // Qoder ACP mints its own native session ID (never Botmux's sessionId).
+      // Without a persisted cliSessionId, buildArgs cannot pass --native-session-id.
+      if (!cliSessionId || !cliSessionId.trim()) return false;
+      if (scratchMode) return undefined;
+      return qoderResumeTargetExists({
+        cliSessionId,
+        workingDir,
+        configDir: explicitDataDir,
+        env,
+        scratchMode,
+      });
+    },
+    listResumableSessions({ limit, exclude, env, targetId, workingDir, configDir }) {
+      return discoverQoderSessions({
+        configDir,
+        workingDir,
+        targetId,
+        limit,
+        exclude,
+        env,
+      });
     },
     buildResumeCommand({ cliSessionId }) {
       if (!cliSessionId) return null;

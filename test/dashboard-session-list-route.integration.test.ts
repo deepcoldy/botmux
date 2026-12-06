@@ -1,13 +1,13 @@
 // Real Dashboard process and HTTP routing for the browser session list (`GET /api/sessions`);
 // daemon replies are isolated fixtures. No real worker, session or external service is touched.
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
 import { join, resolve } from 'node:path';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import type { ChildProcess } from 'node:child_process';
-import { spawnTsScript } from './helpers/ts-runner.js';
+import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
 import { loadOrCreatePersistedToken } from '../src/dashboard/auth.js';
 import { loopbackFetch } from '../src/core/loopback-fetch.js';
 
@@ -45,7 +45,7 @@ describe('Dashboard session list route', () => {
     root = '';
   });
 
-  it('keeps the legacy full list, bounds the board, and keyword-searches the whole closed archive', async () => {
+  it.each(['disabled', 'primary'])('serves the full list, board and searchable archive (%s)', async mode => {
     root = mkdtempSync(join(tmpdir(), 'botmux-session-list-route-'));
     const isolatedHome = join(root, 'home');
     const botmuxDir = join(isolatedHome, '.botmux');
@@ -82,6 +82,7 @@ describe('Dashboard session list route', () => {
       }],
     };
 
+    const unavailable = new Set<string>();
     for (const [index, bot] of bots.entries()) {
       const daemon = createServer((req, res) => {
         const route = req.url ?? '/';
@@ -91,6 +92,7 @@ describe('Dashboard session list route', () => {
           return;
         }
         if (req.method === 'GET' && route === '/api/sessions') {
+          if (unavailable.has(bot.appId)) { res.writeHead(503); res.end(); return; }
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ sessions: rowsByBot[bot.appId].map(row => ({ ...row, larkAppId: bot.appId, cliId: 'codex' })) }));
           return;
@@ -111,9 +113,12 @@ describe('Dashboard session list route', () => {
         startedAt: Date.now(), lastHeartbeat: Date.now() }));
     }
 
+    const provider = tsRunnerPrefix();
     child = spawnTsScript(resolve('src/index-dashboard.ts'), [], {
       cwd: resolve('.'),
       env: { ...process.env, HOME: isolatedHome, USERPROFILE: isolatedHome, SESSION_DATA_DIR: dataDir,
+        BOTMUX_COORDINATION_MODE: mode, BOTMUX_COORDINATION_PROVIDER_BIN: provider.command,
+        BOTMUX_COORDINATION_PROVIDER_ARGS_JSON: JSON.stringify([...provider.prefixArgs, resolve('test/fixtures/durable-coordination-provider.ts')]),
         BOTS_CONFIG: botsPath, BOTMUX_DASHBOARD_PORT: '7891', BOTMUX_DASHBOARD_HOST: '127.0.0.1',
         BOTMUX_DASHBOARD_PUBLIC_READONLY: 'false' },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -141,6 +146,7 @@ describe('Dashboard session list route', () => {
     const legacy = await list('');
     expect(legacy.body.sessions).toHaveLength(61);
     expect(legacy.body).not.toHaveProperty('closedCursor');
+    expect(legacy.body.sessions.every((row: Row) => row.snapshotStale === undefined)).toBe(true);
 
     const board = await list('?view=board');
     expect(board.status).toBe(200);
@@ -158,5 +164,58 @@ describe('Dashboard session list route', () => {
 
     expect(await list(`?view=closed&q=${'x'.repeat(201)}`)).toEqual({ status: 400, body: { ok: false, error: 'invalid_session_query' } });
     expect(await list('?view=board&q=routine')).toEqual({ status: 400, body: { ok: false, error: 'invalid_session_query' } });
+    if (mode === 'primary') {
+      unavailable.add('cli-list-plain');
+      const partial = await list('?view=board');
+      expect(partial.status).toBe(200);
+      expect(partial.body.sessions.find((row: Row) => row.sessionId === 'live-1')).toMatchObject({
+        title: 'Live work', snapshotStale: true,
+      });
+      const mixed = await list('');
+      expect(mixed.body.sessions.find((row: Row) => row.sessionId === 'closed-renamed')).not.toHaveProperty('snapshotStale');
+      // An empty but authoritative snapshot still makes a degraded board serviceable.
+      rowsByBot['cli-list-renamed'] = [];
+      const emptyPeer = await list('');
+      expect(emptyPeer.status).toBe(200);
+      expect(emptyPeer.body.sessions.find((row: Row) => row.sessionId === 'live-1')).toHaveProperty('snapshotStale', true);
+      // The empty snapshot is authoritative for the renamed bot: its previously
+      // cached row is absent from this success and must stay marked stale.
+      // Bot-level freshness would clear the marker for the whole app and
+      // present the ghost row as freshly confirmed.
+      expect(emptyPeer.body.sessions.find((row: Row) => row.sessionId === 'closed-renamed'))
+        .toMatchObject({ sessionId: 'closed-renamed', snapshotStale: true });
+      // A successful PARTIAL snapshot covers only the ids it returns: omitted
+      // cached rows stay stale while the returned row is fresh.
+      rowsByBot['cli-list-renamed'] = [{
+        sessionId: 'renamed-current', status: 'active', title: 'Renamed current', lastMessageAt: base + 5_000,
+      }];
+      const partialPeer = await list('');
+      expect(partialPeer.status).toBe(200);
+      expect(partialPeer.body.sessions.find((row: Row) => row.sessionId === 'closed-renamed'))
+        .toMatchObject({ snapshotStale: true });
+      expect(partialPeer.body.sessions.find((row: Row) => row.sessionId === 'renamed-current'))
+        .not.toHaveProperty('snapshotStale');
+      unavailable.add('cli-list-renamed');
+      expect((await list('')).status).toBe(503);
+      unavailable.delete('cli-list-plain');
+      rowsByBot['cli-list-plain'] = [{ sessionId: 'live-1', status: 'working', title: 'Recovered' }];
+      const recovered = await list('?view=board');
+      const live = recovered.body.sessions.find((row: Row) => row.sessionId === 'live-1');
+      expect(live).toMatchObject({ title: 'Recovered' });
+      expect(live).not.toHaveProperty('snapshotStale');
+
+      // A missed heartbeat removes the daemon from the registry even if its
+      // local cached rows and its HTTP socket still exist.
+      unavailable.delete('cli-list-renamed');
+      const descriptorPath = join(registryDir, 'cli-list-plain.json');
+      const descriptor = JSON.parse(readFileSync(descriptorPath, 'utf8'));
+      writeFileSync(descriptorPath, JSON.stringify({ ...descriptor, lastHeartbeat: Date.now() - 120_000 }));
+      await vi.waitFor(async () => {
+        const snapshot = await list('?view=board');
+        const row = snapshot.body.sessions?.find((row: Row) => row.sessionId === 'live-1');
+        expect(row).toMatchObject({ title: 'Recovered', snapshotStale: true });
+      }, { timeout: 5_000 });
+
+    }
   }, 60_000);
 });
