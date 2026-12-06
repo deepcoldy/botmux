@@ -15,6 +15,8 @@ import type {
   CompleteOutboxAttemptInput,
   ControlOperationAttempt,
   ControlOperationMutationResult,
+  DeleteAuxiliaryStateInput,
+  DeleteAuxiliaryStateResult,
   DurableAuxiliaryStateRecord,
   DurableCoordinationStore,
   DurableControlOperationRecord,
@@ -91,6 +93,13 @@ CREATE TABLE IF NOT EXISTS durable_auxiliary_state (
   value_json TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS durable_auxiliary_revision_floor (
+  singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+  min_create_revision INTEGER NOT NULL DEFAULT 0 CHECK(min_create_revision >= 0)
+);
+INSERT OR IGNORE INTO durable_auxiliary_revision_floor(singleton, min_create_revision)
+  VALUES(1, 0);
 
 CREATE TABLE IF NOT EXISTS durable_inbox (
   event_id TEXT PRIMARY KEY,
@@ -707,7 +716,14 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
       if (input.expectedRevision === null ? !!row : !row || Number(row.revision) !== input.expectedRevision) {
         return { kind: 'conflict' as const, ...(row ? { current: auxiliaryStateRecord(row) } : {}) };
       }
-      const revision = row ? Number(row.revision) + 1 : 1;
+      const revision = row
+        ? Number(row.revision) + 1
+        : (() => {
+          const floorRow = this.db.prepare(
+            'SELECT min_create_revision FROM durable_auxiliary_revision_floor WHERE singleton = 1',
+          ).get() as { min_create_revision: number } | undefined;
+          return (floorRow ? Number(floorRow.min_create_revision) : 0) + 1;
+        })();
       this.db.prepare(
         'INSERT INTO durable_auxiliary_state(state_key, revision, value_json, updated_at) VALUES(?, ?, ?, ?) '
         + 'ON CONFLICT(state_key) DO UPDATE SET revision = excluded.revision, '
@@ -717,6 +733,29 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
         kind: 'written' as const,
         record: { stateKey: input.lease.sessionKey, revision, value: input.value, updatedAt: now },
       };
+    });
+  }
+
+  async deleteAuxiliaryState(input: DeleteAuxiliaryStateInput): Promise<DeleteAuxiliaryStateResult> {
+    const now = this.now();
+    if (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1) {
+      throw new Error('expectedRevision must be a positive safe integer');
+    }
+    return this.transaction(() => {
+      if (!this.leaseIsCurrent(input.lease, now)) return { kind: 'stale_lease' as const };
+      const row = this.db.prepare(
+        'SELECT state_key, revision, value_json, updated_at FROM durable_auxiliary_state WHERE state_key = ?',
+      ).get(input.lease.sessionKey) as AuxiliaryStateRow | undefined;
+      if (!row) return { kind: 'not_found' as const };
+      if (Number(row.revision) !== input.expectedRevision) {
+        return { kind: 'conflict' as const, current: auxiliaryStateRecord(row) };
+      }
+      this.db.prepare(
+        'INSERT INTO durable_auxiliary_revision_floor(singleton, min_create_revision) VALUES(1, ?) '
+        + 'ON CONFLICT(singleton) DO UPDATE SET min_create_revision = MAX(min_create_revision, excluded.min_create_revision)',
+      ).run(Number(row.revision));
+      this.db.prepare('DELETE FROM durable_auxiliary_state WHERE state_key = ?').run(input.lease.sessionKey);
+      return { kind: 'deleted' as const };
     });
   }
 
