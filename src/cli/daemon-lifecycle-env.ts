@@ -89,6 +89,9 @@ export const DAEMON_ENV_KEYS = [
   'BOTMUX_REPLICA_TTL_MS',
   'BOTMUX_REPLICA_MAX_SESSIONS',
   'BOTMUX_REPLICA_LOAD_SKEW_THRESHOLD',
+  'BOTMUX_REPLICA_NODE_RETENTION_MS',
+  'BOTMUX_REPLICA_CONTROL_RETENTION_MS',
+  'BOTMUX_REPLICA_GC_INTERVAL_MS',
   'BOTMUX_FORWARD_FOLLOWUP_WAIT_MS',
   // Per-step sender display-name lookup budget. Must ride the file snapshot:
   // unlike a shell start, a restart issued from inside a session (or a

@@ -63,6 +63,18 @@ daemon 在每次心跳周期评估本副本是否应继续认领新 inbox 分区
 | `BOTMUX_REPLICA_TTL_MS` | `35000` | 节点心跳 TTL（ms，范围 `5000–300000`，且须 `> heartbeatMs`） |
 | `BOTMUX_REPLICA_MAX_SESSIONS` | 未设置（不封顶） | **单个 bot daemon（按 larkAppId）**活跃会话软上限，达到后暂停该进程认领新 inbox；同 replica 多 bot 的展示容量在全有上限时求和 |
 | `BOTMUX_REPLICA_LOAD_SKEW_THRESHOLD` | 未设置（关闭偏斜让渡） | 比最闲健康同行多出至少 `K` 个活跃会话时主动让渡新认领 |
+| `BOTMUX_REPLICA_NODE_RETENTION_MS` | `86400000`（24h） | 离线 `node::` 历史记录保留期，超过后可由 GC 安全回收（范围 `60000–30d`） |
+| `BOTMUX_REPLICA_CONTROL_RETENTION_MS` | `604800000`（7d） | 无保留节点的过期 `control::` 历史记录保留期（范围 `60000–90d`） |
+| `BOTMUX_REPLICA_GC_INTERVAL_MS` | `300000`（5m） | 副本池过期记录定期回收间隔（范围 `10000–24h`） |
+
+## 保留期 GC 与流式分页（#4267）
+
+- **Fenced CAS 删除原语与单调 revision 防 ABA**：`DurableAuxiliaryStateStore` 新增可选的 `deleteAuxiliaryState({ lease, expectedRevision })`（外部 provider 经 `hello.capabilities` 声明 `'deleteAuxiliaryState'` 协商，完全向后兼容旧 provider）。删除必须持有该 key 的租约且精确匹配 `revision`；SQLite 参考实现通过 O(1) `durable_auxiliary_revision_floor` 保证同一 `state_key` 删除后重建永不复用历史 revision，彻底杜绝过期 GC 的 ABA 误删。
+- **跨键复活防线、租约续期与版本偏斜保护**：
+  - `node::` 首次创建或 GC 后复活时先获取同副本 `control::<replicaId>` 租约完成跨键串行化；GC 删除 `control::<replicaId>` 前持同名 `control` 租约实时复查 `node::<replicaId>::` 前缀为零且再次校验 `revision` 与保留期，确保节点复活后绝不误删有效 `draining` 指令；
+  - 不可解析或未来版本记录从已校验的 state key 恢复 `replicaId`，同样受 `retainedReplicaIds`、`skipReplicaIds`/`skipNodeKeys` 与保留期保护；
+  - 长 GC 过程中持续续期 `auxiliary::replica-pool::gc-lease`，续期失败或 `stop()` 取消时立刻中止；runtime 的 `stop()` 若在预算内未等到在途 GC 结算则返回 `timed_out`，且自身保护收窄至当前活跃 bot 组件 key（`skipNodeKeys`）。
+- **流式边扫边清与分页恢复**：`listClusterSnapshot` 保持严格触顶报错以防静默截断；`pruneStaleRecords` 边分页扫描边提交单轮删除（默认每轮上限 64 条），触顶或达删除上限时保留已提交进度并返回 `truncated` 与可续扫游标（`nextNodeStateKey` / `nextControlStateKey`），确保超过 128,000 条后仍可持续收敛恢复；`load_skew` 热路径传入 `includeOffline: false` 扫描期直接过滤离线历史记录。
 
 ## Dashboard 统一管理接口
 

@@ -36,8 +36,8 @@ import { BOTMUX_REQUIRED_SCOPES, VC_MEETING_FEATURE_SCOPES, VC_MEETING_REALTIME_
 const appId = 'cli_vc_adversarial';
 const voiceScope = 'vc:meeting.bot.realtime:write';
 const allScopes = [...BOTMUX_REQUIRED_SCOPES, ...VC_MEETING_FEATURE_SCOPES, ...VC_MEETING_REALTIME_VOICE_SCOPES].map(scope => scope.name);
-const makeBot = (admin = 'ou_admin') => ({
-  config: { larkAppId: appId, larkAppSecret: 'fake-secret', brand: 'feishu', vcMeetingAgent: { enabled: true } },
+const makeBot = (admin = 'ou_admin', brand: 'feishu' | 'lark' = 'feishu') => ({
+  config: { larkAppId: appId, larkAppSecret: 'fake-secret', brand, vcMeetingAgent: { enabled: true } },
   resolvedAllowedUsers: [admin],
   botName: 'AdversarialFixture',
 });
@@ -351,5 +351,30 @@ describe('independent VC notification adversarial boundaries', () => {
     expect(fs.existsSync(markerPath())).toBe(true);
     childCheck();
     expect(fs.readFileSync(join(dataDir, 'deliveries.log'), 'utf8')).toBe('delivered\n');
+  });
+
+  // Lark 开发者后台没有实时语音权限；realtimeVoice 不配（默认开启）正是 Lark 用户实际拿到的配置。
+  // fixture 已授予全部核心权限，所以这里的私信只可能来自 VC 体检。
+  const vcDms = () => transport.dm.mock.calls;
+
+  it('does not ask a Lark admin to enable the realtime voice scope, which Lark does not offer', async () => {
+    transport.bot = makeBot('ou_admin', 'lark');
+    await checkRequiredScopes(appId);
+    expect(vcDms()).toEqual([]);
+  });
+
+  it('still warns a Lark admin about the VC scopes Lark does offer, without listing realtime voice', async () => {
+    transport.bot = makeBot('ou_admin', 'lark');
+    transport.missing = ['vc:meeting.bot.join:write', voiceScope];
+    await checkRequiredScopes(appId);
+    expect(vcDms()).toHaveLength(1);
+    expect(String(vcDms()[0][2])).toContain('vc:meeting.bot.join:write');
+    expect(String(vcDms()[0][2])).not.toContain(voiceScope);
+  });
+
+  it('keeps requiring the realtime voice scope for Feishu bots', async () => {
+    await checkRequiredScopes(appId);
+    expect(vcDms()).toHaveLength(1);
+    expect(String(vcDms()[0][2])).toContain(voiceScope);
   });
 });
