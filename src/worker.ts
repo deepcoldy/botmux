@@ -19513,6 +19513,10 @@ function deferClaudePtyReadyWhileStarting(expectedWrite?: CurrentClaudePtyStartE
         return;
       }
       releaseActiveTurnAuthority('claude_pty_start_timeout', { turnId: head.turnId });
+      // The bounded start wait has ended. Release the detector's folded
+      // predecessor hold so a later child closure or root terminal takes the
+      // normal publish path instead of staying suppressed with no timer.
+      detector.releasePredecessorHold();
     }
     if (busy) return;
     if (ptyOutputGeneration.isCurrent(outputGeneration) && noInterveningInput) {
@@ -19522,6 +19526,11 @@ function deferClaudePtyReadyWhileStarting(expectedWrite?: CurrentClaudePtyStartE
       // A repaint may have invalidated the saved edge. Rediscover readiness
       // from the new viewport and let quiescence/busy detection decide again.
       detector.feed(screen);
+      // In OSC 7501 authority mode feed() only tracks the heuristic tail and
+      // never emits an idle edge. When no intervening input superseded this
+      // write, the bounded recheck is the designated takeover for a folded
+      // predecessor hold: settle through the normal idle path.
+      if (noInterveningInput && detector.programStatusActive()) detector.fireIdle();
     }
   }
 }
