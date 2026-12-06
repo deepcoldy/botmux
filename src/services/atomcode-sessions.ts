@@ -62,14 +62,16 @@ function isValidBucketName(name: string): boolean {
   return name !== '.' && name !== '..' && name !== 'harness' && !/[\\/\0]/.test(name);
 }
 
-/** True when Tier-1 host-side resume preflight must be skipped because an AtomCode
- *  session runs in `scratch` mode (its `.index`/`.events` live inside the COW
- *  overlay mounted later in spawnCli, not the real host ATOMCODE_HOME). */
-export function shouldSkipAtomcodeScratchResumeProbe(
+/** True when Tier-1 host-side resume preflight must be skipped because an ACP
+ *  session runs in `scratch` mode (its native transcript lives inside the COW
+ *  overlay mounted later in spawnCli, not the real host CLI home). Applies to
+ *  both AtomCode and Qoder; probing the lower host tree can falsely demote a
+ *  valid overlay-only conversation to fresh. */
+export function shouldSkipScratchResumeProbe(
   cliId: string | undefined,
   scratchRequested: boolean,
 ): boolean {
-  return scratchRequested && cliId === 'atomcode';
+  return scratchRequested && (cliId === 'atomcode' || cliId === 'qodercli');
 }
 
 /** Strict validator for AtomCode ACP wire session IDs (`acp-<nativeId>`).

@@ -930,10 +930,9 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   'HERMES_HOME',
   'HERMES_BOTMUX_SOURCE_HOME',
   'HERMES_BOTMUX_PROFILES_ROOT',
-  // Per-bot isolated data roots for Claude/Codex/Qoder.
+  // Per-bot isolated data roots for Claude/Codex.
   'CLAUDE_CONFIG_DIR',
   'CODEX_HOME',
-  'QODER_CONFIG_DIR',
   'BOTMUX_CODEX_INSTANCE_BINDING',
   // CLI-specific non-interactive/resume startup controls.
   'CLAUDE_CODE_RESUME_TOKEN_THRESHOLD',
@@ -1281,6 +1280,9 @@ export function scrubSessionTurnMarkerEnv(env: NodeJS.ProcessEnv): void {
   // so `botmux restart` from inside a bot session cannot poison the fleet.
   if (env.BOTMUX === '1' || env.BOTMUX_SESSION_ID) {
     delete env.ATOMCODE_HOME;
+    // Qoder has the same restart-from-a-pane boundary. This must happen BEFORE
+    // the trusted ~/.botmux/.env load: dotenv does not overwrite existing keys.
+    delete env.QODER_CONFIG_DIR;
   }
   for (const key of SESSION_TURN_MARKER_ENV_KEYS) delete env[key];
 }
@@ -1364,6 +1366,12 @@ export const ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS = [
  *  when set on childEnv. */
 export const ATOMCODE_HOME_TRANSPORT_ENV_KEYS = ['ATOMCODE_HOME'] as const;
 
+/** Qoder data-root pointer. Same transport boundary as ATOMCODE_HOME: strip the
+ *  tmux CLIENT value so a per-bot isolated root cannot seed a shared server,
+ *  then forward the computed value per pane. Deliberately excluded from
+ *  BOTMUX_INJECTED_ENV_KEYS so user-owned server-global / rcfile values survive. */
+export const QODER_CONFIG_DIR_TRANSPORT_ENV_KEYS = ['QODER_CONFIG_DIR'] as const;
+
 const TMUX_CLIENT_STRIP_KEYS: ReadonlySet<string> = new Set([
   ...BOTMUX_INJECTED_ENV_KEYS,
   ...REDACTED_CHILD_ENV_KEYS,
@@ -1387,6 +1395,8 @@ const TMUX_CLIENT_STRIP_KEYS: ReadonlySet<string> = new Set([
   // Keep per-bot isolated ATOMCODE_HOME out of a shared tmux server's global
   // env without scrubbing user-owned server or rcfile values.
   ...ATOMCODE_HOME_TRANSPORT_ENV_KEYS,
+  // Qoder has the same operator-ambient contract as AtomCode.
+  ...QODER_CONFIG_DIR_TRANSPORT_ENV_KEYS,
 ]);
 
 const TMUX_SERVER_GLOBAL_SCRUB_KEYS: ReadonlySet<string> = new Set([

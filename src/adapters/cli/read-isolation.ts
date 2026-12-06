@@ -264,6 +264,48 @@ function canonicalizePathOrNearest(p: string): string | null {
   }
 }
 
+/**
+ * Reject Qoder host-root layouts that cannot be masked without either dropping
+ * the deny (filesystem root) or masking the project itself (host root equals
+ * or contains workingDir). A host root BELOW workingDir is the intentional
+ * white-in-black layout (default ~/.qoder under workingDir=~) and stays valid.
+ * Both lexical and canonical paths are checked so a symlink cannot turn into a
+ * filesystem root or working-dir ancestor after the lexical check.
+ */
+export function assertQoderReadIsolationLayout(input: {
+  hostQoderDir: string;
+  workingDir?: string;
+}): void {
+  const rawHost = input.hostQoderDir.trim();
+  if (!rawHost) {
+    throw new Error('[read-isolation] QODER_CONFIG_DIR must name a non-root directory');
+  }
+  const hostAbs = resolve(rawHost);
+  const refuse = (detail: string): never => {
+    throw new Error(`[read-isolation] refusing Qoder read-isolation layout: ${detail}`);
+  };
+  if (dirname(hostAbs) === hostAbs) {
+    refuse(`QODER_CONFIG_DIR=${JSON.stringify(hostAbs)} is the filesystem root; choose a dedicated directory`);
+  }
+
+  let realHost: string | undefined;
+  try { realHost = realpathSync(hostAbs); } catch { /* nearest-ancestor fallback below */ }
+  if (realHost && dirname(realHost) === realHost) {
+    refuse(`QODER_CONFIG_DIR resolves to filesystem root ${JSON.stringify(realHost)}`);
+  }
+  const host = canonicalizePathOrNearest(hostAbs) ?? realHost ?? hostAbs;
+  if (input.workingDir === undefined) return;
+
+  const workAbs = resolve(input.workingDir);
+  const work = canonicalizePathOrNearest(workAbs) ?? workAbs;
+  if (work === host || work.startsWith(`${host}/`)) {
+    refuse(
+      `QODER_CONFIG_DIR=${JSON.stringify(host)} equals or contains workingDir ${JSON.stringify(work)}; `
+      + 'masking it would hide the project. Move the Qoder host config below the working dir or outside it',
+    );
+  }
+}
+
 export interface QoderReadIsolationPlan {
   /** Canonical per-bot Qoder config directory (`<BOT_HOME>/qoder`). */
   isolatedConfigDir: string;
@@ -296,6 +338,7 @@ export function resolveQoderReadIsolationPlan(input: {
   const rawIsolated = isolatedQoderConfigDir(input.botHome);
   const isolatedConfigDir = canonicalizePathOrNearest(rawIsolated) ?? rawIsolated;
   const rawHostQoder = input.hostQoderDir ?? hostQoderConfigDir();
+  assertQoderReadIsolationLayout({ hostQoderDir: rawHostQoder });
   const absHostQoder = rawHostQoder.trim() ? resolve(rawHostQoder) : '';
   const canonicalHostQoder = canonicalizePathOrNearest(rawHostQoder);
   // If host `~/.qoder` itself is a symlink (e.g. dotfiles symlink to another dir),

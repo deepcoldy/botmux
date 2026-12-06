@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { config as dotenvConfig } from 'dotenv';
 import {
   chmodSync,
   existsSync,
@@ -17,7 +18,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createQodercliAdapter } from '../src/adapters/cli/qodercli.js';
 import {
-  ISOLATION_PANE_MARKER_VERSION,
+  assertQoderReadIsolationLayout,
   botHomePath,
   buildCliExecutableReadCarveOuts,
   buildQoderBwrapIsolationArgs,
@@ -46,11 +47,13 @@ import {
   provisionQoderIsolatedHome,
 } from '../src/services/qoder-isolated-home.js';
 import {
-  BOTMUX_INJECTED_ENV_KEYS,
-  SESSION_CLI_HOME_ENV_KEYS,
+  isBotmuxManagedTmuxEnvKey,
+  isBotmuxManagedTmuxServerGlobalEnvKey,
   isManagedBotHomeQoderPath,
   scrubSessionCliHomeEnv,
+  scrubSessionTurnMarkerEnv,
 } from '../src/utils/child-env.js';
+import { buildBotmuxEnvAssignments, shellWrapperScript } from '../src/adapters/backend/tmux-backend.js';
 import { qoderProjectSlug } from '../src/services/qoder-sessions.js';
 
 const tempDirs: string[] = [];
@@ -138,10 +141,9 @@ afterEach(() => {
 });
 
 describe('qodercli adapter × read-isolation contract', () => {
-  it('declares supportsReadIsolation, bumps marker version, and registers QODER_CONFIG_DIR in env lists', () => {
+  it('declares read-isolation capability and applies redirect/gate decisions', () => {
     const adapter = createQodercliAdapter('/bin/true');
     expect(adapter.supportsReadIsolation).toBe(true);
-    expect(ISOLATION_PANE_MARKER_VERSION).toBeGreaterThanOrEqual(23);
 
     expect(shouldRedirectCliData({
       sandboxRequested: true,
@@ -169,13 +171,16 @@ describe('qodercli adapter × read-isolation contract', () => {
       platform: 'darwin',
       sessionDataDirSet: true,
     })).toEqual({ enabled: true });
+  });
 
-    // QODER_CONFIG_DIR stays in the tmux/strict transport whitelist (the pinned
-    // isolated root must reach the pane), but it is NOT in the unconditional
-    // boot-scrub list: operator ambient roots are preserved for non-isolated
-    // sessions and only botmux-managed qoder roots are conditionally scrubbed.
-    expect(SESSION_CLI_HOME_ENV_KEYS).not.toContain(QODER_CONFIG_DIR_ENV);
-    expect(BOTMUX_INJECTED_ENV_KEYS).toContain(QODER_CONFIG_DIR_ENV);
+  it('forwards QODER_CONFIG_DIR per pane without deleting user-owned tmux globals or rcfile values', () => {
+    expect(buildBotmuxEnvAssignments({ QODER_CONFIG_DIR: '/bot/isolated-qoder' }))
+      .toContain('QODER_CONFIG_DIR=/bot/isolated-qoder');
+    // Strip the tmux CLIENT value to avoid seeding a shared server, but do not
+    // rewrite an existing user-owned server global or unset it after rcfiles.
+    expect(isBotmuxManagedTmuxEnvKey('QODER_CONFIG_DIR')).toBe(true);
+    expect(isBotmuxManagedTmuxServerGlobalEnvKey('QODER_CONFIG_DIR')).toBe(false);
+    expect(shellWrapperScript('/bin')).not.toMatch(/unset [^;]*\bQODER_CONFIG_DIR\b/);
   });
 
   it('gates the Qoder redirect to Linux (Darwin provisioning has no fd anchor yet)', () => {
@@ -228,6 +233,31 @@ describe('qodercli adapter × read-isolation contract', () => {
     };
     scrubSessionCliHomeEnv(managedAsst);
     expect(managedAsst.QODER_CONFIG_DIR).toBeUndefined();
+  });
+
+  it('clears arbitrary and managed pane-origin Qoder roots before loading trusted dotenv config', () => {
+    const root = makeTempDir('botmux-qoder-dotenv-order-');
+    const sessionDataDir = join(root, 'botmux', 'data');
+    const envFile = join(root, '.env');
+    mkdirSync(sessionDataDir, { recursive: true });
+    writeFileSync(envFile, 'QODER_CONFIG_DIR=/srv/operator-from-dotenv\n');
+    const variants = [
+      join(root, 'pane-arbitrary'),
+      join(root, 'botmux', 'bots', 'cli_qoder_pane', 'qoder'),
+    ];
+    for (const inheritedRoot of variants) {
+      const env: NodeJS.ProcessEnv = {
+        BOTMUX: '1',
+        BOTMUX_SESSION_ID: 'sess-pane-restart',
+        SESSION_DATA_DIR: sessionDataDir,
+        QODER_CONFIG_DIR: inheritedRoot,
+      };
+      scrubSessionTurnMarkerEnv(env);
+      dotenvConfig({ path: envFile, processEnv: env });
+      scrubSessionTurnMarkerEnv(env);
+      scrubSessionCliHomeEnv(env);
+      expect(env.QODER_CONFIG_DIR, inheritedRoot).toBe('/srv/operator-from-dotenv');
+    }
   });
 
   it('flows redirected QODER_CONFIG_DIR=<BOT_HOME>/qoder into qoder-runner --config-dir even with envUnset under readIsolation', () => {
@@ -934,5 +964,42 @@ describe('qoder R2 blocker regressions (custom host root + resume target probe)'
       workingDir,
       dataDir: qoderHome,
     })).toBe(false);
+  });
+});
+
+describe('qoder custom-root layout validation', () => {
+  it('rejects filesystem roots and working-dir ancestors while allowing child/sibling layouts', () => {
+    const root = makeTempDir('botmux-qoder-layout-');
+    const home = join(root, 'home');
+    const work = join(root, 'work');
+    const botHome = join(root, '.botmux', 'bots', 'cli_qoder_layout');
+    mkdirSync(home, { recursive: true });
+    mkdirSync(work, { recursive: true });
+
+    expect(() => assertQoderReadIsolationLayout({ hostQoderDir: '/', workingDir: work }))
+      .toThrow(/filesystem root/);
+    expect(() => resolveQoderReadIsolationPlan({ botHome, hostQoderDir: '/' }))
+      .toThrow(/filesystem root/);
+    for (const hostQoderDir of [work, root]) {
+      expect(() => assertQoderReadIsolationLayout({ hostQoderDir, workingDir: work }))
+        .toThrow(/workingDir/);
+    }
+
+    // The normal white-in-black layout: the host config is BELOW workingDir.
+    expect(() => assertQoderReadIsolationLayout({ hostQoderDir: join(work, '.qoder'), workingDir: work }))
+      .not.toThrow();
+    expect(() => assertQoderReadIsolationLayout({ hostQoderDir: join(home, '.qoder'), workingDir: home }))
+      .not.toThrow();
+    expect(() => assertQoderReadIsolationLayout({ hostQoderDir: join(root, 'elsewhere'), workingDir: work }))
+      .not.toThrow();
+
+    const workAlias = join(root, 'work-alias');
+    symlinkSync(work, workAlias);
+    expect(() => assertQoderReadIsolationLayout({ hostQoderDir: workAlias, workingDir: work }))
+      .toThrow(/workingDir/);
+    const rootAlias = join(root, 'root-alias');
+    symlinkSync('/', rootAlias);
+    expect(() => assertQoderReadIsolationLayout({ hostQoderDir: rootAlias, workingDir: work }))
+      .toThrow(/filesystem root/);
   });
 });

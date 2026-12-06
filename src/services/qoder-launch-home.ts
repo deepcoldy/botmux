@@ -1,5 +1,7 @@
 import { dirname, join, resolve } from 'node:path';
 import { resolveLocalSandboxMode } from '../adapters/backend/sandbox.js';
+import { qoderConfigDir } from '../adapters/cli/qodercli.js';
+import { qoderResumeTargetExists } from './qoder-sessions.js';
 import {
   botHomePath,
   qoderReadIsolationRedirectSupported,
@@ -105,4 +107,51 @@ export function isolatedQoderHomeForSession(input: {
     ? assistantUserHome(botHome, assistantOwner)
     : botHome;
   return join(isolationHome, 'qoder');
+}
+
+/**
+ * Resolve the actual config root a local/copy-paste Qoder resume must use.
+ *
+ * - undefined: this launch is not redirected; callers retain the adapter's
+ *   ordinary ambient/per-bot env behavior.
+ * - string: a verified resume root. A valid isolated target always wins over a
+ *   host copy. Only when the isolated target is PROVABLY absent may a valid
+ *   legacy host transcript be selected.
+ * - null: a redirected session has no conclusively valid target. Callers must
+ *   suppress the exact-resume command rather than point at an empty store.
+ *
+ * Inconclusive I/O never falls through to a potentially stale host copy.
+ */
+export function qoderLocalResumeConfigDirForSession(
+  input: Parameters<typeof isolatedQoderHomeForSession>[0] & {
+    env?: NodeJS.ProcessEnv;
+    envUnset?: readonly string[];
+  },
+): string | null | undefined {
+  const isolatedConfigDir = isolatedQoderHomeForSession(input);
+  if (!isolatedConfigDir) return undefined;
+  const nativeId = input.session.cliSessionId?.trim();
+  if (!nativeId) return null;
+
+  const inherited = { ...process.env };
+  for (const key of input.envUnset ?? []) delete inherited[key];
+  const effectiveEnv = { ...inherited, ...input.env };
+  const hostConfigDir = qoderConfigDir(effectiveEnv);
+  const isolatedProbe = qoderResumeTargetExists({
+    cliSessionId: nativeId,
+    workingDir: input.session.workingDir,
+    dataDir: isolatedConfigDir,
+    env: effectiveEnv,
+  });
+  if (isolatedProbe === true) return resolve(isolatedConfigDir);
+  if (isolatedProbe === false && resolve(hostConfigDir) !== resolve(isolatedConfigDir)) {
+    const hostProbe = qoderResumeTargetExists({
+      cliSessionId: nativeId,
+      workingDir: input.session.workingDir,
+      dataDir: hostConfigDir,
+      env: effectiveEnv,
+    });
+    if (hostProbe === true) return resolve(hostConfigDir);
+  }
+  return null;
 }

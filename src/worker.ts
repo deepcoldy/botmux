@@ -136,6 +136,7 @@ import {
   botHomePath,
   shouldRedirectCliData,
   buildCliExecutableReadCarveOuts,
+  assertQoderReadIsolationLayout,
   qoderReadIsolationRedirectSupported,
   resolveQoderSpawnIsolationRoots,
   isolationPaneMarkerContent,
@@ -913,7 +914,7 @@ import {
 import { scratchFailureNotice } from './adapters/backend/scratch-capability.js';
 import { enumerateScratchSecretPaths } from './adapters/backend/scratch-credentials.js';
 import { registerScratchView, scratchViewPath, scratchLinuxMappings } from './services/scratch-host-view.js';
-import { shouldSkipAtomcodeScratchResumeProbe } from './services/atomcode-sessions.js';
+import { shouldSkipScratchResumeProbe } from './services/atomcode-sessions.js';
 import {
   reconcileSandboxTreeFlavour,
   recordedSandboxTreeFlavour,
@@ -1050,7 +1051,7 @@ import { CodexSubagentLimitTracker } from './services/codex-subagent-limit-track
 import { bridgeTurnOutcome, createUsageLimitTracker } from './utils/usage-limit-tracker.js';
 import { DirectSubmitBindingTracker } from './services/direct-submit-binding.js';
 import { uploadImageBuffer } from './utils/lark-upload.js';
-import { applySessionOwnerEnv, redactChildEnv, scrubClaudeSessionMarkerEnv, scrubSessionCliHomeEnv } from './utils/child-env.js';
+import { applySessionOwnerEnv, isManagedBotHomeQoderPath, redactChildEnv, scrubClaudeSessionMarkerEnv, scrubSessionCliHomeEnv } from './utils/child-env.js';
 import {
   combineSubmitCurrentFences,
   decideSubmitConfirmationAction,
@@ -1278,6 +1279,10 @@ import {
 // Never inherit a session-level CLI home from the daemon's launch environment.
 // Each worker re-pins the current bot's home after this scrub.
 scrubSessionCliHomeEnv(process.env);
+// spawnCli redirects process.env.QODER_CONFIG_DIR to the current isolated home.
+// Preserve the trusted worker-boot value so a later respawn can still resolve
+// the original host provisioning source instead of reading its own BOT_HOME.
+const workerAmbientQoderConfigDir = process.env.QODER_CONFIG_DIR;
 // Claude session-identity markers ride the same restart-from-a-session vector
 // and this process's env seeds childEnv AND the tmux client env — a marker
 // that survives to the first `tmux new-session` gets copied into the shared
@@ -3961,6 +3966,8 @@ function provisionIsolatedBotHome(
   atomcodeSourceDir?: string,
   /** Effective env for Qoder PAT detection (worker env overlaid with per-bot env). */
   qoderEnv?: Readonly<Record<string, string | undefined>>,
+  /** Validated host Qoder root captured before redirect and outside managed BOT_HOMEs. */
+  qoderSourceDir?: string,
 ): void {
   try {
     if (isClaude) {
@@ -4031,7 +4038,7 @@ function provisionIsolatedBotHome(
         // env, after envUnset) as the provisioning source; falling back to the
         // default ~/.qoder would copy the wrong account when QODER_CONFIG_DIR
         // is customized and leave that custom root unprotected by the sandbox.
-        sourceConfigDir: qoderEnv ? qoderConfigDir(qoderEnv) : hostQoderConfigDir(),
+        sourceConfigDir: qoderSourceDir ?? (qoderEnv ? qoderConfigDir(qoderEnv) : hostQoderConfigDir()),
         workingDirs: workingDir ? [workingDir] : [],
         assistantMode,
         env: qoderEnv ?? process.env,
@@ -43405,15 +43412,46 @@ async function spawnCliBody(
     const botHome = isolationBotHome;
     const adapter = cliAdapter;
     const qoderEffectiveEnv = isQoder
-      ? {
-          ...buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy),
-          ...botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy),
-        }
+      ? (() => {
+          const base = buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy);
+          // A previous spawn in THIS worker pinned process.env to its own managed
+          // qoder root. Restore the trusted boot-time ambient layer before applying
+          // per-bot env, or a respawn would provision from its own isolated copy.
+          if (isManagedBotHomeQoderPath(base.QODER_CONFIG_DIR, process.env.SESSION_DATA_DIR, base.HOME)) {
+            if (workerAmbientQoderConfigDir?.trim()) base.QODER_CONFIG_DIR = workerAmbientQoderConfigDir;
+            else delete base.QODER_CONFIG_DIR;
+          }
+          return {
+            ...base,
+            ...botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy),
+          };
+        })()
       : undefined;
     if (qoderEffectiveEnv) {
       // Resolve the operator's actual host root BEFORE the worker pins the
       // isolated <BOT_HOME>/qoder into process.env / spawn env.
       qoderHostConfigDir = qoderConfigDir(qoderEffectiveEnv);
+      const botsRoot = ownBotHome ? canonicalPathNearest(dirname(ownBotHome)) : undefined;
+      const canonicalSource = canonicalPathNearest(qoderHostConfigDir);
+      if (botsRoot && (canonicalSource === botsRoot || canonicalSource.startsWith(`${botsRoot}/`))) {
+        // A managed BOT_HOME is agent-writable and can belong to another bot.
+        // Never read credentials from it in this unsandboxed worker. The caller
+        // already restores same-worker respawns to the trusted ambient layer;
+        // an explicit managed per-bot value fails safe to the real host default.
+        const fallback = hostQoderConfigDir();
+        const canonicalFallback = canonicalPathNearest(fallback);
+        if (canonicalFallback === botsRoot || canonicalFallback.startsWith(`${botsRoot}/`)) {
+          // A dotfiles link can alias the default right back into the rejected
+          // managed tree. Do not follow it in the unsandboxed provisioner.
+          throw new Error('[read-isolation] refusing Qoder provisioning: host ~/.qoder resolves inside managed bots root');
+        }
+        log('[read-isolation] WARN refusing Qoder provisioning source inside managed bots root; falling back to host ~/.qoder');
+        qoderHostConfigDir = fallback;
+      }
+      assertQoderReadIsolationLayout({
+        hostQoderDir: qoderHostConfigDir,
+        workingDir: cfg.workingDir,
+      });
     }
     const provisionBotHome = (): void => {
       provisionIsolatedBotHome(
@@ -43429,6 +43467,7 @@ async function spawnCliBody(
         assistantUserHomeDir !== undefined,
         atomcodeHostSourceDir,
         qoderEffectiveEnv,
+        qoderHostConfigDir,
       );
       if (credentialSourceFiles && claudeDataDir) {
         // Refuse malformed source/state and every auth override BEFORE any
@@ -44666,10 +44705,10 @@ async function spawnCliBody(
     && !effectiveCliSessionId
     && cliAdapter.resumeRequiresCliSessionId === true;
   let tier1ProbeFalse = false;
-  // AtomCode sessions created in scratch mode live inside the per-session COW
-  // overlay, which is mounted later in spawnCli; probing the host ATOMCODE_HOME
-  // here would falsely demote valid scratch resumes (Tier 2 still guards loops).
-  const skipTier1ScratchProbe = shouldSkipAtomcodeScratchResumeProbe(effectiveCliId, scratchRequested);
+  // AtomCode/Qoder sessions created in scratch mode live inside the per-session
+  // COW overlay, which is mounted later in spawnCli. Probing the host CLI home
+  // here would falsely demote valid overlay-only resumes (Tier 2 still guards loops).
+  const skipTier1ScratchProbe = shouldSkipScratchResumeProbe(effectiveCliId, scratchRequested);
   if (effectiveResume && !tier2ForceFresh && !willReattachPersistent && !missingExactResumeId && !skipTier1ScratchProbe) {
     const probe = cliAdapter.checkResumeTargetExists?.({
       sessionId: effectiveAdapterSessionId,

@@ -1,7 +1,7 @@
 import { getBot } from '../bot-registry.js';
 import { config } from '../config.js';
 import { isolatedAtomcodeHomeForSession } from '../services/atomcode-launch-home.js';
-import { isolatedQoderHomeForSession } from '../services/qoder-launch-home.js';
+import { qoderLocalResumeConfigDirForSession } from '../services/qoder-launch-home.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import { withResumeCommandEnv } from '../adapters/cli/resume-command-env.js';
 import { resolveCliRuntime, runtimePathOverride } from '../adapters/cli/runtime.js';
@@ -122,15 +122,23 @@ export function buildClosedSessionCard(
           }))
         : null;
       const localQoderHome = closedCliId === 'qodercli'
-        ? isolatedQoderHomeForSession({
+        ? qoderLocalResumeConfigDirForSession({
             larkAppId,
             session,
             initConfig: live?.initConfig,
             cliId: closedCliId,
+            botReadIsolation: live?.initConfig
+              ? live.initConfig.readIsolation
+              : botCfg.readIsolation,
             botWrapperCli: botCfg.wrapperCli,
             sessionDataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
+            env: configuredEnv,
+            envUnset: live?.initConfig?.envUnset ?? botCfg.envUnset,
           })
         : undefined;
+      // No valid target in either the isolated or legacy host store: do not
+      // claim that an exact native resume is available against an empty root.
+      if (localQoderHome === null) return null;
       const envOpts = {
         env: localResumeDataDir
           ? { ...configuredEnv, ATOMCODE_HOME: localResumeDataDir }
