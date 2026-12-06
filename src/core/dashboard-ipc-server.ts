@@ -1,6 +1,8 @@
 import { parseAgentAliases, parseAlias, type ConnectorAgent } from './agent-template-selector.js';
+import { ensurePlaybookSkill, inspectPlaybookSkill } from '../services/oncall-improvement/playbook-skill.js';
 import { resolveEntryAgent, validateEntryAgent } from './resolve-entry-agent.js';
 import { getOncallImprovementRuntime, saveOncallImprovementConfig } from '../services/oncall-improvement/runtime.js';
+import { normalizeOncallSelfImprovementConfig } from '../services/oncall-improvement/policy.js';
 import { getStrictOwnerOpenId, ownerUnionIdVerdict } from '../bot-registry.js';
 import { modelRemovalObservation, shouldInterruptRemovedModel, type ModelRemovalTarget } from './model-removal-interrupt.js';
 import { turnResultBinding, observeTurnResultDelivery } from './turn-result-session.js';
@@ -15577,6 +15579,28 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
       if (getStrictOwnerOpenId(appId) !== owner) return jsonRes(res, 403, { ok: false, error: 'owner_required' });
       return jsonRes(res, 200, { ok: true, ...runtime.status(owner), readiness });
     }
+    if (action === 'playbook-skill') {
+      const { name = 'oncall-playbook', previewOnly = true } = body;
+      if (typeof name !== 'string' || typeof previewOnly !== 'boolean') throw new Error('invalid_playbook_skill_name');
+      const directory = getBot(appId).config.defaultOncall;
+      if (!directory?.enabled || !directory.workingDir) throw new Error('oncall_required');
+      const operation = previewOnly ? inspectPlaybookSkill : ensurePlaybookSkill;
+      return jsonRes(res, 200, { ok: true, ...operation(directory.workingDir, name, localeForBot(appId) === 'en' ? 'en' : 'zh') });
+    }
+    if (action === 'repair-permissions') {
+      const draft = normalizeOncallSelfImprovementConfig('config' in body ? body.config : getBot(appId).config.oncallSelfImprovement);
+      if (!draft) throw new Error('invalid_oncall_improvement_config');
+      const result = await runtime.repairPermissions(draft);
+      if (getStrictOwnerOpenId(appId) !== owner) return jsonRes(res, 403, { ok: false, error: 'owner_required' });
+      return jsonRes(res, 200, result);
+    }
+    if ((action === 'check' || action === 'authorize') && 'config' in body) {
+      const draft = normalizeOncallSelfImprovementConfig(body.config);
+      if (!draft) return jsonRes(res, 400, { ok: false, error: 'invalid_oncall_improvement_config' });
+      const result = action === 'check' ? await runtime.checkDraft(draft) : await runtime.authorizeDraft(draft);
+      if (getStrictOwnerOpenId(appId) !== owner) return jsonRes(res, 403, { ok: false, error: 'owner_required' });
+      return jsonRes(res, 200, { ok: true, ...result });
+    }
     if (action === 'check') return jsonRes(res, 200, { ok: true, readiness: await runtime.check() });
     if (action === 'authorize') {
       const result = await runtime.requestAuthorization();
@@ -15619,11 +15643,11 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
     return jsonRes(res, 404, { ok: false, error: 'unknown_action' });
   } catch (error) {
     const code = error instanceof Error && /^[a-z_]+$/.test(error.message) ? error.message : 'oncall_improvement_unavailable';
-    return jsonRes(res, 400, { ok: false, error: code });
+    return jsonRes(res, code === 'owner_required' ? 403 : code === 'configuration_changed' ? 409 : 400, { ok: false, error: code });
   }
 }
 for (const method of ['GET', 'PUT']) ipcRoute(method, '/api/oncall-self-improvement', (req, res) => oncallImprovementRequest(req, res));
-for (const action of ['check', 'authorize', 'run', 'approve', 'reject', 'rollback', 'pair']) {
+for (const action of ['check', 'authorize', 'run', 'approve', 'reject', 'rollback', 'pair', 'repair-permissions', 'playbook-skill']) {
   ipcRoute('POST', `/api/oncall-self-improvement/${action}`, (req, res) => oncallImprovementRequest(req, res, action));
 }
 
