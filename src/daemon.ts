@@ -39345,20 +39345,36 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       }
     },
     onSessionRestartBegin(ds, context) {
-      // Intentional in-worker restart (/restart, crash/model/effort/config
-      // restart, worker restartCliProcess, Codex auto-upgrade restore passes)
-      // keeps workerGeneration and suppresses claude_exit, so exit teardown
-      // does not run. Open a restart-window hold: clear the old arm and block
-      // late idle re-arms until the replacement's prompt_ready releases it.
+      // A begin from a stale worker generation (late IPC after a replacement
+      // took over) must not suppress the current generation's arm.
+      if (context.workerGeneration !== undefined
+        && ds.workerGeneration !== undefined
+        && context.workerGeneration !== ds.workerGeneration) {
+        return;
+      }
+      const source = context.source ?? 'unknown';
+      // Codex auto-upgrade's prompt_ready precedes runtime/thread/convergence
+      // verification, so its hold is released only on the verified settled edge;
+      // ordinary restarts release on the replacement prompt_ready.
+      const releaseOn = source.startsWith('codex_auto_upgrade') ? 'settled' : 'prompt_ready';
       autoCompactCoordinator.holdArm(
         ds.session.sessionId,
-        `restart-begin:${context.source ?? 'unknown'}`,
+        `restart-begin:${source}`,
+        context.workerGeneration,
+        releaseOn,
       );
     },
     onCliReady(ds) {
-      // Replacement CLI is ready: release the restart hold so its first idle
-      // observation arms a full debounce. No-op when no hold is active.
-      autoCompactCoordinator.releaseArmHold(ds.session.sessionId);
+      // Replacement CLI reached prompt_ready: release ordinary-restart holds so
+      // its first idle observation arms a full debounce. Verification-gated
+      // upgrade holds are mode-scoped and stay until cli_restart_settled.
+      autoCompactCoordinator.releaseArmHold(ds.session.sessionId, 'prompt_ready');
+    },
+    onCliRestartSettled(ds) {
+      // Codex auto-upgrade reached its verified-ready terminal: release the
+      // verification-gated hold. Failure terminals keep the hold (TTL backstop
+      // and subsequent restart-begin/worker-exit converge it).
+      autoCompactCoordinator.releaseArmHold(ds.session.sessionId, 'settled');
     },
     onTransferDetach(ds, context) {
       // Routing transfer retirement bypasses onWorkerExit and persistent detach

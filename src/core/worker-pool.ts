@@ -2040,6 +2040,13 @@ export interface WorkerPoolCallbacks {
     ds: DaemonSession,
     context: { workerGeneration: number },
   ) => void;
+  /** A worker-side restart episode reached a terminal state (Codex
+   *  auto-upgrade verified-ready after runtime/thread/convergence checks).
+   *  The daemon releases verification-gated restart holds. */
+  onCliRestartSettled?: (
+    ds: DaemonSession,
+    context: { workerGeneration: number; outcome: string; reason?: string },
+  ) => void;
   /** An intentional in-worker restart (`/restart`, crash recovery, model/effort
    *  /config restart) is about to execute at the shared requestSessionRestart
    *  choke point. The worker suppresses `claude_exit` on this path and the Node
@@ -38592,6 +38599,19 @@ function setupWorkerHandlers(
         callbacks?.onSessionRestartBegin?.(ds, { workerGeneration, source: reason });
       } catch (err) {
         logger.warn(`[${t}] cli-restart-begin callback failed (${reason}): ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return;
+    }
+    if ((msg as WorkerToDaemon)?.type === 'cli_restart_settled') {
+      const settled = msg as { outcome?: string; reason?: string };
+      try {
+        callbacks?.onCliRestartSettled?.(ds, {
+          workerGeneration,
+          outcome: settled.outcome ?? 'unknown',
+          reason: settled.reason,
+        });
+      } catch (err) {
+        logger.warn(`[${t}] cli-restart-settled callback failed: ${err instanceof Error ? err.message : String(err)}`);
       }
       return;
     }

@@ -3312,6 +3312,10 @@ export type WorkerToDaemonBase =
    *  `restartCliProcess` callers, Codex auto-upgrade). The daemon tears down
    *  stale auto-compact arms via the restart-begin callback. */
   | { type: 'cli_restart_begin'; reason?: string }
+  /** Worker-side restart episode reached its verified terminal (Codex
+   *  auto-upgrade fully verified after all restore passes). The daemon releases
+   *  verification-gated restart holds; ordinary restarts release on prompt_ready. */
+  | { type: 'cli_restart_settled'; outcome: 'verified_ready' | 'failed' | 'aborted' | 'superseded'; reason?: string }
   | {
     type: 'claude_exit';
     code: number | null;

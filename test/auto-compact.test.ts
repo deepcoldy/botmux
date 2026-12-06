@@ -824,6 +824,66 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     h.coordinator.observe(h.observation); // hold expired -> observation arms
     expect(vi.getTimerCount()).toBe(1);
   });
+
+  it('hold entry gate ignores busy and percent-error observations without clearing the hold (R9 P2-1)', () => {
+    const h = makeTeardownHarness();
+    h.coordinator.holdArm('s1', 'restart');
+    expect(vi.getTimerCount()).toBe(0);
+
+    // A busy observation would normally run cancelArm (which clears holds);
+    // the entry hold gate must swallow it first.
+    h.coordinator.observe({ ...h.observation, idle: false });
+    expect(vi.getTimerCount()).toBe(0);
+
+    // An observation whose percent read throws would normally full-cancel.
+    const throwing: AutoCompactObservation = {
+      ...h.observation,
+      readPercent: () => { throw new Error('store unavailable'); },
+    };
+    expect(() => h.coordinator.observe(throwing)).not.toThrow();
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Hold still active: a normal idle observation is still blocked.
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(0);
+
+    h.coordinator.releaseArmHold('s1', 'prompt_ready');
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it('holdArm from a stale generation does not clear the current arm (R9 P2-2)', () => {
+    const h = makeTeardownHarness({ generation: 2 });
+    h.coordinator.observe(h.observation); // gen-2 arm pending
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Stale gen-1 begin (old worker late IPC): token mismatch -> no effect.
+    h.coordinator.holdArm('s1', 'restart-begin:cli_restart:old', 1, 'prompt_ready');
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Current gen-2 begin sets the hold and clears the arm.
+    h.coordinator.holdArm('s1', 'restart-begin:slash', 2, 'prompt_ready');
+    expect(vi.getTimerCount()).toBe(0);
+    h.coordinator.releaseArmHold('s1', 'prompt_ready');
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it('upgrade hold is not released by prompt_ready mode but by settled mode (R9 P2-3)', () => {
+    const h = makeTeardownHarness();
+    h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade_restore_pass_1', 1, 'settled');
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Intermediate prompt_ready release (mode prompt_ready) must not clear it.
+    h.coordinator.releaseArmHold('s1', 'prompt_ready');
+    h.coordinator.observe(h.observation); // still held -> no arm
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Verified settled edge releases; idle arms the full debounce.
+    h.coordinator.releaseArmHold('s1', 'settled');
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(1);
+  });
 });
 
 describe('auto-compact blocker transient classification', () => {
@@ -1259,7 +1319,14 @@ describe('auto-compact unattended worker write gate', () => {
     expect(daemon).toContain('autoCompactCoordinator.holdArm(');
     expect(daemon).toContain('autoCompactCoordinator.releaseArmHold(');
     expect(daemon).toContain('onCliReady(ds)');
+    expect(daemon).toContain('onCliRestartSettled(ds)');
+    // Restart-begin from a stale worker generation is ignored; upgrade holds
+    // are released only on the verified settled edge, not intermediate ready.
+    expect(daemon).toContain('context.workerGeneration !== ds.workerGeneration');
+    expect(daemon).toContain("source.startsWith('codex_auto_upgrade')");
     expect(workerPool).toContain('callbacks?.onCliReady?.(');
+    expect(workerPool).toContain('callbacks?.onCliRestartSettled?.(');
+    expect(worker).toContain("type: 'cli_restart_settled'");
     // The daemon implements the lifecycle hooks.
     expect(daemon).toContain('onSessionRestartBegin(ds, context)');
     expect(daemon).toContain('onTransferDetach(ds, context)');

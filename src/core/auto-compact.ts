@@ -351,9 +351,16 @@ interface AutoCompactState {
   /** Worker generation that armed the current chain; matches teardown tokens. */
   generation?: number;
   /** Non-null while a CLI/worker restart window suppresses new arms. Set by
-   *  restart-begin teardown and released on the replacement's prompt_ready;
+   *  restart-begin teardown and released at the matching ready/settled edge;
    *  auto-expires after {@link AUTO_COMPACT_RESTART_HOLD_MAX_MS}. */
-  restartHold?: { reason: string; since: number };
+  restartHold?: {
+    reason: string;
+    since: number;
+    /** 'prompt_ready' holds release on the replacement prompt_ready (ordinary
+     *  restarts); 'settled' holds (Codex auto-upgrade with post-prompt
+     *  runtime/thread verification) release only on the verified settled edge. */
+    releaseOn: 'prompt_ready' | 'settled';
+  };
 }
 
 export interface AutoCompactRetryConfig {
@@ -385,6 +392,12 @@ export class AutoCompactCoordinator {
   }
 
   observe(input: AutoCompactObservation): void {
+    // Entry gate: while a restart hold is active, EVERY observation (including
+    // busy / unknown-percent / below-threshold ones) is a no-op. Otherwise the
+    // busy and percent-error paths would call cancelArm/cancel and clear the
+    // hold, letting a late idle re-arm inside the restart window.
+    const heldState = this.states.get(input.sessionId);
+    if (heldState && this.restartHoldActive(heldState)) return;
     const threshold = input.threshold;
     if (threshold === undefined || !Number.isFinite(threshold)
       || threshold < 1 || threshold > 100) {
@@ -409,10 +422,6 @@ export class AutoCompactCoordinator {
     }
 
     const state = this.states.get(input.sessionId) ?? { attempt: 0 };
-    // A restart/upgrade window is open: late or stale idle observations must
-    // not re-arm a chain that could fire against the restoring CLI. The hold
-    // is released when the replacement reports prompt_ready (or by TTL).
-    if (this.restartHoldActive(state)) return;
     if (state.timer) {
       // The single timer slot coalesces repeated observations of the SAME
       // worker generation (screen-status spam must not reset or postpone the
@@ -451,26 +460,45 @@ export class AutoCompactCoordinator {
    * Open a restart-window hold for a session at restart-begin (daemon
    * requestSessionRestart choke or worker cli_restart_begin IPC, including
    * every auto-upgrade restore pass). Clears the pending arm and suppresses
-   * any re-arm from late idle observations until {@link releaseArmHold}
-   * (the replacement's prompt_ready) or the hold TTL backstop. Cooldown is
+   * any re-arm from late observations until {@link releaseArmHold} at the
+   * matching ready/settled edge or the hold TTL backstop. Cooldown is
    * preserved. Repeated begin notifications re-set the window.
+   *
+   * `ownerGeneration` makes the hold ownership-scoped: a begin from a stale
+   * worker generation (e.g. an old worker's late IPC after a replacement
+   * re-armed under a new generation) must not suppress the current arm.
    */
-  holdArm(sessionId: string, reason: string): void {
+  holdArm(
+    sessionId: string,
+    reason: string,
+    ownerGeneration?: number,
+    releaseOn: 'prompt_ready' | 'settled' = 'prompt_ready',
+  ): void {
     const state = this.states.get(sessionId) ?? { attempt: 0 };
+    if (ownerGeneration !== undefined
+      && state.generation !== undefined
+      && state.generation !== ownerGeneration) {
+      return;
+    }
     if (state.timer) {
       clearTimeout(state.timer);
       state.timer = undefined;
     }
     state.attempt = 0;
-    state.restartHold = { reason, since: this.now() };
+    state.restartHold = { reason, since: this.now(), releaseOn };
     this.states.set(sessionId, state);
   }
 
-  /** Release a restart hold when the replacement CLI is ready (prompt_ready).
-   *  The next idle observation then arms a full debounce. No-op without hold. */
-  releaseArmHold(sessionId: string): void {
+  /**
+   * Release a restart hold at the matching edge. `prompt_ready` releases
+   * ordinary-restart holds; `settled` releases Codex auto-upgrade holds whose
+   * prompt_ready precedes runtime/thread verification. Mode-scoped so an
+   * early prompt_ready cannot clear a verification-gated upgrade hold.
+   */
+  releaseArmHold(sessionId: string, mode: 'prompt_ready' | 'settled' = 'prompt_ready'): void {
     const state = this.states.get(sessionId);
-    if (state) state.restartHold = undefined;
+    if (!state?.restartHold || state.restartHold.releaseOn !== mode) return;
+    state.restartHold = undefined;
   }
 
   private restartHoldActive(state: AutoCompactState): boolean {

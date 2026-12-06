@@ -5495,6 +5495,9 @@ async function autoUpgradeCodex(target: CodexExecutable, running: CodexProcess[]
     send({ type: 'cli_runtime_version', version: upgradeContext.version });
     codexAutoUpgrade = undefined;
     cliRestartInProgress = false;
+    // Verified-ready terminal (runtime/thread identity and convergence passes
+    // all passed): release the verification-gated restart hold in the daemon.
+    try { process.send?.({ type: 'cli_restart_settled', outcome: 'verified_ready', reason: 'codex_auto_upgrade' }); } catch { /* IPC unavailable */ }
     adoptPendingLaunchConvergence();
     // A restart merged into the upgrade window was held until now (the prompt
     // edge alone proves nothing before runtime/thread/settings verification).
