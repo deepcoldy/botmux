@@ -13,6 +13,7 @@ import {
 import {
   BOT_BASELINE_APP_EVENTS,
   BOT_BASELINE_CALLBACKS,
+  BOT_CRITICAL_APP_EVENTS,
   BOT_OPTIONAL_APP_EVENTS,
   collectBotmuxRedirectUrls,
 } from '../src/setup/open-platform-automation.js';
@@ -265,6 +266,26 @@ describe('注册后补配', () => {
     callback_info: { callback_type: 'websocket', subscribed_callbacks: BOT_BASELINE_CALLBACKS },
   };
 
+  // 控制 PATCH 前后两次应用回读的响应序列，并记录回读次数与 PATCH 次数。
+  function stubLarkReadSequence(apps: [Record<string, unknown>, Record<string, unknown>], patchCode = 1) {
+    const fetcher = stubOpenApi([scopeResponse(grantedRows)]);
+    const original = fetcher.getMockImplementation()!;
+    const appReads: number[] = [];
+    const patches: Array<{ url: string; body?: string }> = [];
+    fetcher.mockImplementation((url: string, init?: RequestInit) => {
+      if (url.includes('/v6/applications/') && init?.method !== 'PATCH') {
+        appReads.push(appReads.length + 1);
+        return Promise.resolve(Response.json({ code: 0, data: { app: apps[appReads.length - 1] } }));
+      }
+      if (url.includes('/applications/') && init?.method === 'PATCH') {
+        patches.push({ url, body: typeof init?.body === 'string' ? init.body : undefined });
+        return Promise.resolve(Response.json({ code: patchCode, msg: 'patch rejected' }));
+      }
+      return original(url, init);
+    });
+    return { fetcher, appReads, patches };
+  }
+
   it('Lark 回读没有 event 字段时不误报事件未就绪，也不列出全部事件缺失', async () => {
     stubLarkAppInfo(larkLiveApp);
     const web = vi.fn();
@@ -294,6 +315,57 @@ describe('注册后补配', () => {
     const web = vi.fn();
     const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addons, web);
     expect(result).toMatchObject({ ok: false, reason: 'unsupported_brand' });
+  });
+
+  it('Lark 首次回读为 webhook 且 PATCH 失败、二次回读无 event 时仍判手动，负面证据不被覆盖', async () => {
+    const firstApp = {
+      online_version_id: 'published',
+      redirect_urls: collectBotmuxRedirectUrls(),
+      event: { subscription_type: 'webhook', subscribed_events: [...BOT_CRITICAL_APP_EVENTS] },
+      callback_info: larkLiveApp.callback_info,
+    };
+    const secondApp = { ...larkLiveApp };
+    const seq = stubLarkReadSequence([firstApp, secondApp], 1);
+    const web = vi.fn();
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addons, web);
+    expect(result).toMatchObject({ ok: false, reason: 'unsupported_brand' });
+    expect(web).not.toHaveBeenCalled();
+    expect(seq.appReads).toEqual([1, 2]);
+    // 首次模式非长连接触发一次 socket-mode PATCH；mock 返回非 0，修复未生效。
+    expect(seq.patches).toHaveLength(1);
+    expect(JSON.parse(seq.patches[0].body ?? '{}')).toMatchObject({
+      event: { subscription_type: 'websocket' },
+      callback: { callback_type: 'websocket' },
+    });
+  });
+
+  it('Lark 首次回读缺关键事件且借 redirect 补写触发二次回读、二次无 event 时仍判手动', async () => {
+    const firstApp = {
+      online_version_id: 'published',
+      // 不带 redirect_urls：redirect 缺口触发 PATCH 与第二次回读。
+      event: { subscription_type: 'websocket', subscribed_events: [] },
+      callback_info: larkLiveApp.callback_info,
+    };
+    const secondApp = { ...larkLiveApp };
+    const seq = stubLarkReadSequence([firstApp, secondApp], 0);
+    const web = vi.fn();
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addons, web);
+    expect(result).toMatchObject({ ok: false, reason: 'unsupported_brand' });
+    expect(web).not.toHaveBeenCalled();
+    expect(seq.appReads).toEqual([1, 2]);
+  });
+
+  it('Lark 无 event 回读但卡片回调缺少 card.action.trigger 时仍拒绝（保留硬门负例）', async () => {
+    const app = {
+      online_version_id: 'published',
+      redirect_urls: collectBotmuxRedirectUrls(),
+      callback_info: { callback_type: 'websocket', subscribed_callbacks: ['some.other.callback'] },
+    };
+    stubLarkAppInfo(app);
+    const web = vi.fn();
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addons, web);
+    expect(result).toMatchObject({ ok: false, reason: 'unsupported_brand' });
+    expect(web).not.toHaveBeenCalled();
   });
 });
 

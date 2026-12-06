@@ -160,11 +160,16 @@ async function readAppInfo(origin: string, appId: string, headers: HeadersInit):
   return result?.code === 0 ? result.data?.app : undefined;
 }
 
+/** 事件字段给出的确定性证据：接收方式为长连接且关键事件（im.message.receive_v1）已订阅。 */
+function hasVerifiedEventSubscriptions(app: AppInfo | undefined): boolean {
+  return app?.event?.subscription_type === 'websocket'
+    && BOT_CRITICAL_APP_EVENTS.every(name => app.event?.subscribed_events?.includes(name));
+}
+
 function hasLiveSubscriptions(app: AppInfo | undefined, eventsUnreadable = false): boolean {
   const callback = app?.callback_info ?? app?.callback;
   return Boolean(app?.online_version_id
-    && (eventsUnreadable || (app.event?.subscription_type === 'websocket'
-      && BOT_CRITICAL_APP_EVENTS.every(name => app.event?.subscribed_events?.includes(name))))
+    && (eventsUnreadable || hasVerifiedEventSubscriptions(app))
     && callback?.callback_type === 'websocket'
     && BOT_BASELINE_CALLBACKS.every(name => callback.subscribed_callbacks?.includes(name)));
 }
@@ -220,6 +225,9 @@ export async function completeRegisteredApp(
   const origin = larkHosts(brand, identity.openApiBaseUrl).openApi;
   const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
   let app = token ? await readAppInfo(origin, appId, headers) : undefined;
+  // PATCH 后会用第二次回读整体替换 app；保留首次回读，两次的事件证据要合并判断，
+  // 不能让后一次的字段缺失覆盖前一次已经读到的具体负面证据。
+  const firstReadApp = app;
   const redirectUrls = collectBotmuxRedirectUrls();
   const urls = missingRedirects(app, redirectUrls);
   const needsSocketMode = app?.event?.subscription_type !== 'websocket'
@@ -269,9 +277,17 @@ export async function completeRegisteredApp(
     };
   }
 
-  // Lark 国际版的应用信息接口只返回 callback_info、不返回 event 字段（真机回读），
+  // Lark 国际版的应用信息接口通常只返回 callback_info、不返回 event 字段（真机回读），
   // 事件订阅无法从这里确认；按「缺失」处理会把已订阅好的应用误判成需要手动配置。
-  const larkEventsUnreadable = brand === 'lark' && !!app && app.event === undefined;
+  // 但 PATCH 前后可能有两次回读：只要任一次回读带过具体的事件负面证据（event 字段
+  // 存在但模式不是长连接，或缺 im.message.receive_v1），就不能被后一次「无 event」
+  // 响应覆盖成「不可回读」而放行——自己的修复又失败时必须 fail-closed。
+  const larkEventContradiction = brand === 'lark'
+    && [firstReadApp, app].some(candidate => candidate?.event !== undefined && !hasVerifiedEventSubscriptions(candidate));
+  const larkEventsUnreadable = brand === 'lark'
+    && !!app
+    && app.event === undefined
+    && !larkEventContradiction;
   if (needsScopeFallback || !hasLiveSubscriptions(app, larkEventsUnreadable)) {
     return {
       ok: false,
