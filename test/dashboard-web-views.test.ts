@@ -139,7 +139,7 @@ describe('provider-aware capabilities, roster gating, and create-session entry',
     const lark = { sessionId: 'legacy', status: 'working', larkAppId: 'connection' };
     expect(providerBotKey(wecom)).not.toBe(providerBotKey(lark));
     expect(isWecomSource(wecom)).toBe(true);
-    expect(filterSessionRows([wecom, lark], { q: '', status: '', adopt: '', bot: providerBotKey(wecom), chat: '', cli: '', showUnknownChats: true }, { keepClosed: false })).toEqual([wecom]);
+    expect(filterSessionRows([wecom, lark], { q: '', scope: '', status: '', adopt: '', bot: providerBotKey(wecom), chat: '', cli: '', showUnknownChats: true }, { keepClosed: false })).toEqual([wecom]);
     expect(sessionLocationText(wecom)).toContain(t('provider.wecom'));
     expect(sessionLocationText(wecom)).toContain(t('sessions.wecomDirectChat'));
 

@@ -34,9 +34,25 @@ vi.mock('../src/im/lark/client.js', () => ({
   },
 }));
 
+// The refusal scenarios give the bot a same-CLI chain and can hold the
+// bot-turn mutation gate shut, so a real switch is planned but never kills
+// or forks a worker in this file.
+const fixture = vi.hoisted(() => ({ chain: undefined as unknown, gateShut: false }));
+vi.mock('../src/core/bot-turn-mutation-gate.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/core/bot-turn-mutation-gate.js')>();
+  return {
+    ...actual,
+    tryWithBotTurnMutation: (async (...args: Parameters<typeof actual.tryWithBotTurnMutation>) =>
+      fixture.gateShut ? { acquired: false } : actual.tryWithBotTurnMutation(...args)) as typeof actual.tryWithBotTurnMutation,
+  };
+});
+
 vi.mock('../src/bot-registry.js', () => ({
   getBot: vi.fn(() => ({
-    config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code', cotEnabled: true },
+    config: {
+      larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code', cotEnabled: true,
+      ...(fixture.chain ? { model: 'claude-opus-5-5', quotaFallbackChain: fixture.chain } : {}),
+    },
     resolvedAllowedUsers: [],
     botOpenId: 'ou_bot',
     botName: 'TestBot',
@@ -98,6 +114,8 @@ afterEach(async () => {
   if (root) rmSync(root, { recursive: true, force: true });
   root = undefined;
   cotRequest.mockClear();
+  fixture.chain = undefined;
+  fixture.gateShut = false;
 });
 
 async function waitUntil(check: () => boolean, logs: string[], timeoutMs = 45_000): Promise<void> {
@@ -234,7 +252,12 @@ async function replayIntoDaemon(
   sid: string,
   turnId: string,
   messages: WorkerToDaemon[],
-  opts: { asyncTrigger?: boolean } = {},
+  opts: {
+    asyncTrigger?: boolean;
+    startQuotaFallbackChainSwitch?: (ds: DaemonSession, trigger: any) => boolean;
+    session?: Record<string, unknown>;
+    ds?: Record<string, unknown>;
+  } = {},
 ) {
   const sessionReply = vi.fn(async () => 'om_reply');
   initWorkerPool({
@@ -242,6 +265,7 @@ async function replayIntoDaemon(
     getSessionWorkingDir: () => '/tmp',
     getActiveCount: () => 1,
     closeSession: vi.fn(),
+    ...(opts.startQuotaFallbackChainSwitch ? { startQuotaFallbackChainSwitch: opts.startQuotaFallbackChainSwitch } : {}),
   } as any);
   const worker = new EventEmitter() as any;
   Object.assign(worker, { killed: false, send: vi.fn(), kill: vi.fn(), pid: 99999, stdout: new EventEmitter(), stderr: new EventEmitter() });
@@ -249,6 +273,7 @@ async function replayIntoDaemon(
     session: {
       sessionId: sid, rootMessageId: 'om_root', chatId: 'oc_test', title: 'fixture', status: 'active',
       createdAt: Date.now(), updatedAt: Date.now(), pid: null, chatType: 'group', cliId: 'claude-code',
+      ...opts.session,
     },
     worker, workerPort: 0, workerToken: 'tok', larkAppId: 'app_test', chatId: 'oc_test', chatType: 'group',
     spawnedAt: Date.now(), cliVersion: '1', lastMessageAt: Date.now(), hasHistory: false, currentTurnId: turnId,
@@ -256,6 +281,7 @@ async function replayIntoDaemon(
       asyncTriggerResults: new Map([[turnId, { status: 'pending', createdAt: Date.now() }]]),
       latestAsyncTriggerId: turnId,
     } : {}),
+    ...opts.ds,
   } as unknown as DaemonSession;
   __testOnly_setupWorkerHandlers(ds, worker);
   for (const msg of messages) {
@@ -335,6 +361,101 @@ describe('Claude turn cut by an API error that lands after the prompt (real work
       expect(daemon.replies.some(body => body.includes(failedTitle))).toBe(false);
     }, 90_000);
   }
+});
+
+/** The records Claude Code 2.1.299–2.1.332 writes for a turn refused twice
+ *  (de-identified): the refused reply, its one same-model retry, refused too,
+ *  then `model_refusal_no_fallback` and the synthetic error frame. */
+const refusedReply = (uuid: string): Row => ({
+  type: 'assistant', uuid,
+  message: { id: `m-${uuid}`, role: 'assistant', model: 'claude-opus-5-5', stop_reason: 'refusal', usage: zeroUsage,
+    stop_details: { type: 'refusal', category: 'cyber', explanation: null },
+    content: [{ type: 'thinking', thinking: '…', signature: 'sig' }] },
+});
+const refusedTwice: Row[] = [
+  refusedReply('r1'),
+  { type: 'system', subtype: 'informational', uuid: 'n1', level: 'notice',
+    content: "Opus's safeguards stopped the response above · continuing once with that noted" },
+  { type: 'user', uuid: 'meta1', isMeta: true, message: { role: 'user', content: 'Your response above was stopped by a safety classifier.' } },
+  refusedReply('r2'),
+  { type: 'system', subtype: 'model_refusal_no_fallback', uuid: 'nofb', level: 'warning', originalModel: 'Opus',
+    apiRefusalCategory: 'cyber', refusedUserMessageUuid: null, content: '…' },
+  { type: 'assistant', uuid: 'syn', isApiErrorMessage: true, error: 'invalid_request',
+    message: { id: 'syn', role: 'assistant', model: '<synthetic>', stop_reason: 'refusal', usage: zeroUsage,
+      stop_details: { type: 'refusal', category: 'cyber', explanation: null },
+      content: [{ type: 'text', text: "API Error: Claude Code can't help with this." }] } },
+  turnDuration,
+];
+
+describe('Claude turn ended on an API safety refusal (real worker and bridge queue, fake Claude Code)', () => {
+  const ORIGINAL = 'om_refused_original';
+  /** The daemon state of a refusal-switch continuation: this turn resumes ORIGINAL on gateway-model-a. */
+  const continuation = (turnId: string, refusalTurnId?: string) => {
+    const caller = { requestUserOpenId: 'ou_human', requestLarkAppId: 'app_test', senderType: 'user' as const };
+    return {
+      session: {
+        larkAppId: 'app_test',
+        quotaFallback: { step: 1, cliId: 'claude-code', model: 'gateway-model-a', ...(refusalTurnId ? { refusalTurnId } : {}) },
+        failedTurnRecovery: { originalTurnId: ORIGINAL, turnId, caller },
+        replyTargets: { [turnId]: { rootMessageId: 'om_root', senderOpenId: 'ou_human', participants: [{ openId: 'ou_human', isBot: false }], updatedAt: new Date().toISOString() } },
+      },
+      ds: { lastCliInputTurnId: turnId, lastUserPrompt: 'please re-review PR 2188', scope: 'thread' },
+    };
+  };
+
+  it('ends the turn as a flagged invalid request; switched retires it quietly, declined fails it as usual', async () => {
+    const w = startWorker({ firstTurn: false, beforePrompt: [] });
+    const turnId = 'om_refused';
+    const messages = await runTurn(w, turnId, refusedTwice);
+
+    expect(terminalsOf(messages, turnId)).toEqual([expect.objectContaining({
+      status: 'failed', errorCode: 'provider_invalid_request', retryable: false, safetyRefusal: true,
+    })]);
+    expect(messages.filter(msg => msg.type === 'final_output')).toEqual([]);
+
+    // Taken and switched: the held turn retires without a failure card.
+    const switches = vi.fn((_ds: DaemonSession, trigger: any) => { setTimeout(() => void trigger.settleRefusedTurn('switched'), 0); return true; });
+    const owned = await replayIntoDaemon(w.sid, turnId, messages, { startQuotaFallbackChainSwitch: switches });
+    expect(switches).toHaveBeenCalledTimes(1);
+    expect(switches.mock.calls[0]![1]).toMatchObject({ kind: 'refusal', sourceTurnId: turnId });
+    expect(owned.replies.filter(body => body.includes(failedTitle))).toHaveLength(0);
+
+    // Taken, then declined: the same failure card as never taken.
+    const declinesLater = vi.fn((_ds: DaemonSession, trigger: any) => { setTimeout(() => void trigger.settleRefusedTurn('failed'), 0); return true; });
+    const handedBack = await replayIntoDaemon(w.sid, turnId, messages, { startQuotaFallbackChainSwitch: declinesLater });
+    expect(handedBack.replies.filter(body => body.includes(failedTitle))).toHaveLength(1);
+
+    const declines = vi.fn((..._args: any[]) => false);
+    const usual = await replayIntoDaemon(w.sid, turnId, messages, { startQuotaFallbackChainSwitch: declines });
+    expect(declines).toHaveBeenCalledTimes(1);
+    expect(usual.replies.filter(body => body.includes(failedTitle))).toHaveLength(1);
+  }, 90_000);
+
+  it('the real chain plans a same-CLI switch for a fresh refusal but not for a refused continuation', async () => {
+    fixture.chain = {
+      enabled: true, kinds: ['usage', 'rate', 'refusal'],
+      steps: [{ cliId: 'claude-code', model: 'gateway-model-a' }, { cliId: 'claude-code', model: 'gateway-model-b' }],
+    };
+    // Planned switches stop at the gate: no worker is killed or forked here.
+    fixture.gateShut = true;
+    const { startQuotaFallbackChainSwitch } = await import('../src/core/quota-fallback-chain-switch.js');
+    const w = startWorker({ firstTurn: false, beforePrompt: [] });
+    const turnId = 'bmx-quota-fallback-continuation';
+    const messages = await runTurn(w, turnId, refusedTwice);
+
+    // Control: the same continuation without the once-per-turn mark is taken
+    // over, then declines at the shut gate and fails the held turn as usual.
+    const fresh = vi.fn((ds: DaemonSession, trigger: any) => startQuotaFallbackChainSwitch(ds, trigger));
+    const controlState = continuation(turnId);
+    const control = await replayIntoDaemon(w.sid, turnId, messages, { startQuotaFallbackChainSwitch: fresh, ...controlState });
+    expect(fresh.mock.results[0]).toEqual({ type: 'return', value: true });
+    expect(control.replies.filter(body => body.includes(failedTitle))).toHaveLength(1);
+
+    const marked = vi.fn((ds: DaemonSession, trigger: any) => startQuotaFallbackChainSwitch(ds, trigger));
+    const again = await replayIntoDaemon(w.sid, turnId, messages, { startQuotaFallbackChainSwitch: marked, ...continuation(turnId, ORIGINAL) });
+    expect(marked.mock.results[0]).toEqual({ type: 'return', value: false });
+    expect(again.replies.filter(body => body.includes(failedTitle))).toHaveLength(1);
+  }, 90_000);
 });
 
 /** What a draft makes of this trigger result through the production
