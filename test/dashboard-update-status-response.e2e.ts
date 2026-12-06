@@ -366,6 +366,98 @@ describe('recovering from an unreadable version response', () => {
     } finally { releaseImplicit(); await page.close(); }
   });
 
+  // R3 阻断回归（R3 review 6209498549）：三代交叠时接力不能只在各代自身
+  // 结算后串联——A（手动）先结算并挂到中间代 B 的承诺上，B 一直挂起，最新代
+  // C 已结算（成功/失败）也无法把结果传回 A。等待者必须在最新代结算时被直接
+  // 扇出转接，中间代挂起不能阻塞旧等待者；两条用例全程不放行 B。
+  it.each([
+    ['C fails with HTTP 502', 'c-fail'],
+    ['C succeeds with unchanged versions', 'c-success'],
+  ] as const)('relays the newest generation outcome past a hung middle generation (%s)', async (_label, cKind) => {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(4000);
+    const errors: string[] = [], writes: string[] = [];
+    let statusReads = 0, periodicCount = 0;
+    let releaseA = () => {};
+    const gateA = new Promise<void>(resolve => { releaseA = resolve; });
+    let releaseB = () => {};
+    const gateB = new Promise<void>(resolve => { releaseB = resolve; });
+    let markBSeen = () => {};
+    const bSeen = new Promise<void>(resolve => { markBSeen = resolve; });
+    let markCSeen = () => {};
+    const cSeen = new Promise<void>(resolve => { markCSeen = resolve; });
+    page.on('pageerror', error => errors.push(error.message));
+    const settled = await installStatusSettledCounter(page);
+    try {
+      await page.clock.install();
+      await page.route('**/*', async route => {
+        const request = route.request(), url = new URL(request.url()), path = url.pathname;
+        if (request.method() !== 'GET') writes.push(path);
+        if (path === '/') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<div id="app-root"></div><script src="/app.js"></script>' });
+        if (path === '/app.js') return route.fulfill({ contentType: 'text/javascript; charset=utf-8', body: script });
+        if (path === '/api/settings') return route.fulfill({ json: { authed: true, lang: 'zh', settings: {} } });
+        if (path === '/api/update/status') {
+          statusReads += 1;
+          if (statusReads === 1) return route.fulfill({ json: { ...status, rollbackSupported: true } });
+          if (url.searchParams.has('refresh')) {
+            // A：本集唯一的手动 refresh 请求，先挂起，等 B 发出后再以 502 结算。
+            await gateA;
+            return route.fulfill({ status: 502, json: { error: 'bad gateway' } });
+          }
+          periodicCount += 1;
+          if (periodicCount === 1) {
+            // B：第一个 30 分钟周期读取（中间代），断言期间始终挂起。
+            markBSeen();
+            await gateB;
+            return route.fulfill({ status: 502, json: { error: 'bad gateway' } });
+          }
+          // C：第二个 30 分钟周期读取（最新代），立即结算；成功用例保持
+          // current/latest 与初始一致，避免 status effect 重置 refreshing 掩盖卡死。
+          markCSeen();
+          if (cKind === 'c-fail') return route.fulfill({ status: 502, json: { error: 'bad gateway' } });
+          return route.fulfill({ json: { ...status, rollbackSupported: true } });
+        }
+        if (path === '/api/sessions') return route.fulfill({ json: { sessions: [] } });
+        if (path === '/api/groups') return route.fulfill({ json: { bots: [], chats: [] } });
+        return route.fulfill({ status: 404, json: { error: 'unavailable' } });
+      });
+      await page.goto('http://dashboard.test/#/');
+      const chip = page.locator('.dashboard-version-chip');
+      await chip.waitFor();
+      expect(statusReads).toBe(1);
+      await chip.click();
+      const refreshBtn = page.locator('.dashboard-version-refresh');
+      await refreshBtn.click();
+      await expect.poll(() => statusReads).toBe(2); // A 已发出并挂在 gateA
+      await page.clock.fastForward(30 * 60_000 + 1000);
+      await bSeen; // B 已发出并挂在 gateB
+      releaseA(); // A 以 502 结算：旧 R3 接力在此挂到 B 的 pending 承诺
+      await expect.poll(settled).toBe(2); // 初始读取 + A 的非 2xx 响应已消费
+      // 前置断言：C 发出前手动刷新仍在进行（A 的消费方未结束）。
+      await expect.poll(async () => refreshBtn.isDisabled()).toBe(true);
+      expect(await refreshBtn.evaluate(el => el.classList.contains('is-refreshing'))).toBe(true);
+      await page.clock.fastForward(30 * 60_000 + 1000);
+      await cSeen; // C 已到达路由并结算
+      await expect.poll(settled).toBe(3); // C 的响应已消费
+      if (cKind === 'c-fail') {
+        const alert = page.locator('.dashboard-version-message[role=alert]').first();
+        await alert.waitFor();
+        expect(await alert.textContent()).toContain('刷新版本失败');
+      } else {
+        // C 成功且 B 不放行：A 的刷新必须随最新代 C 结束，按钮恢复可用、无失败提示。
+        await expect.poll(() => refreshBtn.isEnabled(), { timeout: 5000 }).toBe(true);
+        expect(await refreshBtn.evaluate(el => el.classList.contains('is-refreshing'))).toBe(false);
+        expect(await page.locator('.dashboard-version-message[role=alert]').count()).toBe(0);
+      }
+      expect(errors).toEqual([]);
+      expect(writes).toEqual([]);
+    } finally {
+      releaseA();
+      releaseB();
+      await page.close();
+    }
+  });
+
   it.each(['proxy HTML', 'missing version fields', 'invalid installs', 'unreadable runtime', 'invalid capability', 'poisoned backup field', 'poisoned runtime key', 'poisoned cliId fallback', 'missing behind flag', 'late failure after a good read'] as const)(
     'keeps settings usable on %s and accepts the next valid response', async fault => {
       const page = await browser.newPage();
