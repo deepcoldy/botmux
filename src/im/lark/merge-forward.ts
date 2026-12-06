@@ -14,6 +14,19 @@ import type { LarkMessage } from '../../types.js';
 import { logger } from '../../utils/logger.js';
 
 /**
+ * Representation of a caller-supplied `initialDetail`, matching the two
+ * `im.v1.message.get` shapes this module reads itself:
+ *  - `'A'` — `userCardContent:false` (parameter omitted): simplified bodies
+ *    that DO carry the root `card_link` article URL;
+ *  - `'B'` — `userCardContent:true`: structured user-card bodies with full
+ *    text/images, which may omit `card_link`.
+ * Omit when the caller cannot identify the representation; the expander then
+ * takes its conservative own-read path (primary true, false fallback, and the
+ * Format A card_link complement read).
+ */
+export type InitialDetailFormat = 'A' | 'B';
+
+/**
  * Extract a useful one-liner from an AxiosError / generic error.
  * Lark's SDK rethrows AxiosError whose default toString just says
  * "Request failed with status code 400" — hiding the actual server reason.
@@ -47,6 +60,7 @@ export async function fetchMergeForwardItems(
   larkAppId: string,
   rootMessageId: string,
   initialDetail?: { items?: any[] },
+  initialDetailFormat?: InitialDetailFormat,
 ): Promise<any[]> {
   let detail: any = Array.isArray(initialDetail?.items)
     && initialDetail.items.some(item => item?.message_id === rootMessageId) ? initialDetail : undefined;
@@ -56,6 +70,14 @@ export async function fetchMergeForwardItems(
   } catch (err) {
     logger.debug(`[merge_forward] userCardContent:true failed for ${rootMessageId}, falling back to false: ${describeAxiosErr(err)}`);
     detail = await getMessageDetail(larkAppId, rootMessageId, { userCardContent: false });
+    detailIsFormatA = true;
+  } else if (initialDetailFormat === 'A') {
+    // The caller already fetched Format A (e.g. the `botmux quoted` true→false
+    // fallback in getQuotedMessageDetail). Its items carry root card_link where
+    // present, so the card_link complement read below must not repeat the same
+    // representation (in production the read-context cache would dedupe the
+    // HTTP call, but the logical read and its test-visible call count stay
+    // wrong without the provenance).
     detailIsFormatA = true;
   }
   const allItems: any[] = (detail?.items ?? []).map((item: any) => ({ ...item,
@@ -154,8 +176,9 @@ export async function buildForwardedTree(
   numberer: ReturnType<typeof createImgNumberer>,
   maxDepth: number,
   initialDetail?: { items?: any[] },
+  initialDetailFormat?: InitialDetailFormat,
 ): Promise<{ nodes: ForwardedNode[]; extraResources: MessageResource[] }> {
-  const allItems = await fetchMergeForwardItems(larkAppId, rootMessageId, initialDetail);
+  const allItems = await fetchMergeForwardItems(larkAppId, rootMessageId, initialDetail, initialDetailFormat);
   const extraResources: MessageResource[] = [];
   const resourcesByKey = new Map<string, MessageResource & { fallbackMessageIds: string[] }>();
 
@@ -236,10 +259,11 @@ export async function expandMergeForward(
   larkAppId: string, messageId: string, parsed: LarkMessage,
   numberer = createImgNumberer(),
   initialDetail?: { items?: any[] },
+  initialDetailFormat?: InitialDetailFormat,
 ): Promise<{ extraResources: MessageResource[] }> {
   const MAX_DEPTH = 5;
   try {
-    const { nodes, extraResources } = await buildForwardedTree(larkAppId, messageId, numberer, MAX_DEPTH, initialDetail);
+    const { nodes, extraResources } = await buildForwardedTree(larkAppId, messageId, numberer, MAX_DEPTH, initialDetail, initialDetailFormat);
     if (nodes.length === 0) return { extraResources };
     parsed.content = renderForwardedXml(nodes);
     parsed.msgType = 'merge_forward_expanded';

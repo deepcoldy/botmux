@@ -442,6 +442,38 @@ describe('expandMergeForward: card_link from the second parent representation', 
     expect(getMessageDetailMock).toHaveBeenCalledTimes(1);
     expect(getMessageDetailMock).toHaveBeenCalledWith('app_test', 'om_root', { userCardContent: false });
   });
+
+  it('adopts a Format A initialDetail via provenance without a duplicate parent read', async () => {
+    // Mirrors the `botmux quoted` true→false fallback: the caller already holds
+    // the Format A parent, whose degraded sub-card has no card_link. The
+    // expander must trust the 'A' provenance (no second root false read) and
+    // still recover the degraded leaf via its own message_id fetch.
+    const initialDetail = { items: [
+      { message_id: 'om_root', upper_message_id: '', msg_type: 'merge_forward', body: { content: '{}' } },
+      { message_id: 'om_card', upper_message_id: 'om_root', msg_type: 'interactive',
+        sender: { id: 'ou_alice', sender_type: 'user' },
+        body: { content: JSON.stringify({
+          title: '示例文章标题',
+          elements: [[{ tag: 'text', text: '请升级至最新版本客户端，以查看内容' }]],
+        }) } },
+    ] };
+    getMessageDetailMock.mockResolvedValueOnce({ // per-sub leaf recovery → real B body
+      items: [{ message_id: 'om_card', msg_type: 'interactive',
+        body: { content: JSON.stringify({
+          schema: '2.0', body: { elements: [{ tag: 'div', text: { content: 'recovered card body' } }] },
+        }) } }],
+    });
+
+    const parsed = fakeParsed('om_root');
+    await expandMergeForward('app_test', 'om_root', parsed, undefined, initialDetail, 'A');
+
+    expect(parsed.content).toContain('recovered card body');
+    expect(parsed.content).not.toContain('请升级至最新版本客户端');
+    // Only the leaf recovery call: no primary parent fetch and no card_link
+    // complement read of the same Format A representation.
+    expect(getMessageDetailMock).toHaveBeenCalledTimes(1);
+    expect(getMessageDetailMock).toHaveBeenCalledWith('app_test', 'om_card', { userCardContent: true });
+  });
 });
 
 describe('expandMergeForward: failure paths', () => {
