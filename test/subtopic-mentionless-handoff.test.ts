@@ -440,5 +440,37 @@ describe('subtopic-mentionless-handoff service', () => {
         sourceAnswersWithoutMention: false, isProjectCoordinator: true,
       });
     });
+
+    it('passes rootId into doesBotAnswerTopicWithoutMention so root-scoped topic leases arbitrate cleanly', () => {
+      const leasedRoots = new Map<string, Set<string>>([[WORKER_ALWAYS, new Set([ROOT])]]);
+      const rootAwareDeps: ResolveSubtopicHandoffDeps = {
+        ...makeDeps(),
+        doesBotAnswerTopicWithoutMention: (appId, _chatId, _observer, rootId) =>
+          Boolean(rootId && leasedRoots.get(appId)?.has(rootId)),
+      };
+
+      // Coordinator sees the leased worker as live免@ owner at ROOT and yields;
+      // worker itself gets null so it keeps answering its own thread.
+      expect(resolveManagedSubtopicMentionlessHandoff(rootAwareDeps, ROOT, CHAT_PROJECT, COORD_APP)).toEqual({
+        kind: 'imported',
+        sourceLarkAppId: WORKER_ALWAYS,
+        sourceAnswersWithoutMention: true,
+        hasProjectCoordinator: true,
+        isProjectCoordinator: true,
+      });
+      expect(resolveManagedSubtopicMentionlessHandoff(rootAwareDeps, ROOT, CHAT_PROJECT, WORKER_ALWAYS)).toBeNull();
+      expect(findLiveMentionlessSubtopicOwner(rootAwareDeps, ROOT, CHAT_PROJECT, COORD_APP)).toBe(WORKER_ALWAYS);
+
+      // Once the lease is revoked for ROOT, coordinator resumes fold ownership.
+      leasedRoots.clear();
+      expect(resolveManagedSubtopicMentionlessHandoff(rootAwareDeps, ROOT, CHAT_PROJECT, COORD_APP)).toEqual({
+        kind: 'imported',
+        sourceLarkAppId: WORKER_ALWAYS,
+        sourceAnswersWithoutMention: false,
+        hasProjectCoordinator: true,
+        isProjectCoordinator: true,
+      });
+      expect(findLiveMentionlessSubtopicOwner(rootAwareDeps, ROOT, CHAT_PROJECT, COORD_APP)).toBeUndefined();
+    });
   });
 });

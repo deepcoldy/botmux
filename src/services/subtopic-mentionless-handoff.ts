@@ -65,7 +65,12 @@ export interface ResolveSubtopicHandoffDeps {
   findActiveSessionsByRoot: (rootId: string) => SubtopicSessionSnapshot[];
   findActiveChatScopeSessionsByChat?: (chatId: string) => SubtopicSessionSnapshot[];
   readSessionsByRoots?: (roots: ReadonlySet<string>) => SubtopicSessionSnapshot[];
-  doesBotAnswerTopicWithoutMention: (targetAppId: string, chatId: string, observerAppId?: string) => boolean | 'unknown';
+  doesBotAnswerTopicWithoutMention: (
+    targetAppId: string,
+    chatId: string,
+    observerAppId?: string,
+    rootId?: string,
+  ) => boolean | 'unknown';
   getConfiguredBots?: () => ReadonlyArray<ConfiguredBotIdentity>;
 }
 
@@ -309,17 +314,34 @@ export function resolveManagedSubtopicMentionlessHandoff(
   const hasProjectCoordinator = !!coordinatorAppId;
   const activeThreadSessions = collectActiveThreadSessionsAtRoot(deps, rootId, chatId);
 
-  // Non-project groups: only another bot's active imported thread session counts;
-  // this bot's own imported session is never a handoff (it answers there itself).
+  // Non-project groups: only active imported thread sessions count; when
+  // multiple imported bots answer without @ at the same root (e.g. via
+  // mentionMode or an active single-topic lease), deterministically elect one
+  // winner so peers yield instead of double-replying or mutually yielding.
   if (!hasProjectCoordinator) {
-    const imported = activeThreadSessions.find(
-      s => !!s.projectImportSource && s.larkAppId !== currentAppId,
+    const importedSessions = activeThreadSessions
+      .filter(s => !!s.projectImportSource && !!s.larkAppId)
+      .sort((a, b) => a.larkAppId!.localeCompare(b.larkAppId!));
+    if (importedSessions.length === 0) return null;
+    const liveAnsweringImporter = importedSessions.find(
+      s => deps.doesBotAnswerTopicWithoutMention(s.larkAppId!, chatId, currentAppId, rootId) === true,
     );
+    if (liveAnsweringImporter?.larkAppId) {
+      if (liveAnsweringImporter.larkAppId === currentAppId) return null;
+      return {
+        kind: 'imported',
+        sourceLarkAppId: liveAnsweringImporter.larkAppId,
+        sourceAnswersWithoutMention: true,
+        hasProjectCoordinator: false,
+        isProjectCoordinator: false,
+      };
+    }
+    const imported = importedSessions.find(s => s.larkAppId !== currentAppId);
     if (!imported?.larkAppId) return null;
     return {
       kind: 'imported',
       sourceLarkAppId: imported.larkAppId,
-      sourceAnswersWithoutMention: deps.doesBotAnswerTopicWithoutMention(imported.larkAppId, chatId, currentAppId),
+      sourceAnswersWithoutMention: deps.doesBotAnswerTopicWithoutMention(imported.larkAppId, chatId, currentAppId, rootId),
       hasProjectCoordinator: false,
       isProjectCoordinator: false,
     };
@@ -345,11 +367,13 @@ export function resolveManagedSubtopicMentionlessHandoff(
   };
 
   // 1. Active imported thread sessions at (rootId, chatId)
-  for (const s of activeThreadSessions) {
-    if (s.projectImportSource) {
-      matchedImported = true;
-      addCandidateWorker(s.larkAppId);
-    }
+  const importedActiveAppIds = activeThreadSessions
+    .filter(s => !!s.projectImportSource && !!s.larkAppId)
+    .map(s => s.larkAppId!)
+    .sort((a, b) => a.localeCompare(b));
+  for (const appId of importedActiveAppIds) {
+    matchedImported = true;
+    addCandidateWorker(appId);
   }
 
   // 2. Dispatch subtopics in orchestrate-dispatch.json
@@ -424,23 +448,32 @@ export function resolveManagedSubtopicMentionlessHandoff(
 
   // Also include any non-coordinator bot currently holding a live thread session
   // in this managed subtopic (e.g. a sibling worker that joined the thread).
+  // Sort deterministically by larkAppId so sibling daemons in separate processes
+  // agree on the exact same winner regardless of local-vs-disk load order.
   const activeWorkerAppIds = new Set<string>();
+  const sortedActiveWorkers: string[] = [];
   for (const s of activeThreadSessions) {
-    if (s.larkAppId && s.larkAppId !== coordinatorAppId) {
+    if (s.larkAppId && s.larkAppId !== coordinatorAppId && !activeWorkerAppIds.has(s.larkAppId)) {
       activeWorkerAppIds.add(s.larkAppId);
-      addCandidateWorker(s.larkAppId);
+      sortedActiveWorkers.push(s.larkAppId);
     }
+  }
+  sortedActiveWorkers.sort((a, b) => a.localeCompare(b));
+  for (const appId of sortedActiveWorkers) {
+    addCandidateWorker(appId);
   }
 
   const kind: ManagedSubtopicKind = matchedImported
     ? 'imported'
     : (matchedDispatch ? 'dispatch' : 'workstream');
 
-  // If a worker in this managed subtopic has免@ enabled (`topic`/`ambient`/`never`)
-  // AND its thread session at (rootId, chatId) is STILL ALIVE, keep routing to that
-  // worker and make the coordinator + all other bots yield (no double-reply).
+  // If a worker in this managed subtopic answers without @ (either via group
+  // mentionMode `topic`/`ambient`/`never` or an active single-topic lease at
+  // `(appId, chatId, rootId)`) AND its thread session at (rootId, chatId) is
+  // STILL ALIVE, keep routing to that single worker and make the coordinator +
+  // all other bots yield (no double-reply).
   const liveAnsweringWorker = candidateWorkers.find(
-    appId => activeWorkerAppIds.has(appId) && deps.doesBotAnswerTopicWithoutMention(appId, chatId, currentAppId) === true,
+    appId => activeWorkerAppIds.has(appId) && deps.doesBotAnswerTopicWithoutMention(appId, chatId, currentAppId, rootId) === true,
   );
   if (liveAnsweringWorker) {
     if (currentAppId === liveAnsweringWorker) {
@@ -456,7 +489,7 @@ export function resolveManagedSubtopicMentionlessHandoff(
   }
 
   const liveUnknownWorker = candidateWorkers.find(
-    appId => activeWorkerAppIds.has(appId) && deps.doesBotAnswerTopicWithoutMention(appId, chatId, currentAppId) === 'unknown',
+    appId => activeWorkerAppIds.has(appId) && deps.doesBotAnswerTopicWithoutMention(appId, chatId, currentAppId, rootId) === 'unknown',
   );
   if (liveUnknownWorker) {
     if (currentAppId === liveUnknownWorker) {

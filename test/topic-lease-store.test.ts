@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -306,5 +306,107 @@ describe('SqliteTopicLeaseStore', () => {
 
     closeTopicLeaseStore();
     expect(isTopicLeaseActive(APP_A, CHAT_1, ROOT_2, nowAtInit)).toBe(false);
+  });
+
+  it('explicitly disables topic_leases in BOTMUX_COORDINATION_MODE=primary across failover, peer revoke, and failback', () => {
+    const prevMode = process.env.BOTMUX_COORDINATION_MODE;
+    const replicaADir = mkdtempSync(join(tmpdir(), 'botmux-topic-lease-replica-a-'));
+    const replicaBDir = mkdtempSync(join(tmpdir(), 'botmux-topic-lease-replica-b-'));
+    try {
+      // Seed replica A's local grants.sqlite while in standalone mode to simulate
+      // a pre-existing local lease before switching to primary multi-replica mode.
+      delete process.env.BOTMUX_COORDINATION_MODE;
+      const standaloneA = initTopicLeaseStoreForDaemon({ dataDir: replicaADir, nowFn: () => T0 });
+      expect(standaloneA).not.toBeNull();
+      standaloneA!.grant({
+        appId: APP_A,
+        chatId: CHAT_1,
+        rootId: ROOT_1,
+        durationMs: 60_000,
+        createdBy: 'ou_owner',
+        now: T0,
+      });
+      expect(isTopicLeaseActive(APP_A, CHAT_1, ROOT_1, T0 + 1_000)).toBe(true);
+      closeTopicLeaseStore();
+
+      // Switch to primary mode: replica A refuses to open local grants.sqlite,
+      // fails closed on lookup, and rejects all mutations/list with 501.
+      process.env.BOTMUX_COORDINATION_MODE = 'primary';
+      expect(initTopicLeaseStoreForDaemon({ dataDir: replicaADir, nowFn: () => T0 + 2_000 })).toBeNull();
+      expect(isTopicLeaseActive(APP_A, CHAT_1, ROOT_1, T0 + 2_000)).toBe(false);
+      for (const op of ['grant', 'revoke', 'list'] as const) {
+        const res = applyTopicLeaseRequest({
+          operation: op,
+          receiverLarkAppId: APP_A,
+          chatId: CHAT_1,
+          rootId: ROOT_1,
+          durationMs: 60_000,
+        });
+        expect(res, `replica A ${op}`).toMatchObject({
+          ok: false,
+          status: 501,
+          error: 'unsupported_in_primary_mode',
+        });
+      }
+      // Even if a caller passes an explicit store handle, primary mode refuses to mutate it.
+      expect(applyTopicLeaseRequest({
+        operation: 'grant',
+        receiverLarkAppId: APP_A,
+        chatId: CHAT_1,
+        rootId: ROOT_2,
+        durationMs: 60_000,
+      }, { store, now: () => T0 + 2_000 })).toMatchObject({
+        ok: false,
+        status: 501,
+        error: 'unsupported_in_primary_mode',
+      });
+      expect(store.isActive(APP_A, CHAT_1, ROOT_2, T0 + 2_000)).toBe(false);
+
+      // Failover to replica B: does not create replica-local grants.sqlite,
+      // lookup fails closed, and peer revoke returns explicit 501.
+      expect(initTopicLeaseStoreForDaemon({ dataDir: replicaBDir, nowFn: () => T0 + 5_000 })).toBeNull();
+      expect(existsSync(grantStateDbPath(replicaBDir))).toBe(false);
+      expect(isTopicLeaseActive(APP_A, CHAT_1, ROOT_1, T0 + 5_000)).toBe(false);
+      expect(applyTopicLeaseRequest({
+        operation: 'revoke',
+        receiverLarkAppId: APP_A,
+        chatId: CHAT_1,
+        rootId: ROOT_1,
+      })).toMatchObject({
+        ok: false,
+        status: 501,
+        error: 'unsupported_in_primary_mode',
+      });
+      expect(existsSync(grantStateDbPath(replicaBDir))).toBe(false);
+
+      // Fail back to replica A before T0 + 60_000: previously seeded local row
+      // must NEVER resurrect under primary mode.
+      expect(initTopicLeaseStoreForDaemon({ dataDir: replicaADir, nowFn: () => T0 + 10_000 })).toBeNull();
+      expect(isTopicLeaseActive(APP_A, CHAT_1, ROOT_1, T0 + 10_000)).toBe(false);
+
+      // Default standalone modes (unset / disabled / shadow) remain fully operational.
+      for (const mode of [undefined, 'disabled', 'shadow'] as const) {
+        if (mode === undefined) delete process.env.BOTMUX_COORDINATION_MODE;
+        else process.env.BOTMUX_COORDINATION_MODE = mode;
+        const opened = initTopicLeaseStoreForDaemon({ dataDir: replicaBDir, nowFn: () => T0 + 15_000 });
+        expect(opened, `mode=${String(mode)}`).not.toBeNull();
+        const granted = applyTopicLeaseRequest({
+          operation: 'grant',
+          receiverLarkAppId: APP_A,
+          chatId: CHAT_1,
+          rootId: ROOT_2,
+          durationMs: 60_000,
+        }, { now: () => T0 + 15_000 });
+        expect(granted, `mode=${String(mode)}`).toMatchObject({ ok: true, operation: 'grant' });
+        expect(isTopicLeaseActive(APP_A, CHAT_1, ROOT_2, T0 + 15_000)).toBe(true);
+        closeTopicLeaseStore();
+      }
+    } finally {
+      closeTopicLeaseStore();
+      if (prevMode === undefined) delete process.env.BOTMUX_COORDINATION_MODE;
+      else process.env.BOTMUX_COORDINATION_MODE = prevMode;
+      rmSync(replicaADir, { recursive: true, force: true });
+      rmSync(replicaBDir, { recursive: true, force: true });
+    }
   });
 });

@@ -7929,7 +7929,15 @@ export function createLarkEventDispatcherRuntime(
       let importedTopicCoordinatorFolded = false;
       let aliasForRoot: { chatId: string; sessionId: string; anchor?: string } | null | undefined;
       const inboundMessageType = message.message_type ?? message.msg_type;
+      const hasActiveTopicLeaseForRoot = chatType === 'group'
+        && routing.scope === 'thread'
+        && typeof message.root_id === 'string'
+        && message.root_id.length > 0
+        && routing.anchor === message.root_id
+        && !!message.thread_id
+        && isTopicLeaseActive(larkAppId, chatId, message.root_id);
       const canAnswerGroupUnmentioned = mentionModeForAlias !== 'always'
+        || hasActiveTopicLeaseForRoot
         || getBot(larkAppId).config.chatManagerEnabled === true;
       if (isAllowed
           && sender?.sender_type === 'user'
@@ -7958,7 +7966,7 @@ export function createLarkEventDispatcherRuntime(
         if (handoff?.sourceAnswersWithoutMention === true) {
           yieldToImportedTopicHandler = true;
         } else if (handoff) {
-          let continuesRoot = mentionModeForAlias !== 'always'
+          let continuesRoot = (mentionModeForAlias !== 'always' || hasActiveTopicLeaseForRoot)
             && (handlers.isSessionOwner?.(rootId, larkAppId) ?? false);
           if (!continuesRoot && mentionModeForAlias !== 'always') {
             aliasForRoot = handlers.resolveReplyThreadAlias?.(rootId, chatId, larkAppId) ?? null;
@@ -8339,7 +8347,8 @@ export function createLarkEventDispatcherRuntime(
           && routing.anchor === message.root_id
           ? message.root_id
           : undefined;
-        const topicLeaseActive = isAllowed
+        const topicLeaseActive = hasActiveTopicLeaseForRoot
+          && isAllowed
           && ownsSession
           && !!message.thread_id
           && !!leasedRootId

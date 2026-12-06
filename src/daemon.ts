@@ -824,7 +824,7 @@ import { protectedLarkRequestReferences, withProtectedLarkReadContext } from './
 import { hasExplicitProtectedResultReadIntent, runWithProtectedResultReadAuthorization } from './services/protected-result-read-authorization.js';
 import { consumeDispatchLaunchQuotaOnce, consumeQuota, consumeCollabAdmissionOnce, getCollabAdmissionReceipt, removeChatGrant, removeGlobalGrant, sweepExpiredGrants } from './services/grant-store.js';
 import { initGrantStateForDaemon } from './services/grant-state-store.js';
-import { closeTopicLeaseStore, initTopicLeaseStoreForDaemon } from './services/topic-lease-store.js';
+import { closeTopicLeaseStore, initTopicLeaseStoreForDaemon, isTopicLeaseActive } from './services/topic-lease-store.js';
 import { abortCharge, commitCharge, beginCharge } from './services/quota-dedup.js';
 import {
   recoverCodexAppBtwQuotaReservations,
@@ -4573,7 +4573,15 @@ function scheduleDeferredScheduleSettlement(
   });
 }
 
-function doesBotAnswerTopicWithoutMention(targetAppId: string, chatId: string, observerAppId?: string): boolean | 'unknown' {
+function doesBotAnswerTopicWithoutMention(
+  targetAppId: string,
+  chatId: string,
+  observerAppId?: string,
+  rootId?: string,
+): boolean | 'unknown' {
+  if (rootId && isTopicLeaseActive(targetAppId, chatId, rootId)) {
+    return true;
+  }
   if (observerAppId && targetAppId === observerAppId) {
     try {
       getBot(targetAppId);
@@ -4614,8 +4622,8 @@ function subtopicHandoffDeps(): ResolveSubtopicHandoffDeps {
     findActiveSessionsByRoot: rootId => sessionStore.findActiveSessionsByRoot(rootId),
     findActiveChatScopeSessionsByChat: chatId => sessionStore.findActiveChatScopeSessionsByChat(chatId),
     readSessionsByRoots: roots => sessionStore.readSessionsByRoots(roots, { dataDir: config.session.dataDir }),
-    doesBotAnswerTopicWithoutMention: (targetAppId, chatId, observerAppId) =>
-      doesBotAnswerTopicWithoutMention(targetAppId, chatId, observerAppId),
+    doesBotAnswerTopicWithoutMention: (targetAppId, chatId, observerAppId, rootId) =>
+      doesBotAnswerTopicWithoutMention(targetAppId, chatId, observerAppId, rootId),
     getConfiguredBots: () => {
       const out: ConfiguredBotIdentity[] = [];
       const seen = new Set<string>();

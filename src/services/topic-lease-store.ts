@@ -17,6 +17,7 @@
  */
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { coordinationModeIsPrimary } from './durable-coordination-runtime.js';
 import { grantStateDbPath } from './grant-state-store.js';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike, type StatementLike } from './sqlite-compat.js';
 import { logger } from '../utils/logger.js';
@@ -441,8 +442,20 @@ export function initTopicLeaseStoreForDaemon(input: {
   dataDir: string;
   sweepIntervalMs?: number;
   nowFn?: () => number;
-}): SqliteTopicLeaseStore {
+  env?: NodeJS.ProcessEnv;
+}): SqliteTopicLeaseStore | null {
   closeTopicLeaseStore();
+  // Mirror initGrantStateForDaemon: in BOTMUX_COORDINATION_MODE=primary, each
+  // replica owns an isolated local dataDir. Opening replica-local grants.sqlite
+  // would let a revoked lease resurrect after failover/failback. Fail closed
+  // and refuse mutations via 501 instead.
+  if (coordinationModeIsPrimary(input.env)) {
+    logger.info(
+      '[topic-lease] disabled in BOTMUX_COORDINATION_MODE=primary ' +
+      '(replica-local grants.sqlite is not shared across replicas)',
+    );
+    return null;
+  }
   const store = SqliteTopicLeaseStore.open(input.dataDir);
   try {
     const nowFn = input.nowFn ?? Date.now;
@@ -468,15 +481,17 @@ export function closeTopicLeaseStore(): void {
 }
 
 /**
- * Inbound dispatch lookup. Fails closed (`false`) whenever the store is not
- * initialized or a transient SQLite read error occurs.
+ * Inbound dispatch lookup. Fails closed (`false`) in primary multi-replica mode,
+ * whenever the store is not initialized, or if a transient SQLite read error occurs.
  */
 export function isTopicLeaseActive(
   appId: string,
   chatId: string,
   rootId: string,
   now: number = Date.now(),
+  env: NodeJS.ProcessEnv = process.env,
 ): boolean {
+  if (coordinationModeIsPrimary(env)) return false;
   if (!activeStore) return false;
   try {
     return activeStore.isActive(appId, chatId, rootId, now);
@@ -488,8 +503,16 @@ export function isTopicLeaseActive(
 
 export function applyTopicLeaseRequest(
   input: TopicLeaseRequestInput,
-  deps?: { store?: SqliteTopicLeaseStore | null; now?: () => number },
+  deps?: { store?: SqliteTopicLeaseStore | null; now?: () => number; env?: NodeJS.ProcessEnv },
 ): TopicLeaseResponse {
+  if (coordinationModeIsPrimary(deps?.env)) {
+    return {
+      ok: false,
+      status: 501,
+      error: 'unsupported_in_primary_mode',
+      message: 'topic_leases are disabled in BOTMUX_COORDINATION_MODE=primary because replica-local SQLite is not shared',
+    };
+  }
   if (input.operation !== 'grant' && input.operation !== 'revoke' && input.operation !== 'list') {
     return {
       ok: false,
