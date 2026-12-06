@@ -494,6 +494,9 @@ vi.mock('../src/core/worker-pool.js', () => ({
   updateCodexAppEffort: vi.fn(async () => ({ status: 'applied' })),
   updateAtomcodeEffort: vi.fn(async () => ({ status: 'future_only', reason: 'cli_next_turn' })),
   updateAtomcodeRuntimeConfig: vi.fn(async () => ({ status: 'applied' })),
+  updateQoderEffort: vi.fn(async () => ({ status: 'applied' })),
+  updateQoderConfig: vi.fn(async () => ({ status: 'applied' })),
+  rollbackSessionModelPin: vi.fn(),
   writeSessionModelPin: vi.fn((ds: any, pin: any) => {
     const prev = ds.session.modelPin;
     if (!pin && !prev) return false;

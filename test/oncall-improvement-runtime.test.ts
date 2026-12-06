@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import type { BotConfig } from '../src/bot-registry.js';
 import { readTeamRoleStrict } from '../src/core/role-resolver.js';
+import { oncallAuthorizationDiagnostics } from '../src/services/oncall-improvement/authorization-diagnostics.js';
 import { createOncallImprovementRuntime } from '../src/services/oncall-improvement/runtime.js';
 import { ImprovementStore, type ImprovementProposal } from '../src/services/oncall-improvement/store.js';
 
@@ -52,6 +53,9 @@ function fixture() {
   const bot = { larkAppId: appId, defaultOncall: { enabled: true, workingDir: dataDir, since: now }, oncallSelfImprovement: config } as BotConfig;
   const create = () => createOncallImprovementRuntime(appId, dataDir, {
     bot: () => bot, owner: () => currentOwner, groups: () => ['oc_fixture'], sessions: () => [], now: () => now,
+    diagnostics: (bot, draft, source, options) => oncallAuthorizationDiagnostics(bot, draft, source, {
+      ...options, readConsole: async () => undefined,
+    }),
     credential: async () => ready
       ? { readiness: { state: 'ready', source: 'local', checkedAt: now }, read: async () => ({ code: 0 }) }
       : { readiness: { state: 'user_authorization_required', source: 'local', checkedAt: now, missingScopes: ['im:message:readonly'] } },
@@ -315,4 +319,44 @@ it('does not suppress an unclaimed local date after a forward clock jump', () =>
       status: 'duplicate', id: future.id,
     });
   } finally { f.dispose(); }
+});
+
+it('checks an unsaved draft without enabling a schedule or changing stored authority', async () => {
+  const f = fixture();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = vi.fn(async () => Response.json({ code: 99991672 })) as typeof fetch;
+  try {
+    f.bot.oncallSelfImprovement = undefined;
+    f.bot.defaultOncall!.enabled = false;
+    const before = f.store.read();
+    const result = await f.runtime.checkDraft(f.config);
+    expect(result.readiness.state).toBe('ready');
+    expect(result.diagnostics.appPermissions.status).toBe('unknown');
+    expect(f.bot.oncallSelfImprovement).toBeUndefined();
+    expect(f.store.read()).toEqual(before);
+  } finally {
+    globalThis.fetch = originalFetch;
+    f.dispose();
+  }
+});
+
+it('does not start OAuth when the application lacks a required user scope', async () => {
+  const f = fixture();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = vi.fn()
+    .mockResolvedValueOnce(Response.json({ code: 0, tenant_access_token: 'token' }))
+    .mockResolvedValueOnce(Response.json({ code: 0, data: { scopes: [
+      { scope_name: 'im:message:readonly', scope_type: 'user', grant_status: 1 },
+      { scope_name: 'offline_access', scope_type: 'user', grant_status: 1 },
+    ] } }));
+  try {
+    f.setReady(false);
+    const result = await f.runtime.authorizeDraft(f.config);
+    expect(result.readiness.state).toBe('user_authorization_required');
+    expect(result.diagnostics.appPermissions.status).toBe('missing');
+    expect(result).not.toHaveProperty('authUrl');
+  } finally {
+    globalThis.fetch = originalFetch;
+    f.dispose();
+  }
 });
