@@ -854,6 +854,11 @@ interface UsageFileCacheEntry {
   previewAgg: TokenUsageAggregate;
   result: SessionTokenUsage | null;
   parsedAtMs: number;
+  /** The cached aggregate's model dimension is incomplete because the bounded
+   *  model back-scan failed with a read error (the tail usage was kept). The
+   *  next read must retry the bounded widen instead of serving this degraded
+   *  entry as a complete parse; cleared once a read completes the recovery. */
+  modelRecoveryIncomplete?: boolean;
 }
 
 const usageFileCache = new Map<string, UsageFileCacheEntry>();
@@ -1057,6 +1062,11 @@ function readCodexTokenAggregateCached(
   const sameOpenFileAsCache = !!cached
     && cached.dev === fdStat.dev
     && cached.ino === fdStat.ino;
+  // A degraded entry whose model recovery failed on a read error must not take
+  // the small tracked-replay window: that window only covers recent metric
+  // sources and cannot reach the model line inside the back-scan region. Force
+  // the bounded tail + one widen path so the model recovery is retried.
+  const modelRecoveryPending = cached?.modelRecoveryIncomplete === true;
   const canConsiderReplay = !!cached
     && sameOpenFileAsCache
     && cached.canReadIncrementally
@@ -1136,8 +1146,11 @@ function readCodexTokenAggregateCached(
   let completeBytes: number;
   let previewAgg: TokenUsageAggregate;
   let pendingTailIsInitialResidualLine: boolean;
+  // Set when the tail is kept after a failed model back-scan: the cached entry
+  // must carry modelRecoveryIncomplete so the next read retries the widen.
+  let cacheModelRecoveryIncomplete = false;
 
-  if (reuseTrackedReplay) {
+  if (reuseTrackedReplay && !modelRecoveryPending) {
     baseOffset = replayBaseOffset;
     const win = scanFromWindow(baseOffset, true);
     if (!win) {
@@ -1197,6 +1210,7 @@ function readCodexTokenAggregateCached(
             return null;
           }
           logger.warn(`Codex transcript back-scan failed for ${path}; keeping the tail window without a recovered model`);
+          cacheModelRecoveryIncomplete = true;
         } else {
           baseOffset = widenedBaseOffset;
           win = widened;
@@ -1281,6 +1295,7 @@ function readCodexTokenAggregateCached(
     result,
     parsedAtMs: now,
     canReadIncrementally,
+    modelRecoveryIncomplete: cacheModelRecoveryIncomplete,
   });
   closeSync(fd);
   return { agg: previewAgg, result };
@@ -1321,7 +1336,9 @@ function readSessionTokenAggregateCached(
   if (cached && cached.dev === st.dev && cached.ino === st.ino) {
     const unchanged = cached.mtimeMs === st.mtimeMs && cached.ctimeMs === st.ctimeMs && cached.size === st.size;
     const throttled = !opts?.fresh && now - cached.parsedAtMs < USAGE_REPARSE_MIN_INTERVAL_MS;
-    if (unchanged || throttled) {
+    // A model-recovery-degraded entry is not a complete parse: even an
+    // unchanged/throttled hit must fall through and retry the bounded widen.
+    if ((unchanged || throttled) && cached.modelRecoveryIncomplete !== true) {
       return { agg: cached.previewAgg, result: cached.result };
     }
   }

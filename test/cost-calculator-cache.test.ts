@@ -720,6 +720,109 @@ describe('readSessionTokenUsageFile caching', () => {
     }
   });
 
+  it('retries the bounded model back-scan on an unchanged re-read after a one-shot EIO', () => {
+    // Cache-semantics sequence 1: the EIO fallback returns complete usage with an
+    // empty model and must not be cached as a complete result. After the fault
+    // clears, an unchanged fresh re-read must re-run the bounded widen and
+    // recover the model; the recovered entry then caches normally again.
+    const p = join(dir, 'codex-eio-seq-unchanged.jsonl');
+    const finalSize = MAX_USAGE_TRANSCRIPT_BYTES + 8 * 1024 * 1024;
+    writeFileSync(p, '');
+    truncateSync(p, finalSize - 6 * 1024 * 1024);
+    appendFileSync(p, `\n${codexModelLine('old-model')}\n${codexModelLine('current-model')}\n`);
+    appendFileSync(p, Buffer.alloc(finalSize - fileSize(p), 0x20));
+    appendFileSync(p, `\n${codexCountLine(500, 60, 200, { used: 240, window: 1_000 })}\n`);
+    vi.spyOn(transcriptResolver, 'resolveSessionTranscriptPath').mockReturnValue({ path: p } as any);
+
+    const tailBase = fileSize(p) - CODEX_USAGE_TRANSCRIPT_TAIL_BYTES;
+    const fsReadSync = vi.mocked(readSync);
+    const originalReadSync = fsReadSync.getMockImplementation() as unknown as (
+      fd: number, buffer: Buffer, offset: number, length: number, position: number | null,
+    ) => number;
+    let eioRemaining = 1;
+    fsReadSync.mockImplementation(((fd: number, buffer: Buffer, offset: number, length: number, position: number | null) => {
+      if (eioRemaining > 0 && length > 1 && typeof position === 'number' && position < tailBase) {
+        eioRemaining -= 1;
+        const error = new Error('simulated one-shot EIO in back-scan region') as NodeJS.ErrnoException;
+        error.code = 'EIO';
+        throw error;
+      }
+      return originalReadSync(fd, buffer, offset, length, position);
+    }) as typeof readSync);
+    try {
+      const first = getSessionUsageSnapshot({ cliId: 'codex', sessionId: 'bot', fresh: true });
+      expect(first.tokens).toMatchObject({ in: 500, out: 60, cacheReadTokens: 200 });
+      expect(first.tokens?.model).toBeFalsy();
+      expect(eioRemaining).toBe(0);
+
+      // Fault gone; the file is unchanged. The degraded cache entry must not
+      // short-circuit the read (the buggy code issues 0 readSync here).
+      vi.mocked(readSync).mockClear();
+      const second = getSessionUsageSnapshot({ cliId: 'codex', sessionId: 'bot', fresh: true });
+      expect(second.tokens).toMatchObject({ in: 500, out: 60, cacheReadTokens: 200, model: 'current-model' });
+      expect(second.context).toMatchObject({ usedTokens: 240 });
+      expect(requestedBytes()).toBeGreaterThan(0);
+      // Three 1-byte boundary probes: the rejected replay candidate, the tail
+      // window, and the widened window; window reads sum to tail + back-scan.
+      expect(requestedBytes()).toBeLessThanOrEqual(CODEX_USAGE_TRANSCRIPT_TAIL_BYTES + CODEX_USAGE_MAX_BACKSCAN_BYTES + 3);
+
+      // Recovery is complete: the next unchanged read is served from cache.
+      vi.mocked(readSync).mockClear();
+      const third = getSessionUsageSnapshot({ cliId: 'codex', sessionId: 'bot', fresh: true });
+      expect(third.tokens?.model).toBe('current-model');
+      expect(requestedBytes()).toBe(0);
+    } finally {
+      fsReadSync.mockImplementation(originalReadSync as typeof readSync);
+    }
+  });
+
+  it('recovers the model after a small append following a one-shot EIO', () => {
+    // Cache-semantics sequence 2: after the degraded fallback is cached, a small
+    // append updates cumulative tokens through the tracked replay, but the replay
+    // window cannot reach the model line in the back-scan region. The pending
+    // recovery marker must force the bounded widen on the appended read so the
+    // model is recovered together with the new totals.
+    const p = join(dir, 'codex-eio-seq-append.jsonl');
+    const finalSize = MAX_USAGE_TRANSCRIPT_BYTES + 8 * 1024 * 1024;
+    writeFileSync(p, '');
+    truncateSync(p, finalSize - 6 * 1024 * 1024);
+    appendFileSync(p, `\n${codexModelLine('old-model')}\n${codexModelLine('current-model')}\n`);
+    appendFileSync(p, Buffer.alloc(finalSize - fileSize(p), 0x20));
+    appendFileSync(p, `\n${codexCountLine(500, 60, 200, { used: 240, window: 1_000 })}\n`);
+    vi.spyOn(transcriptResolver, 'resolveSessionTranscriptPath').mockReturnValue({ path: p } as any);
+
+    const tailBase = fileSize(p) - CODEX_USAGE_TRANSCRIPT_TAIL_BYTES;
+    const fsReadSync = vi.mocked(readSync);
+    const originalReadSync = fsReadSync.getMockImplementation() as unknown as (
+      fd: number, buffer: Buffer, offset: number, length: number, position: number | null,
+    ) => number;
+    let eioRemaining = 1;
+    fsReadSync.mockImplementation(((fd: number, buffer: Buffer, offset: number, length: number, position: number | null) => {
+      if (eioRemaining > 0 && length > 1 && typeof position === 'number' && position < tailBase) {
+        eioRemaining -= 1;
+        const error = new Error('simulated one-shot EIO in back-scan region') as NodeJS.ErrnoException;
+        error.code = 'EIO';
+        throw error;
+      }
+      return originalReadSync(fd, buffer, offset, length, position);
+    }) as typeof readSync);
+    try {
+      const first = getSessionUsageSnapshot({ cliId: 'codex', sessionId: 'bot', fresh: true });
+      expect(first.tokens).toMatchObject({ in: 500, out: 60, cacheReadTokens: 200 });
+      expect(first.tokens?.model).toBeFalsy();
+      expect(eioRemaining).toBe(0);
+
+      appendFileSync(p, `\n${codexCountLine(600, 70, 250, { used: 300, window: 1_000 })}\n`);
+      now += 20_000;
+
+      const second = getSessionUsageSnapshot({ cliId: 'codex', sessionId: 'bot', fresh: true });
+      expect(second.tokens).toMatchObject({ in: 600, out: 70, cacheReadTokens: 250, model: 'current-model' });
+      expect(second.context).toMatchObject({ usedTokens: 300, windowTokens: 1_000 });
+    } finally {
+      fsReadSync.mockImplementation(originalReadSync as typeof readSync);
+    }
+  });
+
   it('widens to recover the model when the cached read had one but the tail window does not', () => {
     // Model rides on turn_context lines. Warm read captured a model, so the
     // session is known to carry one; when a >4MiB burst pushes it (and the last
