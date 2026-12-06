@@ -3917,6 +3917,14 @@ export interface RoutingContext {
   cascadeBodyReentry?: true;
   /** An already-authorized effort command re-enters ordinary task admission. */
   effortTaskReentry?: true;
+  /**
+   * Topic-lease message-claim candidacy finalized in the group gate. The atomic
+   * claim is taken only inside dispatchHumanMessageViaHandlers AFTER
+   * external-authorization admission and immediately before handler dispatch, so
+   * a message parked for external authorization (and its later replay) has not
+   * already left a claim that would make the replay hit the early claimed-drop.
+   */
+  topicLeaseClaim?: { eligible: boolean; candidate: boolean };
   /** Host-accepted structured input; never populated from message metadata. */
   acceptedInput?: AcceptedCommandInput;
   /** Set by the session-group birth flow (p2pMode='group') after it has
@@ -4725,6 +4733,35 @@ function canRecoverListenerPreflightFromHistory(larkAppId: string, messageId: st
     && (!hasClaimedMessage(larkAppId, messageId) || hasPendingListenerPreflight(larkAppId, messageId));
 }
 
+/**
+ * Take the cross-daemon atomic topic-lease message claim at the single point
+ * that is AFTER external-authorization admission and immediately before handler
+ * dispatch. The candidacy was computed in processMessageEvent's group gate and
+ * carried on RoutingContext. Deferring the write here is what keeps a message
+ * parked for #4653 external actor authorization (and its later authorized
+ * replay) from being swallowed by the early priorClaim==='claimed' drop.
+ *
+ * Returns true when dispatch may proceed; false when this dispatch must be
+ * skipped because another bot/daemon already won the claim or the claim store
+ * is unreadable (fail-closed). Messages that were never lease candidates are
+ * untouched and always proceed (legacy behavior).
+ */
+function claimTopicLeaseForDispatch(payload: PendingForwardTopicPayload, appId: string): boolean {
+  const candidacy = payload.ctx.topicLeaseClaim;
+  if (!candidacy?.eligible || !candidacy.candidate) return true;
+  const messageId = payload.ctx.messageId;
+  const rootId = (payload.data as { message?: { root_id?: unknown } } | undefined)?.message?.root_id;
+  if (!messageId || typeof rootId !== 'string' || rootId.length === 0) return true;
+  const result = claimTopicLeaseMessage(appId, payload.ctx.chatId, rootId, messageId);
+  if (result === 'claimed') return true;
+  if (result === 'already_claimed') {
+    logger.debug(`[topic-lease:${appId}] message already claimed post-admission; yielding msg=${messageId.substring(0, 12)}`);
+    return false;
+  }
+  logger.warn(`[topic-lease:${appId}] post-admission claim unavailable (${result}); yielding msg=${messageId.substring(0, 12)}`);
+  return false;
+}
+
 async function dispatchHumanMessageViaHandlers(
   larkAppId: string,
   handlers: EventHandlers,
@@ -4823,6 +4860,7 @@ async function dispatchHumanMessageViaHandlers(
     };
     if (payload.ctx.crossChatThreadFollowUp) {
       if (!await authorizeExternalActor()) return;
+      if (!claimTopicLeaseForDispatch(payload, appId)) return;
       const targetAnchor = payload.ctx.runtimeRoutingAnchor ?? payload.ctx.anchor;
       await serializeByAnchor(targetAnchor, async () => {
         if (!claimScreenedDispatch()) return;
@@ -4834,6 +4872,7 @@ async function dispatchHumanMessageViaHandlers(
     const primaryOwner = payload.ensurePrimaryOwner ? await payload.ensurePrimaryOwner() : undefined;
     if (primaryOwner === 'retry' || (stillCurrent && !stillCurrent())) return;
     if (!await authorizeExternalActor()) return;
+    if (!claimTopicLeaseForDispatch(payload, appId)) return;
     const ownsSession = () => primaryOwner === 'owned' || (handlers.isSessionOwner?.(payload.ctx.anchor, larkAppId) ?? payload.ownsSession);
     if (!preflight && !payload.ctx.oncallPrivateIntake && handlers.handlePrincipalLaneMessage
         && await handlers.handlePrincipalLaneMessage(payload.data, payload.ctx, ownsSession())) {
@@ -7982,6 +8021,9 @@ export function createLarkEventDispatcherRuntime(
       let importedTopicCoordinatorFolded = false;
       let topicLeaseMessageClaimEligible = false;
       let topicLeaseMessageClaimCandidate = false;
+      // Finalized in the late gate; carried on RoutingContext so the atomic claim
+      // write happens post external-authorization in dispatchHumanMessageViaHandlers.
+      let topicLeaseClaimCandidacy: RoutingContext['topicLeaseClaim'];
       let aliasForRoot: { chatId: string; sessionId: string; anchor?: string } | null | undefined;
       const inboundMessageType = message.message_type ?? message.msg_type;
       const canAnswerGroupUnmentioned = mentionModeForAlias !== 'always'
@@ -8550,17 +8592,13 @@ export function createLarkEventDispatcherRuntime(
             topicLeaseMessageClaimCandidate = lateRootLeaseActivity === 'active';
           }
           topicLeaseMessageClaimCandidate ||= topicLeaseActive;
-          if (topicLeaseMessageClaimCandidate) {
-            const claim = claimTopicLeaseMessage(larkAppId, chatId, message.root_id, messageId);
-            if (claim === 'already_claimed') {
-              logger.debug(`[topic-lease:${larkAppId}] message already claimed by another delivery; yielding msg=${messageId.substring(0, 12)}`);
-              return;
-            }
-            if (claim === 'unknown') {
-              logger.warn(`[topic-lease:${larkAppId}] message-claim write unavailable; yielding msg=${messageId.substring(0, 12)}`);
-              return;
-            }
-          }
+          // The atomic claim write is deliberately deferred to
+          // dispatchHumanMessageViaHandlers, AFTER external-authorization
+          // admission and immediately before handler dispatch. Writing it here
+          // would mark a message that is about to be parked for external actor
+          // authorization, so its later authorized replay hits the early
+          // priorClaim==='claimed' drop and the turn is silently swallowed.
+          topicLeaseClaimCandidacy = { eligible: true, candidate: topicLeaseMessageClaimCandidate };
         }
         if (topicLeaseRelax && mentionMode === 'always') {
           logger.info(
@@ -8752,6 +8790,7 @@ export function createLarkEventDispatcherRuntime(
           : undefined,
         substituteTrigger,
         externalAuthorizationExempt: externalAuthorizationCommandExempt(strippedRoutingText),
+        topicLeaseClaim: topicLeaseClaimCandidacy,
         messageListener,
         forwardSeedData: pairedForwardSeed?.payload.data,
         ...(
