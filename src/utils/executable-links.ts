@@ -30,3 +30,19 @@ export function executableLinks(entries: readonly string[]): { path: string; tar
   }
   return [...links].map(([path, target]) => ({ path, target }));
 }
+
+/** Resolve known directory aliases before bwrap mounts into its fresh root.
+ * Absolute symlink targets are not usable as mount destinations during setup.
+ * This rewrites paths only; the caller retains the original permission rules. */
+export function executableDirectoryPath(path: string, aliases: readonly { path: string; target: string }[]): string {
+  let current = path;
+  const visited = new Set<string>();
+  while (true) {
+    const alias = aliases.filter(link => current === link.path || current.startsWith(link.path + sep))
+      .sort((a, b) => b.path.length - a.path.length)[0];
+    if (!alias) return current;
+    if (visited.has(current) || visited.size >= 40) throw new Error('executable directory alias cycle');
+    visited.add(current);
+    current = resolve(dirname(alias.path), alias.target, '.' + current.slice(alias.path.length));
+  }
+}

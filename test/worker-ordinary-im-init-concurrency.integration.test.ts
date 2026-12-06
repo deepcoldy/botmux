@@ -10,6 +10,7 @@ import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { acquireTraexRuntimeOccupancy, type TraexRuntimeLease } from '../src/services/traex-runtime-gate.js';
 import { appendUnsentInputs, saveUnsentInputs, takeUnsentInputs, UNSENT_INPUT_MAX_AGE_MS } from '../src/services/unsent-input-journal.js';
 import { readTraexRuntimeOccupants } from '../src/services/traex-runtime-registry.js';
+import { FAKE_PI_SUBMIT_READY_EMIT } from './helpers/fake-pi-submit-ready.js';
 
 const children = new Set<ChildProcess>();
 const tempDirs = new Set<string>();
@@ -371,6 +372,7 @@ describe('ordinary IM during real worker init', () => {
     mkdirSync(dataDir, { recursive: true });
     const fakePi = join(root, 'fake-pi');
     writeFakeCli(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 setTimeout(() => process.stdout.write('Ready\\n'), 500);
 setInterval(() => {}, 1_000);
 `);
@@ -443,6 +445,7 @@ setInterval(() => {}, 1_000);
     const inputLog = join(root, 'stdin.log');
     const fakePi = join(root, 'fake-pi');
     writeFakeCli(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 setTimeout(() => process.stdout.write('Ready\\n'), 1_500);
 process.stdin.on('data', chunk => fs.appendFileSync(${JSON.stringify(inputLog)}, chunk.toString()));
@@ -498,6 +501,7 @@ setInterval(() => {}, 1_000);
     mkdirSync(dataDir, { recursive: true });
     const fakePi = join(root, 'fake-pi');
     writeFakeCli(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 setTimeout(() => process.stdout.write('Ready\\n'), 500);
 setInterval(() => {}, 1_000);
 `);
@@ -547,6 +551,7 @@ setInterval(() => {}, 1_000);
     mkdirSync(dataDir, { recursive: true });
     const fakePi = join(root, 'fake-pi');
     writeFakeCli(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 setTimeout(() => process.stdout.write('Ready\\n'), 500);
 setInterval(() => {}, 1_000);
 `);
@@ -598,6 +603,7 @@ setInterval(() => {}, 1_000);
     const inputLog = join(root, 'stdin.log');
     const fakePi = join(root, 'fake-pi');
     writeFakeCli(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 const inputLog = process.env.FAKE_INPUT_LOG;
 let firstSeen = false;
@@ -778,6 +784,7 @@ setInterval(() => {}, 1_000);
     const inputLog = join(root, 'stdin.log');
     const fakePi = join(root, 'fake-pi');
     writeFakeCli(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 const inputLog = process.env.FAKE_INPUT_LOG;
 let firstSeen = false;

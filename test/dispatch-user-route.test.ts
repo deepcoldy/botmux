@@ -215,6 +215,10 @@ function screenReady(queue: CodexBridgeQueue, cliId = 'traex', quotaPending: unk
     // false and short-circuits before the retain helper is referenced.
     antigravityFoldedBackgroundHold: undefined,
     stopBusyPatternIdleProbe: vi.fn(), readyGate: { shouldHold: () => false },
+    // markPromptReady consults the Pi submit-ready gate; this harness drives
+    // TRAE/Codex lifecycle boundaries and never arms the Pi gate, so the hold
+    // is inert (the identifier must exist in the with(scope) sandbox).
+    piSubmitReadyGate: { shouldHold: () => false },
     // markPromptReady's busy-deferral bookkeeping (worker.ts module-level
     // symbols in the real process): this fixture asserts lifecycle/release
     // boundaries, so the throttle stays quiet and the bookkeeping is stubbed.

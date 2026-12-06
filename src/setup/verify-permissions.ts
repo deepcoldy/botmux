@@ -19,6 +19,7 @@
  */
 import * as Lark from '@larksuiteoapi/node-sdk';
 import { type Brand, larkHosts, sdkDomain } from '../im/lark/lark-runtime-hosts.js';
+import { scopeImportFileNameForBrand } from '../utils/lark-scope-catalog.js';
 import { DOC_COMMENT_OAUTH_SCOPES } from '../utils/user-token.js';
 
 // Brand 的单一事实源在 im/lark/lark-hosts.ts；这里 re-export 保持既有导入路径可用。
@@ -523,7 +524,7 @@ export function buildRemainingSteps(appId: string, brand: Brand = 'feishu'): Rem
   return [
     {
       title:
-        '申请权限 (一次性导入完整 JSON 提交审批) — 进入「权限管理」→「批量导入/导出权限」, 粘贴 ~/.botmux/lark-scopes.json',
+        `申请权限 (一次性导入完整 JSON 提交审批) — 进入「权限管理」→「批量导入/导出权限」, 粘贴 ~/.botmux/${scopeImportFileNameForBrand(brand)}`,
       url: `${buildAppHomeDeepLink(appId, brand)}/auth`,
     },
     {

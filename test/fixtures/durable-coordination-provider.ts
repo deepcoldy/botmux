@@ -9,6 +9,7 @@ import { DURABLE_COORDINATION_CONTRACT_VERSION } from '../../src/services/durabl
 const badContract = process.argv.includes('--bad-contract');
 const closeStdinAfterHello = process.argv.includes('--close-stdin-after-hello');
 const readLeaseCapability = process.argv.includes('--read-lease-capability');
+const deleteAuxiliaryCapability = process.argv.includes('--delete-auxiliary-capability');
 const storeTimeCapability = process.argv.includes('--store-time-capability');
 const emitStderr = process.argv.includes('--emit-stderr');
 const delayArg = process.argv.find(arg => arg.startsWith('--delay-key='));
@@ -66,6 +67,7 @@ lines.on('line', line => {
     }
     const capabilities = [
       ...(readLeaseCapability ? ['readSessionLease'] : []),
+      ...(deleteAuxiliaryCapability ? ['deleteAuxiliaryState'] : []),
       ...(storeTimeCapability ? ['readStoreTime'] : []),
     ];
     send({
@@ -97,6 +99,19 @@ lines.on('line', line => {
       result: request.input === 'leased-key'
         ? { sessionKey: 'leased-key', ownerId: 'owner-1', epoch: 3, leaseUntil: 9_999 }
         : null,
+    });
+    return;
+  }
+  if (request.method === 'deleteAuxiliaryState') {
+    const rev = request.input?.expectedRevision;
+    send({
+      ...base,
+      type: 'result',
+      result: rev === 1
+        ? { kind: 'deleted' }
+        : rev === 2
+          ? { kind: 'not_found' }
+          : { kind: 'conflict', current: { stateKey: request.input.lease.sessionKey, revision: 9, value: {}, updatedAt: 10 } },
     });
     return;
   }

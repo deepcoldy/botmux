@@ -1535,4 +1535,61 @@ describe('SQLite durable coordination contract', () => {
     expect(abandoned).toMatchObject({ kind: 'applied', record: { state: 'delivered' } });
     await store.close();
   });
+
+  it('fences deleteAuxiliaryState by lease and exact revision CAS', async () => {
+    let now = 100;
+    const store = makeStore(() => now);
+    const key = 'auxiliary::gc-test::k1';
+    const lease = acquired(await store.acquireSessionLease({
+      sessionKey: key, ownerId: 'owner-a', leaseDurationMs: 100,
+    }));
+
+    expect(await store.deleteAuxiliaryState({ lease, expectedRevision: 1 }))
+      .toEqual({ kind: 'not_found' });
+
+    const w1 = await store.writeAuxiliaryState({
+      lease, expectedRevision: null, value: { v: 1 },
+    });
+    expect(w1).toMatchObject({ kind: 'written', record: { revision: 1 } });
+
+    const w2 = await store.writeAuxiliaryState({
+      lease, expectedRevision: 1, value: { v: 2 },
+    });
+    expect(w2).toMatchObject({ kind: 'written', record: { revision: 2 } });
+
+    // Stale expectedRevision returns conflict and preserves the row.
+    expect(await store.deleteAuxiliaryState({ lease, expectedRevision: 1 }))
+      .toMatchObject({ kind: 'conflict', current: { stateKey: key, revision: 2, value: { v: 2 } } });
+    expect(await store.readAuxiliaryState(key)).toMatchObject({ revision: 2 });
+
+    // Expired lease returns stale_lease and preserves the row.
+    now = 250;
+    expect(await store.deleteAuxiliaryState({ lease, expectedRevision: 2 }))
+      .toEqual({ kind: 'stale_lease' });
+    expect(await store.readAuxiliaryState(key)).toMatchObject({ revision: 2 });
+
+    // Fresh lease with exact expectedRevision deletes cleanly.
+    const lease2 = acquired(await store.acquireSessionLease({
+      sessionKey: key, ownerId: 'owner-b', leaseDurationMs: 100,
+    }));
+    expect(await store.deleteAuxiliaryState({ lease: lease2, expectedRevision: 2 }))
+      .toEqual({ kind: 'deleted' });
+    expect(await store.readAuxiliaryState(key)).toBeUndefined();
+    expect(await store.deleteAuxiliaryState({ lease: lease2, expectedRevision: 2 }))
+      .toEqual({ kind: 'not_found' });
+
+    // Recreating a deleted key must advance revision monotonically past deleted
+    // revisions so a stale caller holding an older expectedRevision cannot delete
+    // the new incarnation (ABA prevention).
+    const recreated = await store.writeAuxiliaryState({
+      lease: lease2, expectedRevision: null, value: { v: 'recreated' },
+    });
+    expect(recreated).toMatchObject({ kind: 'written', record: { stateKey: key, revision: 3 } });
+    expect(await store.deleteAuxiliaryState({ lease: lease2, expectedRevision: 1 }))
+      .toMatchObject({ kind: 'conflict', current: { stateKey: key, revision: 3, value: { v: 'recreated' } } });
+    expect(await store.deleteAuxiliaryState({ lease: lease2, expectedRevision: 2 }))
+      .toMatchObject({ kind: 'conflict', current: { stateKey: key, revision: 3, value: { v: 'recreated' } } });
+    expect(await store.readAuxiliaryState(key)).toMatchObject({ revision: 3, value: { v: 'recreated' } });
+    await store.close();
+  });
 });
