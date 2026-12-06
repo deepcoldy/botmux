@@ -2023,6 +2023,8 @@ export interface WorkerPoolCallbacks {
   loadScheduledTaskForInput?: (larkAppId: string, taskId: string) => ScheduledTask | undefined;
   /** Connector-owned live card for a handoff whose exact input has started. */
   onTriggerTurnStarted?: (ds: DaemonSession, title: string, turnId: string) => void;
+  /** Any worker generation of this session reached ready. */
+  onSessionWorkerReady?: (ds: DaemonSession) => void;
   /** Direct Web Terminal submission observed on this session (human intervention). */
   onTerminalInputSubmitted?: (ds: DaemonSession, at: number) => void;
   /** Close a stale session (message withdrawn, etc.). `false` means the
@@ -32199,6 +32201,10 @@ function setupWorkerHandlers(
         try { onWorkerReady?.(); }
         catch (error) {
           logger.error(`[${t}] Worker-ready callback failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        try { cb.onSessionWorkerReady?.(ds); }
+        catch (error) {
+          logger.error(`[${t}] Session worker-ready callback failed: ${error instanceof Error ? error.message : String(error)}`);
         }
         resumeCotMessage(ds);
         // A generation reached ready: the transient-startup failing streak is

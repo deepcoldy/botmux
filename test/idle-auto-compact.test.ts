@@ -39,8 +39,13 @@ import {
   parseIdleAutoCompactCommand,
   runIdleAutoCompactSweep,
   supportsIdleAutoCompact,
+  followIdleAutoCompactDefault,
+  idleAutoCompactNoticeAllowed,
+  syncIdleAutoCompactDefault,
+  type IdleAutoCompactSetting,
   type IdleAutoCompactSweepDeps,
 } from '../src/core/idle-auto-compact.js';
+import { normalizeIdleAutoCompactConfig, readIdleAutoCompactConfig, resolveIdleAutoCompactPolicy } from '../src/services/idle-auto-compact-policy.js';
 import { idleAutoCompactCardState, stampIdleSinceAt } from '../src/core/worker-pool.js';
 import { autoCompactBlockers, isAutoCompactEligible, type AutoCompactBlocker, type AutoCompactEligibilitySnapshot } from '../src/core/auto-compact.js';
 import { AwaySummaryFocus, FOCUS_IN, FOCUS_OUT } from '../src/services/away-summary-focus.js';
@@ -1581,5 +1586,126 @@ describe('live-card toggle state', () => {
   it('is absent for unsupported CLIs and adopted sessions, so no toggle is rendered', () => {
     expect(idleAutoCompactCardState(live('gemini'))).toBeUndefined();
     expect(idleAutoCompactCardState(live('claude-code', { adoptedFrom: { cliId: 'claude-code' } }))).toBeUndefined();
+  });
+});
+
+describe('idleAutoCompact bot / global default', () => {
+  it('resolves each field bot first, then global, then the built-in default', () => {
+    expect(resolveIdleAutoCompactPolicy(undefined, undefined)).toEqual({ enabled: false, notify: 'all' });
+    expect(resolveIdleAutoCompactPolicy({ enabled: true, minutes: 40 }, undefined)).toEqual({ enabled: true, minutes: 40, notify: 'all' });
+    expect(resolveIdleAutoCompactPolicy({ enabled: true, minutes: 40, notify: 'none' }, { enabled: false }))
+      .toEqual({ enabled: false, minutes: 40, notify: 'none' });
+    expect(resolveIdleAutoCompactPolicy({ enabled: false }, { enabled: true, notify: 'compacted' }))
+      .toEqual({ enabled: true, notify: 'compacted' });
+    expect(resolveIdleAutoCompactPolicy({ minutes: 30 }, { minutes: 20 }).minutes).toBe(20);
+  });
+
+  it('normalizes strictly for writes and leniently for config.json', () => {
+    expect(normalizeIdleAutoCompactConfig(undefined)).toBeUndefined();
+    expect(normalizeIdleAutoCompactConfig({})).toBeUndefined();
+    expect(normalizeIdleAutoCompactConfig({ enabled: true, minutes: 59, notify: 'none' })).toEqual({ enabled: true, minutes: 59, notify: 'none' });
+    for (const bad of [[], 'on', { minutes: 0 }, { minutes: 60 }, { minutes: 1.5 }, { notify: 'quiet' }, { enabled: 1 }, { extra: true }]) {
+      expect(() => normalizeIdleAutoCompactConfig(bad)).toThrow();
+      expect(readIdleAutoCompactConfig(bad)).toBeUndefined();
+    }
+  });
+
+  it('turns on a session with no setting of its own, and follows the default after', () => {
+    const session: { idleAutoCompact?: IdleAutoCompactSetting } = {};
+    expect(syncIdleAutoCompactDefault(session, { enabled: false })).toBe(false);
+    expect(session.idleAutoCompact).toBeUndefined();
+    expect(syncIdleAutoCompactDefault(session, { enabled: true })).toBe(true);
+    expect(session.idleAutoCompact).toEqual({ enabled: true, fromDefault: true });
+    expect(syncIdleAutoCompactDefault(session, { enabled: true })).toBe(false);
+    // A minutes change keeps the running stretch's bookkeeping.
+    session.idleAutoCompact!.idleSince = T0;
+    expect(syncIdleAutoCompactDefault(session, { enabled: true, minutes: 30 })).toBe(true);
+    expect(session.idleAutoCompact).toEqual({ enabled: true, minutes: 30, idleSince: T0, fromDefault: true });
+    expect(syncIdleAutoCompactDefault(session, { enabled: true })).toBe(true);
+    expect(session.idleAutoCompact).toEqual({ enabled: true, idleSince: T0, fromDefault: true });
+    // Default switched off: off like the command, the handled stretch kept.
+    session.idleAutoCompact!.handledIdleSince = T0;
+    expect(syncIdleAutoCompactDefault(session, { enabled: false })).toBe(true);
+    expect(session.idleAutoCompact).toEqual({ enabled: false, handledIdleSince: T0, fromDefault: true });
+    expect(syncIdleAutoCompactDefault(session, { enabled: false })).toBe(false);
+    // Back on: the handled stretch is not compacted again.
+    expect(syncIdleAutoCompactDefault(session, { enabled: true, minutes: 20 })).toBe(true);
+    expect(session.idleAutoCompact).toEqual({ enabled: true, minutes: 20, handledIdleSince: T0, fromDefault: true });
+  });
+
+  it('never touches a session that set its own, explicit off included', () => {
+    const off: { idleAutoCompact?: IdleAutoCompactSetting } = {};
+    applyIdleAutoCompactSetting(off, { enabled: false });
+    expect(syncIdleAutoCompactDefault(off, { enabled: true, minutes: 10 })).toBe(false);
+    expect(off.idleAutoCompact).toEqual({ enabled: false });
+
+    const on: { idleAutoCompact?: IdleAutoCompactSetting } = {};
+    applyIdleAutoCompactSetting(on, { enabled: true, minutes: 15 });
+    expect(syncIdleAutoCompactDefault(on, { enabled: false })).toBe(false);
+    expect(syncIdleAutoCompactDefault(on, { enabled: true, minutes: 40 })).toBe(false);
+    expect(on.idleAutoCompact).toEqual({ enabled: true, minutes: 15 });
+
+    // /idlecompact or the card button on a default-on session makes it the
+    // session's own from then on.
+    const followed: { idleAutoCompact?: IdleAutoCompactSetting } = {};
+    syncIdleAutoCompactDefault(followed, { enabled: true });
+    applyIdleAutoCompactSetting(followed, { enabled: false });
+    expect(followed.idleAutoCompact).toEqual({ enabled: false });
+    expect(syncIdleAutoCompactDefault(followed, { enabled: true })).toBe(false);
+  });
+
+  it('turns on only started, supported sessions and switches an unsupported follower off', () => {
+    const on = () => ({ enabled: true, minutes: 30 });
+    const policy = vi.fn(on);
+    // Cold after a daemon restart: no launch config, support not known yet.
+    const cold: { idleAutoCompact?: IdleAutoCompactSetting } = {};
+    expect(followIdleAutoCompactDefault(cold, { supported: true, started: false, policy })).toBe(false);
+    expect(cold.idleAutoCompact).toBeUndefined();
+    // Unsupported (e.g. Codex with RPC input): never turned on.
+    const rpc: { idleAutoCompact?: IdleAutoCompactSetting } = {};
+    expect(followIdleAutoCompactDefault(rpc, { supported: false, started: true, policy })).toBe(false);
+    expect(rpc.idleAutoCompact).toBeUndefined();
+    expect(policy).not.toHaveBeenCalled();
+    // Started and supported: on.
+    const live: { idleAutoCompact?: IdleAutoCompactSetting } = {};
+    expect(followIdleAutoCompactDefault(live, { supported: true, started: true, policy })).toBe(true);
+    expect(live.idleAutoCompact).toEqual({ enabled: true, minutes: 30, fromDefault: true });
+    // Already following and cold again after a restart: kept, still follows.
+    expect(followIdleAutoCompactDefault(live, { supported: true, started: false, policy: () => ({ enabled: false }) })).toBe(true);
+    expect(live.idleAutoCompact).toEqual({ enabled: false, minutes: 30, fromDefault: true });
+    // A follower that turns out unsupported once its worker starts: switched off.
+    const turned: { idleAutoCompact?: IdleAutoCompactSetting } = {};
+    followIdleAutoCompactDefault(turned, { supported: true, started: true, policy });
+    turned.idleAutoCompact!.handledIdleSince = T0;
+    expect(followIdleAutoCompactDefault(turned, { supported: false, started: true, policy })).toBe(true);
+    expect(turned.idleAutoCompact).toEqual({ enabled: false, minutes: 30, handledIdleSince: T0, fromDefault: true });
+    expect(followIdleAutoCompactDefault(turned, { supported: false, started: true, policy })).toBe(false);
+    // A session's own setting is never touched, supported or not.
+    const own: { idleAutoCompact?: IdleAutoCompactSetting } = {};
+    applyIdleAutoCompactSetting(own, { enabled: true });
+    expect(followIdleAutoCompactDefault(own, { supported: false, started: true, policy })).toBe(false);
+    expect(own.idleAutoCompact).toEqual({ enabled: true });
+  });
+
+  it('a default-on session is compacted like one turned on by hand', () => {
+    const ds = makeDs('d0d0d0d0');
+    syncIdleAutoCompactDefault(ds.session, { enabled: true, minutes: 10 });
+    edge(ds, 'idle', T0);
+    const h = harness();
+    expect(h.sweepAt([ds], T0 + 9 * MIN)).toBe(0);
+    expect(h.sweepAt([ds], T0 + 10 * MIN)).toBe(1);
+    expect(idleAutoCompactCardState({
+      session: { ...ds.session, sessionId: 'card-0000', cliId: 'claude-code' },
+      initConfig: { backendType: 'tmux' },
+    } as unknown as DaemonSession)).toEqual({ enabled: true, minutes: 10 });
+  });
+
+  it.each([
+    ['all', ['compacted', 'refused', 'interrupted', 'skipped_small']],
+    ['compacted', ['compacted', 'refused', 'interrupted']],
+    ['none', []],
+  ] as const)('notify=%s posts %j', (mode, posted) => {
+    const kinds = ['compacted', 'refused', 'interrupted', 'skipped_small'] as const;
+    expect(kinds.filter(kind => idleAutoCompactNoticeAllowed(kind, mode))).toEqual(posted);
   });
 });
