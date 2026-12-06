@@ -3,7 +3,19 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
+import { ALL_CLI_IDS, createCliAdapterSync } from '../src/adapters/cli/registry.js';
 import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
+import { SCRATCH_HOST_VIEW_TRANSCRIPT_CLI_IDS } from '../src/core/zero-prompt-support.js';
+import { supportsTranscriptReplyDelivery } from '../src/services/structured-bridge-clis.js';
+
+/** Assert a CLI id appears as a standalone list token in localized prose.
+ *  Order, punctuation, spacing and conjunctions are copy choices and are not
+ *  pinned; a missing id (or an id glued into another token) still fails. */
+function expectCliListed(text: string, cliId: string): void {
+  const escaped = cliId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const token = new RegExp(`(^|[^A-Za-z0-9-])${escaped}(?![A-Za-z0-9-])`);
+  expect(token.test(text), `expected CLI id ${cliId} listed in hint: ${text}`).toBe(true);
+}
 
 describe('dashboard i18n helpers', () => {
   it('defines every literal tr() key used by the Dashboard UI', () => {
@@ -118,18 +130,33 @@ describe('dashboard i18n helpers', () => {
     expect(en('monitoring.unattributedHint')).toContain('reliable PID link');
   });
 
-  it('lists qodercli in auto-forward reply delivery and read-isolation hints for both locales', () => {
-    const zh = createDashboardTranslator('zh');
-    const en = createDashboardTranslator('en');
+  it('keeps the capability-list hints aligned with the runtime CLI matrices', () => {
+    // Expected ids are derived from the runtime capability sources rather than
+    // copied from the prose: the reply-delivery universe is the predicate over
+    // every known CLI, the scratch subset is the sandbox host-view allowlist,
+    // and the read-isolation list is the adapter capability flag.
+    const replyDeliveryIds = ALL_CLI_IDS.filter((id) => supportsTranscriptReplyDelivery(id));
+    const scratchIds = [...SCRATCH_HOST_VIEW_TRANSCRIPT_CLI_IDS];
+    const readIsolationIds = ALL_CLI_IDS.filter(
+      (id) => createCliAdapterSync(id).supportsReadIsolation === true,
+    );
 
-    const zhReply = zh('botDefaults.replyDeliveryUnsupported');
-    const enReply = en('botDefaults.replyDeliveryUnsupported');
-    expect(zhReply).toContain('codebuddy、qodercli');
-    expect(zhReply).toContain('traex、qodercli');
-    expect(enReply).toContain('codebuddy, qodercli');
-    expect(enReply).toContain('traex and qodercli');
+    for (const locale of ['zh', 'en'] as const) {
+      const tr = createDashboardTranslator(locale);
+      const replyHint = tr('botDefaults.replyDeliveryUnsupported');
+      // The scratch clause starts at the stable sandbox mode name `scratch`;
+      // split there so the scratch allowlist is checked against that clause
+      // while the main support list is checked against the preceding clause.
+      const scratchAnchor = replyHint.toLowerCase().indexOf('scratch');
+      expect(scratchAnchor, 'reply hint should mention the scratch clause').toBeGreaterThan(-1);
+      const mainClause = replyHint.slice(0, scratchAnchor);
+      const scratchClause = replyHint.slice(scratchAnchor);
 
-    expect(zh('botDefaults.sandboxReadIsoOn')).toContain('atomcode / qodercli');
-    expect(en('botDefaults.sandboxReadIsoOn')).toContain('atomcode / qodercli');
+      for (const id of replyDeliveryIds) expectCliListed(mainClause, id);
+      for (const id of scratchIds) expectCliListed(scratchClause, id);
+
+      const isolationHint = tr('botDefaults.sandboxReadIsoOn');
+      for (const id of readIsolationIds) expectCliListed(isolationHint, id);
+    }
   });
 });
