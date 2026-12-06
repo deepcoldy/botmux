@@ -43,9 +43,10 @@ export function nextAttemptIdFor(events: StoredEvent[], key: string): string {
       if (reserved === n) reserved = undefined;
       prepared = e.attemptId;
     } else if (
-      (e.type === 'nodeSucceeded' || e.type === 'nodeFailed' || e.type === 'nodeBlocked') &&
+      (e.type === 'nodeSucceeded' || e.type === 'nodeFailed' || e.type === 'nodeBlocked' || e.type === 'nodeCapacityAdmissionWithdrawn') &&
       matches(e)
     ) {
+      // A detached capacity admission consumes its immutable preparation too.
       // A pre-intent host crash can leave only a blocked verdict for the
       // reserved attempt (the sidecar was partial, so no prepared event is
       // trustworthy). The verdict is still durable proof that this number was

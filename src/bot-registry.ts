@@ -1,3 +1,4 @@
+import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
 import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from './services/oncall-improvement/policy.js';
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only-bot-profile.js';
 import { coreOnlyBotProfileJson, isCoreOnlyEnv } from './core/runtime-mode.js';
@@ -12,7 +13,7 @@ import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from '
 import { normalizeReplyFooter, parseReplyFooterEnv, type ReplyFooterPreferences } from './services/reply-footer.js';
 import { parseGroupCreationDefaults, type GroupCreationDefaults } from './services/group-creation-options.js';
 import { parseInviteConfig, type InviteConfig } from './services/invite-config.js';
-import { readGlobalConfig } from './global-config.js';
+import { readGlobalConfigBestEffort } from './global-config.js';
 import { getTurnResultRuntime } from './core/turn-result-runtime.js';
 import { parseSandboxNetworkPolicy } from './core/sandbox-network-policy.js';
 import type { Client as LarkClient } from '@larksuiteoapi/node-sdk';
@@ -1516,6 +1517,8 @@ export interface SessionGroupConfig {
 export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApprovalPolicy {
   larkAppId: string;
   larkAppSecret: string;
+  /** Per-Bot executing-session limits, overriding config.json field by field. */
+  executionConcurrency?: import('./core/execution-capacity-policy.js').ExecutionConcurrencyConfig;
   /** Keyless Lark credential provider. When configured, it takes precedence over larkAppSecret. */
   clientAssertion?: LarkClientAssertionConfig;
   /**
@@ -3770,7 +3773,7 @@ export function isCardBrandLabelEnabled(larkAppId?: string): boolean {
     && process.env.BOTMUX_CARD_BRAND_ENABLED === 'false') {
     return false;
   }
-  return readGlobalConfig().dashboard?.cardBrandLabel !== false;
+  return readGlobalConfigBestEffort().dashboard?.cardBrandLabel !== false;
 }
 
 /**
@@ -5089,6 +5092,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       larkAppSecret: entry.larkAppSecret ?? '',
       clientAssertion,
       botActorOwnerBindings,
+      executionConcurrency: normalizeExecutionConcurrencyConfig(entry.executionConcurrency),
       feishuMentionAgent: parseEntryAgent(entry.feishuMentionAgent),
       linkRefs: normalizeLinkRefConfig(entry.linkRefs),
       apiOnly: entry.apiOnly === true || undefined,

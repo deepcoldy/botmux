@@ -9353,6 +9353,24 @@ describe('handleCommand', () => {
       const replies = (deps: any) => (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls.map(c => c[1] as string);
       beforeEach(() => { vi.mocked(sendUserMessage).mockClear(); });
 
+      it.each(['/login', '/login lark', '/login bytedcli', '/login meego', '/subscribe-lark-doc https://example.feishu.cn/docx/AbCdEf12345678901234'])(
+        '%s relays an availability-refused authorization link through the platform', async content => {
+          governBot({ enabled: true, tools: ['lark-cli', 'bytedcli'] });
+          const escalation = await import('../src/core/auth-link-escalation.js');
+          const relay = vi.fn(async () => 'sent' as const);
+          const notifyAdmins = vi.fn(async () => true);
+          const factory = vi.spyOn(escalation, 'outOfRangeEscalation').mockReturnValue({ botName: 'Test bot', relayViaPlatform: relay, notifyAdmins });
+          onTestFinished(() => factory.mockRestore());
+          vi.mocked(sendUserMessage).mockRejectedValueOnce(Object.assign(new Error('out of range'), { code: 230013 }));
+          const deps = makeDeps(makeDaemonSession({ chatType: 'group' }));
+          await handleCommand(content.startsWith('/subscribe') ? '/subscribe-lark-doc' : '/login', ROOT_ID, makeLarkMessage(content), deps, LARK_APP_ID);
+          expect(factory).toHaveBeenCalledWith(LARK_APP_ID, 'ou_sender');
+          expect(relay).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/https?:/));
+          expect(notifyAdmins).not.toHaveBeenCalled();
+          expect(replies(deps)).toEqual([t('auth_link.sent_by_platform', undefined, 'zh')]);
+        },
+      );
+
       it('bare /login: DMs the OAuth link, the group only hears that it was sent', async () => {
         const deps = makeDeps(makeDaemonSession({ chatType: 'group' }));
         await handleCommand('/login', ROOT_ID, makeLarkMessage('/login'), deps, LARK_APP_ID);

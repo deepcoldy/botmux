@@ -1748,6 +1748,30 @@ function substituteToggleRejection(content: string, ctx: SubstituteToggleNoticeC
   };
 }
 
+/**
+ * Builder argument for the shared More-Actions pin control on a card rebuilt
+ * by a click handler. The pin callback only succeeds on the message that is
+ * the session's current live streaming card in a stable identity state — the
+ * `pin_more_actions` branch re-proves `cardMessageId === ds.streamCardId`,
+ * the card nonce, `CARD_POSTING_SENTINEL` and `isStreamingCardParkedOrPending`.
+ * A rebuild returned as the callback card (or written via updateMessage) for a
+ * clicked historical message or a parked/pending card transition therefore
+ * must pass `undefined`: `buildStreamingCard` then omits the pin button and
+ * keeps the panel collapsed, so the rebuilt card never shows a pin button
+ * whose clicks can only be rejected. Returns the persisted boolean for the
+ * stable live card, `undefined` otherwise (fail-closed).
+ */
+export function clickedCardMoreActionsPinned(
+  ds: DaemonSession | undefined,
+  cardMessageId: string | undefined,
+): boolean | undefined {
+  if (!ds || !cardMessageId || cardMessageId !== ds.streamCardId) return undefined;
+  if (ds.streamCardId === CARD_POSTING_SENTINEL || isStreamingCardParkedOrPending(ds)) {
+    return undefined;
+  }
+  return ds.session.streamMoreActionsPinned === true;
+}
+
 export async function handleCardAction(input: unknown, deps: CardHandlerDeps, larkAppId?: string): Promise<any> {
   const data = normalizeCardActionData(input);
   logCardActionDiagnostics('handler', input, data);
@@ -4850,6 +4874,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+          undefined,
+          clickedCardMoreActionsPinned(ds, cardMessageId),
         );
         scheduleCardPatch(ds, cardJson);
       }
@@ -5630,6 +5656,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+          undefined,
+          // Historical/frozen clicked messages are repainted in place but are
+          // not ds.streamCardId: omit the pin control (the helper also covers
+          // the nonce-mismatch frozen case via the message identity check).
+          clickedCardMoreActionsPinned(ds, cardMessageId),
         );
         return { cardJson, unavailable };
       };
@@ -5769,6 +5800,36 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return;
     }
 
+    // Native header clicks are local to each viewer. Only this explicit
+    // operator action changes the default shared by future card refreshes.
+    if (actionType === 'pin_more_actions') {
+      const loc = localeForBot(larkAppId);
+      if (!ds || coordinationModeIsPrimary() || ds.session.status !== 'active'
+        || !resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config)
+        || !larkTransportEnabled({ chatId: ds.chatId, apiOnly: getBot(ds.larkAppId).config.apiOnly })
+        || isSessionTransferring(ds) || !ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL || isStreamingCardParkedOrPending(ds)
+        || cardMessageId !== ds.streamCardId || !ds.streamCardNonce || value?.card_nonce !== ds.streamCardNonce
+        || value.session_id !== ds.session.sessionId || (value.desired !== 'open' && value.desired !== 'closed')) {
+        return { toast: { type: 'warning', content: t('card.action.more_panel_unavailable', undefined, loc) } };
+      }
+      const pinned = value.desired === 'open';
+      if ((ds.session.streamMoreActionsPinned === true) !== pinned) {
+        const previous = ds.session.streamMoreActionsPinned;
+        ds.session.streamMoreActionsPinned = pinned;
+        try { sessionStore.updateSession(ds.session); }
+        catch {
+          if (previous === undefined) delete ds.session.streamMoreActionsPinned;
+          else ds.session.streamMoreActionsPinned = previous;
+          return { toast: { type: 'warning', content: t('card.action.more_panel_save_failed', undefined, loc) } };
+        }
+      }
+      const card = buildStreamingCardJson(ds);
+      if (scheduleCardPatch(ds, card, undefined, { userInitiated: true })) {
+        return { toast: { type: 'info', content: t('toast.action_received_bg', undefined, loc) } };
+      }
+      return { toast: { type: 'info', content: t('card.action.more_panel_saved', undefined, loc) } };
+    }
+
     // Terminal-key grid expand/collapse. Pure daemon render state — no worker
     // IPC, unlike display toggles: apply the state the clicked card asked for,
     // persist it, then PATCH the live card through the same serialized queue.
@@ -5873,6 +5934,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+          undefined,
+          clickedCardMoreActionsPinned(ds, cardMessageId),
         );
         if (cardMessageId && cardMessageId !== ds.streamCardId) {
           updateMessage(ds.larkAppId, cardMessageId, cardJson).catch(err =>
@@ -5989,6 +6052,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+          undefined,
+          clickedCardMoreActionsPinned(ds, cardMessageId),
         );
         return {
           toast: { type: 'success', content: t('card.action.stop_sent', { cliName: sessionCliDisplayName(ds) }, locDs) },
@@ -6422,6 +6487,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+          undefined,
+          clickedCardMoreActionsPinned(ds, cardMessageId),
         );
         try { return JSON.parse(cardJson); } catch { /* fall through */ }
       }

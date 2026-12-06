@@ -25,7 +25,7 @@ const connection: DingtalkConnectionDto = {
 };
 const config: DingtalkConfigViewDto = {
   id: connection.id, revision: '1'.repeat(64), displayName: 'DingTalk test', cli: 'codex', backend: 'pty', model: '',
-  workingDirectory: '/host/work', groupSessionMode: 'per_user', allowedUsers: ['admin'], admins: ['admin'],
+  workingDirectory: '/host/work', groupSessionMode: 'per_user', hideLocalAddresses: true, allowedUsers: ['admin'], admins: ['admin'],
   clientIdHint: '…abcdef', corpIdHint: '…corp', robotCodeHint: '…robot', managedCorePort: 9000,
   credentialSource: 'file', availableClis: ['codex'], availableBackends: ['pty', 'tmux'],
   requiresRestartFields: ['cli', 'backend', 'model', 'workingDirectory'],

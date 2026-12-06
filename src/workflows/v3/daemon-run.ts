@@ -1,3 +1,4 @@
+import { unexecutedCapacityPreparations } from './execution-capacity-rollback.js';
 import type { V3WorkflowGateApproval } from './event-contract.js';
 import { workflowGateApprovalFromEvents } from './human-gate-policy.js';
 import { chatBoundWorkflowWriteOptions } from './botmux-host-policy.js';
@@ -1009,6 +1010,7 @@ export async function driveV3Run(runId: string, deps: V3DaemonRunDeps): Promise<
     ),
     ...(deps.cancelSignal ? { cancelSignal: deps.cancelSignal } : {}),
     // Real BOTMUX_* identity env for worker CLI children (see RunNodeRequest.chatBinding).
+    ...(context.envelope?.creatorBirthRef ? { creatorBirthRef: context.envelope.creatorBirthRef } : {}),
     ...(binding ? { chatBinding: binding } : {}),
   };
 
@@ -2014,7 +2016,7 @@ export function reconcileV3PendingGates(baseDir: string = defaultBaseDir(), owne
         snap.runStatus === 'failed' ||
         snap.runStatus === 'cancelled'
       ) {
-        if (!hasOpenAttempts) continue;
+        if (!hasOpenAttempts && unexecutedCapacityPreparations(runDir, runId, events).length === 0) continue;
         const binding = readV3RunChatBinding(runDir);
         if (ownerLarkAppId && binding?.larkAppId !== ownerLarkAppId) continue;
         if (!binding) continue;

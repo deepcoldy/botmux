@@ -25,6 +25,7 @@ export interface OnlineDaemonInfo {
   bootInstanceId?: string;
   /** Auth protocol advertised atomically with bootInstanceId + ipcPort. */
   workflowIpcProtocol?: string;
+  executionCapacityIpcProtocol?: 'v1';
   /** Internal target-authoritative dispatch launch protocol. */
   dispatchLaunchIpcProtocol?: 'v1';
   /** Existing-topic first-turn launch with target-verified working directory. */
@@ -118,6 +119,7 @@ export function listOnlineDaemons(dataDir?: string, opts: { strict?: boolean } =
         ...(typeof d.workflowIpcProtocol === 'string' && d.workflowIpcProtocol
           ? { workflowIpcProtocol: d.workflowIpcProtocol }
           : {}),
+        ...(d.executionCapacityIpcProtocol === 'v1' ? { executionCapacityIpcProtocol: d.executionCapacityIpcProtocol } : {}),
         ...(d.dispatchLaunchIpcProtocol === 'v1'
           ? { dispatchLaunchIpcProtocol: d.dispatchLaunchIpcProtocol }
           : {}),

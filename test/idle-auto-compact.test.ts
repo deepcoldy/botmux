@@ -1104,6 +1104,41 @@ describe('idle auto-compact across a worker suspend', () => {
     expect(ds.session.idleAutoCompact).toEqual({ enabled: true, minutes: 20 });
   });
 
+  it('clearIdleAutoCompactStretch with keepInFlight drops stretch bookkeeping but keeps the unsettled claim and witnesses', () => {
+    const ds = { session: {} } as unknown as DaemonSession;
+    applyIdleAutoCompactSetting(ds.session, { enabled: true, minutes: 30 });
+    const flight = {
+      turnId: 'auto-compact:idle:x', since: T0 + 30 * MIN, idleMinutes: 30, stretch: T0, attempt: 1,
+      busyBeforeSettled: true, directInputArmed: true,
+    };
+    Object.assign(ds.session.idleAutoCompact!, {
+      idleSince: T0, armed: { at: T0 + MIN, busy: true }, inFlight: flight,
+      retry: { stretch: T0, attempts: 1, reason: 'unconfirmed' },
+    });
+    ds.idleAutoCompactWarmSince = T0;
+    ds.idleAutoCompactArm = { at: T0 + MIN, busy: true };
+    ds.idleAutoCompactLocalTurn = { turnId: 'local-cmd', since: T0 };
+    ds.idleAutoCompactBusyBeforeSettledTurnId = flight.turnId;
+    ds.idleAutoCompactDirectInputTurnId = flight.turnId;
+    ds.idleAutoCompactCompletedTurnId = undefined;
+    expect(clearIdleAutoCompactStretch(ds, { keepInFlight: true })).toBe(true);
+    // The claim survives verbatim for its own terminal/refusal settlement.
+    expect(ds.session.idleAutoCompact).toEqual({ enabled: true, minutes: 30, inFlight: flight });
+    // Stretch timing mirrors and the overlapping newer arm are gone.
+    expect(ds.session.idleAutoCompact?.idleSince).toBeUndefined();
+    expect(ds.session.idleAutoCompact?.armed).toBeUndefined();
+    expect(ds.session.idleAutoCompact?.retry).toBeUndefined();
+    expect(ds.idleAutoCompactWarmSince).toBeUndefined();
+    expect(ds.idleAutoCompactArm).toBeUndefined();
+    expect(ds.idleAutoCompactLocalTurn).toBeUndefined();
+    // Rollback-proof correlation witnesses for the kept claim survive.
+    expect(ds.idleAutoCompactBusyBeforeSettledTurnId).toBe(flight.turnId);
+    expect(ds.idleAutoCompactDirectInputTurnId).toBe(flight.turnId);
+    // Idempotent: with only the kept claim left there is no row change to save.
+    expect(clearIdleAutoCompactStretch(ds, { keepInFlight: true })).toBe(false);
+    expect(ds.session.idleAutoCompact?.inFlight).toBe(flight);
+  });
+
   it('a message-less cold resume is never compacted: its cache was never warmed', () => {
     const ds = makeDs('susp001', { enabled: true, minutes: 55 });
     edge(ds, 'idle', T0);

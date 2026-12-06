@@ -15,7 +15,6 @@ import { assertMessageTopicAvailable, assertSendTopicsAvailable, createTopicMess
 import { privateReplyEnabled, sendPrivateReply } from './core/private-reply.js';
 import { isMessageListenerTaskAnchor, isSilentMessageListenerSession, messageListenerSendBlocked } from './core/message-listener-silence.js';
 import { buildReplyConsoleUrl } from './core/dashboard-url.js';
-import { CLAUDE_NATIVE_WAKE_MARKER, isClaudeNativeWakeHook } from './services/claude-native-wake.js';
 /**
  * CLI entry point for botmux.
  *
@@ -61,6 +60,7 @@ import { createPreviewCardUpsert, previewCardPath, upsertPreviewCard } from './f
 import { atomicWriteFileSync } from './utils/atomic-write.js';
 import { readAllowedUsersResolveCache } from './utils/allowed-users-cache.js';
 import { writeAndFlush } from './cli/stdout-flush.js';
+import { readStdinWithTimeout } from './cli/hook-stdin.js';
 import { parseHistoryReadOptions, parseQuotedReadOptions, readHistoryMessages, HISTORY_READ_USAGE, QUOTED_READ_USAGE } from './cli/history-read.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { withMessageReadContext } from './im/lark/message-read-context.js';
@@ -451,7 +451,7 @@ import {
 } from './core/cross-principal-choice.js';
 import { registerPromptOverrideResolver } from './skills/effective-builtins.js';
 import { type Brand, chatAppLink, larkHosts, normalizeBrand } from './im/lark/lark-hosts.js';
-import { clearWorkerConfig, mergeDashboardConfig, mergeGlobalConfig, mergeWorkerConfig, readGlobalConfig, setGlobalLocale, globalConfigPath, type WorkerConfig } from './global-config.js';
+import { clearWorkerConfig, mergeDashboardConfig, mergeGlobalConfig, mergeWorkerConfig, readGlobalConfig, readGlobalConfigBestEffort, setGlobalLocale, globalConfigPath, type WorkerConfig } from './global-config.js';
 import { evaluateWorkerAdmission, formatMemoryBytes, readHostMemoryPressure } from './core/worker-budget.js';
 import { sessionScopeCapabilities } from './core/session-scope.js';
 import {
@@ -556,8 +556,15 @@ import {
 // the user's chosen language. Daemon entrypoint sets this separately for the
 // daemon process.
 {
-  const cfg = readGlobalConfig();
-  if (cfg.lang) setDefaultLocale(cfg.lang);
+  // Locale is a convenience read, not daemon/worker/config-write admission.
+  // An unread file must still reach read-only diagnostics as unknown, without
+  // caching defaults or weakening any fresh strict capacity guard.
+  try {
+    const cfg = readGlobalConfigBestEffort();
+    if (cfg.lang) setDefaultLocale(cfg.lang);
+  } catch {
+    console.warn('[botmux] UI locale unavailable; keeping the default locale.');
+  }
   const langFlagIdx = process.argv.findIndex(a => a === '--lang' || a.startsWith('--lang='));
   if (langFlagIdx !== -1) {
     const raw = process.argv[langFlagIdx].startsWith('--lang=')
@@ -22857,159 +22864,6 @@ async function cmdTurnIdle(): Promise<void> {
   process.exit(0);
 }
 
-// ─── botmux user-prompt-hook ─────────────────────────────────────────────────
-//
-// Claude 家族 UserPromptSubmit hook 客户端（#794 P1 方向 B）。按 stdin 里
-// `prompt` 的内容指纹，经 daemon IPC 向宿主 claim/pop 该轮的 per-turn envelope
-// （reminder/whiteboard），以 additionalContext 注入为该轮 system-reminder。
-//
-// 为什么走 IPC 而不是直接读文件（review HIGH-1/HIGH-2）：
-// - HIGH-2：`prompt-ctx/<sid>` 在沙箱里是 read-only bind，hook 子进程在沙箱内
-//   unlink 必失败，「读后消费」形同虚设。消费（pop）改到宿主 daemon 执行。
-// - HIGH-1：宿主按 managedTurnOrigin.turnId 权威 turn 绑定精确取，不用 FIFO 猜。
-//   某轮漏 claim 只孤儿化自己那条，不串轮到后续轮；上一轮的 stale sidecar 永远
-//   不会被返回，因此也不需要 inline 文本启发式防双注入。
-//
-// 鉴权双路径（与 /close、/slash 同构）：能读 host secret（非沙箱）走 HMAC；
-// 读不到（沙箱/read-isolation）带本会话 rotating per-turn capability。
-//
-// 普通 prompt context 查找保持 fail-open。已识别的原生唤醒如果无法确认 worker
-// 完成归因，则阻断这次唤醒，避免在旧授权归属未确定时继续执行。
-/**
- * 自限时读完 stdin（原始字节）。Claude 写完 hook / statusline payload 会关 stdin，
- * 正常情况下立即结束；万一上游不关管道，也不能挂住子进程（settings.json 里的 hook
- * timeout 是第二道）。超时 / 读不到 ⇒ 返回已收到的部分（可能为空），从不抛错。
- * user-prompt-hook 与 statusline 共用。
- */
-async function readStdinWithTimeout(ms: number): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  try {
-    let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; try { process.stdin.destroy(); } catch { /* */ } }, ms);
-    if (typeof timer.unref === 'function') timer.unref();
-    for await (const chunk of process.stdin) {
-      if (timedOut) break;
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    }
-    clearTimeout(timer);
-  } catch { /* stdin 读不到 → 返回已收到的部分 */ }
-  return Buffer.concat(chunks);
-}
-
-async function cmdUserPromptHook(): Promise<void> {
-  // 5s 自限时读 stdin（见 readStdinWithTimeout）。
-  const payloadText = (await readStdinWithTimeout(5000)).toString('utf-8');
-
-  const sessionId = process.env.BOTMUX_SESSION_ID;
-  // env 缺失 → adopt / 非 botmux 会话 / 用户手输，静默放行。
-  if (!sessionId) process.exit(0);
-
-  let prompt: string | undefined;
-  let nativeWakeTaskIds: string[] | undefined;
-  try {
-    const p = JSON.parse(payloadText) as Parameters<typeof isClaudeNativeWakeHook>[0] | null;
-    if (typeof p?.prompt === 'string') {
-      prompt = p.prompt;
-      if (isClaudeNativeWakeHook(p, process.env[CLAUDE_NATIVE_WAKE_MARKER])) {
-        const { extractTaskNotificationMeta } = await import('./core/background-turn-authority.js');
-        const { status, taskIds } = extractTaskNotificationMeta(prompt);
-        if ((status === 'completed' || status === 'failed') && taskIds.length > 0) nativeWakeTaskIds = taskIds;
-      }
-    }
-  } catch { /* 非 JSON → no-op */ }
-  if (!prompt) process.exit(0);
-
-  // A recognized native wake is allowed only by a final 200 from the daemon's
-  // native branch. Ordinary prompts never consult this flag and stay fail-open.
-  let nativeWakeConfirmed = false;
-
-  // 经 daemon IPC claim/pop。沙箱内不能直接 unlink read-only 的 sidecar，
-  // 也不能把目录改可写（会给沙箱里的模型伪造 sidecar 的能力）。
-  // 不需要 inline 检测：daemon 按权威 turnId 取，上一轮的 stale sidecar 不会被返回。
-  try {
-    const [{ fingerprintPromptText, prefixOf }, { claimPromptContextEnvelopeWithLiveOrigin }] = await Promise.all([
-      import('./services/prompt-context-store.js'),
-      import('./services/prompt-context-claim-client.js'),
-    ]);
-    const larkAppId = process.env.BOTMUX_LARK_APP_ID;
-    let discoveredPort: number | undefined;
-    try { discoveredPort = findDaemon(larkAppId)?.ipcPort; } catch { /* masked/unreadable registry */ }
-
-    let hostSecret: string | undefined;
-    if (!process.env.BOTMUX_SEND_RELAY) {
-      try { hostSecret = loadDaemonIpcSecret(); } catch { /* Seatbelt/read-isolated CLI */ }
-    }
-    const staticIpcPort = resolveDaemonIpcPort(
-      discoveredPort,
-      process.env.BOTMUX_DAEMON_IPC_PORT,
-    );
-    const readOrigin = hostSecret ? undefined : () => readManagedOriginCapability(
-      resolveDataDir(),
-      sessionId,
-      process.env.BOTMUX_SEND_RELAY,
-      process.env.BOTMUX_ORIGIN_CHANNEL_ID,
-    ) ?? undefined;
-    // A queued turn may advance and rotate its capability (and on reattached
-    // persistent panes, its live daemon ipcPort) during a retry. Keep a live
-    // reader; each attempt constructs a fresh authenticated body + port.
-    const fingerprint = fingerprintPromptText(prompt);
-    const prefix = prefixOf(prompt);
-    const path = `/api/sessions/${encodeURIComponent(sessionId)}/prompt-ctx/claim`;
-    const envelope = await claimPromptContextEnvelopeWithLiveOrigin({
-      fingerprint,
-      prefix,
-      readOrigin,
-      request: async (body, claim) => {
-        const attemptPort = hostSecret
-          ? staticIpcPort
-          : resolveDaemonIpcPort(claim?.ipcPort ?? discoveredPort, process.env.BOTMUX_DAEMON_IPC_PORT);
-        if (!attemptPort) {
-          return new Response(JSON.stringify({ error: 'no_ipc_port' }), { status: 503 });
-        }
-        const init = {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ ...body, ...(nativeWakeTaskIds ? { nativeWakeTaskIds } : {}) }),
-        } satisfies RequestInit;
-        const response = await (hostSecret
-          ? fetchDaemonIpc(attemptPort, path, init, hostSecret)
-          : loopbackFetch(`http://127.0.0.1:${attemptPort}${path}`, init));
-        // Retryable 403/404 responses do not confirm anything. A later native
-        // 200 replaces an earlier failure; an ordinary envelope is never a
-        // valid native acknowledgement.
-        if (nativeWakeTaskIds) {
-          nativeWakeConfirmed = false;
-          if (response.status === 200) {
-            try {
-              const ack = await response.clone().json() as { ok?: unknown; envelope?: unknown };
-              nativeWakeConfirmed = ack?.ok === true && ack.envelope === undefined;
-            } catch { /* a malformed native acknowledgement is not a success */ }
-          }
-        }
-        return response;
-      },
-    });
-    if (nativeWakeTaskIds && envelope !== undefined) nativeWakeConfirmed = false;
-    if (envelope && !nativeWakeTaskIds) {
-      const payload = JSON.stringify({
-        hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: envelope },
-      });
-      // stdout.write 对 pipe 是异步的：直接 process.exit 可能截断（8k 远小于
-      // 64k pipe buffer，几乎不会中，但中了就是 reminder 丢失）。写完再退出，
-      // 并留 1s 兜底防 callback 不触发。
-      process.stdout.write(payload, () => process.exit(0));
-      const timer = setTimeout(() => process.exit(0), 1000);
-      if (typeof timer.unref === 'function') timer.unref();
-      return;
-    }
-  } catch { nativeWakeConfirmed = false; }
-  if (nativeWakeTaskIds && !nativeWakeConfirmed) {
-    process.stderr.write('Botmux could not check this background wake with its worker.\n');
-    process.exit(2);
-  }
-  process.exit(0);
-}
-
 // ─── botmux statusline ───────────────────────────────────────────────────────
 //
 // 实现在 services/statusline-command.ts。新会话的 statusLine.command 直接指向轻量入口
@@ -25762,7 +25616,8 @@ switch (command) {
   case 'user-prompt-hook': {
     // `botmux user-prompt-hook` — Claude 家族 UserPromptSubmit hook 客户端，
     // 按内容指纹读回 per-turn sidecar 并注入为该轮 system-reminder（#794）。
-    await cmdUserPromptHook();
+    const { runUserPromptHook } = await import('./services/user-prompt-hook-command.js');
+    await runUserPromptHook();
     break;
   }
   case '__claude-stop-failure-v1': {

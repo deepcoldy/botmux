@@ -679,6 +679,14 @@ describe('redactSettingsForPublic', () => {
     expect(JSON.stringify(out)).not.toMatch(/oc_secret|on_controller/);
   });
 
+  it('hides per-initiator execution-limit identities from tokenless settings', () => {
+    const out = redactSettingsForPublic({ publicReadOnly: true,
+      executionConcurrency: { enabled: true, perInitiator: { ou_private_creator: 1 } } }) as any;
+    expect(out.publicReadOnly).toBe(true);
+    expect(out.executionConcurrency).toBeUndefined();
+    expect(JSON.stringify(out)).not.toContain('ou_private_creator');
+  });
+
   it('removes the complete notifier snapshot from tokenless settings', () => {
     const settings = {
       publicReadOnly: true,

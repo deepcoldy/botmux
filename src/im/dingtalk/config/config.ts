@@ -12,6 +12,7 @@ export const dingtalkConfigSchema = z.object({
   allowedUsers: z.array(dingtalkIdSchema),
   admins: z.array(dingtalkIdSchema),
   groupSessionMode: z.enum(['per_user', 'shared']).default('per_user'),
+  hideLocalAddresses: z.boolean().optional(),
   secretFile: z.string().refine(isAbsolute).optional(),
   secretEnv: z.string().regex(/^DINGTALK_[A-Z0-9_]+$/).optional(),
 }).strict().superRefine((config, context) => {
