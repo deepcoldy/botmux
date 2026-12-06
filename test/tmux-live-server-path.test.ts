@@ -472,7 +472,7 @@ describe('liveServerTmuxBinDirIfNewer & tmuxEnv protocol-skew protection', () =>
     const searchPath = `${olderBinDir}:/usr/bin:/bin`;
 
     const startGen = (session: string): number => {
-      const r = spawnSync(realTmux, ['-S', sockPath, 'new-session', '-d', '-s', session, 'sleep 30'], {
+      const r = spawnSync(realTmux, ['-S', sockPath, 'new-session', '-d', '-s', session, 'sleep 5'], {
         stdio: 'pipe', env: childEnv,
       });
       expect(r.status, r.stderr?.toString()).toBe(0);
@@ -481,12 +481,13 @@ describe('liveServerTmuxBinDirIfNewer & tmuxEnv protocol-skew protection', () =>
       }).trim());
     };
     const killGen = () => spawnSync(realTmux, ['-S', sockPath, 'kill-server'], { stdio: 'ignore', env: childEnv });
-    const waitPidGone = (pid: number) => {
+    const waitPidGone = (pid: number, timeoutMs = 3000): boolean => {
       const t0 = Date.now();
-      while (Date.now() - t0 < 3000) {
-        if (!existsSync(`/proc/${pid}`)) return;
+      while (Date.now() - t0 < timeoutMs) {
+        if (!existsSync(`/proc/${pid}`)) return true;
         spawnSync('/bin/sh', ['-c', 'sleep 0.02']);
       }
+      return false;
     };
 
     // Generation A and the PATH its caller saved.
@@ -498,16 +499,21 @@ describe('liveServerTmuxBinDirIfNewer & tmuxEnv protocol-skew protection', () =>
     expect(aShimDir).toBe(join(uidDir, '.botmux-server-bin', String(pidA)));
     const savedAPath = `${aShimDir}:${searchPath}`;
 
-    // Switch to generation B on the same socket path.
-    killGen();
-    waitPidGone(pidA);
-    try { unlinkSync(sockPath); } catch { /* tmux already removed it */ }
-    const pidB = startGen('bmx-gen-b');
-    resetLiveServerTmuxPathCacheForTests();
-    const bShimDir = liveServerTmuxBinDirIfNewer(searchPath, { TMUX_TMPDIR: sockRoot, PATH: searchPath });
-    expect(bShimDir).toBe(join(uidDir, '.botmux-server-bin', String(pidB)));
-
+    // Every step after A starts is covered by socket-only cleanup: never signal
+    // a numeric PID after it may have been recycled by the host.
+    let pidB = 0;
     try {
+      // Switch to generation B on the same socket path.
+      killGen();
+      // Explicit failure on timeout: a silently-continuing wait would let a
+      // mutation that breaks reaping produce a false green.
+      expect(waitPidGone(pidA)).toBe(true);
+      try { unlinkSync(sockPath); } catch { /* tmux already removed it */ }
+      pidB = startGen('bmx-gen-b');
+      resetLiveServerTmuxPathCacheForTests();
+      const bShimDir = liveServerTmuxBinDirIfNewer(searchPath, { TMUX_TMPDIR: sockRoot, PATH: searchPath });
+      expect(bShimDir).toBe(join(uidDir, '.botmux-server-bin', String(pidB)));
+
       // The saved A PATH must still drive a working tmux client against B:
       // the grace retention must not have deleted A's pid directory.
       expect(existsSync(join(aShimDir!, 'tmux'))).toBe(true);
@@ -519,9 +525,10 @@ describe('liveServerTmuxBinDirIfNewer & tmuxEnv protocol-skew protection', () =>
       expect(probe.status, probe.stderr).toBe(0);
       expect(parseTmuxRelease(probe.stdout.trim())).toEqual(parsed);
     } finally {
+      // Socket-only teardown for the live generation(s). The private root is
+      // removed by afterEach; no process.kill on PIDs that may be recycled.
       killGen();
-      try { process.kill(pidA, 'SIGKILL'); } catch { /* already gone */ }
-      try { process.kill(pidB, 'SIGKILL'); } catch { /* already gone */ }
+      if (pidB) waitPidGone(pidB);
     }
   });
 
@@ -566,5 +573,143 @@ describe('liveServerTmuxBinDirIfNewer & tmuxEnv protocol-skew protection', () =>
     probeFails = false;
     expect(call()).toBeDefined(); // retry reads the release and builds the shim
     expect(serverReads).toBe(2);
+  });
+
+  it('clears a stale tombstone when a recycled PID becomes the current generation, restarting the grace window', async () => {
+    const { sockRoot, uidDir, sockPath } = setupSocketRoot();
+    await bindUnixSocket(sockPath);
+
+    const sysBin = join(root, 'sys-bin-reuse');
+    makeFakeTmux(sysBin, '3.3a');
+    const condaTmux = makeFakeTmux(join(root, 'conda-bin-reuse'), '3.6a', 'python');
+    const oldTmux = makeFakeTmux(join(root, 'old-gen-bin'), '3.3a');
+    const shimRoot = join(uidDir, '.botmux-server-bin');
+    // Above the host pid_max: absent from /proc, so the sweep treats it as dead.
+    const reusedPid = 999999996;
+    const reusedDir = join(shimRoot, String(reusedPid));
+    const marker = join(reusedDir, LIVE_SERVER_SHIM_STALE_MARKER);
+
+    // A previous generation with the same PID died long ago: its directory
+    // carries an expired tombstone and an old symlink.
+    mkdirSync(reusedDir, { recursive: true, mode: 0o700 });
+    symlinkSync(oldTmux, join(reusedDir, 'tmux'));
+    writeFileSync(marker, String(Date.now() - LIVE_SERVER_SHIM_GRACE_MS - 60_000));
+
+    // PID reuse: the live listener now owns this pid directory. Ensuring the
+    // current-generation shim must reset the inherited tombstone and repoint
+    // the symlink to the current server binary.
+    const reusedShim = liveServerTmuxBinDirIfNewer(
+      `${sysBin}:/bin`,
+      { TMUX_TMPDIR: sockRoot, PATH: `${sysBin}:/bin` },
+      {
+        allowInFenceForTests: true,
+        io: {
+          platform: 'linux' as const,
+          uid: () => uid,
+          now: () => Date.now(),
+          processStartTicks: () => 999,
+          resolveSocketServerPidAndExe: () => ({ pid: reusedPid, exe: condaTmux, startTicks: 999 }),
+        },
+      },
+    );
+    expect(reusedShim).toBe(reusedDir);
+    expect(existsSync(marker)).toBe(false); // inherited tombstone cleared
+    expect(readlinkSync(join(reusedDir, 'tmux'))).toBe(condaTmux);
+
+    // That generation ends and a new one (different pid) takes the socket.
+    resetLiveServerTmuxPathCacheForTests();
+    const nextPid = 999999995;
+    const nextDir = join(shimRoot, String(nextPid));
+    const nextShim = liveServerTmuxBinDirIfNewer(
+      `${sysBin}:/bin`,
+      { TMUX_TMPDIR: sockRoot, PATH: `${sysBin}:/bin` },
+      {
+        allowInFenceForTests: true,
+        io: {
+          platform: 'linux' as const,
+          uid: () => uid,
+          now: () => Date.now(),
+          processStartTicks: () => 1000,
+          resolveSocketServerPidAndExe: () => ({ pid: nextPid, exe: condaTmux, startTicks: 1000 }),
+        },
+      },
+    );
+    expect(nextShim).toBe(nextDir);
+
+    // The reused generation's dir survives the next sweep with a FRESH
+    // tombstone (grace restarted from this death), and its saved PATH works.
+    expect(existsSync(reusedDir)).toBe(true);
+    const freshMarker = join(reusedDir, LIVE_SERVER_SHIM_STALE_MARKER);
+    expect(existsSync(freshMarker)).toBe(true);
+    const version = spawnSync('/bin/sh', ['-c', 'tmux -V'], {
+      encoding: 'utf8',
+      env: { PATH: `${reusedDir}:${sysBin}:/bin`, HOME: process.env.HOME ?? '' },
+    });
+    expect(version.status, version.stderr).toBe(0);
+    expect(version.stdout.trim()).toBe('tmux 3.6a');
+
+    // After the fresh grace elapses the sweep reclaims it.
+    writeFileSync(freshMarker, String(Date.now() - LIVE_SERVER_SHIM_GRACE_MS - 1));
+    expect(sweepStaleLiveServerShimDirs(shimRoot, nextPid, Date.now())).toBe(1);
+    expect(existsSync(reusedDir)).toBe(false);
+  });
+
+  it('keeps a known-good shim when a refresh version probe fails transiently and retries on a short TTL', async () => {
+    const { sockRoot, sockPath } = setupSocketRoot();
+    await bindUnixSocket(sockPath);
+
+    const sysBin = join(root, 'sys-bin-preserve');
+    makeFakeTmux(sysBin, '3.3a');
+    const condaTmux = makeFakeTmux(join(root, 'conda-bin-preserve'), '3.6a');
+    let now = 0;
+    let serverProbeCalls = 0;
+    let serverProbeOk = true;
+    const io = {
+      platform: 'linux' as const,
+      uid: () => uid,
+      now: () => now,
+      processStartTicks: () => 100,
+      resolveSocketServerPidAndExe: () => ({ pid: process.pid, exe: condaTmux, startTicks: 100 }),
+      readTmuxRelease: (binPath: string) => {
+        if (binPath === condaTmux) {
+          serverProbeCalls++;
+          return serverProbeOk ? '3.6a' : null;
+        }
+        return '3.3a';
+      },
+    };
+    const call = () => liveServerTmuxBinDirIfNewer(
+      `${sysBin}:/bin`,
+      { TMUX_TMPDIR: sockRoot, PATH: `${sysBin}:/bin` },
+      { allowInFenceForTests: true, io },
+    );
+
+    // First call: full-TTL positive shim.
+    const first = call();
+    expect(first).toBeDefined();
+    expect(serverProbeCalls).toBe(1);
+    const shimLink = join(first!, 'tmux');
+    expect(existsSync(shimLink)).toBe(true);
+
+    // Past the 30s positive TTL; the refresh probe fails once. The good shim
+    // for the unchanged server identity must be preserved, not downgraded.
+    now += 30_001;
+    serverProbeOk = false;
+    const refreshed = call();
+    expect(refreshed).toBe(first);
+    expect(existsSync(shimLink)).toBe(true);
+    expect(serverProbeCalls).toBe(2); // the failed refresh probe happened
+
+    // Within the 5s short retry TTL the preserved entry is served from cache
+    // without another version read.
+    now += 1_000;
+    expect(call()).toBe(first);
+    expect(serverProbeCalls).toBe(2);
+
+    // After the short TTL the probe retries and succeeds; the same shim stays.
+    now += 5_000;
+    serverProbeOk = true;
+    expect(call()).toBe(first);
+    expect(serverProbeCalls).toBe(3);
   });
 });

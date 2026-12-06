@@ -362,6 +362,12 @@ function ensureShimDirDefault(
     if (pidStat.isSymbolicLink() || !pidStat.isDirectory() || pidStat.uid !== uid) {
       return undefined;
     }
+    // This pid directory is the CURRENT generation's shim: the listener with
+    // this PID is alive right now. A `.botmux-stale-at` left by a previous
+    // occupant of the same recycled PID must be cleared, otherwise the next
+    // generation's sweep would age the directory from the OLD death timestamp
+    // and delete the freshly distributed shim immediately (PID-reuse race).
+    try { unlinkSync(join(pidDir, LIVE_SERVER_SHIM_STALE_MARKER)); } catch { /* absent */ }
     const linkPath = join(pidDir, 'tmux');
     let upToDate = false;
     try {
@@ -456,6 +462,49 @@ function serverPidStillMatches(hit: CachedLiveShim, io: LiveServerTmuxPathIo): b
 }
 
 /**
+ * When a refresh-time `tmux -V` probe fails, keep serving a shim that was
+ * already built for the SAME live server identity (pid + starttime + exe) and
+ * whose symlink is still valid. The entry is re-cached with a short TTL so the
+ * version probe is retried soon instead of downgrading a known-good shim to
+ * "no shim" for a full cache window. Returns the shim directory to return, or
+ * `undefined` when there is no preservable shim (caller uses a short negative
+ * cache for the first-time unreadable-probe case).
+ */
+function preserveShimOnProbeFailure(
+  socketPath: string,
+  previous: CachedLiveShim | undefined,
+  serverPid: number,
+  serverStartTicks: number | null,
+  serverExe: string,
+  io: LiveServerTmuxPathIo,
+  now: number,
+  stateKey: string,
+): string | undefined {
+  if (!previous?.shimDir) return undefined;
+  if (previous.serverPid !== serverPid) return undefined;
+  if (previous.serverStartTicks !== undefined && previous.serverStartTicks !== null
+    && previous.serverStartTicks !== serverStartTicks) {
+    return undefined;
+  }
+  if (previous.serverExe && previous.serverExe !== serverExe) return undefined;
+  try {
+    const linkPath = join(previous.shimDir, 'tmux');
+    if (!io.lstat(linkPath).isSymbolicLink()) return undefined;
+    if (previous.serverExe && io.readlink(linkPath) !== previous.serverExe) return undefined;
+    if (!io.isExecutableFile(linkPath)) return undefined;
+  } catch {
+    return undefined;
+  }
+  cache.set(socketPath, {
+    ...previous,
+    key: stateKey,
+    at: now,
+    ttlMs: UNKNOWN_SERVER_RELEASE_CACHE_TTL_MS,
+  });
+  return previous.shimDir;
+}
+
+/**
  * Return a single-binary directory exposing the live managed server's `tmux`
  * executable ONLY when that server is strictly newer than the `tmux` resolved
  * on `candidateSearchPath`. Returns `undefined` in all other cases.
@@ -537,9 +586,15 @@ export function liveServerTmuxBinDirIfNewer(
 
   const serverRelease = io.readTmuxRelease(listener.exe);
   if (!serverRelease) {
-    // A failed `tmux -V` is usually transient (host busy, 3s probe timeout);
-    // negative-cache it only briefly so the next call retries instead of
-    // serving the no-shim decision for the full 30s.
+    // A transient `tmux -V` failure on refresh must not revoke a shim that is
+    // still valid for this exact live server: keep serving it and retry the
+    // version probe after the short TTL. Only when no preservable prior shim
+    // exists (e.g. the very first probe is unreadable) do we negative-cache
+    // briefly so the next call retries instead of serving no-shim for 30s.
+    const preserved = preserveShimOnProbeFailure(
+      socketPath, hit, listener.pid, serverStartTicks, listener.exe, io, now, stateKey,
+    );
+    if (preserved !== undefined) return preserved;
     cache.set(socketPath, {
       key: stateKey,
       shimDir: undefined,
