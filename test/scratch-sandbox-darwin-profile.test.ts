@@ -26,6 +26,7 @@ import {
   CORE_CLONE_HOME_DIRS,
   extractMacCliFlagValue,
   findMacQoderSealedOverlap,
+  isMacPathWithin,
   macLarkKeystoreDenies,
   planMacQoderConfigRoot,
   remapMacScratchCliArgs,
@@ -706,6 +707,23 @@ describe('macOS scratch Qoder sealed-root guard (R3 P1: dedicated clone must not
     expect(findMacQoderSealedOverlap('/Users/u/.qoder', ['/Users/u/.qoder/.auth-user.json'])).toBe('/Users/u/.qoder/.auth-user.json');
     // trailing-separator tolerance.
     expect(findMacQoderSealedOverlap('/Users/u/.qoder/', ['/Users/u/.qoder'])).toBe('/Users/u/.qoder');
+  });
+
+  it('handles the root separator / in both containment directions (R4 P2)', () => {
+    // hostRoot is `/` (e.g. QODER_CONFIG_DIR=/): every sealed root is inside it.
+    expect(findMacQoderSealedOverlap('/', ['/Users/u/.botmux', '/Users/u/Library/Application Support/lark-cli']))
+      .toBe('/Users/u/Library/Application Support/lark-cli'); // longest match
+    // sealedRoot is `/`: every config root is inside the seal.
+    expect(findMacQoderSealedOverlap('/Users/u/.qoder', ['/'])).toBe('/');
+    expect(findMacQoderSealedOverlap('/Users/u/.botmux/qoder-cfg', ['/'])).toBe('/');
+    // Exact root equality.
+    expect(findMacQoderSealedOverlap('/', ['/'])).toBe('/');
+    // The helper itself must not build a `//` prefix for parent `/`.
+    expect(isMacPathWithin('/Users/u/.qoder', '/')).toBe(true);
+    expect(isMacPathWithin('/', '/Users/u/.botmux')).toBe(false);
+    expect(isMacPathWithin('/Users/u/.qoder', '/Users/u')).toBe(true);
+    expect(isMacPathWithin('/Users/u2/.qoder', '/Users/u')).toBe(false);
+    expect(isMacPathWithin('/Users/u', '/Users/u')).toBe(true);
   });
 
   it('is disjoint for the normal deployment seal set when qoder uses the default root', () => {

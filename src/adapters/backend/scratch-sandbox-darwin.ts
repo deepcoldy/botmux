@@ -567,6 +567,25 @@ export function planMacQoderConfigRoot(input: {
   return { hostRoot, cloneRoot: join(input.sessionRoot, 'qoder-config'), reuseFarmCoreClone: false };
 }
 
+/** Normalize a path for containment compares: strip trailing separators but
+ *  keep the root separator `/` (stripping it would turn `/` into `''`). */
+function normMacContainPath(p: string): string {
+  if (!p) return p;
+  let out = p;
+  while (out.length > 1 && out.endsWith(sep)) out = out.slice(0, -1);
+  return out;
+}
+
+/** True when `child` equals `parent` or lives below it. Handles the root
+ *  separator correctly: for parent `/` the prefix is `/`, not `//`
+ *  (`parent + sep` would otherwise be `//` and miss every absolute child). */
+export function isMacPathWithin(child: string, parent: string): boolean {
+  if (!child || !parent || !isAbsolute(child) || !isAbsolute(parent)) return false;
+  if (child === parent) return true;
+  const prefix = parent === sep ? sep : (parent.endsWith(sep) ? parent : parent + sep);
+  return child.startsWith(prefix);
+}
+
 /**
  * Bidirectional containment check between the planned qoder source root and
  * the REAL paths the Seatbelt profile seals read+write (authority roots,
@@ -576,8 +595,8 @@ export function planMacQoderConfigRoot(input: {
  * COW-cloned into a reopened session tree: cloning copies the sealed content
  * (e.g. an explicitly denied `~/.qoder`, or `QODER_CONFIG_DIR` under
  * `~/.botmux`), and the deeper writable grant on the clone would re-open it
- * with no matching deny. Returns the overlapping sealed root for the failure
- * detail, or null when the root is disjoint from every seal.
+ * with no matching deny. Returns the most specific (longest) overlapping
+ * sealed root for the failure detail, or null when disjoint.
  *
  * Note: write-only farm-degraded seals (non-core custom dirs whose host writes
  * are denied while a COW clone is the intended writable copy) are NOT part of
@@ -587,15 +606,13 @@ export function findMacQoderSealedOverlap(
   hostRoot: string,
   sealedRoots: readonly string[],
 ): string | null {
-  const norm = (p: string): string => (p.length > 1 && p.endsWith(sep) ? p.slice(0, -1) : p);
-  const root = norm(hostRoot);
+  const root = normMacContainPath(hostRoot);
   if (!root || !isAbsolute(root)) return null;
-  // Return the most specific (longest) overlapping seal for actionable detail.
   let best: string | null = null;
   for (const raw of sealedRoots) {
-    const s = norm(raw);
+    const s = normMacContainPath(raw);
     if (!s || !isAbsolute(s)) continue;
-    const overlaps = root === s || root.startsWith(s + sep) || s.startsWith(root + sep);
+    const overlaps = isMacPathWithin(root, s) || isMacPathWithin(s, root);
     if (overlaps && (best === null || s.length > best.length)) best = s;
   }
   return best;
@@ -873,6 +890,17 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
       });
     }
     qoderConfigClone = qoderPlan.cloneRoot;
+    // Structural guard: the clone destination must not sit INSIDE the source
+    // root (e.g. QODER_CONFIG_DIR=$TMPDIR while the data/session tree lives
+    // under it) — `cp -cR` would copy a tree into its own descendant and
+    // recurse/timeout. Refuse with the ordinary clone failure instead.
+    if (isMacPathWithin(qoderConfigClone, qoderPlan.hostRoot)) {
+      console.error(`[scratch-darwin] qoder clone destination ${qoderConfigClone} is inside source root ${qoderPlan.hostRoot} — refusing self-referential clone`);
+      return fail('qoder-config-clone', {
+        reason: 'mac-clone-failed',
+        detail: `qoder config root ${qoderPlan.hostRoot} contains the clone destination`,
+      });
+    }
     if (!qoderPlan.reuseFarmCoreClone) {
       cloneOrDegrade(qoderPlan.hostRoot, qoderConfigClone, 'core');
       if (failedCore.length > 0) {
