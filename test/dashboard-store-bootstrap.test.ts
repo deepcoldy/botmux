@@ -842,6 +842,60 @@ describe('closed session history loading', () => {
     expect(store.sessions.get(latest.sessionId)?.snapshotStale).toBeUndefined();
   });
 
+  it('keeps the newer freshness marker when an older concurrent page response resolves late (stale late)', async () => {
+    const { store } = await import('../src/dashboard/web/store.js');
+    store.replaceSessionsSnapshot(
+      [{ sessionId: 'race-stale-late', status: 'closed', title: 'Base' }],
+      { closedCursor: 'race-cursor-1' },
+    );
+    const oldStale = deferred<Response>();
+    const newFresh = deferred<Response>();
+    vi.stubGlobal('fetch', vi.fn()
+      .mockReturnValueOnce(oldStale.promise)
+      .mockReturnValueOnce(newFresh.promise));
+    // Request A starts first (older observation) but is delayed; B starts
+    // second (newer observation) and resolves first.
+    const older = store.searchClosedSessions('race stale late old query');
+    const newer = store.searchClosedSessions('race stale late new query');
+    newFresh.resolve(jsonResponse({
+      sessions: [{ sessionId: 'race-stale-late', status: 'closed', title: 'Base' }],
+    }));
+    await newer;
+    expect(store.sessions.get('race-stale-late')?.snapshotStale).toBeUndefined();
+    oldStale.resolve(jsonResponse({
+      sessions: [{ sessionId: 'race-stale-late', status: 'closed', title: 'Base', snapshotStale: true }],
+    }));
+    await older;
+    // The older response must not overwrite the newer fresh observation.
+    expect(store.sessions.get('race-stale-late')?.snapshotStale).toBeUndefined();
+  });
+
+  it('keeps the newer stale marker when an older concurrent page response resolves late (fresh late)', async () => {
+    const { store } = await import('../src/dashboard/web/store.js');
+    store.replaceSessionsSnapshot(
+      [{ sessionId: 'race-fresh-late', status: 'closed', title: 'Base' }],
+      { closedCursor: 'race-cursor-2' },
+    );
+    const oldFresh = deferred<Response>();
+    const newStale = deferred<Response>();
+    vi.stubGlobal('fetch', vi.fn()
+      .mockReturnValueOnce(oldFresh.promise)
+      .mockReturnValueOnce(newStale.promise));
+    const older = store.searchClosedSessions('race fresh late old query');
+    const newer = store.searchClosedSessions('race fresh late new query');
+    newStale.resolve(jsonResponse({
+      sessions: [{ sessionId: 'race-fresh-late', status: 'closed', title: 'Base', snapshotStale: true }],
+    }));
+    await newer;
+    expect(store.sessions.get('race-fresh-late')?.snapshotStale).toBe(true);
+    oldFresh.resolve(jsonResponse({
+      sessions: [{ sessionId: 'race-fresh-late', status: 'closed', title: 'Base' }],
+    }));
+    await older;
+    // The older fresh response must not clear the newer stale warning.
+    expect(store.sessions.get('race-fresh-late')?.snapshotStale).toBe(true);
+  });
+
   it('keeps the cursor on failure so retry fetches the same bounded page', async () => {
     const { store } = await import('../src/dashboard/web/store.js');
     store.replaceSnapshot([], [], undefined, { closedCursor: 'retry-cursor' });

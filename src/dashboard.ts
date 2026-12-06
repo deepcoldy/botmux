@@ -5722,6 +5722,11 @@ const server = createServer(async (req, res) => {
 
     if (req.method === 'GET' && url.pathname === '/api/sessions') {
       let refreshedAppIds: Set<string> | undefined;
+      // Per-app sessionIds covered by this round's successful snapshots.
+      // hydrateSessions only upserts, so a successful but empty/partial
+      // snapshot leaves older cached rows in the aggregator; those uncovered
+      // rows are not confirmed by the refresh and must stay marked stale.
+      let freshSessionIdsByApp: Map<string, Set<string>> | undefined;
       if (coordinationModeIsPrimary()) {
         const refreshed = await reconcileAllDaemonSessions(registry.list(), aggregator, 2_500);
         if (!refreshed) {
@@ -5729,6 +5734,10 @@ const server = createServer(async (req, res) => {
         }
         // A daemon can also disappear from the registry while its cached rows remain.
         refreshedAppIds = new Set(refreshed.map(({ daemon }) => daemon.larkAppId));
+        freshSessionIdsByApp = new Map(refreshed.map(({ daemon, rows }) => [
+          daemon.larkAppId,
+          new Set(rows.map(row => String((row as { sessionId?: unknown }).sessionId ?? ''))),
+        ]));
         for (const { daemon, rows } of refreshed) {
           for (const row of rows) sessionPresentation.schedule(daemon.larkAppId, row);
         }
@@ -5770,7 +5779,16 @@ const server = createServer(async (req, res) => {
       const enriched = enrichSessionsWithGroupNames(larkRows.map(row=>{
         const name = row.larkAppId ? nameOf(row.larkAppId) : undefined;
         const named = name && name !== row.botName ? { ...row, botName: name } : row;
-        return row.larkAppId && refreshedAppIds && !refreshedAppIds.has(row.larkAppId) ? { ...named, snapshotStale: true } : named;
+        if (!row.larkAppId || !refreshedAppIds) return named;
+        // Whole bot failed this round (request error, or heartbeat expired and
+        // it left the registry): every cached row for it is an old snapshot.
+        if (!refreshedAppIds.has(row.larkAppId)) return { ...named, snapshotStale: true };
+        // Bot answered, but this row was absent from its authoritative snapshot
+        // (an empty/partial success leaves upsert-only ghost rows in the
+        // aggregator). Per-session coverage keeps those rows marked stale.
+        const freshIds = freshSessionIdsByApp?.get(row.larkAppId);
+        if (freshIds && !freshIds.has(String(row.sessionId))) return { ...named, snapshotStale: true };
+        return named;
       }),groupPresentation);
       const browserLark = projectSessionPreviewsForBrowser(enriched);
       lazyTopicLinkBackfill.trigger(browserLark);

@@ -178,6 +178,23 @@ describe('Dashboard session list route', () => {
       const emptyPeer = await list('');
       expect(emptyPeer.status).toBe(200);
       expect(emptyPeer.body.sessions.find((row: Row) => row.sessionId === 'live-1')).toHaveProperty('snapshotStale', true);
+      // The empty snapshot is authoritative for the renamed bot: its previously
+      // cached row is absent from this success and must stay marked stale.
+      // Bot-level freshness would clear the marker for the whole app and
+      // present the ghost row as freshly confirmed.
+      expect(emptyPeer.body.sessions.find((row: Row) => row.sessionId === 'closed-renamed'))
+        .toMatchObject({ sessionId: 'closed-renamed', snapshotStale: true });
+      // A successful PARTIAL snapshot covers only the ids it returns: omitted
+      // cached rows stay stale while the returned row is fresh.
+      rowsByBot['cli-list-renamed'] = [{
+        sessionId: 'renamed-current', status: 'active', title: 'Renamed current', lastMessageAt: base + 5_000,
+      }];
+      const partialPeer = await list('');
+      expect(partialPeer.status).toBe(200);
+      expect(partialPeer.body.sessions.find((row: Row) => row.sessionId === 'closed-renamed'))
+        .toMatchObject({ snapshotStale: true });
+      expect(partialPeer.body.sessions.find((row: Row) => row.sessionId === 'renamed-current'))
+        .not.toHaveProperty('snapshotStale');
       unavailable.add('cli-list-renamed');
       expect((await list('')).status).toBe(503);
       unavailable.delete('cli-list-plain');
