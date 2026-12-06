@@ -7761,6 +7761,7 @@ function observeAutoCompact(ds: DaemonSession, status: string): void {
   autoCompactCoordinator.observe({
     sessionId: ds.session.sessionId,
     idle: status === 'idle',
+    workerGeneration: ds.workerGeneration,
     threshold: autoCompactThreshold(),
     readThreshold: autoCompactThreshold,
     readPercent: () => autoCompactPercent(ds),
@@ -38718,9 +38719,15 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           + `[idle_ttl=${ttlCount}, live_worker_cap=${suspended.length - ttlCount}; `
           + `cap-limit=${maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS}] source=${source}`,
         );
-        // Suspension is a cold boundary: cancel pending auto-compact checks at
+        // Suspension is a cold boundary: cancel pending auto-compact arms at
         // once instead of letting a retry timer fire against a retired worker.
-        for (const entry of suspended) autoCompactCoordinator.cancel(entry.sessionId);
+        // Each result carries the suspended generation; cancelArm skips the
+        // teardown when a replacement generation took over during the sweep's
+        // await window. Cooldown (lastAttemptAt) is preserved; only session
+        // close drops the whole coordinator state.
+        for (const entry of suspended) {
+          autoCompactCoordinator.cancelArm(entry.sessionId, entry.workerGeneration);
+        }
       }
       await retireIdleRemoteSessions(remoteIdleTtlMs(liveBotConfig.idleSuspendMinutes));
     } catch (err) {
@@ -39332,10 +39339,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     },
     onWorkerExit(ds, context) {
       ds.messageListenerCompletedTurnId = undefined;
-      // A dead generation cannot run the unattended compact write: drop any
-      // pending bounded recheck chain (this also covers idle-TTL/manual
-      // suspend, which kills the worker). The next idle screen status re-arms.
-      autoCompactCoordinator.cancel(ds.session.sessionId);
+      // A dead generation cannot run the unattended compact write: tear down
+      // its pending bounded recheck chain (covers idle-TTL/manual suspend that
+      // kills the worker). The pool may deliver a superseded worker's delayed
+      // exit after the replacement is assigned (context.currentWorker=false);
+      // cancelArmForWorkerExit ignores that stale exit so the replacement's
+      // chain survives. The cooldown claimed before dispatch is preserved;
+      // the next idle screen status re-arms. Session close does the full cancel.
+      autoCompactCoordinator.cancelArmForWorkerExit(ds.session.sessionId, context);
       // A scheduled turn held behind the TRAE runtime handoff can never be
       // accepted once its worker is gone. Settle that parked run now instead of
       // waiting for the handoff timeout; the same single-exit helper is used by

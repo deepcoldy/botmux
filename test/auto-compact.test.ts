@@ -542,6 +542,152 @@ describe('AutoCompactCoordinator bounded transient rechecks', () => {
   });
 });
 
+describe('AutoCompactCoordinator generation-aware teardown and cooldown retention', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  function makeTeardownHarness(config: { generation?: number; blockers?: AutoCompactBlocker[] } = {}) {
+    const trigger = vi.fn(() => true);
+    const onSkip = vi.fn();
+    let blockers: AutoCompactBlocker[] = config.blockers ?? [];
+    const coordinator = new AutoCompactCoordinator(5_000, 600_000, () => Date.now(), {
+      retryDelayMs: 1_000,
+      maxRetries: 3,
+    });
+    const observation: AutoCompactObservation = {
+      sessionId: 's1',
+      idle: true,
+      ...(config.generation !== undefined ? { workerGeneration: config.generation } : {}),
+      threshold: 75,
+      readThreshold: () => 75,
+      readPercent: () => 90,
+      eligible: () => blockers.length === 0,
+      blockers: () => blockers,
+      trigger,
+      onSkip,
+    };
+    return {
+      coordinator,
+      observation,
+      trigger,
+      onSkip,
+      setBlockers: (next: AutoCompactBlocker[]) => { blockers = next; },
+    };
+  }
+
+  it('cancelArm after dispatch keeps the 10-minute cooldown and only re-arms after it elapses (R2 P2-B)', () => {
+    const h = makeTeardownHarness();
+    h.coordinator.observe(h.observation);
+    vi.advanceTimersByTime(5_000); // t=5s: first dispatch claims the cooldown
+    expect(h.trigger).toHaveBeenCalledTimes(1);
+
+    // Worker-exit / idle-sweep teardown of the current generation.
+    h.coordinator.cancelArm('s1');
+
+    vi.advanceTimersByTime(55_000); // t=60s: replacement re-idles with high context
+    h.coordinator.observe(h.observation);
+    vi.advanceTimersByTime(5_000); // t=65s
+    expect(h.trigger).toHaveBeenCalledTimes(1); // cooldown still active
+
+    vi.advanceTimersByTime(540_000); // t=605s: 10min cooldown from t=5s elapsed
+    h.coordinator.observe(h.observation);
+    vi.advanceTimersByTime(5_000); // t=610s
+    expect(h.trigger).toHaveBeenCalledTimes(2);
+  });
+
+  it('full cancel() used by session close still drops the cooldown state', () => {
+    const h = makeTeardownHarness();
+    h.coordinator.observe(h.observation);
+    vi.advanceTimersByTime(5_000);
+    expect(h.trigger).toHaveBeenCalledTimes(1);
+
+    h.coordinator.cancel('s1'); // onSessionClosed full cleanup
+
+    vi.advanceTimersByTime(55_000);
+    h.coordinator.observe(h.observation);
+    vi.advanceTimersByTime(5_000);
+    expect(h.trigger).toHaveBeenCalledTimes(2);
+  });
+
+  it('cancelArm with a stale owner generation leaves the replacement chain running (R2 P2-A2)', () => {
+    const h = makeTeardownHarness({ generation: 2, blockers: ['final_delivery_in_flight'] });
+    h.coordinator.observe(h.observation);
+    vi.advanceTimersByTime(5_000); // attempt 1 miss; bounded recheck pending
+    expect(h.onSkip).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(1);
+
+    // The sweep result identifies suspended generation 1; the live arm belongs
+    // to replacement generation 2 that took over during the sweep await window.
+    h.coordinator.cancelArm('s1', 1);
+    expect(vi.getTimerCount()).toBe(1);
+
+    vi.advanceTimersByTime(1_000); // attempt 2 still fires on the replacement chain
+    expect(h.onSkip).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(1);
+
+    // A matching-generation teardown cancels the chain.
+    h.coordinator.cancelArm('s1', 2);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(30_000);
+    expect(h.onSkip).toHaveBeenCalledTimes(2);
+    expect(h.trigger).not.toHaveBeenCalled();
+  });
+
+  it('cancelArm with the matching owner generation cancels the pending chain', () => {
+    const h = makeTeardownHarness({ generation: 1, blockers: ['pending_turns'] });
+    h.coordinator.observe(h.observation);
+    vi.advanceTimersByTime(5_000);
+    expect(vi.getTimerCount()).toBe(1);
+
+    h.coordinator.cancelArm('s1', 1);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(30_000);
+    expect(h.onSkip).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancelArm without a generation token cancels the pending arm (busy edge)', () => {
+    const h = makeTeardownHarness({ blockers: ['stream_card_pending'] });
+    h.coordinator.observe(h.observation);
+    vi.advanceTimersByTime(5_000);
+    expect(vi.getTimerCount()).toBe(1);
+
+    h.coordinator.cancelArm('s1');
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(30_000);
+    expect(h.onSkip).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancelArmForWorkerExit ignores a stale superseded exit and cancels on the current exit (R2 P2-A1)', () => {
+    // Generation A's transient chain runs to exhaustion; takeover B then arms a
+    // fresh healthy chain.
+    const h = makeTeardownHarness({ generation: 2 });
+    h.setBlockers(['final_delivery_in_flight']);
+    h.coordinator.observe(h.observation);
+    vi.advanceTimersByTime(35_000); // four checks (5/15/25/35s) exhausted
+    expect(h.onSkip).toHaveBeenCalledTimes(4);
+
+    h.setBlockers([]);
+    h.coordinator.observe(h.observation); // B arms the fresh 5s chain
+    expect(vi.getTimerCount()).toBe(1);
+
+    // A's delayed exit arrives after B is assigned: currentWorker=false.
+    h.coordinator.cancelArmForWorkerExit('s1', { currentWorker: false });
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(5_000);
+    expect(h.trigger).toHaveBeenCalledTimes(1); // B's compact is not lost
+
+    // The current generation's own exit still tears its pending chain down.
+    const current = makeTeardownHarness({ blockers: ['pending_turns'] });
+    current.coordinator.observe(current.observation);
+    vi.advanceTimersByTime(5_000);
+    expect(vi.getTimerCount()).toBe(1);
+    current.coordinator.cancelArmForWorkerExit('s1', { currentWorker: true });
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(30_000);
+    expect(current.trigger).not.toHaveBeenCalled();
+  });
+});
+
 describe('auto-compact blocker transient classification', () => {
   const transient: AutoCompactBlocker[] = [
     'stream_card_pending',
@@ -960,8 +1106,13 @@ describe('auto-compact unattended worker write gate', () => {
     // Fire-time blocker projection + one-line skip diagnostics feed the coordinator.
     expect(daemon).toContain('blockers: () => autoCompactBlockers(autoCompactSnapshot(ds))');
     expect(daemon).toContain('formatAutoCompactSkipLog(event)');
-    // A dead/suspended generation must not keep a bounded recheck chain alive.
-    expect(daemon).toContain('autoCompactCoordinator.cancel(ds.session.sessionId)');
-    expect(daemon).toContain('for (const entry of suspended) autoCompactCoordinator.cancel(entry.sessionId)');
+    // Worker-exit teardown goes through the generation-guarded seam: a stale
+    // delayed exit of a superseded worker (currentWorker=false) must not cancel
+    // the replacement's chain; the current generation's exit still tears down.
+    expect(daemon).toContain('autoCompactCoordinator.cancelArmForWorkerExit(ds.session.sessionId, context)');
+    // Sweep cleanup matches the suspended worker generation and keeps cooldown.
+    expect(daemon).toContain('autoCompactCoordinator.cancelArm(entry.sessionId, entry.workerGeneration)');
+    // Every armed chain records its owning worker generation for that match.
+    expect(daemon).toContain('workerGeneration: ds.workerGeneration');
   });
 });

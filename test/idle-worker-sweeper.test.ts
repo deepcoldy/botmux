@@ -44,6 +44,7 @@ import { registerSessionContractPrimary } from '../src/core/session-contract-pri
 import { updateSession } from '../src/services/session-store.js';
 import { persistentBackendTargetForSession } from '../src/core/persistent-backend.js';
 import { __testOnly_setSuspendBackingVerifier, hasPendingPrimarySuspendForBot, suspendWorkerAsync } from '../src/core/worker-pool.js';
+import { AutoCompactCoordinator } from '../src/core/auto-compact.js';
 
 function ds(sessionId: string, backendType: string, lastMessageAt: number, worker = {}) {
   return {
@@ -1390,6 +1391,70 @@ describe('reclaimIdleWorkersForAdmission (marginal-admission rescue)', () => {
       allowFlush.resolve();
       await Promise.all([original, result]);
       flush.mockRestore();
+    }
+  });
+});
+
+describe('idle sweep generation token for auto-compact teardown (PR #4650 R2)', () => {
+  it('records the suspended worker generation on each sweep result', async () => {
+    const a = ds('gen-a', 'tmux', now - 200_000);
+    a.idleSinceAt = now - 200_000;
+    a.workerGeneration = 7;
+    const result = await sweepIdleWorkersAsync(
+      new Map([['a', a]]),
+      { maxLiveWorkers: 30, idleTtlMs: 60_000, now },
+      () => Promise.resolve(),
+    );
+    expect(result).toEqual([{ sessionId: 'gen-a', reason: 'idle_ttl', workerGeneration: 7 }]);
+  });
+
+  it('does not cancel a replacement generation compact chain when the sweep result is stale', async () => {
+    vi.useFakeTimers();
+    try {
+      const trigger = vi.fn(() => true);
+      const coordinator = new AutoCompactCoordinator(5_000, 600_000, () => Date.now(), {
+        retryDelayMs: 1_000,
+        maxRetries: 3,
+      });
+      const compactObs: any = {
+        sessionId: 'a', idle: true, workerGeneration: 2, threshold: 75,
+        readThreshold: () => 75, readPercent: () => 90, eligible: () => true, trigger,
+      };
+      // A is older and suspends first; B is the later candidate whose yield
+      // opens the window in which A's replacement takes over.
+      const a = ds('a', 'tmux', now - 200_000);
+      a.idleSinceAt = now - 200_000;
+      a.workerGeneration = 1;
+      const b = ds('b', 'tmux', now - 120_000);
+      b.idleSinceAt = now - 120_000;
+      b.workerGeneration = 1;
+      const sessions = new Map<string, any>([['a', a], ['b', b]]);
+      let yields = 0;
+      const yieldBetween = async () => {
+        yields += 1;
+        if (yields === 2) {
+          // A's replacement generation takes over during the sweep and arms
+          // its own auto-compact chain.
+          a.workerGeneration = 2;
+          a.worker = ds('a-new', 'tmux', now).worker;
+          coordinator.observe(compactObs);
+        }
+      };
+
+      const suspended = await sweepIdleWorkersAsync(
+        sessions, { maxLiveWorkers: 30, idleTtlMs: 60_000, now }, yieldBetween);
+      expect(suspended.map(entry => entry.sessionId)).toEqual(['a', 'b']);
+      expect(suspended[0].workerGeneration).toBe(1);
+
+      // Exact cleanup shape used by daemon.ts enforceLiveSessionCap.
+      for (const entry of suspended) {
+        coordinator.cancelArm(entry.sessionId, entry.workerGeneration);
+      }
+
+      vi.advanceTimersByTime(60_000);
+      expect(trigger).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

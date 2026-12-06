@@ -47,6 +47,8 @@ export function supportsNativeAutoCompactRuntime(
 export interface AutoCompactObservation {
   sessionId: string;
   idle: boolean;
+  /** Worker generation owning the arm; used to reject stale generation teardown. */
+  workerGeneration?: number;
   threshold: number | undefined;
   readThreshold: () => number | undefined;
   readPercent: () => number | undefined;
@@ -333,6 +335,8 @@ interface AutoCompactState {
   lastAttemptAt?: number;
   /** Check index within the current idle-arm chain; 0 until the initial fire. */
   attempt: number;
+  /** Worker generation that armed the current chain; matches teardown tokens. */
+  generation?: number;
 }
 
 export interface AutoCompactRetryConfig {
@@ -371,7 +375,7 @@ export class AutoCompactCoordinator {
       return;
     }
     if (!input.idle) {
-      this.cancelPendingTimer(input.sessionId);
+      this.cancelArm(input.sessionId);
       return;
     }
     let initialPercent: number | undefined;
@@ -394,6 +398,7 @@ export class AutoCompactCoordinator {
 
     // A fresh idle arm starts the initial debounce with the full retry budget.
     state.attempt = 0;
+    state.generation = input.workerGeneration;
     state.timer = this.scheduleCheck(input, state, this.delayMs);
     this.states.set(input.sessionId, state);
   }
@@ -412,14 +417,49 @@ export class AutoCompactCoordinator {
     if (state) state.lastAttemptAt = undefined;
   }
 
-  private cancelPendingTimer(sessionId: string): void {
+  /**
+   * Tear down the pending check arm at a worker-generation boundary (busy edge,
+   * current-worker exit, or idle-sweep suspension). Unlike {@link cancel}, this
+   * keeps the state entry and the dispatch-claimed `lastAttemptAt` cooldown: a
+   * replacement worker that re-idles inside the 10-minute cooldown must not
+   * dispatch a second compact. The next idle observation arms a fresh chain.
+   *
+   * When `ownerGeneration` is supplied and the live arm was armed by a different
+   * generation, the teardown is stale (a replacement already owns the session,
+   * e.g. a sweep that suspended generation A while B took over during the
+   * post-await window) and the arm is left untouched.
+   */
+  cancelArm(sessionId: string, ownerGeneration?: number): void {
     const state = this.states.get(sessionId);
-    if (!state?.timer) return;
-    clearTimeout(state.timer);
-    state.timer = undefined;
-    // The busy edge ends this idle arm's chain; the next idle observation arms
-    // a fresh debounce and a fresh retry budget.
+    if (!state) return;
+    if (ownerGeneration !== undefined
+      && state.generation !== undefined
+      && state.generation !== ownerGeneration) {
+      return;
+    }
+    if (state.timer) {
+      clearTimeout(state.timer);
+      state.timer = undefined;
+    }
+    // The busy/teardown edge ends this idle arm's chain; the next idle
+    // observation arms a fresh debounce and a fresh retry budget.
     state.attempt = 0;
+  }
+
+  /**
+   * Worker-pool `onWorkerExit` teardown. The exit callback can fire for a
+   * superseded worker AFTER the replacement is assigned (`currentWorker ===
+   * false`, see the takeover contract in worker-pool); such a stale exit must
+   * not cancel the replacement's chain. Only the current generation's exit
+   * tears the arm down, and it preserves the cooldown via {@link cancelArm}.
+   * Session close still uses the full {@link cancel}.
+   */
+  cancelArmForWorkerExit(
+    sessionId: string,
+    context: { currentWorker: boolean },
+  ): void {
+    if (!context.currentWorker) return;
+    this.cancelArm(sessionId);
   }
 
   private scheduleCheck(
