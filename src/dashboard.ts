@@ -1038,6 +1038,31 @@ const sessionContentSearch = createSessionContentSearch({
   warn: reason => logger.warn(`[dashboard] content search unavailable: ${reason}`),
 });
 
+// Construct the resource monitor singleton before the primary coordination
+// startup below: the host replica heartbeat's first publish can run while this
+// module is still awaiting registry/daemon attachment (top-level awaits further
+// down), and its sampleHostMetrics closure reads resourceMonitor.current().
+// A TDZ access here rejects the heartbeat's unhandled first publish and kills
+// the Dashboard process under Node. start() stays at the original site after
+// the monitor config helpers are initialized; before the first sample the
+// empty snapshot has no host field and the heartbeat reports no metrics.
+const resourceMonitor = createResourceMonitorService({
+  intervalMs: 10_000,
+  topSessionLimit: 30,
+  sessionHistoryMs: 3 * 60 * 60_000,
+  aggregateHistoryMs: 24 * 60 * 60_000,
+  listSessions: () => {
+    const nameOf = dashboardBotNameLookup(monitorBotConfigs());
+    return aggregator.getSessions()
+      .filter(s => s.status !== 'closed')
+      .map(s => toResourceMonitorSessionSeed(s, nameOf(String(s.larkAppId ?? ''))));
+  },
+  listDaemons: () => {
+    const configs = monitorBotConfigs();
+    return buildResourceMonitorDaemonSeeds(configs, registry.list(), dashboardBotNameLookup(configs));
+  },
+});
+
 // Primary replicas need one shared route registry for Pod-local worker
 // terminals. Initialize it before the `/s/*` front proxy so a request landing
 // on a non-owner backend can resolve the current owner Dashboard NodePort.
@@ -2998,22 +3023,9 @@ function monitorBotConfigs(): BotConfig[] {
   }
 }
 
-const resourceMonitor = createResourceMonitorService({
-  intervalMs: 10_000,
-  topSessionLimit: 30,
-  sessionHistoryMs: 3 * 60 * 60_000,
-  aggregateHistoryMs: 24 * 60 * 60_000,
-  listSessions: () => {
-    const nameOf = dashboardBotNameLookup(monitorBotConfigs());
-    return aggregator.getSessions()
-      .filter(s => s.status !== 'closed')
-      .map(s => toResourceMonitorSessionSeed(s, nameOf(String(s.larkAppId ?? ''))));
-  },
-  listDaemons: () => {
-    const configs = monitorBotConfigs();
-    return buildResourceMonitorDaemonSeeds(configs, registry.list(), dashboardBotNameLookup(configs));
-  },
-});
+// The singleton itself is constructed near the coordination startup above so
+// early heartbeat sampling cannot hit its TDZ; start the sampler only now that
+// the config-memo helpers and the rest of module initialization are in place.
 resourceMonitor.start();
 
 // ─── Static frontend ─────────────────────────────────────────────────────────
