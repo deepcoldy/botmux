@@ -4,8 +4,18 @@
  * symlink-farm + clonefile + confinement behaviour is covered on a Mac by
  * scripts/scratch-sandbox-darwin-probe.mjs.
  */
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join as pathJoin } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { buildMacScratchProfile, macLarkKeystoreDenies, remapMacScratchCliArgs } from '../src/adapters/backend/scratch-sandbox-darwin.js';
+import {
+  buildMacScratchEnv,
+  buildMacScratchProfile,
+  classifyMacScratchHomeDir,
+  CORE_CLONE_HOME_DIRS,
+  macLarkKeystoreDenies,
+  remapMacScratchCliArgs,
+} from '../src/adapters/backend/scratch-sandbox-darwin.js';
 
 const join = (lines: string[]) => lines.join('\n');
 const idx = (p: string, rule: string) => p.indexOf(rule);
@@ -219,5 +229,194 @@ describe('macLarkKeystoreDenies (N1: scratch must seal macOS lark-cli keys)', ()
       '/Users/u',
       '/clone/home',
     )).toEqual(['runner.js', '--data-dir', '/opt/custom-atomcode']);
+  });
+});
+
+describe('macOS scratch Qoder CLI support (.qoder COW clone, QODER_CONFIG_DIR, --config-dir, Seatbelt)', () => {
+  it('includes .qoder in CORE_CLONE_HOME_DIRS alongside other core CLI state dirs', () => {
+    expect(CORE_CLONE_HOME_DIRS.has('.qoder')).toBe(true);
+    for (const dir of ['.atomcode', '.claude', '.codex', '.qoder', '.trae', '.trae-cn', '.claude-runtime']) {
+      expect(CORE_CLONE_HOME_DIRS.has(dir)).toBe(true);
+    }
+  });
+
+  it('classifies .qoder as required core clone unless sealed by authorityRoots', () => {
+    const authority = new Set(['/Users/u/.botmux']);
+    expect(classifyMacScratchHomeDir('.qoder', '/Users/u/.qoder', authority)).toBe('clone-core');
+    expect(classifyMacScratchHomeDir('.local', '/Users/u/.local', authority)).toBe('clone-besteffort');
+    expect(classifyMacScratchHomeDir('.Trash', '/Users/u/.Trash', authority)).toBe('symlink-write-seal');
+    expect(classifyMacScratchHomeDir('.cargo', '/Users/u/.cargo', authority)).toBe('symlink-write-seal');
+    expect(classifyMacScratchHomeDir('Documents', '/Users/u/Documents', authority)).toBe('symlink-write-seal');
+
+    // Explicit operator deny on ~/.qoder takes precedence over core clone (fail-closed).
+    const deniedQoder = new Set(['/Users/u/.botmux', '/Users/u/.qoder']);
+    expect(classifyMacScratchHomeDir('.qoder', '/Users/u/.qoder', deniedQoder)).toBe('authority-seal');
+  });
+
+  it('buildMacScratchEnv sets QODER_CONFIG_DIR inside homeCloneRoot and overrides pre-existing host values', () => {
+    const env = buildMacScratchEnv({
+      homeCloneRoot: '/Users/u/.botmux/data/sandboxes/s1/clone/home',
+      tmp: '/Users/u/.botmux/data/sandboxes/s1/tmp',
+      dataDir: '/Users/u/.botmux/data',
+      outbox: '/Users/u/.botmux/data/sandboxes/s1/outbox',
+      shimBin: '/Users/u/.botmux/data/sandboxes/s1/shimbin',
+      hostEnv: {
+        PATH: '/Users/u/.local/bin:/usr/bin:/bin',
+        QODER_CONFIG_DIR: '/Users/u/.qoder',
+        HTTP_PROXY: 'http://127.0.0.1:7890',
+        BOTMUX_DAEMON_IPC_PORT: '19234',
+      },
+      mcpSocket: '/Users/u/.botmux/data/mcp.sock',
+    });
+
+    expect(env.HOME).toBe('/Users/u/.botmux/data/sandboxes/s1/clone/home');
+    expect(env.QODER_CONFIG_DIR).toBe('/Users/u/.botmux/data/sandboxes/s1/clone/home/.qoder');
+    expect(env.ATOMCODE_HOME).toBe('/Users/u/.botmux/data/sandboxes/s1/clone/home/.atomcode');
+    expect(env.CODEX_HOME).toBe('/Users/u/.botmux/data/sandboxes/s1/clone/home/.codex');
+    expect(env.TRAE_HOME).toBe('/Users/u/.botmux/data/sandboxes/s1/clone/home/.trae');
+    expect(env.PATH).toBe('/Users/u/.botmux/data/sandboxes/s1/shimbin:/Users/u/.local/bin:/usr/bin:/bin');
+    expect(env.HTTP_PROXY).toBe('http://127.0.0.1:7890');
+    expect(env.BOTMUX_DAEMON_IPC_PORT).toBe('19234');
+
+    // Simulating worker.ts `Object.assign(childEnv, sbx.env)` ensures a pre-existing
+    // host QODER_CONFIG_DIR is always redirected to the COW clone.
+    const childEnv: Record<string, string> = {
+      QODER_CONFIG_DIR: '/Users/u/custom-host-qoder',
+      QODER_PAT: 'pat-preserved',
+    };
+    Object.assign(childEnv, env);
+    expect(childEnv.QODER_CONFIG_DIR).toBe('/Users/u/.botmux/data/sandboxes/s1/clone/home/.qoder');
+    expect(childEnv.QODER_PAT).toBe('pat-preserved');
+  });
+
+  it('remapMacScratchCliArgs remaps qoder-runner --config-dir inside host HOME while preserving --qoder-bin and --cwd', () => {
+    expect(remapMacScratchCliArgs(
+      [
+        'qoder-runner.js',
+        '--qoder-bin', '/Users/u/.local/bin/qodercli',
+        '--config-dir', '/Users/u/.qoder',
+        '--cwd', '/Users/u/proj',
+        '--permission-mode', 'yolo',
+      ],
+      '/Users/u',
+      '/clone/home',
+    )).toEqual([
+      'qoder-runner.js',
+      '--qoder-bin', '/Users/u/.local/bin/qodercli',
+      '--config-dir', '/clone/home/.qoder',
+      '--cwd', '/Users/u/proj',
+      '--permission-mode', 'yolo',
+    ]);
+
+    // Binary living directly inside ~/.qoder/bin stays untouched while --config-dir remaps.
+    expect(remapMacScratchCliArgs(
+      [
+        'qoder-runner.js',
+        '--qoder-bin', '/Users/u/.qoder/bin/qodercli/qodercli-1.1.103',
+        '--config-dir', '/Users/u/.qoder/profile-a',
+      ],
+      '/Users/u',
+      '/clone/home',
+    )).toEqual([
+      'qoder-runner.js',
+      '--qoder-bin', '/Users/u/.qoder/bin/qodercli/qodercli-1.1.103',
+      '--config-dir', '/clone/home/.qoder/profile-a',
+    ]);
+
+    // Supports `--flag=value` syntax for both --config-dir and --data-dir.
+    expect(remapMacScratchCliArgs(
+      ['qoder-runner.js', '--config-dir=/Users/u/.qoder', '--data-dir=/Users/u/.atomcode'],
+      '/Users/u',
+      '/clone/home',
+    )).toEqual([
+      'qoder-runner.js',
+      '--config-dir=/clone/home/.qoder',
+      '--data-dir=/clone/home/.atomcode',
+    ]);
+
+    // Exact homeReal, sibling prefix collision, external dir, empty/relative/dangling edge cases.
+    expect(remapMacScratchCliArgs(
+      ['qoder-runner.js', '--config-dir', '/Users/u'],
+      '/Users/u',
+      '/clone/home',
+    )).toEqual(['qoder-runner.js', '--config-dir', '/clone/home']);
+
+    expect(remapMacScratchCliArgs(
+      ['qoder-runner.js', '--config-dir', '/Users/user2/.qoder'],
+      '/Users/u',
+      '/clone/home',
+    )).toEqual(['qoder-runner.js', '--config-dir', '/Users/user2/.qoder']);
+
+    expect(remapMacScratchCliArgs(
+      ['qoder-runner.js', '--config-dir', '/opt/custom-qoder'],
+      '/Users/u',
+      '/clone/home',
+    )).toEqual(['qoder-runner.js', '--config-dir', '/opt/custom-qoder']);
+
+    expect(remapMacScratchCliArgs(
+      ['qoder-runner.js', '--config-dir', '', '--data-dir', '.qoder', '--config-dir'],
+      '/Users/u',
+      '/clone/home',
+    )).toEqual(['qoder-runner.js', '--config-dir', '', '--data-dir', '.qoder', '--config-dir']);
+  });
+
+  it('remapMacScratchCliArgs handles symlinked and not-yet-existing host ~/.qoder paths on disk', () => {
+    const tmpRoot = realpathSync(mkdtempSync(pathJoin(tmpdir(), 'botmux-mac-scratch-qoder-')));
+    try {
+      const fakeHome = pathJoin(tmpRoot, 'home');
+      const cloneHome = pathJoin(tmpRoot, 'clone', 'home');
+      mkdirSync(fakeHome, { recursive: true });
+
+      // Missing host ~/.qoder still remaps cleanly into cloneHome/.qoder.
+      const missingQoder = pathJoin(fakeHome, '.qoder');
+      expect(remapMacScratchCliArgs(
+        ['qoder-runner.js', '--config-dir', missingQoder],
+        fakeHome,
+        cloneHome,
+      )).toEqual(['qoder-runner.js', '--config-dir', pathJoin(cloneHome, '.qoder')]);
+
+      // Existing host ~/.qoder referenced through a symlink canonicalizes and remaps.
+      mkdirSync(missingQoder, { recursive: true });
+      const symlinkAlias = pathJoin(tmpRoot, 'qoder-link');
+      symlinkSync(missingQoder, symlinkAlias);
+      expect(remapMacScratchCliArgs(
+        ['qoder-runner.js', '--config-dir', symlinkAlias],
+        fakeHome,
+        cloneHome,
+      )).toEqual(['qoder-runner.js', '--config-dir', pathJoin(cloneHome, '.qoder')]);
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('Seatbelt profile allows executing host ~/.qoder/bin (and ~/.local/bin symlink) while sealing writes to COW homeCloneRoot', () => {
+    const cloneHome = '/Users/u/.botmux/data/sandboxes/s1/clone/home';
+    const p = join(buildMacScratchProfile({
+      net: true,
+      authorityRootDenies: ['/Users/u/.botmux/data', '/Users/u/.botmux'],
+      writable: [cloneHome, '/Users/u/.botmux/data/sandboxes/s1/tmp', '/Users/u/.botmux/data/sandboxes/s1/outbox'],
+      fileDenyPaths: ['/Users/u/.botmux/bots.json', ...macLarkKeystoreDenies('/Users/u')],
+      // Even when ~/.local degrades to a write-sealed symlink, reading/following
+      // ~/.local/bin/qodercli -> ~/.qoder/bin/qodercli/qodercli-<ver> stays allowed.
+      fileWriteDenyPaths: ['/Users/u/.local'],
+    }));
+
+    expect(p).toContain('(allow default)');
+    expect(p).toContain('(allow process*)');
+    expect(p).toContain('(deny file-write*)');
+    // Host ~/.qoder and ~/.local are never read-denied (binary exec stays allowed),
+    // while writes to degraded ~/.local are write-denied.
+    expect(p).not.toContain('(deny file-read* (subpath "/Users/u/.qoder")');
+    expect(p).not.toContain('(deny file-read* (subpath "/Users/u/.local")');
+    expect(p).toContain('(deny file-write* (subpath "/Users/u/.local")');
+    // Cloned home (including cloneHome/.qoder and cloneHome/.qoder/bin) is reopened R+W after .botmux seal.
+    const sealBotmux = idx(p, '(deny file-read* (subpath "/Users/u/.botmux"))');
+    const allowCloneRead = idx(p, `(allow file-read* (subpath "${cloneHome}"))`);
+    const allowCloneWrite = idx(p, `(allow file-write* (subpath "${cloneHome}"))`);
+    expect(allowCloneRead).toBeGreaterThan(sealBotmux);
+    expect(allowCloneWrite).toBeGreaterThan(sealBotmux);
+    // Sealed ancestors retain metadata-read so realpath(QODER_CONFIG_DIR) succeeds.
+    expect(p).toContain('(allow file-read-metadata (literal "/Users/u/.botmux"))');
+    expect(p).toContain('(allow file-read-metadata (literal "/Users/u/.botmux/data/sandboxes/s1/clone"))');
   });
 });

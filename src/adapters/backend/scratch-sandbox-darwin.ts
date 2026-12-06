@@ -18,8 +18,8 @@
  *  - Only the subtrees/files a CLI must WRITE inside the home are replaced with
  *    real APFS clonefile copies (`cp -c`, clone-on-write: zero data blocks at
  *    copy time, only changed blocks allocate): the CLI data dirs
- *    (~/.claude, ~/.codex, ~/.trae, ~/.claude-runtime, ~/.cache), the home
- *    top-level regular dotfiles, and the working project.
+ *    (~/.atomcode, ~/.claude, ~/.codex, ~/.qoder, ~/.trae, ~/.claude-runtime),
+ *    the home top-level regular dotfiles, and the working project.
  *  - Writes that follow a plain symlink resolve to the real path, where the
  *    Seatbelt profile denies them (symlink resolution is enforced by the
  *    kernel sandbox — empirically verified across 11 symlink/hardlink cases).
@@ -66,10 +66,11 @@ const CLONE_TIMEOUT_BESTEFFORT_MS = 20_000;
 
 /** CLI state dirs cloned REQUIRED (fail-closed): sessions/auth/config of the
  *  supported CLIs must be writable COW for scratch to function. */
-const CORE_CLONE_HOME_DIRS = new Set([
+export const CORE_CLONE_HOME_DIRS: ReadonlySet<string> = new Set([
   '.atomcode',
   '.claude',
   '.codex',
+  '.qoder',
   '.trae',
   '.trae-cn',
   '.claude-runtime',
@@ -362,26 +363,119 @@ export type MacScratchPrepareResult =
   | { ok: true; spawn: MacScratchSandboxSpawn }
   | { ok: false; failure: ScratchFailure };
 
+export type MacScratchHomeDirPolicy =
+  | 'authority-seal'
+  | 'clone-core'
+  | 'clone-besteffort'
+  | 'symlink-write-seal';
+
+/** Classify a top-level real directory under host HOME for the macOS scratch
+ *  symlink-farm + selective APFS clone layout. Pure so Linux CI can verify
+ *  precedence (authority root > never-clone > core CLI dir > best-effort > symlink). */
+export function classifyMacScratchHomeDir(
+  name: string,
+  realEntry: string,
+  authorityRoots: ReadonlySet<string>,
+): MacScratchHomeDirPolicy {
+  if (authorityRoots.has(realEntry)) return 'authority-seal';
+  if (NEVER_CLONE_HOME_DIRS.has(name)) return 'symlink-write-seal';
+  if (name.startsWith('.')) {
+    if (CORE_CLONE_HOME_DIRS.has(name)) return 'clone-core';
+    if (BEST_EFFORT_CLONE_DIRS.has(name)) return 'clone-besteffort';
+    return 'symlink-write-seal';
+  }
+  return 'symlink-write-seal';
+}
+
+export interface BuildMacScratchEnvInput {
+  homeCloneRoot: string;
+  tmp: string;
+  dataDir: string;
+  outbox: string;
+  shimBin: string;
+  hostEnv?: NodeJS.ProcessEnv;
+  mcpSocket?: string;
+}
+
+/** Build the child environment overlay for a macOS scratch sandbox spawn.
+ *  Always overrides CLI home env vars (`ATOMCODE_HOME`, `CODEX_HOME`,
+ *  `QODER_CONFIG_DIR`, `TRAE_HOME`) to their COW clone paths so pre-existing
+ *  host values never redirect writes back to the real `$HOME`. */
+export function buildMacScratchEnv(input: BuildMacScratchEnvInput): Record<string, string> {
+  const hostEnv = input.hostEnv ?? process.env;
+  const env: Record<string, string> = {
+    HOME: input.homeCloneRoot,
+    TMPDIR: input.tmp,
+    TMP: input.tmp,
+    TEMP: input.tmp,
+    ATOMCODE_HOME: join(input.homeCloneRoot, '.atomcode'),
+    CODEX_HOME: join(input.homeCloneRoot, '.codex'),
+    QODER_CONFIG_DIR: join(input.homeCloneRoot, '.qoder'),
+    TRAE_HOME: join(input.homeCloneRoot, '.trae'),
+    SESSION_DATA_DIR: input.dataDir,
+    BOTMUX_SEND_RELAY: input.outbox,
+    PATH: [input.shimBin, hostEnv.PATH ?? ''].filter(Boolean).join(':'),
+  };
+  if (hostEnv.BOTMUX_DAEMON_IPC_PORT) env.BOTMUX_DAEMON_IPC_PORT = hostEnv.BOTMUX_DAEMON_IPC_PORT;
+  if (input.mcpSocket) {
+    env[MCP_GATEWAY_SOCKET_ENV] = input.mcpSocket;
+    env[MCP_GATEWAY_REQUIRED_ENV] = '1';
+  }
+  for (const k of PROXY_ENV_KEYS) {
+    const v = hostEnv[k];
+    if (typeof v === 'string' && v) env[k] = v;
+  }
+  for (const k of CA_BUNDLE_ENV_KEYS) {
+    const v = hostEnv[k];
+    if (typeof v === 'string' && v) env[k] = v;
+  }
+  return env;
+}
+
+const REMAPPED_CLI_DIR_FLAGS = new Set([
+  '--data-dir',
+  '--config-dir',
+]);
+
 /**
- * Remap runner `--data-dir` arguments pointing under host HOME into the COW clone
- * so scratch sessions (e.g. AtomCode) write state/mcp.json inside the clone rather
- * than hitting Seatbelt denies on real host `$HOME/.atomcode`.
+ * Remap runner `--data-dir` (AtomCode) and `--config-dir` (Qoder CLI)
+ * arguments pointing under host HOME into the COW clone so scratch sessions
+ * write state/config inside the clone rather than hitting Seatbelt denies on
+ * real host `$HOME/.atomcode` or `$HOME/.qoder`.
  */
 export function remapMacScratchCliArgs(
   cliArgs: readonly string[],
   homeReal: string,
   homeCloneRoot: string,
 ): string[] {
+  const normalizedHome = canonical(homeReal);
+  const homePrefix = normalizedHome.endsWith(sep) ? normalizedHome : `${normalizedHome}${sep}`;
+  const remapPath = (rawPath: string): string => {
+    if (!rawPath || !isAbsolute(rawPath)) return rawPath;
+    const val = canonical(rawPath);
+    if (val === normalizedHome) return homeCloneRoot;
+    if (val.startsWith(homePrefix)) {
+      return join(homeCloneRoot, val.slice(homePrefix.length));
+    }
+    return rawPath;
+  };
+
   const remapped = [...cliArgs];
-  for (let i = 0; i < remapped.length - 1; i++) {
-    if (remapped[i] === '--data-dir') {
-      const val = canonical(remapped[i + 1]);
-      if (val === homeReal) {
-        remapped[i + 1] = homeCloneRoot;
-      } else if (val.startsWith(`${homeReal}${sep}`)) {
-        remapped[i + 1] = join(homeCloneRoot, val.slice(homeReal.length + 1));
+  for (let i = 0; i < remapped.length; i++) {
+    const arg = remapped[i]!;
+    if (REMAPPED_CLI_DIR_FLAGS.has(arg)) {
+      if (i + 1 < remapped.length) {
+        remapped[i + 1] = remapPath(remapped[i + 1]!);
+        i++;
       }
-      i++;
+      continue;
+    }
+    for (const flag of REMAPPED_CLI_DIR_FLAGS) {
+      const prefix = `${flag}=`;
+      if (arg.startsWith(prefix)) {
+        remapped[i] = `${prefix}${remapPath(arg.slice(prefix.length))}`;
+        break;
+      }
     }
   }
   return remapped;
@@ -537,31 +631,26 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
     }
 
     if (ent.isDirectory()) {
-      if (authorityRoots.has(realEntry)) {
-        // Credential root: symlink + real-path seal (read+write in profile).
-        symlinkEntry(realEntry, linkInClone);
-      } else if (NEVER_CLONE_HOME_DIRS.has(name)) {
-        // Known TCC/virtual: read-native symlink, write-sealed.
-        symlinkEntry(realEntry, linkInClone);
-        degradedWriteDeny.add(realEntry);
-      } else if (name.startsWith('.')) {
-        // Core CLI state dirs = required (fail-closed); a couple of user-config
-        // dirs = bounded best-effort; ALL OTHER dot-dirs (caches, package
-        // managers, toolchains, history trees) are read-native symlinks with a
-        // write seal — cloning them on a real account costs minutes and huge
-        // metadata for no isolation benefit.
-        if (CORE_CLONE_HOME_DIRS.has(name)) {
+      switch (classifyMacScratchHomeDir(name, realEntry, authorityRoots)) {
+        case 'authority-seal':
+          // Credential root: symlink + real-path seal (read+write in profile).
+          symlinkEntry(realEntry, linkInClone);
+          break;
+        case 'clone-core':
+          // Core CLI state dirs = required (fail-closed).
           cloneOrDegrade(realEntry, linkInClone, 'core');
-        } else if (BEST_EFFORT_CLONE_DIRS.has(name)) {
+          break;
+        case 'clone-besteffort':
+          // User-config dirs = bounded best-effort.
           cloneOrDegrade(realEntry, linkInClone, 'besteffort');
-        } else {
+          break;
+        case 'symlink-write-seal':
+          // Known TCC/virtual, non-core dot-dirs (caches, package managers,
+          // toolchains, history trees), and non-dot dirs (Library/Documents/
+          // Desktop…): read-native symlink with a write seal.
           symlinkEntry(realEntry, linkInClone);
           degradedWriteDeny.add(realEntry);
-        }
-      } else {
-        // Non-dot dirs (Library/Documents/Desktop…): read-native, write sealed.
-        symlinkEntry(realEntry, linkInClone);
-        degradedWriteDeny.add(realEntry);
+          break;
       }
       continue;
     }
@@ -617,19 +706,6 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
   chmodSync(shim, 0o755);
 
   // ── 4. env ─────────────────────────────────────────────────────────────────
-  const env: Record<string, string> = {
-    HOME: homeCloneRoot,
-    TMPDIR: tmp,
-    TMP: tmp,
-    TEMP: tmp,
-    ATOMCODE_HOME: join(homeCloneRoot, '.atomcode'),
-    CODEX_HOME: join(homeCloneRoot, '.codex'),
-    TRAE_HOME: join(homeCloneRoot, '.trae'),
-    SESSION_DATA_DIR: dataDir,
-    BOTMUX_SEND_RELAY: outbox,
-    PATH: [shimBin, process.env.PATH ?? ''].filter(Boolean).join(':'),
-  };
-  if (process.env.BOTMUX_DAEMON_IPC_PORT) env.BOTMUX_DAEMON_IPC_PORT = process.env.BOTMUX_DAEMON_IPC_PORT;
   let sandboxMcpSocket: string | undefined;
   if (opts.mcpGatewaySocketPath) {
     try {
@@ -637,12 +713,14 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
       if (lstatSync(socketPath).isSocket()) sandboxMcpSocket = socketPath;
     } catch { /* absent → MCP unavailable */ }
   }
-  if (sandboxMcpSocket) {
-    env[MCP_GATEWAY_SOCKET_ENV] = sandboxMcpSocket;
-    env[MCP_GATEWAY_REQUIRED_ENV] = '1';
-  }
-  for (const k of PROXY_ENV_KEYS) { const v = process.env[k]; if (typeof v === 'string' && v) env[k] = v; }
-  for (const k of CA_BUNDLE_ENV_KEYS) { const v = process.env[k]; if (typeof v === 'string' && v) env[k] = v; }
+  const env = buildMacScratchEnv({
+    homeCloneRoot,
+    tmp,
+    dataDir,
+    outbox,
+    shimBin,
+    mcpSocket: sandboxMcpSocket,
+  });
 
   // ── 5. Seatbelt profile ─────────────────────────────────────────────────────
   // Three-stage sealing (empirically validated on Mac): secret/authority roots
