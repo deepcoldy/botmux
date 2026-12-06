@@ -856,8 +856,12 @@ describe('qoder-runner', () => {
     expect(cancelledCotEntries.some(e => e.kind === 'thinking' && e.text === '挂起前的思考。')).toBe(true);
     expect(cancelledCotEntries.some(e => e.kind === 'tool_call' && e.id === 'tc-hang' && e.name === 'bash')).toBe(true);
     expect(cancelledCotEntries.some(e => e.kind === 'tool_result' && e.id === 'tc-hang')).toBe(false);
-    expect(cancelledCotEntries.some(e => e.kind === 'thinking' && e.text === '未到边界的尾部思考')).toBe(false);
-    expect(cancelledCotEntries.some(e => e.kind === 'thinking' && e.text === '取消后晚到的泄露思考。')).toBe(false);
+    // Exact-entry negatives miss the collector coalescing a held tail with a
+    // late chunk into one merged entry; assert the forbidden boundary text is
+    // absent from the whole wire payload of the cancelled turn.
+    const cancelledCotWire = JSON.stringify(cancelledCotEntries);
+    expect(cancelledCotWire).not.toContain('未到边界的尾部思考');
+    expect(cancelledCotWire).not.toContain('取消后晚到的泄露思考');
 
     // Follow-up turn starts a fresh generation via beginTurn() and streams CoT cleanly.
     r.sendFrame({ type: 'prompt', text: 'cot-rich', turnId: 'turn-after-cancel-cot', dispatchAttempt: 1 });
@@ -884,7 +888,8 @@ describe('qoder-runner', () => {
       .filter(m => m.kind === 'cot' && m.payload.turnId === 'turn-budget-cot')
       .flatMap(m => m.payload.entries as Array<Record<string, unknown>>);
     expect(budgetCotEntries.some(e => e.kind === 'tool_result' && e.id === 'tc-hang')).toBe(false);
-    expect(budgetCotEntries.some(e => e.kind === 'thinking' && e.text === '未到边界的尾部思考')).toBe(false);
+    // Substring check also catches a buffered tail coalesced into a flush entry.
+    expect(JSON.stringify(budgetCotEntries)).not.toContain('未到边界的尾部思考');
   });
 
   it('keeps CoT clean across /compact and strips invalid whitespace turnId / negative dispatchAttempt from cot envelopes', async () => {
