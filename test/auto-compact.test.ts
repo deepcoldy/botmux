@@ -985,7 +985,7 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     expect(vi.getTimerCount()).toBe(1);
   });
 
-  it('reclassifyHoldForRecovery keeps the hold active but makes it prompt_ready-releasable (R13 P2-1)', () => {
+  it('reclassifyHoldForRecovery keeps the hold active and bars the failed episode ready until a new recovery episode (R13 P2-1, R15 P2-3)', () => {
     const h = makeTeardownHarness();
     h.coordinator.holdArm('s1', 'upgrade', 1, 'settled', 7);
     // Intermediate prompt_ready cannot clear the verification-gated hold.
@@ -995,10 +995,41 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     // Late idle stays blocked while the hold remains active.
     h.coordinator.observe(h.observation);
     expect(vi.getTimerCount()).toBe(1); // hold TTL
-    // The subsequent ordinary recovery restart's prompt_ready releases.
-    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1, 7)).toBe(true);
+    // The FAILED episode's own late prompt_ready must not release the hold.
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1, 7)).toBe(false);
     h.coordinator.observe(h.observation);
     expect(vi.getTimerCount()).toBe(1);
+    // A new recovery /restart opens episode 8; its begin replaces the hold.
+    h.coordinator.holdArm('s1', 'restart-begin:cli_restart:recovery', 1, 'prompt_ready', 8);
+    // The failed episode's stale ready is now episode-mismatched.
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1, 7)).toBe(false);
+    // The new recovery episode's prompt_ready releases and arms the debounce.
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1, 8)).toBe(true);
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it('cross-worker generation release supersedes worker-local episode tokens (R15 review 6210105032 P2-2)', () => {
+    const h = makeTeardownHarness();
+    // Old worker gen4 owns a prompt_ready hold with its worker-local episode 10.
+    h.coordinator.holdArm('s1', 'restart-begin:cli_restart:A', 4, 'prompt_ready', 10);
+    // Cold refork replacement is worker gen5 with a fresh local episode 0:
+    // episode counters are per-process, so the newer generation supersedes.
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 5, 0)).toBe(true);
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(1); // debounce armed; hold TTL cleared
+    // Same-generation consecutive restarts still enforce episode ownership.
+    h.coordinator.holdArm('s2', 'restart-begin:B', 7, 'prompt_ready', 20);
+    expect(h.coordinator.releaseArmHold('s2', 'prompt_ready', 7, 19)).toBe(false);
+    expect(h.coordinator.releaseArmHold('s2', 'prompt_ready', 7, 20)).toBe(true);
+    // An older worker generation cannot release a newer hold (monotonic fence).
+    h.coordinator.holdArm('s3', 'restart-begin:C', 9, 'prompt_ready', 30);
+    expect(h.coordinator.releaseArmHold('s3', 'prompt_ready', 8, 30)).toBe(false);
+    // Cross-generation release also clears a failed-reclassify barrier owned
+    // by the dead worker: the replacement worker is a fresh incarnation.
+    h.coordinator.holdArm('s4', 'upgrade', 4, 'settled', 10);
+    expect(h.coordinator.reclassifyHoldForRecovery('s4', 4, 10)).toBe(true);
+    expect(h.coordinator.releaseArmHold('s4', 'prompt_ready', 5, 0)).toBe(true);
   });
 
   it('stale episode verified settled cannot release the current settled hold (R14 review 6209964262)', () => {
@@ -1024,10 +1055,14 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     expect(h.coordinator.reclassifyHoldForRecovery('s1', 1, 10)).toBe(false);
     // Hold stays verification-gated: prompt_ready release still denied.
     expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1, 11)).toBe(false);
-    // Current episode's failed terminal reclassifies to recovery class.
+    // Current episode's failed terminal reclassifies to recovery class and
+    // arms the failed-episode ready barrier.
     expect(h.coordinator.reclassifyHoldForRecovery('s1', 1, 11)).toBe(true);
-    // The subsequent recovery restart's prompt_ready now releases.
-    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1, 11)).toBe(true);
+    // The failed episode's own prompt_ready is barred (R15 P2-3).
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1, 11)).toBe(false);
+    // A new recovery episode begins (replaces the hold) and its ready releases.
+    h.coordinator.holdArm('s1', 'restart-begin:cli_restart:recovery', 1, 'prompt_ready', 12);
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1, 12)).toBe(true);
   });
 });
 
@@ -1473,24 +1508,41 @@ describe('auto-compact unattended worker write gate', () => {
     expect(workerPool).toContain('callbacks?.onCliReady?.(');
     expect(workerPool).toContain('callbacks?.onCliRestartSettled?.(');
     expect(worker).toContain("type: 'cli_restart_settled'");
-    // Episode correlation: worker stamps cliSpawnGeneration on begin/ready;
-    // the pool routes episode/cliGeneration to the daemon callbacks; the
-    // daemon rolls back holds when a restart attempt aborts to start.
-    expect(worker).toContain('episode: cliSpawnGeneration');
+    // Episode correlation (R16): begin/ready/settled share a STABLE restart
+    // episode token minted once per episode (restartEpisodeSeq), NOT the
+    // per-spawn cliSpawnGeneration that keeps bumping during kill/spawn.
+    expect(worker).toContain('let restartEpisodeSeq = 0;');
+    expect(worker).toContain('let activeRestartEpisode = 0;');
+    expect(worker).toContain('const restartEpisode = ++restartEpisodeSeq;');
+    expect(worker).toContain('const upgradeEpisode = ++restartEpisodeSeq;');
+    expect(worker).toContain("reason: `cli_restart:${reason}`, episode: restartEpisode");
+    expect(worker).toContain("reason: 'codex_auto_upgrade', episode: upgradeEpisode");
+    expect(worker).toContain("reason: `codex_auto_upgrade_restore_pass_${pass}`, episode: upgradeEpisode");
+    expect(worker.split('episode: activeRestartEpisode').length - 1).toBe(3); // three prompt_ready sites
+    // cliGeneration (spawn counter) is still stamped on every ready for fences.
     expect(worker).toContain('cliGeneration: cliSpawnGeneration');
+    expect(types).toContain('episode?: number;');
     expect(workerPool).toContain('episode: (msg as { episode?: number }).episode');
-    expect(workerPool).toContain('cliGeneration: msg.cliGeneration');
+    expect(workerPool).toContain('cliGeneration: msg.cliGeneration, episode: msg.episode');
+    expect(workerPool).toContain('context: { workerGeneration: number; cliGeneration?: number; episode?: number }');
+    // Daemon prompt_ready release correlates with the stable episode token.
+    expect(daemon).toContain("'prompt_ready',\n        context.workerGeneration,\n        context.episode,");
     // R15: cli_restart_settled carries the same episode ownership through the
     // type union, both worker terminals, pool routing/context and every daemon
     // release/reclassify call (not only prompt_ready).
     expect(types).toContain("| { type: 'cli_restart_settled'; outcome: 'verified_ready' | 'failed' | 'aborted' | 'superseded'; reason?: string; episode?: number }");
-    expect(worker).toContain("type: 'cli_restart_settled', outcome: 'verified_ready', reason: 'codex_auto_upgrade', episode: cliSpawnGeneration");
-    expect(worker).toContain("type: 'cli_restart_settled', outcome: 'failed', reason: 'codex_auto_upgrade', episode: cliSpawnGeneration");
+    expect(worker).toContain("type: 'cli_restart_settled', outcome: 'verified_ready', reason: 'codex_auto_upgrade', episode: upgradeEpisode");
+    expect(worker).toContain("type: 'cli_restart_settled', outcome: 'failed', reason: 'codex_auto_upgrade', episode: upgradeEpisode");
     expect(workerPool).toContain('outcome: string; reason?: string; episode?: number');
     expect(workerPool).toContain('const settled = msg as { outcome?: string; reason?: string; episode?: number };');
     expect(workerPool).toContain('episode: settled.episode,');
     expect(daemon.split("'settled',\n          context.workerGeneration,\n          context.episode,").length - 1).toBe(2);
     expect(daemon).toContain('reclassifyHoldForRecovery(\n          ds.session.sessionId,\n          context.workerGeneration,\n          context.episode,');
+    // Coordinator state machine: failed reclassify bars the failed episode's
+    // own ready; cross-generation release supersedes local episode tokens.
+    const autoCompact = readFileSync(new URL('../src/core/auto-compact.ts', import.meta.url), 'utf8');
+    expect(autoCompact).toContain('recoveryAwaitNewEpisode');
+    expect(autoCompact).toContain('episodeTokenMatchesHold');
     expect(daemon).toContain('onSessionRestartAborted(ds, context)');
     expect(daemon).toContain('reclassifyHoldForRecovery(');
     expect(workerPool).toContain('callbacks?.onSessionRestartAborted?.(');

@@ -2035,10 +2035,12 @@ export interface WorkerPoolCallbacks {
   ) => void | Promise<void>;
   /** The replacement CLI of an in-worker restart reached prompt_ready (the
    *  authoritative readiness edge). The daemon releases any restart-window
-   *  hold so the new CLI's first idle observation can arm maintenance. */
+   *  hold so the new CLI's first idle observation can arm maintenance.
+   *  `episode` is the stable restart-episode token shared with begin/settled;
+   *  `cliGeneration` is the per-spawn counter (not used for hold ownership). */
   onCliReady?: (
     ds: DaemonSession,
-    context: { workerGeneration: number; cliGeneration?: number },
+    context: { workerGeneration: number; cliGeneration?: number; episode?: number },
   ) => void;
   /** A worker-side restart episode reached a terminal state (Codex
    *  auto-upgrade verified-ready after runtime/thread/convergence checks).
@@ -31814,7 +31816,7 @@ function setupWorkerHandlers(
         // authoritative replacement-ready edge. The case guard above ensures
         // this is the current worker/generation.
         try {
-          callbacks?.onCliReady?.(ds, { workerGeneration, cliGeneration: msg.cliGeneration });
+          callbacks?.onCliReady?.(ds, { workerGeneration, cliGeneration: msg.cliGeneration, episode: msg.episode });
         } catch (hookError) {
           logger.warn(`[${t}] cli-ready callback failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
         }

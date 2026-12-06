@@ -3311,12 +3311,13 @@ export type WorkerToDaemonBase =
    *  suppresses `claude_exit` and keeps the daemon workerGeneration (shared
    *  `restartCliProcess` callers, Codex auto-upgrade). The daemon tears down
    *  stale auto-compact arms via the restart-begin callback. */
-  | { type: 'cli_restart_begin'; reason?: string; /** Worker-local CLI incarnation (cliSpawnGeneration) after the teardown increment. */ episode?: number }
+  | { type: 'cli_restart_begin'; reason?: string; /** Stable restart-episode token minted once for this begin→ready/settled sequence (NOT the per-spawn cliSpawnGeneration). */ episode?: number }
   /** Worker-side restart episode reached its verified terminal (Codex
    *  auto-upgrade fully verified after all restore passes). The daemon releases
    *  verification-gated restart holds; ordinary restarts release on prompt_ready.
-   *  `episode` is the worker-local cliSpawnGeneration of the terminating
-   *  episode, so a stale episode's settled cannot release a newer hold. */
+   *  `episode` is the stable restart-episode token shared with that episode's
+   *  begin/ready (invariant across kill/spawn counter increments); a stale
+   *  episode's settled cannot release a newer hold within one worker generation. */
   | { type: 'cli_restart_settled'; outcome: 'verified_ready' | 'failed' | 'aborted' | 'superseded'; reason?: string; episode?: number }
   | {
     type: 'claude_exit';
@@ -3353,10 +3354,15 @@ export type WorkerToDaemonBase =
     }
   | {
       type: 'prompt_ready';
-      /** Worker-local CLI incarnation (cliSpawnGeneration) that produced this
-       *  ready edge; lets the daemon correlate release with the right restart
-       *  episode when several in-worker restarts share one daemon generation. */
+      /** Worker-local CLI spawn counter (increments on every kill/spawn,
+       *  including retries inside one restart sequence); telemetry/fences. */
       cliGeneration?: number;
+      /** Stable restart-episode token minted once per begin→kill/spawn→
+       *  ready/settled sequence and carried unchanged by that episode's IPC.
+       *  The daemon matches it against the restart hold only within one
+       *  workerGeneration; across worker replacements the generation fence
+       *  supersedes local tokens. 0/absent means an initial worker boot. */
+      episode?: number;
       /** Set ONLY by PTY adapters without an explicit turn_terminal producer
        *  (e.g. Antigravity in default mode) when a started turn finishes at
        *  an idle prompt and releases active turn authority. */

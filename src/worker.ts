@@ -3062,6 +3062,15 @@ function refreshActiveRuntimeContract(): void {
   void publishRuntimeContract(active);
 }
 let cliSpawnGeneration = 0;
+/** Stable identity of one restart EPISODE: a single begin → kill/spawn →
+ *  ready/settled sequence. `cliSpawnGeneration` bumps on every spawn attempt
+ *  inside that sequence (observed begin=2 → ready=4), so it cannot correlate
+ *  the episode's IPC. This token is minted once at episode start and carried
+ *  unchanged by the episode's begin/ready/settled messages. Worker-local; the
+ *  daemon enforces equality only within one workerGeneration and lets a newer
+ *  worker generation supersede it. 0 = initial worker boot (no restart). */
+let restartEpisodeSeq = 0;
+let activeRestartEpisode = 0;
 /** The pane is a launch layer. Keep it out of CLI lineage even after a
  * same-generation payload becomes available. */
 let deferredNativeRelayOwnership: { generation: number; panePid?: number; payloadPid?: number } | undefined;
@@ -5355,6 +5364,11 @@ async function autoUpgradeCodex(target: CodexExecutable, running: CodexProcess[]
   cliRestartInProgress = true;
   restartWindowLaunch = undefined;
   rawInputRestartGate = true;
+  // One stable episode for the whole upgrade including every restore pass:
+  // each pass bumps cliSpawnGeneration (spawn lineage) but the begin/settled
+  // correlation token stays the upgrade episode.
+  const upgradeEpisode = ++restartEpisodeSeq;
+  activeRestartEpisode = upgradeEpisode;
   cliSpawnGeneration++;
   intentionalRestartBackend = backend!;
   // This upgrade has its own teardown (does not funnel through
@@ -5362,7 +5376,7 @@ async function autoUpgradeCodex(target: CodexExecutable, running: CodexProcess[]
   // stale maintenance arms before the old retry can fire during restoring.
   // Inline process.send (not the module `send` helper) so the AST-extracted
   // function harnesses that evaluate autoUpgradeCodex standalone stay self-contained.
-  try { process.send?.({ type: 'cli_restart_begin', reason: 'codex_auto_upgrade', episode: cliSpawnGeneration }); } catch { /* IPC unavailable */ }
+  try { process.send?.({ type: 'cli_restart_begin', reason: 'codex_auto_upgrade', episode: upgradeEpisode }); } catch { /* IPC unavailable */ }
   // What EVERY restore pass of this upgrade inherits — the first one and any
   // launch-config convergence pass alike. A convergence pass is not an
   // ordinary restart: it must keep the upgrade's guarantees, or it would undo
@@ -5413,7 +5427,7 @@ async function autoUpgradeCodex(target: CodexExecutable, running: CodexProcess[]
     // the daemon cancels the arm that a replacement's idle observation may
     // have re-armed during the previous ready window. Inline process.send
     // keeps the AST-extracted autoUpgradeCodex harness self-contained.
-    try { process.send?.({ type: 'cli_restart_begin', reason: `codex_auto_upgrade_restore_pass_${pass}`, episode: cliSpawnGeneration }); } catch { /* IPC unavailable */ }
+    try { process.send?.({ type: 'cli_restart_begin', reason: `codex_auto_upgrade_restore_pass_${pass}`, episode: upgradeEpisode }); } catch { /* IPC unavailable */ }
     await Promise.race([
       Promise.resolve(oldBackend.destroySession?.()),
       new Promise<never>((_, reject) => {
@@ -5497,7 +5511,7 @@ async function autoUpgradeCodex(target: CodexExecutable, running: CodexProcess[]
     cliRestartInProgress = false;
     // Verified-ready terminal (runtime/thread identity and convergence passes
     // all passed): release the verification-gated restart hold in the daemon.
-    try { process.send?.({ type: 'cli_restart_settled', outcome: 'verified_ready', reason: 'codex_auto_upgrade', episode: cliSpawnGeneration }); } catch { /* IPC unavailable */ }
+    try { process.send?.({ type: 'cli_restart_settled', outcome: 'verified_ready', reason: 'codex_auto_upgrade', episode: upgradeEpisode }); } catch { /* IPC unavailable */ }
     adoptPendingLaunchConvergence();
     // A restart merged into the upgrade window was held until now (the prompt
     // edge alone proves nothing before runtime/thread/settings verification).
@@ -5531,7 +5545,7 @@ async function autoUpgradeCodex(target: CodexExecutable, running: CodexProcess[]
     // prompt_ready hold. (Mid-pass verification failures throw into this same
     // terminal catch; the per-pass begin notifications re-set holds only for
     // passes that actually start.)
-    try { process.send?.({ type: 'cli_restart_settled', outcome: 'failed', reason: 'codex_auto_upgrade', episode: cliSpawnGeneration }); } catch { /* IPC unavailable */ }
+    try { process.send?.({ type: 'cli_restart_settled', outcome: 'failed', reason: 'codex_auto_upgrade', episode: upgradeEpisode }); } catch { /* IPC unavailable */ }
     throw error;
   } finally {
     replacementSpawnInProgress = false;
@@ -9500,7 +9514,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         // Recovery still has to drain a following queued compact. Reopen the
         // daemon's compact-button fence only when no such command remains.
         if (!minimaxCompactQueueSuppressesPromptReady(lastInitConfig?.cliId, pendingRawInputs)) {
-          send({ type: 'prompt_ready', cliGeneration: cliSpawnGeneration });
+          send({ type: 'prompt_ready', cliGeneration: cliSpawnGeneration, episode: activeRestartEpisode });
         }
         // A queued command owns isFlushing until its caller's finally runs.
         // With no native idle edge after rejection, admitted follower messages
@@ -34283,7 +34297,7 @@ function settleRestartAttemptOnReady(
     const supersededInProcess = !!liveProcess && !!observer && observer.bindingId !== liveProcess.bindingId;
     if ((opts.republishPromptReady || supersededInProcess)
       && !minimaxCompactQueueSuppressesPromptReady(lastInitConfig?.cliId, pendingRawInputs)) {
-      send({ type: 'prompt_ready', cliGeneration: cliSpawnGeneration }, liveProcess);
+      send({ type: 'prompt_ready', cliGeneration: cliSpawnGeneration, episode: activeRestartEpisode }, liveProcess);
     }
     send({
       type: 'restart_result',
@@ -34869,6 +34883,7 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
     send({
       type: 'prompt_ready',
       cliGeneration: cliSpawnGeneration,
+      episode: activeRestartEpisode,
       ...(settledPromptTurn ? { settledTurn: settledPromptTurn } : {}),
       ...(displacedPromptTurns.length ? { displacedTurns: displacedPromptTurns } : {}),
     });
@@ -51266,6 +51281,11 @@ async function restartCliProcess(
   // Invalidate queued/deferred callbacks before async teardown begins. Waiting
   // until killCli/spawnCli would leave a window where an old timer can mutate
   // the next durable attempt while destroySession is still awaiting.
+  // Mint the stable restart-episode token BEFORE the spawn counter bumps:
+  // cliSpawnGeneration increments again during kill/spawn, but every IPC of
+  // this begin→ready/settled sequence must share the same episode identity.
+  const restartEpisode = ++restartEpisodeSeq;
+  activeRestartEpisode = restartEpisode;
   cliSpawnGeneration += 1;
   failPendingAtomcodeControlRequests('unavailable');
   // Authorization is always generation-scoped: an unrelated later restart drops it.
@@ -51300,7 +51320,7 @@ async function restartCliProcess(
   // daemon for this in-worker CLI restart; notify it so stale auto-compact
   // arms are torn down by the unchanged daemon generation. Inline
   // process.send keeps AST-extracted restartCliProcess harnesses self-contained.
-  try { process.send?.({ type: 'cli_restart_begin', reason: `cli_restart:${reason}`, episode: cliSpawnGeneration }); } catch { /* IPC unavailable */ }
+  try { process.send?.({ type: 'cli_restart_begin', reason: `cli_restart:${reason}`, episode: restartEpisode }); } catch { /* IPC unavailable */ }
   // Tier-2 guard: 2nd consecutive in-worker restart forces FRESH. Tier-1
   // adapter probing is still re-run on every spawn. skipRestartBudget（角色
   // 切换的 cwd-move respawn）不计入：那是用户主动迁移不是崩溃恢复，计进去

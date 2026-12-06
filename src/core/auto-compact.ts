@@ -360,9 +360,16 @@ interface AutoCompactState {
      *  release and teardown tokens must match it (monotonic supersession for
      *  newer begins). */
     ownerGeneration?: number;
-    /** Worker-local CLI incarnation token (cliSpawnGeneration) for same-daemon-
-     *  generation consecutive restarts; ready releases must match it. */
+    /** Stable worker-local restart-episode token (minted once per
+     *  begin→ready/settled sequence, invariant across spawn-counter bumps) for
+     *  same-daemon-worker-generation consecutive restarts; release edges must
+     *  match it. Across worker generations the owner fence supersedes it. */
     episodeToken?: number;
+    /** Set when a terminal-failed upgrade hold is reclassified to
+     *  prompt_ready: the FAILED episode's own late prompt_ready must not
+     *  release it. The hold stays blocking until a new recovery episode's
+     *  restart-begin replaces it (or TTL/cancel/worker-exit clears it). */
+    recoveryAwaitNewEpisode?: boolean;
     /** 'prompt_ready' holds release on the replacement prompt_ready (ordinary
      *  restarts); 'settled' holds (Codex auto-upgrade with post-prompt
      *  runtime/thread verification) release only on the verified settled edge. */
@@ -530,8 +537,10 @@ export class AutoCompactCoordinator {
   /**
    * Reclassify a terminal-failed upgrade hold from verification-gated
    * ('settled') to an ordinary recovery hold ('prompt_ready') WITHOUT clearing
-   * it: late idle observations stay blocked, and the subsequent recovery
-   * /restart's prompt_ready can release. Owner/episode must match.
+   * it: late idle observations stay blocked. The failed episode's own late
+   * prompt_ready is barred by {@link AutoCompactState.restartHold.recoveryAwaitNewEpisode};
+   * only a subsequent recovery /restart's begin (which replaces the hold with
+   * a fresh episode token) opens the release path. Owner/episode must match.
    */
   reclassifyHoldForRecovery(sessionId: string, ownerGeneration?: number, episodeToken?: number): boolean {
     const state = this.states.get(sessionId);
@@ -539,10 +548,31 @@ export class AutoCompactCoordinator {
     if (!hold || hold.releaseOn !== 'settled') return false;
     if (ownerGeneration !== undefined && hold.ownerGeneration !== undefined
       && ownerGeneration !== hold.ownerGeneration) return false;
-    if (episodeToken !== undefined && hold.episodeToken !== undefined
-      && episodeToken !== hold.episodeToken) return false;
+    if (!this.episodeTokenMatchesHold(hold, ownerGeneration, episodeToken)) return false;
     hold.releaseOn = 'prompt_ready';
+    hold.recoveryAwaitNewEpisode = true;
     return true;
+  }
+
+  /**
+   * Episode-token ownership. Episode tokens are worker-local ids, so equality
+   * is enforced only within one daemon worker generation: when the release
+   * edge carries a NEWER worker generation (cold refork), the monotonic owner
+   * fence already proves supersession and the replacement worker's local token
+   * (often restarted at 0) must not be compared with the old worker's token.
+   * A missing token on either side (legacy/daemon-side begin) skips the check.
+   */
+  private episodeTokenMatchesHold(
+    hold: NonNullable<AutoCompactState['restartHold']>,
+    ownerGeneration: number | undefined,
+    episodeToken: number | undefined,
+  ): boolean {
+    if (episodeToken === undefined || hold.episodeToken === undefined) return true;
+    if (ownerGeneration !== undefined && hold.ownerGeneration !== undefined
+      && ownerGeneration !== hold.ownerGeneration) {
+      return true;
+    }
+    return episodeToken === hold.episodeToken;
   }
 
   /** Clear the hold and its backstop timer; returns whether a hold was cleared. */
@@ -578,7 +608,13 @@ export class AutoCompactCoordinator {
    * Release a restart hold at the matching edge. `mode` selects the release
    * class; `ownerGeneration` must be at least the hold owner (a ready/settled
    * edge from the same or a newer incarnation; a stale older worker's release
-   * is ignored). Returns whether a hold was cleared.
+   * is ignored). Within one worker generation the stable episode token must
+   * match (a stale episode's edge cannot release the current episode's hold).
+   * Across a newer worker generation (cold refork) the new worker supersedes
+   * the old hold regardless of its worker-local episode counter. A hold
+   * reclassified from a failed upgrade additionally rejects prompt_ready
+   * edges until a new recovery episode's begin replaces it. Returns whether
+   * a hold was cleared.
    */
   releaseArmHold(
     sessionId: string,
@@ -594,12 +630,19 @@ export class AutoCompactCoordinator {
       && ownerGeneration < hold.ownerGeneration) {
       return false;
     }
-    // Within one daemon worker generation, CLI incarnations are distinguished
-    // by the worker-local episode token; a stale episode's ready must not
-    // release the current episode's hold.
-    if (episodeToken !== undefined
-      && hold.episodeToken !== undefined
-      && episodeToken !== hold.episodeToken) {
+    const crossWorkerGeneration = ownerGeneration !== undefined
+      && hold.ownerGeneration !== undefined
+      && ownerGeneration !== hold.ownerGeneration;
+    // Episode equality is scoped to one worker generation inside the helper;
+    // across a newer generation the replacement worker supersedes the old
+    // worker-local episode tokens (cold refork, local counter restarted at 0).
+    if (!this.episodeTokenMatchesHold(hold, ownerGeneration, episodeToken)) {
+      return false;
+    }
+    // A hold reclassified from a failed upgrade bars the FAILED episode's own
+    // prompt_ready within the same worker generation; a cross-generation
+    // replacement is a fresh worker and clears the stale barrier.
+    if (!crossWorkerGeneration && hold.recoveryAwaitNewEpisode) {
       return false;
     }
     this.clearRestartHold(state);

@@ -39376,13 +39376,15 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     },
     onCliReady(ds, context) {
       // Replacement CLI reached prompt_ready: release ordinary-restart holds
-      // (generation- and episode-scoped) so its first idle observation arms a
-      // full debounce. Verification-gated upgrade holds stay until settled.
+      // (generation- and stable-episode-scoped) so its first idle observation
+      // arms a full debounce. Verification-gated upgrade holds stay until
+      // settled. The stable episode token (not the per-spawn cliGeneration)
+      // correlates the whole begin→ready sequence.
       const released = autoCompactCoordinator.releaseArmHold(
         ds.session.sessionId,
         'prompt_ready',
         context.workerGeneration,
-        context.cliGeneration,
+        context.episode,
       );
       // Re-observe once after release so a quiet session (whose idle screen
       // edge was consumed during the hold) still arms the chain.
