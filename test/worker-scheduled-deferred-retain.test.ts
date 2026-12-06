@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
+import { PiSubmitReadyGate } from '../src/adapters/cli/pi-submit-ready.js';
 import { submitTuiTextInput } from '../src/utils/tui-input-delivery.js';
 import { WebTerminalInputWireState } from '../src/core/web-terminal-input-controller.js';
 import { readFileSync } from 'node:fs';
@@ -402,6 +403,8 @@ const liveIdleDetector = {
  * against inert stand-ins; the worker state the queue and generation live in
  * is the harness's own. */
 function killCliPreservingQueue(scope: Record<string, any>) {
+  // Keep the real startup gate constructor out of the generic inert teardown proxy.
+  scope.PiSubmitReadyGate = PiSubmitReadyGate;
   const inert: any = new Proxy(function inertService() {}, {
     get: (_target, key) => (key === Symbol.toPrimitive ? () => 0 : inert),
     apply: () => inert,
@@ -416,6 +419,7 @@ function killCliPreservingQueue(scope: Record<string, any>) {
   loadWorkerFunction<(opts: { preservePending: boolean }) => void>('killCli', teardownScope)({ preservePending: true });
   // No stand-in leaked into the worker state the next flush reads.
   expect(Object.values(scope)).not.toContain(inert);
+  expect(scope.piSubmitReadyGate.shouldHold()).toBe(false);
 }
 
 describe('deferred scheduled input interrupted during the adapter precheck', () => {

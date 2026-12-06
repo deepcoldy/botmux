@@ -62,6 +62,26 @@ export const PI_TURN_BOUNDARY_STOP_REASON_ERROR = 'error';
 /** Custom entry appended when Pi accepts an input while busy and queues it. */
 export const PI_INPUT_QUEUED_CUSTOM_TYPE = 'botmux-input-queued';
 
+/** Env carrying this spawn's submit-ready nonce (see pi-submit-ready.ts). */
+export const PI_SUBMIT_READY_NONCE_ENV = 'BOTMUX_PI_SUBMIT_READY_NONCE';
+
+/** `kind` of the transient OSC 7501 startup proof; never a turn-idle report. */
+export const PI_SUBMIT_READY_KIND = 'botmux-submit-ready';
+
+let submitReadyEmitted = false;
+
+/** Emit the native session_start proof once per process (see the .mjs twin). */
+function emitSubmitReady(): void {
+  if (submitReadyEmitted) return;
+  const nonce = process.env[PI_SUBMIT_READY_NONCE_ENV];
+  if (!nonce || !/^[A-Za-z0-9_.+-]{1,32}$/.test(nonce)) return;
+  submitReadyEmitted = true;
+  delete process.env[PI_SUBMIT_READY_NONCE_ENV];
+  try {
+    process.stdout.write(`\x1b]7501;state=idle:kind=${PI_SUBMIT_READY_KIND}:id=${nonce}\x07`);
+  } catch { /* a closed stdout must not break native startup */ }
+}
+
 export interface PiInputQueuedEntryData {
   /** How Pi will deliver the queued input: after the current assistant turn
    *  (`steer`) or after all pending work (`followUp`). */
@@ -116,6 +136,7 @@ export default function registerBotmuxTurnBoundaryExtension(pi: PiTurnBoundaryEx
   // a new turn. `lastStopReason: null` carries no verdict — it only says
   // "the extension is live here".
   pi.on('session_start', (event, ctx) => {
+    emitSubmitReady();
     const fallbackThinking = process.env.BOTMUX_PI_RESUME_FALLBACK_THINKING;
     delete process.env.BOTMUX_PI_RESUME_FALLBACK_THINKING;
     if (fallbackThinking && (event?.reason === undefined || event.reason === 'startup')) {
