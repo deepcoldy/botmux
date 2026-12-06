@@ -42882,6 +42882,7 @@ async function spawnCliBody(
         // here: a sandboxed remote session cannot reuse the normal CLI's routing
         // semantics verbatim (see the --mention-back note in adapters/cli/mojo.ts).
         hasRoutingBlock: false,
+        launch: { cliId: cfg.cliId, backendType: effectiveBackendType },
       }),
     });
     // mojo.env is intentionally the highest user-configured layer in the
