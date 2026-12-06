@@ -4,7 +4,7 @@
 import { createHash } from 'node:crypto';
 import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, statSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { logger } from '../utils/logger.js';
 import type { CliId } from '../adapters/cli/types.js';
 import type { SessionTokenUsageSnapshot } from '../types.js';
@@ -1930,7 +1930,17 @@ export function getSessionTokenUsage(q: SessionTokenUsageQuery, includeCheckpoin
         }
       : snapshot.tokens;
   }
-  if (q.cliId === 'minimax' || q.cliId === 'cursor' || q.cliId === 'qodercli') return getSessionUsageSnapshot(q).tokens;
+  if (q.cliId === 'qodercli') {
+    const { snapshot, transcriptPath } = readQoderSessionUsage(q);
+    if (!snapshot.tokens) return null;
+    return includeCheckpoint && transcriptPath
+      ? {
+          ...snapshot.tokens,
+          nativeCheckpoint: createHash('sha256').update(`qoder-jsonl\0${transcriptPath}`).digest('hex'),
+        }
+      : snapshot.tokens;
+  }
+  if (q.cliId === 'minimax' || q.cliId === 'cursor') return getSessionUsageSnapshot(q).tokens;
   const read = readSessionUsage(q);
   if (!read?.result) return null;
   const checkpoint = includeCheckpoint ? read.agg.latestCodexUsageSource?.checkpoint : undefined;
@@ -1994,6 +2004,7 @@ function readAtomcodeSessionUsage(q: SessionTokenUsageQuery): {
 
 function readQoderSessionUsage(q: SessionTokenUsageQuery): {
   snapshot: SessionUsageSnapshot;
+  transcriptPath?: string;
   measuredAtMs?: number;
 } {
   const resolved = resolveSessionTranscriptPath(q);
@@ -2005,11 +2016,13 @@ function readQoderSessionUsage(q: SessionTokenUsageQuery): {
     : null;
   const snapshot = result?.snapshot ?? null;
   const costCny = snapshot?.tokens ? estimateCostCny(snapshot.tokens, q.pricing) : null;
+  const transcriptPath = result && resolved?.path.trim() ? resolve(resolved.path) : undefined;
   return {
     snapshot: {
       ...(snapshot ?? { context: null, tokens: null, turnTokens: null }),
       ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}),
     },
+    ...(transcriptPath ? { transcriptPath } : {}),
     ...(result?.measuredAtMs !== undefined ? { measuredAtMs: result.measuredAtMs } : {}),
   };
 }

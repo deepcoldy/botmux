@@ -69,6 +69,8 @@ describe('Pi worker: a turn Pi aborts on an unresolvable model credential', () =
     // worker happened to check the screen before the busy line was drawn.
     writeFileSync(fakePi, `#!/usr/bin/env node
 process.stdout.write('Working...\\n');
+const submitReady = process.env.BOTMUX_PI_SUBMIT_READY_NONCE;
+if (submitReady) process.stdout.write('\\x1b]7501;state=idle:kind=botmux-submit-ready:id=' + submitReady + '\\x07');
 process.stdin.resume();
 import('node:fs').then(({ readFileSync }) => {
   const settle = setInterval(() => {

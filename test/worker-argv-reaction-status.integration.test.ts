@@ -7,6 +7,7 @@ import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker
 import { SessionController } from '../src/core/session-controller.js';
 import { SessionContractStore } from '../src/services/session-contract-store.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
+import { FAKE_PI_SUBMIT_READY_EMIT } from './helpers/fake-pi-submit-ready.js';
 
 const children = new Set<ChildProcess>();
 const tempDirs = new Set<string>();
@@ -479,6 +480,7 @@ setInterval(() => {}, 1_000);
     const clearTrigger = join(root, 'clear-busy');
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 process.stdout.write('Working...\\n');
 const iv = setInterval(() => {
@@ -556,6 +558,7 @@ setInterval(() => {}, 1_000);
     const busyStopMarker = join(root, 'busy-stopped');
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 const frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 let frame = 0;
@@ -618,6 +621,13 @@ setInterval(() => {}, 1_000);
     // fake's first frame can lag the bridge attach, so wait until the worker's
     // own screen shows it before ending the turn in the transcript.
     await waitForScreenUpdates(child, messages, 1, logs, update => /[\u2800-\u28FF] Working/.test(update.content), 'a screen showing the busy line');
+    // The Pi submit-ready proof can drive one early argv-gate re-arm at
+    // session_start, before the fake's first busy frame; with the proof
+    // handler's conditional flush that rejection is safe. This test guards the
+    // stronger property that the animating Pi 1.3.0 border is recognised as
+    // turn-start evidence once it is on screen, so scope the no-rearm
+    // assertion to log output produced after the busy line was observed.
+    const logsBeforeBusyLine = logs.join('').length;
     // The transcript says the turn is over while the TUI is still busy — the
     // exact window where Pi's transcript final precedes its busy line clearing.
     appendFileSync(transcriptPath,
@@ -631,7 +641,7 @@ setInterval(() => {}, 1_000);
     await waitForPromptReady(child, messages, logs);
     const busyStoppedAt = Number(readFileSync(busyStopMarker, 'utf8'));
     expect(promptReadyAt[0]).toBeGreaterThanOrEqual(busyStoppedAt);
-    expect(logs.join('')).not.toContain('Argv-baked first prompt has not visibly started');
+    expect(logs.join('').slice(logsBeforeBusyLine)).not.toContain('Argv-baked first prompt has not visibly started');
   }, 30_000);
 
   it('does not fail open to idle at the 90s grace while the PTY is still streaming', async () => {
@@ -649,6 +659,7 @@ setInterval(() => {}, 1_000);
     const busyStopMarker = join(root, 'busy-stopped');
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 const frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 let frame = 0;
@@ -734,6 +745,7 @@ setInterval(() => {}, 1_000);
     const clearTrigger = join(root, 'clear-busy');
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 process.stdout.write('Working...\\n');
 const iv = setInterval(() => {
@@ -836,6 +848,7 @@ setInterval(() => {}, 1_000);
     const clearTrigger = join(root, 'clear-busy');
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 process.stdout.write('Working...\\n');
 const iv = setInterval(() => {
@@ -988,6 +1001,7 @@ setInterval(() => {}, 1_000);
     const paintPhase = join(root, 'paint-phase');
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 let painted = '';
 setInterval(() => {
@@ -1094,6 +1108,7 @@ setInterval(() => {
     // terminate leaves behind (screen back at the prompt, no terminal record).
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 process.stdout.write('┌─ pi ──────────┐\\n│ ❯ type here   │\\n└───────────────┘\\n');
 setInterval(() => {}, 1_000);
 `);
@@ -1178,6 +1193,7 @@ setInterval(() => {}, 1_000);
     const streamTrigger = join(root, 'emit-stream');
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 process.stdout.write('┌─ pi ──────────┐\\n│ ❯ type here   │\\n└───────────────┘\\n');
 const iv = setInterval(() => {
@@ -1272,6 +1288,7 @@ setInterval(() => {}, 1_000);
     // Input box once, then permanent silence.
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 process.stdout.write('┌─ pi ──────────┐\\n│ ❯ type here   │\\n└───────────────┘\\n');
 setInterval(() => {}, 1_000);
 `);
@@ -1483,6 +1500,7 @@ setInterval(() => {}, 1_000);
     const finishBusy = join(root, 'finish-busy');
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 import('node:fs').then(({ existsSync }) => {
   const after = (file, text, next) => {
     const timer = setInterval(() => {

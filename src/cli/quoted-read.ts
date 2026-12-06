@@ -35,13 +35,15 @@ export async function readQuotedMessages(
   return withMessageReadContext(async () => {
     const results = await mapHistoryReads(options.messageIds, async messageId => {
       try {
-        const detail = await getQuotedMessageDetail(appId, messageId, deps.getMessageDetail);
+        const { detail, format } = await getQuotedMessageDetail(appId, messageId, deps.getMessageDetail);
         const rawMessage = detail?.items?.[0];
         if (!rawMessage) throw new Error(`未找到消息 ${messageId}`);
         if (options.currentChatId !== undefined && rawMessage.chat_id !== options.currentChatId) {
           throw Object.assign(new Error('botmux quoted refused: message is outside the current session chat'), { exitCode: 2 });
         }
-        const message: QuotedReadMessage = await renderQuotedMessage(appId, rawMessage, deps.expandMergeForward, deps.resolveMergedCard, detail);
+        const message: QuotedReadMessage = await renderQuotedMessage(
+          appId, rawMessage, deps.expandMergeForward, deps.resolveMergedCard, detail, undefined, format,
+        );
         if (options.raw) {
           if (message.mergedStructuredContent !== undefined) {
             try { message.cardJson = JSON.parse(message.mergedStructuredContent); }

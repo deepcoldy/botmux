@@ -1,4 +1,5 @@
 import { sessionReadyHookCommand } from '../src/adapters/hook-command.js';
+import { FAKE_PI_SUBMIT_READY_EMIT } from './helpers/fake-pi-submit-ready.js';
 import type { ChildProcess } from 'node:child_process';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -76,6 +77,21 @@ function setup(name: string, opts: { recordTurns: boolean; history?: object[] })
 import('node:fs').then(fs => {
 fs.appendFileSync(${JSON.stringify(inputLog)}, '--- start\\n');
 process.stdout.write('pi> ');
+// The busy flag makes this fake stream Working from startup to simulate a
+// CLI that never reaches its prompt (queued-input tests); the native
+// session_start proof must not fire in that scenario, or the Pi gate would
+// force ready past the busy simulation. For the crash-choreography tests the
+// proof is also delayed past the first ticks: generations the test kills via
+// crashFlag right after spawn must die before the proof releases the gate,
+// matching the intended "resumed CLI dies before reaching its prompt" window.
+// The delay mirrors real Pi startup, where session_start fires only after UI
+// mount, extension init and managed-tool setup.
+if (!fs.existsSync(${JSON.stringify(busyFlag)})) {
+  const submitReadyTimer = setTimeout(() => {
+${FAKE_PI_SUBMIT_READY_EMIT}
+  }, 250);
+  submitReadyTimer.unref?.();
+}
 let typed = '';
 process.stdin.on('data', chunk => {
   const text = chunk.toString();
