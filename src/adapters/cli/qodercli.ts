@@ -8,7 +8,9 @@ import { writeRunnerInput } from './runner-input.js';
 import { runnerArgv0 } from '../../core/self-spawn.js';
 import { resolveRunnerPath } from './runner-path.js';
 import { builtinSkillBlockForInjectsSessionContext } from '../../skills/injection-mode.js';
+import { assertNoGlobalBotmuxSkills } from '../../skills/zero-injection.js';
 import { whiteboardEnabled } from '../../services/whiteboard-store.js';
+import { GOAL_ENV } from '../../workflows/v3/contract.js';
 import {
   buildQoderModelCapabilities,
   findQoderBuiltinModel,
@@ -70,12 +72,14 @@ function assertNotSymlinkConfigDir(dirPath: string): void {
 }
 
 /** Build the effective env for resolving Qoder paths, matching child-process
- *  semantics: `envUnset` drops inherited keys before explicit `env` overlays. */
+ *  semantics: `baseEnv` carries envPolicy filtering, `envUnset` drops inherited
+ *  keys, and explicit `env` overlays win. */
 function effectiveQoderEnv(
   env?: NodeJS.ProcessEnv,
   envUnset?: readonly string[],
+  baseEnv: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
-  const inherited = { ...process.env };
+  const inherited = { ...baseEnv };
   for (const key of envUnset ?? []) delete inherited[key];
   return { ...inherited, ...env };
 }
@@ -84,11 +88,22 @@ function effectiveQoderEnv(
 export function buildQoderSpawnEnv(
   env?: NodeJS.ProcessEnv,
   envUnset?: readonly string[],
+  baseEnv: NodeJS.ProcessEnv = process.env,
 ): Record<string, string> {
-  const nativeEnv = effectiveQoderEnv(env, envUnset);
+  const nativeEnv = effectiveQoderEnv(env, envUnset, baseEnv);
   return {
     QODER_CONFIG_DIR: canonicalizeConfigDir(qoderConfigDir(nativeEnv)),
   };
+}
+
+/** Resolve Qoder CLI's global skills directory (`<QODER_CONFIG_DIR>/skills`). */
+export function resolveQoderSkillsDir(
+  env?: NodeJS.ProcessEnv,
+  envUnset?: readonly string[],
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): string {
+  const nativeEnv = effectiveQoderEnv(env, envUnset, baseEnv);
+  return join(canonicalizePath(qoderConfigDir(nativeEnv)), 'skills');
 }
 
 export interface ForkQoderSessionOptions {
@@ -225,6 +240,9 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
       },
       format: 'qoder-json',
     },
+    resolveSkillsDir({ baseEnv, env, envUnset }) {
+      return resolveQoderSkillsDir(env, envUnset, baseEnv);
+    },
     allowExtraArgs: false,
     sandboxExtraExecPaths() {
       // Return the absolute lexical entry so the worker can grant canonical
@@ -260,6 +278,7 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
       turnTimeoutMs,
       forkSession,
       skillPluginDir,
+      baseEnv,
       env,
       envUnset,
     }) {
@@ -267,9 +286,15 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
       if (resume && forkSession && !trimmedResumeSessionId) {
         throw new Error('Qoder CLI ACP requires a source session ID to fork.');
       }
-      const nativeEnv = effectiveQoderEnv(env, envUnset);
+      const nativeEnv = effectiveQoderEnv(env, envUnset, baseEnv);
       const resolvedDir = qoderConfigDir(nativeEnv);
+      // #4360: refuse a symlinked QODER_CONFIG_DIR leaf before creating it.
       assertNotSymlinkConfigDir(resolvedDir);
+      // Zero-injection preflight: fail closed if the resolved global skills
+      // directory already contains botmux-* skills (review R2 fix boundary).
+      if (promptInjection === 'none') {
+        assertNoGlobalBotmuxSkills(join(canonicalizePath(resolvedDir), 'skills'));
+      }
       mkdirSync(resolvedDir, { recursive: true });
       assertNotSymlinkConfigDir(resolvedDir);
       // Inside bwrap, authPaths are bound at their canonical realpath. Passing the
@@ -303,7 +328,9 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
           noTransport,
           triggerUserAuth,
           larkToolAppId,
-          replyDelivery,
+          // v3 workflow nodes settle via `botmux send`, so keep send wording even
+          // when the underlying bot defaults/configures `replyDelivery: 'transcript'`.
+          replyDelivery: process.env[GOAL_ENV.V3_MARKER] === '1' ? 'send' : replyDelivery,
           solo,
           builtinSkillBlock: builtinSkillBlockForInjectsSessionContext(larkAppId, locale, {
             asksViaHook: false,
