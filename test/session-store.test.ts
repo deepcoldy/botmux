@@ -3182,6 +3182,7 @@ describe('closeSession()', () => {
       turns: 2,
       model: 'claude-test',
     };
+    Object.defineProperty(tokenUsage, 'modelRecoveryIncomplete', { value: true, enumerable: false });
     costCalculatorMock.getSessionTokenUsage.mockReturnValue(tokenUsage);
     const session = createSession('chat1', 'root1', 'Close With Usage');
     session.cliId = 'claude-code';
@@ -3204,6 +3205,7 @@ describe('closeSession()', () => {
     init('test-app');
     expect(getSession(session.sessionId)?.tokenUsage).toEqual(tokenUsage);
     expect(readPersistedRows(tempDir, 'test-app')[session.sessionId].tokenUsage).toEqual(tokenUsage);
+    expect(readPersistedRows(tempDir, 'test-app')[session.sessionId].tokenUsage).not.toHaveProperty('modelRecoveryIncomplete');
   });
 
   it('preserves existing token usage when close-time usage scan returns empty', () => {

@@ -27,11 +27,11 @@ export const CORE_ONLY_BOT_PROFILE_KEYS = [
   'canTalkDaemonCommands', 'env', 'envUnset', 'envPolicy', 'skillInjection',
   'skills', 'plugins', 'pluginRuntime', 'promptCache', 'promptInjection',
   'envelopeInjection', 'senderTag', 'senderTagHideEmail', 'hideLocalAddresses',
-  'defaultWorkingDir', 'defaultWorkingDirAutoWorktree', 'lang',
+  'defaultWorkingDir', 'defaultWorkingDirAutoWorktree', 'defaultWorkingDirAutoWorktreeNotify', 'lang',
 ] as const;
 export type CoreOnlyBotProfile = Partial<Record<typeof CORE_ONLY_BOT_PROFILE_KEYS[number], unknown>>;
 const keys = new Set<string>(CORE_ONLY_BOT_PROFILE_KEYS);
-const booleans = new Set(['goalStatusCard','disableCliBypass','codexAppCleanInput','codexCapacityRecovery','codexTransientRecovery','codexRpcInput','archiveCodex','sandboxNetwork','readIsolation','senderTag','senderTagHideEmail','hideLocalAddresses','defaultWorkingDirAutoWorktree']);
+const booleans = new Set(['goalStatusCard','disableCliBypass','codexAppCleanInput','codexCapacityRecovery','codexTransientRecovery','codexRpcInput','archiveCodex','sandboxNetwork','readIsolation','senderTag','senderTagHideEmail','hideLocalAddresses','defaultWorkingDirAutoWorktree','defaultWorkingDirAutoWorktreeNotify']);
 const strings = new Set(['credentialsSourceDir','cliPathOverride','cliConfigDir','wrapperCli','launchShell','dshProfile','codexProfile','defaultWorkingDir']);
 const arrays = new Set(['scratchDenyPaths','readDenyExtraPaths','startupCommands','customPassthroughCommands','disabledPassthroughCommands','canTalkDaemonCommands','plugins','envUnset']);
 const enums: Record<string, readonly unknown[]> = {

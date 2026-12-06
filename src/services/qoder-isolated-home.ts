@@ -62,9 +62,18 @@ export type QoderIsolatedAuthMode = 'host-auth' | 'pat' | 'unauthenticated';
 const MAX_AUTH_FILE_BYTES = 256 * 1024;
 const MAX_SETTINGS_FILE_BYTES = 1024 * 1024;
 
-const NO_FOLLOW_FLAG = process.platform === 'win32' ? 0 : (constants.O_NOFOLLOW ?? 0);
-const NON_BLOCK_FLAG = process.platform === 'win32' ? 0 : (constants.O_NONBLOCK ?? 0);
-const DIRECTORY_FLAG = process.platform === 'win32' ? 0 : (constants.O_DIRECTORY ?? 0);
+// Compute open(2) flags lazily rather than at module evaluation time so test
+// suites that partially mock `node:fs` without `constants` can safely import
+// path helpers from this module.
+function noFollowFlag(): number {
+  return process.platform === 'win32' ? 0 : (constants.O_NOFOLLOW ?? 0);
+}
+function nonBlockFlag(): number {
+  return process.platform === 'win32' ? 0 : (constants.O_NONBLOCK ?? 0);
+}
+function directoryFlag(): number {
+  return process.platform === 'win32' ? 0 : (constants.O_DIRECTORY ?? 0);
+}
 
 export class UnsafeQoderIsolatedHomeError extends Error {
   constructor(message: string) {
@@ -265,7 +274,7 @@ function openPinnedDirectory(
 
   let fd: number;
   try {
-    fd = openSync(openPath, constants.O_RDONLY | DIRECTORY_FLAG | NO_FOLLOW_FLAG);
+    fd = openSync(openPath, constants.O_RDONLY | directoryFlag() | noFollowFlag());
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (options.allowMissing && code === 'ENOENT') {
@@ -391,7 +400,7 @@ function writePinnedFileAtomic0600(
     try {
       fd = openSync(
         tmpPath,
-        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NO_FOLLOW_FLAG,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | noFollowFlag(),
         0o600,
       );
       createdTmp = true;
@@ -453,7 +462,7 @@ function syncPinnedFile(
   const leafPath = join(dir.anchorPath, leafName);
   let fd: number | undefined;
   try {
-    fd = openSync(leafPath, constants.O_RDONLY | NO_FOLLOW_FLAG | NON_BLOCK_FLAG);
+    fd = openSync(leafPath, constants.O_RDONLY | noFollowFlag() | nonBlockFlag());
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') {
@@ -539,7 +548,7 @@ type HostFileReadResult =
 function readHostRegularFile(path: string, maxBytes: number): HostFileReadResult {
   let fd: number;
   try {
-    fd = openSync(path, constants.O_RDONLY | NON_BLOCK_FLAG);
+    fd = openSync(path, constants.O_RDONLY | nonBlockFlag());
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') return { status: 'missing' };

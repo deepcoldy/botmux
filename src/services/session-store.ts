@@ -2362,6 +2362,7 @@ function initialEntryAgentHit(
   const snapshot = intent.cliLaunchSnapshot;
   if (!snapshot?.entryAgent || intent.inherit) return;
   const selection = {
+    ...(snapshot.entryAlias ? { entryAlias: snapshot.entryAlias } : {}),
     agent: structuredClone(snapshot.entryAgent), cliId: snapshot.cliId,
     model: intent.entryAgentModel ?? snapshot.model,
   };
@@ -6407,7 +6408,7 @@ export function readEntryAgentStats(appId: string): EntryAgentStatsRow[] {
     )
     SELECT hit, count(*) AS count FROM hits WHERE hit IS NOT NULL
     GROUP BY json_extract(hit, '$.source', '$.connectorId', '$.groupChatId',
-                          '$.agent.kind', '$.agent.selectionKey', '$.agent.agentId', '$.cliId', '$.model')
+                          '$.agent.kind', '$.agent.selectionKey', '$.agent.agentId', '$.cliId', '$.model', '$.entryAlias')
   `).all() as { hit: string; count: number }[];
   return rows.map(({ hit, count }) => ({ ...JSON.parse(hit), count }));
 }

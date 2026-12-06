@@ -12696,6 +12696,9 @@ button.contrast:hover { background: var(--danger-soft); border-color: var(--dang
 }
 .toggle-tx small:hover { color: var(--muted); }
 .toggle-tx small.open { -webkit-line-clamp: unset; color: var(--muted); }
+.bot-defaults-page [data-wd-worktree-notify-row] { padding-left: 24px; }
+.bot-defaults-page [data-wd-worktree-notify-row][hidden] { display: none; }
+.bot-defaults-page [data-wd-worktree-notify-row] small { -webkit-line-clamp: unset; }
 .streaming-card-pin-toggle {
   display: grid;
   gap: 6px;
@@ -13300,9 +13303,9 @@ dialog :where(input:not([type=checkbox], [type=radio]), select, textarea) {
   margin: -2px 0 12px;
 }
 
-.session-runtime-stats span {
+.session-runtime-stats button {
   display: inline-flex;
-  align-items: baseline;
+  align-items: center;
   gap: 6px;
   min-height: 30px;
   padding: 5px 10px;
@@ -13311,6 +13314,58 @@ dialog :where(input:not([type=checkbox], [type=radio]), select, textarea) {
   background: var(--surface-muted);
   color: var(--muted);
   font-size: 12px;
+  cursor: pointer;
+}
+
+.session-runtime-stats button:hover {
+  background: var(--surface-hover);
+  border-color: var(--accent-strong);
+}
+
+.session-runtime-stats button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent-strong);
+  color: var(--accent-strong);
+}
+
+.session-runtime-check {
+  visibility: hidden;
+}
+
+.session-runtime-stats button[aria-pressed="true"] .session-runtime-check {
+  visibility: visible;
+}
+
+.session-runtime-stats button[aria-pressed="true"] b {
+  color: inherit;
+}
+
+@media (pointer: coarse) {
+  .session-runtime-stats button { min-height: 44px; }
+}
+
+.sessions-result-count {
+  color: var(--muted);
+  font-size: 12px;
+  margin: 8px 2px;
+}
+
+.sessions-filter-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: center;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  height: 100%;
+  padding: 24px;
+  color: var(--muted);
+}
+
+.sessions-filter-empty p {
+  flex-basis: 100%;
+  text-align: center;
+  margin: 0;
 }
 
 .session-runtime-stats b {
@@ -36194,6 +36249,10 @@ button.dboard-add-image { min-height: 28px; padding: 0 10px; font-size: var(--fs
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.sessions-page .sessions-filter-chips :is(.sessions-scope-filter, .sessions-status-filter) .sect-sort-value {
+  max-width: 220px;
 }
 
 /* 有取值的维度高亮：一眼看出当前生效了哪些筛选。 */

@@ -4872,6 +4872,7 @@ const server = createServer(async (req, res) => {
 
     if (await handleWebhookRoute(req, res, url, {
       proxyToDaemon,
+      ...(triggerPeerRouter ? { peerRouter: triggerPeerRouter } : {}),
       createLifecycleGroup: createLifecycleGroupForWebhook,
       ...(durableWebhookIdempotency ? { durableIdempotency: durableWebhookIdempotency } : {}),
     })) {

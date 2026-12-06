@@ -2,6 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { config } from '../config.js';
 import { isolatedAtomcodeHomeForSession } from '../services/atomcode-launch-home.js';
+import { qoderLocalResumeConfigDirForSession } from '../services/qoder-launch-home.js';
 import { delimiter } from 'node:path';
 import type { DaemonSession } from './types.js';
 import { resolveSessionLaunchModel } from './session-model.js';
@@ -38,6 +39,9 @@ interface EffectiveCliConfig {
   wrapperCli?: string;
   cliLaunchMode?: CliLaunchMode;
   model?: string;
+  readIsolation?: boolean;
+  /** Live bot config readIsolation, before initConfig folding. */
+  botReadIsolation?: boolean;
   env?: Record<string, string>;
   envUnset?: readonly string[];
 }
@@ -60,7 +64,7 @@ function onPath(bin: string): boolean {
 }
 
 function effectiveCliConfig(ds: DaemonSession): EffectiveCliConfig {
-  let botCfg: { cliId?: CliId; cliPathOverride?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; model?: string; env?: Record<string, string>; envUnset?: readonly string[] } | undefined;
+  let botCfg: { cliId?: CliId; cliPathOverride?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; model?: string; readIsolation?: boolean; env?: Record<string, string>; envUnset?: readonly string[] } | undefined;
   try { botCfg = getBot(ds.larkAppId).config; } catch { /* tests / deregistered bot */ }
   const skipBotSet = !!(ds.session.cliLaunchSnapshot || ds.session.cliInstanceBinding);
   return {
@@ -72,6 +76,10 @@ function effectiveCliConfig(ds: DaemonSession): EffectiveCliConfig {
     // actually spawned with (initConfig), then what botmux would launch next
     // (live bot config — see resolveSessionLaunchModel).
     model: ds.initConfig?.model ?? resolveSessionLaunchModel(ds, botCfg),
+    readIsolation: ds.initConfig?.readIsolation ?? botCfg?.readIsolation,
+    // Raw live-bot fallback for the resume resolver; the resolver applies
+    // initConfig.readIsolation explicit precedence itself.
+    botReadIsolation: botCfg?.readIsolation,
     env: ds.initConfig?.env ?? (skipBotSet ? undefined : botCfg?.env),
     envUnset: ds.initConfig?.envUnset ?? botCfg?.envUnset,
   };
@@ -153,8 +161,35 @@ export function localCliCommandForSession(ds: DaemonSession): LocalCliCommandRes
           sessionDataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
         }))
       : null;
+    // Qoder's isolated root is deterministic from the same launch facts as
+    // AtomCode; without this the local resume command unsets QODER_CONFIG_DIR
+    // and looks the native id up in the host default library. Legacy sessions
+    // are the exception: if only the host target exists, resume from that host.
+    const localQoderHome = cfg.cliId === 'qodercli'
+      ? qoderLocalResumeConfigDirForSession({
+          larkAppId: ds.larkAppId,
+          session: ds.session,
+          initConfig: ds.initConfig,
+          cliId: cfg.cliId,
+          botReadIsolation: cfg.botReadIsolation,
+          botWrapperCli: cfg.wrapperCli,
+          sessionDataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
+          env: cfg.env,
+          envUnset: cfg.envUnset,
+          // Probes must use the same live cwd/id the `cd` + resume command use.
+          cliSessionIdOverride: ds.session.cliSessionId,
+          workingDirOverride: cwd,
+        })
+      : undefined;
+    // A redirected session with no valid target must not print an exact-resume
+    // command against an empty store. Let the ordinary launch/fresh UX take over.
+    if (localQoderHome === null) rawResume = null;
     const envOpts = {
-      env: localResumeDataDir ? { ...cfg.env, ATOMCODE_HOME: localResumeDataDir } : cfg.env,
+      env: localResumeDataDir
+        ? { ...cfg.env, ATOMCODE_HOME: localResumeDataDir }
+        : localQoderHome
+          ? { ...cfg.env, QODER_CONFIG_DIR: localQoderHome }
+          : cfg.env,
       envUnset: cfg.envUnset,
     };
     resumeEnv = adapter.buildResumeCommandEnv?.(envOpts);

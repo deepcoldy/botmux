@@ -7,6 +7,13 @@ import { botDefaultsPayload, botSummaryPayload, brandMapByAppId, mergeBotOncallF
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../src/core/session-owner-reminder-config.js';
 
 describe('dashboard bot payload helpers', () => {
+  it('preserves silent worktree notices in online and offline settings, with notices enabled by default', () => {
+    for (const raw of [{}, { defaultWorkingDirAutoWorktreeNotify: true }, { defaultWorkingDirAutoWorktreeNotify: false }]) {
+      const expected = raw.defaultWorkingDirAutoWorktreeNotify !== false;
+      expect(botDefaultsPayload({ larkAppId: 'app' }, raw).defaultWorkingDirAutoWorktreeNotify).toBe(expected);
+      expect(botDefaultsPayload({ larkAppId: 'app' }, sparseOverridesFromRawBotConfig(raw)).defaultWorkingDirAutoWorktreeNotify).toBe(expected);
+    }
+  });
   it('preserves whether visibility writes are pending, with unknown status for older daemons', () => {
     const bot = { larkAppId: 'visibility-payload' };
     for (const pending of [true, false]) {

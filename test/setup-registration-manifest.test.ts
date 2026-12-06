@@ -19,6 +19,7 @@ import {
   VC_MEETING_USER_EVENTS,
   collectBotmuxRedirectUrls,
 } from '../src/setup/open-platform-automation.js';
+import { LARK_UNSUPPORTED_IMPORT_SCOPES } from '../src/utils/lark-scope-catalog.js';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -246,6 +247,44 @@ describe('注册后补配', () => {
     expect(web).not.toHaveBeenCalled();
   });
 
+  // Lark 后台没有这些权限，扫码注册时会被静默丢弃（与手动批量导入拒收的是同一份清单）。
+  const larkAbsent = { tenant: 'vc:meeting.bot.realtime:write', user: 'docs:component' };
+  const addonsWithLarkAbsent = { scopes: { tenant: [...wanted.tenant, larkAbsent.tenant], user: [...wanted.user, larkAbsent.user] } };
+
+  it('Lark 回读不把后台不存在的权限算作缺失', async () => {
+    stubOpenApi([scopeResponse(grantedRows)]);
+    const web = vi.fn();
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addonsWithLarkAbsent, web);
+    expect(result).toMatchObject({ ok: true, scopeCount: 13, scopeWarning: undefined });
+    expect(web).not.toHaveBeenCalled();
+  });
+
+  it('Lark 仍报告后台存在但未授予的权限，且不夹带后台不存在的项', async () => {
+    stubOpenApi([scopeResponse(grantedRows.slice(0, -1))]);
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addonsWithLarkAbsent, vi.fn());
+    const warning = result.ok ? String(result.scopeWarning) : '';
+    expect(result).toMatchObject({ ok: true, scopeCount: 12 });
+    expect([warning.includes('user: scope:0'), warning.includes(larkAbsent.tenant), warning.includes(larkAbsent.user)]).toEqual([true, false, false]);
+  });
+
+  it('飞书照旧把这些权限算作缺失', async () => {
+    stubOpenApi([scopeResponse(grantedRows)]);
+    const result = await completeRegisteredApp(identity, addonsWithLarkAbsent, vi.fn());
+    const warning = result.ok ? String(result.scopeWarning) : '';
+    expect(result).toMatchObject({ ok: true, scopeCount: 13 });
+    expect([warning.includes(larkAbsent.tenant), warning.includes(larkAbsent.user)]).toEqual([true, true]);
+  });
+
+  it('Lark 是否重读与补配仍按完整注册清单判断', async () => {
+    // 20 个普通 + 10 个 Lark 后台不存在的 tenant 权限：完整清单门槛 3 项，只算普通权限会降到 2 项。
+    const tenant = [...Array.from({ length: 20 }, (_, index) => `scope:${index}`), ...LARK_UNSUPPORTED_IMPORT_SCOPES.tenant.slice(0, 10)];
+    const threeGranted = scopeResponse(tenant.slice(0, 3).map(scope_name => ({ scope_name, scope_type: 'tenant', grant_status: 1 })));
+    const fetcher = stubOpenApi([threeGranted, threeGranted]);
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, { scopes: { tenant, user: [] } }, vi.fn());
+    expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith('/v6/scopes'))).toHaveLength(2);
+    expect(result).toMatchObject({ ok: false, reason: 'unsupported_brand' });
+  });
+
   it('Lark 的清单疑似未授予时提示手动检查', async () => {
     stubOpenApi([scopeResponse([]), scopeResponse([])]);
     const web = vi.fn();
@@ -415,6 +454,42 @@ describe('注册后补配', () => {
     expect(r.eventWarning).toBeUndefined();
     expect(seq.appReads).toEqual([1, 2]);
     expect(web).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['首读只有关键事件、二读事件清单完整', 'partial', 'complete'],
+    ['首读事件清单完整、二读只有关键事件', 'complete', 'partial'],
+  ] as const)('Lark 两次回读都有事件清单但不同时以二读为准：%s', async (_label, first, second) => {
+    const completeEvents = [
+      ...BOT_BASELINE_APP_EVENTS,
+      ...BOT_OPTIONAL_APP_EVENTS,
+      ...VC_MEETING_APP_EVENTS,
+      ...VC_MEETING_USER_EVENTS,
+    ];
+    const events = { partial: [...BOT_CRITICAL_APP_EVENTS], complete: completeEvents };
+    const firstApp = {
+      online_version_id: 'published',
+      // 不带 redirect_urls：redirect 缺口触发 PATCH 与第二次回读。
+      event: { subscription_type: 'websocket', subscribed_events: events[first] },
+      callback_info: larkLiveApp.callback_info,
+    };
+    const secondApp = { ...larkLiveApp, event: { subscription_type: 'websocket', subscribed_events: events[second] } };
+    const seq = stubLarkReadSequence([firstApp, secondApp], 0);
+    const web = vi.fn();
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addons, web);
+    const r = result as unknown as { ok: true; missingVcEvents: string[]; eventWarning?: string };
+    expect(r.ok).toBe(true);
+    expect(seq.appReads).toEqual([1, 2]);
+    expect(web).not.toHaveBeenCalled();
+    if (second === 'complete') {
+      expect(r.missingVcEvents).toEqual([]);
+      expect(r.eventWarning).toBeUndefined();
+    } else {
+      expect(r.missingVcEvents).toEqual([...VC_MEETING_APP_EVENTS, ...VC_MEETING_USER_EVENTS]);
+      const missing = [...BOT_BASELINE_APP_EVENTS, ...BOT_OPTIONAL_APP_EVENTS].filter(name => !BOT_CRITICAL_APP_EVENTS.includes(name));
+      expect(missing.length).toBeGreaterThan(0);
+      for (const name of missing) expect(r.eventWarning).toContain(name);
+    }
   });
 });
 

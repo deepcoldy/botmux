@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { feishuMentionLaunchSnapshot } from '../src/im/lark/mention-entry-agent.js';
+import { agentCommand, feishuMentionLaunchSnapshot, feishuTemplateRequest } from '../src/im/lark/mention-entry-agent.js';
+import { explicitTemplate } from '../src/core/agent-template-selector.js';
 import { sessionCliPathOverride } from '../src/core/cli-selection-snapshot.js';
 import { EntryAgentConfigError } from '../src/core/entry-agent.js';
 import { resolveSessionLaunchModel, resolveSessionModelPinView } from '../src/core/session-model.js';
@@ -72,5 +73,89 @@ describe('Feishu explicit human mention entry Agent', () => {
       expect(error).toBeInstanceOf(EntryAgentConfigError);
       expect((error as Error).message).toContain('requires backend');
     }
+  });
+});
+
+describe('Feishu per-turn explicit Agent alias (/agent_<alias>)', () => {
+  const aliases = [
+    { alias: 'review', agentId: 'ag_review' },
+    { alias: 'gemini', agentId: 'ag_gemini' },
+  ];
+  const aliasBot = { config: { cliId: 'codex', agentAliases: aliases } as any, botOpenId: 'ou_bot' };
+
+  function aliasData(text: string, withMention = true): any {
+    return {
+      sender: { sender_type: 'user', sender_id: { open_id: 'ou_person' } },
+      message: {
+        message_id: 'om_alias_unit',
+        chat_id: 'oc_group',
+        message_type: 'text',
+        content: JSON.stringify({ text: withMention ? `@_user_1 ${text}` : text }),
+        ...(withMention ? { mentions: [{ key: '@_user_1', name: 'TestBot', id: { open_id: 'ou_bot' } }] } : {}),
+      },
+    };
+  }
+
+  it('parses the alias and keeps slash-like task text literal as the body', () => {
+    expect(agentCommand(aliasData('/agent_review /clear\nsecond line', false), 'cli_test', 'ou_bot'))
+      .toEqual({ alias: 'review', body: '/clear\nsecond line' });
+    expect(agentCommand(aliasData('/agent_review 审查这个改动'), 'cli_test', 'ou_bot'))
+      .toEqual({ alias: 'review', body: '审查这个改动' });
+    // Aliases are lowercase-only; an uppercase token is not the alias lane.
+    expect(agentCommand(aliasData('/agent_Review 任务', false), 'cli_test', 'ou_bot')).toBeUndefined();
+    // A plain message without the command prefix is not an alias request.
+    expect(agentCommand(aliasData('review 任务', false), 'cli_test', 'ou_bot')).toBeUndefined();
+  });
+
+  it('resolves a mentioned alias to the bound template and returns the task body', () => {
+    expect(feishuTemplateRequest(ctx, aliasData('/agent_review 审查这个改动'), false, aliasBot, 0))
+      .toEqual({ selected: { kind: 'explicit-template', alias: 'review', agentId: 'ag_review' }, body: '审查这个改动' });
+  });
+
+  it('rejects an alias the Bot did not open with a visible error', () => {
+    expect(feishuTemplateRequest(ctx, aliasData('/agent_unknown 任务'), false, aliasBot, 0))
+      .toEqual({ error: '当前 Bot 未开放模板别名 unknown' });
+  });
+
+  it('asks for task content when the alias carries no body and no attachment', () => {
+    expect(feishuTemplateRequest(ctx, aliasData('/agent_review'), false, aliasBot, 0))
+      .toEqual({ error: '用法：/agent_review 任务内容（也可以附上文件）' });
+  });
+
+  it('blocks a different opening template in an existing topic and accepts the same one', () => {
+    const otherSession = { entryAgentHit: { agent: { kind: 'template', agentId: 'ag_gemini' } } } as unknown as Session;
+    expect(feishuTemplateRequest(ctx, aliasData('/agent_review 换模板'), false, aliasBot, 0, otherSession))
+      .toEqual({ error: '当前话题使用其他 Agent 模板，请另开话题。' });
+    const sameHitSession = { entryAgentHit: { agent: { kind: 'template', agentId: 'ag_review' } } } as unknown as Session;
+    expect(feishuTemplateRequest(ctx, aliasData('/agent_review 继续'), false, aliasBot, 0, sameHitSession))
+      .toMatchObject({ selected: { kind: 'explicit-template', agentId: 'ag_review' } });
+    // Sessions restored from the launch snapshot use the same comparison.
+    const snapshotSession = { cliLaunchSnapshot: { entryAgent: { kind: 'template', agentId: 'ag_review' } } } as unknown as Session;
+    expect(feishuTemplateRequest(ctx, aliasData('/agent_review 继续'), false, aliasBot, 0, snapshotSession))
+      .toMatchObject({ selected: { agentId: 'ag_review' } });
+  });
+
+  it('honours a mentionless command-trigger hit for the same alias', () => {
+    const triggerCtx: RoutingContext = { ...ctx, commandTrigger: { cmd: '/agent_review', args: '免@任务' } };
+    expect(feishuTemplateRequest(triggerCtx, aliasData('/agent_review 免@任务', false), false, aliasBot, 0))
+      .toMatchObject({ selected: { kind: 'explicit-template', alias: 'review', agentId: 'ag_review' }, body: '免@任务' });
+  });
+
+  it('lets a prompt-bearing command trigger keep the legacy prompt route', () => {
+    const promptCtx: RoutingContext = { ...ctx, commandTrigger: { cmd: '/agent_review', prompt: '固定提示', args: '任务' } };
+    expect(feishuTemplateRequest(promptCtx, aliasData('/agent_review 任务', false), false, aliasBot, 0)).toBeUndefined();
+  });
+
+  it('stays on the existing route outside the supported entry shapes', () => {
+    expect(feishuTemplateRequest(ctx, aliasData('/agent_review 任务'), true, aliasBot, 0)).toBeUndefined();
+    expect(feishuTemplateRequest({ ...ctx, chatType: 'p2p' }, aliasData('/agent_review 任务'), false, aliasBot, 0)).toBeUndefined();
+    expect(feishuTemplateRequest(ctx, aliasData('/agent_review 任务'), false, { config: {}, botOpenId: 'ou_bot' }, 0)).toBeUndefined();
+    const appSender = { ...aliasData('/agent_review 任务'), sender: { sender_type: 'app' } };
+    expect(feishuTemplateRequest(ctx, appSender, false, aliasBot, 0)).toBeUndefined();
+  });
+
+  it('validates alias bindings through the pure selector', () => {
+    expect(explicitTemplate(aliases, 'gemini')).toMatchObject({ kind: 'explicit-template', alias: 'gemini', agentId: 'ag_gemini' });
+    expect(() => explicitTemplate(aliases, 'missing')).toThrow('Unknown Agent alias for this entry');
   });
 });

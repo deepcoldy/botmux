@@ -247,6 +247,12 @@ import { migrateSandboxConfigAtStartup } from './services/sandbox-migration.js';
 import * as sessionStore from './services/session-store.js';
 import { resubmitPendingSessionTagsAfterRestore } from './services/session-tag.js';
 import { coordinationModeIsPrimary, initializeDurableCoordinationRuntime, type DurableCoordinationMode } from './services/durable-coordination-runtime.js';
+import { SqliteDurableCoordinationStore } from './services/sqlite-durable-coordination.js';
+import { externalActorAuthorizerFor } from './services/external-actor-authorizer.js';
+import { ExternalAuthorizationCoordinator } from './core/external-authorization-coordinator.js';
+import { buildExternalAuthorizationCard, handleExternalAuthorizationCardAction } from './im/lark/external-authorization-card.js';
+import { beginExternalAuthorizationWait, endExternalAuthorizationWait, setExternalAuthorizationWaitCardObserver } from './core/external-authorization-wait-footer.js';
+import { authorizationContinuationHolds } from './core/external-authorization-lifecycle.js';
 import { effortTaskFingerprint, effortTaskSenderFingerprint, findEffortTaskConfirmation } from './services/codex-effort-task-state.js';
 import { closeLinkRefRuntime, initializeLinkRefRuntime } from './services/link-ref-runtime.js';
 import { startDurableInboxShadowConsumer } from './services/durable-inbox-shadow-consumer.js';
@@ -673,6 +679,7 @@ import {
   sessionSupportsWebTerminal,
   readableTerminalUrlFor,
   findActiveBySessionId,
+  settleExternalAuthorizationWaitCard,
   withActiveSessionKeyLock,
   getDaemonBootId,
   getDaemonStreamingCardUsageSnapshot,
@@ -811,11 +818,11 @@ import { parseTopicHeader, isTopicHeader, isTopicHeaderError, topicHeaderDeclare
 import { EntryAgentConfigError } from './core/resolve-entry-agent.js';
 import { threadDeliveryKey, entryCreationKey } from './core/thread-delivery-key.js';
 import { sessionCliPathOverride } from './core/cli-selection-snapshot.js';
-import { feishuMentionLaunchSnapshot, mentionOpeningBotConfig } from './im/lark/mention-entry-agent.js';
+import { explicitOpeningSnapshot, feishuTemplateRequest, feishuMentionLaunchSnapshot, mentionOpeningBotConfig } from './im/lark/mention-entry-agent.js';
 import { applyTopicModelSpec, resolveTopicSpec, type TopicSpec } from './core/topic-spec.js';
 import { topicHeaderErrorText, topicHeaderReadyText, topicSpecErrorText } from './core/topic-header-messages.js';
 import { SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
-import { AutoCompactCoordinator, autoCompactBlockers, isAutoCompactEligible, reconcileAutoCompactAwaySummaryDeferral, supportsNativeAutoCompactRuntime, type AutoCompactEligibilitySnapshot } from './core/auto-compact.js';
+import { AutoCompactCoordinator, autoCompactBlockers, formatAutoCompactSkipLog, isAutoCompactEligible, isStaleTakeoverExitToken, reconcileAutoCompactAwaySummaryDeferral, supportsNativeAutoCompactRuntime, type AutoCompactEligibilitySnapshot } from './core/auto-compact.js';
 import type { CommandHandlerDeps } from './core/command-handler.js';
 import { findInheritablePeer } from './core/inherit-peer.js';
 import { isCallbackUrl, handleCallbackUrl, resolveUserToken } from './utils/user-token.js';
@@ -7761,10 +7768,18 @@ function observeAutoCompact(ds: DaemonSession, status: string): void {
   autoCompactCoordinator.observe({
     sessionId: ds.session.sessionId,
     idle: status === 'idle',
+    workerGeneration: ds.workerGeneration,
+    readCurrentWorkerGeneration: () => ds.workerGeneration,
     threshold: autoCompactThreshold(),
     readThreshold: autoCompactThreshold,
     readPercent: () => autoCompactPercent(ds),
     eligible: () => autoCompactEligible(ds),
+    // Structured projection drives the skip reason log and the bounded retry
+    // for self-clearing blockers (delivery drain, queued turns, away recap…).
+    blockers: () => autoCompactBlockers(autoCompactSnapshot(ds)),
+    onSkip: (event) => logger.info(
+      `[${tag(ds)}] ${formatAutoCompactSkipLog(event)}`,
+    ),
     onError: (error) => logger.warn(
       `[${tag(ds)}] Auto compact coordinator failed safely: ${error instanceof Error ? error.message : String(error)}`,
     ),
@@ -9438,6 +9453,9 @@ const cardClickTurns = createCardClickTurnBinder({
 });
 setCardClickTurnPoster((larkAppId, body) => cardClickTurns.post(larkAppId, body));
 
+let externalAuthorizationCoordinator: ExternalAuthorizationCoordinator | undefined;
+let localExternalAuthorizationStore: SqliteDurableCoordinationStore | undefined;
+
 const cardDeps: CardHandlerDeps = {
   activeSessions,
   sessionReply,
@@ -9502,6 +9520,12 @@ const cardDeps: CardHandlerDeps = {
       stableV3DistillationErrorCode(err),
     ),
   },
+  externalAuthorizationCardAction: (data, appId) => handleExternalAuthorizationCardAction(
+    data,
+    externalAuthorizationCoordinator && appId === externalAuthorizationCoordinator.larkAppId
+      ? externalAuthorizationCoordinator : undefined,
+    localeForBot(appId),
+  ),
   // 授权成功后重放触发本次申请的原始消息，用户无需再 @ 一遍。
   // replayMessageEvent 由 startLarkEventDispatcher 内部注入到 handlers 上。
   replayGrantedMessage: (data, larkAppId) => {
@@ -30609,12 +30633,18 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 本身。若让解析器看渲染结果，用户发 `/solve /clear` 就能让 `/clear` 占住命令
   // 位，绕过「保留命令必须 @」这条闸。cmdContent 因此始终取闸门校验过的触发词
   // 原文——它必然不是保留命令，解析后会落到正常 spawn 路径。
+  const explicit = feishuTemplateRequest(ctx, data, isForeignBotSender, getBot(larkAppId), resources.length);
+  if (explicit && 'error' in explicit) {
+    await sessionReply(ctx.anchor, explicit.error!, 'text', larkAppId);
+    return;
+  }
   const newTopicCommandPrompt = ctx.commandTrigger
     ? renderCommandTriggerPrompt(ctx.commandTrigger)
     : undefined;
   // 改写前的原文 = 命令解析车道。没有模板时它与 followupContent 逐字相同，
   // 所以这里不需要分支。
-  const newTopicCommandLane = parsed.content.trim();
+  const newTopicCommandLane = explicit ? '' : parsed.content.trim();
+  if (explicit) parsed.content = explicit.body;
   if (newTopicCommandPrompt) parsed.content = newTopicCommandPrompt;
 
   const followupContent = parsed.content.trim();
@@ -30665,6 +30695,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     return;
   }
   const openingSnapshot = (text: string) => {
+    if (explicit) return explicitOpeningSnapshot(selfBotForHeader.config, explicit.selected);
     if (!selfBotForHeader.config.feishuMentionAgent
       || isCliIndependentNoSessionCommand(text, multilineCommandsForRouting(larkAppId, text, parsed.mentions))) {
       return undefined;
@@ -33428,10 +33459,16 @@ async function handleThreadReplyAdmittedInner(
   }
   // 免@ 斜杠命令（续聊路径）：与新话题路径同源、同理由——模板渲染结果只进 CLI
   // 正文，命令解析车道（下面的 cmdContent）保留闸门校验过的触发词原文。
+  const explicit = feishuTemplateRequest(ctx, data, isForeignBot, getBot(larkAppId), resources.length, activeSessions.get(runtimeSessionKey)?.session);
+  if (explicit && 'error' in explicit) {
+    await sessionReply(ctx.anchor, explicit.error!, 'text', larkAppId);
+    return;
+  }
   const threadCommandPrompt = ctx.commandTrigger
     ? renderCommandTriggerPrompt(ctx.commandTrigger)
     : undefined;
-  let threadCommandLane = parsed.content.trim();
+  let threadCommandLane = explicit ? '' : parsed.content.trim();
+  if (explicit) parsed.content = explicit.body;
   if (threadCommandPrompt) parsed.content = threadCommandPrompt;
   if (forwardSeedContent) {
     parsed.content = composeForwardFollowupContent(forwardSeedContent, parsed.content);
@@ -33816,7 +33853,9 @@ async function handleThreadReplyAdmittedInner(
     // An unmatched group inherits the Bot default (undefined). Keep that
     // decision across slash classification and creation just like a selection.
     if (mentionSnapshot === null) {
-      mentionSnapshot = feishuMentionLaunchSnapshot(ctx, data, isForeignBot, getBot(larkAppId));
+      mentionSnapshot = explicit
+        ? explicitOpeningSnapshot(getBot(larkAppId).config, explicit.selected)
+        : feishuMentionLaunchSnapshot(ctx, data, isForeignBot, getBot(larkAppId));
     }
     return mentionSnapshot;
   };
@@ -38712,6 +38751,15 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           + `[idle_ttl=${ttlCount}, live_worker_cap=${suspended.length - ttlCount}; `
           + `cap-limit=${maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS}] source=${source}`,
         );
+        // Suspension is a cold boundary: cancel pending auto-compact arms at
+        // once instead of letting a retry timer fire against a retired worker.
+        // Each result carries the suspended generation; cancelArm skips the
+        // teardown when a replacement generation took over during the sweep's
+        // await window. Cooldown (lastAttemptAt) is preserved; only session
+        // close drops the whole coordinator state.
+        for (const entry of suspended) {
+          autoCompactCoordinator.cancelArm(entry.sessionId, entry.workerGeneration);
+        }
       }
       await retireIdleRemoteSessions(remoteIdleTtlMs(liveBotConfig.idleSuspendMinutes));
     } catch (err) {
@@ -38927,6 +38975,92 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   };
   const memoryAdmissionOwnerAlerts = new WorkerAdmissionOwnerAlerts(ownerAlertDependencies);
   const workerOwnerDiagnostics = new WorkerOwnerDiagnostics(ownerAlertDependencies);
+  const externalAuthorizer = externalActorAuthorizerFor(cfg.larkAppId, cfg.externalActorAuthorization);
+  externalAuthorizationCoordinator?.close();
+  externalAuthorizationCoordinator = undefined;
+  if (externalAuthorizer) {
+    const shared = durableCoordinationRuntime?.mode === 'primary' ? durableCoordinationRuntime.store : undefined;
+    if (!shared) {
+      localExternalAuthorizationStore = new SqliteDurableCoordinationStore(
+        join(config.session.dataDir, `external-authorization-${encodeURIComponent(cfg.larkAppId)}.sqlite`),
+      );
+    }
+    const stateStore = shared ?? localExternalAuthorizationStore!;
+    externalAuthorizationCoordinator = new ExternalAuthorizationCoordinator({
+      larkAppId: cfg.larkAppId,
+      authorizer: externalAuthorizer,
+      ...(cfg.externalActorAuthorization ? { config: cfg.externalActorAuthorization } : {}),
+      state: { store: stateStore, ownerId: `external-authorization:${getDaemonBootId()}` },
+      transport: {
+        render: record => buildExternalAuthorizationCard(record, localeForBot(cfg.larkAppId)),
+        send: (person, _anchor, card, uuid) => sendUserMessage(
+          cfg.larkAppId, person.openId, card, 'interactive', uuid, { timeoutMs: 10_000 },
+        ),
+        update: (_person, messageId, card) => updateMessage(cfg.larkAppId, messageId, card),
+        notifyRaw: async (_person, data, kind) => {
+          const messageId = (data.message as { message_id?: string } | undefined)?.message_id;
+          if (!messageId) return;
+          const english = localeForBot(cfg.larkAppId) === 'en';
+          const content = kind === 'expired'
+            ? (english ? 'The paused request expired before authorization. Please resend it.' : '这条暂停的请求已在授权完成前过期，请重新发送。')
+            : kind === 'full'
+              ? (english ? 'Too many requests are waiting for your authorization. Please complete authorization or retry later.' : '等待你授权的请求过多，请先完成授权或稍后重试。')
+              : (english ? 'Authorization is required, but the private authorization card could not be delivered. Your request was not run.' : '需要本人授权，但私聊授权卡发送失败，请求未执行。');
+          await replyMessage(cfg.larkAppId, messageId, content, 'text');
+        },
+      },
+      replayMessage: async (data, input) => {
+        const handlers = botHandlers.get(input.larkAppId);
+        if (!handlers?.resumeExternalAuthorizedMessage) throw new Error('authorized message replay is not ready');
+        await handlers.resumeExternalAuthorizedMessage(data, input);
+      },
+      setIngressHold: (person, anchor, until) => {
+        const ds = activeSessions.get(sessionKey(anchor, cfg.larkAppId));
+        if (!ds) return;
+        const holds = ds.authorizationIngressHolds ?? (ds.authorizationIngressHolds = new Map());
+        if (until === undefined) holds.delete(person.openId);
+        else holds.set(person.openId, until);
+        if (holds.size) {
+          ds.authorizationIngressContinuationUntil = Math.max(...holds.values());
+        } else {
+          ds.authorizationIngressHolds = undefined;
+          ds.authorizationIngressContinuationUntil = undefined;
+        }
+      },
+      isLocal: ds => findActiveBySessionId(ds.session.sessionId) === ds,
+      ownsSession: ds => findActiveBySessionId(ds.session.sessionId) === ds,
+      ensureOwner: async ds => findActiveBySessionId(ds.session.sessionId) === ds,
+      reattachWorker: async (ds, stillWaiting) => {
+        if (stillWaiting() && (!ds.worker || ds.worker.killed)) forkWorker(ds, '', true);
+      },
+      beginWait: (ds, wait, turnIds) => beginExternalAuthorizationWait(ds, turnIds, wait.cards ?? []),
+      settleWait: async (ds, wait, turnIds, result, stillCurrent) => {
+        if (!stillCurrent()) return;
+        const localCards = endExternalAuthorizationWait(ds, turnIds, result === 'submitted' ? 'authorized' : 'completed');
+        const cards = new Map<string, { turnId: string; messageId: string }>();
+        for (const card of [...(wait.cards ?? []), ...localCards]) cards.set(card.turnId, card);
+        for (const card of cards.values()) {
+          if (!stillCurrent()) return;
+          await settleExternalAuthorizationWaitCard(ds, card, result === 'submitted' ? 'authorized' : 'completed')
+            .catch(error => logger.warn(`[external-authorization] reply-card settlement failed: ${String(error)}`));
+        }
+        if (result === 'dispatch_unknown' || result === 'authorized_without_continuation') {
+          const english = localeForBot(ds.larkAppId) === 'en';
+          await sendUserMessage(ds.larkAppId, wait.openId,
+            result === 'dispatch_unknown'
+              ? (english ? 'Authorization completed, but continuation delivery is uncertain. Check the session before retrying.' : '授权已完成，但自动续跑的投递结果不确定，请先检查会话再重试。')
+              : (english ? 'Authorization completed, but the original turn can no longer be continued. Please send a new request.' : '授权已完成，但原回合已无法自动续跑，请发送新请求。'),
+            'text').catch(() => undefined);
+        }
+      },
+    });
+    setExternalAuthorizationWaitCardObserver((ds, card) => {
+      const coordinator = externalAuthorizationCoordinator;
+      if (!coordinator || ds.larkAppId !== cfg.larkAppId) return;
+      void coordinator.waits.addCard(ds.larkAppId, ds.session.sessionId, card)
+        .catch(error => logger.warn(`[external-authorization] wait card persistence failed: ${String(error)}`));
+    });
+  }
   let bytedcliRetireSession: ((sessionId: string, workerGeneration?: number) => Promise<void>) | undefined;
   installCredentialRecovery(() => [...activeSessions.values()]);
   initWorkerPool({
@@ -38965,6 +39099,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       return record?.state !== 'revoked' ? record?.task : undefined;
     },
     onTriggerTurnStarted: (ds, title, turnId) => beginNewTurn(ds, title, turnId),
+    onExternalAuthorizationRequested: async (ds, turnId) => {
+      await externalAuthorizationCoordinator?.requestTurnAuthorization(ds, turnId);
+    },
     closeSession(ds: DaemonSession): Promise<boolean> {
       // Route through the dashboard-aware helper so session.exited / session.update
       // events fire for withdrawn-message / crash / adopt-exit teardown paths too,
@@ -38973,6 +39110,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       return runDetachedBotTurnMutation(ds.larkAppId, async () => {
         const current = findActiveBySessionId(sessionId);
         if (current !== ds) return false;
+        if (authorizationContinuationHolds(current)) {
+          logger.info(`[${sessionId.substring(0, 8)}] Withdraw auto-close deferred: external authorization continuation is waiting`);
+          return false;
+        }
         if (hasProtectedSessionMutationOwnership(current)) {
           logger.info(`[${sessionId.substring(0, 8)}] Withdraw auto-close deferred: Codex App FIFO became unsettled`);
           return false;
@@ -39291,6 +39432,12 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     },
     onCliExit(ds, context) {
       ds.messageListenerCompletedTurnId = undefined;
+      // A managed CLI can exit and auto-restart inside the SAME live Node
+      // worker, so workerGeneration is unchanged. Without this teardown the new
+      // CLI's first idle observation would coalesce (same generation) into the
+      // old CLI's pending retry chain and fire before the new CLI's own debounce.
+      // Generation matching tears down the old CLI arm; cooldown is preserved.
+      autoCompactCoordinator.cancelArm(ds.session.sessionId, context.workerGeneration);
       const hadInteractiveTurn = !!ds.activeInteractiveTurn;
       ds.activeInteractiveTurn = undefined;
       if (hadInteractiveTurn) {
@@ -39321,8 +39468,131 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         );
       }
     },
+    onSessionRestartBegin(ds, context) {
+      // A begin from a stale worker generation (late IPC after a replacement
+      // took over) must not suppress the current generation's arm.
+      if (context.workerGeneration !== undefined
+        && ds.workerGeneration !== undefined
+        && context.workerGeneration !== ds.workerGeneration) {
+        return;
+      }
+      const source = context.source ?? 'unknown';
+      // Codex auto-upgrade's prompt_ready precedes runtime/thread/convergence
+      // verification, so its hold is released only on the verified settled edge;
+      // ordinary restarts release on the replacement prompt_ready.
+      const releaseOn = source.startsWith('codex_auto_upgrade') ? 'settled' : 'prompt_ready';
+      autoCompactCoordinator.holdArm(
+        ds.session.sessionId,
+        `restart-begin:${source}`,
+        context.workerGeneration,
+        releaseOn,
+        context.episode,
+      );
+    },
+    onSessionRestartAborted(ds, context) {
+      // The restart attempt failed before any worker episode took effect
+      // (synchronous persistence/send/fork error, or a correlated
+      // restart_result failed+untouched receipt): roll the begin hold back
+      // through the authoritative abort seam (it clears an
+      // awaitWorkerEpisode hold that no ready edge will ever release) and
+      // re-observe the still-healthy old CLI so compaction is not stuck
+      // until the TTL. Readiness flags are restored by the pool for
+      // untouched receipts before this callback fires.
+      const released = autoCompactCoordinator.abortRestartHold(
+        ds.session.sessionId, context.workerGeneration,
+      );
+      if (released) observeAutoCompact(ds, 'idle');
+    },
+    onSessionRestartSucceeded(ds, context) {
+      // Correlated restart_result success closes daemon-choke awaits that no
+      // episode-bearing begin cleared (legacy worker without cli_restart_begin
+      // or a folded restart merged into an existing episode). Worker-owned
+      // episode holds are already released by their matching ready/settled.
+      const cleared = autoCompactCoordinator.settleAwaitingRestartHold(
+        ds.session.sessionId, context.workerGeneration,
+      );
+      if (cleared) observeAutoCompact(ds, 'idle');
+    },
+    onCliReady(ds, context) {
+      // Replacement CLI reached prompt_ready: release ordinary-restart holds
+      // (generation- and stable-episode-scoped) so its first idle observation
+      // arms a full debounce. Verification-gated upgrade holds stay until
+      // settled. The stable episode token (not the per-spawn cliGeneration)
+      // correlates the whole begin→ready sequence.
+      const released = autoCompactCoordinator.releaseArmHold(
+        ds.session.sessionId,
+        'prompt_ready',
+        context.workerGeneration,
+        context.episode,
+      );
+      // Re-observe once after release so a quiet session (whose idle screen
+      // edge was consumed during the hold) still arms the chain.
+      if (released) observeAutoCompact(ds, 'idle');
+    },
+    onCliRestartSettled(ds, context) {
+      if (context.outcome === 'verified_ready') {
+        // Upgrade fully verified: release the settled hold (generation- and
+        // episode-scoped) and re-observe idle to re-arm immediately. A stale
+        // episode's settled (e.g. an old upgrade terminal arriving after a
+        // newer episode began) is denied by the episode match.
+        const released = autoCompactCoordinator.releaseArmHold(
+          ds.session.sessionId,
+          'settled',
+          context.workerGeneration,
+          context.episode,
+        );
+        if (released) observeAutoCompact(ds, 'idle');
+      } else if (context.outcome === 'failed') {
+        // Terminal upgrade failure: keep the hold active (late idle must not
+        // re-enter the failed window) but reclassify it as an ordinary
+        // recovery hold so the subsequent /restart's prompt_ready can release.
+        // Episode matching prevents a stale failed terminal from reclassifying
+        // a newer episode's hold.
+        autoCompactCoordinator.reclassifyHoldForRecovery(
+          ds.session.sessionId,
+          context.workerGeneration,
+          context.episode,
+        );
+      } else {
+        // aborted/superseded episode ended: release the verification hold,
+        // subject to the same generation/episode ownership checks.
+        autoCompactCoordinator.releaseArmHold(
+          ds.session.sessionId,
+          'settled',
+          context.workerGeneration,
+          context.episode,
+        );
+      }
+    },
+    onTransferDetach(ds, context) {
+      // Routing transfer retirement bypasses onWorkerExit and persistent detach
+      // needs no claude_exit. Tear down the detached generation's arm by token;
+      // a replacement that already re-armed under a new generation is kept by
+      // the mismatch check.
+      autoCompactCoordinator.cancelArm(ds.session.sessionId, context.workerGeneration);
+    },
     onWorkerExit(ds, context) {
       ds.messageListenerCompletedTurnId = undefined;
+      // Tear down the dead generation's pending bounded recheck chain (covers
+      // idle-TTL/manual suspend that kills the worker). The exiting worker's
+      // generation token makes every takeover ordering safe without a
+      // currentWorker gate: if the coordinator still holds this generation's
+      // arm (including the window where a replacement is assigned but has not
+      // yet observed idle), the token matches and the old chain is removed; if
+      // the replacement already re-armed under a new generation, the token
+      // mismatches and its chain survives. Cooldown is preserved; session
+      // close does the full cancel.
+      //
+      // R18 P2-1: a stale takeover worker's DELAYED exit (a newer worker
+      // generation is already live and its replacement has not reached
+      // ready) must not clear the restart hold bound to the pre-fork
+      // generation — the monotonic token comparison would otherwise match the
+      // hold's old owner and tear down the protection for the replacement.
+      // The current worker's own exit still runs the generation-token
+      // teardown.
+      if (!isStaleTakeoverExitToken(context.workerGeneration, context.currentWorker, ds.workerGeneration)) {
+        autoCompactCoordinator.cancelArm(ds.session.sessionId, context.workerGeneration);
+      }
       // A scheduled turn held behind the TRAE runtime handoff can never be
       // accepted once its worker is gone. Settle that parked run now instead of
       // waiting for the handoff timeout; the same single-exit helper is used by
@@ -40322,6 +40592,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       ),
       handleNewTopic: (data, ctx) => handleNewTopic(data, ctx),
       handleThreadReply: (data, ctx) => handleThreadReply(data, ctx),
+      ...(externalAuthorizationCoordinator ? {
+        authorizeExternalActor: (data: any, ctx: RoutingContext) =>
+          externalAuthorizationCoordinator!.gate(data, ctx.runtimeRoutingAnchor ?? ctx.anchor),
+      } : {}),
       validateTopicHeader: async (header, appId) => (await resolveTopicSpec(header, {
         botCfg: getBot(appId).config,
         scanDirs: getProjectScanDirsForBot(appId),
@@ -40422,6 +40696,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                   && local.workerReady === true && local.worker && !local.worker.killed) {
                 takeoverFailureBudget.recordSuccess(stableKey);
               }
+              await externalAuthorizationCoordinator?.restoreSession(local);
               return { session: local.session, owner: local };
             }
             const takeover = await takeOverDurableActiveRemoteSession(
@@ -40441,6 +40716,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
               );
             }
             noteDurableIngressWaiting(takeover.ds);
+            await externalAuthorizationCoordinator?.restoreSession(takeover.ds);
             return { session: takeover.ds.session, owner: takeover.ds };
           } catch (error) {
             await primaryRuntime.session.releaseLease(stableKey);
@@ -41059,6 +41335,15 @@ export async function startDaemon(botIndex?: number): Promise<void> {
 
   for (const startDispatcher of startEventDispatchers) startDispatcher();
   if (!cfg.apiOnly) void closeSessionsInGoneChatsOnStartup({ larkAppId: cfg.larkAppId, activeSessions });
+  if (externalAuthorizationCoordinator) {
+    await externalAuthorizationCoordinator.recoverHeld();
+    const restored = new Set<string>();
+    for (const ds of activeSessions.values()) {
+      if (restored.has(ds.session.sessionId)) continue;
+      restored.add(ds.session.sessionId);
+      await externalAuthorizationCoordinator.restoreSession(ds);
+    }
+  }
   sendStartupWelcomeMessages(durableCoordinationRuntime?.mode ?? 'disabled');
   if (durableCoordinationRuntime?.mode === 'primary') {
     const deliverDurablePrimaryMessage = async (
@@ -43078,6 +43363,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     vcMeetingRuntimeLeaseRecovery.reset();
     for (const timer of deferredScheduleSettleTimers.values()) clearTimeout(timer);
     deferredScheduleSettleTimers.clear();
+    externalAuthorizationCoordinator?.close();
+    externalAuthorizationCoordinator = undefined;
+    setExternalAuthorizationWaitCardObserver(undefined);
+    await localExternalAuthorizationStore?.close().catch(() => undefined);
+    localExternalAuthorizationStore = undefined;
     vcMeetingReceiverRecoveryReady = false;
     stopCliRuntimeUpdateMonitor();
     v3ProgressCardManager.close();

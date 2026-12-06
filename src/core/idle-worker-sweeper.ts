@@ -25,6 +25,7 @@ import { controllerForSession } from './session-controller.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
 import { logger } from '../utils/logger.js';
 import { hasDurableIngressWaiting } from './durable-ingress-wait.js';
+import { authorizationContinuationHolds } from './external-authorization-lifecycle.js';
 
 /**
  * Default per-bot live-session cap applied when a bot has no explicit
@@ -112,6 +113,13 @@ interface AsyncReclaimIdleWorkersOptions extends ReclaimIdleWorkersOptions {
 export interface IdleWorkerSweepResult {
   sessionId: string;
   reason: string;
+  /**
+   * Worker generation of the suspended worker at suspension time. Consumers
+   * that key per-session teardown (e.g. the auto-compact coordinator) match
+   * it against the arming generation so a replacement that took over during
+   * the sweep's post-await window is not torn down by the stale result.
+   */
+  workerGeneration?: number;
 }
 
 export interface IdleSuspendCandidate {
@@ -240,8 +248,9 @@ function conservativeIdleActivityAt(ds: DaemonSession): number | undefined {
  * closed here. New guards must be added HERE, not only to the automatic
  * selector, so operator and automatic reclaims never drift apart.
  */
-export function hasUnsettledIdleSuspendState(ds: DaemonSession): boolean {
+export function hasUnsettledIdleSuspendState(ds: DaemonSession, now: number = Date.now()): boolean {
   return hasProtectedSessionMutationOwnership(ds)
+    || authorizationContinuationHolds(ds, now)
     || isSessionTransferring(ds)
     || !!ds.pendingRepo
     || !!ds.pendingRepoCommitInFlight
@@ -305,7 +314,7 @@ export function hasUnsettledIdleSuspendState(ds: DaemonSession): boolean {
  * session, so this only has to be conservative about Host-side state.
  */
 export function isIdleForReleaseDetach(ds: DaemonSession, nowMs: number, idleMs: number): boolean {
-  if (idleMs <= 0 || hasUnsettledIdleSuspendState(ds)) return false;
+  if (idleMs <= 0 || hasUnsettledIdleSuspendState(ds, nowMs)) return false;
   if (ds.activeInteractiveTurn || ds.preparingInteractiveTurn) return false;
   if (hasDurableIngressWaiting(ds, nowMs)) return false;
   const lastActivity = Date.parse(ds.session.lastMessageAt ?? '');
@@ -385,7 +394,7 @@ function strictIdleCandidateState(ds: DaemonSession, olderThanMs: number, now: n
     || ds.initConfig?.adoptMode || ds.session.locked === true
     || getSessionPersistentBackendType(ds) === undefined
     || !workerReady || ds.lastScreenStatus !== 'idle'
-    || hasUnsettledIdleSuspendState(ds)) return;
+    || hasUnsettledIdleSuspendState(ds, now)) return;
   const lastActivityAt = conservativeIdleActivityAt(ds);
   if (lastActivityAt === undefined || lastActivityAt > now || now - lastActivityAt < olderThanMs) return;
   const backend = persistentBackendTargetForSession(ds);
@@ -747,6 +756,7 @@ function canReclaimIdleWorker(ds: DaemonSession, now: number): boolean {
     // Background work dies with the CLI. An idle screen can also precede
     // input acceptance or the terminal and delivery of an accepted turn.
     && !(ds.backgroundTaskCount && ds.backgroundTaskCount > 0)
+    && !authorizationContinuationHolds(ds, now)
     && !hasUnacceptedCliInput(ds)
     && !holdsReclaimForUnsettledTurn(ds, now);
 }
@@ -888,8 +898,16 @@ export async function sweepIdleWorkersAsync(
     const isTtl = idleTtlExpiredNow(candidate, opts);
     if (!isTtl && (cap <= 0 || !exceedsLiveWorkerCap(activeSessions, cap) || terminalViewerHoldsWorker(candidate.worker, opts.now ?? Date.now()))) continue;
     const reason = isTtl ? IDLE_TTL_REASON : 'live_worker_cap';
+    // Capture the generation BEFORE the kill: the worker exit fence may advance
+    // ds.workerGeneration asynchronously, and the result must identify the
+    // generation this sweep actually suspended.
+    const suspendedWorkerGeneration = candidate.workerGeneration;
     if (!suspendAutomaticCandidate(candidate, reason, 'cap_ttl')) continue;
-    suspended.push({ sessionId: candidate.session.sessionId, reason });
+    suspended.push({
+      sessionId: candidate.session.sessionId,
+      reason,
+      workerGeneration: suspendedWorkerGeneration,
+    });
   }
   return suspended;
 }

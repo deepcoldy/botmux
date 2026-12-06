@@ -161,6 +161,7 @@ Notes on `BOTMUX_LOOPBACK_PEERS`:
 | `~/.botmux/logs/` | Background process logs; also viewable with `botmux logs` |
 | `~/.botmux/bin/botmux` | Entry script for the global `botmux` command (written automatically) |
 | `~/.botmux/lark-scopes.json` | Full list of recommended Feishu scopes (written during setup; copy it into the open platform's bulk import) |
+| `~/.botmux/lark-scopes.lark.json` | Scope list Lark (international) can import, without the scopes the Lark console's bulk import rejects (written when setup of a Lark bot prints the manual configuration steps) |
 | `~/.botmux/.dashboard-port` | The port the Dashboard actually listens on |
 | `~/.botmux/.dashboard-secret` | Dashboard signing secret (mode 0600, keep it private) |
 | `~/.botmux/audit/` | Dashboard terminal-takeover audit log |

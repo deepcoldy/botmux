@@ -1,5 +1,6 @@
 import { normalizeMojoConfig } from '../adapters/backend/mojo-types.js';
 import { normalizeRemoteRunnerConfig } from '../adapters/backend/remote-runner-config.js';
+import { parseExternalActorAuthorizationConfig } from '../services/external-actor-authorizer.js';
 import { retiredCli } from '../adapters/cli/retired-cli.js';
 import { normalizeCliRuntimeConfig, supportsConfiguredCliRuntime } from '../adapters/cli/runtime.js';
 import { normalizeSandboxMode, normalizeScratchStorage, type SandboxMode } from '../adapters/cli/sandbox-mode.js';
@@ -270,6 +271,12 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
       }
       if (entry.remoteRunner !== undefined) {
         normalizeRemoteRunnerConfig(entry.remoteRunner);
+      }
+      if (entry.externalActorAuthorization !== undefined) {
+        // Same fail-closed parser as the daemon loader: an enabled block with a
+        // missing/non-executable command must fail setup/doctor instead of
+        // silently leaving the authorization boundary unenforced.
+        parseExternalActorAuthorizationConfig(entry.externalActorAuthorization);
       }
       if (entry.sandboxNetworkPolicy !== undefined) {
         parseSandboxNetworkPolicy(entry.sandboxNetworkPolicy);
