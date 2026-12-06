@@ -5357,6 +5357,12 @@ async function autoUpgradeCodex(target: CodexExecutable, running: CodexProcess[]
   rawInputRestartGate = true;
   cliSpawnGeneration++;
   intentionalRestartBackend = backend!;
+  // This upgrade has its own teardown (does not funnel through
+  // restartCliProcess) and suppresses claude_exit; tell the daemon to drop
+  // stale maintenance arms before the old retry can fire during restoring.
+  // Inline process.send (not the module `send` helper) so the AST-extracted
+  // function harnesses that evaluate autoUpgradeCodex standalone stay self-contained.
+  try { process.send?.({ type: 'cli_restart_begin', reason: 'codex_auto_upgrade' }); } catch { /* IPC unavailable */ }
   // What EVERY restore pass of this upgrade inherits — the first one and any
   // launch-config convergence pass alike. A convergence pass is not an
   // ordinary restart: it must keep the upgrade's guarantees, or it would undo
@@ -51272,6 +51278,11 @@ async function restartCliProcess(
   // old backend's terminal attribution.
   revokeManagedTurnOriginForRestart();
   log(`Restart requested (${reason})`);
+  // The Node worker stays alive and no claude_exit/worker-exit reaches the
+  // daemon for this in-worker CLI restart; notify it so stale auto-compact
+  // arms are torn down by the unchanged daemon generation. Inline
+  // process.send keeps AST-extracted restartCliProcess harnesses self-contained.
+  try { process.send?.({ type: 'cli_restart_begin', reason: `cli_restart:${reason}` }); } catch { /* IPC unavailable */ }
   // Tier-2 guard: 2nd consecutive in-worker restart forces FRESH. Tier-1
   // adapter probing is still re-run on every spawn. skipRestartBudget（角色
   // 切换的 cwd-move respawn）不计入：那是用户主动迁移不是崩溃恢复，计进去

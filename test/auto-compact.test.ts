@@ -1221,5 +1221,11 @@ describe('auto-compact unattended worker write gate', () => {
     // worker-pool invokes those hooks at the shared choke points.
     expect(workerPool).toContain('callbacks?.onSessionRestartBegin?.(');
     expect(workerPool).toContain('callbacks?.onTransferDetach?.(');
+    // Worker-side CLI restarts that suppress claude_exit (shared
+    // restartCliProcess and Codex auto-upgrade) emit the cli_restart_begin
+    // IPC; the pool routes it to the same restart-begin teardown callback.
+    expect(worker).toContain("type: 'cli_restart_begin'");
+    expect(worker).toContain("process.send?.({ type: 'cli_restart_begin'");
+    expect(workerPool).toContain("msg as WorkerToDaemon)?.type === 'cli_restart_begin'");
   });
 });

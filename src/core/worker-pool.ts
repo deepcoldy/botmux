@@ -38567,6 +38567,19 @@ function setupWorkerHandlers(
   worker.on('message', msg => {
     // Consumed only by the exact child's correlated private read listener.
     if ((msg as WorkerToDaemon)?.type === 'observe_terminal_tail_result') return;
+    // Worker-side CLI restart (in-worker restartCliProcess / Codex auto-upgrade)
+    // suppresses claude_exit and keeps the daemon generation; route the
+    // restart-begin notice to the same daemon teardown callback used by the
+    // daemon-initiated requestSessionRestart choke point.
+    if ((msg as WorkerToDaemon)?.type === 'cli_restart_begin') {
+      const reason = (msg as { reason?: string }).reason ?? 'worker_cli_restart';
+      try {
+        callbacks?.onSessionRestartBegin?.(ds, { workerGeneration, source: reason });
+      } catch (err) {
+        logger.warn(`[${t}] cli-restart-begin callback failed (${reason}): ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return;
+    }
     const pending = handleWorkerMessage(msg as WorkerToDaemon);
     // EventEmitter ignores the return value, so keep an explicit rejection
     // observer. Direct callers can still await the actual admission/effect.

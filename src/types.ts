@@ -3307,6 +3307,11 @@ export type WorkerToDaemonBase =
       seeded?: boolean;
     }
   | { type: 'native_session_title_generated'; title: string }
+  /** Worker-side CLI incarnation is about to restart through a path that
+   *  suppresses `claude_exit` and keeps the daemon workerGeneration (shared
+   *  `restartCliProcess` callers, Codex auto-upgrade). The daemon tears down
+   *  stale auto-compact arms via the restart-begin callback. */
+  | { type: 'cli_restart_begin'; reason?: string }
   | {
     type: 'claude_exit';
     code: number | null;
