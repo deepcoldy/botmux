@@ -28,8 +28,10 @@ import { detectAidenCodexModels } from './aiden-model-catalog.js';
 import { atomcodeConfigIdentity } from './atomcode-models.js';
 import { codexConfigIdentity } from './codex-service-tier-catalog.js';
 import { claudeConfigIdentity, readClaudeProbeSnapshot, CLAUDE_STATIC_FALLBACK_MARKER } from '../adapters/cli/claude-model-catalog.js';
+import { qoderConfigDir } from './qoder-models.js';
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   catalogReasoningEffortsForModel,
   isCodexReasoningCliId,
@@ -150,6 +152,16 @@ interface DetectCacheEntry {
   readonly claudePickerReplace?: boolean;
 }
 
+function qoderConfigIdentity(env: NodeJS.ProcessEnv): string {
+  const dir = qoderConfigDir(env);
+  try {
+    const stat = statSync(join(dir, 'settings.json'));
+    return `${dir}:${stat.size}:${stat.mtimeMs}`;
+  } catch {
+    return `${dir}:absent`;
+  }
+}
+
 async function runtimeCacheIdentity(
   executable: string | undefined,
   resolveExecutable: (command: string) => string | Promise<string>,
@@ -213,18 +225,20 @@ async function detectModelCatalogWith(
     const claudeSnapshot = opt.cliId === 'claude-code'
       ? readClaudeProbeSnapshot(probeEnv, opts?.probeConfigDir)
       : null;
-    // 配置文件身份：Codex/atomcode 在探测前一刻计算（并在写缓存前复核旋转）；
+    // 配置文件身份：Codex/atomcode/qodercli 在探测前一刻计算（并在写缓存前复核旋转）；
     // Claude 用 operation 前同源快照身份（快照注入 adapter，探测期间不变）。
     const readConfigIdentity = (): string => (
       isCodexReasoningCliId(opt.cliId)
         ? codexConfigIdentity(probeEnv ?? process.env)
         : opt.cliId === 'atomcode'
           ? atomcodeConfigIdentity(probeEnv ?? process.env)
-          : claudeSnapshot
-            ? claudeSnapshot.identity
-            : opt.cliId === 'claude-code'
-              ? claudeConfigIdentity(probeEnv, opts?.probeConfigDir)
-              : ''
+          : opt.cliId === 'qodercli'
+            ? qoderConfigIdentity(probeEnv ?? process.env)
+            : claudeSnapshot
+              ? claudeSnapshot.identity
+              : opt.cliId === 'claude-code'
+                ? claudeConfigIdentity(probeEnv, opts?.probeConfigDir)
+                : ''
     );
     const configIdentity = readConfigIdentity();
     // 与 detectClaudeModels 的 replace 短路条件逐字对齐：显式 bot/overlay
@@ -483,6 +497,11 @@ export async function buildModelChoicesResponse(
           return catalogReasoningEffortsForModel(entry.slug, live?.modelCapabilities)
             ? [entry.slug, [...reasoningEffortsForCliModel(selectedCliId, entry.slug, live?.modelCapabilities)]] as const
             : null;
+        }
+        if (selectedCliId === 'qodercli') {
+          if (!catalogReasoningEffortsForModel(entry.slug, live?.modelCapabilities)) return null;
+          const enforced = reasoningEffortsForCliModel(selectedCliId, entry.slug, live?.modelCapabilities);
+          return enforced.length > 0 ? [entry.slug, [...enforced]] as const : null;
         }
         const detected = (entry.reasoningEfforts ?? []).filter(isCodexReasoningEffort);
         const enforced = reasoningEffortsForCliModel(selectedCliId, entry.slug);
