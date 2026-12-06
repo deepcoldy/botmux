@@ -987,6 +987,36 @@ describe('shouldSuppressBridgeEmit', () => {
     )).toBe(false);
   });
 
+  it('non-adopt: explicit responseKind=progress without replyCardResponseKind never swallows a shorter final', () => {
+    const longProgress = '核心功能开发、单元测试、类型检查与本地预览构建均已通过，正在移动端浏览器中跑通全流程真实业务验收，验证通过后立即发布独立体验链接。';
+    const shorterFinal = 'Verification failed on proxy config; build stopped before publish.';
+    const progressMarker: BridgeSendMarker = {
+      sentAtMs: 200,
+      responseKind: 'progress',
+      ...buildBridgeSendMarkerContent(longProgress),
+    };
+    expect(shouldSuppressBridgeEmit(
+      { ...turn(100), finalText: shorterFinal },
+      500,
+      [progressMarker],
+      false,
+      'send',
+    )).toBe(false);
+    // Once an explicit final is sent, fallback is still suppressed unconditionally.
+    const finalMarker: BridgeSendMarker = {
+      sentAtMs: 300,
+      responseKind: 'final',
+      ...buildBridgeSendMarkerContent(shorterFinal),
+    };
+    expect(shouldSuppressBridgeEmit(
+      { ...turn(100), finalText: shorterFinal },
+      500,
+      [progressMarker, finalMarker],
+      false,
+      'send',
+    )).toBe(true);
+  });
+
   it('never lets a terminal-independent outbound message replace the turn final', () => {
     const final = 'final answer';
     const marker: BridgeSendMarker = {
