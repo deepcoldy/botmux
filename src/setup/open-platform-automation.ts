@@ -4275,7 +4275,7 @@ export function isVersionCommitted(payload: unknown, versionId: string): boolean
 }
 
 /** 免审版本从提交到上线实测约 2 秒；回读到「审核中」后按这个节奏复查，合计约 4 秒。 */
-const DEFAULT_REVIEW_SETTLE_DELAYS_MS: readonly number[] = [1_500, 2_500];
+export const DEFAULT_REVIEW_SETTLE_DELAYS_MS: readonly number[] = [1_500, 2_500];
 
 /**
  * `app_version/list` 里某个 versionId 的状态与版本号。找不到返回 undefined。

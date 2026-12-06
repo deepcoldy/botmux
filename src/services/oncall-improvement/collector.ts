@@ -1,7 +1,7 @@
 import { scrubSecrets } from '../insight/scrub.js';
 import { buildSafeInsightConversation } from '../insight/report.js';
 import { evaluateOwnerGroupFollowFilter, type OwnerGroupFollowConfig } from '../owner-group-follow-policy.js';
-import { listOwnerFollowChatItems } from '../owner-group-follow-runtime.js';
+import { listOwnerFollowChatItems, ownerFollowChatPages } from '../owner-group-follow-runtime.js';
 import type { ProtectedResultStore } from '../protected-result-store.js';
 import type { Session } from '../../types.js';
 import { sha256, type EvidenceRef, type ImprovementCoverage } from './store.js';
@@ -48,8 +48,10 @@ function sessionConversation(session: Session, from: number, to: number) {
   { limit: 100, activityWindow: { from, to, contextTurns: 2 } });
 }
 
+export type ImprovementExpansion = OwnerGroupFollowConfig | { kind: 'all'; excludeChatIds?: string[] };
+
 export async function* improvementChatCandidates(
-  groups: string[], expansion: OwnerGroupFollowConfig | undefined, read: ReadLark, signal: AbortSignal,
+  groups: string[], expansion: ImprovementExpansion | undefined, read: ReadLark, signal: AbortSignal,
   onExpansionFailure: () => void, onTruncation?: () => void,
 ): AsyncGenerator<[chatId: string, source: 'oncall' | 'expansion']> {
   const seen = new Set(groups.filter(id => groupId.test(id)));
@@ -60,15 +62,32 @@ export async function* improvementChatCandidates(
     remaining--;
     yield [chatId, 'oncall'];
   }
-  if (!expansion?.includeRules?.length) return;
+  if (!expansion || (!('kind' in expansion) && !expansion.includeRules?.length)) return;
   // A readiness probe can stop without enumerating expansion once the cap is met.
   if (!remaining && !onTruncation) return;
+  const broad = 'kind' in expansion;
+  const page = (cursor?: string) => {
+    signal.throwIfAborted();
+    return read('chats', new URLSearchParams({ page_size: '100', ...(broad ? { sort_type: 'ByActiveTimeDesc' } : {}), ...(cursor ? { page_token: cursor } : {}) }));
+  };
   try {
-    const items = await listOwnerFollowChatItems(cursor => {
-      signal.throwIfAborted();
-      return read('chats', new URLSearchParams({ page_size: '100', ...(cursor ? { page_token: cursor } : {}) }));
-    });
-    for (const chat of items) {
+    if (broad) {
+      if (!remaining) { onTruncation?.(); return; }
+      const excluded = new Set(expansion.excludeChatIds);
+      for await (const { chats, hasMore } of ownerFollowChatPages(page)) {
+        signal.throwIfAborted();
+        const eligible = chats.filter(chat => !seen.has(chat.chatId) && !excluded.has(chat.chatId));
+        const picked = eligible.slice(0, remaining);
+        remaining -= picked.length;
+        for (const chat of picked) yield [chat.chatId, 'expansion'];
+        if (!remaining) {
+          if (hasMore || eligible.length > picked.length) onTruncation?.();
+          return;
+        }
+      }
+      return;
+    }
+    for (const chat of await listOwnerFollowChatItems(page)) {
       if (seen.has(chat.chatId) || !evaluateOwnerGroupFollowFilter(expansion, chat).matched) continue;
       if (remaining === 0) { onTruncation?.(); return; }
       remaining--;
@@ -82,7 +101,7 @@ export async function* improvementChatCandidates(
 
 export async function collectImprovementEvidence(input: {
   appId: string; owner: string; from: number; to: number; groups: string[]; sessions: Session[];
-  expansion?: OwnerGroupFollowConfig; read: ReadLark; signal: AbortSignal;
+  expansion?: ImprovementExpansion; read: ReadLark; signal: AbortSignal;
   protection: Pick<ProtectedResultStore, 'redactMessage' | 'sessionHasProtection'>;
   conversation?: typeof sessionConversation;
 }): Promise<{ evidence: Evidence[]; coverage: ImprovementCoverage }> {
