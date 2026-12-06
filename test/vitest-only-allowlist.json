@@ -164,6 +164,8 @@
   "test/execution-capacity-v3-startup-races.test.ts",
   "test/execution-capacity-wake-lifecycle.test.ts",
   "test/execution-capacity.test.ts",
+  "test/external-authorization-continuation-dispatch.test.ts",
+  "test/external-authorization-slash.test.ts",
   "test/federated-bot-admins-protocol.test.ts",
   "test/federated-same-owner-trust.test.ts",
   "test/feedback-extension-api.test.ts",
