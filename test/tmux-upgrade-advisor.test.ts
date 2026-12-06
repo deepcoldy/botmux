@@ -13,7 +13,9 @@ import {
   fanOutTmuxSwitchSuspend,
   formatTmuxStatusAdvice,
   isNoTmuxServerError,
+  isTmuxProtocolMismatchError,
   killTmuxServer,
+  probeTmuxFacts,
   retireEmptyTmuxServer,
   readTmuxUpgradeStoreFrom,
   tmuxUpgradeStorePathIn,
@@ -1185,6 +1187,128 @@ describe('production fan-out and probes', () => {
     expect(isNoTmuxServerError('server exited unexpectedly')).toBe(false);
     expect(isNoTmuxServerError('lost server')).toBe(false);
     expect(isNoTmuxServerError('')).toBe(false);
+  });
+
+  it('protocol mismatch against a newer running server resolves via the server binary and never nags to downgrade', async () => {
+    const newerServer = `${min.major}.${min.minor + 2}a`;
+    expect(isTmuxProtocolMismatchError('server exited unexpectedly\n')).toBe(true);
+    expect(isTmuxProtocolMismatchError('protocol version mismatch (client 7, server 8)')).toBe(true);
+    expect(isTmuxProtocolMismatchError('no server running on /tmp/tmux-1000/botmux')).toBe(false);
+
+    const facts = await probeTmuxFacts('botmux', {
+      resolveServerBinary: () => '/opt/conda/bin/tmux',
+      exec: async (bin, args) => {
+        if (bin === 'tmux' && args[0] === '-V') return { ok: true, stdout: `tmux ${OLD}\n` };
+        if (bin === 'tmux') return { ok: false, timedOut: false, stderr: 'server exited unexpectedly\n' };
+        if (bin === '/opt/conda/bin/tmux' && args.includes('list-sessions')) {
+          return { ok: true, stdout: 'bmx-1\nbmx-2\n' };
+        }
+        if (bin === '/opt/conda/bin/tmux' && args.includes('display-message')) {
+          return { ok: true, stdout: `${newerServer}\n` };
+        }
+        return { ok: false, timedOut: false, stderr: 'unexpected' };
+      },
+    });
+    expect(facts).toEqual({
+      client: OLD,
+      serverRunning: true,
+      server: newerServer,
+      serverUnknown: false,
+      sessions: 2,
+      protocolMismatch: true,
+    });
+    // The running server is already >= recommendation and newer than PATH's
+    // client: never send a false needs_upgrade card that upgrades /usr/bin/tmux
+    // to 3.5a and then offers to kill/downgrade the live 3.6a server.
+    expect(deriveTmuxFactPhase(facts)).toBe('done');
+    const h = harness({}, facts);
+    await h.advisor.tick();
+    expect(h.state.sent).toHaveLength(0);
+
+    // If an open card existed from an earlier flip, reconciling with the live
+    // newer server closes it to `done` displaying the live server's release.
+    const open = harness();
+    await open.advisor.tick();
+    expect(open.state.sent).toHaveLength(1);
+    open.state.facts = facts;
+    await open.advisor.tick();
+    expect(open.store().card!.model).toMatchObject({
+      phase: 'done',
+      client: newerServer,
+      server: newerServer,
+      serverSessions: 2,
+    });
+  });
+
+  it('unreadable protocol mismatch fails closed (null) instead of sending a blind upgrade card', async () => {
+    const facts = await probeTmuxFacts('botmux', {
+      resolveServerBinary: () => null,
+      exec: async (_bin, args) => (
+        args[0] === '-V'
+          ? { ok: true, stdout: `tmux ${OLD}\n` }
+          : { ok: false, timedOut: false, stderr: 'server exited unexpectedly\n' }
+      ),
+    });
+    expect(facts).toMatchObject({
+      client: OLD,
+      serverRunning: true,
+      server: null,
+      serverUnknown: true,
+      protocolMismatch: true,
+    });
+    expect(deriveTmuxFactPhase(facts)).toBeNull();
+    const h = harness({}, facts);
+    await h.advisor.tick();
+    expect(h.state.sent).toHaveLength(0);
+
+    // F5: if an older needs_upgrade card was already open and the host enters
+    // unreadable protocolMismatch before the owner clicks RUN, runUpgrade
+    // fails closed instead of blindly running the installer or fabricating pending_switch.
+    const staleOpen = harness();
+    await staleOpen.advisor.tick();
+    staleOpen.state.facts = facts;
+    const clickMismatch: any = await staleOpen.click(TMUX_UPGRADE_ACTION_RUN);
+    await clickMismatch.afterAck();
+    expect(staleOpen.deps.executeUpgrade).not.toHaveBeenCalled();
+    expect(staleOpen.store().card!.model.phase).toBe('upgrade_failed');
+    expect(staleOpen.buttonsOf(staleOpen.lastCard())).not.toContain(TMUX_UPGRADE_ACTION_SWITCH_NOW);
+
+    // Likewise if a compliant newer server came online before the owner clicked
+    // RUN on a stale card, runUpgrade settles straight to `done` without installing.
+    const newerServer = `${min.major}.${min.minor + 2}a`;
+    const becameDone = harness();
+    await becameDone.advisor.tick();
+    becameDone.state.facts = {
+      client: OLD,
+      serverRunning: true,
+      server: newerServer,
+      serverUnknown: false,
+      sessions: 2,
+      protocolMismatch: true,
+    };
+    const clickDone: any = await becameDone.click(TMUX_UPGRADE_ACTION_RUN);
+    await clickDone.afterAck();
+    expect(becameDone.deps.executeUpgrade).not.toHaveBeenCalled();
+    expect(becameDone.store().card!.model).toMatchObject({ phase: 'done', client: newerServer });
+  });
+
+  it('protocol mismatch followed by server exit during retry reports serverRunning=false cleanly', async () => {
+    const exitedOnList = await probeTmuxFacts('botmux', {
+      resolveServerBinary: () => '/opt/conda/bin/tmux',
+      exec: async (bin, args) => {
+        if (bin === 'tmux' && args[0] === '-V') return { ok: true, stdout: `tmux ${NEW}\n` };
+        if (bin === 'tmux') return { ok: false, timedOut: false, stderr: 'server exited unexpectedly\n' };
+        return { ok: false, timedOut: false, stderr: 'no server running on /tmp/tmux-1000/botmux\n' };
+      },
+    });
+    expect(exitedOnList).toEqual({
+      client: NEW,
+      serverRunning: false,
+      server: null,
+      serverUnknown: false,
+      sessions: 0,
+    });
+    expect(deriveTmuxFactPhase(exitedOnList)).toBe('done');
   });
 });
 
