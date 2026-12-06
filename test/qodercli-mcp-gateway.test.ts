@@ -16,18 +16,23 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
+import { createAtomcodeAdapter } from '../src/adapters/cli/atomcode.js';
 import { createQodercliAdapter } from '../src/adapters/cli/qodercli.js';
 import { resolveCommandReal } from '../src/adapters/cli/registry.js';
 import {
+  defaultGatewayEntry,
   ensureGatewayEntry,
   ensureQoderConfigGatewayEntry,
   ensureQoderGatewayForAcpSession,
+  ensureQoderGatewayForEnv,
   inspectGatewayEntry,
   resolveQoderGatewayConfigPath,
 } from '../src/core/plugins/mcp/gateway-installer.js';
 import {
   MCP_GATEWAY_FORWARDED_ENV_KEYS,
+  MCP_GATEWAY_INSTALL_ENTRY_ENV,
   MCP_GATEWAY_OWNER_ENV,
+  MCP_GATEWAY_REQUIRED_ENV,
 } from '../src/core/plugins/mcp/environment.js';
 import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
 
@@ -880,4 +885,132 @@ describe('Qoder CLI MCP Gateway installer & wiring', () => {
     expect(getOutput).toContain('BOTMUX_SESSION_ID=e2e-sess-1');
     expect(getOutput).toContain('BOTMUX_MCP_GATEWAY_REQUIRED=1');
   }, 30_000);
+
+  it('ensureQoderGatewayForEnv strictly reads supplied env, prefers frozen entry, rejects relative/symlink targets, and fast-paths read-only dirs', () => {
+    const adapter = createQodercliAdapter('/bin/true');
+    const ambientQoder = join(root, 'ambient-qoder');
+    const customQoder = join(root, 'env-custom-qoder');
+    const relocatedHome = join(root, 'env-relocated-home');
+    mkdirSync(ambientQoder, { recursive: true });
+    mkdirSync(relocatedHome, { recursive: true });
+    vi.stubEnv('QODER_CONFIG_DIR', ambientQoder);
+
+    // Rejects relative paths and non-qoder adapters without writing anything.
+    expect(ensureQoderGatewayForEnv(adapter, { HOME: 'relative/home' })).toBeUndefined();
+    expect(ensureQoderGatewayForEnv(adapter, { HOME: '~/not-expanded' })).toBeUndefined();
+    expect(ensureQoderGatewayForEnv(adapter, { QODER_CONFIG_DIR: 'relative/qoder' })).toBeUndefined();
+    expect(ensureQoderGatewayForEnv(adapter, { HOME: 'relative/home', QODER_CONFIG_DIR: '~' })).toBeUndefined();
+    expect(ensureQoderGatewayForEnv(adapter, { HOME: 'relative/home', QODER_CONFIG_DIR: '~/sub' })).toBeUndefined();
+    expect(ensureQoderGatewayForEnv(createAtomcodeAdapter('/bin/atomcode'), { QODER_CONFIG_DIR: customQoder })).toBeUndefined();
+    expect(existsSync(customQoder)).toBe(false);
+
+    // Never resurrects process.env.QODER_CONFIG_DIR when absent from supplied env
+    // (critical for envUnset / strict envPolicy / willReattachPersistent).
+    const homeReport = ensureQoderGatewayForEnv(adapter, { HOME: relocatedHome });
+    expect(homeReport?.state).toBe('installed');
+    expect(homeReport?.configPath).toBe(join(realpathSync(relocatedHome), '.qoder', 'settings.json'));
+    expect(existsSync(join(ambientQoder, 'settings.json'))).toBe(false);
+
+    // Supports tilde expansion (~ and ~/sub) against supplied HOME.
+    const tildeSubReport = ensureQoderGatewayForEnv(adapter, { HOME: relocatedHome, QODER_CONFIG_DIR: '~/tilde-qoder' });
+    expect(tildeSubReport?.state).toBe('installed');
+    expect(tildeSubReport?.configPath).toBe(join(realpathSync(relocatedHome), 'tilde-qoder', 'settings.json'));
+    const tildeRootReport = ensureQoderGatewayForEnv(adapter, { HOME: relocatedHome, QODER_CONFIG_DIR: '~' });
+    expect(tildeRootReport?.state).toBe('installed');
+    expect(tildeRootReport?.configPath).toBe(join(realpathSync(relocatedHome), 'settings.json'));
+
+    // Prefers frozen BOTMUX_MCP_GATEWAY_INSTALL_ENTRY from env and falls back on malformed/relative entries.
+    const frozenEnv = {
+      HOME: relocatedHome,
+      QODER_CONFIG_DIR: customQoder,
+      [MCP_GATEWAY_REQUIRED_ENV]: '1',
+      [MCP_GATEWAY_INSTALL_ENTRY_ENV]: JSON.stringify({
+        command: '/bin/frozen-botmux',
+        args: ['mcp', 'serve'],
+        maxToolTimeoutMs: 750_000,
+      }),
+    };
+    expect(ensureQoderGatewayForEnv(adapter, frozenEnv)?.state).toBe('installed');
+    expect(ensureQoderGatewayForEnv(adapter, frozenEnv)?.state).toBe('unchanged');
+    const installed = JSON.parse(readFileSync(join(customQoder, 'settings.json'), 'utf8')).mcpServers.botmux;
+    expect(installed.command).toBe('/bin/frozen-botmux');
+    expect(installed.timeout).toBe(750_000);
+
+    for (const badEntry of ['{broken', JSON.stringify({ command: 'relative/bin', args: ['mcp', 'serve'] }), JSON.stringify({ command: '/bin/ok', args: [] })]) {
+      const fallbackEnv = {
+        HOME: relocatedHome,
+        QODER_CONFIG_DIR: customQoder,
+        [MCP_GATEWAY_INSTALL_ENTRY_ENV]: badEntry,
+      };
+      expect(ensureQoderGatewayForEnv(adapter, fallbackEnv)?.state).toBe('installed');
+      expect(JSON.parse(readFileSync(join(customQoder, 'settings.json'), 'utf8')).mcpServers.botmux.command)
+        .toBe(defaultGatewayEntry().command);
+      expect(ensureQoderGatewayForEnv(adapter, frozenEnv)?.state).toBe('installed');
+    }
+
+    // Symlinked QODER_CONFIG_DIR leaf and symlinked settings.json fail closed without touching victims.
+    const victimDir = join(root, 'env-victim-dir');
+    const victimSettings = join(victimDir, 'settings.json');
+    mkdirSync(victimDir, { recursive: true });
+    writeFileSync(victimSettings, JSON.stringify({ secret: 'keep-intact' }));
+    const linkDir = join(root, 'env-link-qoder');
+    symlinkSync(victimDir, linkDir);
+    const linkDirReport = ensureQoderGatewayForEnv(adapter, { QODER_CONFIG_DIR: linkDir });
+    expect(linkDirReport?.state).toBe('adapter-required');
+    expect(linkDirReport?.warning).toBe('qoder_mcp_config_symlink_refused');
+    expect(JSON.parse(readFileSync(victimSettings, 'utf8'))).toEqual({ secret: 'keep-intact' });
+    expect(existsSync(`${victimSettings}.lock`)).toBe(false);
+
+    const linkSettingsDir = join(root, 'env-link-settings-dir');
+    mkdirSync(linkSettingsDir, { recursive: true });
+    symlinkSync(victimSettings, join(linkSettingsDir, 'settings.json'));
+    const linkSettingsReport = ensureQoderGatewayForEnv(adapter, { QODER_CONFIG_DIR: linkSettingsDir });
+    expect(linkSettingsReport?.state).toBe('adapter-required');
+    expect(linkSettingsReport?.warning).toBe('qoder_mcp_config_symlink_refused');
+    expect(JSON.parse(readFileSync(victimSettings, 'utf8'))).toEqual({ secret: 'keep-intact' });
+
+    // Fast read-only pre-check succeeds on a 0555 directory without creating a lock file.
+    if (process.getuid?.() !== 0) {
+      chmodSync(customQoder, 0o555);
+      try {
+        expect(ensureQoderGatewayForEnv(adapter, frozenEnv)?.state).toBe('unchanged');
+        expect(existsSync(join(customQoder, 'settings.json.lock'))).toBe(false);
+        const roDrift = ensureQoderGatewayForEnv(adapter, {
+          HOME: relocatedHome,
+          QODER_CONFIG_DIR: customQoder,
+          [MCP_GATEWAY_INSTALL_ENTRY_ENV]: JSON.stringify({
+            command: '/bin/other-botmux',
+            args: ['mcp', 'serve'],
+            maxToolTimeoutMs: 600_000,
+          }),
+        });
+        expect(roDrift?.state).toBe('adapter-required');
+        expect(roDrift?.warning).toBeTruthy();
+      } finally {
+        chmodSync(customQoder, 0o700);
+      }
+    }
+  });
+
+  it('worker.ts wires Qoder read-isolation gateway preseed under qoder-provision lock and pre-spawn reconciliation matching AtomCode invariants', () => {
+    const workerSrc = readFileSync(resolve('src/worker.ts'), 'utf8');
+    const provisionStart = workerSrc.indexOf('const provisionBotHome = (): void => {');
+    const provisionLockCall = workerSrc.indexOf('withFileLockSync(provisionLock, provisionBotHome)', provisionStart);
+    expect(provisionStart).toBeGreaterThan(-1);
+    expect(provisionLockCall).toBeGreaterThan(provisionStart);
+    const provisionBlock = workerSrc.slice(provisionStart, provisionLockCall);
+    expect(provisionBlock).not.toContain('adapter.mcpGateway && !isQoder');
+    expect(provisionBlock).toContain("join(botHome, 'qoder', 'settings.json')");
+
+    const reconcileIdx = workerSrc.indexOf('ensureQoderGatewayForEnv(cliAdapter, qoderEnv)');
+    expect(reconcileIdx).toBeGreaterThan(-1);
+    const reconcileWindow = workerSrc.slice(Math.max(0, reconcileIdx - 2200), reconcileIdx + 200);
+    expect(reconcileWindow).toContain("cfg.cliId === 'atomcode' || cfg.cliId === 'qodercli'");
+    expect(reconcileWindow).toContain('!cfg.adoptMode');
+    expect(reconcileWindow).toContain('!scratchRequested');
+    expect(reconcileWindow).toContain('!isRemoteBackendType(effectiveBackendType)');
+    expect(reconcileWindow).toContain('(mcpRuntimeManifest?.entries.length ?? 0) > 0');
+    expect(reconcileWindow).toContain('!willReattachPersistent && cliAdapter.mcpGateway?.configPath');
+    expect(reconcileWindow).toContain('QODER_CONFIG_DIR: dirname(cliAdapter.mcpGateway.configPath)');
+  });
 });
