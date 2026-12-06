@@ -322,6 +322,13 @@ describe('deep-link builders', () => {
     // 主线收敛到 2 步: 权限申请 + 重定向 URL (PersonalAgent 默认配好事件/bot 不再列)
     expect(steps.length).toBe(2);
     for (const s of steps) expect(s.url).toContain('open.larksuite.com');
+    // 手动导入提示里的文件必须与 writeScopesJsonToConfigDir 按品牌写出的路径一致，
+    // 否则混合品牌顺序 setup 后提示会指向被另一品牌覆盖的清单。
+    expect(steps[0].title).toContain('~/.botmux/lark-scopes.lark.json');
+    expect(steps[0].title).not.toContain('~/.botmux/lark-scopes.json');
+    const feishuSteps = buildRemainingSteps('cli_x', 'feishu');
+    expect(feishuSteps[0].title).toContain('~/.botmux/lark-scopes.json');
+    expect(feishuSteps[0].title).not.toContain('lark-scopes.lark.json');
   });
 
   describe('重定向 URL 提示按实际配置生成', () => {

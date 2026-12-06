@@ -6,16 +6,21 @@ import { MinimaxTurnBudget, parseMinimaxTurnTimeout } from './services/minimax-t
 import { writeMinimaxFinal } from './services/minimax-final-control.js';
 import {
   QoderAcpSession,
+  normalizeQoderAcpMcpServers,
   parseQoderIdleTimeout,
+  type QoderAcpMcpServer,
   type QoderAcpModeId,
   type QoderImagePromptBlock,
+  type QoderMcpServersInput,
   type QoderPromptBlock,
 } from './services/qoder-acp.js';
+import { QoderCotCollector, batchQoderCotEntries } from './services/qoder-cot.js';
 import { bindQoderTurnBudget, createQoderUserInputHandler } from './services/qoder-user-input.js';
 import { isIgnorableStreamError } from './utils/stdio-epipe-guard.js';
 
 const FRAME_PREFIX = '::botmux-qodercli:';
 const MAX_INPUT_FRAME_BYTES = 8 * 1024 * 1024;
+const MAX_MCP_SERVERS_JSON_BYTES = 64 * 1024;
 const VALID_PERMISSION_MODES = new Set<string>(['default', 'acceptEdits', 'auto', 'dontAsk', 'yolo']);
 
 const output = new RunnerControlWriter();
@@ -23,6 +28,7 @@ const values = new Map<string, string>();
 const pluginDirs: string[] = [];
 const addDirs: string[] = [];
 let yoloFlag = false;
+let forkSessionFlag = false;
 
 // CLI dispatch keeps the hidden token in argv when re-execing a standalone binary.
 const argOffset = process.argv[2] === '__qoder-runner' ? 3 : 2;
@@ -30,6 +36,11 @@ for (let i = argOffset; i < process.argv.length; ) {
   const key = process.argv[i];
   if (key === '--yolo') {
     yoloFlag = true;
+    i += 1;
+    continue;
+  }
+  if (key === '--fork-session') {
+    forkSessionFlag = true;
     i += 1;
     continue;
   }
@@ -59,6 +70,7 @@ for (let i = argOffset; i < process.argv.length; ) {
     '--append-system-prompt',
     '--turn-timeout-ms',
     '--idle-timeout-ms',
+    '--mcp-servers-json',
   ].includes(key)) {
     output.error('Invalid qoder runner arguments\n');
     process.exit(2);
@@ -89,6 +101,39 @@ if (!executable || !VALID_PERMISSION_MODES.has(permissionMode)) {
   output.error('qoder runner: missing --qoder-bin or invalid --permission-mode\n');
   process.exit(2);
 }
+if (forkSessionFlag && !values.get('--native-session-id')?.trim()) {
+  output.error('qoder runner: --fork-session requires --native-session-id\n');
+  process.exit(2);
+}
+
+const rawMcpServersJson = values.get('--mcp-servers-json') ?? process.env.BOTMUX_QODER_MCP_SERVERS_JSON;
+// Scrub immediately so no helper or child process in this runner can inherit dynamic MCP secrets.
+delete process.env.BOTMUX_QODER_MCP_SERVERS_JSON;
+let mcpServers: QoderAcpMcpServer[] | undefined;
+if (rawMcpServersJson !== undefined && rawMcpServersJson.trim() !== '') {
+  if (Buffer.byteLength(rawMcpServersJson, 'utf8') > MAX_MCP_SERVERS_JSON_BYTES) {
+    output.error('qoder runner: --mcp-servers-json exceeds limit\n');
+    process.exit(2);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawMcpServersJson);
+  } catch {
+    // Do not echo SyntaxError.message: V8/Bun include raw JSON snippets that may contain headers/tokens.
+    output.error('qoder runner: invalid --mcp-servers-json (invalid JSON)\n');
+    process.exit(2);
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    output.error('qoder runner: invalid --mcp-servers-json (expected JSON object or array)\n');
+    process.exit(2);
+  }
+  try {
+    mcpServers = normalizeQoderAcpMcpServers(parsed as QoderMcpServersInput);
+  } catch (err) {
+    output.error(`qoder runner: invalid --mcp-servers-json (${err instanceof Error ? err.message : String(err)})\n`);
+    process.exit(2);
+  }
+}
 
 const cwd = resolve(values.get('--cwd') ?? process.cwd());
 const rawConfigDir = values.get('--config-dir')?.trim();
@@ -99,6 +144,8 @@ const nativeEnv: NodeJS.ProcessEnv = {
   ...process.env,
   ...(configDir ? { QODER_CONFIG_DIR: configDir } : {}),
 };
+// Keep dynamic MCP server configs (which may hold headers/tokens) out of the child's ambient env.
+delete nativeEnv.BOTMUX_QODER_MCP_SERVERS_JSON;
 
 const extraCliArgs: string[] = [];
 if (configDir) extraCliArgs.push('--config-dir', configDir);
@@ -117,7 +164,7 @@ function emitProgramStatus(state: 'idle' | 'working'): void {
   output.programStatus(state, 'qodercli');
 }
 
-let nativeSessionId = values.get('--native-session-id');
+let nativeSessionId = values.get('--native-session-id')?.trim() || undefined;
 let observedModeId: string | undefined;
 let hasPublishedReasoningEffort = false;
 let lastPublishedReasoningEffort: string | null | undefined;
@@ -135,8 +182,10 @@ const session = new QoderAcpSession({
   cwd,
   env: nativeEnv,
   extraCliArgs,
+  ...(mcpServers?.length ? { mcpServers } : {}),
   additionalDirectories: addDirs.length > 0 ? addDirs : undefined,
   nativeSessionId,
+  forkSession: forkSessionFlag,
   model: values.get('--model'),
   effort: values.get('--effort'),
   modeId: permissionMode,
@@ -175,6 +224,11 @@ const session = new QoderAcpSession({
   onReasoningEffort(reasoningEffort) {
     publishReasoningEffort(reasoningEffort);
   },
+  onWarning(warning) {
+    // Non-fatal gateway reconcile diagnostic (the turn still runs; the
+    // gateway entry may be absent, e.g. a refused symlink path).
+    output.error(`[mcp-gateway] WARN ${warning}\n`);
+  },
 });
 
 interface QueuedTurn {
@@ -187,6 +241,10 @@ interface QueuedTurn {
 let active: AbortController | undefined;
 let activeBudget: MinimaxTurnBudget | undefined;
 let activeInterrupted = false;
+const cot = new QoderCotCollector();
+let activeCotGen: number | undefined;
+let startupForkPending = forkSessionFlag;
+let startupForkAbort: AbortController | undefined;
 let closing = false;
 let shutdownExiting = false;
 let processing = false;
@@ -225,6 +283,9 @@ function finalizeShutdown(): void {
 function cancelActiveTurn(): void {
   if (!active || active.signal.aborted) return;
   activeInterrupted = true;
+  // Fence CoT immediately so late session/update chunks arriving during
+  // cooperative session/cancel cannot emit into the aborted turn.
+  if (activeCotGen !== undefined) cot.abort(activeCotGen);
   // Dispose turn budget immediately so unwinding an Ask wait during cancel
   // cannot resume the timer and misclassify user cancel as turn_budget_exhausted.
   activeBudget?.dispose();
@@ -247,7 +308,7 @@ function buildTurnPromptBlocks(turn: QueuedTurn): { content?: string; prompt?: Q
 
 /** Process queued framed turns sequentially on the persistent ACP session. */
 async function drain(): Promise<void> {
-  if (processing || closing) return;
+  if (processing || closing || startupForkPending) return;
   processing = true;
   let emittedWorking = false;
   try {
@@ -257,7 +318,25 @@ async function drain(): Promise<void> {
       const controller = new AbortController();
       active = controller;
       activeInterrupted = false;
-      const budget = new MinimaxTurnBudget(timeoutMs, () => controller.abort('turn_budget_exhausted'));
+      const cotGen = cot.beginTurn();
+      activeCotGen = cotGen;
+      const cotEnvelope = {
+        ...(turn.turnId ? { turnId: turn.turnId } : {}),
+        ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+      };
+      const emitCot = (entries: ReturnType<QoderCotCollector['observe']>) => {
+        if (closing || activeInterrupted || controller.signal.aborted || entries.length === 0) return;
+        for (const batch of batchQoderCotEntries(entries, cotEnvelope)) {
+          output.marker('cot', {
+            entries: batch,
+            ...cotEnvelope,
+          });
+        }
+      };
+      const budget = new MinimaxTurnBudget(timeoutMs, () => {
+        cot.abort(cotGen);
+        controller.abort('turn_budget_exhausted');
+      });
       activeBudget = budget;
       if (!emittedWorking) {
         emitProgramStatus('working');
@@ -290,10 +369,14 @@ async function drain(): Promise<void> {
               displayText(`[tool] ${update.title ?? 'tool'}`);
               finishDisplay();
             }
+            // CoT is strictly cosmetic: never let a display error tear down the ACP wire.
+            try { emitCot(cot.observe(update, cotGen)); } catch { /* ignore */ }
           },
         }, controller.signal);
         if (!closing) {
           if (result.stopReason === 'cancelled' || activeInterrupted) {
+            // Fence CoT on ACP-reported cancel so no trailing entries leak after cancel.
+            cot.abort(cotGen);
             const message = result.content || 'Qoder CLI 本轮执行已中断。';
             if (!result.content) {
               finishDisplay();
@@ -309,6 +392,9 @@ async function drain(): Promise<void> {
               completedAtMs: Date.now(),
             });
           } else {
+            // Flush trailing reasoning and close open tool nodes before final settles
+            // the reply card without leaking final assistant text into CoT.
+            try { emitCot(cot.flush(cotGen)); } catch { /* ignore */ }
             writeMinimaxFinal(output, {
               content: result.content,
               ...(turn.turnId ? { turnId: turn.turnId } : {}),
@@ -327,6 +413,13 @@ async function drain(): Promise<void> {
               : controller.signal.aborted
                 ? 'cancelled'
                 : 'execution_failed';
+          // Never flush trailing CoT on an aborted/cancelled/budget-exhausted turn whose
+          // terminal may already be settled; flush trailing progress only on execution_failed.
+          if (errorCode === 'execution_failed') {
+            try { emitCot(cot.flush(cotGen)); } catch { /* ignore */ }
+          } else {
+            cot.abort(cotGen);
+          }
           const message = errorCode === 'turn_budget_exhausted'
             ? `Qoder CLI 单轮总预算已耗尽（${timeoutMs}ms）。模型输出和工具进度不会重置此预算；可在机器人设置中调大或清空单轮总预算后重新拉起会话。`
             : errorCode === 'cancelled'
@@ -345,6 +438,8 @@ async function drain(): Promise<void> {
           });
         }
       } finally {
+        cot.abort(cotGen);
+        activeCotGen = undefined;
         budget.dispose();
         activeBudget = undefined;
         active = undefined;
@@ -376,18 +471,50 @@ async function drain(): Promise<void> {
   }
 }
 
-function parseOptionalTurnId(value: Record<string, unknown>): string | undefined {
-  if (typeof value.turnId === 'string' && value.turnId) return value.turnId;
-  if (typeof value.replyTurnId === 'string' && value.replyTurnId) return value.replyTurnId;
+/** Upper bound for a frame turn identity, mirrored from the worker-side Qoder
+ *  marker validator (`QODER_COT_LIMITS.turnIdChars`). */
+const FRAME_TURN_ID_MAX_CHARS = 256;
+const FRAME_TURN_ID_KEYS = ['turnId', 'replyTurnId'] as const;
+const FRAME_DISPATCH_ATTEMPT_KEYS = ['dispatchAttempt', 'replyDispatchAttempt'] as const;
+
+/** Validate EVERY present identity key (primary and reply aliases) fail-closed.
+ *  A frame carrying a valid primary plus a malformed reply alias is still a
+ *  protocol violation; selecting only the primary would leave the alias
+ *  unchecked. Coercing an invalid identity to undefined would strip it from the
+ *  emitted markers, and the worker attributes identity-less markers to the
+ *  active turn fail-open (a malformed frame could settle the current legitimate
+ *  turn). */
+function validateFrameTurnIds(value: Record<string, unknown>): void {
+  for (const key of FRAME_TURN_ID_KEYS) {
+    if (!Object.hasOwn(value, key)) continue;
+    const raw = value[key];
+    if (typeof raw !== 'string' || raw.trim().length === 0 || raw.length > FRAME_TURN_ID_MAX_CHARS) {
+      throw new Error(`invalid frame ${key}`);
+    }
+  }
+}
+
+function validateFrameDispatchAttempts(value: Record<string, unknown>): void {
+  for (const key of FRAME_DISPATCH_ATTEMPT_KEYS) {
+    if (!Object.hasOwn(value, key)) continue;
+    const raw = value[key];
+    if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) {
+      throw new Error(`invalid frame ${key}`);
+    }
+  }
+}
+
+/** Select the turn identity in primary-first precedence after validation. */
+function parseFrameTurnId(value: Record<string, unknown>): string | undefined {
+  for (const key of FRAME_TURN_ID_KEYS) {
+    if (Object.hasOwn(value, key) && typeof value[key] === 'string') return value[key];
+  }
   return undefined;
 }
 
-function parseOptionalDispatchAttempt(value: Record<string, unknown>): number | undefined {
-  if (typeof value.dispatchAttempt === 'number' && Number.isSafeInteger(value.dispatchAttempt)) {
-    return value.dispatchAttempt;
-  }
-  if (typeof value.replyDispatchAttempt === 'number' && Number.isSafeInteger(value.replyDispatchAttempt)) {
-    return value.replyDispatchAttempt;
+function parseFrameDispatchAttempt(value: Record<string, unknown>): number | undefined {
+  for (const key of FRAME_DISPATCH_ATTEMPT_KEYS) {
+    if (Object.hasOwn(value, key) && typeof value[key] === 'number') return value[key];
   }
   return undefined;
 }
@@ -432,8 +559,10 @@ function receiveLine(line: string): void {
     const value: unknown = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid frame');
     const frame = value as Record<string, unknown>;
-    const turnId = parseOptionalTurnId(frame);
-    const dispatchAttempt = parseOptionalDispatchAttempt(frame);
+    validateFrameTurnIds(frame);
+    validateFrameDispatchAttempts(frame);
+    const turnId = parseFrameTurnId(frame);
+    const dispatchAttempt = parseFrameDispatchAttempt(frame);
 
     if (frame.type === 'interrupt') {
       cancelActiveTurn();
@@ -481,8 +610,10 @@ function receiveLine(line: string): void {
 function close(): void {
   closing = true;
   queue.length = 0;
+  if (activeCotGen !== undefined) cot.abort(activeCotGen);
+  startupForkAbort?.abort('closing');
   active?.abort('closing');
-  if (!processing) finalizeShutdown();
+  if (!processing && !startupForkPending) finalizeShutdown();
 }
 
 // Swallow broken-pipe / closed-PTY writes (EPIPE/EIO) and enter graceful shutdown.
@@ -564,7 +695,53 @@ process.stdin.on('data', (data: string) => {
 process.stdin.on('end', close);
 process.stdin.resume();
 
-if (nativeSessionId) output.marker('thread', { threadId: nativeSessionId });
-output.line('Qoder CLI runner ready (qodercli ACP).');
-prompt();
-emitProgramStatus('idle');
+if (forkSessionFlag) {
+  const sourceSessionId = nativeSessionId!;
+  const forkTimeoutMs = timeoutMs !== undefined ? Math.min(timeoutMs, 30_000) : 30_000;
+  const controller = new AbortController();
+  startupForkAbort = controller;
+  const forkTimer = setTimeout(() => controller.abort('fork_timeout'), forkTimeoutMs);
+  forkTimer.unref?.();
+  void session.open(controller.signal).then(() => {
+    clearTimeout(forkTimer);
+    startupForkAbort = undefined;
+    startupForkPending = false;
+    if (closing) {
+      finalizeShutdown();
+      return;
+    }
+    if (!session.sessionId || session.sessionId === sourceSessionId) {
+      output.error('qoder runner: session fork did not return a new session ID\n');
+      closing = true;
+      shutdownExiting = true;
+      queue.length = 0;
+      void session.close(false).finally(() => process.exit(1));
+      return;
+    }
+    output.line('Qoder CLI runner ready (qodercli ACP).');
+    prompt();
+    emitProgramStatus('idle');
+    if (queue.length > 0) void drain();
+  }, (error) => {
+    clearTimeout(forkTimer);
+    startupForkAbort = undefined;
+    startupForkPending = false;
+    if (closing) {
+      finalizeShutdown();
+      return;
+    }
+    const detail = controller.signal.reason === 'fork_timeout'
+      ? `timed out after ${forkTimeoutMs}ms`
+      : (error instanceof Error ? error.message : String(error)).slice(0, 4096);
+    output.error(`qoder runner: session fork failed: ${detail}\n`);
+    closing = true;
+    shutdownExiting = true;
+    queue.length = 0;
+    void session.close(false).finally(() => process.exit(1));
+  });
+} else {
+  if (nativeSessionId) output.marker('thread', { threadId: nativeSessionId });
+  output.line('Qoder CLI runner ready (qodercli ACP).');
+  prompt();
+  emitProgramStatus('idle');
+}

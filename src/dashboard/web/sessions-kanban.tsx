@@ -35,6 +35,7 @@ import { deriveSessionBoardColumn, sessionExchangePreview } from './sessions.js'
 import { deriveSessionTaskStatus } from '../../core/session-task-status.js';
 import { sessionTaskCardLine, sessionTaskStatusText, sessionTaskTone } from './session-task-view.js';
 import { previewMarkdownHtml } from './preview-markdown.js';
+import { SessionSnapshotBadge } from './session-snapshot-badge.js';
 import { SandboxDriftChip } from './session-sandbox-drift-chip.js';
 import { useT } from './react-hooks.js';
 
@@ -634,6 +635,7 @@ function KanbanCardBase(props: {
           />
         ) : null}
         <span className={`badge cli-${cssToken(row.cliId)}`}>{row.cliId ?? 'unknown'}</span>
+        <SessionSnapshotBadge stale={row.snapshotStale} />
         {row.adopt ?<span className="badge">adopt</span> : null}
         {row.locked ? <span className="session-lock-badge" title={t('sessions.locked')}>{t('sessions.locked')}</span> : null}
         <SandboxDriftChip row={row} />{sessionSupports(row, 'modelPin') ? <ModelPinChip row={row} /> : null}

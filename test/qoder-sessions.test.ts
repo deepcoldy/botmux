@@ -11,6 +11,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  clearQoderSessionsCache,
   discoverQoderSessions,
   findQoderSessionJsonlPath,
   isValidQoderSessionId,
@@ -47,6 +48,7 @@ function writeJsonl(
 }
 
 beforeEach(() => {
+  clearQoderSessionsCache();
   prevQoderConfigDir = process.env.QODER_CONFIG_DIR;
   root = mkdtempSync(join(tmpdir(), 'botmux-qoder-sessions-'));
   configDir = join(root, 'qoder-config');
@@ -59,6 +61,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  clearQoderSessionsCache();
   if (prevQoderConfigDir === undefined) delete process.env.QODER_CONFIG_DIR;
   else process.env.QODER_CONFIG_DIR = prevQoderConfigDir;
   rmSync(root, { recursive: true, force: true });

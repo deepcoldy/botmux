@@ -22,8 +22,9 @@
  * bot (the catalog is genuinely per-session). Both funnel through here so the
  * two channels never disagree.
  */
+import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { readGlobalConfig } from '../global-config.js';
 import { loadBotConfigs } from '../bot-registry.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
@@ -194,6 +195,26 @@ function expandHome(p: string): string {
   return p;
 }
 
+/** Canonicalize a skills directory path by resolving the deepest existing prefix
+ *  through symlinks so symlinked `$HOME` or per-bot config dirs match canonical
+ *  adapter paths (e.g. `resolveQoderSkillsDir`) even before leaf dirs exist. */
+function canonicalizeSkillsDir(p: string): string {
+  const expanded = resolve(expandHome(p));
+  let cur = expanded;
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      const real = realpathSync(cur);
+      return tail.length ? join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return expanded;
+      tail.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
 /**
  * Install-side decision for a shared global skills dir: return true iff SOME
  * configured bot whose adapter writes to `skillsDir` resolves to `global`. Keyed
@@ -203,7 +224,7 @@ function expandHome(p: string): string {
  * per-bot daemons that each independently call this.
  */
 export function shouldInstallGlobalSkills(skillsDir: string): boolean {
-  const target = expandHome(skillsDir);
+  const target = canonicalizeSkillsDir(skillsDir);
   try {
     for (const b of loadBotConfigs()) {
       if (b.promptInjection === 'none') continue;
@@ -215,9 +236,9 @@ export function shouldInstallGlobalSkills(skillsDir: string): boolean {
         // launch path resolves through resolveSessionEnv (the worker receives
         // the composed result as cfg.env/cfg.envUnset). Using the raw bot
         // fields here would miss the machine-wide layer and resolve a different
-        // ATOMCODE_HOME than the CLI child actually uses, so the install gate
-        // could write botmux skills into another bot's (e.g. zero-injection)
-        // real skills dir and fail that bot's preflight.
+        // ATOMCODE_HOME/QODER_CONFIG_DIR than the CLI child actually uses, so
+        // the install gate could write botmux skills into another bot's (e.g.
+        // zero-injection) real skills dir and fail that bot's preflight.
         const resolvedEnv = resolveSessionEnv({
           bot: b,
           backendType: b.backendType ?? 'pty',
@@ -228,7 +249,7 @@ export function shouldInstallGlobalSkills(skillsDir: string): boolean {
           envUnset: resolvedEnv.envUnset,
         }) ?? adapter.skillsDir;
       } catch { continue; }
-      if (sd && expandHome(sd) === target) return true;
+      if (sd && canonicalizeSkillsDir(sd) === target) return true;
     }
   } catch { /* fall through */ }
   return false;
