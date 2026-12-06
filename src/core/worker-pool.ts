@@ -5633,7 +5633,7 @@ function sessionAgentConfig(
   ds: DaemonSession,
   botCfg: { cliId: CliId; cliRuntime?: CliRuntimeConfig; cliPathOverride?: string; cliConfigDir?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; model?: string; traexAutoModel?: TraexAutoModelConfig; modelBackendVariant?: 'standard' | 'max'; reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'; launchShell?: string; startupCommands?: string[]; env?: Record<string, string>; backendType?: string; riff?: unknown; codexRpcInput?: boolean },
   options: { allowTraexCatalogEmptyReattach?: boolean; reattachLiveBackend?: boolean } = {},
-): { codexProfile?: string; codexProfileHome?: string; cliId: CliId; cliRuntime?: CliRuntimeSnapshot; cliPathOverride?: string; cliConfigDir?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; model?: string; traexAutoModel?: TraexAutoModelConfig; modelBackendVariant?: 'standard' | 'max'; reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'; serviceTier?: CodexServiceTier; launchShell?: string; startupCommands?: string[] } {
+): { codexProfile?: string; codexProfileHome?: string; cliId: CliId; cliRuntime?: CliRuntimeSnapshot; cliPathOverride?: string; cliConfigDir?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; model?: string; traexAutoModel?: TraexAutoModelConfig; modelBackendVariant?: 'standard' | 'max'; reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'; reasoningEffortOptional?: boolean; serviceTier?: CodexServiceTier; launchShell?: string; startupCommands?: string[] } {
   const launchModelChoice = () => {
     const choice = resolveSessionLaunchModelChoice(ds, botCfg);
     // A live persistent pane is only observed, never launched. Preserve the
@@ -5705,7 +5705,7 @@ function sessionAgentConfig(
       reasoningEffort = undefined;
       sessionStore.updateSession(ds.session);
     }
-    return { cliId: selected.cliId, cliRuntime: runtime, cliPathOverride: legacyPath, cliConfigDir: selected.cliConfigDir ?? undefined, wrapperCli, cliLaunchMode, model, traexAutoModel: modelChoice.traexAutoModel, modelBackendVariant, reasoningEffort: resolveSessionLaunchEffort(ds, botCfg, model, reasoningEffort), serviceTier: sessionServiceTier(ds, selected.cliId), launchShell, startupCommands };
+    return { cliId: selected.cliId, cliRuntime: runtime, cliPathOverride: legacyPath, cliConfigDir: selected.cliConfigDir ?? undefined, wrapperCli, cliLaunchMode, model, traexAutoModel: modelChoice.traexAutoModel, modelBackendVariant, reasoningEffort: resolveSessionLaunchEffort(ds, botCfg, model, reasoningEffort), reasoningEffortOptional: selected.cliId === 'qodercli' ? ds.session.modelPin?.effort === undefined : undefined, serviceTier: sessionServiceTier(ds, selected.cliId), launchShell, startupCommands };
   }
   if (groupEffort && !ds.session.reasoningEffort) {
     ds.session.reasoningEffort = groupEffort;
@@ -5853,6 +5853,7 @@ function sessionAgentConfig(
     traexAutoModel: modelChoice.traexAutoModel,
     modelBackendVariant: ds.session.modelBackendVariant,
     reasoningEffort: resolveSessionLaunchEffort(ds, botCfg, model, ds.session.reasoningEffort),
+    reasoningEffortOptional: (ds.session.cliId ?? botCfg.cliId) === 'qodercli' ? ds.session.modelPin?.effort === undefined : undefined,
     serviceTier: sessionServiceTier(ds, ds.session.cliId ?? botCfg.cliId),
     launchShell: botCfg.launchShell,
     startupCommands: botCfg.startupCommands,
@@ -12012,15 +12013,19 @@ export function latestModelForRespawn(
   return model ?? null;
 }
 
-export function latestPinEffortForRespawn(ds: DaemonSession, launchModel?: string): { reasoningEffort?: import('../services/codex-reasoning-effort.js').CodexReasoningEffort | null } {
+export function latestPinEffortForRespawn(ds: DaemonSession, launchModel?: string): { reasoningEffort?: import('../services/codex-reasoning-effort.js').CodexReasoningEffort | null; reasoningEffortOptional?: boolean } {
   const claude = sessionUsesClaudeCode(ds);
+  const qoder = (ds.session.cliLaunchSnapshot?.cliId ?? ds.initConfig?.cliId ?? ds.session.cliId) === 'qodercli';
   const fallback = claude ? claudeLaunchEffortFallback(ds) : ds.session.reasoningEffort;
-  if (!ds.session.modelPin && !ds.modelPinCleared && !(claude && fallback)) return {};
+  if (!ds.session.modelPin && !ds.modelPinCleared && !((claude || qoder) && fallback)) return {};
   try {
     const cfg = getBot(ds.larkAppId).config;
     const model = launchModel ?? resolveSessionLaunchModel(ds, cfg);
     const effort = resolveSessionLaunchEffort(ds, cfg, model, fallback);
-    return { reasoningEffort: effort ?? null };
+    return {
+      reasoningEffort: effort ?? null,
+      ...(qoder ? { reasoningEffortOptional: !(ds.session.modelPin && ds.session.modelPin.effort !== undefined) } : {}),
+    };
   } catch { return {}; } // deregistered bot: keep the worker's existing snapshot
 }
 
@@ -12091,6 +12096,44 @@ export function writeSessionModelPin(
     patch: { modelPin: resolveSessionModelPinView(ds, cfg) ?? null } } });
   try { scheduleActiveRuntimePatch(ds); } catch (error) { logger.warn(`[${tag(ds)}] Pin card refresh failed: ${String(error)}`); }
   return true;
+}
+
+/** Restore the previous topic modelPin / reasoningEffort snapshot when a live
+ *  hot-switch (e.g. Qoder ACP `session/set_model` + `session/set_config_option`)
+ *  is rejected as invalid by the running CLI. */
+export function rollbackSessionModelPin(
+  ds: DaemonSession,
+  previous: {
+    modelPin?: ModelPin;
+    reasoningEffort?: Session['reasoningEffort'];
+    snapshotReasoningEffort?: Session['reasoningEffort'] | null;
+    modelPinCleared?: boolean;
+  },
+): void {
+  ds.session.modelPin = previous.modelPin;
+  ds.session.reasoningEffort = previous.reasoningEffort;
+  if (ds.session.cliLaunchSnapshot && previous.snapshotReasoningEffort !== undefined) {
+    ds.session.cliLaunchSnapshot.reasoningEffort = previous.snapshotReasoningEffort;
+  }
+  if (previous.modelPinCleared) ds.modelPinCleared = true;
+  else delete ds.modelPinCleared;
+  try {
+    sessionStore.updateSession(ds.session, { modelPinWrite: true });
+  } catch (error) {
+    logger.warn(`[${tag(ds)}] Failed to persist modelPin rollback: ${String(error)}`);
+    // updateSession restores the in-memory row from SQLite on failure. Let the
+    // command layer report that the rejected pin is still durable instead of
+    // claiming a rollback that never reached persistent storage.
+    throw error;
+  }
+  try {
+    const cfg = getBot(ds.larkAppId).config;
+    dashboardEventBus.publish({
+      type: 'session.update',
+      body: { sessionId: ds.session.sessionId, patch: { modelPin: resolveSessionModelPinView(ds, cfg) ?? null } },
+    });
+  } catch { /* deregistered bot */ }
+  try { scheduleActiveRuntimePatch(ds); } catch { /* best-effort card refresh */ }
 }
 
 function latestTraexAutoModelForRespawn(ds: DaemonSession): TraexAutoModelConfig | null | undefined {
@@ -19919,8 +19962,86 @@ function requestCodexTurnControl(ds: DaemonSession, target: DaemonSession['codex
 const pendingCodexCliEffort = new WeakSet<DaemonSession>();
 const pendingCodexAppEffort = new WeakSet<DaemonSession>();
 const pendingAtomcodeControl = new WeakSet<DaemonSession>();
+const pendingQoderConfig = new WeakSet<DaemonSession>();
 export function isSessionEffortChangeInFlight(ds: DaemonSession): boolean {
-  return pendingCodexCliEffort.has(ds) || pendingCodexAppEffort.has(ds) || pendingAtomcodeControl.has(ds);
+  return pendingCodexCliEffort.has(ds) || pendingCodexAppEffort.has(ds) || pendingAtomcodeControl.has(ds) || pendingQoderConfig.has(ds);
+}
+
+type QoderDeferredResultCallback = (result: import('../types.js').QoderConfigResult) => void | Promise<void>;
+
+/** Keep a correlation-only listener after the initial future_only reply. The
+ * original command may continue, but the eventual drain result still reconciles
+ * observed runtime state and reports failure. No user preference is rolled back
+ * here: a later command may already have superseded this operation's snapshot. */
+function watchQoderDeferredResult(
+  ds: DaemonSession,
+  worker: NonNullable<DaemonSession['worker']>,
+  requestId: string,
+  generation: number | undefined,
+  nativeId: string | undefined,
+  canApply: () => boolean,
+  onResult?: QoderDeferredResultCallback,
+): void {
+  let done = false;
+  const cleanup = (): void => {
+    if (done) return;
+    done = true;
+    worker.off('message', onMessage);
+    worker.off('exit', onExit);
+    worker.off('disconnect', onExit);
+  };
+  const onExit = (): void => {
+    if (done) return;
+    cleanup();
+    notify({
+      status: 'error', deferredFinal: true,
+      reason: 'Qoder worker exited before deferred configuration settled.',
+    });
+  };
+  const notify = (result: import('../types.js').QoderConfigResult): void => {
+    // Every correlated outcome must settle listeners: attached tasks wait for
+    // applied, while supersession, failure and lifecycle loss also end the wait.
+    // User-visible callbacks apply their own current-session/permission fence.
+    if (onResult) {
+      void Promise.resolve().then(() => onResult(result)).catch(error => {
+        logger.warn(`[${tag(ds)}] Qoder deferred result notification failed: ${String(error)}`);
+      });
+    } else if (result.status !== 'applied' && result.status !== 'superseded' && effortAuthorityAllowed(canApply)) {
+      logger.warn(`[${tag(ds)}] Qoder deferred configuration ended as ${result.status}: ${result.reason ?? 'no detail'}`);
+    }
+  };
+  const onMessage = (msg: WorkerToDaemon): void => {
+    if (msg.type !== 'qoder_config_result' || msg.requestId !== requestId || msg.deferredFinal !== true) return;
+    if (ds.worker !== worker || ds.workerGeneration !== generation
+      || (nativeId !== undefined && ds.session.cliSessionId !== nativeId)
+      || ds.session.status !== 'active' || isSharedAdoptSession(ds) || isSessionRestartInFlight(ds)) {
+      cleanup();
+      notify({ status: 'error', deferredFinal: true, reason: 'Qoder session changed before deferred configuration settled.' });
+      return;
+    }
+    cleanup();
+    // A newer explicit intent owns the saved setting; supersession is a terminal
+    // acknowledgment, not a failure and not evidence about the live runtime.
+    if (msg.status === 'superseded') {
+      notify(msg);
+      return;
+    }
+    const observedModel = msg.observedModel ?? msg.model;
+    if (typeof observedModel === 'string' && observedModel.trim()) ds.activeModel = observedModel.trim();
+    const observedEffort = msg.observedReasoningEffort !== undefined
+      ? msg.observedReasoningEffort
+      : msg.reasoningEffort;
+    if (observedEffort !== undefined) ds.activeReasoningEffort = observedEffort ?? undefined;
+    try { scheduleActiveRuntimePatch(ds); } catch { /* cosmetic refresh */ }
+    notify(msg);
+  };
+  worker.on('message', onMessage);
+  worker.once('exit', onExit);
+  worker.once('disconnect', onExit);
+}
+
+function cancelQoderControlRequest(worker: NonNullable<DaemonSession['worker']>, requestId: string): void {
+  try { worker.send({ type: 'qoder_control_cancel', requestId } satisfies DaemonToWorker); } catch { /* timeout receipt remains local */ }
 }
 
 /** A native menu receipt saves a future-turn preference, never activeRuntime. */
@@ -20262,6 +20383,121 @@ export function updateAtomcodeRuntimeConfig(
   });
 }
 
+/** Hot-switch Qoder CLI reasoning_effort on a running ACP session without restarting the CLI. */
+export function updateQoderEffort(
+  ds: DaemonSession,
+  effort: string,
+  timeoutMs = 35_000,
+  canApply: () => boolean = () => true,
+  actor?: PinEffortActor,
+  onDeferredResult?: QoderDeferredResultCallback,
+  awaitApplyWhenCold = false,
+): Promise<import('../types.js').CodexAppEffortResult> {
+  const worker = ds.worker;
+  if (isSharedAdoptSession(ds)) return Promise.resolve({ status: 'unavailable', reason: 'shared_adopt' });
+  if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) !== 'qodercli'
+    || !worker || worker.killed || !ds.workerReady || !ds.cliReady
+    || ds.session.status !== 'active' || isSessionTransferring(ds)
+    || isSessionRestartInFlight(ds) || isSessionEffortChangeInFlight(ds) || !effortAuthorityAllowed(canApply)) {
+    return Promise.resolve({ status: 'unavailable' });
+  }
+  const stamp = effortSelectionStamp(ds);
+  const generation = ds.workerGeneration;
+  const nativeId = ds.session.cliSessionId;
+  // Qoder has no raw model-switch surface: initConfig/modelPin carry the pending
+  // target after a future_only model change, while activeModel intentionally
+  // still names the model running the current turn. Bind the effort write to
+  // that target so a restart cannot resurrect the superseded pin effort.
+  const selectedModel = ds.session.modelPin?.model?.trim()
+    || ds.initConfig?.model?.trim()
+    || currentEffortModel(ds);
+  const initialModel = currentEffortModel(ds);
+  const initialPinJson = JSON.stringify(ds.session.modelPin ?? null);
+  const initialEffort = ds.session.reasoningEffort;
+  const initialTopicEffortJson = JSON.stringify(ds.session.topicReasoningEffort ?? null);
+  const sameSelection = () => effortSelectionStamp(ds) === stamp
+    // First-turn active_runtime may fill a previously unknown model without
+    // changing any user preference; that passive observation is not a conflict.
+    || (!initialModel
+      && JSON.stringify(ds.session.modelPin ?? null) === initialPinJson
+      && ds.session.reasoningEffort === initialEffort
+      && JSON.stringify(ds.session.topicReasoningEffort ?? null) === initialTopicEffortJson);
+  pendingQoderConfig.add(ds);
+  const requestId = randomUUID();
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = (result: import('../types.js').CodexAppEffortResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      worker.off('message', onMessage);
+      worker.off('exit', onExit);
+      worker.off('disconnect', onExit);
+      pendingQoderConfig.delete(ds);
+      resolve(result);
+    };
+    const onMessage = (msg: WorkerToDaemon): void => {
+      if (msg.type !== 'qoder_effort_result' || msg.requestId !== requestId) return;
+      if (ds.worker !== worker || ds.workerGeneration !== generation
+        || (nativeId !== undefined && ds.session.cliSessionId !== nativeId)
+        || ds.session.status !== 'active' || isSharedAdoptSession(ds) || isSessionRestartInFlight(ds)
+        || !effortAuthorityAllowed(canApply) || !sameSelection()) {
+        return finish({ status: 'error' });
+      }
+      if (msg.status !== 'future_only') {
+        if (typeof msg.observedModel === 'string' && msg.observedModel.trim()) ds.activeModel = msg.observedModel.trim();
+        const observedEffort = msg.observedReasoningEffort;
+        if (observedEffort !== undefined) ds.activeReasoningEffort = observedEffort ?? undefined;
+        if (msg.rollback === 'failed' && observedEffort === effort && isCodexReasoningEffort(observedEffort)) {
+          // The native write committed but compensation failed. Preserve the
+          // actually observed user-requested value so restart cannot resurrect
+          // the older preference; a successful rollback takes the other branch.
+          try { persistEffortSelection(ds, observedEffort, selectedModel, actor); }
+          catch { return finish({ status: 'error' }); }
+          if (ds.initConfig) ds.initConfig.reasoningEffort = observedEffort;
+        }
+        try { scheduleActiveRuntimePatch(ds); } catch { /* ignore */ }
+      }
+      if (msg.status === 'applied' || msg.status === 'future_only') {
+        if (isCodexReasoningEffort(effort)) {
+          try { persistEffortSelection(ds, effort, selectedModel, actor); }
+          catch { return finish({ status: 'error' }); }
+          if (ds.initConfig) ds.initConfig.reasoningEffort = effort;
+          if (msg.status === 'applied') ds.activeReasoningEffort = effort;
+          try { scheduleActiveRuntimePatch(ds); } catch { /* ignore */ }
+        }
+      }
+      if (msg.status === 'future_only') {
+        watchQoderDeferredResult(ds, worker, requestId, generation, nativeId, canApply, onDeferredResult);
+      }
+      finish(msg);
+    };
+    const onExit = (): void => finish({ status: 'error' });
+    const timer = setTimeout(() => {
+      cancelQoderControlRequest(worker, requestId);
+      finish({ status: 'error' });
+    }, timeoutMs);
+    timer.unref?.();
+    worker.on('message', onMessage);
+    worker.once('exit', onExit);
+    worker.once('disconnect', onExit);
+    try {
+      if (!afterWorkerIpcBootstrap(worker, () => {
+        if (settled) return;
+        if (ds.worker !== worker || isSharedAdoptSession(ds)) return finish({ status: 'unavailable' });
+        try {
+          worker.send({ type: 'qoder_effort', requestId, effort, ...(awaitApplyWhenCold ? { awaitApply: true } : {}) } satisfies DaemonToWorker);
+        } catch {
+          finish({ status: 'error' });
+        }
+      })) {
+        finish({ status: 'unavailable' });
+      }
+    } catch {
+      finish({ status: 'error' });
+    }
+  });
+}
 
 const observeTailInFlight = new WeakSet<ChildProcess>();
 
@@ -20312,6 +20548,122 @@ export async function readWorkerObserveTerminalTail(ds: DaemonSession, lines: nu
       worker.send({ type: 'observe_terminal_tail', requestId, sessionId, lines } satisfies DaemonToWorker,
         err => { if (err) finish(); });
     } catch { finish(); }
+  });
+}
+
+/** Hot-switch Qoder CLI model (and optional reasoning_effort) on a running ACP session
+ *  without restarting the CLI. */
+export function updateQoderConfig(
+  ds: DaemonSession,
+  patch: { model?: string; effort?: string; effortOptional?: boolean },
+  timeoutMs = 35_000,
+  canApply: () => boolean = () => true,
+  onDeferredResult?: QoderDeferredResultCallback,
+): Promise<import('../types.js').QoderConfigResult> {
+  const worker = ds.worker;
+  if (isSharedAdoptSession(ds)) return Promise.resolve({ status: 'unavailable' });
+  if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) !== 'qodercli'
+    || !worker || worker.killed || !ds.workerReady || !ds.cliReady
+    || ds.session.status !== 'active' || isSessionTransferring(ds)
+    || isSessionRestartInFlight(ds) || isSessionEffortChangeInFlight(ds) || !effortAuthorityAllowed(canApply)) {
+    return Promise.resolve({ status: 'unavailable' });
+  }
+  const generation = ds.workerGeneration;
+  const nativeId = ds.session.cliSessionId;
+  pendingQoderConfig.add(ds);
+  const requestId = randomUUID();
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = (result: import('../types.js').QoderConfigResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      worker.off('message', onMessage);
+      worker.off('exit', onExit);
+      worker.off('disconnect', onExit);
+      pendingQoderConfig.delete(ds);
+      resolve(result);
+    };
+    const onMessage = (msg: WorkerToDaemon): void => {
+      if (msg.type !== 'qoder_config_result' || msg.requestId !== requestId) return;
+      if (ds.worker !== worker || ds.workerGeneration !== generation
+        || (nativeId !== undefined && ds.session.cliSessionId !== nativeId)
+        || ds.session.status !== 'active' || isSharedAdoptSession(ds) || isSessionRestartInFlight(ds)
+        || !effortAuthorityAllowed(canApply)) {
+        return finish({ status: 'error' });
+      }
+      if (msg.status !== 'future_only') {
+        const observedModel = msg.observedModel ?? msg.model;
+        if (typeof observedModel === 'string' && observedModel.trim()) ds.activeModel = observedModel.trim();
+        const observedEffort = msg.observedReasoningEffort !== undefined
+          ? msg.observedReasoningEffort
+          : msg.reasoningEffort;
+        if (observedEffort !== undefined) ds.activeReasoningEffort = observedEffort ?? undefined;
+      }
+      if (msg.status === 'applied' || msg.status === 'future_only') {
+        if (typeof msg.model === 'string' && msg.model.trim()) {
+          const resolved = msg.model.trim();
+          if (ds.initConfig) ds.initConfig.model = resolved;
+          if (msg.status === 'applied') ds.activeModel = resolved;
+          if (patch.model && ds.session.modelPin && ds.session.modelPin.model !== resolved) {
+            ds.session.modelPin = { ...ds.session.modelPin, model: resolved };
+            try { sessionStore.updateSession(ds.session, { modelPinWrite: true }); }
+            catch {
+              // updateSession already restored the in-memory row from SQLite.
+              // Do not acknowledge a canonical alias whose durable pin write failed.
+              return finish({
+                status: 'error', reason: 'model_pin_persist_failed',
+                model: resolved, reasoningEffort: msg.reasoningEffort,
+                observedModel: msg.observedModel ?? resolved,
+                observedReasoningEffort: msg.observedReasoningEffort ?? msg.reasoningEffort,
+              });
+            }
+          }
+        }
+        if (msg.reasoningEffort === null) {
+          if (ds.initConfig) delete ds.initConfig.reasoningEffort;
+          if (msg.status === 'applied') ds.activeReasoningEffort = undefined;
+        } else if (typeof msg.reasoningEffort === 'string' && isCodexReasoningEffort(msg.reasoningEffort)) {
+          if (ds.initConfig) ds.initConfig.reasoningEffort = msg.reasoningEffort;
+          if (msg.status === 'applied') ds.activeReasoningEffort = msg.reasoningEffort;
+        }
+        try { scheduleActiveRuntimePatch(ds); } catch { /* ignore */ }
+      }
+      if (msg.status === 'future_only') {
+        watchQoderDeferredResult(ds, worker, requestId, generation, nativeId, canApply, onDeferredResult);
+      }
+      finish(msg);
+    };
+    const onExit = (): void => finish({ status: 'error' });
+    const timer = setTimeout(() => {
+      cancelQoderControlRequest(worker, requestId);
+      finish({ status: 'error' });
+    }, timeoutMs);
+    timer.unref?.();
+    worker.on('message', onMessage);
+    worker.once('exit', onExit);
+    worker.once('disconnect', onExit);
+    try {
+      if (!afterWorkerIpcBootstrap(worker, () => {
+        if (settled) return;
+        if (ds.worker !== worker || isSharedAdoptSession(ds)) return finish({ status: 'unavailable' });
+        try {
+          worker.send({
+            type: 'qoder_config',
+            requestId,
+            ...(patch.model !== undefined ? { model: patch.model } : {}),
+            ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
+            ...(patch.effortOptional ? { effortOptional: true } : {}),
+          } satisfies DaemonToWorker);
+        } catch {
+          finish({ status: 'error' });
+        }
+      })) {
+        finish({ status: 'unavailable' });
+      }
+    } catch {
+      finish({ status: 'error' });
+    }
   });
 }
 
