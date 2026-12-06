@@ -395,6 +395,10 @@ export interface BuildMacScratchEnvInput {
   shimBin: string;
   hostEnv?: NodeJS.ProcessEnv;
   mcpSocket?: string;
+  /** Authoritative qoder config root inside the session tree. Must be the same
+   *  real clone the rewritten `--config-dir` argv points at; defaults to the
+   *  farm core clone `<homeCloneRoot>/.qoder`. */
+  qoderConfigDir?: string;
 }
 
 /** Build the child environment overlay for a macOS scratch sandbox spawn.
@@ -410,7 +414,7 @@ export function buildMacScratchEnv(input: BuildMacScratchEnvInput): Record<strin
     TEMP: input.tmp,
     ATOMCODE_HOME: join(input.homeCloneRoot, '.atomcode'),
     CODEX_HOME: join(input.homeCloneRoot, '.codex'),
-    QODER_CONFIG_DIR: join(input.homeCloneRoot, '.qoder'),
+    QODER_CONFIG_DIR: input.qoderConfigDir ?? join(input.homeCloneRoot, '.qoder'),
     TRAE_HOME: join(input.homeCloneRoot, '.trae'),
     SESSION_DATA_DIR: input.dataDir,
     BOTMUX_SEND_RELAY: input.outbox,
@@ -481,6 +485,88 @@ export function remapMacScratchCliArgs(
   return remapped;
 }
 
+/** Read the value of a `--flag value` or `--flag=value` argument (first
+ *  occurrence). Returns undefined when the flag is absent or dangling. */
+export function extractMacCliFlagValue(cliArgs: readonly string[], flag: string): string | undefined {
+  for (let i = 0; i < cliArgs.length; i++) {
+    const arg = cliArgs[i]!;
+    if (arg === flag) {
+      const value = cliArgs[i + 1];
+      return typeof value === 'string' ? value : undefined;
+    }
+    if (arg.startsWith(`${flag}=`)) return arg.slice(flag.length + 1);
+  }
+  return undefined;
+}
+
+/** Replace the value of the first `--flag value` / `--flag=value` argument.
+ *  A dangling flag (no following value) is left untouched. */
+export function rewriteMacCliFlagValue(
+  cliArgs: readonly string[],
+  flag: string,
+  value: string,
+): string[] {
+  const out = [...cliArgs];
+  for (let i = 0; i < out.length; i++) {
+    const arg = out[i]!;
+    if (arg === flag) {
+      if (i + 1 < out.length) {
+        out[i + 1] = value;
+        return out;
+      }
+      return out;
+    }
+    if (arg.startsWith(`${flag}=`)) {
+      out[i] = `${flag}=${value}`;
+      return out;
+    }
+  }
+  return out;
+}
+
+export interface MacQoderRootPlan {
+  /** Canonical host config root the adapter passed via `--config-dir`. */
+  hostRoot: string;
+  /** Session-tree path the sandboxed qoder must actually read/write. */
+  cloneRoot: string;
+  /** True when the farm's required core clone at `<homeCloneRoot>/.qoder` is
+   *  already the target (default real `~/.qoder` layout). */
+  reuseFarmCoreClone: boolean;
+}
+
+/**
+ * Plan where qoder's effective config root lives inside a macOS scratch
+ * session. The qoder runner lets `--config-dir` override `QODER_CONFIG_DIR`
+ * (src/qoder-runner.ts), and the adapter derives that flag from the host's
+ * `QODER_CONFIG_DIR` / `~/.qoder` before the sandbox exists — so the argv
+ * value is authoritative. The symlink-farm only COW-clones the standard
+ * top-level `~/.qoder` entry; every other root (a custom dir under HOME with
+ * a non-core name, a path outside HOME, or a `~/.qoder` symlink whose
+ * canonical target is a sealed farm entry) needs its own session-owned
+ * required clone under `<sessionRoot>/qoder-config`. Pure: the caller performs
+ * the clone and wires env + argv to {@link MacQoderRootPlan.cloneRoot}.
+ */
+export function planMacQoderConfigRoot(input: {
+  cliArgs: readonly string[];
+  homeReal: string;
+  homeCloneRoot: string;
+  sessionRoot: string;
+  /** Whether `<homeCloneRoot>/.qoder` is a real materialised directory (the
+   *  farm's required core clone succeeded), not a symlink or missing. */
+  farmQoderCoreCloneReady: boolean;
+  canonical: (path: string) => string;
+}): MacQoderRootPlan | null {
+  const raw = extractMacCliFlagValue(input.cliArgs, '--config-dir');
+  if (!raw || !isAbsolute(raw)) return null;
+  const hostRoot = input.canonical(raw);
+  const standardHostRoot = input.canonical(join(input.homeReal, '.qoder'));
+  const standardCloneRoot = join(input.homeCloneRoot, '.qoder');
+  if (input.farmQoderCoreCloneReady && hostRoot === standardHostRoot) {
+    return { hostRoot, cloneRoot: standardCloneRoot, reuseFarmCoreClone: true };
+  }
+  return { hostRoot, cloneRoot: join(input.sessionRoot, 'qoder-config'), reuseFarmCoreClone: false };
+}
+
 /** prepareMacScratchSandboxDetailed without the reason: null on any failure. */
 export function prepareMacScratchSandbox(opts: PrepareMacScratchOpts): MacScratchSandboxSpawn | null {
   const r = prepareMacScratchSandboxDetailed(opts);
@@ -524,11 +610,12 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
     cleanedUp = true;
     // Clones hold clonefile copies (no -p, but mode bits are preserved: a 555
     // dir would defeat rm) and symlinks. Strip flags, ACLs AND add user-write
-    // recursively before deleting — otherwise read-only subtrees leak as
+    // recursively over the WHOLE session root (the qoder config clone lives
+    // beside clone/) before deleting — otherwise read-only subtrees leak as
     // residuals (sweep/teardown share this function).
-    spawnSync('/usr/sbin/chflags', ['-R', 'nouchg,noschg', cloneRoot], { stdio: 'ignore' });
-    spawnSync('/bin/chmod', ['-RN', cloneRoot], { stdio: 'ignore' });
-    spawnSync('/bin/chmod', ['-R', 'u+w', cloneRoot], { stdio: 'ignore' });
+    spawnSync('/usr/sbin/chflags', ['-R', 'nouchg,noschg', sessionRoot], { stdio: 'ignore' });
+    spawnSync('/bin/chmod', ['-RN', sessionRoot], { stdio: 'ignore' });
+    spawnSync('/bin/chmod', ['-R', 'u+w', sessionRoot], { stdio: 'ignore' });
     removeTreeUnlessMounted(sessionRoot);
   };
   const fail = (where: string, failure: ScratchFailure): MacScratchPrepareResult => {
@@ -695,6 +782,50 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
   }
   try { mkdirSync(chdirInSandbox, { recursive: true }); } catch { /* exists */ }
 
+  // ── 2b. Qoder authoritative config root ───────────────────────────────────
+  // The qoder runner gives `--config-dir` precedence over QODER_CONFIG_DIR
+  // (src/qoder-runner.ts), and the adapter derives that flag from the host's
+  // QODER_CONFIG_DIR / ~/.qoder before this sandbox exists — so the argv
+  // value is authoritative. The symlink-farm only COW-clones the standard
+  // top-level `~/.qoder` entry; a custom root (a non-core dir under HOME, a
+  // path outside HOME, or a `~/.qoder` symlink whose canonical target is a
+  // sealed farm entry) would otherwise resolve back to the host (write-sealed
+  // → CLI cannot persist state) or to a host-writable temp area (isolation
+  // bypass). Resolve the ACTUAL root, give it a session-owned required COW
+  // clone, and point env + argv at that one real entity below.
+  const farmQoderCoreCloneReady = (() => {
+    try {
+      const st = lstatSync(join(homeCloneRoot, '.qoder'));
+      return st.isDirectory() && !st.isSymbolicLink();
+    } catch {
+      return false;
+    }
+  })();
+  const qoderPlan = planMacQoderConfigRoot({
+    cliArgs: opts.cliArgs,
+    homeReal,
+    homeCloneRoot,
+    sessionRoot,
+    farmQoderCoreCloneReady,
+    canonical,
+  });
+  let qoderConfigClone: string | undefined;
+  if (qoderPlan) {
+    qoderConfigClone = qoderPlan.cloneRoot;
+    if (!qoderPlan.reuseFarmCoreClone) {
+      cloneOrDegrade(qoderPlan.hostRoot, qoderConfigClone, 'core');
+      if (failedCore.length > 0) {
+        console.error(`[scratch-darwin] required qoder config clone failed: ${qoderPlan.hostRoot}`);
+        return fail('qoder-config-clone', { reason: 'mac-clone-failed', detail: qoderPlan.hostRoot });
+      }
+    }
+  }
+  // The dedicated clone sits beside clone/ under sessionRoot, so it needs its
+  // own profile write grant (the homeCloneRoot grant does not cover it).
+  const qoderExtraWritable = qoderPlan && !qoderPlan.reuseFarmCoreClone && qoderConfigClone
+    ? [qoderConfigClone]
+    : [];
+
   const mappings: ScratchPathMapping[] = [
     { from: homeReal, to: homeCloneRoot },
     ...(work ? [{ from: work.real, to: work.cloned }] : []),
@@ -720,6 +851,7 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
     outbox,
     shimBin,
     mcpSocket: sandboxMcpSocket,
+    qoderConfigDir: qoderConfigClone ?? join(homeCloneRoot, '.qoder'),
   });
 
   // ── 5. Seatbelt profile ─────────────────────────────────────────────────────
@@ -781,7 +913,7 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
   const lines = buildMacScratchProfile({
     net: opts.net !== false,
     authorityRootDenies: [...authorityRoots].sort((a, b) => b.length - a.length),
-    writable: [homeCloneRoot, workCloneRoot, tmp, outbox, shimBin],
+    writable: [homeCloneRoot, workCloneRoot, tmp, outbox, shimBin, ...qoderExtraWritable],
     hostWritable,
     readOnlyPaths,
     fileDenyPaths: [...new Set([...callerFileDenies, ...macLarkDenies, ...subpathDenies])],
@@ -795,7 +927,15 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
 
   let execBin: string;
   try { execBin = realpathSync(opts.cliBin); } catch { execBin = opts.cliBin; }
-  const args = ['-f', profilePath, execBin, ...remapMacScratchCliArgs(opts.cliArgs, homeReal, homeCloneRoot)];
+  const remappedCliArgs = remapMacScratchCliArgs(opts.cliArgs, homeReal, homeCloneRoot);
+  // The qoder runner lets `--config-dir` override QODER_CONFIG_DIR; rewrite
+  // the flag to the SAME session-owned clone the env uses. The lexical HOME
+  // remap alone can land on a farm symlink that resolves back to the host for
+  // non-standard config roots (see planMacQoderConfigRoot).
+  const finalCliArgs = qoderConfigClone
+    ? rewriteMacCliFlagValue(remappedCliArgs, '--config-dir', qoderConfigClone)
+    : remappedCliArgs;
+  const args = ['-f', profilePath, execBin, ...finalCliArgs];
 
   const meta: MacScratchMeta = {
     v: 2,
@@ -858,11 +998,11 @@ export function attachMacScratchSession(opts: { sessionId: string; dataDir: stri
 export function teardownMacScratchSession(sessionId: string, dataDirInput: string): void {
   if (!/^[A-Za-z0-9_-]+$/.test(sessionId)) return;
   const sessionRoot = join(canonical(dataDirInput), 'sandboxes', sessionId);
-  const cloneRoot = join(sessionRoot, 'clone');
-  spawnSync('/usr/sbin/chflags', ['-R', 'nouchg,noschg', cloneRoot], { stdio: 'ignore' });
-  spawnSync('/bin/chmod', ['-RN', cloneRoot], { stdio: 'ignore' });
+  // Walk the whole session root: the qoder config clone lives beside clone/.
+  spawnSync('/usr/sbin/chflags', ['-R', 'nouchg,noschg', sessionRoot], { stdio: 'ignore' });
+  spawnSync('/bin/chmod', ['-RN', sessionRoot], { stdio: 'ignore' });
   // Read-only (555) cloned dirs need a user-write bit or rm fails EACCES.
-  spawnSync('/bin/chmod', ['-R', 'u+w', cloneRoot], { stdio: 'ignore' });
+  spawnSync('/bin/chmod', ['-R', 'u+w', sessionRoot], { stdio: 'ignore' });
   // Never remove through a mount (none is expected on macOS; on Linux this
   // would be a scratch overlay that must be unmounted by its own teardown).
   removeTreeUnlessMounted(sessionRoot);

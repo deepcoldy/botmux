@@ -4,17 +4,31 @@
  * symlink-farm + clonefile + confinement behaviour is covered on a Mac by
  * scripts/scratch-sandbox-darwin-probe.mjs.
  */
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import {
+  cpSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join as pathJoin } from 'node:path';
+import { join as pathJoin, resolve as pathResolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   buildMacScratchEnv,
   buildMacScratchProfile,
   classifyMacScratchHomeDir,
   CORE_CLONE_HOME_DIRS,
+  extractMacCliFlagValue,
   macLarkKeystoreDenies,
+  planMacQoderConfigRoot,
   remapMacScratchCliArgs,
+  rewriteMacCliFlagValue,
 } from '../src/adapters/backend/scratch-sandbox-darwin.js';
 
 const join = (lines: string[]) => lines.join('\n');
@@ -418,5 +432,255 @@ describe('macOS scratch Qoder CLI support (.qoder COW clone, QODER_CONFIG_DIR, -
     // Sealed ancestors retain metadata-read so realpath(QODER_CONFIG_DIR) succeeds.
     expect(p).toContain('(allow file-read-metadata (literal "/Users/u/.botmux"))');
     expect(p).toContain('(allow file-read-metadata (literal "/Users/u/.botmux/data/sandboxes/s1/clone"))');
+  });
+});
+
+describe('macOS scratch Qoder non-standard config root (R2 P2: actual root must land in a session clone)', () => {
+  // Same canonicalizer semantics as the module's internal one: realpath when
+  // the path exists, lexical resolve otherwise (the module injects its own).
+  const canon = (p: string): string => {
+    try { return realpathSync(p); } catch { return pathResolve(p); }
+  };
+
+  it('planMacQoderConfigRoot reuses the farm core clone only for the real default ~/.qoder', () => {
+    const args = ['qoder-runner.js', '--qoder-bin', '/usr/local/bin/qodercli', '--config-dir', '/Users/u/.qoder'];
+    const plan = planMacQoderConfigRoot({
+      cliArgs: args,
+      homeReal: '/Users/u',
+      homeCloneRoot: '/sess/clone/home',
+      sessionRoot: '/sess',
+      farmQoderCoreCloneReady: true,
+      canonical: canon,
+    });
+    expect(plan).toEqual({
+      hostRoot: '/Users/u/.qoder',
+      cloneRoot: '/sess/clone/home/.qoder',
+      reuseFarmCoreClone: true,
+    });
+
+    // The farm entry is a symlink/missing (e.g. ~/.qoder itself is a link):
+    // the standard core clone is not a real directory → dedicated required clone.
+    const planNoFarm = planMacQoderConfigRoot({
+      cliArgs: args,
+      homeReal: '/Users/u',
+      homeCloneRoot: '/sess/clone/home',
+      sessionRoot: '/sess',
+      farmQoderCoreCloneReady: false,
+      canonical: canon,
+    });
+    expect(planNoFarm?.reuseFarmCoreClone).toBe(false);
+    expect(planNoFarm?.cloneRoot).toBe('/sess/qoder-config');
+  });
+
+  it('planMacQoderConfigRoot projects every non-default root to a dedicated session clone', () => {
+    const cases: Array<{ label: string; arg: string; expectedHost: string }> = [
+      { label: 'custom dot-dir under HOME', arg: '/Users/u/.qoder-custom', expectedHost: '/Users/u/.qoder-custom' },
+      { label: 'custom non-dot dir under HOME', arg: '/Users/u/qoder-custom', expectedHost: '/Users/u/qoder-custom' },
+      { label: 'external /private/tmp root', arg: '/private/tmp/qoder-custom', expectedHost: '/private/tmp/qoder-custom' },
+      { label: 'external /opt root', arg: '/opt/qoder-custom', expectedHost: '/opt/qoder-custom' },
+      // Scenario C: the adapter canonicalizes a symlinked ~/.qoder to its target.
+      { label: 'symlinked ~/.qoder target', arg: '/Users/u/.qoder-store', expectedHost: '/Users/u/.qoder-store' },
+      // `--flag=value` form is parsed too.
+      { label: 'equals form', arg: '/Users/u/.qoder-profile-a', expectedHost: '/Users/u/.qoder-profile-a' },
+    ];
+    for (const c of cases) {
+      const cliArgs = c.label === 'equals form'
+        ? ['qoder-runner.js', `--config-dir=${c.arg}`]
+        : ['qoder-runner.js', '--config-dir', c.arg];
+      const plan = planMacQoderConfigRoot({
+        cliArgs,
+        homeReal: '/Users/u',
+        homeCloneRoot: '/sess/clone/home',
+        sessionRoot: '/sess',
+        // Even when the standard ~/.qoder core clone is ready, a different root
+        // must not be aliased onto it.
+        farmQoderCoreCloneReady: true,
+        canonical: canon,
+      });
+      expect(plan?.hostRoot, c.label).toBe(c.expectedHost);
+      expect(plan?.cloneRoot, c.label).toBe('/sess/qoder-config');
+      expect(plan?.reuseFarmCoreClone, c.label).toBe(false);
+    }
+  });
+
+  it('planMacQoderConfigRoot returns null when no absolute --config-dir is present', () => {
+    expect(planMacQoderConfigRoot({
+      cliArgs: ['qoder-runner.js', '--qoder-bin', 'qodercli'],
+      homeReal: '/Users/u', homeCloneRoot: '/c/h', sessionRoot: '/s', farmQoderCoreCloneReady: true, canonical: canon,
+    })).toBeNull();
+    expect(planMacQoderConfigRoot({
+      cliArgs: ['qoder-runner.js', '--config-dir', '.qoder'],
+      homeReal: '/Users/u', homeCloneRoot: '/c/h', sessionRoot: '/s', farmQoderCoreCloneReady: true, canonical: canon,
+    })).toBeNull();
+    expect(planMacQoderConfigRoot({
+      cliArgs: ['qoder-runner.js', '--config-dir'],
+      homeReal: '/Users/u', homeCloneRoot: '/c/h', sessionRoot: '/s', farmQoderCoreCloneReady: true, canonical: canon,
+    })).toBeNull();
+    expect(extractMacCliFlagValue(['a', '--config-dir', '/x'], '--config-dir')).toBe('/x');
+    expect(extractMacCliFlagValue(['a', '--config-dir=/y'], '--config-dir')).toBe('/y');
+    expect(extractMacCliFlagValue(['a', '--config-dir'], '--config-dir')).toBeUndefined();
+  });
+
+  it('rewriteMacCliFlagValue rewrites both argv forms and leaves unrelated args intact', () => {
+    expect(rewriteMacCliFlagValue(
+      ['qoder-runner.js', '--config-dir', '/Users/u/.qoder-custom', '--cwd', '/p'],
+      '--config-dir', '/sess/qoder-config',
+    )).toEqual(['qoder-runner.js', '--config-dir', '/sess/qoder-config', '--cwd', '/p']);
+    expect(rewriteMacCliFlagValue(
+      ['qoder-runner.js', '--config-dir=/Users/u/.qoder-custom', '--permission-mode', 'yolo'],
+      '--config-dir', '/sess/qoder-config',
+    )).toEqual(['qoder-runner.js', '--config-dir=/sess/qoder-config', '--permission-mode', 'yolo']);
+    // Dangling flag / absent flag: no crash, no change.
+    expect(rewriteMacCliFlagValue(['qoder-runner.js', '--config-dir'], '--config-dir', '/x'))
+      .toEqual(['qoder-runner.js', '--config-dir']);
+    const original = ['qoder-runner.js', '--cwd', '/p'];
+    expect(rewriteMacCliFlagValue(original, '--config-dir', '/x')).toEqual(original);
+  });
+
+  it('buildMacScratchEnv points QODER_CONFIG_DIR at the planned clone when given one', () => {
+    const env = buildMacScratchEnv({
+      homeCloneRoot: '/sess/clone/home',
+      tmp: '/sess/tmp',
+      dataDir: '/data',
+      outbox: '/sess/outbox',
+      shimBin: '/sess/shimbin',
+      qoderConfigDir: '/sess/qoder-config',
+      hostEnv: { PATH: '/usr/bin' },
+    });
+    expect(env.QODER_CONFIG_DIR).toBe('/sess/qoder-config');
+    const def = buildMacScratchEnv({
+      homeCloneRoot: '/sess/clone/home',
+      tmp: '/sess/tmp',
+      dataDir: '/data',
+      outbox: '/sess/outbox',
+      shimBin: '/sess/shimbin',
+      hostEnv: { PATH: '/usr/bin' },
+    });
+    expect(def.QODER_CONFIG_DIR).toBe('/sess/clone/home/.qoder');
+  });
+
+  /**
+   * Composition regression for review finding 6208398193 P2: materialise the
+   * real symlink-farm layout on a temp filesystem, run the SAME pure steps
+   * prepare runs (classify farm → plan root → materialise required clone →
+   * lexical remap → authoritative flag rewrite), then apply qoder-runner's
+   * flag-over-env precedence and resolve the final realpath. The effective
+   * config root MUST be inside the session clone tree; the pre-fix lexical-only
+   * composition is asserted as the negative control (it resolves back to host).
+   */
+  it.each([
+    {
+      label: 'custom dot-dir ~/.qoder-custom',
+      layout: (home: string) => {
+        mkdirSync(pathJoin(home, '.qoder'), { recursive: true });
+        writeFileSync(pathJoin(home, '.qoder', 'default-state'), 'd');
+        mkdirSync(pathJoin(home, '.qoder-custom'), { recursive: true });
+        writeFileSync(pathJoin(home, '.qoder-custom', 'STATE'), 'custom-dot\n');
+        return { adapterArg: pathJoin(home, '.qoder-custom'), hostRoot: pathJoin(home, '.qoder-custom') };
+      },
+    },
+    {
+      label: 'custom non-dot ~/qoder-custom',
+      layout: (home: string) => {
+        mkdirSync(pathJoin(home, '.qoder'), { recursive: true });
+        mkdirSync(pathJoin(home, 'qoder-custom'), { recursive: true });
+        writeFileSync(pathJoin(home, 'qoder-custom', 'STATE'), 'custom-nondot\n');
+        return { adapterArg: pathJoin(home, 'qoder-custom'), hostRoot: pathJoin(home, 'qoder-custom') };
+      },
+    },
+    {
+      label: 'symlinked ~/.qoder -> in-home .qoder-store',
+      layout: (home: string) => {
+        mkdirSync(pathJoin(home, '.qoder-store'), { recursive: true });
+        writeFileSync(pathJoin(home, '.qoder-store', 'STATE'), 'store\n');
+        symlinkSync(pathJoin(home, '.qoder-store'), pathJoin(home, '.qoder'));
+        // The adapter canonicalizes the symlinked config dir (qodercli.ts).
+        return { adapterArg: realpathSync(pathJoin(home, '.qoder')), hostRoot: realpathSync(pathJoin(home, '.qoder-store')) };
+      },
+    },
+  ])('composition: $label ends in a session clone, not the host', ({ layout }) => {
+    const root = realpathSync(mkdtempSync(pathJoin(tmpdir(), 'pr4646-r3-compose-')));
+    const home = pathJoin(root, 'home');
+    const sessionRoot = pathJoin(root, 'session');
+    const cloneHome = pathJoin(sessionRoot, 'clone', 'home');
+    mkdirSync(home, { recursive: true });
+    mkdirSync(cloneHome, { recursive: true });
+    try {
+      const { adapterArg, hostRoot } = layout(home);
+
+      // Materialise the farm exactly like prepare's loop (classifier + actions).
+      const degraded = new Set<string>();
+      for (const ent of readdirSync(home, { withFileTypes: true })) {
+        const realEntry = pathJoin(home, ent.name);
+        const linkInClone = pathJoin(cloneHome, ent.name);
+        if (ent.isSymbolicLink()) {
+          symlinkSync(readlinkSync(realEntry), linkInClone);
+          continue;
+        }
+        if (!ent.isDirectory()) continue;
+        const policy = classifyMacScratchHomeDir(ent.name, realEntry, new Set());
+        if (policy === 'clone-core' || policy === 'clone-besteffort') {
+          cpSync(realEntry, linkInClone, { recursive: true });
+        } else {
+          symlinkSync(realEntry, linkInClone);
+          if (policy === 'symlink-write-seal') degraded.add(realEntry);
+        }
+      }
+      const farmQoderReady = (() => {
+        try { const st = lstatSync(pathJoin(cloneHome, '.qoder')); return st.isDirectory() && !st.isSymbolicLink(); }
+        catch { return false; }
+      })();
+
+      // --- Fixed composition (the prepare wiring) ---
+      const plan = planMacQoderConfigRoot({
+        cliArgs: ['qoder-runner.js', '--config-dir', adapterArg],
+        homeReal: home,
+        homeCloneRoot: cloneHome,
+        sessionRoot,
+        farmQoderCoreCloneReady: farmQoderReady,
+        canonical: canon,
+      });
+      expect(plan).not.toBeNull();
+      if (!plan!.reuseFarmCoreClone) {
+        // prepare's cloneOrDegrade('core') on Mac uses cp -cR; cpSync stands in
+        // for the COW materialisation in this Linux test.
+        cpSync(plan!.hostRoot, plan!.cloneRoot, { recursive: true });
+      }
+      const remapped = remapMacScratchCliArgs(['qoder-runner.js', '--config-dir', adapterArg], home, cloneHome);
+      const finalArgs = rewriteMacCliFlagValue(remapped, '--config-dir', plan!.cloneRoot);
+      const finalCfg = extractMacCliFlagValue(finalArgs, '--config-dir')!;
+      // qoder-runner.ts: configDir = resolve(rawConfigDir); the native CLI then
+      // resolves symlinks via realpath on file access.
+      const finalReal = realpathSync(pathResolve(finalCfg));
+      const realSession = realpathSync(sessionRoot);
+      expect(finalReal.startsWith(realSession + pathJoin('/')) || finalReal === realSession).toBe(true);
+      expect(finalReal.startsWith(realpathSync(home))).toBe(false);
+      // The cloned root carries the pre-existing config state (auth/sessions).
+      expect(realpathSync(pathJoin(finalReal, 'STATE'))).toBeTruthy();
+
+      // The generated profile must grant write to the dedicated clone.
+      const profile = buildMacScratchProfile({
+        net: true,
+        writable: [cloneHome, pathJoin(sessionRoot, 'tmp'), pathJoin(sessionRoot, 'outbox'), plan!.cloneRoot],
+        fileWriteDenyPaths: [...degraded],
+      });
+      expect(profile).toContain(`(allow file-write* (subpath "${plan!.cloneRoot}"))`);
+
+      // --- Negative control: the PR-head lexical-only remap (no authoritative
+      // rewrite) lets the runner's effective root resolve back to the host. ---
+      const oldCfg = extractMacCliFlagValue(remapped, '--config-dir')!;
+      const oldReal = realpathSync(pathResolve(oldCfg));
+      expect(oldReal.startsWith(realpathSync(home))).toBe(true);
+      expect(oldReal.startsWith(realpathSync(cloneHome))).toBe(false);
+      // And the farm profile explicitly write-seals that host root.
+      const oldProfile = buildMacScratchProfile({
+        net: true,
+        writable: [cloneHome],
+        fileWriteDenyPaths: [...degraded],
+      });
+      expect(oldProfile).toContain(`(deny file-write* (subpath "${hostRoot}"))`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

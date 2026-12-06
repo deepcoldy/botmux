@@ -13,7 +13,7 @@
  */
 // @ts-nocheck
 import { prepareMacScratchSandbox } from '../dist/adapters/backend/scratch-sandbox-darwin.js';
-import { mkdtempSync, rmSync, existsSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, writeFileSync, readFileSync, readdirSync, mkdirSync } from 'node:fs';
 import { homedir, tmpdir as osTmpdir } from 'node:os';
 import { join, basename } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -146,6 +146,45 @@ try {
   check('cleanup removed session tree', !existsSync(join(dataDir, 'sandboxes', sid)));
   rmSync(workDir, { recursive: true, force: true });
   rmSync(dataDir, { recursive: true, force: true });
+}
+
+// 8. Qoder non-default config root (review finding 6208398193 P2): a custom
+//    QODER_CONFIG_DIR passed as --config-dir must get a session-owned required
+//    COW clone and both env and argv must point at it — never at the host root
+//    (which is either write-sealed as a farm symlink or, under /private/tmp,
+//    host-writable). Uses a second prepare with qoder-shaped argv.
+const qoderCfgHost = join(osTmpdir(), `botmux-probe-qoder-cfg-${sid}`);
+mkdirSync(qoderCfgHost, { recursive: true });
+writeFileSync(join(qoderCfgHost, 'STATE'), 'qoder-probe-state\n');
+const sidQ = `${sid}-qoder`;
+let sbxQ = null;
+try {
+  sbxQ = prepareMacScratchSandbox({
+    sessionId: sidQ,
+    dataDir,
+    chdir: workDir,
+    home: homedir(),
+    cliBin: '/bin/sh',
+    cliArgs: ['qoder-runner.js', '--qoder-bin', '/bin/true', '--config-dir', qoderCfgHost],
+    net: true,
+  });
+  check('qoder prepare ok with a custom --config-dir root', !!sbxQ);
+  if (sbxQ) {
+    const expectedQoderClone = join(dataDir, 'sandboxes', sidQ, 'qoder-config');
+    check('qoder QODER_CONFIG_DIR points at the dedicated session clone',
+      sbxQ.env.QODER_CONFIG_DIR === expectedQoderClone, `got ${sbxQ.env.QODER_CONFIG_DIR}`);
+    check('qoder clone carries the host config state', existsSync(join(expectedQoderClone, 'STATE')));
+    const runQ = (script) => spawnSync(sbxQ.bin, [...sbxQ.args.slice(0, 2), '/bin/sh', '-c', script],
+      { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', cwd: sbxQ.chdirInSandbox, env: sbxQ.env, timeout: 30_000 });
+    const rq = runQ('echo qwrite > "$QODER_CONFIG_DIR/probe-write" && echo OK');
+    check('qoder config clone is writable inside the sandbox', rq.stdout.includes('OK'), rq.stderr?.slice(0, 150));
+    check('qoder write lands in the session clone', existsSync(join(expectedQoderClone, 'probe-write')));
+    check('qoder host config root stays untouched', !existsSync(join(qoderCfgHost, 'probe-write')));
+  }
+} finally {
+  if (sbxQ) sbxQ.cleanup();
+  rmSync(qoderCfgHost, { recursive: true, force: true });
+  check('qoder session tree cleaned up', !existsSync(join(dataDir, 'sandboxes', sidQ)));
 }
 
 console.log(failures.length ? `\n${failures.length} FAILURE(S): ${failures.join('; ')}` : '\nALL CHECKS PASSED');
