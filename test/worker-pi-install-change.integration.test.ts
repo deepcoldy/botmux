@@ -40,6 +40,8 @@ function makeFakePiInstall(root: string, installedVersion: string, runningVersio
   const cli = join(pkgDir, 'dist', 'cli.js');
   writeFileSync(cli, `#!/usr/bin/env node
 process.stdout.write('pi ready\\n');
+const submitReady = process.env.BOTMUX_PI_SUBMIT_READY_NONCE;
+if (submitReady) process.stdout.write('\\x1b]7501;state=idle:kind=botmux-submit-ready:id=' + submitReady + '\\x07');
 setTimeout(() => {
   process.stdout.write('\\x1b[31mError: Cannot find module openai-completions-WWQW7S3V.js\\x1b[39m\\r\\n');
   process.stdout.write('\\x1b[33m Warning: pi was updated to ${installedVersion} while this session was running (${runningVersion}). '

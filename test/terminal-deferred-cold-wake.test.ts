@@ -209,9 +209,13 @@ describe('terminal cold wake through deferred memory admission', () => {
 
       await vi.advanceTimersByTimeAsync(50_001);
       expect(terminalViewerHoldsWorker(ds.worker, Date.now())).toBe(false);
-      expect(await sweep(sessions, { maxLiveWorkers: 1, now: Date.now() })).toEqual([
-        { sessionId: ds.session.sessionId, reason: 'live_worker_cap' },
-      ]);
+      // The async sweep result carries the suspended worker generation for the
+      // daemon's generation-matched auto-compact teardown; the sync sweep keeps
+      // the historical two-field result shape.
+      const expectedSuspended = kind === 'async'
+        ? [{ sessionId: ds.session.sessionId, reason: 'live_worker_cap', workerGeneration: ds.workerGeneration }]
+        : [{ sessionId: ds.session.sessionId, reason: 'live_worker_cap' }];
+      expect(await sweep(sessions, { maxLiveWorkers: 1, now: Date.now() })).toEqual(expectedSuspended);
     });
   }
 });

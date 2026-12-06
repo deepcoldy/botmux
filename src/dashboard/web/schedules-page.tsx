@@ -2677,7 +2677,13 @@ export function ScheduleFormModal(props: {
                 </small>
               ) : null}
               {chatPickerOpen ? (
-                <div id="schedule-chat-picker-panel" className="schedule-chat-picker-panel">
+                <div
+                  id="schedule-chat-picker-panel"
+                  className="schedule-chat-picker-panel"
+                  // Keep label/padding clicks inside the focus boundary until the
+                  // label forwards its click to the checkbox; add no extra Tab stop.
+                  tabIndex={-1}
+                >
                   <input
                     ref={chatSearchRef}
                     className="schedule-chat-search"

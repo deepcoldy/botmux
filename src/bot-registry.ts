@@ -74,6 +74,7 @@ import { normalizeSessionTagConfig } from './services/session-tag-config-validat
 import { normalizeCardFooterExtension, type CardFooterExtensionConfig } from './services/card-footer-extension.js';
 import { normalizeModelDisplayNames, type ModelDisplayNames } from './services/model-display-name.js';
 import { parseTriggerUserAuthConfig } from './services/trigger-user-auth.js';
+import { parseExternalActorAuthorizationConfig } from './services/external-actor-authorizer.js';
 import { parseBudgetConfig } from './services/budget-tracker.js';
 import { type Brand, normalizeBrand, assertEffectiveClientAssertionCombo } from './im/lark/lark-runtime-hosts.js';
 import { assertLarkClientAssertionConfig, normalizeLarkClientAssertionConfig, larkCredentialParams, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
@@ -1883,6 +1884,9 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   /** Includes dormant bytecloudExecution and per-capability/owner/delegation/git
    * choices; parseTriggerUserAuthConfig is shared with saves and Dashboard. */
   triggerUserAuth?: import('./services/trigger-user-auth.js').TriggerUserAuthConfig;
+  /** Optional per-actor external authorization. Missing/false is fully off:
+   * no authorizer process, polling timer, card, or held-message store is used. */
+  externalActorAuthorization?: import('./services/external-actor-authorizer.js').ExternalActorAuthorizationConfig;
   /**
    * lark-cli 应用绑定开关（默认开启）。
    * 默认开启（未配置或 true）：会话内 lark-cli 默认以当前 Bot 应用凭证以 bot 身份调用，支持 --as user 与 --profile 透传；
@@ -4662,8 +4666,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     // a tool name would otherwise believe a credential boundary is enforced
     // when it is not — worse than not having the feature.
     let triggerUserAuth;
+    let externalActorAuthorization;
     try {
       triggerUserAuth = parseTriggerUserAuthConfig(entry.triggerUserAuth) ?? undefined;
+      externalActorAuthorization = parseExternalActorAuthorizationConfig(entry.externalActorAuthorization);
     } catch (e) {
       throw new Error(`Bot config [${i}]: ${(e as Error).message}`);
     }
@@ -5233,6 +5239,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : normalizeRemoteRunnerConfig(entry.remoteRunner),
       codexInstancePool,
       ...(triggerUserAuth ? { triggerUserAuth } : {}),
+      ...(externalActorAuthorization ? { externalActorAuthorization } : {}),
       larkToolBinding: typeof entry.larkToolBinding === 'boolean' ? entry.larkToolBinding : undefined,
       larkUserOwnerFallback: typeof entry.larkUserOwnerFallback === 'boolean' ? entry.larkUserOwnerFallback : undefined,
       // Wire representation stays backwards compatible: oncall = legacy `true`;

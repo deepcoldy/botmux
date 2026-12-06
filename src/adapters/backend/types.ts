@@ -509,6 +509,9 @@ export interface SessionBackend {
   /** Remote Runner `turn_notice`: the accepted turn is waiting on a slow model,
    * or the provider resubmitted it once. Display-only. */
   onTurnNotice?(cb: (notice: string) => void): void;
+  /** Remote Runner external actor authorization request for the exact accepted
+   * turn. Only RemoteRunnerBackend implements it; other backends are unchanged. */
+  onExternalAuthorizationRequested?(cb: (turnId: string) => void): void;
   /** Remote Runner `turn_activity`: the accepted turn just made a tool call of
    * this kind (a fixed code, never the command). Display-only. */
   onTurnActivity?(cb: (kind: string) => void): void;
