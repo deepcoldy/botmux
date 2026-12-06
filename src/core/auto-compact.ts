@@ -569,7 +569,17 @@ export class AutoCompactCoordinator {
     const incomingWorkerBegin = isWorkerEmittedRestartBeginReason(reason);
     const existingWorkerOwned = existingHold?.awaitWorkerEpisode === false
       && existingHold.episodeToken !== undefined;
-    if (episodeToken === undefined && !incomingWorkerBegin && existingWorkerOwned) {
+    // The ownership preservation is valid only within the SAME worker
+    // generation: a begin from a newer generation must supersede the old
+    // worker hold (its stale settled edge must not release the new window).
+    const sameOwnerForPreserve = existingHold?.ownerGeneration === undefined
+      || ownerGeneration === undefined
+      || existingHold.ownerGeneration === ownerGeneration;
+    if (episodeToken === undefined && !incomingWorkerBegin && existingWorkerOwned && sameOwnerForPreserve) {
+      // Refresh the backstop window AND its origin timestamp so lazy TTL
+      // expiry stays consistent with the reset timer (R23 review P2-3).
+      existingHold.since = this.now();
+      if (state.holdTtlTimer) clearTimeout(state.holdTtlTimer);
       state.holdTtlTimer = setTimeout(() => this.onHoldTtlExpired(sessionId), AUTO_COMPACT_RESTART_HOLD_MAX_MS);
       state.holdTtlTimer?.unref?.();
       this.states.set(sessionId, state);

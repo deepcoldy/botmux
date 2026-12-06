@@ -1225,6 +1225,38 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     expect(h.coordinator.releaseArmHold('s1', 'settled', 1, 7)).toBe(true);
   });
 
+  it('newer-generation daemon choke supersedes an old worker-owned hold (R23 review 6210972915 P2-1)', () => {
+    const h = makeTeardownHarness();
+    // Gen-1 worker-owned Codex upgrade hold.
+    h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade', 1, 'settled', 7);
+    // A gen-2 daemon choke must NOT preserve the gen-1 worker hold.
+    h.coordinator.holdArm('s1', 'restart-begin:slash', 2, 'prompt_ready');
+    // The old gen-1 settled edge is fenced by the owner monotonic check.
+    expect(h.coordinator.releaseArmHold('s1', 'settled', 1, 7)).toBe(false);
+    // The new gen-2 choke hold blocks gen-2 idle before its episode/terminal edge.
+    const obsGen2: AutoCompactObservation = { ...h.observation, workerGeneration: 2 };
+    h.coordinator.observe(obsGen2);
+    expect(vi.getTimerCount()).toBe(1); // hold TTL only
+    vi.advanceTimersByTime(5_000);
+    expect(h.trigger).not.toHaveBeenCalled();
+  });
+
+  it('preserved worker hold refreshes since so lazy TTL does not expire early (R23 review 6210972915 P2-3)', () => {
+    const h = makeTeardownHarness();
+    h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade', 1, 'settled', 7);
+    vi.advanceTimersByTime(540_000); // 9 minutes
+    // Same-gen daemon choke hits the preserve branch and refreshes the window.
+    h.coordinator.holdArm('s1', 'restart-begin:slash', 1, 'prompt_ready');
+    vi.advanceTimersByTime(120_000); // +2 min (11 min after the original begin)
+    // A late idle observation must still be blocked by the refreshed hold.
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(1); // hold TTL only; no compact debounce armed
+    vi.advanceTimersByTime(5_000);
+    expect(h.trigger).not.toHaveBeenCalled();
+    // The worker's own settled edge still releases.
+    expect(h.coordinator.releaseArmHold('s1', 'settled', 1, 7)).toBe(true);
+  });
+
   it('TTL replay rebuilds threshold/percent from live readers after config change (R20 review 6210768219 P2-3)', () => {
     const h = makeTeardownHarness();
     let threshold = 90;
@@ -1786,9 +1818,10 @@ describe('auto-compact unattended worker write gate', () => {
     expect(daemon).toContain('autoCompactCoordinator.settleAwaitingRestartHold(');
     expect(workerPool).toContain('onSessionRestartSucceeded?: (');
     expect(workerPool).toContain('callbacks?.onSessionRestartSucceeded?.(');
-    // R23: per-attempt readiness snapshots are reclaimed on every terminal
-    // observer notification (timeout included) to avoid a daemon-lifetime leak.
-    expect(workerPool).toContain("Wrap every caller's observer so per-attempt readiness snapshots");
+    // R23/R24: per-attempt readiness snapshots are reclaimed on terminal
+    // observer notifications, but a joinable uncertain timeout keeps them for
+    // the late receipt (activeAttemptId distinguishes the two).
+    expect(workerPool).toContain('joinableUncertainTimeout');
     expect(workerPool).toContain('untouchedRestartReadiness');
     expect(workerPool).toContain('untouchedRestartReadiness.set(attemptId, { workerReady: !!ds.workerReady, cliReady: !!ds.cliReady })');
     expect(daemon).toContain('reclassifyHoldForRecovery(');

@@ -12311,22 +12311,29 @@ export function requestSessionRestart(
   const cwdMove = opts.updateWorkingDir ? { updateWorkingDir: opts.updateWorkingDir } : {};
   let settingAttempt: string | undefined;
   // Wrap every caller's observer so per-attempt readiness snapshots and the
-  // topic-effort readiness entry are reclaimed on ANY terminal notification
-  // (succeeded/failed/timed_out/cancelled, including the joinable uncertain
-  // timeout that still emits 'timed_out'). Without this, an attempt that
-  // times out with no restart_result would leak its untouchedRestartReadiness
-  // entry for the daemon's lifetime (R22 review P2-2).
+  // topic-effort readiness entry are reclaimed when an attempt reaches a
+  // TRUE terminal notification. The wrapper is synchronous and returns the
+  // underlying notify promise unchanged (no extra async frame, which keeps
+  // the AST-harness fake-timer notification flush behavior). An 'timed_out'
+  // notification for a joinable uncertain attempt (session-contract
+  // persistence keeps it in the coordinator map for a late receipt) must NOT
+  // drop the snapshot: the late correlated receipt still needs the real
+  // pre-restart readiness. We distinguish the two via activeAttemptId.
   const restartObserver: RestartObserver = {
     source: observer.source,
-    notify: async (status, attemptId) => {
+    notify(status, attemptId) {
       if (status !== 'in_progress') {
-        untouchedRestartReadiness.delete(attemptId);
+        const joinableUncertainTimeout = status === 'timed_out'
+          && restartCoordinator.activeAttemptId(ds.session.sessionId) === attemptId;
+        if (!joinableUncertainTimeout) {
+          untouchedRestartReadiness.delete(attemptId);
+        }
         if (opts.topicEffort
           && topicEffortRestartReadiness.get(ds.session.sessionId)?.attemptId === settingAttempt) {
           topicEffortRestartReadiness.delete(ds.session.sessionId);
         }
       }
-      await observer.notify(status, attemptId);
+      return observer.notify(status, attemptId);
     },
   };
   const result = restartCoordinator.request(ds.session.sessionId, restartObserver, attemptId => {
