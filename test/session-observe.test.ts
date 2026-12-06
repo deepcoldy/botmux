@@ -358,6 +358,54 @@ describe('session-observe context block', () => {
     expect(observe.context).toEqual({ ...measurement, windowTokens: null, compactions: null });
   });
 
+  it('preserves ratio-only context (usedTokens=0 with valid percentUsed) for Qoder hosted models', () => {
+    const ratioOnly = {
+      usedTokens: 0,
+      windowTokens: null,
+      percentUsed: 12,
+      compactions: null,
+      measuredAt: OBSERVED_AT - 2_000,
+      source: 'qoder-jsonl',
+    };
+    expect(normalizeSessionRow(makeRow({ contextUsage: ratioOnly }), { observedAt: OBSERVED_AT }).context)
+      .toEqual(ratioOnly);
+    expect(normalizeSessionRow(makeRow({ contextUsage: { ...ratioOnly, percentUsed: 0 } }), { observedAt: OBSERVED_AT }).context)
+      .toEqual({ ...ratioOnly, percentUsed: 0 });
+    expect(normalizeSessionRow(makeRow({ contextUsage: { ...ratioOnly, percentUsed: 100 } }), { observedAt: OBSERVED_AT }).context)
+      .toEqual({ ...ratioOnly, percentUsed: 100 });
+  });
+
+  it.each([
+    ['zero used tokens with negative percentUsed', { usedTokens: 0, percentUsed: -1, source: 'qoder-jsonl' }],
+    ['zero used tokens with >100 percentUsed', { usedTokens: 0, percentUsed: 101, source: 'qoder-jsonl' }],
+    ['zero used tokens with NaN percentUsed', { usedTokens: 0, percentUsed: Number.NaN, source: 'qoder-jsonl' }],
+    ['zero used tokens with Infinity percentUsed', { usedTokens: 0, percentUsed: Number.POSITIVE_INFINITY, source: 'qoder-jsonl' }],
+    ['zero used tokens with string percentUsed', { usedTokens: 0, percentUsed: '12', source: 'qoder-jsonl' }],
+    ['negative used tokens with valid percentUsed', { usedTokens: -5, percentUsed: 12, source: 'qoder-jsonl' }],
+  ])('drops invalid ratio-only context: %s', (_name, patch) => {
+    const observe = normalizeSessionRow(
+      makeRow({ contextUsage: { ...measurement, ...patch } }),
+      { observedAt: OBSERVED_AT },
+    );
+    expect('context' in observe).toBe(false);
+  });
+
+  it('surfaces positive finite credits on ok probes and omits absent, zero, invalid, or failed-probe credits', () => {
+    const withCredits = normalizeSessionRow(makeRow({ credits: 2.81 }), { observedAt: OBSERVED_AT });
+    expect(withCredits.credits).toBe(2.81);
+
+    for (const invalid of [undefined, null, 0, -1, Number.NaN, Number.POSITIVE_INFINITY, '2.81']) {
+      const observe = normalizeSessionRow(makeRow({ credits: invalid }), { observedAt: OBSERVED_AT });
+      expect('credits' in observe).toBe(false);
+    }
+
+    const failedProbe = normalizeSessionRow(
+      makeRow({ credits: 2.81 }),
+      { observedAt: OBSERVED_AT, probe: { status: 'unreachable', source: 'daemon-ipc' } },
+    );
+    expect('credits' in failedProbe).toBe(false);
+  });
+
   it('is a realtime fact: a failed probe never carries it', () => {
     const observe = normalizeSessionRow(
       makeRow({ contextUsage: measurement }),
