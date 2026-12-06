@@ -652,6 +652,8 @@ export type SessionEntryAgentHit = (
 };
 
 export interface Session {
+  /** Pins the environment overrides across continuation and daemon restarts. */
+  triggerEnvDigest?: string;
   /** Terminal screenshots may retain operator input after a private turn finishes. */
   dutyPrivateTranscript?: boolean;
   /** Host-sticky strict launch fence; a policy edit never reopens credential exports. */
@@ -2853,6 +2855,7 @@ export type DaemonToWorker = DaemonToWorkerTransport & {
 type DaemonToWorkerTransport = DaemonToWorkerBase extends infer Message
   ? Message extends { type: 'init' }
     ? Omit<Message, 'loadedBotsConfigPath' | 'adoptSource'> & {
+        triggerEnv?: Record<string, string>;
         sessionTag?: SessionTagState;
         adoptSource?: 'tmux' | 'herdr' | 'zellij' | 'orca';
         adoptOrcaIdentity?: import('./services/orca-cli.js').OrcaExpectedTerminalIdentity;

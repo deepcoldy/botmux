@@ -11225,8 +11225,9 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
       return jsonRes(res, 400, { ok: false, errorCode: 'bad_request', error: String(error) });
     }
   }
-  const valid = validateTriggerRequest(body, webhookUser);
+  const valid = validateTriggerRequest(body, webhookUser, endpoint === 'host');
   if (!valid.ok) return jsonRes(res, valid.status, valid.body);
+  const { env: triggerEnv, ...options } = valid.request.options ?? {};
   if (connectorAgentEndpoint && (valid.request.source.type !== 'webhook' || !valid.request.source.connectorId || valid.request.target.kind !== 'turn')) {
     return jsonRes(res, 400, { ok: false, errorCode: 'bad_request', error: 'webhook agent requires a turn from a configured connector' });
   }
@@ -11274,8 +11275,11 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
         error: 'active session registry unavailable',
       });
     }
-    const result = await triggerSessionTurn(valid.request, {
+    // Keep environment values out of the request used to build prompts and audit events.
+    const request = triggerEnv ? { ...valid.request, options } : valid.request;
+    const result = await triggerSessionTurn(request, {
       larkAppId: cachedLarkAppId, activeSessions,
+      triggerEnv,
       externalRequest: isExternallySubmittedTriggerSource(valid.request.source),
       verifiedUserWebhook: webhookUser,
       connectorAgent,
@@ -11290,7 +11294,7 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
       // queued), not a request error — surface it 200 so the caller reads `state`.
       : result.state === 'failed'
         ? 200
-      : result.errorCode === 'idempotency_conflict'
+      : result.errorCode === 'idempotency_conflict' || result.errorCode === 'trigger_env_mismatch'
         ? 409
       : (ownerActorEndpoint || (hostFieldsEndpoint && valid.request.actor === 'owner')) && result.errorCode === 'session_not_runnable'
         ? 409
@@ -11308,7 +11312,7 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
           : 500;
     return jsonRes(res, status, result);
   } catch (e: any) {
-    return jsonRes(res, 500, { ok: false, errorCode: 'trigger_failed', error: e?.message ?? String(e) });
+    return jsonRes(res, 500, { ok: false, errorCode: 'trigger_failed', error: triggerEnv ? 'Trigger with environment overrides failed' : e?.message ?? String(e) });
   }
 }
 
