@@ -578,12 +578,17 @@ function normMacContainPath(p: string): string {
 
 /** True when `child` equals `parent` or lives below it. Handles the root
  *  separator correctly: for parent `/` the prefix is `/`, not `//`
- *  (`parent + sep` would otherwise be `//` and miss every absolute child). */
+ *  (`parent + sep` would otherwise be `//` and miss every absolute child).
+ *  Both arguments are normalized so a trailing separator on either side
+ *  (e.g. `/Users/u` vs `/Users/u/`) compares equal. */
 export function isMacPathWithin(child: string, parent: string): boolean {
-  if (!child || !parent || !isAbsolute(child) || !isAbsolute(parent)) return false;
-  if (child === parent) return true;
-  const prefix = parent === sep ? sep : (parent.endsWith(sep) ? parent : parent + sep);
-  return child.startsWith(prefix);
+  if (!child || !parent) return false;
+  const c = normMacContainPath(child);
+  const p = normMacContainPath(parent);
+  if (!isAbsolute(c) || !isAbsolute(p)) return false;
+  if (c === p) return true;
+  const prefix = p === sep ? sep : p + sep;
+  return c.startsWith(prefix);
 }
 
 /**
@@ -741,6 +746,20 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
   /** Clone a subtree; on failure degrade to a symlink + write-seal. When
    *  `required` (core CLI dirs / the project leaf) failure is fatal. */
   const cloneOrDegrade = (src: string, dst: string, kind: 'core' | 'besteffort'): void => {
+    // Universal self-recursion guard (R5 review #6208733766): a clone whose
+    // destination is inside its source would make `cp -cR` copy a tree into
+    // its own descendant — e.g. SESSION_DATA_DIR=~/.qoder makes the farm's
+    // .qoder core clone target ~/.qoder/sandboxes/<sid>/clone/home/.qoder.
+    // This runs BEFORE clonePath and the symlink fallback, protecting farm,
+    // project and dedicated qoder clones at the single choke point. Core
+    // failures surface via failedCore (callers abort prepare fail-closed);
+    // best-effort skips the cycle-prone link and write-seals the host root.
+    if (isMacPathWithin(dst, src)) {
+      console.error(`[scratch-darwin] clone destination ${dst} is inside source ${src} — refusing self-referential clone (${kind})`);
+      if (kind === 'core') failedCore.push(src);
+      else degradedWriteDeny.add(src);
+      return;
+    }
     const timeout = kind === 'core' ? CLONE_TIMEOUT_CORE_MS : CLONE_TIMEOUT_BESTEFFORT_MS;
     if (clonePath(src, dst, timeout)) return;
     // Fallback to a read-native symlink, sealed against writes.

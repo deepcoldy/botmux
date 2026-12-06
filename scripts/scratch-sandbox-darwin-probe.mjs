@@ -279,5 +279,42 @@ try {
   rmSync(selfDataDir, { recursive: true, force: true });
 }
 
+// 11. R5 farm self-recursion sink (review finding 6208733766): when
+//     SESSION_DATA_DIR lives inside the .qoder core source (dataDir=<fakeHome>/.qoder),
+//     the farm's .qoder clone target is <source>/sandboxes/<sid>/clone/home/.qoder
+//     — inside the source. The cloneOrDegrade containment sink must refuse
+//     BEFORE cp -cR runs and prepare must abort with mac-clone-failed. Uses a
+//     FAKE home so the real ~/.qoder is never touched.
+const r5Home = mkdtempSync(join(osTmpdir(), 'botmux-scratch-mac-r5home-'));
+const r5Qoder = join(r5Home, '.qoder');
+mkdirSync(r5Qoder, { recursive: true });
+writeFileSync(join(r5Qoder, 'STATE'), 'r5-qoder-state\n');
+const r5WorkDir = mkdtempSync(join(osTmpdir(), 'botmux-scratch-mac-r5cwd-'));
+const sidR5 = `${sid}-r5`;
+let r11 = null;
+try {
+  r11 = prepareMacScratchSandboxDetailed({
+    sessionId: sidR5,
+    dataDir: r5Qoder,
+    chdir: r5WorkDir,
+    home: r5Home,
+    cliBin: '/bin/sh',
+    cliArgs: ['qoder-runner.js', '--qoder-bin', '/bin/true', '--config-dir', r5Qoder],
+    net: true,
+  });
+  check('R5 farm self-recursion layout aborts prepare', r11 && r11.ok === false,
+    r11 ? (r11.ok ? 'unexpected spawn' : `reason=${r11.failure.reason}`) : 'null result');
+  check('R5 refusal is mac-clone-failed from the farm clone sink with .qoder detail',
+    !!r11 && r11.ok === false && r11.failure.reason === 'mac-clone-failed'
+      && /\.qoder/.test(r11.failure.detail ?? ''),
+    r11 && !r11.ok ? `reason=${r11.failure.reason} detail=${r11.failure.detail ?? ''}` : '');
+  check('R5 self-recursive session tree was cleaned',
+    !existsSync(join(realpathSync(r5Qoder), 'sandboxes', sidR5)));
+} finally {
+  if (r11 && r11.ok) r11.spawn.cleanup();
+  rmSync(r5WorkDir, { recursive: true, force: true });
+  rmSync(r5Home, { recursive: true, force: true });
+}
+
 console.log(failures.length ? `\n${failures.length} FAILURE(S): ${failures.join('; ')}` : '\nALL CHECKS PASSED');
 process.exit(failures.length ? 1 : 0);

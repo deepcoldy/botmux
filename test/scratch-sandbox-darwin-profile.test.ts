@@ -724,6 +724,36 @@ describe('macOS scratch Qoder sealed-root guard (R3 P1: dedicated clone must not
     expect(isMacPathWithin('/Users/u/.qoder', '/Users/u')).toBe(true);
     expect(isMacPathWithin('/Users/u2/.qoder', '/Users/u')).toBe(false);
     expect(isMacPathWithin('/Users/u', '/Users/u')).toBe(true);
+    // R5 nit: trailing separator on either side normalizes to the same dir.
+    expect(isMacPathWithin('/Users/u', '/Users/u/')).toBe(true);
+    expect(isMacPathWithin('/Users/u/', '/Users/u')).toBe(true);
+  });
+
+  it('R5 farm self-recursion shape: .qoder core clone target is inside its source when SESSION_DATA_DIR=~/.qoder', () => {
+    // Encodes review #6208733766's shape at the pure seams the Linux suite
+    // can execute (prepare itself is darwin-gated; the Mac probe section 11
+    // exercises the wired cloneOrDegrade sink end-to-end).
+    const home = '/Users/u';
+    const sid = 's1';
+    // prepare: dataDir = SESSION_DATA_DIR = ~/.qoder; sessionRoot =
+    // <dataDir>/sandboxes/<sid>; farm target = <sessionRoot>/clone/home/.qoder.
+    const dataDir = `${home}/.qoder`;
+    const sessionRoot = `${dataDir}/sandboxes/${sid}`;
+    const homeCloneRoot = `${sessionRoot}/clone/home`;
+    const farmSrc = `${home}/.qoder`;
+    const farmDst = `${homeCloneRoot}/.qoder`;
+    // addAuthority(dirname(dataDir)) yields HOME itself, which addAuthority
+    // skips (c === homeReal), so authorityRoots has no .qoder entry.
+    const authorityRoots = new Set<string>([`${home}/.botmux`]);
+    expect(classifyMacScratchHomeDir('.qoder', farmSrc, authorityRoots)).toBe('clone-core');
+    // The cloneOrDegrade sink guard condition must fire (destination inside source).
+    expect(isMacPathWithin(farmDst, farmSrc)).toBe(true);
+    // Normal deployment (dataDir under ~/.botmux/data) is not self-contained.
+    const normalDst = `${home}/.botmux/data/sandboxes/${sid}/clone/home/.qoder`;
+    expect(isMacPathWithin(normalDst, farmSrc)).toBe(false);
+    // The dedicated qoder-config layout from the R2 fix is also disjoint.
+    const dedicatedDst = `${home}/.botmux/data/sandboxes/${sid}/qoder-config`;
+    expect(isMacPathWithin(dedicatedDst, farmSrc)).toBe(false);
   });
 
   it('is disjoint for the normal deployment seal set when qoder uses the default root', () => {
