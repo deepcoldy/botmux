@@ -1,3 +1,4 @@
+import type { AgentAlias } from '../../core/agent-template-selector.js';
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { CreateActionButton, DropdownMenu, FieldTitle, LoadingState, dropdownLabel } from './dashboard-components.js';
@@ -32,6 +33,8 @@ interface Connector {
     allowChats?: string[];
     workflowId?: string;
     agent?: EntryAgent | null;
+    agentAliases?: AgentAlias[];
+    agentAliasPath?: string | null;
   };
   promptEnvelope: { sourceName: string; instruction?: string; trustPayload?: boolean };
   topicMessage?: {
@@ -69,6 +72,8 @@ interface GroupOpt {
 
 interface CreateForm {
   agent?: EntryAgent | null;
+  agentAliases?: AgentAlias[];
+  agentAliasPath?: string | null;
   name: string;
   botId: string;
   additionalBotIds: string[];
@@ -208,9 +213,11 @@ export function additionalConnectorBotIds(triggerBotId: string, botIds: string[]
 }
 
 export function buildConnectorTargetBody(form: Pick<CreateForm,
-  'kind' | 'mode' | 'botId' | 'additionalBotIds' | 'chatId' | 'allowChats' | 'workflowId' | 'agent'
+  'kind' | 'mode' | 'botId' | 'additionalBotIds' | 'chatId' | 'allowChats' | 'workflowId' | 'agent' | 'agentAliases' | 'agentAliasPath'
 >): Connector['target'] {
   const target: Connector['target'] = { kind: form.kind, mode: form.mode, botId: form.botId };
+  if (form.kind === 'turn' && form.agentAliases !== undefined) target.agentAliases = form.agentAliases;
+  if (form.kind === 'turn' && form.agentAliasPath !== undefined) target.agentAliasPath = form.agentAliasPath || null;
   if (form.kind === 'turn' && form.agent !== undefined) target.agent = form.agent;
   if (form.mode === 'fixed' && form.chatId) target.chatId = form.chatId;
   if (form.mode === 'dynamic') target.allowChats = form.allowChats;
@@ -256,6 +263,8 @@ function formFromConnector(connector: Connector, groups: GroupOpt[]): CreateForm
   const knownChat = chatId && botGroups(groups, connector.target.botId).some(group => group.chatId === chatId);
   return {
     agent: connector.target.agent,
+    agentAliases: connector.target.agentAliases,
+    agentAliasPath: connector.target.agentAliasPath,
     name: connector.name,
     botId: connector.target.botId,
     additionalBotIds: additionalConnectorBotIds(connector.target.botId, connector.target.botIds),
@@ -515,6 +524,8 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
       name,
       enabled: editingConnector?.enabled ?? true,
       target: buildConnectorTargetBody({ ...form, chatId,
+        agentAliases: JSON.stringify(form.agentAliases) === JSON.stringify(editingConnector?.target.agentAliases) ? undefined : form.agentAliases,
+        agentAliasPath: form.agentAliasPath === editingConnector?.target.agentAliasPath ? undefined : form.agentAliasPath,
         agent: editingConnector && entryAgentKey(form.agent) === entryAgentKey(editingConnector.target.agent) ? undefined : form.agent,
       }),
       promptEnvelope: { sourceName: name, instruction: form.instruction.trim(), trustPayload: form.trustPayload && trustPayloadAllowed },
@@ -776,6 +787,8 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
 
           {form.kind === 'turn' && <div className={form.agent?.kind === 'weighted' ? 'cn-field-wide' : 'cn-field'}>
             <EntryAgentField label={tr('entryAgent.webhook')} dataInput="connectorEntryAgent" menuClassName="connector-form-menu"
+              aliases={form.agentAliases} onAliasesChange={agentAliases => patchForm({ agentAliases })}
+              aliasPath={form.agentAliasPath ?? ''} onAliasPathChange={agentAliasPath => patchForm({ agentAliasPath })}
               value={form.agent} onChange={agent => patchForm({ agent })} />
           </div>}
 
