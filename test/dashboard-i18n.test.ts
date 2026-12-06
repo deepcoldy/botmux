@@ -117,4 +117,19 @@ describe('dashboard i18n helpers', () => {
     expect(en('monitoring.unattributedSessions')).toBe('No Linked Process');
     expect(en('monitoring.unattributedHint')).toContain('reliable PID link');
   });
+
+  it('lists qodercli in auto-forward reply delivery and read-isolation hints for both locales', () => {
+    const zh = createDashboardTranslator('zh');
+    const en = createDashboardTranslator('en');
+
+    const zhReply = zh('botDefaults.replyDeliveryUnsupported');
+    const enReply = en('botDefaults.replyDeliveryUnsupported');
+    expect(zhReply).toContain('codebuddy、qodercli');
+    expect(zhReply).toContain('traex、qodercli');
+    expect(enReply).toContain('codebuddy, qodercli');
+    expect(enReply).toContain('traex and qodercli');
+
+    expect(zh('botDefaults.sandboxReadIsoOn')).toContain('atomcode / qodercli');
+    expect(en('botDefaults.sandboxReadIsoOn')).toContain('atomcode / qodercli');
+  });
 });
