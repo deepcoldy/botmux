@@ -859,6 +859,10 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // Structured end-of-turn idle report command, injected per session for
   // adapters that opt in (dsh-tui). Not a credential and not fatal when absent.
   'BOTMUX_TURN_IDLE_COMMAND',
+  // Per-Pi-process native session_start proof nonce: injected past config env,
+  // scrubbed for every other CLI and at each session boundary. A stale copy
+  // would let another pane's startup proof release this spawn's first prompt.
+  'BOTMUX_PI_SUBMIT_READY_NONCE',
   // Per-session computed shell command string: the user's own statusLine
   // command that `botmux statusline` chains to after persisting the snapshot.
   // Not a credential — it is what the user already put in their settings.json.
@@ -1005,6 +1009,10 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   // as BOTMUX_READY_COMMAND: a stale inherited copy would make a pane report
   // against another session's turn, so it is scrubbed at every boundary.
   'BOTMUX_TURN_IDLE_COMMAND',
+  // Per-Pi-process native session_start proof nonce: injected past config env,
+  // scrubbed for every other CLI and at each session boundary. A stale copy
+  // would let another pane's startup proof release this spawn's first prompt.
+  'BOTMUX_PI_SUBMIT_READY_NONCE',
   // Shadowed user statusLine command, resolved per session from the spawn cwd
   // + user settings (worker.ts); an inherited copy points at another project.
   'BOTMUX_STATUSLINE_CHAIN',
