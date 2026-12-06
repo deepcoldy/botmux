@@ -1178,5 +1178,56 @@ describe('Qoder CLI usage wiring (transcript-resolver + cost-calculator + card p
       expect(rows.filter(r => r.kind === 'reset')).toHaveLength(2);
       expect(rows.filter(r => r.kind !== 'reset').map(r => r.inputTokens)).toEqual([60, 25]);
     });
+
+    it('advances the ledger checkpoint on an equal-total host/BOT_HOME switch so current-copy truncation resets and regrowth bills fully', () => {
+      const sessionId = 'qoder-equal-switch-e2e';
+      const ledgerDir = join(root, 'ledger-equal-switch');
+      const botHomeQoderDir = join(root, '.botmux', 'bots', BOT_APP_ID, 'qoder');
+
+      // Copy A under the host QODER_CONFIG_DIR holds 100/10; anchor to A.
+      const hostCopy = writeQoderJsonl(byokLines(100, 10), { configDir, sessionId: NATIVE_SESSION_ID });
+      utimesSync(hostCopy, new Date(200_000), new Date(200_000));
+
+      const ds = {
+        larkAppId: BOT_APP_ID,
+        workingDir: workDir,
+        session: {
+          sessionId,
+          cliId: 'qodercli',
+          cliSessionId: NATIVE_SESSION_ID,
+          workingDir: workDir,
+        },
+      } as any;
+
+      anchorUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_000_000) });
+
+      // Equal-total copy B under the BOT_HOME root becomes newest; the resolver
+      // selects B with identical cumulative totals. The zero-delta switch must
+      // advance the persisted checkpoint from A to B.
+      const botHomeCopy = writeQoderJsonl(byokLines(100, 10), {
+        configDir: botHomeQoderDir,
+        sessionId: NATIVE_SESSION_ID,
+      });
+      utimesSync(botHomeCopy, new Date(300_000), new Date(300_000));
+      __resetSessionUsageCachesForTest();
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_001_000) })).toBeNull();
+
+      // The current copy B truncates 100 -> 50 at the same path -> reset marker.
+      writeQoderJsonl(byokLines(50, 5), { configDir: botHomeQoderDir, sessionId: NATIVE_SESSION_ID });
+      utimesSync(botHomeCopy, new Date(400_000), new Date(400_000));
+      __resetSessionUsageCachesForTest();
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_002_000) })).toBeNull();
+
+      // Regrowth 50 -> 150 bills the full post-reset delta +100/+10.
+      writeQoderJsonl(byokLines(150, 15), { configDir: botHomeQoderDir, sessionId: NATIVE_SESSION_ID });
+      utimesSync(botHomeCopy, new Date(500_000), new Date(500_000));
+      __resetSessionUsageCachesForTest();
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_003_000) }))
+        .toMatchObject({ inputTokens: 100, outputTokens: 10 });
+
+      const rows = ledgerRows(ledgerDir);
+      expect(rows.filter(r => r.kind === 'reset')).toHaveLength(1);
+      expect(rows.filter(r => r.kind !== 'reset').map(r => r.inputTokens)).toEqual([100]);
+    });
   });
 });

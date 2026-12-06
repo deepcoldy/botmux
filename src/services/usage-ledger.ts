@@ -488,7 +488,17 @@ export function recordSessionUsage(args: RecordSessionUsageArgs): UsageLedgerRec
       return null;
     }
     if (deltaInput === 0 && deltaOutput === 0 && deltaCacheRead === 0 && deltaCacheCreate === 0) {
-      if (models && !previousModels) {
+      // Equal totals mean there is no delta to bill, but the selected native
+      // identity may have moved to another transcript path carrying the same
+      // cumulative totals (a duplicate copy the resolver now selects by mtime).
+      // Advance the persisted checkpoint/cliSessionId to the current identity:
+      // otherwise a later shrink of the CURRENT copy compares against the stale
+      // path checkpoint and is swallowed as a cross-path duplicate, skipping
+      // the same-checkpoint reset and under-billing the regrowth.
+      const identityChanged = !!cur.nativeCheckpoint
+        && (prev?.nativeCheckpoint !== cur.nativeCheckpoint
+          || (!!args.cliSessionId && !!prev?.cliSessionId && prev.cliSessionId !== args.cliSessionId));
+      if ((models && !previousModels) || identityChanged) {
         sessionBaselineMemory.set(baselineMemoryKey(dir, args.larkAppId, args.sessionId), baseline);
         state.sessions[args.sessionId] = baseline;
         saveState(dir, args.larkAppId, state, now);

@@ -1059,5 +1059,50 @@ describe('ownership records', () => {
 
       expect(ledgerLines(dir).filter(row => row.kind === 'reset')).toHaveLength(1);
     });
+
+    it('advances the persisted checkpoint on an equal-total path switch so a later truncation of the current copy still resets', () => {
+      const base = baseArgs({
+        sessionId: 'qoder-equal-switch-truncate',
+        cliId: 'qodercli',
+        cliSessionId: 'qoder-native-eq',
+      });
+      // Baseline anchored on copy A at 100 (the worker-spawn re-anchor shape).
+      anchorSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(100, 10, 'qoder-ckpt-A'),
+        now: new Date('2026-06-10T11:00:00Z'),
+      });
+
+      // Equal-total switch to a different path B (a duplicate copy the resolver
+      // now selects by mtime): zero delta must still advance the identity.
+      expect(recordSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(100, 10, 'qoder-ckpt-B'),
+        now: new Date('2026-06-10T11:01:00Z'),
+      })).toBeNull();
+
+      // The CURRENT copy B truncates 100 -> 50 at the same checkpoint B:
+      // ordinary same-checkpoint reset, not a stale cross-path duplicate.
+      expect(recordSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(50, 5, 'qoder-ckpt-B'),
+        now: new Date('2026-06-10T11:02:00Z'),
+      })).toBeNull();
+
+      // Growth after the reset bills the full post-truncation delta 50 -> 150.
+      expect(recordSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(150, 15, 'qoder-ckpt-B'),
+        now: new Date('2026-06-10T11:03:00Z'),
+      })).toMatchObject({ inputTokens: 100, outputTokens: 10 });
+
+      const rows = ledgerLines(dir);
+      expect(rows.filter(row => row.kind === 'reset')).toHaveLength(1);
+      expect(rows.filter(row => row.kind !== 'reset').map(row => row.inputTokens)).toEqual([100]);
+    });
   });
 });
