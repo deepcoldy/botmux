@@ -181,6 +181,20 @@ describe('pluginDashboardApi.serviceFetch, resolvePluginServiceProxyUrl, and SPA
     expect(callerHeaders.get('x-botmux-csrf')).toBe('stale');
   });
 
+  it.each([
+    ['/api/feed-groups?larkAppId=cli_test', 'feishu-user', 'ignore'],
+    ['/api/feed-groups', 'dashboard', 'auth-expired'],
+    ['/api/feed-groups/auth-url', 'feishu-user', 'auth-expired'],
+    ['/api/groups/create', 'feishu-user', 'auth-expired'],
+  ])('classifies Dashboard 401 at %s with %s scope as %s', (input, scope, kind) => {
+    expect(classifyFetchUnauthorized({
+      input,
+      response: new Response(null, { status: 401, headers: { 'x-botmux-auth-scope': scope } }),
+      locationHref: 'https://dashboard.example.test/#/groups',
+      publicReadOnly: false,
+    })).toEqual({ kind });
+  });
+
   it('classifies 401 responses accurately in classifyFetchUnauthorized without suppressing genuine Dashboard auth expiry', () => {
     const base = 'https://m-123.example.test/#/plugins/my-plugin';
     const makeRes = (headers: Record<string, string> = {}) => ({

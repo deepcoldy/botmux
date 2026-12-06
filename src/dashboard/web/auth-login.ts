@@ -16,3 +16,11 @@ export function dashboardLoginHref(
     return undefined;
   }
 }
+
+export function dashboardManagementError(response: Pick<Response, 'status' | 'headers'>): string | undefined {
+  if (response.status !== 401) return undefined;
+  const scope = response.headers.get('x-botmux-auth-scope');
+  if (scope !== 'dashboard' && scope !== 'workbench') return undefined;
+  const reason = scope === 'workbench' ? '当前登录仅有工作台权限。' : 'Dashboard 管理登录缺失或已失效。';
+  return reason + '请在运行 BotMux 的电脑执行 botmux dashboard current，打开第一行链接重新登录。';
+}

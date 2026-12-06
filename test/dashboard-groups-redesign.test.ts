@@ -678,12 +678,55 @@ describe('ManageDialog — tabs show their content directly', () => {
 });
 
 describe('CreateDialog — duplicate as new chat', () => {
-  it('prefills the source bots, creates the chat, then copies the selected bots\' chat roles', async () => {
+  it('keeps the selected bot and gives the management login command after a 401', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/feed-groups' || url === '/api/groups/create') {
+        return new Response('<h1>Token expired</h1>', {
+          status: 401,
+          headers: { 'x-botmux-auth-scope': 'dashboard' },
+        });
+      }
+      throw new Error(`unexpected ${url}`);
+    }));
+    vi.stubGlobal('document', { addEventListener() {}, removeEventListener() {}, getElementById() { return null; } });
+    vi.stubGlobal('FormData', class {
+      get() { return ''; }
+    });
+    const onCreated = vi.fn();
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(CreateDialog, {
+        bots: BOTS,
+        template: groupCloneTemplate(chat([member('cli_a')]), BOTS),
+        tr,
+        onClose: vi.fn(),
+        onCreated,
+        setTimer: () => 0,
+      }));
+    });
+    await act(async () => {
+      renderer.root.findByProps({ id: 'g-createform' }).props.onSubmit({ preventDefault() {}, currentTarget: {} });
+    });
+
+    expect(onCreated).not.toHaveBeenCalled();
+    expect(renderer.root.findByProps({ type: 'checkbox', value: 'cli_a' }).props.checked).toBe(true);
+    const status = renderer.root.findByProps({ 'data-create-status': true });
+    expect(status.findByType('small').children.join('')).toContain('botmux dashboard current');
+    expect(renderer.root.findAllByProps({ className: 'hint-warn-inline' })).toHaveLength(0);
+    act(() => renderer.unmount());
+  });
+
+  it('creates a chat without label authorization and copies only the selected bot roles', async () => {
     const calls: Array<{ method: string; url: string; body?: any }> = [];
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
       const method = init?.method ?? 'GET';
       calls.push({ method, url, body: init?.body ? JSON.parse(String(init.body)) : undefined });
-      if (url === '/api/feed-groups') return json({ ok: true, groups: [], larkAppId: 'cli_a' });
+      if (url === '/api/feed-groups') {
+        return Response.json({ ok: false, error: 'user_login_required' }, {
+          status: 401,
+          headers: { 'x-botmux-auth-scope': 'feishu-user' },
+        });
+      }
       if (url === '/api/groups/create') return json({ ok: true, chatId: 'oc_new', creator: 'cli_a' });
       if (method === 'GET' && url.startsWith('/api/roles/')) return json({ hasRole: true, content: `role of ${url}` });
       if (method === 'PUT' && url.startsWith('/api/roles/')) return json({ ok: true, changed: true });
@@ -727,6 +770,8 @@ describe('CreateDialog — duplicate as new chat', () => {
 
       const create = calls.find(call => call.url === '/api/groups/create');
       expect(create?.body).toMatchObject({ larkAppIds: ['cli_a'], bindWorkingDir: '/srv/x' });
+      expect(create?.body).not.toHaveProperty('feedGroupId');
+      expect(calls.some(call => call.url.startsWith('/api/feed-groups/auth-url'))).toBe(false);
       expect(onCreated).toHaveBeenCalledWith(expect.objectContaining({ chatId: 'oc_new' }), ['cli_a'], '');
       const rolePuts = calls.filter(call => call.method === 'PUT').map(call => call.url);
       expect(rolePuts).toEqual(['/api/roles/cli_a/oc_new']);

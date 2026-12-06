@@ -1,5 +1,7 @@
 import type React from 'react';
 import { useEffect, useState } from 'react';
+import { dashboardManagementError } from './auth-login.js';
+import { DashboardRequestError } from './dashboard-api.js';
 
 /**
  * 飞书标签（feed group）的读取 + 用户授权状态机，供「新建群聊」（groups 页）与
@@ -18,7 +20,10 @@ export type FeedGroupOption = { groupId: string; name: string; type?: string };
 async function fetchFeedGroups(): Promise<{ groups: FeedGroupOption[]; appId: string }> {
   const response = await fetch('/api/feed-groups');
   const body = await response.json().catch(() => ({}));
-  if (!response.ok || !body.ok) throw new Error(body.message ?? body.error ?? `HTTP ${response.status}`);
+  if (!response.ok || !body.ok) {
+    const message = dashboardManagementError(response) ?? body.message ?? body.error ?? `HTTP ${response.status}`;
+    throw new DashboardRequestError(message, response.status, body);
+  }
   return {
     groups: Array.isArray(body.groups) ? body.groups : [],
     appId: typeof body.larkAppId === 'string' ? body.larkAppId : '',
@@ -41,7 +46,7 @@ export function useFeedGroups(options: UseFeedGroupsOptions) {
   const [selectedId, setSelectedId] = useState('');
   const [newName, setNewName] = useState('');
   const [loading, setLoading] = useState(enabled);
-  const [error, setError] = useState('');
+  const [loadError, setLoadError] = useState<{ message: string; needsUserAuth: boolean } | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [authUrl, setAuthUrl] = useState('');
   const [callbackUrl, setCallbackUrl] = useState('');
@@ -49,7 +54,7 @@ export function useFeedGroups(options: UseFeedGroupsOptions) {
   const applyLoaded = (loaded: { groups: FeedGroupOption[]; appId: string }) => {
     setGroups(loaded.groups);
     setAppId(loaded.appId);
-    setError('');
+    setLoadError(null);
   };
   const closeAuth = () => {
     setAuthUrl('');
@@ -62,7 +67,14 @@ export function useFeedGroups(options: UseFeedGroupsOptions) {
     setLoading(true);
     void fetchFeedGroups()
       .then(loaded => { if (alive) applyLoaded(loaded); })
-      .catch(err => { if (alive) setError(err instanceof Error ? err.message : String(err)); })
+      .catch((err: unknown) => {
+        if (!alive) return;
+        setLoadError({
+          message: err instanceof Error ? err.message : String(err),
+          needsUserAuth: err instanceof DashboardRequestError
+            && err.status === 401 && err.body?.error === 'user_login_required',
+        });
+      })
       .finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
   }, [enabled, options.reloadKey]);
@@ -87,7 +99,7 @@ export function useFeedGroups(options: UseFeedGroupsOptions) {
     const response = await fetch(`/api/feed-groups/auth-url${query}`);
     const body = await response.json().catch(() => ({}));
     if (!response.ok || !body.authUrl) {
-      options.onAuthError('open', body.error ?? `HTTP ${response.status}`);
+      options.onAuthError('open', dashboardManagementError(response) ?? body.error ?? `HTTP ${response.status}`);
       return;
     }
     setAuthUrl(String(body.authUrl));
@@ -103,7 +115,9 @@ export function useFeedGroups(options: UseFeedGroupsOptions) {
         body: JSON.stringify({ callbackUrl: pastedUrl.trim() }),
       });
       const body = await response.json().catch(() => ({}));
-      if (!response.ok || !body.ok) throw new Error(body.message ?? body.error ?? `HTTP ${response.status}`);
+      if (!response.ok || !body.ok) {
+        throw new Error(dashboardManagementError(response) ?? body.message ?? body.error ?? `HTTP ${response.status}`);
+      }
       applyLoaded(await fetchFeedGroups());
       closeAuth();
     } catch (err) {
@@ -118,7 +132,8 @@ export function useFeedGroups(options: UseFeedGroupsOptions) {
     /** 当前读取标签所用的 larkAppId；创建请求里的 feedGroupAppId 取它。 */
     appId,
     loading,
-    error,
+    error: loadError?.message ?? '',
+    needsUserAuth: loadError?.needsUserAuth ?? false,
     selectedId,
     newName,
     select(nextId: string, nextNewName: string) {
@@ -136,7 +151,7 @@ export function useFeedGroups(options: UseFeedGroupsOptions) {
     reset() {
       setSelectedId('');
       setNewName('');
-      setError('');
+      setLoadError(null);
       closeAuth();
     },
   };
@@ -144,17 +159,22 @@ export function useFeedGroups(options: UseFeedGroupsOptions) {
 
 export type FeedGroupsState = ReturnType<typeof useFeedGroups>;
 
-/** 读取失败（多半是尚未授权）时的提示行 + 「立即授权」按钮。`className` 是各页自己的样式钩子。 */
+/** 读取标签失败时显示原因，缺少飞书用户授权时提供授权入口。 */
 export function FeedGroupAuthPrompt(props: { feed: FeedGroupsState; className: string }): React.JSX.Element | null {
   const { feed } = props;
   if (!feed.error) return null;
   return (
     <div className={props.className}>
-      <small>{feed.error}</small>{' '}
-      <button type="button" disabled={feed.authSubmitting} onClick={() => void feed.openLogin()}>
-        {feed.authSubmitting ? '正在完成授权…' : '立即授权'}
-      </button>
-      <small> 授权后会弹窗提示你粘贴回调地址。</small>
+      <small>{feed.error}</small>
+      {feed.needsUserAuth ? (
+        <>
+          {' '}
+          <button type="button" disabled={feed.authSubmitting} onClick={() => void feed.openLogin()}>
+            {feed.authSubmitting ? '正在完成授权…' : '立即授权'}
+          </button>
+          <small> 授权后会弹窗提示你粘贴回调地址。</small>
+        </>
+      ) : null}
     </div>
   );
 }
