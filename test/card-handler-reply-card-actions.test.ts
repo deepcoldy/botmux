@@ -18,6 +18,7 @@ vi.mock('../src/im/lark/client.js', () => ({
   sendMessage: vi.fn(),
   sendUserMessage: vi.fn(),
   sendEphemeralCard: vi.fn(async () => 'om_eph'),
+  deleteEphemeralCard: vi.fn(async () => true),
   getMessageDetail: vi.fn(),
   isHumanOpenId: vi.fn(() => true),
   MessageWithdrawnError: class MessageWithdrawnError extends Error {},
@@ -69,21 +70,28 @@ const readableTerminalUrlMock = vi.fn(() => 'https://example.com/term');
 const liveReadableTerminalUrlMock = vi.fn(() => 'https://example.com/term');
 const topicReasoningControlMock = vi.fn((..._a: any[]) => undefined as any);
 const setTopicReasoningEffortMock = vi.fn((..._a: any[]) => 'saved');
+const sessionReasoningControlMock = vi.fn<(ds: DaemonSession) => any>(() => undefined);
+const setSessionReasoningEffortMock = vi.fn((..._a: any[]) => 'saved');
 const isSessionRestartInFlightMock = vi.fn((..._a: any[]) => false);
 const requestSessionRestartMock = vi.fn((..._a: any[]) => ({ attemptId: 'topic-restart', joined: false }));
 const isSessionTransferringMock = vi.fn(() => false);
 const sessionAcceptsDirectCommandMock = vi.fn(() => true);
 const closeSessionMock = vi.fn(async () => ({ ok: true, outcome: 'closed', alreadyClosed: false }));
 const deliverWriteLinkCardMock = vi.fn();
-const deliverEphemeralOrReplyMock = vi.fn(async (_ds: any, _who: string, card: string) => card);
+const deliverEphemeralOrReplyMock = vi.fn<typeof import('../src/core/worker-pool.js').deliverEphemeralOrReply>(async () => {});
 
 const writeSessionModelPinMock = vi.fn((ds: any, pin: any) => { ds.session.modelPin = pin; return true; });
 vi.mock('../src/core/worker-pool.js', () => ({
   writeSessionModelPin: (ds: any, pin: any) => writeSessionModelPinMock(ds, pin),
   topicReasoningControl: (...a: any[]) => topicReasoningControlMock(...a),
   setTopicReasoningEffort: (...a: any[]) => setTopicReasoningEffortMock(...a),
+  sessionUsesClaudeCode: (ds: DaemonSession) => ds.session.cliId === 'claude-code',
+  supportsClaudeSessionSettings: (ds: DaemonSession) => ds.session.cliId === 'claude-code' && !ds.session.wrapperCli,
+  canSaveClaudeSessionSettings: (ds: DaemonSession) => (ds.session.suspendedColdResume || !!ds.worker && !ds.worker.killed)
+    && !isSessionTransferringMock() && sessionAcceptsDirectCommandMock(),
+  sessionReasoningControl: (ds: DaemonSession) => sessionReasoningControlMock(ds),
   isSessionRestartInFlight: (...a: any[]) => isSessionRestartInFlightMock(...a),
-  setSessionReasoningEffort: vi.fn(),
+  setSessionReasoningEffort: (...a: any[]) => setSessionReasoningEffortMock(...a),
   forkWorker: vi.fn(),
   sendWorkerInput: vi.fn(),
   sendWorkerSessionInput: vi.fn(),
@@ -101,7 +109,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
   liveReadableTerminalUrlFor: (...args: any[]) => liveReadableTerminalUrlMock(...args),
   resolvePrivateCardAudience: vi.fn(() => []),
   deliverWriteLinkCard: (...args: any[]) => deliverWriteLinkCardMock(...args),
-  deliverEphemeralOrReply: (...args: any[]) => deliverEphemeralOrReplyMock(...args),
+  deliverEphemeralOrReply: (...args: Parameters<typeof deliverEphemeralOrReplyMock>) => deliverEphemeralOrReplyMock(...args),
   CARD_POSTING_SENTINEL: '__posting__',
   requestSessionRestart: (...a: any[]) => requestSessionRestartMock(...a),
   isSessionTransferring: (...args: any[]) => isSessionTransferringMock(...args),
@@ -151,15 +159,24 @@ vi.mock('../src/services/local-cli-opener.js', () => ({
 }));
 
 const remoteAccessEnabledMock = vi.fn(() => false);
-vi.mock('../src/global-config.js', () => ({
+vi.mock('../src/global-config.js', () => {
+  const mock = {
   readGlobalConfig: vi.fn(() => ({})),
   isRemoteAccessEnabled: () => remoteAccessEnabledMock(),
   // Model probes compose the session env overlay (no global layer here).
   readRawGlobalSessionEnv: () => undefined,
-}));
+  };
+  return { ...mock, readGlobalConfigBestEffort: () => mock.readGlobalConfig() };
+});
 
 const staticModelChoicesMock = vi.fn(() => ['fable', 'opus', 'sonnet', 'haiku']);
 const detectModelsMock = vi.fn(async () => null);
+// R16：写路径轻量 settings 快照严格目录判定（card-handler 直接 import 的适配器 helper）。
+const readClaudeReplaceCatalogueMock = vi.fn(() => null);
+// R17：共享 probe 上下文（canProbe/configDir/probeEnv 分层），默认模拟原生可探测。
+const modelCatalogProbeContextMock = vi.fn();
+// R13：模拟 Claude settings replaceBuiltInOptions 的同源严格标记。
+let catalogReplaceBuiltIn = false;
 const readTraexModelLoadsMock = vi.fn(async (..._args: any[]) => null as Map<string, number> | null);
 vi.mock('../src/services/traex-model-load.js', () => ({
   readTraexModelLoads: (...args: any[]) => readTraexModelLoadsMock(...args),
@@ -167,15 +184,31 @@ vi.mock('../src/services/traex-model-load.js', () => ({
 vi.mock('../src/services/model-catalog.js', () => ({
   staticModelChoices: (...args: any[]) => staticModelChoicesMock(...args),
   detectModels: (...args: any[]) => detectModelsMock(...args),
+  // 真实服务的 detectModelCatalog 返回与 models 同源的目录元数据；委托
+  // detectModelsMock 列表并按测试开关附加 replace 严格标记。
+  // Promise.resolve 兼容把 detectModelsMock 实现成同步返回值的用例。
+  detectModelCatalog: (...args: any[]) => Promise.resolve(detectModelsMock(...args)).then((models: any) => ({
+    models: Array.isArray(models) ? models : [],
+    ...(catalogReplaceBuiltIn ? { claudePickerReplace: true } : {}),
+  })),
   // Mirror the real helper: a non-empty live catalogue wins; static is only
   // the fallback when live probing returns null/empty.
   mergeModelChoices: (stat: string[], live: string[] | null) => ({ models: live && live.length ? [...live] : [...stat] }),
   runtimeExecutableForBotSelection: () => undefined,
 }));
+vi.mock('../src/adapters/cli/claude-model-catalog.js', () => ({
+  readClaudeReplaceCatalogue: (...args: any[]) => readClaudeReplaceCatalogueMock(...args),
+}));
+vi.mock('../src/dashboard/model-catalog-request.js', () => ({
+  modelCatalogProbeContext: (...args: any[]) => modelCatalogProbeContextMock(...args),
+}));
 
-import { buildDefaultModelPickerCard, showSessionModelPicker } from '../src/im/lark/session-model-picker.js';
+import { buildDefaultModelPickerCard, buildSessionModelPickerCard, claudeSettingsPickerVersion, showSessionModelPicker } from '../src/im/lark/session-model-picker.js';
 import { handleCommand } from '../src/core/command-handler.js';
+import * as botMutation from '../src/core/bot-turn-mutation-gate.js';
+import { deferred } from './helpers/feedback-deferred.js';
 import { handleCardAction } from '../src/im/lark/card-handler.js';
+import { deleteEphemeralCard, sendEphemeralCard } from '../src/im/lark/client.js';
 import { setTerminalProxyPort, resetTerminalProxy } from '../src/core/terminal-url.js';
 import { canOperate } from '../src/im/lark/event-dispatcher.js';
 import { getBot } from '../src/bot-registry.js';
@@ -238,11 +271,14 @@ function menuData(option: string, extraValue: Record<string, unknown> = {}): any
   };
 }
 
-function pickData(slug: string): any {
+function pickData(
+  slug: string, ds?: DaemonSession, origin: 'reply_model_pick' | 'session_model_pick' = 'reply_model_pick',
+): any {
   return {
     operator: { open_id: OWNER },
     action: {
-      value: { action: 'reply_model_pick', root_id: ROOT, session_id: SID, lark_app_id: LARK_APP_ID, chat_id: 'oc_chat' },
+      value: { action: origin, root_id: ROOT, session_id: SID, lark_app_id: LARK_APP_ID, chat_id: 'oc_chat',
+        ...(ds ? { claude_settings_version: claudeSettingsPickerVersion(ds), picker_action: origin } : {}) },
       option: slug,
     },
     context: { open_message_id: 'om_picker_card' },
@@ -273,6 +309,8 @@ beforeEach(() => {
   writeSessionModelPinMock.mockReset().mockImplementation((ds: any, pin: any) => { ds.session.modelPin = pin; return true; });
   topicReasoningControlMock.mockReset().mockReturnValue(undefined);
   setTopicReasoningEffortMock.mockReset().mockReturnValue('saved');
+  sessionReasoningControlMock.mockReset().mockReturnValue(undefined);
+  setSessionReasoningEffortMock.mockReset().mockReturnValue('saved');
   isSessionRestartInFlightMock.mockReset().mockReturnValue(false);
   requestSessionRestartMock.mockClear();
 
@@ -295,6 +333,20 @@ beforeEach(() => {
   deliverEphemeralOrReplyMock.mockClear();
   staticModelChoicesMock.mockReset().mockImplementation(() => ['fable', 'opus', 'sonnet', 'haiku']);
   detectModelsMock.mockReset().mockResolvedValue(null);
+  catalogReplaceBuiltIn = false;
+  readClaudeReplaceCatalogueMock.mockReset().mockReturnValue(null);
+  modelCatalogProbeContextMock.mockReset().mockImplementation((_key: string, botConfig: any, baseEnv: NodeJS.ProcessEnv) => ({
+    cliId: 'claude-code',
+    runtimeExecutable: undefined,
+    // 非空 runtimeContext：pickerLoad 对 traex 等 CLI 据此继续加载负载元数据。
+    runtimeContext: 'mock-probe-runtime-context',
+    probeEnv: baseEnv,
+    probeSettingsEnv: {},
+    fingerprint: undefined,
+    configDir: botConfig?.cliConfigDir,
+    canProbe: true,
+    wrapperCli: botConfig?.wrapperCli,
+  }));
   readTraexModelLoadsMock.mockReset().mockResolvedValue(null);
   remoteAccessEnabledMock.mockReset().mockReturnValue(false);
   platformTerminalBaseUrlMock.mockReset().mockReturnValue(null);
@@ -406,7 +458,8 @@ describe('reply_card_menu model option', () => {
     expect(select.tag).toBe('select_static');
     expect(select.value.action).toBe('reply_model_pick');
     expect(select.value.session_id).toBe(SID);
-    expect(select.initial_option).toBe('sonnet');
+    expect(select.initial_option).toBeUndefined();
+    expect(select.options).toContainEqual(expect.objectContaining({ value: 'sonnet' }));
     const values = select.options.map((o: any) => o.value);
     expect(values).toEqual(['fable', 'opus', 'sonnet', 'haiku']);
     expect(select.options.find((o: any) => o.value === 'sonnet').text.content).toContain('当前');
@@ -436,24 +489,308 @@ describe('reply_card_menu model option', () => {
 });
 
 describe('reply_model_pick action', () => {
-  it('injects /model <slug> through the passthrough dep and toasts the sent command', async () => {
-    enableMenu();
-    const ds = makeDs();
+  it.each(['session_model_pick', 'reply_model_pick'] as const)(
+    '%s shows model and effort together and saves the next-launch effort',
+    async origin => {
+      enableMenu();
+      const ds = makeDs({ activeModel: 'opus', activeReasoningEffort: 'high',
+        sessionOverrides: { suspendedColdResume: true, reasoningEffort: 'high' }, worker: null });
+      sessionReasoningControlMock.mockImplementation(current => ({
+        choices: ['low', 'medium', 'high'], selected: current.session.reasoningEffort,
+        claude: { model: 'opus' },
+      }));
+      setSessionReasoningEffortMock.mockImplementation((current: DaemonSession, effort) => {
+        current.session.reasoningEffort = effort;
+        return 'saved';
+      });
+      const parseControls = (card: any) => card.elements.flatMap((element: any) => element.actions ?? []);
+      const card = JSON.parse(buildSessionModelPickerCard(ds, ROOT, ['opus', 'sonnet'], 'opus', 'en', origin));
+      const controls = parseControls(card);
+      expect(controls.map((control: any) => control.value.action)).toEqual([origin, 'session_effort_pick']);
+      const callback = { ...pickData('medium'), action: { value: controls[1].value, option: 'medium' } };
+      const deliver = vi.fn();
+      const deps = depsWith(ds, deliver);
+      const result = await handleCardAction(callback, deps, LARK_APP_ID);
+      expect(result.toast.type).toBe('success');
+      expect(parseControls(result.card.data)[1].initial_option).toBe('medium');
+      expect(ds.activeReasoningEffort).toBe('high');
+      expect(deliver).not.toHaveBeenCalled();
+      expect(requestSessionRestartMock).not.toHaveBeenCalled();
+      const replay = await handleCardAction(callback, deps, LARK_APP_ID);
+      expect(replay.toast.type).toBe('warning');
+      expect(setSessionReasoningEffortMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(['session_model_pick', 'reply_model_pick'] as const)(
+    '%s applies repeated Codex model pins by restart without competing raw input', async origin => {
+      enableMenu('codex');
+      const ds = makeDs({ sessionOverrides: { cliId: 'codex' } });
+      const deliver = vi.fn();
+      const deps = depsWith(ds, deliver);
+      for (const model of ['sonnet', 'opus', 'sonnet']) {
+        const result = await handleCardAction(pickData(model, undefined, origin), deps, LARK_APP_ID);
+        expect(result.toast.type).toBe('success');
+        expect(ds.session.modelPin).toMatchObject({ model, source: 'card', setBy: OWNER });
+      }
+      expect(requestSessionRestartMock).toHaveBeenCalledTimes(3);
+      expect(requestSessionRestartMock).toHaveBeenCalledWith(ds, expect.objectContaining({ source: 'card' }), { applyModelPinNow: true });
+      expect(deliver).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not require raw passthrough transport for a managed Codex model restart', async () => {
+    enableMenu('codex');
+    const ds = makeDs({ sessionOverrides: { cliId: 'codex' } });
+    const result = await handleCardAction(pickData('sonnet'), depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('success');
+    expect(ds.session.modelPin?.model).toBe('sonnet');
+    expect(requestSessionRestartMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a rejected restart without falling back to ambiguous raw input', async () => {
+    enableMenu('codex');
+    const ds = makeDs({ sessionOverrides: { cliId: 'codex' } });
+    requestSessionRestartMock.mockReturnValueOnce(undefined as any);
     const deliver = vi.fn();
     const result = await handleCardAction(pickData('sonnet'), depsWith(ds, deliver), LARK_APP_ID);
-    expect(deliver).toHaveBeenCalledTimes(1);
-    expect(deliver.mock.calls[0][1]).toBe('/model sonnet');
-    expect(deliver.mock.calls[0][2].anchor).toBeTruthy();
+    expect(result.toast.type).toBe('warning');
+    expect(ds.session.modelPin?.model).toBe('sonnet');
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
+  it('refuses the reply-card model pick before pin/delivery/restart when /model is disabled (R2 blocker 2)', async () => {
+    enableMenu('antigravity');
+    vi.mocked(getBot).mockReturnValue({
+      config: {
+        larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'antigravity', replyCardActions: true,
+        disabledPassthroughCommands: ['/model'],
+      },
+      resolvedAllowedUsers: [],
+      botName: 'testbot',
+      botOpenId: 'ou_bot',
+    } as any);
+    const ds = makeDs({ sessionOverrides: { cliId: 'antigravity' } });
+    // The delivery seam would itself reject (R1 fix); the card handler must
+    // not reach it or write the pin / request the restart either.
+    const deliver = vi.fn(async () => false);
+    const result = await handleCardAction(pickData('sonnet'), depsWith(ds, deliver), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(result.toast.content).toContain('禁用');
+    expect(writeSessionModelPinMock).not.toHaveBeenCalled();
+    expect(requestSessionRestartMock).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
+    expect(ds.session.modelPin).toBeUndefined();
+  });
+
+  it('reports a timed-out restart after saving the model pin', async () => {
+    enableMenu('codex');
+    const ds = makeDs({ sessionOverrides: { cliId: 'codex' } });
+    const deps = depsWith(ds, vi.fn());
+    const result = await handleCardAction(pickData('sonnet'), deps, LARK_APP_ID);
     expect(result.toast.type).toBe('success');
-    expect(ds.session.modelPin).toMatchObject({ model: 'sonnet', source: 'card', setBy: OWNER });
-    expect(requestSessionRestartMock).toHaveBeenCalledWith(ds, expect.objectContaining({ source: 'card' }));
+    const observer = requestSessionRestartMock.mock.calls[0][1];
+    await observer.notify('timed_out');
+    expect(deps.sessionReply).toHaveBeenCalledTimes(1);
+    expect(ds.session.modelPin?.model).toBe('sonnet');
+    expect(deps.deliverPassthroughCommand).not.toHaveBeenCalled();
+  });
+
+  it.each(['permission', 'busy', 'replacement', 'dead', 'transfer', 'generation'])(
+    'does not save or restart a Codex model after %s changes during discovery', async reason => {
+      enableMenu('codex');
+      let resolve!: (models: string[] | null) => void;
+      detectModelsMock.mockImplementation(() => new Promise(r => { resolve = r; }));
+      const ds = makeDs({ sessionOverrides: { cliId: 'codex' } });
+      const deps = depsWith(ds, vi.fn());
+      const pending = handleCardAction(pickData('sonnet'), deps, LARK_APP_ID);
+      if (reason === 'permission') vi.mocked(canOperate).mockReturnValue(false);
+      if (reason === 'busy') sessionAcceptsDirectCommandMock.mockReturnValue(false);
+      if (reason === 'replacement') deps.activeSessions.set(sessionKey(ROOT, LARK_APP_ID), makeDs({ sessionOverrides: { sessionId: 'replacement', cliId: 'codex' } }));
+      if (reason === 'dead') ds.worker = { killed: true } as any;
+      if (reason === 'transfer') isSessionTransferringMock.mockReturnValue(true);
+      if (reason === 'generation') ds.workerGeneration = 2;
+      resolve(null);
+      const result = await pending;
+      expect(result.toast.type).toBe('warning');
+      expect(writeSessionModelPinMock).not.toHaveBeenCalled();
+      expect(requestSessionRestartMock).not.toHaveBeenCalled();
+      expect(deps.deliverPassthroughCommand).not.toHaveBeenCalled();
+    },
+  );
+
+
+  it('rejects a Claude picker callback after a session switches runtimes', async () => {
+    const ds = makeDs();
+    const callback = pickData('sonnet', ds, 'session_model_pick');
+    ds.session.cliId = 'codex';
+    enableMenu('codex');
+    const deliver = vi.fn();
+    const result = await handleCardAction(callback, depsWith(ds, deliver), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(writeSessionModelPinMock).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('refreshes a flat-group private picker with delivery success=%s', async canSend => {
+    enableMenu();
+    const ds = makeDs({ scope: 'chat', sessionOverrides: { scope: 'chat' } });
+    const render = () => JSON.parse(buildSessionModelPickerCard(ds, ds.chatId, ['sonnet', 'opus'], undefined,
+      'en', 'reply_model_pick', undefined, OWNER));
+    const model = render().elements.find((element: any) => element.tag === 'action').actions[0];
+    const data = { ...pickData('sonnet'), action: { value: model.value, option: 'sonnet' } };
+    vi.mocked(sendEphemeralCard).mockClear();
+    vi.mocked(deleteEphemeralCard).mockClear();
+    if (!canSend) vi.mocked(sendEphemeralCard).mockRejectedValueOnce(new Error('Feishu unavailable'));
+    const saved = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(saved.toast.type).toBe('success');
+    expect(saved.card).toBeUndefined();
+    expect(ds.session.modelPin?.model).toBe('sonnet');
+    expect(sendEphemeralCard).not.toHaveBeenCalled();
+    if (!canSend) {
+      await expect(saved.afterAck()).rejects.toThrow('Feishu unavailable');
+      expect(deleteEphemeralCard).not.toHaveBeenCalled();
+    } else {
+      await saved.afterAck();
+      expect(sendEphemeralCard).toHaveBeenCalledWith(LARK_APP_ID, ds.chatId, OWNER, expect.any(String));
+      expect(deleteEphemeralCard).toHaveBeenCalledWith(LARK_APP_ID, 'om_picker_card', { acceptWithdrawn: true });
+      expect(vi.mocked(sendEphemeralCard).mock.invocationCallOrder[0])
+        .toBeLessThan(vi.mocked(deleteEphemeralCard).mock.invocationCallOrder[0]);
+    }
+  });
+
+  it('does not pin an old account model if the provider changes while the Claude callback waits to write', async () => {
+    enableMenu();
+    const bot = getBot(LARK_APP_ID);
+    const firstGateway = 'https://first.example.com';
+    const secondGateway = 'https://second.example.com';
+    bot.config.env = { ANTHROPIC_BASE_URL: firstGateway };
+    // 合并后 model-catalog-request 在本文件被 mock：让 probe 模拟真实上下文，
+    // 把 Bot env 叠进 probeEnv，并用 env 内容作 fingerprint 身份（真实实现是
+    // 规范化 env 的 sha256），快照键才能感知等锁期间的网关切换。
+    modelCatalogProbeContextMock.mockImplementation((_key: string, botConfig: any) => ({
+      cliId: 'claude-code',
+      runtimeExecutable: undefined,
+      runtimeContext: 'mock-probe-runtime-context',
+      probeEnv: { ...(botConfig?.env ?? {}) },
+      probeSettingsEnv: {},
+      fingerprint: JSON.stringify(botConfig?.env ?? {}),
+      configDir: botConfig?.cliConfigDir,
+      canProbe: true,
+    }));
+    detectModelsMock.mockImplementation(async (_key, opts) => {
+      const gateway = opts?.probeEnv?.ANTHROPIC_BASE_URL;
+      if (gateway === firstGateway) return ['model-first'];
+      if (gateway === secondGateway) return ['model-second'];
+      return [];
+    });
+    const ds = makeDs();
+
+    const entered = deferred<void>();
+    const switchAccount = deferred<void>();
+    const configWrite = botMutation.withBotTurnMutation(LARK_APP_ID, async () => {
+      entered.resolve();
+      await switchAccount.promise;
+      bot.config.env = { ANTHROPIC_BASE_URL: secondGateway };
+    });
+    await entered.promise;
+    const acquire = botMutation.tryWithBotTurnMutation;
+    const waiting = vi.spyOn(botMutation, 'tryWithBotTurnMutation').mockImplementationOnce((appId, timeout, action) => {
+      const pending = acquire(appId, timeout, action);
+      switchAccount.resolve();
+      return pending;
+    });
+    try {
+      const result = await handleCardAction(pickData('model-first', ds), depsWith(ds), LARK_APP_ID);
+      expect(ds.session.modelPin).toBeUndefined();
+      expect(result.toast.type).toBe('warning');
+    } finally {
+      switchAccount.resolve();
+      await configWrite;
+      waiting.mockRestore();
+    }
+    const fresh = await handleCardAction(pickData('model-second', ds), depsWith(ds), LARK_APP_ID);
+    expect(fresh.toast.type).toBe('success');
+    expect(ds.session.modelPin?.model).toBe('model-second');
+  });
+
+  it('does not replace a private picker with options removed between save and acknowledgement', async () => {
+    enableMenu();
+    const bot = getBot(LARK_APP_ID);
+    bot.config.customModelsOnly = true;
+    bot.config.customModels = ['old-model', 'selected-model'];
+    const ds = makeDs({ scope: 'chat', sessionOverrides: { scope: 'chat' } });
+    const card = JSON.parse(buildSessionModelPickerCard(ds, ds.chatId, bot.config.customModels, undefined,
+      'en', 'reply_model_pick', undefined, OWNER));
+    const select = card.elements.find((element: any) => element.tag === 'action').actions[0];
+    const data = { ...pickData('selected-model'), action: { value: select.value, option: 'selected-model' } };
+    vi.mocked(sendEphemeralCard).mockClear();
+    vi.mocked(deleteEphemeralCard).mockClear();
+    const saved = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(saved.toast.type).toBe('success');
+    expect(ds.session.modelPin?.model).toBe('selected-model');
+
+    bot.config.customModels = ['selected-model'];
+    await saved.afterAck();
+    // Suppressing the stale refresh and rebuilding from the new list are both valid.
+    const replacements = vi.mocked(sendEphemeralCard).mock.calls;
+    for (const [, , , payload] of replacements) {
+      const actions = JSON.parse(payload).elements.flatMap((element: any) => element.actions ?? []);
+      const select = actions.find((action: any) => action.value?.action === 'reply_model_pick');
+      expect(select.options.map((option: any) => option.value)).not.toContain('old-model');
+    }
+    if (!replacements.length) expect(deleteEphemeralCard).not.toHaveBeenCalled();
+  });
+
+  it('renders a configured gateway model once and accepts that same model on callback', async () => {
+    enableMenu();
+    const bot = getBot(LARK_APP_ID);
+    const gateway = 'gateway/custom_model-v2:1.0';
+    bot.config.customModels = [gateway, 'opus'];
+    bot.config.model = 'gateway/default-model';
+    detectModelsMock.mockResolvedValue(['opus', gateway, 'other-model']);
+    const ds = makeDs({ activeModel: 'gateway/current-model' });
+    const deliver = vi.fn();
+    const opened = await handleCardAction(menuData('model'), depsWith(ds), LARK_APP_ID);
+    await opened.afterAck();
+    const select = JSON.parse(deliverEphemeralOrReplyMock.mock.calls[0][2])
+      .elements.find((e: any) => e.tag === 'action').actions[0];
+    expect(select.options.map((option: any) => option.value)).toEqual([
+      gateway, 'opus', 'gateway/default-model', 'gateway/current-model', 'other-model',
+    ]);
+    expect(select.initial_option).toBe('gateway/default-model');
+    const saved = await handleCardAction({
+      ...pickData(gateway), action: { value: select.value, option: gateway },
+    }, depsWith(ds, deliver), LARK_APP_ID);
+    expect(saved.toast.type).toBe('success');
+    expect(ds.session.modelPin?.model).toBe(gateway);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(requestSessionRestartMock).not.toHaveBeenCalled();
+    const updated = saved.card.data.elements.find((e: any) => e.tag === 'action').actions[0];
+    expect(updated.initial_option).toBe(gateway);
+    expect(updated.value.claude_settings_version).not.toBe(select.value.claude_settings_version);
+  });
+
+  it('rejects a custom model removed before discovery finishes', async () => {
+    enableMenu();
+    const bot = getBot(LARK_APP_ID);
+    bot.config.customModels = ['gateway/removed-model'];
+    detectModelsMock.mockImplementationOnce(async () => {
+      delete bot.config.customModels;
+      return null;
+    });
+    const deliver = vi.fn();
+    const ds = makeDs();
+    const result = await handleCardAction(pickData('gateway/removed-model', ds), depsWith(ds, deliver), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(deliver).not.toHaveBeenCalled();
   });
 
   it('refuses a slug missing from the catalogue even if character-legal', async () => {
     enableMenu();
     const ds = makeDs();
     const deliver = vi.fn();
-    const result = await handleCardAction(pickData('not-a-real-model'), depsWith(ds, deliver), LARK_APP_ID);
+    const result = await handleCardAction(pickData('not-a-real-model', ds), depsWith(ds, deliver), LARK_APP_ID);
     expect(deliver).not.toHaveBeenCalled();
     expect(result.toast.type).toBe('warning');
   });
@@ -462,7 +799,7 @@ describe('reply_model_pick action', () => {
     enableMenu();
     const ds = makeDs();
     const deliver = vi.fn();
-    const result = await handleCardAction(pickData('sonnet\nrm -rf /'), depsWith(ds, deliver), LARK_APP_ID);
+    const result = await handleCardAction(pickData('sonnet\nrm -rf /', ds), depsWith(ds, deliver), LARK_APP_ID);
     expect(result.toast.type).toBe('warning');
     expect(deliver).not.toHaveBeenCalled();
   });
@@ -473,7 +810,7 @@ describe('reply_model_pick action', () => {
     const deliver = vi.fn();
     // Even when the catalogue advertises it, the injected command stays strict.
     detectModelsMock.mockResolvedValue(['sonnet', 'sonnet#thinking']);
-    const result = await handleCardAction(pickData('sonnet#thinking'), depsWith(ds, deliver), LARK_APP_ID);
+    const result = await handleCardAction(pickData('sonnet#thinking', ds), depsWith(ds, deliver), LARK_APP_ID);
     expect(result.toast.type).toBe('warning');
     expect(deliver).not.toHaveBeenCalled();
   });
@@ -483,9 +820,9 @@ describe('reply_model_pick action', () => {
     sessionAcceptsDirectCommandMock.mockReturnValue(false);
     const ds = makeDs();
     const deliver = vi.fn();
-    const result = await handleCardAction(pickData('sonnet'), depsWith(ds, deliver), LARK_APP_ID);
+    const result = await handleCardAction(pickData('sonnet', ds), depsWith(ds, deliver), LARK_APP_ID);
     expect(deliver).not.toHaveBeenCalled();
-    expect(result.toast.content).toContain('执行任务');
+    expect(result.toast.type).toBe('warning');
   });
 
   it('refuses for CLIs without a raw passthrough surface', async () => {
@@ -500,7 +837,7 @@ describe('reply_model_pick action', () => {
   it('refuses when the worker is dead', async () => {
     enableMenu();
     const ds = makeDs({ worker: { killed: true } as any });
-    const result = await handleCardAction(pickData('sonnet'), depsWith(ds, vi.fn()), LARK_APP_ID);
+    const result = await handleCardAction(pickData('sonnet', ds), depsWith(ds, vi.fn()), LARK_APP_ID);
     expect(result.toast.type).toBe('warning');
   });
 
@@ -598,6 +935,34 @@ describe('/models shortcut', () => {
     expect(select.options[0].text.content).toMatch(/\b67%/);
   });
 
+  it('keeps a removed strict model out of the public reply after private delivery fails', async () => {
+    const bot = getBot(LARK_APP_ID);
+    bot.config.customModelsOnly = true;
+    bot.config.customModels = ['retired-model', 'remaining-model'];
+    const ds = makeDs({ scope: 'chat', sessionOverrides: { scope: 'chat' } });
+    const transport = await vi.importActual<typeof import('../src/core/worker-pool.js')>('../src/core/worker-pool.js');
+    deliverEphemeralOrReplyMock.mockImplementationOnce(transport.deliverEphemeralOrReply);
+    const attempted = deferred<string>();
+    const failDelivery = deferred<void>();
+    vi.mocked(sendEphemeralCard).mockImplementationOnce(async (_app, _chat, _user, card) => {
+      attempted.resolve(card);
+      await failDelivery.promise;
+      throw new Error('Private card delivery failed');
+    });
+    const reply = vi.fn(async (_root: string, _content: string, _type?: string) => 'om_public');
+    const pending = showSessionModelPicker(ds, ds.chatId, OWNER, undefined, reply, 'en');
+    expect(await attempted.promise).toContain('retired-model');
+    bot.config.customModels = ['remaining-model'];
+    failDelivery.resolve();
+    await pending;
+
+    expect(reply).toHaveBeenCalledTimes(1);
+    const [root, content] = reply.mock.calls[0];
+    expect(root).toBe(ds.chatId);
+    expect(content.trim()).not.toBe('');
+    expect(content).not.toContain('retired-model');
+  });
+
   it.each(['permission', 'worker-generation', 'transfer', 'worker-killed'])(
     'does not deliver the reply-menu model card when %s changes during the load query',
     async change => {
@@ -622,7 +987,8 @@ describe('/models shortcut', () => {
     const card = JSON.parse(deliverEphemeralOrReplyMock.mock.calls[0][2]);
     const select = card.elements.find((e: any) => e.tag === 'action').actions[0];
     expect(select.value).toMatchObject({ action: 'session_model_pick', session_id: SID, lark_app_id: LARK_APP_ID, root_id: ROOT, chat_id: 'oc_chat' });
-    expect(select.initial_option).toBe('sonnet');
+    expect(select.initial_option).toBeUndefined();
+    expect(select.options).toContainEqual(expect.objectContaining({ value: 'sonnet' }));
     expect(select.options.map((o: any) => o.value)).toContain('sonnet');
     expect(ds.activeModel).toBe('sonnet');
   });
@@ -660,6 +1026,29 @@ describe('/models shortcut', () => {
     expect(deliverEphemeralOrReplyMock).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['shortcut', 'reply-menu'] as const)('keeps unpin available through the %s entry when the strict catalogue is empty', async entry => {
+    const cliId = entry === 'shortcut' ? 'claude-code' : 'codex';
+    enableMenu(cliId);
+    const bot = getBot(LARK_APP_ID);
+    bot.config.customModelsOnly = true;
+    bot.config.customModels = undefined;
+    const pin = { model: 'previous-model', source: 'command', setBy: OWNER, setAt: '2026-11-30T00:00:00Z' } as const;
+    const ds = makeDs({ activeModel: pin.model, sessionOverrides: { cliId, model: pin.model, modelPin: pin } as any });
+    if (entry === 'shortcut') {
+      await showSessionModelPicker(ds, ROOT, OWNER, undefined, vi.fn(async () => 'om_reply'), 'zh');
+    } else {
+      const opened = await handleCardAction(menuData('model'), depsWith(ds), LARK_APP_ID);
+      await opened.afterAck();
+    }
+
+    const card = JSON.parse(deliverEphemeralOrReplyMock.mock.calls[0][2]);
+    const actions = card.elements.flatMap((element: any) => element.actions ?? []);
+    const pickerAction = entry === 'shortcut' ? 'session_model_pick' : 'reply_model_pick';
+    expect(actions.some((action: any) => action.value?.action === pickerAction)).toBe(false);
+    expect(actions.find((action: any) => action.value?.action === 'session_model_unpin')?.value)
+      .toMatchObject({ expected_pin_set_at: pin.setAt });
+  });
+
   it('shows a notice instead of an empty select when no usable model slugs exist', async () => {
     detectModelsMock.mockResolvedValue(['bad model', 'bad\nmodel']);
     await showSessionModelPicker(makeDs(), ROOT, OWNER, undefined, vi.fn(async () => 'om_reply'), 'zh');
@@ -667,16 +1056,22 @@ describe('/models shortcut', () => {
     expect(card.elements.some((e: any) => e.tag === 'action')).toBe(false);
   });
 
-  function shortcutPick(slug: string) {
-    const data = pickData(slug);
-    data.action.value.action = 'session_model_pick';
-    return data;
+  function shortcutPick(slug: string, ds?: DaemonSession) {
+    return pickData(slug, ds, 'session_model_pick');
   }
 
-  it('selecting the shortcut sends the chosen model while reply menus are disabled', async () => {
+  function codexDirectModelSession() {
+    enableMenu('codex');
+    return makeDs({ sessionOverrides: { cliId: 'codex' } });
+  }
+
+  it('saves a Claude model from /models when reply menus are disabled', async () => {
+    const ds = makeDs();
     const deliver = vi.fn();
-    const result = await handleCardAction(shortcutPick('sonnet'), depsWith(makeDs(), deliver), LARK_APP_ID);
-    expect(deliver).toHaveBeenCalledWith(expect.anything(), '/model sonnet', expect.objectContaining({ senderOpenId: OWNER, senderIsBot: false }));
+    const result = await handleCardAction(shortcutPick('sonnet', ds), depsWith(ds, deliver), LARK_APP_ID);
+    expect(ds.session.modelPin?.model).toBe('sonnet');
+    expect(deliver).not.toHaveBeenCalled();
+    expect(requestSessionRestartMock).not.toHaveBeenCalled();
     expect(result.toast.type).toBe('success');
   });
 
@@ -686,7 +1081,7 @@ describe('/models shortcut', () => {
     const ds = makeDs();
     const deliver = vi.fn();
     const deps = depsWith(ds, deliver);
-    const pending = handleCardAction(shortcutPick('sonnet'), deps, LARK_APP_ID);
+    const pending = handleCardAction(shortcutPick('sonnet', ds), deps, LARK_APP_ID);
     // Detection is reached synchronously before the handler's first await.
     if (reason === 'permission') vi.mocked(canOperate).mockReturnValue(false);
     if (reason === 'busy') sessionAcceptsDirectCommandMock.mockReturnValue(false);
@@ -700,23 +1095,25 @@ describe('/models shortcut', () => {
     expect(result.toast.type).toBe('warning');
   });
 
-  it('refuses a second concurrent model choice once the first starts a turn', async () => {
+  it('refuses a second concurrent Claude model choice from the superseded card', async () => {
     let resolve!: (models: string[] | null) => void;
     const probe = new Promise<string[] | null>(r => { resolve = r; });
     detectModelsMock.mockImplementation(() => probe);
     const ds = makeDs();
-    const deliver = vi.fn(() => { sessionAcceptsDirectCommandMock.mockReturnValue(false); return true; });
+    const deliver = vi.fn();
     const deps = depsWith(ds, deliver);
-    const first = handleCardAction(shortcutPick('sonnet'), deps, LARK_APP_ID);
-    const second = handleCardAction(shortcutPick('opus'), deps, LARK_APP_ID);
+    const first = handleCardAction(shortcutPick('sonnet', ds), deps, LARK_APP_ID);
+    const second = handleCardAction(shortcutPick('opus', ds), deps, LARK_APP_ID);
     resolve(null);
     const results = await Promise.all([first, second]);
-    expect(deliver).toHaveBeenCalledTimes(1);
-    expect(results.map(r => r.toast.type)).toEqual(['success', 'warning']);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(results.map(r => r.toast.type).sort()).toEqual(['success', 'warning']);
+    expect(writeSessionModelPinMock).toHaveBeenCalledTimes(1);
   });
 
-  it('gives later selections from the same card distinct turn identifiers', async () => {
-    const ds = makeDs();
+  it('gives legacy non-Codex selections from the same card distinct turn identifiers', async () => {
+    enableMenu('traex');
+    const ds = makeDs({ sessionOverrides: { cliId: 'traex' } });
     const deliver = vi.fn(() => true);
     const deps = depsWith(ds, deliver);
     await handleCardAction(shortcutPick('sonnet'), deps, LARK_APP_ID);
@@ -726,25 +1123,29 @@ describe('/models shortcut', () => {
     expect(deliver.mock.calls.map((c: any) => c[2].messageId)).toEqual(['om_picker_card', 'om_picker_card']);
   });
 
-  it('reports a rejected worker enqueue as a warning', async () => {
-    const result = await handleCardAction(shortcutPick('sonnet'), depsWith(makeDs(), vi.fn(() => false)), LARK_APP_ID);
-    expect(result.toast.type).toBe('warning');
+  it('does not enqueue raw commands when applying a Codex model', async () => {
+    const deliver = vi.fn(() => false);
+    const result = await handleCardAction(shortcutPick('sonnet'), depsWith(codexDirectModelSession(), deliver), LARK_APP_ID);
+    expect(result.toast.type).toBe('success');
+    expect(deliver).not.toHaveBeenCalled();
+    expect(requestSessionRestartMock).toHaveBeenCalledTimes(1);
   });
 
   it('does not invite a retry when bookkeeping throws after the worker accepted the command', async () => {
     const deliver = vi.fn((_ds: any, _cmd: string, opts: any) => { opts.onDelivered(); throw new Error('bookkeeping failed'); });
-    const result = await handleCardAction(shortcutPick('sonnet'), depsWith(makeDs(), deliver), LARK_APP_ID);
+    const result = await handleCardAction(shortcutPick('sonnet'), depsWith(codexDirectModelSession(), deliver), LARK_APP_ID);
     expect(result.toast.type).toBe('success');
   });
 
   it('does not pass a chat id as the reply message when switching in a flat group session', async () => {
-    const ds = makeDs({ scope: 'chat', sessionOverrides: { scope: 'chat' } });
+    enableMenu('codex');
+    const ds = makeDs({ scope: 'chat', sessionOverrides: { scope: 'chat', cliId: 'codex' } });
     const deliver = vi.fn();
     const data = shortcutPick('sonnet');
     data.action.value.root_id = 'oc_chat';
     await handleCardAction(data, depsWith(ds, deliver), LARK_APP_ID);
-    expect(deliver).toHaveBeenCalledTimes(1);
-    expect(deliver.mock.calls[0][2].replyRootId).toBeUndefined();
+    expect(deliver).not.toHaveBeenCalled();
+    expect(requestSessionRestartMock).toHaveBeenCalledTimes(1);
   });
 
   it.each(['busy', 'permission', 'invalid', 'unsupported', 'dead', 'transfer'])('retains the existing model switch guard: %s', async reason => {
@@ -755,7 +1156,7 @@ describe('/models shortcut', () => {
     if (reason === 'dead') ds.worker = { killed: true } as any;
     if (reason === 'transfer') isSessionTransferringMock.mockReturnValue(true);
     const deliver = vi.fn();
-    await handleCardAction(shortcutPick(reason === 'invalid' ? 'sonnet\n/clear' : 'sonnet'), depsWith(ds, deliver), LARK_APP_ID);
+    await handleCardAction(shortcutPick(reason === 'invalid' ? 'sonnet\n/clear' : 'sonnet', ds), depsWith(ds, deliver), LARK_APP_ID);
     expect(deliver).not.toHaveBeenCalled();
   });
 });
@@ -810,6 +1211,196 @@ describe('/models bot defaults at top level', () => {
     expect(result.toast.type).toBe('success');
   });
 
+  it('rejects a default model pick whose cliConfigDir generation changed after the card was rendered', async () => {
+    const bot = adminBot();
+    bot.config.cliConfigDir = '/profiles/b';
+    vi.mocked(applyConfigField).mockClear();
+    const result = await handleCardAction(
+      defaultPick('a-only-model', { cli_config_dir: '/profiles/a' }),
+      depsWith(undefined),
+      LARK_APP_ID,
+    );
+    expect(result.toast.type).toBe('warning');
+    expect(applyConfigField).not.toHaveBeenCalled();
+  });
+
+  it('R13: replace 目录开启后，replace 前发出的旧卡仍选内置 opus 时按当前严格目录拒绝落盘', async () => {
+    const bot = adminBot();
+    bot.config.cliConfigDir = '/profiles/replace';
+    // 当前 settings 代际为 replace=true，轻量快照守卫返回权威目录只有 custom-model。
+    readClaudeReplaceCatalogueMock.mockReturnValue({ models: ['custom-model'], identity: 'gen-replace-a' });
+    vi.mocked(findConfigField).mockReturnValue(modelSpec);
+    vi.mocked(coerceConfigValue).mockReturnValue({ ok: true, value: 'opus' } as any);
+    vi.mocked(applyConfigField).mockClear();
+
+    // 旧卡片的 action 值仍携带渲染时的目录代际（与当前目录一致），但选项里有
+    // replace 开启前的内置模型 opus——目录代际守卫放行，严格目录守卫必须拦下。
+    const result = await handleCardAction(
+      defaultPick('opus', { cli_config_dir: '/profiles/replace' }),
+      depsWith(undefined),
+      LARK_APP_ID,
+    );
+    expect(result.toast.type).toBe('warning');
+    expect(applyConfigField).not.toHaveBeenCalled();
+  });
+
+  it('R13: replace 严格目录内的声明模型正常落盘，并把严格名单与代际身份传入写锁前置条件', async () => {
+    const bot = adminBot();
+    bot.config.cliConfigDir = '/profiles/replace';
+    // 写路径轻量快照 seam。
+    readClaudeReplaceCatalogueMock.mockReturnValue({ models: ['custom-model'], identity: 'gen-replace-a' });
+    // 保存后重建卡片仍走 picker 数据 seam（服务 mock 的 replace 标记驱动严格卡片）。
+    catalogReplaceBuiltIn = true;
+    detectModelsMock.mockResolvedValue(['custom-model']);
+    vi.mocked(findConfigField).mockReturnValue(modelSpec);
+    vi.mocked(coerceConfigValue).mockReturnValue({ ok: true, value: 'custom-model' } as any);
+    vi.mocked(applyConfigField).mockImplementation(async (_app, _spec, value) => {
+      bot.config.model = value;
+      return { ok: true, newText: 'custom-model' } as any;
+    });
+
+    const result = await handleCardAction(
+      defaultPick('custom-model', { cli_config_dir: '/profiles/replace' }),
+      depsWith(undefined),
+      LARK_APP_ID,
+    );
+    expect(result.toast.type).toBe('success');
+    expect(applyConfigField).toHaveBeenCalledWith(
+      LARK_APP_ID, modelSpec, 'custom-model',
+      expect.objectContaining({
+        selectionKey: 'claude-code',
+        cliConfigDir: '/profiles/replace',
+        strictPickerModels: ['custom-model'],
+        strictConfigIdentity: 'gen-replace-a',
+      }),
+    );
+    // 保存后重建的响应卡片同样是严格目录：只有清除项与声明模型。
+    const refreshedSelect = result.card.data.elements.flatMap((e: any) => e.actions ?? [])
+      .find((action: any) => action.value?.action === 'models_default_pick');
+    expect(refreshedSelect.options.map((option: any) => option.value)).toEqual(['__unset__', 'custom-model']);
+    // R17：轻量 helper 必须复用共享 probe 上下文解析出的 configDir/env 分层。
+    expect(readClaudeReplaceCatalogueMock).toHaveBeenCalledWith(
+      expect.objectContaining({ configDir: '/profiles/replace' }),
+    );
+  });
+
+  it('R17: readIsolation 使 probe 上下文 canProbe=false 时不读源 profile 严格名单，按普通前置落盘', async () => {
+    const bot = adminBot();
+    bot.config.cliConfigDir = '/profiles/source-profile';
+    bot.config.readIsolation = true;
+    // 即使 helper seam 返回严格名单，canProbe=false 时也不得调用它。
+    readClaudeReplaceCatalogueMock.mockReturnValue({ models: ['source-only-model'], identity: 'source-gen' });
+    modelCatalogProbeContextMock.mockReturnValue({
+      cliId: 'claude-code', canProbe: false, configDir: '/profiles/isolated-redirect',
+      probeEnv: {}, probeSettingsEnv: {},
+    });
+    vi.mocked(findConfigField).mockReturnValue(modelSpec);
+    vi.mocked(coerceConfigValue).mockReturnValue({ ok: true, value: 'custom-model' } as any);
+    vi.mocked(applyConfigField).mockImplementation(async (_app, _spec, value) => {
+      bot.config.model = value;
+      return { ok: true, newText: 'custom-model' } as any;
+    });
+
+    const result = await handleCardAction(
+      defaultPick('custom-model', { cli_config_dir: '/profiles/source-profile' }),
+      depsWith(undefined),
+      LARK_APP_ID,
+    );
+    expect(result.toast.type).toBe('success');
+    expect(readClaudeReplaceCatalogueMock).not.toHaveBeenCalled();
+    expect(applyConfigField).toHaveBeenCalledWith(
+      LARK_APP_ID, modelSpec, 'custom-model',
+      expect.objectContaining({ selectionKey: 'claude-code' }),
+    );
+    const precondition = vi.mocked(applyConfigField).mock.calls[0][3] as Record<string, unknown>;
+    expect(precondition).not.toHaveProperty('strictPickerModels');
+    expect(precondition).not.toHaveProperty('strictConfigIdentity');
+  });
+
+  it('R16: 点击 __unset__ 清除时不调用 replace 快照探测，直接落盘 null 且不带严格前置', async () => {
+    const bot = adminBot();
+    bot.config.cliConfigDir = '/profiles/replace';
+    // 即使当前确实处于 replace 严格代际，清除动作也不需要目录校验。
+    readClaudeReplaceCatalogueMock.mockReturnValue({ models: ['custom-model'], identity: 'gen-replace-a' });
+    vi.mocked(findConfigField).mockReturnValue(modelSpec);
+    vi.mocked(applyConfigField).mockImplementation(async (_app, _spec, value) => {
+      bot.config.model = value ?? undefined;
+      return { ok: true, newText: 'cleared' } as any;
+    });
+
+    const result = await handleCardAction(
+      defaultPick('__unset__', { cli_config_dir: '/profiles/replace' }),
+      depsWith(undefined),
+      LARK_APP_ID,
+    );
+    expect(result.toast.type).toBe('success');
+    expect(readClaudeReplaceCatalogueMock).not.toHaveBeenCalled();
+    expect(applyConfigField).toHaveBeenCalledWith(
+      LARK_APP_ID, modelSpec, null,
+      expect.objectContaining({ selectionKey: 'claude-code', cliConfigDir: '/profiles/replace' }),
+    );
+    const precondition = vi.mocked(applyConfigField).mock.calls[0][3] as Record<string, unknown>;
+    expect(precondition).not.toHaveProperty('strictPickerModels');
+    expect(precondition).not.toHaveProperty('strictConfigIdentity');
+  });
+
+  it('R16: 非 Claude 选择（codex 有效卡片）跳过 replace 快照守卫，按普通前置落盘', async () => {
+    const bot = adminBot();
+    bot.config.cliId = 'codex';
+    vi.mocked(findConfigField).mockReturnValue(modelSpec);
+    vi.mocked(coerceConfigValue).mockReturnValue({ ok: true, value: 'gpt-5' } as any);
+    vi.mocked(applyConfigField).mockImplementation(async (_app, _spec, value) => {
+      bot.config.model = value;
+      return { ok: true, newText: 'gpt-5' } as any;
+    });
+
+    const result = await handleCardAction(
+      defaultPick('gpt-5', { selection_key: 'codex' }),
+      depsWith(undefined),
+      LARK_APP_ID,
+    );
+    expect(result.toast.type).toBe('success');
+    expect(readClaudeReplaceCatalogueMock).not.toHaveBeenCalled();
+    expect(applyConfigField).toHaveBeenCalledWith(
+      LARK_APP_ID, modelSpec, 'gpt-5',
+      expect.objectContaining({ selectionKey: 'codex' }),
+    );
+    const precondition = vi.mocked(applyConfigField).mock.calls[0][3] as Record<string, unknown>;
+    expect(precondition).not.toHaveProperty('strictPickerModels');
+    expect(precondition).not.toHaveProperty('strictConfigIdentity');
+  });
+
+  it('R18: customModelsOnly 独占时跳过 settings replace 守卫，Bot custom 名单内选择正常落盘', async () => {
+    const bot = adminBot();
+    bot.config.customModelsOnly = true;
+    bot.config.customModels = ['team-model'];
+    bot.config.cliConfigDir = '/profiles/replace';
+    // settings replace 名单与 Bot custom 名单冲突：若错误套用 settings 守卫，team-model 会被拒。
+    readClaudeReplaceCatalogueMock.mockReturnValue({ models: ['settings-model'], identity: 'gen-settings' });
+    vi.mocked(findConfigField).mockReturnValue(modelSpec);
+    vi.mocked(coerceConfigValue).mockReturnValue({ ok: true, value: 'team-model' } as any);
+    vi.mocked(applyConfigField).mockImplementation(async (_app, _spec, value) => {
+      bot.config.model = value;
+      return { ok: true, newText: 'team-model' } as any;
+    });
+
+    const result = await handleCardAction(
+      defaultPick('team-model', { cli_config_dir: '/profiles/replace' }),
+      depsWith(undefined),
+      LARK_APP_ID,
+    );
+    expect(result.toast.type).toBe('success');
+    // customModelsOnly 优先级更高：settings replace 快照守卫整条不进入。
+    expect(readClaudeReplaceCatalogueMock).not.toHaveBeenCalled();
+    expect(applyConfigField).toHaveBeenCalledWith(
+      LARK_APP_ID, modelSpec, 'team-model',
+      expect.objectContaining({ selectionKey: 'claude-code' }),
+    );
+    const precondition = vi.mocked(applyConfigField).mock.calls[0][3] as Record<string, unknown>;
+    expect(precondition).not.toHaveProperty('strictPickerModels');
+    expect(precondition).not.toHaveProperty('strictConfigIdentity');
+  });
+
   it.each([false, true])('top-level /models shows bot defaults with an existing flat session: %s', async existing => {
     adminBot();
     const ds = makeDs({ scope: 'chat', sessionOverrides: { model: 'session-model' } });
@@ -853,7 +1444,9 @@ describe('/models bot defaults at top level', () => {
       return { ok: true, newText: 'haiku', effect: 'next-session' } as any;
     });
     const result = await handleCardAction(defaultPick('haiku', { field: 'cli' }), depsWith(ds), LARK_APP_ID);
-    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, modelSpec, 'haiku', { selectionKey: 'claude-code', requireLaunchModelSupport: true, actorOpenId: OWNER });
+    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, modelSpec, 'haiku', {
+      selectionKey: 'claude-code', requireLaunchModelSupport: true, requirePickerModelChoice: true, actorOpenId: OWNER, cliConfigDir: '',
+    });
     expect(bot.config.model).toBe('haiku');
     expect(ds.session.model).toBe('session-model');
     expect(ds.activeModel).toBe('session-model');
@@ -875,12 +1468,35 @@ describe('/models bot defaults at top level', () => {
     expect(result.toast.type).not.toBe('success');
   });
 
+  it('refreshes an old default-model card after the custom catalogue rejects its selection', async () => {
+    const bot = adminBot();
+    bot.config.customModelsOnly = true;
+    bot.config.customModels = ['gateway/allowed'];
+    vi.mocked(findConfigField).mockReturnValue(modelSpec);
+    vi.mocked(coerceConfigValue).mockReturnValue({ ok: true, value: 'haiku' } as any);
+    vi.mocked(applyConfigField).mockResolvedValue({ ok: false, reason: 'model_not_in_custom_picker' });
+
+    const result = await handleCardAction(defaultPick('haiku'), depsWith(undefined), LARK_APP_ID);
+    const select = result.card.data.elements.find((e: any) => e.tag === 'action').actions[0];
+    expect(result.toast.type).toBe('warning');
+    expect(select.options.map((o: any) => o.value)).toEqual(['__unset__', 'gateway/allowed']);
+    expect(select.placeholder.content).toBe('opus');
+    expect(select.initial_option).toBeUndefined();
+  });
+
   it.each(['cli', 'backend'])('does not stamp old model choices with changed defaults after saving: %s', async change => {
     const bot = adminBot();
-    let resolve!: (models: string[] | null) => void;
-    let started!: () => void;
-    const detectionStarted = new Promise<void>(r => { started = r; });
-    detectModelsMock.mockImplementation(() => { started(); return new Promise(r => { resolve = r; }); });
+    let resolveDetection!: (models: string[] | null) => void;
+    let markStarted!: () => void;
+    const detectionStarted = new Promise<void>(r => { markStarted = r; });
+    // R13 后点击链路在写前严格目录解析与写后卡片重建各读一次目录；真实服务层
+    // 有 in-flight 去重与 TTL 缓存，这里让所有调用共享同一个受控探测结果。
+    const detection = new Promise<(string[] | null)>(resolve => { resolveDetection = resolve; });
+    let firstDetectionCall = true;
+    detectModelsMock.mockImplementation(() => {
+      if (firstDetectionCall) { firstDetectionCall = false; markStarted(); }
+      return detection;
+    });
     vi.mocked(findConfigField).mockReturnValue(modelSpec);
     vi.mocked(coerceConfigValue).mockReturnValue({ ok: true, value: 'haiku' } as any);
     vi.mocked(applyConfigField).mockImplementation(async () => { bot.config.model = 'haiku'; return { ok: true, newText: 'haiku', effect: 'next-session' } as any; });
@@ -888,7 +1504,7 @@ describe('/models bot defaults at top level', () => {
     await detectionStarted;
     if (change === 'cli') bot.config.cliId = 'codex';
     else bot.config.backendType = 'riff';
-    resolve(['opus', 'sonnet']);
+    resolveDetection(['opus', 'sonnet']);
     const result = await pending;
     expect(result.toast.type).toBe('success');
     expect(result.card).toBeUndefined();
@@ -925,7 +1541,7 @@ describe('/models bot defaults at top level', () => {
       return { ok: true, newText: 'high', effect: 'next-session' } as any;
     });
     const result = await handleCardAction(effortPick(), depsWith(ds), LARK_APP_ID);
-    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, effortSpec, 'high', { selectionKey: 'claude-code', model: 'opus', requireLaunchModelSupport: true, actorOpenId: OWNER });
+    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, effortSpec, 'high', { selectionKey: 'claude-code', model: 'opus', requireLaunchModelSupport: true, actorOpenId: OWNER, cliConfigDir: '' });
     expect(ds.session.reasoningEffort).toBe('low');
     const select = result.card.data.elements.filter((e: any) => e.tag === 'action')[1].actions[0];
     expect(select.initial_option).toBe('high');
@@ -937,7 +1553,7 @@ describe('/models bot defaults at top level', () => {
     vi.mocked(findConfigField).mockReturnValue(effortSpec);
     vi.mocked(applyConfigField).mockImplementation(async () => { bot.config.reasoningEffort = undefined; return { ok: true, newText: 'default' } as any; });
     const result = await handleCardAction(effortPick('__unset__'), depsWith(undefined), LARK_APP_ID);
-    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, effortSpec, null, { selectionKey: 'claude-code', model: 'opus', requireLaunchModelSupport: true, actorOpenId: OWNER });
+    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, effortSpec, null, { selectionKey: 'claude-code', model: 'opus', requireLaunchModelSupport: true, actorOpenId: OWNER, cliConfigDir: '' });
     expect(bot.config.model).toBe('opus');
     expect(result.toast.type).toBe('success');
   });
@@ -1014,7 +1630,9 @@ describe('/models bot defaults at top level', () => {
       return { ok: true, newText: 'default', effect: 'next-session' } as any;
     });
     const result = await handleCardAction(defaultPick('__unset__'), depsWith(undefined), LARK_APP_ID);
-    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, modelSpec, null, { selectionKey: 'claude-code', requireLaunchModelSupport: true, actorOpenId: OWNER });
+    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, modelSpec, null, {
+      selectionKey: 'claude-code', requireLaunchModelSupport: true, requirePickerModelChoice: true, actorOpenId: OWNER, cliConfigDir: '',
+    });
     expect(result.toast.type).toBe('success');
   });
 
@@ -1139,6 +1757,19 @@ describe('model option precheck', () => {
 });
 
 describe('model picker option sanitisation', () => {
+  it('keeps the active session option when configured models fill the dropdown', async () => {
+    enableMenu();
+    const models = Array.from({ length: 75 }, (_, i) => `gateway/model-${i}`);
+    getBot(LARK_APP_ID).config.customModels = models;
+    const ds = makeDs({ activeModel: 'gateway/active' });
+    const result = await handleCardAction(menuData('model'), depsWith(ds), LARK_APP_ID);
+    await result.afterAck();
+    const select = JSON.parse(deliverEphemeralOrReplyMock.mock.calls[0][2])
+      .elements.find((e: any) => e.tag === 'action').actions[0];
+    expect(select.options.map((o: any) => o.value)).toEqual([...models.slice(0, 49), 'gateway/active']);
+    expect(select.options[49].text.content).toContain('（当前）');
+  });
+
   it('drops live-detected slugs that fail the inject pattern', async () => {
     enableMenu();
     detectModelsMock.mockResolvedValue(['good-model', 'has space', '../evil', 'x'.repeat(130)]);
@@ -1158,6 +1789,41 @@ describe('model picker option sanitisation', () => {
 // ─── P2-b: model catalogue key must carry wrapper/launch mode ─────────────
 
 describe('model catalogue selection key', () => {
+  it('keeps the saved pin and active model when the session has a different Claude profile', async () => {
+    enableMenu();
+    const bot = getBot(LARK_APP_ID);
+    bot.config.cliConfigDir = '/profiles/new';
+    bot.config.customModels = ['new-profile/custom'];
+    bot.config.model = 'new-profile/default';
+    const ds = makeDs({ activeModel: 'old-profile/active', sessionOverrides: {
+      agentFrozen: true,
+      cliConfigDir: '/profiles/old',
+      modelPin: { model: 'old-profile/saved', source: 'command', setBy: OWNER, setAt: '2026-11-24T00:00:00Z' },
+    } });
+    const { sessionModelChoices } = await import('../src/im/lark/session-model-picker.js');
+
+    expect(await sessionModelChoices(ds)).toEqual(['old-profile/active', 'old-profile/saved', 'fable', 'opus', 'sonnet', 'haiku']);
+    expect(detectModelsMock).not.toHaveBeenCalled();
+  });
+
+  it('does not expose current bot choices to a session frozen on a different gateway wrapper', async () => {
+    enableMenu();
+    const bot = getBot(LARK_APP_ID);
+    bot.config.wrapperCli = 'new-gateway claude';
+    bot.config.customModels = ['new-gateway/custom'];
+    bot.config.model = 'new-gateway/default';
+    const ds = makeDs({ activeModel: 'old-gateway/active', sessionOverrides: { wrapperCli: 'old-gateway claude' } });
+    const { sessionModelChoices } = await import('../src/im/lark/session-model-picker.js');
+    const choices = await sessionModelChoices(ds);
+    expect(choices).toContain('old-gateway/active');
+    const deliver = vi.fn();
+    for (const model of ['new-gateway/custom', 'new-gateway/default']) {
+      expect(choices).not.toContain(model);
+      expect(await handleCardAction(pickData(model), depsWith(ds, deliver), LARK_APP_ID)).toMatchObject({ toast: { type: 'warning' } });
+    }
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
   it('probes with the wrapper-composed key, not the bare frozen cliId', async () => {
     enableMenu();
     const seenKeys: string[] = [];
@@ -1180,11 +1846,12 @@ describe('model catalogue selection key', () => {
     // A native-codex slug must NOT pass for a gateway session.
     await handleCardAction(pickData('gpt-5.6-sol'), depsWith(ds, deliver), LARK_APP_ID);
     expect(deliver).not.toHaveBeenCalled();
-    // The gateway slug passes and is injected.
+    // The gateway slug passes and is applied through its managed restart.
     const deliver2 = vi.fn();
     const ok = await handleCardAction(pickData('glm-5.1'), depsWith(ds, deliver2), LARK_APP_ID);
-    expect(deliver2).toHaveBeenCalledTimes(1);
-    expect(deliver2.mock.calls[0][1]).toBe('/model glm-5.1');
+    expect(deliver2).not.toHaveBeenCalled();
+    expect(ds.session.modelPin?.model).toBe('glm-5.1');
+    expect(requestSessionRestartMock).toHaveBeenCalledTimes(1);
     expect(ok.toast.type).toBe('success');
     expect(seenKeys.every(k => k === 'ttadk-x-codex')).toBe(true);
   });
@@ -1297,7 +1964,8 @@ describe('pin clear card freshness', () => {
   });
   it('the current owner-bound pin card clears the matching selection', async () => {
     const ds = makeDs(); ds.session.modelPin = { model: 'sonnet', source: 'command', setBy: OWNER, setAt: 'current' };
-    const data = pickData('sonnet'); data.action.value.action = 'session_model_unpin'; data.action.value.expected_pin_set_at = 'current';
+    const data = pickData('sonnet', ds, 'session_model_pick');
+    data.action.value.action = 'session_model_unpin'; data.action.value.expected_pin_set_at = 'current';
     expect((await handleCardAction(data, depsWith(ds), LARK_APP_ID)).toast.type).toBe('success');
     expect(ds.session.modelPin).toBeUndefined();
   });
@@ -1325,34 +1993,52 @@ describe('model pin explicit entry semantics', () => {
     const deliver = vi.fn(); const deps = depsWith(ds, deliver);
     if (kind === 'command') await handleCommand('/modelpin', ROOT, { senderId: OWNER, content: '/modelpin sonnet high' } as any, deps, LARK_APP_ID);
     else {
-      const data = pickData('sonnet'); const result = await handleCardAction(data, deps, LARK_APP_ID);
-      expect(result.toast.content).toContain('spawn-override'); expect(deliver).not.toHaveBeenCalled();
+      const data = pickData('sonnet', ds); const result = await handleCardAction(data, deps, LARK_APP_ID);
+      expect(result.toast.type).toBe('warning');
+      expect(result.card.data.elements.some((element: any) => element.text?.content?.includes('opus'))).toBe(true);
+      expect(deliver).not.toHaveBeenCalled();
     }
     expect(ds.session.modelPin?.model).toBe('sonnet'); expect(ds.spawnModelOverride).toBe('opus');
     expect(requestSessionRestartMock).not.toHaveBeenCalled();
     if (kind === 'command') expect(JSON.stringify(vi.mocked(deps.sessionReply).mock.calls)).toContain('spawn-override');
+  });
+  it('applies a card model after a settled temporary capacity downgrade', async () => {
+    const pool = await useRealWriter(); enableMenu('codex');
+    detectModelsMock.mockResolvedValue(['gpt-6.2-sol']);
+    const ds = makeDs({ activeModel: 'gpt-6-astra', spawnModelOverride: 'gpt-6-astra',
+      codexCapacityOverride: { model: 'gpt-6-astra' },
+      sessionOverrides: { cliId: 'codex', backendType: 'pty' } } as any);
+    const deliver = vi.fn(() => true);
+    const result = await handleCardAction(pickData('gpt-6.2-sol'), depsWith(ds, deliver), LARK_APP_ID);
+    expect(result.toast.type, JSON.stringify(result)).toBe('success');
+    expect(ds.session.modelPin?.model).toBe('gpt-6.2-sol');
+    expect(ds.spawnModelOverride).toBeUndefined();
+    expect(ds.codexCapacityOverride).toBeUndefined();
+    expect(deliver).not.toHaveBeenCalled();
+    expect(requestSessionRestartMock).toHaveBeenCalledWith(ds, expect.objectContaining({ source: 'card' }), { applyModelPinNow: true });
+    expect(pool.latestModelForRespawn(ds)).toBe('gpt-6.2-sol');
   });
   it.each(['command', 'card'])('%s retains omitted effort only for the same pinned model', async kind => {
     await useRealWriter(); enableMenu('claude-code'); detectModelsMock.mockResolvedValue(['sonnet', 'opus']); const ds = makeDs();
     ds.session.modelPin = { model: 'sonnet', effort: 'high', source: 'topic-header', setBy: OWNER, setAt: 'old' };
     const deps = depsWith(ds, vi.fn(() => true));
     if (kind === 'command') await handleCommand('/modelpin', ROOT, { senderId: OWNER, content: '/modelpin sonnet' } as any, deps, LARK_APP_ID);
-    else await handleCardAction(pickData('sonnet'), deps, LARK_APP_ID);
+    else await handleCardAction(pickData('sonnet', ds), deps, LARK_APP_ID);
     expect(ds.session.modelPin.effort).toBe('high');
     if (kind === 'command') await handleCommand('/modelpin', ROOT, { senderId: OWNER, content: '/modelpin opus' } as any, deps, LARK_APP_ID);
-    else { const res = await handleCardAction(pickData('opus'), deps, LARK_APP_ID); expect(res.toast.type, res.toast.content).toBe('success'); }
+    else { const res = await handleCardAction(pickData('opus', ds), deps, LARK_APP_ID); expect(res.toast.type, res.toast.content).toBe('success'); }
     expect(ds.session.modelPin.model).toBe('opus'); expect(ds.session.modelPin.effort).toBeUndefined();
   });
-  it('sends the supported Codex reasoning flag with the retained pin effort before requesting restart', async () => {
+  it('retains supported Codex pin effort for the explicit managed restart', async () => {
     await useRealWriter(); enableMenu('codex'); detectModelsMock.mockResolvedValue(['gpt-6.1-terra']);
     const ds = makeDs({ activeModel: 'gpt-6.1-terra', activeReasoningEffort: 'high',
       sessionOverrides: { cliId: 'codex', backendType: 'pty' } });
     ds.session.modelPin = { model: 'gpt-6.1-terra', effort: 'low', source: 'topic-header', setBy: OWNER, setAt: 'old' };
     const deliver = vi.fn(() => true);
     await handleCardAction(pickData('gpt-6.1-terra'), depsWith(ds, deliver), LARK_APP_ID);
-    expect(deliver).toHaveBeenCalledWith(ds, '/model gpt-6.1-terra --reasoning=low', expect.anything());
+    expect(deliver).not.toHaveBeenCalled();
     expect(ds.session.modelPin.effort).toBe('low');
-    expect(requestSessionRestartMock).toHaveBeenCalledWith(ds, expect.objectContaining({ source: 'card' }));
+    expect(requestSessionRestartMock).toHaveBeenCalledWith(ds, expect.objectContaining({ source: 'card' }), { applyModelPinNow: true });
   });
 
 });

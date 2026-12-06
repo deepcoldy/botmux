@@ -1,14 +1,26 @@
 /** Execute the real CLI command and message.get wrappers without booting the CLI
  * entry point. Only transport, session storage and daemon IPC are substituted. */
 import { readFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
+import { SHARED_ROUTE, sharedKey, sharedSpec } from '../src/core/shared-dispatch.js';
+import { computeInputHash } from '../src/utils/canonical-input-hash.js';
 import { pickTurnReplyTarget } from '../src/core/reply-target.js';
+import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { isSilentMessageListenerSession, messageListenerSendBlocked } from '../src/core/message-listener-silence.js';
-import { parseDispatchArgs } from '../src/cli/dispatch-args.js';
+import { decodeDispatchBriefBase64, parseDispatchArgs, topicDispatchDirectory } from '../src/cli/dispatch-args.js';
 import { readMessageWithinContext } from '../src/im/lark/message-read-context.js';
-import { buildDispatchCompletionBrief, buildDispatchMessages, buildProjectDispatchSyncAction,
+import { LarkCallTimeoutError, withLarkCallTimeout } from '../src/im/lark/lark-get.js';
+import { buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
   buildRepoPrimeText, parseDispatchBotSpec, resolveSendTarget } from '../src/core/dispatch.js';
+import { createDispatchReportBinding, hasVerifiedDispatchReportBindingForCaller,
+  resolveDispatchHandoffTarget,
+  resolveVerifiedDispatchReportTarget } from '../src/core/dispatch-report-binding.js';
+import { isTrustedVcMeetingHostRelayParent } from '../src/services/vc-meeting-send-policy.js';
+import { resolveReportRelayFallbackTarget } from '../src/core/report-session-relay.js';
+import { isDutyTurn } from '../src/utils/duty-turn.js';
+import { buildDispatchHandoffRequest } from '../src/core/dispatch-handoff.js';
 
 function extract(path: string, names: string[]): string {
   const source = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true);
@@ -23,9 +35,12 @@ function extract(path: string, names: string[]): string {
 }
 
 const cliCode = extract('src/cli.ts', ['resolveDispatchThreadId', 'freezeDispatchOriginClaim', 'cmdDispatch',
+  // The handoff branch calls this module-local helper; extract it together with
+  // its ancestor-context proof so the rejection path stays executable in the sandbox.
+  'handOffDispatchToBoundSession', 'findAncestorSessionContext',
   // Real (not stubbed) task-tree sync so the default-off gate and its IPC
   // behaviour are exercised; only the HTTP layer (postCurrentSessionDaemonRoute) is a mock.
-  'syncDispatchTaskTreeAfterDispatch', 'trySyncDispatchTaskTree']);
+  'syncDispatchTaskTreeAfterDispatch', 'trySyncDispatchTaskTree', 'shellQuoteArg']);
 // larkGet / larkRequestDeadline live in lark-get.ts (re-exported by client.ts).
 const clientCode = extract('src/im/lark/lark-get.ts', ['larkRequestDeadline', 'larkGet'])
   + '\n' + extract('src/im/lark/client.ts', ['getMessageDetail', 'getMessageThreadId']);
@@ -40,6 +55,24 @@ function harness(mode: Mode, options: {
   consentPending?: boolean;
   consentDenied?: boolean;
   taskTreeCardEnabled?: boolean;
+  sourceRootMessageId?: string;
+  sourceScope?: 'thread' | 'chat';
+  sourceCurrentReplyTarget?: { rootMessageId?: string; turnId?: string };
+  sourceReplyTargets?: Record<string, { rootMessageId?: string; turnId?: string; quoteOnly?: boolean }>;
+  sourceStatus?: string;
+  additionalSessions?: Array<{
+    sessionId: string; larkAppId: string; chatId: string; scope: 'thread' | 'chat'; status: string;
+  }>;
+  envTurnId?: string;
+  freshTurnId?: string;
+  hostRelayAuthorized?: boolean;
+  workerPid?: number;
+  parentPid?: number;
+  resultDelivery?: 'relay' | 'publish' | 'publish-and-relay';
+  dispatchRegistry?: Record<string, unknown>;
+  bindingSecret?: string;
+  briefFile?: { path: string; content: string };
+  briefBase64?: string;
   resolveBotApps?: (receiver: string, chatId: string, appIds: string[]) => Promise<unknown>;
 } = {}) {
   const root = mode === 'into' ? 'om_existing' : 'om_seed';
@@ -60,6 +93,7 @@ function harness(mode: Mode, options: {
       thread_id: Object.hasOwn(options, 'threadId') ? options.threadId : currentThreadId }] } };
   });
   const lookupScope = {
+    ProtectedResultStore, config: { session: { dataDir: process.env.SESSION_DATA_DIR! } },
     readMessageWithinContext,
     getBotClient: () => ({ request }),
     logger: { debug: vi.fn() },
@@ -86,24 +120,42 @@ function harness(mode: Mode, options: {
     steps.push('seed');
     return { ok: true, json: async () => ({ ok: true, dispatchRoot: root }) };
   });
+  const postSessionCliIpc = vi.fn(async (_port: number, _sessionId: string, _route: string, body: any) => ({
+    ok: true,
+    json: async () => ({ ok: true, sessionId: 'owner', turnId: body.turnId }),
+  }));
   const persistDispatchLifecycle = vi.fn(async (input: Record<string, unknown>) => ({
     transportState: input.transportState, acceptanceState: input.acceptanceState, errorCode: input.errorCode,
   }));
   const timeoutSignals: AbortController[] = [];
   const timeout = vi.fn((ms: number) => {
-    expect(ms).toBe(2_000);
+    expect([2_000, 15_000]).toContain(ms);
     const controller = new AbortController();
     timeoutSignals.push(controller);
     if (options.failure === 'timeout') queueMicrotask(() => controller.abort(new Error('deadline exceeded')));
     return controller.signal;
   });
   const state = {
-    parseDispatchArgs, buildDispatchCompletionBrief, buildDispatchMessages, buildProjectDispatchSyncAction,
+    randomUUID, createHash, buildDispatchHandoffRequest, decodeDispatchBriefBase64,
+    SHARED_ROUTE, sharedKey, sharedSpec, computeInputHash,
+    findDaemon: () => ({ sharedDispatchProtocol: 'v1' }),
+    parseDispatchArgs, topicDispatchDirectory, buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
     buildRepoPrimeText, parseDispatchBotSpec, resolveSendTarget, pickTurnReplyTarget,
-    isSilentMessageListenerSession, messageListenerSendBlocked,
-    resolveSessionContext: () => undefined,
-    process: { env: { SESSION_DATA_DIR: '/isolated/data' }, exitCode: 0,
-      exit: (code: number) => { throw new Error('exit:' + code + '\n' + stderr.join('\n')); } },
+    isSilentMessageListenerSession, messageListenerSendBlocked, isDutyTurn,
+    isTrustedVcMeetingHostRelayParent, resolveReportRelayFallbackTarget,
+    resolveSessionContext: () => options.freshTurnId
+      ? { sessionId: 'source', turnId: options.freshTurnId }
+      : undefined,
+    process: {
+      env: {
+        SESSION_DATA_DIR: '/isolated/data',
+        ...(options.envTurnId ? { BOTMUX_TURN_ID: options.envTurnId } : {}),
+        ...(options.hostRelayAuthorized ? { BOTMUX_HOST_RELAY_AUTHORIZED: '1' } : {}),
+      },
+      exitCode: 0,
+      ppid: options.parentPid ?? 0,
+      exit: (code: number) => { throw new Error('exit:' + code + '\n' + stderr.join('\n')); },
+    },
     console: { log: (text: string) => stdout.push(text), error: (text: string) => stderr.push(text) },
     AbortSignal: { timeout },
     assertTurnTransportOrExit: vi.fn(), assertSessionTransportOrExit: vi.fn(),
@@ -116,20 +168,42 @@ function harness(mode: Mode, options: {
     // pre-card shape (no attemptAt, no /dispatch-tree IPC). An explicit
     // taskTreeCardEnabled:true exercises the on path.
     isDispatchTaskTreeCardEnabled: () => options.taskTreeCardEnabled === true,
-    // Extracted cmdDispatch checks for a group-secretary patrol turn; these
-    // harness turns are ordinary bot turns, so no patrol root applies.
-    parseSecretaryPatrolRoot: () => undefined,
-    loadSessions: () => new Map([['source', { sessionId: 'source', chatId: 'oc_chat', larkAppId: 'cli_source' }]]),
+    loadSessions: () => new Map([
+      ['source', {
+        sessionId: 'source', chatId: 'oc_chat', larkAppId: 'cli_source',
+        status: options.sourceStatus ?? 'active',
+        ...(options.workerPid !== undefined ? { pid: options.workerPid } : {}),
+        ...(options.sourceScope ? { scope: options.sourceScope } : {}),
+        ...(options.sourceRootMessageId ? { rootMessageId: options.sourceRootMessageId } : {}),
+        ...(options.sourceCurrentReplyTarget ? { currentReplyTarget: options.sourceCurrentReplyTarget } : {}),
+        ...(options.sourceReplyTargets ? { replyTargets: options.sourceReplyTargets } : {}),
+      }],
+      ...(options.additionalSessions ?? []).map(session => [session.sessionId, session] as const),
+    ]),
     requireSessionById: async (sid: string) => ({
       sessionId: sid, chatId: 'oc_chat', larkAppId: 'cli_source',
+      ...(options.workerPid !== undefined ? { pid: options.workerPid } : {}),
+      ...(options.sourceScope ? { scope: options.sourceScope } : {}),
+      ...(options.sourceRootMessageId ? { rootMessageId: options.sourceRootMessageId } : {}),
+      ...(options.sourceCurrentReplyTarget ? { currentReplyTarget: options.sourceCurrentReplyTarget } : {}),
+      ...(options.sourceReplyTargets ? { replyTargets: options.sourceReplyTargets } : {}),
     }),
     envPinnedRiffBot: undefined,
     assertProjectDispatchPolicy: vi.fn(async () => {}),
     ensureLocalBotCollaboration: vi.fn(async () => {}),
     resolveDataDir: () => '/isolated/data', join: (...parts: string[]) => parts.join('/'),
+    existsSync: (path: string) => path === options.briefFile?.path,
     // Host-shaped caller: no isolation channel/relay, so no origin claim to freeze.
     readManagedOriginCapability: () => null,
-    readFileSync: () => '[]',
+    readDispatchReportBindingSecret: () => options.bindingSecret,
+    findOnlineDaemon: () => ({ ipcPort: 12345 }),
+    postSessionCliIpc,
+    hasVerifiedDispatchReportBindingForCaller,
+    resolveDispatchHandoffTarget,
+    resolveVerifiedDispatchReportTarget,
+    readFileSync: (path: string) => path.endsWith('orchestrate-dispatch.json')
+      ? JSON.stringify(options.dispatchRegistry ?? {})
+      : path === options.briefFile?.path ? options.briefFile.content : '[]',
     waitForExactDispatchAcceptance: vi.fn(async () => ({
       acceptedBotAppIds: options.acceptance === 'accepted' ? ['cli_target'] : [],
       missingBotAppIds: options.acceptance === 'accepted' ? [] : ['cli_target'],
@@ -143,8 +217,9 @@ function harness(mode: Mode, options: {
         getBot: () => ({ config: { topicUnavailablePolicy: 'legacy' } }),
         registerBot: vi.fn(), loadBotConfigs: () => [{ larkAppId: 'cli_source' }, { larkAppId: 'cli_target' }],
       };
+      if (path === './services/chat-reply-mode-store.js') return { resolveRegularGroupMode: () => 'new-topic' };
       if (path === './im/lark/client.js') return {
-        getMessageThreadId, replyMessage,
+        getChatModeStrict: async () => 'topic', getMessageThreadId, replyMessage,
         resolveCurrentChatBotOpenIdsByLarkAppIds: options.resolveBotApps ?? (async () => ({
           ok: true, mappings: [{ larkAppId: 'cli_target', subjectOpenId: 'ou_target' }],
         })),
@@ -156,11 +231,16 @@ function harness(mode: Mode, options: {
   const command = new Function('state', 'with (state) { ' + cliCode + '; return cmdDispatch; }')(state);
   const args = ['--session-id', 'source',
     ...(options.acceptance || options.resolveBotApps ? ['--bot-app', 'cli_target'] : ['--bot', 'ou_target'])];
-  if (mode === 'into') args.push('--into', root, '--brief', '完成任务');
-  else if (mode === 'standby') args.push('--title', '任务', '--repo', '/repo', '--standby');
+  if (mode === 'into') {
+    args.push('--into', root);
+    if (options.briefBase64 !== undefined) args.push('--brief-base64', options.briefBase64);
+    else if (options.briefFile) args.push('--brief-file', options.briefFile.path);
+    else args.push('--brief', '完成任务');
+  } else if (mode === 'standby') args.push('--title', '任务', '--repo', '/repo', '--standby');
   else args.push('--title', '任务', '--brief', '完成任务');
-  return { run: () => command(args), root, stdout, stderr, state, steps, request,
-    replyMessage, postCurrentSessionDaemonRoute, persistDispatchLifecycle, timeout, timeoutSignals };
+  if (options.resultDelivery) args.push('--result-delivery', options.resultDelivery);
+  return { run: () => command(args), command, root, stdout, stderr, state, steps, request,
+    replyMessage, postCurrentSessionDaemonRoute, postSessionCliIpc, persistDispatchLifecycle, timeout, timeoutSignals };
 }
 
 function oldReceipt(mode: Mode) {
@@ -306,7 +386,7 @@ describe('dispatch --bot-app live membership failures', () => {
   // 真实的严格解析器，只替换 larkGet 与本机 Bot 配置。
   function liveResolver(larkGet: (client: { appId: string }, url: string) => Promise<unknown>) {
     const code = extract('src/im/lark/client.ts',
-      ['LarkCallTimeoutError', 'promiseWithTimeout', 'listChatBotsViaMembersBots', 'resolveCurrentChatBotOpenIdsByLarkAppIds']);
+      ['listChatBotsViaMembersBots', 'resolveCurrentChatBotOpenIdsByLarkAppIds']);
     const client = (appId: string) => ({ appId });
     const scope = {
       config: { chatBotDiscovery: { listBotsApiTimeoutMs: 20 }, session: { dataDir: '/isolated/data' } },
@@ -315,6 +395,8 @@ describe('dispatch --bot-app live membership failures', () => {
       readFileSync: () => JSON.stringify([{ larkAppId: 'cli_target', botName: 'Target' }]),
       join: (...parts: string[]) => parts.join('/'),
       larkGet,
+      LarkCallTimeoutError,
+      withLarkCallTimeout,
     };
     return new Function('scope', 'with (scope) { ' + code + '; return resolveCurrentChatBotOpenIdsByLarkAppIds; }')(scope);
   }
@@ -342,4 +424,407 @@ describe('dispatch --bot-app live membership failures', () => {
     expect(stderr).toContain(String(body.code));
     expect(stderr).not.toContain('BOTMUX_LARK_LIST_BOTS_API_TIMEOUT_MS');
   });
+});
+
+describe('dispatch --into completion protocol gating', () => {
+  const SECRET = 'test-into-binding-secret';
+  const legacyBinding = () => createDispatchReportBinding(SECRET, {
+    dispatchRoot: 'om_existing',
+    targetLarkAppId: 'cli_source',
+    targetSessionId: 'session-old',
+    sourceName: '旧版群编排子任务',
+    issuedAt: '2026-08-10T00:00:00.000Z',
+  });
+  const kickoffText = (h: ReturnType<typeof harness>): string => {
+    const content = h.replyMessage.mock.calls[0]?.[2] as string;
+    const parsed = JSON.parse(content) as { zh_cn: { content: Array<Array<{ tag: string; text?: string }>> } };
+    return parsed.zh_cn.content.flat().filter(node => node.tag === 'text').map(node => node.text).join('\n');
+  };
+
+  it('omits botmux report --dispatch-root when --into targets an unregistered topic', async () => {
+    const h = harness('into', { acceptance: 'accepted', bindingSecret: SECRET, dispatchRegistry: {} });
+    await h.run();
+    const text = kickoffText(h);
+    expect(text).toContain('完成任务');
+    expect(text).not.toContain('botmux report --dispatch-root');
+    expect(text).not.toContain('不要在本话题 @ 来源 bot');
+  });
+
+  it('omits botmux report --dispatch-root when --into targets a topic bound to another orchestrator', async () => {
+    const foreignBinding = createDispatchReportBinding(SECRET, {
+      dispatchRoot: 'om_existing',
+      targetLarkAppId: 'cli_other_lead',
+      targetSessionId: 'other-session',
+      targetChatId: 'oc_chat',
+      targetScope: 'thread',
+      sourceName: '其他编排',
+      issuedAt: '2026-11-24T00:00:00.000Z',
+    });
+    const h = harness('into', {
+      acceptance: 'accepted',
+      bindingSecret: SECRET,
+      dispatchRegistry: { om_existing: { reportBinding: foreignBinding } },
+    });
+    await h.run();
+    expect(kickoffText(h)).not.toContain('botmux report --dispatch-root');
+  });
+
+  it('hands off canonical argv with a frozen brief and without the caller session id', async () => {
+    const handoffBinding = createDispatchReportBinding(SECRET, {
+      dispatchRoot: 'om_existing', targetLarkAppId: 'cli_source', targetSessionId: 'owner',
+      targetChatId: 'oc_chat', targetScope: 'thread', sourceName: '原话题编排',
+      issuedAt: '2026-11-24T00:00:00.000Z',
+    });
+    const h = harness('into', {
+      acceptance: 'accepted', resultDelivery: 'publish-and-relay', freshTurnId: 'om_caller_turn',
+      bindingSecret: SECRET, dispatchRegistry: { om_existing: { reportBinding: handoffBinding } },
+      briefFile: { path: './task.md', content: '批次正文\n第二行' },
+    });
+    await expect(h.run()).rejects.toThrow('exit:0');
+    expect(h.postSessionCliIpc).toHaveBeenCalledTimes(1);
+    const [, sessionId, route, body] = h.postSessionCliIpc.mock.calls[0]!;
+    expect(sessionId).toBe('source');
+    expect(route).toBe('dispatch-handoff');
+    const expected = buildDispatchHandoffRequest({
+      dispatchRoot: 'om_existing',
+      argv: ['dispatch', '--session-id', 'source', '--bot-app', 'cli_target', '--into', 'om_existing',
+        '--brief-file', './task.md', '--result-delivery', 'publish-and-relay'],
+      briefSnapshot: '批次正文\n第二行',
+      origin: { sessionId: 'source', larkAppId: 'cli_source', turnId: 'om_caller_turn' },
+    });
+    expect(expected.ok).toBe(true);
+    if (!expected.ok) return;
+    expect(body).toEqual({
+      rootMessageId: 'om_existing', argv: expected.value.argv, turnId: expected.value.turnId,
+      originTurnId: 'om_caller_turn',
+    });
+    expect(body.prompt).toBeUndefined();
+    expect(body.argv).not.toContain('./task.md');
+    const replay = parseDispatchArgs(body.argv.slice(1));
+    const replayBrief = replay.ok
+      ? replay.value.brief ?? ((replay.value as any).briefBase64
+        ? Buffer.from((replay.value as any).briefBase64, 'base64').toString('utf8') : undefined)
+      : undefined;
+    expect(replayBrief).toBe('批次正文\n第二行');
+  });
+
+  it('decodes the base64 brief when the owner replays the command', async () => {
+    const brief = 'nul\0and\x1b[31m\n批次正文';
+    const h = harness('into', {
+      sourceRootMessageId: 'om_existing', briefBase64: Buffer.from(brief, 'utf8').toString('base64'),
+    });
+    await h.run();
+    expect(kickoffText(h)).toContain(brief);
+  });
+
+  it('keeps botmux report --dispatch-root when --into targets a verified dispatch bound to this caller', async () => {
+    const ownBinding = createDispatchReportBinding(SECRET, {
+      dispatchRoot: 'om_existing',
+      targetLarkAppId: 'cli_source',
+      targetSessionId: 'source',
+      targetChatId: 'oc_chat',
+      targetScope: 'thread',
+      sourceName: '子任务',
+      issuedAt: '2026-11-24T00:00:00.000Z',
+    });
+    const h = harness('into', {
+      acceptance: 'accepted',
+      bindingSecret: SECRET,
+      dispatchRegistry: { om_existing: { reportBinding: ownBinding } },
+    });
+    await h.run();
+    expect(kickoffText(h)).toContain('botmux report --dispatch-root om_existing');
+  });
+
+  it('omits legacy report protocol when --into --bot stays in the caller own topic', async () => {
+    const h = harness('into', { sourceRootMessageId: 'om_existing' });
+    await h.run();
+    const text = kickoffText(h);
+    expect(text).toContain('完成任务');
+    expect(text).not.toContain('botmux report');
+    expect(text).not.toContain('不要在本话题 @ 主bot');
+  });
+
+  it('keeps botmux report --dispatch-root in chat-scope even when currentReplyTarget or active turn points to the bound topic', async () => {
+    const chatBinding = createDispatchReportBinding(SECRET, {
+      dispatchRoot: 'om_existing',
+      targetLarkAppId: 'cli_source',
+      targetSessionId: 'source',
+      targetChatId: 'oc_chat',
+      targetScope: 'chat',
+      sourceName: '群编排子任务',
+      issuedAt: '2026-11-24T00:00:00.000Z',
+    });
+    const hQueuedOverwrite = harness('into', {
+      acceptance: 'accepted',
+      sourceScope: 'chat',
+      envTurnId: 'turn-a',
+      sourceReplyTargets: { 'turn-a': { rootMessageId: 'om_topic_a', turnId: 'turn-a' } },
+      sourceCurrentReplyTarget: { rootMessageId: 'om_existing', turnId: 'turn-b' },
+      bindingSecret: SECRET,
+      dispatchRegistry: { om_existing: { reportBinding: chatBinding } },
+    });
+    await hQueuedOverwrite.run();
+    expect(kickoffText(hQueuedOverwrite)).toContain('botmux report --dispatch-root om_existing');
+
+    const hSameTopicActive = harness('into', {
+      acceptance: 'accepted',
+      sourceScope: 'chat',
+      envTurnId: 'turn-b',
+      sourceReplyTargets: { 'turn-b': { rootMessageId: 'om_existing', turnId: 'turn-b' } },
+      sourceCurrentReplyTarget: { rootMessageId: 'om_existing', turnId: 'turn-b' },
+      bindingSecret: SECRET,
+      dispatchRegistry: { om_existing: { reportBinding: chatBinding } },
+    });
+    await hSameTopicActive.run();
+    expect(kickoffText(hSameTopicActive)).toContain('botmux report --dispatch-root om_existing');
+  });
+
+  it('keeps legacy report protocol when the exact chat turn only quotes the into root', async () => {
+    const h = harness('into', {
+      sourceScope: 'chat',
+      freshTurnId: 'turn-quote',
+      sourceReplyTargets: {
+        'turn-quote': { rootMessageId: 'om_existing', turnId: 'turn-quote', quoteOnly: true },
+      },
+    });
+    await h.run();
+    expect(kickoffText(h)).toContain('--legacy-dispatch');
+  });
+
+  it('keeps legacy report protocol when only a stale env turn points to the into root', async () => {
+    const h = harness('into', {
+      sourceScope: 'chat',
+      envTurnId: 'turn-stale-spawn',
+      sourceReplyTargets: {
+        'turn-stale-spawn': { rootMessageId: 'om_existing', turnId: 'turn-stale-spawn' },
+      },
+      sourceCurrentReplyTarget: { rootMessageId: 'om_current', turnId: 'turn-current' },
+    });
+    await h.run();
+    expect(kickoffText(h)).toContain('--legacy-dispatch');
+  });
+
+  it('uses fresh process-tree turn identity instead of stale env or a later queued reply target', async () => {
+    const hSameTurn = harness('into', {
+      sourceScope: 'chat',
+      freshTurnId: 'turn-a',
+      envTurnId: 'turn-stale-spawn',
+      sourceReplyTargets: {
+        'turn-a': { rootMessageId: 'om_existing', turnId: 'turn-a' },
+        'turn-stale-spawn': { rootMessageId: 'om_other', turnId: 'turn-stale-spawn' },
+      },
+      sourceCurrentReplyTarget: { rootMessageId: 'om_other', turnId: 'turn-b' },
+    });
+    await hSameTurn.run();
+    expect(kickoffText(hSameTurn)).not.toContain('botmux report');
+
+    const hCrossTurn = harness('into', {
+      sourceScope: 'chat',
+      freshTurnId: 'turn-a',
+      envTurnId: 'turn-stale-spawn',
+      sourceReplyTargets: {
+        'turn-a': { rootMessageId: 'om_topic_a', turnId: 'turn-a' },
+        'turn-stale-spawn': { rootMessageId: 'om_existing', turnId: 'turn-stale-spawn' },
+      },
+      sourceCurrentReplyTarget: { rootMessageId: 'om_existing', turnId: 'turn-b' },
+    });
+    await hCrossTurn.run();
+    expect(kickoffText(hCrossTurn)).toContain('--legacy-dispatch');
+  });
+
+  it('accepts env turn identity only for a parent-bound authorized host relay', async () => {
+    const base = {
+      sourceScope: 'chat' as const,
+      envTurnId: 'turn-a',
+      hostRelayAuthorized: true,
+      workerPid: 4242,
+      sourceReplyTargets: { 'turn-a': { rootMessageId: 'om_existing', turnId: 'turn-a' } },
+    };
+    const hTrusted = harness('into', { ...base, parentPid: 4242 });
+    await hTrusted.run();
+    expect(kickoffText(hTrusted)).not.toContain('botmux report');
+
+    const hWrongParent = harness('into', { ...base, parentPid: 4343 });
+    await hWrongParent.run();
+    expect(kickoffText(hWrongParent)).toContain('--legacy-dispatch');
+  });
+
+  it.each(['relay', 'publish'] as const)('keeps %s protocol for a proven legacy chat-scope successor', async resultDelivery => {
+    const h = harness('into', {
+      acceptance: 'accepted',
+      resultDelivery,
+      sourceScope: 'chat',
+      bindingSecret: SECRET,
+      dispatchRegistry: { om_existing: { reportBinding: legacyBinding() } },
+      additionalSessions: [{
+        sessionId: 'session-old', larkAppId: 'cli_source', chatId: 'oc_chat', scope: 'chat', status: 'closed',
+      }],
+    });
+    await h.run();
+    const text = kickoffText(h);
+    expect(text).toContain('botmux report --dispatch-root om_existing');
+    if (resultDelivery === 'publish') expect(text).toContain('--delivery publish');
+  });
+
+  it('rejects legacy successor protocol when the original is active or the successor is not unique', async () => {
+    const activeOriginal = harness('into', {
+      acceptance: 'accepted', sourceScope: 'chat', bindingSecret: SECRET,
+      dispatchRegistry: { om_existing: { reportBinding: legacyBinding() } },
+      additionalSessions: [{
+        sessionId: 'session-old', larkAppId: 'cli_source', chatId: 'oc_chat', scope: 'chat', status: 'active',
+      }],
+    });
+    await activeOriginal.run();
+    expect(kickoffText(activeOriginal)).not.toContain('botmux report --dispatch-root');
+
+    const ambiguous = harness('into', {
+      acceptance: 'accepted', sourceScope: 'chat', bindingSecret: SECRET,
+      dispatchRegistry: { om_existing: { reportBinding: legacyBinding() } },
+      additionalSessions: [
+        { sessionId: 'session-old', larkAppId: 'cli_source', chatId: 'oc_chat', scope: 'chat', status: 'closed' },
+        { sessionId: 'session-other', larkAppId: 'cli_source', chatId: 'oc_chat', scope: 'chat', status: 'active' },
+      ],
+    });
+    await ambiguous.run();
+    expect(kickoffText(ambiguous)).not.toContain('botmux report --dispatch-root');
+
+    const fallbackSelectsOther = harness('into', {
+      acceptance: 'accepted', sourceScope: 'chat', sourceStatus: 'closed', bindingSecret: SECRET,
+      dispatchRegistry: { om_existing: { reportBinding: legacyBinding() } },
+      additionalSessions: [
+        { sessionId: 'session-old', larkAppId: 'cli_source', chatId: 'oc_chat', scope: 'chat', status: 'closed' },
+        { sessionId: 'session-other', larkAppId: 'cli_source', chatId: 'oc_chat', scope: 'chat', status: 'active' },
+      ],
+    });
+    await fallbackSelectsOther.run();
+    expect(kickoffText(fallbackSelectsOther)).not.toContain('botmux report --dispatch-root');
+
+    const crossChat = harness('into', {
+      acceptance: 'accepted', sourceScope: 'chat', bindingSecret: SECRET,
+      dispatchRegistry: { om_existing: { reportBinding: legacyBinding() } },
+      additionalSessions: [{
+        sessionId: 'session-old', larkAppId: 'cli_source', chatId: 'oc_other', scope: 'chat', status: 'closed',
+      }],
+    });
+    await crossChat.run();
+    expect(kickoffText(crossChat)).not.toContain('botmux report --dispatch-root');
+  });
+
+  it('rejects a legacy successor when the original session was thread-scope', async () => {
+    const h = harness('into', {
+      acceptance: 'accepted', resultDelivery: 'publish', sourceScope: 'chat', bindingSecret: SECRET,
+      dispatchRegistry: { om_existing: { reportBinding: legacyBinding() } },
+      additionalSessions: [{
+        sessionId: 'session-old', larkAppId: 'cli_source', chatId: 'oc_chat', scope: 'thread', status: 'closed',
+      }],
+    });
+    await expect(h.run()).rejects.toThrow('exit:1');
+    expect(h.replyMessage).not.toHaveBeenCalled();
+  });
+
+  it('rejects a moved original row that conflicts with the signed target chat', async () => {
+    const movedBinding = createDispatchReportBinding(SECRET, {
+      dispatchRoot: 'om_existing',
+      targetLarkAppId: 'cli_source',
+      targetSessionId: 'session-old',
+      targetChatId: 'oc_original',
+      targetScope: 'chat',
+      sourceName: '群编排子任务',
+      issuedAt: '2026-11-24T00:00:00.000Z',
+    });
+    const h = harness('into', {
+      acceptance: 'accepted', sourceScope: 'chat', bindingSecret: SECRET,
+      dispatchRegistry: { om_existing: { reportBinding: movedBinding } },
+      additionalSessions: [{
+        sessionId: 'session-old', larkAppId: 'cli_source', chatId: 'oc_chat', scope: 'chat', status: 'closed',
+      }],
+    });
+    await h.run();
+    expect(kickoffText(h)).not.toContain('botmux report --dispatch-root');
+  });
+});
+
+describe('kickoff completion protocol placement', () => {
+  const deliveryBody = (h: ReturnType<typeof harness>) => {
+    const call = h.postCurrentSessionDaemonRoute.mock.calls
+      .map(([input]) => input as { path: string; body: any })
+      .find(input => input.path === '/api/dispatch-user/deliver');
+    if (!call) throw new Error('no delivery request');
+    return call.body;
+  };
+  const postText = (json: string) => JSON.parse(json).zh_cn.content.flat()
+    .map((node: { tag: string; text?: string }) => node.text ?? '').join('\n');
+
+  it.each(['dispatch', 'into'] as const)('%s --bot-app posts the brief only and hands the protocol over as hidden context', async mode => {
+    // `--into` keeps the protocol only for a verified binding to this caller.
+    const secret = 'test-placement-binding-secret';
+    const h = harness(mode, mode === 'into' ? {
+      acceptance: 'accepted',
+      bindingSecret: secret,
+      dispatchRegistry: { om_existing: { reportBinding: createDispatchReportBinding(secret, {
+        dispatchRoot: 'om_existing', targetLarkAppId: 'cli_source', targetSessionId: 'source',
+        targetChatId: 'oc_chat', targetScope: 'thread', sourceName: '子任务', issuedAt: '2026-11-24T00:00:00.000Z',
+      }) } },
+    } : { acceptance: 'accepted' });
+    await h.run();
+    const body = deliveryBody(h);
+    expect(postText(body.visibleContent)).toContain('完成任务');
+    expect(postText(body.visibleContent)).not.toContain('完成回报');
+    expect(postText(body.visibleContent)).not.toContain('botmux report');
+    expect(body.completionProtocol).toEqual({
+      dispatchRoot: h.root,
+      resultDelivery: 'relay',
+      sameTopicSendEnabled: false,
+      // `--into` a verified bound root pins the exact kickoff generation so a
+      // later redispatch cannot be mistaken for the original task.
+      ...(mode === 'into' ? { reportRequiresExact: true } : {}),
+    });
+    // An older source daemon ignores the new fields and posts `content`: the
+    // protocol must still be there, so a deploy skew never loses it.
+    expect(postText(body.content)).toContain(`botmux report --dispatch-root ${h.root}`);
+  });
+
+  it.each(['dispatch', 'into'] as const)('%s legacy --bot (possibly another machine) keeps the visible footer', async mode => {
+    const h = harness(mode);
+    await h.run();
+    const body = deliveryBody(h);
+    // No hidden protocol: a registered root posts `content` (inline footer);
+    // the brief-only copy is used only when the root is not a dispatch at all.
+    expect(body.completionProtocol).toBeUndefined();
+    expect(postText(body.visibleContent)).not.toContain('完成回报');
+    expect(postText(body.content)).toContain('— 完成回报 —');
+    expect(postText(body.content)).toContain('--legacy-dispatch');
+  });
+});
+
+it('runs the shared CLI against one root, targets only unaccepted rows, and never invokes legacy lifecycle sync', async () => {
+  const h = harness('dispatch');
+  const rows = [{ target: 'cli_target', accepted: false }, { target: 'cli_done', accepted: true }];
+  const original = h.state.__import;
+  Object.assign(h.state, { __import: async (path: string) => {
+    if (path === './bot-registry.js') return { registerBot: () => {}, loadBotConfigs: () => [
+      { larkAppId: 'cli_source' }, { larkAppId: 'cli_target' }, { larkAppId: 'cli_done' },
+    ] };
+    return original(path);
+  } });
+  h.postCurrentSessionDaemonRoute.mockImplementation(async ({ path, body }) => {
+    let receipt: Record<string, unknown> = { ok: true, runId: 'run', root: 'om_work', rows };
+    if (path === '/api/dispatch-user/deliver') {
+      expect(body).toMatchObject({ rootId: 'om_work', sharedRow: 'cli_target', targetAppIds: ['cli_target'] });
+      expect(JSON.parse(body.content).zh_cn.content[0][0].user_id).toBe('ou_target');
+      receipt = { ok: true, messageId: 'om_kickoff' };
+    } else {
+      expect(path).toBe(SHARED_ROUTE);
+      if (body.op === 'observe') rows[0]!.accepted = true;
+    }
+    return { ok: true, json: async () => receipt } as any;
+  });
+  const args = ['--session-id', 'source', '--title', 'review', '--shared-thread', 'review42', '--brief', 'check',
+    '--bot-app', 'cli_target', '--bot-app', 'cli_done'];
+  await h.command(args);
+  await h.command(args);
+  expect(JSON.parse(h.stdout.at(-1)!)).toMatchObject({ success: true, root: 'om_work' });
+  expect(h.postCurrentSessionDaemonRoute.mock.calls.filter(([call]) => call.path === '/api/dispatch-user/deliver')).toHaveLength(1);
+  expect(h.persistDispatchLifecycle).not.toHaveBeenCalled();
 });

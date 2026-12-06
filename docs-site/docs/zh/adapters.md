@@ -54,6 +54,9 @@ macOS 上用 Codex / Codex App 时，如果 PATH 里找不到 `codex`，botmux �
 | `reasonix` | Reasonix | `reasonix` | 本地进程 | ✅ |
 | `zcode` | ZCode | `zcode` | 本地进程 | ✅ |
 | `doubao` | Doubao CLI（见 [Doubao 使用指南](https://github.com/deepcoldy/botmux/blob/master/docs/doubao.md)） | `doubao` | 本地进程 | ✅ |
+| `nca` | NCA | `nca` | 本地进程 | ✅ |
+| `atomcode` | AtomCode（通过 `atomcode acp` 常驻 runner 接入） | `atomcode` | 本地进程 | ✅ |
+| `codebuddy` | CodeBuddy Code（npm `@tencent-ai/codebuddy-code`） | `codebuddy` | 本地进程 | ✅ |
 | `pi` | Pi | `pi` | 本地进程 | ✅ |
 | `oh-my-pi` | Oh My Pi（Pi 的分支） | `omp` | 本地进程 | ✅ |
 | `aiden` | Aiden（原生 agent） | `aiden` | 本地进程 | |
@@ -140,6 +143,44 @@ macOS 上用 Codex / Codex App 时，如果 PATH 里找不到 `codex`，botmux �
 
 > 排查 wrapper 问题：`botmux logs` 里找 `Spawning fresh CLI:` 那一行，把完整命令复制出来在终端手动跑一遍，基本能定位是权限、参数还是登录态的问题。
 
+### Cursor Agent Local 接入自定义模型 API
+
+如果你能获取 Cursor Agent Local，保留 `cliId: "cursor"`，把 `cliPathOverride` 指向可执行启动脚本。下面以本地 OpenAI 兼容网关为例，已用 `cursor-agent-local` 版本 `2026.11.22-e9042b2` 验证。此配置需要单独的 Agent Local 可执行文件。
+
+```sh
+#!/bin/sh
+set -eu
+export CURSOR_LOCAL_AGENT_BASE_URL="http://127.0.0.1:8080/v1"
+: "${CURSOR_LOCAL_AGENT_API_KEY:?请通过启动环境注入限权的本地网关令牌}"
+export CURSOR_LOCAL_AGENT_API_KEY
+export CURSOR_CONFIG_DIR="$HOME/.cursor"
+export CURSOR_DATA_DIR="$HOME/.cursor"
+exec /path/to/cursor-agent-local --authless --disable-auto-update "$@"
+```
+
+将上游模型密钥保存在网关内。通过服务的密钥配置给启动脚本传入限权的本地网关令牌。如果机器人使用[严格环境变量模式](/zh/bots-json#strict-env)过滤该环境，在允许列表加入 `CURSOR_LOCAL_AGENT_API_KEY`。使用 Chat Completions 时，网关需提供 `GET /v1/models` 和流式 `POST /v1/chat/completions`。使用工作区工具时，网关还需支持流式工具调用。
+
+```json
+{
+  "cliId": "cursor",
+  "cliPathOverride": "/path/to/cursor-local-launcher",
+  "model": "gateway-model",
+  "customModels": ["gateway-model"]
+}
+```
+
+`model` 填写网关公布的模型 ID。`customModels` 可以把网关模型加入飞书选择器。网关负责校验允许使用的模型。
+
+**图片附件。** Botmux 将本地文件路径传给 Cursor。Agent Local `2026.11.22-e9042b2` 使用 Chat Completions 时，`Read` 成功读取 PNG 后，下一次请求中的工具结果可能是纯文本 `Read image file: <path>`。如果请求仅以路径表示这张附件，即使模型支持视觉，也收不到附件的像素。
+
+可以在新会话的首条消息附上一张只在画面中写有随机测试码的 PNG，请机器人使用 `Read` 逐字转录。如果查看 Chat Completions 流量，请检查紧跟 `Read` 的那条请求是否含有承载这张图片的 `image_url`。
+
+如果网关只收到附件路径，可以在已有的 tmux 会话中直接给 Cursor 附上图片。在 Cursor 输入框键入问题和一个空格，再粘贴 Cursor 所在机器上带引号的 PNG 绝对路径（例如 `"/path/to/screenshot.png"`），然后按回车。实测版本会在用户消息中发送 `image_url`。如果只能使用飞书，可在消息中贴出相关文字或描述需要分析的画面细节。
+
+如果网关和模型支持 Anthropic Messages 的工具结果携带图片，实测版本也可以通过该协议发送 PNG 数据。将网关基地址设为以 `/v1` 结尾，并提供流式 `POST /v1/messages`。在 `GET /v1/models` 中为 `bots.json` 配置的模型公布 `api_types: ["anthropic_messages"]`。Agent Local 发现模型时使用 bearer token，请求 Messages 时把同一网关令牌放在 `x-api-key` 中。换一个测试码在新会话中复测，并检查 `tool_result.content` 中是否有 `image` 数据块。
+
+Botmux 从守护进程用户的 `~/.cursor` 读取会话记录。启动脚本使用同一服务账号，并将数据目录设到这里。如果 Linux 进程保护导致 Botmux 无法发现会话记录，已验证的版本支持在启动脚本中设置 `CURSOR_AGENT_ALLOW_PROCESS_INSPECTION=1`。这会允许同一用户下的进程检查，仅在需要时启用，并使用专用服务账号。
+
 ## Codex 兼容发行版
 
 如果你用的是**严格兼容 Codex** 的独立发行版，用 `cliId: "codex"` + `cliRuntime`：`cliId` 选 Codex 协议适配器，`cliRuntime` 指定真正运行、独立发版的二进制。这样它能复用模型参数、恢复会话、空闲检测和 Codex RPC，又不会被当成官方 Codex 去检查版本。
@@ -151,6 +192,10 @@ Dashboard 的「Codex 运行时」可以直接切到「自定义兼容版」，�
 ![Dashboard 配置 Codex 兼容发行版](/img/codex-compatible-runtime-dashboard.png)
 
 完整字段与更新来源见 [bots.json 的 Codex 兼容发行版章节](/bots-json#codex-runtime)。旧的 `cliPathOverride` 写法继续可用，但不会自动开启需要明确兼容声明的 Codex RPC 能力。
+
+### Codex 多账号与实例池 {#codex-instances}
+
+同一个 Bot 可以通过 `codexInstancePool` 配置多个 Codex 登录目录，并按静态权重分配给普通新会话；后续消息、失败重试和冷恢复沿用已保存的实例，不重新抽签。配置约束、初始化与登录命令、恢复语义见[会话级 Codex 实例](https://github.com/deepcoldy/botmux/blob/master/docs/codex-instances.md)。
 
 ## API / 远端适配器 {#remote-agents}
 
@@ -248,7 +293,7 @@ Remote Runner 通过 JSONL 协议接任意远端 Agent 平台。botmux 起一个
 
 ### 新接入的 CLI 怎么用 {#new-clis}
 
-Grok Build、Reasonix、OpenCode 2、DeepSeek Harness（dsh / dsh-tui）、MiniMax Code（mcode）、MiMoCode、CodeM、ZCode、Doubao 都是内置适配器，不用额外开关。启用步骤和换别的 CLI 一样（见上文[怎么给机器人换 CLI](#怎么给机器人换-cli)）：先在 daemon 的系统用户下装好对应命令并登录，然后把 Bot 的 `cliId` 设成下表的值。
+Grok Build、Reasonix、OpenCode 2、DeepSeek Harness（dsh / dsh-tui）、MiniMax Code（mcode）、MiMoCode、CodeM、ZCode、Doubao、NCA、AtomCode、CodeBuddy Code 都是内置适配器，不用额外开关。启用步骤和换别的 CLI 一样（见上文[怎么给机器人换 CLI](#怎么给机器人换-cli)）：先在 daemon 的系统用户下装好对应命令并登录，然后把 Bot 的 `cliId` 设成下表的值。
 
 | CLI | `cliId` | 默认命令 |
 |---|---|---|
@@ -261,6 +306,9 @@ Grok Build、Reasonix、OpenCode 2、DeepSeek Harness（dsh / dsh-tui）、MiniM
 | CodeM | `codem` | `codem` |
 | ZCode | `zcode` | `zcode` |
 | Doubao | `doubao` | `doubao` |
+| NCA | `nca` | `nca` |
+| AtomCode | `atomcode` | `atomcode` |
+| CodeBuddy Code | `codebuddy` | `codebuddy` |
 
 **Forge × TraeX**：想经 Forge 启动 TraeX，在 `botmux setup` 或 Dashboard 的 CLI 菜单里选「Forge x TraeX」，或在 `bots.json` 写 `"cliId": "traex", "cliLaunchMode": "forge-traex"`。botmux 会改用 `forge run --agent traex --agent-args ...` 启动，所以 `forge` 要在 PATH 上。这种启动方式只能配 `cliId: "traex"`，而且不能和 `wrapperCli`、`cliRuntime`、`cliPathOverride`、文件沙盒或 `readIsolation` 一起用，否则配置会被拒绝。
 
@@ -340,7 +388,10 @@ TraeX 机器人可以把 `model` 设成 `auto`，再给一个有序的模型池�
 **其它要点：**
 
 - `DSH_HOME` 只能在 daemon 进程环境里设置；机器人级 `env.DSH_HOME` 会被拒绝，避免 profile 路径分裂。
-- 会话记录在 `$DSH_HOME/sessions/botmux/`。同一个 runner 内多轮共享上下文；daemon 重启后开新会话，不续上下文。
+- 冷启动恢复需要原生 SDK 的 `session/resume`（已验证 DSH `0.2.1-rc.2`）。先执行 `dsh sdk --dump-default-config` 初始化官方 SDK profile，再设置机器人 `dshProfile: "sdk"`；模型提供方和认证仍使用 DSH 原生配置。Botmux 识别 `@deepseek-ai/dsh-sdk-app` bundle，不会给它安装旧版 SDK 插件或改写 profile。
+- 每个 Botmux 会话具有固定的 DSH 原生 ID；已有的 `cliSessionId` 优先，首次创建的 ID 从 Botmux 会话 UUID 派生。重启后先精确恢复，再接收新消息，不会回放历史回复。原生记录由 DSH 的 `session-persistence-jsonl.root` 决定：官方 SDK 默认在 `$DSH_HOME/sessions/`；旧 profile 可使用 Botmux 注入的 `DSH_SESSION_ROOT`。
+- 恢复后以 Botmux 当前选定的工作目录为准，通过原生 working-directory API 同步；包括 DSH 内部曾切换目录的情况。目录核验或同步失败时不接收新任务，避免在旧项目执行。
+- 首次进程在提交第一条消息前退出时，重试可以用原先派生的 ID 启动会话。Botmux 需要本地标记证明从未尝试提交，并要求 SDK 明确返回该 ID 不存在。已有记录缺失、损坏或被占用，以及 SDK 不支持恢复时，启动会明确失败。旧版随机 ID 未保存的会话请保留原生记录并新建 Topic。
 - 想用全屏 TUI 而不是 runner：保持 `cliId: "dsh"`，设 `dshRuntime: "tui"`（Dashboard 里也能切）。这时启动的是 `dsh-tui` 命令，模型由 TUI 自己的配置和 `/model` 决定，TUI 自身状态在 `~/.dsh-tui`。
 - 模型调用 `ask_user_question` 时会弹飞书问答卡片。TUI 模式下优先用飞书作答，卡片表示不了的问题回退到原生 TUI。要关掉这个桥接，设 `BOTMUX_DSH_ASK_BRIDGE=0` 后重启会话。
 
@@ -376,6 +427,31 @@ mircli mcp status
 MIRCLI_AUTO_START_MIRAMCP=0 botmux start
 ```
 
+### AtomCode
+
+先用运行 BotMux daemon 的同一账号安装并登录本地 `atomcode`（例如 `atomcode login` 或在 `~/.atomcode/config.toml` 配置模型），再在 Setup 选择 AtomCode（序号 `37`）或设置 `cliId: "atomcode"`。
+
+- **协议与会话续期**：BotMux 通过常驻 `atomcode-runner` 驱动原生 `atomcode --no-telemetry acp`，首轮 `session/new` 后保存原生会话 ID，后续轮次自动 `session/resume`；本地终端恢复使用 `atomcode resume <id>`。
+- **模型与思考强度**：自动从 `~/.atomcode/config.toml`（或 `ATOMCODE_HOME/config.toml`）探测 `[models.*]` / `[providers.*]` 逻辑模型；思考强度支持 ACP 的 `high` / `max`（留空则沿用 AtomCode 默认）。
+- **权限审批与表单提问**：关闭自动放行（`disableCliBypass: true`）时，工具审批（`session/request_permission`）与结构化提问（`elicitation/create`）自动桥接至飞书交互卡片；真人等待期间单轮总预算暂停计时。
+- **卡片压缩与工作流**：支持飞书卡片 `/compact` 上下文压缩按钮，并已接入 `workflows/v3` 节点执行。
+
+### CodeBuddy Code {#codebuddy}
+
+先用运行 BotMux daemon 的同一账号安装 CodeBuddy Code（`npm i -g @tencent-ai/codebuddy-code`），在终端里运行一次 `codebuddy` 完成登录（或按 CodeBuddy 文档给 daemon 环境配置 `CODEBUDDY_API_KEY`），再在 Setup 选择 CodeBuddy（序号 `38`）或设置 `cliId: "codebuddy"`。飞书里也可以用 `/cli codebuddy` 或 `/cli cbc` 给还没启动的会话切换。已验证 CodeBuddy Code 2.188.0 的 PTY 和 tmux 会话。
+
+- **会话与恢复**：新会话用 `--session-id` 把 CodeBuddy 的会话 ID 固定成 botmux 会话 ID，恢复时用 `--resume` 精确恢复同一条会话；本地终端恢复命令是 `codebuddy --resume <id>`。会话记录在 `~/.codebuddy/projects/` 下（设置了 `CODEBUDDY_CONFIG_DIR` 时在该目录下）。
+- **启动参数**：默认带 `--dangerously-skip-permissions` 免审批；`disableCliBypass: true` 时改为保留审批，只预先放行 `botmux send`。botmux 还会通过进程级 `--settings` 信任当前工作目录（跳过「是否信任此目录」对话框，不改你的用户设置）、关闭输入框里的「下一句建议」，并打开回合耗时记录（`showTurnDuration`，botmux 靠它判断回合结束）。
+- **模型与思考强度**：`model` 填 `codebuddy --help` 里列出的模型 ID，或 `default-model` / `deep-model` 等档位别名；`reasoningEffort` 支持 `low` / `medium` / `high` / `xhigh` / `max`。
+- **回复与打断**：botmux 读取 CodeBuddy 的会话记录取最终回答。默认仍由模型执行 `botmux send` 回复，忘记发送时用会话记录里的最终回答补发；也支持「自动转发最终回复」（`replyDelivery: "transcript"`），企业微信、HTTP 接口这类没有飞书通道的会话同样从会话记录取回答。卡片上的停止按钮发送 Esc 打断当前回合（CodeBuddy 里 Ctrl+C 不会中断回合）。CLI 忙碌时收到的新消息由 botmux 排队，等当前回合结束再写入。
+- **Skill 与文件沙盒**：botmux 内置 skill 可按 `skillInjection` 装进 `~/.codebuddy/skills`；开启文件沙盒时会把整个 CodeBuddy 数据目录绑定到宿主，登录态和会话记录都能保留。
+
+### NCA
+
+先用运行 BotMux daemon 的同一账号安装和配置本地 `nca`，并确认它能正常回复，再在 Setup 选择 NCA 或设置 `cliId: "nca"`。已验证 NCA 3.0.20 的 PTY 和 tmux 会话。
+
+`model` 可填 NCA 原生 `/model` 可用的模型 ID。自定义会话目录时，将 `NCA_DATA_HOME` 配到 BotMux daemon 的环境，或在 `CLI_EXTRA_ARGS` 中传绝对路径 `--home /path/to/harness`。目录语义与原生 NCA 一致：`NCA_DATA_HOME=X` 使用 `X/harness`，而 `--home X` 直接使用 `X`。文件沙盒会把原生用户数据根（默认 `~/.nca`，或 `NCA_DATA_HOME` 指定目录）以及额外的 `--home` harness 目录绑定到宿主，保证登录态和历史持久化，且桥接能读取会话记录。BotMux 会匹配它发送的消息和 NCA 会话记录。在可操作终端执行 `/new` 后，从飞书发一条消息来绑定新线程，再关闭或恢复该会话。
+
 ### Doubao CLI
 
 `cliId: "doubao"` 桥接本机 Doubao CLI 的交互界面。先在同一系统用户下装好并登录：
@@ -409,10 +485,11 @@ botmux setup    # CLI 选 Doubao，再选项目目录
 - 原轮次结束、进程退出或会话关闭后取消等待，迟到的答复不再回传。
 - daemon 重启后，这类请求不会自动重试或恢复。
 
-**异步提问（`request_user_input_async`，仅 `codex-app`）：**
+**异步提问（`request_user_input_async`，`codex-app` 与 Codex TUI）：**
 
 - 模型提问后可以继续做别的事；原轮次正常结束后，卡片仍可作答。答案保留原调用 ID 和题号。
 - 开启 `codexAppCleanInput`、原轮仍在执行、且支持定向输入时，原提问对象的答复会直接并入原轮；否则在同一线程开新一轮。迟到答案不会并入别的任务。
+- Codex TUI 从 rollout 识别异步问题，答复以原生 `<send_user_message_question_reply>` 信封开新一轮投递；不参与 `codexAppCleanInput` 的并入逻辑。
 - 卡片显示「已结束」表示问答已收集完，不代表模型已经读到答案。
 - 答复权限：真人发起的轮次，注册时锁定唯一答复人；定时 / 自治轮次允许有发言权限（canTalk）的成员代答，定时任务创建者仍需操作权限（canOperate），静默定时任务不弹卡；文档评论轮次只有原评论人能在私信里答。
 - 多张待答卡同时存在时，文字答案要**引用目标卡片**；没引用的消息按普通输入处理，并提示你消歧。
@@ -426,7 +503,7 @@ botmux setup    # CLI 选 Doubao，再选项目目录
 
 只对 `cliId: "codex-app"` 会话有效，默认可用、飞书侧不用配置：Codex App 正在跑一轮时，你在话题里再发一条消息，它会直接注入**当前这一轮**（Codex 的 turn/steer），而不是排队等这轮做完。插入成功时 Bot 会回一句「收到，引导成功」。适合中途补一句「顺便处理 X」或「别做那个了，改成 Y」。
 
-- 只对真人直接发的消息生效。其它 Bot 发来的消息默认照常排队，要插话得把 `@steer` 写在正文的第一个语义行（可以放在 @ 收件人那一行后面）。
+- 只对真人直接发的消息生效。其它 Bot 发来的消息默认排队，等这一轮结束再输入（其它 CLI 也是这样）；要插话得把 `@steer` 写在正文的第一个语义行（可以跟在 @ 收件人后面，同一行或下一行都行）。
 - 插不进去时（比如这一轮刚好在收尾）按普通消息排队，消息不会丢。
 - 通过 HTTP API 触发的任务要在 `options` 里显式传 `steer: true`，而且第一轮就要带，见 [API 任务触发](/api-task-trigger)。
 

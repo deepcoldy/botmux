@@ -1,21 +1,25 @@
 import type { OwnerGroupFollowConfig } from './owner-group-follow-policy.js';
-import { registerOwnerGroupFollowChangeHandler } from './owner-group-follow-policy.js';
-import { OwnerGroupFollowStore } from './owner-group-follow-store.js';
+import { DEFAULT_OWNER_GROUP_FOLLOW_ONCALL_MAX_MEMBERS, evaluateOwnerGroupFollowFilter, registerOwnerGroupFollowChangeHandler } from './owner-group-follow-policy.js';
+import type { OwnerFollowChatItem } from './owner-group-follow-runtime.js';
+import { canClaimFollowEntry, OwnerGroupFollowStore } from './owner-group-follow-store.js';
 
 export interface OwnerGroupFollowContext {
   ownerOpenId?: string;
   brand: string;
   config?: OwnerGroupFollowConfig;
+  defaultOncallEnabled?: boolean;
 }
 export interface OwnerGroupFollowDependencies {
   appId: string;
   dataDir: string;
   context(): OwnerGroupFollowContext;
   token(ownerOpenId: string, signal: AbortSignal): Promise<string | null>;
-  listChats(token: string, signal: AbortSignal): Promise<string[]>;
+  listChats(token: string, signal: AbortSignal): Promise<readonly (string | OwnerFollowChatItem)[]>;
   listBotChats(signal: AbortSignal): Promise<string[]>;
+  getChatUserCount(chatId: string, token: string, signal: AbortSignal): Promise<number>;
   invite(chatId: string, token: string, signal: AbortSignal): Promise<void>;
-  notify(ownerOpenId: string, chatId: string | undefined, issue: OwnerGroupFollowIssue | undefined, current: () => boolean): Promise<void>;
+  /** `false` means the notice was abandoned before delivery and its dedup claim must be released. */
+  notify(ownerOpenId: string, chatId: string | undefined, issue: OwnerGroupFollowIssue | undefined, current: () => boolean): Promise<boolean | void>;
   log(message: string): void;
   now?: () => number;
 }
@@ -73,20 +77,30 @@ export function createOwnerGroupFollower(deps: OwnerGroupFollowDependencies) {
       && store.read()?.epoch === epoch;
     const notice = async (chatId?: string, issue?: OwnerGroupFollowIssue) => {
       if (!current()) return;
+      let claimedAt: number | undefined;
       if (!chatId) {
         let shouldNotify = false;
         store.update(epoch, value => {
           if (value.authNoticeAt === undefined || now() - value.authNoticeAt >= 6 * 60 * 60_000) {
-            value.authNoticeAt = now(); shouldNotify = true;
+            claimedAt = now(); value.authNoticeAt = claimedAt; shouldNotify = true;
           }
         });
         if (!shouldNotify) return;
       }
       if (current()) {
-        await deps.notify(owner, chatId, issue, current)
+        const delivered = await deps.notify(owner, chatId, issue, current)
           .catch(() => deps.log('owner group follow notification failed'));
+        if (delivered === false && claimedAt !== undefined) {
+          // A superseded platform notice proves nothing about the newly selected
+          // local source. Release only this claim; a newer claim must survive.
+          store.update(epoch, value => {
+            if (value.authNoticeAt !== claimedAt) return false;
+            delete value.authNoticeAt;
+          });
+        }
       }
     };
+    let detailAuthorizationIssue: OwnerGroupFollowIssue | undefined;
     try {
       const token = await deps.token(owner, signal);
       if (!current()) return;
@@ -97,21 +111,31 @@ export function createOwnerGroupFollower(deps: OwnerGroupFollowDependencies) {
       if (!current()) return;
       const botChats = new Set(await deps.listBotChats(signal));
       if (!current()) return;
-      const excluded = new Set(deps.context().config?.excludeChatIds ?? []);
-      const observedRevision = store.observe(epoch, chats, botChats, excluded, snapshotRevision);
+      const chatById = new Map<string, OwnerFollowChatItem>();
+      for (const item of chats) {
+        const chat = typeof item === 'string' ? { chatId: item } : item;
+        if (!chatById.has(chat.chatId)) chatById.set(chat.chatId, chat);
+      }
+      const chatIds = [...chatById.keys()];
+      const config = deps.context().config;
+      const ineligible = new Set<string>();
+      for (const chat of chatById.values()) {
+        if (!evaluateOwnerGroupFollowFilter(config, chat).matched) ineligible.add(chat.chatId);
+      }
+      const observedRevision = store.observe(epoch, chatIds, botChats, ineligible, snapshotRevision);
       if (observedRevision === undefined) return;
       let roundRevision = observedRevision;
-      const joinedByOwner = new Set(chats);
       const entries = store.read()?.entries ?? {};
       for (const [chatId, entry] of Object.entries(entries)) {
         if (!current()) return;
-        if (!joinedByOwner.has(chatId) || botChats.has(chatId) || excluded.has(chatId)
+        const chat = chatById.get(chatId);
+        if (!chat || botChats.has(chatId) || ineligible.has(chatId)
             || !['pending', 'inviting'].includes(entry.status)) continue;
-        // Resolve again before writing: local logout/revocation must stop the scan.
         const freshToken = await deps.token(owner, signal);
         if (!current()) return;
         if (!freshToken) { await notice(); return; }
-        if (deps.context().config?.excludeChatIds?.includes(chatId)) continue;
+        let latest = deps.context();
+        if (!evaluateOwnerGroupFollowFilter(latest.config, chat).matched) continue;
         if (entry.status === 'inviting' && entry.attempts >= 3 && now() - (entry.startedAt ?? now()) >= 120_000) {
           if (entry.attemptId) {
             const settledRevision = store.finish(epoch, chatId, entry.attemptId, 'failed', now());
@@ -122,17 +146,51 @@ export function createOwnerGroupFollower(deps: OwnerGroupFollowDependencies) {
           }
           continue;
         }
+        let userCount: number | undefined;
+        let inviteToken = freshToken;
+        if (latest.defaultOncallEnabled) {
+          if (!canClaimFollowEntry(entry, now())) continue;
+          try {
+            userCount = await deps.getChatUserCount(chatId, freshToken, signal);
+          } catch (error) {
+            if (!current()) return;
+            if (error instanceof OwnerGroupFollowError && error.authorization && error.issue?.authorizationRequired) {
+              detailAuthorizationIssue ??= error.issue;
+            }
+            deps.log(`owner group follow could not confirm user count for ${chatId}`);
+            continue;
+          }
+          if (!current()) return;
+          // The read can outlast a local logout or credential source switch.
+          const writeToken = await deps.token(owner, signal);
+          if (!current()) return;
+          if (!writeToken) { await notice(); return; }
+          inviteToken = writeToken;
+          latest = deps.context();
+          if (!evaluateOwnerGroupFollowFilter(latest.config, chat).matched) continue;
+        }
+        if (latest.defaultOncallEnabled) {
+          if (userCount === undefined) continue;
+          const limit = latest.config?.maxOncallChatMembers ?? DEFAULT_OWNER_GROUP_FOLLOW_ONCALL_MAX_MEMBERS;
+          if (userCount > limit) {
+            const skippedRevision = store.skipOversizedChat(epoch, chatId, roundRevision);
+            if (skippedRevision === undefined) break;
+            roundRevision = skippedRevision;
+            deps.log(`owner group follow skipped ${chatId}: user count ${userCount} exceeds the Oncall limit of ${limit}`);
+            continue;
+          }
+        }
         const claim = store.claim(epoch, chatId, now(), roundRevision);
         if (!claim) {
           // Another daemon committed a newer snapshot after our observe. Do not
           // let this stale round manufacture any further invitations.
-          if (store.read()?.revision !== roundRevision) return;
+          if (store.read()?.revision !== roundRevision) break;
           continue;
         }
         roundRevision = claim.revision;
         if (!current()) return;
         try {
-          await deps.invite(chatId, freshToken, signal);
+          await deps.invite(chatId, inviteToken, signal);
           const settledRevision = store.finish(epoch, chatId, claim.attemptId, 'joined', now());
           if (settledRevision !== undefined) roundRevision = settledRevision;
         } catch (error) {
@@ -153,6 +211,9 @@ export function createOwnerGroupFollower(deps: OwnerGroupFollowDependencies) {
           if (settledRevision !== undefined && ['failed', 'approval'].includes(store.read()?.entries[chatId]?.status ?? '')) await notice(chatId, issue);
         }
       }
+      // Claiming an authorization notice advances the journal revision, so
+      // defer group-detail notices until this round has finished inviting.
+      if (detailAuthorizationIssue && deps.context().defaultOncallEnabled) await notice(undefined, detailAuthorizationIssue);
     } catch (error) {
       if (current()) {
         deps.log(error instanceof OwnerGroupFollowError ? error.message : 'owner group follow scan failed');

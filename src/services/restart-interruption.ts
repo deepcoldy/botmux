@@ -20,7 +20,16 @@ import {
   backgroundTaskDispatchToolUseIds,
   backgroundTaskLaunches,
   backgroundTaskSettledIds,
+  claudeToolResponseId,
+  hasTranscriptRole,
+  isClaudeApiRequestBlob,
+  isClaudeEmptyOutputContinuationEvent,
+  isClaudeStopHookContinuationEvent,
+  isClaudeStopHookStoppedContinuationEvent,
+  isClaudeTurnDurationEvent,
   isClaudeTurnTerminalEvent,
+  isClaudeUserInterruptEvent,
+  isMainThreadApiRequestEvent,
   isMeaningfulQueuedCommand,
   isMeaningfulUserEvent,
   isScheduledTurnStartEvent,
@@ -170,9 +179,10 @@ interface TrackedTask extends InterruptedBackgroundTask {
  * fire, or any main-thread assistant record; closed by Claude Code's terminal
  * record ({@link isClaudeTurnTerminalEvent}) or an Esc interrupt (a user
  * record carrying `interruptedMessageId` — the user stopped it, nothing was
- * cut off). A delivered `<task-notification>` does not open it by itself: the
- * model's reply does. That keeps a resume-time orphan notice that the model
- * never answered from reading as an interrupted turn at the next restart.
+ * cut off). Split records of a response that contains a client tool call
+ * keep the turn open. A turn triggered by a delivered `<task-notification>`
+ * opens when the model replies. An unanswered resume-time orphan notice
+ * therefore leaves the turn closed at the next restart.
  *
  * Background tasks: launches read from `toolUseResult` (Agent / Bash /
  * Monitor, see {@link backgroundTaskLaunches}) plus the legacy Agent
@@ -192,6 +202,14 @@ export function claudeInterruptedWork(
   opts: { processEndedAtMs?: number } = {},
 ): InterruptedWork {
   let turnOpen = false;
+  /** Split-response tool correlation (this PR) for the backward scan. */
+  let toolResponseId: string | undefined;
+  /** Master #4575: true once an authoritative turn boundary (turn_duration /
+   *  interrupt / halted Stop continuation) has been read for the current
+   *  segment. The empty assistant `end_turn` is only provisional and does NOT
+   *  set this, so the empty-output nudge can still reopen the turn in the
+   *  nudge-only window; a late nudge after a duration must not. */
+  let authoritativeTurnClosed = false;
   const toolUses = new Map<string, string | undefined>();
   const legacyAwaitingAck = new Map<string, string | undefined>();
   const live = new Map<string, TrackedTask>();
@@ -225,7 +243,7 @@ export function claudeInterruptedWork(
   };
 
   for (const ev of events) {
-    if (!ev || typeof ev !== 'object' || ev.isSidechain === true) continue;
+    if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev) || ev.isSidechain === true) continue;
     const atMs = eventTimeMs(ev);
     // Untimestamped lines are Claude Code's own bookkeeping (titles, modes,
     // snapshots), not conversation; anything at/after the launch is the new
@@ -244,18 +262,50 @@ export function claudeInterruptedWork(
       continue;
     }
 
-    const role = ev.message?.role ?? ev.type;
-    if (role === 'user' && typeof (ev as { interruptedMessageId?: unknown }).interruptedMessageId === 'string') {
+    const isUser = hasTranscriptRole(ev, 'user');
+    const isAssistant = hasTranscriptRole(ev, 'assistant');
+    if (isClaudeUserInterruptEvent(ev) || isClaudeStopHookStoppedContinuationEvent(ev) || isClaudeTurnDurationEvent(ev)) {
+      toolResponseId = undefined;
       turnOpen = false;
-    } else if (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev) || isScheduledTurnStartEvent(ev)) {
+      authoritativeTurnClosed = true;
+    } else if (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev) || isScheduledTurnStartEvent(ev)
+      || isMainThreadApiRequestEvent(ev)) {
+      // A genuine new turn / scheduled fire / main-thread api request starts a
+      // fresh segment; reset the split-response identity. New human/scheduled
+      // turns also clear the previous authoritative boundary.
+      toolResponseId = undefined;
+      if (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev) || isScheduledTurnStartEvent(ev)) {
+        authoritativeTurnClosed = false;
+      }
       turnOpen = true;
-    } else if (isClaudeTurnTerminalEvent(ev)) {
-      turnOpen = false;
-    } else if (role === 'assistant') {
+    } else if (isClaudeStopHookContinuationEvent(ev)) {
+      // Stop-hook forced continuation begins a new response (feedback,
+      // continuation attachment, or blocking summary); reset the split-response
+      // identity so a reused-id final is judged as the continuation's terminal.
+      toolResponseId = undefined;
       turnOpen = true;
+    } else if (isClaudeEmptyOutputContinuationEvent(ev)) {
+      // Master #4575: the built-in empty-output nudge continues the same turn
+      // only from a provisional end_turn (no authoritative duration yet). After
+      // a duration/interrupt with no intervening provisional end the record is
+      // late/replayed and must not fabricate interrupted work; a tail orphan
+      // with no boundary in window leaves the flag false and stays open.
+      if (!authoritativeTurnClosed) turnOpen = true;
+    } else if (isAssistant) {
+      toolResponseId = claudeToolResponseId(ev, toolResponseId);
+      turnOpen = toolResponseId !== undefined || !isClaudeTurnTerminalEvent(ev);
+      // Keep the split-response correlation as the routing authority for
+      // assistant records (this PR); mirror master's authoritative-boundary
+      // bookkeeping: duration closes authoritatively, a provisional end_turn
+      // is the anchor the empty-output nudge reopens from.
+      if (isClaudeTurnDurationEvent(ev)) {
+        authoritativeTurnClosed = true;
+      } else if (isClaudeTurnTerminalEvent(ev)) {
+        authoritativeTurnClosed = false;
+      }
     }
 
-    if (role === 'assistant' && Array.isArray(ev.message?.content)) {
+    if (isAssistant && Array.isArray(ev.message?.content)) {
       for (const block of ev.message!.content as any[]) {
         if (block && block.type === 'tool_use' && typeof block.id === 'string') {
           toolUses.set(block.id, toolUseDescription(block.input));
@@ -265,7 +315,7 @@ export function claudeInterruptedWork(
         legacyAwaitingAck.set(toolUseId, toolUses.get(toolUseId));
       }
     }
-    if (role === 'user') {
+    if (isUser) {
       const resultToolUseIds = toolResultToolUseIds(ev);
       const launchDescription = resultToolUseIds.length === 1 ? toolUses.get(resultToolUseIds[0]) : undefined;
       for (const l of backgroundTaskLaunches(ev)) {
@@ -349,6 +399,20 @@ export function structuredTurnOpen(
     }
   }
   return open;
+}
+
+/** Whether an Antigravity restart-scan result leaves an open turn before
+ *  `beforeMs`. Composes `structuredTurnOpen` over the flushed pre-restart
+ *  events with `hasUnclosedTailActivity` when `transcriptTailOffset` cut off
+ *  the opening `USER_INPUT`. */
+export function antigravityRestartTurnOpen(
+  scan: {
+    events: ReadonlyArray<Pick<CodexBridgeEvent, 'kind' | 'timestampMs'>>;
+    hasUnclosedTailActivity: boolean;
+  },
+  beforeMs: number,
+): boolean {
+  return structuredTurnOpen(scan.events, beforeMs) || scan.hasUnclosedTailActivity;
 }
 
 /** First line boundary of the last `maxBytes` of `path` (0 for a smaller

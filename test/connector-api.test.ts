@@ -81,6 +81,107 @@ afterEach(async () => {
 });
 
 describe('connector-api write routes', () => {
+  it('rejects reserved connector id "plugin" case-insensitively without persisting secret', async () => {
+    for (const badId of ['plugin', 'PLUGIN', ' Plugin ']) {
+      const res = await fetch(`${baseUrl}/api/connectors`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          id: badId,
+          name: 'Reserved collision test',
+          target: { mode: 'fixed', kind: 'turn', botId: 'app1', chatId: 'oc_1' },
+        }),
+      });
+      expect(res.status).toBe(400);
+      expect(await json(res)).toMatchObject({ ok: false, error: 'reserved_connector_id' });
+    }
+    expect((await json(await fetch(`${baseUrl}/api/connectors`))).connectors).toEqual([]);
+    expect((await json(await fetch(`${baseUrl}/api/webhook-secrets`))).secrets).toEqual([]);
+
+    const okRes = await fetch(`${baseUrl}/api/connectors`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id: 'plugin-demo',
+        name: 'Non-reserved id',
+        target: { mode: 'fixed', kind: 'turn', botId: 'app1', chatId: 'oc_1' },
+      }),
+    });
+    expect(okRes.status).toBe(201);
+  });
+
+  it('allows PUT maintenance and secret rotation on a persisted reserved-id connector while still blocking creates', async () => {
+    const { createWebhookSecret } = await import('../src/services/webhook-key.js');
+    const { upsertConnector, getConnector } = await import('../src/services/connector-store.js');
+    const secret = createWebhookSecret('legacy-plugin-secret');
+    // Simulate a connector persisted before the id reservation shipped.
+    upsertConnector({
+      id: 'plugin',
+      name: 'Before',
+      enabled: true,
+      verify: {
+        type: 'token',
+        secretRef: secret.ref,
+        signatureHeader: 'x-botmux-signature',
+        timestampHeader: 'x-botmux-timestamp',
+        nonceHeader: 'x-botmux-nonce',
+        toleranceSeconds: 300,
+      },
+      target: { mode: 'fixed', kind: 'turn', botId: 'app1', chatId: 'oc_legacy' },
+      promptEnvelope: { sourceName: 'legacy', headerAllowlist: [], includeRawText: false, maxBodyBytes: 1024 },
+      loggingPolicy: { storePayload: false, storeHeaders: false, retentionDays: 14 },
+      lifecycleExtractors: null,
+      createdAt: '2026-07-01T00:00:00.000Z',
+      updatedAt: '2026-07-01T00:00:00.000Z',
+    });
+
+    const renameRes = await fetch(`${baseUrl}/api/connectors/plugin`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'After' }),
+    });
+    expect(renameRes.status, await renameRes.clone().text()).toBe(200);
+    expect(getConnector('plugin')?.name).toBe('After');
+    expect(getConnector('plugin')?.id).toBe('plugin');
+
+    const rotateRes = await fetch(`${baseUrl}/api/connectors/plugin`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ rotateSecret: true }),
+    });
+    expect(rotateRes.status, await rotateRes.clone().text()).toBe(200);
+    const rotatedBody = await json(rotateRes);
+    expect(rotatedBody.secret).toBeTruthy();
+    expect(rotatedBody.webhookUrl).toContain('/webhook/plugin/');
+
+    // Uppercase persisted id is maintained under its exact id as well.
+    upsertConnector({
+      ...(getConnector('plugin') as any),
+      id: 'PLUGIN',
+      name: 'Upper Before',
+    });
+    const upperPut = await fetch(`${baseUrl}/api/connectors/PLUGIN`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Upper After' }),
+    });
+    expect(upperPut.status, await upperPut.clone().text()).toBe(200);
+    expect(getConnector('PLUGIN')?.name).toBe('Upper After');
+
+    // Creates/renames onto the reserved id remain blocked.
+    const createRes = await fetch(`${baseUrl}/api/connectors`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id: 'plugin',
+        name: 'New attempt',
+        target: { mode: 'fixed', kind: 'turn', botId: 'app1', chatId: 'oc_1' },
+      }),
+    });
+    expect(createRes.status).toBe(400);
+    expect(await json(createRes)).toMatchObject({ ok: false, error: 'reserved_connector_id' });
+  });
+
   it('rejects new workflow connectors without retaining a connector or generated secret', async () => {
     const res = await fetch(`${baseUrl}/api/connectors`, {
       method: 'POST',
@@ -104,6 +205,30 @@ describe('connector-api write routes', () => {
     });
     expect((await json(await fetch(`${baseUrl}/api/connectors`))).connectors).toEqual([]);
     expect((await json(await fetch(`${baseUrl}/api/webhook-secrets`))).secrets).toEqual([]);
+  });
+
+  it('stores, preserves and clears the entry agent for one connector', async () => {
+    const agent = { kind: 'cli', selectionKey: 'traex' };
+    const save = (url: string, method: string, body: unknown) => fetch(url, {
+      method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const created = await json(await save(`${baseUrl}/api/connectors`, 'POST', {
+      name: 'Deploy', target: { kind: 'turn', mode: 'dynamic', botId: 'app1', agent: { kind: 'cli', selectionKey: ' traecli ' } },
+    }));
+    expect(created.connector.target.agent).toEqual(agent);
+    const url = `${baseUrl}/api/connectors/${created.connector.id}`;
+    expect((await json(await save(url, 'PUT', { name: 'Deployments' }))).connector.target.agent).toEqual(agent);
+    const invalid = await save(url, 'PUT', { target: { agent: { kind: 'cli', selectionKey: 'unknown-cli' } } });
+    expect(invalid.status).toBe(400);
+    expect((await json(await fetch(url))).connector.target.agent).toEqual(agent);
+    const weighted = { kind: 'weighted', candidates: [{ agent, weight: 2 }], groups: [
+      { chatId: 'oc_ops', candidates: [{ agent: { kind: 'cli', selectionKey: 'codex' }, weight: 3 }] },
+    ] };
+    expect((await json(await save(url, 'PUT', { target: { agent: weighted } }))).connector.target.agent).toEqual(weighted);
+    const badGroup = { chatId: 'oc_ops', candidates: [{ agent: { kind: 'template', agentId: 'ag_deleted' }, weight: 1 }] };
+    expect((await save(url, 'PUT', { target: { agent: { ...weighted, groups: [badGroup] } } })).status).toBe(400);
+    expect((await json(await save(url, 'PUT', { enabled: false }))).connector.target.agent).toEqual(weighted);
+    expect((await json(await save(url, 'PUT', { target: { agent: null } }))).connector.target.agent).toBeUndefined();
   });
 
   it('does not allow an existing turn connector to become a workflow connector', async () => {
@@ -168,6 +293,53 @@ describe('connector-api write routes', () => {
     }));
     expect(toggled.connector.enabled).toBe(false);
     expect(toggled.connector.target).toEqual(legacy.target);
+  });
+
+  it('rejects hiding thinking on a legacy workflow connector without changing its definition', async () => {
+    const legacy = await seedLegacyWorkflowConnector();
+    const path = `${baseUrl}/api/connectors/${encodeURIComponent(legacy.id)}`;
+    const rejected = await fetch(path, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ hideThinking: true, name: 'Should not be persisted' }),
+    });
+    expect(rejected.status).toBe(400);
+    expect(await json(rejected)).toMatchObject({ ok: false, error: 'hide_thinking_requires_turn_target' });
+    const { connectors } = await json(await fetch(`${baseUrl}/api/connectors`));
+    const persisted = connectors.find((connector: { id: string }) => connector.id === legacy.id);
+    expect(persisted).toMatchObject({ name: legacy.name, target: legacy.target });
+    expect(persisted.hideThinking).toBeUndefined();
+  });
+
+  it('preserves server-side logging fields omitted by a connector editor', async () => {
+    const loggingPolicy = { storePayload: false, storeHeaders: false, retentionDays: 3 };
+    const send = (method: string, route: string, body: unknown) => fetch(`${baseUrl}${route}`, {
+      method,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const creation = await send('POST', '/api/connectors', {
+      name: 'Release reports',
+      target: { mode: 'dynamic', kind: 'turn', botId: 'app1' },
+      loggingPolicy,
+    });
+    expect(creation.status).toBe(201);
+    const { connector } = await json(creation);
+    const path = `/api/connectors/${encodeURIComponent(connector.id)}`;
+    const renamed = await send('PUT', path, { name: 'Release alerts' });
+    expect(await json(renamed)).toMatchObject({ ok: true, connector: { name: 'Release alerts', loggingPolicy } });
+    const updated = await send('PUT', path, { loggingPolicy: { storePayload: true } });
+    expect(await json(updated)).toMatchObject({ ok: true, connector: { loggingPolicy: { ...loggingPolicy, storePayload: true } } });
+    const defaultCreation = await send('POST', '/api/connectors', {
+      name: 'Body logging disabled',
+      target: { mode: 'dynamic', kind: 'turn', botId: 'app1' },
+      loggingPolicy: { storePayload: false },
+    });
+    expect(defaultCreation.status).toBe(201);
+    const defaults = await json(defaultCreation);
+    const inventory = await json(await fetch(`${baseUrl}/api/connectors`));
+    expect(inventory.connectors.find((row: { id: string }) => row.id === defaults.connector.id)?.loggingPolicy)
+      .toEqual({ storePayload: false, storeHeaders: true, retentionDays: 14 });
   });
 
   it('creates a connector with a generated one-time secret, then lists it without plaintext', async () => {
@@ -256,6 +428,25 @@ describe('connector-api write routes', () => {
       body: JSON.stringify({ topicMessage: { mode: 'default' } }),
     }));
     expect(defaulted.connector.topicMessage).toEqual({ mode: 'default' });
+  });
+
+  it('edits native thinking visibility independently of other webhook settings', async () => {
+    const headers = { 'content-type': 'application/json' };
+    const created = await json(await fetch(`${baseUrl}/api/connectors`, {
+      method: 'POST', headers, body: JSON.stringify({
+        name: 'Heartbeat', target: { mode: 'fixed', kind: 'turn', botId: 'app1', chatId: 'oc_1' }, hideThinking: true,
+      }),
+    }));
+    expect(created.connector.hideThinking).toBe(true);
+    expect(created.connector.suppressFinalOutput).toBeUndefined();
+
+    const path = `${baseUrl}/api/connectors/${encodeURIComponent(created.connector.id)}`;
+    const updated = await json(await fetch(path, { method: 'PUT', headers, body: JSON.stringify({ name: 'Hourly heartbeat' }) }));
+    expect(updated.connector.hideThinking).toBe(true);
+    const invalid = await fetch(path, { method: 'PUT', headers, body: JSON.stringify({ hideThinking: 'false' }) });
+    expect(invalid.status).toBe(400);
+    const cleared = await json(await fetch(path, { method: 'PUT', headers, body: JSON.stringify({ hideThinking: false }) }));
+    expect(cleared.connector.hideThinking).toBeUndefined();
   });
 
   it('round-trips a trusted topic template and its allowlisted field extractors', async () => {

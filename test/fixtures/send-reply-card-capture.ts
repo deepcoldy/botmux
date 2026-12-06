@@ -80,6 +80,7 @@ if (stubbedLargeUpload) {
 
 const topicLookups = new Map<string, number>();
 let providerMessageSequence = 0;
+let providerFileUploadSequence = 0;
 
 (defaultHttpInstance as any).defaults.adapter = async (config: any) => {
   const url = new URL(config.url, 'https://open.feishu.cn');
@@ -97,16 +98,40 @@ let providerMessageSequence = 0;
   if (url.pathname.includes('/auth/')) {
     data = { code: 0, tenant_access_token: 'test-token', expire: 7200 };
   } else if (url.pathname.includes('/im/v1/files')) {
+    providerFileUploadSequence += 1;
+    const failedSequence = Number(process.env.BOTMUX_TEST_FAIL_FILE_UPLOAD_SEQUENCE);
     data = process.env.BOTMUX_TEST_FAIL_FILE_UPLOAD === '1'
+      || (Number.isSafeInteger(failedSequence) && failedSequence > 0 && providerFileUploadSequence === failedSequence)
       ? { code: 99991400, msg: 'upload rejected by test' }
       : { code: 0, data: { file_key: 'file_test_upload' } };
   } else if (url.pathname.includes('/im/v1/images') && process.env.BOTMUX_TEST_ALLOW_IMAGE_UPLOAD === '1') {
+    // `<appId>:<sessionId>:<status>`: another process flips that session row
+    // while this send is still awaiting its image upload.
+    const flip = process.env.BOTMUX_TEST_IMAGE_UPLOAD_SESSION_STATUS?.split(':');
+    if (flip?.length === 3) {
+      const { mutatePersistedSessionRow } = await import('../helpers/session-store-disk.js');
+      mutatePersistedSessionRow(process.env.SESSION_DATA_DIR!, flip[0]!, flip[1]!, row => { row.status = flip[2]; });
+    }
     data = { code: 0, data: { image_key: 'img_test_upload' } };
   } else if (url.pathname.includes('/im/v1/messages') && ['POST', 'PATCH'].includes(method)) {
     const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
     console.log('CAPTURE_REPLY=' + JSON.stringify({ method, path: url.pathname, body }));
     data = { code: 0, data: { message_id: process.env.BOTMUX_TEST_DISTINCT_MESSAGE_IDS === '1'
       ? `om_sent_${++providerMessageSequence}` : 'om_separate_message' } };
+  } else if (url.pathname.includes('/cardkit/') && process.env.BOTMUX_TEST_CARD_COMMAND === '1') {
+    const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
+    console.log('CAPTURE_CARD=' + JSON.stringify({ method, path: url.pathname, body }));
+    data = method === 'POST' && body?.message_id
+      ? { code: 0, data: { card_id: `card_${body.message_id}` } }
+      : { code: 0, data: {} };
+  } else if (url.pathname.includes('/im/v1/messages/') && method === 'DELETE'
+    && process.env.BOTMUX_TEST_CARD_COMMAND === '1') {
+    data = { code: 0, data: {} };
+  } else if (url.pathname.includes('/im/v1/messages/') && method === 'GET'
+    && process.env.BOTMUX_TEST_CARD_COMMAND === '1') {
+    const messageId = url.pathname.split('/').at(-1)!;
+    data = { code: 0, data: { items: [{ message_id: messageId, chat_id: 'oc_card', root_id: 'om_root',
+      msg_type: 'interactive', deleted: false, body: { content: '{}' } }] } };
   } else if (url.pathname.includes('/cardkit/v1/cards/') && method === 'PUT') {
     const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
     console.log('CAPTURE_REPLY=' + JSON.stringify({ method, path: url.pathname, body }));
@@ -144,6 +169,10 @@ let providerMessageSequence = 0;
     const threadId = process.env.BOTMUX_TEST_THREAD_ID;
     data = { code: 0, data: { items: [{ message_id: 'om_turn', body: { content: '{"text":"hello"}' },
       ...(threadId ? { thread_id: threadId } : {}) }] } };
+  } else if (url.pathname.includes('/members/bots')) {
+    // The synthetic chat has no live bot-membership rows; bot identity in the
+    // send tests is seeded through bots-info / the app-scoped cross-ref file.
+    data = { code: 0, data: { items: [] } };
   } else if (url.pathname.includes('/im/v1/chats/')) {
     data = { code: 0, data: { chat_mode: 'group', chat_type: 'private' } };
   } else {
@@ -151,6 +180,32 @@ let providerMessageSequence = 0;
   }
   return { data, status: 200, statusText: 'OK', headers: {}, config };
 };
+if (process.env.BOTMUX_TEST_DUTY_PUBLICATION_IPC === '1') {
+  __setLoopbackTransportForTests(async (url, init) => {
+    const target = new URL(url);
+    if (!target.pathname.endsWith('/duty-publication')) throw new Error(`Unexpected duty IPC route: ${target.pathname}`);
+    const body = typeof init.body === 'string' ? JSON.parse(init.body) : {};
+    console.log('CAPTURE_DUTY_IPC=' + JSON.stringify({ path: target.pathname, body }));
+    const session = {
+      larkAppId: process.env.BOTMUX_LARK_APP_ID!, sessionId: process.env.BOTMUX_SESSION_ID!,
+      cliId: 'claude-code', chatId: 'oc_test',
+    } as any;
+    const {
+      recordAgentGuidancePublication,
+      recordAgentGuidancePublicationAttempt,
+    } = await import('../../src/services/private-guidance.js');
+    if (body.op === 'begin') {
+      const result = recordAgentGuidancePublicationAttempt(process.env.SESSION_DATA_DIR!, session, body.expectedTurnId, {
+        uuid: body.uuid, textHash: body.textHash, source: 'agent',
+      });
+      return new Response(JSON.stringify(result.found ? { ok: true, published: result.published } : { ok: false, error: 'not_found' }), {
+        status: result.found ? 200 : 404, headers: { 'content-type': 'application/json' },
+      });
+    }
+    const recorded = recordAgentGuidancePublication(process.env.SESSION_DATA_DIR!, session, body.expectedTurnId, body.messageId, body.uuid);
+    return new Response(JSON.stringify({ ok: recorded }), { status: recorded ? 200 : 404, headers: { 'content-type': 'application/json' } });
+  });
+}
 if (process.env.BOTMUX_TEST_DURABLE_SEND === '1' || process.env.BOTMUX_TEST_LINK_REF_URL) {
   __setLoopbackTransportForTests(async (url, init) => {
     const target = new URL(url);

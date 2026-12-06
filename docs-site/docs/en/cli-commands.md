@@ -30,7 +30,7 @@ botmux setup
 
 Opens an interactive UI to configure for the first time, or add, edit, or delete bots. By default it signs in with a Lark QR scan and creates the app, grants permissions, sets the redirect, and publishes a version for you. Add `--no-open-platform-auto` to skip the automatic Open Platform setup.
 
-### Scripted setup (no interactive UI)
+### Scripted setup (no interactive UI) {#scripted-setup}
 
 Good for scripts or for letting an AI do it:
 
@@ -44,6 +44,31 @@ Good for scripts or for letting an AI do it:
 | `botmux setup remove <process name\|AppID> --yes` | Delete a bot |
 
 `--allowed-users` is the bot owner. When creating a new app, use a **full email, phone number, or a union_id starting with `on_`**, not an open_id starting with `ou_`: an open_id is valid only in the Lark app that issued it, and the new app doesn't exist yet, so it can't have a valid open_id. See `botmux setup help` for every field.
+
+To use botmux only on this machine without connecting Lark, create a local bot:
+
+```bash
+botmux setup add --local --name lab --cli codex --default-working-dir ~ --json
+```
+
+You can also choose “Local only” in Dashboard → Add bot. This path needs neither a QR scan nor a Lark App ID / secret. The `local_*` id saved in `bots.json` is a stable local identity, not a Lark app id. `--name`, `--cli`, `--default-working-dir`, and `--json` are optional; see `botmux setup help` for every option.
+
+#### Add permissions beyond the built-in list {#extra-scopes}
+
+Pass `--extra-scopes-file <json>` during scripted setup (Feishu tenants only; on Lark, add the scopes manually in the developer console):
+
+```bash
+botmux setup add --create-app --allowed-users <email> --extra-scopes-file ./scopes.json
+botmux setup configure <process-name|AppID> --extra-scopes-file ./scopes.json
+```
+
+The file uses the `lark-scopes.json` shape (`{"scopes":{"tenant":[],"user":[]}}`). `{"scopes":[{"scope":"x:y"}]}` is also accepted, but every entry in that form is requested as a user scope; use `{"scopes":{"tenant":["x:y"]}}` for tenant scopes. Scopes missing from the tenant catalog (including scopes that only exist for the other identity type) are skipped and listed in the result instead of failing the run.
+
+The file path is saved on the bot, so later `configure` runs reuse it. If the saved file can't be read, setup warns and continues with the built-in list. Clear it with:
+
+```bash
+botmux setup configure <process-name|AppID> --extra-scopes-file -
+```
 
 ### Clone a bot
 
@@ -103,7 +128,7 @@ Common `botmux logs` options:
 
 `start` / `restart` also accept `--companion-secret-file <absolute path> --companion-bot <appId>`. Passing both enables a closed local API for one isolated test bot; see [Local Companion API](/en/companion-api).
 
-## Upgrade
+## Upgrade {#upgrade}
 
 ```bash
 botmux upgrade            # Upgrade to the latest stable release (alias: botmux update)
@@ -112,6 +137,8 @@ botmux upgrade 3.28.0     # Install a specific version
 ```
 
 When it finishes, run `botmux restart` as prompted to load the new version. If you run botmux from a source checkout, `upgrade` does `git pull` + rebuild + restart instead. On releases older than v3.18.0, upgrade with the curl install script instead; see [FAQ · How do I upgrade?](/en/faq#how-do-i-upgrade).
+
+For source installs, Dashboard → Settings → Version & Updates also supports a normal update and a force update that previews local changes, asks for confirmation, and creates a Git backup before overwriting them. Force updates remove local customizations from the current source tree. See the repository's [source update and recovery notes](https://github.com/deepcoldy/botmux/blob/master/docs/local-source-update.md) (Chinese) for recovery steps and safety limits.
 
 ## Manage sessions
 
@@ -123,12 +150,14 @@ botmux list --plain  # Plain-text table for scripts / pipes
 botmux list --json   # JSON output
 ```
 
+When a relevant bot still has a legacy JSON store awaiting SQLite migration, `--json` includes `partial: true` and `reason: "unmigrated_store"`. Readable active sessions stay in `sessions`. If none are visible, this incomplete result exits with code 1.
+
 Keys in the interactive list:
 
 | Key | Action |
 |------|------|
 | `↑` / `↓` (or `k` / `j`) | Select a session |
-| `Enter` | Attach to the managed tmux / ZMX terminal; a suspended session is resumed first |
+| `Enter` | Attach to the managed tmux / ZMX / hc terminal; a suspended session is resumed first |
 | `d` (or `x`) | Delete the selected session (press `y` to confirm) |
 | `q` / `Esc` | Quit |
 
@@ -141,7 +170,7 @@ Keys in the interactive list:
 | `botmux delete <id>` | Close a session (aliases `del` / `rm`). The first few characters of the ID are enough; if several match, you'll be asked for a longer prefix |
 | `botmux delete all` | Close all active sessions |
 | `botmux delete stopped` | Clean up zombie sessions whose process has exited (suspended sessions that can still resume are left alone) |
-| `botmux resume <id>` | Resume a closed session and relaunch the CLI with its previous context (local sessions relaunch when the next message arrives) |
+| `botmux resume <id>` | Reactivate a closed topic. The local CLI starts on the next message. The receipt indicates when it must start a fresh conversation without the old context or when remote recovery is still starting. |
 | `botmux suspend <id\|all>` | Suspend a session: the CLI process ends, but the session stays, and the next message picks up the context |
 | `botmux suspend --bot <appId>` | Suspend all sessions of one bot |
 | `botmux suspend --isolated` | Suspend sessions of every bot with read isolation. Use after updating CLI login credentials; the next launch syncs the new credentials |
@@ -175,7 +204,7 @@ Gets a writable Web terminal for a session. The link isn't printed in the termin
 
 ## Post a message from a host shell
 
-CI jobs, alerting systems, and external agents can use `botmux post` to deliver text they already have. Select a running bot by App ID and provide a destination. The command needs no session ID and starts no AI session.
+CI jobs, alerting systems, and external agents can use `botmux post` to deliver plain text or a custom Lark card. Select a running bot by App ID and provide a destination. The command needs no session ID and starts no AI session.
 
 ```bash
 botmux post --bot cli_xxx --chat-id oc_xxx --request-id build_12345 --text "Build complete"
@@ -183,11 +212,60 @@ botmux post --bot cli_xxx --chat-id oc_xxx --into om_xxx --text-file ./result.tx
 printf '%s\n' "Manual action required" | botmux post --bot cli_xxx --user-open-id ou_xxx --text-file -
 ```
 
-Run the command in a trusted host shell with access to the local Botmux daemon. The bot must already be in the group. For a topic, supply its group ID and root message ID (`om_…`). For a direct message, use the recipient's `open_id` in the sending bot's app scope. Lark must allow that bot to reach the recipient. Use `--text` or `--text-file` for up to 8192 UTF-8 bytes.
+### Option reference
+
+Run in a trusted host shell with access to the local daemon. Supply each option once. Run `botmux post --help` (or `-h`) to check the installed version.
+
+| Option | Usage |
+| --- | --- |
+| `--bot cli_…` | Required. Select a running bot with Lark messaging enabled. |
+| `--chat-id oc_…` | Post to a group the bot has joined. |
+| `--into om_…` | With `--chat-id`, reply in a topic in that group. Supply its root message ID. |
+| `--user-open-id ou_…` | Send a DM. Choose either a DM or a group destination. Use the recipient’s open_id in the sending app’s scope. Lark must allow the bot to reach them. |
+| `--text` / `--text-file` | Choose one to send literal text. Files use UTF-8, and path `-` reads stdin. Newlines are preserved. The body must contain a non-whitespace character. |
+| `--card-file` / `--card-json` | Send card JSON from a file or an inline argument. Choose one card or text input per post. |
+| `--request-id` | Optional stable event ID for deduplication. Each invocation generates a new ID if omitted. |
+| `--urgent` / `--urgent-user` | Request an urgent notification after delivery. See channels and recipients below. |
+| `--recall-after` | Optional delay before recall, in whole seconds from 1 to 600. |
+
+### Send a card
+
+Choose one input per post: `--text`, `--text-file`, `--card-file`, or `--card-json`. Groups, topics, and DMs all support cards. The examples below show inline JSON and file input.
+
+```bash
+botmux post --bot cli_xxx --user-open-id ou_xxx --card-json '{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"**Build complete**"}]}}'
+
+printf '%s\n' '{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"**Build complete**"}]}}' > card.json
+botmux post --bot cli_xxx --chat-id oc_xxx --into om_xxx --card-file ./card.json
+```
+
+Both text and card inputs accept up to 8192 UTF-8 bytes. Cards use the same JSON format as `send`, including display elements and URL buttons. Callback buttons are rejected. Passing JSON via `--text` sends it as literal text. After a timeout, check `retryable` and retry with the same destination, request ID, card content, and message type. Changing the card or switching between text and a card with the same ID returns `request_conflict`.
+
+### Urgent notifications and timed recall
+
+```bash
+botmux post --bot cli_xxx --chat-id oc_xxx --into om_xxx --text "Please acknowledge" --urgent app --urgent-user ou_one,ou_two
+botmux post --bot cli_xxx --user-open-id ou_xxx --text "Check the build" --urgent phone
+botmux post --bot cli_xxx --chat-id oc_xxx --text "Temporary notice" --recall-after 60
+```
+
+Choose in-app (`app`), text message (`sms`), or telephone (`phone`). SMS and phone consume tenant quota. Group and topic posts require `--urgent-user`. DMs default to the DM recipient. To specify recipients explicitly, pass 1–20 comma-separated open_ids together with `--urgent`.
+
+Urgent notifications and recall follow the primary delivery. Check `urgent.sent` to confirm the notification. If it fails, the message has already been delivered and `urgent.error` gives the reason. Replays skip the notification and set `urgent.skippedReplay: true`. The optional `recallScheduledSec` confirms that recall was scheduled. The timer is held in daemon memory, is lost on restart, and is scheduled only once.
+
+### Receipts and retries
 
 `--bot` accepts a Feishu App ID starting with `cli_`. CI and alerting systems should pass a stable event ID with `--request-id` (8–64 letters, digits, underscores or hyphens). The CLI generates an ID when omitted. A successful JSON receipt on stdout includes `requestId`, `messageId`, `replayed`, the bot and the destination. Group posts share deduplication records with the request-bound group API.
 
 Invalid arguments exit with status 2. Delivery errors exit with status 1 and a JSON error on stderr. A timeout, interrupted connection or unverifiable receipt returns `outcome_unknown`; the message may already be visible. When `retryable` is true, retry within 50 minutes of the first attempt using the same bot, destination, text and request ID. An unresolved attempt past that window returns `retryable: false` and needs manual verification. Reusing the ID with different text returns `request_conflict`. While a definite first rejection is retained, retrying the original text replays that `send_failed`. Use a new request ID for corrected text. Completed requests replay the original message ID for as long as their record is retained in the bounded archive.
+
+Success exits with status 0. Example DM receipt with an in-app urgent notification and scheduled recall:
+
+```json
+{"ok":true,"larkAppId":"cli_xxx","userOpenId":"ou_xxx","messageId":"om_sent","requestId":"build_12345","replayed":false,"urgent":{"mode":"app","sent":true},"recallScheduledSec":60}
+```
+
+For `daemon_offline`, check that the selected bot is running. For `daemon_post_unsupported`, upgrade the daemon to a version with the post endpoint. For `bot_not_in_chat`, `topic_not_visible`, or `topic_chat_mismatch`, verify membership, the topic root, and its group. The CLI writes error JSON to stderr and may include a Lark business error code in `providerCode`.
 
 ## Dashboard login link
 
@@ -198,7 +276,7 @@ botmux dashboard rotate    # Issue a new token; the old link stops working
 
 See [Dashboard](/en/dashboard) for what it can do.
 
-## Start on boot
+## Start on boot {#autostart}
 
 ```bash
 botmux autostart enable   # Register start-on-boot (no sudo needed)
@@ -251,7 +329,7 @@ When run inside a botmux session, these commands detect the current session and 
 | `botmux slash "/command"` | Once the CLI is idle, inject one native slash command (such as `/compact`) into this session's CLI; see the notes below |
 | `botmux preview <port>` | Register a local web service started in the session, so you can preview it after signing in to the Dashboard without exposing the local address |
 | `botmux role switch <role dir>` | Switch the current topic to a role (the directory must be under `~/botmux-roles`); see [Roles](/en/roles) |
-| `botmux skill list` / `skill show <name>` | List / read available skill instructions |
+| `botmux skill list [--json]` / `skill show <name>` | List (optionally as JSON) / read available skill instructions |
 
 `botmux slash` **rejects everything by default**. First set `tuiSlashAllow` for the bot in [bots.json](/en/bots-json), listing the command names allowed, for example `["/compact"]` (case-insensitive; the leading `/` is optional). Also:
 

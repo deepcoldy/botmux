@@ -57,9 +57,10 @@ Frequently used buttons sit on the card's main row. The low-frequency buttons ma
 | 🗜️ Compact | Send `/compact` to the CLI to compress context (shown only when the CLI supports it) |
 | ⏲️ Idle auto-compact: on/off | More Actions. Compact automatically after the session sits idle, same as [`/idlecompact`](/en/slash-commands) |
 | ⏹ Stop | Interrupt the current turn (same as ^C); the session stays. Only shown while the turn is still running |
-| ❌ Close Session | Close the session; adopted sessions show "⏏ Disconnect" here |
+| 🔄 Restart | Restart the CLI process while preserving session context, same as `/restart`. Hidden for adopted and remote sessions |
+| ❌ Close Session | Close the session; adopted sessions show "⏏ Disconnect" here. Admins can close any session; talk-only users can close the **topics they opened themselves** (per-topic direct messages included) |
 | 🔁 Retry Last Task | Appears when the quota recovers and the status becomes "Ready to retry" |
-| Reasoning effort dropdown | Codex sessions (tmux backend, no sandbox, not using RPC input) can change reasoning effort while running; it applies from the next turn |
+| Reasoning effort dropdown | Codex sessions (tmux backend, no sandbox, not using RPC input) can change reasoning effort while running; it applies from the next turn. For managed local Claude Code sessions, saves made while idle or suspended apply after the next restart or cold resume. `CLAUDE_CODE_EFFORT_LEVEL` and startup commands that set `/effort` take precedence |
 
 You can hide buttons you don't need in the Dashboard (see "Hiding card buttons" below).
 
@@ -68,13 +69,12 @@ You can hide buttons you don't need in the Dashboard (see "Hiding card buttons" 
 **You don't have to wait for it to finish.** With output shown, tap "⌨️ Terminal Keys ▾" and a set of terminal keys appears at the bottom of the card: × (Esc), ^C, ⇥ (Tab), ␣ (Space), ↵ (Enter), arrow keys, ▲ half page up, ▼ half page down. Tapping × presses Esc in the terminal; after interrupting, just send a new instruction.
 
 - The terminal keys are only available when **output is shown**, and remote backends (Riff / Mojo) don't have them. They start hidden; once you show them, later cards of the same session keep them shown until you hide them again.
-- By default, messages you send while a turn is running are queued and fed in after it ends. To correct course immediately, tap × (Esc) or ⏹ Stop first.
+- A message you send while a turn is running: CLIs that accept input while busy (such as Claude Code and Codex) may fold it into that turn, ZCode switches to the new message, and other CLIs feed it in after the turn ends; messages from other bots always wait for the turn to end. To correct course immediately, tap × (Esc) or ⏹ Stop first.
 
 ### Card lifecycle
 
 - **A new card each turn**: the previous card freezes as an archive, so history stays easy to follow. After a session is moved to another chat with [`/relay`](/en/relay), the original card also freezes and loses its buttons.
 - **Resumable after close**: the close card has a "▶️ Resume Session" button. When the CLI supports native resume, it also shows the native command (e.g. `claude --resume <id>`) for manual recovery.
-- Management buttons such as "🔄 Restart" live on the session card, not on each turn's status card.
 
 ## Cards that need a click from you
 
@@ -92,22 +92,24 @@ To open a new worktree from a repo, use the "🌿 Open a repo as a new worktree"
 
 ### AI question cards
 
-When the agent asks with `botmux ask`, or Claude Code / Codex asks a question on its own, a question card appears in the chat. Its "Can answer" field tells you who can answer.
+When the agent asks with `botmux ask`, or Claude Code / Codex asks a question on its own, a question card appears in the chat, titled "N questions need your answer". Each question has its own grey block with a small label for its kind ("Single choice · pick one" / "Multiple choice · pick any"), one row with a checkbox per option, and each option's description in grey under its label. The last small line shows the deadline and who can answer.
 
 | What you see | What to do |
 |--------------|------------|
-| Single / multiple choice | Press an option; for multi-select pick as many as you like, then press "Submit". Submitting with nothing selected needs a second "Confirm empty submit" |
-| Several questions on one card | Each is labeled "Question 1", "Question 2", ...; answer them all, then "Submit" once |
+| Single / multiple choice | Tick options (ticking stays in your client until you submit), then press "Submit" at the bottom once for the whole card. A single-choice question takes one tick; submitting a multi-choice card with nothing ticked needs a second "Confirm empty submit" |
+| A pop-up after "Submit" | Your ticks and text are still on the card: fix the question it names (more than one tick on a single choice, or a required question left empty), then press "Submit" again |
+| "Single choice · tap to submit" | With one single-choice question, no own-answer box and no preselection, tapping a row submits that option right away; there is no "Submit" button |
+| Green "Recommended" tag | The asker's recommended option (a trailing "(Recommended)" / 「（推荐）」 in its label becomes this tag); it is only a hint |
+| Options already ticked | These are the asker's defaults, only a draft. Nothing counts as an answer until you press "Submit", and you can change them |
+| "Add a note, or write your own answer if none fits" | Most questions have this box under their options (unless the asker turned it off, or the card has text / number fields). With options ticked, what you write is a note on that question and goes to the asker with them; with nothing ticked, it is that question's answer. Up to 1000 characters per question, 2000 per card |
 | Text / number fields | Fill them in; required fields can't be blank, and numbers must stay within any given range |
-| Options already selected | These are the asker's recommended defaults, only a draft. Nothing counts as an answer until you press "Submit", and you can change them |
-| "Other / custom answer" | Most questions have their own input box (unless the asker turned it off, or the card has text / number fields). Write your own answer when no option fits; it replaces only that question. Up to 1000 characters per question, 2000 per card |
-| "Can answer" @-mentions one person | The asker named an answerer with `--answerer`, and only that person can submit (questions routed in from another app show "designated member only" instead). It only limits who can answer; it is not a business approval |
+| The small line @-mentions one person | The asker named an answerer with `--answerer`, and only that person can submit (questions routed in from another app show "only the designated member may answer" instead). It only limits who can answer; it is not a business approval |
 
-Without a designated answerer, anyone in the chat who can talk to the bot can answer. If no option fits, you can also just reply in the topic with text. See [CLI commands](/en/cli-commands) for the flags.
+After you submit, the card turns green ("Submitted") and lists what you chose or wrote under each question with ✓ (a note on its own "Note: …" line) and who submitted it; a timed-out or invalidated card turns grey and still shows the questions. Without a designated answerer, anyone in the chat who can talk to the bot can answer. If no option fits, you can also just reply in the topic with text. When an ask has so many questions and options that checkboxes no longer fit on one card, the card only lists them; reply with your answer in the chat. See [CLI commands](/en/cli-commands) for the flags.
 
 ### Terminal permission card (Claude Code)
 
-Some Claude Code actions pop a confirmation dialog in the terminal, for example a risky `rm` caught by a built-in safety check, which appears even when permission prompts are skipped. Lark can't see that dialog, so the session would hang. Botmux turns it into a question card showing the tool name and the command or file path, with buttons labeled 「允许执行」 (allow) and 「拒绝」 (deny). The card text and buttons are currently Chinese only.
+Some Claude Code actions pop a confirmation dialog in the terminal, for example a risky `rm` caught by a built-in safety check, which appears even when permission prompts are skipped. Lark can't see that dialog, so the session would hang. Botmux turns it into a question card showing the tool name and the command or file path, with two options, 「允许执行」 (allow) and 「拒绝」 (deny); tapping a row submits it. The option labels are currently Chinese only.
 
 - Allow lets Claude run it; deny tells Claude no, and it continues another way.
 - It **waits 10 minutes by default**. If no one presses anything, it counts as denied and Claude is told it timed out.
@@ -149,9 +151,9 @@ Want only one card? Choose dynamic single card and turn off "**Show a separate s
 
 ### Questions (Ask) live in the card too
 
-`botmux ask` in the same turn, and Claude Code / Codex questions, open right inside the reply card with a "Waiting for your response" title. Once answered, timed out or expired, they fold into the process; multiple questions show one after another without overwriting each other. Multi-select, text answers and answering from the Dashboard all work as usual.
+`botmux ask` in the same turn, and Claude Code / Codex questions, open right inside the reply card with a "Waiting for your response" title when one click answers them (a single single-choice question with no default pick and no box for your own answer, such as a permission confirmation) or when they are answered by a chat reply. Once answered, timed out or expired, they fold into the process; multiple questions show one after another without overwriting each other.
 
-Large forms with more than 16 options or question content over 3000 bytes are still sent as separate cards. Approval / authorization cards are also sent separately.
+Questions you tick or fill in and then Submit (multi-select, default picks, a note or your own answer, several questions at once, input forms) are sent as separate cards: the reply card is redrawn as the turn runs, and inside it your unsubmitted ticks and notes would be wiped. Large forms with more than 16 options or question content over 3000 bytes are also sent as separate cards. Approval / authorization cards are also sent separately.
 
 ### Working with `botmux send`
 
@@ -195,6 +197,38 @@ Toggle each one under "Live card buttons" in the Dashboard, or:
 
 Values: `output` (show output, export text, refresh), `terminal`, `writeLink`, `compact` (including idle auto-compact), `stop`, `close`. `/botconfig unset hiddenStreamingCardButtons` shows them all again.
 
+### Command buttons
+
+The live card of a Claude Code session can carry up to 4 extra buttons. Clicking one is the same as typing a fixed slash command into the session. Configure them in `bots.json`, or with `/botconfig set streamingCardCommandButtons <JSON>`:
+
+```json
+"streamingCardCommandButtons": [
+  { "label": "📊 Context", "command": "/context" }
+]
+```
+
+- The buttons sit before **Close session**. The card only carries each button's position and fingerprint; the command is read from the current configuration when clicked, so after a configuration change an old card asks you to use the latest one.
+- A click while the session is idle is sent at once. A click while a turn is running, or right after a slash command that has not finished yet, is queued and sent once the session is free. One click per session is queued; a newer click replaces an older one, and a double click runs the command twice, the second only after the first has finished. The queue lives in memory and is lost when the daemon restarts.
+- A command counts as finished once the CLI has reported starting it and is back at its prompt, or once it has ended in failure. In two cases a queued click can go out before the command before it has finished: a slash command typed while a turn is still running, which the CLI takes and runs only after that turn; and a command the CLI holds back for more than a few seconds before starting it, for example behind an earlier local command still running. The CLI still runs them in order, but the earlier command's output goes into the click's reply.
+- If, while queued, the session switches to another conversation, the buttons change, the clicker loses operate permission, or the CLI does not accept the command, it is not sent and the session gets a short note. A reload that keeps the conversation (such as `/restart`) does not drop it.
+- The command is typed into the CLI as is: botmux's own commands (such as `/close` or `/restart`) are not run, and a command that opens a picker (such as `/model` without arguments) stops at the picker, so give it its arguments.
+- Shown only on local Claude Code sessions that botmux launched itself, not on adopted terminals, remote backends or headless sessions. Like **Close session**, the buttons need operate permission.
+- Without configuration there are no buttons and the card is unchanged.
+- The advisor has its own switch and needs no entry here; see **Advisor button** below.
+
+### Advisor button
+
+With `claudeAdvisorButton` on (**Advisor button** under the Dashboard's live card buttons, or `/botconfig set claudeAdvisorButton on`), the live card of a Claude Code session gets a **🧠 Advisor** button that types `/advisor <model>` into the session. Set the model with `claudeAdvisorButtonModel`, for example `/botconfig set claudeAdvisorButtonModel fable`; the default is `opus`. Off by default, and without it there is no such button.
+
+- Sending, queueing and permission work as for the command buttons above; it does not count toward their 4.
+- Once Claude Code reports `Advisor set to <model>`, a line under the buttons says **🧠 Advisor on: <model>**. When Claude Code saves the pick but will not use it yet (for example the main model does not support an advisor, or the advisor is less capable than the main model), the line shows Claude Code's own message instead. A refused command (a mistyped model name, say) shows Claude Code's message too, until the next `/advisor`; the advisor setting itself is unchanged. After `/advisor off` the line goes away. An `/advisor` sent by hand from IM updates the line too; one run straight in the terminal, including the picker, shows at the card's next refresh.
+- The line only reflects an `/advisor` recorded in this session. Claude Code saves the `/advisor` pick as its default, so later sessions start with the advisor on but without the line until the button is clicked there; after `/clear` the line goes away while the advisor stays on. When the card reads the session record afresh, after a daemon restart for example, it looks for the latest `/advisor` at most 64 MB back from the end; in a long conversation with more written since, the line goes away until the button is clicked again.
+- Because `/advisor` changes Claude Code's default, the card has no "turn off" button; type `/advisor off` in the session when needed.
+
+### Apply effort changes now
+
+By default a Claude Code effort pick on the live card is saved for this session and applies at the next restart or cold resume. With `claudeEffortApplyNow` on (**Apply effort change now** under the Dashboard's live card buttons, or `/botconfig set claudeEffortApplyNow on`), an idle session reloads in place right after the pick (`--resume`, conversation kept) and the new effort applies at once. A session with background tasks, a suspended one, one still running a command typed a moment ago, or one already at that effort is only saved, not reloaded. While a turn is running the pick is refused as before; choose again after the turn ends.
+
 ### Other card-related switches
 
 | Setting | What it does | Default |
@@ -205,6 +239,8 @@ Values: `output` (show output, export text, refresh), `terminal`, `writeLink`, `
 | `goalStatusCard` | When a Codex / TRAE session sets a native goal (`/goal`), posts one goal status card and updates it in place with the status and the CLI-counted elapsed time. Turning it on applies to new sessions (or after a session restarts); turning it off stops updating existing cards right away | Off |
 
 All of these can be changed in the Dashboard or with `/botconfig set <setting> on|off`.
+
+For managed local Claude Code sessions, the reply card’s **Switch model** menu item and the topic command `/models` open the same model and effort picker. The picker shows the observed runtime alongside the selections for the next launch. Changes apply on the next cold resume or after an explicit `/restart` while idle. Restarting stops background terminal tasks. Custom candidates come from the bot’s `customModels` setting. Available combinations depend on the CLI and gateway.
 
 ## Pinning the current status card
 
@@ -245,6 +281,8 @@ The usage line looks like `ctx 23% · 5h 18% · 7d 5% · This turn ↑12k ↓3k 
 | `off` | Not shown |
 
 This only affects display, not usage accounting.
+
+To hide only the `5h` / `7d` rolling account quota segments while keeping context and token usage visible, turn off **Show account quota (5h / 7d)** under **Bot Config → Message cards → Card content**, or run `/botconfig set showUsageQuota off` (`"showUsageQuota": false` in `bots.json`, takes effect immediately).
 
 ### Showing timing
 

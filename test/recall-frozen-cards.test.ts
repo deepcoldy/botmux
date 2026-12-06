@@ -20,6 +20,7 @@ import { dirname, join } from 'node:path';
 import type { DaemonSession, FrozenCard } from '../src/core/types.js';
 import { activeSessionKey, sessionAnchorId, sessionKey } from '../src/core/types.js';
 import { setTerminalProxyPort } from '../src/core/terminal-url.js';
+import { config } from '../src/config.js';
 
 // ─── Mocks ─────────────────────────────────────────────────────────────────
 
@@ -89,6 +90,9 @@ vi.mock('../src/bot-registry.js', () => ({
   // Streaming-card usage gate reads this; 'streaming' lets the snapshot flow
   // (the reader then finds no transcript → empty snapshot, asserted below).
   resolveUsageDisplay: vi.fn(() => 'streaming'),
+  // Sibling per-bot display gate read by the same usage snapshot reader;
+  // default ON keeps 5h/7d quota segments in the synthesized snapshot.
+  resolveShowUsageQuota: vi.fn(() => true),
 }));
 
 vi.mock('../src/config.js', () => ({
@@ -222,7 +226,11 @@ function activate(ds: DaemonSession): void {
   setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
 }
 
+let replyCardTestDir: string;
+
 beforeEach(() => {
+  replyCardTestDir = mkdtempSync(join(tmpdir(), 'recall-reply-cards-'));
+  config.session.dataDir = replyCardTestDir;
   deleteMessageMock.mockClear();
   updateMessageMock.mockReset();
   updateMessageMock.mockResolvedValue(undefined);
@@ -251,6 +259,7 @@ afterEach(() => {
   setActiveSessionsRegistry(undefined as any);
   vi.useRealTimers();
   vi.unstubAllEnvs();
+  rmSync(replyCardTestDir, { recursive: true, force: true });
 });
 
 function flush(): Promise<void> {
@@ -555,6 +564,10 @@ describe('restoreUsageLimitRuntimeState', () => {
       // 27th arg: retry-ready redraw preserves the per-bot layout preference,
       // including the legacy/default configuration where the key is absent.
       expected,
+      // 28th arg: safe daemon-owned startup diagnosis — absent on this restore redraw.
+      undefined,
+      // 29th arg: shared More-Actions panel pin state — no pin persisted in this fixture.
+      false,
     );
     expect(updateMessageMock).toHaveBeenCalledWith(APP_ID, 'om_live_limit', '{}');
   });
@@ -967,6 +980,35 @@ describe('postTurnStartingCard', () => {
     expect(updateTurnReplyCardMock).toHaveBeenCalledTimes(1);
     expect(updateTurnReplyCardMock.mock.calls[0]?.[1]).toBe('om_first');
     expect(updateTurnReplyCardMock.mock.calls[0]?.[2]).toEqual({ kind: 'refresh' });
+  });
+
+  it.each(['doubao', 'claude-code'])('holds the cold %s native thinking placeholder until its exact capture identity arrives', async cliId => {
+    vi.stubEnv('BOTMUX_SANDBOX', '');
+    getBotMock.mockReturnValue({ config: {
+      larkAppId: APP_ID, cliId, disableStreamingCard: true,
+      replyCardMode: 'unified', replyCardNativeCot: true, apiOnly: false,
+    } } as any);
+    const ds = makeDs();
+    ds.streamCardPending = true;
+    ds.streamCardPendingTurnId = 'om_first';
+    activate(ds);
+    const sessionReply = vi.fn(async () => 'om_placeholder');
+
+    await postTurnStartingCard(ds, sessionReply, 'om_first');
+    expect(updateTurnReplyCardMock).not.toHaveBeenCalled();
+    await expect(releaseDeferredUnifiedReplyCard(ds, sessionReply)).resolves.toBe(false);
+
+    ds.workerGeneration = 1;
+    ds.captureIdentity = { workerGeneration: 1, revision: 1,
+      turnId: 'om_other', dispatchAttempt: 1 };
+    await expect(releaseDeferredUnifiedReplyCard(ds, sessionReply)).resolves.toBe(false);
+    expect(updateTurnReplyCardMock).not.toHaveBeenCalled();
+
+    ds.captureIdentity = { ...ds.captureIdentity, revision: 2, turnId: 'om_first' };
+    await expect(releaseDeferredUnifiedReplyCard(ds, sessionReply)).resolves.toBe(true);
+    expect(updateTurnReplyCardMock).toHaveBeenCalledTimes(1);
+    expect(updateTurnReplyCardMock.mock.calls[0]?.[1]).toBe('om_first');
+    await expect(releaseDeferredUnifiedReplyCard(ds, sessionReply)).resolves.toBe(false);
   });
 
   it('isolates frozen-card cleanup when one chat session moves A to B to A', async () => {

@@ -53,6 +53,25 @@ describe('prepareDirectSandbox platform gate', () => {
 describe('prepareDirectSandbox protected egress socket mount', () => {
   usePlanOnlyBwrap();
 
+  it('rejects a model bridge without network isolation or with a mismatched guard socket', () => {
+    if (process.platform !== 'linux') return;
+    const common = {
+      sessionId: 'invalid-model-bridge', dataDir: '/unused',
+      policy: { rules: [], net: true, writeRegexes: [] },
+      chdir: '/unused', home: '/unused', cliBin: '/bin/true', cliArgs: [],
+      protectedHttpBridge: {
+        socketPath: '/guard/e.sock', policyId: 'fixture.write.v1', targetIndex: 0,
+        placeholderOrigin: 'http://127.0.0.1:0',
+      },
+    };
+    expect(() => prepareDirectSandbox(common)).toThrow();
+    expect(() => prepareDirectSandbox({
+      ...common,
+      networkPolicy: { version: 1, public: { mode: 'allow' }, private: { mode: 'allow' } },
+      protectedEgressSocketPath: '/other/e.sock',
+    })).toThrow();
+  });
+
   async function listen(path: string): Promise<Server> {
     const server = createServer();
     server.listen(path);
@@ -150,7 +169,7 @@ describe('prepareDirectSandbox protected egress socket mount', () => {
     }
   });
 
-  it('carries a route-scoped local-service bridge in the network runner without mounting an MCP socket', async () => {
+  it('routes model and local-service bridges without exposing host sockets when MCP is disabled', async () => {
     if (process.platform !== 'linux') return;
     const root = mkdtempSync(join(tmpdir(), 'sbx-local-service-bridge-'));
     const socketDir = join(root, 'sockets');
@@ -171,7 +190,11 @@ describe('prepareDirectSandbox protected egress socket mount', () => {
         chdir: root,
         home: root,
         cliBin: '/bin/true',
-        cliArgs: [],
+        cliArgs: ['-c', 'model_providers.fixture.base_url="http://127.0.0.1:0/relay"'],
+        protectedHttpBridge: {
+          socketPath: egressPath, policyId: 'fixture.write.v1', targetIndex: 0,
+          placeholderOrigin: 'http://127.0.0.1:0',
+        },
         localServiceBridges: [{
           socketPath: egressPath,
           serviceId: 'lark-tool-identity',
@@ -185,6 +208,16 @@ describe('prepareDirectSandbox protected egress socket mount', () => {
       expect(plan).not.toBeNull();
       const encoded = plan!.args.at(-1)!;
       const launch = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
+      expect(launch.protectedHttpBridge).toEqual({
+        socketPath: egressPath, policyId: 'fixture.write.v1', targetIndex: 0,
+        placeholderOrigin: 'http://127.0.0.1:0',
+      });
+      expect(materializeProtectedHttpLoopbackArgs(
+        launch.args, 'http://127.0.0.1:0', 'http://127.0.0.1:43123', launch.protectedHttpBridgeArgsOffset,
+      ).slice(launch.protectedHttpBridgeArgsOffset)).toEqual([
+        '-c', 'model_providers.fixture.base_url="http://127.0.0.1:43123/relay"',
+      ]);
+      expect(launch.args).not.toContain(socketDir);
       expect(launch.localServiceBridges).toEqual([{
         socketPath: egressPath,
         serviceId: 'lark-tool-identity',
@@ -1069,6 +1102,65 @@ describe('validateRelayRequest', () => {
     expect(validateRelayRequest({ ...dispatchBase, preparedContentFile: 'c.card-content' }).ok).toBe(false);
     expect(validateRelayRequest({ ...dispatchBase, cardFile: 'c.card.json' }).ok).toBe(false);
     expect(validateRelayRequest({ ...dispatchBase, completionProposalFile: 'c.proposal.json' }).ok).toBe(false);
+  });
+
+  it('allowlists dispatch result-delivery and session-mode with enum bounds', () => {
+    const base = { command: 'dispatch' as const, contentFile: 'c.brief' };
+    const ok = validateRelayRequest({
+      ...base,
+      flags: [
+        '--result-delivery', 'publish-and-relay', '--session-mode', 'fresh',
+        '--kind', 'review', '--task-id', 'T-1', '--task-url', 'https://example.com/t',
+      ],
+    });
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect(ok.value.flags).toEqual([
+        '--result-delivery', 'publish-and-relay', '--session-mode', 'fresh',
+        '--kind', 'review', '--task-id', 'T-1', '--task-url', 'https://example.com/t',
+      ]);
+    }
+    expect(validateRelayRequest({ ...base, flags: ['--result-delivery', 'bogus'] }).ok).toBe(false);
+    expect(validateRelayRequest({ ...base, flags: ['--session-mode', 'continue'] }).ok).toBe(false);
+    // Governance/launch flags stay outside the dispatch relay allowlist.
+    expect(validateRelayRequest({ ...base, flags: ['--result-delivery', 'relay', '--model', 'x'] }).ok).toBe(false);
+  });
+
+  it('validates the relayed topic directory for the multi-target dispatch path', () => {
+    const base = { command: 'dispatch' as const, contentFile: 'c.brief' };
+    const accepted = validateRelayRequest({
+      ...base,
+      flags: [
+        '--into', 'om_root', '--bot-app', 'cli_a', '--bot-app', 'cli_b',
+        '--start-in', '/workspace/project',
+      ],
+    });
+    expect(accepted.ok).toBe(true);
+    if (accepted.ok) {
+      expect(accepted.value.flags).toEqual([
+        '--into', 'om_root', '--bot-app', 'cli_a', '--bot-app', 'cli_b',
+        '--start-in', '/workspace/project',
+      ]);
+    }
+    // The directory must be a single absolute path without control characters.
+    expect(validateRelayRequest({
+      ...base, flags: ['--into', 'om_root', '--bot-app', 'cli_a', '--start-in', 'relative/dir'],
+    })).toMatchObject({ ok: false, error: 'dispatch topic directory must be a single absolute path' });
+    expect(validateRelayRequest({
+      ...base, flags: ['--into', 'om_root', '--bot-app', 'cli_a', '--start-in', '/a', '--start-in', '/b'],
+    })).toMatchObject({ ok: false, error: 'dispatch topic directory must be a single absolute path' });
+    expect(validateRelayRequest({
+      ...base, flags: ['--into', 'om_root', '--bot-app', 'cli_a', '--start-in', '/a\x00b'],
+    })).toMatchObject({ ok: false, error: 'dispatch topic directory must be a single absolute path' });
+    // A directory launch needs both the existing root and at least one stable app target.
+    expect(validateRelayRequest({ ...base, flags: ['--start-in', '/work'] }))
+      .toMatchObject({ ok: false, error: 'dispatch topic directory requires --into and --bot-app' });
+    expect(validateRelayRequest({ ...base, flags: ['--into', 'om_root', '--start-in', '/work'] }))
+      .toMatchObject({ ok: false, error: 'dispatch topic directory requires --into and --bot-app' });
+    // A dash-prefixed token is a flag, not a directory value.
+    expect(validateRelayRequest({
+      ...base, flags: ['--into', 'om_root', '--bot-app', 'cli_a', '--start-in', '--into'],
+    })).toMatchObject({ ok: false, error: 'dispatch flag --start-in needs a bounded string value' });
   });
 });
 

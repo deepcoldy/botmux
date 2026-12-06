@@ -1,15 +1,24 @@
 import { guardSessionDirectoryWrites, reserveManagedDirectories } from './managed-directory-retention.js';
 import { resolveCodexProfileHome } from './codex-profiles.js';
-import { sessionContractStore } from './session-contract-store.js';
+import { isContractOnlyDatabase, sessionContractStore } from './session-contract-store.js';
 import { sessionContractsEnabled, type ControlKind } from './session-contract.js';
 import { readFileSync, mkdirSync, existsSync, renameSync, readdirSync, unlinkSync, copyFileSync, realpathSync } from 'node:fs';
 import { join, dirname, basename, resolve, relative, isAbsolute } from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID, randomBytes } from 'node:crypto';
+import { receiverRunBirthEvidence, runBirthDigest, canonicalRunBirthBinding, type ReceiverRunBirthAuthorization, type RunBirthEvidence } from './run-birth-authorization.js';
+import { resolveCreatorBirth, sealCreatorBirth, verifyCreatorBirth, type CreatorBirth, type CreatorBirthFacts } from './creator-birth.js';
 import { isDeepStrictEqual } from 'node:util';
 import { config } from '../config.js';
+import { readGlobalConfig } from '../global-config.js';
+import { resolveExecutionConcurrencyPolicy } from '../core/execution-capacity-policy.js';
 import { logger } from '../utils/logger.js';
+import type { EntryAgentStatsRow } from '../core/entry-agent.js';
 import { pidExistsEpermAlive } from '../utils/process-alive.js';
 import { withFileLockSync } from '../utils/file-lock.js';
+import {
+  withChatSessionCreationFenceSync,
+  withChatSessionCreationTransactionSync,
+} from './chat-deletion-guard.js';
 import { DAEMON_HEARTBEAT_STALE_MS } from '../utils/daemon-heartbeat.js';
 import { cleanupMaterializedDashboardImages } from '../core/dashboard-images.js';
 import { getSessionTokenUsage } from '../core/cost-calculator.js';
@@ -30,6 +39,7 @@ import {
 import {
   openDatabaseSyncOrThrow,
   sqliteEngineAvailable,
+  sqliteTransactionIsOpen,
   type DatabaseSyncLike,
   type StatementLike,
 } from './sqlite-compat.js';
@@ -38,11 +48,13 @@ import type {
   HumanLanePrincipal,
   InboundPrincipal,
   MessageProvenance,
+  NativeStatusRelayWitness,
   PrincipalLaneBinding,
   PrincipalLaneDisplayTarget,
   PrincipalLaneSourceState,
   PrincipalLaneWorktreeProof,
   Session,
+  SessionEntryAgentHit,
 } from '../types.js';
 import {
   decideLegacySourceMigration,
@@ -72,6 +84,7 @@ import { botHomePath } from '../adapters/cli/read-isolation.js';
 import { resolveCliRuntime, snapshotCliRuntime } from '../adapters/cli/runtime.js';
 import type { HolderReason } from './session-store-copy.js';
 import { knownBotAppIds } from './known-bot-app-ids.js';
+import { nativeStatusRelayWitnessMatchesTarget } from '../core/native-status-relay-witness.js';
 export type { HolderReason } from './session-store-copy.js';
 
 let sessions: Map<string, Session> = new Map();
@@ -614,28 +627,30 @@ function runOwnedWriteTransaction<T>(
   nonblocking: boolean,
   operation: () => T,
 ): T {
-  if (nonblocking) store.db.exec('PRAGMA busy_timeout = 0;');
-  try {
-    let committed = false;
-    store.db.exec('BEGIN IMMEDIATE');
+  return withChatSessionCreationTransactionSync(() => {
+    if (nonblocking) store.db.exec('PRAGMA busy_timeout = 0;');
     try {
-      const result = operation();
-      store.db.exec('COMMIT');
-      committed = true;
-      return result;
-    } finally {
-      if (!committed) {
-        try { store.db.exec('ROLLBACK'); } catch { /* transaction already ended */ }
+      let committed = false;
+      store.db.exec('BEGIN IMMEDIATE');
+      try {
+        const result = operation();
+        store.db.exec('COMMIT');
+        committed = true;
+        return result;
+      } finally {
+        if (!committed) {
+          try { store.db.exec('ROLLBACK'); } catch { /* transaction already ended */ }
+        }
       }
+    } catch (error) {
+      if (nonblocking && isTransientStoreContentionError(error)) {
+        throw new SessionStoreBusyError(error);
+      }
+      throw error;
+    } finally {
+      if (nonblocking) store.db.exec(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS};`);
     }
-  } catch (error) {
-    if (nonblocking && isTransientStoreContentionError(error)) {
-      throw new SessionStoreBusyError(error);
-    }
-    throw error;
-  } finally {
-    if (nonblocking) store.db.exec(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS};`);
-  }
+  }, nonblocking ? { maxWaitMs: 0 } : undefined);
 }
 
 function attachOwnStore(path: string): OwnSqliteStore {
@@ -801,6 +816,7 @@ function sessionStatusText(value: unknown): string {
 }
 
 let testOnlyBeforeRowPersist: ((sessionId: string) => void) | undefined;
+let testOnlyAfterChatCreationFence: ((sessionId: string) => void) | undefined;
 let testOnlyBeforePrincipalLaneCreateTransaction: (() => void) | undefined;
 let testOnlyBeforePrincipalLaneWorktreeCommit: (() => void) | undefined;
 let testOnlyAfterPrincipalLaneWorktreeCommit: (() => void) | undefined;
@@ -808,6 +824,11 @@ let testOnlyAfterPrincipalLaneWorktreeCommit: (() => void) | undefined;
  *  through a node:fs mock; the sqlite-compat handle bypasses node:fs). */
 export function __testOnly_setBeforeRowPersist(hook: ((sessionId: string) => void) | undefined): void {
   testOnlyBeforeRowPersist = hook;
+}
+
+/** Runs after the fenced row write and before any outer transaction commits. */
+export function __testOnly_setAfterChatCreationFence(hook: ((sessionId: string) => void) | undefined): void {
+  testOnlyAfterChatCreationFence = hook;
 }
 
 /** Failure/race injection between the authority snapshot and the write
@@ -2178,7 +2199,15 @@ export function persistActiveRemoteLineagesExactBatch(
  *  the serialized row identical skips the write — the daemon fires several
  *  updateSession() calls per inbound message (activity bump, pid, stream-card
  *  state, …) and many of them change nothing. */
-function persistRow(session: Session, modelPinWrite = false): void {
+function persistRow(session: Session, options: {
+  modelPinWrite?: true;
+  sharedThreadOpeningWrite?: true;
+  sessionTagWrite?: true;
+  executionCapacityWrite?: true;
+  initialEntryAgentHit?: SessionEntryAgentHit;
+  promptInjectionWrite?: true;
+} = {}): void {
+  const { modelPinWrite, sharedThreadOpeningWrite, sessionTagWrite, promptInjectionWrite, executionCapacityWrite } = options;
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   if (!ownStore) {
     throw new SessionStoreUnavailableError(
@@ -2189,23 +2218,54 @@ function persistRow(session: Session, modelPinWrite = false): void {
   if (session.workspaceRetirement && session.status !== 'closed') throw new Error('workspace_retired');
   testOnlyBeforeRowPersist?.(session.sessionId);
   const existing = ownStore.selectRow.get(session.sessionId) as { row: string } | undefined;
+  let durableWasActive = false;
+  let durableChatId: string | undefined;
   if (existing) {
     const durable = JSON.parse(existing.row) as Session;
+    durableWasActive = durable.status === 'active';
+    durableChatId = durable.chatId;
+    // Attribution belongs to the first insert. Keep the in-memory row canonical
+    // as well: atomic mutations publish this same object after commit.
+    if (durable.entryAgentHit) session.entryAgentHit = durable.entryAgentHit;
+    else delete session.entryAgentHit;
+    if (durable.bytecloudBrokerStrict) session = { ...session, bytecloudBrokerStrict: true };
+    if (durable.bytecloudBrokerColdStart) session = { ...session, bytecloudBrokerColdStart: true };
+    // Late metadata must not rewind creation or erase a received identity.
+    const opening = durable.sharedThreadOpening;
+    if (opening?.phase && !sharedThreadOpeningWrite) {
+      session = { ...session, sharedThreadOpening: opening };
+    }
+    if (opening?.threadId && durable.existingAppServerEndpoint && !session.existingAppServerEndpoint) {
+      session = { ...session, cliSessionId: durable.cliSessionId,
+        existingAppServerEndpoint: durable.existingAppServerEndpoint };
+    }
+    // Session attribution has one dedicated transactional writer. Ordinary
+    // whole-row writers may carry a stale snapshot, so they cannot create,
+    // erase, or rewind either submission counter.
+    if (!sessionTagWrite) session = { ...session, sessionTag: durable.sessionTag };
     // Only explicit pin writers may change intent. Late metadata copies cannot
     // resurrect a cleared pin or erase a newer choice.
     if (!modelPinWrite) session = { ...session, modelPin: durable.modelPin };
+    // Capacity has a transaction-owned journal. Ordinary whole-row metadata
+    // writers cannot erase a wait/reservation or resurrect a released slot.
+    if (!executionCapacityWrite) session = { ...session, executionCapacity: durable.executionCapacity };
+    if (durable.creatorBirth) session = { ...session, creatorBirth: durable.creatorBirth };
     if (durable.workspaceRetirement) {
       if (session.status !== 'closed') throw new Error('workspace_retired');
       // Late whole-row writers may hold a pre-close copy. Retirement cannot
       // be erased by a stale metadata write or by changing workingDir.
       session = { ...session, workspaceRetirement: durable.workspaceRetirement };
     }
-    // Task continuation has its own compare-and-set writer. Metadata writers
-    // holding an old row must neither erase a live task nor resurrect a stop.
-    session = { ...session, deploymentContinuation: durable.deploymentContinuation };
+    // Preserve checkpoints owned by the specific compare-and-set writers.
+    session = {
+      ...session, deploymentContinuation: durable.deploymentContinuation,
+      nativeStatusRelayWitness: durable.nativeStatusRelayWitness,
+    };
     // Pre-migration whole-row writers must not erase the frozen input policy.
-    if (session.promptInjection === undefined && durable.promptInjection !== undefined) {
-      session = { ...session, promptInjection: durable.promptInjection };
+    if (!promptInjectionWrite) {
+      session = { ...session,
+        promptInjection: durable.promptInjectionUpdate ? durable.promptInjection : session.promptInjection ?? durable.promptInjection,
+        promptInjectionUpdate: durable.promptInjectionUpdate };
     }
     if (durable.codexProfile !== undefined) {
       session = { ...session, codexProfile: durable.codexProfile, codexProfileHome: durable.codexProfileHome };
@@ -2239,6 +2299,19 @@ function persistRow(session: Session, modelPinWrite = false): void {
         cliId: durable.cliId, cliRuntime: durable.cliRuntime, cliPathOverride: durable.cliPathOverride,
         wrapperCli: durable.wrapperCli, cliLaunchMode: durable.cliLaunchMode, agentFrozen: durable.agentFrozen };
     }
+  } else {
+    if (options.initialEntryAgentHit) session.entryAgentHit = options.initialEntryAgentHit;
+    else delete session.entryAgentHit;
+    if (session.nativeStatusRelayWitness !== undefined) {
+      // A copied row cannot introduce a local process checkpoint.
+      session = { ...session, nativeStatusRelayWitness: undefined };
+    }
+    if (!sessionTagWrite && session.sessionTag !== undefined) {
+      // updateSession also supports inserting a brand-new row; keep that path
+      // from becoming a second sessionTag writer.
+      session = { ...session };
+      delete session.sessionTag;
+    }
   }
   if (ownStore.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='contracts'").get()) {
     const hit = ownStore.db.prepare('SELECT value,revision FROM contracts WHERE session_key=?').get(JSON.stringify([currentAppId, session.sessionId])) as { value: string; revision: number } | undefined;
@@ -2249,14 +2322,243 @@ function persistRow(session: Session, modelPinWrite = false): void {
       session = { ...session, sessionLifecycle: canonical.lifecycle, sessionContractRevision: hit.revision };
     }
   }
-  const json = JSON.stringify(session);
-  if (existing?.row === json) return;
-  // Compare-and-set across the read/merge/write boundary. An offline writer
-  // must not install a binding between our SELECT and an unconditional UPSERT.
-  const result = existing
-    ? ownStore.updateExact.run(sessionStatusText(session), json, session.sessionId, existing.row)
-    : ownStore.insertNew.run(session.sessionId, sessionStatusText(session), json);
-  if (Number(result.changes) !== 1) throw new Error('Session changed concurrently; routing write refused');
+  const store = ownStore;
+  const writeRow = (): void => {
+    const json = JSON.stringify(session);
+    if (existing?.row === json) return;
+    // Compare-and-set across the read/merge/write boundary. An offline writer
+    // must not install a binding between our SELECT and an unconditional UPSERT.
+    const result = existing
+      ? store.updateExact.run(sessionStatusText(session), json, session.sessionId, existing.row)
+      : store.insertNew.run(session.sessionId, sessionStatusText(session), json);
+    if (Number(result.changes) !== 1) throw new Error('Session changed concurrently; routing write refused');
+  };
+  if (session.status === 'active' && (!durableWasActive || durableChatId !== session.chatId)) {
+    withChatSessionCreationFenceSync(
+      config.session.dataDir,
+      session.chatId,
+      sqliteTransactionIsOpen(ownStore.db),
+      writeRow,
+    );
+    // Test hook: after the fenced row write, but still inside any outer transaction.
+    testOnlyAfterChatCreationFence?.(session.sessionId);
+    return;
+  }
+  writeRow();
+}
+
+interface SessionCreationIntent {
+  source?: SessionCreationSource;
+  inherit?: Session;
+  messageListenerRun?: Session['messageListenerRun'];
+  cliLaunchSnapshot?: Session['cliLaunchSnapshot'];
+  entryAgentModel?: string;
+  webhookEntry?: { connectorId: string; groupChatId?: string };
+}
+
+function initialEntryAgentHit(
+  intent: SessionCreationIntent, chatId: string, chatType?: 'group' | 'p2p',
+): SessionEntryAgentHit | undefined {
+  const snapshot = intent.cliLaunchSnapshot;
+  if (!snapshot?.entryAgent || intent.inherit) return;
+  const selection = {
+    agent: structuredClone(snapshot.entryAgent), cliId: snapshot.cliId,
+    model: intent.entryAgentModel ?? snapshot.model,
+  };
+  if (intent.source === 'ordinary-feishu' && chatType === 'group') {
+    return { ...selection, source: 'feishu-mention', groupChatId: chatId };
+  }
+  if (intent.source === 'http' && intent.webhookEntry) {
+    return { ...selection, source: 'webhook', ...intent.webhookEntry };
+  }
+}
+
+export interface SessionBirthIntent extends SessionCreationIntent {
+  /** Internal receiving component only; public ingress bodies never map these fields. */
+  freezeCreator?: boolean; creatorFacts?: CreatorBirthFacts; creatorBirth?: CreatorBirth; creatorBirthAlarm?: string;
+}
+
+function creatorBirthWithinTransaction(facts?: CreatorBirthFacts, declaration?: CreatorBirth, legacy = false, alarm?: string): CreatorBirth {
+  const db = ownStore!.db;
+  db.exec('CREATE TABLE IF NOT EXISTS creator_birth_authority (id INTEGER PRIMARY KEY CHECK(id=1), key TEXT NOT NULL); CREATE TABLE IF NOT EXISTS creator_birth_nonces (nonce TEXT PRIMARY KEY, subject_id TEXT NOT NULL)');
+  let authority = db.prepare('SELECT key FROM creator_birth_authority WHERE id=1').get() as { key: string } | undefined;
+  if (!authority) {
+    authority = { key: randomBytes(32).toString('base64url') };
+    db.prepare('INSERT INTO creator_birth_authority(id,key) VALUES(1,?)').run(authority.key);
+  }
+  const candidate = declaration ?? sealCreatorBirth(resolveCreatorBirth(currentAppId!, facts, Date.now(), alarm), authority.key);
+  if (alarm) logger.warn(`[creator-birth] receiver=${currentAppId} alarm=${alarm}; using receiver birth`);
+  const verified = verifyCreatorBirth(candidate, { receiverBot: currentAppId!, key: authority.key, consume: nonce => {
+    const result = db.prepare('INSERT OR IGNORE INTO creator_birth_nonces(nonce,subject_id) VALUES(?,?)').run(nonce, candidate.provenance?.evidenceId ?? 'unknown');
+    return Number(result.changes) === 1;
+  } });
+  if (verified.ok && !legacy) return verified.birth;
+  const birth = resolveCreatorBirth(currentAppId!, undefined, Date.now(), verified.ok ? undefined : verified.alarm);
+  if (legacy) birth.provenance = { source: 'legacy', evidenceId: 'inflight_birth_missing_at_rollout' };
+  const fallback = sealCreatorBirth(birth, authority.key);
+  db.prepare('INSERT INTO creator_birth_nonces(nonce,subject_id) VALUES(?,?)').run(fallback.nonce, fallback.provenance.evidenceId);
+  if (!verified.ok) logger.warn(`[creator-birth] receiver=${currentAppId} alarm=${verified.alarm}; using unattributed`);
+  return fallback;
+}
+
+/** Freeze one existing birth without changing execution token/input/worker. */
+/** Freeze one existing birth without changing execution token/input/worker.
+ * When invoked inside a capacity housekeeping batch, the outer mutateExecutionCapacity
+ * already holds an open BEGIN IMMEDIATE on this connection; opening
+ * mutateOwnedSessionsAtomically's own transaction would fail with
+ * "cannot start a transaction within a transaction" and kill every drain tick.
+ * Assign the legacy birth on the batch's snapshot row in-transaction instead; the
+ * outer commit persists the row together with the capacity projection. */
+export function freezeLegacySessionCreatorBirth(sessionId: string): CreatorBirth {
+  if (executionCapacityBatch) {
+    const batchRow = executionCapacityBatch.rows.get(sessionId);
+    if (!batchRow) throw new Error(`legacy birth freeze: capacity batch row missing for ${sessionId}`);
+    batchRow.creatorBirth ??= creatorBirthWithinTransaction(undefined, undefined, true);
+    return batchRow.creatorBirth;
+  }
+  const result = mutateOwnedSessionsAtomically([sessionId], rows => {
+    const row = rows.get(sessionId)!;
+    row.creatorBirth ??= creatorBirthWithinTransaction(undefined, undefined, true);
+    return row.creatorBirth;
+  });
+  return result.result;
+}
+
+/** Receiver-owned generic subject birth, used by the same capacity authority. */
+export function createOwnedCreatorBirth(botId: string, facts?: CreatorBirthFacts, declaration?: CreatorBirth): CreatorBirth {
+  loadForWrite();
+  if (botId !== currentAppId || !ownStore) throw new Error('creator birth requires the receiving owned Bot store');
+  return runOwnedWriteTransaction(ownStore, false, () => creatorBirthWithinTransaction(facts, declaration));
+}
+
+/** Run birth is create-once in the receiving SQLite authority. Retries and
+ * attempts reference its nonce; they never mint it from owner/lastCaller. */
+export function freezeOwnedExecutionCreatorBirth(botId: string, birthId: string, facts?: CreatorBirthFacts, declaration?: CreatorBirth, alarm?: string): { birth: CreatorBirth; reference: import('../workflows/v3/runtime-host-contract.js').ExecutionCreatorBirthReference } {
+  loadForWrite();
+  if (botId !== currentAppId || !ownStore || !birthId || birthId.length > 1024) throw new Error('execution birth requires the receiving owned Bot store');
+  return runOwnedWriteTransaction(ownStore, false, () => {
+    const db = ownStore!.db;
+    db.exec('CREATE TABLE IF NOT EXISTS execution_creator_births (birth_id TEXT PRIMARY KEY, birth TEXT NOT NULL)');
+    const prior = db.prepare('SELECT birth FROM execution_creator_births WHERE birth_id=?').get(birthId) as { birth: string } | undefined;
+    if (prior && birthId.startsWith('v3_run:') && (JSON.parse(prior.birth) as CreatorBirth).kind !== 'unattributed') {
+      throw new Error('run_birth_authorization_required: prior attributed birth cannot be reissued without exact receiver authorization');
+    }
+    const birth = prior ? JSON.parse(prior.birth) as CreatorBirth : creatorBirthWithinTransaction(facts, declaration, false, alarm);
+    if (!prior) db.prepare('INSERT INTO execution_creator_births(birth_id,birth) VALUES(?,?)').run(birthId, JSON.stringify(birth));
+    return { birth, reference: { receiverBot: botId, birthId, nonce: birth.nonce } };
+  });
+}
+function runBirthAuthorizationTables(): void {
+  ownStore!.db.exec('CREATE TABLE IF NOT EXISTS execution_creator_births (birth_id TEXT PRIMARY KEY, birth TEXT NOT NULL); CREATE TABLE IF NOT EXISTS execution_birth_authorizations (nonce TEXT PRIMARY KEY, birth_id TEXT NOT NULL, evidence TEXT NOT NULL, signature TEXT NOT NULL, reference TEXT NOT NULL)');
+}
+function signRunBirthEvidence(evidence: RunBirthEvidence, reference: import('../workflows/v3/runtime-host-contract.js').ExecutionCreatorBirthReference): string {
+  const authority = ownStore!.db.prepare('SELECT key FROM creator_birth_authority WHERE id=1').get() as { key: string } | undefined;
+  if (!authority) throw new Error('receiver birth signing authority unavailable');
+  return createHmac('sha256', authority.key).update(JSON.stringify(['botmux-run-birth-authorization/v1', evidence, reference])).digest('base64url');
+}
+/** One BEGIN IMMEDIATE validates the closure-backed receiver context, consumes
+ * its one-use nonce and freezes the birth/ref. No nested transaction or history issuer. */
+export function consumeOwnedRunBirthAuthorization(authorization: ReceiverRunBirthAuthorization, expected: RunBirthEvidence['context']): { birth: CreatorBirth; reference: import('../workflows/v3/runtime-host-contract.js').ExecutionCreatorBirthReference } {
+  loadForWrite();
+  const evidence = receiverRunBirthEvidence(authorization);
+  if (!evidence || evidence.context.receiverBot !== currentAppId || !ownStore
+    || runBirthDigest(evidence.context) !== runBirthDigest(expected)) throw new Error('run birth authorization/context unverified');
+  return runOwnedWriteTransaction(ownStore, false, () => {
+    // Check again immediately before the atomic consume, including live generation/cancellation.
+    if (!receiverRunBirthEvidence(authorization)) throw new Error('run birth current authorization changed');
+    runBirthAuthorizationTables();
+    const db = ownStore!.db;
+    const birthId = `v3_run:${evidence.context.runId}`;
+    const replay = db.prepare('SELECT evidence,signature,reference FROM execution_birth_authorizations WHERE nonce=?').get(evidence.authorizationNonce) as { evidence: string; signature: string; reference: string } | undefined;
+    if (replay) {
+      const stored = JSON.parse(replay.evidence) as RunBirthEvidence;
+      const reference = JSON.parse(replay.reference) as import('../workflows/v3/runtime-host-contract.js').ExecutionCreatorBirthReference;
+      if (runBirthDigest(stored) !== runBirthDigest(evidence) || replay.signature !== signRunBirthEvidence(stored, reference)) throw new Error('run birth nonce replay context mismatch');
+      const birth = readOwnedExecutionCreatorBirth(reference);
+      if (!birth) throw new Error('consumed run birth missing');
+      return { birth, reference };
+    }
+    // A fresh receiver process has no WeakMap handle, but a revalidated exact
+    // event/action/context may retry the already consumed durable authorization.
+    const correlated = db.prepare('SELECT nonce,evidence,signature,reference FROM execution_birth_authorizations WHERE birth_id=?').all(birthId) as Array<{ nonce: string; evidence: string; signature: string; reference: string }>;
+    if (correlated.length > 1) throw new Error('run birth durable authorization correlation ambiguous');
+    if (correlated.length === 1) {
+      const row = correlated[0];
+      const stored = JSON.parse(row.evidence) as RunBirthEvidence;
+      const reference = JSON.parse(row.reference) as import('../workflows/v3/runtime-host-contract.js').ExecutionCreatorBirthReference;
+      if (runBirthDigest(stored.context) === runBirthDigest(evidence.context)
+        && runBirthDigest({ facts: stored.facts }) === runBirthDigest({ facts: evidence.facts })
+        && stored.authorizationNonce === row.nonce && reference.receiverBot === currentAppId && reference.birthId === birthId
+        && row.signature === signRunBirthEvidence(stored, reference)) {
+        const birth = readOwnedExecutionCreatorBirth(reference);
+        if (!birth) throw new Error('consumed correlated run birth missing');
+        return { birth, reference };
+      }
+    }
+    if (evidence.expiresAt <= Date.now() || evidence.issuedAt > Date.now() + 5_000) throw new Error('run birth authorization expired');
+    const prior = db.prepare('SELECT birth FROM execution_creator_births WHERE birth_id=?').get(birthId) as { birth: string } | undefined;
+    // A new nonce cannot legitimize an old, uncorrelated (possibly poisoned) attributed row.
+    if (prior) throw new Error('run birth immutable prior requires the original authorization nonce');
+    const birth = creatorBirthWithinTransaction(evidence.facts, undefined, false,
+      evidence.facts ? undefined : 'run_authorization_creator_unattributed');
+    const reference = { receiverBot: currentAppId!, birthId, nonce: birth.nonce };
+    db.prepare('INSERT INTO execution_creator_births(birth_id,birth) VALUES(?,?)').run(birthId, JSON.stringify(birth));
+    db.prepare('INSERT INTO execution_birth_authorizations(nonce,birth_id,evidence,signature,reference) VALUES(?,?,?,?,?)')
+      .run(evidence.authorizationNonce, birthId, JSON.stringify(evidence), signRunBirthEvidence(evidence, reference), JSON.stringify(reference));
+    return { birth, reference };
+  });
+}
+/** Allocation reads the actual immutable envelope's binding and scope, not prepared.snapshot.
+ * Unknown legacy births remain capped; an uncorrelated attributed prior row never grants attribution. */
+export function readOwnedAuthorizedRunCreatorBirth(reference: import('../workflows/v3/runtime-host-contract.js').ExecutionCreatorBirthReference, actual: { runId: string; binding?: import('../workflows/v3/grill-state.js').RunChatBinding; scopeDigest: string; action: string }): CreatorBirth | undefined {
+  loadForWrite();
+  if (reference.receiverBot !== currentAppId || reference.birthId !== `v3_run:${actual.runId}` || !ownStore) return undefined;
+  const birth = readOwnedExecutionCreatorBirth(reference);
+  if (!birth) return undefined;
+  const table = ownStore.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='execution_birth_authorizations'").get();
+  if (!table) return birth.kind === 'unattributed' ? birth : undefined;
+  const rows = ownStore.db.prepare('SELECT evidence,signature,reference FROM execution_birth_authorizations WHERE birth_id=?').all(reference.birthId) as Array<{ evidence: string; signature: string; reference: string }>;
+  for (const row of rows) {
+    const evidence = JSON.parse(row.evidence) as RunBirthEvidence;
+    const storedRef = JSON.parse(row.reference) as typeof reference;
+    if (runBirthDigest(storedRef) !== runBirthDigest(reference) || row.signature !== signRunBirthEvidence(evidence, storedRef)) continue;
+    const context = evidence.context;
+    if (context.receiverBot !== currentAppId || context.runId !== actual.runId
+      || context.sessionId !== (actual.binding?.sessionId ?? null)
+      || runBirthDigest(context.binding) !== runBirthDigest(canonicalRunBirthBinding(actual.binding))
+      || context.scopeDigest !== actual.scopeDigest || context.action !== actual.action || context.turnId !== context.birthEventId
+      || (birth.kind !== 'unattributed' && runBirthDigest(evidence.facts) !== runBirthDigest({ receiverBot: birth.receiverBot,
+        kind: birth.kind, stableId: birth.stableId, source: birth.provenance.source, evidenceId: birth.provenance.evidenceId }))) continue;
+    return birth;
+  }
+  return undefined;
+}
+export function readOwnedExecutionCreatorBirth(reference: import('../workflows/v3/runtime-host-contract.js').ExecutionCreatorBirthReference): CreatorBirth | undefined {
+  loadForWrite();
+  if (reference.receiverBot !== currentAppId || !ownStore) return undefined;
+  const session = getOwnedSession(reference.birthId);
+  if (session?.creatorBirth?.nonce === reference.nonce) return structuredClone(session.creatorBirth);
+  const table = ownStore.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='execution_creator_births'").get();
+  if (!table) return undefined;
+  const stored = ownStore.db.prepare('SELECT birth FROM execution_creator_births WHERE birth_id=?').get(reference.birthId) as { birth: string } | undefined;
+  const birth = stored ? JSON.parse(stored.birth) as CreatorBirth : undefined;
+  if (birth?.receiverBot !== reference.receiverBot || birth.nonce !== reference.nonce) return undefined;
+  if (reference.birthId.startsWith('v3_run:') && birth.kind !== 'unattributed') {
+    const correlated = ownStore.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='execution_birth_authorizations'").get();
+    if (!correlated) return undefined;
+    const rows = ownStore.db.prepare('SELECT evidence,signature,reference FROM execution_birth_authorizations WHERE birth_id=?').all(reference.birthId) as Array<{ evidence: string; signature: string; reference: string }>;
+    const valid = rows.some(row => {
+      const evidence = JSON.parse(row.evidence) as RunBirthEvidence;
+      const ref = JSON.parse(row.reference) as typeof reference;
+      return runBirthDigest(ref) === runBirthDigest(reference) && row.signature === signRunBirthEvidence(evidence, ref)
+        && evidence.context.receiverBot === reference.receiverBot && `v3_run:${evidence.context.runId}` === reference.birthId
+        && evidence.context.turnId === evidence.context.birthEventId
+        && runBirthDigest(evidence.facts) === runBirthDigest({ receiverBot: birth.receiverBot, kind: birth.kind,
+          stableId: birth.stableId, source: birth.provenance.source, evidenceId: birth.provenance.evidenceId });
+    });
+    if (!valid) return undefined;
+  }
+  return birth;
 }
 
 function buildNewSession(
@@ -2265,15 +2567,18 @@ function buildNewSession(
   title: string,
   chatType?: 'group' | 'p2p',
   scope?: 'thread' | 'chat',
-  intent: { source?: SessionCreationSource; inherit?: Session; messageListenerRun?: Session['messageListenerRun'] } = {},
+  intent: SessionBirthIntent = {},
 ): Session {
   const bot = configuredCodexInstanceBot(currentAppId);
   const source = intent.source ?? 'other';
+  const selected = intent.cliLaunchSnapshot;
+  const effectiveCliId = selected?.cliId ?? bot?.cliId;
+  const useBotCodex = bot?.cliId === 'codex' && effectiveCliId === 'codex' && !selected?.wrapperCli;
   const initial = intent.inherit ? {
     cliInstanceBinding: intent.inherit.cliInstanceBinding,
     cliId: intent.inherit.cliId, cliRuntime: intent.inherit.cliRuntime, cliPathOverride: intent.inherit.cliPathOverride,
     wrapperCli: intent.inherit.wrapperCli, cliLaunchMode: intent.inherit.cliLaunchMode, agentFrozen: intent.inherit.agentFrozen, creationSource: 'fork' as const,
-  } : bot ? newSessionCodexInstanceState(bot, source) : {};
+  } : bot && (!selected || useBotCodex) ? newSessionCodexInstanceState(bot, source) : {};
   const session: Session = {
     sessionId: randomUUID(),
     ...(intent.messageListenerRun ? { messageListenerRun: { ...intent.messageListenerRun } } : {}),
@@ -2285,13 +2590,33 @@ function buildNewSession(
     status: 'active',
     createdAt: new Date().toISOString(),
     creationSource: source,
-    codexProfile: intent.inherit ? intent.inherit.codexProfile ?? null : source === 'external' ? null : bot?.codexProfile ?? null,
-    codexProfileHome: intent.inherit ? intent.inherit.codexProfileHome : source !== 'external' && bot?.codexProfile ? resolveCodexProfileHome(bot) : undefined,
+    codexProfile: intent.inherit ? intent.inherit.codexProfile ?? null : source === 'external' || selected ? null : bot?.codexProfile ?? null,
+    codexProfileHome: intent.inherit ? intent.inherit.codexProfileHome : source !== 'external' && !selected && bot?.codexProfile ? resolveCodexProfileHome(bot) : undefined,
     promptInjection: intent.inherit ? intent.inherit.promptInjection ?? 'default'
-      : source === 'external' ? 'default' : bot?.promptInjection ?? 'default',
+      : bot?.promptInjection ?? 'default',
     ...initial,
+    ...(selected ? {
+      cliLaunchSnapshot: { ...selected, launchShell: bot?.launchShell ?? null, startupCommands: [...(bot?.startupCommands ?? [])] },
+      cliId: selected.cliId,
+      cliRuntime: selected.cliRuntime ?? undefined,
+      cliPathOverride: selected.cliPathOverride ?? undefined,
+      wrapperCli: selected.wrapperCli ?? undefined,
+      cliLaunchMode: selected.cliLaunchMode ?? undefined,
+      cliConfigDir: selected.cliConfigDir ?? undefined,
+      model: selected.model ?? undefined,
+      reasoningEffort: selected.reasoningEffort ?? undefined,
+    } : {}),
   };
-  if (source !== 'external' && isCodexServiceTierCliId(bot?.cliId)) {
+  if ((intent.freezeCreator || intent.creatorFacts || intent.creatorBirth || intent.source)
+    && resolveExecutionConcurrencyPolicy(readGlobalConfig().executionConcurrency, bot?.executionConcurrency).enabled) {
+    session.creatorBirth = creatorBirthWithinTransaction(intent.creatorFacts, intent.creatorBirth, false, intent.creatorBirthAlarm);
+  }
+  if (!intent.inherit && source === 'ordinary-feishu' && useBotCodex
+    && bot?.existingAppServer?.newTopics === 'create') {
+    session.cliId = 'codex';
+    session.sharedThreadOpening = { endpoint: bot.existingAppServer.endpoint };
+  }
+  if (source !== 'external' && isCodexServiceTierCliId(effectiveCliId)) {
     session.serviceTier = bot?.serviceTier ?? 'inherit';
   } else {
     delete session.serviceTier;
@@ -2309,11 +2634,14 @@ export function createSession(
   title: string,
   chatType?: 'group' | 'p2p',
   scope?: 'thread' | 'chat',
-  intent: { source?: SessionCreationSource; inherit?: Session; messageListenerRun?: Session['messageListenerRun'] } = {},
+  intent: SessionBirthIntent = {},
 ): Session {
   loadForWrite();
-  const session = buildNewSession(chatId, rootMessageId, title, chatType, scope, intent);
-  persistRow(session);
+  const session = runOwnedWriteTransaction(ownStore!, false, () => {
+    const created = buildNewSession(chatId, rootMessageId, title, chatType, scope, intent);
+    persistRow(created, { initialEntryAgentHit: initialEntryAgentHit(intent, chatId, chatType) });
+    return created;
+  });
   sessions.set(session.sessionId, session);
   logger.info(`Created session ${session.sessionId} (thread: ${rootMessageId})`);
   return session;
@@ -2334,7 +2662,7 @@ export function createSessionWithOwnedMutation<T>(
     title: string;
     chatType?: 'group' | 'p2p';
     scope?: 'thread' | 'chat';
-    intent?: { source?: SessionCreationSource; inherit?: Session };
+    intent?: SessionBirthIntent;
     ownedSessionIds: readonly string[];
     /** Fail fast with SessionStoreBusyError instead of blocking the daemon's
      * event loop behind the connection's normal busy_timeout. */
@@ -2351,17 +2679,11 @@ export function createSessionWithOwnedMutation<T>(
   if (!store) {
     throw new SessionStoreUnavailableError(new Error('owned session store is not attached'));
   }
-  const created = buildNewSession(
-    args.chatId,
-    args.rootMessageId,
-    args.title,
-    args.chatType,
-    args.scope,
-    args.intent,
-  );
+  let created!: Session;
   const fresh = new Map<string, Session>();
   let result!: T;
   runOwnedWriteTransaction(store, args.nonblocking === true, () => {
+    created = buildNewSession(args.chatId, args.rootMessageId, args.title, args.chatType, args.scope, args.intent);
     for (const sessionId of unique) {
       const hit = store.selectRow.get(sessionId) as { row: string } | undefined;
       if (!hit) throw new Error(`atomic session creation cannot find ${sessionId}`);
@@ -2395,8 +2717,8 @@ export function createDispatchLaunchSession(input: {
   chatType: 'group' | 'p2p';
   workingDir: string;
   larkAppId: string;
-  requestedOverride: import('../core/dispatch-launch-contract.js').DispatchLaunchRequestedOverride;
-  effectiveOverride: import('../core/dispatch-launch-contract.js').DispatchLaunchEffectiveOverride;
+  requestedOverride: import('../core/dispatch-launch-contract.js').DispatchLaunchRequestedOverride | null;
+  effectiveOverride: import('../core/dispatch-launch-contract.js').DispatchLaunchEffectiveOverride | null;
   createdAt: string;
   expiresAt: string;
 }): Session {
@@ -2406,15 +2728,17 @@ export function createDispatchLaunchSession(input: {
     chatType: input.chatType, rootMessageId: input.rootMessageId, scope: 'thread',
     title: input.title, status: 'active', createdAt: new Date().toISOString(),
     workingDir: input.workingDir, larkAppId: input.larkAppId,
-    reasoningEffort: input.effectiveOverride.reasoningEffort,
-    dispatchLaunchSpec: {
+  };
+  if (input.effectiveOverride && input.requestedOverride) {
+    session.reasoningEffort = input.effectiveOverride.reasoningEffort;
+    session.dispatchLaunchSpec = {
       version: 1, targetLarkAppId: input.larkAppId, chatId: input.chatId,
       rootMessageId: input.rootMessageId, requested: input.requestedOverride,
       effective: input.effectiveOverride, createdAt: input.createdAt, expiresAt: input.expiresAt,
-    },
-  };
-  sessions.set(session.sessionId, session);
+    };
+  }
   persistRow(session);
+  sessions.set(session.sessionId, session);
   logger.info(`Created dispatch launch session ${session.sessionId} (thread: ${input.rootMessageId})`);
   return session;
 }
@@ -2987,6 +3311,8 @@ export function reactivateClosedSession(
   next.queuedActivationPending = undefined;
   next.queuedActivationToken = undefined;
   next.queuedActivationInput = undefined;
+  next.queuedActivationRawInput = undefined;
+  next.queuedActivationRawTurnId = undefined;
   next.queuedActivationTurnId = undefined;
   next.queuedActivationDispatchAttempt = undefined;
   next.queuedActivationResume = undefined;
@@ -3050,7 +3376,7 @@ export function clearSessionPidsIfUnchanged(
 
 export function updateSession(session: Session, options: { modelPinWrite?: true } = {}): void {
   loadForWrite();
-  try { persistRow(session, options.modelPinWrite); }
+  try { persistRow(session, options); }
   catch (error) {
     const row = ownStore?.selectRow.get(session.sessionId) as { row: string } | undefined;
     if (row) {
@@ -3071,8 +3397,80 @@ export function updateSession(session: Session, options: { modelPinWrite?: true 
     // in-memory pin explicitly instead of leaving a lingering own `undefined`.
     if (row.modelPin === undefined) delete session.modelPin;
     else session.modelPin = row.modelPin;
+    if (row.nativeStatusRelayWitness === undefined) delete session.nativeStatusRelayWitness;
+    if (row.sessionTag === undefined) delete session.sessionTag;
+    else session.sessionTag = row.sessionTag;
   }
   sessions.set(session.sessionId, session);
+}
+
+/** Record a private worker observation against the live durable routing row. */
+export function recordNativeStatusRelayWitness(
+  session: Session,
+  workerGeneration: number,
+  witness: NativeStatusRelayWitness,
+): boolean {
+  if (!sqliteBootstrapAllowed || !currentAppId || currentAppId !== witness.larkAppId) return false;
+  loadForWrite();
+  const db = ownStore;
+  if (!db) return false;
+  const hit = db.selectRow.get(session.sessionId) as { row: string } | undefined;
+  if (!hit) return false;
+  const durable = JSON.parse(hit.row) as Session;
+  if (durable.status !== 'active' || durable.adoptedFrom
+    || durable.workerGeneration !== workerGeneration
+    || durable.backendType !== 'tmux' || durable.cliId !== 'claude-code'
+    || (durable.larkAppId !== undefined && durable.larkAppId !== currentAppId)
+    || !nativeStatusRelayWitnessMatchesTarget(witness, {
+      larkAppId: currentAppId,
+      sessionId: durable.sessionId,
+      target: durable.persistentBackendTarget,
+    })) return false;
+
+  if (!isDeepStrictEqual(witness, durable.nativeStatusRelayWitness)) {
+    durable.nativeStatusRelayWitness = witness;
+    const result = db.updateExact.run(sessionStatusText(durable), JSON.stringify(durable), session.sessionId, hit.row);
+    if (Number(result.changes) !== 1) return false;
+  }
+  session.nativeStatusRelayWitness = structuredClone(witness);
+  const cached = sessions.get(session.sessionId);
+  if (cached && cached !== session) cached.nativeStatusRelayWitness = structuredClone(witness);
+  return true;
+}
+
+/** Change the route and retire its previous proof in one owned row write. */
+export function replaceRetiredNativeStatusRelayTarget(
+  session: Session,
+  workerGeneration: number,
+  launchNonceDigest: string,
+  target: Session['persistentBackendTarget'],
+): boolean {
+  if (!sqliteBootstrapAllowed || !currentAppId || target?.backendType !== 'tmux') return false;
+  loadForWrite();
+  const db = ownStore;
+  const hit = db?.selectRow.get(session.sessionId) as { row: string } | undefined;
+  if (!db || !hit) return false;
+  const durable = JSON.parse(hit.row) as Session;
+  const prior = durable.nativeStatusRelayWitness;
+  if (durable.status !== 'active' || durable.adoptedFrom || durable.workerGeneration !== workerGeneration
+    || durable.backendType !== 'tmux' || durable.cliId !== 'claude-code'
+    || (durable.larkAppId !== undefined && durable.larkAppId !== currentAppId)
+    || !nativeStatusRelayWitnessMatchesTarget(prior, {
+      larkAppId: currentAppId, sessionId: durable.sessionId, target: durable.persistentBackendTarget,
+    }) || prior.relay.launchNonceDigest !== launchNonceDigest || target.sessionName !== prior.route.sessionName) return false;
+
+  delete durable.nativeStatusRelayWitness;
+  durable.persistentBackendTarget = target;
+  const result = db.updateExact.run(sessionStatusText(durable), JSON.stringify(durable), session.sessionId, hit.row);
+  if (Number(result.changes) !== 1) return false;
+  delete session.nativeStatusRelayWitness;
+  session.persistentBackendTarget = structuredClone(target);
+  const cached = sessions.get(session.sessionId);
+  if (cached && cached !== session) {
+    delete cached.nativeStatusRelayWitness;
+    cached.persistentBackendTarget = structuredClone(target);
+  }
+  return true;
 }
 
 /** Exact task authority mutation; ordinary metadata updates cannot write it. */
@@ -3104,6 +3502,140 @@ export function updateDeploymentContinuation(
  * caller-visible objects are updated only after COMMIT, so a failed coordinator
  * election cannot publish half of a multi-row authority transition in memory.
  */
+type ExecutionCapacityState = import('./execution-capacity.js').ExecutionCapacityState;
+
+function parseExecutionCapacityState(raw: string, botId: string): ExecutionCapacityState {
+  const value = JSON.parse(raw) as ExecutionCapacityState;
+  if (value.version !== 1 || value.botId !== botId || !Number.isSafeInteger(value.nextOrder)
+    || !value.records || typeof value.records !== 'object' || Array.isArray(value.records)) {
+    throw new Error('invalid executing-session capacity journal');
+  }
+  for (const [id, record] of Object.entries(value.records)) {
+    if (!record || record.sessionId !== id || typeof record.initiator !== 'string'
+      || !Number.isSafeInteger(record.order) || record.order < 1
+      || !['reserved', 'executing', 'waiting_for_capacity', 'idle', 'reconciliation_required', 'cancelled', 'rejected'].includes(record.phase)
+      || !Array.isArray(record.pending) || !Array.isArray(record.inFlight) || !Array.isArray(record.history)
+      || (record.token !== undefined && (typeof record.token !== 'string' || !record.token))
+      || (['reserved', 'executing'].includes(record.phase) && !record.token)) {
+      throw new Error('invalid executing-session capacity reservation');
+    }
+    for (const input of [...record.pending, ...record.inFlight, ...record.history]) {
+      if (!input || typeof input.id !== 'string' || typeof input.turnId !== 'string'
+        || !input.payload || typeof input.payload.content !== 'string'
+        || !['prepared', 'attempted', 'submitted', 'terminal'].includes(input.state)) {
+        throw new Error('invalid executing-session capacity input receipt');
+      }
+    }
+  }
+  value.records = Object.assign(Object.create(null), value.records);
+  return value;
+}
+
+let executionCapacityBatch: {
+  botId: string; state: ExecutionCapacityState; rows: Map<string, Session>;
+} | undefined;
+
+/** One Bot tick shares one fresh ledger/session snapshot and one commit.
+ * The callback must contain decisions only, never asynchronous or external I/O. */
+export function runExecutionCapacityHousekeeping<T>(botId: string, decide: () => T): T {
+  if (executionCapacityBatch) throw new Error('nested execution capacity housekeeping');
+  return mutateExecutionCapacity(botId, (state, rows) => {
+    executionCapacityBatch = { botId, state, rows };
+    try { return decide(); } finally { executionCapacityBatch = undefined; }
+  });
+}
+
+/** A single per-Bot durable authority; SELECT all participating rows, decision,
+ * queue order and reservation publication happen under one BEGIN IMMEDIATE.
+ * No process-cache count or asynchronous fork can race this reservation. */
+export function mutateExecutionCapacity<T>(
+  botId: string,
+  mutate: (state: ExecutionCapacityState, fresh: Map<string, Session>) => T,
+): T {
+  if (executionCapacityBatch) {
+    if (executionCapacityBatch.botId !== botId) throw new Error('execution capacity batch receiver mismatch');
+    return mutate(executionCapacityBatch.state, executionCapacityBatch.rows);
+  }
+  loadForWrite();
+  if (botId !== currentAppId || !ownStore) throw new Error('execution capacity requires the owned Bot session store');
+  const store = ownStore;
+  const changed = new Map<string, Session>();
+  const result = runOwnedWriteTransaction(store, false, () => {
+    // A copied old daemon's store handle is not current receiver ownership.
+    const owner = readOccupancyInTxn(store.db);
+    if ((owner && (!occupancyHolder || owner.ownerPid !== occupancyHolder.pid || owner.bootId !== occupancyHolder.bootId))
+      || (occupancyHolder && !owner)) throw new Error('execution capacity receiver occupancy displaced');
+    store.db.exec('CREATE TABLE IF NOT EXISTS executing_session_capacity (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL)');
+    const hit = store.db.prepare('SELECT value FROM executing_session_capacity WHERE id = 1').get() as { value: string } | undefined;
+    const state: ExecutionCapacityState = hit ? parseExecutionCapacityState(hit.value, botId)
+      : { version: 1, botId, nextOrder: 1, records: Object.create(null) };
+    const recordBefore = new Map(Object.entries(state.records).map(([id, record]) => {
+      const revision = record.revision ?? 0;
+      if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('invalid execution capacity CAS revision');
+      return [id, { value: JSON.stringify(record), revision }] as const;
+    }));
+    const rows = new Map<string, Session>();
+    const before = new Map<string, string>();
+    for (const entry of store.selectAll.all() as { session_id: string; row: string }[]) {
+      // A corrupt row must fail closed, not disappear from a capacity count.
+      const row = JSON.parse(entry.row) as Session;
+      rows.set(entry.session_id, row);
+      before.set(entry.session_id, JSON.stringify(row.executionCapacity));
+    }
+    const outcome = mutate(state, rows);
+    for (const [id, record] of Object.entries(state.records)) {
+      const prior = recordBefore.get(id);
+      if (!prior || JSON.stringify(record) !== prior.value) {
+        const revision = (prior?.revision ?? 0) + 1;
+        if (!Number.isSafeInteger(revision)) throw new Error('execution capacity CAS revision exhausted');
+        record.revision = revision;
+      }
+    }
+    const serialized = JSON.stringify(state);
+    // Validate the complete transaction result before either ledger or Session projections commit.
+    parseExecutionCapacityState(serialized, botId);
+    for (const [id, row] of rows) if (JSON.stringify(row.executionCapacity) !== before.get(id)) {
+      persistRow(row, { executionCapacityWrite: true });
+      changed.set(id, row);
+    }
+    if (serialized !== hit?.value) {
+      store.db.prepare('INSERT INTO executing_session_capacity (id, value) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value').run(serialized);
+    }
+    return outcome;
+  });
+  // Publish projections only after commit; other fields still belong to their
+  // existing exact mutation writers and are not overwritten from this snapshot.
+  for (const [id, row] of changed) {
+    const cached = sessions.get(id);
+    if (cached) {
+      cached.executionCapacity = structuredClone(row.executionCapacity);
+      // A housekeeping batch may grandfather-freeze a legacy creatorBirth on the
+      // row inside the transaction; publish that durable identity to the live
+      // cached session too so the next admission does not re-freeze it.
+      if (row.creatorBirth && !cached.creatorBirth) cached.creatorBirth = structuredClone(row.creatorBirth);
+    }
+  }
+  return result;
+}
+
+export function executionCapacityOwnedBotId(): string | undefined {
+  if (!currentAppId || !sqliteBootstrapAllowed) return undefined;
+  loadForWrite(); // Installation attaches the already selected receiver, never switches it.
+  return ownStore ? currentAppId : undefined;
+}
+
+export function readExecutionCapacityState(botId: string): ExecutionCapacityState | undefined {
+  if (executionCapacityBatch) {
+    if (executionCapacityBatch.botId !== botId) throw new Error('execution capacity batch receiver mismatch');
+    return executionCapacityBatch.state;
+  }
+  loadForWrite();
+  if (botId !== currentAppId || !ownStore) throw new Error('execution capacity requires the owned Bot session store');
+  if (!ownStore.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='executing_session_capacity'").get()) return undefined;
+  const hit = ownStore.db.prepare('SELECT value FROM executing_session_capacity WHERE id = 1').get() as { value: string } | undefined;
+  return hit ? parseExecutionCapacityState(hit.value, botId) : undefined;
+}
+
 export function mutateOwnedSessionsAtomically<T>(
   sessionIds: readonly string[],
   mutate: (fresh: Map<string, Session>) => T,
@@ -3113,6 +3645,12 @@ export function mutateOwnedSessionsAtomically<T>(
     nonblocking?: boolean;
     /** Explicit pin writer, never ordinary metadata. */
     modelPinWrite?: true;
+    /** Creation checkpoints are changed only from fresh transactional rows. */
+    sharedThreadOpeningWrite?: true;
+    /** Dedicated sessionTag writer; ordinary atomic mutations stay read-only for it. */
+    sessionTagWrite?: true;
+    /** Dedicated injection-mode update; ordinary metadata cannot rewind it. */
+    promptInjectionWrite?: true;
   } = {},
 ): { result: T; rows: Map<string, Session> } {
   loadForWrite();
@@ -3133,7 +3671,7 @@ export function mutateOwnedSessionsAtomically<T>(
       fresh.set(sessionId, structuredClone(JSON.parse(hit.row) as Session));
     }
     result = mutate(fresh);
-    for (const row of fresh.values()) persistRow(row, options.modelPinWrite);
+    for (const row of fresh.values()) persistRow(row, options);
   });
   for (const [sessionId, row] of fresh) {
     const cached = sessions.get(sessionId);
@@ -3146,6 +3684,31 @@ export function mutateOwnedSessionsAtomically<T>(
     }
   }
   return { result, rows: fresh };
+}
+
+/** Atomically mutate only the sessionTag projection on a fresh durable row.
+ * Returning undefined deliberately clears it. Other fields are never copied
+ * from a caller's stale Session object. */
+export function updateSessionTag(
+  sessionId: string,
+  mutate: (current: Session['sessionTag']) => Session['sessionTag'],
+): Session {
+  const { rows } = mutateOwnedSessionsAtomically([sessionId], fresh => {
+    const row = fresh.get(sessionId)!;
+    const current = row.sessionTag ? structuredClone(row.sessionTag) : undefined;
+    const next = mutate(current);
+    if (current && next) {
+      if (next.seq < current.seq || (next.submittedSeq ?? 0) < (current.submittedSeq ?? 0)) {
+        throw new Error('session tag sequence regression refused');
+      }
+    }
+    if (next && (next.submittedSeq ?? 0) > next.seq) {
+      throw new Error('session tag submitted sequence exceeds current sequence');
+    }
+    if (next) row.sessionTag = structuredClone(next);
+    else delete row.sessionTag;
+  }, { sessionTagWrite: true });
+  return rows.get(sessionId)!;
 }
 
 export type EnsurePrincipalLaneSourceResult =
@@ -4046,8 +4609,8 @@ const PRINCIPAL_LANE_RUNTIME_KEYS = [
   'codexProfile', 'codexProfileHome', 'cliConfigDir', 'wrapperCli', 'agentFrozen', 'model', 'modelPin', 'reasoningEffort', 'modelBackendVariant',
   'backendType', 'mojoIdentity', 'mojoIdentityHostDefault',
   'sandbox', 'sandboxPaths', 'sandboxHidePaths',
-  'sandboxReadonlyPaths', 'sandboxNetwork', 'sandboxNetworkPolicy', 'sandboxWithholdBotSecret',
-  'protectedHttpEgressPolicy',
+  'sandboxReadonlyPaths', 'sandboxNetwork', 'sandboxNetworkPolicy', 'sandboxWithholdBotSecret', 'protectedResults', 'protectedResultTools',
+  'protectedHttpEgressPolicy', 'bytecloudBrokerStrict', 'bytecloudBrokerColdStart',
 ] as const satisfies readonly (keyof Session)[];
 
 function copyPrincipalLaneRuntimeConfig(source: Session, target: Session): void {
@@ -4849,7 +5412,8 @@ export function ensureShadowPrincipalLane(args: {
       return { status: 'ready', created: true, lane: binding, session: child, worktree };
     };
     result = args.worktree
-      ? runPrincipalLaneWorktreePublicationTransaction(store, args.worktree, operation)
+      ? withChatSessionCreationTransactionSync(() =>
+        runPrincipalLaneWorktreePublicationTransaction(store, args.worktree!, operation))
       : runOwnedWriteTransaction(store, false, operation);
   } catch (error) {
     if (error instanceof PrincipalLaneAuthorityChangedError) {
@@ -5822,6 +6386,31 @@ export function listSessionsStrict(): Session[] {
   return [...sessions.values()];
 }
 
+/**
+ * Rows of the store this process already holds in memory, and nothing more.
+ * Unlike the list/get readers this never loads, bootstraps, recovers or
+ * migrates. Undefined when nothing was loaded here or that load failed, so a
+ * caller that must not write host state fails closed instead of reading.
+ */
+export function peekLoadedSessions(): Session[] | undefined {
+  return loaded && !loadFailure ? [...sessions.values()] : undefined;
+}
+
+/** One first-routing receipt per durable session primary key, including closed sessions. */
+export function readEntryAgentStats(appId: string): EntryAgentStatsRow[] {
+  if (currentAppId !== appId) throw new Error('session store is not bound to the requested bot');
+  load();
+  if (loadFailure || !ownStore) throw new SessionStoreUnavailableError(loadFailure ?? new Error('session store is not attached'));
+  const rows = ownStore.db.prepare(`
+    WITH hits AS (
+      SELECT json_extract(row, '$.entryAgentHit') AS hit FROM sessions
+    )
+    SELECT hit, count(*) AS count FROM hits WHERE hit IS NOT NULL
+    GROUP BY json_extract(hit, '$.source', '$.connectorId', '$.groupChatId',
+                          '$.agent.kind', '$.agent.selectionKey', '$.agent.agentId', '$.cliId', '$.model')
+  `).all() as { hit: string; count: number }[];
+  return rows.map(({ hit, count }) => ({ ...JSON.parse(hit), count }));
+}
 /** Read-only configuration-change guard; unlike display snapshots, malformed rows fail closed. */
 export function readBotSessionsStrict(appId: string, dataDir = config.session.dataDir): Session[] {
   if (classifyStorePresence(appId, dataDir) === 'unmigrated') {
@@ -5918,15 +6507,38 @@ export function findActiveSessionsByChatStrict(chatId: string): Session[] {
       );
     }
   }
-  const matches = [...sessions.values()].filter(s => s.chatId === chatId && s.status === 'active');
+  const matches = new Map<string, Session>();
+  const ownDurableIds = new Set<string>();
+  const keyOf = (appId: string | undefined, sessionId: string) => `${appId ?? ''}\0${sessionId}`;
+  // The process cache may predate another daemon's commit. Read the current
+  // store fresh too, then let durable rows win over same-id cached projections;
+  // only a genuinely unpersisted runtime row is added from the cache.
+  const ownRef = currentAppId ? resolveStoreFile(currentAppId, dataDir) : undefined;
+  if (ownRef) {
+    for (const [sessionId, session] of readStoreEntries(ownRef, true)) {
+      ownDurableIds.add(sessionId);
+      if (session.chatId === chatId && session.status === 'active') {
+        const stamped = { ...session, larkAppId: ownRef.appId ?? session.larkAppId };
+        matches.set(keyOf(stamped.larkAppId, sessionId), stamped);
+      }
+    }
+  }
+  for (const session of sessions.values()) {
+    if (session.chatId === chatId && session.status === 'active' && !ownDurableIds.has(session.sessionId)) {
+      matches.set(keyOf(session.larkAppId ?? currentAppId, session.sessionId), session);
+    }
+  }
   for (const ref of listStoreRefs(dataDir, { strict: true })) {
     if (ref.appId === currentAppId) continue;
     for (const session of readStoreActiveRows(ref, undefined, { strict: true })) {
       // The store filename owns legacy rows that predate larkAppId persistence.
-      if (session.chatId === chatId) matches.push({ ...session, larkAppId: ref.appId ?? session.larkAppId });
+      if (session.chatId === chatId) {
+        const stamped = { ...session, larkAppId: ref.appId ?? session.larkAppId };
+        matches.set(keyOf(stamped.larkAppId, session.sessionId), stamped);
+      }
     }
   }
-  return matches;
+  return [...matches.values()];
 }
 
 export function findActiveSessionsByWorkingDir(workingDir: string): Session[] {
@@ -6202,6 +6814,16 @@ export function listActiveSessionIdsAcrossStores(
   for (const ref of refs) {
     const db = openDbForRead(ref.path);
     try {
+      const tables = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[])
+        .map(table => table.name));
+      if (!tables.has('sessions') && isContractOnlyDatabase(db)) {
+        const known = (opts.knownAppIds ?? (() => knownBotAppIds({ dataDir, strict: true })))();
+        // Contract-store probes can leave their namespace under session-stores.
+        // Only an unregistered, positively recognized non-session store is
+        // absent from the inventory. A configured bot's missing table still
+        // fails closed, as do corrupt or unknown database formats.
+        if (!known.has(ref.appId)) continue;
+      }
       const rows = db.prepare("SELECT session_id FROM sessions WHERE status = 'active'").all() as { session_id: string }[];
       for (const r of rows) ids.add(r.session_id);
     } finally {
@@ -6310,6 +6932,14 @@ function runUnownedRowTxn<T>(
   options: UnownedRowOptions,
   step: UnownedRowStep<T>,
 ): T | UnownedRowBlocked {
+  return withChatSessionCreationTransactionSync(() => runUnownedRowTxnWithFence(target, options, step));
+}
+
+function runUnownedRowTxnWithFence<T>(
+  target: { sessionId: string; larkAppId: string },
+  options: UnownedRowOptions,
+  step: UnownedRowStep<T>,
+): T | UnownedRowBlocked {
   const dataDir = options.dataDir ?? config.session.dataDir;
   const presence = classifyStorePresence(target.larkAppId, dataDir);
   if (presence === 'unmigrated') return { outcome: 'unmigrated' };
@@ -6345,10 +6975,18 @@ function runUnownedRowTxn<T>(
     if (!hit) return { outcome: 'missing' };
     const current = JSON.parse(hit.row) as Session;
     const previousStatus = current.status;
+    const previousChatId = current.chatId;
     const { publish, result } = step(current);
     if (!publish) return result;
-    const write = () => db!.prepare('UPDATE sessions SET status = ?, row = ? WHERE session_id = ?')
-      .run(sessionStatusText(current), JSON.stringify(current), target.sessionId);
+    const write = () => {
+      const persist = () => db!.prepare('UPDATE sessions SET status = ?, row = ? WHERE session_id = ?')
+        .run(sessionStatusText(current), JSON.stringify(current), target.sessionId);
+      if (current.status === 'active' && (previousStatus !== 'active' || previousChatId !== current.chatId)) {
+        withChatSessionCreationFenceSync(dataDir, current.chatId, sqliteTransactionIsOpen(db!), persist);
+        return;
+      }
+      persist();
+    };
     if (contract && current.status !== previousStatus) contract.usingDatabase(db, () => {
       const ref = { appId: target.larkAppId, sessionId: target.sessionId };
       contract.ensure(ref, { closed: previousStatus === 'closed' });

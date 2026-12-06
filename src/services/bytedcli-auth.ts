@@ -36,7 +36,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { logger } from '../utils/logger.js';
-import { isUsableOpenId } from '../utils/user-token.js';
+import { isUsableOpenId } from '../utils/open-id.js';
 import { scrubSessionTurnMarkerEnv } from '../utils/child-env.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
 import { cliAuthEpochAllows, readCliAuthEpoch, stampCliAuthEpoch } from './cli-auth-epoch.js';
@@ -115,7 +115,7 @@ async function readLoginState(openId: string): Promise<LoginObservation> {
     throw new BytedcliAuthUnavailableError('provider not ready');
   }
   const expiresAt = providerExpiry(data, sdk);
-  const fingerprint = data.authenticated ? loginFingerprint(data, sdk) : undefined;
+  const fingerprint = data.authenticated ? bytedcliLoginFingerprint(data, sdk) : undefined;
   return {
     authenticated: data.authenticated,
     ...(expiresAt ? { expiresAt } : {}),
@@ -125,7 +125,7 @@ async function readLoginState(openId: string): Promise<LoginObservation> {
 
 /** See {@link LoginObservation.fingerprint}. Only identity and expiry fields
  *  are read; credential fields in the same payload are ignored. */
-function loginFingerprint(
+export function bytedcliLoginFingerprint(
   data: Record<string, unknown>,
   sdk: Record<string, unknown> | undefined,
 ): string | undefined {
@@ -136,6 +136,27 @@ function loginFingerprint(
   const marks = [sdk?.expiresAt, sdk?.expires_at, sdk?.refreshTokenExpiresAt, data.token_expires_at, data.login_expires_at].map(text);
   if (!marks.some(Boolean)) return undefined;
   return JSON.stringify([text(sdk?.site), text(sdk?.authSource), ...account, ...marks]);
+}
+
+/** SDK-backed broker leases bind an account/provider, not token expiry.
+ * Alternate sources expose only the SDK account in status, so retain their
+ * existing expiry-sensitive checks. Personal token caches also stay unchanged. */
+export function bytedcliAccountBindingFingerprint(
+  data: Record<string, unknown>,
+  sdk: Record<string, unknown> | undefined,
+): string | undefined {
+  const text = (v: unknown) => (typeof v === 'string' || typeof v === 'number') ? String(v) : '';
+  const identity = (sdk?.identity ?? null) as Record<string, unknown> | null;
+  const account = [text(identity?.username), text(identity?.email)];
+  if (!account.some(Boolean)) return undefined;
+  const source = text(data.auth_source);
+  // Only the explicit SDK source binds account/provider without expiry marks:
+  // its normal refresh rotates expiry. Any other or absent/unknown source keeps
+  // the legacy expiry-sensitive fingerprint and its fail-closed undefined.
+  const legacy = source !== 'bytecloud_auth' ? bytedcliLoginFingerprint(data, sdk) : undefined;
+  if (source !== 'bytecloud_auth' && !legacy) return undefined;
+  return JSON.stringify([source, text(data.auth_as), text(sdk?.authType), text(sdk?.site), text(sdk?.authSource), ...account,
+    ...(legacy ? [legacy] : [])]);
 }
 
 /** ISO expiry from the status payload. Only the named expiry fields are read;
@@ -697,10 +718,11 @@ const authEpochs = new Map<string, number>();
 // Epoch invalidation must not release the HOME's operation lock while an old
 // provider child can still write its SDK cache.
 const credentialWork = new Map<string, Promise<unknown>>();
-function serializedCredentialWork<T>(openId: string, run: () => Promise<T>): Promise<T> {
+export function serializedCredentialWork<T>(openId: string, run: () => Promise<T>): Promise<T> {
   const previous = credentialWork.get(openId);
   const work = (async () => { await previous?.catch(() => null); return await run(); })();
   credentialWork.set(openId, work);
+  void work.finally(() => { if (credentialWork.get(openId) === work) credentialWork.delete(openId); }).catch(() => undefined);
   return work;
 }
 

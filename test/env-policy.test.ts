@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { buildBotWorkerEnv, buildSessionChildEnv, botInjectedEnv, inheritBotEnv, normalizeEnvPolicy } from '../src/core/env-policy.js';
 import { applySessionOwnerEnv } from '../src/utils/child-env.js';
+import { buildBotmuxEnvAssignments } from '../src/adapters/backend/tmux-backend.js';
+import { wecomManagedCoreEnvironment } from '../src/im/wecom/config/managed-core-env.js';
 import { envPolicyId, envPolicyRequiresColdStart, readEnvPolicyStamp, writeEnvPolicyStamp } from '../src/services/env-policy-stamp.js';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -79,12 +81,78 @@ describe('per-bot environment policy', () => {
     const child = buildSessionChildEnv(worker, { mode: 'strict' });
     for (const key of Object.keys(base)) expect(key in child, key).toBe(false);
   });
+  it('retains brand OpenAPI base overrides in the strict worker control env but not the CLI child', () => {
+    // R2 #4：strict worker 的保留清单漏了两个品牌基址变量，只配品牌 env 时
+    // worker 截图上传等路径回退官方域。它们是 worker 控制面配置，不进入
+    // CLI 子进程业务环境（不在 BOTMUX_INJECTED_ENV_KEYS）。
+    const base = {
+      ...host,
+      BOTMUX_FEISHU_OPEN_API_BASE_URL: 'https://worker-a.example.com',
+      BOTMUX_LARK_OPEN_API_BASE_URL: 'https://worker-lark.example.com',
+    };
+    const worker = buildBotWorkerEnv(base, { mode: 'strict' });
+    expect(worker.BOTMUX_FEISHU_OPEN_API_BASE_URL).toBe('https://worker-a.example.com');
+    expect(worker.BOTMUX_LARK_OPEN_API_BASE_URL).toBe('https://worker-lark.example.com');
+    const child = buildSessionChildEnv(worker, { mode: 'strict' });
+    expect(child.BOTMUX_FEISHU_OPEN_API_BASE_URL).toBeUndefined();
+    expect(child.BOTMUX_LARK_OPEN_API_BASE_URL).toBeUndefined();
+  });
+  it('keeps the whole core-only configuration in a strict worker, so it re-synthesizes its daemon bot', () => {
+    // The worker reloads bot configs itself; under BOTMUX_CORE_ONLY=1 that is
+    // the synthetic bot built from these keys, which must match the daemon's.
+    const coreEnv: NodeJS.ProcessEnv = {
+      ...wecomManagedCoreEnvironment({
+        managedCore: { botId: 'local_wecom_fixture', cli: 'codex', backend: 'pty', workingDirectory: '/test/work', port: 19997, stateDir: '/test/core', model: 'fixture-model' },
+      }, { HOME: '/test/home', PATH: '/usr/bin' }),
+      BOTMUX_CORE_CODEX_AUTH_SYNC: 'isolated',
+    };
+    const worker = buildBotWorkerEnv(coreEnv, { mode: 'strict' });
+    const coreKeys = Object.keys(coreEnv).filter(key => /^BOTMUX_(CORE_|API_)/.test(key));
+    expect(coreKeys).toContain('BOTMUX_CORE_CODEX_AUTH_SYNC');
+    for (const key of coreKeys) expect(worker[key], key).toBe(coreEnv[key]);
+  });
   it('keeps the fenced-run marker through strict worker, CLI and backend boundaries', () => {
     const worker = buildBotWorkerEnv({ ...host, BOTMUX_FENCED_RUN: '1' }, strict);
     const child = buildSessionChildEnv(worker, strict);
     const pane = inheritBotEnv(child, { mode: 'strict' });
     for (const [name, env] of Object.entries({ worker, child, pane })) expect(env.BOTMUX_FENCED_RUN, name).toBe('1');
     expect('BOTMUX_FENCED_RUN' in buildSessionChildEnv(buildBotWorkerEnv(host, strict), strict)).toBe(false);
+  });
+  it('keeps application-scoped mention suppression through strict worker and CLI boundaries', () => {
+    const policy = { BOTMUX_LARK_MENTION_POLICY: 'none', BOTMUX_LARK_MENTION_APP_ID: 'cli_test' };
+    const worker = buildBotWorkerEnv({ ...host, ...policy }, strict);
+    const child = buildSessionChildEnv(worker, strict);
+    const pane = inheritBotEnv(child, { mode: 'strict' });
+    for (const env of [worker, child, pane]) expect(env).toMatchObject(policy);
+    const ordinary = buildSessionChildEnv(buildBotWorkerEnv(host, strict), strict);
+    expect(ordinary.BOTMUX_LARK_MENTION_POLICY).toBeUndefined();
+    expect(ordinary.BOTMUX_LARK_MENTION_APP_ID).toBeUndefined();
+  });
+  it('forwards application-scoped mention suppression keys into tmux/zellij pane assignments', () => {
+    const assignments = buildBotmuxEnvAssignments({
+      BOTMUX: '1',
+      BOTMUX_LARK_MENTION_POLICY: 'none',
+      BOTMUX_LARK_MENTION_APP_ID: 'cli_test_app',
+    });
+    expect(assignments).toContain('BOTMUX_LARK_MENTION_POLICY=none');
+    expect(assignments).toContain('BOTMUX_LARK_MENTION_APP_ID=cli_test_app');
+    const absent = buildBotmuxEnvAssignments({ BOTMUX: '1' });
+    expect(absent.some(a => a.startsWith('BOTMUX_LARK_MENTION_POLICY='))).toBe(false);
+    expect(absent.some(a => a.startsWith('BOTMUX_LARK_MENTION_APP_ID='))).toBe(false);
+  });
+  it('retains the frozen TraeX snapshot, helper and ownership identity under strict policy', () => {
+    const runtime = {
+      BOTMUX_TRAEX_SNAPSHOT_DIR: '/snapshots/combo-a',
+      TRAEX_CODE_MODE_HOST_PATH: '/snapshots/combo-a/traex-code-mode-host',
+      BOTMUX_TRAEX_OCCUPANT_ID: 'occupant-a',
+      BOTMUX_TRAEX_DOMAIN_KEY: 'domain-a',
+    };
+    const worker = buildBotWorkerEnv({ ...host, ...runtime }, strict);
+    const child = buildSessionChildEnv(worker, strict);
+    for (const [key, value] of Object.entries(runtime)) {
+      expect(worker[key], `worker ${key}`).toBe(value);
+      expect(child[key], `child ${key}`).toBe(value);
+    }
   });
   it.each([
     { mode: 'strict' as const, socketRoot: '/test/private-tmux' },

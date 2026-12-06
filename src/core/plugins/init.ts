@@ -17,6 +17,7 @@ import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertValidPluginId, isValidPluginId } from './ids.js';
 import { readPluginRegistry } from '../../services/plugin-registry-store.js';
+import { redactChildEnv } from '../../utils/child-env.js';
 
 export const DEFAULT_PLUGIN_TEMPLATE_PACKAGE = '@botmux-ai/plugin-template';
 export const OFFICIAL_PLUGIN_SCOPE = '@botmux-ai';
@@ -132,7 +133,7 @@ function installTemplatePackage(source: string, targetDir: string, installRoot: 
       source,
     ], {
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, npm_config_audit: 'false', npm_config_fund: 'false' },
+      env: { ...redactChildEnv(process.env), npm_config_audit: 'false', npm_config_fund: 'false' },
       timeout: 120_000,
     });
   } catch (error) {
@@ -292,7 +293,7 @@ function generatePluginProject(templateRoot: string, outputDir: string, normaliz
 
 function runOptionalGitInit(targetDir: string): void {
   try {
-    execFileSync('git', ['init'], { cwd: targetDir, stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000 });
+    execFileSync('git', ['init'], { cwd: targetDir, stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000, env: redactChildEnv(process.env) });
   } catch {
     // A plugin directory is still usable without git; init should not fail only
     // because git is missing or unavailable in a restricted environment.
@@ -303,13 +304,13 @@ function runSelfTest(targetDir: string): void {
   execFileSync('npm', ['install'], {
     cwd: targetDir,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, npm_config_audit: 'false', npm_config_fund: 'false' },
+    env: { ...redactChildEnv(process.env), npm_config_audit: 'false', npm_config_fund: 'false' },
     timeout: 180_000,
   });
   execFileSync('npm', ['test'], {
     cwd: targetDir,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, npm_config_audit: 'false', npm_config_fund: 'false' },
+    env: { ...redactChildEnv(process.env), npm_config_audit: 'false', npm_config_fund: 'false' },
     timeout: 180_000,
   });
 }
@@ -348,6 +349,16 @@ export function initPlugin(rawName: string, options: PluginInitOptions = {}): Pl
 export function resolveOfficialPluginPackageSpec(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) return trimmed;
-  if (trimmed.startsWith('@') || trimmed.startsWith('.') || trimmed.startsWith('~') || isAbsolute(trimmed) || existsSync(resolve(trimmed))) return trimmed;
+  if (
+    trimmed.startsWith('github:')
+    || trimmed.startsWith('file:')
+    || trimmed.startsWith('@')
+    || trimmed.startsWith('.')
+    || trimmed.startsWith('~')
+    || isAbsolute(trimmed)
+    || existsSync(resolve(trimmed))
+  ) {
+    return trimmed;
+  }
   return isValidPluginId(trimmed) ? `${OFFICIAL_PLUGIN_PACKAGE_PREFIX}${trimmed}` : trimmed;
 }

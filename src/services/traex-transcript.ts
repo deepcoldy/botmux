@@ -51,6 +51,7 @@ import { nativeGoalFromEvent, type NativeGoalState } from './native-goal-state.j
 import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import { isTraexQuotaError, TRAEX_QUOTA_ERROR_CODE } from './traex-quota.js';
 import { isTraexModelAccessError, TRAEX_MODEL_ACCESS_ERROR_CODE } from './traex-model-access.js';
+import { isTraexToolImageUploadError, TRAEX_TOOL_IMAGE_UPLOAD_ERROR_CODE } from './traex-tool-image-recovery.js';
 import {
   splitCodexEventsByCutoff,
   extractLastCodexTurn,
@@ -78,18 +79,50 @@ import { isBotmuxGoalObjective } from '../workflows/v3/contract.js';
 import { stripBotmuxDisplayBlocks } from '../utils/prompt-display-strip.js';
 import { beginJsonlDrain, iterateJsonlLines } from './jsonl-cursor.js';
 import { traeHome, traeSessionsRoot, traeStateDbPath } from './traex-paths.js';
-import { traexHistoryInputMatches, traexSkillInputAliases } from './traex-skill-input.js';
+import { traexHistoryInputMatches, traexSkillInputAliases, stripTraexInputCorrelation } from './traex-skill-input.js';
 import { probeProcessOpenFiles, type ProcessOpenFilesDenial } from '../utils/process-open-files.js';
+import type { TraexNativeTurnLifecycleEvent } from '../core/traex-native-continuation.js';
 
 export { splitCodexEventsByCutoff as splitTraexEventsByCutoff };
 export { extractLastCodexTurn as extractLastTraexTurn };
 export type { CodexBridgeEvent as TraexBridgeEvent };
+
+/** A terminal may be adopted while its native turn is already running. Keep
+ * that unfinished input with the live partition, preserving its real timestamp
+ * and identity; completed history stays absorbed and can never be replayed. */
+export function splitTraexAdoptEvents(events: readonly CodexBridgeEvent[], cutoff: number): {
+  history: CodexBridgeEvent[]; live: CodexBridgeEvent[]; localSinceMs: number;
+} {
+  const split = splitCodexEventsByCutoff(events, cutoff);
+  let inputIndex = -1;
+  for (let i = split.history.length - 1; i >= 0; i--) {
+    if (split.history[i]!.kind === 'user') { inputIndex = i; break; }
+  }
+  const input = split.history[inputIndex];
+  const completed = split.history.slice(inputIndex + 1).some(event => event.kind === 'assistant_final'
+    // A late terminal from an older native turn says nothing about this input.
+    // Preserve the ordering fallback only when a legacy side lacks an id.
+    && (!input?.sourceTurnId || !event.sourceTurnId || event.sourceTurnId === input.sourceTurnId));
+  if (!input || completed) {
+    return { ...split, localSinceMs: cutoff };
+  }
+  return {
+    history: split.history.filter(event => event !== input),
+    live: [input, ...split.live],
+    localSinceMs: Math.min(cutoff, input.timestampMs),
+  };
+}
 
 export interface TraexDrainResult extends CodexDrainResult {
   /** Latest executor-reported model observed in the drained complete records. */
   latestModel?: string;
   /** Latest executor-reported reasoning effort observed in complete records. */
   latestReasoningEffort?: string;
+  /** Ordered native `task_started` / `task_complete` / `turn_aborted` edges
+   *  observed in this drain, including nested subagent continuations whose
+   *  `root_turn_id` differs from `turn_id` (kept off `events` so they never
+   *  claim a Lark turn in `CodexBridgeQueue`). */
+  nativeTurnLifecycle?: TraexNativeTurnLifecycleEvent[];
 }
 
 export interface TraexDrainOptions {
@@ -984,6 +1017,7 @@ export function drainTraexRollout(
   const sourceSessionId = traexSessionIdFromRolloutPath(path);
 
   const events: CodexBridgeEvent[] = [];
+  const nativeTurnLifecycle: TraexNativeTurnLifecycleEvent[] = [];
   let latestGoal: NativeGoalState | null | undefined;
   const collectCot = !probe || opts?.includeHistoryCot === true;
   const priorCot = probe ? undefined : traexCotProgress.get(path);
@@ -1053,12 +1087,23 @@ export function drainTraexRollout(
     // UserMessage display completion (observed gaps of 90-117s). Surface the
     // native lifecycle edge so the queue holds a provisional claim instead of
     // expiring the short pre-start lease while TraeX is running the turn.
-    // Nested turns (root_turn_id differs) never start a Lark turn.
+    // Nested turns (root_turn_id differs) never start a Lark turn, so keep them
+    // off `events` while recording them on `nativeTurnLifecycle` so the worker
+    // can distinguish native subagent continuations from post-terminal idle.
     if (obj.type === 'event_msg'
       && payload.type === 'task_started'
-      && sourceTurnId
-      && (payload.root_turn_id === undefined || payload.root_turn_id === sourceTurnId)) {
-      events.push({ ...base, kind: 'turn_started', text: '', sourceTurnId });
+      && sourceTurnId) {
+      const rootTurnId = typeof payload.root_turn_id === 'string' && payload.root_turn_id.length > 0
+        ? payload.root_turn_id
+        : undefined;
+      nativeTurnLifecycle.push({
+        kind: 'started',
+        turnId: sourceTurnId,
+        ...(rootTurnId ? { rootTurnId } : {}),
+      });
+      if (payload.root_turn_id === undefined || payload.root_turn_id === sourceTurnId) {
+        events.push({ ...base, kind: 'turn_started', text: '', sourceTurnId });
+      }
       continue;
     }
     // New TraeX rollouts persist genuine user input only in history_mutation.
@@ -1071,8 +1116,8 @@ export function drainTraexRollout(
         if (item?.type !== 'message' || item.role !== 'user'
           || meta?.turn_id !== sourceTurnId || !Array.isArray(meta.content_item_kinds)
           || !meta.content_item_kinds.includes('user.text') || !Array.isArray(item.content)) continue;
-        const text = item.content.flatMap((block: any) => block?.type === 'input_text'
-          && typeof block.text === 'string' ? [block.text] : []).join('');
+        const text = stripTraexInputCorrelation(item.content.flatMap((block: any) => block?.type === 'input_text'
+          && typeof block.text === 'string' ? [block.text] : []).join(''));
         if (text && claimUserTurn(sourceTurnId)) {
           const inputTextAliases = traexSkillInputAliases(text, item.content);
           events.push({ ...base, kind: 'user', text, sourceTurnId,
@@ -1115,7 +1160,7 @@ export function drainTraexRollout(
     if (obj.type === 'event_msg'
       && payload.type === 'user_message'
       && typeof payload.message === 'string') {
-      const userText = payload.message;
+      const userText = stripTraexInputCorrelation(payload.message);
       const inputTextAliases = traexSkillInputAliases(userText);
       if (!sourceTurnId) {
         if (takeExpectedTraexUserMirror(pendingUserMirrors, 'legacy', userText, base.timestampMs)) continue;
@@ -1147,7 +1192,7 @@ export function drainTraexRollout(
     }
     if (obj.type === 'event_msg'
       && payload.type === 'item_completed') {
-      const userText = itemCompletedUserText(payload.item);
+      const userText = stripTraexInputCorrelation(itemCompletedUserText(payload.item) ?? '');
       if (userText) {
         const inputTextAliases = traexSkillInputAliases(userText, payload.item.content);
         const sourceMessageId = typeof payload.item.id === 'string' && payload.item.id
@@ -1262,6 +1307,7 @@ export function drainTraexRollout(
       && payload.type === 'task_complete'
       && typeof payload.turn_id === 'string'
       && payload.turn_id.length > 0) {
+      nativeTurnLifecycle.push({ kind: 'ended', turnId: payload.turn_id });
       const terminalMirror = takeTraexUserMirrorAtTerminal(
         pendingUserMirrors,
         payload.turn_id,
@@ -1319,7 +1365,9 @@ export function drainTraexRollout(
         // the real reason instead of an empty-final alert.
         ...(failed ? {
           terminalStatus: 'failed' as const,
-          terminalErrorCode: isTraexModelAccessError(payload.error)
+          terminalErrorCode: isTraexToolImageUploadError(payload.error)
+            ? TRAEX_TOOL_IMAGE_UPLOAD_ERROR_CODE
+            : isTraexModelAccessError(payload.error)
             ? TRAEX_MODEL_ACCESS_ERROR_CODE
             : isTraexQuotaError(payload.error)
             ? TRAEX_QUOTA_ERROR_CODE
@@ -1339,6 +1387,7 @@ export function drainTraexRollout(
       && payload.type === 'turn_aborted'
       && typeof payload.turn_id === 'string'
       && payload.turn_id.length > 0) {
+      nativeTurnLifecycle.push({ kind: 'ended', turnId: payload.turn_id });
       const terminalMirror = takeTraexUserMirrorAtTerminal(
         pendingUserMirrors,
         payload.turn_id,
@@ -1388,7 +1437,29 @@ export function drainTraexRollout(
     ...(latestModel ? { latestModel } : {}),
     ...(latestReasoningEffort ? { latestReasoningEffort } : {}),
     ...(latestGoal !== undefined ? { latestGoal } : {}),
+    ...(nativeTurnLifecycle.length > 0 ? { nativeTurnLifecycle } : {}),
   };
+}
+
+/** Replay history with full final recovery and independent turn deduplication. */
+export function readTraexRolloutEvents(path: string, offset: number): CodexBridgeEvent[] {
+  const caches: Array<Map<string, unknown>> = [
+    traexPendingAgentCache, traexSeenUserTurns, traexSeenUserItems, traexPendingUserMirrors, traexCotProgress,
+  ];
+  const prior = caches.map(cache => {
+    const state = cache.get(path);
+    cache.delete(path);
+    return state;
+  });
+  try {
+    return drainTraexRollout(path, offset).events;
+  } finally {
+    for (const [index, cache] of caches.entries()) {
+      const state = prior[index];
+      if (state === undefined) cache.delete(path);
+      else cache.set(path, state);
+    }
+  }
 }
 
 /** Read the current TRAE runtime from complete rollout records without
@@ -2083,25 +2154,41 @@ export function traexResumeTargetLeftInDefaultHome(cliSessionId: string): string
   return findTraexRolloutBySessionId(cliSessionId, defaultHome) ? defaultHome : undefined;
 }
 
-/** Find the newest TRAE native session whose first prompt contains Botmux's
+/** Find the newest TRAE native session whose opening prompt contains Botmux's
  *  session id. This mirrors Codex's history.jsonl bridge, but TRAE keeps the
- *  mapping in the `threads` SQLite table. It is intentionally best-effort:
- *  callers fall back to treating `sessionId` as a native id when unavailable. */
-export function findTraexSessionIdByBotmuxSessionId(botmuxSessionId: string): string | undefined {
+ *  mapping in the `threads` SQLite table. TraeX 0.210+ rewrites
+ *  `first_user_message` on later follow-ups while keeping the original opening
+ *  prompt in `preview`, so inspect both columns (probing live schema columns
+ *  first for backward compatibility with older TraeX DBs). */
+export function findTraexSessionIdByBotmuxSessionId(
+  botmuxSessionId: string,
+  dbPath = traeStateDbPath(),
+): string | undefined {
   if (!botmuxSessionId) return undefined;
   return withTraeDb((db) => {
-    const rows = db.prepare(
-      'SELECT id, first_user_message AS firstMessage FROM threads ORDER BY created_at DESC LIMIT 200',
-    ).all() as { id?: string; firstMessage?: string }[];
+    const columns = new Set(
+      (db.prepare('PRAGMA table_info(threads)').all() as Array<{ name?: unknown }>)
+        .map(column => column.name),
+    );
+    if (!columns.has('id')) return undefined;
+    const hasFirst = columns.has('first_user_message');
+    const hasPreview = columns.has('preview');
+    if (!hasFirst && !hasPreview) return undefined;
+    const select = `SELECT id, ${hasFirst ? 'first_user_message AS firstMessage' : 'NULL AS firstMessage'}, ${hasPreview ? 'preview AS preview' : 'NULL AS preview'} FROM threads ORDER BY created_at DESC LIMIT 200`;
+    const rows = db.prepare(select).all() as { id?: string; firstMessage?: string | null; preview?: string | null }[];
+    // Preserve newest-first across columns: prefer immutable `preview` WITHIN
+    // each row (TraeX 0.208+/0.210+ keeps the original opening prompt there even
+    // after follow-ups overwrite `first_user_message`), then fall back to the
+    // same row's `first_user_message` for older schemas / empty preview. A
+    // column-wide first pass could return an older preview match ahead of a
+    // newer first-message match.
     for (const r of rows) {
-      if (typeof r.id === 'string'
-        && typeof r.firstMessage === 'string'
-        && r.firstMessage.includes(botmuxSessionId)) {
-        return r.id;
-      }
+      if (typeof r.id !== 'string') continue;
+      if (typeof r.preview === 'string' && r.preview.includes(botmuxSessionId)) return r.id;
+      if (typeof r.firstMessage === 'string' && r.firstMessage.includes(botmuxSessionId)) return r.id;
     }
     return undefined;
-  }) ?? undefined;
+  }, dbPath) ?? undefined;
 }
 
 /** One exact-id resolution path for launch arguments and resume receipts. */

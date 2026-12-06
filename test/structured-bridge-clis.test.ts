@@ -34,11 +34,12 @@ describe('structured-bridge-clis', () => {
     expect(STRUCTURED_BRIDGE_ADOPT_CLI_IDS).not.toContain('hermes');
     expect(isStructuredBridgeAdoptCli('hermes')).toBe(false);
     for (const id of STRUCTURED_BRIDGE_ALWAYS_CLI_IDS) {
-      // doubao has no /adopt transcript branch (like hermes/omp/ebsd).
-      if (id === 'hermes' || id === 'oh-my-pi' || id === 'ebsd' || id === 'doubao') continue;
+      // Doubao, NCA and CodeBuddy have no /adopt transcript branch (like hermes/omp/ebsd).
+      if (id === 'hermes' || id === 'oh-my-pi' || id === 'ebsd' || id === 'doubao' || id === 'nca' || id === 'codebuddy') continue;
       expect(STRUCTURED_BRIDGE_ADOPT_CLI_IDS).toContain(id);
     }
     expect(STRUCTURED_BRIDGE_ADOPT_CLI_IDS).not.toContain('doubao');
+    expect(STRUCTURED_BRIDGE_ADOPT_CLI_IDS).not.toContain('nca');
     expect(STRUCTURED_BRIDGE_ADOPT_CLI_IDS).not.toContain('oh-my-pi');
     expect(STRUCTURED_BRIDGE_ADOPT_CLI_IDS).not.toContain('ebsd');
   });
@@ -70,6 +71,11 @@ describe('structured-bridge-clis', () => {
     expect(supportsZeroPromptStructuredBridge('codex')).toBe(true);
     expect(supportsZeroPromptStructuredBridge('claude-code')).toBe(false);
     expect(supportsTranscriptReplyDelivery('claude-code')).toBe(true);
+    // atomcode emits authoritative finals over its runner OSC channel rather
+    // than the disk-tailing structured bridge.
+    expect(isStructuredBridgeFallbackActive('atomcode')).toBe(false);
+    expect(supportsZeroPromptStructuredBridge('atomcode')).toBe(false);
+    expect(supportsTranscriptReplyDelivery('atomcode')).toBe(true);
   });
 
   it('adopt idle/input allowlists match historical worker behaviour', () => {

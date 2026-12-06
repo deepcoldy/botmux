@@ -8,6 +8,7 @@ import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
 import { store } from './store.js';
 import {
   updateResponseNeedsRestart,
+  hasDashboardVersionData,
   pollUpdateStatus,
   classifyOtherUpdate,
   observedInstallCompleted,
@@ -17,15 +18,21 @@ import {
 } from './update-action.js';
 import { ui } from './ui.js';
 import { SessionEnvEditor, type SessionEnvScope } from './session-env-editor.js';
+import { ApiTokensSection } from './api-tokens-section.js';
 import { ScheduleBotGrantsEditor, type ScheduleBotGrantBotOption } from './schedule-bot-grants-editor.js';
 import type { ScheduleBotGrant } from '../../global-config.js';
 import { SETTINGS_SECTIONS, type SettingsSection } from './settings-sections.js';
 import { PromptCacheEditor } from './prompt-cache-editor.js';
 import { readPromptCacheConfig, resolvePromptCachePolicy, type PromptCacheConfig } from '../../services/prompt-cache-policy.js';
 import { ProviderRecoveryEditor } from './provider-recovery-editor.js';
+import { ExecutionConcurrencyEditor } from './execution-concurrency-editor.js';
 import { readProviderRecoveryConfig, type ProviderRecoveryConfig } from '../../services/provider-recovery-policy.js';
 import { confirm } from './confirm-modal.js';
 import { toast } from './toast.js';
+import { TASK_ROUTING_LIMITS, type TaskRoutingMatcherMode } from '../../core/task-routing/model.js';
+import { dispatchTaskRoutingChanged } from './task-routing-model.js';
+import { normalizeOpenApiBaseUrl } from '../../im/lark/open-api-base-url.js';
+import { larkHosts } from '../../im/lark/lark-hosts.js';
 import {
   AUTO_CLEANUP_HOUR_OPTIONS as IDLE_CLEANUP_HOUR_OPTIONS,
   idleCleanupHoursLabel,
@@ -35,14 +42,17 @@ import {
 const GLOBAL_SESSION_ENV_SCOPE: SessionEnvScope = { kind: 'global' };
 
 interface MaintenanceTaskCfg { enabled?: boolean; time?: string }
-interface MaintenanceCfg { autoUpdate?: MaintenanceTaskCfg; autoRestart?: MaintenanceTaskCfg; notifyOnNewVersion?: boolean }
+interface MaintenanceCfg { autoUpdate?: MaintenanceTaskCfg; autoRestart?: MaintenanceTaskCfg; notifyOnNewVersion?: boolean; builtinCodexUpdateSource?: 'internal' | 'none' }
 
 interface DashboardSettings {
   groupNamePrefix: string;
   groupOwnerNotice: boolean;
   worktreeRoot: string;
+  larkOpenApiBaseUrls: { feishu: string; lark: string };
   publicReadOnly: boolean;
   openTerminalInFeishu: boolean;
+  taskProgressInCard?: boolean;
+  taskProgressMinSteps?: number;
   enableLocalCliOpen: boolean;
   localCliOpenMode: 'attach' | 'resume';
   chatBotDiscovery: boolean;
@@ -123,9 +133,20 @@ interface DashboardSettings {
   whiteboard: { enabled: boolean };
   workflow: { enabled: boolean; nodeExecutor: 'ephemeral' | 'bot'; handoffIdentity: boolean };
   sessionCleanup: { archiveCodex?: boolean; enabled: boolean; olderThanHours: IdleCleanupHours; intervalMinutes: number };
+  executionConcurrency: import('../../core/execution-capacity-policy.js').ExecutionConcurrencyConfig | null;
   promptCache: PromptCacheConfig | null;
   providerRecovery: ProviderRecoveryConfig | null;
   multiTopic: { enabled: boolean; taskTreeCard: boolean };
+  taskRouting: import('../../core/task-routing/model.js').TaskRoutingGlobalConfig & {
+    enabled: boolean;
+    botOptions?: Array<{
+      larkAppId: string;
+      botName: string | null;
+      cliId: string;
+      online: boolean;
+      oneShotAllowed: boolean;
+    }>;
+  };
   remoteAccess: boolean;
   /** OAuth 回跳基址；'' = 未配置（退回 127.0.0.1 粘贴流程）。 */
   oauthRedirectBase: string;
@@ -147,8 +168,8 @@ interface InstallEntry { binPath: string; root: string; kind: InstallKind }
 interface NodeCheck { version: string; major: number; required: number; ok: boolean }
 interface CliRuntimeUpdateStatus {
   cliId: 'codex';
-  runtimeId: string;
-  displayName: string;
+  runtimeId?: string;
+  displayName?: string;
   binPath: string;
   provider: 'internal' | 'auto' | 'self' | 'npm';
   managed: boolean;
@@ -171,6 +192,9 @@ interface UpdateStatus {
   localDevUpdatable?: boolean;
   updateSupported: boolean;
   releaseInstallRequired?: boolean;
+  sourceReleaseAvailable?: boolean;
+  sourceReleasePending?: boolean;
+  sourceReleaseBackup?: string;
   // 'binary' = 编译版独立二进制（install.sh 形态），不归任何包管理器所有，
   // 自己下载 release 资产替换自身。
   updateManager: 'npm' | 'pnpm' | 'yarn' | 'bun' | 'binary' | 'unknown';
@@ -222,8 +246,18 @@ export function parseSettings(s: any): DashboardSettings {
     // default ON — only an explicit persisted false disables (server snapshot)
     groupOwnerNotice: s?.groupOwnerNotice !== false,
     worktreeRoot: typeof s?.worktreeRoot === 'string' ? s.worktreeRoot : '',
+    larkOpenApiBaseUrls: {
+      feishu: typeof s?.larkOpenApiBaseUrls?.feishu === 'string' ? s.larkOpenApiBaseUrls.feishu : '',
+      lark: typeof s?.larkOpenApiBaseUrls?.lark === 'string' ? s.larkOpenApiBaseUrls.lark : '',
+    },
     publicReadOnly: s?.publicReadOnly === true,
     openTerminalInFeishu: s?.openTerminalInFeishu === true,
+    taskProgressInCard: s?.taskProgressInCard === true,
+    taskProgressMinSteps: typeof s?.taskProgressMinSteps === 'number'
+      && Number.isFinite(s.taskProgressMinSteps)
+      && s.taskProgressMinSteps >= 2 && s.taskProgressMinSteps <= 10
+      ? Math.round(s.taskProgressMinSteps)
+      : 3,
     enableLocalCliOpen: s?.enableLocalCliOpen === true,
     localCliOpenMode: s?.localCliOpenMode === 'resume' ? 'resume' : 'attach',
     chatBotDiscovery: s?.chatBotDiscovery !== false,
@@ -319,9 +353,16 @@ export function parseSettings(s: any): DashboardSettings {
         ? Math.floor(s.sessionCleanup.intervalMinutes)
         : 60,
     },
+    executionConcurrency: s?.executionConcurrency && typeof s.executionConcurrency === 'object'
+      ? s.executionConcurrency as import('../../core/execution-capacity-policy.js').ExecutionConcurrencyConfig : null,
     promptCache: readPromptCacheConfig(s?.promptCache) ?? null,
     providerRecovery: readProviderRecoveryConfig(s?.providerRecovery) ?? null,
     multiTopic: { enabled: s?.multiTopic?.enabled !== false, taskTreeCard: s?.multiTopic?.taskTreeCard === true },
+    taskRouting: {
+      ...s?.taskRouting,
+      enabled: s?.taskRouting?.enabled === true,
+      botOptions: Array.isArray(s?.taskRouting?.botOptions) ? s.taskRouting.botOptions : [],
+    },
     remoteAccess: s?.remoteAccess === true,
     oauthRedirectBase: typeof s?.oauthRedirectBase === 'string' ? s.oauthRedirectBase : '',
     httpProxy: typeof s?.httpProxy === 'string' ? s.httpProxy : '',
@@ -350,7 +391,7 @@ function installKindLabel(kind: string, tr: ReturnType<typeof useT>): string {
   return tr('update.kindUnknown');
 }
 
-function SettingsPage() {
+export function SettingsPage() {
   const tr = useT();
   const mountedRef = useRef(false);
   const timersRef = useRef<Set<number>>(new Set());
@@ -416,8 +457,16 @@ function SettingsPage() {
       const body = await r.json().catch(() => ({}));
       if (!mountedRef.current) return;
       if (!r.ok) {
+        const message = [body?.error, body?.detail].find(
+          (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0,
+        );
         setUpStatus(null);
-        setUpStatusError(body?.error ?? `HTTP ${r.status}`);
+        setUpStatusError(message ?? `HTTP ${r.status}`);
+        return;
+      }
+      if (!hasDashboardVersionData(body)) {
+        setUpStatus(null);
+        setUpStatusError(tr('update.invalidStatusResponse'));
         return;
       }
       setUpStatus(body as UpdateStatus);
@@ -427,7 +476,7 @@ function SettingsPage() {
       setUpStatus(null);
       setUpStatusError(e instanceof Error ? e.message : String(e));
     }
-  }, []);
+  }, [tr]);
 
   const fetchAutostart = useCallback(async () => {
     setAutostartLoading(true);
@@ -549,6 +598,9 @@ function SettingsPage() {
       setSettings(saved);
       ui.publicReadOnly = saved.publicReadOnly;
       store.setScheduleTimeZone(saved.effectiveScheduleTimeZone);
+      if (key === 'taskRouting') {
+        dispatchTaskRoutingChanged(saved.taskRouting.enabled);
+      }
       // If this write triggered a live TraeX plugin install, surface its result
       // instead of the generic "saved" toast.
       const traexMsg = traexInstallMessage(body.herdrTraexInstall, tr);
@@ -571,6 +623,9 @@ function SettingsPage() {
           setSettings(confirmed);
           ui.publicReadOnly = confirmed.publicReadOnly;
           store.setScheduleTimeZone(confirmed.effectiveScheduleTimeZone);
+          if (key === 'taskRouting') {
+            dispatchTaskRoutingChanged(confirmed.taskRouting.enabled);
+          }
           reconciled = true;
         }
       } catch { /* still offline: fall back to the pre-save snapshot */ }
@@ -670,15 +725,17 @@ function SettingsPage() {
     pollReconnect();
   }
 
-  async function doUpdate(forceLocal = false): Promise<void> {
+  async function doUpdate(forceLocal = false, installRelease = false): Promise<void> {
     const s = upStatus;
     if (!s) return;
-    if (!s.node.ok) {
+    if (!installRelease && !s.node.ok) {
       toast(tr('update.nodeTooOldAlert', { version: s.node.version, required: s.node.required }), { kind: 'warning' });
       return;
     }
     const localDev = s.localDevInstall === true;
-    if (localDev) {
+    if (installRelease) {
+      if (!localDev || !s.sourceReleaseAvailable || !s.latest) return;
+    } else if (localDev) {
       if (!s.localDevUpdatable) { toast(tr('update.localDev'), { kind: 'warning' }); return; }
     } else if (!s.updateSupported || !s.updateCommand) {
       toast(tr('update.unsupportedInstall'), { kind: 'warning' });
@@ -700,14 +757,16 @@ function SettingsPage() {
       } finally { if (mountedRef.current) setUpBusy(false); }
       if (!forceToken || !mountedRef.current) return;
     }
-    const confirmMsg = localDev
+    const confirmMsg = installRelease
+      ? tr('update.confirmSourceRelease', { version: `v${s.latest}` })
+      : localDev
       ? tr('update.confirmUpdateLocalDev')
       : s.latest
         ? tr('update.confirmUpdate', { version: `v${s.latest}`, command: s.updateCommand! })
         : tr('update.confirmUpdateNoVer', { command: s.updateCommand! });
     if (!forceLocal && !await confirm({ title: tr('update.confirmUpdateTitle'), message: confirmMsg, confirmLabel: tr('update.btnRunUpdate'), cancelLabel: tr('update.btnCancel') })) return;
     setUpBusy(true);
-    setUpMsg({ text: localDev ? tr('update.updatingLocalDev') : tr('update.updating', { command: s.updateCommand! }) });
+    setUpMsg({ text: installRelease ? tr('update.binaryDownloading', { version: `v${s.latest}` }) : localDev ? tr('update.updatingLocalDev') : tr('update.updating', { command: s.updateCommand! }) });
     const stopUpdatePoll = (): void => {
       updatePollStopRef.current?.();
       updatePollStopRef.current = null;
@@ -720,7 +779,10 @@ function SettingsPage() {
       }
     }, 1000);
     try {
-      const r = await fetch('/api/update/run', forceToken ? {
+      const r = await fetch('/api/update/run', installRelease ? {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ installRelease: true, version: s.latest }),
+      } : forceToken ? {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ forceLocal: true, previewToken: forceToken }),
       } : { method: 'POST' });
@@ -777,11 +839,16 @@ function SettingsPage() {
         return;
       }
       stopUpdatePoll();
+      if (body.sourceReleaseInstalled) {
+        await fetchStatus();
+        if (!mountedRef.current) return;
+      }
       // A restart is needed when the server says so (local-dev build always
       // regenerates dist/, even when HEAD didn't move) or when the version
       // changed (generic npm/pnpm/bun path, which sets no restartRequired).
       const needsRestart = updateResponseNeedsRestart(body);
-      const backupNotice = body.backupRef ? '\n' + tr('update.forceBackup', { ref: String(body.backupRef) }) : '';
+      const backupNotice = (body.backupRef ? '\n' + tr('update.forceBackup', { ref: String(body.backupRef) }) : '')
+        + (body.backupLauncher ? '\n' + tr('update.sourceReleaseBackup', { path: String(body.backupLauncher) }) : '');
       if (needsRestart) {
         setUpBusy(false);
         // `changed` reflects whether the source actually advanced; a build-only
@@ -850,6 +917,7 @@ function SettingsPage() {
       }}
       onUpdate={() => void doUpdate()}
       onForceUpdate={() => void doUpdate(true)}
+      onInstallRelease={() => void doUpdate(false, true)}
       onRestart={() => { void (async () => { if (await confirm({ title: tr('update.confirmRestartTitle'), message: tr('update.confirmPlainRestart'), confirmLabel: tr('update.btnRestartNow'), cancelLabel: tr('update.btnCancel') })) void doRestart(null); })(); }}
     />
   );
@@ -921,7 +989,7 @@ export function SettingsBody(props: {
   const autoUpdateDisabled = !canWrite || settings.localDevInstall || !settings.autoUpdateSupported;
   const autoRestartDisabled = !canWrite || settings.maintenance.autoUpdate?.enabled !== true;
 
-  const saveBoolean = (key: 'groupOwnerNotice' | 'publicReadOnly' | 'openTerminalInFeishu' | 'enableLocalCliOpen' | 'chatBotDiscovery' | 'codexRpcInput' | 'autoUpgradeCodexSessions' | 'terminalEffortWriteback' | 'reapOrphanTmuxServers' | 'tmuxOrphanSessionSweep' | 'tmuxOrphanSessionBareWrapperKill' | 'bypassCodexHookTrust' | 'hideCodexRateLimitModelNudge' | 'cardBrandLabel' | 'modelQueueNotify' | 'stuckCardInitiatorKeys' | 'noVisibleOutputHint' | 'crossPrincipalInterruption' | 'remoteAccess', value: boolean) => {
+  const saveBoolean = (key: 'groupOwnerNotice' | 'publicReadOnly' | 'openTerminalInFeishu' | 'taskProgressInCard' | 'enableLocalCliOpen' | 'chatBotDiscovery' | 'codexRpcInput' | 'autoUpgradeCodexSessions' | 'terminalEffortWriteback' | 'reapOrphanTmuxServers' | 'tmuxOrphanSessionSweep' | 'tmuxOrphanSessionBareWrapperKill' | 'bypassCodexHookTrust' | 'hideCodexRateLimitModelNudge' | 'cardBrandLabel' | 'modelQueueNotify' | 'stuckCardInitiatorKeys' | 'noVisibleOutputHint' | 'crossPrincipalInterruption' | 'remoteAccess', value: boolean) => {
     void props.onSave(key, { [key]: value }, s => ({ ...s, [key]: value }));
   };
   const saveHerdrTraexPlugin = (patch: Partial<Pick<DashboardSettings['herdrTraexPlugin'], 'enabled' | 'source' | 'ref'>>) => {
@@ -952,6 +1020,11 @@ export function SettingsBody(props: {
       s => ({ ...s, scheduleBotGrants: { ...s.scheduleBotGrants, ...patch } }),
     );
   };
+  const builtinSource = settings.maintenance.builtinCodexUpdateSource ?? 'internal';
+  const builtinSources = [
+    { value: 'internal' as const, label: tr('settings.builtinCodexOfficial') },
+    { value: 'none' as const, label: tr('botDefaults.runtimeProviderNone') },
+  ];
   const repoModeOptions = useMemo(() => [
     { value: 'all' as const, label: tr('settings.repoPickerModeAll') },
     { value: 'repos' as const, label: tr('settings.repoPickerModeRepos') },
@@ -1001,6 +1074,29 @@ export function SettingsBody(props: {
             )}
           />
         </SettingsBlock>
+        <SettingsBlock id="settings-lark-openapi" title={tr('settings.sectionLarkOpenApi')}>
+          <p className="muted">{tr('settings.openApiBaseUrlHelp')}</p>
+          <OpenApiBaseUrlRow
+            brand="feishu"
+            value={settings.larkOpenApiBaseUrls.feishu}
+            disabled={dis || savingKey === 'larkOpenApiBaseUrls'}
+            onSave={value => props.onSave(
+              'larkOpenApiBaseUrls',
+              { larkOpenApiBaseUrls: { feishu: value } },
+              s => ({ ...s, larkOpenApiBaseUrls: { ...s.larkOpenApiBaseUrls, feishu: value } }),
+            )}
+          />
+          <OpenApiBaseUrlRow
+            brand="lark"
+            value={settings.larkOpenApiBaseUrls.lark}
+            disabled={dis || savingKey === 'larkOpenApiBaseUrls'}
+            onSave={value => props.onSave(
+              'larkOpenApiBaseUrls',
+              { larkOpenApiBaseUrls: { lark: value } },
+              s => ({ ...s, larkOpenApiBaseUrls: { ...s.larkOpenApiBaseUrls, lark: value } }),
+            )}
+          />
+        </SettingsBlock>
         <SettingsBlock id="settings-cards" title={tr('settings.sectionCards')}>
           <ToggleRow
             title={tr('settings.modelQueueNotify')}
@@ -1024,6 +1120,38 @@ export function SettingsBody(props: {
             disabled={dis || savingKey === 'openTerminalInFeishu'}
             onChange={value => saveBoolean('openTerminalInFeishu', value)}
           />
+          <ToggleRow
+            title={tr('settings.taskProgressInCard')}
+            help={tr('settings.taskProgressInCardHelp')}
+            checked={settings.taskProgressInCard === true}
+            disabled={dis || savingKey === 'taskProgressInCard'}
+            dataAction="toggle-task-progress-in-card"
+            onChange={value => saveBoolean('taskProgressInCard', value)}
+          />
+          <div className="settings-field-row">
+            <FieldTitle help={tr('settings.taskProgressMinStepsHelp')}>{tr('settings.taskProgressMinSteps')}</FieldTitle>
+            <DropdownMenu
+              id="settings-menu-taskProgressMinSteps"
+              className="settings-field-menu"
+              ariaLabel={tr('settings.taskProgressMinSteps')}
+              disabled={dis || savingKey === 'taskProgressMinSteps'}
+              value={String(settings.taskProgressMinSteps ?? 3)}
+              label={tr('settings.taskProgressMinStepsOption', { steps: settings.taskProgressMinSteps ?? 3 })}
+              options={[2, 3, 4, 5, 6, 7, 8, 9, 10].map(n => ({
+                value: String(n),
+                label: tr('settings.taskProgressMinStepsOption', { steps: n }),
+              }))}
+              onChange={value => {
+                const nextSteps = Number(value);
+                if (!Number.isInteger(nextSteps) || nextSteps < 2 || nextSteps > 10) return;
+                void props.onSave(
+                  'taskProgressMinSteps',
+                  { taskProgressMinSteps: nextSteps },
+                  cur => ({ ...cur, taskProgressMinSteps: nextSteps }),
+                );
+              }}
+            />
+          </div>
           <ToggleRow
             title={tr('settings.stuckCardInitiatorKeys')}
             help={tr('settings.stuckCardInitiatorKeysHelp')}
@@ -1272,6 +1400,18 @@ export function SettingsBody(props: {
             }}
           />
         </SettingsBlock>
+        <SettingsBlock id="settings-task-routing" title={tr('settings.sectionTaskRouting')}>
+          <TaskRoutingSettingsEditor
+            value={settings.taskRouting}
+            disabled={dis}
+            saving={savingKey === 'taskRouting'}
+            onSave={(patch, optimistic) => props.onSave(
+              'taskRouting',
+              { taskRouting: patch },
+              s => ({ ...s, taskRouting: optimistic(s.taskRouting) }),
+            )}
+          />
+        </SettingsBlock>
         <SettingsBlock id="settings-repo-picker" title={tr('settings.sectionRepoPicker')}>
           <div className="settings-field-row">
             <FieldTitle help={tr('settings.repoPickerModeHelp')}>{tr('settings.repoPickerMode')}</FieldTitle>
@@ -1344,11 +1484,22 @@ export function SettingsBody(props: {
             onSave={next => props.onSave('providerRecovery', { providerRecovery: next }, s => ({ ...s, providerRecovery: next }))}
           />
         </SettingsBlock>
+        <SettingsBlock id="settings-execution-concurrency" title={tr('settings.sectionExecutionConcurrency')}>
+          <p className="settings-help">{tr('settings.executionConcurrencyNote')}</p>
+          <ExecutionConcurrencyEditor
+            scope="global"
+            value={settings.executionConcurrency}
+            disabled={dis || savingKey === 'executionConcurrency'}
+            onSave={next => props.onSave('executionConcurrency', { executionConcurrency: next }, s => ({ ...s, executionConcurrency: next }))}
+          />
+        </SettingsBlock>
       </SettingsGroup>
-      {/* 表格型区块：不进上面的瀑布流窄栏，单独一组占满宽度。 */}
       <SettingsGroup className="settings-group-session-env">
         <SettingsBlock id="settings-session-env" title={tr('sessionEnv.sectionTitle')}>
           <SessionEnvEditor scope={GLOBAL_SESSION_ENV_SCOPE} />
+        </SettingsBlock>
+        <SettingsBlock id="settings-api-tokens" title={tr('apiTokens.sectionTitle')}>
+          <ApiTokensSection />
         </SettingsBlock>
       </SettingsGroup>
       </SettingsModule>
@@ -1471,6 +1622,23 @@ export function SettingsBody(props: {
               }));
             }}
           />
+          <div className="settings-field-row">
+            <FieldTitle help={tr('settings.builtinCodexUpdateSourceHelp')}>{tr('settings.builtinCodexUpdateSource')}</FieldTitle>
+            <DropdownMenu
+              className="settings-field-menu"
+              ariaLabel={tr('settings.builtinCodexUpdateSource')}
+              disabled={!canWrite || savingKey === 'builtinCodexUpdateSource'}
+              value={builtinSource}
+              label={dropdownLabel(builtinSources, builtinSource)}
+              options={builtinSources}
+              onChange={value => {
+                void props.onSave('builtinCodexUpdateSource', { maintenance: { builtinCodexUpdateSource: value } }, s => ({
+                  ...s,
+                  maintenance: { ...s.maintenance, builtinCodexUpdateSource: value },
+                }));
+              }}
+            />
+          </div>
           <HttpProxyRow
             value={settings.httpProxy}
             disabled={!canWrite || savingKey === 'httpProxy'}
@@ -1759,6 +1927,231 @@ export function CodexNotifierSettingsEditor(props: {
           ) : null}
         </div>
       ) : null}
+    </>
+  );
+}
+
+export function TaskRoutingSettingsEditor(props: {
+  value: DashboardSettings['taskRouting'];
+  disabled: boolean;
+  saving: boolean;
+  onSave(
+    patch: Record<string, unknown>,
+    optimistic: (current: DashboardSettings['taskRouting']) => DashboardSettings['taskRouting'],
+  ): Promise<void> | void;
+}) {
+  const tr = useT();
+  const controlsDisabled = props.disabled || props.saving;
+  const savedPolicy = props.value.policy ?? '';
+  const savedMode: TaskRoutingMatcherMode = props.value.matcher?.mode === 'bot' ? 'bot' : 'rule';
+  const savedBotAppId = props.value.matcher?.botAppId ?? '';
+  const savedTimeoutSec = Math.round(
+    (props.value.matcher?.timeoutMs ?? TASK_ROUTING_LIMITS.defaultMatcherTimeoutMs) / 1_000,
+  );
+
+  const [policyDraft, setPolicyDraft] = useState(savedPolicy);
+  const [matcherModeDraft, setMatcherModeDraft] = useState<TaskRoutingMatcherMode>(savedMode);
+  const [botDraft, setBotDraft] = useState(savedBotAppId);
+  const [timeoutSecDraft, setTimeoutSecDraft] = useState(String(savedTimeoutSec));
+
+  useEffect(() => { setPolicyDraft(savedPolicy); }, [savedPolicy]);
+  useEffect(() => { setMatcherModeDraft(savedMode); }, [savedMode]);
+  useEffect(() => { setBotDraft(savedBotAppId); }, [savedBotAppId]);
+  useEffect(() => { setTimeoutSecDraft(String(savedTimeoutSec)); }, [savedTimeoutSec]);
+
+  const rawBotOptions = props.value.botOptions ?? [];
+  const botMenuOptions = useMemo(() => {
+    const items = rawBotOptions.map(bot => ({
+      value: bot.larkAppId,
+      label: [bot.botName || bot.larkAppId, bot.cliId, !bot.online ? tr('taskRouting.pillOffline') : '']
+        .filter(Boolean)
+        .join(' · '),
+    }));
+    if (botDraft && !items.some(item => item.value === botDraft)) {
+      items.push({ value: botDraft, label: botDraft });
+    }
+    return [
+      { value: '', label: tr('settings.taskRoutingMatcherBotPlaceholder') },
+      ...items,
+    ];
+  }, [botDraft, rawBotOptions, tr]);
+
+  const modeOptions = useMemo(() => [
+    { value: 'rule' as const, label: tr('settings.taskRoutingMatcherModeRule') },
+    { value: 'bot' as const, label: tr('settings.taskRoutingMatcherModeBot') },
+  ], [tr]);
+
+  const selectedBotMeta = rawBotOptions.find(bot => bot.larkAppId === botDraft);
+  const policyDirty = policyDraft.trim() !== savedPolicy.trim();
+  const policyCharCount = Array.from(policyDraft).length;
+
+  function resolveTimeoutMs(rawSec: string): number {
+    const sec = Math.round(Number(rawSec));
+    if (!Number.isFinite(sec)) return savedTimeoutSec * 1_000;
+    const minSec = Math.ceil(TASK_ROUTING_LIMITS.minMatcherTimeoutMs / 1_000);
+    const maxSec = Math.floor(TASK_ROUTING_LIMITS.maxMatcherTimeoutMs / 1_000);
+    return Math.max(minSec, Math.min(maxSec, sec)) * 1_000;
+  }
+
+  function savePolicy(): void {
+    const trimmed = policyDraft.trim();
+    void props.onSave(
+      { policy: trimmed },
+      current => ({ ...current, ...(trimmed ? { policy: trimmed } : { policy: undefined }) }),
+    );
+  }
+
+  function changeMatcherMode(nextMode: TaskRoutingMatcherMode): void {
+    setMatcherModeDraft(nextMode);
+    if (nextMode === 'rule') {
+      void props.onSave(
+        { matcher: { mode: 'rule' } },
+        current => ({ ...current, matcher: { mode: 'rule' } }),
+      );
+      return;
+    }
+    if (botDraft) {
+      const timeoutMs = resolveTimeoutMs(timeoutSecDraft);
+      void props.onSave(
+        { matcher: { mode: 'bot', botAppId: botDraft, timeoutMs } },
+        current => ({ ...current, matcher: { mode: 'bot', botAppId: botDraft, timeoutMs } }),
+      );
+    }
+  }
+
+  function changeMatcherBot(nextBotAppId: string): void {
+    setBotDraft(nextBotAppId);
+    if (!nextBotAppId) {
+      setMatcherModeDraft('rule');
+      void props.onSave(
+        { matcher: { mode: 'rule' } },
+        current => ({ ...current, matcher: { mode: 'rule' } }),
+      );
+      return;
+    }
+    const timeoutMs = resolveTimeoutMs(timeoutSecDraft);
+    void props.onSave(
+      { matcher: { mode: 'bot', botAppId: nextBotAppId, timeoutMs } },
+      current => ({ ...current, matcher: { mode: 'bot', botAppId: nextBotAppId, timeoutMs } }),
+    );
+  }
+
+  function commitTimeoutSec(): void {
+    const sec = Math.round(Number(timeoutSecDraft));
+    const minSec = Math.ceil(TASK_ROUTING_LIMITS.minMatcherTimeoutMs / 1_000);
+    const maxSec = Math.floor(TASK_ROUTING_LIMITS.maxMatcherTimeoutMs / 1_000);
+    if (!Number.isFinite(sec) || sec < minSec || sec > maxSec) {
+      setTimeoutSecDraft(String(savedTimeoutSec));
+      return;
+    }
+    setTimeoutSecDraft(String(sec));
+    const timeoutMs = sec * 1_000;
+    if (matcherModeDraft !== 'bot' || !botDraft) return;
+    if (timeoutMs === (props.value.matcher?.timeoutMs ?? TASK_ROUTING_LIMITS.defaultMatcherTimeoutMs)) return;
+    void props.onSave(
+      { matcher: { mode: 'bot', botAppId: botDraft, timeoutMs } },
+      current => ({ ...current, matcher: { mode: 'bot', botAppId: botDraft, timeoutMs } }),
+    );
+  }
+
+  return (
+    <>
+      <ToggleRow
+        title={tr('settings.taskRoutingEnable')}
+        help={tr('settings.taskRoutingEnableHelp')}
+        checked={props.value.enabled}
+        disabled={controlsDisabled}
+        dataAction="toggle-task-routing"
+        onChange={value => {
+          void props.onSave({ enabled: value }, current => ({ ...current, enabled: value }));
+        }}
+      />
+      <div className="settings-tr-details">
+        <div className="settings-subfield settings-tr-policy-field">
+          <div className="settings-tr-label-row">
+            <FieldTitle help={tr('settings.taskRoutingPolicyHelp')}>{tr('settings.taskRoutingPolicy')}</FieldTitle>
+            <span className="settings-tr-counter">{policyCharCount}/{TASK_ROUTING_LIMITS.maxPolicyChars}</span>
+          </div>
+          <textarea
+            className="settings-tr-textarea"
+            data-input="task-routing-policy"
+            rows={3}
+            maxLength={TASK_ROUTING_LIMITS.maxPolicyChars}
+            disabled={controlsDisabled}
+            value={policyDraft}
+            placeholder={tr('settings.taskRoutingPolicyPlaceholder')}
+            onChange={e => setPolicyDraft(e.currentTarget.value)}
+          />
+          <div className="settings-tr-actions">
+            <button
+              type="button"
+              className="primary"
+              data-action="save-task-routing-policy"
+              disabled={controlsDisabled || !policyDirty}
+              onClick={savePolicy}
+            >
+              {tr('settings.taskRoutingPolicySave')}
+            </button>
+            {props.value.enabled ? (
+              <a className="settings-tr-open-link" href="#/assign">{tr('settings.taskRoutingOpenPage')} →</a>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="settings-field-row">
+          <FieldTitle help={tr('settings.taskRoutingMatcherModeHelp')}>{tr('settings.taskRoutingMatcherMode')}</FieldTitle>
+          <DropdownMenu
+            className="settings-field-menu"
+            ariaLabel={tr('settings.taskRoutingMatcherMode')}
+            disabled={controlsDisabled}
+            value={matcherModeDraft}
+            label={dropdownLabel(modeOptions, matcherModeDraft)}
+            options={modeOptions}
+            onChange={value => changeMatcherMode(value)}
+          />
+        </div>
+
+        {matcherModeDraft === 'bot' ? (
+          <>
+            <div className="settings-field-row">
+              <FieldTitle help={tr('settings.taskRoutingMatcherBotHelp')}>{tr('settings.taskRoutingMatcherBot')}</FieldTitle>
+              <DropdownMenu
+                className="settings-field-menu"
+                ariaLabel={tr('settings.taskRoutingMatcherBot')}
+                disabled={controlsDisabled}
+                searchable
+                value={botDraft}
+                label={dropdownLabel(botMenuOptions, botDraft)}
+                options={botMenuOptions}
+                onChange={value => changeMatcherBot(value)}
+              />
+            </div>
+            <div className="settings-field-row">
+              <FieldTitle help={tr('settings.taskRoutingMatcherTimeoutHelp')}>{tr('settings.taskRoutingMatcherTimeout')}</FieldTitle>
+              <input
+                type="number"
+                min={Math.ceil(TASK_ROUTING_LIMITS.minMatcherTimeoutMs / 1_000)}
+                max={Math.floor(TASK_ROUTING_LIMITS.maxMatcherTimeoutMs / 1_000)}
+                step={1}
+                className="settings-text-input"
+                data-input="task-routing-timeout"
+                value={timeoutSecDraft}
+                disabled={controlsDisabled}
+                onChange={e => setTimeoutSecDraft(e.currentTarget.value)}
+                onBlur={commitTimeoutSec}
+                onKeyDown={e => { if (e.key === 'Enter') commitTimeoutSec(); }}
+              />
+            </div>
+            {!botDraft ? (
+              <p className="hint-warn-inline">{tr('settings.taskRoutingMatcherBotRequired')}</p>
+            ) : selectedBotMeta && !selectedBotMeta.oneShotAllowed ? (
+              <p className="hint-warn-inline">{tr('settings.taskRoutingMatcherBotOneShotUnsupported')}</p>
+            ) : selectedBotMeta && !selectedBotMeta.online ? (
+              <p className="settings-subfield-hint">{tr('settings.taskRoutingMatcherBotOffline')}</p>
+            ) : null}
+          </>
+        ) : null}
+      </div>
     </>
   );
 }
@@ -2114,6 +2507,61 @@ export function isValidHttpProxy(raw: string): boolean {
   }
 }
 
+/** Brand-scoped OpenAPI origin. Blank clears the user layer; a valid origin is
+ *  canonicalized before saving so the returned snapshot and draft converge. */
+export function OpenApiBaseUrlRow(props: {
+  brand: 'feishu' | 'lark';
+  value: string;
+  disabled: boolean;
+  onSave(value: string): Promise<void> | void;
+}) {
+  const tr = useT();
+  const [draft, setDraft] = useState(props.value);
+  useEffect(() => setDraft(props.value), [props.value]);
+  let normalized = '';
+  let valid = draft === '';
+  if (!valid) {
+    try { normalized = normalizeOpenApiBaseUrl(draft); valid = true; }
+    catch { valid = false; }
+  }
+  const dirty = valid ? normalized !== props.value : true;
+  const submit = () => {
+    if (props.disabled || !dirty || !valid) return;
+    void props.onSave(normalized);
+  };
+  const defaultUrl = larkHosts(props.brand).openApi;
+  return (
+    <div className="settings-subfield" data-open-api-base-url={props.brand}>
+      <div className="settings-field-row">
+        <FieldTitle>{tr(props.brand === 'lark' ? 'settings.larkOpenApiBaseUrl' : 'settings.feishuOpenApiBaseUrl')}</FieldTitle>
+        <input
+          className="settings-text-input"
+          type="text"
+          data-input={`${props.brand}OpenApiBaseUrl`}
+          value={draft}
+          placeholder={tr('settings.openApiBaseUrlPlaceholder')}
+          disabled={props.disabled}
+          autoComplete="off"
+          spellCheck={false}
+          onChange={event => setDraft(event.currentTarget.value)}
+          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } }}
+        />
+      </div>
+      <p className="settings-subfield-hint">
+        {draft === ''
+          ? tr('settings.openApiBaseUrlDefault', { url: defaultUrl })
+          : valid ? normalized : tr('settings.openApiBaseUrlInvalid')}
+      </p>
+      <div className="actions">
+        <button type="button" className="page-primary-action" data-action={`${props.brand}-open-api-save`}
+          disabled={props.disabled || !dirty || !valid} onClick={submit}>
+          {tr('settings.openApiBaseUrlSave')}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /** Proxy for downloading new botmux binaries from GitHub Releases. */
 export function HttpProxyRow(props: {
   value: string;
@@ -2399,6 +2847,7 @@ export function UpdateCard(props: {
   onToggleChangelog(): void;
   onUpdate(): void;
   onForceUpdate?(): void;
+  onInstallRelease?(): void;
   onRestart(): void;
 }) {
   const tr = useT();
@@ -2418,7 +2867,7 @@ export function UpdateCard(props: {
     const s = props.status;
     // Local-dev: enable the button only when the checkout is a git worktree we
     // can pull; the generic path still requires a supported package manager.
-    const updateDisabled = props.busy || (s.localDevInstall
+    const updateDisabled = props.busy || s.sourceReleasePending === true || (s.localDevInstall
       ? !s.localDevUpdatable
       : !s.updateSupported);
     const updateLabel = s.localDevInstall ? tr('update.btnUpdateLocalDev') : tr('update.btnUpdate');
@@ -2429,8 +2878,10 @@ export function UpdateCard(props: {
           <UpdateBadge status={s} />
         </p>
         {s.runningDaemonRestartHint ? <p className="hint-warn">{s.runningDaemonRestartHint}</p> : null}
+        {s.sourceReleasePending ? <p className="hint-warn" data-source-release-pending>{tr('update.source_release_restart_required')}</p> : null}
+        {s.sourceReleaseBackup && !props.message ? <p className="hint">{tr('update.sourceReleaseBackup', { path: s.sourceReleaseBackup })}</p> : null}
         {!s.node.ok ? <p className="hint-warn">{tr('update.nodeWarn', { version: s.node.version, required: s.node.required })}</p> : null}
-        {!s.localDevInstall && !s.updateSupported ? <p className="hint-warn">{tr('update.unsupportedInstall')}</p> : null}
+        {!s.sourceReleasePending && !s.localDevInstall && !s.updateSupported ? <p className="hint-warn">{tr('update.unsupportedInstall')}</p> : null}
         {s.releaseInstallRequired ? <p className="hint">{tr('update.installReleaseHint')}</p> : null}
         {s.localDevInstall ? <p className="hint">{s.localDevUpdatable ? tr('update.localDevUpdatable') : tr('update.localDev')}</p> : null}
         {s.installs.multiple ? <MultiInstallWarning entries={s.installs.entries} /> : null}
@@ -2441,9 +2892,11 @@ export function UpdateCard(props: {
           </button>
           <button type="button" className="page-primary-action" data-up="update" disabled={updateDisabled} onClick={props.onUpdate}>{updateLabel}</button>
           {s.localDevInstall && props.onForceUpdate ? <button type="button" data-up="force-update" disabled={updateDisabled} onClick={props.onForceUpdate}>{tr('update.forceButton')}</button> : null}
+          {s.sourceReleaseAvailable && props.onInstallRelease ? <button type="button" data-up="install-release" disabled={props.busy || !s.latest} onClick={props.onInstallRelease}>{tr('update.sourceReleaseButton')}</button> : null}
           <button type="button" data-up="restart" disabled={props.busy} onClick={props.onRestart}>{tr('update.btnRestart')}</button>
         </div>
         {s.localDevInstall && props.onForceUpdate ? <p className="hint-warn">{tr('update.forceHint')}</p> : null}
+        {s.sourceReleaseAvailable ? <p className="hint">{tr('update.sourceReleaseHint')}</p> : null}
         {s.cliUpdates?.length ? <CliRuntimeUpdates entries={s.cliUpdates} /> : null}
         {props.changelogOpen ? (
           <ChangelogPanel
@@ -2464,7 +2917,7 @@ export function UpdateCard(props: {
       title={tr('update.section')}
       titleExtra={props.status?.localDevInstall
         ? <span className="settings-title-note">{props.status.localDevUpdatable ? tr('update.localDevNote') : tr('update.localDev')}</span>
-        : props.status && !props.status.updateSupported
+        : props.status && !props.status.sourceReleasePending && !props.status.updateSupported
           ? <span className="settings-title-note">{tr('update.unsupportedInstall')}</span>
           : null}
     >
@@ -2480,9 +2933,9 @@ export function CliRuntimeUpdates(props: { entries: CliRuntimeUpdateStatus[] }) 
       <strong>{tr('update.runtimeTitle')}</strong>
       <ul>
         {props.entries.map(entry => (
-          <li key={`${entry.runtimeId}:${entry.binPath}`} className={entry.updateAvailable ? 'is-behind' : ''}>
+          <li key={`${entry.runtimeId ?? entry.cliId}:${entry.binPath}`} className={entry.updateAvailable ? 'is-behind' : ''}>
             <div className="cli-runtime-update-head">
-              <span>{entry.displayName}</span>
+              <span>{entry.displayName ?? entry.cliId}</span>
               {entry.updateAvailable && entry.latest ? (
                 <span className="update-badge update-badge-new">
                   {tr('update.runtimeAvailable', { current: entry.current ?? '?', latest: entry.latest })}

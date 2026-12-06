@@ -4,7 +4,7 @@
 import { randomBytes } from 'node:crypto';
 import { hostname, homedir } from 'node:os';
 import { join } from 'node:path';
-import { readPlatformBinding, writePlatformBinding } from './binding.js';
+import { readPlatformBinding, writePlatformBinding, clearPlatformBinding } from './binding.js';
 import { postJson, type PostJsonResult } from './platform-http.js';
 import { callDashboard } from '../cli/dashboard-endpoint.js';
 import { formatDashboardSuccessLines } from '../cli/dashboard-command.js';
@@ -165,4 +165,26 @@ export async function cmdBind(
   } else {
     console.log('  未发现运行中的 botmux —— 启动它即可连接平台并在网页打开本机 dashboard。');
   }
+}
+
+export async function cmdUnbind(
+  dependencies: BindCommandDependencies = {},
+): Promise<void> {
+  if ((dependencies.isAgentContext ?? isManagedAgentHostCommandContext)()) {
+    console.error('❌ botmux unbind 只能在宿主终端执行。');
+    process.exitCode = 2;
+    return;
+  }
+  clearPlatformBinding();
+  console.log('✓ 已解除平台绑定；平台下发的客户端默认值已清理，用户 config.json 保持不变');
+  const configDir = join(homedir(), '.botmux');
+  const poke = await callDashboard({
+    configDir,
+    defaultPort: 7891,
+    envPort: process.env.BOTMUX_DASHBOARD_PORT,
+    path: '/__cli/reload-binding',
+  });
+  console.log(poke.ok
+    ? '  已通知运行中的 botmux 热切传输配置 ✓（无需重启）'
+    : '  未发现运行中的 dashboard；在线 daemon 会在 30 秒周期核对时自动回退。');
 }

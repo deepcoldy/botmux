@@ -1,15 +1,16 @@
 import { execSync, execFileSync } from 'node:child_process';
-import { lstatSync, readFileSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename } from 'node:path';
 import type { SessionProbe } from './types.js';
 import { probeTmuxFunctional, scrubTmuxServerGlobalEnv, tmuxEnv, getTmuxVersionCached, tmuxVersionAtLeast } from '../../setup/ensure-tmux.js';
-import { BOTMUX_INJECTED_ENV_KEYS, CA_BUNDLE_ENV_KEYS, GIT_CONFIG_PAIR_ENV_KEY, GIT_CONFIG_PAIR_ENV_SHELL_PATTERN, PROXY_ENV_KEYS, REDACTED_CHILD_ENV_KEYS, SESSION_TEMP_ENV_KEYS, WORKFLOW_WORKER_ENV_KEYS } from '../../utils/child-env.js';
+import { ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS, ATOMCODE_HOME_TRANSPORT_ENV_KEYS, BOTMUX_INJECTED_ENV_KEYS, CA_BUNDLE_ENV_KEYS, GIT_CONFIG_PAIR_ENV_KEY, GIT_CONFIG_PAIR_ENV_SHELL_PATTERN, PROXY_ENV_KEYS, REDACTED_CHILD_ENV_KEYS, SESSION_TEMP_ENV_KEYS, WORKFLOW_WORKER_ENV_KEYS } from '../../utils/child-env.js';
 import { sanitizePerBotEnv } from '../../core/per-bot-env.js';
 import { sessionEnvUnsetFlags, trustedSessionEnvUnsetFlags } from '../../core/session-env.js';
 import { logger } from '../../utils/logger.js';
 import { isExecutable } from '../../utils/executable.js';
 import { PROCESS_TABLE_MAX_BUFFER } from '../../utils/exec-limits.js';
 import { tmuxCommand, tmuxSocketArgs } from './tmux-socket.js';
+import { resolveTmuxSocketRoot, tmuxSocketPathIn } from './tmux-socket-root.js';
 import { createTmuxBootGate } from './tmux-anti-fork.js';
 
 /**
@@ -197,43 +198,104 @@ export function isExecTimeoutError(err: unknown): boolean {
   return (err as NodeJS.ErrnoException | null | undefined)?.code === 'ETIMEDOUT';
 }
 
+interface TmuxProbeFailure {
+  reason: 'timeout' | 'socket-missing' | 'socket-root-unresolved' | 'connection-refused'
+    | 'server-exited' | 'server-lost' | 'connection-error' | 'client-error';
+  errno?: string;
+  status?: number;
+  signal?: string;
+  elapsedMs: number;
+}
+
+interface FrozenTmuxProbeSocket {
+  path: string;
+  env: NodeJS.ProcessEnv;
+  /** The recorded socket's ENOENT cannot authorize a migration decision. */
+  socketMissingMustStayUnknown?: boolean;
+}
+
+function tmuxProbeFailure(error: unknown, elapsedMs: number): TmuxProbeFailure {
+  const failure = error as { code?: unknown; status?: unknown; signal?: unknown; stderr?: Buffer | string } | null;
+  const stderr = String(failure?.stderr ?? '');
+  let reason: TmuxProbeFailure['reason'] = 'client-error';
+  if (isExecTimeoutError(error)) reason = 'timeout';
+  else if (isTmuxSocketMissingErrorText(stderr)) reason = 'socket-missing';
+  else if (/error connecting to .*\(Connection refused\)/i.test(stderr)) reason = 'connection-refused';
+  else if (/server exited unexpectedly/i.test(stderr)) reason = 'server-exited';
+  else if (/lost server/i.test(stderr)) reason = 'server-lost';
+  else if (isTmuxServerLevelErrorText(stderr)) reason = 'connection-error';
+  return {
+    reason,
+    ...(typeof failure?.code === 'string' && /^E[A-Z0-9]+$/.test(failure.code) ? { errno: failure.code } : {}),
+    ...(typeof failure?.status === 'number' ? { status: failure.status } : {}),
+    ...(typeof failure?.signal === 'string' && /^SIG[A-Z0-9]+$/.test(failure.signal) ? { signal: failure.signal } : {}),
+    elapsedMs,
+  };
+}
+
 /**
  * Linux reports ENOENT both on a first boot and after a live server's socket
  * was unlinked. Only the identity preflight may use this extra cold-start
  * evidence: an unlinked live socket still owns its pathname in /proc/net/unix.
  * Liveness/restore probes keep their conservative `unknown` classification.
  */
-function coldLinuxTmuxEvidence(err: unknown): 'absent' | 'appeared' | null {
+function tmuxMissingSocketPath(stderr: string): string | undefined {
+  return /^error connecting to (\/[^\r\n]+) \(No such file or directory\)$/.exec(stderr.trim())?.[1];
+}
+
+function coldLinuxTmuxEvidence(err: unknown, expectedSocket?: string): 'absent' | 'appeared' | null {
   if (process.platform !== 'linux' || isExecTimeoutError(err)) return null;
   const failure = err as { status?: number; signal?: string | null; stderr?: Buffer | string } | null;
   if (failure?.status !== 1 || failure.signal) return null;
-  const match = /^error connecting to (\/[^\r\n]+) \(No such file or directory\)$/.exec(String(failure.stderr ?? '').trim());
-  if (!match) return null;
-  const socketPath = match[1];
+  const socketPath = tmuxMissingSocketPath(String(failure.stderr ?? ''));
+  if (!socketPath || (expectedSocket !== undefined && socketPath !== expectedSocket)) return null;
   const pathIsMissing = (): boolean | null => {
     try { lstatSync(socketPath); return false; }
     catch (error) { return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? true : null; }
   };
   const initiallyMissing = pathIsMissing();
   if (initiallyMissing !== true) return initiallyMissing === false ? 'appeared' : null;
+  const bound = linuxTmuxSocketBound(socketPath);
+  if (bound === null) return null;
+  // A concurrent creator may have bound the path after the first lstat.
+  // Re-probe that server normally; its appearance is not permission to use it.
+  const stillMissing = pathIsMissing();
+  if (stillMissing === false) return 'appeared';
+  return stillMissing === true && !bound ? 'absent' : null;
+}
+
+function linuxTmuxSocketBound(socketPath: string): boolean | null {
   try {
     const lines = readFileSync('/proc/net/unix', 'utf8').split('\n');
     if (!/^Num\s+RefCount\s+Protocol\s+Flags\s+Type\s+St\s+Inode\s+Path\s*$/.test(lines.shift() ?? '')) return null;
     let bound = false;
     for (const line of lines) {
       if (!line) continue;
-      // Preserve the entire pathname, including spaces. Any malformed census
-      // leaves the server state unknown instead of granting a fresh launch.
+      // Preserve spaces in the socket path. Malformed rows are inconclusive.
       const row = /^[\da-f]+:\s+[\da-f]+\s+[\da-f]+\s+[\da-f]+\s+[\da-f]+\s+[\da-f]+\s+\d+(?:\s+(.*))?$/i.exec(line);
       if (!row) return null;
       if (row[1] === socketPath) bound = true;
     }
-    // A concurrent creator may have bound the path after the first lstat.
-    // Re-probe that server normally; its appearance is not permission to use it.
-    const stillMissing = pathIsMissing();
-    if (stillMissing === false) return 'appeared';
-    return stillMissing === true && !bound ? 'absent' : null;
+    return bound;
   } catch { return null; }
+}
+
+function exactLinuxTmuxSocketUnbound(socketPath: string): boolean {
+  if (process.platform !== 'linux') return false;
+  const socketIdentity = (): string | null | undefined => {
+    try {
+      const entry = lstatSync(socketPath, { bigint: true });
+      return entry.isSocket() ? `${entry.dev}:${entry.ino}` : undefined;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? null : undefined;
+    }
+  };
+  const before = socketIdentity();
+  // tmux prints "no server running" for ECONNREFUSED. A daemon that just
+  // suspended its last pane can leave a stale socket inode, while an unlinked
+  // or stalled live server still has a kernel binding. Trust the census only
+  // while the same socket entry (or its absence) holds on both sides of it.
+  return before !== undefined && linuxTmuxSocketBound(socketPath) === false && socketIdentity() === before;
 }
 
 /**
@@ -343,6 +405,60 @@ export class TmuxBackend {
     return TmuxBackend.classifyHasSession(name, false, socketName, false, socketRoot);
   }
 
+  /** Confirm presence or absence on a previously recorded absolute socket. */
+  static probeSessionAtSocket(name: string, socketPath: string): SessionProbe {
+    return TmuxBackend.classifyHasSession(`=${name}`, false, undefined, true, undefined, undefined, socketPath);
+  }
+
+  /** A strict retry before the read-isolation gate makes any migration decision. */
+  static probeSessionForReadIsolation(name: string, options: {
+    socketName?: string;
+    socketRoot?: string;
+    /** A missing-socket verdict must not clear the pane this launch may reattach. */
+    reattachSelected?: boolean;
+    onUnknown: (failure: TmuxProbeFailure & { attempt: number }) => void;
+  }): { probe: SessionProbe; serverAbsentOnColdMachine: () => boolean } {
+    const env = tmuxEnv();
+    const { socketName, socketRoot, onUnknown } = options;
+    const started = performance.now();
+    let root: string;
+    try {
+      root = socketRoot === undefined ? resolveTmuxSocketRoot(env) : realpathSync(socketRoot);
+    } catch (error) {
+      // Launch and spawn may have selected tmux's /tmp fallback. Once the
+      // recorded root cannot be resolved, neither that fallback nor ENOENT
+      // on the recorded path proves that the selected pane is gone.
+      const failure = tmuxProbeFailure(error, Math.round(performance.now() - started));
+      try { onUnknown({ ...failure, reason: 'socket-root-unresolved', attempt: 1 }); }
+      catch { /* A diagnostic failure cannot change the probe verdict. */ }
+      return { probe: 'unknown', serverAbsentOnColdMachine: () => false };
+    }
+    const uid = typeof process.getuid === 'function' ? process.getuid() : -1;
+    // A reattach was selected BEFORE this probe. The root may have been missing
+    // at that launch probe (so tmux used /tmp), then recreated before this call;
+    // checking realpath only here cannot prove both sides used one server. Keep
+    // socket ENOENT unknown for every explicit-root reattach. The process census
+    // cannot override that answer either: it cannot prove a fallback pane died.
+    // A fresh cold selection retains dedicated-socket evidence, so unrelated
+    // tmux processes do not block its first launch.
+    const socketMissingMustStayUnknown = socketRoot !== undefined && options.reattachSelected === true;
+    const socket = { path: tmuxSocketPathIn(root, uid, socketName), env, socketMissingMustStayUnknown };
+    let attempt = 0;
+    const probe = TmuxBackend.probeSessionWithRetry(name, {
+      attempts: 2,
+      probe: () => {
+        attempt++;
+        return TmuxBackend.classifyHasSession(name, false, socketName, false, undefined, {
+          ...socket, onUnknown: failure => onUnknown({ attempt, ...failure }),
+        });
+      },
+    });
+    return {
+      probe,
+      serverAbsentOnColdMachine: () => !socketMissingMustStayUnknown
+        && TmuxBackend.serverAbsentOnColdMachine(socketName, socket),
+    };
+  }
   /**
    * Launch-selection variant of {@link probeSession} (reattach vs create), used
    * by the worker's backend gate. Identical except for ONE shape: "error
@@ -391,19 +507,33 @@ export class TmuxBackend {
     socketName?: string,
     coldEvidenceOnDefaultServer = false,
     socketRoot?: string,
+    readIsolation?: FrozenTmuxProbeSocket & { onUnknown: (failure: TmuxProbeFailure) => void },
+    socketPath?: string,
   ): SessionProbe {
+    const started = readIsolation && performance.now();
     try {
-      execFileSync('tmux', [...tmuxSocketArgs(socketName, socketRoot), 'has-session', '-t', name], {
+      const socketArgs = socketPath !== undefined
+        ? ['-u', '-S', socketPath]
+        : readIsolation ? ['-S', readIsolation.path]
+        : tmuxSocketArgs(socketName, socketRoot);
+      execFileSync('tmux', [...socketArgs, 'has-session', '-t', name], {
         stdio: ['ignore', 'ignore', 'pipe'],
-        env: tmuxEnv(),
+        env: readIsolation?.env ?? tmuxEnv(),
         timeout: 3000,
       });
       return 'exists';
     } catch (e: any) {
+      const unknown = (): SessionProbe => {
+        if (readIsolation && started !== undefined) {
+          try { readIsolation.onUnknown(tmuxProbeFailure(e, Math.round(performance.now() - started))); }
+          catch { /* A diagnostic failure cannot change the probe verdict. */ }
+        }
+        return 'unknown';
+      };
       // Deadline first: a timed-out client can surface a clean numeric exit
       // when its completion races the kill (see isExecTimeoutError) — that is
       // still "no answer", never an authoritative 'missing'.
-      if (isExecTimeoutError(e)) return 'unknown';
+      if (isExecTimeoutError(e)) return unknown();
       if (e && typeof e.status === 'number' && !e.signal) {
         const stderrText = (e.stderr?.toString?.() ?? '').trim();
         if (isTmuxSocketMissingErrorText(stderrText)) {
@@ -419,12 +549,19 @@ export class TmuxBackend {
           // evidence there: independent of socketMissingIsMissing, which skips it.
           // (A missing census, a still-bound unlinked path, or 'appeared' = a
           // server bound the path after this answer: all stay unknown.)
-          if ((socketName !== undefined || coldEvidenceOnDefaultServer) && coldLinuxTmuxEvidence(e) === 'absent') return 'missing';
+          const evidenceSocket = socketPath ?? readIsolation?.path;
+          if ((socketName !== undefined || coldEvidenceOnDefaultServer)
+            && !readIsolation?.socketMissingMustStayUnknown
+            && coldLinuxTmuxEvidence(e, evidenceSocket) === 'absent') return 'missing';
         }
-        if (isTmuxServerLevelErrorText(stderrText)) return 'unknown';
+        if (isTmuxServerLevelErrorText(stderrText)) return unknown();
+        if (socketPath !== undefined && !/^can't find session:/i.test(stderrText)) {
+          return e.status === 1 && stderrText === `no server running on ${socketPath}` && exactLinuxTmuxSocketUnbound(socketPath)
+            ? 'missing' : 'unknown';
+        }
         return 'missing';
       }
-      return 'unknown';
+      return unknown();
     }
   }
 
@@ -446,7 +583,7 @@ export class TmuxBackend {
   }
 
   /**
-   * {@link probeSessionForLaunch} with a short backoff retry on 'unknown' ONLY.
+   * Short backoff retry on 'unknown' only. Defaults to {@link probeSessionForLaunch}.
    *
    * `has-session` is ~20ms on a healthy host but still needs a fork+exec; under
    * heavy load the deadline can expire before tmux is ever scheduled. One
@@ -497,11 +634,12 @@ export class TmuxBackend {
    * reply, timeout, spawn failure, ECONNREFUSED, lost server, any visible tmux
    * process, a failing `ps` — is false (stay inconclusive).
    */
-  static serverAbsentOnColdMachine(socketName?: string): boolean {
+  static serverAbsentOnColdMachine(socketName?: string, socket?: FrozenTmuxProbeSocket): boolean {
     try {
-      execFileSync('tmux', [...tmuxSocketArgs(socketName), 'list-sessions'], {
+      const socketArgs = socket ? ['-S', socket.path] : tmuxSocketArgs(socketName);
+      execFileSync('tmux', [...socketArgs, 'list-sessions'], {
         stdio: ['ignore', 'ignore', 'pipe'],
-        env: tmuxEnv(),
+        env: socket?.env ?? tmuxEnv(),
         timeout: 3000,
       });
       return false;
@@ -510,6 +648,7 @@ export class TmuxBackend {
       if (!e || typeof e.status !== 'number' || e.signal) return false;
       const stderrText = (e.stderr?.toString?.() ?? '').trim();
       if (!isTmuxSocketMissingErrorText(stderrText)) return false;
+      if (socket && tmuxMissingSocketPath(stderrText) !== socket.path) return false;
     }
     // ps AFTER tmux: a server started in between has a visible process.
     return noTmuxProcessForCurrentUser();
@@ -579,14 +718,15 @@ export class TmuxBackend {
    */
   static parkDiagnosticSession(name: string, opts: { cwd: string; cols: number; rows: number; contentPath: string; socketName?: string }): boolean {
     try {
-      TmuxBackend.killSession(name, opts.socketName);
+      const socketRoot = resolveTmuxSocketRoot(process.env, opts.cwd);
+      TmuxBackend.killSession(name, opts.socketName, socketRoot);
       // Anti-fork gate: prepend -N (tmux >= 3.2) / hold on a bound-but-silent
       // owner rather than booting a competing server (default ON;
       // BOTMUX_DISABLE_TMUX_ANTI_FORK=1 opts out). A blocked boot reads as a
       // failed park (retried later), never as a second tmux server.
       // Ambient process.env on both sides (this exec uses tmuxEnv()); pass it
       // explicitly so the gate's probe/-N/socket-path cannot silently diverge.
-      const bootLeading = createTmuxBootGate(opts.socketName, { env: process.env }).leadingArgs();
+      const bootLeading = createTmuxBootGate(opts.socketName, { env: process.env, cwd: opts.cwd }).leadingArgs();
       const shellSpec = resolveUserShell();
       const shellKind = shellKindForPath(shellSpec.shell);
       execFileSync('tmux', [
@@ -609,7 +749,7 @@ export class TmuxBackend {
         env: tmuxEnv(),
         timeout: 5000,
       });
-      configureTmuxSessionOptions(name, opts.socketName);
+      configureTmuxSessionOptions(name, opts.socketName, opts.cwd);
       return true;
     } catch (err) {
       logger.warn(`[tmux:${name}] failed to park diagnostic session: ${err instanceof Error ? err.message : err}`);
@@ -772,6 +912,22 @@ export function buildBotmuxEnvAssignments(
     // CLI and overrides a stale server-global one, while a user's own value on
     // their tmux server survives untouched for every other CLI.
     for (const key of CA_BUNDLE_ENV_KEYS) {
+      const val = env[key];
+      if (val === undefined) continue;
+      out.push(`${key}=${val}`);
+    }
+    // Antigravity OSC 7501 knobs: forwarded per pane when present on childEnv
+    // (same pattern as CA_BUNDLE_ENV_KEYS) without scrubbing user-owned server
+    // globals or rcfile exports on older agy / ACP / non-botmux panes.
+    for (const key of ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS) {
+      const val = env[key];
+      if (val === undefined) continue;
+      out.push(`${key}=${val}`);
+    }
+    // AtomCode data-root pointer: forwarded per pane when present on childEnv
+    // (same pattern as CA_BUNDLE_ENV_KEYS / ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS)
+    // without scrubbing user-owned tmux-server or rcfile ATOMCODE_HOME exports.
+    for (const key of ATOMCODE_HOME_TRANSPORT_ENV_KEYS) {
       const val = env[key];
       if (val === undefined) continue;
       out.push(`${key}=${val}`);
@@ -981,20 +1137,20 @@ function specForKind(shell: string, kind: ShellKind): ShellSpec {
   }
 }
 
-function configureTmuxSessionOptions(sessionName: string, socketName?: string): void {
+function configureTmuxSessionOptions(sessionName: string, socketName: string | undefined, cwd: string): void {
   try {
     const t = shellescape(sessionName);
     const tmux = tmuxCommand(socketName);
-    const env = tmuxEnv();
+    const options = { stdio: 'ignore' as const, env: tmuxEnv(), cwd };
     // status bar ON — see TmuxPipeBackend.applySessionOptions for the rationale:
     // shows the window list to a user who manually `tmux attach`es, and is a
     // client-level overlay that never enters the pane stream the card / web
     // terminal capture, so it has zero effect on them.
-    execSync(`${tmux} set-option -t ${t} status on`, { stdio: 'ignore', env });
-    execSync(`${tmux} set-option -t ${t} mouse on`, { stdio: 'ignore', env });
+    execSync(`${tmux} set-option -t ${t} status on`, options);
+    execSync(`${tmux} set-option -t ${t} mouse on`, options);
     // set-clipboard is a server option — enable OSC 52 passthrough for web copy
-    execSync(`${tmux} set-option -s set-clipboard on`, { stdio: 'ignore', env });
-    execSync(`${tmux} set-option -t ${t} history-limit 50000`, { stdio: 'ignore', env });
+    execSync(`${tmux} set-option -s set-clipboard on`, options);
+    execSync(`${tmux} set-option -t ${t} history-limit 50000`, options);
     // Prevent web terminal clients (smaller viewport) from shrinking the
     // tmux window. If a web client at 80x24 causes tmux to resize the window
     // down, reflowed content shifts buffer positions and historical output
@@ -1003,7 +1159,7 @@ function configureTmuxSessionOptions(sessionName: string, socketName?: string): 
     // Unknown version: keep trying (best-effort inside the try/catch).
     const version = getTmuxVersionCached();
     if (version === null || tmuxVersionAtLeast(version, 3, 1)) {
-      execSync(`${tmux} set-option -t ${t} window-size largest`, { stdio: 'ignore', env });
+      execSync(`${tmux} set-option -t ${t} window-size largest`, options);
     }
   } catch { /* session may not be ready yet — benign */ }
 }

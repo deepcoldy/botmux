@@ -91,8 +91,19 @@ const RESERVED_ENV_KEYS = new Set<string>([
   // happens too late for authPaths/readonlyRoots and would split-brain the
   // runner/TUI profile state, so keep it process-level like GROK_HOME.
   'DSH_HOME',
+  // CodeBuddy Code data root (projects/<key>/<sid>.jsonl transcripts,
+  // sessions/<pid>.json and skills). The adapter's authPaths/skillsDir are
+  // built from the worker process env and the bridge locate closures read
+  // process.env too; a per-bot inject would reach only the CLI child and
+  // split-brain transcript discovery and sandbox binds. Keep process-level
+  // like GROK_HOME/DSH_HOME (set it on the daemon/worker environment).
+  'CODEBUDDY_CONFIG_DIR',
   'CLAUDE_CODE_RESUME_TOKEN_THRESHOLD',
   'CJADK_INTERACTIVE',
+  'BOTMUX_TRAEX_OCCUPANT_ID',
+  'BOTMUX_TRAEX_DOMAIN_KEY',
+  'BOTMUX_TRAEX_SNAPSHOT_DIR',
+  'TRAEX_CODE_MODE_HOST_PATH',
 ]);
 
 /** Whether `key` is botmux-controlled and therefore rejected from per-bot env. */

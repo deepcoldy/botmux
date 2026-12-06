@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
 import {
   MODEL_DETECT_TTL_MS,
   buildModelChoicesResponse,
@@ -140,8 +141,8 @@ describe('detectModels（live 探测，fail-soft）', () => {
     expect(calls).toBe(2);
   });
 
-  it('适配器无 detectModels（claude-code）→ null', async () => {
-    expect(await detectModels('claude-code')).toBeNull();
+  it('适配器无 detectModels（cursor）→ null', async () => {
+    expect(await detectModels('cursor')).toBeNull();
   });
 
   it('ttadk 网关项（ttadk-x-claude）→ null（模型由网关建议列表承载）', async () => {
@@ -152,6 +153,20 @@ describe('detectModels（live 探测，fail-soft）', () => {
     expect(await catalog.detectModels('ttadk-x-coco', { adapterFactory: factory })).toBeNull();
     expect(calls).toBe(0);
   });
+
+  it.each(['aiden-x-claude', 'cjadk-x-claude'])(
+    'claude 网关 wrapper（%s）不探测：不借宿主官方目录',
+    async key => {
+      const catalog = createModelCatalog();
+      let calls = 0;
+      const models = await catalog.detectModels(key, {
+        adapterFactory: () => { calls++; return fakeAdapter(async () => ['host-official-model']); },
+      });
+      // 网关的可选集合由网关定义，宿主机目录里的模型对它没有意义。
+      expect(models).toBeNull();
+      expect(calls).toBe(0);
+    },
+  );
 
   it('cjadk-x-codex 保留底层 Codex live 探测', async () => {
     const catalog = createModelCatalog();
@@ -166,6 +181,197 @@ describe('detectModels（live 探测，fail-soft）', () => {
     });
     expect(models).toEqual(['cjadk-live']);
     expect(calls).toBe(1);
+  });
+
+  it('claude-code 把真实适配器接进目录层：profile 目录的缓存就是 live 结果', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-catalog-wire-'));
+    try {
+      const dir = join(root, 'cache', 'model-catalog');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'published-a.json'), JSON.stringify({
+        surfaces: { cc: { model_selector_config: [{ models: [{ id: 'profile-only-model' }] }] } },
+      }));
+      const catalog = createModelCatalog();
+      const models = await catalog.detectModels('claude-code', {
+        adapterFactory: () => createClaudeCodeAdapter(undefined, root),
+      });
+      expect(models).toEqual(['profile-only-model']);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('Claude 的三层环境经目录服务保留 botmux overlay 优先级', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-catalog-layered-'));
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      env: { ANTHROPIC_BASE_URL: 'http://settings.invalid', ANTHROPIC_AUTH_TOKEN: 'settings-token' },
+    }));
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      text: async () => JSON.stringify({ data: [{ id: 'bot-gateway-model' }] }),
+    })) as unknown as typeof fetch;
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const catalog = createModelCatalog();
+      const overlay = { ANTHROPIC_BASE_URL: 'http://bot.invalid' };
+      const models = await catalog.detectModels('claude-code', {
+        runtimeExecutable: '/virtual/claude',
+        resolveExecutable: () => '/virtual/claude',
+        probeEnv: overlay,
+        probeSettingsEnv: overlay,
+        // 与 adapterFactory 闭包的 configDir 同源（生产三个调用方均同时传
+        // probeConfigDir 与工厂 configDir）；缓存身份与探测快照必须同一根。
+        probeConfigDir: root,
+        adapterFactory: () => createClaudeCodeAdapter('/virtual/claude', root),
+      });
+      expect(models).toEqual(['bot-gateway-model']);
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(String(vi.mocked(fetchMock).mock.calls[0]?.[0])).toBe('http://bot.invalid/v1/models');
+    } finally {
+      vi.unstubAllGlobals();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('claude-code 读取 settings.json modelPicker 并在修改 settings.json 后失效缓存，保留带冒号模型 ID', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-catalog-picker-'));
+    const settingsPath = join(root, 'settings.json');
+    try {
+      const dir = join(root, 'cache', 'model-catalog');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'published-a.json'), JSON.stringify({
+        surfaces: { cc: { model_selector_config: [{ models: [{ id: 'claude-opus-5-5' }] }] } },
+      }));
+      writeFileSync(settingsPath, JSON.stringify({
+        modelPicker: {
+          replaceBuiltInOptions: true,
+          options: [
+            { model: 'agent-plan:0:doubao-seed-evolving-latest-version' },
+            { model: 'team-plan:62:gpt-6-2-sol' },
+          ],
+        },
+      }));
+
+      const catalog = createModelCatalog();
+      const opts = {
+        now: () => 1_700_000_000_000,
+        probeConfigDir: root,
+        runtimeExecutable: '/virtual/claude',
+        resolveExecutable: () => '/virtual/claude',
+        adapterFactory: () => createClaudeCodeAdapter('/virtual/claude', root),
+      };
+      expect(await catalog.detectModels('claude-code', opts)).toEqual([
+        'agent-plan:0:doubao-seed-evolving-latest-version',
+        'team-plan:62:gpt-6-2-sol',
+      ]);
+
+      // 修改 settings.json 后，即使仍在 TTL 内也应感知变更并重新读取
+      writeFileSync(settingsPath, JSON.stringify({
+        modelPicker: {
+          replaceBuiltInOptions: true,
+          options: [
+            { model: 'team-plan:62:gpt-6-2-sol' },
+            { model: 'agent-plan:0:glm-5-4-261123' },
+          ],
+        },
+      }));
+      const future = new Date(Date.now() + 60_000);
+      utimesSync(settingsPath, future, future);
+
+      expect(await catalog.detectModels('claude-code', opts)).toEqual([
+        'team-plan:62:gpt-6-2-sol',
+        'agent-plan:0:glm-5-4-261123',
+      ]);
+
+      // Bot 配置页响应构造直接消费同一 live 目录，不截断/过滤带冒号 ID
+      const response = await buildModelChoicesResponse('claude-code', {
+        ...opts,
+        runtimeContext: `test-picker-${root}`,
+      });
+      expect(response.source).toBe('live');
+      expect(response.models).toEqual([
+        'team-plan:62:gpt-6-2-sol',
+        'agent-plan:0:glm-5-4-261123',
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('在途探测期间 settings 内容变更时，并发请求不共享旧配置的 in-flight operation', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-catalog-inflight-'));
+    const settingsPath = join(root, 'settings.json');
+    writeFileSync(settingsPath, JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'model-a' }] },
+    }));
+    try {
+      let resolveFirst!: (models: string[] | null) => void;
+      let markFirstStarted!: () => void;
+      const firstStarted = new Promise<void>(resolve => { markFirstStarted = resolve; });
+      let probeCalls = 0;
+      const adapterFactory = () => ({
+        detectModels: () => {
+          probeCalls += 1;
+          if (probeCalls === 1) {
+            markFirstStarted();
+            return new Promise<string[] | null>(resolve => { resolveFirst = resolve; });
+          }
+          return Promise.resolve(['replacement-b']);
+        },
+      }) as any;
+      const opts = {
+        now: () => 1_700_000_000_000,
+        probeConfigDir: root,
+        runtimeExecutable: '/virtual/claude',
+        resolveExecutable: () => '/virtual/claude',
+        adapterFactory,
+      };
+      const catalog = createModelCatalog();
+      const first = catalog.detectModels('claude-code', opts);
+      await firstStarted;
+
+      // 第一次探测仍在途时修改 settings（配置身份变化），随后发起第二次请求。
+      writeFileSync(settingsPath, JSON.stringify({
+        modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'replacement-b' }] },
+      }));
+      const second = catalog.detectModels('claude-code', opts);
+
+      resolveFirst(['model-a']);
+      const [firstModels, secondModels] = await Promise.all([first, second]);
+      expect(firstModels).toEqual(['model-a']);
+      // 第二次请求必须按新配置独立探测，而不是加入第一次的旧 operation 共享 model-a。
+      expect(secondModels).toEqual(['replacement-b']);
+      expect(probeCalls).toBe(2);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('claude 探测把与缓存身份同源的 settings 快照传给 adapter', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-catalog-snapshot-'));
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'snap-model' }] },
+    }));
+    let captured: { identity?: string; picker?: { models?: string[] } } | undefined;
+    const catalog = createModelCatalog();
+    try {
+      const models = await catalog.detectModels('claude-code', {
+        probeConfigDir: root,
+        runtimeExecutable: '/virtual/claude',
+        resolveExecutable: () => '/virtual/claude',
+        adapterFactory: () => ({
+          detectModels: async (opts: { claudeSettingsSnapshot?: { identity?: string; picker?: { models?: string[] } } }) => {
+            captured = opts?.claudeSettingsSnapshot;
+            return ['snap-model'];
+          },
+        }) as any,
+      });
+      expect(models).toEqual(['snap-model']);
+      expect(captured?.identity).toContain(root);
+      expect(captured?.picker?.models).toEqual(['snap-model']);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('未知 key → null', async () => {
@@ -494,9 +700,9 @@ describe('parseAidenCodexModelsJson', () => {
 
 describe('buildModelChoicesResponse（端点 200 响应体构造）', () => {
   it('无 live 探测能力时：静态候选 + source=static + detectedAt', async () => {
-    // claude-code 无 detectModels → live=null → source=static
-    const body = await buildModelChoicesResponse('claude-code', { now: () => 42_000 });
-    expect(body.models).toContain('sonnet');
+    // cursor 无 detectModels → live=null → source=static
+    const body = await buildModelChoicesResponse('cursor', { now: () => 42_000 });
+    expect(body.models).toContain('auto');
     expect(body.source).toBe('static');
     expect(body.detectedAt).toBe(42_000);
   });
@@ -565,5 +771,103 @@ describe('buildModelChoicesResponse（端点 200 响应体构造）', () => {
     });
     expect(body.models).toContain('gateway-model');
     expect(body).not.toHaveProperty('modelCapabilities');
+  });
+
+  it('atomcode 透出能力目录与推理档位，且编辑 config.toml 在缓存 TTL 内立即刷新', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-atomcode-catalog-'));
+    try {
+      const configPath = join(dir, 'config.toml');
+      writeFileSync(configPath, `
+[models."AtomGit-qwen3.8-27b"]
+account = "AtomGit"
+model = "qwen3.8-27b"
+context_window = 262144
+reasoning_effort_levels = ["low", "medium", "xhigh"]
+reasoning_effort = "high"
+`);
+      const probeEnv = { ATOMCODE_HOME: dir };
+      const first = await buildModelChoicesResponse('atomcode', {
+        now: () => 200_000,
+        probeEnv,
+        resolveExecutable: async () => '/bin/true',
+      });
+      expect(first.source).toBe('live');
+      expect(first.models).toEqual(['AtomGit-qwen3.8-27b']);
+      expect(first.reasoningEffortsByModel).toEqual({
+        'AtomGit-qwen3.8-27b': ['high', 'max'],
+      });
+      expect(first.modelCapabilities).toEqual([
+        {
+          slug: 'AtomGit-qwen3.8-27b',
+          serviceTiers: [],
+          reasoningEfforts: ['high', 'max'],
+          contextWindow: 262144,
+        },
+      ]);
+      expect(JSON.stringify(first)).not.toContain('defaultReasoningEffort');
+
+      // Mutate config.toml within MODEL_DETECT_TTL_MS: atomcodeConfigIdentity must bust the cache immediately.
+      writeFileSync(configPath, `
+[models."AtomGit-qwen3.8-27b"]
+account = "AtomGit"
+model = "qwen3.8-27b"
+context_window = 262144
+
+[models."AtomGit-glm5.3-flash"]
+account = "AtomGit"
+model = "glm5.3-flash"
+context_window = 512000
+`);
+      const second = await buildModelChoicesResponse('atomcode', {
+        now: () => 200_001,
+        probeEnv,
+        resolveExecutable: async () => '/bin/true',
+      });
+      expect(second.models).toEqual(['AtomGit-glm5.3-flash', 'AtomGit-qwen3.8-27b']);
+      expect(second.modelCapabilities).toEqual([
+        { slug: 'AtomGit-glm5.3-flash', serviceTiers: [], reasoningEfforts: ['high', 'max'], contextWindow: 512000 },
+        { slug: 'AtomGit-qwen3.8-27b', serviceTiers: [], reasoningEfforts: ['high', 'max'], contextWindow: 262144 },
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('atomcode 探测期间若 config.toml 发生变化，不将新内容错误缓存到旧指纹键下', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-atomcode-catalog-race-'));
+    try {
+      const configPath = join(dir, 'config.toml');
+      writeFileSync(configPath, '[models.v1]\ncontext_window = 100000\n');
+      const catalog = createModelCatalog();
+      let calls = 0;
+      const first = await catalog.detectModelCatalog('atomcode', {
+        now: () => 300_000,
+        probeEnv: { ATOMCODE_HOME: dir },
+        resolveExecutable: async () => '/bin/true',
+        adapterFactory: () => fakeAdapter(undefined, async () => {
+          calls++;
+          if (calls === 1) {
+            writeFileSync(configPath, '[models.v1]\ncontext_window = 100000\n[models.v2]\ncontext_window = 200000\n');
+          }
+          return [{ slug: calls === 1 ? 'v1' : 'v2', serviceTiers: [] }];
+        }),
+      });
+      expect(first?.models).toEqual(['v1']);
+
+      // Subsequent read sees v2 immediately (and re-probes because v2 has a fresh configIdentity).
+      const second = await catalog.detectModelCatalog('atomcode', {
+        now: () => 300_001,
+        probeEnv: { ATOMCODE_HOME: dir },
+        resolveExecutable: async () => '/bin/true',
+        adapterFactory: () => fakeAdapter(undefined, async () => {
+          calls++;
+          return [{ slug: 'v2', serviceTiers: [] }];
+        }),
+      });
+      expect(second?.models).toEqual(['v2']);
+      expect(calls).toBe(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

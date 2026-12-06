@@ -14,16 +14,18 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
+import * as registry from '../src/bot-registry.js';
+import * as store from '../src/services/grant-store.js';
+import * as grantStateStore from '../src/services/grant-state-store.js';
+import * as btwQuota from '../src/services/codex-app-btw-quota.js';
+
 let configPath: string;
 let dataDir: string;
 let backend: 'bots-json' | 'sqlite';
-let grantStateStore: typeof import('../src/services/grant-state-store.js');
 
 async function freshModules() {
-  vi.resetModules();
-  const registry = await import('../src/bot-registry.js');
-  const store = await import('../src/services/grant-store.js');
-  grantStateStore = await import('../src/services/grant-state-store.js');
+  grantStateStore.__resetGrantStateForTest();
+  registry.__testOnly_resetBotRegistry();
   registry.loadBotConfigs().forEach(c => registry.registerBot(c));
   if (backend === 'sqlite') await grantStateStore.initGrantStateForDaemon({ larkAppId: 'a1', dataDir });
   return { registry, store };
@@ -44,13 +46,20 @@ function readGrants(): any {
 }
 
 beforeEach(() => {
+  grantStateStore.__resetGrantStateForTest();
+  registry.__testOnly_resetBotRegistry();
   const dir = mkdtempSync(join(tmpdir(), 'botmux-grant-store-'));
   configPath = join(dir, 'bots.json');
   dataDir = dir;
-  process.env.BOTS_CONFIG = configPath;
-  process.env.SESSION_DATA_DIR = dir; // isolate allowedUsers sidecar (revokeGrant writes it) + grants.sqlite
+  vi.stubEnv('BOTS_CONFIG', configPath);
+  vi.stubEnv('SESSION_DATA_DIR', dir); // isolate allowedUsers sidecar (revokeGrant writes it) + grants.sqlite
 });
-afterEach(() => { delete process.env.BOTS_CONFIG; delete process.env.SESSION_DATA_DIR; vi.restoreAllMocks(); });
+afterEach(() => {
+  grantStateStore.__resetGrantStateForTest();
+  registry.__testOnly_resetBotRegistry();
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
 
 describe.each(['bots-json', 'sqlite'] as const)('grant-store [%s]', (kind) => {
   beforeEach(() => { backend = kind; });
@@ -71,6 +80,50 @@ describe.each(['bots-json', 'sqlite'] as const)('grant-store [%s]', (kind) => {
     expect(readGrants().globalGrants).toEqual(['ou_existing_global']);
     // idempotent
     expect(await store.addChatGrant('a1', 'oc_1', 'ou_guest')).toEqual({ ok: true, created: false });
+  });
+
+  it('reads an expired exact chat grant as inactive without removing the manageable grant', async () => {
+    const now = Date.now();
+    writeConfig({
+      chatGrants: {
+        oc_1: ['ou_expired', 'ou_boundary', 'ou_future', 'ou_permanent'],
+        oc_other: ['ou_expired'],
+      },
+      globalGrants: ['ou_expired'],
+      quotaState: { 'chat:oc_1:ou_expired': { limit: 3, used: 1 } },
+      grantExpiryState: {
+        'chat:oc_1:ou_expired': { expiresAt: now - 1 },
+        'chat:oc_1:ou_boundary': { expiresAt: now },
+        'chat:oc_1:ou_future': { expiresAt: now + 60_000 },
+        'global:ou_permanent': { expiresAt: now - 1 },
+      },
+    });
+    const { store } = await freshModules();
+    const { applyExactChatGrantRequest } = await import('../src/services/exact-chat-grant.js');
+    const stored = readGrants();
+    const read = (chatId: string, subjectOpenIds: string[]) => applyExactChatGrantRequest({
+      operation: 'readback', receiverLarkAppId: 'a1', chatId, subjectOpenIds,
+    });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const result = await read('oc_1', ['ou_expired', 'ou_boundary', 'ou_future', 'ou_permanent', 'ou_absent']);
+    clock.mockRestore();
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error(result.error);
+    expect(result.subjects.map(row => [row.subjectOpenId, row.chatGrantActive, row.grantsTalk])).toEqual([
+      ['ou_expired', false, false], ['ou_boundary', false, false],
+      ['ou_future', true, true], ['ou_permanent', true, true], ['ou_absent', false, false],
+    ]);
+    expect(result.grantsTalk).toBe(false);
+    expect(result.subjects.every(row => !row.changed && !row.grantsOperate)).toBe(true);
+    expect(await read('oc_other', ['ou_expired'])).toMatchObject({ grantsTalk: true });
+    expect(await read('oc_1', ['ou_expired'])).toMatchObject({ grantsTalk: false });
+    expect(readGrants()).toEqual(stored);
+    expect(await store.addChatGrant('a1', 'oc_1', 'ou_boundary', undefined, now + 60_000)).toMatchObject({ ok: true });
+    expect(await read('oc_1', ['ou_boundary'])).toMatchObject({ grantsTalk: true });
+    expect(await applyExactChatGrantRequest({
+      operation: 'revoke', receiverLarkAppId: 'a1', chatId: 'oc_1', subjectOpenIds: ['ou_expired'],
+    })).toMatchObject({ ok: true, subjects: [{ changed: true }] });
+    expect(readGrants().chatGrants.oc_other).toEqual(['ou_expired']);
   });
 
   it('revokeGrant refuses to empty resolvedAllowedUsers (would_open_bot)', async () => {
@@ -261,6 +314,130 @@ describe.each(['bots-json', 'sqlite'] as const)('grant-store message quota [%s]'
     expect(readGrants().grantExpiryState).toBeUndefined();
     expect(registry.getBot('a1').config.chatGrants).toEqual({ oc_1: ['ou_other'] });
     expect(registry.getBot('a1').config.dispatchLaunchQuotaReceipts?.[`quota_${'3'.repeat(32)}`]).toMatchObject({ allow: true });
+  });
+
+  it('F1: consumeCollabAdmissionOnce 扣费+回执同事务，重复调用 used 不再增', async () => {
+    const quotaKey = 'chat:oc_1:ou_g';
+    const receiptId = `adm_${'a'.repeat(64)}`;
+    writeConfig({
+      allowedUsers: ['ou_owner'],
+      chatGrants: { oc_1: ['ou_g'] },
+      quotaState: { [quotaKey]: { limit: 3, used: 0 } },
+    });
+    const { registry, store } = await freshModules();
+    const input = { larkAppId: 'a1', receiptId, quotaKey, sourceOpenId: 'ou_g', reason: 'chatGrant' };
+    const r1 = await store.consumeCollabAdmissionOnce(input);
+    expect(r1.allow).toBe(true);
+    expect(r1.used).toBe(1);
+    expect(r1.chargedAt).toBeTruthy();
+    // 重复调用（崩溃重投）：同 receiptId，used 不再增，且 facts 恒等（G2）
+    const r2 = await store.consumeCollabAdmissionOnce(input);
+    expect(r2.allow).toBe(true);
+    expect(r2.used).toBe(1);
+    expect(r2.chargedAt).toBe(r1.chargedAt); // chargedAt 从持久回执回放，不漂移
+    expect(r2.reason).toBe('chatGrant');
+    expect(readGrants().quotaState[quotaKey]).toEqual({ limit: 3, used: 1 });
+    expect(readGrants().dispatchLaunchQuotaReceipts[receiptId]).toMatchObject({ allow: true, used: 1, reason: 'chatGrant', quotaKey });
+    expect(registry.getBot('a1').config.dispatchLaunchQuotaReceipts?.[receiptId]).toMatchObject({ allow: true, used: 1 });
+  });
+
+  it('G1: globalGrant 来源（quotaKey=global:）不靠 grantChatId，正常扣费 + origin 正确', async () => {
+    const quotaKey = 'global:ou_g';
+    const receiptId = `adm_${'d'.repeat(64)}`;
+    writeConfig({
+      allowedUsers: ['ou_owner'],
+      globalGrants: ['ou_g'],
+      quotaState: { [quotaKey]: { limit: 3, used: 0 } },
+    });
+    const { store } = await freshModules();
+    // sourceOpenId=ou_g，quotaKey=global:ou_g，无 grantChatId 也应命中 globalGrant
+    const r = await store.consumeCollabAdmissionOnce({ larkAppId: 'a1', receiptId, quotaKey, sourceOpenId: 'ou_g', reason: 'globalGrant' });
+    expect(r.allow).toBe(true);
+    expect(r.used).toBe(1);
+    expect(readGrants().quotaState[quotaKey]).toEqual({ limit: 3, used: 1 });
+    expect(readGrants().dispatchLaunchQuotaReceipts[receiptId]).toMatchObject({ allow: true, reason: 'globalGrant', quotaKey });
+  });
+
+  it('G1: globalGrant 当前 DM 无 chatGrant 也不被误拒（不再写 allow=false 拒绝回执）', async () => {
+    const quotaKey = 'global:ou_g';
+    const receiptId = `adm_${'e'.repeat(64)}`;
+    writeConfig({
+      allowedUsers: ['ou_owner'],
+      globalGrants: ['ou_g'],
+      quotaState: { [quotaKey]: { limit: 1, used: 0 } },
+    });
+    const { store } = await freshModules();
+    const r = await store.consumeCollabAdmissionOnce({ larkAppId: 'a1', receiptId, quotaKey, sourceOpenId: 'ou_g', reason: 'globalGrant' });
+    expect(r.allow).toBe(true);
+    // 耗尽后撤销 global grant
+    expect(readGrants().globalGrants).toBeUndefined();
+  });
+
+  it('F2: 免额度授权（无 quotaKey）consumeCollabAdmissionOnce 写 used=0 回执，reason 准确', async () => {
+    const receiptId = `adm_${'b'.repeat(64)}`;
+    writeConfig({ allowedUsers: ['ou_owner'] });
+    const { store } = await freshModules();
+    const r = await store.consumeCollabAdmissionOnce({ larkAppId: 'a1', receiptId, sourceOpenId: 'ou_owner', reason: 'allowedUser' });
+    expect(r.allow).toBe(true);
+    expect(r.used).toBe(0);
+    expect(r.quotaKey).toBeUndefined();
+    expect(readGrants().dispatchLaunchQuotaReceipts[receiptId]).toMatchObject({ allow: true, reason: 'allowedUser' });
+    expect(readGrants().dispatchLaunchQuotaReceipts[receiptId].used ?? 0).toBe(0);
+    expect(readGrants().quotaState).toBeUndefined();
+  });
+
+  it('F1: 半写后从 durable receipt 重建 provenance（getCollabAdmissionReceipt）', async () => {
+    const quotaKey = 'chat:oc_1:ou_g';
+    const receiptId = `adm_${'c'.repeat(64)}`;
+    writeConfig({
+      allowedUsers: ['ou_owner'],
+      chatGrants: { oc_1: ['ou_g'] },
+      quotaState: { [quotaKey]: { limit: 3, used: 0 } },
+    });
+    const { store } = await freshModules();
+    await store.consumeCollabAdmissionOnce({ larkAppId: 'a1', receiptId, quotaKey, sourceOpenId: 'ou_g', reason: 'chatGrant' });
+    const durable = store.getCollabAdmissionReceipt('a1', receiptId);
+    expect(durable).toMatchObject({ allow: true, used: 1, reason: 'chatGrant', quotaKey });
+  });
+
+  it('G2: 同 receiptId 重投 facts 恒等（假时钟控制 chargedAt 不漂移，来源变更仍回放原 provenance）', async () => {
+    const quotaKey = 'chat:oc_1:ou_g';
+    const receiptId = `adm_${'f'.repeat(64)}`;
+    writeConfig({
+      allowedUsers: ['ou_owner'],
+      chatGrants: { oc_1: ['ou_g'] },
+      quotaState: { [quotaKey]: { limit: 3, used: 0 } },
+    });
+    const { store } = await freshModules();
+    const r1 = await store.consumeCollabAdmissionOnce({ larkAppId: 'a1', receiptId, quotaKey, sourceOpenId: 'ou_g', reason: 'chatGrant' });
+    // 来源变更（reason 换成 globalGrant），同 receiptId 仍回放原 chatGrant provenance
+    const r2 = await store.consumeCollabAdmissionOnce({ larkAppId: 'a1', receiptId, quotaKey, sourceOpenId: 'ou_g', reason: 'globalGrant' });
+    expect(r2.allow).toBe(true);
+    expect(r2.used).toBe(1);
+    expect(r2.reason).toBe('chatGrant'); // 回放原 provenance，不拼接当前输入
+    expect(r2.chargedAt).toBe(r1.chargedAt);
+    expect(r2.quotaKey).toBe(quotaKey);
+  });
+
+  it('PR-3a: consumeCollabKickoffOnce kick_<64hex> 幂等不二扣', async () => {
+    const quotaKey = 'chat:oc_1:ou_g';
+    const receiptId = `kick_${'a'.repeat(64)}`;
+    writeConfig({
+      allowedUsers: ['ou_owner'],
+      chatGrants: { oc_1: ['ou_g'] },
+      quotaState: { [quotaKey]: { limit: 3, used: 0 } },
+    });
+    const { store } = await freshModules();
+    const input = { larkAppId: 'a1', receiptId, quotaKey, sourceOpenId: 'ou_g', reason: 'chatGrant' };
+    const r1 = await store.consumeCollabKickoffOnce(input);
+    expect(r1.allow).toBe(true);
+    expect(r1.used).toBe(1);
+    // 重复 prepare/query：同 receiptId 不二扣
+    const r2 = await store.consumeCollabKickoffOnce(input);
+    expect(r2.allow).toBe(true);
+    expect(r2.used).toBe(1);
+    expect(readGrants().quotaState[quotaKey]).toEqual({ limit: 3, used: 1 });
+    expect(readGrants().dispatchLaunchQuotaReceipts[receiptId]).toMatchObject({ allow: true, used: 1, reason: 'chatGrant' });
   });
 
   it('persists expiry and re-granting as permanent clears only the expiry record', async () => {
@@ -543,6 +720,139 @@ describe.each(['bots-json', 'sqlite'] as const)('grant-store message quota [%s]'
     const r = await store.revokeGrant('a1', 'oc_1', 'ou_g');
     expect(r.ok).toBe(true);
     expect(readGrants().quotaState).toBeUndefined();
+  });
+
+  async function prepareBtw(limit?: number) {
+    const quotaKey = store.chatQuotaKey('oc_1', 'ou_g');
+    writeConfig({
+      allowedUsers: ['ou_owner'], chatGrants: { oc_1: ['ou_g'] },
+      ...(limit === undefined ? {} : { quotaState: { [quotaKey]: { limit, used: 0 } } }),
+    });
+    const env = await freshModules();
+    const reserve = (messageId: string) => btwQuota.reserveCodexAppBtwQuota({
+      larkAppId: 'a1', messageId, quotaKey, sourceOpenId: 'ou_g', reason: 'chatGrant',
+    });
+    return { ...env, reserve, quotaKey };
+  }
+
+  it('releases a busy /btw once and preserves other reservations across an ordinary charge', async () => {
+    const { store, reserve, quotaKey } = await prepareBtw(3);
+    await expect(reserve('om_btw_answered')).resolves.toMatchObject({ allow: true, used: 1 });
+    await expect(btwQuota.markCodexAppBtwQuotaDispatched('a1', 'om_btw_answered')).resolves.toBe(true);
+    await expect(reserve('om_btw_busy')).resolves.toMatchObject({ allow: true, used: 2 });
+    const [answeredId, busyId] = readGrants().quotaState[quotaKey].reservationIds;
+
+    // A normal prompt is charged while both side questions are outstanding.
+    await expect(store.consumeQuota('a1', quotaKey)).resolves.toMatchObject({ allow: true, used: 3 });
+    expect(readGrants().quotaState[quotaKey].reservationIds).toEqual([answeredId, busyId]);
+
+    await expect(btwQuota.settleCodexAppBtwQuota('a1', 'om_btw_busy', 'released')).resolves.toBe(true);
+    expect(readGrants().quotaState[quotaKey]).toEqual({ limit: 3, used: 2, reservationIds: [answeredId] });
+    // Duplicate busy cannot refund a second unit after another charge landed.
+    await expect(btwQuota.settleCodexAppBtwQuota('a1', 'om_btw_busy', 'released')).resolves.toBe(false);
+    expect(readGrants().quotaState[quotaKey].used).toBe(2);
+
+    await expect(btwQuota.settleCodexAppBtwQuota('a1', 'om_btw_answered', 'answered')).resolves.toBe(true);
+    expect(readGrants().quotaState[quotaKey]).toEqual({ limit: 3, used: 2 });
+    expect(readGrants().dispatchLaunchQuotaReceipts[busyId]).toMatchObject({ btwState: 'released' });
+    expect(readGrants().dispatchLaunchQuotaReceipts[answeredId]).toMatchObject({ btwState: 'answered' });
+  });
+
+  it('releases the unique quota of a second user whose concurrent /btw is busy', async () => {
+    const aKey = store.chatQuotaKey('oc_1', 'ou_a');
+    const bKey = store.chatQuotaKey('oc_1', 'ou_b');
+    writeConfig({
+      allowedUsers: ['ou_owner'], chatGrants: { oc_1: ['ou_a', 'ou_b'] },
+      quotaState: { [aKey]: { limit: 1, used: 0 }, [bKey]: { limit: 1, used: 0 } },
+    });
+    await freshModules();
+    const reserveFor = (messageId: string, sourceOpenId: string, quotaKey: string) => btwQuota.reserveCodexAppBtwQuota({
+      larkAppId: 'a1', messageId, quotaKey, sourceOpenId, reason: 'chatGrant',
+    });
+    await Promise.all([
+      expect(reserveFor('om_user_a', 'ou_a', aKey)).resolves.toMatchObject({ allow: true, used: 1 }),
+      expect(reserveFor('om_user_b', 'ou_b', bKey)).resolves.toMatchObject({ allow: true, used: 1 }),
+    ]);
+    await expect(btwQuota.markCodexAppBtwQuotaDispatched('a1', 'om_user_a')).resolves.toBe(true);
+    await expect(btwQuota.markCodexAppBtwQuotaDispatched('a1', 'om_user_b')).resolves.toBe(true);
+
+    // The worker single-flight accepts A and immediately rejects B as busy.
+    await expect(btwQuota.settleCodexAppBtwQuota('a1', 'om_user_b', 'released')).resolves.toBe(true);
+    await expect(btwQuota.settleCodexAppBtwQuota('a1', 'om_user_a', 'answered')).resolves.toBe(true);
+    expect(readGrants().quotaState[aKey]).toEqual({ limit: 1, used: 1 });
+    expect(readGrants().quotaState[bKey]).toEqual({ limit: 1, used: 0 });
+  });
+
+  it('expires overdue active /btw reservations as charged-unknown and blocks their replay', async () => {
+    vi.useFakeTimers();
+    try {
+      const { reserve, quotaKey } = await prepareBtw(4);
+      vi.setSystemTime(1_000_000);
+      await reserve('om_dead_dispatched');
+      const deadDispatchedId = readGrants().quotaState[quotaKey].reservationIds.at(-1);
+      await btwQuota.markCodexAppBtwQuotaDispatched('a1', 'om_dead_dispatched');
+      await reserve('om_dead_reserved');
+      const deadReservedId = readGrants().quotaState[quotaKey].reservationIds.at(-1);
+
+      // These reservations are younger than their leases when the sweep runs.
+      vi.setSystemTime(1_100_000);
+      await reserve('om_live_reserved');
+      const liveId = readGrants().quotaState[quotaKey].reservationIds.at(-1);
+      await reserve('om_current_reserved');
+      const currentId = readGrants().quotaState[quotaKey].reservationIds.at(-1);
+
+      await expect(btwQuota.recoverCodexAppBtwQuotaReservations({
+        larkAppId: 'a1', now: 1_250_000,
+      })).resolves.toEqual({ recovered: 2 });
+
+      // Both pre-dispatch and dispatched expiry are conservative charges;
+      // unexpired reservations retain their active state unchanged.
+      expect(readGrants().quotaState[quotaKey]).toEqual({ limit: 4, used: 4, reservationIds: [liveId, currentId] });
+      expect(readGrants().dispatchLaunchQuotaReceipts[deadDispatchedId]).toMatchObject({ btwState: 'unknown' });
+      expect(readGrants().dispatchLaunchQuotaReceipts[deadReservedId]).toMatchObject({ btwState: 'unknown' });
+      expect(readGrants().dispatchLaunchQuotaReceipts[liveId]).toMatchObject({ btwState: 'reserved' });
+      expect(readGrants().dispatchLaunchQuotaReceipts[currentId]).toMatchObject({ btwState: 'reserved' });
+
+      await expect(reserve('om_dead_dispatched')).resolves.toMatchObject({ allow: false, duplicate: true });
+      await expect(btwQuota.settleCodexAppBtwQuota('a1', 'om_dead_reserved', 'released')).resolves.toBe(false);
+      expect(readGrants().quotaState[quotaKey].used).toBe(4);
+
+      await expect(btwQuota.settleCodexAppBtwQuota('a1', 'om_current_reserved', 'released')).resolves.toBe(true);
+      await expect(btwQuota.settleCodexAppBtwQuota('a1', 'om_live_reserved', 'answered')).resolves.toBe(true);
+      expect(readGrants().quotaState[quotaKey]).toEqual({ limit: 4, used: 3 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not refund a late /btw release into a revoked-and-regranted quota cycle', async () => {
+    const { store, reserve, quotaKey } = await prepareBtw(1);
+    await reserve('om_old_cycle');
+    const oldId = readGrants().quotaState[quotaKey].reservationIds[0];
+
+    // Regrant resets the record and therefore the reservation incarnation.
+    expect(await store.addChatGrant('a1', 'oc_1', 'ou_g', 1)).toMatchObject({ ok: true });
+    expect(readGrants().quotaState[quotaKey]).toEqual({ limit: 1, used: 0 });
+    await expect(btwQuota.settleCodexAppBtwQuota('a1', 'om_old_cycle', 'released')).resolves.toBe(true);
+    expect(readGrants().quotaState[quotaKey]).toEqual({ limit: 1, used: 0 });
+    expect(readGrants().dispatchLaunchQuotaReceipts[oldId]).toMatchObject({ btwState: 'released' });
+
+    await expect(reserve('om_new_cycle')).resolves.toMatchObject({ allow: true, used: 1 });
+    await expect(btwQuota.settleCodexAppBtwQuota('a1', 'om_old_cycle', 'released')).resolves.toBe(false);
+    expect(readGrants().quotaState[quotaKey].used).toBe(1);
+  });
+
+  it('uses a durable /btw receipt for unmetered grants and revalidates membership', async () => {
+    const { store, reserve } = await prepareBtw();
+    await expect(reserve('om_unmetered')).resolves.toMatchObject({ allow: true, tracked: false });
+    await expect(reserve('om_unmetered')).resolves.toMatchObject({ allow: false, duplicate: true });
+    await expect(btwQuota.settleCodexAppBtwQuota('a1', 'om_unmetered', 'answered')).resolves.toBe(true);
+    expect(readGrants().quotaState).toBeUndefined();
+    expect(Object.values(readGrants().dispatchLaunchQuotaReceipts ?? {})).toHaveLength(1);
+
+    expect(await store.removeChatGrant('a1', 'oc_1', 'ou_g')).toMatchObject({ ok: true, removed: true });
+    await expect(reserve('om_after_revoke')).resolves.toMatchObject({ allow: false, revoked: true });
+    expect(Object.values(readGrants().dispatchLaunchQuotaReceipts ?? {})).toHaveLength(1);
   });
 
   it('exposes scope-aware key builders', async () => {

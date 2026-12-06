@@ -8,6 +8,7 @@ import { parse } from 'smol-toml';
 import type { BotConfig } from '../bot-registry.js';
 import { botInjectedEnv, buildSessionChildEnv } from '../core/env-policy.js';
 import { envSandboxMode } from '../adapters/cli/sandbox-mode.js';
+import { groupModelSettings, normalizeGroupDefaultModels } from '../core/group-default-models.js';
 
 export type ProfileStatus = 'ok' | 'empty' | 'unreadable' | 'unsupported' | 'scan_failed';
 export interface CodexProfileCatalog {
@@ -27,7 +28,7 @@ export function normalizeCodexProfile(raw: unknown): string | undefined {
   if (typeof raw !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(raw)) fail('invalid_name');
   return raw as string;
 }
-export type ProfileLaunch = Pick<Partial<BotConfig>, 'cliId' | 'wrapperCli' | 'cliLaunchMode' | 'cliPathOverride' | 'env' | 'envPolicy' | 'sandbox' | 'readIsolation' | 'codexAuthSync' | 'codexInstancePool' | 'existingAppServer' | 'startupCommands' | 'backendType' | 'serviceTier' | 'codexRpcInput'> & { cliRuntime?: { executable: string } };
+export type ProfileLaunch = Pick<Partial<BotConfig>, 'cliId' | 'wrapperCli' | 'cliLaunchMode' | 'cliPathOverride' | 'env' | 'envPolicy' | 'sandbox' | 'readIsolation' | 'codexAuthSync' | 'codexInstancePool' | 'existingAppServer' | 'startupCommands' | 'backendType' | 'serviceTier' | 'codexRpcInput' | 'groupDefaultModels'> & { cliRuntime?: { executable: string }; probeBaseEnv?: NodeJS.ProcessEnv };
 export type CodexProfileCapability = { version: string; format: 'files' | 'legacy' };
 /**
  * 配置层门控：结论只由 bots.json 条目自身的字段决定，不读任何 process.env、
@@ -40,9 +41,13 @@ export function assertCodexProfileConfig(cfg: ProfileLaunch): void {
       || cfg.existingAppServer || cfg.startupCommands?.length || cfg.env?.PATH
       || cfg.codexInstancePool?.enabled || cfg.codexAuthSync === 'isolated'
       || cfg.readIsolation || (cfg.sandbox && cfg.sandbox !== 'off')
-      || (cfg.backendType && !['pty', 'tmux'].includes(cfg.backendType))) fail('unsupported_launch');
-  if (cfg.codexRpcInput && cfg.backendType === 'tmux') fail('unsupported_rpc');
+      || (cfg.backendType && !['pty', 'tmux', 'hc'].includes(cfg.backendType))) fail('unsupported_launch');
+  if (cfg.codexRpcInput && (cfg.backendType === 'tmux' || cfg.backendType === 'hc')) fail('unsupported_rpc');
   if (cfg.serviceTier && cfg.serviceTier !== 'default') fail('unsupported_service_tier');
+  if (cfg.groupDefaultModels && Object.values(normalizeGroupDefaultModels(cfg.groupDefaultModels)).some(models => {
+    const tier = groupModelSettings(models.codex).serviceTier;
+    return !!tier && tier !== 'default';
+  })) fail('unsupported_service_tier');
 }
 /**
  * 运行时门控：配置层通过后，再按「这台机器、这个进程」的事实拒绝——平台
@@ -53,7 +58,7 @@ export function assertCodexProfileConfig(cfg: ProfileLaunch): void {
 export function assertCodexProfileRuntime(cfg: ProfileLaunch): void {
   assertCodexProfileConfig(cfg);
   if (!['linux', 'darwin'].includes(process.platform)) fail('unsupported_launch');
-  if (envSandboxMode(process.env.BOTMUX_SANDBOX) !== 'off') fail('unsupported_launch');
+  if (envSandboxMode((cfg.probeBaseEnv ?? process.env).BOTMUX_SANDBOX) !== 'off') fail('unsupported_launch');
 }
 /**
  * Loader-level content gate reusable by every bots.json WRITE surface without
@@ -84,7 +89,7 @@ export function assertChangedBotsCodexProfile(previous: any[], next: any[]): voi
  * tracked as follow-up after #2203.
  */
 export function codexProfileEnvironment(cfg: ProfileLaunch): NodeJS.ProcessEnv {
-  return { ...buildSessionChildEnv(process.env, cfg.envPolicy), ...botInjectedEnv(cfg.env, cfg.envPolicy) };
+  return { ...buildSessionChildEnv(cfg.probeBaseEnv ?? process.env, cfg.envPolicy), ...botInjectedEnv(cfg.env, cfg.envPolicy) };
 }
 export function resolveCodexProfileHome(cfg: ProfileLaunch): string {
   const env = codexProfileEnvironment(cfg);

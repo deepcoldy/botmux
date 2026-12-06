@@ -317,6 +317,29 @@ describe('Feishu H5 passwordless dashboard auth', () => {
     expect(JSON.stringify(result)).not.toContain('user-provider-token');
   });
 
+  it('resolves the current OpenAPI origin on every exchange so a hot-switched base is used', async () => {
+    // R2 #5：exchanger 曾在创建时冻结一次 base，配置热切后下一次 H5 登录仍打旧域。
+    const seen: string[] = [];
+    const fakeFetch = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      seen.push(url);
+      if (url.endsWith('/auth/v3/app_access_token/internal')) {
+        return new Response(JSON.stringify({ code: 0, app_access_token: 'app-token' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ code: 0, data: { open_id: 'ou_allowed' } }), { status: 200 });
+    });
+    vi.stubEnv('BOTMUX_FEISHU_OPEN_API_BASE_URL', 'https://env-a.example.com');
+    const exchanger = createFeishuH5CodeExchanger(config, { fetchImpl: fakeFetch as typeof fetch });
+    // 控制器创建后、交换前配置被热切到 B（模拟全局/config/平台基址变化）。
+    vi.stubEnv('BOTMUX_FEISHU_OPEN_API_BASE_URL', 'https://env-b.example.com');
+    const result = await exchanger.exchange('mock-code-hot');
+    expect(result).toEqual({ openId: 'ou_allowed' });
+    expect(seen[0]).toBe('https://env-b.example.com/open-apis/auth/v3/app_access_token/internal');
+    expect(seen[1]).toBe('https://env-b.example.com/open-apis/authen/v1/access_token');
+    expect(seen.some(url => url.startsWith('https://env-a.example.com'))).toBe(false);
+    vi.unstubAllEnvs();
+  });
+
   it('normalizes only Workbench appCenter/Dock return routes', () => {
     expect(safeDashboardH5ReturnTo('/#/agent-workbench/session%2Fone')).toBe('/#/agent-workbench/session%2Fone');
     expect(safeDashboardH5ReturnTo('/#/agent-workbench-dock/session%2Fone?ignored=1')).toBe('/#/agent-workbench-dock/session%2Fone');

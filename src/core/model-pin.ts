@@ -1,5 +1,6 @@
 import type { CliId } from '../adapters/cli/types.js';
 import type { BackendType } from '../adapters/backend/types.js';
+import type { SessionCliLaunchSnapshotV1 } from '../types.js';
 import { botAcceptsLaunchModel } from './launch-model-capability.js';
 import { cliModelMayKeepReasoningEffort, cliModelSupportsReasoningEffort, isCodexReasoningEffort, type CodexReasoningEffort, type ReasoningCatalog } from '../services/codex-reasoning-effort.js';
 
@@ -15,6 +16,16 @@ export function cliMatchesBot(session: { cliId?: string }, bot?: { cliId?: strin
   return !session.cliId || !bot?.cliId || session.cliId === bot.cliId;
 }
 
+type PinSessionCli = { cliId?: string; cliLaunchSnapshot?: SessionCliLaunchSnapshotV1 };
+
+/** An entry-routed topic validates its model pin against the CLI selected at creation. */
+export function modelPinMatchesCli(session: PinSessionCli, bot?: { cliId?: string }): boolean {
+  const selected = session.cliLaunchSnapshot;
+  return selected?.entryAgent
+    ? selected.cliId === session.cliId
+    : cliMatchesBot(session, bot);
+}
+
 /** Same syntax/capability boundary for all explicit pin writers. `catalog` is
  *  the bot runtime's live catalogue when the writer could load one (Codex). */
 export function validateModelPin(
@@ -25,6 +36,8 @@ export function validateModelPin(
   if (!/^[A-Za-z0-9][A-Za-z0-9._:/@+-]*(\[[A-Za-z0-9_.-]+\])?$/.test(input.model) || input.model.length > 64) return '模型名无效（仅支持不含空白的 ASCII 模型 ID，最长 64 字符）';
   if (!botAcceptsLaunchModel(cfg)) return `CLI ${cfg.cliId ?? 'unknown'} / ${cfg.backendType ?? 'default'} 不支持启动模型覆盖`;
   if (input.effort !== undefined && (!isCodexReasoningEffort(input.effort) || !cliModelSupportsReasoningEffort(cfg.cliId, input.model, input.effort, catalog))) return `模型 ${input.model} 不支持推理强度 ${input.effort}`;
+  // Pi restores thinking from the transcript, so a pin cannot enforce it on restart.
+  if (input.effort !== undefined && cfg.cliId === 'pi') return 'Pi 会话恢复时沿用会话自己的推理强度，模型固定仅支持模型。';
   return undefined;
 }
 
@@ -32,20 +45,23 @@ export function samePinModel(a: string | undefined, b: string | undefined): bool
   return !!a && !!b && a.trim().toLowerCase() === b.trim().toLowerCase();
 }
 
-/** Omitted effort keeps only an existing choice for this exact model. */
-export function retainPinEffort(pin: ModelPin, previous: ModelPin | undefined): ModelPin {
-  return pin.effort === undefined && previous?.effort && samePinModel(pin.model, previous.model)
+/** Omitted effort keeps only an existing choice for the same model. Claude
+ * gateway IDs are case-sensitive; other CLIs retain their legacy comparison. */
+export function retainPinEffort(pin: ModelPin, previous: ModelPin | undefined, cliId: CliId | undefined): ModelPin {
+  const sameModel = cliId === 'claude-code'
+    ? pin.model === previous?.model : samePinModel(pin.model, previous?.model);
+  return pin.effort === undefined && previous?.effort && sameModel
     ? { ...pin, effort: previous.effort } : pin;
 }
 
 export function modelPinView(
-  session: { cliId?: string; modelPin?: ModelPin; dispatchLaunchSpec?: { effective: { model: string } }; adoptedFrom?: unknown; existingAppServerEndpoint?: string },
+  session: PinSessionCli & { modelPin?: ModelPin; dispatchLaunchSpec?: { effective: { model: string } }; adoptedFrom?: unknown; existingAppServerEndpoint?: string },
   bot?: { cliId?: string },
   launch: { spawnModelOverride?: string; model?: string; effort?: CodexReasoningEffort; currentModel?: string; currentEffort?: string; adopted?: boolean } = {},
 ) {
   const pin = session.modelPin;
   if (!pin) return undefined;
-  const matches = cliMatchesBot(session, bot);
+  const matches = modelPinMatchesCli(session, bot);
   // An adopted CLI (external pane or a --remote viewer of an App Server thread)
   // is never relaunched with botmux launch args, so a pin cannot apply while
   // adopted. `launch.adopted` carries the live DaemonSession's in-memory flags
@@ -96,8 +112,9 @@ export function modelPinClearErrorText(body: { error?: string; busySessions?: { 
 }
 
 /** App thread takeover owns its native model; no BotMux source may leak in. */
-export function clearTakeoverModelSources(ds: { session: { model?: string; modelPin?: ModelPin }; spawnModelOverride?: string }): void {
+export function clearTakeoverModelSources(ds: { session: { model?: string; modelPin?: ModelPin }; spawnModelOverride?: string; codexCapacityOverride?: unknown }): void {
   delete ds.session.model;
   delete ds.session.modelPin;
   delete ds.spawnModelOverride;
+  delete ds.codexCapacityOverride;
 }

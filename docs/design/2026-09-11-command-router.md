@@ -235,12 +235,15 @@ type SessionPhase =
 | `/resume [id]` | 未注册，整条当未知命令转发给 CLI | 无会话（相位 `none`，或现有会话只是命令空壳 `sessionIsCommandScratch`；`closed` 臂是防御性的，两条入口关闭即删注册项、当前不可达）时由 schema 的 `claimWithoutSessionOnly` 认领为 sessionless daemon 命令（`permission: 'talk'`，有对话权限即可）：恢复本锚点最近关闭的会话，或把别处的已关闭会话复制（cold fork）到这里；有会话时与今天逐字一致（自定义透传照常透传，否则未知命令转发）。不进全局 daemon 集合 | 会话群关闭后改为默认开新会话，需要一个不翻聊天记录的恢复入口；有会话时保留 CLI 原生 `/resume` | session-group 新会话 |
 | `/queue <消息>` | 未注册，作为普通模型输入，可引导当前轮 | existingOnly、多行 daemon 命令；Codex App 活会话冻结为 serial FIFO，新轮次执行；其它 CLI / 无活 worker 明确拒绝 | 不改变普通消息引导；不创建会话；仍走命令授权；附件暂不支持 |  #1880（接纳前刷新按人身份；等待期间单槽可被新消息覆盖） |
 | `/modelpin <model> [effort]` / `/modelpin --follow-bot` | 未注册，整条作为未知命令转发 | existingOnly daemon 命令；设置/清除显式话题模型固定，按 canOperate 授权；不建会话；原生 `/model` 透传保留 | 提供可见、可解除的持久模型选择，避免继承默认值被误冻结 | topic-model-pin |
+| `/tag [status\|resend\|clear]` | 未注册，整条作为未知命令转发 | existingOnly daemon 命令；查询只读标签快照、重发并轮换 nonce、或清空当前标签；不预建会话 | 14 天编辑窗口后需要显式重发入口，同时提供业务中立的查询与清理 | session-tag-v2 |
 | `/models` | 未注册，整条作为未知命令转发 | sessionless daemon 命令；顶层选择机器人默认模型与思考强度（新会话生效，复用 config_set 管理员门及配置锁内模型/CLI前置条件）；话题内选择当前会话模型；托管本地 TraeX 可保存模型绑定的思考强度并显式重载应用（精确 native ID，不消耗崩溃重启预算）；不创建新会话 | 让飞书原生命令面板提供模型切换入口，保留 `/model` 透传语义 | 本次变更 |
+| `/dashboard trae-login complete …` | URL 含占位符或换行时按讨论文本转给模型 | 始终保留在 sessionless 管理员控制路径，由子模块校验完整参数；私聊回调不写入可重放消息正文 | 防止格式错误使登录凭据进入模型或持久 Inbox；普通解释性正文保留原路由 | 本次变更 |
 | `/rewind [n\|n confirm]` | 未注册，整条当未知命令转发给 CLI | existingOnly daemon 命令；Claude Code 会话列出检查点、按轮次截断 CLI 原生 transcript 后重启；其它 CLI / 远端后端明确拒绝 | 用户级上下文回退（读到污染内容后可丢弃该轮）；执行前自动备份 transcript；不创建会话 | 本次变更 |
 | `/idlecompact [on\|off\|分钟]` | 未注册，整条当未知命令转发给 CLI | existingOnly daemon 命令；开关本会话的闲置自动压缩（闲置 N 分钟后自动 `/compact`）或查看状态；不支持的 CLI / 后端明确拒绝 | 与流式卡片「⏲️ 闲置自动压缩」按钮同一设置；不创建会话 | 本次变更 |
 | Codex App 会话内 `/effort <档位>` | 无 raw 透传面，作为普通模型输入 | schema 按 `cliId: codex-app` 登记为只用于已有会话的 daemon 命令，通过原生设置接口更新；其它 CLI 仍透传 | 调整后续轮次推理强度；更新当前轮需显式启用实验特性 `step_model_switching`（默认关闭）；不创建模型轮次，CLI 专属命令不进入全局 daemon 集合 | #1817 |
 | Codex CLI 会话内 `/effort <档位>` | 原样透传，CLI 不识别 `/effort` | schema 匹配 `codex`，操作原生 `/model` 菜单；按新增的原生设置记录确认后保存会话设置 | 仅后续轮次生效；不创建或中断模型轮次，其它 CLI 继续透传 | 本次变更 |
 | Codex CLI/App `/effort <档位> [任务]` | 同行任务被当成档位拒绝，多行任务当讨论文字 | 有效档位后剩余文字为字面任务，支持同行/多行；原生强度确认后走接纳输入流程 | 不创建新会话；失败或会话变代时不投递任务并显示原任务；其它 CLI 解析行为保留 | #2370 后续 |
+| AtomCode 会话内 `/effort <high\|max> [任务]` | schema 的 `/effort` cliId 门控只有 codex-app/codex，atomcode 下不命中 cliCommand，按透传集或未知命令转发；oracle 差分无 atomcode 轴 | schema 把 `atomcode` 加入 `/effort` 的 cliId，路由为 existingOnly daemon 命令；经 ACP `session/set_config_option` 温连接热切、busy 排队、冷态重放，非法档位返回可选 `[high, max]`；飞书原生命令面板 `buildAppSlashCommandCatalog` 按 cliId 选用 AtomCode 专用文案；oracle 差分新增 atomcode 轴并由 INTENTIONAL 登记本变化 | AtomCode ACP 会话需要不重启 CLI、不丢上下文地切换推理强度；AtomCode 仅支持 high/max 两档 | #4273 |
 | 头部 `/repo wt <目标> [分支]` | 拒（`repo_worktree_unsupported`） | 可用 | 直接动因 | PR-1 |
 | `/repo wt` 用法串与帮助行不一致（zh/en） | 两条互相矛盾 | 由 schema 生成一条 | 自相矛盾的东西修好必然改掉一条 | PR-2 |
 | thread 路径 `/card` `/cot` 的前置特判 | 与新话题路径不一致（§3 第 9 层） | 两条路径同一张矩阵 | 收敛；行为上 `/card`/`/cot` 在 thread 里本就不需要会话 | PR-2 |
@@ -252,6 +255,8 @@ type SessionPhase =
 | 已有会话的话题里发 `/tw 干活` | 主干：当普通输入送进 CLI（`/tw` 成为字面文本） | 回「指令头只在新话题第一条生效」 | `topicHeaderDeclaresSpec` 计入 lifecycle | rebase 2026-09-16 |
 | 当前 bot 有效插件声明的 `/xxx`（如 `/work-bind`） | `unknown_slash`，作为普通消息转给 CLI | `plugin` 决策：不建会话、不进 CLI，转给插件服务；内置名、固定透传名与 bot 有效透传集同名时仍按原判定 | 插件需要确定性的群内入口；`pluginCommands` 缺省为空时判定逐字不变（差分测试守护） | 2026-10-14 `docs/design/2026-10-14-plugin-slash-commands.md` |
 | 显式启用 remote-runner 的 `/adopt`、`/detach`、`/disconnect` | daemon 原生处理 | 独立 `delegated_turn`，仍过 grant / daemon 权限；adopt 普通 turn 冷启动，detach 无会话不启动，primary 拒绝 detach；其它输入完全不变 | provider 管理业务绑定，固定白名单、默认关闭；不复用 forward/raw input | #3469 |
+| Antigravity 会话的 `/btw <问题>`（含多行、首行 `<…>` 形状） | 多行或首行含 `<…>` 时按 `discussion` 整条转发 | 保留全文为一条 literalBody passthrough，由 daemon 的 Antigravity 旁问 IPC 执行；其它 CLI 判定不变 | 旁问在独立 native 会话执行，拆级联会把后续行误送进主会话 | #3741 |
+| Codex App 会话的 `/btw <问题>` | 当作普通模型输入 | 现有会话命令，全文作为一个旁问；无会话时不创建会话 | 用临时分支保留上下文，旁问与主任务各自结算 | Codex App |
 | 多行的 `/g` `/group`（第二行起非空），且这条会带任务开工：首行有 `--start`，或首提及 creator 的共享 `groupCreation.autoStart: true` 且首行无 `--no-start`；无 bot mention 时 creator 是当前 bot | 多行拒掉，整条当纯文本转给当前会话 CLI | 识别为 `/group`：入口按条把它放进 `SlashRouteInput.multilineCommands`，全文是任务（选项只认首行）。不开工的多行 `/g` 判定不变；缺省输入下与 oracle 逐字一致，差分测试不需登记 | `/g` 的任务需要跨行；多 bot 时先用共享 bots-info / bots 配置确定同一个首提及 creator，不能按各 daemon 自己的配置分叉，handler 选主后仍只执行 creator 的任务模式；重名无法唯一确定时隐式开工回退讨论文本，显式 `--start` 仍可用。首行带 `<…>` 或后续行以 `/` 开头仍按讨论文字处理 | 2026-11-13 `/g` 带任务开工；2026-11-19 修正多 bot creator 路由 |
 
 ## 10. 验证

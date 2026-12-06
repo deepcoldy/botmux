@@ -2,6 +2,7 @@ import { parseCodexEffortMenu } from './codex-effort-menu.js';
 import { shouldHoldInputForHookReview } from './stuck-detector.js';
 import { isCodexModelMigrationScreen } from './codex-model-migration-dialog.js';
 import { stripAnsiScreenText } from './idle-detector.js';
+import { hasCodexComposerBorders } from './codex-composer-border.js';
 
 /**
  * Structured "a Codex selection surface owns the keyboard" gate.
@@ -32,7 +33,7 @@ import { stripAnsiScreenText } from './idle-detector.js';
  * match) and the numbered option block must sit above it.
  */
 
-const VIEWPORT_LINES = 40;
+const VIEWPORT_LINES = 80;
 /** How far above the footer numbered rows may start. */
 const OPTIONS_SEARCH_LINES = 30;
 
@@ -55,11 +56,11 @@ const REBOUND_MENU_FOOTER = /^\s*\S+\s+(?:select|confirm|choose)\b[^\r\n]{0,80}�
  *    over a still-live backdrop view: the dialog's rectangle begins mid-line, to
  *    the right of the backdrop's own text.
  *  Narrow panes also wrap, splitting `2. Yes, archive` across rows. */
-const NUMBERED_OPTION = /(?:^|[\s›»>])(\d+)\.(?:\s|$)/;
+const NUMBERED_OPTION = /(?:^|[\s›»>❯])(\d+)\.(?:\s|$)/;
 /** Selection marker sitting directly on an option number (`› 1. …`). */
-const MARKED_OPTION = /[›»>]\s*\d+\./;
+const MARKED_OPTION = /[›»>❯]\s*\d+\./;
 /** A marker left alone on its line by a narrow wrap. */
-const LONE_MARKER = /^\s*[›»>]\s*$/;
+const LONE_MARKER = /^\s*[›»>❯]\s*$/;
 /** The live composer prompt row (empty placeholder or user draft). */
 const COMPOSER_ROW = /^\s*[›»](?:\s|$)/;
 
@@ -87,12 +88,32 @@ const COMPOSER_ROW = /^\s*[›»](?:\s|$)/;
 const FOOTER_TAIL_LINES = 20;
 /** Backdrop chrome that may legitimately follow a mid-screen dialog footer. */
 const STATUS_ROW = /^\s*\S[^\r\n]*·[^\r\n]*$/;
+const BACKDROP_HINT_ROW = /^\s*(?:← for agents|\? for shortcuts|esc to interrupt|tab to queue|⚠\s*\d+\b)/;
+/** Codex 0.174+ frames the backdrop composer with one pure horizontal rule
+ * directly below its prompt. It is legitimate backdrop chrome in the bounded
+ * tail after a positively identified dialog footer; arbitrary rules inside the
+ * dialog itself still fail the structural modal evidence. */
+const BACKDROP_COMPOSER_BORDER_ROW = /^\s*─{8,}\s*$/;
 
 function backdropChromeOnly(lines: string[]): boolean {
-  return lines.every(line => {
+  for (let index = 0; index < lines.length; index++) {
+    // The 0.174 empty composer may retain a matching top/bottom rule pair even
+    // when a dialog owns the keyboard. Do not mistake these rules for history.
+    if (COMPOSER_ROW.test(lines[index + 1] ?? '') && hasCodexComposerBorders(lines, index + 1)) {
+      index += 2;
+      continue;
+    }
+    const line = lines[index]!;
     const text = line.trim();
-    return !text || COMPOSER_ROW.test(line) || STATUS_ROW.test(text);
-  });
+    // Union of two complementary guards: the paired-rule skip above handles
+    // the strict 0.174 pair; the bounded-tail border whitelist (from the
+    // sibling fix) also accepts a LONE pure rule left by a centered overlay,
+    // so B1-B3-style tails still let the modal detector own the keyboard.
+    if (text && !COMPOSER_ROW.test(line)
+      && !BACKDROP_COMPOSER_BORDER_ROW.test(text)
+      && !STATUS_ROW.test(text) && !BACKDROP_HINT_ROW.test(text)) return false;
+  }
+  return true;
 }
 
 function footerIndex(lines: string[]): number | undefined {
@@ -104,7 +125,11 @@ function footerIndex(lines: string[]): number | undefined {
     if (footerTextIndex(lines.slice(0, index + 2)) !== index) continue;
     // Everything below must be backdrop chrome, and must not itself look like
     // menu content.
-    const below = lines.slice(index + 2);
+    // A one-row menu footer can touch the upper composer rule. The wrapped
+    // footer probe also sees that rule, but it belongs to the backdrop pair.
+    const touchesComposer = COMPOSER_ROW.test(lines[index + 2] ?? '')
+      && hasCodexComposerBorders(lines, index + 2);
+    const below = lines.slice(index + (touchesComposer ? 1 : 2));
     if (!backdropChromeOnly(below)) continue;
     if (below.some(line => MARKED_OPTION.test(line) || NUMBERED_OPTION.test(line))) continue;
     return index;

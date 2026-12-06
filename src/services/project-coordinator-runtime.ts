@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { getBot, getBotBrand } from '../bot-registry.js';
+import { effectiveBotDisplayName, getBot, getBotBrand } from '../bot-registry.js';
 import { fetchDaemonIpc } from '../core/daemon-ipc-auth.js';
 import type { SessionTaskFacts } from '../core/session-task-status.js';
 import {
@@ -41,7 +41,7 @@ function resolveStoredDaemonBotName(appId: string, dataDir: string): string | un
 
 export function resolveBotDisplayNameForProjectCard(appId: string, dataDir: string): string {
   try {
-    const local = getBot(appId)?.botName?.trim();
+    const local = effectiveBotDisplayName(getBot(appId), '').trim();
     if (local) return local;
   } catch { /* peer bot not registered in this daemon */ }
   const online = findOnlineDaemon(appId, dataDir)?.botName?.trim();
@@ -112,7 +112,7 @@ export async function resolveProjectGroupCardRuntime(
 /** One process-wide coordinator keeps projection updates serialized while the
  * durable ProjectStore remains the cross-restart source of truth. */
 export const projectCoordinator = new ProjectCoordinator({
-  sendCard: (larkAppId, chatId, cardJson) => sendMessage(larkAppId, chatId, cardJson, 'interactive'),
+  sendCard: (larkAppId, chatId, cardJson, uuid) => sendMessage(larkAppId, chatId, cardJson, 'interactive', uuid),
   updateCard: (larkAppId, messageId, cardJson) => updateMessage(larkAppId, messageId, cardJson),
   pinMessage: async (larkAppId, messageId) => !!(await pinMessage(larkAppId, messageId)),
   unpinMessage: async (larkAppId, messageId) => !!(await unpinMessage(larkAppId, messageId)),

@@ -1,3 +1,7 @@
+import { CREATE_IMAGE_TYPES, CREATE_IMAGE_MAX_COUNT, CREATE_IMAGE_MAX_BYTES, CREATE_IMAGE_MAX_TOTAL_BYTES, imageFileDataUrl } from './image-upload.js';
+import { deploymentSupports, useProviderRoster } from './provider-roster.js';
+import { useSessionWaitingNow } from './session-waiting-clock.js';
+import { isWecomSource, providerBotKey, providerOfBotKey, sessionSupports, sessionMutationPayload, sessionWriteHeaders, sessionWritesControlled } from './providers/registry.js';
 import { sessionDisplayTitle, sessionLastActivityAt, sessionSupportReason } from './sessions.js';
 import { ModelPinChip } from './model-pin.js';
 import type React from 'react';
@@ -48,11 +52,13 @@ import {
 } from './preferences.js';
 import { OPEN_CREATE_SESSION_EVENT, consumePendingCreateSession } from './create-session-entry.js';
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
+import { useClosedHistorySearch } from './closed-history-search.js';
 import {
   CLI_FILTER_OPTIONS,
   ICON,
   SESSION_STATUS_OPTIONS,
   canRestartSession,
+  drawerFootActions,
   clearSessionFilters,
   cssToken,
   filterSessionRows,
@@ -62,7 +68,6 @@ import {
   type SessionRowFilters,
   fetchPickerBots,
   formatTokenCount,
-  historySenderKey,
   isUnknownChatSession,
   lockActionLabel,
   openWriteLink,
@@ -83,14 +88,20 @@ import {
 } from './sessions.js';
 import { addMonitorRoomSessionIds, monitorRoomUrl } from './monitor-room-store.js';
 import { dashboardShellAllowsWebTerminal } from './client-shell.js';
+import { FeishuHistoryView } from './session-history/FeishuHistoryView.js';
+import type { HistoryMessageItem, HistoryReaction, HistoryState } from './session-history/types.js';
 import { CreateActionButton, DropdownMenu, IconTip, LoadingState } from './dashboard-components.js';
 import {
   filterMentionBots,
   findMentionTrigger,
   insertBotMention,
   insertImageMarkers,
-  removeAndReindexImageMarkers,
+  mapRangeThroughEdit,
+  recoverTextEdit,
+  removeOwnedImageMarkers,
   type MentionTrigger,
+  type TextEdit,
+  type TextRange,
 } from './create-session-composer.js';
 import { store } from './store.js';
 import {
@@ -103,38 +114,282 @@ import {
   ui,
 } from './ui.js';
 import { isOffBoardKanbanRow, type SessionKanbanColumn } from './kanban-model.js';
-import { deriveSessionTaskStatus } from '../../core/session-task-status.js';
-import { sessionTaskStatusText, statusFilterLabel, taskTone } from './session-task-view.js';
+import { sessionTaskStatusText, statusFilterLabel, sessionTaskTone } from './session-task-view.js';
 import {
   SessionsKanbanView,
   type SessionsKanbanIcons,
   type SessionsKanbanMove,
 } from './sessions-kanban.js';
+import { SessionSnapshotBadge } from './session-snapshot-badge.js';
 import { SandboxDriftChip } from './session-sandbox-drift-chip.js';
 import { toast } from './toast.js';
 import { confirm } from './confirm-modal.js';
 import { SessionEnvLiveModal } from './session-env-editor.js';
 import { controlCsrfHeaders } from './control-csrf.js';
+import {
+  appendOptimisticHistoryMessage,
+  mergeOptimisticHistoryMessages,
+  UserBridgeComposer,
+  type UserBridgeOptimisticMessage,
+} from './session-history/UserBridgeComposer.js';
 
-type SessionRow = Record<string, any> & { sessionId: string; status: string };
+import { supportsPrivateGuidance } from '../../utils/duty-turn.js';
+import { AssistantComposer, useAssistantNotes, usePrivateHistory } from './session-history/AssistantComposer.js';
+
+type SessionRow = Record<string, any> & {
+  sessionId: string;
+  status: string;
+  cliId?: string;
+  chatType?: string;
+  chatId?: string;
+  backendType?: string;
+  privateGuidanceAllowed?: boolean;
+};
 
 type FiltersState = SessionRowFilters;
 
 type ChatFilterOption = { value: string; label: string };
+type SessionLinkState = { id: string; state: 'loading' | 'unavailable' | 'failed' };
 
 function initialFilters(q: string, showUnknownChats: boolean): FiltersState {
   return { q, status: '', adopt: '', bot: '', chat: '', cli: '', showUnknownChats };
 }
 
-type HistoryState = {
-  sessionId: string;
-  loading: boolean;
-  messages: any[];
-  ownerOpenId?: string;
-  error?: string;
-  staleHint?: { running: string; disk: string };
-};
+/**
+ * Shared state controller for `HistoryModal`. A single monotonic generation ref
+ * guards initial loads, earlier-page pagination, reaction hydration, post-send
+ * background refreshes, and modal close so an older slow response can never
+ * overwrite newer messages or a reopened modal.
+ */
+export function useSessionHistoryState() {
+  const [historyState, setHistoryState] = useState<HistoryState | null>(null);
+  const historyStateRef = useRef<HistoryState | null>(null);
+  historyStateRef.current = historyState;
+  const requestGenRef = useRef(0);
+  const loadedOlderRef = useRef(false);
 
+  const hydrateHistoryReactions = useCallback((sessionId: string, messages: readonly HistoryMessageItem[], seq: number): void => {
+    const ids = messages
+      .filter(m => !m.deleted && m.reactions === undefined && typeof m.messageId === 'string' && m.messageId.startsWith('om_'))
+      .map(m => m.messageId!);
+    if (ids.length === 0) return;
+    void (async () => {
+      try {
+        const res = await fetch(
+          `/api/sessions/${encodeURIComponent(sessionId)}/history/reactions?messageIds=${encodeURIComponent(ids.join(','))}`,
+        );
+        if (!res.ok || requestGenRef.current !== seq) return;
+        const body = await res.json().catch(() => ({}));
+        if (requestGenRef.current !== seq) return;
+        const byId = body?.reactionsByMessageId as Record<string, HistoryReaction[]> | undefined;
+        if (!byId || typeof byId !== 'object') return;
+        setHistoryState(prev => {
+          if (!prev || prev.sessionId !== sessionId || requestGenRef.current !== seq) return prev;
+          return {
+            ...prev,
+            messages: prev.messages.map(m => (
+              m.messageId && Array.isArray(byId[m.messageId])
+                ? { ...m, reactions: byId[m.messageId] }
+                : m
+            )),
+          };
+        });
+      } catch { /* graceful degradation */ }
+    })();
+  }, []);
+
+  const closeHistoryModal = useCallback((): void => {
+    requestGenRef.current += 1;
+    loadedOlderRef.current = false;
+    setHistoryState(null);
+  }, []);
+
+  const openHistoryModal = useCallback((row: any): void => {
+    if (!sessionSupports(row, 'history')) return;
+    const seq = ++requestGenRef.current;
+    loadedOlderRef.current = false;
+    setHistoryState({ sessionId: row.sessionId, loading: true, messages: [] });
+    void (async () => {
+      try {
+        const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/history?limit=80`);
+        if (requestGenRef.current !== seq) return;
+        const body = await r.json().catch(() => ({}));
+        if (requestGenRef.current !== seq) return;
+        if (!r.ok || body?.ok === false) {
+          const errCode = String(body?.error ?? r.status);
+          let staleHint: HistoryState['staleHint'];
+          if ((errCode === 'not_found_yet' || errCode === 'not_found') && row.larkAppId) {
+            try {
+              // `diskVersion` is absent when the server cannot tell what is on
+              // disk (compiled binary): then no stale hint, never an inverted one.
+              const status = await fetch('/api/update/status', { cache: 'no-store' }).then(res => res.json()) as {
+                diskVersion?: string;
+                runningDaemons?: Array<{ larkAppId: string; version?: string }>;
+              };
+              const running = status.runningDaemons?.find(d => d.larkAppId === row.larkAppId)?.version;
+              if (daemonVersionDiffersFromDisk(running, status.diskVersion)) {
+                staleHint = {
+                  running: stripBotmuxVersionPrefix(running!),
+                  disk: stripBotmuxVersionPrefix(status.diskVersion!),
+                };
+              }
+            } catch { /* raw not_found only */ }
+          }
+          if (requestGenRef.current !== seq) return;
+          setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
+            ...prev,
+            sessionId: row.sessionId,
+            loading: false,
+            messages: prev.messages,
+            error: errCode,
+            staleHint,
+          } : prev);
+          return;
+        }
+        if (!isHistoryPage(body)) {
+          setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
+            ...prev, loading: false, error: t('sessions.history.invalidPage'),
+          } : prev);
+          return;
+        }
+        const messages: HistoryMessageItem[] = body.messages;
+        const scope = body.scope === 'chat' ? 'chat' : 'thread';
+        setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
+          sessionId: row.sessionId,
+          loading: false,
+          messages: mergeOptimisticHistoryMessages(messages, prev.messages),
+          ownerOpenId: body.ownerOpenId,
+          scope,
+          hasMore: Boolean(body.hasMore && body.pageToken),
+          pageToken: typeof body.pageToken === 'string' ? body.pageToken : undefined,
+        } : prev);
+        hydrateHistoryReactions(row.sessionId, messages, seq);
+      } catch (e) {
+        if (requestGenRef.current !== seq) return;
+        setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
+          ...prev,
+          sessionId: row.sessionId,
+          loading: false,
+          messages: prev.messages,
+          error: String(e),
+        } : prev);
+      }
+    })();
+  }, [hydrateHistoryReactions]);
+
+  const loadMoreSessionHistory = useCallback((): void => {
+    const current = historyStateRef.current;
+    if (!current || current.loading || current.loadingMore || !current.hasMore || !current.pageToken) return;
+    const { sessionId, pageToken } = current;
+    const seq = requestGenRef.current;
+    setHistoryState(prev => prev && prev.sessionId === sessionId ? { ...prev, loadingMore: true, loadMoreFailed: false } : prev);
+    void (async () => {
+      try {
+        const r = await fetch(
+          `/api/sessions/${encodeURIComponent(sessionId)}/history?limit=50&pageToken=${encodeURIComponent(pageToken)}`,
+        );
+        if (requestGenRef.current !== seq) return;
+        const body = await r.json().catch(() => ({}));
+        if (requestGenRef.current !== seq) return;
+        if (!r.ok || body?.ok === false || !isHistoryPage(body, pageToken)) throw new Error('history_page_unavailable');
+        const older: HistoryMessageItem[] = body.messages;
+        loadedOlderRef.current = true;
+        setHistoryState(curr => {
+          if (!curr || curr.sessionId !== sessionId || requestGenRef.current !== seq) return curr;
+          const seen = new Set(curr.messages.map(m => m.messageId).filter(Boolean));
+          const uniqueOlder = older.filter(m => !m.messageId || !seen.has(m.messageId));
+          return {
+            ...curr,
+            loadingMore: false,
+            messages: [...uniqueOlder, ...curr.messages],
+            hasMore: Boolean(body.hasMore && body.pageToken),
+            pageToken: typeof body.pageToken === 'string' ? body.pageToken : undefined,
+          };
+        });
+        hydrateHistoryReactions(sessionId, older, seq);
+      } catch {
+        if (requestGenRef.current !== seq) return;
+        setHistoryState(curr => curr?.sessionId === sessionId ? { ...curr, loadingMore: false, loadMoreFailed: true } : curr);
+      }
+    })();
+  }, [hydrateHistoryReactions]);
+
+  const appendHistoryOptimisticMessage = useCallback((sessionId: string, message: UserBridgeOptimisticMessage): void => {
+    setHistoryState(prev => {
+      if (!prev || prev.sessionId !== sessionId) return prev;
+      return {
+        ...prev,
+        loading: false,
+        error: undefined,
+        messages: appendOptimisticHistoryMessage(prev.messages, message),
+      };
+    });
+  }, []);
+
+  const refreshHistoryModal = useCallback(async (sessionId: string): Promise<void> => {
+    const seq = ++requestGenRef.current;
+    // Bumping `requestGenRef` supersedes any in-flight `loadMoreSessionHistory`
+    // from an earlier generation (which will early-return without resetting
+    // `loadingMore`). Clear any stale `loadingMore` flag immediately so a
+    // failed refresh can never leave pagination stuck disabled.
+    setHistoryState(prev => (
+      prev && prev.sessionId === sessionId && prev.loadingMore
+        ? { ...prev, loadingMore: false }
+        : prev
+    ));
+    try {
+      const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/history?limit=80`, { cache: 'no-store' });
+      if (requestGenRef.current !== seq) return;
+      const body = await r.json().catch(() => ({}));
+      if (requestGenRef.current !== seq) return;
+      if (!r.ok || body?.ok === false || !Array.isArray(body.messages)) return;
+      const latest: HistoryMessageItem[] = body.messages;
+      setHistoryState(prev => {
+        if (!prev || prev.sessionId !== sessionId || requestGenRef.current !== seq) return prev;
+        const latestIds = new Set(latest.map(m => m.messageId).filter(Boolean));
+        const earliestLatestTime = latest[0]?.createTime;
+        const seenOlderIds = new Set<string>();
+        const preservedOlder = loadedOlderRef.current && typeof earliestLatestTime === 'number'
+          ? prev.messages.filter(m => {
+            if ((m as { _optimistic?: boolean })._optimistic) return false;
+            if (typeof m.createTime !== 'number' || m.createTime > earliestLatestTime) return false;
+            if (m.messageId) {
+              if (latestIds.has(m.messageId) || seenOlderIds.has(m.messageId)) return false;
+              seenOlderIds.add(m.messageId);
+            }
+            return true;
+          })
+          : [];
+        const mergedLatest = mergeOptimisticHistoryMessages(latest, prev.messages);
+        return {
+          ...prev,
+          loading: false,
+          loadingMore: false,
+          error: undefined,
+          ownerOpenId: body.ownerOpenId ?? prev.ownerOpenId,
+          scope: body.scope === 'chat' ? 'chat' : body.scope === 'thread' ? 'thread' : prev.scope,
+          messages: preservedOlder.length > 0 ? [...preservedOlder, ...mergedLatest] : mergedLatest,
+          ...(loadedOlderRef.current
+            ? {}
+            : {
+                hasMore: Boolean(body.hasMore && body.pageToken),
+                pageToken: typeof body.pageToken === 'string' ? body.pageToken : undefined,
+              }),
+        };
+      });
+      hydrateHistoryReactions(sessionId, latest, seq);
+    } catch { /* silent background refresh */ }
+  }, [hydrateHistoryReactions]);
+
+  return {
+    historyState,
+    openHistoryModal,
+    closeHistoryModal,
+    loadMoreSessionHistory,
+    appendHistoryOptimisticMessage,
+    refreshHistoryModal,
+  };
+}
 type TerminalState = {
   sessionId: string;
   url: string | null;
@@ -149,27 +404,73 @@ type CreateSessionState = {
 
 type CreateSessionImage = {
   id: string;
-  ordinal: number;
   marker: string;
+  /** Range of this image's generated marker occurrence inside draft.content. */
+  markerRange: TextRange;
+  /** Separator spaces inserted for this marker, rather than pre-existing text. */
+  ownedSeparators: TextRange[];
   name: string;
   mimeType: string;
   size: number;
-  dataBase64: string;
-  previewUrl: string;
+  data: { dataBase64: string; previewUrl: string } | null;
 };
+type CreateSessionDraft = { content: string; images: CreateSessionImage[] };
 
-const CREATE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
-const CREATE_IMAGE_MAX_COUNT = 8;
-const CREATE_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
-const CREATE_IMAGE_MAX_TOTAL_BYTES = 25 * 1024 * 1024;
+function createSessionImageMarker(ordinal: number): string {
+  return `[${t('sessions.create.imageMarker', { n: String(ordinal) })}]`;
+}
 
-function imageFileDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('bad_image_data'));
-    reader.onerror = () => reject(reader.error ?? new Error('image_read_failed'));
-    reader.readAsDataURL(file);
+function mapCreateSessionImagesThroughEdit(
+  images: readonly CreateSessionImage[],
+  edit: TextEdit,
+): CreateSessionImage[] {
+  return images.map(image => ({
+    ...image,
+    markerRange: mapRangeThroughEdit(image.markerRange, edit),
+    ownedSeparators: image.ownedSeparators.map(range => mapRangeThroughEdit(range, edit)),
+  }));
+}
+
+function mapCreateSessionImagesThroughChange(
+  images: readonly CreateSessionImage[],
+  oldText: string,
+  newText: string,
+  caret?: number,
+): CreateSessionImage[] {
+  return mapCreateSessionImagesThroughEdit(images, recoverTextEdit(oldText, newText, caret));
+}
+
+function removeCreateSessionImage(
+  draft: CreateSessionDraft,
+  id: string,
+): { draft: CreateSessionDraft; mapOffset: (offset: number) => number } {
+  const removed = draft.images.find(image => image.id === id);
+  if (!removed) return { draft, mapOffset: offset => offset };
+  const remaining = draft.images.filter(image => image.id !== id);
+  const reconciled = removeOwnedImageMarkers({
+    text: draft.content,
+    removedRange: removed.markerRange,
+    removedMarker: removed.marker,
+    removedSeparators: removed.ownedSeparators,
+    remaining: remaining.map(image => ({
+      marker: image.marker,
+      range: image.markerRange,
+      separators: image.ownedSeparators,
+    })),
+    markerForIndex: index => createSessionImageMarker(index + 1),
   });
+  return {
+    draft: {
+      content: reconciled.text,
+      images: remaining.map((image, index) => ({
+        ...image,
+        marker: reconciled.markers[index]!.marker,
+        markerRange: reconciled.markers[index]!.range,
+        ownedSeparators: reconciled.markers[index]!.separators,
+      })),
+    },
+    mapOffset: reconciled.mapOffset,
+  };
 }
 
 type IdleCleanupCounts = { idle: number; dormant: number };
@@ -199,8 +500,20 @@ function windowStorage(): Storage | undefined {
 }
 
 function StatusBadge(props: { row: any }): React.JSX.Element {
-  const tone = taskTone(deriveSessionTaskStatus(props.row));
-  return <span className={`status status-task-${tone}`}>{sessionTaskStatusText(props.row)}</span>;
+  const { row } = props;
+  const waitingNow = useSessionWaitingNow(row.status !== 'closed' && row.waiting != null);
+  const tone = sessionTaskTone(row);
+  return (
+    <>
+      <span
+        className={`status status-task-${tone}`}
+        data-restore-failed={row.restoreFailed === true && row.status !== 'closed' ? 'true' : undefined}
+      >
+        {sessionTaskStatusText(row, waitingNow)}
+      </span>
+      <SessionSnapshotBadge stale={row.snapshotStale} />
+    </>
+  );
 }
 
 /** 任务态徽标：机器可能空闲，但 transcript 里还有未完成的 TODO。挂在卡片上让人
@@ -412,13 +725,6 @@ function compareRows(a: any, b: any, sortKey: string, sortDir: 'asc' | 'desc'): 
   return sortDir === 'asc' ? cmp : -cmp;
 }
 
-function historyTime(v: unknown): string {
-  if (v === undefined || v === null || v === '') return '';
-  const n = Number(v);
-  const d = Number.isFinite(n) && n > 0 ? new Date(n) : new Date(String(v));
-  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
-}
-
 function insightDur(ms?: number): string {
   if (ms === undefined) return '-';
   if (ms < 1000) return `${ms}ms`;
@@ -499,12 +805,32 @@ function FilterChip(props: {
 
 // 工具栏：搜索 + 一排筛选下拉 + 清理空闲。看板的列本身就是状态分组、表格表头自带排序，
 // 以前的「待处理/进行中/全部」快捷分段、排序下拉和「筛选」弹窗都和它们重复，已去掉。
+
+/**
+ * 「来源」筛选项。按平台筛（企业微信 / 飞书）只在确实有企业微信机器人或会话时出现；
+ * 纯飞书部署只有「原生 / 外部接入」两项，与企微接入前一致。
+ */
+export function sessionSourceFilterOptions(showProviderSources: boolean): ChatFilterOption[] {
+  return [
+    ...(showProviderSources
+      ? [
+          { value: 'wecom', label: t('sessions.filters.sourceWecom') },
+          { value: 'lark', label: t('sessions.filters.sourceLark') },
+        ]
+      : []),
+    { value: 'no', label: t('sessions.filters.sourceNative') },
+    { value: 'yes', label: t('sessions.filters.sourceAdopt') },
+  ];
+}
+
 function SessionsFilters(props: {
   botOptions: ChatFilterOption[];
   chatOptions: ChatFilterOption[];
   filters: FiltersState;
   viewMode: SessionsViewMode;
   idleCleanup: IdleCleanupBarProps;
+  showIdleCleanup?: boolean;
+  showProviderSources?: boolean;
   setFilters: (updater: (prev: FiltersState) => FiltersState) => void;
 }): React.JSX.Element {
   const { filters, setFilters } = props;
@@ -516,10 +842,7 @@ function SessionsFilters(props: {
     ...(kanbanKeepsClosed ? [] : [{ value: SESSION_STATUS_ANY, label: t('sessions.filters.statusAnyInclClosed') }]),
   ];
   const cliOptions: ChatFilterOption[] = CLI_FILTER_OPTIONS.map(cli => ({ value: cli, label: cli }));
-  const adoptOptions: ChatFilterOption[] = [
-    { value: 'no', label: t('sessions.filters.sourceNative') },
-    { value: 'yes', label: t('sessions.filters.sourceAdopt') },
-  ];
+  const adoptOptions = sessionSourceFilterOptions(props.showProviderSources === true);
   const set = (key: 'status' | 'bot' | 'chat' | 'cli' | 'adopt') => (value: string) =>
     setFilters(prev => ({ ...prev, [key]: value }));
   const hasActive = hasActiveSessionFilters(filters);
@@ -565,13 +888,14 @@ function SessionsFilters(props: {
           </button>
         ) : null}
       </div>
-      <IdleCleanupBar {...props.idleCleanup} />
+      {props.showIdleCleanup !== false ? <IdleCleanupBar {...props.idleCleanup} /> : null}
     </form>
   );
 }
 
 function BulkBar(props: {
   selectedCount: number;
+  canClose?: boolean; canLock?: boolean; canMonitor?: boolean;
   lockDisabled: boolean;
   unlockDisabled: boolean;
   closeProgress: { done: number; total: number } | null;
@@ -589,16 +913,16 @@ function BulkBar(props: {
   return (
     <div id="bulk-bar" className="bulk-bar" hidden={props.selectedCount === 0}>
       <span id="bulk-count">{t('sessions.selectedCount', { count: props.selectedCount })}</span>
-      {webTerminalAvailable ? (
+      {webTerminalAvailable && props.canMonitor !== false ? (
         <button type="button" id="bulk-monitor-room" disabled={busy || props.selectedCount === 0} onClick={props.onAddToMonitorRoom}>
           {props.monitorRoomText ?? t('sessions.addToMonitorRoom')}
         </button>
       ) : null}
-      <button type="button" id="bulk-lock" disabled={busy || props.lockDisabled} onClick={() => props.onLock(true)}>{lockText}</button>
-      <button type="button" id="bulk-unlock" disabled={busy || props.unlockDisabled} onClick={() => props.onLock(false)}>{unlockText}</button>
-      <button type="button" id="bulk-close" className="contrast" disabled={busy} onClick={props.onClose}>
+      {props.canLock !== false ? <><button type="button" id="bulk-lock" disabled={busy || props.lockDisabled} onClick={() => props.onLock(true)}>{lockText}</button>
+      <button type="button" id="bulk-unlock" disabled={busy || props.unlockDisabled} onClick={() => props.onLock(false)}>{unlockText}</button></> : null}
+      {props.canClose !== false ? <button type="button" id="bulk-close" className="contrast" disabled={busy} onClick={props.onClose}>
         {props.closeProgress ? `${props.closeProgress.done}/${props.closeProgress.total}` : t('sessions.closeSelected')}
-      </button>
+      </button> : null}
       <button type="button" id="bulk-clear" disabled={busy} onClick={props.onClear}>{t('sessions.clearSelection')}</button>
     </div>
   );
@@ -837,7 +1161,7 @@ export function SessionsTableBase(props: {
       case 'cliId':
         return <td data-label={labels.cliId}><span className={`badge cli-${cssToken(row.cliId)}`} title={row.runtimeId && row.runtimeId !== row.cliId ? `${row.cliId} / ${row.runtimeId}` : undefined}>{sessionCliDisplayName(row)}</span></td>;
       case 'status':
-        return <td data-label={labels.status}><StatusBadge row={row} /><TodoBadge row={row} /><LockChip row={row} /><SandboxDriftChip row={row} /><ModelPinChip row={row} /></td>;
+        return <td data-label={labels.status}><StatusBadge row={row} /><TodoBadge row={row} /><LockChip row={row} /><SandboxDriftChip row={row} />{sessionSupports(row, 'modelPin') ? <ModelPinChip row={row} /> : null}</td>;
       case 'chat':
         return <td className="session-location-cell" data-label={labels.chat} title={sessionLocationTitle(row)}>{sessionLocationText(row)}</td>;
       case 'tokenIn':
@@ -958,39 +1282,61 @@ const KANBAN_ICONS: SessionsKanbanIcons = {
   unlock: ICON.unlock,
 };
 
-function HistoryBubble(props: { message: any; ownerOpenId?: string; groupStart: boolean }): React.JSX.Element {
-  const m = props.message;
-  const human = m.senderType === 'user';
-  const botSender = m.senderType === 'app' || m.senderType === 'bot';
-  const name = human
-    ? (m.senderName || (props.ownerOpenId && m.senderId === props.ownerOpenId ? t('sessions.history.owner') : t('sessions.history.user')))
-    : (m.senderName || String(m.senderId ?? '').slice(0, 16) || t(botSender ? 'sessions.history.bot' : 'sessions.history.system'));
-  const content = String(m.content ?? '').trim() || `[${m.msgType ?? 'message'}]`;
-  return (
-    <div className={`history-msg${props.groupStart ? ' group-start' : ' continuation'}`}>
-      {props.groupStart ? (human ? (
-        m.senderAvatar ? (
-          <img className="history-avatar-img" src={String(m.senderAvatar)} alt="" decoding="async" referrerPolicy="no-referrer" />
-        ) : <span className="history-avatar-user" aria-hidden="true">{String(name).slice(0, 1)}</span>
-      ) : <span className="history-avatar-bot" dangerouslySetInnerHTML={rawHtml(botAvatarHtml({ name, larkAppId: m.senderBotAppId, avatarUrl: m.senderAvatar, size: 'sm' }))} />) : <span className="history-avatar-spacer" aria-hidden="true" />}
-      <div className="history-msg-main">
-        {props.groupStart ? <div className="history-msg-meta"><span>{name}</span><time>{historyTime(m.createTime)}</time></div> : null}
-        <div className="history-bubble">{content}</div>
-      </div>
-    </div>
-  );
+function isHistoryPage(body: unknown, previousToken?: string): boolean {
+  if (!body || typeof body !== 'object') return false;
+  const page = body as { messages?: unknown; hasMore?: unknown; pageToken?: unknown };
+  if (!Array.isArray(page.messages) || !page.messages.every(item => item && typeof item === 'object' && !Array.isArray(item))) return false;
+  if (page.hasMore !== undefined && typeof page.hasMore !== 'boolean') return false;
+  return !page.hasMore || (typeof page.pageToken === 'string' && !!page.pageToken.trim() && page.pageToken !== previousToken);
 }
 
-function HistoryModal(props: { state: HistoryState | null; onClose: () => void }): React.JSX.Element {
+export function HistoryModal(props: {
+  state: HistoryState | null;
+  onClose: () => void;
+  onLoadMore?: () => void;
+  footer?: React.ReactNode;
+  messageAction?: (messageId?: string) => React.ReactNode;
+}): React.JSX.Element {
   const row = props.state ? store.sessions.get(props.state.sessionId) : null;
   const bodyRef = useRef<HTMLDivElement | null>(null);
-  const loaded = !!props.state && !props.state.loading && !props.state.error && props.state.messages.length > 0;
-  // Open pinned to the newest message (old imperative code did scrollTop = scrollHeight).
+  const pinnedSessionRef = useRef<string | null>(null);
+  const prependAnchorRef = useRef<{ scrollHeight: number; count: number } | null>(null);
+  const loaded = !!props.state && !props.state.loading && props.state.messages.length > 0;
+  const count = props.state?.messages.length ?? 0;
+  const loadingMore = Boolean(props.state?.loadingMore);
+  const currentSessionId = props.state?.sessionId ?? null;
+
   useEffect(() => {
-    if (!loaded) return;
+    if (!currentSessionId) {
+      pinnedSessionRef.current = null;
+    }
+    prependAnchorRef.current = null;
+  }, [currentSessionId]);
+
+  // Initial open pins to the newest message; prepending older messages keeps the
+  // current reading position stable and clears stale anchors on empty/failed pages.
+  useLayoutEffect(() => {
     const el = bodyRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [loaded, props.state?.sessionId, props.state?.messages.length]);
+    if (!el || !props.state) return;
+    if (prependAnchorRef.current && !loadingMore) {
+      if (loaded && count > prependAnchorRef.current.count) {
+        el.scrollTop += el.scrollHeight - prependAnchorRef.current.scrollHeight;
+      }
+      prependAnchorRef.current = null;
+      return;
+    }
+    if (loaded && pinnedSessionRef.current !== props.state.sessionId) {
+      el.scrollTop = el.scrollHeight;
+      pinnedSessionRef.current = props.state.sessionId;
+    }
+  }, [loaded, props.state?.sessionId, count, loadingMore]);
+
+  const handleLoadMore = useCallback(() => {
+    const el = bodyRef.current;
+    if (el) prependAnchorRef.current = { scrollHeight: el.scrollHeight, count };
+    props.onLoadMore?.();
+  }, [count, props.onLoadMore]);
+
   return (
     <ModalDialog
       id="history-modal"
@@ -1010,6 +1356,7 @@ function HistoryModal(props: { state: HistoryState | null; onClose: () => void }
               <IconActionButton id="history-close" icon={ICON.close} label={t('sessions.dismiss')} onClick={props.onClose} />
             </span>
           </div>
+          {props.state.loadMoreFailed ? <div className="history-page-error" role="alert">{t('sessions.history.earlierFail')}</div> : null}
           <div className="history-body" ref={bodyRef}>
             {props.state.loading ? <LoadingState label={t('sessions.history.loading')} className="term-modal-loading" compact /> : null}
             {!props.state.loading && props.state.error ? (
@@ -1021,21 +1368,37 @@ function HistoryModal(props: { state: HistoryState | null; onClose: () => void }
               </div>
             ) : null}
             {!props.state.loading && !props.state.error && props.state.messages.length === 0 ? (
-              <div className="history-error">{t('sessions.history.empty')}</div>
-            ) : null}
-            {!props.state.loading && !props.state.error && props.state.messages.length > 0 ? (
-              <div className="history-list">
-                {props.state.messages.map((message, index, messages) => (
-                  <HistoryBubble
-                    key={message.messageId ?? index}
-                    message={message}
-                    ownerOpenId={props.state?.ownerOpenId}
-                    groupStart={index === 0 || historySenderKey(messages[index - 1]) !== historySenderKey(message)}
-                  />
-                ))}
+              <div className="history-error">
+                {props.state.hasMore && props.onLoadMore ? (
+                  <div className="fh-load-more-bar">
+                    <button
+                      type="button"
+                      className="fh-load-more-btn"
+                      disabled={props.state.loadingMore}
+                      onClick={handleLoadMore}
+                    >
+                      {props.state.loadingMore ? t('sessions.history.loadingEarlier') : t('sessions.history.loadEarlier')}
+                    </button>
+                  </div>
+                ) : null}
+                <div>{t('sessions.history.empty')}</div>
               </div>
             ) : null}
+            {!props.state.loading && props.state.messages.length > 0 ? (
+              <FeishuHistoryView
+                sessionId={props.state.sessionId}
+                messages={props.state.messages}
+                ownerOpenId={props.state.ownerOpenId}
+                scope={props.state.scope}
+                hasMore={props.state.hasMore}
+                loadingMore={props.state.loadingMore}
+                onLoadMore={props.onLoadMore ? handleLoadMore : undefined}
+                messageAction={props.messageAction}
+                scrollContainerRef={bodyRef}
+              />
+            ) : null}
           </div>
+          {props.footer ? <div className="history-modal-footer">{props.footer}</div> : null}
         </>
       ) : null}
     </ModalDialog>
@@ -1135,7 +1498,7 @@ function TerminalModal(props: { state: TerminalState | null; onClose: () => void
               <span dangerouslySetInnerHTML={rawHtml(botAvatarHtml({ name: botDisplayName(row), larkAppId: row.larkAppId, size: 'sm' }))} />
               <span className="term-modal-title-copy">
                 <span className="term-modal-title-main">
-                  <TerminalNameEditor row={row} onRename={props.onRename} />
+                  {sessionSupports(row, 'rename') ? <TerminalNameEditor row={row} onRename={props.onRename} /> : <strong>{row.title || row.sessionId}</strong>}
                   <StatusBadge row={row} />
                 </span>
                 <span className="term-modal-subtitle">
@@ -1285,7 +1648,16 @@ function InsightPanel(props: { row: any }): React.JSX.Element | null {
   );
 }
 
-function Drawer(props: {
+/** 受控平台（企业微信）的会话写请求要带控制 CSRF 头和 `expectedGeneration`；其它平台不加任何东西。 */
+function providerMutationOptions(row: any): RequestInit {
+  if (!sessionWritesControlled(row)) return {};
+  return {
+    headers: { 'content-type': 'application/json', ...sessionWriteHeaders(row) },
+    body: JSON.stringify(sessionMutationPayload(row)),
+  };
+}
+
+export function SessionDetailsDrawer(props: {
   row: any | null;
   onClose: () => void;
   locateSession: (row: any) => Promise<boolean>;
@@ -1296,11 +1668,24 @@ function Drawer(props: {
   setSessionLocked: (row: any, locked: boolean, button?: HTMLButtonElement) => Promise<boolean>;
   startSession: (row: any, button?: HTMLButtonElement) => Promise<boolean>;
   onTakeover: (row: any, button?: HTMLButtonElement) => void;
+  onOpenTerminal?: (row:any) => void;
+  interruptSession?: (row: any, button?: HTMLButtonElement) => Promise<boolean>;
+  suspendSession?: (row:any,button?:HTMLButtonElement)=>Promise<boolean>;
 }): React.JSX.Element {
   const row = props.row;
+  // A control request may settle after this drawer has been dismissed and
+  // another one opened, even for the same session.
+  const opening = useRef(0);
+  useLayoutEffect(() => () => { opening.current++; }, [row?.sessionId]);
+  async function dismissOnSuccess(operation: Promise<boolean>): Promise<void> {
+    const origin = opening.current;
+    if (await operation && opening.current === origin) props.onClose();
+  }
+
   const terminal = row ? terminalHref(row) : null;
   const closed = !!row && row.status === 'closed';
-  const canTakeover = !!row && !closed && !!terminal;
+  const footActions = row ? drawerFootActions(row) : 'none';
+  const canTakeover = !!row && sessionSupports(row, 'takeover') && !closed && !!terminal;
   const [envOpen, setEnvOpen] = useState(false);
   useEffect(() => { setEnvOpen(false); }, [row?.sessionId]);
   return (
@@ -1322,31 +1707,36 @@ function Drawer(props: {
               <TodoBadge row={row} />
               <LockChip row={row} />
             </span>
-            <p><code>{row.sessionId}</code> <CopyButton value={row.sessionId} /></p>
+            <p className="drawer-session-id"><code title={row.sessionId}>{row.sessionId}</code><CopyButton value={row.sessionId} /></p>
           </header>
           <div className="drawer-body">
             <p><b>{t('sessions.bot')}:</b> {botDisplayName(row)} · <b>{t('sessions.cli')}:</b> {sessionCliDisplayName(row)}</p>
+            {row.entryAgent && <p><b>{t('sessions.entryAgent')}:</b>{' '}
+              {row.entryAgent.kind === 'template' ? t('entryAgent.template', { name: row.entryAgent.agentId }) : row.entryAgent.selectionKey}
+              {row.entryAgentHit && <> · {row.entryAgentHit.source === 'webhook'
+                ? row.entryAgentHit.connectorId : t('entryAgent.feishu')}{row.entryAgentHit.model && <> · {row.entryAgentHit.model}</>}</>}
+            </p>}
             <p><b>{t('sessions.location')}:</b> {sessionLocationText(row)}</p>
-            <p><b>chatId:</b> <code>{row.chatId ?? ''}</code> <CopyButton value={row.chatId ?? ''} /></p>
-            <p><b>rootMessageId:</b> <code>{row.rootMessageId ?? ''}</code> <CopyButton value={row.rootMessageId ?? ''} /></p>
-            {row.threadId ? <p><b>threadId:</b> <code>{row.threadId}</code></p> : null}
+            {!isWecomSource(row) ? <><p><b>chatId:</b> <code>{row.chatId ?? ''}</code> <CopyButton value={row.chatId ?? ''} /></p>
+            <p><b>rootMessageId:</b> <code>{row.rootMessageId ?? ''}</code> <CopyButton value={row.rootMessageId ?? ''} /></p></> : null}
+            {!isWecomSource(row) && row.threadId ? <p><b>threadId:</b> <code>{row.threadId}</code></p> : null}
             <p><b>{t('sessions.workingDir')}:</b> {row.workingDir ?? '-'}</p>
-            <InsightPanel row={row} />
+            {sessionSupports(row, 'insight') ? <InsightPanel row={row} /> : null}
           </div>
           <footer className="drawer-foot">
             <div className="drawer-foot-actions">
-              {closed ? (
+              {footActions === 'resume' ? (
                 <button
                   id="resume-btn"
                   type="button"
                   className="primary drawer-btn-primary"
-                  onClick={async event => { if (await props.resumeSession(row, event.currentTarget)) props.onClose(); }}
+                  onClick={event => void dismissOnSuccess(props.resumeSession(row, event.currentTarget))}
                 >
                   {t('sessions.resume')}
                 </button>
-              ) : (
+              ) : footActions === 'live' ? (
                 <>
-                  <button
+                  {sessionSupports(row, 'takeover') ? <button
                     id="takeover-btn"
                     type="button"
                     className="primary drawer-btn-primary"
@@ -1355,40 +1745,60 @@ function Drawer(props: {
                     onClick={event => props.onTakeover(row, event.currentTarget)}
                   >
                     {t('sessions.takeoverTerminal')}
-                  </button>
+                  </button> : null}
+                  {sessionSupports(row, 'terminal') && !sessionSupports(row, 'takeover') ? (
+                    <button
+                      type="button"
+                      className="primary drawer-btn-primary"
+                      disabled={!terminal}
+                      onClick={() => props.onOpenTerminal?.(row)}
+                    >
+                      {t('sessions.viewTerminal')}
+                    </button>
+                  ) : null}
                   {canRestartSession(row) ? (
                     <button
                       id="restart-btn"
                       type="button"
                       className="drawer-btn-secondary"
-                      onClick={async event => { if (await props.restartSession(row, event.currentTarget)) props.onClose(); }}
+                      onClick={event => void dismissOnSuccess(props.restartSession(row, event.currentTarget))}
                     >
                       {t('sessions.restart')}
                     </button>
                   ) : null}
-                  <button
+                  {sessionSupports(row, 'close') ? <button
                     id="close-btn"
                     type="button"
                     className="drawer-btn-danger"
-                    onClick={async event => { if (await props.closeSession(row, event.currentTarget)) props.onClose(); }}
+                    onClick={event => void dismissOnSuccess(props.closeSession(row, event.currentTarget))}
                   >
                     {t('sessions.close')}
-                  </button>
+                  </button> : null}
+                  {sessionSupports(row, 'suspend') && props.suspendSession ? (
+                    <button type="button" className="drawer-btn-secondary" onClick={event => void props.suspendSession?.(row, event.currentTarget)}>
+                      {t('sessions.suspend')}
+                    </button>
+                  ) : null}
+                  {sessionSupports(row, 'interrupt') && props.interruptSession ? (
+                    <button type="button" className="drawer-btn-secondary" onClick={event => void props.interruptSession?.(row, event.currentTarget)}>
+                      {t('sessions.interruptTask')}
+                    </button>
+                  ) : null}
                 </>
-              )}
+              ) : null}
             </div>
             <details className="drawer-more">
               <summary aria-label={t('sessions.more')}>{t('sessions.more')}</summary>
               <div className="drawer-more-pop" role="menu">
-                <button
+                {sessionSupports(row, 'history') ? <button
                   id="history-drawer-btn"
                   type="button"
                   role="menuitem"
                   onClick={() => props.openHistory(row)}
                 >
                   {t('sessions.history.title')}
-                </button>
-                {shouldOpenWritableTerminal() && !closed ? (
+                </button> : null}
+                {sessionSupports(row, 'spawnCommand') && shouldOpenWritableTerminal() && !closed ? (
                   <IconTip label={t('sessions.copyCommandHint')}>
                     <button
                       id="copy-cmd-btn"
@@ -1400,15 +1810,15 @@ function Drawer(props: {
                     </button>
                   </IconTip>
                 ) : null}
-                <button
+                {sessionSupports(row, 'lock') ? <button
                   id="lock-btn"
                   type="button"
                   role="menuitem"
                   onClick={event => void props.setSessionLocked(row, !row.locked, event.currentTarget)}
                 >
                   {lockActionLabel(row)}
-                </button>
-                {!row.feishuChatLink || row.scope !== 'chat' ? (
+                </button> : null}
+                {!sessionSupports(row, 'locate') ? null : !row.feishuChatLink || row.scope !== 'chat' ? (
                   <span className="drawer-more-item"><LocateButton row={row} locateSession={props.locateSession} /></span>
                 ) : (
                   <a
@@ -1421,17 +1831,17 @@ function Drawer(props: {
                     {t('sessions.openChat')}
                   </a>
                 )}
-                {row.queued && !closed ? (
+                {sessionSupports(row, 'start') && row.queued && !closed ? (
                   <button
                     id="start-btn"
                     type="button"
                     role="menuitem"
-                    onClick={async event => { if (await props.startSession(row, event.currentTarget)) props.onClose(); }}
+                    onClick={event => void dismissOnSuccess(props.startSession(row, event.currentTarget))}
                   >
                     {t('sessions.create.start')}
                   </button>
                 ) : null}
-                {!closed && row.larkAppId ? (
+                {sessionSupports(row, 'environment') && !closed && row.larkAppId ? (
                   <button
                     id="session-env-btn"
                     type="button"
@@ -1468,6 +1878,10 @@ function CreateSessionDialog(props: {
   onSuccess: (body: any) => void;
 }): React.JSX.Element | null {
   const state = props.state;
+  // The same portal hosts each opening. A previous write can complete after
+  // dismissal, including while another draft is being submitted.
+  const opening = useRef(0);
+  useLayoutEffect(() => () => { opening.current++; }, [state]);
   useEffect(() => {
     const dialog = props.dialog;
     return () => {
@@ -1499,8 +1913,15 @@ function CreateSessionDialog(props: {
     };
   }, [props]);
 
-  const [content, setContent] = useState('');
-  const [images, setImages] = useState<CreateSessionImage[]>([]);
+  const [draft, setDraft] = useState<CreateSessionDraft>({ content: '', images: [] });
+  const draftRef = useRef(draft);
+  const nextAttachmentId = useRef(0);
+  const { content, images } = draft;
+  const pendingImages = images.some(image => image.data === null);
+  const updateDraft = useCallback((next: CreateSessionDraft): void => {
+    draftRef.current = next;
+    setDraft(next);
+  }, []);
   const [selectedBots, setSelectedBots] = useState<Set<string>>(new Set());
   const [mode, setMode] = useState<'lead' | 'all'>('lead');
   const [lead, setLead] = useState('');
@@ -1519,12 +1940,35 @@ function CreateSessionDialog(props: {
   const [mentionTrigger, setMentionTrigger] = useState<MentionTrigger | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
   const contentRef = useRef<HTMLTextAreaElement>(null);
-  const nextImageOrdinalRef = useRef(1);
+  // Async marker removal maps the caret through the text delta; restore it
+  // after React commits the new controlled value (a rAF can run before commit
+  // for promise-callback updates and then be overwritten by the value reset).
+  const pendingCaretRef = useRef<{ start: number; end: number; content: string } | null>(null);
+  // A native cut/paste move preserves attachment identity explicitly; stale
+  // ranges never fall back to adopting marker-like user text by label.
+  const markerMoveRef = useRef<{ id: string; marker: string } | null>(null);
+
+  useLayoutEffect(() => {
+    const pending = pendingCaretRef.current;
+    if (!pending) return;
+    pendingCaretRef.current = null;
+    const textarea = contentRef.current;
+    if (textarea && textarea.value === pending.content) {
+      textarea.setSelectionRange(pending.start, pending.end);
+    }
+  }, [draft]);
+
+  useLayoutEffect(() => {
+    markerMoveRef.current = null;
+    updateDraft({ content: '', images: [] });
+    return () => {
+      markerMoveRef.current = null;
+      draftRef.current = { content: '', images: [] };
+    };
+  }, [state, updateDraft]);
 
   useEffect(() => {
     if (!state) return;
-    setContent('');
-    setImages([]);
     setSelectedBots(new Set());
     setMode('lead');
     setLead('');
@@ -1537,7 +1981,6 @@ function CreateSessionDialog(props: {
     feed.reset();
     setMentionTrigger(null);
     setMentionIndex(0);
-    nextImageOrdinalRef.current = 1;
   }, [state]);
 
   if (!state) return null;
@@ -1582,8 +2025,19 @@ function CreateSessionDialog(props: {
 
   const chooseMentionBot = (bot: PickerBot): void => {
     if (!mentionTrigger) return;
-    const inserted = insertBotMention(content, mentionTrigger, bot.botName);
-    setContent(inserted.text);
+    const previous = draftRef.current;
+    const inserted = insertBotMention(previous.content, mentionTrigger, bot.botName);
+    const mappedImages = mapCreateSessionImagesThroughChange(previous.images, previous.content, inserted.text);
+    const separator = inserted.caret > 0 ? { start: inserted.caret - 1, end: inserted.caret } : null;
+    const images = mappedImages.map(image => {
+      const ownsMentionSeparator = separator
+        && image.markerRange.start === inserted.caret
+        && inserted.text.slice(separator.start, separator.end) === ' '
+        && inserted.text.slice(image.markerRange.start, image.markerRange.end) === image.marker;
+      if (!ownsMentionSeparator) return image;
+      return { ...image, ownedSeparators: [...image.ownedSeparators, separator] };
+    });
+    updateDraft({ content: inserted.text, images });
     setMentionTrigger(null);
     setMentionIndex(0);
     setSelectedBots(prev => new Set(prev).add(bot.larkAppId));
@@ -1615,12 +2069,65 @@ function CreateSessionDialog(props: {
     }
   };
 
-  const handleContentPaste = async (event: ReactClipboardEvent<HTMLTextAreaElement>): Promise<void> => {
-    const pasted = [...event.clipboardData.files].filter(file => file.type.startsWith('image/'));
-    if (pasted.length === 0) return;
+  const handleContentCut = (event: ReactClipboardEvent<HTMLTextAreaElement>): void => {
+    markerMoveRef.current = null;
+    const textarea = event.currentTarget;
+    const { selectionStart: start, selectionEnd: end } = textarea;
+    const previous = draftRef.current;
+    const moved = previous.images.find(image => image.markerRange.start === start
+      && image.markerRange.end === end
+      && previous.content.slice(start, end) === image.marker);
+    if (!moved) return;
+    try {
+      event.clipboardData.setData('text/plain', moved.marker);
+    } catch {
+      return;
+    }
     event.preventDefault();
-    const pasteStart = event.currentTarget.selectionStart ?? content.length;
-    const pasteEnd = event.currentTarget.selectionEnd ?? pasteStart;
+    const next = previous.content.slice(0, start) + previous.content.slice(end);
+    const images = mapCreateSessionImagesThroughEdit(previous.images, { start, end, replacement: '' })
+      .map(image => image.id === moved.id ? { ...image, ownedSeparators: [] } : image);
+    markerMoveRef.current = { id: moved.id, marker: moved.marker };
+    pendingCaretRef.current = { start, end: start, content: next };
+    updateDraft({ content: next, images });
+    setMentionTrigger(null);
+  };
+
+  const handleContentPaste = (event: ReactClipboardEvent<HTMLTextAreaElement>): void => {
+    const pasted = [...event.clipboardData.files].filter(file => file.type.toLowerCase().startsWith('image/'));
+    const move = markerMoveRef.current;
+    if (pasted.length === 0) {
+      const pastedText = event.clipboardData.getData('text/plain');
+      const textarea = event.currentTarget;
+      const previous = draftRef.current;
+      const moved = move && pastedText === move.marker
+        ? previous.images.find(image => image.id === move.id && image.marker === move.marker)
+        : undefined;
+      if (move && moved) {
+        event.preventDefault();
+        markerMoveRef.current = null;
+        const start = textarea.selectionStart;
+        const end = textarea.selectionEnd;
+        const next = previous.content.slice(0, start) + move.marker + previous.content.slice(end);
+        const images = mapCreateSessionImagesThroughEdit(previous.images, { start, end, replacement: move.marker })
+          .map(image => image.id === moved.id ? {
+            ...image,
+            markerRange: { start, end: start + move.marker.length },
+            ownedSeparators: [],
+          } : image);
+        pendingCaretRef.current = { start: start + move.marker.length, end: start + move.marker.length, content: next };
+        updateDraft({ content: next, images });
+        setMentionTrigger(null);
+        return;
+      }
+      markerMoveRef.current = null;
+      return;
+    }
+    markerMoveRef.current = null;
+    event.preventDefault();
+    if (submitting) return;
+    const textarea = event.currentTarget;
+    const { content, images } = draftRef.current;
     const supported = pasted.filter(file => CREATE_IMAGE_TYPES.has(file.type.toLowerCase()));
     if (supported.length !== pasted.length) {
       toast(t('sessions.create.imageUnsupported'), { kind: 'warning' });
@@ -1640,46 +2147,80 @@ function CreateSessionDialog(props: {
       toast(t('sessions.create.imageTotalLimit'), { kind: 'warning' });
       return;
     }
-    try {
-      const firstOrdinal = nextImageOrdinalRef.current;
-      const added = await Promise.all(supported.map(async (file, index): Promise<CreateSessionImage> => {
-        const previewUrl = await imageFileDataUrl(file);
+    const markerLabels = supported.map((_file, index) => createSessionImageMarker(images.length + index + 1));
+    // Reserve the positions before reading any files. A completion may fill a
+    // reservation, but cannot replace newer text or reinsert a removed image.
+    const inserted = insertImageMarkers(
+      content,
+      textarea.selectionStart,
+      textarea.selectionEnd,
+      markerLabels,
+    );
+    const queued: CreateSessionImage[] = supported.map((file, index) => {
+      const ordinal = images.length + index + 1;
+      return {
+        id: String(++nextAttachmentId.current),
+        marker: markerLabels[index]!,
+        markerRange: inserted.markerRanges[index]!.range,
+        ownedSeparators: inserted.markerRanges[index]!.separators,
+        name: file.name || `pasted-image-${ordinal}`,
+        mimeType: file.type.toLowerCase(),
+        size: file.size,
+        data: null,
+      };
+    });
+    const shiftedImages = mapCreateSessionImagesThroughEdit(images, inserted.edit);
+    updateDraft({ content: inserted.text, images: [...shiftedImages, ...queued] });
+    setMentionTrigger(null);
+    requestAnimationFrame(() => {
+      if (textarea === contentRef.current && textarea === document.activeElement && textarea.value === inserted.text) {
+        textarea.setSelectionRange(inserted.caret, inserted.caret);
+      }
+    });
+    for (const [index, file] of supported.entries()) {
+      const { id } = queued[index]!;
+      void imageFileDataUrl(file).then(previewUrl => {
         const comma = previewUrl.indexOf(',');
         if (comma < 0) throw new Error('bad_image_data');
-        const ordinal = firstOrdinal + index;
-        return {
-          id: `${Date.now()}-${index}-${Math.random().toString(36).slice(2)}`,
-          ordinal,
-          marker: `[${t('sessions.create.imageMarker', { n: String(ordinal) })}]`,
-          name: file.name || `pasted-image-${images.length + index + 1}`,
-          mimeType: file.type.toLowerCase(),
-          size: file.size,
-          dataBase64: previewUrl.slice(comma + 1),
-          previewUrl,
-        };
-      }));
-      nextImageOrdinalRef.current += added.length;
-      const inserted = insertImageMarkers(content, pasteStart, pasteEnd, added.map(image => image.marker));
-      setContent(inserted.text);
-      setImages(prev => [...prev, ...added]);
-      setMentionTrigger(null);
-      requestAnimationFrame(() => {
-        const textarea = contentRef.current;
-        if (!textarea) return;
-        textarea.focus();
-        textarea.setSelectionRange(inserted.caret, inserted.caret);
+        const current = draftRef.current;
+        if (!current.images.some(image => image.id === id)) return;
+        const data = { dataBase64: previewUrl.slice(comma + 1), previewUrl };
+        updateDraft({ ...current, images: current.images.map(image => image.id === id ? { ...image, data } : image) });
+      }).catch(() => {
+        const textareaEl = contentRef.current;
+        const selection = textareaEl && document.activeElement === textareaEl
+          ? { start: textareaEl.selectionStart, end: textareaEl.selectionEnd }
+          : null;
+        const current = draftRef.current;
+        const removal = removeCreateSessionImage(current, id);
+        if (removal.draft === current) return;
+        updateDraft(removal.draft);
+        if (selection) {
+          pendingCaretRef.current = {
+            start: removal.mapOffset(selection.start),
+            end: removal.mapOffset(selection.end),
+            content: removal.draft.content,
+          };
+        }
+        setMentionTrigger(previous => previous
+          ? { ...previous, start: removal.mapOffset(previous.start), end: removal.mapOffset(previous.end) }
+          : previous);
+        toast(t('sessions.create.imageReadFailed'), { kind: 'error' });
       });
-    } catch {
-      toast(t('sessions.create.imageReadFailed'), { kind: 'error' });
     }
   };
   const submit = async (event: FormEvent) => {
     event.preventDefault();
+    const { content, images } = draftRef.current;
+    if (submitting || images.some(image => image.data === null)) return;
     const text = content.trim();
     if (!text) { toast(t('sessions.create.errContent'), { kind: 'warning' }); return; }
     if (checkedIds.length === 0) { toast(t('sessions.create.errNoBot'), { kind: 'warning' }); return; }
     const leadLarkAppId = lead || checkedIds[0] || '';
     if (mode === 'lead' && (!leadLarkAppId || !checkedIds.includes(leadLarkAppId))) { toast(t('sessions.create.errLead'), { kind: 'warning' }); return; }
+    const submittedOpening = opening.current;
+    const submittedTitle = name.trim() || text.split(/\r?\n/, 1)[0].slice(0, 48);
+    const feedback = (message: string) => submittedOpening === opening.current ? message : `${submittedTitle} · ${message}`;
     setSubmitting(true);
     setKeptSuccess(null);
     try {
@@ -1697,30 +2238,34 @@ function CreateSessionDialog(props: {
           feedGroupId: feed.selectedId || undefined,
           newFeedGroupName: feed.newName.trim() || undefined,
           feedGroupAppId: (feed.selectedId || feed.newName.trim()) ? feed.appId : undefined,
-          images: images.map(image => ({
+          images: images.flatMap(image => image.data ? [{
             name: image.name,
             mimeType: image.mimeType,
-            dataBase64: image.dataBase64,
-          })),
+            dataBase64: image.data.dataBase64,
+          }] : []),
         }),
       });
       const body = await r.json().catch(() => null);
       if (r.ok && body?.ok) {
+        if (submittedOpening !== opening.current) {
+          const failed = Array.isArray(body.failed) ? body.failed.length : 0;
+          const detail = failed ? ' · ' + t('sessions.create.partialFail', { n: String(failed) }) : '';
+          toast(feedback(t('sessions.create.doneTitle') + detail), { kind: failed ? 'warning' : 'success' });
+          return;
+        }
         if (keepOpen) {
           // 连续创建：不切成功页、不关弹窗，保留机器人勾选等配置，清空内容/群名继续下一条
           setKeptSuccess(body);
-          setContent('');
-          setImages([]);
-          nextImageOrdinalRef.current = 1;
+          updateDraft({ content: '', images: [] });
           setName('');
         } else {
           props.onSuccess(body);
         }
-      } else if (r.status !== 401) toast(`${t('sessions.create.failed')}: ${body?.error ?? r.status}`, { kind: 'error' });
+      } else if (r.status !== 401) toast(feedback(`${t('sessions.create.failed')}: ${body?.error ?? r.status}`), { kind: 'error' });
     } catch (e) {
-      toast(`${t('sessions.create.failed')}: ${e}`, { kind: 'error' });
+      toast(feedback(`${t('sessions.create.failed')}: ${e}`), { kind: 'error' });
     } finally {
-      setSubmitting(false);
+      if (opening.current === submittedOpening) setSubmitting(false);
     }
   };
 
@@ -1738,17 +2283,26 @@ function CreateSessionDialog(props: {
               placeholder={t('sessions.create.contentPlaceholder')}
               aria-describedby="cs-content-help"
               required
+              disabled={submitting}
               value={content}
               onChange={event => {
                 const textarea = event.currentTarget;
                 const next = textarea.value;
-                setContent(next);
+                markerMoveRef.current = null;
+                const previous = draftRef.current;
+                const caret = textarea.selectionStart === textarea.selectionEnd ? textarea.selectionStart : undefined;
+                updateDraft({
+                  content: next,
+                  images: mapCreateSessionImagesThroughChange(previous.images, previous.content, next, caret),
+                });
                 setMentionTrigger(findMentionTrigger(next, textarea.selectionStart ?? next.length));
                 setMentionIndex(0);
               }}
               onClick={event => setMentionTrigger(findMentionTrigger(content, event.currentTarget.selectionStart ?? content.length))}
               onKeyDown={handleContentKeyDown}
-              onPaste={event => { void handleContentPaste(event); }}
+              onCut={handleContentCut}
+              onCopy={() => { markerMoveRef.current = null; }}
+              onPaste={handleContentPaste}
               onBlur={() => setTimeout(() => setMentionTrigger(null), 0)}
             />
             {mentionTrigger ? (
@@ -1775,7 +2329,7 @@ function CreateSessionDialog(props: {
             <div className="cs-image-list" aria-label={t('sessions.create.pastedImages')}>
               {images.map(image => (
                 <figure key={image.id} className="cs-image-item">
-                  <img src={image.previewUrl} alt={image.name} />
+                  {image.data ? <img src={image.data.previewUrl} alt={image.name} /> : <span role="status">{t('common.loading')}</span>}
                   <figcaption title={`${image.marker} ${image.name}`}>
                     <strong>{image.marker}</strong>
                     <span>{image.name}</span>
@@ -1785,21 +2339,10 @@ function CreateSessionDialog(props: {
                     className="cs-image-remove"
                     aria-label={t('sessions.create.removeImage', { name: `${image.marker} ${image.name}` })}
                     title={t('sessions.create.removeImage', { name: `${image.marker} ${image.name}` })}
+                    disabled={submitting}
                     onClick={() => {
-                      const remaining = images.filter(item => item.id !== image.id);
-                      const reconciled = removeAndReindexImageMarkers(
-                        content,
-                        image.marker,
-                        remaining.map(item => item.marker),
-                        index => `[${t('sessions.create.imageMarker', { n: String(index + 1) })}]`,
-                      );
-                      setContent(reconciled.text);
-                      setImages(remaining.map((item, index) => ({
-                        ...item,
-                        ordinal: index + 1,
-                        marker: reconciled.markers[index]!,
-                      })));
-                      nextImageOrdinalRef.current = remaining.length + 1;
+                      const removal = removeCreateSessionImage(draftRef.current, image.id);
+                      updateDraft(removal.draft);
                     }}
                   >
                     <svg aria-hidden="true" viewBox="0 0 24 24">
@@ -1921,7 +2464,7 @@ function CreateSessionDialog(props: {
             <span>{t('sessions.create.keepOpen')}</span>
           </label>
           <button type="button" id="cs-cancel" onClick={props.onClose}>{t('sessions.create.cancel')}</button>
-          <button type="submit" className="cs-submit" disabled={submitting || bots.length === 0}>{submitting ? t('sessions.create.submitting') : t('sessions.create.submit')}</button>
+          <button type="submit" className="cs-submit" disabled={submitting || pendingImages || bots.length === 0}>{submitting ? t('sessions.create.submitting') : t('sessions.create.submit')}</button>
         </div>
       </form>
     </article>
@@ -1945,9 +2488,28 @@ function SessionsSkeleton(): React.JSX.Element {
   );
 }
 
-function SessionsPage(): React.JSX.Element {
+/** Cross-page creation follows the current session provider context. */
+export function useSessionCreateEntry(openCreateSession: () => Promise<void>, blocked: boolean): void {
+  useEffect(() => {
+    const maybeOpenFromEntry = () => {
+      const requested = consumePendingCreateSession();
+      if (requested && ui.authed && !blocked) void openCreateSession();
+    };
+    maybeOpenFromEntry();
+    window.addEventListener(OPEN_CREATE_SESSION_EVENT, maybeOpenFromEntry);
+    return () => window.removeEventListener(OPEN_CREATE_SESSION_EVENT, maybeOpenFromEntry);
+  }, [openCreateSession, blocked]);
+}
+
+export function SessionsPage(): React.JSX.Element {
   useT();
+  const providerRoster = useProviderRoster();
+  const { onlyWecom, hasWecomBots } = providerRoster;
   const storeRows = useStoreSelector(snapshot => [...snapshot.sessions.values()] as SessionRow[]);
+  const showProviderSources = useMemo(
+    () => hasWecomBots || storeRows.some(row => isWecomSource(row)),
+    [hasWecomBots, storeRows],
+  );
   const bootstrapped = useStoreSelector(snapshot => snapshot.bootstrapped);
   const sessionSnapshotVersion = useStoreSelector(snapshot => snapshot.sessionSnapshotVersion);
   const closedCursor = useStoreSelector(snapshot => snapshot.closedCursor);
@@ -1961,6 +2523,9 @@ function SessionsPage(): React.JSX.Element {
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [hiddenColumns, setHiddenColumns] = useState<Set<string>>(() => new Set(readStoredHiddenTableColumns(windowStorage())));
   const [viewMode, setViewMode] = useState<SessionsViewMode>(() => readStoredSessionsViewMode(windowStorage()));
+  const mayShowClosed = filters.status === 'closed' || filters.status === SESSION_STATUS_ANY
+    || (viewMode === 'kanban' && filters.status === '');
+  useClosedHistorySearch(bootstrapped && closedCursor !== null && mayShowClosed ? filters.q : '', undefined, null);
   const [tableLimit, setTableLimit] = useState(TABLE_PAGE_SIZE);
   const viewStageInitialRef = useRef(true);
   const viewStageRef = useRef<HTMLDivElement | null>(null);
@@ -1974,11 +2539,8 @@ function SessionsPage(): React.JSX.Element {
   // `#/sessions?session=<id>`（⌘K 全局搜索等跨页入口）直接打开该会话的详情抽屉；
   // 会话还没进 store 时抽屉先不出，快照到了 rowsById 命中后自然弹出。
   const [drawerSessionId, setDrawerSessionId] = useState<string | null>(() => hashQueryParam('session'));
-  useEffect(() => {
-    if (bootstrapped && drawerSessionId) {
-      void store.ensureSession(drawerSessionId).catch(() => toast(t('sessions.historyLoadError')));
-    }
-  }, [bootstrapped, drawerSessionId, sessionSnapshotVersion]);
+  const [sessionLink, setSessionLink] = useState<SessionLinkState | null>(null);
+  const [sessionLinkAttempt, setSessionLinkAttempt] = useState(0);
 
   /** Load another history page without changing the active-session snapshot. */
   const loadMoreHistory = async (): Promise<void> => {
@@ -1987,7 +2549,14 @@ function SessionsPage(): React.JSX.Element {
     catch { toast(t('sessions.historyLoadError')); }
     finally { setHistoryLoading(false); }
   };
-  const [historyState, setHistoryState] = useState<HistoryState | null>(null);
+  const {
+    historyState,
+    openHistoryModal,
+    closeHistoryModal,
+    loadMoreSessionHistory,
+    appendHistoryOptimisticMessage,
+    refreshHistoryModal,
+  } = useSessionHistoryState();
   const [termState, setTermState] = useState<TerminalState | null>(null);
   const [kanbanHost, setKanbanHost] = useState<HTMLElement | null>(null);
   const [createDialogEl, setCreateDialogEl] = useState<HTMLDialogElement | null>(null);
@@ -2041,7 +2610,7 @@ function SessionsPage(): React.JSX.Element {
   const botOptions = useMemo<ChatFilterOption[]>(() => {
     const options = new Map<string, string>();
     for (const row of storeRows) {
-      const id = String(row.larkAppId ?? '').trim();
+      const id = providerBotKey(row).trim();
       if (id && !options.has(id)) options.set(id, botDisplayName(row));
     }
     return [...options.entries()]
@@ -2081,13 +2650,49 @@ function SessionsPage(): React.JSX.Element {
   }, [filters, sortDir, sortKey]);
 
   const rowsById = useMemo(() => new Map(storeRows.map(row => [row.sessionId, row])), [storeRows, revision]);
+  const drawerRow = drawerSessionId ? rowsById.get(drawerSessionId) ?? null : null;
+  const drawerResolved = drawerRow !== null;
+  useEffect(() => {
+    if (!drawerSessionId || drawerResolved) {
+      setSessionLink(null);
+      return;
+    }
+    setSessionLink({ id: drawerSessionId, state: 'loading' });
+    if (!bootstrapped) return;
+
+    let active = true;
+    void store.ensureSession(drawerSessionId).then(() => {
+      if (active && !store.sessions.has(drawerSessionId)) {
+        setSessionLink({ id: drawerSessionId, state: 'unavailable' });
+      }
+    }, () => {
+      if (active && !store.sessions.has(drawerSessionId)) {
+        setSessionLink({ id: drawerSessionId, state: 'failed' });
+      }
+    });
+    return () => { active = false; };
+  }, [bootstrapped, drawerResolved, drawerSessionId, sessionLinkAttempt, sessionSnapshotVersion]);
+  const closeDetails = useCallback(() => {
+    setDrawerSessionId(null);
+    clearHashQueryParam('session');
+  }, []);
   // 下面这几个派生集合原来都是裸表达式，每次渲染（含每条 SSE session.update）都要
   // 在数千行上重跑一遍 filter/every/some。全部收进 useMemo：只有真正的输入变了才重算。
   // 全选只作用于表格当前已渲染的行：没展开的行用户看不到，不能被一键批量关掉。
   const selectableRows = useMemo(
-    () => rows.slice(0, tableLimit).filter(row => row.status !== 'closed'),
+    () => rows.slice(0, tableLimit).filter(row => row.status !== 'closed' && (sessionSupports(row, 'close') || sessionSupports(row, 'lock') || sessionSupports(row, 'monitorRoom'))),
     [rows, tableLimit],
   );
+  const historyRow = historyState && rowsById.get(historyState.sessionId);
+  const assistantSession = ui.authed && historyRow && supportsPrivateGuidance(historyRow) ? historyRow.sessionId : undefined;
+  const assistantNotes = useAssistantNotes(assistantSession, refreshHistoryModal);
+  const privateHistory = usePrivateHistory(assistantSession);
+  const historyNotes = [...(assistantNotes?.notes ?? []), ...privateHistory.notes];
+  const historyWithNotes = historyState && historyNotes.length ? {
+    ...historyState,
+    messages: [...historyState.messages, ...historyNotes].sort((a, b) => (a.createTime ?? 0) - (b.createTime ?? 0)),
+  } : historyState;
+
   const selectedRows = useMemo(
     () => [...selected]
       .map(id => rowsById.get(id))
@@ -2119,7 +2724,7 @@ function SessionsPage(): React.JSX.Element {
   }, [rowsById]);
 
   const idleCleanupCandidatesFor = useCallback(
-    (hours: IdleCleanupHours) => selectCleanupCandidates(rows, hours),
+    (hours: IdleCleanupHours) => selectCleanupCandidates(rows.filter(row=>!isWecomSource(row)), hours),
     [rows],
   );
 
@@ -2132,8 +2737,8 @@ function SessionsPage(): React.JSX.Element {
     try {
       const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/board`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ column, position }),
+        headers: { 'content-type': 'application/json', ...sessionWriteHeaders(row) },
+        body: JSON.stringify(sessionMutationPayload(row,{ column, position })),
       });
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body?.ok === false) {
@@ -2159,7 +2764,7 @@ function SessionsPage(): React.JSX.Element {
       if (!sessionId) continue;
       if (move.row.status === 'closed' && move.column !== 'done') continue;
       const row = store.sessions.get(sessionId);
-      if (!row) continue;
+      if (!row || !sessionSupports(row, 'board')) continue;
       const prev = { column: row.kanbanColumn, columnAt: row.kanbanColumnAt, position: row.kanbanPosition };
       row.kanbanColumn = move.column;
       row.kanbanColumnAt = Date.now();
@@ -2171,14 +2776,15 @@ function SessionsPage(): React.JSX.Element {
   }, [persistBoardMove, refresh]);
 
   const persistRename = useCallback(async (row: any, title: string): Promise<void> => {
+    if (!sessionSupports(row, 'rename')) return;
     const prevTitle = row.title;
     row.title = title;
     refresh();
     try {
       const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/rename`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ title }),
+        headers: { 'content-type': 'application/json', ...sessionWriteHeaders(row) },
+        body: JSON.stringify(sessionMutationPayload(row,{ title })),
       });
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body?.ok === false) {
@@ -2194,6 +2800,7 @@ function SessionsPage(): React.JSX.Element {
   }, [refresh]);
 
   const locateSession = useCallback(async (row: any): Promise<boolean> => {
+    if (!sessionSupports(row, 'locate')) return false;
     // Busy/cooldown UI is owned by the React-state LocateButton / LocateIconButton;
     // do NOT imperatively mutate the button here — the board's locate button renders
     // its icon via dangerouslySetInnerHTML and a textContent write permanently wipes it.
@@ -2210,10 +2817,11 @@ function SessionsPage(): React.JSX.Element {
   }, []);
 
   const closeSession = useCallback(async (row: any, closeBtn?: HTMLButtonElement): Promise<boolean> => {
+    if (!sessionSupports(row, 'close')) return false;
     if (!await confirm({ title: '关闭会话', message: t('sessions.closeConfirm'), danger: true })) return false;
     if (closeBtn) closeBtn.disabled = true;
     try {
-      const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/close`, { method: 'POST' });
+      const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/close`, { method: 'POST', ...providerMutationOptions(row) });
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body?.ok === false) {
         if (r.status !== 401) toast(`Close failed: ${body?.error ?? r.status}`, { kind: 'error' });
@@ -2252,6 +2860,7 @@ function SessionsPage(): React.JSX.Element {
   }, [refresh]);
 
   const setSessionLocked = useCallback(async (row: any, locked: boolean, btn?: HTMLButtonElement): Promise<boolean> => {
+    if (!sessionSupports(row, 'lock')) return false;
     const prev = !!row.locked;
     if (prev === locked) return true;
     row.locked = locked;
@@ -2260,8 +2869,8 @@ function SessionsPage(): React.JSX.Element {
     try {
       const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/lock`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ locked }),
+        headers: { 'content-type': 'application/json', ...sessionWriteHeaders(row) },
+        body: JSON.stringify(sessionMutationPayload(row,{ locked })),
       });
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body?.ok === false) {
@@ -2284,11 +2893,12 @@ function SessionsPage(): React.JSX.Element {
   }, [refresh]);
 
   const restartSession = useCallback(async (row: any, restartBtn?: HTMLButtonElement): Promise<boolean> => {
+    if (!sessionSupports(row, 'restart')) return false;
     if (restartCooldownIds.current.has(row.sessionId)) return false;
     if (!await confirm({ title: '重启会话', message: restartConfirmMessage(row), danger: true })) return false;
     if (restartBtn) restartBtn.disabled = true;
     try {
-      const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/restart`, { method: 'POST' });
+      const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/restart`, { method: 'POST', ...providerMutationOptions(row) });
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body?.ok === false) {
         if (r.status !== 401) toast(restartErrorMessage(body, r.status), { kind: 'error' });
@@ -2306,9 +2916,10 @@ function SessionsPage(): React.JSX.Element {
   }, []);
 
   const resumeSession = useCallback(async (row: any, button?: HTMLButtonElement): Promise<boolean> => {
+    if (!sessionSupports(row, 'resume')) return false;
     if (button) button.disabled = true;
     try {
-      const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/resume`, { method: 'POST' });
+      const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/resume`, { method: 'POST', ...providerMutationOptions(row) });
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body.ok === false) {
         toast(resumeErrorMessage(body?.error ?? r.status, t), { kind: 'error' });
@@ -2324,9 +2935,10 @@ function SessionsPage(): React.JSX.Element {
   }, []);
 
   const startSession = useCallback(async (row: any, button?: HTMLButtonElement): Promise<boolean> => {
+    if (!sessionSupports(row, 'start')) return false;
     if (button) button.disabled = true;
     try {
-      const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/start`, { method: 'POST' });
+      const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/start`, { method: 'POST', ...providerMutationOptions(row) });
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body.ok === false) {
         if (r.status !== 401) toast(`${t('sessions.create.startFailed')}: ${body?.error ?? r.status}`, { kind: 'error' });
@@ -2341,41 +2953,35 @@ function SessionsPage(): React.JSX.Element {
     }
   }, []);
 
-  const openHistoryModal = useCallback((row: any): void => {
-    setHistoryState({ sessionId: row.sessionId, loading: true, messages: [] });
-    void (async () => {
-      try {
-        const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/history?limit=80`);
-        const body = await r.json().catch(() => ({}));
-        if (!r.ok || body?.ok === false) {
-          const errCode = String(body?.error ?? r.status);
-          let staleHint: HistoryState['staleHint'];
-          if ((errCode === 'not_found_yet' || errCode === 'not_found') && row.larkAppId) {
-            try {
-              // `diskVersion` is absent when the server cannot tell what is on
-              // disk (compiled binary): then no stale hint, never an inverted one.
-              const status = await fetch('/api/update/status', { cache: 'no-store' }).then(res => res.json()) as {
-                diskVersion?: string;
-                runningDaemons?: Array<{ larkAppId: string; version?: string }>;
-              };
-              const running = status.runningDaemons?.find(d => d.larkAppId === row.larkAppId)?.version;
-              if (daemonVersionDiffersFromDisk(running, status.diskVersion)) {
-                staleHint = {
-                  running: stripBotmuxVersionPrefix(running!),
-                  disk: stripBotmuxVersionPrefix(status.diskVersion!),
-                };
-              }
-            } catch { /* raw not_found only */ }
-          }
-          setHistoryState(prev => prev?.sessionId === row.sessionId ? { sessionId: row.sessionId, loading: false, messages: [], error: errCode, staleHint } : prev);
-          return;
-        }
-        const messages = Array.isArray(body.messages) ? body.messages : [];
-        setHistoryState(prev => prev?.sessionId === row.sessionId ? { sessionId: row.sessionId, loading: false, messages, ownerOpenId: body.ownerOpenId } : prev);
-      } catch (e) {
-        setHistoryState(prev => prev?.sessionId === row.sessionId ? { sessionId: row.sessionId, loading: false, messages: [], error: String(e) } : prev);
-      }
-    })();
+  const suspendSession = useCallback(async (row: any, button?: HTMLButtonElement): Promise<boolean> => {
+    if (!isWecomSource(row) || !sessionSupports(row, 'suspend')) return false;
+    if (button) button.disabled = true;
+    try {
+      const response = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/suspend`, { method: 'POST', ...providerMutationOptions(row) });
+      if (!response.ok) throw new Error('suspend');
+      toast(t('sessions.suspendRequested'));
+      return true;
+    } catch {
+      toast(t('sessions.suspendFailed'), { kind: 'error' });
+      return false;
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }, []);
+  const interruptSession = useCallback(async (row: any, button?: HTMLButtonElement): Promise<boolean> => {
+    if (!sessionSupports(row, 'interrupt')) return false;
+    if (button) button.disabled = true;
+    try {
+      const response = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/interrupt`, { method: 'POST', ...providerMutationOptions(row) });
+      if (!response.ok) throw new Error('interrupt');
+      toast(t('sessions.interruptRequested'));
+      return true;
+    } catch {
+      toast(t('sessions.interruptFailed'), { kind: 'error' });
+      return false;
+    } finally {
+      if (button) button.disabled = false;
+    }
   }, []);
 
   const openTerminalModal = useCallback((row: any): void => {
@@ -2390,6 +2996,7 @@ function SessionsPage(): React.JSX.Element {
 
   // 抽屉主操作「接管终端」：有权限直接开可写终端，否则退到只读终端弹窗。
   const takeoverSession = useCallback((row: any, button?: HTMLButtonElement): void => {
+    if (isWecomSource(row) && !sessionSupports(row, 'takeover')) { if (sessionSupports(row, 'terminal')) openTerminalModal(row); return; }
     if (shouldOpenWritableTerminal() && row.status !== 'closed') {
       void openWriteLink(row, button);
       return;
@@ -2398,12 +3005,20 @@ function SessionsPage(): React.JSX.Element {
   }, [openTerminalModal]);
 
   const runBulkClose = useCallback(async (): Promise<void> => {
-    const ids = [...selected];
+    // Snapshot the rows the user confirmed against. Mutation options for
+    // controlled platforms carry the row's controlGeneration, and the server
+    // rejects a stale generation: the request must use the generation present
+    // when the batch started, not a newer one that arrives while the confirm
+    // modal is open. Live store rows are used only for the closed/capability
+    // gates inside the worker.
+    const targets = selectedRows.filter(row => sessionSupports(row, 'close'));
+    const ids = targets.map(row => row.sessionId);
     if (ids.length === 0) return;
     if (!await confirm({ title: '关闭会话', message: t('sessions.closeBulkConfirm', { count: ids.length }), danger: true })) return;
     setBulkCloseProgress({ done: 0, total: ids.length });
     let done = 0;
-    let failed = 0;
+    const confirmed = new Set<string>();
+    const snapshotById = new Map(targets.map(row => [row.sessionId, row]));
     // Counted separately: a residual is NOT a failure (the row closed) but must
     // never be folded into the silent success total.
     const residualIds: string[] = [];
@@ -2413,17 +3028,20 @@ function SessionsPage(): React.JSX.Element {
       while (queue.length) {
         const sid = queue.shift()!;
         try {
-          const r = await fetch(`/api/sessions/${encodeURIComponent(sid)}/close`, { method: 'POST' });
-          const body = await r.json().catch(() => ({}));
-          if (!r.ok || body?.ok === false) {
-            failed += 1;
-          } else {
+          const live = store.sessions.get(sid);
+          if (!live || live.status === 'closed' || !sessionSupports(live, 'close')) continue;
+          const snapshot = snapshotById.get(sid) ?? live;
+          const r = await fetch(`/api/sessions/${encodeURIComponent(sid)}/close`, { method: 'POST', ...providerMutationOptions(snapshot) });
+          const body = await r.json().catch(() => null);
+          if (r.ok && body?.ok === true) {
+            confirmed.add(sid);
             if (body?.archiveError) archiveErrors.push(String(body.archiveError));
             const residual = parseCloseResidual(body);
             if (residual) residualIds.push(describeCloseResidual(residual));
           }
         } catch {
-          failed += 1;
+          // A transport error is not a close acknowledgement. Keep the row
+          // selected if it is still open when the user returns to the list.
         } finally {
           done += 1;
           setBulkCloseProgress({ done, total: ids.length });
@@ -2432,9 +3050,35 @@ function SessionsPage(): React.JSX.Element {
     }
     await Promise.all(Array.from({ length: Math.min(6, ids.length) }, () => worker()));
     setBulkCloseProgress(null);
-    setSelected(new Set());
+    const batchIds = new Set(ids);
+    // Checkbox pruning is scoped to this batch's own ids: a batch row that
+    // closed, vanished or lost close capability mid-batch is no longer a
+    // retryable close target and is dropped so it cannot flip canClose=false
+    // and hide the bulk-close button for the rows that actually failed.
+    // Selections the user added while the batch was in flight are outside
+    // batchIds and must survive settlement untouched.
+    const isRetryableClose = (id: string): boolean => {
+      const row = store.sessions.get(id);
+      return !!row && row.status !== 'closed' && sessionSupports(row, 'close');
+    };
+    setSelected(prev => new Set([...prev].filter(id => {
+      if (confirmed.has(id)) return false;
+      if (!batchIds.has(id)) return true;
+      return isRetryableClose(id);
+    })));
     refresh();
-    if (failed > 0) toast(`Failed: ${failed}/${ids.length}`, { kind: 'error' });
+    // The receipt covers every batch row without an explicit ok acknowledgement
+    // that still exists and is open — including a row the worker skipped because
+    // its close capability disappeared while the confirm was open. "Still
+    // retryable" (checkbox retention) and "close unconfirmed" (the receipt) are
+    // different predicates; closed or vanished rows are excluded so they never
+    // produce a false count.
+    const isUnconfirmedOpen = (id: string): boolean => {
+      const row = store.sessions.get(id);
+      return !!row && row.status !== 'closed';
+    };
+    const unconfirmed = ids.filter(id => !confirmed.has(id) && isUnconfirmedOpen(id)).length;
+    if (unconfirmed > 0) toast(t('sessions.closeBulkUnconfirmed', { count: unconfirmed, total: ids.length }), { kind: 'error' });
     if (archiveErrors.length) toast(t('sessions.codexArchiveFailed', { count: archiveErrors.length, detail: archiveErrors.join(', ') }), { kind: 'warning' });
     if (residualIds.length > 0) {
       // Fires even when nothing failed — otherwise an all-residual batch is
@@ -2444,12 +3088,12 @@ function SessionsPage(): React.JSX.Element {
       toast(`⚠️ ${residualIds.length}/${ids.length} closed locally but left a residual `
         + `requiring manual cleanup: ${residualIds.join(', ')}`, { kind: 'warning' });
     }
-  }, [refresh, selected]);
+  }, [refresh, selectedRows]);
 
   const runBulkLock = useCallback(async (locked: boolean): Promise<void> => {
     const targetRows = [...selected]
       .map(id => rowsById.get(id))
-      .filter((row): row is SessionRow => !!row && row.status !== 'closed' && !!row.locked !== locked);
+      .filter((row): row is SessionRow => !!row && row.status !== 'closed' && sessionSupports(row, 'lock') && !!row.locked !== locked);
     if (targetRows.length === 0) return;
     setBulkLockProgress({ locked, done: 0, total: targetRows.length });
     let done = 0;
@@ -2462,8 +3106,8 @@ function SessionsPage(): React.JSX.Element {
         try {
           const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/lock`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ locked }),
+            headers: { 'content-type': 'application/json', ...sessionWriteHeaders(row) },
+            body: JSON.stringify(sessionMutationPayload(row,{ locked })),
           });
           const body = await r.json().catch(() => ({}));
           if (!r.ok || body?.ok === false) {
@@ -2488,7 +3132,7 @@ function SessionsPage(): React.JSX.Element {
   }, [refresh, rowsById, selected]);
 
   const addSelectedToMonitorRoom = useCallback((): void => {
-    const ids = [...selected].filter(id => !!rowsById.get(id));
+    const ids = [...selected].filter(id => !!rowsById.get(id) && sessionSupports(rowsById.get(id), 'monitorRoom'));
     if (ids.length === 0) return;
     const result = addMonitorRoomSessionIds(ids);
     setMonitorRoomFeedback(t('sessions.monitorRoomAdded', { added: result.added, total: result.total }));
@@ -2599,6 +3243,10 @@ function SessionsPage(): React.JSX.Element {
     const s = store.sessions.get(String(row.sessionId));
     if (s) void setSessionLocked(s, !s.locked, button);
   }, [setSessionLocked]);
+  const kanbanOnInterrupt = useCallback((row: any, button?: HTMLButtonElement) => {
+    const s = store.sessions.get(String(row.sessionId));
+    if (s) void interruptSession(s, button);
+  }, [interruptSession]);
   const kanbanOnToggleSelect = useCallback((row: any) => setSelected(prev => {
     const id = String(row.sessionId);
     const next = new Set(prev);
@@ -2646,7 +3294,9 @@ function SessionsPage(): React.JSX.Element {
   // 开关来自 dashboard 配置，值在一次会话内不变，但函数引用必须固定。
   const kanbanOnOpenTerminal = dashboardShellAllowsWebTerminal() ? takeoverSession : undefined;
 
-  const drawerRow = drawerSessionId ? rowsById.get(drawerSessionId) ?? null : null;
+  const wecomSelected = onlyWecom || filters.adopt === 'wecom' || providerOfBotKey(filters.bot) === 'wecom';
+  const createBlocked = wecomSelected || !deploymentSupports('createSession', providerRoster);
+  const monitorAvailable = !wecomSelected || rows.some(row => sessionSupports(row, 'monitorRoom'));
   const closeCreateSession = useCallback(() => {
     createRequestRef.current += 1;
     setCreateLoading(false);
@@ -2654,6 +3304,7 @@ function SessionsPage(): React.JSX.Element {
   }, []);
 
   const openCreateSession = useCallback(async (): Promise<void> => {
+    if (createBlocked) return;
     const requestId = createRequestRef.current + 1;
     createRequestRef.current = requestId;
     setCreateState({ bots: [], loading: true });
@@ -2665,18 +3316,9 @@ function SessionsPage(): React.JSX.Element {
     } finally {
       if (createRequestRef.current === requestId) setCreateLoading(false);
     }
-  }, []);
+  }, [createBlocked]);
 
-  useEffect(() => {
-    const maybeOpenFromEntry = () => {
-      if (consumePendingCreateSession() && ui.authed) void openCreateSession();
-    };
-    maybeOpenFromEntry();
-    window.addEventListener(OPEN_CREATE_SESSION_EVENT, maybeOpenFromEntry);
-    return () => window.removeEventListener(OPEN_CREATE_SESSION_EVENT, maybeOpenFromEntry);
-    // openCreateSession 只碰稳定的 ref/setState，取首次渲染的闭包即可
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  useSessionCreateEntry(openCreateSession, createBlocked);
 
   return (
     <section className="page sessions-page">
@@ -2705,12 +3347,12 @@ function SessionsPage(): React.JSX.Element {
           </div>
         </div>
         <div className="page-heading-actions sessions-page-actions">
-          {dashboardShellAllowsWebTerminal() ? (
+          {dashboardShellAllowsWebTerminal() && monitorAvailable ? (
             <button type="button" id="monitor-room-open" className="monitor-room-open" onClick={() => { window.location.href = monitorRoomUrl(); }}>
               {t('sessions.monitorRoom')}
             </button>
           ) : null}
-          {ui.authed ? (
+          {ui.authed && !createBlocked ? (
             <CreateActionButton
               className="page-primary-action create-session-btn"
               disabled={createLoading}
@@ -2724,6 +3366,18 @@ function SessionsPage(): React.JSX.Element {
 
       <DocCommentFailures />
 
+      {sessionLink && sessionLink.id === drawerSessionId && !drawerResolved ? (
+        <div className="sessions-link-feedback">
+          <span role="status">{t(`sessions.link.${sessionLink.state}`)}</span>{' '}
+          {sessionLink.state !== 'loading' ? (
+            <button type="button" onClick={() => setSessionLinkAttempt(attempt => attempt + 1)}>
+              {t('sessions.link.retry')}
+            </button>
+          ) : null}
+          <button type="button" onClick={closeDetails}>{t('sessions.link.dismiss')}</button>
+        </div>
+      ) : null}
+
       <div className="session-runtime-stats" aria-live="polite">
         <span><b>{runtimeCounts.logical}</b>{t('sessions.runtime.logical')}</span>
         <span><b>{runtimeCounts.resident}</b>{t('sessions.runtime.resident')}</span>
@@ -2731,6 +3385,8 @@ function SessionsPage(): React.JSX.Element {
       </div>
 
       <SessionsFilters
+        showIdleCleanup={!wecomSelected}
+        showProviderSources={showProviderSources}
         botOptions={botOptions}
         chatOptions={chatOptions}
         filters={filters}
@@ -2749,13 +3405,21 @@ function SessionsPage(): React.JSX.Element {
       />
       {bootstrapped && closedCursor !== null ? (
         <div className="sessions-history-pagination" role="status">
-          <span>{t('sessions.historyPartial', { count: closedTotal })}</span>{' '}
+          <span>{t(mayShowClosed && filters.q.trim() ? 'sessions.historySearchPartial' : 'sessions.historyPartial', { count: closedTotal })}</span>{' '}
           <button type="button" disabled={historyLoading} onClick={() => void loadMoreHistory()}>
             {t(historyLoading ? 'sessions.historyLoading' : 'sessions.historyLoadMore')}
           </button>
         </div>
       ) : null}
       <BulkBar
+        // The close action operates on the closeable subset (runBulkClose
+        // filters selectedRows by capability), so the button stays available
+        // whenever at least one selected row can close — a preserved
+        // out-of-batch selection that cannot close must not hide the action
+        // and strand a retained failed row's retry (review 6160329546).
+        canClose={selectedRows.some(row=>sessionSupports(row,'close'))}
+        canLock={selectedRows.every(row=>sessionSupports(row,'lock'))}
+        canMonitor={selectedRows.every(row=>sessionSupports(row,'monitorRoom'))}
         selectedCount={selected.size}
         lockDisabled={!selectedRows.some(row => !row.locked)}
         unlockDisabled={!selectedRows.some(row => !!row.locked)}
@@ -2816,6 +3480,7 @@ function SessionsPage(): React.JSX.Element {
             onOpenTerminal={kanbanOnOpenTerminal}
             onRename={kanbanOnRename}
             onRestart={kanbanOnRestart}
+            onInterrupt={kanbanOnInterrupt}
             onToggleLock={kanbanOnToggleLock}
             onToggleSelect={kanbanOnToggleSelect}
             selectedSessionIds={selected}
@@ -2833,12 +3498,9 @@ function SessionsPage(): React.JSX.Element {
         </p>
       ) : null}
 
-      <Drawer
+      <SessionDetailsDrawer
         row={drawerRow}
-        onClose={() => {
-          setDrawerSessionId(null);
-          clearHashQueryParam('session');
-        }}
+        onClose={closeDetails}
         locateSession={locateSession}
         openHistory={openHistoryModal}
         resumeSession={resumeSession}
@@ -2847,9 +3509,40 @@ function SessionsPage(): React.JSX.Element {
         setSessionLocked={setSessionLocked}
         startSession={startSession}
         onTakeover={takeoverSession}
+        onOpenTerminal={openTerminalModal}
+        interruptSession={interruptSession}
+        suspendSession={suspendSession}
       />
       <TerminalModal state={termState} onClose={() => setTermState(null)} onRename={persistRename} />
-      <HistoryModal state={historyState} onClose={() => setHistoryState(null)} />
+      <HistoryModal
+        state={historyWithNotes}
+        messageAction={id => {
+          const { view, sending, request } = privateHistory;
+          const turn = view?.turns.find(t => t.history && t.id === id);
+          if (!view || !turn) return null;
+          const target = (turn.target ? turn.target.mode === 'thread' : historyState?.scope === 'thread') ? '原话题' : '原群';
+          if (turn.published) return <span className="fh-private-publish">{turn.publishedBy === 'agent' ? '已由助手代发到' : '已发到'}{target}</span>;
+          return <button className="fh-private-publish" type="button"
+            disabled={sending || view.busy || historyRow?.status === 'closed'} onClick={async () => {
+              if (await request('publish-answer', { turnId: turn.id, revision: view.revision }) && assistantSession) {
+                await refreshHistoryModal(assistantSession);
+              }
+            }}>发到{target}</button>;
+        }}
+        onClose={closeHistoryModal}
+        onLoadMore={loadMoreSessionHistory}
+        footer={historyState ? (<>
+          {assistantNotes?.error && <div role="status">{assistantNotes.error}</div>}
+          {assistantSession && historyRow?.status !== 'closed' && <AssistantComposer key={assistantSession} history={privateHistory} />}
+          <UserBridgeComposer
+            sessionId={historyState.sessionId}
+            open={!!historyState}
+            onNavigatePlugin={closeHistoryModal}
+            onMessageSent={msg => appendHistoryOptimisticMessage(historyState.sessionId, msg)}
+            onRefreshHistory={() => refreshHistoryModal(historyState.sessionId)}
+          />
+        </>) : undefined}
+      />
       {createDialogEl ? createPortal(
         <CreateSessionDialog
           dialog={createDialogEl}

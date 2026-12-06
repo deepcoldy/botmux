@@ -46,6 +46,20 @@ export class ForwardFollowupBuffer<T> {
     return true;
   }
 
+  peek(match: ForwardFollowupMatch): ForwardFollowupSeed<T> | undefined {
+    const entry = this.pending.get(match.rootId);
+    if (!entry) return undefined;
+    const { seed } = entry;
+    if (
+      seed.larkAppId !== match.larkAppId
+      || seed.chatId !== match.chatId
+      || seed.senderOpenId !== match.senderOpenId
+    ) {
+      return undefined;
+    }
+    return seed;
+  }
+
   take(match: ForwardFollowupMatch): ForwardFollowupSeed<T> | undefined {
     const entry = this.pending.get(match.rootId);
     if (!entry) return undefined;
@@ -61,6 +75,17 @@ export class ForwardFollowupBuffer<T> {
     clearTimeout(entry.timer);
     this.pending.delete(match.rootId);
     return seed;
+  }
+
+  takeMatching(predicate: (seed: ForwardFollowupSeed<T>) => boolean): ForwardFollowupSeed<T>[] {
+    const matched: ForwardFollowupSeed<T>[] = [];
+    for (const [messageId, entry] of this.pending.entries()) {
+      if (!predicate(entry.seed)) continue;
+      clearTimeout(entry.timer);
+      this.pending.delete(messageId);
+      matched.push(entry.seed);
+    }
+    return matched;
   }
 
   clear(): void {

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
@@ -9,6 +9,7 @@ import {
   globalVcMeetingAgentListenerBotAppId,
   globalConfigPath,
   globalTerminalEffortWritebackConfigLive,
+  installGlobalConfigReadSnapshot,
   isGlobalVcMeetingAgentEnabled,
   invalidateGlobalConfigCache,
   isMultiTopicOrchestrationEnabled,
@@ -16,9 +17,11 @@ import {
   isWorkflowFeatureEnabled,
   mergeDashboardConfig,
   mergeGlobalConfig,
+  normalizeGlobalConfig,
   paneSwitchEnv,
   mergeWorkerConfig,
   readGlobalConfig,
+  readGlobalTaskRoutingConfigLive,
   writeCodexNotifierConfig,
   writeHostOverloadAlertConfig,
   writeScheduleBotGrantConfig,
@@ -26,6 +29,7 @@ import {
 } from '../src/global-config.js';
 import { resolveCodexNotifierConfig } from '../src/features/codex-notifier/config.js';
 import { protectedMcpIsolationPolicy } from '../src/core/protected-mcp-capabilities.js';
+import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 describe('global dashboard config', () => {
   let home: string;
@@ -58,6 +62,22 @@ describe('global dashboard config', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     rmSync(home, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['botmux：', 'botmux：'],
+    ['[BotMux] ', '[BotMux] '],
+    ['🧰'.repeat(24), '🧰'.repeat(24)],
+    [' ', undefined],
+    ['bad\nlabel', undefined],
+    ['x'.repeat(25), undefined],
+    ['bad\ud800label', undefined],
+    [true, undefined],
+  ])('reads the global Codex App title prefix without changing separators, row %#', (value, expected) => {
+    writeFileSync(globalConfigPath(), JSON.stringify({ codexAppTitlePrefix: value, lang: 'zh' }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig()).toMatchObject({ lang: 'zh' });
+    expect(readGlobalConfig().codexAppTitlePrefix).toBe(expected);
   });
 
   it('defaults terminal effort writeback off and preserves unrelated keys when toggled', () => {
@@ -293,6 +313,114 @@ describe('global dashboard config', () => {
       'FIXTURE_NUMERIC_SECRET',
       'FIXTURE_BOOLEAN_SECRET',
     ]);
+  });
+
+  it('commits protected MCP env keys only after the complete candidate is accepted', () => {
+    const capability = (redactEnv: string) => ({
+      allowedPluginIds: ['fixture-plugin'],
+      secret: { source: 'file', path: '.secrets/mcp-secret' },
+      containmentProfile: 'local-stdio-secret-v1',
+      isolation: { redactEnv: [redactEnv] },
+    });
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      lang: 'en',
+      executionConcurrency: { enabled: true, totalPerBot: 1 },
+      protectedMcpCapabilities: { accepted: capability('ACCEPTED_SECRET') },
+    }));
+    invalidateGlobalConfigCache();
+    const accepted = readGlobalConfig({ fresh: true });
+    expect(configuredProtectedMcpEnvKeys()).toEqual(['ACCEPTED_SECRET']);
+
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      lang: 'zh',
+      executionConcurrency: { enabled: true, totalPerBot: -1 },
+      protectedMcpCapabilities: { rejected: capability('REJECTED_SECRET') },
+    }));
+    invalidateGlobalConfigCache();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(readGlobalConfig({ fresh: true })).toEqual(accepted);
+      expect(configuredProtectedMcpEnvKeys()).toEqual(['ACCEPTED_SECRET']);
+      expect(() => readGlobalConfig({ strict: true, fresh: true })).toThrow();
+      expect(configuredProtectedMcpEnvKeys()).toEqual(['ACCEPTED_SECRET']);
+    } finally {
+      warn.mockRestore();
+    }
+
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      lang: 'zh',
+      executionConcurrency: { enabled: true, totalPerBot: 2 },
+      protectedMcpCapabilities: { next: capability('NEXT_SECRET') },
+    }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig({ fresh: true })).toMatchObject({
+      lang: 'zh',
+      executionConcurrency: { enabled: true, totalPerBot: 2 },
+    });
+    expect(configuredProtectedMcpEnvKeys()).toEqual(['NEXT_SECRET']);
+  });
+
+  it.skipIf(process.platform === 'win32')('strict reads fail closed when an existing config cannot be traversed', () => {
+    const path = globalConfigPath();
+    writeFileSync(path, JSON.stringify({ lang: 'zh' }), { mode: 0o600 });
+    chmodSync(home, 0);
+    let cacheDir: string | undefined;
+    try {
+      if (process.getuid?.() !== 0) {
+        let readCode: string | undefined;
+        try { readFileSync(path, 'utf8'); } catch (error) { readCode = (error as NodeJS.ErrnoException).code; }
+        expect({ exists: existsSync(path), readCode }).toEqual({ exists: false, readCode: 'EACCES' });
+        let strictCode: string | undefined;
+        let value: unknown;
+        try { value = readGlobalConfig({ strict: true, fresh: true }); }
+        catch (error) { strictCode = (error as NodeJS.ErrnoException).code; }
+        expect(value).toBeUndefined();
+        expect(strictCode).toBe('EACCES');
+      } else {
+        // Root bypasses mode bits, so perform the real filesystem reads in a
+        // dropped-privilege child. TSX needs a cache that child can traverse.
+        cacheDir = mkdtempSync('/tmp/botmux-global-config-tsx-');
+        chmodSync(cacheDir, 0o777);
+        const moduleUrl = new URL('../src/global-config.ts', import.meta.url).href;
+        const child = spawnSyncTsEvalWithRepoImports(`
+          import { existsSync, readFileSync } from 'node:fs';
+          const path = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+          let readCode;
+          try { readFileSync(path, 'utf8'); } catch (error) { readCode = error.code; }
+          const globalConfig = await import(${JSON.stringify(moduleUrl)});
+          let value;
+          let strictCode;
+          try { value = globalConfig.readGlobalConfig({ strict: true, fresh: true }); }
+          catch (error) { strictCode = error.code; }
+          console.log(JSON.stringify({ exists: existsSync(path), readCode, value, strictCode }));
+        `, {
+          encoding: 'utf8',
+          env: { ...process.env, BOTMUX_GLOBAL_CONFIG_FILE: path, TMPDIR: cacheDir, HOME: cacheDir, USERPROFILE: cacheDir },
+          uid: 65534,
+          gid: 65534,
+        });
+        expect(child.error).toBeUndefined();
+        expect(child.status, String(child.stderr)).toBe(0);
+        const report = JSON.parse(String(child.stdout).trim()) as {
+          exists?: boolean;
+          readCode?: string;
+          value?: unknown;
+          strictCode?: string;
+        };
+        expect(report).toMatchObject({ exists: false, readCode: 'EACCES', strictCode: 'EACCES' });
+        expect(report.value).toBeUndefined();
+      }
+    } finally {
+      chmodSync(home, 0o700);
+      if (cacheDir) {
+        chmodSync(cacheDir, 0o700);
+        rmSync(cacheDir, { recursive: true, force: true });
+      }
+    }
+
+    // Only ENOENT is an empty first-read document; this control must stay valid.
+    rmSync(path);
+    expect(readGlobalConfig({ strict: true, fresh: true })).toEqual({});
   });
 
   it('keeps matching protected MCP isolation active while the capability is disabled', () => {
@@ -1044,5 +1172,30 @@ describe('dispatch task-tree card switch (multiTopic.taskTreeCard)', () => {
     expect(readGlobalConfig().multiTopic).toEqual({ enabled: true, taskTreeCard: true });
     mergeGlobalConfig({ multiTopic: { enabled: false, taskTreeCard: true } });
     expect(readGlobalConfig().multiTopic).toEqual({ enabled: false, taskTreeCard: true });
+  });
+
+  it('serves protected MCP env keys and live routing/effort reads from processReadSnapshot when installed', () => {
+    const raw: Record<string, unknown> = {
+      protectedMcpCapabilities: {
+        demo: { enabled: false, secret: { source: 'env', name: 'SNAP_SECRET_TOKEN' }, isolation: { redactEnv: ['SNAP_EXTRA'] } },
+      },
+      taskRouting: { enabled: true },
+      dashboard: { terminalEffortWriteback: true, terminalEffortWritebackEpoch: 4, terminalEffortWritebackEnabledAtMs: 1234 },
+    };
+    const dispose = installGlobalConfigReadSnapshot({
+      read: () => normalizeGlobalConfig(raw),
+      readRaw: () => raw,
+    });
+    try {
+      expect(configuredProtectedMcpEnvKeys()).toEqual(expect.arrayContaining(['SNAP_SECRET_TOKEN', 'SNAP_EXTRA']));
+      expect(readGlobalTaskRoutingConfigLive()).toMatchObject({ enabled: true });
+      expect(globalTerminalEffortWritebackConfigLive()).toEqual({
+        enabled: true,
+        epoch: 4,
+        enabledAtMs: 1234,
+      });
+    } finally {
+      dispose();
+    }
   });
 });

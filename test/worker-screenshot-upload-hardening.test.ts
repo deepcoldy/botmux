@@ -1,7 +1,9 @@
 import { readFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { isCodexAppCliId } from '../src/adapters/cli/types.js';
+import { screenshotUsageLimitDedupSuffix } from '../src/utils/cli-usage-limit.js';
 
 const source = readFileSync(new URL('../src/worker.ts', import.meta.url), 'utf8');
 
@@ -24,6 +26,8 @@ type CaptureHarness = {
   revision(): number;
   /** Simulate applyDisplayMode(): mode change + generation bump + hash reset. */
   applyDisplayMode(mode: 'hidden' | 'screenshot'): void;
+  /** Simulate direct Web Terminal input submission. */
+  bumpInputGeneration(): number;
 };
 
 function executeProductionCapture(deps: Record<string, unknown>): CaptureHarness {
@@ -34,7 +38,7 @@ function executeProductionCapture(deps: Record<string, unknown>): CaptureHarness
     functionSlice('captureAndUpload', 'applyDisplayMode'),
     { compilerOptions: { module: ts.ModuleKind.None, target: ts.ScriptTarget.ES2022 } },
   ).outputText;
-  const factory = new Function('deps', `
+  const factory = new Function('deps', 'screenshotUsageLimitDedupSuffix', `
     const {
       logScreenshotSkip, backend, renderCols, renderRows,
       renderer, createHash, clamp, captureToPng, uploadImageBuffer, logError,
@@ -53,12 +57,18 @@ function executeProductionCapture(deps: Record<string, unknown>): CaptureHarness
     let currentBotmuxDispatchAttempt = deps.currentBotmuxDispatchAttempt;
     let screenshotDisplayGeneration = 0;
     let captureRevision = 0;
+    let webTerminalInputGeneration = typeof deps.webTerminalInputGeneration === 'number' ? deps.webTerminalInputGeneration : 0;
     let displayMode = 'screenshot';
     let awaitingFirstPrompt = false;
     let apiOnlyForUpload = false;
     let larkAppIdForUpload = 'app';
     let larkAppSecretForUpload = 'secret';
     let larkBrandForUpload = 'feishu';
+    // 与 src/worker.ts 的模块级上传身份变量保持一致：captureAndUpload 的上传
+    // 调用会把它作为第 5 参传给 uploadImageBuffer；源码切片求值时该自由变量
+    // 必须在 harness 作用域内声明（测试默认 undefined，等价于未配置自定义基址）。
+    // 注意：这里是 new Function 的原始 JS 函数字符串，不能写 TS 类型标注。
+    let larkOpenApiBaseUrlForUpload;
     let screenshotCaptureInFlight = false;
     let lastShotHash = '';
     let lastUploadLogAtMs = 0;
@@ -82,9 +92,13 @@ function executeProductionCapture(deps: Record<string, unknown>): CaptureHarness
         screenshotDisplayGeneration += 1;
         lastShotHash = '';
       },
+      bumpInputGeneration: () => {
+        webTerminalInputGeneration += 1;
+        return webTerminalInputGeneration;
+      },
     };
   `);
-  return factory(deps) as CaptureHarness;
+  return factory(deps, screenshotUsageLimitDedupSuffix) as CaptureHarness;
 }
 
 afterEach(() => vi.useRealTimers());
@@ -538,7 +552,7 @@ describe('V3 setCaptureIdentity (single identity writer)', () => {
       { compilerOptions: { module: ts.ModuleKind.None, target: ts.ScriptTarget.ES2022 } },
     ).outputText;
     const send = vi.fn();
-    const harness = new Function('send', 'isCodexAppCliId', `
+    const harness = new Function('send', 'isCodexAppCliId', 'randomBytes', `
       const workerSessionEventScope = undefined;
       let currentBotmuxTurnId, currentBotmuxDispatchAttempt, currentVcMeetingImTurnOrigin;
       let captureRevision = 0, captureIdentityAnnounced = false, currentTurnSteerPromoted = false;
@@ -552,20 +566,31 @@ describe('V3 setCaptureIdentity (single identity writer)', () => {
       // This scenario has no writable Web terminal: the dirty-wire write gate
       // must stay open for the queue-only capture identity harness.
       const webTerminalInputWireDirty = () => false;
+      // This dsh-tui scenario has no persistent TraeX steering lease. The
+      // extracted callback still reads its enclosing flush-local binding.
+      const reattachSteerFence = undefined;
       const retiredTurnIds = new Set();
       const started = [];
       const syncQueuedTurnsFromMarkerDisk = () => false;
       // No terminal has gone out for any queued record in this scenario.
       const turnTerminalEmitted = () => false, dropQueuedTurnRecord = () => false;
-      const readSendMarkers = () => [];
+      // This capture-only scenario has no final delivery evidence; the shared
+      // queue/preparation callbacks must retain their original promotion path.
+      const currentTurnHasFinalEvidence = () => false;
+      const resetFinalTransitionRetryBackoff = () => {};
       const markActiveTurnStarted = record => started.push(record);
-      const writeCliPidMarker = () => {}, publishSandboxRelayCapability = () => {}, log = () => {};
+      const writeCliPidMarker = () => {}, publishSandboxRelayCapability = () => {}, cancelAntigravityFoldedReconcilePending = () => {}, log = () => {};
       // Restart bookkeeping (restored-input settle) is short-circuited here; it is
       // covered by unsent-input-journal.test.ts and the restart integration tests.
       const noteCliInputWritten = () => {};
       const ordinaryImTurnDedupe = { commit: () => {} };
       let normalWritePrepared = false, item, durableWrite = false, durableTurnInFlight = false;
+      let typeAheadWriteId;
       let promptReadyAtFlushStart = false, itemsWrittenInThisFlush = 0, turnSeq = 0, bridgeTurnId;
+      let cliGenerationTurnWrites = 0;
+      let webTerminalInputGeneration = 0, cliInterruptGeneration = 0;
+      const cliSpawnGeneration = 1;
+      const inputDeliveryEvidence = { start: () => {} };
       const renderer = { markNewTurn: () => {} }, writeRpcEngine = undefined;
       const inflightInputs = { onWrite: () => {} }, stuckDetector = undefined;
       const usageLimitTracker = { beginTurn: () => 1 }, currentUsageLimitSnapshot = () => undefined;
@@ -587,7 +612,7 @@ describe('V3 setCaptureIdentity (single identity writer)', () => {
         state: () => ({ turnId: currentBotmuxTurnId, attempt: currentBotmuxDispatchAttempt,
           revision: captureRevision, queued: queuedTypeAheadTurns, retired: [...retiredTurnIds], started }),
       };
-    `)(send, isCodexAppCliId) as {
+    `)(send, isCodexAppCliId, randomBytes) as {
       enqueue(record: { turnId: string; dispatchAttempt: number }): void;
       acknowledge(turnId: string): void;
       advance(): boolean;
@@ -602,6 +627,7 @@ describe('V3 setCaptureIdentity (single identity writer)', () => {
       retired: [], started: [],
     });
     expect(send.mock.calls.map(call => call[0])).toEqual([
+      { type: 'type_ahead_queued', turnId: 'om_queued', writeId: expect.any(String) },
       { type: 'turn_input_committed', turnId: 'om_queued' },
     ]);
 
@@ -614,7 +640,7 @@ describe('V3 setCaptureIdentity (single identity writer)', () => {
       type: 'capture_identity', revision: 1, turnId: 'om_queued', dispatchAttempt: 7,
     });
     expect(harness.advance()).toBe(false);
-    expect(send).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -812,5 +838,132 @@ describe('R2 turn-only capture acceptance', () => {
     await harness.captureAndUpload();
     expect(uploadImageBuffer).toHaveBeenCalledTimes(2);
     expect(harness.lastHash()).toBe('0:0:213x58:same-pixels');
+  });
+
+  it('delivers unchanged-pixel native proof, episode, and expiry edges and dedups repeats', async () => {
+    const send = vi.fn();
+    const uploadImageBuffer = vi.fn(async () => `img_${uploadImageBuffer.mock.calls.length}`);
+    let currentClassification: any = {
+      status: 'limited',
+      usageLimit: {
+        limited: true, kind: 'usage', retryAtMs: 100_000, retryLabel: '1m', retryReady: false,
+        source: 'antigravity-native-log', nativeEpisodeKey: 'log:ep-1',
+      },
+    };
+    const harness = executeProductionCapture({
+      logScreenshotSkip: vi.fn(),
+      snapshotToPng: vi.fn(async () => ({ ansi: 'static-banner', png: Buffer.from('png'), content: 'static-banner' })),
+      backend: {},
+      renderCols: 80,
+      renderRows: 24,
+      cliAdapter: { id: 'antigravity' },
+      renderer: null,
+      createHash: vi.fn(),
+      clamp: vi.fn(),
+      captureToPng: vi.fn(),
+      uploadImageBuffer,
+      logError: vi.fn(),
+      log: vi.fn(),
+      projectedRuntimeScreenStatus: () => 'idle',
+      send,
+      classifyScreenUsageLimit: () => currentClassification,
+      currentBotmuxTurnId: 'turn_1',
+    });
+
+    await harness.captureAndUpload();
+    await harness.captureAndUpload();
+    expect(send).toHaveBeenCalledTimes(1);
+
+    // Late directFailure proof arrives on identical pixels -> emits once, then dedups.
+    currentClassification = {
+      status: 'limited',
+      usageLimit: { ...currentClassification.usageLimit, directFailure: true },
+    };
+    await harness.captureAndUpload();
+    await harness.captureAndUpload();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1][0].usageLimit.directFailure).toBe(true);
+
+    // Native quota expires on identical pixels -> emits once, then dedups!
+    currentClassification = {
+      status: 'idle',
+      expiredAntigravityQuota: { ...currentClassification.usageLimit, retryReady: true },
+    };
+    await harness.captureAndUpload();
+    await harness.captureAndUpload();
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send.mock.calls[2][0].expiredAntigravityQuota.nativeEpisodeKey).toBe('log:ep-1');
+  });
+
+  it('reopens unchanged Error-ID-less quota screenshots on new turn or direct Web Terminal input, and drops stale mid-await input generation', async () => {
+    const send = vi.fn();
+    let resolveSnapshot: ((val: any) => void) | undefined;
+    let resolveUpload: ((val: string) => void) | undefined;
+    const uploadImageBuffer = vi.fn(() => new Promise<string>(resolve => { resolveUpload = resolve; }));
+    const snapshotToPng = vi.fn(() => new Promise(resolve => { resolveSnapshot = resolve; }));
+
+    const harness = executeProductionCapture({
+      logScreenshotSkip: vi.fn(),
+      snapshotToPng,
+      backend: {},
+      renderCols: 80,
+      renderRows: 24,
+      cliAdapter: { id: 'antigravity' },
+      renderer: null,
+      createHash: vi.fn(),
+      clamp: vi.fn(),
+      captureToPng: vi.fn(),
+      uploadImageBuffer,
+      logError: vi.fn(),
+      log: vi.fn(),
+      projectedRuntimeScreenStatus: () => 'idle',
+      send,
+      classifyScreenUsageLimit: () => ({
+        status: 'limited',
+        usageLimit: { limited: true, kind: 'usage', retryAtMs: 60_000, retryLabel: '1m', retryReady: false, relativeResetKey: 'usage:60000:' },
+      }),
+      currentBotmuxTurnId: 'turn_1',
+    });
+
+    // direct Web Terminal input during snapshot await cancels stale frame before upload!
+    const p1 = harness.captureAndUpload();
+    harness.bumpInputGeneration();
+    resolveSnapshot!({ ansi: 'quota-1m', png: Buffer.from('png'), content: 'quota-1m' });
+    await p1;
+    expect(uploadImageBuffer).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+
+    // direct Web Terminal input during upload await drops stale frame and does not send!
+    const p2 = harness.captureAndUpload();
+    resolveSnapshot!({ ansi: 'quota-1m', png: Buffer.from('png'), content: 'quota-1m' });
+    await Promise.resolve();
+    await Promise.resolve();
+    harness.bumpInputGeneration();
+    resolveUpload!('img_stale');
+    await p2;
+    expect(send).not.toHaveBeenCalled();
+
+    // steady upload sends once, dedups repeat, then reopens on new input generation!
+    const p3 = harness.captureAndUpload();
+    resolveSnapshot!({ ansi: 'quota-1m', png: Buffer.from('png'), content: 'quota-1m' });
+    await Promise.resolve();
+    await Promise.resolve();
+    resolveUpload!('img_ok_1');
+    await p3;
+    expect(send).toHaveBeenCalledTimes(1);
+
+    const p4 = harness.captureAndUpload();
+    resolveSnapshot!({ ansi: 'quota-1m', png: Buffer.from('png'), content: 'quota-1m' });
+    await p4;
+    expect(send).toHaveBeenCalledTimes(1);
+
+    harness.bumpInputGeneration();
+    const p5 = harness.captureAndUpload();
+    resolveSnapshot!({ ansi: 'quota-1m', png: Buffer.from('png'), content: 'quota-1m' });
+    await Promise.resolve();
+    await Promise.resolve();
+    resolveUpload!('img_ok_2');
+    await p5;
+    expect(send).toHaveBeenCalledTimes(2);
   });
 });

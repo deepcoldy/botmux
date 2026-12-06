@@ -19,7 +19,14 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } 
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { replaceStandaloneBinary } from '../../core/binary-self-update.js';
+import {
+  replaceStandaloneBinary,
+  rollbackStandaloneBinary,
+  type BinaryRollbackResult,
+  type BinarySelfUpdateResult,
+} from '../../core/binary-self-update.js';
+import { createDesktopHostLeaseRegistry } from '../../core/desktop-host-leases.js';
+import { captureFleetProcessIdentity } from '../../core/fleet-process-identity.js';
 import { globalInstallUpdateLockTarget } from '../../core/maintenance.js';
 import { withFileLock } from '../../utils/file-lock.js';
 import { readFleetState } from '../../core/fleet-state-store.js';
@@ -29,9 +36,9 @@ import { appRuntimeBinaryPath } from '../../core/binary-install-shape.js';
 import { resolveBotmuxWrapperBinDir } from '../../core/botmux-wrapper.js';
 import { botmuxVersion } from '../../utils/install-info.js';
 import { ensurePathEntry } from '../../../scripts/install-path-entry.mjs';
-import { shouldAutoStartCliRuntime } from '../main/auto-start.js';
-import { probeShellPathEnv } from '../main/external-runtime.js';
-import { listFleetApps } from '../main/fleet-apps.js';
+import { shouldAutoStartCliRuntime, shouldAutoStartEmptyOnboardingRuntime } from './auto-start.js';
+import { probeShellPathEnv } from './external-runtime.js';
+import { listFleetApps } from './fleet-apps.js';
 import {
   createRuntimeStateMonitor,
   listTargets,
@@ -39,9 +46,15 @@ import {
   runRuntimeAction,
   selectDesktopDashboardUrl,
   tailLogTarget,
-} from '../main/runtime-actions.js';
-import { createRuntimeService, type BundledRuntimeCandidate } from '../main/runtime-service.js';
-import type { DesktopPaths, DesktopRuntimeState } from '../shared/types.js';
+} from './runtime-actions.js';
+import { createRuntimeService, type BundledRuntimeCandidate } from './runtime-service.js';
+import {
+  createFileZeroBotOwnershipStore,
+  createZeroBotLifecycle,
+  isSupervisorOwnedByBundledRuntime,
+  readLiveSupervisorSnapshot,
+} from './zero-bot-lifecycle.js';
+import type { DesktopPaths, DesktopRuntimeState } from './types.js';
 import { fetchReleaseLatestVersion, isNewerVersion } from '../../core/update-check.js';
 import { computeFleetAlignment, type FleetAlignment } from './alignment.js';
 import { readGlobalConfig, type MaintenanceConfig } from '../../global-config.js';
@@ -149,7 +162,7 @@ export function bundledRuntimeForHost(input: {
   };
 }
 
-export type LaunchOutcome = 'started' | 'restarted' | 'restart-failed' | 'aligned' | 'none';
+export type LaunchOutcome = 'started' | 'start-failed' | 'restarted' | 'restart-failed' | 'aligned' | 'none';
 
 /**
  * Only the runtime properly seeded at `~/.botmux/app-runtime/botmux` may be
@@ -202,11 +215,130 @@ export interface DesktopOverview {
   state: DesktopRuntimeState;
   alignment: FleetAlignment;
   update: DesktopUpdateStatus;
+  launchError?: string;
 }
 
 const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60_000;
 
+export interface ApplyRuntimeUpdateOutcome {
+  ok: boolean;
+  message: string;
+  rolledBack?: boolean;
+  shouldExit: boolean;
+}
+
+/**
+ * Replace the app runtime binary under the global update lock and, when the
+ * app-owned fleet is running, restart it onto the new build. If that restart
+ * fails, atomically roll `<runtime>.prev` back over `<runtime>` (only while the
+ * installed inode still matches, so a concurrent update is never clobbered) and
+ * bring the previous fleet back up.
+ */
+export async function applyRuntimeUpdateWithRollback(input: {
+  currentVersion: string;
+  targetVersion: string;
+  runtimePath: string;
+  shouldRestartFleet: boolean;
+  withLock: <T>(fn: () => Promise<T>) => Promise<T>;
+  replaceBinary: (targetVersion: string, runtimePath: string) => Promise<BinarySelfUpdateResult>;
+  rollbackBinary: (
+    runtimePath: string,
+    opts: { backupPath?: string; expectedCurrentIdentity?: BinarySelfUpdateResult['installedIdentity'] },
+  ) => BinaryRollbackResult;
+  restartBundled: () => Promise<{ code: number; stdout: string; stderr: string }>;
+  log: (message: string) => void;
+}): Promise<ApplyRuntimeUpdateOutcome> {
+  const replaced = await input.withLock(() => input.replaceBinary(input.targetVersion, input.runtimePath));
+  const output = `${replaced.asset} → ${replaced.target}（${input.currentVersion} → ${input.targetVersion}，source=${replaced.source}）`;
+
+  if (!input.shouldRestartFleet) {
+    return { ok: true, message: output, shouldExit: true };
+  }
+
+  let restartError: string | null = null;
+  try {
+    const restarted = await input.restartBundled();
+    if (restarted.code !== 0) {
+      restartError = formatLaunchFailure(restarted);
+    }
+  } catch (error) {
+    restartError = error instanceof Error ? error.message : String(error);
+  }
+
+  if (!restartError) {
+    return { ok: true, message: output, shouldExit: true };
+  }
+
+  input.log(`restart after update failed: ${restartError}`);
+  if (!replaced.backupPath) {
+    return {
+      ok: false,
+      rolledBack: false,
+      shouldExit: false,
+      message: `更新后重启 fleet 失败（无可用备份可回滚）：${restartError}`,
+    };
+  }
+
+  let rollbackResult: BinaryRollbackResult;
+  try {
+    rollbackResult = await input.withLock(async () => input.rollbackBinary(input.runtimePath, {
+      backupPath: replaced.backupPath,
+      expectedCurrentIdentity: replaced.installedIdentity,
+    }));
+  } catch (error) {
+    const rbDetail = error instanceof Error ? error.message : String(error);
+    input.log(`rollback after restart failure also failed: ${rbDetail}`);
+    return {
+      ok: false,
+      rolledBack: false,
+      shouldExit: false,
+      message: `更新后重启 fleet 失败（${restartError}），且自动回滚失败：${rbDetail}`,
+    };
+  }
+
+  if (!rollbackResult.rolledBack) {
+    const reason = rollbackResult.reason === 'target-changed'
+      ? '运行时已被并发更新替换，已跳过回滚以避免覆盖新版本'
+      : '未找到有效的 .prev 备份文件';
+    input.log(`rollback skipped (${rollbackResult.reason ?? 'unknown'}): ${reason}`);
+    return {
+      ok: false,
+      rolledBack: false,
+      shouldExit: false,
+      message: `更新后重启 fleet 失败（${restartError}）；${reason}`,
+    };
+  }
+
+  input.log(`rolled back app runtime to ${input.currentVersion} from ${rollbackResult.backupPath}; restoring fleet`);
+  try {
+    const restored = await input.restartBundled();
+    if (restored.code !== 0) {
+      input.log(`restore restart after rollback failed: ${formatLaunchFailure(restored)}`);
+    }
+  } catch (error) {
+    input.log(`restore restart after rollback threw: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return {
+    ok: false,
+    rolledBack: true,
+    shouldExit: false,
+    message: `更新后重启 fleet 失败，已自动回滚到 ${input.currentVersion}：${restartError}`,
+  };
+}
+
+export function formatLaunchFailure(result: { code: number; stdout: string; stderr: string }): string {
+  return result.stderr.trim() || result.stdout.trim() || `exit code ${result.code}`;
+}
+
 export async function runDesktopHost(): Promise<void> {
+  let closing = false;
+  const ignoreBrokenPipe = (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EPIPE' || err.code === 'ERR_STREAM_DESTROYED') return;
+    throw err;
+  };
+  process.stdout.on('error', ignoreBrokenPipe);
+  process.stderr.on('error', ignoreBrokenPipe);
+
   const home = homedir();
   const botmuxHome = join(home, '.botmux');
   const paths: DesktopPaths = {
@@ -214,6 +346,7 @@ export async function runDesktopHost(): Promise<void> {
     dataDir: join(botmuxHome, 'data'),
     logsDir: join(botmuxHome, 'logs'),
   };
+  const hostLease = createDesktopHostLeaseRegistry(botmuxHome);
   // The host runs from the binary bundled with the app (its protocol matches the
   // shell); the FLEET runs from the self-updatable runtime the app passes in
   // (~/.botmux/app-runtime/botmux). A runtime updated to a release that predates
@@ -226,9 +359,15 @@ export async function runDesktopHost(): Promise<void> {
     argv1: process.argv[1],
     version,
   });
-  const write = (text: string) => { process.stdout.write(text); };
+  const write = (text: string) => {
+    if (closing || process.stdout.destroyed || !process.stdout.writable) return;
+    process.stdout.write(text);
+  };
   const emit = (event: string, data: unknown) => write(frame({ event, data }));
-  const log = (message: string) => process.stderr.write(`[desktop-host] ${message}\n`);
+  const log = (message: string) => {
+    if (process.stderr.destroyed || !process.stderr.writable) return;
+    process.stderr.write(`[desktop-host] ${message}\n`);
+  };
 
   const fleetStatePath = join(botmuxHome, 'fleet-state.json');
   const readState = () => (existsSync(fleetStatePath) ? readFleetState(fleetStatePath) : null);
@@ -253,7 +392,7 @@ export async function runDesktopHost(): Promise<void> {
   // update entry point must then refuse rather than write into the signed .app.
   const selfUpdateAllowed = runtimeSelfUpdateAllowed({ standalone: isStandaloneBinary(), runtimePath, home });
   const RESEED_FAILED_MESSAGE = '运行时未成功植入到 App 运行时目录（~/.botmux/app-runtime），请重新安装 Botmux App 后再更新';
-  const runtime = createRuntimeService({
+  const rawRuntime = createRuntimeService({
     paths,
     appVersion: version,
     execPath: process.execPath,
@@ -264,6 +403,19 @@ export async function runDesktopHost(): Promise<void> {
     fleetApps: () => listFleetApps(paths),
     fleetOwner,
   });
+  const parentIdentity = process.ppid > 1 ? captureFleetProcessIdentity(process.ppid) : null;
+  const appSessionId = process.env.BOTMUX_DESKTOP_APP_SESSION?.trim()
+    || (process.ppid > 1 ? `ppid:${process.ppid}${parentIdentity?.processStart ? `:${parentIdentity.processStart}` : ''}` : null);
+  const zeroBotLifecycle = createZeroBotLifecycle({
+    runtime: rawRuntime,
+    readLiveSupervisor: () => readLiveSupervisorSnapshot(botmuxHome),
+    isOwnedByApp: live => ownedByApp() || isSupervisorOwnedByBundledRuntime(live, bundled),
+    ownershipStore: appSessionId ? createFileZeroBotOwnershipStore(botmuxHome, appSessionId) : undefined,
+    hasOtherActiveHost: () => hostLease.hasOtherActiveHost(),
+    hostPid: process.pid,
+    warn: message => log(message),
+  });
+  const runtime = zeroBotLifecycle.runtime;
 
   const shellVersion = process.env.BOTMUX_DESKTOP_SHELL_VERSION || null;
   const update: DesktopUpdateStatus = {
@@ -281,6 +433,7 @@ export async function runDesktopHost(): Promise<void> {
   };
   const startedMtime = runtimeMtime();
   let lastState: DesktopRuntimeState | null = null;
+  let lastLaunchError: string | null = null;
   const overview = (state: DesktopRuntimeState): DesktopOverview => {
     const owner = fleetOwner();
     const fleetRunning = state.status === 'running' || state.status === 'degraded';
@@ -299,12 +452,18 @@ export async function runDesktopHost(): Promise<void> {
         fleetRunning: state.status === 'running' || state.status === 'degraded',
       }),
       update: { ...update },
+      ...(lastLaunchError && state.status !== 'running' ? { launchError: lastLaunchError } : {}),
     };
   };
   const publish = () => { if (lastState) emit('overview', overview(lastState)); };
   const monitor = createRuntimeStateMonitor({
     runtime,
+    watchDir: botmuxHome,
     sendState: state => {
+      if (closing) return;
+      void hostLease.ensureRegistered();
+      zeroBotLifecycle.observeState(state);
+      if (state.status === 'running') lastLaunchError = null;
       lastState = state;
       emit('state', state);
       publish();
@@ -314,6 +473,7 @@ export async function runDesktopHost(): Promise<void> {
       const now = runtimeMtime();
       if (bundled.selfDispatching && startedMtime !== null && now !== null && now !== startedMtime && !update.inProgress) {
         log('runtime binary was replaced; relaunching host');
+        hostLease.unregister();
         setTimeout(() => process.exit(0), 100);
       }
     },
@@ -358,7 +518,9 @@ export async function runDesktopHost(): Promise<void> {
 
   async function checkShellUpdate(latest: string): Promise<void> {
     if (!shellVersion) return;
-    const url = `https://github.com/${GITHUB_REPO}/releases/download/v${latest}/${shellAssetName(latest)}`;
+    const asset = shellAssetName(latest);
+    if (!asset) return;
+    const url = `https://github.com/${GITHUB_REPO}/releases/download/v${latest}/${asset}`;
     let exists = false;
     try {
       const response = await fetch(url, { method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(8_000) });
@@ -388,33 +550,47 @@ export async function runDesktopHost(): Promise<void> {
       if (!target) return { ok: false, message: '无法获取最新版本（网络不可达或 registry 异常）' };
       if (!isNewerVersion(target, version)) return { ok: true, message: `已是最新版本（${version}）` };
       const lock = globalInstallUpdateLockTarget();
-      mkdirSync(dirname(lock), { recursive: true });
-      const replaced = await withFileLock(lock, () => replaceStandaloneBinary(target, bundled.cliPath), { maxWaitMs: 5_000 });
-      const output = `${replaced.asset} → ${replaced.target}（${version} → ${target}，source=${replaced.source}）`;
-      // The binary at our own path was replaced. If the fleet runs from it,
-      // restart so it picks the new build up; a fleet owned by another install
-      // is aligned separately (see alignment).
-      if (opts.restartFleet !== false && ownedByApp() && lastState && lastState.status === 'running') {
-        const restarted = await runtime.restartBundled();
-        if (restarted.code !== 0) log(`restart after update failed: ${(restarted.stderr || restarted.stdout).trim()}`);
+      if (!existsSync(botmuxHome)) mkdirSync(botmuxHome, { recursive: true, mode: 0o700 });
+      mkdirSync(dirname(lock), { recursive: true, mode: 0o700 });
+      const outcome = await applyRuntimeUpdateWithRollback({
+        currentVersion: version,
+        targetVersion: target,
+        runtimePath: bundled.cliPath,
+        shouldRestartFleet: Boolean(opts.restartFleet !== false && ownedByApp() && lastState && lastState.status === 'running'),
+        withLock: fn => withFileLock(lock, fn, { maxWaitMs: 5_000 }),
+        replaceBinary: (nextVersion, runtimeTarget) => replaceStandaloneBinary(nextVersion, runtimeTarget),
+        rollbackBinary: (runtimeTarget, rbOpts) => rollbackStandaloneBinary(runtimeTarget, rbOpts),
+        restartBundled: () => runtime.restartBundled(),
+        log,
+      });
+      if (outcome.shouldExit) {
+        // Exit so the app relaunches the host from the new binary.
+        hostLease.unregister();
+        setTimeout(() => process.exit(0), 200);
       }
-      // Exit so the app relaunches the host from the new binary.
-      setTimeout(() => process.exit(0), 200);
-      return { ok: true, message: output };
+      return { ok: outcome.ok, message: outcome.message };
     } finally {
       update.inProgress = false;
       publish();
     }
   }
 
+  const runManualAction = (action: () => ReturnType<typeof runtime.start>) => {
+    if (lastLaunchError !== null) {
+      lastLaunchError = null;
+      publish();
+    }
+    return runRuntimeAction(action, monitor);
+  };
+
   const handlers: Record<string, HostHandler> = {
     getState: () => runtime.getState(),
     getOverview: async () => overview(await runtime.getState()),
     getDeviceStatus: () => runtime.getDeviceStatus(),
-    start: () => runRuntimeAction(runtime.start, monitor),
+    start: () => runManualAction(runtime.start),
     stop: () => runRuntimeAction(runtime.stop, monitor),
-    restart: () => runRuntimeAction(runtime.restart, monitor),
-    takeover: () => runRuntimeAction(runtime.takeover.bind(runtime), monitor),
+    restart: () => runManualAction(runtime.restart),
+    takeover: () => runManualAction(runtime.takeover.bind(runtime)),
     locateDashboard: () => locateDashboard(runtime),
     getDashboardUrl: async () => {
       const result = await runtime.dashboard();
@@ -453,39 +629,103 @@ export async function runDesktopHost(): Promise<void> {
 
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on('line', line => {
-    void dispatchHostLine(line, handlers).then(out => { if (out) write(out); });
+    if (closing) return;
+    void dispatchHostLine(line, handlers).then(out => { if (out && !closing) write(out); });
   });
-  const closed = new Promise<void>(resolve => rl.once('close', () => resolve()));
+  let quitCleanupTask: Promise<unknown> | null = null;
+  let updateInitialTimer: ReturnType<typeof setTimeout> | null = null;
+  let updatePollTimer: ReturnType<typeof setInterval> | null = null;
+
+  const closed = new Promise<void>(resolve => rl.once('close', () => {
+    closing = true;
+    if (updateInitialTimer) { clearTimeout(updateInitialTimer); updateInitialTimer = null; }
+    if (updatePollTimer) { clearInterval(updatePollTimer); updatePollTimer = null; }
+    monitor.stop();
+    hostLease.unregister();
+    zeroBotLifecycle.markClosing();
+    if (zeroBotLifecycle.needsQuitCleanup()) {
+      // Trigger cleanup immediately on EOF so an in-flight 0-bot launchPolicy
+      // start is aborted promptly instead of waiting 15-30s.
+      quitCleanupTask = zeroBotLifecycle.cleanupOnQuit({ totalTimeoutMs: 5_000 });
+    }
+    resolve();
+  }));
 
   try {
-    const outcome = await launchPolicy({
-      runtime,
-      state: await runtime.getState(),
-      alignment: () => runtime.getState().then(state => overview(state).alignment),
-      runtimeReplaced: existsSync(restartMarker),
-      // Auto-takeover only when the APP starts — never when the host merely
-      // relaunched (after its own update, a crash, a runtime swap), which would
-      // otherwise restart every bot at an arbitrary background moment.
-      appLaunch: process.env.BOTMUX_DESKTOP_APP_LAUNCH === '1',
-      ownedByApp,
-      log,
-    });
-    // A stopped fleet + marker + background relaunch returns 'none' here: there
-    // is no old-build fleet to restart, so removing the marker is the correct
-    // outcome (settleRestartMarker), not a conflict with restart-failed keeping it.
-    if (settleRestartMarker(outcome) === 'remove') rmSync(restartMarker, { force: true });
-  } catch (error) {
-    log(`launch policy failed: ${error instanceof Error ? error.message : String(error)}`);
-  }
-  monitor.start();
-  emit('ready', { version });
-  if (bundled.selfDispatching) {
-    setTimeout(() => { void checkForUpdate(); }, 10_000).unref?.();
-    setInterval(() => { void checkForUpdate(); }, UPDATE_CHECK_INTERVAL_MS).unref?.();
-  }
+    const launchTask = (async () => {
+      try {
+        await hostLease.ensureRegistered();
+        if (closing) return;
+        let initialState = await runtime.getState();
+        if (closing) return;
+        const appLaunch = process.env.BOTMUX_DESKTOP_APP_LAUNCH === '1';
+        if (appLaunch && initialState.status === 'running' && initialState.botCount === 0 && ownedByApp()) {
+          // A reopened app adopting a still-live app-owned 0-bot supervisor takes
+          // over cleanup ownership and records its fenced lease under the fleet lock
+          // so an exiting prior host cannot stop it underneath us.
+          await hostLease.ensureRegistered();
+          if (closing) return;
+          const leaseRegistered = await hostLease.ensureRegistered();
+          if (closing) return;
+          const adopted = leaseRegistered && zeroBotLifecycle.adoptRunningZeroBot();
+          if (!adopted) {
+            initialState = await runtime.getState();
+            if (closing) return;
+          }
+        }
+        const outcome = await launchPolicy({
+          runtime,
+          state: initialState,
+          alignment: () => runtime.getState().then(state => overview(state).alignment),
+          runtimeReplaced: existsSync(restartMarker),
+          // Auto-takeover only when the APP starts — never when the host merely
+          // relaunched (after its own update, a crash, a runtime swap), which would
+          // otherwise restart every bot at an arbitrary background moment.
+          appLaunch,
+          ownedByApp,
+          log,
+          onLaunchError: message => { lastLaunchError = message; },
+        });
+        if (!closing) await hostLease.ensureRegistered();
+        // A stopped fleet + marker + background relaunch returns 'none' here: there
+        // is no old-build fleet to restart, so removing the marker is the correct
+        // outcome (settleRestartMarker), not a conflict with restart-failed keeping it.
+        if (!closing && settleRestartMarker(outcome) === 'remove') rmSync(restartMarker, { force: true });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        lastLaunchError = message;
+        log(`launch policy failed: ${message}`);
+      }
+    })();
 
-  await closed;
-  monitor.stop();
+    await Promise.race([launchTask, closed]);
+
+    if (!closing) {
+      monitor.start();
+      emit('ready', { version });
+      if (bundled.selfDispatching) {
+        updateInitialTimer = setTimeout(() => { void checkForUpdate(); }, 10_000);
+        updateInitialTimer.unref?.();
+        updatePollTimer = setInterval(() => { void checkForUpdate(); }, UPDATE_CHECK_INTERVAL_MS);
+        updatePollTimer.unref?.();
+      }
+    }
+
+    await closed;
+    monitor.stop();
+    if (quitCleanupTask) {
+      await quitCleanupTask;
+    } else if (zeroBotLifecycle.needsQuitCleanup()) {
+      await zeroBotLifecycle.cleanupOnQuit({ totalTimeoutMs: 5_000 });
+    }
+  } finally {
+    if (updateInitialTimer) clearTimeout(updateInitialTimer);
+    if (updatePollTimer) clearInterval(updatePollTimer);
+    monitor.stop();
+    hostLease.unregister();
+    process.stdout.off('error', ignoreBrokenPipe);
+    process.stderr.off('error', ignoreBrokenPipe);
+  }
 }
 
 /**
@@ -511,17 +751,22 @@ export async function launchPolicy(input: {
   appLaunch: boolean;
   ownedByApp: () => boolean;
   log: (message: string) => void;
+  onLaunchError?: (message: string) => void;
 }): Promise<LaunchOutcome> {
   const report = (label: string, result: { code: number; stdout: string; stderr: string }) => {
-    if (result.code !== 0) input.log(`${label} failed: ${(result.stderr || result.stdout).trim()}`);
-    return result.code === 0;
+    if (result.code !== 0) {
+      const detail = formatLaunchFailure(result);
+      input.log(`${label} failed: ${detail}`);
+      return { ok: false as const, detail };
+    }
+    return { ok: true as const, detail: '' };
   };
   const running = input.state.status === 'running' || input.state.status === 'degraded';
   // Before the app-launch gate on purpose: restarting an app-owned fleet onto a
   // runtime the app just reseeded must also happen when the host merely
   // relaunched (that is exactly when a self-update/reseed lands).
   if (running && input.ownedByApp() && input.runtimeReplaced) {
-    return report('restart onto the new app runtime', await input.runtime.restartBundled()) ? 'restarted' : 'restart-failed';
+    return report('restart onto the new app runtime', await input.runtime.restartBundled()).ok ? 'restarted' : 'restart-failed';
   }
   // Everything else is an app-launch decision. A background host relaunch never
   // starts or takes over anything — the fleet outlives the app by design, and a
@@ -531,14 +776,32 @@ export async function launchPolicy(input: {
     // The runtimeSource === 'bundled' guard stays: on a first app launch where a
     // separately installed CLI owns a stopped fleet, auto-starting the app
     // runtime would hijack that install's fleet.
-    if (shouldAutoStartCliRuntime(input.state) && input.state.runtimeSource === 'bundled') {
-      report('auto-start', await input.runtime.start());
-      return 'started';
+    if (
+      (shouldAutoStartCliRuntime(input.state) && input.state.runtimeSource === 'bundled')
+      || shouldAutoStartEmptyOnboardingRuntime(input.state)
+    ) {
+      try {
+        const outcome = report('auto-start', await input.runtime.start());
+        if (!outcome.ok) {
+          input.onLaunchError?.(outcome.detail);
+          return 'start-failed';
+        }
+        return 'started';
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        input.log(`auto-start failed: ${detail}`);
+        input.onLaunchError?.(detail);
+        return 'start-failed';
+      }
     }
     return 'none';
   }
   const alignment = await input.alignment();
-  if (alignment.kind === 'owner-older' && alignment.auto) {
+  if (
+    alignment.kind === 'owner-older'
+    && alignment.auto
+    && (input.state.botCount > 0 || input.state.onlineDaemonCount > 0)
+  ) {
     input.log(`aligning fleet ${alignment.ownerVersion} → app ${alignment.appVersion}`);
     report('align', await input.runtime.takeover());
     return 'aligned';

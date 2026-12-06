@@ -9,15 +9,34 @@
  *
  * So in any chat that is not a one-to-one chat with the bot, the link is sent
  * as a direct message to the initiator (Lark opens the 1:1 chat on first send)
- * and the group only learns that it was sent. When the DM cannot be delivered
- * (the person is outside the app's availability range, etc.) the link goes in
+ * and the group only learns that it was sent. When Feishu refuses the DM
+ * because the person is outside the bot's availability, the same message goes
+ * to the person from the platform bot (bound hosts). Otherwise the link goes in
  * a card only the initiator can see in this group, where the chat supports one
- * (plain groups; topic groups refuse it). Failing both, the group is told where
- * the person can get it — the link itself is never posted.
+ * (plain groups; topic groups refuse it). Failing all of these, the group is
+ * told why — for an availability refusal, that the bot's admins were asked to
+ * add the person — and the link itself is never posted.
  */
 import { t, type Locale } from '../i18n/index.js';
+import { getLarkGatePriorAttemptErrors } from '../im/lark/api-gate.js';
+import { extractLarkBusinessCode, LARK_CODE_USER_OUT_OF_AVAILABILITY } from '../im/lark/lark-errors.js';
 
-export type AuthLinkDelivery = 'inline' | 'dm' | 'ephemeral' | 'dm_failed';
+export type AuthLinkDelivery = 'inline' | 'dm' | 'platform_dm' | 'ephemeral' | 'dm_failed' | 'out_of_range' | 'cancelled_before_write';
+
+/** A queued egress fence refused before any provider write. Other errors
+ * may follow provider acceptance and must retain the delivery claim. */
+export class AuthLinkWriteCancelledError extends Error {
+  constructor() { super('authorization context changed before write'); }
+}
+
+export interface OutOfRangeEscalation {
+  /** This bot's name, as the person knows it. */
+  botName: string;
+  /** Hand `text` to the platform bot for a DM to the person (bound hosts only). */
+  relayViaPlatform?: (text: string) => Promise<'sent' | 'undeliverable' | 'unavailable'>;
+  /** Ask the bot's admins to add the person; true when at least one admin was told. */
+  notifyAdmins: () => Promise<boolean>;
+}
 
 export interface AuthLinkDeliveryInput {
   /** True only for a one-to-one chat between the initiator and the bot. */
@@ -32,29 +51,77 @@ export interface AuthLinkDeliveryInput {
   sendDirect: (openId: string, text: string) => Promise<unknown>;
   /** Send `cardJson` to `openId` only, inside the current group. */
   sendEphemeral?: (openId: string, cardJson: string) => Promise<unknown>;
+  /** Out-of-availability escalation for this bot and person, built only after a 230013 refusal. */
+  outOfRange?: () => OutOfRangeEscalation;
   locale?: Locale;
   /** The command the person should send in a private chat if the DM fails. */
   privateCommand?: string;
+  /** Checked immediately before each provider write. No check is made after a
+   * write starts: an error after provider acceptance has an unknown outcome. */
+  isCurrent?: () => boolean;
 }
 
 export async function deliverAuthLink(input: AuthLinkDeliveryInput): Promise<AuthLinkDelivery> {
   if (input.privateChat) {
+    if (input.isCurrent?.() === false) return 'cancelled_before_write';
     await input.replyInPlace(input.text);
     return 'inline';
   }
+  // A failed write has an unknown outcome. Only cancellation before the first
+  // attempted provider write is safe for callers to retry without dedup state.
+  let providerAttempted = false;
+  let lastError: unknown;
+  const attempt = async (send: () => Promise<unknown>): Promise<'sent' | 'failed' | 'cancelled'> => {
+    if (input.isCurrent?.() === false) return 'cancelled';
+    const previouslyAttempted=providerAttempted;
+    providerAttempted = true;
+    try { await send(); return 'sent'; }
+    catch (error) {
+      lastError = error;
+      // A retry fence can cancel after an earlier transient provider write.
+      // That write has an unknown outcome, so its delivery claim must survive.
+      if (error instanceof AuthLinkWriteCancelledError && getLarkGatePriorAttemptErrors(error).length === 0) {
+        providerAttempted=previouslyAttempted; return 'cancelled';
+      }
+      return 'failed';
+    }
+  };
+  let outOfRange: OutOfRangeEscalation | undefined;
   if (input.openId) {
     const openId = input.openId;
     // The link reached the person; failing to say so in the group must not
     // turn into "I could not message you".
-    if (await attempt(() => input.sendDirect(openId, input.text))) {
+    const direct = await attempt(() => input.sendDirect(openId, input.text));
+    if (direct === 'sent') {
       await input.replyInPlace(t('auth_link.sent_privately', undefined, input.locale)).catch(() => undefined);
       return 'dm';
     }
-    if (input.sendEphemeral
-      && await attempt(() => input.sendEphemeral!(openId, authLinkCard(input.text)))) {
-      await input.replyInPlace(t('auth_link.sent_ephemeral', undefined, input.locale)).catch(() => undefined);
-      return 'ephemeral';
+    if (direct === 'cancelled') return 'cancelled_before_write';
+    if (extractLarkBusinessCode(lastError) === LARK_CODE_USER_OUT_OF_AVAILABILITY) outOfRange = input.outOfRange?.();
+    const relay = outOfRange?.relayViaPlatform;
+    if (relay) {
+      const relayed = await attempt(async () => {
+        if (await relay(input.text) !== 'sent') throw new Error('platform relay not delivered');
+      });
+      if (relayed === 'sent') {
+        await input.replyInPlace(t('auth_link.sent_by_platform', undefined, input.locale)).catch(() => undefined);
+        return 'platform_dm';
+      }
     }
+    if (input.sendEphemeral) {
+      const ephemeral = await attempt(() => input.sendEphemeral!(openId, authLinkCard(input.text)));
+      if (ephemeral === 'sent') {
+        await input.replyInPlace(t('auth_link.sent_ephemeral', undefined, input.locale)).catch(() => undefined);
+        return 'ephemeral';
+      }
+    }
+  }
+  if (input.isCurrent?.() === false) return providerAttempted ? 'dm_failed' : 'cancelled_before_write';
+  if (outOfRange) {
+    const told = await outOfRange.notifyAdmins().catch(() => false);
+    await input.replyInPlace(t(told ? 'auth_link.out_of_range_admins_told' : 'auth_link.out_of_range',
+      { bot: outOfRange.botName }, input.locale));
+    return 'out_of_range';
   }
   await input.replyInPlace(t('auth_link.dm_failed', { command: input.privateCommand ?? '/login' }, input.locale));
   return 'dm_failed';
@@ -78,15 +145,6 @@ export function directOrEphemeral(
       return sendEphemeral(openId, authLinkCard(text));
     }
   };
-}
-
-async function attempt(send: () => Promise<unknown>): Promise<boolean> {
-  try {
-    await send();
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /** The ephemeral API takes cards only (msg_type=text → 10003). */

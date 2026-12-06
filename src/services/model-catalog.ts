@@ -22,12 +22,14 @@ import {
 } from '../setup/cli-selection.js';
 import { createCliAdapterSync, rawCliExecutable, resolveCommand } from '../adapters/cli/registry.js';
 import { CLI_MODEL_CHOICES } from '../adapters/cli/model-choices.js';
-import type { DebugModelCapabilities } from '../adapters/cli/model-catalog-json.js';
-import type { CliAdapter, CliId } from '../adapters/cli/types.js';
+import { parseDebugModelCapabilitiesJson, type DebugModelCapabilities } from '../adapters/cli/model-catalog-json.js';
+import type { CliAdapter, CliId, CliModelDetectionOptions } from '../adapters/cli/types.js';
 import { detectAidenCodexModels } from './aiden-model-catalog.js';
+import { atomcodeConfigIdentity } from './atomcode-models.js';
 import { codexConfigIdentity } from './codex-service-tier-catalog.js';
+import { claudeConfigIdentity, readClaudeProbeSnapshot, CLAUDE_STATIC_FALLBACK_MARKER } from '../adapters/cli/claude-model-catalog.js';
 import { createHash } from 'node:crypto';
-import { realpathSync, statSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import {
   catalogReasoningEffortsForModel,
   isCodexReasoningCliId,
@@ -42,6 +44,10 @@ export const MODEL_DETECT_TTL_MS = 10 * 60 * 1000;
 
 /** detectModels 的可选注入依赖（生产代码不传，测试用 fake 验证缓存/去重）。 */
 export interface DetectModelsOptions {
+  /** A probe through the saved local launcher, rather than the native binary. */
+  readonly capabilitiesDetector?: () => Promise<readonly DebugModelCapabilities[] | null>;
+  /** Never substitute native static guesses for a custom launcher's catalogue. */
+  readonly requireRuntimeCatalog?: boolean;
   /** 时钟注入（TTL 判定用），默认 Date.now。 */
   readonly now?: () => number;
   /** 适配器工厂注入，默认 createCliAdapterSync。 */
@@ -50,13 +56,27 @@ export interface DetectModelsOptions {
    * adapter construction and executable resolution (Dashboard HTTP probes). */
   readonly supportsModelDiscovery?: (cliId: CliId) => boolean;
   /** Aiden AIPROXY 探测器注入，默认调用 `aiden x models --codex --json`。 */
-  readonly aidenCodexDetector?: () => Promise<readonly string[] | null>;
+  readonly aidenCodexDetector?: (env?: NodeJS.ProcessEnv) => Promise<readonly string[] | null>;
   /** Bot-specific runtime identity; never returned to clients. */
   readonly runtimeContext?: string;
   /** Bot-specific environment for a capability probe. */
   readonly probeEnv?: NodeJS.ProcessEnv;
+  /** Botmux-owned global/Bot overlay, kept separate from inherited probeEnv. */
+  readonly probeSettingsEnv?: NodeJS.ProcessEnv;
+  /** Per-bot CLI config directory (e.g. Claude `cliConfigDir`) for config-file cache identity. */
+  readonly probeConfigDir?: string;
+  /**
+   * `probeEnv` belongs to a separately launched core (the WeCom managed core),
+   * not to this process: every probe must run in it and inherit nothing from
+   * here. Without it, adapters keep their established behaviour — coco /
+   * opencode / zcode / Aiden probe in this process's environment, as they
+   * always have for Feishu bots.
+   */
+  readonly isolatedProbeEnv?: boolean;
   /** Trusted executable selected from the target Bot's persisted native runtime. */
   readonly runtimeExecutable?: string;
+  /** Return static or deployment-provided metadata without invoking a host CLI. */
+  readonly skipRuntimeProbe?: boolean;
   /** Command resolver injection for deterministic cache-identity tests. */
   readonly resolveExecutable?: (command: string) => string | Promise<string>;
 }
@@ -64,6 +84,13 @@ export interface DetectModelsOptions {
 export interface DetectedModelCatalog {
   readonly models: readonly string[];
   readonly modelCapabilities?: readonly DebugModelCapabilities[];
+  /**
+   * Claude settings `modelPicker.replaceBuiltInOptions === true` 的同源标记：
+   * 此时 `models` 就是声明的权威 options（探测器已短路，不合并静态/端点目录），
+   * 消费方不得再把 configured/active/pinned/静态内置回灌为可选项。
+   * 标记与 models 来自同一次 settings 快照与同一条缓存条目，不会跨代际错配。
+   */
+  readonly claudePickerReplace?: boolean;
 }
 
 export interface PersistedBotRuntimeSelection {
@@ -120,6 +147,7 @@ interface DetectCacheEntry {
   readonly at: number;
   readonly models: readonly string[];
   readonly modelCapabilities?: readonly DebugModelCapabilities[];
+  readonly claudePickerReplace?: boolean;
 }
 
 async function runtimeCacheIdentity(
@@ -152,10 +180,15 @@ async function detectModelCatalogWith(
     ?? ((cliId: CliId, pathOverride?: string) => createCliAdapterSync(cliId, pathOverride));
   try {
     const opt = lookupCliSelection(key);
-    // Only ttadk owns its model list. Other registered wrappers (including
-    // cjadk) retain the underlying adapter's live slug discovery; Aiden Codex
-    // is handled by its dedicated detector below.
+    // Only ttadk owns its model list. Other registered wrappers keep the
+    // underlying adapter's live slug discovery — except the Claude gateways
+    // below; Aiden Codex is handled by its dedicated detector.
     if (!opt || isTtadkWrapper(opt.wrapperCli)) return null;
+    // Claude 网关 wrapper（aiden-x-claude、cjadk-x-claude）的模型集合由网关定义。
+    // 原生 claude-code 探测器没有 Bot 时会退到宿主机的官方账户目录，给出的列表
+    // 与网关无关，因此这类 wrapper 一律回退静态候选（与 ClaudeFamilyVariant 的
+    // 注释一致；cli dispatch 侧有同一条守卫）。
+    if (opt.cliId === 'claude-code' && opt.wrapperCli) return null;
 
     // Pi reads local configuration in the effective environment, including
     // ambient HOME/agent-dir when no Bot-specific probe env was supplied.
@@ -166,7 +199,42 @@ async function detectModelCatalogWith(
       )).digest('hex')
       : '';
     const executable = opts?.runtimeExecutable ?? rawCliExecutable(opt.cliId);
-    const operationKey = `operation:${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${opt.key === 'aiden-x-codex' ? 'aiden' : executable ?? ''}`;
+    const isolated = opts?.isolatedProbeEnv === true;
+    // Discovery preflight 必须先于任何配置文件读取：调用方判定该选择不可探测
+    // （如 read-isolation/oncall/credential-source 重定向的 Claude 数据根、未知
+    // wrapper）时 fail-closed 直接返回，不触碰目标账户的 settings/config。
+    // 该提前返回不建立探测 operation——没有实际探测需要去重。
+    if (opt.key !== 'aiden-x-codex' && opts?.supportsModelDiscovery?.(opt.cliId) === false) {
+      return null;
+    }
+    // Claude：建立 operation 前同源读取一次 settings 快照——缓存身份取快照自带
+    // 的 identity，快照经 adapterProbeOptions 传给探测器复用，保证缓存键与
+    // adapter 实际使用的配置代际一致（配置回滚时不会把 A 代际结果缓存到 B 键）。
+    const claudeSnapshot = opt.cliId === 'claude-code'
+      ? readClaudeProbeSnapshot(probeEnv, opts?.probeConfigDir)
+      : null;
+    // 配置文件身份：Codex/atomcode 在探测前一刻计算（并在写缓存前复核旋转）；
+    // Claude 用 operation 前同源快照身份（快照注入 adapter，探测期间不变）。
+    const readConfigIdentity = (): string => (
+      isCodexReasoningCliId(opt.cliId)
+        ? codexConfigIdentity(probeEnv ?? process.env)
+        : opt.cliId === 'atomcode'
+          ? atomcodeConfigIdentity(probeEnv ?? process.env)
+          : claudeSnapshot
+            ? claudeSnapshot.identity
+            : opt.cliId === 'claude-code'
+              ? claudeConfigIdentity(probeEnv, opts?.probeConfigDir)
+              : ''
+    );
+    const configIdentity = readConfigIdentity();
+    // 与 detectClaudeModels 的 replace 短路条件逐字对齐：显式 bot/overlay
+    // ANTHROPIC_BASE_URL（网关场景）会禁用 picker；只有同源快照里
+    // replaceBuiltInOptions=true 时，返回的 models 才是独占的声明目录。
+    const claudePickerReplace = opt.cliId === 'claude-code'
+      && Boolean(claudeSnapshot?.picker?.replaceBuiltInOptions)
+      && !Boolean(opts?.probeEnv?.ANTHROPIC_BASE_URL?.trim()
+        || opts?.probeSettingsEnv?.ANTHROPIC_BASE_URL?.trim());
+    const operationKey = `operation:${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${opt.key === 'aiden-x-codex' ? 'aiden' : executable ?? ''}\0cfg:${configIdentity}${isolated ? '\0isolated' : ''}`;
     const pendingOperation = inFlight.get(operationKey);
     if (pendingOperation) return pendingOperation;
 
@@ -175,11 +243,12 @@ async function detectModelCatalogWith(
     const operation = Promise.resolve().then(async (): Promise<DetectedModelCatalog | null> => {
       try {
         if (opt.key !== 'aiden-x-codex' && opts?.supportsModelDiscovery?.(opt.cliId) === false) return null;
-        const adapter = opt.key === 'aiden-x-codex'
+        const adapter = opt.key === 'aiden-x-codex' || opts?.capabilitiesDetector
           ? undefined
           : await factory(opt.cliId, opts?.runtimeExecutable);
         // Keep the adapter-level check for callers without a static preflight.
         if (opt.key !== 'aiden-x-codex'
+          && !opts?.capabilitiesDetector
           && !adapter?.detectModelCapabilities
           && !adapter?.detectModels) return null;
 
@@ -189,12 +258,14 @@ async function detectModelCatalogWith(
               executable,
               opts?.resolveExecutable ?? resolveCommand,
             );
-        // Codex reads its catalogue under CODEX_HOME/config.toml; key on it too.
-        const configIdentity = isCodexReasoningCliId(opt.cliId) ? codexConfigIdentity(probeEnv ?? process.env) : '';
-        const cacheKey = `${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${runtimeIdentity}\0${configIdentity}`;
+        const cacheKey = `${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${runtimeIdentity}\0${configIdentity}${isolated ? '\0isolated' : ''}`;
         const cached = cache.get(cacheKey);
         if (cached && now() - cached.at < MODEL_DETECT_TTL_MS) {
-          return { models: cached.models, ...(cached.modelCapabilities ? { modelCapabilities: cached.modelCapabilities } : {}) };
+          return {
+            models: cached.models,
+            ...(cached.modelCapabilities ? { modelCapabilities: cached.modelCapabilities } : {}),
+            ...(cached.claudePickerReplace ? { claudePickerReplace: true as const } : {}),
+          };
         }
 
         // Aliases that resolve to the same executable still share the final
@@ -205,26 +276,48 @@ async function detectModelCatalogWith(
 
         const promise = (async (): Promise<DetectedModelCatalog | null> => {
           try {
-            const capabilities = adapter?.detectModelCapabilities
-              ? await adapter.detectModelCapabilities({ env: opts?.probeEnv })
-              : undefined;
-            const models = opt.key === 'aiden-x-codex'
-              ? await (opts?.aidenCodexDetector ?? detectAidenCodexModels)()
+            const capabilities = opts?.capabilitiesDetector
+              ? await opts.capabilitiesDetector()
               : adapter?.detectModelCapabilities
+                ? await adapter.detectModelCapabilities({ env: opts?.probeEnv })
+                : undefined;
+            const aidenDetector = opts?.aidenCodexDetector ?? detectAidenCodexModels;
+            const adapterProbeOptions: CliModelDetectionOptions = {
+              env: probeEnv,
+              ...(opts?.probeSettingsEnv && Object.keys(opts.probeSettingsEnv).length > 0
+                ? { settingsEnv: opts.probeSettingsEnv }
+                : {}),
+              ...(isolated ? { isolatedEnv: true } : {}),
+              ...(claudeSnapshot ? { claudeSettingsSnapshot: claudeSnapshot } : {}),
+            };
+            const models = opt.key === 'aiden-x-codex'
+              ? await (isolated && opts?.probeEnv ? aidenDetector(opts.probeEnv) : aidenDetector())
+              : opts?.capabilitiesDetector || adapter?.detectModelCapabilities
                 ? capabilities?.map(model => model.slug) ?? null
-                : await adapter?.detectModels?.({ env: probeEnv }) ?? null;
+                : await adapter?.detectModels?.(adapterProbeOptions) ?? null;
             // 只缓存非空成功结果；失败（null/空数组/异常）不缓存，下次调用重试。
             if (models === null) return null;
             if (models.length === 0) return { models: [] };
+            // Claude append 的「自定义项 + 静态内置表」离线回退带标记：它不是
+            // 成功 live 目录，不写 TTL 缓存，端点恢复后下次请求会重新探测。
+            const staticFallback = Array.isArray(models)
+              && (models as unknown as Record<string, unknown>)[CLAUDE_STATIC_FALLBACK_MARKER] === true;
             const detected = {
               models: [...models],
               // A wrapper can remap models or credentials. Until its probe runs
               // through the real launcher, expose only the legacy slug list.
-              ...(!opt.wrapperCli && capabilities && capabilities.length > 0
+              ...((!opt.wrapperCli || opts?.capabilitiesDetector) && capabilities && capabilities.length > 0
                 ? { modelCapabilities: capabilities }
                 : {}),
+              ...(claudePickerReplace ? { claudePickerReplace: true as const } : {}),
             };
-            cache.set(cacheKey, { at: now(), ...detected });
+            // R20：Claude append 静态回退（带标记）不是成功 live 目录，不缓存；
+            // 上游旋转守卫：探测期间 Codex/atomcode 配置身份变化时，不把新读
+            // 结果存到旧身份键下。两者任一命中即跳过缓存写入。
+            const configRotated = Boolean(configIdentity) && readConfigIdentity() !== configIdentity;
+            if (!staticFallback && !configRotated) {
+              cache.set(cacheKey, { at: now(), ...detected });
+            }
             return detected;
           } catch {
             return null;
@@ -264,6 +357,17 @@ export function detectModels(
   opts?: DetectModelsOptions,
 ): Promise<readonly string[] | null> {
   return detectModelCatalogWith(key, opts, singletonCache, singletonInFlight).then(detected => detected?.models ?? null);
+}
+
+/**
+ * 与 {@link detectModels} 共用进程级单例缓存与 in-flight 去重，但返回完整目录
+ * 元数据（目前用于 Claude `modelPicker.replaceBuiltInOptions` 严格标记）。
+ */
+export function detectModelCatalog(
+  key: string,
+  opts?: DetectModelsOptions,
+): Promise<DetectedModelCatalog | null> {
+  return detectModelCatalogWith(key, opts, singletonCache, singletonInFlight);
 }
 
 /**
@@ -320,6 +424,39 @@ export interface ModelChoicesResponse {
   readonly detectedAt: number;
   readonly modelCapabilities?: readonly DebugModelCapabilities[];
   readonly reasoningEffortsByModel?: Readonly<Record<string, readonly string[]>>;
+  /** Per-model backend variants and supported reasoning efforts from a Remote Runner catalog. */
+  readonly backendVariantsByModel?: Readonly<Record<string, {
+    readonly standard?: readonly string[];
+    readonly max?: readonly string[];
+  }>>;
+  /** Whether model capabilities came from a confirmed runtime launcher probe (#4033). */
+  readonly capabilityStatus?: 'confirmed' | 'unconfirmed';
+  /**
+   * Claude settings `modelPicker.replaceBuiltInOptions` 同源标记：true 时
+   * `models` 是声明的独占目录，Dashboard 选择器不得把当前/配置值回灌为选项。
+   */
+  readonly claudePickerReplace?: boolean;
+}
+
+/**
+ * Deployment-provided model catalog for Remote Runner bots. Because the remote
+ * CLI runs outside this host, deployments may mount a JSON catalog matching the
+ * `debug models` schema and point this env variable at it. Missing or malformed
+ * files fail soft to null.
+ */
+export const REMOTE_RUNNER_MODEL_CATALOG_ENV = 'BOTMUX_REMOTE_RUNNER_MODEL_CATALOG';
+
+export function readRemoteRunnerModelCatalog(
+  env: NodeJS.ProcessEnv = process.env,
+): readonly DebugModelCapabilities[] | null {
+  const path = env[REMOTE_RUNNER_MODEL_CATALOG_ENV]?.trim();
+  if (!path) return null;
+  try {
+    const capabilities = parseDebugModelCapabilitiesJson(readFileSync(path, 'utf8'));
+    return capabilities.length > 0 ? capabilities : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function buildModelChoicesResponse(
@@ -327,10 +464,16 @@ export async function buildModelChoicesResponse(
   opts?: DetectModelsOptions,
 ): Promise<ModelChoicesResponse> {
   const now = opts?.now ?? (() => Date.now());
-  const staticChoices = staticModelChoices(key);
-  const live = await detectModelCatalogWith(key, opts, singletonCache, singletonInFlight);
-  const { models, source } = mergeModelChoices(staticChoices, live?.models ?? null);
+  // #4033: a custom local launcher's runtime catalogue must not be substituted
+  // by native static guesses. PR #4050's Remote Runner catalog branch below
+  // takes precedence for remote-runner selections.
+  const staticChoices = opts?.requireRuntimeCatalog ? [] : staticModelChoices(key);
   const selectedCliId = lookupCliSelection(key)?.cliId;
+  const remoteCatalog = selectedCliId === 'remote-runner' ? readRemoteRunnerModelCatalog() : null;
+  const live = remoteCatalog
+    ? { models: remoteCatalog.map(entry => entry.slug), modelCapabilities: remoteCatalog }
+    : opts?.skipRuntimeProbe ? null : await detectModelCatalogWith(key, opts, singletonCache, singletonInFlight);
+  const { models, source } = mergeModelChoices(staticChoices, live?.models ?? null);
   const reasoningEffortsByModel = Object.fromEntries(
     (live?.modelCapabilities ?? [])
       .map(entry => {
@@ -343,6 +486,10 @@ export async function buildModelChoicesResponse(
         }
         const detected = (entry.reasoningEfforts ?? []).filter(isCodexReasoningEffort);
         const enforced = reasoningEffortsForCliModel(selectedCliId, entry.slug);
+        if (remoteCatalog) {
+          const allowed = detected.filter(effort => enforced.includes(effort));
+          return allowed.length > 0 ? [entry.slug, allowed] as const : null;
+        }
         return detected.length > 0
           && detected.length === enforced.length
           && detected.every((effort, index) => effort === enforced[index])
@@ -353,18 +500,38 @@ export async function buildModelChoicesResponse(
   );
   const browserCapabilities = live?.modelCapabilities?.map(entry => ({
     slug: entry.slug,
+    ...(entry.displayName ? { displayName: entry.displayName } : {}),
+    ...(entry.aliases?.length ? { aliases: entry.aliases } : {}),
+    ...(entry.nameAliasesComplete === false ? { nameAliasesComplete: false } : {}),
     serviceTiers: entry.serviceTiers,
     ...(selectedCliId === 'traex' ? {
       ...(entry.reasoningEfforts ? { reasoningEfforts: entry.reasoningEfforts } : {}),
       ...(entry.contextWindow ? { contextWindow: entry.contextWindow } : {}),
       ...(entry.contextVariants ? { contextVariants: entry.contextVariants } : {}),
+    } : selectedCliId === 'atomcode' ? {
+      ...(entry.reasoningEfforts ? { reasoningEfforts: entry.reasoningEfforts } : {}),
+      ...(entry.contextWindow ? { contextWindow: entry.contextWindow } : {}),
     } : {}),
   }));
+  const backendVariantsByModel = remoteCatalog
+    ? Object.fromEntries(remoteCatalog.flatMap(entry => {
+      if (!entry.backendVariants) return [];
+      const allowed = reasoningEffortsForCliModel(selectedCliId, entry.slug);
+      const efforts = (levels: readonly string[]) => levels.filter(level => (allowed as readonly string[]).includes(level));
+      return [[entry.slug, {
+        ...(entry.backendVariants.standard ? { standard: efforts(entry.backendVariants.standard.reasoningEfforts) } : {}),
+        ...(entry.backendVariants.max ? { max: efforts(entry.backendVariants.max.reasoningEfforts) } : {}),
+      }]];
+    }))
+    : {};
   return {
     models,
     source,
     detectedAt: now(),
+    ...(opts?.requireRuntimeCatalog ? { capabilityStatus: live?.modelCapabilities?.length ? 'confirmed' as const : 'unconfirmed' as const } : {}),
+    ...(live?.claudePickerReplace ? { claudePickerReplace: true as const } : {}),
     ...(browserCapabilities && browserCapabilities.length > 0 ? { modelCapabilities: browserCapabilities } : {}),
     ...(Object.keys(reasoningEffortsByModel).length > 0 ? { reasoningEffortsByModel } : {}),
+    ...(Object.keys(backendVariantsByModel).length > 0 ? { backendVariantsByModel } : {}),
   };
 }

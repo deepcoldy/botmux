@@ -7,6 +7,7 @@ import { expect, it } from 'vitest';
 import { fakeLarkHelpScript } from './helpers/lark-tool-help.js';
 import { nodeTsRunnerPrefix, spawnNodeTsScript } from './helpers/ts-runner.js';
 import { larkToolPrompt } from '../src/core/lark-tool-binding.js';
+import { FAKE_PI_SUBMIT_READY_EMIT } from './helpers/fake-pi-submit-ready.js';
 const headlessId = 'hl_11111111-1111-4111-8111-111111111111';
 const headlessChat = `headless_${headlessId}`;
 
@@ -24,6 +25,11 @@ it('a real direct Trae worker pins managed tool PATH after the CLI launcher rese
   const fixture = [
     '#!' + node,
     'const fs = require("node:fs"), {spawnSync} = require("node:child_process");',
+    // The managed TRAE handoff materialises a snapshot copy of this launcher
+    // and probes its hook-trust support with `--version` before the real
+    // spawn. Answer that probe like a CLI; only the actual launch writes the
+    // tool-result fixture the test asserts on.
+    'if (process.argv.includes("--version") || process.argv.includes("-V")) { process.stdout.write("traex 0.212.1\\n"); process.exit(0); }',
     'const explicit = {}; const prefix = "shell_environment_policy.set.";',
     'for (const a of process.argv.slice(2)) { if (a.startsWith(prefix)) {const i = a.indexOf("="); explicit[a.slice(prefix.length,i)] = JSON.parse(a.slice(i+1));}}',
     // Native tool runners may rebuild inherited PATH; explicit policy survives.
@@ -80,8 +86,13 @@ it.each([
   const botBin = join(root, 'bot-bin'); mkdirSync(botBin);
   const fakeLark = join(botBin, 'lark-cli');
   if (daemonTool) writeFileSync(join(root, 'lark-cli'), '#!/usr/bin/env node\n' + fakeLarkHelpScript() + 'process.stdout.write("WRONG_DAEMON_TOOL");\n', { mode: 0o755 });
-  writeFileSync(fakeLark, '#!/usr/bin/env node\n' + fakeLarkHelpScript() + 'process.stdout.write(process.env.LARKSUITE_CLI_APP_ID);\n', { mode: 0o755 });
+  const dispatcher = join(botBin, 'tool-dispatcher');
+  writeFileSync(dispatcher, '#!/usr/bin/env node\n'
+    + 'if (require("node:path").basename(process.argv[1]) !== "lark-cli") process.exit(126);\n'
+    + fakeLarkHelpScript() + 'process.stdout.write(process.env.LARKSUITE_CLI_APP_ID);\n', { mode: 0o755 });
+  symlinkSync('tool-dispatcher', fakeLark);
   writeFileSync(fakeCli, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 const {spawnSync} = require('node:child_process');
 const result = spawnSync('lark-cli', ['--version'], {encoding:'utf8'});
@@ -133,6 +144,7 @@ it.each([false, true])('aligns a real worker system prompt with the managed bot-
   const botBin = join(root, 'bot-bin'); mkdirSync(botBin);
   writeFileSync(join(botBin, 'lark-cli'), '#!/usr/bin/env node\n' + fakeLarkHelpScript(), { mode: 0o755 });
   writeFileSync(fakeCli, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 fs.writeFileSync(${JSON.stringify(output + '.tmp')}, JSON.stringify({prompt:process.env.BOTMUX_APPEND_SYSTEM_PROMPT}));
 fs.renameSync(${JSON.stringify(output + '.tmp')}, ${JSON.stringify(output)});
@@ -196,6 +208,7 @@ it.skipIf(!canSandbox).each([
       + `process.stdout.write(${JSON.stringify(name)}+'|'+process.env.LARKSUITE_CLI_APP_ID);\n`, { mode: 0o755 });
   }
   writeFileSync(fakeCli, `#!${node}
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs'), {spawnSync} = require('node:child_process');
 const run = (bin, args) => { const r = spawnSync(bin, args, {encoding:'utf8'}); return {status:r.status,out:r.stdout,err:r.stderr}; };
 fs.writeFileSync(${JSON.stringify(output + '.tmp')}, JSON.stringify({

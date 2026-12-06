@@ -4,6 +4,7 @@ import { dirname } from 'node:path';
 import { canonicalJson } from '../utils/canonical-input-hash.js';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.js';
 import type {
+  AbandonAmbiguousOutboxInput,
   AcquireSessionLeaseInput,
   BeginControlOperationAttemptInput,
   BeginControlOperationAttemptResult,
@@ -14,6 +15,8 @@ import type {
   CompleteOutboxAttemptInput,
   ControlOperationAttempt,
   ControlOperationMutationResult,
+  DeleteAuxiliaryStateInput,
+  DeleteAuxiliaryStateResult,
   DurableAuxiliaryStateRecord,
   DurableCoordinationStore,
   DurableControlOperationRecord,
@@ -21,6 +24,7 @@ import type {
   DurableInsertResult,
   DurableJson,
   DurableOutboxRecord,
+  DurableSessionListHints,
   DurableSessionRecord,
   EnqueueControlOperationInput,
   EnqueueOutboxInput,
@@ -36,6 +40,8 @@ import type {
   ReconcileControlOperationResult,
   RenewInboxClaimInput,
   RenewSessionLeaseInput,
+  RequeueAmbiguousOutboxInput,
+  ReserveAmbiguousOutboxInput,
   ReserveOutboxInput,
   RetryControlOperationAttemptInput,
   RetryInboxClaimInput,
@@ -47,10 +53,13 @@ import type {
   WriteAuxiliaryStateInput,
   WriteAuxiliaryStateResult,
 } from './durable-coordination.js';
-import { DURABLE_INBOX_LANE_LARK_MESSAGE } from './durable-coordination.js';
+import {
+  DURABLE_INBOX_LANE_LARK_MESSAGE,
+  DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND,
+} from './durable-coordination.js';
 import { durableInboxPayloadsAreEquivalent } from './durable-inbox-idempotency.js';
 
-export const SQLITE_DURABLE_COORDINATION_SCHEMA_VERSION = 4;
+export const SQLITE_DURABLE_COORDINATION_SCHEMA_VERSION = 5;
 
 export interface SqliteDurableCoordinationOptions {
   /** 测试 seam；生产默认使用当前进程时钟。 */
@@ -85,6 +94,13 @@ CREATE TABLE IF NOT EXISTS durable_auxiliary_state (
   updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS durable_auxiliary_revision_floor (
+  singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+  min_create_revision INTEGER NOT NULL DEFAULT 0 CHECK(min_create_revision >= 0)
+);
+INSERT OR IGNORE INTO durable_auxiliary_revision_floor(singleton, min_create_revision)
+  VALUES(1, 0);
+
 CREATE TABLE IF NOT EXISTS durable_inbox (
   event_id TEXT PRIMARY KEY,
   lane TEXT NOT NULL DEFAULT 'lark-message',
@@ -115,6 +131,7 @@ INSERT OR IGNORE INTO durable_inbox_order(event_id)
 CREATE TABLE IF NOT EXISTS durable_outbox (
   message_id TEXT PRIMARY KEY,
   session_key TEXT NOT NULL,
+  fifo_lane TEXT NOT NULL DEFAULT 'main' CHECK(fifo_lane IN ('main', 'lark-close-command')),
   payload_json TEXT NOT NULL,
   payload_hash TEXT NOT NULL,
   origin_epoch INTEGER NOT NULL CHECK(origin_epoch >= 1),
@@ -232,6 +249,14 @@ function nonempty(value: string, field: string): string {
   return value;
 }
 
+function outboxAppFilter(larkAppId: string | undefined): { sql: string; args: string[] } {
+  if (larkAppId === undefined) return { sql: '', args: [] };
+  return {
+    sql: `\n            AND json_extract(o.payload_json, '$.larkAppId') = ?`,
+    args: [nonempty(larkAppId, 'larkAppId')],
+  };
+}
+
 function timestamp(value: number, field: string): number {
   if (!Number.isSafeInteger(value) || value < 0) throw new Error(`${field} must be a non-negative safe integer`);
   return value;
@@ -260,6 +285,29 @@ function encoded(value: DurableJson): { json: string; hash: string } {
 
 function parseJson(value: string): DurableJson {
   return JSON.parse(value) as DurableJson;
+}
+
+function migrateLarkCloseCommandFeedbackLanes(db: DatabaseSyncLike): void {
+  const operations = db.prepare(
+    `SELECT operation_id, payload_json, state, result_json FROM durable_control_operations
+       WHERE operation_id LIKE 'lark-command.session-control:%'`,
+  ).all() as {
+    operation_id: string; payload_json: string; state: string; result_json: string | null;
+  }[];
+  for (const operation of operations) {
+    const payload = parseJson(operation.payload_json);
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) || payload.action !== 'close') continue;
+    if (operation.state !== 'completed' || operation.result_json === null) continue;
+    const result = parseJson(operation.result_json);
+    if (!result || typeof result !== 'object' || Array.isArray(result)
+        || result.type !== 'botmux.lark.session-control-result'
+        || result.action !== 'close' || result.status !== 'closed') continue;
+    const digest = createHash('sha256').update(operation.operation_id, 'utf8').digest('hex');
+    db.prepare('UPDATE durable_outbox SET fifo_lane = ? WHERE message_id = ?').run(
+      DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND,
+      `control_notice_${digest}`,
+    );
+  }
 }
 
 function sessionLease(row: LeaseRow): SessionLease {
@@ -345,6 +393,15 @@ function controlOperationRecord(row: ControlOperationRow): DurableControlOperati
  * 本地参考实现。它使用异步合同包裹同步 SQLite 事务，从而让调用方与远程数据库实现
  * 共用同一套接口；现有 BotMux 单机路径在显式接线前不会改变。
  */
+/** Two rows of one partition must keep their order unless both carry a
+ * different ordering key. A row without a key (chat-scope traffic, group-level
+ * commands, rows written by an older replica) is a barrier for every row
+ * around it, which is the original whole-partition FIFO. */
+function inboxOrderingConflictSql(left: string, right: string): string {
+  const key = (alias: string) => `NULLIF(json_extract(${alias}.payload_json, '$.orderingKey'), '')`;
+  return `(${key(left)} IS NULL OR ${key(right)} IS NULL OR ${key(left)} = ${key(right)})`;
+}
+
 export class SqliteDurableCoordinationStore implements DurableCoordinationStore {
   private readonly db: DatabaseSyncLike;
   private readonly clock: () => number;
@@ -391,6 +448,22 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
         ).run(4);
       });
       schemaVersion = 4;
+    }
+    if (schemaVersion === 4) {
+      this.transaction(() => {
+        const outboxColumns = this.db.prepare('PRAGMA table_info(durable_outbox)').all() as { name: string }[];
+        if (!outboxColumns.some(column => column.name === 'fifo_lane')) {
+          this.db.exec(
+            "ALTER TABLE durable_outbox ADD COLUMN fifo_lane TEXT NOT NULL DEFAULT 'main' "
+            + "CHECK(fifo_lane IN ('main', 'lark-close-command'));",
+          );
+        }
+        migrateLarkCloseCommandFeedbackLanes(this.db);
+        this.db.prepare(
+          'UPDATE durable_coordination_meta SET schema_version = ? WHERE singleton = 1',
+        ).run(5);
+      });
+      schemaVersion = 5;
     }
     if (schemaVersion !== undefined && schemaVersion !== SQLITE_DURABLE_COORDINATION_SCHEMA_VERSION) {
       throw new Error(`unsupported durable coordination schema version ${schemaVersion}`);
@@ -441,6 +514,15 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
 
   private now(): number {
     return timestamp(this.clock(), 'store clock');
+  }
+
+  async readStoreTime(): Promise<number> {
+    return this.now();
+  }
+
+  async readSessionLease(sessionKey: string): Promise<SessionLease | undefined> {
+    const lease = this.readLease(nonempty(sessionKey, 'sessionKey'));
+    return lease && lease.leaseUntil > this.now() ? lease : undefined;
   }
 
   async acquireSessionLease(input: AcquireSessionLeaseInput): Promise<SessionLeaseAcquisition> {
@@ -510,7 +592,7 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
   async listSessions(input: {
     afterSessionKey?: string;
     limit: number;
-  }): Promise<{ records: DurableSessionRecord[]; nextSessionKey?: string }> {
+  } & DurableSessionListHints): Promise<{ records: DurableSessionRecord[]; nextSessionKey?: string }> {
     if (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 1_000) {
       throw new Error('limit must be an integer between 1 and 1000');
     }
@@ -569,22 +651,79 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
     return row ? auxiliaryStateRecord(row) : undefined;
   }
 
+  async listAuxiliaryStates(input: {
+    prefix: string;
+    afterStateKey?: string;
+    limit: number;
+  }): Promise<{ records: DurableAuxiliaryStateRecord[]; nextStateKey?: string }> {
+    if (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 1_000) {
+      throw new Error('limit must be an integer between 1 and 1000');
+    }
+    const prefix = nonempty(input.prefix, 'prefix');
+    const afterStateKey = input.afterStateKey === undefined
+      ? undefined
+      : nonempty(input.afterStateKey, 'afterStateKey');
+    const rows = (afterStateKey
+      ? this.db.prepare(
+          'SELECT state_key, revision, value_json, updated_at FROM durable_auxiliary_state '
+          + 'WHERE substr(state_key, 1, length(?)) = ? AND state_key > ? ORDER BY state_key LIMIT ?',
+        ).all(prefix, prefix, afterStateKey, input.limit + 1)
+      : this.db.prepare(
+          'SELECT state_key, revision, value_json, updated_at FROM durable_auxiliary_state '
+          + 'WHERE substr(state_key, 1, length(?)) = ? ORDER BY state_key LIMIT ?',
+        ).all(prefix, prefix, input.limit + 1)) as AuxiliaryStateRow[];
+    const hasMore = rows.length > input.limit;
+    const page = rows.slice(0, input.limit).map(auxiliaryStateRecord);
+    return {
+      records: page,
+      ...(hasMore && page.length > 0 ? { nextStateKey: page.at(-1)!.stateKey } : {}),
+    };
+  }
+
   async writeAuxiliaryState(input: WriteAuxiliaryStateInput): Promise<WriteAuxiliaryStateResult> {
     const now = this.now();
     if (input.expectedRevision !== null
         && (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1)) {
       throw new Error('expectedRevision must be null or a positive safe integer');
     }
+    if (input.guardKey !== undefined || input.guardRunToken !== undefined) {
+      nonempty(input.guardKey ?? '', 'guardKey');
+      nonempty(input.guardRunToken ?? '', 'guardRunToken');
+    }
     const valueJson = canonicalJson(input.value);
     return this.transaction(() => {
       if (!this.leaseIsCurrent(input.lease, now)) return { kind: 'stale_lease' as const };
+      if (input.guardKey !== undefined) {
+        const guardRow = this.db.prepare(
+          'SELECT value_json FROM durable_auxiliary_state WHERE state_key = ?',
+        ).get(input.guardKey) as { value_json: string } | undefined;
+        let guardVal: Record<string, unknown> | undefined;
+        if (guardRow) {
+          try {
+            const parsed = JSON.parse(guardRow.value_json);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              guardVal = parsed as Record<string, unknown>;
+            }
+          } catch { /* treat corrupt guard state as fenced */ }
+        }
+        if (!guardVal || guardVal.status !== 'PROCESSING' || guardVal.runToken !== input.guardRunToken) {
+          return { kind: 'fenced' as const };
+        }
+      }
       const row = this.db.prepare(
         'SELECT state_key, revision, value_json, updated_at FROM durable_auxiliary_state WHERE state_key = ?',
       ).get(input.lease.sessionKey) as AuxiliaryStateRow | undefined;
       if (input.expectedRevision === null ? !!row : !row || Number(row.revision) !== input.expectedRevision) {
         return { kind: 'conflict' as const, ...(row ? { current: auxiliaryStateRecord(row) } : {}) };
       }
-      const revision = row ? Number(row.revision) + 1 : 1;
+      const revision = row
+        ? Number(row.revision) + 1
+        : (() => {
+          const floorRow = this.db.prepare(
+            'SELECT min_create_revision FROM durable_auxiliary_revision_floor WHERE singleton = 1',
+          ).get() as { min_create_revision: number } | undefined;
+          return (floorRow ? Number(floorRow.min_create_revision) : 0) + 1;
+        })();
       this.db.prepare(
         'INSERT INTO durable_auxiliary_state(state_key, revision, value_json, updated_at) VALUES(?, ?, ?, ?) '
         + 'ON CONFLICT(state_key) DO UPDATE SET revision = excluded.revision, '
@@ -594,6 +733,29 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
         kind: 'written' as const,
         record: { stateKey: input.lease.sessionKey, revision, value: input.value, updatedAt: now },
       };
+    });
+  }
+
+  async deleteAuxiliaryState(input: DeleteAuxiliaryStateInput): Promise<DeleteAuxiliaryStateResult> {
+    const now = this.now();
+    if (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1) {
+      throw new Error('expectedRevision must be a positive safe integer');
+    }
+    return this.transaction(() => {
+      if (!this.leaseIsCurrent(input.lease, now)) return { kind: 'stale_lease' as const };
+      const row = this.db.prepare(
+        'SELECT state_key, revision, value_json, updated_at FROM durable_auxiliary_state WHERE state_key = ?',
+      ).get(input.lease.sessionKey) as AuxiliaryStateRow | undefined;
+      if (!row) return { kind: 'not_found' as const };
+      if (Number(row.revision) !== input.expectedRevision) {
+        return { kind: 'conflict' as const, current: auxiliaryStateRecord(row) };
+      }
+      this.db.prepare(
+        'INSERT INTO durable_auxiliary_revision_floor(singleton, min_create_revision) VALUES(1, ?) '
+        + 'ON CONFLICT(singleton) DO UPDATE SET min_create_revision = MAX(min_create_revision, excluded.min_create_revision)',
+      ).run(Number(row.revision));
+      this.db.prepare('DELETE FROM durable_auxiliary_state WHERE state_key = ?').run(input.lease.sessionKey);
+      return { kind: 'deleted' as const };
     });
   }
 
@@ -706,6 +868,7 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
                  AND active.partition_key = i.partition_key
                  AND active.state = 'claimed'
                  AND active.claim_until > ?
+                 AND ${inboxOrderingConflictSql('active', 'i')}
             )
             AND NOT EXISTS (
               SELECT 1 FROM durable_inbox earlier
@@ -714,6 +877,7 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
                  AND earlier.partition_key = i.partition_key
                  AND earlier.state != 'completed'
                  AND earlier_order.sequence < io.sequence
+                 AND ${inboxOrderingConflictSql('earlier', 'i')}
             )
           ORDER BY i.visible_at, io.sequence
           LIMIT 1`,
@@ -791,6 +955,15 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
     });
   }
 
+  async readInboxOrderingKey(eventId: string): Promise<{ orderingKey: string | null } | undefined> {
+    nonempty(eventId, 'eventId');
+    const row = this.db.prepare(
+      `SELECT NULLIF(json_extract(payload_json, '$.orderingKey'), '') AS ordering_key
+         FROM durable_inbox WHERE event_id = ?`,
+    ).get(eventId) as { ordering_key: string | null } | undefined;
+    return row ? { orderingKey: typeof row.ordering_key === 'string' ? row.ordering_key : null } : undefined;
+  }
+
   async enqueueOutbox(
     input: EnqueueOutboxInput,
   ): Promise<DurableInsertResult | { kind: 'stale_lease' }> {
@@ -806,13 +979,14 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
       if (!this.leaseIsCurrent(input.lease, now)) return { kind: 'stale_lease' as const };
       const inserted = this.db.prepare(
         `INSERT INTO durable_outbox(
-           message_id, session_key, payload_json, payload_hash, origin_epoch, state,
+           message_id, session_key, fifo_lane, payload_json, payload_hash, origin_epoch, state,
            visible_at, created_at, updated_at
-         ) VALUES(?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+         ) VALUES(?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
          ON CONFLICT(message_id) DO NOTHING`,
       ).run(
         input.message.messageId,
         input.message.sessionKey,
+        input.message.fifoLane ?? 'main',
         payload.json,
         payload.hash,
         input.lease.epoch,
@@ -827,9 +1001,10 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
         return { kind: 'inserted' as const };
       }
       const current = this.db.prepare(
-        'SELECT session_key, payload_hash FROM durable_outbox WHERE message_id = ?',
-      ).get(input.message.messageId) as { session_key: string; payload_hash: string };
-      return current.session_key === input.message.sessionKey && current.payload_hash === payload.hash
+        'SELECT session_key, fifo_lane, payload_hash FROM durable_outbox WHERE message_id = ?',
+      ).get(input.message.messageId) as { session_key: string; fifo_lane: string; payload_hash: string };
+      const sameLane = input.message.fifoLane === undefined || current.fifo_lane === input.message.fifoLane;
+      return current.session_key === input.message.sessionKey && current.payload_hash === payload.hash && sameLane
         ? { kind: 'duplicate' as const }
         : { kind: 'conflict' as const };
     });
@@ -846,6 +1021,7 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
 
   async reserveNextOutbox(input: ReserveOutboxInput): Promise<OutboxReservation | undefined> {
     const workerId = nonempty(input.workerId, 'workerId');
+    const app = outboxAppFilter(input.larkAppId);
     const now = this.now();
     const until = leaseUntil(now, input.leaseDurationMs);
     return this.transaction(() => {
@@ -861,17 +1037,18 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
         `SELECT o.message_id FROM durable_outbox o
           JOIN durable_outbox_order current_order ON current_order.message_id = o.message_id
           WHERE o.visible_at <= ?
-            AND (o.state = 'pending' OR (o.state = 'reserved' AND o.claim_until <= ?))
+            AND (o.state = 'pending' OR (o.state = 'reserved' AND o.claim_until <= ?))${app.sql}
             AND NOT EXISTS (
               SELECT 1 FROM durable_outbox earlier
                JOIN durable_outbox_order earlier_order ON earlier_order.message_id = earlier.message_id
                WHERE earlier.session_key = o.session_key
+                 AND earlier.fifo_lane = o.fifo_lane
                  AND earlier.state != 'delivered'
                  AND earlier_order.sequence < current_order.sequence
             )
           ORDER BY o.visible_at, current_order.sequence
           LIMIT 1`,
-      ).get(now, now) as { message_id: string } | undefined;
+      ).get(now, now, ...app.args) as { message_id: string } | undefined;
       if (!candidate) return undefined;
       this.db.prepare(
         `UPDATE durable_outbox
@@ -985,6 +1162,103 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
       'ambiguous',
       { error: input.error },
     ));
+  }
+
+  async reserveAmbiguousOutbox(input: ReserveAmbiguousOutboxInput): Promise<OutboxReservation | undefined> {
+    const workerId = nonempty(input.workerId, 'workerId');
+    if (!Number.isSafeInteger(input.minAmbiguousAgeMs) || input.minAmbiguousAgeMs < 0) {
+      throw new Error('minAmbiguousAgeMs must be a non-negative integer');
+    }
+    const app = outboxAppFilter(input.larkAppId);
+    const now = this.now();
+    const until = leaseUntil(now, input.leaseDurationMs);
+    return this.transaction(() => {
+      // Only the head of a Session's FIFO: an earlier unsettled row still owns
+      // the ordering fence and must be resolved first. The claim is taken in
+      // place: the row stays ambiguous, so a reconciler that dies before its
+      // decision leaves it reclaimable here instead of blindly resent as pending.
+      const candidate = this.db.prepare(
+        `SELECT o.message_id FROM durable_outbox o
+          JOIN durable_outbox_order current_order ON current_order.message_id = o.message_id
+          WHERE o.state = 'ambiguous' AND o.updated_at <= ?
+            AND (o.claim_until IS NULL OR o.claim_until <= ?)${app.sql}
+            AND NOT EXISTS (
+              SELECT 1 FROM durable_outbox earlier
+               JOIN durable_outbox_order earlier_order ON earlier_order.message_id = earlier.message_id
+               WHERE earlier.session_key = o.session_key
+                 AND earlier.fifo_lane = o.fifo_lane
+                 AND earlier.state != 'delivered'
+                 AND earlier_order.sequence < current_order.sequence
+            )
+          ORDER BY current_order.sequence
+          LIMIT 1`,
+      ).get(now - input.minAmbiguousAgeMs, now, ...app.args) as { message_id: string } | undefined;
+      if (!candidate) return undefined;
+      this.db.prepare(
+        `UPDATE durable_outbox
+            SET claim_owner = ?, claim_epoch = claim_epoch + 1, claim_until = ?
+          WHERE message_id = ? AND state = 'ambiguous'`,
+      ).run(workerId, until, candidate.message_id);
+      const row = this.selectOutbox(candidate.message_id);
+      if (!row) throw new Error(`reserved outbox row ${candidate.message_id} disappeared`);
+      return {
+        record: outboxRecord(row),
+        workerId,
+        claimEpoch: Number(row.claim_epoch),
+        claimUntil: until,
+      };
+    });
+  }
+
+  async requeueAmbiguousOutbox(input: RequeueAmbiguousOutboxInput): Promise<OutboxMutationResult> {
+    const now = this.now();
+    return this.settleAmbiguousClaim(input.reservation, now, {
+      state: 'pending',
+      visibleAt: now,
+      receiptJson: null,
+      error: nonempty(input.error, 'error'),
+    });
+  }
+
+  async abandonAmbiguousOutbox(input: AbandonAmbiguousOutboxInput): Promise<OutboxMutationResult> {
+    const now = this.now();
+    return this.settleAmbiguousClaim(input.reservation, now, {
+      state: 'delivered',
+      visibleAt: null,
+      receiptJson: encoded(input.receipt).json,
+      error: nonempty(input.error, 'error'),
+    });
+  }
+
+  private settleAmbiguousClaim(
+    reservation: OutboxReservation,
+    now: number,
+    next: { state: 'pending' | 'delivered'; visibleAt: number | null; receiptJson: string | null; error: string },
+  ): OutboxMutationResult {
+    return this.transaction(() => {
+      const result = this.db.prepare(
+        `UPDATE durable_outbox
+            SET state = ?, visible_at = COALESCE(?, visible_at),
+                receipt_json = COALESCE(?, receipt_json), last_error = ?,
+                claim_owner = NULL, claim_until = NULL, updated_at = ?
+          WHERE message_id = ? AND state = 'ambiguous' AND claim_owner = ?
+            AND claim_epoch = ? AND claim_until > ?`,
+      ).run(
+        next.state,
+        next.visibleAt,
+        next.receiptJson,
+        next.error,
+        now,
+        reservation.record.messageId,
+        reservation.workerId,
+        reservation.claimEpoch,
+        now,
+      );
+      if (Number(result.changes) !== 1) return { kind: 'stale' as const };
+      const row = this.selectOutbox(reservation.record.messageId);
+      if (!row) throw new Error(`settled ambiguous outbox row ${reservation.record.messageId} disappeared`);
+      return { kind: 'applied' as const, record: outboxRecord(row) };
+    });
   }
 
   async readOutbox(messageId: string): Promise<DurableOutboxRecord | undefined> {

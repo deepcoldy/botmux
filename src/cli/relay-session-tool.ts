@@ -4,14 +4,17 @@
  *
  * When a bot sets `sandboxWithholdBotSecret`, its file sandbox cannot read
  * `<BOT_HOME>/send-cred.json`, so these commands cannot call Lark themselves.
- * Instead they drop one structured request into the session outbox; the host
- * watcher re-runs the command with real credentials, forces this session's id,
+ * `protectedResults` also selects this host reader even when credentials remain
+ * readable: exact human read authority is revalidated on the host, while its
+ * read-only protected index is the fail-closed direct fallback. The sandbox drops
+ * one structured request into the session outbox; the host watcher re-runs the command with real credentials, forces this session's id,
  * and (for `quoted`) refuses a message outside this session's chat. The request
  * reuses the remote-runner session-tool contract, so the host never executes
  * sandbox-supplied argv.
  */
 import { constants as fsConstants, closeSync, mkdirSync, openSync, writeSync } from 'node:fs';
 import { basename, join } from 'node:path';
+import { normalizeHistoryReadFilters, rejectDuplicateReadFlags } from '../core/history-read-options.js';
 import type {
   RemoteRunnerSessionToolAttachment,
   RemoteRunnerSessionToolRequest,
@@ -46,8 +49,14 @@ export function buildRelaySessionToolRequest(
   args: readonly string[],
   ownSessionId: string | undefined,
 ): Built {
-  const valueFlags = new Set(tool === 'history' ? ['--limit', '--scope', '--session-id'] : ['--session-id']);
-  const boolFlags = new Set(tool === 'history' ? ['--with-card-json'] : ['--raw']);
+  const valueFlags = new Set(tool === 'history'
+    ? ['--limit', '--scope', '--session-id', '--view', '--query', '--type', '--since', '--until'] : ['--session-id']);
+  const boolFlags = new Set(tool === 'history' ? ['--with-card-json'] : ['--raw', '--no-download']);
+  try {
+    rejectDuplicateReadFlags(args, {
+      valueFlags: [...valueFlags], boolFlags: [...boolFlags],
+    });
+  } catch (error) { return { ok: false, error: (error as Error).message }; }
   const values = new Map<string, string>();
   const bools = new Set<string>();
   const positionals: string[] = [];
@@ -86,13 +95,22 @@ export function buildRelaySessionToolRequest(
     if (scope !== undefined && !['session', 'thread', 'chat', 'ambient'].includes(scope)) {
       return { ok: false, error: `botmux history: unknown --scope ${scope}` };
     }
+    const filters = normalizeHistoryReadFilters({
+      ...(values.has('--view') ? { view: values.get('--view') } : {}),
+      ...(values.has('--query') ? { query: values.get('--query') } : {}),
+      ...(values.has('--type') ? { types: values.get('--type')!.split(',').map(type => type.trim()).filter(Boolean) } : {}),
+      ...(values.has('--since') ? { since: values.get('--since') } : {}),
+      ...(values.has('--until') ? { until: values.get('--until') } : {}),
+      ...(bools.has('--with-card-json') ? { withCardJson: true } : {}),
+    });
+    if (!filters) return { ok: false, error: 'botmux history: invalid history filters' };
     return {
       ok: true,
       request: {
         tool: 'history',
         ...(limit !== undefined ? { limit } : {}),
         ...(scope !== undefined ? { scope: scope as 'session' | 'thread' | 'chat' | 'ambient' } : {}),
-        ...(bools.has('--with-card-json') ? { withCardJson: true } : {}),
+        ...filters,
       },
     };
   }
@@ -101,7 +119,8 @@ export function buildRelaySessionToolRequest(
     return { ok: false, error: 'botmux quoted: the sandbox relay reads exactly one message id per call' };
   }
   if (!/^om_[A-Za-z0-9_-]+$/.test(ids[0]!)) return { ok: false, error: `Invalid message id: ${ids[0]}` };
-  return { ok: true, request: { tool: 'quoted', messageId: ids[0]!, ...(bools.has('--raw') ? { raw: true } : {}) } };
+  return { ok: true, request: { tool: 'quoted', messageId: ids[0]!, ...(bools.has('--raw') ? { raw: true } : {}),
+    ...(bools.has('--no-download') ? { download: false } : {}) } };
 }
 
 /**
@@ -137,7 +156,7 @@ export function materializeRelayedAttachments(
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
       const item = raw as Record<string, unknown>;
       const match = typeof item.path === 'string' ? byPlaceholder.get(item.path) : undefined;
-      if (!match) continue;
+      if (!match || !('dataBase64' in match.att)) continue;
       const safe = basename(String(match.att.name ?? '')).replace(/^\.+/, '').slice(0, 200) || 'attachment';
       const path = join(dir, `${match.index}-${safe}`);
       const fd = openSync(path, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);

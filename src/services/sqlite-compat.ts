@@ -45,6 +45,13 @@ export interface DatabaseSyncLike {
   exec(sql: string): void;
   prepare(sql: string): StatementLike;
   close(): void;
+  /** node:sqlite exposes isTransaction; bun:sqlite calls it inTransaction. */
+  readonly isTransaction?: boolean;
+  readonly inTransaction?: boolean;
+}
+
+export function sqliteTransactionIsOpen(db: DatabaseSyncLike): boolean {
+  return db.isTransaction === true || db.inTransaction === true;
 }
 
 export interface OpenOptions {
@@ -61,15 +68,17 @@ function isBunRuntime(): boolean {
 
 /**
  * Wrap a `bun:sqlite` Database in the DatabaseSyncLike shape. Bun's API is nearly
- * identical (constructor, .exec, .prepare→.get/.run/.all, .close); the only
- * adaptation is the option name (`readonly` vs `readOnly`) handled at open time.
+ * identical; adapt option names at open time and finalize outstanding prepared
+ * statements at close so releasing the connection does not depend on GC.
  */
 function wrapBunDatabase(db: {
   exec(sql: string): void;
   prepare(sql: string): { get(...p: unknown[]): unknown; run(...p: unknown[]): RunResult; all(...p: unknown[]): unknown[] };
-  close(): void;
+  close(throwOnError?: boolean): void;
+  readonly inTransaction: boolean;
 }): DatabaseSyncLike {
   return {
+    get inTransaction() { return db.inTransaction; },
     exec: (sql) => db.exec(sql),
     prepare: (sql) => {
       const stmt = db.prepare(sql);
@@ -79,7 +88,7 @@ function wrapBunDatabase(db: {
         all: (...params) => stmt.all(...params),
       };
     },
-    close: () => db.close(),
+    close: () => db.close(true),
   };
 }
 

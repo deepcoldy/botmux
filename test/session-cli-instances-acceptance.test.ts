@@ -24,8 +24,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { assertCodexInstanceConfigWrite } from '../src/services/codex-instance-config-guard.js';
 import { resolveCliRuntime, snapshotCliRuntime } from '../src/adapters/cli/runtime.js';
 
-const storePaths = vi.hoisted(() => ({ dataDir: '' }));
-vi.mock('../src/config.js', () => ({ config: { session: { get dataDir() { return storePaths.dataDir; } } } }));
+const storePaths = { dataDir: '' };
 
 let root: string;
 let a: string;
@@ -52,6 +51,7 @@ beforeEach(() => {
   a = accountHome('a');
   b = accountHome('b');
   storePaths.dataDir = join(root, 'store');
+  vi.stubEnv('SESSION_DATA_DIR', storePaths.dataDir);
   clearCodexInstanceBots();
 });
 afterEach(() => {
@@ -84,6 +84,11 @@ describe('A1: deterministic weighted allocation', () => {
 });
 
 describe('A2/A3/A7: explicit home, default and scope', () => {
+  it('refuses an hc bot with a reason that names the backend', () => {
+    for (const enabled of [true, false]) {
+      expect(() => normalizeCodexInstancePool({ ...pool(), enabled }, { ...bot(), backendType: 'hc' })).toThrow(/\bhc\b/);
+    }
+  });
   it('requires a real default ID and explicit absolute directories', () => {
     expect(() => normalizeCodexInstancePool({ ...pool(), defaultInstanceId: 'missing' }, bot())).toThrow();
     for (const codexHome of ['', './a', '~/a', '$HOME/a']) {

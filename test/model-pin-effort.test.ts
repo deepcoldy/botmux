@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { config } from '../src/config.js';
 import * as registry from '../src/bot-registry.js';
 import * as store from '../src/services/session-store.js';
-import { setSessionReasoningEffort, setTopicReasoningEffort, updateCodexCliEffort, updateCodexAppEffort, writeSessionModelPin,
+import { sessionReasoningControl, setSessionReasoningEffort, setTopicReasoningEffort, updateCodexCliEffort, updateCodexAppEffort, writeSessionModelPin, supportsClaudeSessionSettings,
   requestSessionRestart, __testOnly_resetRestartCoordinator, __testOnly_sessionAgentConfig, latestPinEffortForRespawn } from '../src/core/worker-pool.js';
 import { clearModelPins } from '../src/core/model-pin-store.js';
 import { ModelPinBusyError } from '../src/core/model-pin.js';
@@ -22,7 +22,7 @@ beforeEach(() => {
   vi.spyOn(registry, 'getBot').mockImplementation(() => ({ config: bot }) as any);
 });
 afterEach(() => {
-  store.__testOnly_setBeforeRowPersist(undefined); __testOnly_resetRestartCoordinator(); vi.useRealTimers(); vi.restoreAllMocks();
+  store.__testOnly_setBeforeRowPersist(undefined); __testOnly_resetRestartCoordinator(); vi.useRealTimers(); vi.unstubAllEnvs(); vi.restoreAllMocks();
   config.session.dataDir = previous; store.init(app); rmSync(dir, { recursive: true, force: true });
 });
 function fixture(cliId = 'codex') {
@@ -50,6 +50,200 @@ it('the real suspended-session effort entry commits the later selection and pin 
   expect(__testOnly_sessionAgentConfig({ ...ds, session: row }, bot).reasoningEffort).toBe('low');
   expect(latestPinEffortForRespawn({ ...ds, session: row })).toEqual({ reasoningEffort: 'low' });
 });
+it.each([true, false])('Claude card saves an idle session preference for restart (pin=%s)', pinned => {
+  const { ds, worker } = fixture('claude-code');
+  if (!pinned) {
+    delete ds.session.modelPin;
+    store.updateSession(ds.session, { modelPinWrite: true });
+  }
+  expect(setSessionReasoningEffort(ds, 'medium', { source: 'card', setBy: 'owner' })).toBe('saved');
+  expect(ds.activeReasoningEffort).toBe('high');
+  expect(sessionReasoningControl(ds)).toMatchObject({ selected: 'medium', pending: true });
+  expect(worker.send).not.toHaveBeenCalled();
+
+  requestSessionRestart(ds, { source: 'slash', notify: async () => {} });
+  expect(worker.send.mock.calls.at(-1)?.[0]).toMatchObject({ type: 'restart', reasoningEffort: 'medium' });
+  store.init(app);
+  const row = store.getOwnedSession(ds.session.sessionId)!;
+  expect(row.reasoningEffort).toBe('medium');
+  expect(row.modelPin?.effort).toBe(pinned ? 'medium' : undefined);
+  expect(__testOnly_sessionAgentConfig({ ...ds, worker: null, session: row }, bot).reasoningEffort).toBe('medium');
+});
+
+it('Claude card saves while suspended and refuses busy or environment-shadowed sessions', () => {
+  const { ds, worker } = fixture('claude-code');
+  ds.lastScreenStatus = 'working';
+  expect(setSessionReasoningEffort(ds, 'xhigh')).toBe('busy');
+  expect(ds.session.reasoningEffort).toBe('high');
+
+  ds.lastScreenStatus = 'idle';
+  bot.env = { CLAUDE_CODE_EFFORT_LEVEL: 'auto' };
+  expect(sessionReasoningControl(ds)?.claude?.disabledBy).toBe('env');
+  expect(setSessionReasoningEffort(ds, 'xhigh')).toBe('unsupported');
+  expect(ds.session.reasoningEffort).toBe('high');
+
+  delete bot.env;
+  ds.worker = null;
+  ds.session.suspendedColdResume = true;
+  store.updateSession(ds.session);
+  expect(setSessionReasoningEffort(ds, 'xhigh')).toBe('saved');
+  expect(worker.send).not.toHaveBeenCalled();
+  expect(sessionReasoningControl(ds)).toMatchObject({ selected: 'xhigh', pending: true });
+  store.init(app);
+  const row = store.getOwnedSession(ds.session.sessionId)!;
+  expect(__testOnly_sessionAgentConfig({ ...ds, session: row }, bot).reasoningEffort).toBe('xhigh');
+});
+
+it('Claude card offers the in-place apply only when the bot turned it on', () => {
+  const { ds } = fixture('claude-code');
+  expect(sessionReasoningControl(ds)?.claude?.applyNow).toBeUndefined();
+  bot.claudeEffortApplyNow = false;
+  expect(sessionReasoningControl(ds)?.claude?.applyNow).toBeUndefined();
+  bot.claudeEffortApplyNow = true;
+  expect(sessionReasoningControl(ds)?.claude?.applyNow).toBe(true);
+  const codex = fixture('codex');
+  expect(sessionReasoningControl(codex.ds)?.claude).toBeUndefined();
+});
+
+it('Claude effort preserves concurrent metadata and refuses to overwrite a newer preference', () => {
+  const { ds } = fixture('claude-code');
+  delete ds.session.modelPin;
+  store.updateSession(ds.session, { modelPinWrite: true });
+  const detached = { ...ds, session: structuredClone(ds.session) };
+  const stale = { ...ds, session: structuredClone(ds.session) };
+  store.updateSession({ ...ds.session, title: 'Updated title' });
+  expect(setSessionReasoningEffort(detached, 'medium')).toBe('saved');
+  // The stale callback looks like a duplicate of its cached setting.
+  expect(() => setSessionReasoningEffort(stale, 'high')).toThrow('session_effort_changed');
+  expect(store.getOwnedSession(ds.session.sessionId)).toMatchObject({ title: 'Updated title', reasoningEffort: 'medium' });
+});
+
+it('Claude effort rejects startup overrides and read isolation in suspended sessions', () => {
+  const { ds } = fixture('claude-code');
+  ds.initConfig = undefined;
+  ds.worker = null;
+  ds.session.suspendedColdResume = true;
+  bot.startupCommands = ['/effort low'];
+  expect(sessionReasoningControl(ds)?.claude?.disabledBy).toBe('startup');
+  expect(setSessionReasoningEffort(ds, 'max')).toBe('unsupported');
+  expect(ds.session.reasoningEffort).toBe('high');
+  bot.startupCommands = ['/effort status'];
+  expect(sessionReasoningControl(ds)?.claude?.disabledBy).toBeUndefined();
+  bot.readIsolation = true;
+  expect(sessionReasoningControl(ds)).toBeUndefined();
+});
+
+it('Claude does not treat a warm reattach init preference as proof of live effort', () => {
+  const { ds } = fixture('claude-code');
+  ds.activeReasoningEffort = undefined;
+  expect(sessionReasoningControl(ds)).toMatchObject({ selected: 'high', pending: true });
+  ds.activeReasoningEffort = 'high';
+  expect(sessionReasoningControl(ds)).toMatchObject({ selected: 'high', pending: false });
+});
+
+it('Claude keeps a replacement model effort pending until that model is launched', () => {
+  const { ds } = fixture('claude-code');
+  const pin = { model: 'sonnet', source: 'card' as const, setBy: 'owner', setAt: new Date().toISOString() };
+  writeSessionModelPin(ds, pin, { compareAndSet: true });
+  expect(sessionReasoningControl(ds)).toMatchObject({ claude: { model: 'sonnet' }, selected: 'high', pending: true });
+  ds.session.model = 'sonnet';
+  ds.statuslineActiveModelStale = true;
+  expect(sessionReasoningControl(ds)?.pending).toBe(true);
+  ds.statuslineActiveModelStale = false;
+  ds.activeModel = 'claude-sonnet-5';
+  expect(sessionReasoningControl(ds)?.pending).toBe(false);
+});
+
+it('Claude card model and effort writes reject a replaced worker or a newer pin', () => {
+  const { ds } = fixture('claude-code');
+  const pin = { model: 'sonnet', source: 'card' as const, setBy: 'owner', setAt: new Date().toISOString() };
+  const stale = { ...ds, session: structuredClone(ds.session) };
+  store.updateSession({ ...ds.session, workerGeneration: 2, cliSessionId: 'replacement' });
+  expect(() => writeSessionModelPin(stale, pin, { compareAndSet: true })).toThrow('session_model_changed');
+  expect(() => setSessionReasoningEffort(stale, 'medium')).toThrow('session_effort_changed');
+  const current = { ...ds, workerGeneration: 2, session: structuredClone(store.getOwnedSession(ds.session.sessionId)!) };
+  writeSessionModelPin(current, pin, { compareAndSet: true });
+  expect(() => writeSessionModelPin(stale, undefined, { compareAndSet: true })).toThrow('model_pin_changed');
+  expect(store.getOwnedSession(ds.session.sessionId)?.modelPin).toEqual(pin);
+});
+
+it('Claude restart and cold resume both use a resolved CLI snapshot effort', () => {
+  const { ds } = fixture('claude-code');
+  delete ds.session.modelPin;
+  delete ds.session.reasoningEffort;
+  ds.session.cliLaunchSnapshot = { state: 'resolved', cliId: 'claude-code', reasoningEffort: 'medium', startupCommands: [] };
+  store.updateSession(ds.session, { modelPinWrite: true });
+  expect(latestPinEffortForRespawn(ds)).toEqual({ reasoningEffort: 'medium' });
+  expect(__testOnly_sessionAgentConfig({ ...ds, worker: null }, bot).reasoningEffort).toBe('medium');
+});
+
+it('Claude does not copy a model pin effort onto a case-distinct gateway ID', () => {
+  const { ds } = fixture('claude-code');
+  const pin = { model: 'gateway/Alpha', effort: 'max' as const, source: 'card' as const, setBy: 'owner', setAt: new Date().toISOString() };
+  writeSessionModelPin(ds, pin, { compareAndSet: true });
+  expect(latestPinEffortForRespawn({ ...ds, spawnModelOverride: 'gateway/alpha' })).toEqual({ reasoningEffort: 'high' });
+  writeSessionModelPin(ds, { ...pin, model: 'gateway/alpha', effort: undefined }, { compareAndSet: true });
+  expect(ds.session.modelPin.effort).toBeUndefined();
+  expect(latestPinEffortForRespawn(ds)).toEqual({ reasoningEffort: 'high' });
+});
+
+it('Claude non-CAS modelpin retains effort only for the exact-case model ID', () => {
+  const { ds } = fixture('claude-code');
+  const pin = { model: 'gateway/Alpha', effort: 'max' as const, source: 'command' as const, setBy: 'owner', setAt: new Date().toISOString() };
+  writeSessionModelPin(ds, pin);
+  writeSessionModelPin(ds, { ...pin, effort: undefined });
+  expect(ds.session.modelPin.effort).toBe('max');
+
+  writeSessionModelPin(ds, { ...pin, model: 'gateway/alpha', effort: undefined });
+  expect(ds.session.modelPin.effort).toBeUndefined();
+  expect(store.getOwnedSession(ds.session.sessionId)?.modelPin?.effort).toBeUndefined();
+  expect(latestPinEffortForRespawn(ds)).toEqual({ reasoningEffort: 'high' });
+});
+
+it('Claude card uses the live worker policy on restart and the bot policy on cold resume', () => {
+  const { ds } = fixture('claude-code');
+  const key = 'CLAUDE_CODE_EFFORT_LEVEL';
+  vi.stubEnv(key, 'auto');
+  expect(sessionReasoningControl(ds)?.claude?.disabledBy).toBe('env');
+  bot.envPolicy = { mode: 'strict' };
+  expect(sessionReasoningControl(ds)?.claude?.disabledBy).toBe('env');
+  ds.worker = null;
+  ds.session.suspendedColdResume = true;
+  expect(sessionReasoningControl(ds)?.claude?.disabledBy).toBeUndefined();
+  bot.envPolicy = { mode: 'strict', inherit: [key] };
+  expect(sessionReasoningControl(ds)?.claude?.disabledBy).toBe('env');
+  bot.envUnset = [key];
+  expect(sessionReasoningControl(ds)?.claude?.disabledBy).toBeUndefined();
+});
+
+it.each([true, false])('Claude omits incompatible launch effort while keeping the saved choice (/cli=%s)', viaCli => {
+  const { ds } = fixture('claude-code');
+  delete ds.session.modelPin;
+  if (viaCli) ds.session.cliLaunchSnapshot = { state: 'resolved', cliId: 'claude-code', reasoningEffort: 'high', startupCommands: [] };
+  store.updateSession(ds.session, { modelPinWrite: true });
+  expect(setSessionReasoningEffort(ds, 'max')).toBe('saved');
+  bot.model = 'haiku';
+  expect(latestPinEffortForRespawn(ds)).toEqual({ reasoningEffort: null });
+  const launch = __testOnly_sessionAgentConfig({ ...ds, worker: null }, bot);
+  expect(launch).toMatchObject({ model: 'haiku', reasoningEffort: undefined });
+  expect(store.getOwnedSession(ds.session.sessionId)?.reasoningEffort).toBe('max');
+  bot.model = 'opus';
+  expect(__testOnly_sessionAgentConfig({ ...ds, worker: null }, bot).reasoningEffort).toBe('max');
+});
+
+it('Claude card offers effort for the next launch model and excludes unsupported managed runtimes', () => {
+  const { ds } = fixture('claude-code');
+  expect(sessionReasoningControl(ds)?.choices).toContain('xhigh');
+  expect(sessionReasoningControl({ ...ds, activeModel: 'claude-haiku-4-5-20251001' })?.pending).toBe(true);
+  const haiku = { ...ds, session: { ...ds.session, modelPin: { ...ds.session.modelPin, model: 'haiku' } } };
+  expect(supportsClaudeSessionSettings(haiku)).toBe(true);
+  expect(sessionReasoningControl(haiku)).toBeUndefined();
+  for (const blocked of [{ wrapperCli: 'wrapper claude' }, { sandbox: true }, { adoptMode: true },
+    { readIsolation: true }, { backendType: 'riff' }]) {
+    expect(sessionReasoningControl({ ...ds, initConfig: { ...ds.initConfig, ...blocked } })).toBeUndefined();
+  }
+});
+
 it('receipt-confirmed Codex /effort persists pin and restart/cold restore use the newer effort', async () => {
   const { ds, worker } = fixture();
   const result = updateCodexCliEffort(ds, 'low', 1000, () => true, { source: 'command', setBy: 'owner' }); receipt(worker);
@@ -59,6 +253,16 @@ it('receipt-confirmed Codex /effort persists pin and restart/cold restore use th
   expect(worker.send.mock.calls.at(-1)[0]).toMatchObject({ type: 'restart', model, reasoningEffort: 'low' });
   store.init(app); const row = store.getOwnedSession(ds.session.sessionId)!;
   expect(__testOnly_sessionAgentConfig({ ...ds, worker: null, session: row }, bot).reasoningEffort).toBe('low');
+});
+it('admits a Codex TUI in an hc terminal to the worker effort menu, but not one in zmx', async () => {
+  const { ds, worker } = fixture(); ds.initConfig.backendType = 'hc';
+  const result = updateCodexCliEffort(ds, 'low', 1000);
+  expect(worker.send.mock.calls.at(-1)?.[0]).toMatchObject({ type: 'codex_cli_effort' });
+  receipt(worker);
+  expect(await result).toMatchObject({ status: 'future_only' });
+  worker.send.mockClear(); ds.initConfig.backendType = 'zmx';
+  expect(await updateCodexCliEffort(ds, 'medium', 1000)).toEqual({ status: 'unavailable', reason: 'cli_menu_unavailable' });
+  expect(worker.send).not.toHaveBeenCalled();
 });
 it.each(['codex', 'codex-app'])('a failed %s receipt write rolls back session, pin and launch snapshot together', async cliId => {
   const { ds, worker } = fixture(cliId); const before = structuredClone(ds.session.modelPin);
@@ -116,6 +320,23 @@ it('the actual /effort command rechecks operator permission before committing it
   expect(worker.send.mock.calls[0][0].type).toBe('codex_cli_effort');
   allowed = false; receipt(worker); await pending;
   expect(ds.session.modelPin.effort).toBe('high'); expect(store.getOwnedSession(ds.session.sessionId)?.modelPin?.effort).toBe('high');
+});
+
+it.each([false, true])('the /effort reply distinguishes shared ownership from a temporarily unavailable menu (shared=%s)', async shared => {
+  const { handleCommand } = await import('../src/core/command-handler.js');
+  const { sessionKey } = await import('../src/core/types.js');
+  const { t } = await import('../src/i18n/index.js');
+  const dispatcher = await import('../src/im/lark/event-dispatcher.js');
+  vi.spyOn(dispatcher, 'canOperate').mockReturnValue(true);
+  const { ds, worker } = fixture();
+  if (shared) ds.session.existingAppServerEndpoint = 'ws://localhost:9912';
+  else ds.workerReady = false;
+  const root = ds.session.rootMessageId;
+  const reply = vi.fn(async () => 'reply');
+  const deps: any = { activeSessions: new Map([[sessionKey(root, app), ds]]), sessionReply: reply };
+  await handleCommand('/effort', root, { messageId: 'demo-command', senderId: 'owner', content: '/effort low', msgType: 'text' } as any, deps, app);
+  expect(reply.mock.calls[0]).toContain(t(shared ? 'cmd.effort.shared_adopt' : 'cmd.effort.cli_menu_unavailable', undefined, 'zh'));
+  expect(worker.send).not.toHaveBeenCalled();
 });
 
 it('a restart begun while the native setting is pending invalidates its late receipt', async () => {
@@ -262,6 +483,44 @@ it.each([
   expect(store.getOwnedSession(ds.session.sessionId)?.modelPin?.model).toBe(model);
   expect(writeSessionModelPin(ds, undefined)).toBe(true);
   expect(ds.session.modelPin).toBeUndefined();
+});
+
+it('keeps a remote Codex viewer from offering or changing the parked topic effort', async () => {
+  const { ds, worker } = fixture('codex');
+  ds.session.existingAppServerEndpoint = 'ws://localhost:9912';
+  store.updateSession(ds.session);
+  const before = store.getSessionFresh(ds.session.sessionId);
+  expect(sessionReasoningControl(ds)).toBeUndefined();
+  expect(setSessionReasoningEffort(ds, 'medium')).toBe('unsupported');
+  expect(await updateCodexCliEffort(ds, 'medium', 10)).toMatchObject({ status: 'unavailable' });
+  expect(worker.send).not.toHaveBeenCalled();
+  expect(store.getSessionFresh(ds.session.sessionId)).toEqual(before);
+});
+
+it.each(['codex-app', 'traex'])('%s keeps controls unavailable on a traditionally adopted pane', async cliId => {
+  const { ds, worker } = fixture(cliId);
+  ds.initConfig.adoptMode = true;
+  if (cliId === 'traex') {
+    ds.activeModel = 'gpt-5.4';
+    expect(setTopicReasoningEffort(ds, 'low')).toBe('unsupported');
+  } else {
+    expect(await updateCodexAppEffort(ds, 'low')).toMatchObject({ status: 'unavailable' });
+  }
+  expect(worker.send).not.toHaveBeenCalled();
+  expect(store.getSessionFresh(ds.session.sessionId)?.modelPin?.effort).toBe('high');
+});
+
+it.each(['codex', 'codex-app'])('%s discards a native receipt after the session is shared', async cliId => {
+  const { ds, worker } = fixture(cliId);
+  const update = cliId === 'codex' ? updateCodexCliEffort : updateCodexAppEffort;
+  const pending = update(ds, 'low', 1000);
+  ds.session.existingAppServerEndpoint = 'ws://localhost:9912';
+  store.updateSession(ds.session);
+  const before = store.getSessionFresh(ds.session.sessionId);
+  receipt(worker, cliId === 'codex' ? 'codex_cli_effort_result' : 'codex_app_effort_result');
+  expect(await pending).toEqual({ status: 'error' });
+  expect(ds.initConfig.reasoningEffort).toBe('high');
+  expect(store.getSessionFresh(ds.session.sessionId)).toEqual(before);
 });
 
 it('a pin already stored when a shared adopt begins stays on the row but is suspended from launch, view and respawn', () => {

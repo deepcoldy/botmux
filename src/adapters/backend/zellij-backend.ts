@@ -216,6 +216,12 @@ export class ZellijBackend implements SessionBackend {
         this.reattaching = false;
       }
     }
+    if (opts.expectedReattach !== undefined && this.reattaching !== opts.expectedReattach) {
+      throw new Error(
+        `zellij session ${this.sessionName} reattach outcome changed from ${opts.expectedReattach} to ${this.reattaching}; `
+        + 'refusing to launch with credential provisioning prepared for the other outcome',
+      );
+    }
     if (opts.strictEnv && this.reattaching && !opts.strictEnvReattach) throw new Error('Refusing unverified strict zellij reattach');
     logger.debug(
       `[zellij:${this.sessionName}] spawn ${this.reattaching ? 'reattach' : 'new'} ` +
@@ -433,6 +439,7 @@ export function tmuxKeyToBytes(key: string): string {
     End: '\x1b[F',
     PageUp: '\x1b[5~',
     PageDown: '\x1b[6~',
+    'M-Up': '\x1b[1;3A',
     'M-Enter': '\x1b\r',
   };
   if (key in named) return named[key]!;

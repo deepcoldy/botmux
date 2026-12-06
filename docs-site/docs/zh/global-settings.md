@@ -18,15 +18,50 @@
 |---|---|---|---|
 | 每天自动装新版 | 系统与维护 → 自动维护 → 自动更新 | `maintenance.autoUpdate` | 关 |
 | 装完新版自动重启 | 系统与维护 → 自动维护 → 自动重启 | `maintenance.autoRestart` | 关 |
+| 发现新版时私聊主机器人管理员 | 系统与维护 → 自动维护 → 新版私聊提醒 | `maintenance.notifyOnNewVersion` | 关 |
 | 定时关掉长期不用的会话 | 通用设置 → 定时任务 → 定时自动清理空闲会话 | `sessionCleanup` | 关 |
 | 机器过载时收到私信 | 通用设置 → 机器过载告警 | `hostOverloadAlert` | 关 |
 | 定时任务按某个时区算 | 通用设置 → 定时任务 → 时区 | `scheduleTimeZone` | 跟随主机 |
 | `/g` 建的群自动加前缀 | 通用设置 → 群聊创建 | `groupNamePrefix` | 不加 |
+| Codex 桌面的自动会话标题加前缀 | [仅配置文件](#codex-app-title-prefix) | `codexAppTitlePrefix` | 不加 |
 | 选仓卡里不显示 worktree | 通用设置 → 仓库选择 | `repoPickerMode` | 仓库 + worktree |
 | 新建的 worktree 放到大数据盘 | 通用设置 → Worktree | `worktreeRoot` | 建在主仓库旁边 |
 | 模型服务临时出错时让 Claude 自动接着做 | 通用设置 → 暂态故障自动续跑 | `providerRecovery` | 关 |
 | 下载新版走代理 | 系统与维护 → 自动维护 → GitHub 下载代理 | `httpProxy` | 不设 |
 | `/login` 授权后不用手动粘贴链接 | 通用设置 → 访问权限 → OAuth 回调基址 | `oauthRedirectBase` | 不设 |
+| 自定义飞书 / Lark OpenAPI 网关 | 通用设置 → OpenAPI 基址 | `larkOpenApiBaseUrls` | 官方公网地址 |
+
+## 自定义 OpenAPI 基址
+
+企业内网网关、私有化部署或自定义反向代理可以按品牌分别配置 OpenAPI 基址。Feishu 与 Lark **严格隔离**：设置其中一个品牌不会改变另一个品牌的 Bot。
+
+- Dashboard：「通用设置 → OpenAPI 基址」分别编辑 Feishu / Lark，留空表示不设置用户全局覆盖。
+- CLI：
+
+```bash
+botmux lark-openapi set feishu https://open-api.example.com
+botmux lark-openapi show
+botmux lark-openapi clear feishu
+```
+
+- 配置文件（保留其它已有字段）：
+
+```json
+{
+  "larkOpenApiBaseUrls": {
+    "feishu": "https://open-api.example.com",
+    "lark": "https://open-api.example.com"
+  }
+}
+```
+
+完整优先级从高到低为：单 Bot `bots.json` 的 `openApiBaseUrl` → 品牌环境变量 `BOTMUX_FEISHU_OPEN_API_BASE_URL` / `BOTMUX_LARK_OPEN_API_BASE_URL` → 用户 `config.json` 的 `larkOpenApiBaseUrls[brand]` → 绑定平台下发的默认值 → 官方默认 `https://open.feishu.cn` / `https://open.larksuite.com`。
+
+基址只接受 origin：通常必须使用 HTTPS；仅 `127.0.0.1`、`localhost`、`[::1]` 允许 HTTP。自动去掉末尾 `/`，拒绝用户信息、路径、query、fragment、空白和控制字符。Dashboard 与 CLI 写入会拒绝非法值；手改文件或环境变量中的非法值只告警一次并回退，不会阻止 daemon 启动。
+
+保存后，在线 daemon 会立即替换 SDK Client / uploadClient 并重建 WSClient 长连接，**无需重启，也不会中断 worker、tmux 或正在运行的会话**。CLI 写入和平台下发会 best-effort 广播；手改配置或通知失败由 daemon 的 30 秒周期核对兜底。`NO_PROXY` / `HTTPS_PROXY` 会按新域名重新计算。
+
+平台默认值独立缓存于 `~/.botmux/data/platform-client-defaults.json`，绝不覆写用户 `config.json`。平台下发空值、收到 `unbound` 或执行 `botmux unbind` 时会清理缓存并热切回用户配置或官方默认。开放平台网页控制台、`accounts.*` 与 `applink.*` 始终使用官方域名，不随 OpenAPI 基址改变。
 
 ## 自动更新与自动重启
 
@@ -48,11 +83,29 @@
 }
 ```
 
+### 新版私聊提醒 {#version-notifications}
+
+「新版私聊提醒」默认关闭，可在 Dashboard 的自动维护设置或飞书 `/dashboard settings` 设置卡中开启。对应配置为 `"maintenance": { "notifyOnNewVersion": true }`。
+
+开启后每小时检查一次新版本，只由主机器人私聊它解析出的主管理员；不会逐个通知其它机器人。它与自动更新、自动重启和重启报告相互独立，只查询版本并提醒，不会安装更新。关闭时不会查询版本或发送提醒。投递、去重和失败重试细节见[版本通知](https://github.com/deepcoldy/botmux/blob/master/docs/version-notifications.md)。
+
 ### 自动升级会话里的 Codex
 
 位置：通用设置 → 实验性配置 → 自动升级会话 Codex 版本。实验功能，默认关。
 
 打开后，本机装了新版 Codex，正在用的 Codex 会话会在**安全空闲时**换成新版进程，并接回原来的会话，不会额外发起一次对话。有后台任务、或者判断不了是否安全的会话会先等等再升。开关立即生效。
+
+## Codex App 会话标题前缀 {#codex-app-title-prefix}
+
+Botmux 用首条有效任务的正文给新建的 `codex-app` 会话命名。要在 Codex 桌面里一眼认出这些会话，在 `~/.botmux/config.json` 顶层加入（保留已有设置）：
+
+```json
+{
+  "codexAppTitlePrefix": "botmux："
+}
+```
+
+例如，首条任务是「排查图片上传报错」，标题就会是 `botmux：排查图片上传报错`。空格和分隔符按配置保留；前缀最多 24 个 Unicode 码点，整个标题最多 48 个。省略或留空就不加前缀。只影响本机所有 `codex-app` Bot 后续新建会话的自动标题，不改旧会话、已有标题、其他 CLI 或飞书群名。
 
 ## 定时清理空闲会话
 
@@ -141,6 +194,8 @@ botmux worker-budget unset                           # 清掉自定义，回到�
 - **`/g` 群名前缀**（通用设置 → 群聊创建，`groupNamePrefix`）：用 `/group` 或 `/g` 建群时，群名前面自动加上这段文字，例如 `AI讨论·`。别的建群方式不加。清空保存就关掉，最多约 2 秒生效。详见[一键新建会话群](/group)。
 - **仓库选择卡模式**（通用设置 → 仓库选择，`repoPickerMode`）：`all`（默认，仓库和它的 worktree 都列出来）或 `repos`（只列主仓库）。选了 `repos` 后，直接写 `/repo <worktree 路径>` 仍然能进 worktree。
 - **worktree 存放目录**（通用设置 → Worktree，`worktreeRoot`）：botmux 新建的 worktree 放到这个目录下，例如 `/data00/worktrees`，适合系统盘小、另有大数据盘的机器。目录下按主仓库所在路径分层：`/root/iserver/botmux` 的 worktree 会建成 `/data00/worktrees/root/iserver/botmux-wt-…`，所以不同位置的同名仓库不会冲突。填一个已存在、可写的目录的绝对路径（可以 `~/` 开头）。只影响之后新建的 worktree，已有的留在原处照常使用，之后再换目录也不影响。这个目录之后若不存在或不可写（比如数据盘没挂上、被重新挂成只读），新 worktree 会临时建回主仓库旁边，并在日志里告警。清空保存就恢复为建在主仓库旁边，最多约 2 秒生效。
+
+已记录路径的 `/tw`、`/repo wt` 和已删除工作树的恢复会保留原位置。如果路径位于当前配置的 `worktreeRoot` 下，而该目录已消失或不可写，请先恢复磁盘，再重试。Botmux 用目录是否存在且可写判断可用性。若直接把挂载点设为根目录，卸载后留下的可写空目录也会通过检查。将 `worktreeRoot` 设为数据盘上的子目录，例如 `/data00/worktrees`，并确保卸载后这个子目录消失。
 
 ## 暂态故障自动续跑 {#provider-recovery}
 

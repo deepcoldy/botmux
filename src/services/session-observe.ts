@@ -1,3 +1,5 @@
+import { normalizeSessionWaiting, type SessionWaiting } from '../core/session-wait-state.js';
+
 // Canonical worker/session observe projection.
 //
 // The `botmux observe` CLI uses this shape as the single, machine-readable fact
@@ -58,7 +60,10 @@ export type ObserveProbeStatus =
   | 'unauthorized'
   | 'unreachable'
   | 'not_found'
-  | 'daemon_offline';
+  | 'daemon_offline'
+  /** 指定的 Bot 不在本机 bots.json 里（多半在 federation 的另一台机器上）。
+   *  本机观察不到它，不代表它离线。 */
+  | 'not_hosted_here';
 
 export interface ObserveProbe {
   status: ObserveProbeStatus;
@@ -72,8 +77,8 @@ export interface ObserveProbe {
  *  - `usedTokens`: prompt size of the LATEST request (not a cumulative total).
  *  - `windowTokens`: the CLI's own reported window; null when unknown.
  *  - `compactions`: how many times the context was compacted; null = unknown.
- *  - `measuredAt`: epoch ms of the transcript entry `usedTokens` came from.
- *  - `source`: 'claude-transcript' | 'codex-rollout'. */
+ *  - `measuredAt`: epoch ms of the native measurement (or file-mtime bound).
+ *  - `source`: 'claude-transcript' | 'codex-rollout' | 'atomcode-index' | 'qoder-jsonl'. */
 export interface ObserveContext {
   usedTokens: number;
   windowTokens: number | null;
@@ -101,6 +106,7 @@ export interface ObserveTask {
 }
 
 export interface ObserveSession {
+  waiting?: SessionWaiting;
   executionActivity?: ExecutionActivity;
   schemaVersion: typeof OBSERVE_SCHEMA_VERSION;
   observedAt: number;
@@ -136,6 +142,13 @@ export interface ObserveSession {
   turn: ObserveTurn;
   phase: ObservePhase;
   queued: ObserveQueued;
+  /** True only while an active/dormant session holds an unsettled durable
+   *  queued-activation journal awaiting adapter submission ACK. Omitted when
+   *  inactive, closed, or probe failed. */
+  queuedActivationPending?: boolean;
+  /** Count of same-anchor turns currently buffered behind the queued-activation
+   *  gate. Omitted when 0, closed, or probe failed. */
+  queuedActivationTailCount?: number;
   pendingRepo?: boolean;
   tuiPromptActive?: boolean;
   attention?: { kind: string; reason: string; at: number };
@@ -159,6 +172,8 @@ export interface ObserveSession {
   /** Present only when requested (`--include-task`) and the daemon answered
    *  with a known runtime status. */
   task?: ObserveTask;
+  /** Opt-in only; never included in the raw session row or a bulk listing. */
+  terminalTail?: { status: 'ok'; lines: string[] } | { status: 'unavailable' };
   rawStatus?: string;
   raw?: unknown;
 }
@@ -344,8 +359,20 @@ export function normalizeSessionRow(
     closed,
   };
 
+  if (hasRuntimeFacts && closed !== true) {
+    if (row.queuedActivationPending === true) observe.queuedActivationPending = true;
+    if (typeof row.queuedActivationTailCount === 'number'
+      && Number.isInteger(row.queuedActivationTailCount)
+      && row.queuedActivationTailCount > 0) {
+      observe.queuedActivationTailCount = row.queuedActivationTailCount;
+    }
+  }
   if (hasRuntimeFacts && typeof row.pendingRepo === 'boolean') observe.pendingRepo = row.pendingRepo;
   if (hasRuntimeFacts && typeof row.tuiPromptActive === 'boolean') observe.tuiPromptActive = row.tuiPromptActive;
+  if (hasKnownStatus && status !== 'closed') {
+    const waiting = normalizeSessionWaiting(row.waiting, options.observedAt);
+    if (waiting) observe.waiting = waiting;
+  }
   if (hasRuntimeFacts && row.agentAttention && typeof row.agentAttention === 'object') {
     const att = row.agentAttention as { kind?: unknown; reason?: unknown; at?: unknown };
     if (typeof att.kind === 'string' && typeof att.reason === 'string' && typeof att.at === 'number') {
@@ -390,6 +417,7 @@ export function normalizeSessionRow(
 }
 
 export interface RawSessionRow {
+  waiting?: unknown;
   executionActivity?: unknown;
   sessionId?: unknown;
   larkAppId?: unknown;
@@ -413,6 +441,8 @@ export interface RawSessionRow {
   adoptCliPid?: unknown;
   adopt?: unknown;
   queued?: unknown;
+  queuedActivationPending?: unknown;
+  queuedActivationTailCount?: unknown;
   pendingRepo?: unknown;
   tuiPromptActive?: unknown;
   agentAttention?: unknown;

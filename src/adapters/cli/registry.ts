@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { locateExecutable } from '../../utils/executable.js';
 import type { CliAdapter, CliId, StructuredBridgeSpec } from './types.js';
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
@@ -20,6 +20,7 @@ import { createOpenCode2Adapter } from './opencode2.js';
 import { createMiMoCodeAdapter } from './mimocode.js';
 import { createAntigravityAdapter, antigravityBridgeSpec } from './antigravity.js';
 import { createAntigravityAcpAdapter } from './antigravity-acp.js';
+import { antigravityTransport } from '../../services/antigravity-transport.js';
 import { createMtrAdapter } from './mtr.js';
 import { createHermesAdapter } from './hermes.js';
 import { createMiraAdapter } from './mira.js';
@@ -42,6 +43,10 @@ import { createMinimaxAdapter } from './minimax.js';
 import { createRemoteRunnerAdapter } from './remote-runner.js';
 import { createZcodeAdapter } from './zcode.js';
 import { createDoubaoAdapter, doubaoBridgeSpec } from './doubao.js';
+import { codebuddyBridgeSpec, createCodebuddyAdapter } from './codebuddy.js';
+import { createNcaAdapter, ncaBridgeSpec } from './nca.js';
+import { createAtomcodeAdapter } from './atomcode.js';
+import { createQodercliAdapter } from './qodercli.js';
 import { retiredCli, retiredCliNotice } from './retired-cli.js';
 
 /**
@@ -102,6 +107,13 @@ const RAW_CLI_EXECUTABLES: Readonly<Record<CliId, string | undefined>> = {
   zcode: 'zcode',
   // npm launcher (`scripts/run.cjs`) that execs the native runtime.
   doubao: 'doubao',
+  nca: 'nca',
+  // AtomCode — native ACP over stdio, wrapped by atomcode-runner.
+  atomcode: 'atomcode',
+  // npm `@tencent-ai/codebuddy-code`; `cbc` is the same binary's short name.
+  codebuddy: 'codebuddy',
+  // Qoder CLI — native ACP over stdio, wrapped by qoder-runner.
+  qodercli: 'qodercli',
 };
 
 /**
@@ -171,6 +183,10 @@ const CLI_SHORT_ALIASES: Readonly<Record<CliId, readonly string[]>> = {
   codem: [],
   zcode: [],
   doubao: [],
+  nca: [],
+  atomcode: [],
+  codebuddy: ['cbc'],
+  qodercli: ['qoder'],
 };
 
 /** Every non-id name of each CLI: its program name, then its short aliases. */
@@ -350,31 +366,18 @@ export async function resolveCommandAsync(
   return { resolved: cmd, inconclusive };
 }
 
-/**
- * `resolveCommand` + realpath — use this for any path that will be handed to a
- * SPAWNER (a runner's `--*-bin` argv, or anything the adapter execs itself).
- *
- * WHY: `resolveCommand` returns the entry as found on PATH, which is commonly a
- * symlink — `~/.local/bin/codex` → `~/.codex/packages/standalone/current/bin/codex`
- * → a versioned release dir (two hops, and the middle `current` re-points on every
- * upgrade). The file sandbox authorizes `dirname(canonical(p))` (see worker.ts's
- * `execDirs`), so a spawn against the ORIGINAL symlink path ENOENTs inside the
- * sandbox and the second-stage process crash-loops. Canonicalizing here makes the
- * spawned path identical to the one the sandbox authorized.
- *
- * NOT needed for `resolvedBin` alone: the worker canonicalizes that itself on both
- * the authorization side and the spawn side. The bug only appears where an adapter
- * passes a path THROUGH to something else that execs it — which is why this is a
- * shared helper rather than folded into `resolveCommand` (that would also rewrite
- * the many display/probe call sites, where the user-facing PATH entry is the more
- * useful string).
- *
- * Falls back to the non-canonical path when realpath fails (binary genuinely
- * absent) so the failure surfaces as the same unmasked ENOENT as before.
- */
+/** Canonical filesystem identity for install inspection and security checks.
+ * Do not use as a spawn target: dispatchers can depend on the entry name or
+ * directory. Launch via resolveCommandEntry; sandboxes must expose its links. */
 export function resolveCommandReal(cmd: string): string {
   const resolved = resolveCommand(cmd);
   try { return realpathSync(resolved); } catch { return resolved; }
+}
+
+/** Executable entry for spawning/probing, retaining symlinks and argv[0]. */
+export function resolveCommandEntry(cmd: string): string {
+  const entry = resolveCommand(cmd);
+  return isExecutablePathReference(entry) ? resolve(entry) : entry;
 }
 
 /**
@@ -417,7 +420,7 @@ export async function createCliAdapter(id: CliId, pathOverride?: string, opts?: 
   return adapter;
 }
 
-export { createClaudeCodeAdapter, createSeedAdapter, createRelayAdapter, createAidenAdapter, createCocoAdapter, createCodexAdapter, createCodexAppAdapter, createCursorAdapter, createGeniusAdapter, createOpenCodeAdapter, createOpenCode2Adapter, createMiMoCodeAdapter, createAntigravityAdapter, createMtrAdapter, createHermesAdapter, createMiraAdapter, createMirAdapter, createTraexAdapter, createPiAdapter, createCopilotAdapter, createOhMyPiAdapter, createEbsdAdapter, createKimiAdapter, createCodemAdapter, createGrokAdapter, createKiroCliAdapter, createRiffAdapter, createReasonixAdapter, createDshAdapter, createDshTuiAdapter, createMojoAdapter, createMinimaxAdapter, createRemoteRunnerAdapter, createZcodeAdapter, createDoubaoAdapter };
+export { createClaudeCodeAdapter, createSeedAdapter, createRelayAdapter, createAidenAdapter, createCocoAdapter, createCodexAdapter, createCodexAppAdapter, createCursorAdapter, createGeniusAdapter, createOpenCodeAdapter, createOpenCode2Adapter, createMiMoCodeAdapter, createAntigravityAdapter, createMtrAdapter, createHermesAdapter, createMiraAdapter, createMirAdapter, createTraexAdapter, createPiAdapter, createCopilotAdapter, createOhMyPiAdapter, createEbsdAdapter, createKimiAdapter, createCodemAdapter, createGrokAdapter, createKiroCliAdapter, createRiffAdapter, createReasonixAdapter, createDshAdapter, createDshTuiAdapter, createMojoAdapter, createMinimaxAdapter, createRemoteRunnerAdapter, createZcodeAdapter, createDoubaoAdapter, createNcaAdapter, createAtomcodeAdapter, createCodebuddyAdapter, createQodercliAdapter };
 
 /** The CLI id a session actually runs with.
  *
@@ -473,11 +476,38 @@ export function createCliAdapterSync(id: CliId, pathOverride?: string, opts?: Cl
     case 'remote-runner': return createRemoteRunnerAdapter(pathOverride);
     case 'zcode': return createZcodeAdapter(pathOverride);
     case 'doubao': return createDoubaoAdapter(pathOverride);
+    case 'nca': return createNcaAdapter(pathOverride);
+    case 'atomcode': return createAtomcodeAdapter(pathOverride);
+    case 'codebuddy': return createCodebuddyAdapter(pathOverride);
+    case 'qodercli': return createQodercliAdapter(pathOverride);
     default:
       // A session persisted on a removed CLI (e.g. switched with `/cli gemini`)
       // fails with the migration notice, not a bare "unknown adapter".
       if (retiredCli(id)) throw new Error(retiredCliNotice(id));
       throw new Error(`Unknown CLI adapter: ${id}`);
+  }
+}
+
+/** Whether a CLI adapter exposes a reliable turn-terminal contract under the
+ *  effective launch environment (for example, Antigravity only provides one
+ *  when `AGY_BOTMUX_TRANSPORT=acp`). Fails closed on unknown CLIs or invalid
+ *  transport values. */
+export function cliAdapterHasReliableTurnTerminal(
+  cliId: string | undefined,
+  cliPathOverride?: string,
+  env?: Readonly<Record<string, string>>,
+): boolean {
+  if (!cliId) return false;
+  try {
+    const normalized = cliId.toLowerCase() as CliId;
+    const agyTransport = normalized === 'antigravity' ? antigravityTransport(env) : undefined;
+    return createCliAdapterSync(
+      normalized,
+      cliPathOverride,
+      agyTransport ? { antigravityTransport: agyTransport } : undefined,
+    ).reliableTurnTerminal === true;
+  } catch {
+    return false;
   }
 }
 
@@ -504,6 +534,8 @@ export function bridgeSpecFor(cliId: string | undefined): StructuredBridgeSpec |
     case 'ebsd': return ebsdBridgeSpec;
     case 'grok': return grokBridgeSpec;
     case 'doubao': return doubaoBridgeSpec;
+    case 'nca': return ncaBridgeSpec;
+    case 'codebuddy': return codebuddyBridgeSpec;
     default: return undefined;
   }
 }

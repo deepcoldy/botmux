@@ -131,6 +131,14 @@ const CONSUMERS: Record<string, Rule> = {
       + 'replays the residual.',
     count: 2,
   },
+  'core/dashboard-ipc-server.ts::stop::closeSession': {
+    category: 'infrastructure',
+    why: 'The administrative capacity route reuses closeSession with its exact token; it returns the whole refused/residual outcome and occupied snapshot, never an accounting reset.',
+  },
+  'core/worker-pool.ts::work::closeSession': {
+    category: 'infrastructure',
+    why: 'The administrative stop wrapper retains refusal/residual and timeout outcomes, releases only the captured token after independently confirmed teardown, and returns the complete close result.',
+  },
   'core/dashboard-ipc-server.ts::closeCurrentGeneration::closeSession': {
     category: 'infrastructure',
     why: 'The close route returns the complete refusal/residual result unchanged; this wrapper only captures the pool-selected generation release ticket.',
@@ -141,6 +149,11 @@ const CONSUMERS: Record<string, Rule> = {
     category: 'background',
     why: 'The chat was disbanded or the bot was removed, so there is no surface left to report to; '
       + 'a refusal or residual is logged per session and never counted as closed.',
+  },
+  'core/dashboard-ipc-server.ts::closeSessionsOfReplacedAgent::closeCliMismatchedSessionsForBot': {
+    category: 'background',
+    why: 'Native gateway core profile route: the gateway has no surface for the sweep, so the '
+      + 'closed / residual / failed counts are logged, and the sweep logs each refusal and residual.',
   },
   'core/session-manager.ts::closeActiveSessionIfCliMismatch::closeSession': {
     category: 'background',
@@ -174,7 +187,7 @@ const CONSUMERS: Record<string, Rule> = {
     category: 'background',
     why: 'Scheduled-run teardown; a refusal leaves the row active and is logged by '
       + 'closeSession itself. No user surface at schedule time.',
-    count: 2,
+    count: 4,
   },
   'core/session-manager.ts::deliverOwnerBatchTurn::closeSession': {
     category: 'background',
@@ -213,7 +226,10 @@ const CONSUMERS: Record<string, Rule> = {
     category: 'background',
     why: 'Loser cleanup on an idempotency race; wrapper logs both.',
   },
-  'core/trigger-session.ts::triggerSessionTurnAdmitted::closeSessionForBackgroundCleanup': {
+  // PR #4055 split this function: the webhook-credential wrapper keeps the name
+  // triggerSessionTurnAdmitted, while the former admission/dispatch body (and
+  // these four close call sites) was renamed dispatchSessionTurn.
+  'core/trigger-session.ts::dispatchSessionTurn::closeSessionForBackgroundCleanup': {
     category: 'background',
     why: 'Admission failure cleanup; wrapper logs both.',
     count: 4,
@@ -240,14 +256,7 @@ const CONSUMERS: Record<string, Rule> = {
     why: 'Assistant-mode owner left / mode enabled: stops workers that cannot be suspended; '
       + 'no UI is waiting, the wrapper logs refusal and residual.',
   },
-  'daemon.ts::closePatrolSession::closeSessionForBackgroundCleanup': {
-    category: 'background',
-    why: 'Group-secretary patrol cleanup: only a session the patrol itself created, '
-      + 'with no human activity during the round, is closed after its ledger is written; '
-      + 'nobody is waiting on it, the wrapper logs refusal and residual, and the next '
-      + 'patrol re-opens a fresh session from the ledger.',
-  },
-  'daemon.ts::handleThreadReplyAdmitted::closeSession': {
+  'daemon.ts::handleThreadReplyAdmittedInner::closeSession': {
     category: 'user_surface',
     why: '`@session fresh` (dispatch --into --session-mode fresh) on a live topic session: a refusal '
       + 'keeps the session and replies error + remote taskId in the topic; a residual is replied with '
@@ -257,6 +266,13 @@ const CONSUMERS: Record<string, Rule> = {
     category: 'background',
     why: 'Deferred-schedule settlement injection: settlement returns close_refused '
       + 'rather than closed.',
+  },
+  'daemon.ts::close::closeSessionForBackgroundCleanup': {
+    category: 'background',
+    why: 'Group-idle close sweeper callback: closes an idle group Session through the '
+      + 'background cleanup wrapper and syncs the closed canonical Session; close failures '
+      + 'and canonical-replaced skips are logged, and the result returns to the single-flight sweeper.',
+    count: 1,
   },
   'daemon.ts::closeSession::closeSession': {
     category: 'infrastructure',
@@ -277,6 +293,12 @@ const CONSUMERS: Record<string, Rule> = {
     category: 'background',
     why: 'Authenticated dispatch-launch cancel has no direct UI surface; the '
       + 'background wrapper logs any refusal or residual remote session.',
+  },
+  'daemon.ts::startDaemon::closeSessionForBackgroundCleanup': {
+    category: 'background',
+    why: 'Operator cancellation closes only disposable scheduled-only pre-ready '
+      + 'sessions; retained human sessions use exact queue cancellation and resume. '
+      + 'The background wrapper logs refusal and residual.',
   },
   'daemon.ts::failCloseIdempotentTurnIfConvergenceWriteFailed::runIdempotencyFailClose': {
     category: 'background',
@@ -308,6 +330,15 @@ const CONSUMERS: Record<string, Rule> = {
   'daemon.ts::retireVcMeetingCodexAppDispatchAfterBackingMissing::closeCliMismatchedSessionsForBot': {
     category: 'background',
     why: 'VC retire path resweep; the sweep counts residual and failed.',
+  },
+  'daemon.ts::terminalizeOrphanSession::closeSession': {
+    category: 'background',
+    why: 'Orphan-reconciliation terminalization runs only after the provider '
+      + 'authoritatively proves the remote lineage is gone (missing-remote proof), so '
+      + 'there is no residual remote session; closeSession failures return {ok:false} and '
+      + 'the remote control resolver settles the control as not_applied for retry while '
+      + 'the proof owner is abandoned/retried. The user-facing orphaned card is emitted '
+      + 'by the resolver through the control outbox, not by this close call itself.',
   },
 };
 
@@ -471,6 +502,16 @@ const RESPONSE_CONSUMERS: Record<string, ResponseRule> = {
     why: '/dismiss closes peer bots\' sessions in the group; residual is reported and keeps the group.',
     mustParse: true,
   },
+  'im/wecom/gateway/core-client.ts::close::close-route': {
+    why: 'WeCom reply-card close: a residual is logged and reported as not ok, so the '
+      + 'control intent stays uncertain and the Dashboard keeps the management lock.',
+    mustParse: true,
+  },
+  'im/wecom/gateway/command.ts::requestWecomCoreSessionAction::close-route': {
+    why: 'Dashboard host close/archive of a WeCom session: a residual is logged and '
+      + 'reported as not ok, so the Dashboard receives an uncertain result, not completed.',
+    mustParse: true,
+  },
   'core/dashboard-ipc-server.ts::<module>::close-route': {
     why: 'Serves the route; replays the residual on the closed-row fast path.',
     mustParse: false,
@@ -483,10 +524,15 @@ function expressionName(expression: ts.Expression): string | undefined {
   return undefined;
 }
 
+/** Calls that name a session action by a literal segment instead of a path:
+ * the CLI's IPC helper, and the native gateway contract's path builder
+ * (core/native-gateway-contract.ts). */
+const SESSION_ACTION_ROUTE_CALLEES = new Set(['postSessionCliIpc', 'nativeGatewaySessionActionPath']);
+
 /** True only for the immediate call that carries the close route. */
 function isCloseRouteCall(node: ts.CallExpression, sf: ts.SourceFile): boolean {
   const callee = expressionName(node.expression);
-  if (callee === 'postSessionCliIpc') {
+  if (callee && SESSION_ACTION_ROUTE_CALLEES.has(callee)) {
     return node.arguments.some(arg => ts.isStringLiteralLike(arg) && arg.text === 'close');
   }
   const routeTexts: string[] = [];
@@ -679,6 +725,16 @@ describe('close consumer matrix (call-site)', () => {
       { key: 'probe.ts::p::close-route', parses: true },
       { key: 'probe.ts::p::close-route', parses: true },
     ]);
+  });
+
+  it('counts a close built with the native gateway path builder, and only a close', () => {
+    const sites = responseCloseSitesIn(probe(
+      "import { nativeGatewaySessionActionPath } from './native-gateway-contract.js';\n"
+      + 'export async function p(port: number, id: string) {\n'
+      + "  await request(port, nativeGatewaySessionActionPath(id, 'close'), {});\n"
+      + "  await request(port, nativeGatewaySessionActionPath(id, 'prune'), {});\n}\n",
+    ), 'probe.ts');
+    expect(sites).toEqual([{ key: 'probe.ts::p::close-route', parses: false }]);
   });
 
   it('does NOT count a call written in a comment or a string', () => {

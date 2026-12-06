@@ -23,7 +23,11 @@ export type ClosedCardCleanupState =
   | { phase: 'running' }
   | { phase: 'result'; outcome: SessionWorktreeCleanupOutcome };
 
-function reasonLine(reason: SessionWorktreeBlockReason, loc: Locale): string {
+function reasonLine(reason: SessionWorktreeBlockReason, loc: Locale, hideWorkingDir: boolean): string {
+  // Raw diagnostic errors can embed host paths beyond the worktree directory.
+  if (hideWorkingDir && (reason.kind === 'sessions_unknown' || reason.kind === 'processes_unknown' || reason.kind === 'status_unknown')) {
+    return t('card.worktree_cleanup.check_failed_hidden_path', undefined, loc);
+  }
   switch (reason.kind) {
     case 'uncommitted': return t('card.worktree_cleanup.reason_uncommitted', { n: String(reason.count) }, loc);
     case 'unpushed': return t('card.worktree_cleanup.reason_unpushed', { n: String(reason.count) }, loc);
@@ -35,19 +39,19 @@ function reasonLine(reason: SessionWorktreeBlockReason, loc: Locale): string {
   }
 }
 
-function outcomeNote(outcome: SessionWorktreeCleanupOutcome, loc: Locale): string {
+function outcomeNote(outcome: SessionWorktreeCleanupOutcome, loc: Locale, hideWorkingDir: boolean): string {
   switch (outcome.status) {
-    case 'removed': return t('card.worktree_cleanup.removed', { path: outcome.dir, branch: outcome.branch }, loc);
+    case 'removed': return t(hideWorkingDir ? 'card.worktree_cleanup.removed_hidden_path' : 'card.worktree_cleanup.removed', { path: outcome.dir, branch: outcome.branch }, loc);
     case 'blocked': return [
-      t('card.worktree_cleanup.blocked', { path: outcome.dir }, loc),
-      ...outcome.reasons.map(reason => `- ${reasonLine(reason, loc)}`),
+      t(hideWorkingDir ? 'card.worktree_cleanup.blocked_hidden_path' : 'card.worktree_cleanup.blocked', { path: outcome.dir }, loc),
+      ...outcome.reasons.map(reason => `- ${reasonLine(reason, loc, hideWorkingDir)}`),
       t('card.worktree_cleanup.retry_hint', undefined, loc),
     ].join('\n');
-    case 'gone': return t('card.worktree_cleanup.gone', { path: outcome.dir }, loc);
+    case 'gone': return t(hideWorkingDir ? 'card.worktree_cleanup.gone_hidden_path' : 'card.worktree_cleanup.gone', { path: outcome.dir }, loc);
     case 'not_botmux': return t('card.worktree_cleanup.not_botmux', undefined, loc);
     case 'session_active': return t('card.worktree_cleanup.session_active', undefined, loc);
     case 'session_missing': return t('card.worktree_cleanup.session_missing', undefined, loc);
-    case 'failed': return t('card.worktree_cleanup.failed', { path: outcome.dir, error: outcome.error }, loc);
+    case 'failed': return t(hideWorkingDir ? 'card.worktree_cleanup.failed_hidden_path' : 'card.worktree_cleanup.failed', { path: outcome.dir, error: outcome.error }, loc);
   }
 }
 
@@ -60,11 +64,12 @@ export function closedCardWorktreeSection(
   state: ClosedCardCleanupState | undefined,
   offered: boolean,
   loc: Locale,
+  hideWorkingDir = false,
 ): ClosedCardWorktreeCleanup | undefined {
   if (!state) return offered ? { note: t('card.worktree_cleanup.offer', undefined, loc), button: true } : undefined;
   if (state.phase === 'running') return { note: t('card.worktree_cleanup.running', undefined, loc), button: false };
   const retryable = state.outcome.status === 'blocked' || state.outcome.status === 'failed';
-  return { note: outcomeNote(state.outcome, loc), button: retryable };
+  return { note: outcomeNote(state.outcome, loc, hideWorkingDir), button: retryable };
 }
 
 export interface SessionWorktreeCleanupActionDeps {

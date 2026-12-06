@@ -16,9 +16,13 @@ export function createHermesAdapter(pathOverride?: string): CliAdapter {
     id: 'hermes',
     get resolvedBin(): string { return (cachedBin ??= resolveCommand(rawBin)); },
 
-    buildArgs({ sessionId, resume, resumeSessionId, disableCliBypass }) {
+    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, disableCliBypass }) {
       const args: string[] = [];
-      if (resume) args.push('--resume', resumeSessionId ?? sessionId);
+      if (resume) {
+        const target = resumeSessionId ?? sessionId;
+        args.push('--resume', target);
+        onResumeTarget?.(target);
+      }
       if (!disableCliBypass) args.push('--yolo', '--accept-hooks');
       args.push('--pass-session-id');
       return args;

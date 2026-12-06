@@ -25,12 +25,13 @@ function build(options: {
   hidden?: StreamingCardButtonId[];
   terminal?: string;
   keysOpen?: boolean;
+  usage?: any;
 } = {}) {
   return JSON.parse(buildStreamingCard(
     'session', 'root', options.terminal ?? 'https://terminal.example.test/s/session',
     'Task', '', options.status ?? 'working', options.cli ?? 'codex',
     options.mode ?? 'hidden', 'nonce', undefined, options.adopt, true, 'zh',
-    undefined, undefined, false, undefined, undefined, undefined, undefined,
+    undefined, undefined, false, options.usage, undefined, undefined, undefined,
     undefined, options.hidden ?? [], false, undefined, options.keysOpen ?? false,
     undefined, options.folded,
   ));
@@ -45,6 +46,34 @@ function buttons(node: any): any[] {
 
 function actions(card: any): string[] {
   return buttons(card).map(button => button.value?.action ?? 'terminal');
+}
+
+function walk(node: any): any[] {
+  if (!node || typeof node !== 'object') return [];
+  return [node, ...Object.values(node).flatMap(value =>
+    Array.isArray(value) ? value.flatMap(walk) : walk(value))];
+}
+
+function moreActionsPanel(card: any): any {
+  return card.elements.find((element: any) => element.tag === 'collapsible_panel');
+}
+
+function reasoningSelect(node: any): any {
+  return walk(node).find(child => child.tag === 'select_static' && child.value?.action === 'set_reasoning_effort');
+}
+
+function topLevelReasoningSelects(card: any): any[] {
+  return card.elements.flatMap((element: any) => [element, ...(element.actions ?? [])])
+    .filter((element: any) => element.tag === 'select_static' && element.value?.action === 'set_reasoning_effort');
+}
+
+function reasoningUsage(overrides: Record<string, unknown> = {}): any {
+  return {
+    context: null,
+    tokens: null,
+    reasoningEffort: 'high',
+    reasoningControl: { choices: ['low', 'high', 'xhigh'], selected: 'high', pending: false, ...overrides },
+  };
 }
 
 function payloads(card: any): string[] {
@@ -74,7 +103,7 @@ describe('streaming-card folded layout', () => {
     const card = build({ folded: false });
     expect(card.elements.some((element: any) => element.tag === 'collapsible_panel')).toBe(false);
     expect(actions(card)).toEqual([
-      'toggle_display', 'terminal', 'get_write_link', 'compact_session', 'stop_turn', 'close',
+      'toggle_display', 'terminal', 'get_write_link', 'compact_session', 'stop_turn', 'restart', 'close',
     ]);
     expect(card.elements.find((element: any) => element.tag === 'action').layout).toBeUndefined();
   });
@@ -96,7 +125,7 @@ describe('streaming-card folded layout', () => {
 
   it.each(['hidden', 'screenshot'] as const)('does not resurrect disabled controls in classic %s mode', mode => {
     const card = build({ folded: false, mode, hidden: ['output', 'terminal', 'writeLink', 'compact', 'stop', 'close', 'substitute'] });
-    expect(buttons(card).filter(button => button.value?.action !== 'term_action')).toEqual([]);
+    expect(buttons(card).filter(button => button.value?.action !== 'term_action').map(button => button.value?.action)).toEqual(['restart']);
   });
 
   it('restores both original terminal-key rows independently of saved folded-panel state', () => {
@@ -131,5 +160,80 @@ describe('streaming-card folded layout', () => {
     expect(actions(card)).not.toContain('terminal');
     expect(actions(card)).not.toContain('get_write_link');
     expect(card.elements.some((element: any) => element.tag === 'collapsible_panel')).toBe(false);
+  });
+
+  it('nests the reasoning selector and its scope note inside More Actions using native panel elements', () => {
+    const card = build({ usage: reasoningUsage() });
+    const panel = moreActionsPanel(card);
+    const select = reasoningSelect(panel);
+
+    expect(panel).toBeDefined();
+    expect(select).toMatchObject({
+      tag: 'select_static',
+      initial_option: 'high',
+      value: {
+        action: 'set_reasoning_effort', root_id: 'root', session_id: 'session', cli_id: 'codex',
+        stream_card_version: '1', card_nonce: 'nonce', expected_effort: 'high',
+      },
+    });
+    expect(topLevelReasoningSelects(card)).toEqual([]);
+    expect(panel.elements.slice(-2).map((element: any) => element.tag)).toEqual(['select_static', 'markdown']);
+    expect(panel.elements.at(-2)).toMatchObject({ width: 'fill', margin: '6px 0px 0px 0px' });
+    expect(panel.elements.at(-1).content).toContain('仅当前会话');
+    // The send path performs no legacy-to-2.0 conversion: keep legacy-only
+    // action/note containers out of the native collapsible panel.
+    expect(panel.elements.some((element: any) => element.tag === 'action' || element.tag === 'note')).toBe(false);
+  });
+
+  it('renders More Actions when the reasoning selector is the only panel control', () => {
+    const card = build({
+      terminal: '',
+      hidden: ['output', 'writeLink', 'compact', 'stop', 'close', 'substitute'],
+      usage: reasoningUsage(),
+    });
+    const panel = moreActionsPanel(card);
+
+    expect(buttons(card).map(button => button.value?.action)).toEqual(['restart']);
+    expect(panel).toBeDefined();
+    expect(panel.elements.map((element: any) => element.tag)).toEqual(['select_static', 'markdown']);
+    expect(reasoningSelect(panel).value).toMatchObject({ action: 'set_reasoning_effort', expected_effort: 'high' });
+    expect(topLevelReasoningSelects(card)).toEqual([]);
+  });
+
+  it('keeps a disabled selector and its startup-override explanation together in More Actions', () => {
+    const card = build({
+      cli: 'claude-code',
+      usage: reasoningUsage({
+        selected: 'xhigh',
+        claude: { model: 'gateway/opus:1', disabledBy: 'startup' },
+      }),
+    });
+    const panel = moreActionsPanel(card);
+    const select = reasoningSelect(panel);
+
+    expect(select).toMatchObject({
+      initial_option: 'xhigh', disabled: true,
+      value: { action: 'set_reasoning_effort', expected_effort: 'xhigh', expected_model: 'gateway/opus:1' },
+    });
+    expect(panel.elements.at(-1)).toMatchObject({ tag: 'markdown' });
+    expect(panel.elements.at(-1).content).toContain('启动命令包含 /effort，可能覆盖卡片设置。请先调整启动命令。');
+    expect(JSON.stringify(card.elements.filter((element: any) => element !== panel))).not.toContain('启动命令包含 /effort');
+  });
+
+  it('keeps the reasoning selector and scope note exposed in classic layout', () => {
+    const card = build({ folded: false, usage: reasoningUsage() });
+    const actionIndex = card.elements.findIndex((element: any) => element.tag === 'action'
+      && element.actions?.some((action: any) => action.value?.action === 'set_reasoning_effort'));
+    const select = reasoningSelect(card);
+
+    expect(moreActionsPanel(card)).toBeUndefined();
+    expect(actionIndex).toBeGreaterThanOrEqual(0);
+    expect(card.elements[actionIndex]).toEqual({ tag: 'action', actions: [select] });
+    expect(card.elements[actionIndex + 1]).toEqual({
+      tag: 'note',
+      elements: [{ tag: 'plain_text', content: '仅当前会话 · 运行中可切换，下一轮生效；挂起时保存到下次冷启动' }],
+    });
+    expect(select.width).toBeUndefined();
+    expect(select.margin).toBeUndefined();
   });
 });

@@ -85,6 +85,27 @@ vi.mock('../src/core/dashboard-events.js', () => ({
 }));
 
 const forkWorkerSpy = vi.fn();
+// The shared-source read in forkFromSource is driven through this client. Tests
+// override requestImpl to exercise the in-progress / unavailable branches; the
+// default mirrors a settled last turn so the happy-path fork assertions stay.
+const sharedForkMock = vi.hoisted(() => ({
+  requestImpl: undefined as ((method: string, params: any) => any) | undefined,
+  ctorThrow: undefined as Error | undefined,
+}));
+vi.mock('../src/core/shared-thread-opening.js', () => ({
+  SharedThreadClient: class {
+    constructor() {
+      if (sharedForkMock.ctorThrow) throw sharedForkMock.ctorThrow;
+    }
+    async initialize() {}
+    async request(method: string, params: any) {
+      if (sharedForkMock.requestImpl) return sharedForkMock.requestImpl(method, params);
+      return { thread: { id: params.threadId, turns: [{ id: 'settled-turn', status: 'completed' }] } };
+    }
+    close() {}
+  },
+  openSharedThread: vi.fn(),
+}));
 
 import {
   forkSession,
@@ -99,6 +120,7 @@ import {
 import { getBot } from '../src/bot-registry.js';
 import * as sessionStore from '../src/services/session-store.js';
 import { sessionKey } from '../src/core/types.js';
+import { resolveSessionGroupSettings } from '../src/core/session-model.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { Session } from '../src/types.js';
 
@@ -163,10 +185,36 @@ describe('isForkCapableSession', () => {
   });
 
   it('accepts native fork-capable CLIs on a local terminal', () => {
-    for (const cliId of ['claude-code', 'seed', 'relay', 'codex', 'traex', 'grok', 'antigravity'] as const) {
+    for (const cliId of ['claude-code', 'seed', 'relay', 'codex', 'traex', 'grok', 'antigravity', 'qodercli'] as const) {
       const ds = makeSourceDs({ cliId });
       expect(isForkCapableSession(ds)).toBe(true);
     }
+  });
+
+  it('allows server-side fork only for botmux-owned shared Codex threads, not adopted ones', () => {
+    const endpoint = 'unix:///tmp/server.sock';
+    expect(isForkCapableSession(makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: endpoint }))).toBe(true);
+    // A Codex App /adopt attached to the same kind of endpoint keeps the
+    // adopt identity boundary: it must stay on the typed refusal path.
+    expect(isForkCapableSession(makeSourceDs({
+      cliId: 'codex', existingAppServerEndpoint: endpoint,
+      adoptedFrom: { source: 'codex-app', threadId: 'adopted-thread' } as any,
+    }))).toBe(false);
+    expect(isForkCapableSession(makeSourceDs(
+      { cliId: 'codex', existingAppServerEndpoint: endpoint },
+      { initConfig: { adoptMode: true } as any },
+    ))).toBe(false);
+    expect(isForkCapableSession(makeSourceDs(
+      { cliId: 'codex', existingAppServerEndpoint: endpoint },
+      { adoptedFrom: { source: 'tmux', tmuxTarget: '0:1.0' } as any },
+    ))).toBe(false);
+    // The real Codex App adopt exit (startCodexAppThreadSession) clears both
+    // adoptedFrom markers and never sets initConfig.adoptMode; its durable
+    // provenance is projectImportSource='adopt'. The gate must still refuse it.
+    expect(isForkCapableSession(makeSourceDs({
+      cliId: 'codex', existingAppServerEndpoint: endpoint,
+      projectImportSource: 'adopt',
+    }))).toBe(false);
   });
 
   it('refuses Antigravity on a remote backend without a local native terminal', () => {
@@ -186,6 +234,20 @@ describe('isForkCapableSession', () => {
   it('keeps Antigravity forkable under the oncall sandbox and other CLIs under scratch', () => {
     expect(isForkCapableSession(makeSourceDs({ cliId: 'antigravity', sandbox: true }))).toBe(true);
     expect(isForkCapableSession(makeSourceDs({ cliId: 'claude-code', sandbox: 'scratch' }))).toBe(true);
+  });
+
+  it('refuses Qoder in the scratch COW sandbox (fork child overlay cannot see source transcript)', () => {
+    expect(isForkCapableSession(makeSourceDs({ cliId: 'qodercli', sandbox: 'scratch' }))).toBe(false);
+    // The oncall policy sandbox bind-mounts the Qoder config/auth directory, so
+    // the source JSONL stays visible to the fork child.
+    expect(isForkCapableSession(makeSourceDs({ cliId: 'qodercli', sandbox: true }))).toBe(true);
+    // A machine-wide BOTMUX_SANDBOX=scratch force applies to the fork child too.
+    vi.stubEnv('BOTMUX_SANDBOX', 'scratch');
+    try {
+      expect(isForkCapableSession(makeSourceDs({ cliId: 'qodercli', sandbox: false }))).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('refuses aiden because its adapter has no native fork contract', () => {
@@ -296,6 +358,81 @@ describe('forkSession — frozen launch posture inheritance', () => {
       config: { cliId: 'claude-code', larkAppId: 'cli_app_test' },
       botName: 'TestBot',
     } as any);
+  });
+
+  it('prepares a shared child without handing the source ID to terminal fork', async () => {
+    const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    expect(isForkCapableSession(src)).toBe(true);
+    expect((await callFork(src)).ok).toBe(true);
+    const child = vi.mocked(sessionStore.createSession).mock.results[0].value as Session;
+    expect(child.cliSessionId).toBeUndefined();
+    expect(child.pendingForkSession).toBe(false);
+    expect(child.sharedThreadOpening).toMatchObject({
+      endpoint: 'unix:///tmp/server.sock', sourceThreadId: src.session.cliSessionId,
+      sourceLastTurnId: 'settled-turn',
+      cwd: '/tmp/project', projectRouteRevision: 1,
+    });
+    expect(src.session.cliSessionId).toBe('cli-native-src-abc');
+    expect(src.session.existingAppServerEndpoint).toBe('unix:///tmp/server.sock');
+  });
+
+  it('launches the server-fork child with hasHistory=false because history lives on the server thread', async () => {
+    sharedForkMock.requestImpl = undefined;
+    const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    expect((await callFork(src)).ok).toBe(true);
+    const childDs = forkWorkerSpy.mock.calls[0]?.[0] as DaemonSession;
+    expect(childDs.hasHistory).toBe(false);
+    expect(childDs.session.sharedThreadOpening?.sourceThreadId).toBe('cli-native-src-abc');
+  });
+
+  it('returns a distinct server-busy code when the source last turn is inProgress', async () => {
+    sharedForkMock.requestImpl = async () => ({
+      thread: { id: 'cli-native-src-abc', turns: [{ id: 'turn-live', status: 'inProgress' }] },
+    });
+    const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    const createdBefore = vi.mocked(sessionStore.createSession).mock.calls.length;
+    // Distinct from local 'worker_busy': the command layer must show retry
+    // guidance instead of enqueueing behind local idle edges that never fire
+    // for an external client's server-side turn.
+    await expect(callFork(src)).resolves.toEqual({ ok: false, error: 'fork_source_turn_in_progress' });
+    // The boundary read happens before the child row is minted.
+    expect(vi.mocked(sessionStore.createSession).mock.calls.length).toBe(createdBefore);
+    expect(forkWorkerSpy).not.toHaveBeenCalled();
+  });
+
+  it('returns fork_source_unavailable without minting when the shared source read throws', async () => {
+    sharedForkMock.requestImpl = async () => { throw new Error('websocket disconnected'); };
+    const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    const createdBefore = vi.mocked(sessionStore.createSession).mock.calls.length;
+    await expect(callFork(src)).resolves.toEqual({ ok: false, error: 'fork_source_unavailable' });
+    expect(vi.mocked(sessionStore.createSession).mock.calls.length).toBe(createdBefore);
+    expect(forkWorkerSpy).not.toHaveBeenCalled();
+  });
+
+  it('returns fork_source_unavailable when the source read identity or turns are invalid', async () => {
+    sharedForkMock.requestImpl = async () => ({ thread: { id: 'cli-native-src-abc' } });
+    const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    await expect(callFork(src)).resolves.toEqual({ ok: false, error: 'fork_source_unavailable' });
+  });
+
+  it('maps a SharedThreadClient construction failure to fork_source_unavailable', async () => {
+    sharedForkMock.ctorThrow = new Error('invalid endpoint');
+    try {
+      const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'stale-dirty-endpoint' });
+      registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+      // Construction is inside the source-read try: the failure is a typed
+      // refusal (so the command layer maps copy and cleans the anchor/group),
+      // not an escape to the outer command catch that only logs.
+      await expect(callFork(src)).resolves.toEqual({ ok: false, error: 'fork_source_unavailable' });
+      expect(forkWorkerSpy).not.toHaveBeenCalled();
+    } finally {
+      sharedForkMock.ctorThrow = undefined;
+    }
   });
 
   // ── THE P1 death-test: forking a SANDBOXED source must yield a SANDBOXED
@@ -474,6 +611,16 @@ describe('forkSession — frozen launch posture inheritance', () => {
     // …and it stays out of the persisted row.
     const child = vi.mocked(sessionStore.createSession).mock.results[0].value as Session;
     expect(child.model).toBeUndefined();
+  });
+
+  it('carries temporary capacity ownership to the child without aliasing the parent', async () => {
+    const src = makeSourceDs({}, { spawnModelOverride: 'gpt-5.6-terra',
+      codexCapacityOverride: { model: 'gpt-5.6-terra', previousSpawnModelOverride: 'trigger-model' } });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    expect((await callFork(src)).ok).toBe(true);
+    const [childDs] = forkWorkerSpy.mock.calls[0] as [DaemonSession];
+    expect(childDs.codexCapacityOverride).toEqual(src.codexCapacityOverride);
+    expect(childDs.codexCapacityOverride).not.toBe(src.codexCapacityOverride);
   });
 
   // ── The larkAppId gap codex caught: the persisted child row must carry the
@@ -815,12 +962,109 @@ describe('sessionAgentConfig — group defaults', () => {
     expect(sessionAgentConfig(topic({ reasoningEffort: 'high' }), bot).reasoningEffort).toBe('high');
   });
 
-  it('ignores captured group settings when session becomes chat scope', () => {
-    const ds = topic();
+  it('ignores captured group settings when session becomes chat scope after creation', () => {
+    const ds = topic({
+      scope: undefined,
+      serviceTier: 'priority',
+      groupDefaultModels: { codex: { model: 'gpt-5.6-sol', reasoningEffort: 'ultra', serviceTier: 'ultrafast' } },
+    });
     ds.session.scope = 'chat';
     const cfg = sessionAgentConfig(ds, bot);
     expect(cfg.model).toBe('gpt-5.5');
     expect(cfg.reasoningEffort).toBe('medium');
+    expect(cfg.serviceTier).toBe('priority');
+    expect(ds.session.serviceTier).toBe('priority');
+  });
+
+  it('applies group serviceTier on first freeze, preserves explicit frozen tier, and excludes codex-app', () => {
+    const ds = topic({ serviceTier: 'priority', groupDefaultModels: { codex: { model: 'gpt-5.6-sol', serviceTier: 'default' } } });
+    expect(sessionAgentConfig(ds, bot).serviceTier).toBe('default');
+    expect(ds.session.serviceTier).toBe('default');
+
+    const frozen = topic({ agentFrozen: true, serviceTier: 'priority', groupDefaultModels: { codex: { model: 'gpt-5.6-sol', serviceTier: 'default' } } });
+    expect(sessionAgentConfig(frozen, bot).serviceTier).toBe('priority');
+
+    const codexApp = topic({
+      cliId: 'codex-app',
+      serviceTier: 'priority',
+      groupDefaultModels: { codex: { model: 'gpt-5.6-sol', serviceTier: 'default' } },
+    });
+    const appCfg = sessionAgentConfig(codexApp, { cliId: 'codex-app', model: 'gpt-bot' });
+    expect(appCfg.model).toBe('gpt-bot');
+    expect(appCfg.serviceTier).toBe('priority');
+  });
+
+  it('R1 follow-up P2-1: promotion re-arm resolves the thread group tier after a transient chat first launch', () => {
+    // The schedule task-position path first forks under a transient chat scope
+    // and promotes the same session to thread when the topic root materializes
+    // (session-manager/daemon promotion sites re-arm serviceTier from the frozen
+    // group snapshot). This locks the resolver contract that re-arm relies on.
+    const ds = topic({
+      serviceTier: 'priority',
+      groupDefaultModels: { codex: { model: 'gpt-group', serviceTier: 'ultrafast' } },
+    });
+    const botWithTier = { cliId: 'codex', model: 'gpt-bot', serviceTier: 'priority' };
+    ds.session.scope = 'chat';
+    expect(sessionAgentConfig(ds, botWithTier as any).serviceTier).toBe('priority');
+    // Promotion boundary action (mirrors the two promotion sites).
+    ds.session.scope = 'thread';
+    const promotedTier = resolveSessionGroupSettings(ds, 'codex').serviceTier;
+    expect(promotedTier).toBe('ultrafast');
+    ds.session.serviceTier = promotedTier;
+    expect(sessionAgentConfig(ds, botWithTier as any).serviceTier).toBe('ultrafast');
+  });
+
+  it('R2 P1: does not write a group tier back onto a bound App Server attachment', () => {
+    // openSharedThread resets serviceTier to 'inherit' and binds
+    // existingAppServerEndpoint before the first fork; the first-freeze group
+    // write must not undo that, or worker.ts attachment guard rejects the launch.
+    const ds = topic({
+      agentFrozen: false,
+      serviceTier: 'inherit',
+      existingAppServerEndpoint: 'ws://127.0.0.1:47321',
+      groupDefaultModels: { codex: { model: 'gpt-group', serviceTier: 'ultrafast' } },
+    });
+    const cfg = sessionAgentConfig(ds, bot);
+    expect(cfg.serviceTier).toBeUndefined();
+    expect(ds.session.serviceTier).toBe('inherit');
+  });
+
+  it('R2 P1 defense: an App Server attachment launch never carries an explicit tier', () => {
+    const ds = topic({
+      agentFrozen: true,
+      serviceTier: 'ultrafast',
+      existingAppServerEndpoint: 'ws://127.0.0.1:47321',
+      groupDefaultModels: { codex: { model: 'gpt-group', serviceTier: 'ultrafast' } },
+    });
+    const cfg = sessionAgentConfig(ds, bot);
+    expect(cfg.serviceTier).toBeUndefined();
+  });
+
+  it('R2 P2: applies the group tier for Codex instance-pool sessions born agentFrozen', () => {
+    const binding = { version: 1 as const, source: 'pool' as const, instanceId: 'a', cliId: 'codex' as const, codexHome: '/tmp/codex-a', authMode: 'isolated' as const };
+    const ds = topic({
+      agentFrozen: true,
+      serviceTier: 'priority',
+      cliInstanceBinding: binding as any,
+      groupDefaultModels: { codex: { model: 'gpt-group', serviceTier: 'ultrafast' } },
+    });
+    const cfg = sessionAgentConfig(ds, { cliId: 'codex', model: 'gpt-bot', serviceTier: 'priority' } as any);
+    expect(cfg.model).toBe('gpt-group');
+    expect(cfg.serviceTier).toBe('ultrafast');
+    expect(ds.session.serviceTier).toBe('ultrafast');
+  });
+
+  it('R2 P2 control: a pool session in chat scope keeps the Bot tier', () => {
+    const binding = { version: 1 as const, source: 'pool' as const, instanceId: 'a', cliId: 'codex' as const, codexHome: '/tmp/codex-a', authMode: 'isolated' as const };
+    const ds = topic({
+      agentFrozen: true,
+      serviceTier: 'priority',
+      cliInstanceBinding: binding as any,
+      scope: 'chat',
+      groupDefaultModels: { codex: { model: 'gpt-group', serviceTier: 'ultrafast' } },
+    });
+    const cfg = sessionAgentConfig(ds, { cliId: 'codex', model: 'gpt-bot', serviceTier: 'priority' } as any);
+    expect(cfg.serviceTier).toBe('priority');
   });
 });
 
@@ -981,6 +1225,26 @@ describe('forkSession：等目标锁期间源会话变化', () => {
     });
     expect(res).toEqual({ ok: false, error: 'session_not_active' });
     expect(sessionStore.createSession).not.toHaveBeenCalled();
+  });
+
+  it.each(['native source changed', 'command withdrawn'] as const)('revalidates the queued fork at commit when the %s', async change => {
+    const src = makeSourceDs();
+    const registry = new Map([[sessionKey('om_source_root', 'cli_app_test'), src]]);
+    setActiveSessionsRegistry(registry);
+
+    const result = await forkSession(src.session.sessionId, 'oc_child', 'oc_child', 'group', 'chat', {
+      forkWorkerImpl: forkWorkerSpy as any,
+      expectedSourceCliSessionId: src.session.cliSessionId,
+      checkSourceMessage: async () => {
+        await Promise.resolve();
+        if (change === 'command withdrawn') return 'source_withdrawn';
+        src.session.cliSessionId = 'cli-replacement';
+      },
+    });
+
+    expect(result).toEqual({ ok: false, error: change === 'command withdrawn' ? 'source_withdrawn' : 'source_changed' });
+    expect(sessionStore.createSession).not.toHaveBeenCalled();
+    expect(forkWorkerSpy).not.toHaveBeenCalled();
   });
 });
 

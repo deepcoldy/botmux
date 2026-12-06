@@ -22,6 +22,8 @@ import {
 import { config } from '../src/config.js';
 import {
   createGroupCompletionStatus,
+  mergeTeamBotMatches,
+  parseCreateGroupCliArgs,
   parseOwnerNoticeCommand,
   runOwnerNoticeCommand,
   type OwnerNoticeCommandDeps,
@@ -284,6 +286,71 @@ describe('runOwnerNoticeCommand (real config file)', () => {
   });
 });
 
+describe('parseCreateGroupCliArgs', () => {
+  it('parses valid flags in a single pass without misinterpreting prompt/name values as flags', () => {
+    expect(parseCreateGroupCliArgs([
+      '--bot', 'cli_a',
+      '--bot=cli_b',
+      '--name', '--chat',
+      '--chat-mode=topic',
+      '--kickoff-bot', 'cli_b',
+      '--kickoff-prompt', '--kickoff-bot=cli_b --team=t1 --help review',
+      '--json-status',
+    ])).toEqual({
+      kind: 'ok',
+      botRefs: ['cli_a', 'cli_b'],
+      name: '--chat',
+      chatMode: 'topic',
+      workingDir: undefined,
+      kickoffBot: 'cli_b',
+      kickoffPrompt: '--kickoff-bot=cli_b --team=t1 --help review',
+      jsonStatus: true,
+    });
+
+    // Leading-dash markdown bullet prose and equals-form literal flag text are allowed.
+    expect(parseCreateGroupCliArgs([
+      '--bot', 'cli_a', '--bot', 'cli_b',
+      '--kickoff-bot=cli_b',
+      '--kickoff-prompt', '- check tests',
+    ])).toMatchObject({ kind: 'ok', kickoffBot: 'cli_b', kickoffPrompt: '- check tests' });
+
+    expect(parseCreateGroupCliArgs([
+      '--bot', 'cli_a', '--bot', 'cli_b',
+      '--kickoff-bot=cli_b',
+      '--kickoff-prompt=--kickoff-bot',
+    ])).toMatchObject({ kind: 'ok', kickoffBot: 'cli_b', kickoffPrompt: '--kickoff-bot' });
+  });
+
+  it('rejects missing, blank, and duplicate kickoff flags (including trailing bare duplicates)', () => {
+    const cases: Array<[string[], string]> = [
+      [['--bot', 'cli_a', '--bot', 'cli_b', '--kickoff-bot', 'cli_b', '--kickoff-prompt', '--json-status'], '--kickoff-prompt 缺少值'],
+      [['--bot', 'cli_a', '--bot', 'cli_b', '--kickoff-prompt', '--kickoff-bot', 'cli_b'], '--kickoff-prompt 缺少值'],
+      [['--bot', 'cli_a', '--bot', 'cli_b', '--kickoff-prompt', '--kickoff-bot=cli_b'], '--kickoff-prompt 缺少值'],
+      [['--bot', 'cli_a', '--bot', 'cli_b', '--kickoff-prompt', '--name', 'MyGroup'], '--kickoff-prompt 缺少值'],
+      [['--bot', 'cli_a', '--bot', 'cli_b', '--kickoff-bot', ''], '--kickoff-bot 不能为空'],
+      [['--bot', 'cli_a', '--bot', 'cli_b', '--kickoff-bot', '   '], '--kickoff-bot 不能为空'],
+      [['--bot', 'cli_a', '--bot', 'cli_b', '--kickoff-bot=   '], '--kickoff-bot 不能为空'],
+      [['--bot', 'cli_a', '--bot', 'cli_b', '--kickoff-bot'], '--kickoff-bot 缺少值'],
+      [['--bot', 'cli_a', '--bot', 'cli_b', '--kickoff-bot', '--json-status'], '--kickoff-bot 缺少值'],
+      [['--bot', 'cli_a', '--bot', 'cli_b', '--kickoff-prompt', '   '], '--kickoff-prompt 不能为空'],
+      [['--bot', 'cli_a', '--bot', 'cli_b', '--kickoff-bot', 'cli_b', '--kickoff-prompt', 'hi', '--kickoff-bot'], '--kickoff-bot 不能重复指定'],
+      [['--bot', 'cli_a', '--bot', 'cli_b', '--kickoff-bot', 'cli_b', '--kickoff-prompt', 'hi', '--kickoff-prompt'], '--kickoff-prompt 不能重复指定'],
+    ];
+    for (const [argv, expected] of cases) {
+      const parsed = parseCreateGroupCliArgs(argv);
+      expect(parsed.kind, argv.join(' ')).toBe('error');
+      if (parsed.kind === 'error') expect(parsed.error, argv.join(' ')).toContain(expected);
+    }
+  });
+
+  it('detects help, deprecated --chat, and --team/--agent mode flags cleanly', () => {
+    expect(parseCreateGroupCliArgs(['--help'])).toEqual({ kind: 'help' });
+    expect(parseCreateGroupCliArgs(['owner-notice', '--help'])).toEqual({ kind: 'help' });
+    expect(parseCreateGroupCliArgs(['--bot', 'cli_a', '--chat', 'oc_1'])).toEqual({ kind: 'deprecated-chat' });
+    expect(parseCreateGroupCliArgs(['--team', 't1', '--agent', 'cli_a'])).toEqual({ kind: 'team' });
+  });
+});
+
 describe('resolveKickoff', () => {
   const selected = ['cli_creator', 'cli_reviewer'];
   const botInfo = [
@@ -326,6 +393,54 @@ describe('resolveKickoff', () => {
       error: '--kickoff-bot 不能是 creator（第一个 --bot）。',
     });
   });
+
+  it('resolves a selected non-creator bot directly by larkAppId even without bots-info.json', () => {
+    expect(resolveKickoff(' cli_reviewer ', ' start review ', selected, [])).toEqual({
+      ok: true,
+      targetLarkAppId: 'cli_reviewer',
+      prompt: 'start review',
+    });
+  });
+
+  it('rejects creator, unselected, and unknown larkAppIds cleanly', () => {
+    expect(resolveKickoff('cli_creator', 'review', selected, [])).toEqual({
+      ok: false,
+      error: '--kickoff-bot 不能是 creator（第一个 --bot）。',
+    });
+    expect(resolveKickoff('cli_unselected', 'review', selected, [], ['cli_creator', 'cli_reviewer', 'cli_unselected'])).toEqual({
+      ok: false,
+      error: '--kickoff-bot 必须属于本次 --bot 列表。',
+    });
+    expect(resolveKickoff('cli_unknown', 'review', selected, [], ['cli_creator', 'cli_reviewer'])).toEqual({
+      ok: false,
+      error: '--kickoff-bot 未匹配到本机 bot: cli_unknown',
+    });
+  });
+
+  it('fails closed on ambiguous/malformed refs and corrupted bots-info entries', () => {
+    for (const bad of ['Reviewer', 'codex', 'local_helper', 'on_union1', 'cli_', 'ou_', '--kickoff-prompt', 'cli_has space']) {
+      const res = resolveKickoff(bad, 'review', selected, botInfo);
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.error).toContain('格式无效');
+    }
+    // Duplicate botOpenId in bots-info.json still fails closed.
+    const dupInfo = [
+      { larkAppId: 'cli_reviewer', botOpenId: 'ou_dup' },
+      { larkAppId: 'cli_unselected', botOpenId: 'ou_dup' },
+    ];
+    expect(resolveKickoff('ou_dup', 'review', selected, dupInfo).ok).toBe(false);
+
+    // Corrupted bots-info entry with a cli_ string stored in botOpenId must NOT hijack larkAppId lookup.
+    const poisoned = [
+      { larkAppId: 'cli_creator', botOpenId: 'cli_reviewer' },
+      { larkAppId: 'cli_reviewer', botOpenId: 'ou_reviewer_self' },
+    ];
+    expect(resolveKickoff('cli_reviewer', 'review', selected, poisoned)).toEqual({
+      ok: true,
+      targetLarkAppId: 'cli_reviewer',
+      prompt: 'review',
+    });
+  });
 });
 
 describe('createGroupCompletionStatus', () => {
@@ -340,11 +455,45 @@ describe('createGroupCompletionStatus', () => {
       success: false,
       chatCreated: true,
       chatId: 'oc_created',
+      shareLink: null,
+      shareLinkError: null,
       collaborationReady: true,
       kickoffAccepted: false,
       kickoffRequested: true,
       kickoffMessageId: null,
       kickoffError: 'network down',
+    });
+  });
+
+  it('includes shareLink and shareLinkError without flipping success on best-effort share link failure', () => {
+    expect(createGroupCompletionStatus({
+      chatId: 'oc_created',
+      shareLink: 'https://applink.feishu.cn/client/chat/chatter/add_by_link?link_token=tok_1',
+      shareLinkError: null,
+      collaborationReady: true,
+      kickoffRequested: false,
+      kickoffMessageId: null,
+      kickoffError: null,
+    })).toMatchObject({
+      success: true,
+      chatId: 'oc_created',
+      shareLink: 'https://applink.feishu.cn/client/chat/chatter/add_by_link?link_token=tok_1',
+      shareLinkError: null,
+    });
+
+    expect(createGroupCompletionStatus({
+      chatId: 'oc_created',
+      shareLink: null,
+      shareLinkError: 'permission_denied (code: 99991672)',
+      collaborationReady: true,
+      kickoffRequested: false,
+      kickoffMessageId: null,
+      kickoffError: null,
+    })).toMatchObject({
+      success: true,
+      chatId: 'oc_created',
+      shareLink: null,
+      shareLinkError: 'permission_denied (code: 99991672)',
     });
   });
 
@@ -411,5 +560,52 @@ describe('createGroupCompletionStatus', () => {
     // non-zero result must leave stdout as the single early chatId line.
     expect(shouldWriteCreateGroupCompletionStatus(partial, false)).toBe(false);
     expect(shouldWriteCreateGroupCompletionStatus(partial, true)).toBe(true);
+  });
+});
+
+describe('resolveTeamBotRefs (bots on other deployments)', () => {
+  const dir = [
+    { larkAppId: 'cli_alex', botName: 'Alex', source: 'http://hub:7891/mac' },
+    { larkAppId: 'cli_fox', botName: 'fox', source: 'federation:default/maxsvr' },
+    { larkAppId: 'cli_twin_a', botName: 'Twin', source: 'federation:default/a' },
+    { larkAppId: 'cli_twin_b', botName: 'Twin', source: 'federation:default/b' },
+  ];
+
+  it('matches by exact app id or case-insensitive name, deduped', async () => {
+    const { resolveTeamBotRefs } = await import('../src/cli/create-group-resolver.js');
+    const r = resolveTeamBotRefs(['alex', 'cli_fox', 'cli_alex'], dir);
+    expect(r.matched.map(m => m.larkAppId)).toEqual(['cli_alex', 'cli_fox']);
+    expect(r.ambiguous).toEqual([]);
+    expect(r.invalid).toEqual([]);
+  });
+
+  it('reports names shared by several apps as ambiguous and unknown refs as invalid', async () => {
+    const { resolveTeamBotRefs } = await import('../src/cli/create-group-resolver.js');
+    const r = resolveTeamBotRefs(['twin', 'nobody'], dir);
+    expect(r.matched).toEqual([]);
+    expect(r.ambiguous.map(a => [a.ref, a.candidates.map(c => c.larkAppId)])).toEqual([['twin', ['cli_twin_a', 'cli_twin_b']]]);
+    expect(r.invalid).toEqual(['nobody']);
+  });
+
+  it('reclassifies team hits configured locally and never lets an alias duplicate a selected local app', async () => {
+    const { resolveTeamBotRefs } = await import('../src/cli/create-group-resolver.js');
+    const configs = [{ larkAppId: 'cli_creator', cliId: 'claude-code' }, { larkAppId: 'cli_local', cliId: 'codex' }];
+    const resolved = resolveBotRefs(
+      ['cli_creator', 'cli_local', 'Hub alias', 'Remote'],
+      configs,
+      [{ larkAppId: 'cli_creator', botName: 'Creator' }],
+    );
+    expect(resolved.larkAppIds).toEqual(['cli_creator', 'cli_local']);
+    expect(resolved.invalid).toEqual(['Hub alias', 'Remote']);
+    const team = resolveTeamBotRefs(resolved.invalid, [
+      { larkAppId: 'cli_local', botName: 'Hub alias', source: 'platform:default' },
+      { larkAppId: 'cli_remote', botName: 'Remote', source: 'federation:default/remote' },
+    ]);
+    const merged = mergeTeamBotMatches(resolved.larkAppIds, team.matched, configs);
+    expect(merged.localLarkAppIds).toEqual(['cli_creator', 'cli_local']);
+    expect(merged.remoteBots.map(bot => bot.larkAppId)).toEqual(['cli_remote']);
+
+    // 只写团队别名时也应认出它其实是本机 bot，不能误报“至少要有一个本机 bot”。
+    expect(mergeTeamBotMatches([], team.matched, configs)).toMatchObject({ localLarkAppIds: ['cli_local'] });
   });
 });

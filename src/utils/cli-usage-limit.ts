@@ -1,4 +1,24 @@
 export type CliUsageLimitKind = 'usage' | 'rate';
+export type CliUsageLimitSource = 'antigravity-error-composer' | 'antigravity-native-log';
+
+/** Serializable transcript position sampled immediately before an Antigravity
+ * input was written. A no-output/answered proof may only use USER_INPUT records
+ * at or after this boundary, including when the full/compact view changes. */
+export interface AntigravityTranscriptWriteBoundary {
+  readonly sampledTranscriptPath?: string;
+  readonly minByteOffset: number;
+  readonly skipPriorMatches?: number;
+}
+
+export function sameAntigravityTranscriptWriteBoundary(
+  a: AntigravityTranscriptWriteBoundary | undefined,
+  b: AntigravityTranscriptWriteBoundary | undefined,
+): boolean {
+  return a === b || Boolean(a && b
+    && a.sampledTranscriptPath === b.sampledTranscriptPath
+    && a.minByteOffset === b.minByteOffset
+    && (a.skipPriorMatches ?? 0) === (b.skipPriorMatches ?? 0));
+}
 
 export interface CliUsageLimitState {
   limited: true;
@@ -9,8 +29,22 @@ export interface CliUsageLimitState {
   /** Stable identity of one relative-countdown refusal, persisted so a
    * reattached worker cannot move its already-observed reset deadline. */
   relativeResetKey?: string;
-  /** A confirmed native quota composer must survive unrelated PTY output. */
-  source?: 'antigravity-error-composer';
+  /** A confirmed native quota source must survive unrelated PTY output. */
+  source?: CliUsageLimitSource;
+  /** Canonical primary native episode key: `log:<glog-ts>` when log-backed,
+   *  else `composer:<errorId>`. Independent of countdown wording. */
+  nativeEpisodeKey?: string;
+  /** Companion native key when one episode was observed simultaneously on both
+   *  a footerless composer and a native executor log (`composer:<errorId>`).
+   *  Never populated for replacement logs on an already-known composer. */
+  linkedNativeEpisodeKey?: string;
+  /** Paired native transcript proof that the turn produced zero output or side
+   *  effects after USER_INPUT and may be safely auto-replayed after rotation. */
+  directFailure?: true;
+  /** Current-turn pre-write boundary backing directFailure. It is persisted
+   *  alongside the provisional failed turn so daemon settlement re-proves the
+   *  same input window instead of accepting an older identical prompt. */
+  antigravityWriteBoundary?: AntigravityTranscriptWriteBoundary;
 }
 
 export interface CliUsageLimitNotDetected {
@@ -39,6 +73,22 @@ const RATE_LIMIT_PATTERNS = [
   /status:\s*429\b/i,
   /\b429\s+too many requests\b/i,
   /\bexceeded retry limit\b/i,
+  // Provider error ENVELOPE whose 429 is the status code, not a status word:
+  //   Error: 429: {"code":"429","message":"Too many requests","type":"limitation"}
+  //   Retry failed after 3 attempts: 429: {"code":"429", ...}
+  // (OpenAI-compatible providers such as MiMo v2.6 Flash; Pi shows these lines
+  // verbatim). Three guards keep ordinary code/tool output from matching — this
+  // detector runs on every screen frame:
+  //  1. The `error:` / retry-exhaustion label is anchored to the logical line
+  //     start (lookbehind, optional indent), so an identifier or string merely
+  //     CONTAINING the token — `const error: …`, `parseError: …`,
+  //     `console.log("error:", …)` — cannot anchor a match. A line whose first
+  //     token is a different label (e.g. `HTTPError: …`) is likewise excluded.
+  //  2. The outer 429 keeps its `\b`, so `1429:` / `x429:` cannot match.
+  //  3. No `{` may appear between the label and the outer 429 (the envelope's
+  //     own brace is the first one), and the gap is one line / ≤40 chars, so a
+  //     line-start object property such as `error: {429: {code: 429}}` cannot.
+  /(?<=^|\n)[ \t]*(?:error:|retry failed after \d+ attempts:)[^\n{]{0,40}?\b429:\s*\{\s*"?code"?\s*:\s*"?429\b/i,
 ];
 
 // Hard rate-limit signatures that often omit a wall-clock retry time.
@@ -49,6 +99,7 @@ const HARD_RATE_LIMIT_WITHOUT_TIME_PATTERNS = [
   /status:\s*429\b/i,
   /\b429\s+too many requests\b/i,
   /\bexceeded retry limit\b/i,
+  /(?<=^|\n)[ \t]*(?:error:|retry failed after \d+ attempts:)[^\n{]{0,40}?\b429:\s*\{\s*"?code"?\s*:\s*"?429\b/i,
 ];
 
 // Quantized cooldown for hard 429-style errors without a parseable clock time.
@@ -96,12 +147,8 @@ function parseMeridiemTime(text: string, now: Date): { retryAtMs: number; retryL
   return null;
 }
 
-function parseRelativeReset(text: string, now: Date): {
-  retryAtMs: number; retryLabel: string; relativeResetKey: string;
-} | null {
-  const match = /\bresets?\s+in\s+((?:\d+(?:\.\d+)?[dhms]\s*)+)(?=$|[.,!;)\]\r\n])/i.exec(text);
-  if (!match) return null;
-  const label = match[1]!.replace(/\s+/g, '');
+/** `2d4h` / `3h20m` / `45s` in milliseconds; units must strictly descend. */
+function parseCompoundDuration(label: string): number | null {
   const scales: Record<string, number> = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1_000 };
   let duration = 0;
   let previousScale = Infinity;
@@ -111,13 +158,151 @@ function parseRelativeReset(text: string, now: Date): {
     previousScale = scale;
     duration += Number(part[1]) * scale;
   }
+  return Number.isSafeInteger(duration) ? duration : null;
+}
+
+// A dated reset with an explicit zone, as gateways and proxies phrase account
+// quota exhaustion: "available again at 2026-12-05 17:03 UTC",
+// "resets at 2026-12-05T17:03:00Z", "until 2026-12-05T17:03:00+08:00".
+// The preposition alone is not enough: "token valid until …", "expires after …"
+// and "request rejected at …" use the same words. A match therefore also has to
+// sit in a clause carrying reset/retry/again or quota/limit-exhaustion wording
+// (see datedResetHasResetContext). Zone-less stamps are ambiguous and skipped,
+// and so are a named zone followed by an offset ("UTC+8", which is not UTC) and
+// a zone letter that starts a word ("17:03 zone").
+const DATED_RESET_PATTERN = /\b(?:at|until|after)\s+(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(Z|UTC|GMT|[+-]\d{2}:?\d{2})(?![A-Za-z\d+-]|:\d)/gi;
+
+// Relative resets in a structured 429: "resets in 3h20m", "try again in 2d4h",
+// "available again in 2d4h", and the "(in 2d4h)" gateways append to a dated one.
+const STATED_RELATIVE_RESET_PATTERNS = [
+  /\b(?:resets?|try\s+again|available\s+again)\s+in\s+((?:\d+(?:\.\d+)?[dhms]\s*)+)(?=$|[.,!;)\]\r\n])/gi,
+  /\(\s*in\s+((?:\d+(?:\.\d+)?[dhms]\s*)+)\)/gi,
+];
+
+interface StatedReset { retryAtMs: number; retryLabel: string }
+
+/** Whether the clause immediately governing a time expression states a
+ *  rate-limit reset rather than an unrelated timestamp/duration (token
+ *  validity, expiry, request/log time). Used for dated matches (whose only
+ *  anchor is the at/until/after preposition) and for bare "(in …)"
+ *  parentheticals (which carry no reset verb of their own). Worded relative
+ *  forms ("resets in …", "try again in …") are self-contextual and do not
+ *  call this. Only the ≤60 chars before the match are inspected, cut at the
+ *  last clause boundary including commas, so an earlier clause such as
+ *  "try again later," cannot launder a later "session expires after …"
+ *  stamp; a bare "again" in "request rejected again at …" does not qualify —
+ *  only full phrases ("try again", "available again") do. Failing closed
+ *  keeps the transient cooldown: the chain still retries same-CLI and then
+ *  switches. */
+function clauseHasResetContext(text: string, matchIndex: number): boolean {
+  const windowStart = Math.max(0, matchIndex - 60);
+  let clause = text.slice(windowStart, matchIndex);
+  const boundary = Math.max(
+    clause.lastIndexOf(';'), clause.lastIndexOf(','), clause.lastIndexOf('\n'),
+    clause.lastIndexOf('.'), clause.lastIndexOf('!'), clause.lastIndexOf('?'),
+  );
+  if (boundary >= 0) clause = clause.slice(boundary + 1);
+  if (/\b(?:resets?|resetting|retry(?:ing)?|try\s+again|available(?:\s+again)?|usable\s+again|ready\s+again|recovers?|recovery|unblocks?|cooldown|cooling\s+down|restored?|returns?|backoff|back-off)\b/i.test(clause)) {
+    return true;
+  }
+  return /\b(?:quota|usage|rate|limit)\b[^,;.\n]{0,40}?\b(?:reached|exceeded|exhausted|hit|used\s+up|depleted)\b/i.test(clause);
+}
+
+function datedResetFromMatch(match: RegExpMatchArray): StatedReset | null {
+  const [year, month, day, hour, minute, second] = match.slice(1, 7).map(v => (v === undefined ? 0 : Number(v)));
+  if (hour! > 23 || minute! > 59 || second! > 59) return null;
+  const zone = match[7]!.toUpperCase();
+  let offsetMs = 0;
+  if (zone !== 'Z' && zone !== 'UTC' && zone !== 'GMT') {
+    const sign = zone.startsWith('-') ? -1 : 1;
+    const digits = zone.slice(1).replace(':', '');
+    const offsetHours = Number(digits.slice(0, 2));
+    const offsetMinutes = Number(digits.slice(2));
+    if (offsetHours > 14 || offsetMinutes > 59) return null;
+    offsetMs = sign * (offsetHours * 60 + offsetMinutes) * 60_000;
+  }
+  const wallClock = new Date(Date.UTC(year!, month! - 1, day!, hour!, minute!, second!));
+  // Date.UTC rolls 2026-02-31 into March; a stated reset must be a real date.
+  if (wallClock.getUTCFullYear() !== year || wallClock.getUTCMonth() !== month! - 1
+    || wallClock.getUTCDate() !== day) return null;
+  const retryAtMs = wallClock.getTime() - offsetMs;
+  if (!Number.isFinite(retryAtMs)) return null;
+  return { retryAtMs, retryLabel: match[0].replace(/^(?:at|until|after)\s+/i, '').trim() };
+}
+
+/** Every well-formed dated or relative reset in `text`. A parenthesized
+ *  "(in …)" that directly follows a dated one ("at 2026-12-05 17:03 UTC
+ *  (in 2d4h)") restates that timestamp, so it is not a separate candidate:
+ *  once the date has passed, the stale "(in 2d4h)" must not revive it. Worded
+ *  forms ("resets in 3h") are their own statement and always count.
+ *
+ * `nowMs` is the decision/reading clock (used only by the caller's expiry and
+ * threshold checks); `anchorMs` is the failure record's own time, which
+ * relative durations are phrased against ("in 30m" means 30m after the record,
+ * not after a late drain). Dated stamps are absolute and ignore the anchor. */
+function statedResetCandidates(text: string, nowMs: number, anchorMs: number): StatedReset[] {
+  const candidates: StatedReset[] = [];
+  const datedEnds: number[] = [];
+  for (const match of text.matchAll(DATED_RESET_PATTERN)) {
+    const reset = datedResetFromMatch(match);
+    // Register the endpoint only for a usable reset in reset context: an
+    // invalid date or an unrelated validity/request stamp must not suppress
+    // an adjacent "(in …)" that states its own well-formed wait.
+    if (!reset || !clauseHasResetContext(text, match.index)) continue;
+    datedEnds.push(match.index + match[0].length);
+    candidates.push(reset);
+  }
+  for (const pattern of STATED_RELATIVE_RESET_PATTERNS) {
+    for (const match of text.matchAll(pattern)) {
+      if (match[0].startsWith('(')
+        && datedEnds.some(end => end <= match.index && text.slice(end, match.index).trim() === '')) continue;
+      // A bare "(in …)" carries no reset verb; its governing clause must
+      // state a reset/exhaustion context, or a token-expiry duration in the
+      // same error body would be read as the rate-limit reset wait.
+      if (match[0].startsWith('(') && !clauseHasResetContext(text, match.index)) continue;
+      const label = match[1]!.replace(/\s+/g, '');
+      const duration = parseCompoundDuration(label);
+      if (duration === null) continue;
+      const retryAtMs = anchorMs + duration;
+      if (Number.isFinite(new Date(retryAtMs).getTime())) candidates.push({ retryAtMs, retryLabel: label });
+    }
+  }
+  return candidates;
+}
+
+function parseRelativeReset(text: string, now: Date): {
+  retryAtMs: number; retryLabel: string; relativeResetKey: string;
+} | null {
+  const match = /\bresets?\s+in\s+((?:\d+(?:\.\d+)?[dhms]\s*)+)(?=$|[.,!;)\]\r\n])/i.exec(text);
+  if (!match) return null;
+  const label = match[1]!.replace(/\s+/g, '');
+  const duration = parseCompoundDuration(label);
+  if (duration === null) return null;
   const retryAtMs = now.getTime() + duration;
-  if (!Number.isSafeInteger(duration) || !Number.isFinite(new Date(retryAtMs).getTime())) return null;
+  if (!Number.isFinite(new Date(retryAtMs).getTime())) return null;
   const errorId = /(?:^|\n)[ \t]*Error ID:[ \t]*([a-zA-Z0-9-]+)/.exec(text)?.[1] ?? '';
   return { retryAtMs, retryLabel: label, relativeResetKey: `${duration}:${errorId}` };
 }
 
 /** Stable fixed cooldown pinned to wall-clock buckets for hard 429 fallbacks. */
+const HARD_RATE_LIMIT_FALLBACK_LABEL = '5-10 min';
+
+/** A dated or relative reset in a structured 429 counts as the retry time only
+ *  when it is at least this far away; a shorter one ("resets at 18:48 UTC
+ *  (in 30s)", a per-minute gateway limit) stays transient so the quota fallback
+ *  chain retries the same CLI instead of leaving it. The chain only moves down
+ *  and never returns, and its ~15.5 minutes of same-CLI retries come on top of
+ *  the CLI's own internal 429 retries, so this is about twice the sum of the
+ *  chain's retry delays for headroom. Must stay at or above that sum (asserted
+ *  in the chain's tests). */
+export const STATED_RESET_EXHAUSTED_MIN_WAIT_MS = 30 * 60_000;
+
+/** A rate limit that carried no provider reset time, so botmux applied its own
+ * cooldown: usually transient, unlike a quota with a stated reset clock. */
+export function isTransientRateLimit(state: CliUsageLimitState): boolean {
+  return state.kind === 'rate' && state.retryLabel === HARD_RATE_LIMIT_FALLBACK_LABEL;
+}
+
 function hardRateLimitFallbackTime(now: Date): { retryAtMs: number; retryLabel: string } {
   const nowMs = now.getTime();
   const bucketStart = Math.floor(nowMs / HARD_RATE_LIMIT_COOLDOWN_MS) * HARD_RATE_LIMIT_COOLDOWN_MS;
@@ -128,7 +313,7 @@ function hardRateLimitFallbackTime(now: Date): { retryAtMs: number; retryLabel: 
     retryAtMs,
     // Label reflects the real (5min, 10min] window, not an optimistic "~5 min":
     // the card's countdown text must not undersell how long the wait can be.
-    retryLabel: '5-10 min',
+    retryLabel: HARD_RATE_LIMIT_FALLBACK_LABEL,
   };
 }
 
@@ -304,9 +489,228 @@ export function detectCliUsageLimit(
   return { limited: false };
 }
 
+export function isAntigravityNativeLimit(state: CliUsageLimitState | undefined): boolean {
+  return state?.source === 'antigravity-error-composer' || state?.source === 'antigravity-native-log';
+}
+
+export function isExpiredNativeAntigravityQuota(
+  limit: CliUsageLimitState | undefined,
+  nowMs = Date.now(),
+): boolean {
+  return isAntigravityNativeLimit(limit) && Boolean(limit?.relativeResetKey) && limit!.retryAtMs <= nowMs;
+}
+
+function legacyComposerKeyFromRelativeReset(state: CliUsageLimitState | undefined): string | undefined {
+  if (state?.source !== 'antigravity-error-composer' || !state.relativeResetKey) return undefined;
+  const first = state.relativeResetKey.indexOf(':');
+  const second = first >= 0 ? state.relativeResetKey.indexOf(':', first + 1) : -1;
+  const errorId = second >= 0 ? state.relativeResetKey.slice(second + 1) : '';
+  return errorId ? `composer:${errorId}` : undefined;
+}
+
+/** All native episode keys carried by a confirmed Antigravity limit state.
+ *  Falls back to deriving `composer:<errorId>` from legacy `relativeResetKey`
+ *  so persisted pre-refactor rows match new rows with zero migration. */
+export function cliUsageLimitNativeKeys(state: CliUsageLimitState | undefined): string[] {
+  if (!state) return [];
+  const keys: string[] = [];
+  if (state.nativeEpisodeKey) keys.push(state.nativeEpisodeKey);
+  if (state.linkedNativeEpisodeKey && !keys.includes(state.linkedNativeEpisodeKey)) {
+    keys.push(state.linkedNativeEpisodeKey);
+  }
+  if (keys.length === 0) {
+    const legacy = legacyComposerKeyFromRelativeReset(state);
+    if (legacy) keys.push(legacy);
+  }
+  return keys;
+}
+
+/** Canonical primary episode key across worker, daemon, history, tombstones,
+ *  and notifications. Always prefers `log:*` over `composer:*`, then falls back
+ *  to `relativeResetKey` for generic/legacy states. */
+export function cliUsageLimitEpisodeKey(state: CliUsageLimitState | undefined): string | undefined {
+  if (!state) return undefined;
+  if (state.nativeEpisodeKey?.startsWith('log:')) return state.nativeEpisodeKey;
+  if (state.linkedNativeEpisodeKey?.startsWith('log:')) return state.linkedNativeEpisodeKey;
+  return state.nativeEpisodeKey
+    ?? state.linkedNativeEpisodeKey
+    ?? legacyComposerKeyFromRelativeReset(state)
+    ?? state.relativeResetKey;
+}
+
+/** Whether two usage-limit states represent the same underlying episode.
+ *  Conflicting `log:*` keys never match even if they share a composer Error ID;
+ *  linked `log:* <-> composer:*` pairs match bidirectionally. */
+export function isSameUsageLimitEpisode(
+  a: CliUsageLimitState | undefined,
+  b: CliUsageLimitState | undefined,
+): boolean {
+  if (!a || !b || a.kind !== b.kind) return false;
+  const aKeys = cliUsageLimitNativeKeys(a);
+  const bKeys = cliUsageLimitNativeKeys(b);
+  if (aKeys.length > 0 && bKeys.length > 0) {
+    const aLog = aKeys.find(k => k.startsWith('log:'));
+    const bLog = bKeys.find(k => k.startsWith('log:'));
+    if (aLog && bLog) return aLog === bLog;
+    return aKeys.some(k => bKeys.includes(k));
+  }
+  if (aKeys.length > 0 || bKeys.length > 0) return false;
+  if (a.relativeResetKey || b.relativeResetKey) {
+    return a.relativeResetKey === b.relativeResetKey;
+  }
+  return a.source === b.source && a.retryLabel === b.retryLabel && a.retryAtMs === b.retryAtMs;
+}
+
+/** Exact structural equality for persistence diffing and skip-write guards. */
+export function sameUsageLimit(
+  a: CliUsageLimitState | undefined,
+  b: CliUsageLimitState | undefined,
+): boolean {
+  if (!a || !b) return a === b;
+  return a.kind === b.kind
+    && a.retryAtMs === b.retryAtMs
+    && a.retryLabel === b.retryLabel
+    && a.retryReady === b.retryReady
+    && a.relativeResetKey === b.relativeResetKey
+    && a.source === b.source
+    && a.nativeEpisodeKey === b.nativeEpisodeKey
+    && a.linkedNativeEpisodeKey === b.linkedNativeEpisodeKey
+    && a.directFailure === b.directFailure
+    && sameAntigravityTranscriptWriteBoundary(a.antigravityWriteBoundary, b.antigravityWriteBoundary);
+}
+
+/** Whether any native key of `state` is present in the durable consumed set. */
+export function isAntigravityEpisodeConsumed(
+  consumedKeys: readonly string[] | undefined,
+  state: CliUsageLimitState | undefined,
+): boolean {
+  if (!consumedKeys?.length || !state) return false;
+  const keys = cliUsageLimitNativeKeys(state);
+  if (keys.length === 0) return false;
+  return keys.some(key => consumedKeys.includes(key));
+}
+
+/** Append all native keys of one or more settled episodes into a bounded FIFO
+ *  consumed list (default cap 32), avoiding duplicates. */
+export function appendConsumedAntigravityQuotaKeys(
+  existing: readonly string[] | undefined,
+  episodes: readonly (CliUsageLimitState | undefined)[],
+  limit = 32,
+): readonly string[] | undefined {
+  const next = existing ? [...existing] : [];
+  let changed = false;
+  for (const episode of episodes) {
+    for (const key of cliUsageLimitNativeKeys(episode)) {
+      if (!next.includes(key)) {
+        next.push(key);
+        changed = true;
+      }
+    }
+  }
+  if (!changed) return existing;
+  return next.length > limit ? next.slice(next.length - limit) : next;
+}
+
 export function usageLimitStateKey(state: CliUsageLimitState): string {
   const key = `${state.kind}:${state.retryAtMs}:${state.retryLabel}`;
-  return state.relativeResetKey ? `${key}:${state.relativeResetKey}` : key;
+  const episode = cliUsageLimitEpisodeKey(state);
+  return episode ? `${key}:${episode}` : key;
+}
+
+/** Stable worker-side evidence fingerprint for frame deduplication. Omits
+ *  per-tick recomputed `retryAtMs` when an explicit episode key exists or the
+ *  state is a synthetic bare-429 cooldown, preventing per-tick IPC spam while
+ *  still firing on proof, source, episode, or `retryReady` transitions. */
+export function usageLimitEvidenceKey(state: CliUsageLimitState | undefined): string {
+  if (!state) return '';
+  const episode = cliUsageLimitEpisodeKey(state);
+  const includeRetryAt = !episode && !isTransientRateLimit(state);
+  return JSON.stringify([
+    state.kind,
+    includeRetryAt ? state.retryAtMs : null,
+    state.retryLabel,
+    state.retryReady,
+    state.source ?? null,
+    state.nativeEpisodeKey ?? null,
+    state.linkedNativeEpisodeKey ?? null,
+    state.relativeResetKey ?? null,
+    state.directFailure === true,
+    state.antigravityWriteBoundary
+      ? [
+        state.antigravityWriteBoundary.sampledTranscriptPath ?? null,
+        state.antigravityWriteBoundary.minByteOffset,
+        state.antigravityWriteBoundary.skipPriorMatches ?? 0,
+      ]
+      : null,
+  ]);
+}
+
+/** Semantic dedup suffix folded into screenshot pixel keys so static-pixel
+ *  frames still emit on proof, episode, expiry, or recovery transitions. */
+export function screenshotUsageLimitDedupSuffix(frame: {
+  status: string;
+  usageLimit?: CliUsageLimitState;
+  expiredAntigravityQuota?: CliUsageLimitState;
+  usageLimitRecovery?: string;
+}): string {
+  const parts: string[] = [];
+  if (frame.status === 'limited' || frame.usageLimit) {
+    parts.push(`status=${frame.status}`);
+    parts.push(`limit=${usageLimitEvidenceKey(frame.usageLimit)}`);
+  }
+  if (frame.expiredAntigravityQuota) {
+    parts.push(`expired=${cliUsageLimitEpisodeKey(frame.expiredAntigravityQuota) ?? usageLimitStateKey(frame.expiredAntigravityQuota)}`);
+  }
+  if (frame.usageLimitRecovery) {
+    parts.push(`recovery=${frame.usageLimitRecovery}`);
+  }
+  return parts.length > 0 ? `:${parts.join(':')}` : '';
+}
+
+/** Stable scope identifying the logical turn / direct-input generation that
+ *  produced a usage-limit observation. Used to pin synthetic bare-429 cooldowns
+ *  within a single turn without leaking expired cooldowns across turns. */
+export function computeUsageLimitTurnScope(
+  turnId: string | undefined,
+  dispatchAttempt: number | undefined,
+  directInputEpoch: number | undefined,
+): string {
+  return JSON.stringify([turnId ?? null, dispatchAttempt ?? null, directInputEpoch ?? 0]);
+}
+
+/** Fields of a {@link computeUsageLimitTurnScope} scope, or `undefined` when unparsable. */
+export function parseUsageLimitTurnScope(scope: string | undefined):
+  { turnId: string | null; dispatchAttempt: number | null; directInputEpoch: number } | undefined {
+  if (!scope) return undefined;
+  try {
+    const parsed = JSON.parse(scope);
+    if (!Array.isArray(parsed) || parsed.length !== 3) return undefined;
+    const [turnId, dispatchAttempt, directInputEpoch] = parsed;
+    if (turnId !== null && typeof turnId !== 'string') return undefined;
+    if (dispatchAttempt !== null && typeof dispatchAttempt !== 'number') return undefined;
+    if (typeof directInputEpoch !== 'number') return undefined;
+    return { turnId, dispatchAttempt, directInputEpoch };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Exact attempt identity for limit-recovery evidence. Missing attempts match
+ *  only other missing attempts: a compatibility terminal must never wildcard
+ *  an explicitly attempt-scoped refusal (or vice versa). */
+export function sameUsageLimitDispatchAttempt(
+  left: number | null | undefined,
+  right: number | null | undefined,
+): boolean {
+  return left == null ? right == null : left === right;
+}
+
+export interface ReconcileUsageLimitOptions {
+  nowMs?: number;
+  /** Explicitly opt into pinning synthetic `5-10 min` hard-429 cooldowns across
+   *  5-minute bucket rollovers ONLY within the same turn/input generation.
+   *  Defaults fail-closed to `false` so new turns never inherit expired cooldowns. */
+  sameTransientTurn?: boolean;
 }
 
 /** Repeated screenshots contain the same relative duration, not a new reset.
@@ -315,16 +719,147 @@ export function usageLimitStateKey(state: CliUsageLimitState): string {
 export function reconcileUsageLimitState(
   previous: CliUsageLimitState | undefined,
   incoming: CliUsageLimitState,
-  nowMs = Date.now(),
+  nowMsOrOpts: number | ReconcileUsageLimitOptions = Date.now(),
 ): CliUsageLimitState {
-  if (!incoming.relativeResetKey || previous?.relativeResetKey !== incoming.relativeResetKey
-    || previous.kind !== incoming.kind || !Number.isFinite(previous.retryAtMs)) return incoming;
-  return {
-    ...incoming,
-    retryAtMs: previous.retryAtMs,
-    retryReady: previous.retryReady || nowMs >= previous.retryAtMs,
-    ...(previous.source ? { source: previous.source } : {}),
-  };
+  if (!previous || !Number.isFinite(previous.retryAtMs)) return incoming;
+  const nowMs = typeof nowMsOrOpts === 'number' ? nowMsOrOpts : (nowMsOrOpts.nowMs ?? Date.now());
+  const sameTransientTurn = typeof nowMsOrOpts === 'number' ? false : nowMsOrOpts.sameTransientTurn === true;
+
+  if (sameTransientTurn && isTransientRateLimit(previous) && isTransientRateLimit(incoming)) {
+    return {
+      ...incoming,
+      retryAtMs: previous.retryAtMs,
+      retryReady: previous.retryReady || nowMs >= previous.retryAtMs,
+    };
+  }
+
+  const prevKeys = cliUsageLimitNativeKeys(previous);
+  const nextKeys = cliUsageLimitNativeKeys(incoming);
+
+  // 1. Same native or linked episode, or same generic relativeResetKey.
+  if (isSameUsageLimitEpisode(previous, incoming)) {
+    const mergedKeys = [...new Set([...nextKeys, ...prevKeys])];
+    const logKey = mergedKeys.find(k => k.startsWith('log:'));
+    const composerKey = mergedKeys.find(k => k.startsWith('composer:'));
+    const primaryKey = logKey ?? composerKey;
+    const linkedKey = logKey && composerKey ? composerKey : undefined;
+    const source = incoming.source ?? previous.source;
+    const next: CliUsageLimitState = {
+      ...incoming,
+      retryAtMs: previous.retryAtMs,
+      retryReady: previous.retryReady || nowMs >= previous.retryAtMs,
+      ...(source ? { source } : {}),
+    };
+    if (primaryKey) next.nativeEpisodeKey = primaryKey;
+    else delete next.nativeEpisodeKey;
+    if (linkedKey) next.linkedNativeEpisodeKey = linkedKey;
+    else delete next.linkedNativeEpisodeKey;
+    return next;
+  }
+
+  // 2. Generic partial frame upgraded to a confirmed native episode on the same relativeResetKey.
+  if (
+    prevKeys.length === 0
+    && nextKeys.length > 0
+    && previous.kind === incoming.kind
+    && Boolean(previous.relativeResetKey && previous.relativeResetKey === incoming.relativeResetKey)
+  ) {
+    return {
+      ...incoming,
+      retryAtMs: previous.retryAtMs,
+      retryReady: previous.retryReady || nowMs >= previous.retryAtMs,
+    };
+  }
+
+  // 3. Active (unexpired) native episode followed by a partial generic frame on the same relativeResetKey:
+  //    keep first deadline and native provenance so a truncated capture cannot strip native identity.
+  if (
+    prevKeys.length > 0
+    && nextKeys.length === 0
+    && previous.kind === incoming.kind
+    && Boolean(previous.relativeResetKey && previous.relativeResetKey === incoming.relativeResetKey)
+    && !isExpiredNativeAntigravityQuota(previous, nowMs)
+  ) {
+    return {
+      ...incoming,
+      retryAtMs: previous.retryAtMs,
+      retryReady: previous.retryReady || nowMs >= previous.retryAtMs,
+      ...(previous.source ? { source: previous.source } : {}),
+      ...(previous.nativeEpisodeKey ? { nativeEpisodeKey: previous.nativeEpisodeKey } : {}),
+      ...(previous.linkedNativeEpisodeKey ? { linkedNativeEpisodeKey: previous.linkedNativeEpisodeKey } : {}),
+    };
+  }
+
+  return incoming;
+}
+
+export type UsageLimitTriggerEdge =
+  | { readonly kind: 'entered'; readonly notificationKey: string }
+  | { readonly kind: 'replaced_expired'; readonly notificationKey: string }
+  | { readonly kind: 'native_confirmation'; readonly notificationKey: string }
+  | { readonly kind: 'replaced_native'; readonly notificationKey: string }
+  | { readonly kind: 'replaced_transient_turn'; readonly notificationKey: string };
+
+/** Single canonical daemon trigger-edge classifier shared by `screen_update`
+ *  and `screenshot_uploaded`. Returns an edge iff rotation / fallback / owner
+ *  notification should be evaluated for this state transition. */
+export function classifyUsageLimitTriggerEdge(input: {
+  prevStatus?: string;
+  prevLimit?: CliUsageLimitState;
+  prevTurnScope?: string;
+  nextLimit: CliUsageLimitState;
+  nextTurnScope?: string;
+  nowMs?: number;
+}): UsageLimitTriggerEdge | undefined {
+  const { prevStatus, prevLimit, prevTurnScope, nextLimit, nextTurnScope } = input;
+  const nowMs = input.nowMs ?? Date.now();
+  const nextKey = usageLimitStateKey(nextLimit);
+
+  if (prevStatus !== 'limited' || !prevLimit) {
+    return { kind: 'entered', notificationKey: nextKey };
+  }
+  if (isExpiredNativeAntigravityQuota(prevLimit, nowMs) && !isSameUsageLimitEpisode(prevLimit, nextLimit)) {
+    return { kind: 'replaced_expired', notificationKey: nextKey };
+  }
+  if (!isAntigravityNativeLimit(prevLimit) && isAntigravityNativeLimit(nextLimit)) {
+    const sameBanner = prevLimit.kind === nextLimit.kind
+      && prevLimit.retryLabel === nextLimit.retryLabel
+      && prevLimit.relativeResetKey === nextLimit.relativeResetKey;
+    return {
+      kind: 'native_confirmation',
+      notificationKey: sameBanner ? usageLimitStateKey(prevLimit) : nextKey,
+    };
+  }
+  if (isAntigravityNativeLimit(nextLimit) && !isSameUsageLimitEpisode(prevLimit, nextLimit)) {
+    return { kind: 'replaced_native', notificationKey: nextKey };
+  }
+  if (
+    isTransientRateLimit(prevLimit)
+    && isTransientRateLimit(nextLimit)
+    && prevTurnScope !== undefined
+    && nextTurnScope !== undefined
+    && prevTurnScope !== nextTurnScope
+    // The same retry-ready episode carried into a later turn is a replay of
+    // the old refusal, not a new one: a fresh hard 429 always gets a future
+    // deadline, so it can never share an already-elapsed `retryAtMs` (#4501).
+    // Both facts come from the record the daemon already holds, not from
+    // comparing the incoming deadline with the daemon clock.
+    && !(prevLimit.retryReady && isSameUsageLimitEpisode(prevLimit, nextLimit))
+  ) {
+    return { kind: 'replaced_transient_turn', notificationKey: `${nextKey}@${nextTurnScope}` };
+  }
+  if (
+    isTransientRateLimit(prevLimit)
+    && isTransientRateLimit(nextLimit)
+    && prevLimit.retryReady
+    && !nextLimit.retryReady
+  ) {
+    return {
+      kind: 'replaced_transient_turn',
+      notificationKey: nextTurnScope ? `${nextKey}@${nextTurnScope}` : nextKey,
+    };
+  }
+  return undefined;
 }
 
 /**
@@ -334,14 +869,33 @@ export function reconcileUsageLimitState(
  * The caller has already decided this IS a rate limit via a machine field, so
  * unlike detectCliUsageLimit() there is no pattern gate here — we only need to
  * fix the retry time. Claude's rate-limit records usually carry a human clock
- * in their text ("You've hit your session limit · resets 10:40pm"); when
- * `text` yields a parseable time we honor it (accurate retry_ready flip),
- * otherwise we reuse the same wall-clock-bucketed fallback the screen-text
- * hard-429 path uses so the usageLimitStateKey stays stable across repeated
+ * in their text ("You've hit your session limit · resets 10:40pm"); gateway
+ * quota 429s may instead state a dated or relative reset ("available again at
+ * 2026-12-05 17:03 UTC (in 2d4h)"). When `text` yields a usable time we
+ * honor it (accurate retry_ready flip), otherwise we reuse the same
+ * wall-clock-bucketed fallback the screen-text hard-429 path uses so the usageLimitStateKey stays stable across repeated
  * ticks within a bucket (no persist/timer churn on the daemon side).
  */
-export function structuredRateLimitState(text = '', now = new Date()): CliUsageLimitState {
-  const parsed = parseMeridiemTime(text, now);
+export function structuredRateLimitState(
+  text = '',
+  now: Date = new Date(),
+  /** Epoch ms of the failure record the text came from. Relative hints are
+   *  anchored to it; omit (or pass undefined) to anchor at `now`. */
+  eventAtMs?: number,
+): CliUsageLimitState {
+  // A parsed reset marks the limit as not transient, so the quota fallback
+  // chain switches at once instead of retrying the same CLI. A wall clock keeps
+  // that meaning as before. For dated and relative resets, drop the ones that
+  // have passed relative to the decision clock and take the earliest; it counts
+  // only when it is past the same-CLI retry window, otherwise the transient
+  // cooldown applies and the chain still retries.
+  const nowMs = now.getTime();
+  const anchorMs = typeof eventAtMs === 'number' && Number.isFinite(eventAtMs) ? eventAtMs : nowMs;
+  const earliest = statedResetCandidates(text, nowMs, anchorMs)
+    .filter(reset => reset.retryAtMs > nowMs)
+    .reduce<StatedReset | null>((min, reset) => (!min || reset.retryAtMs < min.retryAtMs ? reset : min), null);
+  const parsed = parseMeridiemTime(text, now)
+    ?? (earliest && earliest.retryAtMs - nowMs >= STATED_RESET_EXHAUSTED_MIN_WAIT_MS ? earliest : null);
   const { retryAtMs, retryLabel } = parsed ?? hardRateLimitFallbackTime(now);
   return {
     limited: true,
@@ -364,8 +918,9 @@ export function structuredCodexLimitState(
   text = '',
   kind?: CliUsageLimitKind,
   now = new Date(),
+  eventAtMs?: number,
 ): CliUsageLimitState {
-  const state = structuredRateLimitState(text, now);
+  const state = structuredRateLimitState(text, now, eventAtMs);
   const resolved = kind
     ?? (!hasPattern(text, RATE_LIMIT_PATTERNS) && hasPattern(text, USAGE_LIMIT_PATTERNS) ? 'usage' : 'rate');
   return { ...state, kind: resolved };

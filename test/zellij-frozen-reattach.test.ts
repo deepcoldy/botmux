@@ -10,11 +10,15 @@
  * Run:  pnpm vitest run test/zellij-frozen-reattach.test.ts
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { readFileSync, rmSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 
 // Mock child_process so ZellijBackend.hasSession()/probeSession() are
 // controllable: a 'true'-looking list-sessions output simulates the not-yet-
 // reaped session a live re-probe would still see.
 vi.mock('node:child_process', () => ({
+  execFile: vi.fn(),
+  execSync: vi.fn(() => ''),
   execFileSync: vi.fn(),
   spawnSync: vi.fn(),
 }));
@@ -33,6 +37,7 @@ vi.mock('node-pty', () => ({
 import { execFileSync } from 'node:child_process';
 import * as pty from 'node-pty';
 import { ZellijBackend } from '../src/adapters/backend/zellij-backend.js';
+import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
 
 const mockedExecFileSync = vi.mocked(execFileSync);
 const mockedPtySpawn = vi.mocked(pty.spawn);
@@ -117,6 +122,43 @@ describe('ZellijBackend frozen reattach decision', () => {
     const args = mockedPtySpawn.mock.calls[0][1] as string[];
     expect(args).toContain('--new-session-with-layout');
     expect(args).not.toContain('attach');
+  });
+
+  it('rejects a credential-source warm prediction that downgrades to fresh', () => {
+    mockedExecFileSync.mockReturnValue('' as unknown as Buffer);
+    const be = new ZellijBackend(SESSION, { ownsSession: true, isReattach: true, reattachDecision: 'frozen' });
+    expect(() => be.spawn('claude', [], { ...spawnOpts, expectedReattach: true })).toThrow(/reattach outcome changed/);
+    expect(be.isReattach).toBe(false);
+    expect(mockedPtySpawn).not.toHaveBeenCalled();
+  });
+
+  it('rejects a credential-source fresh prediction that flips to reattach', () => {
+    listSessionsReportsLive();
+    const be = new ZellijBackend(SESSION, { ownsSession: true, isReattach: false });
+    expect(() => be.spawn('claude', [], { ...spawnOpts, expectedReattach: false })).toThrow(/reattach outcome changed/);
+    expect(be.isReattach).toBe(true);
+    expect(mockedPtySpawn).not.toHaveBeenCalled();
+  });
+
+  it('keeps the native wake Mod in the fresh layout after a predicted reattach is downgraded', () => {
+    mockedExecFileSync.mockReturnValue('' as unknown as Buffer); // authoritative: no live sessions
+    const adapter = createClaudeCodeAdapter('/usr/bin/claude');
+    const modDir = join(adapter.pluginDir!, 'native-wake');
+    const args = adapter.buildArgs({
+      sessionId: 's', resume: false, reattach: true,
+      cliVersion: '2.1.333 (Claude Code)', promptInjection: 'none',
+    });
+    const be = new ZellijBackend(SESSION, { ownsSession: true, isReattach: true, reattachDecision: 'frozen' });
+    be.spawn('claude', args, spawnOpts);
+
+    expect(be.isReattach).toBe(false);
+    const zellijArgs = mockedPtySpawn.mock.calls[0][1] as string[];
+    const layoutPath = zellijArgs[zellijArgs.indexOf('--new-session-with-layout') + 1]!;
+    try {
+      expect(readFileSync(layoutPath, 'utf8')).toContain(modDir);
+    } finally {
+      rmSync(dirname(layoutPath), { recursive: true, force: true });
+    }
   });
 
   it('keeps a frozen reattach when the probe is INDETERMINATE (bias preserved)', () => {

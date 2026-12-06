@@ -266,7 +266,85 @@ function matchCodexRolloutPath(target: string): CodexRolloutRef | undefined {
   return { path: target, cliSessionId: sid };
 }
 
+/** A non-blocking question the model asked through `request_user_input_async`.
+ *  The Codex app-server delivers the same item over JSON-RPC; a TUI session
+ *  has no such channel, so its rollout record is the only place the question
+ *  exists. Bounded and strict: a malformed record is ignored, never guessed. */
+export interface CodexAsyncQuestionRecord {
+  itemId: string;
+  threadId?: string;
+  nativeTurnId?: string;
+  questions: Array<{ title: string; options: string[] }>;
+}
+
+const CODEX_ASYNC_QUESTION_MAX = 8;
+const CODEX_ASYNC_QUESTION_OPTIONS_MAX = 20;
+const CODEX_ASYNC_QUESTION_TITLE_MAX = 4000;
+const CODEX_ASYNC_QUESTION_OPTION_MAX = 500;
+
+function codexAsyncQuestionRecord(payload: any): CodexAsyncQuestionRecord | undefined {
+  const item = payload?.item;
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return undefined;
+  if (typeof item.type !== 'string' || item.type.toLowerCase() !== 'agentmessage') return undefined;
+  if (item.delivery !== 'async' || !Array.isArray(item.questions) || item.questions.length === 0) return undefined;
+  const itemId = typeof item.id === 'string' ? item.id : '';
+  if (!itemId || itemId.length > 128) return undefined;
+  const questions: CodexAsyncQuestionRecord['questions'] = [];
+  for (const raw of item.questions.slice(0, CODEX_ASYNC_QUESTION_MAX)) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    // The RPC parser refuses secret questions; a rollout card must not leak
+    // one into the chat either. Reject the whole batch, never downgrade it.
+    if (raw.isSecret === true) return undefined;
+    const title = typeof raw.title === 'string' ? raw.title.trim() : '';
+    if (!title || title.length > CODEX_ASYNC_QUESTION_TITLE_MAX) return undefined;
+    const rawOptions = raw.options;
+    if (rawOptions !== undefined && rawOptions !== null && !Array.isArray(rawOptions)) return undefined;
+    const options: string[] = [];
+    if (Array.isArray(rawOptions)) {
+      if (rawOptions.length > CODEX_ASYNC_QUESTION_OPTIONS_MAX) return undefined;
+      for (const option of rawOptions) {
+        if (typeof option !== 'string' || !option.trim()) return undefined;
+        options.push(option.slice(0, CODEX_ASYNC_QUESTION_OPTION_MAX));
+      }
+    }
+    questions.push({ title, options });
+  }
+  return {
+    itemId,
+    ...(typeof payload.thread_id === 'string' && payload.thread_id ? { threadId: payload.thread_id } : {}),
+    ...(typeof payload.turn_id === 'string' && payload.turn_id ? { nativeTurnId: payload.turn_id } : {}),
+    questions,
+  };
+}
+
+export function isCursorInputMarker(value: string | undefined): value is string {
+  return value !== undefined
+    && /^<botmux_routing>botmux_input_id: [0-9a-f]{32}<\/botmux_routing>$/.test(value);
+}
+
+/** Cursor's raw PTY can leave a backslash on the preceding line. Keep the
+ * correlation block on its own single line so the marker is unchanged.
+ *
+ * Real Cursor transcript user records are wrapped by Cursor itself in a
+ * `<timestamp>…</timestamp>` prefix and a `<user_query>…</user_query>`
+ * envelope whose closing tag is the record's last line (observed on
+ * cursor-agent 2026.08–2026.09 transcripts: every user row has this shape),
+ * so the marker is not the final line of `event.text`. Scan from the last
+ * line and take the last marker-shaped line: the write's own marker is
+ * appended after the prompt and therefore outranks any marker-shaped text
+ * the prompt itself may contain. The raw submitted message passed to
+ * `CodexBridgeQueue.mark` has no envelope and still resolves to its marker. */
+export function readCursorInputMarker(text: string): string | undefined {
+  const lines = text.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const candidate = lines[i]!.trim();
+    if (isCursorInputMarker(candidate)) return candidate;
+  }
+  return undefined;
+}
+
 export interface CodexBridgeEvent {
+  verifiedCursorHcInput?: true;
   /** Synthetic uuid for dedup: `<absPath>:<byteOffset>` of the line start.
    *  Stable across re-drains because rollout files are append-only. The
    *  cross-generation bridge rewrites this to a content id (see
@@ -307,7 +385,7 @@ export interface CodexBridgeEvent {
    *     instead of expiring, but is NOT started (the running work is not it)
    *   - 'cli_settled' (Pi) says the CLI finished all queued work; a head
    *     still held by it was not taken up and resumes its normal lease */
-  kind: 'user' | 'turn_started' | 'assistant_final' | 'turn_aborted' | 'turn_bind' | 'cot' | 'input_queued' | 'cli_settled';
+  kind: 'user' | 'turn_started' | 'assistant_final' | 'turn_aborted' | 'turn_bind' | 'cot' | 'input_queued' | 'cli_settled' | 'async_question';
   /** Concatenated text from the message's content blocks (input_text for
    *  user, output_text for assistant). Empty for 'cot' events. */
   text: string;
@@ -318,17 +396,34 @@ export interface CodexBridgeEvent {
    * (e.g. TRAE's native skill expansion). An empty list requires the recorded
    * input itself to match exactly. Never derived from assistant text. */
   inputTextAliases?: string[];
+  /** Comparison-only input after soft-newline residue is stripped. The driver
+   * shares this object with the matching final so an ambiguous turn can be
+   * ignored as a unit, including during buffered replay. */
+  softNewlineInput?: { candidate: string };
+  /** Managed Cursor correlation. A terminal carries the same user record's
+   * marker and byte position. It identifies the reply route, not exact input. */
+  cursorInputMarker?: { value: string; userUuid: string; jsonlPath: string; userOffset: number };
   /** For kind 'cot': the thinking / tool-call entries parsed from this line. */
   cotEntries?: CodexCotEntry[];
+  /** For kind 'async_question': a non-blocking question the model asked. The
+   *  TUI has no JSON-RPC channel for it; it never starts or closes a turn. */
+  asyncQuestion?: CodexAsyncQuestionRecord;
   /** For kind 'cot' (Codex): the text of an assistant message written inside
    *  the turn — commentary, or the final answer just before `task_complete`.
    *  Never a turn boundary and never part of the thinking timeline; it lets
    *  the worker see what the model said right after a same-turn steer. */
   assistantMessage?: string;
+  /** Antigravity 在新输入边界交付上一轮后台等待期间已生成的正文。 */
+  antigravityBackgroundProgress?: true;
   /** For kind 'cot' (Codex): the model called a tool here, but the call's
    *  thinking-timeline entry is deferred (a wrapped shell call surfaces when
    *  its command completes, or at the turn's end). Marks the moment only. */
   toolCallBoundary?: true;
+  /** For kind 'cot' (Codex): a command's completion record. Its 'tool_call'
+   *  entry feeds the thinking timeline, but the record is written when the
+   *  command finished — possibly after later model output, or for an earlier
+   *  turn — so it is not where the model called a tool. */
+  toolCompletion?: true;
   /** Optional durable-delivery terminal outcome carried by bridges with an
    *  explicit completion record (for example Grok `turn_completed`). Codex
    *  final-answer records omit it and retain the historical completed
@@ -482,6 +577,7 @@ export function codexCotEntriesFromResponseItem(p: any): CodexCotEntry[] {
 export const CODEX_RATE_LIMIT_ERROR_CODE = 'codex_rate_limited';
 export const CODEX_AUTH_ERROR_CODE = 'codex_auth_failed';
 export const CODEX_INVALID_REQUEST_ERROR_CODE = 'codex_invalid_request';
+export const CODEX_MODEL_UNAVAILABLE_ERROR_CODE = 'codex_model_unavailable';
 export const CODEX_CONNECTION_ERROR_CODE = 'codex_connection_failed';
 /** Model gateway / upstream service failure (5xx, gRPC stream cancel, …):
  *  the request reached the model service but the SERVER side failed. Distinct
@@ -550,29 +646,28 @@ function parseEmbeddedJson(value: unknown): unknown {
   try { return JSON.parse(trimmed); } catch { return undefined; }
 }
 
-/** Peel provider wrappers such as `{ message: "{\"error\":{...}}" }`. */
-function codexFailureLeaf(error: unknown): unknown {
+/** Visit only provider error wrappers, never arbitrary request payload or metadata. */
+function codexFailureEnvelopes(error: unknown): unknown[] {
+  const envelopes = [error];
   let current = error;
   for (let depth = 0; depth < 6; depth++) {
     const parsed = parseEmbeddedJson(current);
     if (parsed !== undefined) {
       current = parsed;
-      continue;
+    } else {
+      if (!current || typeof current !== 'object') break;
+      const value = current as Record<string, unknown>;
+      const next = value.error !== undefined ? value.error : parseEmbeddedJson(value.message);
+      if (next === undefined) break;
+      current = next;
     }
-    if (!current || typeof current !== 'object') break;
-    const value = current as Record<string, unknown>;
-    if (value.error !== undefined) {
-      current = value.error;
-      continue;
-    }
-    const parsedMessage = parseEmbeddedJson(value.message);
-    if (parsedMessage !== undefined) {
-      current = parsedMessage;
-      continue;
-    }
-    break;
+    envelopes.push(current);
   }
-  return current;
+  return envelopes;
+}
+
+function codexFailureLeaf(error: unknown): unknown {
+  return codexFailureEnvelopes(error).at(-1);
 }
 
 /** Opt-in capacity discriminator for Codex recovery, separate from the shared
@@ -681,12 +776,78 @@ export function safeFailureSummary(error: unknown): string | undefined {
  *  Shared with the TRAE drainer (traex-transcript.ts), whose task_complete
  *  error payloads use the same Codex-family shape — keep one classifier so
  *  both bridges map e.g. connection failures to the same code. */
+const CODEX_HTTP_FAILURES: Readonly<Record<string, string>> = {
+  '400': CODEX_INVALID_REQUEST_ERROR_CODE,
+  '401': CODEX_AUTH_ERROR_CODE,
+  '403': CODEX_AUTH_ERROR_CODE,
+  '413': CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE,
+  '429': CODEX_RATE_LIMIT_ERROR_CODE,
+  '500': CODEX_UPSTREAM_ERROR_CODE,
+  '502': CODEX_UPSTREAM_ERROR_CODE,
+  '503': CODEX_UPSTREAM_ERROR_CODE,
+  '504': CODEX_UPSTREAM_ERROR_CODE,
+};
+
+type CodexHttpStatusFields = {
+  status?: unknown;
+  status_code?: unknown;
+  statusCode?: unknown;
+};
+
+function codexMappedHttpFailure(raw: unknown): string | undefined {
+  if ((typeof raw !== 'number' && typeof raw !== 'string') || !/^\d{3}$/.test(String(raw))) return undefined;
+  return CODEX_HTTP_FAILURES[String(raw)];
+}
+
+type CodexHttpEnvelope = CodexHttpStatusFields & {
+  codex_error_info?: { http_connection_failed?: { http_status_code?: unknown } };
+  codexErrorInfo?: { httpConnectionFailed?: { httpStatusCode?: unknown } };
+  response?: unknown;
+};
+
+function codexStructuredHttpFailure(record: CodexHttpEnvelope): string | undefined {
+  const raw = record.codex_error_info?.http_connection_failed?.http_status_code
+    ?? record.codexErrorInfo?.httpConnectionFailed?.httpStatusCode
+    ?? record.status_code ?? record.statusCode ?? record.status;
+  const failure = codexMappedHttpFailure(raw);
+  if (failure) return failure;
+
+  // SDK errors commonly keep the HTTP status on a response wrapper. Read only
+  // its explicit status fields; never descend into request or metadata.
+  const response = record.response;
+  if (!response || typeof response !== 'object') return undefined;
+  const fields = response as CodexHttpStatusFields;
+  return codexMappedHttpFailure(fields.status_code ?? fields.statusCode ?? fields.status);
+}
+
+function codexHttpFailure(error: unknown): string | undefined {
+  const envelopes = codexFailureEnvelopes(error);
+  for (const item of envelopes) {
+    if (!item || typeof item !== 'object') continue;
+    const failure = codexStructuredHttpFailure(item as CodexHttpEnvelope);
+    if (failure) return failure;
+  }
+  for (const item of envelopes) {
+    const message = typeof item === 'string' ? item : (item as { message?: unknown } | null)?.message;
+    if (typeof message !== 'string') continue;
+    // Match HTTP diagnostics and SDK status-line/body prefixes, never an array
+    // index, duration, or arbitrary numeric fragment elsewhere in a message.
+    const match = /\b(?:http(?:\/\d+(?:\.\d+)?)?(?: status(?: code)?)?|unexpected status(?: code)?|(?:response )?status(?: code)?)(?:\s*[:=]\s*|\s+)([45]\d\d)\b/i.exec(message)
+      ?? /^\s*([45]\d\d)(?=:|\s*$|\s+[{<]|\s+(?:bad request|unauthorized|forbidden|access denied|request entity too large|payload too large|too many requests|internal server error|server error|bad gateway|service unavailable|gateway timeout)\b)/i.exec(message);
+    if (match && CODEX_HTTP_FAILURES[match[1]!]) return CODEX_HTTP_FAILURES[match[1]!];
+  }
+  return envelopes.some(item => (item as { type?: unknown } | null)?.type === 'request_too_large')
+    ? CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE : undefined;
+}
+
 export function codexTaskFailureCode(error: unknown): string {
+  const httpFailure = codexHttpFailure(error);
+  if (httpFailure) return httpFailure;
   let serialized = '';
-  try { serialized = JSON.stringify(error); } catch { serialized = String(error ?? ''); }
+  try { serialized = JSON.stringify(error) ?? ''; } catch { serialized = String(error ?? ''); }
   const normalized = serialized.toLowerCase();
-  if (/\b429\b|too many requests|rate[_ -]?limit/.test(normalized)) return CODEX_RATE_LIMIT_ERROR_CODE;
-  if (/\b401\b|\b403\b|unauthorized|forbidden|authentication|invalid[_ -]?(?:api[_ -]?)?key/.test(normalized)) {
+  if (/too many requests|rate[_ -]?limit/.test(normalized)) return CODEX_RATE_LIMIT_ERROR_CODE;
+  if (/unauthorized|forbidden|authentication|invalid[_ -]?(?:api[_ -]?)?key/.test(normalized)) {
     return CODEX_AUTH_ERROR_CODE;
   }
   // Request body over the gateway's byte cap. Checked before the generic
@@ -695,10 +856,10 @@ export function codexTaskFailureCode(error: unknown): string {
   // is actively misleading here — the service answered, it just refused the
   // size). Matches both the status code and the openresty/nginx body text,
   // because some gateways only put it in the HTML title.
-  if (/\b413\b|payload too large|request entity too large|body too large|entity too large/.test(normalized)) {
+  if (/payload too large|request entity too large|body too large|entity too large/.test(normalized)) {
     return CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE;
   }
-  if (/invalid_request|invalid request|validation|empty_string|\b400\b|\b-4003\b/.test(normalized)) {
+  if (/invalid_request|invalid request|validation|empty_string|\b-4003\b/.test(normalized)) {
     return CODEX_INVALID_REQUEST_ERROR_CODE;
   }
   // Model gateway / upstream failures: the service answered but failed
@@ -707,7 +868,7 @@ export function codexTaskFailureCode(error: unknown): string {
   // upstream rather than a local connectivity problem. Observed live:
   // "upstream stream error: rpc error: code = 1 desc = Cancelled by backend
   // [biz error]" (model gateway cancelling the stream mid-turn).
-  if (/upstream|rpc error|cancell?ed by backend|gateway|\b50[0234]\b|service unavailable|internal server error|overloaded/.test(normalized)) {
+  if (/upstream|rpc error|cancell?ed by backend|gateway|service unavailable|internal server error|overloaded/.test(normalized)) {
     return CODEX_UPSTREAM_ERROR_CODE;
   }
   if (/econn|connection|network|socket|timed?\s*out|timeout|dns|enotfound/.test(normalized)) {
@@ -725,6 +886,16 @@ export function codexTaskFailureCode(error: unknown): string {
  *  so TRAE / pi keep their taxonomy (TraeX continuation would otherwise start
  *  retrying an exhausted quota as a transient rate limit). */
 export function codexRolloutFailureCode(error: unknown): string {
+  // Only an exact, structured provider code is evidence of model rejection.
+  // Do not classify a transient 503, an arbitrary message, or a tool's output
+  // as a withdrawn model. Keep the shared TraeX classifier unchanged.
+  const leaf = codexFailureLeaf(error);
+  if (leaf && typeof leaf === 'object') {
+    const code = (leaf as Record<string, unknown>).code;
+    if (typeof code === 'string' && /^(model_not_found|model_not_available|model_unavailable)$/.test(code)) {
+      return CODEX_MODEL_UNAVAILABLE_ERROR_CODE;
+    }
+  }
   if (isCodexUsageLimitError(error)) return CODEX_RATE_LIMIT_ERROR_CODE;
   if (isCodexCapacityError(error)) return CODEX_CAPACITY_ERROR_CODE;
   return codexTaskFailureCode(error);
@@ -1345,15 +1516,26 @@ function joinTextBlocks(content: unknown, kind: 'input_text' | 'output_text'): s
   return parts.join('');
 }
 
-/** Codex persists automatic context refreshes as role=user, including mid-turn
- * date/subagent updates. They must not look like local input to an adopt queue.
+/** Content kinds Codex writes as role=user on its own: environment refreshes
+ *  and the AGENTS.md instructions it injects at the start of a conversation
+ *  (fresh, or after /clear and /new). */
+const CODEX_HARNESS_USER_CONTENT_KINDS: ReadonlySet<string> = new Set([
+  'environments.environment_context',
+  'agents_md.instructions',
+]);
+
+/** Codex persists automatic context as role=user: date/subagent environment
+ * updates (also mid-turn) and the AGENTS.md block that opens a conversation.
+ * They must not look like input: an adopt queue would synthesise a local turn
+ * from them, and the AGENTS.md text contains common words ("继续", "test"), so
+ * its fingerprint check could start a short pending Lark message early.
  * Explicit content kinds win over text so a user can quote an environment block.
  * Older rollouts lack kinds; recognize only a complete standalone wrapper there. */
 function isCodexEnvironmentUpdate(metadata: unknown, text: string): boolean {
   if (metadata && typeof metadata === 'object' && 'content_item_kinds' in metadata) {
     const kinds: unknown = metadata.content_item_kinds;
     return Array.isArray(kinds) && kinds.length > 0
-      && kinds.every((kind: unknown) => kind === 'environments.environment_context');
+      && kinds.every((kind: unknown) => typeof kind === 'string' && CODEX_HARNESS_USER_CONTENT_KINDS.has(kind));
   }
   const trimmed = text.trim();
   const opening = '<environment_context>';
@@ -1770,7 +1952,7 @@ function terminalExecFallbacks(
     ]);
     return [{
       uuid: `${path}:${call.outputOffset}`, rawId: call.outputRawId, timestampMs: call.outputTimestampMs ?? Date.now(),
-      kind: 'cot' as const, text: '', cotEntries,
+      kind: 'cot' as const, text: '', cotEntries, toolCompletion: true as const,
     }];
   });
 }
@@ -1959,6 +2141,16 @@ export function drainCodexRollout(
         continue;
       }
     }
+    // A non-blocking question is a completed async AgentMessage. It is not a
+    // turn boundary and not cosmetic CoT: surface it as its own event so the
+    // worker can card it without touching the queue's turn attribution.
+    if (obj.type === 'event_msg' && p.type === 'item_completed') {
+      const asyncQuestion = codexAsyncQuestionRecord(p);
+      if (asyncQuestion) {
+        events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'async_question', text: '', asyncQuestion });
+        continue;
+      }
+    }
     if (obj.type === 'event_msg' && p.type === 'item_completed' && p.item?.type === 'CommandExecution') {
       const item = p.item;
       const command = Array.isArray(item.command) ? item.command : [];
@@ -1974,7 +2166,7 @@ export function drainCodexRollout(
         .join('\n');
       const output = formatted || aggregated || streams;
       cotEntries.push({ kind: 'tool_result', id, result: truncateForCot(output, COT_TOOL_RESULT_MAX_CHARS) });
-      events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'cot', text: '', cotEntries });
+      events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'cot', text: '', cotEntries, toolCompletion: true });
       continue;
     }
     // A terminal without native identity cannot safely settle a queued turn.
@@ -2217,4 +2409,81 @@ export function readLatestRolloutRuntime(path: string, scanMaxBytes: number): Ro
 
 export function readLatestCodexRuntime(path: string): RolloutRuntimeSnapshot {
   return readLatestRolloutRuntime(path, CODEX_RUNTIME_SCAN_MAX_BYTES);
+}
+
+/** Bounded tail read shared by the async-question recovery helpers. The
+ *  records they need are written by the active turn, so a multi-megabyte
+ *  rollout does not need a full scan. */
+function readRolloutTail(path: string, maxBytes: number): string | undefined {
+  if (!path) return undefined;
+  try {
+    const end = statSync(path).size;
+    const start = Math.max(0, end - Math.max(0, maxBytes));
+    if (end <= start) return undefined;
+    const fd = openSync(path, 'r');
+    try {
+      const buffer = Buffer.allocUnsafe(end - start);
+      const read = readSync(fd, buffer, 0, buffer.length, start);
+      return buffer.subarray(0, read).toString('utf8');
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether this rollout already carries the native reply envelope for the
+ *  question. The reply is an ordinary user message written after the
+ *  question, so a tail scan is sufficient. */
+export function codexRolloutHasAsyncQuestionReply(
+  path: string, itemId: string, maxBytes = 4 * 1024 * 1024,
+): boolean {
+  if (!itemId) return false;
+  const text = readRolloutTail(path, maxBytes);
+  return !!text && text.includes('send_user_message_question_reply') && text.includes(itemId);
+}
+
+/** The latest async question in the rollout tail that has no reply envelope
+ *  after it. A worker restart baselines the incremental drain at the end and
+ *  never replays the question, so recovery asks this once. */
+export function findPendingCodexAsyncQuestion(
+  path: string, maxBytes = 8 * 1024 * 1024,
+): CodexAsyncQuestionRecord | undefined {
+  const text = readRolloutTail(path, maxBytes);
+  if (!text) return undefined;
+  let pending: CodexAsyncQuestionRecord | undefined;
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    let parsed: any;
+    try { parsed = JSON.parse(line); } catch { continue; }
+    if (parsed?.type === 'event_msg' && parsed.payload?.type === 'item_completed') {
+      const question = codexAsyncQuestionRecord(parsed.payload);
+      if (question) { pending = question; continue; }
+    }
+    if (pending && line.includes('send_user_message_question_reply') && line.includes(pending.itemId)) {
+      pending = undefined;
+    }
+  }
+  return pending;
+}
+
+/** First occurrence of each async question in this drain, restricted to the
+ *  session's own native thread. The caller owns `seen`, so a re-drained range
+ *  cannot card the same item twice. */
+export function selectNewCodexAsyncQuestions(
+  events: ReadonlyArray<CodexBridgeEvent>,
+  ownedThread: string | undefined,
+  seen: Set<string>,
+): CodexAsyncQuestionRecord[] {
+  const selected: CodexAsyncQuestionRecord[] = [];
+  for (const event of events) {
+    if (event.kind !== 'async_question' || !event.asyncQuestion) continue;
+    const question = event.asyncQuestion;
+    if (seen.has(question.itemId)) continue;
+    if (ownedThread && question.threadId && question.threadId !== ownedThread) continue;
+    seen.add(question.itemId);
+    selected.push(question);
+  }
+  return selected;
 }

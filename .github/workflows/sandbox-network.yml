@@ -1,36 +1,198 @@
 name: Sandbox network boundary
 
+# Narrowed to the verified runtime dependency closure of the Linux network
+# boundary test (`test/sandbox-network-linux.test.ts`), the compiled
+# single-file binary builder (`scripts/build-bun-binary.mjs`), its
+# `__sandbox-network-runner` dispatch entry (`src/standalone-entry.ts`), and
+# the Vitest unit project's config imports plus setup/globalSetup execution edges.
+#
+# Guarded against drift by `test/sandbox-network-paths.test.ts`: any new local
+# runtime import added anywhere in that closure fails unit tests until it is
+# listed here.
+#
+# Why removed hot paths are intentionally omitted:
+#   - `src/worker.ts`, `src/core/worker-pool.ts`, `src/daemon.ts`,
+#     `src/workflows/**`, `src/types.ts`: zero runtime imports from this chain
+#     (`src/types.ts` is type-only).
+#   - `src/services/**`: replaced by the single real static dependency
+#     `src/services/plugin-registry-store.ts` (via `protected-http-egress.ts`).
+#   - `src/cli.ts`: `src/standalone-entry.ts` short-circuits
+#     `__sandbox-network-runner` directly to `./sandbox-network-runner.js`
+#     before loading `cli.js`, so `src/cli.ts` is not executed by
+#     `test/sandbox-network-linux.test.ts` (even in single-file binary mode).
+#
+# Keep `pull_request.paths` and `push.paths` identical (enforced by
+# `test/sandbox-network-paths.test.ts`) so master pushes always verify changes
+# to this boundary without running on unrelated business merges.
 on:
   pull_request:
     paths:
       - '.github/workflows/sandbox-network.yml'
-      - 'src/core/sandbox-network-*'
-      - 'src/core/linux-isolation.ts'
-      - 'src/core/self-spawn.ts'
+      - '.github/actions/setup-bun/**'
+      - 'package.json'
+      - 'bun.lock'
+      - 'bunfig.toml'
+      - 'tsconfig.json'
+      - 'vitest.config.ts'
+      - 'scripts/duration-shards.mjs'
+      - 'scripts/test-concurrency.mjs'
+      - 'scripts/test-process-reaper.mjs'
+      - 'scripts/ci-net-retry.mjs'
+      - 'scripts/build-bun-binary.mjs'
+      - 'scripts/bun-native-embed-plugin.mjs'
+      - 'scripts/check-bun-version.mjs'
+      - 'scripts/generate-dashboard-embed.mjs'
+      - 'scripts/resolve-canvas-native.mjs'
+      - 'src/standalone-entry.ts'
       - 'src/sandbox-network-runner.ts'
       - 'src/adapters/backend/sandbox.ts'
+      - 'src/adapters/backend/mojo-types.ts'
+      - 'src/adapters/backend/remote-runner-protocol.ts'
       - 'src/adapters/cli/fs-policy.ts'
-      - 'src/cli.ts'
-      - 'src/worker.ts'
-      - 'src/core/worker-pool.ts'
-      - 'src/daemon.ts'
-      - 'src/services/**'
-      - 'src/workflows/**'
-      - 'src/types.ts'
+      - 'src/adapters/cli/sandbox-mode.ts'
+      - 'src/core/sandbox-network-*'
+      - 'src/core/sandbox-wrapper-launch.ts'
+      - 'src/core/sandbox-send-route.ts'
+      - 'src/core/linux-isolation.ts'
+      - 'src/core/self-spawn.ts'
+      - 'src/core/system-bwrap.ts'
+      - 'src/core/pid-namespace-peer.ts'
+      - 'src/core/loopback-peer-process.ts'
+      - 'src/core/protected-http-egress*'
+      - 'src/core/protected-loopback-attestation.ts'
+      - 'src/core/protected-mcp-capabilities.ts'
+      - 'src/core/plugins/ids.ts'
+      - 'src/core/plugins/paths.ts'
+      - 'src/core/plugins/mcp/environment.ts'
+      - 'src/core/plugins/mcp/launch-record.ts'
+      - 'src/core/plugins/mcp/private-store.ts'
+      - 'src/core/plugins/mcp/socket-auth.ts'
+      - 'src/core/plugins/mcp/socket-dir.ts'
+      - 'src/core/cli-pid-marker-handoff.ts'
+      - 'src/core/dispatch-task-tree.ts'
+      - 'src/core/history-read-options.ts'
+      - 'src/core/per-bot-env.ts'
+      - 'src/core/runtime-mode.ts'
+      - 'src/im/lark/lark-hosts.ts'
+      - 'src/im/lark/open-api-base-url.ts'
+      - 'src/services/plugin-registry-store.ts'
+      - 'src/utils/atomic-write.ts'
+      - 'src/utils/child-env.ts'
+      - 'src/utils/darwin-libproc.ts'
+      - 'src/utils/darwin-runtime-directory.ts'
+      - 'src/utils/executable.ts'
+      - 'src/utils/executable-links.ts'
+      - 'src/utils/file-lock.ts'
+      - 'src/utils/logger.ts'
+      - 'src/utils/logger-sink.ts'
+      - 'src/utils/stdio-epipe-guard.ts'
+      - 'src/utils/loopback-peers.ts'
+      - 'src/utils/proc-stat.ts'
+      - 'src/utils/process-alive.ts'
+      - 'src/utils/process-identity.ts'
+      - 'src/utils/traex-runtime-env.ts'
       - 'test/sandbox-network-*'
+      - 'test/hc-fence-global-setup.ts'
+      - 'test/hc-fence-setup.ts'
+      - 'test/helpers/fence-home-env.ts'
+      - 'test/helpers/hc-fence.ts'
+      - 'test/helpers/session-data-dir-fence.ts'
+      - 'test/helpers/systemd-fence.ts'
+      - 'test/helpers/tmux-fence.ts'
+      - 'test/tmux-fence-global-setup.ts'
+      - 'test/tmux-fence-setup.ts'
+      - 'test/unit-global-setup.ts'
+      - 'test/unit-setup.ts'
+      - 'test/helpers/ts-runner.ts'
+  push:
+    branches:
+      - master
+    paths:
+      - '.github/workflows/sandbox-network.yml'
+      - '.github/actions/setup-bun/**'
+      - 'package.json'
+      - 'bun.lock'
+      - 'bunfig.toml'
+      - 'tsconfig.json'
+      - 'vitest.config.ts'
+      - 'scripts/duration-shards.mjs'
+      - 'scripts/test-concurrency.mjs'
+      - 'scripts/test-process-reaper.mjs'
+      - 'scripts/ci-net-retry.mjs'
+      - 'scripts/build-bun-binary.mjs'
+      - 'scripts/bun-native-embed-plugin.mjs'
+      - 'scripts/check-bun-version.mjs'
+      - 'scripts/generate-dashboard-embed.mjs'
+      - 'scripts/resolve-canvas-native.mjs'
+      - 'src/standalone-entry.ts'
+      - 'src/sandbox-network-runner.ts'
+      - 'src/adapters/backend/sandbox.ts'
+      - 'src/adapters/backend/mojo-types.ts'
+      - 'src/adapters/backend/remote-runner-protocol.ts'
+      - 'src/adapters/cli/fs-policy.ts'
+      - 'src/adapters/cli/sandbox-mode.ts'
+      - 'src/core/sandbox-network-*'
+      - 'src/core/sandbox-wrapper-launch.ts'
+      - 'src/core/sandbox-send-route.ts'
+      - 'src/core/linux-isolation.ts'
+      - 'src/core/self-spawn.ts'
+      - 'src/core/system-bwrap.ts'
+      - 'src/core/pid-namespace-peer.ts'
+      - 'src/core/loopback-peer-process.ts'
+      - 'src/core/protected-http-egress*'
+      - 'src/core/protected-loopback-attestation.ts'
+      - 'src/core/protected-mcp-capabilities.ts'
+      - 'src/core/plugins/ids.ts'
+      - 'src/core/plugins/paths.ts'
+      - 'src/core/plugins/mcp/environment.ts'
+      - 'src/core/plugins/mcp/launch-record.ts'
+      - 'src/core/plugins/mcp/private-store.ts'
+      - 'src/core/plugins/mcp/socket-auth.ts'
+      - 'src/core/plugins/mcp/socket-dir.ts'
+      - 'src/core/cli-pid-marker-handoff.ts'
+      - 'src/core/dispatch-task-tree.ts'
+      - 'src/core/history-read-options.ts'
+      - 'src/core/per-bot-env.ts'
+      - 'src/core/runtime-mode.ts'
+      - 'src/im/lark/lark-hosts.ts'
+      - 'src/im/lark/open-api-base-url.ts'
+      - 'src/services/plugin-registry-store.ts'
+      - 'src/utils/atomic-write.ts'
+      - 'src/utils/child-env.ts'
+      - 'src/utils/darwin-libproc.ts'
+      - 'src/utils/darwin-runtime-directory.ts'
+      - 'src/utils/executable.ts'
+      - 'src/utils/executable-links.ts'
+      - 'src/utils/file-lock.ts'
+      - 'src/utils/logger.ts'
+      - 'src/utils/logger-sink.ts'
+      - 'src/utils/stdio-epipe-guard.ts'
+      - 'src/utils/loopback-peers.ts'
+      - 'src/utils/proc-stat.ts'
+      - 'src/utils/process-alive.ts'
+      - 'src/utils/process-identity.ts'
+      - 'src/utils/traex-runtime-env.ts'
+      - 'test/sandbox-network-*'
+      - 'test/hc-fence-global-setup.ts'
+      - 'test/hc-fence-setup.ts'
+      - 'test/helpers/fence-home-env.ts'
+      - 'test/helpers/hc-fence.ts'
+      - 'test/helpers/session-data-dir-fence.ts'
+      - 'test/helpers/systemd-fence.ts'
+      - 'test/helpers/tmux-fence.ts'
+      - 'test/tmux-fence-global-setup.ts'
+      - 'test/tmux-fence-setup.ts'
+      - 'test/unit-global-setup.ts'
+      - 'test/unit-setup.ts'
+      - 'test/helpers/ts-runner.ts'
 
 permissions:
   contents: read
 
 concurrency:
   group: sandbox-network-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  # No job runs the Electron binary that electron's postinstall downloads (the
-  # desktop release lets electron-builder fetch its own copy), and that download
-  # has no retry: one 504 fails the whole bun install (#3193).
-  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+  # Replace stale PR runs on push, but let master boundary runs finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   network-boundary:

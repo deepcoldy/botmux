@@ -22,13 +22,14 @@ export function withCardRuntimeIdentity(
     && (ds.localProcessAttestation?.cliSpawnGeneration === undefined
       || candidate.cliSpawnGeneration === ds.localProcessAttestation.cliSpawnGeneration) ? candidate : undefined;
   const staleObservation = candidate && candidate.cliId === effectiveCliId && !observed;
-  // Antigravity reports effort only over ACP. Its default terminal transport
-  // has no observation channel, so without an ACP reading it keeps showing the
-  // configured launch effort exactly as before.
-  const strictEffort = ['claude-code', 'codex', 'traex', 'grok'].includes(effectiveCliId ?? '')
+  // Antigravity reports effort only over ACP (its terminal transport has no
+  // observation channel, so without an ACP reading it keeps showing the
+  // configured launch effort). AtomCode is ACP-only, matching the other
+  // strict-observation CLIs so restarts never resurrect a stale launch default.
+  const strictEffort = ['claude-code', 'codex', 'traex', 'grok', 'pi', 'atomcode', 'qodercli'].includes(effectiveCliId ?? '')
     || (effectiveCliId === 'antigravity' && candidate?.cliId === 'antigravity');
   // CLI-local settings can change independently of the frozen launch preference.
-  // The explicitly observed CLIs never show an unlabelled launch effort.
+  // Suppress the saved default where it doesn't represent the live effort.
   const reasoningEffort = (effectiveCliId !== 'grok' ? ds.activeReasoningEffort?.trim() : undefined)
     || (!strictEffort ? ds.session.reasoningEffort?.trim() : undefined);
   const remoteRunner = (ds.initConfig?.backendType ?? ds.session.backendType) === 'remote-runner';

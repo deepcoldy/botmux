@@ -62,10 +62,33 @@ export function isOwnerActorTurnId(turnId: string | undefined): boolean {
   return turnId?.startsWith('trg_owner_') === true;
 }
 
+/** A host-verified webhook with a credential scoped to this execution. */
+export const WEBHOOK_CREDENTIAL_TURN_PREFIX = 'trg_runas_webhook_';
+
+export function isWebhookCredentialTurn(turnId: string): boolean {
+  return turnId.startsWith(WEBHOOK_CREDENTIAL_TURN_PREFIX);
+}
+
+export function webhookCredentialTurnId(suffix: string): string {
+  return WEBHOOK_CREDENTIAL_TURN_PREFIX + suffix;
+}
+
+/** A trigger turn that runs under a person the host admin named (`runAs`). */
+export function isRunAsTurnId(turnId: string | undefined): boolean {
+  return turnId?.startsWith('trg_runas_') === true;
+}
+
+/** A trigger turn whose identity is one named person, resolved by the daemon:
+ *  the bot owner (`actor: 'owner'`) or a `runAs` person. */
+export function isPersonActorTurnId(turnId: string | undefined): boolean {
+  return isOwnerActorTurnId(turnId) || isRunAsTurnId(turnId);
+}
+
 export function allowsPersonalIdentityForTurn(
   turnId: string | undefined,
   policy: { enabled?: boolean; allowOwnerActor?: boolean } | null | undefined,
 ): boolean {
+  if (isRunAsTurnId(turnId)) return policy?.enabled === true;
   return !isOwnerActorTurnId(turnId) || (policy?.enabled === true && policy.allowOwnerActor === true);
 }
 

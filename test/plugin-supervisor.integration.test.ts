@@ -1,7 +1,11 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawnTsScript } from './helpers/ts-runner.js';
+import { fileURLToPath } from 'node:url';
 import { installLocalPlugin } from '../src/core/plugins/install.js';
 import {
   startPluginServices, stopPluginServices, listPluginServiceStatus,
@@ -9,9 +13,14 @@ import {
 } from '../src/core/plugins/service-manager.js';
 import { loadPluginServiceDefinition } from '../src/core/plugins/runtime.js';
 import { changePluginService, readPluginProcesses } from '../src/core/plugins/supervisor-client.js';
-import { readPluginSupervisorDesired, pluginSupervisorStatePath, pluginSupervisorResultPath } from '../src/core/plugins/supervisor-store.js';
+import { readPluginSupervisorDesired, pluginSupervisorStatePath, pluginSupervisorResultPath, pluginSupervisorDir } from '../src/core/plugins/supervisor-store.js';
 import { readFleetState } from '../src/core/fleet-state-store.js';
+import {
+  inspectFleetProcess, inspectSupervisorState, signalAttestedFleetProcess,
+} from '../src/core/fleet-process-identity.js';
+import { readFleetDurableProcessIdentity } from '../src/utils/process-identity.js';
 import { pidAlive } from '../src/core/fleet-supervisor.js';
+import { sessionTempDir } from '../src/core/session-temp.js';
 import { userSystemdBusEnv } from '../src/core/session-scope.js';
 
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -26,7 +35,15 @@ async function until(check: () => boolean, label: string, timeout = 12_000): Pro
 describe('plugin services on the built-in supervisor', () => {
   let home: string;
   beforeEach(() => {
-    home = mkdtempSync(join(tmpdir(), 'plugin-supervisor-'));
+    // Build the fake HOME under a neutral parent, not os.tmpdir(): when this
+    // suite is launched from inside a botmux review session the ambient TMPDIR is
+    // the session's own /tmp/bm<uid>/<alias>/<profile>/<key> scratch, so a fake
+    // HOME nested under it would itself match the session-tmp layout that
+    // scrubSessionTempEnv recognises and the operator-TMPDIR positive control
+    // would be stripped. /tmp is the shared temp root on the Linux/macOS hosts
+    // this integration suite targets; Windows keeps os.tmpdir().
+    const tempParent = process.platform === 'win32' ? tmpdir() : '/tmp';
+    home = mkdtempSync(join(tempParent, 'plugin-supervisor-'));
     vi.stubEnv('HOME', home);
     // The supervisor launched below is the real entry. Started from inside a
     // bot session it moves itself into a new scope over the host's user bus
@@ -41,16 +58,25 @@ describe('plugin services on the built-in supervisor', () => {
   afterEach(async () => {
     const path = pluginSupervisorStatePath();
     const state = readFleetState(path);
-    if (state && state.supervisorPid > 1 && pidAlive(state.supervisorPid)) {
+    if (state && state.supervisorPid > 1 && state.supervisorPid !== process.pid
+      && inspectSupervisorState(state).status === 'exact') {
       process.kill(state.supervisorPid, 'SIGTERM');
       await until(() => !pidAlive(state.supervisorPid), 'supervisor shutdown');
     }
-    for (const p of state?.procs ?? []) if (pidAlive(p.pid)) process.kill(p.pid, 'SIGKILL');
+    for (const p of state?.procs ?? []) {
+      if (p.pid <= 1 || p.pid === process.pid) continue;
+      const inspection = inspectFleetProcess(
+        p.pid, p.processStart, undefined, () => false, undefined, /* verifyPersistedCommand */ false,
+      );
+      if (inspection.status === 'exact') {
+        signalAttestedFleetProcess(inspection.attestation, 'SIGKILL');
+      }
+    }
     vi.unstubAllEnvs();
     rmSync(home, { recursive: true, force: true });
   });
 
-  function fixture(id: string, options: { auto?: boolean; linked?: boolean; autorestart?: boolean; body?: string } = {}) {
+  function fixture(id: string, options: { auto?: boolean; linked?: boolean; autorestart?: boolean; killTimeoutMs?: number; body?: string } = {}) {
     const root = join(home, id);
     mkdirSync(join(root, 'dist', 'service'), { recursive: true });
     mkdirSync(join(root, 'dist', 'botmux-build'));
@@ -63,7 +89,7 @@ describe('plugin services on the built-in supervisor', () => {
       pm2: { script: './service/server.cjs', args: ['hello world'],
         env: { MARKER: ${JSON.stringify(join(home, id + '.ready'))},
           OWN_VALUE: 'kept', CODEX_HOME: '/must-not-leak', BOTMUX_SESSION_ID: 'forged' },
-        autorestart: ${options.autorestart !== false}, killTimeoutMs: 150, watchDelayMs: 150 }
+        autorestart: ${options.autorestart !== false}, killTimeoutMs: ${options.killTimeoutMs ?? 150}, watchDelayMs: 150 }
     };`);
     writeFileSync(join(root, 'dist', 'service', 'server.cjs'), options.body ?? `
       const fs = require('node:fs');
@@ -83,6 +109,19 @@ describe('plugin services on the built-in supervisor', () => {
     `);
     return { ...installLocalPlugin(root, { link: options.linked }), root };
   }
+  function signalFixtureBody(exitDelayMs?: number): string {
+    return `
+      const fs = require('node:fs');
+      process.on('SIGTERM', () => {
+        fs.writeFileSync(process.env.MARKER + '.term', String(process.pid));
+        ${exitDelayMs === undefined ? '' : `setTimeout(() => process.exit(0), ${exitDelayMs});`}
+      });
+      const tmp = process.env.MARKER + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid }));
+      fs.renameSync(tmp, process.env.MARKER);
+      setInterval(() => {}, 1000);
+    `;
+  }
   const proc = (id: string) => readPluginProcesses().find(p => p.name === `botmux-plugin-${id}`);
   // A predicate that THROWS aborts the poll loop and reports the parse error as
   // the test's failure, hiding what was actually being waited for. The marker is
@@ -96,6 +135,127 @@ describe('plugin services on the built-in supervisor', () => {
     catch { return undefined; }
   };
   const ready = (id: string) => until(() => readyPid(id) !== undefined && readyPid(id) === proc(id)?.pid, `${id} ready`);
+
+  async function stopCli(id?: string) {
+    const args = ['plugin', 'service', 'stop', ...(id ? [id] : [])];
+    // Keep the parent's event loop running so it can reap its supervisor child
+    // while the separate CLI waits for that host to exit.
+    const child = spawnTsScript(fileURLToPath(new URL('../src/cli.ts', import.meta.url)), args, {
+      env: process.env, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr!.on('data', chunk => { stderr += String(chunk); });
+    child.stdout!.resume();
+    const status = await new Promise<number | null>((resolve, reject) => {
+      const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('stop CLI timed out')); }, 25_000);
+      child.once('error', error => { clearTimeout(timer); reject(error); });
+      child.once('exit', code => { clearTimeout(timer); resolve(code); });
+    });
+    expect(status, stderr).toBe(0);
+  }
+
+  it('explicit stop --all exits the host and releases its owner lock after stopping members', async () => {
+    fixture('one');
+    fixture('two');
+    await startPluginServices(['one', 'two']);
+    await ready('one');
+    await ready('two');
+    const owner = readFleetState(pluginSupervisorStatePath())!.supervisorPid;
+    const one = proc('one')!.pid!;
+    const two = proc('two')!.pid!;
+    await stopCli('one');
+    expect(pidAlive(one)).toBe(false);
+    expect(proc('two')!.pid).toBe(two);
+    expect(pidAlive(two)).toBe(true);
+    expect(pidAlive(owner)).toBe(true);
+    await stopCli('--all');
+    expect(pidAlive(two)).toBe(false);
+    expect(pidAlive(owner)).toBe(false);
+    expect(existsSync(join(pluginSupervisorDir(), 'owner.lock'))).toBe(false);
+    expect(readFleetState(pluginSupervisorStatePath())!.supervisorPid).toBe(0);
+  }, 60_000);
+
+  it('keeps the host for implicit stop and exits an already idle host only for explicit --all', async () => {
+    fixture('idle');
+    await startPluginServices(['idle']);
+    await ready('idle');
+    const owner = readFleetState(pluginSupervisorStatePath())!.supervisorPid;
+    await stopCli();
+    expect(pidAlive(owner)).toBe(true);
+    expect(proc('idle')!.pid).toBeUndefined();
+    await stopCli('--all');
+    expect(pidAlive(owner)).toBe(false);
+    const closedResult = readFileSync(pluginSupervisorResultPath(), 'utf8');
+    await stopCli('--all');
+    expect(readFileSync(pluginSupervisorResultPath(), 'utf8')).toBe(closedResult);
+    expect(existsSync(join(pluginSupervisorDir(), 'owner.lock'))).toBe(false);
+  }, 60_000);
+
+  it('explicit --all cancels a failed start restart even without an installed registry member', async () => {
+    const { record } = fixture('template');
+    const spec = resolvePluginServiceSpec(record, (await loadPluginServiceDefinition(record))!);
+    spec.name = 'botmux-plugin-unregistered';
+    spec.external.command = join(home, 'missing-executable');
+    await expect(changePluginService('unregistered', 'start', spec)).rejects.toThrow();
+    const owner = readFleetState(pluginSupervisorStatePath())!.supervisorPid;
+    await stopCli('--all');
+    expect(readPluginSupervisorDesired().services.unregistered.running).toBe(false);
+    expect(pidAlive(owner)).toBe(false);
+    await delay(800);
+    expect(existsSync(join(pluginSupervisorDir(), 'owner.lock'))).toBe(false);
+    expect(readPluginProcesses().every(p => !p.pid && p.status === 'stopped')).toBe(true);
+  }, 60_000);
+
+  it('keeps shutdown signals idempotent during asynchronous member cleanup', async () => {
+    fixture('repeated-signal', { killTimeoutMs: 1_500, body: signalFixtureBody() });
+    await startPluginServices(['repeated-signal']);
+    await ready('repeated-signal');
+    const owner = readFleetState(pluginSupervisorStatePath())!.supervisorPid;
+    process.kill(owner, 'SIGTERM');
+    await until(() => existsSync(join(home, 'repeated-signal.ready.term')), 'member stop started');
+    process.kill(owner, 'SIGTERM');
+    await until(() => !pidAlive(owner), 'host exits after repeated signal', 8_000);
+    const stopped = readFleetState(pluginSupervisorStatePath());
+    expect(stopped?.supervisorPid).toBe(0);
+    expect(stopped?.procs).toMatchObject([{ pid: 0, status: 'stopped' }]);
+    expect(existsSync(join(pluginSupervisorDir(), 'owner.lock'))).toBe(false);
+  }, 30_000);
+
+  it('reconciles an exited member when the stop deadline expires during a host pause', async () => {
+    fixture('paused-stop', { killTimeoutMs: 1_000, body: signalFixtureBody(200) });
+    await startPluginServices(['paused-stop']);
+    await ready('paused-stop');
+    const owner = readFleetState(pluginSupervisorStatePath())!.supervisorPid;
+    process.kill(owner, 'SIGTERM');
+    await until(() => existsSync(join(home, 'paused-stop.ready.term')), 'member stop before pause');
+    process.kill(owner, 'SIGSTOP');
+    await delay(6_200);
+    process.kill(owner, 'SIGCONT');
+    await until(() => !pidAlive(owner), 'paused host exits', 8_000);
+    const stopped = readFleetState(pluginSupervisorStatePath());
+    expect(stopped?.supervisorPid).toBe(0);
+    expect(stopped?.procs).toMatchObject([{ pid: 0, status: 'stopped' }]);
+    expect(existsSync(join(pluginSupervisorDir(), 'owner.lock'))).toBe(false);
+  }, 30_000);
+
+  it('starts the post-SIGKILL deadline after escalation across a host pause', async () => {
+    fixture('paused-kill', { killTimeoutMs: 1_000, body: signalFixtureBody() });
+    await startPluginServices(['paused-kill']);
+    await ready('paused-kill');
+    const owner = readFleetState(pluginSupervisorStatePath())!.supervisorPid;
+    const member = proc('paused-kill')!.pid!;
+    process.kill(owner, 'SIGTERM');
+    await until(() => existsSync(join(home, 'paused-kill.ready.term')), 'member stop before kill pause');
+    process.kill(member, 'SIGSTOP');
+    process.kill(owner, 'SIGSTOP');
+    await delay(6_200);
+    process.kill(owner, 'SIGCONT');
+    await until(() => !pidAlive(owner), 'host exits after delayed escalation', 12_000);
+    const stopped = readFleetState(pluginSupervisorStatePath());
+    expect(stopped?.supervisorPid).toBe(0);
+    expect(stopped?.procs).toMatchObject([{ pid: 0, status: 'stopped' }]);
+    expect(existsSync(join(pluginSupervisorDir(), 'owner.lock'))).toBe(false);
+  }, 30_000);
 
   it('installs and queries without creating a supervisor; update/uninstall guard checks actual liveness', async () => {
     const { root, runtimeDir } = fixture('demo');
@@ -292,5 +452,146 @@ describe('plugin services on the built-in supervisor', () => {
     writeFileSync(pluginSupervisorResultPath(), '{}');
     expect(() => installLocalPlugin(root)).toThrow('plugin_supervisor_invalid_result');
     expect(() => assertPluginServiceStopped('corrupt', 'uninstall')).toThrow('plugin_supervisor_invalid_result');
+  }, 30_000);
+
+  it('recovers and starts a plugin service when its persisted pid was recycled by an unrelated process', async () => {
+    fixture('recycled', { auto: true });
+    const unrelated = spawn(process.execPath, ['-e', `console.log('ready'); setInterval(() => {}, 1000);`], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let output = '';
+        const timer = setTimeout(() => reject(new Error('unrelated fixture did not become ready')), 5_000);
+        unrelated.stdout!.on('data', (chunk: Buffer) => {
+          output += chunk.toString();
+          if (output.includes('ready')) { clearTimeout(timer); resolve(); }
+        });
+        unrelated.once('error', error => { clearTimeout(timer); reject(error); });
+        unrelated.once('exit', () => { clearTimeout(timer); reject(new Error('unrelated fixture exited before ready')); });
+      });
+      const currentIdentity = readFleetDurableProcessIdentity(unrelated.pid!);
+      if (!currentIdentity) throw new Error('cannot read unrelated fixture identity');
+      mkdirSync(join(home, '.botmux', 'plugin-supervisor'), { recursive: true });
+      writeFileSync(pluginSupervisorStatePath(), JSON.stringify({
+        supervisorPid: 0,
+        supervisorStartedAt: '2026-01-01T00:00:00.000Z',
+        procs: [{
+          name: 'botmux-plugin-recycled',
+          appId: '',
+          pid: unrelated.pid,
+          generation: 1,
+          status: 'online',
+          restarts: 0,
+          lastExitCode: null,
+          startedAt: '2026-01-01T00:00:00.000Z',
+          processStart: `${currentIdentity}:recycled`,
+        }],
+      }));
+      const reports = await startPluginServices(['recycled']);
+      expect(reports[0].action).toBe('started');
+      await ready('recycled');
+      expect(proc('recycled')!.status).toBe('online');
+      expect(proc('recycled')!.pid).not.toBe(unrelated.pid);
+      expect(pidAlive(unrelated.pid!)).toBe(true);
+    } finally {
+      // Never persist the test runner's PID: even a failed start leaves teardown
+      // with only this dedicated fixture child, never process.kill(process.pid).
+      if (unrelated.exitCode === null && unrelated.signalCode === null) {
+        const exited = once(unrelated, 'exit');
+        unrelated.kill('SIGKILL');
+        await exited;
+      }
+    }
+  }, 30_000);
+
+  it('scrubs session-scoped TMPDIR/TMP/TEMP when launched from an agent session but keeps operator TMPDIR', async () => {
+    const sessionScratch = sessionTempDir(join(home, '.botmux', 'data'), 'sess-origin');
+    vi.stubEnv('TMPDIR', sessionScratch);
+    vi.stubEnv('TMP', sessionScratch);
+    vi.stubEnv('TEMP', sessionScratch);
+    fixture('from-session');
+    expect((await startPluginServices(['from-session']))[0].action).toBe('started');
+    await ready('from-session');
+    const seenSession = JSON.parse(readFileSync(join(home, 'from-session.ready'), 'utf8'));
+    expect(seenSession.env.TMPDIR).toBeUndefined();
+    expect(seenSession.env.TMP).toBeUndefined();
+    expect(seenSession.env.TEMP).toBeUndefined();
+
+    // Tear down the supervisor so the next launch starts fresh with an operator TMPDIR.
+    const state = readFleetState(pluginSupervisorStatePath());
+    if (state && state.supervisorPid > 1 && pidAlive(state.supervisorPid)) {
+      process.kill(state.supervisorPid, 'SIGTERM');
+      await until(() => !pidAlive(state.supervisorPid), 'supervisor shutdown for operator tmpdir check');
+    }
+
+    const operatorTmp = join(home, 'operator-tmp');
+    mkdirSync(operatorTmp, { recursive: true });
+    vi.stubEnv('TMPDIR', operatorTmp);
+    vi.stubEnv('TMP', operatorTmp);
+    vi.stubEnv('TEMP', operatorTmp);
+    fixture('from-operator');
+    expect((await startPluginServices(['from-operator']))[0].action).toBe('started');
+    await ready('from-operator');
+    const seenOperator = JSON.parse(readFileSync(join(home, 'from-operator.ready'), 'utf8'));
+    expect(seenOperator.env.TMPDIR).toBe(operatorTmp);
+    expect(seenOperator.env.TMP).toBe(operatorTmp);
+    expect(seenOperator.env.TEMP).toBe(operatorTmp);
+  }, 30_000);
+
+  it('scrubs a session TMPDIR minted under the worker HOME when the CLI HOME is overridden per-bot', async () => {
+    // Regression: a supported per-bot `env.HOME` override means the nested
+    // `botmux plugin` process has a HOME different from the worker HOME that
+    // minted the session scratch. The path must be recognised by its layout, not
+    // by recomputing roots from the scrubber's HOME. The fixture HOME stays
+    // `home` so plugin install, supervisor state and marker paths keep working;
+    // only the TMPDIR value's origin HOME differs (the harness-safe shape of the
+    // production mismatch).
+    const workerHome = mkdtempSync(join(tmpdir(), 'plugin-worker-home-'));
+    try {
+      vi.stubEnv('HOME', workerHome);
+      const foreignScratch = sessionTempDir(join(workerHome, '.botmux', 'data'), 'sess-home-override');
+      vi.stubEnv('HOME', home);
+      vi.stubEnv('TMPDIR', foreignScratch);
+      vi.stubEnv('TMP', foreignScratch);
+      vi.stubEnv('TEMP', foreignScratch);
+
+      fixture('home-override');
+      expect((await startPluginServices(['home-override']))[0].action).toBe('started');
+      await ready('home-override');
+      const seen = JSON.parse(readFileSync(join(home, 'home-override.ready'), 'utf8'));
+      expect(seen.env.TMPDIR, 'cross-HOME session TMPDIR must be scrubbed').toBeUndefined();
+      expect(seen.env.TMP).toBeUndefined();
+      expect(seen.env.TEMP).toBeUndefined();
+    } finally {
+      rmSync(workerHome, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('scrubs a nested session-tmp cache descendant through the real plugin chain', async () => {
+    // R4 review 6141033366: a cache spelling whose scratch descendant itself
+    // contains a segment named `session-tmp` must still be recognised via the
+    // outer `.cache/botmux/session-tmp` root (the predicate must scan every
+    // three-component sequence, not only the last `session-tmp` segment).
+    const nestedWorkerParent = process.platform === 'win32' ? tmpdir() : '/tmp';
+    const workerHome = mkdtempSync(join(nestedWorkerParent, 'plugin-nested-worker-'));
+    try {
+      const cacheRoot = join(workerHome, '.cache', 'botmux', 'session-tmp');
+      const scratchLeaf = sessionTempDir(join(workerHome, '.botmux', 'data'), 'sess-nested', cacheRoot);
+      const nestedScratch = join(scratchLeaf, 'session-tmp', 'nested');
+      vi.stubEnv('TMPDIR', nestedScratch);
+      vi.stubEnv('TMP', nestedScratch);
+      vi.stubEnv('TEMP', nestedScratch);
+
+      fixture('nested-cache');
+      expect((await startPluginServices(['nested-cache']))[0].action).toBe('started');
+      await ready('nested-cache');
+      const seen = JSON.parse(readFileSync(join(home, 'nested-cache.ready'), 'utf8'));
+      expect(seen.env.TMPDIR, 'nested session-tmp cache descendant must be scrubbed').toBeUndefined();
+      expect(seen.env.TMP).toBeUndefined();
+      expect(seen.env.TEMP).toBeUndefined();
+    } finally {
+      rmSync(workerHome, { recursive: true, force: true });
+    }
   }, 30_000);
 });

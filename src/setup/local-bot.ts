@@ -1,6 +1,9 @@
 import type { CliRuntimeConfig } from '../adapters/cli/runtime.js';
 import type { CliId } from '../adapters/cli/types.js';
 import type { CliLaunchMode } from '../core/cli-launch-mode.js';
+import { normalizeLarkClientAssertionConfig, type LarkClientAssertionConfig } from '../im/lark/client-assertion.js';
+import { CLIENT_ASSERTION_CUSTOM_BASE_UNSUPPORTED_MESSAGE, isUnsupportedClientAssertionBaseCombo } from '../im/lark/open-api-base-url.js';
+import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 
 /**
  * Persisted local bots: a fleet entry with no Feishu app.
@@ -16,9 +19,15 @@ export function isLocalBotId(id: unknown): id is string {
   return typeof id === 'string' && LOCAL_BOT_ID_RE.test(id);
 }
 
-/** Fleet `botmux start` must not call Feishu for these bots. */
-export function botSkipsFeishuCredentialCheck(bot: { apiOnly?: unknown } | null | undefined): boolean {
-  return bot?.apiOnly === true;
+/**
+ * Fleet `botmux start` must not call Feishu for these bots. A truthy but
+ * malformed `clientAssertion` does NOT qualify: the preflight rejects the entry
+ * (the daemon would fail config normalization later anyway) instead of silently
+ * skipping every structural check.
+ */
+export function botSkipsFeishuCredentialCheck(bot: { apiOnly?: unknown; clientAssertion?: unknown } | null | undefined): boolean {
+  if (bot?.apiOnly === true) return true;
+  return normalizeLarkClientAssertionConfig(bot?.clientAssertion) !== undefined;
 }
 
 export function allocateLocalBotId(displayName: string | undefined, taken: Iterable<string>): string {
@@ -108,11 +117,15 @@ export interface FleetCredentialBot {
   larkAppId?: string;
   larkAppSecret?: string;
   apiOnly?: boolean;
+  /** 单 Bot 自定义 OpenAPI 基址；启动预检必须与运行时走同一域，否则私有网关
+   *  独有的应用会被官方域误判为凭证无效而中止 fleet 启动。 */
+  openApiBaseUrl?: string;
+  clientAssertion?: LarkClientAssertionConfig | null;
 }
 
 /**
- * The credential half of `botmux start`. Local / apiOnly bots are skipped
- * before any secret check or `tenant_access_token` call. A normal Feishu bot
+ * The credential half of `botmux start`. Local / apiOnly / keyless clientAssertion bots are skipped
+ * before any appSecret check or `tenant_access_token` call. A normal Feishu bot
  * with a missing secret still fails closed. Network/unknown validation errors
  * stay warnings (the daemon retries) and do not land in the returned list.
  */
@@ -124,6 +137,7 @@ export async function findInvalidFleetCredentials(
       appId: string,
       secret: string,
       brand: 'feishu' | 'lark',
+      openApiBaseUrl?: string,
     ) => Promise<{ ok: true } | { ok: false; error: string; message: string }>;
     brandOf: (bot: FleetCredentialBot) => 'feishu' | 'lark';
     warn?: (line: string) => void;
@@ -131,19 +145,68 @@ export async function findInvalidFleetCredentials(
 ): Promise<Array<{ appId: string; reason: string }>> {
   const invalid: Array<{ appId: string; reason: string }> = [];
   for (const bot of bots) {
-    if (bot.larkAppId && opts.blockedBotIds?.has(bot.larkAppId)) continue;
-    if (botSkipsFeishuCredentialCheck(bot)) continue;
-    if (!bot.larkAppId || !bot.larkAppSecret) {
-      invalid.push({ appId: bot.larkAppId || '(空 appId)', reason: 'larkAppId/larkAppSecret 缺失' });
+    if (!bot || typeof bot !== 'object' || Array.isArray(bot)) {
+      invalid.push({ appId: '(无效条目)', reason: 'bots.json 条目必须是对象' });
       continue;
     }
-    const verdict = await opts.validate(bot.larkAppId, bot.larkAppSecret, opts.brandOf(bot));
+    const rawAppId = typeof bot.larkAppId === 'string' ? bot.larkAppId : '';
+    const rawAppSecret = typeof bot.larkAppSecret === 'string' ? bot.larkAppSecret : '';
+    if (rawAppId && opts.blockedBotIds?.has(rawAppId)) continue;
+    // appId is required for every real entry — including local/apiOnly/keyless
+    // bots — and must not carry whitespace: bot-registry passes raw strings to
+    // the daemon, so a padded id would resolve a different app.
+    if (!rawAppId.trim()) {
+      invalid.push({ appId: rawAppId.trim() || '(空 appId)', reason: 'larkAppId 缺失' });
+      continue;
+    }
+    if (rawAppId !== rawAppId.trim()) {
+      invalid.push({ appId: rawAppId.trim(), reason: 'larkAppId 包含首尾空白字符' });
+      continue;
+    }
+    // A present but unparseable clientAssertion fails the preflight here rather
+    // than skipping the whole record (and the appId/whitespace gates above).
+    const assertionConfig = normalizeLarkClientAssertionConfig(bot.clientAssertion);
+    if (bot.clientAssertion !== undefined && bot.clientAssertion !== null && !assertionConfig) {
+      invalid.push({
+        appId: rawAppId.trim(),
+        reason: 'clientAssertion 配置非法：必须是 { command: string, args?: string[] } 或 { tsp: { psm: string, ... } }',
+      });
+      continue;
+    }
+    // clientAssertion 的 OAuth/aud 链仅适配官方域名；自定义 OpenAPI 基址组合
+    // （含 brand env / 用户配置 / 平台默认层注入的有效域）尚未适配 oauthBaseUrl，
+    // 启动预检按有效域直接拒绝并给出可操作原因（R13/R14）。
+    const effectiveOpenApiOrigin = larkHosts(
+      normalizeBrand(opts.brandOf(bot)),
+      typeof bot.openApiBaseUrl === 'string' ? bot.openApiBaseUrl : undefined,
+    ).openApi;
+    if (isUnsupportedClientAssertionBaseCombo(!!assertionConfig, effectiveOpenApiOrigin)) {
+      invalid.push({ appId: rawAppId.trim(), reason: CLIENT_ASSERTION_CUSTOM_BASE_UNSUPPORTED_MESSAGE });
+      continue;
+    }
+    if (botSkipsFeishuCredentialCheck(bot)) continue;
+    if (!rawAppSecret.trim()) {
+      invalid.push({ appId: rawAppId.trim(), reason: 'larkAppId/larkAppSecret 缺失' });
+      continue;
+    }
+    if (rawAppSecret !== rawAppSecret.trim()) {
+      // bot-registry passes raw strings to the daemon; reject leading/trailing
+      // whitespace instead of validating trimmed values that differ at runtime.
+      invalid.push({ appId: rawAppId.trim(), reason: 'larkAppSecret 包含首尾空白字符' });
+      continue;
+    }
+    const verdict = await opts.validate(
+      rawAppId,
+      rawAppSecret,
+      opts.brandOf(bot),
+      typeof bot.openApiBaseUrl === 'string' ? bot.openApiBaseUrl : undefined,
+    );
     if (verdict.ok) continue;
     if (verdict.error === 'invalid_credentials') {
-      invalid.push({ appId: bot.larkAppId, reason: verdict.message });
+      invalid.push({ appId: rawAppId, reason: verdict.message });
       continue;
     }
-    opts.warn?.(`⚠️  [${bot.larkAppId}] 启动前凭证验证未成功（${verdict.error}）: ${verdict.message}`);
+    opts.warn?.(`⚠️  [${rawAppId}] 启动前凭证验证未成功（${verdict.error}）: ${verdict.message}`);
     opts.warn?.('   daemon 仍会启动；启动后 dispatcher 会自行重试。');
   }
   return invalid;

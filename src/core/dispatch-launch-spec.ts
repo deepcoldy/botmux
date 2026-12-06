@@ -1,5 +1,6 @@
 import type { BackendType } from '../adapters/backend/types.js';
 import type { CliId } from '../adapters/cli/types.js';
+import { CLAUDE_STATIC_FALLBACK_MARKER } from '../adapters/cli/claude-model-catalog.js';
 import { cliLaunchAcceptsReasoningEffort, isCodexReasoningEffort, type CodexReasoningEffort } from '../services/codex-reasoning-effort.js';
 import { botAcceptsLaunchModel } from './launch-model-capability.js';
 
@@ -17,13 +18,23 @@ export async function resolveDispatchLaunchSpec(input: {
   if (input.requested.reasoningEffort !== undefined && !isCodexReasoningEffort(effort)) {
     return { ok: false, error: '--reasoning-effort 只接受 low|medium|high|xhigh|max|ultra。' };
   }
+  if (effort && input.target.cliId === 'pi') {
+    return { ok: false, error: 'Pi 会话恢复时沿用会话自己的推理强度，dispatch 不支持固定 --reasoning-effort。' };
+  }
   if (!botAcceptsLaunchModel(input.target)) return { ok: false, error: `目标 Bot 的 ${input.target.cliId ?? 'unknown'} 启动路径不支持显式 model。` };
   const effectiveModel = model ?? input.target.model?.trim();
   if (!effectiveModel) return { ok: false, error: '指定 --reasoning-effort 时目标 Bot 必须有可解析的 model。' };
   const catalog = await input.detectModels().catch(() => null);
-  if (!catalog?.includes(effectiveModel)) return { ok: false, error: `目标 Bot 的实时 model catalog 不包含 ${effectiveModel}。` };
+  // R22：带静态回退标记的目录是「picker 自定义项 + 项目静态内置表」的离线
+  // 回退，不是运行时权威 live 目录（标记由 Claude 探测器在端点/磁盘来源均
+  // 缺失时附加）。dispatch 的显式 model 启动校验不得据此放行静态模型。
+  const catalogIsStaticFallback = Array.isArray(catalog)
+    && (catalog as unknown as Record<string, unknown>)[CLAUDE_STATIC_FALLBACK_MARKER] === true;
+  if (catalogIsStaticFallback || !catalog?.includes(effectiveModel)) return { ok: false, error: `目标 Bot 的实时 model catalog 不包含 ${effectiveModel}。` };
   const requestedEffort = effort as CodexReasoningEffort | undefined;
-  const effectiveEffort = requestedEffort ?? input.target.reasoningEffort;
+  // Pi applies the bot default when a conversation starts, without freezing
+  // that default as part of the dispatch receipt.
+  const effectiveEffort = requestedEffort ?? (input.target.cliId === 'pi' ? undefined : input.target.reasoningEffort);
   // The target's own saved pair passed config load; judge it by the same keep-rule.
   const inheritedPair = !requestedEffort && effectiveModel === input.target.model?.trim();
   if (effectiveEffort && input.target.cliId !== 'traex'

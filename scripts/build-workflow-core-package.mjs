@@ -108,7 +108,16 @@ function assertBundleInputsAllowed(metafile) {
     'src/utils/file-lock.ts',
     'src/utils/fs-durability.ts',
     'src/utils/logger.ts',
+    // logger's safe sink (issue #4491): only node:fs writeSync plus the
+    // stdio classification below; no daemon/Lark/session/worker imports.
+    'src/utils/logger-sink.ts',
+    // Stdio error-code classification shared by the logger sink and the stdio
+    // guard; only a node:fs builtin import, no runtime side effects at import.
+    'src/utils/stdio-epipe-guard.ts',
     'src/utils/process-identity.ts',
+    'src/utils/darwin-libproc.ts',   // leaf: only node: builtin static imports (bun:ffi lives in a bridge string, loaded at darwin runtime only)
+    'src/utils/darwin-runtime-directory.ts',
+    'src/utils/traex-runtime-env.ts', // leaf: TraeX env key constants, no imports
     'src/workflows/shared/idempotency-key.ts',
     'src/workflows/v3/artifact-contract.ts',
     'src/workflows/v3/artifact-contract-declarations.ts',
@@ -120,6 +129,12 @@ function assertBundleInputsAllowed(metafile) {
     'src/workflows/v3/dag.ts',
     'src/workflows/v3/dag-loader.ts',                 // node:fs + dag.ts
     'src/workflows/v3/dag-revision.ts',               // node:fs/crypto/path + allowlisted v3 modules
+    // PR #4408 capacity settlement helpers: only node builtins + fs-durability/
+    // file-lock + allowlisted v3 siblings (preparation/journal/attempt-ledger/
+    // runtime-host-contract types); no daemon/Lark/session/worker code.
+    'src/workflows/v3/execution-capacity-preparation.ts',
+    'src/workflows/v3/execution-capacity-rollback.ts',
+    'src/workflows/v3/execution-capacity-settlement.ts',
     'src/workflows/v3/external-attempt-ledger.ts',    // pure journal fold
     'src/workflows/v3/external-control.ts',           // node built-ins + allowlisted v3 modules
     'src/workflows/v3/external-executor.ts',          // transport-neutral seam (constants + types)

@@ -10,9 +10,7 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { emitHookEventMock } = vi.hoisted(() => ({
-  emitHookEventMock: vi.fn(),
-}));
+const emitHookEventMock = vi.fn();
 
 vi.mock('../src/services/hook-runner.js', () => ({
   emitHookEvent: (...args: unknown[]) => emitHookEventMock(...args),
@@ -70,6 +68,7 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
 }));
 
 vi.mock('../src/core/session-manager.js', () => ({
+  prepareFollowUpReforkInput: (_ds: unknown, input: unknown) => input,
   ensureSessionWhiteboard: vi.fn(),
   persistStreamCardState: vi.fn(),
 }));
@@ -242,6 +241,67 @@ describe('prompt_submitted_input fencing', () => {
   });
 });
 
+describe('type_ahead_queued tracking', () => {
+  beforeEach(() => { vi.clearAllMocks(); });
+
+  it('records, reconciles and drops only the live worker generation\'s type-ahead turns', async () => {
+    initWorkerPool({ sessionReply: vi.fn(), getSessionWorkingDir: () => '/repo', getActiveCount: () => 1, closeSession: vi.fn() } as any);
+    const worker = makeFakeWorker();
+    const ds = makeDs(worker);
+    __testOnly_setupWorkerHandlers(ds, worker);
+    worker.emit('message', { type: 'type_ahead_queued', turnId: 'om_turn_2', writeId: 'write-2' });
+    worker.emit('message', { type: 'type_ahead_queued', turnId: 'om_turn_3', writeId: 'write-3' });
+    worker.emit('message', { type: 'type_ahead_queued', turnId: 'om_turn_2', writeId: 'write-2' });
+    await flush();
+    expect(ds.typeAheadPromptTurnIds).toEqual(['om_turn_2', 'om_turn_3']);
+    worker.emit('message', {
+      type: 'type_ahead_delivered', turnId: 'om_turn_2', writeId: 'write-2', delivery: { channel: 'rpc', steer: false },
+    });
+    worker.emit('message', {
+      type: 'type_ahead_delivered', turnId: 'om_turn_3', writeId: 'write-3', delivery: { channel: 'adapter-write' },
+    });
+    worker.emit('message', {
+      type: 'type_ahead_delivered', turnId: 'om_missing', writeId: 'write-missing', delivery: { channel: 'adapter-write' },
+    });
+    await flush();
+    expect(ds.typeAheadDeliveryByTurnId).toEqual(new Map([
+      ['om_turn_2', { channel: 'rpc', steer: false }],
+      ['om_turn_3', { channel: 'adapter-write' }],
+    ]));
+
+    ds.worker = makeFakeWorker();
+    worker.emit('message', { type: 'type_ahead_queued', turnId: 'om_turn_4', writeId: 'write-4' });
+    worker.emit('message', {
+      type: 'type_ahead_delivered', turnId: 'om_turn_2', writeId: 'write-2', delivery: { channel: 'rpc', steer: true },
+    });
+    worker.emit('message', { type: 'type_ahead_turn_dropped', turnId: 'om_turn_2' });
+    worker.emit('message', { type: 'type_ahead_queue_snapshot', turnIds: [] });
+    await flush();
+    expect(ds.typeAheadPromptTurnIds).toEqual(['om_turn_2', 'om_turn_3']);
+    expect(ds.typeAheadDeliveryByTurnId).toEqual(new Map([
+      ['om_turn_2', { channel: 'rpc', steer: false }],
+      ['om_turn_3', { channel: 'adapter-write' }],
+    ]));
+
+    ds.worker = worker;
+    worker.emit('message', { type: 'type_ahead_queue_snapshot', turnIds: ['om_turn_3', 'om_turn_5'] });
+    worker.emit('message', { type: 'type_ahead_turn_dropped', turnId: 'om_turn_3' });
+    await flush();
+    expect(ds.typeAheadPromptTurnIds).toEqual(['om_turn_5']);
+    expect(ds.typeAheadDeliveryByTurnId).toBeUndefined();
+    expect(ds.typeAheadWriteIdByTurnId).toBeUndefined();
+
+    worker.emit('message', { type: 'capture_identity', revision: 1, turnId: 'om_turn_5' });
+    await flush();
+    expect(ds.typeAheadPromptTurnIds).toEqual([]);
+
+    ds.typeAheadPromptTurnIds = ['om_turn_6'];
+    worker.emit('message', { type: 'capture_identity', revision: 0, turnId: 'om_turn_6' });
+    await flush();
+    expect(ds.typeAheadPromptTurnIds).toEqual(['om_turn_6']);
+  });
+});
+
 describe('native_input_consumed fencing', () => {
   beforeEach(() => { vi.clearAllMocks(); });
 
@@ -257,6 +317,23 @@ describe('native_input_consumed fencing', () => {
     expect(onNativeInputConsumed).toHaveBeenCalledTimes(1);
     expect(onNativeInputConsumed).toHaveBeenCalledWith(ds, receipt, { workerGeneration: ds.session.workerGeneration });
     expect(ds.session.workerGeneration).toBeGreaterThanOrEqual(1);
+  });
+
+  it('forwards a confirmed steer receipt only from its live worker generation', async () => {
+    const onNativeInputConsumed = vi.fn();
+    initWorkerPool({ sessionReply: vi.fn(), getSessionWorkingDir: () => '/repo', getActiveCount: () => 1, closeSession: vi.fn(), onNativeInputConsumed } as any);
+    const worker = makeFakeWorker();
+    const ds = makeDs(worker);
+    ds.session.cliId = 'traex';
+    __testOnly_setupWorkerHandlers(ds, worker);
+    const receipt = { type: 'native_input_consumed', turnId: 'om_correction', proofKind: 'codex_rpc_turn_steer', nativeSessionId: 'native-known', nativeTurnId: 'active-native' };
+    worker.emit('message', receipt);
+    await flush();
+    expect(onNativeInputConsumed).toHaveBeenCalledWith(ds, receipt, { workerGeneration: ds.session.workerGeneration });
+    ds.worker = makeFakeWorker();
+    worker.emit('message', receipt);
+    await flush();
+    expect(onNativeInputConsumed).toHaveBeenCalledTimes(1);
   });
 
   it('ignores receipts from a replaced worker or a changed generation', async () => {

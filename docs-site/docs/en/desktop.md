@@ -1,134 +1,150 @@
 # macOS Desktop App
 
-Botmux Desktop is the Mac app for botmux. It ships with its own runtime, so you **don't need Node or a global `botmux` command**. Double-click it to start the background service, browse the Dashboard, and read logs.
+Botmux Desktop is a native Swift + WKWebView Mac app. It bundles the standalone `botmux` binary, so you **don't need Node or a pre-installed `botmux` CLI**. Double-click it to set up your first bot, manage the background service, browse the Dashboard, and read logs.
 
 It's a good fit when:
 
-- You run botmux on a Mac and want a window with start / stop buttons instead of remembering commands.
-- You'd rather not deal with Node versions on your machine.
-- You want botmux to start in the background when you log in to your Mac.
+- You run botmux on a Mac and want a lightweight native window and menu-bar icon instead of memorizing CLI commands.
+- You'd rather not manage Node versions or multiple global CLI installs.
+- You want botmux to start silently when you log in to macOS and keep its runtime up to date automatically.
 
-> For Linux servers or dev boxes, keep using the command-line install in [Quick Start](/en/quickstart). The desktop app is macOS only.
+> System requirement: **macOS 13.0 (Ventura) or later** (separate Apple Silicon `arm64` and Intel `x64` builds). For Linux servers or dev boxes, keep using the command-line install in [Quick Start](/en/quickstart).
 
 ## How it relates to the CLI
 
-| | Desktop app | CLI (curl / npm install) |
+| | Desktop app (native `Botmux.app`) | CLI (curl / npm install) |
 |---|---|---|
-| Runtime | Bundled in the app, same version as the app | The `botmux` program you installed |
-| Config, sessions, logs | All in `~/.botmux` | All in `~/.botmux` (**the same one**) |
-| Bot processes | Started by the app's runtime | Started by `botmux start` |
+| Runtime | Seeded from the app bundle into `~/.botmux/app-runtime/botmux` (self-updatable in place) | The `botmux` binary/package you installed |
+| Config, sessions, logs | All in `~/.botmux` | All in `~/.botmux` (**the same directory**) |
+| Terminal / Agent CLI | Automatically maintains `~/.botmux/bin/botmux` shim when missing or dangling (never overwrites a working CLI) | Existing global command |
+| Bot processes | Managed by the app runtime, or coexists with an external CLI | Started by `botmux start` |
 
-Both sides read and write **the same `~/.botmux`**: bot config (`bots.json`), sessions, logs, and the background process records are shared. Moving from the CLI to the desktop app doesn't require reconfiguring your bots.
+Both sides share **the same `~/.botmux`**: bot configuration (`bots.json`), sessions, logs, and fleet state are identical. Moving between the CLI and the desktop app requires no reconfiguration, and agents/terminals work out of the box with `botmux`.
 
-But **only one side can manage the bots at a time**. When the app opens it takes them over automatically; see [What happens when the app opens](#what-happens-when-the-app-opens).
+But **only one side can manage the bots at a time**. When the app opens it first identifies which install is running the fleet: an older locatable packaged CLI is aligned to the app runtime on first launch; a source checkout or a newer CLI is followed instead; a runtime whose launcher cannot be located requires a manual align/takeover. See [What happens when the app opens](#what-happens-when-the-app-opens).
 
 ## Install
 
 1. Open [GitHub Releases](https://github.com/deepcoldy/botmux/releases) and find the latest stable release.
-2. Download `Botmux-<version>-mac-universal.dmg` (or the `.zip` with the same name) from the assets.
-   - It's a Universal build: works on both Intel and Apple silicon (M-series) Macs.
-   - The package is signed and notarized by Apple, so macOS won't block it when you open it.
-3. Open the DMG and drag **Botmux** into the Applications folder.
-4. Launch Botmux from Applications or Launchpad.
+2. Download the package matching your Mac's architecture (`.dmg` or `.zip`):
+   - **Apple Silicon (M1 / M2 / M3 / M4, etc.)**: `Botmux-<version>-mac-arm64.dmg`
+   - **Intel Mac**: `Botmux-<version>-mac-x64.dmg`
+   - Both the app bundle and its embedded CLI are signed with Apple Developer ID and notarized, so Gatekeeper opens them cleanly. The embedded CLI pins identifier `com.botmux.cli` so macOS TCC permissions survive runtime self-updates.
+3. Open the DMG and drag **Botmux** into the **Applications** folder.
+4. Launch Botmux from Applications or Launchpad (single-instance lock prevents duplicate windows and brings the existing window forward on reopen).
 
-> Only stable releases include the desktop package. Preview builds such as `-canary` or `-beta` are CLI only. The package is attached after the release is published, so it may not show up during the first few minutes.
+> Only stable releases ship desktop packages. Preview tags (`-canary`, `-beta`, `-rc`) are CLI only. Desktop packages attach asynchronously after the release is published, so they may take a few minutes to appear.
 
-**Before you start**: the AI CLIs you plan to use (such as `claude` or `codex`) still need to be installed and logged in from a terminal, and tmux is required by default. See [Prerequisites](/en/prerequisites). The app reads the PATH from your shell config (zsh / bash / fish profile and rc files), so any command your terminal can find, the app's bots can find too.
+**Before you start**: the AI CLIs you plan to use (such as `claude` or `codex`) still need to be installed and logged in from a terminal, and tmux is required by default. See [Prerequisites](/en/prerequisites). The app probes your login shell PATH (zsh / bash / fish), so commands available in your terminal are available to bots started by the app.
 
 ## First run
 
-**You've used the CLI before**: just open the app. It picks up the bots already in `~/.botmux`, takes them over, and starts them.
+**You've never configured a bot**: just double-click the app — no terminal or pre-installed CLI needed. The app automatically starts a local-only (`127.0.0.1`) onboarding dashboard and opens the "Add Bot" wizard:
 
-**You've never configured a bot**: the bottom-left corner shows "Setup needed" and the dashboard can't load. Add your first bot first:
+- **Feishu QR scan** (recommended): scan once in Feishu to automatically create the app, configure permissions, and bring the bot online.
+- **Manual App ID / Secret**: if you already have a Feishu or Lark Open Platform app, switch to "Manual App ID / Secret" and enter credentials and administrator details.
+- **Local only**: create a local bot without connecting to Feishu.
 
-- Run `botmux setup` once from a terminal. A Feishu QR scan creates the app for you. This step needs the CLI installed first; see steps 1 and 2 of [Quick Start](/en/quickstart). Then go back to the app and click "Start".
-- Or write `~/.botmux/bots.json` by hand following [bots.json](/en/bots-json) ("Open folder" in the app's top bar opens that directory).
+Once the first bot is saved, the service starts it and transitions to Running automatically — no app restart needed. If you quit before configuring any bot, the local onboarding service is cleanly stopped too.
 
-Once the first bot exists and the service is running, you can add more bots with "Add bot" in the app's top bar.
+**You've used the CLI before**: just open the app. It reads the existing bots and run records in `~/.botmux` and aligns to or follows them according to the version rules below.
 
 ## Everyday use
 
-The app has three areas:
-
-| Area | What it does |
-|---|---|
-| Left sidebar | Dashboard pages (Overview, Sessions, Groups, Schedules, Bot Profiles, etc.); at the bottom, the runtime status, "Start / Stop / Restart" buttons, and the "Launch app at login" switch |
-| Top bar | Online daemons, items needing attention, configured bots; "Create session", "Add bot", "Docs", "Logs", "Open folder"; 中 / EN switch |
-| Center | The embedded Dashboard, used exactly like in a browser; see [Dashboard](/en/dashboard) |
+- **When running**: the window renders the full Web Dashboard directly (Overview, Sessions, Groups, Schedules, Bot Profiles, Settings, bundle/media export downloads, and 中 / EN switch), identical to the browser experience; see [Dashboard](/en/dashboard).
+- **When stopped / unconfigured / degraded**: the window shows a lightweight native status page with Start / Restart / Align / Update Runtime / View Logs / Logs Folder / Launch at Login controls and a 中 / EN toggle. If a legacy CLI LaunchAgent (`~/Library/LaunchAgents/com.botmux.daemon.plist`) is detected, both the status page and the menu bar warn you to run `botmux autostart disable` to avoid duplicate login launches.
 
 Common tasks:
 
 | I want to… | Do this |
 |---|---|
-| Start / stop / restart all bots | The buttons in the bottom-left corner, or Start / Stop / Restart Botmux in the menu bar icon |
-| Read logs | "Logs" in the top bar; pick a process in the drawer and copy with one click. "Open folder" opens `~/.botmux/logs` |
-| Run automatically after logging in | Turn on "Launch app at login". The app starts quietly in the background and brings the bots up |
-| Close the window | The red close button only **hides the window**; bots keep running. Click the menu bar icon to reopen it |
+| Start / stop / restart all bots | Use **Start Botmux / Stop / Restart** in the menu bar icon, or the buttons on the status page |
+| Read logs | Click **Open Logs Folder** (`~/.botmux/logs`) in the menu bar, or **View Logs** on the status page |
+| Run automatically at login | Enable **Launch at Login** (native macOS `SMAppService`). The app launches silently in the menu bar and brings the service up |
+| Close the window | The red close button only **hides the window**; bots keep running in the background. Click the menu bar icon or reopen the app to bring it back |
+| Switch UI language | Click **EN / 中文** in the status page header to switch both the status page and native menus (defaults to macOS system language) |
 
-The menu bar icon's menu:
+Menu bar icon menu (automatically localized in Chinese or English):
 
 ```
-Show Console        Open the window
-Start Botmux        Start
-Stop Botmux         Stop
-Restart Botmux      Restart
-Open Logs           Open the logs folder
-Open Botmux Home    Open ~/.botmux
-Quit App            Quit the app
+Botmux · Running (N/M online)
+App Runtime <version>
+──────────────────────────
+Check for Updates / Update Runtime to <ver> / Download Botmux.app <ver>…
+──────────────────────────
+Show Console
+Start Botmux / Stop / Restart
+──────────────────────────
+Launch at Login
+Open Logs Folder
+Open ~/.botmux
+──────────────────────────
+Quit Botmux (⌘Q)
 ```
 
-> "Quit App" only quits the app itself; it **does not stop the bots**. To stop them too, click "Stop" before quitting.
+> **Quit Botmux** exits the desktop shell only; it **does not stop configured bots** (just like closing a terminal after `botmux start`). Click **Stop** first if you want the bots stopped too.
 
-## What happens when the app opens
+## What happens when the app opens (alignment & CLI coexistence)
 
-On launch, the app checks who is currently running the bots:
+On launch, the app checks `~/.botmux/app-runtime/botmux` and any running fleet, and keeps using whichever launcher it can locate:
 
 | Current state | What the app does |
 |---|---|
-| Nothing running | Starts them with the bundled runtime |
-| Already run by the app | Nothing; it just shows the status |
-| Started by the CLI `botmux start` (or a version different from the app's) | **Gracefully stops** those processes first, then brings them back up with the bundled runtime |
+| Nothing running | Starts with `~/.botmux/app-runtime/botmux` (or local onboarding if 0 bots configured) |
+| Already run by the app runtime | Shows the Dashboard directly; if a newer `Botmux.app` was just installed, smoothly restarts onto the new runtime |
+| Run by an **older, locatable packaged CLI** (the standalone binary the curl installer puts at `~/.botmux/bin/botmux`, or an npm/pnpm global install), with configured bots or an online daemon | On first app launch it automatically aligns the fleet to the app runtime (a normal handover: sessions restore automatically, config is untouched); the app runtime manages the fleet afterwards |
+| Run by a **git source checkout** or a **newer CLI** | **Never silently hijacks or downgrades**; it keeps following that install, routes start/stop/restart through its own program, and offers manual align / update actions in the menu bar and status page |
+| A botmux fleet is running but its launcher cannot be located (for example the launcher file was deleted) | It does not take over automatically; the menu-bar menu shows a **Switch to App Runtime (Restart Fleet)** entry to recover with the bundled runtime manually (when bots are configured or a daemon is online). The status page's **Align** button covers the older locatable-CLI row above |
 
-In the last case the bottom-left corner briefly shows a message saying it detected an external botmux runtime and is switching to the bundled one. This is a **normal handover**; your CLI install isn't being broken:
+An alignment or takeover is a **normal handover**; your CLI install isn't being broken:
 
-- Nothing in `~/.botmux` is deleted or changed.
-- Like a regular `botmux restart`, sessions in progress are restored after the restart.
-- Only botmux's own core processes are replaced; plugin services are left alone.
+- It never deletes or changes the configuration in `~/.botmux`.
+- In-progress sessions resume after the restart, just like with `botmux restart`.
+- Only botmux's own core processes are replaced; plugin services are unaffected.
 
-Also, **while the app is open**, if you run `botmux restart` / `botmux start` in a terminal, the app notices within a few seconds and takes the bots back. This keeps two versions from connecting to the same bots at once.
+Automatic alignment only triggers when bots are configured or a daemon is online. The extreme 0-bot onboarding record (empty `bots.json`, dashboard process only) does not meet the trigger condition: run `botmux stop` in a terminal to clear the record, reopen the app, and use the Add Bot wizard.
+
+CLI shim (`~/.botmux/bin/botmux`):
+
+- On an app-only machine, the app creates `~/.botmux/bin/botmux` pointing to `~/.botmux/app-runtime/botmux`, and adds `~/.botmux/bin` to your shell profile at most once when no `botmux` is already on PATH (it does not rewrite the entry if you remove it yourself).
+- If a working external CLI install already owns `~/.botmux/bin/botmux`, the app leaves it untouched and only repairs missing or dangling launchers.
+
+Also, **while the app is open**, if you run `botmux restart` / `botmux start` in a terminal, a locatable install is re-detected within a few seconds: a source checkout or newer CLI keeps being followed; an older packaged CLI is handled by the alignment rules above. This keeps two versions from connecting to the same bots at once.
+
+## Upgrading & runtime self-updates
+
+The **runtime** and the **native shell** update independently:
+
+- **In-app / automatic runtime updates**:
+  - Shares the single `maintenance.autoUpdate` setting (in Dashboard Settings or `~/.botmux/config.json`): when enabled, updates apply on the daemon schedule (or automatically by the app when the fleet is not app-managed); when disabled, the menu bar shows a `●` badge and a macOS notification so you can click **Update Runtime** or **Check for Updates** to upgrade `~/.botmux/app-runtime/botmux` in place **without re-downloading a DMG**.
+  - Every runtime update enforces cryptographic verification (SHA-512 for registry packages, fail-closed `.sha256` for GitHub Releases — a missing checksum rejects the update), keeps a `botmux.prev` backup before swapping, and automatically rolls back to the previous working runtime if post-swap probing or fleet restart fails.
+- **App shell updates**:
+  - When a newer `Botmux.app` shell is published for your architecture (`arm64` or `x64`), the menu bar and notifications offer **Download Botmux.app `<version>`…**. Download the new DMG and drag it into Applications to replace the old bundle.
+  - After replacing the DMG and reopening the app: if the app runtime manages the fleet, the app seeds the new build into `~/.botmux/app-runtime` and smoothly restarts onto it (in-progress sessions are restored automatically); if the app is following a CLI install, upgrading the shell does not touch that CLI — upgrade the CLI separately with `botmux update` or by re-running the curl install script, and the two versions may differ.
 
 ## Switching back to the CLI
 
-To manage the bots with the `botmux` command in your terminal again:
+To manage bots purely from the terminal again:
 
-1. Click "Stop" in the app (optional, but saves one restart).
-2. Turn off "Launch app at login" so the app doesn't take over again at your next login.
-3. Choose "Quit App" from the menu bar icon (or press ⌘Q).
-4. In a terminal, run `botmux start` (if you stopped first) or `botmux restart` (if you didn't).
+1. Click **Stop** in the menu bar (optional, avoids an extra restart).
+2. Turn off **Launch at Login** in the menu bar or status page.
+3. Choose **Quit Botmux** (or press ⌘Q).
+4. In a terminal, run `botmux start` (if you stopped first) or `botmux restart` (if still running).
 
-As long as the app isn't open, the CLI keeps managing the bots. If you open the app again later, it takes over using the rules above.
+As long as the app isn't open, the CLI keeps managing the bots; if you open the app again later, it identifies the install and follows, aligns, or takes over using the rules above.
 
-> If both autostarts are on (the app's "Launch app at login" and the CLI's `botmux autostart enable`), the CLI brings the bots up at login and then the app takes them over. It works, but costs an extra restart. Keep just one: if you use the app, run `botmux autostart disable`; if you use the CLI, turn off the app's switch.
-
-## Upgrading
-
-Download the new DMG, drag the new Botmux into Applications to replace the old one, and open the app.
-
-When the app sees running processes from a different version, it restarts them once with the new version. Desktop upgrades follow the app only: `botmux update` or re-running the curl install script upgrades the CLI, not the app.
+> Keeping both **Launch at Login** and the CLI's `botmux autostart enable` active brings the CLI up at login first; the current app recognizes locatable CLI installs (a source checkout or newer CLI is followed; an older packaged CLI is aligned by the rules) and usually avoids an extra restart. Keep just one autostart to avoid both shells staying resident: run `botmux autostart disable` when using the desktop app, or turn off **Launch at Login** when using the CLI.
 
 ## FAQ
 
-**The app keeps showing "Needs attention" and the dashboard won't load?**
-Open "Logs" in the top bar first. Common causes: `~/.botmux/bots.json` is malformed (the bottom-left corner tells you which entry is wrong), or the app is still taking over from the CLI; wait a few seconds.
+**The app stays on "Needs Attention" and the dashboard won't open?**
+Open **View Logs** on the status page or **Open Logs Folder** from the menu bar. Common causes include malformed `~/.botmux/bots.json` or a port conflict; if the app is identifying an external fleet or running an alignment handover, wait a few seconds.
 
 **Bots say they can't find `claude` / `codex`?**
-The app uses the PATH from your shell config. First make sure `which claude` works in a freshly opened terminal. If you installed the CLI or changed your shell config after the app was opened: quit the app ("Quit App" in the menu bar), open it again, then click "Restart" so the bots pick up the new PATH. Reopening the app alone isn't enough, because quitting the app doesn't stop the running bots.
-
-**The app quits right after opening?**
-Usually the app bundle is incomplete (for example, an interrupted copy). Download the DMG again and reinstall over it.
+The app inherits PATH from your login shell config. Verify `which claude` works in a new terminal; if you installed a CLI or edited your shell config after opening the app, quit (`⌘Q`), reopen the app, and click **Restart** so the background service picks up the new PATH.
 
 **Bots still reply after I quit the app?**
-That's expected. Quitting the app doesn't stop the service; click "Stop" first.
+Expected by design. Quitting the shell leaves the background service running; click **Stop** first to shut bots down.
 
-**Can I use the desktop app and the CLI together?**
-You can keep both installed, and they share the same config, but only one runs the bots at a time. While the app is open, the app manages them; after you quit it, the CLI can. CLI commands that only look and don't change anything (such as `botmux status` or `botmux logs`) work any time.
+**Can I use both the desktop app and the CLI?**
+Yes. Both share `~/.botmux`, read-only commands (`botmux status`, `botmux logs`) work anytime, and the app maintains `~/.botmux/bin/botmux` for terminals and agents. When the app opens it identifies the running install: a locatable source checkout or newer CLI is followed (the start/stop/restart buttons actually invoke that CLI's program, and its core processes stay managed by the CLI); an older packaged CLI is aligned to the app runtime on first launch by the rules above; an unlocatable launcher can be aligned manually. After you quit the app, the CLI keeps managing the fleet.

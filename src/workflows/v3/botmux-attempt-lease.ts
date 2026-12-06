@@ -67,6 +67,14 @@ export function createBotmuxAttemptLeaseProvider(): AttemptLeaseProvider {
   });
 
   return {
+    lookup(binding) {
+      try {
+        const fence = readV3AttemptWorkerFence(binding.attemptDir, binding);
+        if (fence) return { status: 'present', acquisition: { auditKind: 'workerFence', hostToken: fence } };
+        const discovery = discoverV3AttemptWorker(binding.attemptDir);
+        return { status: discovery.status === 'none' ? 'absent' : 'unknown' };
+      } catch { return { status: 'unknown' }; }
+    },
     acquire(binding) {
       return {
         auditKind: 'workerFence',

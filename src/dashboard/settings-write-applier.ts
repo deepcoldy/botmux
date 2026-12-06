@@ -28,6 +28,10 @@ import {
   writeCodexNotifierConfig,
   writeHostOverloadAlertConfig,
   writeScheduleBotGrantConfig,
+  writeGlobalTaskRoutingConfig,
+  patchGlobalTaskRoutingConfig,
+  writeGlobalLarkOpenApiBaseUrls,
+  type LarkOpenApiBaseUrls,
   type ScheduleBotGrant,
   SESSION_CLEANUP_HOUR_OPTIONS,
   SESSION_CLEANUP_MIN_INTERVAL_MINUTES,
@@ -43,6 +47,7 @@ import { expandHomePath } from '../utils/working-dir.js';
 import { canonicalScheduleBotGrant, isScheduleBotGrant, overlappingScheduleBotGrants } from '../core/schedule-bot-grant.js';
 import { normalizePromptCacheConfig, type PromptCacheConfig } from '../services/prompt-cache-policy.js';
 import { normalizeProviderRecoveryConfig, type ProviderRecoveryConfig } from '../services/provider-recovery-policy.js';
+import { normalizeExecutionConcurrencyConfig, type ExecutionConcurrencyConfig } from '../core/execution-capacity-policy.js';
 import { isLocalDevInstall } from '../utils/install-info.js';
 import { isAutoUpdateSupportedInstall } from '../utils/global-install.js';
 import { isValidTimeZone } from '../utils/timezone.js';
@@ -58,8 +63,12 @@ export interface ResolvedDashboardSettingsView {
   /** Whether new groups @-mention their owner with the "group is ready" notice. Default ON. */
   groupOwnerNotice: boolean;
   worktreeRoot: string;
+  /** User-owned per-brand OpenAPI origins; empty string means unset. */
+  larkOpenApiBaseUrls?: { feishu: string; lark: string };
   publicReadOnly: boolean;
   openTerminalInFeishu: boolean;
+  taskProgressInCard: boolean;
+  taskProgressMinSteps: number;
   enableLocalCliOpen: boolean;
   localCliOpenMode: 'attach' | 'resume';
   chatBotDiscovery: boolean;
@@ -142,6 +151,8 @@ export interface ResolvedDashboardSettingsView {
    *  `ephemeral`) and whether their handoffs carry the initiator's identity
    *  (default off). */
   workflow: { enabled: boolean; nodeExecutor?: 'ephemeral' | 'bot'; handoffIdentity?: boolean };
+  /** Machine-wide execution admission defaults; null = not configured (off). */
+  executionConcurrency: ExecutionConcurrencyConfig | null;
   /** Machine-wide Claude Code prompt-cache default (TTL + idle keep-alive);
    *  null = not configured (off). Bots override it field by field. */
   promptCache: PromptCacheConfig | null;
@@ -159,6 +170,17 @@ export interface ResolvedDashboardSettingsView {
   /** Machine-wide multi-topic orchestration switch. Default ON. The nested
    *  task-tree card switch is default OFF and optional. */
   multiTopic: { enabled: boolean; taskTreeCard?: boolean };
+  /** Machine-wide task-routing config; enabled defaults false. */
+  taskRouting: import('../core/task-routing/model.js').TaskRoutingGlobalConfig & {
+    enabled: boolean;
+    botOptions?: Array<{
+      larkAppId: string;
+      botName: string | null;
+      cliId: string;
+      online: boolean;
+      oneShotAllowed: boolean;
+    }>;
+  };
   /** OAuth 授权回跳基址（`<base>/oauth/callback`），null/absent = 未配置。 */
   oauthRedirectBase?: string | null;
   /** Proxy for binary self-update downloads, null/absent = unset. */
@@ -206,6 +228,12 @@ export interface SettingsWriteApplierDeps {
   writeHostOverloadAlertConfig: (config: import('../global-config.js').HostOverloadAlertGlobalConfig) => void;
   /** Write the bot-grant entry; defaults are removed, other scheduleDelegation keys kept. */
   writeScheduleBotGrantConfig: (patch: Parameters<typeof writeScheduleBotGrantConfig>[0]) => void;
+  /** Validate and write the machine-wide task-routing block (null clears it). */
+  writeGlobalTaskRoutingConfig: (raw: unknown) => ReturnType<typeof writeGlobalTaskRoutingConfig>;
+  /** Atomically patch explicit fields against the latest on-disk taskRouting block. */
+  patchGlobalTaskRoutingConfig: (raw: unknown) => ReturnType<typeof patchGlobalTaskRoutingConfig>;
+  /** Strict locked write of per-brand OpenAPI origins. */
+  writeGlobalLarkOpenApiBaseUrls: (patch: { feishu?: unknown; lark?: unknown }) => LarkOpenApiBaseUrls;
   /** Atomic write of maintenance-level fields (autoUpdate / autoRestart). */
   mergeMaintenanceConfig: (patch: MaintenanceConfig) => MaintenanceConfig;
   /** Set global UI locale (null = clear). Fans out to daemons via IPC. */
@@ -255,6 +283,9 @@ export function defaultSettingsWriteApplierDeps(
     writeCodexNotifierConfig,
     writeHostOverloadAlertConfig,
     writeScheduleBotGrantConfig,
+    writeGlobalTaskRoutingConfig,
+    patchGlobalTaskRoutingConfig,
+    writeGlobalLarkOpenApiBaseUrls,
     mergeMaintenanceConfig,
     setGlobalLocale,
     parseMaintenancePatch,
@@ -287,6 +318,8 @@ export type ApplySettingsWriteError =
   | 'invalid_worktreeRoot'
   | 'invalid_publicReadOnly'
   | 'invalid_openTerminalInFeishu'
+  | 'invalid_taskProgressInCard'
+  | 'invalid_taskProgressMinSteps'
   | 'invalid_enableLocalCliOpen'
   | 'invalid_localCliOpenMode'
   | 'invalid_chatBotDiscovery'
@@ -344,6 +377,7 @@ export type ApplySettingsWriteError =
   | 'invalid_workflow_enabled'
   | 'invalid_workflow_nodeExecutor'
   | 'invalid_workflow_handoffIdentity'
+  | 'invalid_executionConcurrency'
   | 'invalid_promptCache'
   | 'invalid_providerRecovery'
   | 'invalid_sessionCleanup'
@@ -354,6 +388,9 @@ export type ApplySettingsWriteError =
   | 'invalid_scheduleTimeZone'
   | 'invalid_oauthRedirectBase'
   | 'invalid_httpProxy'
+  | 'invalid_larkOpenApiBaseUrls'
+  | 'invalid_larkOpenApiBaseUrls_feishu'
+  | 'invalid_larkOpenApiBaseUrls_lark'
   | 'invalid_whiteboard'
   | 'invalid_whiteboard_enabled'
   | 'invalid_lang'
@@ -531,6 +568,21 @@ export async function applySettingsWrite(
       return { ok: false, error: 'invalid_openTerminalInFeishu' };
     }
     patch.openTerminalInFeishu = obj.openTerminalInFeishu;
+  }
+  if ('taskProgressInCard' in obj) {
+    if (typeof obj.taskProgressInCard !== 'boolean') {
+      return { ok: false, error: 'invalid_taskProgressInCard' };
+    }
+    patch.taskProgressInCard = obj.taskProgressInCard;
+  }
+  if ('taskProgressMinSteps' in obj) {
+    if (typeof obj.taskProgressMinSteps !== 'number'
+      || !Number.isInteger(obj.taskProgressMinSteps)
+      || obj.taskProgressMinSteps < 2
+      || obj.taskProgressMinSteps > 10) {
+      return { ok: false, error: 'invalid_taskProgressMinSteps' };
+    }
+    patch.taskProgressMinSteps = obj.taskProgressMinSteps;
   }
   if ('enableLocalCliOpen' in obj) {
     if (typeof obj.enableLocalCliOpen !== 'boolean') {
@@ -943,6 +995,16 @@ export async function applySettingsWrite(
     touched = true;
   }
 
+  if ('executionConcurrency' in obj) {
+    // The form replaces the complete visible global layer; null clears it.
+    let next: ExecutionConcurrencyConfig | undefined;
+    try { next = normalizeExecutionConcurrencyConfig(obj.executionConcurrency); } catch {
+      return { ok: false, error: 'invalid_executionConcurrency' };
+    }
+    deps.mergeGlobalConfig({ executionConcurrency: next ?? null });
+    touched = true;
+  }
+
   if ('multiTopic' in obj) {
     const raw = obj.multiTopic;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -964,6 +1026,24 @@ export async function applySettingsWrite(
       },
     });
     touched = true;
+  }
+
+  if ('taskRouting' in obj) {
+    const raw = obj.taskRouting;
+    if (raw === null) {
+      const result = deps.writeGlobalTaskRoutingConfig(null);
+      if (!result.ok) return { ok: false, error: `invalid_taskRouting: ${result.reason}` };
+      touched = true;
+    } else {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).length === 0) {
+        return { ok: false, error: 'invalid_taskRouting' };
+      }
+      // Merge explicit fields against the latest disk generation inside the
+      // shared config lock; a pre-read Dashboard snapshot must not win a race.
+      const result = deps.patchGlobalTaskRoutingConfig(raw);
+      if (!result.ok) return { ok: false, error: `invalid_taskRouting: ${result.reason}` };
+      touched = true;
+    }
   }
 
   if ('vcMeetingAgent' in obj) {
@@ -1035,6 +1115,25 @@ export async function applySettingsWrite(
       touched = true;
     } else {
       return { ok: false, error: 'invalid_httpProxy' };
+    }
+  }
+
+  if ('larkOpenApiBaseUrls' in obj) {
+    const value = obj.larkOpenApiBaseUrls;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return { ok: false, error: 'invalid_larkOpenApiBaseUrls' };
+    }
+    try {
+      // The shared writer validates BOTH supplied brands before acquiring the
+      // lock, so one invalid value cannot partially apply its sibling.
+      deps.writeGlobalLarkOpenApiBaseUrls(value as { feishu?: unknown; lark?: unknown });
+      touched = true;
+    } catch (error) {
+      const code = error instanceof Error ? error.message : '';
+      if (code === 'invalid_larkOpenApiBaseUrls_feishu' || code === 'invalid_larkOpenApiBaseUrls_lark') {
+        return { ok: false, error: code };
+      }
+      return { ok: false, error: 'invalid_larkOpenApiBaseUrls' };
     }
   }
 

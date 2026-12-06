@@ -61,6 +61,41 @@ describe('native plugin market', () => {
     const f = fixture({ fetchCatalog: async () => { throw new Error('offline'); } });
     expect(await f.market.catalog()).toEqual({ items: [], stale: true, available: false });
   });
+  it('can check an unchanged installed archive without stopping a running service or reserving a confirmation', async () => {
+    const f = fixture();
+    f.installed.set('sample', { id: 'sample', packageName: entry.package, version: '1.2.3', integrity,
+      source: { type: 'npm', spec: entry.package + '@1.2.3' } });
+    f.stop(false);
+    for (let i = 0; i < 101; i++) {
+      await expect(f.market.prepare('sample', 'owner', true)).resolves.toEqual({ currentVersion: '1.2.3' });
+    }
+    expect(f.deps.install).not.toHaveBeenCalled();
+    await expect(f.market.prepare('sample', 'owner')).rejects.toThrow('停止');
+  });
+
+  it.each(['different version', 'different integrity', 'local source', 'unverified install'] as const)(
+    'still requires confirmation for a %s', async difference => {
+      const f = fixture();
+      f.installed.set('sample', { id: 'sample', packageName: entry.package, version: difference === 'different version' ? '1.1.0' : '1.2.3',
+        source: { type: difference === 'local source' ? 'local' : 'npm', spec: entry.package },
+        integrity: difference === 'different integrity' ? 'another archive' : difference === 'unverified install' ? undefined : integrity });
+      const result = await f.market.prepare('sample', 'owner', true);
+      expect(result).toMatchObject({ version: '1.2.3', expectedState: expect.any(String), nonce: expect.any(String) });
+      expect(f.deps.install).not.toHaveBeenCalled();
+    });
+
+  it('rejects a removed installation or registry change during the check', async () => {
+    const f = fixture();
+    await expect(f.market.prepare('sample', 'owner', true)).rejects.toThrow('已变化');
+    f.installed.set('sample', { id: 'sample', packageName: entry.package, version: '1.2.3', integrity,
+      source: { type: 'npm', spec: entry.package } });
+    vi.mocked(f.deps.metadata).mockImplementationOnce(async () => {
+      f.installed.delete('sample');
+      return { version: '1.2.3', integrity };
+    });
+    await expect(f.market.prepare('sample', 'owner', true)).rejects.toThrow('已变化');
+  });
+
   it('installs a fixed version only after explicit confirmation by its original principal', async () => {
     const f = fixture();
     const plan = await f.market.prepare('sample', 'owner-A');
@@ -149,5 +184,127 @@ describe('native plugin market', () => {
     expect(() => verifyPluginArchive(bytes, { ...manifest, name: '@other/name' }, plan)).toThrow();
     expect(() => verifyPluginArchive(bytes, { ...manifest, version: '2.0.0' }, plan)).toThrow();
     expect(() => verifyPluginArchive(bytes, { ...manifest, botmux: { ...manifest.botmux, id: 'other' } }, plan)).toThrow();
+    const expectedSha256 = createHash('sha256').update(bytes).digest('hex');
+    expect(() => verifyPluginArchive(bytes, manifest, { ...plan, expectedSha256 })).not.toThrow();
+    expect(() => verifyPluginArchive(bytes, manifest, { ...plan, expectedSha256: '0'.repeat(64) })).toThrow();
+  });
+
+  it('supports official flag and npm / github-release distribution in schemaVersion 1 catalog while rejecting malformed distributions', () => {
+    const ghEntry = {
+      id: 'github',
+      package: '@botmux-ai/plugin-github',
+      displayName: 'GitHub',
+      description: 'Official GitHub integration',
+      repo: 'https://github.com/botmux-ai/botmux-plugin-github',
+      categories: ['vcs'],
+      compatibility: { botmux: '>=3.56.0' },
+      official: true,
+      distribution: {
+        type: 'github-release' as const,
+        repo: 'botmux-ai/botmux-plugin-github',
+        assetPattern: 'botmux-plugin-github-*.tgz',
+      },
+    };
+    const npmEntry = { ...entry, distribution: { type: 'npm' as const } };
+    expect(normalizePluginMarket({ schemaVersion: 1, plugins: [entry, npmEntry.id === entry.id ? { ...npmEntry, id: 'sample-npm' } : npmEntry, ghEntry] }))
+      .toHaveLength(3);
+
+    for (const badDistribution of [
+      { type: 'http', url: 'https://example.com/a.tgz' },
+      { type: 'github-release', repo: '../evil/repo' },
+      { type: 'github-release', repo: 'https://github.com/a/b' },
+      { type: 'github-release', repo: 'botmux-ai/botmux-plugin-github', assetPattern: '../escape.tgz' },
+    ]) {
+      expect(() => normalizePluginMarket({
+        schemaVersion: 1,
+        plugins: [{ ...ghEntry, distribution: badDistribution }],
+      })).toThrow();
+    }
+  });
+
+  it('locks github-release downloadUrl, tag, asset and sha512 in PendingPlan and installs via locked plan without re-resolving', async () => {
+    const ghEntry = {
+      id: 'github',
+      package: '@botmux-ai/plugin-github',
+      displayName: 'GitHub',
+      description: 'Official GitHub integration',
+      repo: 'https://github.com/botmux-ai/botmux-plugin-github',
+      categories: ['vcs'],
+      compatibility: { botmux: '>=3.56.0' },
+      official: true,
+      distribution: {
+        type: 'github-release' as const,
+        repo: 'botmux-ai/botmux-plugin-github',
+        assetPattern: 'botmux-plugin-github-*.tgz',
+      },
+    };
+    const downloadUrl = 'https://github.com/botmux-ai/botmux-plugin-github/releases/download/v0.1.0/botmux-plugin-github-0.1.0.tgz';
+    const resolveGithubRelease = vi.fn(async () => ({
+      version: '0.1.0',
+      integrity,
+      downloadUrl,
+      releaseTag: 'v0.1.0',
+      releaseRepo: 'botmux-ai/botmux-plugin-github',
+      releaseAsset: 'botmux-plugin-github-0.1.0.tgz',
+    }));
+    const f = fixture({
+      fetchCatalog: vi.fn(async () => ({ schemaVersion: 1, plugins: [entry, ghEntry] })),
+      resolveGithubRelease,
+    });
+
+    // npm entry still uses npm metadata and stamps sourceType: 'npm'.
+    const npmPlan = await f.market.prepare('sample', 'owner-A');
+    expect(npmPlan.sourceType).toBe('npm');
+    expect(f.deps.metadata).toHaveBeenCalledWith(entry.package);
+
+    // github-release entry uses resolveGithubRelease and locks exact downloadUrl + tag + integrity.
+    const ghPlan = await f.market.prepare('github', 'owner-A');
+    expect(resolveGithubRelease).toHaveBeenCalledTimes(1);
+    expect(resolveGithubRelease).toHaveBeenCalledWith({
+      repo: 'botmux-ai/botmux-plugin-github',
+      assetPattern: 'botmux-plugin-github-*.tgz',
+    });
+    expect(ghPlan).toMatchObject({
+      id: 'github',
+      packageName: '@botmux-ai/plugin-github',
+      version: '0.1.0',
+      integrity,
+      sourceType: 'github-release',
+      downloadUrl,
+      releaseRepo: 'botmux-ai/botmux-plugin-github',
+      releaseTag: 'v0.1.0',
+      releaseAsset: 'botmux-plugin-github-0.1.0.tgz',
+    });
+    expect(ghPlan).not.toHaveProperty('principal');
+
+    // Confirming installs strictly from the locked plan without calling resolveGithubRelease again.
+    expect(await f.market.install(ghPlan.nonce, true, 'owner-A')).toEqual({ id: 'github', version: '0.1.0' });
+    expect(resolveGithubRelease).toHaveBeenCalledTimes(1);
+    const pinnedSource = { type: 'github-release' as const, repo: ghPlan.releaseRepo!,
+      tag: ghPlan.releaseTag!, asset: ghPlan.releaseAsset!, integrity: ghPlan.integrity };
+    const current = { id: 'github', packageName: ghPlan.packageName, version: ghPlan.version, source: pinnedSource };
+    f.installed.set('github', current);
+    await expect(f.market.prepare('github', 'owner-A', true)).resolves.toEqual({ currentVersion: ghPlan.version });
+    for (const different of [{ repo: 'other/repo' }, { tag: 'different' }, { asset: 'other.tgz' }, { integrity: 'different' }]) {
+      f.installed.set('github', { ...current, source: { ...pinnedSource, ...different } });
+      await expect(f.market.prepare('github', 'owner-A', true)).resolves.toMatchObject({ nonce: expect.any(String) });
+    }
+    expect(f.deps.install).toHaveBeenCalledWith(expect.objectContaining({
+      sourceType: 'github-release',
+      downloadUrl,
+      releaseTag: 'v0.1.0',
+      integrity,
+    }));
+
+    // Disallowed downloadUrl returned by resolver must fail closed during prepare().
+    resolveGithubRelease.mockResolvedValueOnce({
+      version: '0.1.1',
+      integrity,
+      downloadUrl: 'https://evil.example.com/botmux-plugin-github-0.1.1.tgz',
+      releaseTag: 'v0.1.1',
+      releaseRepo: 'botmux-ai/botmux-plugin-github',
+      releaseAsset: 'botmux-plugin-github-0.1.1.tgz',
+    });
+    await expect(f.market.prepare('github', 'owner-A')).rejects.toMatchObject({ status: 502 });
   });
 });

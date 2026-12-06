@@ -2075,6 +2075,18 @@ async function collaborativeSession() {
 }
 
 describe('configured serial group input', () => {
+  it('keeps ordinary TraeX RPC corrections steerable unless the group explicitly serializes input', async () => {
+    const { ds, owner } = await collaborativeSession();
+    ds.session.cliId = 'traex';
+    ds.initConfig = { ...ds.initConfig, cliId: 'traex', codexRpcInput: true } as typeof ds.initConfig;
+    const cfg = modules.registry.getBot(ds.larkAppId).config;
+    cfg.groupSerialInput = undefined;
+    expect(modules.policy.shouldQueueAfterActiveTurn(ds, { turnId: 'om_correction', caller: owner })).toBe(false);
+    cfg.groupSerialInput = { [ds.chatId]: true };
+    expect(modules.policy.shouldQueueAfterActiveTurn(ds, { turnId: 'om_correction', caller: owner })).toBe(true);
+    expect(modules.policy.shouldQueueAfterActiveTurn(ds, { turnId: 'om_correction', caller: owner, dispatchAttempt: 1 })).toBe(false);
+  });
+
   it.each(['false', 'true'])('admits another member in order without an owner question with XPI=%s', async (xpiEnabled) => {
     vi.stubEnv('BOTMUX_XPI_ENABLED', xpiEnabled);
     const { ds, other } = await collaborativeSession();
@@ -2116,6 +2128,335 @@ describe('configured serial group input', () => {
     expect(allows(ds, other)).toBe(false);
     cfg.groupSerialInput[ds.chatId] = true;
     expect(allows(ds, other)).toBe(true);
+  });
+});
+
+// Real join, talk gate, `@steer` parsing and sendWorkerInput; only worker IPC is mocked.
+// Whether the CLI is mid-turn is the worker's call (worker-idle-queue-stall.test.ts):
+// the daemon only decides which inputs may not join a running turn.
+async function busyOrdinarySession(cliId: 'claude-code' | 'codex', opts: { serialGroup?: true } = {}) {
+  const { daemon, registry, types } = modules;
+  const appId = `app_bot_queue_${cliId}${opts.serialGroup ? '_serial' : ''}`;
+  const chatId = `oc_bot_queue_${cliId}${opts.serialGroup ? '_serial' : ''}`;
+  mocks.forkWorker.mockImplementation((ds: any) => { ds.worker = { killed: false, send: vi.fn() }; });
+  registry.registerBot({ larkAppId: appId, larkAppSecret: 's', cliId,
+    allowedUsers: ['ou_owner', 'ou_peer_bot'], autoStartOnGroupJoin: true,
+    autoStartOnGroupJoinPrompt: 'Investigate the shared incident',
+    defaultWorkingDir: tempDir(`bot-queue-${cliId}`), regularGroupReplyMode: 'shared',
+    ...(opts.serialGroup ? { groupSerialInput: { [chatId]: true } } : {}) });
+  await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
+  const ds = daemon.__testOnly_activeSessions.get(types.sessionKey(chatId, appId))!;
+  ds.activeInteractiveTurn = {
+    turnId: 'om_owner_active',
+    caller: { requestUserOpenId: 'ou_owner', requestLarkAppId: appId, senderType: 'user' },
+  };
+  const send = async (id: string, text: string, sender: { openId: string; type: 'user' | 'app' }, mentions?: unknown[]) => {
+    await daemon.__testOnly_handleThreadReply({
+      sender: { sender_id: { open_id: sender.openId }, sender_type: sender.type },
+      message: { message_id: id, chat_id: chatId, chat_type: 'group', message_type: 'text',
+        content: JSON.stringify({ text }), create_time: String(Date.now()), ...(mentions ? { mentions } : {}) },
+    }, { chatId, messageId: id, chatType: 'group', scope: 'chat',
+      anchor: chatId, replyRootId: id, larkAppId: appId });
+    return vi.mocked(ds.worker!.send).mock.calls.map(c => c[0] as any)
+      .find(m => m.type === 'message' && m.turnId === id);
+  };
+  return { ds, send, appId, chatId };
+}
+
+describe('bot→bot input on a session with a running turn', () => {
+  beforeEach(() => { vi.stubEnv('BOTMUX_XPI_ENABLED', 'false'); });
+
+  it.each(['claude-code', 'codex'] as const)('%s: a foreign bot waits for the running turn unless it sent @steer', async cliId => {
+    const { send } = await busyOrdinarySession(cliId);
+
+    const queued = await send('om_bot_plain', 'Here is the review result', { openId: 'ou_peer_bot', type: 'app' });
+    expect(queued).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true, trustedCaller: { senderType: 'bot' } });
+    expect(queued.content).toContain('Here is the review result');
+
+    const steered = await send('om_bot_steer', '@steer\nUse the new API instead', { openId: 'ou_peer_bot', type: 'app' });
+    expect(steered).toBeDefined();
+    expect(steered).not.toHaveProperty('queueAfterActiveTurn');
+    expect(steered.content).toContain('Use the new API instead');
+    expect(steered.content).not.toContain('@steer');
+
+    // The directive may follow the recipient mention on the same line.
+    const inline = await send('om_bot_inline_steer', '@TargetBot @steer Stop and rebase first', { openId: 'ou_peer_bot', type: 'app' });
+    expect(inline).toBeDefined();
+    expect(inline).not.toHaveProperty('queueAfterActiveTurn');
+    expect(inline.content).toContain('Stop and rebase first');
+    expect(inline.content).not.toContain('@steer');
+
+    // A rendered display name may contain spaces; its exact mention name is stripped.
+    const spaced = await send('om_bot_spaced_steer', '@_user_1 @steer use the new API', { openId: 'ou_peer_bot', type: 'app' },
+      [{ key: '@_user_1', name: 'Claude Code', id: { open_id: 'ou_target' } }]);
+    expect(spaced).toBeDefined();
+    expect(spaced).not.toHaveProperty('queueAfterActiveTurn');
+    expect(spaced.content).toContain('use the new API');
+    expect(spaced.content).not.toContain('@steer');
+  });
+
+  it('leaves a human message with the same text untouched', async () => {
+    const { send } = await busyOrdinarySession('claude-code');
+    const human = await send('om_human_spaced', '@_user_1 @steer use the new API', { openId: 'ou_owner', type: 'user' },
+      [{ key: '@_user_1', name: 'Claude Code', id: { open_id: 'ou_target' } }]);
+    expect(human).not.toHaveProperty('queueAfterActiveTurn');
+    expect(human.content).toContain('@steer use the new API');
+  });
+
+  it('keeps a bot message in a serial group on the group rule only', async () => {
+    const { send } = await busyOrdinarySession('claude-code', { serialGroup: true });
+    const serial = await send('om_serial_bot', 'Here is the review result', { openId: 'ou_peer_bot', type: 'app' });
+    expect(serial).toMatchObject({ queueAfterActiveTurn: true, trustedCaller: { senderType: 'bot' } });
+    expect(serial).not.toHaveProperty('foreignBotInput');
+  });
+
+  it('keeps a human follow-up on the CLI busy-input path', async () => {
+    const { send } = await busyOrdinarySession('claude-code');
+
+    const human = await send('om_human_followup', 'Also check the logs', { openId: 'ou_owner', type: 'user' });
+    expect(human).toMatchObject({ trustedCaller: { senderType: 'user' } });
+    expect(human).not.toHaveProperty('queueAfterActiveTurn');
+  });
+
+  it('leaves Codex App, Remote Runner, adopted sessions and durable delivery to their own rules', async () => {
+    const { ds } = await busyOrdinarySession('claude-code');
+    const policy = modules.policy.shouldQueueAfterActiveTurn;
+    const bot = { foreignBotSender: true as const };
+    expect(policy(ds, bot)).toBe(true);
+    expect(policy(ds, {})).toBe(false);
+    expect(policy(ds, { ...bot, botSteerRequested: true })).toBe(false);
+    expect(policy(ds, { ...bot, dispatchAttempt: 1 })).toBe(false);
+    expect(policy({ ...ds, session: { ...ds.session, cliLaunchSnapshot: undefined, cliId: 'codex-app' } }, bot)).toBe(false);
+    expect(policy({ ...ds, initConfig: undefined, session: { ...ds.session, backendType: 'remote-runner' } }, bot)).toBe(false);
+    expect(policy({ ...ds, session: { ...ds.session, cliLaunchSnapshot: undefined, cliId: 'remote-runner' } }, bot)).toBe(false);
+    expect(policy({ ...ds, adoptedFrom: { source: 'tmux', tmuxTarget: '0:1.0' } } as typeof ds, bot)).toBe(false);
+  });
+
+  it('recognizes same-line @steer after a spaced post-at name when message.mentions is absent', async () => {
+    // Post rich-text often carries @s only as inline `at` nodes while
+    // `message.mentions` is empty; the daemon must merge post-at display names
+    // into the steer parser, otherwise a spaced recipient name hides @steer and
+    // an explicit steer is wrongly queued (review blocker on 096b55f).
+    const { ds, appId, chatId } = await busyOrdinarySession('claude-code');
+    const postEvent = (id: string, nodes: unknown[]) => ({
+      sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
+      message: { message_id: id, chat_id: chatId, chat_type: 'group', message_type: 'post',
+        content: JSON.stringify({ zh_cn: { title: '', content: [nodes] } }), create_time: String(Date.now()) },
+    });
+    const ctxFor = (id: string) => ({ chatId, messageId: id, chatType: 'group' as const, scope: 'chat' as const,
+      anchor: chatId, replyRootId: id, larkAppId: appId });
+    const captured = (id: string) => vi.mocked(ds.worker!.send).mock.calls
+      .map(c => c[0] as any).find(m => m.type === 'message' && m.turnId === id);
+
+    // Positive control: the same post shape without @steer is still held as a bot input.
+    await modules.daemon.__testOnly_handleThreadReply(postEvent('om_post_plain', [
+      { tag: 'at', user_id: 'ou_target_bot', user_name: 'Claude Code' },
+      { tag: 'text', text: ' here is the review result' },
+    ]), ctxFor('om_post_plain'));
+    const plain = captured('om_post_plain');
+    expect(plain).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true });
+    expect(plain.content).toContain('here is the review result');
+
+    // The spaced display name is rendered from the inline at node; same-line @steer is consumed.
+    await modules.daemon.__testOnly_handleThreadReply(postEvent('om_post_steer', [
+      { tag: 'at', user_id: 'ou_target_bot', user_name: 'Claude Code' },
+      { tag: 'text', text: ' @steer fix the rebase first' },
+    ]), ctxFor('om_post_steer'));
+    const steered = captured('om_post_steer');
+    expect(steered).toBeDefined();
+    expect(steered).not.toHaveProperty('queueAfterActiveTurn');
+    expect(steered).not.toHaveProperty('foreignBotInput');
+    expect(steered.content).toContain('fix the rebase first');
+    expect(steered.content).not.toContain('@steer');
+    expect(steered.content).toContain('@Claude Code');
+  });
+
+  it('recognizes same-line @steer in non-zh post locales and interactive cards', async () => {
+    const { ds, appId, chatId } = await busyOrdinarySession('claude-code');
+    const rawReply = async (id: string, messageType: string, payload: unknown, mentions?: unknown[]) => {
+      await modules.daemon.__testOnly_handleThreadReply({
+        sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
+        message: { message_id: id, chat_id: chatId, chat_type: 'group', message_type: messageType,
+          content: JSON.stringify(payload), create_time: String(Date.now()), ...(mentions ? { mentions } : {}) },
+      }, { chatId, messageId: id, chatType: 'group' as const, scope: 'chat' as const,
+        anchor: chatId, replyRootId: id, larkAppId: appId });
+      return vi.mocked(ds.worker!.send).mock.calls
+        .map(c => c[0] as any).find(m => m.type === 'message' && m.turnId === id);
+    };
+    const atNode = { tag: 'at', user_id: 'ou_target_bot', user_name: 'Claude Code' };
+    const steerNode = { tag: 'text', text: ' @steer fix the locale and card shapes' };
+
+    const ja = await rawReply('om_ja_steer', 'post', { ja_jp: { title: '', content: [[atNode, steerNode]] } });
+    expect(ja).toBeDefined();
+    expect(ja).not.toHaveProperty('queueAfterActiveTurn');
+    expect(ja).not.toHaveProperty('foreignBotInput');
+    expect(ja.content).toContain('fix the locale and card shapes');
+    expect(ja.content).not.toContain('@steer');
+
+    const cardA = await rawReply('om_card_a_steer', 'interactive', { title: '', elements: [[atNode, steerNode]] });
+    expect(cardA).toBeDefined();
+    expect(cardA).not.toHaveProperty('queueAfterActiveTurn');
+    expect(cardA.content).toContain('fix the locale and card shapes');
+    expect(cardA.content).not.toContain('@steer');
+
+    const cardV2 = await rawReply('om_card_v2_steer', 'interactive',
+      { schema: '2.0', body: { elements: [[atNode, steerNode]] } });
+    expect(cardV2).toBeDefined();
+    expect(cardV2).not.toHaveProperty('queueAfterActiveTurn');
+    expect(cardV2.content).toContain('fix the locale and card shapes');
+    expect(cardV2.content).not.toContain('@steer');
+
+    // A/B resolution carries the renderer-produced names beside merged text.
+    const merged = await rawReply('om_card_merged_steer', 'interactive', {
+      elements: [{ tag: 'markdown', content: 'structured body without the A-only mention' }],
+      __botmux_card_text__: '@Claude Code @steer fix the merged card',
+      __botmux_card_mention_names__: ['Claude Code'],
+    });
+    expect(merged).toBeDefined();
+    expect(merged).not.toHaveProperty('queueAfterActiveTurn');
+    expect(merged.content).toContain('fix the merged card');
+    expect(merged.content).not.toContain('@steer');
+
+    // Even a top-level structured mention must not lend its name to a literal
+    // prefix in the selected locale when its at-node exists only in ja_jp.
+    const mixed = await rawReply('om_mixed_locale_structured', 'post', {
+      zh_cn: { title: '', content: [[{ tag: 'text', text: '@Claude Code @steer discuss the syntax' }]] },
+      ja_jp: { title: '', content: [[atNode, { tag: 'text', text: ' unrelated translation' }]] },
+    }, [{ key: '@_user_1', name: 'Claude Code', id: { open_id: 'ou_target_bot' } }]);
+    expect(mixed).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true });
+    expect(mixed.content).toContain('@steer discuss the syntax');
+  });
+
+  it('carries the consumed @steer through the new-topic registration-race reroute', async () => {
+    // New-topic first pass consumes @steer and strips parsed.content; when the
+    // CAS loses to the canonical owner, the prepared reply re-enters the thread
+    // handler. The steer fact must survive that handoff (R4 blocker 3).
+    const { daemon, registry, types } = modules;
+    const appId = 'app_bot_queue_race_steer';
+    const chatId = 'oc_bot_queue_race_steer';
+    const key = types.sessionKey(chatId, appId);
+    mocks.forkWorker.mockImplementation((ds: any) => { ds.worker = { killed: false, send: vi.fn() }; });
+    registry.registerBot({ larkAppId: appId, larkAppSecret: 's', cliId: 'claude-code',
+      allowedUsers: ['ou_owner', 'ou_peer_bot'], autoStartOnGroupJoin: true,
+      autoStartOnGroupJoinPrompt: 'Investigate the shared incident',
+      defaultWorkingDir: tempDir('bot-queue-race-steer'), regularGroupReplyMode: 'shared' });
+    await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
+    const winner = daemon.__testOnly_activeSessions.get(key)!;
+    const winnerSend = vi.mocked(winner.worker!.send);
+    winnerSend.mockClear();
+
+    const id = 'om_race_steer';
+    await daemon.__testOnly_handleNewTopic({
+      sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
+      message: { message_id: id, chat_id: chatId, chat_type: 'group', message_type: 'text',
+        content: JSON.stringify({ text: '@TargetBot @steer fix it' }), create_time: String(Date.now()) },
+    }, { chatId, messageId: id, chatType: 'group', scope: 'chat', anchor: chatId,
+      replyRootId: id, larkAppId: appId } as any);
+
+    const routed = winnerSend.mock.calls.map(c => c[0] as any)
+      .find(m => m.type === 'message' && m.turnId === id);
+    expect(routed).toBeDefined();
+    expect(routed).not.toHaveProperty('queueAfterActiveTurn');
+    expect(routed).not.toHaveProperty('foreignBotInput');
+    expect(routed.content).toContain('fix it');
+    expect(routed.content).not.toContain('@steer');
+  });
+
+  it('resolves same-line @steer from at name/registry mentions and honors cascade replay fact', async () => {
+    // R5 blockers: <at name=…> / id-only registry-resolved names must feed the
+    // steer parser from the same resolution as the renderer; and a cascade
+    // deferred replay snapshot must carry the first-pass steer fact.
+    const { daemon, registry, types } = modules;
+    const appId = 'app_bot_queue_r5';
+    const chatId = 'oc_bot_queue_r5';
+    const key = types.sessionKey(chatId, appId);
+    mocks.forkWorker.mockImplementation((ds: any) => { ds.worker = { killed: false, send: vi.fn() }; });
+    registry.registerBot({ larkAppId: appId, larkAppSecret: 's', cliId: 'claude-code',
+      allowedUsers: ['ou_owner', 'ou_peer_bot'], autoStartOnGroupJoin: true,
+      autoStartOnGroupJoinPrompt: 'Investigate the incident',
+      defaultWorkingDir: tempDir('bot-queue-r5'), regularGroupReplyMode: 'shared' });
+    await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
+    const ds = daemon.__testOnly_activeSessions.get(key)!;
+    // The local bot registry resolves the id-only <at> target to this display name.
+    const localBot = registry.getBot(appId);
+    localBot.botOpenId = 'ou_registry_target';
+    localBot.botName = 'Claude Code';
+
+    const sendText = async (id: string, text: string) => {
+      await daemon.__testOnly_handleThreadReply({
+        sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
+        message: { message_id: id, chat_id: chatId, chat_type: 'group', message_type: 'text',
+          content: JSON.stringify({ text }), create_time: String(Date.now()) },
+      }, { chatId, messageId: id, chatType: 'group' as const, scope: 'chat' as const,
+        anchor: chatId, replyRootId: id, larkAppId: appId });
+      return vi.mocked(ds.worker!.send).mock.calls
+        .map(c => c[0] as any).find(m => m.type === 'message' && m.turnId === id);
+    };
+
+    const nameAttr = await sendText('om_r5_nameattr', '<at name="Claude Code"></at> @steer fix the name attr');
+    expect(nameAttr).toBeDefined();
+    expect(nameAttr).not.toHaveProperty('queueAfterActiveTurn');
+    expect(nameAttr.content).toContain('fix the name attr');
+    expect(nameAttr.content).not.toContain('@steer');
+
+    const registryId = await sendText('om_r5_regid', '<at id="ou_registry_target"></at> @steer use the registry name');
+    expect(registryId).toBeDefined();
+    expect(registryId).not.toHaveProperty('queueAfterActiveTurn');
+    expect(registryId.content).toContain('use the registry name');
+    expect(registryId.content).not.toContain('@steer');
+
+    // The real mention resolver accepts self-closing tags too; both explicit
+    // name attributes and id-only registry lookup must reach the directive.
+    const selfClosingName = await sendText('om_r6_selfclosing_name',
+      '<at name="Claude Code" /> @steer fix a self-closing name');
+    expect(selfClosingName).toBeDefined();
+    expect(selfClosingName).not.toHaveProperty('queueAfterActiveTurn');
+    expect(selfClosingName.content).toContain('fix a self-closing name');
+    expect(selfClosingName.content).not.toContain('@steer');
+
+    const selfClosingRegistry = await sendText('om_r6_selfclosing_registry',
+      '<at id="ou_registry_target" /> @steer use a self-closing registry mention');
+    expect(selfClosingRegistry).toBeDefined();
+    expect(selfClosingRegistry).not.toHaveProperty('queueAfterActiveTurn');
+    expect(selfClosingRegistry.content).toContain('use a self-closing registry mention');
+    expect(selfClosingRegistry.content).not.toContain('@steer');
+
+    // Cascade deferred replay: the snapshot carries the first-pass steer fact.
+    const replayId = 'om_r5_replay';
+    vi.mocked(ds.worker!.send).mockClear();
+    await daemon.__testOnly_handleThreadReply({
+      sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
+      message: { message_id: replayId, chat_id: chatId, chat_type: 'group', message_type: 'text',
+        content: JSON.stringify({ text: 'Use the new API' }), create_time: String(Date.now()) },
+    }, { chatId, messageId: replayId, chatType: 'group' as const, scope: 'chat' as const,
+      anchor: chatId, replyRootId: replayId, larkAppId: appId },
+    undefined,
+    { parsed: { messageId: replayId, msgType: 'text', content: 'Use the new API',
+      senderId: 'ou_peer_bot', senderType: 'app', mentions: [] }, resources: [], botSteerRequested: true });
+    const replayed = vi.mocked(ds.worker!.send).mock.calls
+      .map(c => c[0] as any).find(m => m.type === 'message' && m.turnId === replayId);
+    expect(replayed).toBeDefined();
+    expect(replayed).not.toHaveProperty('queueAfterActiveTurn');
+    expect(replayed).not.toHaveProperty('foreignBotInput');
+    // The fresh join session may wrap the first turn with opening context; the
+    // replay body itself must survive verbatim and carry no directive.
+    expect(replayed.content).toContain('Use the new API');
+    expect(replayed.content).not.toContain('@steer');
+
+    // Negative control: the same replay snapshot WITHOUT the fact keeps the queue rule.
+    const replayNegId = 'om_r5_replay_neg';
+    await daemon.__testOnly_handleThreadReply({
+      sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
+      message: { message_id: replayNegId, chat_id: chatId, chat_type: 'group', message_type: 'text',
+        content: JSON.stringify({ text: 'queued body' }), create_time: String(Date.now()) },
+    }, { chatId, messageId: replayNegId, chatType: 'group' as const, scope: 'chat' as const,
+      anchor: chatId, replyRootId: replayNegId, larkAppId: appId },
+    undefined,
+    { parsed: { messageId: replayNegId, msgType: 'text', content: 'queued body',
+      senderId: 'ou_peer_bot', senderType: 'app', mentions: [] }, resources: [] });
+    const replayedNeg = vi.mocked(ds.worker!.send).mock.calls
+      .map(c => c[0] as any).find(m => m.type === 'message' && m.turnId === replayNegId);
+    expect(replayedNeg).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true });
   });
 });
 
@@ -2202,4 +2543,306 @@ it('does not resurrect a removed input when its outstanding card fails', async (
   await pending;
   expect(ds.session.crossPrincipalInterruptions).toBeUndefined();
   expect(ds.crossPrincipalWaitTimer).toBeUndefined();
+});
+
+describe('native-topic cross-principal text answers', () => {
+  let broker: typeof import('../src/core/ask-broker.js') | undefined;
+
+  beforeEach(async () => {
+    vi.stubEnv('BOTMUX_XPI_ENABLED', 'true');
+    broker = await vi.importActual<typeof import('../src/core/ask-broker.js')>('../src/core/ask-broker.js');
+    broker._resetForTest();
+    broker.setAskPersistStore(null);
+    broker.setCanTalkChecker(() => true);
+    broker.setCardDispatcher({
+      send: async ask => ({ messageId: `om_card_${ask.askId}` }),
+      onSettle: () => {},
+    });
+    mocks.registerHostAsk.mockReset().mockImplementation(input => broker!.registerHostAsk(input));
+  });
+
+  afterEach(() => {
+    broker?._resetForTest();
+    broker = undefined;
+    mocks.registerHostAsk.mockReset();
+    manualHostSequence = 0;
+  });
+
+  let manualHostSequence = 0;
+
+  function registerManualHost(ds: any, originKind: string, answererOpenId: string, timeoutMs = 3_600_000,
+    sessionId = ds.session.sessionId) {
+    const before = new Set(broker!._allAskIds());
+    const requestId = `manual-${originKind}-${++manualHostSequence}`;
+    const waiting = broker!.registerHostAsk({
+      larkAppId: ds.larkAppId, chatId: ds.chatId, rootMessageId: null,
+      sessionId, originKind, requestId, answererOpenId,
+      chatType: 'group', timeoutMs,
+      questions: [{ prompt: 'manual host choice', multiSelect: false,
+        options: [{ key: 'yes', label: 'yes' }, { key: 'no', label: 'no' }] }],
+    });
+    const askId = broker!._allAskIds().find(id => !before.has(id))!;
+    return { askId, waiting };
+  }
+
+  function hostOrigin(stage: 'classification' | 'wait'): string {
+    return stage === 'classification' ? 'host_cross_principal_classification' : 'host_cross_principal_wait';
+  }
+
+  async function stageHostScenario(stage: 'classification' | 'wait') {
+    const { ds, owner, other } = await collaborativeSession();
+    const { record } = modules.interruptions.stageCrossPrincipalInterruptionRecord({
+      session: ds.session, ownerTurnId: 'om_owner_active', owner, proposer: other,
+      message: { turnId: `om_${stage}_candidate_case`, text: 'evidence', userPrompt: 'evidence', createdAt: new Date().toISOString() },
+    });
+    if (stage === 'wait') {
+      record.phase = 'awaiting_owner';
+      record.ownerWaitDeadlineAt = Date.now() - 1;
+    }
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    return { ds, owner, other, record };
+  }
+
+  async function currentHosts(ds: any, originKind: string) {
+    await vi.waitFor(() => {
+      const delivered = broker!._allAskIds().some(id => {
+        const ask = broker!._getPending(id);
+        return ask?.sessionId === ds.session.sessionId && ask.originKind === originKind && !!ask.cardMessageId;
+      });
+      expect(delivered).toBe(true);
+    });
+    return broker!._allAskIds().map(id => broker!._getPending(id)!).filter(ask =>
+      ask.sessionId === ds.session.sessionId && ask.originKind === originKind && !ask.settled);
+  }
+
+  async function sendNativeChoice(ds: any, proposer: any, stage: 'classification' | 'wait', text: string, parentId?: string) {
+    const messageId = `om_${stage}_choice_${parentId ? 'quoted' : 'plain'}_${++manualHostSequence}`;
+    await modules.daemon.__testOnly_handleThreadReply({
+      sender: { sender_id: { open_id: proposer.requestUserOpenId }, sender_type: 'user' },
+      message: { message_id: messageId, chat_id: ds.chatId, chat_type: 'group', message_type: 'text',
+        root_id: 'om_native_choice_topic', parent_id: parentId ?? 'om_native_choice_parent', thread_id: 'omt_native_choice',
+        content: JSON.stringify({ text }), create_time: String(Date.now()) },
+    }, { chatId: ds.chatId, messageId, chatType: 'group', scope: 'chat',
+      anchor: ds.chatId, replyRootId: 'om_native_choice_topic', larkAppId: ds.larkAppId });
+  }
+
+  it.each([
+    { stage: 'classification', text: '对当前任务的建议', unauthorizedExact: false },
+    { stage: 'classification', text: '对当前任务的建议', unauthorizedExact: true },
+    { stage: 'wait', text: '继续等待', unauthorizedExact: false },
+    { stage: 'wait', text: '继续等待', unauthorizedExact: true },
+  ])('$stage 原生话题文字选择后，原卡超时不得再终止已推进的记录（精确 Ask 鉴权冲突=$unauthorizedExact）', async ({ stage, text, unauthorizedExact }) => {
+    const { ds, owner, other } = await collaborativeSession();
+    const { record } = modules.interruptions.stageCrossPrincipalInterruptionRecord({
+      session: ds.session, ownerTurnId: 'om_owner_active', owner, proposer: other,
+      message: { turnId: `om_${stage}_native_choice`, text: 'evidence', userPrompt: 'evidence', createdAt: new Date().toISOString() },
+    });
+    if (stage === 'wait') {
+      record.phase = 'awaiting_owner';
+      record.ownerWaitDeadlineAt = Date.now() - 1;
+    }
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    let ordinaryAskId: string | undefined;
+    if (unauthorizedExact) {
+      // The exact ordinary Ask wins candidate ordering but rejects `other`;
+      // the rootless XPI card must remain available to its authorized proposer.
+      void broker!.registerAsk({
+        larkAppId: ds.larkAppId, chatId: ds.chatId, rootMessageId: 'om_native_choice_topic',
+        sessionId: `ordinary-${stage}`, originKind: 'explicit', chatType: 'group',
+        answererOpenId: owner.requestUserOpenId, timeoutMs: 3_600_000,
+        questions: [{ prompt: 'ordinary exact question', multiSelect: false,
+          options: [{ key: 'yes', label: 'yes' }, { key: 'no', label: 'no' }] }],
+      });
+      const exactRoute = { larkAppId: ds.larkAppId, chatId: ds.chatId,
+        anchor: ds.chatId, messageRootId: 'om_native_choice_topic' };
+      await vi.waitFor(() => expect(broker!.listPendingAsksByAnchor(exactRoute)).toHaveLength(1));
+      ordinaryAskId = broker!.listPendingAsksByAnchor(exactRoute)[0]!.askId;
+    }
+    const driving = modules.daemon.__testOnly_driveCrossPrincipalInterruptions(ds);
+    await vi.waitFor(() => expect(mocks.registerHostAsk).toHaveBeenCalledTimes(1));
+    const pendingAsk = (await currentHosts(ds, hostOrigin(stage)))[0]!;
+    const originalCardDeadline = pendingAsk.deadlineAt;
+
+    // Move the human answer inside the card window, but far enough forward that
+    // the newly extended owner-wait deadline is strictly after the old card deadline.
+    await vi.advanceTimersByTimeAsync(1_000);
+    await modules.daemon.__testOnly_handleThreadReply({
+      sender: { sender_id: { open_id: other.requestUserOpenId }, sender_type: 'user' },
+      message: { message_id: `om_${stage}_choice`, chat_id: ds.chatId, chat_type: 'group', message_type: 'text',
+        root_id: 'om_native_choice_topic', parent_id: 'om_native_choice_parent', thread_id: 'omt_native_choice',
+        content: JSON.stringify({ text }), create_time: String(Date.now()) },
+    }, { chatId: ds.chatId, messageId: `om_${stage}_choice`, chatType: 'group', scope: 'chat',
+      anchor: ds.chatId, replyRootId: 'om_native_choice_topic', larkAppId: ds.larkAppId });
+
+    await vi.waitFor(() => expect(record.phase).toBe('awaiting_owner'));
+    const settledAfterText = broker!._getPending(pendingAsk.askId)?.settled === true;
+    const ordinarySettledAfterText = ordinaryAskId
+      ? broker!._getPending(ordinaryAskId)?.settled === true
+      : undefined;
+    const extendedDeadline = record.ownerWaitDeadlineAt;
+    await vi.advanceTimersByTimeAsync(originalCardDeadline - Date.now());
+    await driving;
+
+    expect({
+      settledAfterText,
+      ordinarySettledAfterText,
+      waitExtendedBeyondOldCardDeadline: extendedDeadline! > originalCardDeadline,
+      queueAfterOriginalCardTimeout: ds.session.crossPrincipalInterruptions?.map(item => item.id) ?? [],
+    }).toEqual({
+      settledAfterText: true,
+      ordinarySettledAfterText: unauthorizedExact ? false : undefined,
+      waitExtendedBeyondOldCardDeadline: true,
+      queueAfterOriginalCardTimeout: [record.id],
+    });
+  });
+
+  it.each(['classification', 'wait'] as const)('%s 的旧卡结果不得覆盖已经推进的 phase/round', async stage => {
+    const { ds, owner, other } = await collaborativeSession();
+    const { record } = modules.interruptions.stageCrossPrincipalInterruptionRecord({
+      session: ds.session, ownerTurnId: 'om_owner_active', owner, proposer: other,
+      message: { turnId: `om_${stage}_stale_result`, text: 'evidence', userPrompt: 'evidence', createdAt: new Date().toISOString() },
+    });
+    if (stage === 'wait') {
+      record.phase = 'awaiting_owner';
+      record.ownerWaitDeadlineAt = Date.now() - 1;
+    }
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const driving = modules.daemon.__testOnly_driveCrossPrincipalInterruptions(ds);
+    await vi.waitFor(() => expect(mocks.registerHostAsk).toHaveBeenCalledTimes(1));
+    const pendingAsk = (await currentHosts(ds, hostOrigin(stage)))[0]!;
+    const originalCardDeadline = pendingAsk.deadlineAt;
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    if (stage === 'classification') {
+      modules.interruptions.markCrossPrincipalSuggestionWaiting(record, Date.now(), 600_000);
+    } else {
+      modules.interruptions.continueCrossPrincipalOwnerWait(record, Date.now(), 600_000);
+    }
+    const advancedPhase = record.phase;
+    const advancedRound = record.waitDecisionRound ?? 0;
+    await vi.advanceTimersByTimeAsync(originalCardDeadline - Date.now());
+    await driving;
+
+    expect({
+      advancedPhase,
+      advancedRound,
+      waitExtendedBeyondOldCardDeadline: record.ownerWaitDeadlineAt! > originalCardDeadline,
+      queueAfterOriginalCardTimeout: ds.session.crossPrincipalInterruptions?.map(item => item.id) ?? [],
+    }).toEqual({
+      advancedPhase: 'awaiting_owner',
+      advancedRound: stage === 'wait' ? 1 : 0,
+      waitExtendedBeyondOldCardDeadline: true,
+      queueAfterOriginalCardTimeout: [record.id],
+    });
+  });
+
+  it.each(['classification', 'wait'] as const)('%s 不得按注册顺序误答旧 session 的同 kind 卡', async stage => {
+    const { ds, other, record } = await stageHostScenario(stage);
+    const stale = registerManualHost(ds, hostOrigin(stage), other.requestUserOpenId, 3_600_000, 'stale-xpi-session');
+    const driving = modules.daemon.__testOnly_driveCrossPrincipalInterruptions(ds);
+    const [current] = await currentHosts(ds, hostOrigin(stage));
+    const originalCardDeadline = current.deadlineAt;
+    await vi.advanceTimersByTimeAsync(1_000);
+    await sendNativeChoice(ds, other, stage, stage === 'classification' ? '对当前任务的建议' : '继续等待');
+    await vi.advanceTimersByTimeAsync(0);
+    const staleResult = broker!._getPending(stale.askId)?.result?.kind;
+    const currentResult = broker!._getPending(current.askId)?.result?.kind;
+    await vi.advanceTimersByTimeAsync(originalCardDeadline - Date.now());
+    await driving;
+    expect({
+      staleResult,
+      currentResult,
+      queueAfterOriginalCardTimeout: ds.session.crossPrincipalInterruptions?.map(item => item.id) ?? [],
+    }).toEqual({ staleResult: undefined, currentResult: 'answered', queueAfterOriginalCardTimeout: [record.id] });
+  });
+
+  it('异 kind host 候选不得挡住当前 wait 卡接受继续等待', async () => {
+    const { ds, other, record } = await stageHostScenario('wait');
+    const wrongKind = registerManualHost(ds, 'host_cross_principal_classification', other.requestUserOpenId);
+    const driving = modules.daemon.__testOnly_driveCrossPrincipalInterruptions(ds);
+    const [current] = await currentHosts(ds, 'host_cross_principal_wait');
+    const originalCardDeadline = current.deadlineAt;
+    await vi.advanceTimersByTimeAsync(1_000);
+    await sendNativeChoice(ds, other, 'wait', '继续等待');
+    await vi.waitFor(() => expect(record.waitDecisionRound).toBe(1));
+    const wrongKindResult = broker!._getPending(wrongKind.askId)?.result?.kind;
+    const currentResult = broker!._getPending(current.askId)?.result?.kind;
+    await vi.advanceTimersByTimeAsync(originalCardDeadline - Date.now());
+    await driving;
+    expect({
+      wrongKindResult,
+      currentResult,
+      queueAfterOriginalCardTimeout: ds.session.crossPrincipalInterruptions?.map(item => item.id) ?? [],
+    }).toEqual({ wrongKindResult: undefined, currentResult: 'answered', queueAfterOriginalCardTimeout: [record.id] });
+  });
+
+  it('首张 host 候选已过期时仍可选择后续有效卡', async () => {
+    const { ds, owner, other, record } = await stageHostScenario('wait');
+    const expired = registerManualHost(ds, 'host_cross_principal_wait', other.requestUserOpenId, 500);
+    void broker!.registerAsk({
+      larkAppId: ds.larkAppId, chatId: ds.chatId, rootMessageId: 'om_native_choice_topic',
+      sessionId: 'ordinary-expired-coexist', originKind: 'explicit', chatType: 'group',
+      answererOpenId: owner.requestUserOpenId, timeoutMs: 3_600_000,
+      questions: [{ prompt: 'ordinary exact question', multiSelect: false,
+        options: [{ key: 'yes', label: 'yes' }, { key: 'no', label: 'no' }] }],
+    });
+    void modules.daemon.__testOnly_driveCrossPrincipalInterruptions(ds);
+    const [current] = (await currentHosts(ds, 'host_cross_principal_wait')).filter(ask => ask.askId !== expired.askId);
+    // Move past the first card deadline WITHOUT firing its timer: submission,
+    // not the timeout callback, must be what adjudicates it as expired.
+    vi.setSystemTime(Date.now() + 1_000);
+    await sendNativeChoice(ds, other, 'wait', '继续等待');
+    await vi.advanceTimersByTimeAsync(0);
+    expect({
+      expiredResult: broker!._getPending(expired.askId)?.result?.kind,
+      roundAfterText: record.waitDecisionRound ?? 0,
+      currentResult: broker!._getPending(current.askId)?.result?.kind,
+      queue: ds.session.crossPrincipalInterruptions?.map(item => item.id) ?? [],
+    }).toEqual({ expiredResult: 'timedOut', roundAfterText: 1, currentResult: 'answered', queue: [record.id] });
+  });
+
+  it.each([false, true])('多个有效同 kind host 未引用时不猜卡，显式引用后才结算目标卡（普通精确鉴权冲突=%s）', async ordinaryConflict => {
+    const { ds, owner, other, record } = await stageHostScenario('wait');
+    const otherWait = registerManualHost(ds, 'host_cross_principal_wait', other.requestUserOpenId);
+    if (ordinaryConflict) {
+      void broker!.registerAsk({
+        larkAppId: ds.larkAppId, chatId: ds.chatId, rootMessageId: 'om_native_choice_topic',
+        sessionId: 'ordinary-ambiguous-coexist', originKind: 'explicit', chatType: 'group',
+        answererOpenId: owner.requestUserOpenId, timeoutMs: 3_600_000,
+        questions: [{ prompt: 'ordinary exact question', multiSelect: false,
+          options: [{ key: 'yes', label: 'yes' }, { key: 'no', label: 'no' }] }],
+      });
+    }
+    const driving = modules.daemon.__testOnly_driveCrossPrincipalInterruptions(ds);
+    const current = (await currentHosts(ds, 'host_cross_principal_wait'))
+      .find(ask => ask.askId !== otherWait.askId)!;
+    const originalCardDeadline = current.deadlineAt;
+    const originalOwnerDeadline = record.ownerWaitDeadlineAt;
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    await sendNativeChoice(ds, other, 'wait', '继续等待');
+    const unquoted = {
+      otherResult: broker!._getPending(otherWait.askId)?.result?.kind,
+      currentResult: broker!._getPending(current.askId)?.result?.kind,
+      round: ds.session.crossPrincipalInterruptions?.[0]?.waitDecisionRound ?? 0,
+      deadlineUnchanged: ds.session.crossPrincipalInterruptions?.[0]?.ownerWaitDeadlineAt === originalOwnerDeadline,
+    };
+    expect(unquoted).toEqual({ otherResult: undefined, currentResult: undefined, round: 0, deadlineUnchanged: true });
+
+    await sendNativeChoice(ds, other, 'wait', '继续等待', current.cardMessageId);
+    await vi.waitFor(() => expect(ds.session.crossPrincipalInterruptions?.[0]?.waitDecisionRound).toBe(1));
+    const quoted = {
+      otherResult: broker!._getPending(otherWait.askId)?.result?.kind,
+      currentResult: broker!._getPending(current.askId)?.result?.kind,
+      ordinaryResult: ordinaryConflict ? broker!.listPendingAsksByAnchor({
+        larkAppId: ds.larkAppId, chatId: ds.chatId, anchor: ds.chatId, messageRootId: 'om_native_choice_topic',
+      })[0]?.result?.kind : undefined,
+    };
+    await vi.advanceTimersByTimeAsync(originalCardDeadline - Date.now());
+    await driving;
+    expect({
+      ...quoted,
+      queueAfterOriginalCardTimeout: ds.session.crossPrincipalInterruptions?.map(item => item.id) ?? [],
+    }).toEqual({ otherResult: undefined, currentResult: 'answered', ordinaryResult: undefined, queueAfterOriginalCardTimeout: [record.id] });
+  });
 });

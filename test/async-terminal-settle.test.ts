@@ -87,6 +87,7 @@ const recordCompletedStrictMock = vi.fn(() => 'completed');
 const recordTerminalFailureStrictMock = vi.fn(() => 'written_failed');
 const recordInterruptedStrictMock = vi.fn(() => 'written_failed');
 const lookupMock = vi.fn();
+const lookupStrictMock = vi.fn();
 vi.mock('../src/services/async-trigger-store.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/services/async-trigger-store.js')>();
   return {
@@ -96,10 +97,11 @@ vi.mock('../src/services/async-trigger-store.js', async importOriginal => {
     recordTerminalFailureStrict: (...args: any[]) => recordTerminalFailureStrictMock(...args),
     recordInterruptedStrict: (...args: any[]) => recordInterruptedStrictMock(...args),
     lookup: (...args: any[]) => lookupMock(...args),
+    lookupStrict: (...args: any[]) => lookupStrictMock(...args),
   };
 });
 
-import { initWorkerPool, interruptExactWorkerTurn, __testOnly_setupWorkerHandlers } from '../src/core/worker-pool.js';
+import { initWorkerPool, interruptExactWorkerTurn, cancelQueuedWorkerTurn, __testOnly_setupWorkerHandlers } from '../src/core/worker-pool.js';
 import { resolveAsyncTriggerState } from '../src/services/async-trigger-state.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { WorkerToDaemon } from '../src/types.js';
@@ -155,17 +157,18 @@ describe('interruptExactWorkerTurn', () => {
     await expect(pending).resolves.toEqual({ ok: false, reason: 'stale_turn' });
   });
 
-  it('accepts only a matching exact-turn delivery acknowledgement', async () => {
+  it('cancels a pre-ready turn without binding the previous activeRuntime', async () => {
     const ds = makeDs();
-    const pending = interruptExactWorkerTurn(ds, 'turn-exact', 1_000);
+    const pending = cancelQueuedWorkerTurn(ds, 'turn-pre-ready', 1_000);
     const sent = (ds.worker as any).send.mock.calls[0][0];
+    expect(sent).toMatchObject({ type: 'cancel_queued_turn', turnId: 'turn-pre-ready',
+      sessionCommand: { version: 2 } });
+    expect(sent.sessionCommand.runtime).toBeUndefined();
     (ds.worker as any).emit('message', {
-      type: 'turn_interrupt_result', requestId: 'other', turnId: 'turn-exact', delivered: true,
+      type: 'queued_turn_cancel_result', requestId: sent.requestId,
+      turnId: 'turn-pre-ready', status: 'queued_removed',
     });
-    (ds.worker as any).emit('message', {
-      type: 'turn_interrupt_result', requestId: sent.requestId, turnId: 'turn-exact', delivered: true,
-    });
-    await expect(pending).resolves.toEqual({ ok: true, confirmation: 'interrupt_delivered' });
+    await expect(pending).resolves.toBe('queued_removed');
   });
 });
 
@@ -228,7 +231,7 @@ describe('async-HTTP settle-on-terminal (daemon turn_terminal handler)', () => {
       expect(r.content).toBe('');
     });
     // Durable persistence with EMPTY content.
-    expect(recordCompletedMock).toHaveBeenCalledWith(
+    expect(recordCompletedStrictMock).toHaveBeenCalledWith(
       'sid-async-settle', 'turn-silent', '', expect.any(Number), 'app_test',
     );
     // Worker-exit convergence entry dropped (by triggerId) so a later graceful exit can't retro-fail it.
@@ -950,5 +953,192 @@ describe('a failed terminal\'s raw error and screen tail (daemon turn_terminal h
     const third = ds.asyncTriggerResults!.get('t-diag')!;
     expect(third.terminalScreenTail).toBe('ATTEMPT-3 SCREEN');
     expect('terminalErrorDetail' in third).toBe(false);
+  });
+});
+
+describe('folded HTTP merged-turn fanout settlement (PR #4444 R1 blocker)', () => {
+  beforeEach(() => {
+    recordCompletedMock.mockClear();
+    recordCompletedStrictMock.mockClear();
+    recordCompletedStrictMock.mockReturnValue('completed');
+    recordTerminalFailureStrictMock.mockClear();
+    recordTerminalFailureStrictMock.mockReturnValue('written_failed');
+    lookupMock.mockReset();
+    lookupStrictMock.mockReset();
+    initWorkerPool({
+      sessionReply: sessionReplyMock,
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+    } as any);
+  });
+  afterEach(() => { vi.clearAllMocks(); });
+
+  const finalOutputMsg = (turnId: string, content: string, lastUuid = 'a-shared'): Extract<WorkerToDaemon, { type: 'final_output' }> => ({
+    type: 'final_output',
+    sessionId: 'sid-async-settle',
+    turnId,
+    content,
+    lastUuid,
+  });
+
+  const tick = () => new Promise(resolve => setTimeout(resolve, 10));
+
+  it('settles both the host and a folded async member trigger with the shared answer', async () => {
+    const ds = makeDs();
+    ds.session.chatId = 'http_async_fixture';
+    ds.chatId = 'http_async_fixture';
+    ds.asyncTriggerResults = new Map([
+      ['trg_host', { status: 'pending', createdAt: Date.now() } as any],
+      ['trg_B', { status: 'pending', createdAt: Date.now() } as any],
+    ]);
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    // Host's own shared final, then its bare terminal.
+    (ds.worker as any).emit('message', finalOutputMsg('trg_host', 'shared answer'));
+    await tick();
+    (ds.worker as any).emit('message', terminalMsg('trg_host'));
+    await tick();
+    // Fixed worker fans the same content to the folded member with a
+    // member-scoped dedupe token BEFORE its bare terminal.
+    (ds.worker as any).emit('message', finalOutputMsg('trg_B', 'shared answer', 'a-shared#http-fanout:trg_B'));
+    await tick();
+    (ds.worker as any).emit('message', terminalMsg('trg_B'));
+
+    await vi.waitFor(() => {
+      expect(ds.asyncTriggerResults!.get('trg_B')).toMatchObject({
+        status: 'completed', content: 'shared answer',
+      });
+    });
+    expect(ds.asyncTriggerResults!.get('trg_host')).toMatchObject({
+      status: 'completed', content: 'shared answer',
+    });
+    const memberStrictCalls = recordCompletedStrictMock.mock.calls.filter(call => call[1] === 'trg_B');
+    expect(memberStrictCalls).toHaveLength(1);
+    expect(memberStrictCalls[0][2]).toBe('shared answer');
+    // The folded member must never be persisted as turn_ended_unobserved.
+    expect(recordTerminalFailureStrictMock.mock.calls.filter(call => call[1] === 'trg_B')).toEqual([]);
+  });
+
+  it('resolves a folded http_wait member promise with the shared answer instead of rejecting', async () => {
+    const ds = makeDs();
+    ds.session.chatId = 'http_wait_fixture';
+    ds.chatId = 'http_wait_fixture';
+    const resolveMember = vi.fn();
+    const rejectMember = vi.fn();
+    ds.pendingWaitPromises = new Map([
+      ['trg_wait_B', { resolve: resolveMember, reject: rejectMember } as any],
+    ]);
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    (ds.worker as any).emit('message',
+      finalOutputMsg('trg_wait_B', 'shared answer', 'a-shared#http-fanout:trg_wait_B'));
+
+    await vi.waitFor(() => expect(resolveMember).toHaveBeenCalledWith('shared answer'));
+    expect(rejectMember).not.toHaveBeenCalled();
+    expect(recordTerminalFailureStrictMock).not.toHaveBeenCalled();
+  });
+
+  it('discards a shared answer after the folded HTTP wait closes instead of routing it to IM', async () => {
+    const ds = makeDs();
+    ds.session.chatId = ds.chatId = 'http_wait_fixture';
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    (ds.worker as any).emit('message', {
+      ...finalOutputMsg('trg_expired', 'shared answer', 'a-shared#http-fanout:trg_expired'),
+      httpOnly: true,
+      persistAckRequestId: 'expired-fold-final',
+    } satisfies WorkerToDaemon);
+    await vi.waitFor(() => expect(ds.worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'final_output_persisted', requestId: 'expired-fold-final', ok: true,
+    })));
+    expect(sessionReplyMock).not.toHaveBeenCalled();
+    expect(recordCompletedStrictMock).not.toHaveBeenCalled();
+  });
+
+  it('settles a folded async member nothing_to_send terminal completed-empty', async () => {
+    const ds = makeDs();
+    ds.session.chatId = ds.chatId = 'http_async_fixture';
+    ds.asyncTriggerResults = new Map([
+      ['trg_silent_B', { status: 'pending', createdAt: Date.now() } as any],
+    ]);
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    (ds.worker as any).emit('message', terminalMsg('trg_silent_B', { outputDisposition: 'nothing_to_send' }));
+
+    await vi.waitFor(() => {
+      expect(ds.asyncTriggerResults!.get('trg_silent_B')).toMatchObject({
+        status: 'completed', content: '',
+      });
+    });
+    // #4284: the pending nothing_to_send settlement now goes through the strict
+    // persistence contract (persistDerivedAsyncCompletion), not best-effort recordCompleted.
+    expect(recordCompletedStrictMock).toHaveBeenCalledWith(
+      'sid-async-settle', 'trg_silent_B', '', expect.any(Number), 'app_test',
+    );
+    expect(recordCompletedMock).not.toHaveBeenCalled();
+    expect(recordTerminalFailureStrictMock.mock.calls.filter(call => call[1] === 'trg_silent_B')).toEqual([]);
+  });
+
+  it('resolves a folded http_wait member nothing_to_send terminal with empty content', async () => {
+    const ds = makeDs();
+    ds.session.chatId = ds.chatId = 'http_wait_fixture';
+    const resolveMember = vi.fn();
+    const rejectMember = vi.fn();
+    ds.pendingWaitPromises = new Map([
+      ['trg_silent_wait_B', { resolve: resolveMember, reject: rejectMember } as any],
+    ]);
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    (ds.worker as any).emit('message', terminalMsg('trg_silent_wait_B', { outputDisposition: 'nothing_to_send' }));
+
+    await vi.waitFor(() => expect(resolveMember).toHaveBeenCalledWith(''));
+    expect(rejectMember).not.toHaveBeenCalled();
+    expect(ds.pendingWaitPromises!.has('trg_silent_wait_B')).toBe(false);
+    expect(recordTerminalFailureStrictMock).not.toHaveBeenCalled();
+  });
+
+  it('durably settles a nothing_to_send member after daemon restart with no in-memory projection', async () => {
+    const ds = makeDs();
+    ds.session.chatId = ds.chatId = 'http_async_fixture';
+    // Post-restart state: the in-memory projection Map is empty while the
+    // durable async-trigger store still holds the pending row (recordPending
+    // at dispatch). The nothing_to_send terminal must still write a strict
+    // completed-empty terminal, otherwise the poller keeps returning running.
+    ds.asyncTriggerResults = new Map();
+    lookupStrictMock.mockReturnValue({
+      triggerId: 'trg_silent_restart_B',
+      result: { status: 'pending' },
+      ownerLarkAppId: 'app_test',
+    });
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    (ds.worker as any).emit('message', terminalMsg('trg_silent_restart_B', { outputDisposition: 'nothing_to_send' }));
+
+    await vi.waitFor(() => expect(recordCompletedStrictMock).toHaveBeenCalledWith(
+      'sid-async-settle', 'trg_silent_restart_B', '', expect.any(Number), 'app_test',
+    ));
+    expect(recordTerminalFailureStrictMock.mock.calls.filter(call => call[1] === 'trg_silent_restart_B')).toEqual([]);
+  });
+
+  it.each([
+    ['scheduled-synthetic-r6', 'scheduled-'],
+    ['local-synthetic-r6', 'local-'],
+    ['trg-unknown-r6', 'trg-'],
+  ])('does not fabricate a completed result for a non-pending/unknown turn %s', async turnId => {
+    const ds = makeDs();
+    ds.session.chatId = ds.chatId = 'http_async_fixture';
+    ds.asyncTriggerResults = new Map();
+    // Durable store has no such trigger (or the id is a synthetic local/scheduled
+    // turn that never owned an HTTP trigger).
+    lookupStrictMock.mockReturnValue(undefined);
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    (ds.worker as any).emit('message', terminalMsg(turnId, { outputDisposition: 'nothing_to_send' }));
+    await new Promise(resolve => setTimeout(resolve, 60));
+
+    expect(recordCompletedStrictMock.mock.calls.filter(call => call[1] === turnId)).toEqual([]);
+    expect(recordCompletedMock.mock.calls.filter(call => call[1] === turnId)).toEqual([]);
+    expect(sessionReplyMock).not.toHaveBeenCalled();
   });
 });

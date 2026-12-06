@@ -16,7 +16,14 @@ import type { DaemonSession } from '../src/core/types.js';
 const store = new Map<string, Session>();
 let sessionSeq = 0;
 const assistant = vi.hoisted(() => ({ spawn: { kind: 'off' } as any }));
-vi.mock('../src/core/assistant-spawn.js', () => ({ resolveAssistantSpawn: () => assistant.spawn }));
+vi.mock('../src/core/assistant-spawn.js', () => ({ resolveAssistantSpawn: () => assistant.spawn, assistantMultiUserGroupsOff: () => false }));
+// Group-level directory bindings recorded by /g --dir (created-groups.json).
+const groupDirState = vi.hoisted(() => ({ value: undefined as string | undefined }));
+vi.mock('../src/services/created-groups-store.js', () => ({
+  createdGroupWorkingDir: vi.fn((_chatId: string) => groupDirState.value),
+  getCreatedGroup: vi.fn(() => undefined),
+  recordCreatedGroup: vi.fn(),
+}));
 vi.mock('../src/services/session-store.js', () => ({
   registerSessionBridgeSendMarkerCleanupFence: vi.fn(),
   cleanupSessionBridgeSendMarkers: vi.fn(),
@@ -32,6 +39,10 @@ vi.mock('../src/services/session-store.js', () => ({
   }),
   updateSession: vi.fn((s: Session) => { store.set(s.sessionId, s); }),
   getSession: vi.fn((id: string) => store.get(id)),
+  getSessionFresh: vi.fn((id: string) => {
+    const session = store.get(id);
+    return session && structuredClone(session);
+  }),
   listSessions: vi.fn(() => [...store.values()]),
   mutateOwnedSessionsAtomically: vi.fn((ids: readonly string[], mutate: (fresh: Map<string, Session>) => unknown) => {
     const fresh = new Map<string, Session>();
@@ -79,8 +90,11 @@ const findQuarantinedRoutingConflictMock = vi.fn((_key: string, _appId: string):
 const runAutoWorktreeCommitMock = vi.fn(async () => {});
 let activeRegistryMock: Map<string, DaemonSession> | null = null;
 vi.mock('../src/core/worker-pool.js', () => ({
+  reconcileExecutionCapacityBeforeRestore: vi.fn(),
+  resumeExecutionCapacityQueue: vi.fn(),
   dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
   forkWorker: (...a: any[]) => forkWorkerMock(...a),
+  settleOfflineReconciledQueuedActivation: vi.fn(),
   recordTurnExplicitMention: (...a: any[]) => recordTurnExplicitMentionMock(...a),
   sendWorkerInput: (...a: any[]) => sendWorkerInputMock(...a),
   forkAdoptWorker: vi.fn(),
@@ -135,6 +149,8 @@ vi.mock('../src/bot-registry.js', () => ({
 vi.mock('../src/core/dashboard-events.js', () => ({ dashboardEventBus: { publish: vi.fn() } }));
 vi.mock('../src/core/dashboard-rows.js', () => ({
   composeRowFromActive: vi.fn((ds: DaemonSession) => ({ sessionId: ds.session.sessionId, queued: !!ds.session.queued })),
+  composeRowFromPersistedActive: vi.fn((session: Session) => ({ sessionId: session.sessionId, queued: !!session.queued })),
+  setDashboardRestoreFailure: vi.fn(),
 }));
 vi.mock('../src/core/role-resolver.js', () => ({
   resolveRole: vi.fn(() => ({ content: null, source: undefined })),
@@ -160,6 +176,7 @@ import { getBot } from '../src/bot-registry.js';
 import { getAllBots } from '../src/bot-registry.js';
 import type { ScheduledTask } from '../src/types.js';
 import { setActiveSessionSafe, withActiveSessionKeyLock } from '../src/core/worker-pool.js';
+import { retainQueuedActivationRawInput } from '../src/core/pending-repo-journal.js';
 import {
   applyQueuedCodexAppLegacyFallback,
   mergeQueuedCodexAppTurn,
@@ -197,6 +214,7 @@ beforeEach(() => {
     botName: 'TestBot',
     botOpenId: 'ou_bot',
   } as any);
+  groupDirState.value = undefined;
 });
 
 describe('spawnDashboardSession — backlog (待办池) parks without starting the CLI', () => {
@@ -239,7 +257,7 @@ describe('spawnDashboardSession — backlog (待办池) parks without starting t
       const refused = await spawnDashboardSession(empty, undefined, {
         larkAppId: APP, chatId: CHAT, content: 'task', column: 'backlog', role: 'solo',
       });
-      expect(refused).toEqual({ ok: false, error: 'assistant_unclaimed' });
+      expect(refused).toEqual({ ok: false, error: 'assistant_unclaimed', accepted: false });
       expect(empty.size).toBe(0);
     } finally {
       assistant.spawn = { kind: 'off' };
@@ -873,6 +891,35 @@ describe('spawnDashboardSession — backlog (待办池) parks without starting t
     expect(active.get(sessionKey('oc_healthy_2', APP))?.session.sessionId).toBe(healthy.sessionId);
   });
 
+  it('restores an all-cancelled pruned tail as drained instead of quarantining the owner', async () => {
+    const drained: Session = {
+      sessionId: 'drained-cancelled-tail', chatId: CHAT, rootMessageId: CHAT, scope: 'chat', larkAppId: APP,
+      title: 'cancelled tail', status: 'active', createdAt: new Date('2026-01-01T00:00:00Z').toISOString(),
+      cliId: 'claude-code',
+      queuedActivationTail: [{
+        id: 'tail-cancelled-restore', order: 1, userPrompt: 'CANCELLED_RESTORE',
+        cliInput: { content: 'CANCELLED_RESTORE' }, turnId: 'cancelled-restore-turn',
+      }],
+      cancelledActivationTurnIds: ['cancelled-restore-turn'],
+    };
+    store.set(drained.sessionId, drained);
+    const { promoteQueuedActivationTail } = await import('../src/core/worker-pool.js');
+    vi.mocked(promoteQueuedActivationTail).mockImplementationOnce((ds: any) => {
+      // The real prune has already persisted the empty result. Exercise the
+      // restore decision, not the prune implementation mocked in this file.
+      ds.session.queuedActivationTail = undefined;
+      ds.initialStartPending = false;
+      return false;
+    });
+    const active = new Map<string, DaemonSession>();
+    await restoreActiveSessions(active);
+    const registered = active.get(sessionKey(CHAT, APP));
+    expect(registered?.session.sessionId).toBe(drained.sessionId);
+    expect(registered?.quarantinedActivationTailPromotion).toBeUndefined();
+    expect(registered?.initialStartPending).toBe(false);
+    expect(registered?.initialStartClaimToken).toBeUndefined();
+  });
+
   it('rolls back a failed terminal-empty cleanup and continues restoring later rows', async () => {
     const failed: Session = {
       sessionId: 'failed-terminal-cleanup', chatId: CHAT, rootMessageId: CHAT, scope: 'chat', larkAppId: APP,
@@ -936,10 +983,23 @@ describe('spawnDashboardSession — in_progress starts immediately', () => {
 
     await expect(spawnDashboardSession(active, undefined, {
       larkAppId: APP, chatId: CHAT, content: 'opening task', column: 'in_progress', role: 'solo',
-    })).resolves.toEqual({ ok: false, error: 'spawn preaccept failed' });
+    })).resolves.toEqual({ ok: false, error: 'spawn preaccept failed', accepted: false });
 
     expect(active.has(sessionKey(CHAT, APP))).toBe(false);
     expect(sessionStore.closeSession).toHaveBeenCalledWith('sess-1');
+  });
+
+  it('does not emit accepted:false when the unaccepted session cannot be closed', async () => {
+    const active = new Map<string, DaemonSession>();
+    forkWorkerMock.mockImplementationOnce(() => { throw new Error('spawn preaccept failed'); });
+    vi.mocked(sessionStore.closeSession).mockImplementationOnce(() => { throw new Error('close failed'); });
+
+    const result = await spawnDashboardSession(active, undefined, {
+      larkAppId: APP, chatId: CHAT, content: 'opening task', column: 'in_progress', role: 'solo',
+    });
+
+    expect(result).toEqual({ ok: false, error: 'spawn preaccept failed' });
+    expect(result).not.toHaveProperty('accepted');
   });
 
   it('unpublishes and closes only the new row when auto-worktree staging fails', async () => {
@@ -958,7 +1018,7 @@ describe('spawnDashboardSession — in_progress starts immediately', () => {
 
     await expect(spawnDashboardSession(active, undefined, {
       larkAppId: APP, chatId: CHAT, content: 'opening worktree task', column: 'in_progress', role: 'solo',
-    })).resolves.toEqual({ ok: false, error: 'stage setup unavailable' });
+    })).resolves.toEqual({ ok: false, error: 'stage setup unavailable', accepted: false });
 
     expect(active.has(sessionKey(CHAT, APP))).toBe(false);
     expect(sessionStore.closeSession).toHaveBeenCalledWith('sess-1');
@@ -1014,6 +1074,7 @@ describe('spawnDashboardSession — in_progress starts immediately', () => {
     });
 
     expect(result).toEqual({ ok: false, error: 'fallback fork unavailable' });
+    expect(result).not.toHaveProperty('accepted');
     const ds = active.get(sessionKey(CHAT, APP))!;
     expect(ds).toBeDefined();
     expect(ds.pendingRepo).toBe(true);
@@ -1250,6 +1311,72 @@ describe('activateQueuedSession', () => {
     expect(ds.session.kanbanColumn).toBe('in_progress');
   });
 
+  it('restores a retained immediate raw opening before exact activation', async () => {
+    const raw = '/goal IMMEDIATE_RAW_MUST_SURVIVE_RESTART';
+    const turnId = 'om_immediate_raw_circuit';
+    const session: Session = {
+      sessionId: 'sess-immediate-raw-circuit', chatId: CHAT, rootMessageId: turnId,
+      larkAppId: APP,
+      title: 'immediate raw circuit', status: 'active', createdAt: new Date().toISOString(),
+      queued: true,
+      queuedActivationInput: { content: '' },
+      queuedActivationTurnId: turnId,
+      queuedActivationResume: false,
+      lastCliInput: raw,
+      lastCliInputTurnId: turnId,
+    };
+    retainQueuedActivationRawInput(session, raw, turnId);
+    store.set(session.sessionId, session);
+    const active = new Map<string, DaemonSession>();
+    await restoreActiveSessions(active);
+    const restored = [...active.values()][0]!;
+    expect(restored.pendingRawInput).toBe(raw);
+    expect(restored.pendingRawTurnId).toBe(turnId);
+
+    forkWorkerMock.mockImplementationOnce((owned: DaemonSession) => {
+      owned.worker = { killed: false, send: vi.fn() } as any;
+      owned.session.queuedActivationPending = true;
+      owned.session.queuedActivationToken = 'replacement-activation';
+    });
+    await expect(activateQueuedSession(restored)).resolves.toEqual({ ok: true });
+    expect(forkWorkerMock).toHaveBeenCalledOnce();
+    const [owner, input, opts] = forkWorkerMock.mock.calls[0]!;
+    expect(owner.pendingRawInput).toBe(raw);
+    expect(owner.pendingRawTurnId).toBe(turnId);
+    expect(input).toEqual({ content: '' });
+    expect(opts).toMatchObject({ turnId, resume: false });
+  });
+
+  it('restores the first tokened raw activation before eager pre-ACK recovery', async () => {
+    const raw = '/goal E315_RAW_MUST_SURVIVE_PRE_ACK_RESTART';
+    const turnId = 'om_first_pre_ack_raw';
+    const session: Session = {
+      sessionId: 'sess-first-pre-ack-raw', chatId: CHAT, rootMessageId: turnId,
+      larkAppId: APP,
+      title: 'first pre-ACK raw', status: 'active', createdAt: new Date().toISOString(),
+      cliId: 'claude-code', backendType: 'tmux',
+      queued: false,
+      queuedActivationPending: true,
+      queuedActivationToken: 'first-activation-token',
+      queuedActivationInput: { content: '' },
+      queuedActivationTurnId: turnId,
+      queuedActivationResume: false,
+      lastCliInput: raw,
+      lastCliInputTurnId: turnId,
+    };
+    retainQueuedActivationRawInput(session, raw, turnId);
+    store.set(session.sessionId, session);
+    const active = new Map<string, DaemonSession>();
+    await restoreActiveSessions(active);
+    const restored = [...active.values()][0]!;
+    expect(restored.initialStartPending).toBe(true);
+    expect(restored.pendingRawInput).toBe(raw);
+    expect(restored.pendingRawTurnId).toBe(turnId);
+    expect(forkWorkerMock).toHaveBeenCalled();
+    const [, input] = forkWorkerMock.mock.calls[0]!;
+    expect(input).toEqual({ content: '' });
+  });
+
   it('is a no-op error for a session that was never queued', async () => {
     const ds = { worker: null, session: { queued: false } } as unknown as DaemonSession;
     expect(await activateQueuedSession(ds)).toMatchObject({ ok: false, error: 'not_queued' });
@@ -1445,5 +1572,58 @@ describe('executeScheduledTask — workerless owner semantics', () => {
     expect(ds?.initialStartPending).toBe(true);
     expect(ds?.pendingPrompt).toBe('scheduled prompt');
     expect(ds?.worker).toBeNull();
+  });
+});
+
+describe('P2-2: /g --dir binding must not be mistaken for the bot default by auto-worktree', () => {
+  function enableAutoWorktreeBot(): void {
+    vi.mocked(getBot).mockReturnValue({
+      config: { cliId: 'claude-code', cliPathOverride: undefined, defaultWorkingDir: '/tmp', defaultWorkingDirAutoWorktree: true },
+      botName: 'TestBot',
+      botOpenId: 'ou_bot',
+    } as any);
+  }
+
+  it('A: group binding equal to the bot default starts in place — no auto-worktree, no pendingRepo', async () => {
+    enableAutoWorktreeBot();
+    groupDirState.value = '/tmp';
+    const active = new Map<string, DaemonSession>();
+    activeRegistryMock = active;
+    runAutoWorktreeCommitMock.mockClear();
+    const r = await spawnDashboardSession(active, undefined, {
+      larkAppId: APP, chatId: CHAT, content: '开干', column: 'in_progress', role: 'solo', postBanner: false,
+    });
+    expect(r.ok).toBe(true);
+    expect(runAutoWorktreeCommitMock).not.toHaveBeenCalled();
+    const ds = active.get(sessionKey(CHAT, APP))!;
+    expect(ds.pendingRepo).toBeFalsy();
+    expect(ds.workingDir).toBe('/tmp');
+  });
+
+  it('B: group binding to a different dir is kept verbatim and does not auto-worktree', async () => {
+    enableAutoWorktreeBot();
+    groupDirState.value = '/tmp/some-other-repo';
+    const active = new Map<string, DaemonSession>();
+    activeRegistryMock = active;
+    runAutoWorktreeCommitMock.mockClear();
+    const r = await spawnDashboardSession(active, undefined, {
+      larkAppId: APP, chatId: CHAT, content: '开干', column: 'in_progress', role: 'solo', postBanner: false,
+    });
+    expect(r.ok).toBe(true);
+    expect(runAutoWorktreeCommitMock).not.toHaveBeenCalled();
+    expect(active.get(sessionKey(CHAT, APP))!.workingDir).toBe('/tmp/some-other-repo');
+  });
+
+  it('C: without a group binding, the bot default still drives auto-worktree (existing behavior)', async () => {
+    enableAutoWorktreeBot();
+    groupDirState.value = undefined;
+    const active = new Map<string, DaemonSession>();
+    activeRegistryMock = active;
+    runAutoWorktreeCommitMock.mockClear();
+    const r = await spawnDashboardSession(active, undefined, {
+      larkAppId: APP, chatId: CHAT, content: '开干', column: 'in_progress', role: 'solo', postBanner: false,
+    });
+    expect(r.ok).toBe(true);
+    expect(runAutoWorktreeCommitMock).toHaveBeenCalledTimes(1);
   });
 });

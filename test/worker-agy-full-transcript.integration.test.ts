@@ -130,15 +130,38 @@ async function startWorker(opts: {
   const fakeCli = join(root, 'fake-cli');
   writeFileSync(fakeCli, `#!${tsRunnerPrefix().command}
 const fs = require('node:fs');
+const path = require('node:path');
 fs.writeFileSync(${JSON.stringify(cliPidFile + '.tmp')}, String(process.pid));
 fs.renameSync(${JSON.stringify(cliPidFile + '.tmp')}, ${JSON.stringify(cliPidFile)});
+const args = process.argv.slice(2);
+const logIdx = args.indexOf('--log-file');
+const logFile = logIdx >= 0 ? args[logIdx + 1] : undefined;
+const appDataIdx = args.indexOf('--app_data_dir');
+const cliHome = appDataIdx >= 0
+  ? path.join(${JSON.stringify(root)}, '.gemini', args[appDataIdx + 1])
+  : ${JSON.stringify(cliHome)};
+const logsDir = path.join(cliHome, 'brain', ${JSON.stringify(nativeId)}, '.system_generated', 'logs');
+const nextLogsDir = path.join(cliHome, 'brain', ${JSON.stringify(nextNativeId)}, '.system_generated', 'logs');
+const presenceDir = path.join(cliHome, 'presence');
+const conversationDb = path.join(cliHome, 'conversations', ${JSON.stringify(`${nativeId}.db`)});
+const nextConversationDb = path.join(cliHome, 'conversations', ${JSON.stringify(`${nextNativeId}.db`)});
+for (const dir of [logsDir, path.join(cliHome, 'conversations'), presenceDir]) fs.mkdirSync(dir, { recursive: true });
+if (${opts.fullLogExists === true} && !fs.existsSync(path.join(logsDir, 'transcript_full.jsonl'))) {
+  fs.writeFileSync(path.join(logsDir, 'transcript_full.jsonl'), '');
+}
+const emitStreamLog = id => {
+  if (!logFile) return;
+  fs.mkdirSync(path.dirname(logFile), { recursive: true });
+  fs.appendFileSync(logFile, 'I1120 12:00:00.000000 100 conversation_manager.go:1044] Streaming conversation ' + id + '\\n');
+};
 // Keep the old database open across a native conversation switch.
-const convFd = fs.openSync(${JSON.stringify(conversationDb)}, 'a');
-let presenceFd = fs.openSync(${JSON.stringify(join(presenceDir, `${nativeId}.lock`))}, 'a');
-let compact = ${JSON.stringify(join(logsDir, 'transcript.jsonl'))};
-let full = ${JSON.stringify(join(logsDir, 'transcript_full.jsonl'))};
+const convFd = fs.openSync(conversationDb, 'a');
+let presenceFd = fs.openSync(path.join(presenceDir, ${JSON.stringify(`${nativeId}.lock`)}), 'a');
+let activeId = ${JSON.stringify(nativeId)};
+let compact = path.join(logsDir, 'transcript.jsonl');
+let full = path.join(logsDir, 'transcript_full.jsonl');
 const prep = ${JSON.stringify(prep)};
-const history = ${JSON.stringify(history)};
+const history = path.join(cliHome, 'history.jsonl');
 const workspace = ${JSON.stringify(dataDir)};
 const ready = ${JSON.stringify(ready)};
 const fullDelayMs = ${opts.fullDelayMs};
@@ -153,12 +176,14 @@ process.stdin.on('data', chunk => {
     const payload = buf.slice(0, at);
     buf = buf.slice(at + 1);
     if (payload === '/new') {
-      fs.mkdirSync(${JSON.stringify(nextLogsDir)}, { recursive: true });
-      fs.openSync(${JSON.stringify(nextConversationDb)}, 'a');
+      fs.mkdirSync(nextLogsDir, { recursive: true });
+      fs.openSync(nextConversationDb, 'a');
       fs.closeSync(presenceFd);
-      presenceFd = fs.openSync(${JSON.stringify(join(presenceDir, `${nextNativeId}.lock`))}, 'a');
-      compact = ${JSON.stringify(join(nextLogsDir, 'transcript.jsonl'))};
-      full = ${JSON.stringify(join(nextLogsDir, 'transcript_full.jsonl'))};
+      presenceFd = fs.openSync(path.join(presenceDir, ${JSON.stringify(`${nextNativeId}.lock`)}), 'a');
+      activeId = ${JSON.stringify(nextNativeId)};
+      emitStreamLog(activeId);
+      compact = path.join(nextLogsDir, 'transcript.jsonl');
+      full = path.join(nextLogsDir, 'transcript_full.jsonl');
       fs.writeFileSync(${JSON.stringify(switchReceipt)}, '');
     } else if (payload === '/fixture-ready') {
       process.stdout.write('\\x1b[2J\\x1b[H' + ready + '\\n');
@@ -166,6 +191,7 @@ process.stdin.on('data', chunk => {
   }
 });
 function submit(n, payload) {
+  emitStreamLog(activeId);
   fs.appendFileSync(history, JSON.stringify({ display: payload, workspace, timestamp: Date.now() }) + '\\n');
   process.stdout.write('\\x1b[2J\\x1b[H  Working…  esc to cancel\\n');
   const user = JSON.stringify({

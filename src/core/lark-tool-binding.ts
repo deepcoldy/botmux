@@ -143,6 +143,8 @@ export function usesLarkToolBinding(config: LarkToolBindingFacts & {
 export type IdentityStorageModel = 'single' | 'proven';
 
 export function resolveIdentityStorageModel(input: {
+  /** A live protected relay verifies the original process on each exact route. */
+  attestedLoopback?: boolean;
   platform: NodeJS.Platform;
   binding: boolean;
   /** Whether a local sandbox actually wraps the spawn (worker spawn fact). */
@@ -152,7 +154,7 @@ export function resolveIdentityStorageModel(input: {
   loopbackShared: boolean;
 }): IdentityStorageModel {
   if (input.platform !== 'linux' || !input.binding) return 'single';
-  if (input.sandboxEngaged && !input.loopbackShared) return 'single';
+  if (input.sandboxEngaged && !input.loopbackShared && input.attestedLoopback !== true) return 'single';
   return 'proven';
 }
 
@@ -264,7 +266,9 @@ export function prepareLarkToolEnv(input: {
       ? prior.accessKey : randomBytes(32).toString('hex'),
     // Install a refusing entry even if the CLI is absent: a later PATH change
     // must not expose a newly installed, unbound machine CLI.
-    realBinary: realBinary ? realpathSync(realBinary) : '/__botmux_lark_cli_not_installed__',
+    // Keep the executable entry: name-sensitive dispatchers (e.g. Volta)
+    // cannot be invoked through their realpath target.
+    realBinary: realBinary ?? '/__botmux_lark_cli_not_installed__',
     configDir, dataDir: rootDir,
   };
   atomicWriteFileSync(bindingPath, JSON.stringify(binding), { mode: 0o600 });
@@ -341,8 +345,8 @@ export function larkToolPassthroughEnv(inherited: NodeJS.ProcessEnv): NodeJS.Pro
 
 export function larkToolChildEnv(
   inherited: NodeJS.ProcessEnv, binding: LarkToolBinding,
-  /** `appId` is set only for a platform-issued user grant (a different application by design). */
-  identity?: { mode: 'bot' | 'user'; credential: string; appId?: string },
+  /** A platform or machine user can belong to a different application. */
+  identity?: { mode: 'bot' | 'user'; credential: string; appId?: string; brand?: Brand },
 ): NodeJS.ProcessEnv {
   const env = { ...inherited };
   for (const key of Object.keys(env)) {
@@ -352,7 +356,7 @@ export function larkToolChildEnv(
   env.LARKSUITE_CLI_CONFIG_DIR = binding.configDir;
   env.LARKSUITE_CLI_DATA_DIR = join(binding.configDir, 'data');
   env.LARKSUITE_CLI_APP_ID = identity?.mode === 'user' && identity.appId ? identity.appId : binding.appId;
-  env.LARKSUITE_CLI_BRAND = binding.brand;
+  env.LARKSUITE_CLI_BRAND = identity?.mode === 'user' && identity.brand ? identity.brand : binding.brand;
   env.LARKSUITE_CLI_NO_UPDATE_NOTIFIER = '1';
   env.LARKSUITE_CLI_NO_SKILLS_NOTIFIER = '1';
   if (identity?.mode === 'bot') env.LARKSUITE_CLI_TENANT_ACCESS_TOKEN = identity.credential;

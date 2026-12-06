@@ -9,6 +9,8 @@ import { config } from '../config.js';
 import { SUPPORTED_LOCALES, t } from '../i18n/index.js';
 import * as sessionStore from '../services/session-store.js';
 import { shouldNotifyTurnFailure } from '../services/turn-failure-notice.js';
+import { NO_TRANSCRIPT_START_ERROR_CODE, preStartDiagnosticDetail } from '../services/pre-start-diagnostic.js';
+export { NO_TRANSCRIPT_START_ERROR_CODE } from '../services/pre-start-diagnostic.js';
 import { logger } from '../utils/logger.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { waitForTurnFinalOutputDeliveryDrain } from './final-output-delivery-drain.js';
@@ -21,6 +23,7 @@ import {
   type TurnOutcome,
 } from './session-task-status.js';
 import { emitSessionTaskEvent } from './session-task-events.js';
+import { sameMergedTurnGroup } from './turn-absorption-state.js';
 import type { DaemonSession } from './types.js';
 
 /** 等本轮 daemon 兜底最终回复投递完成的上限，覆盖现有 0/5/15 秒重试序列。 */
@@ -35,6 +38,7 @@ export function isMaintenanceTurnId(turnId: string): boolean {
 
 export interface TurnOutcomeTerminal {
   turnId: string;
+  dispatchAttempt?: number;
   status: 'completed' | 'failed' | 'cancelled' | 'ambiguous';
   errorCode?: string;
 }
@@ -53,9 +57,19 @@ export function classifyTurnOutcome(
 }
 
 const finalTexts = new WeakMap<DaemonSession, Map<string, string>>();
+// Full delivered context for Codex next-step generation. Keep the same 16-turn
+// bound as the summary cache and cap each body; do not add another disk copy.
+const finalFullTexts = new WeakMap<DaemonSession, Map<string, string>>();
+const FINAL_REPLY_CONTEXT_MAX_CHARS = 2_000;
 const finalKinds = new WeakMap<DaemonSession, Map<string, 'answer' | 'diagnostic'>>();
-const terminalStatuses = new WeakMap<DaemonSession, Map<string, TurnOutcomeTerminal['status']>>();
+const terminalStatuses = new WeakMap<DaemonSession, Map<string, TurnOutcomeTerminal>>();
+
+export function hasCompletedTurn(ds: DaemonSession, turnId: string, dispatchAttempt?: number): boolean {
+  const terminal = terminalStatuses.get(ds)?.get(turnId);
+  return terminal?.status === 'completed' && terminal.dispatchAttempt === dispatchAttempt;
+}
 const turnStarts = new WeakMap<DaemonSession, Map<string, number>>();
+const turnDispatches = new WeakMap<DaemonSession, Map<string, number>>();
 const excludedActivityAt = new WeakMap<DaemonSession, Map<string, number>>();
 const outcomeSeq = new WeakMap<DaemonSession, number>();
 /** 没写盘的「无最终输出」：它的最终回复晚到时仍可补登成已交付。 */
@@ -73,6 +87,24 @@ function noteAnswered(ds: DaemonSession, turnId: string): void {
   if (turnId) remember(finalKinds, ds, turnId, 'answer');
 }
 
+let inputOrder = 0;
+const latestInput = new WeakMap<DaemonSession, { turnId: string; order: number; displacedTurnId?: string }>();
+const admittedInputs = new WeakMap<DaemonSession, Map<string, number>>();
+
+/** Reserve at entry; only an input that passes routing/admission can publish it. */
+export function nextTurnInputOrder(): number {
+  return ++inputOrder;
+}
+
+export function noteTurnInputActivity(ds: DaemonSession, turnId: string, order = nextTurnInputOrder()): void {
+  const admitted = admittedInputs.get(ds)?.get(turnId);
+  const latest = latestInput.get(ds);
+  if (!turnId || admitted !== undefined || latest?.turnId === turnId) return;
+  remember(admittedInputs, ds, turnId, order);
+  if (latest && latest.order > order) return;
+  latestInput.set(ds, { turnId, order, displacedTurnId: ds.currentTurnId });
+}
+
 /** daemon 开始一轮（把输入交给 CLI）时调用。 */
 export function noteTurnStarted(ds: DaemonSession, turnId: string, at: number = Date.now()): void {
   if (turnId) remember(turnStarts, ds, turnId, at);
@@ -81,6 +113,16 @@ export function noteTurnStarted(ds: DaemonSession, turnId: string, at: number = 
 /** 这一轮开始的时刻；daemon 重启前开始的、或已被挤出记录窗口的轮没有。 */
 export function turnStartedAt(ds: DaemonSession, turnId: string): number | undefined {
   return turnStarts.get(ds)?.get(turnId);
+}
+
+/** 实际把这一轮交给 worker / fork 管线的时刻；不含此前的身份准备与持久化等待。 */
+export function noteTurnDispatched(ds: DaemonSession, turnId: string, at: number = Date.now()): void {
+  if (turnId) remember(turnDispatches, ds, turnId, at);
+}
+
+/** 实际转交时刻，只用于覆盖转交后、worker ACK 前的短窗口。 */
+export function turnDispatchedAt(ds: DaemonSession, turnId: string): number | undefined {
+  return turnDispatches.get(ds)?.get(turnId);
 }
 
 let restoredNotices: string[] | undefined;
@@ -94,12 +136,25 @@ function stripRestoredNotice(raw: unknown): unknown {
   return notice ? text.slice(notice.length) : raw;
 }
 
-/** daemon 兜底投递最终回复时记下正文第一行，供卡片展示。 */
+function boundedFinalText(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const text = raw.trim();
+  if (!text) return undefined;
+  return text.length > FINAL_REPLY_CONTEXT_MAX_CHARS
+    ? `${text.slice(0, FINAL_REPLY_CONTEXT_MAX_CHARS - 1)}…`
+    : text;
+}
+
+/** daemon 投递最终回复时记下首行摘要和有界正文，供卡片与下一步建议使用。 */
 export function noteFinalReplyText(ds: DaemonSession, turnId: string, raw: unknown): void {
   if (!turnId) return;
   noteAnswered(ds, turnId);
-  const line = replySummaryLine(stripRestoredNotice(raw));
-  if (line) remember(finalTexts, ds, turnId, line);
+  const text = stripRestoredNotice(raw);
+  const line = replySummaryLine(text);
+  if (!line) return;
+  remember(finalTexts, ds, turnId, line);
+  const fullText = boundedFinalText(text);
+  if (fullText) remember(finalFullTexts, ds, turnId, fullText);
 }
 
 /** 投递出去的是「没匹配到最终文本」诊断，不是模型的答复：不算本轮的最终回复。 */
@@ -116,7 +171,7 @@ export function noteFinalOutputReceipt(
   ds: DaemonSession,
   turnId: string,
   receipt: { turnFailed?: boolean; emptyCompletedNotice?: boolean; text: unknown },
-  opts: { now?: () => number; dataDir?: string } = {},
+  opts: { now?: () => number; dataDir?: string; exactAttempt?: { dispatchAttempt?: number } } = {},
 ): void {
   if (receipt.turnFailed) return;
   if (receipt.emptyCompletedNotice) {
@@ -142,7 +197,7 @@ function resultStillCurrent(ds: DaemonSession, turn: SessionLastTurn | undefined
 }
 
 /** `botmux send --response-kind final` 的正文预览在 turn-sends 里，按 turnId 从尾部反查。 */
-export function readFinalSendPreview(dataDir: string, sessionId: string, turnId: string): string | undefined {
+function readFinalSendText(dataDir: string, sessionId: string, turnId: string): string | undefined {
   const path = join(dataDir, 'turn-sends', `${sessionId}.jsonl`);
   if (!existsSync(path)) return undefined;
   let fd: number | undefined;
@@ -160,7 +215,7 @@ export function readFinalSendPreview(dataDir: string, sessionId: string, turnId:
       try {
         const row = JSON.parse(lines[i]!);
         if (row?.turnId === turnId && row.responseKind === 'final' && typeof row.previewText === 'string') {
-          return replySummaryLine(row.previewText);
+          return row.previewText;
         }
       } catch { /* 并发写入的半行 */ }
     }
@@ -174,7 +229,16 @@ export function readFinalSendPreview(dataDir: string, sessionId: string, turnId:
   }
 }
 
-function finalSummary(ds: DaemonSession, turnId: string, dataDir: string): string | undefined {
+export function readFinalSendPreview(dataDir: string, sessionId: string, turnId: string): string | undefined {
+  return replySummaryLine(readFinalSendText(dataDir, sessionId, turnId));
+}
+
+/** Bounded multiline reply used only as generation context, not as the dashboard summary. */
+export function turnFinalText(ds: DaemonSession, turnId: string, dataDir: string): string | undefined {
+  return finalFullTexts.get(ds)?.get(turnId) ?? boundedFinalText(readFinalSendText(dataDir, ds.session.sessionId, turnId));
+}
+
+export function turnFinalSummary(ds: DaemonSession, turnId: string, dataDir: string): string | undefined {
   return finalTexts.get(ds)?.get(turnId) ?? readFinalSendPreview(dataDir, ds.session.sessionId, turnId);
 }
 
@@ -212,6 +276,10 @@ export async function recordTurnOutcome(
     /** Per-turn facts, independent of whether this turn still owns the latest projection. */
     onClassified?: (outcome: TurnOutcome) => void;
     isFinalDelivered: () => boolean;
+    /** Host turn that answered a mid-turn absorbed follow-up; drained alongside
+     *  `terminal.turnId` and consulted as summary fallback when this turn has no
+     *  standalone reply of its own. */
+    fallbackTurnId?: string;
     drainTimeoutMs?: number;
     now?: () => number;
     dataDir?: string;
@@ -221,18 +289,25 @@ export async function recordTurnOutcome(
   const now = opts.now ?? Date.now;
   const seq = (outcomeSeq.get(ds) ?? 0) + 1;
   outcomeSeq.set(ds, seq);
-  remember(terminalStatuses, ds, terminal.turnId, terminal.status);
+  remember(terminalStatuses, ds, terminal.turnId, terminal);
+  const fallbackTurnId = opts.fallbackTurnId && opts.fallbackTurnId !== terminal.turnId
+    ? opts.fallbackTurnId
+    : undefined;
   if (terminal.status === 'completed') {
+    const drains = [waitForTurnFinalOutputDeliveryDrain(ds, terminal.turnId)];
+    if (fallbackTurnId) drains.push(waitForTurnFinalOutputDeliveryDrain(ds, fallbackTurnId));
     await waitAllWithin(
-      [waitForTurnFinalOutputDeliveryDrain(ds, terminal.turnId)],
+      drains,
       now() + (opts.drainTimeoutMs ?? TURN_OUTCOME_DRAIN_TIMEOUT_MS),
       now,
     );
   }
+  const ownKind = finalKinds.get(ds)?.get(terminal.turnId);
+  const effectiveKind = ownKind ?? (fallbackTurnId ? finalKinds.get(ds)?.get(fallbackTurnId) : undefined);
   const outcome = classifyTurnOutcome(terminal, {
     recoveryHandled: opts.recoveryHandled,
     finalDelivered: terminal.status === 'completed' && opts.isFinalDelivered()
-      && finalKinds.get(ds)?.get(terminal.turnId) !== 'diagnostic',
+      && effectiveKind !== 'diagnostic',
   });
   opts.onClassified?.(outcome);
   if (outcomeSeq.get(ds) !== seq) return undefined;
@@ -248,8 +323,10 @@ export async function recordTurnOutcome(
     return undefined;
   }
   heldBackNoOutput.delete(ds);
+  const dataDir = opts.dataDir ?? config.session.dataDir;
   const summary = outcome === 'delivered'
-    ? finalSummary(ds, terminal.turnId, opts.dataDir ?? config.session.dataDir)
+    ? (turnFinalSummary(ds, terminal.turnId, dataDir)
+      ?? (fallbackTurnId ? turnFinalSummary(ds, fallbackTurnId, dataDir) : undefined))
     : undefined;
   const lastTurn: SessionLastTurn = {
     turnId: terminal.turnId,
@@ -263,6 +340,59 @@ export async function recordTurnOutcome(
 }
 
 /**
+ * 普通轮 pre-start lease 到期时，把本轮持久化成 `interrupted / no_transcript_start`。
+ * 丢弃事实只在「这一轮仍确切代表会话现状」时有效， freshness / exact-turn 守卫：
+ *  - 维护轮（自动压缩）、Wait/async/HTTP 等被排除的轮不进群，不能顶掉可见结果；VC 接收会话无任务板；
+ *  - 必须精确命中当前 currentTurnId 与 dispatch high-water 的同一 attempt
+ *    （同 turnId 的数字 attempt 重投是另一段在跑的活）；
+ *  - 这一轮若已拿到自己的 terminal，交给 recordTurnOutcome 的更强结算，不覆盖；
+ *  - 已有结果若与本轮同属一个 absorption 合并组（例如 host 轮已交付），或仍是代表现状的更新一轮结果，
+ *    绝不降级。
+ * 不持久化任何终端画面内容，只将允许名单上的类别转为固定文案。
+ */
+export function recordUnstartedTurnExpiry(
+  ds: DaemonSession,
+  claim: { turnId: string; dispatchAttempt?: number; diagnostic?: unknown; now?: () => number },
+): SessionLastTurn | undefined {
+  if (ds.session.vcMeetingReceiver || !claim.turnId) return undefined;
+  const { turnId } = claim;
+  if (isTurnOutcomeExcluded(ds, turnId)) return undefined;
+  if (ds.currentTurnId !== turnId) return undefined;
+  const latest = latestInput.get(ds);
+  if (latest && latest.turnId !== turnId) {
+    const admitted = admittedInputs.get(ds)?.get(turnId);
+    if (latest.displacedTurnId === turnId || (admitted !== undefined && admitted < latest.order)) return undefined;
+  }
+  const currentAttempt = ds.turnDispatchAttemptHighWater?.turnId === turnId
+    ? ds.turnDispatchAttemptHighWater.dispatchAttempt
+    : undefined;
+  if (currentAttempt !== claim.dispatchAttempt) return undefined;
+  // 只有「确实存在且 attempt 精确匹配」的 terminal 才有更强结算；没有 terminal 时
+  // terminal?.dispatchAttempt 也是 undefined，不能让它与普通轮的 undefined attempt 误判相等。
+  const terminal = terminalStatuses.get(ds)?.get(turnId);
+  if (terminal && terminal.dispatchAttempt === claim.dispatchAttempt) return undefined;
+  const current = normalizeLastTurn(ds.session.lastTurn);
+  if (current) {
+    if (sameMergedTurnGroup(ds, current.turnId, turnId)) return undefined;
+    if (resultStillCurrent(ds, current)) return undefined;
+  }
+  const at = (claim.now ?? Date.now)();
+  const startedAt = turnStarts.get(ds)?.get(turnId);
+  const detail = preStartDiagnosticDetail(claim.diagnostic);
+  const lastTurn: SessionLastTurn = {
+    turnId,
+    outcome: 'interrupted',
+    at,
+    ...(startedAt !== undefined ? { startedAt } : {}),
+    errorCode: NO_TRANSCRIPT_START_ERROR_CODE,
+    ...(detail ? { detail } : {}),
+  };
+  if (!commitLastTurn(ds, lastTurn)) return undefined;
+  heldBackNoOutput.delete(ds);
+  return lastTurn;
+}
+
+/**
  * 最终回复的送达回执晚于结果落盘（投递重试超过等待上限、transcript 滞后补发）时，
  * 把同一轮的「无最终输出」补成「已交付」。只认完全相同的 turnId，且那一轮是正常结束的：
  * 失败、取消的轮即使后来送达了什么，也不是交付。
@@ -270,21 +400,26 @@ export async function recordTurnOutcome(
 export function noteLateFinalReply(
   ds: DaemonSession,
   turnId: string,
-  opts: { now?: () => number; dataDir?: string } = {},
+  opts: { now?: () => number; dataDir?: string; exactAttempt?: { dispatchAttempt?: number } } = {},
 ): SessionLastTurn | undefined {
   noteAnswered(ds, turnId);
-  if (terminalStatuses.get(ds)?.get(turnId) !== 'completed') return undefined;
+  const terminal = terminalStatuses.get(ds)?.get(turnId);
+  if (terminal?.status !== 'completed'
+    || (opts.exactAttempt && terminal.dispatchAttempt !== opts.exactAttempt.dispatchAttempt)) return undefined;
   const current = ds.session.lastTurn;
   const heldBack = heldBackNoOutput.get(ds);
   // 之后又来了新消息：这一轮已经不是「本轮」，补登会把它重新顶成当前结果。
-  const sameTurnNoOutput = current?.turnId === turnId && current.outcome === 'no_output' && resultStillCurrent(ds, current);
-  const heldBackTurn = heldBack?.turnId === turnId && !(ds.lastMessageAt > heldBack.at);
+  const sameTurnNoOutput = !!current && sameMergedTurnGroup(ds, current.turnId, turnId) && current.outcome === 'no_output' && resultStillCurrent(ds, current);
+  const heldBackTurn = !!heldBack && sameMergedTurnGroup(ds, heldBack.turnId, turnId) && !(ds.lastMessageAt > heldBack.at);
   if (!sameTurnNoOutput && !heldBackTurn) return undefined;
   heldBackNoOutput.delete(ds);
-  const summary = finalSummary(ds, turnId, opts.dataDir ?? config.session.dataDir);
-  const startedAt = turnStarts.get(ds)?.get(turnId);
+  const resolvedTurnId = sameTurnNoOutput ? current!.turnId : heldBack!.turnId;
+  const dataDir = opts.dataDir ?? config.session.dataDir;
+  const summary = turnFinalSummary(ds, resolvedTurnId, dataDir)
+    ?? (resolvedTurnId !== turnId ? turnFinalSummary(ds, turnId, dataDir) : undefined);
+  const startedAt = turnStarts.get(ds)?.get(resolvedTurnId) ?? turnStarts.get(ds)?.get(turnId);
   const lastTurn: SessionLastTurn = {
-    turnId,
+    turnId: resolvedTurnId,
     outcome: 'delivered',
     at: (opts.now ?? Date.now)(),
     ...(startedAt !== undefined ? { startedAt } : {}),

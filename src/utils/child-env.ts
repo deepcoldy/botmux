@@ -1,3 +1,8 @@
+// Node built-ins only: this boundary module imports no other repo module.
+import { realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, delimiter as pathDelimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+
 /**
  * Session-identity markers Claude Code exports into every Bash child it runs
  * (`CLAUDECODE` plus the `CLAUDE_CODE_*`/`CLAUDE_PID` family). Any process
@@ -56,6 +61,169 @@ export const WORKFLOW_WORKER_ENV_KEYS = [
 /** Remove workflow-only identity from a non-workflow process boundary. */
 export function scrubWorkflowWorkerEnv(env: NodeJS.ProcessEnv): void {
   for (const key of WORKFLOW_WORKER_ENV_KEYS) delete env[key];
+}
+
+/**
+ * Configuration of a dedicated core-only service (index-core-only.ts: the WeCom
+ * managed core, `botmux serve --api-only`). Whenever BOTMUX_CORE_ONLY=1,
+ * bot-registry ignores bots.json and synthesizes the service's single apiOnly
+ * bot from these keys; core-only workers keep them (strict envPolicy included)
+ * so they load the same synthetic config. The service also exports
+ * BOTMUX_CORE_ONLY_DATA_DIR, the inert marker of its dedicated store (see
+ * pinCoreOnlyServiceDataDir).
+ *
+ * BOTMUX_NATIVE_GATEWAY_CORE marks the one kind of core-only service a native
+ * gateway's managed-core launcher starts (core/runtime-mode.ts decides from it).
+ *
+ * The service's workers inherit the family, and on the PTY backend so do its
+ * CLI sessions — except the bot profile and the native gateway mark, which stop
+ * at the CLI boundary (REDACTED_CHILD_ENV_KEYS). A `botmux start/restart` typed
+ * in such a session must not hand it to the fleet: every supervised daemon would
+ * boot the core's fake apiOnly bot instead of its own Feishu bot (see
+ * scrubCoreOnlyServiceEnv).
+ */
+export const CORE_ONLY_SERVICE_ENV_KEYS = [
+  'BOTMUX_CORE_ONLY',
+  'BOTMUX_CORE_ONLY_DATA_DIR',
+  'BOTMUX_NATIVE_GATEWAY_CORE',
+  'BOTMUX_CORE_BOT_CONFIG',
+  'BOTMUX_API_ONLY_BOT',
+  'BOTMUX_API_PORT',
+  'BOTMUX_CORE_CLI',
+  'BOTMUX_CORE_MODEL',
+  'BOTMUX_CORE_BACKEND',
+  'BOTMUX_CORE_WORKING_DIR',
+  'BOTMUX_CORE_STATE_DIR',
+  'BOTMUX_CORE_SKIP_DOTENV',
+  'BOTMUX_CORE_CODEX_AUTH_SYNC',
+  // A managed core's own terminal-proxy base (im/wecom/config/managed-core-env.ts).
+  // The core entry consumes it before any worker starts; listed here so a fleet
+  // can never inherit it even if it did reach a session.
+  'BOTMUX_CORE_WEB_PROXY_BASE_PORT',
+  // The customization store a native gateway hands its core
+  // (core/runtime-mode.ts NATIVE_GATEWAY_CUSTOMIZATION_DIR_ENV): the core's
+  // workers resolve prompt overrides from it, so they need it (strict envPolicy
+  // included). It stops at the CLI boundary (redactChildEnv), and a fleet
+  // started from anywhere inside the service drops it with the rest.
+  'BOTMUX_CORE_CUSTOMIZATION_DIR',
+] as const;
+
+/**
+ * Freeze a core-only service's dedicated store (index-core-only.ts) and mark it.
+ *
+ * SESSION_DATA_DIR alone cannot tell a core-only store from a fleet's once it
+ * reaches a session, and BOTMUX_CORE_ONLY never reaches a tmux/zellij pane (the
+ * pane only receives BOTMUX_INJECTED_ENV_KEYS). The marker rides that list next
+ * to SESSION_DATA_DIR, so a session on every backend still knows whose store it
+ * carries. It is inert: nothing derives an identity from it (bot-registry keys
+ * core-only synthesis off BOTMUX_CORE_ONLY alone), so a pane's own `botmux`
+ * commands behave exactly as without it.
+ */
+export function pinCoreOnlyServiceDataDir(env: NodeJS.ProcessEnv, dataDir: string): void {
+  env.SESSION_DATA_DIR = dataDir;
+  env.BOTMUX_CORE_ONLY_DATA_DIR = dataDir;
+}
+
+/** True when `env` came from a dedicated core-only service: the service process,
+ * its workers, or one of its sessions on any backend. */
+export function inheritedFromCoreOnlyService(env: NodeJS.ProcessEnv): boolean {
+  return env.BOTMUX_CORE_ONLY === '1' || Boolean(env.BOTMUX_CORE_ONLY_DATA_DIR?.trim());
+}
+
+/**
+ * Remove what a core-only service left in an environment that is about to become
+ * a fleet member's. Any other environment (a Feishu session, an ordinary shell) is
+ * left exactly as it is.
+ *
+ * The service's own store is never the fleet's, so SESSION_DATA_DIR goes when it
+ * is that store: the marker names it; a core started before the marker existed
+ * pinned SESSION_DATA_DIR to its store itself. A different, explicitly set value
+ * (`SESSION_DATA_DIR=… botmux start` typed in such a session) is kept.
+ */
+export function scrubCoreOnlyServiceEnv(env: NodeJS.ProcessEnv): void {
+  if (!inheritedFromCoreOnlyService(env)) return;
+  const coreDataDir = env.BOTMUX_CORE_ONLY_DATA_DIR?.trim();
+  // The service's own wrapper directory, while the markers it is derived from
+  // are still here (they are removed just below).
+  dropCoreOnlyWrapperDir(env, coreDataDir || env.SESSION_DATA_DIR?.trim());
+  if (env.BOTMUX_NO_CLAIM === MANAGED_CORE_NO_CLAIM_ENV.BOTMUX_NO_CLAIM) delete env.BOTMUX_NO_CLAIM;
+  if (!coreDataDir || env.SESSION_DATA_DIR?.trim() === coreDataDir) delete env.SESSION_DATA_DIR;
+  for (const key of CORE_ONLY_SERVICE_ENV_KEYS) delete env[key];
+}
+
+/**
+ * The wrapper-claim opt-out a managed WeCom core is started with
+ * (im/wecom/config/managed-core-env.ts), so a core never repoints the global
+ * `botmux`. Its sessions inherit it; a fleet started from one must not, or a
+ * `bun run use:here` in any Feishu session would quietly skip the claim
+ * (scripts/claim-botmux-bin.mjs is the reader).
+ */
+export const MANAGED_CORE_NO_CLAIM_ENV = { BOTMUX_NO_CLAIM: '1' } as const;
+
+/**
+ * A core-only service's `botmux` wrapper directory — `<its store>/bin`, the way
+ * resolveBotmuxWrapperBinDir (core/botmux-wrapper.ts) derives it in core-only,
+ * realpath included — reaches its sessions as BOTMUX_WRAPPER_BIN and at the
+ * front of PATH. Handed to a fleet, every Feishu daemon would write its wrapper
+ * into that directory instead of ~/.botmux/bin, and every Feishu session would
+ * resolve `botmux` there: through another install's wrapper, and to nothing
+ * once the connection's store is deleted. Drop exactly that directory: an
+ * explicit BOTMUX_WRAPPER_BIN naming any other directory (a candidate build's,
+ * see CLAUDE.md) and every other PATH entry stay, in order.
+ */
+function dropCoreOnlyWrapperDir(env: NodeJS.ProcessEnv, coreDataDir: string | undefined): void {
+  if (!coreDataDir) return;
+  const lexical = join(coreDataDir, 'bin');
+  const forms = new Set([lexical, canonicalPath(lexical)]);
+  const explicit = env.BOTMUX_WRAPPER_BIN?.trim();
+  if (explicit && (forms.has(explicit) || forms.has(canonicalPath(explicit)))) delete env.BOTMUX_WRAPPER_BIN;
+  if (env.PATH !== undefined) {
+    env.PATH = env.PATH.split(pathDelimiter).filter(entry => !forms.has(entry)).join(pathDelimiter);
+  }
+}
+
+/** realpath, also for a directory that no longer exists (a deleted connection's
+ * store): its nearest existing ancestor is resolved and the rest appended, so
+ * `/var/…` and `/private/var/…` still compare equal on macOS. */
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    const parent = dirname(path);
+    return parent === path ? path : join(canonicalPath(parent), basename(path));
+  }
+}
+
+/**
+ * The loopback values a core-only service freezes into its own environment
+ * (index-core-only.ts; a managed WeCom core is also handed them by
+ * im/wecom/config/managed-core-env.ts): its workers bind their web terminals
+ * there and its terminal links name that host. Everything the service starts
+ * inherits them, its sessions included — none of it is a fleet setting.
+ */
+export const CORE_ONLY_FROZEN_LOOPBACK_ENV = {
+  BOTMUX_WORKER_HTTP_HOST: '127.0.0.1',
+  WEB_EXTERNAL_HOST: '127.0.0.1',
+} as const;
+
+/**
+ * `source` without the loopback values a core-only service froze, for use as
+ * where a fleet's lifecycle settings are taken from. Only when `invoker` came
+ * from such a service, and only a value still equal to the frozen one: a value
+ * set explicitly to something else is kept, the same rule
+ * scrubCoreOnlyServiceEnv applies to SESSION_DATA_DIR. Any other invoker gets
+ * `source` itself back, untouched.
+ */
+export function withoutCoreOnlyFrozenLoopback<T extends Partial<Record<string, string | undefined>>>(
+  source: T,
+  invoker: NodeJS.ProcessEnv,
+): T {
+  if (!inheritedFromCoreOnlyService(invoker)) return source;
+  const kept: Partial<Record<string, string | undefined>> = { ...source };
+  for (const [key, frozen] of Object.entries(CORE_ONLY_FROZEN_LOOPBACK_ENV)) {
+    if (kept[key] === frozen) delete kept[key];
+  }
+  return kept as T;
 }
 
 /** Boundary-only companion to the markers. A CLAUDE_EFFORT inherited THROUGH
@@ -144,6 +312,28 @@ export function stripDashboardH5Env(env: NodeJS.ProcessEnv): void {
 }
 
 /**
+ * Dashboard-only cross-replica peer forwarding env family (`BOTMUX_PEER_FORWARD_*`).
+ * Holding `BOTMUX_PEER_FORWARD_SECRET` allows signing internal `POST /__peer/trigger`
+ * requests (including `allowOwnerActor: true`), so it MUST remain strictly
+ * Dashboard-only — loaded via `dashboard-env.ts` and stripped from every child
+ * process, daemon, supervisor, detached restart, and tmux pane wrapper.
+ */
+export const PEER_FORWARD_ENV_PREFIX = 'BOTMUX_PEER_FORWARD_';
+
+export const PEER_FORWARD_ENV_KEYS = [
+  'BOTMUX_PEER_FORWARD_SECRET',
+  'BOTMUX_PEER_FORWARD_HOST',
+  'BOTMUX_PEER_FORWARD_PORT',
+] as const;
+
+export function stripPeerForwardEnv(env: NodeJS.ProcessEnv): void {
+  for (const key of PEER_FORWARD_ENV_KEYS) delete env[key];
+  for (const key of Object.keys(env)) {
+    if (key.startsWith(PEER_FORWARD_ENV_PREFIX)) delete env[key];
+  }
+}
+
+/**
  * Terminal/interactivity fingerprints of whichever process invoked a pm2
  * mutation. pm2 persists the caller's env into every managed app (and into
  * dump.pm2 for resurrect), so a `botmux restart` issued from an agent's
@@ -226,6 +416,13 @@ export function stripCompanionStartupEnv(env: NodeJS.ProcessEnv): void {
 }
 
 export const REDACTED_CHILD_ENV_KEYS = [
+  // Dedicated core configuration belongs to the host/worker boundary. It can
+  // contain per-bot env values, including names removed at the CLI boundary.
+  'BOTMUX_CORE_BOT_CONFIG',
+  // The native gateway core mark stops here too: a core-only service started
+  // from inside one of its CLI sessions (`botmux serve --api-only`) is a bare
+  // core, with no gateway polling its asks.
+  'BOTMUX_NATIVE_GATEWAY_CORE',
   'LARK_APP_ID',
   'LARK_APP_SECRET',
   'GITHUB_TOKEN',
@@ -251,6 +448,7 @@ export const REDACTED_CHILD_ENV_KEYS = [
   // the pane inherits the tmux SERVER's global env, which the client env cannot
   // override.
   ...DASHBOARD_H5_ENV_KEYS,
+  ...PEER_FORWARD_ENV_KEYS,
   ...CLAUDE_SESSION_MARKER_ENV_KEYS,
   // Parent-tmux client vars: when the daemon itself was started inside a tmux
   // session, process.env carries TMUX (server socket path) + TMUX_PANE. Leaking
@@ -263,6 +461,14 @@ export const REDACTED_CHILD_ENV_KEYS = [
   // the source. Non-tmux CLIs are unaffected (they don't read TMUX).
   'TMUX',
   'TMUX_PANE',
+  // herdr-core client vars, for the same reason: hc sets the terminal pair in
+  // every program it runs, and a daemon started inside an hc terminal (or the
+  // botmux core's own env) carries the session/socket pair. A CLI inheriting
+  // them drives that core instead of starting its own hc. HC_SCOPE stays.
+  'HC_SESSION',
+  'HC_SOCKET',
+  'HC_TERMINAL_ID',
+  'HC_TERMINAL_SOCKET',
   // PM2 graceful-exit sentinel (BOTMUX_PM2_GRACEFUL_EXIT_CODE, defined as
   // PM2_GRACEFUL_EXIT_CODE_ENV in pm2-graceful-exit.ts). pm2 bakes it into the
   // daemon/dashboard env so ONLY those two managed cores exit with the sentinel
@@ -343,9 +549,124 @@ export function applySessionOwnerEnv(
 /** Delete inherited session-level CLI data-root pointers from `env` in place
  *  (see SESSION_CLI_HOME_ENV_KEYS). Values a session actually needs are
  *  computed and re-set AFTER this scrub (worker isolation pins / adapter
- *  spawnEnv). */
+ *  spawnEnv).
+ *
+ *  ATOMCODE_HOME is an operator-configurable ambient path for non-isolated bots
+ *  (like HERMES_HOME/GROK_HOME), so a legitimate host value is preserved. Only
+ *  botmux-MANAGED isolation roots (`<botmuxHome>/bots/<appId>[/users/<openId>]/
+ *  atomcode`) are deleted here: they are session-scoped state that a fresh
+ *  core/worker boot must not inherit (the per-spawn redirect recomputes them).
+ *  This deletion must NOT key on `BOTMUX === '1'`: worker-pool forks every
+ *  production worker with `BOTMUX=1` as a trusted daemon->worker child, and
+ *  worker.ts runs this scrub at module load — the marker would erase the
+ *  operator's daemon-inherited ATOMCODE_HOME for a non-isolated AtomCode bot and
+ *  make --data-dir fall back to ~/.atomcode (review #6146069210). Pane-origin
+ *  arbitrary values carrying session markers are stripped by
+ *  scrubSessionTurnMarkerEnv at fleet entrypoints, which call that scrub before
+ *  this one (daemon / supervisor / dashboard / topic-indexer boot). */
+/**
+ * Expand a leading `~` the same way `atomcodeDataDir` does (the passed env's
+ * HOME first, then the OS home), so a configured `~/.botmux/...` root compares
+ * equal to the absolute path the adapter actually uses (R5 review finding 1).
+ */
+function expandEnvTilde(p: string, home: string): string {
+  if (p === '~') return home;
+  if (p.startsWith('~/')) return join(home, p.slice(2));
+  return p;
+}
+
+/**
+ * Resolve a path lexically (after tilde expansion) and, when it exists, through
+ * symlinks so a symlinked botmux home (e.g. /home/u -> /data00/home/u) compares
+ * equal.
+ */
+function canonicalEnvPath(p: string, home: string): string {
+  const resolved = resolve(expandEnvTilde(p, home));
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+/**
+ * The authoritative bots root for a process env:
+ * `<dirname(SESSION_DATA_DIR)>/bots`. SESSION_DATA_DIR is `<botmuxHome>/data`
+ * on the fleet and `<botmuxHome>/core-only/<botId>/data` for core-only.
+ * Returns undefined when SESSION_DATA_DIR is absent, so callers never guess a
+ * managed root from a generic directory name.
+ */
+function botsRootFromSessionDataDir(sessionDataDir: string | undefined, home: string): string | undefined {
+  const sd = sessionDataDir?.trim();
+  if (!sd) return undefined;
+  return join(dirname(resolve(expandEnvTilde(sd, home))), 'bots');
+}
+
+/** A single path segment that cannot be a traversal/separator trick. */
+function isSafeRootSegment(segment: string): boolean {
+  return segment.length > 0 && segment !== '.' && segment !== '..' && !/[\\/]/.test(segment);
+}
+
+/**
+ * True only when `value` is EXACTLY one of the two botmux-MANAGED AtomCode
+ * isolation roots under the authoritative bots root derived from
+ * `sessionDataDir`:
+ *   `<botsRoot>/<appId>/atomcode`
+ *   `<botsRoot>/<appId>/users/<openId>/atomcode`
+ * Trailing separators are tolerated (path.relative normalizes them away), but
+ * descendants such as `<appId>/atomcode/custom` are NOT roots and must not be
+ * deleted; paths merely containing a `bots/<segment>/atomcode` segment
+ * elsewhere (e.g. `/opt/bots/personal/atomcode`) are ambient data roots and
+ * must not match (review #6147295874 finding 3; R5 review #6149015641 finding 1).
+ * `home` is the HOME of the env being scrubbed (defaults to the process HOME).
+ */
+export function isManagedBotHomeAtomcodePath(
+  value: string | undefined,
+  sessionDataDir?: string,
+  home?: string,
+): boolean {
+  if (!value) return false;
+  const trimmedValue = value.trim();
+  if (!trimmedValue) return false;
+  const effectiveHome = home?.trim() || process.env.HOME?.trim() || homedir();
+  const botsRoot = botsRootFromSessionDataDir(sessionDataDir, effectiveHome);
+  if (!botsRoot) return false;
+
+  const candidateLexical = resolve(expandEnvTilde(trimmedValue, effectiveHome));
+  const candidates = [candidateLexical];
+  const candidateCanonical = canonicalEnvPath(trimmedValue, effectiveHome);
+  if (candidateCanonical !== candidateLexical) candidates.push(candidateCanonical);
+
+  const rootLexical = resolve(botsRoot);
+  const roots = [rootLexical];
+  const rootCanonical = canonicalEnvPath(botsRoot, effectiveHome);
+  if (rootCanonical !== rootLexical) roots.push(rootCanonical);
+
+  for (const root of roots) {
+    for (const candidate of candidates) {
+      const rel = relative(root, candidate);
+      if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) continue;
+      const parts = rel.split(sep).filter(Boolean);
+      const exactRoot =
+        (parts.length === 2
+          && parts[1] === 'atomcode'
+          && isSafeRootSegment(parts[0]!))
+        || (parts.length === 4
+          && parts[1] === 'users'
+          && parts[3] === 'atomcode'
+          && isSafeRootSegment(parts[0]!)
+          && isSafeRootSegment(parts[2]!));
+      if (exactRoot) return true;
+    }
+  }
+  return false;
+}
+
 export function scrubSessionCliHomeEnv(env: NodeJS.ProcessEnv): void {
   for (const key of SESSION_CLI_HOME_ENV_KEYS) delete env[key];
+  if (isManagedBotHomeAtomcodePath(env.ATOMCODE_HOME, env.SESSION_DATA_DIR, env.HOME)) {
+    delete env.ATOMCODE_HOME;
+  }
 }
 
 /**
@@ -368,9 +689,23 @@ export function scrubSessionCliHomeEnv(env: NodeJS.ProcessEnv): void {
  * REDACTED_CHILD_ENV_KEYS so a server botmux bootstraps can never seed them
  * into its global env either.
  */
+export {
+  TRAEX_OCCUPANT_ID_ENV_KEY,
+  TRAEX_DOMAIN_KEY_ENV_KEY,
+  TRAEX_SNAPSHOT_DIR_ENV_KEY,
+} from './traex-runtime-env.js';
+
 export const BOTMUX_INJECTED_ENV_KEYS = [
   '__OWNER_OPEN_ID',
   'BOTMUX',
+  // Application-scoped notification policy for isolated automation instances;
+  // carry both through strict workers/panes and scrub stale values on reuse.
+  'BOTMUX_LARK_MENTION_POLICY',
+  'BOTMUX_LARK_MENTION_APP_ID',
+  'BOTMUX_TRAEX_OCCUPANT_ID',
+  'BOTMUX_TRAEX_DOMAIN_KEY',
+  'BOTMUX_TRAEX_SNAPSHOT_DIR',
+  'TRAEX_CODE_MODE_HOST_PATH',
   // Trusted runtime wrapper root, refreshed by the worker after env scrubbing.
   'BOTMUX_WRAPPER_BIN',
   // Per-launch Aiden Codex shim configuration. Forward only into the owning
@@ -385,17 +720,36 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // session's identity file.
   'BOTMUX_AIDEN_CODEX_SHELL_CONFIG_FILE',
   'SESSION_DATA_DIR',
+  // Inert marker that this session's SESSION_DATA_DIR is a core-only service's
+  // dedicated store (pinCoreOnlyServiceDataDir). Must travel with it into panes:
+  // BOTMUX_CORE_ONLY itself never reaches one, and a fleet started from such a
+  // session would otherwise adopt the core's store (scrubCoreOnlyServiceEnv).
+  'BOTMUX_CORE_ONLY_DATA_DIR',
   'IS_SANDBOX',
   // botmux ask/hooks use these to locate the daemon and route back to the
   // current session/thread. The worker refreshes them per pane/turn.
   'BOTMUX_SESSION_ID',
   'BOTMUX_SESSION_SCOPE',
   'BOTMUX_CHAT_ID',
+  // Per-launch runtime binding the worker opened for THIS CLI process (spawnCli
+  // → WorkerSessionEventScope.beginRuntime). Session-scoped hooks carry it back
+  // so the daemon can prove which runtime is signalling: without it
+  // SessionController.nativeSignal() falls to its unbound path, which only a
+  // settled sole runtime may use — and a restart is by definition unsettled, so
+  // the SessionStart ready signal was dropped as `runtime_scope_unproven` and
+  // every `/restart` waited out the worker's 45s fallback before reporting a
+  // timeout (2026-11-23). It must be on THIS list, not only on childEnv: the
+  // pty backend inherits childEnv wholesale, but tmux/zellij panes only receive
+  // what buildBotmuxEnvAssignments forwards from here. Being listed also gets a
+  // stale id scrubbed from a shared tmux server and unset in co-tenant panes,
+  // which a per-launch value needs.
+  'BOTMUX_RUNTIME_BINDING_ID',
   // Session-scoped plugin MCP relay. The worker owns the credential-bearing
   // Gateway; the CLI and its native MCP launcher receive only this socket
   // capability plus a fail-closed marker.
   'BOTMUX_MCP_GATEWAY_SOCKET',
   'BOTMUX_MCP_GATEWAY_REQUIRED',
+  'BOTMUX_MCP_GATEWAY_INSTALL_ENTRY',
   // Public per-session plugin action selectors. This lets isolated and remote
   // CLIs validate interactive cards without reading host-only plugin files.
   'BOTMUX_PLUGIN_CARD_ACTION_CAPABILITIES',
@@ -424,6 +778,8 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // Session owner (standard name; `__OWNER_OPEN_ID` above is the legacy
   // channel). Custom CLI wrappers read it for per-user permission isolation.
   'BOTMUX_OWNER_OPEN_ID',
+  // JSON selection path from the detached, nonce-free sessionTag snapshot.
+  'BOTMUX_SESSION_TAG_PATH',
   'BOTMUX_TURN_ID',
   'BOTMUX_DISPATCH_ATTEMPT',
   // Resolved display footer for sandboxed `botmux send`; avoids reading the
@@ -439,9 +795,11 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   'BOTMUX_READ_ISOLATION',
   'BOTMUX_API_ONLY',
   // Per-bot display preference for Context / Token usage
-  // ('streaming' | 'footer' | 'off'). Injected explicitly so sandboxed offline
-  // fallback cannot drift to the default when bots.json is unreadable.
+  // ('streaming' | 'footer' | 'off') and 5h/7d quota visibility ('true' | 'false').
+  // Injected explicitly so sandboxed offline fallback cannot drift to defaults
+  // when bots.json is unreadable.
   'BOTMUX_USAGE_DISPLAY',
+  'BOTMUX_SHOW_USAGE_QUOTA',
   'BOTMUX_REPLY_FOOTER',
   // Per-bot local-address policy snapshot for a sandboxed `botmux send`.
   'BOTMUX_HIDE_LOCAL_ADDRESSES',
@@ -455,6 +813,8 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   'BOTMUX_REPLY_STYLE',
   // Pi deferred long-first-prompt extension reads one exact per-session file.
   'BOTMUX_PI_INITIAL_PROMPT_FILE',
+  // The Pi extension consumes this default only when a resume opens a new conversation.
+  'BOTMUX_PI_RESUME_FALLBACK_THINKING',
   // Pi system-prompt extension appends Botmux rules after CLI native discovery.
   'BOTMUX_APPEND_SYSTEM_PROMPT',
   'BOTMUX_APPEND_SYSTEM_PROMPT_FILE',
@@ -463,6 +823,11 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // session-scoped, capability-gated routes (v3 workflow relay, vc-agent).
   // A port marker, not a credential — every route authenticates independently.
   'BOTMUX_DAEMON_IPC_PORT',
+  // Workflow worker's per-spawn SessionStart channel (utils/session-ready-
+  // local-signal.ts). Forwarded only into the owning pane; scrubbed from the
+  // shared terminal server so a co-tenant pane never sees another spawn's path.
+  'BOTMUX_SESSION_READY_SIGNAL_FILE',
+  'BOTMUX_SESSION_READY_SIGNAL_NONCE',
   // Deployment-wide coordination mode. In primary mode the in-session CLI
   // must route botmux send through the owning daemon instead of calling the
   // provider directly. This is classification only; IPC auth remains required.
@@ -494,6 +859,10 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // Structured end-of-turn idle report command, injected per session for
   // adapters that opt in (dsh-tui). Not a credential and not fatal when absent.
   'BOTMUX_TURN_IDLE_COMMAND',
+  // Per-Pi-process native session_start proof nonce: injected past config env,
+  // scrubbed for every other CLI and at each session boundary. A stale copy
+  // would let another pane's startup proof release this spawn's first prompt.
+  'BOTMUX_PI_SUBMIT_READY_NONCE',
   // Per-session computed shell command string: the user's own statusLine
   // command that `botmux statusline` chains to after persisting the snapshot.
   // Not a credential — it is what the user already put in their settings.json.
@@ -579,6 +948,9 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
 export const SESSION_TURN_MARKER_ENV_KEYS = [
   // "Runs inside botmux" pane marker; pane wrapper injects it per session.
   'BOTMUX',
+  'BOTMUX_TRAEX_OCCUPANT_ID',
+  'BOTMUX_TRAEX_DOMAIN_KEY',
+  'TRAEX_CODE_MODE_HOST_PATH',
   // Turn/session routing identity (worker-injected per pane/turn).
   'BOTMUX_SESSION_ID',
   'BOTMUX_CHAT_ID',
@@ -597,13 +969,17 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   // credential-only "relay serves `send` only" scope marker that rides with it.
   'BOTMUX_SEND_RELAY',
   'BOTMUX_SEND_RELAY_SCOPE',
-  // Session-scoped MCP gateway capability + fail-closed marker.
+  // Session-scoped MCP gateway capability + fail-closed marker + frozen entry.
   'BOTMUX_MCP_GATEWAY_SOCKET',
   'BOTMUX_MCP_GATEWAY_REQUIRED',
+  'BOTMUX_MCP_GATEWAY_INSTALL_ENTRY',
   'BOTMUX_PLUGIN_CARD_ACTION_CAPABILITIES',
   // Owning daemon's per-boot IPC port; the daemon self-sets the real value at
   // boot (daemon.ts), so an inherited copy is always a stale foreign port.
   'BOTMUX_DAEMON_IPC_PORT',
+  // A new process boundary must never reuse another workflow launch's hook channel.
+  'BOTMUX_SESSION_READY_SIGNAL_FILE',
+  'BOTMUX_SESSION_READY_SIGNAL_NONCE',
   // Per-session read-isolation / apiOnly / sandbox verdicts (worker-owned).
   'BOTMUX_READ_ISOLATION',
   'BOTMUX_READ_ISOLATED',
@@ -611,9 +987,10 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   'IS_SANDBOX',
   // Per-session display footer resolved from bots.json (never env-configured).
   'BOTMUX_BRAND_LABEL',
-  // Per-bot usage display, resolved via resolveUsageDisplay(cfg) per session;
-  // env is never a config input for it.
+  // Per-bot usage display & quota visibility, resolved per session;
+  // env is never a config input for them.
   'BOTMUX_USAGE_DISPLAY',
+  'BOTMUX_SHOW_USAGE_QUOTA',
   'BOTMUX_REPLY_FOOTER',
   // Per-bot local-address policy, from the worker's init snapshot per session.
   'BOTMUX_HIDE_LOCAL_ADDRESSES',
@@ -622,8 +999,9 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   // Spawn-time normalized reply style; unset/scrub at every session boundary to
   // avoid cross-bot guide/card drift through a shared persistent backend.
   'BOTMUX_REPLY_STYLE',
-  // One-shot per-session artifacts/paths.
+  // One-shot per-session artifacts and launch values.
   'BOTMUX_PI_INITIAL_PROMPT_FILE',
+  'BOTMUX_PI_RESUME_FALLBACK_THINKING',
   'BOTMUX_CODEX_APP_CONTROL_BOOTSTRAP',
   // Ready-gate hook command, sessionReadyHookCommand() per session.
   'BOTMUX_READY_COMMAND',
@@ -631,6 +1009,10 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   // as BOTMUX_READY_COMMAND: a stale inherited copy would make a pane report
   // against another session's turn, so it is scrubbed at every boundary.
   'BOTMUX_TURN_IDLE_COMMAND',
+  // Per-Pi-process native session_start proof nonce: injected past config env,
+  // scrubbed for every other CLI and at each session boundary. A stale copy
+  // would let another pane's startup proof release this spawn's first prompt.
+  'BOTMUX_PI_SUBMIT_READY_NONCE',
   // Shadowed user statusLine command, resolved per session from the spawn cwd
   // + user settings (worker.ts); an inherited copy points at another project.
   'BOTMUX_STATUSLINE_CHAIN',
@@ -863,6 +1245,12 @@ export function scrubTraeGitAttributionEnv(
 export function scrubSessionTurnMarkerEnv(env: NodeJS.ProcessEnv): void {
   scrubTraeGitAttributionEnv(env);
   scrubCliIdentityEnv(env);
+  // Boot entrypoints call scrubSessionTurnMarkerEnv BEFORE scrubSessionCliHomeEnv;
+  // clear any pane-inherited ATOMCODE_HOME before deleting BOTMUX / BOTMUX_SESSION_ID
+  // so `botmux restart` from inside a bot session cannot poison the fleet.
+  if (env.BOTMUX === '1' || env.BOTMUX_SESSION_ID) {
+    delete env.ATOMCODE_HOME;
+  }
   for (const key of SESSION_TURN_MARKER_ENV_KEYS) delete env[key];
 }
 
@@ -927,6 +1315,24 @@ export const CA_BUNDLE_ENV_KEYS = ['SSL_CERT_FILE'] as const;
  * TMPDIR from a shared tmux server. */
 export const SESSION_TEMP_ENV_KEYS = ['TMPDIR', 'TMP', 'TEMP'] as const;
 
+/** Antigravity OSC 7501 knobs. Excluded from BOTMUX_INJECTED_ENV_KEYS so
+ *  scrubTmuxServerGlobalEnv() and PANE_ENV_UNSET_CLAUSE never delete a user's
+ *  own tmux-server or rcfile exports on agy < 1.5.10, ACP, or non-botmux panes.
+ *  Stripped from the tmux client env so botmux never seeds them into a shared
+ *  server global, and forwarded per pane by buildBotmuxEnvAssignments when set. */
+export const ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS = [
+  'AGY_CLI_OSC7501',
+  'AGY_CLI_OSC7501_MESSAGES',
+] as const;
+
+/** AtomCode data-root pointer. Excluded from BOTMUX_INJECTED_ENV_KEYS so
+ *  scrubTmuxServerGlobalEnv() and PANE_ENV_UNSET_CLAUSE never delete a user's
+ *  own tmux-server or rcfile ATOMCODE_HOME export. Stripped from the tmux
+ *  client env so botmux never seeds an isolated per-bot ATOMCODE_HOME into a
+ *  shared server global, and forwarded per pane by buildBotmuxEnvAssignments
+ *  when set on childEnv. */
+export const ATOMCODE_HOME_TRANSPORT_ENV_KEYS = ['ATOMCODE_HOME'] as const;
+
 const TMUX_CLIENT_STRIP_KEYS: ReadonlySet<string> = new Set([
   ...BOTMUX_INJECTED_ENV_KEYS,
   ...REDACTED_CHILD_ENV_KEYS,
@@ -944,6 +1350,12 @@ const TMUX_CLIENT_STRIP_KEYS: ReadonlySet<string> = new Set([
   // Keep the daemon/session scratch path out of a newly-created shared tmux
   // server. Each botmux pane receives its own values via env(1) instead.
   ...SESSION_TEMP_ENV_KEYS,
+  // Keep botmux's per-pane Antigravity OSC 7501 settings out of a shared tmux
+  // server's global env without scrubbing user-owned server or rcfile values.
+  ...ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS,
+  // Keep per-bot isolated ATOMCODE_HOME out of a shared tmux server's global
+  // env without scrubbing user-owned server or rcfile values.
+  ...ATOMCODE_HOME_TRANSPORT_ENV_KEYS,
 ]);
 
 const TMUX_SERVER_GLOBAL_SCRUB_KEYS: ReadonlySet<string> = new Set([
@@ -1022,6 +1434,18 @@ export function redactChildEnv(
   const env: NodeJS.ProcessEnv = { ...base };
   for (const key of REDACTED_CHILD_ENV_KEYS) delete env[key];
   for (const key of additionalKeys) delete env[key];
+  // The customization store a native gateway hands its core is for prompt
+  // rendering, which only the core and its workers do; no CLI child reads it
+  // (it lacks the native mark the reader requires). Deleted here rather than
+  // listed above: that list is also every tmux pane's `unset` line, and panes
+  // never receive it anyway (the tmux client env drops every BOTMUX_* key).
+  delete env.BOTMUX_CORE_CUSTOMIZATION_DIR;
+  // The credential a native gateway shares with its core
+  // (core/native-gateway-credential.ts NATIVE_GATEWAY_CORE_CREDENTIAL_ENV). The
+  // core entry already removed it from its environment before any child
+  // existed; deleted here too, for the same reason and in the same way as the
+  // key above, so no CLI child can ever carry it.
+  delete env.BOTMUX_NATIVE_GATEWAY_CORE_CREDENTIAL;
   // Defense in depth for direct/PTY children and one-shot helpers. Long-lived
   // Botmux boundaries scrub this earlier, but old or externally launched
   // workers must not be able to pass the broken Trae hook contract onward.
@@ -1032,6 +1456,7 @@ export function redactChildEnv(
   // cannot break a supported configuration channel. Same implementation as the
   // daemon-boot / detached-restart strip so the two layers cannot drift.
   stripDashboardH5Env(env);
+  stripPeerForwardEnv(env);
   return env;
 }
 
@@ -1080,6 +1505,7 @@ export function scrubExternalMemberEnv(env: NodeJS.ProcessEnv): void {
   scrubClaudeSessionMarkerEnv(env);
   scrubWorkflowWorkerEnv(env);
   stripDashboardH5Env(env);
+  stripPeerForwardEnv(env);
   scrubInvokerTerminalEnv(env);
   scrubSessionTurnMarkerEnv(env);
   // String literal, not an import: this module is deliberately dependency-free
@@ -1087,4 +1513,17 @@ export function scrubExternalMemberEnv(env: NodeJS.ProcessEnv): void {
   // reason). A drift-guard test pins it to PM2_GRACEFUL_EXIT_CODE_ENV.
   delete env.BOTMUX_PM2_GRACEFUL_EXIT_CODE;
   env.TERM = 'xterm-256color';
+}
+
+/** Strict ByteCloud session boundary, applied after config/model env merges.
+ * Keep unrelated model and Lark channels. Never accept SDK store, token, actor,
+ * loader or git credential overrides from a caller. */
+export function scrubBytedcliBrokerEnv(env: NodeJS.ProcessEnv, preserveManagedGit = false): void {
+  for (const key of Object.keys(env)) {
+    if ((!preserveManagedGit && /^(GIT_ASKPASS|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+)$/.test(key))
+      || /^(BYTEDCLI_|BYTECLOUD_|CODEBASE_|BITSCLI_|BITS_|AIME_|AILY_|BOTMUX_IDENTITY_CLOUD_JWT_|BOTMUX_MEEGO_)/i.test(key)
+      || ['BOTMUX_AS', 'NODE_OPTIONS', 'NODE_PATH', 'BUN_OPTIONS', 'LD_PRELOAD', 'LD_LIBRARY_PATH',
+        'CLOUD_JWT', 'CODE_JWT', 'SSH_AUTH_SOCK', 'SSH_AGENT_PID', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_CONFIG_PARAMETERS',
+        'BOTS_CONFIG', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'MEEGO_HOME', 'MEEGO_TOKEN'].includes(key)) delete env[key];
+  }
 }

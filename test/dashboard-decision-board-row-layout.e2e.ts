@@ -22,7 +22,8 @@ const chatLinks = [
   { kind: 'chat', ref: 'oc_release', text: '发版群', url: 'https://example.test/chat/oc_release', chatCheck: 'verified' },
 ];
 const steward = { enabled: true, ready: true, chatId: 'oc_steward' };
-const counts = { decide: 0, active: 2, all: 2 };
+// 计数取得大一些：四个标签带四五位数时标签栏最宽，最能把整页撑出侧栏（真实看板用久了全部能到几百上千）。
+const counts = { decide: 1234, active: 5678, all: 99999 };
 const LIST = {
   ok: true, view: 'all', steward, counts, drafts: [], batches: [],
   items: [LONG_SEQ, SHORT_SEQ].map(seq => ({
@@ -31,7 +32,10 @@ const LIST = {
 };
 const detail = (seq: number) => ({
   ok: true, item: { ...item(seq, seq === LONG_SEQ ? LONG_STAGE : SHORT_STAGE), noChatReason: '管家自己处理' },
-  links: [], events: [], files: [], pendingDecisions: [], steward, drafts: [],
+  links: [], events: seq === SHORT_SEQ ? [
+    { id: 2, seq, at: NOW - 900_000, actor: 'steward', kind: 'receipt', text: '已把待拍板事项链接同步给 owner。', fileIds: [] },
+    { id: 1, seq, at: NOW - 1_500_000, actor: 'steward', kind: 'note', text: '已汇总发版影响和验证结果。', fileIds: [] },
+  ] : [], files: [], pendingDecisions: [], steward, drafts: [],
 });
 
 type Box = { left: number; right: number; top: number; width: number; height: number };
@@ -74,7 +78,7 @@ describe('decision board: a long free-text stage never squeezes the title', () =
           const seq = Number(new URLSearchParams(location.search).get('seq'));
           createRoot(document.getElementById('root')).render(seq
             ? <ItemDetailView appId="${APP}" seq={seq} />
-            : <BoardSummaryView route={{ appId: '${APP}', view: 'all' }} />);
+            : <BoardSummaryView route={{ appId: '${APP}', view: new URLSearchParams(location.search).get('view') ?? 'all' }} />);
         `,
       },
       bundle: true,
@@ -157,6 +161,24 @@ describe('decision board: a long free-text stage never squeezes the title', () =
     });
   }
 
+  it('detail timeline renders receipt and note as distinct event kinds in the sidebar', async () => {
+    await open(350, `?seq=${SHORT_SEQ}`, '.dboard-history .dboard-event:first-child');
+    const history = page.locator('.dboard-history');
+    const events = history.locator('.dboard-event');
+    expect(await events.count()).toBe(2);
+    const kindSpans = events.locator('.dboard-event-kind');
+    // 语义类型钉在 data-event-kind（持久化/线协议枚举）；不钉当前翻译措辞，
+    // 等价文案调整不应误红（仓库测试约束：不钉文案）。
+    expect(await kindSpans.evaluateAll(nodes => nodes.map(n => n.getAttribute('data-event-kind'))))
+      .toEqual(['receipt', 'note']);
+    const labels = await kindSpans.allTextContents();
+    expect(labels[0]?.trim().length).toBeGreaterThan(0);
+    expect(labels[1]?.trim().length).toBeGreaterThan(0);
+    expect(labels[0]?.trim()).not.toBe(labels[1]?.trim());
+    const screenshot = process.env.BOTMUX_TEST_BOARD_RECEIPT_SCREENSHOT;
+    if (screenshot) await history.screenshot({ path: screenshot });
+  });
+
   it('summary row: the title column is never narrower than the state column, and a long stage does not make the row taller', async () => {
     const failures: string[] = [];
     for (const width of VIEWPORT_WIDTHS) {
@@ -172,6 +194,26 @@ describe('decision board: a long free-text stage never squeezes the title', () =
       if (long.chip.truncated && long.chip.title !== long.chip.text) failures.push(`${width}: truncated chip has no full-text title (${long.chip.title})`);
       if (short.chip.truncated) failures.push(`${width}: short stage chip is truncated`);
       await page.close();
+    }
+    expect(failures).toEqual([]);
+  });
+
+  it('summary page: the four tabs and the overview stay inside the page at Feishu sidebar widths', async () => {
+    const failures: string[] = [];
+    for (const width of [350, 375]) {
+      for (const view of ['all', 'overview']) {
+        await open(width, `?view=${view}`, view === 'overview' ? '.dboard-ov-row >> nth=0' : 'a.dboard-row >> nth=0');
+        const over = await page.evaluate(() => {
+          const pageBox = document.querySelector('.dboard-page')!.getBoundingClientRect();
+          // 标签栏自己横向滚动：里面的标签超出栏宽是被裁掉的，不算撑出页面。
+          return Array.from(document.querySelectorAll('.dboard-page *'))
+            .filter(el => !el.closest('.dboard-tabs > *') && el.getBoundingClientRect().right > pageBox.right + 0.5)
+            .map(el => `${el.tagName.toLowerCase()}.${Array.from(el.classList).join('.')}`)
+            .concat(pageBox.right > window.innerWidth - 16 + 0.5 ? [`page right ${pageBox.right}`] : []);
+        });
+        if (over.length) failures.push(`${width} ${view}: ${[...new Set(over)].slice(0, 5).join(', ')}`);
+        await page.close();
+      }
     }
     expect(failures).toEqual([]);
   });

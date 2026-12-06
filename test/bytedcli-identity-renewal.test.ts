@@ -11,7 +11,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const renew = vi.fn();
-vi.mock('../src/services/bytedcli-auth.js', () => ({ renewBytedcliJwts: (openId: string) => renew(openId) }));
+vi.mock('../src/services/bytedcli-auth.js', () => ({
+  renewBytedcliJwts: (openId: string) => renew(openId),
+  // Bun rejects a missing named export eagerly, including transitive consumers
+  // loaded by cli-identity; the renewal test still owns the mocked renewal call.
+  bytedcliHomeFor: (openId: string) => join(dir, 'bytedcli-home', openId),
+  bytedcliLoginFingerprint: () => undefined,
+  bytedcliAccountBindingFingerprint: () => undefined,
+  parseEnvelope: () => null,
+  serializedCredentialWork: async (_openId: string, run: () => Promise<unknown>) => run(),
+}));
 
 const {
   trackBytedcliIdentityRenewal,
@@ -74,6 +83,19 @@ describe('bytedcli identity renewal', () => {
     expect(await renewExpiringBytedcliIdentities()).toBe(0);
     expect(renew).toHaveBeenCalledTimes(when === 'during' ? 1 : 0);
     expect(recallProvenIdentityContent(dir, SESSION, TURN, 'bytedcli')).not.toContain('must-not-publish');
+    expect(trackedBytedcliRenewalCount()).toBe(0);
+  });
+
+  it.each(['before', 'during'])('withholds renewed material when the person publication fence fails %s renewal', async when => {
+    const identity = publish(60, 60);
+    let admitted = when === 'during';
+    const validateBeforeWrite = vi.fn(() => admitted);
+    trackBytedcliIdentityRenewal({ sessionDataDir: dir, sessionId: SESSION, credentialOpenId: ALICE,
+      identity, validateBeforeWrite });
+    renew.mockImplementation(async () => { admitted = false; return { cloudJwt: 'person-fence-must-not-publish' }; });
+    expect(await renewExpiringBytedcliIdentities()).toBe(0);
+    expect(renew).toHaveBeenCalledTimes(when === 'during' ? 1 : 0);
+    expect(recallProvenIdentityContent(dir, SESSION, TURN, 'bytedcli')).not.toContain('person-fence-must-not-publish');
     expect(trackedBytedcliRenewalCount()).toBe(0);
   });
 
@@ -228,4 +250,19 @@ describe('bytedcli identity renewal', () => {
     expect(recallProvenIdentityContent(dir, SESSION, TURN, 'bytedcli')).toBeUndefined();
     expect(trackedBytedcliRenewalCount()).toBe(0);
   });
+});
+
+
+it('never exports an in-flight renewal after the strict fence is persisted', async () => {
+  const { persistBytedcliStrictSession } = await import('../src/core/bytedcli-strict-session.js');
+  publish(60, 60);
+  let release!: (value: any) => void;
+  renew.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+  const pending = renewExpiringBytedcliIdentities();
+  while (!release) await Promise.resolve();
+  persistBytedcliStrictSession(dir, SESSION);
+  release({ cloudJwt: 'late', codeJwt: 'late-code' });
+  expect(await pending).toBe(0);
+  expect(recallProvenIdentityContent(dir, SESSION, TURN, 'bytedcli')).toBeUndefined();
+  expect(trackedBytedcliRenewalCount()).toBe(0);
 });

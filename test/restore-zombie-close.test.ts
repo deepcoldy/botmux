@@ -45,6 +45,7 @@ const zmxSnapshot = vi.hoisted(() => ({
   unhealthySessions: [] as string[],
 }));
 const herdrProbe = vi.hoisted(() => ({ result: 'exists' as 'exists' | 'missing' | 'unknown' }));
+const zellijRestore = vi.hoisted(() => ({ resolution: { status: 'alive' } as any }));
 // Mutable bot-side wrapperCli for the wrapper-axis mismatch tests.
 const bot = vi.hoisted(() => ({
   cliId: 'claude-code' as import('../src/adapters/cli/types.js').CliId,
@@ -87,6 +88,11 @@ const transferState = vi.hoisted(() => ({
 vi.mock('../src/core/worker-pool.js', () => ({
   dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
   forkWorker: vi.fn(),
+  // These legacy restore controls keep capacity disabled. The real capacity
+  // journal/dispatch contract is exercised separately with real SQLite.
+  reconcileExecutionCapacityBeforeRestore: vi.fn(),
+  resumeExecutionCapacityQueue: vi.fn(),
+  settleOfflineReconciledQueuedActivation: vi.fn(),
   forkAdoptWorker: vi.fn(),
   // Faithful union: any isolation source (live bot flag or the session's frozen
   // decision) blocks adopt. Mirrors the real predicate for the restore test.
@@ -271,6 +277,10 @@ vi.mock('../src/core/session-discovery.js', () => ({
   adoptTargetLabel: vi.fn(() => 'target'),
 }));
 
+vi.mock('../src/core/zellij-adopt-discovery.js', () => ({
+  resolveZellijAdoptTargetForRestore: vi.fn(() => zellijRestore.resolution),
+}));
+
 vi.mock('../src/core/session-activity.js', () => ({
   announceSessionRow: vi.fn(),
   markSessionActivity: vi.fn(),
@@ -310,6 +320,7 @@ beforeEach(() => {
   zmxSnapshot.sessions = [];
   zmxSnapshot.unhealthySessions = [];
   herdrProbe.result = 'exists';
+  zellijRestore.resolution = { status: 'alive' };
   bot.cliId = 'claude-code';
   bot.cliRuntime = undefined;
   bot.cliPathOverride = undefined;
@@ -317,6 +328,7 @@ beforeEach(() => {
   bot.cliLaunchMode = undefined;
   vi.mocked(closeSession).mockClear();
   vi.mocked(forkWorker).mockClear();
+  vi.mocked(forkAdoptWorker).mockClear();
   vi.mocked(ensureOrdinaryTurnRecoveryAttached).mockClear();
   vi.mocked(ensureReadonlyTaskContinuationAttached).mockClear();
   vi.mocked(markReadonlyTaskContinuationInterruptedByRestart).mockClear();
@@ -345,6 +357,54 @@ function makeActivePersistentSession(rootMessageId: string, backendType: 'tmux' 
 }
 
 describe('restoreActiveSessions — recovery persistence isolation', () => {
+  it.each([false, true])('exposes an unregistered queued row without changing the ledger or its healthy neighbor (shared anchor %s)', async sharedAnchor => {
+    const broken = makeActivePersistentSession('om_restore_broken');
+    const healthy = makeActivePersistentSession(sharedAnchor ? broken.rootMessageId : 'om_restore_healthy');
+    const ledger = [{ dispatchId: 'dispatch-pending', turnId: 'turn-pending', state: 'prepared',
+      content: 'pending prompt', deliverySink: 'lark' }];
+    mutatePersistedSessionRow(tempDir, 'app_test', broken.sessionId, row => {
+      Object.assign(row, { cliId: 'codex-app', queued: true, codexAppDispatchLedger: ledger });
+    });
+    sessionStore.init('app_test');
+    const before = sessionStore.getSessionFresh(broken.sessionId);
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+    const events: unknown[] = [];
+    const off = dashboardEventBus.subscribe(event => events.push(event));
+    try {
+      await restoreActiveSessions(map);
+    } finally { off(); }
+
+    expect(map.get(sessionKey(healthy.rootMessageId, 'app_test'))?.session.sessionId).toBe(healthy.sessionId);
+    expect([...map.values()].some(ds => ds.session.sessionId === broken.sessionId)).toBe(false);
+    const durable = sessionStore.getSessionFresh(broken.sessionId);
+    expect(durable).toMatchObject({ status: 'active', queued: true, codexAppDispatchLedger: ledger });
+    expect(durable).not.toHaveProperty('restoreQuarantinedAt');
+    expect(durable).toEqual(before);
+    expect(events).toContainEqual({ type: 'session.spawned', body: {
+      session: expect.objectContaining({ sessionId: broken.sessionId, status: 'idle', restoreFailed: true, quarantined: false }),
+    } });
+    expect(vi.mocked(forkWorker).mock.calls.some(([ds]) => ds.session.sessionId === broken.sessionId)).toBe(false);
+    expect(events).not.toContainEqual(expect.objectContaining({ body: { session: expect.objectContaining({ sessionId: healthy.sessionId, restoreFailed: true }) } }));
+  });
+
+  it.each(['registered', 'closed'] as const)('does not report an unregistered restore failure if the row is now %s', async outcome => {
+    const original = makeActivePersistentSession('om_restore_race');
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+    vi.mocked(setActiveSessionSafe).mockImplementationOnce(async (registry, key, ds) => {
+      if (outcome === 'registered') registry.set(key, ds);
+      else sessionStore.closeSession(original.sessionId);
+      throw new Error('injected failure after owner decision');
+    });
+    const events: any[] = [];
+    const off = dashboardEventBus.subscribe(event => events.push(event));
+    try { await restoreActiveSessions(map); } finally { off(); }
+    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('injected failure'));
+    expect(events.some(event => event.body?.session?.restoreFailed)).toBe(false);
+    expect(sessionStore.getSessionFresh(original.sessionId)?.status).toBe(outcome === 'closed' ? 'closed' : 'active');
+  });
+
   it.each(['ordinary', 'readonly'] as const)('isolates a %s recovery attach failure and restores later sessions', async kind => {
     const broken = makeActivePersistentSession('om_recovery_broken');
     const healthy = makeActivePersistentSession('om_recovery_healthy');
@@ -1523,6 +1583,85 @@ describe('restoreActiveSessions — persistent-backend zombie-close decision', (
     expect(call).toBeDefined();
     expect(call![3]).toMatchObject({ memoryNoticeAudience: 'owner-only' });
     expect(call![3]?.reattachLiveBackend).toBeUndefined();
+  });
+
+  it('migrates a live legacy Zellij adopt pid to the current root and re-attaches', async () => {
+    probe.result = 'exists';
+    zellijRestore.resolution = {
+      status: 'migrated',
+      target: {
+        zellijSession: 'user-session', zellijPaneId: 'terminal_1',
+        cliPid: 300, cliId: 'traex', sessionId: 'sid-300', cwd: '/tmp/root',
+        paneCols: 120, paneRows: 40,
+      },
+    };
+    const s = makeActivePersistentSession('om_zellij_migrate_adopt');
+    s.title = 'Adopt: proj';
+    s.adoptedFrom = {
+      source: 'zellij', zellijSession: 'user-session', zellijPaneId: 'terminal_1',
+      originalCliPid: 301, sessionId: 'sid-301', cliId: 'traex', cwd: '/tmp/proj',
+    } as any;
+    sessionStore.updateSession(s);
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+
+    await restoreActiveSessions(map);
+
+    const persisted = sessionStore.getSession(s.sessionId)!;
+    expect(persisted.status).toBe('active');
+    expect(persisted.adoptedFrom).toMatchObject({
+      originalCliPid: 300, cliId: 'traex', sessionId: 'sid-300', cwd: '/tmp/root',
+      paneCols: 120, paneRows: 40,
+    });
+    expect(persisted.workingDir).toBe('/tmp/root');
+    expect(map.get(sessionKey('om_zellij_migrate_adopt', 'app_test'))).toBeDefined();
+    expect(forkAdoptWorker).toHaveBeenCalledWith(
+      expect.objectContaining({ adoptedFrom: expect.objectContaining({ originalCliPid: 300, sessionId: 'sid-300' }) }),
+      expect.objectContaining({ restoredFromMetadata: true }),
+    );
+  });
+
+  it('quarantines a live legacy Zellij adopt when re-resolution is inconclusive', async () => {
+    probe.result = 'exists';
+    zellijRestore.resolution = { status: 'unknown' };
+    const s = makeActivePersistentSession('om_zellij_unknown_adopt');
+    s.title = 'Adopt: proj';
+    s.adoptedFrom = {
+      source: 'zellij', zellijSession: 'user-session', zellijPaneId: 'terminal_1',
+      originalCliPid: 301, sessionId: 'sid-301', cliId: 'traex', cwd: '/tmp/proj',
+    } as any;
+    sessionStore.updateSession(s);
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+
+    await restoreActiveSessions(map);
+
+    const persisted = sessionStore.getSession(s.sessionId)!;
+    expect(persisted.status).toBe('active');
+    expect(persisted.restoreQuarantinedAt).toBeDefined();
+    expect(persisted.adoptedFrom?.originalCliPid).toBe(301);
+    expect(map.get(sessionKey('om_zellij_unknown_adopt', 'app_test'))).toBeUndefined();
+    expect(forkAdoptWorker).not.toHaveBeenCalled();
+    expect(closeSession).not.toHaveBeenCalledWith(s.sessionId);
+  });
+
+  it('closes a persisted Zellij adopt only when its target is actually missing', async () => {
+    probe.result = 'exists';
+    zellijRestore.resolution = { status: 'missing' };
+    const s = makeActivePersistentSession('om_zellij_missing_adopt');
+    s.title = 'Adopt: proj';
+    s.adoptedFrom = {
+      source: 'zellij', zellijSession: 'user-session', zellijPaneId: 'terminal_1',
+      originalCliPid: 301, sessionId: 'sid-301', cliId: 'traex', cwd: '/tmp/proj',
+    } as any;
+    sessionStore.updateSession(s);
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+
+    await restoreActiveSessions(map);
+
+    expect(sessionStore.getSession(s.sessionId)?.status).toBe('closed');
+    expect(forkAdoptWorker).not.toHaveBeenCalled();
   });
 
   // ── blocker #3d: a sandbox session persisted as adopt must be CONVERTED to a

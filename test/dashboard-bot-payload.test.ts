@@ -4,8 +4,51 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
 import { botDefaultsPayload, botSummaryPayload, brandMapByAppId, mergeBotOncallFields, sparseOverridesFromRawBotConfig, withConfiguredCliId } from '../src/dashboard/bot-payload.js';
+import { DEFAULT_SESSION_OWNER_REMINDER } from '../src/core/session-owner-reminder-config.js';
 
 describe('dashboard bot payload helpers', () => {
+  it('preserves whether visibility writes are pending, with unknown status for older daemons', () => {
+    const bot = { larkAppId: 'visibility-payload' };
+    for (const pending of [true, false]) {
+      expect(botDefaultsPayload(bot, { cardVisibilityWritePending: pending }).cardVisibilityWritePending).toBe(pending);
+    }
+    expect(botDefaultsPayload(bot, {}).cardVisibilityWritePending).toBeUndefined();
+  });
+  it('exposes whether command triggers and blocked users are customized without their contents', () => {
+    const bot = { larkAppId: 'demo-bot' };
+    const row = botDefaultsPayload(bot, { commandTriggersConfigured: true, blockedUsersConfigured: true,
+      commandTriggers: { commands: ['demo'] }, blockedUsers: ['demo-user'] });
+    expect(row).toMatchObject({ commandTriggersConfigured: true, blockedUsersConfigured: true });
+    expect(row).not.toHaveProperty('commandTriggers');
+    expect(row).not.toHaveProperty('blockedUsers');
+    const oldDaemon = botDefaultsPayload(bot, {});
+    expect({
+      commandTriggersConfigured: oldDaemon.commandTriggersConfigured,
+      blockedUsersConfigured: oldDaemon.blockedUsersConfigured,
+    }).toEqual({ commandTriggersConfigured: undefined, blockedUsersConfigured: undefined });
+    expect(botDefaultsPayload(bot, { commandTriggersConfigured: false, blockedUsersConfigured: false }))
+      .toMatchObject({ commandTriggersConfigured: false, blockedUsersConfigured: false });
+  });
+
+  it('keeps absent reaction settings distinct from explicit defaults and preserves offline values', () => {
+    const bot = { larkAppId: 'app' };
+    const wire = (row: ReturnType<typeof botDefaultsPayload>) => JSON.parse(JSON.stringify(row));
+    const legacy = wire(botDefaultsPayload(bot, { disableStreamingCard: true }));
+    expect(legacy).not.toHaveProperty('receivedReactionEmoji');
+    expect(legacy).not.toHaveProperty('doneReactionEmoji');
+    expect(wire(botDefaultsPayload(bot, { receivedReactionEmoji: null, doneReactionEmoji: 'THANKS' })))
+      .toMatchObject({ receivedReactionEmoji: null, doneReactionEmoji: 'THANKS' });
+    expect(wire(botDefaultsPayload(bot, sparseOverridesFromRawBotConfig({ doneReactionEmoji: 'THANKS' }))))
+      .toMatchObject({ receivedReactionEmoji: null, doneReactionEmoji: 'THANKS' });
+  });
+
+  it('preserves valid owner reminders for offline bots and degrades missing or malformed values to null', () => {
+    const saved = { ...DEFAULT_SESSION_OWNER_REMINDER, enabled: true };
+    expect(sparseOverridesFromRawBotConfig({ sessionOwnerReminder: saved }).sessionOwnerReminder).toEqual(saved);
+    expect(sparseOverridesFromRawBotConfig({}).sessionOwnerReminder).toBeNull();
+    expect(sparseOverridesFromRawBotConfig({ sessionOwnerReminder: { enabled: true } }).sessionOwnerReminder).toBeNull();
+  });
+
   it.each([
     [false, false],
     [true, true],
@@ -22,6 +65,22 @@ describe('dashboard bot payload helpers', () => {
     expect(payload.larkToolBinding).toBe(false);
     expect(raw).toEqual(before);
   });
+  it('preserves saved suppressResumeSuccessNotice in offline sparse recovery', () => {
+    // 复审 R2 阻断：sparseOverridesFromRawBotConfig 的显式字段表漏了该键，
+    // daemon 离线/稀疏聚合行把已保存的静默开关显示成默认关闭。
+    const overrides = sparseOverridesFromRawBotConfig({ suppressResumeSuccessNotice: true });
+    expect(overrides.suppressResumeSuccessNotice).toBe(true);
+    const row = botDefaultsPayload({ larkAppId: 'app' }, overrides);
+    expect(row.suppressResumeSuccessNotice).toBe(true);
+
+    const explicitOff = sparseOverridesFromRawBotConfig({ suppressResumeSuccessNotice: false });
+    expect(explicitOff.suppressResumeSuccessNotice).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, explicitOff).suppressResumeSuccessNotice).toBe(false);
+
+    expect(sparseOverridesFromRawBotConfig({}).suppressResumeSuccessNotice).toBeUndefined();
+    expect(botDefaultsPayload({ larkAppId: 'app' }, {}).suppressResumeSuccessNotice).toBe(false);
+  });
+
   it('exposes folded layout as default-on and preserves explicit classic layout', () => {
     expect(botDefaultsPayload({ larkAppId: 'app' }, {}).streamingCardFoldedLayout).toBe(true);
     expect(botDefaultsPayload({ larkAppId: 'app' }, { streamingCardFoldedLayout: false }).streamingCardFoldedLayout).toBe(false);
@@ -77,9 +136,9 @@ describe('dashboard bot payload helpers', () => {
       'defaultOncall', 'defaultWorkingDir', 'defaultWorkingDirAutoWorktree',
       'autoboundChatCount', 'brandLabel',
       'sandbox', 'sandboxPaths', 'readIsolationSupported', 'backendType', 'defaultBackendType',
-      'usageDisplay', 'usageSupported',
+      'usageDisplay', 'showUsageQuota', 'usageSupported',
       'disableStreamingCard', 'hiddenStreamingCardButtons', 'pinStreamingCard', 'silentTurnReactions',
-      'codexAppCleanInput', 'codexBrowser', 'codexBrowserAutoApproveOrigins', 'writableTerminalLinkInCard', 'goalStatusCard', 'privateCard',
+      'codexAppCleanInput', 'codexBrowser', 'codexBrowserAutoApproveOrigins', 'writableTerminalLinkInCard', 'goalStatusCard', 'followUpReply', 'foldBackgroundUpdates', 'privateCard',
       'cotEnabled', 'replyCardShowTools', 'senderTag', 'senderTagHideEmail', 'overloadAlert', 'botToBotSameDir', 'autoInviteOwnerOnGroupAdd', 'quotaFallbackBot',
       'autoStartOnGroupJoin', 'autoStartOnGroupJoinPrompt', 'autoStartOnGroupJoinSeed', 'autoStartOnGroupJoinSeedDefault',
       'groupJoinCommandEnabled', 'groupJoinCommand',
@@ -87,15 +146,15 @@ describe('dashboard bot payload helpers', () => {
       'summaryRange', 'summaryMemory', 'summaryMemoryPath',
       'regularGroupReplyMode', 'regularGroupMentionMode', 'docSubscribeDefaultMode',
       'substituteMode', 'feedback', 'replyStyle', 'askOptionLayout',
-      'restrictGrantCommands', 'autoGrantRequestCards', 'p2pOpen', 'scheduleCreateByTalkers', 'grantRequestToOwnerDm',
+      'restrictGrantCommands', 'autoGrantRequestCards', 'p2pOpen', 'scheduleCreateByTalkers', 'workflowAutoApproveHumanGates', 'autoApprovePermissionRequests', 'grantRequestToOwnerDm',
       'grantDefaultDurationMs', 'messageQuotaDefaultLimit', 'p2pMode',
       'envelopeInjection', 'replyDelivery', 'replyDeliveryDefault', 'replyDeliverySupported', 'codexAuthSync', 'triggerUserAuth',
       'skillInjection', 'skillInjectionDefault', 'skillInjectionSupport',
       'maxLiveWorkers', 'idleSuspendMinutes', 'logicalSessionCount', 'residentSessionCount', 'dormantSessionCount',
       'nativeSubagentRuntime',
       'sessionOwnerReminder',
-      'startupCommands', 'customPassthroughCommands', 'canTalkDaemonCommands', 'launchShell', 'env', 'envKeys', 'envPolicy',
-      'riff', 'skills', 'herdr',
+      'startupCommands', 'customPassthroughCommands', 'disabledPassthroughCommands', 'canTalkDaemonCommands', 'launchShell', 'env', 'envKeys', 'envPolicy',
+      'riff', 'skills', 'herdr', 'taskRouting',
     ];
     expect(Object.keys(row)).toEqual(expect.arrayContaining(editableFields));
   });
@@ -106,6 +165,15 @@ describe('dashboard bot payload helpers', () => {
     // 旧 daemon 不回 oncallChatCount：不能补成 0（会被读成「已全部解绑」），也不能拿累计数顶上。
     expect(botDefaultsPayload({ larkAppId: 'app' }, { autoboundChatCount: 1052 }))
       .toMatchObject({ autoboundChatCount: 1052, oncallChatCount: null });
+  });
+
+  it('defaults foldBackgroundUpdates to false, passes true through, rejects non-booleans, and preserves it for offline bots', () => {
+    expect(botDefaultsPayload({ larkAppId: 'app' }, {}).foldBackgroundUpdates).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { foldBackgroundUpdates: true }).foldBackgroundUpdates).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { foldBackgroundUpdates: 'true' }).foldBackgroundUpdates).toBe(false);
+    expect(sparseOverridesFromRawBotConfig({ foldBackgroundUpdates: true }).foldBackgroundUpdates).toBe(true);
+    expect(sparseOverridesFromRawBotConfig({ foldBackgroundUpdates: false }).foldBackgroundUpdates).toBe(false);
+    expect(sparseOverridesFromRawBotConfig({}).foldBackgroundUpdates).toBeUndefined();
   });
 
   it('passes the shared-bot sandbox advice inputs through, degrading missing/malformed values to null', () => {
@@ -143,6 +211,13 @@ describe('dashboard bot payload helpers', () => {
     expect(botDefaultsPayload({ larkAppId: 'app' }, {})).toMatchObject({ herdr: null });
     expect(botDefaultsPayload({ larkAppId: 'app' }, { herdr: null })).toMatchObject({ herdr: null });
     expect(botDefaultsPayload({ larkAppId: 'app' }, { herdr: ['split'] })).toMatchObject({ herdr: null });
+  });
+
+  it('round-trips the task-routing profile for the participation switch and drops malformed edits', () => {
+    const taskRouting = { enabled: true, costTier: 'low', strengths: '小修', limitations: '不做迁移' };
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { taskRouting }).taskRouting).toEqual(taskRouting);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, {}).taskRouting).toBeNull();
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { taskRouting: { enabled: true, costTier: 'ultra' } }).taskRouting).toBeNull();
   });
 
   it('keeps stored env names and env policy across a page refresh (values stay write-only)', () => {
@@ -357,22 +432,27 @@ describe('dashboard bot payload helpers', () => {
     // 上游 IPC 给的是 space-joined 字符串 → 原样带出供 Dashboard 输入框回填。
     expect(botDefaultsPayload(daemon, {
       customPassthroughCommands: '/goal /export',
+      disabledPassthroughCommands: '/usage /diff',
       canTalkDaemonCommands: '/status /help',
     })).toMatchObject({
       customPassthroughCommands: '/goal /export',
+      disabledPassthroughCommands: '/usage /diff',
       canTalkDaemonCommands: '/status /help',
     });
     // 缺省（未配置）→ 空串，输入框显示 placeholder，不会渲染成 undefined。
     expect(botDefaultsPayload(daemon, {})).toMatchObject({
       customPassthroughCommands: '',
+      disabledPassthroughCommands: '',
       canTalkDaemonCommands: '',
     });
     // 非字符串（异常上游）→ 兜底空串，绝不把对象/数组塞进输入框。
     expect(botDefaultsPayload(daemon, {
       customPassthroughCommands: ['/goal'] as any,
+      disabledPassthroughCommands: ['/usage'] as any,
       canTalkDaemonCommands: 42 as any,
     })).toMatchObject({
       customPassthroughCommands: '',
+      disabledPassthroughCommands: '',
       canTalkDaemonCommands: '',
     });
   });
@@ -429,13 +509,15 @@ describe('dashboard bot payload helpers', () => {
       .toMatchObject({ pinStreamingCard: false });
   });
 
-  it('projects hook envelope injection so the dashboard preserves it after refresh', () => {
+  it('projects read-only hook envelope compatibility field as auto across all daemon payloads', () => {
     const daemon = { larkAppId: 'app_claude', botName: 'Claude', cliId: 'claude-code' };
-    expect(botDefaultsPayload(daemon, {})).toMatchObject({ envelopeInjection: 'off' });
+    expect(botDefaultsPayload(daemon, {})).toMatchObject({ envelopeInjection: 'auto' });
     expect(botDefaultsPayload(daemon, { envelopeInjection: 'auto' }))
       .toMatchObject({ envelopeInjection: 'auto' });
+    expect(botDefaultsPayload(daemon, { envelopeInjection: 'off' }))
+      .toMatchObject({ envelopeInjection: 'auto' });
     expect(botDefaultsPayload(daemon, { envelopeInjection: 'invalid' }))
-      .toMatchObject({ envelopeInjection: 'off' });
+      .toMatchObject({ envelopeInjection: 'auto' });
   });
 
   it('projects reply delivery effective value + CLI default + CLI support so the dashboard toggle survives refresh', () => {
@@ -461,6 +543,14 @@ describe('dashboard bot payload helpers', () => {
     // Legacy boolean projects to 'off'.
     expect(botDefaultsPayload(daemon, { showUsageInCardFooter: false }))
       .toMatchObject({ usageDisplay: 'off' });
+    // showUsageQuota defaults to true; only explicit false disables.
+    expect(botDefaultsPayload(daemon, {})).toMatchObject({ showUsageQuota: true });
+    expect(botDefaultsPayload(daemon, { showUsageQuota: false })).toMatchObject({ showUsageQuota: false });
+    expect(botDefaultsPayload(daemon, { usageSupported: true, usageQuotaSupported: false }))
+      .toMatchObject({ usageSupported: true, usageQuotaSupported: false });
+    expect(botDefaultsPayload(daemon, { usageSupported: false, usageQuotaSupported: true }))
+      .toMatchObject({ usageSupported: false, usageQuotaSupported: true });
+    expect(botDefaultsPayload(daemon, { usageSupported: true }).usageQuotaSupported).toBeUndefined();
   });
 
   it('projects sandboxPaths three tiers, defaulting to null when absent or malformed', () => {

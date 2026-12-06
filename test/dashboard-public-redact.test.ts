@@ -679,6 +679,14 @@ describe('redactSettingsForPublic', () => {
     expect(JSON.stringify(out)).not.toMatch(/oc_secret|on_controller/);
   });
 
+  it('hides per-initiator execution-limit identities from tokenless settings', () => {
+    const out = redactSettingsForPublic({ publicReadOnly: true,
+      executionConcurrency: { enabled: true, perInitiator: { ou_private_creator: 1 } } }) as any;
+    expect(out.publicReadOnly).toBe(true);
+    expect(out.executionConcurrency).toBeUndefined();
+    expect(JSON.stringify(out)).not.toContain('ou_private_creator');
+  });
+
   it('removes the complete notifier snapshot from tokenless settings', () => {
     const settings = {
       publicReadOnly: true,
@@ -719,6 +727,21 @@ describe('redactSettingsForPublic', () => {
     expect(JSON.stringify(out)).not.toContain('/Users/alice/private-repo');
     expect(settings.codexNotifier.botOptions[0].recipientHint).toBe('a***@example.com');
     expect(settings.codexNotifier.lastError).not.toBeNull();
+  });
+
+  it('hides task-routing policy and matcher configuration from tokenless settings', () => {
+    const settings = {
+      publicReadOnly: true,
+      taskRouting: {
+        enabled: true,
+        policy: 'private routing policy',
+        matcher: { mode: 'bot', botAppId: 'cli_private_judge' },
+      },
+    };
+    const out = redactSettingsForPublic(settings) as any;
+    expect(out).toEqual({ publicReadOnly: true });
+    expect(JSON.stringify(out)).not.toMatch(/private routing policy|cli_private_judge/);
+    expect(settings.taskRouting.policy).toBe('private routing policy');
   });
 
   it('tolerates missing or malformed settings shapes', () => {
@@ -768,5 +791,42 @@ describe('redactSettingsForPublic', () => {
       hostOverloadAlert: { enabled: true, targetBotAppId: 'cli_notify' },
     }) as any;
     expect(out).toEqual({ publicReadOnly: false });
+  });
+
+  it('projects only boolean/count queued-activation metadata without leaking tokens or buffered prompts', async () => {
+    const { queuedActivationRowFields } = await import('../src/core/dashboard-rows.js');
+    const rowFields = queuedActivationRowFields({
+      queuedActivationPending: true,
+      queuedActivationTail: [{
+        id: 't1',
+        order: 1,
+        userPrompt: 'SECRET_USER_PROMPT_PAYLOAD',
+        cliInput: { content: 'SECRET_CLI_INPUT_PAYLOAD' },
+        turnId: 'om_secret_turn',
+      }],
+    });
+    expect(rowFields).toEqual({ queuedActivationPending: true, queuedActivationTailCount: 1 });
+    const redacted = redactSessionsForPublic([{
+      sessionId: 's-act',
+      status: 'idle',
+      queued: false,
+      ...rowFields,
+    }]) as any[];
+    expect(redacted[0]).toMatchObject({
+      sessionId: 's-act',
+      queuedActivationPending: true,
+      queuedActivationTailCount: 1,
+    });
+    expect(JSON.stringify(redacted)).not.toContain('SECRET_USER_PROMPT_PAYLOAD');
+    expect(JSON.stringify(redacted)).not.toContain('SECRET_CLI_INPUT_PAYLOAD');
+
+    const clearedPatch = redactSessionEventForPublic('session.update', {
+      sessionId: 's-act',
+      patch: { queuedActivationPending: null, queuedActivationTailCount: null },
+    }) as any;
+    expect(clearedPatch.patch).toEqual({
+      queuedActivationPending: null,
+      queuedActivationTailCount: null,
+    });
   });
 });

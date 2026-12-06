@@ -17,6 +17,7 @@ import {
   mergeQueuedCodexAppTurn,
 } from '../src/core/session-create.js';
 import { registerBot } from '../src/bot-registry.js';
+import { buildCodexAppTurnStartParams, parseCodexVersion } from '../src/adapters/cli/codex-app-turn.js';
 import { t } from '../src/i18n/index.js';
 
 describe('Codex App clean prompt sidecar', () => {
@@ -50,6 +51,10 @@ describe('Codex App clean prompt sidecar', () => {
     expect(built.codexAppInput?.additionalContext?.botmux_attachments.value).toContain('/tmp/data.csv');
     expect(built.codexAppInput?.additionalContext?.botmux_available_bots.value).toContain('ou_peer');
     expect(built.codexAppInput?.localImages).toEqual([{ path: '/tmp/a.jpg', detail: 'original' }]);
+    expect(built.attachments).toEqual([
+      { type: 'image', path: '/tmp/a.jpg', name: 'a.jpg' },
+      { type: 'file', path: '/tmp/data.csv', name: 'data.csv' },
+    ]);
   });
 
   it('keeps mentioned bots separate while collapsing a large available-bot roster as untrusted context', () => {
@@ -171,7 +176,7 @@ describe('Codex App clean prompt sidecar', () => {
     expect(built.content).not.toContain('<chat_mode>');
   });
 
-  it('builds the same split for a follow-up and excludes the legacy reminder from hidden context', () => {
+  it('builds the same split for a follow-up and excludes the legacy reminder and static formatting from hidden context', () => {
     const built = buildFollowUpCliInput('继续看一下', 'sid-2', {
       cliId: 'codex-app',
       attachments: [{ type: 'file', path: '/tmp/readme.md', name: 'readme.md' }],
@@ -180,16 +185,50 @@ describe('Codex App clean prompt sidecar', () => {
       locale: 'zh',
     });
     expect(built.content).toContain('<botmux_reminder>');
+    expect(built.content).not.toContain('<botmux_formatting>');
     expect(built.codexAppInput?.text).toBe('继续看一下');
     expect(JSON.stringify(built.codexAppInput?.additionalContext)).not.toContain('botmux_reminder');
-    expect(built.codexAppInput?.additionalContext?.botmux_formatting).toEqual({
-      kind: 'application',
-      value: expect.stringContaining('<botmux_formatting>'),
-    });
-    expect(built.codexAppInput?.additionalContext?.botmux_formatting.value).toContain(
-      t('ai.followup.feishu_safe_emphasis', undefined, 'zh'),
-    );
+    expect(built.codexAppInput?.additionalContext?.botmux_formatting).toBeUndefined();
     expect(built.codexAppInput?.additionalContext?.botmux_attachments.value).toContain('/tmp/readme.md');
+  });
+
+  it('injects no formatting block for codex-app follow-ups even when hideLocalAddresses is enabled (#4068 rule removed)', () => {
+    registerBot({
+      larkAppId: 'hide-local-codex-app',
+      larkAppSecret: 's',
+      cliId: 'codex-app',
+      hideLocalAddresses: true,
+    });
+    const built = buildFollowUpCliInput('继续看一下', 'sid-hide-local', {
+      cliId: 'codex-app',
+      larkAppId: 'hide-local-codex-app',
+      chatId: 'oc_chat',
+      locale: 'zh',
+    });
+    // The prompt-based local-address rule was removed by maintainer decision;
+    // codex-app declares the safe-emphasis line once in its runner developer
+    // instructions, and ordinary follow-ups carry no botmux_formatting block.
+    expect(built.content).not.toContain('<botmux_formatting>');
+    expect(built.codexAppInput?.additionalContext?.botmux_formatting).toBeUndefined();
+    const formattingJson = JSON.stringify(built.codexAppInput?.additionalContext ?? {});
+    expect(formattingJson).not.toContain('无法访问开发机文件或本机服务');
+    expect(formattingJson).not.toContain('回复里不要放开发机路径');
+  });
+
+  it('carries the attention prohibition into actual turn/start application context', () => {
+    const built = buildFollowUpCliInput('需要人工授权', 'sid-attention-policy', {
+      cliId: 'codex-app', locale: 'zh', attentionSendSupported: false,
+    });
+    const structured = buildCodexAppTurnStartParams({
+      threadId: 'thr-attention', cwd: '/tmp/work', legacyContent: built.content,
+      codexAppInput: built.codexAppInput!, codexVersion: parseCodexVersion('codex-cli 0.135.0'),
+    });
+    expect(structured.structured).toBe(true);
+    expect(structured.params.additionalContext?.botmux_attention_policy).toEqual({
+      kind: 'application',
+      value: `<botmux_reminder>${t('ai.followup.attention_unsupported', undefined, 'zh')}</botmux_reminder>`,
+    });
+    expect(structured.params.input).toEqual([{ type: 'text', text: '需要人工授权', text_elements: [] }]);
   });
 
   it('omits the reply reminder for silent turns (group secretary) but keeps the rest', () => {

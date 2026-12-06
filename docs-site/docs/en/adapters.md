@@ -54,6 +54,9 @@ The table lists the built-in adapters. "Default command" is the executable botmu
 | `reasonix` | Reasonix | `reasonix` | local process | ✅ |
 | `zcode` | ZCode | `zcode` | local process | ✅ |
 | `doubao` | Doubao CLI (see [Doubao guide](https://github.com/deepcoldy/botmux/blob/master/docs/doubao.en.md)) | `doubao` | local process | ✅ |
+| `nca` | NCA | `nca` | local process | ✅ |
+| `atomcode` | AtomCode (via long-lived `atomcode acp` runner) | `atomcode` | local process | ✅ |
+| `codebuddy` | CodeBuddy Code (npm `@tencent-ai/codebuddy-code`) | `codebuddy` | local process | ✅ |
 | `pi` | Pi | `pi` | local process | ✅ |
 | `oh-my-pi` | Oh My Pi (Pi fork) | `omp` | local process | ✅ |
 | `aiden` | Aiden (native agent) | `aiden` | local process | |
@@ -140,6 +143,44 @@ Follow each gateway team's published docs for the actual script. MTR is communit
 
 > Debugging a wrapper: find the `Spawning fresh CLI:` line in `botmux logs`, copy the full command and run it by hand in a terminal. That usually shows whether it's permissions, arguments or sign-in.
 
+### Cursor Agent Local with a custom model API
+
+If you have access to Cursor Agent Local, use `cliId: "cursor"` and point `cliPathOverride` at an executable launcher. This example targets a local OpenAI-compatible gateway and was verified with `cursor-agent-local` version `2026.11.22-e9042b2`. It requires the separate Agent Local executable.
+
+```sh
+#!/bin/sh
+set -eu
+export CURSOR_LOCAL_AGENT_BASE_URL="http://127.0.0.1:8080/v1"
+: "${CURSOR_LOCAL_AGENT_API_KEY:?Set a scoped local gateway token in the launcher environment}"
+export CURSOR_LOCAL_AGENT_API_KEY
+export CURSOR_CONFIG_DIR="$HOME/.cursor"
+export CURSOR_DATA_DIR="$HOME/.cursor"
+exec /path/to/cursor-agent-local --authless --disable-auto-update "$@"
+```
+
+Keep upstream provider keys in the gateway. Pass only a scoped local gateway token to the launcher through your service's secret configuration. If a [strict process environment](/en/bots-json#strict-env) filters that environment, allow `CURSOR_LOCAL_AGENT_API_KEY`. For Chat Completions, the gateway must serve `GET /v1/models` and streaming `POST /v1/chat/completions`. Workspace tools require streaming tool calls.
+
+```json
+{
+  "cliId": "cursor",
+  "cliPathOverride": "/path/to/cursor-local-launcher",
+  "model": "gateway-model",
+  "customModels": ["gateway-model"]
+}
+```
+
+Set `model` to an ID the gateway advertises. Use `customModels` to add gateway IDs to the Feishu picker. The gateway decides which models are accepted.
+
+**Image attachments.** Botmux passes the local file path to Cursor. With Agent Local `2026.11.22-e9042b2` using Chat Completions, a successful `Read` of a PNG can appear in the next request as the text-only tool result `Read image file: <path>`. If that path is the only representation of the attachment, the request gives even a vision-capable model no pixels to read.
+
+To check your setup, attach a PNG with a random test code visible only in the image to the first message of a new session. Ask the bot to use `Read` and transcribe the code. If you inspect Chat Completions traffic, check the request immediately after `Read` for an `image_url` part carrying that image.
+
+If your gateway receives only the path, you can attach the image directly in Cursor from an existing tmux session. In the Cursor composer, type your request followed by a space, paste the quoted absolute path to a PNG on the machine running Cursor (for example, `"/path/to/screenshot.png"`), then press Enter. With the tested build, this sends an `image_url` in the user message. If you only have access to Feishu, paste the relevant text or describe the visual details there.
+
+If your gateway and model support images in Anthropic Messages tool results, the tested build can also send PNG data over that protocol. Use a base URL ending in `/v1` and serve streaming `POST /v1/messages`. In `GET /v1/models`, advertise `api_types: ["anthropic_messages"]` for the model set in `bots.json`. Agent Local sends the configured gateway token as a bearer token for model discovery and in `x-api-key` for Messages. In a new session, repeat the test with a different code and check for an `image` block in `tool_result.content`.
+
+Botmux reads Cursor transcripts from the daemon user's `~/.cursor`. Run the launcher as the same service account and keep the data directory there. If Linux process protection prevents Botmux from discovering the transcript, the tested build supports `CURSOR_AGENT_ALLOW_PROCESS_INSPECTION=1` in the launcher. This permits same-user process inspection. Enable it only if needed and use a dedicated service account.
+
 ## Codex-compatible distributions
 
 If you run a separately released distribution that is **strictly compatible with Codex**, use `cliId: "codex"` plus `cliRuntime`: `cliId` selects the Codex protocol adapter and `cliRuntime` names the binary that actually runs. It reuses model args, session resume, idle detection and Codex RPC, without being version-checked as official Codex.
@@ -151,6 +192,10 @@ In the Dashboard, switch "Codex Runtime" to "Custom Compatible" and fill in the 
 ![Configuring a Codex-compatible distribution in the Dashboard](/img/codex-compatible-runtime-dashboard.png)
 
 For all fields and update sources see [the Codex-compatible distributions section of `bots.json`](/en/bots-json#codex-runtime). The older `cliPathOverride` setup keeps working, but it does not turn on Codex RPC features that require an explicit compatibility declaration.
+
+### Codex multi-account instance pools {#codex-instances}
+
+One bot can use `codexInstancePool` to configure multiple Codex login homes and assign them to ordinary new sessions with static weights. Follow-up messages, retries, and cold restores keep the saved instance instead of drawing again. See [Session-level Codex instances](https://github.com/deepcoldy/botmux/blob/master/docs/codex-instances.md) (Chinese) for configuration limits, initialization and login commands, and recovery semantics.
 
 ## API / remote adapters {#remote-agents}
 
@@ -248,7 +293,7 @@ Remote Runner connects any remote agent platform over a JSONL protocol. botmux s
 
 ### Using the newly added CLIs {#new-clis}
 
-Grok Build, Reasonix, OpenCode 2, DeepSeek Harness (dsh / dsh-tui), MiniMax Code (mcode), MiMoCode, CodeM, ZCode and Doubao are all built-in adapters with no extra switch. Turning one on works like switching to any other CLI (see [Switching a bot's CLI](#switching-a-bots-cli) above): install the command and log in under the daemon's system user, then set the bot's `cliId` to the value below.
+Grok Build, Reasonix, OpenCode 2, DeepSeek Harness (dsh / dsh-tui), MiniMax Code (mcode), MiMoCode, CodeM, ZCode, Doubao, NCA, AtomCode and CodeBuddy Code are all built-in adapters with no extra switch. Turning one on works like switching to any other CLI (see [Switching a bot's CLI](#switching-a-bots-cli) above): install the command and log in under the daemon's system user, then set the bot's `cliId` to the value below.
 
 | CLI | `cliId` | Default command |
 |---|---|---|
@@ -261,6 +306,9 @@ Grok Build, Reasonix, OpenCode 2, DeepSeek Harness (dsh / dsh-tui), MiniMax Code
 | CodeM | `codem` | `codem` |
 | ZCode | `zcode` | `zcode` |
 | Doubao | `doubao` | `doubao` |
+| NCA | `nca` | `nca` |
+| AtomCode | `atomcode` | `atomcode` |
+| CodeBuddy Code | `codebuddy` | `codebuddy` |
 
 **Forge × TraeX**: to start TraeX through Forge, pick **Forge x TraeX** in the CLI menu of `botmux setup` or the Dashboard, or write `"cliId": "traex", "cliLaunchMode": "forge-traex"` in `bots.json`. botmux then launches `forge run --agent traex --agent-args ...`, so `forge` must be on PATH. This launch mode only works with `cliId: "traex"` and can't be combined with `wrapperCli`, `cliRuntime`, `cliPathOverride`, the file sandbox or `readIsolation`; such configs are rejected.
 
@@ -340,7 +388,10 @@ To add community plugins or switch model providers, edit that profile's `cordis.
 **Other points:**
 
 - `DSH_HOME` can only be set in the daemon's environment; a per-bot `env.DSH_HOME` is rejected to avoid split profile paths.
-- Session logs go to `$DSH_HOME/sessions/botmux/`. Turns within one runner share context; after a daemon restart a new session starts without the old context.
+- Cold recovery requires native SDK `session/resume` (verified with DSH `0.2.1-rc.2`). Run `dsh sdk --dump-default-config` to initialize the official SDK profile, then set the bot's `dshProfile` to `"sdk"`. Model routing and authentication remain native DSH configuration. Botmux recognizes the `@deepseek-ai/dsh-sdk-app` bundle without installing legacy SDK plugins or rewriting the profile.
+- Each Botmux session has a stable native DSH identity: a persisted `cliSessionId` takes precedence, otherwise the initial identity derives from the Botmux session UUID. A cold start restores exactly that conversation before accepting input and does not replay old replies. Native storage follows `session-persistence-jsonl.root`: the official SDK defaults to `$DSH_HOME/sessions/`; older profiles may use the injected `DSH_SESSION_ROOT`.
+- Recovery applies Botmux's currently selected workspace through the native working-directory API, including when DSH previously changed its directory internally. Failed verification or synchronization prevents new input from executing in the old project.
+- If the first process exits before submitting its first prompt, a retry can start the conversation under its original derived ID. Botmux requires a local marker proving no prompt was attempted and an exact SDK “not found” response. Existing histories that are missing, corrupt, or occupied, and SDKs that lack recovery support, fail explicitly. Older histories with unrecorded random IDs need a new Topic. Keep the native records for reference.
 - For the full-screen TUI instead of the runner: keep `cliId: "dsh"` and set `dshRuntime: "tui"` (also switchable in the Dashboard). It then launches the `dsh-tui` command; the model comes from the TUI's own config and `/model`, and the TUI's state lives in `~/.dsh-tui`.
 - When the model calls `ask_user_question`, a Lark question card pops up. In TUI mode Lark is tried first, and questions a card can't represent fall back to the native TUI. To turn the bridge off, set `BOTMUX_DSH_ASK_BRIDGE=0` and restart the session.
 
@@ -376,6 +427,31 @@ or disable it for the botmux process only:
 MIRCLI_AUTO_START_MIRAMCP=0 botmux start
 ```
 
+### AtomCode
+
+Install and configure the local `atomcode` CLI under the account running the BotMux daemon (for example via `atomcode login` or `~/.atomcode/config.toml`). Then choose AtomCode in Setup (option `37`) or set `cliId: "atomcode"`.
+
+- **Protocol and resume**: BotMux drives `atomcode --no-telemetry acp` through the long-lived `atomcode-runner`, persists the native ACP session ID after `session/new`, and restores subsequent turns via `session/resume`. Local terminal handoff runs `atomcode resume <id>`.
+- **Models and reasoning effort**: Model choices are detected dynamically from `[models.*]` and `[providers.*]` in `~/.atomcode/config.toml` (or `$ATOMCODE_HOME/config.toml`). Reasoning effort supports AtomCode ACP's `high` and `max` tiers (leave unset for AtomCode's default).
+- **Permissions and interactive forms**: When `disableCliBypass: true`, ACP `session/request_permission` and `elicitation/create` requests bridge to interactive Lark cards, and any configured turn execution budget pauses while waiting for a human answer.
+- **Compaction and workflows**: Supports the Lark card `/compact` button and `workflows/v3` execution nodes.
+
+### CodeBuddy Code {#codebuddy}
+
+Install CodeBuddy Code under the account running the BotMux daemon (`npm i -g @tencent-ai/codebuddy-code`), run `codebuddy` once in a terminal to sign in (or give the daemon environment a `CODEBUDDY_API_KEY` as described in the CodeBuddy docs), then choose CodeBuddy in Setup (option `38`) or set `cliId: "codebuddy"`. In Lark, `/cli codebuddy` or `/cli cbc` switches a session that has not started yet. PTY and tmux sessions have been tested with CodeBuddy Code 2.188.0.
+
+- **Sessions and resume**: a new session pins CodeBuddy's session ID to the BotMux session ID with `--session-id`, and resume uses `--resume` on that exact session. The local-terminal resume command is `codebuddy --resume <id>`. Transcripts live under `~/.codebuddy/projects/` (or under `CODEBUDDY_CONFIG_DIR` when set).
+- **Launch flags**: `--dangerously-skip-permissions` is passed by default; with `disableCliBypass: true` approvals stay on and only `botmux send` is pre-allowed. BotMux also passes a process-scoped `--settings` that trusts the working directory (skipping the "trust this folder" dialog without touching your user settings), turns off the composer's next-prompt suggestion, and turns on turn-duration records (`showTurnDuration`, which BotMux uses to see a turn end).
+- **Models and reasoning effort**: set `model` to an ID listed by `codebuddy --help`, or to a tier alias such as `default-model` / `deep-model`. `reasoningEffort` supports `low` / `medium` / `high` / `xhigh` / `max`.
+- **Replies and interrupting**: BotMux reads the final answer from CodeBuddy's session transcript. By default the model still replies with `botmux send`, and the transcript answer is posted if it forgets; auto-forwarding the final reply (`replyDelivery: "transcript"`) is supported too, and sessions with no Lark channel (WeCom, the HTTP API) get their answer from the transcript as well. The card's stop button sends Esc to interrupt the current turn (Ctrl+C does not interrupt a CodeBuddy turn). Messages that arrive while the CLI is busy are queued by BotMux and written after the current turn ends.
+- **Skills and file sandbox**: BotMux's built-in skills can be installed into `~/.codebuddy/skills` per `skillInjection`. With the file sandbox on, the whole CodeBuddy data directory is bound to the host so sign-in state and transcripts persist.
+
+### NCA
+
+Install and configure the local `nca` CLI under the account running the BotMux daemon and confirm it can answer a prompt. Then choose NCA in Setup or set `cliId: "nca"`. PTY and tmux sessions have been tested with NCA 3.0.20.
+
+Set `model` to an ID accepted by NCA's native `/model` command. To customize the session directory, set `NCA_DATA_HOME` in the BotMux daemon environment or pass an absolute path such as `--home /path/to/harness` in `CLI_EXTRA_ARGS`. Directory semantics match native NCA: `NCA_DATA_HOME=X` uses `X/harness`, while `--home X` uses `X` directly. The file sandbox binds the native user-data root (`~/.nca` by default, or the directory selected by `NCA_DATA_HOME`) plus any additional `--home` harness directory to the host, preserving login state and history while keeping transcripts visible to the bridge. BotMux binds the native thread by matching its submitted messages. After running `/new` in the writable terminal, send a message from Lark to bind the new thread before closing or resuming the session.
+
 ### Doubao CLI
 
 `cliId: "doubao"` bridges the interactive UI of the local Doubao CLI. Install it and sign in as the same system user first:
@@ -409,10 +485,11 @@ In `codex-app` sessions (and `codex` sessions with app-server RPC enabled), when
 - Waiting is cancelled when the turn ends, the process exits or the session closes; late answers are not delivered.
 - After a daemon restart these requests are not retried or restored.
 
-**Async questions (`request_user_input_async`, `codex-app` only):**
+**Async questions (`request_user_input_async`, `codex-app` and Codex TUI):**
 
 - The model can keep working after asking; the card can still be answered after the original turn ends normally. Answers keep the original call ID and question indexes.
 - With `codexAppCleanInput` on, the original turn still running and steered input supported, the asker's answer joins the original turn directly; otherwise a new turn starts in the same thread. Late answers never join a different task.
+- Codex TUI discovers async questions from its rollout and delivers the native `<send_user_message_question_reply>` envelope as a new turn; it does not use the `codexAppCleanInput` steering path.
 - A card showing "Ended" means the answers were collected, not that the model has read them.
 - Reply permissions: for human-started turns, the single answerer is locked when the card is registered; scheduled / autonomous turns let members with talk permission (canTalk) answer, while the schedule creator still needs operate permission (canOperate), and silent schedules don't show a card; for doc-comment turns only the original commenter can answer, in a private chat.
 - With several pending cards, a text answer must **quote the target card**; unquoted messages are treated as normal input and you get a hint to disambiguate.
@@ -426,7 +503,7 @@ To test: in a normal Codex App session, ask the model to use `request_user_input
 
 Only for `cliId: "codex-app"` sessions; on by default with nothing to configure on the Lark side. While Codex App is running a turn, a new message you send in the topic is injected into **the current turn** (Codex turn/steer) instead of waiting in the queue. When it lands, the bot replies "Got it — guidance accepted". Handy for "also handle X" or "stop that, do Y instead" mid-task.
 
-- Only messages sent directly by people steer. Messages from other bots queue as usual unless `@steer` is the first semantic line of the body (it may follow the line that @mentions the recipient).
+- Only messages sent directly by people steer. Messages from other bots queue until the turn ends (other CLIs do the same) unless `@steer` is the first semantic line of the body (it may follow the recipient @mention, on the same line or the next).
 - If it can't be injected (for example, the turn is wrapping up), the message is queued like a normal one; nothing is lost.
 - Tasks triggered through the HTTP API must pass `steer: true` in `options` explicitly, starting with the first turn; see [API task trigger](/en/api-task-trigger).
 

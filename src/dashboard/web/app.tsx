@@ -1,4 +1,5 @@
 // Dashboard SPA entry: React chrome + lazy route host + SSE bootstrap.
+import { deploymentSupports, providerNavigationItems, useProviderRoster } from './provider-roster.js';
 import type React from 'react';
 import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
@@ -29,12 +30,15 @@ import {
 } from './route-lifecycle.js';
 import { maybeReloadBrowserForStaleRouteChunk } from './stale-chunk-reload.js';
 import { buildBotCards, loadGroupsSnapshot } from './overview.js';
-import { BotOnboardingDialog, OPEN_BOT_ONBOARDING_EVENT, openBotOnboarding } from './bot-onboarding.js';
+import { BOT_ONBOARDING_COMPLETED_EVENT, BotOnboardingCreateButton, BotOnboardingDialog, OPEN_BOT_ONBOARDING_EVENT, openBotOnboarding } from './bot-onboarding.js';
+import { startWecomRosterSync, type WecomRosterSync } from './wecom-roster-sync.js';
+import { startDingtalkRosterSync } from './dingtalk-roster-sync.js';
 import { requestOpenCreateSession } from './create-session-entry.js';
 import { InfoTip } from './dashboard-components.js';
 import { PLUGIN_PINS_CHANGED_EVENT } from './plugin-events.js';
 import {
   updateAndRestartBotmux,
+  hasDashboardVersionData,
   type BotmuxUpdatePhase,
   type BinaryUpdateStatus,
   type UpdateStatusSnapshot,
@@ -53,7 +57,8 @@ import {
   readDashboardWorkbenchShell,
 } from './client-shell.js';
 import { dashboardLoginHref } from './auth-login.js';
-import { ToastStack } from './toast.js';
+import { classifyFetchUnauthorized } from './fetch-auth-guard.js';
+import { ToastStack, toast } from './toast.js';
 import { createHashChangeHandler } from './leave-guard.js';
 import { ConfirmModalRoot } from './confirm-modal.js';
 import {
@@ -61,8 +66,34 @@ import {
   parseWorkbenchCapabilities,
 } from './agent-workbench-capabilities.js';
 import { isMacLike, isPaletteHotkey, paletteShortcutLabel } from './command-palette-model.js';
-import { NAV_GROUPS, NAV_ITEMS, NAV_SUBPAGES, type NavItem } from './nav-items.js';
+import {
+  NAV_GROUPS,
+  NAV_ITEMS,
+  NAV_SUBPAGES,
+  isDecisionBoardNavVisible,
+  isManageNavAllowed,
+  type NavItem,
+} from './nav-items.js';
+import {
+  FeatureCatalogModal,
+  WorkspaceGuideBanner,
+  createWorkspaceCatalogActions,
+  createWorkspaceGuideActions,
+} from './workspace-catalog.js';
+import {
+  CORE_NAV_IDS,
+  WORKSPACE_PRESETS,
+  detectActivePreset,
+  filterSidebarItemsForWorkspace,
+  createWorkspacePersonalizationStore,
+  subscribeWorkspacePersonalizationStore,
+  unpinCapability,
+  type WorkspaceMode,
+  type WorkspacePersonalizationState,
+  type WorkspacePersonalizationUpdateOptions,
+} from './workspace-personalization.js';
 import { DECISION_BOARD_CHANGED_EVENT, boardsFromResponse } from './decision-board-model.js';
+import { TASK_ROUTING_CHANGED_EVENT } from './task-routing-model.js';
 import { parseWorkflowSidebarHash } from '../../core/workflow-sidebar-link.js';
 import { deriveSessionTaskStatus } from '../../core/session-task-status.js';
 import type { PalettePageEntry, PaletteShellContext } from './command-palette-sources.js';
@@ -77,6 +108,8 @@ type TopbarStatusSummary = {
   attentionNotice: TopbarAttentionNotice | null;
 };
 type BotmuxUpdateStatus = {
+  /** A later status read was unusable. The retained version is display-only. */
+  readFailed?: boolean;
   current: string;
   latest: string | null;
   versionLookupOk: boolean;
@@ -87,6 +120,7 @@ type BotmuxUpdateStatus = {
   /** Whether /api/update/rollback can actually drive this install. Absent on
    *  older backends; see the fallback where it is consumed. */
   rollbackSupported?: boolean;
+  sourceReleasePending?: boolean;
   updateCommand: string | null;
   node: { version: string; required: number; ok: boolean };
   installs: { entries: Array<{ binPath: string }>; multiple: boolean };
@@ -106,6 +140,7 @@ type PluginDashboardNavEntry = {
 };
 
 const MANAGE_ROUTES = [
+  'assign',
   'roles',
   'role-profiles',
   'bot-defaults',
@@ -126,6 +161,8 @@ const MANAGE_ROUTES = [
 let pinnedPluginNavItems: NavItem[] = [];
 /** 至少有一个 Bot 设为管家时，侧边栏才显示「决策看板」（见 loadDecisionBoardNav）。 */
 let decisionBoardNavVisible = false;
+/** 全局设置开启「Bot 任务分配」时，侧边栏才显示「任务分配」（默认关闭）。 */
+let taskRoutingNavVisible = false;
 /** 全部插件 Dashboard 页面（含没置顶的）；⌘K 收录全部，侧边栏只放置顶的。 */
 let pluginPageNavItems: NavItem[] = [];
 
@@ -138,6 +175,9 @@ let authStateKnown = false;
 /** 上一次探 /api/settings 的时间；登录态未知时唤起面板会再探，但至少间隔 AUTH_REPROBE_MS。 */
 let lastAuthProbeAt = 0;
 const AUTH_REPROBE_MS = 10_000;
+/** 企业微信名册同步；每次探明登录态之后告诉它一声（身份降级时清掉企业微信行）。 */
+let wecomRoster: WecomRosterSync | null = null;
+let dingtalkRoster: ReturnType<typeof startDingtalkRosterSync> | null = null;
 let publicReadOnly = false;
 let activeHash = location.hash || '#/';
 let ownerAvatar: OwnerAvatar | null = null;
@@ -145,6 +185,12 @@ let updateBehind = false;
 let latestVersion: string | null = null;
 let updateBadgeKind: 'botmux' | 'runtime' | null = null;
 let botmuxUpdateStatus: BotmuxUpdateStatus | null = null;
+// 周期检查与手动刷新可能交叠，只认最后发出的那次读取（#4221）。
+let updateBadgeRequestSeq = 0;
+// 交叠读取的等待者注册表：每个 checkUpdateBadge 调用持有一个结果 deferred，
+// 由「最新发出的代际」结算时统一扇出 resolve。中间代请求挂起（不返回）不会
+// 阻塞更早的等待者——最新代一结算，所有未决调用都拿到它的成败（R3 review 6209498549）。
+const updateBadgeWaiters = new Set<{ resolve: (ok: boolean) => void }>();
 let routeRoot: HTMLElement | null = null;
 let appRoot: ReturnType<typeof createRoot> | null = null;
 
@@ -184,11 +230,15 @@ function isActiveNav(item: NavItem, hash: string): boolean {
 
 function sidebarNavItems(): NavItem[] {
   const clientShell = readDashboardClientShell();
-  const builtInItems = NAV_ITEMS.filter(item => {
+  const builtInItems = providerNavigationItems(NAV_ITEMS).filter(item => {
     if (clientShell && item.id === 'workflows') return false;
     // 网页终端在 Desktop/Mobile 客户端壳里归原生会话面管（见 dashboardShellAllowsWebTerminal）。
     if (item.id === 'terminal') return !clientShell && ui.hostTerminal;
-    if (item.id === 'decision-board') return decisionBoardNavVisible;
+    // Owners can discover these pages before setting them up. Scoped identities
+    // retain the existing access check for the decision board.
+    if (item.id === 'decision-board') {
+      return isDecisionBoardNavVisible({ authStateKnown, isAuthed, stewardBoardExists: decisionBoardNavVisible });
+    }
     return true;
   });
   if (pinnedPluginNavItems.length === 0) return builtInItems;
@@ -201,11 +251,15 @@ function sidebarNavItems(): NavItem[] {
   ];
 }
 
+function permittedSidebarNavItems(): NavItem[] {
+  return sidebarNavItems().filter(item => isManageNavAllowed(authStateKnown, isAuthed) || !item.manage);
+}
+
 /** ⌘K 面板的「页面」条目：与侧边栏同一份可见性（权限 / 客户端壳 / pinned 插件）。 */
 function paletteNavPages(): PalettePageEntry[] {
   const groupOf = new Map<string, string>();
   for (const group of NAV_GROUPS) for (const id of group.items) groupOf.set(id, group.labelKey);
-  const visible = sidebarNavItems().filter(item => isAuthed || !item.manage);
+  const visible = permittedSidebarNavItems();
   const byId = new Map(visible.map(item => [item.id, item]));
   const pages: PalettePageEntry[] = visible.map(item => {
     const groupKey = groupOf.get(item.plugin ? 'plugins' : item.id);
@@ -257,6 +311,7 @@ function navClassName(item: NavItem): string | undefined {
 function renderNavAnchor(item: NavItem): React.JSX.Element {
   return (
     <a
+      key={item.id}
       href={item.href}
       data-route={item.id}
       className={[navClassName(item), item.plugin ? 'sidebar-plugin-item' : ''].filter(Boolean).join(' ') || undefined}
@@ -680,7 +735,8 @@ function TopbarVersionControl(props: {
   const [binaryStatus, setBinaryStatus] = useState<BinaryUpdateStatus | null>(null);
   const [observeKind, setObserveKind] = useState<OtherUpdateState | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [refreshFailed, setRefreshFailed] = useState(false);
+  const [lastRefreshFailed, setRefreshFailed] = useState(false);
+  const refreshFailed = lastRefreshFailed || status?.readFailed === true;
   const [errorDetail, setErrorDetail] = useState('');
   const [rollbackOpen, setRollbackOpen] = useState(false);
   const [rollbackLoaded, setRollbackLoaded] = useState(false);
@@ -839,9 +895,10 @@ function TopbarVersionControl(props: {
   const behind = status.behind && !!status.latest;
   const unknown = !status.latest;
   const mirrorFallback = status.latestSource === 'configured-fallback';
-  const automatic = behind && status.updateSupported && !status.localDevInstall && status.node.ok;
+  const restartPending = status.sourceReleasePending === true;
+  const automatic = behind && !restartPending && status.updateSupported && !status.localDevInstall && status.node.ok;
   // Older backends omit rollbackSupported; retain their update capability fallback.
-  const rollbackSupported = (status.rollbackSupported ?? status.updateSupported)
+  const rollbackSupported = !restartPending && (status.rollbackSupported ?? status.updateSupported)
     && !status.localDevInstall && status.node.ok;
   const busy = phase === 'updating' || phase === 'restarting';
   // Progress-ring geometry. R=20 → circumference C; the arc fills clockwise
@@ -950,7 +1007,7 @@ function TopbarVersionControl(props: {
   };
 
   const run = async () => {
-    if (!behind) return;
+    if (!behind && !restartPending) return;
     if (!automatic) {
       setOpen(false);
       location.hash = '#/settings';
@@ -987,7 +1044,8 @@ function TopbarVersionControl(props: {
         setPhase('idle');
         setProgress(0);
         setBinaryStatus(null);
-        setRefreshFailed(!await props.onRefresh());
+        const statusOk = await props.onRefresh();
+        setRefreshFailed(!statusOk);
         return;
       }
       if (!result.restarted) {
@@ -1086,8 +1144,10 @@ function TopbarVersionControl(props: {
     setRefreshFailed(false);
     try {
       const statusOk = await props.onRefresh();
-      if (rollbackOpen) await loadRollbackVersions(true);
+      // 失败标志先于回滚列表读取落地：回滚列表有自己的加载/失败状态，不应让
+      // 它的慢响应推迟版本刷新的失败提示（R3 review 非阻断观察；该顺序 base 既有）。
       setRefreshFailed(!statusOk);
+      if (rollbackOpen) await loadRollbackVersions(true);
     } finally {
       setRefreshing(false);
     }
@@ -1111,7 +1171,9 @@ function TopbarVersionControl(props: {
         ? activeRollback
           ? t('update.rollbackFailed', { detail: errorDetail })
           : t('update.updateFailed', { detail: errorDetail })
-        : refreshFailed
+        : restartPending
+          ? t('update.source_release_restart_required')
+          : refreshFailed
           ? t('update.topbarRefreshFailed')
           : behind
           ? automatic
@@ -1124,15 +1186,20 @@ function TopbarVersionControl(props: {
               ? t('update.mirrorUpToDate')
               : t('update.upToDate')
             : t('update.checkUnavailable');
-  const action = !automatic
+  const action = restartPending
+    ? t('update.topbarRestartSettings')
+    : !automatic
     ? t('update.topbarReview')
     : phase === 'error'
       ? t('update.topbarRetry')
       : phase === 'idle'
         ? t('update.topbarAction')
         : t('update.topbarWorking');
-  const versionSignal = phase === 'error' || (refreshFailed && unknown)
+  const messageIsError = phase === 'error' || (refreshFailed && !restartPending);
+  const versionSignal = phase === 'error' || (refreshFailed && unknown && !restartPending)
     ? { className: 'is-error', symbol: '!' }
+    : restartPending
+      ? { className: 'has-update', symbol: '↻' }
     : behind
       ? { className: 'has-update', symbol: '↑' }
       : unknown
@@ -1144,7 +1211,7 @@ function TopbarVersionControl(props: {
       <button
         ref={triggerRef}
         type="button"
-        className={`dashboard-version-chip${behind ? ' has-update' : ''}${unknown ? ' is-unknown' : ''}${phase === 'error' ? ' is-error' : ''}`}
+        className={`dashboard-version-chip${behind || restartPending ? ' has-update' : ''}${unknown && !restartPending ? ' is-unknown' : ''}${phase === 'error' ? ' is-error' : ''}`}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={`${currentVersion}. ${message}`}
@@ -1224,10 +1291,13 @@ function TopbarVersionControl(props: {
               )}
             </div>
             <p
-              className={`dashboard-version-message${phase === 'error' || refreshFailed ? ' is-error' : ''}`}
-              role={phase === 'error' || refreshFailed ? 'alert' : 'status'}
+              className={`dashboard-version-message${messageIsError ? ' is-error' : ''}`}
+              role={messageIsError ? 'alert' : 'status'}
               aria-live="polite"
             >{message}</p>
+            {restartPending && refreshFailed && phase === 'idle' ? (
+              <p className="dashboard-version-message is-error" role="alert">{t('update.topbarRefreshFailed')}</p>
+            ) : null}
             {status.runningDaemonRestartHint ? (
               <p className="dashboard-version-message" role="status">{status.runningDaemonRestartHint}</p>
             ) : null}
@@ -1347,7 +1417,7 @@ function TopbarVersionControl(props: {
               </details>
             ) : null}
           </div>
-          {behind && !rollbackOpen && !activeRollback ? (
+          {restartPending || (behind && !rollbackOpen && !activeRollback) ? (
             <footer className="dashboard-version-popover-actions">
               <button type="button" className="dashboard-version-secondary" onClick={() => setOpen(false)}>
                 {busy ? t('update.topbarClose') : t('update.topbarLater')}
@@ -1369,7 +1439,13 @@ function TopbarVersionControl(props: {
 }
 
 function DashboardShell(): React.JSX.Element {
+  const providerRoster = useProviderRoster();
+  // 「创建会话」是飞书专属流程：已确认只有企业微信时侧栏和 ⌘K 都不放它。
+  const createSessionSupported = deploymentSupports('createSession', providerRoster);
   const statusSummary = dashboardStatusSummary();
+  const [workspaceStore] = useState(() => createWorkspacePersonalizationStore());
+  const [workspace, setWorkspace] = useState(workspaceStore.read);
+  const [catalogOpen, setCatalogOpen] = useState(false);
   const [botOnboardingOpen, setBotOnboardingOpen] = useState(false);
   const [authExpiredOpen, setAuthExpiredOpen] = useState(false);
   const [statusAutoOpen, setStatusAutoOpen] = useState(false);
@@ -1381,6 +1457,21 @@ function DashboardShell(): React.JSX.Element {
   const paletteOpenRef = useRef(false);
   const paletteEnabledRef = useRef(true);
   paletteOpenRef.current = palette.open;
+
+  useEffect(() => subscribeWorkspacePersonalizationStore(
+    workspaceStore,
+    window,
+    () => window.localStorage,
+    setWorkspace,
+  ), [workspaceStore]);
+
+  const updateWorkspace = (
+    edit: (state: WorkspacePersonalizationState) => WorkspacePersonalizationState,
+    options?: WorkspacePersonalizationUpdateOptions,
+  ) => {
+    setWorkspace(workspaceStore.update(edit, options));
+  };
+  const setWorkspaceMode = (mode: WorkspaceMode) => updateWorkspace(state => ({ ...state, mode }));
 
   const closePalette = useCallback(() => setPalette(prev => (prev.open ? { ...prev, open: false } : prev)), []);
   // 允许叠在会话详情抽屉等原生模态框之上：面板 showModal 后是 top layer 最上层，
@@ -1477,9 +1568,10 @@ function DashboardShell(): React.JSX.Element {
     pages: palette.open ? paletteNavPages() : [],
     manageDataReady: authStateKnown && isAuthed,
     setLocale,
+    larkCreateSupported: createSessionSupported,
     openCreateSession: requestOpenCreateSession,
     openCreateBot: openCreateBotFromPalette,
-  }), [palette.open, ui.locale, isAuthed, authStateKnown, pinnedPluginNavItems, pluginPageNavItems, ui.hostTerminal, decisionBoardNavVisible]);
+  }), [palette.open, ui.locale, isAuthed, authStateKnown, pinnedPluginNavItems, pluginPageNavItems, ui.hostTerminal, decisionBoardNavVisible, createSessionSupported]);
   if (workbenchSurface) {
     return (
       <>
@@ -1501,6 +1593,28 @@ function DashboardShell(): React.JSX.Element {
       </>
     );
   }
+  const permittedItems = permittedSidebarNavItems();
+  const autoActiveMap = new Map<string, { active: true; count?: number }>();
+  if (store.schedules.size > 0) autoActiveMap.set('schedules', { active: true, count: store.schedules.size });
+  if (decisionBoardNavVisible) autoActiveMap.set('decision-board', { active: true });
+  if (taskRoutingNavVisible) autoActiveMap.set('task-routing', { active: true });
+  const catalogActions = createWorkspaceCatalogActions(workspace, autoActiveMap, updateWorkspace);
+  const guideActions = createWorkspaceGuideActions(updateWorkspace);
+  const visibleItems = filterSidebarItemsForWorkspace(permittedItems, workspace, autoActiveMap.keys());
+  const visibleById = new Map(visibleItems.map(item => [item.id, item]));
+  const pinnedPlugins = visibleItems.filter(item => item.plugin);
+  const hiddenCount = permittedItems.length - visibleItems.length;
+  const focused = workspace.mode === 'focused';
+  const activePreset = detectActivePreset(workspace);
+  const presetLabel = activePreset && activePreset !== 'minimal'
+    ? WORKSPACE_PRESETS.find(preset => preset.id === activePreset)?.labelKey
+    : undefined;
+  const workspaceLabel = focused
+    ? t('workspace.sidebar.focusedCount', { name: t(presetLabel ?? 'workspace.sidebar.focused'), count: visibleItems.length })
+    : t('workspace.sidebar.all');
+  const catalogLabel = t(focused ? 'workspace.sidebar.add' : 'workspace.sidebar.customize');
+  const currentNavItem = permittedItems.find(item => isActiveNav(item, activeHash));
+
   return (
     <>
       <div className="aurora" aria-hidden="true"><i className="a1" /><i className="a2" /><i className="a3" /></div>
@@ -1567,42 +1681,95 @@ function DashboardShell(): React.JSX.Element {
           <aside className="sidebar">
             {isAuthed ? (
               <div className="sidebar-create-actions">
-                <button type="button" className="sidebar-create-btn" onClick={() => requestOpenCreateSession()}>
+                {createSessionSupported ? <button type="button" className="sidebar-create-btn" onClick={() => requestOpenCreateSession()}>
                   {icon(<><path d="M2 3.5h12v7H6l-3 3v-3H2z" /><path d="M8 4.9v4.2M5.9 7h4.2" /></>)}
                   <span className="sidebar-nav-label">{t('nav.createSession')}</span>
-                </button>
-                <button type="button" className="sidebar-create-btn" onClick={() => void openBotOnboarding()}>
+                </button> : null}
+                <BotOnboardingCreateButton className="sidebar-create-btn">
                   {icon(<><rect x="2.5" y="6" width="11" height="7.5" rx="2" /><circle cx="5.8" cy="9.75" r="1" /><circle cx="10.2" cy="9.75" r="1" /><path d="M8 6V3.8M6.3 1.9h3.4" /></>)}
                   <span className="sidebar-nav-label">{t('nav.createBot')}</span>
-                </button>
+                </BotOnboardingCreateButton>
               </div>
             ) : null}
-            <nav className="sidebar-nav" aria-label="Dashboard">
-              {(() => {
-                const visible = sidebarNavItems().filter(item => isAuthed || !item.manage);
-                const byId = new Map(visible.map(item => [item.id, item]));
-                // pinned plugin 项没有自己的组，跟在「管理」组的「插件」之后。
-                const pinnedPlugins = visible.filter(item => item.plugin);
-                return NAV_GROUPS.map(group => {
-                  const items = group.items.flatMap(id => {
-                    const item = byId.get(id);
-                    if (!item) return [];
-                    return item.id === 'plugins' ? [item, ...pinnedPlugins] : [item];
-                  });
-                  if (items.length === 0) return null;
-                  return (
-                    <div className="nav-group" key={group.id}>
-                      <div className="nav-group-title">{t(group.labelKey)}</div>
-                      {items.map(renderNavAnchor)}
-                    </div>
-                  );
+            <div className="sidebar-workspace-bar" data-workspace-mode={workspace.mode}>
+              <button
+                type="button"
+                className="sidebar-workspace-label"
+                aria-haspopup="dialog"
+                title={workspaceLabel}
+                onClick={() => setCatalogOpen(true)}
+              >
+                {workspaceLabel}
+              </button>
+              <button
+                type="button"
+                className="sidebar-workspace-toggle"
+                data-action="toggle-workspace-mode"
+                aria-label={t(focused ? 'workspace.mode.switchAll' : 'workspace.mode.switchFocused')}
+                onClick={() => setWorkspaceMode(focused ? 'all' : 'focused')}
+              >
+                {t(focused ? 'workspace.mode.allShort' : 'workspace.mode.focusedShort')}
+              </button>
+            </div>
+            <nav className="sidebar-nav" aria-label="Dashboard" data-workspace-mode={workspace.mode}>
+              {NAV_GROUPS.map(group => {
+                const items = group.items.flatMap(id => {
+                  const item = visibleById.get(id);
+                  if (id === 'plugins') return item ? [item, ...pinnedPlugins] : pinnedPlugins;
+                  return item ? [item] : [];
                 });
-              })()}
+                if (items.length === 0) return null;
+                return (
+                  <div className="nav-group" key={group.id}>
+                    <div className="nav-group-title">{t(group.labelKey)}</div>
+                    {items.map(item => focused && !item.plugin && !CORE_NAV_IDS.includes(item.id) ? (
+                      <div className="sidebar-nav-removable" key={item.id}>
+                        {renderNavAnchor(item)}
+                        <button
+                          type="button"
+                          className="sidebar-nav-unpin"
+                          data-action="unpin-nav-item"
+                          data-nav-id={item.id}
+                          aria-label={t('workspace.sidebar.unpin', { name: labelOf(item) })}
+                          onClick={() => {
+                            updateWorkspace(state => unpinCapability(state, item.id));
+                            toast(t('workspace.sidebar.unpinned'));
+                          }}
+                        >×</button>
+                      </div>
+                    ) : renderNavAnchor(item))}
+                  </div>
+                );
+              })}
             </nav>
+            <div className="sidebar-workspace-footer">
+              <button
+                type="button"
+                data-action="open-feature-catalog"
+                aria-haspopup="dialog"
+                onClick={() => setCatalogOpen(true)}
+              >
+                {icon(focused
+                  ? <path d="M8 3.25v9.5M3.25 8h9.5" />
+                  : <path d="M3 4.5h10M3 8h10M3 11.5h10M6 3v3m4 .5v3m-4 .5v3" />)}
+                <span>{catalogLabel}</span>
+                {focused && hiddenCount > 0 && (
+                  <span className="sidebar-workspace-count" aria-label={t('workspace.sidebar.hiddenCount', { count: hiddenCount })}>
+                    +{hiddenCount}
+                  </span>
+                )}
+              </button>
+            </div>
           </aside>
           <div className="workspace">
             <dialog id="create-session-modal" className="create-session-modal" />
             <BotOnboardingDialog open={botOnboardingOpen} onClose={() => setBotOnboardingOpen(false)} />
+            <WorkspaceGuideBanner
+              item={currentNavItem}
+              state={workspace}
+              tr={t}
+              {...guideActions}
+            />
             <main id="root" ref={setRouteRoot} />
           </div>
         </div>
@@ -1612,6 +1779,20 @@ function DashboardShell(): React.JSX.Element {
         loginUrl={dashboardLoginHref(authLoginBaseUrl, location.hash)}
         onClose={closeAuthExpired}
       />
+      {catalogOpen && (
+        <FeatureCatalogModal
+          state={workspace}
+          permittedItems={permittedItems}
+          autoActiveInfo={autoActiveMap}
+          visibleCount={visibleItems.length}
+          shortcut={paletteShortcutLabel(PALETTE_MAC)}
+          tr={t}
+          onClose={() => setCatalogOpen(false)}
+          onMode={setWorkspaceMode}
+          {...catalogActions}
+          onNavigate={href => { location.hash = href; }}
+        />
+      )}
       {PaletteView ? (
         <PaletteView
           key={palette.seq}
@@ -1673,15 +1854,15 @@ window.fetch = async function patchedFetch(
 ): ReturnType<typeof fetch> {
   const res = await origFetch(...args);
   if (res.status === 401) {
-    // Management reads are intentionally outside an H5/platform Workbench
-    // identity's capability map. The server marks that expected narrow denial;
-    // an unmarked 401 still means the identity expired and opens the login UI.
-    if (res.headers.get('x-botmux-auth-scope') === 'workbench') return res;
-    const loginUrl = res.headers.get('x-botmux-login-url') ?? undefined;
-    const method = (args[1]?.method ?? 'GET').toUpperCase();
-    const isRead = method === 'GET' || method === 'HEAD';
-    if (loginUrl || (isRead && !publicReadOnly)) showAuthExpiredOverlay(loginUrl);
-    else showReadOnlyToast();
+    const action = classifyFetchUnauthorized({
+      input: args[0],
+      init: args[1],
+      response: res,
+      locationHref: window.location.href,
+      publicReadOnly,
+    });
+    if (action.kind === 'auth-expired') showAuthExpiredOverlay(action.loginUrl);
+    else if (action.kind === 'readonly-toast') showReadOnlyToast();
   }
   return res;
 };
@@ -1718,8 +1899,10 @@ async function loadAuthState(): Promise<void> {
       ui.authed = isAuthed;
       ui.workbenchAuthed = isAuthed;
       ui.hostTerminal = isAuthed && j.hostTerminal === true;
+      taskRoutingNavVisible = isAuthed && j.settings?.taskRouting?.enabled === true;
       publicReadOnly = !!(j.settings && j.settings.publicReadOnly);
       ui.publicReadOnly = publicReadOnly;
+      ui.setConfiguredBotCount(isAuthed && typeof j.configuredBotCount === 'number' ? j.configuredBotCount : null);
       authStateKnown = true;
       const serverLocale = readShellLocale() ?? normalizeDashboardLocale(j.lang);
       if (serverLocale) ui.setLocale(serverLocale);
@@ -1730,19 +1913,25 @@ async function loadAuthState(): Promise<void> {
       ui.authed = false;
       ui.workbenchAuthed = true;
       ui.hostTerminal = false;
+      taskRoutingNavVisible = false;
       publicReadOnly = false;
       ui.publicReadOnly = false;
+      ui.setConfiguredBotCount(null);
       authStateKnown = true;
     } else if (r.status === 401) {
       isAuthed = false;
       ui.authed = false;
       ui.workbenchAuthed = false;
       ui.hostTerminal = false;
+      taskRoutingNavVisible = false;
+      ui.setConfiguredBotCount(null);
       authStateKnown = true;
       const loginUrl = r.headers.get('x-botmux-login-url') ?? undefined;
       showAuthExpiredOverlay(loginUrl);
     }
   } catch { /* keep defaults */ }
+  dingtalkRoster?.onAuthStateLoaded();
+  wecomRoster?.onAuthStateLoaded();
   await capabilitiesProbe;
 }
 
@@ -1801,34 +1990,76 @@ async function persistLocale(locale: DashboardLocale): Promise<void> {
   } catch { /* best-effort; UI already switched locally */ }
 }
 
-async function checkUpdateBadge(force = false): Promise<boolean> {
-  if (!isAuthed) return false;
+/**
+ * 最新代读取结算后，把它的成败扇给所有仍在等待的 checkUpdateBadge 调用方。
+ * 只有「最后发出的代际」的结果是权威的；更早的代际自行结算时不 resolve 自己的
+ * 等待者，因此挂起的中间代不会挡住更早的手动/更新后刷新（三代交叠 HoL 修复）。
+ */
+function settleLatestBadgeGeneration(seq: number, ok: boolean): void {
+  if (seq !== updateBadgeRequestSeq) return;
+  for (const waiter of updateBadgeWaiters) waiter.resolve(ok);
+  updateBadgeWaiters.clear();
+}
+
+function checkUpdateBadge(force = false): Promise<boolean> {
+  if (!isAuthed) return Promise.resolve(false);
+  const seq = ++updateBadgeRequestSeq;
+  // 调用方（手动刷新/更新后刷新）等待这个 deferred；它由最新代结算统一 resolve，
+  // 而不是由本次请求自身的返回决定——本次若已被更新的读取取代，结果以最新代为准。
+  let resolveWaiter!: (ok: boolean) => void;
+  const result = new Promise<boolean>(resolve => { resolveWaiter = resolve; });
+  updateBadgeWaiters.add({ resolve: resolveWaiter });
+  void runBadgeCheck(seq, force);
+  return result;
+}
+
+async function runBadgeCheck(seq: number, force: boolean): Promise<void> {
+  let ok = false;
   try {
     const r = await fetch(`/api/update/status${force ? '?refresh=1' : ''}`, { cache: 'no-store' });
-    if (!r.ok) return false;
-    const j = await r.json();
-    botmuxUpdateStatus = j as BotmuxUpdateStatus;
-    const runtime = Array.isArray(j.cliUpdates)
-      ? j.cliUpdates.find((entry: any) => entry?.updateAvailable === true && entry?.latest)
-      : null;
-    if (j.behind === true && j.latest) {
-      updateBehind = true;
-      updateBadgeKind = 'botmux';
-      latestVersion = String(j.latest);
-    } else if (runtime) {
-      updateBehind = true;
-      updateBadgeKind = 'runtime';
-      latestVersion = String(runtime.latest);
+    if (!r.ok) {
+      ok = false;
     } else {
-      updateBehind = false;
-      updateBadgeKind = null;
-      latestVersion = null;
+      const j = await r.json().catch(() => null);
+      // 代际守卫：被更晚发出的读取取代后，本次不写任何模块状态。
+      if (seq !== updateBadgeRequestSeq) return;
+      if (!hasDashboardVersionData(j)) {
+        if (botmuxUpdateStatus) {
+          botmuxUpdateStatus = { ...botmuxUpdateStatus, readFailed: true, updateSupported: false, rollbackSupported: false };
+          updateBehind = false;
+          updateBadgeKind = null;
+          latestVersion = null;
+          renderShell();
+        }
+        ok = false;
+      } else {
+        botmuxUpdateStatus = { ...j, readFailed: false } as BotmuxUpdateStatus;
+        const runtime = Array.isArray(j.cliUpdates)
+          ? j.cliUpdates.find((entry: any) => entry?.updateAvailable === true && entry?.latest)
+          : null;
+        if (j.behind === true && j.latest) {
+          updateBehind = true;
+          updateBadgeKind = 'botmux';
+          latestVersion = String(j.latest);
+        } else if (runtime) {
+          updateBehind = true;
+          updateBadgeKind = 'runtime';
+          latestVersion = String(runtime.latest);
+        } else {
+          updateBehind = false;
+          updateBadgeKind = null;
+          latestVersion = null;
+        }
+        renderShell();
+        ok = j.versionLookupOk !== false;
+      }
     }
-    renderShell();
-    return j.versionLookupOk !== false;
   } catch {
-    return false;
+    ok = false;
   }
+  // 仅当本次仍是最新代时结果才权威并扇出；stale 代际自行结束时不触发，
+  // 其等待者由更新的代际结算转接。
+  settleLatestBadgeGeneration(seq, ok);
 }
 
 function renderAuthRequiredPage(host: HTMLElement): void {
@@ -1840,7 +2071,7 @@ function renderAuthRequiredPage(host: HTMLElement): void {
     '<p style="margin:0 0 24px;line-height:1.7;color:var(--muted);font-size:14px">' +
     '你当前是只读访问，管理页（群角色 / Profiles / Bot 配置 / 团队 / Webhook）需要授权链接。' +
     '运行 <code>botmux dashboard</code> 获取最新链接后即可管理。</p>' +
-    '<a href="#/" style="display:inline-block;padding:8px 22px;background:var(--accent);' +
+    '<a href="#/" style="display:inline-block;padding:8px 22px;background:var(--accent-fill);' +
     'color:var(--on-accent);border-radius:var(--radius-lg);text-decoration:none;font-size:14px">返回总览</a>' +
     '</section>';
 }
@@ -1964,8 +2195,36 @@ void (async () => {
   await loadAuthState();
   renderShell();
   window.addEventListener(PLUGIN_PINS_CHANGED_EVENT, () => { void loadPinnedPluginNavItems(); });
+  // Keep Overview's configuredBotCount & group snapshot fresh even when onboarding
+  // finishes while the user is on another route (e.g. #/bot-defaults or #/settings).
+  window.addEventListener(BOT_ONBOARDING_COMPLETED_EVENT, () => {
+    if (isAuthed) void ui.refreshConfiguredBotCount(origFetch);
+    void loadGroupsSnapshot({ force: true }).then(renderShell);
+  });
   // Bot 配置里开关管家后会发这个事件，侧边栏随之出现 / 消失。
   window.addEventListener(DECISION_BOARD_CHANGED_EVENT, () => { void loadDecisionBoardNav(); });
+  // 全局设置里开关任务分配后会发这个事件，侧边栏随之出现 / 消失。
+  window.addEventListener(TASK_ROUTING_CHANGED_EVENT, event => {
+    const detail = (event as CustomEvent<{ enabled?: boolean }>).detail;
+    if (typeof detail?.enabled === 'boolean') {
+      const next = isAuthed && detail.enabled;
+      if (next !== taskRoutingNavVisible) {
+        taskRoutingNavVisible = next;
+        renderShell();
+      }
+      return;
+    }
+    void origFetch('/api/settings', { cache: 'no-store' })
+      .then(r => (r.ok ? r.json() : null))
+      .then(body => {
+        const next = isAuthed && body?.settings?.taskRouting?.enabled === true;
+        if (next !== taskRoutingNavVisible) {
+          taskRoutingNavVisible = next;
+          renderShell();
+        }
+      })
+      .catch(() => { /* ignore */ });
+  });
   window.setInterval(() => {
     if (document.hidden) return;
     void checkUpdateBadge();
@@ -1974,6 +2233,11 @@ void (async () => {
     applyLocale: applyShellLocaleFromHash,
     route: () => { void route(); },
   }));
+  // 企业微信名册跟着看板快照走：快照说有企业微信连接才拉企业微信名单（见 wecom-roster-sync.ts）。
+  const roster = startWecomRosterSync({ canRead: () => ui.authed, onUpdate: renderShell });
+  wecomRoster = roster;
+  const dingRoster = startDingtalkRosterSync({ canRead: () => ui.authed && ui.hostTerminal, onUpdate: renderShell });
+  dingtalkRoster = dingRoster;
   // Mount the selected page immediately. Its shell/skeleton and independent
   // Bot configuration reads must not wait for global session/schedule data.
   await runDashboardStartup({
@@ -1985,6 +2249,11 @@ void (async () => {
       // 401，别发这一跳。注意能力判断只影响「发不发请求」，会话快照的容错不
       // 依赖它对不对。
       canReadSchedules: () => ui.authed || ui.publicReadOnly,
+      // 企业微信会话只对本机管理身份可见：服务端有变化时只给这种身份的 /events 推提示帧，
+      // 收到才读一次（见 store.ts 的 readProviderSessions）；纯飞书部署收不到提示，不发这条请求。
+      canReadProviderSessions: () => ui.authed,
+      onBoardSnapshot: dingRoster.onSessionSnapshot,
+      onSessionSnapshot: roster.onSessionSnapshot,
     }),
     afterNextPaint,
     optional: () => {
@@ -1997,7 +2266,9 @@ void (async () => {
     },
     onBotsChanged: listener => { store.onBotsChanged(listener); },
     reloadNameMaps: () => {
-      void reloadNameMaps().then(() => {
+      if (isAuthed) void ui.refreshConfiguredBotCount(origFetch);
+      void reloadNameMaps().then(async () => {
+        await loadGroupsSnapshot();
         store.relabelBots(botNameForAppId);
         renderShell();
       });

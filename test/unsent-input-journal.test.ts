@@ -1,7 +1,9 @@
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
+import { isHeldBotInput } from '../src/utils/pending-input-queue.js';
 import {
   UNSENT_INPUT_MAX_AGE_MS,
   appendUnsentInputs,
@@ -9,6 +11,7 @@ import {
   saveUnsentInputs,
   settleTakenUnsentInputs,
   takeUnsentInputs,
+  removeTakenUnsentInputs,
 } from '../src/services/unsent-input-journal.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'unsent-input-'));
@@ -87,6 +90,18 @@ describe('unsent input journal', () => {
     expect(existsSync(path)).toBe(false);
   });
 
+  it('hands a held bot→bot input to the next worker still marked as one', () => {
+    const path = join(dir, 'turn-marks', 'held-bot.unsent.json');
+    const bot = { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app', senderType: 'bot' as const };
+    expect(saveUnsentInputs(path, [
+      { content: 'review result', turnId: 'om_bot', queueAfterActiveTurn: true, foreignBotInput: true, trustedCaller: bot },
+      { content: 'group fifo', turnId: 'om_serial', queueAfterActiveTurn: true, trustedCaller: bot },
+    ], 1_000)).toBe(2);
+    const { inputs } = takeUnsentInputs(path, { nowMs: 2_000 });
+    expect(inputs.map(isHeldBotInput)).toEqual([true, false]);
+    settleTakenUnsentInputs(path);
+  });
+
   it('writes the message text owner-only (it is chat content)', () => {
     const path = join(dir, 'd.unsent.json');
     saveUnsentInputs(path, [{ content: 'x' }], 0);
@@ -94,4 +109,45 @@ describe('unsent input journal', () => {
     expect(statSync(path).mode & 0o777).toBe(0o600);
     expect(isUnsentInputReplayable({ content: '' })).toBe(false);
   });
+});
+
+it('refreshes an existing legacy scheduledRun with host trigger and recovery evidence on restore', () => {
+  const path = join(dir, 'legacy-provenance.unsent.json');
+  const taskId = 'a1b2c3d4';
+  const turnId = 'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc';
+  const originalTurn = 'schedule:a1b2c3d4:aaaaaaaa-1234-1234-1234-123456789abc';
+  saveUnsentInputs(path, [{ turnId, content: 'recovery envelope', queueAfterActiveTurn: true,
+    scheduledRun: { taskId, runId: 'run-1', turnId, trigger: 'scheduler' } }]);
+  const scope = { sessionId: 's', restoredUnsentInputs: new Set(),
+    unsentInputJournalPath: () => path, takeUnsentInputs, removeTakenUnsentInputs,
+    settleTakenUnsentInputs, log: () => {}, send: () => {}, t: (x: string) => x };
+  const restored = loadWorkerFunction<any>('takeUnsentInputsFromPredecessor', scope)({
+    cliId: 'codex', scheduledRuns: { [turnId]: { taskId, runId: 'run-1', turnId,
+      trigger: 'dashboard', recoveryOfTurnId: originalTurn } },
+  });
+  expect(restored).toHaveLength(1);
+  expect(restored[0].scheduledRun).toMatchObject({ trigger: 'dashboard', recoveryOfTurnId: originalTurn });
+});
+
+it('compacts 341 legacy scheduled inputs at worker restore and never resurrects discarded inputs after another restart', () => {
+  const path = join(dir, 'restore341.unsent.json');
+  const taskId = 'a1b2c3d4';
+  const inputs = Array.from({ length: 341 }, (_, n) => ({
+    turnId: `schedule:${taskId}:${n.toString(16).padStart(8, '0')}-1234-1234-1234-123456789abc`,
+    content: `complete input envelope ${n}`, queueAfterActiveTurn: true as const,
+  }));
+  saveUnsentInputs(path, inputs);
+  const sent: any[] = [];
+  const pendingMessages: any[] = [];
+  const scope = { sessionId: 's', pendingMessages, restoredUnsentInputs: new Set(),
+    unsentInputJournalPath: () => path, takeUnsentInputs, removeTakenUnsentInputs,
+    settleTakenUnsentInputs, log: () => {}, send: (msg: any) => sent.push(msg), t: (x: string) => x,
+  };
+  const restored = loadWorkerFunction<any>('takeUnsentInputsFromPredecessor', scope)({ cliId: 'codex' });
+  expect(restored).toEqual([inputs[340]]);
+  expect(scope.restoredUnsentInputs.size).toBe(1);
+  expect(sent.filter(x => x.type === 'turn_input_rejected')).toHaveLength(340);
+  const afterCrash = takeUnsentInputs(path);
+  expect(afterCrash).toEqual({ inputs: [], expired: [], unconfirmed: [inputs[340]] });
+  expect(takeUnsentInputs(path)).toEqual({ inputs: [], expired: [], unconfirmed: [] });
 });

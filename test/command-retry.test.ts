@@ -34,6 +34,7 @@ vi.mock('../src/core/terminal-url.js', () => ({
 }));
 
 vi.mock('../src/bot-registry.js', () => ({
+  durableImRepliesEnabled: vi.fn(() => false),
   getBot: vi.fn((id: string = 'app-1') => ({
     botName: 'Claude',
     config: {
@@ -426,6 +427,18 @@ describe('/retry command', () => {
     expect(deps.sessionReply).toHaveBeenCalledWith(ROOT_ID, expect.stringContaining('已重新提交'), undefined, LARK_APP_ID, 'msg_001');
   });
 
+  it('preserves follow-up provenance when a dormant session cold-forks the retry', async () => {
+    const ds = makeDaemonSession({
+      session: makeSession({ lastFailedTurn: makeFailedTurn({ isFollowUp: true }) }),
+    });
+    await handleCommand('/retry', ROOT_ID, makeLarkMessage('/retry'), makeDeps(ds), LARK_APP_ID);
+
+    expect(forkWorker).toHaveBeenCalledTimes(1);
+    expect(forkWorker.mock.calls[0][1]).toMatchObject({
+      content: '<user-prompt>fix the flaky test</user-prompt>', isFollowUp: true,
+    });
+  });
+
   it('takes the「本轮回顾」over from the previous turn', async () => {
     const ds = makeDaemonSession({
       worker: aliveWorker() as any,
@@ -434,7 +447,7 @@ describe('/retry command', () => {
     const readBack: string[] = [];
     const published: string[] = [];
     const io: RecapIo = {
-      enabled: () => true, locale: () => 'zh',
+      enabled: () => true, awaySummaryWanted: () => false, requestAwaySummary: () => {}, locale: () => 'zh',
       readCard: async (_ds, messageId) => { readBack.push(messageId); return undefined; },
       cardId: async () => 'card', insert: async () => {}, replace: async () => {},
       now: () => Date.now(), warn: () => {},

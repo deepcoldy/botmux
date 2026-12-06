@@ -8,6 +8,23 @@ botmux 做的事情一句话就能说清：**把飞书里的消息，变成 AI �
 
 ![botmux 进程结构：supervisor 拉起每个 bot 的 daemon、Dashboard 和插件服务；daemon 为每个话题起一个 worker，worker 通过 tmux 等会话后端连接 CLI 进程](/img/arch-overview-zh.png)
 
+## 设计取舍：桥接完整 CLI {#cli-bridge-design}
+
+botmux **不重新实现** Agent 能力。记忆、上下文管理、工具调用、权限、plan mode、`/` 命令、MCP 这些交给 CLI 自己做。多数 CLI 原生能力无需 botmux 重造，CLI 升级通常直接受益；接口、参数、输出格式或 resume 语义有变时，对应适配器仍可能要跟进。
+
+用户照常发自然语言。daemon 在后台把消息和系统指令用结构化格式（XML 标签）分开包好，再交给 CLI，用户不需要自己写任何格式。
+
+和「基于 Agent SDK 重新搭建」的方案相比，下表只对比**可核验的集成边界**，不对其它方案下「必然缺失」的结论：
+
+| 集成边界 | botmux | 基于 Agent SDK 的方案 |
+|---|---|---|
+| 桥接对象 | 完整 CLI 进程（含 hooks / memory / plan mode / MCP / `/` 命令等 CLI 自带运行时） | SDK 暴露的接口面 |
+| CLI 升级 | 多数直接受益；接口 / resume 有变时适配器跟进 | 取决于 SDK 版本与集成实现 |
+| 记忆 / 上下文 | 直接复用 CLI 内建 | 取决于 SDK / 自建 |
+| 多 CLI / Agent | 30+ 适配器，在配置里切换 | 取决于 SDK 覆盖面 |
+| 多机器人 | 同群多 bot，按 @ 分派 | 取决于实现 |
+| 终端直连 | 用 tmux 后端时，可 `tmux attach` 进真实 CLI 进程 | 取决于实现 |
+
 ## 各进程分别做什么
 
 | 进程 | 有几个 | 做什么 |
@@ -45,7 +62,7 @@ botmux 做的事情一句话就能说清：**把飞书里的消息，变成 AI �
 | 后端 | 怎么开启 | daemon 重启后 |
 |------|----------|---------------|
 | **tmux**（默认） | 什么都不用配 | CLI 一直活着，下次消息自动重新接上，上下文不丢 |
-| zmx / zellij / herdr | `backendType` 或 `BACKEND_TYPE` 显式指定 | 同样常驻，需要装对应工具 |
+| zmx / zellij / herdr / hc | `backendType` 或 `BACKEND_TYPE` 显式指定 | 同样常驻，需要装对应工具 |
 | pty | `BACKEND_TYPE=pty` 或 `backendType: "pty"` 显式指定 | CLI 跟着退出，重启后重新拉起 |
 
 tmux 不可用时，botmux **不会悄悄降级到 pty**，而是拦下新会话并弹卡提示安装。细节见 [tmux 会话常驻](/tmux) 和 [ZMX 后端](/zmx)。
@@ -73,7 +90,7 @@ daemon 启动时会自动恢复之前活跃的会话，所以飞书里的话题�
 | `src/worker.ts` | worker 进程：管理 CLI、渲染卡片、提供 Web 终端 |
 | `src/bot-registry.ts`、`src/config.ts` | 读取 `bots.json` 与全局配置 |
 | `src/adapters/cli/` | CLI 适配器，每种 CLI 一个文件（启动参数、输入方式、Skill 目录等） |
-| `src/adapters/backend/` | 会话后端：tmux、pty、zmx、zellij、herdr 等 |
+| `src/adapters/backend/` | 会话后端：tmux、pty、zmx、hc、zellij、herdr 等 |
 | `src/core/` | 会话管理、命令表与路由（`command-schema.ts` / `command-router.ts`）、worker 池、定时任务等 |
 | `src/im/lark/` | 飞书相关：事件分发、卡片构建与回调、API 调用、消息解析 |
 | `src/skills/` | 注入给 CLI 的内置 Skill |

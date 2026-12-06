@@ -69,6 +69,7 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
 }));
 
 vi.mock('../src/core/session-manager.js', () => ({
+  prepareFollowUpReforkInput: (_ds: unknown, input: unknown) => input,
   ensureSessionWhiteboard: vi.fn(),
   persistStreamCardState: vi.fn(),
 }));
@@ -188,6 +189,16 @@ describe('a session whose CLI has not taken its message yet', () => {
   });
 
   afterEach(() => __testOnly_setSuspendBackingVerifier());
+
+  it('honors viewer presence from the live worker IPC until its last socket closes', () => {
+    const { worker, woken, sessions } = overCapWithOnlyTheWokenSessionIdle();
+    worker.emit('message', { type: 'terminal_viewer_presence', connected: true });
+    expect(sweepIdleWorkers(sessions, { maxLiveWorkers: 1 })).toEqual([]);
+    worker.emit('message', { type: 'terminal_viewer_presence', connected: false });
+    expect(sweepIdleWorkers(sessions, { maxLiveWorkers: 1 })).toEqual([
+      { sessionId: woken.session.sessionId, reason: 'live_worker_cap' },
+    ]);
+  });
 
   it('is not suspended by the live-worker cap, the idle TTL or admission reclaim, then is once the CLI takes it', () => {
     const { worker, woken, sessions } = overCapWithOnlyTheWokenSessionIdle();

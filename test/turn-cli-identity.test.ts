@@ -15,7 +15,7 @@
  * Run:  npx vitest run --project unit test/turn-cli-identity.test.ts
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -23,6 +23,12 @@ import { join } from 'node:path';
 
 const tokens = new Map<string, string>();
 vi.mock('../src/utils/user-token.js', () => ({
+  // im/lark/client.ts imports this (attachment download); bun rejects a mock
+  // missing an imported export at link time.
+  resolveUserTokenWithScopes: vi.fn(async (appId: string, _secret: string, _brand: string, openId?: string) => {
+    const accessToken = tokens.get(`${appId}|${openId ?? ''}`) ?? null;
+    return accessToken ? { accessToken } : null;
+  }),
   resolveUserToken: vi.fn(async (appId: string, _secret: string, _brand: string, openId?: string) =>
     tokens.get(`${appId}|${openId ?? ''}`) ?? null),
   lookupAuthorizedUserName: vi.fn(() => undefined),
@@ -64,19 +70,25 @@ vi.mock('../src/services/lark-cli-auth.js', () => ({
 }));
 
 const { publishTurnCliIdentity, trackTurnIdentityPublication } = await import('../src/core/turn-cli-identity.js');
-const { clearRestoredLapses, unattendedTask, deliverUnattendedLapse, __resetUnattendedNoticesForTest } = await import('../src/core/capability-authorization.js');
-const { allowsPersonalIdentityForTurn, isOwnerActorTurnId, isUnattendedIdentityTurnId } = await import('../src/core/workflow-event-turn.js');
+const { clearRestoredLapses, unattendedTask, deliverUnattendedLapse, missingAuthorizationEntries, __resetUnattendedNoticesForTest } = await import('../src/core/capability-authorization.js');
+const { allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId, isUnattendedIdentityTurnId } = await import('../src/core/workflow-event-turn.js');
 const { writeSessionIdentity, recallProvenIdentityContent, rememberProvenIdentityContent, renderIdentityWrapper, sessionIdentityPath } = await import('../src/core/cli-identity.js');
 const { renewExpiringBytedcliIdentities, trackedBytedcliRenewalCount, forgetBytedcliIdentityRenewals } = await import('../src/core/bytedcli-identity-renewal.js');
 const { renewBytedcliJwts } = await import('../src/services/bytedcli-auth.js');
 const { capabilityOn, parseTriggerUserAuthConfig } = await import('../src/services/trigger-user-auth.js');
-const { noteSenderUnionId } = await import('../src/core/platform-credential-source.js');
+const { __setPlatformCredentialDepsForTest, noteSenderUnionId } = await import('../src/core/platform-credential-source.js');
 const { beginLarkCliLogin } = await import('../src/services/lark-cli-auth.js');
 const { prepareScheduledRecoveryRun } = await import('../src/core/scheduled-send.js');
 const { assertScheduledAuthorityCurrent, isManualScheduleRun, isManualScheduledTurn } = await import('../src/core/scheduled-turn-provenance.js');
 const { getLarkToolDelegation, rememberLarkToolDelegation } = await import('../src/core/lark-tool-delegation.js');
 const { activeIdentityTurns } = await import('../src/core/active-identity-turns.js');
 const { beginReplyTargetTurn } = await import('../src/core/reply-target.js');
+import * as scheduler from '../src/core/scheduler.js';
+import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
+import { executeScheduledTaskForTargets, ScheduleTargetExecutionError } from '../src/services/schedule-target-executor.js';
+import * as scheduleStore from '../src/services/schedule-store.js';
+import { dashboardEventBus } from '../src/core/dashboard-events.js';
+import { config } from '../src/config.js';
 
 const APP = 'cli_bot';
 const ALICE = 'ou_alice';
@@ -94,7 +106,12 @@ beforeEach(() => {
   forgetBytedcliIdentityRenewals();
   vi.mocked(renewBytedcliJwts).mockReset().mockResolvedValue(null);
 });
-afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => {
+  scheduler.stopScheduler();
+  scheduler.setScheduleAuthorityStore(null);
+  scheduler.setParkedRunCancellationHandler(null);
+  rmSync(dir, { recursive: true, force: true });
+});
 
 function botConfig(triggerUserAuth: unknown = { enabled: true, tools: ['lark-cli'] }) {
   return {
@@ -180,6 +197,31 @@ describe('publishTurnCliIdentity — lark-cli per-person HOME (device flow)', ()
     expect(outcomes.find(o => o.tool === 'lark-cli')?.state).toBe('needs-authorization');
     expect(resolveLarkCliHomeForTurn).toHaveBeenCalledWith(BOB);
   });
+});
+
+it('builds separate platform and local entries when an unattended run needs both credentials', async () => {
+  __setPlatformCredentialDepsForTest({ readBinding: () => ({
+    platformUrl: 'https://platform.example.test', machineToken: 'fixture-token', machineId: 'fixture-machine',
+  }) });
+  try {
+    const cfg = {
+      ...botConfig({ enabled: true, capabilities: ['lark-user', 'bytecloud'],
+        credentialSource: { 'lark-user': 'local', bytecloud: 'platform' } }),
+      larkToolBinding: false,
+    };
+    const startBytedcli = (await import('../src/services/bytedcli-auth.js')).beginBytedcliLogin;
+    vi.mocked(startBytedcli).mockClear();
+    const entries = await missingAuthorizationEntries(cfg, ALICE, {
+      known: { provider: 'bytedcli' }, published: () => '[reason=not_authorized]',
+    });
+    expect(entries).toEqual([
+      { provider: 'lark-cli', url: 'https://example.com/lark-device' },
+      { provider: 'bytedcli', platform: true },
+    ]);
+    expect(startBytedcli).not.toHaveBeenCalled();
+  } finally {
+    __setPlatformCredentialDepsForTest(null);
+  }
 });
 
 describe('publishTurnCliIdentity — the sender acts as themselves', () => {
@@ -578,9 +620,10 @@ describe('target daemon consumes signed message authority', () => {
     const { deliverDispatchWithUser, resolveDispatchUser, dispatchCallerFromReply } = await import('../src/core/dispatch-user-delegation.js');
     const { pickTurnReplyTarget, registryTurnMayAuthenticateHuman } = await import('../src/core/reply-target.js');
     const { resolveScheduledRunIdentity } = await import('../src/core/schedule-identity-claim.js');
-    const { isTalkerScheduledTask, authorizeTalkerScheduleRun, talkerSchedulePolicy, talkerScheduleChatType } = await import('../src/core/schedule-talker.js');
+    const { isTalkerScheduledTask, authorizeTalkerScheduleRun, talkerSchedulePolicy, talkerScheduleChatType, effectiveTalkerSchedulePolicy } = await import('../src/core/schedule-talker.js');
     const { buildUntilDoneRunPrompt, isAutoCompletedSchedule } = await import('../src/services/schedule-until-done.js');
     const { scheduleTimeZone } = await import('../src/utils/timezone.js');
+    const { admitSubstituteRoute } = await import('../src/services/substitute-route-audit.js');
     const source = ts.createSourceFile('daemon.ts', readFileSync('src/daemon.ts', 'utf8'), ts.ScriptTarget.Latest, true);
     const { clearSessionIdentity, clearSingleIdentityArtifacts, forgetProvenIdentityContent, removeUngovernedIdentityWrappers } = await import('../src/core/cli-identity.js');
     const { rememberLarkToolDelegation } = await import('../src/core/lark-tool-delegation.js');
@@ -588,10 +631,10 @@ describe('target daemon consumes signed message authority', () => {
     const { TRIGGER_USER_AUTH_TOOLS } = await import('../src/services/trigger-user-auth.js');
     const code = ['triggerUserAuthEnabledFor', 'prepareTurnCliIdentity', 'prepareNativeScheduledControlIdentity',
       'dispatchUserForTurn', 'targetUserForDelegation', 'checkDelegationRecipient', 'delegatedScheduleRuntimeDeps',
-      'talkerScheduleRuntimeDeps',
+      'talkerScheduleRuntimeDeps', 'talkerSchedulePolicyFor',
       'delegatedScheduleCliIdentity', 'prepareScheduledTurnCliIdentity', 'prepareDelegatedScheduledTurnIdentity',
       'refreshTurnCliIdentity', 'identityPublicationConflicted', 'identityModelForPublication',
-      'handleIdentityDecisionFlip', 'noteTurnReceived'].map(name => {
+      'handleIdentityDecisionFlip', 'observeAdmittedSubstituteTurn', 'noteTurnReceived'].map(name => {
       const fn = source.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === name);
       if (!fn) throw new Error('Missing production handler');
       return ts.transpileModule(fn.getText(source).replace(/^export\s+/, ''), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -641,7 +684,7 @@ describe('target daemon consumes signed message authority', () => {
         return new Set(options.member === false ? [] : ['ou_alice_target']);
       },
       publishTurnCliIdentity, trackTurnIdentityPublication, noteSenderUnionId, localeForBot: () => 'en',
-      clearRestoredLapses, unattendedTask, isUnattendedIdentityTurnId, allowsPersonalIdentityForTurn, isOwnerActorTurnId,
+      clearRestoredLapses, unattendedTask, isUnattendedIdentityTurnId, allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId,
       // This harness never configures an ownerOpenId; non-owner turns do not
       // evaluate the owner-only fence, and an owner fixture would be unresolved.
       getStrictOwnerOpenId: () => undefined,
@@ -671,11 +714,15 @@ describe('target daemon consumes signed message authority', () => {
       // The production runtime-deps helper is extracted above and assigned back
       // below, so neither entry point can fall back to a test-side mirror.
       isTalkerScheduledTask, authorizeTalkerScheduleRun, talkerScheduleChatType, talkerSchedulePolicy,
+      effectiveTalkerSchedulePolicy,
+      // Personal-assistant ownership of a chat: nobody owns one unless a test says so.
+      isAssistantOwnerOfChat: vi.fn((_app: string, _chat: string, _type: string, _openId?: string): boolean => false),
       talkerScheduleRuntimeDeps: undefined as any,
       noteScheduledIdentityGap: vi.fn(),
       noteScheduledIdentityRestored: vi.fn(),
-      isAutoCompletedSchedule, buildUntilDoneRunPrompt, scheduleTimeZone,
+      isAutoCompletedSchedule, buildUntilDoneRunPrompt, scheduleTimeZone, admitSubstituteRoute,
       scheduleStore: { effectiveScheduleChatIds: (task: any) => task.chatIds ?? [task.chatId] },
+      randomUUID,
       getDashboardAdminOpenIds: () => [ALICE],
       canOperate: vi.fn((_appId: string, _chatId: string, openId?: string) => openId === ALICE),
       scheduleAuthorityStore: undefined as any,
@@ -715,6 +762,7 @@ describe('target daemon consumes signed message authority', () => {
           compilerOptions: { target: ts.ScriptTarget.ES2022 },
         }).outputText;
         new Function('scope', 'with (scope) { ' + code + ' }')({
+          getAllBots: () => [],
           ...scopeValues, prepareTurnCliIdentity: handlers.prepareTurnCliIdentity, ...scope,
         });
       },
@@ -841,7 +889,15 @@ describe('target daemon consumes signed message authority', () => {
     let execute: (task: any, context: any) => Promise<void>;
     let dispatches = 0;
     h.installSchedulerCallback({
-      cfg: { larkAppId: APP }, scheduler: { setExecuteCallback: (fn: typeof execute) => { execute = fn; } },
+      cfg: { larkAppId: APP }, scheduler: {
+        setExecuteCallback: (fn: typeof execute) => { execute = fn; },
+        // The production callback reads the parked-run state and persists the
+        // per-target dispatch states. These tests run fresh (no parked run).
+        getRuntimeTask: () => undefined,
+        markDeferredTargetDispatching: () => false,
+        markDeferredTargetAccepted: () => false,
+        parkDeferredRun: () => false,
+      },
       executeScheduledTaskWithPrecondition: async (_task: any, _app: any, run: () => Promise<void>) => {
         await run(); return 'executed';
       },
@@ -1592,6 +1648,20 @@ describe('target daemon consumes signed message authority', () => {
     expect(identityBody('bytedcli', firstScheduledTurn)).toContain('team-member-cloud');
   });
 
+  it('runs an assistant owner\'s task without the talker switch, and stops once the chat has another owner', async () => {
+    const h = await targetHarness();
+    talkerSchedule(h);
+    let owner: string | undefined = 'ou_alice_target';
+    h.scopeValues.isAssistantOwnerOfChat = vi.fn((_app: string, _chat: string, _type: string, openId?: string) =>
+      !!openId && openId === owner);
+    bytedcliJwts.set('ou_alice_target', { cloudJwt: 'assistant-owner-cloud' });
+    await h.run(firstScheduledTurn);
+    expect(identityBody('bytedcli', firstScheduledTurn)).toContain('assistant-owner-cloud');
+    expect(h.scopeValues.isAssistantOwnerOfChat).toHaveBeenCalledWith(APP, 'oc_chat', 'group', 'ou_alice_target');
+    owner = 'ou_someone_else';
+    await expect(h.run(firstScheduledTurn)).rejects.toThrow(/disabled/);
+  });
+
   it('refuses a talker task when the switch changes during credential publication', async () => {
     const h = await targetHarness();
     enableTalkerPolicy(h);
@@ -1637,7 +1707,13 @@ describe('target daemon consumes signed message authority', () => {
     let execute: (task: any, context: any) => Promise<void>;
     let dispatches = 0;
     h.installSchedulerCallback({
-      cfg: { larkAppId: APP }, scheduler: { setExecuteCallback: (fn: typeof execute) => { execute = fn; } },
+      cfg: { larkAppId: APP }, scheduler: {
+        setExecuteCallback: (fn: typeof execute) => { execute = fn; },
+        getRuntimeTask: () => undefined,
+        markDeferredTargetDispatching: () => false,
+        markDeferredTargetAccepted: () => false,
+        parkDeferredRun: () => false,
+      },
       executeScheduledTaskWithPrecondition: async (_task: any, _app: any, run: () => Promise<void>) => {
         await run(); return 'executed';
       },
@@ -1676,7 +1752,13 @@ describe('target daemon consumes signed message authority', () => {
     let dispatches = 0;
     let revokeOnWait = true;
     h.installSchedulerCallback({
-      cfg: { larkAppId: APP }, scheduler: { setExecuteCallback: (fn: typeof execute) => { execute = fn; } },
+      cfg: { larkAppId: APP }, scheduler: {
+        setExecuteCallback: (fn: typeof execute) => { execute = fn; },
+        getRuntimeTask: () => undefined,
+        markDeferredTargetDispatching: () => false,
+        markDeferredTargetAccepted: () => false,
+        parkDeferredRun: () => false,
+      },
       executeScheduledTaskWithPrecondition: async (_task: any, _app: any, run: () => Promise<void>) => {
         if (revokeOnWait) {
           revokeOnWait = false;
@@ -1707,6 +1789,91 @@ describe('target daemon consumes signed message authority', () => {
     task.lastRunId = 'test-run-2';
     await execute!(task, { runId: 'test-run-2', trigger: 'scheduler', startedAt: new Date().toISOString() });
     expect(dispatches).toBe(1);
+  });
+
+  it('settles an ordinary non-TRAE dispatch error once without entering TRAE deferred retries', async () => {
+    const h = await targetHarness();
+    const previousDataDir = config.session.dataDir;
+    const authority = ScheduleAuthorityStore.open(dir);
+    const appendScheduleRunLog = vi.fn();
+    const publish = vi.spyOn(dashboardEventBus, 'publish');
+    let dispatches = 0;
+    try {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-11-09T15:00:00Z'));
+      config.session.dataDir = dir;
+      scheduleStore.setScheduleScope(APP);
+      authority.initializeApp(APP, []);
+      scheduler.setScheduleAuthorityStore(authority);
+      scheduler.setOwnerFilter(APP, true);
+      const task = scheduler.addTask({
+        id: 'nontrae1', name: 'ordinary CLI dispatch failure', schedule: 'every 30m',
+        prompt: 'check', workingDir: dir, chatId: 'oc_chat', larkAppId: APP,
+        creatorLarkAppId: APP,
+        owner: { kind: 'human', openId: ALICE, unionId: 'on_alice' },
+        repeat: { times: 2, completed: 0 },
+      });
+      h.scopeValues.scheduleAuthorityStore = authority;
+      h.scopeValues.getBot = () => ({
+        config: { ...botConfig({ enabled: false }), cliId: 'claude-code' },
+      });
+      (h.scopeValues as any).getAllBots = () => [h.scopeValues.getBot()];
+      h.installSchedulerCallback({
+        cfg: { larkAppId: APP, cliId: 'traex' },
+        scheduler,
+        executeScheduledTaskWithPrecondition: async (_task: any, _app: any, run: () => Promise<void>) => {
+          await run(); return 'executed';
+        },
+        executeScheduledTaskForTargets,
+        withBotTurnAdmission: (_app: any, run: () => Promise<void>) => run(),
+        activeSessions: new Map(), refreshCliVersion: vi.fn(),
+        ScheduleTargetExecutionError,
+        resolveScheduleRunLogErrorDetails: (_precondition: any, error: Error) => ({ error: error.message }),
+        executeScheduledTask: async (_task: any, _active: any, _refresh: any, _prompt: any, runtime: any) => {
+          dispatches += 1;
+          const selectedSession = {
+            ...h.ds,
+            session: {
+              ...h.ds.session,
+              cliId: 'claude-code',
+              cliLaunchSnapshot: { cliId: 'claude-code' },
+            },
+          };
+          expect(runtime.onBeforeDispatch(runtime.turnId, selectedSession)).toBe(true);
+          throw new Error('working directory disappeared');
+        },
+        appendScheduleRunLog,
+      });
+
+      expect(scheduler.runNow(task.id)).toEqual({ ok: true });
+      for (let i = 0; i < 20 && scheduler.getRuntimeTask(task.id, APP)?.lastStatus !== 'error'; i++) {
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      const settled = scheduler.getRuntimeTask(task.id, APP)!;
+      expect(settled.lastStatus).toBe('error');
+      expect(settled.lastError).toBe('working directory disappeared');
+      expect(settled.deferredRun).toBeUndefined();
+      expect(settled.repeat?.completed).toBe(1);
+      expect(appendScheduleRunLog.mock.calls.filter(([entry]) => entry.outcome === 'error')).toHaveLength(1);
+      expect(publish.mock.calls.filter(([event]) => event.type === 'schedule.fired')).toHaveLength(1);
+
+      // The ordinary cadence is still 30 minutes away. Ten scheduler ticks must
+      // not turn this one CLI failure into a TRAE handoff retry storm.
+      scheduler.startScheduler();
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(dispatches).toBe(1);
+      expect(scheduler.getRuntimeTask(task.id, APP)?.deferredRun).toBeUndefined();
+      expect(appendScheduleRunLog.mock.calls.filter(([entry]) => entry.outcome === 'error')).toHaveLength(1);
+      expect(publish.mock.calls.filter(([event]) => event.type === 'schedule.fired')).toHaveLength(1);
+    } finally {
+      scheduler.stopScheduler();
+      scheduler.setScheduleAuthorityStore(null);
+      scheduler.setParkedRunCancellationHandler(null);
+      authority.close();
+      config.session.dataDir = previousDataDir;
+      publish.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -1805,4 +1972,49 @@ describe('awaitTurnIdentityPublication — waits out a whole platform grant', ()
       vi.useRealTimers();
     }
   });
+});
+
+
+describe('strict ByteCloud publication', () => {
+  it('skips ByteCloud mint and companion publication on shared read turns', async () => {
+    bytedcliJwts.set(ALICE, { cloudJwt: 'never-export', codeJwt: 'never-code' });
+    const policy = { enabled: true, tools: ['bytedcli'], bytecloudExecution: 'read-machine-write-actor' } as const;
+    await publishTurnCliIdentity({ botConfig: { larkAppId: APP, triggerUserAuth: policy } as any,
+      sessionDataDir: dir, sessionId: SESSION, senderOpenId: ALICE, turnId: 'strict-read', storageModel: 'proven' });
+    expect(recallProvenIdentityContent(dir, SESSION, 'strict-read', 'bytedcli')).toBeUndefined();
+    expect(recallProvenIdentityContent(dir, SESSION, 'strict-read', 'codebase')).toBeUndefined();
+    expect(trackedBytedcliRenewalCount()).toBe(0);
+  });
+});
+
+
+it('fences an old async mint and later legacy publications after live strict mode selection', async () => {
+  const { mintBytedcliJwts } = await import('../src/services/bytedcli-auth.js');
+  let release!: (value: any) => void;
+  vi.mocked(mintBytedcliJwts).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+  let current = { enabled: true, tools: ['bytedcli'] } as any;
+  const args = { botConfig: botConfig(current), currentPolicy: () => current, sessionDataDir: dir,
+    sessionId: SESSION, senderOpenId: ALICE, turnId: 'racing-mint', storageModel: 'proven' as const };
+  const pending = publishTurnCliIdentity(args);
+  while (!release) await Promise.resolve();
+  current = { ...current, bytecloudExecution: 'read-machine-write-actor' };
+  release({ cloudJwt: 'late-cloud', codeJwt: 'late-code' });
+  await pending;
+  expect(recallProvenIdentityContent(dir, SESSION, 'racing-mint', 'bytedcli')).toBeUndefined();
+  expect(recallProvenIdentityContent(dir, SESSION, 'racing-mint', 'bitscli')).toBeUndefined();
+  const before = vi.mocked(mintBytedcliJwts).mock.calls.length;
+  current = { enabled: true, tools: ['bytedcli'] };
+  await publishTurnCliIdentity({ ...args, turnId: 'after-disable' });
+  expect(vi.mocked(mintBytedcliJwts).mock.calls.length).toBe(before);
+  expect(trackedBytedcliRenewalCount()).toBe(0);
+});
+
+it('records signed delegation without resolving ByteCloud material in strict mode', async () => {
+  const { mintBytedcliJwts } = await import('../src/services/bytedcli-auth.js');
+  const before = vi.mocked(mintBytedcliJwts).mock.calls.length;
+  const delegated = { targetOpenId: BOB, credentialOpenId: ALICE, unionId: 'on_actor', tools: ['bytedcli'] as any, dispatchRoot: 'om_root', recheck: () => undefined };
+  await publishTurnCliIdentity({ botConfig: botConfig({ enabled: true, tools: ['bytedcli'], bytecloudExecution: 'read-machine-write-actor' }),
+    sessionDataDir: dir, sessionId: SESSION, senderOpenId: undefined, delegatedIdentity: delegated, turnId: 'strict-delegation', storageModel: 'proven' });
+  expect(getLarkToolDelegation(dir, SESSION, 'strict-delegation')?.credentialOpenId).toBe(ALICE);
+  expect(vi.mocked(mintBytedcliJwts).mock.calls.length).toBe(before);
 });

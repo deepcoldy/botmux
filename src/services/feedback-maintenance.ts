@@ -8,6 +8,7 @@ import { readDurableProcessIdentity } from '../utils/process-identity.js';
 import { openDatabaseSync, type DatabaseSyncLike } from './sqlite-compat.js';
 import { readFeedbackStorageConfig } from './feedback-storage-config.js';
 import { FEEDBACK_TABLES } from './feedback-tables.js';
+import { isWecomFleetMemberName } from '../im/wecom/config/fleet-member-name.js';
 // `pg`-backed modules are loaded lazily: this module is statically imported by
 // daemon startup and `botmux send`, which must run with SQLite-only installs.
 import { inspectSendRecovery, recoveryAcknowledged, webhookRecoveryFingerprint } from './feedback-recovery.js';
@@ -155,6 +156,7 @@ export function startFeedbackMaintenanceParticipant(
 ): () => void {
   let running = false;
   let stoppedOutbox = false;
+  let reportFailureLogged = false;
   const tick = async () => {
     if (running) return;
     running = true;
@@ -169,8 +171,20 @@ export function startFeedbackMaintenanceParticipant(
         if (state.pending) blockers.push('pending_terminal_writes');
         if (state.failed) blockers.push('failed_terminal_writes');
         if (!blockers.length) {
-          await stopOutbox();
+          // Record the stop intent BEFORE awaiting. The injected stopOutbox
+          // wraps the dispatcher's quiesce(), which commits the stop
+          // (stopped=true and interval cleared) before it waits on the in-flight
+          // tick. If that tick rejects (e.g. transient SQLite BUSY/IO),
+          // quiesce() rejects and the old assignment-after-await left
+          // stoppedOutbox=false even though the dispatcher was already dead.
+          // A cancel landing in that window writes control=complete, so the
+          // `else if (stoppedOutbox)` resume branch was never reached and the
+          // outbox stayed unpolled until restart. The early marker makes every
+          // later complete/absent-control tick reconcile by rebuilding the
+          // dispatcher; a failed resume keeps the marker set and retries on the
+          // next tick (the assignment stays after the await in the resume branch).
           stoppedOutbox = true;
+          await stopOutbox();
           // Lazy import keeps `pg` out of the daemon/send module-load graph.
           const { closeFeedbackStorage, getFeedbackStorage } = await import('./feedback-storage.js');
           await closeFeedbackStorage(dataDir);
@@ -185,10 +199,25 @@ export function startFeedbackMaintenanceParticipant(
     } catch {
       writeFeedbackParticipant(dataDir, { generation: -1, ready: false, blockers: ['participant_check_failed'] });
     } finally { running = false; }
+    reportFailureLogged = false;
   };
-  const timer = setInterval(() => { void tick(); }, 500);
+  const runTick = () => {
+    // Keep console.error on this path instead of utils/logger: this failure
+    // fires while the report storage is broken, and the log sink may be broken
+    // too (e.g. stderr on a full filesystem). A direct process.stderr write then
+    // raises an async stream error; the daemon stdio guard re-throws non-pipe
+    // codes and the fatal guard exits. The runtime console path contains that
+    // sink failure and the poll survives.
+    // The fallback report can fail on the same filesystem as the primary one.
+    void tick().catch((error: unknown) => {
+      if (reportFailureLogged) return;
+      reportFailureLogged = true;
+      console.error(`[${new Date().toISOString()}] [ERROR] Feedback maintenance participant report unavailable:`, error);
+    });
+  };
+  const timer = setInterval(runTick, 500);
   timer.unref();
-  void tick();
+  runTick();
   return () => clearInterval(timer);
 }
 
@@ -239,6 +268,11 @@ export async function inspectFeedbackMaintenance(dataDir: string, migrationId: s
     if (!Array.isArray(fleet.procs)) throw new Error('feedback_fleet_state_invalid');
     for (const processState of fleet.procs) {
       if (processState.name === 'botmux-dashboard' || processState.name === 'topic-index' || processState.entry === 'dashboard' || processState.external || !processState.pid) continue;
+      // A WeCom gateway is not a Feishu daemon: its feedback outbox lives in its
+      // own bridge state and its core keeps its own data directory, so it never
+      // opens this feedback store, has no participant to register here and
+      // must not block the migration as an `unsupported_daemon`.
+      if (typeof processState.name === 'string' && isWecomFleetMemberName(processState.name)) continue;
       const identity = readDurableProcessIdentity(processState.pid);
       if (!identity) continue;
       if (!participants.some(participant => participant.processId === processState.pid && participant.processStartId === identity)) {

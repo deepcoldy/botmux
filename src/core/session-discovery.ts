@@ -10,7 +10,7 @@ import { homedir, platform } from 'node:os';
 import { basename, join } from 'node:path';
 import type { CliId } from '../adapters/cli/types.js';
 import { CLI_DISPLAY_NAMES } from '../adapters/cli/display-names.js';
-import { executableBasename } from '../adapters/cli/runtime.js';
+import { executableBasename, type CliRuntimeSnapshot } from '../adapters/cli/runtime.js';
 import { readClaudeSessionMeta } from '../services/claude-transcript.js';
 import { findCodexRolloutByPid } from '../services/codex-transcript.js';
 import { isZombieProcess } from './session-scope.js';
@@ -18,11 +18,13 @@ import { findCocoSessionByPid } from '../services/coco-transcript.js';
 import { findTraexRolloutByPid, readTraexThreadTitle } from '../services/traex-transcript.js';
 import { tmuxEnv } from '../setup/ensure-tmux.js';
 import { herdrExecutable } from '../utils/herdr-executable.js';
+import { defaultWrapperFsIo } from './sandbox-wrapper-launch.js';
 import { herdrPaneGrid } from '../utils/herdr-pane-grid.js';
 import { cleanLiveAdoptTitle } from '../utils/live-title.js';
 import { LSOF_EXEC_OPTIONS } from '../utils/process-open-files.js';
 import { PROCESS_TABLE_MAX_BUFFER } from '../utils/exec-limits.js';
 import { PROC_STAT_STARTTIME_INDEX, procStatFieldsAfterComm } from '../utils/proc-stat.js';
+import { isElectronHelperProcessArgv } from '../utils/electron-process.js';
 import { validateOrcaAdoptTarget, type OrcaAdoptableSession } from './orca-adopt-discovery.js';
 
 // macOS 没有 /proc，所以走 ps/lsof/pgrep 兜底。Linux 仍优先走 /proc 快路径。
@@ -75,6 +77,12 @@ export interface AdoptableSession {
 
 // ─── CLI process name → CliId mapping ────────────────────────────────────────
 
+/** Agent Local's separately distributed executable. Linux TASK_COMM_LEN also
+ *  exposes its 18-byte basename as the 15-byte `cursor-agent-lo`; argv retains
+ *  the full name. Keep both spellings narrow and explicit until upstream's
+ *  verified process shape adds another alias. */
+const CURSOR_AGENT_LOCAL_EXECUTABLES = new Set(['cursor-agent-local', 'cursor-agent-lo']);
+
 const CLI_COMM_MAP: Record<string, CliId> = {
   claude: 'claude-code',
   // Claude Code's npm package runs its native `bin/claude.exe`; that is the comm.
@@ -91,13 +99,15 @@ const CLI_COMM_MAP: Record<string, CliId> = {
   aiden: 'aiden',
   coco: 'coco',
   'cursor-agent': 'cursor',
+  'cursor-agent-local': 'cursor',
+  'cursor-agent-lo': 'cursor',
   // CoCo 的别名 traecli：某些发行版（如 trae）安装的可执行实际叫
   // `traecli`，tmux pane_current_command 仍显示 "coco" 是因为进程标题被
   // 改写过；macOS 下 `ps -o comm=` 拿到的是真实 argv[0]，因此这里需要
   // 把别名 traecli 也识别成 coco，否则 /adopt 扫不到这种会话。
   traecli: 'coco',
-  // TRAE（traex）是另一套 Codex 系 CLI，可执行就叫 `traex`，与上面 CoCo 的
-  // traecli 别名是两个不同的二进制（traecli 是 coco 的软链）。
+  // 新 TRAE 也可能把进程标题改成 traecli。readComm 会用已加载的可执行文件
+  // 消解这个别名；没有可验证身份时仍保留上面的旧 CoCo 映射。
   traex: 'traex',
   opencode: 'opencode',
   opencode2: 'opencode2',
@@ -198,6 +208,33 @@ export function bareShellLaunchGuidance(leafComm: string, expectedShell: string)
   };
 }
 
+/** Node launch scripts can own a native Codex leaf with a different name.
+ * Adopt discovery and renamed native binaries keep their exact filters. */
+export function managedCodexLeafExecutable(
+  runtime?: Pick<CliRuntimeSnapshot, 'source' | 'executable'>,
+  readHead = defaultWrapperFsIo(() => undefined).readHead,
+): string | undefined {
+  if (runtime?.source !== 'configured') return undefined;
+  const head = readHead(runtime.executable);
+  const argv = head?.startsWith('#!') ? head.slice(2).split('\n', 1)[0]!.trim().split(/\s+/) : [];
+  const interpreter = basename(argv[0] ?? '');
+  const command = basename((interpreter === 'env' ? argv[argv[1] === '-S' ? 2 : 1] : interpreter) ?? '');
+  if (command === 'node' || command === 'nodejs') return undefined;
+  return runtime.executable;
+}
+
+export function captureConfiguredCodexExecutable(
+  runtime: Pick<CliRuntimeSnapshot, 'source' | 'executable'> | undefined,
+  resolvedExecutable: string,
+): import('../services/session-contract.js').RuntimeIdentity['configuredExecutable'] {
+  if (runtime?.source !== 'configured') return undefined;
+  try {
+    const resolved = realpathSync(resolvedExecutable);
+    if (managedCodexLeafExecutable({ ...runtime, executable: resolved }) !== undefined) return undefined;
+    return { entry: runtime.executable, resolved };
+  } catch { return undefined; }
+}
+
 /** A configured Codex-compatible runtime opts discovery into an exact binary
  * identity. Without one, callers stay on the legacy static comm map. */
 function customCodexExecutableName(filterCliId?: CliId, filterExecutable?: string): string | undefined {
@@ -224,7 +261,7 @@ function customCodexExecutableName(filterCliId?: CliId, filterExecutable?: strin
  * Options that take a separate value may make the script slot ambiguous. In
  * that case this conservative parser can produce a false negative, which is the
  * required fail-closed direction for adopt discovery. */
-function launcherExecutableSlots(argv: string[]): string[] {
+function launcherExecutableSlots(argv: string[], node = false): string[] {
   if (argv.length === 0) return [];
   const slots = [argv[0]!];
   for (let index = 1; index < argv.length; index++) {
@@ -239,7 +276,7 @@ function launcherExecutableSlots(argv: string[]): string[] {
       // value as the script would recreate the arbitrary-argv false positive.
       // `--foo=value` carries its own value. Keep this allow-list deliberately
       // tiny and grow it only with a verified launcher shape.
-      if (arg.includes('=') || arg === '--enable-source-maps') continue;
+      if (arg.includes('=') || arg === '--enable-source-maps' || (node && arg === '--no-warnings')) continue;
       break;
     }
     slots.push(arg);
@@ -276,7 +313,21 @@ export function processExecutableArgvSlots(
   comm: string | undefined,
   argv: string[],
 ): string[] {
-  return isGenericLauncherComm(comm) ? launcherExecutableSlots(argv) : argv.slice(0, 1);
+  return isGenericLauncherComm(comm)
+    ? launcherExecutableSlots(argv, comm === 'node' || comm === 'nodejs' || comm === 'node.exe')
+    : argv.slice(0, 1);
+}
+
+/** Cursor's descendant BFS normally trusts comm only, because a wrapper's
+ *  arbitrary arguments can name its payload. Agent Local may instead run as
+ *  MainThread, so admit its exact executable names only from argv[0] or the
+ *  constrained launcher-script slot — never from later program arguments. */
+function isCursorAgentLocalExecutable(arg: string): boolean {
+  return CURSOR_AGENT_LOCAL_EXECUTABLES.has(executableBasename(arg));
+}
+
+function hasCursorAgentLocalExecutableArgv(comm: string, argv: string[]): boolean {
+  return processExecutableArgvSlots(comm, argv).some(isCursorAgentLocalExecutable);
 }
 
 export function cliIdForComm(
@@ -355,6 +406,74 @@ export function isNonInteractiveCodexArgv(argv: string[]): boolean {
   return false;
 }
 
+const TRAEX_NONINTERACTIVE_COMMANDS = new Set([
+  'mcp', 'mcp-server', 'app-server', 'exec', 'e', 'review', 'login', 'logout',
+  'completion', 'features', 'help', 'update', 'doctor', 'plugin', 'plugins', 'channel',
+  'worktree-apply', 'backend', 'dashboard', 'release-notes', 'connector', 'acp',
+  'remote-control', 'sandbox', 'debug', 'models', 'apply', 'a', 'archive', 'queue',
+  'delete', 'unarchive', 'exec-server', 'migrate', 'migrate-rollouts',
+]);
+
+// TRAE's root options are not identical to Codex's. Keep their actual arity so
+// an option value such as `--worktree-base mcp` cannot become a root command.
+const TRAEX_VALUE_OPTIONS = new Set([
+  '-c', '--config', '--enable', '--disable', '--remote', '--remote-auth-token-env',
+  '--disabled-tool', '--worktree-base', '--worktree-mode', '--session-id',
+  '--shell-tool-timeout', '-m', '--model', '--local-provider', '-p', '--profile',
+  '--permission-mode', '-s', '--sandbox', '-a', '--ask-for-approval', '-C', '--cd',
+  '--add-dir', '--allowed-tool', '--disallowed-tool',
+]);
+const TRAEX_OPTIONAL_VALUE_OPTIONS = new Set(['-w', '--worktree', '--resume']);
+const TRAEX_VARIADIC_VALUE_OPTIONS = new Set(['-i', '--image']);
+const TRAEX_BOOLEAN_OPTIONS = new Set([
+  '--oss', '--strict-config', '--no-daemon', '-y',
+  '--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust',
+  '--search', '--no-alt-screen',
+]);
+const TRAEX_NONINTERACTIVE_FLAGS = new Set(['--acp', '--help', '-h', '--version', '-V', '-v']);
+
+/** Startup probes share the interactive executable's comm. Inspect only the
+ * root command after applying TRAE's own option arities. Ambiguous optional or
+ * variadic values switch to an interactive tail; an unknown option also keeps
+ * the candidate because its following token may be a value, not a command.
+ * Missing exact argv is handled by the launcher's post-selection monitor. */
+export function isNonInteractiveTraexArgv(argv: string[]): boolean {
+  let interactiveSubcommand = false;
+  for (let index = 1; index < argv.length; index++) {
+    const arg = argv[index]!;
+    if (arg === '--') return false;
+    if (TRAEX_NONINTERACTIVE_FLAGS.has(arg)) return true;
+    if (TRAEX_VALUE_OPTIONS.has(arg)) { index++; continue; }
+    if (TRAEX_VARIADIC_VALUE_OPTIONS.has(arg)) {
+      interactiveSubcommand = true;
+      while (index + 1 < argv.length && argv[index + 1] !== '--' && !argv[index + 1]!.startsWith('-')) index++;
+      continue;
+    }
+    if (TRAEX_OPTIONAL_VALUE_OPTIONS.has(arg)) {
+      interactiveSubcommand = true;
+      const next = argv[index + 1];
+      if (next && next !== '--' && !next.startsWith('-')) index++;
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      const equals = arg.indexOf('=');
+      if (equals >= 0) {
+        const option = arg.slice(0, equals);
+        if (TRAEX_OPTIONAL_VALUE_OPTIONS.has(option) || TRAEX_VARIADIC_VALUE_OPTIONS.has(option)) {
+          interactiveSubcommand = true;
+        }
+        continue;
+      }
+      if (TRAEX_BOOLEAN_OPTIONS.has(arg)) continue;
+      return false;
+    }
+    if (interactiveSubcommand) continue;
+    if (arg === 'resume' || arg === 'fork') { interactiveSubcommand = true; continue; }
+    return TRAEX_NONINTERACTIVE_COMMANDS.has(arg);
+  }
+  return false;
+}
+
 /** Claude's bare help/version commands are metadata probes, not the resident
  * interactive CLI. Keep this deliberately narrow: other short-lived helpers
  * are handled by the startup liveness monitor rather than an argv blacklist. */
@@ -386,13 +505,25 @@ export function cliIdFromCommArgv(
       detected = 'codex';
     }
   } else if (!detected && COMM_ARGV_LAUNCHERS.has(comm)) {
-    for (const arg of argv) {
-      if (arg.startsWith('-')) continue;
-      const id = cliIdForComm(basename(arg), filterCliId);
-      if (id) { detected = id; break; }
+    // MainThread and interpreter names are shared with unrelated programs.
+    // Agent Local therefore requires an explicit Cursor filter AND a
+    // constrained executable argv slot; never accept its name from a later
+    // program argument. Other long-standing launcher identities are unchanged.
+    if (filterCliId === 'cursor' && hasCursorAgentLocalExecutableArgv(comm, argv)) {
+      detected = 'cursor';
+    } else {
+      for (const arg of argv) {
+        if (arg.startsWith('-') || isCursorAgentLocalExecutable(arg)) continue;
+        const id = cliIdForComm(basename(arg), filterCliId);
+        if (id) { detected = id; break; }
+      }
     }
   }
   if (!detected) return undefined;
+  // Every classifier consumer (tmux, Zellij, Herdr and validation) gets the
+  // same Cursor helper boundary. Comm-only BFS and Orca's independent process
+  // table apply the same predicate at their own match points.
+  if (detected === 'cursor' && isElectronHelperProcessArgv(argv)) return undefined;
   if (filterCliId && detected !== filterCliId) return undefined;
   return detected;
 }
@@ -410,13 +541,15 @@ function shellescape(s: string): string {
  *
  * 注意 macOS 的 `ps -o comm=` 返回完整可执行路径（如 `/usr/local/bin/claude`），
  * 所以这里统一做一次 basename，让上层匹配 CLI_COMM_MAP 的逻辑保持不变。
+ * `traecli` 名称有歧义时，用进程已加载的文件核验为 traex / coco；读不到身份
+ * 或文件名未知则保持原名，不凭调用方的 CLI 筛选猜测。
  *
  * 返回 undefined 表示进程不存在或读不到。
  */
 export function readComm(pid: number): string | undefined {
   if (IS_LINUX) {
     try {
-      return readFileSync(`/proc/${pid}/comm`, 'utf-8').trim();
+      return resolveTraeAliasComm(pid, readFileSync(`/proc/${pid}/comm`, 'utf-8').trim());
     } catch {
       // 落到下面的 ps 兜底
     }
@@ -427,10 +560,57 @@ export function readComm(pid: number): string | undefined {
       stdio: ['pipe', 'pipe', 'pipe'],
     }).trim();
     if (!out) return undefined;
-    return out.includes('/') ? basename(out) : out;
+    return resolveTraeAliasComm(pid, out.includes('/') ? basename(out) : out);
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Basename of the executable the pid has LOADED (the kernel image behind the
+ * process), distinct from its comm and argv[0]. Linux reads `/proc/<pid>/exe`;
+ * when that is unavailable (or on macOS/other Unix) falls back to the first
+ * `lsof -d txt` record. Returns undefined when the process is gone or
+ * inspection is denied.
+ *
+ * This is the deterministic identity signal for alias/launcher shapes: a shell
+ * wrapper script whose FILE is named `traex` gets comm `traex` on Linux (the
+ * shebang process is named after the script basename — measured on 5.15),
+ * while its loaded executable is the interpreter (`dash`/`bash`/`node`); the
+ * native TRAE binary's loaded image is `traex`. No cache: a pid may be reused.
+ */
+export function readLoadedExecutableBasename(pid: number): string | undefined {
+  let executable: string | undefined;
+  if (IS_LINUX) {
+    try { executable = readlinkSync(`/proc/${pid}/exe`); } catch { /* fall back to lsof */ }
+  }
+  if (!executable) {
+    try {
+      // -F fn: bare -Fn omits the structural `ftxt` field on real lsof
+      // (4.95.0 measured; upstream gates every field except `p` behind the
+      // selector), so f must be requested explicitly or the strict record
+      // check below can never match.
+      const out = execFileSync('lsof', ['-n', '-P', '-a', '-p', String(pid), '-d', 'txt', '-F', 'fn'], LSOF_EXEC_OPTIONS);
+      // The first text record is the executable, followed by mapped libraries.
+      // Never scan later mappings for a familiar basename or another pid.
+      const lines = out.split('\n');
+      if (lines[0] === `p${pid}` && lines[1] === 'ftxt' && lines[2]?.startsWith('n/')) {
+        executable = lines[2].slice(1);
+      }
+    } catch { /* inspection denied / process exited */ }
+  }
+  return executable ? basename(executable.replace(/ \(deleted\)$/, '')) : undefined;
+}
+
+/** `traecli` is a legacy CoCo alias AND a modern TRAE process title. Only the
+ * loaded executable can disambiguate them: argv[0] / the installation symlink
+ * can still carry the alias, or can have been retargeted since this pid started.
+ * Keep unknown identities on the legacy mapping; never choose a CLI merely
+ * because that is what the caller wants. No cache: a pid may be reused. */
+function resolveTraeAliasComm(pid: number, comm: string): string {
+  if ((comm.startsWith('.') ? comm.slice(1) : comm) !== 'traecli') return comm;
+  const name = readLoadedExecutableBasename(pid);
+  return name === 'traex' || name === 'coco' ? name : comm;
 }
 
 /**
@@ -663,10 +843,12 @@ export const CODEX_LEAF_SEARCH_DEPTH = 16;
  * session-id discovery and leaves the JSONL bridge watching a path the real CLI
  * never writes. This walks the launcher's DESCENDANTS to find the actual CLI.
  *
- * Executable matching is by process `comm`, not by searching argv. The launcher's own
- * argv carries the target name as a literal token (`aiden x claude` → "claude"
- * is in argv), so argv-scanning (cliIdFromCommArgv) would misidentify the
- * launcher itself as the CLI. The real CLI process has the binary as its comm
+ * Executable matching is normally by process `comm`, not by searching argv: the
+ * launcher's own argv carries the target name as a literal token
+ * (`aiden x claude` → "claude" is in argv), so unrestricted argv-scanning could
+ * misidentify a wrapper as the CLI. The one narrow exception is Cursor Agent
+ * Local under MainThread, matched only against constrained executable argv
+ * slots. Other real CLI processes have the binary as their comm
  * (`claude`, `codex`, …); the launcher's comm is its own (`node`/`aiden`). Codex
  * additionally excludes noninteractive commands such as `debug models`.
  *
@@ -719,9 +901,16 @@ function findLaunchedCliPidWithUnknownState(
       if (seen.has(pid)) continue;
       seen.add(pid);
       const comm = commOf(pid);
-      if (comm && cliIdForComm(comm, targetCliId, filterExecutable) === targetCliId) {
+      const cursorArgv = targetCliId === 'cursor' && comm ? cmdlineOf(pid) : undefined;
+      const matchesByComm = !!comm && cliIdForComm(comm, targetCliId, filterExecutable) === targetCliId;
+      const matchesCursorLocalArgv = targetCliId === 'cursor' && comm === 'MainThread'
+        && cursorArgv !== undefined && hasCursorAgentLocalExecutableArgv(comm, cursorArgv);
+      if (comm && (matchesByComm || matchesCursorLocalArgv)
+        && !(cursorArgv && isElectronHelperProcessArgv(cursorArgv))) {
         if (targetCliId === 'codex'
           && (isZombie(pid) || isNonInteractiveCodexArgv(cmdlineOf(pid)))) continue;
+        if (targetCliId === 'traex'
+          && (isZombie(pid) || isNonInteractiveTraexArgv(cmdlineOf(pid)))) continue;
         if (probes.isUnknownWrapper?.(pid, comm)) {
           // An unidentified wrapper may hide the real CLI in its pruned subtree.
           // Do not let a same-level helper become the fallback merely because
@@ -1274,8 +1463,8 @@ function resolveAdoptableSessionForPane(
   // ~/.claude/sessions/<pid>.json to the child, not the wrapper), so
   // reading meta off the launcher pid misses it and leaves sessionId
   // undefined → no bridgeJsonlPath → adopted claude's replies never reach
-  // Lark. findLaunchedCliPid does a comm-only BFS from the launcher's
-  // children to find the actual CLI binary. When none exists yet (or this
+  // Lark. findLaunchedCliPid searches the launcher's descendants for the actual
+  // CLI binary, excluding Electron helpers. When none exists yet (or this
   // process legitimately IS the CLI running under a launcher comm, e.g. a
   // node-based CLI with no renamed process title), fall back to match.pid.
   //

@@ -4,12 +4,16 @@ import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 
+const MISSING_SCANS_TO_FORGET = 2;
+
 export interface FollowEntry {
   status: 'pending' | 'inviting' | 'joined' | 'approval' | 'failed' | 'removed';
   attempts: number;
   retryAt?: number;
   attemptId?: string;
   startedAt?: number;
+  /** Scan-inferred removals can be corrected by later membership evidence. */
+  removalSource?: 'snapshot';
 }
 export interface OwnerGroupFollowState {
   version: 1;
@@ -19,8 +23,19 @@ export interface OwnerGroupFollowState {
   revision: number;
   initialized: boolean;
   knownChatIds: string[];
+  /** Consecutive complete snapshots missing a baseline chat; absent in older v1 journals. */
+  missingChatScans?: Record<string, number>;
+  /** Consecutive membership snapshots missing a joined bot; absent in older v1 journals. */
+  missingBotChatScans?: Record<string, number>;
   entries: Record<string, FollowEntry>;
   authNoticeAt?: number;
+}
+
+export function canClaimFollowEntry(entry: FollowEntry, now: number): boolean {
+  return entry.attempts < 3 && (
+    entry.status === 'pending' && (entry.retryAt ?? 0) <= now
+    || entry.status === 'inviting' && now - (entry.startedAt ?? now) >= 120_000
+  );
 }
 
 /** One journal per bot; no credentials or message contents are persisted. */
@@ -39,9 +54,11 @@ export class OwnerGroupFollowStore {
         || typeof state.active !== 'boolean' || typeof state.initialized !== 'boolean'
         || !Number.isSafeInteger(state.revision) || state.revision < 0
         || !Array.isArray(state.knownChatIds) || state.knownChatIds.some(id => !validChatId(id))
+        || !validMissingScans(state.missingChatScans) || !validMissingScans(state.missingBotChatScans)
         || !state.entries || typeof state.entries !== 'object' || Array.isArray(state.entries)
         || Object.entries(state.entries).some(([id, entry]) => !validChatId(id) || !entry
           || !['pending', 'inviting', 'joined', 'approval', 'failed', 'removed'].includes(entry.status)
+          || (entry.removalSource !== undefined && (entry.status !== 'removed' || entry.removalSource !== 'snapshot'))
           || !Number.isInteger(entry.attempts) || entry.attempts < 0)) {
       throw new Error('invalid owner group follow journal');
     }
@@ -67,6 +84,8 @@ export class OwnerGroupFollowStore {
         version: 1, scope, active: enabled, epoch: randomUUID(), revision: previous?.revision ?? 0,
         initialized: keepBaseline ? previous.initialized : false,
         knownChatIds: keepBaseline ? previous.knownChatIds : [],
+        ...(keepBaseline && previous.missingChatScans ? { missingChatScans: previous.missingChatScans } : {}),
+        ...(keepBaseline && previous.missingBotChatScans ? { missingBotChatScans: previous.missingBotChatScans } : {}),
         entries: sameOwner ? Object.fromEntries(Object.entries(previous.entries)
           .filter(([, entry]) => keepBaseline || entry.status === 'removed' || entry.status === 'joined')) : {},
         ...(keepBaseline && previous.authNoticeAt !== undefined ? { authNoticeAt: previous.authNoticeAt } : {}),
@@ -84,30 +103,75 @@ export class OwnerGroupFollowStore {
       return true;
     });
   }
-  observe(epoch: string, chats: readonly string[], botChats: ReadonlySet<string>, excluded: ReadonlySet<string>, snapshotRevision?: number): number | undefined {
+  observe(epoch: string, chats: readonly string[], botChats: ReadonlySet<string>, ineligible: ReadonlySet<string>, snapshotRevision?: number): number | undefined {
     let revision: number | undefined;
     const updated = this.update(epoch, state => {
       // A second daemon can settle an invitation while these snapshots await.
       // Its newer state wins; an old absence must not manufacture a removal.
       if (snapshotRevision !== undefined && state.revision !== snapshotRevision) return false;
       const known = new Set(state.knownChatIds);
+      const current = new Set(chats);
+      const previousMissing = state.missingChatScans ?? {};
+      const missing = new Map<string, number>();
+      const botMissing = new Map(Object.entries(state.missingBotChatScans ?? {}));
+      // Positive bot membership is authoritative even when the owner listing
+      // omits the chat: it breaks consecutive absence and corrects only
+      // scan-inferred removals, never event or legacy tombstones.
+      for (const chatId of botChats) {
+        botMissing.delete(chatId);
+        const entry = state.entries[chatId];
+        if (entry?.status === 'removed' && entry.removalSource === 'snapshot') {
+          state.entries[chatId] = { status: 'joined', attempts: entry.attempts };
+        }
+      }
+      const retainedMissing: string[] = [];
+      for (const chatId of known) {
+        if (current.has(chatId)) continue;
+        const count = (previousMissing[chatId] ?? 0) + 1;
+        if (count >= MISSING_SCANS_TO_FORGET) {
+          botMissing.delete(chatId);
+          continue;
+        }
+        missing.set(chatId, count);
+        retainedMissing.push(chatId);
+      }
       for (const chatId of chats) {
         const entry = state.entries[chatId];
-        if (entry?.status === 'removed') continue;
-        if (excluded.has(chatId) && (entry?.status === 'pending' || entry?.status === 'inviting')) {
-          delete state.entries[chatId];
+        // Event removals and legacy removed entries are permanent tombstones.
+        if (entry?.status === 'removed' && entry.removalSource !== 'snapshot') {
+          botMissing.delete(chatId);
           continue;
         }
         if (botChats.has(chatId)) {
+          botMissing.delete(chatId);
           state.entries[chatId] = { status: 'joined', attempts: entry?.attempts ?? 0 };
-        } else if (entry?.status === 'joined') {
-          state.entries[chatId] = { ...entry, status: 'removed' };
-        } else if (state.initialized && !known.has(chatId) && !entry && !excluded.has(chatId)) {
+          continue;
+        }
+        if (entry?.status === 'joined') {
+          const count = (botMissing.get(chatId) ?? 0) + 1;
+          if (count >= MISSING_SCANS_TO_FORGET) {
+            state.entries[chatId] = { ...entry, status: 'removed', removalSource: 'snapshot' };
+            botMissing.delete(chatId);
+          } else {
+            botMissing.set(chatId, count);
+          }
+          continue;
+        }
+        botMissing.delete(chatId);
+        if (ineligible.has(chatId)) {
+          if (entry?.status === 'pending' || entry?.status === 'inviting') delete state.entries[chatId];
+          continue;
+        }
+        if (state.initialized && !known.has(chatId) && !entry) {
           state.entries[chatId] = { status: 'pending', attempts: 0 };
         }
       }
-      // Only a complete successful listing may become a baseline.
-      state.knownChatIds = [...chats];
+      // Only a complete successful listing reaches this point, but even one
+      // can transiently omit an existing chat. Forget it only after consecutive
+      // snapshots confirm absence; intervening presence resets its count.
+      state.knownChatIds = [...chats, ...retainedMissing];
+      state.missingChatScans = Object.fromEntries(missing);
+      state.missingBotChatScans = Object.fromEntries(botMissing);
       state.initialized = true;
       revision = state.revision + 1;
     });
@@ -118,15 +182,21 @@ export class OwnerGroupFollowStore {
     const updated = this.update(epoch, state => {
       if (expectedRevision !== undefined && state.revision !== expectedRevision) return false;
       const entry = state.entries[chatId];
-      if (!entry || entry.attempts >= 3) return false;
-      const ready = entry.status === 'pending' && (entry.retryAt ?? 0) <= now;
-      const stale = entry.status === 'inviting' && now - (entry.startedAt ?? now) >= 120_000;
-      if (!ready && !stale) return false;
+      if (!entry || !canClaimFollowEntry(entry, now)) return false;
       const attemptId = randomUUID();
       state.entries[chatId] = { status: 'inviting', attempts: entry.attempts + 1, attemptId, startedAt: now };
       result = { attemptId, revision: state.revision + 1 };
     });
     return updated ? result : undefined;
+  }
+  skipOversizedChat(epoch: string, chatId: string, expectedRevision: number): number | undefined {
+    const updated = this.update(epoch, state => {
+      if (state.revision !== expectedRevision) return false;
+      // The chat is already in the observed baseline. Dropping its entry
+      // prevents backfill when its size or the limit changes.
+      delete state.entries[chatId];
+    });
+    return updated ? expectedRevision + 1 : undefined;
   }
   finish(epoch: string, chatId: string, attemptId: string, result: 'joined' | 'approval' | 'failed' | 'retry' | 'authorization', now: number): number | undefined {
     let revision: number | undefined;
@@ -150,9 +220,15 @@ export class OwnerGroupFollowStore {
       const state = this.read();
       if (!state?.active) return;
       state.entries[chatId] = { status: 'removed', attempts: state.entries[chatId]?.attempts ?? 0 };
+      delete state.missingBotChatScans?.[chatId];
       this.write(state);
     });
   }
+}
+
+function validMissingScans(value: unknown): boolean {
+  return value === undefined || (value !== null && typeof value === 'object' && !Array.isArray(value)
+    && Object.entries(value).every(([id, count]) => validChatId(id) && Number.isSafeInteger(count) && count >= 1));
 }
 
 function validChatId(id: unknown): id is string { return typeof id === 'string' && /^oc_[A-Za-z0-9_-]+$/.test(id); }

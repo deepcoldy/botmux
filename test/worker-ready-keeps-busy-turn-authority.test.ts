@@ -1,17 +1,39 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { decideQueuedReadyTransition } from '../src/core/queued-ready-transition.js';
+import { ClaudeModelRequestClock } from '../src/services/claude-transcript.js';
+import { CodexBridgeQueue, preStartAttributionLeaseRemainingMs, STRUCTURED_SUBMIT_START_GRACE_MS } from '../src/services/codex-bridge-queue.js';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
+import {
+  isAntigravityIdleComposerScreen,
+  isAntigravityInterruptedScreen,
+  parseAntigravityFooterBackgroundTasks,
+  parseAntigravityFooterCounts,
+  parseAntigravityFooterEvidence,
+  parseAntigravityFooterSubagents,
+} from '../src/adapters/cli/antigravity.js';
+import {
+  hasAntigravityPendingTasks,
+  hasAntigravityTranscriptPendingTasks,
+  resolveAntigravityTranscriptPath,
+  type AntigravityTranscriptState,
+} from '../src/services/antigravity-transcript.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 /**
  * A prompt-ready edge that the worker itself turns back into `working` is not
  * the turn's terminal boundary (#1723): the turn is quiet only while its
- * background agents run, or the argv-baked first prompt is still executing.
+ * background agents/tasks run, or the argv-baked first prompt is still executing.
  * Releasing the turn's authority there revokes the live origin the still
  * running work reports through, so its `botmux report` is refused as stale.
  */
 function harness(opts: {
+  cliId?: string;
   backgroundAgents?: number;
+  antigravityState?: AntigravityTranscriptState;
+  onAntigravityDrain?: (state: AntigravityTranscriptState) => void;
   argvPromptBusy?: boolean;
   pendingMessages?: unknown[];
   queuedTypeAheadTurns?: unknown[];
@@ -20,10 +42,15 @@ function harness(opts: {
   const authority = new ActiveTurnAuthority();
   authority.reserve({ turnId: 'turn-a', caller });
   authority.markStarted({ turnId: 'turn-a', caller });
+  const cliId = opts.cliId ?? 'claude-code';
+  const agyState: AntigravityTranscriptState = { ...(opts.antigravityState ?? {}) };
+  const codexBridgeDrainAndMaybeEmit = vi.fn(() => {
+    opts.onAntigravityDrain?.(agyState);
+  });
   const scope: Record<string, any> = {
     isPromptReady: false, isFlushing: false, durableTurnInFlight: false,
     preserveActiveTurnAuthorityForReady: false,
-    lastInitConfig: { cliId: 'claude-code' }, effectiveBackendType: 'tmux',
+    lastInitConfig: { cliId }, effectiveBackendType: 'tmux',
     activeTurnAuthority: authority,
     releaseActiveTurnAuthority: vi.fn(() => authority.clear()),
     pendingMessages: opts.pendingMessages ?? [], pendingRawInputs: [], pendingAdoptMessages: [], pendingSessionRename: null,
@@ -31,8 +58,13 @@ function harness(opts: {
     queuedTurnAdvanceConsumedForPrompt: undefined,
     ptyOutputGeneration: { snapshot: () => 1 }, queuedTypeAheadTurns: opts.queuedTypeAheadTurns ?? [], promptReadyEdges: 0,
     decideQueuedReadyTransition,
-    inflightInputs: { onTurnComplete: vi.fn() },
+    inflightInputs: { onTurnComplete: vi.fn(), takeStartedCarryOver: vi.fn(() => []) },
     backgroundTaskTracker: { pendingTurnAgents: () => opts.backgroundAgents ?? 0 },
+    structuredBridgeIs: (id: string) => cliId === id,
+    antigravityBridgeState: () => agyState,
+    hasAntigravityPendingTasks,
+    codexBridgeDrainAndMaybeEmit,
+    revokePromptReadiness: () => { scope.isPromptReady = false; },
     spawnArgvInitialPromptBusy: opts.argvPromptBusy === true,
     spawnArgvNeedsWorkingSeed: false,
     renderer: { snapshot: () => ({ content: '' }) },
@@ -50,7 +82,7 @@ function harness(opts: {
     publishScreenStatus: vi.fn(),
     classifyUsageLimitWithNativeEvidence: () => ({}),
     projectedRuntimeScreenStatus: () => 'idle',
-    backgroundWaitPayload: () => ({}),
+    backgroundWaitPayload: () => ({}), modelRequestPayload: () => ({}), modelRequestClock: new ClaudeModelRequestClock(),
     flushPending: vi.fn(),
     log: vi.fn(),
   };
@@ -64,6 +96,103 @@ function harness(opts: {
 }
 
 describe('a prompt-ready edge that is not the turn boundary keeps the turn authority', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it('does not authorize a standalone restart note on a timeout-forced ready edge', () => {
+    const h = harness();
+    h.awaitingFirstPrompt = false;
+    h.cliSpawnGeneration = 2;
+    h.firstPromptTimeoutRestartGeneration = 2;
+    h.inflightInputs.takeStartedCarryOver = () => [];
+    h.deliverRestartInterruptionNote = vi.fn();
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.deliverRestartInterruptionNote).toHaveBeenCalledExactlyOnceWith(false);
+    expect(h.firstPromptTimeoutRestartGeneration).toBeUndefined();
+  });
+
+  it('does not retire the started carry at the deferred settle evidence edge', () => {
+    // R5 regression: the idle edge inside settleThenFlush is deferred
+    // (isSettlingFirstFlush) and the later settle-completion markReady may still
+    // be rejected by lifecycle/admission guards. Retirement must NOT happen at
+    // this pre-commit edge; it is centralized at the accepted-ready commit.
+    const h = harness();
+    h.isSettlingFirstFlush = true;
+    h.cliSpawnGeneration = 7;
+    h.restartCarryRetireGeneration = 7;
+    const takeStartedCarryOver = vi.fn(() => [{ turnId: 'om_consumed' }]);
+    h.inflightInputs.takeStartedCarryOver = takeStartedCarryOver;
+    loadWorkerFunction('markPromptReady', h)('screen');
+    expect(takeStartedCarryOver).not.toHaveBeenCalled();
+    expect(h.restartCarryRetireGeneration).toBe(7);
+  });
+
+  it('retires the armed generation carry on an evidence-bearing ready edge', () => {
+    // C7: a real idle/PTY edge carries source ('screen'); after all guards pass
+    // the central commit retires the generation-scoped carry once.
+    const h = harness();
+    h.cliSpawnGeneration = 7;
+    h.restartCarryRetireGeneration = 7;
+    const takeStartedCarryOver = vi.fn(() => [{ turnId: 'om_consumed' }]);
+    h.inflightInputs.takeStartedCarryOver = takeStartedCarryOver;
+    loadWorkerFunction('markPromptReady', h)('screen');
+    expect(h.isPromptReady).toBe(true);
+    expect(takeStartedCarryOver).toHaveBeenCalledTimes(1);
+    expect(h.restartCarryRetireGeneration).toBeUndefined();
+    expect(h.log).toHaveBeenCalledWith(expect.stringContaining('Resumed conversation already holds 1 started input(s)'));
+  });
+
+  it('does not retire the carry on a source-less forced ready (hard-cap / evidence-less gate)', () => {
+    // R6 regression: the hard-cap forced markPromptReady() reaches the accepted
+    // commit with no prompt evidence; isPromptReady latches but the carry must
+    // be preserved so a later crash before the real prompt still requeues it.
+    const h = harness();
+    h.awaitingFirstPrompt = false;
+    h.cliSpawnGeneration = 7;
+    h.restartCarryRetireGeneration = 7;
+    h.firstPromptTimeoutRestartGeneration = 7;
+    const takeStartedCarryOver = vi.fn(() => [{ turnId: 'om_consumed' }]);
+    h.inflightInputs.takeStartedCarryOver = takeStartedCarryOver;
+    h.deliverRestartInterruptionNote = vi.fn();
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(true);
+    expect(takeStartedCarryOver).not.toHaveBeenCalled();
+    expect(h.restartCarryRetireGeneration).toBe(7);
+  });
+
+  it('retires the carry on a source-less normal first-ready while awaitingFirstPrompt', () => {
+    // R7 regression: transcript-final external / Herdr authoritative idle calls
+    // markPromptReady() with no source while the entry-time awaitingFirstPrompt
+    // is still true. The central condition must treat that as confirmed even
+    // without a source or settle opts.
+    const h = harness();
+    h.awaitingFirstPrompt = true;
+    h.cliSpawnGeneration = 7;
+    h.restartCarryRetireGeneration = 7;
+    h.renderer = { snapshot: () => ({ content: '' }), markNewTurn: vi.fn() };
+    h.deliverRestartInterruptionNote = vi.fn();
+    h.clearPostHookEvidenceFallback = vi.fn();
+    const takeStartedCarryOver = vi.fn(() => [{ turnId: 'turn-old' }]);
+    h.inflightInputs.takeStartedCarryOver = takeStartedCarryOver;
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(true);
+    expect(takeStartedCarryOver).toHaveBeenCalledTimes(1);
+    expect(h.restartCarryRetireGeneration).toBeUndefined();
+  });
+
+  it('retires the carry when the settle completion reports observed prompt evidence', () => {
+    // R4 path: settleThenFlush completes with promptReadyDetectedDuringSettle /
+    // readyPatternSeenDuringHold and passes promptEvidenceConfirmed via opts
+    // even though its markPromptReady call is source-less.
+    const h = harness();
+    h.cliSpawnGeneration = 7;
+    h.restartCarryRetireGeneration = 7;
+    const takeStartedCarryOver = vi.fn(() => [{ turnId: 'om_consumed' }]);
+    h.inflightInputs.takeStartedCarryOver = takeStartedCarryOver;
+    loadWorkerFunction('markPromptReady', h)(undefined, { promptEvidenceConfirmed: true });
+    expect(takeStartedCarryOver).toHaveBeenCalledTimes(1);
+    expect(h.restartCarryRetireGeneration).toBeUndefined();
+  });
+
   it('keeps it while background agents of the turn are still running', () => {
     const h = harness({ backgroundAgents: 1 });
     loadWorkerFunction('markPromptReady', h)();
@@ -90,6 +219,23 @@ describe('a prompt-ready edge that is not the turn boundary keeps the turn autho
     expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
   });
 
+  it('does not publish a predecessor idle frame after disk sync promotes a successor', () => {
+    const h = harness();
+    h.currentBotmuxTurnId = 'turn-a';
+    h.syncQueuedTurnsFromMarkerDisk = () => {
+      h.currentBotmuxTurnId = 'turn-b';
+      return true;
+    };
+
+    loadWorkerFunction('markPromptReady', h)();
+
+    expect(h.currentBotmuxTurnId).toBe('turn-b');
+    expect(h.send).not.toHaveBeenCalledWith(expect.objectContaining({
+      type: 'screen_update', status: 'idle', turnId: 'turn-b',
+    }));
+    expect(h.publishScreenStatus).not.toHaveBeenCalledWith('idle');
+  });
+
   it('still releases it at a real end-of-turn ready', () => {
     const h = harness();
     loadWorkerFunction('markPromptReady', h)();
@@ -97,5 +243,908 @@ describe('a prompt-ready edge that is not the turn boundary keeps the turn autho
     expect(h.publishScreenStatus).toHaveBeenCalledWith('idle');
     expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
     expect(h.activeTurnAuthority.snapshot()).toBeUndefined();
+  });
+
+  it.each(['matches', 'other turn', 'old attempt', 'adopt', 'type-ahead', 'missed predecessor final'] as const)(
+    'defers Cursor ready only when a submitted pre-start marker matches the active attempt (%s)', scenario => {
+      const h = harness({ cliId: 'cursor' });
+      let now = 1_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => now);
+      const queue = new CodexBridgeQueue(() => now);
+      const typeAhead = scenario === 'type-ahead';
+      const missedFinal = scenario === 'missed predecessor final';
+      if (typeAhead || missedFinal) {
+        const predecessor = typeAhead ? 'turn-a' : 'turn-old';
+        queue.mark(predecessor, 'First prompt', now);
+        queue.ingest([{ kind: 'user', text: 'First prompt', timestampMs: now, uuid: 'native-start' }]);
+        if (typeAhead) h.queuedTypeAheadTurns.push({ turnId: 'turn-b' });
+      }
+      const turnId = scenario === 'other turn' || typeAhead ? 'turn-b' : 'turn-a';
+      const attempt = scenario === 'old attempt' ? 1 : undefined;
+      queue.mark(turnId, 'Read the workspace', now, attempt);
+      queue.beginSubmitVerification(turnId, now, attempt);
+      queue.finishSubmitVerification(turnId, now, attempt);
+      Object.assign(h, {
+        effectiveBackendType: 'pty',
+        codexBridgeQueue: queue,
+        rpcTurnsAwaitingActivation: new Map(),
+        rpcLifecycleFailClosedOwners: new Map(),
+        rpcTerminalHydrationOwners: new Map(),
+        isStructuredBridgeLifecycleBlockingCli: () => false,
+        busyReadyLogThrottle: { shouldLog: () => false },
+        flushQueuedInputAfterTurnStartEvidence: vi.fn(),
+        scheduleStructuredStartGraceRecheck: vi.fn(),
+        preStartAttributionLeaseRemainingMs,
+      });
+      h.lastInitConfig.adoptMode = scenario === 'adopt';
+      h.cursorPreStartGraceRemainingMs = loadWorkerFunction('cursorPreStartGraceRemainingMs', h);
+      h.hasStructuredLifecycleBlock = loadWorkerFunction('hasStructuredLifecycleBlock', h);
+      const markReady = loadWorkerFunction('markPromptReady', h);
+
+      now += 3_500;
+      markReady();
+      if (scenario !== 'matches' && !typeAhead && !missedFinal) {
+        expect(h.isPromptReady).toBe(true);
+        expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+        return;
+      }
+      expect(h.isPromptReady).toBe(false);
+      expect(h.activeTurnAuthority.snapshot()?.turnId).toBe('turn-a');
+      expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+      expect(h.scheduleStructuredStartGraceRecheck).toHaveBeenCalledWith(STRUCTURED_SUBMIT_START_GRACE_MS - 3_500);
+
+      // A swallowed submit expires through the normal bridge lease path.
+      now += STRUCTURED_SUBMIT_START_GRACE_MS + 1;
+      // An open predecessor protects FIFO attribution but must not keep the
+      // successor's ability to veto an idle edge alive forever.
+      expect(queue.pruneExpiredPreStartHeads().map(turn => turn.turnId))
+        .toEqual(typeAhead || missedFinal ? [] : ['turn-a']);
+      markReady();
+      expect(h.isPromptReady).toBe(true);
+      expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+    },
+  );
+
+  it('keeps it while an Antigravity background command is still pending (including when newly drained on ready)', () => {
+    const h = harness({
+      cliId: 'antigravity',
+      onAntigravityDrain: (state) => { state.hasPendingTask = true; },
+    });
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.codexBridgeDrainAndMaybeEmit).toHaveBeenCalledWith({ signalIdle: false });
+    expect(h.isPromptReady).toBe(false);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('working');
+    expect(h.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'screen_update' }));
+    expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+    expect(h.activeTurnAuthority.snapshot()?.turnId).toBe('turn-a');
+  });
+
+  it('keeps it while an Antigravity subagent is still pending', () => {
+    const h = harness({
+      cliId: 'antigravity',
+      antigravityState: { pendingSubagentIds: ['conv-sub-1'] },
+    });
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(false);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('working');
+    expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+    expect(h.activeTurnAuthority.snapshot()?.turnId).toBe('turn-a');
+  });
+
+  it.each([
+    ['a queued message', { pendingMessages: [{ content: 'next' }] }],
+    ['a queued type-ahead turn', { queuedTypeAheadTurns: [{ turnId: 'turn-b' }] }],
+  ])('still releases Antigravity authority when the ready hands the CLI to %s', (_label, queued) => {
+    const h = harness({
+      cliId: 'antigravity',
+      antigravityState: { hasPendingTask: true },
+      ...queued,
+    });
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+  });
+
+  it('releases Antigravity authority once pending tasks and subagents have cleared', () => {
+    const h = harness({
+      cliId: 'antigravity',
+      antigravityState: { hasPendingTask: false, pendingSubagentIds: [] },
+    });
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(true);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('idle');
+    expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+    expect(h.activeTurnAuthority.snapshot()).toBeUndefined();
+  });
+});
+
+describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt bridge mode', () => {
+  const idleFooter = '────────\n>\n────────\n? for shortcuts';
+  const pendingFooter = `${idleFooter} · gemini-4-neon · 1 task(s) · /tasks`;
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  function sendModeHarness(opts: {
+    records: any[];
+    awaitingFirstPrompt?: boolean;
+    turnStarted?: boolean;
+    screen?: string;
+    bridgeActive?: boolean;
+    bridgeAttached?: boolean;
+  }) {
+    const fakeHome = mkdtempSync(join(tmpdir(), 'bmx-agy-send-authority-'));
+    dirs.push(fakeHome);
+    const cid = '22222222-2222-2222-2222-222222222222';
+    const logsDir = join(fakeHome, '.gemini', 'antigravity-cli', 'brain', cid, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    const transcriptPath = join(logsDir, 'transcript.jsonl');
+    writeFileSync(transcriptPath, opts.records.map(r => JSON.stringify(r)).join('\n') + '\n');
+
+    const h = harness({ cliId: 'antigravity' });
+    if (opts.turnStarted === false) {
+      h.activeTurnAuthority.clear();
+    }
+    h.lastInitConfig = { cliId: 'antigravity', workingDir: fakeHome, env: { HOME: fakeHome } };
+    h.lastSpawnEffectiveCliSessionId = cid;
+    h.awaitingFirstPrompt = opts.awaitingFirstPrompt ?? false;
+    h.clearPostHookEvidenceFallback = vi.fn();
+    h.deliverRestartInterruptionNote = vi.fn();
+    h.requeuedInflightAtSpawn = 0;
+    h.renderer = { snapshot: () => ({ content: '' }), markNewTurn: vi.fn() };
+    h.inflightInputs = { onTurnComplete: vi.fn(), takeStartedCarryOver: () => [] };
+    h.cliAdapter = {
+      id: 'antigravity',
+      runnerFramedInput: false,
+      resolveActiveSessionId: () => cid,
+    };
+    h.backend = opts.screen !== undefined ? {} : undefined;
+    h.backendScreenEvidenceIsAuthoritativeForMutation = () => opts.screen !== undefined;
+    h.captureBackendScreen = () => opts.screen ?? '';
+    h.captureAntigravityFooterScreen = () => h.captureBackendScreen();
+    h.isAntigravityIdleComposerScreen = isAntigravityIdleComposerScreen;
+    h.isAntigravityInterruptedScreen = isAntigravityInterruptedScreen;
+    h.parseAntigravityFooterBackgroundTasks = parseAntigravityFooterBackgroundTasks;
+    h.parseAntigravityFooterCounts = parseAntigravityFooterCounts;
+    h.parseAntigravityFooterEvidence = parseAntigravityFooterEvidence;
+    h.parseAntigravityFooterSubagents = parseAntigravityFooterSubagents;
+    h.antigravityFooterBackgroundTasks = 0;
+    h.antigravityFooterSubagents = 0;
+    h.antigravityHeldForFooterSubagents = false;
+    h.busyPatternIdleProbeTimer = null;
+    h.cliName = () => 'Antigravity';
+    h.scheduleBusyPatternIdleProbe = vi.fn();
+    h.codexBridgeFallbackActive = () => opts.bridgeActive === true;
+    h.codexBridgeRolloutPath = opts.bridgeAttached ? transcriptPath : undefined;
+    h.codexBridgeBaselineDone = opts.bridgeAttached === true;
+    h.currentAntigravityObservedPid = () => undefined;
+    h.findAntigravityConversationIdByPid = () => undefined;
+    h.resolveAntigravityTranscriptPath = resolveAntigravityTranscriptPath;
+    h.resolveFileBridgePath = () => undefined;
+    h.hasAntigravityTranscriptPendingTasks = hasAntigravityTranscriptPendingTasks;
+    h.join = join;
+    h.statSync = statSync;
+    h.observeAntigravityFooterBackgroundTasks = loadWorkerFunction('observeAntigravityFooterBackgroundTasks', h);
+    h.resolveLiveAntigravityTranscriptPath = loadWorkerFunction('resolveLiveAntigravityTranscriptPath', h);
+    h.hasLiveAntigravityPendingTasks = loadWorkerFunction('hasLiveAntigravityPendingTasks', h);
+    return { h, cid, transcriptPath };
+  }
+
+  it('keeps the card working when only the live footer shows a running task, then settles when it clears', () => {
+    const { h } = sendModeHarness({
+      screen: pendingFooter,
+      records: [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'Run the tests' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Waiting for the tests.' },
+      ],
+    });
+    const markReady = loadWorkerFunction('markPromptReady', h);
+    markReady();
+
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('working');
+    expect(h.publishScreenStatus).not.toHaveBeenCalledWith('idle');
+    expect(h.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'screen_update', status: 'idle' }));
+    expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+    expect(h.activeTurnAuthority.snapshot()?.turnId).toBe('turn-a');
+
+    h.captureBackendScreen = () => idleFooter;
+    markReady();
+
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('idle');
+    expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+  });
+
+  it('does not attribute a pre-existing footer task to a new turn until that turn adds work', () => {
+    const { h } = sendModeHarness({
+      screen: pendingFooter,
+      records: [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'Unrelated old turn' },
+        { step_index: 1, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: old/task-1' },
+      ],
+    });
+
+    h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+    loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+    expect(h.antigravityFooterTurnBaseline).toMatchObject({ turnId: 'turn-a', count: 1, sawIncrease: false });
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(false);
+
+    const twoTasks = pendingFooter.replace('1 task(s)', '2 task(s)');
+    h.captureBackendScreen = () => twoTasks;
+    loadWorkerFunction('observeAntigravityFooterBackgroundTasks', h)(twoTasks);
+    expect(h.antigravityFooterTurnBaseline.sawIncrease).toBe(true);
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
+
+    const baseline = h.antigravityFooterTurnBaseline;
+    loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+    expect(h.antigravityFooterTurnBaseline).toBe(baseline);
+    expect(h.antigravityFooterTurnBaseline.sawIncrease).toBe(true);
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
+  });
+
+  it('keeps footer-only work conservative on reattach without creating a fresh-write baseline', () => {
+    const { h } = sendModeHarness({
+      screen: pendingFooter,
+      records: [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'restored turn' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'waiting' },
+      ],
+    });
+    h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+    h.backend = { isReattach: true };
+    loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+    expect(h.antigravityFooterTurnBaseline).toBeUndefined();
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
+  });
+
+  it('detects new work when the footer returns to its initial count after draining to zero', () => {
+    const { h } = sendModeHarness({
+      screen: pendingFooter,
+      records: [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'turn with old task' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Done' },
+      ],
+    });
+    h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+    loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(false);
+
+    h.captureBackendScreen = () => idleFooter;
+    loadWorkerFunction('observeAntigravityFooterBackgroundTasks', h)(idleFooter);
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(false);
+
+    h.captureBackendScreen = () => pendingFooter;
+    loadWorkerFunction('observeAntigravityFooterBackgroundTasks', h)(pendingFooter);
+    expect(h.antigravityFooterTurnBaseline).toMatchObject({ lastCount: 1, sawIncrease: true });
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
+  });
+
+  it('keeps an already-observed current pending task through a transcript missing-file window', () => {
+    const { h, transcriptPath } = sendModeHarness({
+      screen: idleFooter,
+      records: [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'old turn' },
+        { step_index: 1, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: old/task-1' },
+      ],
+    });
+    h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+    loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+    appendFileSync(transcriptPath, [
+      JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n<message_location message_id="turn-a" />\n<user_message>\ncurrent\n</user_message>\n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: current/task-1' }),
+    ].join('\n') + '\n');
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
+    expect(h.antigravityFooterTurnBaseline.observedCurrentPending).toBe(true);
+
+    rmSync(transcriptPath);
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
+  });
+
+  it('re-anchors to the unique current-turn envelope when a transcript is replaced by a new inode', () => {
+    const { h, transcriptPath } = sendModeHarness({
+      screen: idleFooter,
+      records: [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'old turn' },
+        { step_index: 1, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: old/task-1' },
+      ],
+    });
+    h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+    loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+    const oldIno = statSync(transcriptPath).ino;
+    const replacement = `${transcriptPath}.next`;
+    writeFileSync(replacement, [
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n<message_location message_id="turn-a" />\n<user_message>\ncurrent\n</user_message>\n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 1, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: current/task-1 ${'x'.repeat(4096)}` }),
+    ].join('\n') + '\n');
+    renameSync(replacement, transcriptPath);
+    expect(statSync(transcriptPath).ino).not.toBe(oldIno);
+
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
+    expect(h.antigravityFooterTurnBaseline).toMatchObject({
+      transcriptOffset: 0,
+      observedCurrentPending: true,
+    });
+  });
+
+  it('keeps active turn authority when a background run_command is still running even though the structured bridge is inactive', () => {
+    const cid = '22222222-2222-2222-2222-222222222222';
+    const { h, transcriptPath } = sendModeHarness({
+      records: [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n升级环境\n</USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { CommandLine: '"bytedcli env service upgrade-tce"' } }] },
+        { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Created At: 2026-11-23T03:15:07Z\nTool is running as a background task with task id: ${cid}/task-178\n` },
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '等待 BOE 与 PPE 升级工单下发返回结果。' },
+      ],
+    });
+
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.codexBridgeDrainAndMaybeEmit).not.toHaveBeenCalled();
+    expect(h.isPromptReady).toBe(false);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('working');
+    expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+    expect(h.activeTurnAuthority.snapshot()?.turnId).toBe('turn-a');
+
+    // Once the background task completes and the planner finishes, the next prompt-ready releases authority.
+    appendFileSync(transcriptPath, [
+      JSON.stringify({
+        step_index: 4, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE',
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-23T03:15:50Z sender=${cid}/task-178 priority=MESSAGE_PRIORITY_HIGH content=Task id "${cid}/task-178" finished with result: code 0\n</SYSTEM_MESSAGE>`,
+      }),
+      JSON.stringify({ step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '升级全部完成。' }),
+    ].join('\n') + '\n');
+
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(true);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('idle');
+    expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+    expect(h.activeTurnAuthority.snapshot()).toBeUndefined();
+  });
+
+  it('does not hold a cold/resumed idle startup with no started turn even if the old transcript has a dangling RUNNING task', () => {
+    const cid = '22222222-2222-2222-2222-222222222222';
+    const { h } = sendModeHarness({
+      awaitingFirstPrompt: true,
+      turnStarted: false,
+      screen: pendingFooter,
+      records: [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n旧会话任务\n</USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${cid}/task-old\n` },
+      ],
+    });
+
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(true);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('idle');
+  });
+
+  it('does not hold a later idle edge with no started turn when an old transcript still has RUNNING', () => {
+    const cid = '22222222-2222-2222-2222-222222222222';
+    const { h } = sendModeHarness({
+      awaitingFirstPrompt: false,
+      turnStarted: false,
+      records: [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n旧会话任务\n</USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${cid}/task-old\n` },
+      ],
+    });
+
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(true);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('idle');
+    expect(h.publishScreenStatus).not.toHaveBeenCalledWith('working');
+  });
+
+  it('releases authority when the authoritative viewport explicitly shows an interrupted turn', () => {
+    const cid = '22222222-2222-2222-2222-222222222222';
+    const interruptedScreen = [
+      '● Bash(bytedcli env service upgrade-tce)',
+      '  ⎿  Interrupted · What should Antigravity CLI do instead?',
+      '────────',
+      '>',
+      '────────',
+      '? for shortcuts · gemini-4-neon · 1 task(s) · /tasks',
+      '',
+    ].join('\n');
+    const { h } = sendModeHarness({
+      screen: interruptedScreen,
+      records: [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n升级环境\n</USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${cid}/task-178\n` },
+        { step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '等待中' },
+      ],
+    });
+
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(true);
+    expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+    expect(h.activeTurnAuthority.snapshot()).toBeUndefined();
+  });
+
+  it('never lets a footer task count veto the ready edge in adopt/zero-prompt bridge mode without a botmux-started turn', () => {
+    const { h } = sendModeHarness({
+      screen: pendingFooter,
+      bridgeActive: true,
+      bridgeAttached: true,
+      turnStarted: false,
+      records: [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'human turn before attach' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'settled before the bridge attached' },
+      ],
+    });
+
+    // In adopt/zero-prompt the baselined bridge owns turn boundaries. The live
+    // footer's task count belongs to no botmux-started turn, so it must not hold
+    // this edge; only the bridge/transcript path may decide.
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(false);
+
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(true);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('idle');
+    expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+  });
+
+  it('keeps authority and working status while a send_message-reused subagent is active in the live footer, then releases once it finishes', () => {
+    const subagentRunningScreen = [
+      '已完成基线核对，等待审查 subagent 返回。',
+      '────────',
+      '>',
+      '────────',
+      '● Agent(research: Reviewer) · Gemini 4 Neon  Auditing ... · 1h47m12s',
+      '────────',
+      '? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 subagent(s)',
+      '',
+    ].join('\n');
+    const subagentIdleScreen = [
+      '已完成最终汇总。',
+      '────────',
+      '>',
+      '────────',
+      '? for shortcuts   auto · Gemini 4 Neon · xhigh',
+      '',
+    ].join('\n');
+    let currentScreen = subagentRunningScreen;
+    const { h } = sendModeHarness({
+      screen: subagentRunningScreen,
+      records: [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n复审第二阶段方案\n</USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'send_message', args: { Recipient: '"sub-reused-1"', Message: '"请开始审查"' } }] },
+        { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Message sent to "sub-reused-1".' },
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '已交由审查 subagent，等待返回。' },
+      ],
+    });
+    h.captureBackendScreen = () => currentScreen;
+
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(false);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('working');
+    expect(h.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'screen_update' }));
+    expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+    expect(h.activeTurnAuthority.snapshot()?.turnId).toBe('turn-a');
+
+    // Once the reused subagent stops running, the footer drops `1 subagent(s)` and the turn settles cleanly.
+    currentScreen = subagentIdleScreen;
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(true);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('idle');
+    expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+    expect(h.activeTurnAuthority.snapshot()).toBeUndefined();
+  });
+
+  it('does not let a subagent episode poison the standing task baseline when only a pre-existing task(s) remains', () => {
+    const cid = '22222222-2222-2222-2222-222222222222';
+    const daemonOnlyScreen = [
+      '开发服务已在后台启动。',
+      '────────',
+      '>',
+      '────────',
+      '● npm run dev',
+      '────────',
+      '? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 task(s) · /tasks',
+      '',
+    ].join('\n');
+    const daemonPlusSubagentScreen = [
+      '等待审查 subagent 返回。',
+      '────────',
+      '>',
+      '────────',
+      '● Agent(research: Reviewer) · 12s',
+      '────────',
+      '? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 task(s) · 1 subagent(s) · /tasks',
+      '',
+    ].join('\n');
+    let currentScreen = daemonOnlyScreen;
+    const { h } = sendModeHarness({
+      screen: daemonOnlyScreen,
+      records: [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n启动 dev server\n</USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm run dev', IsDaemon: true } }] },
+        { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${cid}/task-dev\nTask Description: npm run dev\n` },
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '开发服务已在后台启动。' },
+      ],
+    });
+    h.captureBackendScreen = () => currentScreen;
+    h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+
+    // Standing daemon task already exists when turn-a starts: baseline records tasks=1, sawIncrease=false.
+    loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+    expect(h.antigravityFooterTurnBaseline).toMatchObject({ turnId: 'turn-a', count: 1, sawIncrease: false });
+
+    // Subagent starts alongside the standing daemon task -> holds turn authority without flipping task sawIncrease.
+    currentScreen = daemonPlusSubagentScreen;
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(false);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('working');
+    expect(h.antigravityFooterTurnBaseline.sawIncrease).toBe(false);
+    expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+
+    // Subagent finishes and only the standing daemon `1 task(s)` remains -> settles cleanly to idle.
+    currentScreen = daemonOnlyScreen;
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(true);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('idle');
+    expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+    expect(h.activeTurnAuthority.snapshot()).toBeUndefined();
+  });
+
+  it.each([
+    {
+      name: 'active footer above a permission overlay',
+      screen: [
+        '────────',
+        '? for shortcuts · 1 subagent(s)',
+        'Allow this command?',
+        '1. Yes',
+        '2. No',
+      ].join('\n'),
+      expectedLive: true,
+    },
+    {
+      name: 'wrapped active footer with a plain custom status line',
+      screen: [
+        '────────',
+        '? for shortcuts ·',
+        '2 subagent(s)',
+        'STATUSLINE_PROBE_ROW · ctx 42%',
+      ].join('\n'),
+      expectedLive: true,
+    },
+    {
+      name: 'ambiguous custom continuation containing a count',
+      screen: [
+        '────────',
+        '? for shortcuts ·',
+        'Gemini 4 Neon · xhigh ·',
+        'release · 3 subagent(s)',
+      ].join('\n'),
+      expectedLive: false,
+    },
+    {
+      name: 'native-shaped rows after an ambiguous custom count',
+      screen: [
+        '────────',
+        '? for shortcuts ·',
+        'Gemini 4 Neon · xhigh ·',
+        'release · 3 subagent(s)',
+        '4 task(s)',
+      ].join('\n'),
+      expectedLive: false,
+    },
+  ])('uses bounded native evidence without accepting ambiguous custom counts: $name', ({ screen, expectedLive }) => {
+    const { h } = sendModeHarness({
+      screen,
+      records: [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n复审\n</USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '等待审查 subagent 返回。' },
+      ],
+    });
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(expectedLive);
+    // Inconclusive evidence may hold a live turn, never rewrite display totals.
+    expect(h.antigravityFooterBackgroundTasks).toBe(0);
+  });
+
+  it('latches first-observation occluded subagent evidence until a fresh zero footer', () => {
+    const activeOverlay = [
+      '────────',
+      '? for shortcuts · 1 subagent(s)',
+      'Allow this command?',
+      '1. Yes',
+      '2. No',
+    ].join('\n');
+    let currentScreen = activeOverlay;
+    const { h } = sendModeHarness({
+      screen: activeOverlay,
+      records: [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n复审\n</USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '等待审查 subagent 返回。' },
+      ],
+    });
+    h.captureBackendScreen = () => currentScreen;
+    h.captureAntigravityFooterScreen = () => currentScreen;
+
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(false);
+    expect(h.antigravityFooterSubagents).toBe(1);
+    expect(h.antigravityHeldForFooterSubagents).toBe(true);
+
+    currentScreen = 'Allow this command?\n1. Yes\n2. No';
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(false);
+    expect(h.antigravityHeldForFooterSubagents).toBe(true);
+    expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+
+    currentScreen = '────────\n>\n────────\n? for shortcuts';
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(true);
+    expect(h.antigravityFooterSubagents).toBe(0);
+    expect(h.antigravityHeldForFooterSubagents).toBe(false);
+    expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+  });
+
+  it('does not advance the task baseline from an inconclusive visible count', () => {
+    const authoritativeTwoTasks = '────────\n>\n────────\n? for shortcuts · 2 task(s)';
+    const { h } = sendModeHarness({
+      screen: authoritativeTwoTasks,
+      records: [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n复审\n</USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '等待常驻任务。' },
+      ],
+    });
+    const active = h.activeTurnAuthority.snapshot();
+    h.antigravityFooterTurnBaseline = {
+      cliSpawnGeneration: h.cliSpawnGeneration,
+      turnId: active.turnId,
+      dispatchAttempt: active.dispatchAttempt,
+      count: 2,
+      lastCount: 2,
+      observedCurrentPending: false,
+      sawIncrease: false,
+    };
+
+    expect(h.hasLiveAntigravityPendingTasks(authoritativeTwoTasks)).toBe(false);
+    const occludedOneTask = [
+      '────────',
+      '? for shortcuts · 1 task(s)',
+      'Allow this command?',
+      '1. Yes',
+      '2. No',
+    ].join('\n');
+    expect(h.hasLiveAntigravityPendingTasks(occludedOneTask)).toBe(true);
+    expect(h.antigravityFooterBackgroundTasks).toBe(2);
+    expect(h.antigravityFooterTurnBaseline.lastCount).toBe(2);
+    expect(h.antigravityFooterTurnBaseline.sawIncrease).toBe(false);
+
+    expect(h.hasLiveAntigravityPendingTasks(authoritativeTwoTasks)).toBe(false);
+    expect(h.antigravityFooterTurnBaseline.sawIncrease).toBe(false);
+  });
+
+  it('fails closed on a transient unreadable footer frame while a subagent is already active and uses a single capture in markPromptReady', () => {
+    const subagentRunningScreen = [
+      '等待审查 subagent 返回。',
+      '────────',
+      '>',
+      '────────',
+      '● Agent(research: Reviewer) · 12s',
+      '────────',
+      '? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 subagent(s)',
+      '',
+    ].join('\n');
+    const subagentIdleScreen = [
+      '已完成最终汇总。',
+      '────────',
+      '>',
+      '────────',
+      '? for shortcuts   auto · Gemini 4 Neon · xhigh',
+      '',
+    ].join('\n');
+    const frames = [
+      subagentRunningScreen,
+      'Allow this command?\n1. Yes\n2. No',
+      subagentIdleScreen,
+    ];
+    let frameIdx = 0;
+    const captureSpy = vi.fn(() => frames[Math.min(frameIdx++, frames.length - 1)]!);
+    const { h } = sendModeHarness({
+      screen: subagentRunningScreen,
+      records: [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n复审\n</USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '等待审查 subagent 返回。' },
+      ],
+    });
+    h.captureBackendScreen = captureSpy;
+    h.captureAntigravityFooterScreen = captureSpy;
+
+    // 1st ready edge: captures ONCE, observes 1 subagent(s), holds authority and arms held-for-subagents latch.
+    loadWorkerFunction('markPromptReady', h)();
+    expect(captureSpy).toHaveBeenCalledTimes(1);
+    expect(h.isPromptReady).toBe(false);
+    expect(h.antigravityFooterSubagents).toBe(1);
+    expect(h.antigravityHeldForFooterSubagents).toBe(true);
+    expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+
+    // 2nd ready edge sees a transient overlay frame (footer unparseable -> undefined):
+    // must fail closed using prevSubagents=1 instead of prematurely releasing authority.
+    loadWorkerFunction('markPromptReady', h)();
+    expect(captureSpy).toHaveBeenCalledTimes(2);
+    expect(h.isPromptReady).toBe(false);
+    expect(h.antigravityFooterSubagents).toBe(1);
+    expect(h.antigravityHeldForFooterSubagents).toBe(true);
+    expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+
+    // 3rd ready edge sees a real idle footer with 0 subagents: clears hold and releases authority.
+    loadWorkerFunction('markPromptReady', h)();
+    expect(captureSpy).toHaveBeenCalledTimes(3);
+    expect(h.isPromptReady).toBe(true);
+    expect(h.antigravityFooterSubagents).toBe(0);
+    expect(h.antigravityHeldForFooterSubagents).toBe(false);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('idle');
+    expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+  });
+
+  it('gates quiet-final flushing on current or latched subagent evidence while preserving bare-ready delivery', () => {
+    const makeQuietHarness = (screen: string, prevSubagents = 0, heldForSubagents = false) => {
+      const scope: Record<string, any> = {
+        structuredBridgeIs: (id: string) => id === 'antigravity',
+        antigravityPendingRebind: false,
+        antigravityBridgeState: () => ({ provisionalFinal: { uuid: 'u-1', text: '等待审查 subagent' } }),
+        hasAntigravityPendingTasks: () => false,
+        antigravityQuietCandidateKey: 'u-1',
+        antigravityQuietCandidateCompleteOffset: 100,
+        antigravityQuietCandidateFirstSeenAtMs: Date.now() - 1000,
+        antigravityObservedWorkingOwner: undefined,
+        antigravityInterruptedViewport: undefined,
+        antigravityInterruptedFallbackWatchdog: { observe: () => false },
+        codexBridgeQueue: { peek: () => [] },
+        codexBridgeOffset: 100,
+        codexBridgePendingTail: false,
+        backend: {},
+        backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+        cliAdapter: {
+          busyPattern: /esc to cancel/i,
+          readyPattern: /\? for shortcuts/i,
+        },
+        idleDetector: undefined,
+        shouldDeferAntigravityQuietFinalForProgramStatus: () => false,
+        shouldFireIdleAfterAntigravityQuietFlush: () => false,
+        STALE_PROGRAM_STATUS_QUIET_MS: 1000,
+        captureAntigravityFooterScreen: () => screen,
+        captureBackendScreen: () => screen,
+        busyProbeRegion: (s: string) => s,
+        stripAnsiScreenText: (s: string) => s,
+        isAntigravityInterruptedScreen,
+        parseAntigravityFooterBackgroundTasks,
+        parseAntigravityFooterCounts,
+        parseAntigravityFooterEvidence,
+        parseAntigravityFooterSubagents,
+        isAntigravityIdleComposerScreen,
+        antigravityFooterSubagents: prevSubagents,
+        antigravityHeldForFooterSubagents: heldForSubagents,
+        codexBridgeIngest: vi.fn(),
+        lastInitConfig: { cliId: 'antigravity', adoptMode: false },
+        emitReadyCodexTurns: vi.fn(),
+        log: vi.fn(),
+      };
+      scope.maybeFlushAntigravityTrailingFinalOnQuietTick = loadWorkerFunction('maybeFlushAntigravityTrailingFinalOnQuietTick', scope);
+      return scope;
+    };
+
+    // Active `1 subagent(s)` footer -> must NOT flush provisional final.
+    const activeFooterScreen = [
+      '────────',
+      '>',
+      '────────',
+      '● Agent(research: Reviewer) · 12s',
+      '────────',
+      '? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 subagent(s)',
+    ].join('\n');
+    const activeFooter = makeQuietHarness(activeFooterScreen);
+    activeFooter.maybeFlushAntigravityTrailingFinalOnQuietTick();
+    expect(activeFooter.codexBridgeIngest).not.toHaveBeenCalled();
+
+    // The quiet observer itself must retain active evidence across later ticks;
+    // startScreenUpdates is not involved in this harness.
+    let sequenceScreen = activeFooterScreen;
+    const sequence = makeQuietHarness(activeFooterScreen);
+    sequence.antigravityQuietCandidateKey = undefined;
+    sequence.antigravityQuietCandidateCompleteOffset = undefined;
+    sequence.captureAntigravityFooterScreen = () => sequenceScreen;
+    sequence.captureBackendScreen = () => sequenceScreen;
+    sequence.maybeFlushAntigravityTrailingFinalOnQuietTick(); // arm
+    sequence.maybeFlushAntigravityTrailingFinalOnQuietTick(); // observe + hold
+    sequenceScreen = `${activeFooterScreen}\nAllow this command?\n1. Yes\n2. No`;
+    sequence.maybeFlushAntigravityTrailingFinalOnQuietTick(); // re-arm under overlay
+    sequence.maybeFlushAntigravityTrailingFinalOnQuietTick(); // still held
+    expect(sequence.antigravityFooterSubagents).toBe(1);
+    expect(sequence.antigravityHeldForFooterSubagents).toBe(true);
+    expect(sequence.codexBridgeIngest).not.toHaveBeenCalled();
+
+    // Even first-observation active+overlay evidence is enough to hold. A later
+    // frame that hides the footer entirely cannot erase the latched evidence.
+    const firstOverlay = makeQuietHarness(`${activeFooterScreen}\nAllow this command?\n1. Yes\n2. No`);
+    firstOverlay.maybeFlushAntigravityTrailingFinalOnQuietTick();
+    expect(firstOverlay.antigravityHeldForFooterSubagents).toBe(true);
+    firstOverlay.captureAntigravityFooterScreen = () => 'Allow this command?\n1. Yes\n2. No';
+    firstOverlay.antigravityQuietCandidateKey = 'u-1';
+    firstOverlay.antigravityQuietCandidateCompleteOffset = 100;
+    firstOverlay.maybeFlushAntigravityTrailingFinalOnQuietTick();
+    expect(firstOverlay.codexBridgeIngest).not.toHaveBeenCalled();
+
+    // No current or historical subagent evidence: preserve the legacy readyPattern
+    // contract even when the stricter footer parser has no structural evidence.
+    const bareReady = makeQuietHarness('? for shortcuts\n');
+    bareReady.maybeFlushAntigravityTrailingFinalOnQuietTick();
+    expect(bareReady.codexBridgeIngest).toHaveBeenCalledWith(expect.objectContaining({
+      flushAntigravityTrailingFinal: true,
+    }));
+
+    // Transient unreadable frame when prevSubagents was 1 -> must fail closed.
+    const transientWithPrev = makeQuietHarness('prose\n? for shortcuts\n', 1);
+    transientWithPrev.maybeFlushAntigravityTrailingFinalOnQuietTick();
+    expect(transientWithPrev.codexBridgeIngest).not.toHaveBeenCalled();
+
+    // The level latch preserves the same fail-closed behavior after a 1→0 edge
+    // could not yet settle; a later unobstructed zero-count footer may flush.
+    const transientHeld = makeQuietHarness('prose\n? for shortcuts\n', 0, true);
+    transientHeld.maybeFlushAntigravityTrailingFinalOnQuietTick();
+    expect(transientHeld.codexBridgeIngest).not.toHaveBeenCalled();
+
+    // Genuine idle footer with 0 subagents overrides stale history/latch state.
+    const realIdle = makeQuietHarness([
+      '────────',
+      '>',
+      '────────',
+      '? for shortcuts   auto · Gemini 4 Neon · xhigh',
+    ].join('\n'), 1, true);
+    realIdle.maybeFlushAntigravityTrailingFinalOnQuietTick();
+    expect(realIdle.codexBridgeIngest).toHaveBeenCalledWith(expect.objectContaining({
+      flushAntigravityTrailingFinal: true,
+      expectedAntigravityTrailingFinal: { uuid: 'u-1', offset: 100 },
+    }));
+    expect(realIdle.antigravityFooterSubagents).toBe(0);
+    expect(realIdle.antigravityHeldForFooterSubagents).toBe(false);
+
+    // A successor candidate must not inherit the settled episode's latch.
+    realIdle.antigravityBridgeState = () => ({ provisionalFinal: { uuid: 'u-2', text: 'next turn' } });
+    realIdle.captureAntigravityFooterScreen = () => '? for shortcuts';
+    realIdle.captureBackendScreen = () => '? for shortcuts';
+    realIdle.antigravityQuietCandidateKey = 'u-2';
+    realIdle.antigravityQuietCandidateCompleteOffset = 100;
+    realIdle.codexBridgeIngest.mockClear();
+    realIdle.maybeFlushAntigravityTrailingFinalOnQuietTick();
+    expect(realIdle.codexBridgeIngest).toHaveBeenCalledWith(expect.objectContaining({
+      expectedAntigravityTrailingFinal: { uuid: 'u-2', offset: 100 },
+    }));
+
+    // An explicit interrupted terminal also settles the old subagent episode.
+    const interruptedScreen = [
+      '⎿  Interrupted · What should Antigravity CLI do instead?',
+      '────────',
+      '>',
+      '────────',
+      '? for shortcuts',
+    ].join('\n');
+    const interrupted = makeQuietHarness(interruptedScreen, 1, true);
+    const owner = {
+      turnId: 'om_initial', dispatchAttempt: 0, started: true, finalText: undefined,
+      sourceTurnId: 'native-turn', restoredFromJournal: false,
+    };
+    interrupted.codexBridgeQueue.peek = () => [owner];
+    interrupted.codexBridgeQueue.ingest = vi.fn();
+    interrupted.antigravityObservedWorkingOwner = owner;
+    interrupted.maybeFlushAntigravityTrailingFinalOnQuietTick();
+    expect(interrupted.codexBridgeQueue.ingest).toHaveBeenCalledWith([
+      expect.objectContaining({ kind: 'turn_aborted', terminalErrorCode: 'antigravity_interrupted' }),
+    ]);
+    expect(interrupted.antigravityFooterSubagents).toBe(0);
+    expect(interrupted.antigravityHeldForFooterSubagents).toBe(false);
+
+    interrupted.codexBridgeQueue.peek = () => [];
+    interrupted.antigravityBridgeState = () => ({ provisionalFinal: { uuid: 'u-next', text: 'after interrupt' } });
+    interrupted.captureAntigravityFooterScreen = () => '? for shortcuts';
+    interrupted.captureBackendScreen = () => '? for shortcuts';
+    interrupted.antigravityQuietCandidateKey = 'u-next';
+    interrupted.antigravityQuietCandidateCompleteOffset = 100;
+    interrupted.maybeFlushAntigravityTrailingFinalOnQuietTick();
+    expect(interrupted.codexBridgeIngest).toHaveBeenCalledWith(expect.objectContaining({
+      expectedAntigravityTrailingFinal: { uuid: 'u-next', offset: 100 },
+    }));
   });
 });

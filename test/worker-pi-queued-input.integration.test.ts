@@ -31,14 +31,50 @@ afterEach(async () => {
   root = undefined;
 });
 
-async function waitUntil(check: () => boolean, logs: string[]): Promise<void> {
-  const deadline = Date.now() + 15_000;
+// Timing budgets for the real-worker + PTY chain in this scenario. The case
+// spawns `node --import tsx` against src/worker.ts (a large module graph plus
+// the native node-pty binding), drives a fake Pi through a hand-written session
+// transcript and the structured-submit bridge, and its first synchronization
+// point is the `Codex bridge fresh-empty:` attach marker after the worker cold
+// start and fake-Pi spawn. The old shared 15s deadline was sized on an idle
+// host; under the Bun full shard's four-way isolated concurrency on a saturated
+// runner that first wait timed out at 15.1-15.2s in two documented shard runs
+// while the chain converged on rerun (tracked in #4513; same family as #4624
+// and #4538). The caps only bound a genuinely stuck chain; every wait returns
+// as soon as its deterministic signal is observed. The case also contains a
+// deliberate 20s lease grace plus a 3s settle wait, so its ceiling follows the
+// repo real-worker convention and stays below the Bun shard runner's 180s
+// per-test timeout.
+const STARTUP_READY_TIMEOUT_MS = 60_000;
+const EVENT_TIMEOUT_MS = 30_000;
+const CASE_TIMEOUT_MS = 120_000;
+const POLL_INTERVAL_MS = 20;
+
+async function waitUntil(
+  label: string,
+  check: () => boolean,
+  logs: string[],
+  timeoutMs: number = EVENT_TIMEOUT_MS,
+): Promise<void> {
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
   while (Date.now() < deadline) {
     if (check()) return;
-    if (child?.exitCode !== null || child?.signalCode !== null) throw new Error(`Worker exited\n${logs.join('')}`);
-    await new Promise(done => setTimeout(done, 20));
+    if (child?.exitCode !== null || child?.signalCode !== null) {
+      throw new Error(
+        `waitUntil(${label}) failed: worker exited (pid=${child?.pid ?? '?'}, `
+        + `exitCode=${child?.exitCode ?? '-'}, signal=${child?.signalCode ?? '-'})\n${logs.join('')}`,
+      );
+    }
+    await new Promise(done => setTimeout(done, POLL_INTERVAL_MS));
   }
-  throw new Error(`Timed out\n${logs.join('')}`);
+  const childState = child && child.exitCode === null && child.signalCode === null
+    ? 'running'
+    : `exitCode=${child?.exitCode ?? '-'}, signal=${child?.signalCode ?? '-'}`;
+  throw new Error(
+    `waitUntil(${label}) timed out after ${Date.now() - startedAt}ms (budget ${timeoutMs}ms; `
+    + `pid=${child?.pid ?? '?'}, ${childState})\n--- worker output ---\n${logs.join('')}`,
+  );
 }
 
 describe('Pi worker: a turn Pi accepted while busy and persists late', () => {
@@ -59,6 +95,8 @@ describe('Pi worker: a turn Pi accepted while busy and persists late', () => {
 const { appendFileSync, readFileSync } = require('node:fs');
 const transcript = ${JSON.stringify(transcript)};
 process.stdout.write('Working...\\n');
+const submitReady = process.env.BOTMUX_PI_SUBMIT_READY_NONCE;
+if (submitReady) process.stdout.write('\\x1b]7501;state=idle:kind=botmux-submit-ready:id=' + submitReady + '\\x07');
 const settle = setInterval(() => {
   let rows = '';
   try { rows = readFileSync(transcript, 'utf8'); } catch {}
@@ -98,7 +136,14 @@ setInterval(() => {}, 1000);
       backendType: 'pty', prompt: 'first task', larkAppId: 'app_test', larkAppSecret: 'test-only',
       turnId: 'om_first',
     } satisfies DaemonToWorker);
-    await waitUntil(() => logs.some(line => line.includes('Codex bridge fresh-empty:')), logs);
+    // Join all chunks before matching: a log marker can be split across stdout
+    // data chunks under load (the same hardening as the #4624 Grok case).
+    await waitUntil(
+      'Pi structured bridge fresh-empty attach after worker cold start',
+      () => logs.join('').includes('Codex bridge fresh-empty:'),
+      logs,
+      STARTUP_READY_TIMEOUT_MS,
+    );
 
     const at = () => new Date().toISOString();
     const append = (rows: object[]) => appendFileSync(transcript, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
@@ -108,10 +153,18 @@ setInterval(() => {}, 1000);
       { type: 'message', timestamp: at(), message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'first answer' }] } },
       { type: 'custom', timestamp: at(), customType: PI_TURN_BOUNDARY_CUSTOM_TYPE, data: { lastStopReason: 'stop' } },
     ]);
-    await waitUntil(() => messages.some(msg => msg.type === 'final_output' && msg.turnId === 'om_first'), logs);
+    await waitUntil(
+      'first Pi turn final_output (om_first) after the transcript batch',
+      () => messages.some(msg => msg.type === 'final_output' && msg.turnId === 'om_first'),
+      logs,
+    );
 
     child.send({ type: 'message', turnId: 'om_second', content: 'second task' } satisfies DaemonToWorker);
-    await waitUntil(() => logs.some(line => line.includes('Writing to PTY') && line.includes('second task')), logs);
+    await waitUntil(
+      'second task written to the fake Pi PTY',
+      () => logs.some(line => line.includes('Writing to PTY') && line.includes('second task')),
+      logs,
+    );
     // Past the lease the old code gave the turn up at.
     await new Promise(done => setTimeout(done, STRUCTURED_SUBMIT_START_GRACE_MS + 3_000));
     expect(logs.join('')).not.toContain('could not collect turn om_second');
@@ -122,8 +175,12 @@ setInterval(() => {}, 1000);
       { type: 'message', timestamp: at(), message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'second answer' }] } },
       { type: 'custom', timestamp: at(), customType: PI_TURN_BOUNDARY_CUSTOM_TYPE, data: { lastStopReason: 'stop' } },
     ]);
-    await waitUntil(() => messages.some(msg => msg.type === 'final_output' && msg.turnId === 'om_second'), logs);
+    await waitUntil(
+      'second Pi turn final_output (om_second) after the late persisted record',
+      () => messages.some(msg => msg.type === 'final_output' && msg.turnId === 'om_second'),
+      logs,
+    );
     expect(messages.find(msg => msg.type === 'final_output' && msg.turnId === 'om_second'))
       .toMatchObject({ content: 'second answer' });
-  }, 60_000);
+  }, CASE_TIMEOUT_MS);
 });

@@ -3,11 +3,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const h = vi.hoisted(() => ({
+const h = {
   stored: new Map<string, { status: string }>(),
   failNextUpdate: false,
   writes: [] as unknown[],
-}));
+};
 
 vi.mock('../src/utils/logger.js', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
@@ -33,14 +33,21 @@ import {
   holdLastTurnThrough,
   isMaintenanceTurnId,
   isTurnOutcomeExcluded,
+  nextTurnInputOrder,
+  noteTurnInputActivity,
   noteDiagnosticFinal,
   noteFinalOutputReceipt,
   noteFinalReplyText,
   noteLateFinalReply,
   noteTurnStarted,
+  NO_TRANSCRIPT_START_ERROR_CODE,
   readFinalSendPreview,
   recordTurnOutcome,
+  recordUnstartedTurnExpiry,
+  turnFinalText,
 } from '../src/core/turn-outcome.js';
+import { recordTurnAbsorption } from '../src/core/turn-absorption-state.js';
+import { nextStepIo } from '../src/core/next-step-io.js';
 import { messages as zhMessages } from '../src/i18n/zh.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { onSessionTaskEvent, type SessionTaskEvent } from '../src/core/session-task-events.js';
@@ -168,10 +175,11 @@ describe('recordTurnOutcome', () => {
     mkdirSync(join(dataDir, 'turn-sends'), { recursive: true });
     writeFileSync(join(dataDir, 'turn-sends', 's-preview.jsonl'), [
       JSON.stringify({ turnId: 't1', responseKind: 'progress', previewText: '进度' }),
-      JSON.stringify({ turnId: 't1', responseKind: 'final', previewText: '**结论**：可以合入' }),
+      JSON.stringify({ turnId: 't1', responseKind: 'final', previewText: '**结论**：可以合入\nLinux 分片仍失败' }),
       JSON.stringify({ turnId: 't0', responseKind: 'final', previewText: '上一轮' }),
       '{"turnId":"t1","respo',
     ].join('\n'));
+    expect(turnFinalText(ds, 't1', dataDir)).toBe('**结论**：可以合入\nLinux 分片仍失败');
     expect(readFinalSendPreview(dataDir, 's-preview', 't1')).toBe('结论：可以合入');
     expect(readFinalSendPreview(dataDir, 's-preview', 't9')).toBeUndefined();
     expect(readFinalSendPreview(dataDir, 's-missing', 't1')).toBeUndefined();
@@ -179,6 +187,22 @@ describe('recordTurnOutcome', () => {
       recoveryHandled: false, isFinalDelivered: () => true, now, dataDir,
     });
     expect(lastTurn?.summary).toBe('结论：可以合入');
+  });
+
+  it('passes the delivered multiline reply to Codex next-step generation', () => {
+    const turnId = 'om_next_context';
+    const ds = makeDs('s-next-context');
+    const send = vi.fn(() => true);
+    Object.assign(ds, {
+      initConfig: { cliId: 'codex' }, worker: { connected: true, send }, currentTurnId: turnId,
+      lastTurnTerminalTurnId: turnId, lastTurnTerminalDispatchAttempt: 3, lastTurnTerminalStatus: 'completed',
+    });
+    const answer = '已完成。\nLinux 分片仍失败。\n请先查看失败日志。';
+    noteFinalReplyText(ds, turnId, answer);
+    expect(nextStepIo.requestSuggestion?.(ds, turnId, 3)).toBe(true);
+    expect(send).toHaveBeenCalledTimes(1);
+    const [request] = send.mock.calls[0] as unknown as [Record<string, unknown>];
+    expect(request).toMatchObject({ type: 'request_next_step', turnId, dispatchAttempt: 3, answer });
   });
 
   it('a completed turn whose only final is the empty-completion diagnostic is not delivered', async () => {
@@ -276,6 +300,167 @@ describe('recordTurnOutcome', () => {
       recoveryHandled: false, isFinalDelivered: () => false, now, dataDir,
     })).toBeUndefined();
     expect(ds.session.lastTurn).toEqual(delivered);
+  });
+});
+
+describe('recordUnstartedTurnExpiry', () => {
+  const TURN = 'om_lease_expiry';
+  const expiryDs = (extra: Record<string, unknown> = {}): DaemonSession => {
+    const ds = makeDs('s-expiry', extra);
+    ds.currentTurnId = TURN;
+    return ds;
+  };
+  const claim = (overrides: { turnId?: string; dispatchAttempt?: number } = {}) => ({ turnId: TURN, now, ...overrides });
+
+  it('persists interrupted/no_transcript_start for the exact current ordinary turn and surfaces as needs_you', () => {
+    const ds = expiryDs({ chatId: 'oc_a' });
+    noteTurnStarted(ds, TURN, clock - 400);
+    const lastTurn = recordUnstartedTurnExpiry(ds, claim());
+    expect(lastTurn).toEqual({
+      turnId: TURN, outcome: 'interrupted', at: clock, startedAt: clock - 400,
+      errorCode: NO_TRANSCRIPT_START_ERROR_CODE,
+    });
+    expect(ds.session.lastTurn).toEqual(lastTurn);
+    expect(h.writes).toEqual([lastTurn]);
+    expect(patches).toEqual([{ sessionId: 's-expiry', patch: { lastTurn } }]);
+    expect(taskEvents).toEqual([{ chatId: 'oc_a', sessionId: 's-expiry' }]);
+    // 证据只有允许名单里的错误码：不持久化任何终端画面/摘要内容。
+    expect(lastTurn).not.toHaveProperty('summary');
+    expect(deriveSessionTaskStatus({ status: 'idle', lastMessageAt: ds.lastMessageAt, lastTurn }))
+      .toMatchObject({ kind: 'needs_you', reason: 'interrupted', detail: NO_TRANSCRIPT_START_ERROR_CODE });
+  });
+
+  it('omits startedAt when the turn start was never observed', () => {
+    const ds = expiryDs();
+    const lastTurn = recordUnstartedTurnExpiry(ds, claim());
+    expect(lastTurn).toMatchObject({ turnId: TURN, outcome: 'interrupted', errorCode: NO_TRANSCRIPT_START_ERROR_CODE });
+    expect(lastTurn).not.toHaveProperty('startedAt');
+  });
+
+  it('refuses meeting receiver sessions and empty turn ids', () => {
+    const vc = expiryDs({ vcMeetingReceiver: true });
+    expect(recordUnstartedTurnExpiry(vc, claim())).toBeUndefined();
+    const ds = expiryDs();
+    expect(recordUnstartedTurnExpiry(ds, { turnId: '', now })).toBeUndefined();
+    expect(h.writes).toEqual([]);
+    expect(ds.session.lastTurn).toBeUndefined();
+  });
+
+  it('never settles excluded turns (maintenance, wait, async, HTTP, idle auto-compact)', () => {
+    const cases: Array<[string, (ds: DaemonSession) => void, string]> = [
+      ['auto-compact:lx1', () => undefined, 'maintenance id'],
+      [TURN, ds => { ds.pendingWaitPromises = new Map([[TURN, {}]]); }, 'wait promise'],
+      [TURN, ds => { ds.asyncTriggerResults = new Map([[TURN, {}]]); }, 'async trigger'],
+      [TURN, ds => { ds.settledHttpTerminalTurns = new Set([TURN]); }, 'settled HTTP'],
+      [TURN, ds => { ds.session.idleAutoCompact = { inFlight: { turnId: TURN, at: clock } }; }, 'idle compact in-flight'],
+      [TURN, ds => { ds.idleAutoCompactDispatchedTurnId = TURN; }, 'dispatched idle compact'],
+    ];
+    for (const [turnId, arrange, label] of cases) {
+      const ds = expiryDs();
+      ds.currentTurnId = turnId;
+      arrange(ds);
+      expect(recordUnstartedTurnExpiry(ds, { turnId, now }), label).toBeUndefined();
+    }
+    expect(h.writes).toEqual([]);
+  });
+
+  it('only settles the exact current turn', () => {
+    const ds = expiryDs();
+    ds.currentTurnId = 'om_some_other_turn';
+    expect(recordUnstartedTurnExpiry(ds, claim())).toBeUndefined();
+    expect(h.writes).toEqual([]);
+  });
+
+  it('allows expiry while newer input is only preparing, but not after admission before turn rotation', () => {
+    const preparing = expiryDs();
+    const accepted = expiryDs();
+    const newOrder = nextTurnInputOrder();
+    // Reserving an input order (e.g. before attachment preparation) is not admission.
+    expect(recordUnstartedTurnExpiry(preparing, claim())).toMatchObject({ turnId: TURN });
+    accepted.lastMessageAt = clock;
+    noteTurnInputActivity(accepted, 'om_newer', newOrder);
+    // Same clock tick and old turn still selected: only exact admission can distinguish these states.
+    expect(accepted.currentTurnId).toBe(TURN);
+    expect(recordUnstartedTurnExpiry(accepted, claim())).toBeUndefined();
+    expect(accepted.session.lastTurn).toBeUndefined();
+  });
+
+  it('does not let slow older input preparation overwrite the newer admission', () => {
+    const ds = expiryDs();
+    const oldOrder = nextTurnInputOrder();
+    const newOrder = nextTurnInputOrder();
+    ds.lastMessageAt = clock;
+    noteTurnInputActivity(ds, 'om_newer', newOrder);
+    // A deferred path can finish preparation for the same old input later.
+    noteTurnInputActivity(ds, TURN, oldOrder);
+    expect(recordUnstartedTurnExpiry(ds, claim())).toBeUndefined();
+    ds.currentTurnId = 'om_newer';
+    expect(recordUnstartedTurnExpiry(ds, claim({ turnId: 'om_newer' }))).toMatchObject({ turnId: 'om_newer' });
+  });
+
+  it('requires the exact dispatch high-water attempt; a matching attempt still settles', () => {
+    const mismatched = expiryDs();
+    mismatched.turnDispatchAttemptHighWater = { turnId: TURN, dispatchAttempt: 2 };
+    expect(recordUnstartedTurnExpiry(mismatched, claim())).toBeUndefined();
+    expect(h.writes).toEqual([]);
+    // 同一 turnId 的数字 attempt 重投是另一段在跑的活：claim 必须精确命中 high-water。
+    expect(recordUnstartedTurnExpiry(mismatched, claim({ dispatchAttempt: 2 })))
+      .toMatchObject({ turnId: TURN, outcome: 'interrupted', errorCode: NO_TRANSCRIPT_START_ERROR_CODE });
+    // high-water 指向别的轮时，普通（无 attempt）claim 仍按 attempt-less 身份结算。
+    const otherWater = expiryDs();
+    otherWater.turnDispatchAttemptHighWater = { turnId: 'om_other', dispatchAttempt: 5 };
+    expect(recordUnstartedTurnExpiry(otherWater, claim()))
+      .toMatchObject({ turnId: TURN, errorCode: NO_TRANSCRIPT_START_ERROR_CODE });
+  });
+
+  it('does not override a terminal already recorded for the same (turn, attempt)', async () => {
+    // completed 终态先到、但旧结果仍代表现状：no_output 被 hold back，terminal 已记下。
+    const ds = makeDs('s-expiry-terminal', { lastTurn: { turnId: 't0', outcome: 'delivered', at: clock - 100 } });
+    ds.currentTurnId = TURN;
+    expect(await recordTurnOutcome(ds, { turnId: TURN, status: 'completed' }, {
+      recoveryHandled: false, isFinalDelivered: () => false, drainTimeoutMs: 20, now, dataDir,
+    })).toBeUndefined();
+    expect(h.writes).toEqual([]);
+    // 旧结果之后又来了新消息： freshness 本身已放行，挡住写入的只能是 exact-attempt terminal 守卫。
+    ds.lastMessageAt = clock - 50;
+    expect(recordUnstartedTurnExpiry(ds, claim())).toBeUndefined();
+    expect(h.writes).toEqual([]);
+    expect(ds.session.lastTurn).toMatchObject({ turnId: 't0' });
+  });
+
+  it('never downgrades a result from the same absorbed/merged turn group', () => {
+    const ds = makeDs('s-expiry-merge', { lastTurn: { turnId: 'om_host', outcome: 'delivered', at: clock - 100 } });
+    ds.currentTurnId = TURN;
+    recordTurnAbsorption(ds, TURN, 'om_host');
+    // 让旧结果在纯 freshness 意义下已过期：若没有合并组守卫，这次写入就会发生。
+    ds.lastMessageAt = clock - 50;
+    expect(recordUnstartedTurnExpiry(ds, claim())).toBeUndefined();
+    expect(h.writes).toEqual([]);
+    expect(ds.session.lastTurn).toMatchObject({ turnId: 'om_host' });
+  });
+
+  it('keeps a still-current newer result, then settles once a newer message makes it stale', () => {
+    const newer = { turnId: 'om_newer', outcome: 'delivered', at: clock - 100 };
+    const ds = expiryDs({ lastTurn: newer });
+    expect(recordUnstartedTurnExpiry(ds, claim())).toBeUndefined();
+    expect(h.writes).toEqual([]);
+    ds.lastMessageAt = clock - 50;
+    const written = recordUnstartedTurnExpiry(ds, claim());
+    expect(written).toMatchObject({ turnId: TURN, outcome: 'interrupted', errorCode: NO_TRANSCRIPT_START_ERROR_CODE });
+    expect(ds.session.lastTurn).toEqual(written);
+  });
+
+  it('does not write into a closed session and rolls back when saving fails', () => {
+    const closed = expiryDs();
+    h.stored.set('s-expiry', { status: 'closed' });
+    expect(recordUnstartedTurnExpiry(closed, claim())).toBeUndefined();
+    expect(closed.session.lastTurn).toBeUndefined();
+
+    const failing = expiryDs();
+    h.failNextUpdate = true;
+    expect(recordUnstartedTurnExpiry(failing, claim())).toBeUndefined();
+    expect(failing.session.lastTurn).toBeUndefined();
+    expect(patches).toEqual([]);
   });
 });
 

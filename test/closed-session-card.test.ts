@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const botConfig = vi.hoisted(() => ({
+const botConfig = {
   cliId: 'codex' as const,
   cliRuntime: {
     id: 'current-codex',
@@ -12,7 +12,9 @@ const botConfig = vi.hoisted(() => ({
   wrapperCli: undefined as string | undefined,
   cliLaunchMode: undefined as 'forge-traex' | undefined,
   model: undefined as string | undefined,
-}));
+  env: undefined as Record<string, string> | undefined,
+  envUnset: undefined as string[] | undefined,
+};
 
 vi.mock('../src/bot-registry.js', () => ({
   getBot: vi.fn(() => ({
@@ -74,6 +76,8 @@ describe('buildClosedSessionCard — frozen runtime resume identity', () => {
     botConfig.wrapperCli = undefined;
     botConfig.cliLaunchMode = undefined;
     botConfig.model = undefined;
+    botConfig.env = undefined;
+    botConfig.envUnset = undefined;
   });
 
   it('uses the session-frozen executable and display after the bot runtime changes', () => {
@@ -157,6 +161,64 @@ describe('buildClosedSessionCard — frozen runtime resume identity', () => {
     expect(content).not.toContain('Current Codex');
     expect(content).not.toContain('ttadk');
     expect(content).not.toContain('new-model');
+  });
+
+  it('pins the custom AtomCode data home on the closed-card resume command', () => {
+    const ds = makeSession();
+    ds.session.cliId = 'atomcode';
+    ds.session.cliRuntime = undefined;
+    ds.session.cliPathOverride = undefined;
+    ds.session.cliSessionId = 'acp-atomcode-native';
+    ds.initConfig = {
+      cliId: 'atomcode',
+      env: { ATOMCODE_HOME: '/srv/atomcode-bot', SECRET_TOKEN: 'do-not-leak' },
+    } as DaemonSession['initConfig'];
+
+    const content = markdown(buildClosedSessionCard(ds, 'en'));
+
+    expect(content).toContain("ATOMCODE_HOME='/srv/atomcode-bot' atomcode resume 'atomcode-native'");
+    expect(content).not.toContain('do-not-leak');
+  });
+
+  it('does not export an ambient AtomCode home removed by envUnset on the closed card', () => {
+    vi.stubEnv('ATOMCODE_HOME', '/srv/ambient-atomcode');
+    try {
+      const ds = makeSession();
+      ds.session.cliId = 'atomcode';
+      ds.session.cliRuntime = undefined;
+      ds.session.cliPathOverride = undefined;
+      ds.session.cliSessionId = 'acp-atomcode-native';
+      ds.initConfig = { cliId: 'atomcode', env: {}, envUnset: ['ATOMCODE_HOME'] } as DaemonSession['initConfig'];
+
+      const content = markdown(buildClosedSessionCard(ds, 'en'));
+
+      expect(content).toContain("env -u ATOMCODE_HOME atomcode resume 'atomcode-native'");
+      expect(content).not.toContain('ATOMCODE_HOME=');
+      expect(content).not.toContain('/srv/ambient-atomcode');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('does not reapply the bot AtomCode home to a closed /cli-selected session', () => {
+    botConfig.env = { ATOMCODE_HOME: '/srv/bot-default-atomcode' };
+    vi.stubEnv('ATOMCODE_HOME', undefined);
+    try {
+      const ds = makeSession();
+      ds.session.cliId = 'atomcode';
+      ds.session.cliRuntime = undefined;
+      ds.session.cliPathOverride = undefined;
+      ds.session.cliSessionId = 'acp-cli-home';
+      ds.session.cliLaunchSnapshot = { version: 1, state: 'resolved', entryId: 'atomcode', cliId: 'atomcode' };
+
+      const content = markdown(buildClosedSessionCard(ds, 'en'));
+
+      expect(content).toContain("atomcode resume 'cli-home'");
+      expect(content).not.toContain('ATOMCODE_HOME=');
+      expect(content).not.toContain('/srv/bot-default-atomcode');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('prints Forge x TraeX resume command for a frozen Forge launch session', () => {

@@ -9,6 +9,7 @@ import { computeInputHash } from '../src/utils/canonical-input-hash.js';
 import { canonicalScheduleInput } from '../src/services/schedule-store.js';
 import type { ScheduledTask } from '../src/types.js';
 import * as sqliteCompat from '../src/services/sqlite-compat.js';
+import { scheduledTaskPersonOf } from '../src/core/lark-user-owner-fallback.js';
 
 const APP = 'cli_target';
 function task(id = 'a1b2c3d4', patch: Partial<ScheduledTask> = {}): ScheduledTask {
@@ -151,6 +152,32 @@ describe('host-only schedule authority store', () => {
       .toEqual({ ok: false, error: 'task_id_conflict' });
   });
 
+  it('keeps owner-fallback person detection aligned with live authority and revocation', () => {
+    store.initializeApp(APP, []);
+    const direct = task('direct01', {
+      parsed: { kind: 'once', runAt: '2026-09-28T00:00:00.000Z', display: 'once' },
+    });
+    store.createDirect(direct);
+    expect(scheduledTaskPersonOf(store.getRecord(APP, direct.id))).toBe('none');
+
+    store.updateTask(APP, direct.id, current => ({ ...current, enabled: false, disabledReason: 'manual' }));
+    expect(store.getRecord(APP, direct.id)?.state).toBe('paused');
+    expect(scheduledTaskPersonOf(store.getRecord(APP, direct.id))).toBe('none');
+
+    store.updateTask(APP, direct.id, current => ({ ...current, disabledReason: 'once_completed' }));
+    expect(store.getRecord(APP, direct.id)?.state).toBe('completed');
+    expect(scheduledTaskPersonOf(store.getRecord(APP, direct.id))).toBe('none');
+
+    expect(store.revoke(APP, direct.id)).toBe(true);
+    expect(store.getRecord(APP, direct.id)?.state).toBe('revoked');
+    expect(scheduledTaskPersonOf(store.getRecord(APP, direct.id))).toBe('unknown');
+
+    const legacyApp = 'cli_legacy';
+    store.initializeApp(legacyApp, [task('legacy01', { larkAppId: legacyApp })]);
+    expect(store.getRecord(legacyApp, 'legacy01')).toMatchObject({ kind: 'legacy', state: 'active' });
+    expect(scheduledTaskPersonOf(store.getRecord(legacyApp, 'legacy01'))).toBe('none');
+  });
+
   it('accepts ownerless legacy rows but refuses an explicit app mismatch before the marker', () => {
     const ownerless = task('owner000', { larkAppId: undefined });
     const mismatched = task('wrongapp', { larkAppId: 'cli_other' });
@@ -255,7 +282,17 @@ describe('host-only schedule authority store', () => {
       const rows = verified.prepare('SELECT * FROM schedule_authority_tasks').all();
       verified.close();
       for (const row of originalRows) {
-        expect(rows).toContainEqual({ credential_open_id: null, self_manage: 0, ...row });
+        // root_repair_provenance is added with DEFAULT 'authority'; the startup
+        // migration reclassifies pre-existing kind='legacy' rows to 'json-import'.
+        const expectedProvenance = (row as { kind?: string }).kind === 'legacy'
+          ? 'json-import'
+          : 'authority';
+        expect(rows).toContainEqual({
+          credential_open_id: null,
+          self_manage: 0,
+          root_repair_provenance: expectedProvenance,
+          ...row,
+        });
       }
       expect(schema.sql).toMatch(/PRIMARY KEY\s*\(app_id, task_id\)/i);
       expect(schema.sql).toMatch(/UNIQUE\s*\(grant_id, request_hash\)/i);

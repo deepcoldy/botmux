@@ -50,8 +50,13 @@ const CODE_SUFFIXES = ['.js', '.js.map', '.d.ts', '.d.ts.map', '.mjs', '.cjs'];
  */
 const EMBED_MECHANISMS = [
   {
+    id: 'bytedcli-operation-catalog-json-import',
+    covers: (rel) => rel === 'core/bytedcli-operation-catalog.json',
+    proof: 'core/bytedcli-operation-catalog.ts statically imports with { type: "json" }; operation-policy.ts and operation-policy-config.ts reach it, and test/bytedcli-operation-catalog-embedded.test.ts executes their compiled graph after deleting every source/JSON fixture',
+  },
+  {
     id: 'cn-work-calendar-json-import',
-    covers: (rel) => rel === 'services/work-calendars/cn-2026.json',
+    covers: (rel) => rel === 'services/work-calendars/cn.json',
     proof: 'services/work-calendars/catalog.ts statically imports with { type: "json" }; the calendar module compile smoke verifies CN rest/makeup/coverage without an on-disk JSON file',
   },
   {
@@ -258,13 +263,6 @@ const READER_EXEMPTIONS = [
     // chain falls through to system fonts. Absence is the normal case even under Node.
     file: 'src/utils/screenshot-renderer.ts',
     reason: 'optional font override; tryRegister() returns false and the font chain falls through',
-  },
-  {
-    // Electron main process only. The desktop app ships its own Node runtime and
-    // resources tree (scripts/prepare-desktop-runtime.mjs) and is never the
-    // `bun build --compile` single-file binary, so /$bunfs never applies.
-    file: 'src/desktop/main.ts',
-    reason: 'Electron main process, never the compiled single-file binary',
   },
 ];
 

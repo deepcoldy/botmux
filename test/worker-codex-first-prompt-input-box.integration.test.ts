@@ -1,15 +1,32 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execFileSync, spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
-import { expect, it } from 'vitest';
-import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { killProcessTree } from './helpers/process-tree.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
+import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
 import { preferredManagedTmuxSocket, tmuxSocketArgs } from '../src/adapters/backend/tmux-socket.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
+
+// Precompile src/ once so all 9 worker spawns skip cold `node --import tsx`
+// transforms on both Vitest and Bun (this harness always spawns Node workers).
+let workerModules: ReturnType<typeof workerTestModules> | undefined;
+useWorkerTestModulesCleanup();
+beforeAll(() => {
+  if (!process.env.BOTMUX_TEST_WORKER_BINARY) workerModules = workerTestModules();
+}, 60_000);
+
+// Run at most 2 scenarios per batch behind a lifecycle hook barrier so bare
+// `bun test` (default --max-concurrency=20) finishes each batch before
+// starting the next batch's per-test timeouts — zero semaphore queueing.
+function concurrentBatch(name: string, register: () => void): void {
+  describe(name, () => {
+    afterAll(() => {});
+    register();
+  });
+}
 
 // Real worker, real tmux, fake Codex that draws the Codex 0.166 startup frames.
 const tmuxAvailable = probeTmuxFunctional().ok;
@@ -32,10 +49,16 @@ type Step = { atMs: number; frame: string };
 interface Scenario {
   /** Frames by time since the fake CLI started. */
   steps: Step[];
+  /** Frame redrawn 300ms after each paste-submit's turn events, returning to
+   *  an empty composer. Defaults to the classic 0.166 READY frame; a test for
+   *  a newer layout passes that layout's ready frame so the follow-up write is
+   *  gated against the same layout instead of silently falling back. */
+  postSubmitFrame?: string;
   /** Frame drawn when a bare (non-paste) Enter arrives, then onCommandClear
-   *  (default READY) after DRAFT_HOLD_MS. */
+   *  (default READY) after commandClearDelayMs (when set) or DRAFT_HOLD_MS. */
   onCommandEnter?: string;
   onCommandClear?: string;
+  commandClearDelayMs?: number | null;
   /** Frame drawn on each signal() call, in order (labelled `signal-N`). */
   onSignal?: string[];
   /** Deliberately miss the first paint to exercise the backend-screen fallback. */
@@ -59,11 +82,12 @@ async function withWorker(
   }) => Promise<void>,
 ): Promise<void> {
   const sessionId = randomUUID();
-  const botmuxDir = join(homedir(), '.botmux');
+  const root = mkdtempSync('/tmp/bmx-codex-first-');
+  const fakeHome = join(root, 'home');
+  const botmuxDir = join(fakeHome, '.botmux');
   mkdirSync(botmuxDir, { recursive: true, mode: 0o700 });
   chmodSync(botmuxDir, 0o700);
-  writeFileSync(join(homedir(), '.zshrc'), '# isolated worker test\n');
-  const root = mkdtempSync('/tmp/bmx-codex-first-');
+  writeFileSync(join(fakeHome, '.zshrc'), '# isolated worker test\n');
   const dataDir = join(root, 'data');
   mkdirSync(dataDir);
   const inputFile = join(root, 'input');
@@ -96,14 +120,15 @@ process.stdin.on('data', b => {
     setTimeout(() => {
       fs.writeSync(rolloutFd, event('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text: m[1] }] })
         + event('event_msg', { type: 'task_complete', turn_id: 'native-' + turn, last_agent_message: 'reply ' + turn }));
-      process.stdout.write(${JSON.stringify(READY)});
+      process.stdout.write(${JSON.stringify(scenario.postSubmitFrame ?? READY)});
     }, 300);
   }
   const onEnter = ${JSON.stringify(scenario.onCommandEnter ?? null)};
+  const clearDelay = ${JSON.stringify(scenario.commandClearDelayMs === undefined ? DRAFT_HOLD_MS : scenario.commandClearDelayMs)};
   if (onEnter && !commandHandled && !input.includes('\\x1b[200~') && input.includes('\\r')) {
     commandHandled = true;
     draw('draft', onEnter);
-    setTimeout(() => draw('clear', ${JSON.stringify(scenario.onCommandClear ?? READY)}), ${DRAFT_HOLD_MS});
+    if (clearDelay !== null) setTimeout(() => draw('clear', ${JSON.stringify(scenario.onCommandClear ?? READY)}), clearDelay);
   }
 });
 const pastes = () => input.split('\\x1b[200~').length - 1;
@@ -169,12 +194,12 @@ run(args);
   try {
     const spawnOptions: SpawnOptions = {
       cwd: resolve('.'),
-      env: privateTmuxEnv(root, { PATH: path, SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId, LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'secret' }),
+      env: privateTmuxEnv(root, { HOME: fakeHome, USERPROFILE: fakeHome, PATH: path, SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId, LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'secret' }),
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     };
     child = process.env.BOTMUX_TEST_WORKER_BINARY
       ? spawn(process.env.BOTMUX_TEST_WORKER_BINARY, ['__worker'], spawnOptions)
-      : spawnNodeTsScript(resolve('src/worker.ts'), [], spawnOptions);
+      : (workerModules ??= workerTestModules()).spawn(workerModules.path('worker.ts'), [], spawnOptions);
     child.on('message', m => messages.push(m as WorkerToDaemon));
     child.stdout?.on('data', b => logs.push(b.toString()));
     child.stderr?.on('data', b => logs.push(b.toString()));
@@ -216,127 +241,165 @@ const committed = (messages: WorkerToDaemon[], turnId: string) =>
 const activationAcked = (messages: WorkerToDaemon[], token: string) =>
   messages.some(m => m.type === 'queued_activation_submitted' && m.activationToken === token);
 
-it.skipIf(!tmuxAvailable)('holds the first message through the provisional startup frame, delivers it once, then drains the follow-up', async () => {
-  // Re-paint the provisional frame until the pipe has surely attached, then
-  // keep it long enough for the prompt-idle edge (2s quiet) to fire on it.
-  const steps = [0, 200, 500, 1000].map(atMs => ({ atMs, frame: PROVISIONAL }));
-  steps.push({ atMs: 6_000, frame: READY });
-  await withWorker({ steps, init: { queuedActivationToken: 'qa-token-1' } }, async h => {
-    await h.waitFor(() => h.pastesWhenDrawn(steps.length - 1) !== undefined, 30_000);
-    expect(h.pastesWhenDrawn(steps.length - 1), h.logs()).toBe(0);
-    expect(h.logs()).toContain('input box is not ready yet');
-    expect(h.messages.filter(m => m.type === 'user_notify'), h.logs()).toEqual([]);
-    // The daemon buffers follow-ups until the opening's activation ACK.
-    await h.waitFor(() => activationAcked(h.messages, 'qa-token-1'), 10_000);
-    expect(pasted(h.input(), 'first-prompt')).toBe(1);
-    h.send({ type: 'message', content: 'follow-up', turnId: 'om_second' });
-    await h.waitFor(() => committed(h.messages, 'om_first') && committed(h.messages, 'om_second'));
-    const text = h.input();
-    expect(pasted(text, 'first-prompt')).toBe(1);
-    expect(pasted(text, 'follow-up')).toBe(1);
-    expect(text.indexOf('first-prompt')).toBeLessThan(text.indexOf('follow-up'));
-    expect(h.messages.filter(m => m.type === 'user_notify'), h.logs()).toEqual([]);
-  });
-}, 60_000);
-
-it.skipIf(!tmuxAvailable)('keeps an opening that meets a draft queued, then delivers it and the follow-up once the draft clears', async () => {
-  // The startup command makes a draft appear after the first-write gate
-  // released and before the opening's write, as a human typing then would.
-  await withWorker({
-    steps: [0, 200, 500].map(atMs => ({ atMs, frame: READY })),
-    onCommandEnter: DRAFT,
-    init: { queuedActivationToken: 'qa-token-2', startupCommands: ['/status'] },
-  }, async h => {
-    const notices = () => h.messages.flatMap(m => (m.type === 'user_notify' ? [m.message] : []));
-    await h.waitFor(() => notices().some(n => n.includes('existing draft')), 20_000);
-    expect(activationAcked(h.messages, 'qa-token-2')).toBe(false);
-    h.send({ type: 'message', content: 'follow-up', turnId: 'om_second' });
-    await h.waitFor(() => committed(h.messages, 'om_first') && committed(h.messages, 'om_second'), DRAFT_HOLD_MS + 12_000);
-    expect(h.pastesWhenDrawn('clear'), h.logs()).toBe(0);
-    expect(activationAcked(h.messages, 'qa-token-2')).toBe(true);
-    const text = h.input();
-    expect(pasted(text, 'first-prompt')).toBe(1);
-    expect(pasted(text, 'follow-up')).toBe(1);
-    expect(text.indexOf('first-prompt')).toBeLessThan(text.indexOf('follow-up'));
-    expect(notices(), h.logs()).toHaveLength(1);
-    expect(notices()[0]).not.toMatch(/not safely written|没有安全写入/);
-  });
-}, 60_000);
-
 const tmuxVersions = [['modern tmux', false], ['legacy tmux', true]] as const;
-it.skipIf(!tmuxAvailable).each(tmuxVersions)('%s: delivers at the soft timeout when the input box was drawn before the output pipe attached', async (_label, legacyTmux) => {
-  await withWorker({ steps: [{ atMs: 0, frame: READY }], pipeAttachDelayS: 2, legacyTmux }, async h => {
-    // Well before the hard cap: nothing on the output pipe ever matched the prompt.
-    await h.waitFor(() => committed(h.messages, 'om_first'), 45_000);
-    expect(pasted(h.input(), 'first-prompt')).toBe(1);
-    expect(h.messages.filter(m => m.type === 'user_notify'), h.logs()).toEqual([]);
-  });
-}, 75_000);
 
-it.skipIf(!tmuxAvailable).each(tmuxVersions)('%s: keeps checking the backend screen after the soft timeout and delivers once the box is ready', async (_label, legacyTmux) => {
-  await withWorker({
-    steps: [{ atMs: 0, frame: PROVISIONAL }],
-    onSignal: [FOOTER_ONLY],
-    pipeAttachDelayS: 2,
-    legacyTmux,
-  }, async h => {
-    await h.waitFor(() => h.logs().includes('First prompt timeout'), 45_000);
-    expect(h.input(), h.logs()).not.toContain('\x1b[200~');
-    h.signal();
-    // Well before the hard cap, and without any new prompt bytes on the pipe.
-    await h.waitFor(() => committed(h.messages, 'om_first'), 10_000);
-    expect(pasted(h.input(), 'first-prompt')).toBe(1);
-    expect(h.messages.filter(m => m.type === 'user_notify'), h.logs()).toEqual([]);
-  });
-}, 75_000);
+describe('Codex first-prompt input-box readiness', () => {
+  it.skipIf(!tmuxAvailable)('delivers the opening and follow-up once with the Codex 0.174 composer divider', async () => {
+    const divider = '─'.repeat(160);
+    const header = HEADER.replace('v0.166.0', 'v0.174.0');
+    const ready = `${header}  permissions: YOLO mode\r\n\r\n${divider}\r\n› Ask Codex to do anything\r\n${divider}\r\n  custom-model · /tmp/work\r\n  ← for agents · ? for shortcuts\x1b[7;3H`;
+    await withWorker({ steps: [0, 200, 500].map(atMs => ({ atMs, frame: ready })), postSubmitFrame: ready }, async h => {
+      await h.waitFor(() => committed(h.messages, 'om_first'), 15_000);
+      expect(pasted(h.input(), 'first-prompt')).toBe(1);
+      h.send({ type: 'message', content: 'follow-up', turnId: 'om_second' });
+      await h.waitFor(() => committed(h.messages, 'om_second'), 15_000);
+      expect(pasted(h.input(), 'follow-up')).toBe(1);
+      expect(h.messages.filter(m => m.type === 'user_notify'), h.logs()).toEqual([]);
+    });
+  }, 45_000);
 
-// The draft comes and goes by cursor-addressed edits, so after the hold no
-// output carries a prompt marker and no prompt-ready edge follows.
-for (const [holder, passGateFirst, holdLog] of [
-  ['first-write gate', false, 'Holding first write'],
-  ['opening check', true, 'Holding opening input'],
-] as const) {
-  it.skipIf(!tmuxAvailable)(`re-drives a durable opening held by the ${holder} once the draft clears without prompt output`, async () => {
+  concurrentBatch('batch 1: soft timeout delivers pre-pipe box', () => {
+    for (const [label, legacyTmux] of tmuxVersions) {
+      it.skipIf(!tmuxAvailable).concurrent(`${label}: delivers at the soft timeout when the input box was drawn before the output pipe attached`, async () => {
+        await withWorker({ steps: [{ atMs: 0, frame: READY }], pipeAttachDelayS: 2, legacyTmux }, async h => {
+          // Well before the hard cap: nothing on the output pipe ever matched the prompt.
+          await h.waitFor(() => committed(h.messages, 'om_first'), 45_000);
+          expect(pasted(h.input(), 'first-prompt')).toBe(1);
+          expect(h.messages.filter(m => m.type === 'user_notify'), h.logs()).toEqual([]);
+        });
+      }, 75_000);
+    }
+  });
+
+  concurrentBatch('batch 2: post-soft-timeout backend screen recheck', () => {
+    for (const [label, legacyTmux] of tmuxVersions) {
+      it.skipIf(!tmuxAvailable).concurrent(`${label}: keeps checking the backend screen after the soft timeout and delivers once the box is ready`, async () => {
+        await withWorker({
+          steps: [{ atMs: 0, frame: PROVISIONAL }],
+          onSignal: [FOOTER_ONLY],
+          pipeAttachDelayS: 2,
+          legacyTmux,
+        }, async h => {
+          await h.waitFor(() => h.logs().includes('First prompt timeout'), 45_000);
+          expect(h.input(), h.logs()).not.toContain('\x1b[200~');
+          h.signal();
+          // Well before the hard cap, and without any new prompt bytes on the pipe.
+          await h.waitFor(() => committed(h.messages, 'om_first'), 10_000);
+          expect(pasted(h.input(), 'first-prompt')).toBe(1);
+          expect(h.messages.filter(m => m.type === 'user_notify'), h.logs()).toEqual([]);
+        });
+      }, 75_000);
+    }
+  });
+
+  concurrentBatch('batch 3: provisional frame and opening draft hold', () => {
+    it.skipIf(!tmuxAvailable).concurrent('holds the first message through the provisional startup frame, delivers it once, then drains the follow-up', async () => {
+      // Re-paint the provisional frame until the pipe has surely attached, then
+      // keep it long enough for the prompt-idle edge (2s quiet) to fire on it.
+      const steps = [0, 150, 350, 600].map(atMs => ({ atMs, frame: PROVISIONAL }));
+      steps.push({ atMs: 3_800, frame: READY });
+      await withWorker({ steps, init: { queuedActivationToken: 'qa-token-1' } }, async h => {
+        await h.waitFor(() => h.pastesWhenDrawn(steps.length - 1) !== undefined, 30_000);
+        expect(h.pastesWhenDrawn(steps.length - 1), h.logs()).toBe(0);
+        expect(h.logs()).toContain('input box is not ready yet');
+        expect(h.messages.filter(m => m.type === 'user_notify'), h.logs()).toEqual([]);
+        // The daemon buffers follow-ups until the opening's activation ACK.
+        await h.waitFor(() => activationAcked(h.messages, 'qa-token-1'), 10_000);
+        expect(pasted(h.input(), 'first-prompt')).toBe(1);
+        h.send({ type: 'message', content: 'follow-up', turnId: 'om_second' });
+        await h.waitFor(() => committed(h.messages, 'om_first') && committed(h.messages, 'om_second'));
+        const text = h.input();
+        expect(pasted(text, 'first-prompt')).toBe(1);
+        expect(pasted(text, 'follow-up')).toBe(1);
+        expect(text.indexOf('first-prompt')).toBeLessThan(text.indexOf('follow-up'));
+        expect(h.messages.filter(m => m.type === 'user_notify'), h.logs()).toEqual([]);
+      });
+    }, 60_000);
+
+    it.skipIf(!tmuxAvailable).concurrent('keeps an opening that meets a draft queued, then delivers it and the follow-up once the draft clears', async () => {
+      // The startup command makes a draft appear after the first-write gate
+      // released and before the opening's write, as a human typing then would.
+      await withWorker({
+        steps: [0, 200, 500].map(atMs => ({ atMs, frame: READY })),
+        onCommandEnter: DRAFT,
+        commandClearDelayMs: null,
+        onSignal: [READY],
+        init: { queuedActivationToken: 'qa-token-2', startupCommands: ['/status'] },
+      }, async h => {
+        const notices = () => h.messages.flatMap(m => (m.type === 'user_notify' ? [m.message] : []));
+        await h.waitFor(() => notices().some(n => n.includes('existing draft')), 20_000);
+        expect(activationAcked(h.messages, 'qa-token-2')).toBe(false);
+        h.send({ type: 'message', content: 'follow-up', turnId: 'om_second' });
+        await new Promise(r => setTimeout(r, 300));
+        h.signal();
+        await h.waitFor(() => committed(h.messages, 'om_first') && committed(h.messages, 'om_second'), DRAFT_HOLD_MS + 12_000);
+        expect(h.pastesWhenDrawn('signal-1'), h.logs()).toBe(0);
+        expect(activationAcked(h.messages, 'qa-token-2')).toBe(true);
+        const text = h.input();
+        expect(pasted(text, 'first-prompt')).toBe(1);
+        expect(pasted(text, 'follow-up')).toBe(1);
+        expect(text.indexOf('first-prompt')).toBeLessThan(text.indexOf('follow-up'));
+        expect(notices(), h.logs()).toHaveLength(1);
+        expect(notices()[0]).not.toMatch(/not safely written|没有安全写入/);
+      });
+    }, 60_000);
+  });
+
+  // The draft comes and goes by cursor-addressed edits, so after the hold no
+  // output carries a prompt marker and no prompt-ready edge follows.
+  concurrentBatch('batch 4: durable opening draft re-drive', () => {
+    for (const [holder, passGateFirst, holdLog] of [
+      ['first-write gate', false, 'Holding first write'],
+      ['opening check', true, 'Holding opening input'],
+    ] as const) {
+      it.skipIf(!tmuxAvailable).concurrent(`re-drives a durable opening held by the ${holder} once the draft clears without prompt output`, async () => {
+        await withWorker({
+          steps: [0, 200, 500].map(atMs => ({ atMs, frame: READY })),
+          onCommandEnter: READY,
+          commandClearDelayMs: 300,
+          onSignal: [DRAFT_ONLY, DRAFT_ERASED],
+          init: { prompt: '', turnId: undefined },
+        }, async h => {
+          await h.waitFor(() => h.logs().includes('Prompt detected'), 20_000);
+          if (passGateFirst) {
+            // A passthrough command takes the first write, before any message is queued.
+            h.send({ type: 'raw_input', content: '/status', turnId: 'om_status' });
+            await h.waitFor(() => h.pastesWhenDrawn('clear') !== undefined, 10_000);
+            await new Promise(r => setTimeout(r, 2_500));
+          }
+          h.signal();
+          await h.waitFor(() => h.pastesWhenDrawn('signal-1') !== undefined);
+          await new Promise(r => setTimeout(r, 300));
+          h.send({ type: 'message', content: 'durable-opening', turnId: 'om_durable', dispatchAttempt: 1 });
+          await h.waitFor(() => h.logs().includes(holdLog));
+          h.signal();
+          await h.waitFor(() => pasted(h.input(), 'durable-opening') > 0, 10_000);
+          expect(h.pastesWhenDrawn('signal-2'), h.logs()).toBe(0);
+          await new Promise(r => setTimeout(r, 600));
+          expect(pasted(h.input(), 'durable-opening')).toBe(1);
+        });
+      }, 60_000);
+    }
+  });
+
+  it.skipIf(!tmuxAvailable)('releases the follow-ups behind a queued activation that the write itself refused', async () => {
     await withWorker({
       steps: [0, 200, 500].map(atMs => ({ atMs, frame: READY })),
-      onCommandEnter: READY,
-      onSignal: [DRAFT_ONLY, DRAFT_ERASED],
-      init: { prompt: '', turnId: undefined },
+      onSignal: [DRAFT, DRAFT_ERASED],
     }, async h => {
-      await h.waitFor(() => h.logs().includes('Prompt detected'), 20_000);
-      if (passGateFirst) {
-        // A passthrough command takes the first write, before any message is queued.
-        h.send({ type: 'raw_input', content: '/status', turnId: 'om_status' });
-        await h.waitFor(() => h.pastesWhenDrawn('clear') !== undefined, DRAFT_HOLD_MS + 10_000);
-        await new Promise(r => setTimeout(r, 2_500));
-      }
+      await h.waitFor(() => committed(h.messages, 'om_first'), 20_000);
+      // A draft appears after the opening check settled, as a human typing does.
+      await new Promise(r => setTimeout(r, 400));
       h.signal();
-      await h.waitFor(() => h.pastesWhenDrawn('signal-1') !== undefined);
       await new Promise(r => setTimeout(r, 300));
-      h.send({ type: 'message', content: 'durable-opening', turnId: 'om_durable', dispatchAttempt: 1 });
-      await h.waitFor(() => h.logs().includes(holdLog));
-      h.signal();
-      await h.waitFor(() => pasted(h.input(), 'durable-opening') > 0, 10_000);
-      expect(h.pastesWhenDrawn('signal-2'), h.logs()).toBe(0);
-      await new Promise(r => setTimeout(r, 1_000));
-      expect(pasted(h.input(), 'durable-opening')).toBe(1);
+      h.send({ type: 'message', content: 'activation', turnId: 'om_second', queuedActivationToken: 'qa-token-3' });
+      await h.waitFor(() => h.messages.some(m => m.type === 'user_notify' && m.message.includes('existing draft')), 15_000);
+      // Refusal must not acknowledge an activation that never reached the CLI.
+      expect(activationAcked(h.messages, 'qa-token-3')).toBe(false);
+      h.signal(); // clear the draft without producing a new prompt-ready edge
+      await h.waitFor(() => activationAcked(h.messages, 'qa-token-3'), 15_000);
+      expect(pasted(h.input(), 'activation')).toBe(1);
+      expect(h.messages.some(m => m.type === 'user_notify' && m.message.includes('existing draft')), h.logs()).toBe(true);
     });
   }, 60_000);
-}
-
-it.skipIf(!tmuxAvailable)('releases the follow-ups behind a queued activation that the write itself refused', async () => {
-  await withWorker({
-    steps: [0, 200, 500].map(atMs => ({ atMs, frame: READY })),
-    onSignal: [DRAFT],
-  }, async h => {
-    await h.waitFor(() => committed(h.messages, 'om_first'), 20_000);
-    // A draft appears after the opening check settled, as a human typing does.
-    await new Promise(r => setTimeout(r, 1_000));
-    h.signal();
-    await new Promise(r => setTimeout(r, 500));
-    h.send({ type: 'message', content: 'activation', turnId: 'om_second', queuedActivationToken: 'qa-token-3' });
-    await h.waitFor(() => activationAcked(h.messages, 'qa-token-3'), 15_000);
-    expect(pasted(h.input(), 'activation')).toBe(0);
-    expect(h.messages.some(m => m.type === 'user_notify' && m.message.includes('existing draft')), h.logs()).toBe(true);
-  });
-}, 60_000);
+});

@@ -1,6 +1,7 @@
 import {
   detectCliUsageLimit,
   detectScreenUsageLimit,
+  isTransientRateLimit,
   usageLimitStateKey,
   type CliUsageLimitState,
 } from './cli-usage-limit.js';
@@ -15,6 +16,12 @@ import {
  * Generic over the runtime status union so the worker can plug in its
  * RuntimeScreenStatus while tests drive it with plain strings.
  */
+export type UsageLimitTurnEvent =
+  | { readonly kind: 'beginTurn'; readonly snapshot: string; readonly turnSeq: number }
+  | { readonly kind: 'answered'; readonly turnSeq: number };
+
+export type UsageLimitTurnListener = (event: UsageLimitTurnEvent) => void;
+
 export interface UsageLimitTracker<S extends string = string> {
   currentTurn(): number;
   beginTurn(snapshot: string): number;
@@ -24,6 +31,17 @@ export interface UsageLimitTracker<S extends string = string> {
     refineDetection?: (state: CliUsageLimitState) => CliUsageLimitState | undefined,
   ): { status: S | 'limited'; usageLimit?: CliUsageLimitState };
   detectedThisTurn(seq: number): boolean;
+  /** Expose the configured output-activity probe so external CLI evaluators
+   *  share the exact same quiescence gate. */
+  isOutputActive(): boolean | undefined;
+  /** Record that the current turn hit a limit (used by external CLI-specific
+   *  evaluators so submit-confirmation suppression stays coherent). */
+  noteTurnDetected(): void;
+  /** Clear screen-detected limit marker after positive composer recovery without
+   *  disturbing an authoritative structured transcript limit. */
+  noteScreenRecovery(): void;
+  /** Subscribe to generic turn-start and answered-turn lifecycle transitions. */
+  addTurnListener(listener: UsageLimitTurnListener): () => void;
   noteStructuredLimit(state: CliUsageLimitState): void;
   /**
    * A turn reached its terminal.
@@ -44,6 +62,13 @@ export interface UsageLimitTracker<S extends string = string> {
    *    the structured signal is the authority (codex).
    */
   noteTurnCompleted(outcome?: 'answered' | 'failed'): void;
+  /**
+   * The current turn reached a `completed` terminal, including a silent close
+   * (BOTMUX_NOTHING_TO_SEND, `botmux send`, silent schedule) that never
+   * reaches noteTurnCompleted. Stops re-emitting the structured limit: a
+   * completed turn proves the CLI is not blocked by it (#4501).
+   */
+  noteTurnSettled(): void;
 }
 
 /**
@@ -87,7 +112,11 @@ export function createUsageLimitTracker<S extends string = string>(opts: {
    * suppress-on-working behavior (used by pure unit tests).
    */
   isOutputActive?: () => boolean;
+  /** Clock for expiring a re-emitted `5-10 min` cooldown; the same clock that
+   *  stamped its `retryAtMs`. Defaults to `Date.now`. */
+  now?: () => number;
 }): UsageLimitTracker<S> {
+  const now = opts.now ?? Date.now;
   let turnSeq = 0;
   let detectedTurn: number | undefined;
   /**
@@ -152,6 +181,13 @@ export function createUsageLimitTracker<S extends string = string>(opts: {
   // blocked turn. Screen-scan detections stay one-shot: the daemon self-heal is
   // the correct remedy for THEIR false positives (idle-flicker mis-hits).
   let activeStructured: { seq: number; state: CliUsageLimitState } | undefined;
+  const turnListeners = new Set<UsageLimitTurnListener>();
+
+  const emitTurnEvent = (event: UsageLimitTurnEvent): void => {
+    for (const listener of turnListeners) {
+      listener(event);
+    }
+  };
 
   return {
     currentTurn(): number {
@@ -169,6 +205,7 @@ export function createUsageLimitTracker<S extends string = string>(opts: {
         ? usageLimitStateKey(current)
         : undefined;
       turnProducedAnswer = false;
+      emitTurnEvent({ kind: 'beginTurn', snapshot, turnSeq });
       return turnSeq;
     },
     // Map a runtime status to a usage-limit-aware status, recording whether this
@@ -197,6 +234,13 @@ export function createUsageLimitTracker<S extends string = string>(opts: {
         // Re-emit an authoritative structured limit recorded this turn so a
         // genuinely blocked CLI keeps its card (see activeStructured).
         if (activeStructured?.seq === turnSeq) {
+          // A synthetic `5-10 min` cooldown is over once its deadline (stamped
+          // by this clock) passes: stop replaying it into later frames and
+          // turns (#4501). A still-blocked CLI keeps its daemon-side limit.
+          if (isTransientRateLimit(activeStructured.state) && now() >= activeStructured.state.retryAtMs) {
+            activeStructured = undefined;
+            return { status };
+          }
           return { status: 'limited', usageLimit: activeStructured.state };
         }
         return { status };
@@ -222,6 +266,21 @@ export function createUsageLimitTracker<S extends string = string>(opts: {
     detectedThisTurn(seq: number): boolean {
       return detectedTurn === seq;
     },
+    isOutputActive(): boolean | undefined {
+      return opts.isOutputActive?.();
+    },
+    noteTurnDetected(): void {
+      detectedTurn = turnSeq;
+    },
+    noteScreenRecovery(): void {
+      if (activeStructured?.seq !== turnSeq) {
+        detectedTurn = undefined;
+      }
+    },
+    addTurnListener(listener: UsageLimitTurnListener): () => void {
+      turnListeners.add(listener);
+      return () => { turnListeners.delete(listener); };
+    },
     // Record a limit that came from a STRUCTURED signal (transcript error
     // record) rather than screen text. Mirrors classify()'s state writes so
     // the tracker stays coherent: mark this turn as having hit a limit (read
@@ -239,6 +298,12 @@ export function createUsageLimitTracker<S extends string = string>(opts: {
       turnProducedAnswer = false;
       detectedTurn = turnSeq;
       activeStructured = { seq: turnSeq, state };
+    },
+    // A completed terminal of the current turn (silent closes included):
+    // only the structured re-emit latch is dropped; the answered-turn banner
+    // rule stays tied to a harvested answer.
+    noteTurnSettled(): void {
+      activeStructured = undefined;
     },
     // A turn reached its terminal. Only 'answered' is evidence the CLI is not
     // limit-blocked, and only 'answered' touches state at all — see below.
@@ -265,6 +330,7 @@ export function createUsageLimitTracker<S extends string = string>(opts: {
       // harvested answer. Any limit banner that was already on screen when
       // the turn opened is therefore leftover text from an earlier episode.
       turnProducedAnswer = true;
+      emitTurnEvent({ kind: 'answered', turnSeq });
     },
   };
 }

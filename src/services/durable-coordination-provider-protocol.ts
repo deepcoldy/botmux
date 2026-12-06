@@ -5,6 +5,8 @@ export const DURABLE_COORDINATION_PROVIDER_PROTOCOL_VERSION = 1 as const;
 export const MAX_DURABLE_COORDINATION_PROVIDER_LINE_BYTES = 4 * 1024 * 1024;
 
 export const DURABLE_COORDINATION_PROVIDER_METHODS = [
+  'readStoreTime',
+  'readSessionLease',
   'acquireSessionLease',
   'renewSessionLease',
   'releaseSessionLease',
@@ -12,19 +14,25 @@ export const DURABLE_COORDINATION_PROVIDER_METHODS = [
   'listSessions',
   'writeSession',
   'readAuxiliaryState',
+  'listAuxiliaryStates',
   'writeAuxiliaryState',
+  'deleteAuxiliaryState',
   'enqueueInbox',
   'enqueueInboxWithLease',
   'claimNextInbox',
   'renewInboxClaim',
   'completeInboxClaim',
   'retryInboxClaim',
+  'readInboxOrderingKey',
   'enqueueOutbox',
   'reserveNextOutbox',
   'beginOutboxAttempt',
   'completeOutboxAttempt',
   'retryOutboxAttempt',
   'markOutboxAmbiguous',
+  'reserveAmbiguousOutbox',
+  'requeueAmbiguousOutbox',
+  'abandonAmbiguousOutbox',
   'readOutbox',
   'enqueueControlOperation',
   'beginControlOperationAttempt',
@@ -62,6 +70,7 @@ export type DurableCoordinationProviderResponse = {
   | {
       type: 'hello';
       provider: string;
+      capabilities?: string[];
       contractVersion: typeof DURABLE_COORDINATION_CONTRACT_VERSION;
     }
   | {
@@ -232,6 +241,12 @@ export function validateDurableCoordinationProviderResult(
 ): DurableJson {
   let valid = false;
   switch (method) {
+    case 'readStoreTime':
+      valid = integer(value);
+      break;
+    case 'readSessionLease':
+      valid = value === null || lease(value);
+      break;
     case 'acquireSessionLease': {
       const item = oneOfKinds(value, ['acquired', 'occupied']);
       valid = !!item && (item.kind === 'acquired'
@@ -269,13 +284,29 @@ export function validateDurableCoordinationProviderResult(
     case 'readAuxiliaryState':
       valid = value === null || auxiliaryStateRecord(value);
       break;
+    case 'listAuxiliaryStates': {
+      const item = record(value);
+      valid = !!item
+        && Array.isArray(item.records)
+        && item.records.length <= 1_000
+        && item.records.every(auxiliaryStateRecord)
+        && (item.nextStateKey === undefined || nonempty(item.nextStateKey));
+      break;
+    }
     case 'writeAuxiliaryState': {
-      const item = oneOfKinds(value, ['written', 'conflict', 'stale_lease']);
+      const item = oneOfKinds(value, ['written', 'conflict', 'stale_lease', 'fenced']);
       valid = !!item && (item.kind === 'written'
         ? auxiliaryStateRecord(item.record)
         : item.kind === 'conflict'
           ? item.current === undefined || auxiliaryStateRecord(item.current)
           : true);
+      break;
+    }
+    case 'deleteAuxiliaryState': {
+      const item = oneOfKinds(value, ['deleted', 'not_found', 'conflict', 'stale_lease']);
+      valid = !!item && (item.kind === 'conflict'
+        ? item.current === undefined || auxiliaryStateRecord(item.current)
+        : true);
       break;
     }
     case 'enqueueInbox': {
@@ -300,6 +331,7 @@ export function validateDurableCoordinationProviderResult(
       valid = !!oneOfKinds(value, ['inserted', 'duplicate', 'conflict', 'stale_lease']);
       break;
     case 'reserveNextOutbox':
+    case 'reserveAmbiguousOutbox':
       valid = value === null || outboxReservation(value);
       break;
     case 'beginOutboxAttempt': {
@@ -310,9 +342,17 @@ export function validateDurableCoordinationProviderResult(
     }
     case 'completeOutboxAttempt':
     case 'retryOutboxAttempt':
-    case 'markOutboxAmbiguous': {
+    case 'markOutboxAmbiguous':
+    case 'requeueAmbiguousOutbox':
+    case 'abandonAmbiguousOutbox': {
       const item = oneOfKinds(value, ['applied', 'stale']);
       valid = !!item && (item.kind === 'stale' || outboxRecord(item.record));
+      break;
+    }
+    case 'readInboxOrderingKey': {
+      const item = record(value);
+      valid = value === null || (!!item
+        && (item.orderingKey === null || typeof item.orderingKey === 'string'));
       break;
     }
     case 'readOutbox':
@@ -401,7 +441,9 @@ export function parseDurableCoordinationProviderResponse(line: string): DurableC
   }
   if (value.type === 'hello') {
     if (typeof value.provider !== 'string' || !PROVIDER_RE.test(value.provider)
-        || value.contractVersion !== DURABLE_COORDINATION_CONTRACT_VERSION) {
+        || value.contractVersion !== DURABLE_COORDINATION_CONTRACT_VERSION
+        || (value.capabilities !== undefined && (!Array.isArray(value.capabilities)
+          || value.capabilities.some(capability => typeof capability !== 'string')))) {
       throw new Error('durable coordination provider hello is incompatible');
     }
     return value as DurableCoordinationProviderResponse;

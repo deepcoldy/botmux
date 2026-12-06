@@ -24,8 +24,8 @@ import {
 /** 设计 §10 的字母表：命令 / 子命令 / 透传 / 冷启动 / 未注册 / 多行豁免 / 占位符 / 中文 / latin / 引号 / 大小写。 */
 const ALPHABET = [
   '/cd', '/repo', 'wt', '/rename', '/sessions', '/card', '/cot', '/term', '/vc-auth',
-  '/context-sharing', '/effort', '/queue', '/resume', '/dash',
-  '/compact', '/model', '/goal', '/foo', '/schedule', '/role', '/fork', '/watch-comment', 'list',
+  '/context-sharing', '/effort', '/queue', '/resume', '/dash', '/tag',
+  '/compact', '/btw', '/model', '/goal', '/foo', '/schedule', '/role', '/fork', '/watch-comment', 'list',
   '<pane>', '中文', 'latin', '"x y"', '/T',
 ];
 const SEPARATORS = [' ', '\n'];
@@ -49,7 +49,11 @@ const BUILTIN = new Set(ORACLE_PASSTHROUGH_COMMANDS);
 const PASSTHROUGH_CONFIGS: Array<{ name: string; cliId?: string; passthrough: ReadonlySet<string>; coldStart: ReadonlySet<string> }> = [
   { name: 'claude-code 默认', passthrough: new Set([...BUILTIN, '/goal']), coldStart: new Set(['/goal']) },
   { name: '含自定义透传 /foo', passthrough: new Set([...BUILTIN, '/goal', '/foo']), coldStart: new Set(['/goal']) },
+  { name: 'antigravity 默认', cliId: 'antigravity', passthrough: BUILTIN, coldStart: new Set() },
   { name: '无 raw 面（codex-app）', cliId: 'codex-app', passthrough: new Set(), coldStart: new Set() },
+  // PR #4273 起 /effort 对 atomcode 登记为 daemon 命令；此前 atomcode 不在 /effort 的
+  // cliId 门控内，按透传集/未知转发处理（差异由下方 INTENTIONAL 规则登记）。
+  { name: 'atomcode', cliId: 'atomcode', passthrough: BUILTIN, coldStart: new Set() },
 ];
 const SENDERS: Array<{ name: string; senderIsBot: boolean; acceptSlashFromBots: boolean }> = [
   { name: '真人', senderIsBot: false, acceptSlashFromBots: true },
@@ -97,11 +101,21 @@ const INTENTIONAL: Array<(input: SlashRouteInput, legacy: any, next: any) => boo
   (input, legacy, next) => /^\s*\/modelpin(?:\s|$)/i.test(input.text)
     && legacy.kind === 'forward' && next.kind === 'daemon' && next.cmd === '/modelpin'
     && next.sessionPolicy === 'existing_only',
+  // /tag is an existing-session command; never precreate a scratch session.
+  (input, legacy, next) => /^\s*\/tag(?:\s|$)/i.test(input.text)
+    && legacy.kind === 'forward' && (legacy.reason === 'unknown_slash' || legacy.reason === 'discussion')
+    && next.kind === 'daemon' && next.cmd === '/tag'
+    && next.sessionPolicy === 'existing_only',
   // /models opens the existing session's model picker; it is no longer model text.
   (input, legacy, next) => legacy.kind === 'forward'
     && legacy.reason === 'unknown_slash'
     && next.kind === 'daemon' && next.cmd === '/models'
     && next.sessionPolicy === 'sessionless',
+  // Sensitive native login callbacks stay on the admin control path even
+  // when malformed URL syntax would normally be classified as discussion.
+  (input, legacy, next) => /^\s*\/dashboard\s+trae-login\s+complete\b/i.test(input.text)
+    && legacy.kind === 'forward' && legacy.reason === 'discussion'
+    && next.kind === 'daemon' && next.cmd === '/dashboard' && next.sessionPolicy === 'sessionless',
   // Valid Codex effort headers may include a literal task body on later lines.
   (input, legacy, next) => ['codex', 'codex-app'].includes(input.cliId ?? '')
     && /^\s*\/effort\s+(?:low|medium|high|xhigh|max|ultra)(?:\s|$)/i.test(input.text)
@@ -170,12 +184,32 @@ const INTENTIONAL: Array<(input: SlashRouteInput, legacy: any, next: any) => boo
     && legacy.kind === 'forward' && legacy.reason === 'discussion'
     && (next.kind === 'cascade' || next.kind === 'cascade_unsupported')
     && next.items.length >= 2 && next.items[0]!.kind === 'passthrough',
+  // Codex App /btw becomes a native side question in an existing session.
+  (input, legacy, next) => input.cliId === 'codex-app'
+    && (legacy.kind === 'forward' && ['unknown_slash', 'discussion'].includes(legacy.reason)
+      || legacy.kind === 'passthrough' && legacy.cmd === '/btw')
+    && next.kind === 'daemon' && next.cmd === '/btw'
+    && next.content === input.text.trim() && next.sessionPolicy === 'existing_only',
+  // #3741: Antigravity /btw is one literal side question, including later
+  // slash-shaped lines and angle brackets; never split it into the main turn.
+  (input, legacy, next) => input.cliId === 'antigravity'
+    && /^\s*\/btw(?:\s|$)/i.test(input.text)
+    && legacy.kind === 'forward' && legacy.reason === 'discussion'
+    && next.kind === 'passthrough' && next.cmd === '/btw'
+    && next.content === input.text.trim(),
   // 2026-10-14 插件斜杠指令（docs/design/2026-10-14-plugin-slash-commands.md）：当前 bot 有效插件
   // 声明的指令，从 unknown_slash 转发改为 plugin 决策；内置/透传/特判命令永不被插件覆盖。
   (input, legacy, next) =>
     next.kind === 'plugin'
     && input.pluginCommands?.has(next.cmd) === true
     && legacy.kind === 'forward' && legacy.reason === 'unknown_slash',
+  // PR #4273：AtomCode 会话内 /effort 由旧的透传/未知转发改为 schema 登记的
+  // existingOnly daemon 命令（ACP session/set_config_option 热切换，仅 high/max）。
+  // oracle 新增 atomcode 轴；该轴上所有 /effort 形状的决策差异都属这项登记变化，
+  // 新决策必须是 existing_only 的 daemon /effort，否则规则不匹配、差分照常红灯。
+  (input, legacy, next) => input.cliId === 'atomcode'
+    && next.kind === 'daemon' && next.cmd === '/effort'
+    && next.sessionPolicy === 'existing_only',
 ];
 describe('classifySlash ↔ legacySlashRoute 穷举差分', () => {
   it('小字母表 × 长度 ≤ 3 × 入口 × 相位 × 透传配置 × 发送方：决策逐字相等', () => {

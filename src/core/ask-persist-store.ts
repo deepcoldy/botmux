@@ -65,6 +65,13 @@ export interface PersistedAsk {
   larkAppId: string;
   chatId: string;
   rootMessageId: string | null;
+  /** Original question topic for chat-scope asks, retained so text replies stay isolated after restart. */
+  cardRootMessageId?: string;
+  /** Explicit persistence marker distinguishing records written with topic-isolated
+   *  text routing from pre-upgrade v2 records whose card topic was never persisted.
+   *  Rootless cross-principal choice cards retain an origin-scoped compatibility
+   *  fallback even with this marker; ordinary asks remain strictly isolated. */
+  topicIsolated?: true;
   sessionId: string;
   chatType?: 'group' | 'p2p';
   /** Optional app-scoped responder lock for host-owned approval asks. */
@@ -151,6 +158,14 @@ export function dispatchUuidForAsk(askKey: string, askId: string): string {
   return humanDecisionDispatchUuidForKey(`${askKey}|${askId}`, 'ask');
 }
 
+/** Whether a stored record carries a native gateway execution. No build writes
+ * one any more (see the restore loop below); the check only recognises records
+ * older builds left. */
+function hasNativeGatewayOrigin(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object') return false;
+  return (raw as Record<string, unknown>).nativeGatewayOrigin !== undefined;
+}
+
 export interface AskPersistStore {
   /** Absolute directory this store owns. */
   readonly dir: string;
@@ -213,6 +228,15 @@ export function createAskPersistStore(dir: string): AskPersistStore {
         const parsed = raw as unknown as PersistedAsk;
         if (!parsed || parsed.v !== 2 || !parsed.askKey || !parsed.requestId || !Array.isArray(parsed.questions)) {
           if (parsed?.askKey) decisions.remove(parsed.askKey);
+          continue;
+        }
+        // An earlier build persisted native gateway asks with their origin.
+        // Such an ask was bound to one live HTTP turn execution, and neither
+        // that turn nor its worker generation survives a restart: nothing can
+        // ever show or answer it again. Treat it as void and never restore it
+        // as an ordinary (Lark-card) ask.
+        if (hasNativeGatewayOrigin(raw)) {
+          decisions.remove(parsed.askKey);
           continue;
         }
         if ((parsed.timeoutMs === 0 || parsed.deadlineAt === 0)

@@ -3,16 +3,18 @@ import { chmodSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createServer, type Server as NetServer, type Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import {
-  PluginMcpGateway,
-  type GatewayLinkRefRegistrationHandler,
-  type GatewayTrustedResultDeliveryHandler,
-  type GatewayTrustedTurnIdentityProvider,
+import type {
+  GatewayLinkRefRegistrationHandler,
+  GatewayTrustedResultDeliveryHandler,
+  GatewayTrustedResultStatusHandler,
+  GatewayTrustedTurnIdentityProvider,
+  GatewayReadOnlyPolicy,
 } from './gateway.js';
 import { acceptMcpGatewayHandshake, mcpGatewayAuthTokenPath } from './socket-auth.js';
 import { ensurePrivateGatewayDir, sessionMcpGatewaySocketDir } from './socket-dir.js';
 import type { ProtectedMcpWorkerPolicy } from '../../protected-mcp-capabilities.js';
+import { snapshotResultEgressPolicy, type GatewayResultEgressPolicy } from './result-egress-policy.js';
+import type { ProtectedMcpCallLifetimeHandler } from './protected-turn-lifetime.js';
 
 export interface SessionMcpGatewayHost {
   socketPath: string;
@@ -64,12 +66,24 @@ export async function startSessionMcpGatewayHost(opts: {
   dataDir: string;
   trustedTurnIdentity?: GatewayTrustedTurnIdentityProvider;
   trustedResultDelivery?: GatewayTrustedResultDeliveryHandler;
+  trustedResultStatus?: GatewayTrustedResultStatusHandler;
+  protectedCallLifetime?: ProtectedMcpCallLifetimeHandler;
+  protectedResultDeliveryAvailable?: () => boolean;
+  resultEgressPolicy?: GatewayResultEgressPolicy;
   linkRefRegistration?: GatewayLinkRefRegistrationHandler;
   requestProtectedSecretChannel?: (capabilityId: string) => Promise<Duplex>;
   protectedMcpPolicy?: ProtectedMcpWorkerPolicy;
   protectedEgressSocketPath?: string;
+  readOnly?: GatewayReadOnlyPolicy;
   onError?: (error: Error) => void;
 }): Promise<SessionMcpGatewayHost> {
+  // Workers also import this module for socket paths. Load the SDK only
+  // when a session starts a gateway, before changing socket or token files.
+  const [{ StdioServerTransport }, { PluginMcpGateway }] = await Promise.all([
+    import('@modelcontextprotocol/sdk/server/stdio.js'),
+    import('./gateway.js'),
+  ]);
+  const resultEgressPolicy = snapshotResultEgressPolicy(opts.resultEgressPolicy);
   const socketDir = sessionMcpGatewaySocketDir(opts.sessionId, opts.dataDir);
   const socketPath = join(socketDir, 'g.sock');
   ensurePrivateGatewayDir(socketDir);
@@ -101,10 +115,15 @@ export async function startSessionMcpGatewayHost(opts: {
       }, {
         trustedTurnIdentity: opts.trustedTurnIdentity,
         trustedResultDelivery: opts.trustedResultDelivery,
+        trustedResultStatus: opts.trustedResultStatus,
+        protectedCallLifetime: opts.protectedCallLifetime,
+        protectedResultDeliveryAvailable: opts.protectedResultDeliveryAvailable,
+        resultEgressPolicy,
         linkRefRegistration: opts.linkRefRegistration,
         requestProtectedSecretChannel: opts.requestProtectedSecretChannel,
         protectedMcpPolicy: opts.protectedMcpPolicy,
         protectedEgressSocketPath: opts.protectedEgressSocketPath,
+        readOnly: opts.readOnly,
       });
       let gatewayClose: Promise<void> | undefined;
       const closeGateway = (): Promise<void> => {

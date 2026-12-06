@@ -1,9 +1,10 @@
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { closeSync, openSync, readdirSync, readSync, statSync, type Stats } from 'node:fs';
-import { homedir } from 'node:os';
+import { closeSync, mkdtempSync, openSync, readdirSync, readSync, rmSync, statSync, type Stats } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
+import type { DebugModelCapabilities } from './model-catalog-json.js';
 import { resolveCommand } from './registry.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
 import { wrapBracketedPaste } from './tui-input.js';
@@ -21,13 +22,15 @@ import {
   DOUBAO_BUSY_FOOTER,
   DOUBAO_QUEUE_LINE,
   doubaoComposerState,
+  doubaoComposerDraftEvidence,
+  doubaoComposerSendMode,
   doubaoScreenHoldsSubmittedInput,
   doubaoScreenShowsNoPendingInput,
 } from './doubao-screen.js';
 
 export { DOUBAO_BUSY_FOOTER };
 
-import { delay } from '../../utils/timing.js';
+import { delay, parseTestMsEnv } from '../../utils/timing.js';
 import { DOUBAO_REASONING_EFFORTS } from '../../services/codex-reasoning-effort.js';
 
 /** Doubao session ids are decimal snowflakes (`38450922917357570`). `--resume`
@@ -277,6 +280,7 @@ export const DOUBAO_SUBMIT_RECEIPT_BUDGET_MS = 10_000;
 /** The composer is read no earlier than this after Enter: Doubao clears it
  *  synchronously on accept, but the pane needs a repaint to show that. */
 const DOUBAO_COMPOSER_SETTLE_MS = 1_000;
+const DOUBAO_PASTE_READY_BUDGET_MS = 8_000;
 
 const DOUBAO_PASTE_NOT_DELIVERED = 'The terminal did not confirm the paste and the Doubao input box is still empty; Enter was not sent. Retry the message.';
 
@@ -321,12 +325,13 @@ export async function awaitDoubaoSubmitReceipt(
     const result = receipt();
     return result && typeof result === 'object' && result.submitted ? result : undefined;
   };
+  const composerSettleMs = parseTestMsEnv('BOTMUX_TEST_DOUBAO_COMPOSER_SETTLE_MS') ?? DOUBAO_COMPOSER_SETTLE_MS;
   let lastLook = Number.NEGATIVE_INFINITY;
   for (;;) {
     const hit = confirmed();
     if (hit) return hit;
     if (now() >= deadline) break;
-    if (now() - enterAt >= DOUBAO_COMPOSER_SETTLE_MS && now() - lastLook >= DOUBAO_COMPOSER_SETTLE_MS) {
+    if (now() - enterAt >= composerSettleMs && now() - lastLook >= composerSettleMs) {
       lastLook = now();
       const screen = await captureDoubaoScreen(pty);
       if (screen && doubaoComposerState(screen) === 'empty'
@@ -340,6 +345,73 @@ export async function awaitDoubaoSubmitReceipt(
   if (late) return late;
   const screen = await captureDoubaoScreen(pty);
   if (screen && doubaoComposerState(screen) === 'draft') return { submitted: false, recheck: receipt };
+}
+
+/** Outcome of waiting for the composer to prove the just-written draft. */
+type DoubaoDraftReadyResult =
+  | { status: 'ready' }
+  | { status: 'receipt'; result: Exclude<SubmitRecheckResult, boolean> }
+  | { status: 'stale' }
+  | { status: 'parked' }
+  | { status: 'timeout' };
+
+/**
+ * Poll the composer after a bracketed paste until the screen proves the
+ * adapter's own draft is ready for the submit key. The caller owns the key
+ * write and the post-key receipt wait.
+ *
+ *  - `ready`: the reconstructed composer draft equals the delivered content
+ *    exactly (`full` evidence, valid at any line count that stays fully
+ *    visible). This is content proof, not a shape heuristic; press the key.
+ *  - `parked`: the box holds a draft we cannot prove is ours — a non-matching
+ *    visible draft, or a folded `[Pasted text #N +M lines]` chip. The chip
+ *    hides the text; its line count and paste number do not bind ownership,
+ *    and a settled same-line-count human replacement renders an equally
+ *    stable chip with another number (R2 review on #4562; issue #4550
+ *    acceptance forbids keying off suffix/line count alone). The key must not
+ *    be sent; the receipt recheck stays armed for a manual submit.
+ *  - `stale`: the launch generation or the worker submit guard vetoed the write.
+ *  - `receipt`: the native record already exists (defensive; normally only
+ *    possible after a key was sent).
+ *  - `timeout`: no usable evidence within the paste-ready budget; withhold the
+ *    key and leave the receipt recheck armed.
+ */
+async function awaitDoubaoComposerDraft(
+  pty: Pick<PtyHandle, 'captureViewportAsync' | 'captureCurrentScreen'>,
+  content: string,
+  opts: {
+    budgetMs?: number;
+    intervalMs?: number;
+    now?: () => number;
+    sleep?: (ms: number) => Promise<void>;
+    isCurrent?: () => boolean;
+    receipt?: () => SubmitRecheckResult;
+  } = {},
+): Promise<DoubaoDraftReadyResult> {
+  const now = opts.now ?? Date.now;
+  const sleep = opts.sleep ?? delay;
+  const intervalMs = opts.intervalMs ?? DOUBAO_SUBMIT_CAPTURE_INTERVAL_MS;
+  const deadline = now() + (opts.budgetMs ?? DOUBAO_PASTE_READY_BUDGET_MS);
+  for (;;) {
+    if (opts.isCurrent?.() === false) return { status: 'stale' };
+    const hit = opts.receipt?.();
+    if (hit && typeof hit === 'object' && hit.submitted) return { status: 'receipt', result: hit };
+    const screen = await captureDoubaoScreen(pty);
+    if (opts.isCurrent?.() === false) return { status: 'stale' };
+    if (screen) {
+      const evidence = doubaoComposerDraftEvidence(screen, content);
+      if (evidence.kind === 'full') return { status: 'ready' };
+      // A collapsed chip is opaque: count/number/stability cannot prove the
+      // chip is our paste (a settled same-size replacement looks identical),
+      // so it is a parked, unprovable draft — never authorize the key.
+      // A non-matching visible draft is parked for the same reason.
+      if (evidence.kind === 'collapsed' || doubaoComposerState(screen) === 'draft') {
+        return { status: 'parked' };
+      }
+    }
+    if (now() >= deadline) return { status: 'timeout' };
+    await sleep(intervalMs);
+  }
 }
 
 /** True when the session directory exists locally; undefined when no session
@@ -441,6 +513,37 @@ export function parseDoubaoModelListJson(stdout: string): string[] | null {
   return values.length > 0 ? values : null;
 }
 
+/** Preserve names separately from the ID-only launch contract. Conflicting
+ * labels for one ID remain unlabeled rather than guessing its identity. */
+export function parseDoubaoModelCapabilitiesJson(stdout: string): DebugModelCapabilities[] | null {
+  const values = parseDoubaoModelListJson(stdout);
+  if (!values) return null;
+  const entries = JSON.parse(stdout).result.models as unknown[];
+  // Rejected name-only rows still carry ambiguity evidence. Do not migrate
+  // display names from an incomplete ID catalog; exact launch values remain.
+  const nameAliasesComplete = entries.every(entry => {
+    if (!entry || typeof entry !== 'object') return true;
+    const { id, name } = entry as { id?: unknown; name?: unknown };
+    return typeof name !== 'string' || !name.trim() || typeof id === 'string' && !!id.trim();
+  });
+  const namesByValue = new Map<string, Set<string>>();
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const { id, name } = entry as { id?: unknown; name?: unknown };
+    if (typeof name !== 'string' || !name.trim()) continue;
+    const value = typeof id === 'string' && id.trim() ? id.trim() : name.trim();
+    const names = namesByValue.get(value) ?? new Set<string>();
+    names.add(name.trim());
+    namesByValue.set(value, names);
+  }
+  return values.map(slug => {
+    const names = [...(namesByValue.get(slug) ?? [])];
+    return { slug, serviceTiers: [],
+      ...(!nameAliasesComplete ? { nameAliasesComplete: false } : {}),
+      ...(names.length === 1 ? { displayName: names[0]! } : names.length > 1 ? { aliases: names } : {}) };
+  });
+}
+
 function execDoubaoProbe(
   bin: string,
   args: readonly string[],
@@ -449,21 +552,94 @@ function execDoubaoProbe(
   maxBuffer = 64 * 1024,
 ): Promise<{ err: Error | null; stdout: string; stderr: string }> {
   return new Promise(resolve => {
+    let dir: string | undefined;
+    let fd: number | undefined;
     try {
-      execFile(bin, [...args], {
+      // Node's default subprocess stdin can be a socket, which the native CLI
+      // rejects. These probes consume no input: give them a private readable
+      // empty file, without changing stdin for interactive/task execution.
+      dir = mkdtempSync(join(tmpdir(), 'botmux-doubao-probe-'));
+      fd = openSync(join(dir, 'stdin'), 'wx+', 0o600);
+      const processGroup = process.platform !== 'win32';
+      const child = spawn(bin, [...args], {
         timeout: timeoutMs,
-        maxBuffer,
+        killSignal: 'SIGKILL',
         windowsHide: true,
+        detached: processGroup,
+        stdio: [fd, 'pipe', 'pipe'],
         env,
-      }, (err, stdout, stderr) => {
-        resolve({
-          err: err ?? null,
-          stdout: typeof stdout === 'string' ? stdout : String(stdout ?? ''),
-          stderr: typeof stderr === 'string' ? stderr : String(stderr ?? ''),
-        });
       });
+      closeSync(fd);
+      fd = undefined;
+      const stdout: Buffer[] = [];
+      const stderr: Buffer[] = [];
+      let outBytes = 0;
+      let errBytes = 0;
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = () => {
+        if (!dir) return;
+        try {
+          rmSync(dir, { recursive: true, force: true });
+          dir = undefined;
+        } catch { /* Retry on child close if the platform still holds stdin. */ }
+      };
+      const finish = (err: Error | null, discardOutput = false) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        cleanup();
+        resolve({
+          err,
+          stdout: discardOutput ? '' : Buffer.concat(stdout).toString('utf8'),
+          stderr: discardOutput ? '' : Buffer.concat(stderr).toString('utf8'),
+        });
+      };
+      const stop = (err: Error) => {
+        if (settled) return;
+        // A launcher can leave descendants holding stdout/stderr after it exits.
+        // Retire only this probe's process group, and do not await pipe closure.
+        if (processGroup && child.pid) {
+          try { process.kill(-child.pid, 'SIGKILL'); } catch { /* May already be gone. */ }
+        }
+        try { child.kill('SIGKILL'); } catch { /* May already be gone. */ }
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(err, true);
+      };
+      child.stdout!.on('data', (chunk: Buffer) => {
+        if (settled) return;
+        outBytes += chunk.length;
+        if (outBytes > maxBuffer) stop(new Error('Doubao probe stdout exceeds maxBuffer'));
+        else stdout.push(chunk);
+      });
+      child.stderr!.on('data', (chunk: Buffer) => {
+        if (settled) return;
+        errBytes += chunk.length;
+        if (errBytes > maxBuffer) stop(new Error('Doubao probe stderr exceeds maxBuffer'));
+        else stderr.push(chunk);
+      });
+      child.once('error', stop);
+      child.once('close', (code, signal) => {
+        cleanup();
+        const err = code === 0 ? null : new Error(`Doubao probe exited ${code ?? signal ?? 'unknown'}`);
+        if (signal) stop(err!);
+        else finish(err);
+      });
+      // Independent deadline also bounds launchers whose descendants retain
+      // the captured pipes; spawn's timeout alone only signals the direct child.
+      timer = setTimeout(() => stop(new Error('Doubao probe timed out')), timeoutMs);
     } catch (err) {
+      if (fd !== undefined) {
+        closeSync(fd);
+        fd = undefined;
+      }
+      if (dir) {
+        try { rmSync(dir, { recursive: true, force: true }); } catch { /* Preserve the probe error. */ }
+      }
       resolve({ err: err instanceof Error ? err : new Error(String(err)), stdout: '', stderr: '' });
+    } finally {
+      if (fd !== undefined) closeSync(fd);
     }
   });
 }
@@ -567,7 +743,7 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
       return doubaoSessionExists(cliSessionId);
     },
 
-    async writeInput(pty: PtyHandle, content: string) {
+    async writeInput(pty: PtyHandle, content: string, context) {
       const current = launch;
       const launchCapture = current.capture;
       const submittedContent = launchCapture
@@ -609,32 +785,107 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
             : false;
         }
       }
-      // Bracketed paste: the composer inserts the whole multi-line envelope as
-      // content (large pastes collapse to `[Pasted text #n +N lines]` and are
-      // expanded verbatim on submit); only the following Enter submits.
-      // Per-line send-keys would turn each embedded newline into Enter.
-      if (pty.pasteText && pty.sendSpecialKeys) {
-        if (pty.pasteText(submittedContent) === false) {
-          // Never follow an unconfirmed paste with Enter. An empty composer
-          // proves nothing landed; anything else may be a partial draft.
-          const screen = await captureDoubaoScreen(pty);
-          return screen && doubaoComposerState(screen) === 'empty'
-            ? { submitted: false, failureReason: DOUBAO_PASTE_NOT_DELIVERED }
-            : { submitted: false, recheck: receipt };
-        }
-        await delay(300);
-        if (pty.sendSpecialKeys('Enter') === false) return { submitted: false, recheck: receipt };
-      } else {
-        if (pty.write(wrapBracketedPaste(submittedContent)) === false) return { submitted: false, recheck: receipt };
-        await delay(1000);
-        if (pty.write('\r') === false) return { submitted: false, recheck: receipt };
+      // Read the authoritative composer before any byte: the empty-box check
+      // and the send-key layout both come from this same screen.
+      const initialScreen = await captureDoubaoScreen(pty);
+      if (current !== launch || context?.submitGuard?.current() === false) return { submitted: false, recheck: receipt };
+      context?.submitGuard?.beforeWrite?.();
+      if (!initialScreen || doubaoComposerState(initialScreen) !== 'empty') {
+        return { submitted: false, failureReason: 'Doubao input box is not confirmed empty; no paste or Enter was sent.' };
       }
+      // The footer hint selects the submit key. Doubao ships two key layouts
+      // (see doubaoComposerSendMode); the historical Ctrl+S layout is the
+      // fallback when the hint cannot be read. In the `Enter send` layout a
+      // trailing \x13 is not a submit: Doubao renders it as a literal `^S` in
+      // the draft and the turn never leaves the composer (#4550).
+      const sendMode = doubaoComposerSendMode(initialScreen ?? '') ?? 'ctrl-s';
+      const submitKeyName = sendMode === 'enter' ? 'Enter' : 'C-s';
+      const submitByte = sendMode === 'enter' ? '\r' : '\x13';
+      const isCurrentWrite = () => current === launch && context?.submitGuard?.current() !== false;
+      const receiptBudgetMs = launchCapture
+        ? DOUBAO_SUBMIT_CAPTURE_BUDGET_MS
+        : (parseTestMsEnv('BOTMUX_TEST_DOUBAO_SUBMIT_RECEIPT_BUDGET_MS') ?? DOUBAO_SUBMIT_RECEIPT_BUDGET_MS);
+      // Doubao's native key parser inserts printable text synchronously; LF is
+      // Ctrl+J (newline). Control-bearing text (Tab, …) must not be interpreted
+      // as terminal keys and goes through the bracketed-paste path below.
+      const literalContent = submittedContent.replace(/\r\n?/g, '\n');
+      if (!/[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(literalContent)) {
+        let sent: void | boolean;
+        if (pty.submitUnbracketedText) {
+          // tmux-pipe: body and the named submit key in one confirmed backend
+          // op (tmux 3.8 escapes control bytes in paste buffers to caret notation).
+          sent = pty.submitUnbracketedText(literalContent, submitKeyName);
+        } else if (pty.sendUnbracketedText && pty.sendSpecialKeys) {
+          sent = literalContent.length === 0 || pty.sendUnbracketedText(literalContent);
+          if (sent !== false) sent = pty.sendSpecialKeys(submitKeyName);
+        } else if (!pty.sendText && (pty.captureViewportAsync || pty.captureCurrentScreen)
+          && literalContent.length > 0) {
+          // Bare byte stream with screen capture: the raw PTY backend handle
+          // the worker builds for Doubao (write + renderer snapshot only).
+          // Send the body and the mode-selected submit key as two ordered
+          // writes, so the key is a distinct input event instead of a byte
+          // trailing the body: in the `Enter send` layout a trailing \x13 is
+          // inserted as a literal `^S` and never submits (#4550). The pre-write
+          // empty-composer check, the post-key receipt wait and the
+          // draft-parked recheck/quarantine keep the duplicate/replacement
+          // guards; the content-evidence gate stays on the paste path below,
+          // where control bytes require a framed paste.
+          sent = pty.write(literalContent);
+          if (sent !== false) sent = pty.write(submitByte);
+        } else {
+          // Single literal write for transports whose text channel carries the
+          // whole body (legacy sendText handles), and for an empty body.
+          const input = `${literalContent}${submitByte}`;
+          sent = pty.sendText ? pty.sendText(input) : pty.write(input);
+        }
+        if (sent === false) return { submitted: false, recheck: receipt };
+        return awaitDoubaoSubmitReceipt(pty, receipt, {
+          budgetMs: receiptBudgetMs,
+          ...deps.submitClock,
+        });
+      }
+      // Control-bearing text (Tab, …): one bracketed-paste frame (or the
+      // backend's paste channel) keeps Tab/newline bytes as paste content; only
+      // the mode-selected submit key follows, after screen evidence confirms
+      // the draft. Per-line send-keys would turn each embedded newline into Enter.
+      const paste = pty.pasteText && pty.sendSpecialKeys
+        ? () => pty.pasteText!(submittedContent)
+        : () => pty.write(wrapBracketedPaste(submittedContent));
+      if (paste() === false) {
+        // Never follow an unconfirmed paste with the submit key. An empty
+        // composer proves nothing landed; anything else may be a partial draft.
+        const screen = await captureDoubaoScreen(pty);
+        return screen && doubaoComposerState(screen) === 'empty'
+          ? { submitted: false, failureReason: DOUBAO_PASTE_NOT_DELIVERED }
+          : { submitted: false, recheck: receipt };
+      }
+      // 2.37 probes clipboard images asynchronously even for text. Only a
+      // fully visible draft reconstructed to the exact content authorizes the
+      // key; an opaque collapsed chip or any other unprovable draft parks the
+      // write (see awaitDoubaoComposerDraft). A submit key while the paste is
+      // still pending is dropped, so wait for evidence instead of retrying.
+      const draft = await awaitDoubaoComposerDraft(pty, submittedContent, {
+        budgetMs: DOUBAO_PASTE_READY_BUDGET_MS,
+        ...deps.submitClock,
+        isCurrent: isCurrentWrite,
+        receipt,
+      });
+      if (draft.status === 'receipt') return draft.result;
+      if (draft.status !== 'ready' || !isCurrentWrite()) {
+        // Replaced/unprovable draft, stale generation or budget lapse: never
+        // send the submit key; the receipt recheck stays armed for a manual submit.
+        return { submitted: false, recheck: receipt };
+      }
+      const sent = pty.pasteText && pty.sendSpecialKeys
+        ? pty.sendSpecialKeys(submitKeyName)
+        : pty.write(submitByte);
+      if (sent === false) return { submitted: false, recheck: receipt };
       // assignment.md is appended once doubao sends the turn (later on a cold
       // service start, see DOUBAO_SUBMIT_CAPTURE_BUDGET_MS). A capture miss
       // stays armed for the next input instead of costing the session its
       // resume id; a miss is "unverified" unless the draft is visibly stuck.
       return awaitDoubaoSubmitReceipt(pty, receipt, {
-        budgetMs: launchCapture ? DOUBAO_SUBMIT_CAPTURE_BUDGET_MS : DOUBAO_SUBMIT_RECEIPT_BUDGET_MS,
+        budgetMs: receiptBudgetMs,
         ...deps.submitClock,
       });
     },
@@ -663,6 +914,12 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
     modelChoices: CLI_MODEL_CHOICES['doubao'],
 
     async detectModels(options) {
+      return (await detectModelCapabilities(options))?.map(entry => entry.slug) ?? null;
+    },
+    detectModelCapabilities,
+  };
+
+  async function detectModelCapabilities(options?: { env?: NodeJS.ProcessEnv }): Promise<DebugModelCapabilities[] | null> {
       // Doubao CLI 2.37.1+ adds read-only `doubao model list --json`
       // (`result.models[].id` / `.name`) and localizes its invalid `--model`
       // diagnostic into Chinese, so the legacy English error probe resolves
@@ -679,7 +936,7 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
         const deadline = now() + DOUBAO_DETECT_TIMEOUT_MS;
         const remainingTimeoutMs = (): number | null => {
           const remaining = Math.floor(deadline - now());
-          // Avoid passing <= 0 to execFile, where timeout: 0 disables timeouts.
+          // Avoid passing <= 0 to spawn, where timeout: 0 disables timeouts.
           return remaining >= 1 ? remaining : null;
         };
         const versionTimeout = remainingTimeoutMs();
@@ -693,13 +950,13 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
         if (isDoubaoVersionAtLeast(version, DOUBAO_MODEL_LIST_MIN_VERSION)) {
           const listRes = await execDoubaoProbe(bin, ['model', 'list', '--json'], env, probeTimeout, 1024 * 1024);
           if (listRes.err) return null;
-          return parseDoubaoModelListJson(listRes.stdout);
+          return parseDoubaoModelCapabilitiesJson(listRes.stdout);
         }
         const probeRes = await execDoubaoProbe(bin, ['--model', '__botmux_model_probe__', '-p', 'probe'], env, probeTimeout);
-        return parseDoubaoAvailableModels(`${probeRes.stdout}\n${probeRes.stderr}`);
+        return parseDoubaoAvailableModels(`${probeRes.stdout}\n${probeRes.stderr}`)
+          ?.map(slug => ({ slug, serviceTiers: [] })) ?? null;
       } catch {
         return null;
       }
-    },
-  };
+  }
 }

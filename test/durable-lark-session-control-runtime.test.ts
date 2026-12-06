@@ -3,10 +3,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { t } from '../src/i18n/index.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { Session } from '../src/types.js';
 import type { InboxClaim } from '../src/services/durable-coordination.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { createDurableSessionFacade } from '../src/services/durable-session-facade.js';
 import { createDurableSessionControlDispatch } from '../src/services/durable-session-control-dispatch.js';
 import {
@@ -18,7 +20,10 @@ import {
   parseDurableSessionControlClaim,
 } from '../src/services/durable-lark-session-control.js';
 import { createDurableLarkSessionControlRuntime } from '../src/services/durable-lark-session-control-runtime.js';
-import { DurableSessionControlOwnerHandoffError } from '../src/services/durable-session-control-errors.js';
+import {
+  DurableActiveTakeoverUnsupportedError,
+  DurableSessionControlOwnerHandoffError,
+} from '../src/services/durable-session-control-errors.js';
 import type { DurableLarkMessageClaim } from '../src/services/durable-inbox-shadow.js';
 import {
   admitDurableLarkSession,
@@ -27,6 +32,7 @@ import {
 } from '../src/services/durable-session-primary.js';
 import { durableSessionShadowProjection } from '../src/services/durable-session-shadow.js';
 import { parseDurableLarkOutboxRecord } from '../src/services/durable-lark-outbox.js';
+import { startDurableOutboxPump } from '../src/services/durable-outbox-pump.js';
 
 const tempDirs: string[] = [];
 
@@ -114,14 +120,17 @@ function displayControl(target: 'hidden' | 'screenshot' = 'screenshot') {
   return { data, claim, control: parseDurableLarkSessionControlClaim(claim) };
 }
 
-function directControl(source: 'lark-command' | 'trusted-host', action: 'close' | 'resume' = 'close') {
+function directControl(
+  source: 'lark-command' | 'trusted-host', action: 'close' | 'resume' = 'close', rootId = 'om_root',
+  operationId?: string,
+) {
   const event = durableDirectSessionControlEvent({
     source,
     larkAppId: 'cli_test',
-    operationId: `${source}.session-control:cli_test:session-1:1:${action}`,
+    operationId: operationId ?? `${source}.session-control:cli_test:session-1:1:${action}`,
     action,
     sessionId: 'session-1',
-    rootId: 'om_root',
+    rootId,
     ...(source === 'lark-command' ? { operatorOpenId: 'ou_operator' } : {}),
     cardMessageId: 'om_card',
     now: 2,
@@ -174,6 +183,7 @@ describe('durable Lark session control runtime', () => {
       closeResidualText: () => 'residual',
       closeRefusedText: () => 'refused',
       resumeRefusedText: error => error,
+      now: () => 20,
     });
     const close = control('close');
     await expect(runtime.authorizeBeforeAck(close.data)).resolves.toBe(false);
@@ -296,6 +306,206 @@ describe('durable Lark session control runtime', () => {
     await facade.stop();
   });
 
+  it.each([
+    { kind: 'public topic', confirm: true },
+    { kind: 'legacy public topic', confirm: true },
+    { kind: 'already closed topic', confirm: true },
+    { kind: 'missing old card', confirm: true },
+    { kind: 'ambiguous old card', confirm: true },
+    { kind: 'deferred routing anchor', confirm: false },
+    { kind: 'interrupted after notice enqueue', confirm: true },
+    { kind: 'legacy card-only interruption', confirm: true },
+    { kind: 'private card', confirm: false },
+    { kind: 'continuous chat', confirm: false },
+    { kind: 'direct message', confirm: false },
+    { kind: 'card button', confirm: false },
+    { kind: 'manual close after ambiguous card button', confirm: true },
+    { kind: 'close refusal migration before actual close', confirm: true },
+    { kind: 'trusted host', confirm: false },
+    { kind: 'residual', confirm: false },
+  ])('routes a durable close from a $kind', async ({ kind, confirm }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-command-close-feedback-'));
+    tempDirs.push(dir);
+    const openStore = () => new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => 10 });
+    let store = openStore();
+    let facade = createDurableSessionFacade({ store, ownerId: 'session-owner' });
+    let persisted = session({
+      status: kind === 'already closed topic' ? 'closed' : 'active',
+      chatType: kind === 'direct message' ? 'p2p' : kind === 'legacy public topic' ? undefined : 'group',
+      scope: kind === 'continuous chat' ? 'chat' : 'thread',
+      streamCardId: kind === 'missing old card' ? undefined : 'om_card',
+      ...(kind === 'deferred routing anchor' ? {
+        deferredScheduleRun: { taskId: 'task', turnId: 'turn', routingAnchor: 'om_deferred', createdAt: '2026-10-09T00:00:00Z' },
+      } : {}),
+    });
+    let live: DaemonSession | undefined = persisted.status === 'closed' ? undefined : {
+      session: persisted, larkAppId: 'cli_test', chatId: persisted.chatId, streamCardId: persisted.streamCardId,
+    } as DaemonSession;
+    await admitDurableLarkSession({ facade, message: message(), session: persisted });
+    let refuseFirstClose = kind === 'close refusal migration before actual close';
+    const closeSession = vi.fn(async () => {
+      if (refuseFirstClose) {
+        refuseFirstClose = false;
+        return { ok: false, error: 'busy' };
+      }
+      persisted = { ...persisted, status: 'closed' };
+      live = undefined;
+      return kind === 'residual' ? { ok: true, outcome: 'closed_with_residual' as const, residual: { reason: 'remaining' } }
+        : { ok: true, outcome: 'closed' as const };
+    });
+    const createRuntime = () => createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test', privateCard: kind === 'private card', store, facade: () => facade,
+      listActiveSessions: () => live ? [live] : [], findActiveSession: () => live,
+      listPersistedSessions: () => [persisted], getPersistedSession: () => persisted,
+      materializeClosedSession: value => value, canOperate: () => true, closeSession,
+      resumeSession: async () => ({ ok: false, error: 'not_closed' }),
+      buildClosedCard: () => 'closed card', buildActiveCard: () => 'active card',
+      closeResidualText: () => 'residual warning', closeRefusedText: () => 'refused', resumeRefusedText: () => 'refused',
+      now: () => 10,
+    });
+    let input = kind === 'card button' || kind === 'manual close after ambiguous card button' ? control()
+      : directControl(kind === 'trusted host' ? 'trusted-host' : 'lark-command', 'close',
+        persisted.deferredScheduleRun?.routingAnchor ?? (persisted.scope === 'chat' ? persisted.chatId : persisted.rootMessageId));
+    const createDispatch = () => createDurableSessionControlDispatch({
+      store, sessionOwnerId: facade.ownerId, resolve: createRuntime().resolve,
+    });
+    let dispatch = createDispatch();
+    let digest = createHash('sha256').update(input.control.operationId).digest('hex');
+    try {
+      const deliver = () => dispatch(input.control, { claim: input.claim, signal: new AbortController().signal });
+      const runPumpWithAmbiguousPatch = async () => {
+        const attempted: string[] = [];
+        const patchId = 'control_update_' + digest;
+        const pump = startDurableOutboxPump({
+          store, workerId: 'ambiguous-old-card', concurrency: 1, intervalMs: 60_000,
+          deliver: async record => {
+            attempted.push(record.messageId);
+            return record.messageId === patchId
+              ? { kind: 'ambiguous' as const, error: 'old-card PATCH timed out' }
+              : { kind: 'delivered' as const, receipt: { providerMessageId: record.messageId } };
+          },
+        });
+        try {
+          await pump.ready;
+        } finally {
+          await pump.stop();
+        }
+        return attempted;
+      };
+      if (kind === 'interrupted after notice enqueue' || kind === 'legacy card-only interruption') {
+        const legacyCardOnly = kind === 'legacy card-only interruption';
+        const enqueue = store.enqueueOutbox.bind(store);
+        const interrupted = vi.spyOn(store, 'enqueueOutbox').mockImplementation(async input => {
+          if (legacyCardOnly && input.message.messageId === 'control_notice_' + digest) {
+            return { kind: 'inserted' as const };
+          }
+          if (input.message.messageId === 'control_update_' + digest) {
+            if (legacyCardOnly) await enqueue(input);
+            throw new Error('control interrupted');
+          }
+          return enqueue(input);
+        });
+        await expect(deliver()).rejects.toThrow('control interrupted');
+        if (legacyCardOnly) {
+          expect(await store.readOutbox('control_notice_' + digest)).toBeUndefined();
+          expect(await store.readOutbox('control_update_' + digest)).toBeDefined();
+        } else {
+          expect(await store.readOutbox('control_notice_' + digest)).toBeDefined();
+          expect(await store.readOutbox('control_update_' + digest)).toBeUndefined();
+        }
+        interrupted.mockRestore();
+        await facade.stop();
+        await store.close();
+        store = openStore();
+        facade = createDurableSessionFacade({ store, ownerId: 'replacement-owner' });
+        dispatch = createDispatch();
+      }
+      if (kind === 'manual close after ambiguous card button') {
+        const buttonDigest = digest;
+        await expect(deliver()).resolves.toEqual({ kind: 'settled' });
+        await runPumpWithAmbiguousPatch();
+        expect((await store.readOutbox('control_update_' + buttonDigest))?.state).toBe('ambiguous');
+        expect(await store.readOutbox('control_notice_' + buttonDigest)).toBeUndefined();
+        input = directControl('lark-command');
+        digest = createHash('sha256').update(input.control.operationId).digest('hex');
+      }
+      if (kind === 'close refusal migration before actual close') {
+        const refusedDigest = digest;
+        await expect(deliver()).resolves.toEqual({ kind: 'settled' });
+        const pump = startDurableOutboxPump({
+          store, workerId: 'refused-close', concurrency: 1, intervalMs: 60_000,
+          deliver: async record => record.messageId === 'control_notice_' + refusedDigest
+            ? { kind: 'ambiguous' as const, error: 'refusal notice outcome unknown' }
+            : { kind: 'delivered' as const, receipt: { providerMessageId: record.messageId } },
+        });
+        try {
+          await pump.ready;
+        } finally {
+          await pump.stop();
+        }
+        expect((await store.readOutbox('control_update_' + refusedDigest))?.state).toBe('delivered');
+        expect((await store.readOutbox('control_notice_' + refusedDigest))?.state).toBe('ambiguous');
+        await facade.stop();
+        await store.close();
+        const legacy = openDatabaseSyncOrThrow(join(dir, 'coordination.db'));
+        legacy.exec('ALTER TABLE durable_outbox DROP COLUMN fifo_lane;');
+        legacy.prepare('UPDATE durable_coordination_meta SET schema_version = 4 WHERE singleton = 1').run();
+        legacy.close();
+        store = openStore();
+        facade = createDurableSessionFacade({ store, ownerId: 'replacement-owner' });
+        dispatch = createDispatch();
+        input = directControl(
+          'lark-command', 'close', 'om_root', 'lark-command.session-control:cli_test:session-1:2:close',
+        );
+        digest = createHash('sha256').update(input.control.operationId).digest('hex');
+      }
+      await expect(deliver()).resolves.toEqual({ kind: 'settled' });
+      await expect(deliver()).resolves.toEqual({ kind: 'settled' });
+      expect(closeSession).toHaveBeenCalledTimes(
+        kind === 'already closed topic' ? 0 : kind === 'close refusal migration before actual close' ? 2 : 1,
+      );
+      if (kind === 'ambiguous old card' || kind === 'legacy card-only interruption'
+          || kind === 'manual close after ambiguous card button'
+          || kind === 'close refusal migration before actual close') {
+        const attempted = await runPumpWithAmbiguousPatch();
+        expect(attempted).toContain('control_notice_' + digest);
+      }
+      const notice = await store.readOutbox('control_notice_' + digest);
+      if (confirm || kind === 'residual') {
+        expect(notice).toBeDefined();
+        expect(parseDurableLarkOutboxRecord(notice!)).toMatchObject({
+          msgType: 'text', target: { kind: 'reply', messageId: 'om_root', replyInThread: true },
+          content: kind === 'residual' ? 'residual warning' : t('card.status.session_closed', undefined, 'zh'),
+        });
+      } else {
+        expect(notice).toBeUndefined();
+      }
+      const patch = await store.readOutbox('control_update_' + digest);
+      if (kind === 'ambiguous old card' || kind === 'legacy card-only interruption'
+          || kind === 'manual close after ambiguous card button'
+          || kind === 'close refusal migration before actual close') {
+        expect(notice?.state).toBe('delivered');
+      }
+      if (kind === 'ambiguous old card' || kind === 'legacy card-only interruption') {
+        expect(patch?.state).toBe('ambiguous');
+      }
+      if (kind === 'manual close after ambiguous card button'
+          || kind === 'close refusal migration before actual close') {
+        expect(patch?.state).toBe('pending');
+      }
+      if (kind === 'missing old card' || kind === 'private card' || kind === 'residual') {
+        expect(patch).toBeUndefined();
+      } else {
+        expect(parseDurableLarkOutboxRecord(patch!)).toMatchObject({
+          target: { kind: 'update', messageId: 'om_card' }, content: 'closed card',
+        });
+      }
+    } finally {
+      await facade.stop();
+      await store.close();
+    }
+  });
+
   it('closes one owned Session, commits canonical state, and enqueues an idempotent card update', async () => {
     let now = 10;
     const dir = mkdtempSync(join(tmpdir(), 'botmux-control-runtime-'));
@@ -367,6 +577,7 @@ describe('durable Lark session control runtime', () => {
     });
     operatorAllowed = true;
     expect(runtime.ownedPartitionKeys()).toEqual([
+      'lark-session-control:cli_test:interactive:session-1',
       'lark-session-control:cli_test:session-1',
     ]);
     const dispatch = createDurableSessionControlDispatch({
@@ -395,7 +606,7 @@ describe('durable Lark session control runtime', () => {
     });
     now = 11;
     expect(runtime.ownedPartitionKeys()).toEqual([
-      'lark-session-control:cli_test:session-1',
+      'lark-session-control:cli_test:interactive:session-1',
     ]);
     await facade.stop();
     await store.close();
@@ -623,7 +834,7 @@ describe('durable Lark session control runtime', () => {
     expect(materializeClosedSession).toHaveBeenCalledOnce();
     expect(resumeSession).toHaveBeenCalledWith('session-1');
     expect(runtime.ownedPartitionKeys()).toEqual([
-      'lark-session-control:cli_test:session-1',
+      'lark-session-control:cli_test:interactive:session-1',
     ]);
     const canonical = await store.readSession('om_root::cli_test');
     expect(parseDurablePrimarySessionRecord(canonical!)).toMatchObject({
@@ -1001,6 +1212,480 @@ describe('durable Lark session control runtime', () => {
     await store.close();
   });
 
+  it('refreshes the active card at canonical resume commit so a deadline expiring in the readiness-to-commit window reaches the outbox', async () => {
+    // Regression for PR #4093 review blocker: the remote-rebuild readiness
+    // snapshot is built before the canonical commit clears
+    // suppressRecoveryCard. A usage-limit deadline can become ready inside that
+    // window; the suppressed timer patch is intentionally dropped, so the
+    // commit must rebuild the projection before enqueueing the outbox card.
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-control-runtime-resume-deadline-window-'));
+    tempDirs.push(dir);
+    let now = 10;
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => now });
+    const facade = createDurableSessionFacade({ store, ownerId: 'session-owner' });
+    const closed = session({
+      status: 'closed',
+      closedAt: '2026-10-09T00:01:00.000Z',
+      remoteBackendState: {
+        version: 1,
+        provider: 'test-runner',
+        generation: 2,
+        agentThreadId: 'thread-1',
+      },
+    });
+    let persisted: Session = closed;
+    let active: DaemonSession | undefined;
+    await admitDurableLarkSession({ facade, message: message(), session: closed });
+    const resumeSession = vi.fn(async () => {
+      persisted = {
+        ...closed,
+        status: 'active',
+        closedAt: undefined,
+        remoteBackendState: {
+          version: 1,
+          provider: 'test-runner',
+          generation: 3,
+          remoteSessionId: 'compute-2',
+          agentThreadId: 'thread-1',
+        },
+        usageLimit: {
+          limited: true,
+          kind: 'usage',
+          retryReady: false,
+          retryAtMs: 9999,
+          retryLabel: '15:05',
+        },
+      };
+      active = {
+        session: persisted,
+        larkAppId: 'cli_test',
+        chatId: 'oc_chat',
+        streamCardId: 'om_card',
+        suppressRecoveryCard: true,
+        worker: { killed: false },
+        workerReady: true,
+        usageLimit: persisted.usageLimit,
+      } as DaemonSession;
+      return { ok: true as const, ds: active, recoveryPending: true as const };
+    });
+    let activeCardCalls = 0;
+    const buildActiveCard = vi.fn((ds: DaemonSession) => {
+      activeCardCalls += 1;
+      if (activeCardCalls === 1) {
+        // The readiness snapshot is captured while the deadline is still
+        // pending; model the deadline flipping right after that snapshot.
+        if (ds.usageLimit) ds.usageLimit = { ...ds.usageLimit, retryReady: true };
+        return JSON.stringify({ projection: 'readiness-snapshot', retryReady: false });
+      }
+      return JSON.stringify({
+        projection: 'commit-refresh',
+        retryReady: ds.usageLimit?.retryReady === true,
+      });
+    });
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test',
+      privateCard: false,
+      store,
+      facade: () => facade,
+      listActiveSessions: () => active ? [active] : [],
+      findActiveSession: () => active,
+      listPersistedSessions: () => [persisted],
+      getPersistedSession: () => persisted,
+      materializeClosedSession: value => value,
+      canOperate: () => true,
+      closeSession: async () => ({ ok: false, error: 'not active' }),
+      resumeSession,
+      isResumeReady: ds => !!ds.worker && !ds.worker.killed && ds.workerReady === true,
+      buildClosedCard: () => 'closed',
+      buildActiveCard,
+      resumeRefusedText: error => error,
+      resumeReadinessPollMs: 10,
+      resumeReadinessStabilityMs: 0,
+      resumeReadinessTimeoutMs: 1_000,
+      now: () => now,
+      wait: async ms => { now += ms; },
+    });
+    const input = control('resume');
+    const dispatch = createDurableSessionControlDispatch({
+      store,
+      sessionOwnerId: facade.ownerId,
+      resolve: runtime.resolve,
+    });
+
+    await expect(dispatch(input.control, {
+      claim: input.claim,
+      signal: new AbortController().signal,
+    })).resolves.toEqual({ kind: 'settled' });
+    expect(active?.suppressRecoveryCard).toBeUndefined();
+    expect(buildActiveCard).toHaveBeenCalledTimes(2);
+    const digest = createHash('sha256').update(input.control.operationId).digest('hex');
+    const outbox = parseDurableLarkOutboxRecord((await store.readOutbox(`control_update_${digest}`))!);
+    expect(outbox?.target).toMatchObject({ kind: 'update', messageId: 'om_card' });
+    expect(outbox?.content).toContain('"projection":"commit-refresh"');
+    expect(outbox?.content).toContain('"retryReady":true');
+    await facade.stop();
+    await store.close();
+  });
+
+  it('replays commit with drifted live card state without breaking outbox idempotency', async () => {
+    // R3 blocker regression: target.commit is an idempotent dispatch contract.
+    // After the first commit enqueued the deterministic control_update message,
+    // a recovery replay of the same completed result may observe changed live
+    // card state. The replay must reuse the stored payload bytes instead of
+    // regenerating a different payload for the same outbox message id (the store
+    // rejects same-id/different-hash inserts as conflict).
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-control-runtime-resume-commit-replay-'));
+    tempDirs.push(dir);
+    let now = 10;
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => now });
+    const facade = createDurableSessionFacade({ store, ownerId: 'session-owner' });
+    const closed = session({
+      status: 'closed',
+      closedAt: '2026-10-09T00:01:00.000Z',
+      remoteBackendState: {
+        version: 1,
+        provider: 'test-runner',
+        generation: 2,
+        agentThreadId: 'thread-1',
+      },
+    });
+    let persisted: Session = closed;
+    let active: DaemonSession | undefined;
+    await admitDurableLarkSession({ facade, message: message(), session: closed });
+    const resumeSession = vi.fn(async () => {
+      persisted = {
+        ...closed,
+        status: 'active',
+        closedAt: undefined,
+        remoteBackendState: {
+          version: 1,
+          provider: 'test-runner',
+          generation: 3,
+          remoteSessionId: 'compute-2',
+          agentThreadId: 'thread-1',
+        },
+        usageLimit: {
+          limited: true,
+          kind: 'usage',
+          retryReady: true,
+          retryAtMs: 1,
+          retryLabel: '15:05',
+        },
+      };
+      active = {
+        session: persisted,
+        larkAppId: 'cli_test',
+        chatId: 'oc_chat',
+        streamCardId: 'om_card',
+        suppressRecoveryCard: true,
+        worker: { killed: false },
+        workerReady: true,
+        usageLimit: persisted.usageLimit,
+      } as DaemonSession;
+      return { ok: true as const, ds: active, recoveryPending: true as const };
+    });
+    let cardVersion = 1;
+    const buildActiveCard = vi.fn((ds: DaemonSession) => JSON.stringify({
+      projection: 'active-card',
+      version: cardVersion,
+      retryReady: ds.usageLimit?.retryReady === true,
+    }));
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test',
+      privateCard: false,
+      store,
+      facade: () => facade,
+      listActiveSessions: () => active ? [active] : [],
+      findActiveSession: () => active,
+      listPersistedSessions: () => [persisted],
+      getPersistedSession: () => persisted,
+      materializeClosedSession: value => value,
+      canOperate: () => true,
+      closeSession: async () => ({ ok: false, error: 'not active' }),
+      resumeSession,
+      isResumeReady: ds => !!ds.worker && !ds.worker.killed && ds.workerReady === true,
+      buildClosedCard: () => 'closed',
+      buildActiveCard,
+      resumeRefusedText: error => error,
+      resumeReadinessPollMs: 10,
+      resumeReadinessStabilityMs: 0,
+      resumeReadinessTimeoutMs: 1_000,
+      now: () => now,
+      wait: async ms => { now += ms; },
+    });
+    const input = control('resume');
+    const digest = createHash('sha256').update(input.control.operationId).digest('hex');
+    const cardMessageId = `control_update_${digest}`;
+    let replayCommit: (() => Promise<void>) | undefined;
+    const dispatch = createDurableSessionControlDispatch({
+      store,
+      sessionOwnerId: facade.ownerId,
+      resolve: async (controlClaim, context) => {
+        const resolved = await runtime.resolve(controlClaim, context);
+        if (resolved.kind === 'target') {
+          const originalCommit = resolved.target.commit.bind(resolved.target);
+          resolved.target.commit = async (result, signal) => {
+            // Recovery reads the serialized operation result, not the object
+            // that the first commit mutates while refreshing its cardJson.
+            const replayResult = structuredClone(result);
+            replayCommit = () => originalCommit(replayResult, signal);
+            return originalCommit(result, signal);
+          };
+        }
+        return resolved;
+      },
+    });
+
+    await expect(dispatch(input.control, {
+      claim: input.claim,
+      signal: new AbortController().signal,
+    })).resolves.toEqual({ kind: 'settled' });
+
+    const firstEnvelope = parseDurableLarkOutboxRecord((await store.readOutbox(cardMessageId))!);
+    expect(firstEnvelope.target).toMatchObject({ kind: 'update', messageId: 'om_card' });
+    expect(firstEnvelope.content).toContain('"version":1');
+    expect(firstEnvelope.content).toContain('"retryReady":true');
+
+    // Live card state drifts before the recovery replay (deadline state and the
+    // rendered projection both change). The replay must succeed and keep the
+    // first committed payload byte-for-byte.
+    cardVersion = 2;
+    active!.usageLimit = { ...active!.usageLimit!, retryReady: false };
+    await expect(replayCommit!()).resolves.toBeUndefined();
+
+    const replayEnvelope = parseDurableLarkOutboxRecord((await store.readOutbox(cardMessageId))!);
+    expect(replayEnvelope.content).toBe(firstEnvelope.content);
+    expect(replayEnvelope.content).toContain('"version":1');
+    expect(replayEnvelope.content).toContain('"retryReady":true');
+    await facade.stop();
+    await store.close();
+  });
+
+  it('replays a serialized resume result without an in-memory active session', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-control-runtime-resume-replay-no-active-'));
+    tempDirs.push(dir);
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => 10 });
+    const facade = createDurableSessionFacade({ store, ownerId: 'session-owner' });
+    const closed = session({
+      status: 'closed',
+      closedAt: '2026-10-09T00:01:00.000Z',
+      remoteBackendState: {
+        version: 1,
+        provider: 'test-runner',
+        generation: 2,
+        agentThreadId: 'thread-1',
+      },
+    });
+    let persisted: Session = closed;
+    let active: DaemonSession | undefined;
+    await admitDurableLarkSession({ facade, message: message(), session: closed });
+    const buildActiveCard = vi.fn((ds: DaemonSession) => JSON.stringify({
+      projection: 'commit-refresh',
+      retryReady: ds.usageLimit?.retryReady === true,
+    }));
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test',
+      privateCard: false,
+      store,
+      facade: () => facade,
+      listActiveSessions: () => active ? [active] : [],
+      findActiveSession: () => active,
+      listPersistedSessions: () => [persisted],
+      getPersistedSession: () => persisted,
+      materializeClosedSession: value => value,
+      canOperate: () => true,
+      closeSession: async () => ({ ok: false, error: 'not active' }),
+      resumeSession: async () => ({ ok: false, error: 'not_closed' }),
+      buildClosedCard: () => 'closed',
+      buildActiveCard,
+      resumeRefusedText: error => error,
+      now: () => 10,
+    });
+    const input = control('resume');
+    const resolved = await runtime.resolve(input.control, {
+      claim: input.claim,
+      signal: new AbortController().signal,
+    });
+    if (resolved.kind !== 'target') throw new Error('expected resume target');
+    persisted = {
+      ...closed,
+      status: 'active',
+      closedAt: undefined,
+      remoteBackendState: {
+        version: 1,
+        provider: 'test-runner',
+        generation: 3,
+        remoteSessionId: 'compute-2',
+        agentThreadId: 'thread-1',
+      },
+      usageLimit: {
+        limited: true,
+        kind: 'usage',
+        retryReady: true,
+        retryAtMs: 1,
+        retryLabel: '15:05',
+      },
+    };
+    active = {
+      session: persisted,
+      larkAppId: 'cli_test',
+      chatId: 'oc_chat',
+      streamCardId: 'om_card',
+      suppressRecoveryCard: true,
+      worker: { killed: false },
+      workerReady: true,
+      usageLimit: persisted.usageLimit,
+    } as DaemonSession;
+    const readinessResult = {
+      version: 1,
+      type: 'botmux.lark.session-control-result',
+      action: 'resume',
+      sessionId: 'session-1',
+      status: 'active',
+      cardJson: JSON.stringify({ projection: 'readiness-snapshot', retryReady: false }),
+    };
+    // Clone before the first commit mutates its in-memory input. This is the
+    // durable payload a recovery pass reads back after the first card insert.
+    const serializedResult = structuredClone(readinessResult);
+    await resolved.target.commit(readinessResult, new AbortController().signal);
+    expect(buildActiveCard).toHaveBeenCalledOnce();
+    const digest = createHash('sha256').update(input.control.operationId).digest('hex');
+    const cardMessageId = `control_update_${digest}`;
+    const first = parseDurableLarkOutboxRecord((await store.readOutbox(cardMessageId))!);
+    expect(first.content).toContain('"projection":"commit-refresh"');
+    expect(first.content).toContain('"retryReady":true');
+
+    // A restarted replica can have the persisted active row before its local
+    // runtime owner is hydrated. Existing output still has to make the replay
+    // idempotent without rebuilding from (or clearing flags on) a live object.
+    active = undefined;
+    await expect(resolved.target.commit(serializedResult, new AbortController().signal))
+      .resolves.toBeUndefined();
+    expect(buildActiveCard).toHaveBeenCalledOnce();
+    const replayed = parseDurableLarkOutboxRecord((await store.readOutbox(cardMessageId))!);
+    expect(replayed.content).toBe(first.content);
+    await facade.stop();
+    await store.close();
+  });
+
+  it('replays a completed resume through a fresh dispatch after canonical commit precedes outbox failure', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-control-runtime-resume-half-commit-'));
+    tempDirs.push(dir);
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => 10 });
+    const facade = createDurableSessionFacade({ store, ownerId: 'session-owner' });
+    const closed = session({
+      status: 'closed',
+      closedAt: '2026-10-09T00:01:00.000Z',
+      remoteBackendState: {
+        version: 1,
+        provider: 'test-runner',
+        generation: 2,
+        agentThreadId: 'thread-1',
+      },
+    });
+    let persisted: Session | undefined = closed;
+    let active: DaemonSession | undefined;
+    await admitDurableLarkSession({ facade, message: message(), session: closed });
+    const resumeSession = vi.fn(async () => {
+      persisted = {
+        ...closed,
+        status: 'active',
+        closedAt: undefined,
+        remoteBackendState: {
+          version: 1,
+          provider: 'test-runner',
+          generation: 3,
+          remoteSessionId: 'compute-2',
+          agentThreadId: 'thread-1',
+        },
+        usageLimit: {
+          limited: true,
+          kind: 'usage',
+          retryReady: false,
+          retryAtMs: 9999,
+          retryLabel: '15:05',
+        },
+      };
+      active = {
+        session: persisted,
+        larkAppId: 'cli_test',
+        chatId: 'oc_chat',
+        streamCardId: 'om_card',
+        suppressRecoveryCard: true,
+        worker: { killed: false },
+        workerReady: true,
+        usageLimit: persisted.usageLimit,
+      } as DaemonSession;
+      return { ok: true as const, ds: active, recoveryPending: true as const };
+    });
+    const buildActiveCard = vi.fn((ds: DaemonSession) => JSON.stringify({
+      projection: 'active-card', retryReady: ds.usageLimit?.retryReady === true,
+    }));
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test',
+      privateCard: false,
+      store,
+      facade: () => facade,
+      listActiveSessions: () => active ? [active] : [],
+      findActiveSession: () => active,
+      listPersistedSessions: () => persisted ? [persisted] : [],
+      getPersistedSession: () => persisted,
+      materializeClosedSession: value => value,
+      canOperate: () => true,
+      closeSession: async () => ({ ok: false, error: 'not active' }),
+      resumeSession,
+      isResumeReady: ds => !!ds.worker && !ds.worker.killed && ds.workerReady === true,
+      buildClosedCard: () => 'closed',
+      buildActiveCard,
+      resumeRefusedText: error => error,
+      resumeReadinessStabilityMs: 0,
+      now: () => 10,
+      wait: async () => undefined,
+    });
+    const input = control('resume');
+    const dispatch = createDurableSessionControlDispatch({
+      store,
+      sessionOwnerId: facade.ownerId,
+      resolve: runtime.resolve,
+    });
+    const enqueue = store.enqueueOutbox.bind(store);
+    let failCardInsert = true;
+    vi.spyOn(store, 'enqueueOutbox').mockImplementation(async value => {
+      if (failCardInsert && value.message.messageId.startsWith('control_update_')) {
+        failCardInsert = false;
+        throw new Error('injected failure before card outbox insert');
+      }
+      return enqueue(value);
+    });
+
+    await expect(dispatch(input.control, {
+      claim: input.claim,
+      signal: new AbortController().signal,
+    })).rejects.toThrow('injected failure before card outbox insert');
+    expect(resumeSession).toHaveBeenCalledOnce();
+    expect((await store.readControlOperation(input.control.operationId))?.state).toBe('completed');
+    expect(canonicalPrimarySession((await store.readSession('om_root::cli_test'))!)).toMatchObject({ status: 'active' });
+    const digest = createHash('sha256').update(input.control.operationId).digest('hex');
+    const cardMessageId = `control_update_${digest}`;
+    expect(await store.readOutbox(cardMessageId)).toBeUndefined();
+
+    // A later claim must finish the existing operation's commit rather than
+    // re-executing resume or terminally ignoring it just because canonical is
+    // active. The takeover replica has neither an in-memory owner nor a local
+    // Session row; canonical and the completed operation must be sufficient.
+    active = undefined;
+    persisted = undefined;
+    await expect(dispatch(input.control, {
+      claim: input.claim,
+      signal: new AbortController().signal,
+    })).resolves.toEqual({ kind: 'settled' });
+    expect(resumeSession).toHaveBeenCalledOnce();
+    expect(await store.readOutbox(cardMessageId)).toBeDefined();
+    expect(persisted).toBeUndefined();
+    await facade.stop();
+    await store.close();
+  });
+
   it('durably reports a close residual instead of rendering an ordinary closed card', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-control-runtime-residual-'));
     tempDirs.push(dir);
@@ -1308,6 +1993,117 @@ describe('durable Lark session control runtime', () => {
       signal: new AbortController().signal,
     })).rejects.toBeInstanceOf(DurableSessionControlOwnerHandoffError);
     await setupFacade.stop();
+    await store.close();
+  });
+
+  it('terminally ignores a control whose canonical Session is still missing past the admission horizon', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-control-runtime-missing-horizon-'));
+    tempDirs.push(dir);
+    let clock = 10;
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => clock });
+    const facade = createDurableSessionFacade({ store, ownerId: 'session-owner' });
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test',
+      privateCard: false,
+      store,
+      facade: () => facade,
+      listActiveSessions: () => [],
+      findActiveSession: () => undefined,
+      listPersistedSessions: () => [],
+      getPersistedSession: () => undefined,
+      materializeClosedSession: value => value,
+      canOperate: () => true,
+      closeSession: vi.fn(),
+      resumeSession: vi.fn(),
+      buildClosedCard: () => 'closed',
+      buildActiveCard: () => 'active',
+      closeResidualText: () => 'residual',
+      closeRefusedText: () => 'refused',
+      resumeRefusedText: error => error,
+      now: () => clock,
+    });
+    const input = control('close');
+    // Pre-create a pending control operation to confirm terminal ignore settles it.
+    const lease = await store.acquireSessionLease({
+      sessionKey: 'om_root::cli_test',
+      ownerId: 'earlier-owner',
+      leaseDurationMs: 5,
+    });
+    if (lease.kind !== 'acquired') throw new Error('expected lease');
+    await store.enqueueControlOperation({
+      lease: lease.lease,
+      operation: {
+        operationId: input.control.operationId,
+        sessionKey: 'om_root::cli_test',
+        payload: { action: 'close' },
+        createdAt: 10,
+      },
+    });
+    // Advance past the 5-minute horizon and past the earlier lease.
+    clock = 10 + 5 * 60_000 + 1;
+    const dispatch = createDurableSessionControlDispatch({
+      store,
+      sessionOwnerId: facade.ownerId,
+      resolve: runtime.resolve,
+    });
+    await expect(dispatch(input.control, {
+      claim: input.claim,
+      signal: new AbortController().signal,
+    })).resolves.toEqual({ kind: 'ignored', reason: 'canonical Session does not exist' });
+    expect(await store.readControlOperation(input.control.operationId)).toMatchObject({
+      state: 'completed',
+      result: { status: 'missing', ignored: true },
+    });
+    // Terminal ignore must release its temporary lease instead of holding it for 60s.
+    expect(await store.readSessionLease('om_root::cli_test')).toBeUndefined();
+    await facade.stop();
+    await store.close();
+  });
+
+  it('settles close when takeOverActiveSession throws DurableActiveTakeoverUnsupportedError', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-control-runtime-unsupported-takeover-'));
+    tempDirs.push(dir);
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => 10 });
+    const facade = createDurableSessionFacade({ store, ownerId: 'session-owner' });
+    await admitDurableLarkSession({ facade, message: message(), session: session() });
+    await facade.releaseLease('om_root::cli_test');
+    let persisted: Session | undefined;
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test',
+      privateCard: false,
+      store,
+      facade: () => facade,
+      listActiveSessions: () => [],
+      findActiveSession: () => undefined,
+      listPersistedSessions: () => persisted ? [persisted] : [],
+      getPersistedSession: () => persisted,
+      materializeClosedSession: value => { persisted = value; return value; },
+      takeOverActiveSession: async () => {
+        throw new DurableActiveTakeoverUnsupportedError('no resumable remote session');
+      },
+      canOperate: () => true,
+      closeSession: async () => ({ ok: true, outcome: 'closed' }),
+      resumeSession: async () => ({ ok: false, error: 'not_closed' }),
+      buildClosedCard: () => 'closed',
+      buildActiveCard: () => 'active',
+      closeResidualText: () => 'residual',
+      closeRefusedText: () => 'refused',
+      resumeRefusedText: error => error,
+      now: () => 10,
+    });
+    const input = control('close');
+    const dispatch = createDurableSessionControlDispatch({
+      store,
+      sessionOwnerId: facade.ownerId,
+      resolve: runtime.resolve,
+    });
+    await expect(dispatch(input.control, {
+      claim: input.claim,
+      signal: new AbortController().signal,
+    })).resolves.toEqual({ kind: 'settled' });
+    const canonical = await store.readSession('om_root::cli_test');
+    expect(parseDurablePrimarySessionRecord(canonical!).session.status).toBe('closed');
+    await facade.stop();
     await store.close();
   });
 });

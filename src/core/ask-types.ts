@@ -7,6 +7,18 @@
  */
 
 import type { GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
+import type { Locale } from '../i18n/types.js';
+
+/** 原生异步问题不属于当前回复卡，正文结束时仍应保留回答入口。 */
+export const NATIVE_STANDALONE_ASK_ORIGIN = 'native-user-input-standalone';
+export const NATIVE_ASYNC_ASK_ORIGIN = 'native-user-input-async';
+export const NATIVE_ASYNC_RESTORE_ASK_ORIGIN = 'native-user-input-async-restore';
+
+/** 可与其它 pending ask 并存的原生问题；未引用文字必须先消歧，不能喂给最老卡。 */
+export function isNativeAsyncAskOrigin(originKind: string | undefined): boolean {
+  return originKind === NATIVE_ASYNC_ASK_ORIGIN || originKind === NATIVE_ASYNC_RESTORE_ASK_ORIGIN
+    || originKind === NATIVE_STANDALONE_ASK_ORIGIN;
+}
 
 /** A single selectable option on an ask card. `key` is the stable identifier
  *  returned via stdout; `label` is the human-facing button text. When the user
@@ -93,8 +105,17 @@ export type AskResult =
       answers: ReadonlyArray<ReadonlyArray<string>>;
       /** Form-only values, aligned with questions; choice/empty input slots are null. */
       inputs?: ReadonlyArray<string | null>;
-      /** Per-question free text; replaces only that question's selected keys. */
+      /** Per-question free text written with NO option ticked: it is that question's answer
+       *  (its `answers[i]` is empty). Results stored by older versions use it the same way. */
       customAnswers?: ReadonlyArray<string | null>;
+      /** Per-question note written next to ticked options: `answers[i]` holds the options and
+       *  this text goes with them. Absent on results from older versions; a consumer that
+       *  ignores it still gets the right options. */
+      notes?: ReadonlyArray<string | null>;
+      /** The asking bot's language, so a hook words what it writes around the answer (the note
+       *  marker) like the bot does. Added by the daemon to the HTTP response only, never stored;
+       *  absent from older daemons, where the hook keeps its process default. */
+      locale?: Locale;
       by: string;
       /** 自定义回复原文（用户在话题里直接打字作答）；按钮选择时为 null。 */
       comment: string | null;
@@ -114,14 +135,53 @@ export type AskResult =
        *  a missing answer. claimant_gone / answer_undelivered: the hook never
        *  re-attached, so the asking CLI is no longer waiting (the latter: an
        *  answer had been given but could not reach it). cli_resolved: the asking
-       *  CLI ended this permission confirmation itself; see `cliOutcome`. */
-      failureCode?: 'card_delivery_failed' | 'claimant_gone' | 'answer_undelivered' | 'cli_resolved';
+       *  CLI ended this permission confirmation itself; see `cliOutcome`.
+       *  execution_ended (native gateway asks only): the exact turn execution that
+       *  asked — turn, dispatch attempt and worker generation — is no longer
+       *  live (the turn finished, its worker was replaced, or the daemon
+       *  restarted), so the gateway can no longer show or deliver the ask. */
+      failureCode?: 'card_delivery_failed' | 'claimant_gone' | 'answer_undelivered' | 'cli_resolved' | 'execution_ended';
       cliOutcome?: CliPermissionOutcome;
       selected: null;
       by: null;
       comment: null;
       timedOut: false;
     };
+
+const ASK_FAILURE_CODES: ReadonlySet<string> = new Set([
+  'card_delivery_failed', 'claimant_gone', 'answer_undelivered', 'cli_resolved', 'execution_ended',
+]);
+function askNullableStringArray(value: unknown, questionCount?: number): boolean {
+  return value === undefined || (Array.isArray(value) && value.every(item => item === null || typeof item === 'string')
+    && (questionCount === undefined || value.length === questionCount));
+}
+
+/** Validate persisted/displayed terminal results before treating them as authoritative. */
+export function isAskResult(value: unknown, questionCount?: number): value is AskResult {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const result = value as Record<string, unknown>;
+  if (result.kind === 'answered') {
+    return Array.isArray(result.answers)
+      && result.answers.every(answers => Array.isArray(answers) && answers.every(key => typeof key === 'string'))
+      && (questionCount === undefined || result.answers.length === questionCount)
+      && askNullableStringArray(result.inputs, questionCount)
+      && askNullableStringArray(result.customAnswers, questionCount)
+      && askNullableStringArray(result.notes, questionCount)
+      && typeof result.by === 'string' && (typeof result.comment === 'string' || result.comment === null)
+      && result.timedOut === false
+      && (result.locale === undefined || result.locale === 'zh' || result.locale === 'en');
+  }
+  if (result.kind === 'timedOut') {
+    return result.selected === null && result.by === null && result.comment === null && result.timedOut === true;
+  }
+  if (result.kind === 'invalidated') {
+    return typeof result.reason === 'string'
+      && result.selected === null && result.by === null && result.comment === null && result.timedOut === false
+      && (result.failureCode === undefined || ASK_FAILURE_CODES.has(result.failureCode as string))
+      && (result.cliOutcome === undefined || isCliPermissionOutcome(result.cliOutcome));
+  }
+  return false;
+}
 
 /** JSON envelope emitted by `botmux ask buttons --json`.
  *
@@ -134,11 +194,21 @@ export interface AskJsonOutput {
   /** v0.1.8 新增：按问题分组的完整答案，answered 时非 null。 */
   answers: string[][] | null;
   inputs?: Array<string | null> | null;
+  /** Text a question was answered with instead of an option (that question's `answers[i]` is empty). */
   customAnswers?: ReadonlyArray<string | null>;
+  /** Note the user added next to the options ticked for that question (`answers[i]` non-empty). */
+  notes?: ReadonlyArray<string | null>;
   by: string | null;
   /** 自定义回复原文；按钮选择 / 超时 / 失效时为 null。 */
   comment: string | null;
   timedOut: boolean;
+}
+
+/** The exact turn execution a native gateway dispatched and can see. */
+export interface NativeGatewayAskTurnOrigin {
+  turnId: string;
+  workerGeneration: number;
+  dispatchAttempt?: number;
 }
 
 /** Input accepted by broker.registerAsk. Caller (CLI subcommand → daemon IPC
@@ -147,6 +217,15 @@ export interface AskJsonOutput {
  *
  *  v0.1.8 变更：`options`/`prompt` 字段替换为 `questions: ReadonlyArray<AskQuestion>`。 */
 export interface CreateAskInput {
+  /** Host-only exact-intent presentation: literal text, no shortened card or attachment fallback. Never parsed from CLI JSON. */
+  literalPrompt?: true;
+  /** Daemon-bound for a native gateway core: the ask is shown to, and answered
+   *  through, the gateway only while this exact execution is live. Never
+   *  written to the ask store — neither the HTTP turn nor the worker
+   *  generation survives a daemon restart; an explicit-ask receipt keeps it
+   *  only to recognise itself as a native gateway receipt. Never accepted from
+   *  CLI JSON. */
+  nativeGatewayOrigin?: NativeGatewayAskTurnOrigin;
   /** Frozen by the daemon from the exact document turn, never CLI-supplied. */
   deliveryTarget?: AskDeliveryTarget;
   /** Daemon-bound presentation target; never accepted directly from CLI JSON. */
@@ -158,7 +237,7 @@ export interface CreateAskInput {
   chatId: string;
   /** thread-scope ask → root message_id; chat-scope ask → null. */
   rootMessageId: string | null;
-  /** chat-scope 下发起 turn 冻结的话题根，只决定卡片发到哪；不属于 ask 身份，也不落盘。 */
+  /** chat-scope 下冻结的提问话题，供发卡与文字隔离；不属于调用身份，跨重启保留。 */
   cardRootMessageId?: string;
   /** Session that issued the ask — used for audit + future replay scoping. */
   sessionId: string;
@@ -188,8 +267,8 @@ export interface CreateAskInput {
   /** 发起 ask 的会话类型。仅用于点击鉴权时把 chatType 喂给 canTalk（p2pOpen 腿）；
    *  缺省时该腿 fail-closed，鉴权退回原语义。 */
   chatType?: 'group' | 'p2p';
-  /** Optional exact responder lock for host-owned approval asks. Ordinary
-   * agent asks omit it and retain the existing canTalk-any-member policy. */
+  /** Exact responder for system approvals. Explicit agent asks additionally
+   * admit the host-verified task owner with existing management authority. */
   answererOpenId?: string;
   /** 显式 `botmux ask --mention <open_id>` 要 @ 的人。daemon 只在通讯录确认是本应用的
    *  真人后填入（at 到 bot 会让整卡 100290），卡片在第一问前注入真实 `<at>`。
@@ -202,6 +281,8 @@ export interface CreateAskInput {
  *
  *  v0.1.8 变更：`options`/`prompt` 替换为 `questions`。 */
 export interface PendingAsk {
+  literalPrompt?: true;
+  nativeGatewayOrigin?: NativeGatewayAskTurnOrigin;
   deliveryTarget?: AskDeliveryTarget;
   replyCardTarget?: CreateAskInput['replyCardTarget'];
   result?: AskResult;
@@ -218,10 +299,17 @@ export interface PendingAsk {
   rootMessageId: string | null;
   cardRootMessageId?: string;
   sessionId: string;
+  /** Stable invocation identity for display-history receipt lookup. Not a bearer
+   *  secret or answer authority; older stored cards may omit it. */
+  requestId?: string;
   /** 发起 ask 的会话类型（见 CreateAskInput.chatType）。 */
   chatType?: 'group' | 'p2p';
-  /** When present, only this app-scoped open_id may settle the ask. */
+  /** Exact responder for system approvals; ordinary explicit asks also admit
+   * the live task owner when the host verifies their management authority. */
   answererOpenId?: string;
+  /** Runtime-only presentation of the host-verified task owner. Never accepted
+   * from IPC or persisted as authority; the broker resolves it on every answer. */
+  ownerAnswererOpenId?: string;
   /** 显式 ask 要 @ 的人类 open_id（见 CreateAskInput.mentionedOpenId）。 */
   mentionedOpenId?: string;
   /** 问题列表，替代旧的 `options` + `prompt`。 */
@@ -277,7 +365,10 @@ export type AskClickOutcome =
    *  都允许空集（全多选），提交极可能是手滑——先不 settle，要求带 confirmEmpty 再点
    *  一次。仅当所有问题都可空时才可能返回；任一单选未选走 `stale`（空非有效答案）。 */
   | 'needs_empty_confirm'
-  | 'invalid_form';
+  | 'invalid_form'
+  /** A one-shot choice form broke a per-question rule (see `askChoiceProblem`): nothing
+   *  changed, the card keeps the user's ticks and text, the handler says which question. */
+  | 'invalid_choice';
 
 /** 旧单选语义兼容：仅当"单问且恰好选 1 个"时返回该 key，否则 null。
  *  `botmux ask buttons` 子命令与其测试据此保持单选行为不变。 */
@@ -329,11 +420,33 @@ export interface AskCardDispatcher {
  */
 export class AskDispatchError extends Error {
   readonly retryable: boolean;
-  constructor(message: string, retryable: boolean) {
+  /** The dispatcher released this pending send because the broker settled the
+   *  ask (its `onSettle` ran). Nothing is waiting on the card any more, so the
+   *  broker does not record it as a delivery failure. Only the native gateway
+   *  dispatcher sets this; every other failure is reported as before. */
+  readonly releasedBySettle: boolean;
+  constructor(message: string, retryable: boolean, options: { releasedBySettle?: boolean } = {}) {
     super(message);
     this.name = 'AskDispatchError';
     this.retryable = retryable;
+    this.releasedBySettle = options.releasedBySettle === true;
   }
+}
+
+/** Terminal result for a native gateway ask whose exact turn execution is no longer
+ *  live. The broker settles with it, the daemon answers a waiter that
+ *  reconnects after a restart with it, and an explicit-ask receipt of such an
+ *  ask is closed with it. */
+export function nativeGatewayExecutionEndedResult(): AskResult {
+  return {
+    kind: 'invalidated',
+    reason: 'the turn that asked this question is no longer running (it finished, its worker was replaced, or the daemon restarted)',
+    failureCode: 'execution_ended',
+    selected: null,
+    by: null,
+    comment: null,
+    timedOut: false,
+  };
 }
 
 /**

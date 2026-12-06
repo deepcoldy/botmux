@@ -12,12 +12,6 @@ concurrency:
   group: minimax-long-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  # No job runs the Electron binary that electron's postinstall downloads (the
-  # desktop release lets electron-builder fetch its own copy), and that download
-  # has no retry: one 504 fails the whole bun install (#3193).
-  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
-
 jobs:
   native-exec:
     # Forks may run manually, but do not inherit a daily background workload.

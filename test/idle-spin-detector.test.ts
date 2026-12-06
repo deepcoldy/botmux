@@ -15,10 +15,15 @@ vi.mock('../src/utils/logger.js', () => ({
 }));
 
 import { createIdleSpinDetector } from '../src/core/idle-spin-detector.js';
+import { computeOverloadThresholds } from '../src/core/host-overload-alert.js';
+import { INITIAL_HOST_PRESSURE_STATE, runHostPressureTick } from '../src/core/host-pressure-reclaim.js';
 import { resolveIdleSpinSuspendConfig } from '../src/core/idle-spin-config.js';
+import { sweepIdleWorkersAfterTurnDrain } from '../src/core/idle-worker-sweeper.js';
 import type { IdleSpinSampler, IdleSpinSample } from '../src/core/idle-spin-sampler.js';
-import { __testOnly_resetBotTurnMutationGates } from '../src/core/bot-turn-mutation-gate.js';
-import { __testOnly_setSuspendBackingVerifier } from '../src/core/worker-pool.js';
+import { __testOnly_resetBotTurnMutationGates, withBotTurnAdmission, withBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
+import { controllerForSession } from '../src/core/session-controller.js';
+import { registerSessionContractPrimary } from '../src/core/session-contract-primary.js';
+import { __testOnly_setSuspendBackingVerifier, hasPendingPrimarySuspendForBot, suspendWorkerAsync } from '../src/core/worker-pool.js';
 
 const now = Date.UTC(2026, 10, 10, 9, 0, 0);
 
@@ -118,6 +123,39 @@ afterEach(() => {
 });
 
 describe('idle-spin detector', () => {
+  it('reads shared PID markers only when a reclaim candidate needs marker attribution', async () => {
+    const attested = makeDs('attested');
+    const sessions = new Map([['attested', attested]]);
+    const markers = new Map([[6000, { sessionId: 'fallback', procStart: '456' }]]);
+    const readMarkers = vi.fn(() => markers);
+    const sampler = fakeSampler(() => ({ attested: 60, fallback: 60 }), () => ({ attested: 1, fallback: 1 }));
+    const sample = vi.spyOn(sampler, 'sample');
+    const children = vi.spyOn(sampler, 'liveCliChildren');
+    const detector = createIdleSpinDetector({
+      larkAppId: 'cli_test',
+      activeSessions: sessions,
+      sampler,
+      readMarkers,
+      observeInstall: () => ({ state: 'current' }),
+      now: () => now,
+    });
+    const settings = config({ consecutiveSamples: 1 });
+
+    expect((await detector.tick(settings)).busyChildren).toBe(1);
+    expect(await detector.reclaimHostPressure(settings)).toBe(0);
+    expect(readMarkers).not.toHaveBeenCalled();
+    expect(sample.mock.lastCall?.[1]).toBeUndefined();
+    expect(children.mock.calls.map(([, value]) => value)).toEqual([undefined, undefined]);
+
+    sessions.set('fallback', makeDs('fallback', { localProcessAttestation: undefined }));
+    children.mockClear();
+    expect((await detector.tick(settings)).busyChildren).toBe(2);
+    expect(await detector.reclaimHostPressure(settings)).toBe(0);
+    expect(readMarkers).toHaveBeenCalledTimes(2);
+    expect(sample.mock.lastCall?.[1]).toBe(markers);
+    expect(children.mock.calls.map(([, value]) => value)).toEqual([markers, markers]);
+  });
+
   it('suspends a traex session after consecutive over-threshold idle samples', async () => {
     const ds = makeDs('spin');
     const sessions = new Map([['spin', ds]]);
@@ -526,6 +564,413 @@ describe('idle-spin detector', () => {
     });
     for (let i = 0; i < 4; i++) await detector.tick(config());
     expect(ds.worker).not.toBeNull();
+  });
+
+  it.each([
+    ['idle spin', 1], ['idle spin', null], ['idle spin', 0],
+    ['host pressure', 1], ['host pressure', null], ['host pressure', 0],
+  ] as const)('revalidates %s after the bot admission drains (live children %s)', async (policy, lateChildren) => {
+    const ds = makeDs('gate-child');
+    const originalWorker = ds.worker;
+    let childCount: number | null = 0;
+    let childChecks = 0;
+    let checked!: () => void;
+    const initialCheck = new Promise<void>(resolve => { checked = resolve; });
+    const detector = createIdleSpinDetector({
+      larkAppId: ds.larkAppId,
+      activeSessions: new Map([['gate-child', ds]]),
+      defaultCliId: 'traex',
+      sampler: fakeSampler(() => ({ 'gate-child': 200 }), () => {
+        childChecks++;
+        checked();
+        return { 'gate-child': childCount };
+      }),
+      observeInstall: () => ({ state: 'current' }),
+      now: () => now,
+    });
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const admission = withBotTurnAdmission(ds.larkAppId, async () => {
+      enter();
+      await held;
+    });
+    const resolved = config({ consecutiveSamples: 1 });
+    await entered;
+    const reclaims = policy === 'idle spin'
+      ? detector.tick(resolved).then(result => result.suspended)
+      : detector.reclaimHostPressure(resolved);
+    try {
+      await initialCheck;
+      // Native work changes while the same idle Worker and CLI birth remain.
+      childCount = lateChildren;
+      expect(ds.worker).toBe(originalWorker);
+    } finally { release(); }
+    await admission;
+    expect(await reclaims).toBe(lateChildren === 0 ? 1 : 0);
+    expect(ds.worker).toBe(lateChildren === 0 ? null : originalWorker);
+    expect(detector.streaks().has('gate-child')).toBe(false);
+    expect(childChecks).toBe(2);
+  });
+
+  it.each([1, 0])('checks native children again after a primary suspend intent is flushed (%s children)', async lateChildren => {
+    const ds = makeDs('primary-child', {
+      larkAppId: `cli_primary_idle_spin_child_${lateChildren}`, initConfig: { sessionContract: {} },
+    });
+    const originalWorker = ds.worker;
+    const controller = controllerForSession(ds, true)!;
+    const { worker } = controller.bindWorker(ds.workerGeneration);
+    controller.reserveBinding('binding', worker);
+    controller.bindRuntime('binding', worker, { backend: 'tmux', physicalId: '5000:123', proof: 'process_start' });
+    controller.store.apply(controller.ref, { type: 'worker_online', worker });
+    registerSessionContractPrimary(ds.larkAppId, {} as Parameters<typeof registerSessionContractPrimary>[1], () => {});
+    const allowFlush = Promise.withResolvers<void>();
+    const flush = vi.spyOn(controller, 'flushPrimary')
+      .mockImplementationOnce(() => allowFlush.promise)
+      .mockImplementationOnce(async () => {});
+    let childCount = 0;
+    const detector = createIdleSpinDetector({
+      larkAppId: ds.larkAppId,
+      activeSessions: new Map([['primary-child', ds]]),
+      defaultCliId: 'traex',
+      sampler: fakeSampler(() => ({ 'primary-child': 200 }), () => ({ 'primary-child': childCount })),
+      observeInstall: () => ({ state: 'current' }),
+      now: () => now,
+    });
+    try {
+      const initial = await detector.tick(config({ consecutiveSamples: 1 }));
+      expect(initial.suspended).toBe(0);
+      expect(flush).toHaveBeenCalledTimes(1);
+      const operationId = controller.operation()!.operationId;
+      childCount = lateChildren;
+      allowFlush.resolve();
+      await vi.waitFor(() => expect(flush).toHaveBeenCalledTimes(2));
+      expect(controller.operation(operationId)?.phase).toBe(lateChildren ? 'failed_before_effect' : 'confirmed');
+      expect(ds.worker).toBe(lateChildren ? originalWorker : null);
+    } finally {
+      allowFlush.resolve();
+      flush.mockRestore();
+    }
+  });
+
+  it('counts a confirmed primary reclaim before starting cooldown and leaves turn admission open while flushing', async () => {
+    const appId = 'cli_primary_idle_pressure_count';
+    const sessions = new Map(['first', 'second'].map(sessionId => {
+      const ds = makeDs(sessionId, { larkAppId: appId, initConfig: { sessionContract: {} } });
+      const controller = controllerForSession(ds, true)!;
+      const { worker } = controller.bindWorker(ds.workerGeneration);
+      controller.reserveBinding(sessionId, worker);
+      controller.bindRuntime(sessionId, worker, { backend: 'tmux', physicalId: sessionId, proof: 'opaque' });
+      controller.store.apply(controller.ref, { type: 'worker_online', worker });
+      return [sessionId, ds] as const;
+    }));
+    registerSessionContractPrimary(appId, {} as Parameters<typeof registerSessionContractPrimary>[1], () => {});
+    const allowFlush = Promise.withResolvers<void>();
+    const allowResultFlush = Promise.withResolvers<void>();
+    const firstFlush = vi.spyOn(controllerForSession(sessions.get('first')!)!, 'flushPrimary')
+      .mockImplementationOnce(() => allowFlush.promise)
+      .mockImplementationOnce(() => allowResultFlush.promise)
+      .mockImplementation(async () => {});
+    const secondFlush = vi.spyOn(controllerForSession(sessions.get('second')!)!, 'flushPrimary').mockImplementation(async () => {});
+    const detector = createIdleSpinDetector({ larkAppId: appId, activeSessions: sessions, defaultCliId: 'traex',
+      sampler: fakeSampler(() => ({})), observeInstall: () => ({ state: 'current' }), now: () => now });
+    const resolved = config({ hostPressure: { afterSamples: 1, maxSuspendsPerPass: 1 } });
+    const tick = (state: typeof INITIAL_HOST_PRESSURE_STATE, at: number) => runHostPressureTick({
+      state, now: at, config: resolved.hostPressure, baseThresholds: computeOverloadThresholds({ cpuCount: 32 }),
+      reading: { load15: 60, cpuPct: 95, memTotalBytes: 100, memFreeBytes: 50 },
+      reclaim: () => detector.reclaimHostPressure(resolved),
+    });
+    try {
+      const first = tick(INITIAL_HOST_PRESSURE_STATE, now);
+      const settled = vi.fn();
+      void first.then(settled);
+      await vi.waitFor(() => expect(firstFlush).toHaveBeenCalledOnce());
+      expect(await withBotTurnAdmission(appId, () => 'admitted')).toBe('admitted');
+      expect(sessions.get('first')!.worker).not.toBeNull();
+      allowFlush.resolve();
+      await vi.waitFor(() => expect(firstFlush).toHaveBeenCalledTimes(2));
+      expect(await withBotTurnAdmission(appId, () => 'admitted')).toBe('admitted');
+      expect(settled).not.toHaveBeenCalled();
+      allowResultFlush.resolve();
+      const firstResult = await first;
+      expect(firstResult.reclaimed).toBe(1);
+      expect(firstResult.state.cooldownUntil).toBe(0);
+      expect(sessions.get('first')!.worker).toBeNull();
+      expect(sessions.get('second')!.worker).not.toBeNull();
+      expect((await tick(firstResult.state, now + 30_000)).reclaimed).toBe(1);
+      expect(sessions.get('second')!.worker).toBeNull();
+    } finally {
+      allowFlush.resolve();
+      allowResultFlush.resolve();
+      firstFlush.mockRestore();
+      secondFlush.mockRestore();
+    }
+  });
+
+  it.each([
+    { origin: 'host-pressure', outcome: 'confirmed' },
+    { origin: 'host-pressure', outcome: 'failed_before_effect' },
+    { origin: 'idle-spin', outcome: 'failed_before_effect' },
+  ])('keeps pressure reclaim armed for $origin until the late $outcome result', async ({ origin, outcome }) => {
+    const appId = `cli_primary_idle_pressure_timeout_${origin}_${outcome}`;
+    const ds = makeDs('pressure-timeout', { larkAppId: appId, initConfig: { sessionContract: {} } });
+    const workerBefore = ds.worker;
+    const controller = controllerForSession(ds, true)!;
+    const { worker } = controller.bindWorker(ds.workerGeneration);
+    controller.reserveBinding('binding', worker);
+    controller.bindRuntime('binding', worker, { backend: 'tmux', physicalId: 'timeout-runtime', proof: 'opaque' });
+    controller.store.apply(controller.ref, { type: 'worker_online', worker });
+    registerSessionContractPrimary(appId, {} as Parameters<typeof registerSessionContractPrimary>[1], () => {});
+    const allowFlush = Promise.withResolvers<void>();
+    const flush = vi.spyOn(controller, 'flushPrimary').mockImplementationOnce(() => allowFlush.promise).mockImplementation(async () => {});
+    let liveChildren = 0;
+    const detector = createIdleSpinDetector({ larkAppId: appId, activeSessions: new Map([['pressure-timeout', ds]]),
+      defaultCliId: 'traex', sampler: fakeSampler(() => ({ 'pressure-timeout': 60 }), () => ({ 'pressure-timeout': liveChildren })),
+      observeInstall: () => ({ state: 'current' }), now: () => now });
+    const resolved = config({ consecutiveSamples: 1, hostPressure: { afterSamples: 1, maxSuspendsPerPass: 1 } });
+    const tick = (state: typeof INITIAL_HOST_PRESSURE_STATE, at: number) => runHostPressureTick({ state, now: at, config: resolved.hostPressure,
+      baseThresholds: computeOverloadThresholds({ cpuCount: 32 }),
+      reading: { load15: 60, cpuPct: 95, memTotalBytes: 100, memFreeBytes: 50 },
+      reclaim: () => detector.reclaimHostPressure(resolved) });
+    try {
+      if (origin === 'idle-spin') {
+        expect((await detector.tick(resolved)).suspended).toBe(0);
+        expect(flush).toHaveBeenCalledOnce();
+      }
+      const result = await tick(INITIAL_HOST_PRESSURE_STATE, now);
+      expect(result.reclaimed).toBeNull();
+      expect(result.state.cooldownUntil).toBe(0);
+      expect(await withBotTurnAdmission(appId, () => 'admitted')).toBe('admitted');
+      expect(await tick(result.state, now + 30_000)).toMatchObject({ reclaimed: null, state: { cooldownUntil: 0 } });
+      const operationId = controller.operation()!.operationId;
+      liveChildren = outcome === 'confirmed' ? 0 : 1;
+      allowFlush.resolve();
+      await vi.waitFor(() => expect(flush).toHaveBeenCalledTimes(2));
+      expect(controller.operation(operationId)?.phase).toBe(outcome);
+      expect(ds.worker).toBe(outcome === 'confirmed' ? null : workerBefore);
+      const afterOutcome = now + 60_000;
+      expect(await tick(result.state, afterOutcome)).toMatchObject({
+        reclaimed: 0,
+        state: { cooldownUntil: afterOutcome + resolved.hostPressure.cooldownMinutes * 60_000 },
+      });
+    } finally {
+      allowFlush.resolve();
+      flush.mockRestore();
+    }
+  });
+
+  it('starts the normal cooldown when a synchronous suspend actually declines', async () => {
+    const ds = makeDs('pressure-refused');
+    const worker = ds.worker;
+    __testOnly_setSuspendBackingVerifier(() => false);
+    const detector = createIdleSpinDetector({ larkAppId: ds.larkAppId, activeSessions: new Map([['pressure-refused', ds]]),
+      defaultCliId: 'traex', sampler: fakeSampler(() => ({})), observeInstall: () => ({ state: 'current' }), now: () => now });
+    const resolved = config({ hostPressure: { afterSamples: 1 } });
+    expect(await runHostPressureTick({ state: INITIAL_HOST_PRESSURE_STATE, now, config: resolved.hostPressure,
+      baseThresholds: computeOverloadThresholds({ cpuCount: 32 }),
+      reading: { load15: 60, cpuPct: 95, memTotalBytes: 100, memFreeBytes: 50 },
+      reclaim: () => detector.reclaimHostPressure(resolved) }))
+      .toMatchObject({ reclaimed: 0, state: { cooldownUntil: now + 10 * 60_000 } });
+    expect(ds.worker).toBe(worker);
+  });
+
+  it('allows an explicit mutation holder to join a primary pressure suspend already in flight', async () => {
+    const appId = 'cli_primary_idle_pressure_join';
+    const ds = makeDs('pressure-join', { larkAppId: appId, initConfig: { sessionContract: {} } });
+    const controller = controllerForSession(ds, true)!;
+    const { worker } = controller.bindWorker(ds.workerGeneration);
+    controller.reserveBinding('binding', worker);
+    controller.bindRuntime('binding', worker, { backend: 'tmux', physicalId: 'join-runtime', proof: 'opaque' });
+    controller.store.apply(controller.ref, { type: 'worker_online', worker });
+    registerSessionContractPrimary(appId, {} as Parameters<typeof registerSessionContractPrimary>[1], () => {});
+    const intent = Promise.withResolvers<void>();
+    const joined = Promise.withResolvers<void>();
+    const flush = vi.spyOn(controller, 'flushPrimary').mockImplementationOnce(() => intent.promise).mockImplementation(async () => {});
+    const detector = createIdleSpinDetector({ larkAppId: appId, activeSessions: new Map([['pressure-join', ds]]),
+      defaultCliId: 'traex', sampler: fakeSampler(() => ({})), observeInstall: () => ({ state: 'current' }), now: () => now });
+    try {
+      const reclaim = detector.reclaimHostPressure(config());
+      await vi.waitFor(() => expect(flush).toHaveBeenCalledOnce());
+      const explicit = withBotTurnMutation(appId, () => {
+        joined.resolve();
+        return suspendWorkerAsync(ds, 'manual_suspend');
+      });
+      await joined.promise;
+      intent.resolve();
+      expect(await explicit).toBe(true);
+      expect(await reclaim).toBe(1);
+      expect(ds.worker).toBeNull();
+    } finally {
+      intent.resolve();
+      flush.mockRestore();
+    }
+  });
+
+  it('keeps host pressure armed while a cap/TTL primary suspend is pending, then reclaims a new candidate', async () => {
+    const appId = 'cli_primary_cap_pressure_pending';
+    const x = makeDs('cap-x', { larkAppId: appId, initConfig: { sessionContract: {} } });
+    const busy = makeDs('cap-busy', {
+      larkAppId: appId,
+      lastScreenStatus: 'working',
+      lastMessageAt: now,
+      spawnedAt: now,
+      session: { lastMessageAt: new Date(now).toISOString() },
+    });
+    const sessions = new Map([['x', x], ['busy', busy]]);
+    const controllerX = controllerForSession(x, true)!;
+    const workerX = controllerX.bindWorker(x.workerGeneration).worker;
+    controllerX.reserveBinding('binding', workerX);
+    controllerX.bindRuntime('binding', workerX, { backend: 'tmux', physicalId: 'cap-x-runtime', proof: 'opaque' });
+    controllerX.store.apply(controllerX.ref, { type: 'worker_online', worker: workerX });
+
+    const y = makeDs('cap-y', { larkAppId: appId, initConfig: { sessionContract: {} } });
+    const controllerY = controllerForSession(y, true)!;
+    const workerY = controllerY.bindWorker(y.workerGeneration).worker;
+    controllerY.reserveBinding('binding', workerY);
+    controllerY.bindRuntime('binding', workerY, { backend: 'tmux', physicalId: 'cap-y-runtime', proof: 'opaque' });
+    controllerY.store.apply(controllerY.ref, { type: 'worker_online', worker: workerY });
+    registerSessionContractPrimary(appId, {} as Parameters<typeof registerSessionContractPrimary>[1], () => {});
+
+    const allowXFlush = Promise.withResolvers<void>();
+    const xFlush = vi.spyOn(controllerX, 'flushPrimary')
+      .mockImplementationOnce(() => allowXFlush.promise)
+      .mockImplementation(async () => {});
+    const yFlush = vi.spyOn(controllerY, 'flushPrimary').mockImplementation(async () => {});
+    const detector = createIdleSpinDetector({ larkAppId: appId, activeSessions: sessions,
+      defaultCliId: 'traex', sampler: fakeSampler(() => ({})), observeInstall: () => ({ state: 'current' }), now: () => now });
+    const resolved = config({ hostPressure: { afterSamples: 1, maxSuspendsPerPass: 1 } });
+    const tick = (state: typeof INITIAL_HOST_PRESSURE_STATE, at: number) => runHostPressureTick({
+      state, now: at, config: resolved.hostPressure, baseThresholds: computeOverloadThresholds({ cpuCount: 32 }),
+      reading: { load15: 60, cpuPct: 95, memTotalBytes: 100, memFreeBytes: 50 },
+      reclaim: () => detector.reclaimHostPressure(resolved),
+    });
+    let xConfirmation: Promise<boolean> | undefined;
+    try {
+      expect(hasPendingPrimarySuspendForBot(appId)).toBe(false);
+      expect(await sweepIdleWorkersAfterTurnDrain(appId, sessions, { maxLiveWorkers: 1, now })).toEqual([]);
+      expect(xFlush).toHaveBeenCalledOnce();
+      expect(x.worker).not.toBeNull();
+      expect(x.workerReady).toBe(false);
+      expect(hasPendingPrimarySuspendForBot(appId)).toBe(true);
+
+      // An explicit holder joins the existing confirmation without scheduling
+      // another operation or another shared pending count.
+      xConfirmation = suspendWorkerAsync(x, 'manual_suspend');
+      expect(xFlush).toHaveBeenCalledOnce();
+      const first = await tick(INITIAL_HOST_PRESSURE_STATE, now);
+      expect(first).toMatchObject({ reclaimed: null, state: { cooldownUntil: 0 } });
+
+      allowXFlush.resolve();
+      await expect(xConfirmation).resolves.toBe(true);
+      expect(xFlush).toHaveBeenCalledTimes(2);
+      expect(x.worker).toBeNull();
+      expect(hasPendingPrimarySuspendForBot(appId)).toBe(false);
+
+      sessions.set('y', y);
+      const second = await tick(first.state, now + 30_000);
+      expect(second).toMatchObject({ reclaimed: 1, state: { cooldownUntil: 0 } });
+      expect(y.worker).toBeNull();
+      expect(busy.worker).not.toBeNull();
+    } finally {
+      if (xFlush.mock.calls.length > 0) xConfirmation ??= suspendWorkerAsync(x, 'manual_suspend');
+      allowXFlush.resolve();
+      await xConfirmation?.catch(() => {});
+      xFlush.mockRestore();
+      yFlush.mockRestore();
+    }
+  });
+
+  it('releases the shared primary pending count when confirmation rejects', async () => {
+    const appId = 'cli_primary_pressure_reject';
+    const ds = makeDs('pressure-reject', { larkAppId: appId, initConfig: { sessionContract: {} } });
+    const controller = controllerForSession(ds, true)!;
+    const { worker } = controller.bindWorker(ds.workerGeneration);
+    controller.reserveBinding('binding', worker);
+    controller.bindRuntime('binding', worker, { backend: 'tmux', physicalId: 'reject-runtime', proof: 'opaque' });
+    controller.store.apply(controller.ref, { type: 'worker_online', worker });
+    registerSessionContractPrimary(appId, {} as Parameters<typeof registerSessionContractPrimary>[1], () => {});
+    const flush = vi.spyOn(controller, 'flushPrimary').mockRejectedValueOnce(new Error('injected flush rejection'));
+    const detector = createIdleSpinDetector({ larkAppId: appId, activeSessions: new Map([['pressure-reject', ds]]),
+      defaultCliId: 'traex', sampler: fakeSampler(() => ({})), observeInstall: () => ({ state: 'current' }), now: () => now });
+    try {
+      await expect(detector.reclaimHostPressure(config())).resolves.toBeNull();
+      expect(hasPendingPrimarySuspendForBot(appId)).toBe(false);
+      await expect(detector.reclaimHostPressure(config())).resolves.toBe(0);
+    } finally {
+      flush.mockRestore();
+    }
+  });
+
+  it('keeps the pressure episode armed when a Layer 1 confirmation lingers across a Layer 2 zero pass', async () => {
+    // Overlap shape distinct from the timeout matrix: Layer 1's victim X has a
+    // primary confirmation still pending (its active operation masks X from the
+    // Layer 2 selector), while Layer 2's own candidate Y completes its 1s
+    // confirmation window and settles confirmed-refused (a live child appears at
+    // the effect-time recheck). The shared pending counter must still turn the
+    // Layer 2 zero result into null instead of arming the 10-minute cooldown.
+    const appId = 'cli_primary_idle_pressure_cross_layer';
+    const x = makeDs('cross-x', { larkAppId: appId, initConfig: { sessionContract: {} } });
+    const y = makeDs('cross-y', { larkAppId: appId, initConfig: { sessionContract: {} } });
+    const controllerX = controllerForSession(x, true)!;
+    const workerX = controllerX.bindWorker(x.workerGeneration).worker;
+    controllerX.reserveBinding('binding', workerX);
+    controllerX.bindRuntime('binding', workerX, { backend: 'tmux', physicalId: 'cross-x-runtime', proof: 'opaque' });
+    controllerX.store.apply(controllerX.ref, { type: 'worker_online', worker: workerX });
+    const controllerY = controllerForSession(y, true)!;
+    const workerY = controllerY.bindWorker(y.workerGeneration).worker;
+    controllerY.reserveBinding('binding', workerY);
+    controllerY.bindRuntime('binding', workerY, { backend: 'tmux', physicalId: 'cross-y-runtime', proof: 'opaque' });
+    controllerY.store.apply(controllerY.ref, { type: 'worker_online', worker: workerY });
+    registerSessionContractPrimary(appId, {} as Parameters<typeof registerSessionContractPrimary>[1], () => {});
+
+    const allowXFlush = Promise.withResolvers<void>();
+    const xFlush = vi.spyOn(controllerX, 'flushPrimary')
+      .mockImplementationOnce(() => allowXFlush.promise)
+      .mockImplementation(async () => {});
+    const yFlush = vi.spyOn(controllerY, 'flushPrimary').mockImplementation(async () => {});
+
+    // Y is read three times: the Layer 2 candidate pre-filter and the
+    // suspendWorker entry recheck must both see a childless Y (so the primary
+    // intent is created); the effect-time recheck inside Y's nested primary
+    // suspend then sees the child that appeared while the flush was in flight
+    // (confirmed refusal).
+    let yChildrenReads = 0;
+    const sampler = fakeSampler(() => ({ 'cross-x': 60, 'cross-y': 0 }));
+    vi.spyOn(sampler, 'liveCliChildren').mockImplementation(targets => new Map(targets.map(t => {
+      if (t.sessionId !== 'cross-y') return [t.sessionId, 0] as const;
+      yChildrenReads += 1;
+      return [t.sessionId, yChildrenReads <= 2 ? 0 : 1] as const;
+    })));
+    const detector = createIdleSpinDetector({ larkAppId: appId, activeSessions: new Map([['cross-x', x], ['cross-y', y]]),
+      defaultCliId: 'traex', sampler, observeInstall: () => ({ state: 'current' }), now: () => now });
+    const resolved = config({ consecutiveSamples: 1, hostPressure: { afterSamples: 1, maxSuspendsPerPass: 4 } });
+    try {
+      // Layer 1 in the same sampling cycle victimizes only X (Y is below CPU threshold).
+      expect((await detector.tick(resolved)).suspended).toBe(0);
+      expect(x.worker).not.toBeNull();
+      expect(xFlush).toHaveBeenCalledOnce();
+
+      const result = await runHostPressureTick({
+        state: INITIAL_HOST_PRESSURE_STATE, now, config: resolved.hostPressure,
+        baseThresholds: computeOverloadThresholds({ cpuCount: 32 }),
+        reading: { load15: 60, cpuPct: 95, memTotalBytes: 100, memFreeBytes: 50 },
+        reclaim: () => detector.reclaimHostPressure(resolved),
+      });
+      expect(result.reclaimed).toBeNull();
+      expect(result.state.cooldownUntil).toBe(0);
+      expect(x.worker).not.toBeNull();
+      expect(y.worker).not.toBeNull();
+      expect(yFlush).toHaveBeenCalled();
+    } finally {
+      // Join X's existing operation so cleanup waits through the second flush;
+      // restoring the spy before this settles would leak the real empty facade.
+      const xConfirmation = xFlush.mock.calls.length > 0 ? suspendWorkerAsync(x, 'manual_suspend') : undefined;
+      allowXFlush.resolve();
+      await xConfirmation?.catch(() => {});
+      xFlush.mockRestore();
+      yFlush.mockRestore();
+    }
   });
 
   it('host-pressure reclaim parks only the sessions Layer 1 may act on', async () => {

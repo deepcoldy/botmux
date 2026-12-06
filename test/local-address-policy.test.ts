@@ -6,6 +6,42 @@ import { isHostCapabilityLink } from '../src/core/host-capability-link.js';
 
 describe('local address presentation policy', () => {
   it.each([
+    'drive:file:download drive:file:upload drive:file.like:readonly drive:file.meta.sec_label.read_only',
+    'file:download file:relative/path',
+    'vscode:extension/ms-python.python',
+    '/login --scope --allow-unknown minutes:minutes.basic:read drive:file:download drive:file:upload offline_access',
+    '```ts\n{ file: string; cursor: number; idea?: boolean; skill: string }\n```',
+    '```css\n.button { cursor: pointer; }\n```',
+    '```yaml\nfile: README.md\ncursor: 12\natom: 1\nskill: example\n```',
+    'idea: next step · 文件 file: README.md',
+    'foo:vscode:bar config.file:read my-cursor:status skill:deploy-runbook',
+    'https://example.com/api/file:download',
+  ])('keeps non-URI scheme-like text unchanged: %s', text => {
+    expect(sanitizeLocalAddressText(text)).toBe(text);
+  });
+
+  it.each([
+    'file:///Users/alice/project/a.ts', 'FILE://localhost/tmp/test.txt', 'file:/home/alice/a.ts',
+    'file:C:/Users/alice/a.ts', 'file:C|/Users/alice/a.ts', 'file:\\Users\\alice\\a.ts',
+    'file:../secret.txt', 'file:./secret.txt', 'file:..\\secret.txt', 'file:.\\secret.txt',
+    'file:%2Fhome%2Falice%2Fsecret.txt', 'file:%2fhome%2falice%2fsecret.txt',
+    'file:%5CUsers%5Calice%5Csecret.txt', 'file:%5cUsers%5calice%5csecret.txt',
+    'vscode://file/home/alice/a.ts:10:2', 'vscode-insiders://file/Users/alice/a.ts',
+    'vscode-remote://ssh-remote+host/home/alice/a.ts', 'vscode:/project/a.ts',
+    'cursor://file/Users/alice/a.ts:1', 'idea://open?file=/Users/alice/a.ts',
+    'jetbrains://idea/navigate/reference?project=example', 'subl://open?url=/Users/alice/a.ts', 'atom://open/a.ts',
+    'skill://local/example', 'skill:/home/alice/.claude/skills/example',
+  ])('replaces the whole local URI after prose punctuation: %s', uri => {
+    expect(sanitizeLocalAddressText('路径:' + uri, { internalFileLabel: '[F]' })).toBe('路径:[F]');
+  });
+
+  it.each(['file:///tmp/a', 'vscode://file/tmp/a', 'file:download'])('blocks local link targets in Markdown and cards: %s', target => {
+    expect(sanitizeLocalAddressText(`[open](${target})`, { unavailableLinkLabel: ' [blocked]' })).toBe('open [blocked]');
+    expect(() => sanitizeLocalAddressNode({ pc_url: target }, { linkFieldsOnly: true }))
+      .toThrowError(expect.objectContaining({ code: 'LOCAL_ADDRESS_OUTBOUND_REJECTED' }));
+  });
+
+  it.each([
     '/home/alice/private.txt', '/Users/alice/private.txt', '/data00/home/alice/private.txt',
     '/tmp/result.txt', '/etc/botmux/private.json', '/usr/local/share/secret.txt', '/dev/shm/private.txt',
     '~/.agents/skills/a/SKILL.md', '$HOME/.config/a',
@@ -68,6 +104,98 @@ describe('local address presentation policy', () => {
       expect(output).not.toContain('127.0.0.1');
       expect(output).not.toContain('::ffff:');
     });
+
+  it.each([
+    'route = rpc|example.service:staging:::|lookup|',
+    'f :: Int -> Int', '1 :: xs', 'Use `::` as scope separator', 'IPv6 default route ::/0',
+    'foo:::1', 'bar::1', 'a:::b', '2001:db8::1', 'example.service::lookup', 'a[::2]',
+  ])('preserves non-address colon syntax in prose: %s', text => {
+    expect(sanitizeLocalAddressText(text, { localHosts: ['::', '::1'] })).toBe(text);
+  });
+
+  it.each([
+    ['listen on [::] port 8080', 'listen on [F] port 8080'],
+    ['[::]:8080/health', '[F]'],
+    ['[::]: 8080/health', '[F]'], ['[::]:\t8080/health', '[F]'],
+    ['[::]:8080/health "title"', '[F] "title"'],
+    ['[::]:', '[F]:'],
+    ['abc[::]:8080/x', 'abc[F]'], ['abc[::1]:8080/x', 'abc[F]'],
+    ['address:[::]:8080/health', 'address:[F]'],
+    ['http://[::]:3000/api', '[F]'], ['http://[::]/', '[F]'], ['ws://[::]:8080', '[F]'],
+    ['ping ::1 now', 'ping [F] now'], ['connect to ::1:8080/api', 'connect to [F]'],
+    ['[::1]:8080/api', '[F]'], ['::ffff:127.0.0.1:8080', '[F]'], ['[::ffff:127.0.0.1]:8080', '[F]'],
+    ['address:::ffff:7f00:1', 'address:[F]'],
+  ])('replaces the complete local IPv6 address in %s', (text, expected) => {
+    expect(sanitizeLocalAddressText(text, { internalFileLabel: '[F]' })).toBe(expected);
+  });
+
+  it('scrubs both a Markdown reference and its local IPv6 endpoint definition', () => {
+    const text = 'See [status][::]\n\n[::]:8080/health\nNext line';
+    expect(sanitizeLocalAddressText(text, { internalFileLabel: '[F]', unavailableLinkLabel: ' [blocked]' }))
+      .toBe('See status [blocked]\n\n[F]\nNext line');
+  });
+
+  it.each(['[::]:abc', '[::]:/health', '[::]:8080foo'])(
+    'masks a local IPv6 reference label without creating a new definition: %s', text => {
+      const context = { internalFileLabel: '[F]', unavailableLinkLabel: ' [blocked]' };
+      const output = sanitizeLocalAddressText(text, context);
+      expect(output).toBe(text.replace('[::]', '[F] [blocked]'));
+      expect(sanitizeLocalAddressText(output, context)).toBe(output);
+    },
+  );
+
+  it('scrubs local IPv6 labels in shortcut references and mixed definitions', () => {
+    const text = 'See [::] and [::1]\r\n\r\n   [::]: 8080/a\r\n[::1]: 8081/b\r\n[::]:abc\r\n[::1]:def';
+    expect(sanitizeLocalAddressText(text, { internalFileLabel: '[F]', unavailableLinkLabel: ' [blocked]' }))
+      .toBe('See [F] [blocked] and [F] [blocked]\r\n\r\n   [F]\r\n[F]\r\n[F] [blocked]:abc\r\n[F] [blocked]:def');
+  });
+
+  it('scrubs local IPv6 definitions inside fenced code with CRLF preserved', () => {
+    const text = '```text\r\n   [::]: 8080/a\r\n[::1]: 8081/b\r\n[::]:abc\r\n[::1]:def\r\n```';
+    const expected = '```text\r\n   [F]\r\n[F]\r\n[F]:abc\r\n[F]:def\r\n```';
+    expect(sanitizeLocalAddressText(text, { internalFileLabel: '[F]' })).toBe(expected);
+  });
+
+  it.each(['[::', 'prefix [::', '```text\n[::\n```', '[::1'])(
+    'does not emit an unfinished local IPv6 address: %s', text => {
+      const output = sanitizeLocalAddressText(text, { internalFileLabel: '[F]' });
+      expect(output).not.toContain('::');
+      expect(output).toContain('[F]');
+      expect(sanitizeLocalAddressText(output, { internalFileLabel: '[F]' })).toBe(output);
+    },
+  );
+
+  it.each([
+    ['[ :: ]:8080/x', '[F]（未提供可访问链接）:8080/x'],
+    ['[\t::\t]:8080/x', '[F]（未提供可访问链接）:8080/x'],
+    ['[  ::  ]', '[F]'],
+    ['a [ ::1 ] b', 'a [F] b'],
+  ])('masks a whitespace-padded local IPv6 bracket: %s', (text, expected) => {
+    const context = { internalFileLabel: '[F]' };
+    const output = sanitizeLocalAddressText(text, context);
+    expect(output).toBe(expected);
+    expect(output).not.toContain('::');
+    expect(sanitizeLocalAddressText(output, context)).toBe(output);
+  });
+
+  it('masks padded local IPv6 reference labels while keeping padded remote IPv6 readable', () => {
+    const context = { internalFileLabel: '[F]', unavailableLinkLabel: ' [blocked]' };
+    const text = 'See [x][ :: ]\r\n\r\n[ :: ]: 8080/a\r\n[ ::1 ]: 8081/b';
+    const output = sanitizeLocalAddressText(text, context);
+    expect(output).toBe('See x [blocked]\r\n\r\n[F] [blocked]: 8080/a\r\n[F] [blocked]: 8081/b');
+    expect(output).not.toContain('::');
+    expect(sanitizeLocalAddressText(output, context)).toBe(output);
+    const remote = '[ 2001:db8::1 ]';
+    expect(sanitizeLocalAddressText(remote, context)).toBe(remote);
+  });
+
+  it('preserves colon-delimited fields alongside local addresses in a fenced card', () => {
+    const card = (content: string) => JSON.stringify({ body: { elements: [{ tag: 'markdown', content }] } });
+    const header = '```text\nroute = rpc|example.service:staging:::|lookup|\n';
+    const input = card(header + '/home/alice/result.txt http://[::]:3000/api\n```');
+    expect(prepareLocalAddressContent(input, 'interactive', { internalFileLabel: '[F]' }))
+      .toBe(card(header + '[F] [F]\n```'));
+  });
 
   it('handles local service addresses after ASCII punctuation and across network protocols', () => {
     expect(sanitizeLocalAddressText('地址:localhost:3000/report')).not.toContain('localhost');
@@ -243,9 +371,16 @@ describe('local address presentation policy', () => {
         .toThrowError(expect.objectContaining({ code: 'LOCAL_ADDRESS_OUTBOUND_REJECTED' }));
     });
 
+  it.each(['file:../secret.txt', 'file:%2Fhome%2Falice%2Fsecret.txt'])(
+    'refuses malformed card JSON carrying a rootless local file URI: %s', address => {
+      expect(() => prepareLocalAddressContent('{"content":"' + address, 'interactive'))
+        .toThrowError(expect.objectContaining({ code: 'LOCAL_ADDRESS_OUTBOUND_REJECTED' }));
+    });
+
   it('refuses malformed local JSON but preserves safe malformed input for provider validation', () => {
     expect(() => prepareLocalAddressContent('{"content":"/tmp/result', 'interactive')).toThrow();
     expect(prepareLocalAddressContent('{"content":"safe', 'interactive')).toBe('{"content":"safe');
+    expect(prepareLocalAddressContent('{"content":"file:download', 'interactive')).toBe('{"content":"file:download');
   });
 
   it('is idempotent and does not invent a remote link for an undelivered artifact', () => {

@@ -8,6 +8,16 @@ import { DURABLE_COORDINATION_CONTRACT_VERSION } from '../../src/services/durabl
 
 const badContract = process.argv.includes('--bad-contract');
 const closeStdinAfterHello = process.argv.includes('--close-stdin-after-hello');
+const readLeaseCapability = process.argv.includes('--read-lease-capability');
+const deleteAuxiliaryCapability = process.argv.includes('--delete-auxiliary-capability');
+const storeTimeCapability = process.argv.includes('--store-time-capability');
+const emitStderr = process.argv.includes('--emit-stderr');
+const delayArg = process.argv.find(arg => arg.startsWith('--delay-key='));
+const delaySpec = delayArg ? (() => {
+  const [, raw] = delayArg.split('=');
+  const [key, ms] = raw.split(':');
+  return { key, ms: Number(ms) };
+})() : undefined;
 if (process.env.DURABLE_FIXTURE_PID_PATH) writeFileSync(process.env.DURABLE_FIXTURE_PID_PATH, `${process.pid}\n`);
 const provider = process.argv.includes('--slow') ? 'fixture-slow' : 'fixture';
 
@@ -52,10 +62,19 @@ lines.on('line', line => {
       closeSync(0);
       setTimeout(() => {}, 60_000);
     }
+    if (emitStderr) {
+      process.stderr.write('connect postgres://user:topsecret@db.example/coord failed\n');
+    }
+    const capabilities = [
+      ...(readLeaseCapability ? ['readSessionLease'] : []),
+      ...(deleteAuxiliaryCapability ? ['deleteAuxiliaryState'] : []),
+      ...(storeTimeCapability ? ['readStoreTime'] : []),
+    ];
     send({
       ...base,
       type: 'hello',
       provider,
+      ...(capabilities.length > 0 ? { capabilities } : {}),
       contractVersion: badContract ? 999 : DURABLE_COORDINATION_CONTRACT_VERSION,
     });
     return;
@@ -65,8 +84,49 @@ lines.on('line', line => {
     send({ ...base, type: 'error', code: 'invalid_request', message: 'invalid request', retryable: false });
     return;
   }
+  if (request.method === 'readSession' && delaySpec && request.input === delaySpec.key) {
+    setTimeout(() => send({ ...base, type: 'result', result: null }), delaySpec.ms);
+    return;
+  }
+  if (request.method === 'readStoreTime') {
+    send({ ...base, type: 'result', result: 234 });
+    return;
+  }
+  if (request.method === 'readSessionLease') {
+    send({
+      ...base,
+      type: 'result',
+      result: request.input === 'leased-key'
+        ? { sessionKey: 'leased-key', ownerId: 'owner-1', epoch: 3, leaseUntil: 9_999 }
+        : null,
+    });
+    return;
+  }
+  if (request.method === 'deleteAuxiliaryState') {
+    const rev = request.input?.expectedRevision;
+    send({
+      ...base,
+      type: 'result',
+      result: rev === 1
+        ? { kind: 'deleted' }
+        : rev === 2
+          ? { kind: 'not_found' }
+          : { kind: 'conflict', current: { stateKey: request.input.lease.sessionKey, revision: 9, value: {}, updatedAt: 10 } },
+    });
+    return;
+  }
   if (request.method === 'close') {
     send({ ...base, type: 'result', result: null }, true);
+    return;
+  }
+  if (request.method === 'readSession' && request.input === 'provider-error-secret') {
+    send({
+      ...base,
+      type: 'error',
+      code: 'fixture_failure',
+      message: 'tenant_access_token=provider-fixture-secret',
+      retryable: true,
+    });
     return;
   }
   if (request.method === 'readSession' && request.input === 'provider-error') {
@@ -218,7 +278,7 @@ lines.on('line', line => {
           sessionKey: request.input.sessionKey,
           ownerId: request.input.ownerId,
           epoch: 1,
-          leaseUntil: 1234,
+          leaseUntil: 234 + Number(request.input.leaseDurationMs),
         },
       },
     });

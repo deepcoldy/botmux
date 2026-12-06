@@ -1,7 +1,8 @@
 import { mkdirSync, chmodSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
-import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.js';
+import { openDatabaseSyncOrThrow, sqliteTransactionIsOpen, type DatabaseSyncLike } from './sqlite-compat.js';
+import { withChatSessionCreationFenceSync, withChatSessionCreationTransactionSync } from './chat-deletion-guard.js';
 import { isOutputJournalAppId } from './universal-output-handoff.js';
 import type { TurnResultBinding, TurnResult, TurnDeliveryReceipt } from './turn-result.js';
 import {
@@ -68,6 +69,22 @@ const contractSchema = `
       CREATE TABLE IF NOT EXISTS runtime_bindings(session_key TEXT NOT NULL,binding_id TEXT NOT NULL,runtime_id TEXT NOT NULL,worker_id TEXT NOT NULL,generation INTEGER NOT NULL,PRIMARY KEY(session_key,binding_id));
       CREATE TABLE IF NOT EXISTS runtime_producers(session_key TEXT NOT NULL,runtime_id TEXT NOT NULL,worker_id TEXT NOT NULL,generation INTEGER NOT NULL,PRIMARY KEY(session_key,runtime_id,worker_id,generation));`;
 
+/** Positive format recognition for abandoned contract-only probe databases.
+ * Compare with the real creation schema so partial session migrations, extra
+ * backup tables, missing columns and unknown formats cannot be ignored. */
+export function isContractOnlyDatabase(db: DatabaseSyncLike): boolean {
+  const normalize = (sql: string) => sql.replace(/\bIF\s+NOT\s+EXISTS\b/gi, '').replace(/\s+/g, '').replace(/;$/, '');
+  const expected = new Map([...contractSchema.matchAll(/CREATE (?:TABLE|INDEX) IF NOT EXISTS ([a-z_]+)[^;]+;/g)]
+    .map(match => [match[1]!, normalize(match[0])]));
+  const objects = db.prepare("SELECT name, sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").all() as { name: string; sql: string | null }[];
+  const names = new Set(objects.map(object => object.name));
+  // Older complete contract stores predate this expression index. Its absence
+  // affects lookup speed, not the store format; all tables/columns and the
+  // other index must still match, and no additional user object is allowed.
+  return [...expected.keys()].every(name => name === 'contract_execution_turns' || names.has(name))
+    && objects.every(object => object.sql !== null && expected.get(object.name) === normalize(object.sql));
+}
+
 /** One transaction commits identity/state facts and the compatible read model.
  * Historic entities remain separate from the current runtime selection. */
 export class SessionContractStore {
@@ -87,7 +104,7 @@ export class SessionContractStore {
   }
   private set db(value: DatabaseSyncLike) { this.connection = value; }
   private transactionDepth = 0;
-  constructor(dataDir: string, readonly appId: string) {
+  constructor(private readonly dataDir: string, readonly appId: string) {
     sessionKey({ appId, sessionId: 'check' });
     const dir = join(dataDir, 'session-stores', appId); mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.filename = join(dir, 'sessions.db');
@@ -171,11 +188,13 @@ export class SessionContractStore {
   }
   private transaction<T>(work: () => T): T {
     if (this.transactionDepth) return work();
-    this.db.exec('BEGIN IMMEDIATE');
-    this.transactionDepth++;
-    try { const result = work(); this.db.exec('COMMIT'); return result; }
-    catch (error) { this.db.exec('ROLLBACK'); throw error; }
-    finally { this.transactionDepth--; }
+    return withChatSessionCreationTransactionSync(() => {
+      this.db.exec('BEGIN IMMEDIATE');
+      this.transactionDepth++;
+      try { const result = work(); this.db.exec('COMMIT'); return result; }
+      catch (error) { this.db.exec('ROLLBACK'); throw error; }
+      finally { this.transactionDepth--; }
+    });
   }
   read(ref: ContractSessionRef): SessionContract | undefined {
     const row = this.db.prepare('SELECT value,revision FROM contracts WHERE session_key=?').get(sessionKey(ref)) as { value: string; revision: number } | undefined;
@@ -203,6 +222,16 @@ export class SessionContractStore {
     return (this.db.prepare("SELECT value FROM entities WHERE session_key=? AND kind='runtime'").all(sessionKey(ref)) as Array<{ value: string }>)
       .map(row => JSON.parse(row.value) as RuntimeContract).filter(runtime => samePhysicalRuntimeIdentity(runtime.identity, source.identity)
         && (source.identity!.proof !== 'opaque' || runtime.worker.workerId === source.worker.workerId));
+  }
+  hasPendingRuntimeStart(ref: ContractSessionRef, afterEpoch?: number): boolean {
+    const worker = this.read(ref)?.worker;
+    if (!worker) return false;
+    const rows = this.db.prepare("SELECT e.value FROM runtime_bindings b JOIN entities e ON e.session_key=b.session_key AND e.id=b.runtime_id AND e.kind='runtime' WHERE b.session_key=? AND b.worker_id=? AND b.generation=? AND e.phase='starting'")
+      .all(sessionKey(ref), worker.workerId, worker.generation) as Array<{ value: string }>;
+    return rows.some(row => {
+      const runtime = JSON.parse(row.value) as RuntimeContract;
+      return afterEpoch === undefined || runtime.ref.epoch > afterEpoch;
+    });
   }
   hasPendingRuntimeReplacement(ref: ContractSessionRef, origin: RuntimeRef): boolean {
     const worker = this.read(ref)?.worker;
@@ -283,11 +312,19 @@ export class SessionContractStore {
     const hit = this.db.prepare('SELECT row FROM sessions WHERE session_id=?').get(ref.sessionId) as { row: string } | undefined;
     if (!hit) return;
     const row = JSON.parse(hit.row);
+    const wasActive = row.status === 'active';
     row.sessionContractRevision = state.revision;
     row.sessionLifecycle = state.lifecycle;
     row.status = state.lifecycle === 'closed' ? 'closed' : 'active';
     if (row.status === 'closed') row.closedAt ??= new Date().toISOString();
-    this.db.prepare('UPDATE sessions SET status=?,row=? WHERE session_id=?').run(row.status, JSON.stringify(row), ref.sessionId);
+    const write = () => {
+      this.db.prepare('UPDATE sessions SET status=?,row=? WHERE session_id=?').run(row.status, JSON.stringify(row), ref.sessionId);
+    };
+    if (row.status === 'active' && !wasActive) {
+      withChatSessionCreationFenceSync(this.dataDir, row.chatId, sqliteTransactionIsOpen(this.db), write);
+      return;
+    }
+    write();
   }
   apply(ref: ContractSessionRef, event: ContractEvent, eventId: string = randomUUID(), expectedRevision?: number): ContractTransition {
     return this.transaction(() => this.applyInside(ref, event, eventId, expectedRevision));
@@ -617,6 +654,41 @@ export class SessionContractStore {
   deferredEvents<T>(ref: ContractSessionRef, bindingId: string): T[] {
     return (this.db.prepare('SELECT value FROM deferred_events WHERE session_key=? AND binding_id=? ORDER BY sequence,event_id').all(sessionKey(ref), bindingId) as Array<{ value: string }>).map(row => JSON.parse(row.value));
   }
+  /** Physical exits retained while a replacement decides whether their legacy
+   * lifecycle notification may run. Other deferred event types stay scoped to
+   * their own binding and never join this replay path. */
+  deferredPhysicalExits<T>(ref: ContractSessionRef): T[] {
+    return (this.db.prepare("SELECT value FROM deferred_events WHERE session_key=? AND json_extract(value,'$.type')='claude_exit' ORDER BY sequence,event_id").all(sessionKey(ref)) as Array<{ value: string }>).map(row => JSON.parse(row.value));
+  }
+  /** Claim the legacy notification separately from contract event dedup. The
+   * same daemon owner cannot notify twice concurrently; a new owner may only
+   * reclaim an unfinished notification after a process restart. */
+  claimPhysicalExitNotification(ref: ContractSessionRef, eventId: string, owner: string): 'claimed' | 'already_notifying' | 'settled' {
+    return this.transaction(() => {
+      const current = this.entity<{ state: string; owner: string }>(ref, 'physical_exit_notification', eventId);
+      if (current?.state === 'settled') return 'settled';
+      if (current?.state === 'notifying' && current.owner === owner) return 'already_notifying';
+      if (current && !['pending', 'notifying'].includes(current.state)) return 'already_notifying';
+      this.saveEntity(ref, 'physical_exit_notification', eventId, 'notifying', { state: 'notifying', owner });
+      return 'claimed';
+    });
+  }
+  settlePhysicalExitNotification(ref: ContractSessionRef, eventId: string, owner: string): void {
+    this.transaction(() => {
+      const current = this.entity<{ state: string; owner: string }>(ref, 'physical_exit_notification', eventId);
+      if (current?.state === 'settled') return;
+      // A stale owner must not settle a newer owner's in-flight claim.
+      if (current?.state === 'notifying' && current.owner !== owner) return;
+      this.saveEntity(ref, 'physical_exit_notification', eventId, 'settled', { state: 'settled', owner });
+    });
+  }
+  releasePhysicalExitNotification(ref: ContractSessionRef, eventId: string, owner: string): void {
+    this.transaction(() => {
+      const current = this.entity<{ state: string; owner: string }>(ref, 'physical_exit_notification', eventId);
+      if (current?.state !== 'notifying' || current.owner !== owner) return;
+      this.saveEntity(ref, 'physical_exit_notification', eventId, 'pending', { state: 'pending', owner });
+    });
+  }
   discardDeferred(ref: ContractSessionRef, bindingId: string): void {
     this.db.prepare('DELETE FROM deferred_events WHERE session_key=? AND binding_id=?').run(sessionKey(ref), bindingId);
   }
@@ -669,8 +741,9 @@ export class SessionContractStore {
   }
   /** The live CLI of `from` became `to` without restarting. Attempts already
    * bound to `from` keep running in that process and stay on their runtime. */
-  continueRuntime(ref: ContractSessionRef, from: RuntimeRef, to: RuntimeRef, worker: WorkerRef): void {
-    this.saveEntity(ref, 'runtime_continuation', from.runtimeId, 'active', { from, to, worker });
+  continueRuntime(ref: ContractSessionRef, from: RuntimeRef, to: RuntimeRef, worker: WorkerRef, checkpoint = false): void {
+    if (checkpoint) this.saveVersionedEntity(ref, 'runtime_continuation', from.runtimeId, 'active', { from, to, worker });
+    else this.saveEntity(ref, 'runtime_continuation', from.runtimeId, 'active', { from, to, worker });
   }
   /** Runtimes the live CLI of `from` became through `worker`'s in-process continuations, in order. */
   continuedRuntimes(ref: ContractSessionRef, from: RuntimeRef, worker: WorkerRef): RuntimeRef[] {
@@ -682,6 +755,31 @@ export class SessionContractStore {
       chain.push(link.to); current = link.to;
     }
     return chain;
+  }
+  /** A physical exit stops the whole in-process lineage, even when reported
+   * under its newest binding. This is NOT execution/observation authority. */
+  runtimeExitLineage(ref: ContractSessionRef, origin: RuntimeRef, worker: WorkerRef): RuntimeRef[] {
+    const neighbors = new Map<string, RuntimeRef[]>();
+    const key = (runtime: RuntimeRef): string => JSON.stringify([runtime.runtimeId, runtime.epoch]);
+    const link = (from: RuntimeRef, to: RuntimeRef): void => {
+      const adjacent = neighbors.get(key(from)) ?? [];
+      adjacent.push(to); neighbors.set(key(from), adjacent);
+    };
+    const rows = this.db.prepare("SELECT value FROM entities WHERE session_key=? AND kind='runtime_continuation'")
+      .all(sessionKey(ref)) as Array<{ value: string }>;
+    for (const row of rows) {
+      const edge = JSON.parse(row.value) as { from: RuntimeRef; to: RuntimeRef; worker: WorkerRef };
+      if (!sameWorker(edge.worker, worker)) continue;
+      link(edge.from, edge.to); link(edge.to, edge.from);
+    }
+    const lineage = [origin]; const visited = new Set([key(origin)]);
+    for (const runtime of lineage) {
+      for (const adjacent of neighbors.get(key(runtime)) ?? []) {
+        if (visited.has(key(adjacent))) continue;
+        visited.add(key(adjacent)); lineage.push(adjacent);
+      }
+    }
+    return lineage;
   }
   /** `from` is `to`, or became it through `worker`'s in-process continuations. */
   runtimeContinues(ref: ContractSessionRef, from: RuntimeRef, to: RuntimeRef, worker: WorkerRef): boolean {

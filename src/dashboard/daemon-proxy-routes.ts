@@ -12,6 +12,10 @@
  * 顺序约束：表按「先匹配先处理」逐条检查；调用点必须放在原来那批手写块所在的位置。
  * 表内各条的 path 两两互斥（同路径不同方法才会共享正则），所以表内顺序不影响结果。
  */
+import { createHash } from 'node:crypto';
+import { guardControlRequest, type ControlCsrfTokens } from './control-csrf.js';
+import type { DashboardRequestIdentity } from './request-identity.js';
+import { jsonRes } from './http.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { ASK_OPTION_LAYOUT_REQUEST_MAX_BYTES } from '../im/lark/ask-option-layout.js';
 import { REPLY_STYLE_REQUEST_MAX_BYTES } from './reply-style.js';
@@ -32,6 +36,8 @@ export type ProxyBody =
 
 export interface ProxyRoute {
   method: ProxyMethod;
+  /** Read-only native-help work must stop when the browser disconnects. */
+  cancelOnDisconnect?: true;
   /** 匹配 `url.pathname`；第 1 个捕获组恒为目标 bot 的 larkAppId（URL 编码态）。 */
   path: RegExp;
   /** 上游 daemon IPC 路径；函数形态用于改写路径段或透传 query。 */
@@ -87,6 +93,8 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('startup-commands'),
   // custom-passthrough：`{ customPassthroughCommands: string }`（逗号/换行或“空格+/”分隔，名字内空格归一为连字符，'' = 清除）。
   putBotConfig('custom-passthrough'),
+  // disabled-passthrough：`{ disabledPassthroughCommands: string }`（逗号/换行或“空格+/”分隔，'' = 清除）。
+  putBotConfig('disabled-passthrough'),
   // cantalk-daemon-commands：`{ canTalkDaemonCommands: string }`（逗号/空格分隔，'' = 清除）。
   putBotConfig('cantalk-daemon-commands'),
   // bare-rename-passthrough：`{ bareRenamePassthrough: boolean }`（裸 /rename 交给 CLI 自己起名）。
@@ -97,10 +105,13 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   { method: 'GET', path: botPath('oncall-target'), upstream: '/api/bot-oncall-target', body: NO_BODY },
   putBotConfig('oncall-target', { kind: 'json', maxBytes: 16 * 1024 }),
   { method: 'POST', path: botPath('oncall-target/choices'), upstream: '/api/bot-oncall-target/choices', body: { kind: 'json', maxBytes: 1024 } },
-  { method: 'POST', path: botPath('oncall-target/check'), upstream: '/api/bot-oncall-target/check', body: NO_BODY },
+  { method: 'POST', path: botPath('oncall-target/check'), upstream: '/api/bot-oncall-target/check', body: { kind: 'json', maxBytes: 1024 } },
   // steward：`{ steward: {...} | null }`（管家开关、管家群、提示词追加/替换）。
   putBotConfig('steward', { kind: 'json', maxBytes: 64 * 1024 }),
-  putBotConfig('owner-group-follow', { kind: 'json', maxBytes: 64 * 1024 }),
+  // task-routing：`{ taskRouting: {...} | null }`（参与开关及画像配置）。
+  putBotConfig('task-routing', { kind: 'json', maxBytes: 64 * 1024 }),
+  // Both rule lists can contain 50 patterns of 200 characters plus per-rule JSON and excluded IDs.
+  putBotConfig('owner-group-follow', { kind: 'json', maxBytes: 256 * 1024 }),
   // actor-owner-bindings：完整替换 target Bot 的 source Bot 双 ID → Owner 策略。
   putBotConfig('actor-owner-bindings'),
   putBotConfig('feedback'),
@@ -128,7 +139,11 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   { method: 'POST', path: botPath('codex-config/resync'), upstream: '/api/bot-codex-config/resync', body: RAW },
   // Trigger-user CLI auth：开关（PUT）+ 状态（GET），校验路径由 daemon 统一持有。
   putBotConfig('trigger-user-auth'),
+  {method: 'POST', path: botPath('bytedcli-command-discovery'), upstream: '/api/bot-bytedcli-command-discovery', body: {kind: 'json', maxBytes: 1024}, cancelOnDisconnect: true},
   putBotConfig('lark-tool-binding'),
+  // lark-user-owner-fallback：`{ enabled: boolean }`（没有发起人时 --as user 用主人的飞书身份）。
+  putBotConfig('lark-user-owner-fallback'),
+  putBotConfig('auto-avoid-approval'),
   {
     method: 'GET',
     path: botPath('trigger-user-auth-status'),
@@ -152,10 +167,13 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('sandbox'),
   // read-isolation：`{ enabled: boolean }`。
   putBotConfig('read-isolation'),
-  // backend-type：`{ backendType: 'pty'|'tmux'|'herdr'|'zellij'|'zmx'|'' }`（''/'auto' 清除覆盖）。
+  // backend-type：`{ backendType: 'pty'|'tmux'|'herdr'|'zellij'|'zmx'|'hc'|'' }`（''/'auto' 清除覆盖）。
   putBotConfig('backend-type'),
+  putBotConfig('hc-herdr-tabs'),
   // card-prefs：任意子集的 per-bot 行为布尔 / prompt 字符串。
   putBotConfig('card-prefs'),
+  // quota-fallback-chain：`{ enabled, kinds, steps: [{ cliId, model? }] }`，同 Bot 额度耗尽切换 CLI / 模型。
+  putBotConfig('quota-fallback-chain', { kind: 'json', maxBytes: 16 * 1024 }),
   // substitute-mode：`{ enabled, targets, disclosure }`。
   putBotConfig('substitute-mode'),
   // substitute-targets/resolve：只预览解析单个 target、不落盘，供 dashboard 自动补全。
@@ -191,6 +209,18 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
     decodeAppId: 'on-path-match',
   },
   {
+    method: 'GET', path: botPath('entry-agent-stats'),
+    upstream: '/api/entry-agent-stats', body: { kind: 'none' },
+  },
+  {
+    method: 'GET', path: botPath('feishu-mention-agent'),
+    upstream: '/api/feishu-mention-agent', body: { kind: 'none' },
+  },
+  {
+    method: 'PUT', path: botPath('feishu-mention-agent'),
+    upstream: '/api/feishu-mention-agent', body: RAW,
+  },
+  {
     method: 'GET', path: botPath('session-group-naming-config'),
     upstream: '/api/session-group-naming-config', body: { kind: 'none' },
   },
@@ -200,7 +230,7 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   },
   // p2p-mode：`{ p2pMode: 'chat'|'thread'|'group' }`（其余值清回扁平连续 chat 默认）。
   putBotConfig('p2p-mode'),
-  // envelope-injection：`{ envelopeInjection: 'auto'|'off'|'' }`（#794：hook 注入 per-turn 上下文）。
+  // envelope-injection：只读兼容代理（hook 注入已默认开启，避免旧客户端/缓存分包 404）。
   putBotConfig('envelope-injection'),
   putBotConfig('prompt-injection'),
   // topic-unavailable-policy：per-bot 原话题不可用策略，沿用既有 config store。
@@ -232,6 +262,8 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('max-live-workers'),
   // no-progress-notify：`{ noProgressNotify: { enabled?, cliEnabled?, timeoutMs? } | null }`（null = App 开启/90s、CLI 关闭）。
   putBotConfig('no-progress-notify'),
+  // execution-concurrency：执行准入的全局继承/本 Bot 覆盖；由 owning daemon 校验并热更新。
+  putBotConfig('execution-concurrency'),
   // prompt-cache：`{ promptCache: { ttl?, keepalive? } | null }`（null = 删除本 bot 覆盖、回落全局）。
   putBotConfig('prompt-cache'),
   // provider-recovery：`{ providerRecovery: { enabled?, maxWaitMinutes? } | null }`（null = 删除本 bot 覆盖、回落全局）。
@@ -242,6 +274,8 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('session-owner-reminder'),
   // Long-running native turns: independent first-reminder and repeat intervals.
   putBotConfig('long-task-reminder'),
+  // sessionTag is deliberately Dashboard-only; the daemon validates commands.
+  putBotConfig('session-tag'),
   // 成员授权 / 黑名单 / 整群授权：管理写路径，不在 PUBLIC_READ_PATHS，非 manager 已在
   // resolveDashboardRequestGate 被 deny401。
   {
@@ -342,10 +376,83 @@ export async function handleDaemonProxyRoute(
     // 路径段改写放在读 body 之后：chat-feedback 的 chatId 解码原实现就在 body 读完后求值。
     const upstreamPath = typeof route.upstream === 'function' ? route.upstream(match, url) : route.upstream;
 
+    if (route.cancelOnDisconnect) {
+      const controller = new AbortController(), abort = () => controller.abort();
+      const responseClosed = () => {if (!res.writableEnded) abort();};
+      req.once('aborted', abort); res.once('close', responseClosed);
+      if (req.aborted || res.destroyed) abort();
+      try {
+        if (controller.signal.aborted) return true;
+        const upstream = await deps.proxyToDaemon(appId, upstreamPath, {...init, signal: controller.signal});
+        const text = await upstream.text();
+        if (!controller.signal.aborted) {res.writeHead(upstream.status, JSON_HEADERS); res.end(text);}
+      } catch (error) {
+        if (!controller.signal.aborted) throw error;
+      } finally {req.off('aborted', abort); res.off('close', responseClosed);}
+      return true;
+    }
+
     const upstream = await deps.proxyToDaemon(appId, upstreamPath, init);
     res.writeHead(upstream.status, JSON_HEADERS);
     res.end(await upstream.text());
     return true;
   }
   return false;
+}
+
+/** Owner-only surface. Construct trusted identity headers from authenticated Dashboard state. */
+export async function handleOncallImprovementProxy(
+  req: IncomingMessage, res: ServerResponse, url: URL, deps: DaemonProxyDeps,
+  identity: DashboardRequestIdentity | null, csrfTokens: ControlCsrfTokens,
+): Promise<boolean> {
+  const match = /^\/api\/bots\/([^/]+)\/oncall-self-improvement(?:\/(check|authorize|run|approve|reject|rollback|pair))?$/.exec(url.pathname);
+  if (!match) return false;
+  const action = match[2];
+  const method = req.method ?? 'GET';
+  if ((action && method !== 'POST') || (!action && method !== 'GET' && method !== 'PUT')) {
+    jsonRes(res, 405, { ok: false, error: 'method_not_allowed' });
+    return true;
+  }
+  if (!identity?.canManageHost) {
+    jsonRes(res, 403, { ok: false, error: 'owner_required' });
+    return true;
+  }
+  if (method !== 'GET') {
+    const guard = guardControlRequest({ headers: req.headers, authSessionId: identity.authSessionId, tokens: csrfTokens });
+    if (!guard.ok) {
+      jsonRes(res, guard.status, { ok: false, error: guard.error });
+      return true;
+    }
+  }
+  const browserId = req.headers['x-botmux-oncall-browser'];
+  const proof = identity.kind === 'legacy-dashboard' && typeof browserId === 'string' && /^[a-f0-9]{32}$/i.test(browserId)
+    ? createHash('sha256').update(JSON.stringify([identity.authSessionId, browserId])).digest('hex') : undefined;
+  const principal = identity.principalUnionId;
+  if (!principal && !proof) {
+    jsonRes(res, 403, { ok: false, error: 'owner_required' });
+    return true;
+  }
+  let appId: string;
+  try { appId = decodeURIComponent(match[1]!); }
+  catch {
+    jsonRes(res, 400, { ok: false, error: 'invalid_app_id' });
+    return true;
+  }
+  let body: string | undefined;
+  if (method !== 'GET') {
+    try { body = JSON.stringify(await deps.readJsonBody(req, 24 * 1024)); }
+    catch (error) {
+      jsonRes(res, deps.isBodyTooLarge(error) ? 413 : 400, { ok: false, error: deps.isBodyTooLarge(error) ? 'body_too_large' : 'bad_json' });
+      return true;
+    }
+  }
+  const before = method === 'GET' ? url.searchParams.get('before') : null;
+  const query = before && /^[0-9a-f-]{36}$/i.test(before) ? `?before=${encodeURIComponent(before)}` : '';
+  const response = await deps.proxyToDaemon(appId, '/api/oncall-self-improvement' + (action ? `/${action}` : '') + query, {
+    method, body, headers: { 'content-type': 'application/json', ...(principal ? { 'x-botmux-oncall-owner-union': principal } : {}),
+      ...(proof ? { 'x-botmux-oncall-browser-proof': proof } : {}) },
+  });
+  res.writeHead(response.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  res.end(await response.text());
+  return true;
 }

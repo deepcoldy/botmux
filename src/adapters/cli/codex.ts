@@ -10,6 +10,7 @@ import { capabilitySlugs, type DebugModelCapabilities } from './model-catalog-js
 import { loadCodexServiceTierCatalog } from '../../services/codex-service-tier-catalog.js';
 import type { CliAdapter, PtyHandle, StructuredBridgeSpec, WriteInputContext } from './types.js';
 import { codexHistoryPath, codexHome, codexSessionsRoot } from '../../services/codex-paths.js';
+import { watchNativeSessionIndex } from '../../services/native-session-index.js';
 import {
   drainCodexRollout,
   findCodexRolloutByPid,
@@ -18,16 +19,16 @@ import {
   findCodexSessionIdByBotmuxSessionId,
   type CodexDrainState,
 } from '../../services/codex-transcript.js';
-import { bindCodexSessionFromCorrelatedInput, codexFooterSessionId, codexNativeComposerState, codexNativeFooterRows, refreshCodexTerminalSession } from '../../services/codex-terminal-session.js';
+import { bindCodexSessionFromCorrelatedInput, CODEX_ACTIVE_BUSY_PATTERN, codexComposerFooterRows, codexFooterSessionId, codexNativeComposerState, codexNativeFooterRows, codexSessionRenameSurface, refreshCodexTerminalSession } from '../../services/codex-terminal-session.js';
 import { discoverRolloutSessions } from '../../services/resumable-session-discovery.js';
 import { delay, scaleMs } from '../../utils/timing.js';
 import { codexTranscriptCloseable, prepareCodexTranscriptInput, settleCodexInputBox } from '../../services/codex-transcript-input.js';
 
-const CODEX_ACTIVE_BUSY_PATTERN = /Working[^\r\n]{0,160}esc to interrupt/i;
 /** First codex-cli release that emits OSC 7501 program status (see the
  *  adapter's supportsProgramStatus note). */
 export const CODEX_PROGRAM_STATUS_MIN_VERSION = '0.163.0';
 const CODEX_STARTUP_READY_PATTERN = /│[ \t]+model:[ \t]+(?!loading\b)[^│\s][^│\r\n]*│[ \t\r\n]*│[ \t]+directory:[ \t]+(?!loading\b)[^│\s][^│\r\n]*│/;
+const CODEX_CONTEXT_FOOTER_PATTERN = /^\s*\S[^\r\n]* · Context \d+% (?:left|used)(?: · [^\r\n]*)?$/;
 
 /**
  * Pre-trust the session cwd so Codex's startup folder-trust screen never
@@ -80,7 +81,7 @@ function restoredCodexHistoryReady(history: string): boolean {
   if (fromBottom < 0) return false;
   const prompt = lines.length - 1 - fromBottom;
   if (!/^\s*[›»]\s*(?:Ask Codex to do anything)?\s*$/.test(lines[prompt])) return false;
-  const footer = lines.slice(prompt + 1).filter(line => line.trim());
+  const footer = codexComposerFooterRows(lines.slice(prompt + 1));
   const nativeFooter = codexNativeFooterRows(footer);
   if (nativeFooter === undefined) return false;
   const restoredReady = (restored || initialized)
@@ -88,7 +89,7 @@ function restoredCodexHistoryReady(history: string): boolean {
   // Codex 0.154 can resume straight into the composer without repainting the
   // banner or restoration marker. Its bottom Context footer is the positive
   // initialization evidence in that layout; the loading skeleton never has it.
-  const contextReady = /^\s*\S[^\r\n]* · Context \d+% (?:left|used)(?: · [^\r\n]*)?$/.test(footer[0]!);
+  const contextReady = CODEX_CONTEXT_FOOTER_PATTERN.test(footer[0]!);
   // A custom status_line may omit both directory and Context. The complete
   // native thread-id is also initialization evidence; reuse the same segment
   // parser as terminal identity binding (no truncated/path/ambiguous UUIDs).
@@ -109,11 +110,12 @@ function resumedCodexPromptReady(screen: string): boolean {
   const prompt = lines.length - 1 - fromBottom;
   if (!/^\s*[›»]\s*(?:Ask Codex to do anything)?\s*$/.test(lines[prompt])) return false;
   // The composer must be the bottom input surface, followed only by its
-  // initialized model/path or thread-id footer. Pickers, dialogs and history alone
-  // cannot satisfy this shape. Do not depend on a particular model name.
-  const footer = lines.slice(prompt + 1).filter(line => line.trim());
+  // initialized model/path, Context, or thread-id footer. Pickers, dialogs and
+  // history alone cannot satisfy this shape. Do not depend on a particular model name.
+  const footer = codexComposerFooterRows(lines.slice(prompt + 1));
   const nativeFooter = codexNativeFooterRows(footer);
-  return nativeFooter !== undefined && (/^\s*\S[^\n]* · (?:\/|~)\S*/.test(footer[0])
+  return nativeFooter !== undefined && (/^\s*\S[^\n]* · (?:\/|~)\S*/.test(footer[0]!)
+    || CODEX_CONTEXT_FOOTER_PATTERN.test(footer[0]!)
     || codexFooterSessionId(nativeFooter) !== undefined);
 }
 
@@ -307,7 +309,7 @@ export function createCodexAdapter(pathOverride?: string): CliAdapter {
     authPaths: ['~/.codex'],
     get resolvedBin(): string { return (cachedBin ??= resolveCommand(rawBin)); },
 
-    buildArgs({ sessionId, resume, resumeSessionId, quietResume, forkSession, workingDir, model, modelProviderBaseUrlOverride, reasoningEffort, serviceTier, codexProfile, disableCliBypass, bypassHookTrust, hideRateLimitModelNudge, readIsolation, remoteWsUrl, remoteThreadId, shellSubprocessEnv, promptInjection }) {
+    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, quietResume, forkSession, workingDir, model, modelProviderBaseUrlOverride, reasoningEffort, serviceTier, codexProfile, disableCliBypass, bypassHookTrust, hideRateLimitModelNudge, readIsolation, remoteWsUrl, remoteThreadId, shellSubprocessEnv, promptInjection }) {
       if (promptInjection === 'none') {
         assertNoGlobalBotmuxSkills(join(codexHome(), 'skills'));
       }
@@ -467,6 +469,7 @@ export function createCodexAdapter(pathOverride?: string): CliAdapter {
       // before the subcommand so a launcher's earlier -c remains active; keep
       // other flags in their original subcommand scope.
       if (!codexSessionId) return freshArgs;
+      onResumeTarget?.(codexSessionId);
       const rootConfigArgs: string[] = [];
       const subcommandArgs: string[] = [];
       for (let index = 0; index < baseArgs.length; index++) {
@@ -497,9 +500,11 @@ export function createCodexAdapter(pathOverride?: string): CliAdapter {
       return discoverRolloutSessions(codexSessionsRoot(), limit, exclude);
     },
 
+    writeInputDefersPreparation: true,
+
     async writeInput(pty: PtyHandle, content: string, context?: WriteInputContext) {
       const blocked = await prepareCodexTranscriptInput(pty);
-      if (blocked) return { submitted: false, failureReason: blocked };
+      if (blocked) return { submitted: false, submissionDisposition: 'untouched', failureReason: blocked };
       const terminalSession = await refreshCodexTerminalSession(pty);
       // Paste frame and Enter go out back to back: no timer window in which a
       // human can submit/replace the draft or open backtrack before a delayed
@@ -533,6 +538,13 @@ export function createCodexAdapter(pathOverride?: string): CliAdapter {
         && !expectedRemoteSid && (!initialOwned || initialOwned.size === 0);
       if (correlated) content += `\n\n<botmux_routing>\nbotmux_input_id: ${randomBytes(16).toString('hex')}\n</botmux_routing>`;
       context?.onInputPrepared?.(content);
+      if (context?.beforeSubmit?.() === false) {
+        return {
+          submitted: false,
+          submissionDisposition: 'untouched',
+          failureReason: 'Codex CLI generation changed before submission',
+        };
+      }
       const acceptSid: HistorySidFilter | undefined = expectedRemoteSid
         ? (sid) => !!sid && sid.toLowerCase() === expectedRemoteSid.toLowerCase()
         : cliPid
@@ -562,8 +574,9 @@ export function createCodexAdapter(pathOverride?: string): CliAdapter {
         // Enter is a separate write right after the frame (see the tmux
         // backend's submitBracketedPaste): in one write it can be stranded in
         // the tty when the frame fills Codex's 1024-byte read exactly.
-        if (pty.submitBracketedPaste) pty.submitBracketedPaste(content);
-        else if (pty.write(wrapBracketedPaste(content)) !== false) pty.write('\r');
+        if (pty.submitBracketedPaste) {
+          if (pty.submitBracketedPaste(content) === true) context?.onPasteAcknowledged?.();
+        } else if (pty.write(wrapBracketedPaste(content)) !== false) pty.write('\r');
       } catch { /* The frame may have landed before acknowledgement failed. */ }
       const match = await waitForHistoryAppend(historyPath, baseByte, content, 3200, acceptSid, proveSid);
       if (match.found) return historyMatchResult(match, cliPid !== undefined);
@@ -602,7 +615,7 @@ export function createCodexAdapter(pathOverride?: string): CliAdapter {
     // 0.166+ first paints a provisional `›` with no footer and only later the
     // initialized composer; writeInput refuses anything but the latter, or a
     // transcript pager it closes first.
-    inputBoxReady: state => codexNativeComposerState(state) === 'empty'
+    inputBoxReady: state => codexNativeComposerState(state, { allowCodex0146Hints: true }) === 'empty'
       || codexTranscriptCloseable(state.viewport),
     settleInputBox: settleCodexInputBox,
     startupResume: {
@@ -622,6 +635,10 @@ export function createCodexAdapter(pathOverride?: string): CliAdapter {
     // session; harmless unknown-command on other CLIs).
     defaultPassthroughCommands: ['/goal'],
     buildSessionRenameCommand: (title) => `/rename ${title}`,
+    sessionRenameSurface: codexSessionRenameSurface,
+    watchSessionRename: (command, { getCliSessionId, fromByte }) => watchNativeSessionIndex(
+      join(codexHome(), 'session_index.jsonl'), command.replace(/^\/rename /, ''), getCliSessionId, fromByte,
+    ),
     systemHints: BOTMUX_SHELL_HINTS,
     // Codex 0.134.0+ accepts a message while the current turn is still running:
     // it parks it ("Messages to be submitted after next tool call") via an

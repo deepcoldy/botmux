@@ -16,7 +16,7 @@ import {
   type ProtectedLocalServicePeerResolver,
 } from './core/protected-http-egress-loopback.js';
 import type { Readable, Writable } from 'node:stream';
-import type { ProcessIdentity } from './core/current-actor-attestation.js';
+import type { ProcessIdentity } from './core/loopback-peer-process.js';
 import { mapPidNamespacePeerToHost, resolvePidNamespaceRoot } from './core/pid-namespace-peer.js';
 
 const argv = process.argv.slice(isStandaloneBinary() ? 3 : 2);
@@ -245,7 +245,13 @@ async function main() {
     const resolveProcessPeer = plan.localServiceBridges?.some(bridge => bridge.attestProcessPeer)
       ? namespacePeerResolver()
       : undefined;
-    for (const bridgePlan of plan.localServiceBridges ?? []) {
+    const bridgeGroups = new Map<number, NonNullable<typeof plan.localServiceBridges>>();
+    for (const bridge of plan.localServiceBridges ?? []) {
+      const group = bridgeGroups.get(bridge.listenPort) ?? [];
+      group.push(bridge);
+      bridgeGroups.set(bridge.listenPort, group);
+    }
+    for (const bridgePlan of bridgeGroups.values()) {
       localServiceBridges.push(resolveProcessPeer
         ? await startProtectedLocalServiceLoopbackBridge(bridgePlan, resolveProcessPeer)
         : await startProtectedLocalServiceLoopbackBridge(bridgePlan));

@@ -4,6 +4,7 @@ import { traexComposerHoldsInput } from '../src/adapters/cli/traex-footer.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { InputDeliveryEvidenceTracker } from '../src/services/input-delivery-evidence.js';
 import { createSubmitFailureChainController } from '../src/services/submit-failure-chain.js';
+import { createQueuedActivationReceiptObserver } from '../src/services/queued-activation-receipts.js';
 import { combineSubmitCurrentFences, settleDeferredSubmitConfirmation } from '../src/services/submit-confirmation.js';
 import { buildSubmitMessagePreview } from '../src/services/submit-notification.js';
 import { claudeComposerHoldsInput, decideSessionStartGatedSubmitWarning, diagnoseBackendSubmitFailure,
@@ -51,6 +52,7 @@ function fixture(options: { acceptsRescue?: boolean; screen?: string; dispatchAt
     cliRestartInProgress: false, lastInitConfig: { cliId: 'traex' },
     webTerminalInputGeneration: 1, cliInterruptGeneration: 0, cliLifetimeNonce: 'lifetime',
     inputDeliveryQuarantine: null, inputDeliveryEvidence: evidence, codexBridgeQueue: queue,
+    createQueuedActivationReceiptObserver,
     submitFailureChains: chain, combineSubmitCurrentFences, settleDeferredSubmitConfirmation,
     usageLimitTracker: { currentTurn: () => 1, detectedThisTurn: () => false },
     submitActivityEvidenceSince: () => 'pty-output', readyGate: { isArmed: false },
@@ -70,6 +72,7 @@ function fixture(options: { acceptsRescue?: boolean; screen?: string; dispatchAt
     queuePostSubmitNativeSessionTitle: vi.fn(), persistCliSessionId: vi.fn(),
     codexBridgeFallbackActive: () => false, syncFreshCodexNativeSessionTitle: vi.fn(),
     codexHistoryMatchProvesConsumption: () => false,
+    ownedSubmitConsumptionProofKind: () => undefined,
     buildSubmitMessagePreview, cliName: () => 'TRAE', currentBotmuxTurnId: 'delivery',
     emitTurnTerminal: vi.fn(), send: vi.fn(), log: vi.fn(), t: (key: string) => key,
     shareableStuckScreenTail: () => '', classifyStuckPage,
@@ -81,7 +84,7 @@ function fixture(options: { acceptsRescue?: boolean; screen?: string; dispatchAt
   scope.traexQuestionCapture = loadWorkerFunction('traexQuestionCapture', scope);
   scope.submitUnconfirmedNotice = loadWorkerFunction('submitUnconfirmedNotice', scope);
   const arm = loadWorkerFunction('armInputDeliveryQuarantine', scope);
-  const quarantine = arm(backend, { turnId: 'delivery', dispatchAttempt: options.dispatchAttempt }, content);
+  const quarantine = arm(backend, { turnId: 'delivery', dispatchAttempt: options.dispatchAttempt }, content, recheck);
   const schedule = loadWorkerFunction('scheduleSubmitFailureNotify', scope);
   const onConfirmed = () => scope.releaseInputDeliveryQuarantine(quarantine, 'receipt', { redriveTerminal: true });
   const start = () => schedule(content, recheck, 'rollout', 'delivery', undefined, 1,
@@ -95,6 +98,20 @@ function fixture(options: { acceptsRescue?: boolean; screen?: string; dispatchAt
 }
 
 describe('TRAE recovery adversarial interleavings', () => {
+  it('keeps the original write watermark when a delayed adopt receipt rotates the bridge', async () => {
+    const h = fixture({ acceptsRescue: false });
+    const notify = vi.fn();
+    Object.assign(h.scope, {
+      lastInitConfig: { cliId: 'traex', adoptMode: true },
+      codexBridgeFallbackActive: () => true,
+      codexBridgeNotifyCliSessionId: notify,
+    });
+    h.start();
+    h.accept();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(notify).toHaveBeenCalledExactlyOnceWith('owned-session', { adoptRotationStartMs: 100 });
+  });
+
   it.each(['receipt-wait', 'fresh-capture', 'final-receipt'] as const)('honors card stop during %s even if the original draft remains', async phase => {
     const h = fixture({ acceptsRescue: false });
     Object.assign(h.scope, {
@@ -131,6 +148,27 @@ describe('TRAE recovery adversarial interleavings', () => {
     expect(h.backend.sendSpecialKeys).toHaveBeenCalledWith('C-c');
     expect(h.scope.cliInterruptGeneration).toBe(1);
     expect(h.backend.sendSpecialKeys.mock.calls.filter(([key]) => key === 'Enter')).toHaveLength(0);
+  });
+
+  it('settles durable submit_unconfirmed exactly once when the observer wins the second-empty-screen race', async () => {
+    const h = fixture({ dispatchAttempt: 1, acceptsRescue: false });
+    h.scope.cliAdapter.screenShowsNoPendingInput = () => true;
+    h.scope.armQuarantine(h.backend, { turnId: 'delivery', dispatchAttempt: 1 }, content);
+    h.start();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.queue.hasPendingTurn('delivery', 1)).toBe(true);
+    expect(h.scope.emitTurnTerminal).not.toHaveBeenCalled();
+
+    // The independent observer was armed before the deferred chain. Its second
+    // empty-screen verdict therefore runs first at 40s, but must drive the same
+    // synchronous release + drop + durable terminal settlement, not just drop.
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.scope.inputDeliveryQuarantine).toBeNull();
+    expect(h.queue.hasPendingTurn('delivery', 1)).toBe(false);
+    expect(h.scope.emitTurnTerminal).toHaveBeenCalledTimes(1);
+    expect(h.scope.emitTurnTerminal).toHaveBeenCalledWith('delivery', 'failed', 'submit_unconfirmed', 1);
+    await vi.advanceTimersByTimeAsync(80_000);
+    expect(h.scope.emitTurnTerminal).toHaveBeenCalledTimes(1);
   });
 
   it.each([40_000, 120_000])('keeps one rescue and notice budget when the same attempt is scheduled again at %sms', async delay => {

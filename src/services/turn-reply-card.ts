@@ -7,12 +7,10 @@ import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../im/lark
 import { omitReplyCardImages } from '../im/lark/md-card.js';
 import { replyWithImageFallback } from '../im/lark/card-image-fallback.js';
 import type { AskResult, PendingAsk } from '../core/ask-types.js';
+import { settledReplyCardProcessAction, type SettledReplyCardProcessAction, type SettledReplyCardProcessMode } from './settled-reply-card-process.js';
 
 export type ReplyCardMode = 'legacy' | 'unified';
-/** CLI capability only; session and transport exclusions remain runtime gates. */
-export function supportsUnifiedReplyCardCli(cliId: string | undefined): boolean {
-  return cliId !== undefined && ['claude-code', 'codex', 'grok', 'traex', 'pi', 'kimi', 'doubao'].includes(cliId);
-}
+export { supportsUnifiedReplyCardCli } from '../utils/unified-reply-card-cli.js';
 /** Retain quiet delivery only for persisted turns accepted by older versions. */
 export type TurnReplyCardMode = ReplyCardMode | 'final-only';
 export class ReplyCardWithdrawnError extends Error {
@@ -77,6 +75,11 @@ export interface TurnReplyCardRecord extends TurnReplyCardKey {
   lastCard?: string;
   /** Exact PATCH awaiting provider acknowledgement; replay never creates a card. */
   pendingPatch?: { content: string; final: boolean };
+  /** The published card must be re-PATCHed once even when the rendered body is
+   *  unchanged: a forcePatch attempt (provider ACK can restore the pre-click
+   *  view) failed and its same-content pendingPatch was invalidated by a later
+   *  render revision such as externalFinal. Cleared only after a PATCH lands. */
+  forceRepublish?: boolean;
   /** State changed but its rendered update has not been acknowledged yet. */
   publishPending?: boolean;
   /** Preserve a recovery's final visibility decision across partial writes. */
@@ -85,23 +88,47 @@ export interface TurnReplyCardRecord extends TurnReplyCardKey {
   disconnected?: boolean;
   /** Capture expiry closed only the display, without proving native failure. */
   displayRetired?: boolean;
+  /** The turn ended by deliberately sending nothing (worker terminal
+   *  outputDisposition `nothing_to_send`), so the card is not a missing answer. */
+  silentTurn?: boolean;
+  /** `settledReplyCardProcess` 已处理过这张卡：stripped=执行过程区已去掉，recalled=整张卡已撤回。 */
+  processSettled?: 'stripped' | 'recalled';
+  /** 渲染时不再带「执行过程」区；之后的任何重绘都保持去掉。 */
+  processStripped?: boolean;
   overflowMessageId?: string;
   usage?: import('../im/lark/md-card.js').CardUsageSnapshot;
   /** The CLI's next-input suggestion shown on a completed turn's card. */
   nextStep?: import('../im/lark/next-step-card.js').NextStepButton;
   /** The「本轮回顾」panel body shown on a completed turn's card. */
   recap?: { markdown: string };
+  /** Visible Lark destination where the card was initially created (when
+   *  created by `botmux send`, which may target a consumed mid-turn follow-up
+   *  in chat scope rather than the host turn's original topic). */
+  deliveredTarget?: import('../core/reply-target.js').SessionReplyTarget;
+  /** Number of unshown queued/absorbed follow-up turns folded into this turn's
+   *  failure card so the user knows those messages were also not processed. */
+  unprocessedQueuedCount?: number;
+}
+
+/** Display history may adopt a broker snapshot only for the exact same card and session. */
+export function replyCardAskSnapshotMatches(
+  record: Pick<TurnReplyCardRecord, 'larkAppId' | 'sessionId' | 'chatId'>,
+  stored: PendingAsk,
+  live: PendingAsk,
+): boolean {
+  return live.askId === stored.askId && live.nonce === stored.nonce
+    && live.larkAppId === record.larkAppId && live.sessionId === record.sessionId && live.chatId === record.chatId;
 }
 
 export type TurnReplyCardEvent =
   | { kind: 'start' }
-  | { kind: 'tools'; tools: ReplyCardTool[]; activity?: ReplyCardActivity[] }
+  | { kind: 'tools'; tools: ReplyCardTool[]; activity?: ReplyCardActivity[]; allowWhileTerminal?: boolean }
   | { kind: 'ask'; entry: ReplyCardAsk }
   | { kind: 'progress'; text: string }
   | { kind: 'final'; text: string; card: string; source: 'explicit' | 'bridge'; feedback?: TurnReplyCardRecord['feedback'] }
   | { kind: 'phase'; phase: 'working' | 'waiting' | 'stopping' }
-  | { kind: 'terminal'; phase: 'completed' | 'failed' | 'cancelled' | 'ambiguous' | 'superseded'; notice?: string; durationMs?: number; completedAtMs?: number; disconnected?: boolean; orphanAskIds?: string[] }
-  | { kind: 'display_retired'; notice: string }
+  | { kind: 'terminal'; phase: 'completed' | 'failed' | 'cancelled' | 'ambiguous' | 'superseded'; notice?: string; durationMs?: number; completedAtMs?: number; disconnected?: boolean; orphanAskIds?: string[]; silent?: boolean; unprocessedQueuedCount?: number }
+  | { kind: 'display_retired'; notice?: string; silent?: boolean; phase?: 'completed' | 'failed' | 'cancelled' | 'ambiguous'; durationMs?: number; completedAtMs?: number }
   | { kind: 'refresh' }
   /** Set or clear the next-step row; valid after the terminal edge too. */
   | { kind: 'next_step'; nextStep?: import('../im/lark/next-step-card.js').NextStepButton }
@@ -109,12 +136,49 @@ export type TurnReplyCardEvent =
   | { kind: 'recap'; markdown?: string }
   | { kind: 'recover'; beforeMs?: number; orphanAskIds?: string[] };
 
+/** Display-only view over the canonical stored activity. Blank thinking is
+ *  always dropped, and a thinking paragraph is shown once per stage segment: a
+ *  run of thinking items bounded by tool / progress / ask items, which delimit
+ *  distinct execution stages whose repeated paragraphs must stay visible. Text
+ *  is compared after whitespace normalization, so the same paragraph re-emitted
+ *  with different line breaks still collapses. The first occurrence keeps its
+ *  id. This never mutates the stored sequence, so collapsing the same record
+ *  twice yields the same view.
+ *
+ *  The store merges snapshots with `dedupe: false` (blank filtering only): it
+ *  cannot see store-only progress/ask delimiters inside an incoming cumulative
+ *  snapshot, and must keep every source id for idempotent replay. Segment
+ *  dedupe runs here, where the full merged sequence and its real delimiters are
+ *  visible. */
+export function collapseThinkingActivity(items: readonly ReplyCardActivity[], dedupe = true): ReplyCardActivity[] {
+  const normalizedText = (text: string) => text.trim().replace(/\s+/g, ' ');
+  const result: ReplyCardActivity[] = [];
+  const seenInSegment = new Set<string>();
+  for (const item of items) {
+    if (item.kind === 'thinking') {
+      const text = normalizedText(item.text);
+      if (!text) continue;
+      if (dedupe && seenInSegment.has(text)) continue;
+      seenInSegment.add(text);
+    } else {
+      // A tool, progress narration or ask opens a new stage segment.
+      seenInSegment.clear();
+    }
+    result.push(item);
+  }
+  return result;
+}
+
 export function replyCardIsTerminal(record: Pick<TurnReplyCardRecord, 'phase'>): boolean {
   return ['completed', 'failed', 'cancelled', 'ambiguous', 'superseded'].includes(record.phase);
 }
 
 export interface TurnReplyCardTransport {
   render(record: TurnReplyCardRecord): string;
+  /** Daemon recovery reads the current broker snapshot while holding the store write lock. */
+  getLiveAsk?(askId: string): PendingAsk | undefined;
+  /** Exact display-only result from the durable receipt after handoff release. */
+  getDurableAskResult?(ask: PendingAsk, messageId?: string): AskResult | undefined;
   send(content: string, uuid: string): Promise<string>;
   patch(messageId: string, content: string): Promise<void>;
   beforeEffect(): void | Promise<void>;
@@ -130,12 +194,27 @@ export interface TurnReplyCardTransport {
   forceVisible?: boolean;
   /** Card callback ACK may restore the pre-click view despite an earlier PATCH. */
   forcePatch?: boolean;
+  /** Visible destination used if `send()` creates a fresh card in this update. */
+  deliveredTarget?(): import('../core/reply-target.js').SessionReplyTarget | undefined;
   usage?: import('../im/lark/md-card.js').CardUsageSnapshot;
+}
+
+/** Owner hints come from the live Ask broker, not a durable permission snapshot.
+ * Also strips the field from records written before this projection existed. */
+function withoutRuntimeAskOwners(record: TurnReplyCardRecord): TurnReplyCardRecord {
+  if (!record.asks) return record;
+  return { ...record, asks: record.asks.map(entry => {
+    const { ownerAnswererOpenId: _owner, ...ask } = entry.ask;
+    return { ...entry, ask };
+  }) };
 }
 
 /** One durable publisher shared by the daemon and short-lived `botmux send`
  * processes. The lock covers provider calls, so a late progress PATCH cannot
- * overtake the final answer. This store never participates in status-card recall. */
+ * overtake the final answer. The only recall path through this store is
+ * {@link TurnReplyCardStore.settleProcess} for already-settled cards under the
+ * `settledReplyCardProcess` config; the streaming-card recall machinery lives
+ * in worker-pool's `recallFrozenCards`. */
 export class TurnReplyCardStore {
   readonly directory: string;
   constructor(dataDir: string) { this.directory = join(dataDir, 'turn-reply-cards'); }
@@ -159,11 +238,11 @@ export class TurnReplyCardStore {
       || !Array.isArray(record.progress) || !Array.isArray(record.tools)) {
       throw new Error('Invalid reply-card record');
     }
-    return record;
+    return withoutRuntimeAskOwners(record);
   }
 
   private write(key: TurnReplyCardKey, record: TurnReplyCardRecord): void {
-    atomicWriteFileSync(this.path(key), JSON.stringify(record), {
+    atomicWriteFileSync(this.path(key), JSON.stringify(withoutRuntimeAskOwners(record)), {
       mode: 0o600, followTargetSymlink: false, durable: true,
     });
   }
@@ -212,7 +291,32 @@ export class TurnReplyCardStore {
   /** Record that this turn's final was delivered as a separate message in the
    * card's chat. Persistence only: no provider I/O, no card creation. A turn
    * without a reply-card record, a different destination or an answer already
-   * on the card is left untouched. Returns whether the record was marked. */
+   * on the card is left untouched. Returns whether the record was marked.
+   *
+   * When the mark lands AFTER the card has already settled and been published,
+   * the published card still shows the silence/missing-answer body because this
+   * short-lived CLI process has no transport. Flag it publishPending so the
+   * daemon-side publisher's next recover/sweep re-renders and PATCHes the card
+   * (the renderer now treats externalFinal as delivery fact and empties that
+   * body); a mark arriving before the terminal needs no flag, as that terminal
+   * update renders the card with the flag already present.
+   *
+   * A pendingPatch left by a failed terminal PATCH holds a body rendered from
+   * the PRE-externalFinal record, so replaying it verbatim would pin the wrong
+   * silence/missing-answer text and clear the refresh evidence on success. This
+   * mark is a render revision: invalidate that stale pendingPatch so recover
+   * re-renders from the latest record. Safe here because a record that can be
+   * marked has no finalCard (guarded above), hence pendingPatch.final is always
+   * false and dropping it cannot affect final-delivery accounting. A failed
+   * re-render re-persists a fresh, correct pendingPatch and keeps publishPending,
+   * so the evidence clears only after the new body is actually PATCHed.
+   *
+   * A same-content pendingPatch (its content equals lastCard) is different: it
+   * carries a forcePatch republish intent — the provider may have restored the
+   * pre-click view, so that body must be re-PATCHed even though re-rendering
+   * produces identical text (an unresolved Ask makes externalFinal a no-op for
+   * the body). Dropping it would let recover skip the PATCH and clear the
+   * evidence, so preserve the intent as forceRepublish. */
   async noteExternalFinal(key: TurnReplyCardKey, chatId: string): Promise<boolean> {
     if (!this.read(key)) return false;
     return withFileLock(this.path(key), async () => {
@@ -220,6 +324,13 @@ export class TurnReplyCardStore {
       if (!record || record.chatId !== chatId || record.finalCard || record.withdrawn) return false;
       if (record.externalFinal) return true;
       record.externalFinal = true;
+      if (record.messageId && replyCardIsTerminal(record)) {
+        if (record.pendingPatch && record.pendingPatch.content === record.lastCard) {
+          record.forceRepublish = true;
+        }
+        delete record.pendingPatch;
+        record.publishPending = true;
+      }
       this.write(key, record);
       return true;
     }, { maxWaitMs: 8_000 });
@@ -238,25 +349,116 @@ export class TurnReplyCardStore {
       if (record.withdrawn && event.kind === 'recover') return { messageId: record.messageId, delivered: false, record };
       if (record.withdrawn) throw new ReplyCardWithdrawnError();
       if (event.kind === 'recover') {
+        const provisionalAsk = (record.asks ?? []).some(entry => entry.runtimeInvalidated);
+        const cleanTerminal = replyCardIsTerminal(record) && record.phase !== 'ambiguous'
+          && !record.pendingPatch && !record.publishPending;
         // Selection must happen after acquiring the same lock as live writers.
         if (!record.messageId || (event.beforeMs !== undefined && (record.updatedAtMs ?? record.createdAtMs) >= event.beforeMs)
-          || (replyCardIsTerminal(record) && record.phase !== 'ambiguous' && !record.pendingPatch && !record.publishPending)) {
+          || (cleanTerminal && !provisionalAsk)) {
           return { messageId: record.messageId, delivered: false, record };
         }
-        if (replyCardIsTerminal(record) && record.pendingPatch) {
+        // Reconcile the broker's durable outcome and derive orphans from the SAME
+        // live view while holding the store write lock. A caller-side askId-only
+        // list can be stale after lock waiting and ignores the card/session binding.
+        let reconciledAsk = false;
+        let orphanAskIds = event.orphanAskIds ?? [];
+        if (io.getLiveAsk) {
+          orphanAskIds = [];
+          for (const entry of record.asks ?? []) {
+            if (entry.result && !entry.runtimeInvalidated) continue;
+            const live = io.getLiveAsk(entry.ask.askId);
+            if (!live || !replyCardAskSnapshotMatches(record, entry.ask, live)) {
+              const result = entry.ask.larkAppId === record.larkAppId && entry.ask.sessionId === record.sessionId
+                && entry.ask.chatId === record.chatId ? io.getDurableAskResult?.(entry.ask, record.messageId) : undefined;
+              if (result) {
+                entry.ask = { ...entry.ask, settled: true, result };
+                entry.result = result;
+                delete entry.runtimeInvalidated;
+                reconciledAsk = true;
+                continue;
+              }
+              orphanAskIds.push(entry.ask.askId);
+              continue;
+            }
+            entry.ask = live;
+            if (live.result) {
+              entry.result = live.result;
+              delete entry.runtimeInvalidated;
+            }
+            reconciledAsk = true;
+          }
+        }
+        // A pending or freshly reconciled Ask includes live responder state.
+        // Re-render instead of replaying a body cached before that state changed.
+        const pendingAsk = (record.asks ?? []).some(entry => !entry.result && !entry.ask.settled);
+        if (replyCardIsTerminal(record) && record.pendingPatch && !pendingAsk && !reconciledAsk) {
           await this.retryPendingPatchLocked(key, record, io);
           return { messageId: record.messageId, delivered: true, card: record.lastCard, record };
         }
-        hideUndeliveredFinal = record.recoveryHideFinal ?? (!replyCardIsTerminal(record) || !!record.disconnected || !record.publishPending);
-        event = !hideUndeliveredFinal
-          ? { kind: 'refresh' }
-          : { kind: 'terminal', phase: 'ambiguous', disconnected: true, orphanAskIds: event.orphanAskIds };
+        if (cleanTerminal && !pendingAsk) {
+          // A confirmed terminal phase was already acknowledged. Reconcile only
+          // the provisional Ask display; do not rewrite it as disconnected.
+          hideUndeliveredFinal = false;
+          event = { kind: 'refresh' };
+        } else {
+          hideUndeliveredFinal = record.recoveryHideFinal ?? (!replyCardIsTerminal(record) || !!record.disconnected || !record.publishPending);
+          event = !hideUndeliveredFinal
+            ? { kind: 'refresh' }
+            : { kind: 'terminal', phase: 'ambiguous', disconnected: true, orphanAskIds };
+        }
+      }
+      if (event.kind === 'display_retired' && event.silent) {
+        const retiredPhase = event.phase ?? 'completed';
+        // A genuinely unshown display needs no provider write, including when
+        // an earlier ambiguous retirement is later resolved to a confirmed
+        // terminal. The worker deliberately permits ambiguous → completed /
+        // failed / cancelled; a phase mismatch must not push this record through
+        // the terminal publication path and create the blank card we just hid.
+        // Contradictory confirmed phases still keep the first terminal facts.
+        const mayApplyPhase = !replyCardIsTerminal(record)
+          || record.phase === retiredPhase
+          || record.phase === 'ambiguous';
+        if ((!replyCardIsTerminal(record) || record.displayRetired)
+          && !record.messageId && !record.pendingCreate && !record.finalCard) {
+          record.displayRetired = true;
+          if (mayApplyPhase) {
+            record.phase = retiredPhase;
+            if (event.durationMs !== undefined) record.durationMs = event.durationMs;
+            if (event.completedAtMs !== undefined) record.completedAtMs = event.completedAtMs;
+            if (retiredPhase !== 'completed') delete record.silentTurn;
+          }
+          delete record.pendingPatch;
+          delete record.publishPending;
+          delete record.forceRepublish;
+          this.write(key, record);
+          return { delivered: false, record };
+        }
       }
       const displayRetirement = event.kind === 'display_retired';
+      let silentVisibleTerminalFallback = false;
       if (event.kind === 'display_retired') {
-        if (!replyCardIsTerminal(record) || record.displayRetired) record.displayRetired = true;
-        event = { kind: 'terminal', phase: record.finalDelivered ? 'completed' : 'ambiguous',
-          ...(record.finalDelivered ? {} : { notice: event.notice }) };
+        if (event.silent && event.phase && event.phase !== 'completed' && !record.finalDelivered) {
+          // A concurrent start POST beat us to the lock and created a visible
+          // card for this failed/non-completed turn. Settle that visible card in
+          // place with its real terminal phase rather than painting it completed
+          // or blanking its body via displayRetired.
+          silentVisibleTerminalFallback = true;
+          event = {
+            kind: 'terminal',
+            phase: event.phase,
+            ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+            ...(event.completedAtMs !== undefined ? { completedAtMs: event.completedAtMs } : {}),
+          };
+        } else {
+          if (!replyCardIsTerminal(record) || record.displayRetired) record.displayRetired = true;
+          event = {
+            kind: 'terminal',
+            phase: record.finalDelivered || event.silent ? 'completed' : 'ambiguous',
+            ...(record.finalDelivered || event.silent ? {} : { notice: event.notice }),
+            ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+            ...(event.completedAtMs !== undefined ? { completedAtMs: event.completedAtMs } : {}),
+          };
+        }
       }
       const terminal = replyCardIsTerminal(record) && !record.disconnected;
       record.updatedAtMs = Date.now();
@@ -264,8 +466,12 @@ export class TurnReplyCardStore {
       if (event.kind === 'progress' && (terminal || record.finalDelivered)) {
         throw new Error('This turn has finished; progress was not delivered');
       }
+      const allowBackgroundTools = event.kind === 'tools'
+        && event.allowWhileTerminal === true
+        && record.phase === 'completed'
+        && !record.displayRetired;
       if ((event.kind === 'final' && record.finalDelivered)
-        || (terminal && ['tools', 'phase', 'start'].includes(event.kind))) {
+        || (terminal && !allowBackgroundTools && ['tools', 'phase', 'start'].includes(event.kind))) {
         if (event.kind === 'final' && event.source === 'explicit' && record.finalText !== event.text) {
           throw new Error('This turn already delivered a different final answer');
         }
@@ -320,24 +526,70 @@ export class TurnReplyCardStore {
         }
         // A persisted terminal phase does not prove its provider PATCH was
         // acknowledged. Keep rendering it on retry without changing its facts.
-        if (!terminal || (record.displayRetired && (!displayRetirement || record.finalDelivered))) {
-          // Publish a retirement notice with its terminal edge under one lock.
-          // A duplicate retirement must never append progress after completion
-          // or turn an already-delivered answer into a missing-output warning.
-          if (!record.finalDelivered && event.notice?.trim() && record.progress.at(-1) !== event.notice) {
-            record.progress.push(event.notice);
-            record.activity.push({ kind: 'progress', id: `progress:${record.progress.length - 1}`, text: event.notice });
+        // Narrow reconciliation: historical fail-closed evidence proving that a
+        // completed silent turn actually owed a required reply and never sent
+        // it downgrades the record to failed. Deliberately tight — same card key
+        // already pins turn/dispatchAttempt, no final delivery evidence, and a
+        // silent completed record only — every other terminal keeps the
+        // idempotent gate below.
+        const silentFailureReconciliation = terminal
+          && record.phase === 'completed' && record.silentTurn === true
+          && event.phase === 'failed'
+          && !record.finalDelivered && !record.finalCard && !record.displayRetired;
+        const queuedCount = typeof event.unprocessedQueuedCount === 'number'
+          && Number.isInteger(event.unprocessedQueuedCount)
+          && event.unprocessedQueuedCount > 0
+          ? event.unprocessedQueuedCount
+          : undefined;
+        const queuedCountUpgrade = terminal
+          && (record.phase === 'failed' || record.phase === 'ambiguous')
+          && (event.phase === 'failed' || event.phase === 'ambiguous')
+          && queuedCount !== undefined
+          && queuedCount > (record.unprocessedQueuedCount ?? 0);
+        if (!terminal || silentFailureReconciliation || queuedCountUpgrade
+          || (record.displayRetired && (!displayRetirement || record.finalDelivered))) {
+          if (silentFailureReconciliation) {
+            record.phase = 'failed';
+            delete record.silentTurn;
+            if (queuedCount !== undefined) record.unprocessedQueuedCount = queuedCount;
+          } else if (queuedCountUpgrade) {
+            record.unprocessedQueuedCount = queuedCount;
+          } else {
+            // Publish a retirement notice with its terminal edge under one lock.
+            // A duplicate retirement must never append progress after completion
+            // or turn an already-delivered answer into a missing-output warning.
+            if (!record.finalDelivered && event.notice?.trim() && record.progress.at(-1) !== event.notice) {
+              record.progress.push(event.notice);
+              record.activity.push({ kind: 'progress', id: `progress:${record.progress.length - 1}`, text: event.notice });
+            }
+            record.phase = record.phase === 'stopping' && event.phase === 'completed' ? 'cancelled' : event.phase;
+            record.durationMs = event.durationMs;
+            record.completedAtMs = event.completedAtMs;
+            record.disconnected = event.disconnected;
+            // silentTurn is meaningful only while the persisted phase is
+            // completed: judge the persisted phase, not the event's (a stopping
+            // turn whose terminal arrives as completed is recorded as
+            // cancelled), and drop the marker on every non-completed outcome so
+            // a failed/cancelled card can never also read "no reply needed".
+            if (event.silent && record.phase === 'completed') record.silentTurn = true;
+            else if (record.phase !== 'completed') delete record.silentTurn;
+            if ((record.phase === 'failed' || record.phase === 'ambiguous') && queuedCount !== undefined) {
+              record.unprocessedQueuedCount = queuedCount;
+            } else if (record.phase !== 'failed' && record.phase !== 'ambiguous') {
+              delete record.unprocessedQueuedCount;
+            }
+            if ((!displayRetirement || silentVisibleTerminalFallback) && !recovering) delete record.displayRetired;
           }
-          record.phase = record.phase === 'stopping' && event.phase === 'completed' ? 'cancelled' : event.phase;
-          record.durationMs = event.durationMs;
-          record.completedAtMs = event.completedAtMs;
-          record.disconnected = event.disconnected;
-          if (!displayRetirement && !recovering) delete record.displayRetired;
         }
-      } else if (!terminal) {
+      } else if (!terminal || allowBackgroundTools) {
         if (event.kind === 'tools') {
           record.tools = event.tools;
-          const incoming = event.activity ?? event.tools.map(tool => ({ kind: 'tool' as const, id: tool.id }));
+          // The stored activity is the canonical, un-collapsed sequence: blank
+          // thinking is filtered at the edge, but segment dedupe happens only
+          // at render time. Merging by source id keeps an identical cumulative
+          // snapshot replay idempotent — a paragraph collapsed for display must
+          // not lose its id here and get resurrected by the next replay.
+          const incoming = collapseThinkingActivity(event.activity ?? event.tools.map(tool => ({ kind: 'tool' as const, id: tool.id })), false);
           const ids = new Set(record.activity.map(item => `${item.kind}:${item.id}`));
           for (const item of incoming) {
             if (!ids.has(`${item.kind}:${item.id}`)) record.activity.push(item);
@@ -357,6 +609,9 @@ export class TurnReplyCardStore {
       // pointing at an attachment containing the previous progress/answer.
       if (record.overflowMessageId && overflowText !== priorOverflowText) delete record.overflowMessageId;
       if (record.omitImages && record.finalCard) record.finalCard = omitReplyCardImages(record.finalCard);
+      // A recovered same-content pending PATCH carries a forced repair intent:
+      // preserve it even when the newly rendered body still equals lastCard.
+      if (recovering && record.pendingPatch?.content === record.lastCard) record.forceRepublish = true;
       // A pending payload belongs to the previous revision; never replay it
       // after newer state is persisted but rendering/attachment delivery fails.
       delete record.pendingPatch;
@@ -474,11 +729,13 @@ export class TurnReplyCardStore {
           this.write(key, record);
           record.messageId = await publish(record.pendingCreate.content, body => io.send(body, `brc_${this.id(key)}`));
           if (!record.messageId) throw new Error('Missing reply-card message ID');
+          const createdTarget = io.deliveredTarget?.();
+          if (createdTarget) record.deliveredTarget = createdTarget;
           record.lastCard = record.pendingCreate.content;
           delete record.pendingCreate;
           this.write(key, record);
         }
-        if (record.lastCard !== card || io.forcePatch) {
+        if (record.lastCard !== card || io.forcePatch || record.forceRepublish) {
           const messageId = record.messageId;
           record.pendingPatch = { content: card, final: !!record.finalCard && !(event.kind === 'terminal' && event.disconnected) };
           this.write(key, record);
@@ -487,6 +744,7 @@ export class TurnReplyCardStore {
         }
         delete record.pendingPatch;
         delete record.publishPending;
+        delete record.forceRepublish;
         delete record.recoveryHideFinal;
         if (record.finalCard && !(event.kind === 'terminal' && event.disconnected)) {
           record.finalDelivered = true;
@@ -505,6 +763,87 @@ export class TurnReplyCardStore {
         }
         throw error;
       }
+    }, { maxWaitMs: 60_000 });
+  }
+
+  /** 按 `settledReplyCardProcess` 处理一张已结束的卡：strip 重绘成不带执行过程区的版本，
+   * recall 撤回整张卡。资格在锁内重新判定（见 settledReplyCardProcessAction），中途出了
+   * 失败、提问等变化就不动；只重绘、撤回已有的卡，从不新建。撤回失败（超出撤回时限等）
+   * 退化为 strip。返回实际做了什么，没动返回 undefined。
+   * 按 recall 的短延迟排上（scheduledFor 为 recall）、锁内却已只该 strip（答复晚到了）时，不在短延迟点
+   * 收起：持锁返回 { deferMs, record }，不碰飞书，由调用方按普通延迟的剩余时间重排。 */
+  async settleProcess(key: TurnReplyCardKey, mode: SettledReplyCardProcessMode, io: {
+    beforeEffect(): void | Promise<void>;
+    render(record: TurnReplyCardRecord): string;
+    patch(messageId: string, content: string): Promise<void>;
+    recall(messageId: string): Promise<boolean>;
+    isWithdrawn(error: unknown): boolean;
+    oncall?: boolean | ((record: TurnReplyCardRecord) => boolean);
+    scheduledFor?: SettledReplyCardProcessAction;
+    delayMs?: number;
+    /** Re-read live bot settings after lock waiting (for example recall → keep). */
+    resolveSettings?(): { mode: SettledReplyCardProcessMode; delayMs: number };
+  }): Promise<SettledReplyCardProcessAction | { deferMs: number; record: TurnReplyCardRecord } | undefined> {
+    if (!this.read(key)) return undefined;
+    return withFileLock(this.path(key), async () => {
+      const record = this.read(key);
+      if (!record) return undefined;
+      const settings = io.resolveSettings?.();
+      const oncall = typeof io.oncall === 'function' ? io.oncall(record) : io.oncall;
+      let action = settledReplyCardProcessAction(record, settings?.mode ?? mode, { oncall });
+      if (!action) return undefined;
+      const delayMs = settings?.delayMs ?? io.delayMs;
+      if (io.scheduledFor === 'recall' && action !== 'recall' && delayMs !== undefined) {
+        const settledAt = record.completedAtMs ?? record.updatedAtMs ?? record.createdAtMs;
+        const remaining = settledAt + delayMs - Date.now();
+        if (remaining > 0) return { deferMs: remaining, record };
+      }
+      await io.beforeEffect();
+      // The handoff store has its own lock and may commit while an async transport
+      // gate waits. Recheck after that wait, immediately before any provider effect.
+      const oncallBeforeEffect = typeof io.oncall === 'function' ? io.oncall(record) : io.oncall;
+      if (oncallBeforeEffect) return undefined;
+      const messageId = record.messageId!;
+      const finishLocked = () => {
+        // 这次写入覆盖了此前未确认的重绘：它带的最终答复现在算已送达。
+        if (record.pendingPatch?.final) record.finalDelivered = true;
+        delete record.pendingPatch;
+        delete record.publishPending;
+        delete record.forceRepublish;
+        delete record.recoveryHideFinal;
+        record.updatedAtMs = Date.now();
+        this.write(key, record);
+      };
+      if (action === 'recall') {
+        let recalled = false;
+        try { recalled = await io.recall(messageId); } catch (error) {
+          if (!io.isWithdrawn(error)) throw error;
+          recalled = true;
+        }
+        if (recalled) {
+          record.withdrawn = true;
+          record.processSettled = 'recalled';
+          finishLocked();
+          return 'recall';
+        }
+        action = 'strip';
+      }
+      record.processStripped = true;
+      const card = io.render(record);
+      if (card !== record.lastCard) {
+        try { await io.patch(messageId, card); } catch (error) {
+          if (io.isWithdrawn(error)) {
+            record.withdrawn = true;
+            this.write(key, record);
+            throw new ReplyCardWithdrawnError();
+          }
+          throw error;
+        }
+        record.lastCard = card;
+      }
+      record.processSettled = 'stripped';
+      finishLocked();
+      return 'strip';
     }, { maxWaitMs: 60_000 });
   }
 
@@ -533,6 +872,7 @@ export class TurnReplyCardStore {
       }
       delete record.pendingPatch;
       delete record.publishPending;
+      delete record.forceRepublish;
       delete record.recoveryHideFinal;
       record.updatedAtMs = Date.now();
       this.write(key, record);

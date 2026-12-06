@@ -6,6 +6,7 @@ import { normalizeCodexProfile, scanCodexProfiles, validateCodexProfile, resolve
 import { parseBotConfigsFromText } from '../src/bot-registry.js';
 
 const dirs: string[] = [];
+const rootIgnoresWritePermissionBits = process.geteuid?.() === 0;
 afterEach(() => { vi.unstubAllEnvs(); dirs.splice(0).forEach(d => rmSync(d, { recursive: true, force: true })); });
 function fixture(version = '0.134.0', help = '--profile <PROFILE>') {
   const home = mkdtempSync(join(tmpdir(), 'codex-profiles-')); dirs.push(home);
@@ -55,7 +56,7 @@ describe('Codex profiles: bounded, target-local and non-executing scan', () => {
   it.each(['../secret', '/secret', 'a/b', 'a b', '-p x', 'x.config.toml', 'x\n', 'x'.repeat(129)])('rejects invalid name %j', name => {
     expect(() => normalizeCodexProfile(name)).toThrow('invalid_name');
   });
-  it('distinguishes empty, missing directory and denied access', async () => {
+  it.skipIf(rootIgnoresWritePermissionBits)('distinguishes empty, missing directory and denied access', async () => {
     const { home, cfg } = fixture();
     expect((await scanCodexProfiles(cfg)).status).toBe('empty');
     expect(await scanCodexProfiles(cfg, join(home, 'missing'))).toMatchObject({ status: 'scan_failed', error: 'not_found' });
@@ -76,6 +77,14 @@ describe('Codex profiles: bounded, target-local and non-executing scan', () => {
   });
   it('rejects RPC explicitly without changing eligibility or selecting another backend', async () => {
     expect(await scanCodexProfiles({ cliId: 'codex', backendType: 'tmux', codexRpcInput: true })).toMatchObject({ status: 'unsupported', error: 'unsupported_rpc' });
+    expect(await scanCodexProfiles({ cliId: 'codex', backendType: 'hc', codexRpcInput: true })).toMatchObject({ status: 'unsupported', error: 'unsupported_rpc' });
+  });
+  it('scans and validates the profile of an hc terminal launch like a tmux one', async () => {
+    const { home, cfg } = fixture();
+    writeFileSync(join(home, 'work.config.toml'), 'model="x"');
+    expect(await scanCodexProfiles({ ...cfg, backendType: 'hc' })).toMatchObject({ status: 'ok', candidates: [{ name: 'work', available: true }] });
+    expect(await validateCodexProfile({ ...cfg, backendType: 'hc' }, 'work')).toBe(home);
+    expect(await scanCodexProfiles({ ...cfg, backendType: 'zmx' })).toMatchObject({ status: 'unsupported', error: 'unsupported_launch' });
   });
   it.each([{ wrapperCli: 'do-not-execute --hooks' }, { sandbox: true }, { readIsolation: true }, { codexAuthSync: 'isolated' }, { cliId: 'claude-code' }, { cliPathOverride: '/arbitrary/wrapper' }, { startupCommands: ['export CODEX_HOME=/other'] }])('refuses unsupported launch without probing %j', async overrides => {
     const catalog = await scanCodexProfiles({ cliId: 'codex', ...overrides } as ProfileLaunch);

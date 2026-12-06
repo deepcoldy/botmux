@@ -4,13 +4,18 @@ import { expandHomePath } from '../utils/working-dir.js';
 import { logger } from '../utils/logger.js';
 import { readSchedulePreconditionFile } from './schedule-precondition-file.js';
 import { resolveSchedulePrecondition } from './schedule-precondition-store.js';
-import { scheduledWorkingDirSwapReason } from '../core/scheduler.js';
+import { recoverRuntimeTaskRootBinding, scheduledWorkingDirSwapReason } from '../core/scheduler.js';
 import {
   runSchedulePrecondition,
   SchedulePreconditionError,
 } from './schedule-precondition-runner.js';
 
-export type ScheduledTaskPreconditionOutcome = 'executed' | 'skipped';
+export type ScheduledTaskPreconditionOutcome = 'executed' | 'skipped' | 'deferred';
+
+/** What the model dispatch actually did. `deferred` means the run never
+ *  reached a session because a managed runtime handoff is still in progress;
+ *  the caller must keep the run parked instead of recording an execution. */
+export type ScheduledTaskDispatchResult = 'dispatched' | 'deferred' | void;
 
 export type ScheduledTaskPreconditionStatus =
   | 'none'
@@ -35,6 +40,8 @@ interface SchedulePreconditionGateDependencies {
   /** Defaults to the real authority-backed check even when a caller injects
    *  only the precondition stand-ins. */
   workingDirSwapReason?: typeof scheduledWorkingDirSwapReason;
+  /** Replays an exact pending root transition before resolving its sidecar. */
+  recoverRootBinding?: typeof recoverRuntimeTaskRootBinding;
 }
 
 const defaultDependencies: SchedulePreconditionGateDependencies = {
@@ -42,6 +49,7 @@ const defaultDependencies: SchedulePreconditionGateDependencies = {
   readFile: readSchedulePreconditionFile,
   run: runSchedulePrecondition,
   workingDirSwapReason: scheduledWorkingDirSwapReason,
+  recoverRootBinding: recoverRuntimeTaskRootBinding,
 };
 
 function resolvePreconditionWorkingDir(workingDir: string): string {
@@ -87,7 +95,7 @@ function observePreconditionSafely(
 export async function executeScheduledTaskWithPrecondition(
   task: ScheduledTask,
   effectiveAppId: string,
-  execute: (additionalPrompt?: string) => Promise<void>,
+  execute: (additionalPrompt?: string) => Promise<ScheduledTaskDispatchResult>,
   dependencies: SchedulePreconditionGateDependencies = defaultDependencies,
   observer?: ScheduledTaskPreconditionObserver,
 ): Promise<ScheduledTaskPreconditionOutcome> {
@@ -103,6 +111,7 @@ export async function executeScheduledTaskWithPrecondition(
   }
   let condition: ReturnType<typeof resolveSchedulePrecondition>;
   try {
+    (dependencies.recoverRootBinding ?? recoverRuntimeTaskRootBinding)(task, effectiveAppId);
     condition = dependencies.resolve(task, effectiveAppId);
   } catch (error) {
     observePreconditionSafely(task, observer, {
@@ -117,16 +126,14 @@ export async function executeScheduledTaskWithPrecondition(
       precondition: 'none',
       additionalPrompt: false,
     });
-    await execute();
-    return 'executed';
+    return (await execute()) === 'deferred' ? 'deferred' : 'executed';
   }
   if (!condition.enabled) {
     observePreconditionSafely(task, observer, {
       precondition: 'disabled',
       additionalPrompt: false,
     });
-    await execute();
-    return 'executed';
+    return (await execute()) === 'deferred' ? 'deferred' : 'executed';
   }
 
   let result: Awaited<ReturnType<typeof runSchedulePrecondition>>;
@@ -158,10 +165,8 @@ export async function executeScheduledTaskWithPrecondition(
     precondition: 'passed',
     additionalPrompt: result.additionalPrompt !== undefined,
   });
-  if (result.additionalPrompt === undefined) {
-    await execute();
-  } else {
-    await execute(result.additionalPrompt);
-  }
-  return 'executed';
+  const dispatched = result.additionalPrompt === undefined
+    ? await execute()
+    : await execute(result.additionalPrompt);
+  return dispatched === 'deferred' ? 'deferred' : 'executed';
 }

@@ -91,10 +91,27 @@ export interface WriteAuxiliaryStateInput {
   lease: SessionLease;
   expectedRevision: number | null;
   value: DurableJson;
+  /** 可选前置守护键（同一存储事务内校验该键仍处于 PROCESSING 且 runToken 匹配）。 */
+  guardKey?: string;
+  guardRunToken?: string;
 }
 
 export type WriteAuxiliaryStateResult =
   | { kind: 'written'; record: DurableAuxiliaryStateRecord }
+  | { kind: 'conflict'; current?: DurableAuxiliaryStateRecord }
+  | { kind: 'stale_lease' }
+  | { kind: 'fenced' };
+
+export interface DeleteAuxiliaryStateInput {
+  /** lease.sessionKey 必须与目标 state key 相同。 */
+  lease: SessionLease;
+  /** 仅当存储当前 revision 精确匹配时才删除，防止误删并发复活的新记录。 */
+  expectedRevision: number;
+}
+
+export type DeleteAuxiliaryStateResult =
+  | { kind: 'deleted' }
+  | { kind: 'not_found' }
   | { kind: 'conflict'; current?: DurableAuxiliaryStateRecord }
   | { kind: 'stale_lease' };
 
@@ -147,6 +164,9 @@ export type InboxClaimMutationResult =
   | { kind: 'applied'; claim?: InboxClaim }
   | { kind: 'stale' };
 
+export const DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND = 'lark-close-command' as const;
+export type DurableOutboxFifoLane = 'main' | typeof DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND;
+
 export interface DurableOutboxMessage {
   /** 调用方生成的稳定投递键。 */
   messageId: string;
@@ -155,6 +175,8 @@ export interface DurableOutboxMessage {
   visibleAt: number;
   /** 仅用于观测和幂等窗口；同 Session FIFO 必须由 store 的插入序号决定。 */
   createdAt: number;
+  /** 默认 main。FIFO 仅在相同 sessionKey + fifoLane 内生效；首次插入固定该属性。 */
+  fifoLane?: DurableOutboxFifoLane;
 }
 
 export type OutboxState =
@@ -192,6 +214,11 @@ export interface EnqueueOutboxInput {
 export interface ReserveOutboxInput {
   workerId: string;
   leaseDurationMs: number;
+  /**
+   * Only reserve rows whose payload belongs to this Lark application. Daemons
+   * of different bots share one store; omitted means any application.
+   */
+  larkAppId?: string;
 }
 
 export interface BeginOutboxAttemptInput {
@@ -211,6 +238,27 @@ export interface RetryOutboxAttemptInput {
 
 export interface MarkOutboxAmbiguousInput {
   attempt: OutboxAttempt;
+  error: string;
+}
+
+export interface ReserveAmbiguousOutboxInput {
+  workerId: string;
+  leaseDurationMs: number;
+  /** Leave a fresh ambiguous row alone so a delayed receipt of the same
+   * attempt can still settle it. */
+  minAmbiguousAgeMs: number;
+  /** Same as `ReserveOutboxInput.larkAppId`. */
+  larkAppId?: string;
+}
+
+export interface RequeueAmbiguousOutboxInput {
+  reservation: OutboxReservation;
+  error: string;
+}
+
+export interface AbandonAmbiguousOutboxInput {
+  reservation: OutboxReservation;
+  receipt: DurableJson;
   error: string;
 }
 
@@ -342,6 +390,11 @@ export type ReconcileControlOperationResult =
  * inbox claim 当作 session fencing token；control consumer 仍需单独验证 SessionLease。
  */
 export interface DurableSessionLeaseStore {
+  /** Current authoritative store time in Unix epoch milliseconds. Optional so old
+   * providers can be supported through a leaseUntil-derived time anchor. */
+  readStoreTime?(): Promise<number>;
+  /** Advisory only: return an unexpired lease using the store clock, without touching its epoch or TTL. */
+  readSessionLease?(sessionKey: string): Promise<SessionLease | undefined>;
   acquireSessionLease(input: AcquireSessionLeaseInput): Promise<SessionLeaseAcquisition>;
   renewSessionLease(input: RenewSessionLeaseInput): Promise<LeaseMutationResult>;
   releaseSessionLease(lease: SessionLease): Promise<LeaseMutationResult>;
@@ -349,20 +402,54 @@ export interface DurableSessionLeaseStore {
 
 export interface DurableSessionStateStore {
   readSession(sessionKey: string): Promise<DurableSessionRecord | undefined>;
-  /** 按稳定键分页读取 canonical 状态；可选以兼容旧 provider。 */
+  /** 按稳定键的 UTF-8 字节顺序分页读取 canonical 状态；可选以兼容旧 provider。 */
   listSessions?(input: {
     afterSessionKey?: string;
     limit: number;
-  }): Promise<{
+  } & DurableSessionListHints): Promise<{
     records: DurableSessionRecord[];
     nextSessionKey?: string;
   }>;
   writeSession(input: WriteSessionInput): Promise<WriteSessionResult>;
 }
 
+/**
+ * listSessions 的收窄提示，只为减少传输量：provider 可以照做，也可以忽略；
+ * 调用方拿到记录后必须按同样的规则自己再过滤一遍。
+ */
+export interface DurableSessionListHints {
+  /** 只要 `value.session.larkAppId` 等于它的记录。 */
+  larkAppId?: string;
+  /** 只要 `value.session.status` 等于它的记录。 */
+  status?: 'active' | 'closed';
+  /** 只要 `value.session.sessionId` 等于它的记录。 */
+  sessionId?: string;
+  /** 去掉信封里的准入、控制历史（`admissions`、`controls`、`control`），保留 `admission`。 */
+  omitHistory?: boolean;
+  /** ISO-8601 UTC；已关闭且 `session.closedAt` 早于它的不要。 */
+  closedSince?: string;
+  /** ISO-8601 UTC；只要已关闭且 `session.closedAt` 早于它的。 */
+  closedBefore?: string;
+}
+
 export interface DurableAuxiliaryStateStore {
   readAuxiliaryState(stateKey: string): Promise<DurableAuxiliaryStateRecord | undefined>;
+  /** 按稳定键前缀分页读取辅助状态；可选以兼容旧 provider。 */
+  listAuxiliaryStates?(input: {
+    prefix: string;
+    afterStateKey?: string;
+    limit: number;
+  }): Promise<{
+    records: DurableAuxiliaryStateRecord[];
+    nextStateKey?: string;
+  }>;
   writeAuxiliaryState(input: WriteAuxiliaryStateInput): Promise<WriteAuxiliaryStateResult>;
+  /**
+   * 按租约与 revision CAS 安全删除辅助状态；可选以兼容旧 provider。
+   * 实现必须保证同一 stateKey 删除后重建时不会复用历史 revision（revision 单调递增），
+   * 以防止过期 GC 持有旧 expectedRevision 误删新 incarnation（ABA）。
+   */
+  deleteAuxiliaryState?(input: DeleteAuxiliaryStateInput): Promise<DeleteAuxiliaryStateResult>;
 }
 
 export interface DurableInboxStore {
@@ -371,6 +458,10 @@ export interface DurableInboxStore {
   renewInboxClaim(input: RenewInboxClaimInput): Promise<InboxClaimMutationResult>;
   completeInboxClaim(claim: InboxClaim): Promise<InboxClaimMutationResult>;
   retryInboxClaim(input: RetryInboxClaimInput): Promise<InboxClaimMutationResult>;
+  /** The ordering key a stored row was enqueued with (`null` for a barrier row),
+   *  or `undefined` when there is no such row. Optional: a store without it
+   *  leaves every row that needs it a barrier. */
+  readInboxOrderingKey?(eventId: string): Promise<{ orderingKey: string | null } | undefined>;
 }
 
 export interface DurableFencedInboxStore extends DurableInboxStore {
@@ -391,6 +482,16 @@ export interface DurableOutboxStore {
   retryOutboxAttempt(input: RetryOutboxAttemptInput): Promise<OutboxMutationResult>;
   /** 只有当前 attempting attempt 可以进入 ambiguous。 */
   markOutboxAmbiguous(input: MarkOutboxAmbiguousInput): Promise<OutboxMutationResult>;
+  /**
+   * 原地认领最早的、位于本 Session 队首且已过 minAmbiguousAgeMs 的 ambiguous 行。
+   * 行保持 ambiguous，只写认领字段：认领者在作出决定前崩溃时，行在认领到期后仍是 ambiguous，
+   * 普通 FIFO 不会把它当 pending 盲目重投。可选以兼容旧 provider。
+   */
+  reserveAmbiguousOutbox?(input: ReserveAmbiguousOutboxInput): Promise<OutboxReservation | undefined>;
+  /** 调用方能证明目标端幂等（同一 provider UUID 仍在去重窗口内，或 PATCH 本身幂等）时，把认领的行放回 pending 再投。 */
+  requeueAmbiguousOutbox?(input: RequeueAmbiguousOutboxInput): Promise<OutboxMutationResult>;
+  /** 无法安全再投时，把认领的行以带 abandoned receipt 的 delivered 终态收尾，放行后续行。 */
+  abandonAmbiguousOutbox?(input: AbandonAmbiguousOutboxInput): Promise<OutboxMutationResult>;
   readOutbox(messageId: string): Promise<DurableOutboxRecord | undefined>;
 }
 

@@ -11,11 +11,16 @@ import { stripAnsiScreenText } from './idle-detector.js';
  *  - `isFlushing`     — a drain loop is already running; let it pick this up.
  *  - type-ahead       — the adapter (Codex/CoCo/Claude/antigravity) can accept
  *                       input while BUSY: the TUI parks it, or steers it into
- *                       the active turn. Antigravity's Queue waits for the turn
+ *                       the active turn (Claude Code 2.1+ may absorb it into
+ *                       the running turn too). Antigravity's Queue waits for the turn
  *                       to end; Send Immediately forwards without cancelling
  *                       the current tool. That Enter is unsafe on agy's
  *                       permission dialog, so the policy drops type-ahead when
- *                       the bot disables the approval bypass.
+ *                       the bot disables the approval bypass. Callers pass
+ *                       `supportsTypeAhead` false for an input that must start
+ *                       its own turn (`queueAfterActiveTurn`: group serial input,
+ *                       schedules, bot→bot without `@steer`), so it waits for
+ *                       `isPromptReady`.
  *
  * The catch the type-ahead case must respect: parking only works once the TUI
  * is actually up. During STARTUP (and tmux re-attach) the input box doesn't
@@ -38,8 +43,13 @@ export function shouldWriteNow(state: {
   startupComplete?: boolean;
   /** A stale Codex App runner must not receive normal or type-ahead input. */
   holdForRunnerReload?: boolean;
+  /** Pi's native session_start submit-ready proof has not arrived yet: its
+   *  editor exists, but handleStartupSubmit() would restore the text instead of
+   *  submitting it (see adapters/cli/pi-submit-ready.ts). */
+  holdForPiSubmitReady?: boolean;
 }): boolean {
   if (state.holdForRunnerReload) return false;
+  if (state.holdForPiSubmitReady) return false;
   if (state.isPromptReady || state.isFlushing) return true;
   // Type-ahead is only safe after the TUI has booted at least once.
   return state.supportsTypeAhead && (!state.awaitingFirstPrompt || state.startupComplete === true);

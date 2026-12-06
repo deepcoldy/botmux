@@ -1,8 +1,9 @@
 import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import type { CliId } from '../adapters/cli/types.js';
 import { botHomePath } from '../adapters/cli/read-isolation.js';
+import { assistantUserHome, isValidAssistantOpenId } from '../core/assistant-mode.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import { expandHome } from '../core/working-dir.js';
 import { findCodexRolloutBySessionId, findCodexSessionIdByBotmuxSessionId, rolloutHeaderCheck } from './codex-transcript.js';
@@ -13,14 +14,28 @@ import { scratchViewPath, persistedScratchMappings, type ScratchPathMapping } fr
 import { cocoEventsPathForSession } from './coco-transcript.js';
 import { findCursorTranscriptByChatId } from './cursor-transcript.js';
 import { resolveAntigravityTranscriptPath } from './antigravity-transcript.js';
+import { antigravitySessionStateDir } from './antigravity-acp-state.js';
 import { findTraexRolloutBySessionId, findTraexSessionIdByBotmuxSessionId } from './traex-transcript.js';
-import { findPiTranscriptBySessionId } from './pi-transcript.js';
+import { findPiTranscriptBySessionId, piPreviousTranscriptDir } from './pi-transcript.js';
 import { findGrokUpdatesBySessionId } from './grok-transcript.js';
 import { findKimiWireBySessionId, findKimiWireForBotmuxSession, kimiSessionIndexStamp } from './kimi-transcript.js';
 import { isKimiSessionId } from '../adapters/cli/kimi-session.js';
 import { minimaxDataDirForBot } from './minimax-paths.js';
+import { atomcodeDataDir } from './atomcode-models.js';
+import {
+  __resetAtomcodeUsageCacheForTest,
+  findAtomcodeSessionIndexPath,
+  normalizeAtomcodeNativeSessionId,
+} from './atomcode-usage.js';
+import {
+  __resetQoderUsageCacheForTest,
+  defaultQoderConfigDir,
+  findQoderSessionJsonlPath,
+  normalizeQoderSessionId,
+} from './qoder-usage.js';
 import { getBot } from '../bot-registry.js';
-import { botOneShotEnv } from '../core/session-env-resolve.js';
+import { botOneShotEnv, resolveSessionEnv } from '../core/session-env-resolve.js';
+import { botInjectedEnv, buildSessionChildEnv } from '../core/env-policy.js';
 
 /** Kimi path hits are re-validated after this long (see the `kimi` case). */
 const KIMI_PATH_HIT_TTL_MS = 30_000;
@@ -32,13 +47,39 @@ export function kimiEnvForBot(larkAppId?: string): NodeJS.ProcessEnv {
   try { return botOneShotEnv(process.env, getBot(larkAppId).config); } catch { return process.env; }
 }
 
-export type TranscriptKind = 'claude' | 'codex' | 'coco' | 'cursor' | 'traex' | 'pi' | 'grok' | 'kimi' | 'antigravity' | 'minimax';
+/** The env a session's CLI launch uses to resolve its data/config dir
+ *  (AtomCode `--data-dir`, Qoder `QODER_CONFIG_DIR`). A `/cli` selection (or
+ *  native instance binding) skips the bot's env.set, while removals still
+ *  apply. With no persisted launch facts, retain the bot-level one-shot
+ *  fallback used by model probes and orphaned/legacy session lookups. */
+function sessionCliEnv(sessionId: string, larkAppId?: string): NodeJS.ProcessEnv {
+  if (!larkAppId) return process.env;
+  try {
+    const bot = getBot(larkAppId).config;
+    let session;
+    try { session = getSession(sessionId); } catch { return botOneShotEnv(process.env, bot); }
+    if (!session) return botOneShotEnv(process.env, bot);
+    const resolved = resolveSessionEnv({
+      bot,
+      backendType: session.backendType ?? bot.backendType ?? 'pty',
+      skipBotSet: !!(session.cliLaunchSnapshot || session.cliInstanceBinding),
+    });
+    return {
+      ...buildSessionChildEnv(process.env, bot.envPolicy, resolved.envUnset),
+      ...botInjectedEnv(resolved.env, bot.envPolicy),
+    };
+  } catch { return process.env; }
+}
+
+export type TranscriptKind = 'claude' | 'codex' | 'coco' | 'cursor' | 'traex' | 'pi' | 'grok' | 'kimi' | 'antigravity' | 'minimax' | 'atomcode' | 'qoder-jsonl';
 
 export interface TranscriptPathQuery {
   cliId?: CliId | 'unknown';
   sessionId: string;
   cliSessionId?: string;
   cwd?: string;
+  /** Host-side TraeX profile for the selected worker, when it differs from the daemon. */
+  traeHome?: string;
   /** Owning bot's Lark app id. Enables the BOT_HOME fallback for sandboxed
    *  (CLI-data-redirected) bots whose transcripts live under
    *  `<botmuxHome>/bots/<appId>/claude` instead of the global data dir. */
@@ -104,6 +145,8 @@ const CODEX_PATH_HIT_TTL_MS = 5_000;
 
 export function __resetTranscriptResolverCacheForTest(): void {
   sessionPathCache.clear();
+  __resetAtomcodeUsageCacheForTest();
+  __resetQoderUsageCacheForTest();
 }
 
 /** Memoize a transcript-path lookup. `hitTtlMs === null` means a found path
@@ -239,7 +282,7 @@ function claudeForkDataDir(cliId: 'seed' | 'relay'): string {
  * (sandbox × adapter capability × wrapper), which could drift from the worker. */
 function botHomeCliDataDir(
   larkAppId: string | undefined,
-  cliDirName: 'claude' | 'codex',
+  cliDirName: 'claude' | 'codex' | 'atomcode' | 'qoder',
 ): string | null {
   if (!larkAppId) return null;
   const sessionDataDir = process.env.SESSION_DATA_DIR;
@@ -255,6 +298,56 @@ function botHomeCliDataDir(
   } catch {
     return null; // unsafe app id — never build a path from it
   }
+}
+
+/** Resolve one CLI data root redirected beneath a personal-assistant owner's
+ *  USER_HOME (`<BOT_HOME>/users/<open_id>/<cliDirName>`). Every intermediate
+ *  directory component is lstat-checked without following symlinks. */
+function assistantBotHomeCliDataDir(
+  larkAppId: string | undefined,
+  assistantOwnerOpenId: string | undefined,
+  cliDirName: 'claude' | 'codex' | 'atomcode' | 'qoder',
+): string | null {
+  if (!larkAppId || !isValidAssistantOpenId(assistantOwnerOpenId)) return null;
+  const sessionDataDir = process.env.SESSION_DATA_DIR;
+  if (!sessionDataDir) return null;
+  try {
+    const botHome = botHomePath(dirname(sessionDataDir), larkAppId);
+    const usersDir = join(botHome, 'users');
+    const userHome = assistantUserHome(botHome, assistantOwnerOpenId);
+    const cliDataDir = join(userHome, cliDirName);
+    if (
+      !isDirectoryNoFollow(botHome)
+      || !isDirectoryNoFollow(usersDir)
+      || !isDirectoryNoFollow(userHome)
+      || !isDirectoryNoFollow(cliDataDir)
+    ) {
+      return null;
+    }
+    return cliDataDir;
+  } catch {
+    return null;
+  }
+}
+
+function atomcodeIndexInRoot(
+  dataDir: string,
+  nativeId: string,
+  cwd: string | undefined,
+  fresh: boolean | undefined,
+  scope: 'primary' | 'bot-home',
+): string | null {
+  const root = scope === 'bot-home' ? resolve(dataDir) : join(dataDir, 'sessions');
+  const key = `atomcode:${scope}:${dataDir}:${nativeId}:${cwd ?? ''}`;
+  const lookup = () => findAtomcodeSessionIndexPath(dataDir, nativeId, cwd);
+  const validMtime = (candidate: string | null) => noFollowRegularFileMtime(root, candidate);
+  let path = cachedTranscriptPathLookup(key, null, lookup, { retryMiss: fresh, refreshHit: fresh });
+  let mtime = validMtime(path);
+  if (path && mtime === null) {
+    path = cachedTranscriptPathLookup(key, null, lookup, { refreshHit: true, retryMiss: true });
+    mtime = validMtime(path);
+  }
+  return mtime === null ? null : path;
 }
 
 /** The root of the CLI-writable tree `path` runs through, if any: for a
@@ -419,7 +512,7 @@ function codexRolloutInHome(
  *  surface usage, so UI should hide usage-display options for it rather than
  *  offer a control that is always empty. */
 const USAGE_RESOLVABLE_CLI_IDS: ReadonlySet<string> = new Set([
-  'claude-code', 'aiden', 'seed', 'relay', 'codex', 'coco', 'cursor', 'traex', 'pi', 'grok', 'kimi', 'antigravity', 'minimax',
+  'claude-code', 'aiden', 'seed', 'relay', 'codex', 'coco', 'cursor', 'traex', 'pi', 'grok', 'kimi', 'antigravity', 'minimax', 'atomcode', 'qodercli',
   // ZCode reports usage from its own ledger (services/zcode-usage.ts), not a transcript.
   'zcode',
 ]);
@@ -455,6 +548,36 @@ function sessionScratchMappings(q: TranscriptPathQuery): ScratchPathMapping[] | 
   }
 }
 
+/**
+ * Resolve the AtomCode data root a LOCAL `atomcode resume <id>` must use.
+ * Reuses the daemon's actual host/BOT_HOME/assistant transcript selection so
+ * closed cards and local-terminal resume cannot silently fall back to the
+ * operator's host home after a session was redirected. Always refreshes the
+ * candidate so a sandbox flip cannot leave the command pinned to a stale root.
+ * When launch facts supply `isolatedDataDir`, that root is authoritative: a
+ * newer/stale host copy must never pull a frozen sandbox session out of its
+ * BOT_HOME. Scratch sessions return null: their merged view is not portable.
+ */
+export function resolveAtomcodeDataDirForLocalResume(
+  q: TranscriptPathQuery,
+  isolatedDataDir?: string,
+): string | null {
+  if (q.cliId !== 'atomcode') return null;
+  const nativeId = normalizeAtomcodeNativeSessionId(q.cliSessionId);
+  if (!nativeId) return null;
+  if (isolatedDataDir) {
+    const dataDir = resolve(isolatedDataDir);
+    try { return realpathSync(dataDir); } catch { return dataDir; }
+  }
+  if (sessionScratchMappings(q)) return null;
+  const resolved = resolveSessionTranscriptPath({ ...q, fresh: true });
+  if (!resolved || basename(resolved.path) !== `${nativeId}.index`) return null;
+  const sessionsDir = dirname(dirname(resolved.path));
+  if (basename(sessionsDir) !== 'sessions') return null;
+  const dataDir = dirname(sessionsDir);
+  try { return realpathSync(dataDir); } catch { return dataDir; }
+}
+
 export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTranscriptPath | null {
   const sid = q.cliSessionId || q.sessionId;
   // Scratch: every host-derived root below is read through the per-session
@@ -466,6 +589,104 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
     case 'minimax': {
       const path = join(v(minimaxDataDirForBot(q.larkAppId)), 'v2', 'sqlite', 'runtime-state.sqlite');
       return existsSync(path) ? { path, kind: 'minimax' } : null;
+    }
+    case 'atomcode': {
+      const nativeId = normalizeAtomcodeNativeSessionId(q.cliSessionId);
+      if (!nativeId) return null;
+      // Scratch uses the NATIVE AtomCode home inside the COW view (no BOT_HOME
+      // redirect); scanning a host-real BOT_HOME could only surface a stale
+      // index, so skip it.
+      let assistantOwner: string | undefined;
+      if (!svMappings) {
+        let session: ReturnType<typeof getSession>;
+        try { session = getSession(q.sessionId); } catch { session = undefined; }
+        if (session?.assistantOwnerOpenId && (!q.larkAppId || q.larkAppId === session.larkAppId)) {
+          assistantOwner = session.assistantOwnerOpenId;
+        }
+      }
+      // Personal assistant sessions strictly require oncall BOT_HOME/users/<owner>
+      // isolation and can never legally reside in host ~/.atomcode: never probe
+      // host primaryDataDir when assistantOwner is set.
+      let path: string | null;
+      if (assistantOwner) {
+        const ownerDir = assistantBotHomeCliDataDir(q.larkAppId, assistantOwner, 'atomcode');
+        const resolvedOwnerDir = ownerDir ? resolve(ownerDir) : null;
+        path = resolvedOwnerDir
+          ? atomcodeIndexInRoot(resolvedOwnerDir, nativeId, q.cwd, q.fresh, 'bot-home')
+          : null;
+      } else {
+        const primaryDataDir = v(atomcodeDataDir(sessionCliEnv(q.sessionId, q.larkAppId)));
+        const primarySessionsRoot = join(primaryDataDir, 'sessions');
+        const scratchCwd = svMappings && q.cwd ? v(q.cwd) : q.cwd;
+        const primaryPath = atomcodeIndexInRoot(primaryDataDir, nativeId, scratchCwd, q.fresh, 'primary');
+        const botHomeDir = svMappings ? null : botHomeCliDataDir(q.larkAppId, 'atomcode');
+        const resolvedBotHomeDir = botHomeDir ? resolve(botHomeDir) : null;
+        const botHomePathCandidate = resolvedBotHomeDir
+          ? atomcodeIndexInRoot(resolvedBotHomeDir, nativeId, q.cwd, q.fresh, 'bot-home')
+          : null;
+        path = newerFile(
+          primaryPath,
+          botHomePathCandidate,
+          candidate => noFollowRegularFileMtime(primarySessionsRoot, candidate),
+          candidate => resolvedBotHomeDir
+            ? noFollowRegularFileMtime(resolvedBotHomeDir, candidate)
+            : null,
+        );
+      }
+      if (!path) return null;
+      const writableTreeRoot = claudeWritableTreeRoot(path, svMappings, q.larkAppId);
+      return { path, kind: 'atomcode', ...(writableTreeRoot ? { writableTreeRoot } : {}) };
+    }
+    case 'qodercli': {
+      const rawQoderSid = typeof q.cliSessionId === 'string' && q.cliSessionId.trim()
+        ? q.cliSessionId
+        : q.sessionId;
+      const qoderSid = normalizeQoderSessionId(rawQoderSid);
+      if (!qoderSid) return null;
+      let assistantOwner: string | undefined;
+      if (!svMappings) {
+        let session: ReturnType<typeof getSession>;
+        try { session = getSession(q.sessionId); } catch { session = undefined; }
+        if (session?.assistantOwnerOpenId && (!q.larkAppId || q.larkAppId === session.larkAppId)) {
+          assistantOwner = session.assistantOwnerOpenId;
+        }
+      }
+      let path: string | null;
+      if (assistantOwner) {
+        const ownerDir = assistantBotHomeCliDataDir(q.larkAppId, assistantOwner, 'qoder');
+        const ownerCandidate = ownerDir
+          ? findQoderSessionJsonlPath(ownerDir, qoderSid, q.cwd, { fresh: q.fresh })
+          : null;
+        path = ownerDir && noFollowRegularFileMtime(ownerDir, ownerCandidate) !== null
+          ? ownerCandidate
+          : null;
+      } else {
+        // The worker forks at the session cwd; a relative QODER_CONFIG_DIR
+        // must resolve there even while this daemon runs from another cwd.
+        const primaryConfigDir = defaultQoderConfigDir(sessionCliEnv(q.sessionId, q.larkAppId), q.cwd);
+        const isLinuxRootOverlay = svMappings?.some(m => m.from === '/');
+        const lookupCwd = svMappings && q.cwd && !isLinuxRootOverlay ? v(q.cwd) : q.cwd;
+        const globalRoot = svMappings ? v(primaryConfigDir) : primaryConfigDir;
+        const globalPath = findQoderSessionJsonlPath(globalRoot, qoderSid, lookupCwd, { fresh: q.fresh });
+        const scratchRoot = svMappings && globalPath
+          ? claudeWritableTreeRoot(globalPath, svMappings, undefined)
+          : undefined;
+        const botHomeDir = svMappings ? null : botHomeCliDataDir(q.larkAppId, 'qoder');
+        const botHomeCandidate = botHomeDir
+          ? findQoderSessionJsonlPath(botHomeDir, qoderSid, q.cwd, { fresh: q.fresh })
+          : null;
+        path = newerFile(
+          globalPath,
+          botHomeCandidate,
+          candidate => scratchRoot
+            ? noFollowRegularFileMtime(scratchRoot, candidate)
+            : regularFileMtime(candidate),
+          candidate => botHomeDir ? noFollowRegularFileMtime(botHomeDir, candidate) : null,
+        );
+      }
+      if (!path) return null;
+      const writableTreeRoot = claudeWritableTreeRoot(path, svMappings, q.larkAppId);
+      return { path, kind: 'qoder-jsonl', ...(writableTreeRoot ? { writableTreeRoot } : {}) };
     }
     case 'claude-code': {
       // A session launched on a config profile (`cliConfigDir`, frozen on the
@@ -545,12 +766,13 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       return path ? { path, kind: 'cursor' } : null;
     }
     case 'traex': {
-      const path = cachedTranscriptPathLookup(`traex:${q.sessionId}:${q.cliSessionId ?? ''}`, null, () => {
+      const path = cachedTranscriptPathLookup(`traex:${q.sessionId}:${q.cliSessionId ?? ''}:${q.traeHome ?? ''}`, null, () => {
         const mappedSid = q.cliSessionId
           ? undefined
           : findTraexSessionIdByBotmuxSessionId(q.sessionId);
         const traexSid = q.cliSessionId || mappedSid || q.sessionId;
-        return foundWrap(findTraexRolloutBySessionId(traexSid), v);
+        const rollout = findTraexRolloutBySessionId(traexSid, q.traeHome && v(q.traeHome));
+        return q.traeHome ? rollout ?? null : foundWrap(rollout, v);
       }, { retryMiss: q.fresh, refreshHit: q.fresh });
       return path ? { path, kind: 'traex' } : null;
     }
@@ -590,7 +812,9 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       return path ? { path, kind: 'kimi' } : null;
     }
     case 'pi': {
-      const path = cachedTranscriptPathLookup(`pi:${sid}:${q.cwd ?? ''}`, null, () => foundWrap(findPiTranscriptBySessionId(sid, q.cwd), v), { retryMiss: q.fresh });
+      const nativeDir = piPreviousTranscriptDir(config.session.dataDir, q.sessionId);
+      const path = cachedTranscriptPathLookup(`pi:${sid}:${q.cwd ?? ''}:${nativeDir ?? ''}`, null,
+        () => foundWrap(findPiTranscriptBySessionId(sid, q.cwd, undefined, nativeDir), v), { retryMiss: q.fresh });
       return path ? { path, kind: 'pi' } : null;
     }
     case 'antigravity': {
@@ -599,7 +823,9 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       // per-session scratch overlay like every other host-derived root; the
       // untruncated transcript_full.jsonl wins over the compact log, and the
       // existence check keeps the null-when-absent contract every branch honors.
-      const p = resolveAntigravityTranscriptPath(q.cliSessionId, { mapPath: v });
+      const p = resolveAntigravityTranscriptPath(q.cliSessionId, {
+        brainDir: join(antigravitySessionStateDir(q.sessionId, undefined, v), 'brain'), mapPath: v,
+      });
       return p ? { path: p, kind: 'antigravity' } : null;
     }
     default:

@@ -23,6 +23,7 @@ export const MAX_TRUSTED_DELIVERY_FILE_BYTES = 8 * 1024 * 1024;
 export const MAX_TRUSTED_DELIVERY_TOTAL_BYTES = 16 * 1024 * 1024;
 
 export interface TrustedResultDeliveryFile {
+  /** Logical display/reference name; never used to resolve the source path. */
   name: string;
   /** Host-owned in-memory snapshot. Never serialized back to the plugin/model. */
   data: Buffer;
@@ -35,12 +36,15 @@ export interface TrustedResultDelivery {
   markdown?: string;
   files?: TrustedResultDeliveryFile[];
   responseKind?: 'final' | 'auxiliary';
+  /** Opt-in opaque result delivery. The host protects subsequent IM reads. */
+  readPolicy?: 'receipt-only';
 }
 
 export interface TrustedResultDeliveryReceipt {
   delivered: true;
   deliveryId: string;
   fileCount: number;
+  messageIds?: string[];
 }
 
 /** Resolve host-delivery Markdown before the callback that creates a durable
@@ -119,6 +123,28 @@ function assertNoSymlinkPath(root: string, target: string): void {
     cursor = join(cursor, part);
     if (lstatSync(cursor).isSymbolicLink()) throw new Error('invalid_host_delivery_file_type');
   }
+}
+
+function deliveryFileName(value: unknown, sourcePath: string): string {
+  if (value !== undefined) {
+    // Preserve exact logical names so Markdown references still match after
+    // staging. Reject unsafe aliases rather than silently changing identity.
+    // Both path separators are forbidden regardless of the host platform.
+    if (typeof value !== 'string' || !value || value !== value.trim()
+      || value.length > 180 || Buffer.byteLength(value, 'utf8') > 255
+      || value === '.' || value === '..' || value.endsWith('.')
+      || /[<>:"/\\|?*\p{Cc}\p{Cf}]/u.test(value)) {
+      throw new Error('invalid_host_delivery_file_name');
+    }
+    return value;
+  }
+  // Older plugins send only a physical path. Keep their existing display name.
+  const rawName = basename(sourcePath);
+  const extension = extname(rawName).replace(/[^A-Za-z0-9.]/g, '');
+  const safeBase = basename(rawName, extname(rawName))
+    .slice(0, Math.max(1, 180 - extension.length))
+    .replace(/[^A-Za-z0-9._-]/g, '_') || 'attachment';
+  return `${safeBase}${extension}`;
 }
 
 /** Serializes the complete host-delivery transaction, including the daemon's
@@ -209,6 +235,9 @@ export function parseTrustedResultDelivery(
     throw new Error('invalid_host_delivery_markdown');
   }
   const responseKind = value.responseKind;
+  if (value.readPolicy !== undefined && value.readPolicy !== 'receipt-only') {
+    throw new Error('invalid_host_delivery_read_policy');
+  }
   if (responseKind !== undefined && responseKind !== 'final' && responseKind !== 'auxiliary') {
     throw new Error('invalid_host_delivery_response_kind');
   }
@@ -241,12 +270,7 @@ export function parseTrustedResultDelivery(
         if (stat.size > MAX_TRUSTED_DELIVERY_FILE_BYTES) throw new Error('host_delivery_file_too_large');
         totalBytes += stat.size;
         if (totalBytes > MAX_TRUSTED_DELIVERY_TOTAL_BYTES) throw new Error('host_delivery_files_too_large');
-        const rawName = basename(filePath);
-        const extension = extname(rawName).replace(/[^A-Za-z0-9.]/g, '');
-        const safeBase = basename(rawName, extname(rawName))
-          .slice(0, Math.max(1, 180 - extension.length))
-          .replace(/[^A-Za-z0-9._-]/g, '_') || 'attachment';
-        const safeName = `${safeBase}${extension}`;
+        const safeName = deliveryFileName(raw.name, filePath);
         opened.push({ fd, path: filePath, name: safeName, size: stat.size });
       } catch (error) {
         closeSync(fd);
@@ -265,6 +289,7 @@ export function parseTrustedResultDelivery(
         }),
       } : {}),
       ...(responseKind ? { responseKind } : {}),
+      ...(value.readPolicy === 'receipt-only' ? { readPolicy: 'receipt-only' as const } : {}),
     };
   } finally {
     for (const file of opened) {

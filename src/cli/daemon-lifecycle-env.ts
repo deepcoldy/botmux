@@ -82,6 +82,16 @@ export const DAEMON_ENV_KEYS = [
   'BOTMUX_COORDINATION_PROVIDER_ARGS_JSON',
   'BOTMUX_COORDINATION_PROVIDER_HANDSHAKE_TIMEOUT_MS',
   'BOTMUX_COORDINATION_PROVIDER_REQUEST_TIMEOUT_MS',
+  // Provider-neutral durable replica pool controls (non-secret; active only in primary mode).
+  'BOTMUX_REPLICA_ID',
+  'BOTMUX_REPLICA_POOL_ENABLED',
+  'BOTMUX_REPLICA_HEARTBEAT_MS',
+  'BOTMUX_REPLICA_TTL_MS',
+  'BOTMUX_REPLICA_MAX_SESSIONS',
+  'BOTMUX_REPLICA_LOAD_SKEW_THRESHOLD',
+  'BOTMUX_REPLICA_NODE_RETENTION_MS',
+  'BOTMUX_REPLICA_CONTROL_RETENTION_MS',
+  'BOTMUX_REPLICA_GC_INTERVAL_MS',
   'BOTMUX_FORWARD_FOLLOWUP_WAIT_MS',
   // Per-step sender display-name lookup budget. Must ride the file snapshot:
   // unlike a shell start, a restart issued from inside a session (or a
@@ -99,6 +109,14 @@ export const DAEMON_ENV_KEYS = [
   // ignored on those restarts and deleting the key can never restore the 60s
   // default.
   'BOTMUX_WORKTREE_CREATE_TIMEOUT_MS',
+  // Bot↔Bot mention-loop breaker cap consumed by src/services/bot-loop-breaker.ts
+  // (resolveBotLoopLimit; default 6, valid integer 1..1000). Same file-authority
+  // requirement as the budgets above: the breaker runs inside the daemon and a
+  // restart issued from a session inherits the old daemon's value while the
+  // daemon's dotenv load never overrides an inherited key. Without this entry an
+  // edited ~/.botmux/.env value is ignored on that restart path and deleting the
+  // key can never restore the default cap.
+  'BOTMUX_BOT_LOOP_LIMIT',
   // Extra source addresses accepted by the local-peer ring of the internal
   // HMAC endpoints (utils/loopback-peers.ts): hosts whose kernel reports a
   // same-machine loopback peer as a LAN IP. Consumed by both the daemons
@@ -118,6 +136,14 @@ export const DAEMON_ENV_KEYS = [
   // The CLI, which is the side that spawns merlin-cli, has no dotenv step at
   // all and reads the key straight from ~/.botmux/.env instead.
   'BOTMUX_DEVBOX_AUTO_EXPORT',
+  // Opt-in preview-card action handler and session-close cleanup hooks
+  // (src/features/preview-card/). Both values are absolute, non-secret
+  // executable paths consumed inside the bot daemons. Without this entry an
+  // edited path in ~/.botmux/.env is ignored by a restart issued from inside a
+  // session (the pane wrapper inherits the old env and the dotenv load never
+  // overrides inherited keys), and deleting the key cannot restore unset.
+  'BOTMUX_PREVIEW_ACTION_HOOK',
+  'BOTMUX_ON_SESSION_CLOSE_HOOK',
 ] as const;
 
 export type DaemonEnvKey = (typeof DAEMON_ENV_KEYS)[number];
@@ -134,10 +160,16 @@ export type DaemonEnvKey = (typeof DAEMON_ENV_KEYS)[number];
  * indistinguishable from an absent one — except for the terminal and dashboard
  * bind hosts, whose historical defaults are applied here.
  */
+export interface ResolveDaemonEnvOptions {
+  /** Fallback bind host for Dashboard when neither env nor `.env` specifies `BOTMUX_DASHBOARD_HOST`. */
+  defaultDashboardHost?: string;
+}
+
 export function resolveDaemonEnv(
   inheritedEnv: NodeJS.ProcessEnv,
   envFileText?: string,
   refreshPersistedEnv = Boolean(inheritedEnv.BOTMUX_SESSION_ID?.trim()),
+  options?: ResolveDaemonEnvOptions,
 ): Record<DaemonEnvKey, string> {
   const fileEnv = envFileText === undefined ? {} : parse(envFileText);
   const companionKeys = new Set<DaemonEnvKey>([
@@ -175,6 +207,6 @@ export function resolveDaemonEnv(
       ?? fileEnv.BOTMUX_WORKER_HOST;
   resolved.BOTMUX_WORKER_HTTP_HOST = workerHost?.trim() || '0.0.0.0';
   resolved.BOTMUX_WORKER_HOST = '';
-  resolved.BOTMUX_DASHBOARD_HOST ||= '0.0.0.0';
+  resolved.BOTMUX_DASHBOARD_HOST ||= options?.defaultDashboardHost?.trim() || '0.0.0.0';
   return resolved;
 }

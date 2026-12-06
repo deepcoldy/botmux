@@ -16,8 +16,12 @@
  */
 import { postJson } from './platform-http.js';
 import { readPlatformBinding } from './binding.js';
-import { FIRST_ATTEMPT_TIMEOUT_MS, TOTAL_BUDGET_MS } from './credential-grant-budget.js';
+import { BYTEDCLI_FIRST_ATTEMPT_TIMEOUT_MS, FIRST_ATTEMPT_TIMEOUT_MS, TOTAL_BUDGET_MS } from './credential-grant-budget.js';
+import { BYTEDCLI_REGION_STATES, type BytedcliGrantRegion, type BytedcliRegionState,
+  type BytedcliRegionStates } from './bytedcli-grant-regions.js';
 import type { TriggerUserAuthTool } from '../services/trigger-user-auth.js';
+
+export type { BytedcliGrantRegion } from './bytedcli-grant-regions.js';
 
 export interface CredentialGrantRequest {
   tool: TriggerUserAuthTool;
@@ -27,6 +31,8 @@ export interface CredentialGrantRequest {
   appId: string;
   sessionId: string;
   turnId?: string;
+  /** bytedcli only. Defaults to all supported partitions. */
+  cloudJwtRegions?: readonly BytedcliGrantRegion[];
 }
 
 export interface CredentialGrant {
@@ -44,6 +50,7 @@ export interface CredentialGrant {
    * {@link variables} can be told apart from one the platform could not mint.
    */
   cloudJwtRegions?: BytedcliGrantRegion[];
+  cloudJwtRegionStates?: BytedcliRegionStates;
 }
 
 export type CredentialGrantFailure =
@@ -71,6 +78,8 @@ export interface CredentialGrantClientOptions {
   /** Hard cap across the first attempt and its one retry (default {@link TOTAL_BUDGET_MS}). */
   totalBudgetMs?: number;
   http?: { post: typeof postJson };
+  /** Strict broker requests own transport cleanup until this operation ends. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -87,8 +96,7 @@ export const BYTEDCLI_REGIONAL_GRANT_VARIABLES = {
   i18nbd: 'BYTEDCLI_USER_CLOUD_JWT_I18NBD',
   tx: 'BYTEDCLI_USER_CLOUD_JWT_TX',
   cn: 'BYTEDCLI_USER_CLOUD_JWT_CN',
-} as const;
-export type BytedcliGrantRegion = keyof typeof BYTEDCLI_REGIONAL_GRANT_VARIABLES;
+} as const satisfies Record<BytedcliGrantRegion, string>;
 const BYTEDCLI_GRANT_REGIONS = Object.keys(BYTEDCLI_REGIONAL_GRANT_VARIABLES) as BytedcliGrantRegion[];
 const REGIONAL_GRANT_VARIABLE_SET: ReadonlySet<string> = new Set(Object.values(BYTEDCLI_REGIONAL_GRANT_VARIABLES));
 /** Request field naming the partitions a bytedcli grant should cover, and the
@@ -209,11 +217,14 @@ function classify(status: number, json: unknown, platformUrl: string): Credentia
   return { ok: false, reason: 'client', status, error: error || `http_${status}` };
 }
 
-/** Settle no later than `ms`, whatever the transport underneath does, and
+/** Legacy calls settle no later than `ms`, whatever the transport does, and
  *  abort the request then. The socket's own timeout is an IDLE timeout: a peer
  *  that trickles bytes never trips it, and without the abort the retry would
- *  leave the first request still running against the platform. */
-export function withHardTimeout<T>(run: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T> {
+ *  leave the first request still running against the platform. A supplied
+ *  parentSignal opts into broker resource ownership: abort at the deadline,
+ *  then settle only when transport cleanup ends. */
+export function withHardTimeout<T>(run: (signal: AbortSignal) => Promise<T>, ms: number, parentSignal?: AbortSignal): Promise<T> {
+  if (parentSignal) return withOwnedTimeout(run, ms, parentSignal);
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
@@ -236,6 +247,23 @@ export function withHardTimeout<T>(run: (signal: AbortSignal) => Promise<T>, ms:
   return Promise.race([started, timeout]).finally(() => clearTimeout(timer));
 }
 
+/** The broker response has its own deadline. This promise represents actual
+ * transport ownership, so cancellation cannot release its slot before cleanup. */
+async function withOwnedTimeout<T>(run: (signal: AbortSignal) => Promise<T>, ms: number, parentSignal: AbortSignal): Promise<T> {
+  const controller = new AbortController(); let failure: Error | undefined;
+  const abort = () => { failure ??= new Error('请求已中止'); controller.abort(); };
+  parentSignal.addEventListener('abort', abort, { once: true }); if (parentSignal.aborted) abort();
+  const timer = setTimeout(() => { failure ??= new Error(`连接超时（${ms}ms）`); controller.abort(); }, ms);
+  try {
+    if (failure) throw failure;
+    const result = await Promise.resolve().then(() => {
+      if (failure) throw failure; return run(controller.signal);
+    });
+    if (failure) throw failure;
+    return result;
+  } finally { clearTimeout(timer); parentSignal.removeEventListener('abort', abort); }
+}
+
 /**
  * Ask the platform for this turn's credentials. Never throws.
  */
@@ -256,6 +284,7 @@ async function requestCredentialGrantInner(
   req: CredentialGrantRequest,
   opts: CredentialGrantClientOptions,
 ): Promise<CredentialGrantResult> {
+  if (opts.signal?.aborted) return { ok: false, reason: 'network', error: '请求已中止' };
   const binding = resolveBinding(opts);
   if (!binding) return { ok: false, reason: 'unbound' };
   if (!UNION_ID_RE.test(req.unionId)) {
@@ -278,19 +307,21 @@ async function requestCredentialGrantInner(
     machineConsent: true,
     // A platform that predates regional tokens ignores the field (it reads
     // only the fields it knows) and answers with the default token alone.
-    ...(req.tool === 'bytedcli' ? { [CLOUD_JWT_REGIONS_FIELD]: BYTEDCLI_GRANT_REGIONS } : {}),
+    ...(req.tool === 'bytedcli' ? { [CLOUD_JWT_REGIONS_FIELD]: req.cloudJwtRegions ?? BYTEDCLI_GRANT_REGIONS } : {}),
   };
+  const firstBudget = opts.timeoutMs ?? (req.tool === 'bytedcli' ? BYTEDCLI_FIRST_ATTEMPT_TIMEOUT_MS : FIRST_ATTEMPT_TIMEOUT_MS);
   const totalBudget = opts.totalBudgetMs ?? TOTAL_BUDGET_MS;
   const deadline = Date.now() + totalBudget;
   let status = 0;
   let json: unknown;
   for (let attempt = 0; ; attempt++) {
+    if (opts.signal?.aborted) return { ok: false, reason: 'network', error: '请求已中止' };
     const remaining = deadline - Date.now();
     // The retry gets the rest of the budget: it often starts a mint over on
     // another instance, and capping it at another first attempt would leave
     // the total budget unreachable.
     const timeoutMs = Math.max(1, attempt === 0
-      ? Math.min(opts.timeoutMs ?? FIRST_ATTEMPT_TIMEOUT_MS, totalBudget)
+      ? Math.min(firstBudget, totalBudget)
       : remaining);
     try {
       // Always a connection of its own: grants are one per turn, so a pooled
@@ -302,13 +333,13 @@ async function requestCredentialGrantInner(
         timeoutMs,
         freshConnection: true,
         signal,
-      }), timeoutMs);
+      }), timeoutMs, opts.signal);
       status = r.status;
       json = r.json;
       break;
     } catch (e) {
       const error = e instanceof Error ? e.message : String(e);
-      if (attempt === 0 && deadline - Date.now() >= MIN_RETRY_BUDGET_MS) continue;
+      if (!opts.signal?.aborted && attempt === 0 && deadline - Date.now() >= MIN_RETRY_BUDGET_MS) continue;
       return { ok: false, reason: 'network', error: attempt > 0 ? `${error} (after retry)` : error };
     }
   }
@@ -326,9 +357,14 @@ async function requestCredentialGrantInner(
   const variables = pickVariables(req.tool, rec.variables);
   if (typeof variables === 'string') return { ok: false, reason: 'invalid_response', error: variables };
   const cloudJwtRegions = req.tool === 'bytedcli' ? pickRegions(rec[CLOUD_JWT_REGIONS_FIELD]) : undefined;
+  const cloudJwtRegionStates = req.tool === 'bytedcli' ? pickRegionStates(rec.cloudJwtRegionStates) : undefined;
   return {
     ok: true,
-    value: { tool: req.tool, unionId: req.unionId, variables, expiresAt, ...(cloudJwtRegions ? { cloudJwtRegions } : {}) },
+    value: {
+      tool: req.tool, unionId: req.unionId, variables, expiresAt,
+      ...(cloudJwtRegions ? { cloudJwtRegions } : {}),
+      ...(cloudJwtRegionStates ? { cloudJwtRegionStates } : {}),
+    },
   };
 }
 
@@ -337,6 +373,16 @@ async function requestCredentialGrantInner(
 function pickRegions(raw: unknown): BytedcliGrantRegion[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   return BYTEDCLI_GRANT_REGIONS.filter(region => raw.includes(region));
+}
+
+function pickRegionStates(raw: unknown): BytedcliRegionStates | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const states: BytedcliRegionStates = {};
+  for (const region of BYTEDCLI_GRANT_REGIONS) {
+    const state = (raw as Record<string, unknown>)[region];
+    if ((BYTEDCLI_REGION_STATES as readonly unknown[]).includes(state)) states[region] = state as BytedcliRegionState;
+  }
+  return Object.keys(states).length ? states : undefined;
 }
 
 /** One-line, secret-free description for logs. */

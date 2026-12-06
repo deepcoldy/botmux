@@ -20,6 +20,7 @@ import { confirm } from './confirm-modal.js';
 import { toast } from './toast.js';
 import {
   createRefreshGate,
+  cliSearchTerms,
   fallbackCliOptionsState,
   fetchBotDefaults,
   fetchCliOptions,
@@ -185,7 +186,7 @@ function linkStatusText(tr: Translate, status: AgentLinkStatus): string {
   return tr('agents.stateSynced');
 }
 
-function summarizeSync(tr: Translate, results: readonly BotSyncResult[], bots: readonly BotDefaultsRow[]): { text: string; ok: boolean } {
+export function summarizeSync(tr: Translate, results: readonly BotSyncResult[], bots: readonly BotDefaultsRow[]): { text: string; ok: boolean } {
   const failed = results.filter(result => result.failures.length > 0);
   const closed = results.reduce((sum, result) => sum + result.closedSessions, 0);
   const residual = results.reduce((sum, result) => sum + result.residualSessions, 0);
@@ -197,7 +198,8 @@ function summarizeSync(tr: Translate, results: readonly BotSyncResult[], bots: r
     const error = first.failures[0]!.error;
     const reason = error === 'offline' ? tr('agents.stateOffline')
       : error === 'zero_prompt_unsupported' ? tr('agents.syncZeroPromptUnsupported')
-        : error;
+        : error === 'reply_delivery_unsupported' ? tr('botDefaults.replyDeliverySaveUnsupported')
+          : error;
     parts.push(tr('agents.syncSomeFailed', { failed: failed.length, total: results.length, name, reason }));
   }
   if (closed > 0) parts.push(tr('botDefaults.agentClosedCount', { count: closed }));
@@ -1067,7 +1069,7 @@ function EditorSection(props: {
 }
 
 /** 执行分组：与 Bot 配置页「Agent 配置」同一套控件（CLI / 模型 / 思考强度 / 配置目录）。 */
-function ExecFields(props: {
+export function ExecFields(props: {
   draft: Draft['exec'];
   cliState: CliOptionsState;
   disabled: boolean;
@@ -1075,11 +1077,11 @@ function ExecFields(props: {
 }) {
   const tr = useT();
   const { draft, cliState } = props;
-  const [detected, setDetected] = useState<{ key: string; models: string[]; live: number } | null>(null);
+  const [detected, setDetected] = useState<{ key: string; models: string[]; live: number; replace: boolean } | null>(null);
   useEffect(() => {
     let stale = false;
     void fetchDetectedModels(draft.cliId).then(result => {
-      if (!stale) setDetected({ key: draft.cliId, models: result?.models ?? [], live: result?.source === 'live' ? result.models.length : 0 });
+      if (!stale) setDetected({ key: draft.cliId, models: result?.models ?? [], live: result?.source === 'live' ? result.models.length : 0, replace: result?.claudePickerReplace === true });
     });
     return () => { stale = true; };
   }, [draft.cliId]);
@@ -1096,10 +1098,11 @@ function ExecFields(props: {
     .map(item => ({
       value: item.id,
       label: item.label,
+      searchTerms: cliSearchTerms(item),
       hint: (item.id === draft.cliId ? availabilityStatus : cliAvailabilityStatus(item)) === 'unavailable'
         ? item.availabilityReason ?? tr('agents.cliUnavailable') : undefined,
     }));
-  if (!cliOptions.some(item => item.value === draft.cliId)) cliOptions.unshift({ value: draft.cliId, label: draft.cliId, hint: undefined });
+  if (!cliOptions.some(item => item.value === draft.cliId)) cliOptions.unshift({ value: draft.cliId, label: draft.cliId, searchTerms: [], hint: undefined });
   return (
     <>
       <div className="bd-row">
@@ -1140,6 +1143,7 @@ function ExecFields(props: {
             menuClassName="bd-field-menu"
             detectedCount={detected?.live || undefined}
             detectedLabel={detected?.live ? tr('botDefaults.modelPickerDetected', { count: detected.live }) : undefined}
+            strictCatalogue={detected?.replace === true}
             onChange={model => {
               const allowed = reasoningEffortsForCliModel(cliId, model || undefined);
               props.onChange({ model, reasoningEffort: allowed.includes(draft.reasoningEffort as never) ? draft.reasoningEffort : '' });

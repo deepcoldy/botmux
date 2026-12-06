@@ -4,12 +4,13 @@ import {
   cliHasNoRawPassthroughSurface,
   normalizePassthroughCommand,
   parseCustomPassthroughInput,
+  slashInvocationHasArgs,
 } from '../src/core/passthrough-commands.js';
 
 describe('cliHasNoRawPassthroughSurface', () => {
   it('refuses exactly the structured, runner and service CLIs plus Riff across the whole registry', () => {
     expect(ALL_CLI_IDS.filter(id => cliHasNoRawPassthroughSurface(id)).sort())
-      .toEqual(['codex-app', 'dsh', 'ebsd', 'minimax', 'mir', 'mira', 'riff']);
+      .toEqual(['atomcode', 'codex-app', 'dsh', 'ebsd', 'minimax', 'mir', 'mira', 'qodercli', 'riff']);
   });
 });
 
@@ -75,5 +76,21 @@ describe('parseCustomPassthroughInput', () => {
     expect(parseCustomPassthroughInput('')).toEqual([]);
     expect(parseCustomPassthroughInput('  ,  \n ')).toEqual([]);
     expect(parseCustomPassthroughInput('/@bad')).toEqual([]);
+  });
+});
+
+describe('slashInvocationHasArgs', () => {
+  it('returns false for bare commands or whitespace-only trailing text', () => {
+    expect(slashInvocationHasArgs('/model')).toBe(false);
+    expect(slashInvocationHasArgs('  /model   ')).toBe(false);
+    expect(slashInvocationHasArgs('/effort\t')).toBe(false);
+    expect(slashInvocationHasArgs('model gemini')).toBe(false);
+    expect(slashInvocationHasArgs('')).toBe(false);
+  });
+
+  it('returns true when non-whitespace arguments follow the command token', () => {
+    expect(slashInvocationHasArgs('/model gemini-3.1-pro')).toBe(true);
+    expect(slashInvocationHasArgs('  /effort   high  ')).toBe(true);
+    expect(slashInvocationHasArgs('/plugin list')).toBe(true);
   });
 });

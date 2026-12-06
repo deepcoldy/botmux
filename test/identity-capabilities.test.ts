@@ -5,7 +5,7 @@
  * Run:  npx vitest run --project unit test/identity-capabilities.test.ts
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -24,10 +24,35 @@ vi.mock('../src/services/bytedcli-auth.js', () => ({
   describeBytedcliAuth: vi.fn(async (openId: string) => ({ state: bytedcliJwts.has(openId) ? 'authorized' : 'needs-login' })),
 }));
 const meegoLoggedIn = new Set<string>();
+// Explicit event bus for the mocked module: vi.mock's importOriginal spread does not preserve
+// the real module's listener-set closure, so the cap-side subscription wiring needs its own bus.
+const meegoCompletionBus = vi.hoisted(() => {
+  const listeners = new Set<(openId: string, tenant?: 'dcar') => void>();
+  return {
+    listeners,
+    emit: (openId: string, tenant?: 'dcar') => { for (const listener of [...listeners]) listener(openId, tenant); },
+  };
+});
+const meegoGoneBus = vi.hoisted(() => {
+  const listeners = new Set<(openId: string, tenant?: 'dcar') => void>();
+  return {
+    listeners,
+    emit: (openId: string, tenant?: 'dcar') => { for (const listener of [...listeners]) listener(openId, tenant); },
+  };
+});
 vi.mock('../src/services/meego-auth.js', async importOriginal => ({
   ...(await importOriginal<Record<string, unknown>>()),
   requestMeegoLogin: vi.fn(async (openId: string) => meegoLoggedIn.has(openId)
     ? { state: 'ready' } : { state: 'link', authUrl: 'https://meego.example.test/device' }),
+  confirmMeegoLoginLinkDelivery: vi.fn(),
+  onMeegoLoginCompleted: (listener: (openId: string, tenant?: 'dcar') => void) => {
+    meegoCompletionBus.listeners.add(listener);
+    return () => { meegoCompletionBus.listeners.delete(listener); };
+  },
+  onMeegoChallengeGone: (listener: (openId: string, tenant?: 'dcar') => void) => {
+    meegoGoneBus.listeners.add(listener);
+    return () => { meegoGoneBus.listeners.delete(listener); };
+  },
 }));
 vi.mock('../src/services/lark-cli-auth.js', () => ({
   resolveLarkCliHomeForTurn: vi.fn(async () => null),
@@ -40,8 +65,9 @@ const { publishTurnCliIdentity } = await import('../src/core/turn-cli-identity.j
 const { recallProvenIdentityContent, forgetProvenIdentityContent } = await import('../src/core/cli-identity.js');
 const { parseTriggerUserAuthConfig } = await import('../src/services/trigger-user-auth.js');
 const { beginBytedcliLogin } = await import('../src/services/bytedcli-auth.js');
-const { requestMeegoLogin } = await import('../src/services/meego-auth.js');
-const { requestUnattendedAuthorization, noticeUnattendedLapse, clearRestoredLapses, offerAuthorizationAtCreation, __resetUnattendedNoticesForTest } = await import('../src/core/capability-authorization.js');
+const { beginLarkCliLogin } = await import('../src/services/lark-cli-auth.js');
+const { requestMeegoLogin, confirmMeegoLoginLinkDelivery } = await import('../src/services/meego-auth.js');
+const { requestUnattendedAuthorization, noticeUnattendedLapse, missingAuthorizationEntries, clearRestoredLapses, offerAuthorizationAtCreation, clearAuthorizationNoticesForUser, __resetUnattendedNoticesForTest } = await import('../src/core/capability-authorization.js');
 const { __setPlatformCredentialDepsForTest } = await import('../src/core/platform-credential-source.js');
 const { __resetPlatformAuthorizationRequestForTest } = await import('../src/core/platform-authorization-request.js');
 const credentialRequestClient = await import('../src/platform/credential-request-client.js');
@@ -52,10 +78,13 @@ const TURN = 'om_t1';
 const ALICE = 'ou_alice';
 let dir: string;
 
-beforeEach(() => {
+beforeEach(async () => {
   renewed = null;
   __resetUnattendedNoticesForTest();
+  (await import('../src/services/person-directory.js')).__resetPersonDirectoryForTest();
   vi.mocked(beginBytedcliLogin).mockClear();
+  vi.mocked(requestMeegoLogin).mockClear();
+  vi.mocked(confirmMeegoLoginLinkDelivery).mockClear();
   meegoLoggedIn.clear();
   bytedcliJwts.clear();
   bytedcliJwts.set(ALICE, { cloudJwt: 'cloud-jwt', codeJwt: 'code-jwt' });
@@ -75,6 +104,60 @@ const publish = (triggerUserAuth: unknown, senderOpenId: string | null = ALICE, 
 });
 const body = (tool: 'bytedcli' | 'codebase' | 'bitscli' | 'lark-cli') =>
   recallProvenIdentityContent(dir, SESSION, TURN, tool);
+
+describe('Meego authorization stays on demand', () => {
+  const send = vi.fn(async (_to: string, _text: string) => undefined);
+  const bot = (caps = ['bytecloud', 'meego'], source = 'local', execution = 'trigger-user') => ({
+    larkAppId: 'cli_bot', larkToolBinding: true,
+    triggerUserAuth: parseTriggerUserAuthConfig({
+      enabled: true, capabilities: caps, credentialSource: source, bytecloudExecution: execution,
+    }),
+  } as any);
+  beforeEach(() => {
+    send.mockReset(); send.mockResolvedValue(undefined);
+    __setPlatformCredentialDepsForTest(null);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-11-29T04:40:25Z'));
+  });
+  afterEach(() => { __setPlatformCredentialDepsForTest(null); vi.useRealTimers(); });
+
+  it.each([
+    [['meego'], 'local', 'trigger-user'],
+    [['bytecloud', 'meego'], 'local', 'trigger-user'],
+    [['bytecloud', 'meego'], 'auto', 'read-machine-write-actor'],
+  ])('schedule creation never starts Meego login with %j, %s, %s', async (caps, source, execution) => {
+    const args = { botConfig: bot(caps as string[], source as string, execution as string), openId: ALICE, locale: 'zh' as const, sendDirect: send };
+    for (const elapsed of [0, 60 * 60_000, 24 * 60 * 60_000]) {
+      vi.setSystemTime(Date.now() + elapsed);
+      await offerAuthorizationAtCreation(args);
+    }
+    expect(requestMeegoLogin).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('companion authorization entries never start Meego login for another provider', async () => {
+    bytedcliJwts.clear();
+    const cfg = bot();
+    expect(await missingAuthorizationEntries(cfg, ALICE, { except: 'bytedcli' })).toEqual([]);
+    const entries = await missingAuthorizationEntries(cfg, ALICE, { known: { provider: 'bytedcli' } });
+    expect(entries).toEqual([{ provider: 'bytedcli', url: 'https://cloud.example.test/auth' }]);
+    expect(requestMeegoLogin).not.toHaveBeenCalled();
+  });
+
+  it('a Lark refusal does not request Meego; a later Meego refusal still delivers its own link', async () => {
+    const shared = { appId: 'cli_bot', taskId: 'alerts', taskName: 'alerts', openId: ALICE, locale: 'zh' as const,
+      botConfig: bot(['lark-user', 'meego']), sendDirect: send };
+    await noticeUnattendedLapse({ ...shared, provider: 'lark-cli', url: 'https://lark.example.test/device' });
+    expect(requestMeegoLogin).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]).toEqual([ALICE, expect.stringContaining('https://lark.example.test/device')]);
+    expect(send.mock.calls[0][1]).not.toContain('https://meego.example.test/device');
+
+    expect(await requestUnattendedAuthorization({ ...shared, provider: 'meego' })).toBe('delivered');
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1]).toEqual([ALICE, expect.stringContaining('https://meego.example.test/device')]);
+  });
+});
 
 describe('capability switch table decides what is published', () => {
   it('bytecloud on, meego off: ByteCloud identity with companions, no Meego store', async () => {
@@ -248,6 +331,23 @@ describe('unattended turns (scheduled and background)', () => {
       expect(send).toHaveBeenCalledTimes(2);
     });
 
+    it('confirms a Meego requester only for an actual private send, not dedup or failure', async () => {
+      const first = { state: 'link' as const, authUrl: 'https://meego.example.test/device-proof', deliveryId: 'proof-delivered' };
+      vi.mocked(requestMeegoLogin).mockResolvedValueOnce(first).mockResolvedValueOnce(first);
+      expect(await asked('meego', { caps: ['meego'] })).toBe('delivered');
+      expect(confirmMeegoLoginLinkDelivery).toHaveBeenCalledExactlyOnceWith('proof-delivered');
+
+      expect(await asked('meego', { caps: ['meego'] })).toBe('delivered');
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(confirmMeegoLoginLinkDelivery).toHaveBeenCalledTimes(1);
+
+      const second = { state: 'link' as const, authUrl: 'https://meego.example.test/device-failed', deliveryId: 'proof-failed' };
+      vi.mocked(requestMeegoLogin).mockResolvedValueOnce(second);
+      send.mockRejectedValueOnce(new Error('private delivery failed'));
+      expect(await asked('meego', { caps: ['meego'], task: 't2' })).toBe('undelivered');
+      expect(confirmMeegoLoginLinkDelivery).toHaveBeenCalledTimes(1);
+    });
+
     it('an expired challenge means a fresh link: a later refusal sends it, at most once an hour', async () => {
       bytedcliJwts.clear();
       await asked('bytedcli');
@@ -381,24 +481,27 @@ describe('unattended turns (scheduled and background)', () => {
       expect(platformRequest.mock.calls[1][0]).toMatchObject({ scopes: ['calendar:calendar'] });
     });
 
-    it('on a platform-bound host Meego is still sent by botmux, without any platform link', async () => {
+    it('on a platform-bound host an actual Meego refusal is handled privately without requesting a platform card', async () => {
       bindPlatform();
       bytedcliJwts.clear();
-      expect(await asked('bytedcli', { source: 'auto', caps: ['bytecloud', 'meego'] })).toBe('delivered');
-      expect(platformRequest).toHaveBeenCalledTimes(1);
+      expect(await asked('meego', { source: 'auto', caps: ['bytecloud', 'meego'] })).toBe('delivered');
+      expect(platformRequest).not.toHaveBeenCalled();
       expect(send).toHaveBeenCalledTimes(1);
       expect(send.mock.calls[0][1]).toContain('https://meego.example.test/device');
       expect(send.mock.calls[0][1]).not.toContain('platform.example.test');
     });
 
-    it('a refreshed Meego link is sent again without asking the platform for a second card', async () => {
+    it('ByteCloud and Meego refusals notify separately; a refreshed Meego link does not request another platform card', async () => {
       bindPlatform();
       bytedcliJwts.clear();
       const caps = ['bytecloud', 'meego'];
       expect(await asked('bytedcli', { source: 'auto', caps })).toBe('delivered');
+      expect(send).not.toHaveBeenCalled();
+      expect(requestMeegoLogin).not.toHaveBeenCalled();
+      expect(await asked('meego', { source: 'auto', caps })).toBe('delivered');
       vi.mocked(requestMeegoLogin).mockResolvedValueOnce({ state: 'link', authUrl: 'https://meego.example.test/device-2' } as any);
       later(HOUR);
-      expect(await asked('bytedcli', { source: 'auto', caps })).toBe('delivered');
+      expect(await asked('meego', { source: 'auto', caps })).toBe('delivered');
       expect(platformRequest).toHaveBeenCalledTimes(1);
       expect(send).toHaveBeenCalledTimes(2);
       expect(send.mock.calls[1][1]).toContain('https://meego.example.test/device-2');
@@ -414,31 +517,105 @@ describe('unattended turns (scheduled and background)', () => {
       expect(beginBytedcliLogin).not.toHaveBeenCalled();
     });
 
-    it('a revoked person with ByteCloud and Meego on: the first refusal sends one DM with both links; after authorizing both the next run executes and sends nothing', async () => {
+    it('after revocation ByteCloud notifies first; Meego notifies only when called, and restored credentials end both lapses', async () => {
       bytedcliJwts.clear();
       expect(await asked('bytedcli', { caps: ['bytecloud', 'meego'] })).toBe('delivered');
       expect(send).toHaveBeenCalledTimes(1);
       expect(send.mock.calls[0][1]).toContain('https://cloud.example.test/auth');
-      expect(send.mock.calls[0][1]).toContain('https://meego.example.test/device');
-      // The Meego refusal that would follow carries nothing new.
+      expect(send.mock.calls[0][1]).not.toContain('https://meego.example.test/device');
+      expect(requestMeegoLogin).not.toHaveBeenCalled();
       await asked('meego', { caps: ['bytecloud', 'meego'] });
-      expect(send).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.mock.calls[1][1]).toContain('https://meego.example.test/device');
       bytedcliJwts.set(ALICE, { cloudJwt: 'cloud-jwt', codeJwt: 'code-jwt' });
       meegoLoggedIn.add(ALICE);
       const outcomes = await run(SCHEDULED, { enabled: true, capabilities: ['bytecloud', 'meego'] });
       expect(outcomes.find(o => o.tool === 'bytedcli')?.state).toBe('user');
       expect(at(SCHEDULED, 'bytedcli')).toContain("BOTMUX_IDENTITY_MODE='user'");
       clearRestoredLapses({ appId: 'cli_bot', taskId: 't1', openId: ALICE, outcomes });
-      expect(send).toHaveBeenCalledTimes(1);
+      expect(await asked('bytedcli', { caps: ['bytecloud', 'meego'] })).toBe('ready');
+      expect(await asked('meego', { caps: ['bytecloud', 'meego'] })).toBe('ready');
+      expect(send).toHaveBeenCalledTimes(2);
     });
 
     it('Meego alone: one DM with its link, deduped; a person already logged in gets nothing', async () => {
       await asked('meego', { caps: ['meego'] }); await asked('meego', { caps: ['meego'] });
       expect(send).toHaveBeenCalledTimes(1);
       expect(send.mock.calls[0][1]).toContain('https://meego.example.test/device');
+      expect(send.mock.calls[0][1]).toContain('/login meego');
       meegoLoggedIn.add(ALICE);
       expect(await asked('meego', { caps: ['meego'] })).toBe('ready');
       expect(send).toHaveBeenCalledTimes(1);
+    });
+
+    it('Meego lapse dedup and the fallback command are scoped to the tenant', async () => {
+      const request = (tenant?: 'dcar') => requestUnattendedAuthorization({
+        appId: 'cli_bot', taskId: 't-tenant', taskName: 'tenant-sync', openId: ALICE, locale: 'zh', provider: 'meego', tenant, sendDirect: send,
+        botConfig: { larkAppId: 'cli_bot', larkToolBinding: true, triggerUserAuth: parseTriggerUserAuthConfig({
+          enabled: true, capabilities: ['meego'], credentialSource: 'local' }) } as any,
+      });
+      await request();
+      await request('dcar');
+      // Even the same URL is a distinct authorization entry for another tenant.
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.mock.calls[1][1]).toContain('/login meego dcar');
+    });
+
+    it('clearing a user\'s notices (on revoke or background completion) lets a post-revoke lapse deliver a fresh DM immediately', async () => {
+      await asked('meego', { caps: ['meego'] });
+      expect(send).toHaveBeenCalledTimes(1);
+
+      // Simulate background completion / revocation clearing Alice's Meego notice state within the 1h window.
+      later(5 * 60_000);
+      clearAuthorizationNoticesForUser(ALICE);
+      vi.mocked(requestMeegoLogin).mockResolvedValueOnce({ state: 'link', authUrl: 'https://meego.example.test/device-post-revoke' } as any);
+      expect(await asked('meego', { caps: ['meego'] })).toBe('delivered');
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.mock.calls[1][1]).toContain('https://meego.example.test/device-post-revoke');
+    });
+
+    it('a background Meego completion event clears lapse dedup, so a fast re-lapse is notified again within the 1h window', async () => {
+      await asked('meego', { caps: ['meego'] });
+      expect(send).toHaveBeenCalledTimes(1);
+
+      // The real poller fires this event when the browser approval lands; the module-level
+      // subscription in capability-authorization must drop the Meego lapse/offer records.
+      later(5 * 60_000);
+      meegoCompletionBus.emit(ALICE);
+      vi.mocked(requestMeegoLogin).mockResolvedValueOnce({ state: 'link', authUrl: 'https://meego.example.test/device-relapse' } as any);
+      expect(await asked('meego', { caps: ['meego'] })).toBe('delivered');
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.mock.calls[1][1]).toContain('https://meego.example.test/device-relapse');
+    });
+
+    it.each(['background completion', 'revocation'])('%s during notice assembly cannot resurrect stale Meego dedup state', async cleanup => {
+      bytedcliJwts.clear();
+      let releaseBytecloud!: () => void;
+      const bytecloudPending = new Promise<void>(resolve => { releaseBytecloud = resolve; });
+      vi.mocked(beginBytedcliLogin).mockImplementationOnce(async () => {
+        await bytecloudPending;
+        return { authUrl: 'https://cloud.example.test/auth', completeToken: 'tok' };
+      });
+
+      const firstNotice = asked('meego', { caps: ['bytecloud', 'meego'] });
+      for (let i = 0; i < 20 && vi.mocked(beginBytedcliLogin).mock.calls.length === 0; i++) await Promise.resolve();
+      expect(vi.mocked(beginBytedcliLogin)).toHaveBeenCalledTimes(1);
+      if (cleanup === 'background completion') meegoCompletionBus.emit(ALICE);
+      else clearAuthorizationNoticesForUser(ALICE);
+      releaseBytecloud();
+      expect(await firstNotice).toBe('delivered');
+      const sendsAfterStaleAssembly = send.mock.calls.length;
+      expect(sendsAfterStaleAssembly).toBeLessThanOrEqual(1);
+      if (sendsAfterStaleAssembly === 1) {
+        expect(send.mock.calls[0][1]).not.toContain('https://meego.example.test/device');
+      }
+
+      later(5 * 60_000);
+      bytedcliJwts.set(ALICE, { cloudJwt: 'cloud-jwt', codeJwt: 'code-jwt' });
+      vi.mocked(requestMeegoLogin).mockResolvedValueOnce({ state: 'link', authUrl: 'https://meego.example.test/device-after-clear' } as any);
+      expect(await asked('meego', { caps: ['bytecloud', 'meego'] })).toBe('delivered');
+      expect(send).toHaveBeenCalledTimes(sendsAfterStaleAssembly + 1);
+      expect(send.mock.calls[sendsAfterStaleAssembly][1]).toContain('device-after-clear');
     });
 
     it('lark-user lapses use the same notice', async () => {
@@ -520,18 +697,166 @@ describe('unattended turns (scheduled and background)', () => {
       openId: ALICE, locale: 'zh', sendDirect: send,
     });
 
-    it('missing credentials: exactly one private message with an entry for each, saying the task runs as the recipient', async () => {
+    it('missing ByteCloud credentials are still offered without starting Meego authorization', async () => {
       bytedcliJwts.clear();
       await offer(['bytecloud', 'meego']);
       expect(send).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls[0]).toEqual([ALICE, expect.stringContaining('https://cloud.example.test/auth')]);
+      expect(send.mock.calls[0][1]).not.toContain('https://meego.example.test/device');
+      expect(requestMeegoLogin).not.toHaveBeenCalled();
+    });
+
+    it('a person logged in to Meego through another bot is asked once, at creation, whether this bot may use it', async () => {
+      const { recordPerson, __resetPersonDirectoryForTest } = await import('../src/services/person-directory.js');
+      const { ensureMeegoStore } = await import('../src/services/bytedcli-home.js');
+      const { grantSharedLoginConsent, clearSharedLoginConsents } = await import('../src/services/shared-login-consent.js');
+      const CAROL = 'ou_carol_on_bot';
+      recordPerson('cli_bot', CAROL, 'on_carol');
+      try {
+        const card = vi.fn(async () => undefined);
+        const create = () => offerAuthorizationAtCreation({
+          botConfig: { larkAppId: 'cli_bot', larkAppSecret: 's', brand: 'feishu', larkToolBinding: true,
+            triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, credentialSource: 'local', capabilities: ['meego'] }) } as any,
+          openId: CAROL, locale: 'zh', sendDirect: send, sendCard: card,
+        });
+        vi.mocked(requestMeegoLogin).mockClear();
+        await create();
+        expect(card).not.toHaveBeenCalled();
+
+        writeFileSync(join(ensureMeegoStore(CAROL), '.meegle', 'credentials-bytedcli.enc'), 'carol-login');
+        await create();
+        await create();
+        expect(card).toHaveBeenCalledTimes(1);
+        expect(card.mock.calls[0]).toEqual([CAROL, expect.stringContaining('shared_login_consent')]);
+        expect(requestMeegoLogin).not.toHaveBeenCalled();
+
+        grantSharedLoginConsent('cli_bot', CAROL);
+        __resetUnattendedNoticesForTest();
+        card.mockClear();
+        await create();
+        expect(card).not.toHaveBeenCalled();
+      } finally {
+        clearSharedLoginConsents('on_carol');
+        __resetPersonDirectoryForTest();
+      }
+    });
+
+    it('bytecloud-only creation offer omits the Meego fallback hint', async () => {
+      bytedcliJwts.clear();
+      await offer(['bytecloud']);
+      expect(send).toHaveBeenCalledTimes(1);
       const text = (send.mock.calls[0] as unknown as [string, string])[1];
-      expect(send.mock.calls[0][0]).toBe(ALICE);
       expect(text).toContain('https://cloud.example.test/auth');
-      expect(text).toContain('https://meego.example.test/device');
-      expect(text).toContain('你本人的身份');
-      expect(text).not.toContain('你创建');
-      // One lead sentence, then one line per capability link.
-      expect(text.split('\n')).toEqual([expect.stringContaining('下列能力'), expect.stringContaining('https://cloud.example.test/auth'), expect.stringContaining('https://meego.example.test/device')]);
+      expect(text).not.toContain('/login meego');
+    });
+
+    it('legacy tools-only config does not proactively DM Meego links at schedule creation', async () => {
+      vi.mocked(requestMeegoLogin).mockClear();
+      await offerAuthorizationAtCreation({
+        botConfig: { larkAppId: 'cli_bot', larkAppSecret: 's', brand: 'feishu', larkToolBinding: true,
+          triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, credentialSource: 'local', tools: ['lark-cli', 'bytedcli'] }) } as any,
+        openId: ALICE, locale: 'zh', sendDirect: send,
+      });
+      expect(requestMeegoLogin).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+
+      // ByteCloud is still offered when its credentials are missing, without pulling in Meego.
+      bytedcliJwts.clear();
+      await offerAuthorizationAtCreation({
+        botConfig: { larkAppId: 'cli_bot', larkAppSecret: 's', brand: 'feishu', larkToolBinding: true,
+          triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, credentialSource: 'local', tools: ['lark-cli', 'bytedcli'] }) } as any,
+        openId: ALICE, locale: 'zh', sendDirect: send,
+      });
+      expect(requestMeegoLogin).not.toHaveBeenCalled();
+      expect(send).toHaveBeenCalledTimes(1);
+      expect((send.mock.calls[0] as unknown as [string, string])[1]).toContain('https://cloud.example.test/auth');
+      expect((send.mock.calls[0] as unknown as [string, string])[1]).not.toContain('meego');
+    });
+
+    it('deduplicates ByteCloud creation offers before starting challenges and allows retries after revoke', async () => {
+      bytedcliJwts.clear();
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-11-24T01:00:00Z'));
+      try {
+        await offer(['bytecloud', 'meego']);
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(beginBytedcliLogin).toHaveBeenCalledTimes(1);
+
+        vi.setSystemTime(Date.now() + 15 * 60_000);
+        await offer(['bytecloud', 'meego']);
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(beginBytedcliLogin).toHaveBeenCalledTimes(1);
+
+        vi.setSystemTime(Date.now() + 40 * 60_000);
+        await offer(['bytecloud', 'meego']);
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(beginBytedcliLogin).toHaveBeenCalledTimes(2);
+        vi.mocked(beginBytedcliLogin).mockResolvedValueOnce({ authUrl: 'https://cloud.example.test/auth-2', completeToken: 't2' });
+        await offer(['bytecloud', 'meego']);
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(send.mock.calls[1][1]).toContain('https://cloud.example.test/auth-2');
+
+        vi.setSystemTime(Date.now() + 10 * 60_000);
+        await offer(['bytecloud', 'meego']);
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(beginBytedcliLogin).toHaveBeenCalledTimes(3);
+
+        clearAuthorizationNoticesForUser(ALICE);
+        vi.mocked(beginBytedcliLogin).mockResolvedValueOnce({ authUrl: 'https://cloud.example.test/auth-3', completeToken: 't3' });
+        await offer(['bytecloud', 'meego']);
+        expect(send).toHaveBeenCalledTimes(3);
+        expect(send.mock.calls[2][1]).toContain('https://cloud.example.test/auth-3');
+        bytedcliJwts.set(ALICE, { cloudJwt: 'cloud-jwt' });
+        vi.setSystemTime(Date.now() + 60 * 60_000);
+        await offer(['bytecloud', 'meego']);
+        expect(send).toHaveBeenCalledTimes(3);
+        expect(requestMeegoLogin).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('refreshes a lark-cli creation offer once its 9m challenge has expired', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-11-24T01:00:00Z'));
+      vi.mocked(beginLarkCliLogin).mockClear();
+      vi.mocked(beginLarkCliLogin)
+        .mockResolvedValueOnce({ authUrl: 'https://lark.example.test/device-1', completeToken: 'l1' })
+        .mockResolvedValueOnce({ authUrl: 'https://lark.example.test/device-2', completeToken: 'l2' });
+      const botConfig = { larkAppId: 'cli_bot', larkAppSecret: 's', brand: 'feishu', larkToolBinding: false,
+        triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, credentialSource: 'local', capabilities: ['lark-user'] }) } as any;
+      const offerLark = () => offerAuthorizationAtCreation({ botConfig, openId: ALICE, locale: 'zh', sendDirect: send });
+      try {
+        await offerLark();
+        expect(send).toHaveBeenCalledTimes(1);
+        vi.setSystemTime(Date.now() + 10 * 60_000);
+        await offerLark();
+        expect(vi.mocked(beginLarkCliLogin)).toHaveBeenCalledTimes(2);
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(send.mock.calls[1][1]).toContain('device-2');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each(['completion', 'challenge gone', 'revocation'])('Meego %s does not cause authorization on a later schedule creation', async event => {
+      await offer(['meego']);
+      if (event === 'completion') meegoCompletionBus.emit(ALICE);
+      else if (event === 'challenge gone') meegoGoneBus.emit(ALICE);
+      else clearAuthorizationNoticesForUser(ALICE);
+      await offer(['meego']);
+      expect(send).not.toHaveBeenCalled();
+      expect(requestMeegoLogin).not.toHaveBeenCalled();
+    });
+
+    it('retries creation offer on next schedule creation when sendDirect fails', async () => {
+      bytedcliJwts.clear();
+      send.mockRejectedValueOnce(new Error('network blip'));
+      await offer(['bytecloud', 'meego']);
+      expect(send).toHaveBeenCalledTimes(1);
+
+      await offer(['bytecloud', 'meego']);
+      expect(send).toHaveBeenCalledTimes(2);
     });
 
     it('lark-user without the tool binding: a stored bot-app user token counts as a login, an unreadable store is not a lapse, its absence is, and no token is ever refreshed', async () => {

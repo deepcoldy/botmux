@@ -1,11 +1,14 @@
 import { CLI_MODEL_CHOICES } from './model-choices.js';
-import { resolveCommandReal } from './registry.js';
+import { resolveCommandEntry } from './registry.js';
 import { capabilitySlugs, type DebugModelCapabilities } from './model-catalog-json.js';
 import { loadCodexServiceTierCatalog } from '../../services/codex-service-tier-catalog.js';
 import type { CliAdapter, PtyHandle } from './types.js';
 import { writeRunnerInput } from './runner-input.js';
 import { runnerArgv0 } from '../../core/self-spawn.js';
 import { resolveRunnerPath } from './runner-path.js';
+import { runnerIdentityArgs } from './shared-hints.js';
+import { isNativeGatewayCoreProcess } from '../../core/runtime-mode.js';
+import { readGlobalConfig } from '../../global-config.js';
 
 function pushOpt(args: string[], key: string, value: string | undefined): void {
   if (value === undefined || value.length === 0) return;
@@ -24,7 +27,7 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
     try {
       // Shares `cachedCodexBin` with the launch call sites, so discovery and
       // the app-server always use the same resolved binary.
-      const codexBin = (cachedCodexBin ??= resolveCommandReal(rawCodexBin));
+      const codexBin = (cachedCodexBin ??= resolveCommandEntry(rawCodexBin));
       return await loadCodexServiceTierCatalog({ cliBin: codexBin, env: options?.env });
     } catch {
       return null;
@@ -45,30 +48,32 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
     // masks it and the in-sandbox app-server spawn ENOENTs into a crash-loop. Same
     // lazy resolve+cache as buildArgs; only an executable path, never the cwd.
     //
-    // CANONICAL (resolveCommandReal), and it must stay identical to the path handed
-    // to `--codex-bin` below: the sandbox authorizes `dirname(canonical(p))`, while
-    // codex-app-runner.ts spawns `--codex-bin` verbatim. `codex` on PATH is commonly
-    // a symlink chain (`~/.local/bin/codex` → `…/standalone/current/bin/codex` → a
-    // versioned release dir), so a raw path would be authorized-as-canonical yet
-    // spawned-as-symlink and ENOENT inside the sandbox.
+    // Keep the same named entry for discovery and spawning. The sandbox
+    // exposes the link topology separately from canonical read permissions.
     sandboxExtraExecPaths() {
-      return [(cachedCodexBin ??= resolveCommandReal(rawCodexBin))];
+      return [(cachedCodexBin ??= resolveCommandEntry(rawCodexBin))];
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, quietResume, workingDir, botName, botOpenId, locale, model, reasoningEffort, allowCodexReasoningCatalog, serviceTier, codexBrowser }) {
+    buildArgs({ sessionId, resume, resumeSessionId, quietResume, workingDir, botName, groupJoinPrompt, groupJoinTitleBootstrap, botOpenId, larkAppId, locale, model, reasoningEffort, allowCodexReasoningCatalog, serviceTier, codexBrowser }) {
       const args = [
         runnerArgv0('codex-app-runner', resolveRunnerPath('codex-app-runner.js', { testOverrideEnv: 'BOTMUX_TEST_CODEX_APP_RUNNER_PATH' })),
         '--session-id', sessionId,
-        // Canonical for the same reason as sandboxExtraExecPaths above — the runner
-        // hands this straight to spawn().
-        '--codex-bin', (cachedCodexBin ??= resolveCommandReal(rawCodexBin)),
+        // The runner hands this entry straight to spawn().
+        '--codex-bin', (cachedCodexBin ??= resolveCommandEntry(rawCodexBin)),
       ];
       if (resume && resumeSessionId) args.push('--thread-id', resumeSessionId);
       if (quietResume) args.push('--strict-resume');
       pushOpt(args, '--cwd', workingDir);
-      pushOpt(args, '--bot-name', botName);
-      pushOpt(args, '--bot-open-id', botOpenId);
+      // The runner renders these into the app's <identity> (runnerIdentityArgs).
+      args.push(...runnerIdentityArgs(botName, botOpenId, larkAppId));
+      // The runner is a CLI child and never sees the native gateway marker: tell
+      // it, so its instructions describe the channel gateway instead of Lark.
+      if (isNativeGatewayCoreProcess()) args.push('--native-gateway');
       pushOpt(args, '--locale', locale);
+      pushOpt(args, '--group-join-prompt', groupJoinPrompt);
+      pushOpt(args, '--group-join-title-digest', groupJoinTitleBootstrap?.digest);
+      pushOpt(args, '--group-join-title-length', groupJoinTitleBootstrap ? String(groupJoinTitleBootstrap.length) : undefined);
+      pushOpt(args, '--title-prefix', readGlobalConfig().codexAppTitlePrefix);
       // Per-turn overrides (async trigger API). The runner injects them into the
       // app-server thread/start (model + config.model_reasoning_effort).
       pushOpt(args, '--model', model && model.trim() ? model.trim() : undefined);

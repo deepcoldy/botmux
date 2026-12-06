@@ -56,6 +56,31 @@ export const PASSTHROUGH_COMMANDS = new Set([
 ]);
 
 /**
+ * CLI slash commands answered locally with no model request: delivered as a
+ * passthrough (`raw_input`) turn, they neither arm a warm idle-auto-compact
+ * stretch nor produce an assistant transcript reply (so interactive workers
+ * settle their turn on the post-write idle prompt edge instead of stranding
+ * unified reply cards in "working"). Anything else typed as a passthrough
+ * (`/compact`, `/review`, `/code-review`, `/security-review`, `/btw`, `/goal`,
+ * custom skills/commands, …) reaches the model and must NEVER appear here.
+ */
+export const LOCAL_CLI_COMMANDS: ReadonlySet<string> = new Set([
+  '/model', '/cost', '/context', '/usage', '/status', '/mcp', '/effort', '/fast',
+  '/plugin', '/plugins', '/diff', '/clear', '/new', '/config', '/help', '/memory',
+  '/permissions', '/approvals', '/doctor', '/agents', '/hooks', '/resume',
+  '/export', '/theme', '/vim', '/statusline', '/output-style',
+  // Claude Code: `/advisor <model|off>` only switches the advisor model locally
+  // ("Advisor set to …", composer back to empty; checked on 2.1.334).
+  '/advisor',
+]);
+
+export function isLocalCliCommand(cmd: string): boolean {
+  const trimmed = cmd.trim();
+  if (!trimmed || /[\r\n]/.test(trimmed)) return false;
+  return LOCAL_CLI_COMMANDS.has(trimmed.split(/\s+/)[0]!.toLowerCase());
+}
+
+/**
  * Shape of a slash-command token: leading `/`, an alphanumeric first char, then
  * `[a-z0-9:_-]`. Shared by passthrough normalization AND the grant-restriction
  * gate ({@link ../daemon.js}'s `grantRestrictedSlashCommandText`) so a custom
@@ -97,7 +122,7 @@ export const SLASH_COMMAND_SHAPE = /^\/[a-z0-9][a-z0-9:_-]*$/;
  * left 11 PTY quick-action buttons that silently did nothing. Any gate deciding
  * "can this CLI receive typed input" must call the predicate below, never
  * hand-write a member of this set. */
-const NO_RAW_PASSTHROUGH_CLI_IDS: ReadonlySet<string> = new Set(['codex-app', 'mira', 'mir', 'dsh', 'ebsd', 'minimax', 'riff']);
+const NO_RAW_PASSTHROUGH_CLI_IDS: ReadonlySet<string> = new Set(['codex-app', 'mira', 'mir', 'dsh', 'ebsd', 'minimax', 'atomcode', 'qodercli', 'riff']);
 
 /**
  * True for a CLI with no raw-passthrough surface (see
@@ -129,13 +154,13 @@ export function cliHasNoRawPassthroughSurface(
   return NO_RAW_PASSTHROUGH_CLI_IDS.has(cliId);
 }
 
-/** Card compaction can also use MiniMax's framed ACP input. This narrow
- * capability does not enable arbitrary raw TUI commands for its runner. */
+/** Card compaction can also use MiniMax/AtomCode/Qoder CLI's framed ACP input. This narrow
+ * capability does not enable arbitrary raw TUI commands for their runners. */
 export function cliSupportsCompactAction(
   cliId: string | undefined,
   opts?: { dshRuntime?: 'official' | 'tui' },
 ): boolean {
-  return cliId === 'minimax' || !cliHasNoRawPassthroughSurface(cliId, opts);
+  return cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || !cliHasNoRawPassthroughSurface(cliId, opts);
 }
 
 /**
@@ -208,6 +233,18 @@ export function parseCustomPassthroughInput(raw: string): string[] {
     }
   }
   return [...new Set(out)];
+}
+
+/**
+ * True when a slash-command invocation carries non-whitespace arguments after
+ * its leading `/command` token (e.g. `/model gemini-3.1-pro` → true, `/model`
+ * or `/model   ` → false). Used for adapter-declared commands whose bare form
+ * opens an interactive modal while their parameterized form executes inline.
+ */
+export function slashInvocationHasArgs(content: string): boolean {
+  const trimmed = content.trim();
+  if (!trimmed.startsWith('/')) return false;
+  return /^\/\S+\s+\S/.test(trimmed);
 }
 
 /**

@@ -126,7 +126,7 @@ export function resolveSandboxMode(input: {
  *  freezes or snapshots a session's sandbox shape must use this, so an
  *  env-forced or workflow pane cannot end up oncall without the flag. */
 export function sandboxWithholdsBotSecret(
-  botCfg: { sandbox?: unknown; readIsolation?: boolean; sandboxWithholdBotSecret?: boolean; assistantMode?: boolean },
+  botCfg: { sandbox?: unknown; readIsolation?: boolean; sandboxWithholdBotSecret?: boolean; assistantMode?: boolean; protectedResults?: boolean },
   envValue: string | undefined = process.env.BOTMUX_SANDBOX,
 ): boolean {
   // Personal-assistant mode always withholds the secret: an owner's sandbox

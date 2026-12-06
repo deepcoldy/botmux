@@ -7,9 +7,10 @@ import { FleetSupervisor, pidAlive } from '../src/core/fleet-supervisor.js';
 import { waitFleetOnline } from '../src/core/fleet-runtime.js';
 import { freshProc, type FleetState } from '../src/core/fleet-supervisor-policy.js';
 import { readFleetState, writeFleetState } from '../src/core/fleet-state-store.js';
+import { readFleetDurableProcessIdentity } from '../src/utils/process-identity.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
 
-const fault = vi.hoisted(() => ({ path: '', pid: 0, transition: '', failed: false }));
+const fault = vi.hoisted(() => ({ path: '', pid: 0, otherPid: 0, transition: '', failed: false }));
 // Inject one write failure at the real store's atomic-write boundary. The rest
 // of locking, persistence, process identity and supervision remains real.
 vi.mock('../src/utils/atomic-write.js', async importOriginal => {
@@ -19,9 +20,23 @@ vi.mock('../src/utils/atomic-write.js', async importOriginal => {
     atomicWriteFileSync: (...args: Parameters<typeof actual.atomicWriteFileSync>) => {
       if (args[0] === fault.path && !fault.failed) {
         const state = JSON.parse(String(args[1])) as FleetState;
-        if (state.procs.some(p => fault.transition === 'admission'
-          ? p.pid === fault.pid && p.status === 'launching'
-          : p.name === 'botmux-old' && p.pid === 0 && p.status === 'stopped')) {
+        const launched = state.procs.find(p => p.name === 'fixture-member' && p.status === 'online' && p.pid > 1);
+        if (launched && fault.transition.startsWith('spawn-')) {
+          fault.pid = launched.pid;
+          fault.failed = true;
+          if (fault.transition === 'spawn-after') actual.atomicWriteFileSync(...args);
+          if (fault.transition === 'spawn-foreign') {
+            launched.pid = fault.otherPid;
+            launched.processStart = readFleetDurableProcessIdentity(fault.otherPid);
+            actual.atomicWriteFileSync(args[0], JSON.stringify(state), args[2]);
+          }
+          throw Object.assign(new Error('injected spawn state failure'), { code: 'ENOSPC' });
+        }
+        if (fault.transition === 'retire-drop'
+          ? state.procs.length === 0
+          : state.procs.some(p => fault.transition === 'admission'
+            ? p.pid === fault.pid && p.status === 'launching'
+            : p.name === 'botmux-old' && p.pid === 0 && p.status === 'stopped')) {
           fault.failed = true;
           throw Object.assign(new Error('injected ENOSPC'), { code: 'ENOSPC' });
         }
@@ -113,6 +128,197 @@ describe('fleet orphan retirement with a failed durable write', () => {
       }
       if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(2000);
       vi.useRealTimers();
+      await sup.stopAll();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('drops an unconfigured recycled pid row in start() filter when retireUnowned completion write fails', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-recycled-filter-'));
+    const statePath = join(root, 'fleet.json');
+    const distDir = join(root, 'dist'); mkdirSync(distDir);
+    const script = join(distDir, 'unrelated.js');
+    writeFileSync(script, "setInterval(() => {}, 1000); console.log('ready');");
+    const unrelated = spawnTsScript(script, [], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const sup = new FleetSupervisor({ statePath, distDir, cwd: root, daemonEnv: {}, log: () => {} });
+    try {
+      let output = '';
+      for await (const data of unrelated.stdout!) {
+        output += data.toString();
+        if (output.includes('ready')) break;
+      }
+      const currentIdentity = readFleetDurableProcessIdentity(unrelated.pid!);
+      if (!currentIdentity) throw new Error('cannot read unrelated fixture identity');
+      writeFleetState(statePath, {
+        supervisorPid: 0, supervisorStartedAt: 'prior',
+        procs: [{
+          ...freshProc('botmux-plugin-recycled', '', unrelated.pid!, 'T'),
+          processStart: `${currentIdentity}:recycled`,
+        }],
+      });
+      Object.assign(fault, { path: statePath, pid: unrelated.pid!, transition: 'retire-drop', failed: false });
+      sup.start([]);
+      expect(fault.failed).toBe(true);
+      expect(readFleetState(statePath)!.procs).toEqual([]);
+      expect(pidAlive(unrelated.pid!)).toBe(true);
+    } finally {
+      fault.path = '';
+      if (unrelated.exitCode === null && unrelated.signalCode === null) {
+        const exited = once(unrelated, 'exit'); unrelated.kill('SIGKILL'); await exited;
+      }
+      await sup.stopAll();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+
+describe('fleet member startup with a failed durable write', () => {
+  it.each(['before', 'after'])('reconciles a write error %s publishing the spawned generation', async when => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-spawn-commit-'));
+    const statePath = join(root, 'fleet.json');
+    // Each fixture exits on its own when the test removes its directory, even if
+    // an unfixed supervisor loses the child handle from the failed write.
+    const spec = {
+      name: 'fixture-member', appId: '', botIndex: -1,
+      external: { command: process.execPath, args: ['-e',
+        "setInterval(() => { if (!require('node:fs').existsSync(process.argv[1])) process.exit(0); }, 20)", root],
+        autorestart: false },
+    };
+    const sup = new FleetSupervisor({ statePath, distDir: root, cwd: root, daemonEnv: {}, log: () => {} });
+    try {
+      sup.start([]);
+      const initial = readFleetState(statePath)!;
+      const previous = { ...freshProc(spec.name, spec.appId, 0, 'old'), generation: 4, status: 'stopped' as const };
+      writeFleetState(statePath, { ...initial, procs: [previous] });
+      Object.assign(fault, { path: statePath, pid: 0, transition: 'spawn-' + when, failed: false });
+      if (when === 'before') {
+        await expect(sup.upsertExternal(spec)).rejects.toThrow('injected spawn state failure');
+        expect(() => sup.startOneBot(spec)).toThrow(/waiting for unrecorded child/);
+        const deadline = Date.now() + 1_500;
+        while (pidAlive(fault.pid) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+        expect(pidAlive(fault.pid)).toBe(false);
+        expect(readFleetState(statePath)?.procs).toEqual([previous]);
+      } else {
+        await sup.upsertExternal(spec);
+        expect(pidAlive(fault.pid)).toBe(true);
+      }
+      expect(fault.failed).toBe(true);
+      await sup.upsertExternal(spec);
+      const row = readFleetState(statePath)?.procs.find(p => p.name === spec.name);
+      expect(row?.status).toBe('online');
+      expect(row?.generation).toBe(5);
+      expect(row?.pid === fault.pid).toBe(when === 'after');
+      expect(pidAlive(row!.pid)).toBe(true);
+      await sup.stopOneBot(spec.name);
+      expect(pidAlive(row!.pid)).toBe(false);
+    } finally {
+      fault.path = '';
+      await sup.stopAll();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a live foreign row of the same name when stopping during admission rollback', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-failed-start-foreign-'));
+    const statePath = join(root, 'fleet.json');
+    const script = join(root, 'child.cjs');
+    writeFileSync(script, "setInterval(() => { if (!require('node:fs').existsSync(__filename)) process.exit(0); }, 20);");
+    const other = spawnTsScript(script, [], { stdio: 'ignore' });
+    const spec = { name: 'fixture-member', appId: '', botIndex: -1,
+      external: { command: process.execPath, args: [script], autorestart: false } };
+    const sup = new FleetSupervisor({ statePath, distDir: root, cwd: root, daemonEnv: {}, log: () => {} });
+    try {
+      await once(other, 'spawn');
+      sup.start([]);
+      Object.assign(fault, { path: statePath, otherPid: other.pid!, transition: 'spawn-foreign', failed: false });
+      expect(() => sup.startOneBot(spec)).toThrow('injected spawn state failure');
+      await sup.stopAll();
+      expect(pidAlive(other.pid!)).toBe(true);
+      expect(readFleetState(statePath)?.procs).toMatchObject([{ pid: other.pid, status: 'online', generation: 1 }]);
+    } finally {
+      fault.path = '';
+      if (other.exitCode === null && other.signalCode === null) {
+        const exited = once(other, 'exit'); other.kill('SIGKILL'); await exited;
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('blocks a renamed retry of the same bot until exit, while allowing an unrelated bot to start', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-spawn-retry-'));
+    const statePath = join(root, 'fleet.json');
+    writeFileSync(join(root, 'index-daemon.js'), "setInterval(() => { if (!require('node:fs').existsSync(__filename)) process.exit(0); }, 20);");
+    const spec = { name: 'fixture-member', appId: 'cli_one', botIndex: 0 };
+    const renamed = { ...spec, name: 'fixture-renamed' };
+    const sibling = { name: 'other-member', appId: 'cli_two', botIndex: 1 };
+    const sup = new FleetSupervisor({ statePath, distDir: root, cwd: root, daemonEnv: {}, log: () => {} });
+    try {
+      sup.start([]);
+      Object.assign(fault, { path: statePath, transition: 'spawn-before', failed: false });
+      expect(() => sup.startOneBot(spec)).toThrow('injected spawn state failure');
+      expect(() => sup.startOneBot(renamed)).toThrow(/waiting for unrecorded child/);
+      sup.startOneBot(sibling);
+      const siblingRow = readFleetState(statePath)!.procs.find(p => p.name === sibling.name)!;
+      expect(pidAlive(siblingRow.pid)).toBe(true);
+      const deadline = Date.now() + 1_500;
+      while (pidAlive(fault.pid) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+      expect(pidAlive(fault.pid)).toBe(false);
+      sup.startOneBot(renamed);
+      const rows = readFleetState(statePath)!.procs;
+      expect(rows).toHaveLength(2);
+      expect(rows.find(p => p.name === sibling.name)).toEqual(siblingRow);
+      expect(rows.find(p => p.name === renamed.name)?.status).toBe('online');
+    } finally {
+      fault.path = '';
+      await sup.stopAll();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('contains an uncommitted crash-restart inside its timer and lets an explicit retry recover', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-scheduled-admission-'));
+    const statePath = join(root, 'fleet.json');
+    const script = join(root, 'member.cjs');
+    writeFileSync(script, `
+      const fs = require('node:fs');
+      setInterval(() => {
+        if (!fs.existsSync(__filename)) process.exit(0);
+        if (fs.existsSync(process.argv[2])) { fs.unlinkSync(process.argv[2]); process.exit(1); }
+      }, 20);
+    `);
+    const member = { name: 'fixture-member', appId: '', botIndex: -1,
+      external: { command: process.execPath, args: [script, join(root, 'crash')], autorestart: true } };
+    const sibling = { ...member, name: 'healthy', external: { ...member.external, args: [script, join(root, 'unused')] } };
+    const log = vi.fn();
+    const sup = new FleetSupervisor({ statePath, distDir: root, cwd: root, daemonEnv: {}, log,
+      policy: { maxRestarts: 3, restartDelayMs: 50 } });
+    try {
+      sup.start([]);
+      await sup.upsertExternal(member);
+      await sup.upsertExternal(sibling);
+      const healthy = readFleetState(statePath)!.procs.find(p => p.name === sibling.name)!;
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      writeFileSync(join(root, 'crash'), '');
+      const deadline = Date.now() + 3_000;
+      while (readFleetState(statePath)?.procs.find(p => p.name === member.name)?.status !== 'launching' && Date.now() < deadline) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+      expect(readFleetState(statePath)!.procs.find(p => p.name === member.name)?.status).toBe('launching');
+      Object.assign(fault, { path: statePath, transition: 'spawn-before', failed: false, pid: 0 });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(fault.failed).toBe(true);
+      expect(log.mock.calls.some(([message]) => String(message).includes('injected spawn state failure'))).toBe(true);
+      vi.useRealTimers();
+      await vi.waitFor(() => expect(pidAlive(fault.pid)).toBe(false));
+      await sup.upsertExternal(member);
+      const rows = readFleetState(statePath)!.procs;
+      expect(rows.find(p => p.name === member.name)).toMatchObject({ status: 'online', generation: 2 });
+      expect(rows.find(p => p.name === sibling.name)).toEqual(healthy);
+      expect(pidAlive(healthy.pid)).toBe(true);
+    } finally {
+      if (vi.isFakeTimers()) vi.useRealTimers();
+      fault.path = '';
       await sup.stopAll();
       rmSync(root, { recursive: true, force: true });
     }

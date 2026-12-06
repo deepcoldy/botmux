@@ -17,9 +17,10 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, existsSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import {
   prepareTriggerUserCliEnv,
+  publishedIdentityShape,
   renderIdentityEnv,
   renderIdentityWrapper,
   IDENTITY_DENIED_EXIT_CODE,
@@ -33,9 +34,11 @@ import {
   recallProvenIdentityContent,
   forgetProvenIdentityContent,
   sessionActiveTurnPath,
+  sessionIdentityBinDir,
   installIdentityWrapper,
   identityWrapperInstalled,
   renderGitAskpassScript,
+  renderGitCommitWrapper,
   installGitAskpass,
   gitIdentityConfigEnv,
   gitIdentityConfigPairs,
@@ -49,6 +52,219 @@ beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'botmux-cli-identity-')); })
 afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
 const SESSION = 'sess-abc123';
+
+describe('per-turn git commit identity', () => {
+  it('looks up each commit, preserves authors on replay and refuses an unverified writer', () => {
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const repo = join(dir, 'repository');
+    const actor = join(dir, 'current actor');
+    const wrapper = join(dir, 'git');
+    writeFileSync(wrapper, renderGitCommitWrapper(realGit, ['cat', actor]), { mode: 0o755 });
+    const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1' };
+    const git = (...args: string[]) => execFileSync(wrapper, ['-C', repo, ...args],
+      { env, encoding: 'utf8' }).trim();
+    const identity = () => git('log', '-1', '--format=%an <%ae> | %cn <%ce>');
+    execFileSync(realGit, ['init', '-q', '-b', 'main', repo], { env });
+    git('config', 'user.name', 'Host');
+    git('config', 'user.email', 'host@example.org');
+    git('config', 'author.email', 'host-author@example.org');
+    git('config', 'committer.email', 'host-committer@example.org');
+    writeFileSync(actor, 'one@example.org');
+    git('commit', '--allow-empty', '-m', 'one');
+    expect(identity()).toBe('one <one@example.org> | one <one@example.org>');
+    git('checkout', '-qb', 'topic');
+    writeFileSync(actor, 'two@example.org');
+    writeFileSync(join(repo, 'change'), 'two');
+    git('add', 'change');
+    git('commit', '-m', 'two');
+    expect(identity()).toBe('two <two@example.org> | two <two@example.org>');
+    git('checkout', '-q', 'main');
+    writeFileSync(actor, 'one@example.org');
+    git('cherry-pick', 'topic');
+    expect(identity()).toBe('two <two@example.org> | one <one@example.org>');
+    git('-c', 'user.email=explicit@example.org', 'commit', '--allow-empty',
+      '--author=Guest <guest@example.org>', '-m', 'override');
+    expect(identity()).toBe('Guest <guest@example.org> | one <explicit@example.org>');
+    const head = git('rev-parse', 'HEAD');
+    rmSync(actor);
+    expect(spawnSync(wrapper, ['-C', repo, 'commit', '--allow-empty', '-m', 'refused'], { env }).status).toBe(77);
+    expect(git('status', '--porcelain')).toBe('');
+    expect(git('rev-parse', 'HEAD')).toBe(head);
+  });
+
+  it('governs value-taking global options and ambient identity env vars', () => {
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const repo = join(dir, 'bypass-repo');
+    const actor = join(dir, 'bypass-actor');
+    const wrapper = join(dir, 'git');
+    writeFileSync(wrapper, renderGitCommitWrapper(realGit, ['cat', actor]), { mode: 0o755 });
+    const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1' };
+    const git = (...args: string[]) => execFileSync(wrapper, ['-C', repo, ...args],
+      { env, encoding: 'utf8' }).trim();
+    const identity = () => git('log', '-1', '--format=%ae | %ce');
+    execFileSync(realGit, ['init', '-q', '-b', 'main', repo], { env });
+    git('config', 'user.name', 'Host');
+    git('config', 'user.email', 'host@example.org');
+    git('config', 'author.email', 'host-author@example.org');
+    git('config', 'committer.email', 'host-committer@example.org');
+    writeFileSync(actor, 'actor@example.org');
+
+    // A separate-argv global option used to terminate option parsing in the
+    // wrapper, so the commit subcommand passed through unwrapped and landed
+    // with the host's author/committer.
+    git('--shallow-file', join(dir, 'shallow'), 'commit', '--allow-empty', '-m', 'via-shallow-file');
+    expect(identity()).toBe('actor@example.org | actor@example.org');
+
+    // GIT_AUTHOR_*/GIT_COMMITTER_* outrank every -c config key in git; the
+    // wrapper must clear them so ambient shell exports cannot override the
+    // attested actor. Explicit argv overrides stay honored (covered above).
+    execFileSync(wrapper, ['-C', repo, 'commit', '--allow-empty', '-m', 'via-env'], {
+      env: {
+        ...env,
+        GIT_AUTHOR_NAME: 'Env Author', GIT_AUTHOR_EMAIL: 'env-author@example.org',
+        GIT_COMMITTER_NAME: 'Env Committer', GIT_COMMITTER_EMAIL: 'env-committer@example.org',
+      },
+      encoding: 'utf8',
+    });
+    expect(identity()).toBe('actor@example.org | actor@example.org');
+
+    // Parser-level guard for a value-taking global that this git version may
+    // not itself accept: with no resolvable actor the wrapper must refuse (77)
+    // before git runs, proving the option consumed its value instead of
+    // falling through to passthrough (which would surface git's own error).
+    rmSync(actor);
+    const unknownGlobal = spawnSync(wrapper,
+      ['-C', repo, '--replace-git-ref', 'refs/replace/x', 'commit', '--allow-empty', '-m', 'x'],
+      { env, encoding: 'utf8' });
+    expect(unknownGlobal.status).toBe(77);
+  });
+
+  it('keeps Git attribution enabled when worker filtering leaves no ordinary tools', () => {
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH };
+    prepareTriggerUserCliEnv(env, dir, SESSION, {
+      enabled: true, tools: ['bytedcli'], gitCommitIdentity: true,
+    }, () => {}, 'single');
+    const wrapper = join(env.BOTMUX_IDENTITY_BIN!, 'git');
+    expect(existsSync(wrapper)).toBe(true);
+
+    // This is the exact shape after bound-Lark worker filtering hands lark-cli
+    // to its dedicated binding. The Git opt-in must survive both cleanup and
+    // the installation early return, independently of ordinary tools.
+    const filtered = { enabled: true, tools: [], gitCommitIdentity: true };
+    prepareTriggerUserCliEnv(env, dir, SESSION, filtered, () => {}, 'single');
+    expect(existsSync(wrapper)).toBe(true);
+
+    // A failed re-install must not expose the cleanup half of the write: the
+    // previously working wrapper stays until the replacement can be rendered.
+    const path = env.PATH;
+    try {
+      env.PATH = join(dir, 'no-git-on-path');
+      expect(() => prepareTriggerUserCliEnv(env, dir, SESSION, filtered, () => {}, 'single'))
+        .toThrow(/requires git on PATH/);
+      expect(existsSync(wrapper)).toBe(true);
+    } finally {
+      env.PATH = path;
+    }
+
+    prepareTriggerUserCliEnv(env, dir, SESSION, { ...filtered, gitCommitIdentity: false }, () => {}, 'single');
+    expect(existsSync(wrapper)).toBe(false);
+
+    const freshEnv: NodeJS.ProcessEnv = { PATH: process.env.PATH };
+    prepareTriggerUserCliEnv(freshEnv, dir, SESSION, filtered, () => {}, 'single');
+    expect(existsSync(wrapper)).toBe(true);
+    expect(freshEnv.PATH?.split(delimiter)).toContain(freshEnv.BOTMUX_IDENTITY_BIN);
+  });
+
+  it('refuses BOTMUX_AS on managed writes without changing other Git commands', () => {
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const repo = join(dir, 'speaker-repo');
+    const actor = join(dir, 'speaker-actor');
+    const wrapper = join(dir, 'git');
+    writeFileSync(wrapper, renderGitCommitWrapper(realGit, ['cat', actor]), { mode: 0o755 });
+    writeFileSync(actor, 'actor@example.org');
+    const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1' };
+    const git = (...args: string[]) => execFileSync(realGit, ['-C', repo, ...args], { env, encoding: 'utf8' }).trim();
+    execFileSync(realGit, ['init', '-q', repo], { env });
+    git('config', 'user.name', 'Host');
+    git('config', 'user.email', 'host@example.org');
+    git('commit', '--allow-empty', '-m', 'base');
+    const head = git('rev-parse', 'HEAD');
+
+    const asEnv = { ...env, BOTMUX_AS: 'ou_other' };
+    const denied = spawnSync(wrapper, ['-C', repo, 'commit', '--allow-empty', '-m', 'wrong-speaker'], {
+      env: asEnv, encoding: 'utf8',
+    });
+    expect(denied.status).toBe(77);
+    expect(git('rev-parse', 'HEAD')).toBe(head);
+
+    // The guard belongs only to commit-family writes. In particular it must
+    // not disable ordinary reads or the separate speaker-aware push flow.
+    expect(spawnSync(wrapper, ['-C', repo, 'status', '--porcelain'], { env: asEnv }).status).toBe(0);
+    expect(spawnSync(wrapper, ['-C', repo, 'commit', '--allow-empty', '-m', 'empty-as'], {
+      env: { ...env, BOTMUX_AS: '' },
+    }).status).toBe(0);
+    expect(git('log', '-1', '--format=%ae | %ce')).toBe('actor@example.org | actor@example.org');
+  });
+
+  it('keeps governing the subcommand after --exec-path=<path>', () => {
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const execPath = execFileSync(realGit, ['--exec-path'], { encoding: 'utf8' }).trim();
+    const repo = join(dir, 'exec-path-repo');
+    const actor = join(dir, 'exec-path-actor');
+    const wrapper = join(dir, 'git');
+    writeFileSync(wrapper, renderGitCommitWrapper(realGit, ['cat', actor]), { mode: 0o755 });
+    const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1' };
+    const git = (...args: string[]) => execFileSync(realGit, ['-C', repo, ...args], { env, encoding: 'utf8' }).trim();
+    execFileSync(realGit, ['init', '-q', repo], { env });
+    git('config', 'user.name', 'Host');
+    git('config', 'user.email', 'host@example.org');
+    git('commit', '--allow-empty', '-m', 'base');
+    const head = git('rev-parse', 'HEAD');
+    const args = [`--exec-path=${execPath}`, '-C', repo, 'commit', '--allow-empty', '-m', 'via-exec-path'];
+
+    // Unlike bare --exec-path, the equals form selects Git's core directory and
+    // then RUNS the subcommand. It must never become an actor/BOTMUX_AS bypass.
+    const denied = spawnSync(wrapper, args, { env, encoding: 'utf8' });
+    expect(denied.status).toBe(77);
+    expect(git('rev-parse', 'HEAD')).toBe(head);
+
+    writeFileSync(actor, 'actor@example.org');
+    const allowed = spawnSync(wrapper, args, { env, encoding: 'utf8' });
+    expect(allowed.status).toBe(0);
+    expect(git('log', '-1', '--format=%ae | %ce')).toBe('actor@example.org | actor@example.org');
+  });
+
+  it('passes through terminal global information options without an actor', () => {
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const wrapper = join(dir, 'git');
+    writeFileSync(wrapper, renderGitCommitWrapper(realGit, ['cat', join(dir, 'missing-actor')]), { mode: 0o755 });
+    const env = {
+      PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1',
+      GIT_PAGER: 'cat', PAGER: 'cat', MANPAGER: 'cat',
+    };
+    for (const args of [
+      ['--help', 'commit'], ['-h', 'commit'], ['--version', 'commit'],
+      ['--exec-path', 'commit'], ['--html-path', 'commit'],
+      ['--man-path', 'commit'], ['--info-path', 'commit'], ['--list-cmds=main', 'commit'],
+    ]) {
+      const expected = spawnSync(realGit, args, { env, encoding: 'utf8' });
+      expect(expected.status, args.join(' ')).toBe(0);
+      const actual = spawnSync(wrapper, args, { env, encoding: 'utf8' });
+      expect(actual.status, args.join(' ')).toBe(0);
+      expect(actual.stdout).toBe(expected.stdout);
+    }
+  });
+
+  it('installs the wrapper only for opted-in sessions and removes it on respawn', () => {
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH };
+    const policy = { enabled: true, tools: ['bytedcli' as const], gitCommitIdentity: true };
+    prepareTriggerUserCliEnv(env, dir, SESSION, policy, () => {}, 'single');
+    const wrapper = join(env.BOTMUX_IDENTITY_BIN!, 'git');
+    expect(readFileSync(wrapper, 'utf8')).toContain('--git-actor-email');
+    prepareTriggerUserCliEnv(env, dir, SESSION, { ...policy, gitCommitIdentity: false }, () => {}, 'single');
+    expect(existsSync(wrapper)).toBe(false);
+  });
+});
 
 describe('renderIdentityEnv', () => {
   it('emits the pair lark-cli needs — token alone makes it refuse outright', () => {
@@ -307,6 +523,70 @@ describe('applyTurnGitConfigEnv resets the direct-exec channel', () => {
 });
 
 describe('prepareTriggerUserCliEnv returns the turn git-config carrier', () => {
+  it('refuses machine credentials for managed Git on single-snapshot sessions, including when bytedcli is absent', () => {
+    const env: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: join(dir, 'gitconfig'), GIT_TERMINAL_PROMPT: '0',
+    };
+    writeFileSync(env.GIT_CONFIG_GLOBAL!, '[credential]\n'
+      + '\thelper = "!f() { echo username=machine; echo password=machine-token; }; f"\n');
+    const policy = { enabled: true, tools: ['bytedcli'] as const, gitHost: 'git.example.com' };
+    prepareTurnGitConfigEnv(env, dir, SESSION, { ...policy, tools: [...policy.tools] }, () => {}, 'single');
+    const fill = () => spawnSync('git', ['credential', 'fill'], {
+      cwd: dir, env, encoding: 'utf8', input: 'protocol=https\nhost=git.example.com\n\n',
+    });
+    publishActiveTurn(dir, SESSION, 'om_before');
+    expect(fill().stdout).toContain('username=machine');
+    publishActiveTurn(dir, SESSION, 'trg_runas_webhook_first');
+    const denied = fill();
+    expect(denied.status).not.toBe(0);
+    expect(denied.stdout).not.toContain('machine-token');
+    publishActiveTurn(dir, SESSION, 'om_after');
+    expect(fill().stdout).toContain('username=machine');
+  });
+
+  it('refuses a queued Webhook identity in a single-snapshot wrapper even when the live arrival names the same person', () => {
+    const real = join(dir, 'tool');
+    const wrapper = join(dir, 'bytedcli');
+    writeFileSync(real, '#!/bin/sh\nprintf called\n', { mode: 0o700 });
+    writeFileSync(wrapper, renderIdentityWrapper('bytedcli', real, 'single'), { mode: 0o700 });
+    const openId = 'ou_caller';
+    writeSessionIdentity(dir, SESSION, { tool: 'bytedcli', cloudJwt: 'ordinary', openId, turnId: 'om_previous' }, 'single');
+    const run = () => spawnSync(wrapper, ['some-service', 'list'], {
+      env: { PATH: process.env.PATH, SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION }, encoding: 'utf8',
+    });
+    publishActiveTurn(dir, SESSION, 'om_current', undefined, openId);
+    expect(run().stdout).toBe('called');
+    publishActiveTurn(dir, SESSION, 'om_current', undefined, openId, 'trg_runas_webhook_request');
+    const denied = run();
+    expect(denied.status).toBe(77);
+    expect(denied.stdout).toBe('');
+  });
+
+  it('keeps each Webhook HOME separate from stored logins and from earlier requests by the same person', () => {
+    const home = (turnId: string) => publishedIdentityShape(dir, SESSION, {
+      tool: 'bytedcli', openId: 'ou_caller', turnId,
+    }).home;
+    expect(home('om_before')).toBe(home('om_after'));
+    expect(new Set([home('om_before'), home('trg_runas_webhook_first'), home('trg_runas_webhook_second')]).size).toBe(3);
+    expect(home('trg_runas_webhook_first')).toBe(home('trg_runas_webhook_first'));
+  });
+
+  it('only passes credentials returned for this request to the real ByteCloud CLI', () => {
+    const real = join(dir, 'real');
+    const resolver = join(dir, 'resolve');
+    const wrapper = join(dir, 'bytedcli');
+    const privateHome = join(dir, 'request-home');
+    writeFileSync(real, '#!/bin/sh\nprintf "%s\\n" "$HOME" "$BYTEDCLI_USER_CLOUD_JWT" "${BYTEDCLI_USER_CODE_JWT:-absent}" "${CLOUD_JWT:-absent}"\n', { mode: 0o700 });
+    writeFileSync(resolver, `#!/bin/sh\nprintf '%s\\n' BOTMUX_IDENTITY_MODE=user BOTMUX_IDENTITY_TURN=trg_runas_webhook_first BOTMUX_IDENTITY_HOME=${privateHome} BYTEDCLI_USER_CLOUD_JWT=request-token\n`, { mode: 0o700 });
+    writeFileSync(wrapper, renderIdentityWrapper('bytedcli', real, 'proven', [resolver]), { mode: 0o700 });
+    const result = spawnSync(wrapper, ['some-service', 'list'], {
+      env: { PATH: process.env.PATH, HOME: dir, BYTEDCLI_USER_CODE_JWT: 'old-code', CLOUD_JWT: 'old-cloud' }, encoding: 'utf8',
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim().split('\n')).toEqual([privateHome, 'request-token', 'absent', 'absent']);
+  });
+
   it('returns the host-scoped attribution pairs for an installed bytedcli wrapper', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'pr2203-prepare-data-'));
     const binDir = mkdtempSync(join(tmpdir(), 'pr2203-prepare-bin-'));
@@ -1192,6 +1472,29 @@ describe('renderIdentityWrapper', () => {
     expect(runWrapper(wrapperPath, { SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION })).toBe('a|tok|');
   });
 
+  it('refuses a legacy unstamped identity when the live turn is runAs', () => {
+    const wrapperPath = join(dir, 'lark-cli');
+    writeFileSync(wrapperPath, renderIdentityWrapper('lark-cli', stubTool()));
+    publishActiveTurn(dir, SESSION, 'trg_runas_live', undefined, 'ou-runas');
+    // Simulate a stale legacy write landing after activation. It must not be
+    // accepted merely because one side of the turn binding is missing.
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'lark-cli', appId: 'a', userAccessToken: 'old-token', openId: 'ou-old',
+    }, 'single');
+    expect(runDenied(wrapperPath, { SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION }).status)
+      .toBe(IDENTITY_DENIED_EXIT_CODE);
+  });
+
+  it('refuses a runAs-stamped identity when the live turn marker is missing', () => {
+    const wrapperPath = join(dir, 'lark-cli');
+    writeFileSync(wrapperPath, renderIdentityWrapper('lark-cli', stubTool()));
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'lark-cli', appId: 'a', userAccessToken: 'runas-token', turnId: 'trg_runas_live', openId: 'ou-runas',
+    }, 'single');
+    expect(runDenied(wrapperPath, { SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION }).status)
+      .toBe(IDENTITY_DENIED_EXIT_CODE);
+  });
+
   // Proven material may exist for a prepared turn, but the wrapper executes
   // nothing until the channel proves the current execution: a runner that
   // cannot prove denies 77 regardless of what is in memory or on disk.
@@ -1428,6 +1731,35 @@ describe('active-turn file is one atomic (turn, caller) pair', () => {
     publishActiveTurn(dir, SESSION, 'turn-A');
     expect(readFileSync(sessionActiveTurnPath(dir, SESSION), 'utf8').split('\n').slice(0, 2)).toEqual(['turn-A', '']);
   });
+  it('runAs activation removes the old single snapshot but same-turn rewrites preserve its replacement', () => {
+    publishActiveTurn(dir, SESSION, 'om_old', undefined, 'ou-old');
+    const path = writeSessionIdentity(dir, SESSION, {
+      tool: 'lark-cli', appId: 'a', userAccessToken: 'old-token', turnId: 'om_old', openId: 'ou-old',
+    }, 'single');
+
+    publishActiveTurn(dir, SESSION, 'trg_runas_new', undefined, 'ou-runas');
+    expect(existsSync(path)).toBe(false);
+
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'lark-cli', appId: 'a', userAccessToken: 'runas-token', turnId: 'trg_runas_new', openId: 'ou-runas',
+    }, 'single');
+    publishActiveTurn(dir, SESSION, 'trg_runas_new', undefined, 'ou-runas');
+    expect(existsSync(path)).toBe(true);
+    expect(readFileSync(path, 'utf8')).toContain('runas-token');
+  });
+
+  it('runAs snapshot invalidation failure escapes before the old live marker changes', () => {
+    publishActiveTurn(dir, SESSION, 'om_old', undefined, 'ou-old');
+    const before = readFileSync(sessionActiveTurnPath(dir, SESSION), 'utf8');
+    mkdirSync(sessionIdentityPath(dir, SESSION, 'lark-cli'));
+    expect(() => publishActiveTurn(dir, SESSION, 'trg_runas_new', undefined, 'ou-runas')).toThrow();
+    expect(readFileSync(sessionActiveTurnPath(dir, SESSION), 'utf8')).toBe(before);
+  });
+  it('runAs marker-write failure escapes while an ordinary turn keeps best-effort behavior', () => {
+    mkdirSync(sessionActiveTurnPath(dir, SESSION), { recursive: true });
+    expect(() => publishActiveTurn(dir, SESSION, 'trg_runas_new', undefined, 'ou-runas')).toThrow();
+    expect(() => publishActiveTurn(dir, SESSION, 'om_old', undefined, 'ou-old')).not.toThrow();
+  });
 });
 
 describe('installIdentityWrapper', () => {
@@ -1609,5 +1941,80 @@ describe('tool-owning process identity environment', () => {
     const env = { PATH: '/usr/bin:/bin' };
     prepareTriggerUserCliEnv(env, dir, SESSION, undefined, () => {});
     expect(env).toEqual({ PATH: '/usr/bin:/bin' });
+  });
+});
+
+// Merge regression for PR #4055 + #4040 (review P2): the git wrapper install
+// condition must not write a real_git='' wrapper in strict mode when no git is
+// visible on the initial PATH, or it would intercept a git added by a later
+// login-shell PATH and fail with 126. Webhook mode keeps the dynamic PATH search.
+describe('git wrapper install PATH boundary', () => {
+  it('strict mode without an initial git installs no empty-real_git wrapper, so a later PATH git is reachable', async () => {
+    // The strict broker entry resolves only under the Bun/TS runner context (same
+    // harness as test/bytedcli-strict-runtime.test.ts); the regression is in the
+    // wrapper install condition inside prepareTriggerUserCliEnv.
+    const { spawnSyncBunTsEvalWithRepoImports } = await import('./helpers/ts-runner.js');
+    const result = spawnSyncBunTsEvalWithRepoImports(`
+      import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs';
+      import { tmpdir } from 'node:os';
+      import { join, delimiter } from 'node:path';
+      import { spawnSync } from 'node:child_process';
+      import { prepareTriggerUserCliEnv, sessionIdentityBinDir } from './src/core/cli-identity.ts';
+      const root = mkdtempSync(join(tmpdir(), 'git-late-path-strict-'));
+      try {
+        const emptyBin = join(root, 'empty-bin');
+        mkdirSync(emptyBin, { recursive: true });
+        const lateBin = join(root, 'late-bin');
+        mkdirSync(lateBin, { recursive: true });
+        writeFileSync(join(lateBin, 'git'), '#!/bin/sh\\necho late-real-git\\n', { mode: 0o755 });
+        const env = { PATH: emptyBin, HOME: root, GIT_CONFIG_NOSYSTEM: '1' };
+        const policy = { enabled: true, tools: ['bytedcli'], bytecloudExecution: 'read-machine-write-actor', gitHost: 'code.example.com' };
+        prepareTriggerUserCliEnv(env, root, 'sess-abc123', policy, () => {}, 'proven',
+          { appId: 'app', ipcPort: 1 }, { loopbackShared: true });
+        const wrapperDir = sessionIdentityBinDir(root, 'sess-abc123');
+        if (existsSync(join(wrapperDir, 'git'))) throw new Error('strict mode installed an empty-real_git git wrapper');
+        const probe = spawnSync('git', ['--version'], {
+          encoding: 'utf8',
+          env: { ...process.env, PATH: wrapperDir + delimiter + lateBin },
+        });
+        if (probe.status !== 0 || probe.stdout.trim() !== 'late-real-git') {
+          throw new Error('late PATH git unreachable: status=' + probe.status + ' stdout=' + probe.stdout + ' stderr=' + probe.stderr);
+        }
+        process.stdout.write('strict-late-path-ok');
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    `, { cwd: process.cwd(), encoding: 'utf8', timeout: 30_000 });
+    expect(result.status, String(result.stderr)).toBe(0);
+    expect(result.stdout).toBe('strict-late-path-ok');
+  });
+
+  it('webhook mode still installs the dynamic-PATH git wrapper when no git is on the initial PATH', () => {
+    const root = mkdtempSync(join(tmpdir(), 'git-late-path-webhook-'));
+    try {
+      const emptyBin = join(root, 'empty-bin');
+      mkdirSync(emptyBin, { recursive: true });
+      const lateBin = join(root, 'late-bin');
+      mkdirSync(lateBin, { recursive: true });
+      writeFileSync(join(lateBin, 'git'), '#!/bin/sh\necho webhook-late-git\n', { mode: 0o755 });
+      const env: NodeJS.ProcessEnv = { PATH: emptyBin, HOME: root, GIT_CONFIG_NOSYSTEM: '1' };
+      const policy: any = {
+        enabled: true, tools: ['bytedcli'], capabilities: ['bytecloud'],
+        bytecloudExecution: 'trigger-user', gitHost: 'code.example.com',
+      };
+      prepareTriggerUserCliEnv(env, root, SESSION, policy, () => {}, 'proven',
+        { appId: 'app', ipcPort: 1 }, { loopbackShared: true });
+      const wrapperDir = sessionIdentityBinDir(root, SESSION);
+      expect(existsSync(join(wrapperDir, 'git'))).toBe(true);
+      expect(existsSync(join(wrapperDir, 'botmux-webhook-git-credential'))).toBe(true);
+      const probe = spawnSync(join(wrapperDir, 'git'), ['--version'], {
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${lateBin}${delimiter}${process.env.PATH ?? ''}` },
+      });
+      expect(probe.status, String(probe.stderr)).toBe(0);
+      expect(probe.stdout.trim()).toContain('webhook-late-git');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

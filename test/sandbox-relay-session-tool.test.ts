@@ -273,12 +273,26 @@ describe('fs-policy: withholdSendCredential', () => {
       expect(a, platform).not.toBe('readOnly');
     }
   });
+
+  it('exposes only the non-sensitive protected index read-only without re-hiding credentials', () => {
+    const base = { platform: 'linux' as const, homeDir: '/home/u', botmuxHome: '/home/u/.botmux',
+      sessionDataDir: '/home/u/.botmux/data', workingDir: '/home/u/proj', botHome: '/home/u/.botmux/bots/cli_self' };
+    const protectedPolicy = buildFsPolicy(ctx({ ...base, protectedResults: true, withholdSendCredential: false }));
+    expect(accessForPath(protectedPolicy.rules, '/home/u/.botmux/data/protected-results-v1/index.json').access).toBe('readOnly');
+    expect(accessForPath(protectedPolicy.rules, '/home/u/.botmux/bots/cli_self/send-cred.json').access).toBe('readWrite');
+    const ordinary = buildFsPolicy(ctx(base));
+    expect(accessForPath(ordinary.rules, '/home/u/.botmux/data/protected-results-v1/index.json').access).not.toBe('readOnly');
+  });
 });
 
 describe('sandboxWithholdsBotSecret (one decision for every freeze / snapshot path)', () => {
   it.each([
     [{ sandbox: 'oncall', sandboxWithholdBotSecret: true }, undefined, true],
     [{ sandbox: true, sandboxWithholdBotSecret: true }, undefined, true],
+    [{ sandbox: true, protectedResults: true }, undefined, false],
+    [{ sandbox: 'oncall', protectedResults: true, sandboxWithholdBotSecret: false }, undefined, false],
+    [{ sandbox: true, protectedResults: true, sandboxWithholdBotSecret: true }, undefined, true],
+    [{ sandbox: true, protectedResults: true, assistantMode: true }, undefined, true],
     [{ sandboxWithholdBotSecret: true }, '1', true],
     [{ sandbox: false, sandboxWithholdBotSecret: true }, 'oncall', true],
     [{ sandbox: 'scratch', sandboxWithholdBotSecret: true }, undefined, false],
@@ -577,13 +591,21 @@ describe('buildRelaySessionToolRequest', () => {
       .toEqual({ ok: true, request: { tool: 'history', limit: 100 } });
     expect(buildRelaySessionToolRequest('quoted', ['om_a', '--raw', '--session-id', 'sid'], 'sid'))
       .toEqual({ ok: true, request: { tool: 'quoted', messageId: 'om_a', raw: true } });
+    expect(buildRelaySessionToolRequest('quoted', ['om_a', '--raw', '--no-download'], 'sid'))
+      .toEqual({ ok: true, request: { tool: 'quoted', messageId: 'om_a', raw: true, download: false } });
+    expect(buildRelaySessionToolRequest('history', ['--view=index', '--query=--session-id', '--type', 'text,interactive',
+      '--since', '2026-11-24T00:00:00+08:00', '--until=2026-11-25T00:00:00+08:00'], 'sid'))
+      .toEqual({ ok: true, request: { tool: 'history', view: 'index', query: '--session-id', types: ['text', 'interactive'],
+        since: '2026-11-24T00:00:00+08:00', until: '2026-11-25T00:00:00+08:00' } });
   });
   it.each([
-    ['history', ['--query', 'x']],
+    ['history', ['--view', 'index', '--with-card-json']],
+    ['history', ['--since', '2026-11-25', '--until', '2026-11-24']],
+    ['history', ['--type', '../file']],
     ['history', ['--session-id', 'someone-else']],
     ['history', ['--limit', '0']],
     ['quoted', ['om_a', 'om_b']],
-    ['quoted', ['om_a', '--no-download']],
+    ['quoted', ['om_a', '--no-download=false']],
     ['quoted', []],
   ] as const)('refuses %s %j', (tool, args) => {
     expect(buildRelaySessionToolRequest(tool, [...args], 'sid').ok).toBe(false);

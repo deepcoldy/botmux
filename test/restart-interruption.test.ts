@@ -215,6 +215,34 @@ describe('claudeInterruptedWork — background tasks', () => {
     expect(claudeInterruptedWork(old, Date.parse(at('10:00:06')) + RESTART_TASK_MAX_AGE_MS + 1).tasks).toEqual([]);
   });
 
+  it('settles Monitors on [Monitor expired...] without <status>, keeps them live on mid-stream/running notices, and ignores api-request-blob', () => {
+    const events: TranscriptEvent[] = [
+      ...monitorLaunch(1, '10:00:00', 'm-expired', 'watch build', 1_800_000),
+      ...monitorLaunch(2, '10:00:02', 'm-still-live', 'watch deploy', 1_800_000),
+      ...endTurn('a-end', '10:00:10'),
+      {
+        type: 'user',
+        timestamp: at('10:05:00'),
+        promptSource: 'system',
+        message: { role: 'user', content: '<task-notification>\n<task-id>m-expired</task-id>\n<result>[Monitor expired after 30m]</result>\n</task-notification>' },
+      } as TranscriptEvent,
+      {
+        type: 'user',
+        timestamp: at('10:05:10'),
+        promptSource: 'system',
+        message: { role: 'user', content: '<task-notification>\n<task-id>m-still-live</task-id>\n<status>running</status>\n<result>step 2</result>\n</task-notification>' },
+      } as TranscriptEvent,
+      {
+        type: 'api-request-blob',
+        timestamp: at('10:05:20'),
+        message: { role: 'user', content: 'copied user message' },
+      } as unknown as TranscriptEvent,
+    ];
+    const result = claudeInterruptedWork(events, Date.parse(at('10:10:00')));
+    expect(result.turnOpen).toBe(false);
+    expect(result.tasks.map(t => t.taskId)).toEqual(['m-still-live']);
+  });
+
   it('reports an agent resumed with SendMessage after it stopped, also when the old stop notice is delivered late', () => {
     const resumed = (ts: string) => toolResult(`u-send-${ts}`, ts, `call-send-${ts}`, {
       success: true, message: 'Resuming agent agent-9', resumedAgentId: 'agent-9', revivedAgentId: 'agent-9',
@@ -286,6 +314,65 @@ describe('claudeInterruptedWork — the main turn', () => {
     expect(claudeInterruptedWork(cut, BEFORE).turnOpen).toBe(true);
     expect(claudeInterruptedWork([...cut, ...endTurn('a-end', '11:05:00')], BEFORE).turnOpen).toBe(false);
   });
+
+  it('reports an interrupted foreground tool when its split response repeats a terminal stop reason', () => {
+    const tool = toolUse('a1', '11:00:10', 'call-1', 'Bash', { command: 'pwd' });
+    const response = { ...tool.message, id: 'msg_tool', role: 'assistant', stop_reason: 'prohibited_content' };
+    const cut: TranscriptEvent[] = [
+      prompt('p1', '11:00:00', 'Check the working directory'),
+      { ...tool, message: response },
+      { type: 'progress', uuid: 'p2', parentUuid: 'a1', timestamp: at('11:00:11') },
+      {
+        type: 'assistant', uuid: 'a2', timestamp: at('11:00:12'),
+        message: { ...response, content: [{ type: 'text', text: 'Checking the current directory.' }] },
+      },
+    ];
+    expect(claudeInterruptedWork(cut, BEFORE)).toEqual({ turnOpen: true, tasks: [] });
+    expect(claudeInterruptedWork([...cut, { type: 'system', subtype: 'turn_duration', timestamp: at('11:01:00') }], BEFORE).turnOpen).toBe(false);
+    expect(claudeInterruptedWork([
+      ...cut,
+      { type: 'api-request', id: 'req-next', querySource: 'repl_main_thread', timestamp: at('11:01:00') },
+      {
+        type: 'assistant', uuid: 'a3', timestamp: at('11:01:01'),
+        message: { ...response, stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done.' }] },
+      },
+    ], BEFORE).turnOpen).toBe(false);
+  });
+
+  it.each([
+    ['Stop hook feedback', {
+      type: 'user', uuid: 'hook-fb', timestamp: at('11:00:20'), isMeta: true,
+      message: { role: 'user', content: 'Stop hook feedback: rewrite the answer.' },
+    }],
+    ['continuation attachment', {
+      type: 'attachment', uuid: 'hook-att', timestamp: at('11:00:20'),
+      attachment: { type: 'hook_blocking_error', hookEvent: 'Stop' },
+    }],
+    ['blocking summary', {
+      type: 'system', subtype: 'stop_hook_summary', uuid: 'hook-sum', timestamp: at('11:00:20'),
+      preventedContinuation: false, hookAdditionalContext: ['Continue.'],
+    }],
+  ] satisfies [string, TranscriptEvent][])(
+    'closes the interrupted-work scan after a %s continuation with a reused-id final',
+    (_label, hookEv) => {
+      const tool = toolUse('a1', '11:00:10', 'call-1', 'Bash', { command: 'pwd' });
+      const response = { ...tool.message, id: 'msg_tool', role: 'assistant', stop_reason: 'prohibited_content' };
+      const cut: TranscriptEvent[] = [
+        prompt('p1', '11:00:00', 'Check the working directory'),
+        { ...tool, message: response },
+        {
+          type: 'assistant', uuid: 'a2', timestamp: at('11:00:12'),
+          message: { ...response, content: [{ type: 'text', text: 'Checking.' }] },
+        },
+        hookEv,
+        {
+          type: 'assistant', uuid: 'a3', timestamp: at('11:00:21'),
+          message: { ...response, stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done.' }] },
+        },
+      ];
+      expect(claudeInterruptedWork(cut, BEFORE).turnOpen).toBe(false);
+    },
+  );
 
   it('a prompt the model never answered is open', () => {
     expect(claudeInterruptedWork([prompt('p1', '11:00:00')], BEFORE).turnOpen).toBe(true);

@@ -2,6 +2,7 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
+import { selectWeighted } from '../utils/weighted-choice.js';
 import type { BotConfig } from '../bot-registry.js';
 import type { Session } from '../types.js';
 import { resolveCliRuntime, snapshotCliRuntime, runtimePathOverride } from '../adapters/cli/runtime.js';
@@ -40,6 +41,7 @@ export function normalizeCodexInstancePool(raw: unknown, bot: Partial<BotConfig>
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) invalid('expected an object');
   const p = raw as CodexInstancePool;
   if (p.enabled && bot.codexProfile) invalid('random instance selection cannot be combined with codexProfile');
+  if (bot.backendType === 'hc') invalid("the hc backend cannot yet prove a reused pane's instance binding before attaching; use backendType tmux");
   if (process.platform === 'win32' || bot.cliId !== 'codex' || bot.backendType !== 'tmux'
       || bot.wrapperCli || bot.sandbox || bot.readIsolation || bot.existingAppServer
       || (bot.env && Object.keys(bot.env).length)) invalid('requires local Codex + tmux, without wrapper, env, sandbox, readIsolation or external app server');
@@ -143,16 +145,7 @@ export function validateCodexGoalHome(path: string): string {
 
 export function selectWeightedCodexInstance<T extends { weight?: number }>(instances: readonly T[], rng = Math.random): T {
   if (!instances.length) invalid('no eligible random instances');
-  const total = instances.reduce((sum, i) => sum + (i.weight ?? 1), 0);
-  if (!Number.isSafeInteger(total) || total <= 0 || instances.some(i => !Number.isSafeInteger(i.weight ?? 1) || (i.weight ?? 1) <= 0)) invalid('invalid weights');
-  const random = rng();
-  if (!Number.isFinite(random) || random < 0 || random >= 1) invalid('RNG must return a number in [0,1)');
-  let target = random * total;
-  for (const entry of instances) {
-    target -= entry.weight ?? 1;
-    if (target < 0) return entry;
-  }
-  return instances[instances.length - 1]!;
+  return selectWeighted(instances, rng, 'codexInstancePool');
 }
 
 const configuredBots = new Map<string, BotConfig>();

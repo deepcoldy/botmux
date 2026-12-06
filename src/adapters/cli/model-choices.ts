@@ -96,6 +96,12 @@ export const CLI_MODEL_CHOICES: Readonly<Record<CliId, readonly string[] | undef
     'minimax/MiniMax-M2.7-highspeed',
   ],
   'remote-runner': undefined,
+  nca: undefined,
+  atomcode: undefined,
+  // Tier aliases listed by `codebuddy --help` (2.188.0); the concrete model
+  // IDs in that same list are accepted too.
+  codebuddy: ['default-model', 'deep-model', 'balanced-model', 'fast-model'],
+  qodercli: undefined,
   'codem': undefined,
   // Personal providers are discovered on demand; never perform I/O here.
   zcode: undefined,

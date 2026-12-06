@@ -6,17 +6,79 @@ import { TurnSendLedger } from '../services/turn-send-ledger.js';
 import { isManualScheduledTurn, parseScheduledTurnId } from './scheduled-turn-provenance.js';
 import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
 
-type ScheduleSession = Pick<Session, 'sessionId' | 'larkAppId' | 'chatId' | 'scheduledRun' | 'scheduledRuns'>;
+type ScheduleSession = Pick<Session, 'sessionId' | 'larkAppId' | 'chatId' | 'scheduledRun' | 'scheduledRuns' | 'scheduledRunOutstanding' | 'ordinaryTurnRecovery'>;
+
+export type ScheduledRunTriggerEvidence = (taskId: string, runId: string) => 'scheduler' | 'dashboard' | 'message' | undefined;
 
 export function scheduledSessionRun(session: ScheduleSession | undefined, turnId: string | undefined): Session['scheduledRun'] {
   if (!session || !turnId) return;
-  return session.scheduledRuns?.[turnId]
+  const run = session.scheduledRuns?.[turnId]
     ?? (session.scheduledRun?.turnId === turnId ? session.scheduledRun : undefined);
+  const recovery = session.ordinaryTurnRecovery;
+  // Pre-provenance archives did not mark continuations on their run row. The
+  // current host recovery state supplies the same proof for a live legacy turn.
+  if (run && !run.recoveryOfTurnId && recovery?.currentTurnId === turnId
+    && recovery.logicalTurnId !== turnId && parseScheduledTurnId(recovery.logicalTurnId) === run.taskId) {
+    return { ...run, recoveryOfTurnId: recovery.logicalTurnId };
+  }
+  return run;
+}
+
+export function scheduledSessionRunWithEvidence(
+  session: ScheduleSession | undefined,
+  turnId: string | undefined,
+  loadTrigger: ScheduledRunTriggerEvidence,
+): Session['scheduledRun'] {
+  const run = scheduledSessionRun(session, turnId);
+  if (!run || run.trigger) return run;
+  const trigger = loadTrigger(run.taskId, run.runId);
+  return trigger ? { ...run, trigger } : run;
+}
+
+function pruneScheduledSessionRuns(session: Session): void {
+  const outstanding = session.scheduledRunOutstanding ?? {};
+  const entries = Object.entries(session.scheduledRuns ?? {});
+  const settled = entries.filter(([turnId]) => !outstanding[turnId]).slice(-100);
+  const keep = new Set([...Object.keys(outstanding), ...settled.map(([turnId]) => turnId)]);
+  session.scheduledRuns = Object.fromEntries(entries.filter(([turnId]) => keep.has(turnId)));
 }
 
 export function recordScheduledSessionRun(session: Session, run: NonNullable<Session['scheduledRun']>): void {
+  // Upgrade migration: retain the previous bounded cache as legacy outstanding
+  // work so an old unwritten dashboard turn cannot be evicted by new ticks. It is
+  // still bounded by the old 100-entry limit; new growth is limited to unsettled turns.
+  if (!session.scheduledRunOutstanding) {
+    const legacyRuns = { ...session.scheduledRuns };
+    if (session.scheduledRun && !legacyRuns[session.scheduledRun.turnId]) {
+      legacyRuns[session.scheduledRun.turnId] = session.scheduledRun;
+    }
+    session.scheduledRuns = legacyRuns;
+    session.scheduledRunOutstanding = Object.fromEntries(Object.keys(legacyRuns).map(turnId => [turnId, true as const]));
+  }
   session.scheduledRun = run;
-  session.scheduledRuns = Object.fromEntries(Object.entries({ ...session.scheduledRuns, [run.turnId]: run }).slice(-100));
+  session.scheduledRunOutstanding[run.turnId] = true;
+  session.scheduledRuns = { ...session.scheduledRuns, [run.turnId]: run };
+  pruneScheduledSessionRuns(session);
+}
+
+/** Move a terminal/rejected turn out of outstanding storage. Its binding remains
+ * in the separately capped settled history for late output and audit readers. */
+export function settleScheduledSessionRun(session: Session, turnId: string): boolean {
+  if (!session.scheduledRunOutstanding?.[turnId]) return false;
+  const settledRun = session.scheduledRuns?.[turnId]
+    ?? (session.scheduledRun?.turnId === turnId ? session.scheduledRun : undefined);
+  if (settledRun) {
+    // Delivery failure reconciliation runs AFTER the terminal callback. Move the
+    // just-settled binding to the newest settled end so the 100-entry history cap
+    // evicts an older settled run, not the turn whose delivery is still being reconciled.
+    session.scheduledRuns = Object.fromEntries([
+      ...Object.entries(session.scheduledRuns ?? {}).filter(([id]) => id !== turnId),
+      [turnId, settledRun],
+    ]);
+  }
+  delete session.scheduledRunOutstanding[turnId];
+  pruneScheduledSessionRuns(session);
+  return true;
 }
 
 /** Only the daemon's recovery coordinator may link its freshly minted turn to
@@ -40,7 +102,7 @@ export function prepareScheduledRecoveryRun(session: Session, turnId: string, de
         && deps.admitManualTurn(taskId, original.runId, turnId)))) {
     throw new Error('scheduled recovery no longer owns its original execution');
   }
-  recordScheduledSessionRun(session, { ...original, turnId });
+  recordScheduledSessionRun(session, { ...original, turnId, recoveryOfTurnId: recovery.logicalTurnId });
   deps.persist();
 }
 
@@ -246,4 +308,68 @@ export function scheduledTurnsOfCurrentRuns<S extends ScheduleSession>(
     for (const turnId of latest.values()) turns.push({ session, turnId });
   }
   return turns;
+}
+
+/** How long one accepted turn of a task may keep later message triggers
+ *  queued. A turn that never reports its end (a wedged CLI, an adapter that
+ *  lost the terminal) must not hold the task's trigger forever. */
+export const SCHEDULED_TURN_OPEN_MAX_MS = 30 * 60_000;
+/** Between a successful live injection and the worker's queue ACK the turn
+ *  is only on the host ledger. Bridge that short gap with the dispatch time. */
+export const SCHEDULED_TURN_ACK_GRACE_MS = 30_000;
+
+type TurnOpenSession = {
+  worker?: { killed?: boolean } | null;
+  workerGeneration?: number;
+  acceptedInputTurns?: Map<string, { workerGeneration: number; turnId: string; at: number }>;
+  session: Pick<Session, 'scheduledRunOutstanding' | 'queuedActivationTail'
+    | 'queuedActivationPending' | 'queuedActivationTurnId'>;
+};
+
+/**
+ * Whether a turn of `taskId` is still inside this session's model run: the
+ * live worker accepted it (queued behind other input or running) and it has
+ * not reached its terminal, rejection or supersession yet. Dispatch alone
+ * settles a scheduler run in about two seconds, long before the model has
+ * even seen the prompt, so the scheduler asks this before it decides that a
+ * new message trigger may fire instead of waiting in the task's queue slot.
+ */
+export function scheduledTaskTurnOpen(
+  ds: TurnOpenSession,
+  taskId: string,
+  nowMs: number,
+  dispatchedAt?: (turnId: string) => number | undefined,
+): boolean {
+  const liveWorker = !!ds.worker && !ds.worker.killed;
+  if (liveWorker) {
+    for (const entry of ds.acceptedInputTurns?.values() ?? []) {
+      if (entry.workerGeneration !== ds.workerGeneration) continue;
+      if (parseScheduledTurnId(entry.turnId) !== taskId) continue;
+      if (nowMs - entry.at < SCHEDULED_TURN_OPEN_MAX_MS) return true;
+    }
+  }
+  if (!dispatchedAt) return false;
+  // A durable activation head/tail admits input without a worker ACK. It stays
+  // real pending work through worker detach and replacement, so apply the
+  // per-turn cap even while no live worker is installed. A restart has no
+  // in-memory dispatch timestamp and intentionally retains the old behaviour.
+  const hostActivationTurns = new Set(
+    (ds.session.queuedActivationTail ?? []).map(entry => entry.turnId),
+  );
+  if (ds.session.queuedActivationPending && ds.session.queuedActivationTurnId) {
+    hostActivationTurns.add(ds.session.queuedActivationTurnId);
+  }
+  for (const turnId of Object.keys(ds.session.scheduledRunOutstanding ?? {})) {
+    if (parseScheduledTurnId(turnId) !== taskId) continue;
+    // Already accepted (or settled) turns were decided above.
+    if (liveWorker && [...ds.acceptedInputTurns?.values() ?? []].some(entry => entry.turnId === turnId)) continue;
+    const at = dispatchedAt(turnId);
+    const hostActivation = hostActivationTurns.has(turnId);
+    if (!liveWorker && !hostActivation) continue;
+    const openLimit = hostActivation
+      ? SCHEDULED_TURN_OPEN_MAX_MS
+      : SCHEDULED_TURN_ACK_GRACE_MS;
+    if (at !== undefined && nowMs - at < openLimit) return true;
+  }
+  return false;
 }

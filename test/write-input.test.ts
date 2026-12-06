@@ -1141,6 +1141,27 @@ describe('claude-code writeInput submission confirmation', () => {
     expect(pty.sendSpecialKeys).toHaveBeenCalledTimes(1);
   });
 
+  it('recheck accepts one residual soft-newline backslash beside a genuine one', async () => {
+    const { oldPath } = makeClaudeJsonlPaths('recheck-soft-newline-residue');
+    const content = 'echo foo\\\nbar with enough content to identify the turn';
+    const recorded = 'echo foo\\\\\nbar with enough content to identify the turn';
+    const adapter = createClaudeCodeAdapter('/bin/claude');
+    const pty: PtyHandle = {
+      claudeJsonlPath: oldPath,
+      write: vi.fn(),
+      sendText: vi.fn(),
+      sendSpecialKeys: vi.fn(), // Every submit looks swallowed until recheck.
+    };
+
+    const result = await adapter.writeInput(pty, content);
+    expect(result).toMatchObject({ submitted: false });
+
+    writeFileSync(oldPath, JSON.stringify({
+      type: 'user', timestamp: new Date().toISOString(), message: { role: 'user', content: recorded },
+    }) + '\n');
+    expect((result as any).recheck()).toBe(true);
+  });
+
   it('follows a new Claude JSONL when type-ahead is recorded as a queue enqueue', async () => {
     const { oldPath, newPath } = makeClaudeJsonlPaths('follow-queue');
     const adapter = createClaudeCodeAdapter('/bin/claude');
@@ -1631,6 +1652,28 @@ Fix the test suite failure on CI
 
     const ledByFormatting = '<botmux_formatting>短进度优先纯文本。</botmux_formatting>\n\n<user_message>\n继续看一下\n</user_message>';
     expect(extractMessageContentForFingerprint(ledByFormatting)).toBe('继续看一下');
+
+    // Hook-mode opening blocks previously missing from BOTMUX_ENVELOPE_TAGS +
+    // <botmux_task> tag unwrapping (preserving task body without <user_message>).
+    const hookOpening = [
+      '<project_group_mode>Project mode rules</project_group_mode>',
+      '<botmux_steward>Steward hint</botmux_steward>',
+      '<botmux_group_join>Group join context</botmux_group_join>',
+      '<shared_group_context>Recent chat history</shared_group_context>',
+      '<botmux_task trusted="true">Deploy service A</botmux_task>',
+      '<botmux_link_refs>L1=https://example.test</botmux_link_refs>',
+      '<botmux_skills mode="priority">- deploy</botmux_skills>',
+    ].join('\n\n');
+    expect(extractMessageContentForFingerprint(hookOpening)).toBe('Deploy service A');
+
+    // Malformed `<role <foo>` or `<role/bar>` prose must not delete user text,
+    // and repeated unclosed `<botmux_task` must stay strictly O(N).
+    expect(extractMessageContentForFingerprint('compare <role <foo> ok')).toBe('compare <role <foo> ok');
+    expect(extractMessageContentForFingerprint('path <role/bar> ok')).toBe('path <role/bar> ok');
+    const tTask = Date.now();
+    const taskSoup = '<botmux_task a='.repeat(40000) + 'payload';
+    expect(extractMessageContentForFingerprint(taskSoup)).toContain('payload');
+    expect(Date.now() - tTask).toBeLessThan(500);
   });
 
   it('stripBotmuxEnvelopeBlocks stays linear and preserves later blocks on malformed tag soup', () => {
@@ -2504,6 +2547,29 @@ describe('coco writeInput submission confirmation', () => {
     expect(result).toEqual({ submitted: true });
     const enterCalls = (pty.sendSpecialKeys as any).mock.calls.filter((c: string[]) => c[0] === 'Enter').length;
     expect(enterCalls).toBe(1);
+  });
+
+  it('does not falsely confirm legacy coco submit when a sibling shares the first 40-char reminder prefix', async () => {
+    resetCocoHistory();
+    appendCocoHistory('seed prior submit so file exists');
+    const sharedPrefix = '<botmux_reminder>需要回复的请求，结束前必须用 botmux send 发结论。</botmux_reminder>\n\n';
+    const promptA = `${sharedPrefix}<user_message>\nsession A\n</user_message>`;
+    const promptB = `${sharedPrefix}<user_message>\nsession B\n</user_message>`;
+    let appendedSibling = false;
+    const pty: PtyHandle = {
+      write: vi.fn(),
+      sendText: vi.fn(),
+      sendSpecialKeys: vi.fn((key: string) => {
+        if (key === 'Enter' && !appendedSibling) {
+          appendedSibling = true;
+          appendCocoHistory(promptB);
+        }
+      }),
+      pasteText: vi.fn(),
+    };
+    const adapter = createCocoAdapter('/bin/coco');
+    const result = await adapter.writeInput(pty, promptA);
+    expect(result).toMatchObject({ submitted: false });
   });
 
   // ── Dual-path submit confirmation (traecli 0.201.5 migration) ────────────

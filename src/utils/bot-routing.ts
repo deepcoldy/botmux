@@ -268,3 +268,24 @@ export function withoutDispatchDispatcherAddressing(opts: {
     [{ open_id: openId }], opts.entries, opts.crossRef, opts.selfAppId,
   ).includes(opts.dispatcherAppId));
 }
+
+/**
+ * 派单 Bot 在该话题里是否已有未关闭的 thread 会话
+ *
+ * 去掉对派单 Bot 的 @ 只为避免在子话题里另起一个没有上下文的会话。派单 Bot 已经在
+ * 话题内有会话时（例如主责后来换到话题内接手），@ 只会叫醒这个现有会话，而签名绑定
+ * 仍指向话题外的原会话，此时继续去掉 @ 会让话题内的会话收不到回复。
+ */
+export function dispatcherHasLiveSessionInTopic(opts: {
+  dispatcherAppId: string;
+  dispatchRoot: string;
+  sessions: Iterable<{ larkAppId?: string; rootMessageId?: string; scope?: 'thread' | 'chat'; status?: string }>;
+}): boolean {
+  for (const session of opts.sessions) {
+    if (session.larkAppId === opts.dispatcherAppId
+      && session.rootMessageId === opts.dispatchRoot
+      && (session.scope ?? 'thread') === 'thread'
+      && session.status !== 'closed') return true;
+  }
+  return false;
+}

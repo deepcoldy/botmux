@@ -1,4 +1,5 @@
 import { claudePromptSuggestion } from '../../utils/claude-prompt-suggestion.js';
+import { stripBotmuxEnvelopeBlocks, unwrapBotmuxTaskTags } from '../../utils/prompt-display-strip.js';
 import { randomBytes } from 'node:crypto';
 import {
   closeSync,
@@ -23,10 +24,11 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { shellQuote } from '../../core/cli-launch-mode.js';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
+import { detectClaudeModels } from './claude-model-catalog.js';
 import { resolveCommand } from './registry.js';
 import { claudeCompactionHookCommand, claudeStopFailureHookCommand, sessionReadyHookCommand, statuslineHookCommand, userPromptHookCommand } from '../hook-command.js';
-import type { CliAdapter, CliId, PtyHandle } from './types.js';
-import { findJsonlContainingFingerprint, jsonlContainsFingerprint, normaliseForFingerprint } from '../../services/claude-transcript.js';
+import type { CliAdapter, CliId, CliModelDetectionOptions, PtyHandle } from './types.js';
+import { CLAUDE_STRIPPED_INVISIBLE_RE, findJsonlContainingFingerprint, jsonlContainsFingerprint, normaliseForFingerprint } from '../../services/claude-transcript.js';
 import { CLAUDE_REASONING_EFFORTS } from '../../services/codex-reasoning-effort.js';
 import { GOAL_ENV } from '../../workflows/v3/contract.js';
 import { buildBotmuxSystemPromptText } from './shared-hints.js';
@@ -34,7 +36,10 @@ import { wrapBracketedPaste } from './tui-input.js';
 import { delay, scaleMs } from '../../utils/timing.js';
 import { discoverClaudeFamilySessions } from '../../services/resumable-session-discovery.js';
 import { builtinPluginDirForSession } from '../../skills/workflow-node-plugin-dir.js';
+import { builtinSkillsOffered } from '../../skills/injection-mode.js';
 import { ensureLeadOnlyPluginDir } from '../../skills/lead-only-guard.js';
+import { ensureClaudeWakeMod } from '../../skills/claude-wake-mod.js';
+import { CLAUDE_NATIVE_WAKE_MARKER, supportsClaudeNativeWakeMod } from '../../services/claude-native-wake.js';
 import { decideStartupSwitchConfirm } from '../../utils/claude-switch-confirm.js';
 
 /** Resolve cwd to its canonical (symlink-free) absolute path for project-hash
@@ -477,111 +482,12 @@ export function sanitizeClaudeInput(content: string): string {
   return content
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
-    .replace(/[\u200B-\u200D\u2060\uFEFF\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '');
+    .replace(CLAUDE_STRIPPED_INVISIBLE_RE, '');
 }
 
 /** Lark metadata headers prepended to user messages (e.g. quote hint and foreign bot handoff).
  *  Supports both Chinese and English i18n templates. */
 const LARK_METADATA_HEADER_RE = /^\[(?:(?:用户引用了消息|User quoted a message)[^\]\n]*|来自\s+[^\]\n]+?\s+的 @mention|@mention from\s+[^\]\n]+?)\]\s*/gm;
-
-/**
- * Known BotMux envelope tags to strip when extracting user payload in fallback
- * mode (e.g. hook injection mode or bare transcript mode where <user_message> is absent).
- * Covers both pre-userMessage blocks (summary_memory, chat_context, role, whiteboard, etc.)
- * and post-userMessage blocks (substitute, attachments, mentions, available_bots, etc.).
- */
-const BOTMUX_ENVELOPE_TAGS = new Set([
-  'botmux_routing',
-  'botmux_builtin_skills',
-  'botmux_skill_help',
-  'identity',
-  'botmux_credentials',
-  'botmux_lark_tool',
-  'session_id',
-  'role',
-  'summary_memory',
-  'botmux_reminder',
-  'botmux_formatting',
-  'whiteboard',
-  'chat_context_policy',
-  'chat_context',
-  'substitute_trigger',
-  'substitute_target',
-  'substitute_policy',
-  'attachments',
-  'mentions',
-  'available_bots',
-  'botmux_task',
-  'botmux_http_response_mode',
-]);
-
-/**
- * Strip BotMux envelope blocks using a linear cursor walk (O(N), no regex backtracking).
- */
-function stripBotmuxEnvelopeBlocks(text: string): string {
-  let i = 0;
-  let out = '';
-  // Tags that already appeared once without a matching close tag. Their next
-  // occurrences are treated as ordinary text: retrying the close-tag search for
-  // each of them would rescan the whole tail every time (quadratic on inputs
-  // like '<summary_memory>x'.repeat(N)). Malformed inputs only — every block
-  // botmux itself renders is well-formed, so this never triggers in production.
-  const deadTags = new Set<string>();
-  while (i < text.length) {
-    if (text[i] !== '<') {
-      out += text[i];
-      i++;
-      continue;
-    }
-    let nameEnd = -1;
-    for (let j = i + 1; j < text.length; j++) {
-      const ch = text[j];
-      // '<' is also a name delimiter: a legal tag name never contains '<'.
-      // Including it bounds the inner scan when a run of '<' is followed by a
-      // single delimiter (otherwise every '<' rescans the whole run — quadratic
-      // on inputs like '<'.repeat(N) + ' >').
-      if (ch === '>' || ch === ' ' || ch === '\n' || ch === '\t' || ch === '\r' || ch === '/' || ch === '<') {
-        nameEnd = j;
-        break;
-      }
-    }
-    if (nameEnd === -1) {
-      out += text.slice(i);
-      break;
-    }
-    const tagName = text.slice(i + 1, nameEnd);
-    const recognized = tagName === 'sender' || BOTMUX_ENVELOPE_TAGS.has(tagName);
-    if (recognized && !deadTags.has(tagName)) {
-      const openTagEnd = text.indexOf('>', nameEnd);
-      if (openTagEnd === -1) {
-        out += text.slice(i);
-        break;
-      }
-      if (text[openTagEnd - 1] === '/') {
-        i = openTagEnd + 1;
-        continue;
-      }
-      const closeTag = `</${tagName}>`;
-      const closeIdx = text.indexOf(closeTag, openTagEnd + 1);
-      if (closeIdx === -1) {
-        // No close tag for this open tag. Mark it dead so later same-named open
-        // tags skip the tail-rescan, then emit the leading '<' and advance by
-        // one — do NOT break: later, *other* well-formed blocks must still be
-        // stripped (e.g. '<summary_memory>x<attachments>f</attachments>' keeps
-        // stripping the attachments block).
-        deadTags.add(tagName);
-        out += text[i];
-        i++;
-        continue;
-      }
-      i = closeIdx + closeTag.length;
-      continue;
-    }
-    out += text[i];
-    i++;
-  }
-  return out;
-}
 
 /** Strip BotMux system envelopes and metadata headers from prompt content
  *  to extract the unique user payload for submit fingerprinting.
@@ -609,7 +515,13 @@ export function extractMessageContentForFingerprint(content: string): string {
     const closeIdx = content.indexOf(closeTag, openIdx + openTag.length);
     if (closeIdx !== -1) {
       const inner = content.slice(openIdx + openTag.length, closeIdx);
-      const cleaned = inner.replace(LARK_METADATA_HEADER_RE, '').trim();
+      // Unwrap <botmux_task ...>...</botmux_task> wrapper tags (preserving the
+      // inner instruction body) so truncated task-envelope turns still produce
+      // a submit fingerprint matching the recorded user line.
+      const unwrapped = inner
+        .replace(/^\s*<botmux_task\b[^>]*>\s*/i, '')
+        .replace(/\s*<\/botmux_task>\s*$/i, '');
+      const cleaned = unwrapped.replace(LARK_METADATA_HEADER_RE, '').trim();
       if (cleaned.length > 0) return cleaned;
       const rawCleaned = inner.trim();
       if (rawCleaned.length > 0) return rawCleaned;
@@ -617,9 +529,9 @@ export function extractMessageContentForFingerprint(content: string): string {
   }
 
   // 2. Fallback for hook injection mode or bare transcript mode where <user_message> is omitted.
-  //    Walks all known envelope blocks (<summary_memory>, <chat_context_policy>, <chat_context>, etc.)
-  //    and strips metadata headers.
-  const stripped = stripBotmuxEnvelopeBlocks(content);
+  //    Walks all known envelope blocks (<summary_memory>, <chat_context_policy>, <chat_context>, etc.),
+  //    unwraps <botmux_task> tags (keeping the task body), and strips metadata headers.
+  const stripped = unwrapBotmuxTaskTags(stripBotmuxEnvelopeBlocks(content));
   const cleaned = stripped.replace(LARK_METADATA_HEADER_RE, '').trim();
   return cleaned.length > 0 ? cleaned : content.trim();
 }
@@ -863,6 +775,9 @@ function findJsonlAcrossProjectsRoot(
     /** Also match queued_command attachments. Same restriction: boolean
      *  checks only, never pin the match. */
     includeQueuedCommandAttachments?: boolean;
+    /** Optional strong matcher used for whole-payload proof. It propagates
+     *  into both the primary and sibling-project transcript scans. */
+    candidateMatcher?: (candidate: string) => boolean;
   },
 ): string | null {
   if (fingerprint.length < CLAUDE_MIN_FALLBACK_FINGERPRINT_LEN) return null;
@@ -1096,6 +1011,12 @@ export interface ClaudeFamilyVariant {
    *  aliases; forks whose model set is gateway-defined
    *  pass undefined so setup skips the prompt. */
   readonly modelChoices?: readonly string[];
+  /** Live model catalogue probe for the dashboard / session model picker:
+   *  the endpoint this bot actually points at, then the signed catalogue the
+   *  CLI caches on disk (`<config dir>/cache/model-catalog/published-*.json`).
+   *  Forks whose model set is gateway-defined leave it undefined so the
+   *  static list applies. */
+  readonly detectModels?: (options?: CliModelDetectionOptions) => Promise<readonly string[] | null>;
   /** Auth/login paths kept real+writable in the file sandbox (see CliAdapter.authPaths). */
   readonly authPaths?: readonly string[];
   /** Opt in only after this concrete fork passes the terminal contract. */
@@ -1157,9 +1078,17 @@ export function createClaudeCodeAdapter(pathOverride?: string, configDir?: strin
     stateJsonPath: join(homedir(), '.claude.json'),
     ...(configDir ? claudeConfigProfileVariant(configDir) : {}),
     // alias（fable/opus/sonnet/haiku）由 Claude Code 解析到当前推荐版本
-    // （`claude --help` 确认）；具体 ID 锁版本（5 代全名 + 当前 haiku 版本）。
-    // Claude Code 无枚举接口（--model 只吃 alias/全名），故无 detectModels。
+    // （`claude --help` 确认）；具体 ID 锁版本。候选按「bot 实际指向的端点 →
+    // CLI 缓存的签名目录 → 静态表」取（见 claude-model-catalog.ts）：网关 bot 的
+    // 可选集合只有 /v1/models 知道，官方账户则与 /model 选择器同源。
     modelChoices: CLI_MODEL_CHOICES['claude-code'],
+    detectModels: (options) => detectClaudeModels({
+      env: options?.env,
+      settingsEnv: options?.settingsEnv,
+      allowImplicitConfigRoot: options?.allowImplicitConfigRoot,
+      configDir,
+      claudeSettingsSnapshot: options?.claudeSettingsSnapshot,
+    }),
   }, pathOverride ?? 'claude');
 }
 
@@ -1171,6 +1100,9 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
   let cachedBin: string | undefined;
   return {
     id: variant.id,
+    // Only the captured Claude billing notice; other family variants retain
+    // their existing blocking-page policy. No permission mode is changed.
+    ...(variant.id === 'claude-code' ? { stuckPageFamily: 'claude' as const } : {}),
     mcpGateway: {
       configPath: variant.stateJsonPath,
       format: 'claude-json',
@@ -1253,10 +1185,12 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       return discoverClaudeFamilySessions(variant.dataDir, limit, exclude);
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, forkSession, botName, botOpenId, locale, model, reasoningEffort, disableCliBypass, skillPluginDir, noTransport, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, replyDelivery, solo, leadOnly, promptInjection, promptCacheTtl, hideLocalAddresses }) {
+    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, disableCliBypass, cliVersion, skillPluginDir, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, replyDelivery, solo, leadOnly, promptInjection, promptCacheTtl }) {
       const args: string[] = [];
       if (resume) {
-        args.push('--resume', resumeSessionId ?? sessionId);
+        const target = resumeSessionId ?? sessionId;
+        args.push('--resume', target);
+        onResumeTarget?.(target);
         // Session fork: resume the source transcript but write forward into a
         // fresh CLI-minted session id, leaving the source untouched. Claude's
         // interactive `/fork` refuses when the session was launched with
@@ -1314,8 +1248,9 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       // ~/.claude/settings.json 的 env 会盖掉 pane 注入的进程 env），只走进程 env
       // 的 bot 供应商配置会被用户全局 settings 静默改写。--settings 优先级高于
       // 用户/项目 settings 文件，是能把 bot env 顶到最上面的最稳渠道。
-      const hasSettingsEnv = !!settingsEnv && Object.keys(settingsEnv).length > 0;
-      if (hasSettingsEnv) inlineSettings.env = settingsEnv;
+      const { [CLAUDE_NATIVE_WAKE_MARKER]: _inheritedWakeMarker, ...claudeSettingsEnv } = settingsEnv ?? {};
+      const hasSettingsEnv = Object.keys(claudeSettingsEnv).length > 0;
+      if (hasSettingsEnv) inlineSettings.env = claudeSettingsEnv;
       // statusLine（仅 claude-code）：Claude 把 context_window / rate_limits 等 JSON 喂给
       // 这条命令的 stdin，`botmux statusline` 落盘到 `<DATA_DIR>/statusline/<sid>/`，
       // 卡片用量段据此渲染 `ctx 23% · 5h 18% · 7d 5%`。它**必须**走进程级 --settings 而
@@ -1375,16 +1310,26 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       args.push('--disallowed-tools', disallowedTools.join(','));
       // Enforcement is orthogonal to promptInjection: mount the guard plugin before the early return below.
       if (leadOnlyPluginDir) args.push('--plugin-dir', leadOnlyPluginDir);
+      // A predicted persistent reattach does not consume these args. Keeping the
+      // Mod in them lets Zellij's authoritative reattach→fresh fallback launch
+      // with the same wake protection instead of reusing an unprotected argv.
+      if (variant.id === 'claude-code' && supportsClaudeNativeWakeMod(cliVersion)) {
+        const wakeMod = ensureClaudeWakeMod(CLAUDE_PLUGIN_DIR);
+        if (wakeMod) args.push('--plugin-dir', wakeMod);
+      }
       // Inject botmux's built-in skills as a plugin scoped to THIS session only.
       // Keeps them out of the user's global ~/.claude/skills so a standalone
       // `claude` never surfaces/mis-fires `botmux send` etc.
       if (promptInjection === 'none') return args;
-      args.push('--plugin-dir', builtinPluginDirForSession(CLAUDE_PLUGIN_DIR));
+      // Not in a native gateway's core: its built-ins drive the Feishu transport
+      // that core lacks, and this dir is shared with the Feishu fleet
+      // (builtinSkillsOffered). The bot's own skills below are unaffected.
+      if (builtinSkillsOffered()) args.push('--plugin-dir', builtinPluginDirForSession(CLAUDE_PLUGIN_DIR));
       if (skillPluginDir) args.push('--plugin-dir', skillPluginDir);
       // replyDelivery=transcript：系统提示改口为「最终回复由 botmux 自动转发」。v3 workflow
       // 子会话（GOAL_ENV.V3_MARKER）的收口靠 botmux send，强制保持 send 措辞。
       const effectiveReplyDelivery = process.env[GOAL_ENV.V3_MARKER] === '1' ? 'send' : replyDelivery;
-      args.push('--append-system-prompt', buildBotmuxSystemPromptText({ locale, botName, botOpenId, noTransport, triggerUserAuth, larkToolAppId, replyDelivery: effectiveReplyDelivery, solo, leadOnly: leadOnlyActive, hideLocalAddresses, cliId: 'claude-code' }));
+      args.push('--append-system-prompt', buildBotmuxSystemPromptText({ locale, botName, botOpenId, larkAppId, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, replyDelivery: effectiveReplyDelivery, solo, leadOnly: leadOnlyActive, cliId: 'claude-code' }));
       return args;
     },
 
@@ -1494,6 +1439,20 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       const sanitizedContent = sanitizeClaudeInput(content);
       let baseByte = pty.claudeJsonlPath ? currentFileSize(pty.claudeJsonlPath) : 0;
       const submitFingerprint = makeSubmitFingerprint(sanitizedContent);
+      // Deferred activation settlement must not turn a 30-char prefix into
+      // whole-input proof. Match the entire normalized user payload instead;
+      // this still tolerates BotMux envelopes and soft-newline read-back through
+      // the JSONL matcher's existing transcript candidates.
+      const submitFullContent = normaliseForFingerprint(
+        extractMessageContentForFingerprint(sanitizedContent) || sanitizedContent,
+      );
+      // Exact payload equality on BOTH sides, not substring containment. This
+      // rejects a short input (e.g. "ok") found inside an unrelated longer user
+      // message while allowing legal BotMux wrappers and soft-newline variants.
+      const submitPayloadMatches = (candidate: string): boolean => (
+        normaliseForFingerprint(extractMessageContentForFingerprint(candidate) || candidate)
+        === submitFullContent
+      );
       const submitSearchMinMtime = Date.now() - 60_000;
       const buildResult = (submitted: boolean, failureReason?: string): { submitted: boolean; cliSessionId?: string; failureReason?: string } => {
         const result = observedCliSessionId
@@ -1502,16 +1461,17 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         return failureReason ? { ...result, failureReason } : result;
       };
       const recheck = (): boolean => {
-        if (!submitFingerprint) return false;
+        if (!submitFullContent) return false;
         // Latest pid → path; covers post-failure rotations (/clear, /resume).
         if (pty.cliPid && pty.cliCwd) {
           const resolved = resolveJsonlFromPid(pty.cliPid, pty.cliCwd, variant.dataDir);
           if (resolved) applyResolved(resolved);
         }
         const currentPath = pty.claudeJsonlPath;
-        if (currentPath && jsonlContainsFingerprint(currentPath, submitFingerprint, {
+        if (currentPath && jsonlContainsFingerprint(currentPath, submitFullContent, {
           includeQueueOperations: true,
           minEventTimestampMs: submitSearchMinMtime,
+          candidateMatcher: submitPayloadMatches,
         })) {
           return true;
         }
@@ -1527,12 +1487,13 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         // the agent's next step when it is still running.
         const searchPath = currentPath ?? pty.claudeJsonlPath;
         if (!searchPath) return false;
-        const matched = findJsonlAcrossProjectsRoot(searchPath, submitFingerprint, {
+        const matched = findJsonlAcrossProjectsRoot(searchPath, submitFullContent, {
           minMtimeMs: submitSearchMinMtime,
           minEventTimestampMs: submitSearchMinMtime,
           includeQueueOperations: true,
           includeSubagentTranscripts: true,
           includeQueuedCommandAttachments: true,
+          candidateMatcher: submitPayloadMatches,
         });
         return !!matched;
       };
@@ -1773,6 +1734,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
     // 候选 model 由 variant 决定（Claude 给 Anthropic alias；Seed 走网关交给 setup 跳过）。
     // setup 选 Other 可自由填，比如要回退或试 canary 模型。
     modelChoices: variant.modelChoices,
+    ...(variant.detectModels ? { detectModels: variant.detectModels } : {}),
     // askUserQuestion hook 写各 variant 的 settings.json（matcher='AskUserQuestion' 的
     // PreToolUse），把事件转发到 `botmux hook <id>`。Claude 用全局 ~/.claude/settings.json
     // 是为了 adopt 模式（接管的 claude 会话拿不到进程级 --settings，只读全局那条）；hook
@@ -1786,9 +1748,9 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       // 避免首条 prompt 空等 45s；原生 Claude 也只从这一个来源读取 ready hook。
       sessionStartCommand: sessionReadyHookCommand(),
       preCompactCommand: variant.id === 'claude-code' ? claudeCompactionHookCommand() : undefined,
-      // UserPromptSubmit per-turn 上下文 hook（#794）：同样写全局 settings.json。
-      // 仅当 per-bot envelopeInjection=auto 时 daemon 才写 sidecar 走注入路径，
-      // 其余情况 hook 触发但读不到 sidecar，空输出 no-op。
+      // UserPromptSubmit per-turn 上下文 hook（#794，默认开启）：同样写 settings.json。
+      // 本地非零注入且通过 preflight 时 daemon 写 sidecar 经 hook 注入；其余情况
+      // hook 触发但读不到 sidecar，空输出 no-op（同时上报 prompt_submitted）。
       // 仅 claude-code 安装 UserPromptSubmit hook；seed/relay 等共享 adapter 的
       // variant 不装（supportsInvisiblePromptHook 也只对 claude-code 为 true，
       // 装了也是每轮空跑一个子进程）。

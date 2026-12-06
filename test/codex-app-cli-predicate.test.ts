@@ -52,8 +52,9 @@ describe('codex-app judgement lives behind the predicate in daemon / worker-pool
     const sink = read('src/core/dispatch-output-sink.ts');
     expect(sink.match(/isCodexAppCliId\(ds\.initConfig\?\.cliId\) \|\| isCodexAppCliId\(ds\.session\.cliId\)/g) ?? [])
       .toHaveLength(1);
-    expect(daemon.match(/isolatedDispatchOutputSinkAllowed\(ds\)/g) ?? []).toHaveLength(2);
-    expect(daemon.match(/withIsolatedDispatchSinkFence\(/g) ?? []).toHaveLength(2);
+    // dispatch 投递路由 + secretary nudge 路由 + 共享工作话题路由（同一条写飞书 output-sink 规则）。
+    expect(daemon.match(/isolatedDispatchOutputSinkAllowed\(ds\)/g) ?? []).toHaveLength(4);
+    expect(daemon.match(/withIsolatedDispatchSinkFence\(/g) ?? []).toHaveLength(3);
     expect(read('src/core/dashboard-ipc-server.ts')).toContain('isolatedDispatchOutputSinkAllowed(ds)');
   });
 });

@@ -1,3 +1,4 @@
+import { redactProtectedLarkEvent, ProtectedResultReadError } from '../im/lark/protected-event.js';
 /**
  * group-context-ingest.ts — 把飞书群消息事件静默写进 group-context-store。
  *
@@ -18,6 +19,7 @@ import { GROUP_CONTEXT_CARD_CONTENT_VERSION } from '../im/lark/group-context-car
 import { projectObservedGroupContextCard } from './group-context-card-source.js';
 import { logger } from '../utils/logger.js';
 import { isGroupContextNoise, isUnavailableGroupContextCard, sanitizeGroupContextText } from './group-context-content.js';
+import { containsTraeLoginSecret } from './trae-login-message.js';
 import { groupContextCardObservationTime } from './group-context-card-observation.js';
 import {
   upsertGroupContextMessage,
@@ -41,6 +43,7 @@ export type GroupContextIngestOutcome =
   | 'skipped_p2p'
   | 'skipped_invalid'
   | 'skipped_noise'
+  | 'skipped_sensitive'
   | 'stored'
   | 'duplicate'
   | 'error';
@@ -98,6 +101,7 @@ function retentionFromSettings(settings: GroupContextSettings): { maxAgeMs?: num
  * 原始 content 作正文，宁可存一条粗糙的也不丢。
  */
 export function normalizeGroupContextEvent(larkAppId: string, data: any): GroupContextMessageInput | undefined {
+  data = redactProtectedLarkEvent(data);
   let message = data?.message;
   const sender = data?.sender;
   if (!message || typeof message !== 'object') return undefined;
@@ -127,7 +131,8 @@ export function normalizeGroupContextEvent(larkAppId: string, data: any): GroupC
     });
     text = parsed.content ?? '';
     resourceRefs = (resources ?? []).map(r => ({ type: r.type, key: r.key, ...(r.name ? { name: r.name } : {}) }));
-  } catch {
+  } catch (error) {
+    if (error instanceof ProtectedResultReadError) throw error;
     text = '';
   }
   if (!text && !projection && typeof message.content === 'string') text = message.content;
@@ -167,6 +172,10 @@ export function normalizeGroupContextEvent(larkAppId: string, data: any): GroupC
 /** receive_v1 / updated_v1：旁听写入。永不抛出。 */
 export function ingestGroupContextEvent(larkAppId: string, data: any): GroupContextIngestOutcome {
   try {
+    // Callback URLs carry login credentials. This sink is shared by receive,
+    // edit and recovery callers, so exclude the control input before parsing or
+    // persistence rather than relying on the later p2p command rejection.
+    if (containsTraeLoginSecret(data)) return 'skipped_sensitive';
     const message = data?.message;
     if (!message || typeof message !== 'object') return 'skipped_invalid';
     if (message.chat_type === 'p2p') return 'skipped_p2p';

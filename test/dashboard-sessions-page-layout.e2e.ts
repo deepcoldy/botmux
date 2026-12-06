@@ -16,11 +16,15 @@ interface LayoutBox {
 }
 
 interface Layout {
+  restoreFailedIds: Array<string | null>;
+  /** 每个带恢复失败语义属性的卡片，其看板圆点当前的 data-task（只在看板视图有圆点）。 */
+  restoreFailedDots: Array<{ id: string | null; task: string | null }>;
   children: LayoutBox[];
   pageBottom: number;
   pageClientHeight: number;
   pageScrollHeight: number;
   stageHeight: number;
+  staleSessions: Array<string | null>;
   /** null 表示这次没有分页提示（没有更早的已关闭会话）。 */
   hintButtonHitsHint: boolean | null;
 }
@@ -109,6 +113,16 @@ describe('sessions page full-height layout in Chromium', () => {
         const hit = button ? document.elementFromPoint(button.x + button.width / 2, button.y + button.height / 2) : null;
         const pageBox = root.getBoundingClientRect();
         return {
+          restoreFailedIds: [...stage.querySelectorAll('[data-restore-failed="true"]')]
+            .map(el => el.closest('[data-id]')?.getAttribute('data-id'))
+            .filter((id): id is string => Boolean(id)),
+          restoreFailedDots: [...stage.querySelectorAll('[data-restore-failed="true"]')].map(el => {
+            const card = el.closest('[data-id]');
+            return {
+              id: card?.getAttribute('data-id') ?? null,
+              task: card?.querySelector('.kanban-card-dot')?.getAttribute('data-task') ?? null,
+            };
+          }),
           children: inFlow.map(el => {
             const box = el.getBoundingClientRect();
             return { name: el.id || el.className.split(' ')[0], top: box.top, bottom: box.bottom, clientHeight: el.clientHeight, scrollHeight: el.scrollHeight };
@@ -117,6 +131,7 @@ describe('sessions page full-height layout in Chromium', () => {
           pageClientHeight: root.clientHeight,
           pageScrollHeight: root.scrollHeight,
           stageHeight: stage.getBoundingClientRect().height,
+          staleSessions: [...stage.querySelectorAll('[data-snapshot-stale]')].map(badge => badge.closest('[data-id]')?.getAttribute('data-id') ?? null),
           hintButtonHitsHint: hint ? !!hit && hint.contains(hit) : null,
         };
       });
@@ -126,6 +141,11 @@ describe('sessions page full-height layout in Chromium', () => {
   }
 
   for (const view of ['kanban', 'table'] as const) {
+    it(`${view} distinguishes cached sessions from fresh sessions`, async () => {
+      const sample = [{ ...rows[0], snapshotStale: true }, rows[1]];
+      expect((await measure(view, 'none', sample)).staleSessions).toEqual([rows[0].sessionId]);
+    });
+
     for (const extra of ['none', 'bulkBar', 'docFailures'] as const) {
       it(`${view} view with the history banner${extra === 'none' ? '' : ` and ${extra}`} stacks every bar at its own height`, async () => {
         const layout = await measure(view, extra);
@@ -164,6 +184,25 @@ describe('sessions page full-height layout in Chromium', () => {
         expect(heightOf(short, name), name).toBeCloseTo(heightOf(full, name), 0);
       }
       expect(Math.abs(short.pageBottom - short.children[short.children.length - 1].bottom)).toBeLessThanOrEqual(1);
+    });
+
+    it(`${view} shows startup failures on otherwise dormant rows and clears the indication on closed rows`, async () => {
+      const fixture = [
+        // 带一条刚交付的 lastTurn：旧任务态推导会把它算成 delivered（圆点绿色 done），
+        // 只有圆点接线复用展示态推导后才应是恢复失败的 need 色。
+        { ...rows[0], status: 'dormant', restoreFailed: true, lastTurn: { turnId: 'restore-failed-delivered', outcome: 'delivered', at: Date.now() - 60 * 60 * 1000 } },
+        { ...rows[1], status: 'dormant' },
+        ...rows.slice(-52, -1),
+        { ...rows[rows.length - 1], restoreFailed: true },
+      ];
+      const layout = await measure(view, 'none', fixture);
+      expect(layout.restoreFailedIds).toEqual([fixture[0].sessionId]);
+      if (view === 'kanban') {
+        // 这处 JSX 接线（.kanban-card-dot 的 data-task）曾仍走原始任务态，
+        // 语义属性与纯函数测试都覆盖不到，必须在真实 Chromium 里量圆点。
+        const dot = layout.restoreFailedDots.find(entry => entry.id === fixture[0].sessionId);
+        expect(dot?.task, 'restore-failed card dot should use the attention tone').toBe('need');
+      }
     });
   }
 });
