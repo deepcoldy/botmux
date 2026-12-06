@@ -45,6 +45,11 @@ if touch '${lexicalTools}/unexpected' 2>/dev/null; then echo TOOL-WRITE; else ec
       // are supplied by the host executable policy; no whole-home bind exists.
       const policy: FsPolicy = { rules: [
         { path: '/usr', access: 'readOnly', source: 'baseline' },
+        // The fixture CLI uses `#!/bin/sh`. On non-usrmerge hosts /bin is a real
+        // directory (not a /bin -> usr/bin symlink), so the compiler neither
+        // relocates it nor recreates a link; the production Linux baseline always
+        // grants /bin read-only (fs-policy system baseline), mirror that here.
+        { path: '/bin', access: 'readOnly', source: 'baseline' },
         { path: workspace, access: 'readWrite', source: 'internal' },
         { path: lexicalTools, access: 'readOnly', source: 'mandatory' },
         { path: join(lexicalTools, 'private.txt'), access: 'deny', source: 'mandatory' },
