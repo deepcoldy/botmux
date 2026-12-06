@@ -815,7 +815,7 @@ import { feishuMentionLaunchSnapshot, mentionOpeningBotConfig } from './im/lark/
 import { applyTopicModelSpec, resolveTopicSpec, type TopicSpec } from './core/topic-spec.js';
 import { topicHeaderErrorText, topicHeaderReadyText, topicSpecErrorText } from './core/topic-header-messages.js';
 import { SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
-import { AutoCompactCoordinator, autoCompactBlockers, isAutoCompactEligible, reconcileAutoCompactAwaySummaryDeferral, supportsNativeAutoCompactRuntime, type AutoCompactEligibilitySnapshot } from './core/auto-compact.js';
+import { AutoCompactCoordinator, autoCompactBlockers, formatAutoCompactSkipLog, isAutoCompactEligible, reconcileAutoCompactAwaySummaryDeferral, supportsNativeAutoCompactRuntime, type AutoCompactEligibilitySnapshot } from './core/auto-compact.js';
 import type { CommandHandlerDeps } from './core/command-handler.js';
 import { findInheritablePeer } from './core/inherit-peer.js';
 import { isCallbackUrl, handleCallbackUrl, resolveUserToken } from './utils/user-token.js';
@@ -7765,6 +7765,12 @@ function observeAutoCompact(ds: DaemonSession, status: string): void {
     readThreshold: autoCompactThreshold,
     readPercent: () => autoCompactPercent(ds),
     eligible: () => autoCompactEligible(ds),
+    // Structured projection drives the skip reason log and the bounded retry
+    // for self-clearing blockers (delivery drain, queued turns, away recap…).
+    blockers: () => autoCompactBlockers(autoCompactSnapshot(ds)),
+    onSkip: (event) => logger.info(
+      `[${tag(ds)}] ${formatAutoCompactSkipLog(event)}`,
+    ),
     onError: (error) => logger.warn(
       `[${tag(ds)}] Auto compact coordinator failed safely: ${error instanceof Error ? error.message : String(error)}`,
     ),
@@ -38712,6 +38718,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           + `[idle_ttl=${ttlCount}, live_worker_cap=${suspended.length - ttlCount}; `
           + `cap-limit=${maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS}] source=${source}`,
         );
+        // Suspension is a cold boundary: cancel pending auto-compact checks at
+        // once instead of letting a retry timer fire against a retired worker.
+        for (const entry of suspended) autoCompactCoordinator.cancel(entry.sessionId);
       }
       await retireIdleRemoteSessions(remoteIdleTtlMs(liveBotConfig.idleSuspendMinutes));
     } catch (err) {
@@ -39323,6 +39332,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     },
     onWorkerExit(ds, context) {
       ds.messageListenerCompletedTurnId = undefined;
+      // A dead generation cannot run the unattended compact write: drop any
+      // pending bounded recheck chain (this also covers idle-TTL/manual
+      // suspend, which kills the worker). The next idle screen status re-arms.
+      autoCompactCoordinator.cancel(ds.session.sessionId);
       // A scheduled turn held behind the TRAE runtime handoff can never be
       // accepted once its worker is gone. Settle that parked run now instead of
       // waiting for the handoff timeout; the same single-exit helper is used by

@@ -2,13 +2,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import {
   AutoCompactCoordinator,
+  autoCompactBlockers,
+  formatAutoCompactSkipLog,
   isAutoCompactEligible,
+  isTransientAutoCompactBlocker,
   reconcileAutoCompactAwaySummaryDeferral,
   settleAutoCompactSafeComposerRefusal,
   shouldDeferAutoCompactForAwaySummary,
   supportsNativeAutoCompact,
   supportsNativeAutoCompactRuntime,
+  type AutoCompactBlocker,
   type AutoCompactEligibilitySnapshot,
+  type AutoCompactObservation,
+  type AutoCompactSkipEvent,
 } from '../src/core/auto-compact.js';
 import { promptCacheKeepaliveRefusal } from '../src/core/prompt-cache-keepalive-gate.js';
 import { readUnattendedComposerScreen } from '../src/core/unattended-composer-screen.js';
@@ -250,6 +256,320 @@ describe('AutoCompactCoordinator', () => {
       onError,
     })).not.toThrow();
     expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'bot unregistered' }));
+  });
+});
+
+describe('AutoCompactCoordinator bounded transient rechecks', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  interface Harness {
+    coordinator: AutoCompactCoordinator;
+    observation: AutoCompactObservation;
+    trigger: ReturnType<typeof vi.fn>;
+    onSkip: ReturnType<typeof vi.fn>;
+    setBlockers: (blockers: AutoCompactBlocker[]) => void;
+  }
+
+  function makeHarness(config: {
+    delayMs?: number;
+    retryDelayMs?: number;
+    maxRetries?: number;
+    threshold?: number;
+    percent?: number;
+  } = {}): Harness {
+    const trigger = vi.fn(() => true);
+    const onSkip = vi.fn();
+    let blockers: AutoCompactBlocker[] = [];
+    const threshold = config.threshold ?? 75;
+    const coordinator = new AutoCompactCoordinator(
+      config.delayMs ?? 5_000,
+      600_000,
+      () => Date.now(),
+      { retryDelayMs: config.retryDelayMs ?? 1_000, maxRetries: config.maxRetries ?? 3 },
+    );
+    const observation: AutoCompactObservation = {
+      sessionId: 's1',
+      idle: true,
+      threshold,
+      readThreshold: () => threshold,
+      readPercent: () => config.percent ?? 90,
+      eligible: () => blockers.length === 0,
+      blockers: () => blockers,
+      trigger,
+      onSkip,
+    };
+    return {
+      coordinator,
+      observation,
+      trigger,
+      onSkip,
+      setBlockers: (next) => { blockers = next; },
+    };
+  }
+
+  function skipEvent(h: Harness, call = 0): AutoCompactSkipEvent {
+    return h.onSkip.mock.calls[call][0] as AutoCompactSkipEvent;
+  }
+
+  it('admits on the first check when the structured gate is clear and emits no skip', () => {
+    const h = makeHarness();
+    h.coordinator.observe(h.observation);
+    vi.advanceTimersByTime(5_000);
+    expect(h.trigger).toHaveBeenCalledTimes(1);
+    expect(h.trigger).toHaveBeenCalledWith(75);
+    expect(h.onSkip).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('retries a transient blocker and admits once the condition clears', () => {
+    const h = makeHarness();
+    h.setBlockers(['final_delivery_in_flight']);
+    h.coordinator.observe(h.observation);
+
+    vi.advanceTimersByTime(5_000); // initial debounce check
+    expect(h.trigger).not.toHaveBeenCalled();
+    expect(h.onSkip).toHaveBeenCalledTimes(1);
+    const first = skipEvent(h);
+    expect(first.attempt).toBe(1);
+    expect(first.maxAttempts).toBe(4);
+    expect(first.retryScheduled).toBe(true);
+    expect(first.retryDelayMs).toBe(1_000);
+    expect(first.reason).toEqual({ kind: 'blocked', blockers: ['final_delivery_in_flight'] });
+    expect(formatAutoCompactSkipLog(first)).toContain('Auto compact check skipped:');
+    expect(formatAutoCompactSkipLog(first)).toContain('blockers=final_delivery_in_flight');
+    expect(formatAutoCompactSkipLog(first)).toContain('attempt 1/4');
+    expect(formatAutoCompactSkipLog(first)).toContain('recheck in 1000ms');
+    expect(vi.getTimerCount()).toBe(1); // the bounded recheck is pending
+
+    h.setBlockers([]);
+    vi.advanceTimersByTime(1_000); // first recheck passes
+    expect(h.trigger).toHaveBeenCalledTimes(1);
+    expect(h.trigger).toHaveBeenCalledWith(75);
+    // A successful check is not a skip and does not schedule another timer.
+    expect(h.onSkip).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('retries through several transient blockers and stops at the cap with an exhausted log', () => {
+    const h = makeHarness({ maxRetries: 2, retryDelayMs: 1_000 });
+    h.setBlockers(['background_tasks', 'away_summary_pending']);
+    h.coordinator.observe(h.observation);
+
+    vi.advanceTimersByTime(5_000); // attempt 1 of 3
+    vi.advanceTimersByTime(1_000); // attempt 2 of 3
+    vi.advanceTimersByTime(1_000); // attempt 3 of 3 (last allowed)
+
+    expect(h.trigger).not.toHaveBeenCalled();
+    expect(h.onSkip).toHaveBeenCalledTimes(3);
+    const last = skipEvent(h, 2);
+    expect(last.attempt).toBe(3);
+    expect(last.maxAttempts).toBe(3);
+    expect(last.retryScheduled).toBe(false);
+    const line = formatAutoCompactSkipLog(last);
+    expect(line).toContain('blockers=background_tasks,away_summary_pending');
+    expect(line).toContain('retry budget exhausted');
+    expect(vi.getTimerCount()).toBe(0);
+
+    // No chain may revive itself without a new observation.
+    vi.advanceTimersByTime(60_000);
+    expect(h.onSkip).toHaveBeenCalledTimes(3);
+    expect(h.trigger).not.toHaveBeenCalled();
+  });
+
+  it('cancels a pending retry when the session becomes busy and resets the retry budget', () => {
+    const h = makeHarness();
+    h.setBlockers(['pending_turns']);
+    h.coordinator.observe(h.observation);
+    vi.advanceTimersByTime(5_000); // initial miss -> retry pending
+    expect(vi.getTimerCount()).toBe(1);
+
+    h.coordinator.observe({ ...h.observation, idle: false });
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(10_000);
+    expect(h.onSkip).toHaveBeenCalledTimes(1);
+    expect(h.trigger).not.toHaveBeenCalled();
+
+    // The next idle arm gets the full chain again and can admit.
+    h.setBlockers([]);
+    h.coordinator.observe({ ...h.observation, idle: true });
+    vi.advanceTimersByTime(5_000);
+    expect(h.trigger).toHaveBeenCalledTimes(1);
+    expect(h.onSkip).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels the whole chain on coordinator.cancel (session close/suspend teardown)', () => {
+    const h = makeHarness();
+    h.setBlockers(['final_delivery_in_flight']);
+    h.coordinator.observe(h.observation);
+    vi.advanceTimersByTime(5_000);
+    expect(vi.getTimerCount()).toBe(1);
+
+    h.coordinator.cancel('s1');
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(30_000);
+    expect(h.onSkip).toHaveBeenCalledTimes(1);
+    expect(h.trigger).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['adopted session', ['adopted']],
+    ['unsupported compact', ['compact_unsupported']],
+    ['remote runner', ['remote_runner']],
+    ['headless session', ['headless']],
+    ['usage limited', ['usage_limited']],
+    ['mixed transient and durable blocker', ['pending_turns', 'adopted']],
+  ])('does not retry a non-transient block: %s', (_name, blockers) => {
+    const h = makeHarness();
+    h.setBlockers(blockers);
+    h.coordinator.observe(h.observation);
+    vi.advanceTimersByTime(5_000);
+
+    expect(h.trigger).not.toHaveBeenCalled();
+    expect(h.onSkip).toHaveBeenCalledTimes(1);
+    const event = skipEvent(h);
+    expect(event.retryScheduled).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+    const line = formatAutoCompactSkipLog(event);
+    for (const blocker of blockers) expect(line).toContain(blocker);
+    expect(line).toContain('no retry');
+
+    vi.advanceTimersByTime(30_000);
+    expect(h.onSkip).toHaveBeenCalledTimes(1);
+  });
+
+  it('logs the current and threshold percent when the fresh read is below threshold and never retries', () => {
+    let percent = 90;
+    const h = makeHarness();
+    h.observation.readPercent = () => percent;
+    h.coordinator.observe(h.observation);
+
+    percent = 49;
+    vi.advanceTimersByTime(5_000);
+    expect(h.trigger).not.toHaveBeenCalled();
+    const event = skipEvent(h);
+    expect(event.reason).toEqual({ kind: 'percent_below_threshold', percent: 49, threshold: 75 });
+    const line = formatAutoCompactSkipLog(event);
+    expect(line).toContain('context percent 49% below threshold 75%');
+    expect(line).toContain('attempt 1/4');
+    expect(line).toContain('no retry');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('logs an invalid live threshold at fire time and does not retry', () => {
+    let threshold: number | undefined = 75;
+    const h = makeHarness();
+    h.observation.readThreshold = () => threshold;
+    h.coordinator.observe(h.observation);
+
+    threshold = undefined; // feature switched off during the debounce
+    vi.advanceTimersByTime(5_000);
+    expect(h.trigger).not.toHaveBeenCalled();
+    const event = skipEvent(h);
+    expect(event.reason.kind).toBe('threshold_invalid');
+    expect(formatAutoCompactSkipLog(event)).toContain('compact threshold unavailable');
+    expect(formatAutoCompactSkipLog(event)).toContain('no retry');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps the legacy boolean-only contract one-shot without a blocker projection', () => {
+    const trigger = vi.fn(() => true);
+    const onSkip = vi.fn();
+    let eligible = false;
+    const coordinator = new AutoCompactCoordinator(5_000, 600_000, () => Date.now(), {
+      retryDelayMs: 1_000,
+      maxRetries: 3,
+    });
+    const observation: AutoCompactObservation = {
+      sessionId: 's1', idle: true, threshold: 75,
+      readThreshold: () => 75, readPercent: () => 90,
+      eligible: () => eligible, trigger, onSkip,
+    };
+    coordinator.observe(observation);
+    vi.advanceTimersByTime(5_000);
+    expect(trigger).not.toHaveBeenCalled();
+    // No projection => the miss is unclassified: reported but never retried.
+    expect(onSkip).toHaveBeenCalledTimes(1);
+    expect(onSkip.mock.calls[0][0].reason).toEqual({ kind: 'gate_closed' });
+    expect(onSkip.mock.calls[0][0].retryScheduled).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+
+    eligible = true;
+    coordinator.observe(observation);
+    vi.advanceTimersByTime(5_000);
+    expect(trigger).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('auto-compact blocker transient classification', () => {
+  const transient: AutoCompactBlocker[] = [
+    'stream_card_pending',
+    'transferring',
+    'protected_mutation',
+    'pending_turns',
+    'pending_prompt',
+    'pending_raw_input',
+    'pending_follow_up_input',
+    'queued_activation',
+    'cascade_in_flight',
+    'final_delivery_in_flight',
+    'background_tasks',
+    'away_summary_pending',
+  ];
+  const durable: AutoCompactBlocker[] = [
+    'session_inactive',
+    'no_worker',
+    'worker_not_ready',
+    'cli_not_ready',
+    'not_idle',
+    'usage_limited',
+    'agent_attention',
+    'adopted',
+    'headless',
+    'vc_meeting_receiver',
+    'remote_runner',
+    'compact_unsupported',
+  ];
+
+  it.each(transient)('classifies %s as self-clearing and retryable', (blocker) => {
+    expect(isTransientAutoCompactBlocker(blocker)).toBe(true);
+  });
+
+  it.each(durable)('classifies %s as durable and non-retryable', (blocker) => {
+    expect(isTransientAutoCompactBlocker(blocker)).toBe(false);
+  });
+
+  it('partitions every gate produced from a fully blocked snapshot', () => {
+    const fullyBlocked: AutoCompactEligibilitySnapshot = {
+      sessionActive: false,
+      workerAlive: false,
+      workerReady: false,
+      cliReady: false,
+      idle: false,
+      streamCardSettled: false,
+      transferring: true,
+      protectedMutation: true,
+      pendingTurns: true,
+      pendingPrompt: true,
+      pendingRawInput: true,
+      pendingFollowUpInput: true,
+      queuedActivationCount: 1,
+      cascadeInFlight: true,
+      usageLimited: true,
+      agentAttention: true,
+      finalDeliveriesInFlight: 1,
+      backgroundTaskCount: 1,
+      awaySummaryPending: true,
+      adopted: true,
+      headless: true,
+      vcMeetingReceiver: true,
+      remoteRunner: true,
+      supportsCompact: false,
+    };
+    const gateNames = autoCompactBlockers(fullyBlocked);
+    expect(gateNames.sort()).toEqual([...transient, ...durable].sort());
+    // The two classification lists must themselves be disjoint and complete.
+    expect(new Set([...transient, ...durable]).size).toBe(transient.length + durable.length);
   });
 });
 
@@ -584,7 +904,8 @@ describe('auto-compact unattended worker write gate', () => {
     expect(refuse({ requireSafeComposer: true })).toBe(reason);
   });
 
-  // 源码结构护栏(K4)：无人值守标志必须跨 daemon/worker IPC 接线，session close 必须清理协调器状态。
+  // 源码结构护栏(K4)：无人值守标志必须跨 daemon/worker IPC 接线，session close /
+  // worker 退出 / idle 挂起必须清理协调器状态，跳过诊断与 blocker 投影必须接线。
   it('keeps the daemon-to-worker and close cleanup wiring as a K4 structural guard', () => {
     const daemon = readFileSync(new URL('../src/daemon.ts', import.meta.url), 'utf8');
     const worker = readFileSync(new URL('../src/worker.ts', import.meta.url), 'utf8');
@@ -595,5 +916,11 @@ describe('auto-compact unattended worker write gate', () => {
     expect(worker).toContain('codexInputState = backend.captureInputState?.()');
     expect(workerPool).toContain('settleAutoCompactSafeComposerRefusal(ds, msg)');
     expect(daemon).toContain('autoCompactCoordinator.cancel(session.sessionId)');
+    // Fire-time blocker projection + one-line skip diagnostics feed the coordinator.
+    expect(daemon).toContain('blockers: () => autoCompactBlockers(autoCompactSnapshot(ds))');
+    expect(daemon).toContain('formatAutoCompactSkipLog(event)');
+    // A dead/suspended generation must not keep a bounded recheck chain alive.
+    expect(daemon).toContain('autoCompactCoordinator.cancel(ds.session.sessionId)');
+    expect(daemon).toContain('for (const entry of suspended) autoCompactCoordinator.cancel(entry.sessionId)');
   });
 });

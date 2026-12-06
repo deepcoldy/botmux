@@ -9,6 +9,14 @@
 
 export const AUTO_COMPACT_DEFAULT_DELAY_MS = 5_000;
 export const AUTO_COMPACT_DEFAULT_COOLDOWN_MS = 10 * 60_000;
+/** Cadence for bounded rechecks after a fire-time miss explained solely by
+ *  self-clearing conditions. The initial check still uses
+ *  {@link AUTO_COMPACT_DEFAULT_DELAY_MS}; the chain then performs at most
+ *  {@link AUTO_COMPACT_DEFAULT_MAX_RETRIES} extra checks at this interval, so
+ *  the whole window spans roughly 35s after the idle edge — long enough for
+ *  delivery/turn/recap settlement, far shorter than the idle-TTL reclaim. */
+export const AUTO_COMPACT_DEFAULT_RETRY_DELAY_MS = 10_000;
+export const AUTO_COMPACT_DEFAULT_MAX_RETRIES = 3;
 
 /** CLIs whose native interactive command set is known to include `/compact`.
  * Human passthrough remains intentionally best-effort across a wider roster;
@@ -43,8 +51,17 @@ export interface AutoCompactObservation {
   readThreshold: () => number | undefined;
   readPercent: () => number | undefined;
   eligible: () => boolean;
+  /** Structured gate projection read at every fire (initial check and bounded
+   *  rechecks). Blocker names drive the skip log and the transient retry
+   *  decision. The daemon always supplies it; callers using only the boolean
+   *  {@link eligible} keep the original one-shot semantics. */
+  blockers?: () => readonly AutoCompactBlocker[];
   trigger: (threshold: number) => boolean;
   onError?: (error: unknown) => void;
+  /** Invoked for every fire-time miss with the classified reason. The retry
+   *  chain is bounded, so a quiet idle arm produces at most a handful of
+   *  these lines. */
+  onSkip?: (event: AutoCompactSkipEvent) => void;
 }
 
 export interface AutoCompactEligibilitySnapshot {
@@ -123,6 +140,145 @@ export function isAutoCompactEligible(input: AutoCompactEligibilitySnapshot): bo
   return autoCompactBlockers(input).length === 0;
 }
 
+/** Blockers that describe work still settling at the idle edge. Each clears on
+ *  its own once the in-flight delivery / queued turn / one-shot recap finishes;
+ *  losing the single 5s check to one of these discards the compact for the
+ *  whole idle stretch. Every other blocker is a durable property of the
+ *  session, its backend/CLI, its configuration, or a human/quota state and is
+ *  therefore not retried inside the same idle arm. */
+const TRANSIENT_AUTO_COMPACT_BLOCKERS: ReadonlySet<AutoCompactBlocker> = new Set<AutoCompactBlocker>([
+  // Final output delivery promises are still draining.
+  'final_delivery_in_flight',
+  // A turn chain or accepted prompt/raw/follow-up input is queued or in flight.
+  'pending_turns',
+  'pending_prompt',
+  'pending_raw_input',
+  'pending_follow_up_input',
+  'queued_activation',
+  // The streaming card has not settled; the passthrough cascade is running.
+  'stream_card_pending',
+  'cascade_in_flight',
+  // A routing transfer or protected mutation (activation journal, Codex App
+  // dispatch ledger) is finishing.
+  'transferring',
+  'protected_mutation',
+  // CLI-reported background tasks may outlive the first check; the bounded
+  // chain still grants them a short, capped window to clear.
+  'background_tasks',
+  // Claude's one-shot away summary is waiting or blurred.
+  'away_summary_pending',
+]);
+
+export function isTransientAutoCompactBlocker(blocker: AutoCompactBlocker): boolean {
+  return TRANSIENT_AUTO_COMPACT_BLOCKERS.has(blocker);
+}
+
+/** Structured reason a fire-time check did not admit the compact. */
+export type AutoCompactSkipReason =
+  | { kind: 'threshold_invalid'; threshold: number | undefined }
+  | { kind: 'percent_below_threshold'; percent: number | undefined; threshold: number }
+  | { kind: 'blocked'; blockers: AutoCompactBlocker[] }
+  /** Boolean-only {@link AutoCompactObservation.eligible} contract without a
+   *  blocker projection: the coordinator cannot classify it for retry. */
+  | { kind: 'gate_closed' };
+
+/** One fire-time miss reported to the producer for diagnostics. */
+export interface AutoCompactSkipEvent {
+  /** 1-based check index inside the current idle-arm chain (initial = 1). */
+  attempt: number;
+  /** Maximum checks in this chain (1 initial + configured retries). */
+  maxAttempts: number;
+  reason: AutoCompactSkipReason;
+  /** Whether another bounded recheck is scheduled after this miss. */
+  retryScheduled: boolean;
+  /** Delay of the scheduled recheck, present when {@link retryScheduled}. */
+  retryDelayMs?: number;
+}
+
+export interface AutoCompactFireEvaluation {
+  admitted: boolean;
+  threshold?: number;
+  reason?: AutoCompactSkipReason;
+  /** True only when the miss is explained solely by self-clearing blockers. */
+  retryable: boolean;
+}
+
+/** Pure fire-time evaluation of the fresh threshold/percent reads and the gate.
+ *  Reads are performed by the caller so the decision stays deterministic and
+ *  fully testable with plain values. */
+export function evaluateAutoCompactFire(input: {
+  threshold: number | undefined;
+  percent: number | undefined;
+  eligible: boolean;
+  /** Structured gate projection; omit for the legacy boolean-only contract. */
+  blockers?: readonly AutoCompactBlocker[];
+}): AutoCompactFireEvaluation {
+  const { threshold, percent, eligible, blockers } = input;
+  if (threshold === undefined || !Number.isFinite(threshold)
+    || threshold < 1 || threshold > 100) {
+    return { admitted: false, retryable: false, reason: { kind: 'threshold_invalid', threshold } };
+  }
+  if (percent === undefined || percent < threshold) {
+    return {
+      admitted: false,
+      retryable: false,
+      reason: { kind: 'percent_below_threshold', percent, threshold },
+    };
+  }
+  if (!eligible) {
+    if (blockers === undefined) {
+      return { admitted: false, retryable: false, reason: { kind: 'gate_closed' } };
+    }
+    const list = [...blockers];
+    return {
+      admitted: false,
+      retryable: list.length > 0 && list.every(isTransientAutoCompactBlocker),
+      reason: { kind: 'blocked', blockers: list },
+    };
+  }
+  return { admitted: true, retryable: false, threshold };
+}
+
+function formatSkipNumber(value: number | undefined, suffix = ''): string {
+  if (value === undefined || !Number.isFinite(value)) return `unknown${suffix}`;
+  return `${Number.isInteger(value) ? String(value) : value.toFixed(1)}${suffix}`;
+}
+
+/** Stable one-line diagnostic for a missed fire. The daemon prefixes its own
+ *  `[session-tag]`; the line itself is greppable on the shared `Auto compact`
+ *  prefix alongside the `Auto compact admitted` line. */
+export function formatAutoCompactSkipLog(event: AutoCompactSkipEvent): string {
+  const { reason, attempt, maxAttempts, retryScheduled, retryDelayMs } = event;
+  let detail: string;
+  switch (reason.kind) {
+    case 'threshold_invalid':
+      detail = `compact threshold unavailable (threshold=${formatSkipNumber(reason.threshold)})`;
+      break;
+    case 'percent_below_threshold':
+      detail = `context percent ${formatSkipNumber(reason.percent, '%')} below threshold ${reason.threshold}%`;
+      break;
+    case 'blocked':
+      detail = reason.blockers.length > 0
+        ? `blockers=${reason.blockers.join(',')}`
+        : 'eligibility gate closed';
+      break;
+    case 'gate_closed':
+      detail = 'eligibility gate closed';
+      break;
+  }
+  let tail: string;
+  if (retryScheduled) {
+    tail = `recheck in ${retryDelayMs ?? 0}ms`;
+  } else if (reason.kind === 'blocked'
+    && reason.blockers.length > 0
+    && reason.blockers.every(isTransientAutoCompactBlocker)) {
+    tail = 'retry budget exhausted';
+  } else {
+    tail = 'no retry';
+  }
+  return `Auto compact check skipped: ${detail} (attempt ${attempt}/${maxAttempts}; ${tail})`;
+}
+
 export interface AutoCompactRefusalProjection {
   streamCardPending?: boolean;
   streamCardPendingTurnId?: string;
@@ -175,16 +331,37 @@ export function settleAutoCompactSafeComposerRefusal(
 interface AutoCompactState {
   timer?: NodeJS.Timeout;
   lastAttemptAt?: number;
+  /** Check index within the current idle-arm chain; 0 until the initial fire. */
+  attempt: number;
+}
+
+export interface AutoCompactRetryConfig {
+  /** Delay between a missed check and the next bounded recheck (ms). */
+  retryDelayMs?: number;
+  /** Maximum rechecks after the initial debounce check. */
+  maxRetries?: number;
+}
+
+interface ResolvedAutoCompactRetry {
+  retryDelayMs: number;
+  maxRetries: number;
 }
 
 export class AutoCompactCoordinator {
   private readonly states = new Map<string, AutoCompactState>();
+  private readonly retry: ResolvedAutoCompactRetry;
 
   constructor(
     private readonly delayMs = AUTO_COMPACT_DEFAULT_DELAY_MS,
     private readonly cooldownMs = AUTO_COMPACT_DEFAULT_COOLDOWN_MS,
     private readonly now: () => number = Date.now,
-  ) {}
+    retryConfig: AutoCompactRetryConfig = {},
+  ) {
+    this.retry = {
+      retryDelayMs: retryConfig.retryDelayMs ?? AUTO_COMPACT_DEFAULT_RETRY_DELAY_MS,
+      maxRetries: retryConfig.maxRetries ?? AUTO_COMPACT_DEFAULT_MAX_RETRIES,
+    };
+  }
 
   observe(input: AutoCompactObservation): void {
     const threshold = input.threshold;
@@ -194,7 +371,7 @@ export class AutoCompactCoordinator {
       return;
     }
     if (!input.idle) {
-      this.cancelTimer(input.sessionId);
+      this.cancelPendingTimer(input.sessionId);
       return;
     }
     let initialPercent: number | undefined;
@@ -210,32 +387,14 @@ export class AutoCompactCoordinator {
       return;
     }
 
-    const state = this.states.get(input.sessionId) ?? {};
+    const state = this.states.get(input.sessionId) ?? { attempt: 0 };
     if (state.timer) return;
     if (state.lastAttemptAt !== undefined
       && this.now() - state.lastAttemptAt < this.cooldownMs) return;
 
-    state.timer = setTimeout(() => {
-      state.timer = undefined;
-      try {
-        const freshThreshold = input.readThreshold();
-        const freshPercent = input.readPercent();
-        if (freshThreshold === undefined || !Number.isFinite(freshThreshold)
-          || freshThreshold < 1 || freshThreshold > 100
-          || freshPercent === undefined || freshPercent < freshThreshold
-          || !input.eligible()) return;
-        // Claim the cooldown before dispatch. Even a rejected worker send must not
-        // create a tight retry loop on every idle/status observation.
-        state.lastAttemptAt = this.now();
-        input.trigger(freshThreshold);
-      } catch (error) {
-        // Timer callbacks are daemon background work. Never let a transient
-        // registry/store failure escape as an uncaught exception and terminate
-        // the process.
-        input.onError?.(error);
-      }
-    }, this.delayMs);
-    state.timer.unref?.();
+    // A fresh idle arm starts the initial debounce with the full retry budget.
+    state.attempt = 0;
+    state.timer = this.scheduleCheck(input, state, this.delayMs);
     this.states.set(input.sessionId, state);
   }
 
@@ -253,11 +412,67 @@ export class AutoCompactCoordinator {
     if (state) state.lastAttemptAt = undefined;
   }
 
-  private cancelTimer(sessionId: string): void {
+  private cancelPendingTimer(sessionId: string): void {
     const state = this.states.get(sessionId);
     if (!state?.timer) return;
     clearTimeout(state.timer);
     state.timer = undefined;
+    // The busy edge ends this idle arm's chain; the next idle observation arms
+    // a fresh debounce and a fresh retry budget.
+    state.attempt = 0;
+  }
+
+  private scheduleCheck(
+    input: AutoCompactObservation,
+    state: AutoCompactState,
+    delayMs: number,
+  ): NodeJS.Timeout {
+    const timer = setTimeout(() => {
+      state.timer = undefined;
+      this.runCheck(input, state);
+    }, delayMs);
+    timer.unref?.();
+    return timer;
+  }
+
+  private runCheck(input: AutoCompactObservation, state: AutoCompactState): void {
+    state.attempt += 1;
+    const attempt = state.attempt;
+    const maxAttempts = 1 + this.retry.maxRetries;
+    try {
+      const evaluation = evaluateAutoCompactFire({
+        threshold: input.readThreshold(),
+        percent: input.readPercent(),
+        eligible: input.eligible(),
+        blockers: input.blockers?.(),
+      });
+      if (evaluation.admitted) {
+        // Claim the cooldown before dispatch. Even a rejected worker send must
+        // not create a tight retry loop on every idle/status observation.
+        state.lastAttemptAt = this.now();
+        input.trigger(evaluation.threshold as number);
+        return;
+      }
+      const canRetry = evaluation.retryable && attempt < maxAttempts;
+      input.onSkip?.({
+        attempt,
+        maxAttempts,
+        reason: evaluation.reason as AutoCompactSkipReason,
+        retryScheduled: canRetry,
+        retryDelayMs: canRetry ? this.retry.retryDelayMs : undefined,
+      });
+      if (canRetry) {
+        // Single timer slot per session: the previous timer already fired and
+        // cleared state.timer, so this is the only pending check in the chain.
+        state.timer = this.scheduleCheck(input, state, this.retry.retryDelayMs);
+      }
+    } catch (error) {
+      // Timer callbacks are daemon background work. Never let a transient
+      // registry/store failure escape as an uncaught exception and terminate
+      // the process. A read/gate failure ends this chain; a later healthy
+      // observation arms a new one.
+      input.onError?.(error);
+    }
   }
 }
 
