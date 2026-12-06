@@ -40,6 +40,8 @@ describe('botmux observe arguments', () => {
     expect(help).toContain('botmux observe --session <id>');
     expect(help).toContain('botmux observe --lark-app <appId>');
     expect(help).toContain("queued/parkedOrSuspended/closed (boolean|'unknown')");
+    expect(help).toContain('percentUsed?');
+    expect(help).toContain('credits');
     expect(help).not.toContain('--jsonl');
     expect(help).not.toContain('--session-id');
     expect(help).not.toContain('--lark-app-id');

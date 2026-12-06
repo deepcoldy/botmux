@@ -426,7 +426,7 @@ describe('Qoder CLI usage wiring (transcript-resolver + cost-calculator + card p
     );
     expect(usageElement).toBeTruthy();
 
-    // Context observation reports qoder-jsonl provenance; ObserveContext omits usedTokens=0
+    // Context observation reports qoder-jsonl provenance; ObserveContext preserves ratio-only percentUsed
     const expectedMtime = Math.round(statSync(jsonlPath).mtimeMs);
     expect(getSessionUsageWithContext(q).contextObservation).toEqual({
       measuredAtMs: expectedMtime,
@@ -439,7 +439,14 @@ describe('Qoder CLI usage wiring (transcript-resolver + cost-calculator + card p
       compactions: null,
       source: 'qoder-jsonl',
     });
-    expect(buildContextUsage(withCtx)).toBeUndefined();
+    expect(buildContextUsage(withCtx)).toEqual({
+      usedTokens: 0,
+      windowTokens: null,
+      percentUsed: 11,
+      compactions: null,
+      measuredAt: expectedMtime,
+      source: 'qoder-jsonl',
+    });
   });
 
   it('appends compact hint on hosted model when over compactHintThreshold', () => {
