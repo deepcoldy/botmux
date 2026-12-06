@@ -11,6 +11,7 @@ import {
 } from './external-authorization-state.js';
 
 export const MAX_EXTERNAL_AUTHORIZATION_CARDS = 32;
+export const MAX_EXTERNAL_AUTHORIZATION_COMPLETED_GENERATIONS = 32;
 
 export interface ExternalAuthorizationCardRef {
   messageId: string;
@@ -23,6 +24,9 @@ export interface ExternalAuthorizationCardRecord {
   openId: string;
   generation: string;
   state: 'needed' | 'opening' | 'done' | 'failed';
+  /** Bounded proof of generations completed before the current registry head.
+   * A wait accepts only its own id, never another generation's completion. */
+  completedGenerations?: string[];
   cards: ExternalAuthorizationCardRef[];
   link?: { url: string; expiresAt: string };
   failure?: 'start_failed' | 'expired' | 'unavailable';
@@ -61,6 +65,10 @@ export function parseExternalAuthorizationCard(
     || !['needed', 'opening', 'done', 'failed'].includes(String(raw.state))
     || !Array.isArray(raw.cards) || typeof raw.updatedAt !== 'number' || !Number.isFinite(raw.updatedAt)) return undefined;
   const cards = raw.cards.map(parseRef).filter((ref): ref is ExternalAuthorizationCardRef => !!ref).slice(-MAX_EXTERNAL_AUTHORIZATION_CARDS);
+  const completedGenerations = Array.isArray(raw.completedGenerations)
+    ? [...new Set(raw.completedGenerations.filter((id): id is string => boundedId(id, 64)))]
+      .slice(-MAX_EXTERNAL_AUTHORIZATION_COMPLETED_GENERATIONS)
+    : [];
   const link = parseLink(raw.link);
   const failure = ['start_failed', 'expired', 'unavailable'].includes(String(raw.failure))
     ? raw.failure as ExternalAuthorizationCardRecord['failure']
@@ -71,6 +79,7 @@ export function parseExternalAuthorizationCard(
     generation: raw.generation,
     state: raw.state as ExternalAuthorizationCardRecord['state'],
     cards,
+    ...(completedGenerations.length ? { completedGenerations } : {}),
     ...(link ? { link } : {}),
     ...(failure ? { failure } : {}),
     updatedAt: raw.updatedAt,
@@ -84,6 +93,7 @@ function serialized(record: ExternalAuthorizationCardRecord): DurableJson {
     generation: record.generation,
     state: record.state,
     cards: record.cards,
+    ...(record.completedGenerations?.length ? { completedGenerations: record.completedGenerations } : {}),
     ...(record.link ? { link: record.link } : {}),
     ...(record.failure ? { failure: record.failure } : {}),
     updatedAt: record.updatedAt,
@@ -122,6 +132,10 @@ export class ExternalAuthorizationCardStore {
       const base = active ?? (current && !forceNew ? current : undefined);
       const generation = base?.generation ?? randomUUID();
       const state = base?.state ?? 'needed';
+      const completedGenerations = [...new Set([
+        ...(current?.completedGenerations ?? []),
+        ...(current?.state === 'done' ? [current.generation] : []),
+      ])].slice(-MAX_EXTERNAL_AUTHORIZATION_COMPLETED_GENERATIONS);
       const cards = [...(base?.cards ?? []).filter(card =>
         card.messageId !== ref.messageId && card.anchor !== ref.anchor), ref].slice(-MAX_EXTERNAL_AUTHORIZATION_CARDS);
       const record: ExternalAuthorizationCardRecord = {
@@ -130,6 +144,7 @@ export class ExternalAuthorizationCardStore {
         generation,
         state,
         cards,
+        ...(completedGenerations.length ? { completedGenerations } : {}),
         ...(base?.link ? { link: base.link } : {}),
         ...(base?.failure ? { failure: base.failure } : {}),
         updatedAt: this.now(),
@@ -176,9 +191,12 @@ export class ExternalAuthorizationCardStore {
   settleDone(person: ExternalActor, generation: string): Promise<ExternalAuthorizationCardRecord | undefined> {
     return this.mutate(person, current => {
       if (!current || current.generation !== generation) return { result: undefined };
-      if (current.state === 'done' && !current.link) return { result: current };
+      const completedGenerations = [...new Set([...(current.completedGenerations ?? []), generation])]
+        .slice(-MAX_EXTERNAL_AUTHORIZATION_COMPLETED_GENERATIONS);
+      if (current.state === 'done' && !current.link
+        && current.completedGenerations?.includes(generation)) return { result: current };
       const record: ExternalAuthorizationCardRecord = {
-        ...current, state: 'done', link: undefined, failure: undefined, updatedAt: this.now(),
+        ...current, state: 'done', completedGenerations, link: undefined, failure: undefined, updatedAt: this.now(),
       };
       return { record, result: record };
     });

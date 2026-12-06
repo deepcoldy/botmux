@@ -23,7 +23,7 @@ Set an absolute executable path on each bot that opts in:
 }
 ```
 
-`BOTMUX_EXTERNAL_ACTOR_AUTHORIZER` can supply the executable path when `command` is omitted. An explicitly enabled but invalid command is a configuration error; BotMux does not silently disable the check.
+`command` is required when the feature is enabled. It is persisted identically for daemon, setup, doctor, and restart validation; no environment-variable fallback can make those doors disagree. An explicitly enabled but invalid command is a configuration error; BotMux does not silently disable the check.
 
 Embedders can instead register an `ExternalActorAuthorizer` for one app with `registerExternalActorAuthorizer`. Registration itself is opt-in and can be scoped to tests or a single bot.
 

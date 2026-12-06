@@ -81,4 +81,42 @@ describe('dispatcher external actor gate', () => {
     expect(gate).toHaveBeenCalledWith(p.data, p.ctx);
     expect(h.handleNewTopic).toHaveBeenCalledOnce();
   });
+
+  it.each(['park', 'retry'] as const)('applies %s to a human cross-chat followed-thread turn', async authorization => {
+    const h = handlers();
+    const p = payload();
+    Object.assign(p.ctx, {
+      anchor: 'om_source_root',
+      runtimeRoutingAnchor: 'om_source_root',
+      crossChatThreadFollowUp: {
+        sourceChatId: 'oc_source', followedChatId: 'oc_followed', followedRootMessageId: 'om_followed',
+        sourceSessionId: 'session-source', scope: 'thread', anchor: 'om_source_root',
+      },
+    });
+    const gate = vi.fn(async () => authorization);
+    await __testOnly_dispatchHumanMessageViaHandlers(p.ctx.larkAppId, { ...h, authorizeExternalActor: gate }, p);
+    expect(gate).toHaveBeenCalledOnce();
+    expect(h.handleNewTopic).not.toHaveBeenCalled();
+    expect(h.handleThreadReply).not.toHaveBeenCalled();
+    expect(p.ctx.ingressAdmission.admitted).toBe(false);
+    expect(p.ctx.ingressAdmission.retryReason).toBe(authorization === 'retry'
+      ? 'external_actor_authorization_unavailable' : undefined);
+  });
+
+  it('allows an authorized human cross-chat turn through the existing thread handler', async () => {
+    const h = handlers();
+    const p = payload();
+    Object.assign(p.ctx, {
+      anchor: 'om_source_root',
+      crossChatThreadFollowUp: {
+        sourceChatId: 'oc_source', followedChatId: 'oc_followed', followedRootMessageId: 'om_followed',
+        sourceSessionId: 'session-source', scope: 'thread', anchor: 'om_source_root',
+      },
+    });
+    const gate = vi.fn(async () => 'pass' as const);
+    await __testOnly_dispatchHumanMessageViaHandlers(p.ctx.larkAppId, { ...h, authorizeExternalActor: gate }, p);
+    expect(gate).toHaveBeenCalledOnce();
+    expect(h.handleThreadReply).toHaveBeenCalledOnce();
+    expect(h.handleNewTopic).not.toHaveBeenCalled();
+  });
 });

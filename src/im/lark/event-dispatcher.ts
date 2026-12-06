@@ -4805,7 +4805,17 @@ async function dispatchHumanMessageViaHandlers(
       claim();
       return true;
     };
+    const authorizeExternalActor = async (): Promise<boolean> => {
+      if (!handlers.authorizeExternalActor || payload.ctx.externalAuthorizationExempt === true) return true;
+      const authorization = await handlers.authorizeExternalActor(payload.data, payload.ctx);
+      if (authorization === 'pass') return true;
+      if (authorization === 'retry') {
+        (payload.ctx.ingressAdmission ??= { admitted: false }).retryReason = 'external_actor_authorization_unavailable';
+      }
+      return false;
+    };
     if (payload.ctx.crossChatThreadFollowUp) {
+      if (!await authorizeExternalActor()) return;
       const targetAnchor = payload.ctx.runtimeRoutingAnchor ?? payload.ctx.anchor;
       await serializeByAnchor(targetAnchor, async () => {
         if (!claimScreenedDispatch()) return;
@@ -4816,15 +4826,7 @@ async function dispatchHumanMessageViaHandlers(
     }
     const primaryOwner = payload.ensurePrimaryOwner ? await payload.ensurePrimaryOwner() : undefined;
     if (primaryOwner === 'retry' || (stillCurrent && !stillCurrent())) return;
-    if (handlers.authorizeExternalActor && payload.ctx.externalAuthorizationExempt !== true) {
-      const authorization = await handlers.authorizeExternalActor(payload.data, payload.ctx);
-      if (authorization !== 'pass') {
-        if (authorization === 'retry') {
-          (payload.ctx.ingressAdmission ??= { admitted: false }).retryReason = 'external_actor_authorization_unavailable';
-        }
-        return;
-      }
-    }
+    if (!await authorizeExternalActor()) return;
     const ownsSession = () => primaryOwner === 'owned' || (handlers.isSessionOwner?.(payload.ctx.anchor, larkAppId) ?? payload.ownsSession);
     if (!preflight && !payload.ctx.oncallPrivateIntake && handlers.handlePrincipalLaneMessage
         && await handlers.handlePrincipalLaneMessage(payload.data, payload.ctx, ownsSession())) {

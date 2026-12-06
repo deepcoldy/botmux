@@ -75,11 +75,15 @@ export class ExternalAuthorizationCoordinator {
       ownsSession: deps.ownsSession,
       ensureOwner: deps.ensureOwner,
       readDone: async (_ds, wait) => {
+        const completed = (record: ExternalAuthorizationCardRecord | undefined): boolean => !!record
+          && (record.generation === wait.cardGeneration
+            ? record.state === 'done'
+            : record.completedGenerations?.includes(wait.cardGeneration) === true);
         const current = await this.cards.read(this.person(wait.openId));
-        if (current?.generation === wait.cardGeneration && current.state === 'done') return true;
+        if (completed(current)) return true;
         await this.checkNow(this.person(wait.openId));
         const latest = await this.cards.read(this.person(wait.openId));
-        return latest?.generation === wait.cardGeneration && latest.state === 'done';
+        return completed(latest);
       },
       reattachWorker: deps.reattachWorker,
       begin: deps.beginWait,

@@ -14,6 +14,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
   sendWorkerInput: mocks.send,
   findActiveBySessionId: mocks.find,
   prepareFailedTurnRecoveryIdentity: mocks.prepare,
+  externalAuthorizationScheduledTurnCaller: vi.fn(),
   isSessionTransferring: () => false,
 }));
 vi.mock('../src/services/session-store.js', () => ({ updateSession: mocks.update }));
@@ -114,5 +115,30 @@ describe('external authorization continuation submission', () => {
       turnId: 'turn_one', wait: { openId: 'ou_actor', turnIds: ['turn_one'] },
     }, undefined, d)).toBe('wait_superseded');
     expect(mocks.send).not.toHaveBeenCalled();
+  });
+
+  it('rechecks caller permission after an asynchronous reservation before IPC', async () => {
+    const ds = session();
+    let allowed = true;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const deps = {
+      callerOf: () => caller,
+      mayTalk: () => allowed,
+      transferring: () => false,
+    };
+    const d = dispatch();
+    d.reserve.mockImplementation(async () => { await gate; return true; });
+    mocks.send.mockReturnValue(true);
+    const pending = continueAfterExternalAuthorization(ds, {
+      turnId: 'turn_one', wait: { openId: 'ou_actor', turnIds: ['turn_one'] },
+    }, deps, d);
+    await vi.waitFor(() => expect(d.reserve).toHaveBeenCalledOnce());
+    allowed = false;
+    release();
+    expect(await pending).toBe('caller_not_allowed');
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(d.onDispatch).not.toHaveBeenCalled();
+    expect(ds.authorizationContinuation).toBeUndefined();
   });
 });

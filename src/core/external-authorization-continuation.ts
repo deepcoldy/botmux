@@ -9,9 +9,11 @@ import { failedTurnCaller } from './failed-turn-recovery.js';
 import { pickTurnReplyTarget } from './reply-target.js';
 import { rememberLastCliInput } from './session-manager.js';
 import { armSilentScheduledTurn, isSilentScheduledTurn } from './silent-schedule-turns.js';
+import { parseScheduledTurnId } from './scheduled-turn-provenance.js';
 import {
   findActiveBySessionId,
   isSessionTransferring,
+  externalAuthorizationScheduledTurnCaller,
   prepareFailedTurnRecoveryIdentity,
   sendWorkerInput,
 } from './worker-pool.js';
@@ -52,11 +54,18 @@ export interface ExternalAuthorizationContinuationDeps {
   transferring(ds: DaemonSession): boolean;
 }
 
+function defaultExternalAuthorizationCaller(ds: DaemonSession, turnId: string): TrustedCaller | undefined {
+  const admittedTurnId = externalContinuationAdmittedTurnId(ds, turnId) ?? turnId;
+  // A syntactically scheduled turn never falls back to failed/reply metadata:
+  // task deletion or loss of run-as identity must revoke a pending continuation.
+  if (parseScheduledTurnId(admittedTurnId)) return externalAuthorizationScheduledTurnCaller(ds, admittedTurnId);
+  return failedTurnCaller(ds, turnId, { includeRecordedCaller: true });
+}
+
 export function matchingExternalAuthorizationTurns(
   ds: DaemonSession,
   wait: ExternalAuthorizationCompletion['wait'],
-  callerOf: ExternalAuthorizationContinuationDeps['callerOf'] = (session, turnId) =>
-    failedTurnCaller(session, turnId, { includeRecordedCaller: true }),
+  callerOf: ExternalAuthorizationContinuationDeps['callerOf'] = defaultExternalAuthorizationCaller,
 ): string[] {
   return wait.turnIds.filter(turnId => {
     const caller = callerOf(ds, turnId);
@@ -65,17 +74,12 @@ export function matchingExternalAuthorizationTurns(
   });
 }
 
-export function decideExternalAuthorizationContinuation(
+function resolveExternalAuthorizationCaller(
   ds: DaemonSession,
   completion: ExternalAuthorizationCompletion,
   deps: ExternalAuthorizationContinuationDeps,
 ): ExternalAuthorizationContinuationDecision {
   const skip = (reason: ExternalAuthorizationContinuationOutcome): ExternalAuthorizationContinuationDecision => ({ kind: 'skip', reason });
-  if (ds.session.status !== 'active') return skip('session_not_active');
-  if ((ds.initConfig?.backendType ?? ds.session.backendType) !== 'remote-runner') return skip('not_remote_runner');
-  if (!ds.worker || ds.worker.killed || ds.worker.connected === false || ds.workerReady === false) return skip('worker_not_ready');
-  if (deps.transferring(ds) || remoteRetirementAdmissionPhase(ds)) return skip('transferring');
-  if (ds.activeInteractiveTurn || ds.preparingInteractiveTurn) return skip('turn_in_progress');
   const caller = deps.callerOf(ds, completion.turnId);
   if (!caller || caller.senderType !== 'user' || !caller.requestUserOpenId) return skip('no_human_caller');
   if (caller.requestUserOpenId !== completion.wait.openId
@@ -91,8 +95,22 @@ export function decideExternalAuthorizationContinuation(
   };
 }
 
+export function decideExternalAuthorizationContinuation(
+  ds: DaemonSession,
+  completion: ExternalAuthorizationCompletion,
+  deps: ExternalAuthorizationContinuationDeps,
+): ExternalAuthorizationContinuationDecision {
+  const skip = (reason: ExternalAuthorizationContinuationOutcome): ExternalAuthorizationContinuationDecision => ({ kind: 'skip', reason });
+  if (ds.session.status !== 'active') return skip('session_not_active');
+  if ((ds.initConfig?.backendType ?? ds.session.backendType) !== 'remote-runner') return skip('not_remote_runner');
+  if (!ds.worker || ds.worker.killed || ds.worker.connected === false || ds.workerReady === false) return skip('worker_not_ready');
+  if (deps.transferring(ds) || remoteRetirementAdmissionPhase(ds)) return skip('transferring');
+  if (ds.activeInteractiveTurn || ds.preparingInteractiveTurn) return skip('turn_in_progress');
+  return resolveExternalAuthorizationCaller(ds, completion, deps);
+}
+
 const productionDeps: ExternalAuthorizationContinuationDeps = {
-  callerOf: (ds, turnId) => failedTurnCaller(ds, turnId, { includeRecordedCaller: true }),
+  callerOf: defaultExternalAuthorizationCaller,
   // This continuation was already admitted as the original actor. A group
   // mention requirement must not swallow it; an explicit block still does.
   mayTalk: (ds, caller) => {
@@ -234,7 +252,10 @@ export async function continueAfterExternalAuthorization(
       if (deps.transferring(ds) || remoteRetirementAdmissionPhase(ds)) return 'transferring';
       if (!ds.worker || ds.worker !== preparedWorker || ds.worker.killed || ds.worker.connected === false
         || ds.workerReady === false || ds.activeInteractiveTurn?.turnId !== turnId) return 'retry_unsubmitted';
-      return undefined;
+      // Preparation and reservation are asynchronous admission boundaries.
+      // Re-read caller authority and the live allow/block decision at each one.
+      const currentCaller = resolveExternalAuthorizationCaller(ds, completion, deps);
+      return currentCaller.kind === 'skip' ? currentCaller.reason! : undefined;
     };
     try {
       sessionStore.updateSession(ds.session);
@@ -254,6 +275,7 @@ export async function continueAfterExternalAuthorization(
     try {
       if (!sendWorkerInput(ds, payload, turnId, {
         trustedCaller: { ...caller! }, atMostOnce: true, notifyRejection: false,
+        throwOnSendError: true,
       })) {
         rollback();
         return 'retry_unsubmitted';

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { findConfigField, coerceConfigValue } from '../src/services/bot-config-store.js';
 import { parseBotConfigsFromText } from '../src/bot-registry.js';
+import { validateBotConfigEntries } from '../src/setup/bots-config-validation.js';
 
 const dirs: string[] = [];
 afterEach(() => { while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true }); });
@@ -74,5 +75,30 @@ describe('externalActorAuthorization config surface', () => {
       externalActorAuthorization: { enabled: true, command },
     }]));
     expect(cfg.externalActorAuthorization).toMatchObject({ enabled: true, command });
+  });
+
+  it('uses the persisted command identically when daemon and CLI environments differ', () => {
+    const command = executable();
+    const variable = 'BOTMUX_EXTERNAL_ACTOR_AUTHORIZER';
+    const previous = process.env[variable];
+    const entry = (externalActorAuthorization: unknown) => ({
+      larkAppId: 'cli_external_auth_environment_probe', larkAppSecret: 'secret', externalActorAuthorization,
+    });
+    try {
+      process.env[variable] = command;
+      // The daemon door must not accept an environment-only executable.
+      expect(() => parseBotConfigsFromText(JSON.stringify([entry({ enabled: true })])))
+        .toThrow(/externalActorAuthorization\.command/);
+      expect(parseBotConfigsFromText(JSON.stringify([entry({ enabled: true, command })]))[0]
+        .externalActorAuthorization).toMatchObject({ enabled: true, command });
+
+      delete process.env[variable];
+      // The lifecycle-validation door reaches the same decisions without it.
+      expect(validateBotConfigEntries([entry({ enabled: true })]).ok).toBe(false);
+      expect(validateBotConfigEntries([entry({ enabled: true, command })]).ok).toBe(true);
+    } finally {
+      if (previous === undefined) delete process.env[variable];
+      else process.env[variable] = previous;
+    }
   });
 });

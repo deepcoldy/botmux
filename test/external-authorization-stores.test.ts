@@ -36,6 +36,7 @@ describe('external authorization card generations', () => {
     expect((await cards.read(person))?.cards.map(card => card.messageId)).toEqual(['om_three']);
     const restarted = new ExternalAuthorizationCardStore(options);
     expect((await restarted.read(person))?.state).toBe('needed');
+    expect((await restarted.read(person))?.completedGenerations).toEqual([first.generation]);
     await store.readAuxiliaryState(cards.key(person));
   });
 });

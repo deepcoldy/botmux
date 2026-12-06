@@ -293,6 +293,7 @@ export const REMOTE_RUNNER_HOST_OPTIONAL_CAPABILITIES = [
   'session_tool_attachment_files',
   'outbound_message_host_files',
   'turn_notice',
+  'external_actor_authorization',
   'turn_activity',
   'turn_todos',
   'terminal_history',

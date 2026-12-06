@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -77,5 +77,19 @@ esac`);
 
     const malformed = executable(`printf '%s\\n' 'not-json'`);
     expect(await createCommandExternalActorAuthorizer({ command: malformed }).check(person)).toBeUndefined();
+  });
+
+  it.runIf(process.platform === 'linux')('settles timeout before a detached descendant releases stdout', async () => {
+    const markerCommand = executable('exit 0');
+    const marker = `${markerCommand}.detached-exited`;
+    const command = executable(`trap '' TERM
+setsid sh -c 'sleep 3; printf done > "$1"' sh ${JSON.stringify(marker)} &
+while :; do sleep 1; done`);
+    const result = await createCommandExternalActorAuthorizer({ command, checkTimeoutMs: 100 })
+      .check({ larkAppId: 'cli_app', openId: 'ou_actor' });
+    expect(result).toBeUndefined();
+    // The old close-wait resolves only after the detached descendant writes
+    // this marker and exits. A bounded timeout must settle long before it.
+    expect(existsSync(marker)).toBe(false);
   });
 });

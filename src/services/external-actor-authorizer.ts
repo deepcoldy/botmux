@@ -31,7 +31,6 @@ export interface ExternalActorAuthorizationConfig {
   waitTimeoutMs?: number;
 }
 
-export const EXTERNAL_AUTHORIZER_COMMAND_ENV = 'BOTMUX_EXTERNAL_ACTOR_AUTHORIZER';
 export const EXTERNAL_AUTHORIZATION_PROTOCOL = 'botmux.external-actor-authorization.v1';
 
 const DEFAULT_BEGIN_TIMEOUT_MS = 15_000;
@@ -71,7 +70,6 @@ function executableFile(command: string): boolean {
  * credential boundary would make an operator believe it was still enforced. */
 export function parseExternalActorAuthorizationConfig(
   raw: unknown,
-  env: NodeJS.ProcessEnv = process.env,
 ): ExternalActorAuthorizationConfig | undefined {
   if (raw === undefined || raw === null || raw === false) return undefined;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -80,7 +78,7 @@ export function parseExternalActorAuthorizationConfig(
   const value = raw as Record<string, unknown>;
   if (value.enabled === false) return undefined;
   if (value.enabled !== true) throw new Error('externalActorAuthorization.enabled must be true or false');
-  const configuredCommand = value.command ?? env[EXTERNAL_AUTHORIZER_COMMAND_ENV];
+  const configuredCommand = value.command;
   if (typeof configuredCommand !== 'string' || !executableFile(configuredCommand)) {
     throw new Error('externalActorAuthorization.command must be an absolute executable regular file');
   }
@@ -144,7 +142,13 @@ async function runAuthorizer(
     const timer = setTimeout(() => {
       timedOut = true;
       kill('SIGTERM');
-      killTimer = setTimeout(() => kill('SIGKILL'), 250);
+      killTimer = setTimeout(() => {
+        kill('SIGKILL');
+        // A descendant that escaped the process group may still hold stdout.
+        // Timeout settlement must not wait for that descendant's pipe EOF.
+        child.stdout.destroy();
+        finish(() => resolve({ code: null, stdout, timedOut: true }));
+      }, 250);
       killTimer.unref?.();
     }, timeoutMs);
     timer.unref?.();
