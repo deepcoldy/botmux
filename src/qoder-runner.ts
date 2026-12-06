@@ -14,6 +14,7 @@ import {
   type QoderMcpServersInput,
   type QoderPromptBlock,
 } from './services/qoder-acp.js';
+import { QoderCotCollector, batchQoderCotEntries } from './services/qoder-cot.js';
 import { bindQoderTurnBudget, createQoderUserInputHandler } from './services/qoder-user-input.js';
 import { isIgnorableStreamError } from './utils/stdio-epipe-guard.js';
 
@@ -240,6 +241,8 @@ interface QueuedTurn {
 let active: AbortController | undefined;
 let activeBudget: MinimaxTurnBudget | undefined;
 let activeInterrupted = false;
+const cot = new QoderCotCollector();
+let activeCotGen: number | undefined;
 let startupForkPending = forkSessionFlag;
 let startupForkAbort: AbortController | undefined;
 let closing = false;
@@ -280,6 +283,9 @@ function finalizeShutdown(): void {
 function cancelActiveTurn(): void {
   if (!active || active.signal.aborted) return;
   activeInterrupted = true;
+  // Fence CoT immediately so late session/update chunks arriving during
+  // cooperative session/cancel cannot emit into the aborted turn.
+  if (activeCotGen !== undefined) cot.abort(activeCotGen);
   // Dispose turn budget immediately so unwinding an Ask wait during cancel
   // cannot resume the timer and misclassify user cancel as turn_budget_exhausted.
   activeBudget?.dispose();
@@ -312,7 +318,25 @@ async function drain(): Promise<void> {
       const controller = new AbortController();
       active = controller;
       activeInterrupted = false;
-      const budget = new MinimaxTurnBudget(timeoutMs, () => controller.abort('turn_budget_exhausted'));
+      const cotGen = cot.beginTurn();
+      activeCotGen = cotGen;
+      const cotEnvelope = {
+        ...(turn.turnId ? { turnId: turn.turnId } : {}),
+        ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+      };
+      const emitCot = (entries: ReturnType<QoderCotCollector['observe']>) => {
+        if (closing || activeInterrupted || controller.signal.aborted || entries.length === 0) return;
+        for (const batch of batchQoderCotEntries(entries, cotEnvelope)) {
+          output.marker('cot', {
+            entries: batch,
+            ...cotEnvelope,
+          });
+        }
+      };
+      const budget = new MinimaxTurnBudget(timeoutMs, () => {
+        cot.abort(cotGen);
+        controller.abort('turn_budget_exhausted');
+      });
       activeBudget = budget;
       if (!emittedWorking) {
         emitProgramStatus('working');
@@ -345,10 +369,14 @@ async function drain(): Promise<void> {
               displayText(`[tool] ${update.title ?? 'tool'}`);
               finishDisplay();
             }
+            // CoT is strictly cosmetic: never let a display error tear down the ACP wire.
+            try { emitCot(cot.observe(update, cotGen)); } catch { /* ignore */ }
           },
         }, controller.signal);
         if (!closing) {
           if (result.stopReason === 'cancelled' || activeInterrupted) {
+            // Fence CoT on ACP-reported cancel so no trailing entries leak after cancel.
+            cot.abort(cotGen);
             const message = result.content || 'Qoder CLI 本轮执行已中断。';
             if (!result.content) {
               finishDisplay();
@@ -364,6 +392,9 @@ async function drain(): Promise<void> {
               completedAtMs: Date.now(),
             });
           } else {
+            // Flush trailing reasoning and close open tool nodes before final settles
+            // the reply card without leaking final assistant text into CoT.
+            try { emitCot(cot.flush(cotGen)); } catch { /* ignore */ }
             writeMinimaxFinal(output, {
               content: result.content,
               ...(turn.turnId ? { turnId: turn.turnId } : {}),
@@ -382,6 +413,13 @@ async function drain(): Promise<void> {
               : controller.signal.aborted
                 ? 'cancelled'
                 : 'execution_failed';
+          // Never flush trailing CoT on an aborted/cancelled/budget-exhausted turn whose
+          // terminal may already be settled; flush trailing progress only on execution_failed.
+          if (errorCode === 'execution_failed') {
+            try { emitCot(cot.flush(cotGen)); } catch { /* ignore */ }
+          } else {
+            cot.abort(cotGen);
+          }
           const message = errorCode === 'turn_budget_exhausted'
             ? `Qoder CLI 单轮总预算已耗尽（${timeoutMs}ms）。模型输出和工具进度不会重置此预算；可在机器人设置中调大或清空单轮总预算后重新拉起会话。`
             : errorCode === 'cancelled'
@@ -400,6 +438,8 @@ async function drain(): Promise<void> {
           });
         }
       } finally {
+        cot.abort(cotGen);
+        activeCotGen = undefined;
         budget.dispose();
         activeBudget = undefined;
         active = undefined;
@@ -431,18 +471,50 @@ async function drain(): Promise<void> {
   }
 }
 
-function parseOptionalTurnId(value: Record<string, unknown>): string | undefined {
-  if (typeof value.turnId === 'string' && value.turnId) return value.turnId;
-  if (typeof value.replyTurnId === 'string' && value.replyTurnId) return value.replyTurnId;
+/** Upper bound for a frame turn identity, mirrored from the worker-side Qoder
+ *  marker validator (`QODER_COT_LIMITS.turnIdChars`). */
+const FRAME_TURN_ID_MAX_CHARS = 256;
+const FRAME_TURN_ID_KEYS = ['turnId', 'replyTurnId'] as const;
+const FRAME_DISPATCH_ATTEMPT_KEYS = ['dispatchAttempt', 'replyDispatchAttempt'] as const;
+
+/** Validate EVERY present identity key (primary and reply aliases) fail-closed.
+ *  A frame carrying a valid primary plus a malformed reply alias is still a
+ *  protocol violation; selecting only the primary would leave the alias
+ *  unchecked. Coercing an invalid identity to undefined would strip it from the
+ *  emitted markers, and the worker attributes identity-less markers to the
+ *  active turn fail-open (a malformed frame could settle the current legitimate
+ *  turn). */
+function validateFrameTurnIds(value: Record<string, unknown>): void {
+  for (const key of FRAME_TURN_ID_KEYS) {
+    if (!Object.hasOwn(value, key)) continue;
+    const raw = value[key];
+    if (typeof raw !== 'string' || raw.trim().length === 0 || raw.length > FRAME_TURN_ID_MAX_CHARS) {
+      throw new Error(`invalid frame ${key}`);
+    }
+  }
+}
+
+function validateFrameDispatchAttempts(value: Record<string, unknown>): void {
+  for (const key of FRAME_DISPATCH_ATTEMPT_KEYS) {
+    if (!Object.hasOwn(value, key)) continue;
+    const raw = value[key];
+    if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) {
+      throw new Error(`invalid frame ${key}`);
+    }
+  }
+}
+
+/** Select the turn identity in primary-first precedence after validation. */
+function parseFrameTurnId(value: Record<string, unknown>): string | undefined {
+  for (const key of FRAME_TURN_ID_KEYS) {
+    if (Object.hasOwn(value, key) && typeof value[key] === 'string') return value[key];
+  }
   return undefined;
 }
 
-function parseOptionalDispatchAttempt(value: Record<string, unknown>): number | undefined {
-  if (typeof value.dispatchAttempt === 'number' && Number.isSafeInteger(value.dispatchAttempt)) {
-    return value.dispatchAttempt;
-  }
-  if (typeof value.replyDispatchAttempt === 'number' && Number.isSafeInteger(value.replyDispatchAttempt)) {
-    return value.replyDispatchAttempt;
+function parseFrameDispatchAttempt(value: Record<string, unknown>): number | undefined {
+  for (const key of FRAME_DISPATCH_ATTEMPT_KEYS) {
+    if (Object.hasOwn(value, key) && typeof value[key] === 'number') return value[key];
   }
   return undefined;
 }
@@ -487,8 +559,10 @@ function receiveLine(line: string): void {
     const value: unknown = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid frame');
     const frame = value as Record<string, unknown>;
-    const turnId = parseOptionalTurnId(frame);
-    const dispatchAttempt = parseOptionalDispatchAttempt(frame);
+    validateFrameTurnIds(frame);
+    validateFrameDispatchAttempts(frame);
+    const turnId = parseFrameTurnId(frame);
+    const dispatchAttempt = parseFrameDispatchAttempt(frame);
 
     if (frame.type === 'interrupt') {
       cancelActiveTurn();
@@ -536,6 +610,7 @@ function receiveLine(line: string): void {
 function close(): void {
   closing = true;
   queue.length = 0;
+  if (activeCotGen !== undefined) cot.abort(activeCotGen);
   startupForkAbort?.abort('closing');
   active?.abort('closing');
   if (!processing && !startupForkPending) finalizeShutdown();
