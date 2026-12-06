@@ -247,6 +247,12 @@ import { migrateSandboxConfigAtStartup } from './services/sandbox-migration.js';
 import * as sessionStore from './services/session-store.js';
 import { resubmitPendingSessionTagsAfterRestore } from './services/session-tag.js';
 import { coordinationModeIsPrimary, initializeDurableCoordinationRuntime, type DurableCoordinationMode } from './services/durable-coordination-runtime.js';
+import { SqliteDurableCoordinationStore } from './services/sqlite-durable-coordination.js';
+import { externalActorAuthorizerFor } from './services/external-actor-authorizer.js';
+import { ExternalAuthorizationCoordinator } from './core/external-authorization-coordinator.js';
+import { buildExternalAuthorizationCard, handleExternalAuthorizationCardAction } from './im/lark/external-authorization-card.js';
+import { beginExternalAuthorizationWait, endExternalAuthorizationWait, setExternalAuthorizationWaitCardObserver } from './core/external-authorization-wait-footer.js';
+import { authorizationContinuationHolds } from './core/external-authorization-lifecycle.js';
 import { effortTaskFingerprint, effortTaskSenderFingerprint, findEffortTaskConfirmation } from './services/codex-effort-task-state.js';
 import { closeLinkRefRuntime, initializeLinkRefRuntime } from './services/link-ref-runtime.js';
 import { startDurableInboxShadowConsumer } from './services/durable-inbox-shadow-consumer.js';
@@ -673,6 +679,7 @@ import {
   sessionSupportsWebTerminal,
   readableTerminalUrlFor,
   findActiveBySessionId,
+  settleExternalAuthorizationWaitCard,
   withActiveSessionKeyLock,
   getDaemonBootId,
   getDaemonStreamingCardUsageSnapshot,
@@ -9438,6 +9445,9 @@ const cardClickTurns = createCardClickTurnBinder({
 });
 setCardClickTurnPoster((larkAppId, body) => cardClickTurns.post(larkAppId, body));
 
+let externalAuthorizationCoordinator: ExternalAuthorizationCoordinator | undefined;
+let localExternalAuthorizationStore: SqliteDurableCoordinationStore | undefined;
+
 const cardDeps: CardHandlerDeps = {
   activeSessions,
   sessionReply,
@@ -9502,6 +9512,12 @@ const cardDeps: CardHandlerDeps = {
       stableV3DistillationErrorCode(err),
     ),
   },
+  externalAuthorizationCardAction: (data, appId) => handleExternalAuthorizationCardAction(
+    data,
+    externalAuthorizationCoordinator && appId === externalAuthorizationCoordinator.larkAppId
+      ? externalAuthorizationCoordinator : undefined,
+    localeForBot(appId),
+  ),
   // 授权成功后重放触发本次申请的原始消息，用户无需再 @ 一遍。
   // replayMessageEvent 由 startLarkEventDispatcher 内部注入到 handlers 上。
   replayGrantedMessage: (data, larkAppId) => {
@@ -38927,6 +38943,92 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   };
   const memoryAdmissionOwnerAlerts = new WorkerAdmissionOwnerAlerts(ownerAlertDependencies);
   const workerOwnerDiagnostics = new WorkerOwnerDiagnostics(ownerAlertDependencies);
+  const externalAuthorizer = externalActorAuthorizerFor(cfg.larkAppId, cfg.externalActorAuthorization);
+  externalAuthorizationCoordinator?.close();
+  externalAuthorizationCoordinator = undefined;
+  if (externalAuthorizer) {
+    const shared = durableCoordinationRuntime?.mode === 'primary' ? durableCoordinationRuntime.store : undefined;
+    if (!shared) {
+      localExternalAuthorizationStore = new SqliteDurableCoordinationStore(
+        join(config.session.dataDir, `external-authorization-${encodeURIComponent(cfg.larkAppId)}.sqlite`),
+      );
+    }
+    const stateStore = shared ?? localExternalAuthorizationStore!;
+    externalAuthorizationCoordinator = new ExternalAuthorizationCoordinator({
+      larkAppId: cfg.larkAppId,
+      authorizer: externalAuthorizer,
+      ...(cfg.externalActorAuthorization ? { config: cfg.externalActorAuthorization } : {}),
+      state: { store: stateStore, ownerId: `external-authorization:${getDaemonBootId()}` },
+      transport: {
+        render: record => buildExternalAuthorizationCard(record, localeForBot(cfg.larkAppId)),
+        send: (person, _anchor, card, uuid) => sendUserMessage(
+          cfg.larkAppId, person.openId, card, 'interactive', uuid, { timeoutMs: 10_000 },
+        ),
+        update: (_person, messageId, card) => updateMessage(cfg.larkAppId, messageId, card),
+        notifyRaw: async (_person, data, kind) => {
+          const messageId = (data.message as { message_id?: string } | undefined)?.message_id;
+          if (!messageId) return;
+          const english = localeForBot(cfg.larkAppId) === 'en';
+          const content = kind === 'expired'
+            ? (english ? 'The paused request expired before authorization. Please resend it.' : '这条暂停的请求已在授权完成前过期，请重新发送。')
+            : kind === 'full'
+              ? (english ? 'Too many requests are waiting for your authorization. Please complete authorization or retry later.' : '等待你授权的请求过多，请先完成授权或稍后重试。')
+              : (english ? 'Authorization is required, but the private authorization card could not be delivered. Your request was not run.' : '需要本人授权，但私聊授权卡发送失败，请求未执行。');
+          await replyMessage(cfg.larkAppId, messageId, content, 'text');
+        },
+      },
+      replayMessage: async (data, input) => {
+        const handlers = botHandlers.get(input.larkAppId);
+        if (!handlers?.resumeExternalAuthorizedMessage) throw new Error('authorized message replay is not ready');
+        await handlers.resumeExternalAuthorizedMessage(data, input);
+      },
+      setIngressHold: (person, anchor, until) => {
+        const ds = activeSessions.get(sessionKey(anchor, cfg.larkAppId));
+        if (!ds) return;
+        const holds = ds.authorizationIngressHolds ?? (ds.authorizationIngressHolds = new Map());
+        if (until === undefined) holds.delete(person.openId);
+        else holds.set(person.openId, until);
+        if (holds.size) {
+          ds.authorizationIngressContinuationUntil = Math.max(...holds.values());
+        } else {
+          ds.authorizationIngressHolds = undefined;
+          ds.authorizationIngressContinuationUntil = undefined;
+        }
+      },
+      isLocal: ds => findActiveBySessionId(ds.session.sessionId) === ds,
+      ownsSession: ds => findActiveBySessionId(ds.session.sessionId) === ds,
+      ensureOwner: async ds => findActiveBySessionId(ds.session.sessionId) === ds,
+      reattachWorker: async (ds, stillWaiting) => {
+        if (stillWaiting() && (!ds.worker || ds.worker.killed)) forkWorker(ds, '', true);
+      },
+      beginWait: (ds, wait, turnIds) => beginExternalAuthorizationWait(ds, turnIds, wait.cards ?? []),
+      settleWait: async (ds, wait, turnIds, result, stillCurrent) => {
+        if (!stillCurrent()) return;
+        const localCards = endExternalAuthorizationWait(ds, turnIds, result === 'submitted' ? 'authorized' : 'completed');
+        const cards = new Map<string, { turnId: string; messageId: string }>();
+        for (const card of [...(wait.cards ?? []), ...localCards]) cards.set(card.turnId, card);
+        for (const card of cards.values()) {
+          if (!stillCurrent()) return;
+          await settleExternalAuthorizationWaitCard(ds, card, result === 'submitted' ? 'authorized' : 'completed')
+            .catch(error => logger.warn(`[external-authorization] reply-card settlement failed: ${String(error)}`));
+        }
+        if (result === 'dispatch_unknown' || result === 'authorized_without_continuation') {
+          const english = localeForBot(ds.larkAppId) === 'en';
+          await sendUserMessage(ds.larkAppId, wait.openId,
+            result === 'dispatch_unknown'
+              ? (english ? 'Authorization completed, but continuation delivery is uncertain. Check the session before retrying.' : '授权已完成，但自动续跑的投递结果不确定，请先检查会话再重试。')
+              : (english ? 'Authorization completed, but the original turn can no longer be continued. Please send a new request.' : '授权已完成，但原回合已无法自动续跑，请发送新请求。'),
+            'text').catch(() => undefined);
+        }
+      },
+    });
+    setExternalAuthorizationWaitCardObserver((ds, card) => {
+      const coordinator = externalAuthorizationCoordinator;
+      if (!coordinator || ds.larkAppId !== cfg.larkAppId) return;
+      void coordinator.waits.addCard(ds.larkAppId, ds.session.sessionId, card)
+        .catch(error => logger.warn(`[external-authorization] wait card persistence failed: ${String(error)}`));
+    });
+  }
   let bytedcliRetireSession: ((sessionId: string, workerGeneration?: number) => Promise<void>) | undefined;
   installCredentialRecovery(() => [...activeSessions.values()]);
   initWorkerPool({
@@ -38965,6 +39067,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       return record?.state !== 'revoked' ? record?.task : undefined;
     },
     onTriggerTurnStarted: (ds, title, turnId) => beginNewTurn(ds, title, turnId),
+    onExternalAuthorizationRequested: async (ds, turnId) => {
+      await externalAuthorizationCoordinator?.requestTurnAuthorization(ds, turnId);
+    },
     closeSession(ds: DaemonSession): Promise<boolean> {
       // Route through the dashboard-aware helper so session.exited / session.update
       // events fire for withdrawn-message / crash / adopt-exit teardown paths too,
@@ -38973,6 +39078,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       return runDetachedBotTurnMutation(ds.larkAppId, async () => {
         const current = findActiveBySessionId(sessionId);
         if (current !== ds) return false;
+        if (authorizationContinuationHolds(current)) {
+          logger.info(`[${sessionId.substring(0, 8)}] Withdraw auto-close deferred: external authorization continuation is waiting`);
+          return false;
+        }
         if (hasProtectedSessionMutationOwnership(current)) {
           logger.info(`[${sessionId.substring(0, 8)}] Withdraw auto-close deferred: Codex App FIFO became unsettled`);
           return false;
@@ -40322,6 +40431,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       ),
       handleNewTopic: (data, ctx) => handleNewTopic(data, ctx),
       handleThreadReply: (data, ctx) => handleThreadReply(data, ctx),
+      ...(externalAuthorizationCoordinator ? {
+        authorizeExternalActor: (data: any, ctx: RoutingContext) =>
+          externalAuthorizationCoordinator!.gate(data, ctx.runtimeRoutingAnchor ?? ctx.anchor),
+      } : {}),
       validateTopicHeader: async (header, appId) => (await resolveTopicSpec(header, {
         botCfg: getBot(appId).config,
         scanDirs: getProjectScanDirsForBot(appId),
@@ -40422,6 +40535,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                   && local.workerReady === true && local.worker && !local.worker.killed) {
                 takeoverFailureBudget.recordSuccess(stableKey);
               }
+              await externalAuthorizationCoordinator?.restoreSession(local);
               return { session: local.session, owner: local };
             }
             const takeover = await takeOverDurableActiveRemoteSession(
@@ -40441,6 +40555,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
               );
             }
             noteDurableIngressWaiting(takeover.ds);
+            await externalAuthorizationCoordinator?.restoreSession(takeover.ds);
             return { session: takeover.ds.session, owner: takeover.ds };
           } catch (error) {
             await primaryRuntime.session.releaseLease(stableKey);
@@ -41059,6 +41174,15 @@ export async function startDaemon(botIndex?: number): Promise<void> {
 
   for (const startDispatcher of startEventDispatchers) startDispatcher();
   if (!cfg.apiOnly) void closeSessionsInGoneChatsOnStartup({ larkAppId: cfg.larkAppId, activeSessions });
+  if (externalAuthorizationCoordinator) {
+    await externalAuthorizationCoordinator.recoverHeld();
+    const restored = new Set<string>();
+    for (const ds of activeSessions.values()) {
+      if (restored.has(ds.session.sessionId)) continue;
+      restored.add(ds.session.sessionId);
+      await externalAuthorizationCoordinator.restoreSession(ds);
+    }
+  }
   sendStartupWelcomeMessages(durableCoordinationRuntime?.mode ?? 'disabled');
   if (durableCoordinationRuntime?.mode === 'primary') {
     const deliverDurablePrimaryMessage = async (
@@ -43078,6 +43202,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     vcMeetingRuntimeLeaseRecovery.reset();
     for (const timer of deferredScheduleSettleTimers.values()) clearTimeout(timer);
     deferredScheduleSettleTimers.clear();
+    externalAuthorizationCoordinator?.close();
+    externalAuthorizationCoordinator = undefined;
+    setExternalAuthorizationWaitCardObserver(undefined);
+    await localExternalAuthorizationStore?.close().catch(() => undefined);
+    localExternalAuthorizationStore = undefined;
     vcMeetingReceiverRecoveryReady = false;
     stopCliRuntimeUpdateMonitor();
     v3ProgressCardManager.close();

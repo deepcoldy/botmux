@@ -144,6 +144,7 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
         'outbound_message', 'outbound_message_final',
         'turn_steer', 'turn_steer_sender', 'turn_steer_unknown_survivable',
         'terminal_input', 'final_ack', 'startup_progress', 'turn_notice', 'turn_activity', 'turn_todos',
+        ...(seenOptional.includes('external_actor_authorization') ? ['external_actor_authorization'] : []),
       ],
     });
     return;
@@ -165,6 +166,7 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
   if (cmd.type === 'turn') {
     emit({ type: 'startup_progress', stage: 'sandbox_init', turnId: cmd.turnId });
     emit({ type: 'status', requestId: cmd.requestId, status: 'busy' });
+    if (cmd.content === 'work') emit({ type: 'external_actor_authorization_requested', turnId: cmd.turnId });
     emit({ type: 'turn_notice', turnId: cmd.turnId, notice: 'model_slow' });
     emit({ type: 'turn_activity', turnId: cmd.turnId, kind: 'test' });
     emit({
@@ -234,11 +236,13 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
     const notices: string[] = [];
     const activities: string[] = [];
     const todoCounts: number[] = [];
+    const authorizationTurns: string[] = [];
     backend.onPendingFinal(f => pendingFinals.push(f));
     backend.onStartupProgress(s => stages.push(s));
     backend.onTurnNotice(n => notices.push(n));
     backend.onTurnActivity(a => activities.push(a));
     backend.onTurnTodos(t => todoCounts.push(t.total));
+    backend.onExternalAuthorizationRequested(turnId => authorizationTurns.push(turnId));
     backend.onOutboundMessage(async () => ({ outcome: 'delivered', messageId: 'om_final_ok' }));
 
     backend.spawn(bin, [], { cwd: dir, cols: 80, rows: 24, env: process.env as Record<string, string> });
@@ -283,6 +287,7 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
     expect(notices).toEqual(['model_slow']);
     expect(activities).toEqual(['test']);
     expect(todoCounts).toEqual([1]);
+    expect(authorizationTurns).toEqual(['turn-steer-host']);
 
     // Post-final failure keeps factual failure status while flagging finalOutboundDelivered.
     const failurePromise = new Promise<any>(resolve => backend.onTurnFailure(resolve));

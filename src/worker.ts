@@ -50301,6 +50301,10 @@ async function spawnCliBody(
       notice,
     });
   }));
+  backend.onExternalAuthorizationRequested?.(bindSessionRuntimeCallback((turnId) => {
+    if (backend !== observedBackend || turnId !== currentBotmuxTurnId) return;
+    send({ type: 'external_authorization_requested', turnId });
+  }));
   backend.onTurnActivity?.(bindSessionRuntimeCallback((kind) => {
     if (backend !== observedBackend) return;
     send({

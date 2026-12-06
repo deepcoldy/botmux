@@ -120,6 +120,43 @@ describe.each([sweepIdleWorkers, sweepIdleWorkersAsync])('terminal viewers and t
   });
 });
 
+describe.each([sweepIdleWorkers, sweepIdleWorkersAsync])('external authorization continuation hold', sweep => {
+  it('blocks cap/TTL reclamation only until the durable wait deadline', async () => {
+    const held = ds('authorization-held', 'tmux', now - 80_000);
+    held.idleSinceAt = now - 70_000;
+    held.authorizationContinuationUntil = now + 10_000;
+    const other = ds('other', 'tmux', now);
+    other.lastScreenStatus = 'working';
+    const sessions = new Map([['h', held], ['o', other]]);
+    expect(await sweep(sessions, { maxLiveWorkers: 1, idleTtlMs: 60_000, now })).toEqual([]);
+    expect(await sweep(sessions, { maxLiveWorkers: 1, idleTtlMs: 60_000, now: now + 10_001 })).toEqual([
+      { sessionId: 'authorization-held', reason: 'idle_ttl' },
+    ]);
+  });
+
+  it('applies the independent ingress hold to automatic reclaim as well', async () => {
+    const held = ds('ingress-authorization-held', 'tmux', now - 80_000);
+    held.idleSinceAt = now - 70_000;
+    held.authorizationIngressContinuationUntil = now + 5_000;
+    const busy = ds('busy', 'tmux', now);
+    busy.lastScreenStatus = 'working';
+    const sessions = new Map([['h', held], ['b', busy]]);
+    expect(await sweep(sessions, { maxLiveWorkers: 1, idleTtlMs: 60_000, now })).toEqual([]);
+    expect(await sweep(sessions, { maxLiveWorkers: 1, idleTtlMs: 60_000, now: now + 5_001 })).toEqual([
+      { sessionId: 'ingress-authorization-held', reason: 'idle_ttl' },
+    ]);
+  });
+
+  it('excludes held sessions from strict age suspension and admits them after expiry', () => {
+    const held = ds('authorization-strict', 'tmux', now - 80_000, { pid: 4242 });
+    held.authorizationContinuationUntil = now + 1_000;
+    const sessions = new Map([['h', held]]);
+    expect(selectIdleSuspendCandidates(sessions, { olderThanMs: 1_000, now })).toEqual([]);
+    expect(selectIdleSuspendCandidates(sessions, { olderThanMs: 1_000, now: now + 1_001 }).map(candidate => candidate.sessionId))
+      .toEqual(['authorization-strict']);
+  });
+});
+
 describe('maintenance idle suspension', () => {
   const day = 24 * 60 * 60 * 1_000;
 

@@ -67,6 +67,26 @@ describe('deferred schedule turn settlement', () => {
     expect(deps.reconcile).not.toHaveBeenCalled();
     expect(closeSession).not.toHaveBeenCalled();
   });
+  it('retains an unmaterialized run only while its authorization continuation is live', async () => {
+    const ds = makeSession();
+    ds.authorizationContinuationUntil = Date.now() + 60_000;
+    const closeSession = vi.fn(async () => ({ ok: true as const }));
+    expect(await settleDeferredScheduleRun(ds, {
+      turnId: 'schedule:task-1:run-1', source: 'terminal',
+    }, { reconcile: () => undefined, closeSession })).toEqual({ action: 'ignored' });
+    expect(closeSession).not.toHaveBeenCalled();
+
+    // Materialization takes precedence over the lifecycle hold.
+    expect(await settleDeferredScheduleRun(ds, {
+      turnId: 'schedule:task-1:run-1', source: 'terminal',
+    }, { reconcile: () => 'om_materialized', closeSession })).toEqual({ action: 'materialized', rootMessageId: 'om_materialized' });
+
+    ds.authorizationContinuationUntil = Date.now() - 1;
+    expect(await settleDeferredScheduleRun(ds, {
+      turnId: 'schedule:task-1:run-1', source: 'terminal',
+    }, { reconcile: () => undefined, closeSession })).toEqual({ action: 'closed' });
+    expect(closeSession).toHaveBeenCalledOnce();
+  });
 
 
   it('does NOT report closed when the close is refused', async () => {

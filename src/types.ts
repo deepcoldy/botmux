@@ -3854,6 +3854,7 @@ export type WorkerToDaemonBase =
   | { type: 'remote_final_acknowledged'; turnId: string; ok: boolean }
   | { type: 'remote_startup_progress'; stage: string | null; turnId?: string; dispatchAttempt?: number }
   | { type: 'remote_turn_notice'; turnId?: string; notice: 'model_slow' | 'model_retrying' }
+  | { type: 'external_authorization_requested'; turnId: string }
   | { type: 'remote_turn_activity'; turnId?: string; kind: string }
   | { type: 'remote_turn_todos'; turnId?: string; todos: import('./adapters/backend/remote-runner-protocol.js').RemoteRunnerTurnTodos }
   | { type: 'remote_usage'; usage: RemoteRunnerUsageReport }

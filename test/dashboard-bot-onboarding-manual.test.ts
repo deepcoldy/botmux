@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BotOnboardingManager } from '../src/dashboard/bot-onboarding.js';
 import { assertUniqueBotProcessNames, botProcessName } from '../src/setup/bot-config-editor.js';
+import { buildRemainingSteps } from '../src/setup/verify-permissions.js';
+import { importScopeManifestForBrand } from '../src/utils/lark-scope-catalog.js';
 
 let tmpDir: string;
 let botsJsonPath: string;
@@ -96,6 +98,66 @@ describe('BotOnboardingManager manual App ID / App Secret onboarding', () => {
 
     const persisted = JSON.parse(readFileSync(botsJsonPath, 'utf-8'));
     expect(persisted[0].brand).toBe('lark');
+  });
+
+  it.each([
+    ['feishu', 'lark-scopes.json'],
+    ['lark', 'lark-scopes.lark.json'],
+  ] as const)('writes the %s scope import file that the remaining steps tell the user to paste', async (brand, fileName) => {
+    const mgr = new BotOnboardingManager({
+      botsJsonPath,
+      scopeImportDir: tmpDir,
+      validateCredentials: async () => ({ ok: true }),
+      detectUnusableOwners: async () => [],
+      startBotLive: async () => ({ ok: true }),
+    });
+
+    const job = mgr.start({
+      registrationMode: 'manual',
+      brand,
+      appId: 'cli_scopefile1',
+      appSecret: 'secret',
+      allowedUsers: ['owner@example.com'],
+      cliId: 'claude-code',
+      workingDir: tmpDir,
+    });
+    await job.done;
+
+    const snap = mgr.get(job.id)!;
+    expect(snap.status).toBe('completed');
+    expect(snap.remainingSteps?.[0]?.title).toContain(`~/.botmux/${fileName}`);
+    // 与改动前 CLI setup 写出的字节完全一致。
+    expect(readFileSync(join(tmpDir, fileName), 'utf-8'))
+      .toBe(`${JSON.stringify(importScopeManifestForBrand(brand), null, 2)}\n`);
+    const otherFile = brand === 'lark' ? 'lark-scopes.json' : 'lark-scopes.lark.json';
+    expect(existsSync(join(tmpDir, otherFile))).toBe(false);
+  });
+
+  it('still completes with the same remaining steps when the scope import file cannot be written', async () => {
+    const mgr = new BotOnboardingManager({
+      botsJsonPath,
+      scopeImportDir: join(tmpDir, 'missing-dir'),
+      validateCredentials: async () => ({ ok: true }),
+      detectUnusableOwners: async () => [],
+      startBotLive: async () => ({ ok: true }),
+    });
+
+    const job = mgr.start({
+      registrationMode: 'manual',
+      brand: 'feishu',
+      appId: 'cli_scopefile2',
+      appSecret: 'secret',
+      allowedUsers: ['owner@example.com'],
+      cliId: 'claude-code',
+      workingDir: tmpDir,
+    });
+    await job.done;
+
+    const snap = mgr.get(job.id)!;
+    expect(snap.status).toBe('completed');
+    expect(snap.liveStarted).toBe(true);
+    expect(snap.remainingSteps).toEqual(buildRemainingSteps('cli_scopefile2', 'feishu'));
+    expect(existsSync(join(tmpDir, 'missing-dir'))).toBe(false);
   });
 
   it('fails closed on invalid credentials without writing bots.json and redacts secret from error message', async () => {
