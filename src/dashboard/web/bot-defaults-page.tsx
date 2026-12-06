@@ -3339,11 +3339,6 @@ type QuotaFallbackChainStepDraft = { cliId: string; model: string };
 type QuotaFallbackChainNotice = 'thread' | 'owner-dm' | 'off';
 /** `refusal` is opt-in for the chain only; the backup-bot handoff never takes it. */
 type QuotaFallbackChainKind = QuotaFallbackKind | 'refusal';
-const QUOTA_FALLBACK_CHAIN_KIND_LABELS = {
-  usage: 'botDefaults.quotaFallbackKindUsage',
-  rate: 'botDefaults.quotaFallbackKindRate',
-  refusal: 'botDefaults.quotaFallbackKindRefusal',
-} as const satisfies Record<QuotaFallbackChainKind, string>;
 
 function quotaFallbackChainDraft(config: BotDefaultsRow['quotaFallbackChain']): QuotaFallbackChainStepDraft[] {
   const steps = config?.steps.map(step => ({ cliId: step.cliId, model: step.model ?? '' })) ?? [];
@@ -3517,12 +3512,19 @@ export function QuotaFallbackChainSection(props: { bot: BotDefaultsRow; cliState
       <div className="bd-subsection">
         <h4 className="bd-subsection-title">{tr('botDefaults.quotaFallbackKinds')}</h4>
         <div className="bd-owner-reminder-states">
-          {(['usage', 'rate', 'refusal'] as const).map(kind => (
+          {(['usage', 'rate'] as const).map(kind => (
             <label key={kind}>
-              <input type="checkbox" data-quota-fallback-chain-kind={kind} checked={kinds.includes(kind)} disabled={busy || !enabled || (kind === 'refusal' && !refusalApplies && !kinds.includes(kind))} onChange={event => toggleKind(kind, event.currentTarget.checked)} />
-              <span>{tr(QUOTA_FALLBACK_CHAIN_KIND_LABELS[kind])}</span>
+              <input type="checkbox" data-quota-fallback-chain-kind={kind} checked={kinds.includes(kind)} disabled={busy || !enabled} onChange={event => toggleKind(kind, event.currentTarget.checked)} />
+              <span>{tr(kind === 'usage' ? 'botDefaults.quotaFallbackKindUsage' : 'botDefaults.quotaFallbackKindRate')}</span>
             </label>
           ))}
+          {/* The refusal option is a separate explicit label so its literal tr()
+              key is visible to the ⌘K coverage source scan (three-branch dynamic
+              label maps are not parsed by the scanner). */}
+          <label key="refusal">
+            <input type="checkbox" data-quota-fallback-chain-kind="refusal" checked={kinds.includes('refusal')} disabled={busy || !enabled || (!refusalApplies && !kinds.includes('refusal'))} onChange={event => toggleKind('refusal', event.currentTarget.checked)} />
+            <span>{tr('botDefaults.quotaFallbackKindRefusal')}</span>
+          </label>
         </div>
         <small className="bd-section-note">{tr(refusalApplies ? 'botDefaults.quotaFallbackKindRefusalNote' : 'botDefaults.quotaFallbackKindRefusalNotApplicable')}</small>
       </div>
