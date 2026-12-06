@@ -439,13 +439,16 @@ function buildLocalCliResumeCommand(
         session: ds.session,
         initConfig: ds.initConfig,
         cliId,
-        botReadIsolation: ds.initConfig?.readIsolation !== undefined
-          ? ds.initConfig.readIsolation === true
-          : (ds.session.sandbox === false || ds.session.sandbox === 'off' ? undefined : botCfg?.readIsolation),
+        // Uniform live-bot fallback across all three surfaces; the resolver
+        // honors explicit initConfig.readIsolation:false precedence itself.
+        botReadIsolation: botCfg?.readIsolation,
         botWrapperCli: botCfg?.wrapperCli,
         sessionDataDir,
         env: configuredEnv,
         envUnset: configuredEnvUnset,
+        // Use the same adopt-aware id/cwd the raw resume command and `cd` use.
+        cliSessionIdOverride: nativeResumeId(ds),
+        workingDirOverride: workingDir,
       })
     : undefined;
   // A redirected Qoder session with an unsafe path chain or no conclusively

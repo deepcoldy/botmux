@@ -130,6 +130,11 @@ function cardMarkdown(source: DaemonSession | DaemonSession['session']): string 
   return parsed.elements.find(el => el.tag === 'markdown')?.content ?? '';
 }
 
+/** Raw card JSON: negative assertions must cover every element, not only the first markdown block. */
+function cardFullText(source: DaemonSession | DaemonSession['session']): string {
+  return buildClosedSessionCard(source, 'en');
+}
+
 function allSurfaces(ds: DaemonSession): { card: string; terminal: string; opener: string } {
   const card = cardMarkdown(ds);
   const terminal = localCliCommandForSession(ds);
@@ -482,7 +487,7 @@ describe('Qoder CLI local resume surfaces (closed card, local terminal, local CL
     const opener = buildLocalCliOpenCommand(ds, { mode: 'resume' });
 
     // The card must not offer the executable exact resume at all.
-    expect(card).not.toContain("qodercli --resume='qoder-symlink-attack'");
+    expect(card).not.toContain("--resume='qoder-symlink-attack'");
     expect(card).not.toContain('outside-secret');
     expect(card).not.toContain('QODER_CONFIG_DIR=');
     // The terminal surface falls back to an ordinary launch command (no exact resume).
@@ -510,7 +515,7 @@ describe('Qoder CLI local resume surfaces (closed card, local terminal, local CL
     const card = cardMarkdown(ds);
     const terminal = localCliCommandForSession(ds);
     const opener = buildLocalCliOpenCommand(ds, { mode: 'resume' });
-    expect(card).not.toContain("qodercli --resume='qoder-no-target'");
+    expect(card).not.toContain("--resume='qoder-no-target'");
     expect(card).not.toContain('QODER_CONFIG_DIR=');
     expect(terminal.ok).toBe(true);
     if (terminal.ok) expect(terminal.command).not.toContain('--resume=');
@@ -571,5 +576,87 @@ fi
     });
     expect(explicitOut.status).toBe(0);
     expect(explicitOut.stdout.trim()).toBe(`QODER_CONFIG_DIR=${explicit}|ARGS=--resume=qoder-shell-explicit`);
+  });
+
+  function expectAllSurfacesSuppress(ds: DaemonSession, nativeId: string): void {
+    const card = cardFullText(ds);
+    const terminal = localCliCommandForSession(ds);
+    const opener = buildLocalCliOpenCommand(ds, { mode: 'resume' });
+    // Prefix-agnostic: the card may rewrite the executable token to the frozen path.
+    expect(card).not.toContain(`--resume='${nativeId}'`);
+    expect(card).not.toContain('QODER_CONFIG_DIR=');
+    expect(terminal.ok).toBe(true);
+    if (terminal.ok) expect(terminal.command).not.toContain('--resume=');
+    expect(opener.ok).toBe(false);
+    if (!opener.ok) expect(opener.error).toBe('missing_resume_id');
+  }
+
+  it('P2-B shape 1: initConfig without readIsolation + live bot readIsolation suppresses on all surfaces', () => {
+    // initConfig object exists but does not freeze readIsolation; the live bot
+    // has readIsolation=true; neither root holds a transcript.
+    const ds = makeDs('p2b-shape1', { botReadIsolation: true });
+    expect(ds.initConfig).toBeDefined();
+    expect(ds.initConfig?.readIsolation).toBeUndefined();
+    expectAllSurfacesSuppress(ds, 'p2b-shape1');
+  });
+
+  it('P2-B shape 2: no initConfig + session.sandbox=false + live bot readIsolation suppresses on all surfaces', () => {
+    const ds = makeDs('p2b-shape2', { sandbox: false, botReadIsolation: true, omitInitConfig: true });
+    expect(ds.initConfig).toBeUndefined();
+    expect(ds.session.sandbox).toBe(false);
+    expectAllSurfacesSuppress(ds, 'p2b-shape2');
+  });
+
+  it('P2-B positive: live bot readIsolation reaches all surfaces for a sandbox-off no-initConfig session with an isolated transcript', () => {
+    const ds = makeDs('p2b-positive', { sandbox: false, botReadIsolation: true, omitInitConfig: true });
+    const isolatedHome = join(root, 'bots', APP_ID, 'qoder');
+    writeQoderJsonl(isolatedHome, 'p2b-positive', ds.workingDir);
+    const expected = `QODER_CONFIG_DIR='${realpathSync(isolatedHome)}'`;
+    const { card, terminal, opener } = allSurfaces(ds);
+    expect(card).toContain(expected);
+    expect(terminal).toContain(expected);
+    expect(opener).toContain(expected);
+  });
+
+  it('P2-A adopt: opener uses the adopt-aware native id and selects the root holding that transcript', () => {
+    const ds = makeDs('stale-prior-native', { readIsolation: true });
+    const adoptId = 'current-adopt-native';
+    ds.adoptedFrom = { sessionId: adoptId, cwd: ds.workingDir } as DaemonSession['adoptedFrom'];
+    ds.session.adoptedFrom = { sessionId: adoptId, cwd: ds.workingDir } as DaemonSession['session']['adoptedFrom'];
+    const botQoder = join(root, 'bots', APP_ID, 'qoder');
+    writeQoderJsonl(botQoder, 'stale-prior-native', ds.workingDir);
+    const hostQoder = join(fakeHome, '.qoder');
+    writeQoderJsonl(hostQoder, adoptId, ds.workingDir);
+
+    const opener = buildLocalCliOpenCommand(ds, { mode: 'resume' });
+    expect(opener.ok).toBe(true);
+    if (opener.ok) {
+      expect(opener.command).toContain(`--resume='${adoptId}'`);
+      expect(opener.command).toContain(`QODER_CONFIG_DIR='${realpathSync(hostQoder)}'`);
+      expect(opener.command).not.toContain('stale-prior-native');
+      expect(opener.command).not.toContain(join(root, 'bots'));
+    }
+  });
+
+  it('P2-A live cwd: terminal probes the live cwd and selects the root with the current-cwd transcript', () => {
+    const ds = makeDs('qoder-live-cwd', { readIsolation: true });
+    const oldCwd = join(root, 'old-work');
+    const newCwd = join(root, 'new-work');
+    mkdirSync(oldCwd, { recursive: true });
+    mkdirSync(newCwd, { recursive: true });
+    ds.session.workingDir = oldCwd;
+    ds.workingDir = newCwd;
+    const botQoder = join(root, 'bots', APP_ID, 'qoder');
+    writeQoderJsonl(botQoder, 'qoder-live-cwd', oldCwd);
+    const hostQoder = join(fakeHome, '.qoder');
+    writeQoderJsonl(hostQoder, 'qoder-live-cwd', newCwd);
+
+    const terminal = localCliCommandForSession(ds);
+    expect(terminal.ok).toBe(true);
+    if (terminal.ok) {
+      expect(terminal.command).toContain(newCwd);
+      expect(terminal.command).toContain(`QODER_CONFIG_DIR='${realpathSync(hostQoder)}'`);
+      expect(terminal.command).not.toContain(realpathSync(botQoder));
+    }
   });
 });

@@ -303,6 +303,16 @@ export interface QoderLocalResumeConfigInput {
   envUnset?: readonly string[];
   /** Host process env seam for tests (defaults to `process.env`). */
   baseEnv?: NodeJS.ProcessEnv;
+  /**
+   * Explicit native session id for root selection/probes (e.g. the adopt-aware
+   * id the resume command actually uses). Defaults to `session.cliSessionId`.
+   */
+  cliSessionIdOverride?: string;
+  /**
+   * Explicit working directory for root selection/probes (e.g. the live cwd
+   * the terminal `cd`s into). Defaults to `session.workingDir`.
+   */
+  workingDirOverride?: string;
 }
 
 /**
@@ -331,7 +341,10 @@ export function qoderLocalResumeConfigDirForSession(
   input: QoderLocalResumeConfigInput,
 ): string | null | undefined {
   const { session, initConfig } = input;
-  const nativeId = session.cliSessionId?.trim();
+  // The id/cwd used for root selection and every probe MUST match the id/cwd
+  // the surface actually resumes with (adopt-aware id, live cwd).
+  const nativeId = (input.cliSessionIdOverride ?? session.cliSessionId)?.trim();
+  const probeWorkingDir = input.workingDirOverride ?? session.workingDir;
   const baseEnv = input.baseEnv ?? process.env;
   const effectiveEnv = buildEffectiveProbeEnv(baseEnv, input.env, input.envUnset);
   const sessionDataDir = input.sessionDataDir ?? process.env.SESSION_DATA_DIR ?? config.session.dataDir;
@@ -365,7 +378,7 @@ export function qoderLocalResumeConfigDirForSession(
 
     const isolatedProbe = qoderResumeTargetExists({
       cliSessionId: nativeId,
-      workingDir: session.workingDir,
+      workingDir: probeWorkingDir,
       configDir: resolvedIsolated,
       env: effectiveEnv,
     });
@@ -377,7 +390,7 @@ export function qoderLocalResumeConfigDirForSession(
       // may still live in the effective host/config root.
       const hostProbe = qoderResumeTargetExists({
         cliSessionId: nativeId,
-        workingDir: session.workingDir,
+        workingDir: probeWorkingDir,
         configDir: hostConfigDir,
         env: effectiveEnv,
       });
@@ -399,7 +412,7 @@ export function qoderLocalResumeConfigDirForSession(
     if (!ownerDir) return undefined;
     const exists = qoderResumeTargetExists({
       cliSessionId: nativeId,
-      workingDir: session.workingDir,
+      workingDir: probeWorkingDir,
       configDir: ownerDir,
       env: effectiveEnv,
     });
@@ -413,7 +426,7 @@ export function qoderLocalResumeConfigDirForSession(
   const botHomeExists = botQoderDir
     ? qoderResumeTargetExists({
         cliSessionId: nativeId,
-        workingDir: session.workingDir,
+        workingDir: probeWorkingDir,
         configDir: botQoderDir,
         env: effectiveEnv,
       }) === true
@@ -422,15 +435,15 @@ export function qoderLocalResumeConfigDirForSession(
   if (botHomeExists && botQoderDir) {
     const primaryExists = qoderResumeTargetExists({
       cliSessionId: nativeId,
-      workingDir: session.workingDir,
+      workingDir: probeWorkingDir,
       configDir: primaryDir,
       env: effectiveEnv,
     }) === true;
     if (!primaryExists) return canonicalizePathDeep(botQoderDir);
     // Both copies hold the transcript (e.g. a session straddled a sandbox
     // flip): pick the newer regular transcript; ties keep the primary root.
-    const primaryJsonl = findQoderSessionJsonlPath(nativeId, session.workingDir, primaryDir, effectiveEnv);
-    const botJsonl = findQoderSessionJsonlPath(nativeId, session.workingDir, botQoderDir, effectiveEnv);
+    const primaryJsonl = findQoderSessionJsonlPath(nativeId, probeWorkingDir, primaryDir, effectiveEnv);
+    const botJsonl = findQoderSessionJsonlPath(nativeId, probeWorkingDir, botQoderDir, effectiveEnv);
     const primaryMtime = regularFileMtimeNoFollow(primaryJsonl);
     const botMtime = regularFileMtimeNoFollow(botJsonl);
     if (botMtime !== null && (primaryMtime === null || botMtime > primaryMtime)) {
@@ -442,7 +455,7 @@ export function qoderLocalResumeConfigDirForSession(
   if (isDefaultHostQoderDir(primaryDir, baseEnv)) return undefined;
   if (qoderResumeTargetExists({
     cliSessionId: nativeId,
-    workingDir: session.workingDir,
+    workingDir: probeWorkingDir,
     configDir: primaryDir,
     env: effectiveEnv,
   }) === true) {

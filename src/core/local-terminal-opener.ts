@@ -40,6 +40,8 @@ interface EffectiveCliConfig {
   cliLaunchMode?: CliLaunchMode;
   model?: string;
   readIsolation?: boolean;
+  /** Live bot config readIsolation, before initConfig folding. */
+  botReadIsolation?: boolean;
   env?: Record<string, string>;
   envUnset?: readonly string[];
 }
@@ -75,6 +77,9 @@ function effectiveCliConfig(ds: DaemonSession): EffectiveCliConfig {
     // (live bot config — see resolveSessionLaunchModel).
     model: ds.initConfig?.model ?? resolveSessionLaunchModel(ds, botCfg),
     readIsolation: ds.initConfig?.readIsolation ?? botCfg?.readIsolation,
+    // Raw live-bot fallback for the resume resolver; the resolver applies
+    // initConfig.readIsolation explicit precedence itself.
+    botReadIsolation: botCfg?.readIsolation,
     env: ds.initConfig?.env ?? (skipBotSet ? undefined : botCfg?.env),
     envUnset: ds.initConfig?.envUnset ?? botCfg?.envUnset,
   };
@@ -166,11 +171,14 @@ export function localCliCommandForSession(ds: DaemonSession): LocalCliCommandRes
           session: ds.session,
           initConfig: ds.initConfig,
           cliId: cfg.cliId,
-          botReadIsolation: cfg.readIsolation,
+          botReadIsolation: cfg.botReadIsolation,
           botWrapperCli: cfg.wrapperCli,
           sessionDataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
           env: cfg.env,
           envUnset: cfg.envUnset,
+          // Probes must use the same live cwd/id the `cd` + resume command use.
+          cliSessionIdOverride: ds.session.cliSessionId,
+          workingDirOverride: cwd,
         })
       : undefined;
     // A redirected session with no valid target must not print an exact-resume
