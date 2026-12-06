@@ -559,6 +559,7 @@ import {
 } from '../dashboard/session-history-structured.js';
 import {
   handleImUserBridgeStatusRequest,
+  handleReactAsUserRequest,
   handleSendAsUserRequest,
 } from '../dashboard/im-user-bridge-api.js';
 import {
@@ -9202,6 +9203,14 @@ ipcRoute('GET', '/api/im-user-bridge/status', async (req, res) => {
 
 ipcRoute('POST', '/api/sessions/:sessionId/send-as-user', async (req, res, params) => {
   await handleSendAsUserRequest(req, res, params.sessionId, {
+    findSessionRecord: findOwnedSessionRecord,
+    defaultLarkAppId: () => cachedLarkAppId,
+    forbiddenPorts: () => daemonImUserBridgeForbiddenPorts(req),
+  });
+});
+
+ipcRoute('POST', '/api/sessions/:sessionId/react-as-user', async (req, res, params) => {
+  await handleReactAsUserRequest(req, res, params.sessionId, {
     findSessionRecord: findOwnedSessionRecord,
     defaultLarkAppId: () => cachedLarkAppId,
     forbiddenPorts: () => daemonImUserBridgeForbiddenPorts(req),

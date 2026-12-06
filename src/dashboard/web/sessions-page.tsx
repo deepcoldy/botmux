@@ -132,7 +132,9 @@ import {
   appendOptimisticHistoryMessage,
   mergeOptimisticHistoryMessages,
   UserBridgeComposer,
+  type UserBridgeInfo,
   type UserBridgeOptimisticMessage,
+  type UserBridgeReplyTarget,
 } from './session-history/UserBridgeComposer.js';
 
 import { supportsPrivateGuidance } from '../../utils/duty-turn.js';
@@ -328,6 +330,22 @@ export function useSessionHistoryState() {
     });
   }, []);
 
+  const updateHistoryReactions = useCallback((
+    sessionId: string,
+    messageId: string,
+    reactions: HistoryReaction[],
+  ): void => {
+    setHistoryState(prev => {
+      if (!prev || prev.sessionId !== sessionId) return prev;
+      return {
+        ...prev,
+        messages: prev.messages.map(message => message.messageId === messageId
+          ? { ...message, reactions }
+          : message),
+      };
+    });
+  }, []);
+
   const refreshHistoryModal = useCallback(async (sessionId: string): Promise<void> => {
     const seq = ++requestGenRef.current;
     // Bumping `requestGenRef` supersedes any in-flight `loadMoreSessionHistory`
@@ -389,6 +407,7 @@ export function useSessionHistoryState() {
     closeHistoryModal,
     loadMoreSessionHistory,
     appendHistoryOptimisticMessage,
+    updateHistoryReactions,
     refreshHistoryModal,
   };
 }
@@ -1319,6 +1338,10 @@ export function HistoryModal(props: {
   onLoadMore?: () => void;
   footer?: React.ReactNode;
   messageAction?: (messageId?: string) => React.ReactNode;
+  userBridge?: UserBridgeInfo | null;
+  onReply?: (target: UserBridgeReplyTarget) => void;
+  onReactionsChange?: (messageId: string, reactions: HistoryReaction[]) => void;
+  onRefreshHistory?: () => Promise<void> | void;
 }): React.JSX.Element {
   const row = props.state ? store.sessions.get(props.state.sessionId) : null;
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -1418,6 +1441,10 @@ export function HistoryModal(props: {
                 onLoadMore={props.onLoadMore ? handleLoadMore : undefined}
                 messageAction={props.messageAction}
                 scrollContainerRef={bodyRef}
+                userBridge={props.userBridge}
+                onReply={props.onReply}
+                onReactionsChange={props.onReactionsChange}
+                onRefreshHistory={props.onRefreshHistory}
               />
             ) : null}
           </div>
@@ -2580,8 +2607,29 @@ export function SessionsPage(): React.JSX.Element {
     closeHistoryModal,
     loadMoreSessionHistory,
     appendHistoryOptimisticMessage,
+    updateHistoryReactions,
     refreshHistoryModal,
   } = useSessionHistoryState();
+  const [historyBridge, setHistoryBridge] = useState<{
+    sessionId: string;
+    bridge: UserBridgeInfo | null;
+  } | null>(null);
+  const [historyReplyTarget, setHistoryReplyTarget] = useState<UserBridgeReplyTarget | null>(null);
+  const historySessionId = historyState?.sessionId;
+  useEffect(() => {
+    setHistoryReplyTarget(null);
+  }, [historySessionId]);
+  const handleHistoryBridgeChange = useCallback((bridge: UserBridgeInfo | null) => {
+    if (!bridge || !historySessionId) {
+      setHistoryBridge(null);
+      return;
+    }
+    setHistoryBridge(prev => (
+      prev?.sessionId === historySessionId && prev.bridge === bridge
+        ? prev
+        : { sessionId: historySessionId, bridge }
+    ));
+  }, [historySessionId]);
   const [termState, setTermState] = useState<TerminalState | null>(null);
   const [kanbanHost, setKanbanHost] = useState<HTMLElement | null>(null);
   const [createDialogEl, setCreateDialogEl] = useState<HTMLDialogElement | null>(null);
@@ -3582,6 +3630,12 @@ export function SessionsPage(): React.JSX.Element {
       <TerminalModal state={termState} onClose={() => setTermState(null)} onRename={persistRename} />
       <HistoryModal
         state={historyWithNotes}
+        userBridge={historyState && historyBridge?.sessionId === historyState.sessionId ? historyBridge.bridge : null}
+        onReply={setHistoryReplyTarget}
+        onReactionsChange={(messageId, reactions) => {
+          if (historyState) updateHistoryReactions(historyState.sessionId, messageId, reactions);
+        }}
+        onRefreshHistory={historyState ? () => refreshHistoryModal(historyState.sessionId) : undefined}
         messageAction={id => {
           const { view, sending, request } = privateHistory;
           const turn = view?.turns.find(t => t.history && t.id === id);
@@ -3606,6 +3660,9 @@ export function SessionsPage(): React.JSX.Element {
             onNavigatePlugin={closeHistoryModal}
             onMessageSent={msg => appendHistoryOptimisticMessage(historyState.sessionId, msg)}
             onRefreshHistory={() => refreshHistoryModal(historyState.sessionId)}
+            replyTo={historyReplyTarget}
+            onReplyTargetChange={setHistoryReplyTarget}
+            onBridgeChange={handleHistoryBridgeChange}
           />
         </>) : undefined}
       />

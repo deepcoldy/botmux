@@ -1,24 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { controlCsrfHeaders } from '../control-csrf.js';
+import {
+  formatFileSize,
+  userBridgeFeatureEnabled,
+  type UserBridgeAttachment,
+  type UserBridgeFeatures,
+  type UserBridgeInfo,
+  type UserBridgeReplyTarget,
+} from './types.js';
 import './UserBridgeComposer.css';
 
-export interface UserBridgeInfo {
-  pluginId: string;
-  displayName: string;
-  platform: string;
-  ready: boolean;
-  authenticated: boolean;
-  capabilities?: string[];
-  /** Confirmed `#/plugins/...` route only when the plugin provides a dashboard entry. */
-  dashboardRoute?: string;
-  reason?: string | null;
-  detail?: string;
-  user?: {
-    id: string;
-    name: string;
-    avatarUrl?: string;
-  };
-}
+export type { UserBridgeAttachment, UserBridgeFeatures, UserBridgeInfo, UserBridgeReplyTarget } from './types.js';
 
 export interface UserBridgeSessionContext {
   supported: boolean;
@@ -48,6 +40,7 @@ export interface UserBridgeOptimisticMessage {
   senderAvatar?: string;
   msgType: 'text';
   content: string;
+  parentId?: string;
   createTime: number;
   _optimistic: true;
   _optimisticAt: number;
@@ -62,6 +55,9 @@ export interface UserBridgeComposerProps {
   onRefreshHistory?: () => Promise<void> | void;
   /** Bounded post-send history refresh delays in ms. */
   refreshDelaysMs?: readonly number[];
+  replyTo?: UserBridgeReplyTarget | null;
+  onReplyTargetChange?: (target: UserBridgeReplyTarget | null) => void;
+  onBridgeChange?: (bridge: UserBridgeInfo | null) => void;
 }
 
 const DEFAULT_REFRESH_DELAYS_MS: readonly number[] = [1_200, 3_500, 7_000];
@@ -122,6 +118,48 @@ function isTimeoutOutcome(status: number, body: Record<string, any>): boolean {
     || body?.code === 'daemon_timeout';
 }
 
+interface PendingBridgeAttachment {
+  id: string;
+  file: File;
+  kind: 'image' | 'file';
+  name: string;
+  mimeType: string;
+  size: number;
+  previewUrl?: string;
+  width?: number;
+  height?: number;
+}
+
+const DEFAULT_MAX_IMAGE_BYTES = 7 * 1024 * 1024;
+const DEFAULT_MAX_FILE_BYTES = 20 * 1024 * 1024;
+const DEFAULT_MAX_ATTACHMENTS = 5;
+const MAX_TOTAL_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+
+function positiveLimit(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function attachmentLimits(features: UserBridgeFeatures | undefined): {
+  maxImageBytes: number;
+  maxFileBytes: number;
+  maxAttachments: number;
+} {
+  return {
+    maxImageBytes: positiveLimit(features?.maxImageBytes, DEFAULT_MAX_IMAGE_BYTES),
+    maxFileBytes: positiveLimit(features?.maxFileBytes, DEFAULT_MAX_FILE_BYTES),
+    maxAttachments: Math.floor(positiveLimit(features?.maxAttachments, DEFAULT_MAX_ATTACHMENTS)),
+  };
+}
+
+async function fileBase64(file: File): Promise<string> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = '';
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  }
+  return btoa(binary);
+}
+
 export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.Element | null {
   const platform = props.platform ?? 'lark';
   const refreshDelays = props.refreshDelaysMs ?? DEFAULT_REFRESH_DELAYS_MS;
@@ -132,14 +170,24 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   const [text, setText] = useState<string>('');
   const [sending, setSending] = useState<boolean>(false);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [attachments, setAttachments] = useState<PendingBridgeAttachment[]>([]);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const [dropActive, setDropActive] = useState(false);
 
   const sendingRef = useRef(false);
   const sendEpochRef = useRef(0);
+  const attachmentSeqRef = useRef(0);
+  const attachmentsRef = useRef<PendingBridgeAttachment[]>([]);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const imagePickerRef = useRef<HTMLInputElement | null>(null);
+  const filePickerRef = useRef<HTMLInputElement | null>(null);
   const pendingRequestRef = useRef<{
     sessionId: string;
     bridgePluginId: string;
     text: string;
     mentionBot: boolean;
+    attachmentsKey: string;
+    replyToMessageId?: string;
     clientRequestId: string;
   } | null>(null);
   const composingRef = useRef(false);
@@ -152,13 +200,38 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     timersRef.current.clear();
   }, []);
 
+  const clearAttachments = useCallback(() => {
+    for (const attachment of attachmentsRef.current) {
+      if (attachment.previewUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(attachment.previewUrl);
+      }
+    }
+    attachmentsRef.current = [];
+    setAttachments([]);
+  }, []);
+
+  useEffect(() => () => {
+    for (const attachment of attachmentsRef.current) {
+      if (attachment.previewUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(attachment.previewUrl);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (props.replyTo) composerRef.current?.focus();
+  }, [props.replyTo?.messageId]);
+
   useEffect(() => {
     sendEpochRef.current += 1;
     pendingRequestRef.current = null;
     clearRefreshTimers();
     setStatus(null);
     setErrorText(null);
+    setAttachmentError(null);
+    setDropActive(false);
     setText('');
+    clearAttachments();
     setSending(false);
     sendingRef.current = false;
 
@@ -210,7 +283,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       controller.abort();
       clearRefreshTimers();
     };
-  }, [props.open, props.sessionId, platform, clearRefreshTimers]);
+  }, [props.open, props.sessionId, platform, clearRefreshTimers, clearAttachments]);
 
   const readyBridges = useMemo(
     () => (status?.bridges ?? []).filter(bridge => (
@@ -225,6 +298,26 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     () => readyBridges.find(bridge => bridge.pluginId === selectedBridgeId) ?? readyBridges[0],
     [readyBridges, selectedBridgeId],
   );
+
+  useEffect(() => {
+    props.onBridgeChange?.(selectedBridge ?? null);
+    return () => { props.onBridgeChange?.(null); };
+  }, [selectedBridge, props.onBridgeChange]);
+
+  const canImage = userBridgeFeatureEnabled(selectedBridge, 'image');
+  const canFile = userBridgeFeatureEnabled(selectedBridge, 'file');
+  const canUpload = canImage || canFile;
+  const limits = attachmentLimits(selectedBridge?.features);
+
+  useEffect(() => {
+    clearAttachments();
+    setAttachmentError(null);
+  }, [selectedBridge?.pluginId, clearAttachments]);
+  useEffect(() => {
+    if (props.replyTo && selectedBridge && !userBridgeFeatureEnabled(selectedBridge, 'quote')) {
+      props.onReplyTargetChange?.(null);
+    }
+  }, [selectedBridge, props.replyTo, props.onReplyTargetChange]);
 
   const sessionContext = status?.sessionContext;
   const showMentionToggle = shouldShowMentionToggle(sessionContext);
@@ -241,15 +334,90 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     }
   }, [clearRefreshTimers, refreshDelays]);
 
+  const addAttachments = useCallback((files: readonly File[], expectedKind?: 'image' | 'file'): void => {
+    if (files.length === 0 || sendingRef.current) return;
+    const current = attachmentsRef.current;
+    if (current.length + files.length > limits.maxAttachments) {
+      setAttachmentError(`一次最多发送 ${limits.maxAttachments} 个附件`);
+      return;
+    }
+    const totalBytes = current.reduce((sum, attachment) => sum + attachment.size, 0)
+      + files.reduce((sum, file) => sum + file.size, 0);
+    if (totalBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
+      setAttachmentError('附件总大小不能超过 25 MiB，请减少或压缩后重试');
+      return;
+    }
+    for (const file of files) {
+      const isImage = file.type.toLowerCase().startsWith('image/');
+      if (expectedKind === 'image' && !isImage) {
+        setAttachmentError(`“${file.name}”不是图片文件`);
+        return;
+      }
+      const kind = isImage ? 'image' : 'file';
+      if (kind === 'image' && !canImage) {
+        setAttachmentError('当前桥接不支持发送图片');
+        return;
+      }
+      if (kind === 'file' && !canFile) {
+        setAttachmentError('当前桥接不支持发送文件');
+        return;
+      }
+      const maxBytes = kind === 'image' ? limits.maxImageBytes : limits.maxFileBytes;
+      if (file.size > maxBytes) {
+        setAttachmentError(`${kind === 'image' ? '图片' : '文件'}“${file.name}”过大，最大支持 ${formatFileSize(maxBytes)}`);
+        return;
+      }
+    }
+
+    const additions = files.map<PendingBridgeAttachment>((file) => {
+      const kind = file.type.toLowerCase().startsWith('image/') ? 'image' : 'file';
+      let previewUrl: string | undefined;
+      if (kind === 'image' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        try { previewUrl = URL.createObjectURL(file); } catch { /* preview is optional */ }
+      }
+      attachmentSeqRef.current += 1;
+      return {
+        id: `uba_${Date.now().toString(36)}_${attachmentSeqRef.current}`,
+        file,
+        kind,
+        name: file.name || (kind === 'image' ? '图片' : '文件'),
+        mimeType: file.type || 'application/octet-stream',
+        size: file.size,
+        previewUrl,
+      };
+    });
+    const next = [...current, ...additions];
+    attachmentsRef.current = next;
+    setAttachments(next);
+    setAttachmentError(null);
+    composerRef.current?.focus();
+  }, [canFile, canImage, limits.maxAttachments, limits.maxFileBytes, limits.maxImageBytes]);
+
+  const removeAttachment = useCallback((id: string): void => {
+    const current = attachmentsRef.current;
+    const removed = current.find(attachment => attachment.id === id);
+    if (removed?.previewUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(removed.previewUrl);
+    }
+    const next = current.filter(attachment => attachment.id !== id);
+    attachmentsRef.current = next;
+    setAttachments(next);
+    setAttachmentError(null);
+  }, []);
+
   const handleSend = useCallback(async () => {
     if (sendingRef.current || !selectedBridge) return;
     const trimmed = text.trim();
-    if (!trimmed) return;
+    const outgoingAttachments = attachmentsRef.current;
+    if (!trimmed && outgoingAttachments.length === 0) return;
 
     const epoch = sendEpochRef.current;
+    const replyToMessageId = props.replyTo?.messageId;
+    const attachmentsKey = outgoingAttachments.map(attachment => attachment.id).join(',');
     sendingRef.current = true;
     setSending(true);
     setErrorText(null);
+    setAttachmentError(null);
 
     const effectiveMention = showMentionToggle ? mentionBot : Boolean(sessionContext?.requireMention);
     const prevPending = pendingRequestRef.current;
@@ -259,6 +427,8 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       && prevPending.bridgePluginId === selectedBridge.pluginId
       && prevPending.text === trimmed
       && prevPending.mentionBot === effectiveMention
+      && prevPending.attachmentsKey === attachmentsKey
+      && prevPending.replyToMessageId === replyToMessageId
     )
       ? prevPending.clientRequestId
       : makeClientRequestId();
@@ -267,10 +437,28 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       bridgePluginId: selectedBridge.pluginId,
       text: trimmed,
       mentionBot: effectiveMention,
+      attachmentsKey,
+      ...(replyToMessageId ? { replyToMessageId } : {}),
       clientRequestId,
     };
 
     try {
+      let encodedAttachments: UserBridgeAttachment[];
+      try {
+        encodedAttachments = await Promise.all(outgoingAttachments.map(async attachment => ({
+          kind: attachment.kind,
+          name: attachment.name,
+          mimeType: attachment.mimeType,
+          dataBase64: await fileBase64(attachment.file),
+          size: attachment.size,
+          ...(attachment.width ? { width: attachment.width } : {}),
+          ...(attachment.height ? { height: attachment.height } : {}),
+        })));
+      } catch {
+        if (sendEpochRef.current === epoch) setAttachmentError('读取附件失败，请重新选择');
+        return;
+      }
+      if (sendEpochRef.current !== epoch) return;
       const response = await fetch(`/api/sessions/${encodeURIComponent(props.sessionId)}/send-as-user`, {
         method: 'POST',
         headers: {
@@ -282,6 +470,8 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
           mentionBot: effectiveMention,
           bridgePluginId: selectedBridge.pluginId,
           clientRequestId,
+          ...(encodedAttachments.length > 0 ? { attachments: encodedAttachments } : {}),
+          ...(replyToMessageId ? { replyToMessageId } : {}),
         }),
       });
       if (sendEpochRef.current !== epoch) return;
@@ -306,12 +496,18 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
 
       pendingRequestRef.current = null;
       setText('');
+      clearAttachments();
+      if (replyToMessageId) props.onReplyTargetChange?.(null);
       const sentAt = typeof body.sentAt === 'number' && Number.isFinite(body.sentAt)
         ? body.sentAt
         : Date.now();
+      const attachmentSummary = outgoingAttachments
+        .map(attachment => `[${attachment.kind === 'image' ? '图片' : '文件'}] ${attachment.name}`)
+        .join('\n');
+      const outgoingContent = [trimmed, attachmentSummary].filter(Boolean).join('\n');
       const displayContent = effectiveMention
-        ? `@${sessionContext?.botName || 'Bot'} ${trimmed}`
-        : trimmed;
+        ? `@${sessionContext?.botName || 'Bot'} ${outgoingContent}`
+        : outgoingContent;
       props.onMessageSent?.({
         messageId: typeof body.messageId === 'string' && body.messageId ? body.messageId : clientRequestId,
         ...(typeof body.openMessageId === 'string' && body.openMessageId ? { openMessageId: body.openMessageId } : {}),
@@ -324,6 +520,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
         ...(selectedBridge.user?.avatarUrl ? { senderAvatar: selectedBridge.user.avatarUrl } : {}),
         msgType: 'text',
         content: displayContent,
+        ...(replyToMessageId ? { parentId: replyToMessageId } : {}),
         createTime: sentAt,
         _optimistic: true,
         _optimisticAt: Date.now(),
@@ -341,8 +538,11 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       }
     }
   }, [
+    clearAttachments,
     mentionBot,
     props.onMessageSent,
+    props.onReplyTargetChange,
+    props.replyTo?.messageId,
     props.sessionId,
     scheduleBoundedRefresh,
     selectedBridge,
@@ -383,7 +583,32 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   const scopeLabel = targetScopeLabel(sessionContext);
 
   return (
-    <div className="user-bridge-composer" data-testid="user-bridge-composer">
+    <div
+      className={`user-bridge-composer${dropActive ? ' is-drop-active' : ''}`}
+      data-testid="user-bridge-composer"
+      onKeyDown={event => {
+        if (event.key === 'Escape' && props.replyTo) {
+          event.preventDefault();
+          event.stopPropagation();
+          props.onReplyTargetChange?.(null);
+        }
+      }}
+      onDragOver={event => {
+        if (!canUpload || sending) return;
+        const types = event.dataTransfer?.types;
+        if (types && !Array.from(types).includes('Files')) return;
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+        setDropActive(true);
+      }}
+      onDragLeave={() => setDropActive(false)}
+      onDrop={event => {
+        if (!canUpload || sending) return;
+        event.preventDefault();
+        setDropActive(false);
+        addAttachments(Array.from(event.dataTransfer?.files ?? []));
+      }}
+    >
       <div className="user-bridge-header">
         <span className="user-bridge-identity" data-testid="user-bridge-identity">
           {activeBridge.user?.avatarUrl ? (
@@ -428,21 +653,127 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
           ) : null}
         </span>
       </div>
+      {props.replyTo ? (
+        <div className="user-bridge-reply" data-testid="user-bridge-reply">
+          <span className="user-bridge-reply-label">回复 {props.replyTo.senderName}</span>
+          <span className="user-bridge-reply-summary">{props.replyTo.summary}</span>
+          <button
+            type="button"
+            className="user-bridge-reply-clear"
+            aria-label="取消引用回复"
+            disabled={sending}
+            onClick={() => props.onReplyTargetChange?.(null)}
+          >×</button>
+        </div>
+      ) : null}
       {errorText ? (
         <div className="user-bridge-error" role="alert" data-testid="user-bridge-error">
           {errorText}
         </div>
       ) : null}
+      {attachmentError ? (
+        <div className="user-bridge-error" role="alert" data-testid="user-bridge-attachment-error">
+          {attachmentError}
+        </div>
+      ) : null}
+      {attachments.length > 0 ? (
+        <div className="user-bridge-attachments" role="group" aria-label="待发送附件">
+          {attachments.map(attachment => (
+            <div className="user-bridge-attachment" key={attachment.id} data-testid="user-bridge-attachment">
+              {attachment.kind === 'image' ? (
+                <img
+                  className="user-bridge-attachment-thumb"
+                  src={attachment.previewUrl}
+                  alt={attachment.name}
+                  onLoad={event => {
+                    const width = event.currentTarget.naturalWidth;
+                    const height = event.currentTarget.naturalHeight;
+                    if (!width || !height || (attachment.width === width && attachment.height === height)) return;
+                    const next = attachmentsRef.current.map(item => item.id === attachment.id ? { ...item, width, height } : item);
+                    attachmentsRef.current = next;
+                    setAttachments(next);
+                  }}
+                />
+              ) : <span className="user-bridge-file-icon" aria-hidden="true">FILE</span>}
+              <span className="user-bridge-attachment-info">
+                <strong title={attachment.name}>{attachment.name}</strong>
+                <small>{formatFileSize(attachment.size) || '0 B'}</small>
+              </span>
+              <button
+                type="button"
+                className="user-bridge-attachment-remove"
+                aria-label={`移除附件 ${attachment.name}`}
+                disabled={sending}
+                onClick={() => removeAttachment(attachment.id)}
+              >×</button>
+            </div>
+          ))}
+        </div>
+      ) : null}
+      {canUpload ? (
+        <div className="user-bridge-attachment-toolbar" role="group" aria-label="添加附件">
+          <input
+            ref={imagePickerRef}
+            type="file"
+            accept="image/*"
+            multiple
+            hidden
+            data-testid="user-bridge-image-picker"
+            onChange={event => {
+              const files = Array.from(event.currentTarget.files ?? []);
+              event.currentTarget.value = '';
+              addAttachments(files, 'image');
+            }}
+          />
+          <input
+            ref={filePickerRef}
+            type="file"
+            multiple
+            hidden
+            data-testid="user-bridge-file-picker"
+            onChange={event => {
+              const files = Array.from(event.currentTarget.files ?? []);
+              event.currentTarget.value = '';
+              addAttachments(files);
+            }}
+          />
+          {canImage ? (
+            <button type="button" className="user-bridge-attachment-btn" aria-label="选择图片" disabled={sending} onClick={() => imagePickerRef.current?.click()}>
+              <span aria-hidden="true">🖼️</span><span>选图</span>
+            </button>
+          ) : null}
+          {canFile ? (
+            <button type="button" className="user-bridge-attachment-btn" aria-label="选择文件" disabled={sending} onClick={() => filePickerRef.current?.click()}>
+              <span aria-hidden="true">📎</span><span>选文件</span>
+            </button>
+          ) : null}
+          <span className="user-bridge-attachment-hint">可粘贴图片或拖拽附件</span>
+        </div>
+      ) : null}
       <div className="user-bridge-input-row">
         <textarea
+          ref={composerRef}
           className="user-bridge-textarea"
           data-testid="user-bridge-input"
           rows={2}
           maxLength={MAX_COMPOSER_TEXT_LENGTH}
-          placeholder="输入消息，Enter 发送，Shift+Enter 换行"
+          placeholder={canUpload ? '输入消息，可粘贴图片或拖拽附件；Enter 发送' : '输入消息，Enter 发送，Shift+Enter 换行'}
           value={text}
           disabled={sending}
           onChange={event => setText(event.currentTarget.value)}
+          onPaste={event => {
+            if (!canImage || sending) return;
+            const directFiles = Array.from(event.clipboardData?.files ?? []).filter(file => file.type.toLowerCase().startsWith('image/'));
+            const files = directFiles.length > 0 ? directFiles : Array.from(event.clipboardData?.items ?? []).flatMap(item => {
+              if (item.kind !== 'file') return [];
+              const file = item.getAsFile();
+              return file && file.type.toLowerCase().startsWith('image/') ? [file] : [];
+            });
+            if (files.length > 0) {
+              event.preventDefault();
+              addAttachments(files, 'image');
+            }
+          }}
           onCompositionStart={() => { composingRef.current = true; }}
           onCompositionEnd={() => { composingRef.current = false; }}
           onKeyDown={event => {
@@ -460,7 +791,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
           type="button"
           className="user-bridge-send-btn"
           data-testid="user-bridge-send"
-          disabled={sending || !text.trim()}
+          disabled={sending || (!text.trim() && attachments.length === 0)}
           onClick={() => void handleSend()}
         >
           {sending ? '发送中…' : '发送'}

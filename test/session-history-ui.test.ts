@@ -267,6 +267,142 @@ describe('FeishuHistoryView & message renderers', () => {
     expect(html).toContain('Legacy plain fallback');
   });
 
+  it('quotes open messages and optimistically adds a reaction with duplicate-click protection', async () => {
+    stubBrowserWindow();
+    let resolveReaction!: (response: Response) => void;
+    const fetchMock = vi.fn(() => new Promise<Response>(resolve => { resolveReaction = resolve; }));
+    vi.stubGlobal('fetch', fetchMock);
+    const onReply = vi.fn();
+    const onReactionsChange = vi.fn();
+    const onRefreshHistory = vi.fn();
+    const messages: HistoryMessageItem[] = [
+      {
+        messageId: 'om_interactive', senderId: 'ou_peer', senderType: 'user', senderName: 'Peer',
+        msgType: 'text', content: 'A concise message summary',
+      },
+      { messageId: 'om_deleted', msgType: 'text', content: 'removed', deleted: true },
+      { messageId: 'local-only', msgType: 'text', content: 'not an open message' },
+    ];
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(FeishuHistoryView, {
+        sessionId: 'sess-reactions', messages, onReply, onReactionsChange, onRefreshHistory,
+        userBridge: {
+          pluginId: 'legacy-bridge', displayName: 'Legacy', platform: 'lark', ready: true,
+          authenticated: true, capabilities: ['status', 'send', 'react'], user: { id: 'ou_actor', name: 'Actor' },
+        },
+      }));
+    });
+
+    // No feature descriptor is the legacy contract: quote/react stay available.
+    const replyButtons = renderer!.root.findAllByProps({ className: 'fh-reply-action' });
+    expect(replyButtons).toHaveLength(1);
+    await act(async () => { replyButtons[0]!.props.onClick(); });
+    expect(onReply).toHaveBeenCalledWith({
+      messageId: 'om_interactive', senderName: 'Peer', summary: 'A concise message summary',
+    });
+
+    await act(async () => { renderer!.root.findByProps({ className: 'fh-reaction-tool' }).props.onClick(); });
+    const palette = renderer!.root.findByProps({ className: 'fh-reaction-palette' });
+    expect(palette.findAllByType('button')).toHaveLength(10);
+    const addThumbsUp = palette.findAllByProps({ 'aria-label': '添加 THUMBSUP 表情回复' })[0]!;
+    await act(async () => { addThumbsUp.props.onClick(); });
+    expect(onReactionsChange).toHaveBeenLastCalledWith('om_interactive', [{
+      emojiType: 'THUMBSUP', count: 1,
+      operators: [{ id: 'ou_actor', type: 'user', name: 'Actor' }],
+    }]);
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+      messageId: 'om_interactive', emojiType: 'THUMBSUP', action: 'add', bridgePluginId: 'legacy-bridge',
+    });
+
+    // A second event before the request settles cannot create another mutation.
+    await act(async () => { addThumbsUp.props.onClick(); });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await act(async () => { resolveReaction(Response.json({ ok: true })); });
+    expect(onRefreshHistory).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires react capability, preserves it across partial features, and never sends remove to a legacy bridge', async () => {
+    stubBrowserWindow();
+    const fetchMock = vi.fn(async () => Response.json({ ok: true }));
+    const onReply = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const baseBridge = {
+      pluginId: 'legacy-bridge', displayName: 'Legacy', platform: 'lark', ready: true,
+      authenticated: true, user: { id: 'ou_actor', name: 'Actor' },
+    };
+    const messages: HistoryMessageItem[] = [{
+      messageId: 'om_legacy_reaction', msgType: 'text', content: 'legacy',
+      reactions: [{ emojiType: 'DONE', count: 1, operators: [{ id: 'ou_actor', type: 'user' }] }],
+    }];
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(FeishuHistoryView, {
+        sessionId: 'sess-legacy-react', messages, onReply,
+        userBridge: { ...baseBridge, capabilities: ['status', 'send', 'react'] },
+      }));
+    });
+    const ownCapsule = renderer!.root.findAllByType('button')
+      .find(button => button.props.className?.includes('fh-reaction-pill'))!;
+    expect(ownCapsule.props.disabled).toBe(true);
+    await act(async () => { ownCapsule.props.onClick(); });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Adding only an upload feature does not erase v1 quote/react behavior.
+    await act(async () => {
+      renderer!.update(React.createElement(FeishuHistoryView, {
+        sessionId: 'sess-legacy-react', messages, onReply,
+        userBridge: { ...baseBridge, capabilities: ['status', 'send', 'react'], features: { image: true } },
+      }));
+    });
+    expect(renderer!.root.findAllByProps({ className: 'fh-reaction-tool' })).toHaveLength(1);
+    expect(renderer!.root.findAllByProps({ className: 'fh-reply-action' })).toHaveLength(1);
+
+    // Without the react capability, existing reactions stay read-only and no mutation control appears.
+    await act(async () => {
+      renderer!.update(React.createElement(FeishuHistoryView, {
+        sessionId: 'sess-legacy-react', messages, onReply,
+        userBridge: { ...baseBridge, capabilities: ['status', 'send'] },
+      }));
+    });
+    expect(renderer!.root.findAllByProps({ className: 'fh-reaction-tool' })).toHaveLength(0);
+    expect(renderer!.root.findAllByType('button').filter(
+      button => button.props.className?.includes('fh-reaction-pill'),
+    )).toHaveLength(0);
+    expect(renderer!.root.findAllByProps({ className: 'fh-reaction-pill' })).toHaveLength(1);
+  });
+
+  it('removes an owned reaction from its capsule and rolls back with an inline error on failure', async () => {
+    stubBrowserWindow();
+    const fetchMock = vi.fn(async () => Response.json({ ok: false, message: '暂时不可用' }, { status: 503 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const onReactionsChange = vi.fn();
+    const reactions = [{
+      emojiType: 'DONE', count: 2,
+      operators: [{ id: 'ou_actor', type: 'user' }, { id: 'ou_other', type: 'user' }],
+    }];
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(FeishuHistoryView, {
+        sessionId: 'sess-remove-reaction', onReactionsChange,
+        messages: [{ messageId: 'om_done', msgType: 'text', content: 'done', reactions }],
+        userBridge: {
+          pluginId: 'feature-bridge', displayName: 'Feature', platform: 'lark', ready: true,
+          authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true, quote: false },
+          user: { id: 'ou_actor', name: 'Actor' },
+        },
+      }));
+    });
+
+    expect(renderer!.root.findAllByProps({ className: 'fh-reply-action' })).toHaveLength(0);
+    const capsule = renderer!.root.findAllByType('button').find(button => button.props.className?.includes('fh-reaction-pill'))!;
+    await act(async () => { capsule.props.onClick(); });
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ action: 'remove', emojiType: 'DONE' });
+    expect(onReactionsChange.mock.calls[0][1]).toEqual([{
+      emojiType: 'DONE', count: 1, operators: [{ id: 'ou_other', type: 'user' }],
+    }]);
+    expect(onReactionsChange).toHaveBeenLastCalledWith('om_done', reactions);
+    expect(JSON.stringify(renderer!.toJSON())).toContain('表情回复失败');
+    expect(JSON.stringify(renderer!.toJSON())).toContain('暂时不可用');
+  });
+
   it('opens image lightbox on thumbnail click and expands merge-forward drawer via API', async () => {
     stubBrowserWindow();
     const fetchMock = vi.fn(async (url: string) => {

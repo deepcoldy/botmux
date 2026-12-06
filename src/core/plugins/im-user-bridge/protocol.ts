@@ -12,10 +12,16 @@ export const PLUGIN_IM_USER_BRIDGE_CAPABILITIES = ['status', 'send', 'react'] as
 export const PLUGIN_IM_USER_BRIDGE_MAX_PLATFORMS = 16;
 export const PLUGIN_IM_USER_BRIDGE_STATUS_TIMEOUT_MS = 3_000;
 export const PLUGIN_IM_USER_BRIDGE_SEND_TIMEOUT_MS = 15_000;
+export const PLUGIN_IM_USER_BRIDGE_SEND_WITH_ATTACHMENTS_TIMEOUT_MS = 40_000;
 export const PLUGIN_IM_USER_BRIDGE_REACT_TIMEOUT_MS = 10_000;
 export const PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES = 128 * 1024;
+export const PLUGIN_IM_USER_BRIDGE_ATTACHMENT_REQUEST_MAX_BYTES = 38 * 1024 * 1024;
 export const PLUGIN_IM_USER_BRIDGE_RESPONSE_MAX_BYTES = 64 * 1024;
 export const PLUGIN_IM_USER_BRIDGE_MAX_TEXT_LENGTH = 8_000;
+export const PLUGIN_IM_USER_BRIDGE_MAX_IMAGE_BYTES = 7 * 1024 * 1024;
+export const PLUGIN_IM_USER_BRIDGE_MAX_FILE_BYTES = 20 * 1024 * 1024;
+export const PLUGIN_IM_USER_BRIDGE_MAX_ATTACHMENTS = 5;
+export const PLUGIN_IM_USER_BRIDGE_MAX_ATTACHMENT_TOTAL_BYTES = 25 * 1024 * 1024;
 
 const CAPABILITY_SET: ReadonlySet<string> = new Set(PLUGIN_IM_USER_BRIDGE_CAPABILITIES);
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/g;
@@ -298,6 +304,31 @@ export interface ImUserBridgeUserInfo {
   avatarUrl?: string;
 }
 
+export interface ImUserBridgeFeatures {
+  image?: boolean;
+  file?: boolean;
+  quote?: boolean;
+  react?: boolean;
+  maxImageBytes?: number;
+  maxFileBytes?: number;
+  maxAttachments?: number;
+}
+
+export interface ImUserBridgeAttachment {
+  kind: 'image' | 'file';
+  name: string;
+  mimeType: string;
+  /** Standard base64 without a data-URL prefix. */
+  dataBase64: string;
+  size?: number;
+  width?: number;
+  height?: number;
+}
+
+export type ImUserBridgeAttachmentParseResult =
+  | { ok: true; value?: ImUserBridgeAttachment[] }
+  | { ok: false; code: string };
+
 export interface ImUserBridgePluginStatusResponse {
   ok: true;
   platform: string;
@@ -306,6 +337,7 @@ export interface ImUserBridgePluginStatusResponse {
   reason?: string | null;
   user?: ImUserBridgeUserInfo;
   capabilities?: PluginImUserBridgeCapability[];
+  features?: ImUserBridgeFeatures;
   detail?: string;
 }
 
@@ -332,6 +364,7 @@ export interface ImUserBridgeSendRequest {
   replyToMessageId?: string;
   replyToAnchor?: ImUserBridgeMessageAnchor;
   text: string;
+  attachments?: ImUserBridgeAttachment[];
   mentionBot?: ImUserBridgeMentionBot;
   clientRequestId?: string;
 }
@@ -351,6 +384,7 @@ export interface ImUserBridgeReactRequest {
   messageId: string;
   messageAnchor?: ImUserBridgeMessageAnchor;
   emojiType: string;
+  action?: 'add' | 'remove';
 }
 
 export interface ImUserBridgeReactSuccessResponse {
@@ -361,6 +395,145 @@ export interface ImUserBridgePluginErrorBody {
   ok: false;
   code: string;
   message: string;
+}
+
+const ATTACHMENT_NAME_UNSAFE_RE = /[\u0000-\u001f\u007f/\\:]/;
+const MIME_TYPE_RE = /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}$/;
+
+function parseFeatures(raw: unknown): ImUserBridgeFeatures | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const features: ImUserBridgeFeatures = {};
+  for (const key of ['image', 'file', 'quote', 'react'] as const) {
+    if (typeof raw[key] === 'boolean') features[key] = raw[key];
+  }
+  const limits = [
+    ['maxImageBytes', PLUGIN_IM_USER_BRIDGE_MAX_IMAGE_BYTES],
+    ['maxFileBytes', PLUGIN_IM_USER_BRIDGE_MAX_FILE_BYTES],
+    ['maxAttachments', PLUGIN_IM_USER_BRIDGE_MAX_ATTACHMENTS],
+  ] as const;
+  for (const [key, upperBound] of limits) {
+    const value = raw[key];
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      features[key] = Math.min(upperBound, Math.max(1, Math.floor(value)));
+    }
+  }
+  return Object.keys(features).length > 0 ? features : undefined;
+}
+
+function isStandardBase64(value: string): boolean {
+  if (value.length === 0 || value.length % 4 !== 0) return false;
+  const padding = value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0;
+  const dataLength = value.length - padding;
+  for (let index = 0; index < dataLength; index += 1) {
+    const code = value.charCodeAt(index);
+    const valid = (code >= 65 && code <= 90)
+      || (code >= 97 && code <= 122)
+      || (code >= 48 && code <= 57)
+      || code === 43
+      || code === 47;
+    if (!valid) return false;
+  }
+  for (let index = dataLength; index < value.length; index += 1) {
+    if (value.charCodeAt(index) !== 61) return false;
+  }
+  return true;
+}
+
+/**
+ * Validate attachment metadata and standard base64 without decoding the payload.
+ * Passing a features object additionally enforces the selected plugin's runtime
+ * capability advertisement; omitting it applies only the protocol-wide bounds.
+ */
+export function parseImUserBridgeAttachments(
+  raw: unknown,
+  features?: ImUserBridgeFeatures,
+): ImUserBridgeAttachmentParseResult {
+  if (raw === undefined) return { ok: true };
+  if (!Array.isArray(raw)) return { ok: false, code: 'invalid_attachments' };
+  const maxAttachments = features?.maxAttachments ?? PLUGIN_IM_USER_BRIDGE_MAX_ATTACHMENTS;
+  if (raw.length > maxAttachments) return { ok: false, code: 'too_many_attachments' };
+
+  const attachments: ImUserBridgeAttachment[] = [];
+  let totalBytes = 0;
+  for (const entry of raw) {
+    if (!isPlainObject(entry) || (entry.kind !== 'image' && entry.kind !== 'file')) {
+      return { ok: false, code: 'invalid_attachment' };
+    }
+    const kind = entry.kind;
+    if (features && kind === 'image' && features.image !== true) {
+      return { ok: false, code: 'attachment_image_unsupported' };
+    }
+    if (features && kind === 'file' && features.file !== true) {
+      return { ok: false, code: 'attachment_file_unsupported' };
+    }
+    if (typeof entry.name !== 'string' || ATTACHMENT_NAME_UNSAFE_RE.test(entry.name)) {
+      return { ok: false, code: 'invalid_attachment_name' };
+    }
+    const name = entry.name.trim();
+    if (!name || name === '.' || name === '..' || Array.from(name).length > 255) {
+      return { ok: false, code: 'invalid_attachment_name' };
+    }
+    if (typeof entry.mimeType !== 'string') {
+      return { ok: false, code: 'invalid_attachment_mime_type' };
+    }
+    const mimeType = entry.mimeType.trim().toLowerCase();
+    if (!MIME_TYPE_RE.test(mimeType) || (kind === 'image' && !mimeType.startsWith('image/'))) {
+      return { ok: false, code: 'invalid_attachment_mime_type' };
+    }
+    if (typeof entry.dataBase64 !== 'string' || !entry.dataBase64) {
+      return { ok: false, code: 'invalid_attachment_base64' };
+    }
+
+    const kindLimit = kind === 'image'
+      ? features?.maxImageBytes ?? PLUGIN_IM_USER_BRIDGE_MAX_IMAGE_BYTES
+      : features?.maxFileBytes ?? PLUGIN_IM_USER_BRIDGE_MAX_FILE_BYTES;
+    if (entry.dataBase64.length > 4 * Math.ceil(kindLimit / 3)) {
+      return { ok: false, code: 'attachment_too_large' };
+    }
+    if (!isStandardBase64(entry.dataBase64)) {
+      return { ok: false, code: 'invalid_attachment_base64' };
+    }
+    const padding = entry.dataBase64.endsWith('==') ? 2 : entry.dataBase64.endsWith('=') ? 1 : 0;
+    const decodedBytes = entry.dataBase64.length / 4 * 3 - padding;
+    if (!Number.isSafeInteger(decodedBytes) || decodedBytes <= 0) {
+      return { ok: false, code: 'invalid_attachment_base64' };
+    }
+    if (decodedBytes > kindLimit) return { ok: false, code: 'attachment_too_large' };
+    totalBytes += decodedBytes;
+    if (totalBytes > PLUGIN_IM_USER_BRIDGE_MAX_ATTACHMENT_TOTAL_BYTES) {
+      return { ok: false, code: 'attachments_total_too_large' };
+    }
+    if (entry.size !== undefined && (
+      typeof entry.size !== 'number'
+      || !Number.isSafeInteger(entry.size)
+      || entry.size !== decodedBytes
+    )) {
+      return { ok: false, code: 'invalid_attachment_size' };
+    }
+    for (const dimension of ['width', 'height'] as const) {
+      const value = entry[dimension];
+      if (value !== undefined && (
+        kind !== 'image'
+        || typeof value !== 'number'
+        || !Number.isSafeInteger(value)
+        || value < 1
+        || value > 100_000
+      )) {
+        return { ok: false, code: 'invalid_attachment_dimensions' };
+      }
+    }
+
+    attachments.push({
+      kind,
+      name,
+      mimeType,
+      dataBase64: entry.dataBase64,
+      ...(entry.size !== undefined ? { size: decodedBytes } : {}),
+      ...(entry.width !== undefined ? { width: entry.width as number } : {}),
+      ...(entry.height !== undefined ? { height: entry.height as number } : {}),
+    });
+  }
+  return { ok: true, value: attachments };
 }
 
 export function parseImUserBridgeStatusResponse(
@@ -411,6 +584,7 @@ export function parseImUserBridgeStatusResponse(
   }
 
   const detail = sanitizeBridgeText(raw.detail, 512, secretsToRedact);
+  const features = parseFeatures(raw.features);
 
   return {
     ok: true,
@@ -420,6 +594,7 @@ export function parseImUserBridgeStatusResponse(
     ...(reason !== undefined ? { reason } : {}),
     ...(user ? { user } : {}),
     ...(capabilities ? { capabilities } : {}),
+    ...(features ? { features } : {}),
     ...(detail ? { detail } : {}),
   };
 }

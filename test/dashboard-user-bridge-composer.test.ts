@@ -33,6 +33,16 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+function uploadFile(name: string, type: string, contents: readonly number[], reportedSize?: number): File {
+  const bytes = Uint8Array.from(contents);
+  return {
+    name,
+    type,
+    size: reportedSize ?? bytes.byteLength,
+    arrayBuffer: async () => bytes.slice().buffer,
+  } as unknown as File;
+}
+
 describe('UserBridgeComposer (HistoryModal bottom user-identity composer)', () => {
   beforeEach(() => {
     vi.stubGlobal('document', {
@@ -255,6 +265,7 @@ describe('UserBridgeComposer (HistoryModal bottom user-identity composer)', () =
     await flush();
 
     // Identity label + multi-bridge dropdown + @HelperBot default checked.
+    expect(renderer!.root.findAllByProps({ className: 'user-bridge-attachment-toolbar' })).toHaveLength(0);
     const identity = renderer!.root.findByProps({ 'data-testid': 'user-bridge-identity' });
     expect(textOf(identity)).toContain('以真人身份 Alice 发送到当前飞书群');
 
@@ -513,6 +524,167 @@ describe('UserBridgeComposer (HistoryModal bottom user-identity composer)', () =
       resolveStatusB(jsonResponse({ ok: true, available: false, bridges: [] }));
     });
     await flush();
+  });
+
+  it('validates, previews, removes and sends image/file attachments from pickers, paste and drag-drop', async () => {
+    const createObjectURL = vi.fn(() => 'blob:attachment-preview');
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL });
+    const sentBodies: any[] = [];
+    const onMessageSent = vi.fn();
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith('/api/im-user-bridge/status')) {
+        return jsonResponse({
+          ok: true,
+          available: true,
+          bridges: [{
+            pluginId: 'attachment-bridge', displayName: 'Attachments', platform: 'lark', ready: true,
+            authenticated: true, user: { id: 'ou_actor', name: 'Actor' },
+            features: {
+              image: true, file: true, quote: true, react: true,
+              maxImageBytes: 3, maxFileBytes: 4, maxAttachments: 3,
+            },
+          }],
+          sessionContext: {
+            supported: true, platform: 'lark', scope: 'thread', chatMode: 'topic',
+            requireMention: false, canSend: true,
+          },
+        });
+      }
+      sentBodies.push(JSON.parse(String(init?.body ?? '{}')));
+      return jsonResponse({ ok: true, messageId: 'om_with_attachments' });
+    }));
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(UserBridgeComposer, {
+        sessionId: 'sess-attachments', open: true, onMessageSent,
+      }));
+    });
+    await flush();
+    const imagePicker = () => renderer!.root.findByProps({ 'data-testid': 'user-bridge-image-picker' });
+    const filePicker = () => renderer!.root.findByProps({ 'data-testid': 'user-bridge-file-picker' });
+    const previews = () => renderer!.root.findAllByProps({ 'data-testid': 'user-bridge-attachment' });
+    const choose = async (testid: string, file: File) => {
+      const picker = renderer!.root.findByProps({ 'data-testid': testid });
+      await act(async () => picker.props.onChange({ currentTarget: { files: [file], value: 'selected' } }));
+    };
+
+    await choose('user-bridge-image-picker', uploadFile('too-large.png', 'image/png', [1], 4));
+    expect(textOf(renderer!.root.findByProps({ 'data-testid': 'user-bridge-attachment-error' }))).toContain('图片');
+    expect(previews()).toHaveLength(0);
+    await choose('user-bridge-file-picker', uploadFile('too-large.txt', 'text/plain', [1], 5));
+    expect(textOf(renderer!.root.findByProps({ 'data-testid': 'user-bridge-attachment-error' }))).toContain('文件');
+
+    await choose('user-bridge-image-picker', uploadFile('pixel.png', 'image/png', [1, 2, 3]));
+    await act(async () => {
+      renderer!.root.findByProps({ className: 'user-bridge-attachment-thumb' }).props.onLoad({
+        currentTarget: { naturalWidth: 12, naturalHeight: 8 },
+      });
+    });
+    await choose('user-bridge-file-picker', uploadFile('notes.txt', 'text/plain', [65, 66, 67, 68]));
+    expect(previews()).toHaveLength(2);
+    expect(renderer!.root.findByProps({ className: 'user-bridge-attachment-thumb' }).props.src).toBe('blob:attachment-preview');
+    expect(JSON.stringify(renderer!.toJSON())).toContain('4 B');
+
+    const pasted = uploadFile('pasted.png', 'image/png', [7]);
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'user-bridge-input' }).props.onPaste({
+        clipboardData: { files: [pasted], items: [] }, preventDefault: vi.fn(),
+      });
+    });
+    expect(previews()).toHaveLength(3);
+    const dropped = uploadFile('dropped.txt', 'text/plain', [9]);
+    const composer = () => renderer!.root.findByProps({ 'data-testid': 'user-bridge-composer' });
+    await act(async () => composer().props.onDrop({
+      dataTransfer: { files: [uploadFile('fourth.txt', 'text/plain', [10])] }, preventDefault: vi.fn(),
+    }));
+    expect(previews()).toHaveLength(3);
+    expect(textOf(renderer!.root.findByProps({ 'data-testid': 'user-bridge-attachment-error' }))).toContain('3 个附件');
+
+    await act(async () => renderer!.root.findByProps({ 'aria-label': '移除附件 pasted.png' }).props.onClick());
+    expect(previews()).toHaveLength(2);
+    await act(async () => composer().props.onDrop({ dataTransfer: { files: [dropped] }, preventDefault: vi.fn() }));
+    expect(previews()).toHaveLength(3);
+    await act(async () => renderer!.root.findByProps({ 'aria-label': '移除附件 dropped.txt' }).props.onClick());
+    expect(previews()).toHaveLength(2);
+
+    // No text is required when at least one attachment is present.
+    expect(renderer!.root.findByProps({ 'data-testid': 'user-bridge-input' }).props.value).toBe('');
+    expect(renderer!.root.findByProps({ 'data-testid': 'user-bridge-send' }).props.disabled).toBe(false);
+    await act(async () => renderer!.root.findByProps({ 'data-testid': 'user-bridge-send' }).props.onClick());
+    await flush();
+    expect(sentBodies).toHaveLength(1);
+    expect(sentBodies[0].text).toBe('');
+    expect(sentBodies[0].attachments).toEqual([
+      {
+        kind: 'image', name: 'pixel.png', mimeType: 'image/png', dataBase64: 'AQID', size: 3,
+        width: 12, height: 8,
+      },
+      { kind: 'file', name: 'notes.txt', mimeType: 'text/plain', dataBase64: 'QUJDRA==', size: 4 },
+    ]);
+    expect(sentBodies[0].attachments.every((item: any) => !item.dataBase64.includes('data:'))).toBe(true);
+    expect(onMessageSent.mock.calls[0][0].content).toContain('pixel.png');
+    expect(previews()).toHaveLength(0);
+    expect(revokeObjectURL).toHaveBeenCalled();
+  });
+
+  it('shows a clearable quote target, sends replyToMessageId, and clears it after success', async () => {
+    const sentBodies: any[] = [];
+    const onMessageSent = vi.fn();
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).startsWith('/api/im-user-bridge/status')) {
+        return jsonResponse({
+          ok: true,
+          available: true,
+          bridges: [{
+            pluginId: 'quote-bridge', displayName: 'Quote', platform: 'lark', ready: true,
+            authenticated: true, features: { quote: true, react: true },
+            user: { id: 'ou_actor', name: 'Actor' },
+          }],
+          sessionContext: {
+            supported: true, platform: 'lark', scope: 'thread', chatMode: 'topic',
+            requireMention: false, canSend: true,
+          },
+        });
+      }
+      sentBodies.push(JSON.parse(String(init?.body ?? '{}')));
+      return jsonResponse({ ok: true, messageId: 'om_quote_reply' });
+    }));
+    const target = { messageId: 'om_parent', senderName: 'Peer', summary: 'Original message' };
+    let setReply!: React.Dispatch<React.SetStateAction<typeof target | null>>;
+    function Harness(): React.JSX.Element {
+      const [reply, setReplyState] = React.useState<typeof target | null>(target);
+      setReply = setReplyState;
+      return React.createElement(UserBridgeComposer, {
+        sessionId: 'sess-quote', open: true, replyTo: reply,
+        onReplyTargetChange: setReplyState, onMessageSent,
+      });
+    }
+    await act(async () => { renderer = TestRenderer.create(React.createElement(Harness)); });
+    await flush();
+    expect(textOf(renderer!.root.findByProps({ 'data-testid': 'user-bridge-reply' }))).toContain('Peer');
+    expect(textOf(renderer!.root.findByProps({ 'data-testid': 'user-bridge-reply' }))).toContain('Original message');
+    expect(renderer!.root.findAllByProps({ className: 'user-bridge-attachment-toolbar' })).toHaveLength(0);
+
+    await act(async () => renderer!.root.findByProps({ 'data-testid': 'user-bridge-composer' }).props.onKeyDown({
+      key: 'Escape', preventDefault: vi.fn(), stopPropagation: vi.fn(),
+    }));
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'user-bridge-reply' })).toHaveLength(0);
+    await act(async () => { setReply(target); });
+    await act(async () => renderer!.root.findByProps({ 'aria-label': '取消引用回复' }).props.onClick());
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'user-bridge-reply' })).toHaveLength(0);
+
+    await act(async () => { setReply(target); });
+    await act(async () => renderer!.root.findByProps({ 'data-testid': 'user-bridge-input' }).props.onChange({
+      currentTarget: { value: 'Reply body' },
+    }));
+    await act(async () => renderer!.root.findByProps({ 'data-testid': 'user-bridge-send' }).props.onClick());
+    await flush();
+    expect(sentBodies[0].replyToMessageId).toBe('om_parent');
+    expect(sentBodies[0].attachments).toBeUndefined();
+    expect(onMessageSent.mock.calls[0][0].parentId).toBe('om_parent');
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'user-bridge-reply' })).toHaveLength(0);
   });
 
   it('deduplicates optimistic messages cleanly once server history catches up', () => {
