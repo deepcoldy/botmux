@@ -59,6 +59,87 @@ describe('recovering from an unreadable version response', () => {
     } finally { await page.close(); }
   });
 
+  // Badge reads only: the settings page reads the same endpoint, so start from a route that does not.
+  it.each([
+    ['periodic read', 'unreadable'],
+    ['manual refresh', 'unreadable'],
+    ['manual refresh', 'HTTP 502'],
+    ['manual refresh', 'network error'],
+  ] as const)('ignores a superseded %s that answers last (%s)', async (stale, failure) => {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(3000);
+    const errors: string[] = [], writes: string[] = [];
+    let reads = 0, release = () => {};
+    const held = new Promise<void>(resolve => { release = resolve; });
+    page.on('pageerror', error => errors.push(error.message));
+    // Counts badge reads the page has finished consuming (body parsed, or failed before that).
+    await page.addInitScript(() => {
+      const w = window as any, original = window.fetch.bind(window);
+      w.__statusSettled = 0;
+      window.fetch = async (input, init) => {
+        if (!String((input as Request)?.url ?? input).includes('/api/update/status')) return original(input, init);
+        try {
+          const response = await original(input, init);
+          if (!response.ok) { w.__statusSettled += 1; return response; }
+          const json = response.json.bind(response);
+          response.json = () => json().finally(() => { w.__statusSettled += 1; });
+          return response;
+        } catch (error) { w.__statusSettled += 1; throw error; }
+      };
+    });
+    const settled = () => page.evaluate(() => (window as any).__statusSettled as number);
+    const newer = { ...status, latest: '3.60.0', behind: true, rollbackSupported: true };
+    try {
+      await page.clock.install();
+      await page.route('**/*', async route => {
+        const request = route.request(), url = new URL(request.url()), path = url.pathname;
+        if (request.method() !== 'GET') writes.push(path);
+        if (path === '/') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<div id="app-root"></div><script src="/app.js"></script>' });
+        if (path === '/app.js') return route.fulfill({ contentType: 'text/javascript; charset=utf-8', body: script });
+        if (path === '/api/settings') return route.fulfill({ json: { authed: true, lang: 'zh', settings: {} } });
+        if (path === '/api/update/status') {
+          reads += 1;
+          if (reads === 1) return route.fulfill({ json: { ...status, rollbackSupported: true } });
+          const manual = url.searchParams.has('refresh');
+          if ((stale === 'manual refresh') !== manual) return route.fulfill({ json: newer });
+          await held;
+          if (failure === 'network error') return route.abort('connectionreset');
+          if (failure === 'HTTP 502') return route.fulfill({ status: 502, json: { error: 'bad gateway' } });
+          return route.fulfill({ contentType: 'text/html', body: '<html>Bad gateway</html>' });
+        }
+        if (path === '/api/sessions') return route.fulfill({ json: { sessions: [] } });
+        if (path === '/api/groups') return route.fulfill({ json: { bots: [], chats: [] } });
+        return route.fulfill({ status: 404, json: { error: 'unavailable' } });
+      });
+      await page.goto('http://dashboard.test/#/');
+      const chip = page.locator('.dashboard-version-chip');
+      await chip.waitFor();
+      expect(reads).toBe(1);
+      await chip.click();
+      const fireManual = () => page.locator('.dashboard-version-refresh').click();
+      const firePeriodic = async () => { await page.clock.fastForward(30 * 60_000 + 1000); };
+      // The stale request is issued first and held; the newer one answers first.
+      if (stale === 'periodic read') { await firePeriodic(); await expect.poll(() => reads).toBe(2); await fireManual(); }
+      else { await fireManual(); await expect.poll(() => reads).toBe(2); await firePeriodic(); }
+      await expect.poll(settled).toBe(2);
+      await page.locator('.dashboard-version-message', { hasText: '3.60.0' }).first().waitFor();
+
+      release();
+      await expect.poll(settled).toBe(3);
+      await page.clock.runFor(100);
+      await page.evaluate(() => new Promise<void>(resolve => {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => resolve();
+        channel.port2.postMessage(0);
+      }));
+      expect(await page.locator('.dashboard-version-message[role=alert]').count()).toBe(0);
+      expect(await page.locator('.dashboard-version-rollback').count()).toBe(1);
+      expect(await page.locator('.dashboard-version-message').first().textContent()).toContain('3.60.0');
+      expect(errors).toEqual([]);
+      expect(writes).toEqual([]);
+    } finally { release(); await page.close(); }
+  });
+
   it.each(['proxy HTML', 'missing version fields', 'invalid installs', 'unreadable runtime', 'invalid capability', 'poisoned backup field', 'poisoned runtime key', 'poisoned cliId fallback', 'missing behind flag', 'late failure after a good read'] as const)(
     'keeps settings usable on %s and accepts the next valid response', async fault => {
       const page = await browser.newPage();

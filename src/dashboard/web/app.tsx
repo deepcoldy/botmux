@@ -185,6 +185,8 @@ let updateBehind = false;
 let latestVersion: string | null = null;
 let updateBadgeKind: 'botmux' | 'runtime' | null = null;
 let botmuxUpdateStatus: BotmuxUpdateStatus | null = null;
+// 周期检查与手动刷新可能交叠，只认最后发出的那次读取（#4221）。
+let updateBadgeRequestSeq = 0;
 let routeRoot: HTMLElement | null = null;
 let appRoot: ReturnType<typeof createRoot> | null = null;
 
@@ -720,7 +722,8 @@ async function dashboardInstance(): Promise<string> {
 
 function TopbarVersionControl(props: {
   status: BotmuxUpdateStatus | null;
-  onRefresh(): Promise<boolean>;
+  /** null：这次读取被更晚发出的读取取代，刷新提示交给那次，不改。 */
+  onRefresh(): Promise<boolean | null>;
 }): React.JSX.Element | null {
   const { status } = props;
   const [open, setOpen] = useState(false);
@@ -1038,7 +1041,8 @@ function TopbarVersionControl(props: {
         setPhase('idle');
         setProgress(0);
         setBinaryStatus(null);
-        setRefreshFailed(!await props.onRefresh());
+        const statusOk = await props.onRefresh();
+        if (statusOk !== null) setRefreshFailed(!statusOk);
         return;
       }
       if (!result.restarted) {
@@ -1138,7 +1142,7 @@ function TopbarVersionControl(props: {
     try {
       const statusOk = await props.onRefresh();
       if (rollbackOpen) await loadRollbackVersions(true);
-      setRefreshFailed(!statusOk);
+      if (statusOk !== null) setRefreshFailed(!statusOk);
     } finally {
       setRefreshing(false);
     }
@@ -1981,12 +1985,16 @@ async function persistLocale(locale: DashboardLocale): Promise<void> {
   } catch { /* best-effort; UI already switched locally */ }
 }
 
-async function checkUpdateBadge(force = false): Promise<boolean> {
+async function checkUpdateBadge(force = false): Promise<boolean | null> {
   if (!isAuthed) return false;
+  const seq = ++updateBadgeRequestSeq;
+  // 已有更晚发出的读取时，本次结果（成功、失败都算）不写入，返回 null 交给那次。
+  const superseded = () => seq !== updateBadgeRequestSeq;
   try {
     const r = await fetch(`/api/update/status${force ? '?refresh=1' : ''}`, { cache: 'no-store' });
-    if (!r.ok) return false;
+    if (!r.ok) return superseded() ? null : false;
     const j = await r.json().catch(() => null);
+    if (superseded()) return null;
     if (!hasDashboardVersionData(j)) {
       if (botmuxUpdateStatus) {
         botmuxUpdateStatus = { ...botmuxUpdateStatus, readFailed: true, updateSupported: false, rollbackSupported: false };
@@ -2017,7 +2025,7 @@ async function checkUpdateBadge(force = false): Promise<boolean> {
     renderShell();
     return j.versionLookupOk !== false;
   } catch {
-    return false;
+    return superseded() ? null : false;
   }
 }
 
