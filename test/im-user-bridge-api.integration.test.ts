@@ -1260,4 +1260,103 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
     expect(raceRes.json.code).toBe('plugin_im_user_bridge_timeout');
     expect(pluginSendHits).toBe(0);
   });
+
+  it('classifies an exhausted root-thread resolve budget as 504 when the verify sub-budget expires before the parent deadline', async () => {
+    // Review R2 for #4705: after the reply detail returns a valid in-session
+    // target, the thread-scope root thread-id lookup passes through a budget
+    // gate (`rootResolveBudgetMs <= 0`). When the verify sub-budget (2500ms)
+    // is the binding cap while the parent deadline (5000ms here, 18s in
+    // production) is still alive, the old ternary returned not_in_session and
+    // the handler answered 400. A exhausted verify window is a deadline
+    // expiry by construction, so it must be 504; the root lookup and the plugin
+    // send must never start. Genuine target mismatches still use the explicit
+    // not_in_session returns and stay 400.
+    const bridgeToken = 'root_budget_bridge_token_0123456789abcdefghijk';
+    let pluginSendHits = 0;
+    const fetchThreadIdMock = vi.fn(async () => 'omt_should_not_be_called');
+
+    const bridgeServer = createServer((req, res) => {
+      if (req.method === 'POST') {
+        pluginSendHits += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, platform: 'lark', messageId: 'om_root_budget_sent' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, platform: 'lark', ready: true, authenticated: true }));
+    });
+    servers.push(bridgeServer);
+    const bridgePort = await listen(bridgeServer);
+
+    const gateway = createImUserBridgeGateway({
+      readRegistry: () => ({ schemaVersion: 1, plugins: { 'bridge-a': makeBridgeRecord('bridge-a') } }),
+      resolveTarget: () => ({
+        ok: true,
+        host: '127.0.0.1',
+        port: bridgePort,
+        token: bridgeToken,
+        pid: 1,
+        processStart: 's',
+      }),
+    });
+
+    const session = makeSession({
+      sessionId: 'sess-root-budget',
+      chatId: 'oc_root_budget',
+      rootMessageId: 'om_root_budget_root',
+      scope: 'thread',
+    });
+    const replyMessageId = 'om_root_budget_reply';
+
+    const clockStart = 3_000_000;
+    const parentDeadlineMs = 5_000;
+    const verifyBudgetMs = 2_500;
+    let fakeNow = clockStart;
+
+    const ipcServer = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/send-as-user$/);
+      if (req.method === 'POST' && m) {
+        await handleSendAsUserRequest(req, res, decodeURIComponent(m[1]), {
+          gateway,
+          findSessionRecord: id => (id === session.sessionId ? session : undefined),
+          resolveEnabledPluginIds: () => ['bridge-a'],
+          resolveBotInfo: () => ({ appId: 'cli_demo_app', botName: 'RootBudgetBot', mentionMode: 'always' }),
+          sendDeadlineMs: parentDeadlineMs,
+          now: () => fakeNow,
+          fetchMessageDetail: async () => {
+            // The detail return consumes the whole 2500ms verify budget on the
+            // injected clock while the 5000ms parent deadline stays 2500ms
+            // ahead; the real sub/parent timers do not fire during this fast
+            // mock sequence and are cleared by the handler/verify finallys.
+            fakeNow = clockStart + verifyBudgetMs;
+            return {
+              items: [{
+                message_id: replyMessageId,
+                chat_id: 'oc_root_budget',
+                root_id: 'om_root_budget_root',
+                thread_id: 'omt_root_budget_thread',
+              }],
+            };
+          },
+          fetchMessageThreadId: fetchThreadIdMock,
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    servers.push(ipcServer);
+    const ipcPort = await listen(ipcServer);
+
+    const rootBudgetRes = await httpJson(ipcPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-root-budget/send-as-user',
+      body: { text: 'root budget exhausted', replyToMessageId: replyMessageId, bridgePluginId: 'bridge-a' },
+    });
+    expect(rootBudgetRes.status).toBe(504);
+    expect(rootBudgetRes.json.code).toBe('plugin_im_user_bridge_timeout');
+    expect(fetchThreadIdMock).not.toHaveBeenCalled();
+    expect(pluginSendHits).toBe(0);
+  });
 });

@@ -586,7 +586,11 @@ async function verifyReplyTargetInSession(params: {
       if (isParentDeadlineExpired()) return { ok: false, kind: 'deadline' };
       const rootResolveBudgetMs = remainingVerifyMs();
       if (rootResolveBudgetMs <= 0) {
-        return { ok: false, kind: isParentDeadlineExpired() ? 'deadline' : 'not_in_session' };
+        // The verify window is exhausted before the root-thread lookup starts.
+        // Whether the cap is the verify sub-budget itself or the parent
+        // deadline, this is a deadline expiry, not evidence that the target
+        // is outside the session (#4309 review R2).
+        return { ok: false, kind: 'deadline' };
       }
 
       const rootThreadId = await raceWithSignal(
