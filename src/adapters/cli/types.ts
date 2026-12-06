@@ -395,6 +395,9 @@ export interface CliAdapter {
      *  others ignore. Note the accepted set is per-CLI: `ultra` is codex/traex
      *  only — Claude Code rejects it with a warning, so its adapter filters. */
     reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+    /** Qoder only: true when an inherited preference may be omitted on an
+     * incompatible model; explicit topic pin effort must fail observably. */
+    reasoningEffortOptional?: boolean;
     /** Codex App only: whether its runner may use the bare local
      * `codex debug models` catalogue when a missing-thread resume falls back to
      * a fresh thread/start. False for wrappers, Codex profiles and remote

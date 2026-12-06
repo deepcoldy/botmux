@@ -104,6 +104,16 @@ describe('native Lark slash-command catalog', () => {
     expect(codex?.description.i18n?.en_us).toContain('Codex');
   });
 
+  it('uses the Qoder-specific /effort wording in the native catalog for qodercli bots', () => {
+    const qoder = buildAppSlashCommandCatalog({ cliId: 'qodercli' }).find(command => command.command === 'effort');
+    expect(qoder?.source).toBe('botmux');
+    expect(qoder?.description.i18n?.zh_cn).toContain('Qoder');
+    expect(qoder?.description.i18n?.zh_cn).toContain('推理强度');
+    expect(qoder?.description.i18n?.zh_cn).not.toContain('Codex');
+    expect(qoder?.description.i18n?.en_us).toContain('Qoder');
+    expect(qoder?.description.i18n?.en_us).not.toContain('Codex');
+  });
+
   it('offers the model picker in the native menu without registering raw /model passthrough', () => {
     const catalog = buildAppSlashCommandCatalog({ cliId: 'traex' });
     expect(catalog.find(c => c.command === 'models')).toMatchObject({ source: 'botmux' });

@@ -177,6 +177,7 @@ function describeSpec(spec: CommandSpec, locale: Locale, helpKey?: string): stri
  */
 function catalogHelpKey(spec: CommandSpec, cliId: string | undefined): string | undefined {
   if (spec.name === '/effort' && cliId === 'atomcode') return 'cmd.effort.atomcode_usage';
+  if (spec.name === '/effort' && cliId === 'qodercli') return 'cmd.effort.qoder_usage';
   return spec.help[0];
 }
 
