@@ -1227,7 +1227,8 @@ describe('Qoder CLI usage wiring (transcript-resolver + cost-calculator + card p
 
       const rows = ledgerRows(ledgerDir);
       expect(rows.filter(r => r.kind === 'reset')).toHaveLength(1);
-      expect(rows.filter(r => r.kind !== 'reset').map(r => r.inputTokens)).toEqual([100]);
+      expect(rows.filter(r => r.kind !== 'reset' && r.kind !== 'checkpoint' && r.kind !== 'ownership')
+        .map(r => r.inputTokens)).toEqual([100]);
     });
   });
 });

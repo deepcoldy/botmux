@@ -37,8 +37,13 @@ export interface UsageLedgerRecord {
   /** 'ownership' marks a zero-delta marker written at session spawn so
    *  consumers can exclude the session from native parsers BEFORE its first
    *  positive delta lands; 'reset' durably records a new baseline epoch with
-   *  zero usage deltas. Neither is a billable event. */
-  kind?: 'ownership' | 'reset';
+   *  zero usage deltas. Neither is a billable event. 'checkpoint' records an
+   *  identity-only advance (unchanged cumulative totals, a new
+   *  nativeCheckpoint / cliSessionId, e.g. an equal-total switch between
+   *  duplicate transcript paths) as a replayable zero-delta control line that
+   *  keeps the same epoch, so the advanced identity survives a state-file
+   *  write failure or a ledger-only restart. */
+  kind?: 'ownership' | 'reset' | 'checkpoint';
   recordId: string;
   ts: string;
   nativeCheckpoint?: string;
@@ -268,7 +273,10 @@ function baselineFromLedger(dir: string, sessionId: string, cliId: string | unde
 }
 
 /** Of two baseline candidates, pick the newer: higher epoch wins; within an
- *  epoch totals are monotonic, so the larger sum wins. */
+ *  epoch totals are monotonic, so the larger sum wins. When epoch and sum tie
+ *  (an identity-only checkpoint advance at unchanged totals), the more recent
+ *  recordedAt wins so a stale state file or an earlier ledger line cannot pin
+ *  the old checkpoint after a durable identity move. */
 function newerBaseline(a: SessionBaseline | undefined | null, b: SessionBaseline | undefined | null): SessionBaseline | undefined {
   if (!a) return b ?? undefined;
   if (!b) return a;
@@ -276,8 +284,14 @@ function newerBaseline(a: SessionBaseline | undefined | null, b: SessionBaseline
   const eb = b.epoch ?? 0;
   if (ea !== eb) return ea > eb ? a : b;
   const sum = (x: SessionBaseline) => x.inputTokens + x.outputTokens + x.cacheReadTokens + x.cacheCreateTokens;
-  if (sum(a) === sum(b) && !a.models && b.models) return b;
-  return sum(a) >= sum(b) ? a : b;
+  const sa = sum(a);
+  const sb = sum(b);
+  if (sa === sb && !a.models && b.models) return b;
+  if (sa !== sb) return sa >= sb ? a : b;
+  const ta = Number.isFinite(Date.parse(a.recordedAt ?? '')) ? Date.parse(a.recordedAt ?? '') : NaN;
+  const tb = Number.isFinite(Date.parse(b.recordedAt ?? '')) ? Date.parse(b.recordedAt ?? '') : NaN;
+  if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb > ta ? b : a;
+  return a;
 }
 
 /** Effective baseline = newest of (state file, in-memory latest, ledger scan).
@@ -498,6 +512,42 @@ export function recordSessionUsage(args: RecordSessionUsageArgs): UsageLedgerRec
       const identityChanged = !!cur.nativeCheckpoint
         && (prev?.nativeCheckpoint !== cur.nativeCheckpoint
           || (!!args.cliSessionId && !!prev?.cliSessionId && prev.cliSessionId !== args.cliSessionId));
+      if (identityChanged) {
+        // Durable, replayable control event: the identity move must survive a
+        // state-file write failure or a state loss followed by ledger-only
+        // restart (state is a cache; the ledger is the crash-recovery source
+        // of truth). Zero deltas and the same epoch — this is not a reset.
+        const checkpointRecord: UsageLedgerRecord = {
+          v: 2,
+          inputTokenSemantics: 'uncached',
+          kind: 'checkpoint',
+          recordId: deterministicRecordId(args.sessionId, prevEpoch, prev, cur),
+          ts: occurredAt.toISOString(),
+          epoch: prevEpoch,
+          ...(args.larkAppId ? { larkAppId: args.larkAppId } : {}),
+          sessionId: args.sessionId,
+          ...(args.cliId ? { cliId: args.cliId } : {}),
+          ...(args.cliSessionId ? { cliSessionId: args.cliSessionId } : {}),
+          ...(args.chatId ? { chatId: args.chatId } : {}),
+          ...(args.title ? { title: args.title } : {}),
+          ...(args.workingDir ? { workingDir: args.workingDir } : {}),
+          ...(args.callerOpenId ? { callerOpenId: args.callerOpenId } : {}),
+          model: cur.model,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheCreateTokens: 0,
+          totalInputTokens: cur.inputTokens,
+          totalOutputTokens: cur.outputTokens,
+          totalCacheReadTokens: cur.cacheReadTokens,
+          totalCacheCreateTokens: cur.cacheCreateTokens,
+          ...(cur.nativeCheckpoint ? { nativeCheckpoint: cur.nativeCheckpoint } : {}),
+        };
+        // Append first, then advance memory/state — same ordering as the reset
+        // and positive paths, so a failed state write still leaves the new
+        // identity replayable from the ledger.
+        appendFileSync(ledgerFilePath(dir, occurredAt), JSON.stringify(checkpointRecord) + '\n');
+      }
       if ((models && !previousModels) || identityChanged) {
         sessionBaselineMemory.set(baselineMemoryKey(dir, args.larkAppId, args.sessionId), baseline);
         state.sessions[args.sessionId] = baseline;
