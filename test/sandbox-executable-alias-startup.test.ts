@@ -1,0 +1,69 @@
+import { spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { prepareDirectSandbox } from '../src/adapters/backend/sandbox.js';
+import type { FsPolicy } from '../src/adapters/cli/fs-policy.js';
+import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
+
+const canRunBwrap = process.platform === 'linux' && spawnSync('bwrap', [
+  '--ro-bind', '/', '/', '--unshare-user', '--unshare-pid', '--proc', '/proc', '--', '/bin/true',
+], { stdio: 'ignore', timeout: 5000 }).status === 0;
+
+describe.skipIf(!canRunBwrap)('sandbox startup with an executable under a home alias', () => {
+  it.each([false, true])('mounts the readonly tool directory before any incidental home mount (args file: %s)', useBwrapArgsFile => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'sbx-alias-startup-')));
+    let plan: ReturnType<typeof prepareDirectSandbox> = null;
+    try {
+      const home = join(root, 'disk', 'relocated', 'user');
+      const alias = join(root, 'home');
+      const tools = join(home, '.local', 'bin');
+      const lexicalTools = join(alias, '.local', 'bin');
+      const workspace = join(root, 'workspace');
+      mkdirSync(tools, { recursive: true });
+      mkdirSync(workspace);
+      symlinkSync(home, alias);
+      const secret = join(home, 'private.txt');
+      writeFileSync(secret, 'PRIVATE-HOST-DATA');
+      const nestedSecret = join(tools, 'private.txt');
+      writeFileSync(nestedSecret, 'DENIED-NESTED-DATA');
+      const tool = join(tools, 'fakecli');
+      writeFileSync(tool, `#!/bin/sh
+echo CLI-STARTED
+if cat '${secret}' >/dev/null 2>&1; then echo SECRET-READ; else echo SECRET-DENIED; fi
+if cat '${lexicalTools}/private.txt' >/dev/null 2>&1; then echo NESTED-SECRET-READ; else echo NESTED-SECRET-DENIED; fi
+if touch '${lexicalTools}/unexpected' 2>/dev/null; then echo TOOL-WRITE; else echo TOOL-READONLY; fi
+`);
+      chmodSync(tool, 0o755);
+      // The lexical readonly root is shallower than the canonical root. Both
+      // are supplied by the host executable policy; no whole-home bind exists.
+      const policy: FsPolicy = { rules: [
+        { path: '/usr', access: 'readOnly', source: 'baseline' },
+        { path: workspace, access: 'readWrite', source: 'internal' },
+        { path: lexicalTools, access: 'readOnly', source: 'mandatory' },
+        { path: join(lexicalTools, 'private.txt'), access: 'deny', source: 'mandatory' },
+        { path: tools, access: 'readOnly', source: 'mandatory' },
+      ], net: true, writeRegexes: [] };
+      const lexicalTool = join(lexicalTools, 'fakecli');
+      plan = prepareDirectSandbox({ sessionId: 'alias-startup', dataDir: join(root, 'data'),
+        policy, chdir: workspace, home, cliBin: lexicalTool, cliArgs: [],
+        extraExecEntries: [lexicalTool], useBwrapArgsFile });
+      expect(plan).not.toBeNull();
+      const result = spawnSync(plan!.bin, plan!.args, { encoding: 'utf8', timeout: 10000 });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain('CLI-STARTED');
+      expect(result.stdout).toContain('SECRET-DENIED');
+      expect(result.stdout).toContain('TOOL-READONLY');
+      expect(result.stdout).toContain('NESTED-SECRET-DENIED');
+      expect(result.stdout).not.toContain('SECRET-READ');
+      expect(result.stdout).not.toContain('TOOL-WRITE');
+      expect(result.stdout).not.toContain('NESTED-SECRET-READ');
+      expect(readFileSync(secret, 'utf8')).toBe('PRIVATE-HOST-DATA');
+      expect(readFileSync(nestedSecret, 'utf8')).toBe('DENIED-NESTED-DATA');
+    } finally {
+      plan?.cleanup();
+      rmSandboxScratch(root);
+    }
+  });
+});
