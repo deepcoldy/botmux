@@ -5406,6 +5406,14 @@ async function autoUpgradeCodex(target: CodexExecutable, running: CodexProcess[]
       intentionalRestartBackend = backend!;
     }
     const oldBackend = backend!;
+    // Every restore pass tears down a distinct CLI incarnation: pass 1 is also
+    // announced at autoUpgradeCodex entry, but convergence passes (pass > 1,
+    // e.g. concurrent workingDir/env changes) re-enter stopping and advance
+    // cliSpawnGeneration without any other notice. Announce each teardown so
+    // the daemon cancels the arm that a replacement's idle observation may
+    // have re-armed during the previous ready window. Inline process.send
+    // keeps the AST-extracted autoUpgradeCodex harness self-contained.
+    try { process.send?.({ type: 'cli_restart_begin', reason: `codex_auto_upgrade_restore_pass_${pass}` }); } catch { /* IPC unavailable */ }
     await Promise.race([
       Promise.resolve(oldBackend.destroySession?.()),
       new Promise<never>((_, reject) => {

@@ -1226,6 +1226,9 @@ describe('auto-compact unattended worker write gate', () => {
     // IPC; the pool routes it to the same restart-begin teardown callback.
     expect(worker).toContain("type: 'cli_restart_begin'");
     expect(worker).toContain("process.send?.({ type: 'cli_restart_begin'");
+    // Every auto-upgrade restore pass (including convergence passes > 1)
+    // announces its own incarnation teardown, not just the function entry.
+    expect(worker).toContain('codex_auto_upgrade_restore_pass_');
     expect(workerPool).toContain("msg as WorkerToDaemon)?.type === 'cli_restart_begin'");
   });
 });
