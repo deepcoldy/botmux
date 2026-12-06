@@ -160,11 +160,11 @@ async function readAppInfo(origin: string, appId: string, headers: HeadersInit):
   return result?.code === 0 ? result.data?.app : undefined;
 }
 
-function hasLiveSubscriptions(app: AppInfo | undefined): boolean {
+function hasLiveSubscriptions(app: AppInfo | undefined, eventsUnreadable = false): boolean {
   const callback = app?.callback_info ?? app?.callback;
   return Boolean(app?.online_version_id
-    && app.event?.subscription_type === 'websocket'
-    && BOT_CRITICAL_APP_EVENTS.every(name => app.event?.subscribed_events?.includes(name))
+    && (eventsUnreadable || (app.event?.subscription_type === 'websocket'
+      && BOT_CRITICAL_APP_EVENTS.every(name => app.event?.subscribed_events?.includes(name))))
     && callback?.callback_type === 'websocket'
     && BOT_BASELINE_CALLBACKS.every(name => callback.subscribed_callbacks?.includes(name)));
 }
@@ -269,7 +269,10 @@ export async function completeRegisteredApp(
     };
   }
 
-  if (needsScopeFallback || !hasLiveSubscriptions(app)) {
+  // Lark 国际版的应用信息接口只返回 callback_info、不返回 event 字段（真机回读），
+  // 事件订阅无法从这里确认；按「缺失」处理会把已订阅好的应用误判成需要手动配置。
+  const larkEventsUnreadable = brand === 'lark' && !!app && app.event === undefined;
+  if (needsScopeFallback || !hasLiveSubscriptions(app, larkEventsUnreadable)) {
     return {
       ok: false,
       reason: brand === 'lark' ? 'unsupported_brand' : 'event_verification_failed',
@@ -284,7 +287,7 @@ export async function completeRegisteredApp(
   }
   const appEvents = app?.event?.subscribed_events ?? [];
   const callbacks = (app?.callback_info ?? app?.callback)?.subscribed_callbacks ?? [];
-  const missingVcEvents = [...VC_MEETING_APP_EVENTS, ...VC_MEETING_USER_EVENTS].filter(name => !appEvents.includes(name));
+  const missingVcEvents = larkEventsUnreadable ? [] : [...VC_MEETING_APP_EVENTS, ...VC_MEETING_USER_EVENTS].filter(name => !appEvents.includes(name));
   const missingEvents = [...BOT_BASELINE_APP_EVENTS, ...BOT_OPTIONAL_APP_EVENTS].filter(name => !appEvents.includes(name));
   return {
     ok: true,
@@ -293,7 +296,9 @@ export async function completeRegisteredApp(
     scopeWarning: warning,
     privilegeRangeCount: 0,
     subscribedEventCount: appEvents.length + callbacks.length,
-    eventWarning: missingEvents.length ? `事件回读缺失：${missingEvents.join(', ')}` : undefined,
+    eventWarning: larkEventsUnreadable
+      ? 'Lark 应用信息接口不返回事件订阅，无法回读确认；收不到消息时请到开放平台「事件与回调」核对'
+      : missingEvents.length ? `事件回读缺失：${missingEvents.join(', ')}` : undefined,
     missingVcEvents,
     eventModeReady: true,
     redirectConfigured,

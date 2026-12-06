@@ -250,6 +250,51 @@ describe('注册后补配', () => {
     expect(result).toMatchObject({ ok: false, reason: 'unsupported_brand' });
     expect(web).not.toHaveBeenCalled();
   });
+
+  // Lark 国际版的应用信息接口不返回 event 字段（只有 callback_info），2026-12-06 真机回读。
+  function stubLarkAppInfo(app: Record<string, unknown>) {
+    const fetcher = stubOpenApi([scopeResponse(grantedRows.slice(0, -1))]);
+    const original = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation((url, init) => url.includes('/v6/applications/') && init?.method !== 'PATCH'
+      ? Promise.resolve(Response.json({ code: 0, data: { app } }))
+      : original(url, init));
+  }
+  const larkLiveApp = {
+    online_version_id: 'published',
+    redirect_urls: collectBotmuxRedirectUrls(),
+    callback_info: { callback_type: 'websocket', subscribed_callbacks: BOT_BASELINE_CALLBACKS },
+  };
+
+  it('Lark 回读没有 event 字段时不误报事件未就绪，也不列出全部事件缺失', async () => {
+    stubLarkAppInfo(larkLiveApp);
+    const web = vi.fn();
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addons, web);
+    expect(result).toMatchObject({ ok: true, scopeWarning: expect.stringContaining('user: scope:0'), missingVcEvents: [] });
+    expect(result.ok && result.eventWarning).toContain('无法回读');
+    expect(result.ok && result.eventWarning).not.toContain('事件回读缺失');
+    expect(web).not.toHaveBeenCalled();
+  });
+
+  it('飞书回读同样缺 event 字段时仍走网页补配（行为不变）', async () => {
+    stubLarkAppInfo(larkLiveApp);
+    const web = vi.fn().mockResolvedValue({ ok: false, reason: 'invalid_session', redirectConfigured: false });
+    const result = await completeRegisteredApp(identity, addons, web);
+    expect(web).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ ok: false, reason: 'invalid_session' });
+  });
+
+  it('Lark 应用信息回读为 null 时仍提示手动检查而不抛错', async () => {
+    stubLarkAppInfo(null as unknown as Record<string, unknown>);
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addons, vi.fn());
+    expect(result).toMatchObject({ ok: false, reason: 'unsupported_brand' });
+  });
+
+  it('Lark 回读没有 event 字段但未发布时仍提示手动检查', async () => {
+    stubLarkAppInfo({ ...larkLiveApp, online_version_id: undefined });
+    const web = vi.fn();
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addons, web);
+    expect(result).toMatchObject({ ok: false, reason: 'unsupported_brand' });
+  });
 });
 
 describe('readRegistrationScopes clientAssertion paths', () => {
