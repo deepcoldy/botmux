@@ -42,7 +42,7 @@ You need to finish the Open Platform configuration yourself when:
 - setup was run as `botmux setup --no-open-platform-auto`, explicitly skipping automatic configuration;
 - automatic configuration failed.
 
-Setup lists the remaining items and their links: enable bot capability, configure long-connection event subscriptions, import permissions, set the redirect URL, and create and publish a version. The full permission list is written to `~/.botmux/lark-scopes.json`. Choosing availability “Visible to me only” usually gets the version approved automatically. The checklist above covers the bot capability, `im.message.receive_v1`, `card.action.trigger`, and release required for ordinary messages.
+Setup lists the remaining items and their links: enable bot capability, configure long-connection event subscriptions, import permissions, set the redirect URL, and create and publish a version. The full permission list is written to `~/.botmux/lark-scopes.json`; for Lark (international) it is `~/.botmux/lark-scopes.lark.json`, which leaves out scopes the Lark console's bulk import rejects, so import that one instead. Choosing availability “Visible to me only” usually gets the version approved automatically. The checklist above covers the bot capability, `im.message.receive_v1`, `card.action.trigger`, and release required for ordinary messages.
 
 #### Let an AI run read-only diagnostics {#ai-diagnostics}
 
