@@ -138,6 +138,31 @@ describe('Dashboard bulk session close in Chromium', () => {
     expect(requests.filter(path => path.includes('/untouched/'))).toHaveLength(0);
   });
 
+  it('selects only the current scope and preserves explicit selections through an empty scope and failed close', async () => {
+    await observePatch('settled', { workerPid: 101 });
+    await observePatch('unsettled', { status: 'dormant', workerPid: null });
+    await page.locator('.sessions-scope-filter .sect-sort-trigger').click();
+    await page.getByRole('option', { name: '常驻', exact: true }).click();
+    await expect.poll(() => page.locator('#sessions-table tbody tr[data-id]').count()).toBe(1);
+    await page.locator('#select-all').check();
+    await page.locator('[data-runtime-filter="dormant"]').click();
+    await selection('Production checklist').check();
+    await page.locator('.sessions-scope-filter .sect-sort-trigger').click();
+    await page.getByRole('option', { name: '已关闭', exact: true }).click();
+    await page.locator('.sessions-filter-empty').waitFor();
+    expect(await page.locator('#bulk-bar').isVisible()).toBe(true);
+    await closeSelection();
+    await page.locator('.toast-item-error').waitFor();
+    expect(requests.sort()).toEqual(['/api/sessions/settled/close', '/api/sessions/unsettled/close']);
+    await page.locator('[data-runtime-filter="logical"]').click();
+    expect(await selection('Production checklist').isChecked()).toBe(true);
+    expect(await selection('Follow-up work').isChecked()).toBe(false);
+    failedReply = 'acknowledged';
+    await closeSelection();
+    await page.locator('#bulk-bar').waitFor({ state: 'hidden' });
+    expect(requests.filter(path => path.includes('/unsettled/'))).toHaveLength(2);
+  });
+
   it('keeps an unconfirmed close selected when an intermediary replies with an invalid success body', async () => {
     failedReply = 'invalid';
     await selection('Production checklist').check();

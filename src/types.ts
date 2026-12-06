@@ -645,6 +645,7 @@ export type SessionEntryAgentHit = (
   | { source: 'webhook'; connectorId: string }
 ) & {
   groupChatId?: string;
+  entryAlias?: string;
   agent: import('./core/entry-agent.js').EntryAgentChoice;
   cliId: CliId;
   /** Requested opening model; null leaves selection to the CLI. */
@@ -1856,6 +1857,7 @@ export interface TaskContinuationDispatchMarker {
 
 export interface SessionCliLaunchSnapshotV1 {
   /** Entry-selected executions freeze their model and config directory at admission. */
+  entryAlias?: string;
   entryAgent?: import('./core/entry-agent.js').EntryAgentChoice;
   cliConfigDir?: string | null;
   version: 1;
@@ -3833,6 +3835,12 @@ export type WorkerToDaemonBase =
        *  provider answered before this failure — when its prompt cache was last
        *  refreshed. Bounds how long a recovery is worth waiting. */
       providerLastSuccessAtMs?: number;
+      /** `failed` Claude Code terminals only: the turn ended on Claude Code's
+       *  API safety-refusal error frame (services/claude-transcript.ts
+       *  isClaudeRefusalErrorEvent). The error code stays the generic
+       *  `provider_invalid_request`; only an opt-in `quotaFallbackChain`
+       *  `refusal` kind reads this. */
+      safetyRefusal?: true;
       /** `failed` Claude Code terminals only: the transcript's last turn is this
        *  turn's input answered by API errors alone — no tool call, no text. The
        *  next input may cut it out instead of stacking on top (see

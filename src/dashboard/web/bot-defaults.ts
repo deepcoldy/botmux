@@ -105,7 +105,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     tab: 'common',
     titleKey: 'botDefaults.sectionWorkingDir',
     fieldKeys: [
-      'botDefaults.groupWorkingDir', 'botDefaults.autoWorktree', 'botDefaults.autoStartJoin',
+      'botDefaults.groupWorkingDir', 'botDefaults.autoWorktree', 'botDefaults.autoWorktreeNotify', 'botDefaults.autoStartJoin',
       'botDefaults.autoStartJoinSeed', 'botDefaults.autoStartTopic', 'botDefaults.autoInviteOwnerOnGroupAdd',
       'botDefaults.ownerGroupFollow', 'botDefaults.ownerGroupFollowEnabled', 'botDefaults.ownerGroupFollowExcluded',
       'botDefaults.ownerGroupFollowMaxMembers',
@@ -327,6 +327,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     fieldKeys: [
       'botDefaults.quotaFallbackChainEnabled', 'botDefaults.quotaFallbackChainSteps',
       'botDefaults.quotaFallbackChainNotice',
+      'botDefaults.quotaFallbackKindRefusal',
     ],
   },
   {
@@ -567,6 +568,7 @@ export type BotDefaultsRow = {
   /** 「仓库选择卡片」形态的工作目录，与 defaultWorkingDir 互斥。 */
   workingDir?: string | null;
   defaultWorkingDirAutoWorktree?: boolean;
+  defaultWorkingDirAutoWorktreeNotify?: boolean;
   /** 自动绑定机会已用过的群数（含已解绑 / 切模式释放的），不是当前绑定数。 */
   autoboundChatCount?: number;
   /** 当前 oncall 绑定数；null = daemon 太旧没报。 */
@@ -729,7 +731,7 @@ export type BotDefaultsRow = {
   } | null;
   quotaFallbackChain?: {
     enabled: true;
-    kinds: Array<'usage' | 'rate'>;
+    kinds: Array<'usage' | 'rate' | 'refusal'>;
     steps: Array<{ cliId: string; model?: string }>;
     notice?: 'owner-dm' | 'off';
   } | null;
@@ -897,7 +899,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || (bot.skillInjection != null && bot.skillInjection !== (bot.skillInjectionDefault ?? 'prompt'))],
     ['working-dir', text(bot.defaultWorkingDir) || text(bot.workingDir) || bot.defaultOncall?.enabled
       || text(bot.defaultOncall?.workingDir)
-      || bot.defaultWorkingDirAutoWorktree || bot.autoInviteOwnerOnGroupAdd === false
+      || bot.defaultWorkingDirAutoWorktree || bot.defaultWorkingDirAutoWorktreeNotify === false || bot.autoInviteOwnerOnGroupAdd === false
       || follow?.enabled || follow?.includeRules?.length || follow?.excludeRules?.length || follow?.excludeChatIds?.length
       || (follow?.pollIntervalSeconds != null && follow.pollIntervalSeconds !== 60)
       || bot.autoStartOnGroupJoin || bot.autoStartOnNewTopic || bot.autoStartExcludedChats?.length

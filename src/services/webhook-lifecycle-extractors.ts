@@ -20,7 +20,7 @@ export function getJsonPathValue(input: unknown, path: string): unknown {
   if (!parts) return undefined;
   let cur = input;
   for (const p of parts) {
-    if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return undefined;
+    if (!cur || typeof cur !== 'object' || Array.isArray(cur) || !Object.hasOwn(cur, p)) return undefined;
     cur = (cur as Record<string, unknown>)[p];
   }
   return cur;

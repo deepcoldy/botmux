@@ -5,6 +5,7 @@ import { build } from 'esbuild';
 import { chromium, type Browser, type Page } from 'playwright';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { selectSessionPage } from '../src/dashboard/session-pagination.js';
+import type { GuidanceView } from '../src/services/private-guidance.js';
 
 // 非文本断言：生产会话页与 CSS 交给 Chromium，验证分页按钮实际请求下一页及历史深链接。
 describe('dashboard history pagination in Chromium', () => {
@@ -14,6 +15,7 @@ describe('dashboard history pagination in Chromium', () => {
   let failSingleSessionRead = false;
   let holdSingleSessionRead: Promise<void> | undefined;
   const requests: string[] = [];
+  const emptyGuidance: GuidanceView = { title: 'Fixture guidance', question: '', turns: [], revision: 'fixture', busy: false };
   const rows = Array.from({ length: 2098 }, (_, index) => ({
     sessionId: `s-${String(index).padStart(4, '0')}`,
     larkAppId: index === 2097 ? 'cli_other' : 'cli_fixture',
@@ -54,6 +56,8 @@ describe('dashboard history pagination in Chromium', () => {
       }
       if (url.pathname === '/entry.js') return route.fulfill({ contentType: 'application/javascript', body: script });
       if (url.pathname === '/style.css') return route.fulfill({ contentType: 'text/css', body: readFileSync('src/dashboard/web/design-tokens.css', 'utf8') + readFileSync('src/dashboard/web/style.css', 'utf8') + readFileSync('src/dashboard/web/session-history/session-history.css', 'utf8') });
+      if (url.pathname.endsWith('/private-guidance')) return route.fulfill({ json: emptyGuidance });
+      if (url.pathname.endsWith('/turns')) return route.fulfill({ json: { turns: [], next: '0' } });
       if (url.pathname === '/api/sessions') {
         requests.push(url.search);
         if (url.searchParams.get('view') === 'single') {
@@ -238,7 +242,7 @@ describe('dashboard history pagination in Chromium', () => {
 
     await page.locator('.sect-sort-trigger[aria-label="机器人"]').click();
     await page.getByRole('option', { name: 'Fixture bot', exact: true }).click();
-    await page.locator('.sect-sort-trigger[aria-label="状态"]').click();
+    await page.locator('.sect-sort-trigger[aria-label="会话范围"]').click();
     await page.getByRole('option', { name: '全部（含已关闭）', exact: true }).click();
     await page.getByText('Archived monthly reconciliation', { exact: true }).first().waitFor();
     expect(await page.getByText('Newer monthly reconciliation', { exact: true }).count()).toBe(0);

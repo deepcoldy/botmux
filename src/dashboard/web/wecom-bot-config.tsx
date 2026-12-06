@@ -171,7 +171,10 @@ export function wecomProfilePatch(operation: string, body: any, current?: WecomB
   if (operation === 'working-dir-mode') {
     return {
       workingDirectory: b.workingDir,
-      botConfig: { defaultWorkingDir: b.workingDir, defaultWorkingDirAutoWorktree: b.autoWorktree },
+      botConfig: {
+        defaultWorkingDir: b.workingDir, defaultWorkingDirAutoWorktree: b.autoWorktree,
+        ...(b.autoWorktreeNotify !== undefined ? { defaultWorkingDirAutoWorktreeNotify: b.autoWorktreeNotify } : {}),
+      },
     };
   }
   if (operation === 'role') return { role: { content: b.role, injectMode: b.injectMode } };

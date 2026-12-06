@@ -1408,6 +1408,30 @@ describe('/rename production routing — must not pre-create a session (review P
     expect(repliedText()).toContain('没有活跃的会话');
   });
 
+  it.each(['new-topic', 'thread'] as const)('opens %s with the named template and keeps slash-like task text literal', async entry => {
+    const bot = registerBot({
+      larkAppId: APP, larkAppSecret: 's', cliId: 'codex', allowedUsers: [OWNER],
+      agentAliases: [{ alias: 'review', agentId: 'ag_review' }],
+      feishuMentionAgent: { kind: 'template', agentId: 'ag_deleted' },
+    });
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = [OWNER];
+    mkdirSync(mocks.dataDir, { recursive: true });
+    writeFileSync(join(mocks.dataDir, 'agents.json'), JSON.stringify({ version: 1, agents: [
+      { id: 'ag_review', name: 'Review', exec: { cliId: 'antigravity', model: 'gemini-pro' } },
+    ] }));
+    const root = entry === 'thread' ? 'om_empty_review' : undefined;
+    const id = 'om_review';
+    const data = makeMentionOnlyEventData(id, root);
+    data.message.content = JSON.stringify({ text: '@_user_1 /agent_review /clear\nsecond line' });
+    if (root) await handleThreadReply(data, makeCtx(root, id));
+    else await handleNewTopic(data, makeCtx(id, id));
+    expect(mocks.createSession).toHaveBeenCalledTimes(1);
+    expect(mocks.createSession.mock.calls[0]![5]).toMatchObject({ cliLaunchSnapshot: {
+      cliId: 'antigravity', model: 'gemini-pro', entryAlias: 'review', entryAgent: { kind: 'template', agentId: 'ag_review' },
+    } });
+  });
+
   it.each(['new-topic', 'thread'] as const)('keeps host commands usable at %s when a weighted template has been removed', async entry => {
     const bot = registerBot({
       larkAppId: APP, larkAppSecret: 's', cliId: 'codex', allowedUsers: [OWNER],

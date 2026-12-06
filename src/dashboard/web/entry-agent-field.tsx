@@ -1,3 +1,5 @@
+import type { AgentAlias } from '../../core/agent-template-selector.js';
+import { copyText } from './clipboard.js';
 import { useEffect, useState } from 'react';
 import type { EntryAgent, EntryAgentChoice, WeightedEntryCandidate } from '../../core/entry-agent.js';
 import { fetchAgents } from './agents-api.js';
@@ -60,7 +62,40 @@ function CandidateList(props: {
       onChange={key => props.onChange([...candidates, { agent: choiceFromKey(key), weight: 1 }])} />
   </div>;
 }
-type TemplateOption = { id: string; name: string; cli: string };
+type TemplateOption = { id: string; name: string; cli: string; model?: string };
+
+function AliasEditor(props: {
+  aliases: AgentAlias[]; templates: TemplateOption[]; ready: boolean; disabled?: boolean;
+  path?: string; onPathChange?(path: string): void; onChange(aliases: AgentAlias[]): void;
+}) {
+  const tr = useT();
+  const fieldPath = props.path || 'botmux.agent';
+  return <fieldset className="entry-agent-pool" disabled={props.disabled}>
+    <legend>{tr('entryAgent.aliases')}</legend>
+    {props.onPathChange && props.aliases.length > 0 && <label>{tr('entryAgent.aliasPath')}
+      <input value={props.path ?? ''} placeholder="botmux.agent" onChange={e => props.onPathChange?.(e.target.value)} />
+    </label>}
+    {props.aliases.map((item, index) => {
+      const update = (patch: Partial<AgentAlias>) => props.onChange(props.aliases.map((old, i) => i === index ? { ...old, ...patch } : old));
+      const example = props.onPathChange
+        ? JSON.stringify(fieldPath.replace(/^\$\./, '').split('.').reduceRight<unknown>((v, key) => ({ [key]: v }), item.alias))
+        : '/agent_' + item.alias + ' ' + tr('entryAgent.task');
+      return <div key={index} className="entry-agent-pool">
+        <label>{tr('entryAgent.alias')} <input value={item.alias} placeholder="gemini" maxLength={32}
+          onChange={e => update({ alias: e.target.value })} /></label>
+        <select aria-label={tr('entryAgent.candidate')} value={item.agentId} onChange={e => update({ agentId: e.target.value })}>
+          <option value="" disabled>{tr('entryAgent.candidate')}</option>
+          {item.agentId && !props.templates.some(t => t.id === item.agentId) && <option value={item.agentId} disabled>
+            {props.ready ? tr('entryAgent.missing', { name: item.agentId }) : item.agentId}</option>}
+          {props.templates.map(t => <option key={t.id} value={t.id}>{t.name} · {t.cli}{t.model && ' / ' + t.model}</option>)}
+        </select>
+        <button type="button" onClick={() => props.onChange(props.aliases.filter((_, i) => i !== index))}>{tr('entryAgent.remove')}</button>
+        {item.alias && <div><code>{example}</code> <button type="button" onClick={e => void copyText(example, tr('sessions.copy'), e.currentTarget)}>{tr('sessions.copy')}</button></div>}
+      </div>;
+    })}
+    <button type="button" onClick={() => props.onChange([...props.aliases, { alias: '', agentId: '' }])}>{tr('entryAgent.addAlias')}</button>
+  </fieldset>;
+}
 
 export function EntryAgentField(props: {
   dataInput: string;
@@ -69,6 +104,8 @@ export function EntryAgentField(props: {
   disabled?: boolean;
   menuClassName?: string;
   cliOptions?: CliOption[];
+  aliases?: AgentAlias[]; onAliasesChange?(value: AgentAlias[]): void;
+  aliasPath?: string; onAliasPathChange?(value: string): void;
   onChange(agent: EntryAgent | null): void;
 }) {
   const tr = useT();
@@ -85,7 +122,7 @@ export function EntryAgentField(props: {
     let active = true;
     void fetchAgents().then(({ agents }) => {
       if (!active) return;
-      setTemplates(agents.flatMap(profile => profile.exec ? [{ id: profile.id, name: profile.name, cli: profile.exec.cliId }] : []));
+      setTemplates(agents.flatMap(profile => profile.exec ? [{ id: profile.id, name: profile.name, cli: profile.exec.cliId, model: profile.exec.model }] : []));
       setTemplateStatus('ready');
     }).catch(() => { if (active) setTemplateStatus('error'); });
     return () => { active = false; };
@@ -149,6 +186,8 @@ export function EntryAgentField(props: {
         onClick={() => changeGroups([...groups, { chatId: '', candidates: [] }])}>{tr('entryAgent.addGroup')}</button>
     </>}
     <small>{tr('entryAgent.help')}</small>
+    {props.onAliasesChange && <AliasEditor aliases={props.aliases ?? []} templates={templates} ready={templateStatus === 'ready'}
+      disabled={props.disabled} path={props.aliasPath} onPathChange={props.onAliasPathChange} onChange={props.onAliasesChange} />}
     {templateStatus === 'error' && <small role="status">{tr('entryAgent.templatesFailed')}</small>}
   </div>;
 }
@@ -157,6 +196,10 @@ export function FeishuMentionAgentRow(props: { appId: string; cliOptions: CliOpt
   const tr = useT();
   const [draft, setDraft] = useState<EntryAgent | null>(null);
   const [persisted, setPersisted] = useState<EntryAgent | null>(null);
+  const [aliases, setAliases] = useState<AgentAlias[]>([]);
+  const [savedAliases, setSavedAliases] = useState<AgentAlias[]>([]);
+  const aliasesChanged = JSON.stringify(aliases) !== JSON.stringify(savedAliases);
+  const agentChanged = entryAgentKey(persisted) !== entryAgentKey(draft);
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
@@ -169,6 +212,8 @@ export function FeishuMentionAgentRow(props: { appId: string; cliOptions: CliOpt
     void sendJson('GET', url).then(result => {
       if (!active) return;
       if (!result.ok) throw new Error(result.body?.error || 'HTTP ' + result.status);
+      setAliases(result.body.aliases ?? []);
+      setSavedAliases(result.body.aliases ?? []);
       setDraft(result.body.agent);
       setPersisted(result.body.agent);
       setReady(true);
@@ -179,8 +224,10 @@ export function FeishuMentionAgentRow(props: { appId: string; cliOptions: CliOpt
     setStatus('');
     setBusy(true);
     try {
-      const result = await sendJson('PUT', url, { agent: draft });
+      const result = await sendJson('PUT', url, { ...(agentChanged ? { agent: draft } : {}), ...(aliasesChanged ? { aliases } : {}) });
       if (!result.ok) throw new Error(result.body?.error || 'HTTP ' + result.status);
+      setAliases(result.body.aliases ?? []);
+      setSavedAliases(result.body.aliases ?? []);
       setDraft(result.body.agent);
       setPersisted(result.body.agent);
       setStatus(tr('roles.saved'));
@@ -191,8 +238,8 @@ export function FeishuMentionAgentRow(props: { appId: string; cliOptions: CliOpt
   return <div className="bd-row">
     <div className="bd-field">
       <EntryAgentField label={tr('entryAgent.feishu')} dataInput="feishuMentionAgent" cliOptions={props.cliOptions}
-        value={draft} onChange={value => { setDraft(value); setStatus(''); }} disabled={!ready || busy} />
-      <button type="button" className="primary" disabled={!ready || busy || entryAgentKey(persisted) === entryAgentKey(draft)}
+        aliases={aliases} onAliasesChange={setAliases} value={draft} onChange={value => { setDraft(value); setStatus(''); }} disabled={!ready || busy} />
+      <button type="button" className="primary" disabled={!ready || busy || (!agentChanged && !aliasesChanged)}
         onClick={() => void save()}>{tr('roles.save')}</button>
       {!ready && status && <button type="button" onClick={() => setReload(value => value + 1)}>{tr('listeners.retry')}</button>}
       <span role="status">{status}</span>
