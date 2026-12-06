@@ -204,9 +204,9 @@ export function resolveSessionLaunchEffort(
   fallback: CodexReasoningEffort | undefined,
 ): CodexReasoningEffort | undefined {
   const cliId = ds.session.cliId ?? botCfg?.cliId ?? '';
-  // A saved Claude preference survives an incompatible launch model. Cold
-  // resume and in-worker restart both omit it until the model supports it.
-  const compatible = cliId === 'claude-code' && fallback && !cliModelMayKeepReasoningEffort(cliId, model, fallback)
+  // A saved Claude / Qoder preference survives an incompatible launch model.
+  // Cold resume and in-worker restart omit it until the model supports it.
+  const compatible = (cliId === 'claude-code' || cliId === 'qodercli') && fallback && !cliModelMayKeepReasoningEffort(cliId, model, fallback)
     ? undefined : fallback;
   const prior = resolveTopicReasoningEffort(ds.session, cliId, model, compatible);
   const pin = ds.session.modelPin;
@@ -229,7 +229,7 @@ export function resolveSessionModelPinView(
   const model = resolveSessionLaunchModel(ds, botCfg);
   const effort = resolveSessionLaunchEffort(ds, botCfg, model, ds.session.reasoningEffort);
   const cliId = ds.session.cliId ?? botCfg?.cliId ?? '';
-  const currentEffort = cliId === 'claude-code' ? ds.activeReasoningEffort
+  const currentEffort = (cliId === 'claude-code' || cliId === 'qodercli') ? ds.activeReasoningEffort
     : resolveTopicReasoningEffort(ds.session, cliId, ds.activeModel, undefined) ?? ds.session.reasoningEffort ?? ds.activeReasoningEffort;
   return modelPinView(ds.session, botCfg, { spawnModelOverride: ds.spawnModelOverride, model, effort,
     currentModel: ds.activeModel, currentEffort, adopted: isPinSuspendedForAdopt(ds) });

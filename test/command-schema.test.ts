@@ -68,10 +68,13 @@ describe('command schema ↔ 冻结的 legacy 集合', () => {
     for (const n of all) expect(n).toMatch(/^\/[a-z][a-z0-9-]*$/);
     expect(commandSpec('/G')?.name).toBe('/group');
   });
-  it('/effort 为 Codex CLI/App 与 AtomCode 注册，不遮蔽其它 CLI 的透传', () => {
-    expect(commandSpec('/effort')).toMatchObject({ cliId: ['codex-app', 'codex', 'atomcode'], sessionPolicy: 'existingOnly' });
+  it('/effort 为 Codex CLI/App、AtomCode 与 Qoder 注册，不遮蔽其它 CLI 的透传', () => {
+    // qodercli 的 /effort 走 updateQoderEffort 的 ACP 热切控制帧（PR #4358 评审补登记）；
+    // 漏登记会被路由器判成 unknown_slash 当正文注入，handler 的 qoder 分支不可达。
+    expect(commandSpec('/effort')).toMatchObject({ cliId: ['codex-app', 'codex', 'atomcode', 'qodercli'], sessionPolicy: 'existingOnly' });
     expect(commandCliIdMatches(commandSpec('/effort')!.cliId!, 'atomcode')).toBe(true);
     expect(commandCliIdMatches(commandSpec('/effort')!.cliId!, 'codex')).toBe(true);
+    expect(commandCliIdMatches(commandSpec('/effort')!.cliId!, 'qodercli')).toBe(true);
     expect(commandCliIdMatches(commandSpec('/effort')!.cliId!, 'claude-code')).toBe(false);
     expect(DAEMON_COMMANDS.has('/effort')).toBe(false);
     expect(EXISTING_SESSION_ONLY_DAEMON_COMMANDS.has('/effort')).toBe(false);
