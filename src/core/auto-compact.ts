@@ -394,6 +394,29 @@ interface ResolvedAutoCompactRetry {
   maxRetries: number;
 }
 
+/**
+ * Decide whether a worker-exit teardown token is a STALE TAKEOVER exit that
+ * must not clear the active auto-compact restart hold (R17 supplemental
+ * P2-1). The pool captures `currentWorker = ds.worker === worker` before its
+ * own exit teardown: for an old worker whose delayed exit arrives after a
+ * replacement generation was installed, `currentWorker` is false and the
+ * exiting generation is strictly older than the live `ds.workerGeneration`
+ * (the stale-exit branch skips the pool's exit-generation fence bump). The
+ * current worker's own exit (`currentWorker === true`) remains the
+ * authoritative teardown even though the pool advances
+ * `ds.workerGeneration` to a fenced value before invoking the callback.
+ */
+export function isStaleTakeoverExitToken(
+  exitWorkerGeneration: number | undefined,
+  currentWorker: boolean | undefined,
+  liveWorkerGeneration: number | undefined,
+): boolean {
+  return currentWorker === false
+    && exitWorkerGeneration !== undefined
+    && liveWorkerGeneration !== undefined
+    && exitWorkerGeneration < liveWorkerGeneration;
+}
+
 export class AutoCompactCoordinator {
   private readonly states = new Map<string, AutoCompactState>();
   private readonly retry: ResolvedAutoCompactRetry;
@@ -533,8 +556,18 @@ export class AutoCompactCoordinator {
     const sameOwnerEpisode = sameOwnerGeneration && sameEpisodeToken;
     const effectiveReleaseOn: 'prompt_ready' | 'settled' =
       existingHold?.releaseOn === 'settled' && sameOwnerEpisode ? 'settled' : releaseOn;
+    // An episode-less begin (the daemon choke point fires before the worker's
+    // restart IPC and carries no worker episode) must not wipe the existing
+    // hold's token: the worker's follow-up begin carries the NEW episode, and
+    // the composite identity must compare it against the previous episode
+    // instead of matching an undefined token and inheriting the old settled
+    // class (R17 supplemental P2-2).
     state.restartHold = {
-      reason, since: this.now(), ownerGeneration, episodeToken, releaseOn: effectiveReleaseOn,
+      reason,
+      since: this.now(),
+      ownerGeneration,
+      episodeToken: episodeToken ?? existingHold?.episodeToken,
+      releaseOn: effectiveReleaseOn,
     };
     // Proactive backstop: if the ready/settled release is lost, expire the hold
     // and replay the last idle observation so compaction recovers on a quiet

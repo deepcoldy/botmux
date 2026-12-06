@@ -815,7 +815,7 @@ import { feishuMentionLaunchSnapshot, mentionOpeningBotConfig } from './im/lark/
 import { applyTopicModelSpec, resolveTopicSpec, type TopicSpec } from './core/topic-spec.js';
 import { topicHeaderErrorText, topicHeaderReadyText, topicSpecErrorText } from './core/topic-header-messages.js';
 import { SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
-import { AutoCompactCoordinator, autoCompactBlockers, formatAutoCompactSkipLog, isAutoCompactEligible, reconcileAutoCompactAwaySummaryDeferral, supportsNativeAutoCompactRuntime, type AutoCompactEligibilitySnapshot } from './core/auto-compact.js';
+import { AutoCompactCoordinator, autoCompactBlockers, formatAutoCompactSkipLog, isAutoCompactEligible, isStaleTakeoverExitToken, reconcileAutoCompactAwaySummaryDeferral, supportsNativeAutoCompactRuntime, type AutoCompactEligibilitySnapshot } from './core/auto-compact.js';
 import type { CommandHandlerDeps } from './core/command-handler.js';
 import { findInheritablePeer } from './core/inherit-peer.js';
 import { isCallbackUrl, handleCallbackUrl, resolveUserToken } from './utils/user-token.js';
@@ -39443,7 +39443,17 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       // the replacement already re-armed under a new generation, the token
       // mismatches and its chain survives. Cooldown is preserved; session
       // close does the full cancel.
-      autoCompactCoordinator.cancelArm(ds.session.sessionId, context.workerGeneration);
+      //
+      // R18 P2-1: a stale takeover worker's DELAYED exit (a newer worker
+      // generation is already live and its replacement has not reached
+      // ready) must not clear the restart hold bound to the pre-fork
+      // generation — the monotonic token comparison would otherwise match the
+      // hold's old owner and tear down the protection for the replacement.
+      // The current worker's own exit still runs the generation-token
+      // teardown.
+      if (!isStaleTakeoverExitToken(context.workerGeneration, context.currentWorker, ds.workerGeneration)) {
+        autoCompactCoordinator.cancelArm(ds.session.sessionId, context.workerGeneration);
+      }
       // A scheduled turn held behind the TRAE runtime handoff can never be
       // accepted once its worker is gone. Settle that parked run now instead of
       // waiting for the handoff timeout; the same single-exit helper is used by

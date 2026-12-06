@@ -6,6 +6,7 @@ import {
   autoCompactBlockers,
   formatAutoCompactSkipLog,
   isAutoCompactEligible,
+  isStaleTakeoverExitToken,
   isTransientAutoCompactBlocker,
   reconcileAutoCompactAwaySummaryDeferral,
   settleAutoCompactSafeComposerRefusal,
@@ -1070,6 +1071,43 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1, 8)).toBe(true);
   });
 
+  it('episode-less begin carries the existing episode token so a later worker episode is not inherited as settled (R17 supplemental 6210488219 P2-2)', () => {
+    const h = makeTeardownHarness();
+    // Prior Codex upgrade owns a settled hold on episode 7.
+    h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade', 1, 'settled', 7);
+    // Daemon choke begin for a new ordinary restart carries no worker episode.
+    h.coordinator.holdArm('s1', 'restart-begin:slash', 1, 'prompt_ready');
+    // The worker's follow-up begin mints a NEW stable episode 8.
+    h.coordinator.holdArm('s1', 'restart-begin:cli_restart:slash', 1, 'prompt_ready', 8);
+    // Episode 8 is a new class: its prompt_ready releases instead of being
+    // blocked by the inherited settled mode.
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1, 8)).toBe(true);
+  });
+
+  it('stale takeover exit predicate protects the pre-fork hold from an old generation exit (R17 supplemental 6210488219 P2-1)', () => {
+    // Truth table for the daemon wiring guard.
+    expect(isStaleTakeoverExitToken(1, false, 2)).toBe(true); // old worker exit after gen2 live
+    expect(isStaleTakeoverExitToken(1, true, 2)).toBe(false); // current worker's own exit
+    expect(isStaleTakeoverExitToken(2, false, 2)).toBe(false); // same generation
+    expect(isStaleTakeoverExitToken(undefined, false, 2)).toBe(false);
+    expect(isStaleTakeoverExitToken(1, false, undefined)).toBe(false);
+    expect(isStaleTakeoverExitToken(undefined, undefined, undefined)).toBe(false);
+    // Full sequence at the coordinator/wiring decision level: the pre-fork
+    // hold (owner gen1) must survive the stale gen1 exit because the daemon
+    // skips cancelArm for that exit; gen2 idle stays blocked until gen2 ready.
+    const h = makeTeardownHarness();
+    h.coordinator.holdArm('s1', 'workerless-restart', 1, 'prompt_ready');
+    const staleExit = isStaleTakeoverExitToken(1, false, 2);
+    expect(staleExit).toBe(true);
+    if (!staleExit) h.coordinator.cancelArm('s1', 1); // daemon wiring skips this call
+    const obsGen2: AutoCompactObservation = { ...h.observation, workerGeneration: 2 };
+    h.coordinator.observe(obsGen2); // hold still active -> no compact arm
+    expect(vi.getTimerCount()).toBe(1); // hold TTL backstop only
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 2)).toBe(true);
+    h.coordinator.observe(obsGen2);
+    expect(vi.getTimerCount()).toBe(1); // debounce armed after release
+  });
+
   it('stale episode verified settled cannot release the current settled hold (R14 review 6209964262)', () => {
     const h = makeTeardownHarness();
     // Current upgrade episode 11 owns a verification-gated hold.
@@ -1581,6 +1619,15 @@ describe('auto-compact unattended worker write gate', () => {
     const autoCompact = readFileSync(new URL('../src/core/auto-compact.ts', import.meta.url), 'utf8');
     expect(autoCompact).toContain('recoveryAwaitNewEpisode');
     expect(autoCompact).toContain('episodeTokenMatchesHold');
+    // R18: episode-less holdArm carries the prior token forward; the stale
+    // takeover exit predicate is exported and used by the daemon exit hook.
+    expect(autoCompact).toContain('episodeToken: episodeToken ?? existingHold?.episodeToken');
+    expect(autoCompact).toContain('export function isStaleTakeoverExitToken');
+    expect(daemon).toContain('isStaleTakeoverExitToken(context.workerGeneration, context.currentWorker, ds.workerGeneration)');
+    // R18 P2-3: untouched failed restart_result routes to the abort callback
+    // (second invocation site; the first is the requestSessionRestart catch).
+    expect(workerPool).toContain("restartSettled && msg.status === 'failed' && msg.untouched");
+    expect(workerPool.split('callbacks?.onSessionRestartAborted?.(').length - 1).toBe(2);
     expect(daemon).toContain('onSessionRestartAborted(ds, context)');
     expect(daemon).toContain('reclassifyHoldForRecovery(');
     expect(workerPool).toContain('callbacks?.onSessionRestartAborted?.(');

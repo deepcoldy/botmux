@@ -337,6 +337,45 @@ describe('#1863 CLI crash auto-restart (reason cli_crash)', () => {
     expect(ds.inPlaceRestartTurnTerminal?.workerGeneration).toBe(attestedGeneration);
   });
 
+  it('routes a failed+untouched restart_result through onSessionRestartAborted (R17 supplemental 6210488219 P2-3)', () => {
+    // The default beforeEach pool has no abort callback; re-init with a spy
+    // before arming so the real IPC handler uses it.
+    const onAborted = vi.fn();
+    workerPool.initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'),
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+      onSessionRestartAborted: onAborted,
+    } as any);
+    const { ds, worker } = armSession();
+    const observer = { source: 'slash' as const, notify: vi.fn() };
+
+    const attempt = workerPool.requestSessionRestart(ds, observer)!;
+    expect(restartSends(worker)).toHaveLength(1);
+
+    // Worker rejects before any restart effect: old CLI stays healthy and no
+    // begin/ready/exit edge will release the choke-opened hold.
+    worker.emit('message', {
+      type: 'restart_result', attemptId: attempt.attemptId, status: 'failed', untouched: true,
+    });
+
+    expect(onAborted).toHaveBeenCalledTimes(1);
+    const [abortDs, context] = onAborted.mock.calls[0];
+    expect(abortDs).toBe(ds);
+    expect(context.workerGeneration).toBe(ds.workerGeneration);
+    expect(context.error).toBeInstanceOf(Error);
+
+    // A non-untouched failure (effects happened; exit/settled convergence owns
+    // the hold) must NOT route through the pre-effect abort hook.
+    onAborted.mockClear();
+    const second = workerPool.requestSessionRestart(ds, observer)!;
+    worker.emit('message', {
+      type: 'restart_result', attemptId: second.attemptId, status: 'failed',
+    });
+    expect(onAborted).not.toHaveBeenCalled();
+  });
+
   it('a crash while a /restart attempt is in flight joins it instead of stacking a second respawn', async () => {
     const { ds, worker, sessionId } = armSession();
     const manual = workerPool.requestSessionRestart(ds, { source: 'slash', notify: vi.fn() })!;

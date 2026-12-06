@@ -32176,6 +32176,23 @@ function setupWorkerHandlers(
           }
           topicEffortRestartReadiness.delete(ds.session.sessionId);
         }
+        // R18 P2-3: a correlated `failed` receipt with `untouched` means the
+        // worker rejected the restart BEFORE entering restartCliProcess — the
+        // old CLI is still healthy and no cli_restart_begin/ready/exit edge
+        // will release the restart-begin hold opened by the daemon choke.
+        // Route this pre-effect failure through the same abort convergence as
+        // a synchronous start failure (owner-matched hold release + re-observe
+        // of the healthy old CLI) instead of letting the hold ride to TTL.
+        if (restartSettled && msg.status === 'failed' && msg.untouched) {
+          try {
+            callbacks?.onSessionRestartAborted?.(ds, {
+              workerGeneration,
+              error: new Error(`restart attempt ${msg.attemptId.slice(0, 8)} failed before any effect (untouched)`),
+            });
+          } catch (hookError) {
+            logger.warn(`[${t}] restart-result untouched-abort callback failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
+          }
+        }
 
         break;
       }
