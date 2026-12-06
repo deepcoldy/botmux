@@ -300,9 +300,14 @@ export function parsePluginImUserBridgeContribution(raw: unknown): PluginImUserB
 
 export interface ImUserBridgeUserInfo {
   /**
-   * Plugin user identifier. Enhanced Lark reaction toggles require this to be
-   * the same `ou_` open_id returned by history reaction operators; any other
-   * identifier keeps enhanced toggles read-only rather than guessing ownership.
+   * Identifier of the authenticated user in the bridge plugin's own identity
+   * namespace. For the generic Open Lark user-side bridge this is the numeric
+   * Lark userId returned by `/agent/v1/me`, not an `ou_` open_id. History
+   * reaction operators are `ou_` open_ids scoped to the Dashboard's Lark Bot
+   * App, so the two namespaces are not guaranteed to match. The Dashboard
+   * only treats an `ou_`-shaped bridge id as directly comparable to history
+   * operators; otherwise add/remove toggles are reconciled with component-local
+   * round tracking rather than guessing ownership.
    */
   id: string;
   name: string;

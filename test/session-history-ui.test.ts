@@ -8,7 +8,7 @@ import { FeishuHistoryView } from '../src/dashboard/web/session-history/FeishuHi
 import { FeishuQuoteBar } from '../src/dashboard/web/session-history/FeishuQuoteBar.js';
 import { FeishuReactionBar } from '../src/dashboard/web/session-history/FeishuReactionBar.js';
 import { renderFeishuMarkdownHtml } from '../src/dashboard/web/session-history/markdown.js';
-import type { HistoryMessageItem, HistoryState } from '../src/dashboard/web/session-history/types.js';
+import type { HistoryMessageItem, HistoryReaction, HistoryState } from '../src/dashboard/web/session-history/types.js';
 import { t } from '../src/dashboard/web/ui.js';
 import { HistoryModal } from '../src/dashboard/web/sessions-page.js';
 import { buildGrantCard } from '../src/im/lark/card-builder.js';
@@ -32,6 +32,12 @@ function stubBrowserWindow(): void {
     removeEventListener: () => undefined,
     setTimeout: (fn: () => void, ms?: number) => setTimeout(fn, ms),
     clearTimeout: (id: ReturnType<typeof setTimeout>) => clearTimeout(id),
+  });
+}
+
+async function flushMicrotasks(times = 12): Promise<void> {
+  await act(async () => {
+    for (let i = 0; i < times; i += 1) await Promise.resolve();
   });
 }
 
@@ -403,40 +409,132 @@ describe('FeishuHistoryView & message renderers', () => {
     expect(JSON.stringify(renderer!.toJSON())).toContain('暂时不可用');
   });
 
-  it('requires a same-namespace open_id for enhanced toggles and safely degrades without one', async () => {
+  it('keeps the palette for enhanced react with a numeric bridge userId and tracks the self add/remove round', async () => {
+    // P1 (owner verification against the real Open Lark /agent/v1/me and the
+    // bridge plugin PR #2): the generic user-side bridge reports a numeric
+    // userId, while history operators are bot-app-scoped ou_ ids. The enhanced
+    // palette must stay available; capsule clicks default to add, and a
+    // successful self-add arms a component-local remove for the next click.
     stubBrowserWindow();
     const fetchMock = vi.fn(async () => Response.json({ ok: true }));
     vi.stubGlobal('fetch', fetchMock);
-    const baseBridge = {
+    const onReactionsChange = vi.fn();
+    const onRefreshHistory = vi.fn();
+    const bridge = {
+      pluginId: 'open-lark-v02', displayName: 'Open Lark Bridge', platform: 'lark', ready: true,
+      authenticated: true, capabilities: ['status', 'send', 'react'],
+      features: { react: true, image: true, file: true },
+      user: { id: '1002384756', name: 'Numeric User' },
+    };
+    const messages: HistoryMessageItem[] = [{
+      messageId: 'om_numeric_id', msgType: 'text', content: 'numeric identity',
+      reactions: [{ emojiType: 'DONE', count: 1, operators: [{ id: 'ou_actor', type: 'user', name: 'Peer' }] }],
+    }];
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(FeishuHistoryView, {
+        sessionId: 'sess-numeric-id', messages, onReactionsChange, onRefreshHistory, userBridge: bridge,
+      }));
+    });
+    // The ☺ palette and the historical capsule stay interactive for a non-ou id.
+    expect(renderer!.root.findAllByProps({ className: 'fh-reaction-tool' })).toHaveLength(1);
+    const capsule = () => renderer!.root.findAllByType('button').find(
+      button => button.props.className?.includes('fh-reaction-pill'),
+    )!;
+    expect(capsule().props.disabled).toBe(false);
+
+    // First click on the historical DONE capsule cannot match ownership across
+    // namespaces -> always sends add.
+    await act(async () => { capsule().props.onClick(); });
+    await flushMicrotasks();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({
+      messageId: 'om_numeric_id', emojiType: 'DONE', action: 'add', bridgePluginId: 'open-lark-v02',
+    });
+    expect(onRefreshHistory).toHaveBeenCalledTimes(1);
+
+    // The successful self-add is tracked for this round: the next DONE click
+    // sends remove even though the history operator is an unmapped ou_.
+    await act(async () => { capsule().props.onClick(); });
+    await flushMicrotasks();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({
+      messageId: 'om_numeric_id', emojiType: 'DONE', action: 'remove', bridgePluginId: 'open-lark-v02',
+    });
+  });
+
+  it('rolls back a failed self-tracked remove and keeps the marker so the next click retries remove', async () => {
+    stubBrowserWindow();
+    let call = 0;
+    const fetchMock = vi.fn(async () => {
+      call += 1;
+      if (call === 1) return Response.json({ ok: true });
+      return Response.json({ ok: false, message: '暂时不可用' }, { status: 503 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const onReactionsChange = vi.fn();
+    const bridge = {
+      pluginId: 'open-lark-v02', displayName: 'Open Lark Bridge', platform: 'lark', ready: true,
+      authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true },
+      user: { id: '1002384756', name: 'Numeric User' },
+    };
+    const messages: HistoryMessageItem[] = [{
+      messageId: 'om_self_rollback', msgType: 'text', content: 'rollback',
+      reactions: [{ emojiType: 'DONE', count: 1, operators: [{ id: 'ou_actor', type: 'user' }] }],
+    }];
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(FeishuHistoryView, {
+        sessionId: 'sess-self-rollback', messages, onReactionsChange, userBridge: bridge,
+      }));
+    });
+    const capsule = () => renderer!.root.findAllByType('button').find(
+      button => button.props.className?.includes('fh-reaction-pill'),
+    )!;
+
+    // Add succeeds -> the component arms the self-remove round.
+    await act(async () => { capsule().props.onClick(); });
+    await flushMicrotasks();
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ action: 'add' });
+
+    // Remove fails with 503 -> inverse-delta rollback restores the optimistic
+    // add list (count 2 with the synthetic bridge operator).
+    await act(async () => { capsule().props.onClick(); });
+    await flushMicrotasks();
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({ action: 'remove' });
+    const restored = onReactionsChange.mock.calls.at(-1)?.[1] as HistoryReaction[];
+    const done = restored?.find(reaction => reaction.emojiType === 'DONE');
+    expect(done?.count).toBe(2);
+    expect(done?.operators?.some(operator => operator.id === 'bridge:open-lark-v02')).toBe(true);
+
+    // The marker survives the failed remove: the next click retries remove.
+    await act(async () => { capsule().props.onClick(); });
+    await flushMicrotasks();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(JSON.parse(String(fetchMock.mock.calls[2][1]?.body))).toMatchObject({ action: 'remove' });
+  });
+
+  it('still toggles remove by exact ou_ operator match when the bridge reports an ou_ id', async () => {
+    stubBrowserWindow();
+    const fetchMock = vi.fn(async () => Response.json({ ok: true }));
+    vi.stubGlobal('fetch', fetchMock);
+    const bridge = {
       pluginId: 'feature-bridge', displayName: 'Feature', platform: 'lark', ready: true,
       authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true },
+      user: { id: 'ou_actor', name: 'Actor' },
     };
     const messages: HistoryMessageItem[] = [{
       messageId: 'om_identity', msgType: 'text', content: 'identity',
       reactions: [{ emojiType: 'DONE', count: 1, operators: [{ id: 'ou_actor', type: 'user' }] }],
     }];
-    const render = (user?: { id: string; name: string }) => React.createElement(FeishuHistoryView, {
-      sessionId: 'sess-identity', messages,
-      userBridge: { ...baseBridge, ...(user ? { user } : {}) },
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(FeishuHistoryView, {
+        sessionId: 'sess-identity', messages, userBridge: bridge,
+      }));
     });
-
-    await act(async () => { renderer = TestRenderer.create(render()); });
-    expect(renderer!.root.findAllByProps({ className: 'fh-reaction-tool' })).toHaveLength(0);
-    expect(renderer!.root.findAllByType('button').filter(
-      button => button.props.className?.includes('fh-reaction-pill'),
-    )).toHaveLength(0);
-
-    // A generic user_id/u_ value is not interchangeable with history open_id.
-    await act(async () => { renderer!.update(render({ id: 'u_actor', name: 'Actor' })); });
-    expect(renderer!.root.findAllByProps({ className: 'fh-reaction-tool' })).toHaveLength(0);
-    expect(fetchMock).not.toHaveBeenCalled();
-
-    // Once the plugin supplies an ou_ open_id, the same capsule deterministically removes.
-    await act(async () => { renderer!.update(render({ id: 'ou_actor', name: 'Actor' })); });
     const capsule = renderer!.root.findAllByType('button').find(
       button => button.props.className?.includes('fh-reaction-pill'),
     )!;
     await act(async () => { capsule.props.onClick(); });
+    await flushMicrotasks();
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({
       messageId: 'om_identity', emojiType: 'DONE', action: 'remove',
     });

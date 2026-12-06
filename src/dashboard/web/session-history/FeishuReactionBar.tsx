@@ -40,8 +40,9 @@ interface ReactionOperator {
 
 function reactionOperatorOpenId(bridge: UserBridgeInfo | null | undefined): string | null {
   const id = bridge?.user?.id;
-  // History reactions are fetched with user_id_type=open_id. A generic plugin
-  // user id (or a synthetic fallback) is not evidence of reaction ownership.
+  // History reaction operators are `ou_` open_ids scoped to the Dashboard's
+  // Lark Bot App. Only an `ou_`-shaped bridge id is directly comparable; the
+  // generic user-side bridge may report a numeric userId in another namespace.
   return id && /^ou_[A-Za-z0-9_-]+$/.test(id) ? id : null;
 }
 
@@ -90,19 +91,23 @@ export function FeishuReactionBar(props: {
   onRefreshHistory?: () => Promise<void> | void;
 }): React.JSX.Element | null {
   const enhancedReact = props.bridge?.features?.react === true;
-  const operatorOpenId = reactionOperatorOpenId(props.bridge);
+  // Remove is a v0.2 wire capability gated by the plugin's features.react;
+  // the client offers the toggle whenever the enhanced feature is advertised.
+  const removeSupported = enhancedReact;
   const canReact = Boolean(
     props.sessionId
     && props.messageId
     && props.bridge
-    && userBridgeFeatureEnabled(props.bridge, 'react')
-    // Enhanced react is a toggle: without a same-namespace open_id, choosing
-    // add versus remove would be a guess. Keep the list read-only instead.
-    && (!enhancedReact || operatorOpenId !== null)
+    && userBridgeFeatureEnabled(props.bridge, 'react'),
   );
-  const canRemove = enhancedReact && operatorOpenId !== null;
   const [localReactions, setLocalReactions] = useState<HistoryReaction[]>(() => [...(props.reactions ?? [])]);
   const localReactionsRef = useRef<HistoryReaction[]>(localReactions);
+  // When the bridge user id is not a bot-app-scoped ou_ (the generic Open Lark
+  // user-side bridge reports a numeric userId), history operators cannot be
+  // matched to the bridge identity. For enhanced react we track this round's
+  // own successful adds locally so a second click toggles remove without
+  // guessing ownership of others' reactions.
+  const [selfAddedEmojis, setSelfAddedEmojis] = useState<ReadonlySet<string>>(() => new Set());
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [pendingEmoji, setPendingEmoji] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
@@ -117,6 +122,19 @@ export function FeishuReactionBar(props: {
     const next = [...props.reactions];
     localReactionsRef.current = next;
     setLocalReactions(next);
+    // An authoritative refresh settles the round: drop self-add markers whose
+    // emoji no longer exists in the hydrated list (its count reached zero).
+    setSelfAddedEmojis(prev => {
+      if (prev.size === 0) return prev;
+      const alive = new Set(next.map(reaction => reaction.emojiType));
+      const pruned = new Set<string>();
+      let changed = false;
+      for (const emojiType of prev) {
+        if (alive.has(emojiType)) pruned.add(emojiType);
+        else changed = true;
+      }
+      return changed ? pruned : prev;
+    });
   }, [props.reactions]);
   useEffect(() => {
     // React may reuse this component instance for another message. Only that
@@ -131,6 +149,7 @@ export function FeishuReactionBar(props: {
     setPendingEmoji(null);
     setPaletteOpen(false);
     setErrorText(null);
+    setSelfAddedEmojis(new Set());
   }, [props.sessionId, props.messageId, props.bridge?.pluginId]);
   useEffect(() => () => {
     requestSeqRef.current += 1;
@@ -145,24 +164,34 @@ export function FeishuReactionBar(props: {
   const handleReaction = async (emojiType: string): Promise<void> => {
     if (!canReact || pendingRef.current || !props.sessionId || !props.messageId || !props.bridge) return;
     const bridge = props.bridge;
-    const trustedOperatorId = reactionOperatorOpenId(bridge);
-    if (enhancedReact && !trustedOperatorId) return;
+    const trustedOuId = reactionOperatorOpenId(bridge);
     const operator = {
-      // The synthetic id is only a token for reconciling a legacy add's local
-      // optimistic delta. It is never used to infer remote ownership.
-      id: trustedOperatorId ?? `bridge:${bridge.pluginId}`,
+      // With a non-ou bridge identity this synthetic id only reconciles the
+      // local optimistic delta; it is never used to infer remote ownership.
+      id: trustedOuId ?? `bridge:${bridge.pluginId}`,
       type: 'user',
       ...(bridge.user?.name ? { name: bridge.user.name } : {}),
     };
     const previous = localReactionsRef.current;
-    const alreadyOwns = trustedOperatorId !== null && (
-      previous.find(reaction => reaction.emojiType === emojiType)
-        ?.operators?.some(item => item.id === trustedOperatorId) ?? false
-    );
-    // v1 only guarantees add. Removing requires the enhanced runtime feature;
-    // never let a legacy plugin interpret an unknown remove operation as add.
-    if (alreadyOwns && !canRemove) return;
-    const action: 'add' | 'remove' = alreadyOwns ? 'remove' : 'add';
+    const targetReaction = previous.find(reaction => reaction.emojiType === emojiType);
+    // Trusted namespace: history operators are bot-app ou_ ids and the bridge
+    // reported the same shape, so ownership matches exactly.
+    const historicalOwns = trustedOuId !== null
+      && (targetReaction?.operators?.some(item => item.id === trustedOuId) ?? false);
+    // Non-ou bridge id (e.g. the generic Open Lark bridge's numeric userId):
+    // history ou_ operators cannot be matched to it. For enhanced react the
+    // component-local round tracker decides remove after this session's own
+    // successful add; otherwise every capsule click is an add (never a guess
+    // at deleting another user's reaction).
+    const selfTrackedRemove = enhancedReact
+      && trustedOuId === null
+      && selfAddedEmojis.has(emojiType);
+    // Legacy v1 plugins only guarantee add; an ou_-matched own capsule must not
+    // send remove because the gateway rejects remove without features.react.
+    if (historicalOwns && !enhancedReact) return;
+    const action: 'add' | 'remove' = (historicalOwns && enhancedReact) || selfTrackedRemove
+      ? 'remove'
+      : 'add';
     const restoreOperatorIndex = action === 'remove'
       ? previous.find(reaction => reaction.emojiType === emojiType)
         ?.operators?.findIndex(item => item.id === operator.id)
@@ -207,6 +236,15 @@ export function FeishuReactionBar(props: {
         return;
       }
       if (Array.isArray(body.reactions)) applyReactions(body.reactions as HistoryReaction[]);
+      if (enhancedReact && trustedOuId === null) {
+        // Arm/disarm the component-local toggle round for the non-ou identity.
+        setSelfAddedEmojis(prev => {
+          const next = new Set(prev);
+          if (action === 'add') next.add(emojiType);
+          else next.delete(emojiType);
+          return next;
+        });
+      }
       void props.onRefreshHistory?.();
     } catch (error) {
       if (requestSeqRef.current !== seq) return;
@@ -242,12 +280,18 @@ export function FeishuReactionBar(props: {
   }
 
   const actorId = reactionOperatorOpenId(props.bridge);
-  const owns = (emojiType: string): boolean => actorId !== null && Boolean(
-    list.find(reaction => reaction.emojiType === emojiType)?.operators?.some(item => item.id === actorId),
-  );
+  const owns = (emojiType: string): boolean => {
+    if (actorId !== null) {
+      return Boolean(
+        list.find(reaction => reaction.emojiType === emojiType)?.operators?.some(item => item.id === actorId),
+      );
+    }
+    // Non-ou bridge identity: reflect this round's locally tracked self-add.
+    return enhancedReact && selfAddedEmojis.has(emojiType);
+  };
   const renderButton = (emojiType: string, count?: number): React.JSX.Element => {
     const own = owns(emojiType);
-    const removeUnsupported = own && !canRemove;
+    const removeUnsupported = own && !removeSupported;
     return (
       <button
         key={emojiType}
