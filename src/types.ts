@@ -2624,6 +2624,14 @@ export interface CodexAppEffortResult {
   reason?: 'step_model_switching_disabled' | 'target_unavailable' | 'cli_next_turn' | 'cli_menu_unavailable' | 'shared_adopt';
 }
 
+export interface QoderConfigResult {
+  status: 'applied' | 'future_only' | 'invalid' | 'unavailable' | 'error';
+  model?: string;
+  reasoningEffort?: string | null;
+  choices?: string[];
+  reason?: string;
+}
+
 /** Messages sent from Daemon to Worker */
 type DaemonToWorkerBase =
   | { type: 'goal_update_ack'; signature: string }
@@ -2658,6 +2666,8 @@ type DaemonToWorkerBase =
   | { type: 'codex_app_effort'; requestId: string; effort: string }
   | { type: 'atomcode_effort'; requestId: string; effort: string }
   | { type: 'atomcode_config'; requestId: string; model?: string; effort?: string }
+  | { type: 'qoder_effort'; requestId: string; effort: string }
+  | { type: 'qoder_config'; requestId: string; model?: string; effort?: string; effortOptional?: boolean }
   | { type: 'codex_app_guide_queue'; requestId: string; generation: string; turnEpoch: number; tailId: string }
   | { type: 'codex_app_interrupt'; requestId: string; generation: string; turnEpoch: number }
   | { type: 'worker_ipc_probe' }
@@ -3054,6 +3064,8 @@ export type WorkerToDaemonBase =
   | ({ type: 'codex_app_effort_result'; requestId: string } & CodexAppEffortResult)
   | ({ type: 'atomcode_effort_result'; requestId: string } & CodexAppEffortResult)
   | ({ type: 'atomcode_config_result'; requestId: string } & CodexAppEffortResult)
+  | ({ type: 'qoder_effort_result'; requestId: string } & CodexAppEffortResult)
+  | ({ type: 'qoder_config_result'; requestId: string } & QoderConfigResult)
   | { type: 'codex_app_interrupt_target'; target?: { guide?: { count: number; tailId: string }; generation: string; turnEpoch: number; replyTurnId: string; dispatchAttempt?: number } }
   | { type: 'codex_app_interrupt_result'; requestId: string; status: 'delivered' | 'stale_turn' | 'delivery_failed' }
   | ({ type: 'codex_cli_effort_result'; requestId: string } & CodexAppEffortResult)

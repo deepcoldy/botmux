@@ -194,17 +194,18 @@ function nonEmptyString(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-function resolveHome(env: NodeJS.ProcessEnv): string {
-  return env.HOME?.trim() || homedir();
+function resolveHome(env: NodeJS.ProcessEnv = process.env): string {
+  return env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
 }
 
 function expandHomeDir(pathValue: string, env: NodeJS.ProcessEnv = process.env): string {
   if (pathValue === '~') return resolveHome(env);
-  if (pathValue.startsWith('~/')) return join(resolveHome(env), pathValue.slice(2));
+  if (pathValue.startsWith('~/')) return resolve(resolveHome(env), pathValue.slice(2));
   return resolve(pathValue);
 }
 
-/** Resolve Qoder's user config directory (`QODER_CONFIG_DIR` or `~/.qoder`). */
+/** Resolve Qoder CLI's user-level config root (`QODER_CONFIG_DIR` or `~/.qoder`),
+ *  treating blank env values as unset so they never resolve to cwd. */
 export function qoderConfigDir(env: NodeJS.ProcessEnv = process.env): string {
   const configured = env.QODER_CONFIG_DIR?.trim();
   if (configured) {

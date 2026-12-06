@@ -960,8 +960,15 @@ class QoderAcpConnection {
       if (opts.model?.trim() && conn.state.currentModelId !== opts.model.trim()) {
         await conn.setModel(opts.model.trim());
       }
-      if (opts.effort?.trim() && conn.state.currentReasoningEffort !== opts.effort.trim()) {
-        await conn.setConfigOption('reasoning_effort', opts.effort.trim());
+      if (opts.effort?.trim()) {
+        const desiredEffort = opts.effort.trim().toLowerCase();
+        const liveSupported = conn.state.configOptions.length > 0
+          ? conn.state.availableReasoningEfforts.map(opt => opt.value.toLowerCase())
+          : undefined;
+        if (conn.state.currentReasoningEffort?.toLowerCase() !== desiredEffort
+          && (!liveSupported || liveSupported.includes(desiredEffort))) {
+          await conn.setConfigOption('reasoning_effort', desiredEffort);
+        }
       }
 
       conn.settleState();
@@ -1785,6 +1792,31 @@ export class QoderAcpSession {
 
   isConnected(): boolean {
     return !!this.connection?.isAlive();
+  }
+
+  /** Return the pending desired model/effort applied on the next connection open. */
+  getDesiredConfig(): { model?: string; effort?: string } {
+    return {
+      ...(this.desiredModel !== undefined ? { model: this.desiredModel } : {}),
+      ...(this.desiredEffort !== undefined ? { effort: this.desiredEffort } : {}),
+    };
+  }
+
+  /** Update desired model/effort for the next connection open without eagerly spawning ACP.
+   *  Changing `model` clears any stale `desiredEffort` unless `effort` is explicitly provided. */
+  setDesiredConfig(patch: { model?: string; effort?: string | null }): void {
+    if (patch.model !== undefined) {
+      const trimmed = patch.model.trim();
+      if (trimmed) {
+        if (trimmed !== this.desiredModel) {
+          this.desiredEffort = undefined;
+        }
+        this.desiredModel = trimmed;
+      }
+    }
+    if (patch.effort !== undefined) {
+      this.desiredEffort = patch.effort === null ? undefined : (patch.effort.trim() || undefined);
+    }
   }
 
   /** Eagerly open or resume the ACP connection and return the initial observed state. */

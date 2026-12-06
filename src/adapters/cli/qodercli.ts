@@ -1,7 +1,7 @@
 import { mkdirSync, realpathSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
+import { capabilitySlugs, detectModelsViaExec, type DebugModelCapabilities } from './model-catalog-json.js';
 import { resolveCommandEntry } from './registry.js';
 import { buildBotmuxSystemPromptText } from './shared-hints.js';
 import { writeRunnerInput } from './runner-input.js';
@@ -9,23 +9,16 @@ import { runnerArgv0 } from '../../core/self-spawn.js';
 import { resolveRunnerPath } from './runner-path.js';
 import { builtinSkillBlockForInjectsSessionContext } from '../../skills/injection-mode.js';
 import { whiteboardEnabled } from '../../services/whiteboard-store.js';
-import type { CliAdapter } from './types.js';
+import {
+  buildQoderModelCapabilities,
+  findQoderBuiltinModel,
+  parseQoderListModelsOutput,
+  qoderConfigDir,
+  type QoderAcpModelInfo,
+} from '../../services/qoder-models.js';
+import type { CliAdapter, CliModelDetectionOptions } from './types.js';
 
-function resolveHome(env: NodeJS.ProcessEnv = process.env): string {
-  return env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
-}
-
-/** Resolve Qoder CLI's user-level config root (`QODER_CONFIG_DIR` or `~/.qoder`),
- *  treating blank env values as unset so they never resolve to cwd. */
-export function qoderConfigDir(env: NodeJS.ProcessEnv = process.env): string {
-  const configured = env.QODER_CONFIG_DIR?.trim();
-  if (configured) {
-    if (configured === '~') return resolveHome(env);
-    if (configured.startsWith('~/')) return resolve(resolveHome(env), configured.slice(2));
-    return resolve(configured);
-  }
-  return join(resolveHome(env), '.qoder');
-}
+export { qoderConfigDir };
 
 function canonicalizePath(path: string): string {
   try {
@@ -70,6 +63,42 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
   // dispatcher) key off the entry basename. resolveCommandReal would collapse
   // it to the canonical dispatcher and make those launchers exit 126.
   const nativeBin = () => (cachedBin ??= resolveCommandEntry(rawBin));
+  const detectModelCapabilities = async (
+    options?: { env?: NodeJS.ProcessEnv },
+  ): Promise<readonly DebugModelCapabilities[] | null> => {
+    try {
+      const configEnv = options?.env ?? process.env;
+      const configDir = qoderConfigDir(configEnv);
+      const bin = nativeBin();
+      let dynamicModels: QoderAcpModelInfo[] | undefined;
+      if (isAbsolute(bin)) {
+        const execEnv: NodeJS.ProcessEnv = options?.env
+          ? { ...(options.env.PATH ? {} : { PATH: process.env.PATH }), ...options.env, QODER_CONFIG_DIR: configDir }
+          : { ...process.env, QODER_CONFIG_DIR: configDir };
+        const listed = await detectModelsViaExec(
+          bin,
+          ['--list-models', '--config-dir', configDir],
+          parseQoderListModelsOutput,
+          execEnv,
+        );
+        if (listed && listed.length > 0) {
+          dynamicModels = listed.map(slug => {
+            const builtin = findQoderBuiltinModel(slug);
+            return builtin
+              ? { modelId: builtin.modelId, name: builtin.name, description: builtin.description }
+              : { modelId: slug, name: slug };
+          });
+        }
+      }
+      const capabilities = buildQoderModelCapabilities({
+        configDir,
+        ...(dynamicModels ? { dynamicModels } : {}),
+      });
+      return capabilities.length > 0 ? capabilities : null;
+    } catch {
+      return null;
+    }
+  };
 
   return {
     id: 'qodercli',
@@ -206,5 +235,9 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
     systemHints: [],
     altScreen: false,
     modelChoices: CLI_MODEL_CHOICES.qodercli,
+    detectModelCapabilities,
+    async detectModels(options?: CliModelDetectionOptions): Promise<readonly string[] | null> {
+      return capabilitySlugs(await detectModelCapabilities({ env: options?.env }));
+    },
   };
 }
