@@ -299,6 +299,11 @@ export function parsePluginImUserBridgeContribution(raw: unknown): PluginImUserB
 }
 
 export interface ImUserBridgeUserInfo {
+  /**
+   * Plugin user identifier. Enhanced Lark reaction toggles require this to be
+   * the same `ou_` open_id returned by history reaction operators; any other
+   * identifier keeps enhanced toggles read-only rather than guessing ownership.
+   */
   id: string;
   name: string;
   avatarUrl?: string;

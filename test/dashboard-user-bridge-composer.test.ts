@@ -859,6 +859,59 @@ describe('UserBridgeComposer (HistoryModal bottom user-identity composer)', () =
     expect(api.historyState).toBeNull();
   });
 
+  it('drops stale reaction hydration after a newer history refresh has already hydrated', async () => {
+    const historyResolvers: Array<(res: Response) => void> = [];
+    const reactionResolvers: Array<(res: Response) => void> = [];
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/history/reactions')) {
+        return new Promise<Response>(resolve => { reactionResolvers.push(resolve); });
+      }
+      return new Promise<Response>(resolve => { historyResolvers.push(resolve); });
+    }));
+
+    let api!: ReturnType<typeof useSessionHistoryState>;
+    function Harness(): null {
+      api = useSessionHistoryState();
+      return null;
+    }
+    await act(async () => { renderer = TestRenderer.create(React.createElement(Harness)); });
+    await act(async () => {
+      api.openHistoryModal({ sessionId: 'sess-reaction-order', capabilities: { history: true } });
+    });
+    await act(async () => {
+      historyResolvers[0](jsonResponse({ ok: true, messages: [{ messageId: 'om_1', msgType: 'text' }] }));
+    });
+    await flush();
+    expect(reactionResolvers).toHaveLength(1);
+
+    // A newer /history generation starts its own reaction hydration.
+    await act(async () => { void api.refreshHistoryModal('sess-reaction-order'); });
+    await act(async () => {
+      historyResolvers[1](jsonResponse({ ok: true, messages: [{ messageId: 'om_1', msgType: 'text' }] }));
+    });
+    await flush();
+    expect(reactionResolvers).toHaveLength(2);
+    await act(async () => {
+      reactionResolvers[1](jsonResponse({
+        ok: true,
+        reactionsByMessageId: { om_1: [{ emojiType: 'HEART', count: 1 }] },
+      }));
+    });
+    await flush();
+    expect(api.historyState?.messages[0]?.reactions).toEqual([{ emojiType: 'HEART', count: 1 }]);
+
+    // The older hydration returns later and must not overwrite the newer array.
+    await act(async () => {
+      reactionResolvers[0](jsonResponse({
+        ok: true,
+        reactionsByMessageId: { om_1: [{ emojiType: 'DONE', count: 1 }] },
+      }));
+    });
+    await flush();
+    expect(api.historyState?.messages[0]?.reactions).toEqual([{ emojiType: 'HEART', count: 1 }]);
+  });
+
   it('reuses clientRequestId across 504/network retries for the same draft+mention, rotates on draft/mention/bridge change, and refreshes history on uncertain delivery', async () => {
     const sentBodies: any[] = [];
     let attempt = 0;

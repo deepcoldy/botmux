@@ -32,37 +32,53 @@ function reactionErrorText(status: number, body: Record<string, any>): string {
   return `表情回复失败：${detail}`;
 }
 
-function toggleReaction(
+interface ReactionOperator {
+  id: string;
+  type: string;
+  name?: string;
+}
+
+function reactionOperatorOpenId(bridge: UserBridgeInfo | null | undefined): string | null {
+  const id = bridge?.user?.id;
+  // History reactions are fetched with user_id_type=open_id. A generic plugin
+  // user id (or a synthetic fallback) is not evidence of reaction ownership.
+  return id && /^ou_[A-Za-z0-9_-]+$/.test(id) ? id : null;
+}
+
+function applyReactionAction(
   list: readonly HistoryReaction[],
   emojiType: string,
-  operator: { id: string; type: string; name?: string },
-): { action: 'add' | 'remove'; next: HistoryReaction[] } {
+  operator: ReactionOperator,
+  action: 'add' | 'remove',
+  restoreOperatorIndex?: number,
+): HistoryReaction[] {
   const existing = list.find(reaction => reaction.emojiType === emojiType);
   const own = existing?.operators?.some(item => item.id === operator.id) ?? false;
-  if (!existing) {
-    return { action: 'add', next: [...list, { emojiType, count: 1, operators: [operator] }] };
+  if (action === 'add') {
+    if (!existing) {
+      return [...list, { emojiType, count: 1, operators: [operator] }];
+    }
+    if (own) return [...list];
+    const operators = [...(existing.operators ?? [])];
+    const insertAt = restoreOperatorIndex === undefined
+      ? operators.length
+      : Math.max(0, Math.min(restoreOperatorIndex, operators.length));
+    operators.splice(insertAt, 0, operator);
+    return list.map(reaction => reaction.emojiType === emojiType
+      ? { ...reaction, count: reaction.count + 1, operators }
+      : reaction);
   }
-  if (own) {
-    const count = Math.max(0, existing.count - 1);
-    return {
-      action: 'remove',
-      next: count === 0
-        ? list.filter(reaction => reaction.emojiType !== emojiType)
-        : list.map(reaction => reaction.emojiType === emojiType
-          ? {
-              ...reaction,
-              count,
-              operators: reaction.operators?.filter(item => item.id !== operator.id),
-            }
-          : reaction),
-    };
-  }
-  return {
-    action: 'add',
-    next: list.map(reaction => reaction.emojiType === emojiType
-      ? { ...reaction, count: reaction.count + 1, operators: [...(reaction.operators ?? []), operator] }
-      : reaction),
-  };
+  if (!existing || !own) return [...list];
+  const count = Math.max(0, existing.count - 1);
+  return count === 0
+    ? list.filter(reaction => reaction.emojiType !== emojiType)
+    : list.map(reaction => reaction.emojiType === emojiType
+      ? {
+          ...reaction,
+          count,
+          operators: reaction.operators?.filter(item => item.id !== operator.id),
+        }
+      : reaction);
 }
 
 export function FeishuReactionBar(props: {
@@ -73,14 +89,20 @@ export function FeishuReactionBar(props: {
   onReactionsChange?: (reactions: HistoryReaction[]) => void;
   onRefreshHistory?: () => Promise<void> | void;
 }): React.JSX.Element | null {
+  const enhancedReact = props.bridge?.features?.react === true;
+  const operatorOpenId = reactionOperatorOpenId(props.bridge);
   const canReact = Boolean(
     props.sessionId
     && props.messageId
     && props.bridge
-    && userBridgeFeatureEnabled(props.bridge, 'react'),
+    && userBridgeFeatureEnabled(props.bridge, 'react')
+    // Enhanced react is a toggle: without a same-namespace open_id, choosing
+    // add versus remove would be a guess. Keep the list read-only instead.
+    && (!enhancedReact || operatorOpenId !== null)
   );
-  const canRemove = props.bridge?.features?.react === true;
+  const canRemove = enhancedReact && operatorOpenId !== null;
   const [localReactions, setLocalReactions] = useState<HistoryReaction[]>(() => [...(props.reactions ?? [])]);
+  const localReactionsRef = useRef<HistoryReaction[]>(localReactions);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [pendingEmoji, setPendingEmoji] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
@@ -88,8 +110,21 @@ export function FeishuReactionBar(props: {
   const requestSeqRef = useRef(0);
 
   useEffect(() => {
-    setLocalReactions([...(props.reactions ?? [])]);
+    // /history and /history/reactions are separate requests. Undefined means
+    // "not hydrated yet", not an authoritative empty list; preserve the
+    // current/optimistic state until an actual reactions array arrives.
+    if (props.reactions === undefined) return;
+    const next = [...props.reactions];
+    localReactionsRef.current = next;
+    setLocalReactions(next);
   }, [props.reactions]);
+  useEffect(() => {
+    // React may reuse this component instance for another message. Only that
+    // identity transition resets the list; a same-message refresh must not.
+    const next = [...(props.reactions ?? [])];
+    localReactionsRef.current = next;
+    setLocalReactions(next);
+  }, [props.sessionId, props.messageId]);
   useEffect(() => {
     requestSeqRef.current += 1;
     pendingRef.current = null;
@@ -102,6 +137,7 @@ export function FeishuReactionBar(props: {
   }, []);
 
   const applyReactions = (next: HistoryReaction[]): void => {
+    localReactionsRef.current = next;
     setLocalReactions(next);
     props.onReactionsChange?.(next);
   };
@@ -109,18 +145,43 @@ export function FeishuReactionBar(props: {
   const handleReaction = async (emojiType: string): Promise<void> => {
     if (!canReact || pendingRef.current || !props.sessionId || !props.messageId || !props.bridge) return;
     const bridge = props.bridge;
+    const trustedOperatorId = reactionOperatorOpenId(bridge);
+    if (enhancedReact && !trustedOperatorId) return;
     const operator = {
-      id: bridge.user?.id || `bridge:${bridge.pluginId}`,
+      // The synthetic id is only a token for reconciling a legacy add's local
+      // optimistic delta. It is never used to infer remote ownership.
+      id: trustedOperatorId ?? `bridge:${bridge.pluginId}`,
       type: 'user',
       ...(bridge.user?.name ? { name: bridge.user.name } : {}),
     };
-    const previous = localReactions;
-    const alreadyOwns = previous.find(reaction => reaction.emojiType === emojiType)
-      ?.operators?.some(item => item.id === operator.id) ?? false;
+    const previous = localReactionsRef.current;
+    const alreadyOwns = trustedOperatorId !== null && (
+      previous.find(reaction => reaction.emojiType === emojiType)
+        ?.operators?.some(item => item.id === trustedOperatorId) ?? false
+    );
     // v1 only guarantees add. Removing requires the enhanced runtime feature;
     // never let a legacy plugin interpret an unknown remove operation as add.
     if (alreadyOwns && !canRemove) return;
-    const { action, next } = toggleReaction(previous, emojiType, operator);
+    const action: 'add' | 'remove' = alreadyOwns ? 'remove' : 'add';
+    const restoreOperatorIndex = action === 'remove'
+      ? previous.find(reaction => reaction.emojiType === emojiType)
+        ?.operators?.findIndex(item => item.id === operator.id)
+      : undefined;
+    const previousOperator = action === 'remove'
+      ? previous.find(reaction => reaction.emojiType === emojiType)
+        ?.operators?.find(item => item.id === operator.id)
+      : undefined;
+    const next = applyReactionAction(previous, emojiType, operator, action);
+    const rollback = (): void => {
+      const latest = localReactionsRef.current;
+      applyReactions(applyReactionAction(
+        latest,
+        emojiType,
+        previousOperator ?? operator,
+        action === 'add' ? 'remove' : 'add',
+        restoreOperatorIndex !== undefined && restoreOperatorIndex >= 0 ? restoreOperatorIndex : undefined,
+      ));
+    };
     const seq = ++requestSeqRef.current;
     pendingRef.current = emojiType;
     setPendingEmoji(emojiType);
@@ -141,7 +202,7 @@ export function FeishuReactionBar(props: {
       const body = await response.json().catch(() => ({})) as Record<string, any>;
       if (requestSeqRef.current !== seq) return;
       if (!response.ok || body?.ok === false) {
-        applyReactions([...previous]);
+        rollback();
         setErrorText(reactionErrorText(response.status, body));
         return;
       }
@@ -149,7 +210,7 @@ export function FeishuReactionBar(props: {
       void props.onRefreshHistory?.();
     } catch (error) {
       if (requestSeqRef.current !== seq) return;
-      applyReactions([...previous]);
+      rollback();
       setErrorText(`表情回复失败：${error instanceof Error ? error.message : String(error)}`);
     } finally {
       if (requestSeqRef.current === seq) {
@@ -159,7 +220,7 @@ export function FeishuReactionBar(props: {
     }
   };
 
-  const list = canReact ? localReactions : (props.reactions ?? []);
+  const list = localReactions;
   if (!canReact) {
     if (!list || list.length === 0) return null;
     return (
@@ -180,8 +241,8 @@ export function FeishuReactionBar(props: {
     );
   }
 
-  const actorId = props.bridge?.user?.id || `bridge:${props.bridge?.pluginId ?? ''}`;
-  const owns = (emojiType: string): boolean => Boolean(
+  const actorId = reactionOperatorOpenId(props.bridge);
+  const owns = (emojiType: string): boolean => actorId !== null && Boolean(
     list.find(reaction => reaction.emojiType === emojiType)?.operators?.some(item => item.id === actorId),
   );
   const renderButton = (emojiType: string, count?: number): React.JSX.Element => {

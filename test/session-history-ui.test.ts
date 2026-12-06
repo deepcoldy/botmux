@@ -403,6 +403,148 @@ describe('FeishuHistoryView & message renderers', () => {
     expect(JSON.stringify(renderer!.toJSON())).toContain('暂时不可用');
   });
 
+  it('requires a same-namespace open_id for enhanced toggles and safely degrades without one', async () => {
+    stubBrowserWindow();
+    const fetchMock = vi.fn(async () => Response.json({ ok: true }));
+    vi.stubGlobal('fetch', fetchMock);
+    const baseBridge = {
+      pluginId: 'feature-bridge', displayName: 'Feature', platform: 'lark', ready: true,
+      authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true },
+    };
+    const messages: HistoryMessageItem[] = [{
+      messageId: 'om_identity', msgType: 'text', content: 'identity',
+      reactions: [{ emojiType: 'DONE', count: 1, operators: [{ id: 'ou_actor', type: 'user' }] }],
+    }];
+    const render = (user?: { id: string; name: string }) => React.createElement(FeishuHistoryView, {
+      sessionId: 'sess-identity', messages,
+      userBridge: { ...baseBridge, ...(user ? { user } : {}) },
+    });
+
+    await act(async () => { renderer = TestRenderer.create(render()); });
+    expect(renderer!.root.findAllByProps({ className: 'fh-reaction-tool' })).toHaveLength(0);
+    expect(renderer!.root.findAllByType('button').filter(
+      button => button.props.className?.includes('fh-reaction-pill'),
+    )).toHaveLength(0);
+
+    // A generic user_id/u_ value is not interchangeable with history open_id.
+    await act(async () => { renderer!.update(render({ id: 'u_actor', name: 'Actor' })); });
+    expect(renderer!.root.findAllByProps({ className: 'fh-reaction-tool' })).toHaveLength(0);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Once the plugin supplies an ou_ open_id, the same capsule deterministically removes.
+    await act(async () => { renderer!.update(render({ id: 'ou_actor', name: 'Actor' })); });
+    const capsule = renderer!.root.findAllByType('button').find(
+      button => button.props.className?.includes('fh-reaction-pill'),
+    )!;
+    await act(async () => { capsule.props.onClick(); });
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({
+      messageId: 'om_identity', emojiType: 'DONE', action: 'remove',
+    });
+  });
+
+  it('keeps legacy react add-only when the plugin has no same-namespace open_id', async () => {
+    stubBrowserWindow();
+    const fetchMock = vi.fn(async () => Response.json({ ok: true }));
+    vi.stubGlobal('fetch', fetchMock);
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(FeishuHistoryView, {
+        sessionId: 'sess-legacy-unknown-id',
+        messages: [{
+          messageId: 'om_legacy_unknown_id', msgType: 'text', content: 'legacy',
+          reactions: [{ emojiType: 'DONE', count: 1, operators: [{ id: 'ou_actor', type: 'user' }] }],
+        }],
+        userBridge: {
+          pluginId: 'legacy-bridge', displayName: 'Legacy', platform: 'lark', ready: true,
+          authenticated: true, capabilities: ['status', 'send', 'react'],
+          user: { id: 'u_actor', name: 'Actor' },
+        },
+      }));
+    });
+    const capsule = renderer!.root.findAllByType('button').find(
+      button => button.props.className?.includes('fh-reaction-pill'),
+    )!;
+    expect(capsule.props.disabled).toBe(false);
+    await act(async () => { capsule.props.onClick(); });
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({
+      messageId: 'om_legacy_unknown_id', emojiType: 'DONE', action: 'add',
+    });
+  });
+
+  it.each(['http', 'network'] as const)('rolls back only the failed delta after pending hydration (%s failure)', async mode => {
+    stubBrowserWindow();
+    let resolveReaction!: (response: Response) => void;
+    let rejectReaction!: (error: Error) => void;
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve, reject) => {
+      resolveReaction = resolve;
+      rejectReaction = reject;
+    })));
+    const onReactionsChange = vi.fn();
+    const initial = [{ emojiType: 'DONE', count: 1, operators: [{ id: 'ou_other', type: 'user' }] }];
+    const hydrated = [
+      ...initial,
+      { emojiType: 'HEART', count: 1, operators: [{ id: 'ou_remote', type: 'user' }] },
+    ];
+    const bridge = {
+      pluginId: 'feature-bridge', displayName: 'Feature', platform: 'lark', ready: true,
+      authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true },
+      user: { id: 'ou_actor', name: 'Actor' },
+    };
+    const render = (reactions: typeof hydrated) => React.createElement(FeishuHistoryView, {
+      sessionId: 'sess-overlap', onReactionsChange, userBridge: bridge,
+      messages: [{ messageId: 'om_overlap', msgType: 'text', content: 'overlap', reactions }],
+    });
+    await act(async () => { renderer = TestRenderer.create(render(initial)); });
+    await act(async () => { renderer!.root.findByProps({ className: 'fh-reaction-tool' }).props.onClick(); });
+    const add = renderer!.root.findByProps({ className: 'fh-reaction-palette' })
+      .findAllByProps({ 'aria-label': '添加 THUMBSUP 表情回复' })[0]!;
+    await act(async () => { add.props.onClick(); });
+
+    // A different remote reaction hydrates before the optimistic request fails.
+    await act(async () => { renderer!.update(render(hydrated)); });
+    await act(async () => {
+      if (mode === 'http') {
+        resolveReaction(Response.json({ ok: false, message: '暂时不可用' }, { status: 503 }));
+      } else {
+        rejectReaction(new Error('network_reset'));
+      }
+    });
+    expect(onReactionsChange).toHaveBeenLastCalledWith('om_overlap', hydrated);
+  });
+
+  it('preserves reactions through an unhydrated or failed refresh and resets only on message identity change', async () => {
+    stubBrowserWindow();
+    const bridge = {
+      pluginId: 'feature-bridge', displayName: 'Feature', platform: 'lark', ready: true,
+      authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true },
+      user: { id: 'ou_actor', name: 'Actor' },
+    };
+    const reactions = [{ emojiType: 'DONE', count: 1, operators: [{ id: 'ou_actor', type: 'user' }] }];
+    const render = (messageId: string, value?: typeof reactions) => React.createElement(FeishuHistoryView, {
+      sessionId: 'sess-hydration-window', userBridge: bridge,
+      messages: [{ messageId, msgType: 'text', content: 'hydration', ...(value !== undefined ? { reactions: value } : {}) }],
+    });
+    const pills = () => renderer!.root.findAll(node => (
+      typeof node.props.className === 'string' && node.props.className.includes('fh-reaction-pill')
+    ));
+
+    await act(async () => { renderer = TestRenderer.create(render('om_before', reactions)); });
+    expect(pills()).toHaveLength(1);
+
+    // The history response has no reactions and hydration never succeeds: keep DONE.
+    await act(async () => { renderer!.update(render('om_before')); });
+    expect(pills()).toHaveLength(1);
+
+    // An actually hydrated empty array is authoritative and clears it.
+    await act(async () => { renderer!.update(render('om_before', [])); });
+    expect(pills()).toHaveLength(0);
+    await act(async () => { renderer!.update(render('om_before', reactions)); });
+    expect(pills()).toHaveLength(1);
+
+    // Reusing the component for another message must not leak the old list.
+    await act(async () => { renderer!.update(render('om_after')); });
+    expect(pills()).toHaveLength(0);
+  });
+
   it('opens image lightbox on thumbnail click and expands merge-forward drawer via API', async () => {
     stubBrowserWindow();
     const fetchMock = vi.fn(async (url: string) => {
