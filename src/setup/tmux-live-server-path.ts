@@ -37,6 +37,7 @@ import {
   statSync,
   symlinkSync,
   unlinkSync,
+  writeFileSync,
   type Stats,
 } from 'node:fs';
 import { basename, join } from 'node:path';
@@ -50,6 +51,25 @@ const UNIX_LISTEN_FLAGS = 0x00010000;
 const LIVE_SERVER_CACHE_TTL_MS = 30_000;
 const VERSION_PROBE_TIMEOUT_MS = 3_000;
 const DELETED_SUFFIX = ' (deleted)';
+
+/** Tombstone file inside a stale `<pid>` shim dir: content = first-observed-dead ms. */
+export const LIVE_SERVER_SHIM_STALE_MARKER = '.botmux-stale-at';
+
+/**
+ * Grace period for a dead generation's shim directory. `tmuxEnv()` builds a
+ * PATH containing `<shimRoot>/<serverPid>` and the caller execs tmux from that
+ * environment immediately afterwards; a server generation switch (upgrade,
+ * restart, advisor switch) can land inside that gap, and the new generation's
+ * shim creation used to `rm -rf` the old pid dir at once — the handed-out PATH
+ * then fell through to the older PATH client and re-hit the protocol mismatch.
+ * Stale dirs hold a single symlink, so retaining them for five minutes (long
+ * enough to span a 30s cache re-evaluation cycle plus scheduling slack on a
+ * loaded host) is cheap; the sweep removes the dir once the grace elapses.
+ */
+export const LIVE_SERVER_SHIM_GRACE_MS = 5 * 60_000;
+
+/** Short negative cache for an unreadable `tmux -V` probe (usually transient load). */
+const UNKNOWN_SERVER_RELEASE_CACHE_TTL_MS = 5_000;
 
 export function isLiveServerTmuxShimDir(entry: string): boolean {
   const normalized = entry.replace(/\\/g, '/').replace(/\/+$/, '');
@@ -104,7 +124,9 @@ export function readLinuxProcStartTicks(pid: number): number | null {
     const closeParen = stat.lastIndexOf(')');
     if (closeParen < 0) return null;
     const after = stat.slice(closeParen + 2).split(' ');
-    // Field 20 (1-based) = index 19 after `(comm) `.
+    // `/proc/<pid>/stat` field 3 is `state`; after the `(comm) ` suffix the
+    // split array starts at field 3 (index 0), so `starttime` (field 22) is
+    // index 19.
     const state = after[0];
     if (state === 'Z') return null;
     const starttime = Number(after[19]);
@@ -262,6 +284,55 @@ export function resolveLinuxListeningTmuxExecutable(
   return best;
 }
 
+/**
+ * Reclaim stale `<pid>` shim directories with a grace period. A dead
+ * generation's directory is NOT removed on the first observation: a caller may
+ * already hold this directory in the PATH returned by `tmuxEnv()` and be about
+ * to exec tmux against the replacement server. The first sweep stamps
+ * {@link LIVE_SERVER_SHIM_STALE_MARKER} with the observation time; the
+ * directory is removed only after {@link LIVE_SERVER_SHIM_GRACE_MS}. The
+ * current generation's `currentPid` directory is always kept. Best-effort: fs
+ * errors are swallowed so shim maintenance can never break a tmux call.
+ *
+ * Returns the number of directories removed.
+ */
+export function sweepStaleLiveServerShimDirs(
+  shimRoot: string,
+  currentPid: number,
+  nowMs: number = Date.now(),
+): number {
+  let entries: string[];
+  try {
+    entries = readdirSync(shimRoot);
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const entry of entries) {
+    if (entry === String(currentPid) || !/^\d+$/.test(entry)) continue;
+    const pidDir = join(shimRoot, entry);
+    // A live pid (or a recycled pid) owns the directory for now; leave it.
+    if (existsSync(`/proc/${entry}`)) continue;
+    const markerPath = join(pidDir, LIVE_SERVER_SHIM_STALE_MARKER);
+    let staleSince = 0;
+    try {
+      staleSince = Number(readFileSync(markerPath, 'utf8')) || 0;
+    } catch {
+      staleSince = 0;
+    }
+    if (!staleSince) {
+      try { writeFileSync(markerPath, String(nowMs)); } catch { /* best-effort */ }
+      continue;
+    }
+    if (nowMs - staleSince < LIVE_SERVER_SHIM_GRACE_MS) continue;
+    try {
+      rmSync(pidDir, { recursive: true, force: true });
+      removed++;
+    } catch { /* best-effort */ }
+  }
+  return removed;
+}
+
 function ensureShimDirDefault(
   tmuxUidDir: string,
   uid: number,
@@ -304,15 +375,10 @@ function ensureShimDirDefault(
       symlinkSync(serverExe, tmpLink);
       renameSync(tmpLink, linkPath);
     }
-    // Best-effort cleanup of stale PID directories whose server process is gone.
-    try {
-      for (const entry of readdirSync(shimRoot)) {
-        if (entry === pidName || !/^\d+$/.test(entry)) continue;
-        if (!existsSync(`/proc/${entry}`)) {
-          rmSync(join(shimRoot, entry), { recursive: true, force: true });
-        }
-      }
-    } catch { /* best-effort */ }
+    // Best-effort reclamation of stale PID directories, with a grace window so
+    // a PATH already handed to a concurrent caller stays usable across a
+    // server generation switch (see sweepStaleLiveServerShimDirs).
+    sweepStaleLiveServerShimDirs(shimRoot, serverPid);
     return pidDir;
   } catch {
     return undefined;
@@ -340,6 +406,8 @@ interface CachedLiveShim {
   serverPid?: number;
   serverStartTicks?: number | null;
   serverExe?: string;
+  /** Per-entry TTL override (e.g. short negative cache for an unreadable probe). */
+  ttlMs?: number;
   at: number;
 }
 
@@ -423,6 +491,8 @@ export function liveServerTmuxBinDirIfNewer(
     sockStat = io.lstat(socketPath);
     if (!sockStat.isSocket() || sockStat.uid !== uid) return undefined;
   } catch {
+    // Socket root/path vanished or became unreadable: drop any cached shim for it.
+    cache.delete(socketPath);
     return undefined;
   }
 
@@ -431,7 +501,8 @@ export function liveServerTmuxBinDirIfNewer(
   const stateKey = `${sockStat.dev}:${sockStat.ino}|${candidateSearchPath}|${clientKey}`;
   const now = io.now();
   const hit = cache.get(socketPath);
-  if (hit && hit.key === stateKey && now - hit.at < LIVE_SERVER_CACHE_TTL_MS && serverPidStillMatches(hit, io)) {
+  const hitTtlMs = hit?.ttlMs ?? LIVE_SERVER_CACHE_TTL_MS;
+  if (hit && hit.key === stateKey && now - hit.at < hitTtlMs && serverPidStillMatches(hit, io)) {
     if (!hit.shimDir) return undefined;
     try {
       const linkPath = join(hit.shimDir, 'tmux');
@@ -466,11 +537,15 @@ export function liveServerTmuxBinDirIfNewer(
 
   const serverRelease = io.readTmuxRelease(listener.exe);
   if (!serverRelease) {
+    // A failed `tmux -V` is usually transient (host busy, 3s probe timeout);
+    // negative-cache it only briefly so the next call retries instead of
+    // serving the no-shim decision for the full 30s.
     cache.set(socketPath, {
       key: stateKey,
       shimDir: undefined,
       serverPid: listener.pid,
       serverStartTicks,
+      ttlMs: UNKNOWN_SERVER_RELEASE_CACHE_TTL_MS,
       at: now,
     });
     return undefined;
