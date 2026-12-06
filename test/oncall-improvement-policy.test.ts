@@ -51,8 +51,16 @@ describe('Oncall improvement policy', () => {
     const payload = botDefaultsPayload({ larkAppId: 'cli_test', botName: 'Test' } as any, { oncallSelfImprovement: saved });
     expect(payload.oncallSelfImprovement).toEqual(saved);
     const section = BOT_DEFAULTS_SECTIONS.find(entry => entry.id === 'oncall-self-improve');
-    expect(section?.tab).toBe('common');
+    expect(section?.tab).toBe('oncall');
     expect(botModifiedSectionIds(offline as unknown as BotDefaultsRow).has(section!.id)).toBe(true);
     expect(botModifiedSectionIds({ larkAppId: 'cli_test', name: 'Test' } as BotDefaultsRow).has(section!.id)).toBe(false);
   });
+});
+
+it('requires the user chat-list scope for an all-groups configuration', () => {
+  const settings = normalizeOncallSelfImprovementConfig({
+    enabled: true, time: '18:00', timezone: 'UTC', teamRole: true, skillPaths: [], expansion: { kind: 'all' },
+  });
+  expect(settings?.expansion).toEqual({ kind: 'all' });
+  expect(settings && requiredScopes(settings)).toContain('im:chat:read');
 });

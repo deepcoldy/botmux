@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { ui } from './ui.js';
 import { store } from './store.js';
 import { modelPinText, modelPinClearErrorText } from '../../core/model-pin.js';
+import { useT } from './react-hooks.js';
 import { toast } from './toast.js';
 
 export function ModelPinChip({ row }: { row: Record<string, any> }) {
@@ -20,6 +21,7 @@ export function ModelPinChip({ row }: { row: Record<string, any> }) {
 }
 
 export function BotModelPinSummary({ appId, model }: { appId: string; model?: string }) {
+  const tr = useT();
   const [stats, setStats] = useState<{ total: number; protected: number } | null>(null);
   const [message, setMessage] = useState('');
   useEffect(() => {
@@ -31,7 +33,9 @@ export function BotModelPinSummary({ appId, model }: { appId: string; model?: st
     const refresh = () => {
       const requested = ++sequence;
       void fetch(`/api/bots/${encodeURIComponent(appId)}/model-pins`).then(async r => {
-        const body = await r.json(); if (current && requested === sequence && r.ok && body.ok) setStats(body);
+        const body = await r.json(); if (current && requested === sequence && r.ok && body.ok && Number.isSafeInteger(body.total) && Number.isSafeInteger(body.protected)) {
+          setStats({ total: body.total, protected: body.protected });
+        }
       }).catch(() => { if (current && requested === sequence) setStats(null); });
     };
     refresh();
@@ -43,7 +47,7 @@ export function BotModelPinSummary({ appId, model }: { appId: string; model?: st
   }, [appId, model]);
   if (!stats || stats.total === 0) return message ? <p role="status">{message}</p> : null;
   return <div className="model-pin-summary" data-model-pin-summary="">
-    <p>{stats.protected} 个活跃会话有话题固定，不受 bot 默认模型修改影响（含已关闭共 {stats.total} 个固定）。</p>
+    <p>{tr('botDefaults.modelPinCounts', { active: stats.protected, total: stats.total })}</p>
     {ui.authed ? <button type="button" onClick={async () => {
       const res = await fetch(`/api/bots/${encodeURIComponent(appId)}/model-pins`, { method: 'DELETE' });
       const body = await res.json();

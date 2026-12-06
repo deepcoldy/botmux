@@ -230,6 +230,9 @@ export interface QoderAcpSessionOptions {
   model?: string;
   /** Initial reasoning effort to apply via `session/set_config_option`. */
   effort?: string;
+  /** True only for inherited preferences that may be omitted on an incompatible
+   * model. Explicit pin effort must produce an observable rejection. */
+  effortOptional?: boolean;
   /** When true together with `nativeSessionId`, open the initial ACP connection via
    *  `session/fork` instead of `session/resume`, minting an independent forked session
    *  ID without mutating the source session. Cleared after the initial fork succeeds
@@ -736,6 +739,7 @@ interface OpenConnectionOptions {
   modeId?: string;
   model?: string;
   effort?: string;
+  effortOptional?: boolean;
   requestTimeoutMs: number;
   cancelGraceTimeoutMs: number;
   maxFrameBytes: number;
@@ -1000,8 +1004,23 @@ class QoderAcpConnection {
       if (opts.model?.trim() && conn.state.currentModelId !== opts.model.trim()) {
         await conn.setModel(opts.model.trim());
       }
-      if (opts.effort?.trim() && conn.state.currentReasoningEffort !== opts.effort.trim()) {
-        await conn.setConfigOption('reasoning_effort', opts.effort.trim());
+      if (opts.effort?.trim()) {
+        const desiredEffort = opts.effort.trim().toLowerCase();
+        const liveSupported = conn.state.configOptions.length > 0
+          ? conn.state.availableReasoningEfforts.map(opt => opt.value.toLowerCase())
+          : undefined;
+        if (liveSupported && !liveSupported.includes(desiredEffort) && !opts.effortOptional) {
+          throw new QoderAcpRpcError(
+            `reasoning_effort "${desiredEffort}" is not supported by model "${conn.state.currentModelId ?? 'unknown'}"`,
+            -32602,
+            undefined,
+            'session/set_config_option',
+          );
+        }
+        if (conn.state.currentReasoningEffort?.toLowerCase() !== desiredEffort
+          && (!liveSupported || liveSupported.includes(desiredEffort))) {
+          await conn.setConfigOption('reasoning_effort', desiredEffort);
+        }
       }
 
       conn.settleState();
@@ -1069,12 +1088,24 @@ class QoderAcpConnection {
     if (!this.isAlive()) throw this.failure ?? new Error('qoder_acp_closed');
     const trimmed = modelId.trim();
     if (!trimmed) throw new Error('qoder_acp_model_invalid');
+    const previousModelId = this.state.currentModelId;
     await this.request('session/set_model', {
       sessionId: this.sessionId,
       modelId: trimmed,
     }, this.requestTimeoutMs, result => {
       this.state.currentModelId = trimmed;
       applyPayloadToObservedState(this.state, result);
+      if (trimmed !== previousModelId) {
+        const modelConfig = findConfigOption(this.state.configOptions, 'model', 'model');
+        if (!modelConfig || modelConfig.currentValue?.trim() !== trimmed) {
+          // An early set_model result carries only the old model's options. Do
+          // not mistake that stale non-empty array for the target's verified
+          // capabilities: unknown must fall back to target metadata / explicit RPC.
+          this.state.configOptions = [];
+          delete this.state.currentReasoningEffort;
+          this.state.availableReasoningEfforts = [];
+        }
+      }
       this.announceState();
     });
     return this.getObservedState();
@@ -1767,6 +1798,7 @@ export class QoderAcpSession {
   private desiredModeId?: string;
   private desiredModel?: string;
   private desiredEffort?: string;
+  private desiredEffortOptional: boolean;
   private connection?: QoderAcpConnection;
   private openingPromise?: Promise<void>;
   private teardownPromise?: Promise<void>;
@@ -1794,6 +1826,7 @@ export class QoderAcpSession {
     this.desiredModeId = opts.modeId?.trim() || undefined;
     this.desiredModel = opts.model?.trim() || undefined;
     this.desiredEffort = opts.effort?.trim() || undefined;
+    this.desiredEffortOptional = opts.effortOptional === true;
     this.observedState = createEmptyObservedState(opts.nativeSessionId);
 
     if (opts.idleTimeoutMs !== undefined) {
@@ -1827,6 +1860,22 @@ export class QoderAcpSession {
 
   isConnected(): boolean {
     return !!this.connection?.isAlive();
+  }
+
+  /** Return the pending desired model/effort applied on the next connection open. */
+  getDesiredConfig(): { model?: string; effort?: string } {
+    return {
+      ...(this.desiredModel !== undefined ? { model: this.desiredModel } : {}),
+      ...(this.desiredEffort !== undefined ? { effort: this.desiredEffort } : {}),
+    };
+  }
+
+  /** Clear launch-time overrides before an authoritative cancellation/restart
+   *  probe, so reconnect observes native state without replaying them. */
+  clearDesiredConfig(): void {
+    this.desiredModel = undefined;
+    this.desiredEffort = undefined;
+    this.desiredEffortOptional = true;
   }
 
   /** Eagerly open or resume the ACP connection and return the initial observed state. */
@@ -1964,6 +2013,7 @@ export class QoderAcpSession {
         const trimmedId = configId.trim();
         if (trimmedId === 'reasoning_effort') {
           this.desiredEffort = value;
+          this.desiredEffortOptional = false;
         } else if (trimmedId === 'model') {
           this.desiredModel = value;
           if (value !== prevModelId) {
@@ -1973,11 +2023,25 @@ export class QoderAcpSession {
           this.desiredModeId = value;
         }
       };
-      const state = await this.awaitExclusiveOperation(
-        conn, () => conn.setConfigOption(configId, value), opSignal, applyConfig,
-      );
-      applyConfig();
-      return state;
+      try {
+        const state = await this.awaitExclusiveOperation(
+          conn, () => conn.setConfigOption(configId, value), opSignal, applyConfig,
+        );
+        applyConfig();
+        return state;
+      } catch (error) {
+        // A transport/RPC error is not proof that the native write lost. If the
+        // observed state already matches the requested value, retain it for a
+        // transparent reconnect instead of resurrecting the older desired value.
+        const observed = conn.getObservedState();
+        if (configId.trim() === 'reasoning_effort' && observed.currentReasoningEffort === value) {
+          this.desiredEffort = value;
+          this.desiredEffortOptional = false;
+        } else if (configId.trim() === 'model' && observed.currentModelId === value) {
+          this.desiredModel = value;
+        }
+        throw error;
+      }
     } finally {
       this.endExclusiveOperation();
     }
@@ -2276,6 +2340,7 @@ export class QoderAcpSession {
         modeId: this.desiredModeId,
         model: this.desiredModel,
         effort: this.desiredEffort,
+        effortOptional: this.desiredEffortOptional,
         requestTimeoutMs: this.requestTimeoutMs,
         cancelGraceTimeoutMs: this.cancelGraceTimeoutMs,
         maxFrameBytes: this.maxFrameBytes,
