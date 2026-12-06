@@ -1226,7 +1226,7 @@ export const messages: Record<string, string> = {
   'cmd.adopt.success': '📡 已接入 {cliName} · {project} ({pane})',
   'cmd.adopt.resume_success': '↩️ 已恢复 {cliName} 历史会话 · {project} —「{title}」',
   'cmd.adopt.resume_not_found': '⚠️ 该历史会话已不存在或已被占用。',
-  'cmd.adopt.isolated_resume_unavailable': '🛡️ 未在沙盒隔离目录中确认该 AtomCode 会话可恢复，已取消导入，当前会话未改动。宿主目录中的历史不会自动迁移；请先在原终端恢复，或改到未启用沙盒的话题导入。',
+  'cmd.adopt.isolated_resume_unavailable': '🛡️ 未在沙盒隔离目录中确认该 {cliName} 会话可恢复，已取消导入，当前会话未改动。宿主目录中的历史不会自动迁移；请先在原终端恢复，或改到未启用沙盒的话题导入。',
   'cmd.adopt.managed_other_topic': '⚠️ 该 ID 是另一个话题的 Botmux 会话，不能用 /adopt 搬到当前话题。请到原话题点击「恢复会话」，或在本机运行 `botmux resume {id}`。',
   'cmd.resume.none': '⚠️ 这里没有可恢复的已关闭会话。',
   'cmd.resume.lane_unsupported': 'ℹ️ 该会话是并行车道的分身，不能用 /resume 恢复。请在原会话上继续。',

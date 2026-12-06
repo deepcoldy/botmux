@@ -198,6 +198,8 @@ import { clearBridgeTurnJournal } from '../services/bridge-turn-journal.js';
 import { resolveSessionTranscriptPath } from '../services/transcript-resolver.js';
 import { atomcodeResumeTargetExists } from '../services/atomcode-sessions.js';
 import { isolatedAtomcodeHomeForSession } from '../services/atomcode-launch-home.js';
+import { qoderResumeTargetExists } from '../services/qoder-sessions.js';
+import { isolatedQoderHomeForSession } from '../services/qoder-launch-home.js';
 import { coordinationModeIsPrimary } from '../services/durable-coordination-runtime.js';
 import { acquireChatDeletionGuardSync } from '../services/chat-deletion-guard.js';
 import { rehomeReplyTargetState, inheritTurnReplyRouting } from './reply-target.js';
@@ -9328,6 +9330,56 @@ export async function discoverResumableSessionsForBot(
   }
 }
 
+/**
+ * Whether a `/adopt` resume-import target cannot be verified inside the
+ * session's read-isolated CLI home (AtomCode `<BOT_HOME>/atomcode` or Qoder CLI
+ * `<BOT_HOME>/qoder`, or their `assistantMode` owner-scoped equivalents).
+ * Returns `true` when the session redirects CLI data AND the target is not
+ * conclusively resumable inside that isolated root (absent, mismatched cwd, or
+ * inconclusive I/O / symlink — fail closed so durable state is never mutated).
+ */
+export function isIsolatedResumeImportTargetUnavailable(input: {
+  larkAppId: string | undefined;
+  session: DaemonSession['session'];
+  initConfig?: DaemonSession['initConfig'];
+  cliId?: string;
+  botReadIsolation?: boolean;
+  botWrapperCli?: string;
+  sessionDataDir?: string;
+  envSandbox?: string;
+  target: Pick<ResumableSession, 'cliSessionId' | 'cwd'>;
+}): boolean {
+  if (!input.larkAppId) return false;
+  const sessionDataDir = input.sessionDataDir ?? process.env.SESSION_DATA_DIR ?? config.session.dataDir;
+  const common = {
+    larkAppId: input.larkAppId,
+    session: input.session,
+    initConfig: input.initConfig,
+    cliId: input.cliId,
+    botReadIsolation: input.botReadIsolation,
+    botWrapperCli: input.botWrapperCli,
+    sessionDataDir,
+    envSandbox: input.envSandbox,
+  };
+  const isolatedAtomcodeHome = isolatedAtomcodeHomeForSession(common);
+  if (isolatedAtomcodeHome && atomcodeResumeTargetExists({
+    cliSessionId: input.target.cliSessionId,
+    workingDir: input.target.cwd,
+    dataDir: isolatedAtomcodeHome,
+  }) !== true) {
+    return true;
+  }
+  const isolatedQoderHome = isolatedQoderHomeForSession(common);
+  if (isolatedQoderHome && qoderResumeTargetExists({
+    cliSessionId: input.target.cliSessionId,
+    workingDir: input.target.cwd,
+    configDir: isolatedQoderHome,
+  }) !== true) {
+    return true;
+  }
+  return false;
+}
+
 /** Import (resume) a stored session into the current topic: re-spawn the bot's
  *  CLI via `--resume <cliSessionId>` in `cwd`. Mirrors the manual resume path —
  *  the worker owns the CLI (NOT an observe-adopt), so no `adoptedFrom` is set. */
@@ -9361,22 +9413,15 @@ export async function startResumeImportSession(
     }
     const owningAppId = current.larkAppId || larkAppId;
     const botConfig = owningAppId ? getBot(owningAppId).config : undefined;
-    const isolatedHome = owningAppId
-      ? isolatedAtomcodeHomeForSession({
-          larkAppId: owningAppId,
-          session: current.session,
-          initConfig: current.initConfig,
-          cliId: botConfig?.cliId,
-          botReadIsolation: botConfig?.readIsolation,
-          botWrapperCli: botConfig?.wrapperCli,
-          sessionDataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
-        })
-      : undefined;
-    if (isolatedHome && atomcodeResumeTargetExists({
-      cliSessionId: target.cliSessionId,
-      workingDir: target.cwd,
-      dataDir: isolatedHome,
-    }) !== true) {
+    if (isIsolatedResumeImportTargetUnavailable({
+      larkAppId: owningAppId,
+      session: current.session,
+      initConfig: current.initConfig,
+      cliId: botConfig?.cliId,
+      botReadIsolation: botConfig?.readIsolation,
+      botWrapperCli: botConfig?.wrapperCli,
+      target,
+    })) {
       // Discovery scans the host home, but the worker's sandboxed Tier-1 probe
       // can only resume from the isolated home. Refuse BEFORE changing durable
       // state or claiming success; never silently demote an import to fresh.
@@ -9410,7 +9455,10 @@ export async function startResumeImportSession(
     return;
   }
   if (resumed.status === 'isolated_target_unavailable') {
-    await sessionReply(resumed.anchor, t('cmd.adopt.isolated_resume_unavailable', undefined, loc));
+    await sessionReply(
+      resumed.anchor,
+      t('cmd.adopt.isolated_resume_unavailable', { cliName: sessionCliDisplayName(ds) }, loc),
+    );
     return;
   }
   if (resumed.status === 'pending') {

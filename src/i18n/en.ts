@@ -1229,7 +1229,7 @@ export const messages: Record<string, string> = {
   'cmd.adopt.success': '📡 Adopted {cliName} · {project} ({pane})',
   'cmd.adopt.resume_success': '↩️ Resumed {cliName} session · {project} — “{title}”',
   'cmd.adopt.resume_not_found': '⚠️ That past session no longer exists or is already in use.',
-  'cmd.adopt.isolated_resume_unavailable': '🛡️ The AtomCode session could not be confirmed as resumable inside the sandboxed data home. Import was cancelled and the current session is unchanged. Host-only history is not migrated automatically; resume it in the original terminal or import it from a non-sandboxed topic.',
+  'cmd.adopt.isolated_resume_unavailable': '🛡️ The {cliName} session could not be confirmed as resumable inside the sandboxed data home. Import was cancelled and the current session is unchanged. Host-only history is not migrated automatically; resume it in the original terminal or import it from a non-sandboxed topic.',
   'cmd.adopt.managed_other_topic': '⚠️ That ID belongs to a Botmux session in another topic and cannot be moved here with /adopt. Resume it from the original topic, or run `botmux resume {id}` locally.',
   'cmd.resume.none': '⚠️ There is no closed session to resume here.',
   'cmd.resume.lane_unsupported': 'ℹ️ That session is a parallel-lane shadow and cannot be resumed with /resume. Continue in the original session.',

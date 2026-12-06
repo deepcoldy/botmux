@@ -19,7 +19,10 @@ import {
 } from '../src/adapters/cli/qodercli.js';
 import { qoderProjectSlug } from '../src/services/qoder-sessions.js';
 import { QoderAcpSession } from '../src/services/qoder-acp.js';
+import { isIsolatedResumeImportTargetUnavailable } from '../src/core/command-handler.js';
+import type { DaemonSession } from '../src/core/types.js';
 import { resolveAtomcodeAdoptEnv } from '../src/core/session-env-resolve.js';
+import { t } from '../src/i18n/index.js';
 import { collectAdoptCandidates } from '../src/services/adopt-picker.js';
 import { ProgramStatusFramingStream, type ProgramStatusEvent } from '../src/utils/program-status-parser.js';
 import { resolveNodeExecutable, spawnTsScript } from './helpers/ts-runner.js';
@@ -840,5 +843,170 @@ describe('qodercli native ACP fork (forkQoderSession, QoderAcpSession, and qoder
     expect(out).not.toContain('Qoder CLI runner ready');
     expect(parseOsc7501Events(out)).toEqual([]);
     expect(err).toContain('timed out after 250ms');
+  });
+});
+
+describe('qodercli read-isolation /adopt target guard', () => {
+  const LARK_APP_ID = 'cli_qoder_iso_guard';
+  const OWNER_OPEN_ID = 'ou_0123456789abcdef0123456789abcdef';
+
+  function makeQoderSession(overrides: Partial<DaemonSession['session']> = {}): DaemonSession['session'] {
+    return {
+      sessionId: 'sess-qoder-guard',
+      chatId: 'oc_qoder_guard',
+      rootMessageId: 'om_qoder_guard',
+      title: 'Qoder guard',
+      status: 'active',
+      createdAt: new Date().toISOString(),
+      scope: 'thread',
+      chatType: 'group',
+      larkAppId: LARK_APP_ID,
+      workingDir: '/repo',
+      cliId: 'qodercli',
+      ...overrides,
+    } as DaemonSession['session'];
+  }
+
+  it.skipIf(process.platform !== 'linux')(
+    'rejects host-only ~/.qoder targets and accepts targets verified in <BOT_HOME>/qoder',
+    () => {
+      const dataDir = join(root, 'guard-data');
+      const isolatedQoderDir = join(root, 'bots', LARK_APP_ID, 'qoder');
+
+      // Target exists in host configDir (e.g. ~/.qoder), NOT in <BOT_HOME>/qoder.
+      writeQoderJsonl(configDir, qoderProjectSlug(workDir), UUID_1, [
+        { type: 'workspace-directories', directories: [workDir] },
+        { type: 'user', cwd: workDir, message: { role: 'user', content: 'host only' } },
+      ]);
+
+      expect(isIsolatedResumeImportTargetUnavailable({
+        larkAppId: LARK_APP_ID,
+        session: makeQoderSession(),
+        initConfig: { cliId: 'qodercli', readIsolation: true, backendType: 'pty' } as DaemonSession['initConfig'],
+        sessionDataDir: dataDir,
+        envSandbox: '',
+        target: { cliSessionId: UUID_1, cwd: workDir },
+      })).toBe(true);
+
+      // Once present inside <BOT_HOME>/qoder with matching cwd, it passes.
+      writeQoderJsonl(isolatedQoderDir, qoderProjectSlug(workDir), UUID_1, [
+        { type: 'workspace-directories', directories: [workDir] },
+        { type: 'user', cwd: workDir, message: { role: 'user', content: 'isolated ok' } },
+      ]);
+
+      expect(isIsolatedResumeImportTargetUnavailable({
+        larkAppId: LARK_APP_ID,
+        session: makeQoderSession(),
+        initConfig: { cliId: 'qodercli', readIsolation: true, backendType: 'pty' } as DaemonSession['initConfig'],
+        sessionDataDir: dataDir,
+        envSandbox: '',
+        target: { cliSessionId: UUID_1, cwd: workDir },
+      })).toBe(false);
+
+      // Mismatched cwd inside <BOT_HOME>/qoder is rejected.
+      expect(isIsolatedResumeImportTargetUnavailable({
+        larkAppId: LARK_APP_ID,
+        session: makeQoderSession(),
+        initConfig: { cliId: 'qodercli', readIsolation: true, backendType: 'pty' } as DaemonSession['initConfig'],
+        sessionDataDir: dataDir,
+        envSandbox: '',
+        target: { cliSessionId: UUID_1, cwd: otherDir },
+      })).toBe(true);
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'fails closed when <BOT_HOME>/qoder/projects is a symlink to host ~/.qoder/projects',
+    () => {
+      const dataDir = join(root, 'symlink-data');
+      const isolatedQoderDir = join(root, 'bots', LARK_APP_ID, 'qoder');
+      writeQoderJsonl(configDir, qoderProjectSlug(workDir), UUID_2, [
+        { type: 'workspace-directories', directories: [workDir] },
+        { type: 'user', cwd: workDir, message: { role: 'user', content: 'host symlink target' } },
+      ]);
+      mkdirSync(isolatedQoderDir, { recursive: true });
+      symlinkSync(join(configDir, 'projects'), join(isolatedQoderDir, 'projects'));
+
+      expect(isIsolatedResumeImportTargetUnavailable({
+        larkAppId: LARK_APP_ID,
+        session: makeQoderSession(),
+        initConfig: { cliId: 'qodercli', readIsolation: true, backendType: 'pty' } as DaemonSession['initConfig'],
+        sessionDataDir: dataDir,
+        envSandbox: '',
+        target: { cliSessionId: UUID_2, cwd: workDir },
+      })).toBe(true);
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'validates assistantMode against <BOT_HOME>/users/<owner>/qoder only (ignoring host and shared <BOT_HOME>/qoder)',
+    () => {
+      const dataDir = join(root, 'assistant-data');
+      const sharedQoderDir = join(root, 'bots', LARK_APP_ID, 'qoder');
+      const ownerQoderDir = join(root, 'bots', LARK_APP_ID, 'users', OWNER_OPEN_ID, 'qoder');
+
+      // Present in both host configDir and shared <BOT_HOME>/qoder, absent in owner dir.
+      writeQoderJsonl(configDir, qoderProjectSlug(workDir), UUID_3, [
+        { type: 'workspace-directories', directories: [workDir] },
+        { type: 'user', cwd: workDir, message: { role: 'user', content: 'host copy' } },
+      ]);
+      writeQoderJsonl(sharedQoderDir, qoderProjectSlug(workDir), UUID_3, [
+        { type: 'workspace-directories', directories: [workDir] },
+        { type: 'user', cwd: workDir, message: { role: 'user', content: 'shared copy' } },
+      ]);
+      // Present ONLY in owner-scoped dir.
+      writeQoderJsonl(ownerQoderDir, qoderProjectSlug(workDir), UUID_4, [
+        { type: 'workspace-directories', directories: [workDir] },
+        { type: 'user', cwd: workDir, message: { role: 'user', content: 'owner copy' } },
+      ]);
+
+      const assistantSession = makeQoderSession({ assistantOwnerOpenId: OWNER_OPEN_ID });
+      const assistantInit = {
+        cliId: 'qodercli',
+        backendType: 'pty',
+        assistantOwnerOpenId: OWNER_OPEN_ID,
+      } as DaemonSession['initConfig'];
+
+      expect(isIsolatedResumeImportTargetUnavailable({
+        larkAppId: LARK_APP_ID,
+        session: assistantSession,
+        initConfig: assistantInit,
+        sessionDataDir: dataDir,
+        envSandbox: '',
+        target: { cliSessionId: UUID_3, cwd: workDir },
+      })).toBe(true);
+
+      expect(isIsolatedResumeImportTargetUnavailable({
+        larkAppId: LARK_APP_ID,
+        session: assistantSession,
+        initConfig: assistantInit,
+        sessionDataDir: dataDir,
+        envSandbox: '',
+        target: { cliSessionId: UUID_4, cwd: workDir },
+      })).toBe(false);
+    },
+  );
+
+  it('does not block non-isolated qodercli sessions (readIsolation: false)', () => {
+    const dataDir = join(root, 'non-isolated-data');
+
+    expect(isIsolatedResumeImportTargetUnavailable({
+      larkAppId: LARK_APP_ID,
+      session: makeQoderSession({ sandbox: undefined }),
+      initConfig: { cliId: 'qodercli', readIsolation: false, backendType: 'pty' } as DaemonSession['initConfig'],
+      botReadIsolation: false,
+      sessionDataDir: dataDir,
+      envSandbox: '',
+      target: { cliSessionId: UUID_1, cwd: workDir },
+    })).toBe(false);
+  });
+
+  it('interpolates cliName cleanly in isolated_resume_unavailable copy for zh and en', () => {
+    expect(t('cmd.adopt.isolated_resume_unavailable', { cliName: 'Qoder CLI' }, 'zh')).toContain('Qoder CLI');
+    expect(t('cmd.adopt.isolated_resume_unavailable', { cliName: 'Qoder CLI' }, 'zh')).not.toContain('AtomCode');
+    expect(t('cmd.adopt.isolated_resume_unavailable', { cliName: 'Qoder CLI' }, 'en')).toContain('Qoder CLI');
+    expect(t('cmd.adopt.isolated_resume_unavailable', { cliName: 'Qoder CLI' }, 'en')).not.toContain('AtomCode');
+    expect(t('cmd.adopt.isolated_resume_unavailable', { cliName: 'AtomCode' }, 'zh')).toContain('AtomCode');
+    expect(t('cmd.adopt.isolated_resume_unavailable', { cliName: 'AtomCode' }, 'en')).toContain('AtomCode');
   });
 });
