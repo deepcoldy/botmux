@@ -42,7 +42,7 @@
 - setup 加了 `botmux setup --no-open-platform-auto`，明确跳过自动配置；
 - 自动配置失败。
 
-setup 会列出要补的几项和对应链接：开启机器人能力、配置长连接事件订阅、导入权限、配置重定向 URL、创建并发布版本。完整权限清单写在 `~/.botmux/lark-scopes.json`。可用范围选「仅自己可见」，版本一般会自动通过审核。普通消息必需的机器人能力、`im.message.receive_v1`、`card.action.trigger` 和发版检查见上面的清单。
+setup 会列出要补的几项和对应链接：开启机器人能力、配置长连接事件订阅、导入权限、配置重定向 URL、创建并发布版本。完整权限清单写在 `~/.botmux/lark-scopes.json`；Lark 国际版写在 `~/.botmux/lark-scopes.lark.json`，已去掉 Lark 后台批量导入不接受的权限，导入时用这份。可用范围选「仅自己可见」，版本一般会自动通过审核。普通消息必需的机器人能力、`im.message.receive_v1`、`card.action.trigger` 和发版检查见上面的清单。
 
 #### 让 AI 做只读诊断 {#ai-diagnostics}
 
