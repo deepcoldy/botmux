@@ -1411,6 +1411,9 @@ export interface CliAdapter {
     /** The env the CLI will run with (worker env + per-bot env), for adapters
      *  whose session store moves with it (KIMI_CODE_HOME). */
     env?: NodeJS.ProcessEnv;
+    /** True when the session runs inside a full-root COW scratch overlay whose
+     *  transcripts live inside the overlay rather than the host data root. */
+    scratchMode?: boolean;
   }): boolean | undefined;
 
   /** Optional: discover sessions resumable from this CLI's on-disk transcript
@@ -1433,6 +1436,10 @@ export interface CliAdapter {
      *  store scan return only that session and are not bounded by the display
      *  `limit`; the display-cap listing calls omit it. */
     targetId?: string;
+    /** Optional working directory filter for adapters whose store is keyed by project. */
+    workingDir?: string;
+    /** Optional explicit config/data directory override (takes precedence over `env`). */
+    configDir?: string;
   }): Promise<ResumableSession[]>;
 
   /** Optional CLI version command override. Defaults to `[resolvedBin, '--version']`. */

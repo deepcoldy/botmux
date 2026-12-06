@@ -120,6 +120,7 @@ import {
   type SessionsKanbanIcons,
   type SessionsKanbanMove,
 } from './sessions-kanban.js';
+import { SessionSnapshotBadge } from './session-snapshot-badge.js';
 import { SandboxDriftChip } from './session-sandbox-drift-chip.js';
 import { toast } from './toast.js';
 import { confirm } from './confirm-modal.js';
@@ -503,12 +504,15 @@ function StatusBadge(props: { row: any }): React.JSX.Element {
   const waitingNow = useSessionWaitingNow(row.status !== 'closed' && row.waiting != null);
   const tone = sessionTaskTone(row);
   return (
-    <span
-      className={`status status-task-${tone}`}
-      data-restore-failed={row.restoreFailed === true && row.status !== 'closed' ? 'true' : undefined}
-    >
-      {sessionTaskStatusText(row, waitingNow)}
-    </span>
+    <>
+      <span
+        className={`status status-task-${tone}`}
+        data-restore-failed={row.restoreFailed === true && row.status !== 'closed' ? 'true' : undefined}
+      >
+        {sessionTaskStatusText(row, waitingNow)}
+      </span>
+      <SessionSnapshotBadge stale={row.snapshotStale} />
+    </>
   );
 }
 
