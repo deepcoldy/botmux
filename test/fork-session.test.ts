@@ -236,6 +236,20 @@ describe('isForkCapableSession', () => {
     expect(isForkCapableSession(makeSourceDs({ cliId: 'claude-code', sandbox: 'scratch' }))).toBe(true);
   });
 
+  it('refuses Qoder in the scratch COW sandbox (fork child overlay cannot see source transcript)', () => {
+    expect(isForkCapableSession(makeSourceDs({ cliId: 'qodercli', sandbox: 'scratch' }))).toBe(false);
+    // The oncall policy sandbox bind-mounts the Qoder config/auth directory, so
+    // the source JSONL stays visible to the fork child.
+    expect(isForkCapableSession(makeSourceDs({ cliId: 'qodercli', sandbox: true }))).toBe(true);
+    // A machine-wide BOTMUX_SANDBOX=scratch force applies to the fork child too.
+    vi.stubEnv('BOTMUX_SANDBOX', 'scratch');
+    try {
+      expect(isForkCapableSession(makeSourceDs({ cliId: 'qodercli', sandbox: false }))).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('refuses aiden because its adapter has no native fork contract', () => {
     const ds = makeSourceDs({ cliId: 'aiden' });
     expect(isForkCapableSession(ds)).toBe(false);

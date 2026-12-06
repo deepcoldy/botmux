@@ -21177,8 +21177,12 @@ export function isForkCapableSession(ds: DaemonSession): boolean {
   if (!FORK_CAPABLE_CLI_IDS.has(cliId)) return false;
   if (cliId === 'antigravity' && isRemoteBackendSession(ds)) return false;
   // agy writes its fork receipt to --log-file under ~/.gemini; the scratch
-  // overlay keeps that write out of the host path the worker tails.
-  if (cliId === 'antigravity'
+  // overlay keeps that write out of the host path the worker tails. Qoder's
+  // native session/fork reads the source transcript from the source session's
+  // per-session COW upper; the fork child gets a fresh overlay keyed by its own
+  // session id and cannot see those writes, so the fork would fail and the
+  // child would fall back to a blank session. Refuse at the gate like agy.
+  if ((cliId === 'antigravity' || cliId === 'qodercli')
     && sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged) === 'scratch') return false;
   // Shared Codex threads fork on their server, never through terminal CODEX_HOME.
   if (ds.session.existingAppServerEndpoint) {
