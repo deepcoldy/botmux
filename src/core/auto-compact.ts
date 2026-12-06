@@ -514,15 +514,25 @@ export class AutoCompactCoordinator {
     }
     if (state.holdTtlTimer) clearTimeout(state.holdTtlTimer);
     state.attempt = 0;
-    // Once a verification-gated ('settled') hold is active for the SAME owner
-    // generation and episode, a same-episode begin (e.g. a /restart folded
-    // into the upgrade window) must not downgrade it to prompt_ready. A new
-    // episode (consecutive CLI restart) starts with the new release class.
-    const sameEpisode = existingHold?.episodeToken === undefined
+    // The identity of one restart episode is the composite (owner worker
+    // generation, worker-local episode token): episode counters are per worker
+    // process and restart from 0 on a cold refork, so the same numeric token
+    // can occur under DIFFERENT owner generations. The stronger 'settled'
+    // class is inherited only by a begin of the SAME owner generation AND the
+    // SAME episode (e.g. another restore pass of one Codex upgrade, or a folded
+    // begin sharing the episode). A newer generation or a new episode starts
+    // with the new begin's release class. Missing tokens on either side (the
+    // daemon choke begin carries no worker episode) keep tolerant matching
+    // within the same owner.
+    const sameOwnerGeneration = existingHold?.ownerGeneration === undefined
+      || ownerGeneration === undefined
+      || existingHold.ownerGeneration === ownerGeneration;
+    const sameEpisodeToken = existingHold?.episodeToken === undefined
       || episodeToken === undefined
       || existingHold.episodeToken === episodeToken;
+    const sameOwnerEpisode = sameOwnerGeneration && sameEpisodeToken;
     const effectiveReleaseOn: 'prompt_ready' | 'settled' =
-      existingHold?.releaseOn === 'settled' && sameEpisode ? 'settled' : releaseOn;
+      existingHold?.releaseOn === 'settled' && sameOwnerEpisode ? 'settled' : releaseOn;
     state.restartHold = {
       reason, since: this.now(), ownerGeneration, episodeToken, releaseOn: effectiveReleaseOn,
     };

@@ -1032,6 +1032,44 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     expect(h.coordinator.releaseArmHold('s4', 'prompt_ready', 5, 0)).toBe(true);
   });
 
+  it('cross-generation begin reusing a local episode token must not inherit the old settled class (R16 supplemental 6210190627)', () => {
+    const h = makeTeardownHarness();
+    // gen1 Codex upgrade owns a verification-gated hold with worker-local episode 7.
+    h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade', 1, 'settled', 7);
+    // A cold refork / new worker generation restarts its local episode counter
+    // and reuses token 7 for an ordinary restart; the new begin is prompt_ready.
+    h.coordinator.holdArm('s1', 'restart-begin:cli_restart:slash', 2, 'prompt_ready', 7);
+    // The gen2 hold must be an ordinary prompt_ready hold: its ready releases
+    // immediately instead of being forced into the settled class until TTL.
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 2, 7)).toBe(true);
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(1); // debounce armed; hold TTL cleared
+  });
+
+  it('same owner generation and same episode keeps settled strength across repeated begins (restore passes)', () => {
+    const h = makeTeardownHarness();
+    h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade', 1, 'settled', 7);
+    // A later restore pass re-announces the SAME upgrade episode and owner.
+    h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade_restore_pass_2', 1, 'settled', 7);
+    // An intermediate prompt_ready still cannot clear the verification hold.
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1, 7)).toBe(false);
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(1); // hold TTL backstop only
+    // The verified settled edge of the same episode releases.
+    expect(h.coordinator.releaseArmHold('s1', 'settled', 1, 7)).toBe(true);
+  });
+
+  it('same generation but a new episode starts the new release class (folded/new restart)', () => {
+    const h = makeTeardownHarness();
+    h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade', 1, 'settled', 7);
+    // A same-generation restart with a fresh stable episode is a new class.
+    h.coordinator.holdArm('s1', 'restart-begin:cli_restart:recovery', 1, 'prompt_ready', 8);
+    // The old upgrade episode's settled edge no longer matches the new hold mode.
+    expect(h.coordinator.releaseArmHold('s1', 'settled', 1, 7)).toBe(false);
+    // The new episode's prompt_ready releases.
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1, 8)).toBe(true);
+  });
+
   it('stale episode verified settled cannot release the current settled hold (R14 review 6209964262)', () => {
     const h = makeTeardownHarness();
     // Current upgrade episode 11 owns a verification-gated hold.
