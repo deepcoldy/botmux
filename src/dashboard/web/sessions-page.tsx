@@ -2668,8 +2668,7 @@ export function SessionsPage(): React.JSX.Element {
   // 全铺上去既看不过来、又让看板卡顿。手动拖进过某列的休眠会话例外，照旧留在原列。
   // 显式选择会话范围时不再收起，保证胶囊对应的会话可达；列内分页仍限制渲染数量。
   const { kanbanRows, dormantOffBoard } = useMemo(() => {
-    if (viewMode !== 'kanban' || filters.scope === 'dormant'
-      || filters.scope === SESSION_SCOPE_OPEN || filters.scope === SESSION_SCOPE_RESIDENT) {
+    if (viewMode !== 'kanban' || filters.scope !== '') {
       return { kanbanRows: rows, dormantOffBoard: 0 };
     }
     const onBoard: SessionRow[] = [];
@@ -3409,7 +3408,7 @@ export function SessionsPage(): React.JSX.Element {
         </div>
       ) : null}
 
-      <div className="session-runtime-stats" role="group" aria-label={t('sessions.filters.runtimeGroup')}>
+      <div className="session-runtime-stats" role="group" aria-label={t('sessions.filters.runtimeGroup')} aria-live="polite">
         {([
           ['logical', SESSION_SCOPE_OPEN],
           ['resident', SESSION_SCOPE_RESIDENT],

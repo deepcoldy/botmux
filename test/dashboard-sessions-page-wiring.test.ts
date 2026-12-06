@@ -168,6 +168,42 @@ describe('sessions page wiring', () => {
     expect(renderer!.root.findAllByProps({ className: 'sessions-filter-empty' })).toHaveLength(0);
   });
 
+  it('does not apply the kanban default collapse to an explicit "all incl. closed" scope, across view switches', async () => {
+    stubBrowser();
+    const rows = [
+      { sessionId: 'idle', status: 'idle', workerPid: 101, cliId: 'claude', title: 'alpha' },
+      { sessionId: 'work', status: 'working', workerPid: 102, cliId: 'codex', title: 'beta' },
+      { sessionId: 'sleep', status: 'dormant', workerPid: null, cliId: 'codex', title: 'beta' },
+      { sessionId: 'closed', status: 'closed', workerPid: 103, cliId: 'codex', title: 'beta' },
+    ];
+    store.replaceSnapshot(rows, null);
+    await act(async () => { renderer = TestRenderer.create(React.createElement(SessionsPage)); });
+    await act(async () => { await Promise.resolve(); });
+    const scopeMenu = () => renderer!.root.find(node => node.type === DropdownMenu && String(node.props.className).includes('sessions-scope-filter'));
+    const boardIds = () => (kanbanRenders.at(-1)!.rows as Array<{ sessionId: string }>).map(row => row.sessionId).sort();
+    const tableIds = () => renderer!.root.findAll(node => node.type === 'tr' && node.props['data-id']).map(node => node.props['data-id']);
+    const viewButton = (view: string) => renderer!.root.find(node => node.type === 'button' && node.props['data-view'] === view);
+    const allIds = ['closed', 'idle', 'sleep', 'work'];
+
+    // 空 scope 是看板视图默认：无待办的普通空闲与无近期轮次的休眠行按既有规则离板。
+    expect(boardIds()).toEqual(['closed', 'work']);
+
+    // R2 P2 回归：显式选择「全部（含已关闭）」后，看板不得再套用默认收起规则。
+    await act(async () => { scopeMenu().props.onChange(SESSION_SCOPE_ANY); });
+    expect(scopeMenu().props.value).toBe(SESSION_SCOPE_ANY);
+    expect(boardIds()).toEqual(allIds);
+
+    // 表格下显式「全部」四行都在；切回看板后显式 scope 仍然生效、不得重新收起。
+    await act(async () => { viewButton('table').props.onClick(); });
+    expect(tableIds().sort()).toEqual(allIds);
+    await act(async () => { viewButton('kanban').props.onClick(); });
+    expect(scopeMenu().props.value).toBe(SESSION_SCOPE_ANY);
+    expect(boardIds()).toEqual(allIds);
+
+    // 统计容器从 span 改为 button 组后仍保留旧版 aria-live 播报语义。
+    expect(renderer!.root.findByProps({ className: 'session-runtime-stats' }).props['aria-live']).toBe('polite');
+  });
+
   // KanbanCard 的 memo 比较器逐个比较回调引用（卡片多时全量重渲染一次点选阻塞约 2s）。
   // 会话页每次重渲染（每条 SSE、每次 store emit）都必须交出同一组函数，否则 memo 全部失效。
   it('hands the kanban the same callback references across page re-renders', async () => {

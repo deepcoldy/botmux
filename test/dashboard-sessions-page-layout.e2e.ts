@@ -288,6 +288,37 @@ describe('sessions page full-height layout in Chromium', () => {
     } finally { await context.close(); }
   });
 
+  it('keeps every session on the kanban for an explicit "all incl. closed" scope and across the table-to-kanban switch', async () => {
+    const sample = [
+      { ...rows[0], sessionId: 'p2-idle', status: 'idle', workerPid: 101, cliId: 'claude-code', title: 'P2 idle session' },
+      { ...rows[1], sessionId: 'p2-work', status: 'working', workerPid: 102, cliId: 'codex', title: 'P2 work session' },
+      { ...rows[2], sessionId: 'p2-sleep', status: 'dormant', workerPid: null, title: 'P2 sleeping session' },
+      { ...rows[3], sessionId: 'p2-closed', status: 'closed', workerPid: 103, title: 'P2 history session' },
+    ];
+    const { context, page } = await openSessions('kanban', 'none', sample);
+    try {
+      const cards = page.locator('.kanban-card[data-id]');
+      const cardIds = () => cards.evaluateAll(elements => elements.map(el => el.getAttribute('data-id')).sort());
+      // 默认看板（空 scope）保留收起：无待办的空闲行与长期休眠行离板，只剩 working 与 closed。
+      await expect.poll(() => cards.count()).toBe(2);
+      expect(await cardIds()).toEqual(['p2-closed', 'p2-work']);
+
+      // 显式选择「全部（含已关闭）」：看板必须展示全部四条，不再套用默认收起。
+      await page.locator('.sessions-scope-filter .sect-sort-trigger').click();
+      await page.getByRole('option', { name: '全部（含已关闭）', exact: true }).click();
+      await expect.poll(() => cards.count()).toBe(4);
+      expect(await cardIds()).toEqual(['p2-closed', 'p2-idle', 'p2-sleep', 'p2-work']);
+
+      // 表格下显式「全部」四行可见；切回看板后显式 scope 仍不得触发收起。
+      await page.locator('.sessions-view-toggle button').filter({ hasText: '表格' }).click();
+      const tableRows = page.locator('#sessions-table tbody tr[data-id]');
+      await expect.poll(() => tableRows.count()).toBe(4);
+      await page.locator('.sessions-view-toggle button').filter({ hasText: '看板' }).click();
+      await expect.poll(() => cards.count()).toBe(4);
+      expect(await cardIds()).toEqual(['p2-closed', 'p2-idle', 'p2-sleep', 'p2-work']);
+    } finally { await context.close(); }
+  });
+
   for (const view of ['kanban', 'table'] as const) {
     it(`${view} distinguishes cached sessions from fresh sessions`, async () => {
       const sample = [{ ...rows[0], snapshotStale: true }, rows[1]];
