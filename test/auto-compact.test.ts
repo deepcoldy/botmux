@@ -756,6 +756,33 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     vi.advanceTimersByTime(1); // t = 5000ms: original edge is not postponed
     expect(h.trigger).toHaveBeenCalledTimes(1);
   });
+
+  it('fire-time generation fence stops a stale-generation arm from dispatching (transfer backstop)', () => {
+    const h = makeTeardownHarness({ generation: 1, blockers: ['final_delivery_in_flight'] });
+    (h.observation as AutoCompactObservation).readCurrentWorkerGeneration = () => 2;
+
+    h.coordinator.observe(h.observation);
+    vi.advanceTimersByTime(5_000); // the old arm's first check fires
+
+    // The fence blocks before gate evaluation/dispatch and ends the chain.
+    expect(h.trigger).not.toHaveBeenCalled();
+    expect(h.onSkip).toHaveBeenCalledTimes(1);
+    const event = h.onSkip.mock.calls[0][0] as AutoCompactSkipEvent;
+    expect(event.reason).toEqual({ kind: 'generation_superseded', armGeneration: 1, currentGeneration: 2 });
+    expect(event.retryScheduled).toBe(false);
+    expect(formatAutoCompactSkipLog(event)).toContain('worker generation superseded');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not fence when the live generation matches the armed generation', () => {
+    const h = makeTeardownHarness({ generation: 7 });
+    (h.observation as AutoCompactObservation).readCurrentWorkerGeneration = () => 7;
+
+    h.coordinator.observe(h.observation);
+    vi.advanceTimersByTime(5_000);
+    expect(h.trigger).toHaveBeenCalledTimes(1);
+    expect(h.onSkip).not.toHaveBeenCalled();
+  });
 });
 
 describe('auto-compact blocker transient classification', () => {
@@ -1176,14 +1203,23 @@ describe('auto-compact unattended worker write gate', () => {
     // Fire-time blocker projection + one-line skip diagnostics feed the coordinator.
     expect(daemon).toContain('blockers: () => autoCompactBlockers(autoCompactSnapshot(ds))');
     expect(daemon).toContain('formatAutoCompactSkipLog(event)');
-    // Both lifecycle exits tear down via the exiting generation token:
-    // onWorkerExit (dead Node worker) and onCliExit (CLI restart in a live
-    // worker). Generation matching covers stale takeover exits and the
-    // unchanged-generation CLI restart; the call text must exist at both sites.
-    expect(daemon.split('autoCompactCoordinator.cancelArm(ds.session.sessionId, context.workerGeneration)').length - 1).toBe(2);
+    // Four lifecycle boundaries tear down via the exiting/current generation
+    // token with the identical call text: onCliExit (in-worker CLI restart),
+    // onWorkerExit (dead Node worker), onSessionRestartBegin (intentional
+    // /restart that suppresses claude_exit), onTransferDetach (routing
+    // transfer retirement bypasses onWorkerExit).
+    expect(daemon.split('autoCompactCoordinator.cancelArm(ds.session.sessionId, context.workerGeneration)').length - 1).toBe(4);
     // Sweep cleanup matches the suspended worker generation and keeps cooldown.
     expect(daemon).toContain('autoCompactCoordinator.cancelArm(entry.sessionId, entry.workerGeneration)');
-    // Every armed chain records its owning worker generation for that match.
+    // Every armed chain records its owning worker generation for that match,
+    // and each fire reads the live generation for the stale-arm fence.
     expect(daemon).toContain('workerGeneration: ds.workerGeneration');
+    expect(daemon).toContain('readCurrentWorkerGeneration: () => ds.workerGeneration');
+    // The daemon implements the two extra lifecycle hooks.
+    expect(daemon).toContain('onSessionRestartBegin(ds, context)');
+    expect(daemon).toContain('onTransferDetach(ds, context)');
+    // worker-pool invokes those hooks at the shared choke points.
+    expect(workerPool).toContain('callbacks?.onSessionRestartBegin?.(');
+    expect(workerPool).toContain('callbacks?.onTransferDetach?.(');
   });
 });

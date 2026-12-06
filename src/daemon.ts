@@ -7762,6 +7762,7 @@ function observeAutoCompact(ds: DaemonSession, status: string): void {
     sessionId: ds.session.sessionId,
     idle: status === 'idle',
     workerGeneration: ds.workerGeneration,
+    readCurrentWorkerGeneration: () => ds.workerGeneration,
     threshold: autoCompactThreshold(),
     readThreshold: autoCompactThreshold,
     readPercent: () => autoCompactPercent(ds),
@@ -39342,6 +39343,20 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           + `session=${context.sessionId.slice(0, 8)} generation=${context.workerGeneration}`,
         );
       }
+    },
+    onSessionRestartBegin(ds, context) {
+      // Intentional in-worker restart (/restart, crash/model/effort/config
+      // restart) keeps workerGeneration and suppresses claude_exit, so neither
+      // exit teardown runs. Drop the old CLI's pending compact arm at the
+      // shared restart choke point by current generation; cooldown preserved.
+      autoCompactCoordinator.cancelArm(ds.session.sessionId, context.workerGeneration);
+    },
+    onTransferDetach(ds, context) {
+      // Routing transfer retirement bypasses onWorkerExit and persistent detach
+      // needs no claude_exit. Tear down the detached generation's arm by token;
+      // a replacement that already re-armed under a new generation is kept by
+      // the mismatch check.
+      autoCompactCoordinator.cancelArm(ds.session.sessionId, context.workerGeneration);
     },
     onWorkerExit(ds, context) {
       ds.messageListenerCompletedTurnId = undefined;

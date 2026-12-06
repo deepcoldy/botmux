@@ -58,6 +58,10 @@ export interface AutoCompactObservation {
    *  decision. The daemon always supplies it; callers using only the boolean
    *  {@link eligible} keep the original one-shot semantics. */
   blockers?: () => readonly AutoCompactBlocker[];
+  /** Live worker generation read at each fire. When the armed generation
+   *  (`state.generation`) differs, the stale arm is fenced off instead of
+   *  evaluating the new generation's live gate. */
+  readCurrentWorkerGeneration?: () => number | undefined;
   trigger: (threshold: number) => boolean;
   onError?: (error: unknown) => void;
   /** Invoked for every fire-time miss with the classified reason. The retry
@@ -182,7 +186,10 @@ export type AutoCompactSkipReason =
   | { kind: 'blocked'; blockers: AutoCompactBlocker[] }
   /** Boolean-only {@link AutoCompactObservation.eligible} contract without a
    *  blocker projection: the coordinator cannot classify it for retry. */
-  | { kind: 'gate_closed' };
+  | { kind: 'gate_closed' }
+  /** The arm's worker generation was superseded by a lifecycle transition whose
+   *  teardown hook was missed (defense-in-depth fence at fire time). */
+  | { kind: 'generation_superseded'; armGeneration: number; currentGeneration: number };
 
 /** One fire-time miss reported to the producer for diagnostics. */
 export interface AutoCompactSkipEvent {
@@ -266,6 +273,9 @@ export function formatAutoCompactSkipLog(event: AutoCompactSkipEvent): string {
       break;
     case 'gate_closed':
       detail = 'eligibility gate closed';
+      break;
+    case 'generation_superseded':
+      detail = `worker generation superseded (arm gen ${reason.armGeneration} -> current gen ${reason.currentGeneration})`;
       break;
   }
   let tail: string;
@@ -487,6 +497,27 @@ export class AutoCompactCoordinator {
     const attempt = state.attempt;
     const maxAttempts = 1 + this.retry.maxRetries;
     try {
+      // Defense-in-depth generation fence: if this arm was armed by a worker
+      // generation that has since been replaced through a lifecycle entry whose
+      // teardown hook was missed (e.g. routing transfer), do not evaluate the
+      // new generation's live gate or dispatch on the old arm. End the chain
+      // without rescheduling; the new generation's own observations arm it.
+      const currentGeneration = input.readCurrentWorkerGeneration?.();
+      if (state.generation !== undefined
+        && currentGeneration !== undefined
+        && currentGeneration !== state.generation) {
+        input.onSkip?.({
+          attempt,
+          maxAttempts,
+          reason: {
+            kind: 'generation_superseded',
+            armGeneration: state.generation,
+            currentGeneration,
+          },
+          retryScheduled: false,
+        });
+        return;
+      }
       const evaluation = evaluateAutoCompactFire({
         threshold: input.readThreshold(),
         percent: input.readPercent(),

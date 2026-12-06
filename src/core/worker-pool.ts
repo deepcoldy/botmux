@@ -2033,6 +2033,23 @@ export interface WorkerPoolCallbacks {
     ds: DaemonSession,
     context: { sessionId: string; workerGeneration: number; code: number | null; signal: string | null },
   ) => void | Promise<void>;
+  /** An intentional in-worker restart (`/restart`, crash recovery, model/effort
+   *  /config restart) is about to execute at the shared requestSessionRestart
+   *  choke point. The worker suppresses `claude_exit` on this path and the Node
+   *  worker generation is unchanged, so exit-callback teardown would not run;
+   *  the daemon drops stale maintenance arms here by current generation. */
+  onSessionRestartBegin?: (
+    ds: DaemonSession,
+    context: { workerGeneration: number | undefined; source?: string },
+  ) => void;
+  /** A routing transfer is detaching the old worker (`detachWorkerForTransfer`
+   *  marks transfer retirement, so its exit bypasses `onWorkerExit` and a
+   *  persistent detach needs no `claude_exit`). Token is the detached worker's
+   *  generation; the daemon tears the old arm down by generation match. */
+  onTransferDetach?: (
+    ds: DaemonSession,
+    context: { workerGeneration: number | undefined },
+  ) => void;
   /** Boot recovery worker confirms its old persistent CLI was fenced before
    * receiver delivery endpoints may accept a replay. */
   onReceiverResetReady?: (
@@ -11566,6 +11583,12 @@ export async function detachWorkerForTransfer(
     return true;
   }
 
+  try {
+    callbacks?.onTransferDetach?.(ds, { workerGeneration: ds.workerGeneration });
+  } catch (hookError) {
+    logger.warn(`[${tag(ds)}] transfer-detach lifecycle hook failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
+  }
+
   const requestId = randomUUID();
   transferRetiringWorkers.add(w);
   let acked = false;
@@ -12259,6 +12282,11 @@ export function requestSessionRestart(
     const execute = (): void => {
     const controller = controllerForSession(ds);
     if (controller && controller.operation()?.operationId !== attemptId) return;
+    try {
+      callbacks?.onSessionRestartBegin?.(ds, { workerGeneration: ds.workerGeneration, source: observer.source });
+    } catch (hookError) {
+      logger.warn(`[${tag(ds)}] restart-begin lifecycle hook failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
+    }
     try {
       if (ds.worker && !ds.worker.killed) {
         const previousSessionModel = ds.session.model;
