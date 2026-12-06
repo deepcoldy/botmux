@@ -454,11 +454,14 @@ function statIdentity(path: string | null, io: LiveServerTmuxPathIo): string {
 function serverPidStillMatches(hit: CachedLiveShim, io: LiveServerTmuxPathIo): boolean {
   if (hit.serverPid === undefined) return true;
   const nowTicks = io.processStartTicks(hit.serverPid);
-  if (nowTicks === null) return false;
-  if (hit.serverStartTicks !== undefined && hit.serverStartTicks !== null && nowTicks !== hit.serverStartTicks) {
-    return false;
-  }
-  return true;
+  // Cache-hit identity is strict too: a recycled PID can keep the same numeric
+  // pid (and exe path) with a new starttime. Identity is established only when
+  // BOTH the cached and current start ticks are known and equal; an unknown
+  // tick on either side is a wildcard that must fail closed to a full
+  // re-resolve (listener census + tombstone reset) instead of reusing a shim
+  // that may belong to the previous generation.
+  if (hit.serverStartTicks == null || nowTicks == null) return false;
+  return nowTicks === hit.serverStartTicks;
 }
 
 /**

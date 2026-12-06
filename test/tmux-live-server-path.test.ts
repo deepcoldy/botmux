@@ -394,11 +394,16 @@ describe('liveServerTmuxBinDirIfNewer & tmuxEnv protocol-skew protection', () =>
       spawnSync(realTmux, ['-S', sockPath, 'kill-server'], { stdio: 'ignore' });
       // The displaced orphan holds the unlinked socket inode and is unreachable
       // via the path. Signal it ONLY if it is still the exact generation this
-      // test spawned (same starttime + tmux exe); a recycled PID is left alone
-      // (its `sleep 30` session bounds any residue).
+      // test spawned: both start-time fingerprints must be known (non-null) and
+      // equal, and the exe must be tmux. A null===null read failure must NOT
+      // count as a match; a recycled PID is left alone (its `sleep 30` session
+      // bounds any residue).
       let sameGeneration = false;
       try {
-        sameGeneration = readLinuxProcStartTicks(orphanPid) === orphanTicks
+        const currentTicks = readLinuxProcStartTicks(orphanPid);
+        sameGeneration = orphanTicks !== null
+          && currentTicks !== null
+          && currentTicks === orphanTicks
           && basename(readlinkSync(`/proc/${orphanPid}/exe`)) === 'tmux';
       } catch { sameGeneration = false; }
       if (sameGeneration) {
@@ -741,7 +746,10 @@ describe('liveServerTmuxBinDirIfNewer & tmuxEnv protocol-skew protection', () =>
     const sysBin = join(root, 'sys-bin-matrix');
     makeFakeTmux(sysBin, '3.3a');
     const condaTmux = makeFakeTmux(join(root, 'conda-bin-matrix'), '3.6a', 'python');
-    const newerClient = makeFakeTmux(join(root, 'newer-client-matrix'), '3.7a');
+    // PATH entries are directories: create the 3.7a client in its own bin dir
+    // and put that DIRECTORY on the search path (not the tmux file itself).
+    const newerClientDir = join(root, 'newer-client-matrix');
+    makeFakeTmux(newerClientDir, '3.7a');
     const otherExe = makeFakeTmux(join(root, 'other-server-matrix'), '3.6a');
     const selfPid = process.pid;
 
@@ -765,7 +773,7 @@ describe('liveServerTmuxBinDirIfNewer & tmuxEnv protocol-skew protection', () =>
       { name: 'startTicks mismatch (recycled pid)', refresh: id => { id.ticks = 200; } },
       { name: 'exe mismatch', refresh: id => { id.exe = otherExe; } },
       { name: 'symlink invalid', refresh: () => { /* link corrupted after seed */ }, corruptLink: true },
-      { name: 'state key changed (newer client PATH)', refresh: () => { /* path changes */ }, searchPath: `${newerClient}:/bin` },
+      { name: 'state key changed (newer client PATH)', refresh: () => { /* path changes */ }, searchPath: `${newerClientDir}:/bin` },
     ];
 
     for (const c of cases) {
@@ -815,6 +823,71 @@ describe('liveServerTmuxBinDirIfNewer & tmuxEnv protocol-skew protection', () =>
       probeOk = false;
       const result = call(c.searchPath ?? seedPath);
       expect(result, `preserve must be rejected for ${c.name}`).toBeUndefined();
+    }
+  });
+
+  it('revalidates identity on a TTL cache hit when start ticks differ or are unknown (PID reuse)', async () => {
+    const { sockRoot, sockPath } = setupSocketRoot();
+    await bindUnixSocket(sockPath);
+
+    const sysBin = join(root, 'sys-bin-hit');
+    makeFakeTmux(sysBin, '3.3a');
+    const condaTmux = makeFakeTmux(join(root, 'conda-bin-hit'), '3.6a');
+    const selfPid = process.pid;
+
+    // Inside the positive TTL, a recycled PID can keep the same numeric pid and
+    // exe path while the starttime changes; an unknown tick on either side is
+    // a wildcard. The cache-hit identity check must fail closed and re-resolve
+    // the listener (which re-runs tombstone reset), never reuse the stale shim.
+    const subCases = [
+      { name: 'ticks mismatch', seedTicks: 100 as number | null, hitTicks: 200 as number | null, thirdResolves: 2 },
+      { name: 'cached startTicks unknown', seedTicks: null, hitTicks: 200, thirdResolves: 2 },
+      { name: 'current startTicks unknown', seedTicks: 100, hitTicks: null, thirdResolves: 3 },
+    ];
+
+    for (const sc of subCases) {
+      resetLiveServerTmuxPathCacheForTests();
+      let now = 0;
+      let phase: 'seed' | 'hit' = 'seed';
+      let resolverCalls = 0;
+      const io = {
+        platform: 'linux' as const,
+        uid: () => uid,
+        now: () => now,
+        processStartTicks: () => (phase === 'seed' ? sc.seedTicks : sc.hitTicks),
+        resolveSocketServerPidAndExe: () => {
+          resolverCalls++;
+          const ticks = phase === 'seed' ? sc.seedTicks : sc.hitTicks;
+          return { pid: selfPid, exe: condaTmux, startTicks: ticks };
+        },
+        readTmuxRelease: (binPath: string) => (binPath === condaTmux ? '3.6a' : '3.3a'),
+      };
+      const pathValue = `${sysBin}:/bin`;
+      const call = () => liveServerTmuxBinDirIfNewer(
+        pathValue,
+        { TMUX_TMPDIR: sockRoot, PATH: pathValue },
+        { allowInFenceForTests: true, io },
+      );
+
+      // Seed: positive shim built and cached (listener resolved once).
+      const seeded = call();
+      expect(seeded, `seed ${sc.name}`).toBeDefined();
+      expect(resolverCalls).toBe(1);
+
+      // Second call INSIDE the 30s TTL with the recycled/unknown identity:
+      // the strict hit check must reject the cache and re-resolve (call #2).
+      phase = 'hit';
+      now = 1_000;
+      const second = call();
+      expect(second, `re-resolve ${sc.name}`).toBeDefined();
+      expect(resolverCalls, `listener re-resolved on TTL hit for ${sc.name}`).toBe(2);
+
+      // Third call: matching known ticks are served from cache; an unknown
+      // current tick keeps failing closed and re-resolving.
+      now = 2_000;
+      const third = call();
+      expect(third).toBeDefined();
+      expect(resolverCalls, `third-call resolution count for ${sc.name}`).toBe(sc.thirdResolves);
     }
   });
 });
