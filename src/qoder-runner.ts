@@ -416,22 +416,37 @@ async function drain(): Promise<void> {
   }
 }
 
-function parseOptionalTurnId(value: Record<string, unknown>): string | undefined {
-  if (typeof value.turnId === 'string' && value.turnId.trim()) return value.turnId;
-  if (typeof value.replyTurnId === 'string' && value.replyTurnId.trim()) return value.replyTurnId;
+/** Upper bound for a frame turn identity, mirrored from the worker-side Qoder
+ *  marker validator (`QODER_COT_LIMITS.turnIdChars`). */
+const FRAME_TURN_ID_MAX_CHARS = 256;
+
+/** Parse the frame turn identity that is echoed onto every CoT/final marker so
+ *  the worker can attribute markers to the exact botmux turn. An absent field
+ *  stays optional (runner-direct / legacy frames). A present-but-malformed
+ *  value is a protocol violation: throw so `receiveLine` rejects the whole
+ *  frame. Coercing it to undefined would strip the identity from the emitted
+ *  markers, and the worker attributes identity-less markers to the active
+ *  turn fail-open (a malformed frame could settle the current legitimate turn). */
+function parseFrameTurnId(value: Record<string, unknown>): string | undefined {
+  for (const key of ['turnId', 'replyTurnId'] as const) {
+    if (!Object.hasOwn(value, key)) continue;
+    const raw = value[key];
+    if (typeof raw !== 'string' || raw.trim().length === 0 || raw.length > FRAME_TURN_ID_MAX_CHARS) {
+      throw new Error(`invalid frame ${key}`);
+    }
+    return raw;
+  }
   return undefined;
 }
 
-function parseOptionalDispatchAttempt(value: Record<string, unknown>): number | undefined {
-  if (typeof value.dispatchAttempt === 'number'
-    && Number.isSafeInteger(value.dispatchAttempt)
-    && value.dispatchAttempt >= 0) {
-    return value.dispatchAttempt;
-  }
-  if (typeof value.replyDispatchAttempt === 'number'
-    && Number.isSafeInteger(value.replyDispatchAttempt)
-    && value.replyDispatchAttempt >= 0) {
-    return value.replyDispatchAttempt;
+function parseFrameDispatchAttempt(value: Record<string, unknown>): number | undefined {
+  for (const key of ['dispatchAttempt', 'replyDispatchAttempt'] as const) {
+    if (!Object.hasOwn(value, key)) continue;
+    const raw = value[key];
+    if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) {
+      throw new Error(`invalid frame ${key}`);
+    }
+    return raw;
   }
   return undefined;
 }
@@ -476,8 +491,8 @@ function receiveLine(line: string): void {
     const value: unknown = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid frame');
     const frame = value as Record<string, unknown>;
-    const turnId = parseOptionalTurnId(frame);
-    const dispatchAttempt = parseOptionalDispatchAttempt(frame);
+    const turnId = parseFrameTurnId(frame);
+    const dispatchAttempt = parseFrameDispatchAttempt(frame);
 
     if (frame.type === 'interrupt') {
       cancelActiveTurn();

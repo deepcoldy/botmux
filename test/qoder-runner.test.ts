@@ -876,10 +876,17 @@ describe('qoder-runner', () => {
   });
 
   it('fences CoT on turn_budget_exhausted without flushing unclosed tool results or buffered thoughts', async () => {
-    const r = startRunner(['--turn-timeout-ms', '150']);
+    // A 2s budget (instead of 150ms) lets the fixture's immediate CoT updates
+    // land before the budget fires; the positive wait below proves CoT existed
+    // so the negative assertions cannot pass on a turn that produced nothing.
+    const r = startRunner(['--turn-timeout-ms', '2000']);
     await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
 
     r.sendFrame({ type: 'prompt', text: 'hang-with-cot', turnId: 'turn-budget-cot', dispatchAttempt: 1 });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(
+      m => m.kind === 'cot' && m.payload.turnId === 'turn-budget-cot'
+        && m.payload.entries?.some((e: Record<string, unknown>) => e.kind === 'tool_call' && e.id === 'tc-hang'),
+    ));
     await waitFor(() => parseOsc777Markers(r.h.stdout).some(
       m => m.kind === 'final' && m.payload.turnId === 'turn-budget-cot' && m.payload.errorCode === 'turn_budget_exhausted',
     ));
@@ -892,11 +899,11 @@ describe('qoder-runner', () => {
     expect(JSON.stringify(budgetCotEntries)).not.toContain('未到边界的尾部思考');
   });
 
-  it('keeps CoT clean across /compact and strips invalid whitespace turnId / negative dispatchAttempt from cot envelopes', async () => {
+  it('keeps CoT clean across /compact and rejects frames with present-but-invalid identity fail-closed', async () => {
     const r = startRunner();
     await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
 
-    // Run a CoT-rich turn, then /compact, then another CoT-rich turn.
+    // Run a CoT-rich turn, then /compact; the compact turn carries no CoT.
     r.sendFrame({ type: 'prompt', text: 'cot-rich', turnId: 'turn-before-compact', dispatchAttempt: 1 });
     await waitFor(() => parseOsc777Markers(r.h.stdout).some(
       m => m.kind === 'final' && m.payload.turnId === 'turn-before-compact',
@@ -910,15 +917,37 @@ describe('qoder-runner', () => {
       .filter(m => m.kind === 'cot' && m.payload.turnId === 'compact-1');
     expect(compactCot).toHaveLength(0);
 
-    // Whitespace turnId and negative dispatchAttempt must be omitted so CoT markers stay valid.
+    const finalsBeforeMalformed = parseOsc777Markers(r.h.stdout).filter(m => m.kind === 'final').length;
+
+    // Present-but-invalid identity is a protocol violation: the whole frame is
+    // rejected at the frame boundary (no queued turn, no CoT/final) instead of
+    // stripping the identity and letting the worker attribute identity-less
+    // markers to the active legitimate turn. One frame has a blank turnId plus
+    // negative attempt; the other has a valid turnId but negative attempt.
     r.sendFrame({ type: 'prompt', text: 'cot-rich', turnId: '   ', dispatchAttempt: -1 });
-    await waitFor(() => parseOsc777Markers(r.h.stdout).filter(m => m.kind === 'final').length >= 3);
-    const untaggedCot = parseOsc777Markers(r.h.stdout)
-      .filter(m => m.kind === 'cot' && m.payload.turnId === undefined);
-    expect(untaggedCot.length).toBeGreaterThan(0);
-    for (const marker of untaggedCot) {
-      expect(marker.payload.dispatchAttempt).toBeUndefined();
-      expect(marker.payload.turnId).toBeUndefined();
-    }
+    r.sendFrame({ type: 'prompt', text: 'cot-rich', turnId: 'turn-bad-attempt', dispatchAttempt: -1 });
+    await waitFor(() => {
+      const diagnostics = r.h.stdout.match(/\[Qoder CLI\] invalid input frame/g);
+      return (diagnostics?.length ?? 0) >= 2;
+    });
+    // Give a wrongly-queued turn time to emit markers if the guard is absent.
+    await new Promise(resolve => setTimeout(resolve, 600));
+
+    const markersAfterMalformed = parseOsc777Markers(r.h.stdout);
+    expect(markersAfterMalformed.filter(m => m.kind === 'final')).toHaveLength(finalsBeforeMalformed);
+    expect(markersAfterMalformed.some(m => m.kind === 'cot' && m.payload.turnId === undefined)).toBe(false);
+    expect(markersAfterMalformed.some(m => m.kind === 'final' && m.payload.turnId === undefined)).toBe(false);
+
+    // The runner stays healthy after rejecting malformed frames: a valid turn
+    // streams CoT and settles with its identity intact.
+    r.sendFrame({ type: 'prompt', text: 'cot-rich', turnId: 'turn-after-malformed', dispatchAttempt: 1 });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(
+      m => m.kind === 'final' && m.payload.turnId === 'turn-after-malformed',
+    ));
+    const recoveryCot = parseOsc777Markers(r.h.stdout)
+      .filter(m => m.kind === 'cot' && m.payload.turnId === 'turn-after-malformed')
+      .flatMap(m => m.payload.entries as Array<Record<string, unknown>>);
+    expect(recoveryCot.some(e => e.kind === 'tool_call' && e.id === 'tc-edit-1')).toBe(true);
+    expect(recoveryCot.some(e => e.kind === 'tool_result' && e.result === 'edit src/app.ts (+1/-1)')).toBe(true);
   });
 });
