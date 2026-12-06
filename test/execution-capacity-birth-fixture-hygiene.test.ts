@@ -1,0 +1,114 @@
+import './helpers/require-fenced-data-dir.js';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { describe, expect, it } from 'vitest';
+import { resolveNodeExecutable } from './helpers/ts-runner.js';
+
+function descendants(root: string): string[] {
+  if (!existsSync(root)) return [];
+  return readdirSync(root, { withFileTypes: true }).flatMap(entry => {
+    const path = join(root, entry.name);
+    return entry.isDirectory() ? [path, ...descendants(path)] : [];
+  });
+}
+function exercise(options: { archive?: boolean; failFinish?: boolean }) {
+  const owned = mkdtempSync(join(tmpdir(), 'birth-fixture-hygiene-'));
+  const source = process.cwd(), cwd = join(owned, 'repo'), data = join(owned, 'data'), archive = join(owned, 'evidence');
+  mkdirSync(cwd); mkdirSync(data); mkdirSync(archive);
+  try {
+    // Only this temporary cwd can be polluted by the old fixture. Source and
+    // dependencies stay read-only; Git metadata is a private copy, not a link.
+    for (const name of ['src', 'test', 'scripts', 'node_modules']) symlinkSync(join(source, name), join(cwd, name), 'dir');
+    for (const name of ['package.json', 'vitest.config.ts', 'tsconfig.json', 'tsconfig.typecheck.json']) {
+      if (existsSync(join(source, name))) symlinkSync(join(source, name), join(cwd, name));
+    }
+    if (existsSync(join(source, '.git'))) cpSync(join(source, '.git'), join(cwd, '.git'), { recursive: true });
+    const env: NodeJS.ProcessEnv = { ...process.env, BOTMUX_NO_CLAIM: '1', SESSION_DATA_DIR: data };
+    delete env.BIRTH_DIAGNOSTIC_EVIDENCE;
+    if (options.archive) env.BIRTH_DIAGNOSTIC_EVIDENCE = archive;
+    delete env.BIRTH_FIXTURE_FAIL_FINISH;
+    if (options.failFinish) env.BIRTH_FIXTURE_FAIL_FINISH = '1';
+    const verification = join(owned, 'cleanup-verification.json');
+    const verifySetup = join(cwd, 'hygiene-verify.ts');
+    writeFileSync(verifySetup, `import { afterAll, expect } from 'vitest';
+import { existsSync, readdirSync, writeFileSync } from 'node:fs';
+const actualRoot = process.env.SESSION_DATA_DIR!;
+afterAll(() => {
+  const rootPresentBeforeWrapperCleanup = existsSync(actualRoot);
+  const leftover = rootPresentBeforeWrapperCleanup ? readdirSync(actualRoot).filter(name => name.startsWith('birth-correlation-')) : [];
+  writeFileSync(${JSON.stringify(verification)}, JSON.stringify({ actualRoot, rootPresentBeforeWrapperCleanup, leftover }));
+  expect(rootPresentBeforeWrapperCleanup, 'observe inside the live native child, before fenced-run removes its home').toBe(true);
+  expect(leftover, 'each joined receiver fixture cleans its own directory before the child runner exits').toEqual([]);
+});\n`);
+    const verifyConfig = join(cwd, 'hygiene.config.ts');
+    // Vitest 4.1 has no setupFiles CLI flag. Preserve the actual unit project's
+    // complete config and both fences; append only an observational afterAll.
+    writeFileSync(verifyConfig, `import original from ${JSON.stringify(join(source, 'vitest.config.ts'))};
+const projects = original.test!.projects!.map((project: any) => {
+  if (project.test?.name !== 'unit') return project;
+  if (!project.test.setupFiles.includes('./test/unit-setup.ts') || !project.test.setupFiles.includes('./test/tmux-fence-setup.ts')) throw new Error('original unit fences missing');
+  return { ...project, test: { ...project.test, setupFiles: [...project.test.setupFiles, ${JSON.stringify(verifySetup)}], sequence: { ...project.test.sequence, hooks: 'stack' } } };
+});
+export default { ...original, test: { ...original.test, projects } };\n`);
+    const output = join(owned, 'native.json');
+    // This nested command is explicitly Vitest, not a Bun-native test. Under an
+    // outer bun test, process.execPath would incorrectly select Bun again.
+    const vitestNode = resolveNodeExecutable();
+    if (!vitestNode) throw new Error('node not found on PATH for nested Vitest fixture');
+    const args = [join(source, 'scripts/fenced-run.ts'), '--', vitestNode, join(source, 'node_modules/vitest/vitest.mjs'),
+      'run', '--project', 'unit', '--root', cwd, '--config', verifyConfig,
+      'test/execution-capacity-birth-correlation.test.ts', '-t', 'CONTROL genuine receiver-native human births',
+      '--reporter=json', `--outputFile=${output}`];
+    const started = Date.now();
+    // Nested Vitest starts a real receiver and joins every child. Under a full
+    // CI shard the normal cases crossed the old 45s line by <1s while the fault
+    // control completed at 44.5s; keep a real but comfortable process bound.
+    const observed = spawnSync('bun', args, { cwd, env, timeout: 90000, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+    const proof = process.env.ORDINARY_CAPACITY_EVIDENCE;
+    if (proof) {
+      const directory = join(proof, 'hygiene-nested', options.failFinish ? 'failure' : options.archive ? 'archive' : 'default');
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(join(directory, 'receipt.json'), JSON.stringify({ cwd, argv: args, started, ended: Date.now(),
+        exit: observed.status, signal: observed.signal, error: observed.error?.message, canonicalFenceWrapper: true,
+        sourceSha256: createHash('sha256').update(readFileSync(join(source, 'test/execution-capacity-birth-correlation.test.ts'))).digest('hex') }));
+      writeFileSync(join(directory, 'stdout'), observed.stdout ?? ''); writeFileSync(join(directory, 'stderr'), observed.stderr ?? '');
+      if (existsSync(output)) cpSync(output, join(directory, 'native.json'));
+      if (existsSync(verification)) cpSync(verification, join(directory, 'cleanup-verification.json'));
+      if (options.archive) cpSync(archive, join(directory, 'explicit-evidence'), { recursive: true });
+    }
+    if (observed.error) {
+      throw new Error(`nested receiver runner failed: ${observed.error.message}\nstdout:\n${observed.stdout ?? ''}\nstderr:\n${observed.stderr ?? ''}`, { cause: observed.error });
+    }
+    if (observed.signal || observed.status === null) throw new Error('nested native fixture did not reach a terminal exit');
+    const exit = observed.status;
+    expect(existsSync(output), 'the real correlation fixture must run and emit native JSON').toBe(true);
+    const native = JSON.parse(readFileSync(output, 'utf8'));
+    const nestedFailures = native.testResults.flatMap((suite: any) => suite.assertionResults ?? [])
+      .flatMap((test: any) => test.failureMessages ?? []).join('\n');
+    const nestedDiagnostics = `nested failures:\n${nestedFailures}\nstdout:\n${observed.stdout ?? ''}\nstderr:\n${observed.stderr ?? ''}`;
+    expect(native.numPassedTests + native.numFailedTests, nestedDiagnostics).toBe(1);
+    if (options.failFinish) {
+      expect(exit).not.toBe(0); expect(native.numFailedTests, 'the intended finish fault must actually hit').toBe(1);
+      expect(native.testResults.flatMap((suite: any) => suite.assertionResults).flatMap((test: any) => test.failureMessages ?? []).join('\n'))
+        .toContain('synthetic-birth-fixture-finish-failure');
+    } else { expect(exit, nestedDiagnostics).toBe(0); expect(native.numPassedTests, nestedDiagnostics).toBe(1); }
+    expect(existsSync(join(cwd, 'probe-data')), 'default fixture data must never be created in cwd').toBe(false);
+    expect(existsSync(verification), 'native child observes cleanup before the wrapper removes its home').toBe(true);
+    const cleanup = JSON.parse(readFileSync(verification, 'utf8'));
+    expect(cleanup.rootPresentBeforeWrapperCleanup).toBe(true); expect(cleanup.leftover).toEqual([]);
+    const archived = descendants(archive).filter(path => /\/archives\/birth-correlation-[^/]+$/.test(path));
+    if (options.archive) {
+      expect(archived).toHaveLength(1);
+      expect(descendants(archived[0]).some(path => existsSync(join(path, 'sessions.db'))), 'explicit evidence keeps the actual receiver SQLite archive').toBe(true);
+    } else expect(archived).toEqual([]);
+  } finally { rmSync(owned, { recursive: true, force: true }); }
+}
+
+describe('birth correlation fixture ownership and cleanup', () => {
+  it('default real receiver lifecycle leaves no cwd or owned temporary data', () => exercise({}), 120000);
+  it('explicit evidence archives the actual receiver data without retaining its working directory', () => exercise({ archive: true }), 120000);
+  it('a real finish failure still joins the receiver and cleans only its owned temporary data', () => exercise({ failFinish: true }), 120000);
+});

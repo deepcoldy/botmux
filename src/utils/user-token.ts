@@ -27,11 +27,12 @@ import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { logger } from './logger.js';
 import { withFileLockSync } from './file-lock.js';
-import { type Brand, larkHosts } from '../im/lark/lark-hosts.js';
+import { type Brand, larkHosts } from '../im/lark/lark-runtime-hosts.js';
 import { readGlobalConfig } from '../global-config.js';
 import { t } from '../i18n/index.js';
 import { type AppVersionReviewLookup, lookupAppVersionReview, reviewHoldsScopes } from './lark-app-version.js';
 import { ON_DEMAND_USER_SCOPES, RESOURCE_DOWNLOAD_OAUTH_SCOPES } from './lark-scope-catalog.js';
+import { isUsableOpenId } from './open-id.js';
 
 // ─── Token paths ──────────────────────────────────────────────────────────────
 
@@ -41,13 +42,11 @@ const PENDING_DIR = join(TOKEN_DIR, 'oauth-pending');
 const LEGACY_TOKEN_PATH = join(TOKEN_DIR, 'user-token.json');
 const BUFFER_MS = 60_000; // 60s safety margin before expiry
 
-/** open_id 形状校验。用于文件名拼接，必须先过滤掉路径分隔符等字符 —— 一个
- *  `../` 的 openId 会让 token 写到 TOKEN_DIR 之外。 */
-const OPEN_ID_RE = /^[A-Za-z0-9_-]{1,120}$/;
-
-export function isUsableOpenId(openId: string | undefined): openId is string {
-  return typeof openId === 'string' && OPEN_ID_RE.test(openId);
-}
+// open_id 形状校验的实现移至零依赖叶子 ./open-id.js，以切断
+// user-token → lark-app-version → lark-runtime-hosts → global-config →
+// bytedcli-broker-credentials → bytedcli-auth → user-token 的 Bun 链接循环。
+// 这里 re-export 保持既有 `from '../utils/user-token.js'` 导入路径不变。
+export { isUsableOpenId };
 
 /**
  * Token 文件路径。
@@ -162,6 +161,8 @@ interface PendingLogin {
   appSecret: string;
   /** 租户品牌——决定回调换 token 时打哪个域名。缺省 feishu。 */
   brand: Brand;
+  /** Origin frozen for this authorization's token/user-info calls. */
+  openApiBaseUrl?: string;
   /**
    * 发起这次 /login 的人的 open_id。回调落盘时用它决定文件名，使 token 归属到
    * 具体的人而不是整个 bot。缺省（旧链路 / 无 sender 的入口）→ 写 per-app 文件。
@@ -545,10 +546,11 @@ async function refreshToken(
   appSecret: string,
   brand: Brand = 'feishu',
   signal?: AbortSignal,
+  openApiBaseUrl?: string,
 ): Promise<TokenStore | null> {
   const authEpoch = isUsableOpenId(token.openId) ? readUserTokenEpoch(appId, token.openId) : undefined;
   try {
-    const res = await fetch(`${larkHosts(brand).openApi}/open-apis/authen/v2/oauth/token`, {
+    const res = await fetch(`${larkHosts(brand, openApiBaseUrl).openApi}/open-apis/authen/v2/oauth/token`, {
       method: 'POST',
       ...(signal ? { signal } : {}),
       headers: { 'Content-Type': 'application/json' },
@@ -639,8 +641,9 @@ export async function resolveOwnerUserToken(
   appSecret: string,
   brand: Brand = 'feishu',
   ownerOpenId?: string,
+  openApiBaseUrl?: string,
 ): Promise<string | null> {
-  return resolveTokenFrom(loadTokenForApp(appId, brand, ownerOpenId, true), appId, appSecret, brand);
+  return resolveTokenFrom(loadTokenForApp(appId, brand, ownerOpenId, true), appId, appSecret, brand, undefined, openApiBaseUrl);
 }
 
 /** {@link resolveUserToken} / {@link resolveOwnerUserToken} 共用的过期与刷新处理。 */
@@ -650,6 +653,7 @@ async function resolveTokenStoreFrom(
   appSecret: string,
   brand: Brand,
   signal?: AbortSignal,
+  openApiBaseUrl?: string,
 ): Promise<TokenStore | null> {
   signal?.throwIfAborted();
   if (!loaded) return null;
@@ -659,7 +663,7 @@ async function resolveTokenStoreFrom(
 
   // access_token expired — try refresh
   if (isValid(token.refresh_expires_at) || (!token.refresh_expires_at && token.refresh_token)) {
-    const refreshed = await refreshToken(token, appId, appSecret, brand, signal);
+    const refreshed = await refreshToken(token, appId, appSecret, brand, signal, openApiBaseUrl);
     signal?.throwIfAborted();
     if (refreshed) return refreshed;
   }
@@ -674,8 +678,9 @@ async function resolveTokenFrom(
   appSecret: string,
   brand: Brand,
   signal?: AbortSignal,
+  openApiBaseUrl?: string,
 ): Promise<string | null> {
-  return (await resolveTokenStoreFrom(loaded, appId, appSecret, brand, signal))?.access_token ?? null;
+  return (await resolveTokenStoreFrom(loaded, appId, appSecret, brand, signal, openApiBaseUrl))?.access_token ?? null;
 }
 
 export interface UserTokenSnapshot {
@@ -694,8 +699,9 @@ export async function resolveUserTokenWithScopes(
   brand: Brand = 'feishu',
   openId?: string,
   signal?: AbortSignal,
+  openApiBaseUrl?: string,
 ): Promise<UserTokenSnapshot | null> {
-  const resolved = await resolveTokenStoreFrom(loadTokenForApp(appId, brand, openId), appId, appSecret, brand, signal);
+  const resolved = await resolveTokenStoreFrom(loadTokenForApp(appId, brand, openId), appId, appSecret, brand, signal, openApiBaseUrl);
   if (!resolved) return null;
   const scopes = splitScopes(resolved.scope);
   return { accessToken: resolved.access_token, ...(scopes.length > 0 ? { scopes } : {}) };
@@ -716,11 +722,12 @@ export async function resolveUserToken(
   brand: Brand = 'feishu',
   openId?: string,
   signal?: AbortSignal,
+  openApiBaseUrl?: string,
 ): Promise<string | null> {
   // 按 (app, 人) 取盘上的 token。不匹配 / 别人的 → null，调用方提示 /login。
   // 这里刻意没有 env 覆盖：一个全局 FEISHU_USER_ACCESS_TOKEN 会绕过整个按人隔离
   // 边界，而且绕过时没有任何痕迹。
-  return (await resolveUserTokenWithScopes(appId, appSecret, brand, openId, signal))?.accessToken ?? null;
+  return (await resolveUserTokenWithScopes(appId, appSecret, brand, openId, signal, openApiBaseUrl))?.accessToken ?? null;
 }
 
 // ─── Public API: OAuth login flow ─────────────────────────────────────────────
@@ -795,6 +802,7 @@ export async function requestUserAuthorization(
   extraScopes: string[],
   openId: string,
   isCurrent: () => boolean,
+  openApiBaseUrl?: string,
 ): Promise<{
   authUrl: string;
   expiresIn: number;
@@ -839,7 +847,7 @@ export async function requestUserAuthorization(
     nextPollAt = Date.now() + intervalMs;
     const signal = AbortSignal.timeout(Math.max(1, Math.min(8_000, expiresAt - Date.now())));
     try {
-      const tokenResponse = await fetch(`${larkHosts(brand).openApi}/open-apis/authen/v2/oauth/token`, {
+      const tokenResponse = await fetch(`${larkHosts(brand, openApiBaseUrl).openApi}/open-apis/authen/v2/oauth/token`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({
@@ -873,7 +881,7 @@ export async function requestUserAuthorization(
         // 判定不变：缺任何一项照样拒绝、不落盘。只是把「缺了哪几项」和「是不是因为应用新
         // 版本还在企业审核」带回去，免得用户和 agent 对着一个错误码猜原因。版本查询是
         // 只读的 best-effort：查不到（无权限 / 网络 / 超时）只少一句说明，不改结论。
-        const appVersionReview = await lookupAppVersionReview(appId, appSecret, brand, { signal });
+        const appVersionReview = await lookupAppVersionReview(appId, appSecret, brand, { signal, openApiBaseUrl });
         logger.info(
           `[user-token] authorization for ${appId} is missing scopes: ${missingScopes.join(' ')}`
           + ` (app version review: ${appVersionReview.state === 'in_review'
@@ -882,7 +890,7 @@ export async function requestUserAuthorization(
         );
         return { status: 'failed', error: 'authorization_scope_missing', missingScopes, appVersionReview };
       }
-      const authorized = await fetchAuthorizedUser(data.access_token, brand, signal);
+      const authorized = await fetchAuthorizedUser(data.access_token, brand, signal, openApiBaseUrl);
       if (signal.aborted) return { status: 'failed', error: 'authorization_timeout' };
       if (!authorized.ok) return { status: 'failed', error: 'authorization_identity_unverified' };
       if (authorized.openId !== openId) return { status: 'failed', error: 'authorization_user_mismatch' };
@@ -992,6 +1000,7 @@ export function generateAuthUrl(
   brand: Brand = 'feishu',
   extraScopes: string[] = [],
   openId?: string,
+  openApiBaseUrl?: string,
 ): { authUrl: string; state: string } {
   const state = randomBytes(32).toString('hex');
   const redirectUri = resolveOAuthRedirectUri();
@@ -1020,6 +1029,7 @@ export function generateAuthUrl(
     appId,
     appSecret,
     brand,
+    ...(openApiBaseUrl !== undefined ? { openApiBaseUrl } : {}),
     ...(isUsableOpenId(openId) ? { openId, authEpoch: readUserTokenEpoch(appId, openId) } : {}),
     scopes,
     ...(scopes.some(scope => ON_DEMAND_USER_SCOPES.includes(scope))
@@ -1124,9 +1134,10 @@ async function fetchAuthorizedUser(
   accessToken: string,
   brand: Brand,
   signal?: AbortSignal,
+  openApiBaseUrl?: string,
 ): Promise<AuthorizedUser> {
   try {
-    const res = await fetch(`${larkHosts(brand).openApi}/open-apis/authen/v1/user_info`, {
+    const res = await fetch(`${larkHosts(brand, openApiBaseUrl).openApi}/open-apis/authen/v1/user_info`, {
       headers: { Authorization: `Bearer ${accessToken}` },
       ...(signal ? { signal } : {}),
     });
@@ -1188,7 +1199,7 @@ async function describeCallbackMissingScopes(pending: PendingLogin, grantedScope
   const granted = new Set(splitScopes(grantedScope));
   const missing = (pending.scopes ?? []).filter(scope => !granted.has(scope));
   if (missing.length === 0) return undefined;
-  const review = await lookupAppVersionReview(pending.appId, pending.appSecret, pending.brand);
+  const review = await lookupAppVersionReview(pending.appId, pending.appSecret, pending.brand, { openApiBaseUrl: pending.openApiBaseUrl });
   logger.warn(
     `[user-token] OAuth login for ${pending.appId} saved without requested scopes: ${missing.join(' ')}`
     + ` (app version review: ${review.state}${review.state === 'in_review' && review.version ? ` ${review.version}` : ''})`,
@@ -1225,7 +1236,7 @@ export async function handleCallbackUrlDetailed(url: string): Promise<{ message:
 
   // Exchange code for token
   try {
-    const res = await fetch(`${larkHosts(pending.brand).openApi}/open-apis/authen/v2/oauth/token`, {
+    const res = await fetch(`${larkHosts(pending.brand, pending.openApiBaseUrl).openApi}/open-apis/authen/v2/oauth/token`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1250,7 +1261,7 @@ export async function handleCallbackUrlDetailed(url: string): Promise<{ message:
     // 归属以「实际完成授权的那个人」为准，回读 user_info 得到。发起人 open_id 只作
     // 校验对照：不一致说明链接被转给了别人点，此时按真实授权人落盘并明确告知，绝不
     // 把 B 的凭证存到 A 名下。
-    const authorized = await fetchAuthorizedUser(data.access_token, pending.brand);
+    const authorized = await fetchAuthorizedUser(data.access_token, pending.brand, undefined, pending.openApiBaseUrl);
 
     // 回读失败就不落盘。退回 pending.openId 是「猜」：一条 /login 链接完全可能被
     // 转给别人点，此时猜出来的归属正好把 B 的凭证记在 A 名下 —— 而这条链路存在的

@@ -64,6 +64,28 @@ function activeSession(over: Record<string, unknown> = {}) {
 }
 
 describe('POST /api/sessions/:sessionId/suspend — 延迟挂起', () => {
+  it('clears the bulk prompt-injection resume obligation on the idempotent no-worker branch', async () => {
+    const ds = activeSession({ worker: null });
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+    const clearSpy = vi.spyOn(workerPool, 'clearPromptInjectionResumeForExternalSuspend').mockReturnValue(true);
+
+    const res = await postSuspend('s-susp');
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ok: true, suspended: false, reason: 'no_live_worker' });
+    expect(clearSpy).toHaveBeenCalledWith('s-susp');
+  });
+
+  it('returns 503 when the no-worker resume clear cannot be written', async () => {
+    const ds = activeSession({ worker: null });
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+    vi.spyOn(workerPool, 'clearPromptInjectionResumeForExternalSuspend').mockReturnValue(false);
+
+    const res = await postSuspend('s-susp');
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ ok: false, error: 'suspend_state_write_failed' });
+  });
+
   it.each(['working', 'analyzing'])('queues instead of killing while %s', async (status) => {
     const ds = activeSession({ lastScreenStatus: status });
     vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
@@ -148,6 +170,7 @@ describe('POST /api/sessions/:sessionId/suspend — 延迟挂起', () => {
   it('reports no_live_worker instead of deferred when the worker is already gone', async () => {
     const ds = activeSession({ lastScreenStatus: 'working', worker: null });
     vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+    vi.spyOn(workerPool, 'clearPromptInjectionResumeForExternalSuspend').mockReturnValue(true);
 
     const res = await postSuspend('s-susp');
 

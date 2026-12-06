@@ -4,6 +4,8 @@
 // 2026-11-06 一次绕过 setupFiles 的全量运行里，真实的 opencode 插件就是这样被改写的。
 import { isInsideDir } from './helpers/require-fenced-data-dir.js';
 import { EventEmitter, once } from 'node:events';
+import { uploadFile } from '../src/im/lark/client.js';
+import * as replyFile from '../src/im/lark/reply-file.js';
 import type { ChildProcess } from 'node:child_process';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { applyQueuedCodexAppLegacyFallback } from '../src/core/session-create.js';
@@ -97,6 +99,7 @@ vi.mock('../src/im/lark/client.js', () => {
   return {
     updateMessage: vi.fn(async () => {}),
     deleteMessage: vi.fn(async () => {}),
+    uploadFile: vi.fn(async () => 'file_reply'),
     MessageWithdrawnError,
   };
 });
@@ -311,8 +314,8 @@ import {
   sendWorkerInput,
   admitQueuedActivationTail,
   setActiveSessionsRegistry,
-  setCurrentCliVersion,
   getCurrentCliVersion,
+  setCurrentCliVersion,
   suspendWorker,
   currentGatewayCallerOpenId,
   __testOnly_setSuspendBackingVerifier,
@@ -368,8 +371,8 @@ import { retireCodexAppDispatchAfterBackingMissing } from '../src/utils/codex-ap
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
-import { runtimeInstallationKey } from '../src/adapters/cli/runtime.js';
 import { cliSelectionSnapshot } from '../src/core/cli-selection-snapshot.js';
+import { runtimeInstallationKey } from '../src/adapters/cli/runtime.js';
 
 // 上面那些钩子和配置都按 homedir() 落盘：HOME 不在本文件的测试围栏内就拒绝加载，一个文件都不写。
 if (!isInsideDir(homedir(), process.env.__TEST_DATA_DIR_FENCE)) {
@@ -8635,6 +8638,36 @@ describe('TraeX RPC ordinary follow-up steer policy', () => {
   });
 });
 
+describe('OpenCode 2 nightly worker init', () => {
+  it.each(['managed', 'adopted', 'unprobed'])('reads the installation selected for a %s launch', mode => {
+    const bin = join(REPO, 'fixture-oc2-' + mode);
+    const runtimeKey = runtimeInstallationKey({ cliId: 'opencode2', cliPathOverride: bin });
+    const previous = getCurrentCliVersion(runtimeKey);
+    const previousFallback = getCurrentCliVersion();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'opencode2', cliPathOverride: bin, wrapperCli: undefined }));
+    try {
+      if (mode !== 'unprobed') setCurrentCliVersion('2 v0.0.0-next-16334', runtimeKey);
+      setCurrentCliVersion('2 v0.0.0-beta-17823');
+      const ds = makeDs();
+      if (mode === 'adopted') {
+        ds.adoptedFrom = { source: 'tmux', tmuxTarget: 'work:0.0', originalCliPid: 4242, sessionId: 'ses_fixture', cliId: 'opencode2', cwd: REPO };
+        expect(forkAdoptWorker(ds)).toBe('accepted');
+      } else {
+        expect(forkWorker(ds, 'hello', false)).toBe(true);
+      }
+      const child = forkMock.mock.results.at(-1)!.value;
+      if (mode !== 'adopted') child.emit('message', { type: 'ready', port: 3456, token: 'fixture' });
+      expect(child.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'init', cliId: 'opencode2', cliPathOverride: bin,
+        cliVersion: mode === 'unprobed' ? 'unknown' : '2 v0.0.0-next-16334',
+      }));
+    } finally {
+      setCurrentCliVersion(previous, runtimeKey);
+      setCurrentCliVersion(previousFallback);
+    }
+  });
+});
+
 describe('bot→bot queue marker', () => {
   const peerBot = {
     requestUserOpenId: 'ou_peer_bot', requestUserUnionId: 'on_peer_bot',
@@ -11290,6 +11323,146 @@ describe('worker startup failure delivery', () => {
     expect(forkMock).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['managed', 'adopted'])('waits for the failed %s worker if its exit follows startup backoff', async mode => {
+    vi.useFakeTimers();
+    const adoptedFrom = { source: 'tmux', tmuxTarget: 'original:0.0', originalCliPid: 4242,
+      sessionId: 'original-cli-session', cliId: 'traex', cwd: REPO } as const;
+    const ds = makeDs(mode === 'adopted' ? { adoptedFrom } : {});
+    if (mode === 'adopted') forkAdoptWorker(ds);
+    else forkWorker(ds, '', true);
+    const previous = ds.worker as any;
+    previous.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(forkMock).toHaveBeenCalledTimes(1);
+    previous.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(forkMock).toHaveBeenCalledTimes(2);
+    expect(ds.startupAutoRetry?.attempts).toBe(1);
+    const init = (ds.worker as any).send.mock.calls.map(([msg]: any[]) => msg).find((msg: any) => msg.type === 'init');
+    if (mode === 'adopted') expect(init).toMatchObject({ adoptMode: true, adoptTmuxTarget: 'original:0.0' });
+    else expect(init).toMatchObject({ resume: true });
+  });
+
+  it.each(['closed', 'replaced', 'killed'])('does not resurrect a %s session after late startup exit', async mode => {
+    vi.useFakeTimers();
+    const ds = makeDs();
+    forkWorker(ds, '', true);
+    const previous = ds.worker as any;
+    previous.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    await vi.advanceTimersByTimeAsync(240_000);
+    if (mode === 'closed') ds.session.status = 'closed';
+    if (mode === 'replaced') ds.worker = makeFakeWorker();
+    if (mode === 'killed') previous.killed = true;
+    previous.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(forkMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not infer the failed child exited from a slot cleared for retirement', async () => {
+    vi.useFakeTimers();
+    const ds = makeDs();
+    forkWorker(ds, '', true);
+    const old = ds.worker as any;
+    old.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    await vi.advanceTimersByTimeAsync(0);
+    ds.worker = null;
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(forkMock).toHaveBeenCalledTimes(1);
+    old.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(forkMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a managed retry which failed before it could fork', async () => {
+    vi.useFakeTimers();
+    const sessionReply = vi.fn(async () => 'om_failure');
+    const getSessionWorkingDir = vi.fn(() => REPO);
+    initWorkerPool({ sessionReply, getSessionWorkingDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    forkWorker(ds, '', true);
+    const previous = ds.worker as any;
+    previous.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    await vi.advanceTimersByTimeAsync(0);
+    previous.emit('exit', 1);
+    getSessionWorkingDir.mockImplementation(() => { throw new Error('workspace unavailable for retry'); });
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(forkMock).toHaveBeenCalledTimes(1);
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(String(sessionReply.mock.calls[0]?.[1])).toContain('workspace unavailable');
+  });
+
+  it('keeps the silent retry for a previously-ready managed worker whose exit precedes backoff', async () => {
+    vi.useFakeTimers();
+    const sessionReply = vi.fn(async () => 'om_failure');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    forkWorker(ds, '', true);
+    const previous = ds.worker as any;
+    // This generation already reached prompt-ready; the transient error comes
+    // from a later CLI recovery/restart failure, not the initial launch.
+    previous.emit('message', { type: 'ready', port: 3456, token: 'token' });
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.workerReady).toBe(true);
+    previous.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.startupAutoRetry?.attempts).toBe(1);
+    // The fatal worker exits before the first backoff elapses.
+    previous.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(forkMock).toHaveBeenCalledTimes(2);
+    expect(sessionReply).not.toHaveBeenCalled();
+    const init = (ds.worker as any).send.mock.calls.map(([msg]: any[]) => msg).find((msg: any) => msg.type === 'init');
+    expect(init).toMatchObject({ resume: true });
+  });
+
+  it('keeps the silent retry for a previously-ready managed worker when backoff elapses first', async () => {
+    vi.useFakeTimers();
+    const sessionReply = vi.fn(async () => 'om_failure');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    forkWorker(ds, '', true);
+    const previous = ds.worker as any;
+    previous.emit('message', { type: 'ready', port: 3456, token: 'token' });
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    previous.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    // Backoff fires while the failed child still occupies the slot: the restart
+    // gate waits for the exit signal instead of forking a second worker.
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(forkMock).toHaveBeenCalledTimes(1);
+    previous.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(forkMock).toHaveBeenCalledTimes(2);
+    expect(sessionReply).not.toHaveBeenCalled();
+    const init = (ds.worker as any).send.mock.calls.map(([msg]: any[]) => msg).find((msg: any) => msg.type === 'init');
+    expect(init).toMatchObject({ resume: true });
+  });
+
+  it('keeps the adopt bridge retry for a previously-ready adopted worker whose exit precedes backoff', async () => {
+    vi.useFakeTimers();
+    const sessionReply = vi.fn(async () => 'om_failure');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1, closeSession: vi.fn() });
+    const adoptedFrom = { source: 'tmux', tmuxTarget: 'original:0.0', originalCliPid: 4242,
+      sessionId: 'original-cli-session', cliId: 'traex', cwd: REPO } as const;
+    const ds = makeDs({ adoptedFrom });
+    ds.session.adoptedFrom = ds.adoptedFrom;
+    forkAdoptWorker(ds);
+    const previous = ds.worker as any;
+    previous.emit('message', { type: 'ready', port: 3456, token: 'token' });
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.workerReady).toBe(true);
+    previous.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    await vi.advanceTimersByTimeAsync(0);
+    previous.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(forkMock).toHaveBeenCalledTimes(2);
+    expect(sessionReply).not.toHaveBeenCalled();
+    const init = (ds.worker as any).send.mock.calls.map(([msg]: any[]) => msg).find((msg: any) => msg.type === 'init');
+    expect(init).toMatchObject({ adoptMode: true, adoptTmuxTarget: 'original:0.0' });
+  });
+
   it('still retries an ordinary CLI startup through the managed launch path', async () => {
     vi.useFakeTimers();
     const ds = makeDs();
@@ -13665,6 +13838,51 @@ describe('folded-turn reply relay', () => {
   const reply = (turnId: string, answer: string, source: 'text' | 'thinking' = 'text', replyUuid = `${turnId}-a1`) =>
     ({ type: 'absorbed_reply', turnId, answer, replyUuid, source });
   const settle = () => new Promise(resolveTick => setTimeout(resolveTick, 20));
+
+  it('delivers Antigravity background text without followUpReply and retries through a superseded terminal', async () => {
+    vi.useFakeTimers();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', followUpReply: false }));
+    const sessionReply = vi.fn(async (..._args: unknown[]) => 'om_reply')
+      .mockRejectedValueOnce(new Error('lark transient failure'));
+    const { ds, worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+    worker.emit('message', { ...reply('om_bg', 'Completed report'), progress: true, backgroundProgress: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(ds.finalOutputDeliveriesInFlight?.size).toBe(1);
+    worker.emit('message', { type: 'turn_terminal', turnId: 'om_bg', status: 'ambiguous', terminalErrorCode: 'antigravity_turn_superseded' });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(sessionReply).toHaveBeenCalledTimes(2);
+    expect(sessionReply.mock.calls.map(call => (call[5] as { uuid: string }).uuid)[1])
+      .toBe((sessionReply.mock.calls[0][5] as { uuid: string }).uuid);
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'absorbed_reply_delivered', turnId: 'om_bg' }));
+  });
+
+  it('delivers the entire long background report as a file and acknowledges only after the file succeeds', async () => {
+    vi.useFakeTimers();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', followUpReply: false }));
+    const prepare = vi.spyOn(replyFile, 'prepareReplyFile').mockImplementation(async source => ({
+      sourceDigest: 'source', policy: 'test', bytes: Buffer.from(source), digest: 'digest',
+    }));
+    try {
+      const sessionReply = vi.fn(async (...args: unknown[]) => {
+        if (args[2] === 'file' && !fileFailed) { fileFailed = true; throw new Error('temporary file send failure'); }
+        return 'om_reply';
+      });
+      let fileFailed = false;
+      const { worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+      const report = `${'完整报告😀'.repeat(2000)}TAIL_OF_FULL_REPORT`;
+      worker.emit('message', { ...reply('om_long_bg', report), progress: true, backgroundProgress: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(worker.send.mock.calls.some(call => call[0]?.type === 'absorbed_reply_delivered')).toBe(false);
+      expect(vi.mocked(uploadFile).mock.calls.at(-1)?.[1].bytes.toString()).toBe(report);
+      await vi.advanceTimersByTimeAsync(5000);
+      const files = sessionReply.mock.calls.filter(call => call[2] === 'file');
+      expect(files).toHaveLength(2);
+      expect(files.map(call => call[4])).toEqual(['om_long_bg', 'om_long_bg']);
+      expect((files[0][5] as { uuid: string }).uuid).toBe((files[1][5] as { uuid: string }).uuid);
+      expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'absorbed_reply_delivered', turnId: 'om_long_bg' }));
+    } finally { prepare.mockRestore(); }
+  });
 
   it('replies under the folded message, capping a long answer', async () => {
     const { sessionReply, worker } = forkWithReply(adopted);

@@ -294,6 +294,8 @@ export interface CliAdapter {
     workingDir?: string;
     /** CLI-native session id used for resume when it differs from botmux's session id. */
     resumeSessionId?: string;
+    /** Report the exact native resume target emitted in this launch's arguments. */
+    onResumeTarget?: (sessionId: string) => void;
     /** Maintenance resume with no new input: suppress automatic recap/inference
      *  and require the original thread where the adapter supports strict resume. */
     quietResume?: boolean;
@@ -329,6 +331,11 @@ export interface CliAdapter {
      *  session-manager's buildBotmuxShellHints. Adapters without a routing block
      *  ignore it. */
     noTransport?: boolean;
+    /** Whether `botmux send --attention` is valid for this launch's delivery
+     *  context (core/attention-send-capability.ts). System-prompt adapters
+     *  forward it so unsupported primary / managed-VC / remote-runner /
+     *  document-comment sessions do not learn a pre-delivery-rejected command. */
+    attentionSendSupported?: boolean;
     /** Trigger-user CLI auth is enabled for this bot. injectsSessionContext
      *  adapters forward it so the credential-boundary block is added to the
      *  system prompt: the governed tools act with ONE person's credentials
@@ -468,6 +475,10 @@ export interface CliAdapter {
      *  per-bot BOT_HOME). Absent ⇒ the adapter must NOT inline secrets into
      *  argv; it falls back to process-env-only delivery (the old behavior). */
     settingsFilePath?: string;
+    /** Policy-filtered base environment before `envUnset` and `env` overlay
+     *  (e.g. `buildSessionChildEnv` under `envPolicy: strict`). Defaults to
+     *  `process.env` when omitted. */
+    baseEnv?: NodeJS.ProcessEnv;
     /** Effective environment for the CLI process (including sanitized per-bot env
      *  from bots.json). Passed so adapters discovering configuration or system
      *  prompt files can inspect the effective environment without mutating
@@ -777,6 +788,12 @@ export interface CliAdapter {
    *  into `{skillsDir}/<skillName>/SKILL.md`.  Undefined = this CLI does not
    *  support skills (or has a non-standard layout not yet integrated). */
   readonly skillsDir?: string;
+
+  /** Optional: resolve the effective global skills directory for a spawn's
+   *  child env override (e.g. per-bot `ATOMCODE_HOME`/`HOME` or `envUnset`).
+   *  Used by zero-prompt preflight so an isolated home is neither falsely
+   *  rejected nor skipped when contaminated. */
+  resolveSkillsDir?(opts: { baseEnv?: NodeJS.ProcessEnv; env?: NodeJS.ProcessEnv; envUnset?: readonly string[] }): string | undefined;
 
   /** Optional: absolute path (with ~ expansion handled by caller) to a Claude
    *  Code *plugin* root. When set, built-in skills are written into
@@ -1633,7 +1650,7 @@ export interface StructuredBridgeSpec {
   };
 }
 
-export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy';
+export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy' | 'qodercli';
 
 /**
  * "这个 CLI 是不是 Codex App" 的唯一字面量出口（CliId 级判定）。

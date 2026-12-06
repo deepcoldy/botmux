@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { isPathInsideBoundary } from '../../src/desktop/shared/path-boundary.js';
+import { isPathInsideBoundary } from '../../src/desktop/host/path-boundary.js';
 
 let dir: string;
 

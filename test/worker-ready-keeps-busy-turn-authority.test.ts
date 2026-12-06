@@ -58,7 +58,7 @@ function harness(opts: {
     queuedTurnAdvanceConsumedForPrompt: undefined,
     ptyOutputGeneration: { snapshot: () => 1 }, queuedTypeAheadTurns: opts.queuedTypeAheadTurns ?? [], promptReadyEdges: 0,
     decideQueuedReadyTransition,
-    inflightInputs: { onTurnComplete: vi.fn() },
+    inflightInputs: { onTurnComplete: vi.fn(), takeStartedCarryOver: vi.fn(() => []) },
     backgroundTaskTracker: { pendingTurnAgents: () => opts.backgroundAgents ?? 0 },
     structuredBridgeIs: (id: string) => cliId === id,
     antigravityBridgeState: () => agyState,
@@ -97,6 +97,101 @@ function harness(opts: {
 
 describe('a prompt-ready edge that is not the turn boundary keeps the turn authority', () => {
   afterEach(() => vi.restoreAllMocks());
+
+  it('does not authorize a standalone restart note on a timeout-forced ready edge', () => {
+    const h = harness();
+    h.awaitingFirstPrompt = false;
+    h.cliSpawnGeneration = 2;
+    h.firstPromptTimeoutRestartGeneration = 2;
+    h.inflightInputs.takeStartedCarryOver = () => [];
+    h.deliverRestartInterruptionNote = vi.fn();
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.deliverRestartInterruptionNote).toHaveBeenCalledExactlyOnceWith(false);
+    expect(h.firstPromptTimeoutRestartGeneration).toBeUndefined();
+  });
+
+  it('does not retire the started carry at the deferred settle evidence edge', () => {
+    // R5 regression: the idle edge inside settleThenFlush is deferred
+    // (isSettlingFirstFlush) and the later settle-completion markReady may still
+    // be rejected by lifecycle/admission guards. Retirement must NOT happen at
+    // this pre-commit edge; it is centralized at the accepted-ready commit.
+    const h = harness();
+    h.isSettlingFirstFlush = true;
+    h.cliSpawnGeneration = 7;
+    h.restartCarryRetireGeneration = 7;
+    const takeStartedCarryOver = vi.fn(() => [{ turnId: 'om_consumed' }]);
+    h.inflightInputs.takeStartedCarryOver = takeStartedCarryOver;
+    loadWorkerFunction('markPromptReady', h)('screen');
+    expect(takeStartedCarryOver).not.toHaveBeenCalled();
+    expect(h.restartCarryRetireGeneration).toBe(7);
+  });
+
+  it('retires the armed generation carry on an evidence-bearing ready edge', () => {
+    // C7: a real idle/PTY edge carries source ('screen'); after all guards pass
+    // the central commit retires the generation-scoped carry once.
+    const h = harness();
+    h.cliSpawnGeneration = 7;
+    h.restartCarryRetireGeneration = 7;
+    const takeStartedCarryOver = vi.fn(() => [{ turnId: 'om_consumed' }]);
+    h.inflightInputs.takeStartedCarryOver = takeStartedCarryOver;
+    loadWorkerFunction('markPromptReady', h)('screen');
+    expect(h.isPromptReady).toBe(true);
+    expect(takeStartedCarryOver).toHaveBeenCalledTimes(1);
+    expect(h.restartCarryRetireGeneration).toBeUndefined();
+    expect(h.log).toHaveBeenCalledWith(expect.stringContaining('Resumed conversation already holds 1 started input(s)'));
+  });
+
+  it('does not retire the carry on a source-less forced ready (hard-cap / evidence-less gate)', () => {
+    // R6 regression: the hard-cap forced markPromptReady() reaches the accepted
+    // commit with no prompt evidence; isPromptReady latches but the carry must
+    // be preserved so a later crash before the real prompt still requeues it.
+    const h = harness();
+    h.awaitingFirstPrompt = false;
+    h.cliSpawnGeneration = 7;
+    h.restartCarryRetireGeneration = 7;
+    h.firstPromptTimeoutRestartGeneration = 7;
+    const takeStartedCarryOver = vi.fn(() => [{ turnId: 'om_consumed' }]);
+    h.inflightInputs.takeStartedCarryOver = takeStartedCarryOver;
+    h.deliverRestartInterruptionNote = vi.fn();
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(true);
+    expect(takeStartedCarryOver).not.toHaveBeenCalled();
+    expect(h.restartCarryRetireGeneration).toBe(7);
+  });
+
+  it('retires the carry on a source-less normal first-ready while awaitingFirstPrompt', () => {
+    // R7 regression: transcript-final external / Herdr authoritative idle calls
+    // markPromptReady() with no source while the entry-time awaitingFirstPrompt
+    // is still true. The central condition must treat that as confirmed even
+    // without a source or settle opts.
+    const h = harness();
+    h.awaitingFirstPrompt = true;
+    h.cliSpawnGeneration = 7;
+    h.restartCarryRetireGeneration = 7;
+    h.renderer = { snapshot: () => ({ content: '' }), markNewTurn: vi.fn() };
+    h.deliverRestartInterruptionNote = vi.fn();
+    h.clearPostHookEvidenceFallback = vi.fn();
+    const takeStartedCarryOver = vi.fn(() => [{ turnId: 'turn-old' }]);
+    h.inflightInputs.takeStartedCarryOver = takeStartedCarryOver;
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(true);
+    expect(takeStartedCarryOver).toHaveBeenCalledTimes(1);
+    expect(h.restartCarryRetireGeneration).toBeUndefined();
+  });
+
+  it('retires the carry when the settle completion reports observed prompt evidence', () => {
+    // R4 path: settleThenFlush completes with promptReadyDetectedDuringSettle /
+    // readyPatternSeenDuringHold and passes promptEvidenceConfirmed via opts
+    // even though its markPromptReady call is source-less.
+    const h = harness();
+    h.cliSpawnGeneration = 7;
+    h.restartCarryRetireGeneration = 7;
+    const takeStartedCarryOver = vi.fn(() => [{ turnId: 'om_consumed' }]);
+    h.inflightInputs.takeStartedCarryOver = takeStartedCarryOver;
+    loadWorkerFunction('markPromptReady', h)(undefined, { promptEvidenceConfirmed: true });
+    expect(takeStartedCarryOver).toHaveBeenCalledTimes(1);
+    expect(h.restartCarryRetireGeneration).toBeUndefined();
+  });
 
   it('keeps it while background agents of the turn are still running', () => {
     const h = harness({ backgroundAgents: 1 });

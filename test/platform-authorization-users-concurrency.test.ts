@@ -64,6 +64,31 @@ function grant(unionId: string) {
 }
 
 describe('machine revocation with real local state and remote barriers', () => {
+  it.each(['proven', undefined] as const)('refuses platform publication when the resolved person cannot be recorded (%s)', async storageModel => {
+    const openId = `ou_unrecorded_fixture_${storageModel ?? 'file'}`, unionId = `on_unrecorded_fixture_${storageModel ?? 'file'}`;
+    const blockedRecord = join(homedir(), '.botmux', 'data', 'person-directory', `${openId}.json`);
+    mkdirSync(blockedRecord, { recursive: true });
+    const backend = await platform(unionId);
+    let requests = 0;
+    __setPlatformCredentialDepsForTest({ readBinding: () => backend.binding, resolveUnionId: async () => unionId,
+      requestGrant: async () => { requests++; return grant(unionId); } });
+    try {
+      const outcomes = await publishTurnCliIdentity({ botConfig: configuration, sessionDataDir: dataDir, sessionId,
+        senderOpenId: openId, turnId: 'unrecorded', storageModel });
+      expect(personOf(openId)).toBeUndefined();
+      expect(outcomes.find(outcome => outcome.tool === 'bytedcli')?.state).toBe('unavailable');
+      expect(requests).toBe(0);
+      const content = storageModel === 'proven'
+        ? recallProvenIdentityContent(dataDir, sessionId, 'unrecorded', 'bytedcli')
+        : readFileSync(sessionIdentityPath(dataDir, sessionId, 'bytedcli'), 'utf8');
+      expect(content ?? '').not.toContain('fixture-cloud');
+      await revokePlatformAuthorizationUser({ unionId, sessionDataDir: dataDir }, { binding: backend.binding });
+      expect(storageModel === 'proven'
+        ? recallProvenIdentityContent(dataDir, sessionId, 'unrecorded', 'bytedcli') ?? ''
+        : readFileSync(sessionIdentityPath(dataDir, sessionId, 'bytedcli'), 'utf8')).not.toContain('fixture-cloud');
+    } finally { rmSync(blockedRecord, { recursive: true, force: true }); }
+  });
+
   it.each(['proven', undefined] as const)('denies an in-flight initial publication after remote revoke (%s)', async storageModel => {
     const openId = `ou_initial_fixture_${storageModel ?? 'file'}`, unionId = `on_initial_fixture_${storageModel ?? 'file'}`;
     recordPerson(appId, openId, unionId);

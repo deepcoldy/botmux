@@ -29,6 +29,10 @@ if (process.argv[2] === '__worker' && typeof process.send === 'function') {
   // Each Claude tmux pane keeps this relay for its lifetime. Enter it just as
   // the Node launcher does, without retaining the command dispatch graph.
   await import('./program-status-relay.js');
+} else if (process.argv[2] === 'user-prompt-hook' && process.env.BOTMUX_RIFF_HOST_TOOLS !== '1') {
+  // Claude waits for the context claim on each prompt. Riff keeps its host
+  // dispatch in the full CLI, and this local hook owns its stdout flush.
+  await (await import('./services/user-prompt-hook-command.js')).runUserPromptHook();
 } else {
   await import('./cli.js');
 }

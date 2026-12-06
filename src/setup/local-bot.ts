@@ -2,6 +2,8 @@ import type { CliRuntimeConfig } from '../adapters/cli/runtime.js';
 import type { CliId } from '../adapters/cli/types.js';
 import type { CliLaunchMode } from '../core/cli-launch-mode.js';
 import { normalizeLarkClientAssertionConfig, type LarkClientAssertionConfig } from '../im/lark/client-assertion.js';
+import { CLIENT_ASSERTION_CUSTOM_BASE_UNSUPPORTED_MESSAGE, isUnsupportedClientAssertionBaseCombo } from '../im/lark/open-api-base-url.js';
+import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 
 /**
  * Persisted local bots: a fleet entry with no Feishu app.
@@ -115,6 +117,9 @@ export interface FleetCredentialBot {
   larkAppId?: string;
   larkAppSecret?: string;
   apiOnly?: boolean;
+  /** 单 Bot 自定义 OpenAPI 基址；启动预检必须与运行时走同一域，否则私有网关
+   *  独有的应用会被官方域误判为凭证无效而中止 fleet 启动。 */
+  openApiBaseUrl?: string;
   clientAssertion?: LarkClientAssertionConfig | null;
 }
 
@@ -132,6 +137,7 @@ export async function findInvalidFleetCredentials(
       appId: string,
       secret: string,
       brand: 'feishu' | 'lark',
+      openApiBaseUrl?: string,
     ) => Promise<{ ok: true } | { ok: false; error: string; message: string }>;
     brandOf: (bot: FleetCredentialBot) => 'feishu' | 'lark';
     warn?: (line: string) => void;
@@ -167,6 +173,17 @@ export async function findInvalidFleetCredentials(
       });
       continue;
     }
+    // clientAssertion 的 OAuth/aud 链仅适配官方域名；自定义 OpenAPI 基址组合
+    // （含 brand env / 用户配置 / 平台默认层注入的有效域）尚未适配 oauthBaseUrl，
+    // 启动预检按有效域直接拒绝并给出可操作原因（R13/R14）。
+    const effectiveOpenApiOrigin = larkHosts(
+      normalizeBrand(opts.brandOf(bot)),
+      typeof bot.openApiBaseUrl === 'string' ? bot.openApiBaseUrl : undefined,
+    ).openApi;
+    if (isUnsupportedClientAssertionBaseCombo(!!assertionConfig, effectiveOpenApiOrigin)) {
+      invalid.push({ appId: rawAppId.trim(), reason: CLIENT_ASSERTION_CUSTOM_BASE_UNSUPPORTED_MESSAGE });
+      continue;
+    }
     if (botSkipsFeishuCredentialCheck(bot)) continue;
     if (!rawAppSecret.trim()) {
       invalid.push({ appId: rawAppId.trim(), reason: 'larkAppId/larkAppSecret 缺失' });
@@ -178,7 +195,12 @@ export async function findInvalidFleetCredentials(
       invalid.push({ appId: rawAppId.trim(), reason: 'larkAppSecret 包含首尾空白字符' });
       continue;
     }
-    const verdict = await opts.validate(rawAppId, rawAppSecret, opts.brandOf(bot));
+    const verdict = await opts.validate(
+      rawAppId,
+      rawAppSecret,
+      opts.brandOf(bot),
+      typeof bot.openApiBaseUrl === 'string' ? bot.openApiBaseUrl : undefined,
+    );
     if (verdict.ok) continue;
     if (verdict.error === 'invalid_credentials') {
       invalid.push({ appId: rawAppId, reason: verdict.message });

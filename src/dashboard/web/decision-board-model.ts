@@ -824,6 +824,8 @@ export interface StewardForm {
   chatId: string;
   guideMode: StewardGuideMode;
   guideText: string;
+  taskBoardCard?: boolean;
+  vars?: Record<string, string>;
   /** 拉新群时带上管家；默认开。 */
   autoJoinNewGroups: boolean;
   /** 只有一个人和一个 bot 的新群也带上管家；默认关。 */
@@ -842,6 +844,8 @@ export function stewardFormFrom(cfg: StewardConfig | null | undefined): StewardF
     chatId: cfg?.chatId ?? '',
     guideMode: cfg?.guideMode === 'replace' ? 'replace' : 'append',
     guideText: cfg?.guideText ?? '',
+    taskBoardCard: cfg?.taskBoardCard === true,
+    vars: cfg?.vars ?? {},
     autoJoinNewGroups: cfg?.autoJoinNewGroups !== false,
     autoJoinSoloGroups: cfg?.autoJoinSoloGroups === true,
     decisionCards: cfg?.decisionCards !== false,
@@ -863,6 +867,8 @@ export function stewardPayload(form: StewardForm): StewardConfig | null {
     ...(chatId ? { chatId } : {}),
     ...(form.guideMode === 'replace' ? { guideMode: 'replace' as const } : {}),
     ...(guideText ? { guideText } : {}),
+    ...(form.taskBoardCard ? { taskBoardCard: true } : {}),
+    ...(form.vars && Object.keys(form.vars).length ? { vars: form.vars } : {}),
     ...(form.autoJoinNewGroups ? {} : { autoJoinNewGroups: false }),
     ...(form.autoJoinSoloGroups ? { autoJoinSoloGroups: true } : {}),
     ...(form.decisionCards ? {} : { decisionCards: false }),
@@ -871,7 +877,7 @@ export function stewardPayload(form: StewardForm): StewardConfig | null {
   };
   if (!value.enabled && !value.chatId && !value.guideMode && !value.guideText
     && value.autoJoinNewGroups !== false && value.autoJoinSoloGroups !== true && value.closeHints !== true
-    && value.decisionCards !== false && value.taskHints !== true) return null;
+    && value.decisionCards !== false && value.taskHints !== true && value.taskBoardCard !== true && !value.vars) return null;
   return value;
 }
 

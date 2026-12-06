@@ -66,12 +66,6 @@ concurrency:
   # newest pending one waits.
   cancel-in-progress: ${{ github.event_name == 'pull_request' || inputs.pr_number != '' }}
 
-env:
-  # No job runs the Electron binary that electron's postinstall downloads (the
-  # desktop release lets electron-builder fetch its own copy), and that download
-  # has no retry: one 504 fails the whole bun install (#3193).
-  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
-
 jobs:
   # Compile + workflow-core only. The unit suite used to live here and dominated
   # the wall (~10.5 min of a 12 min job on a 4-core runner). Tests now run as
@@ -1029,7 +1023,6 @@ jobs:
             -v "$PWD:/work" -w /work \
             -e CI_RUN_NUMBER="${{ github.run_number }}" \
             -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
-            -e ELECTRON_SKIP_BINARY_DOWNLOAD=1 \
             node:22-alpine sh -euc '
               # python3/make/g++ are node-gyp'"'"'s toolchain: node-pty must compile
               # here because its linux prebuilds are glibc-only. binutils supplies

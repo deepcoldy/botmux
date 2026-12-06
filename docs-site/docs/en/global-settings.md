@@ -29,6 +29,39 @@ You can also edit `~/.botmux/config.json` directly. Every item below lists its J
 | Let Claude carry on by itself after a transient model-service failure | General → Auto-continue after provider failures | `providerRecovery` | Off |
 | Download new versions through a proxy | System & Maintenance → Auto Maintenance → GitHub download proxy | `httpProxy` | Not set |
 | Skip pasting the callback URL after `/login` | General → Access → OAuth callback base URL | `oauthRedirectBase` | Not set |
+| Use custom Feishu / Lark OpenAPI gateways | General → OpenAPI base URLs | `larkOpenApiBaseUrls` | Official public endpoints |
+
+## Custom OpenAPI base URLs
+
+Private deployments, enterprise gateways, and custom reverse proxies can set OpenAPI origins independently for Feishu and Lark. Brands are **strictly isolated**: configuring one never reroutes Bots on the other.
+
+- Dashboard: edit Feishu and Lark separately under "General → OpenAPI base URLs". Blank means no user-wide override.
+- CLI:
+
+```bash
+botmux lark-openapi set feishu https://open-api.example.com
+botmux lark-openapi show
+botmux lark-openapi clear feishu
+```
+
+- Config file (preserve other existing fields):
+
+```json
+{
+  "larkOpenApiBaseUrls": {
+    "feishu": "https://open-api.example.com",
+    "lark": "https://open-api.example.com"
+  }
+}
+```
+
+Highest-to-lowest precedence: per-Bot `openApiBaseUrl` in `bots.json` → brand-specific `BOTMUX_FEISHU_OPEN_API_BASE_URL` / `BOTMUX_LARK_OPEN_API_BASE_URL` → user `larkOpenApiBaseUrls[brand]` in `config.json` → bound-platform default → official `https://open.feishu.cn` / `https://open.larksuite.com`.
+
+Only an origin is accepted. HTTPS is required except for `127.0.0.1`, `localhost`, and `[::1]`, where HTTP is allowed. One trailing `/` is stripped; userinfo, paths, query strings, fragments, whitespace, and control characters are rejected. Dashboard and CLI writes fail closed. Invalid hand-edited files or environment values produce one warning and fall back without preventing daemon startup.
+
+Saving immediately replaces the SDK Client/uploadClient and rebuilds the WSClient on online daemons. **No restart is needed and running sessions, workers, and tmux are not interrupted.** CLI writes and platform updates broadcast best-effort; a daemon's 30-second reconciliation covers manual edits or missed notifications. `NO_PROXY` / `HTTPS_PROXY` selection is recomputed for the new origin.
+
+Platform defaults live separately in `~/.botmux/data/platform-client-defaults.json` and never overwrite user `config.json`. An empty platform value, an `unbound` control frame, or `botmux unbind` clears this cache and hot-switches back to user configuration or official defaults. The web Open Platform console, `accounts.*`, and `applink.*` always retain their official hosts.
 
 ## Auto update and auto restart
 

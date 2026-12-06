@@ -130,7 +130,7 @@ import {
   WORKFLOW_DAEMON_IPC_ROUTE_PREFIX,
   type WorkflowDaemonIpcTarget,
 } from './workflows/v3/daemon-ipc-auth.js';
-import { handleDashboardTriggerApi, rejectActorOnDeniedTrigger } from './dashboard/trigger-api.js';
+import { dispatchTriggerRequest, handleDashboardTriggerApi, rejectActorOnDeniedTrigger } from './dashboard/trigger-api.js';
 import {
   apiTokenAuthSessionId,
   handleDashboardApiTokensRoute,
@@ -184,6 +184,7 @@ import {
   DashboardSessionStore,
   resolveDashboardH5AuthConfig,
   dashboardH5LoginUsable,
+  dashboardH5SessionPolicyAllows,
 } from './dashboard/h5-auth.js';
 import { PluginResultArtifactStore } from './core/plugins/mcp/result-artifact-store.js';
 import { listLatestDiagnosticFiles } from './core/plugins/mcp/diagnostics-files.js';
@@ -209,7 +210,7 @@ import {
   workbenchTicketGeneration,
 } from './dashboard/workbench-ticket.js';
 import { handleWorkbenchStandingLink } from './dashboard/standing-link.js';
-import { createTerminalFrontProxy } from './dashboard/terminal-front-proxy.js';
+import { createTerminalFrontProxy, parseTerminalFrontPath } from './dashboard/terminal-front-proxy.js';
 import { signTerminalWakeProof } from './core/terminal-control-grant.js';
 import {
   centralViewLinkPath,
@@ -232,7 +233,11 @@ import {
   buildModelChoicesResponse,
 } from './services/model-catalog.js';
 import { cliAvailabilityResponse } from './dashboard/cli-availability-request.js';
-import { modelCatalogProbeContext } from './dashboard/model-catalog-request.js';
+import {
+  dashboardHostProbeBaseEnv,
+  modelCatalogProbeContext,
+  resolveDashboardProbeBotConfig,
+} from './dashboard/model-catalog-request.js';
 import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catalog.js';
 import { checkCliAvailability, preliminaryCliAvailability } from './setup/cli-availability.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
@@ -258,6 +263,7 @@ import {
   setDurableConfigCoordinator,
 } from './services/durable-config-mutation.js';
 import { sessionWriteOriginAllowed } from './dashboard/session-write-origin.js';
+import { handleSessionPromptInjectionBulkRoute } from './dashboard/session-prompt-injection.js';
 import { parseCloseResidual, type ParsedCloseResidual } from './core/close-residual.js';
 import { dashboardSecretPath } from './core/dashboard-secret.js';
 import type { WorkspaceMetadata } from './core/workspace-metadata.js';
@@ -428,6 +434,7 @@ import { mergeSafeInsightOverviews } from './services/insight/report.js';
 import type { SafeInsightOverview } from './services/insight/types.js';
 import { readPlatformBinding } from './platform/binding.js';
 import { startPlatformTunnelClient, type PlatformBotInfo, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
+import { onPlatformClientDefaultsChange } from './platform/client-defaults.js';
 import { dashboardScheduleWriteHeaders } from './core/dashboard-schedule-creator.js';
 import { handleWorkflowInitiatorApi, workflowInitiatorPreGateDenial } from './dashboard/workflow-initiator-api.js';
 import { handleWorkflowDraftsApi, handleWorkflowOrchestratorBotsApi, handleWorkflowProjectsApi, workflowOrchestratorBotOptions } from './dashboard/workflow-drafts-api.js';
@@ -453,7 +460,7 @@ import { maybeInstallTraexPluginOnSettingsChange, TRAEX_RECOMMENDED_SOURCE, TRAE
 import { deriveCreateGroupName, selectCreateSessionTargets } from './core/session-create.js';
 import { DASHBOARD_IMAGE_JSON_LIMIT, parseDashboardImageUploads } from './core/dashboard-images.js';
 import { checkLarkCliVersion, MIN_LARK_CLI_VERSION_FOR_VC_BOT } from './vc-agent/polling-source.js';
-import { larkHosts, normalizeBrand } from './im/lark/lark-hosts.js';
+import { larkHosts, normalizeBrand } from './im/lark/lark-runtime-hosts.js';
 import { raceDeadline } from './im/lark/client-assertion.js';
 import { buildResourceMonitorDaemonSeeds, createResourceMonitorService, handleResourceMonitorApi, toResourceMonitorSessionSeed } from './dashboard/resource-monitor-service.js';
 import { handleReplicaPoolApi } from './dashboard/replica-pool-api.js';
@@ -470,6 +477,19 @@ import {
   resolveReplicaIdFromEnv,
 } from './services/durable-replica-pool.js';
 import { startDurableHostReplicaHeartbeat } from './services/durable-replica-pool-runtime.js';
+import {
+  createDurablePeerEndpointRegistry,
+  resolvePeerForwardEnvConfig,
+  startDurablePeerEndpointHeartbeat,
+} from './services/durable-peer-endpoint.js';
+import { createPeerTriggerForwardHandler } from './services/durable-peer-forward.js';
+import { createTriggerPeerRouter } from './dashboard/trigger-peer-routing.js';
+import {
+  createDurableDashboardSessionSync,
+  type DurableDashboardSessionSync,
+} from './services/durable-dashboard-session.js';
+import { startDurableAuxiliaryGcRuntime } from './services/durable-auxiliary-gc.js';
+import { createDurableWebhookIdempotency } from './services/durable-webhook-idempotency.js';
 import { readPluginRegistry } from './services/plugin-registry-store.js';
 import { pluginRuntimeDir, resolvePluginPath } from './core/plugins/paths.js';
 import { isValidPluginId, normalizePluginIdList } from './core/plugins/ids.js';
@@ -571,11 +591,16 @@ const SECRET = loadOrCreateSecret();
 
 const dashboardControlAudit = new FileControlAuditSink();
 const dashboardH5AuthConfig = resolveDashboardH5AuthConfig();
-const dashboardSessions = new DashboardSessionStore({ ttlMs: dashboardH5AuthConfig.sessionTtlMs });
+const dashboardSessions = new DashboardSessionStore({
+  ttlMs: dashboardH5AuthConfig.sessionTtlMs,
+  acceptIdentity: identity => dashboardH5SessionPolicyAllows(dashboardH5AuthConfig, identity),
+});
+let durableDashboardSessionSync: DurableDashboardSessionSync | undefined;
 const dashboardH5Auth = createDashboardH5AuthController({
   config: dashboardH5AuthConfig,
   sessions: dashboardSessions,
   audit: dashboardControlAudit,
+  sessionSync: () => durableDashboardSessionSync,
 });
 const pluginResultArtifacts = new PluginResultArtifactStore({ dataDir: resolveBotmuxDataDir() });
 const workflowSidebarMembership = new WorkflowSidebarMembershipCache();
@@ -647,6 +672,7 @@ function platformDashboardActorScope(machineId: string): string {
  * though its signature/expiry would still verify at the worker.
  */
 function terminalAuthSessionLive(authSessionId: string): boolean {
+  if (dashboardSessions.isRevoked(authSessionId)) return false;
   const apiTokenId = parseApiTokenAuthSessionId(authSessionId);
   if (apiTokenId) return isApiTokenLive(apiTokenId, { tokensPath: API_TOKENS_PATH });
   if (dashboardSessions.liveAuthSession(authSessionId)) return true;
@@ -1078,12 +1104,116 @@ const hostReplicaHeartbeat = dashboardCoordinationRuntime?.mode === 'primary' &&
       onWarn: message => logger.warn(`[replica-pool] ${message}`),
     })
   : undefined;
+const peerForwardConfig = resolvePeerForwardEnvConfig(process.env);
+if (dashboardCoordinationRuntime?.mode === 'primary') {
+  for (const warning of peerForwardConfig.warnings) {
+    logger.warn(`[peer-forward] ${warning}`);
+  }
+}
+const peerEndpointRegistry = dashboardCoordinationRuntime?.mode === 'primary'
+  ? createDurablePeerEndpointRegistry({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `peer-endpoint-dashboard:${replicaPoolConfig.replicaId}:${process.pid}`,
+      ttlMs: replicaPoolConfig.ttlMs,
+    })
+  : undefined;
+const peerEndpointHeartbeat = dashboardCoordinationRuntime?.mode === 'primary'
+  && peerForwardConfig.enabled
+  && peerForwardConfig.host
+  && peerForwardConfig.port !== undefined
+  ? startDurablePeerEndpointHeartbeat({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `peer-endpoint-heartbeat:${replicaPoolConfig.replicaId}:${process.pid}`,
+      replicaId: replicaPoolConfig.replicaId,
+      host: peerForwardConfig.host,
+      port: peerForwardConfig.port,
+      heartbeatMs: replicaPoolConfig.heartbeatMs,
+      ttlMs: replicaPoolConfig.ttlMs,
+      onWarn: message => logger.warn(`[peer-forward] ${message}`),
+    })
+  : undefined;
+if (dashboardCoordinationRuntime?.mode === 'primary' && peerForwardConfig.enabled && !peerEndpointHeartbeat) {
+  logger.warn('[peer-forward] BOTMUX_PEER_FORWARD_SECRET is set, but peer endpoint host/port '
+    + '(BOTMUX_PEER_FORWARD_HOST or BOTMUX_TERMINAL_ROUTE_HOST + port) is missing or invalid; '
+    + 'this replica can forward outbound triggers but cannot be discovered as a peer target');
+}
 const terminalRouteRegistry = dashboardCoordinationRuntime?.mode === 'primary'
   ? createDurableTerminalRouteRegistry({
       store: dashboardCoordinationRuntime.store,
       ownerId: `terminal-route-dashboard:${terminalRouteInstanceId}:${process.pid}`,
     })
   : undefined;
+const triggerPeerRouter = dashboardCoordinationRuntime?.mode === 'primary'
+  && peerForwardConfig.enabled
+  && peerForwardConfig.secret
+  && peerEndpointRegistry
+  && replicaPoolRegistry
+  ? createTriggerPeerRouter({
+      localReplicaId: replicaPoolConfig.replicaId,
+      secret: peerForwardConfig.secret,
+      peerEndpoints: peerEndpointRegistry,
+      replicaPool: replicaPoolRegistry,
+      ...(terminalRouteRegistry ? { terminalRoute: terminalRouteRegistry } : {}),
+      isShuttingDown: () => dashboardShuttingDown,
+      hasLocalBot: larkAppId => registry.getByAppId(larkAppId) !== undefined,
+      hasLocalLiveSession: sessionId => aggregator.hasLiveTerminalWorker(sessionId),
+      dispatchLocal: (request, logContext, webhookUser, connectorAgent) =>
+        dispatchTriggerRequest(request, { proxyToDaemon }, logContext, webhookUser, connectorAgent),
+      onWarn: message => logger.warn(`[peer-forward] ${message}`),
+    })
+  : undefined;
+const peerTriggerForwardHandler = createPeerTriggerForwardHandler({
+  enabled: Boolean(dashboardCoordinationRuntime?.mode === 'primary' && peerForwardConfig.enabled && peerForwardConfig.secret),
+  ...(peerForwardConfig.secret ? { secret: peerForwardConfig.secret } : {}),
+  localReplicaId: replicaPoolConfig.replicaId,
+  isShuttingDown: () => dashboardShuttingDown,
+  isDraining: () => triggerPeerRouter ? triggerPeerRouter.isLocalDraining() : false,
+  hasLocalLiveSession: sessionId => aggregator.hasLiveTerminalWorker(sessionId),
+  dispatchLocal: (request, logContext, webhookUser, connectorAgent) =>
+    dispatchTriggerRequest(request, { proxyToDaemon }, logContext, webhookUser, connectorAgent),
+  queryLocalTriggerResult: async ({ sessionId, botId, triggerId }) => {
+    const owner = aggregator.ownerOf(sessionId) ?? botId;
+    if (!owner) {
+      return { status: 404, bodyText: JSON.stringify({ ok: false, error: 'unknown_session' }) };
+    }
+    const suffix = triggerId ? `?triggerId=${encodeURIComponent(triggerId)}` : '';
+    const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sessionId)}/trigger-result${suffix}`, { method: 'GET' });
+    return { status: upstream.status, bodyText: await upstream.text() };
+  },
+  onWarn: message => logger.warn(`[peer-forward] ${message}`),
+});
+const auxiliaryGcRuntime = dashboardCoordinationRuntime?.mode === 'primary'
+  ? startDurableAuxiliaryGcRuntime({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `auxiliary-gc-dashboard:${replicaPoolConfig.replicaId}:${process.pid}`,
+      onWarn: message => logger.warn(`[auxiliary-gc] ${message}`),
+    })
+  : undefined;
+const durableWebhookIdempotency = dashboardCoordinationRuntime?.mode === 'primary'
+  ? createDurableWebhookIdempotency({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `webhook-idempotency:${replicaPoolConfig.replicaId}:${process.pid}`,
+      onWarn: message => logger.warn(`[webhook-idempotency] ${message}`),
+    })
+  : undefined;
+durableDashboardSessionSync = dashboardCoordinationRuntime?.mode === 'primary'
+  ? createDurableDashboardSessionSync({
+      store: dashboardCoordinationRuntime.store,
+      sessions: dashboardSessions,
+      ownerId: `dashboard-session:${replicaPoolConfig.replicaId}:${process.pid}`,
+      localReplicaId: replicaPoolConfig.replicaId,
+      listActiveAuthSessionIds: () => [
+        ...dashboardSessions.authSessionIds(),
+        ...terminalControl.authSessionIds(),
+        ...previewInteraction.authSessionIds(),
+        ...authSessionConnections.authSessionIds(),
+        ...controlCsrfTokens.authSessionIds(),
+      ],
+      onSessionRevoked: authSessionId => endDashboardAuthSession(authSessionId),
+      onWarn: message => logger.warn(`[dashboard-session-sync] ${message}`),
+    })
+  : undefined;
+durableDashboardSessionSync?.startPolling();
 const terminalFrontProxy = createTerminalFrontProxy({
   resolvePort: sessionId => (
     aggregator.terminalProxyPortOf(sessionId) ?? liveV3TerminalPortForSession(v3RunsDir(), sessionId)
@@ -1107,6 +1237,15 @@ const terminalFrontProxy = createTerminalFrontProxy({
   viewCapabilityAuthSession: (sessionId, viewToken) =>
     terminalViewCapabilityAuthSession(SECRET, sessionId, viewToken),
   isAuthSessionLive: terminalAuthSessionLive,
+  ...(durableDashboardSessionSync
+    ? {
+        revalidateAuthSession: async (authSessionId: string) => {
+          const status = await durableDashboardSessionSync!.syncAuthSession(authSessionId);
+          if (status === 'revoked') return false;
+          return terminalAuthSessionLive(authSessionId);
+        },
+      }
+    : {}),
   // P1-5: this proxy is the ONLY consumer allowed to spend a view capability.
   // The countersignature proves the loopback hop passed through here — and
   // therefore through the liveness check above — so a raw view URL aimed at the
@@ -1378,6 +1517,7 @@ interface ResolvedDashboardSettings {
   groupOwnerNotice: boolean;
   /** Machine-wide directory for new botmux-created worktrees; '' = next to the repo. */
   worktreeRoot: string;
+  larkOpenApiBaseUrls: { feishu: string; lark: string };
   publicReadOnly: boolean;
   openTerminalInFeishu: boolean;
   taskProgressInCard: boolean;
@@ -1487,6 +1627,8 @@ interface ResolvedDashboardSettings {
    *  `handoffIdentity` whether those runs hand their initiator's identity to
    *  the node bots. */
   workflow: { enabled: boolean; nodeExecutor: 'ephemeral' | 'bot'; handoffIdentity: boolean };
+  /** Machine-wide execution admission defaults; null = not configured (off). */
+  executionConcurrency: import('./core/execution-capacity-policy.js').ExecutionConcurrencyConfig | null;
   /** Machine-wide Claude Code prompt-cache default; null = not configured. */
   promptCache: import('./services/prompt-cache-policy.js').PromptCacheConfig | null;
   /** Machine-wide automatic continuation after provider failures; null = not configured (off). */
@@ -1841,12 +1983,23 @@ async function reloadVcMeetingBotConfigOnDaemons(appIds: string[]): Promise<void
   }));
 }
 
+/** Best-effort live OpenAPI reconciliation for every online Bot daemon. The
+ *  30-second daemon heartbeat remains the fallback for an unreachable peer. */
+async function broadcastOpenApiTransportReload(): Promise<void> {
+  await Promise.all(registry.list().map(async daemon => {
+    await fetchDaemonIpc(daemon.ipcPort, '/api/bot-config/reload', {
+      method: 'POST',
+      signal: AbortSignal.timeout(10_000),
+    }).catch(() => undefined);
+  }));
+}
+
 /**
  * Fetch the set of actually granted scopes for a bot app via Feishu Open API.
  * Used after automateOpenPlatformSetup to verify that VC meeting scopes were
  * actually applied (not just "requested").
  */
-async function fetchGrantedScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'apiOnly' | 'clientAssertion'>): Promise<{ ok: true; granted: Set<string> } | { ok: false; error: string }> {
+async function fetchGrantedScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'apiOnly' | 'clientAssertion' | 'openApiBaseUrl'>): Promise<{ ok: true; granted: Set<string> } | { ok: false; error: string }> {
   // Core-only (apiOnly) bots have no real Feishu credentials — refuse the raw
   // token/application fetch outright rather than dialing the open platform with
   // a synthetic/empty secret. (Belt-and-suspenders: apiOnly is already excluded
@@ -1855,7 +2008,7 @@ async function fetchGrantedScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'lark
     return { ok: false, error: 'api_only_bot_has_no_feishu_credentials' };
   }
   const brand = bot.brand === 'lark' ? 'lark' : 'feishu';
-  const openApi = larkHosts(brand).openApi;
+  const openApi = larkHosts(brand, bot.openApiBaseUrl).openApi;
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 10_000);
   try {
@@ -2157,6 +2310,10 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
   return {
     ...resolveGroupCreationSettings(global),
     worktreeRoot: global.worktreeRoot ?? '',
+    larkOpenApiBaseUrls: {
+      feishu: global.larkOpenApiBaseUrls?.feishu ?? '',
+      lark: global.larkOpenApiBaseUrls?.lark ?? '',
+    },
     publicReadOnly: dashboard.publicReadOnly ?? config.dashboard.publicReadOnly,
     openTerminalInFeishu: dashboard.openTerminalInFeishu === true,
     taskProgressInCard: dashboard.taskProgressInCard === true,
@@ -2244,6 +2401,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       olderThanHours: resolveCleanupHours(global.sessionCleanup),
       intervalMinutes: resolveCleanupIntervalMs(global.sessionCleanup) / 60_000,
     },
+    executionConcurrency: global.executionConcurrency ?? null,
     promptCache: global.promptCache ?? null,
     providerRecovery: global.providerRecovery ?? null,
     multiTopic: {
@@ -4255,12 +4413,6 @@ function loadBotConfigsSafe(): BotConfig[] {
   try { return loadBotConfigs(); } catch { return []; }
 }
 
-function dashboardProbeBotConfig(appId: string | undefined): BotConfig | undefined {
-  if (!appId) return undefined;
-  try { return getBot(appId).config; }
-  catch { return loadBotConfigsSafe().find(bot => bot.larkAppId === appId); }
-}
-
 function botsReferencingPack(packId: string, bots: BotConfig[]): Array<{ larkAppId: string; botName: string }> {
   const selector = `pack:${packId}`;
   return bots
@@ -4619,6 +4771,12 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    // In primary multi-replica mode, lazily hydrate / revalidate an inbound H5
+    // session cookie from the shared coordination store before identity checks.
+    if (durableDashboardSessionSync) {
+      await durableDashboardSessionSync.hydrateRequest(req);
+    }
+
     // Configurable Feishu/Lark H5 passwordless entry and code exchange. It is
     // self-authenticating and must run before the ordinary Dashboard cookie
     // gate; no authorization code or session capability is ever put in a URL.
@@ -4685,6 +4843,16 @@ const server = createServer(async (req, res) => {
     // any other way. That is why the view-link API hands out a same-origin path
     // instead of the daemon/worker origin — this is the only door.
     if (await wecom.terminalHttp(req, res, url)) return;
+    if (durableDashboardSessionSync) {
+      const parsedTerm = parseTerminalFrontPath(url.pathname);
+      const viewToken = parsedTerm ? url.searchParams.get('viewToken') : null;
+      if (parsedTerm && viewToken) {
+        const boundAuthSession = terminalViewCapabilityAuthSession(SECRET, parsedTerm.sessionId, viewToken);
+        if (boundAuthSession) {
+          await durableDashboardSessionSync.syncAuthSession(boundAuthSession);
+        }
+      }
+    }
     if (terminalFrontProxy.handleHttp(req, res, url)) return;
 
     if (await pluginWebhookRoutes.handle(req, res, url)) {
@@ -4694,6 +4862,7 @@ const server = createServer(async (req, res) => {
     if (await handleWebhookRoute(req, res, url, {
       proxyToDaemon,
       createLifecycleGroup: createLifecycleGroupForWebhook,
+      ...(durableWebhookIdempotency ? { durableIdempotency: durableWebhookIdempotency } : {}),
     })) {
       return;
     }
@@ -4717,6 +4886,13 @@ const server = createServer(async (req, res) => {
     // cookie or token to set/check; the gate would either 401 the daemon
     // (false negative) or grant cross-protocol access (false positive).
     if (await daemonInternalApi.handle(req, res, url)) {
+      return;
+    }
+
+    // Internal signed single-hop peer trigger forwarding (`POST /__peer/trigger`).
+    // Mounted before browser cookie/CSRF gates; fail-closed (404) unless
+    // primary coordination and BOTMUX_PEER_FORWARD_SECRET are configured.
+    if (await peerTriggerForwardHandler.handle(req, res, url)) {
       return;
     }
 
@@ -4779,7 +4955,18 @@ const server = createServer(async (req, res) => {
         // Ordered after the durable write so a failed rotation keeps both the
         // old token and its live grants intact.
         if (previousToken && previousToken !== token) {
-          endDashboardAuthSession(legacyDashboardAuthSessionId(previousToken));
+          const prevAuthSessionId = legacyDashboardAuthSessionId(previousToken);
+          let publishFailure: unknown;
+          try {
+            await durableDashboardSessionSync?.publishAuthSessionRevocation(prevAuthSessionId, 'logout');
+          } catch (error) {
+            publishFailure = error;
+          }
+          endDashboardAuthSession(prevAuthSessionId);
+          if (publishFailure) {
+            logger.warn(`[dashboard-session-sync] failed to persist token rotation revocation intent: ${publishFailure instanceof Error ? publishFailure.message : String(publishFailure)}`);
+            return jsonRes(res, 503, { ok: false, error: 'revocation_sync_unavailable' });
+          }
         }
         // P1-6: the same reasoning covers the workbench entry tickets sitting in
         // Feishu card history. They redeem into "whatever token is active now",
@@ -4846,6 +5033,7 @@ const server = createServer(async (req, res) => {
       // 长连接不会自己断，三个角色作用域在这里一起收口。
       syncPlatformBindingRevocation();
       startPlatformTunnelIfBound();
+      await broadcastOpenApiTransportReload();
       return jsonRes(res, 200, { ok: true });
     }
 
@@ -5007,7 +5195,17 @@ const server = createServer(async (req, res) => {
       legacyOwner: legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
       csrfValid: () => Boolean(requestIdentity && enforceControlCsrf(req, res, requestIdentity)),
       tokensPath: API_TOKENS_PATH,
-      onRevoked: (tokenId) => endDashboardAuthSession(apiTokenAuthSessionId(tokenId)),
+      onRevoked: async (tokenId) => {
+        const authSessionId = apiTokenAuthSessionId(tokenId);
+        try {
+          await durableDashboardSessionSync?.publishAuthSessionRevocation(authSessionId, 'logout');
+        } catch (error) {
+          logger.warn(`[dashboard-session-sync] failed to persist api-token revocation intent: ${error instanceof Error ? error.message : String(error)}`);
+          throw error;
+        } finally {
+          endDashboardAuthSession(authSessionId);
+        }
+      },
     })) {
       return;
     }
@@ -5451,7 +5649,10 @@ const server = createServer(async (req, res) => {
       jsonRes,
       onWarn: message => logger.warn(`[replica-pool] ${message}`),
     })) {
-      if (req.method === 'POST') replicaReadinessProbe.invalidate();
+      if (req.method === 'POST') {
+        replicaReadinessProbe.invalidate();
+        triggerPeerRouter?.invalidate();
+      }
       return;
     }
 
@@ -5497,6 +5698,16 @@ const server = createServer(async (req, res) => {
     })) {
       return;
     }
+
+    if (await handleSessionPromptInjectionBulkRoute(req, res, url, {
+      allowed: () => legacyAuthed && requestIdentity !== null && (req.method === 'GET' || guardControlRequest({
+        headers: req.headers, authSessionId: requestIdentity.authSessionId, tokens: controlCsrfTokens,
+      }).ok),
+      bots: () => loadBotConfigs().map(bot => bot.larkAppId),
+      readBody: readJsonBody,
+      proxy: proxyToDaemon,
+      respond: jsonRes,
+    })) return;
 
     if (req.method === 'GET' && url.pathname === '/api/sessions') {
       if (coordinationModeIsPrimary()) {
@@ -5716,6 +5927,10 @@ const server = createServer(async (req, res) => {
         if ('feishuLoginQr' in result && result.feishuLoginQr) body.feishuLoginQr = result.feishuLoginQr;
         return jsonRes(res, 400, body);
       }
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          && Object.hasOwn(parsed, 'larkOpenApiBaseUrls')) {
+        await broadcastOpenApiTransportReload();
+      }
       // Opt-in TraeX herdr plugin: when this write enabled it (with a spec),
       // install right away instead of waiting for the next daemon restart, and
       // echo the outcome back so the SPA can toast success/failure. No-op for
@@ -5824,7 +6039,10 @@ const server = createServer(async (req, res) => {
         ...(entry.installTarget ? { installTarget: entry.installTarget } : {}),
         lastCheckedAt: entry.lastCheckedAt,
       }));
-      const localDev = isLocalDevInstall() && !pendingBinaryRestart;
+      const sourceInstall = isLocalDevInstall();
+      const sourceReleasePending = sourceInstall && !!pendingBinaryRestart;
+      const localDev = sourceInstall && !pendingBinaryRestart;
+      const canChangeVersion = !sourceReleasePending && (installPlan !== null || selfReplace);
       const runningDaemons = registry.list().map(d => ({
         larkAppId: d.larkAppId,
         version: d.botmuxVersion,
@@ -5852,15 +6070,15 @@ const server = createServer(async (req, res) => {
         cliUpdates,
         localDevInstall: localDev,
         sourceReleaseAvailable: localDev && releaseAssetName() !== null,
-        sourceReleasePending: isLocalDevInstall() && !!pendingBinaryRestart,
+        sourceReleasePending,
         ...(sourceReleaseBackup ? { sourceReleaseBackup } : {}),
         // Local-dev can self-update via git pull + build only when the checkout
         // the wrapper points at is a real git worktree; otherwise the button
         // stays disabled (there is nothing to pull).
         localDevUpdatable: localDev && isGitWorktree(resolveLocalDevCheckoutDir()),
-        updateSupported: installPlan !== null || selfReplace,
+        updateSupported: canChangeVersion,
         releaseInstallRequired: releaseInstallAvailable,
-        rollbackSupported: installPlan !== null || selfReplace,
+        rollbackSupported: canChangeVersion,
         // The standalone binary is not owned by a package manager; report it as
         // its own kind rather than letting the UI claim "npm/pnpm/Bun only".
         updateManager: selfReplace ? 'binary' : (installPlan?.manager ?? installManager),
@@ -6871,7 +7089,12 @@ const server = createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/trigger') {
-      return handleDashboardTriggerApi(req, res, { proxyToDaemon }, allowOwnerActor);
+      return handleDashboardTriggerApi(
+        req,
+        res,
+        { proxyToDaemon, ...(triggerPeerRouter ? { peerRouter: triggerPeerRouter } : {}) },
+        allowOwnerActor,
+      );
     }
 
     // CLI 下拉选项 (id=选择键 + 展示名), 单一事实源在 cli-selection.CLI_SELECT_OPTIONS,
@@ -6952,11 +7175,17 @@ const server = createServer(async (req, res) => {
       if (!isKnownSelectionKey(key)) {
         return jsonRes(res, 400, { ok: false, error: 'unknown_selection_key' });
       }
-      const appId = url.searchParams.get('bot')?.trim();
-      const botConfig = dashboardProbeBotConfig(appId);
+      const appId = url.searchParams.get('bot')?.trim() || undefined;
+      // #4242：独立 __dashboard 进程内存注册表为空，统一走磁盘 bots.json 优先的
+      // 解析器（apiOnly 内存权威、普通 Bot 磁盘新鲜配置优先、失败 fail-soft）。
+      const botConfig = resolveDashboardProbeBotConfig(appId);
+      // #4518 契约：显式 ?bot= 解析不到时 404，而不是回退宿主探测。
       if (appId && !botConfig) return jsonRes(res, 404, { ok: false, error: 'bot_not_found' });
+      // 无 ?bot= 的宿主探测在路由边界叠入全局 sessionEnv（#4242）；指定 Bot 时
+      // 由 modelCatalogProbeContext 的 Bot 路径自行组合全局+Bot 叠层。
+      const probeBaseEnv = appId ? process.env : dashboardHostProbeBaseEnv(process.env);
       const refresh = url.searchParams.get('refresh') === '1';
-      const response = await cliAvailabilityResponse(key, botConfig, process.env, undefined, undefined, { refresh });
+      const response = await cliAvailabilityResponse(key, botConfig, probeBaseEnv, undefined, undefined, { refresh });
       return jsonRes(res, response.statusCode, response.body);
     }
 
@@ -6970,9 +7199,10 @@ const server = createServer(async (req, res) => {
         return jsonRes(res, 400, { ok: false, error: 'unknown_selection_key' });
       }
       const appId = url.searchParams.get('bot')?.trim() || undefined;
-      const botConfig = dashboardProbeBotConfig(appId);
+      const botConfig = resolveDashboardProbeBotConfig(appId);
       if (appId && !botConfig) return jsonRes(res, 404, { ok: false, error: 'bot_not_found' });
-      const probeContext = modelCatalogProbeContext(key, botConfig, process.env);
+      const probeBaseEnv = appId ? process.env : dashboardHostProbeBaseEnv(process.env);
+      const probeContext = modelCatalogProbeContext(key, botConfig, probeBaseEnv);
       const resolveExecutable = createDashboardExecutableResolver(probeContext.probeEnv ?? process.env);
       const body = await buildModelChoicesResponse(key, {
         requireRuntimeCatalog: probeContext.requireRuntimeCatalog,
@@ -7646,7 +7876,37 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/trigger-result$/))) {
       const sid = decodeURIComponent(m[1]);
       const owner = aggregator.ownerOf(sid);
-      if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
+      if (!owner) {
+        if (triggerPeerRouter) {
+          const abortController = new AbortController();
+          const onAborted = () => abortController.abort(new Error('client_aborted'));
+          const onResClose = () => { if (!res.writableEnded) abortController.abort(new Error('client_closed')); };
+          req.on('aborted', onAborted);
+          res.on('close', onResClose);
+          try {
+            const triggerId = url.searchParams.get('triggerId') ?? undefined;
+            const remote = await triggerPeerRouter.queryTriggerResult({
+              sessionId: sid,
+              ...(triggerId ? { triggerId } : {}),
+              signal: abortController.signal,
+            });
+            if (res.writableEnded || res.headersSent || res.destroyed) return;
+            if (remote) {
+              res.writeHead(remote.status, {
+                'content-type': 'application/json',
+                'x-botmux-peer-forwarded': '1',
+                ...(remote.executedReplicaId ? { 'x-botmux-executed-replica': remote.executedReplicaId } : {}),
+              });
+              res.end(remote.bodyText);
+              return;
+            }
+          } finally {
+            req.off('aborted', onAborted);
+            res.off('close', onResClose);
+          }
+        }
+        return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
+      }
       const upstream = await proxyToDaemon(owner, `/api/sessions/${sid}/trigger-result${url.search ?? ''}`, { method: 'GET' });
       res.writeHead(upstream.status, { 'content-type': 'application/json' });
       res.end(await upstream.text());
@@ -8977,6 +9237,7 @@ const server = createServer(async (req, res) => {
         [...FEED_GROUP_SCOPES],
         // 标签属于 owner 个人的收件箱，授权归属写明本人。
         bot.ownerOpenId,
+        bot.openApiBaseUrl,
       );
       return jsonRes(res, 200, { ok: true, larkAppId: bot.larkAppId, authUrl });
     }
@@ -9419,6 +9680,18 @@ oauthCallbackServer.listen(9768, '127.0.0.1', () => {
 server.on('upgrade', async (req: IncomingMessage, clientSocket: Duplex, head: Buffer) => {
   try {
     const rawUrl = req.url ?? '/';
+    if (durableDashboardSessionSync) {
+      await durableDashboardSessionSync.hydrateRequest(req);
+      const parsedUpgradeUrl = new URL(rawUrl, `http://${req.headers.host ?? 'localhost'}`);
+      const parsedTerm = parseTerminalFrontPath(parsedUpgradeUrl.pathname);
+      const viewToken = parsedTerm ? parsedUpgradeUrl.searchParams.get('viewToken') : null;
+      if (parsedTerm && viewToken) {
+        const boundAuthSession = terminalViewCapabilityAuthSession(SECRET, parsedTerm.sessionId, viewToken);
+        if (boundAuthSession) {
+          await durableDashboardSessionSync.syncAuthSession(boundAuthSession);
+        }
+      }
+    }
     // Preview 的 WS 必须第一个判：沙箱化之后它来自不透明来源（`Origin: null`），
     // 凭据是路径里的 content capability，绝不能被下面的管理类 Origin 校验误杀。
     if (sessionPreviewProxy.handleUpgrade(req, clientSocket, head)) return;
@@ -9615,6 +9888,9 @@ void (async () => {
 
 // 中心化平台隧道（已绑定才启动；每台机器一个，跑在 dashboard 进程里）
 let platformTunnel: { stop(): void } | null = null;
+onPlatformClientDefaultsChange(() => {
+  void broadcastOpenApiTransportReload();
+});
 function readBotmuxVersion(): string {
   // 与本地 dashboard「版本与更新」卡同源：源码 checkout 的 package.json 是占位的 0.0.0，
   // resolveCurrentVersion() 会用 git describe 推出真实版本（如 2.91.1），npm 安装则用 package.json。
@@ -9717,6 +9993,9 @@ function handlePlatformTeamSync(payload: PlatformTeamSyncMessage): void {
 async function shutdown(): Promise<void> {
   dashboardShuttingDown = true;
   replicaReadinessProbe.invalidate();
+  triggerPeerRouter?.invalidate();
+  durableDashboardSessionSync?.stop();
+  await auxiliaryGcRuntime?.stop();
   codexNotifierAbort.abort();
   stopAutoCleanup();
   for (const sub of subs.values()) sub.off();
@@ -9725,7 +10004,10 @@ async function shutdown(): Promise<void> {
   resourceMonitor.stop();
   platformTunnel?.stop();
   hostTerminalManager.shutdown();
-  await hostReplicaHeartbeat?.stop(1_500);
+  await Promise.all([
+    hostReplicaHeartbeat?.stop(1_500),
+    peerEndpointHeartbeat?.stop(1_500),
+  ]);
   await closeFeedbackStorage(config.session.dataDir);
   setDurableConfigCoordinator(undefined);
   if (oauthCallbackServer.listening) oauthCallbackServer.close();

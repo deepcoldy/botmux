@@ -159,6 +159,9 @@ vi.mock('../src/bot-registry.js', () => ({
   getBotOpenId: (...args: any[]) => mockGetBotOpenId(...(args as [string])),
   getOwnerOpenId: (...args: any[]) => mockGetOwnerOpenId(...args),
   findOncallChat: (...args: any[]) => mockFindOncallChat(...(args as [string, string])),
+  // PR 新增的 WS 域热切注册点：startLarkEventDispatcher 的 connect 会调用，
+  // mock 返回注销函数（与真实 registerLarkDomainConnection 的清理语义一致）。
+  registerLarkDomainConnection: vi.fn(() => () => {}),
 }));
 
 // 默认与真实实现等价（测试 bot 未开 defaultOncall → 不绑定）；个别用例改写实现来模拟

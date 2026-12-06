@@ -16,7 +16,7 @@ describe('explicit personal group tag', () => {
     h.fetch.mockResolvedValueOnce(ok({ groups: [{ name: 'Work', group_id: 'ofg_work' }] }))
       .mockResolvedValueOnce(ok({})).mockResolvedValueOnce(ok({ items: [{ feed_id: 'oc_chat', feed_type: 'chat' }] }));
     await addCreatedChatToFeedGroup('cli_test', 'oc_chat', 'ou_sender', 'Work');
-    expect(h.token).toHaveBeenCalledWith('cli_test', 'secret', 'feishu', 'ou_sender', expect.any(AbortSignal));
+    expect(h.token).toHaveBeenCalledWith('cli_test', 'secret', 'feishu', 'ou_sender', expect.any(AbortSignal), undefined);
     expect(h.fetch.mock.calls.map(c => String(c[0]))).toEqual([
       expect.stringContaining('/groups?'), expect.stringContaining('/ofg_work/batch_add_item'), expect.stringContaining('/ofg_work/batch_query_item'),
     ]);

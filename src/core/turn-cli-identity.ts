@@ -398,7 +398,7 @@ async function publishDelegated(tool: TriggerUserAuthTool, args: PublishTurnIden
       // Legacy bot-app OAuth is application-bound: only a target-app token is
       // valid here. A source-app OAuth token is never presented as a target one.
       const token = await resolveUserToken(args.botConfig.larkAppId, args.botConfig.larkAppSecret,
-        normalizeBrand(args.botConfig.brand), user.targetOpenId);
+        normalizeBrand(args.botConfig.brand), user.targetOpenId, undefined, args.botConfig.openApiBaseUrl);
       if (token) identity = { tool, appId: args.botConfig.larkAppId, userAccessToken: token };
     }
   }
@@ -1594,6 +1594,8 @@ async function resolveIdentityFor(
       botConfig.larkAppSecret,
       normalizeBrand(botConfig.brand),
       senderOpenId,
+      undefined,
+      botConfig.openApiBaseUrl,
     );
     if (!token) return null;
     // The app id travels with the token: lark-cli refuses a token without it

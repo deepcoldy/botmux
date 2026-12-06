@@ -51,7 +51,7 @@ import { CodexProfilePicker } from './codex-profile-picker.js';
 import { afterNextPaint } from './deferred-task.js';
 import { LazyTabPanel } from './lazy-tab-panel.js';
 import { REPLY_FOOTER_KEYS, normalizeReplyFooter } from '../../services/reply-footer.js';
-import { Children, Fragment, cloneElement, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
+import { Children, Fragment, cloneElement, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { BOT_ONBOARDING_COMPLETED_EVENT, cloneSourceDefaultsFrom, openBotOnboarding } from './bot-onboarding.js';
 import { StreamingCardPinToggle } from './streaming-card-pin-toggle.js';
@@ -62,6 +62,8 @@ import { WorkspaceAgentsDialogHost, WorkspaceAgentsEditor } from './workspace-ag
 import { normalizeLauncherCommand, supportsLocalLauncher } from '../../core/cli-launcher-command.js';
 import { resolvePromptCachePolicy, type PromptCacheConfig } from '../../services/prompt-cache-policy.js';
 import { ProviderRecoveryEditor } from './provider-recovery-editor.js';
+import { ExecutionConcurrencyEditor } from './execution-concurrency-editor.js';
+import type { ExecutionConcurrencyConfig } from '../../core/execution-capacity-policy.js';
 import type { ProviderRecoveryConfig } from '../../services/provider-recovery-policy.js';
 import {
   capabilitiesOf,
@@ -83,6 +85,7 @@ import {
   fetchCardBrandLabelEnabled,
   fetchGlobalPromptCache,
   fetchGlobalProviderRecovery,
+  fetchGlobalExecutionConcurrency,
   fetchDetectedModels,
   liveCodexReasoningEfforts,
   fetchDshProfiles,
@@ -132,6 +135,8 @@ import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { confirm } from './confirm-modal.js';
 import { supportsUnifiedReplyCardCli } from '../../utils/unified-reply-card-cli.js';
 import { CardBehaviorExample } from './card-behavior-example.js';
+import { ReactionEmojiField } from './reaction-emoji-field.js';
+import { REACTION_EMOJI_KEYS, readReactionEmoji, type ReactionEmojiKey } from '../../core/reaction-emoji.js';
 import { useT } from './react-hooks.js';
 import { DropdownField, ModelPickerField, type DropdownFieldOption } from './field-controls.js';
 import {
@@ -145,7 +150,7 @@ import {
 import { BotModelPinSummary } from './model-pin.js';
 import { store } from './store.js';
 import { toast } from './toast.js';
-import { sendJson, type DashboardJsonResponse } from './dashboard-api.js';
+import { requestJson, sendJson, type DashboardJsonResponse } from './dashboard-api.js';
 import { cliAvailabilityRevision, useCliAvailability } from './cli-availability.js';
 import { caughtErrorText, configErrorText, responseErrorText, saveBotField, type StatusMessage } from './bot-defaults-save.js';
 import { sessionMutationBlockedText } from './session-mutation-blocked.js';
@@ -164,6 +169,7 @@ import { botAvatarHtml, larkConsoleUrl, loadNameMaps, overrideBotAvatar, ui } fr
 import { fetchGroupsSnapshot, type GroupChat } from './groups-api.js';
 import { SearchableGroupPicker } from './searchable-group-picker.js';
 import { controlCsrfHeaders } from './control-csrf.js';
+import { SessionPromptInjectionBulk } from './session-prompt-injection.js';
 import {
   DEFAULT_GRANT_DURATION_MS,
   DEFAULT_GRANT_QUOTA,
@@ -259,8 +265,47 @@ const MAX_SG_TAG_NAME_LENGTH = 60;
 
 export type PatchBot = (appId: string, patch: Partial<BotDefaultsRow> | ((bot: BotDefaultsRow) => BotDefaultsRow)) => void;
 export type CardPrefPatch = Record<string, boolean | number | null | string | string[]>;
+const CARD_VISIBILITY_FIELDS = ['disableStreamingCard', 'hideClosedCardWorkingDir', 'hideClosedCardResumeCommand'] as const;
+type CardVisibilityValues = Record<typeof CARD_VISIBILITY_FIELDS[number], boolean>;
+type SaveCardVisibility = (patch: CardPrefPatch) => Promise<boolean>;
+type CardVisibilitySaveState = { pending: boolean; status: StatusMessage; unconfirmed?: boolean };
+// Keep only uncertain results across SPA page navigation. No values or writes
+// are retained, and a healthy explicit refresh clears the marker.
+let unconfirmedVisibilitySaves = new Map<string, CardVisibilitySaveState>();
+const lastConfirmedVisibilityWrites = new Map<string, object>();
+const unconfirmedVisibilityListeners = new Set<() => void>();
+function subscribeUnconfirmedVisibility(listener: () => void) {
+  unconfirmedVisibilityListeners.add(listener);
+  return () => { unconfirmedVisibilityListeners.delete(listener); };
+}
+function retainUnconfirmedVisibility(appId: string, state?: CardVisibilitySaveState): void {
+  if (!state && !unconfirmedVisibilitySaves.has(appId)) return;
+  unconfirmedVisibilitySaves = new Map(unconfirmedVisibilitySaves);
+  if (state) unconfirmedVisibilitySaves.set(appId, state);
+  else unconfirmedVisibilitySaves.delete(appId);
+  for (const listener of unconfirmedVisibilityListeners) listener();
+}
+type ReactionEmojiValues = Record<ReactionEmojiKey, string | null>;
 
 type JsonResponse = DashboardJsonResponse;
+type SaveReactionEmojis = (patch: Partial<ReactionEmojiValues>) => Promise<boolean>;
+type ReactionEmojiSaveState = { pending: boolean; status: StatusMessage };
+
+async function fetchCardPreferenceRows(): Promise<BotDefaultsRow[]> {
+  const body = await requestJson<{ bots?: BotDefaultsRow[] }>('/api/bots', {
+    cache: 'no-store', signal: AbortSignal.timeout(5000),
+  });
+  return Array.isArray(body?.bots) ? body.bots : [];
+}
+
+function onlineReactionEmojis(bot: BotDefaultsRow | undefined): ReactionEmojiValues | null {
+  if (!bot || bot.error || bot.online === false) return null;
+  if (bot.receivedReactionEmoji === undefined || bot.doneReactionEmoji === undefined) return null;
+  return {
+    receivedReactionEmoji: readReactionEmoji(bot.receivedReactionEmoji),
+    doneReactionEmoji: readReactionEmoji(bot.doneReactionEmoji),
+  };
+}
 
 type NativeSlashCommandRow = {
   command: string;
@@ -778,7 +823,7 @@ function sessionCapStateLabel(cap: number | null, tr: ReturnType<typeof useT>): 
     : tr('botDefaults.maxLiveWorkersStateOn', { count: cap });
 }
 
-export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any): BotDefaultsRow {
+export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submittedPatch?: CardPrefPatch): BotDefaultsRow {
   return {
     ...bot,
     // The server omits default-true keys; overwrite old false values as well.
@@ -786,7 +831,8 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any): BotDefau
     showReplyTiming: body.showReplyTiming,
     usageDisplay: body.usageDisplay,
     showUsageQuota: body.showUsageQuota !== false,
-    disableStreamingCard: body.disableStreamingCard,
+    disableStreamingCard: submittedPatch && !Object.hasOwn(submittedPatch, 'disableStreamingCard')
+      ? bot.disableStreamingCard : body.disableStreamingCard,
     replyCardMode: body.replyCardMode,
     hiddenStreamingCardButtons: body.hiddenStreamingCardButtons,
     streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(body),
@@ -796,6 +842,12 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any): BotDefau
     pinStreamingCard: body.pinStreamingCard,
     silentTurnReactions: body.silentTurnReactions,
     suppressResumeSuccessNotice: body.suppressResumeSuccessNotice,
+    // A save response is a full, possibly older snapshot. An unrelated write
+    // must not roll back privacy choices already received by a refresh.
+    hideClosedCardWorkingDir: submittedPatch && !Object.hasOwn(submittedPatch, 'hideClosedCardWorkingDir')
+      ? bot.hideClosedCardWorkingDir : body.hideClosedCardWorkingDir,
+    hideClosedCardResumeCommand: submittedPatch && !Object.hasOwn(submittedPatch, 'hideClosedCardResumeCommand')
+      ? bot.hideClosedCardResumeCommand : body.hideClosedCardResumeCommand,
     codexAppCleanInput: body.codexAppCleanInput,
     codexBrowser: body.codexBrowser,
     codexBrowserAutoApproveOrigins: body.codexBrowserAutoApproveOrigins,
@@ -875,7 +927,7 @@ export function resolveBotDefaultsTarget(
   doc: Pick<Document, 'getElementById'>,
   tr: (key: string) => string,
   provider: ProviderKind = 'lark',
-): { target: HTMLElement | null; block: ScrollLogicalPosition; missing: string | null } {
+): { target: HTMLElement | null; block: ScrollLogicalPosition; missing: string | null; hint?: 'reactionEmoji.statusCardOffHint' } {
   const label = (key: string) => tr(providerLabelKey(provider, key));
   const tabButton = doc.getElementById(`bd-tab-${link.tab}`);
   const section = link.section;
@@ -886,6 +938,14 @@ export function resolveBotDefaultsTarget(
   const sectionEl = section.tile ? findLabeledElement(tile, label(section.titleKey))?.closest<HTMLElement>('.bd-section') ?? tile : tile;
   if (!link.field) return { target: sectionEl, block: 'start', missing: null };
   const fieldLabel = findLabeledElement(sectionEl, label(link.field));
+  if (provider === 'lark' && section.id === 'card-behavior' && REACTION_EMOJI_KEYS.some(key => link.field === `botDefaults.${key}`)) {
+    const reactionTarget = fieldLabel ?? sectionEl.querySelectorAll<HTMLElement>('[data-reaction-emoji-upgrade-required]')[0];
+    if (reactionTarget?.closest('[data-card-off-options][hidden]')) {
+      const statusCardToggle = sectionEl.querySelectorAll<HTMLElement>('.bd-card-primary-toggle')[0];
+      return { target: statusCardToggle ?? sectionEl, block: 'center', missing: null, hint: 'reactionEmoji.statusCardOffHint' };
+    }
+    if (reactionTarget && !fieldLabel) return { target: reactionTarget, block: 'center', missing: null };
+  }
   if (!fieldLabel) return { target: sectionEl, block: 'start', missing: label(link.field) };
   // settings-field-row 是共享编辑器（如 prompt-cache）的行容器，bd-sg-tag-name 是会话群标签输入行；
   // 这两类行的标题是裸 label/span，closest 到行容器后整行高亮，找不到时退回标题元素本身。
@@ -896,7 +956,7 @@ export function resolveBotDefaultsTarget(
 }
 
 function focusBotDefaultsTarget(link: BotDefaultsDeepLink, tr: ReturnType<typeof useT>, provider: ProviderKind, align?: ScrollLogicalPosition): void {
-  const { target, block: resolvedBlock, missing } = resolveBotDefaultsTarget(link, document, tr, provider);
+  const { target, block: resolvedBlock, missing, hint } = resolveBotDefaultsTarget(link, document, tr, provider);
   if (target) {
     const block = align ?? resolvedBlock;
     // 资料头（含分类栏）在宽屏下是吸顶的：区块从顶部露出时要让开它，否则标题和闪烁框被挡住。
@@ -910,7 +970,8 @@ function focusBotDefaultsTarget(link: BotDefaultsDeepLink, tr: ReturnType<typeof
     target.classList.add('palette-target-flash');
     window.setTimeout(() => target.classList.remove('palette-target-flash'), 2_400);
   }
-  if (missing) toast(tr('botDefaults.deepLinkNotShown', { name: missing }));
+  if (hint) toast(tr(hint));
+  else if (missing) toast(tr('botDefaults.deepLinkNotShown', { name: missing }));
 }
 
 /**
@@ -971,6 +1032,13 @@ export function BotDefaultsPage() {
   // refresh()es can overlap, so a slow earlier response must not clobber a
   // newer roster ("后发先回"). Only the latest in-flight request commits.
   const refreshGateRef = useRef(createRefreshGate());
+  const latestRosterRead = useRef<{ pending: boolean; settled: Promise<void>; finish(): void } | null>(null);
+  const pendingVisibilitySaves = useRef(new Set<string>());
+  const [visibilitySaves, setVisibilitySaves] = useState(() => new Map<string, CardVisibilitySaveState>());
+  const retainedVisibilitySaves = useSyncExternalStore(subscribeUnconfirmedVisibility,
+    () => unconfirmedVisibilitySaves, () => unconfirmedVisibilitySaves);
+  const pendingReactionSaves = useRef(new Set<string>());
+  const [reactionSaves, setReactionSaves] = useState(() => new Map<string, ReactionEmojiSaveState>());
   const [bots, setBots] = useState<BotDefaultsRow[]>([]);
   const wecom = useWecomConnections();
   const dingtalk = useDingtalkConnections();
@@ -1033,6 +1101,15 @@ export function BotDefaultsPage() {
   const refresh = useCallback(async (clearProfileRoles = false) => {
     if (clearProfileRoles) setProfileRoleVersion(version => version + 1);
     const req = refreshGateRef.current.begin();
+    let settle!: () => void;
+    const rosterRead = {
+      pending: true,
+      settled: new Promise<void>(resolve => { settle = resolve; }),
+      finish() { this.pending = false; settle(); },
+    };
+    // Either a completed or superseded read releases a waiting emoji save.
+    latestRosterRead.current?.finish();
+    latestRosterRead.current = rosterRead;
     setLoading(true);
     try {
       const [nextBots, nextCli, nextBrandEnabled, nextAgents] = await Promise.all([
@@ -1046,6 +1123,16 @@ export function BotDefaultsPage() {
       // would overwrite the fresher roster and re-hide the new bot.
       if (!mountedRef.current || !req.commit()) return;
       setBots(nextBots.bots);
+      const confirmedVisibilityIds = nextBots.bots.filter(bot =>
+        !pendingVisibilitySaves.current.has(bot.larkAppId) && !bot.error && bot.online !== false
+        && bot.cardVisibilityWritePending === false
+        && CARD_VISIBILITY_FIELDS.every(field => typeof bot[field] === 'boolean')).map(bot => bot.larkAppId);
+      for (const appId of confirmedVisibilityIds) retainUnconfirmedVisibility(appId);
+      setVisibilitySaves(current => {
+        const next = new Map(current);
+        for (const appId of confirmedVisibilityIds) next.delete(appId);
+        return next;
+      });
       if (nextAgents) {
         const byId = new Map(nextAgents.agents.map(agent => [agent.id, agent]));
         setLinkedAgentNames(Object.fromEntries(Object.entries(nextAgents.links)
@@ -1059,6 +1146,7 @@ export function BotDefaultsPage() {
       setCliState(nextCli);
       setBrandEnabled(nextBrandEnabled);
     } finally {
+      rosterRead.finish();
       // Only the latest request owns the loading flag — an out-of-order earlier
       // response must not flip loading off while the newest is still pending.
       if (mountedRef.current && req.commit()) setLoading(false);
@@ -1078,7 +1166,11 @@ export function BotDefaultsPage() {
     const offBots = store.onBotsChanged(() => {
       if (mountedRef.current) void refresh();
     });
-    return () => { mountedRef.current = false; offBots(); };
+    return () => {
+      mountedRef.current = false;
+      latestRosterRead.current?.finish();
+      offBots();
+    };
   }, [refresh]);
 
   useEffect(() => {
@@ -1252,6 +1344,145 @@ export function BotDefaultsPage() {
     }));
   }, []);
 
+  async function saveCardVisibility(appId: string, patch: CardPrefPatch): Promise<boolean> {
+    const retained = unconfirmedVisibilitySaves.get(appId);
+    if (retained) {
+      setVisibilitySaves(current => new Map(current).set(appId, retained));
+      return false;
+    }
+    const pending = pendingVisibilitySaves.current;
+    if (pending.has(appId)) return false;
+    pending.add(appId);
+    setVisibilitySaves(current => new Map(current).set(appId, { pending: true, status: null }));
+    const confirmedAtStart = lastConfirmedVisibilityWrites.get(appId);
+    const rosterAtStart = latestRosterRead.current;
+    const startedDuringRefresh = rosterAtStart?.pending === true;
+    const submittedFields = CARD_VISIBILITY_FIELDS.filter(field => Object.hasOwn(patch, field));
+    let status: StatusMessage = null;
+    let unconfirmed = false;
+    let uncertaintyMarker: CardVisibilitySaveState | undefined;
+    try {
+      const res = await sendJson('PUT', `/api/bots/${encodeURIComponent(appId)}/card-prefs`, patch).catch(error => ({
+        ok: false, status: 0, body: { error: caughtErrorText(error) },
+      }));
+      // A newer confirmed save already superseded this old failure.
+      if (!res.ok && lastConfirmedVisibilityWrites.get(appId) !== confirmedAtStart) return false;
+      if (!mountedRef.current) {
+        unconfirmed = !res.ok && (res.status === 0 || res.status === 408 || res.status >= 500);
+        if (unconfirmed) status = { text: `✗ ${tr('botDefaults.cardVisibilitySaveUnconfirmed')}` };
+        return false;
+      }
+      if (res.ok && !startedDuringRefresh && latestRosterRead.current === rosterAtStart
+        && res.body.cardVisibilityWritePending !== true
+        && submittedFields.every(field => typeof res.body[field] === 'boolean')) {
+        patchBot(appId, { ...Object.fromEntries(submittedFields.map(field => [field, res.body[field]])), cardVisibilityWritePending: false });
+        lastConfirmedVisibilityWrites.set(appId, {});
+        retainUnconfirmedVisibility(appId);
+        status = { ok: true, text: `✓ ${tr('botDefaults.cardPrefSaved')}` };
+        return true;
+      }
+      if (!res.ok && res.status !== 0 && res.status !== 408 && res.status < 500) {
+        status = { text: `✗ ${configErrorText(res, tr)}` };
+        return false;
+      }
+      // A failed response may follow a successful rename. A concurrent refresh
+      // may have read before that rename. Reconcile only these three fields;
+      // do not reload the editor or replay an older complete save snapshot.
+      if (!res.ok) {
+        unconfirmed = true;
+        uncertaintyMarker = { pending: false, unconfirmed: true,
+          status: { text: `✗ ${tr('botDefaults.cardVisibilitySaveUnconfirmed')}` } };
+        retainUnconfirmedVisibility(appId, uncertaintyMarker);
+      }
+      while (mountedRef.current) {
+        const rosterRead = latestRosterRead.current;
+        if (rosterRead?.pending) { await rosterRead.settled; continue; }
+        const rows = await fetchCardPreferenceRows().catch(() => []);
+        if (!mountedRef.current) return false;
+        if (latestRosterRead.current !== rosterRead) continue;
+        const bot = rows.find(row => row.larkAppId === appId);
+        if (!bot || bot.error || bot.online === false
+          || bot.cardVisibilityWritePending !== false
+          || !CARD_VISIBILITY_FIELDS.every(field => typeof bot[field] === 'boolean')) {
+          unconfirmed = true;
+          status = { text: `✗ ${tr('botDefaults.cardVisibilitySaveUnconfirmed')}` };
+          return false;
+        }
+        const values = Object.fromEntries(CARD_VISIBILITY_FIELDS.map(field => [field, bot[field]])) as CardVisibilityValues;
+        patchBot(appId, { ...values, cardVisibilityWritePending: false });
+        const confirmed = submittedFields.every(field => values[field] === patch[field]);
+        if (confirmed) {
+          lastConfirmedVisibilityWrites.set(appId, {});
+          retainUnconfirmedVisibility(appId);
+        }
+        unconfirmed = !res.ok && !confirmed;
+        status = confirmed
+          ? { ok: true, text: `✓ ${tr('botDefaults.cardPrefSaved')}` }
+          : { text: `✗ ${tr(unconfirmed ? 'botDefaults.cardVisibilitySaveUnconfirmed' : 'botDefaults.cardVisibilityReadBackDifferent')}` };
+        return confirmed;
+      }
+      return false;
+    } finally {
+      pending.delete(appId);
+      if (unconfirmed && !uncertaintyMarker) retainUnconfirmedVisibility(appId, { pending: false, status, unconfirmed: true });
+      if (mountedRef.current) setVisibilitySaves(current => new Map(current).set(appId, { pending: false, status, unconfirmed }));
+    }
+  }
+
+  async function saveReactionEmojis(appId: string, patch: Partial<ReactionEmojiValues>): Promise<boolean> {
+    const pending = pendingReactionSaves.current;
+    if (pending.has(appId)) return false;
+    pending.add(appId);
+    setReactionSaves(current => new Map(current).set(appId, { pending: true, status: null }));
+    const rosterAtStart = latestRosterRead.current;
+    const startedDuringRefresh = rosterAtStart?.pending === true;
+    let status: StatusMessage = null;
+    try {
+      const response = await sendJson('PUT', `/api/bots/${encodeURIComponent(appId)}/card-prefs`, patch).catch(error => ({
+        ok: false, status: 0, body: { error: caughtErrorText(error) },
+      }));
+      if (!mountedRef.current) return false;
+
+      if (response.ok && !startedDuringRefresh && latestRosterRead.current === rosterAtStart) {
+        patchBot(appId, patch);
+        status = { ok: true, text: `✓ ${tr('botDefaults.cardPrefSaved')}` };
+        return true;
+      }
+      if (!response.ok && response.status !== 0 && response.status !== 408 && response.status < 500) {
+        status = { text: `✗ ${configErrorText(response, tr)}` };
+        return false;
+      }
+
+      // A refresh may have captured data from before the write. It can finish
+      // independently so other bots stay usable while this one reconciles.
+      while (mountedRef.current) {
+        const rosterRead = latestRosterRead.current;
+        if (rosterRead?.pending) {
+          await rosterRead.settled;
+          continue;
+        }
+        const rows = await fetchCardPreferenceRows().catch(() => []);
+        if (!mountedRef.current) break;
+        if (latestRosterRead.current !== rosterRead) continue;
+        const values = onlineReactionEmojis(rows.find(row => row.larkAppId === appId));
+        if (!values) {
+          status = { text: `✗ ${tr('reactionEmoji.saveUnconfirmed')}` };
+          break;
+        }
+        patchBot(appId, values);
+        const confirmed = REACTION_EMOJI_KEYS.every(field => patch[field] === undefined || values[field] === patch[field]);
+        status = confirmed
+          ? { ok: true, text: `✓ ${tr('reactionEmoji.saveConfirmed')}` }
+          : { text: `✗ ${tr('reactionEmoji.saveReadBackDifferent')}` };
+        return confirmed;
+      }
+      return false;
+    } finally {
+      pending.delete(appId);
+      if (mountedRef.current) setReactionSaves(current => new Map(current).set(appId, { pending: false, status }));
+    }
+  }
+
   const reload = async () => {
     setWecomConfigGeneration(value=>value+1);
     setRefreshing(true);
@@ -1295,6 +1526,12 @@ export function BotDefaultsPage() {
         bots={bots}
         cliState={cliState}
         patchBot={patchBot}
+        reactionSave={reactionSaves.get(selectedBot.larkAppId)}
+        saveReactionEmojis={patch => saveReactionEmojis(selectedBot.larkAppId, patch)}
+        saveCardVisibility={patch => saveCardVisibility(selectedBot.larkAppId, patch)}
+        visibilitySave={visibilitySaves.get(selectedBot.larkAppId)?.pending
+          ? visibilitySaves.get(selectedBot.larkAppId)
+          : retainedVisibilitySaves.get(selectedBot.larkAppId) ?? visibilitySaves.get(selectedBot.larkAppId)}
         refreshBot={() => { void refresh(); }}
         brandEnabled={brandEnabled}
         activeTab={activeTab}
@@ -1359,6 +1596,7 @@ export function BotDefaultsPage() {
         </div>
       </div>
       {dingtalk.error ? <p role="alert" className="hint-warn">{dingtalkErrorText(dingtalk.error, tr)}</p> : null}
+      {ui.authed ? <SessionPromptInjectionBulk bots={bots} /> : null}
       <div className="bd-layout">
         <aside id="bd-roster" className="bd-roster">
           <form id="bd-filters" className="filters dashboard-toolbar" onSubmit={event => event.preventDefault()}>
@@ -1617,6 +1855,10 @@ export function BotDefaultsCard(props: {
   bots: BotDefaultsRow[];
   cliState: CliOptionsState;
   patchBot: PatchBot;
+  reactionSave?: ReactionEmojiSaveState;
+  saveReactionEmojis?: SaveReactionEmojis;
+  saveCardVisibility?: SaveCardVisibility;
+  visibilitySave?: CardVisibilitySaveState;
   refreshBot?(): void;
   brandEnabled: boolean;
   activeTab: BotDefaultsTab;
@@ -1645,13 +1887,14 @@ export function BotDefaultsCard(props: {
     onClear: props.onClearFilter,
   });
 
+  const cardPrefsUrl = `/api/bots/${encodeURIComponent(bot.larkAppId)}/card-prefs`;
   const putCardPref = useCallback(async (patch: CardPrefPatch): Promise<JsonResponse> => {
-    const res = await sendJson('PUT', `/api/bots/${encodeURIComponent(bot.larkAppId)}/card-prefs`, patch);
+    const res = await sendJson('PUT', cardPrefsUrl, patch);
     if (res.ok) {
-      patchBot(bot.larkAppId, current => patchCardPrefsFromBody(current, res.body));
+      patchBot(bot.larkAppId, current => patchCardPrefsFromBody(current, res.body, patch));
     }
     return res;
-  }, [bot.larkAppId, patchBot]);
+  }, [bot.larkAppId, cardPrefsUrl, patchBot]);
 
   if (bot.error) {
     return (
@@ -1756,6 +1999,7 @@ export function BotDefaultsCard(props: {
               <CrossBotSection bot={bot} putCardPref={putCardPref} />
             </section>
             <section className="bd-tile" id={botDefaultsSectionDomId('session-cap')}><SessionCapSection bot={bot} patchBot={patchBot} /></section>
+            <section className="bd-tile" id={botDefaultsSectionDomId('execution-concurrency')}><ExecutionConcurrencySection bot={bot} patchBot={patchBot} /></section>
             {/* 原生归档只作用于自有本地 Codex 会话（ownedLocalCodex）；其它 CLI 只在留有显式覆盖时显示，以便清除。 */}
             {codexArchiveSectionVisible(bot) ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('codex-archive')}><CodexArchiveSection bot={bot} patchBot={patchBot} /></section>
@@ -1801,7 +2045,7 @@ export function BotDefaultsCard(props: {
         {caps.cards?<>
         <LazyTabPanel id="cards" active={activeTab === 'cards'}>
           <BdTabGrid filter={filterForTab('cards')}>
-            <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('card-behavior')}><CardBehaviorSection {...sectionProps.cardBehavior} bot={bot} putCardPref={putCardPref} /></section>
+            <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('card-behavior')}><CardBehaviorSection {...sectionProps.cardBehavior} bot={bot} putCardPref={putCardPref} saveReactionEmojis={props.saveReactionEmojis} reactionSave={props.reactionSave} saveCardVisibility={props.saveCardVisibility} visibilitySave={props.visibilitySave} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('long-task-reminder')}><LongTaskReminderSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('session-tag')}><SessionTagSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('feedback')}><FeedbackSettingsSection {...sectionProps.feedback} bot={bot} patchBot={patchBot} active={props.activeTab === 'cards'} /></section>
@@ -3092,6 +3336,7 @@ function QuotaFallbackSection(props: { bot: BotDefaultsRow; bots: BotDefaultsRow
 }
 
 type QuotaFallbackChainStepDraft = { cliId: string; model: string };
+type QuotaFallbackChainNotice = 'thread' | 'owner-dm' | 'off';
 
 function quotaFallbackChainDraft(config: BotDefaultsRow['quotaFallbackChain']): QuotaFallbackChainStepDraft[] {
   const steps = config?.steps.map(step => ({ cliId: step.cliId, model: step.model ?? '' })) ?? [];
@@ -3104,6 +3349,7 @@ export function QuotaFallbackChainSection(props: { bot: BotDefaultsRow; cliState
   const [enabled, setEnabled] = useState(initial?.enabled === true);
   const [kinds, setKinds] = useState<QuotaFallbackKind[]>(initial?.kinds ?? ['usage', 'rate']);
   const [steps, setSteps] = useState<QuotaFallbackChainStepDraft[]>(() => quotaFallbackChainDraft(initial));
+  const [notice, setNotice] = useState<QuotaFallbackChainNotice>(initial?.notice ?? 'thread');
   const [detected, setDetected] = useState<Record<string, readonly string[]>>({});
   const requestedModels = useRef(new Set<string>());
   const [status, setStatus] = useState<StatusMessage>(null);
@@ -3114,6 +3360,7 @@ export function QuotaFallbackChainSection(props: { bot: BotDefaultsRow; cliState
     setEnabled(next?.enabled === true);
     setKinds(next?.kinds ?? ['usage', 'rate']);
     setSteps(quotaFallbackChainDraft(next));
+    setNotice(next?.notice ?? 'thread');
   }, [props.bot.quotaFallbackChain]);
 
   // A step launches the stock CLI, so its catalogue is probed without this bot's runtime.
@@ -3172,6 +3419,7 @@ export function QuotaFallbackChainSection(props: { bot: BotDefaultsRow; cliState
           enabled,
           kinds,
           steps: steps.map(step => ({ cliId: step.cliId, ...(step.model.trim() ? { model: step.model.trim() } : {}) })),
+          ...(notice !== 'thread' ? { notice } : {}),
         },
       );
       if (res.ok && res.body.ok) {
@@ -3267,6 +3515,21 @@ export function QuotaFallbackChainSection(props: { bot: BotDefaultsRow; cliState
             </label>
           ))}
         </div>
+      </div>
+      <div className="bd-row">
+        <FieldTitle help={tr('botDefaults.quotaFallbackChainNoticeHelp')}>{tr('botDefaults.quotaFallbackChainNotice')}</FieldTitle>
+        <DropdownField<QuotaFallbackChainNotice>
+          dataInput="quotaFallbackChainNotice"
+          ariaLabel={tr('botDefaults.quotaFallbackChainNotice')}
+          value={notice}
+          disabled={busy || !enabled}
+          options={[
+            { value: 'thread', label: tr('botDefaults.quotaFallbackChainNoticeThread') },
+            { value: 'owner-dm', label: tr('botDefaults.quotaFallbackChainNoticeOwnerDm') },
+            { value: 'off', label: tr('botDefaults.quotaFallbackChainNoticeOff') },
+          ]}
+          onChange={setNotice}
+        />
       </div>
       <small className="bd-section-note">{tr('botDefaults.quotaFallbackChainNote')}</small>
       <div className="actions">
@@ -5002,7 +5265,7 @@ export function BotAgentSection(props: {
   const isCodexSelection = selectedCliId === 'codex' || selectedCliId === 'codex-app';
   const isReasoningSelection = cliSupportsReasoningEffort(cliKey);
   const isDsh = selectedCliId === 'dsh';
-  const supportsTurnTimeout = isDsh || selectedCliId === 'minimax' || selectedCliId === 'atomcode';
+  const supportsTurnTimeout = isDsh || selectedCliId === 'minimax' || selectedCliId === 'atomcode' || selectedCliId === 'qodercli';
   const reasoningEffortOptions = useMemo(
     () => {
       const capability = isTraex ? detectedModels?.modelCapabilities?.find(entry => entry.slug.toLowerCase() === model.toLowerCase()) : undefined;
@@ -8650,19 +8913,38 @@ export function botSandboxBlocksReplyCard(bot: Pick<BotDefaultsRow, 'sandbox' | 
   return mode === 'oncall' || mode === 'scratch' || bot.readIsolation === true;
 }
 
-export function CardBehaviorSection(props: { supportedFields?: readonly CardBehaviorField[]; supportedButtons?: readonly StreamingCardButtonId[]; bot: BotDefaultsRow; putCardPref(patch: CardPrefPatch): Promise<JsonResponse> }) {
+export function CardBehaviorSection(props: {
+  supportedFields?: readonly CardBehaviorField[];
+  supportedButtons?: readonly StreamingCardButtonId[];
+  bot: BotDefaultsRow;
+  putCardPref(patch: CardPrefPatch): Promise<JsonResponse>;
+  saveReactionEmojis?: SaveReactionEmojis;
+  reactionSave?: ReactionEmojiSaveState;
+  saveCardVisibility?: SaveCardVisibility;
+  visibilitySave?: CardVisibilitySaveState;
+}) {
   const tr = useT();
   // 字段 / 按钮白名单由能力表给（企业微信卡片传入，飞书卡片不收窄）。
   const supports = (field: CardBehaviorField) => cardFieldSupported({ cardFields: props.supportedFields }, field);
   const { bot, putCardPref } = props;
   const copy = providerCopy(bot);
   const quietPreset = providerProfile(bot).quietPreset;
+  const reactionEmojisAvailable = bot.receivedReactionEmoji !== undefined && bot.doneReactionEmoji !== undefined;
+  const reactionBusy = props.reactionSave?.pending === true;
   const [footerPrefs, setFooterPrefs] = useState(() => normalizeReplyFooter(bot));
   const [showTiming, setShowTiming] = useState(bot.showReplyTiming === true);
   useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterModel, bot.replyFooterUsage, bot.replyFooterRecipients, bot.replyFooterVoice, bot.showReplyTiming]);
   const [usageDisplay, setUsageDisplay] = useState<'streaming' | 'footer' | 'off'>(bot.usageDisplay ?? 'streaming');
   const [showUsageQuota, setShowUsageQuota] = useState(bot.showUsageQuota !== false);
-  const [disableStreaming, setDisableStreaming] = useState(bot.disableStreamingCard === true);
+  const [localDisableStreaming, setDisableStreaming] = useState(bot.disableStreamingCard === true);
+  const [visibilityDraft, setVisibilityDraft] = useState<{ bot: BotDefaultsRow; patch: Partial<CardVisibilityValues> } | null>(null);
+  const visibilityValues = {
+    disableStreamingCard: bot.disableStreamingCard === true,
+    hideClosedCardWorkingDir: bot.hideClosedCardWorkingDir === true,
+    hideClosedCardResumeCommand: bot.hideClosedCardResumeCommand === true,
+    ...(visibilityDraft?.bot === bot ? visibilityDraft.patch : {}),
+  };
+  const disableStreaming = props.saveCardVisibility ? visibilityValues.disableStreamingCard : localDisableStreaming;
   const [replyMode, setReplyMode] = useState(bot.replyCardMode ?? 'legacy');
   const [hiddenButtons, setHiddenButtons] = useState<StreamingCardButtonId[]>(bot.hiddenStreamingCardButtons ?? []);
   const [foldedLayout, setFoldedLayout] = useState(resolveStreamingCardFoldedLayout(bot));
@@ -8671,7 +8953,25 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
   const [autoTitle, setAutoTitle] = useState(bot.streamingCardAutoTitle === true);
   const [pinStreamingCard, setPinStreamingCard] = useState(bot.pinStreamingCard === true);
   const [silentReactions, setSilentReactions] = useState(bot.silentTurnReactions === true);
+  const [pendingReactionEmojis, setPendingReactionEmojis] = useState<{
+    bot: BotDefaultsRow;
+    patch: Partial<ReactionEmojiValues>;
+  } | null>(null);
+  const [reactionDraftRevision, setReactionDraftRevision] = useState(0);
+  const reactionEmojis = {
+    receivedReactionEmoji: readReactionEmoji(bot.receivedReactionEmoji),
+    doneReactionEmoji: readReactionEmoji(bot.doneReactionEmoji),
+    ...(pendingReactionEmojis?.bot === bot ? pendingReactionEmojis.patch : {}),
+  };
   const [quietResumeNotice, setQuietResumeNotice] = useState(bot.suppressResumeSuccessNotice === true);
+  const [localHideClosedDir, setHideClosedDir] = useState(bot.hideClosedCardWorkingDir === true);
+  const [localHideClosedCommand, setHideClosedCommand] = useState(bot.hideClosedCardResumeCommand === true);
+  const hideClosedDir = props.saveCardVisibility ? visibilityValues.hideClosedCardWorkingDir : localHideClosedDir;
+  const hideClosedCommand = props.saveCardVisibility ? visibilityValues.hideClosedCardResumeCommand : localHideClosedCommand;
+  useEffect(() => {
+    setHideClosedDir(bot.hideClosedCardWorkingDir === true);
+    setHideClosedCommand(bot.hideClosedCardResumeCommand === true);
+  }, [bot]);
   const [writableLink, setWritableLink] = useState(bot.writableTerminalLinkInCard === true);
   const [goalStatusCard, setGoalStatusCard] = useState(bot.goalStatusCard === true);
   const [followUpReply, setFollowUpReply] = useState(bot.followUpReply === true);
@@ -8690,7 +8990,8 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
   const [showTools, setShowTools] = useState(bot.replyCardShowTools !== false);
   const [nativeCot, setNativeCot] = useState(bot.replyCardNativeCot === true);
   const [status, setStatus] = useState<StatusMessage>(null);
-  const [busy, setBusy] = useState<string | null>(null);
+  const [localBusy, setBusy] = useState<string | null>(null);
+  const busy = localBusy ?? (props.visibilitySave?.pending ? 'visibility' : null);
 
   useEffect(() => {
     setUsageDisplay(bot.usageDisplay ?? 'streaming');
@@ -8721,6 +9022,14 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
   }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
 
   async function savePatch(patch: CardPrefPatch, key: string, rollback?: () => void): Promise<void> {
+    if (props.saveCardVisibility && CARD_VISIBILITY_FIELDS.some(field => Object.hasOwn(patch, field))) {
+      if (props.visibilitySave?.pending || props.visibilitySave?.unconfirmed) return;
+      setStatus(null);
+      setVisibilityDraft({ bot, patch: patch as Partial<CardVisibilityValues> });
+      try { await props.saveCardVisibility(patch); }
+      finally { setVisibilityDraft(null); }
+      return;
+    }
     await saveBotField({
       request: () => putCardPref(patch),
       strict: false,
@@ -8729,6 +9038,21 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
       saved: tr('botDefaults.cardPrefSaved'),
       rollback,
     });
+  }
+
+  async function saveReactionEmojis(patch: Partial<ReactionEmojiValues>): Promise<boolean> {
+    if (!props.saveReactionEmojis || reactionBusy) return false;
+    const resetting = REACTION_EMOJI_KEYS.every(field => patch[field] === null);
+    // Keep drafts intact while a reset is pending. A confirmed reset clears
+    // even the draft of a field whose saved value was already the default.
+    if (!resetting) setPendingReactionEmojis({ bot, patch });
+    try {
+      const saved = await props.saveReactionEmojis(patch);
+      if (saved && resetting) setReactionDraftRevision(revision => revision + 1);
+      return saved;
+    } finally {
+      setPendingReactionEmojis(null);
+    }
   }
 
   const usageDisplayOptions: DropdownFieldOption<'streaming' | 'footer' | 'off'>[] = [
@@ -8810,7 +9134,7 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
           <ToggleRow
             className="bd-card-primary-toggle"
             checked={!disableStreaming}
-            disabled={busy !== null}
+            disabled={busy !== null || props.visibilitySave?.unconfirmed === true}
             supported={supports('disableStreamingCard')} dataAction="toggle-disable-streaming"
             title={tr(copy.autoStreamingTitle)}
             description={tr(copy.autoStreamingDescription)}
@@ -8822,7 +9146,38 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
               void savePatch({ disableStreamingCard: nextDisabled }, 'streaming', () => setDisableStreaming(previous));
             }}
           />
-          <div className="bd-card-dependent" data-card-off-options hidden={!disableStreaming||!supports('silentTurnReactions')}>
+          {!disableStreaming && providerOf(bot) === 'lark' && !bot.apiOnly && (
+            <div className="bd-card-dependent" data-closed-card-options>
+              <h4 className="bd-card-setting-heading">{tr('botDefaults.closedCardInfo')}</h4>
+              <ToggleRow
+                checked={hideClosedDir}
+                disabled={busy !== null || props.visibilitySave?.unconfirmed === true}
+                supported={supports('hideClosedCardWorkingDir')} dataAction="toggle-hide-closed-card-working-dir"
+                title={tr('botDefaults.hideClosedCardWorkingDir')}
+                description={tr('botDefaults.hideClosedCardWorkingDirDescription')}
+                help={tr('botDefaults.hideClosedCardWorkingDirHelp')}
+                onChange={checked => {
+                  const previous = hideClosedDir;
+                  setHideClosedDir(checked);
+                  void savePatch({ hideClosedCardWorkingDir: checked }, 'hideClosedCardWorkingDir', () => setHideClosedDir(previous));
+                }}
+              />
+              <ToggleRow
+                checked={hideClosedCommand}
+                disabled={busy !== null || props.visibilitySave?.unconfirmed === true}
+                supported={supports('hideClosedCardResumeCommand')} dataAction="toggle-hide-closed-card-resume-command"
+                title={tr('botDefaults.hideClosedCardResumeCommand')}
+                description={tr('botDefaults.hideClosedCardResumeCommandDescription')}
+                help={tr('botDefaults.hideClosedCardResumeCommandHelp')}
+                onChange={checked => {
+                  const previous = hideClosedCommand;
+                  setHideClosedCommand(checked);
+                  void savePatch({ hideClosedCardResumeCommand: checked }, 'hideClosedCardResumeCommand', () => setHideClosedCommand(previous));
+                }}
+              />
+            </div>
+          )}
+          <div className="bd-card-dependent" data-card-off-options hidden={!disableStreaming || !supports('silentTurnReactions')}>
             <ToggleRow
               checked={!silentReactions}
               disabled={busy !== null}
@@ -8837,6 +9192,33 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
                 void savePatch({ silentTurnReactions: nextSilent }, 'silent', () => setSilentReactions(previous));
               }}
             />
+            {props.saveReactionEmojis && providerOf(bot) === 'lark' && !bot.apiOnly && supports('receivedReactionEmoji') && supports('doneReactionEmoji') && (reactionEmojisAvailable ? <>
+              <div className="bd-reaction-fields" aria-busy={reactionBusy} key={reactionDraftRevision}>
+                <ReactionEmojiField field="receivedReactionEmoji" title={<FieldTitle>{tr('botDefaults.receivedReactionEmoji')}</FieldTitle>}
+                  value={reactionEmojis.receivedReactionEmoji} disabled={busy !== null || reactionBusy || silentReactions}
+                  onSave={value => saveReactionEmojis({ receivedReactionEmoji: value })} />
+                <ReactionEmojiField field="doneReactionEmoji" title={<FieldTitle>{tr('botDefaults.doneReactionEmoji')}</FieldTitle>}
+                  value={reactionEmojis.doneReactionEmoji} disabled={busy !== null || reactionBusy || silentReactions}
+                  onSave={value => saveReactionEmojis({ doneReactionEmoji: value })} />
+              </div>
+              <p className="bd-section-note bd-reaction-docs">{tr('reactionEmoji.codeHelp')}{' '}
+                <a href="https://open.feishu.cn/document/server-docs/im-v1/message-reaction/emojis-introduce?lang=zh-CN"
+                  target="_blank" rel="noopener noreferrer" data-reaction-emoji-docs>{tr('reactionEmoji.docs')}</a>
+              </p>
+              {reactionEmojis.receivedReactionEmoji === reactionEmojis.doneReactionEmoji && reactionEmojis.receivedReactionEmoji !== null
+                && <p className="bd-section-note" data-reaction-same>{tr('reactionEmoji.same')}</p>}
+              <div className="bd-reaction-footer">
+                <p className="bd-section-note">{tr('reactionEmoji.applyHelp')}</p>
+                <button type="button" data-action="reset-reaction-emojis"
+                  disabled={busy !== null || reactionBusy || silentReactions || Object.values(reactionEmojis).every(value => value === null)}
+                  onClick={() => void saveReactionEmojis({ receivedReactionEmoji: null, doneReactionEmoji: null })}
+                >{tr('reactionEmoji.reset')}</button>
+              </div>
+              {reactionBusy ? <p className="bd-section-note" role="status">{tr('reactionEmoji.saving')}</p>
+                : <StatusSpan status={props.reactionSave?.status ?? null} attr={{ 'data-reaction-emoji-status': '' }} />}
+            </> : <p className="bd-section-note" data-reaction-emoji-upgrade-required role="status">
+              {tr('reactionEmoji.daemonUpgradeRequired')}
+            </p>)}
             <p role="status" data-card-pref-moot className="bd-card-mode-note">{tr('botDefaults.manualCardHint')}</p>
           </div>
           <ToggleRow
@@ -9133,7 +9515,7 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
             </div>
           )}
           <div className="bd-card-control-list">
-            {bot.usageSupported === true && (
+            {(bot.usageQuotaSupported ?? (bot.usageSupported === true)) && (
               <ToggleRow
                 checked={showUsageQuota}
                 disabled={busy !== null}
@@ -9223,8 +9605,10 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
           </div>
         </section>:null}
       </div>
+      {bot.cardVisibilityWritePending === true && !props.visibilitySave?.pending && !props.visibilitySave?.unconfirmed
+        ? <p className="bd-section-note" data-card-visibility-external-pending role="status">{tr('botDefaults.cardVisibilityExternalPending')}</p> : null}
       <div className="actions">
-        <StatusSpan status={status} attr={{ 'data-card-pref-status': '' }} />
+        <StatusSpan status={status ?? props.visibilitySave?.status ?? null} attr={{ 'data-card-pref-status': '' }} />
       </div>
     </section>
   );
@@ -10337,10 +10721,13 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
   const [autoJoin, setAutoJoin] = useState(savedForm.autoJoinNewGroups);
   const [autoJoinSolo, setAutoJoinSolo] = useState(savedForm.autoJoinSoloGroups);
   const [decisionCards, setDecisionCards] = useState(savedForm.decisionCards);
+  const [taskBoardCard, setTaskBoardCard] = useState(savedForm.taskBoardCard === true);
   const [closeHints, setCloseHints] = useState(savedForm.closeHints);
   const [taskHints, setTaskHints] = useState(savedForm.taskHints);
   const [guideMode, setGuideMode] = useState<StewardGuideMode>(savedForm.guideMode);
   const [guideText, setGuideText] = useState(savedForm.guideText);
+  const [varRows, setVarRows] = useState(() => Object.entries(savedForm.vars ?? {}));
+  const savedVarsKey = JSON.stringify(savedForm.vars ?? {});
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [guideStatus, setGuideStatus] = useState<StatusMessage>(null);
@@ -10358,12 +10745,14 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
   useEffect(() => { setAutoJoin(savedForm.autoJoinNewGroups); }, [appId, savedForm.autoJoinNewGroups]);
   useEffect(() => { setAutoJoinSolo(savedForm.autoJoinSoloGroups); }, [appId, savedForm.autoJoinSoloGroups]);
   useEffect(() => { setDecisionCards(savedForm.decisionCards); }, [appId, savedForm.decisionCards]);
+  useEffect(() => { setTaskBoardCard(savedForm.taskBoardCard === true); }, [appId, savedForm.taskBoardCard]);
   useEffect(() => { setCloseHints(savedForm.closeHints); }, [appId, savedForm.closeHints]);
   useEffect(() => { setTaskHints(savedForm.taskHints); }, [appId, savedForm.taskHints]);
   useEffect(() => {
     setGuideMode(savedForm.guideMode);
     setGuideText(savedForm.guideText);
   }, [appId, savedForm.guideMode, savedForm.guideText]);
+  useEffect(() => { setVarRows(Object.entries(JSON.parse(savedVarsKey) as Record<string, string>)); }, [appId, savedVarsKey]);
   useEffect(() => { setStatus(null); setGuideStatus(null); }, [appId]);
 
   useEffect(() => {
@@ -10435,6 +10824,12 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
     void save({ ...savedForm, decisionCards: on }, setStatus, () => setDecisionCards(previous));
   }
 
+  function toggleTaskBoardCard(on: boolean): void {
+    const previous = taskBoardCard;
+    setTaskBoardCard(on);
+    void save({ ...savedForm, taskBoardCard: on }, setStatus, () => setTaskBoardCard(previous));
+  }
+
   function toggleCloseHints(on: boolean): void {
     const previous = closeHints;
     setCloseHints(on);
@@ -10454,7 +10849,11 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
   }
 
   function saveGuide(): void {
-    const form: StewardForm = { ...savedForm, guideMode, guideText };
+    if (new Set(varRows.map(([key]) => key)).size !== varRows.length) {
+      setGuideStatus({ text: `✗ ${tr('botDefaults.stewardVarsDuplicate')}` });
+      return;
+    }
+    const form: StewardForm = { ...savedForm, guideMode, guideText, vars: Object.fromEntries(varRows) };
     if (stewardGuideProblem(form) === 'replace_empty') {
       setGuideStatus({ text: `✗ ${tr('botDefaults.stewardGuideReplaceEmpty')}` });
       return;
@@ -10462,7 +10861,8 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
     void save(form, setGuideStatus);
   }
 
-  const guideDirty = guideMode !== savedForm.guideMode || guideText.trim() !== savedForm.guideText.trim();
+  const guideDirty = guideMode !== savedForm.guideMode || guideText.trim() !== savedForm.guideText.trim()
+    || JSON.stringify(varRows) !== JSON.stringify(Object.entries(savedForm.vars ?? {}));
   const chatOptions = chats
     ? [...chats, ...(chatId && !chats.some(chat => chat.chatId === chatId) ? [{ chatId }] : [])]
     : (chatId ? [{ chatId }] : []);
@@ -10492,6 +10892,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
                 label={tr('botDefaults.stewardChat')}
                 groups={chatOptions}
                 value={chatId}
+                selectedContent={chatId && chats !== null && !selectedChat ? tr('botDefaults.stewardChatCurrent', { chatId }) : undefined}
                 disabled={busy || chats === null}
                 placeholder={chats === null ? tr('botDefaults.stewardChatLoading') : tr('botDefaults.stewardChatPlaceholder')}
                 searchPlaceholder={tr('botDefaults.stewardChatSearch')}
@@ -10509,6 +10910,14 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
             title={tr('botDefaults.stewardDecisionCards')}
             help={tr('botDefaults.stewardDecisionCardsHelp')}
             onChange={toggleDecisionCards}
+          />
+          <ToggleRow
+            checked={taskBoardCard}
+            disabled={busy}
+            dataAction="toggle-steward-task-board-card"
+            title={tr('botDefaults.stewardTaskBoardCard')}
+            help={tr('botDefaults.stewardTaskBoardCardHelp')}
+            onChange={toggleTaskBoardCard}
           />
           <ToggleRow
             checked={autoJoin}
@@ -10576,16 +10985,35 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
                 placeholder={tr('botDefaults.stewardGuidePlaceholder')}
                 onChange={event => setGuideText(event.currentTarget.value)}
               />
+              <div className="bd-steward-vars" data-steward-vars>
+                <FieldTitle>{tr('botDefaults.stewardVars')}</FieldTitle>
+                {varRows.map(([key, value], index) => (
+                  <div className="bd-steward-var-row" key={index}>
+                    <input aria-label={tr('botDefaults.stewardVarKey')} value={key} disabled={busy}
+                      placeholder={tr('botDefaults.stewardVarKey')}
+                      onChange={event => { const next = event.currentTarget.value; setVarRows(rows => rows.map((row, i) => i === index ? [next, row[1]] : row)); }} />
+                    <textarea aria-label={tr('botDefaults.stewardVarValue')} value={value} rows={1} disabled={busy}
+                      placeholder={tr('botDefaults.stewardVarValue')}
+                      onChange={event => { const next = event.currentTarget.value; setVarRows(rows => rows.map((row, i) => i === index ? [row[0], next] : row)); }} />
+                    <button type="button" disabled={busy} onClick={() => setVarRows(rows => rows.filter((_, i) => i !== index))}>{tr('botDefaults.stewardVarRemove')}</button>
+                  </div>
+                ))}
+                <button type="button" disabled={busy} onClick={() => setVarRows(rows => [...rows, ['', '']])}>{tr('botDefaults.stewardVarAdd')}</button>
+              </div>
               <div className="actions bd-steward-guide-actions">
                 <button type="button" className="primary" disabled={busy || !guideDirty} onClick={saveGuide}>{tr('botDefaults.stewardGuideSave')}</button>
                 <StatusSpan status={guideStatus} attr={{ 'data-steward-guide-status': '' }} />
               </div>
-              {guide && guide !== 'offline' && savedForm.guideText ? (
-                <details className="bd-steward-preset">
-                  <summary>{tr('botDefaults.stewardEffective')}</summary>
-                  <pre className="bd-steward-guide-text">{guide.effective}</pre>
-                </details>
-              ) : null}
+              <FieldTitle>{tr('botDefaults.stewardEffective')}</FieldTitle>
+              <p className="bd-section-note">{tr('botDefaults.stewardEffectiveHelp')}</p>
+              <textarea
+                className="bd-steward-guide-input"
+                aria-label={tr('botDefaults.stewardEffective')}
+                value={guide && guide !== 'offline' ? guide.effective : ''}
+                rows={10}
+                readOnly
+                placeholder={tr(guide === 'offline' ? 'botDefaults.stewardEffectiveOffline' : 'botDefaults.stewardPresetLoading')}
+              />
             </div>
           </div>
           <a className="bd-steward-open" href={boardSummaryHash({ appId })}>{tr('botDefaults.stewardOpenBoard')} →</a>
@@ -12235,6 +12663,43 @@ function PromptCacheSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) 
         onSave={save}
       />
       <StatusSpan status={status} attr={{ 'data-prompt-cache-status': '' }} />
+    </section>
+  );
+}
+
+function ExecutionConcurrencySection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
+  const tr = useT();
+  const [globalValue, setGlobalValue] = useState<ExecutionConcurrencyConfig | null>(null);
+  const [status, setStatus] = useState<StatusMessage>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    void fetchGlobalExecutionConcurrency().then(value => { if (alive) setGlobalValue(value); });
+    return () => { alive = false; };
+  }, []);
+
+  async function save(value: ExecutionConcurrencyConfig | null): Promise<void> {
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(props.bot))}/execution-concurrency`, { executionConcurrency: value }),
+      setStatus,
+      setBusy,
+      saved: tr('botDefaults.cardPrefSaved'),
+      onSaved: body => {
+        const next = body.executionConcurrency && typeof body.executionConcurrency === 'object'
+          ? body.executionConcurrency as ExecutionConcurrencyConfig : null;
+        props.patchBot(providerBotKey(props.bot), { executionConcurrency: next });
+      },
+    });
+  }
+
+  return (
+    <section className="bd-section">
+      <h3 className="bd-section-title">{tr('botDefaults.sectionExecutionConcurrency')}</h3>
+      <small className="bd-section-note">{tr('botDefaults.executionConcurrencyNote')}</small>
+      <ExecutionConcurrencyEditor scope="bot" value={props.bot.executionConcurrency ?? null}
+        globalValue={globalValue} disabled={busy} onSave={save} />
+      <StatusSpan status={status} attr={{ 'data-execution-concurrency-status': '' }} />
     </section>
   );
 }

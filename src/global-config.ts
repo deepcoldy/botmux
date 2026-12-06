@@ -1,7 +1,11 @@
+import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
+import { detectSandboxContext } from './cli/sandbox-host-hint.js';
 import { parseBytedcliMachineProfile } from './core/bytedcli-broker-credentials.js';
 import { parseDeploymentValidationConfig, type DeploymentValidationConfig } from './core/deployment-validation-config.js';
 import { parseHostReadOnlyMcpTools } from './core/plugins/mcp/read-only-policy.js';
 import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
+import { normalizeOpenApiBaseUrl, type LarkOpenApiBaseUrls, type OpenApiBaseUrlBrand } from './im/lark/open-api-base-url.js';
+export type { LarkOpenApiBaseUrls } from './im/lark/open-api-base-url.js';
 /**
  * Global botmux configuration stored at `~/.botmux/config.json`.
  *
@@ -10,8 +14,9 @@ import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from '
  * defaults, etc.) can extend the same file without proliferating env vars or
  * sidecar files.
  *
- * Read path is forgiving: missing file → empty config (callers fall back to
- * code defaults). Malformed JSON → empty config + a single stderr warning.
+ * Read path: missing file → empty defaults. First malformed capacity/JSON or
+ * unmasked read error is refused; hot failures retain that file's last-valid
+ * complete snapshot. Daemon startup always performs a fresh strict read.
  * Write path is conservative: only the keys the caller actually passes get
  * touched; unknown keys in the on-disk file are preserved across writes so
  * a future client that adds a setting we don't know about doesn't lose it.
@@ -342,6 +347,11 @@ export interface GlobalConfig {
   /** Host only. Credential/runtime selection freezes per daemon; MCP grants freeze per cold worker. */
   bytedcliBroker?: BytedcliBrokerConfig;
   lang?: Locale;
+  /** Defaults applied independently by each Bot's execution-capacity authority. */
+  executionConcurrency?: import('./core/execution-capacity-policy.js').ExecutionConcurrencyConfig;
+  /** User-owned, brand-scoped OpenAPI origins. Missing values preserve the
+   *  official public endpoints; per-Bot and environment layers take precedence. */
+  larkOpenApiBaseUrls?: LarkOpenApiBaseUrls;
   codexAppTitlePrefix?: string;
   /** Machine-wide LinkRef rollout setting. Missing keeps legacy behavior. */
   linkRefs?: LinkRefConfig;
@@ -756,6 +766,38 @@ function readRepoPickerMode(raw: unknown): RepoPickerMode | undefined {
   return raw === 'all' || raw === 'repos' ? raw : undefined;
 }
 
+const warnedInvalidOpenApiConfigValues = new Set<string>();
+
+function warnInvalidOpenApiConfigOnce(key: string, brand?: OpenApiBaseUrlBrand): void {
+  if (warnedInvalidOpenApiConfigValues.has(key)) return;
+  warnedInvalidOpenApiConfigValues.add(key);
+  console.warn(`[botmux] 忽略 config.json 中非法的${brand ? ` ${brand}` : ''} OpenAPI 基址；继续使用下一优先级或官方默认基址`);
+}
+
+/** Forgiving disk/snapshot projection. Strict writes use the same normalizer
+ *  directly and surface its error instead of dropping the value. */
+function readLarkOpenApiBaseUrls(raw: unknown): LarkOpenApiBaseUrls | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    warnInvalidOpenApiConfigOnce(`shape:${String(raw)}`);
+    return undefined;
+  }
+  const input = raw as Record<string, unknown>;
+  const out: LarkOpenApiBaseUrls = {};
+  for (const brand of ['feishu', 'lark'] as const) {
+    const value = input[brand];
+    if (value === undefined || value === '') continue;
+    try { out[brand] = normalizeOpenApiBaseUrl(value); }
+    catch { warnInvalidOpenApiConfigOnce(`${brand}:${typeof value}:${String(value)}`, brand); }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Test cleanup for warning de-duplication. */
+export function __testOnly_resetOpenApiBaseUrlConfigWarnings(): void {
+  warnedInvalidOpenApiConfigValues.clear();
+}
+
 function readLocalCliOpenMode(raw: unknown): LocalCliOpenMode | undefined {
   return raw === 'attach' || raw === 'resume' ? raw : undefined;
 }
@@ -1127,13 +1169,17 @@ let warnedOnce = false;
 /** Load `~/.botmux/config.json`. Returns `{}` when the file is missing or
  *  unreadable. The raw JSON is also returned (untyped) so writers can
  *  preserve unknown keys round-trip — see `mergeGlobalConfig`. */
-function readRawConfig(): Record<string, unknown> {
+function readRawConfig(strict = false): Record<string, unknown> {
   const path = globalConfigPath();
-  if (!existsSync(path)) return {};
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf-8'));
     return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : {};
   } catch (err: any) {
+    // Only an actual ENOENT denotes a missing first-run config. existsSync can
+    // also be false when an existing path cannot be traversed; strict callers
+    // must not mistake that EACCES/EPERM failure for an empty document.
+    if (err?.code === 'ENOENT') return {};
+    if (strict) throw Object.assign(new Error(`[botmux] Failed to read ${path}: ${err?.message ?? err}`, { cause: err }), { code: err?.code });
     // Under the file sandbox config.json is intentionally NOT exposed (it can
     // hold voice TTS credentials); EPERM/EACCES here is EXPECTED, not a parse
     // failure — return defaults silently. Only warn on a genuine corrupt-JSON.
@@ -1146,6 +1192,40 @@ function readRawConfig(): Record<string, unknown> {
   }
 }
 
+type DisplayGlobalConfig = Pick<GlobalConfig, 'lang' | 'dashboard' | 'multiTopic' | 'repoPickerMode' | 'worktreeRoot'>;
+let displayReadCache: { path: string; value: DisplayGlobalConfig; at: number } | null = null;
+
+/** Per-call display/convenience projection only. Never use for admission,
+ * startup, actions or config writes; those retain the R5 strict reader below.
+ * Its independent short TTL also bounds reads/warnings for a malformed file;
+ * it cannot publish capacity or seed/replace either strict cache. */
+export function readGlobalConfigBestEffort(): DisplayGlobalConfig {
+  let path: string | undefined;
+  try {
+    path = globalConfigPath();
+    if (displayReadCache?.path === path && Date.now() - displayReadCache.at < READ_CACHE_TTL_MS) {
+      return structuredClone(displayReadCache.value);
+    }
+    const raw = readRawConfig(true);
+    const out: DisplayGlobalConfig = {};
+    if (isLocale(raw.lang)) out.lang = raw.lang;
+    const dashboard = readDashboard(raw.dashboard); if (dashboard) out.dashboard = dashboard;
+    const multiTopic = readMultiTopic(raw.multiTopic); if (multiTopic) out.multiTopic = multiTopic;
+    const repoPickerMode = readRepoPickerMode(raw.repoPickerMode); if (repoPickerMode) out.repoPickerMode = repoPickerMode;
+    const worktreeRoot = normalizeWorktreeRoot(raw.worktreeRoot); if (worktreeRoot) out.worktreeRoot = worktreeRoot;
+    displayReadCache = { path, value: structuredClone(out), at: Date.now() };
+    return out;
+  } catch (error) {
+    const failure = error as { cause?: unknown; code?: unknown };
+    const kind = failure.cause instanceof SyntaxError ? 'invalid JSON' : String(failure.code ?? 'read error');
+    console.warn(`[botmux] Convenience config read failed (${kind}); UI locale unavailable, using defaults for this call.`);
+    // Cache the local failure projection too, otherwise a corrupt hot config
+    // causes synchronous disk IO and the same warning on every rendered card.
+    if (path !== undefined) displayReadCache = { path, value: {}, at: Date.now() };
+    return {};
+  }
+}
+
 // Short TTL cache: readGlobalConfig sits on hot paths (card-builder rebuilds
 // the streaming card on every screen_update, i.e. ~per second per active
 // session), and reading + parsing the file each time is wasted IO. 2s keeps
@@ -1154,6 +1234,9 @@ function readRawConfig(): Record<string, unknown> {
 // Keyed by path so tests that re-point HOME don't read a stale entry.
 const READ_CACHE_TTL_MS = 2_000;
 let readCache: { path: string; value: GlobalConfig; at: number } | null = null;
+// Survives TTL eviction and explicit invalidation, independently per file.
+const lastValidGlobalConfig = new Map<string, GlobalConfig>();
+let openApiBaseUrlsLiveCache: { path: string; identity: string; value: LarkOpenApiBaseUrls } | null = null;
 let vcMeetingAgentLiveCache: { path: string; mtimeMs: number; config: VcMeetingAgentGlobalConfig } | null = null;
 let lastConfiguredProtectedMcpEnvKeys: string[] = [];
 
@@ -1189,6 +1272,7 @@ export function configuredProtectedMcpEnvKeys(): string[] {
 
 /**
  * 将原始配置文档纯函数地投影为类型化配置，使异步快照读取复用与同步路径一致的校验和默认值规则。
+ * executionConcurrency 的合法性在投影内校验：非法显式容量字段直接抛错，不静默回退成不限额。
  */
 export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   const raw = rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)
@@ -1202,8 +1286,12 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   const bytedcliBroker = parseBytedcliBrokerConfig(raw.bytedcliBroker);
   if (bytedcliBroker) out.bytedcliBroker = bytedcliBroker;
   if (isLocale(raw.lang)) out.lang = raw.lang;
+  const larkOpenApiBaseUrls = readLarkOpenApiBaseUrls(raw.larkOpenApiBaseUrls);
+  if (larkOpenApiBaseUrls) out.larkOpenApiBaseUrls = larkOpenApiBaseUrls;
   const codexAppTitlePrefix = normalizeCodexAppTitlePrefix(raw.codexAppTitlePrefix);
   if (codexAppTitlePrefix) out.codexAppTitlePrefix = codexAppTitlePrefix;
+  const executionConcurrency = normalizeExecutionConcurrencyConfig(raw.executionConcurrency);
+  if (executionConcurrency) out.executionConcurrency = executionConcurrency;
   const linkRefs = normalizeLinkRefConfig(raw.linkRefs);
   if (linkRefs) out.linkRefs = linkRefs;
   const groupNamePrefix = normalizeGroupNamePrefix(raw.groupNamePrefix);
@@ -1298,19 +1386,77 @@ export async function readGlobalConfigDocument(path: string = globalConfigPath()
   return parseGlobalConfigFromText(text);
 }
 
-/** Typed view of the global config. Validates `lang` so a malformed file
- *  can't propagate a bad value into the i18n module. */
-export function readGlobalConfig(opts: { fresh?: boolean } = {}): GlobalConfig {
-  if (processReadSnapshot) return processReadSnapshot.read();
+/** Typed view of the global config. Validates `lang` and executionConcurrency.
+ *  `strict` is the daemon startup guard: an unreadable/invalid document throws
+ *  instead of falling back to a last-valid snapshot. Ordinary hot reads keep the
+ *  last complete valid snapshot for this file when a refresh fails; the file
+ *  sandbox's masked EPERM/EACCES with no snapshot yields empty defaults. */
+export function readGlobalConfig(opts: { fresh?: boolean; strict?: boolean } = {}): GlobalConfig {
+  if (processReadSnapshot && !opts.strict) return processReadSnapshot.read();
   const path = globalConfigPath();
-  if (!opts.fresh && readCache && readCache.path === path && Date.now() - readCache.at < READ_CACHE_TTL_MS) {
+  if (!opts.fresh && !opts.strict && readCache && readCache.path === path && Date.now() - readCache.at < READ_CACHE_TTL_MS) {
     return readCache.value;
   }
-  const raw = readRawConfig();
+  let raw: Record<string, unknown>;
+  try {
+    raw = readRawConfig(true);
+  } catch (error) {
+    const masked = ['EPERM', 'EACCES'].includes(String((error as { code?: string }).code)) && detectSandboxContext().inSandbox;
+    // A CLI's masked secret file is still unavailable, not permission to read it.
+    if (!opts.strict && masked && !lastValidGlobalConfig.has(path)) return {};
+    console.warn(`[botmux] Invalid global config ${path}; read refused: ${String(error)}`);
+    const lastValid = lastValidGlobalConfig.get(path);
+    if (!opts.strict && lastValid) {
+      const value = structuredClone(lastValid);
+      readCache = { path, value, at: Date.now() };
+      return value;
+    }
+    throw error;
+  }
+  let out: GlobalConfig;
+  try {
+    out = normalizeGlobalConfig(raw);
+  } catch (error) {
+    // Invalid explicit capacity (or any projection validation) keeps the last
+    // complete valid snapshot on ordinary hot reads; strict startup rethrows.
+    console.warn(`[botmux] Invalid global config ${path}; executionConcurrency candidate refused: ${String(error)}`);
+    const lastValid = lastValidGlobalConfig.get(path);
+    if (!opts.strict && lastValid) {
+      const value = structuredClone(lastValid);
+      readCache = { path, value, at: Date.now() };
+      return value;
+    }
+    throw error;
+  }
+  // Commit this side channel with the accepted candidate, never with a raw
+  // revision whose capacity (or any later projection field) was rejected.
   lastConfiguredProtectedMcpEnvKeys = protectedMcpConfiguredEnvKeys(raw.protectedMcpCapabilities);
-  const out = normalizeGlobalConfig(raw);
+  lastValidGlobalConfig.set(path, structuredClone(out));
   readCache = { path, value: out, at: Date.now() };
   return out;
+}
+
+/**
+ * Brand-scoped OpenAPI overrides with an mtime/inode cache. Unlike the general
+ * two-second snapshot, a manual edit is visible on the next transport reconcile;
+ * unchanged files are not read or parsed again on the hot path.
+ */
+export function readGlobalOpenApiBaseUrls(): LarkOpenApiBaseUrls {
+  if (processReadSnapshot?.readRaw) {
+    return readLarkOpenApiBaseUrls(processReadSnapshot.readRaw().larkOpenApiBaseUrls) ?? {};
+  }
+  const path = globalConfigPath();
+  let identity = 'missing';
+  try {
+    const stat = statSync(path);
+    identity = `${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+  } catch { /* missing config is the default state */ }
+  if (openApiBaseUrlsLiveCache?.path === path && openApiBaseUrlsLiveCache.identity === identity) {
+    return openApiBaseUrlsLiveCache.value;
+  }
+  const value = readLarkOpenApiBaseUrls(readRawConfig().larkOpenApiBaseUrls) ?? {};
+  openApiBaseUrlsLiveCache = { path, identity, value };
+  return value;
 }
 
 /** Drop the short-TTL read cache so the next readGlobalConfig re-reads from
@@ -1320,6 +1466,8 @@ export function readGlobalConfig(opts: { fresh?: boolean } = {}): GlobalConfig {
  *  dashboard URL reflects the new value without waiting out the TTL. */
 export function invalidateGlobalConfigCache(): void {
   readCache = null;
+  displayReadCache = null;
+  openApiBaseUrlsLiveCache = null;
   vcMeetingAgentLiveCache = null;
   terminalEffortLiveCache = null;
   taskRoutingLiveCache = null;
@@ -1616,15 +1764,17 @@ export function repoPickerScanOptions(): ProjectScanOptions {
  *  a known key from the file. */
 export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, GlobalConfig[keyof GlobalConfig] | null>>): void {
   assertDurableConfigMutationAllowed('global');
+  if (Object.hasOwn(patch, 'executionConcurrency')) normalizeExecutionConcurrencyConfig(patch.executionConcurrency);
   if (patch.bytedcliBroker != null) parseBytedcliBrokerConfig(patch.bytedcliBroker);
   const path = globalConfigPath();
   const dir = dirname(path);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-  const current = readRawConfig();
+  const current = readRawConfig(true);
   for (const [k, v] of Object.entries(patch)) {
     if (v === null || v === undefined) delete current[k];
     else current[k] = v;
   }
+  normalizeExecutionConcurrencyConfig(current.executionConcurrency);
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   // Atomic write (tmp + rename): readers in other processes poll this file on
   // hot paths; a plain writeFileSync window could serve a torn/partial JSON,
   // which readRawConfig would silently treat as {} (settings flap to defaults
@@ -1638,6 +1788,8 @@ export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, Glob
   // Same-process read-after-write must see the new value immediately
   // (e.g. dashboard PUT /api/settings responds with the resolved config).
   readCache = null;
+  displayReadCache = null;
+  openApiBaseUrlsLiveCache = null;
   vcMeetingAgentLiveCache = null;
   terminalEffortLiveCache = null;
   taskRoutingLiveCache = null;
@@ -1823,10 +1975,44 @@ type TaskRoutingConfigWriteResult =
   | { ok: true; value: TaskRoutingGlobalConfig | undefined }
   | { ok: false; reason: string };
 
-function withTaskRoutingConfigLock<T>(fn: () => T): T {
+function withGlobalConfigFileLock<T>(fn: () => T): T {
   const path = globalConfigPath();
   mkdirSync(dirname(path), { recursive: true });
   return withFileLockSync(path, fn);
+}
+
+export type LarkOpenApiBaseUrlWritePatch = Partial<Record<OpenApiBaseUrlBrand, unknown>>;
+
+/**
+ * Strict, locked write of user-owned OpenAPI origins. Empty string/null clears
+ * one brand. Unknown top-level config keys, the other brand, and future fields
+ * inside larkOpenApiBaseUrls all survive the read-modify-write cycle.
+ */
+export function writeGlobalLarkOpenApiBaseUrls(patch: LarkOpenApiBaseUrlWritePatch): LarkOpenApiBaseUrls {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('invalid_larkOpenApiBaseUrls');
+  const normalized = new Map<OpenApiBaseUrlBrand, string | null>();
+  for (const brand of ['feishu', 'lark'] as const) {
+    if (!Object.hasOwn(patch, brand)) continue;
+    const value = patch[brand];
+    if (value === null || value === '') normalized.set(brand, null);
+    else {
+      try { normalized.set(brand, normalizeOpenApiBaseUrl(value)); }
+      catch { throw new Error(`invalid_larkOpenApiBaseUrls_${brand}`); }
+    }
+  }
+  if (normalized.size === 0) throw new Error('invalid_larkOpenApiBaseUrls');
+  withGlobalConfigFileLock(() => {
+    const raw = readRawConfig();
+    const existing = raw.larkOpenApiBaseUrls && typeof raw.larkOpenApiBaseUrls === 'object' && !Array.isArray(raw.larkOpenApiBaseUrls)
+      ? { ...raw.larkOpenApiBaseUrls as Record<string, unknown> }
+      : {};
+    for (const [brand, value] of normalized) {
+      if (value === null) delete existing[brand];
+      else existing[brand] = value;
+    }
+    mergeGlobalConfig({ larkOpenApiBaseUrls: Object.keys(existing).length > 0 ? existing as LarkOpenApiBaseUrls : null });
+  });
+  return readGlobalOpenApiBaseUrls();
 }
 
 function writeGlobalTaskRoutingConfigUnlocked(raw: unknown): TaskRoutingConfigWriteResult {
@@ -1839,7 +2025,7 @@ function writeGlobalTaskRoutingConfigUnlocked(raw: unknown): TaskRoutingConfigWr
 /** Validate and persist global `taskRouting` configuration (null clears the block).
  *  Full writes and PATCHes share the same cross-process config.json lock. */
 export function writeGlobalTaskRoutingConfig(raw: unknown): TaskRoutingConfigWriteResult {
-  return withTaskRoutingConfigLock(() => writeGlobalTaskRoutingConfigUnlocked(raw));
+  return withGlobalConfigFileLock(() => writeGlobalTaskRoutingConfigUnlocked(raw));
 }
 
 /** Apply only explicitly supplied fields to the latest on-disk taskRouting block.
@@ -1850,7 +2036,7 @@ export function patchGlobalTaskRoutingConfig(raw: unknown): TaskRoutingConfigWri
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).length === 0) {
     return { ok: false, reason: 'taskRouting patch must be a non-empty object or null' };
   }
-  return withTaskRoutingConfigLock(() => {
+  return withGlobalConfigFileLock(() => {
     const latest = readGlobalTaskRoutingConfigFromRaw(readRawConfig().taskRouting) ?? {};
     return writeGlobalTaskRoutingConfigUnlocked({ ...latest, ...raw as Record<string, unknown> });
   });

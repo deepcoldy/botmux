@@ -26,7 +26,7 @@ import {
 import { resolveUnionIdFromOpenId } from '../im/lark/client.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
 import { logger } from '../utils/logger.js';
-import { recordPerson } from '../services/person-directory.js';
+import { recordPerson, personOf } from '../services/person-directory.js';
 import { revokeLegacyCredentialsBeforePersonRecord } from './person-legacy-revocation.js';
 import type { BotConfig } from '../bot-registry.js';
 import type { TriggerUserAuthTool } from '../services/trigger-user-auth.js';
@@ -284,6 +284,16 @@ export async function resolvePlatformIdentity(args: ResolvePlatformIdentityArgs)
   if (!unionId) {
     logger.warn(`[trigger-user-auth] platform grant skipped for ${args.tool}: could not resolve union_id for sender`);
     return { state: 'unavailable', detail: 'sender union_id unresolved' };
+  }
+
+  // Revocation enumerates the person's recorded app identities. A lookup can
+  // succeed while recording fails, so never issue an untracked personal lease.
+  // Signed delegated union identities retain their existing publication fence.
+  if (args.openId !== undefined) {
+    const person = personOf(args.openId);
+    if (person?.appId !== args.botConfig.larkAppId || person.unionId !== unionId) {
+      return { state: 'unavailable', detail: 'sender person record unavailable' };
+    }
   }
 
   const result = await deps.requestGrant({

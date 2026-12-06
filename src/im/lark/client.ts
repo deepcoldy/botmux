@@ -21,11 +21,12 @@ import { getGroupContextSettings } from '../../services/group-context-settings-s
 import { botsInfoObjectEntries, isBotsInfoRouteEntry } from '../../services/bots-info-shape.js';
 import type { GroupContextDeliveryBinding } from '../../services/group-context-delivery-store.js';
 import { resolveTeamRoleFile } from '../../core/role-resolver.js';
-import { type Brand, larkHosts, normalizeBrand, sdkDomain } from './lark-hosts.js';
+import { type Brand, larkHosts, normalizeBrand, sdkDomain } from './lark-runtime-hosts.js';
 import { larkCredentialParams, type LarkClientAssertionConfig } from './client-assertion.js';
 import { canonicalMobileKey, isMobileEntry, normalizeMobileEntry } from '../../setup/bot-config-editor.js';
 import { stampBotmuxCallbackMarkers } from './callback-button-marker.js';
 import { prepareLocalAddressContent, sanitizeLocalAddressNode } from './local-address-policy.js';
+import { prepareLarkMentionContent, prepareLarkMentionNode } from './mention-policy.js';
 import { linkFieldContext } from './local-address-context.js';
 import { executeWithLarkGate } from './api-gate.js';
 import { readMessageWithinContext } from './message-read-context.js';
@@ -93,7 +94,7 @@ const probeLarkLogger = {
 let allBotClients: Array<{ appId: string; cliId: string; client: InstanceType<typeof Client> }> | null = null;
 let allBotClientsFingerprint: string | null = null;
 
-function loadAllBotClientConfigs(): Array<{ larkAppId: string; larkAppSecret: string; cliId: string; brand?: string; clientAssertion?: LarkClientAssertionConfig }> {
+function loadAllBotClientConfigs(): Array<{ larkAppId: string; larkAppSecret: string; cliId: string; brand?: string; openApiBaseUrl?: string; clientAssertion?: LarkClientAssertionConfig }> {
   // Exclude apiOnly (core-only) bots from every Lark-client consumer: they have
   // a synthetic appId + (possibly empty) secret and never connect to Feishu, so
   // instantiating a Client for them is useless AND actively harmful — a NORMAL
@@ -124,13 +125,14 @@ function getAllBotClients(opts: { refresh?: boolean } = {}) {
       cfg.cliId,
       cfg.clientAssertion ? JSON.stringify(cfg.clientAssertion) : cfg.larkAppSecret,
       normalizeBrand(cfg.brand as any),
+      sdkDomain(normalizeBrand(cfg.brand as any), cfg.openApiBaseUrl),
     ]));
     if (!allBotClients || allBotClientsFingerprint !== fingerprint) {
       const { Client } = larkSdk();
       allBotClients = cfgs.map((cfg) => ({
         appId: cfg.larkAppId,
         cliId: cfg.cliId,
-        client: new Client({ appId: cfg.larkAppId, ...larkCredentialParams(cfg), domain: sdkDomain(normalizeBrand(cfg.brand as any)), logger: probeLarkLogger }),
+        client: new Client({ appId: cfg.larkAppId, ...larkCredentialParams(cfg), domain: sdkDomain(normalizeBrand(cfg.brand as any), cfg.openApiBaseUrl), logger: probeLarkLogger }),
       }));
       allBotClientsFingerprint = fingerprint;
     }
@@ -405,6 +407,7 @@ export async function sendMessage(
 ): Promise<string> {
   assertLarkTransport(larkAppId, 'sendMessage');
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
+  content = prepareLarkMentionContent(larkAppId, content, msgType);
   const wireUuid = dedupeUuid(uuid);
   return executeWithLarkGate(larkAppId, 'sendMessage', async () => {
     // A retry gets a new cache after the gate wait, never a previous attempt's
@@ -478,6 +481,7 @@ export async function replyMessage(
 ): Promise<string> {
   assertLarkTransport(larkAppId, 'replyMessage');
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
+  content = prepareLarkMentionContent(larkAppId, content, msgType);
   const wireUuid = dedupeUuid(uuid);
   let callbackFailure: { error: unknown } | undefined;
   const onReplyRejected = (error: unknown): void => {
@@ -975,6 +979,7 @@ export async function sendUserMessageReceipt(
 ): Promise<{ messageId: string; chatId?: string }> {
   assertLarkTransport(larkAppId, 'sendUserMessage');
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
+  content = prepareLarkMentionContent(larkAppId, content, msgType);
   const wireUuid = dedupeUuid(uuid);
   return executeWithLarkGate(
     larkAppId,
@@ -1623,6 +1628,7 @@ export async function sendEphemeralCard(
 ): Promise<string> {
   assertLarkTransport(larkAppId, 'sendEphemeralCard');
   cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
+  cardJson = prepareLarkMentionContent(larkAppId, cardJson, 'interactive');
   return executeWithLarkGate(larkAppId, 'sendEphemeralCard', async () => {
     const c = getBotClient(larkAppId);
     let card: unknown;
@@ -1692,6 +1698,7 @@ export async function updateMessage(
   const returnAcknowledgement = optionsOrAck === true || (typeof optionsOrAck === 'object' && optionsOrAck.returnAcknowledgement === true);
   assertLarkTransport(larkAppId, 'updateMessage');
   cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
+  cardJson = prepareLarkMentionContent(larkAppId, cardJson, 'interactive');
   return executeWithLarkGate(larkAppId, 'updateMessage', async () => {
     const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
     await assertMessageWriteAllowed(larkAppId, messageId, topicLookup.lookup);
@@ -1732,6 +1739,7 @@ export async function updateInteractiveCardByToken(
   assertLarkTransport(larkAppId, 'updateInteractiveCardByToken');
   let cardJson = JSON.stringify(card);
   cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
+  cardJson = prepareLarkMentionContent(larkAppId, cardJson, 'interactive');
   const stampedCard = JSON.parse(stampBotmuxCallbackMarkers(cardJson)) as Record<string, unknown>;
   // A callback token permits at most two delayed updates: one initial request
   // plus one retry. The generic gate default (three retries) can exhaust it.
@@ -1792,6 +1800,7 @@ export async function updateCardJson(larkAppId: string, cardId: string, messageI
   sequence: number, uuid: string, options?: OutboundMessageOptions): Promise<void> {
   assertLarkTransport(larkAppId, 'updateCardJson');
   content = prepareLocalAddressContent(content, 'interactive', linkFieldContext(larkAppId));
+  content = prepareLarkMentionContent(larkAppId, content, 'interactive');
   return executeWithLarkGate(larkAppId, 'updateCardJson', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
     if (options?.beforeWrite) await options.beforeWrite();
@@ -1821,6 +1830,7 @@ export async function updateCardStreamingSettings(
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'updateCardStreamingSettings');
   settings = sanitizeLocalAddressNode(settings, linkFieldContext(larkAppId));
+  settings = prepareLarkMentionNode(larkAppId, settings);
   return executeWithLarkGate(larkAppId, 'updateCardStreamingSettings', async () => {
     await assertMessageWriteAllowed(larkAppId, settings.messageId);
     const c = getBotClient(larkAppId);
@@ -1860,6 +1870,7 @@ export async function updateCardStreamElementContent(
   messageId?: string,
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'updateCardStreamElementContent');
+  content = prepareLarkMentionContent(larkAppId, content, 'text');
   return executeWithLarkGate(larkAppId, 'updateCardStreamElementContent', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
     const c = getBotClient(larkAppId);
@@ -1886,6 +1897,7 @@ export async function patchCardStreamElement(
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'patchCardStreamElement');
   partialElement = sanitizeLocalAddressNode(partialElement, linkFieldContext(larkAppId));
+  partialElement = prepareLarkMentionNode(larkAppId, partialElement);
   return executeWithLarkGate(larkAppId, 'patchCardStreamElement', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
     const c = getBotClient(larkAppId);
@@ -1919,7 +1931,8 @@ export async function insertCardElements(
   messageId?: string,
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'insertCardElements');
-  elements = elements.map(element => stampedCardNode(sanitizeLocalAddressNode(element, linkFieldContext(larkAppId))));
+  elements = elements.map(element => stampedCardNode(prepareLarkMentionNode(larkAppId,
+    sanitizeLocalAddressNode(element, linkFieldContext(larkAppId)))));
   return executeWithLarkGate(larkAppId, 'insertCardElements', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
     const res: any = await getBotClient(larkAppId).cardkit.v1.cardElement.create({
@@ -1948,7 +1961,8 @@ export async function replaceCardElement(
   messageId?: string,
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'replaceCardElement');
-  element = stampedCardNode(sanitizeLocalAddressNode(element, linkFieldContext(larkAppId)));
+  element = stampedCardNode(prepareLarkMentionNode(larkAppId,
+    sanitizeLocalAddressNode(element, linkFieldContext(larkAppId))));
   return executeWithLarkGate(larkAppId, 'replaceCardElement', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
     const res: any = await getBotClient(larkAppId).cardkit.v1.cardElement.update({
@@ -2243,7 +2257,7 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
   // openId is only ever a lookup key here; with the policy off it simply picks
   // the same person's token it always meant to.
   const resolved = await resolveUserTokenWithScopes(
-    bot.config.larkAppId, bot.config.larkAppSecret, brand, senderOpenId,
+    bot.config.larkAppId, bot.config.larkAppSecret, brand, senderOpenId, undefined, bot.config.openApiBaseUrl,
   );
   const resourceLogin = `/login --scope ${RESOURCE_DOWNLOAD_OAUTH_SCOPES.join(' ')}`;
   if (!resolved) {
@@ -2257,7 +2271,7 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
   const { accessToken: userToken, scopes: granted } = resolved;
 
   try {
-    await downloadWithUserToken(userToken, resourceMessageId, fileKey, apiType, savePath, brand, guard, options?.maxBytes);
+    await downloadWithUserToken(userToken, resourceMessageId, fileKey, apiType, savePath, brand, guard, options?.maxBytes, bot.config.openApiBaseUrl);
   } catch (err) {
     // 只认飞书明确返回的「用户身份缺 scope」（99991679）：HTTP 400/403 还可能是资源
     // 撤回、跨租户或 file-not-in-msg，不能因为 token 没记 im:resource 就推人去授权。
@@ -2343,8 +2357,8 @@ function resourceDownloadHttpError(message: string, status: number, body: string
   return Object.assign(new Error(message), { status, code, missingScopes });
 }
 
-async function downloadWithUserToken(userToken: string, messageId: string, fileKey: string, type: 'image' | 'file', savePath: string, brand: Brand = 'feishu', guard?: DownloadDirGuard, maxBytes?: number): Promise<void> {
-  const url = `${larkHosts(brand).openApi}/open-apis/im/v1/messages/${messageId}/resources/${fileKey}?type=${type}`;
+async function downloadWithUserToken(userToken: string, messageId: string, fileKey: string, type: 'image' | 'file', savePath: string, brand: Brand = 'feishu', guard?: DownloadDirGuard, maxBytes?: number, openApiBaseUrl?: string): Promise<void> {
+  const url = `${larkHosts(brand, openApiBaseUrl).openApi}/open-apis/im/v1/messages/${messageId}/resources/${fileKey}?type=${type}`;
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${userToken}` },
   });

@@ -7,6 +7,13 @@ import { botDefaultsPayload, botSummaryPayload, brandMapByAppId, mergeBotOncallF
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../src/core/session-owner-reminder-config.js';
 
 describe('dashboard bot payload helpers', () => {
+  it('preserves whether visibility writes are pending, with unknown status for older daemons', () => {
+    const bot = { larkAppId: 'visibility-payload' };
+    for (const pending of [true, false]) {
+      expect(botDefaultsPayload(bot, { cardVisibilityWritePending: pending }).cardVisibilityWritePending).toBe(pending);
+    }
+    expect(botDefaultsPayload(bot, {}).cardVisibilityWritePending).toBeUndefined();
+  });
   it('exposes whether command triggers and blocked users are customized without their contents', () => {
     const bot = { larkAppId: 'demo-bot' };
     const row = botDefaultsPayload(bot, { commandTriggersConfigured: true, blockedUsersConfigured: true,
@@ -21,6 +28,18 @@ describe('dashboard bot payload helpers', () => {
     }).toEqual({ commandTriggersConfigured: undefined, blockedUsersConfigured: undefined });
     expect(botDefaultsPayload(bot, { commandTriggersConfigured: false, blockedUsersConfigured: false }))
       .toMatchObject({ commandTriggersConfigured: false, blockedUsersConfigured: false });
+  });
+
+  it('keeps absent reaction settings distinct from explicit defaults and preserves offline values', () => {
+    const bot = { larkAppId: 'app' };
+    const wire = (row: ReturnType<typeof botDefaultsPayload>) => JSON.parse(JSON.stringify(row));
+    const legacy = wire(botDefaultsPayload(bot, { disableStreamingCard: true }));
+    expect(legacy).not.toHaveProperty('receivedReactionEmoji');
+    expect(legacy).not.toHaveProperty('doneReactionEmoji');
+    expect(wire(botDefaultsPayload(bot, { receivedReactionEmoji: null, doneReactionEmoji: 'THANKS' })))
+      .toMatchObject({ receivedReactionEmoji: null, doneReactionEmoji: 'THANKS' });
+    expect(wire(botDefaultsPayload(bot, sparseOverridesFromRawBotConfig({ doneReactionEmoji: 'THANKS' }))))
+      .toMatchObject({ receivedReactionEmoji: null, doneReactionEmoji: 'THANKS' });
   });
 
   it('preserves valid owner reminders for offline bots and degrades missing or malformed values to null', () => {
@@ -527,6 +546,11 @@ describe('dashboard bot payload helpers', () => {
     // showUsageQuota defaults to true; only explicit false disables.
     expect(botDefaultsPayload(daemon, {})).toMatchObject({ showUsageQuota: true });
     expect(botDefaultsPayload(daemon, { showUsageQuota: false })).toMatchObject({ showUsageQuota: false });
+    expect(botDefaultsPayload(daemon, { usageSupported: true, usageQuotaSupported: false }))
+      .toMatchObject({ usageSupported: true, usageQuotaSupported: false });
+    expect(botDefaultsPayload(daemon, { usageSupported: false, usageQuotaSupported: true }))
+      .toMatchObject({ usageSupported: false, usageQuotaSupported: true });
+    expect(botDefaultsPayload(daemon, { usageSupported: true }).usageQuotaSupported).toBeUndefined();
   });
 
   it('projects sandboxPaths three tiers, defaulting to null when absent or malformed', () => {

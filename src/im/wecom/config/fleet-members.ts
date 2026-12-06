@@ -16,7 +16,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { parse as parseDotEnv } from 'dotenv';
 import { isDashboardEnvKey } from '../../../utils/dashboard-env.js';
-import { stripDashboardH5Env } from '../../../utils/child-env.js';
+import { stripDashboardH5Env, stripPeerForwardEnv } from '../../../utils/child-env.js';
 import { readWecomConfigPaths, wecomConfigId, wecomRoot } from './discovery.js';
 import {
   readWecomFleetDesiredState,
@@ -122,5 +122,6 @@ export function wecomFleetMemberEnvFromDotEnv(
     extras[key] = value;
   }
   stripDashboardH5Env(extras);
+  stripPeerForwardEnv(extras);
   return extras as Record<string, string>;
 }

@@ -15,7 +15,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
-import { isUsableOpenId } from '../utils/user-token.js';
+import { isUsableOpenId } from '../utils/open-id.js';
 
 export const CLI_AUTH_EPOCH_ROOT = join(homedir(), '.botmux', 'data', 'cli-auth-epoch');
 export const CLI_AUTH_EPOCH_STAMP = '.botmux-auth-epoch';

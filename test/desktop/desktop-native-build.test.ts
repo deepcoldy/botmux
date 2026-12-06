@@ -145,13 +145,9 @@ describe('release.yml — native Swift desktop build, signing, notarization, and
   const releaseScript = readFileSync(resolve(ROOT, 'scripts/release-native-macos-desktop.sh'), 'utf-8');
   const prepareScript = readFileSync(resolve(ROOT, 'scripts/prepare-macos-desktop-binaries.sh'), 'utf-8');
 
-  it('replaces electron-builder in the desktop job and reuses signed darwin CLI binaries', () => {
+  it('builds the desktop job with the native Swift pipeline and reuses signed darwin CLI binaries', () => {
     expect(desktop['runs-on']).toBe('macos-15');
     expect(desktop.environment).toBe('macos-signing');
-    expect(desktopRuns).not.toContain('electron-builder');
-    expect(desktopRuns).not.toContain('desktop:bundle');
-    expect(desktopRuns).not.toContain('desktop:runtime');
-
     const needs = Array.isArray(desktop.needs) ? desktop.needs : [desktop.needs];
     expect(needs).toContain('sign-darwin-binaries');
     expect(desktop.if).toContain('workflow_dispatch');

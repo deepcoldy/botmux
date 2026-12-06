@@ -7,11 +7,11 @@ export function applyNativeReasoningObservation(
 ): boolean {
   if (!source.worker || !source.workerGeneration || ds.worker !== source.worker
     || ds.workerGeneration !== source.workerGeneration || ds.session.workerGeneration !== source.workerGeneration
-    || source.cliId !== observation.cliId || !['codex', 'traex', 'grok', 'antigravity', 'atomcode'].includes(source.cliId)
+    || source.cliId !== observation.cliId || !['codex', 'traex', 'grok', 'antigravity', 'atomcode', 'qodercli'].includes(source.cliId)
     || !['native-settings', 'native-footer', 'native-summary', 'acp-config'].includes(observation.source)
     || (observation.model !== undefined && typeof observation.model !== 'string')
     || (observation.cliId === 'grok' && observation.source !== 'native-summary')
-    || ((observation.cliId === 'antigravity' || observation.cliId === 'atomcode') && observation.source !== 'acp-config')
+    || ((observation.cliId === 'antigravity' || observation.cliId === 'atomcode' || observation.cliId === 'qodercli') && observation.source !== 'acp-config')
     || (['codex', 'traex'].includes(observation.cliId) && !['native-settings', 'native-footer'].includes(observation.source))
     || !ds.session.cliSessionId || ds.session.cliSessionId !== observation.nativeSessionId
     || (observation.cliSpawnGeneration !== undefined && (!Number.isSafeInteger(observation.cliSpawnGeneration)

@@ -345,7 +345,7 @@ describe('session application identity route', () => {
     const response = await request('user');
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ appId: 'cli_bound', mode: 'user', credential: 'target-grant' });
-    expect(tokens.resolveUserToken).toHaveBeenCalledExactlyOnceWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human');
+    expect(tokens.resolveUserToken).toHaveBeenCalledExactlyOnceWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human', undefined, undefined);
     expect(identities.resolveVerifiedUserIdentity).not.toHaveBeenCalled();
   });
   it.each([
@@ -398,11 +398,11 @@ describe('session application identity route', () => {
     const grant = await (await auth('auth-request', { scopes: ['im:chat:read'] })).json();
     expect(grant).toMatchObject({ ok: true, authUrl: expect.stringContaining('accounts.feishu.cn') });
     expect(tokens.requestUserAuthorization).toHaveBeenCalledExactlyOnceWith(
-      'cli_bound', 'bound-secret', 'feishu', ['im:chat:read'], 'ou_target_human', expect.any(Function),
+      'cli_bound', 'bound-secret', 'feishu', ['im:chat:read'], 'ou_target_human', expect.any(Function), undefined,
     );
     expect(await (await auth('auth-status', { requestId: grant.requestId })).json()).toEqual({ ok: true, status: 'ready' });
     expect(await (await request('user')).json()).toMatchObject({ appId: 'cli_bound', mode: 'user', credential: 'target-app-grant' });
-    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human');
+    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human', undefined, undefined);
   });
   it('refuses when target permission is withdrawn while resolving the delegated token', async () => {
     await delegate();
@@ -419,16 +419,16 @@ describe('session application identity route', () => {
     await delegate();
     binding = prepareLarkToolEnv({ env: { PATH: '/usr/bin:/bin' }, dataDir: dir, sessionId: 'tool-session', appId: 'cli_bound' });
     expect((await request('user')).status).toBe(200);
-    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human');
+    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human', undefined, undefined);
   });
   it('keeps queued turns separate and never inherits delegation in a later direct turn', async () => {
     await delegate();
     await delegate({ targetOpenId: 'ou_later', turnId: 'om_queued' });
     await request('user');
-    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human');
+    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human', undefined, undefined);
     session.managedTurnOrigin = { ...session.managedTurnOrigin, turnId: 'om_direct', capability: 'cap', callerOpenId: 'ou_sender' };
     await request('user');
-    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_sender');
+    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_sender', undefined, undefined);
   });
   it('withholds the bot token from a session frozen with sandboxWithholdBotSecret, keeping user mode', async () => {
     session.session.sandboxWithholdBotSecret = true;
@@ -476,7 +476,7 @@ describe('session application identity route', () => {
     expect(tokens.resolveUserToken).not.toHaveBeenCalled();
     const user = await request('user');
     expect(await user.json()).toEqual({ ok: true, appId: 'cli_bound', mode: 'user', credentialType: 'user_access_token', credential: 'bound-user-token' });
-    expect(tokens.resolveUserToken).toHaveBeenCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_sender');
+    expect(tokens.resolveUserToken).toHaveBeenCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_sender', undefined, undefined);
   });
   it.each(['linux', 'darwin'] as const)(
     'serves an ownerless schedule child through its exact-turn tool actor only on %s', async platform => {
@@ -546,7 +546,7 @@ describe('session application identity route', () => {
       const response = await request('user');
       expect(response.status).toBe(200);
       expect(await response.json()).toMatchObject({ appId: 'cli_bound', credential: `grant:${author}` });
-      expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', author);
+      expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', author, undefined, undefined);
     }
   });
   it('does not resolve a comment author’s grant when the identity is not a verified user', async () => {
@@ -685,7 +685,7 @@ describe('session application identity route', () => {
     expect(response.status).toBe(200);
     const request = await response.json() as { requestId: string };
     expect(tokens.requestUserAuthorization).toHaveBeenCalledWith('cli_bound', 'bound-secret', 'feishu',
-      ['sheets:spreadsheet:read'], 'ou_sender', expect.any(Function));
+      ['sheets:spreadsheet:read'], 'ou_sender', expect.any(Function), undefined);
     const ready = await post('auth-status', { requestId: request.requestId });
     expect(await ready.json()).toEqual({ ok: true, status: 'ready' });
   });
@@ -835,7 +835,7 @@ describe('session application identity route', () => {
     delete session.managedTurnOrigin.callerOpenId;
     const response = await request('user');
     expect(response.status).toBe(200);
-    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human');
+    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human', undefined, undefined);
   });
   it.skipIf(process.platform !== 'linux').each(['generation', 'attempt', 'capability', 'identity'])(
     'withholds a token when the execution changes during resolution (%s)', async change => {
@@ -927,9 +927,9 @@ describe('session application identity route', () => {
     });
     // ou_sender started the turn; ou_other merged in later. Only a named call runs as ou_other.
     expect((await call()).status).toBe(200);
-    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', expect.anything(), 'ou_sender');
+    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', expect.anything(), 'ou_sender', undefined, undefined);
     expect((await call('ou_other')).status).toBe(200);
-    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', expect.anything(), 'ou_other');
+    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', expect.anything(), 'ou_other', undefined, undefined);
     const requestAuth = vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({
       authUrl: 'https://accounts.example/device', scopes: ['im:chat:read'], expiresIn: 600, poll: vi.fn(),
     } as any);
@@ -947,7 +947,7 @@ describe('session application identity route', () => {
     for (const triggerUserAuth of [undefined, parseTriggerUserAuthConfig({ enabled: true, capabilities: ['bytecloud'] })]) {
       vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', triggerUserAuth } } as any);
       expect((await call()).status).toBe(200);
-      expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', expect.anything(), 'ou_sender');
+      expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', expect.anything(), 'ou_sender', undefined, undefined);
       expect((await call('ou_other')).status).toBe(403);
     }
   });
@@ -1552,7 +1552,7 @@ describe('lark-cli --as user in a turn nobody started uses the bot owner (larkUs
     const response = await request('user');
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ appId: 'cli_bound', mode: 'user', credential: 'owner-token', actingAs: 'owner' });
-    expect(tokens.resolveUserToken).toHaveBeenCalledExactlyOnceWith('cli_bound', 'bound-secret', 'feishu', OWNER);
+    expect(tokens.resolveUserToken).toHaveBeenCalledExactlyOnceWith('cli_bound', 'bound-secret', 'feishu', OWNER, undefined, undefined);
     const [line] = auditLines();
     for (const part of ['bot=cli_bound', 'session=tool-session', `turn=${TRIGGER}`, 'reason=external_trigger', 'result=granted']) {
       expect(line).toContain(part);
