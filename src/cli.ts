@@ -185,7 +185,7 @@ import {
 } from './setup/owner-identity.js';
 import { interactiveSelect, pickChoice, pickCliSelection } from './setup/interactive-select.js';
 import { buildPreset, serializePreset, presetFilename } from './setup/agent-preset.js';
-import bundledScopeManifest from './setup/lark-scopes.json' with { type: 'json' };
+import { importScopeManifestForBrand } from './utils/lark-scope-catalog.js';
 import type { CliId } from './adapters/cli/types.js';
 import { validateCliLaunchModeConfig, type CliLaunchMode } from './core/cli-launch-mode.js';
 import type { CodexAppDispatchLedgerEntry } from './types.js';
@@ -914,9 +914,9 @@ function botBrand(b: any): Brand {
  *
  * Returns: 写出的 JSON 文件绝对路径.
  */
-function writeScopesJsonToConfigDir(): string {
+function writeScopesJsonToConfigDir(brand: Brand = 'feishu'): string {
   const destPath = join(CONFIG_DIR, 'lark-scopes.json');
-  writeFileSync(destPath, `${JSON.stringify(bundledScopeManifest, null, 2)}\n`);
+  writeFileSync(destPath, `${JSON.stringify(importScopeManifestForBrand(brand), null, 2)}\n`);
   return destPath;
 }
 
@@ -970,10 +970,13 @@ function printRemainingSteps(appId: string, brand: 'feishu' | 'lark', redirectUr
   const home = `${larkHosts(brand).console}/app/${appId}`;
   let scopesJsonPath = '';
   try {
-    scopesJsonPath = writeScopesJsonToConfigDir();
+    scopesJsonPath = writeScopesJsonToConfigDir(brand);
   } catch (err) {
     // 不应阻止 setup 完成, 只 WARN
-    console.log(`\n⚠️  写权限 JSON 失败 (${(err as Error).message}), 请手动从仓库源码 src/setup/lark-scopes.json 拷.`);
+    console.log(brand === 'lark'
+      // 仓库里那份是飞书全量清单，Lark 后台导不进去；只能修好写入问题后重跑拿过滤版。
+      ? `\n⚠️  写权限 JSON 失败 (${(err as Error).message}), 请排除写入问题后重新运行 setup 生成 Lark 可导入的权限 JSON.`
+      : `\n⚠️  写权限 JSON 失败 (${(err as Error).message}), 请手动从仓库源码 src/setup/lark-scopes.json 拷.`);
   }
 
   console.log('\n请在开放平台核对并补齐以下配置:\n');

@@ -859,3 +859,30 @@ describe('setup add --extra-scopes-file', () => {
     }));
   });
 });
+
+describe('setup configure 手动步骤写出的权限 JSON', () => {
+  const written = () => JSON.parse(readFileSync(join(homedir(), '.botmux', 'lark-scopes.json'), 'utf8'));
+
+  it('Lark 机器人：去掉 Lark 批量导入不接受的权限项，其余照常', async () => {
+    writeBots([botEntry('cli_a', { brand: 'lark' })]);
+    mocks.automateOpenPlatformSetup.mockResolvedValue({ ok: false, reason: 'unsupported_brand', message: 'lark' });
+
+    await cmdSetupScripted(['configure', 'cli_a']);
+
+    const { scopes } = written();
+    expect(scopes.tenant).not.toContain('vc:meeting.bot.realtime:write');
+    expect(scopes.user).not.toContain('im:message.urgent.status:write');
+    expect(scopes.tenant).toContain('im:message:send_as_bot');
+  });
+
+  it('飞书机器人：清单保持完整', async () => {
+    writeBots([botEntry('cli_a')]);
+    mocks.automateOpenPlatformSetup.mockResolvedValue({ ok: false, reason: 'event_verification_failed', message: 'feishu' });
+
+    await cmdSetupScripted(['configure', 'cli_a']);
+
+    const { scopes } = written();
+    expect(scopes.tenant).toContain('vc:meeting.bot.realtime:write');
+    expect(scopes.user).toContain('im:message.urgent.status:write');
+  });
+});
