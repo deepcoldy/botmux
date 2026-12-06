@@ -19,6 +19,8 @@ import {
   type QoderAcpModelInfo,
 } from './services/qoder-models.js';
 import { isNativeReasoningEffort } from './services/native-reasoning-observation.js';
+import { QODERCLI_REASONING_EFFORTS } from './services/codex-reasoning-effort.js';
+import type { QoderConfigResult } from './types.js';
 import { bindQoderTurnBudget, createQoderUserInputHandler } from './services/qoder-user-input.js';
 import { isIgnorableStreamError } from './utils/stdio-epipe-guard.js';
 
@@ -206,6 +208,8 @@ interface DeferredQoderConfig {
   model?: string;
   effort?: string;
   effortOptional?: boolean;
+  /** Only the newest intent owns the patch; older requests settle as superseded. */
+  requestId: string;
 }
 
 let active: AbortController | undefined;
@@ -460,6 +464,92 @@ function isRpcInvalidError(error: unknown): boolean {
     || /invalid|unsupported|unknown|not found|does not support|model|effort/i.test(error.message);
 }
 
+/** Public /effort accepts only BotMux's Qoder vocabulary. ACP-native values such
+ *  as auto/none/ultracode remain valid transport data but are never suggested as
+ *  commands the parser would reject. */
+function validateQoderCommandEffort(
+  effort: string,
+  supported?: readonly string[],
+): ReturnType<typeof validateQoderReasoningEffort> {
+  const normalized = effort.trim().toLowerCase();
+  const allowed = supported === undefined
+    ? undefined
+    : new Set(supported.map(value => value.trim().toLowerCase()));
+  const choices = QODERCLI_REASONING_EFFORTS.filter(value => !allowed || allowed.has(value));
+  if (!normalized || !QODERCLI_REASONING_EFFORTS.includes(normalized as typeof QODERCLI_REASONING_EFFORTS[number])) {
+    return {
+      ok: false,
+      reason: `Invalid reasoning effort "${normalized}". Supported values: ${choices.join(', ')}.`,
+      supported: [...choices],
+    };
+  }
+  const check = validateQoderReasoningEffort(normalized, supported);
+  if (check.ok) return check;
+  return {
+    ok: false,
+    reason: choices.length === 0
+      ? 'This model does not support reasoning_effort.'
+      : `Reasoning effort "${normalized}" is not supported by this model. Supported values: ${choices.join(', ')}.`,
+    supported: [...choices],
+  };
+}
+
+function publicQoderEffortChoices(values: readonly string[]): string[] {
+  const allowed = new Set(values.map(value => value.trim().toLowerCase()));
+  return QODERCLI_REASONING_EFFORTS.filter(value => allowed.has(value));
+}
+
+async function rollbackQoderRuntime(input: {
+  previousModelId?: string;
+  previousEffort?: string;
+}): Promise<'succeeded' | 'failed'> {
+  let failed = false;
+  // Compare observed state rather than trusting only a successful RPC return:
+  // set_model may have committed and emitted config_option_update before an
+  // error/disconnect made its local result unknown.
+  if (session.getState().currentModelId !== input.previousModelId) {
+    if (!input.previousModelId) failed = true;
+    else {
+      try { await session.setModel(input.previousModelId); } catch { failed = true; }
+    }
+  }
+  if (session.getState().currentReasoningEffort !== input.previousEffort) {
+    if (!input.previousEffort) failed = true;
+    else {
+      try { await session.setConfigOption('reasoning_effort', input.previousEffort); } catch { failed = true; }
+    }
+  }
+  emitObservedEffortFromState(session.getState());
+  return failed ? 'failed' : 'succeeded';
+}
+
+function observedQoderConfigFields(): {
+  observedModel?: string;
+  observedReasoningEffort: string | null;
+} {
+  const state = session.getState();
+  return {
+    ...(state.currentModelId ? { observedModel: state.currentModelId } : {}),
+    observedReasoningEffort: emitObservedEffortFromState(state),
+  };
+}
+
+function emitDeferredFinal(requestIds: readonly string[], result: Omit<QoderConfigResult, 'status'> & { status: 'applied' | 'invalid' | 'unavailable' | 'error' | 'superseded' }): void {
+  for (const requestId of requestIds) {
+    output.marker('config_result', { requestId, ...result, deferredFinal: true as const });
+  }
+}
+
+function queueDeferredConfig(requestId: string, patch: Omit<DeferredQoderConfig, 'requestId'>): void {
+  if (deferredConfig) {
+    emitDeferredFinal([deferredConfig.requestId], {
+      status: 'superseded',
+      reason: `Superseded by Qoder config request ${requestId}.`,
+    });
+  }
+  deferredConfig = { ...patch, requestId };
+}
+
 function toAcpModelInfos(): QoderAcpModelInfo[] {
   return session.getState().availableModels.map(m => ({
     modelId: m.modelId,
@@ -504,29 +594,19 @@ async function applyDeferredConfigIfNeeded(): Promise<void> {
   while (deferredConfig && !closing) {
     const patch = deferredConfig;
     deferredConfig = undefined;
-    if (!session.isConnected()) continue;
-
-    const stateBefore = session.getState();
-    const prevModelId = stateBefore.currentModelId;
-    const prevEffort = stateBefore.currentReasoningEffort;
-    let modelSwitched = false;
-    const rollbackAcp = async (): Promise<void> => {
-      try {
-        if (modelSwitched && prevModelId && session.getState().currentModelId !== prevModelId) {
-          await session.setModel(prevModelId);
-        }
-        if (prevEffort && session.getState().currentReasoningEffort !== prevEffort) {
-          await session.setConfigOption('reasoning_effort', prevEffort).catch(() => {});
-        }
-        emitObservedEffortFromState(session.getState());
-      } catch { /* best-effort rollback */ }
-    };
-
+    let previousModelId: string | undefined;
+    let previousEffort: string | undefined;
     try {
+      // Cold requests still do not spawn ACP at command time. The first turn
+      // opens the previous configuration, then applies and validates this patch
+      // through the same acknowledged RPC path as a warm switch.
+      if (!session.isConnected()) await session.open();
+      const stateBefore = session.getState();
+      previousModelId = stateBefore.currentModelId;
+      previousEffort = stateBefore.currentReasoningEffort;
       let currentState = stateBefore;
       if (patch.model && patch.model !== stateBefore.currentModelId) {
         currentState = await session.setModel(patch.model);
-        modelSwitched = true;
       }
       if (patch.effort) {
         const builtin = (patch.model ?? currentState.currentModelId)
@@ -535,22 +615,48 @@ async function applyDeferredConfigIfNeeded(): Promise<void> {
         const liveSupported = currentState.configOptions.length > 0
           ? currentState.availableReasoningEfforts.map(opt => opt.value)
           : builtin?.verifiedReasoningEfforts;
-        const check = validateQoderReasoningEffort(patch.effort, liveSupported);
-        if (check.ok) {
+        const check = validateQoderCommandEffort(patch.effort, liveSupported);
+        if (!check.ok) {
+          if (!patch.effortOptional) {
+            const rollback = await rollbackQoderRuntime({ previousModelId, previousEffort });
+            emitDeferredFinal([patch.requestId], {
+              status: 'invalid', choices: check.supported, reason: check.reason, rollback,
+              ...observedQoderConfigFields(),
+            });
+            continue;
+          }
+        } else {
           try {
             currentState = await session.setConfigOption('reasoning_effort', check.normalized);
           } catch (error) {
             if (!patch.effortOptional || !isRpcInvalidError(error)) {
-              await rollbackAcp();
+              const rollback = await rollbackQoderRuntime({ previousModelId, previousEffort });
+              emitDeferredFinal([patch.requestId], {
+                status: isRpcInvalidError(error) ? 'invalid' : 'error',
+                choices: publicQoderEffortChoices(currentState.availableReasoningEfforts.map(opt => opt.value)),
+                reason: error instanceof Error ? error.message : String(error), rollback,
+                ...observedQoderConfigFields(),
+              });
+              continue;
             }
           }
-        } else if (!patch.effortOptional) {
-          await rollbackAcp();
         }
       }
-      emitObservedEffortFromState(session.getState());
-    } catch {
-      if (modelSwitched) await rollbackAcp();
+      const observed = observedQoderConfigFields();
+      emitDeferredFinal([patch.requestId], {
+        status: 'applied',
+        model: session.getState().currentModelId ?? patch.model,
+        reasoningEffort: observed.observedReasoningEffort,
+        choices: session.getState().availableReasoningEfforts.map(opt => opt.value),
+        ...observed,
+      });
+    } catch (error) {
+      const rollback = await rollbackQoderRuntime({ previousModelId, previousEffort });
+      emitDeferredFinal([patch.requestId], {
+        status: isRpcInvalidError(error) ? 'invalid' : 'error',
+        reason: error instanceof Error ? error.message : String(error), rollback,
+        ...observedQoderConfigFields(),
+      });
     }
   }
 }
@@ -561,16 +667,17 @@ async function handleEffortCommand(requestId: string, rawEffort: string): Promis
     return;
   }
   const supported = resolveSupportedEffortsForCurrentState();
-  const check = validateQoderReasoningEffort(rawEffort, supported);
+  const check = validateQoderCommandEffort(rawEffort, supported);
   if (!check.ok) {
     output.marker('effort_result', { requestId, status: 'invalid', choices: check.supported });
     return;
   }
   if (!session.isConnected() || processing) {
-    session.setDesiredConfig({ effort: check.normalized });
-    if (processing) {
-      deferredConfig = { ...deferredConfig, effort: check.normalized, effortOptional: false };
-    }
+    queueDeferredConfig(requestId, {
+      ...(deferredConfig?.model !== undefined ? { model: deferredConfig.model } : {}),
+      effort: check.normalized,
+      effortOptional: false,
+    });
     output.marker('effort_result', { requestId, status: 'future_only' });
     return;
   }
@@ -580,7 +687,7 @@ async function handleEffortCommand(requestId: string, rawEffort: string): Promis
     output.marker('effort_result', { requestId, status: 'applied' });
   } catch (error) {
     if (isRpcInvalidError(error)) {
-      const latestSupported = session.getState().availableReasoningEfforts.map(opt => opt.value);
+      const latestSupported = publicQoderEffortChoices(session.getState().availableReasoningEfforts.map(opt => opt.value));
       output.marker('effort_result', { requestId, status: 'invalid', choices: latestSupported });
       return;
     }
@@ -608,7 +715,7 @@ async function handleConfigCommand(
   // Effort-only config command shares the same validation & ACP path.
   if (!hasModel && hasEffort) {
     const supported = resolveSupportedEffortsForCurrentState();
-    const check = validateQoderReasoningEffort(rawEffort, supported);
+    const check = validateQoderCommandEffort(rawEffort, supported);
     if (!check.ok) {
       output.marker('config_result', {
         requestId,
@@ -619,10 +726,11 @@ async function handleConfigCommand(
       return;
     }
     if (!session.isConnected() || processing) {
-      session.setDesiredConfig({ effort: check.normalized });
-      if (processing) {
-        deferredConfig = { ...deferredConfig, effort: check.normalized, effortOptional };
-      }
+      queueDeferredConfig(requestId, {
+        ...(deferredConfig?.model !== undefined ? { model: deferredConfig.model } : {}),
+        effort: check.normalized,
+        effortOptional,
+      });
       output.marker('config_result', {
         requestId,
         status: 'future_only',
@@ -644,7 +752,7 @@ async function handleConfigCommand(
       output.marker('config_result', {
         requestId,
         status: isRpcInvalidError(error) ? 'invalid' : 'error',
-        choices: session.getState().availableReasoningEfforts.map(opt => opt.value),
+        choices: publicQoderEffortChoices(session.getState().availableReasoningEfforts.map(opt => opt.value)),
         reason: error instanceof Error ? error.message : String(error),
       });
     }
@@ -666,7 +774,7 @@ async function handleConfigCommand(
   const builtin = findQoderBuiltinModel(resolvedModelId);
   let effectiveHasEffort = hasEffort;
   if (effectiveHasEffort && builtin?.verifiedReasoningEfforts !== undefined) {
-    const preCheck = validateQoderReasoningEffort(rawEffort!, builtin.verifiedReasoningEfforts);
+    const preCheck = validateQoderCommandEffort(rawEffort!, builtin.verifiedReasoningEfforts);
     if (!preCheck.ok) {
       if (effortOptional) {
         effectiveHasEffort = false;
@@ -685,7 +793,7 @@ async function handleConfigCommand(
   if (!session.isConnected() || processing) {
     let normalizedEffort: string | undefined;
     if (effectiveHasEffort) {
-      const check = validateQoderReasoningEffort(rawEffort!, builtin?.verifiedReasoningEfforts);
+      const check = validateQoderCommandEffort(rawEffort!, builtin?.verifiedReasoningEfforts);
       if (!check.ok) {
         if (!effortOptional) {
           output.marker('config_result', {
@@ -700,16 +808,13 @@ async function handleConfigCommand(
         normalizedEffort = check.normalized;
       }
     }
-    session.setDesiredConfig({
+    // Keep the pending patch in the runner, not in QoderAcpSession's automatic
+    // open options: open() must first establish the previous runtime so this
+    // explicit patch can be validated and, when necessary, compensated.
+    queueDeferredConfig(requestId, {
       model: resolvedModelId,
-      effort: normalizedEffort ?? null,
+      ...(normalizedEffort !== undefined ? { effort: normalizedEffort, effortOptional } : {}),
     });
-    if (processing) {
-      deferredConfig = {
-        model: resolvedModelId,
-        ...(normalizedEffort !== undefined ? { effort: normalizedEffort, effortOptional } : {}),
-      };
-    }
     output.marker('config_result', {
       requestId,
       status: 'future_only',
@@ -722,42 +827,29 @@ async function handleConfigCommand(
   }
 
   const stateBefore = session.getState();
-  const prevModelId = stateBefore.currentModelId;
-  const prevEffort = stateBefore.currentReasoningEffort;
-  let modelSwitched = false;
-  let rejectedChoices: string[] | undefined;
-
-  const rollbackAcp = async (): Promise<void> => {
-    try {
-      if (modelSwitched && prevModelId && session.getState().currentModelId !== prevModelId) {
-        await session.setModel(prevModelId);
-      }
-      if (prevEffort && session.getState().currentReasoningEffort !== prevEffort) {
-        await session.setConfigOption('reasoning_effort', prevEffort).catch(() => {});
-      }
-      emitObservedEffortFromState(session.getState());
-    } catch { /* best-effort rollback */ }
-  };
+  const previousModelId = stateBefore.currentModelId;
+  const previousEffort = stateBefore.currentReasoningEffort;
 
   try {
     let afterModelState = stateBefore;
-    if (resolvedModelId !== prevModelId) {
+    if (resolvedModelId !== previousModelId) {
       afterModelState = await session.setModel(resolvedModelId);
-      modelSwitched = true;
     }
     if (effectiveHasEffort) {
       const liveSupported = afterModelState.configOptions.length > 0
         ? afterModelState.availableReasoningEfforts.map(opt => opt.value)
         : builtin?.verifiedReasoningEfforts;
-      const effortCheck = validateQoderReasoningEffort(rawEffort!, liveSupported);
+      const effortCheck = validateQoderCommandEffort(rawEffort!, liveSupported);
       if (!effortCheck.ok) {
         if (!effortOptional) {
-          await rollbackAcp();
+          const rollback = await rollbackQoderRuntime({ previousModelId, previousEffort });
           output.marker('config_result', {
             requestId,
             status: 'invalid',
             choices: effortCheck.supported,
             reason: effortCheck.reason,
+            rollback,
+            ...observedQoderConfigFields(),
           });
           return;
         }
@@ -775,9 +867,16 @@ async function handleConfigCommand(
           return;
         } catch (effortError) {
           if (!effortOptional || !isRpcInvalidError(effortError)) {
-            rejectedChoices = afterModelState.availableReasoningEfforts.map(opt => opt.value);
-            await rollbackAcp();
-            throw effortError;
+            const rollback = await rollbackQoderRuntime({ previousModelId, previousEffort });
+            output.marker('config_result', {
+              requestId,
+              status: isRpcInvalidError(effortError) ? 'invalid' : 'error',
+              choices: publicQoderEffortChoices(afterModelState.availableReasoningEfforts.map(opt => opt.value)),
+              reason: effortError instanceof Error ? effortError.message : String(effortError),
+              rollback,
+              ...observedQoderConfigFields(),
+            });
+            return;
           }
         }
       }
@@ -792,12 +891,13 @@ async function handleConfigCommand(
       choices: afterModelState.availableReasoningEfforts.map(opt => opt.value),
     });
   } catch (error) {
-    if (modelSwitched) await rollbackAcp();
+    const rollback = await rollbackQoderRuntime({ previousModelId, previousEffort });
     output.marker('config_result', {
       requestId,
       status: isRpcInvalidError(error) ? 'invalid' : 'error',
-      ...(rejectedChoices ? { choices: rejectedChoices } : {}),
       reason: error instanceof Error ? error.message : String(error),
+      rollback,
+      ...observedQoderConfigFields(),
     });
   }
 }

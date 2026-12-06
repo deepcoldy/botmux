@@ -147,6 +147,7 @@ export const messages: Record<string, string> = {
   'cmd.effort.atomcode_unavailable': '当前 AtomCode 会话尚未就绪或正在重启/切换，请稍后重试。',
   'cmd.effort.qoder_usage': '/effort <low|medium|high|xhigh|max> [任务] — 通过 ACP 在线调整 Qoder 推理强度（零重启热切；可选档位以当前模型为准，不支持的档位会被拒绝）；任务可同一行或换行附带。',
   'cmd.effort.qoder_unavailable': '当前 Qoder 会话尚未就绪或正在重启/切换，请稍后重试。',
+  'cmd.effort.qoder_deferred_error': 'Qoder 在本轮结束后应用推理强度 {effort} 失败：{detail}。设置已保留，将在下次启动时重试；也可修正后重新执行 /effort。',
   'cmd.effort.task_not_submitted': '附带任务未投递：推理强度修改未确认、会话已变化或输入通道不可用。任务已保留在原消息，请重试本条任务。任务：{task}',
   'cmd.effort.cli_next_turn': '当前会话的推理强度已设为 {effort}，从下一轮生效；正在执行的这一轮保持原强度。',
   'cmd.effort.shared_adopt': '此会话正在共享接管，推理强度由来源会话管理。请在来源会话中调整。',

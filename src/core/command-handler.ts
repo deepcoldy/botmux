@@ -2370,7 +2370,7 @@ export async function reconcileRetiredEffortTaskInput(
   const current = () => deps.activeSessions.get(sessionKey(rootId, larkAppId)) === ds
     && ds.session.sessionId === sessionId && ds.worker === worker && ds.workerGeneration === workerGeneration
     && ds.session.workerGeneration === generation
-    && ((cliId === 'atomcode' && nativeId === undefined) || ds.session.cliSessionId === nativeId)
+    && (((cliId === 'atomcode' || cliId === 'qodercli') && nativeId === undefined) || ds.session.cliSessionId === nativeId)
     && ds.session.status === 'active';
   if (confirmation.terminal && confirmation.inputHash === replay.inputHash) {
     try { await replay.checkpoint(ds.session, current); }
@@ -2380,7 +2380,7 @@ export async function reconcileRetiredEffortTaskInput(
   }
   if (confirmation.inputHash === replay.inputHash && confirmation.effort === command?.effort
     && (committed || (confirmation.cliId === cliId
-      && (!(cliId === 'atomcode' && confirmation.nativeId === undefined) && confirmation.nativeId === nativeId)
+      && (!((cliId === 'atomcode' || cliId === 'qodercli') && confirmation.nativeId === undefined) && confirmation.nativeId === nativeId)
       && confirmation.workerGeneration === workerGeneration && confirmation.sessionWorkerGeneration === generation))) return false;
   const auditedSenderFlip = recordEffortTaskSenderFlip(confirmation, message, nativeAudit);
   if (auditedSenderFlip) logger.warn(`[${larkAppId}] retired effort sender flip ${message.messageId}: ${JSON.stringify(confirmation.senderFlipAudit)}`);
@@ -3005,9 +3005,26 @@ export async function handleCommand(
                 },
                 undefined,
                 stillAuthorized,
+                async deferred => {
+                  if (deferred.status === 'applied') return;
+                  const actualModel = deferred.observedModel ?? deferred.model ?? '未知';
+                  const actualEffort = deferred.observedReasoningEffort ?? deferred.reasoningEffort;
+                  await sessionReply(rootId, `Qoder 模型/推理强度延迟应用失败：${deferred.reason ?? deferred.status}；当前运行 ${actualModel}${actualEffort ? ` · ${actualEffort}` : ''}。设置已保留，将在下次启动时重试；也可修正后重新执行 /modelpin。`);
+                },
               );
+              if ((liveResult.status === 'invalid' || liveResult.status === 'error') && liveResult.rollback === 'failed') {
+                const actualModel = liveResult.observedModel ?? liveResult.model ?? '未知';
+                const actualEffort = liveResult.observedReasoningEffort ?? liveResult.reasoningEffort;
+                await sessionReply(rootId, `Qoder 模型切换失败，且运行中的 CLI 未能恢复原配置；当前观测为 ${actualModel}${actualEffort ? ` · ${actualEffort}` : ''}。新的话题设置已保留，请检查模型/档位后重试或 /restart。`);
+                break;
+              }
               if (liveResult.status === 'invalid') {
-                rollbackSessionModelPin(ds, previousState);
+                try {
+                  rollbackSessionModelPin(ds, previousState);
+                } catch (rollbackError) {
+                  await sessionReply(rootId, `Qoder 运行配置已恢复，但话题设置回滚失败：${String(rollbackError instanceof Error ? rollbackError.message : rollbackError)}；当前保存的仍为 ${ds.session.modelPin?.model ?? '(未固定)'}${ds.session.modelPin?.effort ? ` · ${ds.session.modelPin.effort}` : ''}，请修正后重新执行 /modelpin。`);
+                  break;
+                }
                 const detail = liveResult.reason
                   ?? (liveResult.choices?.length ? `可选：${liveResult.choices.join(', ')}` : '模型或推理强度不受当前 Qoder 会话支持');
                 await sessionReply(rootId, `模型切换失败（已回滚原设置）：${detail}`);
@@ -3231,7 +3248,7 @@ export async function handleCommand(
         const current = () => activeSessions.get(sessionKey(rootId, larkAppId!)) === ds
           && ds.worker === worker && ds.workerGeneration === workerGeneration
           && ds.session.workerGeneration === generation
-          && ((cliId === 'atomcode' && nativeId === undefined) || ds.session.cliSessionId === nativeId) && ds.session.status === 'active';
+          && (((cliId === 'atomcode' || cliId === 'qodercli') && nativeId === undefined) || ds.session.cliSessionId === nativeId) && ds.session.status === 'active';
         // Unconfirmed commands keep their original first-await/native IPC order.
         if (confirmation && await reconcileRetiredEffortTaskInput(ds, rootId, message, deps, larkAppId!)) break;
         if (replay && !confirmation && (ds.session.codexEffortTaskConfirmations?.length ?? 0) >= 64
@@ -3245,12 +3262,18 @@ export async function handleCommand(
         }
         const result: import('../types.js').CodexAppEffortResult = confirmation
           ? { status: 'future_only', reason: cliId === 'codex' || cliId === 'atomcode' ? 'cli_next_turn' : undefined }
-          : await (cliId === 'codex'
-            ? updateCodexCliEffort
-            : cliId === 'atomcode'
-              ? updateAtomcodeEffort
-              : cliId === 'qodercli'
-                ? updateQoderEffort
+          : cliId === 'qodercli'
+            ? await updateQoderEffort(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message),
+              { source: 'command', setBy: message.senderId }, async deferred => {
+                if (deferred.status === 'applied') return;
+                await sessionReply(rootId, t('cmd.effort.qoder_deferred_error', {
+                  effort, detail: deferred.reason ?? deferred.status,
+                }, loc));
+              })
+            : await (cliId === 'codex'
+              ? updateCodexCliEffort
+              : cliId === 'atomcode'
+                ? updateAtomcodeEffort
                 : updateCodexAppEffort)(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message), { source: 'command', setBy: message.senderId });
         const saved = result.status === 'applied' || result.status === 'future_only';
         if (replay && saved && current()) {
@@ -8883,8 +8906,10 @@ export async function handleCommand(
           t('help.heading_session', undefined, loc),
           ...(helpCliId === 'atomcode'
             ? [t('cmd.effort.atomcode_usage', undefined, loc)]
-            : ['codex', 'codex-app'].includes(helpCliId)
-              ? [t('cmd.effort.usage', undefined, loc)] : []),
+            : helpCliId === 'qodercli'
+              ? [t('cmd.effort.qoder_usage', undefined, loc)]
+              : ['codex', 'codex-app'].includes(helpCliId)
+                ? [t('cmd.effort.usage', undefined, loc)] : []),
           t('help.close', { cliName }, loc),
           t('help.dismiss', undefined, loc),
           t('help.cleanup_wt', undefined, loc),

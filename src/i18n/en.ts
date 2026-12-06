@@ -144,6 +144,7 @@ export const messages: Record<string, string> = {
   'cmd.effort.atomcode_unavailable': 'The AtomCode session is not ready or is currently restarting/switching. Please retry shortly.',
   'cmd.effort.qoder_usage': '/effort <low|medium|high|xhigh|max> [task] — Change Qoder reasoning effort live over ACP without restarting the CLI; available levels depend on the current model and unsupported levels are rejected. A task may follow on the same or subsequent lines.',
   'cmd.effort.qoder_unavailable': 'The Qoder session is not ready or is currently restarting/switching. Please retry shortly.',
+  'cmd.effort.qoder_deferred_error': 'Qoder could not apply reasoning effort {effort} after the active turn: {detail}. The setting remains saved and will be retried at the next launch; you can also correct it and rerun /effort.',
   'cmd.effort.task_not_submitted': 'The attached task was not submitted: the effort change was unconfirmed, the session changed, or input is unavailable. The task remains in the original message; retry the task. Task: {task}',
   'cmd.effort.cli_next_turn': 'This session will use {effort} starting with the next turn; the running turn keeps its original effort.',
   'cmd.effort.shared_adopt': 'This shared session uses the reasoning effort of its source conversation. Change the setting in the source conversation.',

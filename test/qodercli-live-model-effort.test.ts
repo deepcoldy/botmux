@@ -12,13 +12,13 @@ import * as dispatcher from '../src/im/lark/event-dispatcher.js';
 import * as store from '../src/services/session-store.js';
 import {
   QODER_MODEL_CHOICES,
-  QODER_REASONING_EFFORTS,
   parseQoderListModelsOutput,
   resolveQoderModelId,
 } from '../src/services/qoder-models.js';
 import {
   QODERCLI_REASONING_EFFORTS,
   cliModelSupportsReasoningEffort,
+  isCodexReasoningEffort,
   qodercliReasoningEffortsForModel,
   reasoningEffortsForCliModel,
 } from '../src/services/codex-reasoning-effort.js';
@@ -40,6 +40,7 @@ import { classifySlash } from '../src/core/command-router.js';
 import { sessionKey } from '../src/core/types.js';
 import { ProgramStatusFramingStream, type ProgramStatusEvent } from '../src/utils/program-status-parser.js';
 import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const FAKE_QODER_LIVE_ACP = `
 import { appendFileSync } from 'node:fs';
@@ -477,7 +478,7 @@ describe('qoder-runner live effort & config framed commands', () => {
     expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'pre-bad-effort')?.payload).toEqual({
       requestId: 'pre-bad-effort',
       status: 'invalid',
-      choices: [...QODER_REASONING_EFFORTS],
+      choices: [...QODERCLI_REASONING_EFFORTS],
     });
 
     // Invalid model+effort pair before ACP opens (fast rejects effort)
@@ -578,7 +579,7 @@ describe('qoder-runner live effort & config framed commands', () => {
     expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'eff-glm-medium')?.payload).toEqual({
       requestId: 'eff-glm-medium',
       status: 'invalid',
-      choices: ['none', 'low', 'high', 'max'],
+      choices: ['low', 'high', 'max'],
     });
 
     // 5) Apply `low` on gmodel_latest
@@ -685,6 +686,214 @@ describe('qoder-runner live effort & config framed commands', () => {
       content: 'reply:final-check|model=byok/custom-fast|effort=null',
     });
     expect(readLog(r.h.log).filter(e => e.type === 'spawn')).toHaveLength(1);
+  });
+
+  it('rejects native-only effort values that the public /effort grammar cannot accept', async () => {
+    const r = startRunner();
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'effort', requestId: 'native-only-none', effort: 'none' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === 'native-only-none'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'native-only-none')?.payload).toEqual({
+      requestId: 'native-only-none',
+      status: 'invalid',
+      choices: [...QODERCLI_REASONING_EFFORTS],
+    });
+    expect(readLog(r.h.log).filter(e => e.type === 'spawn')).toHaveLength(0);
+  });
+
+  it('settles a cold explicit BYOK effort as invalid instead of silently running with the model default', async () => {
+    const r = startRunner();
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'config', requestId: 'cold-byok-explicit', model: 'byok/custom-fast', effort: 'high' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'config_result' && m.payload.requestId === 'cold-byok-explicit'));
+    r.sendFrame({ type: 'prompt', text: 'cold-explicit-check', turnId: 'cold-explicit-check' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'cold-explicit-check'));
+    const markers = parseOsc777Markers(r.h.stdout);
+    const results = markers.filter(m => m.kind === 'config_result' && m.payload.requestId === 'cold-byok-explicit');
+    expect(results).toHaveLength(2);
+    expect(results[0]?.payload).toEqual({
+      requestId: 'cold-byok-explicit', status: 'future_only', model: 'byok/custom-fast', reasoningEffort: 'high',
+    });
+    expect(results[1]?.payload).toMatchObject({
+      requestId: 'cold-byok-explicit', status: 'invalid', deferredFinal: true,
+      choices: [], rollback: 'succeeded', observedModel: 'ultimate', observedReasoningEffort: 'xhigh',
+    });
+    expect(markers.find(m => m.kind === 'final' && m.payload.turnId === 'cold-explicit-check')?.payload.content)
+      .toBe('reply:cold-explicit-check|model=ultimate|effort=xhigh');
+  });
+
+  it('reports deferred RPC rejection to the daemon and preserves the observed runtime state', async () => {
+    const r = startRunner(['--model', 'ultimate', '--effort', 'high']);
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'prompt', text: 'slow-turn', turnId: 'deferred-reject-turn' });
+    await waitFor(() => r.h.stdout.includes('working...'));
+    r.sendFrame({ type: 'config', requestId: 'deferred-reject', model: 'byok/rpc-reject-effort', effort: 'high' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'config_result' && m.payload.requestId === 'deferred-reject'));
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'deferred-reject-turn'));
+    r.sendFrame({ type: 'prompt', text: 'after-deferred-reject', turnId: 'after-deferred-reject' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'after-deferred-reject'));
+    const markers = parseOsc777Markers(r.h.stdout);
+    const results = markers.filter(m => m.kind === 'config_result' && m.payload.requestId === 'deferred-reject');
+    expect(results.map(m => m.payload.status)).toEqual(['future_only', 'invalid']);
+    expect(results[1]?.payload).toMatchObject({
+      deferredFinal: true, rollback: 'succeeded', choices: ['low', 'high'],
+      observedModel: 'ultimate', observedReasoningEffort: 'high',
+    });
+    expect(markers.find(m => m.kind === 'final' && m.payload.turnId === 'after-deferred-reject')?.payload.content)
+      .toBe('reply:after-deferred-reject|model=ultimate|effort=high');
+  });
+
+  it('reports failed ACP compensation together with the actual post-failure state', async () => {
+    const fixture = createFakeQoderFixture();
+    const scriptPath = join(fixture.root, 'fake-qoder-live-acp.mjs');
+    const original = readFileSync(scriptPath, 'utf8');
+    const needle = "if (!Object.prototype.hasOwnProperty.call(MODELS, params.modelId)) {";
+    const patched = original.replace(needle, `
+    if (model === 'byok/rpc-reject-effort' && params.modelId === 'ultimate') {
+      send({ id, error: { code: -32602, message: 'Injected rollback refusal' } });
+      return;
+    }
+    ${needle}`);
+    expect(patched).not.toBe(original);
+    writeFileSync(scriptPath, patched);
+    const r = startRunner(['--model', 'ultimate', '--effort', 'high'], fixture);
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'prompt', text: 'before-rollback-refusal', turnId: 'before-rollback-refusal' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'before-rollback-refusal'));
+    r.sendFrame({ type: 'config', requestId: 'rollback-refusal', model: 'byok/rpc-reject-effort', effort: 'high' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'config_result' && m.payload.requestId === 'rollback-refusal'));
+    r.sendFrame({ type: 'prompt', text: 'after-rollback-refusal', turnId: 'after-rollback-refusal' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'after-rollback-refusal'));
+    const markers = parseOsc777Markers(r.h.stdout);
+    expect(markers.find(m => m.kind === 'config_result' && m.payload.requestId === 'rollback-refusal')?.payload).toMatchObject({
+      status: 'invalid', rollback: 'failed', observedModel: 'byok/rpc-reject-effort', observedReasoningEffort: 'high',
+    });
+    expect(markers.find(m => m.kind === 'final' && m.payload.turnId === 'after-rollback-refusal')?.payload.content)
+      .toBe('reply:after-rollback-refusal|model=byok/rpc-reject-effort|effort=high');
+  });
+  it('compensates an ambiguous set_model error after the ACP already published the new model', async () => {
+    const fixture = createFakeQoderFixture();
+    const scriptPath = join(fixture.root, 'fake-qoder-live-acp.mjs');
+    const original = readFileSync(scriptPath, 'utf8');
+    const needle = "if (!Object.prototype.hasOwnProperty.call(MODELS, params.modelId)) {";
+    const patched = original.replace(needle, `
+    if (model === 'ultimate' && params.modelId === 'byok/rpc-reject-effort') {
+      model = params.modelId;
+      effort = MODELS[model].defaultEffort;
+      emitConfigUpdate();
+      send({ id, error: { code: -32602, message: 'Ambiguous model commit' } });
+      return;
+    }
+    ${needle}`);
+    expect(patched).not.toBe(original);
+    writeFileSync(scriptPath, patched);
+    const r = startRunner(['--model', 'ultimate', '--effort', 'high'], fixture);
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'prompt', text: 'before-ambiguous-commit', turnId: 'before-ambiguous-commit' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'before-ambiguous-commit'));
+    r.sendFrame({ type: 'config', requestId: 'ambiguous-commit', model: 'byok/rpc-reject-effort', effort: 'high' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'config_result' && m.payload.requestId === 'ambiguous-commit'));
+    r.sendFrame({ type: 'prompt', text: 'after-ambiguous-commit', turnId: 'after-ambiguous-commit' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'after-ambiguous-commit'));
+    const markers = parseOsc777Markers(r.h.stdout);
+    expect(markers.find(m => m.kind === 'config_result' && m.payload.requestId === 'ambiguous-commit')?.payload).toMatchObject({
+      status: 'invalid', rollback: 'succeeded', observedModel: 'ultimate', observedReasoningEffort: 'high',
+    });
+    expect(markers.find(m => m.kind === 'final' && m.payload.turnId === 'after-ambiguous-commit')?.payload.content)
+      .toBe('reply:after-ambiguous-commit|model=ultimate|effort=high');
+  });
+
+  it('settles an earlier explicit deferred request as superseded rather than applying later optional semantics', async () => {
+    const r = startRunner(['--model', 'ultimate', '--effort', 'high']);
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'prompt', text: 'slow-turn', turnId: 'optional-coalesce-turn' });
+    await waitFor(() => r.h.stdout.includes('working...'));
+    r.sendFrame({
+      type: 'config', requestId: 'explicit-before-optional', model: 'byok/rpc-reject-effort', effort: 'high', effortOptional: false,
+    });
+    r.sendFrame({
+      type: 'config', requestId: 'optional-after-explicit', model: 'byok/rpc-reject-effort', effort: 'high', effortOptional: true,
+    });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'optional-coalesce-turn'));
+    r.sendFrame({ type: 'prompt', text: 'after-optional-coalesce', turnId: 'after-optional-coalesce' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'after-optional-coalesce'));
+    const markers = parseOsc777Markers(r.h.stdout);
+    const statuses = (requestId: string) => markers
+      .filter(m => m.kind === 'config_result' && m.payload.requestId === requestId)
+      .map(m => ({ status: m.payload.status, deferredFinal: m.payload.deferredFinal, effort: m.payload.observedReasoningEffort }));
+    expect(statuses('explicit-before-optional')).toEqual([
+      { status: 'future_only', deferredFinal: undefined, effort: undefined },
+      { status: 'superseded', deferredFinal: true, effort: undefined },
+    ]);
+    expect(statuses('optional-after-explicit')).toEqual([
+      { status: 'future_only', deferredFinal: undefined, effort: undefined },
+      { status: 'applied', deferredFinal: true, effort: 'high' },
+    ]);
+    expect(markers.find(m => m.kind === 'final' && m.payload.turnId === 'after-optional-coalesce')?.payload.content)
+      .toBe('reply:after-optional-coalesce|model=byok/rpc-reject-effort|effort=high');
+  });
+});
+
+describe('Qoder worker deferred control-result forwarding', () => {
+  it('forwards terminal deferred metadata without mutating saved config on rejection', async () => {
+    const sent: any[] = [];
+    const scope: Record<string, any> = {
+      lastInitConfig: { cliId: 'qodercli' },
+      cliAdapter: { runnerFramedInput: true },
+      pendingQoderEffort: new Map<string, string>(),
+      pendingQoderConfig: new Set<string>(),
+      pendingQoderDeferred: new Set<string>(),
+      isCodexReasoningEffort,
+      send: (msg: any) => sent.push(msg),
+    };
+    const handle = loadWorkerFunction<(kind: string, payload: Record<string, unknown>) => Promise<boolean>>(
+      'handleTrustedCodexAppMarker', scope,
+    );
+    expect(await handle('config_result', {
+      requestId: 'deferred-wire', status: 'future_only', model: 'gmodel_latest', reasoningEffort: 'high',
+    })).toBe(true);
+    expect(scope.lastInitConfig).toMatchObject({ model: 'gmodel_latest', reasoningEffort: 'high' });
+    expect(await handle('config_result', {
+      requestId: 'deferred-wire', status: 'invalid', deferredFinal: true, rollback: 'failed',
+      observedModel: 'byok/rpc-reject-effort', observedReasoningEffort: 'high', reason: 'rollback refused',
+    })).toBe(true);
+    expect(sent[1]).toEqual({
+      type: 'qoder_config_result', requestId: 'deferred-wire', status: 'invalid', deferredFinal: true,
+      rollback: 'failed', observedModel: 'byok/rpc-reject-effort', observedReasoningEffort: 'high', reason: 'rollback refused',
+    });
+    expect(scope.lastInitConfig).toMatchObject({ model: 'gmodel_latest', reasoningEffort: 'high' });
+    expect(await handle('config_result', {
+      requestId: 'bad-rollback', status: 'invalid', rollback: 'unknown',
+    })).toBe(false);
+    expect(sent).toHaveLength(2);
+  });
+
+  it('retains deferred request ids and settles them when the backend exits', async () => {
+    const sent: any[] = [];
+    const scope: Record<string, any> = {
+      lastInitConfig: { cliId: 'qodercli' },
+      cliAdapter: { runnerFramedInput: true },
+      pendingQoderEffort: new Map<string, string>(),
+      pendingQoderConfig: new Set<string>(),
+      pendingQoderDeferred: new Set<string>(),
+      isCodexReasoningEffort,
+      send: (msg: any) => sent.push(msg),
+    };
+    const handle = loadWorkerFunction<(kind: string, payload: Record<string, unknown>) => Promise<boolean>>(
+      'handleTrustedCodexAppMarker', scope,
+    );
+    const failPending = loadWorkerFunction<(status?: 'error' | 'unavailable') => void>(
+      'failPendingQoderControlRequests', scope,
+    );
+    expect(await handle('config_result', {
+      requestId: 'deferred-backend-exit', status: 'future_only', model: 'gmodel_latest', reasoningEffort: 'low',
+    })).toBe(true);
+    expect(scope.pendingQoderDeferred.has('deferred-backend-exit')).toBe(true);
+    failPending('error');
+    expect(scope.pendingQoderDeferred.size).toBe(0);
+    expect(sent[1]).toMatchObject({
+      type: 'qoder_config_result', requestId: 'deferred-backend-exit', status: 'error', deferredFinal: true,
+    });
   });
 });
 
@@ -991,6 +1200,238 @@ describe('worker-pool & command-handler live zero-restart Qoder /modelpin and /e
     worker2.emit('disconnect');
     expect(await pConfig).toEqual({ status: 'error' });
     expect(isSessionEffortChangeInFlight(ds2)).toBe(false);
+  });
+
+  it('binds a future-only effort change to the pending target pin and restart resolution', async () => {
+    const { ds, worker, rootId } = makeQoderSession('ultimate', 'high');
+    const deps: any = {
+      activeSessions: new Map([[sessionKey(rootId, app), ds]]),
+      sessionReply: async () => {},
+    };
+    const requestIds: string[] = [];
+    worker.send.mockImplementation((msg: any) => {
+      if (msg.type === 'qoder_config') {
+        requestIds.push(msg.requestId);
+        queueMicrotask(() => worker.emit('message', {
+          type: 'qoder_config_result', requestId: msg.requestId, status: 'future_only',
+          model: msg.model, reasoningEffort: msg.effort ?? null,
+        }));
+      } else if (msg.type === 'qoder_effort') {
+        requestIds.push(msg.requestId);
+        queueMicrotask(() => worker.emit('message', {
+          type: 'qoder_effort_result', requestId: msg.requestId, status: 'future_only',
+        }));
+      }
+    });
+    await handleCommand('/modelpin', rootId, {
+      messageId: 'future-model', senderId: 'ou_owner', content: '/modelpin gmodel_latest high', msgType: 'text',
+    } as any, deps, app);
+    await handleCommand('/effort', rootId, {
+      messageId: 'future-effort', senderId: 'ou_owner', content: '/effort low', msgType: 'text',
+    } as any, deps, app);
+    expect(ds.activeModel).toBe('ultimate');
+    expect(ds.initConfig.model).toBe('gmodel_latest');
+    expect(ds.session.modelPin).toMatchObject({ model: 'gmodel_latest', effort: 'low' });
+    const { latestPinEffortForRespawn } = await import('../src/core/worker-pool.js');
+    expect(latestPinEffortForRespawn(ds, 'gmodel_latest').reasoningEffort).toBe('low');
+    expect(store.getSessionFresh(ds.session.sessionId)?.modelPin).toMatchObject({ model: 'gmodel_latest', effort: 'low' });
+    // Both coalesced future_only requests later settle with the same observed
+    // target; their late success updates runtime state without rewriting the pin.
+    for (const requestId of requestIds) {
+      worker.emit('message', {
+        type: 'qoder_config_result', requestId, status: 'applied', deferredFinal: true,
+        model: 'gmodel_latest', reasoningEffort: 'low', observedModel: 'gmodel_latest', observedReasoningEffort: 'low',
+      });
+    }
+    await waitFor(() => ds.activeModel === 'gmodel_latest' && ds.activeReasoningEffort === 'low');
+    expect(ds.session.modelPin).toMatchObject({ model: 'gmodel_latest', effort: 'low' });
+  });
+
+  it('delivers a deferred terminal failure to the command layer without stale pin rollback', async () => {
+    const { ds, worker, rootId } = makeQoderSession('ultimate', 'high');
+    const replies: string[] = [];
+    const deps: any = {
+      activeSessions: new Map([[sessionKey(rootId, app), ds]]),
+      sessionReply: async (_rootId: string, text: string) => { replies.push(text); },
+    };
+    let requestId = '';
+    worker.send.mockImplementation((msg: any) => {
+      if (msg.type !== 'qoder_config') return;
+      requestId = msg.requestId;
+      queueMicrotask(() => worker.emit('message', {
+        type: 'qoder_config_result', requestId, status: 'future_only', model: 'gmodel_latest', reasoningEffort: 'high',
+      }));
+    });
+    await handleCommand('/modelpin', rootId, {
+      messageId: 'deferred-command', senderId: 'ou_owner', content: '/modelpin gmodel_latest high', msgType: 'text',
+    } as any, deps, app);
+    worker.emit('message', {
+      type: 'qoder_config_result', requestId, status: 'invalid', deferredFinal: true,
+      rollback: 'succeeded', observedModel: 'ultimate', observedReasoningEffort: 'high', reason: 'deferred rejection',
+    });
+    await waitFor(() => replies.some(text => text.includes('延迟应用失败')));
+    expect(replies.at(-1)).toContain('设置已保留');
+    expect(ds.session.modelPin).toMatchObject({ model: 'gmodel_latest', effort: 'high' });
+    expect(store.getSessionFresh(ds.session.sessionId)?.modelPin).toMatchObject({ model: 'gmodel_latest', effort: 'high' });
+    expect(ds.activeModel).toBe('ultimate');
+    expect(ds.activeReasoningEffort).toBe('high');
+    expect(ds.initConfig.model).toBe('gmodel_latest');
+  });
+
+  it('does not roll back the pin or claim recovery when ACP compensation failed', async () => {
+    const { ds, worker, rootId } = makeQoderSession('ultimate', 'high');
+    const replies: string[] = [];
+    const deps: any = {
+      activeSessions: new Map([[sessionKey(rootId, app), ds]]),
+      sessionReply: async (_rootId: string, text: string) => { replies.push(text); },
+    };
+    worker.send.mockImplementation((msg: any) => {
+      if (msg.type !== 'qoder_config') return;
+      queueMicrotask(() => worker.emit('message', {
+        type: 'qoder_config_result', requestId: msg.requestId, status: 'invalid', rollback: 'failed',
+        observedModel: 'byok/rpc-reject-effort', observedReasoningEffort: 'high', reason: 'rollback refused',
+      }));
+    });
+    await handleCommand('/modelpin', rootId, {
+      messageId: 'failed-compensation', senderId: 'ou_owner', content: '/modelpin byok/rpc-reject-effort high', msgType: 'text',
+    } as any, deps, app);
+    expect(ds.session.modelPin).toMatchObject({ model: 'byok/rpc-reject-effort', effort: 'high' });
+    expect(store.getSessionFresh(ds.session.sessionId)?.modelPin).toMatchObject({ model: 'byok/rpc-reject-effort', effort: 'high' });
+    expect(ds.activeModel).toBe('byok/rpc-reject-effort');
+    expect(ds.activeReasoningEffort).toBe('high');
+    expect(replies.at(-1)).toContain('未能恢复原配置');
+    expect(replies.at(-1)).not.toContain('已回滚');
+  });
+
+  it('reports rollback persistence failure using the real session-store write path', async () => {
+    const { ds, worker, rootId } = makeQoderSession('ultimate', 'high');
+    const replies: string[] = [];
+    const deps: any = {
+      activeSessions: new Map([[sessionKey(rootId, app), ds]]),
+      sessionReply: async (_rootId: string, text: string) => { replies.push(text); },
+    };
+    worker.send.mockImplementation((msg: any) => {
+      if (msg.type !== 'qoder_config') return;
+      const circular: any = {};
+      circular.self = circular;
+      ds.session.reviewInjectedCircular = circular;
+      queueMicrotask(() => worker.emit('message', {
+        type: 'qoder_config_result', requestId: msg.requestId, status: 'invalid', rollback: 'succeeded',
+        observedModel: 'ultimate', observedReasoningEffort: 'high', reason: 'rejected',
+      }));
+    });
+    await handleCommand('/modelpin', rootId, {
+      messageId: 'rollback-store-failure', senderId: 'ou_owner', content: '/modelpin byok/custom-fast high', msgType: 'text',
+    } as any, deps, app);
+    expect(replies.at(-1)).toContain('回滚失败');
+    expect(replies.at(-1)).not.toContain('已回滚');
+    expect(ds.session.modelPin).toMatchObject({ model: 'byok/custom-fast', effort: 'high' });
+    expect(store.getSessionFresh(ds.session.sessionId)?.modelPin).toMatchObject({ model: 'byok/custom-fast', effort: 'high' });
+  });
+
+  it('keeps future_only effort valid across first native-id binding and passive model discovery', async () => {
+    const deferred = vi.fn();
+    const { ds, worker } = makeQoderSession('gmodel_latest', 'high');
+    ds.session.cliSessionId = undefined;
+    worker.send.mockImplementation((msg: any) => {
+      ds.session.cliSessionId = 'qoder-native-bound';
+      queueMicrotask(() => worker.emit('message', {
+        type: 'qoder_effort_result', requestId: msg.requestId, status: 'future_only',
+      }));
+    });
+    const pending = updateQoderEffort(ds, 'low', 2000, () => true, undefined, deferred);
+    const sent = worker.send.mock.calls[0]?.[0];
+    expect(await pending).toMatchObject({ status: 'future_only' });
+    worker.emit('message', {
+      type: 'qoder_config_result', requestId: sent.requestId, status: 'applied', deferredFinal: true,
+      observedModel: 'gmodel_latest', observedReasoningEffort: 'low',
+    });
+    await waitFor(() => deferred.mock.calls.length === 1);
+    expect(ds.session.modelPin).toMatchObject({ model: 'gmodel_latest', effort: 'low' });
+    expect(ds.activeReasoningEffort).toBe('low');
+
+    const { ds: passive, worker: passiveWorker } = makeQoderSession('ultimate', 'high');
+    passive.activeModel = undefined;
+    delete passive.initConfig.model;
+    delete passive.session.model;
+    delete passive.session.modelPin;
+    store.updateSession(passive.session, { modelPinWrite: true });
+    const passiveDeferred = vi.fn();
+    passiveWorker.send.mockImplementation((msg: any) => {
+      // First active_runtime is passive observation, not a competing user edit.
+      passive.activeModel = 'ultimate';
+      queueMicrotask(() => passiveWorker.emit('message', {
+        type: 'qoder_effort_result', requestId: msg.requestId, status: 'future_only',
+      }));
+    });
+    expect(await updateQoderEffort(passive, 'low', 2000, () => true, undefined, passiveDeferred))
+      .toMatchObject({ status: 'future_only' });
+    const passiveSent = passiveWorker.send.mock.calls[0]?.[0];
+    passiveWorker.emit('message', {
+      type: 'qoder_config_result', requestId: passiveSent.requestId, status: 'applied', deferredFinal: true,
+      observedModel: 'ultimate', observedReasoningEffort: 'low',
+    });
+    await waitFor(() => passiveDeferred.mock.calls.length === 1);
+    expect(passive.session.reasoningEffort).toBe('low');
+    expect(passive.activeReasoningEffort).toBe('low');
+  });
+
+  it('reports a cold /effort deferred failure after the first native id binds', async () => {
+    const { ds, worker, rootId } = makeQoderSession('ultimate', 'high');
+    ds.session.cliSessionId = undefined;
+    const replies: string[] = [];
+    const deps: any = {
+      activeSessions: new Map([[sessionKey(rootId, app), ds]]),
+      sessionReply: async (_rootId: string, text: string) => { replies.push(text); },
+    };
+    let requestId = '';
+    worker.send.mockImplementation((msg: any) => {
+      if (msg.type !== 'qoder_effort') return;
+      requestId = msg.requestId;
+      queueMicrotask(() => worker.emit('message', {
+        type: 'qoder_effort_result', requestId, status: 'future_only',
+      }));
+    });
+    await handleCommand('/effort', rootId, {
+      messageId: 'cold-effort-binding', senderId: 'ou_owner', content: '/effort low', msgType: 'text',
+    } as any, deps, app);
+    ds.session.cliSessionId = 'qoder-native-bound';
+    worker.emit('message', {
+      type: 'qoder_config_result', requestId, status: 'invalid', deferredFinal: true,
+      rollback: 'succeeded', observedModel: 'ultimate', observedReasoningEffort: 'high', reason: 'rejected after open',
+    });
+    await waitFor(() => replies.some(text => text.includes('本轮结束后应用推理强度')));
+    expect(replies.at(-1)).toContain('设置已保留');
+  });
+
+  it('settles a deferred command with an explicit error when its worker exits', async () => {
+    const { ds, worker } = makeQoderSession('gmodel_latest', 'high');
+    const deferred = vi.fn();
+    const pending = updateQoderConfig(ds, { model: 'gmodel_latest', effort: 'low' }, 2000, () => true, deferred);
+    const sent = worker.send.mock.calls[0]?.[0];
+    worker.emit('message', {
+      type: 'qoder_config_result', requestId: sent.requestId, status: 'future_only',
+      model: 'gmodel_latest', reasoningEffort: 'low',
+    });
+    expect(await pending).toMatchObject({ status: 'future_only' });
+    worker.emit('exit', 1, null);
+    await waitFor(() => deferred.mock.calls.length === 1);
+    expect(deferred.mock.calls[0]?.[0]).toMatchObject({ status: 'error', deferredFinal: true });
+  });
+
+  it('uses the Qoder-specific effort line in /help', async () => {
+    const { ds, rootId } = makeQoderSession();
+    const replies: string[] = [];
+    const deps: any = {
+      activeSessions: new Map([[sessionKey(rootId, app), ds]]),
+      sessionReply: async (_rootId: string, text: string) => { replies.push(text); },
+    };
+    const { t } = await import('../src/i18n/index.js');
+    await handleCommand('/help', rootId, {
+      messageId: 'qoder-help', senderId: 'ou_owner', content: '/help', msgType: 'text',
+    } as any, deps, app);
+    expect(replies).toHaveLength(1);
+    expect(replies[0]).toContain(t('cmd.effort.qoder_usage'));
   });
 });
 

@@ -2625,11 +2625,18 @@ export interface CodexAppEffortResult {
 }
 
 export interface QoderConfigResult {
-  status: 'applied' | 'future_only' | 'invalid' | 'unavailable' | 'error';
+  status: 'applied' | 'future_only' | 'invalid' | 'unavailable' | 'error' | 'superseded';
   model?: string;
   reasoningEffort?: string | null;
   choices?: string[];
   reason?: string;
+  /** Terminal outcome for an earlier future_only acknowledgement. */
+  deferredFinal?: true;
+  /** Whether the pre-switch runtime was actually restored after a rejection. */
+  rollback?: 'succeeded' | 'failed';
+  /** Observed runtime after the operation/compensation, including failures. */
+  observedModel?: string;
+  observedReasoningEffort?: string | null;
 }
 
 /** Messages sent from Daemon to Worker */

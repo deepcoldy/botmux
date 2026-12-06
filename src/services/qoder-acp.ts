@@ -1802,23 +1802,6 @@ export class QoderAcpSession {
     };
   }
 
-  /** Update desired model/effort for the next connection open without eagerly spawning ACP.
-   *  Changing `model` clears any stale `desiredEffort` unless `effort` is explicitly provided. */
-  setDesiredConfig(patch: { model?: string; effort?: string | null }): void {
-    if (patch.model !== undefined) {
-      const trimmed = patch.model.trim();
-      if (trimmed) {
-        if (trimmed !== this.desiredModel) {
-          this.desiredEffort = undefined;
-        }
-        this.desiredModel = trimmed;
-      }
-    }
-    if (patch.effort !== undefined) {
-      this.desiredEffort = patch.effort === null ? undefined : (patch.effort.trim() || undefined);
-    }
-  }
-
   /** Eagerly open or resume the ACP connection and return the initial observed state. */
   async open(signal?: AbortSignal): Promise<QoderAcpObservedState> {
     const opSignal = this.beginExclusiveOperation(signal);

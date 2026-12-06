@@ -12935,6 +12935,8 @@ function failPendingAtomcodeControlRequests(status: 'unavailable' | 'error' = 'u
 
 const pendingQoderEffort = new Map<string, string>();
 const pendingQoderConfig = new Set<string>();
+/** future_only requests remain here until drain emits deferredFinal. */
+const pendingQoderDeferred = new Set<string>();
 
 function failPendingQoderControlRequests(status: 'error' | 'unavailable' = 'error'): void {
   if (pendingQoderEffort.size > 0) {
@@ -12949,6 +12951,16 @@ function failPendingQoderControlRequests(status: 'error' | 'unavailable' = 'erro
     pendingQoderConfig.clear();
     for (const requestId of configIds) {
       send({ type: 'qoder_config_result', requestId, status });
+    }
+  }
+  if (pendingQoderDeferred.size > 0) {
+    const deferredIds = [...pendingQoderDeferred];
+    pendingQoderDeferred.clear();
+    for (const requestId of deferredIds) {
+      send({
+        type: 'qoder_config_result', requestId, status, deferredFinal: true,
+        reason: 'Qoder runner exited before deferred configuration settled.',
+      });
     }
   }
 }
@@ -32058,6 +32070,7 @@ async function handleTrustedCodexAppMarker(
         || !payload.choices.every(choice => typeof choice === 'string')))) return false;
     const requestedEffort = pendingQoderEffort.get(payload.requestId);
     pendingQoderEffort.delete(payload.requestId);
+    if (payload.status === 'future_only') pendingQoderDeferred.add(payload.requestId);
     if ((payload.status === 'applied' || payload.status === 'future_only')
       && lastInitConfig && isCodexReasoningEffort(requestedEffort)) {
       lastInitConfig.reasoningEffort = requestedEffort;
@@ -32072,14 +32085,22 @@ async function handleTrustedCodexAppMarker(
   }
   if (kind === 'config_result' && acpRuntimeCliId === 'qodercli') {
     if (typeof payload.requestId !== 'string'
-      || !['applied', 'future_only', 'invalid', 'unavailable', 'error'].includes(String(payload.status))
+      || !['applied', 'future_only', 'invalid', 'unavailable', 'error', 'superseded'].includes(String(payload.status))
       || (payload.model !== undefined && (typeof payload.model !== 'string' || payload.model.length > 256))
       || (payload.reasoningEffort !== undefined && payload.reasoningEffort !== null
         && (typeof payload.reasoningEffort !== 'string' || payload.reasoningEffort.length > 32))
       || (payload.choices !== undefined && (!Array.isArray(payload.choices)
         || !payload.choices.every(choice => typeof choice === 'string')))
-      || (payload.reason !== undefined && typeof payload.reason !== 'string')) return false;
+      || (payload.reason !== undefined && typeof payload.reason !== 'string')
+      || (payload.deferredFinal !== undefined && payload.deferredFinal !== true)
+      || (payload.deferredFinal === true && payload.status === 'future_only')
+      || (payload.rollback !== undefined && !['succeeded', 'failed'].includes(String(payload.rollback)))
+      || (payload.observedModel !== undefined && (typeof payload.observedModel !== 'string' || payload.observedModel.length > 256))
+      || (payload.observedReasoningEffort !== undefined && payload.observedReasoningEffort !== null
+        && (typeof payload.observedReasoningEffort !== 'string' || payload.observedReasoningEffort.length > 32))) return false;
     pendingQoderConfig.delete(payload.requestId);
+    if (payload.status === 'future_only') pendingQoderDeferred.add(payload.requestId);
+    if (payload.deferredFinal === true) pendingQoderDeferred.delete(payload.requestId);
     if ((payload.status === 'applied' || payload.status === 'future_only') && lastInitConfig) {
       if (typeof payload.model === 'string' && payload.model.trim()) {
         lastInitConfig.model = payload.model.trim();
@@ -32098,6 +32119,11 @@ async function handleTrustedCodexAppMarker(
       ...(payload.reasoningEffort !== undefined ? { reasoningEffort: payload.reasoningEffort as string | null } : {}),
       ...(payload.choices ? { choices: payload.choices as string[] } : {}),
       ...(typeof payload.reason === 'string' ? { reason: payload.reason } : {}),
+      ...(payload.deferredFinal === true ? { deferredFinal: true as const } : {}),
+      ...(typeof payload.rollback === 'string' ? { rollback: payload.rollback as 'succeeded' | 'failed' } : {}),
+      ...(typeof payload.observedModel === 'string' ? { observedModel: payload.observedModel } : {}),
+      ...(payload.observedReasoningEffort !== undefined
+        ? { observedReasoningEffort: payload.observedReasoningEffort as string | null } : {}),
     });
     return true;
   }
