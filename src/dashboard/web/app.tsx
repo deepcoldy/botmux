@@ -187,6 +187,10 @@ let updateBadgeKind: 'botmux' | 'runtime' | null = null;
 let botmuxUpdateStatus: BotmuxUpdateStatus | null = null;
 // 周期检查与手动刷新可能交叠，只认最后发出的那次读取（#4221）。
 let updateBadgeRequestSeq = 0;
+// 最近一次发出的读取的结果承诺：被更晚读取取代的旧调用接上它，把最终代际的
+// 成败传给等待中的手动刷新/更新后刷新——周期入口用 void 丢弃返回值，不能让
+// 最终代际的 HTTP/网络失败在交叠中变成静默（R2 review 6209418060）。
+let updateBadgeLatestOutcome: Promise<boolean> | null = null;
 let routeRoot: HTMLElement | null = null;
 let appRoot: ReturnType<typeof createRoot> | null = null;
 
@@ -722,8 +726,7 @@ async function dashboardInstance(): Promise<string> {
 
 function TopbarVersionControl(props: {
   status: BotmuxUpdateStatus | null;
-  /** null：这次读取被更晚发出的读取取代，刷新提示交给那次，不改。 */
-  onRefresh(): Promise<boolean | null>;
+  onRefresh(): Promise<boolean>;
 }): React.JSX.Element | null {
   const { status } = props;
   const [open, setOpen] = useState(false);
@@ -1042,7 +1045,7 @@ function TopbarVersionControl(props: {
         setProgress(0);
         setBinaryStatus(null);
         const statusOk = await props.onRefresh();
-        if (statusOk !== null) setRefreshFailed(!statusOk);
+        setRefreshFailed(!statusOk);
         return;
       }
       if (!result.restarted) {
@@ -1142,7 +1145,7 @@ function TopbarVersionControl(props: {
     try {
       const statusOk = await props.onRefresh();
       if (rollbackOpen) await loadRollbackVersions(true);
-      if (statusOk !== null) setRefreshFailed(!statusOk);
+      setRefreshFailed(!statusOk);
     } finally {
       setRefreshing(false);
     }
@@ -1985,48 +1988,56 @@ async function persistLocale(locale: DashboardLocale): Promise<void> {
   } catch { /* best-effort; UI already switched locally */ }
 }
 
-async function checkUpdateBadge(force = false): Promise<boolean | null> {
+async function checkUpdateBadge(force = false): Promise<boolean> {
   if (!isAuthed) return false;
   const seq = ++updateBadgeRequestSeq;
-  // 已有更晚发出的读取时，本次结果（成功、失败都算）不写入，返回 null 交给那次。
-  const superseded = () => seq !== updateBadgeRequestSeq;
-  try {
-    const r = await fetch(`/api/update/status${force ? '?refresh=1' : ''}`, { cache: 'no-store' });
-    if (!r.ok) return superseded() ? null : false;
-    const j = await r.json().catch(() => null);
-    if (superseded()) return null;
-    if (!hasDashboardVersionData(j)) {
-      if (botmuxUpdateStatus) {
-        botmuxUpdateStatus = { ...botmuxUpdateStatus, readFailed: true, updateSupported: false, rollbackSupported: false };
+  // 被更晚发出的读取取代时，本次不写版本快照；但返回值接上最终代际的结果，
+  // 让等待本次调用的手动刷新/更新后刷新能拿到最终成败（周期入口不读返回值）。
+  const adoptLatestOutcome = async (): Promise<boolean> => {
+    const latest = updateBadgeLatestOutcome;
+    return latest === null ? false : await latest;
+  };
+  const runCheck = async (): Promise<boolean> => {
+    try {
+      const r = await fetch(`/api/update/status${force ? '?refresh=1' : ''}`, { cache: 'no-store' });
+      if (!r.ok) return seq !== updateBadgeRequestSeq ? await adoptLatestOutcome() : false;
+      const j = await r.json().catch(() => null);
+      if (seq !== updateBadgeRequestSeq) return await adoptLatestOutcome();
+      if (!hasDashboardVersionData(j)) {
+        if (botmuxUpdateStatus) {
+          botmuxUpdateStatus = { ...botmuxUpdateStatus, readFailed: true, updateSupported: false, rollbackSupported: false };
+          updateBehind = false;
+          updateBadgeKind = null;
+          latestVersion = null;
+          renderShell();
+        }
+        return false;
+      }
+      botmuxUpdateStatus = { ...j, readFailed: false } as BotmuxUpdateStatus;
+      const runtime = Array.isArray(j.cliUpdates)
+        ? j.cliUpdates.find((entry: any) => entry?.updateAvailable === true && entry?.latest)
+        : null;
+      if (j.behind === true && j.latest) {
+        updateBehind = true;
+        updateBadgeKind = 'botmux';
+        latestVersion = String(j.latest);
+      } else if (runtime) {
+        updateBehind = true;
+        updateBadgeKind = 'runtime';
+        latestVersion = String(runtime.latest);
+      } else {
         updateBehind = false;
         updateBadgeKind = null;
         latestVersion = null;
-        renderShell();
       }
-      return false;
+      renderShell();
+      return j.versionLookupOk !== false;
+    } catch {
+      return seq !== updateBadgeRequestSeq ? await adoptLatestOutcome() : false;
     }
-    botmuxUpdateStatus = { ...j, readFailed: false } as BotmuxUpdateStatus;
-    const runtime = Array.isArray(j.cliUpdates)
-      ? j.cliUpdates.find((entry: any) => entry?.updateAvailable === true && entry?.latest)
-      : null;
-    if (j.behind === true && j.latest) {
-      updateBehind = true;
-      updateBadgeKind = 'botmux';
-      latestVersion = String(j.latest);
-    } else if (runtime) {
-      updateBehind = true;
-      updateBadgeKind = 'runtime';
-      latestVersion = String(runtime.latest);
-    } else {
-      updateBehind = false;
-      updateBadgeKind = null;
-      latestVersion = null;
-    }
-    renderShell();
-    return j.versionLookupOk !== false;
-  } catch {
-    return superseded() ? null : false;
-  }
+  };
+  updateBadgeLatestOutcome = runCheck();
+  return updateBadgeLatestOutcome;
 }
 
 function renderAuthRequiredPage(host: HTMLElement): void {
