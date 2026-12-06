@@ -28,7 +28,7 @@ import {
   shouldRunStartupCommandsOnSpawn,
 } from '../src/core/startup-commands.js';
 import { spawnHasStartupWork } from '../src/core/initial-native-rename.js';
-import { shouldSkipAtomcodeScratchResumeProbe } from '../src/services/atomcode-sessions.js';
+import { shouldSkipScratchResumeProbe } from '../src/services/atomcode-sessions.js';
 import { withCodexAppContext } from '../src/utils/codex-app-context.js';
 import type { CodexAppTurnInput } from '../src/types.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
@@ -347,7 +347,7 @@ async function runRealSpawnBodyThroughTraexGate(opts: {
     attentionSendSupported,
     // master #4103 在 spawnCliBody 新增的 atomcode scratch 预检依赖；TraeX
     // 用例的 cliId 下该纯函数返回 false，注入真实实现以保持抽取执行完整。
-    shouldSkipAtomcodeScratchResumeProbe,
+    shouldSkipScratchResumeProbe,
     hostEntryExistsNoFollow: () => false,
     readIsolationOriginChannelId: undefined,
     shouldColdStartCodexAppReattach: () => false,
@@ -423,7 +423,7 @@ async function runRealSpawnBodyThroughTraexGate(opts: {
     isCodexFamilyCliId: () => false,
     isMessageListenerTaskAnchor: () => false,
     capabilityOn: () => false,
-    shouldSkipAtomcodeScratchResumeProbe,
+    shouldSkipScratchResumeProbe,
     nativeSubagentRuntimeHookCommand: () => undefined,
     FROZEN_NETWORK_POLICY_HINT: '',
     resolvePluginGenerationBot: () => ({ larkAppId: 'app-traex' }),
