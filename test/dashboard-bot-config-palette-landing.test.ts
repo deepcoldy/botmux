@@ -20,7 +20,7 @@ import {
   type BotDefaultsTab,
 } from '../src/dashboard/web/bot-defaults.js';
 import { publishProviderRoster } from '../src/dashboard/web/provider-roster.js';
-import { botProfileCapabilities, botProfileSectionSupported } from '../src/dashboard/web/providers/profile.js';
+import { botProfileCapabilities, botProfileSectionSupported, botProfileTabs } from '../src/dashboard/web/providers/profile.js';
 import { t, ui } from '../src/dashboard/web/ui.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -29,7 +29,8 @@ const ENV_VIEW = { scope: 'bot', rows: [], reserved: { keys: [], prefixes: [] },
 const cliState = { options: [{ id: 'codex', label: 'Codex' }, { id: 'claude-code', label: 'Claude Code' }, { id: 'codex-app', label: 'Codex App' }], ttadkModelDefault: '', ttadkModelSuggestions: [] } as any;
 
 /** 命令面板会单独列出配置项、且平台能力表对其收窄的区块：逐项校验落点。 */
-const FIELD_CHECKED_SECTIONS = new Set(['card-behavior', 'slash-commands', 'sender-tag', 'role']);
+const ONCALL_AUTOMATION_SECTIONS = ['oncall-owner-group-follow', 'oncall-auto-start'];
+const FIELD_CHECKED_SECTIONS = new Set(['card-behavior', 'slash-commands', 'sender-tag', 'role', 'oncall-self-improve', ...ONCALL_AUTOMATION_SECTIONS]);
 
 function textOf(node: ReactTestInstance | string): string {
   if (typeof node === 'string') return node;
@@ -39,6 +40,9 @@ function textOf(node: ReactTestInstance | string): string {
 function matches(node: ReactTestInstance, selector: string): boolean {
   if (typeof node.type !== 'string') return false;
   if (selector.startsWith('.')) return String(node.props.className ?? '').split(/\s+/).includes(selector.slice(1));
+  const attribute = /^\[([\w-]+)="([^"]+)"\]$/.exec(selector);
+  if (attribute) return node.props[attribute[1]] === attribute[2];
+  if (selector === '.ogf-test-inputs label') return node.type === 'label' && node.parent?.props.className === 'ogf-test-inputs';
   return node.type === selector;
 }
 
@@ -47,6 +51,7 @@ function asElement(node: ReactTestInstance): any {
   return {
     node,
     get textContent() { return textOf(node); },
+    getAttribute(name: string) { return node.props[name] ?? null; },
     querySelectorAll(selector: string) {
       const parts = selector.split(',').map(part => part.trim());
       return node.findAll(child => child !== node && parts.some(part => matches(child, part))).map(asElement);
@@ -141,7 +146,14 @@ const wecomConfig = (cli: string, botConfig: Record<string, unknown>, backend = 
 type Platform = 'lark' | 'wecom';
 type Deployment = { name: string; provider: Platform; publish(): void; cards(): Promise<Record<Platform, ReactTestInstance[]>> };
 const larkCards = async (): Promise<ReactTestInstance[]> => [
-  await renderCard(larkCard({ cliId: 'codex', agentSelectionKey: 'codex', backendType: 'herdr', sandbox: true, sandboxMode: 'oncall', defaultOncall: { enabled: true }, replyCardMode: 'legacy', usageSupported: true })),
+  await renderCard(larkCard({
+    cliId: 'codex', agentSelectionKey: 'codex', backendType: 'herdr', sandbox: true, sandboxMode: 'oncall',
+    defaultOncall: { enabled: true }, replyCardMode: 'legacy', usageSupported: true,
+    ownerGroupFollow: { enabled: true, includeRules: [{ field: 'name', op: 'contains', pattern: 'Incident' }] },
+    oncallSelfImprovement: { enabled: true, time: '18:00', timezone: 'Asia/Shanghai', teamRole: true,
+      playbookSkillName: 'oncall-playbook', skillPaths: [],
+      analyzer: { kind: 'openai-compatible', endpoint: 'https://example.test/v1', model: 'fixture' } },
+  })),
   await renderCard(larkCard({ cliId: 'claude-code', agentSelectionKey: 'claude-code', replyCardMode: 'unified', usageSupported: true })),
   await renderCard(larkCard({ cliId: 'codex-app', agentSelectionKey: 'codex-app' })),
 ];
@@ -240,8 +252,8 @@ describe.each(deployments)('$name deployment: ⌘K Bot config index and the conf
       const cards = await deployment.cards();
       // 页面上「看得见的标签」：与深链落点找行时认的同一组元素（区块标题、配置项标题、选项组标题）。
       const shownLabels = (platform: Platform) => new Set(cards[platform].flatMap(root => root.findAll(node => typeof node.type === 'string'
-        && ['h3', 'h4', 'label', 'span', 'strong', 'small'].includes(node.type as string))
-        .map(node => textOf(node).trim())));
+        && ['h3', 'h4', 'h5', 'label', 'span', 'strong', 'small', 'button', 'input', 'select', 'textarea', 'option'].includes(node.type as string))
+        .flatMap(node => [textOf(node).trim(), node.props['aria-label']])));
       const shown = { lark: shownLabels('lark'), wecom: shownLabels('wecom') };
       const misnamed = items
         .filter(item => {
@@ -301,7 +313,7 @@ function contains(outer: ReactTestInstance, inner: ReactTestInstance): boolean {
 /** 企业微信卡上带专属区块无障碍名称的元素，连同它所在的分类面板。 */
 function nativeElements(root: ReactTestInstance): NativeElement[] {
   const found: NativeElement[] = [];
-  for (const tab of BOT_DEFAULTS_TABS) {
+  for (const tab of botProfileTabs(botProfileCapabilities('wecom'))) {
     const panel = root.find(node => node.type === 'div' && node.props.id === `bd-panel-${tab}`);
     for (const block of Object.keys(NATIVE_ARIA_KEYS) as NativeBlock[]) {
       const label = t(NATIVE_ARIA_KEYS[block]);
