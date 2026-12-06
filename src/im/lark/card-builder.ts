@@ -61,7 +61,7 @@ export const CONFIG_UNSET = '__unset__';
  *  缺省或非法时使用）。readGlobalConfig 自带 2s TTL 缓存，每次卡片构建调用成本极低。 */
 export const DEFAULT_CONTEXT_COMPACT_THRESHOLD = 80;
 
-export type TurnTerminalReceiptKind = 'completed' | 'silent';
+export type TurnTerminalReceiptKind = 'completed' | 'silent' | 'awaiting_authorization' | 'authorized';
 
 /** Independent, low-visual-weight terminal marker used when auto mode cannot
  * patch the last visible carrier (for example a file, voice, or custom card).
@@ -111,6 +111,8 @@ function withoutKnownTurnTerminalReceipt(content: string): string {
     'worker.turn_terminal_receipt.silent',
     'worker.turn_terminal_receipt.completed_superseded',
     'worker.turn_terminal_receipt.silent_superseded',
+    'worker.turn_terminal_receipt.awaiting_authorization',
+    'worker.turn_terminal_receipt.authorized',
   ].map(key => t(key, undefined, locale)));
   let result = content;
   for (const label of known) {
@@ -135,6 +137,12 @@ function carriesTurnTerminalReceipt(content: string): boolean {
   return withoutKnownTurnTerminalReceipt(body) !== body.trimEnd();
 }
 
+function carriesAwaitingAuthorizationReceipt(content: string): boolean {
+  const body = /^<font color=['"]grey['"]>([\s\S]*)<\/font>$/.exec(content)?.[1] ?? content;
+  return (['zh', 'en'] as const).some(locale =>
+    body.includes(t('worker.turn_terminal_receipt.awaiting_authorization', undefined, locale)));
+}
+
 /** Build a footer-only CardKit update. Message reads may normalize Markdown;
  * never submit their body as the source of a full-card update. */
 export function buildTurnTerminalFooterPatch(
@@ -152,9 +160,13 @@ export function buildTurnTerminalFooterPatch(
   if (footer?.tag !== 'markdown' || typeof footer.content !== 'string' || !footer.content.trim()) {
     return undefined;
   }
-  // The receipt is the card's one fixed-sequence CardKit write: once any
-  // variant is on the footer, a replay must not try to write another.
-  if (carriesTurnTerminalReceipt(footer.content)) return { content: footer.content, alreadyApplied: true };
+  // A waiting authorization receipt is deliberately replaceable by its final
+  // authorized/ordinary completion. Every other terminal receipt remains the
+  // card's one fixed-sequence write.
+  if (carriesTurnTerminalReceipt(footer.content)
+    && !(kind !== 'awaiting_authorization' && carriesAwaitingAuthorizationReceipt(footer.content))) {
+    return { content: footer.content, alreadyApplied: true };
+  }
   const content = appendTurnTerminalReceiptToFooter(
     footer.content, t(`worker.turn_terminal_receipt.${kind}${opts.superseded ? '_superseded' : ''}`, undefined, locale),
   );

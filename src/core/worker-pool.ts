@@ -255,6 +255,11 @@ import {
 import { effectiveReplyDelivery, resolveLegacyReplyDeliveryForSession } from './reply-delivery.js';
 import { fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, isSubstituteTurn, normalizeBackgroundTaskPins, pickTurnReplyTarget, reconcileCronTaskReplyAnchors, rehomeReplyTargetState, replyTargetKey, resolveSessionReplyTarget } from './reply-target.js';
 import { updateMessage, deleteMessage, listChatMessages, listThreadMessages, pinMessage, unpinMessage, listChatPins, sendEphemeralCard, sendUserMessage, addReaction, removeReaction, getMessageChatId, resolveCurrentChatBotOpenIdsByLarkAppIds, MessageWithdrawnError, MessageUpdateExpiredError, type LarkPinRecord } from '../im/lark/client.js';
+import {
+  externalAuthorizationTerminalReceiptKindFor,
+  notifyExternalAuthorizationWaitCard,
+  recordExternalAuthorizationWaitCard,
+} from './external-authorization-wait-footer.js';
 import { buildTurnTerminalFooterPatch, buildStreamingCard, buildPrivateSnapshotCard, buildSessionCard, buildTuiPromptResolvedCard, buildTuiPromptFailedCard, buildStuckPageCard, buildStuckKeyResultCard, buildInputNotSubmittedCard, buildRelayedFrozenCard, buildTurnFailedCard, buildRecoveryFailedCard, buildTurnTerminalReceiptCard, getCliDisplayName, type IdleCardLabel, type StreamCardLabel, type TurnTerminalReceiptKind } from '../im/lark/card-builder.js';
 import { buildClosedSessionCard } from './closed-session-card.js';
 import { cardMessageTitle, staleWorkingCardIds, streamingCardTitleClaimsWork } from './restored-card-status.js';
@@ -515,6 +520,16 @@ const restartCoordinator = new RestartCoordinator({ persistence: {
   },
 } });
 const topicEffortRestartReadiness = new Map<string, { attemptId: string; worker: DaemonSession['worker']; workerGeneration?: number; workerReady: boolean; cliReady: boolean; requested: import('../utils/traex-session-effort.js').TraexTopicEffortRestart }>();
+/**
+ * Pre-restart readiness snapshots keyed by restart-coordinator attempt id.
+ * requestSessionRestart optimistically clears workerReady/cliReady before
+ * sending the restart IPC; a correlated `restart_result failed+untouched`
+ * receipt means the worker rejected before any effect and the live CLI is
+ * still healthy, so the snapshot restores the real readiness gate for every
+ * caller (not only topic-effort). Consumed on any correlated receipt and in
+ * the synchronous start-failure catch.
+ */
+const untouchedRestartReadiness = new Map<string, { workerReady: boolean; cliReady: boolean }>();
 
 /** The worker emits a successful pin receipt once. A transient checkpoint write
  * failure therefore needs a daemon-owned, bounded retry rather than relying on
@@ -1844,6 +1859,9 @@ export interface WorkerPoolCallbacks {
   /** Host memory diagnostics go to the bot owner, independently of turn replies. */
   onMemoryAdmissionBlocked?: (ds: DaemonSession, decision: WorkerAdmissionDecision) => void;
   onTurnResult?: (result: Readonly<TurnResult>) => void | Promise<void>;
+  /** A Remote Runner's accepted turn needs the requesting actor's external
+   * authorization. The daemon owns card delivery and the durable continuation. */
+  onExternalAuthorizationRequested?: (ds: DaemonSession, turnId: string) => void | Promise<void>;
   /** Host-owned return path for zero-injection sub-bots. */
   onZeroPromptFinal?: (ds: DaemonSession, input: {
     turnId: string; content: string; dispatchRoot?: string;
@@ -2033,6 +2051,55 @@ export interface WorkerPoolCallbacks {
     ds: DaemonSession,
     context: { sessionId: string; workerGeneration: number; code: number | null; signal: string | null },
   ) => void | Promise<void>;
+  /** The replacement CLI of an in-worker restart reached prompt_ready (the
+   *  authoritative readiness edge). The daemon releases any restart-window
+   *  hold so the new CLI's first idle observation can arm maintenance.
+   *  `episode` is the stable restart-episode token shared with begin/settled;
+   *  `cliGeneration` is the per-spawn counter (not used for hold ownership). */
+  onCliReady?: (
+    ds: DaemonSession,
+    context: { workerGeneration: number; cliGeneration?: number; episode?: number },
+  ) => void;
+  /** A worker-side restart episode reached a terminal state (Codex
+   *  auto-upgrade verified-ready after runtime/thread/convergence checks).
+   *  The daemon releases verification-gated restart holds; `episode` is the
+   *  worker-local CLI incarnation token and must match the held episode. */
+  onCliRestartSettled?: (
+    ds: DaemonSession,
+    context: { workerGeneration: number; outcome: string; reason?: string; episode?: number },
+  ) => void;
+  /** An intentional in-worker restart (`/restart`, crash recovery, model/effort
+   *  /config restart) is about to execute at the shared requestSessionRestart
+   *  choke point. The worker suppresses `claude_exit` on this path and the Node
+   *  worker generation is unchanged, so exit-callback teardown would not run;
+   *  the daemon drops stale maintenance arms here by current generation. */
+  onSessionRestartBegin?: (
+    ds: DaemonSession,
+    context: { workerGeneration: number | undefined; source?: string; episode?: number },
+  ) => void;
+  /** A restart attempt failed to start (persistence/send/fork failure before
+   *  the replacement took over); the daemon rolls the restart hold back so the
+   *  still-healthy old CLI can resume maintenance. */
+  onSessionRestartAborted?: (
+    ds: DaemonSession,
+    context: { workerGeneration: number | undefined; error?: unknown },
+  ) => void;
+  /** A correlated restart_result reached terminal success for a daemon
+   *  restart attempt. The daemon settles an await-worker-episode hold that no
+   *  episode-bearing begin will clear (legacy worker without cli_restart_begin
+   *  or a folded restart merged into an existing episode). */
+  onSessionRestartSucceeded?: (
+    ds: DaemonSession,
+    context: { workerGeneration: number | undefined; attemptId?: string },
+  ) => void;
+  /** A routing transfer is detaching the old worker (`detachWorkerForTransfer`
+   *  marks transfer retirement, so its exit bypasses `onWorkerExit` and a
+   *  persistent detach needs no `claude_exit`). Token is the detached worker's
+   *  generation; the daemon tears the old arm down by generation match. */
+  onTransferDetach?: (
+    ds: DaemonSession,
+    context: { workerGeneration: number | undefined },
+  ) => void;
   /** Boot recovery worker confirms its old persistent CLI was fenced before
    * receiver delivery endpoints may accept a replay. */
   onReceiverResetReady?: (
@@ -3598,6 +3665,16 @@ async function patchTurnTerminalCarrier(
   return 'patched';
 }
 
+/** Close the durable authorization wait's reply card through the same footer
+ * read/fence/write path used by the terminal pipeline. */
+export async function settleExternalAuthorizationWaitCard(
+  ds: DaemonSession,
+  card: { turnId: string; messageId: string },
+  kind: 'authorized' | 'completed',
+): Promise<void> {
+  await patchTurnTerminalCarrier(ds, card.messageId, kind, () => false);
+}
+
 /** After a failed footer write: does the card show a receipt anyway? A card
  * that cannot be read counts as yes — the write may have landed. A card that
  * was read counts only when its footer carries one. */
@@ -4134,6 +4211,17 @@ function scheduledContinuationTrustedCaller(
 ): TrustedCaller | undefined {
   const task = callbacks?.loadScheduledTaskForIdentity?.(ds.larkAppId, taskId);
   return task ? trustedCallerForScheduledTask(task, ds.larkAppId) : undefined;
+}
+
+/** External-authorization waits can outlive the original terminal and its
+ * in-memory scheduled-caller cache. Re-read the same authority record used by
+ * ordinary scheduled recovery; a deleted or identity-less task fails closed. */
+export function externalAuthorizationScheduledTurnCaller(
+  ds: DaemonSession,
+  turnId: string,
+): TrustedCaller | undefined {
+  const taskId = parseScheduledTurnId(turnId);
+  return taskId ? scheduledContinuationTrustedCaller(ds, taskId) : undefined;
 }
 
 function ordinaryTurnRecoveryStillOwnsSession(ds: DaemonSession): boolean {
@@ -11572,6 +11660,12 @@ export async function detachWorkerForTransfer(
     return true;
   }
 
+  try {
+    callbacks?.onTransferDetach?.(ds, { workerGeneration: ds.workerGeneration });
+  } catch (hookError) {
+    logger.warn(`[${tag(ds)}] transfer-detach lifecycle hook failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
+  }
+
   const requestId = randomUUID();
   transferRetiringWorkers.add(w);
   let acked = false;
@@ -12251,20 +12345,42 @@ export function requestSessionRestart(
   const start: { failure?: { error: unknown } } = {};
   const cwdMove = opts.updateWorkingDir ? { updateWorkingDir: opts.updateWorkingDir } : {};
   let settingAttempt: string | undefined;
-  const restartObserver: RestartObserver = opts.topicEffort ? {
+  // Wrap every caller's observer so per-attempt readiness snapshots and the
+  // topic-effort readiness entry are reclaimed when an attempt reaches a
+  // TRUE terminal notification. The wrapper is synchronous and returns the
+  // underlying notify promise unchanged (no extra async frame, which keeps
+  // the AST-harness fake-timer notification flush behavior). An 'timed_out'
+  // notification for a joinable uncertain attempt (session-contract
+  // persistence keeps it in the coordinator map for a late receipt) must NOT
+  // drop the snapshot: the late correlated receipt still needs the real
+  // pre-restart readiness. We distinguish the two via activeAttemptId.
+  const restartObserver: RestartObserver = {
     source: observer.source,
-    notify: async (status, attemptId) => {
-      if (status !== 'in_progress' && topicEffortRestartReadiness.get(ds.session.sessionId)?.attemptId === settingAttempt) {
-        topicEffortRestartReadiness.delete(ds.session.sessionId);
+    notify(status, attemptId) {
+      if (status !== 'in_progress') {
+        const joinableUncertainTimeout = status === 'timed_out'
+          && restartCoordinator.activeAttemptId(ds.session.sessionId) === attemptId;
+        if (!joinableUncertainTimeout) {
+          untouchedRestartReadiness.delete(attemptId);
+        }
+        if (opts.topicEffort
+          && topicEffortRestartReadiness.get(ds.session.sessionId)?.attemptId === settingAttempt) {
+          topicEffortRestartReadiness.delete(ds.session.sessionId);
+        }
       }
-      await observer.notify(status, attemptId);
+      return observer.notify(status, attemptId);
     },
-  } : observer;
+  };
   const result = restartCoordinator.request(ds.session.sessionId, restartObserver, attemptId => {
     settingAttempt = attemptId;
     const execute = (): void => {
     const controller = controllerForSession(ds);
     if (controller && controller.operation()?.operationId !== attemptId) return;
+    try {
+      callbacks?.onSessionRestartBegin?.(ds, { workerGeneration: ds.workerGeneration, source: observer.source });
+    } catch (hookError) {
+      logger.warn(`[${tag(ds)}] restart-begin lifecycle hook failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
+    }
     try {
       if (ds.worker && !ds.worker.killed) {
         const previousSessionModel = ds.session.model;
@@ -12276,6 +12392,9 @@ export function requestSessionRestart(
           ? { model, ...pinEffort, setAt: applyPin.setAt } : null;
         const nextStatuslineLaunchGen = !opts.topicEffort ? randomUUID() : undefined;
         if (opts.topicEffort) topicEffortRestartReadiness.set(ds.session.sessionId, { attemptId, worker: ds.worker, workerGeneration: ds.workerGeneration, workerReady: !!ds.workerReady, cliReady: !!ds.cliReady, requested: opts.topicEffort });
+        // Snapshot the real pre-restart readiness for the untouched-receipt
+        // rollback path (R19 P2-2), keyed by the coordinator attempt id.
+        untouchedRestartReadiness.set(attemptId, { workerReady: !!ds.workerReady, cliReady: !!ds.cliReady });
         ds.workerReady = false;
         // Do not infer the replacement's adapter from either the old init
         // snapshot or the live bot config. Until this exact attempt succeeds,
@@ -12335,6 +12454,23 @@ export function requestSessionRestart(
       });
     } catch (error) {
       start.failure = { error };
+      // Roll back the optimistic readiness clears before the abort callback
+      // re-observes the healthy old CLI (R19 P2-2); the snapshot is absent
+      // when the failure happened before the clears (e.g. model persistence).
+      const priorReadiness = untouchedRestartReadiness.get(attemptId);
+      if (priorReadiness) {
+        ds.workerReady = priorReadiness.workerReady;
+        ds.cliReady = priorReadiness.cliReady;
+      }
+      untouchedRestartReadiness.delete(attemptId);
+      // The restart-begin hold was opened before the attempt failed to start
+      // (persistence/send/fork error): let the daemon roll it back and re-arm
+      // the still-healthy old CLI instead of holding until the TTL.
+      try {
+        callbacks?.onSessionRestartAborted?.(ds, { workerGeneration: ds.workerGeneration, error });
+      } catch (hookError) {
+        logger.warn(`[${tag(ds)}] restart-aborted callback failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
+      }
       if (isSessionLaunchModelBlockedError(error) && callbacks && observer.source !== 'cli_crash') {
         const content = tr('worker.traex_auto_model.catalog_empty', {}, botLocale(getBot(ds.larkAppId).config));
         // The coordinator settles the restart observer as failed; this notice
@@ -12364,6 +12500,7 @@ export function requestSessionRestart(
 
 export function __testOnly_resetRestartCoordinator(): void {
   topicEffortRestartReadiness.clear();
+  untouchedRestartReadiness.clear();
   for (const timer of codexModelPinCheckpointRetryTimers.values()) clearTimeout(timer);
   codexModelPinCheckpointRetryTimers.clear();
   restartCoordinator.reset();
@@ -22278,7 +22415,7 @@ function rememberScheduledTurnCaller(
   (ds.scheduledTurnCallers ??= new Map()).set(turnId, { ...expected });
 }
 
-function forgetScheduledTurnCaller(ds: DaemonSession, turnId: string | undefined): void {
+export function forgetScheduledTurnCaller(ds: DaemonSession, turnId: string | undefined): void {
   if (!turnId) return;
   ds.scheduledTurnCallers?.delete(turnId);
   if (ds.scheduledTurnCallers?.size === 0) ds.scheduledTurnCallers = undefined;
@@ -22941,6 +23078,9 @@ function sendWorkerInputUnmetered(
      * onto an auto-restarted CLI after a crash+terminalize (turn-level PR #71).
      * The dormant-fork path rides `atMostOnce` on the fork init instead. */
     atMostOnce?: true;
+    /** Preserve a transport exception for callers that must distinguish an
+     * uncertain possibly-accepted send from a provable pre-IPC rejection. */
+    throwOnSendError?: true;
     /** Recovery from a poisoned-history image 400: the worker rewrites the
      *  session transcript (drops undersized image blocks), respawns with
      *  --resume, and this turn is delivered only after the fresh CLI is ready. */
@@ -23262,7 +23402,7 @@ function sendWorkerInputUnmetered(
       return false;
     }
     if (ds.crashDiagnosticParked) ds.cliStartupFailureReason = undefined;
-  } catch {
+  } catch (error) {
     rollbackAcceptedCodexAppDispatch(
       ds,
       codexAppDispatchId,
@@ -23270,6 +23410,7 @@ function sendWorkerInputUnmetered(
       opts.dispatchAttempt,
     );
     rollbackIdleRetry();
+    if (opts.throwOnSendError) throw error;
     return false;
   }
   commitAcceptedInputTitle(ds, automaticTitlePlan);
@@ -31768,6 +31909,14 @@ function setupWorkerHandlers(
         if (waitingBeforeReady?.reason === 'cli_start') publishWaitingStateChange(ds);
         logger.info(`[${t}] ${sessionCliDisplayName(ds, botCfg)} is ready for input`);
         backendOutage.onPromptReady(ds.session.sessionId);
+        // Release restart-window holds (auto-compact arm suppression) at the
+        // authoritative replacement-ready edge. The case guard above ensures
+        // this is the current worker/generation.
+        try {
+          callbacks?.onCliReady?.(ds, { workerGeneration, cliGeneration: msg.cliGeneration, episode: msg.episode });
+        } catch (hookError) {
+          logger.warn(`[${t}] cli-ready callback failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
+        }
         // Advisor note (bots.json claudeAdvisorButton): an `/advisor` sent from IM
         // or the card may have just run; its output line can trail this edge.
         if (botCfg.claudeAdvisorButton === true && sessionTakesCardCommands(ds)) {
@@ -32123,6 +32272,56 @@ function setupWorkerHandlers(
             }
           }
           topicEffortRestartReadiness.delete(ds.session.sessionId);
+        }
+        // R19 P2-2: an untouched receipt means the restart had no effect on
+        // the live worker/CLI; roll back the optimistic readiness clears from
+        // requestSessionRestart for EVERY caller before the abort callback
+        // re-observes, so the real worker/cli readiness gate allows compact
+        // re-arm. The topic-effort block above restores its own snapshot;
+        // this general snapshot covers the ordinary /restart path. Consume
+        // the entry on every correlated receipt.
+        const priorRestartReadiness = untouchedRestartReadiness.get(msg.attemptId);
+        if (restartSettled && msg.untouched) {
+          if (priorRestartReadiness) {
+            ds.workerReady = priorRestartReadiness.workerReady;
+            ds.cliReady = priorRestartReadiness.cliReady;
+          } else if (msg.status === 'failed') {
+            // No snapshot (older/caller path): untouched guarantees the live
+            // worker and its CLI were never disturbed.
+            ds.workerReady = true;
+            ds.cliReady = true;
+          }
+        }
+        untouchedRestartReadiness.delete(msg.attemptId);
+        // R18 P2-3: a correlated `failed` receipt with `untouched` means the
+        // worker rejected the restart BEFORE entering restartCliProcess — the
+        // old CLI is still healthy and no cli_restart_begin/ready/exit edge
+        // will release the restart-begin hold opened by the daemon choke.
+        // Route this pre-effect failure through the same abort convergence as
+        // a synchronous start failure (owner-matched hold release + re-observe
+        // of the healthy old CLI) instead of letting the hold ride to TTL.
+        if (restartSettled && msg.status === 'failed' && msg.untouched) {
+          try {
+            callbacks?.onSessionRestartAborted?.(ds, {
+              workerGeneration,
+              error: new Error(`restart attempt ${msg.attemptId.slice(0, 8)} failed before any effect (untouched)`),
+            });
+          } catch (hookError) {
+            logger.warn(`[${t}] restart-result untouched-abort callback failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
+          }
+        }
+        // R22 P2-1: a correlated success receipt is the authoritative terminal
+        // edge for daemon-choke awaits that no episode-bearing begin clears
+        // (legacy worker / folded merge). The daemon settles the await hold.
+        if (restartSettled && msg.status === 'succeeded') {
+          try {
+            callbacks?.onSessionRestartSucceeded?.(ds, {
+              workerGeneration,
+              attemptId: msg.attemptId,
+            });
+          } catch (hookError) {
+            logger.warn(`[${t}] restart-result succeeded callback failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
+          }
         }
 
         break;
@@ -34777,6 +34976,12 @@ function setupWorkerHandlers(
         break;
       }
 
+      case 'external_authorization_requested': {
+        if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
+        await callbacks?.onExternalAuthorizationRequested?.(ds, msg.turnId);
+        break;
+      }
+
       case 'remote_turn_activity': {
         if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
         ds.remoteTurnActivity = {
@@ -36848,6 +37053,10 @@ function setupWorkerHandlers(
           terminalReceiptKind = msg.outputDisposition === 'nothing_to_send' && !terminalCarrier
             ? 'silent'
             : 'completed';
+          terminalReceiptKind = externalAuthorizationTerminalReceiptKindFor(ds, msg.turnId, terminalReceiptKind);
+        }
+        if (msg.status === 'completed' && ds.authorizationWaitTurns?.has(msg.turnId)) {
+          terminalReceiptKind = 'awaiting_authorization';
         }
         // Where this turn's terminal UI goes on a legacy reply card, or why it
         // goes nowhere. Evaluated in the original short-circuit order:
@@ -37041,6 +37250,17 @@ function setupWorkerHandlers(
                   const patched = await patchTurnTerminalCarrier(ds, carrier.messageId, kind, superseded,
                     () => { footerWriteAttempted = true; });
                   if (patched === 'patched') {
+                    if (kind === 'awaiting_authorization') {
+                      const outcome = recordExternalAuthorizationWaitCard(ds, msg.turnId, carrier.messageId);
+                      if (outcome === undefined) {
+                        notifyExternalAuthorizationWaitCard(ds, { turnId: msg.turnId, messageId: carrier.messageId });
+                      } else {
+                        // Authorization settled while the waiting footer was
+                        // being written. Close that race with the final state.
+                        await patchTurnTerminalCarrier(ds, carrier.messageId, outcome, superseded);
+                        if (outcome === 'completed') noteSettledReplyCard(carrier.messageId);
+                      }
+                    }
                     // The footer receipt is this card's first CardKit write;
                     // the next-step row only goes on after it.
                     if (kind === 'completed') noteSettledReplyCard(carrier.messageId);
@@ -37203,7 +37423,7 @@ function setupWorkerHandlers(
                 if (settled.has(msg.turnId)) return;
                 settled.add(msg.turnId);
                 trimOldest(settled, TERMINAL_RECEIPT_DEDUPE_MAX);
-                await routeAfterDrain('completed');
+                await routeAfterDrain(externalAuthorizationTerminalReceiptKindFor(ds, msg.turnId, 'completed'));
               } catch (err) {
                 // Release a claim taken after the drain so a replay can retry.
                 settled.delete(msg.turnId);
@@ -38616,6 +38836,37 @@ function setupWorkerHandlers(
   worker.on('message', msg => {
     // Consumed only by the exact child's correlated private read listener.
     if ((msg as WorkerToDaemon)?.type === 'observe_terminal_tail_result') return;
+    // Worker-side CLI restart (in-worker restartCliProcess / Codex auto-upgrade)
+    // suppresses claude_exit and keeps the daemon generation; route the
+    // restart-begin notice to the same daemon teardown callback used by the
+    // daemon-initiated requestSessionRestart choke point.
+    if ((msg as WorkerToDaemon)?.type === 'cli_restart_begin') {
+      const reason = (msg as { reason?: string }).reason ?? 'worker_cli_restart';
+      try {
+        callbacks?.onSessionRestartBegin?.(ds, {
+          workerGeneration,
+          source: reason,
+          episode: (msg as { episode?: number }).episode,
+        });
+      } catch (err) {
+        logger.warn(`[${t}] cli-restart-begin callback failed (${reason}): ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return;
+    }
+    if ((msg as WorkerToDaemon)?.type === 'cli_restart_settled') {
+      const settled = msg as { outcome?: string; reason?: string; episode?: number };
+      try {
+        callbacks?.onCliRestartSettled?.(ds, {
+          workerGeneration,
+          outcome: settled.outcome ?? 'unknown',
+          reason: settled.reason,
+          episode: settled.episode,
+        });
+      } catch (err) {
+        logger.warn(`[${t}] cli-restart-settled callback failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return;
+    }
     const pending = handleWorkerMessage(msg as WorkerToDaemon);
     // EventEmitter ignores the return value, so keep an explicit rejection
     // observer. Direct callers can still await the actual admission/effect.

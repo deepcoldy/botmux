@@ -14,6 +14,8 @@
 // bundles the same file, so the catalog travels with the build (including the
 // compiled binary) instead of depending on a path that exists only in a source
 // checkout.
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import scopeManifest from '../setup/lark-scopes.json' with { type: 'json' };
 import type { Brand } from '../im/lark/lark-hosts.js';
 
@@ -116,6 +118,17 @@ export function importScopeManifestForBrand(brand: Brand): typeof scopeManifest 
  */
 export function scopeImportFileNameForBrand(brand: Brand): string {
   return brand === 'lark' ? 'lark-scopes.lark.json' : 'lark-scopes.json';
+}
+
+/**
+ * 把手动导入清单写到 `configDir` 下按品牌命名的文件，返回写出的路径。
+ * CLI setup 和 Dashboard 的「剩余步骤」都让用户去粘贴 `~/.botmux/<这个文件>`，
+ * 两边共用这一个写法，写出的内容一致。
+ */
+export function writeScopeImportFile(brand: Brand, configDir: string): string {
+  const destPath = join(configDir, scopeImportFileNameForBrand(brand));
+  writeFileSync(destPath, `${JSON.stringify(importScopeManifestForBrand(brand), null, 2)}\n`);
+  return destPath;
 }
 
 export function isValidLarkScopeSyntax(scope: string): boolean {

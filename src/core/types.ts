@@ -596,6 +596,21 @@ export interface DaemonSession {
   /** Until when a durable primary message is waiting on this Session; idle
    * retirement leaves it alone meanwhile. In-memory only. */
   durableIngressWaitingUntil?: number;
+  /** Maximum deadline of live external-authorization continuations. Restored
+   * from durable waits; automatic reclaim and hidden-run settlement must not
+   * discard the session before this deadline. In-memory only. */
+  authorizationContinuationUntil?: number;
+  /** Maximum per-actor ingress hold deadline for this session. Kept separate
+   * from Runner waits so either path can clear its own contribution safely. */
+  authorizationIngressContinuationUntil?: number;
+  authorizationIngressHolds?: Map<string, number>;
+  /** The continuation turn and the original admitted turn whose reply target,
+   * caller, and scheduled/document context it inherits. In-memory only. */
+  authorizationContinuation?: { turnId: string; admittedTurnId: string };
+  /** Reply-card bookkeeping for turns waiting on external authorization. */
+  authorizationWaitTurns?: Set<string>;
+  authorizationWaitSettled?: Map<string, 'authorized' | 'completed'>;
+  authorizationWaitCards?: Map<string, string>;
   /** Set by an `orphan-reconcile` provider that proved this Session is not an
    * orphan. In-memory only: lets the durable orphan control settle. */
   remoteOrphanVerdict?: RemoteRunnerOrphanVerdict;
