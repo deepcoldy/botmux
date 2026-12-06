@@ -39,7 +39,8 @@ describe('getQuotedMessageDetail', () => {
     const detail = { items: [rawMessage(msgType, { text: 'body' })] };
     getMessageDetailMock.mockResolvedValueOnce(detail);
     const out = await getQuotedMessageDetail('app_x', 'om_quoted', getMessageDetailMock);
-    expect(out).toBe(detail);
+    expect(out.detail).toBe(detail);
+    expect(out.format).toBe('B');
     expect(getMessageDetailMock.mock.calls).toEqual([['app_x', 'om_quoted']]);
   });
 
@@ -52,7 +53,8 @@ describe('getQuotedMessageDetail', () => {
     const detail = { items: [rawMessage('merge_forward', {})] };
     getMessageDetailMock.mockRejectedValueOnce(error).mockResolvedValueOnce(detail);
     const out = await getQuotedMessageDetail('app_x', 'om_quoted', getMessageDetailMock);
-    expect(out).toBe(detail);
+    expect(out.detail).toBe(detail);
+    expect(out.format).toBe('A');
     expect(getMessageDetailMock.mock.calls).toEqual([
       ['app_x', 'om_quoted'],
       ['app_x', 'om_quoted', { userCardContent: false }],
@@ -84,7 +86,9 @@ describe('getQuotedMessageDetail', () => {
   it('lets an unavailable message reach the CLI missing-message check', async () => {
     const detail = { items: [] };
     getMessageDetailMock.mockResolvedValueOnce(detail);
-    expect(await getQuotedMessageDetail('app_x', 'om_quoted', getMessageDetailMock)).toBe(detail);
+    const out = await getQuotedMessageDetail('app_x', 'om_quoted', getMessageDetailMock);
+    expect(out.detail).toBe(detail);
+    expect(out.format).toBe('B');
     expect(getMessageDetailMock).toHaveBeenCalledTimes(1);
   });
 
@@ -116,9 +120,19 @@ describe('getQuotedMessageDetail', () => {
       return structuredClone({ items: forwarded });
     });
 
-    const detail = await getQuotedMessageDetail('app_x', 'om_quoted', getMessageDetailMock);
-    const out = await renderQuotedMessage('app_x', detail.items[0], expandMergeForward, undefined, detail);
-    expect(getMessageDetailMock.mock.calls.filter(call => call[1] === 'om_quoted')).toHaveLength(2);
+    const { detail, format } = await getQuotedMessageDetail('app_x', 'om_quoted', getMessageDetailMock);
+    expect(format).toBe('A');
+    const out = await renderQuotedMessage(
+      'app_x', detail.items[0], expandMergeForward, undefined, detail, undefined, format,
+    );
+    // The quoted lookup already performed the true→false fallback for the root.
+    // The expander must adopt that Format A detail via its provenance instead of
+    // issuing a third logical root read (the read-context cache would dedupe
+    // the HTTP call in production, but the wire-seam call contract must hold).
+    expect(getMessageDetailMock.mock.calls.filter(call => call[1] === 'om_quoted')).toEqual([
+      ['app_x', 'om_quoted'],
+      ['app_x', 'om_quoted', { userCardContent: false }],
+    ]);
     expect(detail.items.find((item: any) => item.message_id === 'om_card').body.content).not.toContain('recovered card body');
     expect(out.msgType).toBe('merge_forward_expanded');
     expect(out.content).toContain('<forwarded_messages>');

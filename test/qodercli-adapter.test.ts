@@ -183,14 +183,34 @@ describe('Qoder CLI adapter', () => {
     expect(qoderConfigDir({ HOME: realHome, QODER_CONFIG_DIR: '   ' })).toBe(join(realHome, '.qoder'));
   });
 
-  it('rejects session fork on resume', () => {
+  it('passes --fork-session on resume fork and rejects fork without source session id', () => {
+    const dir = makeTempDir();
+    const cfgDir = join(dir, 'qoder-cfg');
     const adapter = createQodercliAdapter('/bin/true');
-    expect(() => adapter.buildArgs({
+    const args = adapter.buildArgs({
       sessionId: 'sess-fork',
       resume: true,
       resumeSessionId: 'uuid-1',
       forkSession: true,
-    })).toThrow(/does not support session forks/);
+      env: { QODER_CONFIG_DIR: cfgDir },
+    });
+    expect(args[args.indexOf('--native-session-id') + 1]).toBe('uuid-1');
+    expect(args).toContain('--fork-session');
+
+    expect(() => adapter.buildArgs({
+      sessionId: 'sess-fork',
+      resume: true,
+      forkSession: true,
+      env: { QODER_CONFIG_DIR: cfgDir },
+    })).toThrow(/requires a source session ID to fork/);
+
+    expect(() => adapter.buildArgs({
+      sessionId: 'sess-fork',
+      resume: true,
+      resumeSessionId: '   ',
+      forkSession: true,
+      env: { QODER_CONFIG_DIR: cfgDir },
+    })).toThrow(/requires a source session ID to fork/);
   });
 
   it('formats resume command and resume env allowlist for QODER_CONFIG_DIR', () => {

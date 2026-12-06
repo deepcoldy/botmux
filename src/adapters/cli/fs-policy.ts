@@ -1291,7 +1291,8 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     `${bh}/cursor-plugin-workflow-node`,
     `${bh}/omp-plugin-workflow-node`,
     `${bh}/pi-skills-workflow-node`,
-    `${bh}/lark-scopes.json`,   // static scope catalog
+    `${bh}/lark-scopes.json`,   // static scope catalog (Feishu full manifest; historical path)
+    `${bh}/lark-scopes.lark.json`, // Lark international filtered import manifest (brand-split file)
     // dashboard-daemons (sibling IPC port table) is the discovery half of the
     // trusted-host escalation — a no-transport turn must NOT get it (paired with
     // .dashboard-secret it lets an agent reach sibling daemons). Granted only for

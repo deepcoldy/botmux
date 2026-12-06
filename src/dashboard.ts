@@ -1038,6 +1038,31 @@ const sessionContentSearch = createSessionContentSearch({
   warn: reason => logger.warn(`[dashboard] content search unavailable: ${reason}`),
 });
 
+// Construct the resource monitor singleton before the primary coordination
+// startup below: the host replica heartbeat's first publish can run while this
+// module is still awaiting registry/daemon attachment (top-level awaits further
+// down), and its sampleHostMetrics closure reads resourceMonitor.current().
+// A TDZ access here rejects the heartbeat's unhandled first publish and kills
+// the Dashboard process under Node. start() stays at the original site after
+// the monitor config helpers are initialized; before the first sample the
+// empty snapshot has no host field and the heartbeat reports no metrics.
+const resourceMonitor = createResourceMonitorService({
+  intervalMs: 10_000,
+  topSessionLimit: 30,
+  sessionHistoryMs: 3 * 60 * 60_000,
+  aggregateHistoryMs: 24 * 60 * 60_000,
+  listSessions: () => {
+    const nameOf = dashboardBotNameLookup(monitorBotConfigs());
+    return aggregator.getSessions()
+      .filter(s => s.status !== 'closed')
+      .map(s => toResourceMonitorSessionSeed(s, nameOf(String(s.larkAppId ?? ''))));
+  },
+  listDaemons: () => {
+    const configs = monitorBotConfigs();
+    return buildResourceMonitorDaemonSeeds(configs, registry.list(), dashboardBotNameLookup(configs));
+  },
+});
+
 // Primary replicas need one shared route registry for Pod-local worker
 // terminals. Initialize it before the `/s/*` front proxy so a request landing
 // on a non-owner backend can resolve the current owner Dashboard NodePort.
@@ -2998,22 +3023,9 @@ function monitorBotConfigs(): BotConfig[] {
   }
 }
 
-const resourceMonitor = createResourceMonitorService({
-  intervalMs: 10_000,
-  topSessionLimit: 30,
-  sessionHistoryMs: 3 * 60 * 60_000,
-  aggregateHistoryMs: 24 * 60 * 60_000,
-  listSessions: () => {
-    const nameOf = dashboardBotNameLookup(monitorBotConfigs());
-    return aggregator.getSessions()
-      .filter(s => s.status !== 'closed')
-      .map(s => toResourceMonitorSessionSeed(s, nameOf(String(s.larkAppId ?? ''))));
-  },
-  listDaemons: () => {
-    const configs = monitorBotConfigs();
-    return buildResourceMonitorDaemonSeeds(configs, registry.list(), dashboardBotNameLookup(configs));
-  },
-});
+// The singleton itself is constructed near the coordination startup above so
+// early heartbeat sampling cannot hit its TDZ; start the sampler only now that
+// the config-memo helpers and the rest of module initialization are in place.
 resourceMonitor.start();
 
 // ─── Static frontend ─────────────────────────────────────────────────────────
@@ -5709,11 +5721,23 @@ const server = createServer(async (req, res) => {
     })) return;
 
     if (req.method === 'GET' && url.pathname === '/api/sessions') {
+      let refreshedAppIds: Set<string> | undefined;
+      // Per-app sessionIds covered by this round's successful snapshots.
+      // hydrateSessions only upserts, so a successful but empty/partial
+      // snapshot leaves older cached rows in the aggregator; those uncovered
+      // rows are not confirmed by the refresh and must stay marked stale.
+      let freshSessionIdsByApp: Map<string, Set<string>> | undefined;
       if (coordinationModeIsPrimary()) {
         const refreshed = await reconcileAllDaemonSessions(registry.list(), aggregator, 2_500);
         if (!refreshed) {
           return jsonRes(res, 503, { ok: false, error: 'daemon_session_snapshot_unavailable' });
         }
+        // A daemon can also disappear from the registry while its cached rows remain.
+        refreshedAppIds = new Set(refreshed.map(({ daemon }) => daemon.larkAppId));
+        freshSessionIdsByApp = new Map(refreshed.map(({ daemon, rows }) => [
+          daemon.larkAppId,
+          new Set(rows.map(row => String((row as { sessionId?: unknown }).sessionId ?? ''))),
+        ]));
         for (const { daemon, rows } of refreshed) {
           for (const row of rows) sessionPresentation.schedule(daemon.larkAppId, row);
         }
@@ -5753,7 +5777,18 @@ const server = createServer(async (req, res) => {
       } catch (error) { return jsonRes(res, 400, {ok:false,error:error instanceof Error ? error.message : 'invalid_session_page'}); }
       const larkRows = page.sessions.filter(row=>row.provider!=='wecom') as ReturnType<typeof aggregator.getSessions>;
       const enriched = enrichSessionsWithGroupNames(larkRows.map(row=>{
-        const name=row.larkAppId?nameOf(row.larkAppId):undefined;return name&&name!==row.botName?{...row,botName:name}:row;
+        const name = row.larkAppId ? nameOf(row.larkAppId) : undefined;
+        const named = name && name !== row.botName ? { ...row, botName: name } : row;
+        if (!row.larkAppId || !refreshedAppIds) return named;
+        // Whole bot failed this round (request error, or heartbeat expired and
+        // it left the registry): every cached row for it is an old snapshot.
+        if (!refreshedAppIds.has(row.larkAppId)) return { ...named, snapshotStale: true };
+        // Bot answered, but this row was absent from its authoritative snapshot
+        // (an empty/partial success leaves upsert-only ghost rows in the
+        // aggregator). Per-session coverage keeps those rows marked stale.
+        const freshIds = freshSessionIdsByApp?.get(row.larkAppId);
+        if (freshIds && !freshIds.has(String(row.sessionId))) return { ...named, snapshotStale: true };
+        return named;
       }),groupPresentation);
       const browserLark = projectSessionPreviewsForBrowser(enriched);
       lazyTopicLinkBackfill.trigger(browserLark);

@@ -31,6 +31,7 @@ import { readZcodeUsage } from '../services/zcode-usage.js';
 import { readZcodeSessionMarker, zcodeSessionDbPath } from '../services/zcode-session.js';
 import { readMinimaxUsage } from '../services/minimax-usage.js';
 import { readAtomcodeUsageWithMtime } from '../services/atomcode-usage.js';
+import { readQoderUsageWithMtime } from '../services/qoder-usage.js';
 import { readCursorUsage } from '../services/cursor-usage.js';
 import { readKimiModelContextWindow } from '../services/kimi-transcript.js';
 import { cursorConfigDirForBot } from '../services/cursor-paths.js';
@@ -105,7 +106,7 @@ export interface SessionUsageSnapshot {
 export interface SessionContextObservation {
   measuredAtMs: number;
   compactions: number | null;
-  source: 'claude-transcript' | 'codex-rollout' | 'atomcode-index';
+  source: 'claude-transcript' | 'codex-rollout' | 'atomcode-index' | 'qoder-jsonl';
 }
 
 export interface SessionTokenUsageQuery {
@@ -1750,7 +1751,7 @@ export function getSessionTokenUsage(q: SessionTokenUsageQuery, includeCheckpoin
         }
       : snapshot.tokens;
   }
-  if (q.cliId === 'minimax' || q.cliId === 'cursor') return getSessionUsageSnapshot(q).tokens;
+  if (q.cliId === 'minimax' || q.cliId === 'cursor' || q.cliId === 'qodercli') return getSessionUsageSnapshot(q).tokens;
   const read = readSessionUsage(q);
   const checkpoint = includeCheckpoint ? read?.agg.latestCodexUsageSource?.checkpoint : undefined;
   return read?.result && checkpoint ? { ...read.result, nativeCheckpoint: checkpoint } : read?.result ?? null;
@@ -1803,6 +1804,28 @@ function readAtomcodeSessionUsage(q: SessionTokenUsageQuery): {
   };
 }
 
+function readQoderSessionUsage(q: SessionTokenUsageQuery): {
+  snapshot: SessionUsageSnapshot;
+  measuredAtMs?: number;
+} {
+  const resolved = resolveSessionTranscriptPath(q);
+  const result = resolved
+    ? readQoderUsageWithMtime(resolved.path, {
+      fresh: q.fresh,
+      writableTreeRoot: resolved.writableTreeRoot,
+    })
+    : null;
+  const snapshot = result?.snapshot ?? null;
+  const costCny = snapshot?.tokens ? estimateCostCny(snapshot.tokens, q.pricing) : null;
+  return {
+    snapshot: {
+      ...(snapshot ?? { context: null, tokens: null, turnTokens: null }),
+      ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}),
+    },
+    ...(result?.measuredAtMs !== undefined ? { measuredAtMs: result.measuredAtMs } : {}),
+  };
+}
+
 export function getSessionUsageSnapshot(q: SessionTokenUsageQuery): SessionUsageSnapshot {
   if (q.cliId === 'cursor') {
     return readCursorUsage(cursorConfigDirForBot(q.larkAppId), config.session.dataDir,
@@ -1816,6 +1839,7 @@ export function getSessionUsageSnapshot(q: SessionTokenUsageQuery): SessionUsage
       ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}) };
   }
   if (q.cliId === 'atomcode') return readAtomcodeSessionUsage(q).snapshot;
+  if (q.cliId === 'qodercli') return readQoderSessionUsage(q).snapshot;
   return usageSnapshotFromRead(q, readSessionUsage(q));
 }
 
@@ -1833,6 +1857,20 @@ export function getSessionUsageWithContext(q: SessionTokenUsageQuery): {
     if (measuredAtMs !== undefined && snapshot.context && snapshot.context.usedTokens > 0) {
       contextObservation = {
         measuredAtMs: Math.round(measuredAtMs), compactions: null, source: 'atomcode-index',
+      };
+    }
+    return { snapshot, ...(contextObservation ? { contextObservation } : {}) };
+  }
+  if (q.cliId === 'qodercli') {
+    const { snapshot, measuredAtMs } = readQoderSessionUsage(q);
+    let contextObservation: SessionContextObservation | undefined;
+    if (
+      measuredAtMs !== undefined
+      && snapshot.context
+      && (snapshot.context.usedTokens > 0 || snapshot.context.percentUsed !== undefined)
+    ) {
+      contextObservation = {
+        measuredAtMs: Math.round(measuredAtMs), compactions: null, source: 'qoder-jsonl',
       };
     }
     return { snapshot, ...(contextObservation ? { contextObservation } : {}) };
