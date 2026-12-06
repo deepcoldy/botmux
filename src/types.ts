@@ -1427,6 +1427,21 @@ export interface Session {
    *  Undefined while the fork is deferred, so the previous worker cannot clear
    *  or overwrite the newly selected native target with a late receipt. */
   pendingSharedResumeImportGeneration?: number;
+  /** Import fields captured before the pending target was committed. Unlike a
+   * process-local rollback closure, this snapshot survives daemon restart and
+   * lets the final prepared-fork settle a changed/missing target safely. */
+  pendingSharedResumeImportPrevious?: {
+    workingDir: string;
+    cliSessionId?: string;
+    title: string;
+    projectRouteRevision?: number;
+    projectImportSource?: 'relay' | 'bind' | 'adopt' | 'resume_import' | 'fork';
+    pendingSharedResumeImport?: string;
+    pendingSharedResumeImportGeneration?: number;
+    pendingForkSession?: boolean;
+    projectImportPending?: boolean;
+    hasHistory: boolean;
+  };
   /**
    * Set true when the idle-worker sweeper suspends this session over the per-bot
    * live cap: the worker AND the backing tmux/herdr/zellij/zmx session (+ CLI) were

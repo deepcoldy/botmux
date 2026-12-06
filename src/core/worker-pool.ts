@@ -447,7 +447,8 @@ import { withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { recordQuarantinedLauncherEnvKeys } from './mojo-launcher-env-quarantine.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
 import { getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota } from '../bot-registry.js';
-import { assistantInitFields } from './assistant-mode.js';
+import { assistantInitFields, resolveNextForkLaunchFacts } from './assistant-mode.js';
+import { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
 import { resolveHiddenStreamingCardButtons, resolveStreamingCardCommandButtons, resolveStreamingCardFoldedLayout, streamingCardCommandDigest } from '../im/lark/streaming-card-buttons.js';
 import { readLatestClaudeAdvisorReceipt, type ClaudeAdvisorNote, type ClaudeAdvisorReceipt } from '../services/claude-advisor-note.js';
 import { resolveSubstituteCardControl, type SubstituteCardControl } from '../im/lark/substitute-card-control.js';
@@ -5690,7 +5691,7 @@ function sessionServiceTier(ds: DaemonSession, cliId: CliId): CodexServiceTier |
 
 function sessionAgentConfig(
   ds: DaemonSession,
-  botCfg: { cliId: CliId; cliRuntime?: CliRuntimeConfig; cliPathOverride?: string; cliConfigDir?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; model?: string; traexAutoModel?: TraexAutoModelConfig; modelBackendVariant?: 'standard' | 'max'; reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'; launchShell?: string; startupCommands?: string[]; env?: Record<string, string>; backendType?: string; riff?: unknown; codexRpcInput?: boolean },
+  botCfg: { cliId: CliId; cliRuntime?: CliRuntimeConfig; cliPathOverride?: string; cliConfigDir?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; model?: string; traexAutoModel?: TraexAutoModelConfig; modelBackendVariant?: 'standard' | 'max'; reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'; launchShell?: string; startupCommands?: string[]; env?: Record<string, string>; backendType?: string; riff?: unknown; codexRpcInput?: boolean; readIsolation?: boolean; assistantMode?: boolean },
   options: { allowTraexCatalogEmptyReattach?: boolean; reattachLiveBackend?: boolean } = {},
 ): { codexProfile?: string; codexProfileHome?: string; cliId: CliId; cliRuntime?: CliRuntimeSnapshot; cliPathOverride?: string; cliConfigDir?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; model?: string; traexAutoModel?: TraexAutoModelConfig; modelBackendVariant?: 'standard' | 'max'; reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'; serviceTier?: CodexServiceTier; launchShell?: string; startupCommands?: string[] } {
   const launchModelChoice = () => {
@@ -5701,6 +5702,7 @@ function sessionAgentConfig(
       ? {} : assertSessionLaunchModelChoiceAllowed(choice);
   };
   const selected = ds.session.cliLaunchSnapshot;
+  const nextForkLaunchFacts = resolveNextForkLaunchFacts({ session: ds.session, botConfig: botCfg });
   const resolvedGroupSettings = resolveSessionGroupSettings(ds, selected?.cliId ?? ds.session.cliId ?? botCfg.cliId);
   const groupEffort = resolvedGroupSettings.reasoningEffort;
   const groupServiceTier = resolvedGroupSettings.serviceTier;
@@ -5720,7 +5722,7 @@ function sessionAgentConfig(
     }
     const runtime = selected.cliRuntime ?? undefined;
     const legacyPath = selected.cliPathOverride ?? undefined;
-    const wrapperCli = selected.wrapperCli ?? undefined;
+    const wrapperCli = nextForkLaunchFacts.wrapperCli;
     const cliLaunchMode = selected.cliLaunchMode ?? undefined;
     // Opening headers and trigger options are applied after the entry selection
     // is persisted. Keep their explicit effort for this launch and later reforks.
@@ -5906,7 +5908,7 @@ function sessionAgentConfig(
     codexProfile: ds.session.codexProfile ?? undefined,
     codexProfileHome: ds.session.codexProfileHome,
     cliConfigDir: ds.session.adoptedFrom ? undefined : ds.session.cliConfigDir,
-    wrapperCli: ds.session.wrapperCli,
+    wrapperCli: nextForkLaunchFacts.wrapperCli,
     cliLaunchMode: ds.session.cliLaunchMode,
     model,
     traexAutoModel: modelChoice.traexAutoModel,
@@ -22955,6 +22957,8 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
       const receipt = { token: selected.token, requestId: request.id, ownerEpoch: selected.ownerEpoch };
       executionCapacityOwnerReceipts.set(ds, { token: receipt.token, ownerEpoch: receipt.ownerEpoch });
       publishExecutionCapacity(ds);
+      let capacityForkOptions: ForkWorkerOptions | undefined;
+      let capacityForkAdmission: WorkerForkAdmission | undefined;
       try {
         if (request.replyContext) {
           (ds.session.turnReplyContexts ??= {})[request.turnId] = structuredClone(request.replyContext);
@@ -22972,7 +22976,16 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
             atMostOnce: options.atMostOnce ?? request.inputOptions?.atMostOnce,
             trustedCaller }, receipt);
         } else {
-          const options = executionCapacityWaiterOptions.get(request.id) ?? request.forkOptions ?? {};
+          const options: ForkWorkerOptions = executionCapacityWaiterOptions.get(request.id) ?? request.forkOptions ?? {};
+          const originalOnAdmission = options.onAdmission;
+          options.onAdmission = value => {
+            capacityForkAdmission = value;
+            originalOnAdmission?.(value);
+            if (!originalOnAdmission && value !== 'deferred') {
+              settleResumeImportWithoutCallback(ds, getBot(ds.larkAppId).config, value);
+            }
+          };
+          capacityForkOptions = options;
           executionCapacityWaiterOptions.delete(request.id);
           const resume: Exclude<ForkResumeOrTurnId, boolean | string> = typeof request.resume === 'object' && request.resume !== null
             ? request.resume : { resume: typeof request.resume === 'boolean' ? request.resume
@@ -22984,6 +22997,9 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
             trustedCaller }, { ...options, executionCapacityReceipt: receipt });
         }
       } catch (error) {
+        if (capacityForkAdmission !== 'accepted' && capacityForkAdmission !== 'rejected') {
+          capacityForkOptions?.onAdmission?.('rejected');
+        }
         failExecutionCapacityStart(appId, selected.sessionId, selected.token, `capacity_start_failed: ${String(error)}`, selected.ownerEpoch);
         logger.error(`[${tag(ds)}] Capacity dequeue failed: ${String(error)}`);
       }
@@ -25101,7 +25117,43 @@ export function forkWorker(
   resumeOrTurnId: ForkResumeOrTurnId = false,
   opts: ForkWorkerOptions = {},
 ): boolean {
-  if (!opts.executionCapacityReceipt) return forkWorkerAdmitted(ds, promptInput, resumeOrTurnId, opts);
+  const hasAdmissionCallback = opts.onAdmission !== undefined;
+  let observedAdmission: WorkerForkAdmission | undefined;
+  if (!hasAdmissionCallback) {
+    // Preserve the options object identity used by existing out-flag contracts.
+    // The observer is only installed when the caller supplied no callback; the
+    // durable fallback below remains gated by the ORIGINAL absence. Deferred
+    // replays forward this observer, so async terminal admissions settle too.
+    opts.onAdmission = value => {
+      observedAdmission = value;
+      if (value === 'deferred') return;
+      try {
+        settleResumeImportWithoutCallback(ds, getBot(ds.larkAppId).config, value);
+      } catch (error) {
+        logger.warn(`[${tag(ds)}] Failed to settle deferred resume import: ${String(error)}`);
+      }
+    };
+  }
+  const settleWithoutCallback = (result: boolean): void => {
+    if (hasAdmissionCallback || observedAdmission === 'deferred') return;
+    const admission = observedAdmission ?? (result ? 'accepted' : 'rejected');
+    if (admission !== 'accepted' && admission !== 'rejected') return;
+    try {
+      settleResumeImportWithoutCallback(ds, getBot(ds.larkAppId).config, admission);
+    } catch (error) {
+      logger.warn(`[${tag(ds)}] Failed to settle resume import without callback: ${String(error)}`);
+    }
+  };
+  if (!opts.executionCapacityReceipt) {
+    try {
+      const result = forkWorkerAdmitted(ds, promptInput, resumeOrTurnId, opts);
+      settleWithoutCallback(result);
+      return result;
+    } catch (error) {
+      settleWithoutCallback(false);
+      throw error;
+    }
+  }
   const receipt = Object.freeze({ ...opts.executionCapacityReceipt });
   let admission: WorkerForkAdmission | undefined;
   const failStart = (reason: string): void => {
@@ -25119,9 +25171,11 @@ export function forkWorker(
     // A false refusal without a callback must still settle the held receipt;
     // failExecutionCapacityStart keeps attempted spawns conservative.
     if (!accepted && admission !== 'deferred' && admission !== 'rejected') failStart('capacity_fork_rejected');
+    settleWithoutCallback(accepted);
     return accepted;
   } catch (error) {
     failStart(`capacity_start_failed: ${String(error)}`);
+    settleWithoutCallback(false);
     throw error;
   }
 }
@@ -25550,6 +25604,116 @@ function replaySharedThreadActivation(
   }
 }
 
+const resumeImportAdmissionReplies = new WeakMap<DaemonSession, object>();
+
+function replyResumeImportWithoutCallback(
+  ds: DaemonSession,
+  botCfg: BotConfig,
+  key: 'cmd.adopt.resume_success' | 'cmd.adopt.resume_start_failed' | 'cmd.adopt.resume_rollback_failed',
+  title?: string,
+): void {
+  const cb = requireCallbacks();
+  const workingDir = ds.session.workingDir ?? ds.workingDir ?? '';
+  const project = workingDir.split('/').pop() || workingDir;
+  void cb.sessionReply(sessionAnchorId(ds), tr(key, {
+    cliName: sessionCliDisplayName(ds, botCfg),
+    ...(title !== undefined ? { project, title } : {}),
+  }, botLocale(botCfg)), 'text', ds.larkAppId).catch(error => {
+    logger.warn(`[${tag(ds)}] Failed to reply resume-import admission: ${String(error)}`);
+  });
+}
+
+function rollbackResumeImportWithoutCallback(ds: DaemonSession): 'restored' | 'failed' | 'none' {
+  const previous = ds.session.pendingSharedResumeImportPrevious;
+  if (!previous) return 'none';
+  const imported = {
+    workingDir: ds.session.workingDir,
+    cliSessionId: ds.session.cliSessionId,
+    title: ds.session.title,
+    projectRouteRevision: ds.session.projectRouteRevision,
+    projectImportSource: ds.session.projectImportSource,
+    pendingSharedResumeImport: ds.session.pendingSharedResumeImport,
+    pendingSharedResumeImportGeneration: ds.session.pendingSharedResumeImportGeneration,
+    pendingSharedResumeImportPrevious: ds.session.pendingSharedResumeImportPrevious,
+    pendingForkSession: ds.session.pendingForkSession,
+    projectImportPending: ds.session.projectImportPending,
+    hasHistory: ds.hasHistory,
+    daemonWorkingDir: ds.workingDir,
+  };
+  const restoreImported = (): void => {
+    const { daemonWorkingDir, hasHistory, ...importedSession } = imported;
+    ds.workingDir = daemonWorkingDir;
+    ds.hasHistory = hasHistory;
+    Object.assign(ds.session, importedSession);
+  };
+  const { hasHistory: previousHasHistory, ...previousSession } = previous;
+  ds.workingDir = previous.workingDir;
+  ds.hasHistory = previousHasHistory;
+  Object.assign(ds.session, previousSession);
+  // Optional fields absent in the old snapshot must clear the imported value.
+  ds.session.cliSessionId = previous.cliSessionId;
+  ds.session.projectRouteRevision = previous.projectRouteRevision;
+  ds.session.projectImportSource = previous.projectImportSource;
+  ds.session.pendingSharedResumeImport = previous.pendingSharedResumeImport;
+  ds.session.pendingSharedResumeImportGeneration = previous.pendingSharedResumeImportGeneration;
+  ds.session.pendingForkSession = previous.pendingForkSession;
+  ds.session.projectImportPending = previous.projectImportPending;
+  ds.session.pendingSharedResumeImportPrevious = undefined;
+  if (ds.initConfig) ds.initConfig.forkSession = previous.pendingForkSession;
+  try {
+    sessionStore.updateSession(ds.session);
+  } catch (error) {
+    restoreImported();
+    logger.warn(`[${tag(ds)}] Failed to roll back resume import without callback: ${String(error)}`);
+    return 'failed';
+  }
+  noteProjectAssociationChanged(ds.session);
+  return 'restored';
+}
+
+function settleResumeImportWithoutCallback(
+  ds: DaemonSession,
+  botCfg: BotConfig,
+  admission: 'accepted' | 'rejected',
+): void {
+  const previous = ds.session.pendingSharedResumeImportPrevious;
+  if (!previous || resumeImportAdmissionReplies.get(ds) === previous) return;
+  resumeImportAdmissionReplies.set(ds, previous);
+  if (admission === 'accepted') {
+    const title = ds.session.title || ds.session.pendingSharedResumeImport?.slice(0, 8);
+    ds.session.pendingSharedResumeImportPrevious = undefined;
+    try {
+      sessionStore.updateSession(ds.session);
+    } catch (error) {
+      logger.warn(`[${tag(ds)}] Failed to clear settled resume-import snapshot: ${String(error)}`);
+    }
+    replyResumeImportWithoutCallback(ds, botCfg, 'cmd.adopt.resume_success', title);
+    return;
+  }
+  const outcome = rollbackResumeImportWithoutCallback(ds);
+  if (outcome === 'none') {
+    resumeImportAdmissionReplies.delete(ds);
+    return;
+  }
+  replyResumeImportWithoutCallback(ds, botCfg,
+    outcome === 'failed' ? 'cmd.adopt.resume_rollback_failed' : 'cmd.adopt.resume_start_failed');
+}
+
+function pendingResumeImportTargetUnavailable(ds: DaemonSession, botCfg: BotConfig): boolean {
+  const cliSessionId = ds.session.pendingSharedResumeImport;
+  if (!cliSessionId) return false;
+  return isIsolatedResumeImportTargetUnavailable({
+    larkAppId: ds.larkAppId,
+    session: ds.session,
+    initConfig: ds.initConfig,
+    cliId: botCfg.cliId,
+    botReadIsolation: botCfg.readIsolation,
+    botAssistantMode: botCfg.assistantMode,
+    botWrapperCli: botCfg.wrapperCli,
+    target: { cliSessionId, cwd: ds.session.workingDir ?? ds.workingDir ?? '' },
+  });
+}
+
 /** Resolve the one-shot import when a replacement generation really starts.
  * A deferred fork deliberately leaves this untouched: the old worker is still
  * current and cannot consume the new target. Once a generation is reserved, it
@@ -25566,6 +25730,7 @@ function resolveSharedResumeImportGeneration(
   if (bind && ds.session.pendingSharedResumeImportGeneration === workerGeneration
     && !ds.session.pendingForkSession) return;
   const previousGeneration = ds.session.pendingSharedResumeImportGeneration;
+  const previousImportPrevious = ds.session.pendingSharedResumeImportPrevious;
   const previousFork = ds.session.pendingForkSession;
   const previousInitFork = ds.initConfig?.forkSession;
   if (bind) {
@@ -25578,12 +25743,14 @@ function resolveSharedResumeImportGeneration(
   } else {
     ds.session.pendingSharedResumeImport = undefined;
     ds.session.pendingSharedResumeImportGeneration = undefined;
+    ds.session.pendingSharedResumeImportPrevious = undefined;
   }
   try {
     sessionStore.updateSession(ds.session);
   } catch (error) {
     ds.session.pendingSharedResumeImport = target;
     ds.session.pendingSharedResumeImportGeneration = previousGeneration;
+    ds.session.pendingSharedResumeImportPrevious = previousImportPrevious;
     ds.session.pendingForkSession = previousFork;
     if (ds.initConfig) ds.initConfig.forkSession = previousInitFork;
     throw error;
@@ -25612,6 +25779,7 @@ interface ClearedSharedResumeImportIntent {
   target: string;
   generation?: number;
   allowSharedResumeImport?: boolean;
+  previous?: DaemonSession['session']['pendingSharedResumeImportPrevious'];
 }
 
 function clearSharedResumeImportIntent(ds: DaemonSession): ClearedSharedResumeImportIntent | undefined {
@@ -25621,9 +25789,11 @@ function clearSharedResumeImportIntent(ds: DaemonSession): ClearedSharedResumeIm
     target,
     generation: ds.session.pendingSharedResumeImportGeneration,
     allowSharedResumeImport: ds.initConfig?.allowSharedResumeImport,
+    previous: ds.session.pendingSharedResumeImportPrevious,
   };
   ds.session.pendingSharedResumeImport = undefined;
   ds.session.pendingSharedResumeImportGeneration = undefined;
+  ds.session.pendingSharedResumeImportPrevious = undefined;
   if (ds.initConfig) ds.initConfig.allowSharedResumeImport = false;
   return previous;
 }
@@ -25634,6 +25804,7 @@ function restoreSharedResumeImportIntent(
 ): void {
   ds.session.pendingSharedResumeImport = previous.target;
   ds.session.pendingSharedResumeImportGeneration = previous.generation;
+  ds.session.pendingSharedResumeImportPrevious = previous.previous;
   if (ds.initConfig) ds.initConfig.allowSharedResumeImport = previous.allowSharedResumeImport;
 }
 
@@ -25987,6 +26158,14 @@ function forkWorkerPrepared(
         logger.warn(`[${tag(ds)}] assistant-mode: retire failed: ${(err as Error).message}`));
       return false;
     }
+  }
+  // Revalidate the durable import with THIS prepared fork's live config after
+  // every deferral, but before sandbox/admission writes or generation reserve.
+  // Rebuilding from Session rather than a closure also covers daemon-restarted
+  // execution-capacity recovery, where in-memory fork options are intentionally lost.
+  if (resume && pendingResumeImportTargetUnavailable(ds, botCfg)) {
+    reportAdmission('rejected');
+    return false;
   }
   const admission = checkWorkerAdmission(readGlobalConfig().worker);
   if (admission.allowed) {
@@ -26635,6 +26814,7 @@ function forkWorkerPrepared(
     allowTraexCatalogEmptyReattach: opts.reattachLiveBackend === true || isSharedAdoptSession(ds),
     reattachLiveBackend: opts.reattachLiveBackend === true,
   });
+  const forkLaunchFacts = resolveNextForkLaunchFacts({ session: ds.session, botConfig: botCfg });
   if (!initTurnId && prompt.length > 0 && isCodexAppCliId(agentCfg.cliId)) {
     initAttributionTurnId = `codex-app-dispatch-${randomUUID()}`;
   }
@@ -27107,7 +27287,7 @@ function forkWorkerPrepared(
     ...(botCfg.credentialsSourceDir ? { credentialsSourceDir: botCfg.credentialsSourceDir } : {}),
     // 模板缺省 = bot 默认工作目录（同 effectiveDefaultWorkingDir；不从 bot-registry 引入，
     // 大量单测对该模块做了白名单 mock）。
-    ...assistantInitFields(botCfg, ds.session.assistantOwnerOpenId,
+    ...assistantInitFields(botCfg, forkLaunchFacts.assistantOwnerOpenId,
       botCfg.defaultWorkingDir || (botCfg.defaultOncall?.enabled ? botCfg.defaultOncall.workingDir : undefined)),
     cliInstanceBinding: ds.session.cliInstanceBinding,
     // Trigger-user CLI auth: the worker needs the policy to know which tools to
@@ -27176,7 +27356,7 @@ function forkWorkerPrepared(
     // sandbox stays independently driven worker-side by sandboxRequested
     // (cfg.sandbox || cfg.readIsolation || BOTMUX_SANDBOX=1); session.sandbox is
     // frozen from botCfg.sandbox at create time, so "follow local sandbox" holds.
-    readIsolation: botCfg.readIsolation === true,
+    readIsolation: forkLaunchFacts.readIsolation,
     readDenyExtraPaths: botCfg.readDenyExtraPaths ?? [],
     // Fork may only strengthen the auto-worktree gate's degrade verdict (worker.ts).
     autoWorktreeFallbackDir: ds.session.autoWorktreeFallbackDir,

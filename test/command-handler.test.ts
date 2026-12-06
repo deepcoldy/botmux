@@ -814,9 +814,10 @@ vi.mock('../src/im/lark/cot-message.js', () => ({
 
 // ─── Imports (after mocks) ──────────────────────────────────────────────────
 
-import { DAEMON_COMMANDS, SESSIONLESS_DAEMON_COMMANDS, EXISTING_SESSION_ONLY_DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, cliHasNoRawPassthroughSurface, resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveAdapterExcludedPassthroughCommands, resolveAdapterArgRequiredPassthroughCommands, classifyBlockedPassthroughCommand, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, handleCardCommand, handleCotCommand, handleTermLinkCommand, parseSlashCommandInvocation, startAdoptSession, startResumeImportSession, startCodexAppThreadSession, startForkSubtopicSession, discoverResumableSessionsForBot } from '../src/core/command-handler.js';
+import { DAEMON_COMMANDS, SESSIONLESS_DAEMON_COMMANDS, EXISTING_SESSION_ONLY_DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, cliHasNoRawPassthroughSurface, resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveAdapterExcludedPassthroughCommands, resolveAdapterArgRequiredPassthroughCommands, classifyBlockedPassthroughCommand, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, handleCardCommand, handleCotCommand, handleTermLinkCommand, parseSlashCommandInvocation, startAdoptSession, startResumeImportSession, startCodexAppThreadSession, startForkSubtopicSession, discoverResumableSessionsForBot, isIsolatedResumeImportTargetUnavailable } from '../src/core/command-handler.js';
 import { setCardMode } from '../src/services/card-mode-store.js';
 import { qoderProjectSlug } from '../src/services/qoder-sessions.js';
+import { assistantUserHome, assistantWorkDir } from '../src/core/assistant-mode.js';
 import { setChatStreamingCardPin } from '../src/services/pin-streaming-card-mode-store.js';
 import { setCotMode } from '../src/services/cot-mode-store.js';
 import { handleCotThinkingUpdate } from '../src/im/lark/cot-message.js';
@@ -2714,6 +2715,7 @@ describe('handleCommand', () => {
     vi.mocked(sessionStore.getOwnedSession).mockReturnValue(undefined);
     vi.mocked(sessionStore.listSessions).mockReturnValue([]);
     vi.mocked(resumeSession).mockReset();
+    vi.mocked(forkWorker).mockReset();
     vi.mocked(forkAdoptWorker).mockReset().mockReturnValue('accepted');
   });
 
@@ -10034,6 +10036,128 @@ describe('handleCommand', () => {
   // ─── /adopt ─────────────────────────────────────────────────────────────
 
   describe('/adopt', () => {
+    function mockQoderLiveBot(overrides: { readIsolation?: boolean; assistantMode?: boolean; wrapperCli?: string } = {}): void {
+      const previous = vi.mocked(getBot).getMockImplementation();
+      vi.mocked(getBot).mockImplementation(((id?: string) => {
+        const bot = defaultGetBot(id);
+        return {
+          ...bot,
+          config: { ...bot.config, cliId: 'qodercli', readIsolation: true, ...overrides },
+        };
+      }) as any);
+      onTestFinished(() => {
+        if (previous) vi.mocked(getBot).mockImplementation(previous);
+      });
+    }
+
+    async function writeQoderTargetFixture(configDir: string, cwd: string, id: string): Promise<void> {
+      const realFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+      const projectDir = join(configDir, 'projects', qoderProjectSlug(cwd));
+      realFs.mkdirSync(cwd, { recursive: true });
+      realFs.mkdirSync(projectDir, { recursive: true });
+      realFs.writeFileSync(
+        join(projectDir, `${id}.jsonl`),
+        `${JSON.stringify({ type: 'workspace-directories', directories: [cwd] })}\n`
+        + `${JSON.stringify({ type: 'user', cwd, message: { role: 'user', content: id } })}\n`,
+      );
+    }
+
+    async function startDeferredQoderImport(input: {
+      assistantMode: boolean;
+      targetScope: 'owner' | 'shared';
+    }): Promise<{
+      ds: DaemonSession;
+      deps: CommandHandlerDeps;
+      targetCwd: string;
+      targetId: string;
+      options: () => NonNullable<Parameters<typeof forkWorker>[3]>;
+      validateAtLaunch: () => boolean;
+      setAssistantMode: (value: boolean) => void;
+    }> {
+      const root = mkdtempSync(join(tmpdir(), `botmux-qoder-deferred-${input.targetScope}-`));
+      const previousDataDir = process.env.SESSION_DATA_DIR;
+      const previousBotmuxSandbox = process.env.BOTMUX_SANDBOX;
+      const previousGetBot = vi.mocked(getBot).getMockImplementation();
+      const ownerOpenId = 'ou_0123456789abcdef0123456789abcdef';
+      const botHome = join(root, 'bots', LARK_APP_ID);
+      const targetCwd = input.targetScope === 'owner'
+        ? assistantWorkDir(assistantUserHome(botHome, ownerOpenId))
+        : join(root, 'project-shared');
+      const targetId = `deferred-${input.targetScope}-target`;
+      await writeQoderTargetFixture(
+        input.targetScope === 'owner'
+          ? join(botHome, 'users', ownerOpenId, 'qoder')
+          : join(botHome, 'qoder'),
+        targetCwd,
+        targetId,
+      );
+      let liveAssistantMode = input.assistantMode;
+      vi.mocked(getBot).mockImplementation(((id?: string) => {
+        const bot = defaultGetBot(id);
+        return {
+          ...bot,
+          config: {
+            ...bot.config,
+            cliId: 'qodercli', readIsolation: true, assistantMode: liveAssistantMode,
+          },
+        };
+      }) as any);
+      process.env.SESSION_DATA_DIR = join(root, 'data');
+      delete process.env.BOTMUX_SANDBOX;
+      onTestFinished(() => {
+        if (previousGetBot) vi.mocked(getBot).mockImplementation(previousGetBot);
+        if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+        else process.env.SESSION_DATA_DIR = previousDataDir;
+        if (previousBotmuxSandbox === undefined) delete process.env.BOTMUX_SANDBOX;
+        else process.env.BOTMUX_SANDBOX = previousBotmuxSandbox;
+        rmSync(root, { recursive: true, force: true });
+      });
+
+      const ds = makeDaemonSession({
+        workingDir: targetCwd,
+        hasHistory: false,
+        initConfig: {
+          cliId: 'qodercli', readIsolation: true, sandbox: true, backendType: 'pty', assistantOwnerOpenId: ownerOpenId,
+        } as DaemonSession['initConfig'],
+        session: makeSession({
+          cliId: 'qodercli', workingDir: targetCwd, cliSessionId: 'qoder-current', projectRouteRevision: 7,
+          assistantOwnerOpenId: ownerOpenId, sandbox: true, agentFrozen: true,
+        }),
+      });
+      const deps = makeDeps(ds);
+      let captured: NonNullable<Parameters<typeof forkWorker>[3]> | undefined;
+      vi.mocked(forkWorker).mockImplementation((_forkDs, _prompt, _resume, opts) => {
+        captured = opts ?? {};
+        captured.onAdmission?.('deferred');
+        return true;
+      });
+      vi.mocked(sessionStore.updateSession).mockClear();
+      await startResumeImportSession({
+        cliSessionId: targetId, cwd: targetCwd, title: 'Deferred import', lastActivityAt: 1,
+      }, ds, deps, LARK_APP_ID);
+      return {
+        ds, deps, targetCwd, targetId,
+        options: () => {
+          if (!captured) throw new Error('fork options were not captured');
+          return captured;
+        },
+        setAssistantMode: value => { liveAssistantMode = value; },
+        validateAtLaunch: () => {
+          const botConfig = getBot(LARK_APP_ID).config;
+          return !isIsolatedResumeImportTargetUnavailable({
+            larkAppId: LARK_APP_ID,
+            session: ds.session,
+            initConfig: ds.initConfig,
+            cliId: botConfig.cliId,
+            botReadIsolation: botConfig.readIsolation,
+            botAssistantMode: botConfig.assistantMode,
+            botWrapperCli: botConfig.wrapperCli,
+            target: { cliSessionId: targetId, cwd: ds.session.workingDir },
+          });
+        },
+      };
+    }
+
     function makeLiveRiffSession(): DaemonSession {
       return makeDaemonSession({
         workingDir: '/remote/riff',
@@ -10291,7 +10415,9 @@ describe('handleCommand', () => {
           cliSessionId: `acp-${nativeId}`, cwd: root, title: 'Isolated session', lastActivityAt: 1,
         }, ds, deps, LARK_APP_ID);
 
-        expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+        expect(forkWorker).toHaveBeenCalledWith(ds, '', true, expect.objectContaining({
+        onAdmission: expect.any(Function),
+      }));
         expect(ds.session.cliSessionId).toBe(`acp-${nativeId}`);
         expect(ds.session.projectImportSource).toBe('resume_import');
       } finally {
@@ -10305,6 +10431,7 @@ describe('handleCommand', () => {
       'refuses a host-only Qoder CLI import before mutating durable session state or calling forkWorker',
       async () => {
         const root = mkdtempSync(join(tmpdir(), 'botmux-qoder-adopt-isolated-missing-'));
+        mockQoderLiveBot();
         const previousDataDir = process.env.SESSION_DATA_DIR;
         const previousHome = process.env.HOME;
         const previousBotmuxSandbox = process.env.BOTMUX_SANDBOX;
@@ -10369,6 +10496,7 @@ describe('handleCommand', () => {
       'refuses a Qoder import when the isolated BOT_HOME/qoder root is a symlink, with zero writes and zero fork',
       async () => {
         const root = mkdtempSync(join(tmpdir(), 'botmux-qoder-adopt-symlink-root-'));
+        mockQoderLiveBot();
         const previousDataDir = process.env.SESSION_DATA_DIR;
         const previousBotmuxSandbox = process.env.BOTMUX_SANDBOX;
         const realFs = await vi.importActual<typeof import('node:fs')>('node:fs');
@@ -10435,6 +10563,7 @@ describe('handleCommand', () => {
       'allows a read-isolated Qoder CLI import when the target exists in BOT_HOME/qoder with matching cwd',
       async () => {
         const root = mkdtempSync(join(tmpdir(), 'botmux-qoder-adopt-isolated-ok-'));
+        mockQoderLiveBot();
         const previousDataDir = process.env.SESSION_DATA_DIR;
         const previousBotmuxSandbox = process.env.BOTMUX_SANDBOX;
         const realFs = await vi.importActual<typeof import('node:fs')>('node:fs');
@@ -10469,7 +10598,9 @@ describe('handleCommand', () => {
             cliSessionId: isolatedId, cwd: targetCwd, title: 'Isolated Qoder', lastActivityAt: 1,
           }, ds, deps, LARK_APP_ID);
 
-          expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+          expect(forkWorker).toHaveBeenCalledWith(ds, '', true, expect.objectContaining({
+        onAdmission: expect.any(Function),
+      }));
           expect(sessionStore.updateSession).toHaveBeenCalledTimes(1);
           expect(ds.workingDir).toBe(targetCwd);
           expect(ds.session.workingDir).toBe(targetCwd);
@@ -10493,13 +10624,16 @@ describe('handleCommand', () => {
       'validates Qoder CLI assistantMode imports against the owner-scoped isolated dir, not host or shared BOT_HOME/qoder',
       async () => {
         const root = mkdtempSync(join(tmpdir(), 'botmux-qoder-adopt-assistant-'));
+        mockQoderLiveBot({ assistantMode: true });
         const previousDataDir = process.env.SESSION_DATA_DIR;
         const previousHome = process.env.HOME;
         const previousBotmuxSandbox = process.env.BOTMUX_SANDBOX;
         const realFs = await vi.importActual<typeof import('node:fs')>('node:fs');
         const ownerOpenId = 'ou_0123456789abcdef0123456789abcdef';
         const hostHome = join(root, 'host-home');
-        const targetCwd = join(root, 'assistant-repo');
+        const botHome = join(root, 'bots', LARK_APP_ID);
+        const ownerHome = assistantUserHome(botHome, ownerOpenId);
+        const targetCwd = assistantWorkDir(ownerHome);
         const sharedOnlyId = '33333333-4444-4555-8666-777777777777';
         const ownerScopedId = '44444444-5555-4666-8777-888888888888';
         const slug = qoderProjectSlug(targetCwd);
@@ -10516,16 +10650,16 @@ describe('handleCommand', () => {
         };
         // Present in BOTH host ~/.qoder AND shared <BOT_HOME>/qoder, but NOT in owner-scoped dir.
         writeFixture(join(hostHome, '.qoder'), sharedOnlyId);
-        writeFixture(join(root, 'bots', LARK_APP_ID, 'qoder'), sharedOnlyId);
+        writeFixture(join(botHome, 'qoder'), sharedOnlyId);
         // Present ONLY in owner-scoped <BOT_HOME>/users/<owner>/qoder.
-        writeFixture(join(root, 'bots', LARK_APP_ID, 'users', ownerOpenId, 'qoder'), ownerScopedId);
+        writeFixture(join(ownerHome, 'qoder'), ownerScopedId);
 
         process.env.SESSION_DATA_DIR = join(root, 'data');
         process.env.HOME = hostHome;
         delete process.env.BOTMUX_SANDBOX;
 
         const ds = makeDaemonSession({
-          workingDir: '/repo',
+          workingDir: targetCwd,
           initConfig: {
             cliId: 'qodercli',
             backendType: 'pty',
@@ -10533,7 +10667,7 @@ describe('handleCommand', () => {
           } as DaemonSession['initConfig'],
           session: makeSession({
             cliId: 'qodercli',
-            workingDir: '/repo',
+            workingDir: targetCwd,
             cliSessionId: 'qoder-assistant-current',
             projectRouteRevision: 5,
             assistantOwnerOpenId: ownerOpenId,
@@ -10550,7 +10684,7 @@ describe('handleCommand', () => {
 
           expect(forkWorker).not.toHaveBeenCalled();
           expect(sessionStore.updateSession).not.toHaveBeenCalled();
-          expect(ds.workingDir).toBe('/repo');
+          expect(ds.workingDir).toBe(targetCwd);
           expect(ds.session.cliSessionId).toBe('qoder-assistant-current');
           expect(ds.session.projectRouteRevision).toBe(5);
           expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toContain('已取消导入');
@@ -10560,7 +10694,9 @@ describe('handleCommand', () => {
             cliSessionId: ownerScopedId, cwd: targetCwd, title: 'Owner scoped', lastActivityAt: 2,
           }, ds, deps, LARK_APP_ID);
 
-          expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+          expect(forkWorker).toHaveBeenCalledWith(ds, '', true, expect.objectContaining({
+        onAdmission: expect.any(Function),
+      }));
           expect(sessionStore.updateSession).toHaveBeenCalledTimes(1);
           expect(ds.workingDir).toBe(targetCwd);
           expect(ds.session.cliSessionId).toBe(ownerScopedId);
@@ -10576,6 +10712,288 @@ describe('handleCommand', () => {
         }
       },
     );
+
+    it.skipIf(process.platform !== 'linux')(
+      'uses the shared Qoder root for a persisted owner session after live assistantMode is disabled',
+      async () => {
+        const root = mkdtempSync(join(tmpdir(), 'botmux-qoder-adopt-live-assistant-off-'));
+        const previousDataDir = process.env.SESSION_DATA_DIR;
+        const previousBotmuxSandbox = process.env.BOTMUX_SANDBOX;
+        const ownerOpenId = 'ou_0123456789abcdef0123456789abcdef';
+        const targetCwd = join(root, 'project-shared');
+        const sharedId = 'shared-after-assistant-off';
+        mockQoderLiveBot({ assistantMode: false });
+        await writeQoderTargetFixture(join(root, 'bots', LARK_APP_ID, 'qoder'), targetCwd, sharedId);
+        process.env.SESSION_DATA_DIR = join(root, 'data');
+        delete process.env.BOTMUX_SANDBOX;
+        const ds = makeDaemonSession({
+          workingDir: '/repo',
+          initConfig: {
+            cliId: 'qodercli', readIsolation: true, sandbox: true, backendType: 'pty', assistantOwnerOpenId: ownerOpenId,
+          } as DaemonSession['initConfig'],
+          session: makeSession({
+            cliId: 'qodercli', workingDir: '/repo', cliSessionId: 'qoder-current', projectRouteRevision: 7,
+            assistantOwnerOpenId: ownerOpenId, sandbox: true,
+          }),
+        });
+        const deps = makeDeps(ds);
+        vi.mocked(forkWorker).mockClear();
+        vi.mocked(sessionStore.updateSession).mockClear();
+        try {
+          await startResumeImportSession({
+            cliSessionId: sharedId, cwd: targetCwd, title: 'Shared after assistant off', lastActivityAt: 1,
+          }, ds, deps, LARK_APP_ID);
+
+          expect(forkWorker).toHaveBeenCalledWith(ds, '', true, expect.objectContaining({
+        onAdmission: expect.any(Function),
+      }));
+          expect(sessionStore.updateSession).toHaveBeenCalledTimes(1);
+          expect(ds.session.cliSessionId).toBe(sharedId);
+          expect(ds.session.workingDir).toBe(targetCwd);
+          expect(ds.session.projectRouteRevision).toBe(8);
+          expect(ds.session.projectImportSource).toBe('resume_import');
+        } finally {
+          if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+          else process.env.SESSION_DATA_DIR = previousDataDir;
+          if (previousBotmuxSandbox === undefined) delete process.env.BOTMUX_SANDBOX;
+          else process.env.BOTMUX_SANDBOX = previousBotmuxSandbox;
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it.skipIf(process.platform !== 'linux')(
+      'rejects a host-only Qoder target when stale init readIsolation is false but the next fork uses live true',
+      async () => {
+        const root = mkdtempSync(join(tmpdir(), 'botmux-qoder-adopt-live-read-isolation-'));
+        const previousDataDir = process.env.SESSION_DATA_DIR;
+        const previousBotmuxSandbox = process.env.BOTMUX_SANDBOX;
+        const targetCwd = join(root, 'project-host-only');
+        const hostOnlyId = 'host-stale-read-isolation';
+        mockQoderLiveBot({ readIsolation: true });
+        await writeQoderTargetFixture(join(root, 'host-qoder'), targetCwd, hostOnlyId);
+        process.env.SESSION_DATA_DIR = join(root, 'data');
+        delete process.env.BOTMUX_SANDBOX;
+        const ds = makeDaemonSession({
+          workingDir: '/repo',
+          initConfig: { cliId: 'qodercli', readIsolation: false, sandbox: false, backendType: 'pty' } as DaemonSession['initConfig'],
+          session: makeSession({
+            cliId: 'qodercli', workingDir: '/repo', cliSessionId: 'qoder-current', projectRouteRevision: 7,
+            sandbox: false, agentFrozen: true,
+          }),
+        });
+        const deps = makeDeps(ds);
+        vi.mocked(forkWorker).mockClear();
+        vi.mocked(sessionStore.updateSession).mockClear();
+        try {
+          await startResumeImportSession({
+            cliSessionId: hostOnlyId, cwd: targetCwd, title: 'Host only', lastActivityAt: 1,
+          }, ds, deps, LARK_APP_ID);
+
+          expect(forkWorker).not.toHaveBeenCalled();
+          expect(sessionStore.updateSession).not.toHaveBeenCalled();
+          expect(ds.workingDir).toBe('/repo');
+          expect(ds.session.cliSessionId).toBe('qoder-current');
+          expect(ds.session.projectRouteRevision).toBe(7);
+          expect(ds.session.projectImportSource).toBeUndefined();
+        } finally {
+          if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+          else process.env.SESSION_DATA_DIR = previousDataDir;
+          if (previousBotmuxSandbox === undefined) delete process.env.BOTMUX_SANDBOX;
+          else process.env.BOTMUX_SANDBOX = previousBotmuxSandbox;
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it.skipIf(process.platform !== 'linux')(
+      'does not inherit a live wrapper for a frozen no-wrapper Qoder session during import preflight',
+      async () => {
+        const root = mkdtempSync(join(tmpdir(), 'botmux-qoder-adopt-frozen-wrapper-'));
+        const previousDataDir = process.env.SESSION_DATA_DIR;
+        const previousBotmuxSandbox = process.env.BOTMUX_SANDBOX;
+        const targetCwd = join(root, 'project-host-only');
+        const hostOnlyId = 'host-frozen-no-wrapper';
+        mockQoderLiveBot({ wrapperCli: 'live-wrapper' });
+        await writeQoderTargetFixture(join(root, 'host-qoder'), targetCwd, hostOnlyId);
+        process.env.SESSION_DATA_DIR = join(root, 'data');
+        delete process.env.BOTMUX_SANDBOX;
+        const ds = makeDaemonSession({
+          workingDir: '/repo',
+          initConfig: { cliId: 'qodercli', readIsolation: true, sandbox: true, backendType: 'pty' } as DaemonSession['initConfig'],
+          session: makeSession({
+            cliId: 'qodercli', workingDir: '/repo', cliSessionId: 'qoder-current', projectRouteRevision: 7,
+            sandbox: true, agentFrozen: true, wrapperCli: undefined,
+          }),
+        });
+        const deps = makeDeps(ds);
+        vi.mocked(forkWorker).mockClear();
+        vi.mocked(sessionStore.updateSession).mockClear();
+        try {
+          await startResumeImportSession({
+            cliSessionId: hostOnlyId, cwd: targetCwd, title: 'Host only', lastActivityAt: 1,
+          }, ds, deps, LARK_APP_ID);
+
+          expect(forkWorker).not.toHaveBeenCalled();
+          expect(sessionStore.updateSession).not.toHaveBeenCalled();
+          expect(ds.workingDir).toBe('/repo');
+          expect(ds.session.cliSessionId).toBe('qoder-current');
+          expect(ds.session.projectRouteRevision).toBe(7);
+          expect(ds.session.projectImportSource).toBeUndefined();
+        } finally {
+          if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+          else process.env.SESSION_DATA_DIR = previousDataDir;
+          if (previousBotmuxSandbox === undefined) delete process.env.BOTMUX_SANDBOX;
+          else process.env.BOTMUX_SANDBOX = previousBotmuxSandbox;
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it.skipIf(process.platform !== 'linux')(
+      'rolls back a deferred owner-only import when assistantMode turns off before the actual launch',
+      async () => {
+        const probe = await startDeferredQoderImport({ assistantMode: true, targetScope: 'owner' });
+        const opts = probe.options();
+        expect(probe.validateAtLaunch()).toBe(true);
+        expect(vi.mocked(probe.deps.sessionReply).mock.calls.at(-1)?.[1]).toBe(
+          t('cmd.adopt.resume_pending', { cliName: 'qodercli' }, 'zh'),
+        );
+
+        probe.setAssistantMode(false);
+        expect(probe.validateAtLaunch()).toBe(false);
+        opts.onAdmission?.('rejected');
+        await vi.waitFor(() => {
+          expect(vi.mocked(probe.deps.sessionReply).mock.calls.at(-1)?.[1]).toBe(
+            t('cmd.adopt.resume_start_failed', { cliName: 'qodercli' }, 'zh'),
+          );
+        });
+
+        expect(probe.ds.session.cliSessionId).toBe('qoder-current');
+        expect(probe.ds.session.projectRouteRevision).toBe(7);
+        expect(probe.ds.session.projectImportSource).toBeUndefined();
+        expect(probe.ds.session.pendingSharedResumeImport).toBeUndefined();
+        expect(probe.ds.session.title).toBe('Test Session');
+        expect(probe.ds.hasHistory).toBe(false);
+        expect(sessionStore.updateSession).toHaveBeenCalledTimes(2);
+        expect(vi.mocked(probe.deps.sessionReply).mock.calls.some(call =>
+          call[1] === t('cmd.adopt.resume_success', { cliName: 'qodercli', project: 'work', title: 'Deferred import' }, 'zh')
+        )).toBe(false);
+      },
+    );
+
+    it.skipIf(process.platform !== 'linux')(
+      'rolls back a deferred shared-root import when assistantMode turns on before the actual launch',
+      async () => {
+        const probe = await startDeferredQoderImport({ assistantMode: false, targetScope: 'shared' });
+        const opts = probe.options();
+        expect(probe.validateAtLaunch()).toBe(true);
+
+        probe.setAssistantMode(true);
+        expect(probe.validateAtLaunch()).toBe(false);
+        opts.onAdmission?.('rejected');
+        await vi.waitFor(() => {
+          expect(vi.mocked(probe.deps.sessionReply).mock.calls.at(-1)?.[1]).toBe(
+            t('cmd.adopt.resume_start_failed', { cliName: 'qodercli' }, 'zh'),
+          );
+        });
+
+        expect(probe.ds.session.cliSessionId).toBe('qoder-current');
+        expect(probe.ds.session.projectRouteRevision).toBe(7);
+        expect(probe.ds.session.projectImportSource).toBeUndefined();
+        expect(probe.ds.session.pendingSharedResumeImport).toBeUndefined();
+        expect(probe.ds.hasHistory).toBe(false);
+        expect(sessionStore.updateSession).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it.skipIf(process.platform !== 'linux')(
+      'announces a deferred import as resumed only after the actual launch is admitted',
+      async () => {
+        const probe = await startDeferredQoderImport({ assistantMode: false, targetScope: 'shared' });
+        const opts = probe.options();
+        expect(probe.validateAtLaunch()).toBe(true);
+        expect(vi.mocked(probe.deps.sessionReply).mock.calls.at(-1)?.[1]).toBe(
+          t('cmd.adopt.resume_pending', { cliName: 'qodercli' }, 'zh'),
+        );
+
+        opts.onAdmission?.('accepted');
+        await vi.waitFor(() => {
+          expect(vi.mocked(probe.deps.sessionReply).mock.calls.at(-1)?.[1]).toContain('Deferred import');
+        });
+        expect(probe.ds.session.cliSessionId).toBe(probe.targetId);
+        expect(probe.ds.session.pendingSharedResumeImport).toBe(probe.targetId);
+        expect(probe.ds.session.projectRouteRevision).toBe(8);
+        expect(probe.ds.hasHistory).toBe(true);
+        expect(sessionStore.updateSession).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.skipIf(process.platform !== 'linux')(
+      'keeps the durable imported state and reports failure when the rollback write itself fails',
+      async () => {
+        const probe = await startDeferredQoderImport({ assistantMode: false, targetScope: 'shared' });
+        const opts = probe.options();
+        probe.setAssistantMode(true);
+        expect(probe.validateAtLaunch()).toBe(false);
+        vi.mocked(sessionStore.updateSession).mockImplementationOnce(() => {
+          throw new Error('rollback disk full');
+        });
+
+        opts.onAdmission?.('rejected');
+        await vi.waitFor(() => {
+          expect(vi.mocked(probe.deps.sessionReply).mock.calls.at(-1)?.[1]).toBe(
+            t('cmd.adopt.resume_rollback_failed', { cliName: 'qodercli' }, 'zh'),
+          );
+        });
+
+        expect(probe.ds.session.cliSessionId).toBe(probe.targetId);
+        expect(probe.ds.session.pendingSharedResumeImport).toBe(probe.targetId);
+        expect(probe.ds.session.projectRouteRevision).toBe(8);
+        expect(probe.ds.hasHistory).toBe(true);
+        expect(sessionStore.updateSession).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it('rolls back the import and reports failure when forkWorker throws synchronously', async () => {
+      const root = mkdtempSync(join(tmpdir(), 'botmux-resume-import-sync-throw-'));
+      const previousDataDir = process.env.SESSION_DATA_DIR;
+      const previousBotmuxSandbox = process.env.BOTMUX_SANDBOX;
+      mockQoderLiveBot({ readIsolation: false });
+      process.env.SESSION_DATA_DIR = join(root, 'data');
+      delete process.env.BOTMUX_SANDBOX;
+      const ds = makeDaemonSession({
+        hasHistory: false,
+        initConfig: { cliId: 'qodercli', readIsolation: false, backendType: 'pty' } as DaemonSession['initConfig'],
+        session: makeSession({
+          cliId: 'qodercli', workingDir: '/repo', cliSessionId: 'qoder-current', projectRouteRevision: 7,
+        }),
+      });
+      const deps = makeDeps(ds);
+      vi.mocked(forkWorker).mockImplementation(() => { throw new Error('synchronous spawn failure'); });
+      vi.mocked(sessionStore.updateSession).mockClear();
+      try {
+        await startResumeImportSession({
+          cliSessionId: 'sync-throw-target', cwd: root, title: 'Sync throw', lastActivityAt: 1,
+        }, ds, deps, LARK_APP_ID);
+
+        expect(ds.session.cliSessionId).toBe('qoder-current');
+        expect(ds.session.projectRouteRevision).toBe(7);
+        expect(ds.session.pendingSharedResumeImport).toBeUndefined();
+        expect(ds.session.projectImportSource).toBeUndefined();
+        expect(ds.hasHistory).toBe(false);
+        expect(sessionStore.updateSession).toHaveBeenCalledTimes(2);
+        expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toBe(
+          t('cmd.adopt.resume_start_failed', { cliName: 'qodercli' }, 'zh'),
+        );
+      } finally {
+        if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+        else process.env.SESSION_DATA_DIR = previousDataDir;
+        if (previousBotmuxSandbox === undefined) delete process.env.BOTMUX_SANDBOX;
+        else process.env.BOTMUX_SANDBOX = previousBotmuxSandbox;
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
 
     it.skipIf(process.platform !== 'linux')(
       'applies live bot readIsolation when a restored legacy Qoder CLI row has no launch facts',
@@ -10658,7 +11076,9 @@ describe('handleCommand', () => {
           cliSessionId: '66666666-7777-4888-8999-aaaaaaaaaaaa', cwd: root, title: 'Non-isolated Qoder', lastActivityAt: 1,
         }, ds, deps, LARK_APP_ID);
 
-        expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+        expect(forkWorker).toHaveBeenCalledWith(ds, '', true, expect.objectContaining({
+        onAdmission: expect.any(Function),
+      }));
         expect(sessionStore.updateSession).toHaveBeenCalledTimes(1);
         expect(ds.workingDir).toBe(root);
         expect(ds.session.cliSessionId).toBe('66666666-7777-4888-8999-aaaaaaaaaaaa');
@@ -10690,7 +11110,9 @@ describe('handleCommand', () => {
         cliSessionId: 'native-resume-id', cwd: '/repo', title: 'Imported task', lastActivityAt: 1,
       }, ds, deps, LARK_APP_ID);
 
-      expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+      expect(forkWorker).toHaveBeenCalledWith(ds, '', true, expect.objectContaining({
+        onAdmission: expect.any(Function),
+      }));
       const reply = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[1] as string;
       expect(reply).toContain('Vendor Codex');
     });
@@ -10711,7 +11133,9 @@ describe('handleCommand', () => {
         cliSessionId: 'native-b', cwd: '/repo', title: 'Imported B', lastActivityAt: 1,
       }, ds, deps, LARK_APP_ID);
 
-      expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+      expect(forkWorker).toHaveBeenCalledWith(ds, '', true, expect.objectContaining({
+        onAdmission: expect.any(Function),
+      }));
       expect(ds.session.cliSessionId).toBe('native-b');
       expect(ds.session.pendingSharedResumeImport).toBe('native-b');
       expect(ds.session.pendingSharedResumeImportGeneration).toBeUndefined();
@@ -11541,7 +11965,9 @@ describe('handleCommand', () => {
           await handleCommand('/adopt', ROOT_ID, makeLarkMessage('/adopt 768dcd96-0438-470a-a4f8-557d90bf450b'), deps, LARK_APP_ID);
 
           expect((list.mock.calls[0][0] as { env?: NodeJS.ProcessEnv }).env?.ATOMCODE_HOME).toBe(botEnv.ATOMCODE_HOME);
-          expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+          expect(forkWorker).toHaveBeenCalledWith(ds, '', true, expect.objectContaining({
+        onAdmission: expect.any(Function),
+      }));
           expect(ds.session.cliSessionId).toBe('acp-768dcd96-0438-470a-a4f8-557d90bf450b');
 
           // Bare id already managed in another topic (with cliId, cliLaunchSnapshot, or legacy missing cliId)
@@ -11631,7 +12057,9 @@ describe('handleCommand', () => {
           const deps = makeDeps(ds);
           await handleCommand('/adopt', ROOT_ID, makeLarkMessage('/adopt old-native'), deps, LARK_APP_ID);
 
-          expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+          expect(forkWorker).toHaveBeenCalledWith(ds, '', true, expect.objectContaining({
+        onAdmission: expect.any(Function),
+      }));
           expect(ds.session.cliSessionId).toBe('acp-old-native');
           // Direct `/adopt <id>` on AtomCode narrows straight to targetId in one call
           // without paying an upfront full-store capped scan.
@@ -11728,7 +12156,9 @@ describe('handleCommand', () => {
           const deps = makeDeps(ds);
           await handleCommand('/adopt', ROOT_ID, makeLarkMessage('/adopt old-target'), deps, LARK_APP_ID);
 
-          expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+          expect(forkWorker).toHaveBeenCalledWith(ds, '', true, expect.objectContaining({
+        onAdmission: expect.any(Function),
+      }));
           expect(ds.session.cliSessionId).toBe('acp-old-target');
           expect(list.mock.calls.some(call => call[0].targetId === 'old-target')).toBe(true);
         } finally {
