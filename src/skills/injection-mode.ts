@@ -154,7 +154,7 @@ export function resolveSkillInjectionMode(botOverride?: string): SkillInjectionM
 /** Prompt-side resolution for the effective session launch. */
 export function resolveSkillInjectionModeForApp(
   larkAppId?: string,
-  launch?: { cliId?: string; backendType?: string; wrapperCli?: string | null },
+  launch?: { cliId?: string; backendType?: string; wrapperCli?: string | null; redirected?: boolean },
 ): SkillInjectionMode {
   if (larkAppId) {
     try {
@@ -167,6 +167,12 @@ export function resolveSkillInjectionModeForApp(
         // instead. Explicit off stays off; non-redirected/other-CLI launches are
         // unchanged.
         if (mode === 'global') {
+          // The worker knows whether THIS spawn redirected CLI data. That result is
+          // authoritative: session-frozen sandbox/wrapper facts may deliberately
+          // differ from the live bot config, and the selected CLI may differ from
+          // the bot's default. Only launches without that fact use the predicates.
+          if (launch?.redirected === true) return 'prompt';
+          if (launch?.redirected === false) return mode;
           const redirectInput = {
             cliId: launch?.cliId ?? bot.cliId,
             backendType: launch?.backendType ?? bot.backendType ?? 'pty',
@@ -525,7 +531,7 @@ export function builtinSkillBlockForInjectsSessionContext(
     asksViaHook?: boolean;
     whiteboardEnabled?: boolean;
     hasRoutingBlock?: boolean;
-    launch?: { cliId?: string; backendType?: string; wrapperCli?: string | null };
+    launch?: { cliId?: string; backendType?: string; wrapperCli?: string | null; redirected?: boolean };
   } = {},
 ): string {
   if (!builtinSkillsOffered()) return opts.asksViaHook ? '' : nativeGatewayAskHintBlock(locale);

@@ -313,7 +313,7 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
             launch: {
               cliId: 'qodercli',
               backendType: 'pty',
-              ...(readIsolation ? { wrapperCli: null } : {}),
+              redirected: readIsolation === true,
             },
           }),
           cliId: 'qodercli',

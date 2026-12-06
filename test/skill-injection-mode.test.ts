@@ -18,6 +18,9 @@ import {
 } from '../src/skills/injection-mode.js';
 import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
 import { createQodercliAdapter } from '../src/adapters/cli/qodercli.js';
+import { createGrokAdapter } from '../src/adapters/cli/grok.js';
+import { createGeniusAdapter } from '../src/adapters/cli/genius.js';
+import { createCodebuddyAdapter } from '../src/adapters/cli/codebuddy.js';
 import { qoderReadIsolationRedirectSupported } from '../src/adapters/cli/read-isolation.js';
 import { buildNewTopicPrompt } from '../src/core/session-manager.js';
 import { runSkillsAdminCommand } from '../src/core/skills/cli-admin-command.js';
@@ -704,6 +707,54 @@ describe('qodercli redirected skill delivery (system-prompt path)', () => {
     } else {
       expect(p).not.toContain('<botmux_builtin_skills>');
     }
+  });
+
+  it.each([
+    {
+      name: 'frozen sandbox off with live sandbox on',
+      bot: { sandbox: true, readIsolation: false },
+      actualRedirect: false,
+    },
+    {
+      name: 'frozen sandbox on with live sandbox off',
+      bot: { sandbox: false, readIsolation: false },
+      actualRedirect: redirected,
+    },
+    {
+      name: 'frozen wrapper present with live wrapper deleted',
+      bot: { sandbox: true, readIsolation: false },
+      actualRedirect: false,
+    },
+  ])('uses the worker redirect result instead of live config: $name', ({ bot, actualRedirect }) => {
+    writeBots([codexBot({ cliId: 'qodercli', skillInjection: 'global', ...bot })], home);
+    const p = systemPrompt({ readIsolation: actualRedirect });
+    const hasCatalog = p.includes('<botmux_builtin_skills>') && p.includes('- botmux-schedule:');
+    expect(hasCatalog).toBe(actualRedirect);
+  });
+
+  it.each([
+    { cli: 'grok', flag: '--rules', create: createGrokAdapter },
+    { cli: 'genius', flag: '--append-system-prompt', create: createGeniusAdapter },
+    { cli: 'codebuddy', flag: '--append-system-prompt', create: createCodebuddyAdapter },
+  ])('keeps global delivery when /cli selects $cli on a Qoder bot', ({ cli, flag, create }) => {
+    writeBots([codexBot({
+      cliId: 'qodercli', sandbox: true, readIsolation: true, skillInjection: 'global',
+    })], home);
+    const args = create('/bin/true').buildArgs({
+      sessionId: `sess-${cli}`,
+      resume: true,
+      resumeSessionId: `native-${cli}`,
+      workingDir: home,
+      botName: 'Probe',
+      botOpenId: 'ou_bot',
+      larkAppId: APP,
+      locale: 'en',
+      // These adapters do not support CLI-data redirection, so the worker passes false.
+      readIsolation: false,
+    });
+    const idx = args.indexOf(flag);
+    expect(idx).toBeGreaterThanOrEqual(0);
+    expect(args[idx + 1]).not.toContain('<botmux_builtin_skills>');
   });
 });
 
