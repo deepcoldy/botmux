@@ -6874,14 +6874,14 @@ export async function handleCommand(
         // one snapshot; we cache it (by root message id) so the V2 picker's
         // search / page re-renders don't re-shell-out to tmux each click.
         const { collectAdoptCandidates, cacheAdoptCandidates } = await import('../services/adopt-picker.js');
-        const adoptBotEnv = botCliId === 'atomcode'
+        const adoptBotEnv = (botCliId === 'atomcode' || botCliId === 'qodercli')
           ? resolveAtomcodeAdoptEnv(process.env, botCfgForAdopt, ds?.session)
           : undefined;
-        const targetedAtomcodeCollect = Boolean(directTarget && botCliId === 'atomcode');
-        const collectOpts = (adoptBotEnv || targetedAtomcodeCollect)
+        const targetedDirectCollect = Boolean(directTarget && (botCliId === 'atomcode' || botCliId === 'qodercli'));
+        const collectOpts = (adoptBotEnv || targetedDirectCollect)
           ? {
               ...(adoptBotEnv ? { botEnv: adoptBotEnv } : {}),
-              ...(targetedAtomcodeCollect ? { targetId: directTarget } : {}),
+              ...(targetedDirectCollect ? { targetId: directTarget } : {}),
             }
           : undefined;
         const candidates = await collectAdoptCandidates(
@@ -6937,10 +6937,11 @@ export async function handleCommand(
           }
           // Fall back to a resumable session matched by its CLI-native id (or bare
           // native AtomCode id, which `atomcode resume` prints without the `acp-`
-          // prefix). For AtomCode, `collectAdoptCandidates` above already narrowed
-          // the disk query directly to `directTarget` with the exact `liveSessionIds`
-          // exclusion set so targets beyond the 20-entry picker cap are reached in a
-          // single pass without an upfront full-store scan.
+          // prefix). For AtomCode and Qoder CLI, `collectAdoptCandidates` above
+          // already narrowed the disk query directly to `directTarget` with the
+          // exact `liveSessionIds` exclusion set so targets beyond the 20-entry
+          // picker cap are reached in a single pass without an upfront full-store
+          // scan.
           const resumeTarget = resumable.find(r =>
             r.cliSessionId === directTarget
             || (botCliId === 'atomcode' && r.cliSessionId === `acp-${directTarget}`));

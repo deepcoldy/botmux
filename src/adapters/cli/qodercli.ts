@@ -1,5 +1,5 @@
-import { mkdirSync, realpathSync } from 'node:fs';
-import { isAbsolute, join, resolve } from 'node:path';
+import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { capabilitySlugs, detectModelsViaExec, type DebugModelCapabilities } from './model-catalog-json.js';
 import { resolveCommandEntry } from './registry.js';
@@ -16,15 +16,56 @@ import {
   qoderConfigDir,
   type QoderAcpModelInfo,
 } from '../../services/qoder-models.js';
+import {
+  discoverQoderSessions,
+  isValidQoderSessionId,
+  qoderResumeTargetExists,
+} from '../../services/qoder-sessions.js';
+import { QoderAcpSession, type QoderAcpObservedState } from '../../services/qoder-acp.js';
 import type { CliAdapter, CliModelDetectionOptions } from './types.js';
 
+const DEFAULT_QODER_FORK_TIMEOUT_MS = 15_000;
+
+// qoderConfigDir 的唯一实现保留在 services/qoder-models.ts（#4358 的纯目录拆分
+// 同时让 Dashboard 浏览器 bundle 不接触 node 内置模块）；这里 re-export 以保持
+// test/qodercli-adapter.test.ts 等既有 `from './qodercli.js'` 导入路径。
 export { qoderConfigDir };
 
 function canonicalizePath(path: string): string {
+  const abs = resolve(path);
+  const tail: string[] = [];
+  let cursor = abs;
+  while (true) {
+    try {
+      const real = realpathSync(cursor);
+      return tail.length ? join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = dirname(cursor);
+      if (parent === cursor) return abs;
+      tail.push(basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+/** Canonicalize only the parent of `<QODER_CONFIG_DIR>`, preserving the leaf
+ *  component so symlinked `$HOME` hosts resolve cleanly without dereferencing
+ *  a symlinked config directory itself. */
+function canonicalizeConfigDir(path: string): string {
+  const abs = resolve(path);
+  const parent = dirname(abs);
+  if (parent === abs) return abs;
+  return join(canonicalizePath(parent), basename(abs));
+}
+
+function assertNotSymlinkConfigDir(dirPath: string): void {
   try {
-    return realpathSync(path);
-  } catch {
-    return resolve(path);
+    const st = lstatSync(resolve(dirPath));
+    if (st.isSymbolicLink()) throw new Error('qoder_mcp_config_symlink_refused');
+    if (!st.isDirectory()) throw new Error('invalid_qoder_config_dir');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+    throw err;
   }
 }
 
@@ -46,8 +87,76 @@ export function buildQoderSpawnEnv(
 ): Record<string, string> {
   const nativeEnv = effectiveQoderEnv(env, envUnset);
   return {
-    QODER_CONFIG_DIR: canonicalizePath(qoderConfigDir(nativeEnv)),
+    QODER_CONFIG_DIR: canonicalizeConfigDir(qoderConfigDir(nativeEnv)),
   };
+}
+
+export interface ForkQoderSessionOptions {
+  sourceSessionId: string;
+  workingDir: string;
+  configDir?: string;
+  env?: NodeJS.ProcessEnv;
+  envUnset?: readonly string[];
+  bin?: string;
+  timeoutMs?: number;
+}
+
+export interface ForkQoderSessionResult {
+  sessionId: string;
+  state: QoderAcpObservedState;
+}
+
+/** Fork a persisted Qoder session via native ACP `session/fork` using a short-lived
+ *  subprocess with bounded timeout, isolated `QODER_CONFIG_DIR`, and graceful close. */
+export async function forkQoderSession(
+  opts: ForkQoderSessionOptions,
+): Promise<ForkQoderSessionResult> {
+  const sourceSessionId = typeof opts.sourceSessionId === 'string' ? opts.sourceSessionId.trim() : '';
+  if (!isValidQoderSessionId(sourceSessionId)) {
+    throw new Error('Invalid Qoder source session ID');
+  }
+  const workingDir = opts.workingDir?.trim();
+  if (!workingDir) {
+    throw new Error('Invalid Qoder working directory');
+  }
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_QODER_FORK_TIMEOUT_MS;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) {
+    throw new Error('Invalid Qoder fork timeout');
+  }
+  const nativeEnv = effectiveQoderEnv(opts.env, opts.envUnset);
+  const explicitConfigDir = opts.configDir?.trim();
+  const resolvedConfigDir = canonicalizePath(
+    explicitConfigDir
+      ? qoderConfigDir({ ...nativeEnv, QODER_CONFIG_DIR: explicitConfigDir })
+      : qoderConfigDir(nativeEnv),
+  );
+  const executable = resolveCommandEntry(opts.bin?.trim() || 'qodercli');
+
+  const session = new QoderAcpSession({
+    executable,
+    cwd: resolve(workingDir),
+    env: { ...nativeEnv, QODER_CONFIG_DIR: resolvedConfigDir },
+    extraCliArgs: ['--config-dir', resolvedConfigDir],
+    nativeSessionId: sourceSessionId,
+    forkSession: true,
+    idleTimeoutMs: 0,
+    requestTimeoutMs: timeoutMs,
+  });
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('qoder_fork_timeout')), timeoutMs);
+  timer.unref?.();
+  try {
+    const state = await session.open(controller.signal);
+    const forkedId = session.sessionId;
+    if (!forkedId || forkedId === sourceSessionId || !isValidQoderSessionId(forkedId)) {
+      throw new Error('qoder_acp_fork_invalid');
+    }
+    return { sessionId: forkedId, state };
+  } finally {
+    clearTimeout(timer);
+    await session.close(true).catch(() => {});
+  }
 }
 
 /** Long-lived framed runner reusing a session-scoped native `qodercli --acp`
@@ -57,7 +166,8 @@ export function buildQoderSpawnEnv(
 export function createQodercliAdapter(pathOverride?: string): CliAdapter {
   const rawBin = pathOverride?.trim() || 'qodercli';
   let cachedBin: string | undefined;
-  let dataDir = canonicalizePath(qoderConfigDir());
+  let configuredDataDir: string | undefined;
+  const activeDataDir = (): string => configuredDataDir ?? canonicalizeConfigDir(qoderConfigDir());
   // Spawn/probe target must keep the lexical entry (symlink chain and argv[0]):
   // name-sensitive launchers (Volta shims, multi-hop bin/qodercli -> hop ->
   // dispatcher) key off the entry basename. resolveCommandReal would collapse
@@ -104,10 +214,16 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
     id: 'qodercli',
     resolvedBin: process.execPath,
     get authPaths() {
-      return [dataDir];
+      return [activeDataDir()];
     },
     get skillsDir() {
-      return join(dataDir, 'skills');
+      return join(activeDataDir(), 'skills');
+    },
+    mcpGateway: {
+      get configPath(): string {
+        return join(activeDataDir(), 'settings.json');
+      },
+      format: 'qoder-json',
     },
     allowExtraArgs: false,
     sandboxExtraExecPaths() {
@@ -147,15 +263,19 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
       env,
       envUnset,
     }) {
-      if (resume && forkSession) {
-        throw new Error('Qoder CLI ACP does not support session forks via buildArgs yet; create a new topic instead.');
+      const trimmedResumeSessionId = resumeSessionId?.trim() || undefined;
+      if (resume && forkSession && !trimmedResumeSessionId) {
+        throw new Error('Qoder CLI ACP requires a source session ID to fork.');
       }
       const nativeEnv = effectiveQoderEnv(env, envUnset);
       const resolvedDir = qoderConfigDir(nativeEnv);
+      assertNotSymlinkConfigDir(resolvedDir);
       mkdirSync(resolvedDir, { recursive: true });
+      assertNotSymlinkConfigDir(resolvedDir);
       // Inside bwrap, authPaths are bound at their canonical realpath. Passing the
-      // canonical path ensures QODER_CONFIG_DIR resolves on symlinked homes.
-      dataDir = canonicalizePath(resolvedDir);
+      // canonical parent + leaf ensures QODER_CONFIG_DIR resolves on symlinked homes
+      // without following a symlinked config directory leaf.
+      configuredDataDir = canonicalizeConfigDir(resolvedDir);
 
       const args = [
         runnerArgv0('qoder-runner', resolveRunnerPath('qoder-runner.js', {
@@ -163,10 +283,13 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
           fallback: 'dist',
         })),
         '--qoder-bin', nativeBin(),
-        '--config-dir', dataDir,
+        '--config-dir', configuredDataDir,
       ];
       if (workingDir) args.push('--cwd', workingDir);
-      if (resume && resumeSessionId) args.push('--native-session-id', resumeSessionId);
+      if (resume && trimmedResumeSessionId) {
+        args.push('--native-session-id', trimmedResumeSessionId);
+        if (forkSession) args.push('--fork-session');
+      }
       if (model?.trim()) args.push('--model', model.trim());
       if (reasoningEffort) args.push('--effort', reasoningEffort);
       args.push('--permission-mode', disableCliBypass ? 'default' : 'yolo');
@@ -194,6 +317,29 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
       return args;
     },
     resumeRequiresCliSessionId: true,
+    checkResumeTargetExists({ cliSessionId, workingDir, dataDir: explicitDataDir, env, scratchMode }) {
+      // Qoder ACP mints its own native session ID (never Botmux's sessionId).
+      // Without a persisted cliSessionId, buildArgs cannot pass --native-session-id.
+      if (!cliSessionId || !cliSessionId.trim()) return false;
+      if (scratchMode) return undefined;
+      return qoderResumeTargetExists({
+        cliSessionId,
+        workingDir,
+        configDir: explicitDataDir,
+        env,
+        scratchMode,
+      });
+    },
+    listResumableSessions({ limit, exclude, env, targetId, workingDir, configDir }) {
+      return discoverQoderSessions({
+        configDir,
+        workingDir,
+        targetId,
+        limit,
+        exclude,
+        env,
+      });
+    },
     buildResumeCommand({ cliSessionId }) {
       if (!cliSessionId) return null;
       // Use `--resume=<id>` because qodercli declares `-r, --resume [id]` as an

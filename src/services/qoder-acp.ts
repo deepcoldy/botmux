@@ -2,6 +2,7 @@ import { spawnOwnedModelProcess } from './constrained-invocation/native-process.
 import { applySessionOwnerEnv } from '../utils/child-env.js';
 import { isNativeReasoningEffort } from './native-reasoning-observation.js';
 import type { CodexReasoningEffort } from './codex-reasoning-effort.js';
+import { ensureQoderGatewayForAcpSession } from '../core/plugins/mcp/gateway-installer.js';
 
 type Json = Record<string, any>;
 
@@ -229,6 +230,11 @@ export interface QoderAcpSessionOptions {
   model?: string;
   /** Initial reasoning effort to apply via `session/set_config_option`. */
   effort?: string;
+  /** When true together with `nativeSessionId`, open the initial ACP connection via
+   *  `session/fork` instead of `session/resume`, minting an independent forked session
+   *  ID without mutating the source session. Cleared after the initial fork succeeds
+   *  so subsequent transparent reconnects resume the forked session. */
+  forkSession?: boolean;
   /** Release an idle ACP child after this many ms.
    *  Defaults to `BOTMUX_QODER_IDLE_RELEASE_MS` or `120_000`; `0` closes after every turn. */
   idleTimeoutMs?: number;
@@ -241,6 +247,8 @@ export interface QoderAcpSessionOptions {
   onReasoningEffort?: (effort: CodexReasoningEffort | null) => void;
   onReplayUpdate?: (update: Json) => void;
   onStderr?: (chunk: string) => void;
+  /** Non-fatal gateway config reconcile warning (e.g. refused symlink path). */
+  onWarning?: (warning: string) => void;
 }
 
 export class QoderAcpRpcError extends Error {
@@ -721,6 +729,7 @@ interface OpenConnectionOptions {
   env: NodeJS.ProcessEnv;
   extraCliArgs: readonly string[];
   nativeSessionId?: string;
+  forkSession?: boolean;
   loadHistory: boolean;
   mcpServers: QoderAcpMcpServer[];
   additionalDirectories?: readonly string[];
@@ -735,6 +744,7 @@ interface OpenConnectionOptions {
   onReplayUpdate?: (update: Json) => void;
   onStderr?: (chunk: string) => void;
   onDisconnected?: () => void;
+  onWarning?: (warning: string) => void;
 }
 
 /** Single owned `qodercli --acp` subprocess holding one initialized ACP connection.
@@ -885,6 +895,19 @@ class QoderAcpConnection {
 
   static async open(opts: OpenConnectionOptions, signal?: AbortSignal): Promise<QoderAcpConnection> {
     signal?.throwIfAborted();
+    // Reconcile the BotMux MCP gateway entry before EVERY native qoder child
+    // spawn. The session releases its idle ACP child (default 120s) and
+    // rebuilds it with session/resume on the next turn (and rebuilds after
+    // transport failures); each fresh child re-reads settings.json, so a
+    // one-shot install before the long-lived runner starts cannot cover an
+    // entry deleted externally or a first install that only warned.
+    const gatewayReport = ensureQoderGatewayForAcpSession(
+      { id: 'qodercli', mcpGateway: { format: 'qoder-json', configPath: '' } },
+      opts.env,
+    );
+    if (gatewayReport?.warning) {
+      try { opts.onWarning?.(gatewayReport.warning); } catch { /* diagnostic observer must not block the turn */ }
+    }
     const conn = new QoderAcpConnection(opts);
     const onOpenAbort = () => conn.fail(new Error('qoder_acp_aborted'));
     signal?.addEventListener('abort', onOpenAbort, { once: true });
@@ -907,7 +930,24 @@ class QoderAcpConnection {
         : undefined;
       conn.canClose = sessionCaps ? (sessionCaps.close === undefined || isObject(sessionCaps.close) || sessionCaps.close === true) : true;
 
-      if (opts.nativeSessionId) {
+      if (opts.nativeSessionId && opts.forkSession) {
+        const sourceSessionId = opts.nativeSessionId;
+        const control = await conn.request('session/fork', {
+          sessionId: sourceSessionId,
+          cwd: opts.cwd,
+          mcpServers: opts.mcpServers,
+        }, conn.requestTimeoutMs, result => {
+          if (typeof result.sessionId === 'string' && result.sessionId.trim() && result.sessionId !== sourceSessionId) {
+            conn.sessionId = result.sessionId;
+            conn.state.sessionId = result.sessionId;
+            conn.drainEarlyUpdates();
+            conn.observeState(result);
+          }
+        });
+        if (typeof control.sessionId !== 'string' || !control.sessionId.trim() || control.sessionId === sourceSessionId) {
+          throw new Error('qoder_acp_fork_invalid');
+        }
+      } else if (opts.nativeSessionId) {
         conn.sessionId = opts.nativeSessionId;
         conn.state.sessionId = opts.nativeSessionId;
         const useLoad = opts.loadHistory === true;
@@ -1729,6 +1769,7 @@ export class QoderAcpSession {
   private readonly closingConnections = new Set<QoderAcpConnection>();
 
   private initialLoadPending: boolean;
+  private forkPending: boolean;
   private nativeSessionId?: string;
   private desiredModeId?: string;
   private desiredModel?: string;
@@ -1754,7 +1795,8 @@ export class QoderAcpSession {
     this.extraCliArgs = opts.extraCliArgs ? [...opts.extraCliArgs] : [];
     this.mcpServers = normalizeQoderAcpMcpServers(opts.mcpServers);
     this.additionalDirectories = opts.additionalDirectories?.length ? [...opts.additionalDirectories] : undefined;
-    this.initialLoadPending = opts.loadHistory === true && !!opts.nativeSessionId;
+    this.initialLoadPending = opts.loadHistory === true && !!opts.nativeSessionId && opts.forkSession !== true;
+    this.forkPending = opts.forkSession === true && !!opts.nativeSessionId;
     this.nativeSessionId = opts.nativeSessionId;
     this.desiredModeId = opts.modeId?.trim() || undefined;
     this.desiredModel = opts.model?.trim() || undefined;
@@ -1980,6 +2022,7 @@ export class QoderAcpSession {
       if (options.switchToFork) {
         this.nativeSessionId = result.sessionId;
         this.initialLoadPending = false;
+        this.forkPending = false;
         this.desiredModeId = undefined;
         this.desiredModel = undefined;
         this.desiredEffort = undefined;
@@ -2047,6 +2090,7 @@ export class QoderAcpSession {
       const clearCurrentIdentity = () => {
         this.nativeSessionId = undefined;
         this.initialLoadPending = false;
+        this.forkPending = false;
         this.publishObservedState(createEmptyObservedState(), true);
       };
       let started = false;
@@ -2122,6 +2166,7 @@ export class QoderAcpSession {
       }), opSignal);
       this.nativeSessionId = sessionId.trim();
       this.initialLoadPending = false;
+      this.forkPending = false;
       this.desiredModeId = undefined;
       this.desiredModel = undefined;
       this.desiredEffort = undefined;
@@ -2230,7 +2275,8 @@ export class QoderAcpSession {
     const opening = new Promise<void>(resolve => { finishOpen = resolve; });
     this.openingPromise = opening;
     this.lastStderr = '';
-    const loadHistory = this.initialLoadPending && !!this.nativeSessionId;
+    const shouldFork = this.forkPending && !!this.nativeSessionId;
+    const loadHistory = !shouldFork && this.initialLoadPending && !!this.nativeSessionId;
     try {
       opened = await QoderAcpConnection.open({
         executable: this.executable,
@@ -2238,6 +2284,7 @@ export class QoderAcpSession {
         env: this.env,
         extraCliArgs: this.extraCliArgs,
         nativeSessionId: this.nativeSessionId,
+        forkSession: shouldFork,
         loadHistory,
         mcpServers: this.mcpServers,
         additionalDirectories: this.additionalDirectories,
@@ -2249,6 +2296,10 @@ export class QoderAcpSession {
         maxFrameBytes: this.maxFrameBytes,
         onSession: sessionId => {
           this.nativeSessionId = sessionId;
+          // Once `session/fork` mints the new session ID, clear `forkPending`
+          // immediately so even a failure during post-fork setMode/setModel/setConfigOption
+          // cannot cause a retry to double-fork the newly created session.
+          if (shouldFork) this.forkPending = false;
           this.opts.onSession?.(sessionId);
         },
         onStateObserved: (state, force) => {
@@ -2263,6 +2314,9 @@ export class QoderAcpSession {
             : combined;
           this.opts.onStderr?.(chunk);
         },
+        onWarning: warning => {
+          try { this.opts.onWarning?.(warning); } catch { /* cosmetic observer */ }
+        },
         onDisconnected: () => {
           if (opened && this.connection === opened) {
             void this.detachAndClose(opened, false);
@@ -2274,6 +2328,8 @@ export class QoderAcpSession {
         throw new Error('qoder_acp_closed');
       }
       this.initialLoadPending = false;
+      this.forkPending = false;
+      this.nativeSessionId = opened.currentSessionId;
       this.connection = opened;
       return opened;
     } finally {

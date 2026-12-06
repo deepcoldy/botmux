@@ -78,7 +78,7 @@ export interface ObserveProbe {
  *  - `windowTokens`: the CLI's own reported window; null when unknown.
  *  - `compactions`: how many times the context was compacted; null = unknown.
  *  - `measuredAt`: epoch ms of the native measurement (or file-mtime bound).
- *  - `source`: 'claude-transcript' | 'codex-rollout' | 'atomcode-index'. */
+ *  - `source`: 'claude-transcript' | 'codex-rollout' | 'atomcode-index' | 'qoder-jsonl'. */
 export interface ObserveContext {
   usedTokens: number;
   windowTokens: number | null;

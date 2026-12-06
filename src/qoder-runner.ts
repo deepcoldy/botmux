@@ -7,9 +7,12 @@ import { writeMinimaxFinal } from './services/minimax-final-control.js';
 import {
   QoderAcpRpcError,
   QoderAcpSession,
+  normalizeQoderAcpMcpServers,
   parseQoderIdleTimeout,
+  type QoderAcpMcpServer,
   type QoderAcpModeId,
   type QoderImagePromptBlock,
+  type QoderMcpServersInput,
   type QoderPromptBlock,
 } from './services/qoder-acp.js';
 import {
@@ -26,6 +29,7 @@ import { isIgnorableStreamError } from './utils/stdio-epipe-guard.js';
 
 const FRAME_PREFIX = '::botmux-qodercli:';
 const MAX_INPUT_FRAME_BYTES = 8 * 1024 * 1024;
+const MAX_MCP_SERVERS_JSON_BYTES = 64 * 1024;
 const VALID_PERMISSION_MODES = new Set<string>(['default', 'acceptEdits', 'auto', 'dontAsk', 'yolo']);
 
 const output = new RunnerControlWriter();
@@ -33,6 +37,7 @@ const values = new Map<string, string>();
 const pluginDirs: string[] = [];
 const addDirs: string[] = [];
 let yoloFlag = false;
+let forkSessionFlag = false;
 
 // CLI dispatch keeps the hidden token in argv when re-execing a standalone binary.
 const argOffset = process.argv[2] === '__qoder-runner' ? 3 : 2;
@@ -40,6 +45,11 @@ for (let i = argOffset; i < process.argv.length; ) {
   const key = process.argv[i];
   if (key === '--yolo') {
     yoloFlag = true;
+    i += 1;
+    continue;
+  }
+  if (key === '--fork-session') {
+    forkSessionFlag = true;
     i += 1;
     continue;
   }
@@ -69,6 +79,7 @@ for (let i = argOffset; i < process.argv.length; ) {
     '--append-system-prompt',
     '--turn-timeout-ms',
     '--idle-timeout-ms',
+    '--mcp-servers-json',
   ].includes(key)) {
     output.error('Invalid qoder runner arguments\n');
     process.exit(2);
@@ -99,6 +110,39 @@ if (!executable || !VALID_PERMISSION_MODES.has(permissionMode)) {
   output.error('qoder runner: missing --qoder-bin or invalid --permission-mode\n');
   process.exit(2);
 }
+if (forkSessionFlag && !values.get('--native-session-id')?.trim()) {
+  output.error('qoder runner: --fork-session requires --native-session-id\n');
+  process.exit(2);
+}
+
+const rawMcpServersJson = values.get('--mcp-servers-json') ?? process.env.BOTMUX_QODER_MCP_SERVERS_JSON;
+// Scrub immediately so no helper or child process in this runner can inherit dynamic MCP secrets.
+delete process.env.BOTMUX_QODER_MCP_SERVERS_JSON;
+let mcpServers: QoderAcpMcpServer[] | undefined;
+if (rawMcpServersJson !== undefined && rawMcpServersJson.trim() !== '') {
+  if (Buffer.byteLength(rawMcpServersJson, 'utf8') > MAX_MCP_SERVERS_JSON_BYTES) {
+    output.error('qoder runner: --mcp-servers-json exceeds limit\n');
+    process.exit(2);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawMcpServersJson);
+  } catch {
+    // Do not echo SyntaxError.message: V8/Bun include raw JSON snippets that may contain headers/tokens.
+    output.error('qoder runner: invalid --mcp-servers-json (invalid JSON)\n');
+    process.exit(2);
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    output.error('qoder runner: invalid --mcp-servers-json (expected JSON object or array)\n');
+    process.exit(2);
+  }
+  try {
+    mcpServers = normalizeQoderAcpMcpServers(parsed as QoderMcpServersInput);
+  } catch (err) {
+    output.error(`qoder runner: invalid --mcp-servers-json (${err instanceof Error ? err.message : String(err)})\n`);
+    process.exit(2);
+  }
+}
 
 const cwd = resolve(values.get('--cwd') ?? process.cwd());
 const rawConfigDir = values.get('--config-dir')?.trim();
@@ -109,6 +153,8 @@ const nativeEnv: NodeJS.ProcessEnv = {
   ...process.env,
   ...(configDir ? { QODER_CONFIG_DIR: configDir } : {}),
 };
+// Keep dynamic MCP server configs (which may hold headers/tokens) out of the child's ambient env.
+delete nativeEnv.BOTMUX_QODER_MCP_SERVERS_JSON;
 
 const extraCliArgs: string[] = [];
 if (configDir) extraCliArgs.push('--config-dir', configDir);
@@ -127,7 +173,7 @@ function emitProgramStatus(state: 'idle' | 'working'): void {
   output.programStatus(state, 'qodercli');
 }
 
-let nativeSessionId = values.get('--native-session-id');
+let nativeSessionId = values.get('--native-session-id')?.trim() || undefined;
 let observedModeId: string | undefined;
 let hasPublishedReasoningEffort = false;
 let lastPublishedReasoningEffort: string | null | undefined;
@@ -155,8 +201,11 @@ const session = new QoderAcpSession({
   cwd,
   env: nativeEnv,
   extraCliArgs,
+  ...(mcpServers?.length ? { mcpServers } : {}),
   additionalDirectories: addDirs.length > 0 ? addDirs : undefined,
   nativeSessionId,
+  // #4356 的 fork 会话标志与 #4358 的启动模型别名解析/effort 校验同时保留。
+  forkSession: forkSessionFlag,
   model: initialModel,
   effort: initialEffort,
   modeId: permissionMode,
@@ -195,6 +244,11 @@ const session = new QoderAcpSession({
   onReasoningEffort(reasoningEffort) {
     publishReasoningEffort(reasoningEffort);
   },
+  onWarning(warning) {
+    // Non-fatal gateway reconcile diagnostic (the turn still runs; the
+    // gateway entry may be absent, e.g. a refused symlink path).
+    output.error(`[mcp-gateway] WARN ${warning}\n`);
+  },
 });
 
 interface QueuedTurn {
@@ -215,6 +269,8 @@ interface DeferredQoderConfig {
 let active: AbortController | undefined;
 let activeBudget: MinimaxTurnBudget | undefined;
 let activeInterrupted = false;
+let startupForkPending = forkSessionFlag;
+let startupForkAbort: AbortController | undefined;
 let closing = false;
 let shutdownExiting = false;
 let processing = false;
@@ -277,7 +333,7 @@ function buildTurnPromptBlocks(turn: QueuedTurn): { content?: string; prompt?: Q
 
 /** Process queued framed turns sequentially on the persistent ACP session. */
 async function drain(): Promise<void> {
-  if (processing || closing) return;
+  if (processing || closing || startupForkPending) return;
   processing = true;
   let emittedWorking = false;
   try {
@@ -995,8 +1051,9 @@ function receiveLine(line: string): void {
 function close(): void {
   closing = true;
   queue.length = 0;
+  startupForkAbort?.abort('closing');
   active?.abort('closing');
-  if (!processing) finalizeShutdown();
+  if (!processing && !startupForkPending) finalizeShutdown();
 }
 
 // Swallow broken-pipe / closed-PTY writes (EPIPE/EIO) and enter graceful shutdown.
@@ -1078,7 +1135,53 @@ process.stdin.on('data', (data: string) => {
 process.stdin.on('end', close);
 process.stdin.resume();
 
-if (nativeSessionId) output.marker('thread', { threadId: nativeSessionId });
-output.line('Qoder CLI runner ready (qodercli ACP).');
-prompt();
-emitProgramStatus('idle');
+if (forkSessionFlag) {
+  const sourceSessionId = nativeSessionId!;
+  const forkTimeoutMs = timeoutMs !== undefined ? Math.min(timeoutMs, 30_000) : 30_000;
+  const controller = new AbortController();
+  startupForkAbort = controller;
+  const forkTimer = setTimeout(() => controller.abort('fork_timeout'), forkTimeoutMs);
+  forkTimer.unref?.();
+  void session.open(controller.signal).then(() => {
+    clearTimeout(forkTimer);
+    startupForkAbort = undefined;
+    startupForkPending = false;
+    if (closing) {
+      finalizeShutdown();
+      return;
+    }
+    if (!session.sessionId || session.sessionId === sourceSessionId) {
+      output.error('qoder runner: session fork did not return a new session ID\n');
+      closing = true;
+      shutdownExiting = true;
+      queue.length = 0;
+      void session.close(false).finally(() => process.exit(1));
+      return;
+    }
+    output.line('Qoder CLI runner ready (qodercli ACP).');
+    prompt();
+    emitProgramStatus('idle');
+    if (queue.length > 0) void drain();
+  }, (error) => {
+    clearTimeout(forkTimer);
+    startupForkAbort = undefined;
+    startupForkPending = false;
+    if (closing) {
+      finalizeShutdown();
+      return;
+    }
+    const detail = controller.signal.reason === 'fork_timeout'
+      ? `timed out after ${forkTimeoutMs}ms`
+      : (error instanceof Error ? error.message : String(error)).slice(0, 4096);
+    output.error(`qoder runner: session fork failed: ${detail}\n`);
+    closing = true;
+    shutdownExiting = true;
+    queue.length = 0;
+    void session.close(false).finally(() => process.exit(1));
+  });
+} else {
+  if (nativeSessionId) output.marker('thread', { threadId: nativeSessionId });
+  output.line('Qoder CLI runner ready (qodercli ACP).');
+  prompt();
+  emitProgramStatus('idle');
+}
