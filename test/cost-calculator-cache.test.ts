@@ -823,6 +823,66 @@ describe('readSessionTokenUsageFile caching', () => {
     }
   });
 
+  it('keeps serving the retained tail on throttled non-fresh reads while model recovery is pending', () => {
+    // P2-2: under a persistent back-scan failure the pending marker must not
+    // cancel the 15s reparse throttle for ordinary non-fresh dashboard reads.
+    // Those keep the retained tail with zero readSync; only fresh reads or a
+    // call past the bounded retry interval re-run the 32MiB widen.
+    const p = join(dir, 'codex-eio-persistent-throttle.jsonl');
+    const finalSize = MAX_USAGE_TRANSCRIPT_BYTES + 8 * 1024 * 1024;
+    writeFileSync(p, '');
+    truncateSync(p, finalSize - 6 * 1024 * 1024);
+    appendFileSync(p, `\n${codexModelLine('old-model')}\n${codexModelLine('current-model')}\n`);
+    appendFileSync(p, Buffer.alloc(finalSize - fileSize(p), 0x20));
+    appendFileSync(p, `\n${codexCountLine(500, 60, 200, { used: 240, window: 1_000 })}\n`);
+    vi.spyOn(transcriptResolver, 'resolveSessionTranscriptPath').mockReturnValue({ path: p } as any);
+
+    const tailBase = fileSize(p) - CODEX_USAGE_TRANSCRIPT_TAIL_BYTES;
+    const fsReadSync = vi.mocked(readSync);
+    const originalReadSync = fsReadSync.getMockImplementation() as unknown as (
+      fd: number, buffer: Buffer, offset: number, length: number, position: number | null,
+    ) => number;
+    const backscanWarns = () => vi.mocked(logger.warn).mock.calls
+      .filter(call => String(call[0]).includes('back-scan failed')).length;
+    // Persistent fault: every widened-region data read fails for the whole test.
+    fsReadSync.mockImplementation(((fd: number, buffer: Buffer, offset: number, length: number, position: number | null) => {
+      if (length > 1 && typeof position === 'number' && position < tailBase) {
+        const error = new Error('persistent simulated EIO in back-scan region') as NodeJS.ErrnoException;
+        error.code = 'EIO';
+        throw error;
+      }
+      return originalReadSync(fd, buffer, offset, length, position);
+    }) as typeof readSync);
+    try {
+      const first = getSessionUsageSnapshot({ cliId: 'codex', sessionId: 'bot', fresh: true });
+      expect(first.tokens).toMatchObject({ in: 500, out: 60, cacheReadTokens: 200 });
+      expect(first.tokens?.model).toBeFalsy();
+      expect(backscanWarns()).toBe(1);
+
+      // Two ordinary non-fresh unchanged reads inside the throttle window:
+      // served from the flagged cache, no transcript reads, no extra warn.
+      vi.mocked(readSync).mockClear();
+      const throttled1 = getSessionUsageSnapshot({ cliId: 'codex', sessionId: 'bot' });
+      expect(throttled1.tokens).toMatchObject({ in: 500 });
+      expect(requestedBytes()).toBe(0);
+      const throttled2 = getSessionUsageSnapshot({ cliId: 'codex', sessionId: 'bot' });
+      expect(throttled2.tokens).toMatchObject({ in: 500 });
+      expect(requestedBytes()).toBe(0);
+      expect(backscanWarns()).toBe(1);
+
+      // Past the bounded retry interval, a non-fresh read retries the widen
+      // (fails again under the persistent fault and re-flags the entry).
+      now += 20_000;
+      vi.mocked(readSync).mockClear();
+      const retry = getSessionUsageSnapshot({ cliId: 'codex', sessionId: 'bot' });
+      expect(retry.tokens).toMatchObject({ in: 500 });
+      expect(requestedBytes()).toBeGreaterThan(0);
+      expect(backscanWarns()).toBe(2);
+    } finally {
+      fsReadSync.mockImplementation(originalReadSync as typeof readSync);
+    }
+  });
+
   it('widens to recover the model when the cached read had one but the tail window does not', () => {
     // Model rides on turn_context lines. Warm read captured a model, so the
     // session is known to carry one; when a >4MiB burst pushes it (and the last

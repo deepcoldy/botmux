@@ -57,6 +57,11 @@ export interface SessionTokenUsage extends SessionCost, SessionTokenUsageSnapsho
   /** Cumulative native execution-model attribution (when the CLI exposes it). */
   models?: ModelTokenUsage[];
   nativeCheckpoint?: string;
+  /** True when the model dimension is degraded because the bounded Codex/TraeX
+   *  model back-scan failed with a read error and only the tail usage was
+   *  kept. The ledger boundary withholds the positive delta while this is set;
+   *  the next fresh read retries recovery. Internal signal, not persisted. */
+  modelRecoveryIncomplete?: boolean;
 }
 
 /** Latest Context Usage reported by the Agent CLI. A missing window means the
@@ -1286,6 +1291,7 @@ function readCodexTokenAggregateCached(
     return { agg: previewAgg, result };
   }
   const result = finalizeTokenUsage(previewAgg);
+  if (result && cacheModelRecoveryIncomplete) result.modelRecoveryIncomplete = true;
   const canReadIncrementally = aggregateHasCodexUsage(previewAgg);
   cacheUsageRead(key, fdStat, {
     offset: nextOffset,
@@ -1336,10 +1342,16 @@ function readSessionTokenAggregateCached(
   if (cached && cached.dev === st.dev && cached.ino === st.ino) {
     const unchanged = cached.mtimeMs === st.mtimeMs && cached.ctimeMs === st.ctimeMs && cached.size === st.size;
     const throttled = !opts?.fresh && now - cached.parsedAtMs < USAGE_REPARSE_MIN_INTERVAL_MS;
-    // A model-recovery-degraded entry is not a complete parse: even an
-    // unchanged/throttled hit must fall through and retry the bounded widen.
-    if ((unchanged || throttled) && cached.modelRecoveryIncomplete !== true) {
-      return { agg: cached.previewAgg, result: cached.result };
+    if (unchanged || throttled) {
+      const recoveryPending = cached.modelRecoveryIncomplete === true;
+      // A degraded model-recovery entry retries immediately for fresh callers
+      // (turn-boundary ledger writes) and after the bounded reparse interval.
+      // Ordinary non-fresh reads inside the throttle window keep serving the
+      // retained tail instead of re-running the multi-MiB back-scan on every
+      // dashboard refresh under a persistent read failure.
+      if (!recoveryPending || throttled) {
+        return { agg: cached.previewAgg, result: cached.result };
+      }
     }
   }
 

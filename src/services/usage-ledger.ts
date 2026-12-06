@@ -669,9 +669,19 @@ function ledgerArgsForDaemonSession(ds: DaemonSession): Omit<RecordSessionUsageA
     larkAppId: ds.larkAppId ?? s.larkAppId,
     fresh: true,
   }, true);
+  // A Codex/TraeX read whose model recovery is still incomplete (the bounded
+  // model back-scan hit a read error and only the tail usage was kept) must
+  // not persist a model-less positive delta: the checkpoint/token dedup below
+  // would return null on the next call and never correct the attribution.
+  // Withhold this ledger cycle exactly like an unreadable transcript; the
+  // cache marker makes the next fresh turn-boundary read retry the widen, and
+  // the cumulative totals are recorded once the model is recovered.
+  if (usage?.modelRecoveryIncomplete) {
+    logger.warn(`usage-ledger: withholding model-incomplete delta for session ${s.sessionId}; retry on the next fresh read`);
+  }
   return {
     sessionId: s.sessionId,
-    usage,
+    usage: usage?.modelRecoveryIncomplete ? null : usage,
     larkAppId: ds.larkAppId ?? s.larkAppId,
     cliId: s.cliId,
     cliSessionId: ledgerCliSessionId(s),

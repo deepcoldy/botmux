@@ -1,7 +1,15 @@
+import './helpers/require-fenced-data-dir.js';
 import { describe, it, expect, vi } from 'vitest';
-import { mkdtempSync, appendFileSync, writeFileSync, readdirSync, readFileSync, rmSync, truncateSync, statSync } from 'node:fs';
+import { mkdtempSync, appendFileSync, writeFileSync, readdirSync, readFileSync, rmSync, truncateSync, statSync, readSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+
+vi.mock('node:fs', () => {
+  // Wrap readSync so a test can inject a one-shot EIO into the reader's
+  // back-scan; every other fs function stays the real implementation.
+  const original = require('node:fs') as typeof import('node:fs');
+  return { ...original, readSync: vi.fn(original.readSync) };
+});
 
 const paths = vi.hoisted(() => ({ rollout: '', segments: [] as string[] }));
 vi.mock('../src/services/transcript-resolver.js', () => ({
@@ -11,10 +19,75 @@ vi.mock('../src/services/transcript-resolver.js', () => ({
   __resetTranscriptResolverCacheForTest: () => {},
   kimiEnvForBot: () => ({}),
 }));
-import { getSessionTokenUsage, MAX_USAGE_TRANSCRIPT_BYTES, __resetSessionUsageCachesForTest } from '../src/core/cost-calculator.js';
+import { getSessionTokenUsage, MAX_USAGE_TRANSCRIPT_BYTES, CODEX_USAGE_TRANSCRIPT_TAIL_BYTES, __resetSessionUsageCachesForTest } from '../src/core/cost-calculator.js';
 import { recordSessionUsage, recordUsageForDaemonSession, reconcileUsageForDaemonSession, __resetUsageLedgerMemoryForTest } from '../src/services/usage-ledger.js';
 
+function readLedgerRecords(ledgerDir: string): any[] {
+  if (!existsSync(ledgerDir)) return [];
+  return readdirSync(ledgerDir).filter(name => name.endsWith('.jsonl'))
+    .flatMap(name => readFileSync(join(ledgerDir, name), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)));
+}
+
 describe('native rollout to restored ledger', () => {
+  it('withholds a model-less positive delta while model recovery is incomplete, then records the recovered model', () => {
+    // P2-1 sequence: a one-shot EIO on the model back-scan makes the first
+    // ledger read degrade to tail usage with an empty model. The ledger
+    // boundary must NOT persist that model-less positive delta (later
+    // checkpoint dedup would never correct it); the next fresh call retries
+    // recovery and writes exactly one correctly-attributed record.
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'recovery-eio-ledger-'));
+    const fsReadSync = vi.mocked(readSync);
+    const originalReadSync = fsReadSync.getMockImplementation() as unknown as (
+      fd: number, buffer: Buffer, offset: number, length: number, position: number | null,
+    ) => number;
+    let eioRemaining = 1;
+    try {
+      paths.rollout = join(root, 'rollout.jsonl');
+      const size = MAX_USAGE_TRANSCRIPT_BYTES + 8 * 1024 * 1024;
+      writeFileSync(paths.rollout, '');
+      truncateSync(paths.rollout, size - 6 * 1024 * 1024);
+      appendFileSync(paths.rollout, '\n' + JSON.stringify({ type: 'turn_context', payload: { model: 'native-model' } }) + '\n');
+      appendFileSync(paths.rollout, Buffer.alloc(size - statSync(paths.rollout).size, 0x20));
+      appendFileSync(paths.rollout, '\n' + JSON.stringify({ type: 'event_msg', timestamp: '2026-01-01T12:00:00Z',
+        payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 500, output_tokens: 60, cached_input_tokens: 200 },
+          last_token_usage: { total_tokens: 240 }, model_context_window: 1_000 } } }) + '\n');
+      const tailBase = statSync(paths.rollout).size - CODEX_USAGE_TRANSCRIPT_TAIL_BYTES;
+      fsReadSync.mockImplementation(((fd: number, buffer: Buffer, offset: number, length: number, position: number | null) => {
+        if (eioRemaining > 0 && length > 1 && typeof position === 'number' && position < tailBase) {
+          eioRemaining -= 1;
+          const error = new Error('simulated one-shot EIO in back-scan region') as NodeJS.ErrnoException;
+          error.code = 'EIO';
+          throw error;
+        }
+        return originalReadSync(fd, buffer, offset, length, position);
+      }) as typeof readSync);
+
+      const ledgerDir = join(root, 'ledger');
+      const ds = { session: { sessionId: 'cold-model-eio-ledger', cliId: 'codex', cliSessionId: 'native' } } as any;
+
+      const first = recordUsageForDaemonSession(ds, { ledgerDir });
+      expect(first).toBeNull();
+      expect(readLedgerRecords(ledgerDir)).toHaveLength(0);
+      expect(eioRemaining).toBe(0);
+
+      // Fault cleared: the next fresh ledger call retries model recovery.
+      const second = recordUsageForDaemonSession(ds, { ledgerDir });
+      expect(second).toMatchObject({ model: 'native-model', inputTokens: 300, cacheReadTokens: 200, outputTokens: 60 });
+      const records = readLedgerRecords(ledgerDir);
+      expect(records).toHaveLength(1);
+      expect(records[0].model).toBe('native-model');
+
+      // Checkpoint dedup on the unchanged transcript adds no further record.
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toBeNull();
+      expect(readLedgerRecords(ledgerDir)).toHaveLength(1);
+    } finally {
+      fsReadSync.mockImplementation(originalReadSync as typeof readSync);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('writes the native model once after a cold oversized rollout read', () => {
     __resetUsageLedgerMemoryForTest();
     __resetSessionUsageCachesForTest();
