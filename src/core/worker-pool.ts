@@ -12310,15 +12310,25 @@ export function requestSessionRestart(
   const start: { failure?: { error: unknown } } = {};
   const cwdMove = opts.updateWorkingDir ? { updateWorkingDir: opts.updateWorkingDir } : {};
   let settingAttempt: string | undefined;
-  const restartObserver: RestartObserver = opts.topicEffort ? {
+  // Wrap every caller's observer so per-attempt readiness snapshots and the
+  // topic-effort readiness entry are reclaimed on ANY terminal notification
+  // (succeeded/failed/timed_out/cancelled, including the joinable uncertain
+  // timeout that still emits 'timed_out'). Without this, an attempt that
+  // times out with no restart_result would leak its untouchedRestartReadiness
+  // entry for the daemon's lifetime (R22 review P2-2).
+  const restartObserver: RestartObserver = {
     source: observer.source,
     notify: async (status, attemptId) => {
-      if (status !== 'in_progress' && topicEffortRestartReadiness.get(ds.session.sessionId)?.attemptId === settingAttempt) {
-        topicEffortRestartReadiness.delete(ds.session.sessionId);
+      if (status !== 'in_progress') {
+        untouchedRestartReadiness.delete(attemptId);
+        if (opts.topicEffort
+          && topicEffortRestartReadiness.get(ds.session.sessionId)?.attemptId === settingAttempt) {
+          topicEffortRestartReadiness.delete(ds.session.sessionId);
+        }
       }
       await observer.notify(status, attemptId);
     },
-  } : observer;
+  };
   const result = restartCoordinator.request(ds.session.sessionId, restartObserver, attemptId => {
     settingAttempt = attemptId;
     const execute = (): void => {

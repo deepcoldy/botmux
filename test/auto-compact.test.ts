@@ -1210,6 +1210,21 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     expect(h.coordinator.abortRestartHold('s2', 1)).toBe(true);
   });
 
+  it('episode-less daemon choke does not overwrite an active worker-owned upgrade hold (R22 review 6210887155 P2-1)', () => {
+    const h = makeTeardownHarness();
+    // Worker-owned Codex upgrade hold with its episode token and settled edge.
+    h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade', 1, 'settled', 7);
+    // A daemon choke for another restart arrives without an episode.
+    h.coordinator.holdArm('s1', 'restart-begin:slash', 1, 'prompt_ready');
+    // The worker upgrade hold survives: the daemon pre-effect abort must not
+    // clear it (the choke must not have converted it into an await hold).
+    expect(h.coordinator.abortRestartHold('s1', 1)).toBe(false);
+    h.coordinator.observe(h.observation); // upgrade window still blocks
+    expect(vi.getTimerCount()).toBe(1); // hold TTL backstop only
+    // The worker's own settled edge still releases the upgrade protection.
+    expect(h.coordinator.releaseArmHold('s1', 'settled', 1, 7)).toBe(true);
+  });
+
   it('TTL replay rebuilds threshold/percent from live readers after config change (R20 review 6210768219 P2-3)', () => {
     const h = makeTeardownHarness();
     let threshold = 90;
@@ -1771,6 +1786,9 @@ describe('auto-compact unattended worker write gate', () => {
     expect(daemon).toContain('autoCompactCoordinator.settleAwaitingRestartHold(');
     expect(workerPool).toContain('onSessionRestartSucceeded?: (');
     expect(workerPool).toContain('callbacks?.onSessionRestartSucceeded?.(');
+    // R23: per-attempt readiness snapshots are reclaimed on every terminal
+    // observer notification (timeout included) to avoid a daemon-lifetime leak.
+    expect(workerPool).toContain("Wrap every caller's observer so per-attempt readiness snapshots");
     expect(workerPool).toContain('untouchedRestartReadiness');
     expect(workerPool).toContain('untouchedRestartReadiness.set(attemptId, { workerReady: !!ds.workerReady, cliReady: !!ds.cliReady })');
     expect(daemon).toContain('reclassifyHoldForRecovery(');

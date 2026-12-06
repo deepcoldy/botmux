@@ -559,6 +559,22 @@ export class AutoCompactCoordinator {
     }
     if (state.holdTtlTimer) clearTimeout(state.holdTtlTimer);
     state.attempt = 0;
+    // R23 P2-1: an episode-LESS daemon choke begin (e.g. a /restart requested
+    // while a worker-owned episode hold — an in-flight Codex upgrade with its
+    // own token and settled edge — is active) must not replace that worker
+    // hold with an await choke. The overlapping restart is folded/joined to
+    // the worker episode; the worker hold keeps ownership and is released by
+    // its own ready/settled edge (or the correlated success seam). Refresh
+    // the backstop window only.
+    const incomingWorkerBegin = isWorkerEmittedRestartBeginReason(reason);
+    const existingWorkerOwned = existingHold?.awaitWorkerEpisode === false
+      && existingHold.episodeToken !== undefined;
+    if (episodeToken === undefined && !incomingWorkerBegin && existingWorkerOwned) {
+      state.holdTtlTimer = setTimeout(() => this.onHoldTtlExpired(sessionId), AUTO_COMPACT_RESTART_HOLD_MAX_MS);
+      state.holdTtlTimer?.unref?.();
+      this.states.set(sessionId, state);
+      return;
+    }
     // The identity of one restart episode is the composite (owner worker
     // generation, worker-local episode token): episode counters are per worker
     // process and restart from 0 on a cold refork, so the same numeric token
