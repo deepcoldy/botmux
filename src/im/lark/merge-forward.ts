@@ -6,6 +6,7 @@ import {
   unwrapUserDslContent,
   cardContentHasUpgradeFallback,
   isPureCardUpgradeFallback,
+  cardLinkUrl,
   type MessageResource,
 } from './message-parser.js';
 import { renderForwardedXml, type ForwardedNode } from './forwarded-renderer.js';
@@ -26,17 +27,21 @@ export function describeAxiosErr(err: any): string {
  * Build a tree of ForwardedNode + collect attachment resources from a
  * merge_forward message. Lark's im.v1.message.get returns ALL descendants
  * in one shot via the `items` array, each with `upper_message_id` pointing
- * to its parent — so we make exactly one API call per top-level expand and
- * walk the tree purely in memory. Recursing per nested merge_forward via
- * separate API calls fails (Lark 230002 "Bot/User can NOT be out of the chat")
- * because the bot may be in the outer chat but not in the original chat the
- * nested merge_forward came from. The single-call design sidesteps that.
+ * to its parent — so we walk the tree purely in memory. Recursing per nested
+ * merge_forward via separate API calls fails (Lark 230002 "Bot/User can NOT
+ * be out of the chat") because the bot may be in the outer chat but not in the
+ * original chat the nested merge_forward came from. The parent-fetch design
+ * sidesteps that.
  */
 /**
- * Fetch and recover all items for a `merge_forward` message in a single parent
- * `im.v1.message.get` call (with fallback from `userCardContent:true` to `false`
- * plus per-sub interactive card recovery). Shared between XML prompt rendering
- * (`buildForwardedTree`) and the Dashboard structured session-history viewer.
+ * Fetch and recover all items for a `merge_forward` message from at most two
+ * representations of the SAME parent `im.v1.message.get` call:
+ *   - `userCardContent:true` (Format B: structured card bodies, no card_link)
+ *   - `userCardContent:false` (Format A: simplified bodies that DO carry the
+ *     root `card_link` article URL)
+ * plus fallback from true to false and per-sub interactive card recovery.
+ * Shared between XML prompt rendering (`buildForwardedTree`) and the Dashboard
+ * structured session-history viewer.
  */
 export async function fetchMergeForwardItems(
   larkAppId: string,
@@ -45,19 +50,50 @@ export async function fetchMergeForwardItems(
 ): Promise<any[]> {
   let detail: any = Array.isArray(initialDetail?.items)
     && initialDetail.items.some(item => item?.message_id === rootMessageId) ? initialDetail : undefined;
+  let detailIsFormatA = false;
   if (!detail) try {
     detail = await getMessageDetail(larkAppId, rootMessageId, { userCardContent: true });
   } catch (err) {
     logger.debug(`[merge_forward] userCardContent:true failed for ${rootMessageId}, falling back to false: ${describeAxiosErr(err)}`);
     detail = await getMessageDetail(larkAppId, rootMessageId, { userCardContent: false });
+    detailIsFormatA = true;
   }
   const allItems: any[] = (detail?.items ?? []).map((item: any) => ({ ...item,
     ...(item.body ? { body: { ...item.body } } : {}) }));
+  const interactiveItems = allItems.filter((m: any) => m?.msg_type === 'interactive');
+
+  // card_link is only exposed by Format A. Capture links already present in the
+  // primary representation (the false fallback, or a caller-supplied
+  // initialDetail) BEFORE per-sub recovery overwrites a body with Format B.
+  const priorCardLinks = new Map<string, unknown>();
+  for (const m of interactiveItems) {
+    const link = cardLinkOf(m.body?.content);
+    if (link && typeof m.message_id === 'string') priorCardLinks.set(m.message_id, link);
+  }
+
+  // Format B succeeded but drops card_link, so read the SAME parent once more in
+  // Format A (read-only) and remember only the matching children's card_link.
+  // Text-only forwards skip this (no interactive child needs the field), and
+  // the false fallback above already was Format A, so it never fetches twice.
+  let formatACardLinks: Map<string, unknown> | undefined;
+  if (!detailIsFormatA && interactiveItems.some((m: any) => !cardLinkOf(m.body?.content))) {
+    try {
+      const formatADetail = await getMessageDetail(larkAppId, rootMessageId, { userCardContent: false });
+      formatACardLinks = new Map<string, unknown>();
+      for (const item of formatADetail?.items ?? []) {
+        if (item?.msg_type !== 'interactive' || typeof item.message_id !== 'string') continue;
+        const link = cardLinkOf(item.body?.content);
+        if (link) formatACardLinks.set(item.message_id, link);
+      }
+    } catch (err) {
+      logger.debug(`[merge_forward] card_link parent read failed for ${rootMessageId}: ${describeAxiosErr(err)}`);
+    }
+  }
 
   await Promise.all(
-    allItems
-      .filter(m => m?.msg_type === 'interactive' && cardContentHasUpgradeFallback(m.body?.content ?? ''))
-      .map(async m => {
+    interactiveItems
+      .filter((m: any) => cardContentHasUpgradeFallback(m.body?.content ?? ''))
+      .map(async (m: any) => {
         try {
           const real = await getMessageDetail(larkAppId, m.message_id, { userCardContent: true });
           const content = real?.items?.[0]?.body?.content;
@@ -70,7 +106,46 @@ export async function fetchMergeForwardItems(
       }),
   );
 
+  // Attach the exact card_link field to the cloned Format B child JSON, keeping
+  // B's body/images. This runs after per-sub recovery so a replacement body
+  // that lost the field keeps the link captured earlier.
+  for (const m of interactiveItems) {
+    const link = formatACardLinks?.get(m.message_id) ?? priorCardLinks.get(m.message_id);
+    if (!link) continue;
+    const content = withCardLink(m.body?.content, link);
+    if (content !== undefined) m.body = { ...(m.body ?? {}), content };
+  }
+
   return allItems;
+}
+
+/** Parse a card body into its JSON object, or undefined for non-card content. */
+function cardObject(content: unknown): Record<string, any> | undefined {
+  if (typeof content !== 'string' || !content.trimStart().startsWith('{')) return undefined;
+  try {
+    const card = JSON.parse(content);
+    return card && typeof card === 'object' && !Array.isArray(card) ? card : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Read the root card_link object without scanning arbitrary element JSON.
+ *  Only an object with at least one usable endpoint URL counts as an existing
+ *  link — empty placeholders must not suppress the Format A recovery read. */
+function cardLinkOf(content: unknown): Record<string, any> | undefined {
+  const link = cardObject(content)?.card_link;
+  if (!link || typeof link !== 'object' || Array.isArray(link)) return undefined;
+  return cardLinkUrl(link) ? link : undefined;
+}
+
+/** Return the card JSON with `link` attached, or undefined when nothing needs
+ *  to change (unparseable body, or it already carries a usable card_link).
+ *  Empty/malformed placeholders may be replaced; a valid B link never is. */
+function withCardLink(content: unknown, link: unknown): string | undefined {
+  const card = cardObject(content);
+  if (!card || cardLinkUrl(card.card_link) || !cardLinkUrl(link)) return undefined;
+  return JSON.stringify({ ...card, card_link: link });
 }
 
 export async function buildForwardedTree(

@@ -1759,6 +1759,69 @@ describe('mergeCardText', () => {
       '[卡片: 进度]\n[标签: 需要你]\n[标签: 进行中]\n正文',
     );
   });
+
+  it('preserves a card_link only A renders, as exact field metadata', () => {
+    const link = 'https://example.invalid/a?id=1&tt_from=synthetic';
+    const textA = `[卡片: 示例文章标题]\n[卡片链接: ${link}]`;
+    const textB = '[卡片: 示例文章标题]\n文章导语';
+    expect(mergeCardText(textA, textB)).toBe(
+      `[卡片: 示例文章标题]\n[卡片链接: ${link}]\n文章导语`,
+    );
+  });
+
+  it('dedupes an identical card_link and never unions arbitrary A links', () => {
+    const link = 'https://example.invalid/a?id=1';
+    const textB = `[卡片: 示例文章标题]\n[卡片链接: ${link}]\n文章导语`;
+    const textA = `[卡片: 示例文章标题]\n[卡片链接: ${link}]\n详情(https://example.invalid/other)`;
+    const merged = mergeCardText(textA, textB);
+    expect(merged.match(/\[卡片链接:/g)).toHaveLength(1);
+    expect(merged).not.toContain('example.invalid/other');
+  });
+});
+
+// ─── card_link: shared card renderer ───────────────────────────────────────
+
+describe('card_link rendering', () => {
+  it('renders the exact top-level card_link URL with its query intact', () => {
+    const card = {
+      title: '示例文章标题',
+      card_link: {
+        url: 'https://example.invalid/article/1?app=synthetic&tt_from=synthetic',
+        android_url: '', ios_url: '', pc_url: '',
+      },
+      elements: [],
+    };
+    expect(extractCardContent(JSON.stringify(card))).toBe(
+      '[卡片: 示例文章标题]\n[卡片链接: https://example.invalid/article/1?app=synthetic&tt_from=synthetic]',
+    );
+  });
+
+  it.each([
+    ['pc_url', 'https://pc.example.invalid/a?x=1'],
+    ['android_url', 'https://android.example.invalid/a?x=2'],
+    ['ios_url', 'https://ios.example.invalid/a?x=3'],
+  ] as const)('falls back to the first non-empty %s when url is empty', (field, url) => {
+    const card_link = { url: '', pc_url: '', android_url: '', ios_url: '', [field]: url };
+    const card = { title: '示例文章标题', card_link, elements: [] };
+    expect(extractCardContent(JSON.stringify(card))).toContain(`[卡片链接: ${url}]`);
+  });
+
+  it('prefers url over a non-empty pc_url', () => {
+    const card = {
+      card_link: { url: 'https://example.invalid/url', pc_url: 'https://example.invalid/pc', android_url: '', ios_url: '' },
+      elements: [],
+    };
+    const out = extractCardContent(JSON.stringify(card));
+    expect(out).toContain('[卡片链接: https://example.invalid/url]');
+    expect(out).not.toContain('example.invalid/pc');
+  });
+
+  it('does not treat arbitrary card URLs as card_link metadata', () => {
+    const card = { elements: [[{ tag: 'a', text: '详情', href: 'https://example.invalid/body-link' }]] };
+    const out = extractCardContent(JSON.stringify(card));
+    expect(out).toContain('详情(https://example.invalid/body-link)');
+    expect(out).not.toContain('[卡片链接:');
+  });
 });
 
 describe('resolved card text sentinel', () => {
