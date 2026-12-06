@@ -113,6 +113,13 @@ interface AsyncReclaimIdleWorkersOptions extends ReclaimIdleWorkersOptions {
 export interface IdleWorkerSweepResult {
   sessionId: string;
   reason: string;
+  /**
+   * Worker generation of the suspended worker at suspension time. Consumers
+   * that key per-session teardown (e.g. the auto-compact coordinator) match
+   * it against the arming generation so a replacement that took over during
+   * the sweep's post-await window is not torn down by the stale result.
+   */
+  workerGeneration?: number;
 }
 
 export interface IdleSuspendCandidate {
@@ -891,8 +898,16 @@ export async function sweepIdleWorkersAsync(
     const isTtl = idleTtlExpiredNow(candidate, opts);
     if (!isTtl && (cap <= 0 || !exceedsLiveWorkerCap(activeSessions, cap) || terminalViewerHoldsWorker(candidate.worker, opts.now ?? Date.now()))) continue;
     const reason = isTtl ? IDLE_TTL_REASON : 'live_worker_cap';
+    // Capture the generation BEFORE the kill: the worker exit fence may advance
+    // ds.workerGeneration asynchronously, and the result must identify the
+    // generation this sweep actually suspended.
+    const suspendedWorkerGeneration = candidate.workerGeneration;
     if (!suspendAutomaticCandidate(candidate, reason, 'cap_ttl')) continue;
-    suspended.push({ sessionId: candidate.session.sessionId, reason });
+    suspended.push({
+      sessionId: candidate.session.sessionId,
+      reason,
+      workerGeneration: suspendedWorkerGeneration,
+    });
   }
   return suspended;
 }
