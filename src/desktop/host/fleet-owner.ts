@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { FleetState } from '../../core/fleet-supervisor-policy.js';
-import type { ExternalRuntimeCandidate } from '../main/runtime-service.js';
+import type { ExternalRuntimeCandidate } from './runtime-service.js';
 
 export interface FleetOwnerDeps {
   /** Absolute path of the binary the app runs the fleet from. */

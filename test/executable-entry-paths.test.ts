@@ -9,8 +9,9 @@ import { createMinimaxAdapter } from '../src/adapters/cli/minimax.js';
 import { createMirAdapter } from '../src/adapters/cli/mir.js';
 import { createDshAdapter } from '../src/adapters/cli/dsh.js';
 import { createAntigravityAcpAdapter } from '../src/adapters/cli/antigravity-acp.js';
+import { createQodercliAdapter } from '../src/adapters/cli/qodercli.js';
 import { prepareLarkToolEnv, larkToolBindingPath } from '../src/core/lark-tool-binding.js';
-import { executableLinks } from '../src/utils/executable-links.js';
+import { executableLinks, executableDirectoryPath } from '../src/utils/executable-links.js';
 import { fakeLarkHelpScript } from './helpers/lark-tool-help.js';
 import { nodeTsRunnerPrefix, spawnSyncTsScript } from './helpers/ts-runner.js';
 
@@ -35,6 +36,7 @@ describe('named executable entries', () => {
     ['mircli', createMirAdapter, '--mircli-bin'],
     ['dsh', createDshAdapter, '--dsh-bin'],
     ['agy', createAntigravityAcpAdapter, '--agy-bin'],
+    ['qodercli', createQodercliAdapter, '--qoder-bin'],
   ] as const)('%s second-stage launch retains name, arguments, cwd and adjacent config', (name, factory, flag) => {
     const f = launcher(name, 'cat "${0%/*}/config"\nprintf "|%s|%s" "$1" "$PWD"');
     writeFileSync(join(f.bin, 'config'), 'entry-config');
@@ -89,5 +91,54 @@ describe('named executable entries', () => {
     writeFileSync(join(namespace, 'dispatcher'), readFileSync(f.target), { mode: 0o755 });
     expect(execFileSync(join(namespace, 'home/codex'), [], { encoding: 'utf8' })).toBe('ok');
     expect(executableLinks(['not-a-path', join(f.r, 'missing')])).toEqual([]);
+  });
+});
+
+describe('executableDirectoryPath', () => {
+  const homeAlias = { path: '/tmp/sbx-root/home', target: '/tmp/sbx-root/disk/relocated/user' };
+
+  it('rewrites a lexical path under an absolute directory alias to the canonical target', () => {
+    expect(executableDirectoryPath('/tmp/sbx-root/home/.local/bin/fakecli', [homeAlias]))
+      .toBe('/tmp/sbx-root/disk/relocated/user/.local/bin/fakecli');
+    expect(executableDirectoryPath('/tmp/sbx-root/home', [homeAlias]))
+      .toBe('/tmp/sbx-root/disk/relocated/user');
+  });
+
+  it('resolves a relative readlink target against the alias directory (usrmerge shape)', () => {
+    const usrBin = { path: '/bin', target: 'usr/bin' };
+    expect(executableDirectoryPath('/bin/sh', [usrBin])).toBe('/usr/bin/sh');
+    expect(executableDirectoryPath('/bin', [usrBin])).toBe('/usr/bin');
+  });
+
+  it('keeps prefix boundaries: a sibling directory with the same prefix is not rewritten', () => {
+    expect(executableDirectoryPath('/tmp/sbx-root/home2/.local/bin', [homeAlias]))
+      .toBe('/tmp/sbx-root/home2/.local/bin');
+  });
+
+  it('uses the longest matching alias and follows alias chains', () => {
+    const nested = [
+      { path: '/a', target: '/x' },
+      { path: '/a/b', target: '/y' },
+    ];
+    expect(executableDirectoryPath('/a/b/c', nested)).toBe('/y/c');
+    const chain = [
+      { path: '/a', target: '/b' },
+      { path: '/b', target: '/c' },
+    ];
+    expect(executableDirectoryPath('/a/tools/fake', chain)).toBe('/c/tools/fake');
+  });
+
+  it('returns paths with no matching alias unchanged', () => {
+    expect(executableDirectoryPath('/usr/bin/node', [homeAlias])).toBe('/usr/bin/node');
+    expect(executableDirectoryPath('/etc/passwd', [])).toBe('/etc/passwd');
+  });
+
+  it('throws on an alias cycle instead of looping', () => {
+    const cycle = [
+      { path: '/a', target: '/b' },
+      { path: '/b', target: '/a' },
+    ];
+    expect(() => executableDirectoryPath('/a/x', cycle)).toThrow(/cycle/);
+    expect(() => executableDirectoryPath('/a', cycle)).toThrow(/cycle/);
   });
 });

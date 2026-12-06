@@ -1,6 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createHmac, randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildDispatchCompletionBrief } from '../src/core/dispatch.js';
 import { createDispatchReportBinding, dispatchRootRegistration } from '../src/core/dispatch-report-binding.js';
@@ -11,6 +12,7 @@ import {
   dispatchTurnProtocolRegistration,
   dispatchTurnProtocolStorePath,
   hasBoundDispatchKickoff,
+  readDispatchReportKickoff,
   resolveDispatchTurnProtocol,
   selectDispatchKickoffContent,
   type DispatchTurnProtocolRequest,
@@ -62,9 +64,9 @@ describe('dispatch completion protocol as hidden turn context', () => {
     await deliver(async () => 'om_kickoff');
     const context = await inbound();
     const inlineFooter = buildDispatchCompletionBrief({ brief: '', dispatchRootId: 'om_root',
-      exactReportRootEnabled: true, sameTopicSendEnabled: false }).trim();
+      exactReportRootEnabled: true, sameTopicSendEnabled: false, kickoffId: 'om_kickoff' }).trim();
     expect(context).toContain(inlineFooter);
-    expect(context).toContain('botmux report --dispatch-root om_root "子项目完成 + 产出位置/摘要"');
+    expect(context).toMatch(/botmux report --dispatch-root om_root --dispatch-kickoff om_kickoff\b/);
     expect(context).toContain('不要在本话题 @ 来源 bot');
   });
 
@@ -105,9 +107,181 @@ describe('dispatch completion protocol as hidden turn context', () => {
     expect(Date.now() - started).toBeLessThan(1000);
   });
 
-  it('drops the pending record when the post fails, so nothing can bind later', async () => {
-    await expect(deliver(async () => { throw new Error('reply failed'); })).rejects.toThrow('reply failed');
+  it('drops the pending record when the provider definitively rejects the post', async () => {
+    const rejected = Object.assign(new Error('reply rejected'), { response: { status: 403 } });
+    await expect(deliver(async () => { throw rejected; })).rejects.toBe(rejected);
     expect(JSON.parse(readFileSync(dispatchTurnProtocolStorePath(dataDir), 'utf8'))).toEqual({});
+  });
+
+  it.each([
+    'dispatch_origin_changed_before_provider',
+    'origin_not_sendable',
+  ])('drops the pending successor when a pre-provider fence (%s) stops the post and restores the old bound kickoff', async fenceCode => {
+    // The previous redispatch already bound om_old and its receiver accepted it.
+    await deliver(async () => 'om_old');
+    const fenceError = Object.assign(
+      new Error('dispatch origin changed before provider effect'),
+      { code: fenceCode },
+    );
+    // The successor's pending is written before send; the local fence throws
+    // before any Lark provider call, so no replacement kickoff exists.
+    await expect(deliver(async () => { throw fenceError; })).rejects.toBe(fenceError);
+    const store = JSON.parse(readFileSync(dispatchTurnProtocolStorePath(dataDir), 'utf8')) as Record<string, unknown>;
+    expect(Object.keys(store).some(key => key.startsWith('pending:'))).toBe(false);
+    expect(readDispatchReportKickoff({
+      dataDir, secret, appId: 'cli_worker', chatId: 'oc_task', rootId: 'om_root',
+    })).toMatchObject({ kind: 'bound', messageId: 'om_old', requiresExact: false });
+  });
+
+  it('blocks on a legacy-format pending successor that carries no reportEpoch', () => {
+    // Rolling-upgrade shape: records written by the pre-epoch version, signed
+    // with the same fleet secret. A later unresolved pending must stay a fence.
+    const legacySigned = (payload: Record<string, unknown>) => ({
+      payload,
+      signature: createHmac('sha256', secret).update(JSON.stringify(payload)).digest('base64url'),
+    });
+    const legacyPayload = (issuedAt: number, deliveryId: string, messageId?: string) => ({
+      dispatchRoot: 'om_root',
+      resultDelivery: 'relay',
+      sameTopicSendEnabled: false,
+      domain: 'botmux.dispatch-turn-protocol.v1',
+      deliveryId,
+      issuedAt,
+      sourceAppId: 'cli_source',
+      chatId: 'oc_task',
+      rootId: 'om_root',
+      targetAppIds: ['cli_worker'],
+      ...(messageId ? { messageId } : {}),
+    });
+    const successorDeliveryId = randomUUID();
+    const store: Record<string, unknown> = {
+      om_old: legacySigned(legacyPayload(1000, randomUUID(), 'om_old')),
+      [`pending:${successorDeliveryId}`]: legacySigned(legacyPayload(2000, successorDeliveryId)),
+    };
+    writeFileSync(dispatchTurnProtocolStorePath(dataDir), JSON.stringify(store));
+    expect(readDispatchReportKickoff({
+      dataDir, secret, appId: 'cli_worker', chatId: 'oc_task', rootId: 'om_root',
+    })).toEqual({ kind: 'unavailable' });
+  });
+
+  it('does not block on a legacy pending older than the current bound head', () => {
+    const legacySigned = (payload: Record<string, unknown>) => ({
+      payload,
+      signature: createHmac('sha256', secret).update(JSON.stringify(payload)).digest('base64url'),
+    });
+    const legacyPayload = (issuedAt: number, deliveryId: string, messageId?: string) => ({
+      dispatchRoot: 'om_root',
+      resultDelivery: 'relay',
+      sameTopicSendEnabled: false,
+      domain: 'botmux.dispatch-turn-protocol.v1',
+      deliveryId,
+      issuedAt,
+      sourceAppId: 'cli_source',
+      chatId: 'oc_task',
+      rootId: 'om_root',
+      targetAppIds: ['cli_worker'],
+      ...(messageId ? { messageId } : {}),
+    });
+    const staleDeliveryId = randomUUID();
+    const store: Record<string, unknown> = {
+      om_old: legacySigned(legacyPayload(1000, randomUUID(), 'om_old')),
+      [`pending:${staleDeliveryId}`]: legacySigned(legacyPayload(500, staleDeliveryId)),
+    };
+    writeFileSync(dispatchTurnProtocolStorePath(dataDir), JSON.stringify(store));
+    expect(readDispatchReportKickoff({
+      dataDir, secret, appId: 'cli_worker', chatId: 'oc_task', rootId: 'om_root',
+    })).toMatchObject({ kind: 'bound', messageId: 'om_old' });
+  });
+
+  it('blocks a later epoch-less pending successor against an epoch-bearing bound head (mixed formats)', () => {
+    // Rolling upgrade mixed store: the new version bound om_old with
+    // reportEpoch=1 (issuedAt=1000); an older writer then left a later
+    // unsigned-epoch pending (issuedAt=2000). Epoch-first ordering must not
+    // make the legacy pending look older than the epoch head.
+    const signed = (payload: Record<string, unknown>) => ({
+      payload,
+      signature: createHmac('sha256', secret).update(JSON.stringify(payload)).digest('base64url'),
+    });
+    const headDeliveryId = randomUUID();
+    const pendingDeliveryId = randomUUID();
+    const store: Record<string, unknown> = {
+      om_old: signed({
+        dispatchRoot: 'om_root',
+        resultDelivery: 'relay',
+        sameTopicSendEnabled: false,
+        domain: 'botmux.dispatch-turn-protocol.v1',
+        deliveryId: headDeliveryId,
+        issuedAt: 1000,
+        sourceAppId: 'cli_source',
+        chatId: 'oc_task',
+        rootId: 'om_root',
+        targetAppIds: ['cli_worker'],
+        messageId: 'om_old',
+        reportEpoch: 1,
+      }),
+      [`pending:${pendingDeliveryId}`]: signed({
+        dispatchRoot: 'om_root',
+        resultDelivery: 'relay',
+        sameTopicSendEnabled: false,
+        domain: 'botmux.dispatch-turn-protocol.v1',
+        deliveryId: pendingDeliveryId,
+        issuedAt: 2000,
+        sourceAppId: 'cli_source',
+        chatId: 'oc_task',
+        rootId: 'om_root',
+        targetAppIds: ['cli_worker'],
+      }),
+    };
+    writeFileSync(dispatchTurnProtocolStorePath(dataDir), JSON.stringify(store));
+    expect(readDispatchReportKickoff({
+      dataDir, secret, appId: 'cli_worker', chatId: 'oc_task', rootId: 'om_root',
+    })).toEqual({ kind: 'unavailable' });
+  });
+
+  it('keeps the later epoch-less pending during prune even though the epoch head sorts newer', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000_000_000_000);
+    const signed = (payload: Record<string, unknown>) => ({
+      payload,
+      signature: createHmac('sha256', secret).update(JSON.stringify(payload)).digest('base64url'),
+    });
+    const headDeliveryId = randomUUID();
+    const pendingDeliveryId = randomUUID();
+    const store: Record<string, unknown> = {
+      om_old: signed({
+        dispatchRoot: 'om_root',
+        resultDelivery: 'relay',
+        sameTopicSendEnabled: false,
+        domain: 'botmux.dispatch-turn-protocol.v1',
+        deliveryId: headDeliveryId,
+        issuedAt: 1000,
+        sourceAppId: 'cli_source',
+        chatId: 'oc_task',
+        rootId: 'om_root',
+        targetAppIds: ['cli_worker'],
+        messageId: 'om_old',
+        reportEpoch: 1,
+      }),
+      [`pending:${pendingDeliveryId}`]: signed({
+        dispatchRoot: 'om_root',
+        resultDelivery: 'relay',
+        sameTopicSendEnabled: false,
+        domain: 'botmux.dispatch-turn-protocol.v1',
+        deliveryId: pendingDeliveryId,
+        issuedAt: 2000,
+        sourceAppId: 'cli_source',
+        chatId: 'oc_task',
+        rootId: 'om_root',
+        targetAppIds: ['cli_worker'],
+      }),
+    };
+    writeFileSync(dispatchTurnProtocolStorePath(dataDir), JSON.stringify(store));
+    // Any new delivery runs prune at the start of its registry update. With
+    // the fake clock both seeded records are far past TTL; the legacy pending
+    // must survive because it is the unresolved successor fence.
+    await deliver(async () => 'om_prune');
+    const after = JSON.parse(readFileSync(dispatchTurnProtocolStorePath(dataDir), 'utf8')) as Record<string, unknown>;
+    expect(Object.keys(after)).toContain(`pending:${pendingDeliveryId}`);
   });
 
   it('ignores records that are not signed with the fleet secret', async () => {

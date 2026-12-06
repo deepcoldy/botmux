@@ -72,7 +72,7 @@ function topItem(items: PaletteItem[], query: string): PaletteItem | undefined {
 // 反向扫描读取的区块组件源码：配置项行写在这些组件里。
 const BOT_CONFIG_SOURCE_FILES = [
   'bot-defaults-page.tsx', 'blocked-users-editor.tsx', 'session-env-editor.tsx', 'prompt-cache-editor.tsx',
-  'provider-recovery-editor.tsx',
+  'provider-recovery-editor.tsx', 'execution-concurrency-editor.tsx',
   'traex-auto-model-editor.tsx', 'quiet-preset-section.tsx',
   'wecom-bot-defaults-card.tsx', 'bot-profile-ui.tsx',
 ];
@@ -325,7 +325,7 @@ const NOT_CONFIG_LABELS: ReadonlyMap<string, string> = new Map([
   ['botDefaults.sectionAutoStart', '自动启动的小组标题；搜索落到已登记的入群和新话题启动配置行'],
 ]);
 
-const BOT_CONFIG_KEY_NAMESPACES = ['botDefaults.', 'sessionEnv.', 'quietPreset.', 'promptCache.', 'providerRecovery.', 'roles.', 'blocked.'];
+const BOT_CONFIG_KEY_NAMESPACES = ['botDefaults.', 'sessionEnv.', 'quietPreset.', 'promptCache.', 'providerRecovery.', 'executionConcurrency.', 'roles.', 'blocked.'];
 
 /**
  * 企业微信分支换掉的可见标签 → ⌘K 落到同一行 / 同一格子所用的已登记键。

@@ -14,6 +14,7 @@ import { hasBotmuxCallbackMarker } from './callback-button-marker.js';
 import { isWorkflowSidebarEntryUrl } from '../../core/workflow-sidebar-link.js';
 import { NEXT_STEP_ELEMENT_ID } from './next-step-card.js';
 import { TURN_RECAP_ELEMENT_ID } from './turn-recap-card.js';
+import { isTaskProgressElementId } from './task-progress-element-id.js';
 import { extractFeishuCardMarkdownImageKeys } from './card-markdown-image-references.js';
 import { stripTrailingGroupContextCardPurposeMarker, hasTrailingGroupContextMediaPurposeMarker } from './group-context-card.js';
 import { redactProtectedLarkEvent } from './protected-event.js';
@@ -1563,6 +1564,27 @@ function isLegacyFormatAFooterParagraph(paragraph: unknown[]): boolean {
   return sawAt && /^\s*·\s*(?:发送给：|Sent to:)\s*$/i.test(label);
 }
 
+/** A brand-empty Format A recipient paragraph can put the reserved marker AFTER
+ * its structured at nodes. Accept only an exact recipient label, at nodes, and
+ * one marker in the last meaningful paragraph; any prose or other node fails open. */
+function isRecipientOnlySignedFormatAFooterParagraph(paragraph: unknown[]): boolean {
+  const nodes = paragraph.filter(isMeaningfulFormatANode) as any[];
+  let label = '';
+  let sawAt = false;
+  let markerCount = 0;
+  for (const node of nodes) {
+    if (node?.tag === 'at') {
+      sawAt = true;
+      continue;
+    }
+    if (node?.tag !== 'text' || typeof node.text !== 'string') return false;
+    const parts = node.text.split(REPLY_CARD_FOOTER_MARKER);
+    markerCount += parts.length - 1;
+    label += parts.join('');
+  }
+  return sawAt && markerCount === 1 && /^\s*(?:发送给：|Sent to:)\s*$/i.test(label);
+}
+
 /** Strict compatibility recognizer for an old original-format footer line.
  * Grey styling plus exact default brand, locale label, and one or more native
  * mentions are all required; styling or the canonical URL alone proves
@@ -1572,6 +1594,175 @@ function isLegacyFormatBFooterLine(line: string): boolean {
   if (inner === null) return false;
   return /^\s*\[botmux\]\(https:\/\/github\.com\/deepcoldy\/botmux\)\s*·\s*(?:发送给：|Sent to:)\s*(?:<at\s+id=(?:"[^"]+"|'[^']+'|[^\s>]+)\s*><\/at>\s*)+$/i
     .test(inner);
+}
+
+function isSignedReplyCardFooterElement(el: any): boolean {
+  const elementText = el?.text?.content ?? el?.content;
+  return el?.element_id === REPLY_CARD_FOOTER_ELEMENT_ID
+    && el?.tag === 'markdown'
+    && (el?.text_size === undefined || el?.text_size === 'notation' || el?.text_size === 'notation_small_v2')
+    && typeof elementText === 'string'
+    && (hasCurrentFooterMarker(elementText) || hasExactMarkerMarkdown(elementText));
+}
+
+const CARD_AT_TAG_RE = /<at\b[^>]*>/i;
+
+function cardStringHasMention(value: string, mentionKeys: ReadonlySet<string>): boolean {
+  // Any native <at> opening tag in card markdown is a mention shape. Match the
+  // same tag grammar as resolveMentions: both `id=` and `user_id=` attributes
+  // (quoted or bare) count, so a body mention in the user_id form fails open
+  // instead of being classified as footer-only.
+  if (CARD_AT_TAG_RE.test(value)) return true;
+  // Structured mention keys arrive verbatim in message.mentions[].key. The
+  // numeric Feishu keys keep their token boundary (@_user_1 must not match
+  // inside @_user_10); every other key is matched literally (custom keys may
+  // contain regex punctuation such as `@reviewer.+`).
+  for (const match of value.matchAll(/@_user_\d+/g)) {
+    if (mentionKeys.has(match[0])) return true;
+  }
+  for (const key of mentionKeys) {
+    if (!/^@_user_\d+$/.test(key) && value.includes(key)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether an interactive card's only mentions live in a signed botmux reply
+ * footer. The receiver's open_id is deliberately NOT compared with ids inside
+ * the card: Lark scopes open_id per app, so those namespaces differ.
+ *
+ * This is intentionally conservative. Parse failures, unsigned footer-shaped
+ * content, and any native/placeholder mention outside the footer all fail open
+ * so explicit bot-to-bot dispatch keeps its existing routing.
+ */
+export function isFooterOnlyBotCardMention(message: {
+  message_type?: string;
+  msg_type?: string;
+  content?: string;
+  body?: { content?: string };
+  mentions?: Array<{ key?: string }>;
+} | null | undefined): boolean {
+  if ((message?.message_type ?? message?.msg_type) !== 'interactive') return false;
+  const rawContent = message?.content ?? message?.body?.content;
+  if (typeof rawContent !== 'string') return false;
+  let card: any;
+  try { card = JSON.parse(rawContent); } catch { return false; }
+  const rootElements = Array.isArray(card?.body?.elements)
+    ? card.body.elements
+    : Array.isArray(card?.elements) ? card.elements : undefined;
+  if (!rootElements) return false;
+
+  const mentionKeys = new Set((message?.mentions ?? [])
+    .map(mention => mention?.key)
+    .filter((key): key is string => typeof key === 'string' && key.length > 0));
+  let footerMention = false;
+  let bodyMention = false;
+  const noteString = (value: string, inFooter: boolean) => {
+    if (!cardStringHasMention(value, mentionKeys)) return;
+    if (inFooter) footerMention = true;
+    else bodyMention = true;
+  };
+  const visit = (value: unknown, inFooter = false, legacyFooterAtTail = false): void => {
+    if (typeof value === 'string') {
+      if (inFooter) {
+        noteString(value, true);
+        return;
+      }
+      const lines = value.split(/\r\n?|\n/);
+      let lastLine = lines.length - 1;
+      while (lastLine >= 0 && !lines[lastLine]!.trim()) lastLine--;
+      for (let index = 0; index < lines.length; index++) {
+        const line = lines[index]!;
+        const signedFooter = isSignedFormatBFooterLine(line)
+          || (legacyFooterAtTail && index === lastLine && isLegacyFormatBFooterLine(line));
+        noteString(line, signedFooter);
+      }
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (let index = 0; index < value.length; index++) {
+        visit(value[index], inFooter, legacyFooterAtTail && index === value.length - 1);
+      }
+      return;
+    }
+    if (!value || typeof value !== 'object') return;
+    const element = value as any;
+    if (element.tag === 'at') {
+      if (inFooter) footerMention = true;
+      else bodyMention = true;
+      return;
+    }
+    if (isSignedReplyCardFooterElement(element)) {
+      // The signed footer element is wholly botmux footer chrome: the exact
+      // element id plus the reserved marker and notation text size are the same
+      // proof the prompt-strip path uses. The marker position varies with the
+      // footer parts — brand+recipients puts it before the recipients, while a
+      // brand-empty recipient-only footer renders `Sent to: <at…>` followed by
+      // the marker. Splitting at the marker would count that trailing recipient
+      // <at> as a body mention and bypass footer-only suppression (review R2 #4).
+      const footerContent = element.text?.content ?? element.content;
+      noteString(typeof footerContent === 'string' ? footerContent : '', true);
+      for (const [key, child] of Object.entries(element)) {
+        if (key !== 'content' && key !== 'text') visit(child, true);
+      }
+      return;
+    }
+    for (const [key, child] of Object.entries(element)) {
+      visit(child, inFooter, legacyFooterAtTail && (key === 'content' || key === 'text'));
+    }
+  };
+
+  const isApiFormat = rootElements.length > 0 && Array.isArray(rootElements[0]);
+  if (isApiFormat) {
+    let lastMeaningfulParagraphIndex = -1;
+    for (let i = rootElements.length - 1; i >= 0; i--) {
+      const candidate = rootElements[i];
+      if (Array.isArray(candidate) && candidate.some(isMeaningfulFormatANode)) {
+        lastMeaningfulParagraphIndex = i;
+        break;
+      }
+    }
+    for (let paragraphIndex = 0; paragraphIndex < rootElements.length; paragraphIndex++) {
+      const paragraph = rootElements[paragraphIndex];
+      if (!Array.isArray(paragraph)) {
+        visit(paragraph);
+        continue;
+      }
+      // Multiple reserved markers make the paragraph's signed span ambiguous.
+      // Fail open for the WHOLE paragraph; otherwise the legacy scan below can
+      // re-sign a trailing at even after the strict recognizer rejected it.
+      const markerCount = paragraph.reduce((count, node) => count + (
+        typeof node?.text === 'string' ? node.text.split(REPLY_CARD_FOOTER_MARKER).length - 1 : 0
+      ), 0);
+      if (markerCount > 1) {
+        visit(paragraph);
+        continue;
+      }
+      if (paragraphIndex === lastMeaningfulParagraphIndex
+        && (isLegacyFormatAFooterParagraph(paragraph) || isRecipientOnlySignedFormatAFooterParagraph(paragraph))) {
+        visit(paragraph, true);
+        continue;
+      }
+      let inSignedFooter = false;
+      for (const node of paragraph) {
+        if (!inSignedFooter && node?.tag === 'text' && hasCurrentFooterMarker(node.text)) {
+          const markerAt = node.text.indexOf(REPLY_CARD_FOOTER_MARKER);
+          noteString(node.text.slice(0, markerAt), false);
+          noteString(node.text.slice(markerAt + REPLY_CARD_FOOTER_MARKER.length), true);
+          inSignedFooter = true;
+          continue;
+        }
+        if (!inSignedFooter && node?.tag === 'a' && isBotmuxFooterMarkerAnchor(node.href, node.text)) {
+          inSignedFooter = true;
+          continue;
+        }
+        visit(node, inSignedFooter);
+      }
+    }
+  } else {
+    visit(rootElements, false, true);
+  }
+  return footerMention && !bodyMention;
 }
 
 function extractRenderedCardContent(rawContent: string): string | undefined {
@@ -1640,6 +1831,8 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
     for (const tagText of extractCardHeaderTagTexts(card.header)) {
       parts.push(`[标签: ${tagText}]`);
     }
+    const linkUrl = cardLinkUrl(card.card_link);
+    if (linkUrl) parts.push(`[卡片链接: ${linkUrl}]`);
 
     // v2 cards nest elements under `body`; fall back to legacy top-level.
     const rootElements = Array.isArray(card.body?.elements)
@@ -1867,6 +2060,13 @@ function normalizeForDedup(s: string): string {
     .replace(/[，,：:。.\[\]()（）|/、]/g, '');
 }
 
+/** Extract the URL from a renderer-emitted card-link metadata line. The line
+ *  shape is deliberately narrow so arbitrary A body links are never mistaken
+ *  for card_link metadata. */
+function cardLinkFromLine(line: string): string | undefined {
+  return line.trim().match(/^\[卡片链接: (\S+)\]$/)?.[1];
+}
+
 /** Find the value Format A rendered for a `label:` field — the text after the
  *  first occurrence of the label up to the line end. Returns '' if not found. */
 function findLabelValue(strippedA: string, label: string): string {
@@ -1906,9 +2106,13 @@ export function mergeCardText(textA: string, textB: string): string {
   // representations. B remains authoritative for the single card title, while
   // tags are an exact-value union: if B renders one tag and A renders a second,
   // neither fact may disappear merely because both share the same metadata kind.
-  const metadataKind = (line: string): 'card' | 'tag' | undefined => {
+  // card_link is the same shape of fact: only Format A carries it, so preserve
+  // that exact field when B has no link for the same card — and never promote
+  // arbitrary URLs from A's body text into link metadata.
+  const metadataKind = (line: string): 'card' | 'tag' | 'link' | undefined => {
     if (/^\[卡片(?::[^\]]+)?\]$/.test(line.trim())) return 'card';
     if (/^\[标签:[^\]]+\]$/.test(line.trim())) return 'tag';
+    if (cardLinkFromLine(line) !== undefined) return 'link';
     return undefined;
   };
   const bHasCardMetadata = baseLines.some(line => metadataKind(line) === 'card');
@@ -1918,6 +2122,11 @@ export function mergeCardText(textA: string, textB: string): string {
       .map(normalizeForDedup)
       .filter(Boolean),
   );
+  const bLinkMetadata = new Set(
+    baseLines
+      .map(cardLinkFromLine)
+      .filter((url): url is string => url !== undefined),
+  );
   const seenMetadata = new Set<string>();
   const missingMetadata = a.split('\n').filter(line => {
     const kind = metadataKind(line);
@@ -1925,6 +2134,7 @@ export function mergeCardText(textA: string, textB: string): string {
     const key = normalizeForDedup(line);
     if (kind === 'card' && bHasCardMetadata) return false;
     if (kind === 'tag' && bTagMetadata.has(key)) return false;
+    if (kind === 'link' && bLinkMetadata.has(cardLinkFromLine(line)!)) return false;
     if (!key || seenMetadata.has(key)) return false;
     seenMetadata.add(key);
     return true;
@@ -1945,6 +2155,7 @@ export function mergeCardText(textA: string, textB: string): string {
   });
   const missingCards = missingMetadata.filter(line => metadataKind(line) === 'card');
   const missingTags = missingMetadata.filter(line => metadataKind(line) === 'tag');
+  const missingLinks = missingMetadata.filter(line => metadataKind(line) === 'link');
   if (missingCards.length > 0) filled.unshift(...missingCards);
   if (missingTags.length > 0) {
     let lastCardIndex = -1;
@@ -1952,6 +2163,13 @@ export function mergeCardText(textA: string, textB: string): string {
       if (metadataKind(filled[index]) === 'card') lastCardIndex = index;
     }
     filled.splice(lastCardIndex + 1, 0, ...missingTags);
+  }
+  if (missingLinks.length > 0) {
+    let lastMetadataIndex = -1;
+    for (let index = 0; index < filled.length; index++) {
+      if (metadataKind(filled[index])) lastMetadataIndex = index;
+    }
+    filled.splice(lastMetadataIndex + 1, 0, ...missingLinks);
   }
 
   // One honest marker if A carried sub-cards Lark only renders client-side.
@@ -2066,7 +2284,7 @@ const BOTMUX_INTERNAL_CARD_ACTIONS: ReadonlySet<string> = new Set([
   'close', 'disconnect', 'export_text', 'get_write_link', 'open_local_cli',
   'open_local_terminal', 'refresh_screenshot', 'restart', 'resume',
   'retry_last_task', 'takeover', 'term_action', 'toggle_display',
-  'toggle_stream', 'toggle_keys_panel',
+  'toggle_stream', 'toggle_keys_panel', 'pin_more_actions',
   'tui_keys', 'tui_text_input', 'voice_summary',
   'reply_card_menu', 'reply_model_pick', 'session_model_pick', 'session_effort_pick', 'session_effort_apply', 'models_default_pick', 'models_default_effort_pick', 'reply_menu_cancel',
   // pendingRepo gates
@@ -2192,6 +2410,18 @@ function extractCardHeaderTagTexts(header: unknown): string[] {
   return result;
 }
 
+/** Exact card_link URL (Lark's share/article card root field). Reads only the
+ *  documented four-endpoint object — never scans arbitrary element JSON — and
+ *  returns the first non-empty platform value, so a card whose default `url`
+ *  is empty still keeps a usable link with its original query string intact.
+ *  Exported so merge-forward's recovery pass uses the same four-endpoint rule
+ *  instead of duplicating it. */
+export function cardLinkUrl(value: unknown): string | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const link = value as Record<string, unknown>;
+  return firstNonEmptyString(link.url, link.pc_url, link.android_url, link.ios_url);
+}
+
 /** Newlines become `<br>` so a single value cannot split the reconstructed
  *  table into extra rows. */
 function cardTableCellText(value: unknown): string {
@@ -2287,20 +2517,8 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
   // The public element id alone is not ownership proof: third-party cards may
   // collide with it. New botmux footers carry the id plus the reserved text
   // marker; legacy cards carry the exact reserved link marker.
+  if (isSignedReplyCardFooterElement(el)) return;
   const elementText = el.text?.content ?? el.content;
-  if (
-    el.element_id === REPLY_CARD_FOOTER_ELEMENT_ID
-    && tag === 'markdown'
-    && (
-      el.text_size === undefined
-      || el.text_size === 'notation'
-      || el.text_size === 'notation_small_v2'
-    )
-    && typeof elementText === 'string'
-    && (hasCurrentFooterMarker(elementText) || hasExactMarkerMarkdown(elementText))
-  ) {
-    return;
-  }
 
   // The「下一步」row is navigation chrome like the footer: its button is a
   // stamped botmux callback (dropped below) and its label is not reply text.
@@ -2308,6 +2526,7 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
   // The「本轮回顾」panel restates the turn for a person who stepped away; a
   // bot reading the card gets the reply itself, not a summary of it.
   if (el.element_id === TURN_RECAP_ELEMENT_ID && tag === 'collapsible_panel') return;
+  if (isTaskProgressElementId(el.element_id)) return;
 
   // Promoted H1/H2 heading widgets: Lark strips `text_size` when a message is
   // read back, so the ATX prefix is rebuilt from the element id (the only

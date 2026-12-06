@@ -131,6 +131,14 @@ const CONSUMERS: Record<string, Rule> = {
       + 'replays the residual.',
     count: 2,
   },
+  'core/dashboard-ipc-server.ts::stop::closeSession': {
+    category: 'infrastructure',
+    why: 'The administrative capacity route reuses closeSession with its exact token; it returns the whole refused/residual outcome and occupied snapshot, never an accounting reset.',
+  },
+  'core/worker-pool.ts::work::closeSession': {
+    category: 'infrastructure',
+    why: 'The administrative stop wrapper retains refusal/residual and timeout outcomes, releases only the captured token after independently confirmed teardown, and returns the complete close result.',
+  },
   'core/dashboard-ipc-server.ts::closeCurrentGeneration::closeSession': {
     category: 'infrastructure',
     why: 'The close route returns the complete refusal/residual result unchanged; this wrapper only captures the pool-selected generation release ticket.',

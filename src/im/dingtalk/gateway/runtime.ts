@@ -17,6 +17,7 @@ export function createDingtalkGateway(options: Omit<DingtalkBridgeOptions, 'repl
   const secret = options.secret ?? (() => readDingtalkSecret(config));
   const outbound = new DingtalkOutbound({
     clientId: config.clientId, secret, request: options.request, now: options.now, signal: options.signal,
+    sanitize: text => text,
   });
   const bridge = new DingtalkBridge({ ...options, reply: (target, text) => outbound.reply(target, text) });
   const stream = new DingtalkStream({

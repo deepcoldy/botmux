@@ -164,8 +164,15 @@ function deliverPassthrough(h: ReturnType<typeof harness>, messageId: string, tu
     invalidateIdleAutoCompactRetryForTurn: () => ({ changed: false }),
     sendWorkerSessionInput: () => true, trustedSessionController: () => undefined,
     mojoLivePatchForSession: () => undefined, beginNewTurn: () => {}, markPassthroughActivity: () => {},
+    // PR #4426 added the modal/disable guards at the top of the extracted
+    // delivery function; this harness exercises delivery mechanics with the
+    // guards neutralized (guard behavior is covered via the real exported
+    // seam in test/antigravity-passthrough-guard.test.ts).
+    blockedPassthroughCommandReply: () => undefined,
+    passthroughRequiresArgsReply: () => undefined,
     // The accepted passthrough fences its raw input (card command queue).
     rawInputFenceFor: loadWorkerPoolFunction('rawInputFenceFor', {}),
+
     logger: { info: vi.fn(), warn: vi.fn() },
   });
   expect(deliver(h.ds, '/compact', '/compact', 'om_root', 'cli_source', {
@@ -208,6 +215,10 @@ function screenReady(queue: CodexBridgeQueue, cliId = 'traex', quotaPending: unk
     // false and short-circuits before the retain helper is referenced.
     antigravityFoldedBackgroundHold: undefined,
     stopBusyPatternIdleProbe: vi.fn(), readyGate: { shouldHold: () => false },
+    // markPromptReady consults the Pi submit-ready gate; this harness drives
+    // TRAE/Codex lifecycle boundaries and never arms the Pi gate, so the hold
+    // is inert (the identifier must exist in the with(scope) sandbox).
+    piSubmitReadyGate: { shouldHold: () => false },
     // markPromptReady's busy-deferral bookkeeping (worker.ts module-level
     // symbols in the real process): this fixture asserts lifecycle/release
     // boundaries, so the throttle stays quiet and the bookkeeping is stubbed.
@@ -1305,10 +1316,22 @@ describe('dispatch delivery hides the completion protocol from the topic', () =>
       undefined, undefined, expect.anything());
   });
 
-  it('leaves no pending record behind when the post itself fails', async () => {
+  it('leaves no pending record behind when the provider definitively rejects the post', async () => {
     const h = harness({ content: inline, visibleContent: visible, completionProtocol: protocol });
     h.scope.getBot = () => ({ config: {} });
-    h.send.mockRejectedValueOnce(new Error('reply failed'));
+    h.send.mockRejectedValueOnce(Object.assign(new Error('reply rejected'), { response: { status: 403 } }));
+    expect((await h.run()).status).toBe(502);
+    const store = JSON.parse(readFileSync(dispatchTurnProtocolStorePath(dataDir), 'utf8'));
+    expect(Object.keys(store)).toEqual([]);
+  });
+
+  it('leaves no pending record behind when a local pre-provider origin fence stops the post', async () => {
+    const h = harness({ content: inline, visibleContent: visible, completionProtocol: protocol });
+    h.scope.getBot = () => ({ config: {} });
+    h.send.mockRejectedValueOnce(Object.assign(
+      new Error('dispatch origin changed before provider effect'),
+      { code: 'dispatch_origin_changed_before_provider' },
+    ));
     expect((await h.run()).status).toBe(502);
     const store = JSON.parse(readFileSync(dispatchTurnProtocolStorePath(dataDir), 'utf8'));
     expect(Object.keys(store)).toEqual([]);

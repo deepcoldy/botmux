@@ -93,6 +93,8 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('startup-commands'),
   // custom-passthrough：`{ customPassthroughCommands: string }`（逗号/换行或“空格+/”分隔，名字内空格归一为连字符，'' = 清除）。
   putBotConfig('custom-passthrough'),
+  // disabled-passthrough：`{ disabledPassthroughCommands: string }`（逗号/换行或“空格+/”分隔，'' = 清除）。
+  putBotConfig('disabled-passthrough'),
   // cantalk-daemon-commands：`{ canTalkDaemonCommands: string }`（逗号/空格分隔，'' = 清除）。
   putBotConfig('cantalk-daemon-commands'),
   // bare-rename-passthrough：`{ bareRenamePassthrough: boolean }`（裸 /rename 交给 CLI 自己起名）。
@@ -103,7 +105,7 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   { method: 'GET', path: botPath('oncall-target'), upstream: '/api/bot-oncall-target', body: NO_BODY },
   putBotConfig('oncall-target', { kind: 'json', maxBytes: 16 * 1024 }),
   { method: 'POST', path: botPath('oncall-target/choices'), upstream: '/api/bot-oncall-target/choices', body: { kind: 'json', maxBytes: 1024 } },
-  { method: 'POST', path: botPath('oncall-target/check'), upstream: '/api/bot-oncall-target/check', body: NO_BODY },
+  { method: 'POST', path: botPath('oncall-target/check'), upstream: '/api/bot-oncall-target/check', body: { kind: 'json', maxBytes: 1024 } },
   // steward：`{ steward: {...} | null }`（管家开关、管家群、提示词追加/替换）。
   putBotConfig('steward', { kind: 'json', maxBytes: 64 * 1024 }),
   // task-routing：`{ taskRouting: {...} | null }`（参与开关及画像配置）。
@@ -207,6 +209,18 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
     decodeAppId: 'on-path-match',
   },
   {
+    method: 'GET', path: botPath('entry-agent-stats'),
+    upstream: '/api/entry-agent-stats', body: { kind: 'none' },
+  },
+  {
+    method: 'GET', path: botPath('feishu-mention-agent'),
+    upstream: '/api/feishu-mention-agent', body: { kind: 'none' },
+  },
+  {
+    method: 'PUT', path: botPath('feishu-mention-agent'),
+    upstream: '/api/feishu-mention-agent', body: RAW,
+  },
+  {
     method: 'GET', path: botPath('session-group-naming-config'),
     upstream: '/api/session-group-naming-config', body: { kind: 'none' },
   },
@@ -248,6 +262,8 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('max-live-workers'),
   // no-progress-notify：`{ noProgressNotify: { enabled?, cliEnabled?, timeoutMs? } | null }`（null = App 开启/90s、CLI 关闭）。
   putBotConfig('no-progress-notify'),
+  // execution-concurrency：执行准入的全局继承/本 Bot 覆盖；由 owning daemon 校验并热更新。
+  putBotConfig('execution-concurrency'),
   // prompt-cache：`{ promptCache: { ttl?, keepalive? } | null }`（null = 删除本 bot 覆盖、回落全局）。
   putBotConfig('prompt-cache'),
   // provider-recovery：`{ providerRecovery: { enabled?, maxWaitMinutes? } | null }`（null = 删除本 bot 覆盖、回落全局）。

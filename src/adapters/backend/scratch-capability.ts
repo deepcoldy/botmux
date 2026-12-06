@@ -289,6 +289,7 @@ export const SCRATCH_FAILURE_REASONS = [
   'mac-sandbox-exec-missing',
   'mac-cross-volume',
   'mac-clone-failed',
+  'mac-qoder-root-sealed',
   'mac-unsafe-session-id',
 ] as const;
 export type ScratchFailureReason = (typeof SCRATCH_FAILURE_REASONS)[number];
@@ -373,6 +374,10 @@ const REASON_TEXT: Record<ScratchFailureReason, (f: ScratchFailure) => { what: s
   'mac-clone-failed': f => ({
     what: `复制 HOME 或项目目录失败${f.detail ? `（${f.detail}）` : ''}`,
     fix: '检查磁盘空间，以及 daemon 是否有「完全磁盘访问」权限，然后重试',
+  }),
+  'mac-qoder-root-sealed': f => ({
+    what: `Qoder 配置目录与沙盒封印的凭据/受保护路径重叠${f.detail ? `（${f.detail}）` : ''}；为避免把受保护内容复制进可写克隆，已拒绝启动 scratch`,
+    fix: '把 QODER_CONFIG_DIR 改到不与 ~/.botmux、lark-cli 密钥或自定义拒绝路径重叠的目录（默认 ~/.qoder 即可），或把文件沙盒改成「oncall」后重试',
   }),
   'mac-unsafe-session-id': () => ({ what: '会话 ID 含有不安全字符', fix: '请把 daemon 日志反馈给维护者' }),
 };

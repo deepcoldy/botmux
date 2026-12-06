@@ -598,6 +598,21 @@ export interface DaemonSession {
   /** Until when a durable primary message is waiting on this Session; idle
    * retirement leaves it alone meanwhile. In-memory only. */
   durableIngressWaitingUntil?: number;
+  /** Maximum deadline of live external-authorization continuations. Restored
+   * from durable waits; automatic reclaim and hidden-run settlement must not
+   * discard the session before this deadline. In-memory only. */
+  authorizationContinuationUntil?: number;
+  /** Maximum per-actor ingress hold deadline for this session. Kept separate
+   * from Runner waits so either path can clear its own contribution safely. */
+  authorizationIngressContinuationUntil?: number;
+  authorizationIngressHolds?: Map<string, number>;
+  /** The continuation turn and the original admitted turn whose reply target,
+   * caller, and scheduled/document context it inherits. In-memory only. */
+  authorizationContinuation?: { turnId: string; admittedTurnId: string };
+  /** Reply-card bookkeeping for turns waiting on external authorization. */
+  authorizationWaitTurns?: Set<string>;
+  authorizationWaitSettled?: Map<string, 'authorized' | 'completed'>;
+  authorizationWaitCards?: Map<string, string>;
   /** Set by an `orphan-reconcile` provider that proved this Session is not an
    * orphan. In-memory only: lets the durable orphan control settle. */
   remoteOrphanVerdict?: RemoteRunnerOrphanVerdict;
@@ -1098,6 +1113,9 @@ export interface DaemonSession {
     dispatchAttempt?: number;
     phase: 'queue-commit' | 'native-submit';
     at: number;
+    /** First-acceptance order in the session-local usage-limit recovery ledger.
+     *  Optional only for legacy/test-restored entries; absent never proves recovery. */
+    order?: number;
   }>;
   /** Executions that already reached a terminal/rejection in this generation,
    *  keyed the same way. The worker deliberately re-ACKs a committed duplicate
@@ -1149,6 +1167,28 @@ export interface DaemonSession {
   antigravityQuotaCursor?: import('../services/antigravity-quota-state.js').AntigravityQuotaRecoveryCursor;
   /** Logical turn / direct-input scope that produced `ds.usageLimit` (in-memory only). */
   usageLimitTurnScope?: string;
+  /** Daemon clock when the current `usageLimit` episode was first recorded
+   *  (or restored). Diagnostic only: wall-clock ties are not ordering evidence. */
+  usageLimitRecordedAtMs?: number;
+  /** Last allocated session-local recovery event order. In-memory only; a
+   *  restored limit takes the next order so later inputs sort after it. */
+  usageLimitEventOrder?: number;
+  /** Order assigned when the current limit episode was recorded/restored. */
+  usageLimitRecordedOrder?: number;
+  /** Immutable origin of the current Antigravity native episode. Ordinary
+   *  `usageLimitTurnScope` may follow re-reports; this scope may not. */
+  usageLimitNativeOriginScope?: string;
+  /** Direct submissions observed from this worker generation, keyed by an
+   *  opaque worker-issued ID. Entries double as replay tombstones until LRU
+   *  eviction, so a duplicate submit cannot become new recovery evidence. */
+  directInputSubmissions?: Map<string, { order: number; at: number }>;
+  /** Daemon clock of the latest direct (pane / Web Terminal) submission.
+   *  Diagnostic only; never compare this session-wide timestamp to a local turn. */
+  lastDirectSubmitSeenAtMs?: number;
+  /** `usageLimitStateKey` of the limit a completed turn just cleared. An
+   *  identical report before the next turn is accepted is a replay from a
+   *  worker that predates the worker-side fix (in-memory only). */
+  usageLimitClearedReplayKey?: string;
   /** Monotonic counter incremented on each direct Web Terminal `submitted=true` input. */
   directInputEpoch?: number;
   /** Latest timestamp of a direct Web Terminal submission (cancels pending recovery/replay). */

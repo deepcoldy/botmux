@@ -161,6 +161,13 @@ export const BUN_ISOLATED_FILES = new Set([
   // and a host-tools IPC endpoint (ECONNREFUSED / session-count drift under
   // batch co-process interference; R6 shard 2).
   'test/riff-host-tools.test.ts',
+  // Nested receiver lifecycle + archive/afterAll proof must run in its own
+  // process. CI run 47057778506 shard 2 failed in a shared batch, then passed
+  // alone; increasing nested spawn timeouts would not remove that interference.
+  'test/execution-capacity-birth-fixture-hygiene.test.ts',
+  // Real native lease drivers keep module/store state and owned process groups;
+  // durable-wait setup timed out only in the same shared batch, isolated retries pass.
+  'test/guard-adequacy-224a.test.ts',
   // Managed-spawn process-tree cleanup spawns a detached installer whose PID
   // is read from a marker file; under shared-batch co-process interference a
   // sibling's leaked child_process/fs mock makes the marker read back 0
@@ -175,6 +182,11 @@ export const BUN_ISOLATED_FILES = new Set([
   // batch-only; every one-file-per-process retry passed. Keep its process
   // boundary like the other real-CLI subprocess suites above.
   'test/dispatch-continue-binding-cli.test.ts',
+  // Root-help/send argv suites spawn many real CLI processes with held-open
+  // socket stdin. In the 2026-12-05 scoped-token five-file batch, the bad --as
+  // case hit the 180s timeout only alongside token-store siblings; every file
+  // passed its isolated retry. Keep the process-spawn suite out of shared batches.
+  'test/cli-root-help.test.ts',
 ]);
 
 const GLOBAL_ROOTS = new Set([

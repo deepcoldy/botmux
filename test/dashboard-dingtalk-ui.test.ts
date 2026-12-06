@@ -30,7 +30,7 @@ const row: DingtalkConnectionDto = {
 const config: DingtalkConfigViewDto = {
   id: row.id, revision: '2'.repeat(64), displayName: row.label,
   cli: 'codex', backend: 'pty', model: '', workingDirectory: '/host/work',
-  groupSessionMode: 'per_user', allowedUsers: ['admin', 'staff'], admins: ['admin'],
+  groupSessionMode: 'per_user', hideLocalAddresses: true, allowedUsers: ['admin', 'staff'], admins: ['admin'],
   clientIdHint: row.clientIdHint, corpIdHint: '…corpid', robotCodeHint: '…robot', managedCorePort: 9000,
   credentialSource: 'env', secretEnvName: 'DINGTALK_CLIENT_SECRET',
   availableClis: ['codex', 'claude-code'], availableBackends: ['pty', 'tmux'],
@@ -110,7 +110,7 @@ describe('DingTalk custom profile', () => {
     expect(api.patch).toHaveBeenCalledWith(row.id, {
       revision: config.revision, displayName: config.displayName, cli: config.cli, backend: config.backend,
       model: 'optional-model', workingDirectory: config.workingDirectory, groupSessionMode: 'per_user',
-      allowedUsers: ['admin', 'staff', 'new'],
+      allowedUsers: ['admin', 'staff', 'new'], hideLocalAddresses: true,
     });
     expect(page.root.findByProps({ 'data-dingtalk-restart': 'required' })).toBeDefined();
   });

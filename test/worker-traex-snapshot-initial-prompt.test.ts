@@ -11,6 +11,7 @@ import { decideDurableArgvReattachSubmission, decideFlushSubmissionRejectionSett
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
 import { isolationPanePolicyDigest } from '../src/adapters/cli/read-isolation.js';
 import type { PtyHandle } from '../src/adapters/cli/types.js';
+import { attentionSendSupported } from '../src/core/attention-send-capability.js';
 import {
   inputForcesSerialTurn,
   resolveInitialPromptDelivery,
@@ -90,7 +91,10 @@ function buildInitHandlerHarness(overrides: Record<string, any> = {}) {
     applySessionOwnerEnv: noop,
     setDefaultLocale: noop,
     registerPromptOverrideResolver: noop,
-    sessionStore: { init: vi.fn() },
+    // spawnCliBody 启动时经 sessionStore.getSessionFresh 重读会话行（attention
+    // 能力门控用）；harness 的最小 mock 需提供该导出，返回 undefined 时谓词按
+    // cfg 上的上下文字段判定。
+    sessionStore: { init: vi.fn(), getSessionFresh: vi.fn(() => undefined) },
     sessionLarkTransportEnabled: () => false,
     config: { daemon: { backendType: 'pty' }, web: { workerHost: '127.0.0.1' } },
     resolveRenderDimensions: () => ({ cols: 160, rows: 50 }),
@@ -341,6 +345,12 @@ async function runRealSpawnBodyThroughTraexGate(opts: {
     isolationPaneMarkerPath: () => '/tmp/pane-marker',
     policyOffTombstonePath: () => '/tmp/tombstone',
     sessionLarkTransportEnabled: () => true,
+    // spawnCliBody 启动时调用 attention 能力谓词（PR #4158 接线）；注入真实
+    // 纯函数，其依赖的 sessionStore mock 已在默认 scope 提供 getSessionFresh。
+    attentionSendSupported,
+    // master #4103 在 spawnCliBody 新增的 atomcode scratch 预检依赖；TraeX
+    // 用例的 cliId 下该纯函数返回 false，注入真实实现以保持抽取执行完整。
+    shouldSkipAtomcodeScratchResumeProbe,
     hostEntryExistsNoFollow: () => false,
     readIsolationOriginChannelId: undefined,
     shouldColdStartCodexAppReattach: () => false,

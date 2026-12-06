@@ -189,8 +189,13 @@ describe('durable schedule coordinator', () => {
   it('prunes expired claims when deleteAuxiliaryState is available and degrades gracefully otherwise', async () => {
     let now = 10_000;
     const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    // #4316 lands the real deleteAuxiliaryState on the base SQLite store; the
+    // degrade-gracefully case must use an explicit capability-less store.
+    const storeWithoutDelete = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      deleteAuxiliaryState: undefined,
+    }) as SqliteDurableCoordinationStore;
     const coordNoDelete = createDurableScheduleCoordinator({
-      store,
+      store: storeWithoutDelete,
       replicaId: 'pod-a',
       ownerId: 'sched-a',
       now: () => now,

@@ -199,7 +199,11 @@ export type TriggerErrorCode =
   | 'trigger_failed'
   | 'wait_timeout'
   | 'no_output'
-  | 'workflow_trigger_not_implemented';
+  | 'workflow_trigger_not_implemented'
+  | 'replica_draining'
+  | 'replica_draining_no_peer'
+  | 'peer_forward_failed'
+  | 'peer_forward_timeout';
 
 /** Async lifecycle for `GET /api/sessions/:id/trigger-result`.
  *  Programmatic callers (task runners) branch on this instead of ok/action:
@@ -307,6 +311,12 @@ export function hasTriggerActor(raw: unknown): boolean {
 export function hasTriggerIdentityClaim(raw: unknown): boolean {
   return hasTriggerActor(raw)
     || (isRecord(raw) && (Object.hasOwn(raw, 'actorUnionId') || Object.hasOwn(raw, 'runAs')));
+}
+
+/** True when a trigger payload requests a host-only option such as an explicit `options.workingDir`. */
+export function hasTriggerHostOption(raw: unknown): boolean {
+  if (!isRecord(raw) || !isRecord(raw.options)) return false;
+  return Object.hasOwn(raw.options, 'workingDir') && raw.options.workingDir !== undefined;
 }
 
 export function validateTriggerRequest(raw: unknown, verifiedUserWebhook = false, allowEnv = false): { ok: true; request: TriggerRequest } | { ok: false; status: number; body: TriggerResponse } {

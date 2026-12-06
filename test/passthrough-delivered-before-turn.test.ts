@@ -230,7 +230,7 @@ describe('passthrough delivery is reported at the worker-accept boundary', () =>
     expect(ds.messageListenerPassthrough?.workerGeneration).toBe(1);
 
     releaseDetach(true);
-    await expect(moving).resolves.toEqual({ ok: true });
+    await expect(moving).resolves.toMatchObject({ ok: true });
     expect(replacementSend).toHaveBeenCalledWith(expect.objectContaining({ type: 'raw_input', turnId: 'om_buffered_raw' }));
     expect(ds.messageListenerPassthrough?.workerGeneration).toBe(2);
     expect(recordMessageListenerTurnTerminal(ds, { turnId: 'om_buffered_raw', status: 'completed' }, 1)).toBe(false);

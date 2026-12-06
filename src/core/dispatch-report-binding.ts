@@ -406,6 +406,40 @@ export function resolveDispatchReportContinuation(input: {
 }
 
 /**
+ * 派发交回落点：`dispatchRoot` 的回报绑定属于**同 app 的另一会话**时，调用方不能代派
+ * （代派会把结果写进别人的报告链）。此处只做归属判断，不改写绑定；实际注入由 daemon
+ * 按同一绑定复核后投给持有绑定的会话。
+ */
+export function resolveDispatchHandoffTarget(input: {
+  registry: Record<string, unknown>;
+  secret: string;
+  dispatchRoot: string;
+  callerAppId: string;
+  callerSessionId: string;
+}):
+  | { ok: true; target: { sessionId: string; larkAppId: string; chatId?: string; scope?: 'thread' | 'chat' } }
+  | { ok: false; error: 'dispatch_handoff_unavailable' } {
+  const resolved = resolveVerifiedDispatchReportTarget({
+    registry: input.registry,
+    dispatchRoot: input.dispatchRoot,
+    secret: input.secret,
+  });
+  if (!resolved.ok) return { ok: false, error: 'dispatch_handoff_unavailable' };
+  const { binding } = resolved;
+  if (binding.targetLarkAppId !== input.callerAppId) return { ok: false, error: 'dispatch_handoff_unavailable' };
+  if (binding.targetSessionId === input.callerSessionId) return { ok: false, error: 'dispatch_handoff_unavailable' };
+  return {
+    ok: true,
+    target: {
+      sessionId: binding.targetSessionId,
+      larkAppId: binding.targetLarkAppId,
+      ...(binding.targetChatId ? { chatId: binding.targetChatId } : {}),
+      ...(binding.targetScope ? { scope: binding.targetScope } : {}),
+    },
+  };
+}
+
+/**
  * Whether `dispatchRoot` is a registered dispatch in `<dataDir>/orchestrate-dispatch.json`.
  *
  * - `registered`: a binding signed with the fleet secret exists.

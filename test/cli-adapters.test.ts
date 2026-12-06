@@ -30,6 +30,7 @@ vi.mock('node:child_process', () => ({
 
 import { createCliAdapterSync, resolveEffectiveCliId } from '../src/adapters/cli/registry.js';
 import { t } from '../src/i18n/index.js';
+import { escapeXmlTagLikeTokens } from '../src/utils/xml.js';
 import { busyProbeRegion } from '../src/utils/busy-probe.js';
 import { shouldWriteNow } from '../src/utils/input-gate.js';
 import { isTypeAheadBlockedByBypass, resolvePtyInputPolicy } from '../src/utils/pty-input-policy.js';
@@ -114,7 +115,7 @@ describe('createCliAdapterSync factory', () => {
     if (isRemoteCliId(id) && id !== 'remote-runner') expect(adapter.resolvedBin).toBe('');
     // dsh joins the bundled-Node-runner group (upstream #858): its resolvedBin is
     // the node binary, not the pinned path.
-    else if (id === 'codex-app' || id === 'mira' || id === 'mir' || id === 'dsh' || id === 'minimax' || id === 'atomcode') expect(adapter.resolvedBin).toBe(process.execPath);
+    else if (id === 'codex-app' || id === 'mira' || id === 'mir' || id === 'dsh' || id === 'minimax' || id === 'atomcode' || id === 'qodercli') expect(adapter.resolvedBin).toBe(process.execPath);
     else expect(adapter.resolvedBin).toBe(`/opt/${id}`);
   });
 });
@@ -451,6 +452,53 @@ describe('claude-code buildArgs', () => {
       expect(buildBotmuxShellHints(locale, true).join('\n')).not.toContain('botmux skill show botmux-send');
       expect(buildBotmuxShellHints(locale, false, 'transcript', 'doubao').join('\n')).not.toContain('botmux skill show botmux-send');
     }
+  });
+
+  it.each(['zh', 'en'] as const)('explains how to flag hard human blockers in %s Feishu prompts', locale => {
+    const send = [buildBotmuxSystemPromptText({ locale, cliId: 'codex' }), ...buildBotmuxShellHints(locale, false, 'send', 'codex')];
+    const command = send.filter(prompt => prompt.includes('botmux send --attention'));
+    expect(command).toHaveLength(2);
+    const nativeSkillTranscript = [
+      buildBotmuxSystemPromptText({ locale, cliId: 'codex', replyDelivery: 'transcript', solo: true }),
+      ...buildBotmuxShellHints(locale, false, 'transcript', 'codex'),
+    ];
+    expect(nativeSkillTranscript.filter(prompt => /botmux-send`?.*--attention/.test(prompt))).toHaveLength(2);
+    const noNativeTranscript = buildBotmuxShellHints(locale, false, 'transcript', 'codex', { hasNativeSkillChannel: false }).join('\n');
+    expect(noNativeTranscript).toContain('botmux send --attention');
+    // Independent guard for the dedicated anti-double-forward finish line. The
+    // older minimal-send paragraph also contains the sentinel, so checking only
+    // BOTMUX_NOTHING_TO_SEND would not catch deletion of this instruction.
+    expect(noNativeTranscript).toContain(t('ai.routing.human_blocker_transcript_finish', undefined, locale));
+    for (const prompt of [
+      buildBotmuxSystemPromptText({ locale, noTransport: true, cliId: 'codex' }),
+      ...buildBotmuxShellHints(locale, true, 'send', 'codex'),
+      buildBotmuxSystemPromptText({ locale, cliId: 'doubao', replyDelivery: 'transcript' }),
+      ...buildBotmuxShellHints(locale, false, 'transcript', 'doubao', { hasNativeSkillChannel: false }),
+    ]) expect(prompt).not.toContain('--attention');
+  });
+
+  it.each(['zh', 'en'] as const)('omits only human-blocker guidance when attention send is unsupported in %s', locale => {
+    const systemSend = buildBotmuxSystemPromptText({ locale, cliId: 'codex', attentionSendSupported: false });
+    const shellSend = buildBotmuxShellHints(locale, false, 'send', 'codex', { attentionSendSupported: false }).join('\n');
+    const systemTranscript = buildBotmuxSystemPromptText({ locale, cliId: 'codex', replyDelivery: 'transcript', attentionSendSupported: false });
+    const shellTranscript = buildBotmuxShellHints(locale, false, 'transcript', 'codex', { attentionSendSupported: false }).join('\n');
+    const noNativeTranscript = buildBotmuxShellHints(locale, false, 'transcript', 'codex', {
+      hasNativeSkillChannel: false,
+      attentionSendSupported: false,
+    }).join('\n');
+    for (const prompt of [systemSend, shellSend, systemTranscript, shellTranscript, noNativeTranscript]) {
+      expect(prompt).not.toContain('botmux send --attention');
+      for (const key of ['ai.routing.human_blocker', 'ai.routing.human_blocker_transcript', 'ai.routing.human_blocker_transcript_finish']) {
+        expect(prompt).not.toContain(t(key, undefined, locale));
+      }
+    }
+    // Removing an unsupported optional hand must not remove the existing
+    // ordinary blocker delivery contracts on either reply path.
+    expect(systemSend).toContain(t('ai.routing.usage_send', undefined, locale));
+    expect(shellSend).toContain(t('ai.shell.how_to_send', undefined, locale));
+    expect(systemTranscript).toContain(t('ai.routing.intro_transcript', undefined, locale));
+    expect(shellTranscript).toContain(t('ai.shell.intro_transcript', undefined, locale));
+    expect(noNativeTranscript).toContain(escapeXmlTagLikeTokens(t('ai.shell.send_without_skill_transcript', undefined, locale)));
   });
 
   it('keeps the final-answer feedback hint aligned across both injection paths', () => {

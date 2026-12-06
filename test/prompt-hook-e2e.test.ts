@@ -11,7 +11,7 @@
  *    real sidecar on disk.
  *  - Post-build `<botmux_skills>` (`prepareCliPluginGeneration`) and LinkRef
  *    (`prepareLinkRefTurnPayload`) appends rekey short (<30 char) sidecars.
- *  - Real `src/cli.ts user-prompt-hook` subprocess claims via real loopback
+ *  - Source and standalone `user-prompt-hook` subprocesses claim via real loopback
  *    Daemon IPC `POST /api/sessions/:sid/prompt-ctx/claim` (both host HMAC and
  *    sandbox rotating capability auth), forwards `prompt_submitted` to worker,
  *    and prints valid `hookSpecificOutput.additionalContext` JSON with exit 0.
@@ -63,9 +63,14 @@ import type { DaemonSession } from '../src/core/types.js';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..');
 const CLI_ENTRY = join(REPO_ROOT, 'src', 'cli.ts');
+const STANDALONE_ENTRY = join(REPO_ROOT, 'src', 'standalone-entry.ts');
 const HOST_SECRET = 'e2e-prompt-hook-host-secret-0123456789abcdef';
 const CAPABILITY = 'abcdef01'.repeat(8);
 const APP_ID = 'cli_e2e_hook_default_on';
+const PROMPT_HOOK_ENTRIES = [
+  { name: 'CLI', entry: CLI_ENTRY },
+  { name: 'standalone', entry: STANDALONE_ENTRY },
+];
 
 async function runUserPromptHook(opts: {
   homeDir: string;
@@ -74,6 +79,7 @@ async function runUserPromptHook(opts: {
   ipcPort: number;
   prompt: string;
   relayDir?: string;
+  entry?: string;
   promptId?: string;
   nativeWakePromptId?: string;
 }): Promise<{ status: number | null; stdout: string; stderr: string }> {
@@ -86,6 +92,7 @@ async function runUserPromptHook(opts: {
     BOTMUX_LARK_APP_ID: APP_ID,
     BOTMUX_DAEMON_IPC_PORT: String(opts.ipcPort),
   };
+  delete env.BOTMUX_RIFF_HOST_TOOLS;
   if (opts.relayDir) env.BOTMUX_SEND_RELAY = opts.relayDir;
   else delete env.BOTMUX_SEND_RELAY;
   if (opts.nativeWakePromptId) {
@@ -93,7 +100,7 @@ async function runUserPromptHook(opts: {
   } else delete env[CLAUDE_NATIVE_WAKE_MARKER];
 
   return new Promise((resolveDone, rejectDone) => {
-    const child = spawn(command, [...prefixArgs, CLI_ENTRY, 'user-prompt-hook'], {
+    const child = spawn(command, [...prefixArgs, opts.entry ?? CLI_ENTRY, 'user-prompt-hook'], {
       cwd: REPO_ROOT,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -203,7 +210,7 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     rmSync(rootDir, { recursive: true, force: true });
   });
 
-  it('leaves native wakes to the transcript and keeps ordinary same-prefix claims working', async () => {
+  it.each(PROMPT_HOOK_ENTRIES)('keeps ordinary same-prefix claims working after a native wake via $name', async ({ entry }) => {
     const sessionId = 'e2e-native-wake';
     const turnId = 'om_existing';
     const worker = new EventEmitter();
@@ -224,7 +231,12 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     const nativeWakePromptId = 'ba5278d1-aef0-499c-a707-e7fe8899f8c1';
     const prompt = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>completed</status>\n</task-notification>';
     expect(writePromptContext(sessionId, turnId, prompt, 'IM context')).toBe('written');
-    const hook = { homeDir, dataDir, sessionId, ipcPort: handle!.port, prompt, nativeWakePromptId };
+    const registry = join(dataDir, 'dashboard-daemons');
+    mkdirSync(registry, { recursive: true });
+    writeFileSync(join(registry, `${APP_ID}.json`), JSON.stringify({
+      larkAppId: APP_ID, ipcPort: handle!.port, lastHeartbeat: Date.now(),
+    }));
+    const hook = { homeDir, dataDir, sessionId, ipcPort: 1, prompt, nativeWakePromptId, entry };
 
     const native = await runUserPromptHook({ ...hook, promptId: nativeWakePromptId });
     expect(native.status).toBe(0);
@@ -253,11 +265,11 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     });
   });
 
-  it('blocks a recognized native wake on a dead IPC port while an ordinary prompt stays fail-open', async () => {
+  it.each(PROMPT_HOOK_ENTRIES)('blocks a native wake on a dead port and accepts ordinary prompts via $name', async ({ entry }) => {
     const sessionId = 'e2e-native-dead-port';
     const prompt = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>failed</status>\n</task-notification>';
     const promptId = 'ba5278d1-aef0-499c-a707-e7fe8899f8c1';
-    const hook = { homeDir, dataDir, sessionId, ipcPort: 1 };
+    const hook = { homeDir, dataDir, sessionId, ipcPort: 1, entry };
     const native = await runUserPromptHook({ ...hook, prompt, promptId, nativeWakePromptId: promptId });
     expect(native.status).toBe(2);
     expect(native.stderr).toContain('Botmux could not check this background wake');
@@ -428,6 +440,8 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(sid => (sid === sessionId ? liveDs : undefined));
 
     const claudeTypedOpening = sanitizeClaudeInput(generation.prompt);
+    // Opening success claim stays on the source/dist CLI entry so the cli.ts
+    // dispatch wiring (not only the standalone leaf branch) is regression-covered.
     const openingHookRes = await runUserPromptHook({
       homeDir,
       dataDir,
@@ -446,7 +460,9 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     expect(workerMessages.some(m => (m as { type?: string }).type === 'prompt_submitted')).toBe(true);
 
     // Second claim for the same turn is a clean fail-open no-op (sidecar unlinked on first claim).
+    // Route the replay through the standalone entry to cover its empty-output miss path.
     const replayHookRes = await runUserPromptHook({
+      entry: STANDALONE_ENTRY,
       homeDir,
       dataDir,
       sessionId,
@@ -500,6 +516,7 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
       expect(preparedFollowUp.content).toContain('<botmux_link_refs>');
 
       const followUpHookRes = await runUserPromptHook({
+        entry: STANDALONE_ENTRY,
         homeDir,
         dataDir,
         sessionId,

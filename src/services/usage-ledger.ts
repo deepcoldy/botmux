@@ -37,8 +37,14 @@ export interface UsageLedgerRecord {
   /** 'ownership' marks a zero-delta marker written at session spawn so
    *  consumers can exclude the session from native parsers BEFORE its first
    *  positive delta lands; 'reset' durably records a new baseline epoch with
-   *  zero usage deltas. Neither is a billable event. */
-  kind?: 'ownership' | 'reset';
+   *  zero usage deltas. Neither is a billable event. 'checkpoint' records an
+   *  identity-only advance (unchanged cumulative totals, a new
+   *  nativeCheckpoint / cliSessionId, e.g. an equal-total switch between
+   *  duplicate transcript paths) as a replayable zero-delta control line that
+   *  carries modelTotals and bumps the epoch, giving identity moves a total
+   *  order (and distinct deterministic recordIds) across cycles, equal
+   *  timestamps, state loss and ledger-only restart. */
+  kind?: 'ownership' | 'reset' | 'checkpoint';
   recordId: string;
   ts: string;
   nativeCheckpoint?: string;
@@ -112,6 +118,11 @@ interface SessionBaseline {
   inputTokenSemantics?: InputTokenSemantics;
   recordedAt: string;
   nativeCheckpoint?: string;
+  /** Byte offset paired with the native checkpoint for bounded post-anchor
+   *  recovery. Stored only in state baselines, never in usage JSONL records. */
+  nativeOffset?: number;
+  /** Aggregate model at the checkpoint, used only to seed bounded recovery. */
+  model?: string;
   /** Native conversation identity paired with the checkpoint. AtomCode bucket
    *  high-water applies only while this identity is unchanged; /new must reset. */
   cliSessionId?: string;
@@ -254,6 +265,7 @@ function baselineFromLedger(dir: string, sessionId: string, cliId: string | unde
           ...(semanticsPresent ? { inputTokenSemantics: latest.inputTokenSemantics } : {}),
           recordedAt: typeof latest.ts === 'string' ? latest.ts : new Date(0).toISOString(),
           ...(typeof latest.nativeCheckpoint === 'string' ? { nativeCheckpoint: latest.nativeCheckpoint } : {}),
+          ...(typeof latest.model === 'string' ? { model: latest.model } : {}),
           ...(typeof latest.cliSessionId === 'string' ? { cliSessionId: latest.cliSessionId } : {}),
           epoch: finiteNum(latest.epoch),
           models: normalizeModelTokenUsage(latest.modelTotals, {
@@ -268,7 +280,9 @@ function baselineFromLedger(dir: string, sessionId: string, cliId: string | unde
 }
 
 /** Of two baseline candidates, pick the newer: higher epoch wins; within an
- *  epoch totals are monotonic, so the larger sum wins. */
+ *  epoch totals are monotonic, so the larger sum wins. Identity-only checkpoint
+ *  advances bump the epoch, so cyclic path switches and equal timestamps still
+ *  get a total ordering without a clock-based tie-break. */
 function newerBaseline(a: SessionBaseline | undefined | null, b: SessionBaseline | undefined | null): SessionBaseline | undefined {
   if (!a) return b ?? undefined;
   if (!b) return a;
@@ -427,21 +441,25 @@ export function recordSessionUsage(args: RecordSessionUsageArgs): UsageLedgerRec
       outputTokens: cur.outputTokens,
       cacheReadTokens: cur.cacheReadTokens,
       cacheCreateTokens: cur.cacheCreateTokens,
+      model: cur.model,
       inputTokenSemantics: 'uncached',
       recordedAt: now.toISOString(),
       ...(cur.nativeCheckpoint ? { nativeCheckpoint: cur.nativeCheckpoint } : {}),
+      ...(typeof cur.nativeOffset === 'number' ? { nativeOffset: cur.nativeOffset } : {}),
       ...(args.cliSessionId ? { cliSessionId: args.cliSessionId } : {}),
       epoch: prevEpoch,
       ...(models ? { models } : {}),
     };
 
     if (deltaInput < 0 || deltaOutput < 0 || deltaCacheRead < 0 || deltaCacheCreate < 0) {
-      // AtomCode native totals are monotonic within a session. A lower duplicate
-      // bucket is stale evidence, not /clear: retain the persisted cross-path
-      // high-water so deleting/reselecting it cannot bill the higher copy again.
-      // A regression at the SAME checkpoint or a native /new generation keeps
-      // the ordinary reset semantics.
-      if (args.cliId === 'atomcode' && prev?.nativeCheckpoint && cur.nativeCheckpoint
+      // AtomCode and Qoder CLI native totals are monotonic within a session. A
+      // lower duplicate copy at a different path (e.g. isolated BOT_HOME vs host
+      // config dir, or another project bucket/slug) is stale evidence, not
+      // /clear: retain the persisted cross-path high-water so switching between
+      // copies cannot bill the higher copy again. A regression at the SAME
+      // checkpoint or a native /new generation keeps the ordinary reset semantics.
+      if ((args.cliId === 'atomcode' || args.cliId === 'qodercli')
+        && prev?.nativeCheckpoint && cur.nativeCheckpoint
         && prev.cliSessionId && args.cliSessionId && prev.cliSessionId === args.cliSessionId
         && prev.nativeCheckpoint !== cur.nativeCheckpoint) return null;
 
@@ -486,7 +504,61 @@ export function recordSessionUsage(args: RecordSessionUsageArgs): UsageLedgerRec
       return null;
     }
     if (deltaInput === 0 && deltaOutput === 0 && deltaCacheRead === 0 && deltaCacheCreate === 0) {
-      if (models && !previousModels) {
+      // Equal totals mean there is no delta to bill, but the selected native
+      // identity may have moved to another transcript path carrying the same
+      // cumulative totals (a duplicate copy the resolver now selects by mtime).
+      // Advance the persisted checkpoint/cliSessionId to the current identity:
+      // otherwise a later shrink of the CURRENT copy compares against the stale
+      // path checkpoint and is swallowed as a cross-path duplicate, skipping
+      // the same-checkpoint reset and under-billing the regrowth.
+      const identityChanged = !!cur.nativeCheckpoint
+        && (prev?.nativeCheckpoint !== cur.nativeCheckpoint
+          || (!!args.cliSessionId && !!prev?.cliSessionId && prev.cliSessionId !== args.cliSessionId));
+      // An identity move is a baseline generation change even though totals do
+      // not shrink: bumping the epoch gives replay/state selection a total
+      // order (cyclic A->B->A->C switches, equal timestamps, cross-day files)
+      // and makes each control record's deterministic recordId unique.
+      const identityEpoch = identityChanged ? prevEpoch + 1 : prevEpoch;
+      if (identityChanged) baseline.epoch = identityEpoch;
+      if (identityChanged) {
+        // Durable, replayable control event: the identity move must survive a
+        // state-file write failure or a state loss followed by ledger-only
+        // restart (state is a cache; the ledger is the crash-recovery source
+        // of truth). Zero deltas; the epoch bump marks the new identity
+        // generation. modelTotals lets replay restore per-model attribution.
+        const checkpointRecord: UsageLedgerRecord = {
+          v: 2,
+          inputTokenSemantics: 'uncached',
+          kind: 'checkpoint',
+          recordId: deterministicRecordId(args.sessionId, identityEpoch, prev, cur),
+          ts: occurredAt.toISOString(),
+          epoch: identityEpoch,
+          ...(args.larkAppId ? { larkAppId: args.larkAppId } : {}),
+          sessionId: args.sessionId,
+          ...(args.cliId ? { cliId: args.cliId } : {}),
+          ...(args.cliSessionId ? { cliSessionId: args.cliSessionId } : {}),
+          ...(args.chatId ? { chatId: args.chatId } : {}),
+          ...(args.title ? { title: args.title } : {}),
+          ...(args.workingDir ? { workingDir: args.workingDir } : {}),
+          ...(args.callerOpenId ? { callerOpenId: args.callerOpenId } : {}),
+          model: cur.model,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheCreateTokens: 0,
+          totalInputTokens: cur.inputTokens,
+          totalOutputTokens: cur.outputTokens,
+          totalCacheReadTokens: cur.cacheReadTokens,
+          totalCacheCreateTokens: cur.cacheCreateTokens,
+          ...(models ? { modelTotals: models } : {}),
+          ...(cur.nativeCheckpoint ? { nativeCheckpoint: cur.nativeCheckpoint } : {}),
+        };
+        // Append first, then advance memory/state — same ordering as the reset
+        // and positive paths, so a failed state write still leaves the new
+        // identity replayable from the ledger.
+        appendFileSync(ledgerFilePath(dir, occurredAt), JSON.stringify(checkpointRecord) + '\n');
+      }
+      if ((models && !previousModels) || identityChanged) {
         sessionBaselineMemory.set(baselineMemoryKey(dir, args.larkAppId, args.sessionId), baseline);
         state.sessions[args.sessionId] = baseline;
         saveState(dir, args.larkAppId, state, now);
@@ -620,9 +692,11 @@ export function anchorSessionUsage(args: RecordSessionUsageArgs): void {
       outputTokens: args.usage.outputTokens,
       cacheReadTokens: args.usage.cacheReadTokens,
       cacheCreateTokens: args.usage.cacheCreateTokens,
+      model: args.usage.model,
       inputTokenSemantics: 'uncached',
       recordedAt: now.toISOString(),
       ...(args.usage.nativeCheckpoint ? { nativeCheckpoint: args.usage.nativeCheckpoint } : {}),
+      ...(typeof args.usage.nativeOffset === 'number' ? { nativeOffset: args.usage.nativeOffset } : {}),
       ...(args.cliSessionId ? { cliSessionId: args.cliSessionId } : {}),
       // Anchors start a new epoch: transitions after a re-anchor must never
       // collide with recordIds from before it.
@@ -661,7 +735,7 @@ function ledgerArgsForDaemonSession(ds: DaemonSession): Omit<RecordSessionUsageA
   const workingDir = ds.workingDir ?? s.workingDir;
   // fresh: ledger snapshots are turn-boundary exact — bypass the dashboard
   // read throttle (incremental folding keeps this cheap).
-  const usage = getSessionTokenUsage({
+  const read = () => getSessionTokenUsage({
     cliId: s.cliId ?? 'unknown',
     sessionId: s.sessionId,
     cliSessionId: s.cliSessionId,
@@ -669,6 +743,16 @@ function ledgerArgsForDaemonSession(ds: DaemonSession): Omit<RecordSessionUsageA
     larkAppId: ds.larkAppId ?? s.larkAppId,
     fresh: true,
   }, true);
+  let usage = read();
+  // Retry a degraded model recovery once within this ledger cycle. Besides the
+  // terminal close flush, this prevents a one-shot read error from creating a
+  // withheld interval whose recovery budget can be exceeded by the next turn.
+  if (usage?.modelRecoveryIncomplete) {
+    const retried = read();
+    // A failed retry must not replace a usable degraded snapshot. Anchors and
+    // no-baseline reconciliation still need its token/checkpoint provenance.
+    if (retried) usage = retried;
+  }
   return {
     sessionId: s.sessionId,
     usage,
@@ -682,6 +766,15 @@ function ledgerArgsForDaemonSession(ds: DaemonSession): Omit<RecordSessionUsageA
   };
 }
 
+/** Only positive-delta appends are withheld for an unresolved model. Anchors
+ *  still advance their token/checkpoint baseline so historical usage cannot be
+ *  billed from zero after recovery. */
+function shouldWithholdModelIncompleteDelta(args: { sessionId: string; usage: SessionTokenUsage | null }): boolean {
+  if (!args.usage?.modelRecoveryIncomplete) return false;
+  logger.warn(`usage-ledger: withholding model-incomplete delta for session ${args.sessionId}; retry on the next fresh read`);
+  return true;
+}
+
 /** Turn boundary (idle/limited edge, session close): append the delta. */
 export function recordUsageForDaemonSession(ds: DaemonSession, opts?: DaemonSessionLedgerOpts): UsageLedgerRecord | null {
   try {
@@ -690,9 +783,9 @@ export function recordUsageForDaemonSession(ds: DaemonSession, opts?: DaemonSess
     const dir = opts?.ledgerDir ?? defaultLedgerDir();
     const state = loadState(dir, args.larkAppId);
     const baseline = resolveBaseline(dir, args.larkAppId, args.sessionId, args.cliId, state.sessions[args.sessionId]);
-    return baseline
-      ? recordUsageSinceBaseline(ds, { ...args, usage: args.usage }, baseline, opts)
-      : recordSessionUsage({ ...args, usage: args.usage, ...opts });
+    if (baseline) return recordUsageSinceBaseline(ds, { ...args, usage: args.usage }, baseline, opts);
+    if (shouldWithholdModelIncompleteDelta(args)) return null;
+    return recordSessionUsage({ ...args, usage: args.usage, ...opts });
   } catch (err: any) {
     logger.error(`usage-ledger: failed to record daemon session usage: ${err?.message ?? err}`);
     return null;
@@ -789,6 +882,30 @@ export function recordOwnershipForDaemonSession(ds: DaemonSession, opts?: Daemon
   }
 }
 
+/** Repair checkpoint-local provenance after a state-file loss, or after a
+ *  degraded anchor later proves the model at the SAME checkpoint. This is a
+ *  metadata-only update: totals and epoch stay unchanged and no delta is written. */
+function repairBaselineProvenance(
+  dir: string,
+  args: RecordSessionUsageArgs,
+  baseline: SessionBaseline,
+  opts?: DaemonSessionLedgerOpts,
+): void {
+  if (!baseline.nativeCheckpoint || baseline.nativeCheckpoint !== args.usage.nativeCheckpoint) return;
+  const healOffset = baseline.nativeOffset === undefined && args.usage.nativeOffset !== undefined;
+  const healModel = !baseline.model && !!args.usage.model;
+  if (!healOffset && !healModel) return;
+  const healed: SessionBaseline = {
+    ...baseline,
+    ...(healOffset ? { nativeOffset: args.usage.nativeOffset } : {}),
+    ...(healModel ? { model: args.usage.model } : {}),
+  };
+  sessionBaselineMemory.set(baselineMemoryKey(dir, args.larkAppId, args.sessionId), healed);
+  const state = loadState(dir, args.larkAppId);
+  state.sessions[args.sessionId] = healed;
+  saveState(dir, args.larkAppId, state, opts?.now ?? new Date());
+}
+
 function recordUsageSinceBaseline(
   ds: DaemonSession, args: RecordSessionUsageArgs, baseline: SessionBaseline,
   opts?: DaemonSessionLedgerOpts,
@@ -800,7 +917,14 @@ function recordUsageSinceBaseline(
   const previous = { ...args.usage, ...baseline, nativeCheckpoint: baseline.nativeCheckpoint };
   const fields = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheCreateTokens'] as const;
   if (fields.every(k => previous[k] === args.usage[k])
-      && (!baseline.nativeCheckpoint || baseline.nativeCheckpoint === args.usage.nativeCheckpoint)) return null;
+      && (!baseline.nativeCheckpoint || baseline.nativeCheckpoint === args.usage.nativeCheckpoint)) {
+    repairBaselineProvenance(opts?.ledgerDir ?? defaultLedgerDir(), args, baseline, opts);
+    return null;
+  }
+  // Counter resets are control events, not positive model-attributed deltas:
+  // persist the new epoch even while model recovery is unresolved.
+  if (fields.some(k => args.usage[k] < previous[k])) return recordSessionUsage({ ...args, ...opts });
+  if (shouldWithholdModelIncompleteDelta(args)) return null;
   const recovered = getSessionUsageRecovery({
     cliId: ds.session.cliId ?? 'unknown', sessionId: args.sessionId,
     cliSessionId: ds.session.cliSessionId, cwd: args.workingDir, larkAppId: args.larkAppId,
@@ -815,7 +939,6 @@ function recordUsageSinceBaseline(
     }
     return record;
   }
-  if (fields.some(k => args.usage[k] < previous[k])) return recordSessionUsage({ ...args, ...opts });
   // Preserve the checkpoint for retry; an unproven interval must not be billed as today's usage.
   logger.warn(`usage-ledger: attribution pending for session ${args.sessionId}`);
   return null;
@@ -835,9 +958,7 @@ export function reconcileUsageForDaemonSession(ds: DaemonSession, opts?: DaemonS
     const dir = opts?.ledgerDir ?? defaultLedgerDir();
     const state = loadState(dir, args.larkAppId);
     const baseline = resolveBaseline(dir, args.larkAppId, args.sessionId, args.cliId, state.sessions[args.sessionId]);
-    if (baseline) {
-      return recordUsageSinceBaseline(ds, { ...args, usage: args.usage }, baseline, opts);
-    }
+    if (baseline) return recordUsageSinceBaseline(ds, { ...args, usage: args.usage }, baseline, opts);
     anchorSessionUsage({ ...args, usage: args.usage, ...opts });
     return null;
   } catch (err: any) {

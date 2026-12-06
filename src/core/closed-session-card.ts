@@ -158,6 +158,7 @@ export function buildClosedSessionCard(
       worktreeCleanupState,
       !worktreeCleanupState && sessionWorktreeOffer(session) !== undefined,
       locale,
+      botCfg.hideClosedCardWorkingDir === true,
     ),
     closedCliId === 'remote-runner'
       ? {
@@ -166,5 +167,9 @@ export function buildClosedSessionCard(
           retentionSeconds: remoteContextRetentionSeconds(),
         }
       : undefined,
+    {
+      hideWorkingDir: botCfg.hideClosedCardWorkingDir === true,
+      hideResumeCommand: botCfg.hideClosedCardResumeCommand === true,
+    },
   );
 }

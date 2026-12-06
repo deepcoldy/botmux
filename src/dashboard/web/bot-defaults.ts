@@ -145,7 +145,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     id: 'steward',
     tab: 'sessions',
     titleKey: 'botDefaults.sectionSteward',
-    fieldKeys: ['botDefaults.stewardEnabled', 'botDefaults.stewardChat', 'botDefaults.stewardDecisionCards', 'botDefaults.stewardAutoJoin', 'botDefaults.stewardAutoJoinSolo', 'botDefaults.stewardCloseHints', 'botDefaults.stewardTaskHints', 'botDefaults.stewardGuide'],
+    fieldKeys: ['botDefaults.stewardEnabled', 'botDefaults.stewardChat', 'botDefaults.stewardDecisionCards', 'botDefaults.stewardTaskBoardCard', 'botDefaults.stewardAutoJoin', 'botDefaults.stewardAutoJoinSolo', 'botDefaults.stewardCloseHints', 'botDefaults.stewardTaskHints', 'botDefaults.stewardGuide', 'botDefaults.stewardVars', 'botDefaults.stewardEffective'],
   },
   {
     id: 'task-routing',
@@ -186,6 +186,11 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
   },
   { id: 'cross-bot', tab: 'sessions', titleKey: 'botDefaults.sectionCrossBot', fieldKeys: ['botDefaults.botToBotSameDir'] },
   { id: 'session-cap', tab: 'sessions', titleKey: 'botDefaults.sectionSessionCap', fieldKeys: ['botDefaults.maxLiveWorkers', 'botDefaults.idleSuspendMinutes'] },
+  { id: 'execution-concurrency', tab: 'sessions', titleKey: 'botDefaults.sectionExecutionConcurrency', fieldKeys: [
+    'executionConcurrency.enabled', 'executionConcurrency.defaultPerInitiator', 'executionConcurrency.totalPerBot',
+    'executionConcurrency.perInitiator', 'executionConcurrency.maxQueuedSessions', 'executionConcurrency.maxWaitMs',
+    'executionConcurrency.maxInputsPerSession', 'executionConcurrency.maxInputBytes', 'executionConcurrency.exemptScheduledPerCreator',
+  ] },
   // codex / codex-app（或留有显式覆盖的 Bot）才渲染，见 codexArchiveSectionVisible；覆盖全局 sessionCleanup.archiveCodex。
   { id: 'codex-archive', tab: 'sessions', titleKey: 'botDefaults.sectionCodexArchive', fieldKeys: ['botDefaults.archiveCodexLabel'] },
   { id: 'prompt-cache', tab: 'sessions', titleKey: 'botDefaults.sectionPromptCache', fieldKeys: [
@@ -209,6 +214,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     'botDefaults.cliIdentityMode.actor',
     'botDefaults.cliIdentityMode.mixed',
     'botDefaults.bytedcliPolicyTitle',
+    'botDefaults.bytedcliPolicySearch',
     'botDefaults.triggerUserAuthSource',
     'botDefaults.triggerUserAuthSourceDefault',
     'botDefaults.triggerUserAuthDelegateOnMention',
@@ -226,7 +232,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     tab: 'security',
     titleKey: 'botDefaults.sectionGrant',
     fieldKeys: [
-      'botDefaults.p2pOpen', 'botDefaults.scheduleCreateByTalkers', 'botDefaults.workflowAutoApproveHumanGates',
+      'botDefaults.p2pOpen', 'botDefaults.allowArbitraryMention', 'botDefaults.scheduleCreateByTalkers', 'botDefaults.workflowAutoApproveHumanGates',
       'botDefaults.autoApprovePermissionRequests', 'botDefaults.restrictGrant', 'botDefaults.autoGrantCard',
       'botDefaults.grantRequestToOwnerDm', 'botDefaults.trustSameOwnerBots', 'botDefaults.grantDelegateBots',
       'botDefaults.grantDurationDefault', 'botDefaults.quotaDefault',
@@ -237,7 +243,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     id: 'slash-commands',
     tab: 'security',
     titleKey: 'botDefaults.sectionSlashCommands',
-    fieldKeys: ['botDefaults.nativeSlashTitle', 'botDefaults.canTalkDaemon', 'botDefaults.customPassthrough', 'botDefaults.bareRenamePassthrough'],
+    fieldKeys: ['botDefaults.nativeSlashTitle', 'botDefaults.canTalkDaemon', 'botDefaults.customPassthrough', 'botDefaults.disabledPassthrough', 'botDefaults.bareRenamePassthrough'],
   },
   {
     id: 'card-behavior',
@@ -246,8 +252,8 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     fieldKeys: [
       'botDefaults.replyCardMode', 'botDefaults.autoStreaming', 'botDefaults.goalStatusCard', 'botDefaults.followUpReply', 'botDefaults.foldBackgroundUpdates', 'botDefaults.pinStreamingCard',
       'botDefaults.privateCard', 'botDefaults.writableLink', 'botDefaults.footerTiming',
-      'botDefaults.usageDisplay', 'botDefaults.showUsageQuota', 'botDefaults.silentTurnReactions', 'botDefaults.suppressResumeSuccessNotice', 'botDefaults.replyCardActions', 'botDefaults.replyCardNextStep',
-      'botDefaults.replyCardRecap',
+      'botDefaults.usageDisplay', 'botDefaults.showUsageQuota', 'botDefaults.silentTurnReactions', 'botDefaults.receivedReactionEmoji', 'botDefaults.doneReactionEmoji', 'botDefaults.suppressResumeSuccessNotice', 'botDefaults.hideClosedCardWorkingDir', 'botDefaults.hideClosedCardResumeCommand', 'botDefaults.replyCardActions', 'botDefaults.replyCardNextStep',
+      'botDefaults.replyCardRecap', 'botDefaults.taskProgressInCard', 'botDefaults.taskProgressMinSteps',
       'botDefaults.cotEnabled', 'botDefaults.replyCardTools', 'botDefaults.replyCardShowTools',
       'botDefaults.replyFooterEnabled', 'botDefaults.replyFooterBrand', 'botDefaults.replyFooterModel',
       'botDefaults.replyFooterUsage', 'botDefaults.replyFooterRecipients', 'botDefaults.replyFooterVoice',
@@ -320,6 +326,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     tile: 'quota-fallback',
     fieldKeys: [
       'botDefaults.quotaFallbackChainEnabled', 'botDefaults.quotaFallbackChainSteps',
+      'botDefaults.quotaFallbackChainNotice',
     ],
   },
   {
@@ -659,6 +666,7 @@ export type BotDefaultsRow = {
   defaultBackendType?: string | null;
   usageDisplay?: 'streaming' | 'footer' | 'off';
   showUsageQuota?: boolean;
+  usageQuotaSupported?: boolean;
   replyFooterEnabled?: boolean;
   replyFooterBrand?: boolean;
   replyFooterModel?: boolean;
@@ -677,7 +685,12 @@ export type BotDefaultsRow = {
   streamingCardAutoTitle?: boolean;
   pinStreamingCard?: boolean;
   silentTurnReactions?: boolean;
+  receivedReactionEmoji?: string | null;
+  doneReactionEmoji?: string | null;
   suppressResumeSuccessNotice?: boolean;
+  hideClosedCardWorkingDir?: boolean;
+  hideClosedCardResumeCommand?: boolean;
+  cardVisibilityWritePending?: boolean;
   codexAppCleanInput?: boolean;
   codexBrowser?: boolean;
   codexBrowserAutoApproveOrigins?: boolean;
@@ -689,6 +702,10 @@ export type BotDefaultsRow = {
   replyCardActions?: boolean;
   replyCardNextStep?: boolean;
   replyCardRecap?: boolean;
+  taskProgressInCard?: boolean | null;
+  taskProgressInCardDefault?: boolean;
+  taskProgressMinSteps?: number | null;
+  taskProgressMinStepsDefault?: number;
   /** Bot-level master switch for the native CoT (thinking process) message.
    *  Default ON — only an explicit false means disabled. */
   cotEnabled?: boolean;
@@ -714,6 +731,7 @@ export type BotDefaultsRow = {
     enabled: true;
     kinds: Array<'usage' | 'rate'>;
     steps: Array<{ cliId: string; model?: string }>;
+    notice?: 'owner-dm' | 'off';
   } | null;
   online?: boolean;
   startupBlocked?: {
@@ -753,6 +771,8 @@ export type BotDefaultsRow = {
   taskRouting?: import('../../core/task-routing/model.js').BotTaskRoutingConfig | null;
   /** Codex App 无进展提醒（#1162）。null = 默认（开启，90s）。 */
   noProgressNotify?: import('../../services/no-progress-notify-policy.js').NoProgressNotifyPolicy | null;
+  /** Per-bot execution admission override; null/absent = inherit the global layer. */
+  executionConcurrency?: import('../../core/execution-capacity-policy.js').ExecutionConcurrencyConfig | null;
   /** Per-bot prompt-cache override; null/absent = inherit the global default. */
   promptCache?: import('../../services/prompt-cache-policy.js').PromptCacheConfig | null;
   /** Per-bot automatic continuation after provider failures; null/absent = inherit. */
@@ -770,6 +790,7 @@ export type BotDefaultsRow = {
   sessionOwnerReminder?: import('../../core/session-owner-reminder.js').SessionOwnerReminderConfig | null;
   startupCommands?: string;
   customPassthroughCommands?: string;
+  disabledPassthroughCommands?: string;
   defaultPassthroughCommands?: string[];
   canTalkDaemonCommands?: string;
   /** Bare `/rename` goes to the CLI to name the session itself (default off). */
@@ -802,6 +823,7 @@ export type BotDefaultsRow = {
   autoGrantRequestCards?: boolean;
   restrictGrantCommands?: boolean;
   p2pOpen?: boolean;
+  allowArbitraryMention?: boolean;
   scheduleCreateByTalkers?: boolean;
   workflowAutoApproveHumanGates?: boolean;
   autoApprovePermissionRequests?: boolean;
@@ -893,6 +915,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['command-trigger', bot.commandTriggersConfigured !== false],
     ['cross-bot', bot.botToBotSameDir === false],
     ['session-cap', bot.maxLiveWorkers != null || bot.idleSuspendMinutes != null],
+    ['execution-concurrency', fields(bot.executionConcurrency)],
     ['codex-archive', bot.archiveCodex != null],
     ['prompt-cache', fields(bot.promptCache)],
     ['provider-recovery', fields(bot.providerRecovery)],
@@ -908,17 +931,17 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['trigger-user-auth', bot.triggerUserAuth?.enabled],
     ['lark-tool-binding', bot.larkToolBinding === false || bot.larkUserOwnerFallback === false],
     ['approval-compat', bot.autoAvoidApproval === false],
-    ['grant', bot.p2pOpen || bot.scheduleCreateByTalkers || bot.workflowAutoApproveHumanGates
+    ['grant', bot.allowArbitraryMention || bot.p2pOpen || bot.scheduleCreateByTalkers || bot.workflowAutoApproveHumanGates
       || bot.autoApprovePermissionRequests || bot.restrictGrantCommands || bot.autoGrantRequestCards === false
       || bot.grantRequestToOwnerDm || bot.trustSameOwnerBots === false || bot.grantDelegateBots?.length
       || bot.grantDefaultDurationMs != null || bot.messageQuotaDefaultLimit != null],
     ['blocked-users', bot.blockedUsersConfigured !== false],
-    ['slash-commands', text(bot.canTalkDaemonCommands) || text(bot.customPassthroughCommands) || bot.bareRenamePassthrough],
+    ['slash-commands', text(bot.canTalkDaemonCommands) || text(bot.customPassthroughCommands) || text(bot.disabledPassthroughCommands) || bot.bareRenamePassthrough],
     ['card-behavior', bot.replyCardMode === 'unified' || bot.disableStreamingCard || bot.hiddenStreamingCardButtons?.length
-      || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.streamingCardAutoTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.suppressResumeSuccessNotice || bot.goalStatusCard
+      || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.streamingCardAutoTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.receivedReactionEmoji || bot.doneReactionEmoji || bot.suppressResumeSuccessNotice || bot.hideClosedCardWorkingDir || bot.hideClosedCardResumeCommand || bot.goalStatusCard
       || bot.followUpReply || bot.foldBackgroundUpdates || bot.privateCard || bot.writableTerminalLinkInCard
       || bot.showReplyTiming || bot.showUsageQuota === false || (bot.usageDisplay != null && bot.usageDisplay !== 'streaming')
-      || bot.replyCardActions || bot.replyCardNextStep || bot.replyCardRecap || bot.cotEnabled === false
+      || bot.replyCardActions || bot.replyCardNextStep || bot.replyCardRecap || bot.taskProgressInCard != null || bot.taskProgressMinSteps != null || bot.cotEnabled === false
       || bot.replyCardShowTools === false || bot.replyCardNativeCot || REPLY_FOOTER_KEYS.some(key => bot[key] === false)],
     ['long-task-reminder', bot.longTaskReminder && (bot.longTaskReminder.enabled
       || bot.longTaskReminder.thresholdMinutes !== DEFAULT_LONG_TASK_REMINDER.thresholdMinutes
@@ -1297,6 +1320,20 @@ export async function fetchGlobalProviderRecovery(): Promise<{
     };
   } catch {
     return { providerRecovery: null, promptCache: null };
+  }
+}
+
+/** Machine-wide execution admission defaults used to preview a Bot override.
+ * Unreadable/redacted settings fail to null; the daemon remains the write authority. */
+export async function fetchGlobalExecutionConcurrency(): Promise<import('../../core/execution-capacity-policy.js').ExecutionConcurrencyConfig | null> {
+  try {
+    const response = await fetch('/api/settings');
+    if (!response.ok) return null;
+    const body = await response.json().catch(() => ({}));
+    const { normalizeExecutionConcurrencyConfig } = await import('../../core/execution-capacity-policy.js');
+    return normalizeExecutionConcurrencyConfig(body?.settings?.executionConcurrency) ?? null;
+  } catch {
+    return null;
   }
 }
 

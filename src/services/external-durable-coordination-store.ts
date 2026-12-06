@@ -11,6 +11,8 @@ import type {
   CompleteControlOperationAttemptInput,
   CompleteOutboxAttemptInput,
   ControlOperationMutationResult,
+  DeleteAuxiliaryStateInput,
+  DeleteAuxiliaryStateResult,
   DurableAuxiliaryStateRecord,
   DurableCoordinationStore,
   DurableControlOperationRecord,
@@ -298,6 +300,9 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
         throw new Error('durable coordination provider was terminated');
       }
       this.providerName = response.provider;
+      this.readStoreTime = response.capabilities?.includes('readStoreTime')
+        ? async () => await this.call('readStoreTime', null) as number
+        : undefined;
       this.readSessionLease = response.capabilities?.includes('readSessionLease')
         ? async sessionKey => {
             const result = await this.call('readSessionLease', sessionKey);
@@ -306,6 +311,9 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
             if (lease.sessionKey !== sessionKey) throw new Error('provider returned a mismatched session lease');
             return lease;
           }
+        : undefined;
+      this.deleteAuxiliaryState = response.capabilities?.includes('deleteAuxiliaryState')
+        ? async input => await this.call('deleteAuxiliaryState', input) as unknown as DeleteAuxiliaryStateResult
         : undefined;
       this.connected = true;
       this.initialConnectDone = true;
@@ -510,6 +518,8 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
     child?.kill('SIGTERM');
   }
 
+  readStoreTime?: () => Promise<number>;
+
   readSessionLease?: (sessionKey: string) => Promise<SessionLease | undefined>;
 
   async acquireSessionLease(input: AcquireSessionLeaseInput): Promise<SessionLeaseAcquisition> {
@@ -562,6 +572,8 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
   async writeAuxiliaryState(input: WriteAuxiliaryStateInput): Promise<WriteAuxiliaryStateResult> {
     return await this.call('writeAuxiliaryState', input) as unknown as WriteAuxiliaryStateResult;
   }
+
+  deleteAuxiliaryState?: (input: DeleteAuxiliaryStateInput) => Promise<DeleteAuxiliaryStateResult>;
 
   async enqueueInbox(event: DurableInboxEvent): Promise<DurableInsertResult> {
     return await this.call('enqueueInbox', event) as unknown as DurableInsertResult;

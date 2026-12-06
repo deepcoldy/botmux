@@ -303,7 +303,7 @@ export function createCodebuddyAdapter(pathOverride?: string): CliAdapter {
 
     buildArgs({
       sessionId, resume, resumeSessionId, forkSession, workingDir, model, reasoningEffort,
-      disableCliBypass, botName, botOpenId, larkAppId, locale, noTransport, triggerUserAuth,
+      disableCliBypass, botName, botOpenId, larkAppId, locale, noTransport, attentionSendSupported, triggerUserAuth,
       larkToolAppId, promptInjection, replyDelivery, solo, env, envUnset,
     }) {
       const args: string[] = [];
@@ -356,6 +356,7 @@ export function createCodebuddyAdapter(pathOverride?: string): CliAdapter {
           botOpenId,
           larkAppId,
           noTransport,
+          attentionSendSupported,
           triggerUserAuth,
           larkToolAppId,
           builtinSkillBlock: builtinSkillBlockForInjectsSessionContext(larkAppId, locale, {

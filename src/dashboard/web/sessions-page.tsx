@@ -120,6 +120,7 @@ import {
   type SessionsKanbanIcons,
   type SessionsKanbanMove,
 } from './sessions-kanban.js';
+import { SessionSnapshotBadge } from './session-snapshot-badge.js';
 import { SandboxDriftChip } from './session-sandbox-drift-chip.js';
 import { toast } from './toast.js';
 import { confirm } from './confirm-modal.js';
@@ -503,12 +504,15 @@ function StatusBadge(props: { row: any }): React.JSX.Element {
   const waitingNow = useSessionWaitingNow(row.status !== 'closed' && row.waiting != null);
   const tone = sessionTaskTone(row);
   return (
-    <span
-      className={`status status-task-${tone}`}
-      data-restore-failed={row.restoreFailed === true && row.status !== 'closed' ? 'true' : undefined}
-    >
-      {sessionTaskStatusText(row, waitingNow)}
-    </span>
+    <>
+      <span
+        className={`status status-task-${tone}`}
+        data-restore-failed={row.restoreFailed === true && row.status !== 'closed' ? 'true' : undefined}
+      >
+        {sessionTaskStatusText(row, waitingNow)}
+      </span>
+      <SessionSnapshotBadge stale={row.snapshotStale} />
+    </>
   );
 }
 
@@ -1707,6 +1711,11 @@ export function SessionDetailsDrawer(props: {
           </header>
           <div className="drawer-body">
             <p><b>{t('sessions.bot')}:</b> {botDisplayName(row)} · <b>{t('sessions.cli')}:</b> {sessionCliDisplayName(row)}</p>
+            {row.entryAgent && <p><b>{t('sessions.entryAgent')}:</b>{' '}
+              {row.entryAgent.kind === 'template' ? t('entryAgent.template', { name: row.entryAgent.agentId }) : row.entryAgent.selectionKey}
+              {row.entryAgentHit && <> · {row.entryAgentHit.source === 'webhook'
+                ? row.entryAgentHit.connectorId : t('entryAgent.feishu')}{row.entryAgentHit.model && <> · {row.entryAgentHit.model}</>}</>}
+            </p>}
             <p><b>{t('sessions.location')}:</b> {sessionLocationText(row)}</p>
             {!isWecomSource(row) ? <><p><b>chatId:</b> <code>{row.chatId ?? ''}</code> <CopyButton value={row.chatId ?? ''} /></p>
             <p><b>rootMessageId:</b> <code>{row.rootMessageId ?? ''}</code> <CopyButton value={row.rootMessageId ?? ''} /></p></> : null}

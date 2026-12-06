@@ -1,3 +1,4 @@
+import { sessionCliPathOverride } from '../../core/cli-selection-snapshot.js';
 import { ONCALL_IMPROVEMENT_ACTION, ONCALL_IMPROVEMENT_PAIR_ACTION } from './oncall-improvement-card.js';
 import { getOncallImprovementRuntime } from '../../services/oncall-improvement/runtime.js';
 import { recentRepoChoices } from '../../core/recent-repo-choices.js';
@@ -140,7 +141,7 @@ import { sessionReasoningControl, updateCodexCliEffort, topicReasoningControl, s
 import { reconcileResumedStreamingCard } from '../../core/resume-streaming-card.js';
 import { cancelQueuedCardCommand, deliverCardCommand, queueCardCommand } from '../../core/card-command-queue.js';
 import { getSessionWorkingDir, buildNewTopicCliInput, getAvailableBots, persistStreamCardState, resumeSession, rememberLastCliInput, ensureSessionWhiteboard } from '../../core/session-manager.js';
-import { markInitialUserTurnPending } from '../../core/initial-user-turn.js';
+import { claimInitialUserTurn, markInitialUserTurnPending, releaseInitialUserTurn } from '../../core/initial-user-turn.js';
 import { publishAttentionPatch, publishClosedSessionPatch, announcePendingRepoSession } from '../../core/session-activity.js';
 import { fallbackTurnId, rehomeReplyTargetState, inheritTurnReplyRouting } from '../../core/reply-target.js';
 import { sendWorkerIpc } from '../../core/worker-ipc.js';
@@ -157,7 +158,7 @@ import { createRepoWorktree, isValidBranchName, removeRepoWorktree, restoreDelet
 import { repinSessionWorkingDir } from '../../core/session-cwd.js';
 import { answerRestartWithoutWorkingDir, missingStartDir, reclaimUnstartedOpening, recoveryCardForm, workingDirRecoveryPending } from '../../core/working-dir-recovery.js';
 import { withCodexAppContext } from '../../utils/codex-app-context.js';
-import { configWriteFailureText, createSlashGroup, handleCommand, slashGroupReceiptText } from '../../core/command-handler.js';
+import { configWriteFailureText, createSlashGroup, handleCommand, resolveBotDisabledPassthroughCommands, slashGroupReceiptText } from '../../core/command-handler.js';
 import {
   GROUP_CREATE_DIR_ACTION,
   GROUP_CREATE_SUBMIT_ACTION,
@@ -194,6 +195,7 @@ import { persistPendingRepoCardMessageId } from '../../core/pending-repo-journal
 import { runDetachedBotTurnAdmission, withBotTurnMutation, tryWithBotTurnMutation } from '../../core/bot-turn-mutation-gate.js';
 import { setSubstituteEnabledForChat } from '../../services/substitute-chat-toggle-store.js';
 import { isSharedAdoptSession } from '../../core/shared-adopt.js';
+import { cancelQueuedWorkerTurn } from '../../core/worker-pool.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────
 
@@ -225,6 +227,8 @@ export interface CardHandlerDeps {
   /** 定时任务身份认领卡的「认领 / 改为我认领 / 重新执行」。authority 记录与调度器由
    *  daemon 单点持有；操作人身份与 canOperate 在 core/schedule-identity-claim 里校验。 */
   scheduleIdentityClaimCardAction?: (data: CardActionData, larkAppId: string) => Promise<any>;
+  /** Provider-neutral external actor authorization cards. */
+  externalAuthorizationCardAction?: (data: CardActionData, larkAppId: string) => Promise<any>;
   /** 授权成功后重放之前被拦截的消息，让用户无需再 @ 一遍。 */
   replayGrantedMessage?: (data: any, larkAppId: string) => void;
   /** 把 passthrough 命令（如 /compact）透传到仍存活的会话。由 daemon 接线到
@@ -859,6 +863,8 @@ export async function commitRepoSelection(
 
   if (ds.pendingRepo) {
     const targetSessionId = ds.session.sessionId;
+    let claimedInitialUserTurn = false;
+    let initialUserTurnAccepted = false;
     ds.pendingRepoCommitInFlight = true;
     try {
       const started = await withBotTurnMutation(ds.larkAppId, async () => {
@@ -917,12 +923,15 @@ export async function commitRepoSelection(
       // `/repo` path in command-handler's forkPendingCli.
       const emptyStart = !pendingRawInput && !hasBufferedInput;
       if (!pendingRawInput || hasBufferedInput) ensureSessionWhiteboard(ds);
+      // Claim exactly when this commit will construct an opening. Raw cold start
+      // may carry that opening as pendingFollowUpInput on the same accepted fork.
+      if (hasBufferedInput) claimedInitialUserTurn = claimInitialUserTurn(ds);
       const wrappedInput = hasBufferedInput
         ? buildNewTopicCliInput(
             pendingPrompt,
             ds.session.sessionId,
             effectiveCliId,
-            botCfg.cliPathOverride,
+            sessionCliPathOverride(ds.session, botCfg),
             ds.pendingAttachments,
             ds.pendingMentions,
             availableBots,
@@ -996,14 +1005,16 @@ export async function commitRepoSelection(
           selfBot.botOpenId,
         ));
       }
-      forkWorker(
+      const forkAccepted = forkWorker(
         ds,
         prompt,
         !emptyStart && !pendingRawInput && pendingTurnId ? {
           turnId: pendingTurnId,
           ...(ds.pendingTrustedCaller ? { trustedCaller: ds.pendingTrustedCaller } : {}),
         } : false,
-      );
+      ) !== false;
+      if (!forkAccepted) return false;
+      initialUserTurnAccepted = true;
       ds.pendingRepo = false;
       // A queued activation owns the route through its adapter-level ACK. Every
       // buffer below was synchronously folded into prompt N and is safe to clear;
@@ -1075,6 +1086,7 @@ export async function commitRepoSelection(
       logger.info(`[${tag(ds)}] Repo selected: ${dirPath}, spawning CLI`);
       return true;
     } finally {
+      if (claimedInitialUserTurn && !initialUserTurnAccepted) releaseInitialUserTurn(ds);
       ds.pendingRepoCommitInFlight = false;
     }
   } else {
@@ -1738,6 +1750,30 @@ function substituteToggleRejection(content: string, ctx: SubstituteToggleNoticeC
   };
 }
 
+/**
+ * Builder argument for the shared More-Actions pin control on a card rebuilt
+ * by a click handler. The pin callback only succeeds on the message that is
+ * the session's current live streaming card in a stable identity state — the
+ * `pin_more_actions` branch re-proves `cardMessageId === ds.streamCardId`,
+ * the card nonce, `CARD_POSTING_SENTINEL` and `isStreamingCardParkedOrPending`.
+ * A rebuild returned as the callback card (or written via updateMessage) for a
+ * clicked historical message or a parked/pending card transition therefore
+ * must pass `undefined`: `buildStreamingCard` then omits the pin button and
+ * keeps the panel collapsed, so the rebuilt card never shows a pin button
+ * whose clicks can only be rejected. Returns the persisted boolean for the
+ * stable live card, `undefined` otherwise (fail-closed).
+ */
+export function clickedCardMoreActionsPinned(
+  ds: DaemonSession | undefined,
+  cardMessageId: string | undefined,
+): boolean | undefined {
+  if (!ds || !cardMessageId || cardMessageId !== ds.streamCardId) return undefined;
+  if (ds.streamCardId === CARD_POSTING_SENTINEL || isStreamingCardParkedOrPending(ds)) {
+    return undefined;
+  }
+  return ds.session.streamMoreActionsPinned === true;
+}
+
 export async function handleCardAction(input: unknown, deps: CardHandlerDeps, larkAppId?: string): Promise<any> {
   const data = normalizeCardActionData(input);
   logCardActionDiagnostics('handler', input, data);
@@ -1765,6 +1801,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       `[card] app=${larkAppId ?? '?'} op=${data?.operator?.open_id ?? '?'} ` +
       `action=${value?.action ?? action?.option ?? '?'} root=${value?.root_id ?? '?'}`,
     );
+  }
+
+  if (value?.action?.startsWith('external_actor_authorization_') && deps.externalAuthorizationCardAction && larkAppId) {
+    return deps.externalAuthorizationCardAction(data, larkAppId);
   }
 
   // Check ALLOWED_USERS for sensitive actions.
@@ -3538,7 +3578,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     let candidates = getCachedAdoptCandidates(rootId, Date.now());
     if (!candidates) {
       const { discoverResumableSessionsForBot, ADOPT_RESUME_LIMIT } = await import('../../core/command-handler.js');
-      const adoptBotEnv = botCfg.cliId === 'atomcode'
+      const adoptBotEnv = (botCfg.cliId === 'atomcode' || botCfg.cliId === 'qodercli')
         ? resolveAtomcodeAdoptEnv(process.env, botCfg, ds.session)
         : undefined;
       candidates = await collectAdoptCandidates(
@@ -3638,10 +3678,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const liveSessionIds = snapshot
         ? (snapshot.liveSessionIds ?? collectLiveSessionIds(snapshot.sessions))
         : undefined;
-      const adoptBotEnv = botCfg.cliId === 'atomcode'
+      const adoptBotEnv = (botCfg.cliId === 'atomcode' || botCfg.cliId === 'qodercli')
         ? resolveAtomcodeAdoptEnv(process.env, botCfg, ds.session)
         : undefined;
-      const resumable = botCfg.cliId === 'atomcode'
+      const resumable = (botCfg.cliId === 'atomcode' || botCfg.cliId === 'qodercli')
         ? await discoverResumableSessionsForBot(
             botCfg.cliId, botCfg.cliPathOverride, activeSessions, ADOPT_RESUME_LIMIT, liveSessionIds, adoptBotEnv, cliSessionId,
           )
@@ -4840,6 +4880,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+          undefined,
+          clickedCardMoreActionsPinned(ds, cardMessageId),
         );
         scheduleCardPatch(ds, cardJson);
       }
@@ -5620,6 +5662,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+          undefined,
+          // Historical/frozen clicked messages are repainted in place but are
+          // not ds.streamCardId: omit the pin control (the helper also covers
+          // the nonce-mismatch frozen case via the message identity check).
+          clickedCardMoreActionsPinned(ds, cardMessageId),
         );
         return { cardJson, unavailable };
       };
@@ -5759,6 +5806,36 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return;
     }
 
+    // Native header clicks are local to each viewer. Only this explicit
+    // operator action changes the default shared by future card refreshes.
+    if (actionType === 'pin_more_actions') {
+      const loc = localeForBot(larkAppId);
+      if (!ds || coordinationModeIsPrimary() || ds.session.status !== 'active'
+        || !resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config)
+        || !larkTransportEnabled({ chatId: ds.chatId, apiOnly: getBot(ds.larkAppId).config.apiOnly })
+        || isSessionTransferring(ds) || !ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL || isStreamingCardParkedOrPending(ds)
+        || cardMessageId !== ds.streamCardId || !ds.streamCardNonce || value?.card_nonce !== ds.streamCardNonce
+        || value.session_id !== ds.session.sessionId || (value.desired !== 'open' && value.desired !== 'closed')) {
+        return { toast: { type: 'warning', content: t('card.action.more_panel_unavailable', undefined, loc) } };
+      }
+      const pinned = value.desired === 'open';
+      if ((ds.session.streamMoreActionsPinned === true) !== pinned) {
+        const previous = ds.session.streamMoreActionsPinned;
+        ds.session.streamMoreActionsPinned = pinned;
+        try { sessionStore.updateSession(ds.session); }
+        catch {
+          if (previous === undefined) delete ds.session.streamMoreActionsPinned;
+          else ds.session.streamMoreActionsPinned = previous;
+          return { toast: { type: 'warning', content: t('card.action.more_panel_save_failed', undefined, loc) } };
+        }
+      }
+      const card = buildStreamingCardJson(ds);
+      if (scheduleCardPatch(ds, card, undefined, { userInitiated: true })) {
+        return { toast: { type: 'info', content: t('toast.action_received_bg', undefined, loc) } };
+      }
+      return { toast: { type: 'info', content: t('card.action.more_panel_saved', undefined, loc) } };
+    }
+
     // Terminal-key grid expand/collapse. Pure daemon render state — no worker
     // IPC, unlike display toggles: apply the state the clicked card asked for,
     // persist it, then PATCH the live card through the same serialized queue.
@@ -5863,6 +5940,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+          undefined,
+          clickedCardMoreActionsPinned(ds, cardMessageId),
         );
         if (cardMessageId && cardMessageId !== ds.streamCardId) {
           updateMessage(ds.larkAppId, cardMessageId, cardJson).catch(err =>
@@ -5917,6 +5996,18 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           },
         };
       }
+      const compactStopTurnId = replyKey?.turnId ?? ds.currentTurnId;
+      if (ds.currentTurnTitle === '/compact' && compactStopTurnId && compactStopTurnId === ds.currentTurnId) {
+        // A wake can still hold /compact before its first PTY write. Ctrl+C
+        // alone does not cancel that queue: retire this exact turn first.
+        const stopWorker = ds.worker;
+        const cancelled = await cancelQueuedWorkerTurn(ds, compactStopTurnId, 1_000);
+        if (ds.worker !== stopWorker || ds.currentTurnId !== compactStopTurnId
+          || ds.session.status === 'closed' || isSessionTransferring(ds)) return staleTurn();
+        if (cancelled === 'timeout' || cancelled === 'delivery_failed' || cancelled === 'no_worker') {
+          return { toast: { type: 'warning', content: t('card.action.compact_stop_cancel_failed', undefined, locDs) } };
+        }
+      }
       if (replyKey) {
         const key = replyKey;
         if (ds.replyCardRunningTurnId !== key.turnId) return staleTurn();
@@ -5967,6 +6058,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+          undefined,
+          clickedCardMoreActionsPinned(ds, cardMessageId),
         );
         return {
           toast: { type: 'success', content: t('card.action.stop_sent', { cliName: sessionCliDisplayName(ds) }, locDs) },
@@ -5989,7 +6082,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (isSessionTransferring(ds)) {
         return { toast: { type: 'warning', content: t('cmd.session.transfer_in_progress', undefined, locDs) } };
       }
-      if (!ds.worker || ds.worker.killed) {
+      const needsCompactWake = !ds.worker || ds.worker.killed;
+      if (needsCompactWake && (!ds.session.suspendedColdResume || !ds.hasHistory
+        || !ds.session.cliSessionId || ds.adoptedFrom || ds.session.adoptedFrom
+        || ds.initConfig?.adoptMode || isRemoteBackendSession(ds))) {
         return { toast: { type: 'warning', content: t('card.action.compact_no_worker', undefined, locDs) } };
       }
       // Defense-in-depth: the router already refuses raw passthrough for CLIs with
@@ -6000,7 +6096,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // the model as an ordinary user message. Refuse here too, so the button path can
       // never reopen a channel the router deliberately closed.
       const compactCliId = sessionCliId(ds);
-      const isAcpCompact = compactCliId === 'minimax' || compactCliId === 'atomcode';
+      const isAcpCompact = compactCliId === 'minimax' || compactCliId === 'atomcode' || compactCliId === 'qodercli';
       if (!cliSupportsCompactAction(compactCliId, { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
         return { toast: { type: 'warning', content: t('card.action.compact_unsupported', undefined, locDs) } };
       }
@@ -6011,6 +6107,38 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       }
       if (!deps.deliverPassthroughCommand) {
         return { toast: { type: 'warning', content: t('card.action.compact_unsupported', undefined, locDs) } };
+      }
+      if (needsCompactWake) {
+        // A deliberately parked local CLI retains its native history. Wake it
+        // without a model prompt; raw_input waits for native startup readiness.
+        // ACP runtimes need their own ready-turn contract and cannot use this path.
+        if (isAcpCompact || isSessionRestartInFlight(ds) || hasProtectedSessionMutationOwnership(ds)) {
+          return { toast: { type: 'warning', content: t('card.action.compact_busy', undefined, locDs) } };
+        }
+        const parkedSession = ds.session;
+        const parkedHistoryId = parkedSession.cliSessionId;
+        const restoreParkedAfterFailedWake = () => {
+          // forkWorker clears the parked marker before spawning. A synchronous
+          // failure must leave this same idle history eligible for another click.
+          // Never resurrect a closed/replaced session or undo accepted work.
+          if (ds.session !== parkedSession || parkedSession.status !== 'active'
+            || parkedSession.cliSessionId !== parkedHistoryId || (ds.worker && !ds.worker.killed)
+            || isSessionTransferring(ds) || hasProtectedSessionMutationOwnership(ds)
+            || parkedSession.suspendedColdResume === true) return;
+          parkedSession.suspendedColdResume = true;
+          try { sessionStore.updateSession(parkedSession); }
+          catch (err) { logger.warn(`[${tag(ds)}] compact wake rollback persistence failed: ${String(err)}`); }
+        };
+        try {
+          if (!forkWorker(ds, '', true)) {
+            restoreParkedAfterFailedWake();
+            return { toast: { type: 'warning', content: t('card.action.compact_failed', undefined, locDs) } };
+          }
+        } catch (err) {
+          restoreParkedAfterFailedWake();
+          logger.warn(`[${tag(ds)}] compact wake failed: ${String(err)}`);
+          return { toast: { type: 'warning', content: t('card.action.compact_failed', undefined, locDs) } };
+        }
       }
       let delivered = false;
       const onDelivered = () => {
@@ -6235,6 +6363,15 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         || cliHasNoRawPassthroughSurface(cliId, { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
         return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) } };
       }
+      // A bot-level `disabledPassthroughCommands: ['/model']` is authoritative
+      // for the whole model-change family. The reply-card picker otherwise
+      // writes the model pin and restarts the session to apply the model via
+      // launch config even when the `/model <slug>` delivery is blocked, which
+      // would bypass the blacklist and show contradictory feedback. Refuse
+      // before any pin/delivery/restart side effect.
+      if (resolveBotDisabledPassthroughCommands(ds.larkAppId).has('/model')) {
+        return { toast: { type: 'warning', content: t('card.reply_actions.model_disabled_passthrough', undefined, loc) } };
+      }
       const pinError = validateModelPin({ model: slug }, { cliId, backendType: ds.session.backendType });
       if (pinError || ds.adoptedFrom || isRemoteBackendSession(ds) || isSessionRestartInFlight(ds)) {
         return { toast: { type: 'warning', content: pinError ?? '当前会话不能安全重启以应用话题固定' } };
@@ -6356,6 +6493,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+          undefined,
+          clickedCardMoreActionsPinned(ds, cardMessageId),
         );
         try { return JSON.parse(cardJson); } catch { /* fall through */ }
       }

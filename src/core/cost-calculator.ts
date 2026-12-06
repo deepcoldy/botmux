@@ -4,7 +4,7 @@
 import { createHash } from 'node:crypto';
 import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, statSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { logger } from '../utils/logger.js';
 import type { CliId } from '../adapters/cli/types.js';
 import type { SessionTokenUsageSnapshot } from '../types.js';
@@ -16,7 +16,7 @@ import {
   resolveSessionTranscriptPath,
   resolveSessionTranscriptPaths,
 } from '../services/transcript-resolver.js';
-import { scanJsonlFromFd, scanJsonlFromOffset, type JsonlCursor } from '../services/jsonl-cursor.js';
+import { scanJsonlBackward, scanJsonlFromFd, scanJsonlFromOffset, type JsonlCursor } from '../services/jsonl-cursor.js';
 import { estimateCostCny, type ResolvedModelPricing } from '../services/model-pricing.js';
 import {
   isMeaningfulQueuedCommand,
@@ -31,6 +31,7 @@ import { readZcodeUsage } from '../services/zcode-usage.js';
 import { readZcodeSessionMarker, zcodeSessionDbPath } from '../services/zcode-session.js';
 import { readMinimaxUsage } from '../services/minimax-usage.js';
 import { readAtomcodeUsageWithMtime } from '../services/atomcode-usage.js';
+import { readQoderUsageWithMtime } from '../services/qoder-usage.js';
 import { readCursorUsage } from '../services/cursor-usage.js';
 import { readKimiModelContextWindow } from '../services/kimi-transcript.js';
 import { cursorConfigDirForBot } from '../services/cursor-paths.js';
@@ -56,6 +57,15 @@ export interface SessionTokenUsage extends SessionCost, SessionTokenUsageSnapsho
   /** Cumulative native execution-model attribution (when the CLI exposes it). */
   models?: ModelTokenUsage[];
   nativeCheckpoint?: string;
+  /** Internal byte provenance for bounded ledger recovery; never serialized. */
+  nativeOffset?: number;
+  /** Offset of the model line active for this snapshot; never serialized. */
+  nativeModelOffset?: number;
+  /** True when the model dimension is degraded because the bounded Codex/TraeX
+   *  model back-scan failed with a read error and only the tail usage was
+   *  kept. The ledger boundary withholds the positive delta while this is set;
+   *  the next fresh read retries recovery. Internal non-enumerable signal. */
+  modelRecoveryIncomplete?: boolean;
 }
 
 /** Latest Context Usage reported by the Agent CLI. A missing window means the
@@ -105,7 +115,7 @@ export interface SessionUsageSnapshot {
 export interface SessionContextObservation {
   measuredAtMs: number;
   compactions: number | null;
-  source: 'claude-transcript' | 'codex-rollout' | 'atomcode-index';
+  source: 'claude-transcript' | 'codex-rollout' | 'atomcode-index' | 'qoder-jsonl';
 }
 
 export interface SessionTokenUsageQuery {
@@ -827,6 +837,14 @@ function finalizeTokenUsage(aggregate: TokenUsageAggregate): SessionTokenUsage |
   };
 }
 
+function setInternalUsageField(
+  usage: SessionTokenUsage,
+  key: 'nativeOffset' | 'nativeModelOffset' | 'modelRecoveryIncomplete',
+  value: number | boolean,
+): void {
+  Object.defineProperty(usage, key, { value, enumerable: false, configurable: true });
+}
+
 // ─── Cached / incremental transcript reading ─────────────────────────────────
 //
 // Dashboard row composition calls into this on every /api/sessions render and
@@ -853,6 +871,11 @@ interface UsageFileCacheEntry {
   previewAgg: TokenUsageAggregate;
   result: SessionTokenUsage | null;
   parsedAtMs: number;
+  /** The cached aggregate's model dimension is incomplete because the bounded
+   *  model back-scan failed with a read error (the tail usage was kept). The
+   *  next read must retry the bounded widen instead of serving this degraded
+   *  entry as a complete parse; cleared once a read completes the recovery. */
+  modelRecoveryIncomplete?: boolean;
 }
 
 const usageFileCache = new Map<string, UsageFileCacheEntry>();
@@ -953,14 +976,9 @@ function aggregateHasCodexUsage(agg: TokenUsageAggregate): boolean {
   return !!agg.latestCodexUsage || !!agg.latestContextUsage;
 }
 
-/** The two cumulative-usage metrics recovered. Used to decide when the bounded
- *  widen can stop: cumulative and context can sit on different lines, so a
- *  window that caught only one is not complete. Model is handled separately
- *  (see the model back-fill below) — it is a stable session-level attribute, so
- *  gating the (bounded) widen on it would force a re-scan for every rollout that
- *  simply never re-emits a model line inside the tail window. */
+/** Cumulative usage, context, and model can sit on different lines. */
 function aggregateHasAllCodexMetrics(agg: TokenUsageAggregate): boolean {
-  return !!agg.latestCodexUsage && !!agg.latestContextUsage;
+  return !!agg.latestCodexUsage && !!agg.latestContextUsage && !!agg.model;
 }
 
 interface UsageReadResult {
@@ -1061,6 +1079,11 @@ function readCodexTokenAggregateCached(
   const sameOpenFileAsCache = !!cached
     && cached.dev === fdStat.dev
     && cached.ino === fdStat.ino;
+  // A degraded entry whose model recovery failed on a read error must not take
+  // the small tracked-replay window: that window only covers recent metric
+  // sources and cannot reach the model line inside the back-scan region. Force
+  // the bounded tail + one widen path so the model recovery is retried.
+  const modelRecoveryPending = cached?.modelRecoveryIncomplete === true;
   const canConsiderReplay = !!cached
     && sameOpenFileAsCache
     && cached.canReadIncrementally
@@ -1140,8 +1163,11 @@ function readCodexTokenAggregateCached(
   let completeBytes: number;
   let previewAgg: TokenUsageAggregate;
   let pendingTailIsInitialResidualLine: boolean;
+  // Set when the tail is kept after a failed model back-scan: the cached entry
+  // must carry modelRecoveryIncomplete so the next read retries the widen.
+  let cacheModelRecoveryIncomplete = false;
 
-  if (reuseTrackedReplay) {
+  if (reuseTrackedReplay && !modelRecoveryPending) {
     baseOffset = replayBaseOffset;
     const win = scanFromWindow(baseOffset, true);
     if (!win) {
@@ -1162,19 +1188,17 @@ function readCodexTokenAggregateCached(
   } else {
     // Oversized cold/bounded read. Fast path: scan the last tail window. Widen
     // ONCE to the back-scan budget and re-scan that whole window when the fast
-    // path is incomplete — either the two usage metrics (cumulative/context)
-    // are not both present, or this session is KNOWN to carry a model (the
-    // cached read had one) but the fast window has none. A single >4MiB turn can
+    // path is incomplete — cumulative usage, context, or model is missing.
+    // This also applies to cold reads without a cached model. A >4MiB turn can
     // push the newest token_count — or a just-switched model line — out of the
     // tail window; the widen recovers the true latest of all of them. A single
     // widened pass (not a 4/8/.../32 ladder) keeps the worst-case synchronous
-    // read at tail + budget, not their sum. Each pass scans from a fresh state;
+    // read at tail + budget, not the sum of intermediate windows. Each pass starts fresh;
     // Codex token_count/model are latest-wins, so re-folding older lines first
     // and letting the newest overwrite last is exact. Model is NOT inherited
     // from cache: a widen that still finds none fails closed to empty rather
     // than risk shipping a stale model (which mis-prices the ledger) after an
     // append-only model switch.
-    const cachedHadModel = sameOpenFileAsCache && !!previousAgg?.model;
     baseOffset = Math.max(0, fdStat.size - CODEX_USAGE_TRANSCRIPT_TAIL_BYTES);
     let win = scanFromWindow(baseOffset, false);
     if (!win) {
@@ -1182,19 +1206,32 @@ function readCodexTokenAggregateCached(
       usageFileCache.delete(key);
       return null;
     }
-    const fastPathIncomplete = !aggregateHasAllCodexMetrics(win.previewAgg)
-      || (cachedHadModel && !win.previewAgg.model);
+    const fastPathIncomplete = !aggregateHasAllCodexMetrics(win.previewAgg);
     if (fastPathIncomplete && baseOffset > 0) {
       const widenedBaseOffset = Math.max(0, fdStat.size - CODEX_USAGE_MAX_BACKSCAN_BYTES);
       if (widenedBaseOffset < baseOffset) {
         const widened = scanFromWindow(widenedBaseOffset, false);
         if (!widened) {
-          closeSync(fd);
-          usageFileCache.delete(key);
-          return null;
+          // The widen is best-effort enrichment. When the fast tail already
+          // recovered both billing metrics (cumulative + context), the only
+          // missing metric is the model; a read failure in the extra scan must
+          // not discard the usable tail result. Keep the tail window (model
+          // stays empty, fail-closed) and continue through the stat/cache
+          // path. A tail that still lacks a billing metric keeps the historical
+          // fail-closed null, since the widen was the only recovery path.
+          const tailHasAllUsage = !!win.previewAgg.latestCodexUsage
+            && !!win.previewAgg.latestContextUsage;
+          if (!tailHasAllUsage) {
+            closeSync(fd);
+            usageFileCache.delete(key);
+            return null;
+          }
+          logger.warn(`Codex transcript back-scan failed for ${path}; keeping the tail window without a recovered model`);
+          cacheModelRecoveryIncomplete = true;
+        } else {
+          baseOffset = widenedBaseOffset;
+          win = widened;
         }
-        baseOffset = widenedBaseOffset;
-        win = widened;
       }
     }
     ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
@@ -1266,6 +1303,7 @@ function readCodexTokenAggregateCached(
     return { agg: previewAgg, result };
   }
   const result = finalizeTokenUsage(previewAgg);
+  if (result && cacheModelRecoveryIncomplete) setInternalUsageField(result, 'modelRecoveryIncomplete', true);
   const canReadIncrementally = aggregateHasCodexUsage(previewAgg);
   cacheUsageRead(key, fdStat, {
     offset: nextOffset,
@@ -1275,6 +1313,7 @@ function readCodexTokenAggregateCached(
     result,
     parsedAtMs: now,
     canReadIncrementally,
+    modelRecoveryIncomplete: cacheModelRecoveryIncomplete,
   });
   closeSync(fd);
   return { agg: previewAgg, result };
@@ -1316,7 +1355,15 @@ function readSessionTokenAggregateCached(
     const unchanged = cached.mtimeMs === st.mtimeMs && cached.ctimeMs === st.ctimeMs && cached.size === st.size;
     const throttled = !opts?.fresh && now - cached.parsedAtMs < USAGE_REPARSE_MIN_INTERVAL_MS;
     if (unchanged || throttled) {
-      return { agg: cached.previewAgg, result: cached.result };
+      const recoveryPending = cached.modelRecoveryIncomplete === true;
+      // A degraded model-recovery entry retries immediately for fresh callers
+      // (turn-boundary ledger writes) and after the bounded reparse interval.
+      // Ordinary non-fresh reads inside the throttle window keep serving the
+      // retained tail instead of re-running the multi-MiB back-scan on every
+      // dashboard refresh under a persistent read failure.
+      if (!recoveryPending || throttled) {
+        return { agg: cached.previewAgg, result: cached.result };
+      }
     }
   }
 
@@ -1639,6 +1686,53 @@ const usageRecoveryCursor = new Map<string, {
   dev: number; ino: number; offset: number; line: string; model: string;
 }>();
 
+/** Recover the model active at a proven checkpoint without inheriting a later
+ *  switch. A read failure is distinct from a genuinely model-less history. */
+function readCodexModelBefore(path: string, offset: number): string | null {
+  if (offset <= 0) return '';
+  let found = '';
+  try {
+    if (statSync(path).size < offset) return null;
+    scanJsonlBackward(path, {
+      endOffset: offset,
+      floor: Math.max(0, offset - CODEX_USAGE_MAX_BACKSCAN_BYTES),
+      dropPartialAtFloor: true,
+      onLine: bytes => {
+        let entry: any;
+        try { entry = JSON.parse(bytes.toString('utf8')); } catch { return false; }
+        const aggregate = newTokenUsageAggregate();
+        foldCodexLine(aggregate, entry, () => null);
+        if (!aggregate.model) return false;
+        found = aggregate.model;
+        return true;
+      },
+    });
+    return found;
+  } catch {
+    return null;
+  }
+}
+
+function findCodexCheckpointOffset(path: string, checkpoint: string): number | null {
+  let found: number | null = null;
+  try {
+    const size = statSync(path).size;
+    scanJsonlBackward(path, {
+      endOffset: size,
+      floor: Math.max(0, size - CODEX_USAGE_MAX_BACKSCAN_BYTES),
+      dropPartialAtFloor: true,
+      onLine: (bytes, lineStart) => {
+        if (checkpointHash(bytes.toString('utf8')) !== checkpoint) return false;
+        found = lineStart;
+        return true;
+      },
+    });
+    return found;
+  } catch {
+    return null;
+  }
+}
+
 /** Recover only a complete, monotone interval anchored by an exact native checkpoint. */
 export function getSessionUsageRecovery(
   q: SessionTokenUsageQuery, previous: SessionTokenUsage, current: SessionTokenUsage,
@@ -1646,7 +1740,9 @@ export function getSessionUsageRecovery(
   if (q.cliId !== 'codex' && q.cliId !== 'traex') return null;
   const fields = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheCreateTokens'] as const;
   const equal = (a: SessionTokenUsage, b: SessionTokenUsage) => fields.every(k => a[k] === b[k]);
-  const recover = (paths: string[], resume?: typeof cursor) => {
+  const recover = (paths: string[], resume?: {
+    dev?: number; ino?: number; offset: number; line?: string; model: string;
+  }) => {
     const aggregate = newTokenUsageAggregate();
     const recovered: Array<{ at: Date; usage: SessionTokenUsage; reset?: true }> = [];
     let last = previous;
@@ -1656,68 +1752,126 @@ export function getSessionUsageRecovery(
     let invalid = false;
     let remainingScanBytes = MAX_USAGE_TRANSCRIPT_BYTES;
     const seenCheckpoints = new Set<string>();
+    let extraWindowAvailable = true;
     for (const path of paths) {
       const st = statSync(path);
-      if (resume && (st.dev !== resume.dev || st.ino !== resume.ino)) return null;
-      const fromOffset = resume?.offset ?? 0;
-      const scanBytes = Math.max(0, st.size - fromOffset);
-      if (scanBytes > remainingScanBytes) return null;
-      remainingScanBytes -= scanBytes;
-      const priorSegmentEnd = anchored ? previousAt : null;
+      if (resume?.dev !== undefined && (st.dev !== resume.dev || st.ino !== resume.ino)) return null;
+      if (resume && !anchored && resume.line === undefined && resume.offset > st.size) continue;
+      let fromOffset = anchored ? 0 : resume?.offset ?? 0;
       // Model context belongs to this segment. A prior segment cannot supply it.
-      aggregate.model = resume?.model ?? '';
-      const scan = scanJsonlFromOffset(path, fromOffset, { endOffset: st.size, onLine(line, offset) {
-        if (invalid || !line.trim()) return;
-        if (resume && offset === resume.offset && line !== resume.line) { invalid = true; return; }
-        let entry: any;
-        try { entry = JSON.parse(line); } catch { invalid = anchored; return; }
-        foldCodexLine(aggregate, entry, () => null);
-        const usage = extractCodexTokenCountUsage(entry);
-        if (!usage) return;
-        usage.nativeCheckpoint = checkpointHash(line);
-        usage.model = firstNonEmptyString(entry.payload.context?.model, aggregate.model) ?? '';
-        const ms = entryTimestampMs(entry);
-        if (!anchored) {
-          seenCheckpoints.add(usage.nativeCheckpoint);
-          anchored = equal(usage, previous)
-            && (!previous.nativeCheckpoint || usage.nativeCheckpoint === previous.nativeCheckpoint);
-          if (anchored) previousAt = ms;
-          return;
+      aggregate.model = anchored ? '' : resume?.model ?? '';
+      if (!anchored && resume && resume.line === undefined && !resume.model) {
+        const historicalModel = current.nativeModelOffset !== undefined && current.nativeModelOffset <= resume.offset
+          ? current.model
+          : readCodexModelBefore(path, resume.offset);
+        if (historicalModel === null) return null;
+        aggregate.model = historicalModel;
+      }
+      let dropResidual = false;
+      while (true) {
+        const scanEndOffset = Math.min(st.size, fromOffset + remainingScanBytes);
+        if (scanEndOffset <= fromOffset) {
+          return anchored && recovered.length > 0 && fields.every(k => last[k] <= current[k])
+            ? { recovered, checkpoint }
+            : null;
         }
-        if (seenCheckpoints.has(usage.nativeCheckpoint)) {
-          // A continuation may replay history across counter resets. Native row
-          // identity, not cumulative totals, distinguishes replay from new usage.
-          // Keep the cursor with the newest physical copy of the current point.
-          if (equal(usage, last) && usage.nativeCheckpoint === last.nativeCheckpoint) {
-            checkpoint = { dev: st.dev, ino: st.ino, offset, line, model: aggregate.model };
+        const capped = scanEndOffset < st.size;
+        const scannedBytes = scanEndOffset - fromOffset;
+        remainingScanBytes -= scannedBytes;
+        let skipSegment = false;
+        const priorSegmentEnd = anchored ? previousAt : null;
+        const scan = scanJsonlFromOffset(path, fromOffset, { endOffset: scanEndOffset, onLine(line, offset) {
+          if (dropResidual) {
+            dropResidual = false;
+            return;
           }
-          return;
-        }
-        seenCheckpoints.add(usage.nativeCheckpoint);
-        if (ms !== null && priorSegmentEnd !== null && ms <= priorSegmentEnd
-          && fields.every(k => usage[k] <= last[k])) return;
-        if (equal(usage, last)) {
-          last = usage;
+          if (invalid || !line.trim()) return;
+          if (resume && offset === resume.offset) {
+            const matches = resume.line !== undefined
+              ? line === resume.line
+              : !!previous.nativeCheckpoint && checkpointHash(line) === previous.nativeCheckpoint;
+            if (!matches) {
+              if (resume.line === undefined && !anchored) skipSegment = true;
+              else invalid = true;
+              return;
+            }
+          }
+          let entry: any;
+          try { entry = JSON.parse(line); } catch { invalid = anchored; return; }
+          foldCodexLine(aggregate, entry, () => null);
+          const usage = extractCodexTokenCountUsage(entry);
+          if (!usage) return;
+          usage.nativeCheckpoint = checkpointHash(line);
+          setInternalUsageField(usage, 'nativeOffset', offset);
+          usage.model = firstNonEmptyString(entry.payload.context?.model, aggregate.model) ?? '';
+          const ms = entryTimestampMs(entry);
+          if (!anchored) {
+            seenCheckpoints.add(usage.nativeCheckpoint);
+            anchored = equal(usage, previous)
+              && (!previous.nativeCheckpoint || usage.nativeCheckpoint === previous.nativeCheckpoint);
+            if (anchored) previousAt = ms;
+            return;
+          }
+          if (seenCheckpoints.has(usage.nativeCheckpoint)) {
+            // A continuation may replay history across counter resets. Native row
+            // identity, not cumulative totals, distinguishes replay from new usage.
+            // Keep the cursor with the newest physical copy of the current point.
+            if (equal(usage, last) && usage.nativeCheckpoint === last.nativeCheckpoint) {
+              checkpoint = { dev: st.dev, ino: st.ino, offset, line, model: aggregate.model };
+            }
+            return;
+          }
+          seenCheckpoints.add(usage.nativeCheckpoint);
+          if (ms !== null && priorSegmentEnd !== null && ms <= priorSegmentEnd
+            && fields.every(k => usage[k] <= last[k])) return;
+          if (equal(usage, last)) {
+            last = usage;
+            checkpoint = { dev: st.dev, ino: st.ino, offset, line, model: aggregate.model };
+            return;
+          }
+          if (ms === null || (previousAt !== null && ms < previousAt)) {
+            invalid = true; return;
+          }
+          const reset = fields.some(k => usage[k] < last[k]);
+          if (reset && !previous.nativeCheckpoint) {
+            // Legacy totals alone cannot disambiguate the same checkpoint across resets.
+            invalid = true;
+            return;
+          }
+          recovered.push({ at: new Date(ms), usage, ...(reset ? { reset: true as const } : {}) });
           checkpoint = { dev: st.dev, ino: st.ino, offset, line, model: aggregate.model };
-          return;
+          last = usage;
+          previousAt = ms;
+        } });
+        // A trailing partial record is not durable. It cannot veto an interval
+        // whose final current checkpoint is proved by complete records below.
+        if (skipSegment) {
+          remainingScanBytes += scannedBytes;
+          break;
         }
-        if (ms === null || (previousAt !== null && ms < previousAt)) {
-          invalid = true; return;
+        if (!scan || invalid) return null;
+        if (capped) {
+          // Commit only a proven prefix; its checkpoint advances baseline and
+          // cursor together. If no checkpoint fits, allow ONE additional
+          // bounded window rather than stranding the baseline forever.
+          if (anchored && recovered.length > 0 && fields.every(k => last[k] <= current[k])) {
+            return { recovered, checkpoint };
+          }
+          if (extraWindowAvailable) {
+            extraWindowAvailable = false;
+            // Resume at the durable newline frontier when one exists. If the
+            // whole first window was one record, advance by its byte cap and
+            // drop only that residual leading fragment on the next pass.
+            dropResidual = scan.newOffset === fromOffset;
+            const nextFromOffset = scan.newOffset > fromOffset ? scan.newOffset : scanEndOffset;
+            remainingScanBytes = scanEndOffset + MAX_USAGE_TRANSCRIPT_BYTES - nextFromOffset;
+            fromOffset = nextFromOffset;
+            continue;
+          }
+          return null;
         }
-        const reset = fields.some(k => usage[k] < last[k]);
-        if (reset && !previous.nativeCheckpoint) {
-          // Legacy totals alone cannot disambiguate the same checkpoint across resets.
-          invalid = true;
-          return;
-        }
-        recovered.push({ at: new Date(ms), usage, ...(reset ? { reset: true as const } : {}) });
-        checkpoint = { dev: st.dev, ino: st.ino, offset, line, model: aggregate.model };
-        last = usage;
-        previousAt = ms;
-      } });
-      // A trailing partial record is not durable. It cannot veto an interval
-      // whose final current checkpoint is proved by complete records below.
-      if (!scan || invalid) return null;
+        break;
+      }
     }
     if (!anchored || !equal(last, current)
       || (current.nativeCheckpoint && last.nativeCheckpoint !== current.nativeCheckpoint)) return null;
@@ -1726,8 +1880,34 @@ export function getSessionUsageRecovery(
   const path = resolveSessionTranscriptPath(q)?.path;
   if (!path) return null;
   const cursor = usageRecoveryCursor.get(path);
+  // An anchored baseline carries byte provenance even before this process has
+  // a recovery cursor. Start there and verify the native checkpoint hash rather
+  // than falling back to an unbounded full-file scan after a small append.
+  let previousOffset = previous.nativeOffset;
+  if (previousOffset === undefined && previous.nativeCheckpoint) {
+    for (const candidate of resolveSessionTranscriptPaths(q)) {
+      const discovered = findCodexCheckpointOffset(candidate, previous.nativeCheckpoint);
+      if (discovered !== null) {
+        previousOffset = discovered;
+        break;
+      }
+    }
+  }
+  const baselineModel = previous.models
+    ? (previous.models.length === 1 ? previous.models[0].model : '')
+    : previous.model;
+  const offsetResume = previousOffset !== undefined ? {
+    offset: previousOffset,
+    model: baselineModel || (
+      current.nativeModelOffset !== undefined && current.nativeModelOffset <= previousOffset
+        ? current.model
+        : ''
+    ),
+  } : undefined;
   try {
-    const result = (cursor && recover([path], cursor)) || recover(resolveSessionTranscriptPaths(q));
+    const result = (cursor && recover([path], cursor))
+      || (offsetResume && recover(resolveSessionTranscriptPaths(q), offsetResume))
+      || recover(resolveSessionTranscriptPaths(q));
     if (!result) return null;
     if (result.checkpoint) {
       if (usageRecoveryCursor.size >= USAGE_FILE_CACHE_MAX_ENTRIES && !usageRecoveryCursor.has(path)) {
@@ -1750,10 +1930,29 @@ export function getSessionTokenUsage(q: SessionTokenUsageQuery, includeCheckpoin
         }
       : snapshot.tokens;
   }
+  if (q.cliId === 'qodercli') {
+    const { snapshot, transcriptPath } = readQoderSessionUsage(q);
+    if (!snapshot.tokens) return null;
+    return includeCheckpoint && transcriptPath
+      ? {
+          ...snapshot.tokens,
+          nativeCheckpoint: createHash('sha256').update(`qoder-jsonl\0${transcriptPath}`).digest('hex'),
+        }
+      : snapshot.tokens;
+  }
   if (q.cliId === 'minimax' || q.cliId === 'cursor') return getSessionUsageSnapshot(q).tokens;
   const read = readSessionUsage(q);
-  const checkpoint = includeCheckpoint ? read?.agg.latestCodexUsageSource?.checkpoint : undefined;
-  return read?.result && checkpoint ? { ...read.result, nativeCheckpoint: checkpoint } : read?.result ?? null;
+  if (!read?.result) return null;
+  const checkpoint = includeCheckpoint ? read.agg.latestCodexUsageSource?.checkpoint : undefined;
+  const result = checkpoint ? { ...read.result, nativeCheckpoint: checkpoint } : read.result;
+  if (includeCheckpoint) {
+    const nativeOffset = read.agg.latestCodexUsageSource?.offset;
+    if (nativeOffset !== undefined) setInternalUsageField(result, 'nativeOffset', nativeOffset);
+    const nativeModelOffset = read.agg.modelSource?.offset;
+    if (nativeModelOffset !== undefined) setInternalUsageField(result, 'nativeModelOffset', nativeModelOffset);
+    if (read.result.modelRecoveryIncomplete) setInternalUsageField(result, 'modelRecoveryIncomplete', true);
+  }
+  return result;
 }
 
 /** Provenance of the latest context measurement for `botmux observe`: only the
@@ -1803,6 +2002,31 @@ function readAtomcodeSessionUsage(q: SessionTokenUsageQuery): {
   };
 }
 
+function readQoderSessionUsage(q: SessionTokenUsageQuery): {
+  snapshot: SessionUsageSnapshot;
+  transcriptPath?: string;
+  measuredAtMs?: number;
+} {
+  const resolved = resolveSessionTranscriptPath(q);
+  const result = resolved
+    ? readQoderUsageWithMtime(resolved.path, {
+      fresh: q.fresh,
+      writableTreeRoot: resolved.writableTreeRoot,
+    })
+    : null;
+  const snapshot = result?.snapshot ?? null;
+  const costCny = snapshot?.tokens ? estimateCostCny(snapshot.tokens, q.pricing) : null;
+  const transcriptPath = result && resolved?.path.trim() ? resolve(resolved.path) : undefined;
+  return {
+    snapshot: {
+      ...(snapshot ?? { context: null, tokens: null, turnTokens: null }),
+      ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}),
+    },
+    ...(transcriptPath ? { transcriptPath } : {}),
+    ...(result?.measuredAtMs !== undefined ? { measuredAtMs: result.measuredAtMs } : {}),
+  };
+}
+
 export function getSessionUsageSnapshot(q: SessionTokenUsageQuery): SessionUsageSnapshot {
   if (q.cliId === 'cursor') {
     return readCursorUsage(cursorConfigDirForBot(q.larkAppId), config.session.dataDir,
@@ -1816,6 +2040,7 @@ export function getSessionUsageSnapshot(q: SessionTokenUsageQuery): SessionUsage
       ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}) };
   }
   if (q.cliId === 'atomcode') return readAtomcodeSessionUsage(q).snapshot;
+  if (q.cliId === 'qodercli') return readQoderSessionUsage(q).snapshot;
   return usageSnapshotFromRead(q, readSessionUsage(q));
 }
 
@@ -1833,6 +2058,20 @@ export function getSessionUsageWithContext(q: SessionTokenUsageQuery): {
     if (measuredAtMs !== undefined && snapshot.context && snapshot.context.usedTokens > 0) {
       contextObservation = {
         measuredAtMs: Math.round(measuredAtMs), compactions: null, source: 'atomcode-index',
+      };
+    }
+    return { snapshot, ...(contextObservation ? { contextObservation } : {}) };
+  }
+  if (q.cliId === 'qodercli') {
+    const { snapshot, measuredAtMs } = readQoderSessionUsage(q);
+    let contextObservation: SessionContextObservation | undefined;
+    if (
+      measuredAtMs !== undefined
+      && snapshot.context
+      && (snapshot.context.usedTokens > 0 || snapshot.context.percentUsed !== undefined)
+    ) {
+      contextObservation = {
+        measuredAtMs: Math.round(measuredAtMs), compactions: null, source: 'qoder-jsonl',
       };
     }
     return { snapshot, ...(contextObservation ? { contextObservation } : {}) };

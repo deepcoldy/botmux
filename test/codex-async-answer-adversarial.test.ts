@@ -20,6 +20,7 @@ import { managedOriginCapabilityPath, managedOriginScopedCapabilityPath, replace
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { captureCodexAsyncAskOrigin } from '../src/core/codex-async-ask-origin.js';
+import { hasOncallGroupChat } from '../src/services/oncall-group-policy.js';
 
 vi.mock('../src/services/bytedcli-auth.js', () => ({
   mintBytedcliJwts: vi.fn(async (openId: string) => {
@@ -249,6 +250,7 @@ describe('correlated async answer adversarial production probes', () => {
     Object.assign(scope, {
       config: { session: { dataDir: dir } }, getBot: () => ({ config: botConfig }),
       pickTurnReplyTarget, dispatchCallerFromReply, publishTurnCliIdentity, admitSubstituteRoute,
+      hasOncallGroupChat,
       isUnattendedIdentityTurnId, allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId, clearRestoredLapses, unattendedTask,
       getStrictOwnerOpenId: () => undefined,
       beginReplyTargetTurn, identityPublicationConflicted: () => false,

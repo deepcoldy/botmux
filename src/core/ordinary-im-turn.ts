@@ -9,10 +9,15 @@
  *   - `bmx-recovery-`  失败回合恢复
  *   - `board:`         决策看板批次；id 按批次稳定（board:<appId>:<batchId>），
  *                      同批次重投 / 重启补投是同一个回合，必须被各处认成普通回合
+ *   - `handoff:`       跨会话派发交回；id 按 `<dispatchRoot>\n<命令行>` 的哈希稳定
+ *                      （handoff:<16 hex>），同一交回因 HTTP 超时/调用方重试重复
+ *                      投递时必须被 worker 去重围栏认成同一回合，不能把交回命令
+ *                      注入目标会话两次
  */
 export function isOrdinaryImTurnId(turnId: string | undefined | null): turnId is string {
   return !!turnId
     && (turnId.startsWith('om_')
       || turnId.startsWith('bmx-recovery-')
-      || turnId.startsWith('board:'));
+      || turnId.startsWith('board:')
+      || turnId.startsWith('handoff:'));
 }

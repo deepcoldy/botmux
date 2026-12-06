@@ -1291,7 +1291,8 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     `${bh}/cursor-plugin-workflow-node`,
     `${bh}/omp-plugin-workflow-node`,
     `${bh}/pi-skills-workflow-node`,
-    `${bh}/lark-scopes.json`,   // static scope catalog
+    `${bh}/lark-scopes.json`,   // static scope catalog (Feishu full manifest; historical path)
+    `${bh}/lark-scopes.lark.json`, // Lark international filtered import manifest (brand-split file)
     // dashboard-daemons (sibling IPC port table) is the discovery half of the
     // trusted-host escalation — a no-transport turn must NOT get it (paired with
     // .dashboard-secret it lets an agent reach sibling daemons). Granted only for
@@ -1500,6 +1501,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     ctx.assistantMode ? normalizeFsPath(`${ctx.botmuxHome}/bots.json`) : null,
     ctx.assistantMode ? normalizeFsPath(`${ctx.botmuxHome}/.dashboard-secret`) : null,
     ctx.assistantMode ? normalizeFsPath(`${ctx.botmuxHome}/.dashboard-token`) : null,
+    ctx.assistantMode ? normalizeFsPath(`${ctx.botmuxHome}/.api-tokens.json`) : null,
   ].filter((p): p is string => !!p);
   const outsideAssistantAllowedRoots = (p: string): boolean => {
     if (assistantAllowedRoots.some(root => coversPath(root, p))) return false;
@@ -1656,6 +1658,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
           `${ctx.botmuxHome}/bots.json`,
           `${ctx.botmuxHome}/.dashboard-secret`,
           `${ctx.botmuxHome}/.dashboard-token`,
+          `${ctx.botmuxHome}/.api-tokens.json`,
         ] : []),
       ] : []),
     ]
