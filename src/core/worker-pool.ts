@@ -2038,7 +2038,7 @@ export interface WorkerPoolCallbacks {
    *  hold so the new CLI's first idle observation can arm maintenance. */
   onCliReady?: (
     ds: DaemonSession,
-    context: { workerGeneration: number },
+    context: { workerGeneration: number; cliGeneration?: number },
   ) => void;
   /** A worker-side restart episode reached a terminal state (Codex
    *  auto-upgrade verified-ready after runtime/thread/convergence checks).
@@ -2054,7 +2054,14 @@ export interface WorkerPoolCallbacks {
    *  the daemon drops stale maintenance arms here by current generation. */
   onSessionRestartBegin?: (
     ds: DaemonSession,
-    context: { workerGeneration: number | undefined; source?: string },
+    context: { workerGeneration: number | undefined; source?: string; episode?: number },
+  ) => void;
+  /** A restart attempt failed to start (persistence/send/fork failure before
+   *  the replacement took over); the daemon rolls the restart hold back so the
+   *  still-healthy old CLI can resume maintenance. */
+  onSessionRestartAborted?: (
+    ds: DaemonSession,
+    context: { workerGeneration: number | undefined; error?: unknown },
   ) => void;
   /** A routing transfer is detaching the old worker (`detachWorkerForTransfer`
    *  marks transfer retirement, so its exit bypasses `onWorkerExit` and a
@@ -12371,6 +12378,14 @@ export function requestSessionRestart(
       });
     } catch (error) {
       start.failure = { error };
+      // The restart-begin hold was opened before the attempt failed to start
+      // (persistence/send/fork error): let the daemon roll it back and re-arm
+      // the still-healthy old CLI instead of holding until the TTL.
+      try {
+        callbacks?.onSessionRestartAborted?.(ds, { workerGeneration: ds.workerGeneration, error });
+      } catch (hookError) {
+        logger.warn(`[${tag(ds)}] restart-aborted callback failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
+      }
       if (isSessionLaunchModelBlockedError(error) && callbacks && observer.source !== 'cli_crash') {
         const content = tr('worker.traex_auto_model.catalog_empty', {}, botLocale(getBot(ds.larkAppId).config));
         // The coordinator settles the restart observer as failed; this notice
@@ -31798,7 +31813,7 @@ function setupWorkerHandlers(
         // authoritative replacement-ready edge. The case guard above ensures
         // this is the current worker/generation.
         try {
-          callbacks?.onCliReady?.(ds, { workerGeneration });
+          callbacks?.onCliReady?.(ds, { workerGeneration, cliGeneration: msg.cliGeneration });
         } catch (hookError) {
           logger.warn(`[${t}] cli-ready callback failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
         }
@@ -38596,7 +38611,11 @@ function setupWorkerHandlers(
     if ((msg as WorkerToDaemon)?.type === 'cli_restart_begin') {
       const reason = (msg as { reason?: string }).reason ?? 'worker_cli_restart';
       try {
-        callbacks?.onSessionRestartBegin?.(ds, { workerGeneration, source: reason });
+        callbacks?.onSessionRestartBegin?.(ds, {
+          workerGeneration,
+          source: reason,
+          episode: (msg as { episode?: number }).episode,
+        });
       } catch (err) {
         logger.warn(`[${t}] cli-restart-begin callback failed (${reason}): ${err instanceof Error ? err.message : String(err)}`);
       }

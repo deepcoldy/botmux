@@ -971,6 +971,35 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     h.coordinator.observe(h.observation);
     expect(vi.getTimerCount()).toBe(1);
   });
+
+  it('stale episode prompt_ready cannot release the current episode hold (R13 P2-3)', () => {
+    const h = makeTeardownHarness();
+    h.coordinator.holdArm('s1', 'restart-begin:cli_restart:A', 1, 'prompt_ready', 11);
+    // Episode A's late ready carries the old episode token 10 -> denied.
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1, 10)).toBe(false);
+    h.coordinator.observe(h.observation); // still held -> no compact arm
+    expect(vi.getTimerCount()).toBe(1); // hold TTL backstop
+    // Current episode 11 ready releases (TTL cleared); idle arms the debounce.
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1, 11)).toBe(true);
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it('reclassifyHoldForRecovery keeps the hold active but makes it prompt_ready-releasable (R13 P2-1)', () => {
+    const h = makeTeardownHarness();
+    h.coordinator.holdArm('s1', 'upgrade', 1, 'settled', 7);
+    // Intermediate prompt_ready cannot clear the verification-gated hold.
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1, 7)).toBe(false);
+    // Terminal failed upgrade reclassifies settled -> prompt_ready without clearing.
+    expect(h.coordinator.reclassifyHoldForRecovery('s1', 1, 7)).toBe(true);
+    // Late idle stays blocked while the hold remains active.
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(1); // hold TTL
+    // The subsequent ordinary recovery restart's prompt_ready releases.
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1, 7)).toBe(true);
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(1);
+  });
 });
 
 describe('auto-compact blocker transient classification', () => {
@@ -1414,6 +1443,16 @@ describe('auto-compact unattended worker write gate', () => {
     expect(workerPool).toContain('callbacks?.onCliReady?.(');
     expect(workerPool).toContain('callbacks?.onCliRestartSettled?.(');
     expect(worker).toContain("type: 'cli_restart_settled'");
+    // Episode correlation: worker stamps cliSpawnGeneration on begin/ready;
+    // the pool routes episode/cliGeneration to the daemon callbacks; the
+    // daemon rolls back holds when a restart attempt aborts to start.
+    expect(worker).toContain('episode: cliSpawnGeneration');
+    expect(worker).toContain('cliGeneration: cliSpawnGeneration');
+    expect(workerPool).toContain('episode: (msg as { episode?: number }).episode');
+    expect(workerPool).toContain('cliGeneration: msg.cliGeneration');
+    expect(daemon).toContain('onSessionRestartAborted(ds, context)');
+    expect(daemon).toContain('reclassifyHoldForRecovery(');
+    expect(workerPool).toContain('callbacks?.onSessionRestartAborted?.(');
     // The daemon implements the lifecycle hooks.
     expect(daemon).toContain('onSessionRestartBegin(ds, context)');
     expect(daemon).toContain('onTransferDetach(ds, context)');

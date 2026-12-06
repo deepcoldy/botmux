@@ -39362,28 +39362,53 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         `restart-begin:${source}`,
         context.workerGeneration,
         releaseOn,
+        context.episode,
       );
     },
-    onCliReady(ds, context) {
-      // Replacement CLI reached prompt_ready: release ordinary-restart holds so
-      // its first idle observation arms a full debounce. Verification-gated
-      // upgrade holds are mode-scoped and stay until cli_restart_settled.
-      // Re-observe once after release so a quiet session (whose idle screen
-      // edge was consumed during the hold) still arms the chain.
+    onSessionRestartAborted(ds, context) {
+      // The restart attempt failed to start (persistence/send/fork error) after
+      // the begin hold was opened: roll the hold back and re-arm the still
+      // healthy old CLI so compaction is not stuck until the TTL.
       const released = autoCompactCoordinator.releaseArmHold(
         ds.session.sessionId, 'prompt_ready', context.workerGeneration,
       );
       if (released) observeAutoCompact(ds, 'idle');
     },
-    onCliRestartSettled(ds, context) {
-      // Codex auto-upgrade reached a terminal state (verified-ready or failed):
-      // release the verification-gated hold (generation-monotonic). Only the
-      // verified-ready terminal re-observes idle to re-arm immediately; a failed
-      // upgrade leaves recovery to the next /restart or worker-exit path.
+    onCliReady(ds, context) {
+      // Replacement CLI reached prompt_ready: release ordinary-restart holds
+      // (generation- and episode-scoped) so its first idle observation arms a
+      // full debounce. Verification-gated upgrade holds stay until settled.
       const released = autoCompactCoordinator.releaseArmHold(
-        ds.session.sessionId, 'settled', context.workerGeneration,
+        ds.session.sessionId,
+        'prompt_ready',
+        context.workerGeneration,
+        context.cliGeneration,
       );
-      if (released && context.outcome === 'verified_ready') observeAutoCompact(ds, 'idle');
+      // Re-observe once after release so a quiet session (whose idle screen
+      // edge was consumed during the hold) still arms the chain.
+      if (released) observeAutoCompact(ds, 'idle');
+    },
+    onCliRestartSettled(ds, context) {
+      if (context.outcome === 'verified_ready') {
+        // Upgrade fully verified: release the settled hold (generation-scoped)
+        // and re-observe idle to re-arm immediately.
+        const released = autoCompactCoordinator.releaseArmHold(
+          ds.session.sessionId, 'settled', context.workerGeneration,
+        );
+        if (released) observeAutoCompact(ds, 'idle');
+      } else if (context.outcome === 'failed') {
+        // Terminal upgrade failure: keep the hold active (late idle must not
+        // re-enter the failed window) but reclassify it as an ordinary
+        // recovery hold so the subsequent /restart's prompt_ready can release.
+        autoCompactCoordinator.reclassifyHoldForRecovery(
+          ds.session.sessionId, context.workerGeneration,
+        );
+      } else {
+        // aborted/superseded episode ended: release the verification hold.
+        autoCompactCoordinator.releaseArmHold(
+          ds.session.sessionId, 'settled', context.workerGeneration,
+        );
+      }
     },
     onTransferDetach(ds, context) {
       // Routing transfer retirement bypasses onWorkerExit and persistent detach

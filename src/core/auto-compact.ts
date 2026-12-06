@@ -360,6 +360,9 @@ interface AutoCompactState {
      *  release and teardown tokens must match it (monotonic supersession for
      *  newer begins). */
     ownerGeneration?: number;
+    /** Worker-local CLI incarnation token (cliSpawnGeneration) for same-daemon-
+     *  generation consecutive restarts; ready releases must match it. */
+    episodeToken?: number;
     /** 'prompt_ready' holds release on the replacement prompt_ready (ordinary
      *  restarts); 'settled' holds (Codex auto-upgrade with post-prompt
      *  runtime/thread verification) release only on the verified settled edge. */
@@ -487,6 +490,7 @@ export class AutoCompactCoordinator {
     reason: string,
     ownerGeneration?: number,
     releaseOn: 'prompt_ready' | 'settled' = 'prompt_ready',
+    episodeToken?: number,
   ): void {
     const state = this.states.get(sessionId) ?? { attempt: 0 };
     const existingHold = state.restartHold;
@@ -504,21 +508,41 @@ export class AutoCompactCoordinator {
     if (state.holdTtlTimer) clearTimeout(state.holdTtlTimer);
     state.attempt = 0;
     // Once a verification-gated ('settled') hold is active for the SAME owner
-    // generation, a same-generation begin (e.g. a /restart folded into the
-    // upgrade window) must not downgrade it to the weaker prompt_ready class.
-    // A newer generation starts with the new begin's release class.
-    const sameOwner = existingHold?.ownerGeneration === undefined
-      || ownerGeneration === undefined
-      || existingHold.ownerGeneration === ownerGeneration;
+    // generation and episode, a same-episode begin (e.g. a /restart folded
+    // into the upgrade window) must not downgrade it to prompt_ready. A new
+    // episode (consecutive CLI restart) starts with the new release class.
+    const sameEpisode = existingHold?.episodeToken === undefined
+      || episodeToken === undefined
+      || existingHold.episodeToken === episodeToken;
     const effectiveReleaseOn: 'prompt_ready' | 'settled' =
-      existingHold?.releaseOn === 'settled' && sameOwner ? 'settled' : releaseOn;
-    state.restartHold = { reason, since: this.now(), ownerGeneration, releaseOn: effectiveReleaseOn };
+      existingHold?.releaseOn === 'settled' && sameEpisode ? 'settled' : releaseOn;
+    state.restartHold = {
+      reason, since: this.now(), ownerGeneration, episodeToken, releaseOn: effectiveReleaseOn,
+    };
     // Proactive backstop: if the ready/settled release is lost, expire the hold
     // and replay the last idle observation so compaction recovers on a quiet
     // session without waiting for the next screen event.
     state.holdTtlTimer = setTimeout(() => this.onHoldTtlExpired(sessionId), AUTO_COMPACT_RESTART_HOLD_MAX_MS);
     state.holdTtlTimer.unref?.();
     this.states.set(sessionId, state);
+  }
+
+  /**
+   * Reclassify a terminal-failed upgrade hold from verification-gated
+   * ('settled') to an ordinary recovery hold ('prompt_ready') WITHOUT clearing
+   * it: late idle observations stay blocked, and the subsequent recovery
+   * /restart's prompt_ready can release. Owner/episode must match.
+   */
+  reclassifyHoldForRecovery(sessionId: string, ownerGeneration?: number, episodeToken?: number): boolean {
+    const state = this.states.get(sessionId);
+    const hold = state?.restartHold;
+    if (!hold || hold.releaseOn !== 'settled') return false;
+    if (ownerGeneration !== undefined && hold.ownerGeneration !== undefined
+      && ownerGeneration !== hold.ownerGeneration) return false;
+    if (episodeToken !== undefined && hold.episodeToken !== undefined
+      && episodeToken !== hold.episodeToken) return false;
+    hold.releaseOn = 'prompt_ready';
+    return true;
   }
 
   /** Clear the hold and its backstop timer; returns whether a hold was cleared. */
@@ -560,6 +584,7 @@ export class AutoCompactCoordinator {
     sessionId: string,
     mode: 'prompt_ready' | 'settled' = 'prompt_ready',
     ownerGeneration?: number,
+    episodeToken?: number,
   ): boolean {
     const state = this.states.get(sessionId);
     const hold = state?.restartHold;
@@ -567,6 +592,14 @@ export class AutoCompactCoordinator {
     if (ownerGeneration !== undefined
       && hold.ownerGeneration !== undefined
       && ownerGeneration < hold.ownerGeneration) {
+      return false;
+    }
+    // Within one daemon worker generation, CLI incarnations are distinguished
+    // by the worker-local episode token; a stale episode's ready must not
+    // release the current episode's hold.
+    if (episodeToken !== undefined
+      && hold.episodeToken !== undefined
+      && episodeToken !== hold.episodeToken) {
       return false;
     }
     this.clearRestartHold(state);

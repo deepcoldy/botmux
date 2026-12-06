@@ -3311,7 +3311,7 @@ export type WorkerToDaemonBase =
    *  suppresses `claude_exit` and keeps the daemon workerGeneration (shared
    *  `restartCliProcess` callers, Codex auto-upgrade). The daemon tears down
    *  stale auto-compact arms via the restart-begin callback. */
-  | { type: 'cli_restart_begin'; reason?: string }
+  | { type: 'cli_restart_begin'; reason?: string; /** Worker-local CLI incarnation (cliSpawnGeneration) after the teardown increment. */ episode?: number }
   /** Worker-side restart episode reached its verified terminal (Codex
    *  auto-upgrade fully verified after all restore passes). The daemon releases
    *  verification-gated restart holds; ordinary restarts release on prompt_ready. */
@@ -3351,6 +3351,10 @@ export type WorkerToDaemonBase =
     }
   | {
       type: 'prompt_ready';
+      /** Worker-local CLI incarnation (cliSpawnGeneration) that produced this
+       *  ready edge; lets the daemon correlate release with the right restart
+       *  episode when several in-worker restarts share one daemon generation. */
+      cliGeneration?: number;
       /** Set ONLY by PTY adapters without an explicit turn_terminal producer
        *  (e.g. Antigravity in default mode) when a started turn finishes at
        *  an idle prompt and releases active turn authority. */

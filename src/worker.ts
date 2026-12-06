@@ -5362,7 +5362,7 @@ async function autoUpgradeCodex(target: CodexExecutable, running: CodexProcess[]
   // stale maintenance arms before the old retry can fire during restoring.
   // Inline process.send (not the module `send` helper) so the AST-extracted
   // function harnesses that evaluate autoUpgradeCodex standalone stay self-contained.
-  try { process.send?.({ type: 'cli_restart_begin', reason: 'codex_auto_upgrade' }); } catch { /* IPC unavailable */ }
+  try { process.send?.({ type: 'cli_restart_begin', reason: 'codex_auto_upgrade', episode: cliSpawnGeneration }); } catch { /* IPC unavailable */ }
   // What EVERY restore pass of this upgrade inherits — the first one and any
   // launch-config convergence pass alike. A convergence pass is not an
   // ordinary restart: it must keep the upgrade's guarantees, or it would undo
@@ -5413,7 +5413,7 @@ async function autoUpgradeCodex(target: CodexExecutable, running: CodexProcess[]
     // the daemon cancels the arm that a replacement's idle observation may
     // have re-armed during the previous ready window. Inline process.send
     // keeps the AST-extracted autoUpgradeCodex harness self-contained.
-    try { process.send?.({ type: 'cli_restart_begin', reason: `codex_auto_upgrade_restore_pass_${pass}` }); } catch { /* IPC unavailable */ }
+    try { process.send?.({ type: 'cli_restart_begin', reason: `codex_auto_upgrade_restore_pass_${pass}`, episode: cliSpawnGeneration }); } catch { /* IPC unavailable */ }
     await Promise.race([
       Promise.resolve(oldBackend.destroySession?.()),
       new Promise<never>((_, reject) => {
@@ -9500,7 +9500,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         // Recovery still has to drain a following queued compact. Reopen the
         // daemon's compact-button fence only when no such command remains.
         if (!minimaxCompactQueueSuppressesPromptReady(lastInitConfig?.cliId, pendingRawInputs)) {
-          send({ type: 'prompt_ready' });
+          send({ type: 'prompt_ready', cliGeneration: cliSpawnGeneration });
         }
         // A queued command owns isFlushing until its caller's finally runs.
         // With no native idle edge after rejection, admitted follower messages
@@ -34283,7 +34283,7 @@ function settleRestartAttemptOnReady(
     const supersededInProcess = !!liveProcess && !!observer && observer.bindingId !== liveProcess.bindingId;
     if ((opts.republishPromptReady || supersededInProcess)
       && !minimaxCompactQueueSuppressesPromptReady(lastInitConfig?.cliId, pendingRawInputs)) {
-      send({ type: 'prompt_ready' }, liveProcess);
+      send({ type: 'prompt_ready', cliGeneration: cliSpawnGeneration }, liveProcess);
     }
     send({
       type: 'restart_result',
@@ -34868,6 +34868,7 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   if (!minimaxCompactQueueSuppressesPromptReady(lastInitConfig?.cliId, pendingRawInputs)) {
     send({
       type: 'prompt_ready',
+      cliGeneration: cliSpawnGeneration,
       ...(settledPromptTurn ? { settledTurn: settledPromptTurn } : {}),
       ...(displacedPromptTurns.length ? { displacedTurns: displacedPromptTurns } : {}),
     });
@@ -51299,7 +51300,7 @@ async function restartCliProcess(
   // daemon for this in-worker CLI restart; notify it so stale auto-compact
   // arms are torn down by the unchanged daemon generation. Inline
   // process.send keeps AST-extracted restartCliProcess harnesses self-contained.
-  try { process.send?.({ type: 'cli_restart_begin', reason: `cli_restart:${reason}` }); } catch { /* IPC unavailable */ }
+  try { process.send?.({ type: 'cli_restart_begin', reason: `cli_restart:${reason}`, episode: cliSpawnGeneration }); } catch { /* IPC unavailable */ }
   // Tier-2 guard: 2nd consecutive in-worker restart forces FRESH. Tier-1
   // adapter probing is still re-run on every spawn. skipRestartBudget（角色
   // 切换的 cwd-move respawn）不计入：那是用户主动迁移不是崩溃恢复，计进去
