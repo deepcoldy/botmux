@@ -398,6 +398,47 @@ describe('AutoCompactCoordinator bounded transient rechecks', () => {
     expect(h.onSkip).toHaveBeenCalledTimes(1);
   });
 
+  it('restarts the attempt budget at 1 when a new idle arm follows an exhausted chain', () => {
+    const h = makeHarness({ maxRetries: 2, retryDelayMs: 1_000 });
+    h.setBlockers(['final_delivery_in_flight']);
+    h.coordinator.observe(h.observation);
+
+    vi.advanceTimersByTime(5_000); // attempt 1/3
+    vi.advanceTimersByTime(1_000); // attempt 2/3
+    vi.advanceTimersByTime(1_000); // attempt 3/3, budget exhausted
+    expect(h.onSkip).toHaveBeenCalledTimes(3);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // A later idle screen status arms a fresh chain; the counter must restart
+    // instead of continuing from the exhausted chain's attempt index.
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(5_000);
+    const next = skipEvent(h, 3);
+    expect(next.attempt).toBe(1);
+    expect(next.maxAttempts).toBe(3);
+    expect(next.retryScheduled).toBe(true);
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it('coalesces repeated idle observations on the pending initial timer without postponing it', () => {
+    const h = makeHarness();
+    h.setBlockers([]); // gate clear: the initial check admits
+    h.coordinator.observe(h.observation);
+
+    vi.advanceTimersByTime(4_000);
+    // Repeated screen-status idle reports while the debounce is pending must
+    // not arm a second timer or push the fire past the original 5s edge.
+    h.coordinator.observe(h.observation);
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(1);
+
+    vi.advanceTimersByTime(999); // t = 4999ms
+    expect(h.trigger).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1); // t = 5000ms from the first arm
+    expect(h.trigger).toHaveBeenCalledTimes(1);
+  });
+
   it('cancels the whole chain on coordinator.cancel (session close/suspend teardown)', () => {
     const h = makeHarness();
     h.setBlockers(['final_delivery_in_flight']);
