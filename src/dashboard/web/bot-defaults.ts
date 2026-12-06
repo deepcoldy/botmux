@@ -17,10 +17,11 @@ import { DEFAULT_SESSION_OWNER_REMINDER } from '../../core/session-owner-reminde
 import { SESSION_TAG_DEFAULT_TIMEOUT_MS } from '../../services/session-tag-contract.js';
 
 /** Bot 配置页的分类 tab。放在这个轻量模块里：⌘K 索引（入口包）要按它生成条目，页面本身很重。 */
-export type BotDefaultsTab = 'common' | 'sessions' | 'security' | 'cards' | 'advanced';
+export type BotDefaultsTab = 'common' | 'oncall' | 'sessions' | 'security' | 'cards' | 'advanced';
 
 export const BOT_DEFAULTS_TABS: readonly BotDefaultsTab[] = [
   'common',
+  'oncall',
   'sessions',
   'security',
   'cards',
@@ -29,6 +30,7 @@ export const BOT_DEFAULTS_TABS: readonly BotDefaultsTab[] = [
 
 export const BOT_DEFAULTS_TAB_LABEL_KEYS: Readonly<Record<BotDefaultsTab, string>> = {
   common: 'botDefaults.tabCommon',
+  oncall: 'botDefaults.tabOncall',
   sessions: 'botDefaults.tabSessions',
   security: 'botDefaults.tabSecurity',
   cards: 'botDefaults.tabCards',
@@ -36,7 +38,7 @@ export const BOT_DEFAULTS_TAB_LABEL_KEYS: Readonly<Record<BotDefaultsTab, string
 };
 
 export function parseBotDefaultsTab(value: string | null | undefined): BotDefaultsTab | null {
-  if (value === 'oncall') return 'cards';
+  if (value === 'oncall') return 'oncall';
   return value && (BOT_DEFAULTS_TABS as readonly string[]).includes(value) ? value as BotDefaultsTab : null;
 }
 
@@ -101,13 +103,14 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     ],
   },
   {
-    id: 'working-dir',
-    tab: 'common',
-    titleKey: 'botDefaults.sectionWorkingDir',
+    id: 'working-dir', tab: 'common', titleKey: 'botDefaults.sectionWorkingDir',
+    fieldKeys: ['botDefaults.groupWorkingDir', 'botDefaults.autoWorktree', 'botDefaults.autoWorktreeNotify', 'botDefaults.workingDirField'],
+  },
+  {
+    id: 'oncall-owner-group-follow', tab: 'oncall', titleKey: 'botDefaults.oncallV2FollowSection',
+    aliasKeys: ['botDefaults.ownerGroupFollow'],
     fieldKeys: [
-      'botDefaults.groupWorkingDir', 'botDefaults.autoWorktree', 'botDefaults.autoStartJoin',
-      'botDefaults.autoStartJoinSeed', 'botDefaults.autoStartTopic', 'botDefaults.autoInviteOwnerOnGroupAdd',
-      'botDefaults.ownerGroupFollow', 'botDefaults.ownerGroupFollowEnabled', 'botDefaults.ownerGroupFollowExcluded',
+      'botDefaults.ownerGroupFollowEnabled', 'botDefaults.ownerGroupFollowExcluded',
       'botDefaults.ownerGroupFollowMaxMembers',
       'botDefaults.ownerGroupFollowScope', 'botDefaults.ownerGroupFollowAll', 'botDefaults.ownerGroupFollowFiltered',
       'botDefaults.ownerGroupFollowPresetDefect', 'botDefaults.ownerGroupFollowPresetAlertDesc',
@@ -120,14 +123,23 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.ownerGroupFollowEndsWith', 'botDefaults.ownerGroupFollowRegex',
       'botDefaults.ownerGroupFollowCase', 'botDefaults.ownerGroupFollowRemoveRule',
       'botDefaults.ownerGroupFollowTester', 'botDefaults.ownerGroupFollowTestName', 'botDefaults.ownerGroupFollowTestDescription',
-      'botDefaults.groupJoinCommand', 'botDefaults.groupJoinCommandField',
-      'botDefaults.workingDirField', 'botDefaults.autoStartJoinPrompt',
     ],
   },
-  { id: 'oncall-self-improve', tab: 'common', titleKey: 'botDefaults.sectionOncallSelfImprove', fieldKeys: [
-    'botDefaults.oncallImproveEnabled', 'botDefaults.oncallImproveTime', 'botDefaults.oncallImproveTimezone',
-    'botDefaults.oncallImproveExpansion', 'botDefaults.oncallImproveTargets', 'botDefaults.oncallImproveRole', 'botDefaults.oncallImproveAnalyzer',
-    'botDefaults.oncallImproveEndpoint', 'botDefaults.oncallImproveModel', 'botDefaults.oncallImproveKeyEnv',
+  {
+    id: 'oncall-auto-start', tab: 'oncall', titleKey: 'botDefaults.oncallV2AutoStartSection',
+    aliasKeys: ['botDefaults.sectionAutoStart'],
+    fieldKeys: [
+      'botDefaults.autoStartJoin', 'botDefaults.autoStartJoinPrompt',
+      'botDefaults.autoStartJoinSeed', 'botDefaults.autoStartTopic', 'botDefaults.autoInviteOwnerOnGroupAdd',
+      'botDefaults.groupJoinCommand', 'botDefaults.groupJoinCommandField', 'botDefaults.autoStartExcludedChats',
+      'botDefaults.autoStartJoinPromptSave', 'botDefaults.autoStartJoinSeedSave',
+      'botDefaults.groupJoinCommandSave',
+    ],
+  },
+  { id: 'oncall-self-improve', tab: 'oncall', titleKey: 'botDefaults.oncallV2Daily', fieldKeys: [
+    'botDefaults.oncallImproveEnabled', 'botDefaults.oncallV2Time', 'botDefaults.oncallImproveTimezone',
+    'botDefaults.oncallV2Scope', 'botDefaults.oncallV2Targets', 'botDefaults.oncallV2SkillName',
+    'botDefaults.oncallImproveAnalyzer', 'botDefaults.oncallImproveEndpoint', 'botDefaults.oncallImproveModel', 'botDefaults.oncallImproveKeyEnv',
   ] },
   { id: 'role', tab: 'common', titleKey: 'botDefaults.sectionRole', fieldKeys: ['botDefaults.profileRoles', 'roles.injectModeLabel'] },
   {
@@ -327,6 +339,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     fieldKeys: [
       'botDefaults.quotaFallbackChainEnabled', 'botDefaults.quotaFallbackChainSteps',
       'botDefaults.quotaFallbackChainNotice',
+      'botDefaults.quotaFallbackKindRefusal',
     ],
   },
   {
@@ -404,6 +417,28 @@ export function botDefaultsSectionDomId(id: string): string {
 export function findBotDefaultsSection(id: string | null | undefined): BotDefaultsSection | null {
   return (id && BOT_DEFAULTS_SECTIONS.find(section => section.id === id)) || null;
 }
+
+/**
+ * 「自动跟群」「进群 / 话题自动开启」两组控件在 Oncall 工作台重构后登记到了 Oncall 专属
+ * 区块（仅国内飞书 + 启用工作目录的 Bot 显示该 Tab）。但国际版 Lark（brand='lark'）/
+ * apiOnly 形态下 Oncall Tab 被过滤，同一组控件仍由 WorkingDirSection 的非 flat 分支渲染在
+ * Common 的 Working Directory 格子里。深链解析与落点查找用这组 id / 字段键把这些迁移项
+ * 分流回 working-dir；企微 / 钉钉的能力表 `autoStart:false`，控件本就不渲染，不做回退。
+ */
+export const ONCALL_AUTOMATION_SECTION_IDS = ['oncall-owner-group-follow', 'oncall-auto-start'] as const;
+
+const ONCALL_AUTOMATION_FIELD_KEYS: ReadonlySet<string> = new Set(
+  BOT_DEFAULTS_SECTIONS
+    .filter(section => (ONCALL_AUTOMATION_SECTION_IDS as readonly string[]).includes(section.id))
+    .flatMap(section => [...(section.fieldKeys ?? []), ...(section.aliasKeys ?? [])]),
+);
+
+export function isOncallAutomationField(key: string | null | undefined): boolean {
+  return Boolean(key && ONCALL_AUTOMATION_FIELD_KEYS.has(key));
+}
+
+/** 不支持 Oncall 工作台的形态下，迁移区块的旧宿主区块 id。 */
+export const ONCALL_AUTOMATION_FALLBACK_SECTION_ID = 'working-dir';
 
 /**
  * `#/bot-defaults?bot=<appId>&tab=<分类>&section=<区块>&field=<配置项>` 深链；都不给就是 Bot 配置页本身。
@@ -567,6 +602,7 @@ export type BotDefaultsRow = {
   /** 「仓库选择卡片」形态的工作目录，与 defaultWorkingDir 互斥。 */
   workingDir?: string | null;
   defaultWorkingDirAutoWorktree?: boolean;
+  defaultWorkingDirAutoWorktreeNotify?: boolean;
   /** 自动绑定机会已用过的群数（含已解绑 / 切模式释放的），不是当前绑定数。 */
   autoboundChatCount?: number;
   /** 当前 oncall 绑定数；null = daemon 太旧没报。 */
@@ -729,7 +765,7 @@ export type BotDefaultsRow = {
   } | null;
   quotaFallbackChain?: {
     enabled: true;
-    kinds: Array<'usage' | 'rate'>;
+    kinds: Array<'usage' | 'rate' | 'refusal'>;
     steps: Array<{ cliId: string; model?: string }>;
     notice?: 'owner-dm' | 'off';
   } | null;
@@ -889,6 +925,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
   const text = (value?: string | null) => Boolean(value?.trim());
   const fields = (value?: object | null) => Boolean(value && Object.keys(value).length);
   const follow = bot.ownerGroupFollow;
+  const legacyAutomation = bot.apiOnly || bot.brand === 'lark';
   const nonDefault = [
     ['agent', text(bot.model) || bot.reasoningEffort || bot.serviceTier || bot.modelBackendVariant != null
       || bot.codexProfile || bot.codexRpcInput != null || bot.wrapperCli || bot.cliLaunchMode || bot.cliRuntime
@@ -897,10 +934,10 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || (bot.skillInjection != null && bot.skillInjection !== (bot.skillInjectionDefault ?? 'prompt'))],
     ['working-dir', text(bot.defaultWorkingDir) || text(bot.workingDir) || bot.defaultOncall?.enabled
       || text(bot.defaultOncall?.workingDir)
-      || bot.defaultWorkingDirAutoWorktree || bot.autoInviteOwnerOnGroupAdd === false
-      || follow?.enabled || follow?.includeRules?.length || follow?.excludeRules?.length || follow?.excludeChatIds?.length
-      || (follow?.pollIntervalSeconds != null && follow.pollIntervalSeconds !== 60)
-      || bot.autoStartOnGroupJoin || bot.autoStartOnNewTopic || bot.autoStartExcludedChats?.length
+      || bot.defaultWorkingDirAutoWorktree || bot.defaultWorkingDirAutoWorktreeNotify === false],
+    [legacyAutomation ? 'working-dir' : 'oncall-owner-group-follow', follow?.enabled || follow?.includeRules?.length || follow?.excludeRules?.length || follow?.excludeChatIds?.length
+      || follow?.maxOncallChatMembers != null || (follow?.pollIntervalSeconds != null && follow.pollIntervalSeconds !== 60)],
+    [legacyAutomation ? 'working-dir' : 'oncall-auto-start', bot.autoInviteOwnerOnGroupAdd === false || bot.autoStartOnGroupJoin || bot.autoStartOnNewTopic || bot.autoStartExcludedChats?.length
       || text(bot.autoStartOnGroupJoinPrompt) || text(bot.autoStartOnGroupJoinSeed)
       || bot.groupJoinCommandEnabled || text(bot.groupJoinCommand)],
     ['role', text(bot.teamRole)],

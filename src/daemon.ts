@@ -818,7 +818,7 @@ import { parseTopicHeader, isTopicHeader, isTopicHeaderError, topicHeaderDeclare
 import { EntryAgentConfigError } from './core/resolve-entry-agent.js';
 import { threadDeliveryKey, entryCreationKey } from './core/thread-delivery-key.js';
 import { sessionCliPathOverride } from './core/cli-selection-snapshot.js';
-import { feishuMentionLaunchSnapshot, mentionOpeningBotConfig } from './im/lark/mention-entry-agent.js';
+import { explicitOpeningSnapshot, feishuTemplateRequest, feishuMentionLaunchSnapshot, mentionOpeningBotConfig } from './im/lark/mention-entry-agent.js';
 import { applyTopicModelSpec, resolveTopicSpec, type TopicSpec } from './core/topic-spec.js';
 import { topicHeaderErrorText, topicHeaderReadyText, topicSpecErrorText } from './core/topic-header-messages.js';
 import { SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
@@ -831,6 +831,7 @@ import { protectedLarkRequestReferences, withProtectedLarkReadContext } from './
 import { hasExplicitProtectedResultReadIntent, runWithProtectedResultReadAuthorization } from './services/protected-result-read-authorization.js';
 import { consumeDispatchLaunchQuotaOnce, consumeQuota, consumeCollabAdmissionOnce, getCollabAdmissionReceipt, removeChatGrant, removeGlobalGrant, sweepExpiredGrants } from './services/grant-store.js';
 import { initGrantStateForDaemon } from './services/grant-state-store.js';
+import { closeTopicLeaseStore, initTopicLeaseStoreForDaemon, resolveMentionlessAnswerWithTopicLease } from './services/topic-lease-store.js';
 import { abortCharge, commitCharge, beginCharge } from './services/quota-dedup.js';
 import {
   recoverCodexAppBtwQuotaReservations,
@@ -4579,26 +4580,30 @@ function scheduleDeferredScheduleSettlement(
   });
 }
 
-function doesBotAnswerTopicWithoutMention(targetAppId: string, chatId: string, observerAppId?: string): boolean | 'unknown' {
+function doesBotAnswerTopicWithoutMention(targetAppId: string, chatId: string, rootId: string, observerAppId?: string): boolean | 'unknown' {
+  let policyAnswer: boolean | 'unknown' | undefined;
   if (observerAppId && targetAppId === observerAppId) {
     try {
       getBot(targetAppId);
-      return resolveGroupMentionMode(targetAppId, chatId) !== 'always';
+      policyAnswer = resolveGroupMentionMode(targetAppId, chatId) !== 'always';
     } catch {
       /* fall through to peer config lookup */
     }
   }
-  let cfg: BotConfig | undefined;
-  try {
-    cfg = getBot(targetAppId).config;
-  } catch {
+  if (policyAnswer === undefined) {
+    let cfg: BotConfig | undefined;
     try {
-      cfg = loadBotConfigsCached().find(b => b.larkAppId === targetAppId);
+      cfg = getBot(targetAppId).config;
     } catch {
-      cfg = undefined;
+      try {
+        cfg = loadBotConfigsCached().find(b => b.larkAppId === targetAppId);
+      } catch {
+        cfg = undefined;
+      }
     }
+    policyAnswer = peerAnswersTopicWithoutMention(cfg, chatId);
   }
-  return peerAnswersTopicWithoutMention(cfg, chatId);
+  return resolveMentionlessAnswerWithTopicLease(policyAnswer, targetAppId, chatId, rootId);
 }
 
 function subtopicHandoffDeps(): ResolveSubtopicHandoffDeps {
@@ -4620,8 +4625,8 @@ function subtopicHandoffDeps(): ResolveSubtopicHandoffDeps {
     findActiveSessionsByRoot: rootId => sessionStore.findActiveSessionsByRoot(rootId),
     findActiveChatScopeSessionsByChat: chatId => sessionStore.findActiveChatScopeSessionsByChat(chatId),
     readSessionsByRoots: roots => sessionStore.readSessionsByRoots(roots, { dataDir: config.session.dataDir }),
-    doesBotAnswerTopicWithoutMention: (targetAppId, chatId, observerAppId) =>
-      doesBotAnswerTopicWithoutMention(targetAppId, chatId, observerAppId),
+    doesBotAnswerTopicWithoutMention: (targetAppId, chatId, rootId, observerAppId) =>
+      doesBotAnswerTopicWithoutMention(targetAppId, chatId, rootId, observerAppId),
     getConfiguredBots: () => {
       const out: ConfiguredBotIdentity[] = [];
       const seen = new Set<string>();
@@ -7738,7 +7743,15 @@ function autoCompactSnapshot(ds: DaemonSession): AutoCompactEligibilitySnapshot 
     idle: ds.lastScreenStatus === 'idle',
     streamCardSettled: !ds.streamCardPending,
     transferring: isSessionTransferring(ds),
-    protectedMutation: hasProtectedSessionMutationOwnership(ds),
+    // A quota fallback switch owns the session through its commit point (the
+    // held terminal is settled and the old CLI is retired before the
+    // continuation forks). The idle auto-compact arm must not fire /compact
+    // into that window and compete with the switch. Kept out of
+    // hasProtectedSessionMutationOwnership so planSwitch's own pre-switch
+    // protection check (quota-fallback-chain-switch.ts) is unaffected;
+    // protected_mutation is a transient blocker and gets the bounded recheck.
+    protectedMutation: hasProtectedSessionMutationOwnership(ds)
+      || ds.quotaFallbackChainSwitching === true,
     pendingTurns: hasPendingSessionTurns(ds.session.sessionId),
     pendingPrompt: !!ds.pendingPrompt,
     pendingRawInput: !!ds.pendingRawInput,
@@ -7762,6 +7775,10 @@ function autoCompactSnapshot(ds: DaemonSession): AutoCompactEligibilitySnapshot 
       && resolvePassthroughCommands(ds.larkAppId, effectiveCliId).has('/compact'),
   };
 }
+
+// Test seam: the fire-time snapshot mapping is the wiring under test for
+// maintenance-arm gates (e.g. quota fallback switch protection).
+export const __testOnly_autoCompactSnapshot = autoCompactSnapshot;
 
 function observeAutoCompact(ds: DaemonSession, status: string): void {
   reconcileAutoCompactAwaySummaryDeferral(ds, autoCompactCoordinator, ds.session.sessionId);
@@ -30633,12 +30650,18 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 本身。若让解析器看渲染结果，用户发 `/solve /clear` 就能让 `/clear` 占住命令
   // 位，绕过「保留命令必须 @」这条闸。cmdContent 因此始终取闸门校验过的触发词
   // 原文——它必然不是保留命令，解析后会落到正常 spawn 路径。
+  const explicit = feishuTemplateRequest(ctx, data, isForeignBotSender, getBot(larkAppId), resources.length);
+  if (explicit && 'error' in explicit) {
+    await sessionReply(ctx.anchor, explicit.error!, 'text', larkAppId);
+    return;
+  }
   const newTopicCommandPrompt = ctx.commandTrigger
     ? renderCommandTriggerPrompt(ctx.commandTrigger)
     : undefined;
   // 改写前的原文 = 命令解析车道。没有模板时它与 followupContent 逐字相同，
   // 所以这里不需要分支。
-  const newTopicCommandLane = parsed.content.trim();
+  const newTopicCommandLane = explicit ? '' : parsed.content.trim();
+  if (explicit) parsed.content = explicit.body;
   if (newTopicCommandPrompt) parsed.content = newTopicCommandPrompt;
 
   const followupContent = parsed.content.trim();
@@ -30689,6 +30712,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     return;
   }
   const openingSnapshot = (text: string) => {
+    if (explicit) return explicitOpeningSnapshot(selfBotForHeader.config, explicit.selected);
     if (!selfBotForHeader.config.feishuMentionAgent
       || isCliIndependentNoSessionCommand(text, multilineCommandsForRouting(larkAppId, text, parsed.mentions))) {
       return undefined;
@@ -33452,10 +33476,16 @@ async function handleThreadReplyAdmittedInner(
   }
   // 免@ 斜杠命令（续聊路径）：与新话题路径同源、同理由——模板渲染结果只进 CLI
   // 正文，命令解析车道（下面的 cmdContent）保留闸门校验过的触发词原文。
+  const explicit = feishuTemplateRequest(ctx, data, isForeignBot, getBot(larkAppId), resources.length, activeSessions.get(runtimeSessionKey)?.session);
+  if (explicit && 'error' in explicit) {
+    await sessionReply(ctx.anchor, explicit.error!, 'text', larkAppId);
+    return;
+  }
   const threadCommandPrompt = ctx.commandTrigger
     ? renderCommandTriggerPrompt(ctx.commandTrigger)
     : undefined;
-  let threadCommandLane = parsed.content.trim();
+  let threadCommandLane = explicit ? '' : parsed.content.trim();
+  if (explicit) parsed.content = explicit.body;
   if (threadCommandPrompt) parsed.content = threadCommandPrompt;
   if (forwardSeedContent) {
     parsed.content = composeForwardFollowupContent(forwardSeedContent, parsed.content);
@@ -33840,7 +33870,9 @@ async function handleThreadReplyAdmittedInner(
     // An unmatched group inherits the Bot default (undefined). Keep that
     // decision across slash classification and creation just like a selection.
     if (mentionSnapshot === null) {
-      mentionSnapshot = feishuMentionLaunchSnapshot(ctx, data, isForeignBot, getBot(larkAppId));
+      mentionSnapshot = explicit
+        ? explicitOpeningSnapshot(getBot(larkAppId).config, explicit.selected)
+        : feishuMentionLaunchSnapshot(ctx, data, isForeignBot, getBot(larkAppId));
     }
     return mentionSnapshot;
   };
@@ -38233,6 +38265,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // core-only 的 bot 是内存合成的 apiOnly 身份，不在 fleet bots.json 里，也没有飞书授权。
   if (!isCoreOnlyProcess()) {
     await initGrantStateForDaemon({ larkAppId: cfg.larkAppId, dataDir: config.session.dataDir });
+    // Primary replicas deliberately have independent dataDirs. Until leases use
+    // coordinated state, keep both their gate and IPC disabled instead of
+    // creating replica-local rows that can reappear after a fail-back.
+    if (!coordinationModeIsPrimary()) {
+      initTopicLeaseStoreForDaemon({ dataDir: config.session.dataDir });
+      process.once('exit', closeTopicLeaseStore);
+    }
     await recoverCodexAppBtwQuotaReservations({ larkAppId: cfg.larkAppId });
   }
   // Host-executed schedule conditions are authority material. Create and

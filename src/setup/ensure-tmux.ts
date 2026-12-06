@@ -27,7 +27,16 @@ import { isAbsolute, join } from 'node:path';
 import { detectPlatform, type PackageManager, type PlatformInfo } from './detect-platform.js';
 import { tmuxSocketArgs } from '../adapters/backend/tmux-socket.js';
 import { resolveTmuxSocketRoot, tmuxSocketPathIn } from '../adapters/backend/tmux-socket-root.js';
-import { managedTmuxBinDir, managedTmuxBinDirIfInstalled } from './tmux-managed-path.js';
+import {
+  managedTmuxBinDir,
+  managedTmuxBinDirIfInstalled,
+  resetManagedTmuxVerificationForTests,
+} from './tmux-managed-path.js';
+import {
+  isLiveServerTmuxShimDir,
+  liveServerTmuxBinDirIfNewer,
+  resetLiveServerTmuxPathCache,
+} from './tmux-live-server-path.js';
 import {
   CORE_ONLY_FROZEN_LOOPBACK_ENV,
   inheritedFromCoreOnlyService,
@@ -175,6 +184,8 @@ export function getTmuxVersionCached(): TmuxVersion | null {
 export function refreshTmuxVersion(): TmuxVersion | null {
   cachedTmuxVersion = undefined;
   cachedTmuxVersionNullAt = 0;
+  resetLiveServerTmuxPathCache();
+  resetManagedTmuxVerificationForTests();
   return getTmuxVersionCached();
 }
 
@@ -443,7 +454,12 @@ function withTmuxSearchPath(pathValue: string | undefined, preferred?: string): 
   return merged.join(':');
 }
 
-export function tmuxEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+/**
+ * Environment for inspecting the installed `tmux` binary that NEW servers start
+ * from (excludes the temporary `.botmux-server-bin/<pid>` protocol shim, which
+ * only exists while an older-vs-newer live server is running).
+ */
+export function tmuxClientEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const cleaned = { ...env };
   // A tmux server snapshots its first client's environment globally. Keep a
   // Trae-started Botmux from seeding the broken attribution hook into every
@@ -474,15 +490,26 @@ export function tmuxEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv
   // PATH entry even though the fresh health check already says not to use it.
   const managedBin = managedTmuxBinDirIfInstalled(undefined, env);
   const inheritedPath = (rest.PATH?.split(':') ?? [])
-    .filter(part => part && part !== managedTmuxBinDir())
+    .filter(part => part && part !== managedTmuxBinDir() && !isLiveServerTmuxShimDir(part))
     .join(':');
   return {
     ...rest,
+    PATH: withTmuxSearchPath(inheritedPath, managedBin),
+  };
+}
+
+export function tmuxEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const clientEnv = tmuxClientEnv(env);
+  const candidatePath = clientEnv.PATH ?? '';
+  const liveServerBin = liveServerTmuxBinDirIfNewer(candidatePath, env);
+  return {
+    ...clientEnv,
     // botmux's own prebuilt tmux (installed only by the one-click upgrade on a
     // host whose tmux no package manager owns) wins over whatever else is on
-    // PATH, so every botmux tmux call — daemon, workers, the next server —
-    // agrees on one binary. The user's own tmux is never touched.
-    PATH: withTmuxSearchPath(inheritedPath, managedBin),
+    // PATH, unless an already-running dedicated server is executing an even
+    // newer protocol-incompatible tmux binary — so every socket-facing tmux
+    // call agrees on a binary that can actually speak to the live server.
+    PATH: liveServerBin ? withTmuxSearchPath(candidatePath, liveServerBin) : candidatePath,
   };
 }
 

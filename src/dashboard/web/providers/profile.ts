@@ -23,6 +23,7 @@ export function botProfileCapabilities(kind: ProviderKind, context: ProfileConte
 export function botProfileTabs(caps: BotProfileCapabilities): BotProfileTab[] {
   return [
     ...(caps.agent || caps.workingDirectory || caps.role ? ['common' as const] : []),
+    ...(caps.provider === 'lark' && caps.workingDirectory ? ['oncall' as const] : []),
     ...(caps.sessions ? ['sessions' as const] : []),
     ...(caps.security ? ['security' as const] : []),
     ...(caps.cards ? ['cards' as const] : []),
@@ -39,7 +40,7 @@ export function botProfileSectionSupported(
   if (section.provider) return section.provider === caps.provider && caps.platformSections;
   if (section.id === 'agent') return caps.agent;
   if (section.id === 'working-dir') return caps.workingDirectory;
-  if (section.id === 'oncall-self-improve') return caps.provider === 'lark' && caps.workingDirectory;
+  if (section.tab === 'oncall') return caps.provider === 'lark' && caps.workingDirectory;
   if (section.id === 'role') return caps.role;
   if (section.id === 'backend') return caps.backend;
   if (section.tab === 'sessions') return caps.sessions;
@@ -136,10 +137,10 @@ export function botProfileFieldSupported(
   if (section === 'working-dir' && !caps.workingDirectoryModes) {
     return [
       'botDefaults.groupWorkingDir', 'botDefaults.workingDirField',
-      ...(caps.worktree ? ['botDefaults.autoWorktree'] : []),
+      ...(caps.worktree ? ['botDefaults.autoWorktree', 'botDefaults.autoWorktreeNotify'] : []),
     ].includes(key);
   }
-  if (!caps.worktree && key === 'botDefaults.autoWorktree') return false;
+  if (!caps.worktree && (key === 'botDefaults.autoWorktree' || key === 'botDefaults.autoWorktreeNotify')) return false;
   return true;
 }
 

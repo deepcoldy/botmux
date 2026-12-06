@@ -1065,6 +1065,7 @@ function setupBotState(opts?: {
 	  grantRequestToOwnerDm?: boolean;
 	  grantDefaultDurationMs?: number;
 	  messageListeners?: Record<string, unknown>;
+	  agentAliases?: Array<{ alias: string; agentId: string }>;
 	  commandTriggers?: { enabled: boolean; commands: Array<{ cmd: string; prompt?: string }>; chats?: string[]; excludedChats?: string[] };
 	  chatReplyModes?: Record<string, 'chat' | 'new-topic' | 'shared' | 'chat-topic'>;
 	  chatMentionModes?: Record<string, 'always' | 'topic' | 'never' | 'ambient'>;
@@ -1116,6 +1117,7 @@ function setupBotState(opts?: {
 	      grantDefaultDurationMs: opts?.grantDefaultDurationMs,
 	      messageListeners: opts?.messageListeners,
 	      commandTriggers: opts?.commandTriggers,
+          agentAliases: opts?.agentAliases,
 	      chatReplyModes: opts?.chatReplyModes,
 	      chatMentionModes: opts?.chatMentionModes,
 	      chatManagerEnabled: opts?.chatManagerEnabled,
@@ -16666,6 +16668,21 @@ describe('im.message.receive_v1 — 免@ 斜杠命令 commandTriggers', () => {
     await flushEventWork();
 
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, 'om_root'])('admits a bound alias only in its configured topic group (root %s)', async rootId => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], agentAliases: [{ alias: 'review', agentId: 'ag_review' }],
+      commandTriggers: { enabled: true, commands: [{ cmd: '/agent_review' }], chats: ['oc_review'] } });
+    mockGetChatMode.mockResolvedValue('topic');
+    startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+    for (const chatId of ['oc_elsewhere', 'oc_review']) {
+      const event = makeUserMessageEvent({ senderOpenId: USER_OPEN_ID, chatId, rootId,
+        content: JSON.stringify({ text: '/agent_review run' }), messageId: 'om_alias_' + chatId });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+    }
+    const calls = [...handlers.handleNewTopic.mock.calls, ...handlers.handleThreadReply.mock.calls];
+    expect(calls.map(call => [call[1].chatId, call[1].commandTrigger?.cmd])).toEqual([['oc_review', '/agent_review']]);
   });
 
   it('does not fire in a topic group (话题群另有续话规则)', async () => {

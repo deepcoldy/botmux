@@ -915,4 +915,113 @@ describe('local-cli-opener', () => {
     expect(script).toContain("traex resume 'trae-native'");
     expect(script).not.toMatch(/\b(?:trae|traex):\/\//);
   });
+
+  describe('qodercli', () => {
+    it('supports qodercli in LOCAL_CLI_IDS and builds quoted --resume commands', () => {
+      expect(LOCAL_CLI_IDS).toContain('qodercli');
+      expect(supportsLocalCliOpen('qodercli')).toBe(true);
+
+      const canonical = buildLocalCliOpenCommand(ds({
+        session: { ...ds().session, cliId: 'qodercli', cliSessionId: "--help'bad" },
+      }), {
+        mode: 'resume',
+        adapterFactory: (id) => createCliAdapterSync(id, '/bin/echo'),
+      });
+      expect(canonical).toEqual({
+        ok: true,
+        command: "cd '/tmp/project'\\''s dir' && qodercli --resume='--help'\\''bad'",
+      });
+
+      const spaceForm = buildLocalCliOpenCommand(ds({
+        session: { ...ds().session, cliId: 'qodercli', cliSessionId: "native'id" },
+      }), {
+        mode: 'resume',
+        adapterFactory: () => ({ buildResumeCommand: () => "qodercli --resume native'id" }),
+      });
+      expect(spaceForm).toEqual({
+        ok: true,
+        command: "cd '/tmp/project'\\''s dir' && qodercli --resume 'native'\\''id'",
+      });
+
+      const spaceQuotedForm = buildLocalCliOpenCommand(ds({
+        session: { ...ds().session, cliId: 'qodercli', cliSessionId: 'uuid-123' },
+      }), {
+        mode: 'resume',
+        adapterFactory: () => ({ buildResumeCommand: () => "qodercli --resume 'uuid-123'" }),
+      });
+      expect(spaceQuotedForm).toEqual({
+        ok: true,
+        command: "cd '/tmp/project'\\''s dir' && qodercli --resume 'uuid-123'",
+      });
+    });
+
+    it('rejects malformed or shell-injected qodercli resume commands', () => {
+      const session = ds({ session: { ...ds().session, cliId: 'qodercli', cliSessionId: 'uuid-123' } });
+      for (const raw of [
+        "qodercli --resume='uuid-123'; touch /tmp/pwn",
+        "qodercli --resume='uuid-123'\ntouch /tmp/pwn",
+        "qodercli --resume 'uuid-123'; touch /tmp/pwn",
+        "qodercli --resume=''",
+        "qodercli --resume ''",
+        'qodercli --resume=unquoted',
+        'qodercli --session uuid-123',
+        'qodercli://resume/uuid-123',
+      ]) {
+        const result = buildLocalCliOpenCommand(session, {
+          mode: 'resume',
+          adapterFactory: () => ({ buildResumeCommand: () => raw }),
+        });
+        expect(result).toMatchObject({ ok: false, error: 'missing_resume_id' });
+      }
+    });
+
+    it('injects QODER_CONFIG_DIR and honours envUnset without leaking secrets', () => {
+      vi.stubEnv('QODER_CONFIG_DIR', '/srv/ambient-qoder');
+      try {
+        const explicit = buildLocalCliOpenCommand(ds({
+          session: { ...ds().session, cliId: 'qodercli', cliSessionId: 'qoder-sess-1' },
+          initConfig: {
+            cliId: 'qodercli',
+            env: {
+              QODER_CONFIG_DIR: "/srv/qoder bot's",
+              QODER_PERSONAL_ACCESS_TOKEN: 'pat-do-not-leak',
+              SECRET_TOKEN: 'secret-do-not-leak',
+            },
+          } as DaemonSession['initConfig'],
+        }), {
+          mode: 'resume',
+          adapterFactory: (id) => createCliAdapterSync(id, '/bin/echo'),
+        });
+        expect(explicit).toEqual({
+          ok: true,
+          command: "cd '/tmp/project'\\''s dir' && QODER_CONFIG_DIR='/srv/qoder bot'\\''s' qodercli --resume='qoder-sess-1'",
+        });
+        if (explicit.ok) {
+          expect(explicit.command).not.toContain('pat-do-not-leak');
+          expect(explicit.command).not.toContain('secret-do-not-leak');
+        }
+
+        const unset = buildLocalCliOpenCommand(ds({
+          session: { ...ds().session, cliId: 'qodercli', cliSessionId: 'qoder-sess-1' },
+          initConfig: {
+            cliId: 'qodercli',
+            env: {},
+            envUnset: ['QODER_CONFIG_DIR'],
+          } as DaemonSession['initConfig'],
+        }), {
+          mode: 'resume',
+          adapterFactory: (id) => createCliAdapterSync(id, '/bin/echo'),
+        });
+        expect(unset).toEqual({
+          ok: true,
+          command: "cd '/tmp/project'\\''s dir' && env -u QODER_CONFIG_DIR qodercli --resume='qoder-sess-1'",
+        });
+        if (unset.ok) {
+          expect(unset.command).not.toContain('/srv/ambient-qoder');
+        }
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+  });
 });

@@ -69,7 +69,7 @@ function StatsContent({ appId, connectorId }: StatsProps) {
     groups.add(chat);
     if (group && chat !== group) continue;
     const agent = row.agent.kind === 'cli' ? row.agent.selectionKey : row.agent.agentId;
-    const key = JSON.stringify([row.agent.kind, agent, row.cliId, row.model]);
+    const key = JSON.stringify([row.agent.kind, agent, row.cliId, row.model, row.entryAlias]);
     const prior = counts.get(key);
     if (prior) prior.count += row.count;
     else counts.set(key, { ...row });
@@ -104,7 +104,7 @@ function StatsContent({ appId, connectorId }: StatsProps) {
           <thead><tr><th>{tr('entryAgent.candidate')}</th><th>CLI</th><th>{tr('entryStats.model')}</th>
             <th>{tr('entryStats.hits')}</th><th>{tr('entryStats.share')}</th></tr></thead>
           <tbody>{records.map(([key, row]) => <tr key={key}>
-            <td title={row.agent.kind === 'template' ? row.agent.agentId : undefined}>{row.agent.kind === 'cli' ? row.agent.selectionKey : agentNames.get(row.agent.agentId) || row.agent.agentId}</td>
+            <td title={row.agent.kind === 'template' ? row.agent.agentId : undefined}>{row.agent.kind === 'cli' ? row.agent.selectionKey : agentNames.get(row.agent.agentId) || row.agent.agentId}{row.entryAlias && <small> · {tr('entryAgent.explicit')} {row.entryAlias}</small>}</td>
             <td>{row.cliId}</td><td>{row.model ?? tr('entryStats.defaultModel')}</td><td>{row.count}</td>
             <td>{(row.count / total).toLocaleString(undefined, { style: 'percent', maximumFractionDigits: 1 })}</td>
           </tr>)}</tbody>

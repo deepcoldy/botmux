@@ -149,6 +149,25 @@ describe('a core that took a profile registers what a core started on it does', 
 });
 
 describe('new sessions and workers see the new settings', () => {
+  it.each([false, true])('applies worktree notice preference %s without changing the CLI or backend, including later loads and worker environments', enabled => {
+    const initial = coreConfig();
+    const registered = boot(initial);
+    const cliId = registered.cliId;
+    const backendType = registered.backendType;
+    const next = coreConfig({ botConfig: {
+      ...initial.managedCore!.botConfig,
+      defaultWorkingDirAutoWorktreeNotify: enabled,
+    } });
+    expect(applyNativeGatewayCoreProfile(BOT, { env: profileOf(next) })).toEqual({ ok: true, changed: true });
+    expect(getBot(BOT).config).toBe(registered);
+    expect(registered.defaultWorkingDirAutoWorktreeNotify !== false).toBe(enabled);
+    expect(registered).toMatchObject({ cliId, backendType });
+    const loaded = loadBotConfigs()[0]!;
+    const worker = synthesizeCoreOnlyBotConfig(sessionEnvWorkerBase(registered.envPolicy));
+    expect(loaded.defaultWorkingDirAutoWorktreeNotify !== false).toBe(enabled);
+    expect(worker).toStrictEqual(loaded);
+  });
+
   it.each([
     ['inheriting env policy', coreConfig({ cli: 'claude-code', model: 'opus', backend: 'tmux' })],
     ['strict env policy', coreConfig({ cli: 'claude-code', model: 'opus', botConfig: { envPolicy: { mode: 'strict', inherit: [] } } })],

@@ -214,6 +214,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     // 克隆弹窗要用它判断源 Bot 是哪种目录形态，才能预填出与克隆结果一致的表单。
     workingDir: typeof j?.workingDir === 'string' ? j.workingDir : null,
     defaultWorkingDirAutoWorktree: j?.defaultWorkingDirAutoWorktree === true,
+    defaultWorkingDirAutoWorktreeNotify: j?.defaultWorkingDirAutoWorktreeNotify !== false,
     // Older daemons omit these fields: preserve unknown so modified-only can fail open.
     commandTriggersConfigured: typeof j?.commandTriggersConfigured === 'boolean' ? j.commandTriggersConfigured : undefined,
     blockedUsersConfigured: typeof j?.blockedUsersConfigured === 'boolean' ? j.blockedUsersConfigured : undefined,
@@ -452,6 +453,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
  * `false` dropped here renders a disabled binding back as enabled.
  */
 export function sparseOverridesFromRawBotConfig(rawEntry: any): {
+  defaultWorkingDirAutoWorktreeNotify: boolean;
   quotaFallbackBot: any;
   autoInviteOwnerOnGroupAdd: any;
   apiOnly: boolean;
@@ -482,6 +484,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   sessionTag: ReturnType<typeof normalizeSessionTagConfig> | null;
 } {
   return {
+    defaultWorkingDirAutoWorktreeNotify: rawEntry?.defaultWorkingDirAutoWorktreeNotify !== false,
     quotaFallbackBot: rawEntry?.quotaFallbackBot,
     autoInviteOwnerOnGroupAdd: rawEntry?.autoInviteOwnerOnGroupAdd,
     apiOnly: rawEntry?.apiOnly === true,

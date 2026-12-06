@@ -1,3 +1,4 @@
+import { parseAgentAliases, type AgentAlias } from './core/agent-template-selector.js';
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
 import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from './services/oncall-improvement/policy.js';
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only-bot-profile.js';
@@ -1529,6 +1530,7 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   botActorOwnerBindings?: BotActorOwnerBinding[];
   /** Agent for new Feishu topics started by a human mentioning this bot. */
+  agentAliases?: AgentAlias[];
   feishuMentionAgent?: EntryAgent;
   /** Per-Bot LinkRef rollout override. Missing inherits the global setting. */
   linkRefs?: LinkRefConfig;
@@ -2148,6 +2150,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * createRepoWorktree。见 services/default-worktree.ts。
    */
   defaultWorkingDirAutoWorktree?: boolean;
+  /** 自动 worktree 的创建中/成功提示，默认开启；false 时静默，异常仍提示。 */
+  defaultWorkingDirAutoWorktreeNotify?: boolean;
   /** Per-bot default: auto-bind every new group chat to oncall on first new-topic. */
   defaultOncall?: BotDefaultOncall;
   /** Opt-in: accept app/chat-bound signed ambient defaults from a trusted creator. No grants. */
@@ -5099,6 +5103,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       clientAssertion,
       botActorOwnerBindings,
       executionConcurrency: normalizeExecutionConcurrencyConfig(entry.executionConcurrency),
+      agentAliases: parseAgentAliases(entry.agentAliases),
       feishuMentionAgent: parseEntryAgent(entry.feishuMentionAgent),
       linkRefs: normalizeLinkRefConfig(entry.linkRefs),
       apiOnly: entry.apiOnly === true || undefined,
@@ -5328,6 +5333,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // Only meaningful alongside defaultWorkingDir (仅默认目录 mode); only explicit
       // true is persisted (undefined = off) so bots.json stays clean.
       defaultWorkingDirAutoWorktree: entry.defaultWorkingDirAutoWorktree === true || undefined,
+      defaultWorkingDirAutoWorktreeNotify: entry.defaultWorkingDirAutoWorktreeNotify === false ? false : undefined,
       chatReplyModes,
       chatMentionModes,
       chatSoloGroupMentionBypass,

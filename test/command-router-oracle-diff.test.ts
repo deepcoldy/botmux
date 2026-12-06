@@ -54,6 +54,9 @@ const PASSTHROUGH_CONFIGS: Array<{ name: string; cliId?: string; passthrough: Re
   // PR #4273 起 /effort 对 atomcode 登记为 daemon 命令；此前 atomcode 不在 /effort 的
   // cliId 门控内，按透传集/未知转发处理（差异由下方 INTENTIONAL 规则登记）。
   { name: 'atomcode', cliId: 'atomcode', passthrough: BUILTIN, coldStart: new Set() },
+  // PR #4358 起 /effort 对 qodercli 登记为 existingOnly daemon 命令；该轴先暴露
+  // 冻结 oracle 的 forward/unknown 行为，再由下方 INTENTIONAL 精确登记新决策。
+  { name: 'qodercli 无 raw 面', cliId: 'qodercli', passthrough: new Set(), coldStart: new Set() },
 ];
 const SENDERS: Array<{ name: string; senderIsBot: boolean; acceptSlashFromBots: boolean }> = [
   { name: '真人', senderIsBot: false, acceptSlashFromBots: true },
@@ -208,6 +211,11 @@ const INTENTIONAL: Array<(input: SlashRouteInput, legacy: any, next: any) => boo
   // oracle 新增 atomcode 轴；该轴上所有 /effort 形状的决策差异都属这项登记变化，
   // 新决策必须是 existing_only 的 daemon /effort，否则规则不匹配、差分照常红灯。
   (input, legacy, next) => input.cliId === 'atomcode'
+    && next.kind === 'daemon' && next.cmd === '/effort'
+    && next.sessionPolicy === 'existing_only',
+  // PR #4358：Qoder 会话内 /effort 同样改为 existingOnly daemon 命令，经 ACP
+  // 热切/延迟确认；规则只在该 CLI 且新决策精确匹配时吸收 oracle 的 unknown 差异。
+  (input, legacy, next) => input.cliId === 'qodercli'
     && next.kind === 'daemon' && next.cmd === '/effort'
     && next.sessionPolicy === 'existing_only',
 ];

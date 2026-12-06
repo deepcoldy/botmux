@@ -188,6 +188,9 @@ export function WecomBotDefaultsCard(props: WecomBotDefaultsCardProps) {
           model: next.model,
           backendType: next.backend,
           defaultWorkingDir: next.workingDirectory,
+          // The persisted default-on value is omitted by configuration
+          // normalization; shared fields need the effective value as a receipt.
+          defaultWorkingDirAutoWorktreeNotify: settings.defaultWorkingDirAutoWorktreeNotify !== false,
           sandbox: mode !== 'off',
           mode,
           ...(settings.herdr ? { herdr: JSON.stringify(settings.herdr) } : {}),
