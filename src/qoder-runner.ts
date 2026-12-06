@@ -6,9 +6,12 @@ import { MinimaxTurnBudget, parseMinimaxTurnTimeout } from './services/minimax-t
 import { writeMinimaxFinal } from './services/minimax-final-control.js';
 import {
   QoderAcpSession,
+  normalizeQoderAcpMcpServers,
   parseQoderIdleTimeout,
+  type QoderAcpMcpServer,
   type QoderAcpModeId,
   type QoderImagePromptBlock,
+  type QoderMcpServersInput,
   type QoderPromptBlock,
 } from './services/qoder-acp.js';
 import { bindQoderTurnBudget, createQoderUserInputHandler } from './services/qoder-user-input.js';
@@ -16,6 +19,7 @@ import { isIgnorableStreamError } from './utils/stdio-epipe-guard.js';
 
 const FRAME_PREFIX = '::botmux-qodercli:';
 const MAX_INPUT_FRAME_BYTES = 8 * 1024 * 1024;
+const MAX_MCP_SERVERS_JSON_BYTES = 64 * 1024;
 const VALID_PERMISSION_MODES = new Set<string>(['default', 'acceptEdits', 'auto', 'dontAsk', 'yolo']);
 
 const output = new RunnerControlWriter();
@@ -59,6 +63,7 @@ for (let i = argOffset; i < process.argv.length; ) {
     '--append-system-prompt',
     '--turn-timeout-ms',
     '--idle-timeout-ms',
+    '--mcp-servers-json',
   ].includes(key)) {
     output.error('Invalid qoder runner arguments\n');
     process.exit(2);
@@ -90,6 +95,35 @@ if (!executable || !VALID_PERMISSION_MODES.has(permissionMode)) {
   process.exit(2);
 }
 
+const rawMcpServersJson = values.get('--mcp-servers-json') ?? process.env.BOTMUX_QODER_MCP_SERVERS_JSON;
+// Scrub immediately so no helper or child process in this runner can inherit dynamic MCP secrets.
+delete process.env.BOTMUX_QODER_MCP_SERVERS_JSON;
+let mcpServers: QoderAcpMcpServer[] | undefined;
+if (rawMcpServersJson !== undefined && rawMcpServersJson.trim() !== '') {
+  if (Buffer.byteLength(rawMcpServersJson, 'utf8') > MAX_MCP_SERVERS_JSON_BYTES) {
+    output.error('qoder runner: --mcp-servers-json exceeds limit\n');
+    process.exit(2);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawMcpServersJson);
+  } catch {
+    // Do not echo SyntaxError.message: V8/Bun include raw JSON snippets that may contain headers/tokens.
+    output.error('qoder runner: invalid --mcp-servers-json (invalid JSON)\n');
+    process.exit(2);
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    output.error('qoder runner: invalid --mcp-servers-json (expected JSON object or array)\n');
+    process.exit(2);
+  }
+  try {
+    mcpServers = normalizeQoderAcpMcpServers(parsed as QoderMcpServersInput);
+  } catch (err) {
+    output.error(`qoder runner: invalid --mcp-servers-json (${err instanceof Error ? err.message : String(err)})\n`);
+    process.exit(2);
+  }
+}
+
 const cwd = resolve(values.get('--cwd') ?? process.cwd());
 const rawConfigDir = values.get('--config-dir')?.trim();
 const configDir = rawConfigDir ? resolve(rawConfigDir) : undefined;
@@ -99,6 +133,8 @@ const nativeEnv: NodeJS.ProcessEnv = {
   ...process.env,
   ...(configDir ? { QODER_CONFIG_DIR: configDir } : {}),
 };
+// Keep dynamic MCP server configs (which may hold headers/tokens) out of the child's ambient env.
+delete nativeEnv.BOTMUX_QODER_MCP_SERVERS_JSON;
 
 const extraCliArgs: string[] = [];
 if (configDir) extraCliArgs.push('--config-dir', configDir);
@@ -135,6 +171,7 @@ const session = new QoderAcpSession({
   cwd,
   env: nativeEnv,
   extraCliArgs,
+  ...(mcpServers?.length ? { mcpServers } : {}),
   additionalDirectories: addDirs.length > 0 ? addDirs : undefined,
   nativeSessionId,
   model: values.get('--model'),
