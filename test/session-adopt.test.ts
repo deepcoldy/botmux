@@ -627,7 +627,9 @@ describe('Adopt card actions', () => {
       // Confirm re-queries the store itself rather than trusting the snapshot.
       expect(list).toHaveBeenCalledTimes(1);
       for (const s of LIVE) expect(lastExclude().has(s.sessionId)).toBe(true);
-      expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+      expect(forkWorker).toHaveBeenCalledWith(ds, '', true, expect.objectContaining({
+        onAdmission: expect.any(Function),
+      }));
       expect(ds.session.cliSessionId).toBe(PICKED);
       expect(replies(deps)).not.toContain('已不存在');
       expect(deleteMessage).toHaveBeenCalledWith(APP_ID, 'om_card_msg');
@@ -671,9 +673,32 @@ describe('Adopt card actions', () => {
       // The pick was served from the snapshot; only confirm queried the store.
       expect(list).toHaveBeenCalledTimes(1);
       for (const s of LIVE) expect(lastExclude().has(s.sessionId)).toBe(true);
-      expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+      expect(forkWorker).toHaveBeenCalledWith(ds, '', true, expect.objectContaining({
+        onAdmission: expect.any(Function),
+      }));
       expect(ds.session.cliSessionId).toBe(PICKED);
       expect(replies(deps)).not.toContain('已不存在');
+    });
+
+    it('uses the accepted admission callback for a single resume-success reply', async () => {
+      const { ds, sessions, deps } = setup();
+      await cacheSnapshot(sessions, Date.now());
+      const target = HISTORY.find(h => h.cliSessionId === PICKED)!;
+      vi.mocked(forkWorker).mockImplementationOnce((_ds, _prompt, _resume, opts) => {
+        opts?.onAdmission?.('accepted');
+        return true;
+      });
+
+      await handleCardAction(makeAdoptSelectEvent(ROOT_ID, `resume:${PICKED}`), deps, APP_ID);
+      await flush();
+
+      expect(forkWorker).toHaveBeenCalledWith(ds, '', true, expect.objectContaining({
+        onAdmission: expect.any(Function),
+      }));
+      const successReplies = vi.mocked(deps.sessionReply).mock.calls.filter(call =>
+        typeof call[1] === 'string' && call[1].includes(target.title));
+      expect(successReplies).toHaveLength(1);
+      expect(ds.session.cliSessionId).toBe(PICKED);
     });
 
     it('reports not-found when the picked history entry left the store after the card was rendered', async () => {
@@ -733,7 +758,9 @@ describe('Adopt card actions', () => {
         await flush();
         expect(observedHomes.at(-1)).toBe('/tmp/atomcode-card-confirm-home');
         expect(observedTargets.at(-1)).toBe(targetId);
-        expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+        expect(forkWorker).toHaveBeenCalledWith(ds, '', true, expect.objectContaining({
+          onAdmission: expect.any(Function),
+        }));
         expect(ds.session.cliSessionId).toBe(targetId);
 
         // With /cli cliLaunchSnapshot on the topic, adopt_confirm honors skipBotSet (does not leak bot.env ATOMCODE_HOME)
