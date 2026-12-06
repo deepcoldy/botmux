@@ -5497,7 +5497,7 @@ async function autoUpgradeCodex(target: CodexExecutable, running: CodexProcess[]
     cliRestartInProgress = false;
     // Verified-ready terminal (runtime/thread identity and convergence passes
     // all passed): release the verification-gated restart hold in the daemon.
-    try { process.send?.({ type: 'cli_restart_settled', outcome: 'verified_ready', reason: 'codex_auto_upgrade' }); } catch { /* IPC unavailable */ }
+    try { process.send?.({ type: 'cli_restart_settled', outcome: 'verified_ready', reason: 'codex_auto_upgrade', episode: cliSpawnGeneration }); } catch { /* IPC unavailable */ }
     adoptPendingLaunchConvergence();
     // A restart merged into the upgrade window was held until now (the prompt
     // edge alone proves nothing before runtime/thread/settings verification).
@@ -5531,7 +5531,7 @@ async function autoUpgradeCodex(target: CodexExecutable, running: CodexProcess[]
     // prompt_ready hold. (Mid-pass verification failures throw into this same
     // terminal catch; the per-pass begin notifications re-set holds only for
     // passes that actually start.)
-    try { process.send?.({ type: 'cli_restart_settled', outcome: 'failed', reason: 'codex_auto_upgrade' }); } catch { /* IPC unavailable */ }
+    try { process.send?.({ type: 'cli_restart_settled', outcome: 'failed', reason: 'codex_auto_upgrade', episode: cliSpawnGeneration }); } catch { /* IPC unavailable */ }
     throw error;
   } finally {
     replacementSpawnInProgress = false;

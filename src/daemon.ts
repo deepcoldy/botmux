@@ -39390,23 +39390,36 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     },
     onCliRestartSettled(ds, context) {
       if (context.outcome === 'verified_ready') {
-        // Upgrade fully verified: release the settled hold (generation-scoped)
-        // and re-observe idle to re-arm immediately.
+        // Upgrade fully verified: release the settled hold (generation- and
+        // episode-scoped) and re-observe idle to re-arm immediately. A stale
+        // episode's settled (e.g. an old upgrade terminal arriving after a
+        // newer episode began) is denied by the episode match.
         const released = autoCompactCoordinator.releaseArmHold(
-          ds.session.sessionId, 'settled', context.workerGeneration,
+          ds.session.sessionId,
+          'settled',
+          context.workerGeneration,
+          context.episode,
         );
         if (released) observeAutoCompact(ds, 'idle');
       } else if (context.outcome === 'failed') {
         // Terminal upgrade failure: keep the hold active (late idle must not
         // re-enter the failed window) but reclassify it as an ordinary
         // recovery hold so the subsequent /restart's prompt_ready can release.
+        // Episode matching prevents a stale failed terminal from reclassifying
+        // a newer episode's hold.
         autoCompactCoordinator.reclassifyHoldForRecovery(
-          ds.session.sessionId, context.workerGeneration,
+          ds.session.sessionId,
+          context.workerGeneration,
+          context.episode,
         );
       } else {
-        // aborted/superseded episode ended: release the verification hold.
+        // aborted/superseded episode ended: release the verification hold,
+        // subject to the same generation/episode ownership checks.
         autoCompactCoordinator.releaseArmHold(
-          ds.session.sessionId, 'settled', context.workerGeneration,
+          ds.session.sessionId,
+          'settled',
+          context.workerGeneration,
+          context.episode,
         );
       }
     },

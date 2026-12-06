@@ -1000,6 +1000,35 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     h.coordinator.observe(h.observation);
     expect(vi.getTimerCount()).toBe(1);
   });
+
+  it('stale episode verified settled cannot release the current settled hold (R14 review 6209964262)', () => {
+    const h = makeTeardownHarness();
+    // Current upgrade episode 11 owns a verification-gated hold.
+    h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade', 1, 'settled', 11);
+    // Old episode 10's verified settled carries its stale token -> denied.
+    expect(h.coordinator.releaseArmHold('s1', 'settled', 1, 10)).toBe(false);
+    h.coordinator.observe(h.observation); // still held -> no compact arm
+    expect(vi.getTimerCount()).toBe(1); // hold TTL backstop only
+    // A generation-older token is also denied by the monotonic owner check.
+    expect(h.coordinator.releaseArmHold('s1', 'settled', 0, 11)).toBe(false);
+    // Current episode's settled releases (TTL cleared); idle arms debounce.
+    expect(h.coordinator.releaseArmHold('s1', 'settled', 1, 11)).toBe(true);
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it('stale episode failed settled cannot reclassify the current hold; matching episode can (R14 review 6209964262)', () => {
+    const h = makeTeardownHarness();
+    h.coordinator.holdArm('s1', 'upgrade', 1, 'settled', 11);
+    // Old episode's failed terminal must not reclassify the current hold.
+    expect(h.coordinator.reclassifyHoldForRecovery('s1', 1, 10)).toBe(false);
+    // Hold stays verification-gated: prompt_ready release still denied.
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1, 11)).toBe(false);
+    // Current episode's failed terminal reclassifies to recovery class.
+    expect(h.coordinator.reclassifyHoldForRecovery('s1', 1, 11)).toBe(true);
+    // The subsequent recovery restart's prompt_ready now releases.
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1, 11)).toBe(true);
+  });
 });
 
 describe('auto-compact blocker transient classification', () => {
@@ -1411,6 +1440,7 @@ describe('auto-compact unattended worker write gate', () => {
     const daemon = readFileSync(new URL('../src/daemon.ts', import.meta.url), 'utf8');
     const worker = readFileSync(new URL('../src/worker.ts', import.meta.url), 'utf8');
     const workerPool = readFileSync(new URL('../src/core/worker-pool.ts', import.meta.url), 'utf8');
+    const types = readFileSync(new URL('../src/types.ts', import.meta.url), 'utf8');
     expect(daemon).toContain('requireSafeComposer: true');
     expect(worker).toContain('const unattendedRefusal = unattendedRawInputRefusal(msg)');
     expect(worker).toMatch(/emitTurnTerminal\(msg\.turnId, 'failed', 'safe_composer_required',[^;]*unattendedRefusal\.refusal\)/);
@@ -1450,6 +1480,17 @@ describe('auto-compact unattended worker write gate', () => {
     expect(worker).toContain('cliGeneration: cliSpawnGeneration');
     expect(workerPool).toContain('episode: (msg as { episode?: number }).episode');
     expect(workerPool).toContain('cliGeneration: msg.cliGeneration');
+    // R15: cli_restart_settled carries the same episode ownership through the
+    // type union, both worker terminals, pool routing/context and every daemon
+    // release/reclassify call (not only prompt_ready).
+    expect(types).toContain("| { type: 'cli_restart_settled'; outcome: 'verified_ready' | 'failed' | 'aborted' | 'superseded'; reason?: string; episode?: number }");
+    expect(worker).toContain("type: 'cli_restart_settled', outcome: 'verified_ready', reason: 'codex_auto_upgrade', episode: cliSpawnGeneration");
+    expect(worker).toContain("type: 'cli_restart_settled', outcome: 'failed', reason: 'codex_auto_upgrade', episode: cliSpawnGeneration");
+    expect(workerPool).toContain('outcome: string; reason?: string; episode?: number');
+    expect(workerPool).toContain('const settled = msg as { outcome?: string; reason?: string; episode?: number };');
+    expect(workerPool).toContain('episode: settled.episode,');
+    expect(daemon.split("'settled',\n          context.workerGeneration,\n          context.episode,").length - 1).toBe(2);
+    expect(daemon).toContain('reclassifyHoldForRecovery(\n          ds.session.sessionId,\n          context.workerGeneration,\n          context.episode,');
     expect(daemon).toContain('onSessionRestartAborted(ds, context)');
     expect(daemon).toContain('reclassifyHoldForRecovery(');
     expect(workerPool).toContain('callbacks?.onSessionRestartAborted?.(');

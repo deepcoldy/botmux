@@ -3314,8 +3314,10 @@ export type WorkerToDaemonBase =
   | { type: 'cli_restart_begin'; reason?: string; /** Worker-local CLI incarnation (cliSpawnGeneration) after the teardown increment. */ episode?: number }
   /** Worker-side restart episode reached its verified terminal (Codex
    *  auto-upgrade fully verified after all restore passes). The daemon releases
-   *  verification-gated restart holds; ordinary restarts release on prompt_ready. */
-  | { type: 'cli_restart_settled'; outcome: 'verified_ready' | 'failed' | 'aborted' | 'superseded'; reason?: string }
+   *  verification-gated restart holds; ordinary restarts release on prompt_ready.
+   *  `episode` is the worker-local cliSpawnGeneration of the terminating
+   *  episode, so a stale episode's settled cannot release a newer hold. */
+  | { type: 'cli_restart_settled'; outcome: 'verified_ready' | 'failed' | 'aborted' | 'superseded'; reason?: string; episode?: number }
   | {
     type: 'claude_exit';
     code: number | null;
