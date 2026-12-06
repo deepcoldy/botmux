@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
 import {
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   statSync,
@@ -11,7 +14,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import {
@@ -53,6 +56,11 @@ import {
   resolveSessionTranscriptPath,
   resolveSessionTranscriptPaths,
 } from '../src/services/transcript-resolver.js';
+import {
+  __resetUsageLedgerMemoryForTest,
+  anchorUsageForDaemonSession,
+  recordUsageForDaemonSession,
+} from '../src/services/usage-ledger.js';
 
 const NATIVE_SESSION_ID = 'f1e2d3c4-5b6a-4789-8abc-def012345678';
 const BOT_APP_ID = 'cli_qoder_usage_test';
@@ -105,6 +113,7 @@ beforeEach(() => {
   process.env.QODER_CONFIG_DIR = configDir;
   process.env.SESSION_DATA_DIR = join(root, '.botmux', 'data');
   __resetSessionUsageCachesForTest();
+  __resetUsageLedgerMemoryForTest();
   __testOnly_resetBotRegistry();
 });
 
@@ -114,6 +123,7 @@ afterEach(() => {
   if (prevSessionDataDir === undefined) delete process.env.SESSION_DATA_DIR;
   else process.env.SESSION_DATA_DIR = prevSessionDataDir;
   __resetSessionUsageCachesForTest();
+  __resetUsageLedgerMemoryForTest();
   __testOnly_resetBotRegistry();
   rmSync(root, { recursive: true, force: true });
 });
@@ -923,5 +933,302 @@ describe('Qoder CLI usage wiring (transcript-resolver + cost-calculator + card p
       initSessionStore('qoder-assistant-cleanup');
       config.session.dataDir = prevDataDir;
     }
+  });
+
+  describe('nativeCheckpoint and usage-ledger cross-path duplicate guard', () => {
+    const byokLines = (inputTokens: number, outputTokens = 20, msgId = 'msg_1') => [
+      { type: 'runtime-config', model: 'claude-sonnet-4', contextWindow: 200_000 },
+      { type: 'user', message: { role: 'user', content: 'Run task' } },
+      {
+        type: 'assistant',
+        message: {
+          id: msgId,
+          model: 'claude-sonnet-4',
+          stop_reason: 'end_turn',
+          usage: {
+            input_tokens: inputTokens,
+            output_tokens: outputTokens,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+          },
+        },
+      },
+    ];
+
+    const ledgerRows = (ledgerDir: string): Array<Record<string, any>> => {
+      const files = readdirSync(ledgerDir)
+        .filter(f => /^usage-\d{4}-\d{2}-\d{2}\.jsonl$/.test(f))
+        .sort();
+      return files.flatMap(f =>
+        readFileSync(join(ledgerDir, f), 'utf8')
+          .trim()
+          .split('\n')
+          .filter(Boolean)
+          .map(line => JSON.parse(line)),
+      );
+    };
+
+    it('attaches canonical sha256 nativeCheckpoint only when includeCheckpoint=true on BYOK transcripts and omits it on hosted/missing transcripts', () => {
+      const hostPath = writeQoderJsonl(byokLines(1_000, 50));
+      const q = {
+        cliId: 'qodercli' as const,
+        sessionId: 'qoder-ckpt-1',
+        cliSessionId: NATIVE_SESSION_ID,
+        cwd: workDir,
+        fresh: true,
+      };
+
+      const withoutCkpt = getSessionTokenUsage(q);
+      expect(withoutCkpt?.inputTokens).toBe(1_000);
+      expect(withoutCkpt?.nativeCheckpoint).toBeUndefined();
+      expect(getSessionTokenUsage(q, false)?.nativeCheckpoint).toBeUndefined();
+
+      const expectedHash = createHash('sha256')
+        .update(`qoder-jsonl\0${resolve(hostPath)}`)
+        .digest('hex');
+      const withCkpt = getSessionTokenUsage(q, true);
+      expect(withCkpt?.nativeCheckpoint).toBe(expectedHash);
+
+      // Unnormalized QODER_CONFIG_DIR path canonicalizes to the exact same checkpoint
+      process.env.QODER_CONFIG_DIR = join(configDir, '.', 'nested-tmp', '..');
+      __resetSessionUsageCachesForTest();
+      expect(getSessionTokenUsage(q, true)?.nativeCheckpoint).toBe(expectedHash);
+      process.env.QODER_CONFIG_DIR = configDir;
+      __resetSessionUsageCachesForTest();
+
+      // Hosted model (0 tokens, credits only) still returns null for both includeCheckpoint=false/true
+      const hostedSid = 'hosted-qoder-ckpt-sid';
+      writeQoderJsonl([
+        { type: 'runtime-config', model: 'fast', contextWindow: null },
+        {
+          type: 'assistant',
+          message: {
+            id: 'msg_hosted_ckpt',
+            model: 'auto',
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 0, output_tokens: 0, credits: 0.35, billable: true, context_usage_ratio: 0.2 },
+          },
+        },
+      ], { sessionId: hostedSid });
+      const hostedQ = { ...q, sessionId: 'qoder-ckpt-hosted', cliSessionId: hostedSid };
+      expect(getSessionTokenUsage(hostedQ, false)).toBeNull();
+      expect(getSessionTokenUsage(hostedQ, true)).toBeNull();
+      expect(getSessionUsageSnapshot(hostedQ)).toMatchObject({
+        credits: 0.35,
+        context: { usedTokens: 0, percentUsed: 20 },
+        tokens: null,
+      });
+
+      // Missing transcript returns null (never hashes empty/undefined path)
+      expect(getSessionTokenUsage({ ...q, cliSessionId: 'nonexistent-qoder-sid' }, true)).toBeNull();
+    });
+
+    it('never double-bills when host and BOT_HOME copies alternate mtimes for the same cliSessionId', () => {
+      const sessionId = 'qoder-duplicate-host-bothome';
+      const ledgerDir = join(root, 'ledger-dup');
+      const botHomeQoderDir = join(root, '.botmux', 'bots', BOT_APP_ID, 'qoder');
+
+      const hostCopy = writeQoderJsonl(byokLines(100, 10), { configDir, sessionId: NATIVE_SESSION_ID });
+      utimesSync(hostCopy, new Date(200_000), new Date(200_000));
+
+      const ds = {
+        larkAppId: BOT_APP_ID,
+        workingDir: workDir,
+        session: {
+          sessionId,
+          cliId: 'qodercli',
+          cliSessionId: NATIVE_SESSION_ID,
+          workingDir: workDir,
+        },
+      } as any;
+
+      const hostCkpt = getSessionTokenUsage({
+        cliId: 'qodercli', sessionId, cliSessionId: NATIVE_SESSION_ID, cwd: workDir, larkAppId: BOT_APP_ID, fresh: true,
+      }, true)?.nativeCheckpoint;
+      expect(hostCkpt).toMatch(/^[0-9a-f]{64}$/);
+
+      anchorUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_000_000) });
+
+      // Newer BOT_HOME copy advances to 300 input / 30 output -> bills +200 / +20
+      const botHomeCopy = writeQoderJsonl(byokLines(300, 30), {
+        configDir: botHomeQoderDir,
+        sessionId: NATIVE_SESSION_ID,
+      });
+      utimesSync(botHomeCopy, new Date(300_000), new Date(300_000));
+
+      const botHomeCkpt = getSessionTokenUsage({
+        cliId: 'qodercli', sessionId, cliSessionId: NATIVE_SESSION_ID, cwd: workDir, larkAppId: BOT_APP_ID, fresh: true,
+      }, true)?.nativeCheckpoint;
+      expect(botHomeCkpt).toMatch(/^[0-9a-f]{64}$/);
+      expect(botHomeCkpt).not.toBe(hostCkpt);
+
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_001_000) }))
+        .toMatchObject({ inputTokens: 200, outputTokens: 20, nativeCheckpoint: botHomeCkpt });
+
+      // Simulate restart, then touch stale host copy so it wins mtime selection
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+      utimesSync(hostCopy, new Date(400_000), new Date(400_000));
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_002_000) })).toBeNull();
+
+      // Switch back to BOT_HOME copy (still 300/30) -> MUST NOT double-bill
+      __resetSessionUsageCachesForTest();
+      utimesSync(botHomeCopy, new Date(500_000), new Date(500_000));
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_003_000) })).toBeNull();
+
+      // BOT_HOME copy genuinely advances to 450/45 -> bills only +150/+15
+      writeQoderJsonl(byokLines(450, 45), { configDir: botHomeQoderDir, sessionId: NATIVE_SESSION_ID });
+      utimesSync(botHomeCopy, new Date(600_000), new Date(600_000));
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_004_000) }))
+        .toMatchObject({ inputTokens: 150, outputTokens: 15 });
+
+      const rows = ledgerRows(ledgerDir);
+      expect(rows.filter(r => r.kind === 'reset')).toHaveLength(0);
+      expect(rows.filter(r => r.kind !== 'reset').map(r => r.inputTokens)).toEqual([200, 150]);
+    });
+
+    it('never double-bills when a moved project slug leaves a stale JSONL copy under the same configDir', () => {
+      const sessionId = 'qoder-duplicate-moved-slug';
+      const ledgerDir = join(root, 'ledger-moved-slug');
+      const oldWorkDir = join(root, 'workspace-old');
+      const newWorkDir = join(root, 'workspace-new');
+      mkdirSync(oldWorkDir, { recursive: true });
+      mkdirSync(newWorkDir, { recursive: true });
+
+      const oldSlugCopy = writeQoderJsonl(byokLines(120, 12), { cwd: oldWorkDir, sessionId: NATIVE_SESSION_ID });
+      utimesSync(oldSlugCopy, new Date(200_000), new Date(200_000));
+
+      const ds = {
+        workingDir: oldWorkDir,
+        session: {
+          sessionId,
+          cliId: 'qodercli',
+          cliSessionId: NATIVE_SESSION_ID,
+          workingDir: oldWorkDir,
+        },
+      } as any;
+
+      anchorUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_000_000) });
+
+      // Workspace moved to newWorkDir; new project slug copy advances to 320/32
+      ds.workingDir = newWorkDir;
+      ds.session.workingDir = newWorkDir;
+      const newSlugCopy = writeQoderJsonl(byokLines(320, 32), { cwd: newWorkDir, sessionId: NATIVE_SESSION_ID });
+      utimesSync(newSlugCopy, new Date(300_000), new Date(300_000));
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_001_000) }))
+        .toMatchObject({ inputTokens: 200, outputTokens: 20 });
+
+      // Lookup temporarily points back at stale oldWorkDir copy -> ignored, high-water retained
+      ds.workingDir = oldWorkDir;
+      ds.session.workingDir = oldWorkDir;
+      __resetSessionUsageCachesForTest();
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_002_000) })).toBeNull();
+
+      // Returning to newWorkDir copy must NOT double-bill
+      ds.workingDir = newWorkDir;
+      ds.session.workingDir = newWorkDir;
+      __resetSessionUsageCachesForTest();
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_003_000) })).toBeNull();
+
+      const rows = ledgerRows(ledgerDir);
+      expect(rows.filter(r => r.kind === 'reset')).toHaveLength(0);
+      expect(rows.filter(r => r.kind !== 'reset').map(r => r.inputTokens)).toEqual([200]);
+    });
+
+    it('preserves same-path truncation reset and native /new cliSessionId reset end-to-end', () => {
+      const sessionId = 'qoder-reset-e2e';
+      const ledgerDir = join(root, 'ledger-reset');
+      const oldSid = 'qoder-e2e-old-sid';
+      const newSid = 'qoder-e2e-new-sid';
+
+      const ds = {
+        workingDir: workDir,
+        session: {
+          sessionId,
+          cliId: 'qodercli',
+          cliSessionId: oldSid,
+          workingDir: workDir,
+        },
+      } as any;
+
+      const oldPath = writeQoderJsonl(byokLines(500, 50), { sessionId: oldSid });
+      anchorUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_000_000) });
+
+      // 1. Same path truncated from 500 -> 80 triggers ordinary reset
+      writeQoderJsonl(byokLines(80, 8), { sessionId: oldSid });
+      utimesSync(oldPath, new Date(200_000), new Date(200_000));
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_001_000) })).toBeNull();
+
+      writeQoderJsonl(byokLines(140, 14), { sessionId: oldSid });
+      utimesSync(oldPath, new Date(300_000), new Date(300_000));
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_002_000) }))
+        .toMatchObject({ inputTokens: 60, outputTokens: 6 });
+
+      // 2. Native /new changes cliSessionId -> triggers ordinary reset even at a different path
+      ds.session.cliSessionId = newSid;
+      const newPath = writeQoderJsonl(byokLines(10, 2), { sessionId: newSid });
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_003_000) })).toBeNull();
+
+      writeQoderJsonl(byokLines(35, 7), { sessionId: newSid });
+      utimesSync(newPath, new Date(400_000), new Date(400_000));
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_004_000) }))
+        .toMatchObject({ inputTokens: 25, outputTokens: 5, cliSessionId: newSid });
+
+      const rows = ledgerRows(ledgerDir);
+      expect(rows.filter(r => r.kind === 'reset')).toHaveLength(2);
+      expect(rows.filter(r => r.kind !== 'reset').map(r => r.inputTokens)).toEqual([60, 25]);
+    });
+
+    it('advances the ledger checkpoint on an equal-total host/BOT_HOME switch so current-copy truncation resets and regrowth bills fully', () => {
+      const sessionId = 'qoder-equal-switch-e2e';
+      const ledgerDir = join(root, 'ledger-equal-switch');
+      const botHomeQoderDir = join(root, '.botmux', 'bots', BOT_APP_ID, 'qoder');
+
+      // Copy A under the host QODER_CONFIG_DIR holds 100/10; anchor to A.
+      const hostCopy = writeQoderJsonl(byokLines(100, 10), { configDir, sessionId: NATIVE_SESSION_ID });
+      utimesSync(hostCopy, new Date(200_000), new Date(200_000));
+
+      const ds = {
+        larkAppId: BOT_APP_ID,
+        workingDir: workDir,
+        session: {
+          sessionId,
+          cliId: 'qodercli',
+          cliSessionId: NATIVE_SESSION_ID,
+          workingDir: workDir,
+        },
+      } as any;
+
+      anchorUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_000_000) });
+
+      // Equal-total copy B under the BOT_HOME root becomes newest; the resolver
+      // selects B with identical cumulative totals. The zero-delta switch must
+      // advance the persisted checkpoint from A to B.
+      const botHomeCopy = writeQoderJsonl(byokLines(100, 10), {
+        configDir: botHomeQoderDir,
+        sessionId: NATIVE_SESSION_ID,
+      });
+      utimesSync(botHomeCopy, new Date(300_000), new Date(300_000));
+      __resetSessionUsageCachesForTest();
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_001_000) })).toBeNull();
+
+      // The current copy B truncates 100 -> 50 at the same path -> reset marker.
+      writeQoderJsonl(byokLines(50, 5), { configDir: botHomeQoderDir, sessionId: NATIVE_SESSION_ID });
+      utimesSync(botHomeCopy, new Date(400_000), new Date(400_000));
+      __resetSessionUsageCachesForTest();
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_002_000) })).toBeNull();
+
+      // Regrowth 50 -> 150 bills the full post-reset delta +100/+10.
+      writeQoderJsonl(byokLines(150, 15), { configDir: botHomeQoderDir, sessionId: NATIVE_SESSION_ID });
+      utimesSync(botHomeCopy, new Date(500_000), new Date(500_000));
+      __resetSessionUsageCachesForTest();
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_003_000) }))
+        .toMatchObject({ inputTokens: 100, outputTokens: 10 });
+
+      const rows = ledgerRows(ledgerDir);
+      expect(rows.filter(r => r.kind === 'reset')).toHaveLength(1);
+      expect(rows.filter(r => r.kind !== 'reset' && r.kind !== 'checkpoint' && r.kind !== 'ownership')
+        .map(r => r.inputTokens)).toEqual([100]);
+    });
   });
 });

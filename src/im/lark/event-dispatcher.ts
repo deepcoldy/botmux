@@ -28,7 +28,7 @@ import { upsertBotInfoEntries } from '../../services/bots-info-store.js';
 import { BoundedMap } from '../../utils/bounded-map.js';
 import { serializeByAnchor } from '../../utils/anchor-serializer.js';
 import { parseSlashCommandInvocation, resolvePassthroughCommands } from '../../core/command-handler.js';
-import { commandSpec, isBuiltinMentionlessInvocation } from '../../core/command-schema.js';
+import { commandSpec, isBuiltinMentionlessInvocation, DAEMON_COMMANDS } from '../../core/command-schema.js';
 import { isTopicHeader, parseTopicHeader } from '../../core/topic-header.js';
 import { commandTriggerArgs, matchCommandTrigger, type CommandTriggerMatch } from '../../services/command-trigger.js';
 import { shouldAutoStartOnNewTopic } from '../../core/auto-start.js';
@@ -976,7 +976,13 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
       ) {
         // 实时语音也默认开启（未配=开），所以 VC 权限体检默认把实时语音 scope 纳入
         // 必需项；只有显式 realtimeVoice.enabled=false 才不查它。
-        const requiredVcScopes = bot.config.vcMeetingAgent?.realtimeVoice?.enabled !== false
+        // Lark 国际版开发者后台没有实时语音权限（搜索不到、批量导入也不接受），
+        // 提醒 Lark 管理员去开通只会得到一条照做不了的私信，所以 Lark 不查这一项。
+        const realtimeVoiceScopeOffered = brand !== 'lark';
+        if (!realtimeVoiceScopeOffered && bot.config.vcMeetingAgent?.realtimeVoice?.enabled !== false) {
+          logger.info(`[${larkAppId}] Lark 开发者后台没有实时语音权限 ${VC_MEETING_REALTIME_VOICE_SCOPES.map(s => s.name).join(', ')}，VC 权限体检跳过该项`);
+        }
+        const requiredVcScopes = realtimeVoiceScopeOffered && bot.config.vcMeetingAgent?.realtimeVoice?.enabled !== false
           ? [...VC_MEETING_FEATURE_SCOPES, ...VC_MEETING_REALTIME_VOICE_SCOPES]
           : VC_MEETING_FEATURE_SCOPES;
         const missingVc = requiredVcScopes.filter(s => !grantedScopes.has(s.name));
@@ -3884,6 +3890,9 @@ export interface RoutingContext {
   /** Daemon-derived authority snapshot for an explicit human IM turn routed
    * into one dedicated meeting receiver. Never populated from message text. */
   vcMeetingImTurnOrigin?: VcMeetingImTurnOrigin;
+  /** Built-in daemon control commands never enter a CLI and therefore do not
+   * require the actor's external execution credential. */
+  externalAuthorizationExempt?: boolean;
   /** Metadata for the summary command that produced promptOverride. */
   summaryCommand?: SummaryCommandRuntimeContext;
   /** This turn was triggered by @mentioning a configured substitute person. */
@@ -4802,7 +4811,17 @@ async function dispatchHumanMessageViaHandlers(
       claim();
       return true;
     };
+    const authorizeExternalActor = async (): Promise<boolean> => {
+      if (!handlers.authorizeExternalActor || payload.ctx.externalAuthorizationExempt === true) return true;
+      const authorization = await handlers.authorizeExternalActor(payload.data, payload.ctx);
+      if (authorization === 'pass') return true;
+      if (authorization === 'retry') {
+        (payload.ctx.ingressAdmission ??= { admitted: false }).retryReason = 'external_actor_authorization_unavailable';
+      }
+      return false;
+    };
     if (payload.ctx.crossChatThreadFollowUp) {
+      if (!await authorizeExternalActor()) return;
       const targetAnchor = payload.ctx.runtimeRoutingAnchor ?? payload.ctx.anchor;
       await serializeByAnchor(targetAnchor, async () => {
         if (!claimScreenedDispatch()) return;
@@ -4813,6 +4832,7 @@ async function dispatchHumanMessageViaHandlers(
     }
     const primaryOwner = payload.ensurePrimaryOwner ? await payload.ensurePrimaryOwner() : undefined;
     if (primaryOwner === 'retry' || (stillCurrent && !stillCurrent())) return;
+    if (!await authorizeExternalActor()) return;
     const ownsSession = () => primaryOwner === 'owned' || (handlers.isSessionOwner?.(payload.ctx.anchor, larkAppId) ?? payload.ownsSession);
     if (!preflight && !payload.ctx.oncallPrivateIntake && handlers.handlePrincipalLaneMessage
         && await handlers.handlePrincipalLaneMessage(payload.data, payload.ctx, ownsSession())) {
@@ -5254,6 +5274,18 @@ export interface EventHandlers {
     ctx: RoutingContext,
     meta: { senderOpenId?: string; explicitlyMentionedThisBot: boolean },
   ) => Promise<void | { anchorOverride?: string; block?: boolean }>;
+  /** Optional per-actor external credential gate. Missing is the historical
+   * dispatch path. park ends this delivery without admission; retry asks a
+   * durable primary to retry and leaves non-primary input unexecuted. */
+  authorizeExternalActor?: (
+    data: any,
+    ctx: RoutingContext,
+  ) => Promise<'pass' | 'park' | 'retry'>;
+  /** Replay a host-authorized held event through the ordinary routing chain. */
+  resumeExternalAuthorizedMessage?: (
+    data: any,
+    input: { larkAppId: string; messageId: string },
+  ) => Promise<void>;
   /** 授权成功后重放之前被拦截的消息，让用户无需再 @ 一遍。
    *  由 startLarkEventDispatcher 内部注入，daemon 的 cardDeps.replayGrantedMessage 调用。 */
   replayMessageEvent?: (data: any) => void;
@@ -5293,6 +5325,17 @@ export interface DocCommentContext {
  * permission gates / scope override; full parseEventMessage still runs once
  * inside the chosen handler.
  */
+export function externalAuthorizationCommandExempt(text: string): boolean {
+  const invocation = parseSlashCommandInvocation(text);
+  if (!invocation) return false;
+  const spec = commandSpec(invocation.cmd);
+  if (spec?.special) return true;
+  // CLI-specific, delegated, plugin, unknown, and session-dependent commands
+  // may enter a CLI under a different live phase. They are not blanket-exempt.
+  if (!spec || spec.cliId || spec.claimWithoutSessionOnly) return false;
+  return DAEMON_COMMANDS.has(invocation.cmd);
+}
+
 export function extractMessageTextForRouting(message: any): string | null {
   if (!message?.content) return null;
   try {
@@ -8627,6 +8670,7 @@ export function createLarkEventDispatcherRuntime(
           ? { name: 'summary-command', chatKind: summaryCommandMatch.chatKind }
           : undefined,
         substituteTrigger,
+        externalAuthorizationExempt: externalAuthorizationCommandExempt(strippedRoutingText),
         messageListener,
         forwardSeedData: pairedForwardSeed?.payload.data,
         ...(
@@ -8892,6 +8936,26 @@ export function createLarkEventDispatcherRuntime(
   }
   // 暴露给 daemon 的 cardDeps.replayGrantedMessage 调用。
   handlers.replayMessageEvent = replayMessageEvent;
+
+  async function resumeExternalAuthorizedMessage(
+    data: any,
+    input: { larkAppId: string; messageId: string },
+  ): Promise<void> {
+    const partitionKey = rawMessageIngressAnchor(larkAppId, data?.message);
+    if (runtimeOptions.enqueuePrimary) {
+      // The deterministic event id makes a crash after enqueue idempotent. The
+      // original Inbox row was completed without admission; this new row is the
+      // authorized turn's durable owner from here onward.
+      await runtimeOptions.enqueuePrimary({
+        eventId: `im.message.receive_v1:external-authorization:${input.larkAppId}:${input.messageId}`,
+        partitionKey,
+        data,
+      });
+      return;
+    }
+    await serializeByAnchor(partitionKey, () => processMessageEvent(data));
+  }
+  handlers.resumeExternalAuthorizedMessage = resumeExternalAuthorizedMessage;
 
   /**
    * im.message.updated_v1 —— 用户「修改」了一条已发送消息。

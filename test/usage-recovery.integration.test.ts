@@ -1,7 +1,15 @@
+import './helpers/require-fenced-data-dir.js';
 import { describe, it, expect, vi } from 'vitest';
-import { mkdtempSync, appendFileSync, writeFileSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, appendFileSync, writeFileSync, readdirSync, readFileSync, rmSync, truncateSync, statSync, readSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+
+vi.mock('node:fs', () => {
+  // Wrap readSync so a test can inject a one-shot EIO into the reader's
+  // back-scan; every other fs function stays the real implementation.
+  const original = require('node:fs') as typeof import('node:fs');
+  return { ...original, readSync: vi.fn(original.readSync) };
+});
 
 const paths = vi.hoisted(() => ({ rollout: '', segments: [] as string[] }));
 vi.mock('../src/services/transcript-resolver.js', () => ({
@@ -11,10 +19,562 @@ vi.mock('../src/services/transcript-resolver.js', () => ({
   __resetTranscriptResolverCacheForTest: () => {},
   kimiEnvForBot: () => ({}),
 }));
-import { getSessionTokenUsage, __resetSessionUsageCachesForTest } from '../src/core/cost-calculator.js';
-import { recordSessionUsage, recordUsageForDaemonSession, reconcileUsageForDaemonSession, __resetUsageLedgerMemoryForTest } from '../src/services/usage-ledger.js';
+import { getSessionTokenUsage, getSessionUsageRecovery, MAX_USAGE_TRANSCRIPT_BYTES, CODEX_USAGE_TRANSCRIPT_TAIL_BYTES, __resetSessionUsageCachesForTest } from '../src/core/cost-calculator.js';
+import { recordSessionUsage, recordUsageForDaemonSession, reconcileUsageForDaemonSession, anchorUsageForDaemonSession, __resetUsageLedgerMemoryForTest } from '../src/services/usage-ledger.js';
+
+function readLedgerRecords(ledgerDir: string): any[] {
+  if (!existsSync(ledgerDir)) return [];
+  return readdirSync(ledgerDir).filter(name => name.endsWith('.jsonl'))
+    .flatMap(name => readFileSync(join(ledgerDir, name), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)));
+}
+
+function nativeCountLine(
+  input: number,
+  output: number,
+  cacheRead: number,
+  used: number,
+  timestamp: string,
+): string {
+  return JSON.stringify({ type: 'event_msg', timestamp,
+    payload: { type: 'token_count', info: {
+      total_token_usage: { input_tokens: input, output_tokens: output, cached_input_tokens: cacheRead },
+      last_token_usage: { total_tokens: used }, model_context_window: 1_000,
+    } } });
+}
+
+function writeOversizedNativeRollout(path: string): number {
+  const size = MAX_USAGE_TRANSCRIPT_BYTES + 8 * 1024 * 1024;
+  writeFileSync(path, '');
+  truncateSync(path, size - 6 * 1024 * 1024);
+  appendFileSync(path, '\n' + JSON.stringify({ type: 'turn_context', payload: { model: 'native-model' } }) + '\n');
+  appendFileSync(path, Buffer.alloc(size - statSync(path).size, 0x20));
+  appendFileSync(path, `\n${nativeCountLine(500, 60, 200, 240, '2026-01-01T12:00:00Z')}\n`);
+  return statSync(path).size - CODEX_USAGE_TRANSCRIPT_TAIL_BYTES;
+}
+
+function injectBackscanEio(tailBase: number, count: number): { remaining: () => number; restore: () => void } {
+  const mocked = vi.mocked(readSync);
+  const original = mocked.getMockImplementation()!;
+  let remaining = count;
+  mocked.mockImplementation((fd, buffer, offset, length, position) => {
+    if (remaining > 0 && Number(length) > 1 && typeof position === 'number' && position < tailBase) {
+      remaining -= 1;
+      const error = new Error('injected back-scan EIO') as NodeJS.ErrnoException;
+      error.code = 'EIO';
+      throw error;
+    }
+    return original(fd, buffer, offset, length, position);
+  });
+  return {
+    remaining: () => remaining,
+    restore: () => { mocked.mockImplementation(original); },
+  };
+}
+
+function readLedgerState(ledgerDir: string): any {
+  return JSON.parse(readFileSync(join(ledgerDir, 'state-default.json'), 'utf8'));
+}
 
 describe('native rollout to restored ledger', () => {
+  it('withholds a model-less positive delta while model recovery is incomplete, then records the recovered model', () => {
+    // A transient failure is retried in the same ledger call. Force two read
+    // errors to exercise the remaining positive-delta gate: no model-less
+    // record may persist; the next call recovers and writes exactly once.
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'recovery-eio-ledger-'));
+    const fsReadSync = vi.mocked(readSync);
+    const originalReadSync = fsReadSync.getMockImplementation() as unknown as (
+      fd: number, buffer: Buffer, offset: number, length: number, position: number | null,
+    ) => number;
+    // Two failures exercise the positive-delta gate after the bounded same-call
+    // retry; the following call must recover and write exactly once.
+    let eioRemaining = 2;
+    try {
+      paths.rollout = join(root, 'rollout.jsonl');
+      const size = MAX_USAGE_TRANSCRIPT_BYTES + 8 * 1024 * 1024;
+      writeFileSync(paths.rollout, '');
+      truncateSync(paths.rollout, size - 6 * 1024 * 1024);
+      appendFileSync(paths.rollout, '\n' + JSON.stringify({ type: 'turn_context', payload: { model: 'native-model' } }) + '\n');
+      appendFileSync(paths.rollout, Buffer.alloc(size - statSync(paths.rollout).size, 0x20));
+      appendFileSync(paths.rollout, '\n' + JSON.stringify({ type: 'event_msg', timestamp: '2026-01-01T12:00:00Z',
+        payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 500, output_tokens: 60, cached_input_tokens: 200 },
+          last_token_usage: { total_tokens: 240 }, model_context_window: 1_000 } } }) + '\n');
+      const tailBase = statSync(paths.rollout).size - CODEX_USAGE_TRANSCRIPT_TAIL_BYTES;
+      fsReadSync.mockImplementation(((fd: number, buffer: Buffer, offset: number, length: number, position: number | null) => {
+        if (eioRemaining > 0 && length > 1 && typeof position === 'number' && position < tailBase) {
+          eioRemaining -= 1;
+          const error = new Error('simulated one-shot EIO in back-scan region') as NodeJS.ErrnoException;
+          error.code = 'EIO';
+          throw error;
+        }
+        return originalReadSync(fd, buffer, offset, length, position);
+      }) as typeof readSync);
+
+      const ledgerDir = join(root, 'ledger');
+      const ds = { session: { sessionId: 'cold-model-eio-ledger', cliId: 'codex', cliSessionId: 'native' } } as any;
+
+      const first = recordUsageForDaemonSession(ds, { ledgerDir });
+      expect(first).toBeNull();
+      expect(readLedgerRecords(ledgerDir)).toHaveLength(0);
+      expect(eioRemaining).toBe(0);
+
+      // Fault cleared: the next fresh ledger call retries model recovery.
+      const second = recordUsageForDaemonSession(ds, { ledgerDir });
+      expect(second).toMatchObject({ model: 'native-model', inputTokens: 300, cacheReadTokens: 200, outputTokens: 60 });
+      const records = readLedgerRecords(ledgerDir);
+      expect(records).toHaveLength(1);
+      expect(records[0].model).toBe('native-model');
+
+      // Checkpoint dedup on the unchanged transcript adds no further record.
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toBeNull();
+      expect(readLedgerRecords(ledgerDir)).toHaveLength(1);
+    } finally {
+      fsReadSync.mockImplementation(originalReadSync as typeof readSync);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('settles a transient model recovery failure inside one terminal ledger flush', () => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'recovery-close-retry-'));
+    let fault: ReturnType<typeof injectBackscanEio> | undefined;
+    try {
+      paths.rollout = join(root, 'rollout.jsonl');
+      const tailBase = writeOversizedNativeRollout(paths.rollout);
+      fault = injectBackscanEio(tailBase, 1);
+      const ledgerDir = join(root, 'ledger');
+      const ds = { session: { sessionId: 'close-retry', cliId: 'codex', cliSessionId: 'native' } } as any;
+
+      // worker-pool's close path calls this flush only once. The transient fault
+      // must be retried and settled inside that call, not deferred to a later turn.
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toMatchObject({
+        model: 'native-model', inputTokens: 300, cacheReadTokens: 200, outputTokens: 60,
+      });
+      expect(fault.remaining()).toBe(0);
+      const records = readLedgerRecords(ledgerDir);
+      expect(records).toHaveLength(1);
+      expect(records[0]).not.toHaveProperty('modelRecoveryIncomplete');
+    } finally {
+      fault?.restore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['anchor', anchorUsageForDaemonSession],
+    ['reconcile', reconcileUsageForDaemonSession],
+  ])('keeps the historical baseline through %s while model recovery is incomplete', (_name, initialize) => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), `recovery-${_name}-baseline-`));
+    let fault: ReturnType<typeof injectBackscanEio> | undefined;
+    try {
+      paths.rollout = join(root, 'rollout.jsonl');
+      const tailBase = writeOversizedNativeRollout(paths.rollout);
+      // Both the first read and its same-call retry fail, leaving a valid
+      // token/checkpoint anchor with the model still unresolved.
+      fault = injectBackscanEio(tailBase, 2);
+      const ledgerDir = join(root, 'ledger');
+      const ds = { session: { sessionId: `baseline-${_name}`, cliId: 'codex', cliSessionId: 'native' } } as any;
+      initialize(ds, { ledgerDir });
+      expect(fault.remaining()).toBe(0);
+      expect(readLedgerRecords(ledgerDir)).toHaveLength(0);
+      // Simulate a daemon restart: only the durable baseline and the transcript
+      // may supply the next recovery; no in-memory ledger/reader cursor remains.
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+
+      appendFileSync(paths.rollout, `${nativeCountLine(600, 70, 250, 300, '2026-01-01T12:01:00Z')}\n`);
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toMatchObject({
+        model: 'native-model', inputTokens: 50, cacheReadTokens: 50, outputTokens: 10,
+      });
+      const records = readLedgerRecords(ledgerDir);
+      expect(records).toHaveLength(1);
+      expect(records[0]).not.toHaveProperty('modelRecoveryIncomplete');
+      expect(records[0]).not.toHaveProperty('nativeOffset');
+    } finally {
+      fault?.restore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('does not backfill a post-anchor model switch into the earlier delta', () => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'recovery-anchor-model-switch-'));
+    let fault: ReturnType<typeof injectBackscanEio> | undefined;
+    try {
+      paths.rollout = join(root, 'rollout.jsonl');
+      const tailBase = writeOversizedNativeRollout(paths.rollout);
+      fault = injectBackscanEio(tailBase, 2);
+      const ledgerDir = join(root, 'ledger');
+      const ds = { session: { sessionId: 'anchor-model-switch', cliId: 'codex', cliSessionId: 'native' } } as any;
+      anchorUsageForDaemonSession(ds, { ledgerDir });
+      expect(fault.remaining()).toBe(0);
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+
+      appendFileSync(paths.rollout, `${nativeCountLine(550, 65, 225, 260, '2026-01-01T12:01:00Z')}\n`);
+      appendFileSync(paths.rollout, `${JSON.stringify({ type: 'turn_context', payload: { model: 'switched-model' } })}\n`);
+      appendFileSync(paths.rollout, `${nativeCountLine(600, 70, 250, 300, '2026-01-01T12:02:00Z')}\n`);
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toMatchObject({
+        model: 'switched-model', inputTokens: 25, cacheReadTokens: 25, outputTokens: 5,
+      });
+      const records = readLedgerRecords(ledgerDir);
+      expect(records).toHaveLength(2);
+      expect(records[0]).toMatchObject({ model: 'native-model', inputTokens: 25, cacheReadTokens: 25, outputTokens: 5 });
+      expect(records[1]).toMatchObject({ model: 'switched-model', inputTokens: 25, cacheReadTokens: 25, outputTokens: 5 });
+    } finally {
+      fault?.restore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('retains the first degraded snapshot when the same-call retry returns null', () => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'recovery-retry-null-'));
+    try {
+      paths.rollout = join(root, 'rollout.jsonl');
+      const tailBase = writeOversizedNativeRollout(paths.rollout);
+      const mocked = vi.mocked(readSync);
+      const original = mocked.getMockImplementation()!;
+      let stage = 0;
+      mocked.mockImplementation((fd, buffer, offset, length, position) => {
+        if (stage === 0 && Number(length) > 1 && typeof position === 'number' && position < tailBase) {
+          stage++;
+          throw new Error('back-scan EIO');
+        }
+        if (stage === 1 && Number(length) > 1 && typeof position === 'number' && position >= tailBase) {
+          stage++;
+          throw new Error('tail EIO on retry');
+        }
+        return original(fd, buffer, offset, length, position);
+      });
+      const ledgerDir = join(root, 'ledger');
+      const ds = { session: { sessionId: 'retry-null', cliId: 'codex', cliSessionId: 'native' } } as any;
+      anchorUsageForDaemonSession(ds, { ledgerDir });
+      expect(stage).toBe(2);
+
+      appendFileSync(paths.rollout, `${nativeCountLine(600, 70, 250, 300, '2026-01-01T12:01:00Z')}\n`);
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toMatchObject({
+        model: 'native-model', inputTokens: 50, cacheReadTokens: 50, outputTokens: 10,
+      });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('persists model recovery on an unchanged checkpoint without advancing usage', () => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'recovery-unchanged-model-heal-'));
+    let fault: ReturnType<typeof injectBackscanEio> | undefined;
+    try {
+      paths.rollout = join(root, 'rollout.jsonl');
+      fault = injectBackscanEio(writeOversizedNativeRollout(paths.rollout), 2);
+      const ledgerDir = join(root, 'ledger');
+      const ds = { session: { sessionId: 'unchanged-model-heal', cliId: 'codex', cliSessionId: 'native' } } as any;
+      anchorUsageForDaemonSession(ds, { ledgerDir });
+      expect(fault.remaining()).toBe(0);
+
+      expect(reconcileUsageForDaemonSession(ds, { ledgerDir })).toBeNull();
+      expect(readLedgerRecords(ledgerDir)).toHaveLength(0);
+      expect(readLedgerState(ledgerDir).sessions['unchanged-model-heal']).toMatchObject({
+        model: 'native-model', nativeOffset: expect.any(Number), epoch: 1,
+      });
+    } finally {
+      fault?.restore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('repairs byte provenance from an unchanged checkpoint after state loss', () => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'recovery-state-loss-offset-'));
+    try {
+      paths.rollout = join(root, 'rollout.jsonl');
+      writeOversizedNativeRollout(paths.rollout);
+      const ledgerDir = join(root, 'ledger');
+      const ds = { session: { sessionId: 'state-loss-offset', cliId: 'codex', cliSessionId: 'native' } } as any;
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).not.toBeNull();
+
+      rmSync(join(ledgerDir, 'state-default.json'));
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+      expect(reconcileUsageForDaemonSession(ds, { ledgerDir })).toBeNull();
+      expect(readLedgerState(ledgerDir).sessions['state-loss-offset'].nativeOffset).toEqual(expect.any(Number));
+
+      appendFileSync(paths.rollout, `${nativeCountLine(600, 70, 250, 300, '2026-01-01T12:01:00Z')}\n`);
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toMatchObject({
+        model: 'native-model', inputTokens: 50, cacheReadTokens: 50, outputTokens: 10,
+      });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('resumes a native offset from its source segment before crossing into the current rollout', () => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'recovery-segment-offset-'));
+    try {
+      const first = join(root, 'first.jsonl');
+      const second = join(root, 'second.jsonl');
+      const context = JSON.stringify({ type: 'turn_context', payload: { model: 'native-model' } });
+      writeFileSync(first, '');
+      truncateSync(first, 40 * 1024 * 1024 - 1024);
+      appendFileSync(first, `\n${context}\n${nativeCountLine(100, 10, 0, 20, '2026-01-01T10:00:00Z')}\n`);
+      paths.rollout = first;
+      paths.segments = [];
+      const ledgerDir = join(root, 'ledger');
+      const ds = { session: { sessionId: 'segment-offset', cliId: 'codex', cliSessionId: 'native' } } as any;
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toMatchObject({ inputTokens: 100, model: 'native-model' });
+
+      const secondPadding = JSON.stringify({ type: 'event_msg', payload: { type: 'notice', message: 'x'.repeat(30 * 1024 * 1024) } });
+      writeFileSync(second, `${secondPadding}\n${context}\n${nativeCountLine(150, 20, 0, 30, '2026-01-01T11:00:00Z')}\n`);
+      paths.rollout = second;
+      paths.segments = [first, second];
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+      expect(reconcileUsageForDaemonSession(ds, { ledgerDir })).toMatchObject({ inputTokens: 50, model: 'native-model' });
+    } finally {
+      paths.segments = [];
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('persists a counter reset even while model recovery is incomplete', () => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'recovery-incomplete-reset-'));
+    let fault: ReturnType<typeof injectBackscanEio> | undefined;
+    try {
+      paths.rollout = join(root, 'rollout.jsonl');
+      writeOversizedNativeRollout(paths.rollout);
+      const ledgerDir = join(root, 'ledger');
+      const ds = { session: { sessionId: 'incomplete-reset', cliId: 'codex', cliSessionId: 'native' } } as any;
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).not.toBeNull();
+
+      appendFileSync(paths.rollout, `${nativeCountLine(100, 10, 0, 20, '2026-01-01T12:01:00Z')}\n`);
+      fault = injectBackscanEio(statSync(paths.rollout).size - CODEX_USAGE_TRANSCRIPT_TAIL_BYTES, 2);
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toBeNull();
+      const resetRecords = readLedgerRecords(ledgerDir);
+      expect(resetRecords).toHaveLength(2);
+      expect(resetRecords[1]).toMatchObject({ kind: 'reset', epoch: 1, inputTokens: 0 });
+
+      appendFileSync(paths.rollout, `${nativeCountLine(200, 20, 0, 40, '2026-01-01T12:02:00Z')}\n`);
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toMatchObject({
+        model: 'native-model', inputTokens: 100, outputTokens: 10, epoch: 1,
+      });
+    } finally {
+      fault?.restore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('does not inherit the previous segment model into a model-less continuation', () => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'recovery-segment-model-less-'));
+    try {
+      const first = join(root, 'first.jsonl');
+      const second = join(root, 'second.jsonl');
+      writeFileSync(first, `${JSON.stringify({ type: 'turn_context', payload: { model: 'model-a' } })}\n${nativeCountLine(100, 10, 0, 20, '2026-01-01T10:00:00Z')}\n`);
+      writeFileSync(second, `${nativeCountLine(150, 20, 0, 30, '2026-01-01T11:00:00Z')}\n`);
+      paths.rollout = first;
+      paths.segments = [];
+      const ledgerDir = join(root, 'ledger');
+      const ds = { session: { sessionId: 'segment-model-less', cliId: 'codex', cliSessionId: 'native' } } as any;
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).not.toBeNull();
+
+      paths.rollout = second;
+      paths.segments = [first, second];
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+      expect(reconcileUsageForDaemonSession(ds, { ledgerDir })).toMatchObject({ inputTokens: 50, model: '' });
+    } finally {
+      paths.segments = [];
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rediscovers checkpoint provenance after state loss when growth preceded the first reconcile', () => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'recovery-state-loss-grow-'));
+    try {
+      paths.rollout = join(root, 'rollout.jsonl');
+      const size = MAX_USAGE_TRANSCRIPT_BYTES + 72 * 1024 * 1024;
+      writeFileSync(paths.rollout, '');
+      truncateSync(paths.rollout, size - 6 * 1024 * 1024);
+      appendFileSync(paths.rollout, `\n${JSON.stringify({ type: 'turn_context', payload: { model: 'native-model' } })}\n`);
+      appendFileSync(paths.rollout, Buffer.alloc(size - statSync(paths.rollout).size, 0x20));
+      appendFileSync(paths.rollout, `\n${nativeCountLine(500, 60, 200, 240, '2026-01-01T12:00:00Z')}\n`);
+      const ledgerDir = join(root, 'ledger');
+      const ds = { session: { sessionId: 'state-loss-grow', cliId: 'codex', cliSessionId: 'native' } } as any;
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).not.toBeNull();
+
+      rmSync(join(ledgerDir, 'state-default.json'));
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+      appendFileSync(paths.rollout, `${nativeCountLine(600, 70, 250, 300, '2026-01-01T12:01:00Z')}\n`);
+      expect(reconcileUsageForDaemonSession(ds, { ledgerDir })).toMatchObject({
+        model: 'native-model', inputTokens: 50, cacheReadTokens: 50, outputTokens: 10,
+      });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('uses a second bounded window when no token checkpoint fits in the first', () => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'recovery-no-checkpoint-window-'));
+    try {
+      paths.rollout = join(root, 'rollout.jsonl');
+      const context = JSON.stringify({ type: 'turn_context', payload: { model: 'native-model' } });
+      writeFileSync(paths.rollout, `${context}\n${nativeCountLine(100, 10, 0, 20, '2026-01-01T10:00:00Z')}\n`);
+      const ledgerDir = join(root, 'ledger');
+      const ds = { session: { sessionId: 'no-checkpoint-window', cliId: 'codex', cliSessionId: 'native' } } as any;
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).not.toBeNull();
+
+      appendFileSync(paths.rollout, Buffer.alloc(72 * 1024 * 1024, 0x20));
+      appendFileSync(paths.rollout, `\n${nativeCountLine(200, 20, 0, 40, '2026-01-01T11:00:00Z')}\n`);
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toMatchObject({
+        model: 'native-model', inputTokens: 100, outputTokens: 10,
+      });
+      appendFileSync(paths.rollout, `${nativeCountLine(300, 30, 0, 60, '2026-01-01T12:00:00Z')}\n`);
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toMatchObject({
+        model: 'native-model', inputTokens: 100, outputTokens: 10,
+      });
+      expect(readLedgerRecords(ledgerDir)).toHaveLength(3);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 30_000);
+
+  it('resumes at durable JSONL boundaries across non-empty records without losing the model', () => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'recovery-nonempty-window-'));
+    try {
+      paths.rollout = join(root, 'rollout.jsonl');
+      const context = JSON.stringify({ type: 'turn_context', payload: { model: 'native-model' } });
+      writeFileSync(paths.rollout, `${context}\n${nativeCountLine(100, 10, 0, 20, '2026-01-01T10:00:00Z')}\n`);
+      const ledgerDir = join(root, 'ledger');
+      const ds = { session: { sessionId: 'nonempty-window', cliId: 'codex', cliSessionId: 'native' } } as any;
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).not.toBeNull();
+
+      for (let index = 1; index <= 9; index++) {
+        appendFileSync(paths.rollout, `${JSON.stringify({ type: 'event_msg', payload: { type: 'notice', message: String(index).repeat(8 * 1024 * 1024) } })}\n`);
+      }
+      appendFileSync(paths.rollout, `${nativeCountLine(200, 20, 0, 40, '2026-01-01T11:00:00Z')}\n`);
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toMatchObject({
+        model: 'native-model', inputTokens: 100, outputTokens: 10,
+      });
+      appendFileSync(paths.rollout, `${nativeCountLine(300, 30, 0, 60, '2026-01-01T12:00:00Z')}\n`);
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toMatchObject({
+        model: 'native-model', inputTokens: 100, outputTokens: 10,
+      });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 30_000);
+
+  it('does not settle a capped prefix that is newer than the caller snapshot', () => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'recovery-capped-race-'));
+    try {
+      paths.rollout = join(root, 'rollout.jsonl');
+      const context = JSON.stringify({ type: 'turn_context', payload: { model: 'native-model' } });
+      const query = { cliId: 'codex' as const, sessionId: 'capped-race', cliSessionId: 'native', fresh: true };
+      writeFileSync(paths.rollout, `${context}\n${nativeCountLine(100, 10, 0, 20, '2026-01-01T10:00:00Z')}\n`);
+      const previous = getSessionTokenUsage(query, true)!;
+      appendFileSync(paths.rollout, Buffer.alloc(40 * 1024 * 1024, 0x20));
+      appendFileSync(paths.rollout, `\n${context}\n${nativeCountLine(150, 15, 0, 30, '2026-01-01T10:30:00Z')}\n`);
+      const current = getSessionTokenUsage(query, true)!;
+
+      // A newer token snapshot arrives after `current` was captured. The capped
+      // prefix contains it, but it is newer than the caller's snapshot and must
+      // not be committed as part of this recovery.
+      appendFileSync(paths.rollout, Buffer.alloc(10 * 1024 * 1024, 0x20));
+      appendFileSync(paths.rollout, `\n${nativeCountLine(200, 20, 0, 40, '2026-01-01T11:00:00Z')}\n`);
+      appendFileSync(paths.rollout, Buffer.alloc(22 * 1024 * 1024, 0x20));
+      expect(getSessionUsageRecovery(query, previous, current)).toBeNull();
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 30_000);
+
+  it('does not let a transient failure strand the baseline beyond the recovery budget', () => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'recovery-transient-window-'));
+    let fault: ReturnType<typeof injectBackscanEio> | undefined;
+    try {
+      paths.rollout = join(root, 'rollout.jsonl');
+      const ds = { session: { sessionId: 'transient-window', cliId: 'codex', cliSessionId: 'native' } } as any;
+      const ledgerDir = join(root, 'ledger');
+      const ts = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString();
+      const context = JSON.stringify({ type: 'turn_context', payload: { model: 'native-model' } });
+      writeFileSync(paths.rollout, `${context}\n${nativeCountLine(100, 10, 0, 20, ts(0))}\n`);
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).not.toBeNull();
+
+      // Establish a real recovery cursor near the end of an oversized rollout.
+      for (let turn = 1; turn <= 9; turn++) {
+        appendFileSync(paths.rollout, Buffer.alloc(8 * 1024 * 1024, 0x20));
+        appendFileSync(paths.rollout, `\n${context}\n${nativeCountLine(100 + turn * 100, 10 + turn * 10, 0, 20 + turn * 10, ts(turn))}\n`);
+        expect(recordUsageForDaemonSession(ds, { ledgerDir })).not.toBeNull();
+      }
+      const appendFortyMiBTurn = (turn: number) => {
+        appendFileSync(paths.rollout, Buffer.alloc(34 * 1024 * 1024, 0x20));
+        appendFileSync(paths.rollout, `\n${context}\n`);
+        appendFileSync(paths.rollout, Buffer.alloc(6 * 1024 * 1024, 0x20));
+        appendFileSync(paths.rollout, `\n${nativeCountLine(100 + turn * 100, 10 + turn * 10, 0, 20 + turn * 10, ts(turn))}\n`);
+      };
+
+      appendFortyMiBTurn(10);
+      fault = injectBackscanEio(statSync(paths.rollout).size - CODEX_USAGE_TRANSCRIPT_TAIL_BYTES, 2);
+      // Both same-call attempts fail, so this interval is withheld without
+      // advancing the baseline. The next 40MiB makes the old suffix exceed the
+      // cap; recovery must settle a proven prefix instead of stalling forever.
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toBeNull();
+      expect(fault.remaining()).toBe(0);
+
+      appendFortyMiBTurn(11);
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toMatchObject({
+        model: 'native-model', inputTokens: 100, outputTokens: 10,
+      });
+      expect(readLedgerRecords(ledgerDir)).toHaveLength(11);
+      appendFileSync(paths.rollout, `${nativeCountLine(1300, 130, 0, 130, ts(12))}\n`);
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toMatchObject({
+        model: 'native-model', inputTokens: 100, outputTokens: 10,
+      });
+      expect(readLedgerRecords(ledgerDir)).toHaveLength(13);
+    } finally {
+      fault?.restore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('writes the native model once after a cold oversized rollout read', () => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'recovery-cold-model-'));
+    try {
+      paths.rollout = join(root, 'rollout.jsonl');
+      const size = MAX_USAGE_TRANSCRIPT_BYTES + 8 * 1024 * 1024;
+      writeFileSync(paths.rollout, '');
+      truncateSync(paths.rollout, size - 6 * 1024 * 1024);
+      appendFileSync(paths.rollout, '\n' + JSON.stringify({ type: 'turn_context', payload: { model: 'native-model' } }) + '\n');
+      appendFileSync(paths.rollout, Buffer.alloc(size - statSync(paths.rollout).size, 0x20));
+      appendFileSync(paths.rollout, '\n' + JSON.stringify({ type: 'event_msg', timestamp: '2026-01-01T12:00:00Z',
+        payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 500, output_tokens: 60, cached_input_tokens: 200 },
+          last_token_usage: { total_tokens: 240 }, model_context_window: 1_000 } } }) + '\n');
+      const ledgerDir = join(root, 'ledger');
+      const ds = { session: { sessionId: 'cold-model', cliId: 'codex', cliSessionId: 'native' } } as any;
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toMatchObject({ model: 'native-model', inputTokens: 300, cacheReadTokens: 200, outputTokens: 60 });
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toBeNull();
+      const records = readdirSync(ledgerDir).filter(name => name.endsWith('.jsonl'))
+        .flatMap(name => readFileSync(join(ledgerDir, name), 'utf8').trim().split('\n').map(line => JSON.parse(line)));
+      expect(records).toHaveLength(1);
+      expect(records[0].model).toBe('native-model');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it('recovers repeated-prefix continuation segments without double counting', () => {
     __resetUsageLedgerMemoryForTest();
     __resetSessionUsageCachesForTest();

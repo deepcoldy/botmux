@@ -15,7 +15,7 @@ import { getSessionPersistentBackendType, persistentBackendTargetForSession } fr
 import { readGlobalConfig, type LocalCliOpenMode } from '../global-config.js';
 import { resolveCliSpawn } from '../core/self-spawn.js';
 import { probeHcAvailability } from '../setup/ensure-hc.js';
-import { isolatedQoderHomeForSession, resolveQoderConfigDirForLocalResume } from './qoder-launch-home.js';
+import { qoderLocalResumeConfigDirForSession } from './qoder-launch-home.js';
 
 export const LOCAL_CLI_IDS = [
   'claude-code',
@@ -433,32 +433,29 @@ function buildLocalCliResumeCommand(
   const configuredEnv = ds.initConfig?.env ?? (skipBotSet ? undefined : botCfg?.env);
   const configuredEnvUnset = ds.initConfig?.envUnset ?? botCfg?.envUnset;
   const sessionDataDir = process.env.SESSION_DATA_DIR ?? config.session.dataDir;
-  const localResumeQoderDir = cliId === 'qodercli'
-    ? resolveQoderConfigDirForLocalResume({
-        cliId: 'qodercli',
-        sessionId: ds.session.sessionId,
-        cliSessionId: nativeResumeId(ds),
-        cwd: workingDir,
+  const localQoderHome = cliId === 'qodercli'
+    ? qoderLocalResumeConfigDirForSession({
         larkAppId: ds.larkAppId,
-        isolatedConfigDir: isolatedQoderHomeForSession({
-          larkAppId: ds.larkAppId,
-          session: ds.session,
-          initConfig: ds.initConfig,
-          cliId,
-          botReadIsolation: ds.initConfig?.readIsolation
-            ?? (ds.session.sandbox === false || ds.session.sandbox === 'off' ? undefined : botCfg?.readIsolation),
-          botWrapperCli: botCfg?.wrapperCli,
-          sessionDataDir,
-        }),
+        session: ds.session,
+        initConfig: ds.initConfig,
+        cliId,
+        botReadIsolation: ds.initConfig?.readIsolation !== undefined
+          ? ds.initConfig.readIsolation === true
+          : (ds.session.sandbox === false || ds.session.sandbox === 'off' ? undefined : botCfg?.readIsolation),
+        botWrapperCli: botCfg?.wrapperCli,
+        sessionDataDir,
         env: configuredEnv,
         envUnset: configuredEnvUnset,
-        assistantOwnerOpenId: ds.session.assistantOwnerOpenId ?? ds.initConfig?.assistantOwnerOpenId,
-        sessionDataDir,
       })
-    : null;
+    : undefined;
+  // A redirected Qoder session with an unsafe path chain or no conclusively
+  // valid target must not emit an exact-resume against the host default root.
+  if (localQoderHome === null) {
+    return fail('missing_resume_id', 'Qoder isolated resume root is unavailable or unsafe; exact resume suppressed.');
+  }
   const envOpts = {
-    env: localResumeQoderDir
-      ? { ...configuredEnv, QODER_CONFIG_DIR: localResumeQoderDir }
+    env: localQoderHome
+      ? { ...configuredEnv, QODER_CONFIG_DIR: localQoderHome }
       : configuredEnv,
     envUnset: configuredEnvUnset,
   };

@@ -11,7 +11,7 @@ import { config } from '../src/config.js';
 import { buildLocalCliOpenCommand } from '../src/services/local-cli-opener.js';
 import {
   isolatedQoderHomeForSession,
-  resolveQoderConfigDirForLocalResume,
+  qoderLocalResumeConfigDirForSession,
 } from '../src/services/qoder-launch-home.js';
 import { qoderProjectSlug } from '../src/services/qoder-sessions.js';
 import { createSession, init as initSessionStore, updateSession } from '../src/services/session-store.js';
@@ -273,14 +273,14 @@ describe('Qoder CLI local resume surfaces (closed card, local terminal, local CL
     const ds = makeDs('qoder-symlink-home', { sandbox: false, readIsolation: false });
     writeQoderJsonl(join(fakeHome, '.qoder'), 'qoder-symlink-home', ds.workingDir);
 
-    const resolved = resolveQoderConfigDirForLocalResume({
-      cliId: 'qodercli',
-      sessionId: ds.session.sessionId,
-      cliSessionId: 'qoder-symlink-home',
-      cwd: ds.workingDir,
+    const resolved = qoderLocalResumeConfigDirForSession({
       larkAppId: ds.larkAppId,
+      session: ds.session,
+      sessionDataDir: process.env.SESSION_DATA_DIR,
     });
-    expect(resolved).toBeNull();
+    // Non-redirect default-host session: no resolver injection (the adapter
+    // resolves the symlinked HOME itself).
+    expect(resolved).toBeUndefined();
     const { card, terminal, opener } = allSurfaces(ds);
     expect(card).not.toContain('QODER_CONFIG_DIR');
     expect(terminal).not.toContain('QODER_CONFIG_DIR');
@@ -438,32 +438,26 @@ describe('Qoder CLI local resume surfaces (closed card, local terminal, local CL
     const hostCopy = writeQoderJsonl(join(fakeHome, '.qoder'), 'qoder-mtime-tie', ds.workingDir);
     const botCopy = writeQoderJsonl(botQoder, 'qoder-mtime-tie', ds.workingDir);
 
+    const resolveRoot = () => qoderLocalResumeConfigDirForSession({
+      larkAppId: ds.larkAppId,
+      session: ds.session,
+      sessionDataDir: process.env.SESSION_DATA_DIR,
+    });
     // Bot copy strictly newer -> selects <BOT_HOME>/qoder.
     const older = new Date(Date.now() - 10_000);
     const newer = new Date(Date.now() + 10_000);
     utimesSync(hostCopy, older, older);
     utimesSync(botCopy, newer, newer);
-    expect(resolveQoderConfigDirForLocalResume({
-      cliId: 'qodercli',
-      sessionId: ds.session.sessionId,
-      cliSessionId: 'qoder-mtime-tie',
-      cwd: ds.workingDir,
-      larkAppId: ds.larkAppId,
-    })).toBe(realpathSync(botQoder));
+    expect(resolveRoot()).toBe(realpathSync(botQoder));
 
-    // Host default ~/.qoder strictly newer -> skips QODER_CONFIG_DIR (returns null).
+    // Host default ~/.qoder strictly newer -> no resolver injection (undefined;
+    // the adapter keeps the default host root).
     utimesSync(botCopy, older, older);
     utimesSync(hostCopy, newer, newer);
-    expect(resolveQoderConfigDirForLocalResume({
-      cliId: 'qodercli',
-      sessionId: ds.session.sessionId,
-      cliSessionId: 'qoder-mtime-tie',
-      cwd: ds.workingDir,
-      larkAppId: ds.larkAppId,
-    })).toBeNull();
+    expect(resolveRoot()).toBeUndefined();
   });
 
-  it('fails closed when an agent replaces <BOT_HOME>/qoder with a symlink', () => {
+  it('P2-2: suppresses exact-resume on all three surfaces when the isolated chain is a symlink', () => {
     const ds = makeDs('qoder-symlink-attack', { readIsolation: true });
     const botHome = join(root, 'bots', APP_ID);
     const outsideTarget = join(root, 'outside-secret');
@@ -471,22 +465,57 @@ describe('Qoder CLI local resume surfaces (closed card, local terminal, local CL
     mkdirSync(outsideTarget, { recursive: true });
     writeQoderJsonl(outsideTarget, 'qoder-symlink-attack', ds.workingDir);
     symlinkSync(outsideTarget, join(botHome, 'qoder'));
+    // A valid host copy exists too; it must NOT become the silent fallback.
+    writeQoderJsonl(join(fakeHome, '.qoder'), 'qoder-symlink-attack', ds.workingDir);
 
-    const resolved = resolveQoderConfigDirForLocalResume({
-      cliId: 'qodercli',
-      sessionId: ds.session.sessionId,
-      cliSessionId: 'qoder-symlink-attack',
-      cwd: ds.workingDir,
+    const resolved = qoderLocalResumeConfigDirForSession({
       larkAppId: ds.larkAppId,
-      isolatedConfigDir: join(botHome, 'qoder'),
+      session: ds.session,
+      initConfig: ds.initConfig,
+      botReadIsolation: true,
+      sessionDataDir: process.env.SESSION_DATA_DIR,
     });
     expect(resolved).toBeNull();
 
+    const card = cardMarkdown(ds);
+    const terminal = localCliCommandForSession(ds);
+    const opener = buildLocalCliOpenCommand(ds, { mode: 'resume' });
+
+    // The card must not offer the executable exact resume at all.
+    expect(card).not.toContain("qodercli --resume='qoder-symlink-attack'");
+    expect(card).not.toContain('outside-secret');
+    expect(card).not.toContain('QODER_CONFIG_DIR=');
+    // The terminal surface falls back to an ordinary launch command (no exact resume).
+    expect(terminal.ok).toBe(true);
+    if (terminal.ok) expect(terminal.command).not.toContain('--resume=');
+    // The macOS opener returns an explicit suppression error.
+    expect(opener.ok).toBe(false);
+    if (!opener.ok) expect(opener.error).toBe('missing_resume_id');
+  });
+
+  it('P2-1: redirected session with only a legacy host transcript resumes from the verified host root', () => {
+    const ds = makeDs('qoder-legacy-fallback', { readIsolation: true });
+    // No <BOT_HOME>/qoder transcript; the pre-isolation session lives in the host root.
+    writeQoderJsonl(join(fakeHome, '.qoder'), 'qoder-legacy-fallback', ds.workingDir);
+    const expected = `QODER_CONFIG_DIR='${realpathSync(join(fakeHome, '.qoder'))}'`;
     const { card, terminal, opener } = allSurfaces(ds);
-    for (const output of [card, terminal, opener]) {
-      expect(output).not.toContain('outside-secret');
-      expect(output).not.toContain('QODER_CONFIG_DIR=');
-    }
+    expect(card).toContain(expected);
+    expect(terminal).toContain(expected);
+    expect(opener).toContain(expected);
+    expect(card).not.toContain(join(root, 'bots'));
+  });
+
+  it('suppresses exact-resume on all surfaces when a redirected session has no valid target anywhere', () => {
+    const ds = makeDs('qoder-no-target', { readIsolation: true });
+    const card = cardMarkdown(ds);
+    const terminal = localCliCommandForSession(ds);
+    const opener = buildLocalCliOpenCommand(ds, { mode: 'resume' });
+    expect(card).not.toContain("qodercli --resume='qoder-no-target'");
+    expect(card).not.toContain('QODER_CONFIG_DIR=');
+    expect(terminal.ok).toBe(true);
+    if (terminal.ok) expect(terminal.command).not.toContain('--resume=');
+    expect(opener.ok).toBe(false);
+    if (!opener.ok) expect(opener.error).toBe('missing_resume_id');
   });
 
   it('executes the built local terminal resume command in /bin/sh with envUnset and explicit QODER_CONFIG_DIR', () => {

@@ -1,5 +1,5 @@
 import { type ChildProcess } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -43,6 +43,8 @@ async function waitUntil(check: () => boolean, logs: string[], timeoutMs = 15_00
  *  Pi never gets to the prompt (nothing is written for it). */
 function fakePiSource(answer: string): string {
   return `#!/usr/bin/env node
+const submitReady = process.env.BOTMUX_PI_SUBMIT_READY_NONCE;
+if (submitReady) process.stdout.write('\\x1b]7501;state=idle:kind=botmux-submit-ready:id=' + submitReady + '\\x07');
 (async () => {
   const fs = await import('node:fs');
   const path = await import('node:path');
@@ -150,7 +152,8 @@ describe('Pi worker: a session resumed in a different cwd', () => {
     expect(messages.some(msg => msg.type === 'user_notify')).toBe(false);
     // The bridge followed Pi's new file, not the old one Pi never touched.
     const attached = logs.join('').match(/Codex bridge fresh-empty: (\S+)/)?.[1];
-    expect(attached).toContain(`/${piSessionDirName(newCwd)}/`);
+    // Node's cwd resolves symlinked temporary roots before Pi chooses its bucket.
+    expect(attached).toContain(`/${piSessionDirName(realpathSync(newCwd))}/`);
     if (profile) expect(attached).toContain(`/${profile}/sessions/`);
     expect(readFileSync(oldTranscript, 'utf8')).toBe(oldBytes);
   }, 30_000);

@@ -1,7 +1,7 @@
 import { getBot } from '../bot-registry.js';
 import { config } from '../config.js';
 import { isolatedAtomcodeHomeForSession } from '../services/atomcode-launch-home.js';
-import { isolatedQoderHomeForSession, resolveQoderConfigDirForLocalResume } from '../services/qoder-launch-home.js';
+import { qoderLocalResumeConfigDirForSession } from '../services/qoder-launch-home.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import { withResumeCommandEnv } from '../adapters/cli/resume-command-env.js';
 import { resolveCliRuntime, runtimePathOverride } from '../adapters/cli/runtime.js';
@@ -105,8 +105,6 @@ export function buildClosedSessionCard(
           : raw;
       const skipBotSet = !!(session.cliLaunchSnapshot || session.cliInstanceBinding);
       const configuredEnv = live?.initConfig?.env ?? (skipBotSet ? undefined : botCfg.env);
-      const configuredEnvUnset = live?.initConfig?.envUnset ?? botCfg.envUnset;
-      const sessionDataDir = process.env.SESSION_DATA_DIR ?? config.session.dataDir;
       const localResumeDataDir = closedCliId === 'atomcode'
         ? resolveAtomcodeDataDirForLocalResume({
             cliId: 'atomcode',
@@ -120,39 +118,34 @@ export function buildClosedSessionCard(
             initConfig: live?.initConfig,
             cliId: closedCliId,
             botWrapperCli: botCfg.wrapperCli,
-            sessionDataDir,
+            sessionDataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
           }))
         : null;
-      const localResumeQoderDir = closedCliId === 'qodercli'
-        ? resolveQoderConfigDirForLocalResume({
-            cliId: 'qodercli',
-            sessionId: closedSessionId,
-            cliSessionId: session.cliSessionId,
-            cwd: live?.workingDir ?? session.workingDir,
+      const localQoderHome = closedCliId === 'qodercli'
+        ? qoderLocalResumeConfigDirForSession({
             larkAppId,
-            isolatedConfigDir: isolatedQoderHomeForSession({
-              larkAppId,
-              session,
-              initConfig: live?.initConfig,
-              cliId: closedCliId,
-              botReadIsolation: live?.initConfig?.readIsolation
-                ?? (session.sandbox === false || session.sandbox === 'off' ? undefined : botCfg.readIsolation),
-              botWrapperCli: botCfg.wrapperCli,
-              sessionDataDir,
-            }),
+            session,
+            initConfig: live?.initConfig,
+            cliId: closedCliId,
+            botReadIsolation: live?.initConfig
+              ? live.initConfig.readIsolation
+              : botCfg.readIsolation,
+            botWrapperCli: botCfg.wrapperCli,
+            sessionDataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
             env: configuredEnv,
-            envUnset: configuredEnvUnset,
-            assistantOwnerOpenId: session.assistantOwnerOpenId ?? live?.initConfig?.assistantOwnerOpenId,
-            sessionDataDir,
+            envUnset: live?.initConfig?.envUnset ?? botCfg.envUnset,
           })
-        : null;
+        : undefined;
+      // No valid target in either the isolated or legacy host store: do not
+      // claim that an exact native resume is available against an empty root.
+      if (localQoderHome === null) return null;
       const envOpts = {
         env: localResumeDataDir
           ? { ...configuredEnv, ATOMCODE_HOME: localResumeDataDir }
-          : localResumeQoderDir
-            ? { ...configuredEnv, QODER_CONFIG_DIR: localResumeQoderDir }
+          : localQoderHome
+            ? { ...configuredEnv, QODER_CONFIG_DIR: localQoderHome }
             : configuredEnv,
-        envUnset: configuredEnvUnset,
+        envUnset: live?.initConfig?.envUnset ?? botCfg.envUnset,
       };
       return withResumeCommandEnv(
         decorated,

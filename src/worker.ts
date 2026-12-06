@@ -136,10 +136,20 @@ import {
   botHomePath,
   shouldRedirectCliData,
   buildCliExecutableReadCarveOuts,
+  assertQoderReadIsolationLayout,
+  qoderReadIsolationRedirectSupported,
+  resolveQoderSpawnIsolationRoots,
   isolationPaneMarkerContent,
   isolationPanePolicyDigest,
   type IsolationCapability,
 } from './adapters/cli/read-isolation.js';
+import { qoderConfigDir } from './adapters/cli/qodercli.js';
+import {
+  UnsafeQoderIsolatedHomeError,
+  hostQoderConfigDir,
+  provisionQoderIsolatedHome,
+  secureQoderHome,
+} from './services/qoder-isolated-home.js';
 import {
   buildsSandboxWrapperLaunch,
   cliNameLink,
@@ -347,6 +357,12 @@ import { runRemoteRunnerSessionTool } from './services/remote-runner-session-too
 import { shouldSuppressRemoteRunnerFailureNotice } from './services/bridge-fallback-gate.js';
 import type { ActiveTurnInterruptResult } from './adapters/backend/types.js';
 import { ReadyGate, shouldArmReadyGate } from './utils/ready-gate.js';
+import {
+  PI_SUBMIT_READY_NONCE_ENV,
+  PiSubmitReadyGate,
+  isPiSubmitReadyEvent,
+  shouldArmPiSubmitReadyGate,
+} from './adapters/cli/pi-submit-ready.js';
 import { shouldRunStartupCommandsOnSpawn, shouldDeferInitialPromptForStartup, shouldDeferInitialPromptForReattach, judgeStartupCommandAck, STARTUP_COMMAND_ACK_TIMEOUT_MS as DEFAULT_STARTUP_COMMAND_ACK_TIMEOUT_MS } from './core/startup-commands.js';
 import {
   classifyStartupCommandComposer,
@@ -905,7 +921,7 @@ import {
 import { scratchFailureNotice } from './adapters/backend/scratch-capability.js';
 import { enumerateScratchSecretPaths } from './adapters/backend/scratch-credentials.js';
 import { registerScratchView, scratchViewPath, scratchLinuxMappings } from './services/scratch-host-view.js';
-import { shouldSkipAtomcodeScratchResumeProbe } from './services/atomcode-sessions.js';
+import { shouldSkipScratchResumeProbe } from './services/atomcode-sessions.js';
 import {
   reconcileSandboxTreeFlavour,
   recordedSandboxTreeFlavour,
@@ -1042,7 +1058,7 @@ import { CodexSubagentLimitTracker } from './services/codex-subagent-limit-track
 import { bridgeTurnOutcome, createUsageLimitTracker } from './utils/usage-limit-tracker.js';
 import { DirectSubmitBindingTracker } from './services/direct-submit-binding.js';
 import { uploadImageBuffer } from './utils/lark-upload.js';
-import { applySessionOwnerEnv, redactChildEnv, scrubClaudeSessionMarkerEnv, scrubSessionCliHomeEnv } from './utils/child-env.js';
+import { applySessionOwnerEnv, isManagedBotHomeQoderPath, redactChildEnv, scrubClaudeSessionMarkerEnv, scrubSessionCliHomeEnv } from './utils/child-env.js';
 import {
   combineSubmitCurrentFences,
   decideSubmitConfirmationAction,
@@ -1270,6 +1286,10 @@ import {
 // Never inherit a session-level CLI home from the daemon's launch environment.
 // Each worker re-pins the current bot's home after this scrub.
 scrubSessionCliHomeEnv(process.env);
+// spawnCli redirects process.env.QODER_CONFIG_DIR to the current isolated home.
+// Preserve the trusted worker-boot value so a later respawn can still resolve
+// the original host provisioning source instead of reading its own BOT_HOME.
+const workerAmbientQoderConfigDir = process.env.QODER_CONFIG_DIR;
 // Claude session-identity markers ride the same restart-from-a-session vector
 // and this process's env seeds childEnv AND the tmux client env — a marker
 // that survives to the first `tmux new-session` gets copied into the shared
@@ -3063,6 +3083,15 @@ function refreshActiveRuntimeContract(): void {
   void publishRuntimeContract(active);
 }
 let cliSpawnGeneration = 0;
+/** Stable identity of one restart EPISODE: a single begin → kill/spawn →
+ *  ready/settled sequence. `cliSpawnGeneration` bumps on every spawn attempt
+ *  inside that sequence (observed begin=2 → ready=4), so it cannot correlate
+ *  the episode's IPC. This token is minted once at episode start and carried
+ *  unchanged by the episode's begin/ready/settled messages. Worker-local; the
+ *  daemon enforces equality only within one workerGeneration and lets a newer
+ *  worker generation supersede it. 0 = initial worker boot (no restart). */
+let restartEpisodeSeq = 0;
+let activeRestartEpisode = 0;
 /** The pane is a launch layer. Keep it out of CLI lineage even after a
  * same-generation payload becomes available. */
 let deferredNativeRelayOwnership: { generation: number; panePid?: number; payloadPid?: number } | undefined;
@@ -3951,6 +3980,10 @@ function provisionIsolatedBotHome(
   stripRefreshTokenInCopy = false,
   /** Host AtomCode data dir captured before redirect (seeds `<BOT_HOME>/atomcode`). */
   atomcodeSourceDir?: string,
+  /** Effective env for Qoder PAT detection (worker env overlaid with per-bot env). */
+  qoderEnv?: Readonly<Record<string, string | undefined>>,
+  /** Validated host Qoder root captured before redirect and outside managed BOT_HOMEs. */
+  qoderSourceDir?: string,
 ): void {
   try {
     if (isClaude) {
@@ -4013,6 +4046,30 @@ function provisionIsolatedBotHome(
         stripRefreshTokenInCopy,
         log,
       });
+    } else if (cliId === 'qodercli') {
+      const assistantMode = stripRefreshTokenInCopy;
+      const result = provisionQoderIsolatedHome({
+        botHome,
+        // Use the operator's EFFECTIVE host Qoder root (ambient env / per-bot
+        // env, after envUnset) as the provisioning source; falling back to the
+        // default ~/.qoder would copy the wrong account when QODER_CONFIG_DIR
+        // is customized and leave that custom root unprotected by the sandbox.
+        sourceConfigDir: qoderSourceDir ?? (qoderEnv ? qoderConfigDir(qoderEnv) : hostQoderConfigDir()),
+        workingDirs: workingDir ? [workingDir] : [],
+        assistantMode,
+        env: qoderEnv ?? process.env,
+        log,
+      });
+      if (assistantMode && result.authMode === 'unauthenticated') {
+        const msg = '[read-isolation] refusing to start qodercli in assistantMode: '
+          + 'host ~/.qoder/.auth/user cannot be copied safely (opaque encrypted blob with refresh token); '
+          + 'configure an explicit PAT env var (QODER_PERSONAL_ACCESS_TOKEN, QODER_PAT, or QODER_SDK_ACCESS_TOKEN)';
+        log(msg);
+        throw new Error(msg);
+      }
+      if (!assistantMode && result.authMode === 'unauthenticated') {
+        log('[read-isolation] WARN no Qoder auth found (host ~/.qoder/.auth/user or QODER_PERSONAL_ACCESS_TOKEN/QODER_PAT/QODER_SDK_ACCESS_TOKEN) — bot may fail authentication');
+      }
     } else {
       // config.toml / AGENTS.md: seed ONCE (they may carry per-bot customizations
       // afterwards). The Dashboard's "re-sync from host" is the explicit way to
@@ -4021,6 +4078,12 @@ function provisionIsolatedBotHome(
     }
   } catch (e) {
     if (cliId === 'atomcode') throw e;
+    if (
+      cliId === 'qodercli'
+      && (e instanceof UnsafeQoderIsolatedHomeError || stripRefreshTokenInCopy)
+    ) {
+      throw e;
+    }
     log(`[read-isolation] WARN provisioning bot home failed: ${(e as Error).message}`);
   }
 }
@@ -5356,8 +5419,19 @@ async function autoUpgradeCodex(target: CodexExecutable, running: CodexProcess[]
   cliRestartInProgress = true;
   restartWindowLaunch = undefined;
   rawInputRestartGate = true;
+  // One stable episode for the whole upgrade including every restore pass:
+  // each pass bumps cliSpawnGeneration (spawn lineage) but the begin/settled
+  // correlation token stays the upgrade episode.
+  const upgradeEpisode = ++restartEpisodeSeq;
+  activeRestartEpisode = upgradeEpisode;
   cliSpawnGeneration++;
   intentionalRestartBackend = backend!;
+  // This upgrade has its own teardown (does not funnel through
+  // restartCliProcess) and suppresses claude_exit; tell the daemon to drop
+  // stale maintenance arms before the old retry can fire during restoring.
+  // Inline process.send (not the module `send` helper) so the AST-extracted
+  // function harnesses that evaluate autoUpgradeCodex standalone stay self-contained.
+  try { process.send?.({ type: 'cli_restart_begin', reason: 'codex_auto_upgrade', episode: upgradeEpisode }); } catch { /* IPC unavailable */ }
   // What EVERY restore pass of this upgrade inherits — the first one and any
   // launch-config convergence pass alike. A convergence pass is not an
   // ordinary restart: it must keep the upgrade's guarantees, or it would undo
@@ -5401,6 +5475,14 @@ async function autoUpgradeCodex(target: CodexExecutable, running: CodexProcess[]
       intentionalRestartBackend = backend!;
     }
     const oldBackend = backend!;
+    // Every restore pass tears down a distinct CLI incarnation: pass 1 is also
+    // announced at autoUpgradeCodex entry, but convergence passes (pass > 1,
+    // e.g. concurrent workingDir/env changes) re-enter stopping and advance
+    // cliSpawnGeneration without any other notice. Announce each teardown so
+    // the daemon cancels the arm that a replacement's idle observation may
+    // have re-armed during the previous ready window. Inline process.send
+    // keeps the AST-extracted autoUpgradeCodex harness self-contained.
+    try { process.send?.({ type: 'cli_restart_begin', reason: `codex_auto_upgrade_restore_pass_${pass}`, episode: upgradeEpisode }); } catch { /* IPC unavailable */ }
     await Promise.race([
       Promise.resolve(oldBackend.destroySession?.()),
       new Promise<never>((_, reject) => {
@@ -5482,6 +5564,9 @@ async function autoUpgradeCodex(target: CodexExecutable, running: CodexProcess[]
     send({ type: 'cli_runtime_version', version: upgradeContext.version });
     codexAutoUpgrade = undefined;
     cliRestartInProgress = false;
+    // Verified-ready terminal (runtime/thread identity and convergence passes
+    // all passed): release the verification-gated restart hold in the daemon.
+    try { process.send?.({ type: 'cli_restart_settled', outcome: 'verified_ready', reason: 'codex_auto_upgrade', episode: upgradeEpisode }); } catch { /* IPC unavailable */ }
     adoptPendingLaunchConvergence();
     // A restart merged into the upgrade window was held until now (the prompt
     // edge alone proves nothing before runtime/thread/settings verification).
@@ -5510,6 +5595,12 @@ async function autoUpgradeCodex(target: CodexExecutable, running: CodexProcess[]
       activeRestartAttemptId = undefined;
     }
     send({ type: 'user_notify', message: `Codex 会话自动升级未完成，原会话和待处理消息已保留。请检查后在当前会话发送 /restart 重启。原因：${error instanceof Error ? error.message : String(error)}` });
+    // Terminal failure of the upgrade episode: release the verification-gated
+    // hold so the subsequent ordinary recovery /restart can arm its own
+    // prompt_ready hold. (Mid-pass verification failures throw into this same
+    // terminal catch; the per-pass begin notifications re-set holds only for
+    // passes that actually start.)
+    try { process.send?.({ type: 'cli_restart_settled', outcome: 'failed', reason: 'codex_auto_upgrade', episode: upgradeEpisode }); } catch { /* IPC unavailable */ }
     throw error;
   } finally {
     replacementSpawnInProgress = false;
@@ -5664,6 +5755,15 @@ let bareShellCheckInProgress = false;
  *  fresh post-hook prompt evidence because sibling hooks may still be running.
  *  Recreated + armed per spawn; disarmed on signal or fallback timeout. */
 let readyGate = new ReadyGate();
+/** Pi: native session_start submit-ready proof. Pi's editor exists before its
+ *  startup submit handler is installed, so screen idle is not enough. Fresh /
+ *  cold-resume Pi spawns only (adopt and warm reattach follow readyGate's
+ *  no-arm convention); recreated per spawn. */
+let piSubmitReadyGate = new PiSubmitReadyGate();
+/** Dedicated 7501 framer used ONLY when programStatusStream is disabled: the
+ *  marker must still be recognized, but ordinary reports must not regain
+ *  authority through a forced parser. */
+let piSubmitReadyMarkerStream: ProgramStatusFramingStream | null = null;
 /** Per-spawn: when the real SessionStart hook signal arrived (not the gate's
  *  timeout fallback, which also marks readyGate received); undefined = not yet. */
 let sessionStartSignalAtMs: number | undefined;
@@ -9478,7 +9578,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         // Recovery still has to drain a following queued compact. Reopen the
         // daemon's compact-button fence only when no such command remains.
         if (!minimaxCompactQueueSuppressesPromptReady(lastInitConfig?.cliId, pendingRawInputs)) {
-          send({ type: 'prompt_ready' });
+          send({ type: 'prompt_ready', cliGeneration: cliSpawnGeneration, episode: activeRestartEpisode });
         }
         // A queued command owns isFlushing until its caller's finally runs.
         // With no native idle edge after rejection, admitted follower messages
@@ -33486,8 +33586,57 @@ function cancelAmbiguousSubmissionAfterFailure(
   }
 }
 
+/** Consume Pi's native session_start submit-ready proof. It is not a turn-idle
+ *  report: only this gate opens. The ready edge is re-driven on a microtask so
+ *  the write lands after the PTY chunk has been fully processed; the queue is
+ *  flushed only when markPromptReady actually admitted the edge, because other
+ *  startup gates (notably the argv-baked first-turn start evidence) can still
+ *  reject it and flushPending has no equivalent gate of its own. */
+function handlePiSubmitReadyMarker(event: { id?: string }): void {
+  // closeRequested is terminal: the close handler sets it and only tears the
+  // backend down / bumps the generation after an awaited flush and destroy, so
+  // a proof arriving in that window must not release input for a dying session.
+  if (closeRequested) return;
+  const gateAtSignal = piSubmitReadyGate;
+  const backendAtSignal = backend;
+  const generationAtSignal = cliSpawnGeneration;
+  if (!gateAtSignal.receive(event.id)) {
+    log(`Ignoring Pi submit-ready marker (${event.id ? 'stale or duplicate nonce' : 'missing id'})`);
+    return;
+  }
+  log('Pi session_start submit-ready marker received — releasing the first prompt');
+  queueMicrotask(() => {
+    // A close/restart can retire the proof before this microtask runs.
+    if (closeRequested || piSubmitReadyGate !== gateAtSignal || backend !== backendAtSignal
+      || cliSpawnGeneration !== generationAtSignal || cliRestartInProgress) return;
+    markPromptReady('external');
+    // markPromptReady's accepted tail already flushes; this re-drive only
+    // covers the mocked/extracted seams and any re-entry timing. When the
+    // edge was rejected (isPromptReady still false), do NOT flush: an
+    // unconditional flush could type-ahead a follow-up past an argv-baked
+    // first turn that has not visibly started yet.
+    if (isPromptReady) void flushPending();
+  });
+}
+
 function onPtyData(data: string, isLiveStream = true): void {
   if (!programStatusStream) {
+    // Program Status parsing is off for this launch. A dedicated framer may
+    // still recognize the transient submit-ready marker, but it deliberately
+    // drops probe/ordinary status parts: a forced parser must not regain the
+    // ordinary program-status authority the config disabled.
+    if (piSubmitReadyMarkerStream) {
+      for (const part of piSubmitReadyMarkerStream.feed(data)) {
+        if (part.type === 'data') {
+          handlePtyDataChunk(part.text);
+        } else if (part.type === 'status' && isPiSubmitReadyEvent(part.event)) {
+          lastPtyActivityAtMs = Date.now();
+          lastPtyProgressAtMs = lastPtyActivityAtMs;
+          handlePiSubmitReadyMarker(part.event);
+        }
+      }
+      return;
+    }
     handlePtyDataChunk(data);
     return;
   }
@@ -33508,6 +33657,12 @@ function onPtyData(data: string, isLiveStream = true): void {
     } else if (part.type === 'status') {
       lastPtyActivityAtMs = Date.now();
       lastPtyProgressAtMs = lastPtyActivityAtMs;
+      // A submit-ready marker is startup proof, never a turn status: consume it
+      // before IdleDetector, matched nonce or not, so it cannot become idle.
+      if (isPiSubmitReadyEvent(part.event)) {
+        handlePiSubmitReadyMarker(part.event);
+        continue;
+      }
       if (spawnArgvNeedsWorkingSeed && !spawnArgvTurnStartEvidenceSeen && part.event.state === 'working') {
         spawnArgvTurnStartEvidenceSeen = true;
         spawnArgvTurnStartBusyScanTail = '';
@@ -34275,7 +34430,7 @@ function settleRestartAttemptOnReady(
     const supersededInProcess = !!liveProcess && !!observer && observer.bindingId !== liveProcess.bindingId;
     if ((opts.republishPromptReady || supersededInProcess)
       && !minimaxCompactQueueSuppressesPromptReady(lastInitConfig?.cliId, pendingRawInputs)) {
-      send({ type: 'prompt_ready' }, liveProcess);
+      send({ type: 'prompt_ready', cliGeneration: cliSpawnGeneration, episode: activeRestartEpisode }, liveProcess);
     }
     send({
       type: 'restart_result',
@@ -34489,6 +34644,14 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
     return;
   }
   stopBusyPatternIdleProbe();
+  // Pi: the editor is on screen before its startup submit handler exists, so
+  // quiescence here is not a usable input box. Hold until the native
+  // session_start marker opens this gate (see pi-submit-ready.ts). Applies at
+  // the hard timeout too: a blind write would be restored into the editor.
+  if (piSubmitReadyGate.shouldHold()) {
+    log('Idle detected but holding the first prompt for Pi native session_start submit-ready signal');
+    return;
+  }
   // Ready-gate: a startup selector's ❯ (cjadk et al.) falsely matches
   // readyPattern → the IdleDetector fires idle while the CLI is NOT actually at
   // its input box. Hold off declaring ready until the SessionStart hook signal
@@ -34860,6 +35023,8 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   if (!minimaxCompactQueueSuppressesPromptReady(lastInitConfig?.cliId, pendingRawInputs)) {
     send({
       type: 'prompt_ready',
+      cliGeneration: cliSpawnGeneration,
+      episode: activeRestartEpisode,
       ...(settledPromptTurn ? { settledTurn: settledPromptTurn } : {}),
       ...(displacedPromptTurns.length ? { displacedTurns: displacedPromptTurns } : {}),
     });
@@ -36935,6 +37100,12 @@ async function flushPending(): Promise<void> {
   if (!traexQuestionDeliveryOwnsInput()
     && (lastInitConfig?.cliId !== 'codex' || codexDirectWriteNeedsHardGuard) && sessionInputBlocksDeliveryNow()) {
     holdNativeInputForHardBlock();
+    return;
+  }
+  // Pi: same native startup boundary as markPromptReady, checked independently
+  // because type-ahead flush paths and the first-prompt timeout can bypass it.
+  if (piSubmitReadyGate.shouldHold()) {
+    log(`Holding ${pendingMessages.length} pending message(s) until Pi native session_start submit-ready signal`);
     return;
   }
   // Ready-gate: hold the FIRST prompt until the SessionStart hook fires a true-
@@ -39642,6 +39813,7 @@ function sendToPty(
     awaitingFirstPrompt,
     startupComplete: reattachSteerReady || idleDetector?.isStartupComplete(),
     holdForRunnerReload: shouldHoldCodexRunnerInput(codexRunnerFreshness),
+    holdForPiSubmitReady: piSubmitReadyGate.shouldHold(),
   }) && cliAdapter.mergeQueuedInput === true;
   const mergedQueued = shouldMergeQueued && mergeQueuedCliInput(pendingMessages, next);
   if (mergedQueued) {
@@ -39694,6 +39866,7 @@ function sendToPty(
     awaitingFirstPrompt,
     startupComplete: reattachSteerReady || idleDetector?.isStartupComplete(),
     holdForRunnerReload: shouldHoldCodexRunnerInput(codexRunnerFreshness),
+    holdForPiSubmitReady: piSubmitReadyGate.shouldHold(),
   })) {
     if (!mergedQueued) {
       if (activeTurnBlocks(next)) {
@@ -43041,7 +43214,11 @@ async function spawnCliBody(
         sessionDataDir: canonicalPolicyPath(isolationRuntimeDataDir),
         currentAppId: cfg.larkAppId,
         cliId: cfg.cliId,
-        resolvedBin: canonicalPolicyPath(cliAdapter.resolvedBin),
+        resolvedBin: canonicalPolicyPath(
+          cfg.cliId === 'qodercli'
+            ? (cliAdapter.sandboxExtraExecPaths?.()[0] ?? cliAdapter.resolvedBin)
+            : cliAdapter.resolvedBin,
+        ),
       })
     : undefined;
   const managedOriginChannelRequired = willReadIsolate
@@ -43210,7 +43387,7 @@ async function spawnCliBody(
   const willRedirectCliData = !scratchRequested && legacyHomePolicy && shouldRedirectCliData({
     sandboxRequested,
     forcePerBotHome: isolatedCodexHomeRequested || credentialSourceHomeRequested,
-    supportsReadIsolation: cliAdapter.supportsReadIsolation === true,
+    supportsReadIsolation: cliAdapter.supportsReadIsolation === true && qoderReadIsolationRedirectSupported(cfg.cliId, process.platform),
     wrapperCli: cfg.wrapperCli,
     sessionDataDir: process.env.SESSION_DATA_DIR,
   });
@@ -43224,7 +43401,7 @@ async function spawnCliBody(
     sandboxRequested,
     willRedirectCliData,
     wrapperCli: cfg.wrapperCli,
-    supportsReadIsolation: cliAdapter.supportsReadIsolation === true,
+    supportsReadIsolation: cliAdapter.supportsReadIsolation === true && qoderReadIsolationRedirectSupported(cfg.cliId, process.platform),
     sessionDataDirPresent: !!process.env.SESSION_DATA_DIR,
     isClaudeFamily: !!claudeDataDir,
     perBotEnv: cfg.env,
@@ -43306,8 +43483,8 @@ async function spawnCliBody(
       for (const p of [ownBotHome!, assistantUserHomeDir, expectedWork]) {
         if (lstatSync(p).isSymbolicLink()) refuse(`${p} is a symlink`);
       }
-      // provisioning 往 claude/ codex/ atomcode/ 写凭证与配置，先清掉 owner 预埋的顶层链接（见 removeTopLevelSymlinks）。
-      for (const sub of ['claude', 'codex', 'atomcode']) {
+      // provisioning 往 claude/ codex/ atomcode/ qoder/ 写凭证与配置，先清掉 owner 预埋的顶层链接（见 removeTopLevelSymlinks）。
+      for (const sub of ['claude', 'codex', 'atomcode', 'qoder']) {
         const removed = removeTopLevelSymlinks(join(assistantUserHomeDir, sub));
         if (removed.length) log(`[assistant-mode] removed planted symlinks in ${sub}/: ${removed.join(', ')}`);
       }
@@ -43329,10 +43506,15 @@ async function spawnCliBody(
   let isolatedCodexHome: string | undefined;
   let isolatedAtomcodeHome: string | undefined;
   let atomcodeHostSourceDir: string | undefined;
+  let isolatedQoderHome: string | undefined;
+  // Effective PRE-REDIRECT host Qoder config root (honors ambient/per-bot
+  // QODER_CONFIG_DIR); used for the provisioning source and sandbox deny roots.
+  let qoderHostConfigDir: string | undefined;
   if (willRedirectCliData) {
     isolationBotHome = assistantUserHomeDir ?? ownBotHome!;
     const isClaudeFam = !!claudeDataDir;
     const isAtomcode = cfg.cliId === 'atomcode';
+    const isQoder = cfg.cliId === 'qodercli';
     if (isAtomcode) {
       // Captured before the redirect below: if the bot/environment points
       // ATOMCODE_HOME at a custom host dir, seed BOT_HOME/atomcode from it
@@ -43361,13 +43543,56 @@ async function spawnCliBody(
     const claudeProfileDir = isClaudeFam && cfg.cliConfigDir ? claudeDataDir : undefined;
     if (isClaudeFam) claudeDataDir = join(isolationBotHome, 'claude');
     // Provision the per-bot config dir (auth + onboarding/trust seed + hooks for claude;
-    // auth/config copy for codex/atomcode) so the CLI starts fully set up under the sandbox.
+    // auth/config copy for codex/atomcode; isolated QODER_CONFIG_DIR for qodercli) so
+    // the CLI starts fully set up under the sandbox.
     // General per-bot provisioning is serialized here. The credential-source
     // stage deliberately runs LATER under the same per-bot lock, after the
     // persistent-pane decision proves this is a cold spawn; a warm reattach
     // must not purge or replace the login still used by the live CLI.
     const botHome = isolationBotHome;
     const adapter = cliAdapter;
+    const qoderEffectiveEnv = isQoder
+      ? (() => {
+          const base = buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy);
+          // A previous spawn in THIS worker pinned process.env to its own managed
+          // qoder root. Restore the trusted boot-time ambient layer before applying
+          // per-bot env, or a respawn would provision from its own isolated copy.
+          if (isManagedBotHomeQoderPath(base.QODER_CONFIG_DIR, process.env.SESSION_DATA_DIR, base.HOME)) {
+            if (workerAmbientQoderConfigDir?.trim()) base.QODER_CONFIG_DIR = workerAmbientQoderConfigDir;
+            else delete base.QODER_CONFIG_DIR;
+          }
+          return {
+            ...base,
+            ...botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy),
+          };
+        })()
+      : undefined;
+    if (qoderEffectiveEnv) {
+      // Resolve the operator's actual host root BEFORE the worker pins the
+      // isolated <BOT_HOME>/qoder into process.env / spawn env.
+      qoderHostConfigDir = qoderConfigDir(qoderEffectiveEnv);
+      const botsRoot = ownBotHome ? canonicalPathNearest(dirname(ownBotHome)) : undefined;
+      const canonicalSource = canonicalPathNearest(qoderHostConfigDir);
+      if (botsRoot && (canonicalSource === botsRoot || canonicalSource.startsWith(`${botsRoot}/`))) {
+        // A managed BOT_HOME is agent-writable and can belong to another bot.
+        // Never read credentials from it in this unsandboxed worker. The caller
+        // already restores same-worker respawns to the trusted ambient layer;
+        // an explicit managed per-bot value fails safe to the real host default.
+        const fallback = hostQoderConfigDir();
+        const canonicalFallback = canonicalPathNearest(fallback);
+        if (canonicalFallback === botsRoot || canonicalFallback.startsWith(`${botsRoot}/`)) {
+          // A dotfiles link can alias the default right back into the rejected
+          // managed tree. Do not follow it in the unsandboxed provisioner.
+          throw new Error('[read-isolation] refusing Qoder provisioning: host ~/.qoder resolves inside managed bots root');
+        }
+        log('[read-isolation] WARN refusing Qoder provisioning source inside managed bots root; falling back to host ~/.qoder');
+        qoderHostConfigDir = fallback;
+      }
+      assertQoderReadIsolationLayout({
+        hostQoderDir: qoderHostConfigDir,
+        workingDir: cfg.workingDir,
+      });
+    }
     const provisionBotHome = (): void => {
       provisionIsolatedBotHome(
         botHome,
@@ -43381,6 +43606,8 @@ async function spawnCliBody(
         claudeProfileDir,
         assistantUserHomeDir !== undefined,
         atomcodeHostSourceDir,
+        qoderEffectiveEnv,
+        qoderHostConfigDir,
       );
       if (credentialSourceFiles && claudeDataDir) {
         // Refuse malformed source/state and every auth override BEFORE any
@@ -43400,7 +43627,7 @@ async function spawnCliBody(
           configPath: join(claudeDataDir!, 'settings.json'),
         };
       }
-      if (adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
+      if (adapter.mcpGateway && !isQoder && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
         const isolatedConfigPath = isClaudeFam
           ? join(claudeDataDir!, '.claude.json')
           : isAtomcode
@@ -43413,16 +43640,16 @@ async function spawnCliBody(
         if (report.warning) log(`[mcp-gateway] WARN ${report.warning}`);
       }
     };
-    if (credentialSourceFiles || isAtomcode) {
+    if (credentialSourceFiles || isAtomcode || isQoder) {
       // Locks live in the worker data dir, outside the sandbox's reach. AtomCode
-      // serializes the complete host-read -> isolated-write section per actual
-      // bot/assistant home, so an older cold spawn cannot overwrite a newer
+      // and Qoder serialize the complete host-read -> isolated-write section per
+      // actual bot/assistant home, so an older cold spawn cannot overwrite a newer
       // credential merely because it finishes later.
       const provisionLock = credentialSourceFiles
         ? join(config.session.dataDir, 'credentials-source', `${cfg.larkAppId}.provision`)
         : join(
             config.session.dataDir,
-            'atomcode-provision',
+            isAtomcode ? 'atomcode-provision' : 'qoder-provision',
             `${createHash('sha256').update(canonicalPathNearest(botHome)).digest('hex')}.provision`,
           );
       mkdirSync(dirname(provisionLock), { recursive: true, mode: 0o700 });
@@ -43435,6 +43662,12 @@ async function spawnCliBody(
       // sandboxed agent can write inside BOT_HOME and could replace `atomcode`
       // with a symlink to host ~/.atomcode; never resolve or launch against it.
       isolatedAtomcodeHome = secureAtomcodeHome(isolationBotHome);
+    } else if (isQoder) {
+      // Fail closed outside provisionIsolatedBotHome's best-effort catch: a
+      // sandboxed agent can write inside BOT_HOME and could replace `qoder`
+      // with a symlink to host ~/.qoder; never resolve or launch against it.
+      isolatedQoderHome = secureQoderHome(isolationBotHome);
+      process.env.QODER_CONFIG_DIR = isolatedQoderHome;
     } else if (!isClaudeFam) {
       isolatedCodexHome = join(isolationBotHome, 'codex');
       // The CLI child and its dedicated worker must resolve the same Codex data
@@ -44612,16 +44845,16 @@ async function spawnCliBody(
     && !effectiveCliSessionId
     && cliAdapter.resumeRequiresCliSessionId === true;
   let tier1ProbeFalse = false;
-  // AtomCode sessions created in scratch mode live inside the per-session COW
-  // overlay, which is mounted later in spawnCli; probing the host ATOMCODE_HOME
-  // here would falsely demote valid scratch resumes (Tier 2 still guards loops).
-  const skipTier1ScratchProbe = shouldSkipAtomcodeScratchResumeProbe(effectiveCliId, scratchRequested);
+  // AtomCode/Qoder sessions created in scratch mode live inside the per-session
+  // COW overlay, which is mounted later in spawnCli. Probing the host CLI home
+  // here would falsely demote valid overlay-only resumes (Tier 2 still guards loops).
+  const skipTier1ScratchProbe = shouldSkipScratchResumeProbe(effectiveCliId, scratchRequested);
   if (effectiveResume && !tier2ForceFresh && !willReattachPersistent && !missingExactResumeId && !skipTier1ScratchProbe) {
     const probe = cliAdapter.checkResumeTargetExists?.({
       sessionId: effectiveAdapterSessionId,
       cliSessionId: effectiveCliSessionId,
       workingDir: cfg.workingDir,
-      dataDir: isolatedAtomcodeHome ?? claudeDataDir,
+      dataDir: isolatedQoderHome ?? isolatedAtomcodeHome ?? claudeDataDir,
       stateDbPath: zcodeResumeDbPath ?? hermesResumeStateDbPath,
       scratchMode: scratchRequested,
       env: {
@@ -45003,6 +45236,11 @@ async function spawnCliBody(
   }
   const perBotInjectEnv = botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy);
   if (isolatedAtomcodeHome) delete perBotInjectEnv.ATOMCODE_HOME;
+  if (isolatedQoderHome) {
+    // Under read isolation, QODER_CONFIG_DIR is pinned to <BOT_HOME>/qoder;
+    // per-bot env must not redirect the child back to host ~/.qoder.
+    delete perBotInjectEnv.QODER_CONFIG_DIR;
+  }
   delete perBotInjectEnv[CLAUDE_NATIVE_WAKE_MARKER];
   if (cfg.bytedcliContainment) scrubBytedcliBrokerEnv(perBotInjectEnv);
   const boundLark = !!process.env.SESSION_DATA_DIR && usesLarkToolBinding(cfg, process.env.SESSION_DATA_DIR, isWorkflowWorker());
@@ -45182,6 +45420,9 @@ async function spawnCliBody(
   if (isolatedAtomcodeHome && secureAtomcodeHome(isolationBotHome!) !== isolatedAtomcodeHome) {
     throw new Error('[read-isolation] per-bot AtomCode home changed during launch');
   }
+  if (isolatedQoderHome && secureQoderHome(isolationBotHome!) !== isolatedQoderHome) {
+    throw new Error('[read-isolation] per-bot Qoder home changed during launch');
+  }
   const antigravityVersionFenceEnabled = cfg.cliId === 'antigravity'
     && !cliAdapter.runnerFramedInput
     && !cfg.adoptMode
@@ -45208,6 +45449,21 @@ async function spawnCliBody(
       throw new Error(`Antigravity CLI version generation fence failed: cannot invalidate the previous version record: ${String(err)}`);
     }
   }
+  const buildArgsEnv = isolatedAtomcodeHome
+    ? { ...perBotInjectEnv, ATOMCODE_HOME: isolatedAtomcodeHome }
+    : isolatedQoderHome
+      ? {
+          ...perBotInjectEnv,
+          QODER_CONFIG_DIR: sandboxRequested
+            ? canonicalPathNearest(isolatedQoderHome)
+            : isolatedQoderHome,
+        }
+      : perBotInjectEnv;
+  const buildArgsEnvUnset = isolatedAtomcodeHome
+    ? cfg.envUnset?.filter(key => key !== 'ATOMCODE_HOME')
+    : isolatedQoderHome
+      ? cfg.envUnset?.filter(key => key !== 'QODER_CONFIG_DIR')
+      : cfg.envUnset;
   const args = cliAdapter.buildArgs({
     sessionId: effectiveAdapterSessionId,
     resume: effectiveResume,
@@ -45220,12 +45476,8 @@ async function spawnCliBody(
     onResumeTarget: target => { nativeResumeTarget = target; },
     quietResume: codexAutoUpgrade?.stage === 'restoring',
     baseEnv: buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy),
-    env: isolatedAtomcodeHome
-      ? { ...perBotInjectEnv, ATOMCODE_HOME: isolatedAtomcodeHome }
-      : perBotInjectEnv,
-    envUnset: isolatedAtomcodeHome
-      ? cfg.envUnset?.filter(key => key !== 'ATOMCODE_HOME')
-      : cfg.envUnset,
+    env: buildArgsEnv,
+    envUnset: buildArgsEnvUnset,
     extraArgs: cliExtraArgs,
     // Native session fork (Claude --fork-session / codex fork): resume the
     // source transcript but branch into a fresh CLI-minted id. Only on the
@@ -45316,6 +45568,12 @@ async function spawnCliBody(
     const dataDirIdx = args.indexOf('--data-dir');
     if (dataDirIdx === -1 || args[dataDirIdx + 1] !== isolatedAtomcodeHome) {
       throw new Error('[read-isolation] per-bot AtomCode --data-dir diverged from isolated home');
+    }
+  }
+  if (isolatedQoderHome) {
+    const configDirIdx = args.indexOf('--config-dir');
+    if (configDirIdx === -1 || args[configDirIdx + 1] !== isolatedQoderHome) {
+      throw new Error('[read-isolation] per-bot Qoder --config-dir diverged from isolated home');
     }
   }
   if (agyTransport === 'acp') verifyAntigravityTransport({
@@ -45695,6 +45953,29 @@ async function spawnCliBody(
   // adapter flag (and scrubbed at every session boundary, see child-env.ts).
   if (cliAdapter.injectsTurnIdleHook) childEnv.BOTMUX_TURN_IDLE_COMMAND = turnIdleHookCommand();
   else delete childEnv.BOTMUX_TURN_IDLE_COMMAND;
+  // Pi: hold the first submit until the native session_start proof. A fresh
+  // nonce is minted per real CLI process and injected AFTER configurable env,
+  // then scrubbed for every other CLI (oh-my-pi shares the extension). The
+  // gate is created here, before backend.spawn(), and never outlives this
+  // generation. Adopt / warm persistent reattach arm nothing, matching the
+  // existing readyGate convention.
+  piSubmitReadyGate = new PiSubmitReadyGate();
+  piSubmitReadyMarkerStream = null;
+  delete childEnv[PI_SUBMIT_READY_NONCE_ENV];
+  if (shouldArmPiSubmitReadyGate({
+    cliId: cliAdapter.id,
+    adoptMode: cfg.adoptMode === true,
+    willReattachPersistent,
+    backendType: effectiveBackendType,
+  })) {
+    const submitReadyNonce = randomBytes(16).toString('hex');
+    childEnv[PI_SUBMIT_READY_NONCE_ENV] = submitReadyNonce;
+    piSubmitReadyGate.arm(submitReadyNonce);
+    // When Program Status parsing is disabled for this launch, still recognize
+    // ONLY the transient marker; ordinary 7501 reports stay without authority.
+    if (!programStatusStream) piSubmitReadyMarkerStream = new ProgramStatusFramingStream();
+    log('Pi submit-ready gate armed — holding the first prompt until native session_start');
+  }
   // Claude Code statusline 链：botmux 的进程级 --settings 会遮蔽用户自己的 statusLine
   // （单值、不合并），这里按 Claude 的优先级把它找回来，交给 `botmux statusline` 在落盘
   // 后转发。只对真 claude-code 做（seed / relay 不注入 statusLine）。不按 wrapperCli 分流：
@@ -45776,6 +46057,7 @@ async function spawnCliBody(
     };
     if (claudeDataDir) childEnv.CLAUDE_CONFIG_DIR = canonicalizeForSandbox(claudeDataDir); // = <BOT_HOME>/claude
     else if (isolatedAtomcodeHome) childEnv.ATOMCODE_HOME = isolatedAtomcodeHome;
+    else if (isolatedQoderHome) childEnv.QODER_CONFIG_DIR = canonicalizeForSandbox(isolatedQoderHome); // = <BOT_HOME>/qoder
     else childEnv.CODEX_HOME = canonicalizeForSandbox(isolatedCodexHome!);
   }
   applyCodexInstanceEnv(childEnv, cfg.cliInstanceBinding);
@@ -46176,7 +46458,7 @@ async function spawnCliBody(
 
     // Every executable spawned INSIDE the sandbox must be readable: the CLI
     // binary's dir, the daemon's own node (fnm farms under /run land here),
-    // adapter second-stage bins, plus the standalone-codex package tree.
+    // adapter second-stage bins, plus the standalone-codex / qodercli carve-outs.
     // Resolve the adapter's extra exec entries ONCE: the canonicalized snapshot
     // feeds the sandbox grant dirs below, and the same lexical snapshot feeds
     // executableLinks topology reconstruction in prepareDirectSandbox. Calling
@@ -46184,14 +46466,32 @@ async function spawnCliBody(
     // resolvers (e.g. CodeM's per-call shell probe) or a version-manager switch
     // between the two calls (grant A / links B → ENOENT).
     const adapterExtraExecPaths = cliAdapter.sandboxExtraExecPaths?.() ?? [];
+    const qoderIsolationPlan = isolatedQoderHome && isolationBotHome
+      ? resolveQoderSpawnIsolationRoots({
+          botHome: isolationBotHome,
+          hostQoderDir: qoderHostConfigDir ?? hostQoderConfigDir(lexicalHome),
+          defaultHostQoderDir: hostQoderConfigDir(lexicalHome),
+          rawQoderBin: adapterExtraExecPaths[0] ?? cliAdapter.versionCommand?.()?.bin,
+        })
+      : null;
     const execDirs = [cliAdapter.resolvedBin, process.execPath, ...adapterExtraExecPaths]
       .filter((p): p is string => typeof p === 'string' && !!p)
-      .map(p => dirname(canonical(p)));
-    const execCarve = buildCliExecutableReadCarveOuts({
-      homeDir: sandboxHome,
-      cliId: cliAdapter.id,
-      resolvedBin: canonical(cliAdapter.resolvedBin),
-    }).map(canonical);
+      .map(p => dirname(canonical(p)))
+      .filter(dir => {
+        // Under Qoder read isolation, host ~/.qoder (and any symlinked alias) is masked;
+        // only the verified ~/.qoder/bin carve-out (added via qoderIsolationPlan below) may pierce it.
+        const deniedQoderRoots = qoderIsolationPlan?.denyPaths;
+        if (!deniedQoderRoots?.length) return true;
+        return !deniedQoderRoots.some(root => dir === root || dir.startsWith(`${root}/`));
+      });
+    const execCarve = [
+      ...buildCliExecutableReadCarveOuts({
+        homeDir: sandboxHome,
+        cliId: cliAdapter.id,
+        resolvedBin: canonical(cliAdapter.resolvedBin),
+      }).map(canonical),
+      ...(qoderIsolationPlan?.readOnlyCarveOutPaths ?? []),
+    ];
 
     // Seatbelt also needs host-side send: its confined CLI cannot execute the
     // system ps used to acquire feedback send leases, even with bot credentials.
@@ -46280,6 +46580,9 @@ async function spawnCliBody(
     if (isolatedAtomcodeHome && secureAtomcodeHome(isolationBotHome!) !== isolatedAtomcodeHome) {
       throw new Error('[read-isolation] per-bot AtomCode home changed before sandbox setup');
     }
+    if (isolatedQoderHome && secureQoderHome(isolationBotHome!) !== isolatedQoderHome) {
+      throw new Error('[read-isolation] per-bot Qoder home changed before sandbox setup');
+    }
     const atomcodeRehomedRoots = isolatedAtomcodeHome
       ? [
           atomcodeHostSourceDir,
@@ -46348,6 +46651,14 @@ async function spawnCliBody(
     // the child can't see them.
     if (process.platform === 'linux') {
       mandatoryDenyPaths.push(join(canonical(dataDir), 'sandboxes', cfg.sessionId));
+    }
+    if (qoderIsolationPlan?.denyPaths.length) {
+      // Mask host ~/.qoder (and its symlink path if ~/.qoder is itself a symlink)
+      // under both Linux bwrap (--tmpfs + --remount-ro) and macOS Seatbelt so host
+      // .auth/projects/settings.json stay invisible even under broad workingDir=~
+      // grants; only the verified ~/.qoder/bin carve-out (added via execCarve above)
+      // re-opens read-only at a deeper prefix.
+      mandatoryDenyPaths.push(...qoderIsolationPlan.denyPaths);
     }
     if (canonicalManagedSessionsRoot) {
       mandatoryDenyPaths.push(canonicalManagedSessionsRoot);
@@ -46674,6 +46985,13 @@ async function spawnCliBody(
           cliAdapter.claudeDataDir,
           isolatedCodexHome ? `${lexicalHome}/.codex` : undefined,
           ...atomcodeRehomedRoots,
+          ...(isolatedQoderHome
+            ? [
+                qoderHostConfigDir,
+                hostQoderConfigDir(lexicalHome),
+                ...(qoderIsolationPlan?.denyPaths ?? []),
+              ]
+            : []),
         ]
           .filter((r): r is string => !!r)
           .map(expandTildeLexical),
@@ -47976,13 +48294,15 @@ async function spawnCliBody(
       scrubBytedcliBrokerEnv(childEnv, true);
       scrubBytedcliBrokerEnv(perBotInjectEnv);
     }
+    const protectedSpawnEnvKeys = [
+      ...appliedAdapterSpawnEnvKeys,
+      ...(isolatedAtomcodeHome ? ['ATOMCODE_HOME'] : []),
+      ...(isolatedQoderHome ? ['QODER_CONFIG_DIR'] : []),
+    ];
     const spawnEnvPlan = planChildSpawnEnv({
       baseEnv: childEnv,
       botEnv: perBotInjectKeys.length ? perBotInjectEnv : undefined,
-      envUnset: filterAppliedAdapterEnvUnset(
-        cfg.envUnset,
-        isolatedAtomcodeHome ? [...appliedAdapterSpawnEnvKeys, 'ATOMCODE_HOME'] : appliedAdapterSpawnEnvKeys,
-      ),
+      envUnset: filterAppliedAdapterEnvUnset(cfg.envUnset, protectedSpawnEnvKeys),
       scope: dshTuiResumeScope({
         resume: effectiveResume,
         cliId: cliAdapter.id,
@@ -50192,6 +50512,10 @@ async function spawnCliBody(
       notice,
     });
   }));
+  backend.onExternalAuthorizationRequested?.(bindSessionRuntimeCallback((turnId) => {
+    if (backend !== observedBackend || turnId !== currentBotmuxTurnId) return;
+    send({ type: 'external_authorization_requested', turnId });
+  }));
   backend.onTurnActivity?.(bindSessionRuntimeCallback((kind) => {
     if (backend !== observedBackend) return;
     send({
@@ -50568,6 +50892,8 @@ async function spawnCliBody(
   let programStatusFirstPromptHoldLogged = false;
   let programStatusFirstPromptHardTimeoutLogged = false;
   let programStatusFirstPromptHardTimeoutNotified = false;
+  let piSubmitReadyDeadlineScheduled = false;
+  let piSubmitReadyHardTimeoutNotified = false;
   let programStatusFirstPromptRecheckTimer: ReturnType<typeof setTimeout> | null = null;
   // A trust / sign-in / update dialog is waiting for a human. Never force the
   // queue into it (pasted text can even answer it: Grok's trust dialog takes a
@@ -50615,6 +50941,29 @@ async function spawnCliBody(
     if (!awaitingFirstPrompt || backend !== firstPromptBackend || cliSpawnGeneration !== firstPromptGeneration
       || (cliRestartInProgress && !replacementSpawnInProgress)) return;
     if (holdFirstPromptForStartupBlocker(elapsedMs, forced)) return;
+    // The native proof is a one-shot frame. A lost frame must not turn the
+    // queue into permanent silence, but a timeout cannot make an early Enter
+    // safe either: keep the queue and tell the owner how to recover once.
+    if (piSubmitReadyGate.shouldHold()) {
+      const remainingMs = Math.max(0, FIRST_PROMPT_HARD_TIMEOUT_MS - elapsedMs);
+      if (remainingMs > 0 && !piSubmitReadyDeadlineScheduled) {
+        piSubmitReadyDeadlineScheduled = true;
+        const timer = setTimeout(() => releaseFirstPromptTimeout(FIRST_PROMPT_HARD_TIMEOUT_MS, true), remainingMs);
+        timer.unref?.();
+      } else if (remainingMs === 0 && !piSubmitReadyHardTimeoutNotified) {
+        piSubmitReadyHardTimeoutNotified = true;
+        const head = pendingMessages[0];
+        const turnId = head?.turnId ?? currentBotmuxTurnId;
+        const dispatchAttempt = head?.turnId !== undefined ? head.dispatchAttempt : currentBotmuxDispatchAttempt;
+        log('WARN Pi native submit-ready proof did not arrive before the startup deadline; preserving queued input');
+        send({
+          type: 'user_notify', turnId,
+          ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+          message: 'Pi 尚未收到原生启动就绪确认；待投递消息仍保留在队列中，未进行盲目提交。请检查 Web 终端的启动状态；若终端已正常可用，可重启会话恢复投递，不要重复发送原任务。',
+        });
+      }
+      return;
+    }
     // A timeout can recover missing prompt evidence, never contradict explicit
     // loading evidence. Keep the queue/startup flag; the loaded frame re-drives
     // normal idle detection and flushes it without replaying a pasted draft.
@@ -50975,6 +51324,10 @@ function killCli(opts: {
   // remaining cleanup is synchronous today, but generation ownership must not
   // depend on that implementation detail.
   cliSpawnGeneration++;
+  // A killed generation's submit-ready nonce must never release a replacement's
+  // first prompt; the next spawn minting its own nonce re-arms from scratch.
+  piSubmitReadyGate = new PiSubmitReadyGate();
+  piSubmitReadyMarkerStream = null;
   // A TRAE start that reserved the shared-cache domain but has not exec'd yet
   // must not leave a permanent `starting` occupancy behind.
   stopTraexLeaseHeartbeat();
@@ -51264,6 +51617,11 @@ async function restartCliProcess(
   // Invalidate queued/deferred callbacks before async teardown begins. Waiting
   // until killCli/spawnCli would leave a window where an old timer can mutate
   // the next durable attempt while destroySession is still awaiting.
+  // Mint the stable restart-episode token BEFORE the spawn counter bumps:
+  // cliSpawnGeneration increments again during kill/spawn, but every IPC of
+  // this begin→ready/settled sequence must share the same episode identity.
+  const restartEpisode = ++restartEpisodeSeq;
+  activeRestartEpisode = restartEpisode;
   cliSpawnGeneration += 1;
   failPendingAtomcodeControlRequests('unavailable');
   // Authorization is always generation-scoped: an unrelated later restart drops it.
@@ -51294,6 +51652,11 @@ async function restartCliProcess(
   // old backend's terminal attribution.
   revokeManagedTurnOriginForRestart();
   log(`Restart requested (${reason})`);
+  // The Node worker stays alive and no claude_exit/worker-exit reaches the
+  // daemon for this in-worker CLI restart; notify it so stale auto-compact
+  // arms are torn down by the unchanged daemon generation. Inline
+  // process.send keeps AST-extracted restartCliProcess harnesses self-contained.
+  try { process.send?.({ type: 'cli_restart_begin', reason: `cli_restart:${reason}`, episode: restartEpisode }); } catch { /* IPC unavailable */ }
   // Tier-2 guard: 2nd consecutive in-worker restart forces FRESH. Tier-1
   // adapter probing is still re-run on every spawn. skipRestartBudget（角色
   // 切换的 cwd-move respawn）不计入：那是用户主动迁移不是崩溃恢复，计进去

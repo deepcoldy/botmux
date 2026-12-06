@@ -204,7 +204,13 @@ describe('unified durable auxiliary retention GC', () => {
   it('returns supported=false cleanly when store does not implement deleteAuxiliaryState', async () => {
     let nowMs = 1_000_000;
     const { baseStore } = createDeletableTestStore(() => nowMs);
-    const gc = createDurableAuxiliaryGc({ store: baseStore, ownerId: 'gc-a', now: () => nowMs });
+    // #4316 lands the real SQLite `deleteAuxiliaryState` primitive on baseStore;
+    // this case must still cover the capability-missing path (legacy store/provider),
+    // so shadow the method explicitly instead of relying on the raw store lacking it.
+    const legacyStore = Object.assign(Object.create(Object.getPrototypeOf(baseStore)), baseStore, {
+      deleteAuxiliaryState: undefined,
+    }) as SqliteDurableCoordinationStore;
+    const gc = createDurableAuxiliaryGc({ store: legacyStore, ownerId: 'gc-a', now: () => nowMs });
     const res = await gc.sweepOnce();
     expect(res.supported).toBe(false);
     expect(res.deleted).toBe(0);

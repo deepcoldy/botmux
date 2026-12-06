@@ -43,8 +43,13 @@ export function shouldWriteNow(state: {
   startupComplete?: boolean;
   /** A stale Codex App runner must not receive normal or type-ahead input. */
   holdForRunnerReload?: boolean;
+  /** Pi's native session_start submit-ready proof has not arrived yet: its
+   *  editor exists, but handleStartupSubmit() would restore the text instead of
+   *  submitting it (see adapters/cli/pi-submit-ready.ts). */
+  holdForPiSubmitReady?: boolean;
 }): boolean {
   if (state.holdForRunnerReload) return false;
+  if (state.holdForPiSubmitReady) return false;
   if (state.isPromptReady || state.isFlushing) return true;
   // Type-ahead is only safe after the TUI has booted at least once.
   return state.supportsTypeAhead && (!state.awaitingFirstPrompt || state.startupComplete === true);
