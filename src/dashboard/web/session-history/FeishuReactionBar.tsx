@@ -121,27 +121,53 @@ function applyCountDelta(
 }
 
 /**
- * One in-flight (or accepted-but-not-yet-reconciled) optimistic mutation.
- * The rendered list is always `authoritative + overlay`; authoritative state
- * may be replaced by hydration while the request is pending, and the overlay
- * is re-applied on top of the newest authoritative list. On failure the
- * overlay is discarded so the UI settles to the latest authoritative list
- * instead of arithmetically rolling back a mixed array.
+ * A single optimistic mutation. Pending patches render on top of the latest
+ * authoritative list and are simply discarded on failure. Once accepted, the
+ * exact server-confirmed view is held and further mutations stay locked until
+ * a hydration snapshot crosses the operation's original count boundary.
  */
-interface PendingOverlay {
+interface OverlayBase {
   emojiType: string;
   action: 'add' | 'remove';
   operator: ReactionOperator;
   mode: 'operator' | 'count';
-  /** pending = request in flight; accepted = server accepted, waiting for the next authoritative hydration. */
-  phase: 'pending' | 'accepted';
+  /** Count in the authoritative list immediately before this operation started. */
+  baseCount: number;
 }
+
+interface PendingOverlay extends OverlayBase {
+  phase: 'pending';
+}
+
+interface AcceptedOverlay extends OverlayBase {
+  phase: 'accepted';
+  /** Exact view confirmed by the server, retained while stale snapshots arrive. */
+  acceptedView: HistoryReaction[];
+}
+
+type ReactionOverlay = PendingOverlay | AcceptedOverlay;
 
 function applyOverlayPatch(base: readonly HistoryReaction[], overlay: PendingOverlay): HistoryReaction[] {
   if (overlay.mode === 'count') {
     return applyCountDelta(base, overlay.emojiType, overlay.action === 'add' ? 1 : -1, overlay.operator);
   }
   return applyReactionAction(base, overlay.emojiType, overlay.operator, overlay.action);
+}
+
+function reactionCount(list: readonly HistoryReaction[], emojiType: string): number {
+  return list.find(reaction => reaction.emojiType === emojiType)?.count ?? 0;
+}
+
+function acceptedSnapshotCovers(
+  authoritative: readonly HistoryReaction[],
+  overlay: AcceptedOverlay,
+): boolean {
+  const count = reactionCount(authoritative, overlay.emojiType);
+  // A single snapshot can predate the operation. Only a count crossing the
+  // original boundary proves that this accepted operation has been reconciled.
+  return overlay.action === 'add'
+    ? count >= overlay.baseCount + 1
+    : count <= Math.max(0, overlay.baseCount - 1);
 }
 
 export function FeishuReactionBar(props: {
@@ -166,9 +192,9 @@ export function FeishuReactionBar(props: {
   // undefined means "not hydrated yet" and must not replace a known list.
   const [authoritative, setAuthoritative] = useState<HistoryReaction[]>(() => [...(props.reactions ?? [])]);
   const authoritativeRef = useRef<HistoryReaction[]>(authoritative);
-  const [overlay, setOverlay] = useState<PendingOverlay | null>(null);
-  const overlayRef = useRef<PendingOverlay | null>(null);
-  const updateOverlay = (next: PendingOverlay | null): void => {
+  const [overlay, setOverlay] = useState<ReactionOverlay | null>(null);
+  const overlayRef = useRef<ReactionOverlay | null>(null);
+  const updateOverlay = (next: ReactionOverlay | null): void => {
     overlayRef.current = next;
     setOverlay(next);
   };
@@ -192,10 +218,14 @@ export function FeishuReactionBar(props: {
     const next = [...props.reactions];
     authoritativeRef.current = next;
     setAuthoritative(next);
-    // An accepted overlay (request succeeded) is reconciled by the next
-    // authoritative snapshot; a still-pending overlay survives hydration and
-    // is re-applied on top of the newest authoritative list.
-    if (overlayRef.current?.phase === 'accepted') updateOverlay(null);
+    // A still-pending overlay survives hydration and is re-applied on top of
+    // the newest authoritative list. An accepted overlay is cleared only by a
+    // snapshot that crosses its original count boundary; a stale snapshot keeps
+    // the exact server-accepted view and leaves the controls temporarily locked.
+    const currentOverlay = overlayRef.current;
+    if (currentOverlay?.phase === 'accepted' && acceptedSnapshotCovers(next, currentOverlay)) {
+      updateOverlay(null);
+    }
     // NOTE: selfAddedEmojis is intentionally not pruned from a single hydrated
     // array. A refresh right after our add can still return a stale empty /
     // partial snapshot due to IM read-after-write lag; markers clear on
@@ -223,7 +253,7 @@ export function FeishuReactionBar(props: {
   }, []);
 
   const handleReaction = async (emojiType: string): Promise<void> => {
-    if (!canReact || pendingRef.current || !props.sessionId || !props.messageId || !props.bridge) return;
+    if (!canReact || pendingRef.current || overlayRef.current || !props.sessionId || !props.messageId || !props.bridge) return;
     const bridge = props.bridge;
     const trustedOuId = reactionOperatorOpenId(bridge);
     const operator = {
@@ -256,11 +286,19 @@ export function FeishuReactionBar(props: {
     // The non-ou enhanced round patches by count delta so the optimistic update
     // stays correct across authoritative hydration replacing synthetic operators.
     const mode: PendingOverlay['mode'] = enhancedReact && trustedOuId === null ? 'count' : 'operator';
+    const pendingOverlay: PendingOverlay = {
+      emojiType,
+      action,
+      operator,
+      mode,
+      baseCount: reactionCount(base, emojiType),
+      phase: 'pending',
+    };
     const seq = ++requestSeqRef.current;
     pendingRef.current = emojiType;
     setPendingEmoji(emojiType);
     setErrorText(null);
-    updateOverlay({ emojiType, action, operator, mode, phase: 'pending' });
+    updateOverlay(pendingOverlay);
 
     try {
       const response = await fetch(`/api/sessions/${encodeURIComponent(props.sessionId)}/react-as-user`, {
@@ -288,9 +326,14 @@ export function FeishuReactionBar(props: {
         setAuthoritative(next);
         updateOverlay(null);
       } else {
-        // Keep the accepted optimistic overlay until the next authoritative
-        // hydration reconciles it (avoids a count snap-back before refresh).
-        updateOverlay({ emojiType, action, operator, mode, phase: 'accepted' });
+        // Preserve the exact accepted view while stale snapshots arrive. No
+        // further mutation starts until a snapshot crosses baseCount ± 1.
+        const accepted: AcceptedOverlay = {
+          ...pendingOverlay,
+          phase: 'accepted',
+          acceptedView: applyOverlayPatch(authoritativeRef.current, pendingOverlay),
+        };
+        updateOverlay(acceptedSnapshotCovers(authoritativeRef.current, accepted) ? null : accepted);
       }
       if (enhancedReact && trustedOuId === null) {
         // Arm/disarm the component-local toggle round for the non-ou identity.
@@ -314,7 +357,12 @@ export function FeishuReactionBar(props: {
     }
   };
 
-  const list = overlay ? applyOverlayPatch(authoritative, overlay) : authoritative;
+  const list = overlay
+    ? overlay.phase === 'accepted'
+      ? overlay.acceptedView
+      : applyOverlayPatch(authoritative, overlay)
+    : authoritative;
+  const awaitingAcceptedHydration = overlay?.phase === 'accepted';
   if (!canReact) {
     if (!list || list.length === 0) return null;
     return (
@@ -357,7 +405,7 @@ export function FeishuReactionBar(props: {
           ? `已添加 ${emojiType} 表情回复，当前桥接不支持取消${count !== undefined ? `，当前 ${count} 次` : ''}`
           : `${own ? '移除' : '添加'} ${emojiType} 表情回复${count !== undefined ? `，当前 ${count} 次` : ''}`}
         aria-pressed={own}
-        disabled={pendingEmoji !== null || removeUnsupported}
+        disabled={pendingEmoji !== null || awaitingAcceptedHydration || removeUnsupported}
         title={removeUnsupported ? `${emojiType}：当前桥接不支持取消` : `${emojiType}${count !== undefined ? ` × ${count}` : ''}`}
         onClick={() => void handleReaction(emojiType)}
       >
@@ -389,7 +437,7 @@ export function FeishuReactionBar(props: {
           className="fh-reaction-tool"
           aria-label="添加表情回复"
           aria-expanded={paletteOpen}
-          disabled={pendingEmoji !== null}
+          disabled={pendingEmoji !== null || awaitingAcceptedHydration}
           onClick={() => setPaletteOpen(open => !open)}
         >
           <span aria-hidden="true">☺</span>
