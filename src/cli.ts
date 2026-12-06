@@ -185,7 +185,7 @@ import {
 } from './setup/owner-identity.js';
 import { interactiveSelect, pickChoice, pickCliSelection } from './setup/interactive-select.js';
 import { buildPreset, serializePreset, presetFilename } from './setup/agent-preset.js';
-import { importScopeManifestForBrand, scopeImportFileNameForBrand } from './utils/lark-scope-catalog.js';
+import { scopeImportFileNameForBrand, writeScopeImportFile } from './utils/lark-scope-catalog.js';
 import type { CliId } from './adapters/cli/types.js';
 import { validateCliLaunchModeConfig, type CliLaunchMode } from './core/cli-launch-mode.js';
 import type { CodexAppDispatchLedgerEntry } from './types.js';
@@ -915,9 +915,7 @@ function botBrand(b: any): Brand {
  * Returns: 写出的 JSON 文件绝对路径.
  */
 function writeScopesJsonToConfigDir(brand: Brand = 'feishu'): string {
-  const destPath = join(CONFIG_DIR, scopeImportFileNameForBrand(brand));
-  writeFileSync(destPath, `${JSON.stringify(importScopeManifestForBrand(brand), null, 2)}\n`);
-  return destPath;
+  return writeScopeImportFile(brand, CONFIG_DIR);
 }
 
 function printCopyHint(filePath: string): void {
