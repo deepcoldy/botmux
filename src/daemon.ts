@@ -7738,7 +7738,15 @@ function autoCompactSnapshot(ds: DaemonSession): AutoCompactEligibilitySnapshot 
     idle: ds.lastScreenStatus === 'idle',
     streamCardSettled: !ds.streamCardPending,
     transferring: isSessionTransferring(ds),
-    protectedMutation: hasProtectedSessionMutationOwnership(ds),
+    // A quota fallback switch owns the session through its commit point (the
+    // held terminal is settled and the old CLI is retired before the
+    // continuation forks). The idle auto-compact arm must not fire /compact
+    // into that window and compete with the switch. Kept out of
+    // hasProtectedSessionMutationOwnership so planSwitch's own pre-switch
+    // protection check (quota-fallback-chain-switch.ts) is unaffected;
+    // protected_mutation is a transient blocker and gets the bounded recheck.
+    protectedMutation: hasProtectedSessionMutationOwnership(ds)
+      || ds.quotaFallbackChainSwitching === true,
     pendingTurns: hasPendingSessionTurns(ds.session.sessionId),
     pendingPrompt: !!ds.pendingPrompt,
     pendingRawInput: !!ds.pendingRawInput,
@@ -7762,6 +7770,10 @@ function autoCompactSnapshot(ds: DaemonSession): AutoCompactEligibilitySnapshot 
       && resolvePassthroughCommands(ds.larkAppId, effectiveCliId).has('/compact'),
   };
 }
+
+// Test seam: the fire-time snapshot mapping is the wiring under test for
+// maintenance-arm gates (e.g. quota fallback switch protection).
+export const __testOnly_autoCompactSnapshot = autoCompactSnapshot;
 
 function observeAutoCompact(ds: DaemonSession, status: string): void {
   reconcileAutoCompactAwaySummaryDeferral(ds, autoCompactCoordinator, ds.session.sessionId);
