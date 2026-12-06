@@ -717,6 +717,7 @@ import { CODEX_APP_BTW_WORKER_TIMEOUT_MS, validCodexAppSideQuestion, type CodexA
 import { normalizeCodexAppCotMarker } from './services/codex-app-cot.js';
 import { normalizeDshCotMarker } from './services/dsh-cot.js';
 import { normalizeAtomcodeCotMarker } from './services/atomcode-cot.js';
+import { normalizeQoderCotMarker } from './services/qoder-cot.js';
 import { t, setDefaultLocale } from './i18n/index.js';
 import { registerPromptOverrideResolver } from './skills/effective-builtins.js';
 import { TerminalRenderer } from './utils/terminal-renderer.js';
@@ -19560,6 +19561,10 @@ function deferClaudePtyReadyWhileStarting(expectedWrite?: CurrentClaudePtyStartE
         return;
       }
       releaseActiveTurnAuthority('claude_pty_start_timeout', { turnId: head.turnId });
+      // The bounded start wait has ended. Release the detector's folded
+      // predecessor hold so a later child closure or root terminal takes the
+      // normal publish path instead of staying suppressed with no timer.
+      detector.releasePredecessorHold();
     }
     if (busy) return;
     if (ptyOutputGeneration.isCurrent(outputGeneration) && noInterveningInput) {
@@ -19569,6 +19574,11 @@ function deferClaudePtyReadyWhileStarting(expectedWrite?: CurrentClaudePtyStartE
       // A repaint may have invalidated the saved edge. Rediscover readiness
       // from the new viewport and let quiescence/busy detection decide again.
       detector.feed(screen);
+      // In OSC 7501 authority mode feed() only tracks the heuristic tail and
+      // never emits an idle edge. When no intervening input superseded this
+      // write, the bounded recheck is the designated takeover for a folded
+      // predecessor hold: settle through the normal idle path.
+      if (noInterveningInput && detector.programStatusActive()) detector.fireIdle();
     }
   }
 }
@@ -32142,8 +32152,10 @@ async function handleTrustedCodexAppMarker(
   }
 
   if (kind === 'cot') {
-    if (lastInitConfig?.cliId === 'atomcode') {
-      const marker = normalizeAtomcodeCotMarker(lastInitConfig.cliId, payload);
+    if (lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli') {
+      const marker = lastInitConfig.cliId === 'qodercli'
+        ? normalizeQoderCotMarker(lastInitConfig.cliId, payload)
+        : normalizeAtomcodeCotMarker(lastInitConfig.cliId, payload);
       if (!marker) {
         log(`${cliName()} dropped untrusted or malformed cot control marker`);
         return true;
@@ -32706,9 +32718,9 @@ async function handleTrustedCodexAppMarker(
         return false;
       }
       if (finalContent && !suppressDelivery && outcome.status !== 'cancelled') {
-      // Drain AtomCode's throttled CoT buffer before final_output so short turns still
-      // land completed tool results and reasoning on the reply card before it settles.
-      if (lastInitConfig?.cliId === 'atomcode'
+      // Drain AtomCode / Qoder CLI's throttled CoT buffer before final_output so short
+      // turns still land completed tool results and reasoning on the reply card before it settles.
+      if ((lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli')
         && typeof flushThinkingUpdate === 'function'
         && typeof thinkingTurn !== 'undefined'
         && thinkingTurn?.turnId === turnId
