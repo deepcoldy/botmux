@@ -5,7 +5,7 @@ import { resolveLocalSandboxMode } from '../adapters/backend/sandbox.js';
 import { botHomePath, qoderReadIsolationRedirectSupported, shouldRedirectCliData } from '../adapters/cli/read-isolation.js';
 import { qoderConfigDir } from '../adapters/cli/qodercli.js';
 import { config } from '../config.js';
-import { assistantUserHome, isValidAssistantOpenId } from '../core/assistant-mode.js';
+import { assistantUserHome, isValidAssistantOpenId, type NextForkLaunchFacts } from '../core/assistant-mode.js';
 import type { DaemonSession } from '../core/types.js';
 import { isolatedQoderConfigDir } from './qoder-isolated-home.js';
 import {
@@ -70,8 +70,12 @@ function isDirectoryNoFollow(path: string): boolean {
  * symlink or non-directory. Missing (`ENOENT`) segments are allowed because a
  * session may be closed before creating its leaf directory; any existing
  * symlink or non-directory fails closed.
+ *
+ * Exported for the `/adopt` resume-import preflight (`isIsolatedResumeImportTargetUnavailable`),
+ * which must apply the same chain gate as `qoderLocalResumeConfigDirForSession`
+ * and the worker's `secureQoderHome` before accepting an isolated target.
  */
-function isSafeUntrustedDirChain(paths: readonly string[]): boolean {
+export function isSafeUntrustedDirChain(paths: readonly string[]): boolean {
   for (const p of paths) {
     try {
       const st = lstatSync(p);
@@ -155,7 +159,7 @@ function assistantBotHomeQoderDir(
   }
 }
 
-function buildUntrustedChainForIsolatedDir(
+export function buildUntrustedChainForIsolatedDir(
   resolvedIsolated: string,
   larkAppId: string | undefined,
   assistantOwnerOpenId: string | undefined,
@@ -236,6 +240,8 @@ export function isolatedQoderHomeForSession(input: {
   /** Live bot fallback used only when neither launch nor session froze a wrapper. */
   botWrapperCli?: string;
   sessionDataDir?: string;
+  /** Authoritative next-fork fields for `/adopt` preflight; absent keeps local-resume semantics. */
+  launchFacts?: NextForkLaunchFacts;
   /** Test seam for the machine-wide BOTMUX_SANDBOX override. */
   envSandbox?: string;
 }): string | undefined {
@@ -246,7 +252,9 @@ export function isolatedQoderHomeForSession(input: {
   const binding = session.cliInstanceBinding ?? initConfig?.cliInstanceBinding;
   if (binding && binding.source !== 'legacy') return undefined;
 
-  const assistantOwner = session.assistantOwnerOpenId ?? initConfig?.assistantOwnerOpenId;
+  const assistantOwner = input.launchFacts
+    ? input.launchFacts.assistantOwnerOpenId
+    : session.assistantOwnerOpenId ?? initConfig?.assistantOwnerOpenId;
   if (assistantOwner !== undefined && !isValidAssistantOpenId(assistantOwner)) return undefined;
 
   const backendType = initConfig?.backendType ?? session.backendType ?? 'pty';
@@ -254,11 +262,14 @@ export function isolatedQoderHomeForSession(input: {
     ?? (session.sandbox === true || session.sandbox === 'oncall' || session.sandbox === 'scratch'
       ? session.sandbox
       : undefined);
-  const wrapperCli = initConfig?.wrapperCli ?? session.wrapperCli ?? input.botWrapperCli;
-  // Respect an explicit `readIsolation: false` on initConfig over live bot config.
-  const effectiveReadIsolation = initConfig?.readIsolation !== undefined
-    ? initConfig.readIsolation === true
-    : input.botReadIsolation === true;
+  const wrapperCli = input.launchFacts
+    ? input.launchFacts.wrapperCli
+    : initConfig?.wrapperCli ?? session.wrapperCli ?? input.botWrapperCli;
+  const effectiveReadIsolation = input.launchFacts
+    ? input.launchFacts.readIsolation
+    : initConfig?.readIsolation !== undefined
+      ? initConfig.readIsolation === true
+      : input.botReadIsolation === true;
   if (!qoderCliDataRedirectedForLaunch({
     cliId,
     backendType,

@@ -373,6 +373,7 @@ import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import { cliSelectionSnapshot } from '../src/core/cli-selection-snapshot.js';
 import { runtimeInstallationKey } from '../src/adapters/cli/runtime.js';
+import { qoderProjectSlug } from '../src/services/qoder-sessions.js';
 
 // 上面那些钩子和配置都按 homedir() 落盘：HOME 不在本文件的测试围栏内就拒绝加载，一个文件都不写。
 if (!isInsideDir(homedir(), process.env.__TEST_DATA_DIR_FENCE)) {
@@ -2713,6 +2714,256 @@ describe('host memory pressure worker admission', () => {
 
     expect(forkMock).toHaveBeenCalledTimes(1);
     expect(admissions).toEqual(['accepted']);
+  });
+
+  it.skipIf(process.platform !== 'linux').each([
+    { allowed: false, expectedForks: 0, expectedStarted: false, expectedAdmission: 'rejected' },
+    { allowed: true, expectedForks: 1, expectedStarted: true, expectedAdmission: 'accepted' },
+  ])('runs the durable resume-import preflight at the prepared-fork boundary (allowed=$allowed)', ({
+    allowed, expectedForks, expectedStarted, expectedAdmission,
+  }) => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-final-import-preflight-'));
+    const previousDataDir = process.env.SESSION_DATA_DIR;
+    const targetId = allowed ? 'isolated-resume-target' : 'missing-resume-target';
+    try {
+      process.env.SESSION_DATA_DIR = join(root, 'data');
+      vi.mocked(getBot).mockImplementation(() => defaultBot({
+        cliId: 'qodercli', wrapperCli: undefined, readIsolation: true,
+      }));
+      const ds = makeDs();
+      ds.session.cliId = 'qodercli';
+      ds.session.pendingSharedResumeImport = targetId;
+      ds.session.pendingSharedResumeImportPrevious = {
+        workingDir: REPO, title: 'Start Test', hasHistory: false,
+      };
+      ds.initConfig = { cliId: 'qodercli', readIsolation: true, backendType: 'pty' } as any;
+      if (allowed) {
+        const projectDir = join(root, 'bots', 'app_test', 'qoder', 'projects', qoderProjectSlug(REPO));
+        mkdirSync(projectDir, { recursive: true });
+        writeFileSync(join(projectDir, `${targetId}.jsonl`),
+          `${JSON.stringify({ type: 'workspace-directories', directories: [REPO] })}\n`
+          + `${JSON.stringify({ type: 'user', cwd: REPO, message: { role: 'user', content: 'resume' } })}\n`);
+      }
+      const admissions: string[] = [];
+
+      expect(forkWorker(ds, '', true, {
+        onAdmission: admission => admissions.push(admission),
+      })).toBe(expectedStarted);
+
+      expect(forkMock).toHaveBeenCalledTimes(expectedForks);
+      expect(admissions).toEqual([expectedAdmission]);
+    } finally {
+      if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = previousDataDir;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux').each([
+    { allowed: false, expectedAdmission: 'rejected' },
+    { allowed: true, expectedAdmission: 'accepted' },
+  ])('settles a durable resume import without an admission callback ($expectedAdmission)', async ({ allowed, expectedAdmission }) => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-durable-import-settlement-'));
+    const previousDataDir = process.env.SESSION_DATA_DIR;
+    const targetId = allowed ? 'durable-resume-target' : 'durable-missing-target';
+    const sessionReply = vi.fn(async () => 'om_reply');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1 });
+    try {
+      process.env.SESSION_DATA_DIR = join(root, 'data');
+      vi.mocked(getBot).mockImplementation(() => defaultBot({
+        cliId: 'qodercli', wrapperCli: undefined, readIsolation: true,
+      }));
+      const ds = makeDs({ hasHistory: true });
+      ds.session.cliId = 'qodercli';
+      ds.session.cliSessionId = targetId;
+      ds.session.title = 'Imported target';
+      ds.session.projectRouteRevision = 8;
+      ds.session.projectImportSource = 'resume_import';
+      ds.session.pendingSharedResumeImport = targetId;
+      ds.session.pendingSharedResumeImportPrevious = {
+        workingDir: REPO,
+        cliSessionId: 'previous-cli',
+        title: 'Original session',
+        projectRouteRevision: 4,
+        hasHistory: false,
+      };
+      ds.initConfig = { cliId: 'qodercli', readIsolation: true, backendType: 'pty' } as any;
+      if (allowed) {
+        const projectDir = join(root, 'bots', 'app_test', 'qoder', 'projects', qoderProjectSlug(REPO));
+        mkdirSync(projectDir, { recursive: true });
+        writeFileSync(join(projectDir, `${targetId}.jsonl`),
+          `${JSON.stringify({ type: 'workspace-directories', directories: [REPO] })}\n`
+          + `${JSON.stringify({ type: 'user', cwd: REPO, message: { role: 'user', content: 'resume' } })}\n`);
+      }
+
+      expect(forkWorker(ds, '', true)).toBe(allowed);
+      await vi.waitFor(() => expect(sessionReply).toHaveBeenCalled());
+
+      if (expectedAdmission === 'accepted') {
+        expect(ds.session.cliSessionId).toBe(targetId);
+        expect(ds.session.pendingSharedResumeImportPrevious).toBeUndefined();
+        expect(sessionReply.mock.calls.at(-1)?.[1]).toBe(tr('cmd.adopt.resume_success', {
+          cliName: 'Codex', project: REPO.split('/').pop(), title: 'Imported target',
+        }, botLocale(getBot(ds.larkAppId).config)));
+
+        // A later import on the same ds is a new transaction, not a duplicate.
+        const secondId = 'durable-second-target';
+        const secondProjectDir = join(root, 'bots', 'app_test', 'qoder', 'projects', qoderProjectSlug(REPO));
+        writeFileSync(join(secondProjectDir, `${secondId}.jsonl`),
+          `${JSON.stringify({ type: 'workspace-directories', directories: [REPO] })}\n`
+          + `${JSON.stringify({ type: 'user', cwd: REPO, message: { role: 'user', content: 'second' } })}\n`);
+        ds.session.cliSessionId = secondId;
+        ds.session.title = 'Second target';
+        ds.session.pendingSharedResumeImport = secondId;
+        ds.session.pendingSharedResumeImportPrevious = {
+          workingDir: REPO, cliSessionId: targetId, title: 'Imported target', hasHistory: true,
+        };
+        expect(forkWorker(ds, '', true)).toBe(true);
+        await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(2));
+        expect(ds.session.pendingSharedResumeImportPrevious).toBeUndefined();
+      } else {
+        expect(ds.session.cliSessionId).toBe('previous-cli');
+        expect(ds.session.title).toBe('Original session');
+        expect(ds.session.projectRouteRevision).toBe(4);
+        expect(ds.session.pendingSharedResumeImport).toBeUndefined();
+        expect(ds.session.pendingSharedResumeImportPrevious).toBeUndefined();
+        expect(ds.hasHistory).toBe(false);
+        expect('hasHistory' in ds.session).toBe(false);
+        expect(sessionReply.mock.calls.at(-1)?.[1]).toBe(tr('cmd.adopt.resume_start_failed', {
+          cliName: 'Codex',
+        }, botLocale(getBot(ds.larkAppId).config)));
+      }
+    } finally {
+      if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = previousDataDir;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')(
+    'uses the live config at the actual deferred launch when revalidating a durable resume import',
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), 'botmux-deferred-durable-import-'));
+      const previousDataDir = process.env.SESSION_DATA_DIR;
+      const targetId = 'shared-resume-target';
+      const ownerOpenId = 'ou_0123456789abcdef0123456789abcdef';
+      const ds = makeDs({ hasHistory: true });
+      ds.session.cliId = 'qodercli';
+      ds.session.assistantOwnerOpenId = ownerOpenId;
+      ds.session.pendingSharedResumeImport = targetId;
+      ds.session.pendingSharedResumeImportPrevious = {
+        workingDir: REPO, title: 'Start Test', hasHistory: true,
+      };
+      ds.initConfig = { cliId: 'qodercli', readIsolation: true, backendType: 'pty' } as any;
+      const projectDir = join(root, 'bots', 'app_test', 'qoder', 'projects', qoderProjectSlug(REPO));
+      mkdirSync(projectDir, { recursive: true });
+      writeFileSync(join(projectDir, `${targetId}.jsonl`),
+        `${JSON.stringify({ type: 'workspace-directories', directories: [REPO] })}\n`
+        + `${JSON.stringify({ type: 'user', cwd: REPO, message: { role: 'user', content: 'resume' } })}\n`);
+      process.env.SESSION_DATA_DIR = join(root, 'data');
+      setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+      let liveAssistantMode = false;
+      vi.mocked(getBot).mockImplementation(() => defaultBot({
+        cliId: 'qodercli', wrapperCli: undefined, readIsolation: true, assistantMode: liveAssistantMode,
+      }));
+      acquireDeviceIsolationFreeze({
+        nonce: 'n'.repeat(32),
+        inventoryGeneration: 'g1',
+        leaseIdFactory: () => 'lease-1',
+      });
+      const admissions: string[] = [];
+      try {
+        expect(forkWorker(ds, '', { resume: true, turnId: 'om_deferred_import' }, {
+          onAdmission: admission => admissions.push(admission),
+        })).toBe(true);
+        expect(admissions).toEqual(['deferred']);
+
+        liveAssistantMode = true;
+        releaseDeviceIsolationFreeze({ nonce: 'n'.repeat(32), leaseId: 'lease-1' });
+        await vi.waitFor(() => expect(admissions).toContain('rejected'));
+
+        expect(forkMock).not.toHaveBeenCalled();
+      } finally {
+        setActiveSessionsRegistry(undefined);
+        resetDeviceIsolationActivationForTest();
+        if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+        else process.env.SESSION_DATA_DIR = previousDataDir;
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux').each([
+    { allowed: false },
+    { allowed: true },
+  ])('settles a deferred durable import without a callback (allowed=$allowed)', async ({ allowed }) => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-deferred-no-callback-import-'));
+    const previousDataDir = process.env.SESSION_DATA_DIR;
+    const targetId = allowed ? 'deferred-no-callback-target' : 'deferred-no-callback-missing';
+    const sessionReply = vi.fn(async () => 'om_reply');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1 });
+    const ds = makeDs({ hasHistory: true });
+    ds.session.cliId = 'qodercli';
+    ds.session.cliSessionId = targetId;
+    ds.session.title = 'Deferred target';
+    ds.session.projectRouteRevision = 8;
+    ds.session.projectImportSource = 'resume_import';
+    ds.session.pendingSharedResumeImport = targetId;
+    ds.session.pendingSharedResumeImportPrevious = {
+      workingDir: REPO,
+      cliSessionId: 'previous-cli',
+      title: 'Original session',
+      projectRouteRevision: 4,
+      hasHistory: false,
+    };
+    ds.initConfig = { cliId: 'qodercli', readIsolation: true, backendType: 'pty' } as any;
+    try {
+      process.env.SESSION_DATA_DIR = join(root, 'data');
+      vi.mocked(getBot).mockImplementation(() => defaultBot({
+        cliId: 'qodercli', wrapperCli: undefined, readIsolation: true,
+      }));
+      if (allowed) {
+        const projectDir = join(root, 'bots', 'app_test', 'qoder', 'projects', qoderProjectSlug(REPO));
+        mkdirSync(projectDir, { recursive: true });
+        writeFileSync(join(projectDir, `${targetId}.jsonl`),
+          `${JSON.stringify({ type: 'workspace-directories', directories: [REPO] })}\n`
+          + `${JSON.stringify({ type: 'user', cwd: REPO, message: { role: 'user', content: 'resume' } })}\n`);
+      }
+      setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+      acquireDeviceIsolationFreeze({
+        nonce: 'n'.repeat(32),
+        inventoryGeneration: 'g1',
+        leaseIdFactory: () => 'lease-1',
+      });
+
+      expect(forkWorker(ds, '', { resume: true, turnId: 'om_deferred_no_callback' })).toBe(true);
+      releaseDeviceIsolationFreeze({ nonce: 'n'.repeat(32), leaseId: 'lease-1' });
+      await vi.waitFor(() => expect(sessionReply).toHaveBeenCalled());
+
+      expect(forkMock).toHaveBeenCalledTimes(allowed ? 1 : 0);
+      expect(ds.session.pendingSharedResumeImportPrevious).toBeUndefined();
+      if (allowed) {
+        expect(ds.session.cliSessionId).toBe(targetId);
+        expect(sessionReply.mock.calls.at(-1)?.[1]).toBe(tr('cmd.adopt.resume_success', {
+          cliName: 'Codex', project: REPO.split('/').pop(), title: 'Deferred target',
+        }, botLocale(getBot(ds.larkAppId).config)));
+      } else {
+        expect(ds.session.cliSessionId).toBe('previous-cli');
+        expect(ds.session.title).toBe('Original session');
+        expect(ds.session.projectRouteRevision).toBe(4);
+        expect(ds.session.pendingSharedResumeImport).toBeUndefined();
+        expect(ds.hasHistory).toBe(false);
+        expect(sessionReply.mock.calls.at(-1)?.[1]).toBe(tr('cmd.adopt.resume_start_failed', {
+          cliName: 'Codex',
+        }, botLocale(getBot(ds.larkAppId).config)));
+      }
+    } finally {
+      setActiveSessionsRegistry(undefined);
+      resetDeviceIsolationActivationForTest();
+      if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = previousDataDir;
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('forks the worker without daemon-only sentinels, bot tokens, or the egress socket locator', () => {

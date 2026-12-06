@@ -1,7 +1,7 @@
 import { dirname, join, resolve } from 'node:path';
 import { resolveLocalSandboxMode } from '../adapters/backend/sandbox.js';
 import { botHomePath, shouldRedirectCliData } from '../adapters/cli/read-isolation.js';
-import { assistantUserHome, isValidAssistantOpenId } from '../core/assistant-mode.js';
+import { assistantUserHome, isValidAssistantOpenId, type NextForkLaunchFacts } from '../core/assistant-mode.js';
 import type { DaemonSession } from '../core/types.js';
 
 type MojoSandboxConfig = { cloud?: boolean; localDaemon?: boolean; wrapperCli?: string };
@@ -59,6 +59,8 @@ export function isolatedAtomcodeHomeForSession(input: {
   /** Live bot fallback used only when neither launch nor session froze a wrapper. */
   botWrapperCli?: string;
   sessionDataDir?: string;
+  /** Authoritative next-fork fields for `/adopt` preflight; absent keeps local-resume semantics. */
+  launchFacts?: NextForkLaunchFacts;
   /** Test seam for the machine-wide BOTMUX_SANDBOX override. */
   envSandbox?: string;
 }): string | undefined {
@@ -69,13 +71,20 @@ export function isolatedAtomcodeHomeForSession(input: {
   const binding = session.cliInstanceBinding ?? initConfig?.cliInstanceBinding;
   if (binding && binding.source !== 'legacy') return undefined;
 
-  const assistantOwner = session.assistantOwnerOpenId ?? initConfig?.assistantOwnerOpenId;
+  const assistantOwner = input.launchFacts
+    ? input.launchFacts.assistantOwnerOpenId
+    : session.assistantOwnerOpenId ?? initConfig?.assistantOwnerOpenId;
   if (assistantOwner !== undefined && !isValidAssistantOpenId(assistantOwner)) return undefined;
 
   const backendType = initConfig?.backendType ?? session.backendType ?? 'pty';
   const configSandbox = initConfig?.sandbox
     ?? (session.sandbox === true || session.sandbox === 'scratch' ? session.sandbox : undefined);
-  const wrapperCli = initConfig?.wrapperCli ?? session.wrapperCli ?? input.botWrapperCli;
+  const wrapperCli = input.launchFacts
+    ? input.launchFacts.wrapperCli
+    : initConfig?.wrapperCli ?? session.wrapperCli ?? input.botWrapperCli;
+  const effectiveReadIsolation = input.launchFacts
+    ? input.launchFacts.readIsolation
+    : initConfig?.readIsolation === true || input.botReadIsolation === true;
   if (!atomcodeCliDataRedirectedForLaunch({
     cliId,
     backendType,
@@ -83,7 +92,7 @@ export function isolatedAtomcodeHomeForSession(input: {
       ? initConfig?.backendConfig as MojoSandboxConfig | undefined
       : undefined,
     sandbox: configSandbox,
-    readIsolation: initConfig?.readIsolation === true || input.botReadIsolation === true,
+    readIsolation: effectiveReadIsolation,
     assistantMode: assistantOwner !== undefined,
     wrapperCli,
     sessionDataDir: input.sessionDataDir,
