@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   routeHasNarrowUntrustedAuth,
   setIpcAuthSecret,
@@ -82,6 +82,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   if (handle) {
     await handle.close();
     handle = null;
@@ -96,6 +97,21 @@ afterEach(async () => {
 describe('POST /api/topic-leases auth & boundaries', () => {
   it('is never admitted through the narrow untrusted capability aperture', () => {
     expect(routeHasNarrowUntrustedAuth('POST', '/api/topic-leases')).toBe(false);
+  });
+
+  it('returns an explicit 501 in primary coordination mode without initializing a local store', async () => {
+    vi.stubEnv('BOTMUX_COORDINATION_MODE', 'primary');
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+
+    const response = await postJson(handle.port, {
+      operation: 'grant',
+      receiverLarkAppId: RECEIVER,
+      chatId: CHAT_1,
+      rootId: ROOT_1,
+      durationMs: 60_000,
+    });
+    expect(response.status).toBe(501);
+    expect(response.json).toMatchObject({ ok: false, error: 'topic_leases_unsupported' });
   });
 
   it('rejects missing auth, bare legacy HMAC, wrong-route HMAC, wrong secret, and nonce replay', async () => {

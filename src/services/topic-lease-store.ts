@@ -20,10 +20,13 @@ import { dirname } from 'node:path';
 import { grantStateDbPath } from './grant-state-store.js';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike, type StatementLike } from './sqlite-compat.js';
 import { logger } from '../utils/logger.js';
+import { coordinationModeIsPrimary } from './durable-coordination-runtime.js';
 
 export const TOPIC_LEASE_MIN_DURATION_MS = 60_000; // 1 minute
 export const TOPIC_LEASE_MAX_DURATION_MS = 72 * 60 * 60 * 1000; // 72 hours
 export const TOPIC_LEASE_DEFAULT_SWEEP_INTERVAL_MS = 5 * 60_000; // 5 minutes
+/** Covers Lark's complete 15s/5min/1h/6h replay ladder, with margin. */
+export const TOPIC_LEASE_MESSAGE_CLAIM_TTL_MS = 8 * 60 * 60_000;
 
 const CHAT_ID_RE = /^oc_[A-Za-z0-9_-]{1,128}$/;
 const ROOT_ID_RE = /^om_[A-Za-z0-9_-]{1,128}$/;
@@ -242,6 +245,20 @@ export class SqliteTopicLeaseStore {
         ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS idx_topic_leases_expires_at
           ON topic_leases (expires_at);
+        CREATE INDEX IF NOT EXISTS idx_topic_leases_chat_root_expires_at
+          ON topic_leases (chat_id, root_id, expires_at);
+        CREATE TABLE IF NOT EXISTS topic_lease_message_claims (
+          message_id TEXT NOT NULL,
+          app_id TEXT NOT NULL,
+          chat_id TEXT NOT NULL,
+          root_id TEXT NOT NULL,
+          claimed_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL,
+          CHECK (expires_at - claimed_at = ${TOPIC_LEASE_MESSAGE_CLAIM_TTL_MS}),
+          PRIMARY KEY (message_id)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_topic_lease_message_claims_expires_at
+          ON topic_lease_message_claims (expires_at);
       `);
       db.exec('COMMIT;');
       return new SqliteTopicLeaseStore(db);
@@ -381,11 +398,57 @@ export class SqliteTopicLeaseStore {
     return Number.isFinite(expiresAt) && expiresAt > now;
   }
 
-  /** Delete all expired rows (`expires_at <= now`) across apps. */
+  /** Whether any app currently has a lease at this exact chat/root. */
+  hasActiveAtRoot(chatId: string, rootId: string, now: number = Date.now()): boolean {
+    if (!chatId || !rootId || typeof now !== 'number' || !Number.isFinite(now)) return false;
+    const row = this.stmt(
+      'SELECT 1 AS present FROM topic_leases WHERE chat_id = ? AND root_id = ? AND expires_at > ? LIMIT 1',
+    ).get(chatId, rootId, now) as { present?: unknown } | null | undefined;
+    return row != null;
+  }
+
+  /** Atomically claim one Lark message for a single app across all daemons. */
+  claimMessage(appId: string, chatId: string, rootId: string, messageId: string, now: number = Date.now()): boolean {
+    const validAppId = assertAppId(appId);
+    const validChatId = assertChatId(chatId);
+    const validRootId = assertRootId(rootId);
+    if (!ROOT_ID_RE.test(messageId)) {
+      throw new TopicLeaseValidationError('invalid_message_id', 'messageId must be a valid om_ message id');
+    }
+    const validNow = assertTimestamp(now);
+    const expiresAt = validNow + TOPIC_LEASE_MESSAGE_CLAIM_TTL_MS;
+    if (!Number.isSafeInteger(expiresAt)) {
+      throw new TopicLeaseValidationError('invalid_timestamp', 'computed claim expiresAt overflows safe integer range');
+    }
+    const result = this.stmt(`
+      INSERT INTO topic_lease_message_claims
+        (message_id, app_id, chat_id, root_id, claimed_at, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (message_id) DO UPDATE SET
+        app_id = excluded.app_id,
+        chat_id = excluded.chat_id,
+        root_id = excluded.root_id,
+        claimed_at = excluded.claimed_at,
+        expires_at = excluded.expires_at
+      WHERE topic_lease_message_claims.expires_at <= excluded.claimed_at
+    `).run(messageId, validAppId, validChatId, validRootId, validNow, expiresAt);
+    return Number(result.changes) === 1;
+  }
+
+  hasMessageClaim(messageId: string, now: number = Date.now()): boolean {
+    if (!messageId || typeof now !== 'number' || !Number.isFinite(now)) return false;
+    const row = this.stmt(
+      'SELECT expires_at FROM topic_lease_message_claims WHERE message_id = ?',
+    ).get(messageId) as { expires_at?: unknown } | null | undefined;
+    return row != null && Number(row.expires_at) > now;
+  }
+
+  /** Delete expired lease and message-claim rows; returns expired lease count. */
   sweepExpired(now: number = Date.now()): number {
     const validNow = assertTimestamp(now);
     return this.withWriteTransaction(() => {
       const res = this.stmt('DELETE FROM topic_leases WHERE expires_at <= ?').run(validNow);
+      this.stmt('DELETE FROM topic_lease_message_claims WHERE expires_at <= ?').run(validNow);
       return Number(res.changes);
     });
   }
@@ -442,6 +505,10 @@ export function initTopicLeaseStoreForDaemon(input: {
   sweepIntervalMs?: number;
   nowFn?: () => number;
 }): SqliteTopicLeaseStore {
+  if (coordinationModeIsPrimary()) {
+    closeTopicLeaseStore();
+    throw new Error('topic_leases_unsupported: topic leases are disabled in primary coordination mode');
+  }
   closeTopicLeaseStore();
   const store = SqliteTopicLeaseStore.open(input.dataDir);
   try {
@@ -467,9 +534,48 @@ export function closeTopicLeaseStore(): void {
   }
 }
 
+export type TopicLeaseActivity = 'active' | 'inactive' | 'unknown';
+
+/**
+ * Cross-bot arbitration lookup. Unlike the final message gate, a peer read
+ * failure must remain distinguishable from "no lease": treating a temporarily
+ * unreadable lease as inactive could elect two mentionless workers at once.
+ */
+export function readTopicLeaseActivity(
+  appId: string,
+  chatId: string,
+  rootId: string,
+  now: number = Date.now(),
+): TopicLeaseActivity {
+  if (coordinationModeIsPrimary()) return 'inactive';
+  if (!activeStore) return 'unknown';
+  try {
+    return activeStore.isActive(appId, chatId, rootId, now) ? 'active' : 'inactive';
+  } catch (err) {
+    logger.warn(`[topic-lease:${appId}] lookup failed (fail-closed): ${err instanceof Error ? err.message : String(err)}`);
+    return 'unknown';
+  }
+}
+
+/** Whether any app has an active lease at this root, for claim eligibility. */
+export function readTopicLeaseRootActivity(
+  chatId: string,
+  rootId: string,
+  now: number = Date.now(),
+): TopicLeaseActivity {
+  // No store means the legacy unmanaged behavior; there can be no lease claimant.
+  if (coordinationModeIsPrimary() || !activeStore) return 'inactive';
+  try {
+    return activeStore.hasActiveAtRoot(chatId, rootId, now) ? 'active' : 'inactive';
+  } catch (err) {
+    logger.warn(`[topic-lease] root activity lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+    return 'unknown';
+  }
+}
+
 /**
  * Inbound dispatch lookup. Fails closed (`false`) whenever the store is not
- * initialized or a transient SQLite read error occurs.
+ * initialized, primary coordination disables leases, or a SQLite read fails.
  */
 export function isTopicLeaseActive(
   appId: string,
@@ -477,19 +583,66 @@ export function isTopicLeaseActive(
   rootId: string,
   now: number = Date.now(),
 ): boolean {
-  if (!activeStore) return false;
+  return readTopicLeaseActivity(appId, chatId, rootId, now) === 'active';
+}
+
+export type TopicLeaseMessageClaimRead = 'claimed' | 'unclaimed' | 'unknown';
+
+export function readTopicLeaseMessageClaim(messageId: string, now: number = Date.now()): TopicLeaseMessageClaimRead {
+  // Primary and pre-init preserve legacy managed-topic behavior: leases are off.
+  if (coordinationModeIsPrimary() || !activeStore) return 'unclaimed';
   try {
-    return activeStore.isActive(appId, chatId, rootId, now);
+    return activeStore.hasMessageClaim(messageId, now) ? 'claimed' : 'unclaimed';
   } catch (err) {
-    logger.warn(`[topic-lease:${appId}] lookup failed (fail-closed): ${err instanceof Error ? err.message : String(err)}`);
-    return false;
+    logger.warn(`[topic-lease] message-claim read failed: ${err instanceof Error ? err.message : String(err)}`);
+    return 'unknown';
   }
+}
+
+export type TopicLeaseMessageClaimResult = 'claimed' | 'already_claimed' | 'unavailable' | 'unknown';
+
+export function claimTopicLeaseMessage(
+  appId: string,
+  chatId: string,
+  rootId: string,
+  messageId: string,
+  now: number = Date.now(),
+): TopicLeaseMessageClaimResult {
+  if (coordinationModeIsPrimary() || !activeStore) return 'unavailable';
+  try {
+    return activeStore.claimMessage(appId, chatId, rootId, messageId, now) ? 'claimed' : 'already_claimed';
+  } catch (err) {
+    logger.warn(`[topic-lease:${appId}] message claim failed: ${err instanceof Error ? err.message : String(err)}`);
+    return 'unknown';
+  }
+}
+
+/** Combine chat-wide mention policy with a root-scoped lease for arbitration. */
+export function resolveMentionlessAnswerWithTopicLease(
+  policyAnswer: boolean | 'unknown',
+  appId: string,
+  chatId: string,
+  rootId: string,
+): boolean | 'unknown' {
+  if (policyAnswer === true) return true;
+  const leaseActivity = readTopicLeaseActivity(appId, chatId, rootId);
+  if (leaseActivity === 'active') return true;
+  if (leaseActivity === 'unknown') return 'unknown';
+  return policyAnswer;
 }
 
 export function applyTopicLeaseRequest(
   input: TopicLeaseRequestInput,
   deps?: { store?: SqliteTopicLeaseStore | null; now?: () => number },
 ): TopicLeaseResponse {
+  if (coordinationModeIsPrimary()) {
+    return {
+      ok: false,
+      status: 501,
+      error: 'topic_leases_unsupported',
+      message: 'Topic leases are disabled when BOTMUX_COORDINATION_MODE=primary',
+    };
+  }
   if (input.operation !== 'grant' && input.operation !== 'revoke' && input.operation !== 'list') {
     return {
       ok: false,

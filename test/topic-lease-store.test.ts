@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,13 +7,19 @@ import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import {
   SqliteTopicLeaseStore,
   TOPIC_LEASE_MAX_DURATION_MS,
+  TOPIC_LEASE_MESSAGE_CLAIM_TTL_MS,
   TOPIC_LEASE_MIN_DURATION_MS,
   TopicLeaseValidationError,
   __resetTopicLeaseStoreForTest,
   applyTopicLeaseRequest,
+  claimTopicLeaseMessage,
   closeTopicLeaseStore,
   initTopicLeaseStoreForDaemon,
   isTopicLeaseActive,
+  readTopicLeaseActivity,
+  readTopicLeaseMessageClaim,
+  readTopicLeaseRootActivity,
+  resolveMentionlessAnswerWithTopicLease,
   validateTopicLeaseDurationMs,
 } from '../src/services/topic-lease-store.js';
 
@@ -36,6 +42,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
   __resetTopicLeaseStoreForTest();
   try { store.close(); } catch { /* already closed */ }
   rmSync(dir, { recursive: true, force: true });
@@ -306,5 +313,94 @@ describe('SqliteTopicLeaseStore', () => {
 
     closeTopicLeaseStore();
     expect(isTopicLeaseActive(APP_A, CHAT_1, ROOT_2, nowAtInit)).toBe(false);
+  });
+});
+
+describe('topic lease arbitration and primary coordination boundaries', () => {
+  it('combines mention policy with only the exact root lease and preserves unknown reads', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+    expect(readTopicLeaseActivity(APP_A, CHAT_1, ROOT_1, T0)).toBe('unknown');
+    expect(resolveMentionlessAnswerWithTopicLease(false, APP_A, CHAT_1, ROOT_1)).toBe('unknown');
+
+    const singleton = initTopicLeaseStoreForDaemon({ dataDir: dir, nowFn: () => T0 });
+    expect(resolveMentionlessAnswerWithTopicLease(false, APP_A, CHAT_1, ROOT_1)).toBe(false);
+    expect(resolveMentionlessAnswerWithTopicLease(true, APP_A, CHAT_1, ROOT_1)).toBe(true);
+    expect(resolveMentionlessAnswerWithTopicLease('unknown', APP_A, CHAT_1, ROOT_1)).toBe('unknown');
+
+    singleton.grant({
+      appId: APP_A, chatId: CHAT_1, rootId: ROOT_1,
+      durationMs: 3_600_000, createdBy: 'ou_a', now: T0,
+    });
+    expect(resolveMentionlessAnswerWithTopicLease(false, APP_A, CHAT_1, ROOT_1)).toBe(true);
+    expect(readTopicLeaseRootActivity(CHAT_1, ROOT_1, T0)).toBe('active');
+    expect(readTopicLeaseRootActivity(CHAT_1, ROOT_2, T0)).toBe('inactive');
+    expect(readTopicLeaseRootActivity(CHAT_2, ROOT_1, T0)).toBe('inactive');
+    expect(resolveMentionlessAnswerWithTopicLease(false, APP_A, CHAT_1, ROOT_2)).toBe(false);
+    expect(resolveMentionlessAnswerWithTopicLease(false, APP_A, CHAT_2, ROOT_1)).toBe(false);
+    expect(resolveMentionlessAnswerWithTopicLease(false, APP_B, CHAT_1, ROOT_1)).toBe(false);
+    expect(resolveMentionlessAnswerWithTopicLease('unknown', APP_A, CHAT_1, ROOT_2)).toBe('unknown');
+  });
+
+  it('fails closed in primary mode, returns 501, and never creates a replica-local database', () => {
+    const singleton = initTopicLeaseStoreForDaemon({ dataDir: dir, nowFn: () => T0 });
+    singleton.grant({
+      appId: APP_A, chatId: CHAT_1, rootId: ROOT_1,
+      durationMs: 60_000, createdBy: 'ou_a', now: T0,
+    });
+    expect(isTopicLeaseActive(APP_A, CHAT_1, ROOT_1, T0)).toBe(true);
+
+    vi.stubEnv('BOTMUX_COORDINATION_MODE', 'primary');
+    expect(readTopicLeaseActivity(APP_A, CHAT_1, ROOT_1, T0)).toBe('inactive');
+    expect(isTopicLeaseActive(APP_A, CHAT_1, ROOT_1, T0)).toBe(false);
+    expect(readTopicLeaseRootActivity(CHAT_1, ROOT_1, T0)).toBe('inactive');
+    expect(resolveMentionlessAnswerWithTopicLease(false, APP_A, CHAT_1, ROOT_1)).toBe(false);
+    expect(applyTopicLeaseRequest({
+      operation: 'revoke', receiverLarkAppId: APP_A, chatId: CHAT_1, rootId: ROOT_1,
+    })).toMatchObject({ ok: false, status: 501, error: 'topic_leases_unsupported' });
+
+    const replicaDir = mkdtempSync(join(tmpdir(), 'botmux-topic-lease-primary-'));
+    try {
+      expect(() => initTopicLeaseStoreForDaemon({ dataDir: replicaDir, nowFn: () => T0 }))
+        .toThrow('topic_leases_unsupported');
+      expect(existsSync(grantStateDbPath(replicaDir))).toBe(false);
+    } finally {
+      rmSync(replicaDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('topic lease message claims', () => {
+  it('atomically elects one cross-connection winner and permits a new claim only after expiry', () => {
+    const second = SqliteTopicLeaseStore.open(dir);
+    const messageId = 'om_claimed_message_1';
+    const expiry = T0 + TOPIC_LEASE_MESSAGE_CLAIM_TTL_MS;
+    try {
+      expect(store.claimMessage(APP_A, CHAT_1, ROOT_1, messageId, T0)).toBe(true);
+      expect(second.claimMessage(APP_B, CHAT_1, ROOT_1, messageId, T0)).toBe(false);
+      expect(second.hasMessageClaim(messageId, expiry - 1)).toBe(true);
+      expect(second.hasMessageClaim(messageId, expiry)).toBe(false);
+
+      // An expired row can be replaced atomically by a new winner, even before sweep.
+      expect(second.claimMessage(APP_B, CHAT_1, ROOT_1, messageId, expiry)).toBe(true);
+      expect(store.claimMessage(APP_A, CHAT_1, ROOT_1, messageId, expiry)).toBe(false);
+      expect(store.sweepExpired(expiry + TOPIC_LEASE_MESSAGE_CLAIM_TTL_MS)).toBe(0);
+      expect(store.hasMessageClaim(messageId, expiry + TOPIC_LEASE_MESSAGE_CLAIM_TTL_MS)).toBe(false);
+    } finally {
+      second.close();
+    }
+  });
+
+  it('keeps claim reads and writes distinguishable from an unavailable legacy store', () => {
+    const singleton = initTopicLeaseStoreForDaemon({ dataDir: dir, nowFn: () => T0 });
+    const messageId = 'om_claimed_message_2';
+    expect(claimTopicLeaseMessage(APP_A, CHAT_1, ROOT_1, messageId, T0)).toBe('claimed');
+    expect(readTopicLeaseMessageClaim(messageId, T0)).toBe('claimed');
+    expect(claimTopicLeaseMessage(APP_B, CHAT_1, ROOT_1, messageId, T0)).toBe('already_claimed');
+
+    // Simulate one daemon losing its SQLite connection while peers stay healthy.
+    singleton.close();
+    expect(readTopicLeaseMessageClaim(messageId, T0)).toBe('unknown');
+    expect(claimTopicLeaseMessage(APP_A, CHAT_1, ROOT_1, 'om_other_message', T0)).toBe('unknown');
   });
 });

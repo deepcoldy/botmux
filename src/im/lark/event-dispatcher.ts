@@ -93,7 +93,7 @@ import {
   globalQuotaKey,
   removeExpiredGrant,
 } from '../../services/grant-store.js';
-import { isTopicLeaseActive } from '../../services/topic-lease-store.js';
+import { claimTopicLeaseMessage, isTopicLeaseActive, readTopicLeaseMessageClaim, readTopicLeaseRootActivity } from '../../services/topic-lease-store.js';
 import { ForwardFollowupBuffer, type ForwardFollowupSeed } from './forward-followup-buffer.js';
 import { listForwardFollowups, putForwardFollowup, removeForwardFollowup } from './forward-followup-store.js';
 import {
@@ -7907,9 +7907,25 @@ export function createLarkEventDispatcherRuntime(
       }
 
       const mentionModeForAlias = resolveGroupMentionMode(larkAppId, chatId);
+      // A root lease makes this bot a mentionless participant for arbitration,
+      // not just at the final @ gate. The final gate below re-checks ownership,
+      // anchor equality and expiry before admitting the turn.
+      const topicLeaseRootForAlias = routing.scope === 'thread'
+        && typeof message.root_id === 'string'
+        && message.root_id.length > 0
+        && !!message.thread_id
+        && chatType === 'group'
+        ? message.root_id
+        : undefined;
+      const ownsTopicLeaseRootForAlias = !!topicLeaseRootForAlias
+        && (handlers.isSessionOwner?.(topicLeaseRootForAlias, larkAppId) ?? false);
+      const topicLeaseForAlias = isAllowed
+        && !!topicLeaseRootForAlias
+        && ownsTopicLeaseRootForAlias
+        && isTopicLeaseActive(larkAppId, chatId, topicLeaseRootForAlias);
       // Un-@ human reply inside a managed subtopic (`imported` / `dispatch` /
       // `workstream`). Only bots that answer un-@ messages in groups at all
-      // (own mention mode ≠ 'always' or `chatManagerEnabled`) consult the
+      // (own mention mode ≠ 'always', an active root lease, or `chatManagerEnabled`) consult the
       // cross-bot lookup, so ordinary 'always' workers keep their regular
       // routing and stay quiet without extra lookups.
       //   • A live免@ worker owns the subtopic → every other bot yields
@@ -7927,10 +7943,13 @@ export function createLarkEventDispatcherRuntime(
       // Lookup errors fail open to the regular routing.
       let yieldToImportedTopicHandler = false;
       let importedTopicCoordinatorFolded = false;
+      let topicLeaseMessageClaimEligible = false;
+      let topicLeaseMessageClaimCandidate = false;
       let aliasForRoot: { chatId: string; sessionId: string; anchor?: string } | null | undefined;
       const inboundMessageType = message.message_type ?? message.msg_type;
       const canAnswerGroupUnmentioned = mentionModeForAlias !== 'always'
-        || getBot(larkAppId).config.chatManagerEnabled === true;
+        || getBot(larkAppId).config.chatManagerEnabled === true
+        || topicLeaseForAlias;
       if (isAllowed
           && sender?.sender_type === 'user'
           && !!senderOpenId
@@ -7944,6 +7963,19 @@ export function createLarkEventDispatcherRuntime(
           && message.thread_id
           && chatType === 'group') {
         const rootId: string = message.root_id;
+        const priorClaim = readTopicLeaseMessageClaim(messageId);
+        if (priorClaim === 'claimed') return;
+        if (priorClaim === 'unknown') {
+          logger.warn(`[topic-lease:${larkAppId}] message-claim state unavailable; yielding msg=${messageId.substring(0, 12)}`);
+          return;
+        }
+        topicLeaseMessageClaimEligible = true;
+        const rootLeaseActivity = readTopicLeaseRootActivity(chatId, rootId);
+        if (rootLeaseActivity === 'unknown') {
+          logger.warn(`[topic-lease:${larkAppId}] root lease state unavailable; yielding msg=${messageId.substring(0, 12)}`);
+          return;
+        }
+        topicLeaseMessageClaimCandidate = topicLeaseForAlias || rootLeaseActivity === 'active';
         let handoff: SubtopicMentionlessHandoff | null = null;
         try {
           if (!mentionsAnotherMember(larkAppId, message) || !(await mentionsOtherInChat())) {
@@ -7958,7 +7990,7 @@ export function createLarkEventDispatcherRuntime(
         if (handoff?.sourceAnswersWithoutMention === true) {
           yieldToImportedTopicHandler = true;
         } else if (handoff) {
-          let continuesRoot = mentionModeForAlias !== 'always'
+          let continuesRoot = (mentionModeForAlias !== 'always' || topicLeaseForAlias)
             && (handlers.isSessionOwner?.(rootId, larkAppId) ?? false);
           if (!continuesRoot && mentionModeForAlias !== 'always') {
             aliasForRoot = handlers.resolveReplyThreadAlias?.(rootId, chatId, larkAppId) ?? null;
@@ -7985,6 +8017,7 @@ export function createLarkEventDispatcherRuntime(
             yieldToImportedTopicHandler = true;
           }
         }
+        topicLeaseMessageClaimCandidate ||= !!handoff;
       }
 
       // Shared-mode follow-up: a non-@ message inside a Lark thread can belong
@@ -8467,6 +8500,31 @@ export function createLarkEventDispatcherRuntime(
           || commandTriggerRelax
           || !!builtinMentionlessCommand
           || (soloGroupMentionBypass && ownsSession && isAllowed && !!stats && stats.userCount <= 1 && stats.botCount <= 1);
+        if (relax && topicLeaseMessageClaimEligible && message.root_id) {
+          // Re-check root participation late as well: a peer grant/revoke may
+          // race the earlier handoff, but every potential responder must either
+          // join the same claim or preserve the no-lease legacy behavior.
+          if (!topicLeaseMessageClaimCandidate) {
+            const lateRootLeaseActivity = readTopicLeaseRootActivity(chatId, message.root_id);
+            if (lateRootLeaseActivity === 'unknown') {
+              logger.warn(`[topic-lease:${larkAppId}] late root lease state unavailable; yielding msg=${messageId.substring(0, 12)}`);
+              return;
+            }
+            topicLeaseMessageClaimCandidate = lateRootLeaseActivity === 'active';
+          }
+          topicLeaseMessageClaimCandidate ||= topicLeaseActive;
+          if (topicLeaseMessageClaimCandidate) {
+            const claim = claimTopicLeaseMessage(larkAppId, chatId, message.root_id, messageId);
+            if (claim === 'already_claimed') {
+              logger.debug(`[topic-lease:${larkAppId}] message already claimed by another delivery; yielding msg=${messageId.substring(0, 12)}`);
+              return;
+            }
+            if (claim === 'unknown') {
+              logger.warn(`[topic-lease:${larkAppId}] message-claim write unavailable; yielding msg=${messageId.substring(0, 12)}`);
+              return;
+            }
+          }
+        }
         if (topicLeaseRelax && mentionMode === 'always') {
           logger.info(
             `[topic-lease:${larkAppId}] 单话题免@ 命中 chat=${chatId.substring(0, 12)} ` +
