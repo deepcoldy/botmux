@@ -516,6 +516,24 @@ describe('BotOnboardingManager', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('passes the registration eventWarning through to the job permission summary', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onboard-'));
+    const eventWarning = 'Lark 应用信息接口不返回事件订阅，无法回读确认；收不到消息时请到开放平台「事件与回调」核对';
+    const manager = new BotOnboardingManager({
+      botsJsonPath: join(dir, 'bots.json'),
+      registerApp: async () => ({ ok: true, appId: 'cli_lark_ev', appSecret: 's', brand: 'lark', userOpenId: 'ou_owner' }),
+      validateCredentials: async () => ({ ok: true }),
+      completeRegisteredApp: async () => ({ ...autoOk(), eventWarning }),
+      renderQrDataUrl: () => 'data:image/svg+xml;base64,qr',
+    });
+
+    const job = manager.start({ registrationMode: 'sdk' });
+    await job.done;
+
+    expect(manager.get(job.id)?.permission).toMatchObject({ ok: true, eventWarning });
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   it('submitOwner writes a usable email owner and only then completes', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-onboard-'));
     const manager = new BotOnboardingManager({
