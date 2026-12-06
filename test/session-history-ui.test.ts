@@ -512,6 +512,122 @@ describe('FeishuHistoryView & message renderers', () => {
     expect(JSON.parse(String(fetchMock.mock.calls[2][1]?.body))).toMatchObject({ action: 'remove' });
   });
 
+  it('keeps the self-add marker across a stale empty hydration so the next click still removes', async () => {
+    // Kimi R4 P2-1: the refresh right after an add can return a stale snapshot
+    // that lacks the emoji (IM read-after-write lag). A single absent array
+    // must not disarm the component-local remove round.
+    stubBrowserWindow();
+    const fetchMock = vi.fn(async () => Response.json({ ok: true }));
+    vi.stubGlobal('fetch', fetchMock);
+    const bridge = {
+      pluginId: 'open-lark-v02', displayName: 'Open Lark Bridge', platform: 'lark', ready: true,
+      authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true },
+      user: { id: '1002384756', name: 'Numeric User' },
+    };
+    const initialMessages: HistoryMessageItem[] = [{
+      messageId: 'om_stale_empty', msgType: 'text', content: 'stale empty',
+      reactions: [{ emojiType: 'DONE', count: 1, operators: [{ id: 'ou_actor', type: 'user' }] }],
+    }];
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(FeishuHistoryView, {
+        sessionId: 'sess-stale-empty', messages: initialMessages, userBridge: bridge,
+      }));
+    });
+    const firstPill = () => renderer!.root.findAllByType('button').find(
+      button => button.props.className?.includes('fh-reaction-pill'),
+    )!;
+    await act(async () => { firstPill().props.onClick(); });
+    await flushMicrotasks();
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ action: 'add' });
+
+    // A delayed/stale hydration reports an empty reaction list for the message.
+    await act(async () => {
+      renderer!.update(React.createElement(FeishuHistoryView, {
+        sessionId: 'sess-stale-empty',
+        messages: [{ ...initialMessages[0], reactions: [] }],
+        userBridge: bridge,
+      }));
+    });
+    await flushMicrotasks();
+
+    // Open the palette and click DONE there; the marker must still arm remove.
+    const tool = renderer!.root.findByProps({ className: 'fh-reaction-tool' });
+    await act(async () => { tool.props.onClick(); });
+    await flushMicrotasks();
+    const paletteDone = renderer!.root.findAllByType('button').find(button =>
+      button.props.className?.includes('fh-reaction-pill')
+      && String(button.props['aria-label'] ?? '').includes('DONE'))!;
+    await act(async () => { paletteDone.props.onClick(); });
+    await flushMicrotasks();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({
+      messageId: 'om_stale_empty', emojiType: 'DONE', action: 'remove',
+    });
+  });
+
+  it('keeps the optimistic count delta reversible across authoritative hydration in the non-ou path', async () => {
+    // Kimi R4 P2-2: after add + hydration with authoritative ou_ operators
+    // (the synthetic operator is gone), a self-tracked remove must decrement
+    // count 2 -> 1, and a failed remove rollback must restore 2 (not inflate 3).
+    stubBrowserWindow();
+    let call = 0;
+    const fetchMock = vi.fn(async () => {
+      call += 1;
+      if (call === 1) return Response.json({ ok: true });
+      return Response.json({ ok: false, message: '暂时不可用' }, { status: 503 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const onReactionsChange = vi.fn();
+    const bridge = {
+      pluginId: 'open-lark-v02', displayName: 'Open Lark Bridge', platform: 'lark', ready: true,
+      authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true },
+      user: { id: '1002384756', name: 'Numeric User' },
+    };
+    const initial: HistoryMessageItem[] = [{
+      messageId: 'om_hydration_rollback', msgType: 'text', content: 'hydration rollback',
+      reactions: [{ emojiType: 'DONE', count: 1, operators: [{ id: 'ou_actor', type: 'user' }] }],
+    }];
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(FeishuHistoryView, {
+        sessionId: 'sess-hydration-rollback', messages: initial, onReactionsChange, userBridge: bridge,
+      }));
+    });
+    const firstPill = () => renderer!.root.findAllByType('button').find(
+      button => button.props.className?.includes('fh-reaction-pill'),
+    )!;
+    await act(async () => { firstPill().props.onClick(); }); // add DONE
+    await flushMicrotasks();
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ action: 'add' });
+
+    // Authoritative hydration replaces the optimistic synthetic operator with
+    // real ou_ operators and count 2.
+    const hydrated: HistoryMessageItem[] = [{
+      ...initial[0],
+      reactions: [{
+        emojiType: 'DONE', count: 2,
+        operators: [{ id: 'ou_other', type: 'user' }, { id: 'ou_actual_self', type: 'user' }],
+      }],
+    }];
+    await act(async () => {
+      renderer!.update(React.createElement(FeishuHistoryView, {
+        sessionId: 'sess-hydration-rollback', messages: hydrated, onReactionsChange, userBridge: bridge,
+      }));
+    });
+    await flushMicrotasks();
+    onReactionsChange.mockClear();
+
+    // Click the row DONE capsule -> self-tracked remove; count patch 2 -> 1.
+    await act(async () => { firstPill().props.onClick(); });
+    await flushMicrotasks();
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({ action: 'remove' });
+    const removeOptimistic = onReactionsChange.mock.calls[0]?.[1] as HistoryReaction[];
+    expect(removeOptimistic?.find(reaction => reaction.emojiType === 'DONE')?.count).toBe(1);
+
+    // 503 -> rollback restores the inverse delta: count back to 2 (never 3).
+    const lastRestored = onReactionsChange.mock.calls.at(-1)?.[1] as HistoryReaction[];
+    expect(lastRestored?.find(reaction => reaction.emojiType === 'DONE')?.count).toBe(2);
+  });
+
   it('still toggles remove by exact ou_ operator match when the bridge reports an ou_ id', async () => {
     stubBrowserWindow();
     const fetchMock = vi.fn(async () => Response.json({ ok: true }));

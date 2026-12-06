@@ -82,6 +82,46 @@ function applyReactionAction(
       : reaction);
 }
 
+/**
+ * Count-based optimistic patch for identity namespaces where the local
+ * synthetic operator cannot be matched against authoritative operators after
+ * hydration (e.g. the generic bridge reports a numeric userId while history
+ * operators are bot-app-scoped ou_ ids). Unlike {@link applyReactionAction},
+ * the delta never depends on a specific operator id surviving a refresh: the
+ * count is adjusted directly and the patch is reversible by applying the
+ * opposite delta to the latest list on failure.
+ */
+function applyCountDelta(
+  list: readonly HistoryReaction[],
+  emojiType: string,
+  delta: 1 | -1,
+  localOperator?: ReactionOperator,
+): HistoryReaction[] {
+  const existing = list.find(reaction => reaction.emojiType === emojiType);
+  if (delta === 1) {
+    if (!existing) {
+      return [...list, { emojiType, count: 1, operators: localOperator ? [localOperator] : [] }];
+    }
+    const operators = [...(existing.operators ?? [])];
+    if (localOperator && !operators.some(item => item.id === localOperator.id)) {
+      operators.push(localOperator);
+    }
+    return list.map(reaction => reaction.emojiType === emojiType
+      ? { ...reaction, count: reaction.count + 1, operators }
+      : reaction);
+  }
+  if (!existing) return [...list];
+  const count = Math.max(0, existing.count - 1);
+  if (count === 0) return list.filter(reaction => reaction.emojiType !== emojiType);
+  const operators = [...(existing.operators ?? [])];
+  const localIdx = localOperator ? operators.findIndex(item => item.id === localOperator.id) : -1;
+  if (localIdx >= 0) operators.splice(localIdx, 1);
+  else if (operators.length > 0) operators.pop();
+  return list.map(reaction => reaction.emojiType === emojiType
+    ? { ...reaction, count, operators }
+    : reaction);
+}
+
 export function FeishuReactionBar(props: {
   reactions?: readonly HistoryReaction[];
   sessionId?: string;
@@ -122,19 +162,11 @@ export function FeishuReactionBar(props: {
     const next = [...props.reactions];
     localReactionsRef.current = next;
     setLocalReactions(next);
-    // An authoritative refresh settles the round: drop self-add markers whose
-    // emoji no longer exists in the hydrated list (its count reached zero).
-    setSelfAddedEmojis(prev => {
-      if (prev.size === 0) return prev;
-      const alive = new Set(next.map(reaction => reaction.emojiType));
-      const pruned = new Set<string>();
-      let changed = false;
-      for (const emojiType of prev) {
-        if (alive.has(emojiType)) pruned.add(emojiType);
-        else changed = true;
-      }
-      return changed ? pruned : prev;
-    });
+    // NOTE: selfAddedEmojis is intentionally NOT pruned from a single hydrated
+    // array. A refresh triggered right after our add can still return a stale
+    // empty/partial snapshot due to IM read-after-write lag; treating absence
+    // as "the round is over" would flip the next click back to add. Markers
+    // clear on successful self-remove or session/message/plugin identity change.
   }, [props.reactions]);
   useEffect(() => {
     // React may reuse this component instance for another message. Only that
@@ -192,24 +224,38 @@ export function FeishuReactionBar(props: {
     const action: 'add' | 'remove' = (historicalOwns && enhancedReact) || selfTrackedRemove
       ? 'remove'
       : 'add';
-    const restoreOperatorIndex = action === 'remove'
-      ? previous.find(reaction => reaction.emojiType === emojiType)
-        ?.operators?.findIndex(item => item.id === operator.id)
-      : undefined;
-    const previousOperator = action === 'remove'
-      ? previous.find(reaction => reaction.emojiType === emojiType)
-        ?.operators?.find(item => item.id === operator.id)
-      : undefined;
-    const next = applyReactionAction(previous, emojiType, operator, action);
-    const rollback = (): void => {
-      const latest = localReactionsRef.current;
-      applyReactions(applyReactionAction(
+    // The non-ou enhanced round tracks ownership locally. Patch by count delta
+    // so the optimistic decrement and its rollback stay correct after an
+    // authoritative hydration replaces the synthetic operator with unmapped
+    // bot-app ou_ operators (the operator-id-based patch would no-op or inflate).
+    const countPatchPath = enhancedReact && trustedOuId === null;
+    let next: HistoryReaction[];
+    let rollbackPatch: (latest: readonly HistoryReaction[]) => HistoryReaction[];
+    if (countPatchPath) {
+      const delta: 1 | -1 = action === 'add' ? 1 : -1;
+      next = applyCountDelta(previous, emojiType, delta, operator);
+      rollbackPatch = latest => applyCountDelta(latest, emojiType, delta === 1 ? -1 : 1, operator);
+    } else {
+      const restoreOperatorIndex = action === 'remove'
+        ? previous.find(reaction => reaction.emojiType === emojiType)
+          ?.operators?.findIndex(item => item.id === operator.id)
+        : undefined;
+      const previousOperator = action === 'remove'
+        ? previous.find(reaction => reaction.emojiType === emojiType)
+          ?.operators?.find(item => item.id === operator.id)
+        : undefined;
+      next = applyReactionAction(previous, emojiType, operator, action);
+      rollbackPatch = latest => applyReactionAction(
         latest,
         emojiType,
         previousOperator ?? operator,
         action === 'add' ? 'remove' : 'add',
         restoreOperatorIndex !== undefined && restoreOperatorIndex >= 0 ? restoreOperatorIndex : undefined,
-      ));
+      );
+    }
+    const rollback = (): void => {
+      const latest = localReactionsRef.current;
+      applyReactions(rollbackPatch(latest));
     };
     const seq = ++requestSeqRef.current;
     pendingRef.current = emojiType;
