@@ -11,12 +11,27 @@ set -eu
 target="${1:-}"
 out="${2:-}"
 version="${3:-}"
-relay="${4:-}"
-[ "$#" -le 4 ] && [ -n "$target" ] && [ -n "$out" ] && [ -n "$version" ] &&
-  { [ -z "$relay" ] || [ "$relay" = --experimental-native-status-relay ]; } || {
-  echo "usage: $0 bun-linux-{x64|arm64} <output> <version> [--experimental-native-status-relay]" >&2
+usage() {
+  echo "usage: $0 bun-linux-{x64|arm64} <output> <version> [--experimental-code-splitting] [--experimental-native-status-relay]" >&2
   exit 2
 }
+[ -n "$target" ] && [ -n "$out" ] && [ -n "$version" ] || usage
+shift 3
+code_splitting=0
+relay=
+for option in "$@"; do
+  case "$option" in
+    --experimental-code-splitting)
+      [ "$code_splitting" = 0 ] || usage
+      code_splitting=1
+      ;;
+    --experimental-native-status-relay)
+      [ -z "$relay" ] || usage
+      relay="$option"
+      ;;
+    *) usage ;;
+  esac
+done
 
 case "$target" in
   bun-linux-x64)
@@ -54,6 +69,7 @@ docker run --rm \
   -v "$out_dir:/out" \
   -e BUILD_TARGET="$target" \
   -e BUILD_VERSION="$version" \
+  -e CODE_SPLITTING="$code_splitting" \
   -e OUTPUT_NAME="$out_name" \
   -e EXPERIMENTAL_NATIVE_RELAY="$relay" \
   -e NODE_ARCH="$node_arch" \
@@ -127,7 +143,10 @@ docker run --rm \
     check_glibc_floor "$native"
 
     mkdir -p dist-bin
-    relay_args=()
+    build_args=(--target "$BUILD_TARGET" --out "dist-bin/$OUTPUT_NAME")
+    if [ "$CODE_SPLITTING" = 1 ]; then
+      build_args+=(--experimental-code-splitting)
+    fi
     if [ "$EXPERIMENTAL_NATIVE_RELAY" = --experimental-native-status-relay ]; then
       helper="$work/dist-bin/botmux-program-status-relay"
       cc -std=c11 -O2 -Wall -Wextra -Werror native/program-status-relay.c -o "$helper" -lutil
@@ -141,9 +160,9 @@ docker run --rm \
       readelf --program-headers --wide "$helper" | grep -F "[Requesting program interpreter: $interpreter]"
       readelf --dynamic "$helper" | grep NEEDED
       relay_sha="$(sha256sum "$helper" | cut -d" " -f1)"
-      relay_args=(--experimental-native-status-relay "$helper")
+      build_args+=(--experimental-native-status-relay "$helper")
     fi
-    bun scripts/build-bun-binary.mjs --target "$BUILD_TARGET" --out "dist-bin/$OUTPUT_NAME" "${relay_args[@]}"
+    bun scripts/build-bun-binary.mjs "${build_args[@]}"
     node scripts/smoke-bun-binary.mjs "dist-bin/$OUTPUT_NAME"
     if [ "$EXPERIMENTAL_NATIVE_RELAY" = --experimental-native-status-relay ]; then
       # Prove the binary can execute the embedded image after removing the
