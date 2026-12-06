@@ -25,6 +25,8 @@ const sandboxRuntime = (() => {
 const privateNsRuntime = privateMountNsAvailable();
 
 const children: ChildProcess[] = [];
+// Direct fake runners only: a process.pid captured inside bwrap --unshare-pid
+// belongs to the sandbox PID namespace, not this test runner's namespace.
 const fakePids = new Set<number>();
 const roots: string[] = [];
 const sandboxRoots: string[] = [];
@@ -47,7 +49,10 @@ function installTestMcpPlugin(root: string, daemonHome: string, pluginId: string
   }));
   installLocalPlugin(source);
   mkdirSync(join(daemonHome, '.botmux'), { recursive: true });
-  writeFileSync(join(daemonHome, '.botmux', 'config.json'), JSON.stringify({ plugins: [pluginId] }));
+  writeFileSync(join(daemonHome, '.botmux', 'config.json'), JSON.stringify({
+    plugins: [pluginId],
+    mcpGatewayMaxToolTimeoutMs: 750_000,
+  }));
 }
 
 function seedHostQoder(dir: string, settings: Record<string, unknown>): void {
@@ -102,8 +107,10 @@ describe('worker Qoder CLI MCP Gateway launch wiring', () => {
     const launchRecord = join(root, 'runner-launch.json');
     const fakeRunner = join(root, 'fake-qoder-runner.mjs');
     writeFileSync(fakeRunner, `
-import { existsSync, writeFileSync } from 'node:fs';
-writeFileSync(${JSON.stringify(launchRecord)}, JSON.stringify({
+import { existsSync, renameSync, writeFileSync } from 'node:fs';
+const outputPath = ${JSON.stringify(launchRecord)};
+const outputTmp = outputPath + '.tmp-' + process.pid;
+writeFileSync(outputTmp, JSON.stringify({
   pid: process.pid,
   home: process.env.HOME,
   qoderConfigDir: process.env.QODER_CONFIG_DIR ?? null,
@@ -113,6 +120,7 @@ writeFileSync(${JSON.stringify(launchRecord)}, JSON.stringify({
   installEntry: process.env.BOTMUX_MCP_GATEWAY_INSTALL_ENTRY ?? null,
   configExists: existsSync(${JSON.stringify(expectedConfig)}),
 }));
+renameSync(outputTmp, outputPath);
 process.stdout.write('Qoder CLI runner ready\\n›\\n');
 setInterval(() => {}, 1000);
 `);
@@ -184,7 +192,7 @@ setInterval(() => {}, 1000);
     const installed = JSON.parse(readFileSync(expectedConfig, 'utf8'));
     expect(installed.mcpServers.botmux.command).toBe(join(daemonHome, '.botmux', 'bin', 'botmux'));
     expect(installed.mcpServers.botmux.args).toEqual(['mcp', 'serve']);
-    expect(installed.mcpServers.botmux.timeout).toBe(600_000);
+    expect(installed.mcpServers.botmux.timeout).toBe(750_000);
   }, 60_000);
 
   it('omits gateway env and does not touch relocated settings.json when no plugin MCP entries are enabled', async () => {
@@ -205,14 +213,17 @@ setInterval(() => {}, 1000);
     const launchRecord = join(root, 'runner-launch.json');
     const fakeRunner = join(root, 'fake-qoder-runner.mjs');
     writeFileSync(fakeRunner, `
-import { existsSync, writeFileSync } from 'node:fs';
-writeFileSync(${JSON.stringify(launchRecord)}, JSON.stringify({
+import { existsSync, renameSync, writeFileSync } from 'node:fs';
+const outputPath = ${JSON.stringify(launchRecord)};
+const outputTmp = outputPath + '.tmp-' + process.pid;
+writeFileSync(outputTmp, JSON.stringify({
   pid: process.pid,
   gatewaySocketPresent: !!process.env.BOTMUX_MCP_GATEWAY_SOCKET,
   gatewayRequired: process.env.BOTMUX_MCP_GATEWAY_REQUIRED ?? null,
   installEntry: process.env.BOTMUX_MCP_GATEWAY_INSTALL_ENTRY ?? null,
   configExists: existsSync(${JSON.stringify(relocatedConfig)}),
 }));
+renameSync(outputTmp, outputPath);
 process.stdout.write('Qoder CLI runner ready\\n›\\n');
 setInterval(() => {}, 1000);
 `);
@@ -292,12 +303,15 @@ setInterval(() => {}, 1000);
     const launchRecord = join(root, 'runner-launch.json');
     const fakeRunner = join(root, 'fake-qoder-runner.mjs');
     writeFileSync(fakeRunner, `
-import { existsSync, writeFileSync } from 'node:fs';
-writeFileSync(${JSON.stringify(launchRecord)}, JSON.stringify({
+import { existsSync, renameSync, writeFileSync } from 'node:fs';
+const outputPath = ${JSON.stringify(launchRecord)};
+const outputTmp = outputPath + '.tmp-' + process.pid;
+writeFileSync(outputTmp, JSON.stringify({
   pid: process.pid,
   expectedExists: existsSync(${JSON.stringify(expectedConfig)}),
   ambientExists: existsSync(${JSON.stringify(ambientConfig)}),
 }));
+renameSync(outputTmp, outputPath);
 process.stdout.write('Qoder CLI runner ready\\n›\\n');
 setInterval(() => {}, 1000);
 `);
@@ -377,15 +391,17 @@ setInterval(() => {}, 1000);
     const runnerPath = join(workDir, 'fake-qoder-runner.mjs');
     const capturePath = join(workDir, 'capture.json');
     writeFileSync(runnerPath, `
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const configDir = process.env.QODER_CONFIG_DIR;
 const settings = configDir ? JSON.parse(readFileSync(join(configDir, 'settings.json'), 'utf8')) : null;
-writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({
-  pid: process.pid,
+const outputPath = ${JSON.stringify(capturePath)};
+const outputTmp = outputPath + '.tmp-' + process.pid;
+writeFileSync(outputTmp, JSON.stringify({
   configDir,
   settings,
 }));
+renameSync(outputTmp, outputPath);
 process.stdout.write('Qoder CLI runner ready\\n›\\n');
 setInterval(() => {}, 1000);
 `);
@@ -434,7 +450,6 @@ setInterval(() => {}, 1000);
     }
     expect(existsSync(capturePath), logs.join('')).toBe(true);
     const capture = JSON.parse(readFileSync(capturePath, 'utf8'));
-    fakePids.add(capture.pid);
 
     const expectedIsolatedDir = realpathSync(join(botmuxHome, 'bots', appId, 'qoder'));
     expect(capture.configDir).toBe(expectedIsolatedDir);
@@ -474,15 +489,17 @@ setInterval(() => {}, 1000);
     const runnerPath = join(workDir, 'fake-qoder-runner.mjs');
     const capturePath = join(workDir, 'capture.json');
     writeFileSync(runnerPath, `
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const configDir = process.env.QODER_CONFIG_DIR;
 const settings = configDir ? JSON.parse(readFileSync(join(configDir, 'settings.json'), 'utf8')) : null;
-writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({
-  pid: process.pid,
+const outputPath = ${JSON.stringify(capturePath)};
+const outputTmp = outputPath + '.tmp-' + process.pid;
+writeFileSync(outputTmp, JSON.stringify({
   configDir,
   settings,
 }));
+renameSync(outputTmp, outputPath);
 process.stdout.write('Qoder CLI runner ready\\n›\\n');
 setInterval(() => {}, 1000);
 `);
@@ -533,7 +550,6 @@ setInterval(() => {}, 1000);
     }
     expect(existsSync(capturePath), logs.join('')).toBe(true);
     const capture = JSON.parse(readFileSync(capturePath, 'utf8'));
-    fakePids.add(capture.pid);
 
     const expectedUserQoder = realpathSync(join(userHome, 'qoder'));
     expect(capture.configDir).toBe(expectedUserQoder);
@@ -561,6 +577,7 @@ setInterval(() => {}, 1000);
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { installLocalPlugin } from './src/core/plugins/install.js';
+import { killProcessTree } from './test/helpers/process-tree.js';
 import { spawnNodeTsScript } from './test/helpers/ts-runner.js';
 
 const base = ${JSON.stringify(base)};
@@ -592,13 +609,16 @@ writeFileSync(join(home, '.botmux', 'config.json'), JSON.stringify({ plugins: ['
 
 const runnerPath = join(base, 'bin', 'fake-qoder-runner.mjs');
 writeFileSync(runnerPath, \`
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const capture = {
   gatewayRequired: process.env.BOTMUX_MCP_GATEWAY_REQUIRED ?? null,
   hostSettingsInSandbox: existsSync(join(process.env.HOME, '.qoder', 'settings.json')),
 };
-writeFileSync(join(process.env.BOTMUX_SEND_RELAY, 'capture.json'), JSON.stringify(capture));
+const capturePath = join(process.env.BOTMUX_SEND_RELAY, 'capture.json');
+const captureTmp = capturePath + '.tmp-' + process.pid;
+writeFileSync(captureTmp, JSON.stringify(capture));
+renameSync(captureTmp, capturePath);
 process.stdout.write('Qoder scratch runner ready\\\\n›\\\\n');
 setInterval(() => {}, 1000);
 \`);
@@ -643,8 +663,7 @@ while (Date.now() < deadline && !existsSync(join(outbox, 'capture.json'))) {
 const capture = existsSync(join(outbox, 'capture.json'))
   ? JSON.parse(readFileSync(join(outbox, 'capture.json'), 'utf8'))
   : null;
-worker.kill('SIGKILL');
-if (worker.exitCode === null) await new Promise(done => worker.once('exit', done));
+await killProcessTree(worker);
 
 console.log(JSON.stringify({
   capture,
