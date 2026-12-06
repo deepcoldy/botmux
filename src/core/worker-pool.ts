@@ -515,6 +515,16 @@ const restartCoordinator = new RestartCoordinator({ persistence: {
   },
 } });
 const topicEffortRestartReadiness = new Map<string, { attemptId: string; worker: DaemonSession['worker']; workerGeneration?: number; workerReady: boolean; cliReady: boolean; requested: import('../utils/traex-session-effort.js').TraexTopicEffortRestart }>();
+/**
+ * Pre-restart readiness snapshots keyed by restart-coordinator attempt id.
+ * requestSessionRestart optimistically clears workerReady/cliReady before
+ * sending the restart IPC; a correlated `restart_result failed+untouched`
+ * receipt means the worker rejected before any effect and the live CLI is
+ * still healthy, so the snapshot restores the real readiness gate for every
+ * caller (not only topic-effort). Consumed on any correlated receipt and in
+ * the synchronous start-failure catch.
+ */
+const untouchedRestartReadiness = new Map<string, { workerReady: boolean; cliReady: boolean }>();
 
 /** The worker emits a successful pin receipt once. A transient checkpoint write
  * failure therefore needs a daemon-owned, bounded retry rather than relying on
@@ -12322,6 +12332,9 @@ export function requestSessionRestart(
           ? { model, ...pinEffort, setAt: applyPin.setAt } : null;
         const nextStatuslineLaunchGen = !opts.topicEffort ? randomUUID() : undefined;
         if (opts.topicEffort) topicEffortRestartReadiness.set(ds.session.sessionId, { attemptId, worker: ds.worker, workerGeneration: ds.workerGeneration, workerReady: !!ds.workerReady, cliReady: !!ds.cliReady, requested: opts.topicEffort });
+        // Snapshot the real pre-restart readiness for the untouched-receipt
+        // rollback path (R19 P2-2), keyed by the coordinator attempt id.
+        untouchedRestartReadiness.set(attemptId, { workerReady: !!ds.workerReady, cliReady: !!ds.cliReady });
         ds.workerReady = false;
         // Do not infer the replacement's adapter from either the old init
         // snapshot or the live bot config. Until this exact attempt succeeds,
@@ -12381,6 +12394,15 @@ export function requestSessionRestart(
       });
     } catch (error) {
       start.failure = { error };
+      // Roll back the optimistic readiness clears before the abort callback
+      // re-observes the healthy old CLI (R19 P2-2); the snapshot is absent
+      // when the failure happened before the clears (e.g. model persistence).
+      const priorReadiness = untouchedRestartReadiness.get(attemptId);
+      if (priorReadiness) {
+        ds.workerReady = priorReadiness.workerReady;
+        ds.cliReady = priorReadiness.cliReady;
+      }
+      untouchedRestartReadiness.delete(attemptId);
       // The restart-begin hold was opened before the attempt failed to start
       // (persistence/send/fork error): let the daemon roll it back and re-arm
       // the still-healthy old CLI instead of holding until the TTL.
@@ -12418,6 +12440,7 @@ export function requestSessionRestart(
 
 export function __testOnly_resetRestartCoordinator(): void {
   topicEffortRestartReadiness.clear();
+  untouchedRestartReadiness.clear();
   for (const timer of codexModelPinCheckpointRetryTimers.values()) clearTimeout(timer);
   codexModelPinCheckpointRetryTimers.clear();
   restartCoordinator.reset();
@@ -32176,6 +32199,26 @@ function setupWorkerHandlers(
           }
           topicEffortRestartReadiness.delete(ds.session.sessionId);
         }
+        // R19 P2-2: an untouched receipt means the restart had no effect on
+        // the live worker/CLI; roll back the optimistic readiness clears from
+        // requestSessionRestart for EVERY caller before the abort callback
+        // re-observes, so the real worker/cli readiness gate allows compact
+        // re-arm. The topic-effort block above restores its own snapshot;
+        // this general snapshot covers the ordinary /restart path. Consume
+        // the entry on every correlated receipt.
+        const priorRestartReadiness = untouchedRestartReadiness.get(msg.attemptId);
+        if (restartSettled && msg.untouched) {
+          if (priorRestartReadiness) {
+            ds.workerReady = priorRestartReadiness.workerReady;
+            ds.cliReady = priorRestartReadiness.cliReady;
+          } else if (msg.status === 'failed') {
+            // No snapshot (older/caller path): untouched guarantees the live
+            // worker and its CLI were never disturbed.
+            ds.workerReady = true;
+            ds.cliReady = true;
+          }
+        }
+        untouchedRestartReadiness.delete(msg.attemptId);
         // R18 P2-3: a correlated `failed` receipt with `untouched` means the
         // worker rejected the restart BEFORE entering restartCliProcess — the
         // old CLI is still healthy and no cli_restart_begin/ready/exit edge

@@ -370,6 +370,14 @@ interface AutoCompactState {
      *  release it. The hold stays blocking until a new recovery episode's
      *  restart-begin replaces it (or TTL/cancel/worker-exit clears it). */
     recoveryAwaitNewEpisode?: boolean;
+    /** Set when the hold was opened/refreshed by an episode-LESS daemon choke
+     *  begin (requestSessionRestart fires before the worker's episode-bearing
+     *  cli_restart_begin). Until that worker episode begin refreshes the hold
+     *  with a token, any same-generation prompt_ready/settled edge — including
+     *  a queued old-CLI ready that predates the restart — must NOT release it.
+     *  A token-bearing holdArm clears the flag; a cross-generation replacement
+     *  ready still supersedes; the abort seam clears it authoritatively. */
+    awaitWorkerEpisode?: boolean;
     /** 'prompt_ready' holds release on the replacement prompt_ready (ordinary
      *  restarts); 'settled' holds (Codex auto-upgrade with post-prompt
      *  runtime/thread verification) release only on the verified settled edge. */
@@ -567,6 +575,9 @@ export class AutoCompactCoordinator {
       since: this.now(),
       ownerGeneration,
       episodeToken: episodeToken ?? existingHold?.episodeToken,
+      // Only an episode-bearing worker begin establishes the restart episode.
+      // An episode-less daemon choke begin leaves the hold awaiting it.
+      awaitWorkerEpisode: episodeToken === undefined,
       releaseOn: effectiveReleaseOn,
     };
     // Proactive backstop: if the ready/settled release is lost, expire the hold
@@ -676,6 +687,15 @@ export class AutoCompactCoordinator {
     const crossWorkerGeneration = ownerGeneration !== undefined
       && hold.ownerGeneration !== undefined
       && ownerGeneration !== hold.ownerGeneration;
+    // R19 P2-1: a hold awaiting the worker's episode-bearing begin must not
+    // be released by a same-generation edge in the gap — notably a queued
+    // prompt_ready from the OLD CLI that arrived before the worker's
+    // cli_restart_begin. The worker episode begin replaces the hold with
+    // awaitWorkerEpisode=false; a cross-generation replacement ready still
+    // supersedes (cold refork has no in-worker episode begin).
+    if (!crossWorkerGeneration && hold.awaitWorkerEpisode) {
+      return false;
+    }
     // Episode equality is scoped to one worker generation inside the helper;
     // across a newer generation the replacement worker supersedes the old
     // worker-local episode tokens (cold refork, local counter restarted at 0).
@@ -686,6 +706,27 @@ export class AutoCompactCoordinator {
     // prompt_ready within the same worker generation; a cross-generation
     // replacement is a fresh worker and clears the stale barrier.
     if (!crossWorkerGeneration && hold.recoveryAwaitNewEpisode) {
+      return false;
+    }
+    this.clearRestartHold(state);
+    return true;
+  }
+
+  /**
+   * Authoritative rollback of a restart hold when the attempt failed BEFORE
+   * any worker episode took effect — the synchronous start-failure catch and
+   * the correlated `restart_result failed+untouched` receipt both route here.
+   * Unlike {@link releaseArmHold}, this clears an `awaitWorkerEpisode` hold
+   * (there will be no worker episode begin) subject only to the monotonic
+   * owner fence. Returns whether a hold was cleared.
+   */
+  abortRestartHold(sessionId: string, ownerGeneration?: number): boolean {
+    const state = this.states.get(sessionId);
+    const hold = state?.restartHold;
+    if (!state || !hold) return false;
+    if (ownerGeneration !== undefined
+      && hold.ownerGeneration !== undefined
+      && ownerGeneration < hold.ownerGeneration) {
       return false;
     }
     this.clearRestartHold(state);

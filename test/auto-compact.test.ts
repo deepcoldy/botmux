@@ -794,10 +794,11 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     expect(vi.getTimerCount()).toBe(1);
 
     // Restart-begin opens the hold and clears the chain; repeated begin
-    // notifications (function entry + restore pass) are idempotent. The only
-    // pending timer is the hold TTL backstop.
-    h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade');
-    h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade_restore_pass_1');
+    // notifications (function entry + restore pass) share the same stable
+    // upgrade episode token and are idempotent. The only pending timer is the
+    // hold TTL backstop.
+    h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade', 1, 'prompt_ready', 3);
+    h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade_restore_pass_1', 1, 'prompt_ready', 3);
     expect(vi.getTimerCount()).toBe(1);
 
     // A late/queued idle observation during restoring must not re-arm even
@@ -806,9 +807,9 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     h.coordinator.observe(h.observation);
     expect(vi.getTimerCount()).toBe(1);
 
-    // Replacement prompt_ready releases the hold (and its TTL); its first idle
-    // arms a full 5s debounce and fires exactly once.
-    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready')).toBe(true);
+    // Replacement prompt_ready carrying the matching episode releases the hold
+    // (and its TTL); its first idle arms a full 5s debounce and fires once.
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1, 3)).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
     h.coordinator.observe(h.observation);
     expect(vi.getTimerCount()).toBe(1);
@@ -870,8 +871,9 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     expect(vi.getTimerCount()).toBe(1);
 
     // A legitimate newer-generation restart supersedes the old arm: the gen-2
-    // begin clears the gen-1 timer and owns the hold (TTL timer remains).
-    h.coordinator.holdArm('s1', 'restart-begin:slash', 2, 'prompt_ready');
+    // begin (with its worker episode token) clears the gen-1 timer and owns
+    // the hold (TTL timer remains).
+    h.coordinator.holdArm('s1', 'restart-begin:slash', 2, 'prompt_ready', 22);
     expect(vi.getTimerCount()).toBe(1);
 
     // A stale older begin (old worker late IPC) must not replace the newer hold.
@@ -883,8 +885,9 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     h.coordinator.observe(h.observation);
     expect(vi.getTimerCount()).toBe(1);
 
-    // The matching owner release clears the hold+TTL and the next idle arms.
-    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 2)).toBe(true);
+    // The matching owner + episode release clears the hold+TTL and the next
+    // idle arms.
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 2, 22)).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
     h.coordinator.observe(h.observation);
     expect(vi.getTimerCount()).toBe(1);
@@ -910,7 +913,7 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
 
   it('upgrade hold is not released by prompt_ready mode but by settled mode (R9 P2-3)', () => {
     const h = makeTeardownHarness();
-    h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade_restore_pass_1', 1, 'settled');
+    h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade_restore_pass_1', 1, 'settled', 7);
     expect(vi.getTimerCount()).toBe(1); // hold TTL
 
     // Intermediate prompt_ready release (mode prompt_ready) must not clear it.
@@ -918,8 +921,9 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     h.coordinator.observe(h.observation); // still held -> no arm
     expect(vi.getTimerCount()).toBe(1);
 
-    // Verified settled edge releases (TTL cleared); idle arms the full debounce.
-    expect(h.coordinator.releaseArmHold('s1', 'settled')).toBe(true);
+    // Verified settled edge carrying the matching episode releases (TTL
+    // cleared); idle arms the full debounce.
+    expect(h.coordinator.releaseArmHold('s1', 'settled', 1, 7)).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
     h.coordinator.observe(h.observation);
     expect(vi.getTimerCount()).toBe(1);
@@ -962,13 +966,14 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
   it('failed-upgrade terminal release lets a same-gen recovery restart use prompt_ready (R12 P2-4)', () => {
     const h = makeTeardownHarness();
     // Failed upgrade episode's verification-gated hold (owner gen1, settled).
-    h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade', 1, 'settled');
-    // Worker emits cli_restart_settled outcome=failed at the terminal; daemon
-    // releases the settled hold (generation-monotonic).
-    expect(h.coordinator.releaseArmHold('s1', 'settled', 1)).toBe(true);
-    // A new ordinary recovery /restart begins same generation, prompt_ready class.
-    h.coordinator.holdArm('s1', 'restart-begin:slash', 1, 'prompt_ready');
-    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1)).toBe(true);
+    h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade', 1, 'settled', 7);
+    // Worker emits cli_restart_settled outcome=failed at the terminal; the
+    // R12-era direct settled release clears this hold.
+    expect(h.coordinator.releaseArmHold('s1', 'settled', 1, 7)).toBe(true);
+    // A new ordinary recovery /restart begins same generation with its own
+    // episode, prompt_ready class.
+    h.coordinator.holdArm('s1', 'restart-begin:slash', 1, 'prompt_ready', 8);
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1, 8)).toBe(true);
     h.coordinator.observe(h.observation);
     expect(vi.getTimerCount()).toBe(1);
   });
@@ -1106,6 +1111,43 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 2)).toBe(true);
     h.coordinator.observe(obsGen2);
     expect(vi.getTimerCount()).toBe(1); // debounce armed after release
+  });
+
+  it('episode-less choke hold awaits the worker episode; a queued token-less old ready cannot release it (R18 supplemental 6210626613 P2-1)', () => {
+    const h = makeTeardownHarness();
+    // Daemon choke begin for a live-worker restart carries no episode.
+    h.coordinator.holdArm('s1', 'restart-begin:slash', 1, 'prompt_ready');
+    // A queued old-CLI prompt_ready (no episode token) arrives before the
+    // worker's episode-bearing cli_restart_begin: must be denied.
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1)).toBe(false);
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1, undefined)).toBe(false);
+    h.coordinator.observe(h.observation); // hold still blocks
+    expect(vi.getTimerCount()).toBe(1); // hold TTL only
+    // The worker episode begin refreshes the hold with the stable token.
+    h.coordinator.holdArm('s1', 'restart-begin:cli_restart:slash', 1, 'prompt_ready', 9);
+    // A stale ready carrying the PREVIOUS episode token cannot release the
+    // new episode hold once the await window has closed.
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1, 8)).toBe(false);
+    // The replacement's episode-matching ready releases and arms the debounce.
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1, 9)).toBe(true);
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it('abortRestartHold clears an await-worker-episode hold authoritatively (R18 supplemental 6210626613 P2-2)', () => {
+    const h = makeTeardownHarness();
+    h.coordinator.holdArm('s1', 'restart-begin:slash', 1, 'prompt_ready');
+    // Generic release cannot clear the awaiting hold (no episode edge exists).
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1)).toBe(false);
+    // The untouched-failure / sync-start-failure abort seam rolls it back.
+    expect(h.coordinator.abortRestartHold('s1', 1)).toBe(true);
+    expect(h.coordinator.abortRestartHold('s1', 1)).toBe(false); // idempotent
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(1); // debounce armed for the healthy old CLI
+    // Monotonic owner fence still applies to the abort seam.
+    h.coordinator.holdArm('s2', 'restart-begin:gen2', 2, 'prompt_ready');
+    expect(h.coordinator.abortRestartHold('s2', 1)).toBe(false);
+    expect(h.coordinator.abortRestartHold('s2', 2)).toBe(true);
   });
 
   it('stale episode verified settled cannot release the current settled hold (R14 review 6209964262)', () => {
@@ -1629,6 +1671,13 @@ describe('auto-compact unattended worker write gate', () => {
     expect(workerPool).toContain("restartSettled && msg.status === 'failed' && msg.untouched");
     expect(workerPool.split('callbacks?.onSessionRestartAborted?.(').length - 1).toBe(2);
     expect(daemon).toContain('onSessionRestartAborted(ds, context)');
+    // R19: await-worker-episode barrier, authoritative abort seam, and the
+    // untouched-readiness snapshot restoration in the pool.
+    expect(autoCompact).toContain('awaitWorkerEpisode');
+    expect(autoCompact).toContain('abortRestartHold(sessionId: string, ownerGeneration?: number)');
+    expect(daemon).toContain('autoCompactCoordinator.abortRestartHold(');
+    expect(workerPool).toContain('untouchedRestartReadiness');
+    expect(workerPool).toContain('untouchedRestartReadiness.set(attemptId, { workerReady: !!ds.workerReady, cliReady: !!ds.cliReady })');
     expect(daemon).toContain('reclassifyHoldForRecovery(');
     expect(workerPool).toContain('callbacks?.onSessionRestartAborted?.(');
     // The daemon implements the lifecycle hooks.

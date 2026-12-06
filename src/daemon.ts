@@ -39366,11 +39366,16 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       );
     },
     onSessionRestartAborted(ds, context) {
-      // The restart attempt failed to start (persistence/send/fork error) after
-      // the begin hold was opened: roll the hold back and re-arm the still
-      // healthy old CLI so compaction is not stuck until the TTL.
-      const released = autoCompactCoordinator.releaseArmHold(
-        ds.session.sessionId, 'prompt_ready', context.workerGeneration,
+      // The restart attempt failed before any worker episode took effect
+      // (synchronous persistence/send/fork error, or a correlated
+      // restart_result failed+untouched receipt): roll the begin hold back
+      // through the authoritative abort seam (it clears an
+      // awaitWorkerEpisode hold that no ready edge will ever release) and
+      // re-observe the still-healthy old CLI so compaction is not stuck
+      // until the TTL. Readiness flags are restored by the pool for
+      // untouched receipts before this callback fires.
+      const released = autoCompactCoordinator.abortRestartHold(
+        ds.session.sessionId, context.workerGeneration,
       );
       if (released) observeAutoCompact(ds, 'idle');
     },

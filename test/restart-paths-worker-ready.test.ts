@@ -365,6 +365,11 @@ describe('#1863 CLI crash auto-restart (reason cli_crash)', () => {
     expect(abortDs).toBe(ds);
     expect(context.workerGeneration).toBe(ds.workerGeneration);
     expect(context.error).toBeInstanceOf(Error);
+    // R18 supplemental P2-2: the optimistic workerReady/cliReady clears from
+    // requestSessionRestart are rolled back by the untouched receipt, so the
+    // abort re-observe passes the real readiness gate (arm can fire at 5s).
+    expect(ds.workerReady).toBe(true);
+    expect(ds.cliReady).toBe(true);
 
     // A non-untouched failure (effects happened; exit/settled convergence owns
     // the hold) must NOT route through the pre-effect abort hook.
