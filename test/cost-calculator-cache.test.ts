@@ -166,8 +166,7 @@ function expectLargeDeltaBoundedTailRead(baseOffset: number): void {
   expect(calls.some((call) => Number(call[3]) === 1 && Number(call[4]) === baseOffset - 1)).toBe(true);
   const requestedBytes = calls.reduce((sum, call) => sum + Number(call[3]), 0);
   expect(requestedBytes).toBeLessThanOrEqual(
-    1
-    + CODEX_USAGE_TRANSCRIPT_TAIL_BYTES,
+    1 + CODEX_USAGE_TRANSCRIPT_TAIL_BYTES,
   );
 }
 
@@ -623,6 +622,26 @@ describe('readSessionTokenUsageFile caching', () => {
     });
   });
 
+  it.each(['codex', 'traex'] as const)('recovers the model on a cold %s read when only usage fits in the tail', cliId => {
+    const p = join(dir, 'codex-cold-model-widen.jsonl');
+    const finalSize = MAX_USAGE_TRANSCRIPT_BYTES + 8 * 1024 * 1024;
+    writeFileSync(p, '');
+    truncateSync(p, finalSize - 6 * 1024 * 1024);
+    appendFileSync(p, `\n${codexModelLine('old-model')}\n${codexModelLine('current-model')}\n`);
+    appendFileSync(p, Buffer.alloc(finalSize - fileSize(p), 0x20));
+    appendFileSync(p, `\n${codexCountLine(500, 60, 200, { used: 240, window: 1_000 })}\n`);
+    vi.spyOn(transcriptResolver, 'resolveSessionTranscriptPath').mockReturnValue({ path: p } as any);
+    vi.mocked(readSync).mockClear();
+
+    const snapshot = getSessionUsageSnapshot({ cliId, sessionId: 'bot', fresh: true });
+    expect(snapshot.tokens).toMatchObject({ in: 500, out: 60, cacheReadTokens: 200, model: 'current-model' });
+    expect(snapshot.context).toMatchObject({ usedTokens: 240 });
+    expect(requestedBytes()).toBeLessThanOrEqual(CODEX_USAGE_TRANSCRIPT_TAIL_BYTES + CODEX_USAGE_MAX_BACKSCAN_BYTES + 2);
+    vi.mocked(readSync).mockClear();
+    expect(getSessionUsageSnapshot({ cliId, sessionId: 'bot', fresh: true }).tokens?.model).toBe('current-model');
+    expect(requestedBytes()).toBe(0);
+  });
+
   it('widens to recover the model when the cached read had one but the tail window does not', () => {
     // Model rides on turn_context lines. Warm read captured a model, so the
     // session is known to carry one; when a >4MiB burst pushes it (and the last
@@ -872,7 +891,7 @@ describe('readSessionTokenUsageFile caching', () => {
     });
 
     vi.mocked(readSync).mockClear();
-    appendLargeCodexDelta(p, codexCountLine(500, 60, 200, { used: 240, window: 1_000 }));
+    appendLargeCodexDelta(p, `${codexModelLine('current-model')}\n${codexCountLine(500, 60, 200, { used: 240, window: 1_000 })}`);
     const baseOffset = fileSize(p) - CODEX_USAGE_TRANSCRIPT_TAIL_BYTES;
     now += 20_000;
 
@@ -1407,7 +1426,8 @@ describe('readSessionTokenUsageFile caching', () => {
     });
     expect(vi.mocked(readSync).mock.calls.some((call) => Number(call[3]) === 1 && Number(call[4]) === oldSourceOffset - 1)).toBe(true);
     expect(vi.mocked(readSync).mock.calls.some((call) => Number(call[3]) === 1 && Number(call[4]) === tailBaseOffset - 1)).toBe(true);
-    expect(requestedBytes()).toBe(CODEX_USAGE_TRANSCRIPT_TAIL_BYTES + 2);
+    // No model exists in this fixture, so the rebuild also tries the bounded back-scan.
+    expect(requestedBytes()).toBe(CODEX_USAGE_TRANSCRIPT_TAIL_BYTES + CODEX_USAGE_MAX_BACKSCAN_BYTES + 3);
   });
 
   it('rebuilds Codex usage when the same inode is rewritten and grows slightly', () => {

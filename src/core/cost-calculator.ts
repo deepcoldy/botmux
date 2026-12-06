@@ -954,14 +954,9 @@ function aggregateHasCodexUsage(agg: TokenUsageAggregate): boolean {
   return !!agg.latestCodexUsage || !!agg.latestContextUsage;
 }
 
-/** The two cumulative-usage metrics recovered. Used to decide when the bounded
- *  widen can stop: cumulative and context can sit on different lines, so a
- *  window that caught only one is not complete. Model is handled separately
- *  (see the model back-fill below) — it is a stable session-level attribute, so
- *  gating the (bounded) widen on it would force a re-scan for every rollout that
- *  simply never re-emits a model line inside the tail window. */
+/** Cumulative usage, context, and model can sit on different lines. */
 function aggregateHasAllCodexMetrics(agg: TokenUsageAggregate): boolean {
-  return !!agg.latestCodexUsage && !!agg.latestContextUsage;
+  return !!agg.latestCodexUsage && !!agg.latestContextUsage && !!agg.model;
 }
 
 interface UsageReadResult {
@@ -1163,19 +1158,17 @@ function readCodexTokenAggregateCached(
   } else {
     // Oversized cold/bounded read. Fast path: scan the last tail window. Widen
     // ONCE to the back-scan budget and re-scan that whole window when the fast
-    // path is incomplete — either the two usage metrics (cumulative/context)
-    // are not both present, or this session is KNOWN to carry a model (the
-    // cached read had one) but the fast window has none. A single >4MiB turn can
+    // path is incomplete — cumulative usage, context, or model is missing.
+    // This also applies to cold reads without a cached model. A >4MiB turn can
     // push the newest token_count — or a just-switched model line — out of the
     // tail window; the widen recovers the true latest of all of them. A single
     // widened pass (not a 4/8/.../32 ladder) keeps the worst-case synchronous
-    // read at tail + budget, not their sum. Each pass scans from a fresh state;
+    // read at tail + budget, not the sum of intermediate windows. Each pass starts fresh;
     // Codex token_count/model are latest-wins, so re-folding older lines first
     // and letting the newest overwrite last is exact. Model is NOT inherited
     // from cache: a widen that still finds none fails closed to empty rather
     // than risk shipping a stale model (which mis-prices the ledger) after an
     // append-only model switch.
-    const cachedHadModel = sameOpenFileAsCache && !!previousAgg?.model;
     baseOffset = Math.max(0, fdStat.size - CODEX_USAGE_TRANSCRIPT_TAIL_BYTES);
     let win = scanFromWindow(baseOffset, false);
     if (!win) {
@@ -1183,8 +1176,7 @@ function readCodexTokenAggregateCached(
       usageFileCache.delete(key);
       return null;
     }
-    const fastPathIncomplete = !aggregateHasAllCodexMetrics(win.previewAgg)
-      || (cachedHadModel && !win.previewAgg.model);
+    const fastPathIncomplete = !aggregateHasAllCodexMetrics(win.previewAgg);
     if (fastPathIncomplete && baseOffset > 0) {
       const widenedBaseOffset = Math.max(0, fdStat.size - CODEX_USAGE_MAX_BACKSCAN_BYTES);
       if (widenedBaseOffset < baseOffset) {

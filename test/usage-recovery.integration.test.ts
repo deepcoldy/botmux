@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { mkdtempSync, appendFileSync, writeFileSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, appendFileSync, writeFileSync, readdirSync, readFileSync, rmSync, truncateSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -11,10 +11,35 @@ vi.mock('../src/services/transcript-resolver.js', () => ({
   __resetTranscriptResolverCacheForTest: () => {},
   kimiEnvForBot: () => ({}),
 }));
-import { getSessionTokenUsage, __resetSessionUsageCachesForTest } from '../src/core/cost-calculator.js';
+import { getSessionTokenUsage, MAX_USAGE_TRANSCRIPT_BYTES, __resetSessionUsageCachesForTest } from '../src/core/cost-calculator.js';
 import { recordSessionUsage, recordUsageForDaemonSession, reconcileUsageForDaemonSession, __resetUsageLedgerMemoryForTest } from '../src/services/usage-ledger.js';
 
 describe('native rollout to restored ledger', () => {
+  it('writes the native model once after a cold oversized rollout read', () => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'recovery-cold-model-'));
+    try {
+      paths.rollout = join(root, 'rollout.jsonl');
+      const size = MAX_USAGE_TRANSCRIPT_BYTES + 8 * 1024 * 1024;
+      writeFileSync(paths.rollout, '');
+      truncateSync(paths.rollout, size - 6 * 1024 * 1024);
+      appendFileSync(paths.rollout, '\n' + JSON.stringify({ type: 'turn_context', payload: { model: 'native-model' } }) + '\n');
+      appendFileSync(paths.rollout, Buffer.alloc(size - statSync(paths.rollout).size, 0x20));
+      appendFileSync(paths.rollout, '\n' + JSON.stringify({ type: 'event_msg', timestamp: '2026-01-01T12:00:00Z',
+        payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 500, output_tokens: 60, cached_input_tokens: 200 },
+          last_token_usage: { total_tokens: 240 }, model_context_window: 1_000 } } }) + '\n');
+      const ledgerDir = join(root, 'ledger');
+      const ds = { session: { sessionId: 'cold-model', cliId: 'codex', cliSessionId: 'native' } } as any;
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toMatchObject({ model: 'native-model', inputTokens: 300, cacheReadTokens: 200, outputTokens: 60 });
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toBeNull();
+      const records = readdirSync(ledgerDir).filter(name => name.endsWith('.jsonl'))
+        .flatMap(name => readFileSync(join(ledgerDir, name), 'utf8').trim().split('\n').map(line => JSON.parse(line)));
+      expect(records).toHaveLength(1);
+      expect(records[0].model).toBe('native-model');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it('recovers repeated-prefix continuation segments without double counting', () => {
     __resetUsageLedgerMemoryForTest();
     __resetSessionUsageCachesForTest();
