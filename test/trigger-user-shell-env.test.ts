@@ -41,6 +41,10 @@ const assemble = new Function('cfg', 'process', 'sessionIdentityBinDir', 'join',
   // contract scenarios never launch Antigravity; inert values make every
   // Antigravity branch short-circuit before its other free variables.
   'agyTransport', 'effectiveCliId',
+  // The Herdr resume-target wiring (PR #4287) added an unconditional
+  // `let nativeResumeTarget = effectiveCliSessionId;` inside this slice; the
+  // spawn-local native id is inert for these shell-env contract scenarios.
+  'effectiveCliSessionId',
   `${assembly}\nreturn identityShellEnv;`);
 
 function workerShellEnv(sessionDataDir: string | undefined, enabled = true, tools = ['bytedcli'], boundLark = false, path?: string, sandboxRequested = false, launch: { cliId?: string; wrapperCli?: string; path?: string } = {}): Record<string, string> {
@@ -54,6 +58,8 @@ function workerShellEnv(sessionDataDir: string | undefined, enabled = true, tool
     undefined,
     // Inert Antigravity spawn locals (see the Function parameter list).
     undefined, undefined,
+    // Inert spawn-local native resume id for the PR #4287 slice line.
+    undefined,
   );
 }
 

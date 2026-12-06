@@ -37,6 +37,8 @@ export const ATOMCODE_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['hig
 /** CodeBuddy Code `--effort` levels shared with botmux's vocabulary (its own
  *  `minimal` has no botmux name; botmux's `ultra` has no CodeBuddy level). */
 export const CODEBUDDY_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+/** Qoder CLI's ACP reasoning_effort config option supports standard effort levels per model. */
+export const QODERCLI_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 /** Only Haiku is withheld: it takes no effort parameter at all, yet the adapter
  *  lists it in `modelChoices` (both `haiku` and the pinned `claude-haiku-4-5-…`),
@@ -127,7 +129,7 @@ export function isBackendVariantCliId(cliId: string | undefined): boolean {
 
 export function isConfigurableReasoningCliId(cliId: string | undefined): boolean {
   return isCodexReasoningCliId(cliId) || cliId === 'grok' || isBackendVariantCliId(cliId)
-    || cliId === 'claude-code' || cliId === 'kimi' || cliId === 'minimax' || cliId === 'atomcode' || cliId === 'doubao' || cliId === 'codebuddy'
+    || cliId === 'claude-code' || cliId === 'kimi' || cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'doubao' || cliId === 'codebuddy'
     // ZCode's per-model levels are declared in its own provider catalog and can
     // differ per model (grok-4.6 tops out at xhigh, GLM/Opus go to max, MiMo is
     // a switch). The launch path resolves the closest supported level, so the
@@ -337,6 +339,7 @@ export function reasoningEffortsForCliModel(
   if (cliId === 'antigravity') return ANTIGRAVITY_REASONING_EFFORTS;
   if (cliId === 'atomcode') return ATOMCODE_REASONING_EFFORTS;
   if (cliId === 'codebuddy') return CODEBUDDY_REASONING_EFFORTS;
+  if (cliId === 'qodercli') return QODERCLI_REASONING_EFFORTS;
   if (cliId === 'doubao') return DOUBAO_REASONING_EFFORTS;
   if (cliId === 'pi') return PI_REASONING_EFFORTS;
   if (cliId === 'grok') return grokReasoningEffortsForModel(model);

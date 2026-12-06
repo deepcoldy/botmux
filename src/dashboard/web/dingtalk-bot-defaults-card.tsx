@@ -50,6 +50,7 @@ export function dingtalkConfigPatch(config: DingtalkConfigViewDto, users: string
     revision: config.revision, displayName: config.displayName,
     cli: config.cli, backend: config.backend, model: config.model,
     workingDirectory: config.workingDirectory, groupSessionMode: config.groupSessionMode,
+    hideLocalAddresses: config.hideLocalAddresses,
     allowedUsers: [...new Set(users.split(/\r?\n/).map(value => value.trim()).filter(Boolean))],
   };
 }
@@ -218,6 +219,10 @@ export function DingtalkBotDefaultsCard({ connection, client = dingtalkStore }: 
                   <option value="per_user">{tr('dingtalk.mode.per_user')}</option>
                   <option value="shared">{tr('dingtalk.mode.shared')}</option>
                 </select>
+              </label></div>
+              <div className="bd-row"><label><span>{tr('dingtalk.field.hideLocalAddresses')}</span>
+                <input type="checkbox" name="hideLocalAddresses" checked={config.hideLocalAddresses}
+                  onChange={event => update('hideLocalAddresses', event.currentTarget.checked)} />
               </label></div>
               <div className="bd-row"><label><span>{tr('dingtalk.field.allowedUsers')}</span>
                 <textarea name="allowedUsers" rows={4} value={users} onChange={event => { setUsers(event.currentTarget.value); setSaved(false); }} />

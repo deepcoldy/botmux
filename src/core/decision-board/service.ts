@@ -12,6 +12,7 @@ import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Locale } from '../../i18n/types.js';
+import { boardSummaryHash } from '../../dashboard/web/decision-board-model.js';
 import type { Brand } from '../../im/lark/lark-hosts.js';
 import type { LarkAttachment } from '../../types.js';
 import { parseDashboardImageUploads } from '../dashboard-images.js';
@@ -67,6 +68,8 @@ import {
   DECISION_CARD_ACTION_NOTE,
   DECISION_CARD_ACTION_PICK,
   DecisionCards,
+  TaskBoardCard,
+  TASK_BOARD_ACTION_DONE,
   cardNoteText,
   decisionAskKey,
 } from './card.js';
@@ -296,6 +299,7 @@ export class DecisionBoardService {
   private storeRef?: DecisionBoardStore;
   private readonly delivering = new Map<number, Promise<BoardBatch>>();
   readonly cards?: DecisionCards;
+  readonly taskBoardCard?: TaskBoardCard;
   /** 批次按编号顺序逐个投递：较早的一批先进管家会话，覆盖标记在投递那一刻读，先后才对得上。 */
   private deliveryChain: Promise<unknown> = Promise.resolve();
   private sweeping = false;
@@ -330,24 +334,39 @@ export class DecisionBoardService {
         isCardGone: error => sink.isCardGone(error),
         log: (level, message) => this.deps.log(level, message),
       });
+      this.taskBoardCard = new TaskBoardCard({
+        store: () => this.store(), appId: () => this.appId, locale: () => this.deps.locale(),
+        steward: () => this.deps.steward(), links: seq => this.itemLinks(seq),
+        summaryUrl: () => {
+          const origin = this.deps.dashboardOrigin();
+          return origin ? `${origin}/${boardSummaryHash({ appId: this.appId, view: 'all' })}` : undefined;
+        },
+        brand: () => this.deps.brand(), hasOwner: () => !!this.deps.ownerOpenId(),
+        sendCard: (chatId, card, uuid) => sink.sendCard(chatId, card, uuid),
+        updateCard: (messageId, card) => sink.updateCard(messageId, card),
+        isCardGone: error => sink.isCardGone(error), log: (level, message) => this.deps.log(level, message),
+      });
     }
   }
 
   /** 卡片同步不挡看板写入：失败只记日志（DecisionCards 内部已兜住）。 */
   private syncCard(seq: number, create = false): void {
-    if (!this.cards) return;
-    void this.cards.sync(seq, { create });
+    if (this.cards) void this.cards.sync(seq, { create });
+    if (this.taskBoardCard) void this.taskBoardCard.refresh();
   }
 
   /** 等卡片同步跑完（测试用）。 */
   async cardsIdle(): Promise<void> {
     await this.cards?.idle();
+    await this.taskBoardCard?.idle();
   }
 
   /** daemon 起来后对一遍卡片：补发上次没发出去的、刷新内容过期的（含批次在重启前后变了状态）。 */
   async reconcileCards(): Promise<void> {
-    if (!this.cards || !this.isSteward()) return;
-    await this.cards.reconcile();
+    if (this.cards && this.isSteward()) await this.cards.reconcile();
+    if (this.taskBoardCard && (this.isSteward() || this.storeRef || existsSync(decisionBoardDbPath(this.deps.dataDir)))) {
+      await this.taskBoardCard.reconcile();
+    }
   }
 
   private get appId(): string { return this.deps.larkAppId(); }
@@ -368,6 +387,7 @@ export class DecisionBoardService {
     this.taskTimer = undefined;
     this.taskPending.clear();
     this.cards?.stop();
+    this.taskBoardCard?.stop();
     this.storeRef?.close();
     this.storeRef = undefined;
   }
@@ -708,6 +728,7 @@ export class DecisionBoardService {
           actorRef: ctx.sessionId,
         });
         if (res.handled) this.syncCard(seq);
+        else if (this.taskBoardCard) void this.taskBoardCard.refresh();
         return { seq, eventId: res.eventId, handledDecisions: res.handled, ...this.itemLinks(seq) };
       }
       case 'attach': {
@@ -1277,6 +1298,7 @@ export class DecisionBoardService {
     const T = CARD_TOASTS[this.deps.locale() === 'en' ? 'en' : 'zh'];
     const cards = this.cards;
     const v = click.value;
+    if (v.card === 'task_board') return this.taskBoardClick(click);
     if (!cards || v.app !== this.appId) return { toast: { type: 'warning', content: T.unavailable } };
     const owner = this.deps.ownerOpenId();
     if (!owner || !click.operatorOpenId || click.operatorOpenId !== owner) {
@@ -1354,6 +1376,37 @@ export class DecisionBoardService {
       toast: { type: 'success', content: res.toast!.content },
       deliver: async () => { await this.deliverBatch(batchId); },
     };
+  }
+
+  private taskBoardClick(click: BoardCardClick): BoardCardClickResult {
+    const board = this.taskBoardCard;
+    const v = click.value;
+    if (!board || v.app !== this.appId || v.action !== TASK_BOARD_ACTION_DONE || v.kind !== 'task_done') {
+      return { toast: { type: 'warning', content: CARD_TOASTS[this.deps.locale()].unavailable } };
+    }
+    const owner = this.deps.ownerOpenId();
+    if (!owner || click.operatorOpenId !== owner) {
+      return { toast: { type: 'error', content: this.deps.locale() === 'en' ? 'Only the owner can operate' : '只有 owner 可以操作' } };
+    }
+    const seq = typeof v.seq === 'number' ? v.seq : typeof v.seq === 'string' && /^\d{1,9}$/.test(v.seq) ? Number(v.seq) : NaN;
+    if (!Number.isSafeInteger(seq) || seq <= 0) return { toast: { type: 'warning', content: CARD_TOASTS[this.deps.locale()].unavailable } };
+    const actor = click.operatorUnionId && /^[A-Za-z0-9_-]{1,128}$/.test(click.operatorUnionId) ? `u:${click.operatorUnionId}` : 'owner';
+    const changed = this.store().finishTaskFromCard(this.appId, seq, actor, undefined, this.deps.locale());
+    let current = true;
+    try {
+      current = !click.messageId || board.isCurrentCard(click.messageId);
+      const rendered = board.render(current ? undefined : 'collapsed');
+      if (current && click.messageId) board.noteRendered(click.messageId, rendered.hash);
+      return { card: rendered.card };
+    } catch (error) {
+      this.deps.log('warn', `[decision-board] task board callback render failed: ${error instanceof Error ? error.message : String(error)}`);
+      return { toast: { type: changed ? 'success' : 'warning', content: changed
+        ? (this.deps.locale() === 'en' ? 'Marked done' : '已标记完成')
+        : CARD_TOASTS[this.deps.locale()].unavailable } };
+    } finally {
+      if (changed) this.syncCard(seq);
+      else if (!current) void board.refresh();
+    }
   }
 
   // ─── 自动发现可以关的项 ─────────────────────────────────────────────────

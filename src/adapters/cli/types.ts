@@ -179,7 +179,7 @@ export interface SkillDeliveryCapability {
 export interface McpGatewayInstallSpec {
   /** Stable CLI-global config file that receives the single `botmux` entry. */
   readonly configPath: string;
-  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json' | 'atomcode-json';
+  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json' | 'atomcode-json' | 'qoder-json';
 }
 
 /** UTF-8 budget for a first prompt baked into launch argv.
@@ -294,6 +294,8 @@ export interface CliAdapter {
     workingDir?: string;
     /** CLI-native session id used for resume when it differs from botmux's session id. */
     resumeSessionId?: string;
+    /** Report the exact native resume target emitted in this launch's arguments. */
+    onResumeTarget?: (sessionId: string) => void;
     /** Maintenance resume with no new input: suppress automatic recap/inference
      *  and require the original thread where the adapter supports strict resume. */
     quietResume?: boolean;
@@ -329,6 +331,11 @@ export interface CliAdapter {
      *  session-manager's buildBotmuxShellHints. Adapters without a routing block
      *  ignore it. */
     noTransport?: boolean;
+    /** Whether `botmux send --attention` is valid for this launch's delivery
+     *  context (core/attention-send-capability.ts). System-prompt adapters
+     *  forward it so unsupported primary / managed-VC / remote-runner /
+     *  document-comment sessions do not learn a pre-delivery-rejected command. */
+    attentionSendSupported?: boolean;
     /** Trigger-user CLI auth is enabled for this bot. injectsSessionContext
      *  adapters forward it so the credential-boundary block is added to the
      *  system prompt: the governed tools act with ONE person's credentials
@@ -1404,6 +1411,9 @@ export interface CliAdapter {
     /** The env the CLI will run with (worker env + per-bot env), for adapters
      *  whose session store moves with it (KIMI_CODE_HOME). */
     env?: NodeJS.ProcessEnv;
+    /** True when the session runs inside a full-root COW scratch overlay whose
+     *  transcripts live inside the overlay rather than the host data root. */
+    scratchMode?: boolean;
   }): boolean | undefined;
 
   /** Optional: discover sessions resumable from this CLI's on-disk transcript
@@ -1426,6 +1436,10 @@ export interface CliAdapter {
      *  store scan return only that session and are not bounded by the display
      *  `limit`; the display-cap listing calls omit it. */
     targetId?: string;
+    /** Optional working directory filter for adapters whose store is keyed by project. */
+    workingDir?: string;
+    /** Optional explicit config/data directory override (takes precedence over `env`). */
+    configDir?: string;
   }): Promise<ResumableSession[]>;
 
   /** Optional CLI version command override. Defaults to `[resolvedBin, '--version']`. */
@@ -1643,7 +1657,7 @@ export interface StructuredBridgeSpec {
   };
 }
 
-export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy';
+export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy' | 'qodercli';
 
 /**
  * "这个 CLI 是不是 Codex App" 的唯一字面量出口（CliId 级判定）。

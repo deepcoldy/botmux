@@ -64,6 +64,7 @@ export const CLI_ID_CHOICES: Record<string, CliId> = {
   '36': 'nca',
   '37': 'atomcode',
   '38': 'codebuddy',
+  '39': 'qodercli',
 };
 
 const VALID_CLI_IDS: ReadonlySet<string> = new Set(Object.values(CLI_ID_CHOICES));

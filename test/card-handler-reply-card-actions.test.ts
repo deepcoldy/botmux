@@ -159,12 +159,15 @@ vi.mock('../src/services/local-cli-opener.js', () => ({
 }));
 
 const remoteAccessEnabledMock = vi.fn(() => false);
-vi.mock('../src/global-config.js', () => ({
+vi.mock('../src/global-config.js', () => {
+  const mock = {
   readGlobalConfig: vi.fn(() => ({})),
   isRemoteAccessEnabled: () => remoteAccessEnabledMock(),
   // Model probes compose the session env overlay (no global layer here).
   readRawGlobalSessionEnv: () => undefined,
-}));
+  };
+  return { ...mock, readGlobalConfigBestEffort: () => mock.readGlobalConfig() };
+});
 
 const staticModelChoicesMock = vi.fn(() => ['fable', 'opus', 'sonnet', 'haiku']);
 const detectModelsMock = vi.fn(async () => null);

@@ -102,13 +102,13 @@ export function evaluateHostPressure(
 }
 
 export interface HostPressureTickResult extends HostPressureEvaluation {
-  /** Sessions suspended by this tick, or null when the mutation gate was busy. */
+  /** Sessions suspended by this tick, or null if reclaim could not be confirmed. */
   reclaimed: number | null;
 }
 
 /**
  * One sampling tick. `reclaim` returns the number of sessions parked, or null
- * when the bot-wide admission gate stayed busy (retry next tick, keep strikes).
+ * when the gate stayed busy or confirmation is pending (retry next tick, keep strikes).
  * A 0-result pass starts the cooldown; a positive pass keeps the episode hot so
  * the next tick can continue draining a large idle fleet.
  */

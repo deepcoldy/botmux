@@ -66,7 +66,7 @@ import { isValidRunId } from './ops-projection.js';
 import { applySavedWorkflowParamEdits, type SavedWorkflowParamEdit } from './library-params.js';
 import { readJournal } from './journal.js';
 import { materialize } from './state.js';
-import { readGrillState, type RunChatBinding } from './grill-state.js';
+import { readGrillState, mintV3RunId, type RunChatBinding } from './grill-state.js';
 import { loadDag } from './dag-loader.js';
 import { validateSpec } from './spec.js';
 import { freezeDagBotSnapshots, parseFrozenBotSnapshots } from './bot-resolve.js';
@@ -89,6 +89,8 @@ export interface SavedWorkflowActorContext {
    *  task or another synthetic turn). Human turns follow the existing initiator
    *  handoff path; authenticated scheduled turns require the bot gate opt-in. */
   humanTurn?: boolean;
+  /** Lookup hint only; the receiver independently attests this actual turn. */
+  turnId?: string;
   /** From authenticated turn provenance, never an environment identity hint. */
   scheduledTurnId?: string;
 }
@@ -333,6 +335,8 @@ export interface InstantiatePublishedSavedWorkflowInput {
   /** Experimental node executor decision (design §6.3). Omitted = today's
    *  ephemeral execution without consulting any switch. */
   nodeExecutorPolicy?: V3NodeExecutorPolicy;
+  /** Internal issuer closure, separate from public actor and humanTurn assertions. */
+  authorizeCreatorBirth?: (request: { runId: string; binding: RunChatBinding; scope: import('../../services/run-birth-authorization.js').RunBirthScope; rawParams: Record<string, RawParamInput> }) => import('./runtime-host-contract.js').ExecutionCreatorBirthReference | undefined | Promise<import('./runtime-host-contract.js').ExecutionCreatorBirthReference | undefined>;
 }
 
 export interface ResolveOwnedTerminalRunInput {
@@ -820,6 +824,17 @@ export async function instantiatePublishedSavedWorkflow(
     throw new SavedWorkflowServiceError('executor_ineligible',
       '定时工作流无法确认 owner 的交接身份，请修复原有身份/工具授权后重试');
   }
+
+  const now = input.now ?? new Date();
+  const runId = input.runId ?? mintV3RunId(current.metadata.displayName, now);
+  if (!isValidRunId(runId)) throw new Error('invalid Saved Workflow runId');
+  let creatorBirthRef;
+  if (input.authorizeCreatorBirth) {
+    const { savedWorkflowRunBirthScope } = await import('./receiver-run-birth.js');
+    const rawParams = input.rawParams ?? {};
+    const scope = await savedWorkflowRunBirthScope(current.revision, runId, chatBinding, rawParams);
+    creatorBirthRef = await input.authorizeCreatorBirth({ runId, binding: chatBinding, scope, rawParams });
+  }
   const materialized = materializeSavedWorkflowRun({
     metadata: current.metadata,
     revision: current.revision,
@@ -827,11 +842,12 @@ export async function instantiatePublishedSavedWorkflow(
     context: {
       initiatorOpenId: context.actor.openId,
       chatBinding,
+      ...(creatorBirthRef ? { creatorBirthRef } : {}),
     },
     bots: input.bots,
     baseDir: input.baseDir,
-    runId: input.runId,
-    now: input.now,
+    runId,
+    now,
     ...(executor.kind === 'bot' ? { nodeExecutor: 'bot' as const } : {}),
     ...(executor.kind === 'bot' && executor.handoffIdentity ? { handoffIdentity: executor.handoffIdentity } : {}),
   });

@@ -1238,6 +1238,7 @@ describe('/cli session selection', () => {
     const deps = makeDeps(ds);
     await handleCommand('/cli', ROOT_ID, makeLarkMessage('/cli opencode'), deps, LARK_APP_ID);
     expect(ds.session.cliLaunchSnapshot).toBeUndefined();
+    expect(ds.session.initialUserTurnPending).toBeUndefined();
     expect(deps.sessionReply).toHaveBeenLastCalledWith(ROOT_ID,
       expect.stringContaining('automatic final reply capture'), undefined, LARK_APP_ID, 'msg_001');
     await handleCommand('/cli', ROOT_ID, makeLarkMessage('/cli hermes'), deps, LARK_APP_ID);
@@ -1269,6 +1270,7 @@ describe('/cli session selection', () => {
     const ds = makeDaemonSession({ hasHistory: true, session: makeSession({ cliId: 'codex', cliLaunchSnapshot: snapshot }) });
     await handleCommand('/cli', ROOT_ID, makeLarkMessage('/cli codex'), makeDeps(ds), LARK_APP_ID);
     expect(ds.session.cliLaunchSnapshot).toEqual(snapshot);
+    expect(ds.session.initialUserTurnPending).toBeUndefined();
   });
 
   it('answers bare /cli, extra tokens and unknown names with every selectable CLI and its aliases', async () => {
@@ -1352,6 +1354,7 @@ describe('/cli session selection', () => {
     await handleCommand('/cli', ROOT_ID, makeLarkMessage('/cli cc'), deps, LARK_APP_ID);
 
     expect(ds.session.cliLaunchSnapshot).toBeUndefined();
+    expect(ds.session.initialUserTurnPending).toBeUndefined();
   });
 
   it('rejects riff because it requires bot-level backend configuration', async () => {
@@ -2075,7 +2078,7 @@ describe('/botconfig set allowedUsers surfaces owner-identity verdicts', () => {
 
   it('rejects a foreign-app open_id with a localized reason that lists the entry', async () => {
     const { replies, stored, bot } = await runAllow('/botconfig set allowedUsers ou_sender, ou_foreign 确认', ['ou_foreign']);
-    expect(vi.mocked(detectUnusableOwnerEntries)).toHaveBeenCalledWith('app-1', 'secret-1', 'feishu', ['ou_foreign']);
+    expect(vi.mocked(detectUnusableOwnerEntries)).toHaveBeenCalledWith('app-1', 'secret-1', 'feishu', ['ou_foreign'], undefined);
     expect(replies).toEqual([t('cmd.config.allow_unusable_owner', { items: 'ou_foreign' }, 'zh')]);
     expect(replies[0]).not.toContain('unusable_owner_entries');
     expect(stored).toEqual(['ou_sender']);
@@ -4473,6 +4476,7 @@ describe('handleCommand', () => {
         'feishu',
         DOC_COMMENT_OAUTH_SCOPES,
         'ou_sender',
+        undefined,
       );
       expect(subscribeDocFile).not.toHaveBeenCalled();
       expect(putDocSubscription).not.toHaveBeenCalled();
@@ -4555,6 +4559,7 @@ describe('handleCommand', () => {
         'feishu',
         DOC_COMMENT_OAUTH_SCOPES,
         'ou_sender',
+        undefined,
       );
     });
 
@@ -8171,6 +8176,30 @@ describe('handleCommand', () => {
       expect(ds.session.initialUserTurnPending).toBeUndefined();
     });
 
+    it('settles the selected opening marker only when the buffered /repo fork is accepted', async () => {
+      const ds = makeDaemonSession({
+        hasHistory: false,
+        pendingRepo: true,
+        pendingPrompt: '首轮业务消息',
+        pendingTurnId: 'om_selected_buffered_first',
+        session: makeSession({ cliId: undefined, cliLaunchSnapshot: undefined }),
+      });
+      const deps = makeDeps(ds);
+      await handleCommand('/cli', ROOT_ID, makeLarkMessage('/cli codex', { messageId: 'msg_select_before_repo' }), deps, LARK_APP_ID);
+      expect(ds.session.initialUserTurnPending).toBe(true);
+
+      vi.mocked(forkWorker).mockReturnValueOnce(false);
+      await handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo', { messageId: 'msg_rejected_repo' }), deps, LARK_APP_ID);
+      expect(ds.session.initialUserTurnPending).toBe(true);
+      expect(ds.pendingRepo).toBe(true);
+      expect(ds.pendingPrompt).toBe('首轮业务消息');
+
+      await handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo', { messageId: 'msg_accepted_repo' }), deps, LARK_APP_ID);
+      expect(ds.session.initialUserTurnPending).toBeUndefined();
+      expect(ds.pendingRepo).toBe(false);
+      expect(forkWorker).toHaveBeenCalledTimes(2);
+    });
+
     it('uses the selected CLI snapshot when pendingRepo is submitted with /repo', async () => {
       const ds = makeDaemonSession({
         pendingRepo: true,
@@ -9101,7 +9130,7 @@ describe('handleCommand', () => {
         (deps as any).activeSessions.get(sessionKey(ROOT_ID, LARK_APP_ID)).worker = null;
         await handleCommand('/login', ROOT_ID, makeLarkMessage('/login'), deps, LARK_APP_ID);
         expect(beginLarkCliLogin).not.toHaveBeenCalled();
-        expect(generateAuthUrl).toHaveBeenCalledWith('app-1', 'secret-1', 'feishu', [], 'ou_sender');
+        expect(generateAuthUrl).toHaveBeenCalledWith('app-1', 'secret-1', 'feishu', [], 'ou_sender', undefined);
         expect(reply(deps)).toContain('https://open.feishu.cn/auth/v1/test');
       });
 
@@ -9324,6 +9353,24 @@ describe('handleCommand', () => {
       const replies = (deps: any) => (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls.map(c => c[1] as string);
       beforeEach(() => { vi.mocked(sendUserMessage).mockClear(); });
 
+      it.each(['/login', '/login lark', '/login bytedcli', '/login meego', '/subscribe-lark-doc https://example.feishu.cn/docx/AbCdEf12345678901234'])(
+        '%s relays an availability-refused authorization link through the platform', async content => {
+          governBot({ enabled: true, tools: ['lark-cli', 'bytedcli'] });
+          const escalation = await import('../src/core/auth-link-escalation.js');
+          const relay = vi.fn(async () => 'sent' as const);
+          const notifyAdmins = vi.fn(async () => true);
+          const factory = vi.spyOn(escalation, 'outOfRangeEscalation').mockReturnValue({ botName: 'Test bot', relayViaPlatform: relay, notifyAdmins });
+          onTestFinished(() => factory.mockRestore());
+          vi.mocked(sendUserMessage).mockRejectedValueOnce(Object.assign(new Error('out of range'), { code: 230013 }));
+          const deps = makeDeps(makeDaemonSession({ chatType: 'group' }));
+          await handleCommand(content.startsWith('/subscribe') ? '/subscribe-lark-doc' : '/login', ROOT_ID, makeLarkMessage(content), deps, LARK_APP_ID);
+          expect(factory).toHaveBeenCalledWith(LARK_APP_ID, 'ou_sender');
+          expect(relay).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/https?:/));
+          expect(notifyAdmins).not.toHaveBeenCalled();
+          expect(replies(deps)).toEqual([t('auth_link.sent_by_platform', undefined, 'zh')]);
+        },
+      );
+
       it('bare /login: DMs the OAuth link, the group only hears that it was sent', async () => {
         const deps = makeDeps(makeDaemonSession({ chatType: 'group' }));
         await handleCommand('/login', ROOT_ID, makeLarkMessage('/login'), deps, LARK_APP_ID);
@@ -9514,7 +9561,7 @@ describe('handleCommand', () => {
       // brand 第三参：测试 bot 未配 brand → normalizeBrand → 'feishu'。
       // 第五参是发起人 open_id：token 代表一个人而不是一个 bot，不带它的话同一个
       // bot 里第二个人 /login 会覆盖第一个人，之后所有人都在用最后那个人的权限。
-      expect(generateAuthUrl).toHaveBeenCalledWith('app-1', 'secret-1', 'feishu', [], 'ou_sender');
+      expect(generateAuthUrl).toHaveBeenCalledWith('app-1', 'secret-1', 'feishu', [], 'ou_sender', undefined);
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain('飞书用户授权');
       expect(replyContent).toContain('https://open.feishu.cn/auth/v1/test');
@@ -9575,7 +9622,7 @@ describe('handleCommand', () => {
 
           await handleCommand('/login', ROOT_ID, makeLarkMessage(`/login --scope ${scope}`), deps, LARK_APP_ID);
 
-          expect(generateAuthUrl).toHaveBeenCalledWith('app-1', 'secret-1', 'feishu', [scope], 'ou_sender');
+          expect(generateAuthUrl).toHaveBeenCalledWith('app-1', 'secret-1', 'feishu', [scope], 'ou_sender', undefined);
         } finally {
           vi.mocked(getBot).mockImplementation(previous);
           rmSync(dir, { recursive: true, force: true });
@@ -9586,7 +9633,7 @@ describe('handleCommand', () => {
         const deps = makeDeps(makeDaemonSession({ chatType: 'p2p' }));
         await handleCommand('/login', ROOT_ID, makeLarkMessage('/login --scope docx:document:readonly'), deps, LARK_APP_ID);
         expect(generateAuthUrl).toHaveBeenCalledWith(
-          'app-1', 'secret-1', 'feishu', ['docx:document:readonly'], 'ou_sender',
+          'app-1', 'secret-1', 'feishu', ['docx:document:readonly'], 'ou_sender', undefined,
         );
       });
 
@@ -9595,7 +9642,7 @@ describe('handleCommand', () => {
         await handleCommand('/login', ROOT_ID, makeLarkMessage('/login --scope docx:document:write_only'), deps, LARK_APP_ID);
 
         expect(generateAuthUrl).toHaveBeenCalledWith(
-          'app-1', 'secret-1', 'feishu', ['docx:document:write_only'], 'ou_sender',
+          'app-1', 'secret-1', 'feishu', ['docx:document:write_only'], 'ou_sender', undefined,
         );
         expect((deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1]).toContain('docx:document:write_only');
       });
@@ -9607,7 +9654,7 @@ describe('handleCommand', () => {
           makeLarkMessage('/login --scope docx:document:write_only drive:file:upload'), deps, LARK_APP_ID,
         );
         expect(generateAuthUrl).toHaveBeenCalledWith(
-          'app-1', 'secret-1', 'feishu', ['docx:document:write_only', 'drive:file:upload'], 'ou_sender',
+          'app-1', 'secret-1', 'feishu', ['docx:document:write_only', 'drive:file:upload'], 'ou_sender', undefined,
         );
       });
 
@@ -9616,7 +9663,7 @@ describe('handleCommand', () => {
       it('accepts the on-demand attachment download scope', async () => {
         const deps = makeDeps(makeDaemonSession({ chatType: 'p2p' }));
         await handleCommand('/login', ROOT_ID, makeLarkMessage('/login --scope im:resource'), deps, LARK_APP_ID);
-        expect(generateAuthUrl).toHaveBeenCalledWith('app-1', 'secret-1', 'feishu', ['im:resource'], 'ou_sender');
+        expect(generateAuthUrl).toHaveBeenCalledWith('app-1', 'secret-1', 'feishu', ['im:resource'], 'ou_sender', undefined);
       });
 
       // A typo does not degrade — Feishu rejects the whole authorize URL with
@@ -9652,7 +9699,7 @@ describe('handleCommand', () => {
           '/login', ROOT_ID, makeLarkMessage('/login --force --scope uncataloged:custom:scope'), deps, LARK_APP_ID,
         );
         expect(generateAuthUrl).toHaveBeenCalledWith(
-          'app-1', 'secret-1', 'feishu', ['uncataloged:custom:scope'], 'ou_sender',
+          'app-1', 'secret-1', 'feishu', ['uncataloged:custom:scope'], 'ou_sender', undefined,
         );
       });
 
@@ -9662,7 +9709,7 @@ describe('handleCommand', () => {
           '/login', ROOT_ID, makeLarkMessage('/login --force --force --scope uncataloged:custom:scope'), deps, LARK_APP_ID,
         );
         expect(generateAuthUrl).toHaveBeenCalledWith(
-          'app-1', 'secret-1', 'feishu', ['uncataloged:custom:scope'], 'ou_sender',
+          'app-1', 'secret-1', 'feishu', ['uncataloged:custom:scope'], 'ou_sender', undefined,
         );
       });
 
@@ -9674,7 +9721,7 @@ describe('handleCommand', () => {
           deps, LARK_APP_ID,
         );
         expect(generateAuthUrl).toHaveBeenCalledWith(
-          'app-1', 'secret-1', 'feishu', ['docx:document:readonly', 'uncataloged:custom:scope'], 'ou_sender',
+          'app-1', 'secret-1', 'feishu', ['docx:document:readonly', 'uncataloged:custom:scope'], 'ou_sender', undefined,
         );
       });
 
@@ -9691,7 +9738,7 @@ describe('handleCommand', () => {
           '/login', ROOT_ID, makeLarkMessage('/login --scope base:appmode:read base:block:read'), deps, LARK_APP_ID,
         );
         expect(generateAuthUrl).toHaveBeenCalledWith(
-          'app-1', 'secret-1', 'feishu', ['base:appmode:read', 'base:block:read'], 'ou_sender',
+          'app-1', 'secret-1', 'feishu', ['base:appmode:read', 'base:block:read'], 'ou_sender', undefined,
         );
       });
     });
@@ -13318,8 +13365,11 @@ describe('handleCommand', () => {
         sendInvocationOrders.push(mockedSend.mock.invocationCallOrder.at(-1)!);
         return 'final-m1-id';
       });
-      vi.mocked(wp.transferSession).mockImplementation(async () => {
+      vi.mocked(wp.transferSession).mockImplementation(async (_id, chatId) => {
         xferInvocationOrders.push(vi.mocked(wp.transferSession).mock.invocationCallOrder.at(-1)!);
+        ds.session.chatId = chatId;
+        ds.session.projectRouteRevision = (ds.session.projectRouteRevision ?? 1) + 1;
+        deps.activeSessions.set(sessionKey(chatId, LARK_APP_ID), ds);
         return { ok: true };
       });
 

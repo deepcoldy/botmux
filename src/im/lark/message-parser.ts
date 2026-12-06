@@ -2284,7 +2284,7 @@ const BOTMUX_INTERNAL_CARD_ACTIONS: ReadonlySet<string> = new Set([
   'close', 'disconnect', 'export_text', 'get_write_link', 'open_local_cli',
   'open_local_terminal', 'refresh_screenshot', 'restart', 'resume',
   'retry_last_task', 'takeover', 'term_action', 'toggle_display',
-  'toggle_stream', 'toggle_keys_panel',
+  'toggle_stream', 'toggle_keys_panel', 'pin_more_actions',
   'tui_keys', 'tui_text_input', 'voice_summary',
   'reply_card_menu', 'reply_model_pick', 'session_model_pick', 'session_effort_pick', 'session_effort_apply', 'models_default_pick', 'models_default_effort_pick', 'reply_menu_cancel',
   // pendingRepo gates

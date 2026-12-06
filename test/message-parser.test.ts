@@ -1621,10 +1621,13 @@ describe('botmux internal callback buttons (🔊 语音总结 …) dropped from 
       'claude-code', 'screenshot', 'nonce-1', undefined, false, false, 'zh', undefined,
       undefined, true, undefined, undefined, undefined, undefined, undefined,
       [], false, undefined, true,
+      undefined, true, undefined, false,
     );
     expect(card).toContain('"toggle_keys_panel"');
     expect(card).toContain('"term_action"');
     expect(card).toContain('"collapsible_panel"');
+    expect(card).toContain('"pin_more_actions"');
+    expect(card).toContain('为所有人固定展开');
     const result = parseApiMessage(makeMsg('interactive', card));
     expect(result.content).toContain('[🖥️ 打开 Web 终端](https://term.example/t)');
     expect(result.content).not.toContain('终端按键');
@@ -1634,6 +1637,9 @@ describe('botmux internal callback buttons (🔊 语音总结 …) dropped from 
     expect(card).toContain('隐藏输出');
     expect(result.content).not.toContain('隐藏输出');
     expect(result.content).not.toContain('导出文字');
+    // The pin control is a botmux callback: unstamped legacy cards must not
+    // flatten its label into the prompt another bot reads.
+    expect(result.content).not.toContain('为所有人固定展开');
   });
 
   it('roundtrip: every callback button in a real egress-stamped card vanishes, jump URL stays', () => {

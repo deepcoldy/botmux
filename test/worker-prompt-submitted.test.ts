@@ -8,6 +8,7 @@ import { fingerprintPromptText, prefixOf } from '../src/services/prompt-context-
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { canStartInjectionFlush } from '../src/core/inject-queue-policy.js';
+import { DirectSubmitBindingTracker } from '../src/services/direct-submit-binding.js';
 
 interface Harness {
   child: ChildProcess;
@@ -32,21 +33,51 @@ function delay(ms: number): Promise<void> {
   return new Promise(resolvePromise => setTimeout(resolvePromise, ms));
 }
 
+// Timing budgets for the real-worker chain exercised by the three spawn-based
+// cases below. Each spawns `node --import tsx` against src/worker.ts (a large
+// module graph with the native node-pty binding); the worker then initializes,
+// refreshes generated plugins and spawns the fake dsh-tui CLI under a PTY
+// before the first `ready` IPC is published. The old shared 15s deadline was
+// sized on an idle host. In the Bun full shard the heaviest worker/PTY files
+// run as isolated one-file processes at four-way concurrency on a saturated
+// runner, and this readiness wait hit the 15s cap at 15.0-15.05s in three
+// consecutive shard runs across hosted and self-hosted runners while the chain
+// itself converged on rerun (tracked in #4513; the same family was hardened by
+// #4624 and #4538). The caps only bound a genuinely stuck chain: every wait
+// returns as soon as its deterministic signal is observed. The values follow
+// the repo's real-worker integration convention (60s startup / 30s event /
+// 120s case).
+const STARTUP_READY_TIMEOUT_MS = 60_000;
+const EVENT_TIMEOUT_MS = 30_000;
+const CASE_TIMEOUT_MS = 120_000;
+const POLL_INTERVAL_MS = 25;
+
 async function waitFor(
   harness: Harness,
   predicate: () => boolean,
   description: string,
-  timeoutMs = 15_000,
+  timeoutMs: number = EVENT_TIMEOUT_MS,
 ): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return;
     if (harness.child.exitCode !== null || harness.child.signalCode !== null) {
-      throw new Error(`worker exited before ${description}\n${harness.logs.join('')}`);
+      throw new Error(
+        `waitFor(${description}) failed: worker exited (pid=${harness.child.pid ?? '?'}, `
+        + `exitCode=${harness.child.exitCode ?? '-'}, signal=${harness.child.signalCode ?? '-'})\n`
+        + harness.logs.join(''),
+      );
     }
-    await delay(25);
+    await delay(POLL_INTERVAL_MS);
   }
-  throw new Error(`timed out waiting for ${description}\n${harness.logs.join('')}`);
+  const childState = harness.child.exitCode === null && harness.child.signalCode === null
+    ? 'running'
+    : `exitCode=${harness.child.exitCode ?? '-'}, signal=${harness.child.signalCode ?? '-'}`;
+  throw new Error(
+    `waitFor(${description}) timed out after ${Date.now() - startedAt}ms (budget ${timeoutMs}ms; `
+    + `pid=${harness.child.pid ?? '?'}, ${childState})\n--- worker output ---\n${harness.logs.join('')}`,
+  );
 }
 
 function startWorker(): Harness {
@@ -102,11 +133,14 @@ describe('worker prompt_submitted handler', () => {
   it('flips a ready worker to working without the previous turn id', async () => {
     const harness = startWorker();
 
-    // 1. Wait until worker finishes initialization and announces ready
+    // 1. Wait until worker finishes initialization and announces ready. This is
+    // the cold-start synchronization point (module graph + plugin generation +
+    // fake CLI spawn) that the old 15s budget lost under shard saturation.
     await waitFor(
       harness,
       () => harness.messages.some(m => m.type === 'ready'),
-      'worker readiness',
+      'worker readiness after cold start',
+      STARTUP_READY_TIMEOUT_MS,
     );
 
     // Release startup ready gate
@@ -132,7 +166,7 @@ describe('worker prompt_submitted handler', () => {
       ),
       'worker to publish working state with clearTurnId',
     );
-  });
+  }, CASE_TIMEOUT_MS);
 
   it.each([true, false])('publishes working only for a ready edge (initially ready: %s)', async initiallyReady => {
     // The live worker's periodic screen sampler can publish independently of
@@ -176,7 +210,12 @@ describe('worker prompt_submitted handler', () => {
 
   it('reports the written turn a submitted prompt was, and nothing for another prompt', async () => {
     const harness = startWorker();
-    await waitFor(harness, () => harness.messages.some(m => m.type === 'ready'), 'worker readiness');
+    await waitFor(
+      harness,
+      () => harness.messages.some(m => m.type === 'ready'),
+      'worker readiness after cold start',
+      STARTUP_READY_TIMEOUT_MS,
+    );
     harness.child.send({ type: 'session_ready', source: 'startup' } satisfies DaemonToWorker);
     await waitFor(harness, () => harness.messages.some(m => m.type === 'prompt_ready'), 'worker to emit prompt_ready');
 
@@ -200,14 +239,15 @@ describe('worker prompt_submitted handler', () => {
     harness.child.send({ type: 'prompt_submitted', fingerprint: fingerprintPromptText(content), prefix: prefixOf(content) } satisfies DaemonToWorker);
     await delay(300);
     expect(submittedFor()).toEqual([{ type: 'prompt_submitted_input', turnId }]);
-  });
+  }, CASE_TIMEOUT_MS);
 
   it('emits direct_submit_started even when prompt_ready never fired (stuck-after-terminal shape)', async () => {
     const harness = startWorker();
     await waitFor(
       harness,
       () => harness.messages.some(m => m.type === 'ready'),
-      'worker readiness',
+      'worker readiness after cold start',
+      STARTUP_READY_TIMEOUT_MS,
     );
     // Deliberately do NOT send session_ready: the startup ready-gate stays held,
     // so prompt_ready is never published and isPromptReady stays false — the
@@ -226,7 +266,7 @@ describe('worker prompt_submitted handler', () => {
       m => m.type === 'screen_update' && m.status === 'working' && m.turnId === undefined,
     );
     expect(workingUpdates).toEqual([]);
-  });
+  }, CASE_TIMEOUT_MS);
 });
 describe('keep-alive vs direct-submit provenance (worker message handler)', () => {
   const keepaliveFingerprint = fingerprintPromptText('the keepalive command text');
@@ -302,6 +342,56 @@ describe('keep-alive vs direct-submit provenance (worker message handler)', () =
     const scope = scopeWith();
     await loadWorkerMessageHandler('prompt_submitted', scope)({ type: 'prompt_submitted', fingerprint: humanFingerprint });
     expect(emitsProvenance(scope)).toBe(true);
+  });
+
+  it('Claude Web Terminal and prompt hook produce one bindable physical-submission ID', async () => {
+    const tracker = new DirectSubmitBindingTracker();
+    const webScope: Record<string, any> = {
+      lastWebTerminalInputAtMs: 0, webTerminalInputGeneration: 0, webTerminalInputBackendScreenRevision: 0,
+      backendScreenRevision: 0, traexNativeViewportEvidence: undefined, lastWebTerminalSubmitAtMs: 0,
+      webTerminalSubmitGeneration: 0, activeTransientRateLimit: undefined, lastUsageLimitCaptureTurn: undefined,
+      usageLimitTracker: { beginTurn: vi.fn() }, currentUsageLimitSnapshot: () => '', send: vi.fn(),
+      directSubmitBindingTracker: tracker, lastInitConfig: { cliId: 'claude-code' }, cliAdapter: undefined,
+    };
+    loadWorkerFunction('noteWebTerminalInput', webScope)('\r', true);
+    const webEvent = webScope.send.mock.calls[0][0];
+    expect(webEvent).toMatchObject({ type: 'terminal_input', submitted: true });
+    expect(webEvent.directSubmitId).toBeUndefined();
+
+    const hookScope = scopeWith({ directSubmitBindingTracker: tracker });
+    await loadWorkerMessageHandler('prompt_submitted', hookScope)({ type: 'prompt_submitted', fingerprint: humanFingerprint });
+    const hookEvent = (hookScope.__sent as WorkerToDaemon[]).find(
+      (m): m is Extract<WorkerToDaemon, { type: 'direct_submit_started' }> => m.type === 'direct_submit_started',
+    );
+    expect(hookEvent?.directSubmitId).toEqual(expect.any(String));
+    tracker.bindLocalTurn('local-dual-hook', Date.now() + 1, true);
+    expect(tracker.takeForTerminal('local-dual-hook')).toBe(hookEvent?.directSubmitId);
+  });
+
+  it('non-Claude Web Terminal emits and binds its own submission ID', () => {
+    const tracker = new DirectSubmitBindingTracker();
+    const scope: Record<string, any> = {
+      lastWebTerminalInputAtMs: 0, webTerminalInputGeneration: 0, webTerminalInputBackendScreenRevision: 0,
+      backendScreenRevision: 0, traexNativeViewportEvidence: undefined, lastWebTerminalSubmitAtMs: 0,
+      webTerminalSubmitGeneration: 0, activeTransientRateLimit: undefined, lastUsageLimitCaptureTurn: undefined,
+      usageLimitTracker: { beginTurn: vi.fn() }, currentUsageLimitSnapshot: () => '', send: vi.fn(),
+      directSubmitBindingTracker: tracker, lastInitConfig: { cliId: 'other-cli' }, cliAdapter: undefined,
+    };
+    loadWorkerFunction('noteWebTerminalInput', scope)('\r', true);
+    const event = scope.send.mock.calls[0][0];
+    expect(event.directSubmitId).toEqual(expect.any(String));
+    tracker.bindLocalTurn('local-web-only', Date.now() + 1, true);
+    expect(tracker.takeForTerminal('local-web-only')).toBe(event.directSubmitId);
+  });
+
+  it('native wake carries explicit new-work identity even without a binding tracker', async () => {
+    const scope = scopeWith();
+    await loadWorkerMessageHandler('prompt_submitted', scope)({
+      type: 'prompt_submitted', nativeWake: { requestId: 'request-native-1', taskIds: [] },
+    });
+    expect(scope.__sent).toContainEqual({
+      type: 'direct_submit_started', directSubmitId: 'native-wake:request-native-1',
+    });
   });
 
   it('R9: a keep-alive entry survives an unrelated injection, so its late hook is still suppressed', async () => {

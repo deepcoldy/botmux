@@ -50,6 +50,7 @@ import { meegoLoginCommand } from './provider-auth-request.js';
 import { beginLarkCliLogin, completeLarkCliLogin, pendingLarkCliChallenge, hasLarkCliHome } from '../services/lark-cli-auth.js';
 import { sessionLarkToolBound } from './lark-tool-binding.js';
 import { deliverAuthLink } from './auth-link-delivery.js';
+import { outOfRangeEscalation } from './auth-link-escalation.js';
 import { askPlatformToAuthorize } from './platform-authorization-request.js';
 import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
 import { readGlobalConfig, repoPickerScanOptions, isWorkflowFeatureEnabled } from '../global-config.js';
@@ -57,7 +58,7 @@ import { pluginCommandGateway, renderPluginCommandHelp } from './plugins/command
 import { closeResidualIsLocal, describeCloseResidual, parseCloseResidual } from './close-residual.js';
 import * as sessionStore from '../services/session-store.js';
 import { markReportReplyInput } from './report-source-reply.js';
-import { findEffortTaskConfirmation, recordEffortTaskConfirmation } from '../services/codex-effort-task-state.js';
+import { findEffortTaskConfirmation, recordEffortTaskConfirmation, effortTaskSenderFingerprint, recordEffortTaskSenderFlip, parseEffortTaskCommand } from '../services/codex-effort-task-state.js';
 import * as scheduleStore from '../services/schedule-store.js';
 import * as scheduler from './scheduler.js';
 import { scheduledTaskRunAs } from './schedule-run-as.js';
@@ -103,7 +104,7 @@ import {
   getAvailableBots,
   resumeSession,
 } from './session-manager.js';
-import { markInitialUserTurnPending } from './initial-user-turn.js';
+import { claimInitialUserTurn, markInitialUserTurnPending, releaseInitialUserTurn } from './initial-user-turn.js';
 import { clearSessionTagViaSubmit, resendSessionTagCard, sessionTagSnapshot } from '../services/session-tag.js';
 import { discoverSlashCommandsForAdapter, listMcpServerNames, supportsFilesystemCommandDiscovery } from './command-discovery.js';
 import { validateWorkingDir } from './working-dir.js';
@@ -146,7 +147,7 @@ import { buildClosedSessionCard } from './closed-session-card.js';
 import { ttadkConfigModelChoices } from '../setup/cli-selection.js';
 import { publishAttentionPatch, announcePendingRepoSession } from './session-activity.js';
 import { setCardMode } from '../services/card-mode-store.js';
-import { clearChatReplyMode, resolveRegularGroupMode, setChatReplyMode } from '../services/chat-reply-mode-store.js';
+import { clearChatReplyMode, pinCreatedRelayChatMode, resolveRegularGroupMode, setChatReplyMode } from '../services/chat-reply-mode-store.js';
 import { setChatStreamingCardPin } from '../services/pin-streaming-card-mode-store.js';
 import { setCotMode } from '../services/cot-mode-store.js';
 import { handleCotThinkingUpdate } from '../im/lark/cot-message.js';
@@ -2349,6 +2350,48 @@ function canOperateForCommandMessage(larkAppId: string, chatId: string | undefin
     : canOperate(larkAppId, chatId, message.senderId, message.senderUnionId);
 }
 
+/** The existing exact confirmation retirement/receipt path is also used before
+ * receiver birth admission. A retired input never authorizes a new actor or run. */
+export async function reconcileRetiredEffortTaskInput(
+  ds: DaemonSession, rootId: string, message: LarkMessage, deps: CommandHandlerDeps, larkAppId: string, nativeAudit?: { original: string; observed: string },
+): Promise<boolean> {
+  const replay = deps.effortTaskReplay;
+  const confirmation = replay && findEffortTaskConfirmation(ds.session, message.messageId);
+  const command = parseEffortTaskCommand(message.content);
+  const senderChanged = confirmation?.senderIdentityHash
+    ? confirmation.senderIdentityHash !== effortTaskSenderFingerprint(message)
+    : nativeAudit !== undefined && nativeAudit.original !== nativeAudit.observed;
+  if (!replay || !confirmation || (!command?.task && confirmation.terminal !== 'ignored' && !senderChanged)) return false;
+  const worker = ds.worker, workerGeneration = ds.workerGeneration;
+  const generation = ds.session.workerGeneration, nativeId = ds.session.cliSessionId, sessionId = ds.session.sessionId;
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
+  const committed = ds.session.durablePrimaryInputCommits?.some(proof => proof.turnId === message.messageId);
+  const current = () => deps.activeSessions.get(sessionKey(rootId, larkAppId)) === ds
+    && ds.session.sessionId === sessionId && ds.worker === worker && ds.workerGeneration === workerGeneration
+    && ds.session.workerGeneration === generation
+    && ((cliId === 'atomcode' && nativeId === undefined) || ds.session.cliSessionId === nativeId)
+    && ds.session.status === 'active';
+  if (confirmation.terminal && confirmation.inputHash === replay.inputHash) {
+    try { await replay.checkpoint(ds.session, current); }
+    catch { replay.retry('terminal effort task checkpoint is not yet durable'); return true; }
+    if (confirmation.terminal === 'admitted') replay.complete();
+    return true;
+  }
+  if (confirmation.inputHash === replay.inputHash && confirmation.effort === command?.effort
+    && (committed || (confirmation.cliId === cliId
+      && (!(cliId === 'atomcode' && confirmation.nativeId === undefined) && confirmation.nativeId === nativeId)
+      && confirmation.workerGeneration === workerGeneration && confirmation.sessionWorkerGeneration === generation))) return false;
+  const auditedSenderFlip = recordEffortTaskSenderFlip(confirmation, message, nativeAudit);
+  if (auditedSenderFlip) logger.warn(`[${larkAppId}] retired effort sender flip ${message.messageId}: ${JSON.stringify(confirmation.senderFlipAudit)}`);
+  try {
+    confirmation.terminal = 'ignored';
+    sessionStore.updateSession(ds.session);
+    await replay.checkpoint(ds.session, current);
+  } catch { replay.retry('retired effort task checkpoint is not yet durable'); return true; }
+  await deps.sessionReply(rootId, t('cmd.effort.task_not_submitted', { task: command?.task ?? '' }, localeForBot(larkAppId)));
+  return true;
+}
+
 type QueuedFork = {
   rootId: string;
   message: LarkMessage;
@@ -3102,46 +3145,24 @@ export async function handleCommand(
           break;
         }
         const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
-        const match = /^\/effort\s+(low|medium|high|xhigh|max|ultra)(?:\s+([\s\S]*))?$/i.exec(message.content.trim());
-        if (!match) {
+        const effortCommand = parseEffortTaskCommand(message.content);
+        if (!effortCommand) {
           await sessionReply(rootId, t(cliId === 'atomcode' ? 'cmd.effort.atomcode_usage' : 'cmd.effort.usage', undefined, loc));
           break;
         }
-        const effort = match[1]!.toLowerCase();
-        const task = match[2]?.trim();
+        const { effort, task } = effortCommand;
         const worker = ds.worker;
         const workerGeneration = ds.workerGeneration;
         const generation = ds.session.workerGeneration;
         const nativeId = ds.session.cliSessionId;
         const replay = task ? deps.effortTaskReplay : undefined;
         const confirmation = replay ? findEffortTaskConfirmation(ds.session, message.messageId) : undefined;
-        const committed = !!confirmation && ds.session.durablePrimaryInputCommits?.some(proof => proof.turnId === message.messageId);
         const current = () => activeSessions.get(sessionKey(rootId, larkAppId!)) === ds
           && ds.worker === worker && ds.workerGeneration === workerGeneration
           && ds.session.workerGeneration === generation
-          && ((cliId === 'atomcode' && nativeId === undefined) || ds.session.cliSessionId === nativeId)
-          && ds.session.status === 'active';
-        if (confirmation?.terminal && confirmation.inputHash === replay!.inputHash) {
-          try { await replay!.checkpoint(ds.session, current); }
-          catch { replay!.retry('terminal effort task checkpoint is not yet durable'); break; }
-          if (confirmation.terminal === 'admitted') replay!.complete();
-          break;
-        }
-        if (confirmation && (confirmation.inputHash !== replay!.inputHash || confirmation.effort !== effort
-          || (!committed && (confirmation.cliId !== cliId
-            || (!(cliId === 'atomcode' && confirmation.nativeId === undefined) && confirmation.nativeId !== nativeId)
-            || confirmation.workerGeneration !== workerGeneration || confirmation.sessionWorkerGeneration !== generation)))) {
-          try {
-            confirmation.terminal = 'ignored';
-            sessionStore.updateSession(ds.session);
-            await replay!.checkpoint(ds.session, current);
-          } catch {
-            replay!.retry('retired effort task checkpoint is not yet durable');
-            break;
-          }
-          await sessionReply(rootId, t('cmd.effort.task_not_submitted', { task }, loc));
-          break;
-        }
+          && ((cliId === 'atomcode' && nativeId === undefined) || ds.session.cliSessionId === nativeId) && ds.session.status === 'active';
+        // Unconfirmed commands keep their original first-await/native IPC order.
+        if (confirmation && await reconcileRetiredEffortTaskInput(ds, rootId, message, deps, larkAppId!)) break;
         if (replay && !confirmation && (ds.session.codexEffortTaskConfirmations?.length ?? 0) >= 64
           && !ds.session.codexEffortTaskConfirmations?.some(entry => entry.terminal || ds.session.durablePrimaryInputCommits?.some(proof => proof.turnId === entry.messageId))) {
           try { await replay.checkpoint(ds.session, current); }
@@ -3158,6 +3179,7 @@ export async function handleCommand(
         if (replay && saved && current()) {
           try {
             recordEffortTaskConfirmation(ds.session, { messageId: message.messageId, inputHash: replay.inputHash,
+              senderIdentityHash: effortTaskSenderFingerprint(message),
               effort: effort as NonNullable<import('../types.js').Session['reasoningEffort']>, cliId: cliId!,
               nativeId: ds.session.cliSessionId ?? nativeId, workerGeneration, sessionWorkerGeneration: generation });
             sessionStore.updateSession(ds.session);
@@ -3239,6 +3261,10 @@ export async function handleCommand(
           if (current.hasHistory || current.session.lastCliInput || current.session.lastUserPrompt || current.session.cliSessionId) return 'history' as const;
           if (current.session.agentFrozen || current.session.cliLaunchSnapshot?.state === 'resolved' || current.worker && !current.worker.killed) return 'frozen' as const;
           current.session.cliLaunchSnapshot = cliSelectionSnapshot(selectedCliId);
+          // Selecting a CLI is not a user turn. Persist the opening marker with
+          // the selection so the next task gets routing, skills and once-only
+          // roles even if the daemon restarts before the worker is launched.
+          current.session.initialUserTurnPending = true;
           sessionStore.updateSession(current.session);
           return 'selected' as const;
         });
@@ -4434,6 +4460,8 @@ export async function handleCommand(
           selection?: { path: string; riffRepoDirs?: string[] },
         ) => {
           const targetSessionId = ds!.session.sessionId;
+          let claimedInitialUserTurn: DaemonSession | undefined;
+          let initialUserTurnAccepted = false;
           const started = await withBotTurnMutation(ds!.larkAppId, async () => {
             const current = [...activeSessions.values()].find(
               candidate => candidate.session.sessionId === targetSessionId
@@ -4467,6 +4495,10 @@ export async function handleCommand(
               if (current.session.status !== 'active'
                 || [...activeSessions.values()].find(candidate => candidate.session.sessionId === targetSessionId) !== current
                 || !current.pendingRepo) return false;
+              // This commit is about to construct the actual opening (also when
+              // a raw cold start carries it as pendingFollowUpInput). Claim before
+              // construction; the mutation-wide finally returns it on any failure.
+              if (claimInitialUserTurn(current)) claimedInitialUserTurn = current;
               wrappedInput = buildInput(
                 pendingPrompt,
                 current.session.sessionId,
@@ -4542,14 +4574,16 @@ export async function handleCommand(
                 selfBot.botOpenId,
               ));
             }
-            forkWorker(
+            const forkAccepted = forkWorker(
               current,
               pendingRawInput ? '' : (wrappedInput ?? ''),
               !emptyStart && !pendingRawInput && pendingTurnId ? {
                 turnId: pendingTurnId,
                 ...(current.pendingTrustedCaller ? { trustedCaller: current.pendingTrustedCaller } : {}),
               } : false,
-            );
+            ) !== false;
+            if (!forkAccepted) return false;
+            initialUserTurnAccepted = true;
             current.pendingRepo = false;
             current.pendingRepoCommitInFlight = true;
             // Queued activation ownership lasts through adapter submission.
@@ -4587,6 +4621,10 @@ export async function handleCommand(
             current.repoCardMessageId = undefined;
             current.workingDirRecovery = undefined;
             return { current, cardToWithdraw };
+          }).finally(() => {
+            if (claimedInitialUserTurn && !initialUserTurnAccepted) {
+              releaseInitialUserTurn(claimedInitialUserTurn);
+            }
           });
           if (!started) return false;
           try {
@@ -5805,6 +5843,7 @@ export async function handleCommand(
           replyInPlace: content => sessionReply(rootId, content),
           sendDirect: (openId, content) => sendUserMessage(botCfg2.larkAppId, openId, content),
           ...(loginChatId ? { sendEphemeral: (openId: string, card: string) => sendEphemeralCard(botCfg2.larkAppId, loginChatId, openId, card) } : {}),
+          outOfRange: () => outOfRangeEscalation(botCfg2.larkAppId, loginOpenId),
           locale: loc,
           privateCommand,
         });
@@ -5953,7 +5992,7 @@ export async function handleCommand(
         if (larkBound && ((subCmd === '' && !localBytedcliAlongsidePlatform) || subCmd === 'lark')) {
           if (!loginSourceStillCurrent('lark-user')) { await replyPolicyChanged(); break; }
           const { authUrl } = generateAuthUrl(botCfg2.larkAppId, botCfg2.larkAppSecret,
-            normalizeBrand(botCfg2.brand), [], loginOpenId);
+            normalizeBrand(botCfg2.brand), [], loginOpenId, botCfg2.openApiBaseUrl);
           await authLinkReply(loginPromptLines(authUrl, loc).join('\n'));
           break;
         }
@@ -6099,6 +6138,7 @@ export async function handleCommand(
             normalizeBrand(botCfg2.brand),
             requested,
             loginOpenId,
+            botCfg2.openApiBaseUrl,
           );
           await authLinkReply([
             ...loginPromptLines(scopedUrl, loc, 'cmd.login.scope_title'),
@@ -6173,6 +6213,7 @@ export async function handleCommand(
             normalizeBrand(botCfg2.brand),
             FEED_GROUP_OAUTH_SCOPES,
             loginOpenId,
+            botCfg2.openApiBaseUrl,
           );
           await authLinkReply([
             ...loginPromptLines(tagAuthUrl, loc, 'cmd.login.tags_title'),
@@ -6191,6 +6232,7 @@ export async function handleCommand(
           normalizeBrand(botCfg2.brand),
           [],
           loginOpenId,
+          botCfg2.openApiBaseUrl,
         );
         await authLinkReply([
           ...loginPromptLines(authUrl, loc),
@@ -6245,6 +6287,7 @@ export async function handleCommand(
             // 归属到下这条 /subscribe-lark-doc 的人：订阅是他建立的，之后的评论
             // 读写就按他的权限走。
             message.senderId,
+            subCfg.openApiBaseUrl,
           );
           await deliverAuthLink({
             privateChat: (ds.chatType ?? message.chatType) === 'p2p',
@@ -6252,6 +6295,7 @@ export async function handleCommand(
             text: loginPromptLines(authUrl, loc, 'cmd.subdoc.need_login').join('\n'),
             replyInPlace: content => sessionReply(rootId, content),
             sendDirect: (openId, content) => sendUserMessage(subCfg.larkAppId, openId, content),
+            outOfRange: () => outOfRangeEscalation(subCfg.larkAppId, message.senderId),
             locale: loc,
             privateCommand: '/subscribe-lark-doc',
           });
@@ -6262,7 +6306,7 @@ export async function handleCommand(
         // nothing, and the user loops — authorize, retry, be asked to authorize
         // again — with no error to explain why.
         const userTok = await resolveUserToken(
-          subCfg.larkAppId, subCfg.larkAppSecret, normalizeBrand(subCfg.brand), message.senderId,
+          subCfg.larkAppId, subCfg.larkAppSecret, normalizeBrand(subCfg.brand), message.senderId, undefined, subCfg.openApiBaseUrl,
         );
         if (!userTok) { await replyDocLogin(); break; }
 
@@ -6728,14 +6772,14 @@ export async function handleCommand(
         // one snapshot; we cache it (by root message id) so the V2 picker's
         // search / page re-renders don't re-shell-out to tmux each click.
         const { collectAdoptCandidates, cacheAdoptCandidates } = await import('../services/adopt-picker.js');
-        const adoptBotEnv = botCliId === 'atomcode'
+        const adoptBotEnv = (botCliId === 'atomcode' || botCliId === 'qodercli')
           ? resolveAtomcodeAdoptEnv(process.env, botCfgForAdopt, ds?.session)
           : undefined;
-        const targetedAtomcodeCollect = Boolean(directTarget && botCliId === 'atomcode');
-        const collectOpts = (adoptBotEnv || targetedAtomcodeCollect)
+        const targetedDirectCollect = Boolean(directTarget && (botCliId === 'atomcode' || botCliId === 'qodercli'));
+        const collectOpts = (adoptBotEnv || targetedDirectCollect)
           ? {
               ...(adoptBotEnv ? { botEnv: adoptBotEnv } : {}),
-              ...(targetedAtomcodeCollect ? { targetId: directTarget } : {}),
+              ...(targetedDirectCollect ? { targetId: directTarget } : {}),
             }
           : undefined;
         const candidates = await collectAdoptCandidates(
@@ -6791,10 +6835,11 @@ export async function handleCommand(
           }
           // Fall back to a resumable session matched by its CLI-native id (or bare
           // native AtomCode id, which `atomcode resume` prints without the `acp-`
-          // prefix). For AtomCode, `collectAdoptCandidates` above already narrowed
-          // the disk query directly to `directTarget` with the exact `liveSessionIds`
-          // exclusion set so targets beyond the 20-entry picker cap are reached in a
-          // single pass without an upfront full-store scan.
+          // prefix). For AtomCode and Qoder CLI, `collectAdoptCandidates` above
+          // already narrowed the disk query directly to `directTarget` with the
+          // exact `liveSessionIds` exclusion set so targets beyond the 20-entry
+          // picker cap are reached in a single pass without an upfront full-store
+          // scan.
           const resumeTarget = resumable.find(r =>
             r.cliSessionId === directTarget
             || (botCliId === 'atomcode' && r.cliSessionId === `acp-${directTarget}`));
@@ -8014,6 +8059,8 @@ export async function handleCommand(
         // are only written after a real worker started the CLI, so they
         // survive restart correctly.
         const { isRelayableRealSession } = await import('./worker-pool.js');
+        let atRelayedDestination: (() => boolean) | undefined;
+        let leaderRoutingNotice: string | undefined;
         const leaderHasRealSession = isRelayableRealSession(ds);
         if (leaderHasRealSession) {
           const { transferSession } = await import('./worker-pool.js');
@@ -8031,6 +8078,26 @@ export async function handleCommand(
           }
           reportLines.push(t('cmd.relay.report_leader_ok', { bot: leaderName }, loc));
           successBotNames.push(leaderName);
+          // Anchor the destination guard to the revision THIS transfer
+          // actually committed. A pre-call N+1 guess is wrong when the
+          // transfer queues in withBotTurnMutation behind another mutation
+          // whose commit advances the revision first; the returned token is
+          // the commit identity, while re-reading the shared ds later could
+          // already belong to a subsequent transfer.
+          const committedRouteRevision = leaderResult.routeRevision;
+          atRelayedDestination = () => ds.session.status === 'active' && ds.session.chatId === newChatId
+            && (committedRouteRevision === undefined || ds.session.projectRouteRevision === committedRouteRevision)
+            && activeSessions.get(sessionKey(newChatId, creatorAppId)) === ds;
+          // Confirm the saved policy even if this daemon has an older default.
+          // A failed policy write cannot undo or invalidate the completed move.
+          const pin = await pinCreatedRelayChatMode(creatorAppId, newChatId, atRelayedDestination).catch(err => {
+            logger.warn(`[${logTag}] /relay --create: could not pin reply mode: ${String(err)}`);
+            return undefined;
+          });
+          if (atRelayedDestination() && (!pin?.ok || pin.effective === 'new-topic')) {
+            leaderRoutingNotice = t('cmd.relay.report_leader_reply_mode', { bot: leaderName }, loc);
+            reportLines.push(leaderRoutingNotice);
+          }
         } else {
           // Empty leader: no real session to migrate.
           reportLines.push(t('cmd.relay.report_leader_no_session', { bot: leaderName }, loc));
@@ -8130,13 +8197,14 @@ export async function handleCommand(
             failedBots: failedBotNames.join('、'),
           }, loc);
         }
+        if (leaderRoutingNotice) finalM1Text += `\n${leaderRoutingNotice}`;
         try {
           const finalM1Id = await sendMessage(creatorAppId, newChatId, finalM1Text, 'text');
           // Patch the leader's session.rootMessageId to the real M1 id, but
           // only if the leader was actually transferred — for the empty-
           // leader / all_fresh path, ds was either closed or never moved,
           // so we don't touch it (would write to a closed/stale record).
-          if (leaderHasRealSession && successBotNames.includes(leaderName)) {
+          if (atRelayedDestination?.()) {
             ds.session.rootMessageId = finalM1Id;
             sessionStore.updateSession(ds.session);
           }

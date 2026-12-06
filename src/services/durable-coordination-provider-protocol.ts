@@ -5,6 +5,7 @@ export const DURABLE_COORDINATION_PROVIDER_PROTOCOL_VERSION = 1 as const;
 export const MAX_DURABLE_COORDINATION_PROVIDER_LINE_BYTES = 4 * 1024 * 1024;
 
 export const DURABLE_COORDINATION_PROVIDER_METHODS = [
+  'readStoreTime',
   'readSessionLease',
   'acquireSessionLease',
   'renewSessionLease',
@@ -239,6 +240,9 @@ export function validateDurableCoordinationProviderResult(
 ): DurableJson {
   let valid = false;
   switch (method) {
+    case 'readStoreTime':
+      valid = integer(value);
+      break;
     case 'readSessionLease':
       valid = value === null || lease(value);
       break;

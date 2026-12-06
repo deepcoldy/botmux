@@ -144,6 +144,7 @@ export interface SessionRow extends SessionMessagePreview {
   /** Dashboard「创建会话」入待办池：会话已建但 CLI 未起（parked），等激活才开跑。
    *  前端据此在卡片上显示「待开始 / 开始」入口、并把卡片钉在待办池列。 */
   queued?: boolean;
+  executionCapacity?: Session['executionCapacity'];
   /** Live or dormant row waiting for its opening / promoted-tail submission ACK
    *  to clear the durable queued-activation gate. Omitted once settled. */
   queuedActivationPending?: boolean;
@@ -500,6 +501,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     ...(topicId ? { threadId: topicId } : {}),
     pendingRepo: !!ds.pendingRepo,
     queued: !!ds.session.queued,
+    executionCapacity: ds.session.executionCapacity,
     ...queuedActivationRowFields(ds.session),
     tuiPromptActive: !!ds.tuiPromptCardId || ds.stuckWarningNonce !== undefined,
     agentAttention: ds.agentAttention
@@ -643,6 +645,7 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     ...(topicLink ? { feishuThreadLink: topicLink } : {}),
     ...(topicId ? { threadId: topicId } : {}),
     queued: !!s.queued,
+    executionCapacity: s.executionCapacity,
     ...queuedActivationRowFields(s),
     ...(s.lastTurn ? { lastTurn: s.lastTurn } : {}),
     hasHistory: !!(s.cliId || s.lastCliInput || s.backendType || s.adoptedFrom),

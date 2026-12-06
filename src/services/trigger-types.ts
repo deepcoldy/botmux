@@ -193,7 +193,11 @@ export type TriggerErrorCode =
   | 'trigger_failed'
   | 'wait_timeout'
   | 'no_output'
-  | 'workflow_trigger_not_implemented';
+  | 'workflow_trigger_not_implemented'
+  | 'replica_draining'
+  | 'replica_draining_no_peer'
+  | 'peer_forward_failed'
+  | 'peer_forward_timeout';
 
 /** Async lifecycle for `GET /api/sessions/:id/trigger-result`.
  *  Programmatic callers (task runners) branch on this instead of ok/action:

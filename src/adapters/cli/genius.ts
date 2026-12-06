@@ -103,11 +103,13 @@ export function createGeniusAdapter(pathOverride?: string): CliAdapter {
       }
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, botName, botOpenId, larkAppId, locale, model, disableCliBypass, workingDir, skillPluginDir, noTransport, triggerUserAuth, larkToolAppId }) {
+    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, botName, botOpenId, larkAppId, locale, model, disableCliBypass, workingDir, skillPluginDir, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId }) {
       const args: string[] = [];
       if (workingDir) args.push('--add-dir', workingDir);
       if (resume) {
-        args.push('--resume', resumeSessionId ?? sessionId);
+        const target = resumeSessionId ?? sessionId;
+        args.push('--resume', target);
+        onResumeTarget?.(target);
       } else {
         args.push('--session-id', sessionId);
       }
@@ -138,6 +140,7 @@ export function createGeniusAdapter(pathOverride?: string): CliAdapter {
         botOpenId,
         larkAppId,
         noTransport,
+        attentionSendSupported,
         triggerUserAuth,
         larkToolAppId,
         builtinSkillBlock: builtinSkillBlockForInjectsSessionContext(larkAppId, locale, {

@@ -26,6 +26,17 @@ describe('DingTalk Dashboard configuration against real private storage', () => 
   });
   afterEach(() => f.cleanup());
 
+  it('persists only boolean hot-policy edits with CAS and no restart debt', async () => {
+    const before = api.get(id);
+    expect(before.hideLocalAddresses).toBe(true);
+    for (const value of [null, 0, 'false']) await expect(api.patch(id, { revision: before.revision, hideLocalAddresses: value })).rejects.toMatchObject({status:400});
+    const after = await api.patch(id, { revision: before.revision, hideLocalAddresses: false });
+    expect(after).toMatchObject({hideLocalAddresses:false,restartFieldsChanged:false});
+    expect(api.get(id)).toMatchObject({hideLocalAddresses:false,revision:after.revision});
+    await expect(api.patch(id, { revision:before.revision, hideLocalAddresses:true })).rejects.toMatchObject({status:409});
+    expect(dingtalkRestartSettingsFingerprint(readDingtalkConfiguration(f.file, f.root).config)).toBe(dingtalkRestartSettingsFingerprint(f.config));
+  });
+
   it('projects credential source and identity hints without leaking env values, config, or secret paths', async () => {
     const envName = f.config.secretEnv!, saved = process.env[envName];
     process.env[envName] = 'environment-credential-must-not-escape';

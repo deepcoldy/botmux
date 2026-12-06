@@ -46,7 +46,9 @@ describe('QuotaFallbackChainSection', () => {
       calls.push({ url: String(url), body });
       const payload = String(url).startsWith('/api/cli-options/models')
         ? { models: [], source: 'static' }
-        : { ok: true, quotaFallbackChain: body?.enabled ? { enabled: true, kinds: body.kinds, steps: body.steps } : null };
+        : { ok: true, quotaFallbackChain: body?.enabled
+          ? { enabled: true, kinds: body.kinds, steps: body.steps, ...(body.notice ? { notice: body.notice } : {}) }
+          : null };
       return { ok: true, status: 200, json: async () => payload };
     }));
     const patchBot = vi.fn();
@@ -83,6 +85,27 @@ describe('QuotaFallbackChainSection', () => {
     };
     expect(h.saves()).toEqual([{ url: '/api/bots/cli_chain/quota-fallback-chain', body: expected }]);
     expect(h.patchBot).toHaveBeenLastCalledWith('cli_chain', { quotaFallbackChain: expected });
+  });
+
+  it('keeps the switch notice destination on save and lets it be changed', async () => {
+    const h = renderSection({
+      quotaFallbackChain: { enabled: true, kinds: ['usage', 'rate'], steps: [{ cliId: 'traex', model: 'GPT-6.1-Sol' }], notice: 'owner-dm' },
+    });
+    const notice = () => h.root.findAll(node => node.props.dataInput === 'quotaFallbackChainNotice')[0]!;
+    expect(notice().props.value).toBe('owner-dm');
+    expect(notice().props.options.map((o: any) => o.value)).toEqual(['thread', 'owner-dm', 'off']);
+
+    await act(async () => { await h.root.findByProps({ 'data-action': 'save-quota-fallback-chain' }).props.onClick(); });
+    expect(h.saves().at(-1)!.body).toMatchObject({ notice: 'owner-dm' });
+
+    await act(async () => { notice().props.onChange('off'); });
+    await act(async () => { await h.root.findByProps({ 'data-action': 'save-quota-fallback-chain' }).props.onClick(); });
+    expect(h.saves().at(-1)!.body).toMatchObject({ notice: 'off' });
+    expect(h.patchBot).toHaveBeenLastCalledWith('cli_chain', { quotaFallbackChain: expect.objectContaining({ notice: 'off' }) });
+
+    await act(async () => { notice().props.onChange('thread'); });
+    await act(async () => { await h.root.findByProps({ 'data-action': 'save-quota-fallback-chain' }).props.onClick(); });
+    expect(h.saves().at(-1)!.body).not.toHaveProperty('notice');
   });
 
   it('refuses to save an enabled chain with a step that has no CLI', async () => {

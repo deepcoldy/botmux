@@ -1168,6 +1168,23 @@ export class DecisionBoardStore {
     });
   }
 
+  /** Owner marks an unfinished task done from the task board, without creating a batch. */
+  finishTaskFromCard(appId: string, seq: number, actorRef: string, now = Date.now(), locale: Locale = 'zh'): boolean {
+    return this.tx(() => {
+      const row = this.itemRow(appId, seq);
+      if (!row) return false;
+      const item = rowToItem(row);
+      if (isEndedState(item.state)) return false;
+      this.dismissCurrentHint(appId, seq, row);
+      this.stmt(`UPDATE board_items SET state = 'done', state_at = ?, updated_at = ?, waiting_on = NULL, rev = rev + 1
+        WHERE app_id = ? AND seq = ?`).run(now, now, appId, seq);
+      this.insertEvent(appId, seq, now, 'owner', actorRef, 'state', '在看板卡片上标记完成');
+      if (item.parentSeq !== undefined) this.refreshWrapUpHint(appId, item.parentSeq);
+      this.archiveStaleDrafts(appId, { seq, locale, now, before: item });
+      return true;
+    });
+  }
+
   /** Owner closes an item that no longer needs a decision. No batch/decision/outbox is created. */
   closeInChat(appId: string, seq: number, baseRev: number, actorRef: string, now = Date.now(), locale: Locale = 'zh') {
     return this.tx(() => {

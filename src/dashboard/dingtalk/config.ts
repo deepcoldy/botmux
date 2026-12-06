@@ -96,6 +96,7 @@ export class DingtalkDashboardConfig {
       id, revision: revision(raw), displayName: config.displayName ?? 'DingTalk',
       cli: config.managedCore.cli, backend: config.managedCore.backend, model: config.managedCore.model ?? '',
       workingDirectory: config.managedCore.workingDirectory, groupSessionMode: config.groupSessionMode,
+      hideLocalAddresses: config.hideLocalAddresses !== false,
       allowedUsers: [...config.allowedUsers], admins: [...config.admins],
       clientIdHint: hint(config.clientId), corpIdHint: hint(config.corpId), robotCodeHint: hint(config.robotCode),
       managedCorePort: config.managedCore.port, credentialSource: config.secretEnv ? 'env' : 'file',
@@ -109,7 +110,7 @@ export class DingtalkDashboardConfig {
     return this.view(id, snapshot.config, snapshot.raw);
   }
   async patch(id: string, input: unknown): Promise<DingtalkConfigViewDto & { restartFieldsChanged: boolean }> {
-    const allowed = new Set(['revision','displayName','cli','backend','model','workingDirectory','groupSessionMode','allowedUsers']);
+    const allowed = new Set(['revision','displayName','cli','backend','model','workingDirectory','groupSessionMode','allowedUsers','hideLocalAddresses']);
     if (!input || typeof input !== 'object' || Array.isArray(input)
       || ![Object.prototype, null].includes(Object.getPrototypeOf(input))
       || Object.keys(input).some(key => !allowed.has(key))) return dingtalkError(400, 'dingtalk_invalid_configuration');
@@ -155,6 +156,10 @@ export class DingtalkDashboardConfig {
     if (Object.hasOwn(body, 'groupSessionMode')) {
       if (body.groupSessionMode !== 'per_user' && body.groupSessionMode !== 'shared') return dingtalkError(400, 'dingtalk_invalid_configuration');
       next.groupSessionMode = body.groupSessionMode;
+    }
+    if (Object.hasOwn(body, 'hideLocalAddresses')) {
+      if (typeof body.hideLocalAddresses !== 'boolean') return dingtalkError(400, 'dingtalk_invalid_configuration');
+      next.hideLocalAddresses = body.hideLocalAddresses;
     }
     if (Object.hasOwn(body, 'allowedUsers')) {
       if (!Array.isArray(body.allowedUsers) || body.allowedUsers.length > 500

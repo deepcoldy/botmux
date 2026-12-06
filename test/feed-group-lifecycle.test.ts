@@ -164,7 +164,7 @@ describe('tagClosedSessionGroup', () => {
   it('adds the chat to the configured target before removing only its original association', async () => {
     const calls = mockApi();
     expect(await tagClosedSessionGroup(APP, CHAT, SESSION)).toEqual({ status: 'updated', name: 'Closed' });
-    expect(state.token).toHaveBeenCalledWith(APP, 'test-secret', 'feishu', OWNER);
+    expect(state.token).toHaveBeenCalledWith(APP, 'test-secret', 'feishu', OWNER, undefined);
     expect(calls.every(c => c.authorization === 'Bearer owner-token')).toBe(true);
     const mutations = calls.filter(c => c.method !== 'GET');
     expect(mutations.map(c => c.path)).toEqual([

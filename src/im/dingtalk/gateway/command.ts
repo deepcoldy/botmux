@@ -136,6 +136,9 @@ export async function runDingtalkGateway(file: string, options: DingtalkGatewayC
             catch { throw new DingtalkHaltedError(); }
           },
           signal: io.signal,
+          onDeliveryFailure: ({ reasonCode, channel, status }) => log(reasonCode === 'proactive_permission_denied'
+            ? '钉钉主动发送被拒绝（403 权限不足）：请在钉钉开发者后台开通企业内机器人单聊/群聊主动发送消息权限；未开通前，sessionWebhook 有效期内的日常短回复不受影响。'
+            : `钉钉投递被拒绝（HTTP ${status}，通道 ${channel ?? 'unknown'}）。`),
           // Management is a separately journaled bridge capability.
           management: { configFile: resolve(file), workingRoot: config.managedCore.workingDirectory, storageRoot: root },
           onState: state => {

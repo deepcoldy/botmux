@@ -1,9 +1,10 @@
 import { readFileSync, writeFileSync } from 'node:fs';
+import { hostname } from 'node:os';
 import { describe, expect, it } from 'vitest';
 import { DingtalkBridge, type DingtalkBridgeOptions } from '../src/im/dingtalk/gateway/bridge.js';
 import { DingtalkStateStore } from '../src/im/dingtalk/gateway/state-store.js';
 import { DingtalkCoreRejectedError } from '../src/im/dingtalk/gateway/core-client.js';
-import { DingtalkDeliveryUncertainError, DingtalkRetryableError } from '../src/im/dingtalk/protocol/types.js';
+import { DingtalkDeliveryUncertainError, DingtalkRequestRejectedError, DingtalkRetryableError } from '../src/im/dingtalk/protocol/types.js';
 import type { TriggerRequest, TriggerResponse } from '../src/services/trigger-types.js';
 import { testDingtalkConfig, dingtalkMessage, dingtalkTemp, deferred, flushDingtalk } from './helpers/dingtalk.js';
 
@@ -27,6 +28,48 @@ function fixture(extra: Partial<DingtalkBridgeOptions> = {}) {
 }
 
 describe('DingTalk durable bridge', () => {
+  it.each(['throw','reject'])('persists only the closed failure reason and isolates observer %s without replay', async mode => {
+    const events: unknown[] = [];
+    const f = fixture({ reply: async () => { throw new DingtalkRequestRejectedError(403, 'proactive', 'code-not-for-state'); },
+      onDeliveryFailure: event => {
+        events.push([event, Object.values(f.read().tasks)]);
+        if (mode === 'reject') return Promise.reject(new Error('observer')); throw new Error('observer');
+      } });
+    try {
+      f.bridge.receive(dingtalkMessage()); await f.bridge.tick();
+      await new DingtalkBridge(f.options).tick();
+      expect(events).toEqual([[{status:403, channel:'proactive', reasonCode:'proactive_permission_denied', chatType:'single'},
+        [expect.objectContaining({phase:'failed', failureReason:'proactive_permission_denied'})]]]);
+      expect(JSON.stringify(f.read())).not.toContain('code-not-for-state');
+    } finally { f.cleanup(); }
+  });
+  it('applies the live address policy to each new reply, with a safe default', async () => {
+    const f = fixture();
+    try {
+      const text = `http://localhost:7733/debug http://${hostname()}:8800/report`;
+      f.options.core.result = async () => ({ok:true,state:'completed',output:{content:text}});
+      for (const mode of [undefined, false, true]) {
+        f.config.hideLocalAddresses = mode;
+        f.bridge.receive(dingtalkMessage({msgId:`policy-${mode}`})); await f.bridge.tick();
+        if (mode === false) expect(f.replies.at(-1)).toBe(text);
+        else for (const host of ['localhost',hostname()]) expect(f.replies.at(-1)).not.toContain(host);
+      }
+    } finally { f.cleanup(); }
+  });
+  it('rechecks unsent parts after a policy change and a restart without replaying the acknowledged part', async () => {
+    const f = fixture();
+    try {
+      f.config.hideLocalAddresses = false;
+      const local = 'http://127.0.0.1:7012/report';
+      f.options.core.result = async () => ({ok:true,state:'completed',output:{content:'A'.repeat(3000)+local}});
+      f.bridge.receive(dingtalkMessage()); await f.bridge.tick();
+      expect(f.replies).toEqual(['A'.repeat(3000)]);
+      f.config.hideLocalAddresses = true;
+      const restored = new DingtalkBridge(f.options); await restored.tick(); await restored.tick();
+      expect(f.replies).toHaveLength(2); expect(f.replies[1]).not.toContain('127.0.0.1');
+      expect(Object.values(f.read().tasks)).toEqual([expect.objectContaining({phase:'done',nextPart:2})]);
+    } finally { f.cleanup(); }
+  });
   it('persists before admission returns; duplicates run once, continuation uses turn idempotency', async () => {
     const f = fixture();
     try {

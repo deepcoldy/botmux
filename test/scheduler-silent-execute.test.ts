@@ -91,6 +91,7 @@ vi.mock('../src/core/assistant-spawn.js', async (importOriginal) => {
 vi.mock('../src/im/lark/client.js', () => ({
   sendMessage: (...a: any[]) => sendMessageMock(...a),
   replyMessage: (...a: any[]) => replyMessageMock(...a),
+  updateMessage: vi.fn(async () => {}),
   getChatMode: (...a: any[]) => getChatModeMock(...a),
   getMessageThreadId: (...a: any[]) => getMessageThreadIdMock(...a),
   getChatRoutingFacts: (...a: any[]) => getChatRoutingFactsMock(...a),
@@ -134,6 +135,8 @@ vi.mock('../src/core/worker-pool.js', () => ({
   killStalePids: vi.fn(),
   sweepDeadPidMarkers: vi.fn(),
   getCurrentCliVersion: vi.fn(() => 'test-cli-v1'),
+  reconcileExecutionCapacityBeforeRestore: vi.fn(),
+  resumeExecutionCapacityQueue: vi.fn(),
   restoreUsageLimitRuntimeState: vi.fn(),
   setActiveSessionIfActive: vi.fn((map: Map<string, any>, k: string, ds: any) => {
     if (map.has(k) && map.get(k) !== ds) return false;

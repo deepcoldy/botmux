@@ -40,7 +40,7 @@ async function open(width:number,mode:'connected'|'unknown'|'unconfirmed'|'write
   };
   let config:DingtalkConfigViewDto={
     id,revision:'b'.repeat(64),displayName:row.label,cli:'codex',backend:'pty',model:'example-model',
-    workingDirectory:'/workspace/demo',groupSessionMode:'per_user',allowedUsers:['demo-admin','demo-member'],admins:['demo-admin'],
+    workingDirectory:'/workspace/demo',groupSessionMode:'per_user',hideLocalAddresses:true,allowedUsers:['demo-admin','demo-member'],admins:['demo-admin'],
     clientIdHint:row.clientIdHint,corpIdHint:'…corp42',robotCodeHint:'…robot42',managedCorePort:19130,
     credentialSource:'env',secretEnvName:'DINGTALK_DEMO_SECRET',availableClis:['codex','claude-code'],
     availableBackends:['pty','tmux'],requiresRestartFields:['cli','backend','model','workingDirectory'],
@@ -54,7 +54,7 @@ async function open(width:number,mode:'connected'|'unknown'|'unconfirmed'|'write
     else if(url.pathname.endsWith('/config')&&request.method()==='PATCH'){
       expect(request.headers()['x-botmux-csrf']).toBe('fixture-csrf');
       const patch=request.postDataJSON();patches.push(patch);
-      expect(Object.keys(patch).sort()).toEqual(['revision','displayName','cli','backend','model','workingDirectory','groupSessionMode','allowedUsers'].sort());
+      expect(Object.keys(patch).sort()).toEqual(['revision','displayName','cli','backend','model','workingDirectory','groupSessionMode','allowedUsers','hideLocalAddresses'].sort());
       if(patch.revision!==config.revision){status=409;body={error:'dingtalk_configuration_changed'};}
       else{config={...config,...patch,revision:'c'.repeat(64)};row={...row,label:config.displayName};
         if(mode==='write-unconfirmed'){status=409;body={error:'dingtalk_configuration_write_unconfirmed'};}
@@ -86,8 +86,16 @@ describe('DingTalk Dashboard real browser component acceptance',()=>{
     const h=await open(1360);
     try{
       await h.page.locator('input[name="displayName"]').fill('钉钉研发助手 · 已更新');
+      const protection = h.page.getByRole('checkbox', {name: /隐藏开发机地址/});
+      expect(await protection.isChecked()).toBe(true);
+      await protection.uncheck();
       await h.page.locator('[data-dingtalk-save]').click();
       await expect.poll(()=>h.patches.length).toBe(1);
+      expect(h.patches[0]).toMatchObject({ hideLocalAddresses: false });
+      await protection.check();
+      expect(await protection.isChecked()).toBe(true);
+      await h.page.getByRole('button', {name: createDashboardTranslator('zh')('dingtalk.reloadConfig')}).click();
+      await expect.poll(()=>protection.isChecked()).toBe(false);
       await expect.poll(()=>h.page.locator('[data-dingtalk-restart]').getAttribute('data-dingtalk-restart')).toBe('required');
       expect(await h.page.locator('input[name="clientSecret"]').count()).toBe(0);
       const paint=await h.page.locator('[data-dingtalk-save]').evaluate(element=>{
