@@ -163,9 +163,18 @@ export class IdleDetector {
   private lastRootReport: ProgramStatusEvent | undefined;
   private rootDoneAvailableForWrite = false;
   private previousClaudeDone?: { report: ProgramStatusEvent; defer: () => boolean };
-  /** A Claude write that landed while the previous turn was still reporting
-   * working: the next root done may still be that previous turn's. */
-  private predecessorBusyAtWrite?: { defer: () => boolean };
+  /**
+   * A Claude write that landed while the previous turn was still reporting
+   * working/blocked: the next root terminal may still be that predecessor
+   * turn's. The hold persists across the first folded terminal (`folded`
+   * becomes true) so revised summaries, a following idle, or child-record
+   * closures cannot publish the stale terminal while the owning write's
+   * submission is unconfirmed. It is released by the new turn's own root
+   * busy evidence after a fold, a defer gate returning false at a later root
+   * terminal, a new input cycle, or the worker's bounded start-grace recheck
+   * taking over via fireIdle().
+   */
+  private predecessorHold?: { defer: () => boolean; folded: boolean };
 
   constructor(cli: CliAdapter, private readonly captureStartupScreen?: () => string) {
     this.submitAwaitsBusy = cli.programStatusSubmitAwaitsBusy === true;
@@ -388,7 +397,7 @@ export class IdleDetector {
   reset(opts: { inputCycle?: boolean } = {}): void {
     if (opts.inputCycle) {
       this.previousClaudeDone = undefined;
-      this.predecessorBusyAtWrite = undefined;
+      this.predecessorHold = undefined;
       this.inputCycleStarted = true;
       this.transcriptTerminalObservedAtMs = undefined;
     }
@@ -506,23 +515,45 @@ export class IdleDetector {
     }
     const busyReport = event.state === 'working' || event.state === 'blocked';
     const previous = this.previousClaudeDone;
-    const predecessor = this.predecessorBusyAtWrite;
+    const predecessor = this.predecessorHold;
     if (event.id === undefined && predecessor
       && (event.state === 'done' || event.state === 'idle' || event.state === 'error')) {
       // The write overtook a turn that was still finishing (its final answer
       // was already delivered). This terminal can be that turn ending, not
-      // the new one: the owning write decides while its submission is
-      // unconfirmed.
-      this.predecessorBusyAtWrite = undefined;
-      if (predecessor.defer() || this.predecessorBusyAtWrite !== undefined) {
-        // Record the terminal without publishing it. A root left at
-        // working/blocked would hold the deferred write busy forever.
+      // the new one: the owning write's defer gate decides while its
+      // submission is unconfirmed. The hold is intentionally NOT consumed
+      // here: a revised summary done, a following idle, or child-record
+      // closures can produce more predecessor terminals before the new
+      // turn is confirmed.
+      const deferred = predecessor.defer();
+      // A re-entrant write inside defer() may have armed a fresh hold.
+      const rearmed = this.predecessorHold !== predecessor;
+      if (deferred || rearmed) {
+        // Fold this terminal as the current root record without publishing.
+        // A root left at working/blocked would hold the deferred write busy
+        // forever; the folded flag also withholds child-driven publishes.
         this.lastRootReport = event;
         this.programStatusRecords.set('', this.programStatusRecordFrom(event));
         this.programStatusLastAtMs = Date.now();
         this.refreshProgramStatusInfo();
+        const activeHold = this.predecessorHold ?? predecessor;
+        activeHold.folded = true;
+        this.predecessorHold = activeHold;
         return;
       }
+      // The owning write no longer defers (submission confirmed, grace
+      // expired, or evidence mismatch): release the hold and let this
+      // terminal take the ordinary publish path below.
+      this.predecessorHold = undefined;
+    }
+    if (event.id === undefined && busyReport && this.predecessorHold?.folded) {
+      // A root busy report arriving AFTER a folded predecessor terminal is
+      // the new turn's own start evidence. A busy re-report that precedes
+      // the first folded terminal arrives while folded=false and stays on
+      // the normal path (it may still be the predecessor wrapping up).
+      // The folded old terminal is superseded; normal busy processing takes
+      // over and the new turn's terminal publishes in due course.
+      this.predecessorHold = undefined;
     }
     if (event.id === undefined) {
       // A changed summary can re-publish the previous turn's root done.
@@ -607,11 +638,13 @@ export class IdleDetector {
     this.previousClaudeDone = defer && this.rootDoneAvailableForWrite && this.programStatusAuthority
       && this.lastRootReport?.state === 'done' && !this.hasBusyProgramStatus()
       ? { report: this.lastRootReport, defer } : undefined;
-    // Still working at the write: the predecessor's own done is yet to come.
-    this.predecessorBusyAtWrite = defer && this.programStatusAuthority
+    // Still working/blocked at the write: the predecessor's own terminal is
+    // yet to come. Arm the persistent pending-predecessor hold; folded stays
+    // false until the first terminal is folded in observeProgramStatus.
+    this.predecessorHold = defer && this.programStatusAuthority
       && this.lastRootReport !== undefined
       && (this.lastRootReport.state === 'working' || this.lastRootReport.state === 'blocked')
-      ? { defer } : undefined;
+      ? { defer, folded: false } : undefined;
     this.rootDoneAvailableForWrite = false;
   }
 
@@ -661,6 +694,7 @@ export class IdleDetector {
     this.evictedBusyIds.clear();
     this.programStatusBlockInfo = null;
     this.programStatusErrorMsg = undefined;
+    this.predecessorHold = undefined;
     this.clearProgramStatusFallback();
     this.markStartupComplete();
     this.markIdle('external');
@@ -740,6 +774,10 @@ export class IdleDetector {
       if (!this.yieldsToTranscriptTerminal || this.hasBlockedProgramStatus()) return;
       this.dropProgramStatusState();
     }
+    // The worker's bounded start-grace recheck drives this edge as the
+    // designated takeover for an unconfirmed write; the pending-predecessor
+    // hold must not withhold it.
+    this.predecessorHold = undefined;
     // Actual transcript completion proves the session initialized, even if
     // its loaded banner was omitted or the operator customized the footer.
     this.markStartupComplete();
@@ -759,6 +797,9 @@ export class IdleDetector {
     // fireIdle(): adopting it would mask the stale-working release and the
     // busy edge that report must still produce.
     if (this.programStatusAuthority && this.hasBusyProgramStatus()) return;
+    // The worker accepted a ready edge on its own evidence; any pending
+    // predecessor hold is superseded by this cycle's ready commit.
+    this.predecessorHold = undefined;
     // The next feed() starts a fresh cycle from here (and drops the stale tail).
     this.isIdle = true;
     this.firstIdlePublished = true;
@@ -870,6 +911,7 @@ export class IdleDetector {
     this.evictedBusyIds.clear();
     this.programStatusBlockInfo = null;
     this.programStatusErrorMsg = undefined;
+    this.predecessorHold = undefined;
     this.idleCallback = null;
     this.busyCallback = null;
     this.busyTransitionArmed = false;
@@ -1091,6 +1133,13 @@ export class IdleDetector {
       if (this.isStartupPending()) return;
       this.markStartupComplete();
       if (this.holdTerminalForSubmitBusy()) return;
+      // A folded predecessor terminal is still withheld for an unconfirmed
+      // owning write. A child record finishing or clearing drives this same
+      // apply path and would otherwise publish the stale root terminal; the
+      // hold releases on the new turn's root busy, a new input cycle,
+      // defer=false at a later root terminal, or the bounded recheck's
+      // fireIdle() takeover.
+      if (this.predecessorHold?.folded) return;
       if (!this.isIdle) this.markIdle('program-status');
     }
   }
@@ -1182,6 +1231,7 @@ export class IdleDetector {
     this.evictedBusyIds.clear();
     this.programStatusBlockInfo = null;
     this.programStatusErrorMsg = undefined;
+    this.predecessorHold = undefined;
     this.clearProgramStatusFallback();
   }
 
@@ -1192,6 +1242,7 @@ export class IdleDetector {
     this.evictedBusyIds.clear();
     this.programStatusBlockInfo = null;
     this.programStatusErrorMsg = undefined;
+    this.predecessorHold = undefined;
     this.clearProgramStatusFallback();
     if (!wasActive || this.isIdle) return;
     if (this.readyPattern && !this.readySeen) return;
