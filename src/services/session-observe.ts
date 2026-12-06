@@ -247,7 +247,11 @@ function normalizeContext(raw: unknown): ObserveContext | undefined {
   return {
     usedTokens,
     windowTokens,
-    ...(percentUsed !== undefined ? { percentUsed } : {}),
+    // percentUsed is the ratio-only channel: attach it only for the admitted
+    // usedTokens===0 measurement. Token rows keep their historical shape even
+    // if a wire row carries a percent, so this IPC boundary enforces the same
+    // contract as buildContextUsage (HELP_TEXT: percent only without token count).
+    ...(usedTokens === 0 && percentUsed !== undefined ? { percentUsed } : {}),
     compactions,
     measuredAt,
     source: c.source,

@@ -375,6 +375,32 @@ describe('session-observe context block', () => {
       .toEqual({ ...ratioOnly, percentUsed: 100 });
   });
 
+  it('strips percentUsed from positive-token observations at the IPC boundary', () => {
+    // normalizeContext is the independent daemon-IPC validation boundary: it
+    // must enforce the same ratio-only contract as buildContextUsage even when
+    // a wire row carries both a positive token count and a valid percent.
+    const tokenWithPercent = {
+      usedTokens: 32_000,
+      windowTokens: 200_000,
+      percentUsed: 16,
+      compactions: null,
+      measuredAt: OBSERVED_AT - 2_000,
+      source: 'qoder-jsonl',
+    };
+    expect(normalizeSessionRow(makeRow({ contextUsage: tokenWithPercent }), { observedAt: OBSERVED_AT }).context)
+      .toEqual({
+        usedTokens: 32_000,
+        windowTokens: 200_000,
+        compactions: null,
+        measuredAt: OBSERVED_AT - 2_000,
+        source: 'qoder-jsonl',
+      });
+
+    const claudeTokenWithPercent = { ...measurement, percentUsed: 16 };
+    expect(normalizeSessionRow(makeRow({ contextUsage: claudeTokenWithPercent }), { observedAt: OBSERVED_AT }).context)
+      .toEqual(measurement);
+  });
+
   it.each([
     ['zero used tokens with negative percentUsed', { usedTokens: 0, percentUsed: -1, source: 'qoder-jsonl' }],
     ['zero used tokens with >100 percentUsed', { usedTokens: 0, percentUsed: 101, source: 'qoder-jsonl' }],
