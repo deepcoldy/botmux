@@ -323,4 +323,27 @@ describe('topic-lease claim deferred past external-authorization admission', () 
       else process.env.BOTMUX_COORDINATION_MODE = prevMode;
     }
   });
+
+  it('fails closed (no dispatch) when the post-admission claim write hits a real SQLite error', async () => {
+    // Regression for the post-admission claim write 'unknown' fail-closed branch
+    // (review 6211968855). Unlike 'unavailable' (primary/store-off -> legacy
+    // fallback), a real storage failure during the atomic claim must yield so a
+    // winner is not guessed and duplicate delivery is avoided.
+    store.grant({ appId: APP_A, chatId: CHAT, rootId: ROOT, durationMs: 3_600_000, createdBy: OWNER });
+    const bot = startBot({ appId: APP_A, botOpenId: BOT_A_OPEN, mentionMode: 'always', authMode: 'pass' });
+    const event = makeEvent();
+    // Fail only the claim WRITE; the early claim READ stays healthy (open DB,
+    // no prior claim), so the path reaches the post-admission helper.
+    const claimSpy = vi.spyOn(store, 'claimMessage').mockImplementation(() => {
+      throw new Error('simulated claim write failure');
+    });
+    try {
+      await bot.receive(event);
+      await flushTicks(30);
+      expect(bot.handleThreadReply).not.toHaveBeenCalled();
+      expect(bot.handleNewTopic).not.toHaveBeenCalled();
+    } finally {
+      claimSpy.mockRestore();
+    }
+  });
 });
