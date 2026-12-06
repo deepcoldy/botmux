@@ -93,6 +93,7 @@ import {
   globalQuotaKey,
   removeExpiredGrant,
 } from '../../services/grant-store.js';
+import { isTopicLeaseActive } from '../../services/topic-lease-store.js';
 import { ForwardFollowupBuffer, type ForwardFollowupSeed } from './forward-followup-buffer.js';
 import { listForwardFollowups, putForwardFollowup, removeForwardFollowup } from './forward-followup-store.js';
 import {
@@ -8322,12 +8323,25 @@ export function createLarkEventDispatcherRuntime(
         if (soloGroupMentionBypass && ownsSession && !replyRootId && mentionMode !== 'never') {
           stats = await getGroupStats(larkAppId, chatId, { requireFresh: !!primary, revalidateSolo: mentionsOtherSyntactic });
         }
-        // ambient / 已拥有话题的 topic 条款要用 mentionsOther：@ 的对象都不在本群时不算点名让路，
-        // 按群内成员核验。免@ 命令的让路判定（commandYieldsToMention）只在候选命令真的命中后
-        // 才核验——默认 always 的 bot 收到「@别的 bot /status」时用不上这个结果，不为它拉名单。
+        // ambient / 已拥有话题的 topic 条款及单话题限时租约要用 mentionsOther：
+        // @ 的对象都不在本群时不算点名让路，按群内成员核验。免@ 命令的让路判定
+        // （commandYieldsToMention）只在候选命令真的命中后才核验——默认 always 的
+        // bot 收到「@别的 bot /status」时用不上这个结果，不为它拉名单。
+        const leasedRootId = routing.scope === 'thread'
+          && typeof message.root_id === 'string'
+          && message.root_id.length > 0
+          && routing.anchor === message.root_id
+          ? message.root_id
+          : undefined;
+        const topicLeaseActive = isAllowed
+          && ownsSession
+          && !!message.thread_id
+          && !!leasedRootId
+          && isTopicLeaseActive(larkAppId, chatId, leasedRootId);
         const mentionsOther = isAllowed && mentionsOtherSyntactic && (
           mentionMode === 'ambient'
           || (mentionMode === 'topic' && ownsSession && !!message.thread_id)
+          || topicLeaseActive
         )
           ? await mentionsOtherInChat()
           : mentionsOtherSyntactic;
@@ -8431,6 +8445,7 @@ export function createLarkEventDispatcherRuntime(
           );
           return;
         }
+        const topicLeaseRelax = topicLeaseActive && !mentionsOther;
         const relax = !!crossChatFollowUp
           || (!!replyRootId && isAllowed)
           || (!!substituteTrigger && isAllowed)
@@ -8438,6 +8453,7 @@ export function createLarkEventDispatcherRuntime(
           || (isAllowed && mentionMode === 'never')
           || (isAllowed && mentionMode === 'ambient' && !mentionsOther)
           || (isAllowed && mentionMode === 'topic' && ownsSession && !!message.thread_id && !mentionsOther)
+          || topicLeaseRelax
           // A clarification paired with a held auto-start seed (#3784) or an
           // already-admitted chat-scope forward seed: the seed already passed
           // group admission, and pairing itself required isAllowed + non-redirect.
@@ -8445,6 +8461,13 @@ export function createLarkEventDispatcherRuntime(
           || commandTriggerRelax
           || !!builtinMentionlessCommand
           || (soloGroupMentionBypass && ownsSession && isAllowed && !!stats && stats.userCount <= 1 && stats.botCount <= 1);
+        if (topicLeaseRelax && mentionMode === 'always') {
+          logger.info(
+            `[topic-lease:${larkAppId}] 单话题免@ 命中 chat=${chatId.substring(0, 12)} ` +
+            `root=${leasedRootId!.substring(0, 12)} msg=${messageId.substring(0, 12)} ` +
+            `sender=${senderOpenId?.substring(0, 12) ?? '-'}`,
+          );
+        }
         if (commandTriggerRelax) {
           logger.info(
             `[command-trigger:${larkAppId}] ${commandTrigger?.cmd} 免@ 命中` +

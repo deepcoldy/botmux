@@ -824,6 +824,7 @@ import { protectedLarkRequestReferences, withProtectedLarkReadContext } from './
 import { hasExplicitProtectedResultReadIntent, runWithProtectedResultReadAuthorization } from './services/protected-result-read-authorization.js';
 import { consumeDispatchLaunchQuotaOnce, consumeQuota, consumeCollabAdmissionOnce, getCollabAdmissionReceipt, removeChatGrant, removeGlobalGrant, sweepExpiredGrants } from './services/grant-store.js';
 import { initGrantStateForDaemon } from './services/grant-state-store.js';
+import { closeTopicLeaseStore, initTopicLeaseStoreForDaemon } from './services/topic-lease-store.js';
 import { abortCharge, commitCharge, beginCharge } from './services/quota-dedup.js';
 import {
   recoverCodexAppBtwQuotaReservations,
@@ -38209,6 +38210,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // core-only 的 bot 是内存合成的 apiOnly 身份，不在 fleet bots.json 里，也没有飞书授权。
   if (!isCoreOnlyProcess()) {
     await initGrantStateForDaemon({ larkAppId: cfg.larkAppId, dataDir: config.session.dataDir });
+    initTopicLeaseStoreForDaemon({ dataDir: config.session.dataDir });
+    process.once('exit', closeTopicLeaseStore);
     await recoverCodexAppBtwQuotaReservations({ larkAppId: cfg.larkAppId });
   }
   // Host-executed schedule conditions are authority material. Create and

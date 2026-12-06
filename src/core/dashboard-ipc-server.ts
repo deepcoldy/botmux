@@ -284,6 +284,7 @@ import * as observedBotsStore from '../services/observed-bots-store.js';
 import { getDeploymentIdentity } from '../services/deployment-identity.js';
 import * as grantPrefsStore from '../services/grant-prefs-store.js';
 import { applyExactChatGrantRequest } from '../services/exact-chat-grant.js';
+import { applyTopicLeaseRequest } from '../services/topic-lease-store.js';
 import { addAllowedChatGroup, removeAllowedChatGroup } from '../services/grant-store.js';
 import { normalizeGrantDurationOption, normalizeGrantQuotaOption } from '../services/grant-policy.js';
 import { normalizeBotDescriptions } from '../services/bot-description-schema.js';
@@ -615,6 +616,11 @@ let exactChatGrantHandler: typeof applyExactChatGrantRequest = applyExactChatGra
 /** Test seam: replace the exact-grant service without touching live Feishu/config state. */
 export function setExactChatGrantHandler(handler: typeof applyExactChatGrantRequest | null): void {
   exactChatGrantHandler = handler ?? applyExactChatGrantRequest;
+}
+let topicLeaseHandler: typeof applyTopicLeaseRequest = applyTopicLeaseRequest;
+/** Test seam: replace the topic-lease service without touching live SQLite state. */
+export function setTopicLeaseHandler(handler: typeof applyTopicLeaseRequest | null): void {
+  topicLeaseHandler = handler ?? applyTopicLeaseRequest;
 }
 // 机器人真·改名 renamer，由 daemon 启动时注册（开放平台自动化 + daemon 侧
 // botName/descriptor/bots-info 同步都在 daemon 的闭包里做）。未注册（测试环境）
@@ -11404,6 +11410,61 @@ ipcRoute('POST', '/api/grants/chat', async (req, res) => {
         subjectOpenIds: body.subjectOpenIds,
         ...grantExtras,
       });
+  if (!result.ok) {
+    const { status, ...responseBody } = result;
+    return jsonRes(res, status, responseBody);
+  }
+  return jsonRes(res, 200, result);
+});
+
+// ─── Single-topic mentionless leases ───────────────────────────────────────
+
+/**
+ * Grant, revoke, or list time-bounded single-topic (`(app_id, chat_id, root_id)`)
+ * mentionless leases. Protected by the same loopback + `X-Botmux-Cli-Auth` HMAC
+ * boundary and `receiverLarkAppId` anti-misrouting guard as `/api/grants/chat`.
+ * Never modifies `allowedChatGroups` or chat-wide `chatMentionModes`.
+ */
+ipcRoute('POST', '/api/topic-leases', async (req, res) => {
+  const localPort = req.socket.localPort;
+  const authBind = localPort ? cliAuthBind('POST', '/api/topic-leases', localPort) : undefined;
+  if (!authBind || !tokenRouteAuthorized(req, authBind)) {
+    return jsonRes(res, 401, { ok: false, error: 'unauthorized' });
+  }
+  if (!cachedLarkAppId) {
+    return jsonRes(res, 503, { ok: false, error: 'larkAppId_not_set' });
+  }
+  const body = await readJsonBodyOrBadJson<{
+    operation?: unknown;
+    receiverLarkAppId?: unknown;
+    chatId?: unknown;
+    rootId?: unknown;
+    durationMs?: unknown;
+    createdBy?: unknown;
+  }>(req, res);
+  if (body === BAD_JSON) return;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return jsonRes(res, 400, {
+      ok: false,
+      error: 'invalid_body',
+      message: 'Request body must be a JSON object',
+    });
+  }
+  if (body.receiverLarkAppId !== cachedLarkAppId) {
+    return jsonRes(res, 409, {
+      ok: false,
+      error: 'receiver_mismatch',
+      receiverLarkAppId: cachedLarkAppId,
+    });
+  }
+  const result = await topicLeaseHandler({
+    operation: body.operation,
+    receiverLarkAppId: cachedLarkAppId,
+    ...(Object.prototype.hasOwnProperty.call(body, 'chatId') ? { chatId: body.chatId } : {}),
+    ...(Object.prototype.hasOwnProperty.call(body, 'rootId') ? { rootId: body.rootId } : {}),
+    ...(Object.prototype.hasOwnProperty.call(body, 'durationMs') ? { durationMs: body.durationMs } : {}),
+    ...(Object.prototype.hasOwnProperty.call(body, 'createdBy') ? { createdBy: body.createdBy } : {}),
+  });
   if (!result.ok) {
     const { status, ...responseBody } = result;
     return jsonRes(res, status, responseBody);
