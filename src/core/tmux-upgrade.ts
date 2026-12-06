@@ -32,16 +32,19 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { t, type Locale } from '../i18n/index.js';
-import { tmuxEnv } from '../setup/ensure-tmux.js';
+import { tmuxClientEnv, tmuxEnv } from '../setup/ensure-tmux.js';
 import {
   TMUX_RECOMMENDED_MIN,
   isTmuxBelowRecommended,
+  isTmuxReleaseNewer,
   tmuxRecommendationWarning,
   tmuxReleaseLabel,
   type TmuxRecommendation,
 } from '../setup/tmux-recommended.js';
+import { resolveLinuxListeningTmuxExecutable } from '../setup/tmux-live-server-path.js';
 import type { TmuxUpgradeExecution, TmuxUpgradePlan } from '../setup/tmux-upgrade-plan.js';
 import { tmuxSocketArgs } from '../adapters/backend/tmux-socket.js';
+import { resolveTmuxSocketRoot, tmuxSocketPathIn } from '../adapters/backend/tmux-socket-root.js';
 import {
   OPEN_TMUX_UPGRADE_PHASES,
   TMUX_IDLE_SWITCH_MINUTES,
@@ -86,6 +89,8 @@ export interface TmuxFacts {
   serverUnknown: boolean;
   /** Sessions on the server (any name), 0 when none runs. */
   sessions: number;
+  /** The PATH client failed wire-protocol negotiation against a live server. */
+  protocolMismatch?: boolean;
 }
 
 export type TmuxFactPhase = 'needs_upgrade' | 'pending_switch' | 'done';
@@ -96,6 +101,16 @@ export function deriveTmuxFactPhase(
   recommendation: TmuxRecommendation = TMUX_RECOMMENDED_MIN,
 ): TmuxFactPhase | null {
   if (!facts.client) return null;
+  // When the live server is ALREADY at/above the recommendation and strictly
+  // newer than the first `tmux` on PATH (e.g. a live conda 3.6a server while a
+  // narrower PATH sees system 3.3a), never ask to upgrade the older binary or
+  // switch/downgrade the running server.
+  if (facts.serverRunning && facts.server
+    && !isTmuxBelowRecommended(facts.server, recommendation)
+    && isTmuxReleaseNewer(facts.server, facts.client)) {
+    return 'done';
+  }
+  if (facts.protocolMismatch && facts.serverUnknown) return null;
   if (isTmuxBelowRecommended(facts.client, recommendation)) return 'needs_upgrade';
   if (facts.serverUnknown) return null;
   if (facts.serverRunning && facts.server && isTmuxBelowRecommended(facts.server, recommendation)) return 'pending_switch';
@@ -113,9 +128,15 @@ export interface TmuxNoticeScope {
 
 /** One DM per distinct situation and authorization scope. */
 export function tmuxNoticeKey(phase: TmuxFactPhase, facts: TmuxFacts, min: string, scope: TmuxNoticeScope): string {
+  const effectiveClient = phase === 'done'
+    && facts.serverRunning
+    && facts.server
+    && isTmuxReleaseNewer(facts.server, facts.client)
+    ? facts.server
+    : facts.client;
   const situation = phase === 'pending_switch'
     ? `pending_switch|client=${facts.client}|server=${facts.server}|min=${min}`
-    : `${phase}|client=${facts.client}|min=${min}`;
+    : `${phase}|client=${effectiveClient}|min=${min}`;
   return `${situation}|app=${scope.larkAppId}|owner=${scope.recipientOpenId ?? ''}|socket=${scope.socketName ?? 'default'}`;
 }
 
@@ -417,11 +438,17 @@ export class TmuxUpgradeAdvisor {
   private write(store: TmuxUpgradeStore): void { writeTmuxUpgradeStoreTo(this.deps.dataDir, store); }
 
   private baseModel(facts: TmuxFacts | undefined, phase: TmuxUpgradePhase, locale: Locale): TmuxUpgradeCardModel {
+    const effectiveClient = phase === 'done'
+      && facts?.serverRunning
+      && facts.server
+      && isTmuxReleaseNewer(facts.server, facts.client)
+      ? facts.server
+      : (facts?.client ?? null);
     return {
       phase,
       min: this.rec.version,
       why: this.rec.why[locale] ?? this.rec.why.zh,
-      client: facts?.client ?? null,
+      client: effectiveClient,
       server: facts?.server ?? null,
       socketName: this.deps.socketName() ?? null,
       ...(facts && !facts.serverUnknown ? { serverSessions: facts.sessions } : {}),
@@ -1057,8 +1084,11 @@ export class TmuxUpgradeAdvisor {
       const socketName = this.deps.socketName();
       facts = await this.deps.probeFacts(socketName);
       model = { ...this.baseModel(facts, 'upgrading', locale), log };
-      if (facts.client && !isTmuxBelowRecommended(facts.client, this.rec)) {
-        // Someone upgraded it meanwhile: nothing to install.
+      const prePhase = deriveTmuxFactPhase(facts, this.rec);
+      if (facts.protocolMismatch && facts.serverUnknown) {
+        throw new Error(t('tmux_upgrade.error.unknown_state', undefined, locale));
+      } else if (prePhase === 'done' || (facts.client && !isTmuxBelowRecommended(facts.client, this.rec))) {
+        // Someone upgraded it meanwhile, or a newer compliant server is already running: nothing to install.
         final = this.afterBinary(facts, locale);
       } else {
         plan = await this.deps.plan(locale);
@@ -1076,6 +1106,9 @@ export class TmuxUpgradeAdvisor {
           }, pid => this.recordInstaller(pid));
           this.deps.onBinaryChanged?.();
           facts = await this.deps.probeFacts(socketName);
+          if (execution.ok && facts.protocolMismatch && facts.serverUnknown) {
+            throw new Error(t('tmux_upgrade.error.unknown_state', undefined, locale));
+          }
           if (execution.ok && facts.client && !isTmuxBelowRecommended(facts.client, this.rec)) {
             this.deps.log(`tmux upgraded to ${facts.client} (${execution.ran.join(' ; ')})`);
             final = this.afterBinary(facts, locale);
@@ -1263,14 +1296,29 @@ const PROBE_TIMEOUT_MS = 8_000;
 
 type TmuxExec = { ok: true; stdout: string } | { ok: false; timedOut: boolean; stderr: string };
 
-function execTmux(args: string[]): Promise<TmuxExec> {
+function execTmuxWithBinary(bin: string, args: string[], mode: 'client' | 'socket' = 'socket'): Promise<TmuxExec> {
   return new Promise(resolve => {
-    execFile('tmux', args, { encoding: 'utf8', timeout: PROBE_TIMEOUT_MS, env: tmuxEnv() }, (error, stdout, stderr) => {
+    const env = mode === 'client' ? tmuxClientEnv() : tmuxEnv();
+    execFile(bin, args, { encoding: 'utf8', timeout: PROBE_TIMEOUT_MS, env }, (error, stdout, stderr) => {
       if (!error) return resolve({ ok: true, stdout: String(stdout ?? '') });
       const e = error as NodeJS.ErrnoException & { killed?: boolean; signal?: string };
       resolve({ ok: false, timedOut: !!(e.killed || e.signal || e.code === 'ETIMEDOUT'), stderr: String(stderr ?? '') });
     });
   });
+}
+
+function execTmux(args: string[], mode: 'client' | 'socket' = 'socket'): Promise<TmuxExec> {
+  return execTmuxWithBinary('tmux', args, mode);
+}
+
+function resolveLiveSocketServerBinary(socketName: string | undefined): string | null {
+  if (process.env.BOTMUX_TMUX_FENCE_LOG || process.env.BOTMUX_FENCED_RUN === '1') return null;
+  if (process.platform !== 'linux' || typeof process.getuid !== 'function') return null;
+  const uid = process.getuid();
+  const root = resolveTmuxSocketRoot(process.env);
+  const tmuxUidDir = join(root, `tmux-${uid}`);
+  const socketPath = tmuxSocketPathIn(root, uid, socketName);
+  return resolveLinuxListeningTmuxExecutable(socketPath, tmuxUidDir, uid)?.exe ?? null;
 }
 
 /** tmux's own words for "nothing is listening on this socket". Anything else
@@ -1280,31 +1328,76 @@ export function isNoTmuxServerError(stderr: string): boolean {
     || /error connecting to .*\((?:No such file or directory|Connection refused)\)/i.test(stderr);
 }
 
+/** Client-server wire-protocol rejection (observed: 3.3a / 3.5a client against
+ *  a live 3.6a server exits 1 with `server exited unexpectedly`). */
+export function isTmuxProtocolMismatchError(stderr: string): boolean {
+  return /server exited unexpectedly|protocol version mismatch/i.test(stderr);
+}
+
+export interface ProbeTmuxFactsIo {
+  exec?(bin: string, args: string[], mode?: 'client' | 'socket'): Promise<TmuxExec>;
+  resolveServerBinary?(socketName: string | undefined): string | null;
+}
+
 /**
  * Read-only facts about the installed tmux and the botmux server. Never starts
  * a server: list-sessions / display-message carry an implicit -N.
  */
-export async function probeTmuxFacts(socketName: string | undefined): Promise<TmuxFacts> {
-  const version = await execTmux(['-V']);
+export async function probeTmuxFacts(socketName: string | undefined, io: ProbeTmuxFactsIo = {}): Promise<TmuxFacts> {
+  const exec = io.exec ?? execTmuxWithBinary;
+  const resolveServerBin = io.resolveServerBinary ?? resolveLiveSocketServerBinary;
+  // Inspect the installed binary NEW servers start from (excluding any temporary
+  // `.botmux-server-bin/<pid>` protocol shim for the currently running server).
+  const version = await exec('tmux', ['-V'], 'client');
   const client = version.ok ? tmuxReleaseLabel(version.stdout) : null;
   const sock = tmuxSocketArgs(socketName);
-  const list = await execTmux([...sock, 'list-sessions', '-F', '#{session_name}']);
+  const list = await exec('tmux', [...sock, 'list-sessions', '-F', '#{session_name}'], 'socket');
   if (!list.ok) {
     const gone = !list.timedOut && isNoTmuxServerError(list.stderr);
-    return { client, serverRunning: !gone, server: null, serverUnknown: !gone, sessions: 0 };
+    const protocolMismatch = !gone && !list.timedOut && isTmuxProtocolMismatchError(list.stderr);
+    if (protocolMismatch) {
+      const serverBin = resolveServerBin(socketName);
+      if (serverBin) {
+        const retryList = await exec(serverBin, [...sock, 'list-sessions', '-F', '#{session_name}'], 'socket');
+        if (!retryList.ok && !retryList.timedOut && isNoTmuxServerError(retryList.stderr)) {
+          return { client, serverRunning: false, server: null, serverUnknown: false, sessions: 0 };
+        }
+        if (retryList.ok) {
+          const sessions = retryList.stdout.split('\n').filter(line => line.trim()).length;
+          const retryDisplay = await exec(serverBin, [...sock, 'display-message', '-p', '#{version}'], 'socket');
+          if (!retryDisplay.ok && !retryDisplay.timedOut && isNoTmuxServerError(retryDisplay.stderr)) {
+            return { client, serverRunning: false, server: null, serverUnknown: false, sessions: 0 };
+          }
+          const server = retryDisplay.ok ? tmuxReleaseLabel(retryDisplay.stdout) : null;
+          return { client, serverRunning: true, server, serverUnknown: !server, sessions, protocolMismatch: true };
+        }
+      }
+    }
+    return {
+      client,
+      serverRunning: !gone,
+      server: null,
+      serverUnknown: !gone,
+      sessions: 0,
+      ...(protocolMismatch ? { protocolMismatch: true } : {}),
+    };
   }
   const sessions = list.stdout.split('\n').filter(line => line.trim()).length;
   // A much newer client can report rc=0 with empty stdout against an extremely
   // old server (observed: 3.6a client / 2.8 server, with "server version is too
   // old" on stderr). Empty output therefore maps to serverUnknown, never done.
-  const display = await execTmux([...sock, 'display-message', '-p', '#{version}']);
+  const display = await exec('tmux', [...sock, 'display-message', '-p', '#{version}'], 'socket');
   const server = display.ok ? tmuxReleaseLabel(display.stdout) : null;
   return { client, serverRunning: true, server, serverUnknown: !server, sessions };
 }
 
 export async function killTmuxServer(socketName: string): Promise<void> {
   if (!socketName) throw new Error('refusing to kill the default tmux server');
-  const r = await execTmux(['-L', socketName, 'kill-server']);
+  let r = await execTmux(['-L', socketName, 'kill-server']);
+  if (!r.ok && !r.timedOut && isTmuxProtocolMismatchError(r.stderr)) {
+    const serverBin = resolveLiveSocketServerBinary(socketName);
+    if (serverBin) r = await execTmuxWithBinary(serverBin, ['-L', socketName, 'kill-server']);
+  }
   // "no server running" after a race is fine; the caller re-probes either way.
   if (!r.ok && r.timedOut) throw new Error('tmux kill-server timed out');
 }
@@ -1313,7 +1406,11 @@ export async function killTmuxServer(socketName: string): Promise<void> {
  *  single-threaded loop, so a session created meanwhile keeps it alive). */
 export async function retireEmptyTmuxServer(socketName: string): Promise<void> {
   if (!socketName) throw new Error('refusing to touch the default tmux server');
-  const r = await execTmux(['-L', socketName, 'set-option', '-s', 'exit-empty', 'on']);
+  let r = await execTmux(['-L', socketName, 'set-option', '-s', 'exit-empty', 'on']);
+  if (!r.ok && !r.timedOut && isTmuxProtocolMismatchError(r.stderr)) {
+    const serverBin = resolveLiveSocketServerBinary(socketName);
+    if (serverBin) r = await execTmuxWithBinary(serverBin, ['-L', socketName, 'set-option', '-s', 'exit-empty', 'on']);
+  }
   if (!r.ok && r.timedOut) throw new Error('tmux set-option timed out');
 }
 
