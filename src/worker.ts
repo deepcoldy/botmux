@@ -136,11 +136,13 @@ import {
   botHomePath,
   shouldRedirectCliData,
   buildCliExecutableReadCarveOuts,
-  resolveQoderReadIsolationPlan,
+  qoderReadIsolationRedirectSupported,
+  resolveQoderSpawnIsolationRoots,
   isolationPaneMarkerContent,
   isolationPanePolicyDigest,
   type IsolationCapability,
 } from './adapters/cli/read-isolation.js';
+import { qoderConfigDir } from './adapters/cli/qodercli.js';
 import {
   UnsafeQoderIsolatedHomeError,
   hostQoderConfigDir,
@@ -4025,7 +4027,11 @@ function provisionIsolatedBotHome(
       const assistantMode = stripRefreshTokenInCopy;
       const result = provisionQoderIsolatedHome({
         botHome,
-        sourceConfigDir: hostQoderConfigDir(),
+        // Use the operator's EFFECTIVE host Qoder root (ambient env / per-bot
+        // env, after envUnset) as the provisioning source; falling back to the
+        // default ~/.qoder would copy the wrong account when QODER_CONFIG_DIR
+        // is customized and leave that custom root unprotected by the sandbox.
+        sourceConfigDir: qoderEnv ? qoderConfigDir(qoderEnv) : hostQoderConfigDir(),
         workingDirs: workingDir ? [workingDir] : [],
         assistantMode,
         env: qoderEnv ?? process.env,
@@ -43234,7 +43240,7 @@ async function spawnCliBody(
   const willRedirectCliData = !scratchRequested && legacyHomePolicy && shouldRedirectCliData({
     sandboxRequested,
     forcePerBotHome: isolatedCodexHomeRequested || credentialSourceHomeRequested,
-    supportsReadIsolation: cliAdapter.supportsReadIsolation === true,
+    supportsReadIsolation: cliAdapter.supportsReadIsolation === true && qoderReadIsolationRedirectSupported(cfg.cliId, process.platform),
     wrapperCli: cfg.wrapperCli,
     sessionDataDir: process.env.SESSION_DATA_DIR,
   });
@@ -43248,7 +43254,7 @@ async function spawnCliBody(
     sandboxRequested,
     willRedirectCliData,
     wrapperCli: cfg.wrapperCli,
-    supportsReadIsolation: cliAdapter.supportsReadIsolation === true,
+    supportsReadIsolation: cliAdapter.supportsReadIsolation === true && qoderReadIsolationRedirectSupported(cfg.cliId, process.platform),
     sessionDataDirPresent: !!process.env.SESSION_DATA_DIR,
     isClaudeFamily: !!claudeDataDir,
     perBotEnv: cfg.env,
@@ -43354,6 +43360,9 @@ async function spawnCliBody(
   let isolatedAtomcodeHome: string | undefined;
   let atomcodeHostSourceDir: string | undefined;
   let isolatedQoderHome: string | undefined;
+  // Effective PRE-REDIRECT host Qoder config root (honors ambient/per-bot
+  // QODER_CONFIG_DIR); used for the provisioning source and sandbox deny roots.
+  let qoderHostConfigDir: string | undefined;
   if (willRedirectCliData) {
     isolationBotHome = assistantUserHomeDir ?? ownBotHome!;
     const isClaudeFam = !!claudeDataDir;
@@ -43401,6 +43410,11 @@ async function spawnCliBody(
           ...botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy),
         }
       : undefined;
+    if (qoderEffectiveEnv) {
+      // Resolve the operator's actual host root BEFORE the worker pins the
+      // isolated <BOT_HOME>/qoder into process.env / spawn env.
+      qoderHostConfigDir = qoderConfigDir(qoderEffectiveEnv);
+    }
     const provisionBotHome = (): void => {
       provisionIsolatedBotHome(
         botHome,
@@ -44661,7 +44675,7 @@ async function spawnCliBody(
       sessionId: effectiveAdapterSessionId,
       cliSessionId: effectiveCliSessionId,
       workingDir: cfg.workingDir,
-      dataDir: isolatedAtomcodeHome ?? claudeDataDir,
+      dataDir: isolatedQoderHome ?? isolatedAtomcodeHome ?? claudeDataDir,
       stateDbPath: zcodeResumeDbPath ?? hermesResumeStateDbPath,
       env: {
         ...buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy),
@@ -46244,9 +46258,10 @@ async function spawnCliBody(
     // between the two calls (grant A / links B → ENOENT).
     const adapterExtraExecPaths = cliAdapter.sandboxExtraExecPaths?.() ?? [];
     const qoderIsolationPlan = isolatedQoderHome && isolationBotHome
-      ? resolveQoderReadIsolationPlan({
+      ? resolveQoderSpawnIsolationRoots({
           botHome: isolationBotHome,
-          hostQoderDir: hostQoderConfigDir(lexicalHome),
+          hostQoderDir: qoderHostConfigDir ?? hostQoderConfigDir(lexicalHome),
+          defaultHostQoderDir: hostQoderConfigDir(lexicalHome),
           rawQoderBin: adapterExtraExecPaths[0] ?? cliAdapter.versionCommand?.()?.bin,
         })
       : null;
@@ -46762,7 +46777,11 @@ async function spawnCliBody(
           isolatedCodexHome ? `${lexicalHome}/.codex` : undefined,
           ...atomcodeRehomedRoots,
           ...(isolatedQoderHome
-            ? [hostQoderConfigDir(lexicalHome), ...(qoderIsolationPlan?.denyPaths ?? [])]
+            ? [
+                qoderHostConfigDir,
+                hostQoderConfigDir(lexicalHome),
+                ...(qoderIsolationPlan?.denyPaths ?? []),
+              ]
             : []),
         ]
           .filter((r): r is string => !!r)

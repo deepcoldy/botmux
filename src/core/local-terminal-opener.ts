@@ -2,6 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { config } from '../config.js';
 import { isolatedAtomcodeHomeForSession } from '../services/atomcode-launch-home.js';
+import { isolatedQoderHomeForSession } from '../services/qoder-launch-home.js';
 import { delimiter } from 'node:path';
 import type { DaemonSession } from './types.js';
 import { resolveSessionLaunchModel } from './session-model.js';
@@ -153,8 +154,25 @@ export function localCliCommandForSession(ds: DaemonSession): LocalCliCommandRes
           sessionDataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
         }))
       : null;
+    // Qoder's isolated root is deterministic from the same launch facts as
+    // AtomCode; without this the local resume command unsets QODER_CONFIG_DIR
+    // and looks the native id up in the host default library.
+    const localQoderHome = cfg.cliId === 'qodercli'
+      ? isolatedQoderHomeForSession({
+          larkAppId: ds.larkAppId,
+          session: ds.session,
+          initConfig: ds.initConfig,
+          cliId: cfg.cliId,
+          botWrapperCli: cfg.wrapperCli,
+          sessionDataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
+        })
+      : undefined;
     const envOpts = {
-      env: localResumeDataDir ? { ...cfg.env, ATOMCODE_HOME: localResumeDataDir } : cfg.env,
+      env: localResumeDataDir
+        ? { ...cfg.env, ATOMCODE_HOME: localResumeDataDir }
+        : localQoderHome
+          ? { ...cfg.env, QODER_CONFIG_DIR: localQoderHome }
+          : cfg.env,
       envUnset: cfg.envUnset,
     };
     resumeEnv = adapter.buildResumeCommandEnv?.(envOpts);

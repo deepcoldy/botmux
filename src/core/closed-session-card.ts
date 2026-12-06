@@ -1,6 +1,7 @@
 import { getBot } from '../bot-registry.js';
 import { config } from '../config.js';
 import { isolatedAtomcodeHomeForSession } from '../services/atomcode-launch-home.js';
+import { isolatedQoderHomeForSession } from '../services/qoder-launch-home.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import { withResumeCommandEnv } from '../adapters/cli/resume-command-env.js';
 import { resolveCliRuntime, runtimePathOverride } from '../adapters/cli/runtime.js';
@@ -120,10 +121,22 @@ export function buildClosedSessionCard(
             sessionDataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
           }))
         : null;
+      const localQoderHome = closedCliId === 'qodercli'
+        ? isolatedQoderHomeForSession({
+            larkAppId,
+            session,
+            initConfig: live?.initConfig,
+            cliId: closedCliId,
+            botWrapperCli: botCfg.wrapperCli,
+            sessionDataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
+          })
+        : undefined;
       const envOpts = {
         env: localResumeDataDir
           ? { ...configuredEnv, ATOMCODE_HOME: localResumeDataDir }
-          : configuredEnv,
+          : localQoderHome
+            ? { ...configuredEnv, QODER_CONFIG_DIR: localQoderHome }
+            : configuredEnv,
         envUnset: live?.initConfig?.envUnset ?? botCfg.envUnset,
       };
       return withResumeCommandEnv(

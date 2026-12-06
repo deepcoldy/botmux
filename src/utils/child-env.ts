@@ -523,8 +523,16 @@ export const REDACTED_CHILD_ENV_KEYS = [
  * hooks and drains transcripts under it — see services/grok-paths.ts), so
  * scrubbing it on any single side would split-brain that documented
  * configuration channel.
+ *
+ * QODER_CONFIG_DIR is likewise ABSENT from the unconditional list: Qoder's
+ * adapter/session/usage layers all honor an operator-supplied ambient root
+ * (daemon environment / trusted .env / per-bot env) for non-isolated
+ * sessions, and the read-isolation path pins the per-bot `<BOT_HOME>/qoder`
+ * itself. Like ATOMCODE_HOME, only a value that already points at a
+ * botmux-managed per-bot qoder root is scrubbed (see
+ * isManagedBotHomeQoderPath), so an operator ambient root is preserved.
  */
-export const SESSION_CLI_HOME_ENV_KEYS = ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'QODER_CONFIG_DIR'] as const;
+export const SESSION_CLI_HOME_ENV_KEYS = ['CLAUDE_CONFIG_DIR', 'CODEX_HOME'] as const;
 
 /**
  * Pin the daemon-selected session owner under the public BOTMUX_* contract and
@@ -625,6 +633,30 @@ export function isManagedBotHomeAtomcodePath(
   sessionDataDir?: string,
   home?: string,
 ): boolean {
+  return isManagedBotHomeCliDataPath(value, 'atomcode', sessionDataDir, home);
+}
+
+/**
+ * Same exact-root predicate for the per-bot Qoder isolation root:
+ *   `<botsRoot>/<appId>/qoder`
+ *   `<botsRoot>/<appId>/users/<openId>/qoder`
+ * Operator-supplied ambient QODER_CONFIG_DIR values (daemon env / trusted .env
+ * / per-bot env pointing at an arbitrary root) do not match and are preserved.
+ */
+export function isManagedBotHomeQoderPath(
+  value: string | undefined,
+  sessionDataDir?: string,
+  home?: string,
+): boolean {
+  return isManagedBotHomeCliDataPath(value, 'qoder', sessionDataDir, home);
+}
+
+function isManagedBotHomeCliDataPath(
+  value: string | undefined,
+  cliSubdir: string,
+  sessionDataDir?: string,
+  home?: string,
+): boolean {
   if (!value) return false;
   const trimmedValue = value.trim();
   if (!trimmedValue) return false;
@@ -649,11 +681,11 @@ export function isManagedBotHomeAtomcodePath(
       const parts = rel.split(sep).filter(Boolean);
       const exactRoot =
         (parts.length === 2
-          && parts[1] === 'atomcode'
+          && parts[1] === cliSubdir
           && isSafeRootSegment(parts[0]!))
         || (parts.length === 4
           && parts[1] === 'users'
-          && parts[3] === 'atomcode'
+          && parts[3] === cliSubdir
           && isSafeRootSegment(parts[0]!)
           && isSafeRootSegment(parts[2]!));
       if (exactRoot) return true;
@@ -666,6 +698,12 @@ export function scrubSessionCliHomeEnv(env: NodeJS.ProcessEnv): void {
   for (const key of SESSION_CLI_HOME_ENV_KEYS) delete env[key];
   if (isManagedBotHomeAtomcodePath(env.ATOMCODE_HOME, env.SESSION_DATA_DIR, env.HOME)) {
     delete env.ATOMCODE_HOME;
+  }
+  // Qoder keeps its operator ambient QODER_CONFIG_DIR for non-isolated
+  // sessions; only a stale value pointing at another bot's managed qoder root
+  // is removed (same cross-bot boundary as AtomCode).
+  if (isManagedBotHomeQoderPath(env.QODER_CONFIG_DIR, env.SESSION_DATA_DIR, env.HOME)) {
+    delete env.QODER_CONFIG_DIR;
   }
 }
 

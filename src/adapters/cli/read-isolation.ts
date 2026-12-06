@@ -379,6 +379,54 @@ export function buildQoderSeatbeltRules(
   return rules;
 }
 
+/**
+ * Whether the Qoder read-isolation REDIRECT is enabled on this platform.
+ * Qoder's per-bot home provisioning pins directories through Linux
+ * `/proc/self/fd` descriptors (see `services/qoder-isolated-home.ts`
+ * `openPinnedDirectory`); the Darwin anchor is not implemented and
+ * provisioning fails closed there. Until the macOS path is implemented and
+ * verified on a Mac, the Qoder redirect is Linux-only — on Darwin Qoder keeps
+ * the released generic-sandbox behavior instead of crashing at provisioning.
+ * The Seatbelt rule builders above stay platform-pure and are tested so the
+ * Darwin enablement is a gate flip plus the anchor work. Other CLIs are
+ * unaffected.
+ */
+export function qoderReadIsolationRedirectSupported(cliId: string, platform: NodeJS.Platform): boolean {
+  return cliId !== 'qodercli' || platform === 'linux';
+}
+
+/**
+ * Compose the deny/carve sets for a Qoder spawn when the operator's effective
+ * `QODER_CONFIG_DIR` (a custom host root) differs from the default `~/.qoder`.
+ * Both roots are masked, and the verified read-only `bin` carve is resolved
+ * against each root: the qoder binary may be installed under the default
+ * `~/.qoder/bin` while the config/data root is customized. Deduped; the worker
+ * consumes only the two path arrays.
+ */
+export function resolveQoderSpawnIsolationRoots(input: {
+  botHome: string;
+  hostQoderDir: string;
+  defaultHostQoderDir: string;
+  rawQoderBin?: string;
+}): { denyPaths: string[]; readOnlyCarveOutPaths: string[] } {
+  const plans = [
+    resolveQoderReadIsolationPlan({
+      botHome: input.botHome,
+      hostQoderDir: input.hostQoderDir,
+      rawQoderBin: input.rawQoderBin,
+    }),
+    resolveQoderReadIsolationPlan({
+      botHome: input.botHome,
+      hostQoderDir: input.defaultHostQoderDir,
+      rawQoderBin: input.rawQoderBin,
+    }),
+  ];
+  return {
+    denyPaths: [...new Set(plans.flatMap(plan => plan.denyPaths))],
+    readOnlyCarveOutPaths: [...new Set(plans.flatMap(plan => plan.readOnlyCarveOutPaths))],
+  };
+}
+
 /** Host device-authority files must never be visible to a chat-driven CLI.
  * New credentials live below DEVICE_AUTHORITY_DIRECTORY; the exact legacy
  * files remain covered for upgrades from older layouts. */

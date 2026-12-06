@@ -24,7 +24,9 @@ import {
   buildQoderSeatbeltRules,
   buildSeatbeltProfile,
   evaluateReadIsolationGate,
+  qoderReadIsolationRedirectSupported,
   resolveQoderReadIsolationPlan,
+  resolveQoderSpawnIsolationRoots,
   shouldRedirectCliData,
 } from '../src/adapters/cli/read-isolation.js';
 import {
@@ -43,7 +45,13 @@ import {
   isolatedQoderConfigDir,
   provisionQoderIsolatedHome,
 } from '../src/services/qoder-isolated-home.js';
-import { BOTMUX_INJECTED_ENV_KEYS, SESSION_CLI_HOME_ENV_KEYS } from '../src/utils/child-env.js';
+import {
+  BOTMUX_INJECTED_ENV_KEYS,
+  SESSION_CLI_HOME_ENV_KEYS,
+  isManagedBotHomeQoderPath,
+  scrubSessionCliHomeEnv,
+} from '../src/utils/child-env.js';
+import { qoderProjectSlug } from '../src/services/qoder-sessions.js';
 
 const tempDirs: string[] = [];
 const savedEnv = new Map<string, string | undefined>();
@@ -162,8 +170,64 @@ describe('qodercli adapter × read-isolation contract', () => {
       sessionDataDirSet: true,
     })).toEqual({ enabled: true });
 
-    expect(SESSION_CLI_HOME_ENV_KEYS).toContain(QODER_CONFIG_DIR_ENV);
+    // QODER_CONFIG_DIR stays in the tmux/strict transport whitelist (the pinned
+    // isolated root must reach the pane), but it is NOT in the unconditional
+    // boot-scrub list: operator ambient roots are preserved for non-isolated
+    // sessions and only botmux-managed qoder roots are conditionally scrubbed.
+    expect(SESSION_CLI_HOME_ENV_KEYS).not.toContain(QODER_CONFIG_DIR_ENV);
     expect(BOTMUX_INJECTED_ENV_KEYS).toContain(QODER_CONFIG_DIR_ENV);
+  });
+
+  it('gates the Qoder redirect to Linux (Darwin provisioning has no fd anchor yet)', () => {
+    expect(qoderReadIsolationRedirectSupported('qodercli', 'linux')).toBe(true);
+    expect(qoderReadIsolationRedirectSupported('qodercli', 'darwin')).toBe(false);
+    expect(qoderReadIsolationRedirectSupported('qodercli', 'win32')).toBe(false);
+    // Other CLIs keep their platform support unchanged.
+    expect(qoderReadIsolationRedirectSupported('atomcode', 'darwin')).toBe(true);
+    expect(qoderReadIsolationRedirectSupported('claude-code', 'linux')).toBe(true);
+  });
+
+  it('conditionally scrubs only botmux-managed Qoder roots, preserving operator ambient config', () => {
+    const root = makeTempDir('botmux-qoder-scrub-');
+    const sessionDataDir = join(root, 'botmux', 'data');
+    const home = join(root, 'home');
+    mkdirSync(sessionDataDir, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    const managedBotRoot = join(root, 'botmux', 'bots', 'cli_qoder_scrub', 'qoder');
+    const managedAsstRoot = join(root, 'botmux', 'bots', 'cli_qoder_scrub', 'users', 'ou_0123456789abcdef0123456789abcdef', 'qoder');
+    mkdirSync(managedBotRoot, { recursive: true });
+    mkdirSync(managedAsstRoot, { recursive: true });
+
+    expect(isManagedBotHomeQoderPath(managedBotRoot, sessionDataDir, home)).toBe(true);
+    expect(isManagedBotHomeQoderPath(managedAsstRoot, sessionDataDir, home)).toBe(true);
+    // Arbitrary operator roots (custom QODER_CONFIG_DIR) and look-alike paths
+    // outside the authoritative bots root are ambient and must survive.
+    expect(isManagedBotHomeQoderPath(join(root, 'operator-qoder'), sessionDataDir, home)).toBe(false);
+    expect(isManagedBotHomeQoderPath(join(root, 'opt', 'bots', 'personal', 'qoder'), sessionDataDir, home)).toBe(false);
+
+    const ambient: NodeJS.ProcessEnv = {
+      HOME: home,
+      SESSION_DATA_DIR: sessionDataDir,
+      QODER_CONFIG_DIR: join(root, 'operator-qoder'),
+    };
+    scrubSessionCliHomeEnv(ambient);
+    expect(ambient.QODER_CONFIG_DIR).toBe(join(root, 'operator-qoder'));
+
+    const managed: NodeJS.ProcessEnv = {
+      HOME: home,
+      SESSION_DATA_DIR: sessionDataDir,
+      QODER_CONFIG_DIR: managedBotRoot,
+    };
+    scrubSessionCliHomeEnv(managed);
+    expect(managed.QODER_CONFIG_DIR).toBeUndefined();
+
+    const managedAsst: NodeJS.ProcessEnv = {
+      HOME: home,
+      SESSION_DATA_DIR: sessionDataDir,
+      QODER_CONFIG_DIR: managedAsstRoot,
+    };
+    scrubSessionCliHomeEnv(managedAsst);
+    expect(managedAsst.QODER_CONFIG_DIR).toBeUndefined();
   });
 
   it('flows redirected QODER_CONFIG_DIR=<BOT_HOME>/qoder into qoder-runner --config-dir even with envUnset under readIsolation', () => {
@@ -787,5 +851,88 @@ describe('qodercli red-team adversarial hardening', () => {
     expect(spawnEnvPlan.injectEnv?.CUSTOM_FLAG).toBe('1');
     expect(spawnEnvPlan.unsetEnv).toEqual(['OTHER_UNSET']);
     expect(spawnEnvPlan.unsetEnv).not.toContain('QODER_CONFIG_DIR');
+  });
+});
+
+describe('qoder R2 blocker regressions (custom host root + resume target probe)', () => {
+  it('masks BOTH a customized QODER_CONFIG_DIR root and the default ~/.qoder while carving the real bin', () => {
+    const root = makeTempDir('botmux-qoder-custom-root-');
+    const { linkHome, canonicalHostQoder, qoderBinDir, symlinkQoderBin } = setupSyntheticQoderHost(root);
+    const botHome = botHomePath(join(root, '.botmux'), 'cli_qoder_custom');
+    mkdirSync(botHome, { recursive: true, mode: 0o700 });
+
+    // Operator configured a custom config/data root (per-bot env QODER_CONFIG_DIR).
+    const customRoot = join(root, 'qoder-work');
+    mkdirSync(join(customRoot, '.auth'), { recursive: true, mode: 0o700 });
+    writeFileSync(join(customRoot, '.auth', 'user'), 'CUSTOM_AUTH_BLOB', { mode: 0o600 });
+    writeFileSync(join(customRoot, 'settings.json'), '{}', { mode: 0o600 });
+    const canonicalCustomRoot = realpathSync(customRoot);
+
+    const roots = resolveQoderSpawnIsolationRoots({
+      botHome,
+      hostQoderDir: customRoot,
+      defaultHostQoderDir: hostQoderConfigDir(linkHome),
+      rawQoderBin: symlinkQoderBin,
+    });
+
+    // The customized root (with its own credentials) is denied in canonical form...
+    expect(roots.denyPaths).toContain(canonicalCustomRoot);
+    // ...and the default install root (holding the verified bin carve + default auth) is still masked.
+    expect(roots.denyPaths).toContain(canonicalHostQoder);
+    expect(roots.readOnlyCarveOutPaths).toContain(qoderBinDir);
+
+    // Policy-level access check: custom-root secrets are deny even under a broad HOME grant.
+    const policy = buildFsPolicy({
+      platform: 'linux',
+      homeDir: realpathSync(linkHome),
+      botmuxHome: join(root, '.botmux'),
+      sessionDataDir: join(root, '.botmux', 'data'),
+      workingDir: root,
+      currentAppId: 'cli_qoder_custom',
+      botHome: realpathSync(botHome),
+      redirectedCliData: true,
+      authPaths: [],
+      execPaths: [...roots.readOnlyCarveOutPaths],
+      mandatoryDenyPaths: [...roots.denyPaths],
+    });
+    expect(accessForPath(policy.rules, join(canonicalCustomRoot, '.auth', 'user')).access).toBe('deny');
+    expect(accessForPath(policy.rules, join(canonicalHostQoder, '.auth', 'user')).access).toBe('deny');
+    expect(accessForPath(policy.rules, join(qoderBinDir, 'qodercli', 'qodercli-1.1.103')).access).toBe('readOnly');
+  });
+
+  it('adapter checkResumeTargetExists probes the isolated config dir and reports stale native ids absent', () => {
+    const root = makeTempDir('botmux-qoder-resume-probe-');
+    const botHome = botHomePath(join(root, '.botmux'), 'cli_qoder_resume_probe');
+    const qoderHome = isolatedQoderConfigDir(botHome);
+    const workingDir = join(root, 'work');
+    mkdirSync(workingDir, { recursive: true });
+    mkdirSync(qoderHome, { recursive: true, mode: 0o700 });
+
+    const nativeId = 'qoder-native-probe-0001';
+    const projectDir = join(qoderHome, 'projects', qoderProjectSlug(workingDir));
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(
+      join(projectDir, `${nativeId}.jsonl`),
+      `${JSON.stringify({ type: 'workspace-directories', directories: [workingDir] })}\n`,
+      { mode: 0o600 },
+    );
+
+    const adapter = createQodercliAdapter('/bin/true');
+    const probe = adapter.checkResumeTargetExists;
+    expect(typeof probe).toBe('function');
+    expect(probe?.({
+      sessionId: 'botmux-session-id',
+      cliSessionId: nativeId,
+      workingDir,
+      dataDir: qoderHome,
+    })).toBe(true);
+    // A stale id from a pre-isolation session (no projects/ in the isolated root) → false
+    // so the worker drops the native resume and takes the user-visible fresh fallback.
+    expect(probe?.({
+      sessionId: 'botmux-session-id',
+      cliSessionId: 'qoder-old-native-stale',
+      workingDir,
+      dataDir: qoderHome,
+    })).toBe(false);
   });
 });

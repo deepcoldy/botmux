@@ -9,6 +9,7 @@ import { runnerArgv0 } from '../../core/self-spawn.js';
 import { resolveRunnerPath } from './runner-path.js';
 import { builtinSkillBlockForInjectsSessionContext } from '../../skills/injection-mode.js';
 import { whiteboardEnabled } from '../../services/whiteboard-store.js';
+import { qoderResumeTargetExists } from '../../services/qoder-sessions.js';
 import type { CliAdapter } from './types.js';
 
 function resolveHome(env: NodeJS.ProcessEnv = process.env): string {
@@ -161,6 +162,15 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
       return args;
     },
     resumeRequiresCliSessionId: true,
+    // Tier-1 resume preflight against the SAME root the spawn uses: the worker
+    // passes the pinned isolated <BOT_HOME>/qoder as dataDir. A stale native id
+    // from a pre-isolation session (whose projects/ was not migrated) probes
+    // false, so the worker drops --native-session-id and starts a fresh session
+    // with the existing user-visible fallback instead of failing ACP resume
+    // on every turn.
+    checkResumeTargetExists({ sessionId, cliSessionId, workingDir, dataDir, env }) {
+      return qoderResumeTargetExists({ sessionId, cliSessionId, workingDir, dataDir, env });
+    },
     buildResumeCommand({ cliSessionId }) {
       if (!cliSessionId) return null;
       // Use `--resume=<id>` because qodercli declares `-r, --resume [id]` as an
