@@ -771,6 +771,37 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       };
     }
 
+    // Removing a reaction is a v0.2 enhancement: only a plugin whose status
+    // advertises `features.react === true` may receive `action: 'remove'`.
+    // The Dashboard hides the control for legacy plugins, but the gateway is
+    // the protocol boundary, so a crafted remove request is rejected here
+    // before any byte reaches the plugin (mirrors the attachment feature gate).
+    if (payload.action === 'remove') {
+      const probe = selection.probe ?? await probeOne(platform, selection.candidate, {
+        signal: opts.signal,
+        timeoutMs: Math.min(statusTimeoutMs, remainingMs()),
+      });
+      if (!probe.ready || !probe.authenticated || !probe.capabilities.includes('react')) {
+        const timedOut = probe.reason === 'plugin_im_user_bridge_timeout' || opts.signal?.aborted;
+        return {
+          ok: false,
+          status: timedOut ? 504 : 503,
+          code: timedOut ? 'plugin_im_user_bridge_timeout' : 'bridge_not_ready',
+          message: timedOut ? '桥接插件能力探测已超时' : '用户身份桥接插件未就绪或未完成登录',
+          pluginId,
+        };
+      }
+      if (probe.features?.react !== true) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'react_remove_unsupported',
+          message: '该桥接插件未声明支持取消表情回应',
+          pluginId,
+        };
+      }
+    }
+
     const target = resolveTarget(pluginId);
     if (!target.ok) {
       return {

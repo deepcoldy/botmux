@@ -269,6 +269,15 @@ describe('imUserBridge v0.2 protocol capabilities and attachment bounds', () => 
     expect(textResult).toMatchObject({ ok: false, status: 413 });
 
     const reactGateway = gatewayWithRequest(async (url: string, init: any) => {
+      if (url.endsWith('/status?platform=lark')) {
+        return jsonResponse({
+          ok: true,
+          ready: true,
+          authenticated: true,
+          capabilities: ['status', 'send', 'react'],
+          features: { react: true },
+        });
+      }
       if (url.endsWith('/react')) {
         reactBodies.push(JSON.parse(String(init.body)));
         return jsonResponse({ ok: true });
@@ -307,5 +316,62 @@ describe('imUserBridge v0.2 protocol capabilities and attachment bounds', () => 
       bridgePluginId: 'bridge-a',
     });
     expect(timedOut).toMatchObject({ ok: false, status: 504, code: 'plugin_im_user_bridge_timeout' });
+  });
+
+  it('fails closed for react remove unless the plugin advertises features.react', async () => {
+    const reactBodies: any[] = [];
+    let reactFeature: boolean | undefined;
+    const request = vi.fn(async (url: string, init: any) => {
+      if (url.endsWith('/status?platform=lark')) {
+        return jsonResponse({
+          ok: true,
+          ready: true,
+          authenticated: true,
+          capabilities: ['status', 'send', 'react'],
+          ...(reactFeature === undefined ? {} : { features: { react: reactFeature } }),
+        });
+      }
+      if (url.endsWith('/react')) {
+        reactBodies.push(JSON.parse(String(init.body)));
+        return jsonResponse({ ok: true });
+      }
+      throw new Error(`unexpected URL: ${url}`);
+    });
+    const gateway = gatewayWithRequest(request);
+    const removeRequest = {
+      platform: 'lark' as const,
+      chatId: 'oc_1',
+      messageId: 'om_1',
+      emojiType: 'THUMBSUP',
+      action: 'remove' as const,
+    };
+    const opts = { enabledPluginIds: ['bridge-a'], bridgePluginId: 'bridge-a' };
+
+    // Legacy plugin without a features descriptor: remove is rejected before /react.
+    const legacyRemove = await gateway.react('lark', removeRequest, opts);
+    expect(legacyRemove).toMatchObject({ ok: false, status: 400, code: 'react_remove_unsupported' });
+    expect(reactBodies).toHaveLength(0);
+
+    // A features descriptor that explicitly narrows react also rejects.
+    reactFeature = false;
+    const narrowedRemove = await gateway.react('lark', removeRequest, opts);
+    expect(narrowedRemove).toMatchObject({ ok: false, status: 400, code: 'react_remove_unsupported' });
+    expect(reactBodies).toHaveLength(0);
+
+    // Enhanced plugin advertising features.react: remove reaches the plugin with the field.
+    reactFeature = true;
+    const enhancedRemove = await gateway.react('lark', removeRequest, opts);
+    expect(enhancedRemove).toMatchObject({ ok: true, status: 200 });
+    expect(reactBodies).toHaveLength(1);
+    expect(reactBodies[0].action).toBe('remove');
+
+    // Add on the same legacy-shaped wire stays v1-compatible (action omitted).
+    reactFeature = undefined;
+    const legacyAdd = await gateway.react('lark', {
+      platform: 'lark', chatId: 'oc_1', messageId: 'om_1', emojiType: 'THUMBSUP',
+    }, opts);
+    expect(legacyAdd).toMatchObject({ ok: true, status: 200 });
+    expect(reactBodies).toHaveLength(2);
+    expect(reactBodies[1]).not.toHaveProperty('action');
   });
 });
