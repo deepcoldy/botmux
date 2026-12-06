@@ -746,6 +746,7 @@ import {
 } from './core/session-ready-handshake.js';
 import { loadOrCreateDashboardSecret, loadPersistedToken } from './dashboard/auth.js';
 import { noteReplyCardTurnStarted } from './core/reply-card-turn-start.js';
+import { noteOpeningTurnStarted, noteReforkTurnStarted } from './core/refork-turn-start.js';
 import { daemonIpcAuthHeaders, fetchDaemonIpc, loadDaemonIpcSecret } from './core/daemon-ipc-auth.js';
 import {
   authorizeSessionScopedIpc,
@@ -7902,6 +7903,7 @@ function runIdleAutoCompact(): void {
         .catch(err => logger.warn(`[${tag(ds)}] idle auto-compact notice failed: ${err instanceof Error ? err.message : String(err)}`));
     },
     log: message => logger.info(message),
+    debug: message => logger.debug(message),
   });
 }
 
@@ -7913,6 +7915,8 @@ function runIdleAutoCompact(): void {
  * this, passthrough commands silently PATCH the previous card and the user
  * sees no visible response.
  */
+// The re-fork branches cannot call this (no live card to freeze) and share
+// core/refork-turn-start.ts instead: keep worker-independent steps in both.
 function beginNewTurn(ds: DaemonSession, title: string, turnId: string, opts: { unattended?: boolean; preserveIdleCompactRetry?: boolean } = {}): void {
   noteTurnStarted(ds, turnId);
   // The previous turn's「下一步」row stops being the last card's.
@@ -26911,6 +26915,8 @@ function forkReservedInitialSession(
     clearInitialStartBuffers(ds);
     return false;
   }
+  // The opening turn bypasses beginNewTurn too: register it for idle auto-compact.
+  if (turnId) noteOpeningTurnStarted(ds, turnId, () => sessionStore.updateSession(ds.session));
   rememberLastCliInput(ds, userPrompt, input, turnId);
   if (turnId && trustedCaller) {
     setActiveInteractiveTurn(ds, turnId, trustedCaller);
@@ -35550,20 +35556,9 @@ async function handleThreadReplyAdmittedInner(
     // new Worker card until the next screenshot upload, which makes a fresh
     // @mention appear to resurrect the wrong CLI UI.
     advancePendingStreamingCardTurn(ds, parsed.messageId);
-    // Same new-turn bookkeeping as beginNewTurn (this branch bypasses it):
-    // without clearing, a previous turn's deliberate-silence marker survives the
-    // re-fork and mislabels THIS turn's idle card 「已处理 · 判定无需回复」.
-    ds.messageListenerCompletedTurnId = undefined;
-    ds.silentIdleTurnId = undefined;
-    ds.completedIdleTurnId = undefined;
-    ds.failedIdleTurnId = undefined;
-    ds.currentTurnId = parsed.messageId;
-    // A suspended/exited worker is the usual way back to a session, so this
-    // turn must also take the「下一步」row off the previous turn's card;
-    // otherwise that row stays clickable and this turn's own row is refused
-    // as belonging to an older turn.
-    noteReplyCardTurnStarted(ds, parsed.messageId);
-    ds.currentImageKey = undefined;
+    // The new-turn bookkeeping beginNewTurn does outside the live card
+    // (this branch bypasses it); shared with the doc-comment re-fork.
+    const reforkTurn = noteReforkTurnStarted(ds, parsed.messageId, () => sessionStore.updateSession(ds.session));
     try {
       persistStreamCardState(ds);
     } catch (error) {
@@ -35993,6 +35988,7 @@ async function handleThreadReplyAdmittedInner(
     } catch (e) {
       rollbackXpiSharedCwdAdmission(ds, xpiAdmission, parsed.messageId);
       if (openingTurn) releaseClaimedInitialUserTurn();
+      reforkTurn.releaseIdleCompactArm();
       throw e;
     }
     // refork 成功才算本轮已交给 CLI。fork 抛错（rethrow）或返回 false（quarantine /
@@ -36001,6 +35997,7 @@ async function handleThreadReplyAdmittedInner(
     if (!reforkAccepted
       || (ds.session.xpiSharedCwdAdmissionGroupId && !xpiAdmissionAcquired)) {
       rollbackXpiSharedCwdAdmission(ds, xpiAdmission, parsed.messageId);
+      reforkTurn.releaseIdleCompactArm();
       if (threadTrustedCaller) {
         const queued = queueXpiSharedCwdTurn({
           ds,
@@ -37235,63 +37232,62 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
       ds.streamCardId = undefined;
       ds.streamCardNonce = undefined;
       advancePendingStreamingCardTurn(ds, turnId);
-      // Same new-turn bookkeeping as beginNewTurn (this branch bypasses it) —
-      // see the Lark-message re-fork branch above.
-      ds.messageListenerCompletedTurnId = undefined;
-      ds.silentIdleTurnId = undefined;
-      ds.completedIdleTurnId = undefined;
-      ds.failedIdleTurnId = undefined;
-      ds.currentTurnId = turnId;
-      noteReplyCardTurnStarted(ds, turnId);
-      ds.currentImageKey = undefined;
+      // Same new-turn bookkeeping as the Lark-message re-fork branch above.
+      const reforkTurn = noteReforkTurnStarted(ds, turnId, () => sessionStore.updateSession(ds.session));
       try {
-        persistStreamCardState(ds);
-      } catch (error) {
-        scheduleUsageLimitPersistenceRetry(ds);
-        throw error;
-      }
-      // Skip whiteboard ensure for adopted (bridge) sessions on re-fork — mirrors
-      // the live-worker branch above (if (!isBridge) ensure…).
-      if (!ds.adoptedFrom) ensureSessionWhiteboard(ds);
-      const { promptContent, cliInput: wrappedInput } = buildDocCommentTurnInput({
-        ds,
-        promptInput,
-        botCliId: dsBotCfg.cliId,
-        botCliPathOverride: dsBotCfg.cliPathOverride,
-        botIdentity: { name: selfBot.botName, openId: selfBot.botOpenId },
-        sender,
-        mode: 'refork',
-        turnId,
-      });
-      (ds.session.docCommentTargets ??= {})[turnId] = docTarget; // per-turn map，不覆盖其他并发轮
-      rememberLastCliInput(ds, promptContent, wrappedInput, turnId);
-      await noteTurnReceived(ds, commentId, text, sender, turnId);
-      ensureCurrentRoutingGeneration(generation, 'comment:refork-note');
-      sub = currentDocSubscriptionForDelivery(larkAppId, sub);
-      if (ds.worker && !ds.worker.killed) {
-        throw new Error('worker became active during comment:refork-note');
-      }
-      sessionStore.updateSession(ds.session);
-      if (ds.adoptedFrom) {
-        if (forkAdoptWorker(ds, { payload: wrappedInput, turnId }) !== 'accepted') {
-          throw new Error('adopt worker fork did not accept document comment input');
+        try {
+          persistStreamCardState(ds);
+        } catch (error) {
+          scheduleUsageLimitPersistenceRetry(ds);
+          throw error;
         }
-        acceptDocCommentSession(ds);
-      } else {
-        let forkAdmission: WorkerForkAdmission | undefined;
-        const forked = forkWorker(
+        // Skip whiteboard ensure for adopted (bridge) sessions on re-fork — mirrors
+        // the live-worker branch above (if (!isBridge) ensure…).
+        if (!ds.adoptedFrom) ensureSessionWhiteboard(ds);
+        const { promptContent, cliInput: wrappedInput } = buildDocCommentTurnInput({
           ds,
-          wrappedInput,
-          { resume: ds.hasHistory, turnId },
-          {
-            onAdmission: admission => { forkAdmission = admission; },
-            deferDuringDeviceIsolation: false,
-          },
-        );
-        if (!forked || forkAdmission === undefined || forkAdmission === 'rejected') {
-          throw new Error('worker fork did not accept document comment input');
+          promptInput,
+          botCliId: dsBotCfg.cliId,
+          botCliPathOverride: dsBotCfg.cliPathOverride,
+          botIdentity: { name: selfBot.botName, openId: selfBot.botOpenId },
+          sender,
+          mode: 'refork',
+          turnId,
+        });
+        (ds.session.docCommentTargets ??= {})[turnId] = docTarget; // per-turn map，不覆盖其他并发轮
+        rememberLastCliInput(ds, promptContent, wrappedInput, turnId);
+        await noteTurnReceived(ds, commentId, text, sender, turnId);
+        ensureCurrentRoutingGeneration(generation, 'comment:refork-note');
+        sub = currentDocSubscriptionForDelivery(larkAppId, sub);
+        if (ds.worker && !ds.worker.killed) {
+          throw new Error('worker became active during comment:refork-note');
         }
-        acceptDocCommentSession(ds);
+        sessionStore.updateSession(ds.session);
+        if (ds.adoptedFrom) {
+          if (forkAdoptWorker(ds, { payload: wrappedInput, turnId }) !== 'accepted') {
+            throw new Error('adopt worker fork did not accept document comment input');
+          }
+          acceptDocCommentSession(ds);
+        } else {
+          let forkAdmission: WorkerForkAdmission | undefined;
+          const forked = forkWorker(
+            ds,
+            wrappedInput,
+            { resume: ds.hasHistory, turnId },
+            {
+              onAdmission: admission => { forkAdmission = admission; },
+              deferDuringDeviceIsolation: false,
+            },
+          );
+          if (!forked || forkAdmission === undefined || forkAdmission === 'rejected') {
+            throw new Error('worker fork did not accept document comment input');
+          }
+          acceptDocCommentSession(ds);
+        }
+      } catch (error) {
+        // Not handed to a new CLI: this turn's idle auto-compact arm goes too.
+        reforkTurn.releaseIdleCompactArm();
+        throw error;
       }
       markDocCommentActivityAfterAdmission(ds, turnId);
     }, cleanupFailedDelivery);
@@ -39929,6 +39925,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         if (!isDispatchLaunchWorkerForkAccepted(forkAccepted, workerAdmission, workerGeneration)) {
           throw new Error('dispatch launch worker was not synchronously admitted');
         }
+        // The kickoff turn bypasses beginNewTurn: register it for idle auto-compact.
+        noteOpeningTurnStarted(ds, operation.sourceTurnId, () => sessionStore.updateSession(ds.session));
         return { kickoffTurnId: operation.sourceTurnId, workerGeneration };
       },
       isLaunchSessionActive: (operation) => {
