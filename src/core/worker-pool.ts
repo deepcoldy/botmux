@@ -2076,6 +2076,14 @@ export interface WorkerPoolCallbacks {
     ds: DaemonSession,
     context: { workerGeneration: number | undefined; error?: unknown },
   ) => void;
+  /** A correlated restart_result reached terminal success for a daemon
+   *  restart attempt. The daemon settles an await-worker-episode hold that no
+   *  episode-bearing begin will clear (legacy worker without cli_restart_begin
+   *  or a folded restart merged into an existing episode). */
+  onSessionRestartSucceeded?: (
+    ds: DaemonSession,
+    context: { workerGeneration: number | undefined; attemptId?: string },
+  ) => void;
   /** A routing transfer is detaching the old worker (`detachWorkerForTransfer`
    *  marks transfer retirement, so its exit bypasses `onWorkerExit` and a
    *  persistent detach needs no `claude_exit`). Token is the detached worker's
@@ -32234,6 +32242,19 @@ function setupWorkerHandlers(
             });
           } catch (hookError) {
             logger.warn(`[${t}] restart-result untouched-abort callback failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
+          }
+        }
+        // R22 P2-1: a correlated success receipt is the authoritative terminal
+        // edge for daemon-choke awaits that no episode-bearing begin clears
+        // (legacy worker / folded merge). The daemon settles the await hold.
+        if (restartSettled && msg.status === 'succeeded') {
+          try {
+            callbacks?.onSessionRestartSucceeded?.(ds, {
+              workerGeneration,
+              attemptId: msg.attemptId,
+            });
+          } catch (hookError) {
+            logger.warn(`[${t}] restart-result succeeded callback failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
           }
         }
 

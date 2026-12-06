@@ -381,6 +381,30 @@ describe('#1863 CLI crash auto-restart (reason cli_crash)', () => {
     expect(onAborted).not.toHaveBeenCalled();
   });
 
+  it('routes a correlated succeeded restart_result through onSessionRestartSucceeded (R22 P2-1)', () => {
+    const onSucceeded = vi.fn();
+    workerPool.initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'),
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+      onSessionRestartSucceeded: onSucceeded,
+    } as any);
+    const { ds, worker } = armSession();
+    const attempt = workerPool.requestSessionRestart(ds, { source: 'slash', notify: vi.fn() })!;
+    expect(restartSends(worker)).toHaveLength(1);
+
+    worker.emit('message', {
+      type: 'restart_result', attemptId: attempt.attemptId, status: 'succeeded', category: 'prompt_ready',
+    });
+
+    expect(onSucceeded).toHaveBeenCalledTimes(1);
+    const [cbDs, context] = onSucceeded.mock.calls[0];
+    expect(cbDs).toBe(ds);
+    expect(context.workerGeneration).toBe(ds.workerGeneration);
+    expect(context.attemptId).toBe(attempt.attemptId);
+  });
+
   it('a crash while a /restart attempt is in flight joins it instead of stacking a second respawn', async () => {
     const { ds, worker, sessionId } = armSession();
     const manual = workerPool.requestSessionRestart(ds, { source: 'slash', notify: vi.fn() })!;

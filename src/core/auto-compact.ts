@@ -669,9 +669,16 @@ export class AutoCompactCoordinator {
       // gen-1 idle cached before a gen-2 hold). Refresh it from the live
       // generation reader so the replayed arm's fire-time fence matches.
       const liveGeneration = cached.readCurrentWorkerGeneration?.();
-      const refreshed: AutoCompactObservation = liveGeneration !== undefined
-        ? { ...cached, workerGeneration: liveGeneration }
-        : cached;
+      // R22 P2-3: the cached scalar threshold may predate a config change;
+      // rebuild it from the live reader so the replay gates on the current
+      // configuration instead of the stale snapshot (a lowered threshold must
+      // not cancel a still-eligible compact). Percent has no scalar field —
+      // readPercent() is a live closure preserved by the spread.
+      const refreshed: AutoCompactObservation = {
+        ...cached,
+        ...(liveGeneration !== undefined ? { workerGeneration: liveGeneration } : {}),
+        threshold: cached.readThreshold ? cached.readThreshold() : cached.threshold,
+      };
       this.observe(refreshed);
     }
   }
@@ -736,7 +743,10 @@ export class AutoCompactCoordinator {
    * the correlated `restart_result failed+untouched` receipt both route here.
    * Unlike {@link releaseArmHold}, this clears an `awaitWorkerEpisode` hold
    * (there will be no worker episode begin) subject only to the monotonic
-   * owner fence. Returns whether a hold was cleared.
+   * owner fence. Worker-owned episode holds (`awaitWorkerEpisode !== true`,
+   * e.g. an in-flight Codex upgrade with its own settled edge) are NEVER
+   * touched by an unrelated daemon pre-effect abort (R20 review P2-2).
+   * Returns whether a hold was cleared.
    */
   abortRestartHold(sessionId: string, ownerGeneration?: number): boolean {
     const state = this.states.get(sessionId);
@@ -747,6 +757,31 @@ export class AutoCompactCoordinator {
       && ownerGeneration < hold.ownerGeneration) {
       return false;
     }
+    if (hold.awaitWorkerEpisode !== true) return false;
+    this.clearRestartHold(state);
+    return true;
+  }
+
+  /**
+   * Settle an awaiting daemon-choke hold when the restart attempt reached a
+   * correlated terminal SUCCESS (`restart_result succeeded`). Some legitimate
+   * paths never produce an episode-bearing `cli_restart_begin` that clears
+   * `awaitWorkerEpisode`: legacy workers without that IPC, or a folded restart
+   * merged into an existing episode with no new begin. The authoritative
+   * success receipt closes the window. Worker-owned episode holds
+   * (`awaitWorkerEpisode !== true`) are left to their matching ready/settled
+   * edges. Returns whether a hold was cleared.
+   */
+  settleAwaitingRestartHold(sessionId: string, ownerGeneration?: number): boolean {
+    const state = this.states.get(sessionId);
+    const hold = state?.restartHold;
+    if (!state || !hold) return false;
+    if (ownerGeneration !== undefined
+      && hold.ownerGeneration !== undefined
+      && ownerGeneration < hold.ownerGeneration) {
+      return false;
+    }
+    if (hold.awaitWorkerEpisode !== true) return false;
     this.clearRestartHold(state);
     return true;
   }

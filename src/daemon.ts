@@ -39379,6 +39379,16 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       );
       if (released) observeAutoCompact(ds, 'idle');
     },
+    onSessionRestartSucceeded(ds, context) {
+      // Correlated restart_result success closes daemon-choke awaits that no
+      // episode-bearing begin cleared (legacy worker without cli_restart_begin
+      // or a folded restart merged into an existing episode). Worker-owned
+      // episode holds are already released by their matching ready/settled.
+      const cleared = autoCompactCoordinator.settleAwaitingRestartHold(
+        ds.session.sessionId, context.workerGeneration,
+      );
+      if (cleared) observeAutoCompact(ds, 'idle');
+    },
     onCliReady(ds, context) {
       // Replacement CLI reached prompt_ready: release ordinary-restart holds
       // (generation- and stable-episode-scoped) so its first idle observation

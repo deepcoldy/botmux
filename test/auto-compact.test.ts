@@ -1179,6 +1179,59 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     expect(h.coordinator.abortRestartHold('s3', 3)).toBe(true);
   });
 
+  it('correlated success settles an await hold that no episode begin clears (R20 review 6210768219 P2-1)', () => {
+    const h = makeTeardownHarness();
+    // Legacy/folded daemon-choke hold: episode-less, await armed.
+    h.coordinator.holdArm('s1', 'restart-begin:slash', 1, 'prompt_ready');
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1)).toBe(false);
+    // The correlated restart_result success receipt closes the await window.
+    expect(h.coordinator.settleAwaitingRestartHold('s1', 1)).toBe(true);
+    expect(h.coordinator.settleAwaitingRestartHold('s1', 1)).toBe(false);
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(1); // debounce armed for the healthy CLI
+    // Worker-owned episode holds are not touched by the success seam.
+    h.coordinator.holdArm('s2', 'restart-begin:cli_restart:slash', 2, 'prompt_ready', 9);
+    expect(h.coordinator.settleAwaitingRestartHold('s2', 2)).toBe(false);
+    expect(h.coordinator.releaseArmHold('s2', 'prompt_ready', 2, 9)).toBe(true);
+  });
+
+  it('abortRestartHold preserves worker-owned episode holds (R20 review 6210768219 P2-2)', () => {
+    const h = makeTeardownHarness();
+    // Worker-owned Codex upgrade hold with its own episode/settled edge.
+    h.coordinator.holdArm('s1', 'restart-begin:codex_auto_upgrade', 1, 'settled', 7);
+    // An unrelated daemon pre-effect abort must not tear it down.
+    expect(h.coordinator.abortRestartHold('s1', 1)).toBe(false);
+    h.coordinator.observe(h.observation); // worker hold still blocks
+    expect(vi.getTimerCount()).toBe(1); // hold TTL only
+    // The worker's own settled edge still releases.
+    expect(h.coordinator.releaseArmHold('s1', 'settled', 1, 7)).toBe(true);
+    // The daemon-choke await hold remains the abort target.
+    h.coordinator.holdArm('s2', 'restart-begin:slash', 1, 'prompt_ready');
+    expect(h.coordinator.abortRestartHold('s2', 1)).toBe(true);
+  });
+
+  it('TTL replay rebuilds threshold/percent from live readers after config change (R20 review 6210768219 P2-3)', () => {
+    const h = makeTeardownHarness();
+    let threshold = 90;
+    let percent = 95;
+    const obs: AutoCompactObservation = {
+      sessionId: 's1', idle: true, workerGeneration: 1, threshold,
+      readThreshold: () => threshold,
+      readPercent: () => percent,
+      readCurrentWorkerGeneration: () => 1,
+      eligible: () => true, blockers: () => [], trigger: h.trigger,
+    };
+    h.coordinator.observe(obs);
+    h.coordinator.holdArm('s1', 'restart-begin:slash', 1, 'prompt_ready');
+    // Config lowers the threshold while the current percent is below the old gate.
+    threshold = 75;
+    percent = 80;
+    vi.advanceTimersByTime(AUTO_COMPACT_RESTART_HOLD_MAX_MS + 1); // TTL backstop replays
+    expect(vi.getTimerCount()).toBe(1); // replayed observation armed a fresh debounce
+    vi.advanceTimersByTime(5_000);
+    expect(h.trigger).toHaveBeenCalledTimes(1);
+  });
+
   it('stale episode verified settled cannot release the current settled hold (R14 review 6209964262)', () => {
     const h = makeTeardownHarness();
     // Current upgrade episode 11 owns a verification-gated hold.
@@ -1708,7 +1761,16 @@ describe('auto-compact unattended worker write gate', () => {
     // episode-less cli_restart begins keep tolerant token-less release.
     expect(autoCompact).toContain('export function isWorkerEmittedRestartBeginReason');
     expect(autoCompact).toContain('awaitWorkerEpisode: episodeToken === undefined && !isWorkerEmittedRestartBeginReason(reason)');
+    // R22: TTL replay refreshes threshold/percent from readers; abort only
+    // clears await holds; correlated success settles await holds; daemon and
+    // pool wire the new success callback.
+    expect(autoCompact).toContain('threshold: cached.readThreshold ? cached.readThreshold() : cached.threshold');
+    expect(autoCompact).toContain('if (hold.awaitWorkerEpisode !== true) return false;');
+    expect(autoCompact).toContain('settleAwaitingRestartHold(sessionId: string, ownerGeneration?: number)');
     expect(daemon).toContain('autoCompactCoordinator.abortRestartHold(');
+    expect(daemon).toContain('autoCompactCoordinator.settleAwaitingRestartHold(');
+    expect(workerPool).toContain('onSessionRestartSucceeded?: (');
+    expect(workerPool).toContain('callbacks?.onSessionRestartSucceeded?.(');
     expect(workerPool).toContain('untouchedRestartReadiness');
     expect(workerPool).toContain('untouchedRestartReadiness.set(attemptId, { workerReady: !!ds.workerReady, cliReady: !!ds.cliReady })');
     expect(daemon).toContain('reclassifyHoldForRecovery(');
