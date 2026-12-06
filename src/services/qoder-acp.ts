@@ -2,6 +2,7 @@ import { spawnOwnedModelProcess } from './constrained-invocation/native-process.
 import { applySessionOwnerEnv } from '../utils/child-env.js';
 import { isNativeReasoningEffort } from './native-reasoning-observation.js';
 import type { CodexReasoningEffort } from './codex-reasoning-effort.js';
+import { ensureQoderGatewayForAcpSession } from '../core/plugins/mcp/gateway-installer.js';
 
 type Json = Record<string, any>;
 
@@ -246,6 +247,8 @@ export interface QoderAcpSessionOptions {
   onReasoningEffort?: (effort: CodexReasoningEffort | null) => void;
   onReplayUpdate?: (update: Json) => void;
   onStderr?: (chunk: string) => void;
+  /** Non-fatal gateway config reconcile warning (e.g. refused symlink path). */
+  onWarning?: (warning: string) => void;
 }
 
 export class QoderAcpRpcError extends Error {
@@ -741,6 +744,7 @@ interface OpenConnectionOptions {
   onReplayUpdate?: (update: Json) => void;
   onStderr?: (chunk: string) => void;
   onDisconnected?: () => void;
+  onWarning?: (warning: string) => void;
 }
 
 /** Single owned `qodercli --acp` subprocess holding one initialized ACP connection.
@@ -891,6 +895,19 @@ class QoderAcpConnection {
 
   static async open(opts: OpenConnectionOptions, signal?: AbortSignal): Promise<QoderAcpConnection> {
     signal?.throwIfAborted();
+    // Reconcile the BotMux MCP gateway entry before EVERY native qoder child
+    // spawn. The session releases its idle ACP child (default 120s) and
+    // rebuilds it with session/resume on the next turn (and rebuilds after
+    // transport failures); each fresh child re-reads settings.json, so a
+    // one-shot install before the long-lived runner starts cannot cover an
+    // entry deleted externally or a first install that only warned.
+    const gatewayReport = ensureQoderGatewayForAcpSession(
+      { id: 'qodercli', mcpGateway: { format: 'qoder-json', configPath: '' } },
+      opts.env,
+    );
+    if (gatewayReport?.warning) {
+      try { opts.onWarning?.(gatewayReport.warning); } catch { /* diagnostic observer must not block the turn */ }
+    }
     const conn = new QoderAcpConnection(opts);
     const onOpenAbort = () => conn.fail(new Error('qoder_acp_aborted'));
     signal?.addEventListener('abort', onOpenAbort, { once: true });
@@ -2281,6 +2298,9 @@ export class QoderAcpSession {
             ? combined.slice(-MAX_STDERR_DIAGNOSTICS_BYTES)
             : combined;
           this.opts.onStderr?.(chunk);
+        },
+        onWarning: warning => {
+          try { this.opts.onWarning?.(warning); } catch { /* cosmetic observer */ }
         },
         onDisconnected: () => {
           if (opened && this.connection === opened) {

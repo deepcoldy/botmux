@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import { edgePath, layoutAgentGraph, type AgentGraphMetrics } from '../src/dashboard/web/agents-graph-layout.js';
 import { syncAgentToBot, syncAgentToBots } from '../src/dashboard/web/agents-api.js';
+import { summarizeSync } from '../src/dashboard/web/agents-page.js';
 import { hashQueryParam } from '../src/dashboard/web/dashboard-routes.js';
+import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 import type { AgentBotSnapshot, AgentSectionsConfig } from '../src/dashboard/agent-profiles-model.js';
 
 const metrics: AgentGraphMetrics = { agentHeight: 100, botHeight: 40, rowGap: 10, groupGap: 20, unlinkedHeaderHeight: 30 };
@@ -119,6 +121,19 @@ describe('syncAgentToBot', () => {
     expect(send.mock.calls.map(call => call[1])).toEqual(['/api/bots/cli_a/backend-type', '/api/bots/cli_a/agent']);
     expect(result.failures).toEqual([]);
     expect(result.pushed).toEqual(['backend', 'exec']);
+  });
+
+  it.each(['zh', 'en'] as const)('summarizes a daemon reply_delivery_unsupported rejection with translated copy (%s)', async (locale) => {
+    const tr = createDashboardTranslator(locale);
+    const send = vi.fn(async (_method: string, _url: string) => ({ ok: false, status: 400, body: { ok: false, error: 'reply_delivery_unsupported' } }));
+    const result = await syncAgentToBot({ sandbox: { mode: 'scratch' } }, { ...bot, cliId: 'cursor', agentSelectionKey: 'cursor' }, send as any);
+    expect(send.mock.calls.map(call => call[1])).toEqual(['/api/bots/cli_a/sandbox']);
+    expect(summarizeSync(tr, [result], [])).toEqual({
+      text: tr('agents.syncSomeFailed', {
+        failed: 1, total: 1, name: 'cli_a', reason: tr('botDefaults.replyDeliverySaveUnsupported'),
+      }),
+      ok: false,
+    });
   });
 
   it('pushes zero injection after the other drifted sections', async () => {
