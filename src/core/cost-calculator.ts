@@ -2,7 +2,7 @@
  * Session cost calculator — computes token usage from JSONL logs.
  */
 import { createHash } from 'node:crypto';
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, statSync, type Stats } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, statSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { logger } from '../utils/logger.js';
@@ -31,7 +31,7 @@ import { readZcodeUsage } from '../services/zcode-usage.js';
 import { readZcodeSessionMarker, zcodeSessionDbPath } from '../services/zcode-session.js';
 import { readMinimaxUsage } from '../services/minimax-usage.js';
 import { readAtomcodeUsageWithMtime } from '../services/atomcode-usage.js';
-import { readQoderUsage } from '../services/qoder-usage.js';
+import { readQoderUsageWithMtime } from '../services/qoder-usage.js';
 import { readCursorUsage } from '../services/cursor-usage.js';
 import { readKimiModelContextWindow } from '../services/kimi-transcript.js';
 import { cursorConfigDirForBot } from '../services/cursor-paths.js';
@@ -1804,41 +1804,25 @@ function readAtomcodeSessionUsage(q: SessionTokenUsageQuery): {
   };
 }
 
-function regularFileMtimeMsNoFollow(path: string): number | null {
-  let fd: number | undefined;
-  try {
-    if (!lstatSync(dirname(path)).isDirectory()) return null;
-    fd = openSync(
-      path,
-      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
-    );
-    const st = fstatSync(fd);
-    if (!st.isFile()) return null;
-    return Number.isFinite(st.mtimeMs) && st.mtimeMs > 0 ? st.mtimeMs : null;
-  } catch {
-    return null;
-  } finally {
-    if (fd !== undefined) {
-      try { closeSync(fd); } catch { /* already closed */ }
-    }
-  }
-}
-
 function readQoderSessionUsage(q: SessionTokenUsageQuery): {
   snapshot: SessionUsageSnapshot;
-  transcriptPath?: string;
+  measuredAtMs?: number;
 } {
   const resolved = resolveSessionTranscriptPath(q);
-  const snapshot = resolved
-    ? readQoderUsage(resolved.path, { fresh: q.fresh })
+  const result = resolved
+    ? readQoderUsageWithMtime(resolved.path, {
+      fresh: q.fresh,
+      writableTreeRoot: resolved.writableTreeRoot,
+    })
     : null;
+  const snapshot = result?.snapshot ?? null;
   const costCny = snapshot?.tokens ? estimateCostCny(snapshot.tokens, q.pricing) : null;
   return {
     snapshot: {
       ...(snapshot ?? { context: null, tokens: null, turnTokens: null }),
       ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}),
     },
-    ...(resolved ? { transcriptPath: resolved.path } : {}),
+    ...(result?.measuredAtMs !== undefined ? { measuredAtMs: result.measuredAtMs } : {}),
   };
 }
 
@@ -1878,19 +1862,16 @@ export function getSessionUsageWithContext(q: SessionTokenUsageQuery): {
     return { snapshot, ...(contextObservation ? { contextObservation } : {}) };
   }
   if (q.cliId === 'qodercli') {
-    const { snapshot, transcriptPath } = readQoderSessionUsage(q);
+    const { snapshot, measuredAtMs } = readQoderSessionUsage(q);
     let contextObservation: SessionContextObservation | undefined;
     if (
-      transcriptPath
+      measuredAtMs !== undefined
       && snapshot.context
       && (snapshot.context.usedTokens > 0 || snapshot.context.percentUsed !== undefined)
     ) {
-      const measuredAtMs = regularFileMtimeMsNoFollow(transcriptPath);
-      if (measuredAtMs !== null) {
-        contextObservation = {
-          measuredAtMs: Math.round(measuredAtMs), compactions: null, source: 'qoder-jsonl',
-        };
-      }
+      contextObservation = {
+        measuredAtMs: Math.round(measuredAtMs), compactions: null, source: 'qoder-jsonl',
+      };
     }
     return { snapshot, ...(contextObservation ? { contextObservation } : {}) };
   }
@@ -1901,13 +1882,6 @@ export function getSessionUsageWithContext(q: SessionTokenUsageQuery): {
     snapshot: usageSnapshotFromRead(q, read),
     ...(contextObservation ? { contextObservation } : {}),
   };
-}
-
-/** Read only the context-measurement provenance for a session (`botmux observe`). */
-export function readSessionContextObservation(
-  q: SessionTokenUsageQuery,
-): SessionContextObservation | undefined {
-  return getSessionUsageWithContext(q).contextObservation;
 }
 
 function usageSnapshotFromRead(q: SessionTokenUsageQuery, read: UsageReadResult | null): SessionUsageSnapshot {

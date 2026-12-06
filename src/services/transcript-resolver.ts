@@ -661,7 +661,9 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
           ? ownerCandidate
           : null;
       } else {
-        const primaryConfigDir = defaultQoderConfigDir(sessionCliEnv(q.sessionId, q.larkAppId));
+        // The worker forks at the session cwd; a relative QODER_CONFIG_DIR
+        // must resolve there even while this daemon runs from another cwd.
+        const primaryConfigDir = defaultQoderConfigDir(sessionCliEnv(q.sessionId, q.larkAppId), q.cwd);
         const isLinuxRootOverlay = svMappings?.some(m => m.from === '/');
         const lookupCwd = svMappings && q.cwd && !isLinuxRootOverlay ? v(q.cwd) : q.cwd;
         const globalRoot = svMappings ? v(primaryConfigDir) : primaryConfigDir;

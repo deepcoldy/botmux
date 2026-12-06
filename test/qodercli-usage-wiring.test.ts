@@ -19,7 +19,6 @@ import {
   getSessionTokenUsage,
   getSessionUsageSnapshot,
   getSessionUsageWithContext,
-  readSessionContextObservation,
 } from '../src/core/cost-calculator.js';
 import { buildContextUsage } from '../src/core/session-context-usage.js';
 import {
@@ -278,6 +277,32 @@ describe('Qoder CLI usage wiring (transcript-resolver + cost-calculator + card p
     }
   });
 
+  it('anchors relative QODER_CONFIG_DIR at session cwd when daemon cwd differs', () => {
+    const relativeConfigDir = join(workDir, 'relative-qoder');
+    const transcript = writeQoderJsonl([
+      { type: 'runtime-config', model: 'fast' },
+    ], { configDir: relativeConfigDir });
+    const daemonCwd = join(root, 'daemon-cwd');
+    mkdirSync(daemonCwd, { recursive: true });
+    process.env.QODER_CONFIG_DIR = 'relative-qoder';
+
+    const previousCwd = process.cwd();
+    try {
+      process.chdir(daemonCwd);
+      expect(process.cwd()).not.toBe(workDir);
+      expect(defaultQoderConfigDir(process.env, workDir)).toBe(relativeConfigDir);
+      expect(resolveSessionTranscriptPath({
+        cliId: 'qodercli',
+        sessionId: 'botmux-relative-config',
+        cliSessionId: NATIVE_SESSION_ID,
+        cwd: workDir,
+        fresh: true,
+      })).toEqual({ path: transcript, kind: 'qoder-jsonl' });
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
+
   it('reads hosted model usage (ratio-only context + credits) and renders ctx xx% · x.xx credits end-to-end', () => {
     const jsonlPath = writeQoderJsonl([
       { type: 'runtime-config', model: 'fast', reasoningEffort: 'high', contextWindow: null },
@@ -393,7 +418,7 @@ describe('Qoder CLI usage wiring (transcript-resolver + cost-calculator + card p
 
     // Context observation reports qoder-jsonl provenance; ObserveContext omits usedTokens=0
     const expectedMtime = Math.round(statSync(jsonlPath).mtimeMs);
-    expect(readSessionContextObservation(q)).toEqual({
+    expect(getSessionUsageWithContext(q).contextObservation).toEqual({
       measuredAtMs: expectedMtime,
       compactions: null,
       source: 'qoder-jsonl',
@@ -516,9 +541,9 @@ describe('Qoder CLI usage wiring (transcript-resolver + cost-calculator + card p
     expect(streamingSeg).toContain('本轮 ↑12K ↓500');
     expect(streamingSeg).toContain('累计 ↑32K ↓500');
 
-    // readSessionContextObservation + buildContextUsage project full BYOK context
+    // getSessionUsageWithContext + buildContextUsage project full BYOK context
     const expectedMtime = Math.round(statSync(jsonlPath).mtimeMs);
-    const observation = readSessionContextObservation(q);
+    const observation = getSessionUsageWithContext(q).contextObservation;
     expect(observation).toEqual({
       measuredAtMs: expectedMtime,
       compactions: null,
@@ -543,7 +568,7 @@ describe('Qoder CLI usage wiring (transcript-resolver + cost-calculator + card p
       fresh: true,
     };
     expect(getSessionUsageSnapshot(missingQuery)).toEqual({ context: null, tokens: null, turnTokens: null });
-    expect(readSessionContextObservation(missingQuery)).toBeUndefined();
+    expect(getSessionUsageWithContext(missingQuery).contextObservation).toBeUndefined();
 
     writeQoderJsonl([{ type: 'runtime-config', model: 'fast' }]);
     const emptyQuery = {
@@ -559,7 +584,7 @@ describe('Qoder CLI usage wiring (transcript-resolver + cost-calculator + card p
       turnTokens: null,
       model: 'fast',
     });
-    expect(readSessionContextObservation(emptyQuery)).toBeUndefined();
+    expect(getSessionUsageWithContext(emptyQuery).contextObservation).toBeUndefined();
   });
 
   it('falls back to sessionId on empty/whitespace cliSessionId and resolves via resolveSessionTranscriptPaths', () => {
@@ -829,7 +854,7 @@ describe('Qoder CLI usage wiring (transcript-resolver + cost-calculator + card p
       cwd: workDir,
       fresh: true,
     };
-    expect(readSessionContextObservation(q)?.source).toBe('qoder-jsonl');
+    expect(getSessionUsageWithContext(q).contextObservation?.source).toBe('qoder-jsonl');
 
     // Replace JSONL with a symlink to an external file -> fail-closed (no observation, empty snapshot)
     const external = join(root, 'external-target.jsonl');
@@ -841,11 +866,11 @@ describe('Qoder CLI usage wiring (transcript-resolver + cost-calculator + card p
     symlinkSync(external, jsonlPath);
 
     expect(getSessionUsageSnapshot(q)).toEqual({ context: null, tokens: null, turnTokens: null });
-    expect(readSessionContextObservation(q)).toBeUndefined();
+    expect(getSessionUsageWithContext(q).contextObservation).toBeUndefined();
 
     // Remove completely (ENOENT) -> fail-closed
     unlinkSync(jsonlPath);
-    expect(readSessionContextObservation(q)).toBeUndefined();
+    expect(getSessionUsageWithContext(q).contextObservation).toBeUndefined();
   });
 
   it('isolates assistantOwnerOpenId sessions to BOT_HOME/users/<owner>/qoder without probing host configDir', () => {
