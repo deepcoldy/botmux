@@ -992,6 +992,10 @@ describe('Qoder CLI MCP Gateway installer & wiring', () => {
     }
   });
 
+  // 源码结构护栏(K2)：两处接线（provisionBotHome 持 qoder-provision 锁内的预置、
+  // spawnCliBody 预启动对账）都在 worker.ts 的巨型闭包里，没有可直接调用的 seam；
+  // 端到端行为由 test/worker-qoder-mcp-gateway.integration.test.ts 覆盖，这里钉住
+  // qoder 分支与 adopt/scratch/remote/entries 门控的接线形状，防止重构静默丢臂。
   it('worker.ts wires Qoder read-isolation gateway preseed under qoder-provision lock and pre-spawn reconciliation matching AtomCode invariants', () => {
     const workerSrc = readFileSync(resolve('src/worker.ts'), 'utf8');
     const provisionStart = workerSrc.indexOf('const provisionBotHome = (): void => {');

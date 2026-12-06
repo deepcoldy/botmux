@@ -551,6 +551,12 @@ setInterval(() => {}, 1000);
     const base = mkdtempSync(join(resolve('.'), '.scratch-qoder-gw-'));
     scratchBases.push(base);
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(BOTMUX_|LARK_|QODER_)/.test(key)));
+    // Bun freezes os.homedir() at process startup (Node honors runtime HOME
+    // changes). The nested namespace snippet installs its fixture plugin through
+    // homedir()/.botmux, so the namespace child's spawn env must already point
+    // HOME at the snippet's relocated home; the in-body assignment below keeps
+    // the same layout for the Node/tsx leg.
+    env.HOME = join(base, 'home');
     const run = runInPrivateMountNs(`
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
