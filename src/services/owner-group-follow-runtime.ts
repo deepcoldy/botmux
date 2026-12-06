@@ -46,34 +46,43 @@ export interface OwnerFollowChatItem {
   description?: string;
 }
 
-/** Bound pagination: never return a partial snapshot to the diff engine. */
-export async function listOwnerFollowChatItems(
+export async function* ownerFollowChatPages(
   page: (cursor?: string) => Promise<any>,
-): Promise<OwnerFollowChatItem[]> {
-  const chats = new Map<string, OwnerFollowChatItem>();
+): AsyncGenerator<{ chats: OwnerFollowChatItem[]; hasMore: boolean }> {
+  const seen = new Set<string>();
   const cursors = new Set<string>();
   let cursor: string | undefined;
   for (let i = 0; i < 100; i++) {
     const data = apiData(await page(cursor));
     if (!data || !Array.isArray(data.items)) throw new OwnerGroupFollowError(true);
+    const chats: OwnerFollowChatItem[] = [];
     for (const item of data.items) {
       if (typeof item?.chat_id !== 'string' || !/^oc_[A-Za-z0-9_-]+$/.test(item.chat_id)) throw new OwnerGroupFollowError(true);
       // The listing retains dissolved groups for chat history; member APIs
       // reject them, so they must never become invitation candidates.
-      if (item.chat_type === 'p2p' || item.chat_status === 'dissolved' || item.chat_status === 'dissolved_save' || chats.has(item.chat_id)) continue;
-      chats.set(item.chat_id, {
+      if (item.chat_type === 'p2p' || item.chat_status === 'dissolved' || item.chat_status === 'dissolved_save' || seen.has(item.chat_id)) continue;
+      seen.add(item.chat_id);
+      chats.push({
         chatId: item.chat_id,
         name: typeof item.name === 'string' ? item.name : undefined,
         description: typeof item.description === 'string' ? item.description : undefined,
       });
     }
-    if (data.has_more === false) return [...chats.values()];
+    if (data.has_more === false) { yield { chats, hasMore: false }; return; }
     if (data.has_more !== true || typeof data.page_token !== 'string'
         || !data.page_token || cursors.has(data.page_token)) throw new OwnerGroupFollowError(true);
     cursor = data.page_token;
     cursors.add(data.page_token);
+    yield { chats, hasMore: true };
   }
   throw new OwnerGroupFollowError(true);
+}
+
+/** Bound pagination: never return a partial snapshot to the diff engine. */
+export async function listOwnerFollowChatItems(page: (cursor?: string) => Promise<any>): Promise<OwnerFollowChatItem[]> {
+  const result: OwnerFollowChatItem[] = [];
+  for await (const { chats } of ownerFollowChatPages(page)) result.push(...chats);
+  return result;
 }
 
 export async function listOwnerFollowChats(page: (cursor?: string) => Promise<any>): Promise<string[]> {

@@ -9,6 +9,10 @@ export type AnalyzerConfig = { kind: 'isolated-cli' } | {
   apiKeyEnv?: string;
 };
 
+export function validatePlaybookSkillName(name: string): boolean {
+  return /^[a-z0-9][a-z0-9-]{0,47}$/.test(name);
+}
+
 export interface OncallSelfImprovementConfig {
   enabled: boolean;
   time: string;
@@ -16,7 +20,8 @@ export interface OncallSelfImprovementConfig {
   analyzer: AnalyzerConfig;
   teamRole: boolean;
   skillPaths: string[];
-  expansion?: { kind: 'follow' } | { kind: 'rules'; rules: OwnerGroupFollowConfig };
+  playbookSkillName?: string;
+  expansion?: { kind: 'all' } | { kind: 'follow' } | { kind: 'rules'; rules: OwnerGroupFollowConfig };
 }
 
 export const ONCALL_BASE_SCOPES = ['im:message:readonly', 'im:message.group_msg:get_as_user', 'offline_access'] as const;
@@ -33,8 +38,8 @@ function record(raw: unknown, keys: readonly string[]): Record<string, unknown> 
 
 export function normalizeOncallSelfImprovementConfig(raw: unknown): OncallSelfImprovementConfig | undefined {
   if (raw == null) return undefined;
-  const value = record(raw, ['enabled', 'time', 'timezone', 'analyzer', 'teamRole', 'skillPaths', 'expansion']);
-  const { enabled, time, timezone, teamRole, skillPaths } = value;
+  const value = record(raw, ['enabled', 'time', 'timezone', 'analyzer', 'teamRole', 'skillPaths', 'playbookSkillName', 'expansion']);
+  const { enabled, time, timezone, teamRole, skillPaths, playbookSkillName } = value;
   if (typeof enabled !== 'boolean' || typeof teamRole !== 'boolean'
     || typeof time !== 'string' || !/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(time)
     || typeof timezone !== 'string' || !/^[A-Za-z][A-Za-z0-9_+\-/]{0,79}$/.test(timezone)
@@ -48,7 +53,10 @@ export function normalizeOncallSelfImprovementConfig(raw: unknown): OncallSelfIm
     }
     return rawPath;
   }))].sort();
-  if (enabled && !teamRole && !paths.length) throw new Error('target_required');
+  if (playbookSkillName !== undefined && (typeof playbookSkillName !== 'string' || !validatePlaybookSkillName(playbookSkillName))) {
+    throw new Error('invalid_playbook_skill_name');
+  }
+  if (enabled && !teamRole && !paths.length && !playbookSkillName) throw new Error('target_required');
 
   const a = record(value.analyzer ?? { kind: 'isolated-cli' }, ['kind', 'endpoint', 'model', 'apiKeyEnv']);
   let analyzer: AnalyzerConfig;
@@ -71,14 +79,14 @@ export function normalizeOncallSelfImprovementConfig(raw: unknown): OncallSelfIm
   let expansion: OncallSelfImprovementConfig['expansion'];
   if (value.expansion !== undefined) {
     const e = record(value.expansion, ['kind', 'rules']);
-    if (e.kind === 'follow' && e.rules === undefined) expansion = { kind: 'follow' };
+    if ((e.kind === 'follow' || e.kind === 'all') && e.rules === undefined) expansion = { kind: e.kind };
     else if (e.kind === 'rules') {
       const rules = normalizeOwnerGroupFollowConfig(e.rules);
       if (!rules?.includeRules?.length) throw new Error('expansion_include_required');
       expansion = { kind: 'rules', rules };
     } else throw new Error('invalid_expansion');
   }
-  return { enabled, time, timezone, analyzer, teamRole, skillPaths: paths, ...(expansion ? { expansion } : {}) };
+  return { enabled, time, timezone, analyzer, teamRole, skillPaths: paths, ...(playbookSkillName ? { playbookSkillName } : {}), ...(expansion ? { expansion } : {}) };
 }
 
 const minute = 60_000;
