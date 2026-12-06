@@ -976,7 +976,13 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
       ) {
         // 实时语音也默认开启（未配=开），所以 VC 权限体检默认把实时语音 scope 纳入
         // 必需项；只有显式 realtimeVoice.enabled=false 才不查它。
-        const requiredVcScopes = bot.config.vcMeetingAgent?.realtimeVoice?.enabled !== false
+        // Lark 国际版开发者后台没有实时语音权限（搜索不到、批量导入也不接受），
+        // 提醒 Lark 管理员去开通只会得到一条照做不了的私信，所以 Lark 不查这一项。
+        const realtimeVoiceScopeOffered = brand !== 'lark';
+        if (!realtimeVoiceScopeOffered && bot.config.vcMeetingAgent?.realtimeVoice?.enabled !== false) {
+          logger.info(`[${larkAppId}] Lark 开发者后台没有实时语音权限 ${VC_MEETING_REALTIME_VOICE_SCOPES.map(s => s.name).join(', ')}，VC 权限体检跳过该项`);
+        }
+        const requiredVcScopes = realtimeVoiceScopeOffered && bot.config.vcMeetingAgent?.realtimeVoice?.enabled !== false
           ? [...VC_MEETING_FEATURE_SCOPES, ...VC_MEETING_REALTIME_VOICE_SCOPES]
           : VC_MEETING_FEATURE_SCOPES;
         const missingVc = requiredVcScopes.filter(s => !grantedScopes.has(s.name));

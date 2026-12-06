@@ -37,8 +37,14 @@ export interface UsageLedgerRecord {
   /** 'ownership' marks a zero-delta marker written at session spawn so
    *  consumers can exclude the session from native parsers BEFORE its first
    *  positive delta lands; 'reset' durably records a new baseline epoch with
-   *  zero usage deltas. Neither is a billable event. */
-  kind?: 'ownership' | 'reset';
+   *  zero usage deltas. Neither is a billable event. 'checkpoint' records an
+   *  identity-only advance (unchanged cumulative totals, a new
+   *  nativeCheckpoint / cliSessionId, e.g. an equal-total switch between
+   *  duplicate transcript paths) as a replayable zero-delta control line that
+   *  carries modelTotals and bumps the epoch, giving identity moves a total
+   *  order (and distinct deterministic recordIds) across cycles, equal
+   *  timestamps, state loss and ledger-only restart. */
+  kind?: 'ownership' | 'reset' | 'checkpoint';
   recordId: string;
   ts: string;
   nativeCheckpoint?: string;
@@ -268,7 +274,9 @@ function baselineFromLedger(dir: string, sessionId: string, cliId: string | unde
 }
 
 /** Of two baseline candidates, pick the newer: higher epoch wins; within an
- *  epoch totals are monotonic, so the larger sum wins. */
+ *  epoch totals are monotonic, so the larger sum wins. Identity-only checkpoint
+ *  advances bump the epoch, so cyclic path switches and equal timestamps still
+ *  get a total ordering without a clock-based tie-break. */
 function newerBaseline(a: SessionBaseline | undefined | null, b: SessionBaseline | undefined | null): SessionBaseline | undefined {
   if (!a) return b ?? undefined;
   if (!b) return a;
@@ -436,12 +444,14 @@ export function recordSessionUsage(args: RecordSessionUsageArgs): UsageLedgerRec
     };
 
     if (deltaInput < 0 || deltaOutput < 0 || deltaCacheRead < 0 || deltaCacheCreate < 0) {
-      // AtomCode native totals are monotonic within a session. A lower duplicate
-      // bucket is stale evidence, not /clear: retain the persisted cross-path
-      // high-water so deleting/reselecting it cannot bill the higher copy again.
-      // A regression at the SAME checkpoint or a native /new generation keeps
-      // the ordinary reset semantics.
-      if (args.cliId === 'atomcode' && prev?.nativeCheckpoint && cur.nativeCheckpoint
+      // AtomCode and Qoder CLI native totals are monotonic within a session. A
+      // lower duplicate copy at a different path (e.g. isolated BOT_HOME vs host
+      // config dir, or another project bucket/slug) is stale evidence, not
+      // /clear: retain the persisted cross-path high-water so switching between
+      // copies cannot bill the higher copy again. A regression at the SAME
+      // checkpoint or a native /new generation keeps the ordinary reset semantics.
+      if ((args.cliId === 'atomcode' || args.cliId === 'qodercli')
+        && prev?.nativeCheckpoint && cur.nativeCheckpoint
         && prev.cliSessionId && args.cliSessionId && prev.cliSessionId === args.cliSessionId
         && prev.nativeCheckpoint !== cur.nativeCheckpoint) return null;
 
@@ -486,7 +496,61 @@ export function recordSessionUsage(args: RecordSessionUsageArgs): UsageLedgerRec
       return null;
     }
     if (deltaInput === 0 && deltaOutput === 0 && deltaCacheRead === 0 && deltaCacheCreate === 0) {
-      if (models && !previousModels) {
+      // Equal totals mean there is no delta to bill, but the selected native
+      // identity may have moved to another transcript path carrying the same
+      // cumulative totals (a duplicate copy the resolver now selects by mtime).
+      // Advance the persisted checkpoint/cliSessionId to the current identity:
+      // otherwise a later shrink of the CURRENT copy compares against the stale
+      // path checkpoint and is swallowed as a cross-path duplicate, skipping
+      // the same-checkpoint reset and under-billing the regrowth.
+      const identityChanged = !!cur.nativeCheckpoint
+        && (prev?.nativeCheckpoint !== cur.nativeCheckpoint
+          || (!!args.cliSessionId && !!prev?.cliSessionId && prev.cliSessionId !== args.cliSessionId));
+      // An identity move is a baseline generation change even though totals do
+      // not shrink: bumping the epoch gives replay/state selection a total
+      // order (cyclic A->B->A->C switches, equal timestamps, cross-day files)
+      // and makes each control record's deterministic recordId unique.
+      const identityEpoch = identityChanged ? prevEpoch + 1 : prevEpoch;
+      if (identityChanged) baseline.epoch = identityEpoch;
+      if (identityChanged) {
+        // Durable, replayable control event: the identity move must survive a
+        // state-file write failure or a state loss followed by ledger-only
+        // restart (state is a cache; the ledger is the crash-recovery source
+        // of truth). Zero deltas; the epoch bump marks the new identity
+        // generation. modelTotals lets replay restore per-model attribution.
+        const checkpointRecord: UsageLedgerRecord = {
+          v: 2,
+          inputTokenSemantics: 'uncached',
+          kind: 'checkpoint',
+          recordId: deterministicRecordId(args.sessionId, identityEpoch, prev, cur),
+          ts: occurredAt.toISOString(),
+          epoch: identityEpoch,
+          ...(args.larkAppId ? { larkAppId: args.larkAppId } : {}),
+          sessionId: args.sessionId,
+          ...(args.cliId ? { cliId: args.cliId } : {}),
+          ...(args.cliSessionId ? { cliSessionId: args.cliSessionId } : {}),
+          ...(args.chatId ? { chatId: args.chatId } : {}),
+          ...(args.title ? { title: args.title } : {}),
+          ...(args.workingDir ? { workingDir: args.workingDir } : {}),
+          ...(args.callerOpenId ? { callerOpenId: args.callerOpenId } : {}),
+          model: cur.model,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheCreateTokens: 0,
+          totalInputTokens: cur.inputTokens,
+          totalOutputTokens: cur.outputTokens,
+          totalCacheReadTokens: cur.cacheReadTokens,
+          totalCacheCreateTokens: cur.cacheCreateTokens,
+          ...(models ? { modelTotals: models } : {}),
+          ...(cur.nativeCheckpoint ? { nativeCheckpoint: cur.nativeCheckpoint } : {}),
+        };
+        // Append first, then advance memory/state — same ordering as the reset
+        // and positive paths, so a failed state write still leaves the new
+        // identity replayable from the ledger.
+        appendFileSync(ledgerFilePath(dir, occurredAt), JSON.stringify(checkpointRecord) + '\n');
+      }
+      if ((models && !previousModels) || identityChanged) {
         sessionBaselineMemory.set(baselineMemoryKey(dir, args.larkAppId, args.sessionId), baseline);
         state.sessions[args.sessionId] = baseline;
         saveState(dir, args.larkAppId, state, now);

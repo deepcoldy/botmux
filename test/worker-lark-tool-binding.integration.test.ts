@@ -7,6 +7,7 @@ import { expect, it } from 'vitest';
 import { fakeLarkHelpScript } from './helpers/lark-tool-help.js';
 import { nodeTsRunnerPrefix, spawnNodeTsScript } from './helpers/ts-runner.js';
 import { larkToolPrompt } from '../src/core/lark-tool-binding.js';
+import { FAKE_PI_SUBMIT_READY_EMIT } from './helpers/fake-pi-submit-ready.js';
 const headlessId = 'hl_11111111-1111-4111-8111-111111111111';
 const headlessChat = `headless_${headlessId}`;
 
@@ -91,6 +92,7 @@ it.each([
     + fakeLarkHelpScript() + 'process.stdout.write(process.env.LARKSUITE_CLI_APP_ID);\n', { mode: 0o755 });
   symlinkSync('tool-dispatcher', fakeLark);
   writeFileSync(fakeCli, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 const {spawnSync} = require('node:child_process');
 const result = spawnSync('lark-cli', ['--version'], {encoding:'utf8'});
@@ -142,6 +144,7 @@ it.each([false, true])('aligns a real worker system prompt with the managed bot-
   const botBin = join(root, 'bot-bin'); mkdirSync(botBin);
   writeFileSync(join(botBin, 'lark-cli'), '#!/usr/bin/env node\n' + fakeLarkHelpScript(), { mode: 0o755 });
   writeFileSync(fakeCli, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 fs.writeFileSync(${JSON.stringify(output + '.tmp')}, JSON.stringify({prompt:process.env.BOTMUX_APPEND_SYSTEM_PROMPT}));
 fs.renameSync(${JSON.stringify(output + '.tmp')}, ${JSON.stringify(output)});
@@ -205,6 +208,7 @@ it.skipIf(!canSandbox).each([
       + `process.stdout.write(${JSON.stringify(name)}+'|'+process.env.LARKSUITE_CLI_APP_ID);\n`, { mode: 0o755 });
   }
   writeFileSync(fakeCli, `#!${node}
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs'), {spawnSync} = require('node:child_process');
 const run = (bin, args) => { const r = spawnSync(bin, args, {encoding:'utf8'}); return {status:r.status,out:r.stdout,err:r.stderr}; };
 fs.writeFileSync(${JSON.stringify(output + '.tmp')}, JSON.stringify({

@@ -14,23 +14,34 @@ import {
   type MessageResource,
 } from '../im/lark/message-parser.js';
 
+/** Which Lark representation the supplied `initialDetail` was fetched with.
+ *  `'A'` = `userCardContent:false` (default simplified shape, carries root
+ *  `card_link`); `'B'` = `userCardContent:true` (structured user card). */
+export type QuotedDetailFormat = 'A' | 'B';
+
 /** Keep full card JSON on successful lookups. Some merge_forward parents return
  *  Lark 2200 with user_card_content; retry once without that parameter so the
- *  renderer can reach the existing forwarded-tree/card recovery pipeline. */
+ *  renderer can reach the existing forwarded-tree/card recovery pipeline.
+ *  Returns the detail together with the representation that produced it, so the
+ *  merge-forward expander does not re-read the same representation for card_link. */
 export async function getQuotedMessageDetail(
   larkAppId: string,
   messageId: string,
   getMessageDetail: typeof import('../im/lark/client.js').getMessageDetail,
-): Promise<any> {
+): Promise<{ detail: any; format: QuotedDetailFormat }> {
   try {
-    return await getMessageDetail(larkAppId, messageId);
+    // No options → the client defaults to `card_msg_content_type=user_card_content`
+    // (Format B, structured card bodies).
+    const detail = await getMessageDetail(larkAppId, messageId);
+    return { detail, format: 'B' };
   } catch (err) {
     // Only the known provider error gets a representation fallback. Permission,
     // withdrawn-message, rate-limit and transport failures remain failures.
     if (structuredLarkCode(err) !== LARK_CODE_MESSAGE_INTERNAL_ERROR) throw err;
     // 2200 describes a representation failure, not one message type. Standalone
     // cards can also degrade to a placeholder; the fallback is attempted once.
-    return getMessageDetail(larkAppId, messageId, { userCardContent: false });
+    const detail = await getMessageDetail(larkAppId, messageId, { userCardContent: false });
+    return { detail, format: 'A' };
   }
 }
 
@@ -43,6 +54,7 @@ export type ExpandMergeForwardFn = (
   parsed: LarkMessage,
   numberer: ReturnType<typeof createImgNumberer>,
   initialDetail?: { items?: any[] },
+  initialDetailFormat?: QuotedDetailFormat,
 ) => Promise<{ extraResources: MessageResource[] }>;
 
 /** Subset of resolveMergedCardContent used here (dependency-injected so tests
@@ -82,6 +94,7 @@ export async function renderQuotedMessage(
   resolveMergedCard?: ResolveMergedCardFn,
   initialDetail?: { items?: any[] },
   deliveryStore = new ReplyDeliveryStore(config.session.dataDir),
+  initialDetailFormat?: QuotedDetailFormat,
 ): Promise<RenderedQuotedMessage> {
   const numberer = createImgNumberer();
   // Order: extractResources first so top-level keys get their numbers, then
@@ -99,7 +112,9 @@ export async function renderQuotedMessage(
   }
   const evidence = { ...(delivery ? { delivery } : {}), ...(deliveryError ? { deliveryError } : {}) };
   if (parsed.msgType === 'merge_forward') {
-    const { extraResources } = await expandMergeForward(larkAppId, parsed.messageId, parsed, numberer, initialDetail);
+    const { extraResources } = await expandMergeForward(
+      larkAppId, parsed.messageId, parsed, numberer, initialDetail, initialDetailFormat,
+    );
     resources.push(...extraResources);
   }
   // Interactive cards: union both im.message.get representations so the quoted

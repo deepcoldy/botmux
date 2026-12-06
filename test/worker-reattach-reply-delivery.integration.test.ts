@@ -8,6 +8,7 @@ import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import { killWorkerTmuxSession, workerTmuxArgs } from './helpers/worker-tmux-session.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
+import { FAKE_PI_SUBMIT_READY_EMIT } from './helpers/fake-pi-submit-ready.js';
 
 const runnable = process.platform === 'linux' && probeTmuxFunctional().ok;
 const WAIT_MS = 60_000;
@@ -27,6 +28,7 @@ it.skipIf(!runnable).each([
   const output = join(root, 'spawns.jsonl');
   const fakeCli = join(root, 'fake-pi');
   writeFileSync(fakeCli, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 fs.appendFileSync(${JSON.stringify(output)}, JSON.stringify({pid:process.pid,snapshot:process.env.BOTMUX_REPLY_DELIVERY ?? null})+'\\n');
 process.stdout.write('Ready\\n');

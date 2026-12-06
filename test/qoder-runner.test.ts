@@ -186,6 +186,9 @@ rl.on('line', async (line) => {
       const p = activePrompt;
       activePrompt = null;
       clearTimeout(p.timer);
+      if (p.emitLateOnCancel) {
+        update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '取消后晚到的泄露思考。' } });
+      }
       send({ id: p.id, result: { stopReason: 'cancelled' } });
     }
     return;
@@ -278,6 +281,60 @@ rl.on('line', async (line) => {
     if (text === '/compact') {
       update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'compacted:ok' } });
       send({ id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+
+    if (text === 'cot-rich') {
+      update({ sessionUpdate: 'agent_thought_chunk', messageId: 'm1', content: { type: 'text', text: '先检查' } });
+      update({ sessionUpdate: 'agent_thought_chunk', messageId: 'm1', content: { type: 'text', text: '代码差异。' } });
+      update({ sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: '准备修改文件。' } });
+      update({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-edit-1',
+        title: 'Edit',
+        kind: 'edit',
+        status: 'in_progress',
+        _meta: { qoder: { toolName: 'edit_file' } },
+        rawInput: { file_path: 'src/app.ts', old_str: 'a', new_str: 'b' },
+      });
+      update({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-edit-1',
+        status: 'completed',
+        content: [{ type: 'diff', path: 'src/app.ts', oldText: 'const x = 1;\\n', newText: 'const x = 2;\\n' }],
+      });
+      update({
+        sessionUpdate: 'plan',
+        entries: [
+          { content: '修改代码', status: 'completed' },
+          { content: '运行验证', status: 'in_progress' },
+        ],
+      });
+      update({ sessionUpdate: 'agent_thought_chunk', messageId: 'm2', content: { type: 'text', text: '全部验证通过' } });
+      update({ sessionUpdate: 'agent_message_chunk', messageId: 'm2', content: { type: 'text', text: '最终答复：修改已完成。' } });
+      send({ id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+
+    if (text === 'hang-with-cot') {
+      update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '挂起前的思考。' } });
+      update({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-hang',
+        title: 'Run shell',
+        kind: 'execute',
+        status: 'in_progress',
+        _meta: { qoder: { toolName: 'bash' } },
+        rawInput: { command: 'sleep 30' },
+      });
+      update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '未到边界的尾部思考' } });
+      const timer = setTimeout(() => {
+        if (activePrompt && activePrompt.id === id) {
+          activePrompt = null;
+          send({ id, result: { stopReason: 'end_turn' } });
+        }
+      }, 30_000);
+      activePrompt = { id, timer, emitLateOnCancel: true };
       return;
     }
 
@@ -737,5 +794,165 @@ describe('qoder-runner', () => {
     const spawns = readLog(r.h.log).filter(e => e.type === 'spawn');
     expect(spawns).toHaveLength(1);
     expect(spawns[0].args).toContain('--append-system-prompt=- leading dash\n--model fake');
+  });
+
+  it('streams structured cot markers for thinking, interim text, _meta toolName, diff, and plan strictly before final without leaking final reply', async () => {
+    const r = startRunner();
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+
+    r.sendFrame({ type: 'prompt', text: 'cot-rich', turnId: 'turn-cot', dispatchAttempt: 2 });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-cot'));
+
+    const allMarkers = parseOsc777Markers(r.h.stdout);
+    const finalIdx = allMarkers.findIndex(m => m.kind === 'final' && m.payload.turnId === 'turn-cot');
+    const cotMarkers = allMarkers.filter(m => m.kind === 'cot');
+    expect(cotMarkers.length).toBeGreaterThan(0);
+    expect(allMarkers.findLastIndex(m => m.kind === 'cot')).toBeLessThan(finalIdx);
+    for (const marker of cotMarkers) {
+      expect(marker.payload.turnId).toBe('turn-cot');
+      expect(marker.payload.dispatchAttempt).toBe(2);
+    }
+
+    const entries = cotMarkers.flatMap(m => m.payload.entries);
+    expect(entries).toEqual([
+      { kind: 'thinking', text: '先检查代码差异。' },
+      { kind: 'text', text: '准备修改文件。' },
+      {
+        kind: 'tool_call',
+        id: 'tc-edit-1',
+        name: 'edit_file',
+        args: '{"file_path":"src/app.ts","old_str":"a","new_str":"b"}',
+        subject: 'src/app.ts',
+      },
+      { kind: 'tool_result', id: 'tc-edit-1', result: 'edit src/app.ts (+1/-1)' },
+      { kind: 'thinking', text: '计划进度：\n- [x] 修改代码\n- [~] 运行验证' },
+      { kind: 'thinking', text: '全部验证通过' },
+    ]);
+    expect(allMarkers[finalIdx]?.payload).toMatchObject({
+      content: '最终答复：修改已完成。',
+      turnId: 'turn-cot',
+      dispatchAttempt: 2,
+    });
+    expect(JSON.stringify(entries)).not.toContain('最终答复：修改已完成。');
+  });
+
+  it('fences CoT on interrupt/cancel (blocking trailing flush and late chunks) and recovers cleanly on the next turn', async () => {
+    const r = startRunner();
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+
+    r.sendFrame({ type: 'prompt', text: 'hang-with-cot', turnId: 'turn-cancel-cot', dispatchAttempt: 1 });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(
+      m => m.kind === 'cot' && m.payload.entries?.some((e: Record<string, unknown>) => e.kind === 'tool_call' && e.id === 'tc-hang'),
+    ));
+
+    r.sendFrame({ type: 'interrupt' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(
+      m => m.kind === 'final' && m.payload.turnId === 'turn-cancel-cot' && m.payload.errorCode === 'cancelled',
+    ));
+
+    const cancelledCotEntries = parseOsc777Markers(r.h.stdout)
+      .filter(m => m.kind === 'cot' && m.payload.turnId === 'turn-cancel-cot')
+      .flatMap(m => m.payload.entries as Array<Record<string, unknown>>);
+    expect(cancelledCotEntries.some(e => e.kind === 'thinking' && e.text === '挂起前的思考。')).toBe(true);
+    expect(cancelledCotEntries.some(e => e.kind === 'tool_call' && e.id === 'tc-hang' && e.name === 'bash')).toBe(true);
+    expect(cancelledCotEntries.some(e => e.kind === 'tool_result' && e.id === 'tc-hang')).toBe(false);
+    // Exact-entry negatives miss the collector coalescing a held tail with a
+    // late chunk into one merged entry; assert the forbidden boundary text is
+    // absent from the whole wire payload of the cancelled turn.
+    const cancelledCotWire = JSON.stringify(cancelledCotEntries);
+    expect(cancelledCotWire).not.toContain('未到边界的尾部思考');
+    expect(cancelledCotWire).not.toContain('取消后晚到的泄露思考');
+
+    // Follow-up turn starts a fresh generation via beginTurn() and streams CoT cleanly.
+    r.sendFrame({ type: 'prompt', text: 'cot-rich', turnId: 'turn-after-cancel-cot', dispatchAttempt: 1 });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(
+      m => m.kind === 'final' && m.payload.turnId === 'turn-after-cancel-cot',
+    ));
+    const nextCotEntries = parseOsc777Markers(r.h.stdout)
+      .filter(m => m.kind === 'cot' && m.payload.turnId === 'turn-after-cancel-cot')
+      .flatMap(m => m.payload.entries as Array<Record<string, unknown>>);
+    expect(nextCotEntries.some(e => e.kind === 'tool_call' && e.id === 'tc-edit-1')).toBe(true);
+    expect(nextCotEntries.some(e => e.kind === 'tool_result' && e.result === 'edit src/app.ts (+1/-1)')).toBe(true);
+  });
+
+  it('fences CoT on turn_budget_exhausted without flushing unclosed tool results or buffered thoughts', async () => {
+    // A 2s budget (instead of 150ms) lets the fixture's immediate CoT updates
+    // land before the budget fires; the positive wait below proves CoT existed
+    // so the negative assertions cannot pass on a turn that produced nothing.
+    const r = startRunner(['--turn-timeout-ms', '2000']);
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+
+    r.sendFrame({ type: 'prompt', text: 'hang-with-cot', turnId: 'turn-budget-cot', dispatchAttempt: 1 });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(
+      m => m.kind === 'cot' && m.payload.turnId === 'turn-budget-cot'
+        && m.payload.entries?.some((e: Record<string, unknown>) => e.kind === 'tool_call' && e.id === 'tc-hang'),
+    ));
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(
+      m => m.kind === 'final' && m.payload.turnId === 'turn-budget-cot' && m.payload.errorCode === 'turn_budget_exhausted',
+    ));
+
+    const budgetCotEntries = parseOsc777Markers(r.h.stdout)
+      .filter(m => m.kind === 'cot' && m.payload.turnId === 'turn-budget-cot')
+      .flatMap(m => m.payload.entries as Array<Record<string, unknown>>);
+    expect(budgetCotEntries.some(e => e.kind === 'tool_result' && e.id === 'tc-hang')).toBe(false);
+    // Substring check also catches a buffered tail coalesced into a flush entry.
+    expect(JSON.stringify(budgetCotEntries)).not.toContain('未到边界的尾部思考');
+  });
+
+  it('keeps CoT clean across /compact and rejects frames with present-but-invalid identity fail-closed', async () => {
+    const r = startRunner();
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+
+    // Run a CoT-rich turn, then /compact; the compact turn carries no CoT.
+    r.sendFrame({ type: 'prompt', text: 'cot-rich', turnId: 'turn-before-compact', dispatchAttempt: 1 });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(
+      m => m.kind === 'final' && m.payload.turnId === 'turn-before-compact',
+    ));
+
+    r.sendFrame({ type: 'compact', turnId: 'compact-1' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(
+      m => m.kind === 'final' && m.payload.turnId === 'compact-1',
+    ));
+    const compactCot = parseOsc777Markers(r.h.stdout)
+      .filter(m => m.kind === 'cot' && m.payload.turnId === 'compact-1');
+    expect(compactCot).toHaveLength(0);
+
+    const finalsBeforeMalformed = parseOsc777Markers(r.h.stdout).filter(m => m.kind === 'final').length;
+
+    // Present-but-invalid identity is a protocol violation: the whole frame is
+    // rejected at the frame boundary (no queued turn, no CoT/final) instead of
+    // stripping the identity and letting the worker attribute identity-less
+    // markers to the active legitimate turn. The frames isolate each guard so
+    // either validator can be mutation-killed independently: the first has a
+    // blank turnId with a VALID attempt (only the turnId guard fires), the
+    // second has a valid turnId with a negative attempt (only the attempt
+    // guard), and the third has a valid primary turnId but a blank reply alias
+    // (every present identity key is validated before primary-first selection).
+    r.sendFrame({ type: 'prompt', text: 'cot-rich', turnId: '   ', dispatchAttempt: 1 });
+    r.sendFrame({ type: 'prompt', text: 'cot-rich', turnId: 'turn-bad-attempt', dispatchAttempt: -1 });
+    r.sendFrame({ type: 'prompt', text: 'cot-rich', turnId: 'turn-primary-ok', replyTurnId: '   ' });
+    await waitFor(() => {
+      const diagnostics = r.h.stdout.match(/\[Qoder CLI\] invalid input frame/g);
+      return (diagnostics?.length ?? 0) >= 3;
+    });
+    // Give a wrongly-queued turn time to emit markers if the guard is absent.
+    await new Promise(resolve => setTimeout(resolve, 600));
+
+    const markersAfterMalformed = parseOsc777Markers(r.h.stdout);
+    expect(markersAfterMalformed.filter(m => m.kind === 'final')).toHaveLength(finalsBeforeMalformed);
+    expect(markersAfterMalformed.some(m => m.kind === 'cot' && m.payload.turnId === undefined)).toBe(false);
+    expect(markersAfterMalformed.some(m => m.kind === 'final' && m.payload.turnId === undefined)).toBe(false);
+
+    // The runner stays healthy after rejecting malformed frames: a valid turn
+    // streams CoT and settles with its identity intact.
+    r.sendFrame({ type: 'prompt', text: 'cot-rich', turnId: 'turn-after-malformed', dispatchAttempt: 1 });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(
+      m => m.kind === 'final' && m.payload.turnId === 'turn-after-malformed',
+    ));
+    const recoveryCot = parseOsc777Markers(r.h.stdout)
+      .filter(m => m.kind === 'cot' && m.payload.turnId === 'turn-after-malformed')
+      .flatMap(m => m.payload.entries as Array<Record<string, unknown>>);
+    expect(recoveryCot.some(e => e.kind === 'tool_call' && e.id === 'tc-edit-1')).toBe(true);
+    expect(recoveryCot.some(e => e.kind === 'tool_result' && e.result === 'edit src/app.ts (+1/-1)')).toBe(true);
   });
 });

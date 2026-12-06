@@ -40,13 +40,14 @@
 
 ## 适配器支持与转写采集矩阵
 
-零注入依赖底层 CLI 的最终回复兜底采集通道（结构化转写桥）：
+零注入依赖底层 CLI 的最终回复兜底采集通道（结构化转写桥，或常驻 Runner 的 OSC 控制通道）：
 
 | CLI / Agent | 采集机制 | 限制与注意事项 |
 |-------------|----------|---------------|
 | `claude-code` | 原生转写回传 | 普通 spawn 与零注入均始终启用 |
 | `codex` / `traex` | 转写采集 / RPC 输入 | 均支持，本地后端（PTY、tmux） |
 | `coco` / `hermes` / `mtr` / `pi` / `oh-my-pi` / `ebsd` / `grok` | 转写采集 | 本地后端完整支持 |
+| `qodercli` | 常驻 ACP Runner 的 OSC 777 `final` 控制通道 | 零注入与 `replyDelivery: "transcript"` 均支持；oncall 目录 bind 与 scratch 全根 COW 下终态都经 Runner OSC 通道交付，不依赖宿主转写文件；支持 PTY / tmux / zmx 本地后端，远端后端不支持零注入 |
 | `cursor` | 转写采集（`~/.cursor`） | 在 oncall 沙箱中以目录级 bind 直挂宿主真实路径；全根 COW 的 `sandbox: "scratch"` 暂不支持（结构化桥读不到 merged 视图） |
 | `antigravity` | 转写采集（`~/.gemini`） | 仅在零注入下启用转写采集；静默终态需经视口确认，暂不支持 `zmx` 后端及 `sandbox: "scratch"` |
 

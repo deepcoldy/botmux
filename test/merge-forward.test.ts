@@ -174,7 +174,8 @@ describe('expandMergeForward: interactive cards via parent userCardContent', () 
 
   // We try userCardContent:true on the parent first. When it works (some
   // merge_forward shapes), interactive children already carry real v2 bodies
-  // and no per-sub refetch is needed — so this path stays a single API call.
+  // and no per-sub refetch is needed. A second read of the SAME parent with
+  // userCardContent:false supplies the card_link that only Format A carries.
   it('passes userCardContent:true on the parent call and surfaces real card bodies', async () => {
     getMessageDetailMock.mockResolvedValueOnce({
       items: [
@@ -187,6 +188,7 @@ describe('expandMergeForward: interactive cards via parent userCardContent', () 
           }) } },
       ],
     });
+    getMessageDetailMock.mockResolvedValueOnce({ items: [] }); // Format A read: no card_link
 
     const parsed = fakeParsed();
     await expandMergeForward('app_test', 'om_root', parsed);
@@ -194,13 +196,15 @@ describe('expandMergeForward: interactive cards via parent userCardContent', () 
     expect(parsed.content).toContain('真实卡片内容');
     expect(parsed.content).not.toContain('请升级至最新版本客户端');
 
-    expect(getMessageDetailMock).toHaveBeenCalledTimes(1);
-    expect(getMessageDetailMock).toHaveBeenCalledWith('app_test', 'om_root', { userCardContent: true });
+    expect(getMessageDetailMock).toHaveBeenCalledTimes(2);
+    expect(getMessageDetailMock).toHaveBeenNthCalledWith(1, 'app_test', 'om_root', { userCardContent: true });
+    expect(getMessageDetailMock).toHaveBeenNthCalledWith(2, 'app_test', 'om_root', { userCardContent: false });
   });
 
-  // When the parent userCardContent:true 500s (still common — Lark code 2200),
-  // we fall back to userCardContent:false, which returns rich reply cards as a
-  // bare "请升级…" placeholder. We then PER-SUB refetch each degraded card with
+  // Historical compatibility: when the parent userCardContent:true fails (older
+  // deployments returned 500 / Lark code 2200), we fall back to
+  // userCardContent:false, which returns rich reply cards as a bare "请升级…"
+  // placeholder. We then PER-SUB refetch each degraded card with
   // userCardContent:true on its own message_id to recover the real v2 body.
   it('recovers a degraded sub-card via per-sub refetch (same-tenant)', async () => {
     getMessageDetailMock.mockRejectedValueOnce(new Error('Request failed with status code 500')); // parent true → 500
@@ -261,6 +265,214 @@ describe('expandMergeForward: interactive cards via parent userCardContent', () 
 
     expect(getMessageDetailMock).toHaveBeenCalledTimes(3);
     expect(getMessageDetailMock).toHaveBeenNthCalledWith(3, 'app_test', 'om_card', { userCardContent: true });
+  });
+});
+
+describe('expandMergeForward: card_link from the second parent representation', () => {
+  beforeEach(() => getMessageDetailMock.mockReset());
+
+  function formatAArticleCard(messageId: string, url: string) {
+    return {
+      message_id: messageId, upper_message_id: 'om_root', msg_type: 'interactive',
+      sender: { id: 'ou_alice', sender_type: 'user' },
+      body: { content: JSON.stringify({
+        title: '示例文章标题',
+        card_link: { url, android_url: '', ios_url: '', pc_url: '' },
+        elements: [],
+      }) },
+    };
+  }
+
+  function formatBArticleCard(messageId: string, bodyText: string, imageKey?: string) {
+    return {
+      message_id: messageId, upper_message_id: 'om_root', msg_type: 'interactive',
+      sender: { id: 'ou_alice', sender_type: 'user' },
+      body: { content: JSON.stringify({
+        config: {},
+        elements: [{
+          tag: 'div', text: { tag: 'lark_md', content: bodyText },
+          ...(imageKey ? { extra: { tag: 'img', img_key: imageKey, alt: { tag: 'plain_text', content: bodyText } } } : {}),
+        }],
+        header: { title: { tag: 'plain_text', content: '示例文章标题' } },
+      }) },
+    };
+  }
+
+  it('merges a matching child card_link into the cloned Format B body (nested forward)', async () => {
+    const url = 'https://example.invalid/article/1?app=synthetic&tt_from=synthetic';
+    const nestedCard = formatBArticleCard('om_card', '文章导语', 'img_synthetic');
+    nestedCard.upper_message_id = 'om_nested';
+    getMessageDetailMock.mockResolvedValueOnce({ // parent true → nested B tree
+      items: [
+        { message_id: 'om_nested', upper_message_id: 'om_root', msg_type: 'merge_forward',
+          sender: { id: 'ou_bob', sender_type: 'user' }, body: { content: '{}' } },
+        nestedCard,
+      ],
+    });
+    const formatA = formatAArticleCard('om_card', url);
+    formatA.upper_message_id = 'om_nested';
+    getMessageDetailMock.mockResolvedValueOnce({ items: [formatA] }); // parent false → card_link
+
+    const parsed = fakeParsed();
+    const { extraResources } = await expandMergeForward('app_test', 'om_root', parsed);
+
+    expect(parsed.content).toContain(`[卡片链接: ${url}]`);
+    expect(parsed.content).toContain('文章导语');
+    expect(parsed.content).toContain('[图片 1: 文章导语]');
+    expect(extraResources.map(r => r.key)).toContain('img_synthetic');
+    expect(getMessageDetailMock).toHaveBeenCalledTimes(2);
+    expect(getMessageDetailMock.mock.calls.map(c => c[2]?.userCardContent)).toEqual([true, false]);
+  });
+
+  it.each([
+    ['an empty object', {}],
+    ['all-empty endpoint fields', { url: '', pc_url: '', android_url: '', ios_url: '' }],
+    ['a malformed non-object value', 'not-a-link'],
+  ])('reads the Format A parent when Format B only has %s', async (_label, placeholder) => {
+    const url = 'https://example.invalid/article/empty-b?app=synthetic';
+    const b = formatBArticleCard('om_card', '文章导语', 'img_synthetic');
+    const bCard = JSON.parse(b.body.content);
+    bCard.card_link = placeholder;
+    b.body.content = JSON.stringify(bCard);
+    getMessageDetailMock.mockResolvedValueOnce({ items: [b] });
+    getMessageDetailMock.mockResolvedValueOnce({ items: [formatAArticleCard('om_card', url)] });
+
+    const parsed = fakeParsed();
+    const { extraResources } = await expandMergeForward('app_test', 'om_root', parsed);
+
+    expect(parsed.content).toContain(`[卡片链接: ${url}]`);
+    expect(parsed.content).toContain('文章导语');
+    expect(parsed.content).toContain('[图片 1: 文章导语]');
+    expect(extraResources.map(r => r.key)).toContain('img_synthetic');
+    expect(getMessageDetailMock).toHaveBeenCalledTimes(2);
+    expect(getMessageDetailMock.mock.calls.map(c => c[2]?.userCardContent)).toEqual([true, false]);
+  });
+
+  it('keeps a valid Format B card_link instead of overwriting it with the A link', async () => {
+    const bUrl = 'https://example.invalid/article/b-card';
+    const b = formatBArticleCard('om_card', '文章导语');
+    const bCard = JSON.parse(b.body.content);
+    bCard.card_link = { url: bUrl, pc_url: '', android_url: '', ios_url: '' };
+    b.body.content = JSON.stringify(bCard);
+    getMessageDetailMock.mockResolvedValueOnce({ items: [b] });
+
+    const parsed = fakeParsed();
+    await expandMergeForward('app_test', 'om_root', parsed);
+
+    expect(parsed.content).toContain(`[卡片链接: ${bUrl}]`);
+    expect(parsed.content).not.toContain('example.invalid/article/a-card');
+    // B already carries a usable card_link, so the A representation is not read.
+    expect(getMessageDetailMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the Format B body when the Format A parent read fails', async () => {
+    getMessageDetailMock.mockResolvedValueOnce({
+      items: [formatBArticleCard('om_card', '文章导语')],
+    });
+    getMessageDetailMock.mockRejectedValueOnce(new Error('lark 230002 not in chat'));
+
+    const parsed = fakeParsed();
+    await expandMergeForward('app_test', 'om_root', parsed);
+
+    expect(parsed.content).toContain('文章导语');
+    expect(parsed.content).not.toContain('[卡片链接:');
+  });
+
+  it('does not add a parent read for a text-only forward', async () => {
+    getMessageDetailMock.mockResolvedValueOnce({
+      items: [
+        { message_id: 'om_a', upper_message_id: 'om_root', msg_type: 'text',
+          sender: { id: 'ou_alice', sender_type: 'user' },
+          body: { content: JSON.stringify({ text: 'hi' }) } },
+      ],
+    });
+
+    const parsed = fakeParsed();
+    await expandMergeForward('app_test', 'om_root', parsed);
+
+    expect(parsed.content).toContain('<msg from="A">hi</msg>');
+    expect(getMessageDetailMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves an existing card_link when per-sub recovery replaces the body', async () => {
+    const url = 'https://example.invalid/article/2?id=3';
+    getMessageDetailMock.mockRejectedValueOnce(new Error('Request failed with status code 500')); // parent true
+    getMessageDetailMock.mockResolvedValueOnce({ // parent false → A shell WITH card_link
+      items: [{
+        message_id: 'om_card', upper_message_id: 'om_root', msg_type: 'interactive',
+        sender: { id: 'ou_alice', sender_type: 'user' },
+        body: { content: JSON.stringify({
+          title: '示例文章标题',
+          card_link: { url, android_url: '', ios_url: '', pc_url: '' },
+          elements: [[{ tag: 'text', text: '请升级至最新版本客户端，以查看内容' }]],
+        }) },
+      }],
+    });
+    getMessageDetailMock.mockResolvedValueOnce({ // per-sub recovery → real B body, no card_link
+      items: [{ message_id: 'om_card', msg_type: 'interactive',
+        body: { content: JSON.stringify({
+          schema: '2.0', body: { elements: [{ tag: 'div', text: { content: '真实卡片内容' } }] },
+        }) } }],
+    });
+
+    const parsed = fakeParsed();
+    await expandMergeForward('app_test', 'om_root', parsed);
+
+    expect(parsed.content).toContain('真实卡片内容');
+    expect(parsed.content).toContain(`[卡片链接: ${url}]`);
+    // No extra Format A read: the false fallback already was Format A.
+    expect(getMessageDetailMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not mutate an initialDetail supplied by the caller', async () => {
+    const url = 'https://example.invalid/article/3?id=4';
+    const initialDetail = { items: [
+      { message_id: 'om_root', upper_message_id: '', msg_type: 'merge_forward', body: { content: '{}' } },
+      formatBArticleCard('om_card', '文章导语'),
+    ] };
+    const before = JSON.parse(JSON.stringify(initialDetail));
+    getMessageDetailMock.mockResolvedValueOnce({ items: [formatAArticleCard('om_card', url)] });
+
+    const parsed = fakeParsed();
+    await expandMergeForward('app_test', 'om_root', parsed, undefined, initialDetail);
+
+    expect(parsed.content).toContain(`[卡片链接: ${url}]`);
+    expect(parsed.content).toContain('文章导语');
+    expect(initialDetail).toEqual(before);
+    expect(getMessageDetailMock).toHaveBeenCalledTimes(1);
+    expect(getMessageDetailMock).toHaveBeenCalledWith('app_test', 'om_root', { userCardContent: false });
+  });
+
+  it('adopts a Format A initialDetail via provenance without a duplicate parent read', async () => {
+    // Mirrors the `botmux quoted` true→false fallback: the caller already holds
+    // the Format A parent, whose degraded sub-card has no card_link. The
+    // expander must trust the 'A' provenance (no second root false read) and
+    // still recover the degraded leaf via its own message_id fetch.
+    const initialDetail = { items: [
+      { message_id: 'om_root', upper_message_id: '', msg_type: 'merge_forward', body: { content: '{}' } },
+      { message_id: 'om_card', upper_message_id: 'om_root', msg_type: 'interactive',
+        sender: { id: 'ou_alice', sender_type: 'user' },
+        body: { content: JSON.stringify({
+          title: '示例文章标题',
+          elements: [[{ tag: 'text', text: '请升级至最新版本客户端，以查看内容' }]],
+        }) } },
+    ] };
+    getMessageDetailMock.mockResolvedValueOnce({ // per-sub leaf recovery → real B body
+      items: [{ message_id: 'om_card', msg_type: 'interactive',
+        body: { content: JSON.stringify({
+          schema: '2.0', body: { elements: [{ tag: 'div', text: { content: 'recovered card body' } }] },
+        }) } }],
+    });
+
+    const parsed = fakeParsed('om_root');
+    await expandMergeForward('app_test', 'om_root', parsed, undefined, initialDetail, 'A');
+
+    expect(parsed.content).toContain('recovered card body');
+    expect(parsed.content).not.toContain('请升级至最新版本客户端');
+    // Only the leaf recovery call: no primary parent fetch and no card_link
+    // complement read of the same Format A representation.
+    expect(getMessageDetailMock).toHaveBeenCalledTimes(1);
+    expect(getMessageDetailMock).toHaveBeenCalledWith('app_test', 'om_card', { userCardContent: true });
   });
 });
 
