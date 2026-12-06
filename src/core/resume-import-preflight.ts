@@ -77,12 +77,27 @@ export function isIsolatedResumeImportTargetUnavailable(input: {
     envSandbox: input.envSandbox,
   };
   const isolatedAtomcodeHome = isolatedAtomcodeHomeForSession(common);
-  if (isolatedAtomcodeHome && atomcodeResumeTargetExists({
-    cliSessionId: input.target.cliSessionId,
-    workingDir: input.target.cwd,
-    dataDir: isolatedAtomcodeHome,
-  }) !== true) {
-    return true;
+  if (isolatedAtomcodeHome) {
+    // Same no-follow chain gate as the Qoder branch and the worker's
+    // secureAtomcodeHome: a symlink/non-directory at <BOT_HOME>/atomcode (or the
+    // assistant owner chain) must fail closed instead of being followed by the
+    // target probe (which only no-follows the sessions/ leaf).
+    const atomChain = buildUntrustedChainForIsolatedDir(
+      resolve(isolatedAtomcodeHome),
+      input.larkAppId,
+      launchFacts.assistantOwnerOpenId,
+      sessionDataDir,
+    );
+    if (!isSafeUntrustedDirChain(atomChain)) {
+      return true;
+    }
+    if (atomcodeResumeTargetExists({
+      cliSessionId: input.target.cliSessionId,
+      workingDir: input.target.cwd,
+      dataDir: isolatedAtomcodeHome,
+    }) !== true) {
+      return true;
+    }
   }
   const isolatedQoderHome = isolatedQoderHomeForSession(common);
   if (isolatedQoderHome) {

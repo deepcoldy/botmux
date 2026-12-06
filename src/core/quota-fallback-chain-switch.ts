@@ -186,6 +186,9 @@ function applyFreshCliLaunch(ds: DaemonSession, snapshot: SessionCliLaunchSnapsh
   s.pendingForkSession = undefined;
   s.pendingSharedResumeImport = undefined;
   s.pendingSharedResumeImportGeneration = undefined;
+  // The pre-import lineage snapshot belongs to the abandoned CLI conversation;
+  // drop it with the intent so a later callback-less fork cannot mis-settle it.
+  s.pendingSharedResumeImportPrevious = undefined;
   s.cliConfigDir = undefined;
   s.codexModelSelection = undefined;
   s.traexAutoModelRuntime = undefined;
@@ -232,7 +235,7 @@ type SwitchOutcome = 'switched' | 'declined' | 'gone' | 'failed';
 const SWITCHED_SESSION_FIELDS = [
   'cliId', 'cliRuntime', 'cliPathOverride', 'cliConfigDir', 'wrapperCli', 'cliLaunchMode', 'agentFrozen',
   'cliLaunchSnapshot', 'model', 'modelBackendVariant', 'reasoningEffort', 'serviceTier', 'quotaFallback', 'cliSessionId',
-  'pendingForkSession', 'pendingSharedResumeImport', 'pendingSharedResumeImportGeneration', 'codexModelSelection', 'traexAutoModelRuntime', 'traexNativeContextReceipt',
+  'pendingForkSession', 'pendingSharedResumeImport', 'pendingSharedResumeImportGeneration', 'pendingSharedResumeImportPrevious', 'codexModelSelection', 'traexAutoModelRuntime', 'traexNativeContextReceipt',
   'terminalEffortPreferenceEdit', 'topicReasoningEffort', 'modelFallback', 'lastFailedTurn',
 ] as const satisfies readonly (keyof Session)[];
 
