@@ -137,9 +137,20 @@ describe('dashboard i18n helpers', () => {
     // and the read-isolation list is the adapter capability flag.
     const replyDeliveryIds = ALL_CLI_IDS.filter((id) => supportsTranscriptReplyDelivery(id));
     const scratchIds = [...SCRATCH_HOST_VIEW_TRANSCRIPT_CLI_IDS];
-    const readIsolationIds = ALL_CLI_IDS.filter(
-      (id) => createCliAdapterSync(id).supportsReadIsolation === true,
-    );
+    // The adapter flag is set for the whole Claude family (claude-code plus the
+    // Seed/Relay Claude forks); the localized hint names that family by its
+    // public id `claude-code`, so map the fork ids to the copy token.
+    const CLAUDE_FAMILY_COPY_TOKEN: Partial<Record<string, string>> = {
+      seed: 'claude-code',
+      relay: 'claude-code',
+    };
+    const readIsolationIds = [
+      ...new Set(
+        ALL_CLI_IDS
+          .filter((id) => createCliAdapterSync(id).supportsReadIsolation === true)
+          .map((id) => CLAUDE_FAMILY_COPY_TOKEN[id] ?? id),
+      ),
+    ];
 
     for (const locale of ['zh', 'en'] as const) {
       const tr = createDashboardTranslator(locale);
