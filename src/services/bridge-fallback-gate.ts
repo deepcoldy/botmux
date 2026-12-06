@@ -775,6 +775,15 @@ export function shouldSuppressBridgeEmit(
   }
   const markersInWindow = inWindow.filter(m => m.replyCardResponseKind === undefined
     || m.replyCardResponseKind === 'final');
+  // Explicit non-final sends (responseKind='progress'/'auxiliary' on non-streaming
+  // bots where replyCardResponseKind is absent) may only dedup an exact copy of
+  // the same text, never cover a different (even shorter) final via length ratio.
+  const explicitNonFinalMarkers = markersInWindow.filter(
+    m => m.responseKind !== undefined && m.responseKind !== 'final',
+  );
+  const legacyOrFinalMarkers = markersInWindow.filter(
+    m => m.responseKind === undefined || m.responseKind === 'final',
+  );
   // A built-in scheduled turn whose final text hasn't been read yet must not be
   // declared "already delivered" on a progress/legacy marker alone: that marker
   // may be a short progress note followed by the real (materially longer)
@@ -816,9 +825,13 @@ export function shouldSuppressBridgeEmit(
   const gatedFinal = visibleFinalText === undefined
     ? undefined
     : stripTrailingBridgeSentinelLine(visibleFinalText);
-  return replyDelivery === 'transcript'
-    ? markerSetDuplicatesFinal(markersInWindow, gatedFinal)
-    : markerSetCoversFinal(markersInWindow, gatedFinal);
+  if (replyDelivery === 'transcript') {
+    return markerSetDuplicatesFinal(markersInWindow, gatedFinal);
+  }
+  return markerSetCoversFinal(legacyOrFinalMarkers, gatedFinal)
+    || (gatedFinal !== undefined
+      && normaliseForFingerprint(gatedFinal).length > 0
+      && markerSetDuplicatesFinal(explicitNonFinalMarkers, gatedFinal));
 }
 
 /** Preserve legacy unclassified deliveries, but never treat an explicitly
