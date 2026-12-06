@@ -274,6 +274,7 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
       locale,
       model,
       reasoningEffort,
+      reasoningEffortOptional,
       disableCliBypass,
       turnTimeoutMs,
       forkSession,
@@ -316,7 +317,10 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
         if (forkSession) args.push('--fork-session');
       }
       if (model?.trim()) args.push('--model', model.trim());
-      if (reasoningEffort) args.push('--effort', reasoningEffort);
+      if (reasoningEffort) {
+        args.push('--effort', reasoningEffort);
+        if (reasoningEffortOptional === true) args.push('--effort-optional');
+      }
       args.push('--permission-mode', disableCliBypass ? 'default' : 'yolo');
       if (turnTimeoutMs && turnTimeoutMs > 0) args.push('--turn-timeout-ms', String(turnTimeoutMs));
       if (promptInjection !== 'none') {

@@ -5604,7 +5604,7 @@ function sessionAgentConfig(
   ds: DaemonSession,
   botCfg: { cliId: CliId; cliRuntime?: CliRuntimeConfig; cliPathOverride?: string; cliConfigDir?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; model?: string; traexAutoModel?: TraexAutoModelConfig; modelBackendVariant?: 'standard' | 'max'; reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'; launchShell?: string; startupCommands?: string[]; env?: Record<string, string>; backendType?: string; riff?: unknown; codexRpcInput?: boolean },
   options: { allowTraexCatalogEmptyReattach?: boolean; reattachLiveBackend?: boolean } = {},
-): { codexProfile?: string; codexProfileHome?: string; cliId: CliId; cliRuntime?: CliRuntimeSnapshot; cliPathOverride?: string; cliConfigDir?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; model?: string; traexAutoModel?: TraexAutoModelConfig; modelBackendVariant?: 'standard' | 'max'; reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'; serviceTier?: CodexServiceTier; launchShell?: string; startupCommands?: string[] } {
+): { codexProfile?: string; codexProfileHome?: string; cliId: CliId; cliRuntime?: CliRuntimeSnapshot; cliPathOverride?: string; cliConfigDir?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; model?: string; traexAutoModel?: TraexAutoModelConfig; modelBackendVariant?: 'standard' | 'max'; reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'; reasoningEffortOptional?: boolean; serviceTier?: CodexServiceTier; launchShell?: string; startupCommands?: string[] } {
   const launchModelChoice = () => {
     const choice = resolveSessionLaunchModelChoice(ds, botCfg);
     // A live persistent pane is only observed, never launched. Preserve the
@@ -5676,7 +5676,7 @@ function sessionAgentConfig(
       reasoningEffort = undefined;
       sessionStore.updateSession(ds.session);
     }
-    return { cliId: selected.cliId, cliRuntime: runtime, cliPathOverride: legacyPath, cliConfigDir: selected.cliConfigDir ?? undefined, wrapperCli, cliLaunchMode, model, traexAutoModel: modelChoice.traexAutoModel, modelBackendVariant, reasoningEffort: resolveSessionLaunchEffort(ds, botCfg, model, reasoningEffort), serviceTier: sessionServiceTier(ds, selected.cliId), launchShell, startupCommands };
+    return { cliId: selected.cliId, cliRuntime: runtime, cliPathOverride: legacyPath, cliConfigDir: selected.cliConfigDir ?? undefined, wrapperCli, cliLaunchMode, model, traexAutoModel: modelChoice.traexAutoModel, modelBackendVariant, reasoningEffort: resolveSessionLaunchEffort(ds, botCfg, model, reasoningEffort), reasoningEffortOptional: selected.cliId === 'qodercli' ? ds.session.modelPin?.effort === undefined : undefined, serviceTier: sessionServiceTier(ds, selected.cliId), launchShell, startupCommands };
   }
   if (groupEffort && !ds.session.reasoningEffort) {
     ds.session.reasoningEffort = groupEffort;
@@ -5824,6 +5824,7 @@ function sessionAgentConfig(
     traexAutoModel: modelChoice.traexAutoModel,
     modelBackendVariant: ds.session.modelBackendVariant,
     reasoningEffort: resolveSessionLaunchEffort(ds, botCfg, model, ds.session.reasoningEffort),
+    reasoningEffortOptional: (ds.session.cliId ?? botCfg.cliId) === 'qodercli' ? ds.session.modelPin?.effort === undefined : undefined,
     serviceTier: sessionServiceTier(ds, ds.session.cliId ?? botCfg.cliId),
     launchShell: botCfg.launchShell,
     startupCommands: botCfg.startupCommands,
@@ -11983,7 +11984,7 @@ export function latestModelForRespawn(
   return model ?? null;
 }
 
-export function latestPinEffortForRespawn(ds: DaemonSession, launchModel?: string): { reasoningEffort?: import('../services/codex-reasoning-effort.js').CodexReasoningEffort | null } {
+export function latestPinEffortForRespawn(ds: DaemonSession, launchModel?: string): { reasoningEffort?: import('../services/codex-reasoning-effort.js').CodexReasoningEffort | null; reasoningEffortOptional?: boolean } {
   const claude = sessionUsesClaudeCode(ds);
   const qoder = (ds.session.cliLaunchSnapshot?.cliId ?? ds.initConfig?.cliId ?? ds.session.cliId) === 'qodercli';
   const fallback = claude ? claudeLaunchEffortFallback(ds) : ds.session.reasoningEffort;
@@ -11992,7 +11993,10 @@ export function latestPinEffortForRespawn(ds: DaemonSession, launchModel?: strin
     const cfg = getBot(ds.larkAppId).config;
     const model = launchModel ?? resolveSessionLaunchModel(ds, cfg);
     const effort = resolveSessionLaunchEffort(ds, cfg, model, fallback);
-    return { reasoningEffort: effort ?? null };
+    return {
+      reasoningEffort: effort ?? null,
+      ...(qoder ? { reasoningEffortOptional: !(ds.session.modelPin && ds.session.modelPin.effort !== undefined) } : {}),
+    };
   } catch { return {}; } // deregistered bot: keep the worker's existing snapshot
 }
 
@@ -20574,7 +20578,17 @@ export function updateQoderConfig(
           if (msg.status === 'applied') ds.activeModel = resolved;
           if (patch.model && ds.session.modelPin && ds.session.modelPin.model !== resolved) {
             ds.session.modelPin = { ...ds.session.modelPin, model: resolved };
-            try { sessionStore.updateSession(ds.session, { modelPinWrite: true }); } catch { /* ignore */ }
+            try { sessionStore.updateSession(ds.session, { modelPinWrite: true }); }
+            catch {
+              // updateSession already restored the in-memory row from SQLite.
+              // Do not acknowledge a canonical alias whose durable pin write failed.
+              return finish({
+                status: 'error', reason: 'model_pin_persist_failed',
+                model: resolved, reasoningEffort: msg.reasoningEffort,
+                observedModel: msg.observedModel ?? resolved,
+                observedReasoningEffort: msg.observedReasoningEffort ?? msg.reasoningEffort,
+              });
+            }
           }
         }
         if (msg.reasoningEffort === null) {

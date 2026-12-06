@@ -42,6 +42,7 @@ import { ProgramStatusFramingStream, type ProgramStatusEvent } from '../src/util
 import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { QoderAcpSession } from '../src/services/qoder-acp.js';
+import { applyWorkerLaunchModel } from '../src/core/worker-launch-model.js';
 
 const FAKE_QODER_LIVE_ACP = `
 import { appendFileSync } from 'node:fs';
@@ -973,6 +974,186 @@ describe('qoder-runner live effort & config framed commands', () => {
     expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'after-supersede')?.payload.content)
       .toBe('reply:after-supersede|model=ultimate|effort=medium');
   });
+  it('does not release a superseding effort on a rolled-back model', async () => {
+    const fixture = createFakeQoderFixture();
+    const scriptPath = join(fixture.root, 'fake-qoder-live-acp.mjs');
+    const original = readFileSync(scriptPath, 'utf8');
+    const needle = "    model = params.modelId;\n    effort = MODELS[model].defaultEffort;";
+    const patched = original.replace(needle, "    if (model === 'ultimate' && params.modelId === 'byok/custom-fast') {\n      setTimeout(() => { model = params.modelId; effort = MODELS[model].defaultEffort; emitConfigUpdate(); send({ id, result: {} }); }, 150);\n      return;\n    }\n    model = params.modelId;\n    effort = MODELS[model].defaultEffort;");
+    expect(patched).not.toBe(original);
+    writeFileSync(scriptPath, patched);
+    const r = startRunner(['--model', 'ultimate', '--effort', 'high'], fixture);
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'prompt', text: 'warm-up', turnId: 'warm-up' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'warm-up'));
+    await waitFor(() => parseOsc7501Events(r.h.stdout).filter(e => e.state === 'idle').length >= 2);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    r.sendFrame({ type: 'prompt', text: 'slow-turn', turnId: 'slow-model-supersede' });
+    await waitFor(() => r.h.stdout.includes('working...'));
+    r.sendFrame({ type: 'config', requestId: 'apply-bad-model', model: 'byok/custom-fast', effort: 'high' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'slow-model-supersede'));
+    await waitFor(() => readLog(r.h.log).some(e => e.type === 'rpc' && e.msg.method === 'session/set_model'));
+    r.sendFrame({ type: 'effort', requestId: 'superseding-low', effort: 'low' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => (m.kind === 'config_result' || m.kind === 'effort_result') && m.payload.requestId === 'superseding-low'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => (m.kind === 'config_result' || m.kind === 'effort_result') && m.payload.requestId === 'superseding-low')?.payload.status)
+      .not.toBe('applied');
+    r.sendFrame({ type: 'prompt', text: 'after-model-supersede', turnId: 'after-model-supersede' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'after-model-supersede'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'after-model-supersede')?.payload.content)
+      .toBe('reply:after-model-supersede|model=ultimate|effort=high');
+  });
+
+  it('cancels a delayed cold open and does not apply the requested effort afterward', async () => {
+    const fixture = createFakeQoderFixture();
+    const scriptPath = join(fixture.root, 'fake-qoder-live-acp.mjs');
+    const original = readFileSync(scriptPath, 'utf8');
+    const needle = "  if (method === 'session/new') {\n    send({ id, result: envelope() });\n    return;\n  }";
+    const patched = original.replace(needle, "  if (method === 'session/new') {\n    setTimeout(() => send({ id, result: envelope() }), 200);\n    return;\n  }");
+    expect(patched).not.toBe(original);
+    writeFileSync(scriptPath, patched);
+    const r = startRunner([], fixture);
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'effort', requestId: 'cancel-before-open', effort: 'low', awaitApply: true });
+    await waitFor(() => readLog(r.h.log).some(e => e.type === 'rpc' && e.msg.method === 'session/new'));
+    r.sendFrame({ type: 'cancel_config', requestId: 'cancel-before-open' });
+    r.sendFrame({ type: 'prompt', text: 'after-cancel-open', turnId: 'after-cancel-open' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'after-cancel-open'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'after-cancel-open')?.payload.content)
+      .toBe('reply:after-cancel-open|model=ultimate|effort=xhigh');
+  });
+
+  it('reports an explicit startup effort rejection instead of silently using the model default', async () => {
+    const r = startRunner(['--model', 'byok/custom-fast', '--effort', 'high']);
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'prompt', text: 'explicit-startup-effort', turnId: 'explicit-startup-effort' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'explicit-startup-effort'));
+    const markers = parseOsc777Markers(r.h.stdout);
+    expect(markers.some(m => m.kind === 'effort_rejected' && m.payload.effort === 'high')).toBe(true);
+    expect(markers.some(m => m.kind === 'final' && m.payload.turnId === 'explicit-startup-effort' && m.payload.errorCode === 'execution_failed')).toBe(true);
+  });
+
+  it('allows an explicitly optional inherited effort to be omitted on startup', async () => {
+    const r = startRunner(['--model', 'byok/custom-fast', '--effort', 'high', '--effort-optional']);
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'prompt', text: 'optional-startup-effort', turnId: 'optional-startup-effort' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'optional-startup-effort'));
+    expect(parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_rejected')).toBe(false);
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'optional-startup-effort')?.payload.content)
+      .toBe('reply:optional-startup-effort|model=byok/custom-fast|effort=null');
+  });
+  it('reconciles an RPC-cancelled effort with the native state before reconnecting', async () => {
+    const fixture = createFakeQoderFixture();
+    const scriptPath = join(fixture.root, 'fake-qoder-live-acp.mjs');
+    const original = readFileSync(scriptPath, 'utf8');
+    const needle = "      effort = params.value;\n    }\n    emitConfigUpdate();";
+    const patched = original.replace(needle, "      effort = params.value;\n      if (params.value === 'low') {\n        emitConfigUpdate();\n        setTimeout(() => send({ id, result: { configOptions: buildConfigOptions() } }), 150);\n        return;\n      }\n    }\n    emitConfigUpdate();");
+    expect(patched).not.toBe(original);
+    writeFileSync(scriptPath, patched);
+    const r = startRunner(['--model', 'ultimate', '--effort', 'high'], fixture);
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'prompt', text: 'warm-up', turnId: 'warm-up' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'warm-up'));
+    await waitFor(() => parseOsc7501Events(r.h.stdout).filter(e => e.state === 'idle').length >= 2);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    r.sendFrame({ type: 'effort', requestId: 'cancel-during-rpc', effort: 'low' });
+    await waitFor(() => readLog(r.h.log).some(e => e.type === 'rpc' && e.msg.method === 'session/set_config_option' && e.msg.params.value === 'low'));
+    r.sendFrame({ type: 'cancel_config', requestId: 'cancel-during-rpc' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === 'cancel-during-rpc'));
+    r.sendFrame({ type: 'prompt', text: 'after-rpc-cancel', turnId: 'after-rpc-cancel' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'after-rpc-cancel'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'cancel-during-rpc')?.payload)
+      .toMatchObject({ status: 'error', rollback: 'succeeded', observedReasoningEffort: 'high' });
+    expect(readLog(r.h.log).filter(e => e.type === 'rpc' && e.msg.method === 'session/set_config_option' && e.msg.params.value === 'low'))
+      .toHaveLength(1);
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'after-rpc-cancel')?.payload.content)
+      .toBe('reply:after-rpc-cancel|model=ultimate|effort=high');
+  });
+
+  it('reconciles a late cancel after an applied result instead of leaving native effort applied', async () => {
+    const r = startRunner(['--model', 'ultimate', '--effort', 'high']);
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'prompt', text: 'warm-up', turnId: 'warm-up' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'warm-up'));
+    await waitFor(() => parseOsc7501Events(r.h.stdout).filter(e => e.state === 'idle').length >= 2);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    r.sendFrame({ type: 'effort', requestId: 'late-cancel-after-applied', effort: 'low' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === 'late-cancel-after-applied'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'late-cancel-after-applied')?.payload.status)
+      .toBe('applied');
+    r.sendFrame({ type: 'cancel_config', requestId: 'late-cancel-after-applied' });
+    r.sendFrame({ type: 'prompt', text: 'after-late-cancel', turnId: 'after-late-cancel' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'after-late-cancel'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'after-late-cancel')?.payload.content)
+      .toBe('reply:after-late-cancel|model=ultimate|effort=high');
+  });
+
+  it('reconciles a late cancel after a cold attached apply using the opened native state', async () => {
+    const r = startRunner(['--model', 'ultimate', '--effort', 'high']);
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'effort', requestId: 'cold-late-cancel', effort: 'low', awaitApply: true });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === 'cold-late-cancel'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'cold-late-cancel')?.payload.status)
+      .toBe('applied');
+    r.sendFrame({ type: 'cancel_config', requestId: 'cold-late-cancel' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'config_result' && m.payload.requestId === 'cold-late-cancel' && m.payload.deferredFinal === true));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'config_result' && m.payload.requestId === 'cold-late-cancel' && m.payload.deferredFinal === true)?.payload)
+      .toMatchObject({ status: 'error', rollback: 'succeeded', observedReasoningEffort: 'high' });
+    r.sendFrame({ type: 'prompt', text: 'after-cold-late-cancel', turnId: 'after-cold-late-cancel' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'after-cold-late-cancel'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'after-cold-late-cancel')?.payload.content)
+      .toBe('reply:after-cold-late-cancel|model=ultimate|effort=high');
+  });
+
+  it('cancels a config request queued behind an in-flight RPC without applying it', async () => {
+    const fixture = createFakeQoderFixture();
+    const scriptPath = join(fixture.root, 'fake-qoder-live-acp.mjs');
+    const original = readFileSync(scriptPath, 'utf8');
+    const needle = "      effort = params.value;\n    }\n    emitConfigUpdate();";
+    const patched = original.replace(needle, "      if (params.value === 'low') {\n        setTimeout(() => { effort = 'low'; emitConfigUpdate(); send({ id, result: { configOptions: buildConfigOptions() } }); }, 250);\n        return;\n      }\n      effort = params.value;\n    }\n    emitConfigUpdate();");
+    expect(patched).not.toBe(original);
+    writeFileSync(scriptPath, patched);
+    const r = startRunner(['--model', 'ultimate', '--effort', 'high'], fixture);
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'prompt', text: 'warm-up', turnId: 'warm-up' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'warm-up'));
+    await waitFor(() => parseOsc7501Events(r.h.stdout).filter(e => e.state === 'idle').length >= 2);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    r.sendFrame({ type: 'effort', requestId: 'queued-first-low', effort: 'low' });
+    await waitFor(() => readLog(r.h.log).some(e => e.type === 'rpc' && e.msg.method === 'session/set_config_option' && e.msg.params.value === 'low'));
+    r.sendFrame({ type: 'effort', requestId: 'queued-second-medium', effort: 'medium' });
+    r.sendFrame({ type: 'cancel_config', requestId: 'queued-second-medium' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === 'queued-second-medium'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'queued-second-medium')?.payload.status)
+      .toBe('error');
+    expect(readLog(r.h.log).some(e => e.type === 'rpc' && e.msg.method === 'session/set_config_option' && e.msg.params.value === 'medium')).toBe(false);
+    r.sendFrame({ type: 'prompt', text: 'after-queued-cancel', turnId: 'after-queued-cancel' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'after-queued-cancel'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'after-queued-cancel')?.payload.content)
+      .toBe('reply:after-queued-cancel|model=ultimate|effort=low');
+  });
+
+  it('reports an explicit incompatible built-in startup effort instead of filtering it silently', async () => {
+    const r = startRunner(['--model', 'fast', '--effort', 'high']);
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'prompt', text: 'builtin-explicit-effort', turnId: 'builtin-explicit-effort' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_rejected' || m.kind === 'final' && m.payload.turnId === 'builtin-explicit-effort'));
+    expect(parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_rejected' && m.payload.effort === 'high')).toBe(true);
+  });
+
+  it('does not report an ordinary prompt RPC error as a startup effort rejection', async () => {
+    const fixture = createFakeQoderFixture();
+    const scriptPath = join(fixture.root, 'fake-qoder-live-acp.mjs');
+    const original = readFileSync(scriptPath, 'utf8');
+    const needle = "  if (method === 'session/prompt') {";
+    const patched = original.replace(needle, "  if (method === 'session/prompt') {\n    send({ id, error: { code: -32602, message: 'Injected invalid prompt content' } });\n    return;\n  }\n  if (method === '__never_prompt') {");
+    expect(patched).not.toBe(original);
+    writeFileSync(scriptPath, patched);
+    const r = startRunner(['--model', 'ultimate', '--effort', 'high'], fixture);
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'prompt', text: 'ordinary-invalid-prompt', turnId: 'ordinary-invalid-prompt' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'ordinary-invalid-prompt'));
+    expect(parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_rejected')).toBe(false);
+  });
 });
 
 describe('Qoder worker deferred control-result forwarding', () => {
@@ -1612,8 +1793,12 @@ describe('worker-pool & command-handler live zero-restart Qoder /modelpin and /e
       pendingQoderEffort: new Map([[cancel.requestId, 'low']]),
       pendingQoderConfig: new Set([cancel.requestId]),
       pendingQoderDeferred: new Set([cancel.requestId]),
+      backend: { write: vi.fn() },
     };
     await loadWorkerMessageHandler('qoder_control_cancel', scope)({ type: 'qoder_control_cancel', requestId: cancel.requestId });
+    const [cancelFrame] = scope.backend.write.mock.calls[0];
+    expect(JSON.parse(Buffer.from(cancelFrame.split(':').at(-1)!.trim(), 'base64').toString('utf8')))
+      .toMatchObject({ type: 'cancel_config', requestId: cancel.requestId });
     expect(scope.pendingQoderEffort.size).toBe(0);
     expect(scope.pendingQoderConfig.size).toBe(0);
     expect(scope.pendingQoderDeferred.size).toBe(0);
@@ -1866,6 +2051,79 @@ describe('worker-pool & command-handler live zero-restart Qoder /modelpin and /e
     })).toBe(false);
     expect(sent).toHaveLength(0);
     expect(scope.lastInitConfig).toMatchObject({ model: 'ultimate', reasoningEffort: 'high' });
+  });
+
+  it('returns an explicit error when canonical model pin persistence fails', async () => {
+    const { ds, worker } = makeQoderSession('ultimate', 'high');
+    const pending = updateQoderConfig(ds, { model: 'dynamic-alias' }, 2000);
+    const sent = worker.send.mock.calls[0]?.[0];
+    const circular: any = {};
+    circular.self = circular;
+    ds.session.reviewInjectedCircular = circular;
+    worker.emit('message', {
+      type: 'qoder_config_result', requestId: sent.requestId, status: 'applied',
+      model: 'gmodel_latest', reasoningEffort: 'high',
+    });
+    expect(await pending).toMatchObject({ status: 'error' });
+    expect(store.getSessionFresh(ds.session.sessionId)?.modelPin).toMatchObject({ model: 'ultimate', effort: 'high' });
+  });
+
+  it('forwards an explicit startup effort rejection to the user', async () => {
+    const sent: any[] = [];
+    const scope: Record<string, any> = {
+      lastInitConfig: { cliId: 'qodercli' },
+      cliAdapter: { runnerFramedInput: true },
+      rejectCodexAppControlMarker: vi.fn(),
+      send: (msg: any) => sent.push(msg),
+    };
+    const handle = loadWorkerFunction<(kind: string, payload: Record<string, unknown>) => Promise<boolean>>(
+      'handleTrustedCodexAppMarker', scope,
+    );
+    expect(await handle('effort_rejected', {
+      model: 'byok/custom-fast', effort: 'high', reason: 'This model does not support reasoning_effort.',
+    })).toBe(true);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ type: 'user_notify' });
+    expect(sent[0].message).toContain('byok/custom-fast');
+    expect(sent[0].message).toContain('high');
+  });
+
+  it('surfaces canonical model pin persistence failure at the command layer without restarting', async () => {
+    const { ds, worker, rootId } = makeQoderSession('ultimate', 'high');
+    const replies: string[] = [];
+    const deps: any = {
+      activeSessions: new Map([[sessionKey(rootId, app), ds]]),
+      sessionReply: async (_rootId: string, text: string) => { replies.push(text); },
+    };
+    worker.send.mockImplementation((msg: any) => {
+      if (msg.type !== 'qoder_config') return;
+      const circular: any = {};
+      circular.self = circular;
+      ds.session.reviewInjectedCircular = circular;
+      queueMicrotask(() => worker.emit('message', {
+        type: 'qoder_config_result', requestId: msg.requestId, status: 'applied',
+        model: 'gmodel_latest', reasoningEffort: 'high',
+      }));
+    });
+    await handleCommand('/modelpin', rootId, {
+      messageId: 'canonical-write-failure', senderId: 'ou_owner', content: '/modelpin dynamic-alias', msgType: 'text',
+    } as any, deps, app);
+    expect(replies.at(-1)).toContain('写盘失败');
+    expect(worker.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'restart' }));
+  });
+
+  it('merges reasoningEffortOptional in both directions and into adapter argv', () => {
+    const snapshot = { model: 'byok/custom-fast', reasoningEffort: 'low', reasoningEffortOptional: true };
+    applyWorkerLaunchModel(snapshot, { reasoningEffort: 'low', reasoningEffortOptional: false });
+    expect(snapshot.reasoningEffortOptional).toBe(false);
+    applyWorkerLaunchModel(snapshot, { reasoningEffort: 'low', reasoningEffortOptional: true });
+    expect(snapshot.reasoningEffortOptional).toBe(true);
+    const adapter = createQodercliAdapter('/bin/true');
+    const common = { sessionId: 's', resume: false, model: 'byok/custom-fast', reasoningEffort: 'low' as const };
+    const explicitArgs = adapter.buildArgs({ ...common, reasoningEffortOptional: false });
+    const optionalArgs = adapter.buildArgs({ ...common, reasoningEffortOptional: true });
+    expect(explicitArgs).not.toContain('--effort-optional');
+    expect(optionalArgs).toContain('--effort-optional');
   });
 
   it('uses the Qoder-specific effort line in /help', async () => {

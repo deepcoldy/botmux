@@ -3017,6 +3017,10 @@ export async function handleCommand(
                   await sessionReply(rootId, `Qoder 模型/推理强度延迟应用失败：${deferred.reason ?? deferred.status}；当前运行 ${actualModel}${actualEffort ? ` · ${actualEffort}` : ''}。设置已保留，将在下次启动时重试；也可修正后重新执行 /modelpin。`);
                 },
               );
+              if (liveResult.status === 'error' && liveResult.reason === 'model_pin_persist_failed') {
+                await sessionReply(rootId, `模型别名已解析为 ${liveResult.model ?? '目标模型'}，但话题模型设置写盘失败；未确认保存，请稍后重试。`);
+                break;
+              }
               if ((liveResult.status === 'invalid' || liveResult.status === 'error') && liveResult.rollback === 'failed') {
                 const actualModel = liveResult.observedModel ?? liveResult.model ?? '未知';
                 const actualEffort = liveResult.observedReasoningEffort ?? liveResult.reasoningEffort;

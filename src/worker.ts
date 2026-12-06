@@ -32088,6 +32088,19 @@ async function handleTrustedCodexAppMarker(
     else send({ type: 'atomcode_config_result', ...resultFields });
     return true;
   }
+  if (kind === 'effort_rejected' && acpRuntimeCliId === 'qodercli') {
+    if ((payload.model !== undefined && (typeof payload.model !== 'string' || payload.model.length > 256))
+      || (payload.effort !== undefined && (typeof payload.effort !== 'string' || payload.effort.length > 32))
+      || (payload.reason !== undefined && (typeof payload.reason !== 'string' || payload.reason.length > 4096))) return false;
+    const model = typeof payload.model === 'string' && payload.model.trim() ? payload.model.trim() : '当前模型';
+    const effort = typeof payload.effort === 'string' && payload.effort.trim() ? payload.effort.trim() : '(未指定)';
+    const detail = typeof payload.reason === 'string' && payload.reason.trim() ? `：${payload.reason.trim()}` : '';
+    send({
+      type: 'user_notify',
+      message: `Qoder 启动配置被拒绝：模型 ${model} 不支持推理强度 ${effort}${detail}。请调整模型或档位后重试。`,
+    });
+    return true;
+  }
   if (kind === 'effort_result' && acpRuntimeCliId === 'qodercli') {
     if (typeof payload.requestId !== 'string'
       || !['applied', 'future_only', 'invalid', 'unavailable', 'error'].includes(String(payload.status))
@@ -58676,8 +58689,14 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     }
 
     case 'qoder_control_cancel': {
-      // daemon's timeout has already produced its local error receipt. Invalidate
-      // every correlated id so a late applied cannot rewrite launch state.
+      // Cancel the runner operation itself, then invalidate local ids so no
+      // late result can rewrite launch state. Failure to write still expires them.
+      try {
+        if (backend) {
+          const frame = Buffer.from(JSON.stringify({ type: 'cancel_config', requestId: msg.requestId })).toString('base64');
+          backend.write(`::botmux-qodercli:${frame}\n`);
+        }
+      } catch { /* backend is already gone */ }
       pendingQoderEffort.delete(msg.requestId);
       pendingQoderConfig.delete(msg.requestId);
       pendingQoderDeferred.delete(msg.requestId);
@@ -58693,6 +58712,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       const frame = Buffer.from(JSON.stringify({
         type: 'effort', requestId: msg.requestId, effort: msg.effort, ...(msg.awaitApply ? { awaitApply: true } : {}),
       })).toString('base64');
+      if (lastInitConfig) lastInitConfig.reasoningEffortOptional = false;
       try {
         if (backend.write(`::botmux-qodercli:${frame}\n`) === false) {
           send({ type: 'qoder_effort_result', requestId: msg.requestId, status: 'error' });
@@ -58725,6 +58745,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         ...(msg.effort !== undefined ? { effort: msg.effort } : {}),
         ...(msg.effortOptional ? { effortOptional: true } : {}),
       })).toString('base64');
+      if (lastInitConfig && msg.effort !== undefined) lastInitConfig.reasoningEffortOptional = msg.effortOptional === true;
       try {
         if (backend.write(`::botmux-qodercli:${frame}\n`) === false) {
           send({ type: 'qoder_config_result', requestId: msg.requestId, status: 'error' });
