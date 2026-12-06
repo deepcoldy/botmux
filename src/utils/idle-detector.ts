@@ -25,6 +25,20 @@ export interface ProgramStatusBlock {
  */
 export const PROGRAM_STATUS_FALLBACK_MS = 15_000;
 
+/**
+ * Outer backstop bound for a pending predecessor hold. The worker's
+ * pre-start deferral bounds its own recheck to write +
+ * CLAUDE_PTY_BUSY_START_CAP_MS (60s); some recheck exits (a stale-output
+ * screen feed in authority mode, a busy cap return) do not drive an idle
+ * edge themselves. This watchdog guarantees the hold can never become
+ * permanent: on expiry it releases the hold and re-evaluates the folded
+ * terminal through the normal publish path. Test-scalable via
+ * BOTMUX_TEST_PREDECESSOR_HOLD_MS.
+ */
+const PREDECESSOR_HOLD_WATCHDOG_MS = 60_000;
+const effectivePredecessorHoldWatchdogMs = (): number =>
+  parseTestMsEnv('BOTMUX_TEST_PREDECESSOR_HOLD_MS') ?? PREDECESSOR_HOLD_WATCHDOG_MS;
+
 export const PROGRAM_STATUS_RECORD_CAP = 64;
 const PROGRAM_STATUS_EVICTED_BUSY_CAP = 256;
 const PROGRAM_STATUS_STATES = new Set<ProgramStatusEvent['state']>([
@@ -175,6 +189,7 @@ export class IdleDetector {
    * taking over via fireIdle().
    */
   private predecessorHold?: { defer: () => boolean; folded: boolean };
+  private predecessorHoldTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(cli: CliAdapter, private readonly captureStartupScreen?: () => string) {
     this.submitAwaitsBusy = cli.programStatusSubmitAwaitsBusy === true;
@@ -398,6 +413,7 @@ export class IdleDetector {
     if (opts.inputCycle) {
       this.previousClaudeDone = undefined;
       this.predecessorHold = undefined;
+      this.clearPredecessorHoldTimer();
       this.inputCycleStarted = true;
       this.transcriptTerminalObservedAtMs = undefined;
     }
@@ -641,11 +657,46 @@ export class IdleDetector {
     // Still working/blocked at the write: the predecessor's own terminal is
     // yet to come. Arm the persistent pending-predecessor hold; folded stays
     // false until the first terminal is folded in observeProgramStatus.
-    this.predecessorHold = defer && this.programStatusAuthority
+    this.clearPredecessorHoldTimer();
+    const hold = defer && this.programStatusAuthority
       && this.lastRootReport !== undefined
       && (this.lastRootReport.state === 'working' || this.lastRootReport.state === 'blocked')
       ? { defer, folded: false } : undefined;
+    this.predecessorHold = hold;
+    if (hold) this.armPredecessorHoldWatchdog(hold);
     this.rootDoneAvailableForWrite = false;
+  }
+
+  /**
+   * Worker bounded recheck reached a terminal exit that does not publish an
+   * idle edge itself (e.g. the start-cap busy return): release the hold so a
+   * later child closure or root terminal takes the normal publish path.
+   */
+  releasePredecessorHold(): void {
+    this.predecessorHold = undefined;
+    this.clearPredecessorHoldTimer();
+  }
+
+  private armPredecessorHoldWatchdog(hold: { defer: () => boolean; folded: boolean }): void {
+    this.predecessorHoldTimer = setTimeout(() => {
+      this.predecessorHoldTimer = null;
+      // A newer write or an explicit release replaced the hold.
+      if (this.predecessorHold !== hold) return;
+      // Bounded fail-open backstop for recheck exits that consumed their
+      // timer without driving an idle edge. Release and re-evaluate the
+      // folded terminal through the normal publish path (applyProgramStatus
+      // still refuses while busy).
+      this.predecessorHold = undefined;
+      this.applyProgramStatus();
+    }, effectivePredecessorHoldWatchdogMs());
+    this.predecessorHoldTimer.unref?.();
+  }
+
+  private clearPredecessorHoldTimer(): void {
+    if (this.predecessorHoldTimer) {
+      clearTimeout(this.predecessorHoldTimer);
+      this.predecessorHoldTimer = null;
+    }
   }
 
   /** The latest root state this CLI process reported, including reports the
@@ -905,6 +956,7 @@ export class IdleDetector {
   dispose(): void {
     this.clearTimer();
     this.clearProgramStatusFallback();
+    this.clearPredecessorHoldTimer();
     this.awaitingCycleBusy = false;
     this.programStatusAuthority = false;
     this.programStatusRecords.clear();
@@ -948,6 +1000,15 @@ export class IdleDetector {
   }
 
   private markIdle(source: IdleEvidenceSource): void {
+    // Single chokepoint for every program-status terminal outlet
+    // (applyProgramStatus, seedReadyEvidence, resetReadyEvidence,
+    // publishHeldProgramStatusTerminal): a folded predecessor hold still
+    // withholds the stale predecessor terminal while the owning write is
+    // unconfirmed. The worker only applies its pre-start defer gate to
+    // non-program-status sources, so this guard is what closes the OSC
+    // bypass. External/screen edges are not blocked — fireIdle() clears the
+    // hold before the bounded recheck takes over.
+    if (source === 'program-status' && this.predecessorHold?.folded) return;
     this.isIdle = true;
     // One-shot, permanent for this spawn: reset()/resetReadyEvidence() do not
     // clear it, so the extended first-prompt window never applies twice.
@@ -1133,13 +1194,6 @@ export class IdleDetector {
       if (this.isStartupPending()) return;
       this.markStartupComplete();
       if (this.holdTerminalForSubmitBusy()) return;
-      // A folded predecessor terminal is still withheld for an unconfirmed
-      // owning write. A child record finishing or clearing drives this same
-      // apply path and would otherwise publish the stale root terminal; the
-      // hold releases on the new turn's root busy, a new input cycle,
-      // defer=false at a later root terminal, or the bounded recheck's
-      // fireIdle() takeover.
-      if (this.predecessorHold?.folded) return;
       if (!this.isIdle) this.markIdle('program-status');
     }
   }

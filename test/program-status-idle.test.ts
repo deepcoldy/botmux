@@ -446,6 +446,92 @@ describe('IdleDetector program status', () => {
     detector.dispose();
   });
 
+  // R4 P2 (review 6209133443): the folded hold must gate EVERY
+  // program-status publish outlet, not only applyProgramStatus.
+  function heldFoldedDetector(cli: CliAdapter = makeCli()): { detector: IdleDetector; idle: ReturnType<typeof vi.fn> } {
+    const detector = new IdleDetector(cli);
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    // Production-faithful defer gate in the unconfirmed-write window.
+    detector.noteClaudePtyWrite(() => { detector.reset(); return true; });
+    detector.observeProgramStatus({ state: 'done', msg: 'A folded terminal' });
+    return { detector, idle };
+  }
+
+  it('withholds seedReadyEvidence program-status republish while the hold is folded', () => {
+    const { detector, idle } = heldFoldedDetector();
+    expect(detector.seedReadyEvidence(true)).toBe(true);
+    expect(idle).not.toHaveBeenCalled();
+    detector.observeProgramStatus({ state: 'working' });
+    detector.observeProgramStatus({ state: 'done', msg: 'B answer' });
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  it('withholds resetReadyEvidence republish while the hold is folded', () => {
+    const { detector, idle } = heldFoldedDetector();
+    detector.resetReadyEvidence();
+    expect(idle).not.toHaveBeenCalled();
+    detector.observeProgramStatus({ state: 'working' });
+    detector.observeProgramStatus({ state: 'done', msg: 'B answer' });
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  it('withholds publishHeldProgramStatusTerminal driven by startup banner completion while folded', () => {
+    const cli: CliAdapter = { ...makeCli(), startupPendingPattern: /loading/i, startupReadyPattern: /❯/ };
+    const { detector, idle } = heldFoldedDetector(cli);
+    expect(detector.observeStartupScreen('model loading')).toBe(false);
+    expect(detector.observeStartupScreen('ready ❯')).toBe(true);
+    expect(idle).not.toHaveBeenCalled();
+    detector.observeProgramStatus({ state: 'working' });
+    detector.observeProgramStatus({ state: 'done', msg: 'B answer' });
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  it('watchdog releases a folded hold and re-drives the terminal after the bound', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'done', msg: 'A' });
+    expect(idle).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(60_000);
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  it('watchdog clears the hold while busy so a later child closure publishes', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'working', id: 'agent/1' });
+    detector.observeProgramStatus({ state: 'done', msg: 'A root' });
+    expect(idle).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(60_000);
+    // Watchdog fires while the child is still busy: no publish, hold released.
+    expect(idle).not.toHaveBeenCalled();
+    detector.observeProgramStatus({ state: 'done', id: 'agent/1' });
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  it('releasePredecessorHold lets a later root terminal publish without waiting for the watchdog', () => {
+    const { detector, idle } = heldFoldedDetector();
+    detector.releasePredecessorHold();
+    detector.observeProgramStatus({ state: 'done', msg: 'A revised summary' });
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
   it('publishes error as a terminal edge and keeps the message', () => {
     const detector = new IdleDetector(makeCli());
     const cb = vi.fn();
