@@ -163,6 +163,9 @@ export class IdleDetector {
   private lastRootReport: ProgramStatusEvent | undefined;
   private rootDoneAvailableForWrite = false;
   private previousClaudeDone?: { report: ProgramStatusEvent; defer: () => boolean };
+  /** A Claude write that landed while the previous turn was still reporting
+   * working: the next root done may still be that previous turn's. */
+  private predecessorBusyAtWrite?: { defer: () => boolean };
 
   constructor(cli: CliAdapter, private readonly captureStartupScreen?: () => string) {
     this.submitAwaitsBusy = cli.programStatusSubmitAwaitsBusy === true;
@@ -385,6 +388,7 @@ export class IdleDetector {
   reset(opts: { inputCycle?: boolean } = {}): void {
     if (opts.inputCycle) {
       this.previousClaudeDone = undefined;
+      this.predecessorBusyAtWrite = undefined;
       this.inputCycleStarted = true;
       this.transcriptTerminalObservedAtMs = undefined;
     }
@@ -502,6 +506,24 @@ export class IdleDetector {
     }
     const busyReport = event.state === 'working' || event.state === 'blocked';
     const previous = this.previousClaudeDone;
+    const predecessor = this.predecessorBusyAtWrite;
+    if (event.id === undefined && predecessor
+      && (event.state === 'done' || event.state === 'idle' || event.state === 'error')) {
+      // The write overtook a turn that was still finishing (its final answer
+      // was already delivered). This terminal can be that turn ending, not
+      // the new one: the owning write decides while its submission is
+      // unconfirmed.
+      this.predecessorBusyAtWrite = undefined;
+      if (predecessor.defer() || this.predecessorBusyAtWrite !== undefined) {
+        // Record the terminal without publishing it. A root left at
+        // working/blocked would hold the deferred write busy forever.
+        this.lastRootReport = event;
+        this.programStatusRecords.set('', this.programStatusRecordFrom(event));
+        this.programStatusLastAtMs = Date.now();
+        this.refreshProgramStatusInfo();
+        return;
+      }
+    }
     if (event.id === undefined) {
       // A changed summary can re-publish the previous turn's root done.
       // The owning write decides synchronously whether it is still pending.
@@ -585,6 +607,11 @@ export class IdleDetector {
     this.previousClaudeDone = defer && this.rootDoneAvailableForWrite && this.programStatusAuthority
       && this.lastRootReport?.state === 'done' && !this.hasBusyProgramStatus()
       ? { report: this.lastRootReport, defer } : undefined;
+    // Still working at the write: the predecessor's own done is yet to come.
+    this.predecessorBusyAtWrite = defer && this.programStatusAuthority
+      && this.lastRootReport !== undefined
+      && (this.lastRootReport.state === 'working' || this.lastRootReport.state === 'blocked')
+      ? { defer } : undefined;
     this.rootDoneAvailableForWrite = false;
   }
 
@@ -1052,8 +1079,25 @@ export class IdleDetector {
   }
 
   private applyProgramStatus(): void {
+    const busy = this.hasBusyProgramStatus();
+    this.refreshProgramStatusInfo();
+    if (busy) {
+      this.lockProgramStatusBusy();
+      return;
+    }
+    if (this.isTerminalProgramStatus()) {
+      // A loading banner is still explicit evidence. OSC idle/done/error
+      // must not retire that hold; the ready banner publishes the turn.
+      if (this.isStartupPending()) return;
+      this.markStartupComplete();
+      if (this.holdTerminalForSubmitBusy()) return;
+      if (!this.isIdle) this.markIdle('program-status');
+    }
+  }
+
+  /** Block and error details derived from the current records. */
+  private refreshProgramStatusInfo(): void {
     let blocked: ProgramStatusRecord | undefined;
-    let busy = this.hasBusyProgramStatus();
     for (const rec of this.programStatusRecords.values()) {
       if (rec.state === 'blocked' && (!blocked || rec.at > blocked.at)) blocked = rec;
     }
@@ -1067,18 +1111,6 @@ export class IdleDetector {
     }
     const root = this.programStatusRecords.get('');
     this.programStatusErrorMsg = root?.state === 'error' ? root.msg : undefined;
-    if (busy) {
-      this.lockProgramStatusBusy();
-      return;
-    }
-    if (this.isTerminalProgramStatus()) {
-      // A loading banner is still explicit evidence. OSC idle/done/error
-      // must not retire that hold; the ready banner publishes the turn.
-      if (this.isStartupPending()) return;
-      this.markStartupComplete();
-      if (this.holdTerminalForSubmitBusy()) return;
-      if (!this.isIdle) this.markIdle('program-status');
-    }
   }
 
   private lockProgramStatusBusy(): void {
