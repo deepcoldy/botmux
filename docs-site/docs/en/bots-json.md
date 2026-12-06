@@ -187,7 +187,7 @@ With `quotaFallbackChain`, when a session hits a quota limit the same bot moves 
 | Field | Description |
 |------|------|
 | `enabled` | Only `true` turns it on |
-| `kinds` | `usage` (usage cap) and/or `rate` (rate limit); both if omitted. Claude Code quota exhaustion is only recognized as `rate`, so with `usage` alone Claude never switches |
+| `kinds` | `usage` (usage cap) and/or `rate` (rate limit); both if omitted. Claude Code quota exhaustion is only recognized as `rate`, so with `usage` alone Claude never switches. The optional `refusal` (API safety refusal) is off by default and must be listed explicitly; see below |
 | `steps` | Ordered switch steps, each with a `cliId`; omit `model` to use that CLI's default model. A step that stays on the same CLI must name a model |
 | `notice` | Only decides where two progress notices go: the "retrying" notice while a rate limit without a reset time is retried on the same CLI, and "switched". `thread` (default; omitted or `null`) posts in the current topic; `owner-dm` only DMs the bot owner (see `ownerOpenId`) and posts nothing in the topic, starting the DM with the session title (or the first 8 characters of the session ID when it has none); `owner-dm` reuses the topic only when the session's immutable first-sender record proves the 1:1 peer is the owner (an ordinary owner DM); sessions that cannot prove the peer (for example a scheduled task targeting another user's p2p chat) fail closed by DMing the owner instead of posting to that chat; `off` only logs. Without a bot owner nothing is sent and only a log line is written. An unknown value logs a warning and falls back to `thread`, and the chain stays on; the dashboard refuses to save one. The failed-switch resend notice, the quota notice and the backup-bot handoff are unaffected and still go to the topic. Note: with `owner-dm` / `off`, the group sees no feedback during the few minutes of same-CLI retries |
 
@@ -198,6 +198,26 @@ Good to know:
 - The continued request runs as its original sender and replies in the original topic; once the switch is done a notice is sent as set by `notice` (in the topic by default). When the switch cannot start (for example a newer message is already waiting, or the original sender is unknown), the usual owner notice and backup-bot handoff happen instead.
 - A different CLI starts with its own local sign-in and without this bot's `env`. The chain cannot return to a CLI it has left.
 - A session only moves forward and never switches back; it stays on its step across daemon restarts. New sessions start from the bot's own configuration.
+
+**Switch the model on an API safety refusal (`refusal`, off by default)**
+
+On an API safety refusal Claude Code first falls back between its own models; when that is refused too and the turn ends on the refusal error, the session stops there. With `refusal` in `kinds`, that turn moves on to the next step's model instead:
+
+```json
+"quotaFallbackChain": {
+  "enabled": true,
+  "kinds": ["usage", "rate", "refusal"],
+  "steps": [{ "cliId": "claude-code", "model": "<another model on the same endpoint>" }]
+}
+```
+
+- Only the turn's final result counts: the refusal error record Claude Code writes to its transcript (an API error with `stop_reason` `refusal`). A turn that fell back mid-way and then answered does not switch; a model declining in an ordinary reply does not switch; a gateway that rewrites the refusal into a plain error, leaving no such structured record, does not switch either.
+- Only the model changes, on the same CLI: when the next step is another CLI, nothing switches and the original error stays. Resuming the native conversation and continuing the interrupted request work as for a quota switch, and the topic notice says the switch from one model to the other was caused by a safety refusal.
+- When the switch takes over, the refused turn posts no failure card; the topic shows the switch notice and the continued answer. Only turns in a Lark topic switch: turns from HTTP calls, async triggers or duty runs do not, and their callers get the failure as usual.
+- When the switch does not go ahead (for example a newer message is already waiting, or the original sender is unknown), the turn fails as usual, exactly as without `refusal`; when a newer message arrives after the old CLI has already exited, the topic says this turn was not continued so it can be resent.
+- The notice of a successful refusal switch follows `notice` like a quota switch; a failed switch, or a turn not continued because a newer message arrived mid-switch, asks for a resend and stays in the topic whatever `notice` says.
+- At most one refusal switch per turn: if the new model refuses this turn too, or resuming fails (for example the endpoint does not accept the earlier conversation), the error stays with the user with the usual failure notice (the owner is mentioned when the resume cannot start); the chain is not walked any further.
+- **Once on, the whole conversation is sent to the service behind the next model** (for example another model behind the `ANTHROPIC_BASE_URL` gateway). Use it where false refusals are common and that is acceptable.
 
 ### Quota handoff {#quota-fallback}
 
