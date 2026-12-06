@@ -24,6 +24,7 @@ interface Layout {
   pageClientHeight: number;
   pageScrollHeight: number;
   stageHeight: number;
+  staleSessions: Array<string | null>;
   /** null 表示这次没有分页提示（没有更早的已关闭会话）。 */
   hintButtonHitsHint: boolean | null;
 }
@@ -130,6 +131,7 @@ describe('sessions page full-height layout in Chromium', () => {
           pageClientHeight: root.clientHeight,
           pageScrollHeight: root.scrollHeight,
           stageHeight: stage.getBoundingClientRect().height,
+          staleSessions: [...stage.querySelectorAll('[data-snapshot-stale]')].map(badge => badge.closest('[data-id]')?.getAttribute('data-id') ?? null),
           hintButtonHitsHint: hint ? !!hit && hint.contains(hit) : null,
         };
       });
@@ -139,6 +141,11 @@ describe('sessions page full-height layout in Chromium', () => {
   }
 
   for (const view of ['kanban', 'table'] as const) {
+    it(`${view} distinguishes cached sessions from fresh sessions`, async () => {
+      const sample = [{ ...rows[0], snapshotStale: true }, rows[1]];
+      expect((await measure(view, 'none', sample)).staleSessions).toEqual([rows[0].sessionId]);
+    });
+
     for (const extra of ['none', 'bulkBar', 'docFailures'] as const) {
       it(`${view} view with the history banner${extra === 'none' ? '' : ` and ${extra}`} stacks every bar at its own height`, async () => {
         const layout = await measure(view, extra);

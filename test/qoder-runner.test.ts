@@ -922,15 +922,18 @@ describe('qoder-runner', () => {
     // Present-but-invalid identity is a protocol violation: the whole frame is
     // rejected at the frame boundary (no queued turn, no CoT/final) instead of
     // stripping the identity and letting the worker attribute identity-less
-    // markers to the active legitimate turn. The two frames isolate each guard
-    // so either validator can be mutation-killed independently: the first has a
+    // markers to the active legitimate turn. The frames isolate each guard so
+    // either validator can be mutation-killed independently: the first has a
     // blank turnId with a VALID attempt (only the turnId guard fires), the
-    // second has a valid turnId with a negative attempt (only the attempt guard).
+    // second has a valid turnId with a negative attempt (only the attempt
+    // guard), and the third has a valid primary turnId but a blank reply alias
+    // (every present identity key is validated before primary-first selection).
     r.sendFrame({ type: 'prompt', text: 'cot-rich', turnId: '   ', dispatchAttempt: 1 });
     r.sendFrame({ type: 'prompt', text: 'cot-rich', turnId: 'turn-bad-attempt', dispatchAttempt: -1 });
+    r.sendFrame({ type: 'prompt', text: 'cot-rich', turnId: 'turn-primary-ok', replyTurnId: '   ' });
     await waitFor(() => {
       const diagnostics = r.h.stdout.match(/\[Qoder CLI\] invalid input frame/g);
-      return (diagnostics?.length ?? 0) >= 2;
+      return (diagnostics?.length ?? 0) >= 3;
     });
     // Give a wrongly-queued turn time to emit markers if the guard is absent.
     await new Promise(resolve => setTimeout(resolve, 600));
