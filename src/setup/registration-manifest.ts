@@ -301,10 +301,19 @@ export async function completeRegisteredApp(
     const redirect = await web({ ...options, sessionFilePath: undefined, appId, brand, redirectOnly: true, disableQrLogin: true });
     redirectConfigured = redirect.redirectConfigured === true;
   }
-  const appEvents = app?.event?.subscribed_events ?? [];
+  // 事件清单以「最近一次给出具体 event 清单的回读」为准：优先 PATCH 后的最终
+  // 回读；最终响应没有 event 清单时，保留 PATCH 前首次回读的清单。两次回读形状
+  // 不一致（一次有确定清单、另一次只有 callback_info）时，不能把已读到的缺失项
+  // 抹成空；只有两次都拿不到 event 字段（真机 Lark 形态）才按「事件不可回读」处理。
+  const concreteEventNames = app?.event?.subscribed_events ?? firstReadApp?.event?.subscribed_events;
+  const eventReadUnreadable = concreteEventNames === undefined;
+  const appEvents = concreteEventNames ?? [];
   const callbacks = (app?.callback_info ?? app?.callback)?.subscribed_callbacks ?? [];
-  const missingVcEvents = larkEventsUnreadable ? [] : [...VC_MEETING_APP_EVENTS, ...VC_MEETING_USER_EVENTS].filter(name => !appEvents.includes(name));
+  const missingVcEvents = eventReadUnreadable
+    ? []
+    : [...VC_MEETING_APP_EVENTS, ...VC_MEETING_USER_EVENTS].filter(name => !appEvents.includes(name));
   const missingEvents = [...BOT_BASELINE_APP_EVENTS, ...BOT_OPTIONAL_APP_EVENTS].filter(name => !appEvents.includes(name));
+  const missingEventWarning = missingEvents.length ? `事件回读缺失：${missingEvents.join(', ')}` : undefined;
   return {
     ok: true,
     scopeCount: readback?.grantedCount ?? 0,
@@ -312,9 +321,11 @@ export async function completeRegisteredApp(
     scopeWarning: warning,
     privilegeRangeCount: 0,
     subscribedEventCount: appEvents.length + callbacks.length,
-    eventWarning: larkEventsUnreadable
-      ? 'Lark 应用信息接口不返回事件订阅，无法回读确认；收不到消息时请到开放平台「事件与回调」核对'
-      : missingEvents.length ? `事件回读缺失：${missingEvents.join(', ')}` : undefined,
+    eventWarning: eventReadUnreadable
+      ? (brand === 'lark'
+        ? 'Lark 应用信息接口不返回事件订阅，无法回读确认；收不到消息时请到开放平台「事件与回调」核对'
+        : missingEventWarning)
+      : missingEventWarning,
     missingVcEvents,
     eventModeReady: true,
     redirectConfigured,

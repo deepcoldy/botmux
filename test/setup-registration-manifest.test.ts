@@ -15,6 +15,8 @@ import {
   BOT_BASELINE_CALLBACKS,
   BOT_CRITICAL_APP_EVENTS,
   BOT_OPTIONAL_APP_EVENTS,
+  VC_MEETING_APP_EVENTS,
+  VC_MEETING_USER_EVENTS,
   collectBotmuxRedirectUrls,
 } from '../src/setup/open-platform-automation.js';
 
@@ -365,6 +367,53 @@ describe('注册后补配', () => {
     const web = vi.fn();
     const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addons, web);
     expect(result).toMatchObject({ ok: false, reason: 'unsupported_brand' });
+    expect(web).not.toHaveBeenCalled();
+  });
+
+  it('Lark 首读仅有关键事件、二读无 event 时保留首读快照的 VC/基线缺失清单，不抹成空', async () => {
+    const firstApp = {
+      online_version_id: 'published',
+      // 不带 redirect_urls：redirect 缺口触发 PATCH 与第二次回读。
+      event: { subscription_type: 'websocket', subscribed_events: [...BOT_CRITICAL_APP_EVENTS] },
+      callback_info: larkLiveApp.callback_info,
+    };
+    const secondApp = { ...larkLiveApp };
+    const seq = stubLarkReadSequence([firstApp, secondApp], 0);
+    const web = vi.fn();
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addons, web);
+    const r = result as unknown as { ok: true; missingVcEvents: string[]; eventWarning?: string };
+    expect(r.ok).toBe(true);
+    expect(web).not.toHaveBeenCalled();
+    expect(seq.appReads).toEqual([1, 2]);
+    // 首读已给出确定清单：4 个 VC 事件明确缺失，必须原样保留，不能因二读无 event 置空。
+    expect(r.missingVcEvents).toEqual([...VC_MEETING_APP_EVENTS, ...VC_MEETING_USER_EVENTS]);
+    const missingBaseline = BOT_BASELINE_APP_EVENTS.find(name => !BOT_CRITICAL_APP_EVENTS.includes(name));
+    expect(r.eventWarning).toContain('事件回读缺失');
+    expect(r.eventWarning).toContain(missingBaseline);
+    expect(r.eventWarning).not.toContain('无法回读确认');
+  });
+
+  it('Lark 首读事件清单完整、二读无 event 时以首读快照为准：缺失列表为空且无缺失警告', async () => {
+    const completeEvents = [
+      ...BOT_BASELINE_APP_EVENTS,
+      ...BOT_OPTIONAL_APP_EVENTS,
+      ...VC_MEETING_APP_EVENTS,
+      ...VC_MEETING_USER_EVENTS,
+    ];
+    const firstApp = {
+      online_version_id: 'published',
+      event: { subscription_type: 'websocket', subscribed_events: completeEvents },
+      callback_info: larkLiveApp.callback_info,
+    };
+    const secondApp = { ...larkLiveApp };
+    const seq = stubLarkReadSequence([firstApp, secondApp], 0);
+    const web = vi.fn();
+    const result = await completeRegisteredApp({ ...identity, brand: 'lark' }, addons, web);
+    const r = result as unknown as { ok: true; missingVcEvents: string[]; eventWarning?: string };
+    expect(r.ok).toBe(true);
+    expect(r.missingVcEvents).toEqual([]);
+    expect(r.eventWarning).toBeUndefined();
+    expect(seq.appReads).toEqual([1, 2]);
     expect(web).not.toHaveBeenCalled();
   });
 });
