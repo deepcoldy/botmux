@@ -49,8 +49,11 @@ import {
   DOC_WATCH_SCOPES,
   VC_MEETING_BOT_EVENTS,
   VC_MEETING_FEATURE_SCOPES,
+  VC_MEETING_REALTIME_VOICE_SCOPES,
+  checkVcMeetingPreflightScopes,
   APP_SLASH_COMMAND_FEATURE_SCOPES,
 } from '../src/setup/verify-permissions.js';
+import { LARK_UNSUPPORTED_IMPORT_SCOPES } from '../src/utils/lark-scope-catalog.js';
 import { DOC_COMMENT_OAUTH_SCOPES } from '../src/utils/user-token.js';
 
 const { scopeListMock, scopeApplyMock, clientCtor } = (globalThis as {
@@ -585,5 +588,64 @@ describe('BOTMUX_REQUIRED_SCOPES', () => {
       'vc.bot.meeting_ended_v1',
       'vc.meeting.participant_meeting_joined_v1',
     ]);
+  });
+});
+
+describe('checkVcMeetingPreflightScopes', () => {
+  const feature = VC_MEETING_FEATURE_SCOPES.map(s => s.name);
+  const realtime = VC_MEETING_REALTIME_VOICE_SCOPES.map(s => s.name);
+
+  it('keeps the Feishu results: realtime voice scope checked only when explicitly enabled', () => {
+    const grantedFeature = new Set(feature);
+    expect(checkVcMeetingPreflightScopes('feishu', true, grantedFeature))
+      .toEqual({ ok: false, error: `缺少权限: ${realtime.join(', ')}` });
+    expect(checkVcMeetingPreflightScopes('feishu', true, new Set([...feature, ...realtime]))).toEqual({ ok: true });
+    expect(checkVcMeetingPreflightScopes('feishu', undefined, grantedFeature)).toEqual({ ok: true });
+    expect(checkVcMeetingPreflightScopes('feishu', false, grantedFeature)).toEqual({ ok: true });
+    expect(checkVcMeetingPreflightScopes('feishu', undefined, new Set()))
+      .toEqual({ ok: false, error: `缺少权限: ${feature.join(', ')}` });
+  });
+
+  it.each([true, undefined])('reports a Lark platform limit, not ready, when realtime voice is on (enabled=%s)', enabled => {
+    const result = checkVcMeetingPreflightScopes('lark', enabled, new Set(feature));
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.larkUnavailable).toBe(true);
+    expect(result.error).toContain('vc:meeting.bot.realtime:write');
+    expect(result.error).not.toContain('缺少权限');
+    // 锁定恢复路径（关掉实时语音），不钉具体按钮文案。
+    expect(result.error).toContain('取消勾选');
+    expect(LARK_UNSUPPORTED_IMPORT_SCOPES.tenant).toContain('vc:meeting.bot.realtime:write');
+  });
+
+  it('reports grantable Lark scopes as missing first, without the Lark-absent one', () => {
+    expect(checkVcMeetingPreflightScopes('lark', true, new Set(feature.slice(1))))
+      .toEqual({ ok: false, error: `缺少权限: ${feature[0]}` });
+  });
+
+  it('does not report the platform limit if Lark ever grants the scope', () => {
+    expect(checkVcMeetingPreflightScopes('lark', true, new Set([...feature, ...realtime]))).toEqual({ ok: true });
+  });
+
+  it('is ready on Lark when realtime voice is explicitly disabled', () => {
+    expect(checkVcMeetingPreflightScopes('lark', false, new Set(feature))).toEqual({ ok: true });
+  });
+
+  it('skips the realtime scope when the VC agent master switch is explicitly off (R2 P2 regression)', () => {
+    const grantedFeature = new Set(feature);
+    // P2 夹具：Lark bot，vcMeetingAgent.enabled=false，realtimeVoice 未配置，三项基础权限已授予。
+    // 修复前误报 larkUnavailable；修复后与改动前一致返回就绪。
+    expect(checkVcMeetingPreflightScopes('lark', undefined, grantedFeature, false)).toEqual({ ok: true });
+    // 父级总开关关闭优先于 realtimeVoice.enabled 的显式 true。
+    expect(checkVcMeetingPreflightScopes('lark', true, grantedFeature, false)).toEqual({ ok: true });
+    // 总开关关闭时三项基础会议权限仍按预检职责核对（按钮是独立的前置配置动作）。
+    expect(checkVcMeetingPreflightScopes('lark', undefined, new Set(feature.slice(1)), false))
+      .toEqual({ ok: false, error: `缺少权限: ${feature[0]}` });
+    // 父级显式开启/未配置时，Lark 未配置实时语音仍走默认开启的平台限制判定。
+    const active = checkVcMeetingPreflightScopes('lark', undefined, grantedFeature, true);
+    expect(active.ok).toBe(false);
+    if (!active.ok) expect(active.larkUnavailable).toBe(true);
+    // 飞书在父开关关闭时同样跳过实时语音核对，即使 realtimeVoice.enabled 显式 true。
+    expect(checkVcMeetingPreflightScopes('feishu', true, grantedFeature, false)).toEqual({ ok: true });
   });
 });
