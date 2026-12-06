@@ -686,6 +686,43 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     vi.advanceTimersByTime(30_000);
     expect(current.trigger).not.toHaveBeenCalled();
   });
+
+  it('hands the pending timer slot to a cross-generation observation so a stale gen teardown cannot delete it (R3 P2)', () => {
+    const h = makeTeardownHarness();
+    const obsGen1: AutoCompactObservation = { ...h.observation, workerGeneration: 1 };
+    const obsGen2: AutoCompactObservation = { ...h.observation, workerGeneration: 2 };
+
+    // Generation A arms its initial 5s check; the timer is still pending.
+    h.coordinator.observe(obsGen1);
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Replacement B reports idle while A's timer is pending: ownership handoff.
+    h.coordinator.observe(obsGen2);
+    expect(vi.getTimerCount()).toBe(1); // one slot, now owned by generation 2
+
+    // The sweep result for suspended generation 1 reaches cleanup.
+    h.coordinator.cancelArm('s1', 1);
+    expect(vi.getTimerCount()).toBe(1); // state.generation is 2 -> stale teardown skipped
+
+    vi.advanceTimersByTime(5_000); // B's fresh initial check fires
+    expect(h.trigger).toHaveBeenCalledTimes(1);
+  });
+
+  it('coalesces repeated same-generation idle observations without postponing the first check', () => {
+    const h = makeTeardownHarness({ generation: 7 });
+    h.coordinator.observe(h.observation);
+    vi.advanceTimersByTime(4_000);
+
+    // Repeated screen-status idle reports from the SAME generation coalesce.
+    h.coordinator.observe(h.observation);
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(1);
+
+    vi.advanceTimersByTime(999); // t = 4999ms from the first arm
+    expect(h.trigger).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1); // t = 5000ms: original edge is not postponed
+    expect(h.trigger).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('auto-compact blocker transient classification', () => {

@@ -1457,4 +1457,58 @@ describe('idle sweep generation token for auto-compact teardown (PR #4650 R2)', 
       vi.useRealTimers();
     }
   });
+
+  it('hands a pending compact arm to a replacement generation observing before the stale sweep cleanup (R3 P2)', async () => {
+    vi.useFakeTimers();
+    try {
+      const trigger = vi.fn(() => true);
+      const coordinator = new AutoCompactCoordinator(5_000, 600_000, () => Date.now(), {
+        retryDelayMs: 1_000,
+        maxRetries: 3,
+      });
+      const obsFor = (generation: number) => ({
+        sessionId: 'a', idle: true, workerGeneration: generation, threshold: 75,
+        readThreshold: () => 75, readPercent: () => 90, eligible: () => true, trigger,
+      });
+
+      // A (generation 1) arms its initial check; the timer is pending.
+      coordinator.observe(obsFor(1));
+      expect(vi.getTimerCount()).toBe(1);
+
+      const a = ds('a', 'tmux', now - 200_000);
+      a.idleSinceAt = now - 200_000;
+      a.workerGeneration = 1;
+      const b = ds('b', 'tmux', now - 120_000);
+      b.idleSinceAt = now - 120_000;
+      b.workerGeneration = 1;
+      const sessions = new Map<string, any>([['a', a], ['b', b]]);
+      let yields = 0;
+      const yieldBetween = async () => {
+        yields += 1;
+        if (yields === 2) {
+          // During the later candidate's yield, B (generation 2) takes over A
+          // and reports idle while A's timer is still pending.
+          a.workerGeneration = 2;
+          a.worker = ds('a-new', 'tmux', now).worker;
+          coordinator.observe(obsFor(2));
+        }
+      };
+
+      const suspended = await sweepIdleWorkersAsync(
+        sessions, { maxLiveWorkers: 30, idleTtlMs: 60_000, now }, yieldBetween);
+      expect(suspended.map(entry => entry.sessionId)).toEqual(['a', 'b']);
+      expect(suspended[0].workerGeneration).toBe(1);
+
+      // Exact daemon cleanup shape: the stale gen-1 result must not remove the
+      // gen-2 arm that the cross-generation observation handed over.
+      for (const entry of suspended) {
+        coordinator.cancelArm(entry.sessionId, entry.workerGeneration);
+      }
+
+      vi.advanceTimersByTime(60_000);
+      expect(trigger).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

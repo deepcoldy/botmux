@@ -392,11 +392,28 @@ export class AutoCompactCoordinator {
     }
 
     const state = this.states.get(input.sessionId) ?? { attempt: 0 };
-    if (state.timer) return;
+    if (state.timer) {
+      // The single timer slot coalesces repeated observations of the SAME
+      // worker generation (screen-status spam must not reset or postpone the
+      // debounce). A different generation means a replacement worker took over
+      // while the old arm's timer was still pending: merging that observation
+      // into the old arm would leave state.generation at the old value, so the
+      // stale generation's teardown (sweep result / old worker exit) would
+      // delete the replacement's only check. Hand the slot to the new
+      // generation: drop the old timer and arm the new observation below.
+      const sameGeneration = input.workerGeneration === undefined
+        || state.generation === undefined
+        || input.workerGeneration === state.generation;
+      if (sameGeneration) return;
+      clearTimeout(state.timer);
+      state.timer = undefined;
+      state.attempt = 0;
+    }
     if (state.lastAttemptAt !== undefined
       && this.now() - state.lastAttemptAt < this.cooldownMs) return;
 
-    // A fresh idle arm starts the initial debounce with the full retry budget.
+    // A fresh idle arm, or a cross-generation handoff, starts the initial
+    // debounce with the full retry budget.
     state.attempt = 0;
     state.generation = input.workerGeneration;
     state.timer = this.scheduleCheck(input, state, this.delayMs);
