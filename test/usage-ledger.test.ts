@@ -911,4 +911,153 @@ describe('ownership records', () => {
       cliSessionId: 'aee4d7b5-966f-4c04-87fa-9d08aca80a92',
     });
   });
+
+  describe('qodercli cross-path nativeCheckpoint monotonic guard', () => {
+    const qoderUsage = (
+      inputTokens: number,
+      outputTokens: number,
+      nativeCheckpoint: string,
+      cacheReadTokens = 0,
+    ) => ({
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      cacheCreateTokens: 0,
+      in: inputTokens + cacheReadTokens,
+      out: outputTokens,
+      model: 'claude-sonnet-4',
+      turns: 1,
+      nativeCheckpoint,
+    });
+
+    it('retains persisted cross-path high-water when a stale duplicate JSONL has lower totals', () => {
+      const base = baseArgs({
+        sessionId: 'qoder-cross-path-hwm',
+        cliId: 'qodercli',
+        cliSessionId: 'qoder-native-1',
+      });
+      anchorSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(100, 10, 'qoder-ckpt-host'),
+        now: new Date('2026-06-10T10:00:00Z'),
+      });
+
+      // Advance on BOT_HOME copy
+      expect(recordSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(300, 30, 'qoder-ckpt-bothome', 50),
+        now: new Date('2026-06-10T10:01:00Z'),
+      })).toMatchObject({ inputTokens: 200, outputTokens: 20, cacheReadTokens: 50 });
+
+      // Simulate daemon restart so baseline is loaded from disk
+      __resetUsageLedgerMemoryForTest();
+
+      // Stale host copy has lower cumulative totals (input, output, or cache) -> ignored, no reset
+      expect(recordSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(100, 10, 'qoder-ckpt-host', 0),
+        now: new Date('2026-06-10T10:02:00Z'),
+      })).toBeNull();
+      expect(recordSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(300, 20, 'qoder-ckpt-host', 50),
+        now: new Date('2026-06-10T10:02:30Z'),
+      })).toBeNull();
+
+      // Switching back to higher BOT_HOME copy must NOT double-bill
+      expect(recordSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(300, 30, 'qoder-ckpt-bothome', 50),
+        now: new Date('2026-06-10T10:03:00Z'),
+      })).toBeNull();
+
+      // Real further growth bills only the genuine delta
+      expect(recordSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(450, 50, 'qoder-ckpt-bothome', 80),
+        now: new Date('2026-06-10T10:04:00Z'),
+      })).toMatchObject({ inputTokens: 150, outputTokens: 20, cacheReadTokens: 30 });
+
+      const rows = ledgerLines(dir);
+      expect(rows.filter(row => row.kind === 'reset')).toHaveLength(0);
+      expect(rows.filter(row => row.kind !== 'reset').map(row => row.inputTokens)).toEqual([200, 150]);
+    });
+
+    it('preserves ordinary reset semantics on same-checkpoint truncation/rotation', () => {
+      const base = baseArgs({
+        sessionId: 'qoder-same-ckpt-reset',
+        cliId: 'qodercli',
+        cliSessionId: 'qoder-native-same',
+      });
+      recordSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(300, 30, 'qoder-ckpt-a'),
+        now: new Date('2026-06-10T10:00:00Z'),
+      });
+
+      // Same path truncated -> writes reset marker and bumps epoch
+      expect(recordSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(50, 5, 'qoder-ckpt-a'),
+        now: new Date('2026-06-10T10:01:00Z'),
+      })).toBeNull();
+
+      // Growth from post-truncation baseline is billed normally
+      expect(recordSessionUsage({
+        ...base,
+        ledgerDir: dir,
+        usage: qoderUsage(120, 15, 'qoder-ckpt-a'),
+        now: new Date('2026-06-10T10:02:00Z'),
+      })).toMatchObject({ inputTokens: 70, outputTokens: 10, epoch: 1 });
+
+      const rows = ledgerLines(dir);
+      expect(rows.filter(row => row.kind === 'reset')).toHaveLength(1);
+    });
+
+    it('preserves ordinary reset semantics when cliSessionId changes (native /new)', () => {
+      const oldBase = baseArgs({
+        sessionId: 'qoder-new-gen',
+        cliId: 'qodercli',
+        cliSessionId: 'qoder-old-sid',
+      });
+      const newBase = baseArgs({
+        sessionId: 'qoder-new-gen',
+        cliId: 'qodercli',
+        cliSessionId: 'qoder-new-sid',
+      });
+
+      anchorSessionUsage({
+        ...oldBase,
+        ledgerDir: dir,
+        usage: qoderUsage(1000, 100, 'qoder-ckpt-old'),
+        now: new Date('2026-06-10T10:00:00Z'),
+      });
+
+      // New native session starts at 10 -> re-anchors with reset record
+      expect(recordSessionUsage({
+        ...newBase,
+        ledgerDir: dir,
+        usage: qoderUsage(10, 2, 'qoder-ckpt-new'),
+        now: new Date('2026-06-10T10:01:00Z'),
+      })).toBeNull();
+
+      // Subsequent turns bill against the new session baseline, not old 1000
+      expect(recordSessionUsage({
+        ...newBase,
+        ledgerDir: dir,
+        usage: qoderUsage(40, 8, 'qoder-ckpt-new'),
+        now: new Date('2026-06-10T10:02:00Z'),
+      })).toMatchObject({ inputTokens: 30, outputTokens: 6 });
+
+      expect(ledgerLines(dir).filter(row => row.kind === 'reset')).toHaveLength(1);
+    });
+  });
 });

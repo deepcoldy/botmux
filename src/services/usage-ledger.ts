@@ -436,12 +436,14 @@ export function recordSessionUsage(args: RecordSessionUsageArgs): UsageLedgerRec
     };
 
     if (deltaInput < 0 || deltaOutput < 0 || deltaCacheRead < 0 || deltaCacheCreate < 0) {
-      // AtomCode native totals are monotonic within a session. A lower duplicate
-      // bucket is stale evidence, not /clear: retain the persisted cross-path
-      // high-water so deleting/reselecting it cannot bill the higher copy again.
-      // A regression at the SAME checkpoint or a native /new generation keeps
-      // the ordinary reset semantics.
-      if (args.cliId === 'atomcode' && prev?.nativeCheckpoint && cur.nativeCheckpoint
+      // AtomCode and Qoder CLI native totals are monotonic within a session. A
+      // lower duplicate copy at a different path (e.g. isolated BOT_HOME vs host
+      // config dir, or another project bucket/slug) is stale evidence, not
+      // /clear: retain the persisted cross-path high-water so switching between
+      // copies cannot bill the higher copy again. A regression at the SAME
+      // checkpoint or a native /new generation keeps the ordinary reset semantics.
+      if ((args.cliId === 'atomcode' || args.cliId === 'qodercli')
+        && prev?.nativeCheckpoint && cur.nativeCheckpoint
         && prev.cliSessionId && args.cliSessionId && prev.cliSessionId === args.cliSessionId
         && prev.nativeCheckpoint !== cur.nativeCheckpoint) return null;
 
