@@ -10,6 +10,7 @@
 import { constants as fsConstants, copyFileSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, unlinkSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
+import type { Session } from '../types.js';
 
 /** open_id 要被拼进沙盒白名单路径，所以形状必须收紧到飞书实际发的样子：
  *  `ou_` + 32 位十六进制。不合形状 fail-closed（拒绝 spawn），绝不拼路径。 */
@@ -157,6 +158,41 @@ let ownerChangedListener: AssistantOwnerChangedListener | null = null;
 export function setAssistantOwnerChangedListener(fn: AssistantOwnerChangedListener | null): void { ownerChangedListener = fn; }
 export function notifyAssistantOwnerChanged(larkAppId: string, chatId: string, newOwnerOpenId: string | null): void {
   try { ownerChangedListener?.(larkAppId, chatId, newOwnerOpenId); } catch { /* listener 自己兜 */ }
+}
+
+export interface NextForkLaunchFacts {
+  /** Live bot setting forwarded verbatim by every forkWorker init. */
+  readIsolation: boolean;
+  /** Frozen launch wrapper (or a resolved /cli snapshot), never a later live edit. */
+  wrapperCli?: string;
+  /** Owner isolation only while the live bot still enables assistantMode. */
+  assistantOwnerOpenId?: string;
+}
+
+/**
+ * Resolve the launch facts shared by forkWorker's next init and the `/adopt`
+ * resume-import preflight. In particular, a frozen no-wrapper session must not
+ * inherit a wrapper configured later, and a persisted assistant owner must not
+ * keep selecting an owner home after live assistantMode has been turned off.
+ */
+export function resolveNextForkLaunchFacts(input: {
+  session: Pick<Session, 'agentFrozen' | 'wrapperCli' | 'assistantOwnerOpenId' | 'cliLaunchSnapshot'>;
+  botConfig: { readIsolation?: boolean; assistantMode?: boolean; wrapperCli?: string };
+}): NextForkLaunchFacts {
+  const selected = input.session.cliLaunchSnapshot;
+  const wrapperCli = selected
+    ? selected.wrapperCli ?? undefined
+    : input.session.agentFrozen
+      ? input.session.wrapperCli
+      : input.session.wrapperCli ?? input.botConfig.wrapperCli;
+  const sessionOwner = input.session.assistantOwnerOpenId;
+  return {
+    readIsolation: input.botConfig.readIsolation === true,
+    wrapperCli,
+    assistantOwnerOpenId: input.botConfig.assistantMode === true && isValidAssistantOpenId(sessionOwner)
+      ? sessionOwner
+      : undefined,
+  };
 }
 
 /**

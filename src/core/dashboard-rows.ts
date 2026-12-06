@@ -176,10 +176,14 @@ export interface SessionRow extends SessionMessagePreview {
   openTodos?: { total: number; done: number; remaining: number; hasInProgress: boolean; items: Array<{ status: string; text: string }> };
   /** Native Agent CLI token usage for this session. Null means unavailable. */
   tokenUsage?: SessionTokenUsage | null;
+  /** Cumulative provider credit consumption (e.g. Qoder hosted subscription
+   *  models). Omitted when unavailable, non-billable, or zero. */
+  credits?: number;
   /** How full the context is right now (latest request's prompt size, window,
-   *  compactions). Computed together with `tokenUsage` from the same transcript
-   *  read, so it is absent whenever token scans are skipped (bulk lists) or the
-   *  CLI/transcript cannot prove a measurement. Feeds `botmux observe`. */
+   *  compactions, or native `percentUsed` for ratio-only models). Computed
+   *  together with `tokenUsage` from the same transcript read, so it is absent
+   *  whenever token scans are skipped (bulk lists) or the CLI/transcript cannot
+   *  prove a measurement. Feeds `botmux observe`. */
   contextUsage?: ObserveContext;
   /** Worker process PID, active rows only. Used by dashboard resource attribution. */
   workerPid?: number;
@@ -293,6 +297,7 @@ export function sessionLastActivityAtMs(s: Session): number {
 
 interface SessionRowUsage {
   tokenUsage: SessionTokenUsage | null;
+  credits?: number;
   contextUsage?: ObserveContext;
 }
 
@@ -317,8 +322,15 @@ function readSessionRowUsage(s: Session, workingDir?: string): SessionRowUsage {
     try { statuslineWindowTokens = readStatuslineSnapshot(config.session.dataDir, s.sessionId)?.contextWindowTokens; }
     catch { /* best-effort: the window is optional */ }
   }
+  const credits = typeof snapshot.credits === 'number' && Number.isFinite(snapshot.credits) && snapshot.credits > 0
+    ? snapshot.credits
+    : undefined;
   const contextUsage = buildContextUsage({ snapshot, contextObservation, statuslineWindowTokens });
-  return { tokenUsage: snapshot.tokens, ...(contextUsage ? { contextUsage } : {}) };
+  return {
+    tokenUsage: snapshot.tokens,
+    ...(credits !== undefined ? { credits } : {}),
+    ...(contextUsage ? { contextUsage } : {}),
+  };
 }
 
 function sessionOpenTodos(s: Session, workingDir?: string, fresh?: boolean): SessionRow['openTodos'] {

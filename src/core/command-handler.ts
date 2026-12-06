@@ -197,9 +197,9 @@ import { REWIND_BACKUP_RETENTION, pruneRewindBackupsBeside, registerRewindBackup
 import { trackProcessExited, waitAllWithin } from './producer-quiescence.js';
 import { clearBridgeTurnJournal } from '../services/bridge-turn-journal.js';
 import { resolveSessionTranscriptPath } from '../services/transcript-resolver.js';
-import { atomcodeResumeTargetExists } from '../services/atomcode-sessions.js';
-import { isolatedAtomcodeHomeForSession } from '../services/atomcode-launch-home.js';
 import { coordinationModeIsPrimary } from '../services/durable-coordination-runtime.js';
+import { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
+export { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
 import { acquireChatDeletionGuardSync } from '../services/chat-deletion-guard.js';
 import { rehomeReplyTargetState, inheritTurnReplyRouting } from './reply-target.js';
 import { isSharedAdoptSession } from './shared-adopt.js';
@@ -9471,6 +9471,52 @@ export async function discoverResumableSessionsForBot(
   }
 }
 
+interface ResumeImportLineage {
+  workingDir: DaemonSession['workingDir'];
+  hasHistory: boolean;
+  initForkSession?: boolean;
+  session: Pick<DaemonSession['session'],
+    | 'workingDir'
+    | 'cliSessionId'
+    | 'title'
+    | 'projectRouteRevision'
+    | 'projectImportSource'
+    | 'pendingSharedResumeImport'
+    | 'pendingSharedResumeImportGeneration'
+    | 'pendingSharedResumeImportPrevious'
+    | 'pendingForkSession'
+    | 'projectImportPending'>;
+}
+
+function captureResumeImportLineage(ds: DaemonSession): ResumeImportLineage {
+  return {
+    workingDir: ds.workingDir,
+    hasHistory: ds.hasHistory,
+    initForkSession: ds.initConfig?.forkSession,
+    session: {
+      workingDir: ds.session.workingDir,
+      cliSessionId: ds.session.cliSessionId,
+      title: ds.session.title,
+      projectRouteRevision: ds.session.projectRouteRevision,
+      projectImportSource: ds.session.projectImportSource,
+      pendingSharedResumeImport: ds.session.pendingSharedResumeImport,
+      pendingSharedResumeImportGeneration: ds.session.pendingSharedResumeImportGeneration,
+      pendingSharedResumeImportPrevious: ds.session.pendingSharedResumeImportPrevious
+        ? structuredClone(ds.session.pendingSharedResumeImportPrevious)
+        : undefined,
+      pendingForkSession: ds.session.pendingForkSession,
+      projectImportPending: ds.session.projectImportPending,
+    },
+  };
+}
+
+function applyResumeImportLineage(ds: DaemonSession, lineage: ResumeImportLineage): void {
+  ds.workingDir = lineage.workingDir;
+  ds.hasHistory = lineage.hasHistory;
+  if (ds.initConfig) ds.initConfig.forkSession = lineage.initForkSession;
+  Object.assign(ds.session, lineage.session);
+}
+
 /** Import (resume) a stored session into the current topic: re-spawn the bot's
  *  CLI via `--resume <cliSessionId>` in `cwd`. Mirrors the manual resume path —
  *  the worker owns the CLI (NOT an observe-adopt), so no `adoptedFrom` is set. */
@@ -9504,27 +9550,29 @@ export async function startResumeImportSession(
     }
     const owningAppId = current.larkAppId || larkAppId;
     const botConfig = owningAppId ? getBot(owningAppId).config : undefined;
-    const isolatedHome = owningAppId
-      ? isolatedAtomcodeHomeForSession({
-          larkAppId: owningAppId,
-          session: current.session,
-          initConfig: current.initConfig,
-          cliId: botConfig?.cliId,
-          botReadIsolation: botConfig?.readIsolation,
-          botWrapperCli: botConfig?.wrapperCli,
-          sessionDataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
-        })
-      : undefined;
-    if (isolatedHome && atomcodeResumeTargetExists({
-      cliSessionId: target.cliSessionId,
-      workingDir: target.cwd,
-      dataDir: isolatedHome,
-    }) !== true) {
+    if (isIsolatedResumeImportTargetUnavailable({
+      larkAppId: owningAppId,
+      session: current.session,
+      initConfig: current.initConfig,
+      cliId: botConfig?.cliId,
+      botReadIsolation: botConfig?.readIsolation,
+      botAssistantMode: botConfig?.assistantMode,
+      botWrapperCli: botConfig?.wrapperCli,
+      target,
+    })) {
       // Discovery scans the host home, but the worker's sandboxed Tier-1 probe
       // can only resume from the isolated home. Refuse BEFORE changing durable
       // state or claiming success; never silently demote an import to fresh.
       return { status: 'isolated_target_unavailable' as const, anchor: sessionAnchorId(current) };
     }
+    const previousLineage = captureResumeImportLineage(current);
+    const previousSession = { ...previousLineage.session };
+    delete previousSession.pendingSharedResumeImportPrevious;
+    current.session.pendingSharedResumeImportPrevious = {
+      ...previousSession,
+      workingDir: previousLineage.workingDir ?? previousLineage.session.workingDir ?? target.cwd,
+      hasHistory: previousLineage.hasHistory,
+    };
     current.workingDir = target.cwd;
     current.session.workingDir = target.cwd;
     current.session.cliSessionId = target.cliSessionId;
@@ -9544,16 +9592,96 @@ export async function startResumeImportSession(
     // sandboxed, matching restore semantics). Mark history so this is a resume.
     current.hasHistory = true;
     sessionStore.updateSession(current.session);
-    forkWorker(current, '', true);
+
+    const importedLineage = captureResumeImportLineage(current);
+    const importedRevision = current.session.projectRouteRevision;
+    const replies: Promise<void>[] = [];
+    const queueReply = (content: string): void => {
+      const reply = sessionReply(sessionAnchorId(current), content).then(() => undefined);
+      replies.push(reply);
+      void reply.catch(error => logger.warn(`[adopt] Failed to deliver resume-import reply: ${String(error)}`));
+    };
+    const importStillCurrent = (): boolean => (
+      current === ds
+      && current.session.status === 'active'
+      && deps.activeSessions.get(activeSessionKey(current)) === current
+      && current.session.projectRouteRevision === importedRevision
+      && current.session.cliSessionId === target.cliSessionId
+      && current.session.pendingSharedResumeImport === target.cliSessionId
+    );
+    const rollback = (): 'restored' | 'stale' | 'failed' => {
+      if (!importStillCurrent()) return 'stale';
+      applyResumeImportLineage(current, previousLineage);
+      try {
+        sessionStore.updateSession(current.session);
+      } catch (error) {
+        // Keep memory faithful to the last durable image if the compensating
+        // write fails; never pretend the old lineage was restored successfully.
+        applyResumeImportLineage(current, importedLineage);
+        logger.warn(`[adopt] Failed to roll back resume import: ${String(error)}`);
+        return 'failed';
+      }
+      noteProjectAssociationChanged(current.session);
+      return 'restored';
+    };
+    let admission: 'accepted' | 'deferred' | 'rejected' | undefined;
+    let deferredReplySent = false;
+    let terminal = false;
+    const succeed = (): void => {
+      if (terminal) return;
+      terminal = true;
+      queueReply(t('cmd.adopt.resume_success', {
+        cliName: sessionCliDisplayName(current), project, title: target.title || target.cliSessionId.slice(0, 8),
+      }, loc));
+    };
+    const reject = (): void => {
+      if (terminal) return;
+      terminal = true;
+      const outcome = rollback();
+      if (outcome === 'stale') return;
+      queueReply(t(outcome === 'failed'
+        ? 'cmd.adopt.resume_rollback_failed'
+        : 'cmd.adopt.resume_start_failed', { cliName: sessionCliDisplayName(current) }, loc));
+    };
+    let started: boolean;
+    try {
+      started = forkWorker(current, '', true, {
+        onAdmission: value => {
+          admission = value;
+          if (value === 'accepted') {
+            succeed();
+          } else if (value === 'rejected') {
+            reject();
+          } else if (!terminal && !deferredReplySent) {
+            deferredReplySent = true;
+            queueReply(t('cmd.adopt.resume_pending', { cliName: sessionCliDisplayName(current) }, loc));
+          }
+        },
+      });
+    } catch (error) {
+      logger.warn(`[adopt] Resume-import fork threw before admission: ${String(error)}`);
+      started = false;
+      reject();
+    }
     noteProjectAssociationChanged(current.session);
-    return { status: 'resumed' as const, anchor: sessionAnchorId(current) };
+    // Real forkWorker always reports a terminal/deferred admission. Preserve
+    // compatibility with older adapters/mocks while treating an explicit false
+    // without a callback as the rejection it represents.
+    if (!admission) {
+      if (started === false) reject();
+      else succeed();
+    }
+    return { status: 'resumed' as const, anchor: sessionAnchorId(current), replies };
   });
   if (resumed.status === 'gone') {
     await replyNoSession((content) => sessionReply(sessionAnchorId(ds), content), loc);
     return;
   }
   if (resumed.status === 'isolated_target_unavailable') {
-    await sessionReply(resumed.anchor, t('cmd.adopt.isolated_resume_unavailable', undefined, loc));
+    await sessionReply(
+      resumed.anchor,
+      t('cmd.adopt.isolated_resume_unavailable', { cliName: sessionCliDisplayName(ds) }, loc),
+    );
     return;
   }
   if (resumed.status === 'pending') {
@@ -9564,8 +9692,7 @@ export async function startResumeImportSession(
     return;
   }
 
-  const cliName = sessionCliDisplayName(ds);
-  await sessionReply(sessionAnchorId(ds), t('cmd.adopt.resume_success', { cliName, project, title: target.title || target.cliSessionId.slice(0, 8) }, loc));
+  await Promise.all(resumed.replies);
 }
 
 /** Freeze the command's source before attachment preparation or panel delivery. */

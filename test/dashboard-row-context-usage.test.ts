@@ -128,6 +128,59 @@ describe('Codex row context', () => {
   });
 });
 
+describe('Qoder CLI ratio-only row context and credits', () => {
+  it('projects ratio-only contextUsage and credits for Qoder hosted models', () => {
+    vi.mocked(getSessionUsageWithContext).mockReturnValue({
+      snapshot: {
+        context: { usedTokens: 0, percentUsed: 12 },
+        tokens: null,
+        turnTokens: null,
+        credits: 2.81,
+      },
+      contextObservation: { measuredAtMs: MEASURED_AT, compactions: null, source: 'qoder-jsonl' },
+    });
+
+    const row = composeRowFromActive(activeSession('qodercli'));
+    expect(row.tokenUsage).toBeNull();
+    expect(row.credits).toBe(2.81);
+    expect(row.contextUsage).toEqual({
+      usedTokens: 0,
+      windowTokens: null,
+      percentUsed: 12,
+      compactions: null,
+      measuredAt: MEASURED_AT,
+      source: 'qoder-jsonl',
+    });
+  });
+
+  it('omits credits when absent, zero, or invalid while still projecting valid ratio-only context', () => {
+    for (const badCredits of [undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      vi.mocked(getSessionUsageWithContext).mockReturnValue({
+        snapshot: {
+          context: { usedTokens: 0, percentUsed: 12 },
+          tokens: null,
+          turnTokens: null,
+          ...(badCredits !== undefined ? { credits: badCredits } : {}),
+        },
+        contextObservation: { measuredAtMs: MEASURED_AT, compactions: null, source: 'qoder-jsonl' },
+      });
+      const row = composeRowFromActive(activeSession('qodercli'));
+      expect('credits' in row).toBe(false);
+      expect(row.contextUsage?.percentUsed).toBe(12);
+    }
+  });
+
+  it('still drops usedTokens=0 without percentUsed for token-based CLIs', () => {
+    vi.mocked(getSessionUsageWithContext).mockReturnValue({
+      snapshot: { context: { usedTokens: 0 }, tokens: null, turnTokens: null },
+      contextObservation: { measuredAtMs: MEASURED_AT, compactions: 0, source: 'claude-transcript' },
+    });
+    const row = composeRowFromActive(activeSession('claude-code'));
+    expect('contextUsage' in row).toBe(false);
+    expect('credits' in row).toBe(false);
+  });
+});
+
 describe('absent unless proven', () => {
   it('omits the block (and keeps token totals) when the read produced no observation', () => {
     vi.mocked(getSessionUsageWithContext).mockReturnValue({

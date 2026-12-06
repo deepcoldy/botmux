@@ -155,6 +155,12 @@ describe('quota fallback chain switch', () => {
     const ds = makeDs({}, {
       pendingSharedResumeImport: 'claude-native-1',
       pendingSharedResumeImportGeneration: 7,
+      pendingSharedResumeImportPrevious: {
+        workingDir: '/old/repo',
+        hasHistory: true,
+        pendingSharedResumeImport: 'claude-native-1',
+        projectRouteRevision: 7,
+      },
     });
     activeDs = ds;
     const { reply, fallThrough, args } = trigger(ds);
@@ -178,6 +184,10 @@ describe('quota fallback chain switch', () => {
     expect(ds.session.cliSessionId).toBeUndefined();
     expect(ds.session.pendingSharedResumeImport).toBeUndefined();
     expect(ds.session.pendingSharedResumeImportGeneration).toBeUndefined();
+    // The pre-import lineage snapshot belongs to the abandoned CLI conversation;
+    // a fresh-CLI switch must drop it so a later callback-less fork cannot
+    // mis-settle the stale snapshot (spurious success / corrupting rollback).
+    expect(ds.session.pendingSharedResumeImportPrevious).toBeUndefined();
     expect(ds.hasHistory).toBe(false);
     expect(ds.session.replyTargets[opts.turnId]).toMatchObject({ rootMessageId: 'om_root', senderOpenId: HUMAN });
     expect(ds.session.failedTurnRecovery).toMatchObject({ originalTurnId: TURN, turnId: opts.turnId });

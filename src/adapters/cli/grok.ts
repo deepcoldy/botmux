@@ -219,6 +219,7 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
       promptInjection,
       replyDelivery,
       solo,
+      readIsolation,
     }) {
       const args: string[] = [];
       if (!disableCliBypass) {
@@ -281,6 +282,7 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
           builtinSkillBlock: builtinSkillBlockForInjectsSessionContext(larkAppId, locale, {
             asksViaHook: false,
             whiteboardEnabled: whiteboardEnabled(),
+            launch: { cliId: 'grok', redirected: readIsolation === true },
           }),
           // replyDelivery / solo frozen by the daemon for this session, like the
           // claude / pi / omp system prompts: without them a transcript-default

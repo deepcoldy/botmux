@@ -47,6 +47,7 @@ import {
   enableAutostart,
   managedToolDirs,
   mergePathEntries,
+  mergeShellProbePaths,
   plistPathFromContent,
   refreshAutostart,
   resolveLoginShellPath,
@@ -213,6 +214,99 @@ describe('login shell PATH', () => {
   it('returns undefined when no shell answers', () => {
     vi.mocked(spawnSync).mockImplementation((() => ({ status: 1, stdout: '', stderr: '' })) as never);
     expect(resolveLoginShellPath()).toBeUndefined();
+  });
+
+  it('mergeShellProbePaths keeps interactive-prepended tool dirs ahead of /usr/bin', () => {
+    // Debian/Ubuntu shape: `-lc` returns early at `~/.bashrc`'s interactive
+    // guard (`case $- in *i*)`) and emits only `~/.profile` + system dirs,
+    // while `-ic` runs `conda init` / `nvm` and prepends user toolchains ahead
+    // of `/usr/local/bin:/usr/bin`. Merging must NOT sink `miniconda3/bin`
+    // behind `/usr/bin` (which flipped tmux from 3.6a back to /usr/bin/tmux 3.3a).
+    const lc = '/home/u/.local/bin:/usr/local/bin:/usr/bin:/bin';
+    const ic = '/home/u/.local/bin:/home/u/miniconda3/bin:/home/u/miniconda3/condabin:/usr/local/bin:/usr/bin:/bin:/opt/tail';
+    expect(mergeShellProbePaths([lc, ic])).toBe(
+      '/home/u/.local/bin:/home/u/miniconda3/bin:/home/u/miniconda3/condabin:/usr/local/bin:/usr/bin:/bin:/opt/tail',
+    );
+    // macOS shape: `.zprofile` (`-lc`) prepends `/opt/homebrew/bin`, while
+    // `.zshrc` (`-ic` from a minimal PATH) prepends `~/.bun/bin` ahead of `/usr/bin`.
+    expect(mergeShellProbePaths([
+      '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+      '/home/u/.bun/bin:/usr/bin:/bin',
+    ])).toBe('/opt/homebrew/bin:/usr/local/bin:/home/u/.bun/bin:/usr/bin:/bin');
+  });
+
+  it('resolveLoginShellPath probes bash/zsh before /bin/sh when SHELL is unset and preserves interactive PATH order', () => {
+    vi.stubEnv('SHELL', '');
+    vi.mocked(spawnSync).mockImplementation(((cmd: string, args: string[] | undefined) => {
+      const flag = args?.[0] ?? '';
+      calls.push({ cmd, args: [...(args || [])] });
+      if (cmd.endsWith('sh') && !cmd.endsWith('bash') && !cmd.endsWith('zsh')) {
+        return { status: 0, stdout: 'BOTMUX_LOGIN_PATH=/usr/local/bin:/usr/bin:/bin\n', stderr: '' };
+      }
+      if (cmd.endsWith('bash') && (flag === '-lic' || flag === '-lc')) {
+        // Standalone `~/.bash_profile` shape: login bash probes do NOT source
+        // `~/.bashrc`, so only `-ic` sees user toolchains prepended in `~/.bashrc`.
+        return { status: 0, stdout: 'BOTMUX_LOGIN_PATH=/home/u/.local/bin:/usr/local/bin:/usr/bin:/bin\n', stderr: '' };
+      }
+      if (cmd.endsWith('bash') && flag === '-ic') {
+        return {
+          status: 0,
+          stdout: 'BOTMUX_LOGIN_PATH=/home/u/.local/bin:/home/u/miniconda3/bin:/usr/local/bin:/usr/bin:/bin\n',
+          stderr: '',
+        };
+      }
+      return { status: 1, stdout: '', stderr: '' };
+    }) as never);
+
+    const resolved = resolveLoginShellPath();
+    expect(resolved).toBe('/home/u/.local/bin:/home/u/miniconda3/bin:/usr/local/bin:/usr/bin:/bin');
+    const parts = resolved!.split(':');
+    expect(parts.indexOf('/home/u/miniconda3/bin')).toBeLessThan(parts.indexOf('/usr/bin'));
+    // `/bin/sh` must not be probed ahead of `/bin/bash`.
+    const bashIdx = calls.findIndex(c => c.cmd === '/bin/bash');
+    const shIdx = calls.findIndex(c => c.cmd === '/bin/sh');
+    expect(bashIdx).toBeGreaterThanOrEqual(0);
+    expect(shIdx).toBeGreaterThan(bashIdx);
+  });
+
+  it('bootHookPath drops live-server tmux protocol shims from persisted units', () => {
+    const merged = bootHookPath({
+      callerPath: '/tmp/tmux-1001/.botmux-server-bin/3185431:/tmp/tmux-1001/.botmux-server-bin:/home/u/.local/bin:/usr/bin',
+      targetPlatform: 'linux',
+    });
+    expect(merged).not.toContain('.botmux-server-bin');
+    expect(merged).toBe('/home/u/.local/bin:/usr/bin');
+  });
+
+  it('fallback shells only append missing entries and never jump ahead of primary $SHELL, and slow login profiles do not starve -ic', () => {
+    vi.stubEnv('SHELL', '/bin/zsh');
+    vi.stubEnv('PATH', '/usr/bin:/bin:/home/u/miniconda3/bin');
+    const seenPathEnvs: string[] = [];
+    vi.mocked(spawnSync).mockImplementation(((cmd: string, args: string[] | undefined, options?: any) => {
+      const flag = args?.[0] ?? '';
+      calls.push({ cmd, args: [...(args || [])] });
+      if (options?.env?.PATH) seenPathEnvs.push(String(options.env.PATH));
+      if (cmd === '/bin/zsh' && flag === '-lic') {
+        // Simulate `.zprofile` hanging (ETIMEDOUT): `-lc` must be skipped so `-ic` runs.
+        return { status: null, stdout: '', stderr: '', signal: 'SIGTERM', error: Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' }) };
+      }
+      if (cmd === '/bin/zsh' && flag === '-ic') {
+        return { status: 0, stdout: 'BOTMUX_LOGIN_PATH=/home/u/miniconda3/bin:/usr/local/bin:/usr/bin:/bin\n', stderr: '' };
+      }
+      if (cmd === '/bin/bash') {
+        // Stale `~/.bashrc` tries to prepend `/opt/stale-bash/bin` ahead of `/usr/local/bin`:
+        // must NOT jump ahead of primary `/bin/zsh`'s `miniconda3/bin`!
+        return { status: 0, stdout: 'BOTMUX_LOGIN_PATH=/opt/stale-bash/bin:/usr/local/bin:/usr/bin:/bin\n', stderr: '' };
+      }
+      return { status: 1, stdout: '', stderr: '' };
+    }) as never);
+
+    const resolved = resolveLoginShellPath(200, 400);
+    expect(resolved).toBe('/home/u/miniconda3/bin:/usr/local/bin:/usr/bin:/bin:/opt/stale-bash/bin');
+    // `-lc` on `/bin/zsh` was skipped after `-lic` timed out.
+    expect(calls.some(c => c.cmd === '/bin/zsh' && c.args[0] === '-lc')).toBe(false);
+    // Clean baseline PATH used during probe (never the caller's inverted PATH).
+    expect(seenPathEnvs.every(p => !p.includes('miniconda3'))).toBe(true);
   });
 });
 
