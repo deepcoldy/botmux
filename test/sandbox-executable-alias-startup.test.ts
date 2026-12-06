@@ -31,8 +31,13 @@ describe.skipIf(!canRunBwrap)('sandbox startup with an executable under a home a
       const tool = join(tools, 'fakecli');
       writeFileSync(tool, `#!/bin/sh
 echo CLI-STARTED
-if cat '${secret}' >/dev/null 2>&1; then echo SECRET-READ; else echo SECRET-DENIED; fi
-if cat '${lexicalTools}/private.txt' >/dev/null 2>&1; then echo NESTED-SECRET-READ; else echo NESTED-SECRET-DENIED; fi
+# 按读到的内容判定，而不是 cat 退出码：root 在 user namespace 内仍有
+# CAP_DAC_OVERRIDE，能读 mode 000 的空遮罩文件（退出码 0、内容为空）；
+# 非 root 则 EACCES。遮罩生效时两种 uid 下捕获到的内容都为空。
+home_out=$(cat '${secret}' 2>/dev/null || true)
+if [ -n "$home_out" ]; then echo SECRET-READ; else echo SECRET-DENIED; fi
+nested_out=$(cat '${lexicalTools}/private.txt' 2>/dev/null || true)
+if [ -n "$nested_out" ]; then echo NESTED-SECRET-READ; else echo NESTED-SECRET-DENIED; fi
 if touch '${lexicalTools}/unexpected' 2>/dev/null; then echo TOOL-WRITE; else echo TOOL-READONLY; fi
 `);
       chmodSync(tool, 0o755);
