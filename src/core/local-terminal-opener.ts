@@ -2,6 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { config } from '../config.js';
 import { isolatedAtomcodeHomeForSession } from '../services/atomcode-launch-home.js';
+import { isolatedQoderHomeForSession, resolveQoderConfigDirForLocalResume } from '../services/qoder-launch-home.js';
 import { delimiter } from 'node:path';
 import type { DaemonSession } from './types.js';
 import { resolveSessionLaunchModel } from './session-model.js';
@@ -40,6 +41,7 @@ interface EffectiveCliConfig {
   model?: string;
   env?: Record<string, string>;
   envUnset?: readonly string[];
+  readIsolation?: boolean;
 }
 
 function shellQuote(value: string): string {
@@ -60,7 +62,7 @@ function onPath(bin: string): boolean {
 }
 
 function effectiveCliConfig(ds: DaemonSession): EffectiveCliConfig {
-  let botCfg: { cliId?: CliId; cliPathOverride?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; model?: string; env?: Record<string, string>; envUnset?: readonly string[] } | undefined;
+  let botCfg: { cliId?: CliId; cliPathOverride?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; model?: string; env?: Record<string, string>; envUnset?: readonly string[]; readIsolation?: boolean } | undefined;
   try { botCfg = getBot(ds.larkAppId).config; } catch { /* tests / deregistered bot */ }
   const skipBotSet = !!(ds.session.cliLaunchSnapshot || ds.session.cliInstanceBinding);
   return {
@@ -74,6 +76,8 @@ function effectiveCliConfig(ds: DaemonSession): EffectiveCliConfig {
     model: ds.initConfig?.model ?? resolveSessionLaunchModel(ds, botCfg),
     env: ds.initConfig?.env ?? (skipBotSet ? undefined : botCfg?.env),
     envUnset: ds.initConfig?.envUnset ?? botCfg?.envUnset,
+    readIsolation: ds.initConfig?.readIsolation
+      ?? (ds.session.sandbox === false || ds.session.sandbox === 'off' ? undefined : botCfg?.readIsolation),
   };
 }
 
@@ -137,6 +141,7 @@ export function localCliCommandForSession(ds: DaemonSession): LocalCliCommandRes
       sessionId: ds.session.sessionId,
       cliSessionId: ds.session.cliSessionId,
     }) ?? null;
+    const sessionDataDir = process.env.SESSION_DATA_DIR ?? config.session.dataDir;
     const localResumeDataDir = cfg.cliId === 'atomcode'
       ? resolveAtomcodeDataDirForLocalResume({
           cliId: 'atomcode',
@@ -150,11 +155,37 @@ export function localCliCommandForSession(ds: DaemonSession): LocalCliCommandRes
           initConfig: ds.initConfig,
           cliId: cfg.cliId,
           botWrapperCli: cfg.wrapperCli,
-          sessionDataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
+          sessionDataDir,
         }))
       : null;
+    const localResumeQoderDir = cfg.cliId === 'qodercli'
+      ? resolveQoderConfigDirForLocalResume({
+          cliId: 'qodercli',
+          sessionId: ds.session.sessionId,
+          cliSessionId: ds.session.cliSessionId,
+          cwd,
+          larkAppId: ds.larkAppId,
+          isolatedConfigDir: isolatedQoderHomeForSession({
+            larkAppId: ds.larkAppId,
+            session: ds.session,
+            initConfig: ds.initConfig,
+            cliId: cfg.cliId,
+            botReadIsolation: cfg.readIsolation,
+            botWrapperCli: cfg.wrapperCli,
+            sessionDataDir,
+          }),
+          env: cfg.env,
+          envUnset: cfg.envUnset,
+          assistantOwnerOpenId: ds.session.assistantOwnerOpenId ?? ds.initConfig?.assistantOwnerOpenId,
+          sessionDataDir,
+        })
+      : null;
     const envOpts = {
-      env: localResumeDataDir ? { ...cfg.env, ATOMCODE_HOME: localResumeDataDir } : cfg.env,
+      env: localResumeDataDir
+        ? { ...cfg.env, ATOMCODE_HOME: localResumeDataDir }
+        : localResumeQoderDir
+          ? { ...cfg.env, QODER_CONFIG_DIR: localResumeQoderDir }
+          : cfg.env,
       envUnset: cfg.envUnset,
     };
     resumeEnv = adapter.buildResumeCommandEnv?.(envOpts);
