@@ -356,6 +356,10 @@ interface AutoCompactState {
   restartHold?: {
     reason: string;
     since: number;
+    /** Generation of the restarting incarnation that owns this hold. Begin,
+     *  release and teardown tokens must match it (monotonic supersession for
+     *  newer begins). */
+    ownerGeneration?: number;
     /** 'prompt_ready' holds release on the replacement prompt_ready (ordinary
      *  restarts); 'settled' holds (Codex auto-upgrade with post-prompt
      *  runtime/thread verification) release only on the verified settled edge. */
@@ -475,9 +479,12 @@ export class AutoCompactCoordinator {
     releaseOn: 'prompt_ready' | 'settled' = 'prompt_ready',
   ): void {
     const state = this.states.get(sessionId) ?? { attempt: 0 };
+    const existingHold = state.restartHold;
+    // A begin from an older hold owner (stale worker's late IPC) must not
+    // replace or downgrade the active hold. A newer generation supersedes.
     if (ownerGeneration !== undefined
-      && state.generation !== undefined
-      && state.generation !== ownerGeneration) {
+      && existingHold?.ownerGeneration !== undefined
+      && ownerGeneration < existingHold.ownerGeneration) {
       return;
     }
     if (state.timer) {
@@ -485,20 +492,35 @@ export class AutoCompactCoordinator {
       state.timer = undefined;
     }
     state.attempt = 0;
-    state.restartHold = { reason, since: this.now(), releaseOn };
+    // Once a verification-gated ('settled') hold is active, a same-generation
+    // begin (e.g. a /restart folded into the upgrade window) must not downgrade
+    // it to the weaker prompt_ready release class.
+    const effectiveReleaseOn: 'prompt_ready' | 'settled' =
+      existingHold?.releaseOn === 'settled' ? 'settled' : releaseOn;
+    state.restartHold = { reason, since: this.now(), ownerGeneration, releaseOn: effectiveReleaseOn };
     this.states.set(sessionId, state);
   }
 
   /**
-   * Release a restart hold at the matching edge. `prompt_ready` releases
-   * ordinary-restart holds; `settled` releases Codex auto-upgrade holds whose
-   * prompt_ready precedes runtime/thread verification. Mode-scoped so an
-   * early prompt_ready cannot clear a verification-gated upgrade hold.
+   * Release a restart hold at the matching edge. `mode` selects the release
+   * class; `ownerGeneration` (when both sides define it) must match the hold
+   * owner so a stale worker's ready/settled cannot clear a newer hold.
    */
-  releaseArmHold(sessionId: string, mode: 'prompt_ready' | 'settled' = 'prompt_ready'): void {
+  releaseArmHold(
+    sessionId: string,
+    mode: 'prompt_ready' | 'settled' = 'prompt_ready',
+    ownerGeneration?: number,
+  ): boolean {
     const state = this.states.get(sessionId);
-    if (!state?.restartHold || state.restartHold.releaseOn !== mode) return;
+    const hold = state?.restartHold;
+    if (!hold || hold.releaseOn !== mode) return false;
+    if (ownerGeneration !== undefined
+      && hold.ownerGeneration !== undefined
+      && ownerGeneration !== hold.ownerGeneration) {
+      return false;
+    }
     state.restartHold = undefined;
+    return true;
   }
 
   private restartHoldActive(state: AutoCompactState): boolean {
@@ -550,9 +572,14 @@ export class AutoCompactCoordinator {
       state.timer = undefined;
     }
     // A worker-level teardown (worker exit / sweep suspension / transfer
-    // detach) ends any restart hold tied to the outgoing incarnation; the
-    // replacement's ready edge or a fresh restart-begin re-establishes it.
-    state.restartHold = undefined;
+    // detach) ends a restart hold only when the token matches the HOLD owner;
+    // a stale worker's teardown must not clear a newer generation's hold.
+    if (state.restartHold) {
+      const holdOwner = state.restartHold.ownerGeneration;
+      if (ownerGeneration === undefined || holdOwner === undefined || holdOwner === ownerGeneration) {
+        state.restartHold = undefined;
+      }
+    }
     // The busy/teardown edge ends this idle arm's chain; the next idle
     // observation arms a fresh debounce and a fresh retry budget.
     state.attempt = 0;

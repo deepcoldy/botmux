@@ -39364,17 +39364,26 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         releaseOn,
       );
     },
-    onCliReady(ds) {
+    onCliReady(ds, context) {
       // Replacement CLI reached prompt_ready: release ordinary-restart holds so
       // its first idle observation arms a full debounce. Verification-gated
       // upgrade holds are mode-scoped and stay until cli_restart_settled.
-      autoCompactCoordinator.releaseArmHold(ds.session.sessionId, 'prompt_ready');
+      // Re-observe once after release so a quiet session (whose idle screen
+      // edge was consumed during the hold) still arms the chain.
+      const released = autoCompactCoordinator.releaseArmHold(
+        ds.session.sessionId, 'prompt_ready', context.workerGeneration,
+      );
+      if (released) observeAutoCompact(ds, 'idle');
     },
-    onCliRestartSettled(ds) {
+    onCliRestartSettled(ds, context) {
       // Codex auto-upgrade reached its verified-ready terminal: release the
-      // verification-gated hold. Failure terminals keep the hold (TTL backstop
-      // and subsequent restart-begin/worker-exit converge it).
-      autoCompactCoordinator.releaseArmHold(ds.session.sessionId, 'settled');
+      // verification-gated hold (generation-matched) and re-observe idle so
+      // the post-upgrade compact gets its full debounce even without a new
+      // screen event. Failure terminals keep the hold (TTL/next begin/exit).
+      const released = autoCompactCoordinator.releaseArmHold(
+        ds.session.sessionId, 'settled', context.workerGeneration,
+      );
+      if (released) observeAutoCompact(ds, 'idle');
     },
     onTransferDetach(ds, context) {
       // Routing transfer retirement bypasses onWorkerExit and persistent detach

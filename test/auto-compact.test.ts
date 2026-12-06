@@ -852,19 +852,44 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
     expect(vi.getTimerCount()).toBe(1);
   });
 
-  it('holdArm from a stale generation does not clear the current arm (R9 P2-2)', () => {
-    const h = makeTeardownHarness({ generation: 2 });
-    h.coordinator.observe(h.observation); // gen-2 arm pending
+  it('hold ownership is generation-scoped with monotonic supersession (R10 P2-1)', () => {
+    const h = makeTeardownHarness({ generation: 1 });
+    h.coordinator.observe(h.observation); // gen-1 arm pending
     expect(vi.getTimerCount()).toBe(1);
 
-    // Stale gen-1 begin (old worker late IPC): token mismatch -> no effect.
-    h.coordinator.holdArm('s1', 'restart-begin:cli_restart:old', 1, 'prompt_ready');
-    expect(vi.getTimerCount()).toBe(1);
-
-    // Current gen-2 begin sets the hold and clears the arm.
+    // A legitimate newer-generation restart supersedes the old arm: the gen-2
+    // begin clears the gen-1 timer and owns the hold.
     h.coordinator.holdArm('s1', 'restart-begin:slash', 2, 'prompt_ready');
     expect(vi.getTimerCount()).toBe(0);
-    h.coordinator.releaseArmHold('s1', 'prompt_ready');
+
+    // A stale older begin (old worker late IPC) must not replace the newer hold.
+    h.coordinator.holdArm('s1', 'restart-begin:cli_restart:old', 1, 'prompt_ready');
+    // Stale release/teardown tokens must not clear the gen-2 hold.
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 1)).toBe(false);
+    h.coordinator.cancelArm('s1', 1);
+    // The gen-2 hold still blocks observations.
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // The matching owner release clears the hold and the next idle arms.
+    expect(h.coordinator.releaseArmHold('s1', 'prompt_ready', 2)).toBe(true);
+    h.coordinator.observe(h.observation);
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it('cancelArm clears a hold only when the teardown generation matches the hold owner (R10 P2-1.2)', () => {
+    const h = makeTeardownHarness();
+    // Gen-2 hold with no pending arm.
+    h.coordinator.holdArm('s1', 'restart-begin:transfer', 2, 'prompt_ready');
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Stale gen-1 teardown (e.g. old worker exit) is a wildcard-free mismatch.
+    h.coordinator.cancelArm('s1', 1);
+    h.coordinator.observe(h.observation); // hold still active -> no arm
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Matching gen-2 teardown clears the hold.
+    h.coordinator.cancelArm('s1', 2);
     h.coordinator.observe(h.observation);
     expect(vi.getTimerCount()).toBe(1);
   });
@@ -1318,8 +1343,8 @@ describe('auto-compact unattended worker write gate', () => {
     // replacement prompt_ready releases it via onCliReady.
     expect(daemon).toContain('autoCompactCoordinator.holdArm(');
     expect(daemon).toContain('autoCompactCoordinator.releaseArmHold(');
-    expect(daemon).toContain('onCliReady(ds)');
-    expect(daemon).toContain('onCliRestartSettled(ds)');
+    expect(daemon).toContain('onCliReady(ds, context)');
+    expect(daemon).toContain('onCliRestartSettled(ds, context)');
     // Restart-begin from a stale worker generation is ignored; upgrade holds
     // are released only on the verified settled edge, not intermediate ready.
     expect(daemon).toContain('context.workerGeneration !== ds.workerGeneration');
