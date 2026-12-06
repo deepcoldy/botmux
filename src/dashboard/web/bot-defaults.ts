@@ -418,6 +418,28 @@ export function findBotDefaultsSection(id: string | null | undefined): BotDefaul
 }
 
 /**
+ * 「自动跟群」「进群 / 话题自动开启」两组控件在 Oncall 工作台重构后登记到了 Oncall 专属
+ * 区块（仅国内飞书 + 启用工作目录的 Bot 显示该 Tab）。但国际版 Lark（brand='lark'）/
+ * apiOnly 形态下 Oncall Tab 被过滤，同一组控件仍由 WorkingDirSection 的非 flat 分支渲染在
+ * Common 的 Working Directory 格子里。深链解析与落点查找用这组 id / 字段键把这些迁移项
+ * 分流回 working-dir；企微 / 钉钉的能力表 `autoStart:false`，控件本就不渲染，不做回退。
+ */
+export const ONCALL_AUTOMATION_SECTION_IDS = ['oncall-owner-group-follow', 'oncall-auto-start'] as const;
+
+const ONCALL_AUTOMATION_FIELD_KEYS: ReadonlySet<string> = new Set(
+  BOT_DEFAULTS_SECTIONS
+    .filter(section => (ONCALL_AUTOMATION_SECTION_IDS as readonly string[]).includes(section.id))
+    .flatMap(section => [...(section.fieldKeys ?? []), ...(section.aliasKeys ?? [])]),
+);
+
+export function isOncallAutomationField(key: string | null | undefined): boolean {
+  return Boolean(key && ONCALL_AUTOMATION_FIELD_KEYS.has(key));
+}
+
+/** 不支持 Oncall 工作台的形态下，迁移区块的旧宿主区块 id。 */
+export const ONCALL_AUTOMATION_FALLBACK_SECTION_ID = 'working-dir';
+
+/**
  * `#/bot-defaults?bot=<appId>&tab=<分类>&section=<区块>&field=<配置项>` 深链；都不给就是 Bot 配置页本身。
  * 给了区块就不必再给分类，页面按区块所在的分类切过去。
  */

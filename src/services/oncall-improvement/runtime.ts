@@ -192,8 +192,15 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
   };
   const draftAuthority = () => {
     const current = scope(), bot = current.bot;
-    return sha256(JSON.stringify([current.fingerprint, current.owner, bot.larkAppId, bot.larkAppSecret,
-      bot.brand, bot.openApiBaseUrl, boundLarkPlatformPolicy(bot), bot.ownerGroupFollow]));
+    // 草稿诊断 / 补权 / 授权是在未落盘配置上跑的长链路异步操作。首次配置时没有已保存的
+    // oncallSelfImprovement，scope().fingerprint 固定为 ''，若只拼 current.fingerprint 就会漏掉
+    // Oncall 启停与工作目录变化：补权写链中途 owner 关闭 Oncall，围栏仍判 current 并继续建版发布。
+    // 这里无条件纳入 Oncall 资格与目录的实时状态，使 current() 在任何配置形态下都能发现人工干预。
+    return sha256(JSON.stringify([current.fingerprint, current.owner, current.available,
+      bot.apiOnly === true, normalizeBrand(bot.brand),
+      bot.defaultOncall?.enabled === true, bot.defaultOncall?.since ?? null, bot.defaultOncall?.workingDir ?? null,
+      bot.larkAppId, bot.larkAppSecret, bot.openApiBaseUrl,
+      boundLarkPlatformPolicy(bot), bot.ownerGroupFollow]));
   };
   async function inspectDraft(bot: BotConfig, owner: string, settings: OncallSelfImprovementConfig) {
     const signal = AbortSignal.timeout(28_000);

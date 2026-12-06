@@ -915,9 +915,10 @@ describe('⌘K reaches the Bot config page, its categories and each bot', () => 
     class FakeEl {
       parent: FakeEl | null = null;
       children: FakeEl[] = [];
-      constructor(readonly tag: string, readonly classes: string[] = [], readonly text = '', readonly id = '') {}
+      constructor(readonly tag: string, readonly classes: string[] = [], readonly text = '', readonly id = '', readonly attrs: Record<string, string> = {}) {}
       add(...kids: FakeEl[]): this { for (const kid of kids) { kid.parent = this; this.children.push(kid); } return this; }
       get textContent(): string { return this.text + this.children.map(kid => kid.textContent).join(''); }
+      getAttribute(name: string): string | null { return this.attrs[name] ?? null; }
       matches(selector: string): boolean {
         return selector.split(',').map(part => part.trim()).some(part => (part.startsWith('.') ? this.classes.includes(part.slice(1)) : this.tag === part));
       }
@@ -960,6 +961,25 @@ describe('⌘K reaches the Bot config page, its categories and each bot', () => 
       const root = new FakeEl('main').add(tabButton);
       const result = resolveBotDefaultsTarget({ tab: 'security', section: section('codex-auth'), field: null }, doc(root), zh);
       expect(result).toEqual({ target: tabButton, block: 'center', missing: zh('botDefaults.sectionCodexAuth') });
+    });
+
+    it('lands migrated automation fields back in the Working Directory tile for non-Oncall profiles', () => {
+      // 国际版 Lark / apiOnly 形态下 normalizeDeepLinkForBot 把链接校正回 working-dir，
+      // 但 field 仍是从 Oncall 区块迁来的自动接待键；resolver 要在 Working Directory 格子里
+      // 按控件形状（这里是「自动排除群」开关按钮）找到行，而不是报「当前 Bot 不显示」。
+      const label = zh('botDefaults.autoStartExcludedChats');
+      const toggle = new FakeEl('button', ['btn-sm'], label);
+      const tile = new FakeEl('section', ['bd-tile'], '', botDefaultsSectionDomId('working-dir'))
+        .add(new FakeEl('section', ['bd-section']).add(
+          new FakeEl('h4', ['bd-subsection-title'], zh('botDefaults.sectionAutoStart')),
+          toggle,
+        ));
+      const root = new FakeEl('main').add(new FakeEl('button', [], '', 'bd-tab-common'), tile);
+      const link = { tab: 'common' as const, section: section('working-dir'), field: 'botDefaults.autoStartExcludedChats' };
+      const result = resolveBotDefaultsTarget(link, doc(root), zh, 'lark');
+      expect(result.missing).toBeNull();
+      expect(result.block).toBe('center');
+      expect(result.target).toBe(toggle);
     });
 
     it('finds a section that shares its tile with another one by its heading', () => {

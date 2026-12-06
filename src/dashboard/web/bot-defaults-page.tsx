@@ -116,6 +116,9 @@ import {
   type CodexArchiveInapplicable,
   findBotDefaultsSection,
   parseBotDefaultsTab,
+  ONCALL_AUTOMATION_SECTION_IDS,
+  ONCALL_AUTOMATION_FALLBACK_SECTION_ID,
+  isOncallAutomationField,
 } from './bot-defaults.js';
 import {
   descriptionPreview,
@@ -890,16 +893,19 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
 
 export type BotDefaultsDeepLink = { tab: BotDefaultsTab; section: BotDefaultsSection | null; field: string | null };
 
-const ONCALL_AUTOMATION_SECTIONS = ['oncall-owner-group-follow', 'oncall-auto-start'] as const;
-
 export function readBotDefaultsDeepLink(): BotDefaultsDeepLink | null {
   const field = hashQueryParam('field');
   const sectionId = hashQueryParam('section');
-  const moved = sectionId === 'working-dir' && field && ONCALL_AUTOMATION_SECTIONS
-    .map(id => findBotDefaultsSection(id))
-    .find(section => section?.fieldKeys?.includes(field)
-      || (section?.id === 'oncall-owner-group-follow' && field === 'botDefaults.ownerGroupFollow')
-      || (section?.id === 'oncall-auto-start' && field === 'botDefaults.sectionAutoStart'));
+  // 显式指向企微 / 钉钉的链接没有 Oncall 工作台 Tab：旧 Working Directory 字段不迁移到 Oncall 区块，
+  // 保留 common + working-dir 落点（这些平台的自动接待控件受能力表 autoStart:false 关闭，找不到时
+  // 由落点逻辑给出「当前 Bot 不显示」提示，与重构前行为一致）。
+  const urlProvider = hashQueryParam('provider');
+  const oncallWorkspaceInUrl = !urlProvider || urlProvider === 'lark' || urlProvider === 'feishu';
+  const moved = oncallWorkspaceInUrl && sectionId === 'working-dir' && field
+    ? ONCALL_AUTOMATION_SECTION_IDS
+      .map(id => findBotDefaultsSection(id))
+      .find(section => section?.fieldKeys?.includes(field) || section?.aliasKeys?.includes(field))
+    : undefined;
   const named = moved || findBotDefaultsSection(sectionId);
   // 平台专属区块只在带 provider=<那个平台> 的链接上生效（⌘K 的专属条目都带）；没带，或者部署里已确认
   // 没有那个平台的机器人，就按未知区块处理（忽略），和这些区块登记之前一样。
@@ -910,7 +916,34 @@ export function readBotDefaultsDeepLink(): BotDefaultsDeepLink | null {
   // 区块决定分类：手写链接里 tab 与 section 对不上时，以区块所在的分类为准。
   const tab = section?.tab ?? parseBotDefaultsTab(hashQueryParam('tab'));
   // 不在该区块登记表里的配置项（手写 / 过期链接）当没给：落到区块本身，不误报「当前 Bot 不显示」。
-  return tab ? { tab, section, field: field && section?.fieldKeys?.includes(field) ? field : null } : null;
+  // 例外：迁移到 Oncall 区块的自动跟群 / 接待字段在不支持 Oncall 工作台的形态回退到 working-dir
+  // 渲染，字段键仍要保留给行内落点查找。
+  const fieldRegistered = Boolean(field && (section?.fieldKeys?.includes(field)
+    || (section?.id === ONCALL_AUTOMATION_FALLBACK_SECTION_ID && isOncallAutomationField(field))));
+  return tab ? { tab, section, field: fieldRegistered ? field : null } : null;
+}
+
+/**
+ * 深链消费前按当前选中 Bot 的形态校正落点。Oncall 工作台 Tab 只对国内飞书（非 apiOnly、
+ * brand !== 'lark'）开放；国际版 Lark / apiOnly 形态下该 Tab 被过滤，自动跟群 / 自动接待
+ * 控件仍由 WorkingDirSection 的非 flat 分支渲染在 Common 的 Working Directory 格子里。
+ * 解析阶段按登记表把旧 working-dir 字段迁到了 Oncall 区块，这里把不支持该 Tab 的形态改回
+ * working-dir（字段保留，交给 resolveBotDefaultsTarget 在宿主格子里找行）。
+ */
+export function normalizeDeepLinkForBot(
+  link: BotDefaultsDeepLink,
+  bot: unknown,
+  provider: ProviderKind,
+): BotDefaultsDeepLink {
+  // 调用方可能传飞书 BotDefaultsRow 或企微 WecomConnectionDto；只有飞书形态的 brand/apiOnly 参与判定。
+  const row = bot as { apiOnly?: boolean; brand?: string | null } | undefined;
+  const oncallWorkspace = provider === 'lark' && Boolean(row) && !row?.apiOnly && row?.brand !== 'lark';
+  if (oncallWorkspace || !link.section) return link;
+  if ((ONCALL_AUTOMATION_SECTION_IDS as readonly string[]).includes(link.section.id)) {
+    const workingDir = findBotDefaultsSection(ONCALL_AUTOMATION_FALLBACK_SECTION_ID);
+    if (workingDir) return { tab: 'common', section: workingDir, field: link.field };
+  }
+  return link;
 }
 
 /**
@@ -953,7 +986,10 @@ export function resolveBotDefaultsTarget(
   // 整个区块从顶部露出（高的区块居中会把标题滚出屏幕）；分类栏和某一行居中。
   const sectionEl = section.tile ? findLabeledElement(tile, label(section.titleKey))?.closest<HTMLElement>('.bd-section') ?? tile : tile;
   if (!link.field) return { target: sectionEl, block: 'start', missing: null };
-  const automation = section.id === 'oncall-owner-group-follow' || section.id === 'oncall-auto-start';
+  // 迁移字段在不支持 Oncall 工作台的形态下回退到 working-dir 时，仍按自动跟群 / 接待控件的
+  // 形状（按钮 / 输入框 / aria-label、无规则时的新增按钮）查找落点。
+  const automation = (ONCALL_AUTOMATION_SECTION_IDS as readonly string[]).includes(section.id)
+    || isOncallAutomationField(link.field);
   const fieldLabel = findLabeledElement(sectionEl, label(link.field), automation);
   if (automation) {
     // When no rule exists yet, take the user to the action that creates one.
@@ -1332,7 +1368,10 @@ export function BotDefaultsPage() {
     for (const name of ['tab', 'section', 'field']) clearHashQueryParam(name);
     // 企业微信 Bot 渲染出来就落在企业微信卡片上，否则是飞书卡片。
     const provider: ProviderKind = selectedWecom ? 'wecom' : 'lark';
-    window.requestAnimationFrame(() => focusBotDefaultsTarget(link, tr, provider));
+    // 国际版 Lark / apiOnly 形态没有 Oncall Tab：把迁移到 Oncall 区块的字段校正回 Working Directory。
+    const targetLink = normalizeDeepLinkForBot(link, selectedWecom ?? selectedBot ?? undefined, provider);
+    setActiveTab(targetLink.tab);
+    window.requestAnimationFrame(() => focusBotDefaultsTarget(targetLink, tr, provider));
   }, [selectedBot,selectedWecom?.id,wecomReadyKey,wecomConfigurationKey]);
 
   // 用户在名单里点了别的机器人：带 provider=wecom 打开时的自动选择和还没落点的深链都作废（不跳、不提示）。
@@ -1364,7 +1403,9 @@ export function BotDefaultsPage() {
     for (const name of ['tab', 'section', 'field']) clearHashQueryParam(name);
     if (step === 'drop') return;
     const provider: ProviderKind = selectedWecom ? 'wecom' : 'lark';
-    window.requestAnimationFrame(() => focusBotDefaultsTarget(link, tr, provider));
+    const targetLink = normalizeDeepLinkForBot(link, selectedWecom ?? selectedBot ?? undefined, provider);
+    setActiveTab(targetLink.tab);
+    window.requestAnimationFrame(() => focusBotDefaultsTarget(targetLink, tr, provider));
   }, [wecomLink, choosingWecom, activeTab, selectedWecom?.id, selectedBot, wecomReadyKey, wecomFailedKey, wecomConfigurationKey]);
 
   const patchBot = useCallback<PatchBot>((appId, patch) => {
