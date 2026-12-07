@@ -1494,15 +1494,17 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
   );
 
   // The ask broker is process-global: these cases share it and must not overlap.
-  it.sequential.each(['allow', 'deny', 'wrong-answerer', 'timeout', 'refused', 'foreign', 'duplicate', 'cancelled', 'bypass', 'resume',
-    'file-allow', 'file-missing', 'file-changed'] as const)(
+  it.sequential.each(['allow', 'deny', 'wrong-answerer', 'timeout', 'refused', 'foreign', 'duplicate', 'cancelled', 'resolved',
+    'interrupt', 'bypass', 'resume', 'file-allow', 'file-missing', 'file-changed'] as const)(
     'binds a native permission to one human-approved operation when CLI bypass is disabled: %s', async outcome => {
       resetAskBroker(); setCanTalkChecker((_app, _chat, by) => by === 'ou_owner');
       const dir = mkdtempSync(join(tmpdir(), 'botmux-native-permission-'));
       const fakeCodex = join(dir, 'fake-codex');
       const logPath = join(dir, 'requests.jsonl');
       copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex); chmodSync(fakeCodex, 0o755);
-      const control = new ControlCollector(dir); await control.listen();
+      const control = new ControlCollector(dir);
+      control.turnInterrupt = true;
+      await control.listen();
       const posts: any[] = [], cards: PendingAsk[] = [];
       let routeError: unknown;
       setCardDispatcher({ send: async ask => { cards.push(ask); return { messageId: 'om_permission' }; } });
@@ -1546,7 +1548,14 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
             questions: [{ allowCustom: false, options: [{ key: 'allow' }, { key: 'deny' }] }] });
           expect(posts[0]).not.toHaveProperty('answererOpenId');
           expect(replies()).toEqual([]);
-          if (outcome === 'cancelled') {
+          if (outcome === 'interrupt') {
+            const target = () => control.markers.find(m => m.kind === 'interrupt_target'
+              && m.payload.replyTurnId === 'om_permission_input')?.payload;
+            await waitFor(harness, () => !!target());
+            // The fake acknowledges the stop but keeps the native turn open.
+            control.interrupt('stop', target()!.turnEpoch);
+          }
+          if (outcome === 'cancelled' || outcome === 'resolved' || outcome === 'interrupt') {
             await waitFor(harness, () => listPendingAsks().length === 0);
             expect(submitAsk({ askId: cards[0].askId, nonce: cards[0].nonce,
               by: 'ou_owner', selections: [['allow']] })).not.toBe('accepted');
@@ -1561,7 +1570,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
               selections: [[outcome === 'deny' || outcome === 'wrong-answerer' ? 'deny' : 'allow']] })).toBe('accepted');
           }
         }
-        if (outcome === 'cancelled') {
+        if (outcome === 'cancelled' || outcome === 'resolved' || outcome === 'interrupt') {
           await new Promise(resolve => setTimeout(resolve, 200));
           expect(replies()).toEqual([]);
         } else {
@@ -1574,6 +1583,59 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
         expect(routeError).toBeUndefined();
       } finally {
         await stopChild(harness.child); await control.close(); resetAskBroker();
+        http.closeAllConnections(); await new Promise<void>(resolve => http.close(() => resolve()));
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each(['interrupt-held', 'resolved'] as const)(
+    'withdraws a pending native question card before the native turn completes: %s', async outcome => {
+      const dir = mkdtempSync(join(tmpdir(), 'botmux-native-user-input-withdraw-'));
+      const fakeCodex = join(dir, 'fake-codex');
+      const logPath = join(dir, 'requests.jsonl');
+      copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex); chmodSync(fakeCodex, 0o755);
+      const control = new ControlCollector(dir);
+      control.turnInterrupt = true;
+      await control.listen();
+      let closed = false;
+      let respond: ((result: unknown) => void) | undefined;
+      const http = createHttpServer((req, res) => {
+        req.resume();
+        req.on('end', () => {
+          if (req.url !== '/api/asks') { res.writeHead(400).end(); return; }
+          res.on('close', () => { closed = true; });
+          respond = result => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(result)); };
+        });
+      });
+      await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
+      const port = (http.address() as { port: number }).port;
+      writeFileSync(join(dir, '.botmux-origin-capability.json'), JSON.stringify({
+        sessionId: SESSION_ID, capability: 'a'.repeat(64), turnId: 'om_native_withdraw', dispatchAttempt: 1, ipcPort: port,
+      }), { mode: 0o600 });
+      const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', `user-input-${outcome}`, control.bootstrap.path, {
+        env: { BOTMUX_SEND_RELAY: dir, BOTMUX_ORIGIN_CHANNEL_ID: '', SESSION_DATA_DIR: dir,
+          BOTMUX_LARK_APP_ID: 'app-test', BOTMUX_CHAT_ID: 'oc_test', BOTMUX_ROOT_MESSAGE_ID: 'om_test' },
+      });
+      const target = () => control.markers.find(m => m.kind === 'interrupt_target' && m.payload.replyTurnId === 'om_native_withdraw')?.payload;
+      const receipt = () => control.markers.find(m => m.kind === 'interrupt_result' && m.payload.requestId === 'stop')?.payload;
+      try {
+        await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
+        harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput('Ask me', undefined, 'om_native_withdraw')}\r`);
+        await waitFor(harness, () => respond !== undefined);
+        if (outcome === 'interrupt-held') {
+          await waitFor(harness, () => !!target());
+          control.interrupt('stop', target()!.turnEpoch);
+          await waitFor(harness, () => receipt()?.status === 'delivered');
+        }
+        // The fake app-server never completes this turn: only the withdrawal itself can close the card.
+        await waitFor(harness, () => closed, 10_000);
+        expect(control.finals).toEqual([]);
+        respond!({ kind: 'answered', answers: [['Production'], ['Lark']], by: 'ou_late', comment: null });
+        await new Promise(resolve => setTimeout(resolve, 200));
+        expect(readRequests(logPath).some(r => r.id === 9201 && r.result !== undefined)).toBe(false);
+      } finally {
+        await stopChild(harness.child); await control.close();
         http.closeAllConnections(); await new Promise<void>(resolve => http.close(() => resolve()));
         rmSync(dir, { recursive: true, force: true });
       }

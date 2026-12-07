@@ -199,6 +199,11 @@ function completeTurn(request) {
       if (behavior === 'permission-cancelled') setTimeout(() => {
         notify('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } }); pendingUserInput = undefined;
       }, 200);
+      // app-server settled the request itself; the native turn stays open.
+      if (behavior === 'permission-resolved') {
+        const { requestId } = pendingUserInput;
+        setTimeout(() => notify('serverRequest/resolved', { threadId, requestId }), 200);
+      }
       if (behavior === 'permission-file-changed') setTimeout(() => {
         notify('item/started', { threadId, turnId, item: { id: params.itemId, type: 'fileChange', status: 'inProgress',
           changes: [{ path: '/tmp/other.txt', kind: { type: 'update' }, diff: '-old\n+other' }] } });
@@ -223,6 +228,10 @@ function completeTurn(request) {
       setTimeout(() => { notify('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } }); pendingUserInput = undefined; }, 200);
     }
     if (behavior === 'user-input-exit') setTimeout(() => process.exit(1), 200);
+    if (behavior === 'user-input-resolved') {
+      const { requestId } = pendingUserInput;
+      setTimeout(() => notify('serverRequest/resolved', { threadId, requestId }), 200);
+    }
     return;
   }
   if (behavior.startsWith('async-user-input') && turnAttempt === 1) {
@@ -532,6 +541,8 @@ function handle(request) {
   }
   if (request.method === 'turn/interrupt' && behavior.startsWith('user-input')) {
     if (behavior === 'user-input-interrupt-error') { reject(request.id, -32000, 'interrupt failed'); return; }
+    // Acknowledge, but keep the turn open like an app-server still aborting its tools.
+    if (behavior === 'user-input-interrupt-held') { respond(request.id, {}); return; }
     const pending = pendingUserInput;
     pendingUserInput = undefined;
     respond(request.id, {});

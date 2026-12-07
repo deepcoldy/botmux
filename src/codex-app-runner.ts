@@ -964,6 +964,8 @@ async function interruptTurn(requestId: string, turnEpoch: number): Promise<void
   if (!turn.interruptRequest) {
     const priorInterruptRequested = turn.interruptRequested;
     turn.interruptRequested = true;
+    // A stopped turn must not take an answer: withdraw its open question/permission cards now.
+    cancelUserInputRequests(nativeId);
     turn.interruptRequest = client.request('turn/interrupt', { threadId: tid, turnId: nativeId }, { timeoutMs: 8_000 })
       .then(() => true, error => {
         writeLine(`[codex-app] turn interrupt failed: ${asError(error).message}`);
@@ -1554,6 +1556,15 @@ function handleNotification(msg: JsonObject, replayedAfterResponse = false): voi
   const params = msg.params ?? {};
   if (params.threadId !== threadId) {
     sideQuestion.observe(msg.method, params);
+    return;
+  }
+  if (msg.method === 'serverRequest/resolved') {
+    // app-server settled this request itself (e.g. interrupted); its card can no longer answer it.
+    const pending = userInputRequests.get(params.requestId);
+    if (pending) {
+      userInputRequests.delete(params.requestId);
+      pending.controller.abort();
+    }
     return;
   }
   if (msg.method === 'thread/settings/updated') {
