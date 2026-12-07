@@ -40,6 +40,10 @@ const EVENTS_INSPECT_CACHE_MAX_ENTRIES = 512;
  *  windows (e.g. 1s/2s FAT/HFS+/ext3/NFS ticks) where a same-timestamp overwrite
  *  could otherwise serve stale cached results. */
 const STABILITY_HORIZON_MS = 2_050;
+/** Max retained chars for a cached native session id (the wire/filename grammar caps at 128). */
+const CACHED_INDEX_ID_MAX_CHARS = 128;
+/** Max retained chars for a cached working directory (real paths fit the OS PATH_MAX). */
+const CACHED_WORKING_DIR_MAX_CHARS = 4096;
 
 // Compute open(2) flags lazily with optional chaining so test suites that
 // partially mock `node:fs` without `constants` can safely import and invoke
@@ -142,6 +146,27 @@ function isStatPastStabilityHorizon(st: BigIntStats, nowMs: number = wallClockNo
     && nowMs - bigintNsToMs(st.ctimeNs) >= STABILITY_HORIZON_MS;
 }
 
+/**
+ * Whether a stat's timestamps are too coarse (or non-independent) for
+ * stat-signature-only cache reuse. Mirrors the conservative quantum check in
+ * `atomcode-usage.ts`: sub-second residues aligned to whole milliseconds indicate
+ * ms / 10ms / 1s / 2s timestamp quanta (exFAT/FAT/HFS+/ext3/NFS). On FAT-style
+ * filesystems ctime can also equal the mtime that `utimes` re-pins, so a
+ * same-size rewrite can keep the whole five-field signature unchanged. On such
+ * stamps the cache is bypassed (every call re-reads) instead of risking a stale
+ * summary; a false positive only costs the cache hit, never correctness.
+ */
+function isCoarseOrNonIndependentStamp(st: BigIntStats): boolean {
+  const mSubNs = st.mtimeNs % 1_000_000_000n;
+  const cSubNs = st.ctimeNs % 1_000_000_000n;
+  const coarseQuantum = mSubNs % 1_000_000n === 0n && cSubNs % 1_000_000n === 0n;
+  return coarseQuantum || st.ctimeNs === st.mtimeNs;
+}
+
+function capCachedString(value: string, maxChars: number): string {
+  return value.length > maxChars ? value.slice(0, maxChars) : value;
+}
+
 function setBoundedCacheEntry<K, V>(map: Map<K, V>, maxEntries: number, key: K, entry: V): void {
   if (map.has(key)) {
     map.delete(key);
@@ -218,6 +243,30 @@ export function __getAtomcodeSessionsCacheStatsForTest(): {
     maxEventsEntries: EVENTS_INSPECT_CACHE_MAX_ENTRIES,
     stabilityHorizonMs: STABILITY_HORIZON_MS,
   };
+}
+
+/** Test-only: maximum retained character lengths of cached strings, proving the
+ *  count-bounded LRU is also byte-bounded (prompts/paths/ids are capped). */
+export function __getAtomcodeSessionsCacheRetentionForTest(): {
+  indexIdMaxChars: number;
+  indexWorkingDirMaxChars: number;
+  eventsPromptMaxChars: number;
+} {
+  let indexIdMaxChars = 0;
+  let indexWorkingDirMaxChars = 0;
+  let eventsPromptMaxChars = 0;
+  for (const entry of indexMetaCache.values()) {
+    if (entry.summary.kind === 'valid') {
+      indexIdMaxChars = Math.max(indexIdMaxChars, entry.summary.id.length);
+      indexWorkingDirMaxChars = Math.max(indexWorkingDirMaxChars, entry.summary.workingDir.length);
+    }
+  }
+  for (const entry of eventsInspectCache.values()) {
+    if (entry.adoptResult?.kind === 'ok') {
+      eventsPromptMaxChars = Math.max(eventsPromptMaxChars, entry.adoptResult.firstUserPrompt.length);
+    }
+  }
+  return { indexIdMaxChars, indexWorkingDirMaxChars, eventsPromptMaxChars };
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -353,7 +402,12 @@ function parseAtomcodeIndexSummary(raw: string): CachedAtomcodeIndexSummary {
   } catch {
     return { kind: 'invalid' };
   }
-  if (!isRecord(parsed) || typeof parsed.id !== 'string' || parsed.id.length === 0) {
+  if (
+    !isRecord(parsed)
+    || typeof parsed.id !== 'string'
+    || parsed.id.length === 0
+    || parsed.id.length > CACHED_INDEX_ID_MAX_CHARS
+  ) {
     return { kind: 'invalid' };
   }
   if (parsed.v !== undefined && (!isNonNegativeInt(parsed.v) || parsed.v > MAX_ATOMCODE_META_VERSION)) {
@@ -376,7 +430,7 @@ function parseAtomcodeIndexSummary(raw: string): CachedAtomcodeIndexSummary {
   return Object.freeze({
     kind: 'valid' as const,
     id: parsed.id,
-    workingDir: parsed.working_dir,
+    workingDir: capCachedString(parsed.working_dir, CACHED_WORKING_DIR_MAX_CHARS),
     isAdoptableOwner: parsed.owner === undefined || parsed.owner === 'native',
     isAdoptableOrigin: parsed.origin === undefined || parsed.origin === 'manual',
     isEmptyMessageCount: parsed.message_count === 0,
@@ -436,6 +490,7 @@ function readAtomcodeIndexSync(indexPath: string, expectedNativeId: string): Rea
     cached
     && sameFileStatSignature(cached.sig, lstatSig)
     && isStatPastStabilityHorizon(lst)
+    && !isCoarseOrNonIndependentStamp(lst)
   ) {
     touchCacheEntry(indexMetaCache, cacheKey, cached);
     indexCacheHits += 1;
@@ -487,6 +542,7 @@ function readAtomcodeIndexSync(indexPath: string, expectedNativeId: string): Rea
       stAfter.isFile()
       && sameFileStatSignature(sigBefore, sigAfter)
       && isStatPastStabilityHorizon(stAfter)
+      && !isCoarseOrNonIndependentStamp(stAfter)
     ) {
       setBoundedCacheEntry(indexMetaCache, INDEX_META_CACHE_MAX_ENTRIES, cacheKey, {
         sig: sigAfter,
@@ -579,6 +635,7 @@ function checkAtomcodeEventsHeaderSync(eventsPath: string): EventsHeaderStatus {
     && cached.headerStatus !== undefined
     && sameFileStatSignature(cached.sig, lstatSig)
     && isStatPastStabilityHorizon(lst)
+    && !isCoarseOrNonIndependentStamp(lst)
   ) {
     touchCacheEntry(eventsInspectCache, cacheKey, cached);
     eventsCacheHits += 1;
@@ -638,6 +695,7 @@ function checkAtomcodeEventsHeaderSync(eventsPath: string): EventsHeaderStatus {
       stAfter.isFile()
       && sameFileStatSignature(sigBefore, sigAfter)
       && isStatPastStabilityHorizon(stAfter)
+      && !isCoarseOrNonIndependentStamp(stAfter)
     ) {
       const prev = eventsInspectCache.get(cacheKey);
       const nextEntry: EventsInspectCacheEntry =
@@ -826,6 +884,7 @@ async function readAtomcodeIndexAsync(
     cached
     && sameFileStatSignature(cached.sig, lstatSig)
     && isStatPastStabilityHorizon(lst)
+    && !isCoarseOrNonIndependentStamp(lst)
   ) {
     touchCacheEntry(indexMetaCache, cacheKey, cached);
     indexCacheHits += 1;
@@ -876,6 +935,7 @@ async function readAtomcodeIndexAsync(
       stAfter.isFile()
       && sameFileStatSignature(sigBefore, sigAfter)
       && isStatPastStabilityHorizon(stAfter)
+      && !isCoarseOrNonIndependentStamp(stAfter)
     ) {
       setBoundedCacheEntry(indexMetaCache, INDEX_META_CACHE_MAX_ENTRIES, cacheKey, {
         sig: sigAfter,
@@ -931,6 +991,7 @@ async function inspectAtomcodeEventsForAdopt(
     && cached.adoptResult !== undefined
     && sameFileStatSignature(cached.sig, lstatSig)
     && isStatPastStabilityHorizon(lst)
+    && !isCoarseOrNonIndependentStamp(lst)
   ) {
     touchCacheEntry(eventsInspectCache, cacheKey, cached);
     eventsCacheHits += 1;
@@ -991,7 +1052,10 @@ async function inspectAtomcodeEventsForAdopt(
       }
       const cleaned = stripBotmuxDisplayBlocks(rawText).trim();
       if (!cleaned) return null;
-      return { kind: 'ok', firstUserPrompt: cleaned };
+      // Only the 80-char title is ever consumed from this result (see the
+      // `nativeTitle || truncateTitle(firstUserPrompt)` fallback), so store the
+      // bounded title rather than a multi-MB prompt in the 512-entry cache.
+      return { kind: 'ok', firstUserPrompt: truncateTitle(cleaned) };
     };
 
     while (
@@ -1078,6 +1142,7 @@ async function inspectAtomcodeEventsForAdopt(
       stAfter.isFile()
       && sameFileStatSignature(sigBefore, sigAfter)
       && isStatPastStabilityHorizon(stAfter)
+      && !isCoarseOrNonIndependentStamp(stAfter)
     ) {
       const prev = eventsInspectCache.get(cacheKey);
       const nextEntry: EventsInspectCacheEntry =
