@@ -42,8 +42,6 @@ const EVENTS_INSPECT_CACHE_MAX_ENTRIES = 512;
 const STABILITY_HORIZON_MS = 2_050;
 /** Max retained chars for a cached native session id (the wire/filename grammar caps at 128). */
 const CACHED_INDEX_ID_MAX_CHARS = 128;
-/** Max retained chars for a cached working directory (real paths fit the OS PATH_MAX). */
-const CACHED_WORKING_DIR_MAX_CHARS = 4096;
 
 // Compute open(2) flags lazily with optional chaining so test suites that
 // partially mock `node:fs` without `constants` can safely import and invoke
@@ -147,24 +145,35 @@ function isStatPastStabilityHorizon(st: BigIntStats, nowMs: number = wallClockNo
 }
 
 /**
- * Whether a stat's timestamps are too coarse (or non-independent) for
- * stat-signature-only cache reuse. Mirrors the conservative quantum check in
- * `atomcode-usage.ts`: sub-second residues aligned to whole milliseconds indicate
- * ms / 10ms / 1s / 2s timestamp quanta (exFAT/FAT/HFS+/ext3/NFS). On FAT-style
- * filesystems ctime can also equal the mtime that `utimes` re-pins, so a
- * same-size rewrite can keep the whole five-field signature unchanged. On such
- * stamps the cache is bypassed (every call re-reads) instead of risking a stale
- * summary; a false positive only costs the cache hit, never correctness.
+ * Whether a stat's timestamps sit on a coarse quantum that makes
+ * stat-signature-only reuse unsafe. Mirrors the conservative check in
+ * `atomcode-usage.ts`: sub-second residues aligned to whole milliseconds
+ * indicate ms / 10ms / 1s / 2s timestamp quanta (exFAT/FAT/HFS+/ext3/NFS),
+ * where a same-size rewrite with a re-pinned mtime can keep the signature
+ * unchanged. On such stamps the cache is bypassed (every call re-reads); a
+ * false positive only costs the cache hit, never correctness.
+ *
+ * Equality of mtimeNs and ctimeNs is NOT itself a coarse signal: on ordinary
+ * ext4 the kernel stamps both from the same write clock with equal
+ * fine-grained (non-millisecond-aligned) values, and blocking those would
+ * disable the cache on the production filesystem.
  */
-function isCoarseOrNonIndependentStamp(st: BigIntStats): boolean {
+function hasCoarseTimestampQuantum(st: BigIntStats): boolean {
   const mSubNs = st.mtimeNs % 1_000_000_000n;
   const cSubNs = st.ctimeNs % 1_000_000_000n;
-  const coarseQuantum = mSubNs % 1_000_000n === 0n && cSubNs % 1_000_000n === 0n;
-  return coarseQuantum || st.ctimeNs === st.mtimeNs;
+  return mSubNs % 1_000_000n === 0n && cSubNs % 1_000_000n === 0n;
 }
 
-function capCachedString(value: string, maxChars: number): string {
-  return value.length > maxChars ? value.slice(0, maxChars) : value;
+/** Cache-eligibility threshold for a retained working directory. Oversized
+ *  values are still kept in full for cwd matching and `/adopt` results, but the
+ *  summary is not cached: truncating the string would both change matching
+ *  semantics and, via V8 sliced-string backing stores, fail to release memory. */
+const CACHED_WORKING_DIR_MAX_CHARS = 4096;
+
+function isIndexSummaryCacheable(summary: CachedAtomcodeIndexSummary): boolean {
+  // `invalid` entries carry no retained strings (negative cache); valid
+  // summaries already have id length bounded by the parser.
+  return summary.kind === 'invalid' || summary.workingDir.length <= CACHED_WORKING_DIR_MAX_CHARS;
 }
 
 function setBoundedCacheEntry<K, V>(map: Map<K, V>, maxEntries: number, key: K, entry: V): void {
@@ -430,7 +439,7 @@ function parseAtomcodeIndexSummary(raw: string): CachedAtomcodeIndexSummary {
   return Object.freeze({
     kind: 'valid' as const,
     id: parsed.id,
-    workingDir: capCachedString(parsed.working_dir, CACHED_WORKING_DIR_MAX_CHARS),
+    workingDir: parsed.working_dir,
     isAdoptableOwner: parsed.owner === undefined || parsed.owner === 'native',
     isAdoptableOrigin: parsed.origin === undefined || parsed.origin === 'manual',
     isEmptyMessageCount: parsed.message_count === 0,
@@ -490,7 +499,7 @@ function readAtomcodeIndexSync(indexPath: string, expectedNativeId: string): Rea
     cached
     && sameFileStatSignature(cached.sig, lstatSig)
     && isStatPastStabilityHorizon(lst)
-    && !isCoarseOrNonIndependentStamp(lst)
+    && !hasCoarseTimestampQuantum(lst)
   ) {
     touchCacheEntry(indexMetaCache, cacheKey, cached);
     indexCacheHits += 1;
@@ -542,7 +551,8 @@ function readAtomcodeIndexSync(indexPath: string, expectedNativeId: string): Rea
       stAfter.isFile()
       && sameFileStatSignature(sigBefore, sigAfter)
       && isStatPastStabilityHorizon(stAfter)
-      && !isCoarseOrNonIndependentStamp(stAfter)
+      && !hasCoarseTimestampQuantum(stAfter)
+      && isIndexSummaryCacheable(summary)
     ) {
       setBoundedCacheEntry(indexMetaCache, INDEX_META_CACHE_MAX_ENTRIES, cacheKey, {
         sig: sigAfter,
@@ -635,7 +645,7 @@ function checkAtomcodeEventsHeaderSync(eventsPath: string): EventsHeaderStatus {
     && cached.headerStatus !== undefined
     && sameFileStatSignature(cached.sig, lstatSig)
     && isStatPastStabilityHorizon(lst)
-    && !isCoarseOrNonIndependentStamp(lst)
+    && !hasCoarseTimestampQuantum(lst)
   ) {
     touchCacheEntry(eventsInspectCache, cacheKey, cached);
     eventsCacheHits += 1;
@@ -695,7 +705,7 @@ function checkAtomcodeEventsHeaderSync(eventsPath: string): EventsHeaderStatus {
       stAfter.isFile()
       && sameFileStatSignature(sigBefore, sigAfter)
       && isStatPastStabilityHorizon(stAfter)
-      && !isCoarseOrNonIndependentStamp(stAfter)
+      && !hasCoarseTimestampQuantum(stAfter)
     ) {
       const prev = eventsInspectCache.get(cacheKey);
       const nextEntry: EventsInspectCacheEntry =
@@ -884,7 +894,7 @@ async function readAtomcodeIndexAsync(
     cached
     && sameFileStatSignature(cached.sig, lstatSig)
     && isStatPastStabilityHorizon(lst)
-    && !isCoarseOrNonIndependentStamp(lst)
+    && !hasCoarseTimestampQuantum(lst)
   ) {
     touchCacheEntry(indexMetaCache, cacheKey, cached);
     indexCacheHits += 1;
@@ -935,7 +945,8 @@ async function readAtomcodeIndexAsync(
       stAfter.isFile()
       && sameFileStatSignature(sigBefore, sigAfter)
       && isStatPastStabilityHorizon(stAfter)
-      && !isCoarseOrNonIndependentStamp(stAfter)
+      && !hasCoarseTimestampQuantum(stAfter)
+      && isIndexSummaryCacheable(summary)
     ) {
       setBoundedCacheEntry(indexMetaCache, INDEX_META_CACHE_MAX_ENTRIES, cacheKey, {
         sig: sigAfter,
@@ -991,7 +1002,7 @@ async function inspectAtomcodeEventsForAdopt(
     && cached.adoptResult !== undefined
     && sameFileStatSignature(cached.sig, lstatSig)
     && isStatPastStabilityHorizon(lst)
-    && !isCoarseOrNonIndependentStamp(lst)
+    && !hasCoarseTimestampQuantum(lst)
   ) {
     touchCacheEntry(eventsInspectCache, cacheKey, cached);
     eventsCacheHits += 1;
@@ -1142,7 +1153,7 @@ async function inspectAtomcodeEventsForAdopt(
       stAfter.isFile()
       && sameFileStatSignature(sigBefore, sigAfter)
       && isStatPastStabilityHorizon(stAfter)
-      && !isCoarseOrNonIndependentStamp(stAfter)
+      && !hasCoarseTimestampQuantum(stAfter)
     ) {
       const prev = eventsInspectCache.get(cacheKey);
       const nextEntry: EventsInspectCacheEntry =

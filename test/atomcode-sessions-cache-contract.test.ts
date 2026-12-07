@@ -243,7 +243,7 @@ describe('atomcode stat-cache stability contract', () => {
     expect(finalStats.indexMisses).toBe(warm.indexMisses + 1);
   });
 
-  it('bounds retained cache strings: prompts to 80 chars, ids to 128, working dirs to 4096', async () => {
+  it('bounds retained prompt and id strings in the caches (byte-bounded LRU)', async () => {
     // This test exercises cache retention with ordinary fine-grained stamps;
     // advance the module clock so the freshly written fixtures' kernel ctime
     // (which cannot be pinned backward) passes the dual-clock stability window.
@@ -264,20 +264,8 @@ describe('atomcode stat-cache stability contract', () => {
       mtime: past,
     });
 
-    // B. Over-long working_dir (5000 chars): retained summary caps it at 4096.
-    const longWd = `${workDir}/${'d'.repeat(5_000)}`;
-    writeSession({
-      nativeId: SESS_2,
-      cwd: longWd,
-      indexBody: JSON.stringify({
-        v: 1, id: SESS_2, user_renamed: true, name: 'Long Wd',
-        owner: 'native', origin: 'manual', working_dir: longWd,
-        created_at: 1_795_849_900_000, updated_at: 1_795_849_905_000, message_count: 3,
-      }),
-      mtime: past,
-    });
-
-    // C. Over-long content id (236 chars): beyond the native id grammar ceiling.
+    // B. Over-long content id (236 chars): beyond the native id grammar ceiling,
+    // the summary is invalid and carries no retained id string.
     const longId = `${SESS_3}${'x'.repeat(200)}`;
     writeSession({
       nativeId: SESS_3,
@@ -295,13 +283,84 @@ describe('atomcode stat-cache stability contract', () => {
     expect(big[0]!.title).toHaveLength(80);
     expect(big[0]!.title.endsWith('…')).toBe(true);
 
-    await discoverAtomcodeSessions({ limit: 10, dataDir, targetId: `acp-${SESS_2}` });
     await discoverAtomcodeSessions({ limit: 10, dataDir, targetId: `acp-${SESS_3}` });
 
     const retention = __getAtomcodeSessionsCacheRetentionForTest();
     expect(retention.eventsPromptMaxChars).toBe(80);
-    expect(retention.indexWorkingDirMaxChars).toBeLessThanOrEqual(4096);
-    expect(retention.indexIdMaxChars).toBeLessThanOrEqual(128);
+    expect(retention.indexIdMaxChars).toBe(SESS_1.length);
+    expect(retention.indexWorkingDirMaxChars).toBe(workDir.length);
+  });
+
+  it('caches hits when mtimeNs === ctimeNs on fine-grained ext4-like stamps (equality alone is not coarse)', () => {
+    // On real ext4, natural writes stamp mtime and ctime with the same
+    // fine-grained (sub-millisecond-residue) value (verified on this host).
+    // The coarse-quantum gate must not treat that equality as quantization.
+    const fineEqualNs = BigInt(Date.now() - 60_000) * 1_000_000n + 123_456_789n;
+    const past = new Date(Number(fineEqualNs / 1_000_000n));
+    const bodyA = makeIndexJson(SESS_1, workDir, 'Fine-Eq-Title');
+    const sess = writeSession({ nativeId: SESS_1, cwd: workDir, indexBody: bodyA, mtime: past });
+
+    const realLstat = vi.mocked(nodeFs.lstatSync).getMockImplementation() as (...args: unknown[]) => unknown;
+    const realFstat = vi.mocked(nodeFs.fstatSync).getMockImplementation() as (...args: unknown[]) => unknown;
+    const equalFineProxy = (st: unknown) => new Proxy(st as object, {
+      get(target, prop, receiver) {
+        if (prop === 'mtimeNs' || prop === 'ctimeNs') return fineEqualNs;
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+    vi.spyOn(nodeFs, 'lstatSync').mockImplementation(((p: unknown, opts?: { bigint?: boolean }) => {
+      const st = realLstat(p, opts);
+      if (String(p) === sess.indexPath && opts?.bigint === true) return equalFineProxy(st);
+      return st;
+    }) as typeof nodeFs.lstatSync);
+    vi.spyOn(nodeFs, 'fstatSync').mockImplementation(((fd: number, opts?: { bigint?: boolean }) => {
+      const st = realFstat(fd, opts);
+      if (opts?.bigint === true) return equalFineProxy(st);
+      return st;
+    }) as typeof nodeFs.fstatSync);
+
+    expect(
+      atomcodeResumeTargetExists({ cliSessionId: `acp-${SESS_1}`, workingDir: workDir, dataDir }),
+    ).toBe(true);
+    const warm = __getAtomcodeSessionsCacheStatsForTest();
+    expect(warm.indexSize).toBe(1);
+    expect(warm.indexHits).toBe(0);
+
+    expect(
+      atomcodeResumeTargetExists({ cliSessionId: `acp-${SESS_1}`, workingDir: workDir, dataDir }),
+    ).toBe(true);
+    const second = __getAtomcodeSessionsCacheStatsForTest();
+    expect(second.indexHits).toBe(1);
+    expect(second.indexMisses).toBe(warm.indexMisses);
+  });
+
+  it('matches an over-long working directory in full but does not cache the oversized summary', () => {
+    // The cwd business value must survive intact for matching/return; only the
+    // cache retention is skipped (truncating would break matching and V8
+    // sliced strings keep the full backing buffer alive).
+    __setAtomcodeSessionsNowForTest(() => Date.now() + 60_000);
+    const past = new Date(Date.now() - 60_000);
+    const longWd = `${workDir}/${'d'.repeat(1_000_000)}`;
+    writeSession({
+      nativeId: SESS_2,
+      cwd: longWd,
+      indexBody: JSON.stringify({
+        v: 1, id: SESS_2, user_renamed: true, name: 'Long Wd',
+        owner: 'native', origin: 'manual', working_dir: longWd,
+        created_at: 1_795_849_900_000, updated_at: 1_795_849_905_000, message_count: 3,
+      }),
+      mtime: past,
+    });
+
+    const opts = { cliSessionId: `acp-${SESS_2}`, workingDir: longWd, dataDir };
+    expect(atomcodeResumeTargetExists(opts)).toBe(true);
+    const stats = __getAtomcodeSessionsCacheStatsForTest();
+    expect(stats.indexSize).toBe(0);
+    const retention = __getAtomcodeSessionsCacheRetentionForTest();
+    expect(retention.indexWorkingDirMaxChars).toBe(0);
+    // The re-read path keeps working on every call.
+    expect(atomcodeResumeTargetExists(opts)).toBe(true);
   });
 
   it.each(['EMLINK', 'ENXIO', 'EOPNOTSUPP'] as const)(
