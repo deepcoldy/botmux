@@ -23743,14 +23743,21 @@ async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; js
   if (mode.jsonStatus) console.log(JSON.stringify(localInviteJsonStatus(result)));
   const label = (t: { botName: string; larkAppId: string; source: string }) =>
     t.source === 'local' ? t.botName : `${t.botName}（${t.source}）`;
-  if (result.added.length > 0) console.error(`✅ 已拉进群：${result.added.map(label).join('、')}`);
+  // `added` is the ACK ledger (the add API accepted the ids); aggregate count
+  // corroboration cannot prove per-target membership under concurrent chat
+  // changes, so the wording stays at "request accepted" rather than claiming
+  // the bots are confirmed members.
+  if (result.added.length > 0) console.error(`✅ 加群请求已受理（飞书 ACK 成功）：${result.added.map(label).join('、')}`);
+  if (result.countCorroborated) {
+    console.error('   计数回读：群 bot 总数增量与受理数一致（总量层面；个别 bot 的实际入群可用 botmux bots list 核对）。');
+  }
   if (result.already.length > 0) console.error(`ℹ️  已在群内：${result.already.map(label).join('、')}`);
   for (const f of result.failed) {
-    // A timeout / gateway error means the add request's outcome is unknown: the
-    // server may have committed the join despite the lost ACK (same shape as the
-    // owner-transfer 504 case). Never state such a target definitively as absent.
-    if (/timeout|timed out|network|fetch failed|ECONN|ENOTFOUND|EAI_AGAIN|gateway|502|503|504/i.test(f.error)) {
-      console.error(`⚠️  ${label(f.target)} 的加群请求超时或网络失败，结果未知（服务端可能已生效），请用 botmux bots list 核对：${f.error}`);
+    // Structured outcome from addBotToChat / the shared classifier: an `unknown`
+    // failure means the add response was lost (timeout / network / 5xx / abort)
+    // and the server may have committed the join — never state it as absent.
+    if (f.outcome === 'unknown') {
+      console.error(`⚠️  ${label(f.target)} 的加群请求传输失败、结果未知（超时/网络/5xx/中断，服务端可能已生效），请用 botmux bots list 核对：${f.error}`);
     } else {
       console.error(`⚠️  ${label(f.target)} 没拉进来：${f.error}`);
     }

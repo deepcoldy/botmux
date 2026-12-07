@@ -12,6 +12,8 @@ const chatCreateStub = vi.fn();
 const chatUpdateStub = vi.fn();
 // chat.link mocks the share-link fetch.
 const chatLinkStub = vi.fn();
+// chatMembers.create mocks the bot-add call (configurable per test).
+const chatMembersCreateStub = vi.fn();
 let chatListItems: Array<Record<string, unknown>>;
 
 // Mock bot-registry's getBotClient — that's where groups-store imports from.
@@ -47,10 +49,7 @@ vi.mock('../src/bot-registry.js', () => ({
           link: chatLinkStub,
         },
         chatMembers: {
-          create: vi.fn().mockResolvedValue({
-            code: 0,
-            data: { invalid_id_list: ['cli_X'] },
-          }),
+          create: chatMembersCreateStub,
         },
         chatManagers: {
           addManagers: chatManagersAddStub,
@@ -79,6 +78,11 @@ describe('groups-store wrappers', () => {
     chatUpdateStub.mockClear();
     chatLinkStub.mockReset();
     chatManagersAddStub.mockReset();
+    chatMembersCreateStub.mockReset();
+    chatMembersCreateStub.mockResolvedValue({
+      code: 0,
+      data: { invalid_id_list: ['cli_X'] },
+    });
     chatListItems = [{
       chat_id: 'c1',
       name: 'one',
@@ -217,6 +221,29 @@ describe('groups-store wrappers', () => {
 
   it('addBotToChat with empty list returns empty', async () => {
     expect(await addBotToChat('appA', 'c1', [])).toEqual([]);
+  });
+
+  it('addBotToChat stamps a definitive non-zero business response as outcome=rejected', async () => {
+    chatMembersCreateStub.mockResolvedValueOnce({ code: 230003, msg: 'bot cannot be added' });
+    const r = await addBotToChat('appA', 'c1', ['cli_Y']);
+    expect(r).toEqual([
+      { id: 'cli_Y', ok: false, error: 'bot cannot be added (code: 230003)', outcome: 'rejected' },
+    ]);
+  });
+
+  it('addBotToChat stamps a thrown transport failure as outcome=unknown', async () => {
+    chatMembersCreateStub.mockRejectedValueOnce(new Error('connect ETIMEDOUT 10.0.0.1:443'));
+    const r = await addBotToChat('appA', 'c1', ['cli_Y', 'cli_X']);
+    expect(r.every(x => x.ok === false && x.outcome === 'unknown')).toBe(true);
+    expect(r.map(x => x.id).sort()).toEqual(['cli_X', 'cli_Y']);
+    expect(r[0].error).toContain('ETIMEDOUT');
+  });
+
+  it('addBotToChat stamps invalid_id_list entries as rejected and accepted ids without outcome', async () => {
+    const r = await addBotToChat('appA', 'c1', ['cli_Y', 'cli_X']);
+    expect(r.find(x => x.id === 'cli_Y')).toMatchObject({ ok: true });
+    expect(r.find(x => x.id === 'cli_Y')!.outcome).toBeUndefined();
+    expect(r.find(x => x.id === 'cli_X')).toMatchObject({ ok: false, error: 'invalid_id', outcome: 'rejected' });
   });
 
   it('createChat returns chatId and forwards bot list (excluding creator)', async () => {

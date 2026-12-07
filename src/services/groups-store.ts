@@ -641,16 +641,19 @@ export async function leaveChat(
  * Returns per-id result derived from the API's invalid_id_list.
  *
  * On total failure (network error, non-zero code) every id reports the same
- * error so the caller can present a uniform per-id status.
+ * error so the caller can present a uniform per-id status. Each failure carries
+ * a structured `outcome`: `rejected` for a definitive API answer (non-zero
+ * business code / invalid id), `unknown` for a thrown transport/HTTP failure
+ * where the server may have committed the write despite the lost response.
  */
 export async function addBotToChat(
   proxyLarkAppId: string,
   chatId: string,
   targetLarkAppIds: string[],
-): Promise<{ id: string; ok: boolean; error?: string }[]> {
+): Promise<Array<{ id: string; ok: boolean; error?: string; outcome?: 'rejected' | 'unknown' }>> {
   if (targetLarkAppIds.length === 0) return [];
   const client = getBotClient(proxyLarkAppId);
-  const out: { id: string; ok: boolean; error?: string }[] = [];
+  const out: { id: string; ok: boolean; error?: string; outcome?: 'rejected' | 'unknown' }[] = [];
   try {
     const res: any = await (client as any).im.v1.chatMembers.create({
       path: { chat_id: chatId },
@@ -659,16 +662,20 @@ export async function addBotToChat(
     });
     if (res.code !== 0 && res.code !== undefined) {
       const errMsg = `${res.msg ?? 'unknown'} (code: ${res.code})`;
-      for (const id of targetLarkAppIds) out.push({ id, ok: false, error: errMsg });
+      for (const id of targetLarkAppIds) out.push({ id, ok: false, error: errMsg, outcome: 'rejected' });
       return out;
     }
     const invalid = new Set<string>(res.data?.invalid_id_list ?? []);
     for (const id of targetLarkAppIds) {
-      out.push(invalid.has(id) ? { id, ok: false, error: 'invalid_id' } : { id, ok: true });
+      out.push(invalid.has(id)
+        ? { id, ok: false, error: 'invalid_id', outcome: 'rejected' }
+        : { id, ok: true });
     }
   } catch (e: any) {
+    // No definitive per-id response reached us: the add may have committed
+    // server-side (timeout / connection reset / HTTP 5xx / abort).
     const msg = e?.message ?? String(e);
-    for (const id of targetLarkAppIds) out.push({ id, ok: false, error: msg });
+    for (const id of targetLarkAppIds) out.push({ id, ok: false, error: msg, outcome: 'unknown' });
   }
   return out;
 }

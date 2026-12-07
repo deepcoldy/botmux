@@ -221,7 +221,11 @@ export interface LocalInviteDeps {
   isHallChat(chatId: string): boolean;
   /** App ids of bots already in the chat. May throw — detection is best-effort. */
   botAppIdsInChat(proxyAppId: string, chatId: string): Promise<Set<string>>;
-  addBots(proxyAppId: string, chatId: string, appIds: string[]): Promise<Array<{ id: string; ok: boolean; error?: string }>>;
+  addBots(
+    proxyAppId: string,
+    chatId: string,
+    appIds: string[],
+  ): Promise<Array<{ id: string; ok: boolean; error?: string; outcome?: InviteAddOutcome }>>;
   warn?(message: string): void;
   /** Reliable bot count of the chat (`chat.get` bot_count), used for count-based
    *  post-add shortfall detection — the same signal create-group uses. Undefined
@@ -232,6 +236,54 @@ export interface LocalInviteDeps {
   readExistingMembers?(proxyAppId: string, chatId: string): Promise<{ rows: ReadBackMember[]; reliable: boolean }>;
   /** Delay between count reads for visibility lag (tests inject immediate). */
   readBackDelay?(ms: number): Promise<void>;
+}
+
+/**
+ * Outcome class of one add-members call. `rejected` = the API answered with a
+ * definitive per-id rejection (non-zero business code / invalid id); `unknown`
+ * = the response was lost (timeout, abort, connection/network failure, HTTP 5xx)
+ * so the server may already have committed the join.
+ */
+export type InviteAddOutcome = 'rejected' | 'unknown';
+
+/**
+ * Classify a per-id add failure from its error text when the transport layer
+ * did not propagate a structured {@link InviteAddOutcome}. The production
+ * `addBotToChat` stamps the outcome structurally; this is the shared fallback
+ * for injected deps and keeps human wording and the JSON protocol on one
+ * classification. Patterns cover the observed transport shapes:
+ * `Request failed with status code 500`, `connect ETIMEDOUT`, `AbortError`, …
+ */
+export function classifyInviteFailureOutcome(error: string | undefined): InviteAddOutcome {
+  const e = (error ?? '').toLowerCase();
+  if (!e) return 'rejected';
+  const unknownPatterns: readonly RegExp[] = [
+    /timeout/,
+    /timed out/,
+    /etimedout/,
+    /esockettimedout/,
+    /socket hang up/,
+    /aborterror/,
+    /aborted/,
+    /operation was aborted/,
+    /fetch failed/,
+    /network/,
+    /econn/,
+    /enotfound/,
+    /eai_again/,
+    /ehostunreach/,
+    /gateway/,
+    /status code 5\d\d/,
+    /\b500\b/,
+    /\b502\b/,
+    /\b503\b/,
+    /\b504\b/,
+    /bad gateway/,
+    /service unavailable/,
+    /gateway timeout/,
+    /internal server error/,
+  ];
+  return unknownPatterns.some(re => re.test(e)) ? 'unknown' : 'rejected';
 }
 
 /** One membership row used by the pre-write idempotent name skip. */
@@ -253,15 +305,39 @@ export interface InviteCountReadback {
   shortfall: number;
 }
 
+/**
+ * Certainty of a count shortfall. `definite` = the pre-write member snapshot was
+ * reliable, so the counted targets were not known-already members and the flat
+ * delta is a real deficit. `uncertain` = discovery was degraded/ambiguous: the
+ * flat count may be an idempotent no-op for a bot already in the chat (or a
+ * lost-ACK join), so the discrepancy is reported for human verification rather
+ * than as a confirmed missing bot.
+ */
+export type InviteCountCertainty = 'definite' | 'uncertain';
+export type InviteCountVerdict = InviteCountReadback & { certainty: InviteCountCertainty };
+
+export interface InviteFailure {
+  target: InviteTarget;
+  error: string;
+  outcome: InviteAddOutcome;
+}
+
 export type LocalInviteResult =
   | { ok: false; refused: 'p2p' | 'hall' | 'chat_unknown'; chatId: string }
   | {
       ok: boolean;
       chatId: string;
+      /** Targets whose add call returned a definitive ACK (code 0, not invalid).
+       *  This is the ACK ledger, not per-target membership proof. */
       added: InviteTarget[];
       already: InviteTarget[];
-      failed: Array<{ target: InviteTarget; error: string }>;
-      readback?: InviteCountReadback;
+      failed: InviteFailure[];
+      /** Present when the count delta showed a deficit; certainty distinguishes
+       *  a confirmed shortfall from a degraded-snapshot uncertainty. */
+      readback?: InviteCountVerdict;
+      /** True when both count reads were available and the delta covered the
+       *  ACK-accepted count (aggregate-level corroboration only). */
+      countCorroborated?: boolean;
     };
 
 /** Feishu's chatMembers.create rejects id lists above ~5 (see group-creator). */
@@ -368,12 +444,20 @@ export async function runLocalInvite(
   // Idempotent skip for pure remote bots: the appId pre-read only sees rows
   // bound to a local appId; a reliable member snapshot with unique display-name
   // evidence lets us skip bots already in the chat (e.g. duplicate re-runs).
+  // preSnapshotReliable also decides the certainty of a later count shortfall:
+  // with a degraded/absent snapshot a flat count may be an idempotent no-op for
+  // an already-present remote bot, so the discrepancy is `uncertain`, not a
+  // confirmed deficit. Defaults true when no snapshot dep is injected (pure
+  // unit seams that only script counts).
   let nameAlready = new Set<string>();
+  let preSnapshotReliable = true;
   if (deps.readExistingMembers) {
     try {
       const snap = await deps.readExistingMembers(proxyAppId, chatId);
+      preSnapshotReliable = snap.reliable;
       if (snap.reliable) nameAlready = findNameAlreadyPresent(input.targets, snap.rows, input.ambiguousNames);
     } catch (err) {
+      preSnapshotReliable = false;
       deps.warn?.(`读取群成员快照失败，远端 bot 的幂等跳过降级：${err instanceof Error ? err.message : String(err)}`);
     }
   }
@@ -389,7 +473,7 @@ export async function runLocalInvite(
   }
 
   const byId = new Map(toAdd.map(t => [t.larkAppId, t]));
-  const results = new Map<string, { ok: boolean; error?: string }>();
+  const results = new Map<string, { ok: boolean; error?: string; outcome?: InviteAddOutcome }>();
   // Baseline reliable bot count before writes (count-based shortfall check).
   let beforeCount: number | undefined;
   if (deps.readBackBotCount && toAdd.length > 0) {
@@ -407,24 +491,36 @@ export async function runLocalInvite(
       for (const id of batch) {
         const one = await deps.addBots(proxyAppId, chatId, [id]);
         const hit = one.find(x => x.id === id);
-        results.set(id, hit ? { ok: hit.ok, error: hit.error } : { ok: false, error: 'no result' });
+        results.set(id, hit
+          ? { ok: hit.ok, error: hit.error, outcome: hit.outcome }
+          : { ok: false, error: 'no result' });
       }
       continue;
     }
     for (const id of batch) {
       const hit = r.find(x => x.id === id);
-      results.set(id, hit ? { ok: hit.ok, error: hit.error } : { ok: false, error: 'no result' });
+      results.set(id, hit
+        ? { ok: hit.ok, error: hit.error, outcome: hit.outcome }
+        : { ok: false, error: 'no result' });
     }
   }
 
   // Count-based post-add verification (create-group pattern): the reliable
   // bot_count delta catches the Feishu "ACK code 0 but nobody joined" quirk
   // without fragile per-target name/appId attribution. One delayed re-read
-  // rides out visibility lag. A definite shortfall makes the result not-ok.
-  let readback: InviteCountReadback | undefined;
+  // rides out visibility lag. A shortfall makes the result not-ok; its
+  // certainty records whether the pre-write membership snapshot was complete
+  // (a degraded snapshot turns a flat count into an `uncertain` no-op/unknown
+  // rather than a confirmed deficit). The aggregate delta cannot attribute
+  // joins to specific apps (concurrent unrelated joins can mask a missed ACK),
+  // so countCorroborated is evidence at the TOTAL level only — the CLI wording
+  // keeps `added` as the ACK ledger and never claims per-target membership.
+  let readback: InviteCountVerdict | undefined;
+  let countCorroborated = false;
   if (deps.readBackBotCount && toAdd.length > 0) {
     const delay = deps.readBackDelay
       ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
+    const certainty: InviteCountCertainty = preSnapshotReliable ? 'definite' : 'uncertain';
     const ackedNewCount = toAdd.filter(t => results.get(t.larkAppId)?.ok).length;
     let afterCount: number | undefined;
     try {
@@ -434,11 +530,11 @@ export async function runLocalInvite(
     }
     const firstShortfall = reconcileInviteCount({ beforeCount, afterCount, ackedNewCount });
     if (firstShortfall && beforeCount !== undefined) {
-      // A definite shortfall was already observed. The delayed re-read only
-      // rides out visibility lag: a SUCCESSFUL count whose delta now covers the
-      // ACKs may clear it. If the re-read throws or returns no count, the first
-      // evidence stands — a failed confirmation window must never erase an
-      // observed shortfall and turn the result into ok:true.
+      // A shortfall was already observed. The delayed re-read only rides out
+      // visibility lag: a SUCCESSFUL count whose delta now covers the ACKs may
+      // clear it. If the re-read throws or returns no count, the first evidence
+      // stands — a failed confirmation window must never erase an observed
+      // shortfall and turn the result into ok:true.
       await delay(LOCAL_INVITE_READBACK_DELAY_MS);
       let secondCount: number | undefined;
       let secondAvailable = false;
@@ -452,25 +548,43 @@ export async function runLocalInvite(
         secondAvailable = false;
       }
       if (secondAvailable) {
-        readback = reconcileInviteCount({ beforeCount, afterCount: secondCount, ackedNewCount }) ?? undefined;
+        const second = reconcileInviteCount({ beforeCount, afterCount: secondCount, ackedNewCount });
+        if (second) readback = { ...second, certainty };
+        else countCorroborated = true;
       } else {
-        readback = firstShortfall;
+        readback = { ...firstShortfall, certainty };
         deps.warn?.('写后计数的延迟重读失败或未返回计数，保留首次短缺判定（不确定即失败）；请用 botmux bots list 核对。');
       }
+    } else if (firstShortfall) {
+      readback = { ...firstShortfall, certainty };
     } else {
-      readback = firstShortfall ?? undefined;
+      // No arithmetic shortfall: either both counts are present and the delta
+      // covers the ACKs (aggregate corroboration), or a count was unavailable
+      // (stay silent — the ACK ledger stands).
+      countCorroborated = beforeCount !== undefined && afterCount !== undefined;
     }
     if (readback?.shortfall) {
-      deps.warn?.(`写后 bot 计数回读：预期新增 ${readback.expectedDelta} 个，实际计数增加 ${readback.actualDelta}（${readback.beforeCount}→${readback.afterCount}）；可能有 bot 未真正入群或存在可见延迟，请用 botmux bots list 核对。`);
+      if (certainty === 'uncertain') {
+        deps.warn?.(`写后 bot 计数未按受理数增长（预期新增 ${readback.expectedDelta}，实际增加 ${readback.actualDelta}，${readback.beforeCount}→${readback.afterCount}），但写前成员快照不可靠：这可能是已在群内 bot 的幂等 no-op，也可能是 bot 未真正入群；按不确定处理，请用 botmux bots list 核对。`);
+      } else {
+        deps.warn?.(`写后 bot 计数回读：预期新增 ${readback.expectedDelta} 个，实际计数增加 ${readback.actualDelta}（${readback.beforeCount}→${readback.afterCount}）；可能有 bot 未真正入群或存在可见延迟，请用 botmux bots list 核对。`);
+      }
     }
   }
 
   const added: InviteTarget[] = [];
-  const failed: Array<{ target: InviteTarget; error: string }> = [];
+  const failed: InviteFailure[] = [];
   for (const [id, r] of results) {
     const target = byId.get(id)!;
-    if (r.ok) added.push(target);
-    else failed.push({ target, error: r.error ?? 'unknown' });
+    if (r.ok) {
+      added.push(target);
+    } else {
+      failed.push({
+        target,
+        error: r.error ?? 'unknown',
+        outcome: r.outcome ?? classifyInviteFailureOutcome(r.error),
+      });
+    }
   }
   return {
     ok: failed.length === 0 && !readback?.shortfall,
@@ -479,6 +593,7 @@ export async function runLocalInvite(
     already,
     failed,
     ...(readback ? { readback } : {}),
+    ...(countCorroborated ? { countCorroborated: true } : {}),
   };
 }
 
@@ -487,11 +602,17 @@ export function localInviteJsonStatus(result: Extract<LocalInviteResult, { added
   return {
     ok: result.ok,
     chatId: result.chatId,
-    invalidBotIds: result.failed.map(f => f.target.larkAppId),
+    mode: 'local' as const,
+    // Only definitive API rejections are invalid ids; lost transport outcomes
+    // (timeout/5xx/abort) are reported separately so machine consumers never
+    // treat a possibly-committed add as a hard invalid.
+    invalidBotIds: result.failed.filter(f => f.outcome !== 'unknown').map(f => f.target.larkAppId),
+    unknownOutcomeBotIds: result.failed.filter(f => f.outcome === 'unknown').map(f => f.target.larkAppId),
     invalidOwnerUnionIds: [] as string[],
     teamId: null,
-    mode: 'local' as const,
     added: result.added.map(t => t.larkAppId),
     already: result.already.map(t => t.larkAppId),
+    ...(result.readback ? { countReadback: result.readback } : {}),
+    ...(result.countCorroborated ? { countCorroborated: true } : {}),
   };
 }

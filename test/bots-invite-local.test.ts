@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { SESSION_TURN_MARKER_ENV_KEYS } from '../src/utils/child-env.js';
 import {
+  classifyInviteFailureOutcome,
   findBotsInviteSessionContextLeak,
   findNameAlreadyPresent,
   localInviteJsonStatus,
@@ -204,14 +205,15 @@ describe('runLocalInvite', () => {
     if (!('added' in r)) throw new Error('unexpected refusal');
     expect(r.ok).toBe(false);
     expect(r.added.map(x => x.larkAppId)).toEqual(['cli_a', 'cli_b', 'cli_d', 'cli_e', 'cli_f']);
-    expect(r.failed).toEqual([{ target: t('cli_c'), error: 'invalid_id' }]);
+    expect(r.failed).toEqual([{ target: t('cli_c'), error: 'invalid_id', outcome: 'rejected' }]);
     expect(localInviteJsonStatus(r)).toEqual({
       ok: false,
       chatId: 'oc_1',
+      mode: 'local',
       invalidBotIds: ['cli_c'],
+      unknownOutcomeBotIds: [],
       invalidOwnerUnionIds: [],
       teamId: null,
-      mode: 'local',
       added: ['cli_a', 'cli_b', 'cli_d', 'cli_e', 'cli_f'],
       already: [],
     });
@@ -305,6 +307,60 @@ describe('findNameAlreadyPresent (unique-name positive pre-skip)', () => {
   });
 });
 
+describe('classifyInviteFailureOutcome (shared definitive/unknown classification)', () => {
+  it('classifies the observed transport shapes as unknown (R12 P2-C)', () => {
+    for (const msg of [
+      'Request failed with status code 500',
+      'Request failed with status code 502',
+      'connect ETIMEDOUT 10.0.0.1:443',
+      'connect ECONNREFUSED 127.0.0.1:443',
+      'AbortError: The operation was aborted',
+      'The operation was aborted due to timeout',
+      'fetch failed',
+      'socket hang up',
+      'timeout after server commit',
+      'gateway timeout (code: 504)',
+    ]) {
+      expect(classifyInviteFailureOutcome(msg), msg).toBe('unknown');
+    }
+  });
+
+  it('classifies definitive API rejections as rejected', () => {
+    for (const msg of [
+      'invalid_id',
+      'bot not in app visibility (code: 230003)',
+      'permission denied (code: 99991672)',
+      'Request failed with status code 400',
+      '',
+      undefined,
+    ]) {
+      expect(classifyInviteFailureOutcome(msg), String(msg)).toBe('rejected');
+    }
+  });
+
+  it('prefers a structured outcome stamped by the transport layer over text guessing', async () => {
+    // The error text alone looks like a 5xx transport failure (would classify
+    // unknown), but the production wrapper stamped a definitive rejection; the
+    // structured field must win for both the ledger and the JSON protocol.
+    const addBots = vi.fn(async (_p: string, _c: string, ids: string[]) => ids.map(id => ({
+      id, ok: false, error: 'Request failed with status code 500', outcome: 'rejected' as const,
+    })));
+    const r = await runLocalInvite(
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [{ larkAppId: 'cli_x', botName: 'cli_x', source: 'local' }] },
+      {
+        chatMode: vi.fn(async () => 'group' as const),
+        isHallChat: vi.fn(() => false),
+        botAppIdsInChat: vi.fn(async () => new Set<string>()),
+        addBots,
+      },
+    );
+    if (!('added' in r)) throw new Error('unexpected refusal');
+    expect(r.failed[0].outcome).toBe('rejected');
+    expect(localInviteJsonStatus(r).invalidBotIds).toEqual(['cli_x']);
+    expect(localInviteJsonStatus(r).unknownOutcomeBotIds).toEqual([]);
+  });
+});
+
 describe('runLocalInvite R10 count verification + conservative pre-skip', () => {
   const t = (id: string, name?: string): InviteTarget => ({ larkAppId: id, botName: name ?? id, source: 'local' });
   const deps = (over: Partial<LocalInviteDeps> = {}): LocalInviteDeps => ({
@@ -337,10 +393,11 @@ describe('runLocalInvite R10 count verification + conservative pre-skip', () => 
     expect(r.added.map(x => x.larkAppId)).toEqual(['cli_missing']);
     expect(r.failed).toEqual([]);
     expect(r.readback).toEqual({
-      beforeCount: 3, afterCount: 3, expectedDelta: 1, actualDelta: 0, shortfall: 1,
+      beforeCount: 3, afterCount: 3, expectedDelta: 1, actualDelta: 0, shortfall: 1, certainty: 'definite',
     });
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('计数回读'));
     expect(localInviteJsonStatus(r).ok).toBe(false);
+    expect(localInviteJsonStatus(r).countReadback).toMatchObject({ certainty: 'definite', shortfall: 1 });
   });
 
   it('returns ok without readback when the count delta corroborates the ACKs', async () => {
@@ -410,11 +467,12 @@ describe('runLocalInvite R10 count verification + conservative pre-skip', () => 
     if (!('added' in r)) throw new Error('unexpected refusal');
     expect(r.ok).toBe(false);
     expect(r.readback).toEqual({
-      beforeCount: 3, afterCount: 3, expectedDelta: 1, actualDelta: 0, shortfall: 1,
+      beforeCount: 3, afterCount: 3, expectedDelta: 1, actualDelta: 0, shortfall: 1, certainty: 'definite',
     });
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('延迟重读失败'));
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('计数回读'));
     expect(localInviteJsonStatus(r).ok).toBe(false);
+    expect(localInviteJsonStatus(r).unknownOutcomeBotIds).toEqual([]);
   });
 
   it('retains the first shortfall when the delayed re-read returns no count (R11 P2-1 non-throwing dep)', async () => {
@@ -565,11 +623,89 @@ describe('runLocalInvite R10 count verification + conservative pre-skip', () => 
     if (!('added' in r)) throw new Error('unexpected refusal');
     expect(r.ok).toBe(false);
     expect(r.added.map(x => x.larkAppId)).toEqual(['cli_b']);
-    expect(r.failed).toEqual([{ target: a, error: 'timeout after server commit' }]);
+    expect(r.failed).toEqual([{ target: a, error: 'timeout after server commit', outcome: 'unknown' }]);
+    // The lost-ACK target is protocol-separated from definitive invalid ids.
+    const json = localInviteJsonStatus(r);
+    expect(json.invalidBotIds).toEqual([]);
+    expect(json.unknownOutcomeBotIds).toEqual(['cli_a']);
+    // Counts 3→4 cover the single ACK-ok target at aggregate level.
+    expect(r.countCorroborated).toBe(true);
     // No per-target name attribution layer exists anymore: no count shortfall
     // is fabricated from the ambiguous shared name.
     expect(r.readback).toBeUndefined();
     expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('计数回读'));
+  });
+
+  it('separates definitive rejections from unknown transport outcomes in the JSON protocol (R12 P2-C)', async () => {
+    // Two targets in one batch both fail the whole batch → individual retry;
+    // cli_rej gets a definitive invalid id, cli_unk gets ETIMEDOUT.
+    const addBots = vi.fn(async (_p: string, _c: string, ids: string[]) => {
+      if (ids.length === 1) {
+        return [ids[0] === 'cli_rej'
+          ? { id: 'cli_rej', ok: false, error: 'invalid_id', outcome: 'rejected' as const }
+          : { id: 'cli_unk', ok: false, error: 'connect ETIMEDOUT 10.0.0.1:443', outcome: 'unknown' as const }];
+      }
+      return [
+        { id: 'cli_rej', ok: false, error: 'bad batch' },
+        { id: 'cli_unk', ok: false, error: 'bad batch' },
+      ];
+    });
+    const r = await runLocalInvite(
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_rej'), t('cli_unk')] },
+      deps({ addBots }),
+    );
+    if (!('added' in r)) throw new Error('unexpected refusal');
+    expect(r.ok).toBe(false);
+    const json = localInviteJsonStatus(r);
+    expect(json.invalidBotIds).toEqual(['cli_rej']);
+    expect(json.unknownOutcomeBotIds).toEqual(['cli_unk']);
+    expect(r.failed.map(f => [f.target.larkAppId, f.outcome])).toEqual([
+      ['cli_rej', 'rejected'],
+      ['cli_unk', 'unknown'],
+    ]);
+  });
+
+  it('marks a flat-count shortfall under a degraded snapshot as uncertain, not definite (R12 P2-B)', async () => {
+    // The target is actually already in the chat (idempotent no-op ACK), but the
+    // pre-write member snapshot is unreliable so the name skip is disabled. The
+    // flat count (3→3 across all reads) must be reported `uncertain` with the
+    // degraded wording and a non-ok result — never a definite missing-bot claim.
+    const warn = vi.fn();
+    const readExistingMembers = vi.fn(async () => ({
+      rows: [{ displayName: 'RemoteNova' }],
+      reliable: false,
+    }));
+    const counts = scriptedCounts([3, 3, 3]);
+    const r = await runLocalInvite(
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [{ larkAppId: 'cli_remote', botName: 'RemoteNova', source: 'federation:x' }] },
+      deps({ readExistingMembers, readBackBotCount: counts, readBackDelay: vi.fn(async () => {}), warn }),
+    );
+    if (!('added' in r)) throw new Error('unexpected refusal');
+    expect(r.ok).toBe(false);
+    expect(r.failed).toEqual([]);
+    expect(r.readback).toMatchObject({ shortfall: 1, certainty: 'uncertain' });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('快照不可靠'));
+    expect(localInviteJsonStatus(r).countReadback).toMatchObject({ certainty: 'uncertain', shortfall: 1 });
+  });
+
+  it('treats count corroboration as aggregate-only evidence (R12 P2-A masking boundary)', async () => {
+    // A=cli_a ACK-ok but actually absent; an unrelated bot C joins in the same
+    // window so bot_count moves 3→4 and the delta covers the single ACK. The
+    // pure layer cannot attribute the delta: it reports corroborated at the
+    // total level and keeps A in the ACK ledger; it must not fabricate a
+    // per-target confirmed membership. The CLI renders this as accepted, not
+    // "已拉进群" (covered by the shared outcome/wording wiring).
+    const counts = scriptedCounts([3, 4]);
+    const r = await runLocalInvite(
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_a', 'A')] },
+      deps({ readBackBotCount: counts, readBackDelay: vi.fn(async () => {}) }),
+    );
+    if (!('added' in r)) throw new Error('unexpected refusal');
+    expect(r.ok).toBe(true);
+    expect(r.added.map(x => x.larkAppId)).toEqual(['cli_a']);
+    expect(r.readback).toBeUndefined();
+    expect(r.countCorroborated).toBe(true);
+    expect(localInviteJsonStatus(r)).toMatchObject({ ok: true, added: ['cli_a'], countCorroborated: true });
   });
 });
 

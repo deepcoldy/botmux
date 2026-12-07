@@ -985,6 +985,7 @@ botmux bots invite --bot <name|larkAppId> [--bot ...] [--json-status]   # 会话
 - 只在**本轮由 owner / 授权用户发起**时能用；别人在群里让你拉人会被拒绝，这是预期的。
 - 会话内只能往当前群补；不能用于私聊和机器人大厅。
 - 只拉 bot，它的 owner 由对方机器的 daemon 入群后自动补拉。stdout 第一行是 chatId；有没拉进来的 bot 会在 stderr 说明原因并非零退出。
+- \`--json-status\` 的本机模式字段：\`added\` 是飞书 ACK 受理的 appId 账本（不等于逐目标成员身份已证实）；\`invalidBotIds\` 只放明确拒绝（invalid id / 业务错误码）；\`unknownOutcomeBotIds\` 放超时/网络/5xx/中断等结果未知的目标（服务端可能已入群，需 \`botmux bots list\` 核对，不要当失败 id 重试成重复操作）；\`countReadback\` 是 bot_count 总量对账（\`certainty\` 为 \`definite\`/\`uncertain\`，降级名册下的平计数按不确定处理）。
 
 ## 团队维度：跨机发现 + 拉群（--scope team）
 
