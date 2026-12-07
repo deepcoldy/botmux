@@ -382,6 +382,57 @@ for await (const line of createInterface({ input: process.stdin })) {
       });
       continue;
     }
+    if (promptText === 'ask-both') {
+      send({
+        id: 'form-1',
+        method: 'elicitation/create',
+        params: {
+          sessionId,
+          mode: 'form',
+          message: 'Which option?',
+          requestedSchema: {
+            type: 'object',
+            properties: { answer: { type: 'string', title: 'Pick', enum: ['A', 'B'] } },
+            required: ['answer'],
+          },
+        },
+      });
+      send({
+        id: 'perm-1',
+        method: 'session/request_permission',
+        params: {
+          sessionId,
+          toolCall: { toolCallId: 'tc-perm', title: 'bash', rawInput: { command: 'ls' } },
+          options: [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Reject once', kind: 'reject_once' },
+          ],
+        },
+      });
+      continue;
+    }
+    if (promptText === 'ask-form-close-stdin') {
+      send({
+        id: 'form-1',
+        method: 'elicitation/create',
+        params: {
+          sessionId,
+          mode: 'form',
+          message: 'Which option?',
+          requestedSchema: {
+            type: 'object',
+            properties: { answer: { type: 'string', title: 'Pick', enum: ['A', 'B'] } },
+            required: ['answer'],
+          },
+        },
+      });
+      // Keep the process alive after closing stdin so the parent's abort exercises
+      // writing into a broken/closed stdin pipe without crashing or stalling.
+      setTimeout(() => {}, 15_000);
+      process.stdin.destroy();
+      log({ event: 'stdin_closed', pid: process.pid });
+      continue;
+    }
     if (promptText === 'unknown-client-method') {
       send({ id: 'unk-1', method: 'client/unsupported', params: { sessionId } });
       continue;
