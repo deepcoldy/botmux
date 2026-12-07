@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DaemonSession } from '../src/core/types.js';
 import { SessionController } from '../src/core/session-controller.js';
-import { withCardRuntimeIdentity } from '../src/core/card-runtime-identity.js';
+import { withCardRuntimeIdentity, resolveStaleWindowLaunchModel } from '../src/core/card-runtime-identity.js';
 import { SessionContractStore } from '../src/services/session-contract-store.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
@@ -137,6 +137,7 @@ describe('same-process runtime observation rebind and post-restart card model id
       },
     };
     const handle = loadWorkerPoolMessageHandlers(['local_process_attestation', 'active_runtime'], {
+      resolveStaleWindowLaunchModel,
       ds,
       worker,
       workerGeneration: 2,
@@ -187,6 +188,100 @@ describe('same-process runtime observation rebind and post-restart card model id
       session: { sessionId: 's-reattach', cliId: 'antigravity', model: 'gemini-4-carbon-high' },
     };
     expect(withCardRuntimeIdentity(reattachDs, { context: null, tokens: null }, 'antigravity').model).toBe('Claude Opus 5.5 (High)');
+  });
+
+  it('prefers a one-shot spawnModelOverride over the persisted session.model in the stale window', () => {
+    // Shared launch-resolution precedence: spawnModelOverride > session.model > initConfig.
+    expect(resolveStaleWindowLaunchModel({
+      spawnModelOverride: 'new-once', session: { model: 'recorded-old' }, statuslineActiveModelStale: true,
+    } as DaemonSession)).toBe('new-once');
+    expect(resolveStaleWindowLaunchModel({
+      session: { model: 'recorded-old' }, statuslineActiveModelStale: true,
+    } as DaemonSession)).toBe('recorded-old');
+    expect(resolveStaleWindowLaunchModel({
+      session: { model: 'recorded-old' }, initConfig: { model: 'frozen-launch' },
+    } as DaemonSession)).toBe('recorded-old');
+    // While the stale fence is up the initConfig fallback stays closed, matching
+    // resolveExpectedStatuslineModel's compatibility rule.
+    expect(resolveStaleWindowLaunchModel({
+      session: {}, initConfig: { model: 'frozen-launch' }, statuslineActiveModelStale: true,
+    } as DaemonSession)).toBeUndefined();
+
+    // R2 P2 shape: the previous generation's live model already equals the
+    // one-shot override, while session.model keeps the older recorded launch.
+    const overrideDs: any = {
+      activeModel: 'new-once',
+      statuslineActiveModelStale: true,
+      activeModelFromSeed: true,
+      spawnModelOverride: 'new-once',
+      session: { sessionId: 's-override-card', cliId: 'antigravity', model: 'recorded-old' },
+    };
+    expect(withCardRuntimeIdentity(overrideDs, { context: null, tokens: null }, 'antigravity').model).toBe('new-once');
+
+    // Real attestation clause with a genuine model switch: the latched previous
+    // model diverges from the override, so the patch fires and the patched card
+    // must resolve to the override rather than the stale session.model record.
+    const worker = {} as any;
+    const patches: Array<string | undefined> = [];
+    const ds: any = {
+      worker,
+      workerGeneration: 2,
+      activeModel: 'Gemini 4 Neon (High)',
+      spawnModelOverride: 'gemini-4-carbon-high',
+      session: { sessionId: 's-override-att', cliId: 'antigravity', model: 'gemini-4-neon-high', workerGeneration: 2 },
+    };
+    const handle = loadWorkerPoolMessageHandlers(['local_process_attestation'], {
+      resolveStaleWindowLaunchModel,
+      ds,
+      worker,
+      workerGeneration: 2,
+      effectiveCliId: 'antigravity',
+      scheduleActiveRuntimePatch: () => {
+        patches.push(withCardRuntimeIdentity(ds, { context: null, tokens: null }, 'antigravity').model);
+      },
+      sessionStore: { updateSession: vi.fn() },
+    });
+    handle({
+      type: 'local_process_attestation',
+      backendType: 'tmux',
+      credentialIsolated: false,
+      cliSpawnGeneration: 2,
+      statuslineLaunchGen: 'gen-override',
+    });
+    expect(ds.statuslineActiveModelStale).toBe(true);
+    expect(patches).toEqual(['gemini-4-carbon-high']);
+
+    // Exact R2 regression shape: activeModel already equals the effective
+    // override and differs from the persisted session.model. The shared
+    // divergence check must not schedule a patch that would repaint the card
+    // with the older session.model. The divergent fixture above is the positive
+    // control proving the spy/patch wiring executes.
+    const equalWorker = {} as any;
+    const patchSpy = vi.fn();
+    const equalDs: any = {
+      worker: equalWorker,
+      workerGeneration: 2,
+      activeModel: 'new-once',
+      spawnModelOverride: 'new-once',
+      session: { sessionId: 's-override-equal', cliId: 'antigravity', model: 'recorded-old', workerGeneration: 2 },
+    };
+    const equalHandle = loadWorkerPoolMessageHandlers(['local_process_attestation'], {
+      resolveStaleWindowLaunchModel,
+      ds: equalDs,
+      worker: equalWorker,
+      workerGeneration: 2,
+      effectiveCliId: 'antigravity',
+      scheduleActiveRuntimePatch: patchSpy,
+      sessionStore: { updateSession: vi.fn() },
+    });
+    equalHandle({
+      type: 'local_process_attestation',
+      backendType: 'tmux',
+      credentialIsolated: false,
+      cliSpawnGeneration: 2,
+    });
+    expect(equalDs.statuslineActiveModelStale).toBe(true);
+    expect(patchSpy).not.toHaveBeenCalled();
   });
 
   it('keeps the observation sequence watermark continuous on the continued live runtime across reordering', () => {
