@@ -40,6 +40,19 @@ describe('bounded TraeX catalog flow', () => {
     expect(read).toHaveBeenCalledOnce();
   });
 
+  it('retries non-null wrapper values until isSuccess accepts the result', async () => {
+    let calls = 0;
+    const read = vi.fn(async () => ({ snapshot: ++calls >= 3 ? snapshot : null }));
+    const result = await readTraexCatalogWithRetry({
+      read,
+      isCurrent: () => true,
+      isSuccess: value => Boolean(value.snapshot),
+      wait: async () => {},
+    });
+    expect(result).toEqual({ snapshot });
+    expect(read).toHaveBeenCalledTimes(3);
+  });
+
   it('counts an already failed startup read toward the same three-attempt budget', async () => {
     vi.useFakeTimers();
     const read = vi.fn(async () => null);

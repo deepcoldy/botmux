@@ -610,14 +610,16 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
       if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
       return dependencies.get(key);
     }
+    if (key === 'unwrapTraexModelLoadRead') {
+      if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
+      return dependencies.get(key);
+    }
     if (key === 'currentTraexLoadRead') {
-      // Legacy preflight fixtures mock the snapshot-only API. Adapt those mocks
-      // to the source-carrying result; an unmocked scope loads the real reader.
+      // Legacy preflight fixtures mock the snapshot-only API. Forward directly
+      // without adding an extra Promise hop so Bun fake-timer microtask drains
+      // match the direct-read path; unwrapTraexModelLoadRead normalizes it.
       if (typeof scope.currentTraexLoadSnapshot === 'function') {
-        return async (...args: unknown[]) => {
-          const snapshot = await (scope.currentTraexLoadSnapshot as any)(...args);
-          return { snapshot, source: snapshot ? 'live' : 'unavailable' };
-        };
+        return (...args: unknown[]) => (scope.currentTraexLoadSnapshot as any)(...args);
       }
       if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
       return dependencies.get(key);

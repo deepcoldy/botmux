@@ -10155,6 +10155,13 @@ const pendingTraexModelPoolPrunes = new Map<string, {
   timeout: ReturnType<typeof setTimeout>;
 }>();
 type CurrentTraexModelLoadResult = TraexModelLoadCacheReadResult & { readContextKey?: string };
+type CurrentTraexModelLoadRaw = CurrentTraexModelLoadResult | TraexModelLoadSnapshot | null;
+
+function unwrapTraexModelLoadRead(raw: CurrentTraexModelLoadRaw): CurrentTraexModelLoadResult {
+  if (raw === null) return { snapshot: null, source: 'unavailable' };
+  if ('source' in raw) return raw;
+  return { snapshot: raw, source: 'live' };
+}
 
 const pendingTraexModelLoadReads = new Map<string, {
   resolve: (result: { snapshot: TraexModelLoadSnapshot | null; source?: TraexModelLoadSource; unavailableReason?: string; readContextKey?: string }) => void;
@@ -10163,7 +10170,7 @@ const pendingTraexModelLoadReads = new Map<string, {
 const traexCatalogReadInFlight = new Map<TraexModelLoadPurpose, {
   generation: number;
   abort: AbortController;
-  promise: Promise<CurrentTraexModelLoadResult>;
+  promise: Promise<CurrentTraexModelLoadRaw>;
 }>();
 let traexCatalogRetryPending: { controller: TraexAutoModelController; generation: number; turnId?: string } | undefined;
 const traexCatalogEmptyNoticeTurns = new WeakMap<TraexAutoModelController, Set<string>>();
@@ -10430,7 +10437,7 @@ async function preflightTraexAutoModelBeforeSpawn(
     traexAutoModelPreflightEnabled(controller.config) ? 'load' : 'catalog',
   );
   try {
-    readResult = await read();
+    readResult = unwrapTraexModelLoadRead(await read());
     snapshot = readResult.snapshot;
   } catch (error) {
     log(`TraeX preflight load query failed before spawn: ${String(error)}`);
@@ -10451,15 +10458,14 @@ async function preflightTraexAutoModelBeforeSpawn(
       + (ownerTurnId ? ` (turn=${ownerTurnId.slice(0, 12)})` : ''),
     );
     void readTraexCatalogWithRetry({
-      read: async () => {
-        const result = await read();
-        return result.snapshot ? result : null;
-      },
+      read,
+      isSuccess: raw => Boolean(unwrapTraexModelLoadRead(raw).snapshot),
       isCurrent: stillNeeded, firstReadFailed: true,
     })
-      .then(async result => {
+      .then(async raw => {
         if (!stillNeeded()) return;
-        if (result) {
+        const result = raw === null ? null : unwrapTraexModelLoadRead(raw);
+        if (result?.snapshot) {
           if (!await reconcileTraexModelCatalog(
             result.snapshot, controller, cfg, stillNeeded, ownerTurnId, ownerDispatchAttempt,
             { source: result.source, readContextKey: result.readContextKey },
@@ -10806,11 +10812,10 @@ function observeTraexAutoModelCapacity(screen: string): void {
       && !controller.recoveryStopped(action.turnId) && controller.capacityCurrentlyBlocking();
     void readTraexCatalogWithRetry({
       isCurrent: current,
-      read: async () => {
-        const result = await currentTraexLoadRead(traexPreflightTimeoutMs(controller), config);
-        return result.snapshot ? result : null;
-      },
-    }).then(async readResult => {
+      read: () => currentTraexLoadRead(traexPreflightTimeoutMs(controller), config),
+      isSuccess: raw => Boolean(unwrapTraexModelLoadRead(raw).snapshot),
+    }).then(async raw => {
+      const readResult = raw === null ? null : unwrapTraexModelLoadRead(raw);
       const snapshot = readResult?.snapshot ?? null;
       const active = activeTurnAuthority.snapshot();
       if (backend !== target || generation !== cliSpawnGeneration
@@ -10958,7 +10963,7 @@ function currentTraexLoadRead(
   timeoutMs: number,
   cfg = lastInitConfig,
   purpose: TraexModelLoadPurpose = 'load',
-): Promise<CurrentTraexModelLoadResult> {
+): Promise<CurrentTraexModelLoadRaw> {
   if (!cliAdapter || !lastInitConfig) {
     return Promise.resolve({ snapshot: null, source: 'unavailable' });
   }
@@ -10971,7 +10976,7 @@ function currentTraexLoadRead(
   }
   const config = cfg!;
   const abort = new AbortController();
-  const promise: Promise<CurrentTraexModelLoadResult> =
+  const promise: Promise<CurrentTraexModelLoadRaw> =
     config.traexModelLoadCache === true && typeof process.send === 'function'
       && isAbsolute(cliAdapter.resolvedBin)
       ? requestHostTraexLoadSnapshot(timeoutMs, purpose, cliAdapter.resolvedBin, abort.signal)
@@ -10985,7 +10990,7 @@ function currentTraexLoadRead(
           ...buildSessionChildEnv(process.env, config.envPolicy, config.envUnset, config.protectedMcpPolicy),
           ...botInjectedEnv(config.env, config.envPolicy, config.protectedMcpPolicy),
         },
-      }).then(snapshot => ({ snapshot, source: snapshot ? 'live' as const : 'unavailable' as const }));
+      });
   const token = { generation: cliSpawnGeneration, abort, promise };
   traexCatalogReadInFlight.set(purpose, token);
   void token.promise.finally(() => {
@@ -10999,7 +11004,7 @@ function currentTraexLoadSnapshot(
   cfg = lastInitConfig,
   purpose: TraexModelLoadPurpose = 'load',
 ): Promise<TraexModelLoadSnapshot | null> {
-  return currentTraexLoadRead(timeoutMs, cfg, purpose).then(result => result.snapshot);
+  return currentTraexLoadRead(timeoutMs, cfg, purpose).then(raw => unwrapTraexModelLoadRead(raw).snapshot);
 }
 
 function selectTraexCapacityModelBeforeTurn(head: PendingCliInput): boolean {
@@ -11012,7 +11017,8 @@ function selectTraexCapacityModelBeforeTurn(head: PendingCliInput): boolean {
       log(`TraeX preflight load query failed before idle turn: ${String(error)}`);
       return { snapshot: null, source: 'unavailable' as const, readContextKey: undefined };
     })
-    .then(async readResult => {
+    .then(async raw => {
+      const readResult = unwrapTraexModelLoadRead(raw);
       const snapshot = readResult.snapshot;
       if (traexAutoModelPreflightPending !== token) return;
       if (controller !== traexAutoModelController
