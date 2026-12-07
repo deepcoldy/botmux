@@ -2703,14 +2703,26 @@ export function ScheduleFormModal(props: {
     && calendars.length > 0
     && !calendars.some(option => option.id === calendar);
 
-  // A saved task tests in its stored directory; a new/cloned one lets the daemon resolve
-  // the directory from the primary target chat, as task creation will.
+  // Single source of truth for the clone forward-config decision so the
+  // precondition test request and the final POST map directories identically.
+  const cloneForwardPlan = useMemo(
+    () => (isClone ? planCloneForwardConfig(source, { larkAppId, executionPosition }) : null),
+    [isClone, source, larkAppId, executionPosition],
+  );
+
+  // The precondition test must run in the directory the task will actually use:
+  // an edit tests in the stored dir; a clone carries the source dir only when
+  // planCloneForwardConfig preserves it (same bot); otherwise the test sends
+  // the primary chat and the daemon resolves the default, exactly like the
+  // create POST that omits workingDir. A plain create always uses the chat default.
   const preconditionWorkingDir = isEdit
     && typeof source?.workingDir === 'string'
     && source.workingDir.length > 0
     ? source.workingDir
-    : '';
-  const preconditionChatId = isEdit ? undefined : chatIds[0];
+    : isClone
+      ? (cloneForwardPlan?.workingDir ?? '')
+      : '';
+  const preconditionChatId = chatIds[0];
   const preconditionTrustedFileRoot = typeof selectedBot?.schedulePreconditionFileRoot === 'string'
     ? selectedBot.schedulePreconditionFileRoot.trim()
     : '';
@@ -2769,7 +2781,7 @@ export function ScheduleFormModal(props: {
   const canTestPrecondition = preconditionMode !== 'keep'
     && preconditionTestSourceReady
     && Boolean(larkAppId)
-    && Boolean(isEdit ? preconditionWorkingDir : preconditionChatId)
+    && Boolean(preconditionWorkingDir || preconditionChatId)
     && !preconditionTestPending;
   const showPreconditionEditor = preconditionEnabled
     || hasExistingPrecondition
@@ -2818,7 +2830,7 @@ export function ScheduleFormModal(props: {
       const response = await fetch('/api/schedules/precondition/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(isEdit
+        body: JSON.stringify(preconditionWorkingDir
           ? { larkAppId, workingDir: preconditionWorkingDir, source: sourcePayload }
           : { larkAppId, chatId: preconditionChatId, source: sourcePayload }),
       });
@@ -2971,9 +2983,7 @@ export function ScheduleFormModal(props: {
     // enumerated in an unmissable confirm; the rest ride the existing DTO.
     // The handler stays synchronous for the normal path; only the gated clone
     // branches wait on the confirm dialog.
-    const forwardPlan: CloneForwardPlan = isClone
-      ? planCloneForwardConfig(source, { larkAppId, executionPosition })
-      : { loss: [] };
+    const forwardPlan: CloneForwardPlan = cloneForwardPlan ?? { loss: [] };
     const submitData: ScheduleFormData = {
       name: name.trim(),
       schedule: schedule.trim(),

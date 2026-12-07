@@ -477,6 +477,57 @@ describe('ScheduleFormModal clone, visual builder, and dirty-close guard', () =>
     expect(gateMessage).toContain('失败与到期通知');
     expect(gateMessage).toContain('话题动态跟随');
   });
+
+  it('runs the clone precondition test in the same carried workingDir as the final POST', async () => {
+    const testFetch = vi.fn(async (input: unknown) => {
+      if (String(input).includes('/api/schedules/precondition/test')) {
+        return new Response(JSON.stringify({ ok: true, result: 'pass', durationMs: 3 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200 });
+    });
+    vi.stubGlobal('fetch', testFetch);
+
+    const source = {
+      id: 'fwd-dir-1',
+      name: '目录一致任务',
+      schedule: '0 9 * * *',
+      prompt: 'precondition must run in the carried directory',
+      larkAppId: 'cli_bot_a',
+      chatIds: ['oc_shared'],
+      executionPosition: 'top-level' as const,
+      workingDir: '/srv/custom-repository',
+      hasPrecondition: true,
+      preconditionEnabled: true,
+      preconditionSource: 'inline' as const,
+      preconditionScript: 'printf 1',
+    };
+    const modal = await renderModal({ mode: 'clone', cloning: source });
+
+    const testButton = modal.root.findAllByType('button')
+      .find(b => String(b.props.className ?? '').includes('schedule-precondition-test-button'))!;
+    expect(testButton.props.disabled).toBeFalsy();
+    await act(async () => {
+      testButton.props.onClick();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+
+    const testCall = testFetch.mock.calls.find(([url]) => String(url).includes('/precondition/test'))!;
+    const testBody = JSON.parse(String((testCall[1] as RequestInit).body));
+    // The precondition probe must target the carried custom dir, not the
+    // primary chat default that the server would resolve without workingDir.
+    expect(testBody).toMatchObject({ larkAppId: 'cli_bot_a', workingDir: '/srv/custom-repository' });
+    expect(testBody).not.toHaveProperty('chatId');
+    expect(testBody.source).toEqual({ kind: 'inline', script: 'printf 1' });
+
+    // The final clone submit carries the identical directory decision.
+    act(() => modal.root.findByType('form').props.onSubmit({ preventDefault() {} }));
+    expect(modal.onSubmit).toHaveBeenCalledTimes(1);
+    const submitted = modal.onSubmit.mock.calls[0]![0] as Record<string, unknown>;
+    expect(submitted.workingDir).toBe('/srv/custom-repository');
+  });
 });
 
 describe('SchedulesPage clone trigger and batch operations', () => {
