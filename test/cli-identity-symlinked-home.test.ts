@@ -33,6 +33,7 @@ import {
 } from '../src/core/cli-identity.js';
 import { prepareLarkToolEnv } from '../src/core/lark-tool-binding.js';
 import { ensureSessionTempDir } from '../src/core/session-temp.js';
+import { CLI_AUTH_EPOCH_ROOT } from '../src/services/cli-auth-epoch.js';
 
 const SESSION = 'sess-symlink-home';
 const HOST = 'code.example.test';
@@ -343,6 +344,9 @@ describe.skipIf(!canRunBwrap)('identity helper inside a bwrap root that only mou
       expect(home.startsWith(`${realpathSync(scratch)}/`)).toBe(true);
 
       const policy = policyFor(env);
+      // File-backed identities must also see the live revocation metadata,
+      // matching the worker's read-only epoch directory grant.
+      policy.rules.push({ path: realpathSync(CLI_AUTH_EPOCH_ROOT), access: 'readOnly', source: 'internal' });
       // The worker binds the session scratch read-write, by canonical path.
       policy.rules.push({ path: realpathSync(scratch), access: 'readWrite', source: 'internal' });
       mkdirSync(join(layout.root, 'work'), { recursive: true });

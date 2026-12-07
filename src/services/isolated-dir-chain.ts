@@ -9,10 +9,11 @@ import { assistantUserHome, isValidAssistantOpenId } from '../core/assistant-mod
  * session may be closed before creating its leaf directory; any existing
  * symlink or non-directory fails closed.
  *
- * Shared by local-resume surfaces (`qoderLocalResumeConfigDirForSession`) and
- * the `/adopt` resume-import preflight (`isIsolatedResumeImportTargetUnavailable`)
- * so both AtomCode and Qoder apply the same no-follow chain gate as the worker's
- * `secureAtomcodeHome` / `secureQoderHome` before accepting an isolated target.
+ * Shared by local-resume surfaces (`qoderLocalResumeConfigDirForSession`,
+ * `atomcodeLocalResumeHomeForSession`) and the `/adopt` resume-import preflight
+ * (`isIsolatedResumeImportTargetUnavailable`) so both AtomCode and Qoder apply
+ * the same no-follow chain gate as the worker's `secureAtomcodeHome` /
+ * `secureQoderHome` before accepting an isolated target.
  */
 export function isSafeUntrustedDirChain(paths: readonly string[]): boolean {
   for (const p of paths) {

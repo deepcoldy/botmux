@@ -8,6 +8,7 @@ import { registryEntryProvesHumanSender, registryTurnMayAuthenticateHuman } from
 import { isOwnerActorTurnId, isWebhookCredentialTurn } from './workflow-event-turn.js';
 import { currentLarkToolDelegation } from './lark-tool-delegation.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
+import { personOf } from '../services/person-directory.js';
 import { activePlatformCredentialBindingKey } from './platform-credential-source.js';
 import { assertScheduledAuthorityCurrent, authorizeScheduledTurn, parseScheduledTurnId,
   trustedCallerForScheduledTask } from './scheduled-turn-provenance.js';
@@ -133,6 +134,8 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
   const epochReader = deps.authEpoch ?? readCliAuthEpoch;
   const bindingReader = deps.bindingKey ?? activePlatformCredentialBindingKey;
   const epoch = needsActor && credentialOpenId ? epochReader(credentialOpenId) : undefined;
+  const personKey = delegated?.unionId ?? scheduledCaller?.requestUserUnionId ?? caller?.requestUserUnionId ?? (credentialOpenId ? personOf(credentialOpenId)?.unionId : undefined);
+  const personEpoch = needsActor && personKey ? epochReader(personKey) : undefined;
   const binding = bindingReader();
   const synchronousCheck = ():BytedcliExecErrorCode | undefined => {
     if (!currentTurnPeerAttestationStable(proof,input) || ds.worker !== worker
@@ -151,6 +154,7 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
     if (stable(currentDelegation) !== delegationKey || currentDelegation?.recheck !== delegated?.recheck
       || currentDelegation?.taskAuthorized !== delegated?.taskAuthorized) return 'delegation_revoked';
     if (needsActor && credentialOpenId && epochReader(credentialOpenId) !== epoch) return 'authorization_revoked';
+    if (needsActor && personKey && epochReader(personKey) !== personEpoch) return 'authorization_revoked';
     if (needsActor && bindingReader() !== binding) return 'binding_changed';
   };
   const recheck = async ():Promise<BytedcliExecErrorCode | undefined> => {

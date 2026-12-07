@@ -216,18 +216,45 @@ describe('TraeX Worker independent-turn preflight seams', () => {
 
     const { cfg, scope, run } = coldStartPreflight(controller);
     Object.assign(cfg, { prompt: 'new work', turnId: 'new', dispatchAttempt, traexAutoModel: pool });
-    let retryTokenAtNotice: any;
-    scope.send = vi.fn(() => { retryTokenAtNotice = scope.traexCatalogRetryPending; });
+    let retryTokenAtLog: any;
+    scope.send = vi.fn();
+    scope.log = vi.fn(() => { retryTokenAtLog = scope.traexCatalogRetryPending; });
     scope.t = (key: string) => key;
     scope.readTraexModelLoadSnapshot.mockResolvedValue(null);
 
     vi.useFakeTimers();
     try {
       await expect(run()).resolves.toBeUndefined();
-      expect(scope.send).toHaveBeenCalledWith(expect.objectContaining({
-        type: 'user_notify', turnId: 'new', message: 'worker.traex_auto_model.catalog_query_retry',
+      expect(scope.send).not.toHaveBeenCalled();
+      expect(scope.log).toHaveBeenCalledWith(expect.stringContaining('turn=new'));
+      expect(retryTokenAtLog).toMatchObject({ turnId: 'new' });
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it('logs the first startup catalog timeout without notifying, and still notifies after all three reads fail', async () => {
+    const controller = preflightController();
+    controller.beginTurn('cold');
+    const { cfg, scope, run } = coldStartPreflight(controller);
+    Object.assign(cfg, { prompt: 'initial work', turnId: 'cold', traexAutoModel: controller.config });
+    scope.send = vi.fn();
+    scope.t = (key: string) => key;
+    scope.readTraexModelLoadSnapshot.mockResolvedValue(null);
+
+    vi.useFakeTimers();
+    try {
+      await expect(run()).resolves.toBeUndefined();
+      expect(scope.send).not.toHaveBeenCalled();
+      expect(scope.log).toHaveBeenCalledWith(expect.stringContaining('retrying in background'));
+      expect(scope.readTraexModelLoadSnapshot).toHaveBeenCalledOnce();
+
+      await flushFakeTimers(61_000, 1_000);
+      expect(scope.readTraexModelLoadSnapshot).toHaveBeenCalledTimes(3);
+      expect(scope.send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        type: 'user_notify', turnId: 'cold', message: 'worker.traex_auto_model.catalog_query_failed',
       }));
-      expect(retryTokenAtNotice).toMatchObject({ turnId: 'new' });
     } finally {
       vi.clearAllTimers();
       vi.useRealTimers();

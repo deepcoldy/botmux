@@ -153,6 +153,9 @@ export interface ObserveSession {
   /** Count of same-anchor turns currently buffered behind the queued-activation
    *  gate. Omitted when 0, closed, or probe failed. */
   queuedActivationTailCount?: number;
+  /** Background tasks still running after the main turn ended (alive sessions
+   *  only). Absent is not proof of zero. */
+  backgroundTaskCount?: number;
   pendingRepo?: boolean;
   tuiPromptActive?: boolean;
   attention?: { kind: string; reason: string; at: number };
@@ -427,6 +430,11 @@ export function normalizeSessionRow(
     if (credits !== undefined) observe.credits = credits;
     const activity = normalizeExecutionActivity(row.executionActivity);
     if (liveness === 'alive' && turn === 'working' && activity) observe.executionActivity = activity;
+    const backgroundTaskCount = row.backgroundTaskCount;
+    if (liveness === 'alive' && typeof backgroundTaskCount === 'number'
+      && Number.isSafeInteger(backgroundTaskCount) && backgroundTaskCount >= 0) {
+      observe.backgroundTaskCount = backgroundTaskCount;
+    }
   }
   if (closed === true && typeof row.resumable === 'boolean') {
     observe.resumable = row.resumable;
@@ -477,6 +485,7 @@ export interface RawSessionRow {
   queued?: unknown;
   queuedActivationPending?: unknown;
   queuedActivationTailCount?: unknown;
+  backgroundTaskCount?: unknown;
   pendingRepo?: unknown;
   tuiPromptActive?: unknown;
   agentAttention?: unknown;

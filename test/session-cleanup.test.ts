@@ -78,6 +78,26 @@ describe('dashboard idle session cleanup selection', () => {
     expect(result.matched).toBe(3); expect(result.olderThanHours).toBe(0);
   });
 
+  it('never sweeps restored unresolved blockers, but resolved rows remain eligible', async () => {
+    const blocked = (id: string, status: 'idle' | 'dormant') => row(id, {
+      status, lastMessageAt: NOW - 25 * hour,
+      lastTurn: { turnId: 't0', outcome: 'delivered', at: NOW - 26 * hour },
+      turnDeliveryBlocks: { t1: { at: NOW - 2 * hour, reason: '仍缺权限' } },
+    });
+    const closed: string[] = [];
+    const result = await cleanupIdleSessions([
+      blocked('idle-blocked', 'idle'), blocked('dormant-blocked', 'dormant'),
+      row('resolved', {
+        turnDeliveryBlocks: { t1: { at: NOW - 2 * hour, resolvedBy: 'redacted' } },
+      }),
+    ], 0, async candidate => {
+      closed.push(candidate.sessionId);
+      return { sessionId: candidate.sessionId, ok: true };
+    }, NOW);
+    expect(closed).toEqual(['resolved']);
+    expect(result.matched).toBe(1);
+  });
+
   it('never sweeps queued backlog rows at any threshold', () => {
     // dashboard-rows projects queued sessions as status 'idle'; their parked
     // queuedPrompt draft must keep them out of every sweep, including 1H and

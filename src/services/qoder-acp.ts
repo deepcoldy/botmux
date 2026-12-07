@@ -1,13 +1,22 @@
 import { spawnOwnedModelProcess } from './constrained-invocation/native-process.js';
 import { applySessionOwnerEnv } from '../utils/child-env.js';
-import { isNativeReasoningEffort } from './native-reasoning-observation.js';
-import type { CodexReasoningEffort } from './codex-reasoning-effort.js';
+import { isQoderReasoningEffort, type QoderReasoningEffort } from './qoder-model-catalog.js';
 import { ensureQoderGatewayForAcpSession } from '../core/plugins/mcp/gateway-installer.js';
 
 type Json = Record<string, any>;
 
 const MAX_EARLY_UPDATES = 32;
 const MAX_RUNTIME_MODEL_CHARS = 256;
+const MAX_AVAILABLE_COMMANDS = 256;
+// Command `name` is the ACP identifier (schema: required string, no maxLength).
+// It is preserved verbatim; this is a hard rejection bound for pathological
+// payloads, never a truncation length (truncating would rewrite the identifier).
+const MAX_COMMAND_NAME_CHARS = 256;
+const MAX_COMMAND_DESCRIPTION_CHARS = 512;
+const MAX_COMMAND_INPUT_HINT_CHARS = 256;
+const MAX_SESSION_TITLE_CHARS = 512;
+const MAX_SESSION_UPDATED_AT_CHARS = 128;
+const MAX_COST_CURRENCY_CHARS = 16;
 const MAX_STDERR_DIAGNOSTICS_BYTES = 16_384;
 const MAX_STDERR_ERROR_SNIPPET_CHARS = 512;
 
@@ -166,7 +175,7 @@ export interface QoderAcpObservedState {
 
 export interface QoderAcpRuntime {
   model?: string;
-  reasoningEffort?: CodexReasoningEffort;
+  reasoningEffort?: QoderReasoningEffort;
 }
 
 export interface QoderAcpSessionSummary {
@@ -202,11 +211,39 @@ export interface QoderAcpTurnOptions {
   onInteractionPending?: (waiting: boolean) => void;
 }
 
+export interface QoderAcpAvailableCommand {
+  name: string;
+  description?: string;
+  inputHint?: string;
+}
+
+export interface QoderAcpSessionInfo {
+  /** Session title. `null` means the agent explicitly cleared it (ACP v1). */
+  title?: string | null;
+  /** ISO 8601 last-activity timestamp. `null` means explicitly cleared (ACP v1). */
+  updatedAt?: string | null;
+}
+
+export interface QoderAcpUsageUpdate {
+  used?: number;
+  size?: number;
+  percentUsed?: number;
+  costAmount?: number;
+  costCurrency?: string;
+  credits?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+}
+
 export interface QoderAcpTurnResult {
   sessionId: string;
   content: string;
   stopReason: QoderStopReason;
   usage?: Json;
+  latestUsage?: QoderAcpUsageUpdate;
+  sessionInfo?: QoderAcpSessionInfo;
 }
 
 export interface QoderAcpSessionOptions {
@@ -247,7 +284,10 @@ export interface QoderAcpSessionOptions {
   onSession?: (sessionId: string) => void;
   onStateChange?: (state: QoderAcpObservedState) => void;
   onRuntime?: (runtime: QoderAcpRuntime) => void;
-  onReasoningEffort?: (effort: CodexReasoningEffort | null) => void;
+  onReasoningEffort?: (effort: QoderReasoningEffort | null) => void;
+  onAvailableCommands?: (commands: QoderAcpAvailableCommand[]) => void;
+  onSessionInfo?: (info: QoderAcpSessionInfo) => void;
+  onUsageUpdate?: (usage: QoderAcpUsageUpdate) => void;
   onReplayUpdate?: (update: Json) => void;
   onStderr?: (chunk: string) => void;
   /** Non-fatal gateway config reconcile warning (e.g. refused symlink path). */
@@ -268,6 +308,219 @@ export class QoderAcpRpcError extends Error {
 
 const isObject = (value: unknown): value is Json =>
   !!value && typeof value === 'object' && !Array.isArray(value);
+
+const isPresent = (value: unknown): boolean =>
+  value !== undefined && value !== null;
+
+function sanitizeSingleLineText(raw: unknown, maxChars: number): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, '')
+    .trim();
+  if (!cleaned) return undefined;
+  return cleaned.length > maxChars ? cleaned.slice(0, maxChars) : cleaned;
+}
+
+function parseNonNegativeFinite(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function parseNonNegativeInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function roundPercent(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function cloneAvailableCommands(commands: readonly QoderAcpAvailableCommand[]): QoderAcpAvailableCommand[] {
+  return commands.map(cmd => ({ ...cmd }));
+}
+
+/** Validate an ACP `AvailableCommand.name` identifier. The schema defines it as
+ *  a required plain string with no length rule, so it must not be truncated or
+ *  control-stripped (that would rewrite the identifier and make distinct
+ *  commands collide after dedup). Blank, control-character-bearing, or
+ *  over-long names cause the whole entry to be rejected. */
+function isValidCommandName(raw: unknown): raw is string {
+  return typeof raw === 'string'
+    && raw.length > 0
+    && raw.length <= MAX_COMMAND_NAME_CHARS
+    && raw.trim().length > 0
+    && !/[\x00-\x1f\x7f-\x9f]/.test(raw);
+}
+
+function isSessionMetadataUpdate(sessionUpdate: unknown): boolean {
+  return sessionUpdate === 'config_option_update'
+    || sessionUpdate === 'current_mode_update'
+    || sessionUpdate === 'available_commands_update'
+    || sessionUpdate === 'session_info_update'
+    || sessionUpdate === 'usage_update';
+}
+
+/** Normalize an ACP `available_commands_update` array into bounded, deduplicated entries.
+ *  Returns `undefined` if `raw` is not an array (so malformed payloads never wipe state). */
+export function normalizeQoderAcpAvailableCommands(raw: unknown): QoderAcpAvailableCommand[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: QoderAcpAvailableCommand[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (out.length >= MAX_AVAILABLE_COMMANDS) break;
+    if (!isObject(item)) continue;
+    if (!isValidCommandName(item.name)) continue;
+    const name = item.name;
+    if (seen.has(name)) continue;
+    seen.add(name);
+    const description = sanitizeSingleLineText(item.description, MAX_COMMAND_DESCRIPTION_CHARS);
+    const rawHint = isObject(item.input) ? item.input.hint : item.inputHint;
+    const inputHint = sanitizeSingleLineText(rawHint, MAX_COMMAND_INPUT_HINT_CHARS);
+    out.push({
+      name,
+      ...(description !== undefined ? { description } : {}),
+      ...(inputHint !== undefined ? { inputHint } : {}),
+    });
+  }
+  return out;
+}
+
+/** Normalize an ACP `session_info_update` payload into a partial patch.
+ *  ACP v1 types `title`/`updatedAt` as `string | null` with "Set to null to
+ *  clear": an explicit `null` is preserved as a `null` patch field (the merge
+ *  deletes the stored value), while an absent or malformed value omits the
+ *  field so the merged snapshot keeps the previous value. Returns `undefined`
+ *  when no usable field is present. */
+export function normalizeQoderAcpSessionInfoUpdate(update: unknown): QoderAcpSessionInfo | undefined {
+  if (!isObject(update)) return undefined;
+  const patch: QoderAcpSessionInfo = {};
+  if (Object.hasOwn(update, 'title')) {
+    if (update.title === null) {
+      patch.title = null;
+    } else {
+      const title = sanitizeSingleLineText(update.title, MAX_SESSION_TITLE_CHARS);
+      if (title !== undefined) patch.title = title;
+    }
+  }
+  if (Object.hasOwn(update, 'updatedAt')) {
+    if (update.updatedAt === null) {
+      patch.updatedAt = null;
+    } else {
+      const updatedAt = sanitizeSingleLineText(update.updatedAt, MAX_SESSION_UPDATED_AT_CHARS);
+      if (updatedAt !== undefined) patch.updatedAt = updatedAt;
+    }
+  }
+  return Object.keys(patch).length > 0 ? patch : undefined;
+}
+
+/** Normalize an ACP v1 / Qoder `usage_update` payload with strict finite and bounds checks.
+ *  Returns `undefined` when no valid usage fields are present. */
+export function normalizeQoderAcpUsageUpdate(update: unknown): QoderAcpUsageUpdate | undefined {
+  if (!isObject(update)) return undefined;
+  const meta = isObject(update._meta) ? update._meta : undefined;
+  const quota = isObject(meta?.quota) ? meta.quota : undefined;
+  const tokenCount = isObject(quota?.token_count) ? quota.token_count : undefined;
+  const nestedUsage = isObject(update.usage) ? update.usage : undefined;
+
+  const out: QoderAcpUsageUpdate = {};
+
+  // ACP v1 UsageUpdate.used/size are required uint64 integers (minimum 0).
+  // size=0 is a legal zero window; decimals/negatives/non-numbers violate the
+  // schema and invalidate the whole standard pair (extension fields below are
+  // parsed independently).
+  const hasUsed = isPresent(update.used);
+  const hasSize = isPresent(update.size);
+  const used = parseNonNegativeInt(update.used);
+  const size = parseNonNegativeInt(update.size);
+  const pairValid = (!hasUsed && !hasSize)
+    || (hasUsed && hasSize && used !== undefined && size !== undefined);
+  if (pairValid) {
+    if (used !== undefined) out.used = used;
+    if (size !== undefined) out.size = size;
+  }
+
+  const rawPercent = isPresent(update.percentUsed) ? update.percentUsed : meta?.percentUsed;
+  const rawRatio = isPresent(update.contextUsageRatio)
+    ? update.contextUsageRatio
+    : isPresent(update.context_usage_ratio)
+      ? update.context_usage_ratio
+      : isPresent(meta?.contextUsageRatio)
+        ? meta?.contextUsageRatio
+        : meta?.context_usage_ratio;
+
+  if (isPresent(rawPercent)) {
+    if (typeof rawPercent === 'number' && Number.isFinite(rawPercent) && rawPercent >= 0 && rawPercent <= 100) {
+      out.percentUsed = roundPercent(rawPercent);
+    }
+  } else if (isPresent(rawRatio)) {
+    if (typeof rawRatio === 'number' && Number.isFinite(rawRatio) && rawRatio >= 0 && rawRatio <= 1) {
+      out.percentUsed = roundPercent(rawRatio * 100);
+    }
+  } else if (out.used !== undefined && out.size !== undefined && out.size > 0) {
+    out.percentUsed = Math.min(100, roundPercent((out.used / out.size) * 100));
+  }
+
+  if (isObject(update.cost)) {
+    const amount = parseNonNegativeFinite(update.cost.amount);
+    const currency = sanitizeSingleLineText(update.cost.currency, MAX_COST_CURRENCY_CHARS);
+    if (amount !== undefined && currency !== undefined) {
+      out.costAmount = amount;
+      out.costCurrency = currency;
+    }
+  }
+
+  const rawCredits = isPresent(update.credits)
+    ? update.credits
+    : isPresent(meta?.credits)
+      ? meta?.credits
+      : isPresent(quota?.total_credits)
+        ? quota?.total_credits
+        : quota?.credits;
+  const credits = parseNonNegativeFinite(rawCredits);
+  if (credits !== undefined) out.credits = credits;
+
+  const inputTokens = parseNonNegativeInt(
+    update.inputTokens
+      ?? update.input_tokens
+      ?? nestedUsage?.inputTokens
+      ?? nestedUsage?.input_tokens
+      ?? tokenCount?.input_tokens,
+  );
+  const outputTokens = parseNonNegativeInt(
+    update.outputTokens
+      ?? update.output_tokens
+      ?? nestedUsage?.outputTokens
+      ?? nestedUsage?.output_tokens
+      ?? tokenCount?.output_tokens,
+  );
+  const cacheReadTokens = parseNonNegativeInt(
+    update.cacheReadTokens
+      ?? update.cachedReadTokens
+      ?? update.cache_read_tokens
+      ?? update.cache_read_input_tokens
+      ?? nestedUsage?.cacheReadTokens
+      ?? nestedUsage?.cachedReadTokens
+      ?? nestedUsage?.cache_read_tokens
+      ?? nestedUsage?.cache_read_input_tokens
+      ?? tokenCount?.cache_read_input_tokens,
+  );
+  const cacheWriteTokens = parseNonNegativeInt(
+    update.cacheWriteTokens
+      ?? update.cachedWriteTokens
+      ?? update.cache_write_tokens
+      ?? update.cache_creation_input_tokens
+      ?? nestedUsage?.cacheWriteTokens
+      ?? nestedUsage?.cachedWriteTokens
+      ?? nestedUsage?.cache_write_tokens
+      ?? nestedUsage?.cache_creation_input_tokens
+      ?? tokenCount?.cache_creation_input_tokens,
+  );
+  if (inputTokens !== undefined) out.inputTokens = inputTokens;
+  if (outputTokens !== undefined) out.outputTokens = outputTokens;
+  if (cacheReadTokens !== undefined) out.cacheReadTokens = cacheReadTokens;
+  if (cacheWriteTokens !== undefined) out.cacheWriteTokens = cacheWriteTokens;
+
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 
 /** Parse an idle release timeout value (e.g. from `BOTMUX_QODER_IDLE_RELEASE_MS`):
  *  `undefined` uses `DEFAULT_QODER_IDLE_RELEASE_MS`, `0` disables reuse,
@@ -654,7 +907,7 @@ function applyPayloadToObservedState(target: QoderAcpObservedState, payload: Jso
 
 function deriveRuntimeFromState(state: QoderAcpObservedState): {
   runtime: QoderAcpRuntime;
-  reasoningEffort: CodexReasoningEffort | null | undefined;
+  reasoningEffort: QoderReasoningEffort | null | undefined;
 } {
   const runtime: QoderAcpRuntime = {};
   if (state.currentModelId && state.currentModelId.length <= MAX_RUNTIME_MODEL_CHARS) {
@@ -662,9 +915,9 @@ function deriveRuntimeFromState(state: QoderAcpObservedState): {
   }
   const hasEffortConfig = state.currentReasoningEffort !== undefined
     || state.configOptions.some(opt => opt.id === 'reasoning_effort' || opt.category === 'thought_level');
-  let reasoningEffort: CodexReasoningEffort | null | undefined;
+  let reasoningEffort: QoderReasoningEffort | null | undefined;
   if (state.currentReasoningEffort !== undefined) {
-    if (isNativeReasoningEffort(state.currentReasoningEffort)) {
+    if (isQoderReasoningEffort(state.currentReasoningEffort)) {
       runtime.reasoningEffort = state.currentReasoningEffort;
       reasoningEffort = state.currentReasoningEffort;
     } else {
@@ -745,6 +998,9 @@ interface OpenConnectionOptions {
   maxFrameBytes: number;
   onSession?: (sessionId: string) => void;
   onStateObserved?: (state: QoderAcpObservedState, force?: boolean) => void;
+  onAvailableCommands?: (commands: QoderAcpAvailableCommand[]) => void;
+  onSessionInfo?: (info: QoderAcpSessionInfo) => void;
+  onUsageUpdate?: (usage: QoderAcpUsageUpdate) => void;
   onReplayUpdate?: (update: Json) => void;
   onStderr?: (chunk: string) => void;
   onDisconnected?: () => void;
@@ -763,6 +1019,9 @@ class QoderAcpConnection {
   private readonly requestTimeoutMs: number;
   private readonly cancelGraceTimeoutMs: number;
   private readonly onStateObserved?: (state: QoderAcpObservedState, force?: boolean) => void;
+  private readonly onAvailableCommands?: (commands: QoderAcpAvailableCommand[]) => void;
+  private readonly onSessionInfo?: (info: QoderAcpSessionInfo) => void;
+  private readonly onUsageUpdate?: (usage: QoderAcpUsageUpdate) => void;
   private readonly onReplayUpdate?: (update: Json) => void;
   private readonly onStderr?: (chunk: string) => void;
   private readonly onDisconnected?: () => void;
@@ -784,6 +1043,16 @@ class QoderAcpConnection {
   private closedPromise?: Promise<void>;
   private state: QoderAcpObservedState = createEmptyObservedState();
   private stateSettled = false;
+  private availableCommandsList: QoderAcpAvailableCommand[] = [];
+  private hasAvailableCommands = false;
+  private sessionInfoSnapshot?: QoderAcpSessionInfo;
+  private latestUsageSnapshot?: QoderAcpUsageUpdate;
+  /** Metadata `params` frames arriving while a session-switching RPC
+   *  (session/resume|load or hot fork(switchToFork)) is in flight. They are
+   *  applied only after the new identity commits; on failure the buffer is
+   *  discarded so observers and the Session cache never see the failed target. */
+  private switchMetadataBuffer: Json[] = [];
+  private switchBuffering = false;
   private replayUpdateSink?: (update: Json) => void;
   private stderrChunks: Buffer[] = [];
   private stderrBytes = 0;
@@ -796,6 +1065,9 @@ class QoderAcpConnection {
     this.requestTimeoutMs = opts.requestTimeoutMs;
     this.cancelGraceTimeoutMs = opts.cancelGraceTimeoutMs;
     this.onStateObserved = opts.onStateObserved;
+    this.onAvailableCommands = opts.onAvailableCommands;
+    this.onSessionInfo = opts.onSessionInfo;
+    this.onUsageUpdate = opts.onUsageUpdate;
     this.onReplayUpdate = opts.onReplayUpdate;
     this.onStderr = opts.onStderr;
     this.onDisconnected = opts.onDisconnected;
@@ -1041,6 +1313,25 @@ class QoderAcpConnection {
     return cloneObservedState(this.state);
   }
 
+  getAvailableCommands(): QoderAcpAvailableCommand[] {
+    return cloneAvailableCommands(this.availableCommandsList);
+  }
+
+  getSessionInfo(): QoderAcpSessionInfo | undefined {
+    return this.sessionInfoSnapshot ? { ...this.sessionInfoSnapshot } : undefined;
+  }
+
+  getLatestUsage(): QoderAcpUsageUpdate | undefined {
+    return this.latestUsageSnapshot ? { ...this.latestUsageSnapshot } : undefined;
+  }
+
+  private resetTransientSnapshots(): void {
+    this.availableCommandsList = [];
+    this.hasAvailableCommands = false;
+    this.sessionInfoSnapshot = undefined;
+    this.latestUsageSnapshot = undefined;
+  }
+
   getStderrDiagnostics(): string {
     if (this.stderrBytes === 0) return '';
     return Buffer.concat(this.stderrChunks, this.stderrBytes).toString('utf8');
@@ -1137,33 +1428,79 @@ class QoderAcpConnection {
     cwd: string;
     mcpServers: QoderAcpMcpServer[];
     switchToFork?: boolean;
+    onCommit?: (sessionId: string) => void;
   }): Promise<QoderAcpForkResult> {
     if (!this.isAlive()) throw this.failure ?? new Error('qoder_acp_closed');
     if (this.activeTurn) throw new Error('qoder_acp_busy');
     const sourceSessionId = params.sessionId ?? this.sessionId;
     if (!sourceSessionId) throw new Error('qoder_acp_session_invalid');
-    const result = await this.request('session/fork', {
-      sessionId: sourceSessionId,
-      cwd: params.cwd,
-      mcpServers: params.mcpServers,
-    }, this.requestTimeoutMs);
-    if (typeof result.sessionId !== 'string' || !result.sessionId) {
-      throw new Error('qoder_acp_fork_invalid');
+    const switchToFork = params.switchToFork === true;
+    const prevSessionId = this.sessionId;
+    const prevState = cloneObservedState(this.state);
+    const prevAvailableCommands = cloneAvailableCommands(this.availableCommandsList);
+    const prevHasAvailableCommands = this.hasAvailableCommands;
+    const prevSessionInfo = this.getSessionInfo();
+    const prevLatestUsage = this.getLatestUsage();
+    // Only the identity-switching fork owns a commit boundary. A read-only fork
+    // keeps the source identity; its sibling's frames stay foreign and are
+    // dropped by the normal sessionId guard.
+    if (switchToFork) {
+      this.switchMetadataBuffer = [];
+      this.switchBuffering = true;
     }
-    const forkedState = createEmptyObservedState(result.sessionId);
-    applyPayloadToObservedState(forkedState, result);
-    if (params.switchToFork) {
-      this.sessionId = result.sessionId;
-      this.state = cloneObservedState(forkedState);
-      this.announceState(true);
+    try {
+      const result = await this.request('session/fork', {
+        sessionId: sourceSessionId,
+        cwd: params.cwd,
+        mcpServers: params.mcpServers,
+      }, this.requestTimeoutMs, value => {
+        if (typeof value.sessionId !== 'string' || !value.sessionId) {
+          throw new Error('qoder_acp_fork_invalid');
+        }
+        if (switchToFork) {
+          this.sessionId = value.sessionId;
+          this.state = createEmptyObservedState(value.sessionId);
+          this.resetTransientSnapshots();
+          // Commit at the response boundary so later frames in the same stdout
+          // batch take the live path and land after the result state.
+          this.applySwitchMetadata(value.sessionId);
+          this.observeState(value);
+          params.onCommit?.(value.sessionId);
+          this.switchBuffering = false;
+          this.settleState();
+        }
+      });
+      const forkedState = switchToFork
+        ? this.getObservedState()
+        : (() => {
+          const state = createEmptyObservedState(result.sessionId);
+          applyPayloadToObservedState(state, result);
+          return state;
+        })();
+      return {
+        sessionId: result.sessionId,
+        ...(isObject(result.modes) ? { modes: result.modes } : {}),
+        ...(isObject(result.models) ? { models: result.models } : {}),
+        ...(Array.isArray(result.configOptions) ? { configOptions: forkedState.configOptions.map(c => ({ ...c })) } : {}),
+        state: cloneObservedState(forkedState),
+      };
+    } catch (error) {
+      if (switchToFork) {
+        this.discardSwitchMetadata();
+        this.sessionId = prevSessionId;
+        this.state = prevState;
+        this.availableCommandsList = prevAvailableCommands;
+        this.hasAvailableCommands = prevHasAvailableCommands;
+        this.sessionInfoSnapshot = prevSessionInfo;
+        this.latestUsageSnapshot = prevLatestUsage;
+      }
+      throw error;
+    } finally {
+      if (switchToFork) {
+        this.switchBuffering = false;
+        this.switchMetadataBuffer = [];
+      }
     }
-    return {
-      sessionId: result.sessionId,
-      ...(isObject(result.modes) ? { modes: result.modes } : {}),
-      ...(isObject(result.models) ? { models: result.models } : {}),
-      ...(Array.isArray(result.configOptions) ? { configOptions: forkedState.configOptions.map(c => ({ ...c })) } : {}),
-      state: cloneObservedState(forkedState),
-    };
   }
 
   async listSessions(params: { cwd: string; cursor?: string }): Promise<QoderAcpSessionListResult> {
@@ -1188,37 +1525,60 @@ class QoderAcpConnection {
       cwd: string;
       mcpServers: QoderAcpMcpServer[];
       onReplayUpdate?: (update: Json) => void;
+      onCommit?: (sessionId: string) => void;
     },
   ): Promise<QoderAcpObservedState> {
     if (!this.isReusable()) throw this.failure ?? new Error('qoder_acp_closed');
     const prevSessionId = this.sessionId;
     const prevState = cloneObservedState(this.state);
+    const prevAvailableCommands = cloneAvailableCommands(this.availableCommandsList);
+    const prevHasAvailableCommands = this.hasAvailableCommands;
+    const prevSessionInfo = this.getSessionInfo();
+    const prevLatestUsage = this.getLatestUsage();
+    // Buffer every metadata frame until the RPC commits. Internal state is then
+    // built in original wire order (notifications first, result second), while
+    // all public announcements remain gated by `switchBuffering`.
+    this.switchMetadataBuffer = [];
+    this.switchBuffering = true;
     this.sessionId = params.sessionId;
     this.state = createEmptyObservedState(params.sessionId);
+    this.resetTransientSnapshots();
     if (method === 'session/load' && (params.onReplayUpdate ?? this.onReplayUpdate)) {
       this.replayUpdateSink = params.onReplayUpdate ?? this.onReplayUpdate;
     }
     try {
-      const control = await this.request(method, {
+      await this.request(method, {
         sessionId: params.sessionId,
         cwd: params.cwd,
         mcpServers: params.mcpServers,
       }, this.requestTimeoutMs, result => {
-        if (result.sessionId === undefined || result.sessionId === this.sessionId) {
-          this.observeState(result);
+        if (result.sessionId !== undefined && result.sessionId !== params.sessionId) {
+          throw new Error('qoder_acp_resume_mismatch');
         }
+        // Commit synchronously at the response boundary. Frames dispatched after
+        // this callback are post-result live updates, never pre-result replay.
+        const replayUpdates = this.applySwitchMetadata(params.sessionId);
+        this.observeState(result);
+        params.onCommit?.(params.sessionId);
+        this.replayCommittedUpdates(replayUpdates);
+        this.replayUpdateSink = undefined;
+        this.switchBuffering = false;
+        this.settleState();
       });
-      if (control.sessionId !== undefined && control.sessionId !== params.sessionId) {
-        throw new Error('qoder_acp_resume_mismatch');
-      }
-      this.announceState(true);
       return this.getObservedState();
     } catch (error) {
+      this.discardSwitchMetadata();
       this.sessionId = prevSessionId;
       this.state = prevState;
+      this.availableCommandsList = prevAvailableCommands;
+      this.hasAvailableCommands = prevHasAvailableCommands;
+      this.sessionInfoSnapshot = prevSessionInfo;
+      this.latestUsageSnapshot = prevLatestUsage;
       throw error;
     } finally {
       this.replayUpdateSink = undefined;
+      this.switchBuffering = false;
+      this.switchMetadataBuffer = [];
     }
   }
 
@@ -1318,11 +1678,15 @@ class QoderAcpConnection {
       }
 
       keepConnectionHealthy = true;
+      const latestUsage = this.getLatestUsage();
+      const sessionInfo = this.getSessionInfo();
       return {
         sessionId: this.sessionId,
         content: state.content,
         stopReason,
         ...(isObject(result.usage) ? { usage: result.usage } : {}),
+        ...(latestUsage ? { latestUsage } : {}),
+        ...(sessionInfo ? { sessionInfo } : {}),
       };
     } finally {
       clearTimeout(state.cancelTimer);
@@ -1593,7 +1957,7 @@ class QoderAcpConnection {
   }
 
   private announceState(force = false): void {
-    if (!this.stateSettled || this.closingRequested || this.wireClosed || this.failure) return;
+    if (!this.stateSettled || this.switchBuffering || this.closingRequested || this.wireClosed || this.failure) return;
     try {
       this.onStateObserved?.(this.getObservedState(), force);
     } catch { /* cosmetic observers must not break execution */ }
@@ -1602,17 +1966,110 @@ class QoderAcpConnection {
   private settleState(): void {
     this.stateSettled = true;
     this.announceState(true);
+    if (this.hasAvailableCommands) this.announceAvailableCommands();
+    if (this.sessionInfoSnapshot) this.announceSessionInfo();
+    if (this.latestUsageSnapshot) this.announceUsageUpdate();
+  }
+
+  private observeAvailableCommands(update: Json): void {
+    const normalized = normalizeQoderAcpAvailableCommands(update.availableCommands);
+    if (normalized === undefined) return;
+    this.availableCommandsList = normalized;
+    this.hasAvailableCommands = true;
+    this.announceAvailableCommands();
+  }
+
+  private announceAvailableCommands(): void {
+    if (!this.stateSettled || this.switchBuffering || this.closingRequested || this.wireClosed || this.failure) return;
+    try {
+      this.onAvailableCommands?.(this.getAvailableCommands());
+    } catch { /* cosmetic observers must not break execution */ }
+  }
+
+  private observeSessionInfo(update: Json): void {
+    const patch = normalizeQoderAcpSessionInfoUpdate(update);
+    if (!patch) return;
+    const prev = this.sessionInfoSnapshot;
+    this.sessionInfoSnapshot = {
+      ...(prev?.title !== undefined ? { title: prev.title } : {}),
+      ...(prev?.updatedAt !== undefined ? { updatedAt: prev.updatedAt } : {}),
+      ...(patch.title !== undefined ? { title: patch.title } : {}),
+      ...(patch.updatedAt !== undefined ? { updatedAt: patch.updatedAt } : {}),
+    };
+    this.announceSessionInfo();
+  }
+
+  private announceSessionInfo(): void {
+    if (!this.stateSettled || this.switchBuffering || this.closingRequested || this.wireClosed || this.failure || !this.sessionInfoSnapshot) return;
+    try {
+      this.onSessionInfo?.({ ...this.sessionInfoSnapshot });
+    } catch { /* cosmetic observers must not break execution */ }
+  }
+
+  private observeUsageUpdate(update: Json): void {
+    const normalized = normalizeQoderAcpUsageUpdate(update);
+    if (!normalized) return;
+    this.latestUsageSnapshot = normalized;
+    this.announceUsageUpdate();
+  }
+
+  private announceUsageUpdate(): void {
+    if (!this.stateSettled || this.switchBuffering || this.closingRequested || this.wireClosed || this.failure || !this.latestUsageSnapshot) return;
+    try {
+      this.onUsageUpdate?.({ ...this.latestUsageSnapshot });
+    } catch { /* cosmetic observers must not break execution */ }
+  }
+
+  private handleSessionMetadataUpdate(update: Json): void {
+    if (update.sessionUpdate === 'config_option_update' || update.sessionUpdate === 'current_mode_update') {
+      this.observeState(update);
+    } else if (update.sessionUpdate === 'available_commands_update') {
+      this.observeAvailableCommands(update);
+    } else if (update.sessionUpdate === 'session_info_update') {
+      this.observeSessionInfo(update);
+    } else if (update.sessionUpdate === 'usage_update') {
+      this.observeUsageUpdate(update);
+    }
   }
 
   private drainEarlyUpdates(): void {
     for (const params of this.earlyUpdates.splice(0)) {
       if (params.sessionId === this.sessionId && isObject(params.update)) {
-        if (params.update.sessionUpdate === 'config_option_update'
-          || params.update.sessionUpdate === 'current_mode_update') {
-          this.observeState(params.update);
-        }
+        this.handleSessionMetadataUpdate(params.update);
       }
     }
+  }
+
+  /** Apply buffered metadata before the later RPC result, preserving wire order.
+   *  Announcements stay gated by `switchBuffering`; the returned updates are
+   *  replayed only after the outer Session identity has committed. */
+  private applySwitchMetadata(committedSessionId: string): Json[] {
+    const buffered = this.switchMetadataBuffer.splice(0);
+    this.switchMetadataBuffer = [];
+    const applied: Json[] = [];
+    for (const params of buffered) {
+      if (isObject(params) && params.sessionId === committedSessionId && isObject(params.update)) {
+        this.handleSessionMetadataUpdate(params.update);
+        applied.push(params.update);
+      }
+    }
+    return applied;
+  }
+
+  private replayCommittedUpdates(updates: readonly Json[]): void {
+    for (const update of updates) this.emitReplayUpdate(update);
+  }
+
+  private emitReplayUpdate(update: Json): void {
+    if (!this.replayUpdateSink) return;
+    try { this.replayUpdateSink(update); } catch { /* replay observer must not break load */ }
+  }
+
+  /** Drop a switch window's buffered metadata and close the buffering gate.
+   *  Used when the switching RPC fails: no target frame was ever observed. */
+  private discardSwitchMetadata(): void {
+    this.switchBuffering = false;
+    this.switchMetadataBuffer = [];
   }
 
   private handleMessage(message: unknown): void {
@@ -1726,27 +2183,39 @@ class QoderAcpConnection {
     if (message.method !== 'session/update') return;
     const params = message.params;
     if (!this.sessionId) {
-      if (isObject(params) && isObject(params.update)
-        && (params.update.sessionUpdate === 'config_option_update'
-          || params.update.sessionUpdate === 'current_mode_update')) {
+      if (isObject(params) && isObject(params.update) && isSessionMetadataUpdate(params.update.sessionUpdate)) {
         if (this.earlyUpdates.length >= MAX_EARLY_UPDATES) this.earlyUpdates.shift();
         this.earlyUpdates.push(params);
       }
       return;
     }
     const turn = this.activeTurn;
-    if (!isObject(params) || params.sessionId !== this.sessionId || !isObject(params.update)) {
+    if (!isObject(params) || !isObject(params.update)) {
       if (!turn) return;
       throw new Error('qoder_acp_update_session_mismatch');
     }
     const update = params.update;
-    if (update.sessionUpdate === 'config_option_update' || update.sessionUpdate === 'current_mode_update') {
-      this.observeState(update);
-    }
-    if (!turn || turn.closed) {
-      if (this.replayUpdateSink) {
-        try { this.replayUpdateSink(update); } catch { /* replay observer must not break load */ }
+    // During a switch/fork RPC window, hold metadata frames (any session id)
+    // until the new identity commits; flush filters by the committed id and
+    // failure discards them. This closes the pre-commit publish/loss race.
+    if (this.switchBuffering && isSessionMetadataUpdate(update.sessionUpdate)) {
+      if (this.switchMetadataBuffer.length >= MAX_EARLY_UPDATES) {
+        throw new Error('qoder_acp_switch_update_limit');
       }
+      this.switchMetadataBuffer.push(params);
+      return;
+    }
+    if (params.sessionId !== this.sessionId) {
+      if (!turn || isSessionMetadataUpdate(update.sessionUpdate)) return;
+      throw new Error('qoder_acp_update_session_mismatch');
+    }
+    this.handleSessionUpdate(update, turn);
+  }
+
+  private handleSessionUpdate(update: Json, turn: ActiveTurnState | undefined): void {
+    this.handleSessionMetadataUpdate(update);
+    if (!turn || turn.closed) {
+      this.emitReplayUpdate(update);
       return;
     }
     if (update.sessionUpdate === 'agent_message_chunk') {
@@ -1808,8 +2277,11 @@ export class QoderAcpSession {
   private disposed = false;
 
   private observedState: QoderAcpObservedState;
+  private cachedAvailableCommands: QoderAcpAvailableCommand[] = [];
+  private cachedSessionInfo?: QoderAcpSessionInfo;
+  private cachedLatestUsage?: QoderAcpUsageUpdate;
   private announcedRuntime?: QoderAcpRuntime;
-  private announcedReasoningEffort: CodexReasoningEffort | null | undefined;
+  private announcedReasoningEffort: QoderReasoningEffort | null | undefined;
   private hasAnnouncedReasoningEffort = false;
   private lastStderr = '';
 
@@ -1852,6 +2324,27 @@ export class QoderAcpSession {
       return this.connection.getObservedState();
     }
     return cloneObservedState(this.observedState);
+  }
+
+  availableCommands(): QoderAcpAvailableCommand[] {
+    if (this.connection) {
+      return this.connection.getAvailableCommands();
+    }
+    return cloneAvailableCommands(this.cachedAvailableCommands);
+  }
+
+  sessionInfo(): QoderAcpSessionInfo | undefined {
+    if (this.connection) {
+      return this.connection.getSessionInfo();
+    }
+    return this.cachedSessionInfo ? { ...this.cachedSessionInfo } : undefined;
+  }
+
+  latestUsage(): QoderAcpUsageUpdate | undefined {
+    if (this.connection) {
+      return this.connection.getLatestUsage();
+    }
+    return this.cachedLatestUsage ? { ...this.cachedLatestUsage } : undefined;
   }
 
   getStderrDiagnostics(): string {
@@ -2057,27 +2550,96 @@ export class QoderAcpSession {
     signal?: AbortSignal,
   ): Promise<QoderAcpForkResult> {
     const opSignal = this.beginExclusiveOperation(signal);
+    const switching = options.switchToFork === true;
+    const previousNativeSessionId = this.nativeSessionId;
+    const previousInitialLoadPending = this.initialLoadPending;
+    const previousForkPending = this.forkPending;
+    let previousObservedState: QoderAcpObservedState | undefined;
+    let previousAvailableCommands: QoderAcpAvailableCommand[] | undefined;
+    let previousSessionInfo: QoderAcpSessionInfo | undefined;
+    let previousLatestUsage: QoderAcpUsageUpdate | undefined;
+    let conn: QoderAcpConnection | undefined;
+    let commitAttempted = false;
+    let committedSessionEventId: string | undefined;
+    let abortRollbackPublished = false;
+    const commitIdentity = (committedSessionId: string) => {
+      const committedConn = conn!;
+      commitAttempted = true;
+      this.nativeSessionId = committedSessionId;
+      this.initialLoadPending = false;
+      this.forkPending = false;
+      this.observedState = committedConn.getObservedState();
+      this.syncCachedSnapshotsFrom(committedConn);
+      if (committedSessionEventId === undefined) {
+        committedSessionEventId = committedSessionId;
+        this.opts.onSession?.(committedSessionId);
+      }
+    };
+    const rollbackAfterAbort = () => {
+      if (!commitAttempted || !previousObservedState || !previousAvailableCommands) {
+        if (previousObservedState && !this.disposed) this.publishObservedState(previousObservedState, true);
+        return;
+      }
+      this.nativeSessionId = previousNativeSessionId;
+      this.initialLoadPending = previousInitialLoadPending;
+      this.forkPending = previousForkPending;
+      this.observedState = previousObservedState;
+      this.cachedAvailableCommands = cloneAvailableCommands(previousAvailableCommands);
+      this.cachedSessionInfo = previousSessionInfo ? { ...previousSessionInfo } : undefined;
+      this.cachedLatestUsage = previousLatestUsage ? { ...previousLatestUsage } : undefined;
+      abortRollbackPublished = true;
+      if (!this.disposed) {
+        if (committedSessionEventId && previousNativeSessionId && committedSessionEventId !== previousNativeSessionId) {
+          try { this.opts.onSession?.(previousNativeSessionId); } catch { /* rollback observer */ }
+        }
+        this.publishObservedState(previousObservedState, true);
+        this.announceCachedSnapshots();
+      }
+    };
     try {
-      const conn = await this.ensureConnection(opSignal);
+      conn = await this.ensureConnection(opSignal);
+      previousObservedState = conn.getObservedState();
+      previousAvailableCommands = conn.getAvailableCommands();
+      previousSessionInfo = conn.getSessionInfo();
+      previousLatestUsage = conn.getLatestUsage();
       const mcpServers = options.mcpServers !== undefined
         ? normalizeQoderAcpMcpServers(options.mcpServers)
         : this.mcpServers;
-      const result = await this.awaitExclusiveOperation(conn, () => conn.fork({
+      const result = await this.awaitExclusiveOperation(conn, () => conn!.fork({
         sessionId: options.sessionId,
         cwd: options.cwd ?? this.cwd,
         mcpServers,
         switchToFork: options.switchToFork,
-      }), opSignal);
-      if (options.switchToFork) {
-        this.nativeSessionId = result.sessionId;
-        this.initialLoadPending = false;
-        this.forkPending = false;
+        onCommit: switching ? commitIdentity : undefined,
+      }), opSignal, undefined, rollbackAfterAbort);
+      if (switching) {
         this.desiredModeId = undefined;
         this.desiredModel = undefined;
         this.desiredEffort = undefined;
-        this.opts.onSession?.(result.sessionId);
+        this.syncCachedSnapshotsFrom(conn);
       }
       return result;
+    } catch (error) {
+      if (commitAttempted && previousObservedState && previousAvailableCommands) {
+        if (!abortRollbackPublished) {
+          this.nativeSessionId = previousNativeSessionId;
+          this.initialLoadPending = previousInitialLoadPending;
+          this.forkPending = previousForkPending;
+          this.observedState = previousObservedState;
+          this.cachedAvailableCommands = cloneAvailableCommands(previousAvailableCommands);
+          this.cachedSessionInfo = previousSessionInfo ? { ...previousSessionInfo } : undefined;
+          this.cachedLatestUsage = previousLatestUsage ? { ...previousLatestUsage } : undefined;
+          if (committedSessionEventId && previousNativeSessionId && committedSessionEventId !== previousNativeSessionId) {
+            try { this.opts.onSession?.(previousNativeSessionId); } catch { /* rollback notification must not replace the operation error */ }
+          }
+        }
+      } else if (conn) {
+        this.observedState = conn.getObservedState();
+        this.syncCachedSnapshotsFrom(conn);
+      } else if (this.connection) {
+        this.syncCachedSnapshotsFrom(this.connection);
+      }
+      throw error;
     } finally {
       this.endExclusiveOperation();
     }
@@ -2140,6 +2702,7 @@ export class QoderAcpSession {
         this.nativeSessionId = undefined;
         this.initialLoadPending = false;
         this.forkPending = false;
+        this.resetCachedSnapshots();
         this.publishObservedState(createEmptyObservedState(), true);
       };
       let started = false;
@@ -2201,26 +2764,99 @@ export class QoderAcpSession {
     this.busy = true;
     this.activeOps++;
     this.clearIdleTimer();
+    const targetSessionId = sessionId.trim();
+    const previousNativeSessionId = this.nativeSessionId;
+    const previousInitialLoadPending = this.initialLoadPending;
+    const previousForkPending = this.forkPending;
+    let previousObservedState: QoderAcpObservedState | undefined;
+    let previousAvailableCommands: QoderAcpAvailableCommand[] | undefined;
+    let previousSessionInfo: QoderAcpSessionInfo | undefined;
+    let previousLatestUsage: QoderAcpUsageUpdate | undefined;
+    let conn: QoderAcpConnection | undefined;
+    let commitAttempted = false;
+    let committedSessionEventId: string | undefined;
+    let abortRollbackPublished = false;
+    const commitIdentity = (committedSessionId: string) => {
+      const committedConn = conn!;
+      commitAttempted = true;
+      this.nativeSessionId = committedSessionId;
+      this.initialLoadPending = false;
+      this.forkPending = false;
+      // Make onSession observe the same final state through either the live
+      // connection or the detached-cache fallback.
+      this.observedState = committedConn.getObservedState();
+      this.syncCachedSnapshotsFrom(committedConn);
+      if (committedSessionEventId === undefined) {
+        committedSessionEventId = committedSessionId;
+        this.opts.onSession?.(committedSessionId);
+      }
+    };
+    const rollbackAfterAbort = () => {
+      if (!commitAttempted || !previousObservedState || !previousAvailableCommands) {
+        if (previousObservedState && !this.disposed) this.publishObservedState(previousObservedState, true);
+        return;
+      }
+      this.nativeSessionId = previousNativeSessionId;
+      this.initialLoadPending = previousInitialLoadPending;
+      this.forkPending = previousForkPending;
+      this.observedState = previousObservedState;
+      this.cachedAvailableCommands = cloneAvailableCommands(previousAvailableCommands);
+      this.cachedSessionInfo = previousSessionInfo ? { ...previousSessionInfo } : undefined;
+      this.cachedLatestUsage = previousLatestUsage ? { ...previousLatestUsage } : undefined;
+      abortRollbackPublished = true;
+      if (!this.disposed) {
+        if (committedSessionEventId && previousNativeSessionId && committedSessionEventId !== previousNativeSessionId) {
+          try { this.opts.onSession?.(previousNativeSessionId); } catch { /* rollback observer */ }
+        }
+        this.publishObservedState(previousObservedState, true);
+        this.announceCachedSnapshots();
+      }
+    };
     const opSignal = signal ? AbortSignal.any([signal, this.lifecycle.signal]) : this.lifecycle.signal;
     try {
-      const conn = await this.ensureConnection(opSignal);
+      conn = await this.ensureConnection(opSignal);
+      previousObservedState = conn.getObservedState();
+      previousAvailableCommands = conn.getAvailableCommands();
+      previousSessionInfo = conn.getSessionInfo();
+      previousLatestUsage = conn.getLatestUsage();
       const mcpServers = options.mcpServers !== undefined
         ? normalizeQoderAcpMcpServers(options.mcpServers)
         : this.mcpServers;
-      const state = await this.awaitExclusiveOperation(conn, () => conn.switchSession(method, {
-        sessionId: sessionId.trim(),
+      const state = await this.awaitExclusiveOperation(conn, () => conn!.switchSession(method, {
+        sessionId: targetSessionId,
         cwd: options.cwd ?? this.cwd,
         mcpServers,
         onReplayUpdate: options.onReplayUpdate,
-      }), opSignal);
-      this.nativeSessionId = sessionId.trim();
-      this.initialLoadPending = false;
-      this.forkPending = false;
+        onCommit: commitIdentity,
+      }), opSignal, undefined, rollbackAfterAbort);
+      // Desired overrides are committed only on normal success. Abort/rollback
+      // must not overwrite an independent clearDesiredConfig() from the RPC window.
       this.desiredModeId = undefined;
       this.desiredModel = undefined;
       this.desiredEffort = undefined;
-      this.opts.onSession?.(this.nativeSessionId);
+      this.syncCachedSnapshotsFrom(conn);
       return state;
+    } catch (error) {
+      if (commitAttempted && previousObservedState && previousAvailableCommands) {
+        if (!abortRollbackPublished) {
+          this.nativeSessionId = previousNativeSessionId;
+          this.initialLoadPending = previousInitialLoadPending;
+          this.forkPending = previousForkPending;
+          this.observedState = previousObservedState;
+          this.cachedAvailableCommands = cloneAvailableCommands(previousAvailableCommands);
+          this.cachedSessionInfo = previousSessionInfo ? { ...previousSessionInfo } : undefined;
+          this.cachedLatestUsage = previousLatestUsage ? { ...previousLatestUsage } : undefined;
+          if (committedSessionEventId && previousNativeSessionId && committedSessionEventId !== previousNativeSessionId) {
+            try { this.opts.onSession?.(previousNativeSessionId); } catch { /* rollback notification must not replace the operation error */ }
+          }
+        }
+      } else if (conn) {
+        this.observedState = conn.getObservedState();
+        this.syncCachedSnapshotsFrom(conn);
+      } else if (this.connection) {
+        this.syncCachedSnapshotsFrom(this.connection);
+      }
+      throw error;
     } finally {
       this.activeOps--;
       this.busy = false;
@@ -2253,6 +2889,7 @@ export class QoderAcpSession {
     operation: () => Promise<T>,
     signal: AbortSignal,
     onCommittedSuccess?: (value: T) => void,
+    onAbortSettled?: () => void,
   ): Promise<T> {
     let pending: Promise<T> | undefined;
     const previousState = conn.getObservedState();
@@ -2275,7 +2912,9 @@ export class QoderAcpSession {
           () => ({ ok: false as const }),
         );
         await closing;
-        if (settled.ok && onCommittedSuccess) {
+        if (onAbortSettled) {
+          onAbortSettled();
+        } else if (settled.ok && onCommittedSuccess) {
           // Runtime settings survive this transport. If their RPC was
           // acknowledged despite the caller-visible abort, retain the actual
           // committed state and desired values instead of resurrecting stale
@@ -2350,11 +2989,29 @@ export class QoderAcpSession {
           // immediately so even a failure during post-fork setMode/setModel/setConfigOption
           // cannot cause a retry to double-fork the newly created session.
           if (shouldFork) this.forkPending = false;
+          // Reset cached transient snapshots before `settleState()` announces the
+          // new connection's snapshots so callbacks never observe a prior connection's data.
+          this.resetCachedSnapshots();
           this.opts.onSession?.(sessionId);
         },
         onStateObserved: (state, force) => {
           if (this.disposed || (opened && this.connection && this.connection !== opened)) return;
           this.publishObservedState(state, force === true);
+        },
+        onAvailableCommands: commands => {
+          if (this.disposed || (opened && this.connection && this.connection !== opened)) return;
+          this.cachedAvailableCommands = cloneAvailableCommands(commands);
+          try { this.opts.onAvailableCommands?.(cloneAvailableCommands(commands)); } catch { /* cosmetic observer */ }
+        },
+        onSessionInfo: info => {
+          if (this.disposed || (opened && this.connection && this.connection !== opened)) return;
+          this.cachedSessionInfo = { ...info };
+          try { this.opts.onSessionInfo?.({ ...info }); } catch { /* cosmetic observer */ }
+        },
+        onUsageUpdate: usage => {
+          if (this.disposed || (opened && this.connection && this.connection !== opened)) return;
+          this.cachedLatestUsage = { ...usage };
+          try { this.opts.onUsageUpdate?.({ ...usage }); } catch { /* cosmetic observer */ }
         },
         onReplayUpdate: this.opts.onReplayUpdate,
         onStderr: chunk => {
@@ -2381,6 +3038,7 @@ export class QoderAcpSession {
       this.forkPending = false;
       this.nativeSessionId = opened.currentSessionId;
       this.connection = opened;
+      this.syncCachedSnapshotsFrom(opened);
       return opened;
     } finally {
       if (this.openingPromise === opening) this.openingPromise = undefined;
@@ -2439,7 +3097,10 @@ export class QoderAcpSession {
         // A cancelled switch rolls its transient identity back in its own
         // rejection path. Snapshot only after close has settled that path;
         // snapshotting at detach time would cache the half-switched session.
-        if (wasCurrent) this.observedState = conn.getObservedState();
+        if (wasCurrent) {
+          this.observedState = conn.getObservedState();
+          this.syncCachedSnapshotsFrom(conn);
+        }
         this.lastStderr = conn.getStderrDiagnostics() || this.lastStderr;
         this.closingConnections.delete(conn);
       });
@@ -2461,6 +3122,26 @@ export class QoderAcpSession {
       void this.detachAndClose(this.connection, true);
     }, this.idleTimeoutMs);
     this.idleTimer.unref?.();
+  }
+
+  private resetCachedSnapshots(): void {
+    this.cachedAvailableCommands = [];
+    this.cachedSessionInfo = undefined;
+    this.cachedLatestUsage = undefined;
+  }
+
+  private announceCachedSnapshots(): void {
+    try { this.opts.onAvailableCommands?.(cloneAvailableCommands(this.cachedAvailableCommands)); } catch { /* rollback observer */ }
+    // Rollback is also the clear signal for snapshots the source never had.
+    // Without an explicit empty object, observer mirrors retain the target value.
+    try { this.opts.onSessionInfo?.({ ...(this.cachedSessionInfo ?? {}) }); } catch { /* rollback observer */ }
+    try { this.opts.onUsageUpdate?.({ ...(this.cachedLatestUsage ?? {}) }); } catch { /* rollback observer */ }
+  }
+
+  private syncCachedSnapshotsFrom(conn: QoderAcpConnection): void {
+    this.cachedAvailableCommands = conn.getAvailableCommands();
+    this.cachedSessionInfo = conn.getSessionInfo();
+    this.cachedLatestUsage = conn.getLatestUsage();
   }
 
   private clearIdleTimer(): void {

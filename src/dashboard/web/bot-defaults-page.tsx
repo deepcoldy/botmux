@@ -6418,6 +6418,13 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
           setNotice(rawMessage);
         } else if (command === 'oauth-callback' && result.body?.error === 'invalid_callback_url') {
           setNotice(tr('botDefaults.oncallV2CallbackInvalid'));
+        } else if (result.body?.error === 'sensitive_target_content'
+          && typeof result.body?.detail?.targetLabel === 'string'
+          && typeof result.body?.detail?.line === 'number') {
+          setNotice(tr('botDefaults.oncallImproveSensitiveTarget', {
+            target: result.body.detail.targetLabel,
+            line: result.body.detail.line,
+          }));
         } else {
           setNotice(tr('botDefaults.oncallImproveActionFailed', { reason: String(result.body?.error ?? result.status) }));
         }
@@ -7741,6 +7748,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
   return (
     <section className="bd-section">
       <h3 className="bd-section-title">{tr('botDefaults.sectionTriggerUserAuth')}</h3>
+      <p className="bd-section-note"><a href={`#/authorizations?bot=${encodeURIComponent(bot.larkAppId)}`}>{tr('authUsers.open')}</a></p>
       <div className="bd-mode-opts-wrap">
         <FieldTitle>{tr('botDefaults.cliIdentityMode')}</FieldTitle>
         <div className="bd-mode-opt-grid bd-cli-identity-modes" role="radiogroup"

@@ -395,6 +395,9 @@ export interface CliAdapter {
      *  others ignore. Note the accepted set is per-CLI: `ultra` is codex/traex
      *  only — Claude Code rejects it with a warning, so its adapter filters. */
     reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+    /** Qoder-only persisted intent; takes precedence over the legacy Codex
+     * field only in the qodercli adapter. Other adapters ignore this field. */
+    qoderReasoningEffort?: import('../../services/qoder-model-catalog.js').QoderReasoningEffort;
     /** Qoder only: true when an inherited preference may be omitted on an
      * incompatible model; explicit topic pin effort must fail observably. */
     reasoningEffortOptional?: boolean;

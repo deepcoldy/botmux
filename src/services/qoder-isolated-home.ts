@@ -42,6 +42,10 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { withFileLockSync } from '../utils/file-lock.js';
+import {
+  QODER_DEFAULT_DIR_NAME,
+  canonicalizeDeepestExistingPath,
+} from './qoder-paths.js';
 
 export const QODER_CONFIG_DIR_ENV = 'QODER_CONFIG_DIR';
 export const QODER_SUBDIR = 'qoder';
@@ -161,38 +165,13 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
-function stripTrailingSlashes(p: string): string {
-  if (p === '/') return '/';
-  const stripped = p.replace(/\/+$/, '');
-  return stripped || '/';
-}
-
 /**
- * Canonicalize a working directory path. Resolves symlinks via `realpathSync`
- * when the directory exists; if it does not exist yet, canonicalizes the deepest
- * existing ancestor and appends the remaining segments.
+ * Canonicalize a working directory path. Preserves leading/trailing spaces in
+ * real directory names while rejecting blank-only input.
  */
 function canonicalizeWorkingDir(dir: string): string | null {
   if (!dir.trim()) return null;
-  const abs = resolve(dir);
-  try {
-    return stripTrailingSlashes(realpathSync(abs));
-  } catch {
-    const tail: string[] = [];
-    let current = abs;
-    while (true) {
-      const parent = dirname(current);
-      if (parent === current) return stripTrailingSlashes(abs);
-      tail.unshift(basename(current));
-      current = parent;
-      try {
-        const canonicalAncestor = realpathSync(current);
-        return stripTrailingSlashes(join(canonicalAncestor, ...tail));
-      } catch {
-        // Keep walking up until an existing ancestor is found.
-      }
-    }
-  }
+  return canonicalizeDeepestExistingPath(dir);
 }
 
 function writeAllSync(fd: number, body: Buffer): void {
@@ -208,7 +187,7 @@ function writeAllSync(fd: number, body: Buffer): void {
 
 /** Default host Qoder config directory (`~/.qoder`). */
 export function hostQoderConfigDir(home: string = homedir()): string {
-  return join(home, '.qoder');
+  return join(home, QODER_DEFAULT_DIR_NAME);
 }
 
 /** Per-bot isolated Qoder config directory (`<BOT_HOME>/qoder`). */

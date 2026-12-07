@@ -26,11 +26,14 @@ import { tmpdir } from 'node:os';
 import { buildFsPolicy, compileToBwrap } from '../src/adapters/cli/fs-policy.js';
 import {
   ensureSessionIdentityStorage,
+  publishActiveTurn,
+  renderIdentityWrapper,
   sessionIdentityBinDir,
   sessionIdentityPath,
   writeSessionIdentity,
 } from '../src/core/cli-identity.js';
 import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
+import { atomicWriteFileSync } from '../src/utils/atomic-write.js';
 
 const USRMERGE = ['/bin', '/lib', '/lib64', '/sbin', '/lib32', '/libx32'];
 
@@ -69,7 +72,7 @@ interface IdentityPolicyHarness {
   args: string[];
 }
 
-function compileIdentityPolicy(): IdentityPolicyHarness {
+function compileIdentityPolicy(withEpochDirectory = false): IdentityPolicyHarness {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'botmux-identity-bwrap-')));
   const homeDir = join(root, 'home');
   const botmuxHome = join(homeDir, '.botmux');
@@ -81,6 +84,12 @@ function compileIdentityPolicy(): IdentityPolicyHarness {
   const emptiesDir = join(root, 'masks', 'files');
   for (const dir of [botHome, workingDir, ctlDir, emptyDir, emptiesDir]) {
     mkdirSync(dir, { recursive: true });
+  }
+
+  if (withEpochDirectory) {
+    const epochDir = join(homeDir, '.botmux', 'data', 'cli-auth-epoch');
+    mkdirSync(epochDir, { recursive: true });
+    atomicWriteFileSync(join(epochDir, 'on_persistent_epoch'), '0', { mode: 0o600 });
   }
 
   const sessionId = 'sess-live';
@@ -174,6 +183,97 @@ describe('compileToBwrap × trigger-user identity', () => {
 });
 
 describe.skipIf(!bwrapUsable())('bwrap persistent pane × trigger-user identity', () => {
+  it('requires namespace recreation when a restored pane lacks the live epoch directory bind', async () => {
+    const harness = compileIdentityPolicy(true);
+    const epochDir = join(harness.root, 'home', '.botmux', 'data', 'cli-auth-epoch');
+    const openId = 'ou_namespace_migration_fixture';
+    const epochPath = join(epochDir, openId);
+    atomicWriteFileSync(epochPath, '0', { mode: 0o600 });
+    const real = join(harness.sessionDir, 'fixture-lark-real');
+    const wrapper = join(harness.sessionDir, 'lark-cli');
+    writeFileSync(real, '#!/bin/sh\nprintf executed\n', { mode: 0o700 });
+    writeFileSync(wrapper, renderIdentityWrapper('lark-cli', real, 'single'), { mode: 0o700 });
+
+    // Simulate the mount table retained by a pre-upgrade namespace: all current
+    // grants are present except the epoch-directory bind introduced on upgrade.
+    const oldArgs: string[] = [];
+    for (let i = 0; i < harness.args.length; i += 1) {
+      if (harness.args[i] === '--ro-bind' && harness.args[i + 1] === epochDir) { i += 2; continue; }
+      oldArgs.push(harness.args[i]!);
+    }
+    const republish = () => {
+      writeSessionIdentity(harness.dataDir, harness.sessionId, {
+        tool: 'lark-cli', appId: 'cli_app', userAccessToken: 'fixture-user', openId, turnId: 'migration',
+      }, 'single');
+      // The policy has an isolated HOME. Map the generated snapshot's absolute
+      // authority path into that HOME while retaining the captured epoch.
+      const body = readFileSync(harness.identityPath, 'utf8').replace(
+        /^BOTMUX_IDENTITY_AUTH_EPOCH_PATH=.*$/m, `BOTMUX_IDENTITY_AUTH_EPOCH_PATH='${epochPath}'`);
+      atomicWriteFileSync(harness.identityPath, body, { mode: 0o600 });
+      publishActiveTurn(harness.dataDir, harness.sessionId, 'migration', undefined, openId);
+    };
+    const ready = join(harness.ctlDir, 'migration-ready');
+    const script = [
+      `printf ready > ${JSON.stringify(ready)}`,
+      ...[1, 2].flatMap(attempt => [
+        `while [ ! -f ${JSON.stringify(join(harness.ctlDir, `migration-go-${attempt}`))} ]; do sleep 0.05; done`,
+        `if ${JSON.stringify(wrapper)} docx get --as user > ${JSON.stringify(join(harness.ctlDir, `migration-out-${attempt}`))}; then result=0; else result=$?; fi`,
+        `printf '%s' "$result" > ${JSON.stringify(join(harness.ctlDir, `migration-status-${attempt}`))}`,
+      ]),
+    ].join('\n');
+    const env = { ...process.env, SESSION_DATA_DIR: harness.dataDir, BOTMUX_SESSION_ID: harness.sessionId };
+    const oldPane = spawn('bwrap', [...oldArgs, '/usr/bin/sh', '-c', script], { env, stdio: ['ignore', 'ignore', 'pipe'] });
+    try {
+      await pollFor(() => existsSync(ready), 'restored namespace ready');
+      for (const attempt of [1, 2]) {
+        republish();
+        writeFileSync(join(harness.ctlDir, `migration-go-${attempt}`), '1');
+        const status = join(harness.ctlDir, `migration-status-${attempt}`);
+        await pollFor(() => existsSync(status) && readFileSync(status, 'utf8').length > 0, 'restored wrapper result');
+        expect(readFileSync(status, 'utf8')).toBe('77');
+        expect(readFileSync(join(harness.ctlDir, `migration-out-${attempt}`), 'utf8')).toBe('');
+      }
+      const recreated = spawnSync('bwrap', [...harness.args, wrapper, 'docx', 'get', '--as', 'user'], {
+        env, encoding: 'utf8', timeout: 10_000,
+      });
+      expect(recreated.status).toBe(0);
+      expect(recreated.stdout).toBe('executed');
+    } finally {
+      try { oldPane.kill('SIGKILL'); } catch { /* already gone */ }
+      rmSandboxScratch(harness.root);
+    }
+  });
+
+  it('observes an atomic revocation replacement while refusing writes to the numeric epoch directory', async () => {
+    const harness = compileIdentityPolicy(true);
+    const epochPath = join(harness.root, 'home', '.botmux', 'data', 'cli-auth-epoch', 'on_persistent_epoch');
+    const inodeBefore = statSync(epochPath).ino;
+    const ready = join(harness.ctlDir, 'epoch-ready'), go = join(harness.ctlDir, 'epoch-go');
+    const before = join(harness.ctlDir, 'epoch-before'), after = join(harness.ctlDir, 'epoch-after'), writable = join(harness.ctlDir, 'epoch-writable');
+    const script = [
+      `cat ${JSON.stringify(epochPath)} > ${JSON.stringify(before)}`,
+      `printf ready > ${JSON.stringify(ready)}`,
+      `while [ ! -f ${JSON.stringify(go)} ]; do sleep 0.05; done`,
+      `if printf 99 > ${JSON.stringify(epochPath)} 2>/dev/null; then printf yes > ${JSON.stringify(writable)}; else printf no > ${JSON.stringify(writable)}; fi`,
+      `cat ${JSON.stringify(epochPath)} > ${JSON.stringify(after)}`,
+    ].join('\n');
+    const pane = spawn('bwrap', [...harness.args, '/usr/bin/sh', '-c', script], { stdio: ['ignore', 'ignore', 'pipe'] });
+    try {
+      await pollFor(() => existsSync(ready), 'epoch reader ready');
+      expect(readFileSync(before, 'utf8')).toBe('0');
+      atomicWriteFileSync(epochPath, '1', { mode: 0o600 });
+      expect(statSync(epochPath).ino).not.toBe(inodeBefore);
+      writeFileSync(go, '1');
+      await pollFor(() => existsSync(after) && readFileSync(after, 'utf8').length > 0, 'live replacement epoch read');
+      expect(readFileSync(writable, 'utf8')).toBe('no');
+      expect(readFileSync(after, 'utf8')).toBe('1');
+      expect(readFileSync(epochPath, 'utf8')).toBe('1');
+    } finally {
+      try { pane.kill('SIGKILL'); } catch { /* already gone */ }
+      rmSandboxScratch(harness.root);
+    }
+  });
+
   it('reads an atomically replaced identity through the production directory bind', async () => {
     const harness = compileIdentityPolicy();
     const firstInode = statSync(harness.identityPath).ino;

@@ -69,7 +69,7 @@ import { TmuxPipeBackend } from '../../src/adapters/backend/tmux-pipe-backend.js
 import { traexQuestionFlowVisible } from '../../src/utils/traex-question-page.js';
 import { TraexTurnCompletionTracker } from '../../src/services/traex-turn-completion.js';
 import { antigravityBlockingPageTail } from '../../src/utils/antigravity-blocking-page.js';
-import { isNativeReasoningEffort } from '../../src/services/native-reasoning-observation.js';
+import { isNativeReasoningEffort, isNativeReasoningEffortForCli } from '../../src/services/native-reasoning-observation.js';
 import { readNativeReasoningFooter } from '../../src/utils/native-reasoning-footer.js';
 import { readGrokRuntimeObservation } from '../../src/services/grok-runtime-observer.js';
 import { ClaudeEffortObserver } from '../../src/services/claude-effort-observer.js';
@@ -114,6 +114,7 @@ import {
 } from '../../src/core/background-turn-authority.js';
 import { backgroundTaskSettledIds, eventTimeMs, isClaudeTurnDurationEvent } from '../../src/services/claude-transcript.js';
 import { BusyReadyDeferralTracker, BusyReadyLogThrottle } from '../../src/utils/busy-ready-deferral.js';
+import { hasAcceptedFrozenWriteEvidence, trackAcceptedPtyWrites } from '../../src/utils/input-write-evidence.js';
 import { ClaudePermissionNoticeTracker } from '../../src/services/claude-action-prompt.js';
 import {
   inspectAntigravityAccounts,
@@ -540,6 +541,10 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'contractTerminalStatus') return contractTerminalStatus;
     if (key === 'executionObserverSupported') return executionObserverSupported;
     if (key === 'isNativeReasoningEffort') return isNativeReasoningEffort;
+    // PR #4740 made the shared ACP runtime marker gate CLI-aware; sliced
+    // worker functions lose the module import, so the harness supplies the
+    // real predicate for scopes that do not stub it (atomcode-runtime etc.).
+    if (key === 'isNativeReasoningEffortForCli') return isNativeReasoningEffortForCli;
     if (key === 'readNativeReasoningFooter') return readNativeReasoningFooter;
     if (key === 'readGrokRuntimeObservation') return readGrokRuntimeObservation;
     if (typeof key === 'string' && Object.hasOwn(runtimeReservation, key)) return (runtimeReservation as Record<string, unknown>)[key];
@@ -571,6 +576,11 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     }
     if (key === 'finalBridgeSendMarkerCoversOwnThread') return finalBridgeSendMarkerCoversOwnThread;
     if (key === 'isStructuredNoticeProtocolMessage') return isStructuredNoticeProtocolMessage;
+    // flushPending observes accepted PTY write bytes through this util; the
+    // AST-extracted function cannot see worker.ts's module import, so wire the
+    // real implementation for both the Node/vitest and Bun harness paths.
+    if (key === 'trackAcceptedPtyWrites') return trackAcceptedPtyWrites;
+    if (key === 'hasAcceptedFrozenWriteEvidence') return hasAcceptedFrozenWriteEvidence;
     if (key === 'decideFirstPromptTimeoutProgramStatus') return decideFirstPromptTimeoutProgramStatus;
     if (key === 'paneReplyDeliveryFromProcessTree') return paneReplyDeliveryFromProcessTree;
     if (key === 'REPLY_DELIVERY_ENV') return REPLY_DELIVERY_ENV;

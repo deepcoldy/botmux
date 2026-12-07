@@ -112,6 +112,8 @@ describe('native Lark slash-command catalog', () => {
     expect(qoder?.description.i18n?.zh_cn).not.toContain('Codex');
     expect(qoder?.description.i18n?.en_us).toContain('Qoder');
     expect(qoder?.description.i18n?.en_us).not.toContain('Codex');
+    const qoderEn = buildAppSlashCommandCatalog({ cliId: 'qodercli', locale: 'en' }).find(command => command.command === 'effort');
+    expect(qoderEn?.description.default_value).toBe(qoder?.description.i18n?.en_us);
   });
 
   it('offers the model picker in the native menu without registering raw /model passthrough', () => {

@@ -95,13 +95,13 @@ interface LoginObservation {
   fingerprint?: string;
 }
 
-async function readLoginState(openId: string): Promise<LoginObservation> {
+async function readLoginState(openId: string, signal?: AbortSignal): Promise<LoginObservation> {
   const home = bytedcliHomeFor(openId);
   if (!existsSync(home)) return { authenticated: false };
   // A HOME rewritten after revoke has no matching stamp. Do not ask the CLI —
   // its own session files are not authority once the epoch has moved.
   if (!cliAuthEpochAllows(openId, home)) return { authenticated: false };
-  const result = await runAsUser(openId, ['auth', 'status', '--json']);
+  const result = await runAsUser(openId, ['auth', 'status', '--json'], signal);
   const envelope = parseEnvelope(result.stdout);
   const data = envelope?.data as Record<string, unknown> | undefined;
   if (!result.ok || envelope?.status !== 'success' || typeof data?.authenticated !== 'boolean') {
@@ -206,12 +206,12 @@ export async function hasBytedcliHome(openId: string): Promise<boolean> {
  * provider could not be asked (down, malformed, or a non-personal identity);
  * an existing login is left untouched. No credential material is returned.
  */
-export async function describeBytedcliAuth(openId: string): Promise<{
+export async function describeBytedcliAuth(openId: string, signal?: AbortSignal): Promise<{
   state: 'authorized' | 'needs-login' | 'unknown';
   expiresAt?: string;
 }> {
   try {
-    const login = await readLoginState(openId);
+    const login = await readLoginState(openId, signal);
     return {
       state: login.authenticated ? 'authorized' : 'needs-login',
       ...(login.expiresAt ? { expiresAt: login.expiresAt } : {}),
@@ -265,8 +265,8 @@ export interface BytedcliResult {
  * Keep transport settings, but remove session wrappers and caller credentials.
  * The provider must read only this person's isolated HOME.
  */
-async function runAsUser(openId: string, args: string[]): Promise<BytedcliResult> {
-  return await runBytedcliInHome(bytedcliHomeFor(openId), args);
+async function runAsUser(openId: string, args: string[], signal?: AbortSignal): Promise<BytedcliResult> {
+  return await runBytedcliInHome(bytedcliHomeFor(openId), args, {}, signal);
 }
 
 /** {@link runAsUser} for any per-person HOME (the Meego store uses its own). */
@@ -274,7 +274,9 @@ export async function runBytedcliInHome(
   home: string,
   args: string[],
   extraEnv: Record<string, string> = {},
+  signal?: AbortSignal,
 ): Promise<BytedcliResult> {
+  if (signal?.aborted) return { ok: false, stdout: '', stderr: '' };
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const env = { ...process.env };
   scrubSessionTurnMarkerEnv(env);
@@ -299,7 +301,13 @@ export async function runBytedcliInHome(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
       resolve({ ok, stdout, stderr });
+    };
+    const abort = () => {
+      child.kill('SIGKILL');
+      child.stdout.destroy(); child.stderr.destroy();
+      finish(false);
     };
     const timer = setTimeout(() => {
       timedOut = true;
@@ -315,6 +323,8 @@ export async function runBytedcliInHome(
     // A missing binary lands here, not on a non-zero exit.
     child.on('error', err => { stderr += `\n${err.message}`; finish(false); });
     child.on('close', code => finish(!timedOut && code === 0));
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) abort();
   });
 }
 

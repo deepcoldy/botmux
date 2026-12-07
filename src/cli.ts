@@ -106,7 +106,7 @@ import {
 } from './core/dispatch-lifecycle.js';
 import { withBotSteerDirective } from './core/bot-steer-directive.js';
 import { withBotSessionDirective } from './core/topic-session-continuity.js';
-import { pickTurnReplyTarget, collectTurnWindowParticipants, dedupeParticipants } from './core/reply-target.js';
+import { pickTurnReplyRequester, pickTurnReplyTarget, collectTurnWindowParticipants, dedupeParticipants } from './core/reply-target.js';
 import {
   consumeAutostartUnitMarker,
   enableAutostart,
@@ -4636,12 +4636,28 @@ async function ensureSystemDependencies(): Promise<void> {
     checkHcDependency,
     ensureDependencies,
     reportHcDependency,
+    resolveTmuxRequired,
     shouldHardFailStartupForMissingHc,
     shouldHardFailStartupForMissingTmux,
   } = await import('./setup/index.js');
+  // loadBotsJson() returns [] when bots.json is absent (→ no bot wants tmux) and
+  // hard-exits on a malformed file (existing fast-fail) — it never throws here.
+  const botBackends: Array<string | undefined> = loadBotsJson().map(b => b?.backendType ?? config.daemon.backendType);
+  // Restart recovery also needs tmux for active sessions stamped with the tmux
+  // backend at spawn (session.backendType outranks the bot's current config —
+  // see getSessionPersistentBackendType); mirror the hc gate's store read.
+  let activeSessionBackends: Array<string | undefined> | null;
+  try {
+    activeSessionBackends = [...loadSessions().values()]
+      .filter(s => s.status === 'active')
+      .map(s => s.backendType);
+  } catch {
+    activeSessionBackends = null;
+  }
+  const tmuxRequired = resolveTmuxRequired(botBackends, activeSessionBackends);
   let report: Awaited<ReturnType<typeof ensureDependencies>>;
   try {
-    report = await ensureDependencies();
+    report = await ensureDependencies({ tmuxRequired });
   } catch (err: any) {
     console.error('');
     console.error(`依赖检测内部错误: ${err?.message ?? String(err)}`);
@@ -4649,16 +4665,12 @@ async function ensureSystemDependencies(): Promise<void> {
     return;
   }
 
-  // loadBotsJson() returns [] when bots.json is absent (→ no bot wants tmux) and
-  // hard-exits on a malformed file (existing fast-fail) — it never throws here.
-  const botBackends: Array<string | undefined> = loadBotsJson().map(b => b?.backendType ?? config.daemon.backendType);
-  const anyBotWantsTmux = botBackends.some(backend => backend === 'tmux');
   const ptyOptIn = (process.env.BACKEND_TYPE ?? '').toLowerCase() === 'pty';
 
   if (shouldHardFailStartupForMissingTmux({
     tmuxInstalled: report.tmux.installed,
     tmuxBinaryPresent: report.tmux.binaryPresent === true,
-    anyBotWantsTmux,
+    anyBotWantsTmux: tmuxRequired,
     ptyOptIn,
   })) {
     console.error('');
@@ -5564,6 +5576,9 @@ interface SessionData {
    *  进来，据此拦住「顶层 @ 之后那条消息才被开成话题」时 quote 把回复带进话题。 */
   turnReplyContexts?: Record<string, {
     target?: { mode?: string; chatId?: string; rootMessageId?: string };
+    requesterOpenId?: string;
+    requesterIsBot?: boolean;
+    sourceMessageId?: string;
     quoteTargetId?: string;
     inThread?: boolean;
     replyTargetSenderOpenId?: string;
@@ -9600,6 +9615,30 @@ const SEND_HELP_BODY = [
   '    （可设 BOTMUX_REQUIRE_MENTION_DECISION=false 关闭硬门）',
 ].join('\n');
 
+/**
+ * `botmux ask` 的帮助正文（单一来源），全局 `botmux --help` 与 `botmux ask --help` 共用。
+ * 之前 `ask --help` 没有拦截：会话外报缺环境变量退出 2，会话内 `--help` 被当成
+ * 普通 flag 跳过，问题照常发成卡片。
+ */
+const ASK_HELP_BODY = [
+  '  ask buttons --questions-file <file>   多题/文本/数值表单，支持预选；一次提交，返回 answers/inputs JSON',
+  '  ask buttons --answerer <ou_id>       指定答题人；有管理权限的任务主人也可答（不授予业务批准权）',
+  '  ask buttons --timeout 0              显式无限等待（需 CLI/daemon 同时支持）；省略仍默认 300 秒',
+  '  ask buttons --request-id <id>        显式稳定调用身份，重连同参数不创建第二张卡',
+  '  ask control describe|inspect|retire|release --control-file <file>   宿主受管控制，精确绑定原请求/轮/代次',
+  '  ask buttons --mention <ou_id>        在卡片里 @ 该成员。仅本应用通讯录查得到的真人有效，',
+  '                                       否则只丢掉 @，卡片照发',
+  '  ask buttons [--multi] --options "a,b" "<问题>"',
+  '                                       把选择题做成按钮卡片抛给飞书；--multi 返回逗号分隔的多个 key',
+  '                                       （无 hook 的 CLI 用它把决策引到人；也可省略 buttons 走裸别名）',
+].join('\n');
+
+/** `botmux interaction-context` 的帮助正文（单一来源），同上。 */
+const INTERACTION_CONTEXT_HELP_BODY = [
+  '  interaction-context --bot <appId> --session <id> [--actor <openId>]',
+  '              宿主只读查询真实会话来源及当前回答权限（不恢复会话）',
+].join('\n');
+
 function showHelp(): void {
   console.log(`
 botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
@@ -9669,8 +9708,7 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
               只读查询当前会话的归属标签；经 daemon 实时 IPC，不使用旧缓存兜底
   owner-board boards|list|show|decide --bot <appId> …
               本机外部客户端读管家的决策看板、提交决定（JSON，宿主机 host HMAC；见 botmux owner-board --help）
-  interaction-context --bot <appId> --session <id> [--actor <openId>]
-              宿主只读查询真实会话来源及当前回答权限（不恢复会话）
+${INTERACTION_CONTEXT_HELP_BODY}
   delete <id>      关闭指定会话（支持 ID 前缀匹配）
   delete all       关闭所有活跃会话
   delete stopped   清理所有进程已退出的僵尸会话
@@ -9772,16 +9810,7 @@ ${SEND_HELP_BODY}
   topic status                       查看话题索引状态
   topic reindex [--rebuild]           同步或重建话题索引
   input-capture register|inspect|revoke|revoke-set --bot <appId> --session <id> ...
-  ask buttons --questions-file <file>   多题/文本/数值表单，支持预选；一次提交，返回 answers/inputs JSON
-  ask buttons --answerer <ou_id>       指定答题人；有管理权限的任务主人也可答（不授予业务批准权）
-  ask buttons --timeout 0              显式无限等待（需 CLI/daemon 同时支持）；省略仍默认 300 秒
-  ask buttons --request-id <id>        显式稳定调用身份，重连同参数不创建第二张卡
-  ask control describe|inspect|retire|release --control-file <file>   宿主受管控制，精确绑定原请求/轮/代次
-  ask buttons --mention <ou_id>        在卡片里 @ 该成员。仅本应用通讯录查得到的真人有效，
-                                       否则只丢掉 @，卡片照发
-  ask buttons [--multi] --options "a,b" "<问题>"
-                                       把选择题做成按钮卡片抛给飞书；--multi 返回逗号分隔的多个 key
-                                       （无 hook 的 CLI 用它把决策引到人；也可省略 buttons 走裸别名）
+${ASK_HELP_BODY}
   skill list [--json]                  列出本会话可用的技能（用户自定义 + botmux 内置）及其描述
   skill show <name>                    读取某技能的完整 SKILL.md 说明（prompt 注入模式下按需拉取内置技能全文）
 
@@ -14888,6 +14917,13 @@ async function cmdSend(
       })
     : undefined;
   const sendingToOriginSessionChat = (!overrideChatId || overrideChatId === s.chatId) && !sendInto;
+  const replyingToFollowedThread = !!currentTurnId?.startsWith('om_') && originSessionId === sid
+    && !!currentTurnCrossChatOrigin && !sendTopLevel && explicitQuote === undefined
+    && overrideChatId === currentTurnCrossChatOrigin.followedChatId
+    && sendInto === currentTurnCrossChatOrigin.followedRootMessageId;
+  const followedThreadRequester = replyingToFollowedThread && currentTurnId
+    ? pickTurnReplyRequester(s, currentTurnId) : undefined;
+  const defaultFollowedThreadMention = replyingToFollowedThread && !mentionBack && !noMention && mentionArgs.length === 0;
   // #750: legacySender is consulted only for a true no-turn send. A turn-scoped
   // map miss never borrows the mutable latest quote slot for mention-back.
   const replyTargetSenderOpenId = explicitVcMeetingImOrigin?.replyTargetSenderOpenId
@@ -16223,12 +16259,12 @@ async function cmdSend(
   // model to make an explicit @ decision before sending. --top-level publish
   // is exempt. The error text adapts to who is being replied to (人 / bot).
   const mentionGate = validateMentionDecision({
-    enabled: config.send.requireMentionDecision,
+    enabled: config.send.requireMentionDecision && !defaultFollowedThreadMention,
     sendTopLevel,
     hasMentionArgs: mentionArgs.length > 0,
     mentionBack,
     noMention,
-    hasQuoteTargetSender: !!replyTargetSenderOpenId,
+    hasQuoteTargetSender: replyingToFollowedThread ? !!followedThreadRequester : !!replyTargetSenderOpenId,
   });
   if (!mentionGate.ok) { console.error(mentionGate.error); process.exit(2); }
   const { resolveRegularGroupMode } = await import('./services/chat-reply-mode-store.js');
@@ -16413,8 +16449,10 @@ async function cmdSend(
   // and hand the model the exact candidates so it can --mention <open_id> the
   // right one instead of guessing (or mis-@-ing the lone human). Reads the
   // persisted per-turn participant window — no group-stats round-trip. Explicit
-  // VC turns carry their own single-target origin, so they skip this gate.
-  if (mentionBack && !explicitVcMeetingImOrigin && !sendTopLevel && !(currentTurnCrossChatOrigin && sendingToOriginSessionChat)) {
+  // VC turns and explicit replies to the followed thread have a single
+  // inbound sender bound to the exact destination, so they skip this gate.
+  if (mentionBack && !explicitVcMeetingImOrigin && !sendTopLevel && !replyingToFollowedThread
+    && !(currentTurnCrossChatOrigin && sendingToOriginSessionChat)) {
     const window = collectTurnWindowParticipants(s, currentTurnId);
     const selectedWindow = selectedReplyContext ? collectTurnWindowParticipants(s, replyMessageId) : window;
     window.participants = dedupeParticipants([...window.participants, ...selectedWindow.participants]);
@@ -16429,10 +16467,14 @@ async function cmdSend(
   // --mention-back: @ the sender of the message this turn is replying to
   // (open_id from the session — model needn't know it). Bare-name form so it
   // renders as a trailing <at>.
-  const mentionReplySender = selectedReplyContext
-    ? turnReplyTarget?.senderOpenId ?? selectedReplyContext.replyTargetSenderOpenId
-    : replyTargetSenderOpenId;
-  if (mentionBack && mentionReplySender
+  const mentionReplySender = replyingToFollowedThread
+    ? followedThreadRequester?.openId
+    : selectedReplyContext ? turnReplyTarget?.senderOpenId ?? selectedReplyContext.replyTargetSenderOpenId
+      : replyTargetSenderOpenId;
+  if (defaultFollowedThreadMention && followedThreadRequester?.isBot === undefined) {
+    console.error(`botmux send: 跨群轮次 ${currentTurnId} 无法确认真人触发者，回复将静默发送。`);
+  }
+  if ((mentionBack || (defaultFollowedThreadMention && followedThreadRequester?.isBot === false)) && mentionReplySender
       && !mentions.some(m => m.open_id === mentionReplySender)) {
     mentions.push({ open_id: mentionReplySender, name: '' });
   }
@@ -16697,11 +16739,16 @@ async function cmdSend(
   ): import('./services/turn-send-ledger.js').TurnSendLedgerMarkerInput => {
     const markerSessionId = originSessionId ?? sid;
     const detoured = !!sendTopLevel || !!overrideChatId || !!sendInto || markerSessionId !== sid;
+    // 举手的消息报的是本轮的阻碍；之后另发的 auxiliary 才是解除阻碍的结果。
+    const taskDelivery = detoured ? undefined
+      : attention.requested ? 'blocked' as const
+        : effectiveResponseKind === 'auxiliary' ? 'result' as const : undefined;
     return {
       deliveryKind: detoured ? 'detoured_send' : 'current_session_send',
       ...(attachmentsExpected !== undefined ? { attachmentsExpected } : {}),
       content: sentContent,
       responseKind: effectiveResponseKind,
+      ...(taskDelivery ? { taskDelivery } : {}),
       dispatchAttempt: originDispatchAttempt,
       replyCardResponseKind: unifiedReply ? effectiveResponseKind : undefined,
       terminalIndependent: remoteRunnerOutbound && effectiveResponseKind !== 'final' ? true : undefined,
@@ -17324,7 +17371,7 @@ async function cmdSend(
               lastCallerIsBot: frozenTurnDispatch.replyTargetSenderIsBot,
             }
           : s;
-    const footerAddressing = (sendTopLevel || noMention || topicMentions.muteAddressing)
+    const footerAddressing = (sendTopLevel || noMention || replyingToFollowedThread || topicMentions.muteAddressing)
       ? { sendTo: undefined as string | undefined, cc: [] as string[] }
       : buildFooterAddressing(frozenFooterAddressingSource, {
           isOncall: !!oncallEntry,
@@ -17335,6 +17382,13 @@ async function cmdSend(
         });
     let replyRenderSnapshot: ReplyCardRenderSnapshot | undefined;
     const readReplyRenderSnapshot = async () => replyRenderSnapshot ??= await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt);
+    // Hiding the footer must not discard the recipient of an exact cross-chat reply.
+    // The implicit/default recipient additionally needs confirmed-human evidence;
+    // explicit --mention/--mention-back directives keep their existing semantics.
+    const followedThreadMentionsInBody = replyingToFollowedThread && mentions.length > 0
+      && (!defaultFollowedThreadMention || followedThreadRequester?.isBot === false)
+      && !resolveReplyFooterPolicy((await readReplyRenderSnapshot()).footerPreferences).recipients;
+    const renderMentionInBody = (openId: string) => followedThreadMentionsInBody || bodyBotOpenIds.has(openId);
     let customCardUsedIds = new Set<string>();
     if (customCard) {
       if (!noAutoMention) {
@@ -17350,7 +17404,7 @@ async function cmdSend(
       // --mention args for the same open_id render exactly one body @.
       const bodyBotMentions = [...new Map(mentions
         .filter(mention =>
-          bodyBotOpenIds.has(mention.open_id) && !customCardUsedIds.has(mention.open_id))
+          renderMentionInBody(mention.open_id) && !customCardUsedIds.has(mention.open_id))
         .map(mention => [mention.open_id, mention] as const))
         .values()];
       const customBody = customCard.body as { elements?: unknown } | undefined;
@@ -17536,7 +17590,7 @@ async function cmdSend(
       // do not render the same bot @ twice in the body prefix.
       const bodyBotMentions = customCard ? [] : [...new Map(mentions
         .filter(mention =>
-          bodyBotOpenIds.has(mention.open_id) && !inlineLayoutMentions.usedIds.has(mention.open_id))
+          renderMentionInBody(mention.open_id) && !inlineLayoutMentions.usedIds.has(mention.open_id))
         .map(mention => [mention.open_id, mention] as const))
         .values()];
       const bodyBotPrefix = bodyBotMentions.map(mention => `<at id=${mention.open_id}></at>`).join(' ');
@@ -18235,6 +18289,8 @@ async function cmdSend(
             originCapability,
             originTurnId: attentionOrigin?.turnId,
             originDispatchAttempt: attentionOrigin?.dispatchAttempt,
+            messageId,
+            sentAtMs: primarySentAtMs,
           }),
         } satisfies RequestInit;
         let secret: string | undefined;
@@ -18243,8 +18299,10 @@ async function cmdSend(
           ? await fetchDaemonIpc(attentionPort, '/api/attention', request, secret)
           : await loopbackFetch(`http://127.0.0.1:${attentionPort}/api/attention`, request);
         if (!res.ok) throw new Error(`daemon HTTP ${res.status}`);
-        attentionRaised = true;
-        console.error(`🙋 已举手：本会话已进 dashboard「需要你」列（用户回复后自动撤下）`);
+        const result = await res.json().catch(() => ({})) as { attentionRaised?: boolean };
+        // 旧 daemon 不回这个字段，按已举手算。
+        attentionRaised = result.attentionRaised !== false;
+        if (attentionRaised) console.error(`🙋 已举手：本会话已进 dashboard「需要你」列（用户回复后自动撤下）`);
       } catch (err) {
         attentionRaised = false;
         attentionError = err instanceof Error ? err.message : String(err);
@@ -22008,6 +22066,10 @@ const CLI_RESOLVED_UNKNOWN_ASK_RETRY_MS = 3_000;
 const CLI_RESOLVED_UNKNOWN_ASK_POLL_MS = 200;
 
 async function cmdAsk(sub: string, rest: string[]): Promise<void> {
+  if (sub === '--help' || sub === '-h' || rest.includes('--help') || rest.includes('-h')) {
+    console.log(`用法:\n${ASK_HELP_BODY}`);
+    return;
+  }
   if (sub === 'control') {
     const action = rest[0];
     const controlFile = argValue(rest, '--control-file');
@@ -25439,6 +25501,10 @@ switch (command) {
     break;
   }
   case 'interaction-context': {
+    if (process.argv.slice(3).some(arg => arg === '--help' || arg === '-h')) {
+      console.log(`用法:\n${INTERACTION_CONTEXT_HELP_BODY}`);
+      break;
+    }
     try {
       const { parseInteractionContextCommand } = await import('./cli/interaction-context.js');
       const command = parseInteractionContextCommand(process.argv.slice(3));

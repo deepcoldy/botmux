@@ -69,7 +69,7 @@ import {
   resolveSessionScope,
   type SessionRowFilters,
   fetchPickerBots,
-  formatTokenCount,
+  formatSessionRowUsage,
   isUnknownChatSession,
   lockActionLabel,
   openWriteLink,
@@ -87,6 +87,8 @@ import {
   terminalHref,
   tokenCount,
   type PickerBot,
+  type SessionRowContextUsage,
+  type SessionRowTokenUsage,
 } from './sessions.js';
 import { addMonitorRoomSessionIds, monitorRoomUrl } from './monitor-room-store.js';
 import { dashboardShellAllowsWebTerminal } from './client-shell.js';
@@ -148,6 +150,9 @@ type SessionRow = Record<string, any> & {
   chatId?: string;
   backendType?: string;
   privateGuidanceAllowed?: boolean;
+  tokenUsage?: SessionRowTokenUsage | null;
+  credits?: number | null;
+  contextUsage?: SessionRowContextUsage | null;
 };
 
 type FiltersState = SessionRowFilters;
@@ -1187,6 +1192,8 @@ export function SessionsTableBase(props: {
     chat: t('sessions.location'),
     tokenIn: t('sessions.tokenIn'),
     tokenOut: t('sessions.tokenOut'),
+    context: t('sessions.context'),
+    credits: t('sessions.credits'),
     title: t('sessions.titleCol'),
     workingDir: t('sessions.workingDir'),
     spawnedAt: t('sessions.created'),
@@ -1206,10 +1213,32 @@ export function SessionsTableBase(props: {
         return <td data-label={labels.status}><StatusBadge row={row} /><TodoBadge row={row} /><LockChip row={row} /><SandboxDriftChip row={row} />{sessionSupports(row, 'modelPin') ? <ModelPinChip row={row} /> : null}</td>;
       case 'chat':
         return <td className="session-location-cell" data-label={labels.chat} title={sessionLocationTitle(row)}>{sessionLocationText(row)}</td>;
-      case 'tokenIn':
-        return <td className="token-cell" data-label={labels.tokenIn}>{formatTokenCount(row.tokenUsage?.in)}</td>;
-      case 'tokenOut':
-        return <td className="token-cell" data-label={labels.tokenOut}>{formatTokenCount(row.tokenUsage?.out)}</td>;
+      case 'tokenIn': {
+        const usage = formatSessionRowUsage(row);
+        const showContext = usage.isRatioOrCreditsOnly && usage.contextPercentText !== null;
+        return (
+          <td
+            className={`token-cell${showContext ? ' token-cell-ratio' : ''}`}
+            data-label={showContext ? labels.context : labels.tokenIn}
+            title={usage.summaryText ?? undefined}
+          >
+            {usage.tokenInText}
+          </td>
+        );
+      }
+      case 'tokenOut': {
+        const usage = formatSessionRowUsage(row);
+        const showCredits = usage.creditsText !== null;
+        return (
+          <td
+            className={`token-cell${showCredits ? ' token-cell-credits' : ''}`}
+            data-label={usage.isRatioOrCreditsOnly && showCredits ? labels.credits : labels.tokenOut}
+            title={usage.summaryText ?? undefined}
+          >
+            {usage.tokenOutText}
+          </td>
+        );
+      }
       case 'title':
         return <td className="sessions-table-text-cell" data-label={labels.title} title={sessionDisplayTitle(row)}><div>{Array.from(stripMentionPrefix(sessionDisplayTitle(row))).slice(0, 48).join('')}</div>{props.hiddenColumns.has('chat') && row.chatDisplayName ? <small>{sessionLocationText(row)}</small> : null}{sessionSupportReason(row) ? <div className="session-support-reason" title={sessionSupportReason(row)}>{sessionSupportReason(row)}</div> : null}</td>;
       case 'workingDir':
@@ -1736,6 +1765,7 @@ export function SessionDetailsDrawer(props: {
   const closed = !!row && row.status === 'closed';
   const footActions = row ? drawerFootActions(row) : 'none';
   const canTakeover = !!row && sessionSupports(row, 'takeover') && !closed && !!terminal;
+  const usage = row ? formatSessionRowUsage(row) : null;
   const [envOpen, setEnvOpen] = useState(false);
   useEffect(() => { setEnvOpen(false); }, [row?.sessionId]);
   return (
@@ -1772,6 +1802,7 @@ export function SessionDetailsDrawer(props: {
             <p><b>rootMessageId:</b> <code>{row.rootMessageId ?? ''}</code> <CopyButton value={row.rootMessageId ?? ''} /></p></> : null}
             {!isWecomSource(row) && row.threadId ? <p><b>threadId:</b> <code>{row.threadId}</code></p> : null}
             <p><b>{t('sessions.workingDir')}:</b> {row.workingDir ?? '-'}</p>
+            {usage?.summaryText ? <p className="drawer-usage"><b>{t('sessions.usage')}:</b> {usage.summaryText}</p> : null}
             {sessionSupports(row, 'insight') ? <InsightPanel row={row} /> : null}
           </div>
           <footer className="drawer-foot">

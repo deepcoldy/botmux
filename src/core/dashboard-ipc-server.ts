@@ -2,6 +2,7 @@ import { parseAgentAliases, parseAlias, type ConnectorAgent } from './agent-temp
 import { ensurePlaybookSkill, inspectPlaybookSkill } from '../services/oncall-improvement/playbook-skill.js';
 import { resolveEntryAgent, validateEntryAgent } from './resolve-entry-agent.js';
 import { getOncallImprovementRuntime, saveOncallImprovementConfig } from '../services/oncall-improvement/runtime.js';
+import { SensitiveTargetContentError } from '../services/oncall-improvement/analyzer.js';
 import { normalizeOncallSelfImprovementConfig } from '../services/oncall-improvement/policy.js';
 import { getStrictOwnerOpenId, ownerUnionIdVerdict } from '../bot-registry.js';
 import { modelRemovalObservation, shouldInterruptRemovedModel, type ModelRemovalTarget } from './model-removal-interrupt.js';
@@ -748,10 +749,12 @@ import {
   getBotName,
   type SessionRow,
 } from './dashboard-rows.js';
+import { projectRememberedSessionUsage } from './dashboard-usage-patch.js';
 import { getBotBrand, getBot, getBotClient, getBotOpenId, getOwnerOpenId, getLoadedConfigProvenance, loadBotConfigs, findOncallChat, listOncallChats, effectiveDefaultWorkingDir, readBotSkillPolicy, getBotTuiSlashAllow, reloadBotOpenApiBaseUrl, updateBotNativeSubagentRuntime, MAX_TURN_TIMEOUT_MS, normalizeDshProfile, LarkTransportDisabledError, type BotConfig, type NativeSubagentRuntimeConfigState, type UsageDisplayMode, type MessageListenerConfig } from '../bot-registry.js';
 import { generateAuthUrl, tryHandleCallbackUrl, getFeedGroupAuthStatus, isUsableOpenId, listAuthorizedUsers, FEED_GROUP_OAUTH_SCOPES, requestUserAuthorization, type UserAuthorizationPollResult } from '../utils/user-token.js';
 import { describeMissingUserScopes, type AppVersionReviewLookup } from '../utils/lark-app-version.js';
 import { queryTriggerUserAuthStatus } from '../services/trigger-user-auth-status.js';
+import { listConfiguredAuthorizationUsers, revokePlatformAuthorizationUser, PlatformAuthorizationError } from '../services/platform-authorization-users.js';
 import { readPluginBytedcliOperationPresets } from './plugins/bytedcli-operation-presets.js';
 import { BytedcliCommandDiscoveryError } from './bytedcli-command-discovery.js';
 import { applyPluginBytedcliOperationPreset } from '../services/bytedcli-operation-preset-store.js';
@@ -2568,6 +2571,16 @@ export { composeRowFromActive, composeRowFromClosed, composeRowFromPersistedActi
 // holder.
 export function setBotName(name: string): void { setRowsBotName(name); }
 
+function composeActiveDashboardRow(ds: DaemonSession, opts?: DashboardRowOptions): SessionRow {
+  const row = composeRowFromActive(ds, opts);
+  // Bulk snapshots deliberately skip native transcript reads. Merge only the
+  // remembered last-published usage so GET hydration and SSE replay cannot
+  // erase live values; an empty/restarted baseline keeps the empty bulk row.
+  return opts?.includeTokenUsage === false
+    ? projectRememberedSessionUsage(ds, row)
+    : row;
+}
+
 function composeDashboardSessionRows(
   opts?: DashboardRowOptions,
   canonicalSessions?: Session[],
@@ -2579,13 +2592,13 @@ function composeDashboardSessionRows(
     return canonicalSessions.map(session => {
       const live = activeById.get(session.sessionId);
       return live && session.status === 'active'
-        ? composeRowFromActive(live, opts)
+        ? composeActiveDashboardRow(live, opts)
         : session.status === 'active'
           ? composeRowFromPersistedActive(session, opts)
           : composeRowFromClosed(session, opts);
     });
   }
-  const active = listActiveSessions().map((ds) => composeRowFromActive(ds, opts));
+  const active = listActiveSessions().map((ds) => composeActiveDashboardRow(ds, opts));
   const activeIds = new Set(active.map(row => row.sessionId));
   const persisted = sessionStore.listSessions();
   const unregisteredActive = persisted
@@ -15747,6 +15760,9 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
     }
     return jsonRes(res, 404, { ok: false, error: 'unknown_action' });
   } catch (error) {
+    if (error instanceof SensitiveTargetContentError) {
+      return jsonRes(res, 400, { ok: false, error: 'sensitive_target_content', detail: error.detail });
+    }
     const code = error instanceof Error && /^[a-z_]+$/.test(error.message) ? error.message : 'oncall_improvement_unavailable';
     return jsonRes(res, code === 'owner_required' ? 403 : code === 'configuration_changed' ? 409 : 400, { ok: false, error: code });
   }
@@ -16438,11 +16454,43 @@ ipcRoute('GET', '/api/bot-trigger-user-auth-status', requireBoundBot(async (req,
   }
 }));
 
-// DELETE /api/bot-trigger-user-auth/users/:openId — 撤销这一个成员在本机上的
-// 触发人凭据（本 daemon 所属应用的 user token、该 open_id 的 lark-cli / bytedcli
-// HOME、已经发布的轮次身份）。平台侧 grant 不在本进程里，撤不掉。
+// Host-admin roster: kept separate from the existing aggregate/single-person status.
+ipcRoute('GET', '/api/bot-trigger-user-auth/users', requireBoundBot(async (req, res) => {
+  const controller = new AbortController(), abort = () => controller.abort();
+  const closed = () => { if (!res.writableEnded) abort(); };
+  req.once('aborted', abort); res.once('close', closed);
+  if (req.aborted || res.destroyed) abort();
+  try {
+    const bot = getBot(cachedLarkAppId), cfg = bot.config;
+    const roster = await listConfiguredAuthorizationUsers({
+      appId: cfg.larkAppId, brand: normalizeBrand(cfg.brand), policy: cfg.triggerUserAuth, knownOpenIds: bot.resolvedAllowedUsers, signal: controller.signal,
+    });
+    const platformUrl = platformCredentialsUrl();
+    jsonRes(res, 200, { ok: true, ...roster,
+      ...(platformUrl ? { platformCredentialsUrl: platformUrl } : {}),
+      credentialSources: {
+        'lark-user': credentialSourceOf(cfg.triggerUserAuth, 'lark-user'),
+        bytecloud: credentialSourceOf(cfg.triggerUserAuth, 'bytecloud'),
+      },
+    });
+  } catch (error) {
+    if (!controller.signal.aborted) jsonRes(res, 503, { ok: false, error: error instanceof PlatformAuthorizationError ? error.code : 'authorization_inventory_unavailable' });
+  } finally {
+    req.off('aborted', abort); res.off('close', closed);
+  }
+}));
+
+// union_id withdraws machine platform permission; legacy open_id clears local stores.
 ipcRoute('DELETE', '/api/bot-trigger-user-auth/users/:openId', requireBoundBot(async (_req, res, params) => {
   const openId = params.openId ?? '';
+  if (openId.startsWith('on_')) {
+    try {
+      const result = await revokePlatformAuthorizationUser({ unionId: openId, sessionDataDir: config.session.dataDir });
+      return jsonRes(res, 200, result);
+    } catch (error) {
+      return jsonRes(res, 503, { ok: false, error: error instanceof PlatformAuthorizationError ? error.code : 'authorization_revocation_unavailable' });
+    }
+  }
   if (!isUsableOpenId(openId)) return jsonRes(res, 400, { ok: false, error: 'invalid_open_id' });
   let cfg;
   try { cfg = getBot(cachedLarkAppId).config; }
@@ -17256,7 +17304,10 @@ ipcRoute('GET', '/api/events', (_req, res) => {
     const activeIds = new Set<string>();
     for (const ds of listActiveSessions()) {
       activeIds.add(ds.session.sessionId);
-      res.write(`event: session.spawned\ndata: ${JSON.stringify({ session: composeRowFromActive(ds, bulkDashboardRowOptions) })}\n\n`);
+      // The same no-I/O remembered-usage projection feeds both this replay and
+      // GET /api/sessions. No extra update frame is needed, and other SSE
+      // connections receive nothing when a new subscriber attaches.
+      res.write(`event: session.spawned\ndata: ${JSON.stringify({ session: composeActiveDashboardRow(ds, bulkDashboardRowOptions) })}\n\n`);
     }
     // Persisted active rows may be intentionally absent from the runtime Map
     // after an inconclusive exact-backend teardown. Replay them as dormant
