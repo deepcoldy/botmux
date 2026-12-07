@@ -1,7 +1,7 @@
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, unlinkSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, normalize, sep } from 'node:path';
 import { homedir } from 'node:os';
-import { createCliAdapterSync } from '../../adapters/cli/registry.js';
+import { ALL_CLI_IDS, createCliAdapterSync } from '../../adapters/cli/registry.js';
 import type { CliId } from '../../adapters/cli/types.js';
 import { invalidateTeamRoleCache, readTeamRoleStrict, teamRolePaths, withTeamRoleLock, type RoleInjectMode } from '../../core/role-resolver.js';
 import { readSkillFrontmatter } from '../../core/skills/frontmatter.js';
@@ -19,6 +19,8 @@ export interface ImprovementSkillCandidate {
 export interface ImprovementSkillCandidateOptions {
   cliId?: CliId;
   includeUserSkills?: boolean;
+  /** Revalidate saved selections across later CLI changes; not needed for the current-CLI picker. */
+  includeAllCliSkills?: boolean;
 }
 
 export interface ImprovementTarget {
@@ -65,6 +67,9 @@ function scanCanonicalSkillRoot(
   } catch {
     return [];
   }
+  // Project roots were historically required to be real directories beneath the
+  // canonical workspace; do not let a linked root re-label outside files as project skills.
+  if (scope === 'project' && canonicalRoot !== rootPath) return [];
   if (seenRoots.has(canonicalRoot)) return [];
   seenRoots.add(canonicalRoot);
   let entries;
@@ -127,12 +132,13 @@ export function improvementSkillCandidates(
       join(home, '.botmux', 'skills'),
       join(home, '.agents', 'skills'),
     ];
-    if (options.cliId) {
+    const cliIds = options.includeAllCliSkills ? ALL_CLI_IDS : options.cliId ? [options.cliId] : [];
+    for (const cliId of cliIds) {
       try {
-        const adapter = createCliAdapterSync(options.cliId);
+        const adapter = createCliAdapterSync(cliId);
         if (adapter.claudeDataDir) userRootPaths.push(join(expandHomePath(adapter.claudeDataDir), 'skills'));
         if (adapter.skillsDir) userRootPaths.push(expandHomePath(adapter.skillsDir));
-      } catch { /* Unknown CLI adapter should not block other skill roots. */ }
+      } catch { /* Unknown or unavailable CLI adapter should not block other skill roots. */ }
     }
     userRootPaths.push(join(home, '.codex', 'skills'), join(home, '.claude', 'skills'));
     for (const rootPath of userRootPaths) {

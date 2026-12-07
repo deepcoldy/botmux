@@ -113,6 +113,18 @@ it('completeAuthorization 校验回调 URL、透传 expectedAppId 并在兑换�
   expect(result).toMatchObject({ ok: true, readiness: { state: 'ready', source: 'local' }, canAuthorize: false });
 });
 
+it.each(['localhost', '[::1]'])('completeAuthorization accepts the %s loopback callback offered by the Dashboard', async host => {
+  const exchange = vi.fn(async () => ({ message: '✅ 授权成功' }));
+  const { runtime: rt } = createRuntime(
+    async () => ({ readiness: { state: 'ready', source: 'local', checkedAt: now } }),
+    exchange,
+  );
+  const callbackUrl = `http://${host}:9768/callback?code=abc&state=123`;
+  const result = await rt.completeAuthorization(callbackUrl, draft);
+  expect(result.ok).toBe(true);
+  expect(exchange).toHaveBeenCalledWith(callbackUrl, { expectedAppId: appId });
+});
+
 it('completeAuthorization 在本机回环刚抢先消费 state 时，若复查已就绪仍返回成功且不带过期报错', async () => {
   const { runtime: rt } = createRuntime(
     async () => ({ readiness: { state: 'ready', source: 'local', checkedAt: now } }),

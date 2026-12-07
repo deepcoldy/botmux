@@ -143,12 +143,12 @@ it('supports pasting a remote 127.0.0.1 callback URL to complete authorization a
       callbackAttempts += 1;
       if (callbackAttempts === 1) {
         return Response.json({
-          ok: false, error: 'oauth_exchange_failed', message: '❌ 授权失败：该回调链接不属于当前机器人',
+          ok: false, error: 'oauth_exchange_failed', message: '❌ callback-denied-detail',
           readiness: { state: 'user_authorization_required', source: 'local' },
         }, { status: 400 });
       }
       return Response.json({
-        ok: true, message: '✅ 授权成功',
+        ok: true, message: '✅ callback-account-detail', warning: 'callback-scope-warning',
         readiness: { state: 'ready', source: 'local' },
       });
     }
@@ -165,13 +165,17 @@ it('supports pasting a remote 127.0.0.1 callback URL to complete authorization a
     input.props.onChange({ currentTarget: { value: 'http://127.0.0.1:9768/callback?code=bad&state=other' } });
   });
   await act(async () => { button('oncallV2CallbackSubmit').props.onClick(); });
-  expect(root.findAllByProps({ role: 'status' }).some(node => node.children.join('').includes('该回调链接不属于当前机器人'))).toBe(true);
+  expect(root.findAllByProps({ role: 'status' }).some(node => node.children.join('').includes('callback-denied-detail'))).toBe(true);
 
   await act(async () => {
     root.findByProps({ type: 'url' }).props.onChange({ currentTarget: { value: 'http://127.0.0.1:9768/callback?code=good&state=abc' } });
   });
   await act(async () => { button('oncallV2CallbackSubmit').props.onClick(); });
   expect(root.findAllByProps({ type: 'url' })).toHaveLength(0);
+  expect(root.findAllByProps({ role: 'status' }).some(node => {
+    const text = node.children.join('');
+    return text.includes('callback-account-detail') && text.includes('callback-scope-warning');
+  })).toBe(true);
   const callbackCalls = fetcher.mock.calls.filter(([u]) => String(u).endsWith('/oauth-callback'));
   expect(callbackCalls).toHaveLength(2);
   expect(JSON.parse(String(callbackCalls[1]?.[1]?.body))).toMatchObject({
@@ -258,4 +262,68 @@ it('counts the bound auto-playbook as occupying one of the 12 skill slots (cap 1
   expect(checkboxByPath('/home/u/.agents/skills/extra-10/SKILL.md').props.disabled).toBe(true);
   expect(checkboxByPath('/home/u/.agents/skills/extra-11/SKILL.md').props.disabled).toBe(true);
   expect(checkboxByPath(selectedExisting).props.disabled).toBe(false);
+});
+
+it('blocks saving when enabling auto-playbook makes an already full existing-skill selection exceed the cap', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const selected = Array.from({ length: 12 }, (_, i) => `/home/u/.agents/skills/extra-${i}/SKILL.md`);
+  const fullBot = {
+    ...bot,
+    oncallSelfImprovement: {
+      enabled: true, time: '18:00', timezone: 'UTC', teamRole: false,
+      analyzer: { kind: 'isolated-cli' }, skillPaths: selected,
+    },
+  } as Parameters<typeof OncallImprovementSection>[0]['bot'];
+  const candidates = selected.map((path, i) => ({ name: `extra-${i}`, path, scope: 'user' as const, sourceLabel: '~/.agents/skills' }));
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ config: fullBot.oncallSelfImprovement, candidates, proposals: [] })));
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot: fullBot, active: true, patchBot: vi.fn() })); });
+  const root = mounted!.root;
+  const skillCard = root.findAllByProps({ className: 'oncall-v2-choice is-current' })
+    .find(node => node.findAllByType('strong').some(el => el.children.includes(t('botDefaults.oncallV2Skill'))))!;
+  const autoPlaybook = skillCard.findAllByType('input').find(input => input.props.type === 'checkbox')!;
+  const saveButton = () => root.findAllByType('button').find(node => node.children.includes(t('botDefaults.oncallV2SaveEnable')))!;
+  const count = () => root.findByProps({ className: 'oncall-v2-existing-count' }).children.join('');
+
+  expect(count()).toBe(t('botDefaults.oncallV2SelectedSkills', { count: 12, max: 12 }));
+  expect(saveButton().props.disabled).toBe(false);
+  await act(async () => { autoPlaybook.props.onChange({ currentTarget: { checked: true } }); });
+
+  expect(count()).toBe(t('botDefaults.oncallV2SelectedSkills', { count: 12, max: 11 }));
+  // Saving now would submit 12 existing skills plus the managed playbook; the backend
+  // rejects the resulting 13-slot configuration. Keep the draft editable but block that submit.
+  expect(saveButton().props.disabled).toBe(true);
+
+  const firstSelected = root.findByProps({ className: 'oncall-v2-existing-list' }).findAllByType('label')
+    .find(label => label.props.title === selected[0])!.findAllByType('input')[0]!;
+  await act(async () => { firstSelected.props.onChange({ currentTarget: { checked: false } }); });
+  expect(count()).toBe(t('botDefaults.oncallV2SelectedSkills', { count: 11, max: 11 }));
+  expect(saveButton().props.disabled).toBe(false);
+});
+
+it('keeps a same-named user skill visible and counted separately from the managed project playbook', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const managedPath = '/repo/.botmux/skills/oncall-playbook/SKILL.md';
+  const userPath = '/home/u/.botmux/skills/oncall-playbook/SKILL.md';
+  const otherPath = '/home/u/.agents/skills/other/SKILL.md';
+  const boundBot = {
+    ...bot,
+    oncallSelfImprovement: {
+      enabled: true, time: '18:00', timezone: 'UTC', teamRole: false,
+      analyzer: { kind: 'isolated-cli' }, skillPaths: [managedPath, userPath, otherPath],
+      playbookSkillName: 'oncall-playbook',
+    },
+  } as Parameters<typeof OncallImprovementSection>[0]['bot'];
+  const candidates = [
+    { name: 'oncall-playbook', path: managedPath, scope: 'project' as const, sourceLabel: '.botmux/skills' },
+    { name: 'user-oncall-playbook', path: userPath, scope: 'user' as const, sourceLabel: '~/.botmux/skills' },
+    { name: 'other', path: otherPath, scope: 'user' as const, sourceLabel: '~/.agents/skills' },
+  ];
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ config: boundBot.oncallSelfImprovement, candidates, proposals: [] })));
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot: boundBot, active: true, patchBot: vi.fn() })); });
+  const root = mounted!.root;
+
+  expect(root.findByProps({ className: 'oncall-v2-existing-count' }).children.join(''))
+    .toBe(t('botDefaults.oncallV2SelectedSkills', { count: 2, max: 11 }));
+  expect(root.findByProps({ className: 'oncall-v2-existing-list' }).findAllByType('label')
+    .some(label => label.props.title === userPath)).toBe(true);
 });

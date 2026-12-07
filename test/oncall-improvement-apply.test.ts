@@ -94,6 +94,17 @@ it('discovers canonical skills through a symlinked workspace ancestor and reject
   expect(expandedProject.map(candidate => candidate.path).sort()).toEqual([...skills, codexSkillPath, claudeSkillPath].sort());
 });
 
+it('rejects a project skill root that is itself a symlink out of the workspace', () => {
+  const workspace = join(dataDir, 'linked-root-workspace');
+  const outsideRoot = join(dataDir, 'outside-root');
+  mkdirSync(join(workspace, '.agents'), { recursive: true });
+  mkdirSync(join(outsideRoot, 'runbook'), { recursive: true });
+  writeFileSync(join(outsideRoot, 'runbook', 'SKILL.md'), 'Outside the project');
+  symlinkSync(outsideRoot, join(workspace, '.agents', 'skills'), 'dir');
+
+  expect(improvementSkillCandidates(workspace)).toEqual([]);
+});
+
 it('discovers canonical user-level skills when includeUserSkills is enabled and keeps symlink rejection', () => {
   const fakeHome = realpathSync(mkdtempSync(join(tmpdir(), 'oncall-user-skills-')));
   const prevHome = process.env.HOME;

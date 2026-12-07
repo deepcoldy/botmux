@@ -6435,7 +6435,11 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         setCallbackUrl('');
         followUp.current = false;
         const warning = typeof result.body?.warning === 'string' ? result.body.warning.trim() : '';
-        if (warning) setNotice(warning);
+        const message = typeof result.body?.message === 'string' ? result.body.message.replace(/^[❌✅]\s*/u, '').trim() : '';
+        // Preserve the exchange's account-attribution detail (including a forwarded-link
+        // mismatch) and append any missing-scope warning instead of hiding either behind a generic notice.
+        const detail = [message, warning].filter(Boolean).join(' ');
+        if (detail) setNotice(detail);
         else if (responseReadiness?.state === 'ready') setNotice(tr('botDefaults.oncallV2CallbackDone'));
         else setNotice(tr('botDefaults.oncallV2CallbackNotReady'));
       }
@@ -6519,13 +6523,11 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const invalidName = playbookEnabled && !/^[a-z0-9][a-z0-9-]{0,47}$/.test(playbookName);
   const needsRules = scope === 'rules' && !(useFollow ? bot.ownerGroupFollow?.includeRules?.length : userRules?.includeRules?.length);
   const needsTarget = draft.enabled && !draft.teamRole && !draft.skillPaths.length && !playbookEnabled;
-  const saveReason = authDisabledReason || (!view ? tr('botDefaults.oncallImproveUnavailable') : invalidName
-    ? tr('botDefaults.oncallV2SkillFormat') : needsTarget ? tr('botDefaults.oncallImproveTargetRequired')
-    : needsRules ? tr('botDefaults.ownerGroupFollowIncludeRequired') : '');
-  const runReason = authDisabledReason || (!view ? tr('botDefaults.oncallImproveUnavailable')
-    : view.run?.state === 'running' ? tr('botDefaults.oncallImproveAlreadyRunning')
-    : !ready ? tr('botDefaults.oncallImproveReadBeforeRun') : !view.config?.enabled || isDirty ? tr('botDefaults.oncallImproveSaveBeforeRun') : '');
-  const excludedManaged = (path: string, name = playbookName) => !!name && path.endsWith(`/.botmux/skills/${name}/SKILL.md`);
+  const excludedManaged = (path: string, name = playbookName) => {
+    const candidate = view?.candidates.find(item => item.path === path);
+    return !!name && candidate?.scope === 'project' && candidate.sourceLabel === '.botmux/skills'
+      && path.endsWith(`/.botmux/skills/${name}/SKILL.md`);
+  };
   const playbookBound = draft.skillPaths.some(path => excludedManaged(path));
   const savedPlaybook = saved?.playbookSkillName;
   const skillChoices: ImprovementView['candidates'] = [...(view?.candidates ?? []), ...draft.skillPaths.filter(path => !view?.candidates.some(item => item.path === path)).map(path => ({ name: path.split('/').at(-2) ?? path, path }))]
@@ -6534,6 +6536,15 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   // 自动建手册开启时，托管手册路径始终占后端 skillPaths 12 条上限中的 1 席
   // （已绑定状态下它也在 draft.skillPaths 里，只是不计入 selectedExistingCount）。
   const maxExistingSkills = playbookEnabled ? 11 : 12;
+  const skillCapExceeded = selectedExistingCount > maxExistingSkills;
+  const saveReason = authDisabledReason || (!view ? tr('botDefaults.oncallImproveUnavailable') : invalidName
+    ? tr('botDefaults.oncallV2SkillFormat') : skillCapExceeded
+      ? tr('botDefaults.oncallV2SelectedSkills', { count: selectedExistingCount, max: maxExistingSkills })
+    : needsTarget ? tr('botDefaults.oncallImproveTargetRequired')
+    : needsRules ? tr('botDefaults.ownerGroupFollowIncludeRequired') : '');
+  const runReason = authDisabledReason || (!view ? tr('botDefaults.oncallImproveUnavailable')
+    : view.run?.state === 'running' ? tr('botDefaults.oncallImproveAlreadyRunning')
+    : !ready ? tr('botDefaults.oncallImproveReadBeforeRun') : !view.config?.enabled || isDirty ? tr('botDefaults.oncallImproveSaveBeforeRun') : '');
   const normalizedSkillQuery = skillQuery.trim().toLowerCase();
   const visibleSkills = skillChoices
     .filter(item => !normalizedSkillQuery

@@ -1368,7 +1368,14 @@ export async function handleCallbackUrl(url: string): Promise<string | null> {
  * Check if a message looks like an OAuth callback URL.
  */
 export function isCallbackUrl(text: string): boolean {
-  return /^https?:\/\/127\.0\.0\.1[:/].*[?&]code=/.test(text.trim());
+  try {
+    const parsed = new URL(text.trim());
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+      && ['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname)
+      && !!parsed.searchParams.get('code');
+  } catch {
+    return false;
+  }
 }
 
 /**

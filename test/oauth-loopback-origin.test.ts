@@ -151,10 +151,17 @@ describe('callback pages show what the saved grant is missing', () => {
   it('handleCallbackUrlDetailed refuses mismatched appId without consuming the other app pending state', async () => {
     const mod = await import('../src/utils/user-token.js');
     const { state } = mod.generateAuthUrl('cli_app_a', 'secret_a', 'feishu');
-    const mismatch = await mod.handleCallbackUrlDetailed(callback(state), { expectedAppId: 'cli_app_b' });
-    expect(mismatch?.message).toContain('不属于当前机器人');
-    // The rightful app's pending state must remain untouched on disk.
-    expect(mod.callbackOrigin(callback(state))).toBe('own');
+    const exchange = vi.fn();
+    vi.stubGlobal('fetch', exchange);
+    try {
+      const mismatch = await mod.handleCallbackUrlDetailed(callback(state), { expectedAppId: 'cli_app_b' });
+      expect(mismatch).not.toBeNull();
+      expect(exchange).not.toHaveBeenCalled();
+      // The rightful app's pending state must remain untouched on disk.
+      expect(mod.callbackOrigin(callback(state))).toBe('own');
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('dashboard /oauth/callback body: warning shown on success, failure text escaped', async () => {
