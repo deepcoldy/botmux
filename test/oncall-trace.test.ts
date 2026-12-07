@@ -734,6 +734,54 @@ describe('Oncall session trace files', () => {
     expect(readdirSync(join(path, 'inputs'))).toEqual(['om_historical.json']);
   });
 
+  it('withholds native artifacts until a failed legacy baseline is refreshed', async () => {
+    const path = prepare();
+    appendTranscript([user('historical prompt'), ...claudeTool('legacy-call', {}, 'old result')]);
+    const legacy = readMeta(path) as unknown as Record<string, unknown>;
+    for (const field of ['artifactCursor', 'artifactBaselineEmpty', 'artifactBaselineRequired', 'cliSessionId', 'transcriptPath']) delete legacy[field];
+    writeFileSync(join(path, 'meta.json'), JSON.stringify(legacy));
+
+    const hardlink = transcript + '.untrusted';
+    linkSync(transcript, hardlink);
+    expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+    rmSync(hardlink);
+
+    await record('om_after_checkpoint_failure');
+    expect(readEvents(path)[0]).toMatchObject({ toolFilesTruncated: true });
+    expect(readEvents(path)[0]).not.toHaveProperty('inputFile');
+    expect(existsSync(join(path, 'tools'))).toBe(false);
+
+    captureOncallTraceInput(session, 'om_owned_dispatch', 'known dispatch', 1);
+    await record('om_owned_dispatch');
+    expect(readEvents(path)[1]).toMatchObject({
+      inputFile: 'inputs/om_owned_dispatch.json', toolFilesTruncated: true,
+    });
+    expect(readEvents(path)[1]).not.toHaveProperty('toolFiles');
+
+    expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+    appendTranscript([user('current prompt'), ...claudeTool('current-call', {}, 'current result')]);
+    await record('om_after_checkpoint_recovery');
+    expect(artifact(path, 'inputs/om_after_checkpoint_recovery.json').text).toBe('current prompt');
+    expect(readEvents(path)[2]).toMatchObject({ toolFiles: [{ callId: 'current-call' }] });
+    expect(readEvents(path)[2]).not.toHaveProperty('toolFilesTruncated');
+  });
+
+  it('keeps the first native turn when an empty session gains a transcript while refresh waits', async () => {
+    const path = prepare();
+    const key = createHash('sha256').update(JSON.stringify([bot.larkAppId, session.sessionId])).digest('hex');
+    const lease = acquireFileLockSync(join(process.env.SESSION_DATA_DIR!, 'oncall-trace-locks', key));
+    let settled: Promise<void>;
+    try {
+      expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+      appendTranscript([user('first prompt'), ...claudeTool('first-call', {}, 'first result')]);
+      settled = record('om_first_while_refresh_waits');
+    } finally { lease.release(); }
+    await settled;
+    expect(artifact(path, 'inputs/om_first_while_refresh_waits.json').text).toBe('first prompt');
+    expect(readEvents(path)[0]).toMatchObject({ toolFiles: [{ callId: 'first-call' }] });
+    expect(readEvents(path)[0]).not.toHaveProperty('toolFilesTruncated');
+  });
+
   it('P2-1: keeps the existing artifact cursor offset on refresh for the same transcript', async () => {
     const path = prepare();
     appendTranscript([user('settled prompt'), ...claudeTool('settled-call', { command: 'a' }, 'a')]);

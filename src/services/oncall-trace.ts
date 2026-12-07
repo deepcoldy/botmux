@@ -75,8 +75,10 @@ type TraceCursors = {
    * until a later refresh establishes a matching checkpoint and clears it.
    */
   artifactBaselineRequired?: boolean;
+  /** The first native transcript was verified absent at archive creation. */
+  artifactBaselineEmpty?: true;
 };
-const clearedProgressFields = ['cliSessionId', 'transcriptPath', 'model', 'protectedGap', 'artifactCursor'] as const;
+const clearedProgressFields = ['cliSessionId', 'transcriptPath', 'model', 'protectedGap', 'artifactCursor', 'artifactBaselineEmpty'] as const;
 
 type DiskMeta = OncallTraceMeta & TraceCursors & {
   // The checkpoint is enough to reconcile a crashed append without copying any
@@ -419,15 +421,21 @@ export function ensureSessionOncallTraceDir({
     const target = traceLockTarget(bot, session);
     const cliSessionId = session.cliSessionId;
     const query = traceQuery(bot, session, cliId, workingDir);
-    const readCheckpoint = () => traceAttempt('resolve transcript', () =>
-      withTraceTranscript(resolveSessionTranscriptPath(query), (path, _kind, fd) => traceTranscriptEnd(path, fd)));
+    const readCheckpoint = () => traceAttempt('resolve transcript', () => {
+      const resolved = resolveSessionTranscriptPath(query);
+      if (!resolved) return 'missing' as const;
+      return withTraceTranscript(resolved, (path, _kind, fd) => traceTranscriptEnd(path, fd));
+    });
     // The worker can start as soon as this method returns, even if metadata
     // refresh is queued. Capture its launch boundary before waiting for a lock.
     const opened = readCheckpoint();
     const prepare = () => withTraceFiles(root, path, files => {
-      const observed = readCheckpoint();
+      const readback = readCheckpoint();
+      const observed = readback === 'missing' ? undefined : readback;
       const transcriptPath = observed?.path;
-      const checkpoint = opened && observed && sameArtifactFile(opened, observed) && opened.offset <= observed.offset
+      const emptyAtOpen = opened === 'missing' && readback === 'missing';
+      const checkpoint = opened && opened !== 'missing' && observed
+        && sameArtifactFile(opened, observed) && opened.offset <= observed.offset
         ? opened : undefined;
       let meta: DiskMeta;
       try {
@@ -456,6 +464,8 @@ export function ensureSessionOncallTraceDir({
           recordedTurnIds: [],
           loadedSkills: snapshotSkills(bot, workingDir, cliId).loadedSkills,
           artifactCursor: checkpoint,
+          artifactBaselineRequired: !checkpoint && !emptyAtOpen || undefined,
+          artifactBaselineEmpty: !checkpoint && emptyAtOpen || undefined,
         };
         writeMeta(files, meta);
         return path;
@@ -472,31 +482,26 @@ export function ensureSessionOncallTraceDir({
       // An ordinary refresh of the same file must keep unsettled bytes and
       // deferred native turns available for the next settlement.
       const previous = meta.artifactCursor;
-      const checkpointReadable = !!(checkpoint && observed);
-      const rebaselineToWatermark = checkpointReadable
-        && (!previous || !sameArtifactFile(previous, checkpoint!) || observed.offset < previous.offset);
-      const artifactCursor = rebaselineToWatermark ? checkpoint! : previous;
-      // Persist an explicit baseline-required state when a history-bearing
-      // archive needs a (re)baseline but no trustworthy checkpoint can be read
-      // now (hardlink/anchor rejection, I/O failure, or open/observed mismatch).
-      // The next settlement then fails closed instead of scanning from offset 0
-      // and re-attributing settled history. A brand-new empty archive with no
-      // archived turns is the normal first-turn scan-zero and stays unflagged.
-      const hasArchivedHistory = meta.turnCount > 0
-        || (meta.recordedTurnIds?.length ?? 0) > 0 || !!meta.messageCursor;
-      const needsBaseline = !previous
-        || (!!observed && !!previous && (!sameArtifactFile(previous, observed) || observed.offset < previous.offset));
-      const artifactBaselineRequired = checkpointReadable
-        ? false
-        : (meta.artifactBaselineRequired === true || (needsBaseline && hasArchivedHistory));
+      // If this launch already knows the same session has no history, the
+      // file may legitimately appear before a queued refresh gets the lock.
+      const firstNativeFile = meta.artifactBaselineEmpty === true && opened === 'missing'
+        && readback !== undefined && meta.cliId === cliId
+        && meta.cliSessionId === cliSessionId && meta.workingDir === workingDir;
+      const sameBoundary = previous
+        ? observed && sameArtifactFile(previous, observed) && previous.offset <= observed.offset
+        : firstNativeFile;
+      const establishBaseline = meta.artifactBaselineRequired === true || !sameBoundary;
+      const artifactCursor = establishBaseline && checkpoint ? checkpoint : previous;
+      const artifactBaselineRequired = establishBaseline && !checkpoint || undefined;
+      const artifactBaselineEmpty = !establishBaseline ? meta.artifactBaselineEmpty : undefined;
       if (meta.status === 'closed' || meta.cliId !== cliId || meta.model !== model || meta.workingDir !== workingDir
         || meta.cliSessionId !== cliSessionId || meta.transcriptPath !== transcriptPath
-        || artifactCursor !== previous
-        || artifactBaselineRequired !== (meta.artifactBaselineRequired === true)
+        || artifactCursor !== previous || artifactBaselineRequired !== (meta.artifactBaselineRequired || undefined)
+        || artifactBaselineEmpty !== meta.artifactBaselineEmpty
         || JSON.stringify(meta.loadedSkills) !== JSON.stringify(loadedSkills)) {
         writeMeta(files, {
           ...meta, cliId, cliSessionId, transcriptPath, model, workingDir, loadedSkills, artifactCursor,
-          artifactBaselineRequired,
+          artifactBaselineRequired, artifactBaselineEmpty,
           status: 'active', closedAt: null, updatedAt: now.toISOString(),
         });
       }
@@ -765,6 +770,9 @@ export async function recordOncallTraceTurn({
           const workingDir = session.workingDir ?? meta.workingDir;
           const query = traceQuery(bot, session, cliId, workingDir);
           const header = { at, turnId: traceLabel(turnId, 256), status, terminalStatus };
+          const gap = meta.protectedGap === true;
+          const baselineRequired = meta.artifactBaselineRequired === true
+            || (!meta.artifactCursor && !gap && !meta.artifactBaselineEmpty);
           const progressBase: TraceProgress = {
             cliId, cliSessionId, transcriptPath: meta.transcriptPath, model, workingDir,
             status: meta.status, closedAt: meta.closedAt, updatedAt: at,
@@ -772,22 +780,19 @@ export async function recordOncallTraceTurn({
             recordedTurnIds: alreadyRecorded
               ? meta.recordedTurnIds : [...meta.recordedTurnIds, key].slice(-maxRecordedTurns),
             artifactCursor: meta.artifactCursor, protectedGap: meta.protectedGap,
+            artifactBaselineRequired: baselineRequired || meta.artifactBaselineRequired,
+            artifactBaselineEmpty: meta.artifactBaselineEmpty,
           };
 
           const redacted = protectedNow();
           const resolved = redacted ? null
             : traceAttempt('resolve settled transcript', () => resolveSessionTranscriptPath(query)) ?? null;
-          const gap = meta.protectedGap === true;
-          // While a baseline-required state is persisted (baseline could not be
-          // rebuilt at refresh), never scan from offset 0: that would re-attribute
-          // settled history to this turn. Fail closed via nativeReadFailed below.
-          const baselineRequired = meta.artifactBaselineRequired === true;
-          const native = redacted || alreadyRecorded || baselineRequired ? undefined
+          const native = redacted || alreadyRecorded ? undefined
             : traceAttempt('read transcript artifacts', () => withTraceTranscript(resolved, (path, kind, transcriptFd) => {
               const end = traceTranscriptEnd(path, transcriptFd);
               const boundary = meta.artifactCursor;
-              const canRead = !gap || boundary?.path === path
-                && boundary.dev === end.dev && boundary.ino === end.ino && boundary.offset <= end.offset;
+              const canRead = !baselineRequired
+                && (!gap || !!boundary && sameArtifactFile(boundary, end) && boundary.offset <= end.offset);
               const captured = capturedInputs.get(captureKey);
               return { end, canRead, artifacts: canRead
                 ? readTranscriptArtifacts(path, kind, transcriptFd, boundary, turnId, captured?.text) : undefined };
@@ -839,10 +844,13 @@ export async function recordOncallTraceTurn({
               const artifacts = publishTurnArtifacts(files, turn, at, capturedInputs.get(captureKey), native?.artifacts);
               firstHeader = {
                 ...turnHeader, ...artifacts,
-                toolFilesTruncated: (gap && !native?.canRead) || nativeReadFailed || artifacts.toolFilesTruncated || undefined,
+                toolFilesTruncated: baselineRequired || (gap && !native?.canRead) || nativeReadFailed || artifacts.toolFilesTruncated || undefined,
               };
               progressBase.transcriptPath = native?.end.path;
-              progressBase.artifactCursor = (native?.artifacts?.cursor ?? native?.end) ?? meta.artifactCursor;
+              if (native && !baselineRequired) {
+                progressBase.artifactCursor = native.artifacts?.cursor ?? native.end;
+                progressBase.artifactBaselineEmpty = undefined;
+              }
               progressBase.protectedGap = gap && !range.gapCleared || undefined;
             }
 
@@ -901,6 +909,7 @@ export async function recordOncallTraceClosed({
             status: 'closed', closedAt: at, updatedAt: at, turnCount: meta.turnCount,
             recordedTurnIds: meta.recordedTurnIds, messageCursor: meta.messageCursor,
             artifactCursor: meta.artifactCursor, protectedGap: meta.protectedGap,
+            artifactBaselineRequired: meta.artifactBaselineRequired, artifactBaselineEmpty: meta.artifactBaselineEmpty,
           });
       });
       });
