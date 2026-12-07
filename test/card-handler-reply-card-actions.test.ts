@@ -177,6 +177,8 @@ const readClaudeReplaceCatalogueMock = vi.fn(() => null);
 const modelCatalogProbeContextMock = vi.fn();
 // R13：模拟 Claude settings replaceBuiltInOptions 的同源严格标记。
 let catalogReplaceBuiltIn = false;
+// R2 P2-1 回归：模拟 detectModelCatalog 返回的 capabilities（含 live displayName）。
+const catalogCapabilitiesMock = vi.fn<() => readonly { slug: string; displayName?: string }[] | undefined>(() => undefined);
 const readTraexModelLoadsMock = vi.fn(async (..._args: any[]) => null as Map<string, number> | null);
 vi.mock('../src/services/traex-model-load.js', () => ({
   readTraexModelLoads: (...args: any[]) => readTraexModelLoadsMock(...args),
@@ -190,6 +192,7 @@ vi.mock('../src/services/model-catalog.js', () => ({
   detectModelCatalog: (...args: any[]) => Promise.resolve(detectModelsMock(...args)).then((models: any) => ({
     models: Array.isArray(models) ? models : [],
     ...(catalogReplaceBuiltIn ? { claudePickerReplace: true } : {}),
+    ...(catalogCapabilitiesMock() ? { modelCapabilities: catalogCapabilitiesMock() } : {}),
   })),
   // Mirror the real helper: a non-empty live catalogue wins; static is only
   // the fallback when live probing returns null/empty.
@@ -334,6 +337,7 @@ beforeEach(() => {
   staticModelChoicesMock.mockReset().mockImplementation(() => ['fable', 'opus', 'sonnet', 'haiku']);
   detectModelsMock.mockReset().mockResolvedValue(null);
   catalogReplaceBuiltIn = false;
+  catalogCapabilitiesMock.mockReset().mockReturnValue(undefined);
   readClaudeReplaceCatalogueMock.mockReset().mockReturnValue(null);
   modelCatalogProbeContextMock.mockReset().mockImplementation((_key: string, botConfig: any, baseEnv: NodeJS.ProcessEnv) => ({
     cliId: 'claude-code',
@@ -1211,6 +1215,29 @@ describe('/models bot defaults at top level', () => {
     expect(result.toast.type).toBe('success');
   });
 
+  it('passes live modelLabels through the post-save default-picker rebuild (R2 P2-1)', async () => {
+    const bot = adminBot();
+    bot.config.cliId = 'qodercli';
+    detectModelsMock.mockResolvedValue(['byok/o3']);
+    catalogCapabilitiesMock.mockReturnValue([
+      { slug: 'byok/o3', displayName: 'OpenAI o3', serviceTiers: [] },
+    ]);
+    vi.mocked(findConfigField).mockReturnValue(modelSpec);
+    vi.mocked(coerceConfigValue).mockReturnValue({ ok: true, value: 'byok/o3' } as any);
+    vi.mocked(applyConfigField).mockResolvedValue({ ok: true, newText: 'byok/o3' } as any);
+    const result = await handleCardAction(
+      defaultPick('byok/o3', { selection_key: 'qodercli' }),
+      depsWith(undefined),
+      LARK_APP_ID,
+    );
+    expect(result.toast.type).toBe('success');
+    const select = result.card.data.elements.find((e: any) => e.tag === 'action').actions[0];
+    const option = select.options.find((o: any) => o.value === 'byok/o3');
+    expect(option).toBeDefined();
+    // 重建卡片必须带上 live capabilities 的友好名，而不是退回原始 modelId。
+    expect(option.text.content).toContain('OpenAI o3');
+  });
+
   it('rejects a default model pick whose cliConfigDir generation changed after the card was rendered', async () => {
     const bot = adminBot();
     bot.config.cliConfigDir = '/profiles/b';
@@ -1677,6 +1704,24 @@ describe('/models topic reasoning effort', () => {
     expect(requestSessionRestartMock).not.toHaveBeenCalled();
     expect(applyConfigField).not.toHaveBeenCalled();
     expect(result.card.data.elements.some((e: any) => e.tag === 'action' && e.actions.some((a: any) => a.value?.action === 'session_effort_apply'))).toBe(true);
+  });
+  it('keeps live model labels on the model card rebuilt after an effort choice (R2 P2-1)', async () => {
+    const ds = setup();
+    detectModelsMock.mockResolvedValue(['sonnet']);
+    catalogCapabilitiesMock.mockReturnValue([
+      { slug: 'sonnet', displayName: 'Sonnet Live Name', serviceTiers: [] },
+    ]);
+    const card = await panel(ds);
+    const effort = card.elements.filter((e: any) => e.tag === 'action')[1].actions[0];
+    const result = await handleCardAction(action(effort.value, 'low'), depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('success');
+    const modelSelect = result.card.data.elements
+      .flatMap((e: any) => e.actions ?? [])
+      .find((a: any) => a.tag === 'select_static' && a.value?.action === 'session_model_pick');
+    expect(modelSelect).toBeDefined();
+    const option = modelSelect.options.find((o: any) => o.value === 'sonnet');
+    expect(option).toBeDefined();
+    expect(option.text.content).toContain('Sonnet Live Name');
   });
   it('only applies the saved effort after the explicit reload button', async () => {
     const ds = setup(); ds.session.topicReasoningEffort = { model: 'sonnet', effort: 'low' };

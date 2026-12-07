@@ -84,6 +84,28 @@ async function pickerLoad(key: string, cfg: BotConfig, session?: DaemonSession):
   } catch { return unavailable; }
 }
 
+/**
+ * 飞书模型卡单条显示名的码点上限。仓库内置模型名都是短产品名；超长名称只可能
+ * 来自异常/伪造的 CLI 输出或 settings 自定义 provider（Qoder settings 可读上限
+ * 1 MiB，BYOK name/displayName 此前无长度约束）。飞书卡片请求预算为 30KB
+ * （turn-reply-card-size.ts 的 TURN_REPLY_CARD_MAX_BYTES），单条标签必须有界。
+ */
+export const MAX_CARD_MODEL_LABEL_CHARS = 64;
+
+/**
+ * 清理模型显示名：去掉 C0/C1 控制字符（含 ANSI 转义序列的控制字节）并 trim。
+ * 清理后为空或码点数超过 {@link MAX_CARD_MODEL_LABEL_CHARS} 时返回 null——
+ * 调用方不写该标签，卡片选项回退到已通过 MODEL_SLUG_PATTERN（≤128 ASCII）
+ * 校验的 modelId，避免单个长名称把整张卡顶过飞书大小上限。
+ */
+export function sanitizeCardModelLabel(raw: string | undefined | null): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/[\u0000-\u001F\u007F-\u009F]/g, '').trim();
+  if (!cleaned) return null;
+  if (Array.from(cleaned).length > MAX_CARD_MODEL_LABEL_CHARS) return null;
+  return cleaned;
+}
+
 function capabilitiesModelLabels(
   capabilities: readonly { readonly slug: string; readonly displayName?: string }[] | undefined,
 ): Record<string, string> | undefined {
@@ -92,7 +114,7 @@ function capabilitiesModelLabels(
   let count = 0;
   for (const entry of capabilities) {
     const slug = entry.slug.trim();
-    const displayName = entry.displayName?.trim();
+    const displayName = sanitizeCardModelLabel(entry.displayName);
     if (!slug || !displayName || displayName === slug) continue;
     Object.defineProperty(labels, slug, {
       value: displayName,
@@ -105,16 +127,52 @@ function capabilitiesModelLabels(
   return count > 0 ? labels : undefined;
 }
 
+/**
+ * 同一批选项里不同 modelId 可能声明相同显示名（多个 BYOK provider 都叫 GPT-5）。
+ * 与 Dashboard `catalogModelLabels` 同语义：重名显示名追加 ` (slug)`，让飞书
+ * 下拉里每个选项可区分（底层 value 本就是不同 slug，但文案不可见）。返回只覆盖
+ * 传入 models 的新 map；labels 缺省时按 slug 自身作为显示名计数。
+ */
+export function disambiguateCardModelLabels(
+  models: readonly string[],
+  labels: Readonly<Record<string, string>> | undefined,
+): Record<string, string> | undefined {
+  if (!labels) return undefined;
+  const effectiveName = (slug: string): string =>
+    Object.prototype.hasOwnProperty.call(labels, slug) ? labels[slug]! : slug;
+  const counts = new Map<string, number>();
+  for (const slug of models) {
+    const name = effectiveName(slug);
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  const out: Record<string, string> = {};
+  for (const slug of models) {
+    const name = effectiveName(slug);
+    out[slug] = counts.get(name)! > 1 ? `${name} (${slug})` : name;
+  }
+  return out;
+}
+
 function resolveModelChoiceLabels(
   cliId: string | undefined,
   models: readonly string[],
   extra?: Readonly<Record<string, string>>,
 ): Readonly<Record<string, string>> | undefined {
-  if (cliId !== 'qodercli') return extra;
+  if (cliId !== 'qodercli') {
+    if (!extra) return extra;
+    // 非 Qoder 的 live 标签同样过控制字符/长度边界；非法条目丢弃后回退 slug。
+    const sanitized: Record<string, string> = {};
+    for (const [slug, raw] of Object.entries(extra)) {
+      const label = sanitizeCardModelLabel(raw);
+      if (label && label !== slug) sanitized[slug] = label;
+    }
+    return Object.keys(sanitized).length > 0 ? sanitized : undefined;
+  }
   const labels = buildQoderModelChoiceLabels(models);
   if (!extra) return labels;
-  for (const [slug, label] of Object.entries(extra)) {
-    const trimmed = label.trim();
+  for (const [slug, raw] of Object.entries(extra)) {
+    const trimmed = sanitizeCardModelLabel(raw);
+    // 超长/含控制字符的 live 名称不覆盖：保留静态内置表标签（若有）或 slug。
     if (!trimmed) continue;
     Object.defineProperty(labels, slug, {
       value: trimmed,
@@ -620,7 +678,11 @@ export function buildSessionModelPickerCard(
   const startupModelOverride = claude && (ds.session.cliLaunchSnapshot?.startupCommands ?? botConfig?.startupCommands)
     ?.some(command => /^\/model\s+\S/i.test(command.trim()));
   const safeModels = limitModelOptions(models.filter(model => MODEL_SLUG_PATTERN.test(model)), selection, false, observedModel);
-  const labels = resolveModelChoiceLabels(cliId, selection ? [selection, ...safeModels] : safeModels, modelLabels);
+  // 重名显示名（多个 BYOK provider 同名）在选项与占位符里统一追加 slug 消歧；
+  // 当前选择不在选项集时把它纳入消歧范围，保证占位符与选项文案一致。
+  const labelScope = selection && !safeModels.includes(selection) ? [selection, ...safeModels] : safeModels;
+  const resolvedLabels = resolveModelChoiceLabels(cliId, labelScope, modelLabels);
+  const labels = disambiguateCardModelLabels(labelScope, resolvedLabels) ?? resolvedLabels;
   const effort = !claude && action === 'session_model_pick' ? topicReasoningControl(ds) : undefined;
   const binding = {
     session_id: ds.session.sessionId, root_id: rootId, lark_app_id: ds.larkAppId, chat_id: ds.chatId,
@@ -876,7 +938,9 @@ export function buildDefaultModelPickerCard(
   if (!customModelsOnly && !replaceBuiltIn && currentModel && DEFAULT_MODEL_VALUE_PATTERN.test(currentModel) && !safe.includes(currentModel)) safe.unshift(currentModel);
   const cliId = reasoning?.cliId ?? lookupCliSelection(selectionKey)?.cliId;
   const limited = limitModelOptions(safe, currentModel, true);
-  const labels = resolveModelChoiceLabels(cliId, currentModel ? [currentModel, ...limited] : limited, modelLabels);
+  const labelScope = currentModel && !limited.includes(currentModel) ? [currentModel, ...limited] : limited;
+  const resolvedLabels = resolveModelChoiceLabels(cliId, labelScope, modelLabels);
+  const labels = disambiguateCardModelLabels(labelScope, resolvedLabels) ?? resolvedLabels;
   const choices = [{ text: t('card.models.cli_default', undefined, loc), value: CONFIG_UNSET },
     ...limited.map(model => ({ text: modelOptionLabel(model, load, loc, labels), value: model }))];
   const initial = currentModel && choices.some(c => c.value === currentModel) ? currentModel

@@ -9,7 +9,8 @@ import { resolveDispatchLaunchSpec } from '../src/core/dispatch-launch-spec.js';
 import { isConversationTranscriptKind } from '../src/core/quota-fallback-chain-switch.js';
 import { catalogModelLabels } from '../src/dashboard/web/bot-defaults.js';
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
-import { buildDefaultModelPickerCard, buildSessionModelPickerCard } from '../src/im/lark/session-model-picker.js';
+import { buildDefaultModelPickerCard, buildSessionModelPickerCard, disambiguateCardModelLabels, sanitizeCardModelLabel, MAX_CARD_MODEL_LABEL_CHARS } from '../src/im/lark/session-model-picker.js';
+import { turnReplyCardRequestBytes, TURN_REPLY_CARD_MAX_BYTES } from '../src/im/lark/turn-reply-card-size.js';
 import { getConfigCardData } from '../src/services/bot-config-store.js';
 import { buildModelChoicesResponse, createModelCatalog } from '../src/services/model-catalog.js';
 import { QODER_MODEL_CHOICES, QODER_STATIC_FALLBACK_MARKER } from '../src/services/qoder-model-catalog.js';
@@ -374,5 +375,100 @@ console.log('Refactor Auth Flow');
     expect(observedArgv.slice(0, expectedPrefix.length)).toEqual(expectedPrefix);
     expect(observedArgv).toHaveLength(expectedPrefix.length + 1);
     expect(observedArgv.at(-1)).toContain('Please refactor the OAuth login callback');
+  });
+});
+
+describe('飞书模型卡标签 R2 硬化：重名消歧与超长/控制字符边界', () => {
+  function registerQoderPickerBot(appId: string): void {
+    registerBot({
+      larkAppId: appId,
+      larkAppSecret: 'secret',
+      cliId: 'qodercli',
+      allowedUsers: ['ou_owner'],
+    } as any);
+  }
+
+  function qoderDs(appId: string, model = 'byok/openai'): any {
+    return {
+      larkAppId: appId,
+      chatId: 'oc_qoder_labels',
+      activeModel: model,
+      session: { sessionId: `sess-${appId}`, chatId: 'oc_qoder_labels', cliId: 'qodercli', model },
+    };
+  }
+
+  function firstSelect(cardJson: string): any {
+    const card = JSON.parse(cardJson);
+    return card.elements.flatMap((el: any) => el.actions ?? []).find((action: any) => action.tag === 'select_static');
+  }
+
+  it('不同 modelId 的相同 displayName 在会话卡与默认卡追加 slug 消歧，提交 value 不变', () => {
+    registerQoderPickerBot('cli_qoder_dup_session');
+    const extra = { 'byok/openai': 'GPT-5', 'byok/azure': 'GPT-5' };
+    const sessionSelect = firstSelect(buildSessionModelPickerCard(
+      qoderDs('cli_qoder_dup_session'), 'om_root',
+      ['byok/openai', 'byok/azure', 'smodel'], 'byok/openai', 'en', 'session_model_pick',
+      undefined, undefined, extra,
+    ));
+    expect(sessionSelect.initial_option).toBe('byok/openai');
+    expect(sessionSelect.placeholder.content).toBe('GPT-5 (byok/openai)');
+    const sessionPairs = sessionSelect.options.map((o: any) => [o.value, o.text.content]);
+    // 当前选中项额外带「(current)」标记；消歧后缀必须在该标记之前。
+    expect(sessionPairs[0]).toEqual(['byok/openai', 'GPT-5 (byok/openai) (current)']);
+    expect(sessionPairs[1]).toEqual(['byok/azure', 'GPT-5 (byok/azure)']);
+    expect(sessionPairs[2]).toEqual(['smodel', 'Sonus']);
+
+    const defaultSelect = firstSelect(buildDefaultModelPickerCard(
+      'cli_qoder_dup_default',
+      ['byok/openai', 'byok/azure'], 'byok/azure', 'en', 'qodercli',
+      { cliId: 'qodercli' }, undefined, false, undefined, false, extra,
+    ));
+    expect(defaultSelect.initial_option).toBe('byok/azure');
+    expect(defaultSelect.placeholder.content).toBe('GPT-5 (byok/azure)');
+    // 第一个选项是「CLI 默认」哨兵，其后才是模型选项。
+    expect(defaultSelect.options.slice(1).map((o: any) => [o.value, o.text.content])).toEqual([
+      ['byok/openai', 'GPT-5 (byok/openai)'],
+      ['byok/azure', 'GPT-5 (byok/azure)'],
+    ]);
+  });
+
+  it('超长 displayName 不进入卡片，卡片与请求体均低于飞书 30KB 预算；控制字符被清理', () => {
+    registerQoderPickerBot('cli_qoder_long_label');
+    const huge = '长'.repeat(20_000); // 20k 码点 / 60KB UTF-8 的病态名称
+    const cardJson = buildSessionModelPickerCard(
+      qoderDs('cli_qoder_long_label', 'byok/long'), 'om_root',
+      ['byok/long', 'smodel'], 'byok/long', 'en', 'session_model_pick',
+      undefined, undefined, { 'byok/long': huge, smodel: 'Sonus' },
+    );
+    expect(Buffer.byteLength(cardJson, 'utf8')).toBeLessThan(TURN_REPLY_CARD_MAX_BYTES);
+    expect(turnReplyCardRequestBytes(cardJson, 'oc_qoder_labels')).toBeLessThan(TURN_REPLY_CARD_MAX_BYTES);
+    expect(cardJson).not.toContain('长'.repeat(100));
+    const select = firstSelect(cardJson);
+    expect(select.options.find((o: any) => o.value === 'byok/long').text.content).toBe('byok/long (current)');
+    expect(select.options.find((o: any) => o.value === 'smodel').text.content).toBe('Sonus');
+
+    const controlSelect = firstSelect(buildSessionModelPickerCard(
+      qoderDs('cli_qoder_control'), 'om_root',
+      ['byok/ctrl'], 'byok/ctrl', 'en', 'session_model_pick',
+      undefined, undefined, { 'byok/ctrl': 'Evil\u001b[31mName\u0000' },
+    ));
+    const ctrlText = controlSelect.options.find((o: any) => o.value === 'byok/ctrl').text.content;
+    expect(ctrlText).not.toContain('\u001b');
+    expect(ctrlText).not.toContain('\u0000');
+    expect(ctrlText).toBe('Evil[31mName (current)');
+  });
+
+  it('sanitizeCardModelLabel 与 disambiguateCardModelLabels 的纯函数边界', () => {
+    expect(sanitizeCardModelLabel('  Sonus  ')).toBe('Sonus');
+    expect(sanitizeCardModelLabel('a\u0000b\u001bc')).toBe('abc');
+    expect(sanitizeCardModelLabel('   ')).toBeNull();
+    expect(sanitizeCardModelLabel(null)).toBeNull();
+    expect(sanitizeCardModelLabel('x'.repeat(MAX_CARD_MODEL_LABEL_CHARS + 1))).toBeNull();
+    expect(sanitizeCardModelLabel('x'.repeat(MAX_CARD_MODEL_LABEL_CHARS))).toHaveLength(MAX_CARD_MODEL_LABEL_CHARS);
+    expect(disambiguateCardModelLabels(['a', 'b'], { a: 'GPT-5', b: 'GPT-5' })).toEqual({
+      a: 'GPT-5 (a)', b: 'GPT-5 (b)',
+    });
+    expect(disambiguateCardModelLabels(['a', 'b'], { a: 'Sonus', b: 'GLM' })).toEqual({ a: 'Sonus', b: 'GLM' });
+    expect(disambiguateCardModelLabels(['a'], undefined)).toBeUndefined();
   });
 });
