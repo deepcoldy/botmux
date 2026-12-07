@@ -74,6 +74,11 @@ describe('Codex model-aware reasoning efforts', () => {
       expect(codexModelSupportsReasoningEffort(model, 'ultra')).toBe(false);
     }
     expect(codexReasoningEffortsForModel('custom.gateway/gpt-6.1-sol')).toContain('ultra');
+    // A slash-less `custom.<bare-model>` value has no final slash to strip the
+    // prefix with, so the explicit `custom.` removal must do the work.
+    expect(codexReasoningEffortsForModel('custom.gpt-6-luna')).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+    expect(codexModelSupportsReasoningEffort('custom.gpt-6-luna', 'max')).toBe(true);
+    expect(codexModelSupportsReasoningEffort('custom.gpt-6-luna', 'ultra')).toBe(false);
     // The keep-rule runs where no catalogue is available; it must agree.
     expect(cliModelMayKeepReasoningEffort('codex', 'custom.gateway/gpt-6-luna', 'max')).toBe(true);
     expect(cliModelMayKeepReasoningEffort('codex', 'custom.gateway/gpt-6-luna', 'ultra')).toBe(false);
