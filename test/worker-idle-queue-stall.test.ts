@@ -1118,6 +1118,30 @@ describe('held bot→bot input at the real worker drain', () => {
     expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_held_repl', 'om_steer_repl']);
   });
 
+  // R4 P2: a prompt-ready edge accepted during the settle await triggers a
+  // nested flush that is swallowed by the active flush mutex. After rolling the
+  // stale promotion back, the outer flush must observe the new readiness and
+  // auto-drain the restored held bot in the SAME call (no manual re-flush).
+  it('auto-drains the restored held bot in the same flush when readiness arrives during settle', async () => {
+    const h = harness('claude-code');
+    h.isPromptReady = false;
+    h.pendingMessages = [heldBot('om_held_ready'), steeredBot('om_steer_ready')];
+    const settle = controllableSettle(h);
+    const dequeued = recordDequeueBoundary(h);
+    const flushP = h.flushPending();
+    await vi.waitFor(() => expect(settle.mock).toHaveBeenCalledOnce(), { timeout: 5000 });
+    await settle.entered();
+    // Terminal releases authority and markPromptReady accepts prompt-ready; its
+    // nested ready-edge flush meets isFlushing=true and returns (swallowed).
+    h.activeTurnAuthority.clear();
+    h.isPromptReady = true;
+    await h.flushPending();
+    settle.resolve();
+    await flushP;
+    expect(dequeued).toEqual(['om_held_ready']);
+    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_steer_ready']);
+  });
+
   it('keeps the principal gate when cross-principal isolation is on', async () => {
     const h = harness('claude-code');
     h.crossPrincipalIsolationOn = () => true;
