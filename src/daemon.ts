@@ -31998,6 +31998,9 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
       }
       session.larkAppId = larkAppId;
       session.ownerOpenId = senderOpenId;
+      // 与普通建会话路径一致补上遗留 creator 字段：预建命令（首条 /status 等）
+      // 也会成为真实会话，缺 creatorOpenId 会让依赖双字段核验的管家私聊解析漏判。
+      session.creatorOpenId = senderOpenId;
       session.ownerUnionId = senderUnionId;
       session.lastCallerOpenId = senderOpenId;
       session.lastMessageAt = new Date(now).toISOString();

@@ -174,6 +174,29 @@ describe('管家群常驻提示', () => {
     sessionStore.init('test-reset');
   });
 
+  it('prebuilt command first DM (e.g. /status) writes ownerOpenId only and still activates the hint on the next ordinary turn', async () => {
+    await loaded([{ larkAppId: 'app_s', steward: { enabled: true, taskBoardCard: true } }]);
+    vi.stubEnv('SESSION_DATA_DIR', join(dir, 'sessions-precreate'));
+    sessionStore.init('app_s');
+    // 复刻 src/daemon.ts 预建命令路径：createSession 后只补 larkAppId/ownerOpenId，
+    // 不写遗留字段 creatorOpenId（与普通建会话路径不同）。
+    const session = sessionStore.createSession('oc_owner_dm', 'om_status', '/status', 'p2p', 'chat');
+    Object.assign(session, { larkAppId: 'app_s', ownerOpenId: 'ou_owner' });
+    sessionStore.updateSession(session);
+    // 下一条普通消息复用该会话构造 follow-up 输入：解析器必须接受缺 creator 的 owner 私聊。
+    const follow = sessionManager.buildFollowUpCliInput('继续', session.sessionId, {
+      cliId: 'codex', larkAppId: 'app_s', chatId: 'oc_owner_dm', promptInjection: 'default',
+    }).content;
+    expect(follow).toContain('<botmux_steward chat_id="oc_owner_dm">');
+    expect(follow).toContain('botmux board guide');
+    // 别的私聊不受影响。
+    const other = sessionManager.buildFollowUpCliInput('继续', 'other-session', {
+      cliId: 'codex', larkAppId: 'app_s', chatId: 'oc_other_dm', promptInjection: 'default',
+    }).content;
+    expect(other).not.toContain('<botmux_steward');
+    sessionStore.init('test-reset');
+  });
+
   it('只在开了管家的 bot 的管家群里出现', async () => {
     const { sessionManager } = await loaded([
       { larkAppId: 'app_s', steward: { enabled: true, chatId: 'oc_steward' } },

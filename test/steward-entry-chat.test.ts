@@ -29,12 +29,24 @@ describe('default steward owner DM', () => {
     expect(resolved?.chatId).toBe('oc_owner');
     expect(stewardReady(resolved)).toBe(true);
     expect(cfg).toEqual(enabled);
-    for (const r of [record({ creatorOpenId: 'ou_other' }), record({ ownerOpenId: 'ou_other' }), record({ larkAppId: 'cli_other' }), record({ chatType: 'group' }), record({ creatorOpenId: undefined }), record({ ownerOpenId: undefined })]) {
+    for (const r of [record({ creatorOpenId: 'ou_other' }), record({ ownerOpenId: 'ou_other' }), record({ larkAppId: 'cli_other' }), record({ chatType: 'group' }), record({ ownerOpenId: undefined })]) {
       expect(resolveStewardChat(app, cfg, deps([r]))?.chatId).toBeUndefined();
     }
     expect(resolveStewardChat(app, cfg, deps([]))?.chatId).toBeUndefined();
     expect(resolveStewardChat(app, cfg, deps([record()], ''))?.chatId).toBeUndefined();
     expect(resolveStewardChat('cli_other', cfg, deps([record()]))?.chatId).toBeUndefined();
+  });
+  it('accepts an owner p2p record whose legacy creatorOpenId is missing (prebuilt /status path and old rows)', () => {
+    const cfg = { ...enabled };
+    // daemon 预建命令路径（首条是 /status 等预建型命令）只写 ownerOpenId；
+    // 缺 creatorOpenId 的旧私聊记录同理。ownerOpenId 是认证发送者身份，足以证明私聊归属。
+    for (const r of [record({ creatorOpenId: undefined }), record({ creatorOpenId: '' })]) {
+      const resolved = resolveStewardChat(app, cfg, deps([r]));
+      expect(resolved?.chatId).toBe('oc_owner');
+      expect(stewardReady(resolved)).toBe(true);
+    }
+    // 明确归属于另一个创建者的记录仍然拒绝（fail-closed）。
+    expect(resolveStewardChat(app, cfg, deps([record({ creatorOpenId: 'ou_other' })]))?.chatId).toBeUndefined();
   });
   it('keeps the explicit group, leaves a disabled board unchanged and restores DM when the override is cleared', () => {
     const d = deps([record()]);
