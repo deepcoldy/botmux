@@ -126,10 +126,42 @@ describe('callback pages show what the saved grant is missing', () => {
     expect(page.html).not.toContain('<b>');
     const plain = await answerOAuthLoopbackCallback(url, { origin: () => 'own', consume: async () => ({ message: '✅ ok' }) });
     expect(plain.html).not.toContain('⚠️');
-    // 失败时不把（不该出现的）warning 当成功补充说明显示。
-    const failed = await answerOAuthLoopbackCallback(url, { origin: () => 'own', consume: async () => ({ message: '❌ no', warning }) });
+    // 失败时不把（不该出现的）warning 当成功补充说明显示，但应透出具体失败原因（转义后）。
+    const onError = vi.fn();
+    const failed = await answerOAuthLoopbackCallback(url, {
+      origin: () => 'own', consume: async () => ({ message: '❌ Token 端点返回 <500>', warning }), onError,
+    });
     expect(failed.status).toBe(400);
     expect(failed.html).not.toContain('im:feed.flag:read');
+    expect(failed.html).toContain('Token 端点返回 &lt;500&gt;');
+    expect(failed.html).not.toContain('授权链接无效或已过期');
+    expect(onError).toHaveBeenCalledTimes(1);
+
+    // 飞书带回 ?error=access_denied 且无 code 时，不误报「链接已过期」。
+    const deniedOnError = vi.fn();
+    const denied = await answerOAuthLoopbackCallback('http://127.0.0.1:9768/callback?error=access_denied&state=s', {
+      origin: () => 'own', consume: async () => null, onError: deniedOnError,
+    });
+    expect(denied.status).toBe(400);
+    expect(denied.html).toContain('access_denied');
+    expect(denied.html).not.toContain('授权链接无效或已过期');
+    expect(deniedOnError).toHaveBeenCalledTimes(1);
+  });
+
+  it('handleCallbackUrlDetailed refuses mismatched appId without consuming the other app pending state', async () => {
+    const mod = await import('../src/utils/user-token.js');
+    const { state } = mod.generateAuthUrl('cli_app_a', 'secret_a', 'feishu');
+    const exchange = vi.fn();
+    vi.stubGlobal('fetch', exchange);
+    try {
+      const mismatch = await mod.handleCallbackUrlDetailed(callback(state), { expectedAppId: 'cli_app_b' });
+      expect(mismatch).not.toBeNull();
+      expect(exchange).not.toHaveBeenCalled();
+      // The rightful app's pending state must remain untouched on disk.
+      expect(mod.callbackOrigin(callback(state))).toBe('own');
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('dashboard /oauth/callback body: warning shown on success, failure text escaped', async () => {

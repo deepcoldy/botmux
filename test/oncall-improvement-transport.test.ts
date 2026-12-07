@@ -48,6 +48,13 @@ it('ignores browser-supplied actor headers and requires a management session plu
   const forwarded = new Headers(proxy.mock.calls[0]?.[2].headers);
   expect(forwarded.has('x-botmux-oncall-owner-union')).toBe(false);
   expect(forwarded.get('x-botmux-oncall-browser-proof')).toMatch(/^[a-f0-9]{64}$/);
+
+  const callbackEndpoint = `${base}/api/bots/cli_test/oncall-self-improvement/oauth-callback`;
+  const callbackRes = await fetch(callbackEndpoint, {
+    method: 'POST', headers: validBrowser, body: JSON.stringify({ callbackUrl: 'http://127.0.0.1:9768/callback?code=a&state=b' }),
+  });
+  expect(callbackRes.status).toBe(200);
+  expect(proxy.mock.calls[1]?.[1]).toBe('/api/oncall-self-improvement/oauth-callback');
 });
 
 it('forwards a platform-attributed read without trusting actor identity in the request', async () => {
