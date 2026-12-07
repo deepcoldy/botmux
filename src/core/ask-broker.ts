@@ -12,6 +12,7 @@ import { hasAskForm, parseAskFormValues } from './ask-form.js';
 import { randomUUID } from 'node:crypto';
 
 import { logger } from '../utils/logger.js';
+import { dashboardEventBus } from './dashboard-events.js';
 import { gateHumanDecisionAttempt } from './human-decision-store.js';
 import {
   askKeyFor,
@@ -115,6 +116,27 @@ interface InternalPending extends Omit<PendingAsk, 'selections'> {
 
 const pending = new Map<string, InternalPending>();
 let dispatcher: AskCardDispatcher | null = null;
+
+/** The row predicate and the event payload deliberately use the same pending-set
+ *  derivation. Never toggle the boolean per ask: two permission cards can overlap
+ *  on one session, so settling one must not clear the other's needs-you signal. */
+function hasPendingHookPermissionAsk(larkAppId: string, sessionId: string): boolean {
+  return listPendingAsks().some(ask =>
+    ask.larkAppId === larkAppId && ask.sessionId === sessionId && isHookPermissionAsk(ask));
+}
+
+/** Publish only at a permission ask's actual pending-state edges. The bus catches
+ *  subscriber failures, so dashboard delivery cannot interrupt broker settlement. */
+function publishPermissionPromptActive(ask: InternalPending): void {
+  if (!isHookPermissionAsk(ask)) return;
+  dashboardEventBus.publish({
+    type: 'session.update',
+    body: {
+      sessionId: ask.sessionId,
+      patch: { permissionPromptActive: hasPendingHookPermissionAsk(ask.larkAppId, ask.sessionId) },
+    },
+  });
+}
 
 /** Injected durable store (codex P1-4: no global-dataDir reads from the broker).
  *  Wired once at daemon bootstrap via setAskPersistStore; null → persistence is
@@ -523,6 +545,7 @@ function registerAskInternal(input: CreateAskInput, hostManaged: boolean, signal
     };
     if (!hostManaged) armAskTimeout(ask, input.timeoutMs, createdAt);
     pending.set(askId, ask);
+    publishPermissionPromptActive(ask);
     attachWaiter(ask, resolve, signal);
     // Persist ONLY durable asks: resumable origins (codex P1-4), never native
     // gateway asks. A restart before the card lands still leaves a resumable record;
@@ -1636,6 +1659,9 @@ export function restorePersistedAsks(now: number = Date.now(), larkAppId?: strin
       legacyUnscopedChatText,
     };
     pending.set(p.askId, ask);
+    // A reconnecting dashboard may already have cached this session as false.
+    // Publish the restored pending edge too; a restored settled stash is not pending now.
+    if (!ask.settled) publishPermissionPromptActive(ask);
     // Re-arm the absolute handoff-expiry reaper for a restored stash (codex
     // P1-4): a SECOND restart before the hook claims must still reap memory +
     // disk at the ORIGINAL answeredAt + retention, not restart the clock.
@@ -1719,6 +1745,7 @@ function abandonUnclaimedHookAsk(askId: string): void {
   clearTimeout(ask.handoffExpiryHandle);
   clearTimeout(ask.reclaimHandle);
   pending.delete(askId);
+  publishPermissionPromptActive(ask);
   persistStore?.remove(ask.askKey);
   logger.info?.(
     `ask-broker: no hook re-attached to dormant ask ${askId} within ${Math.round(hookReclaimGraceMs / 1000)}s — ` +
@@ -1799,6 +1826,7 @@ function settle(askId: string, result: AskResult): void {
     ask.answeredResult = result;
     ask.terminalResult = result;
     clearTimeout(ask.timeoutHandle);
+    publishPermissionPromptActive(ask);
     persistFromInternal(ask); // re-persist WITH answeredResult + answeredAt (kept until claimed)
     // Arm the absolute handoff-expiry timer (codex P1-4): if the reconnecting
     // hook never claims this stash (CLI gone for good), reap memory + disk
@@ -1817,6 +1845,7 @@ function settle(askId: string, result: AskResult): void {
   // Terminal non-answers must replay directly instead of reattaching a waiter.
   // The answered-stash branch above keeps dormant until its answer is claimed.
   ask.dormant = false;
+  publishPermissionPromptActive(ask);
   clearTimeout(ask.timeoutHandle);
   clearTimeout(ask.reclaimHandle);
   // The durable record's job is done the moment the ask leaves the pending

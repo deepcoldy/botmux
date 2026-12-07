@@ -1,9 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { buildReplyCardFooter, buildReplyCardFooterElements, buildCanonicalFinalReplyCard, buildMarkdownCard, cardUsageRuntimeSegment, type CardUsageSnapshot } from '../src/im/lark/md-card.js';
+import { buildReplyCardFooter, buildReplyCardFooterElements, buildCanonicalFinalReplyCard, buildMarkdownCard, cardUsageFooterSegment, cardUsageRuntimeSegment, type CardUsageSnapshot } from '../src/im/lark/md-card.js';
 import { normalizeReplyCardRenderSnapshot } from '../src/cli/reply-card-render-normalize.js';
 import { measureReplyTiming } from '../src/services/reply-card-render.js';
 import { normalizeCardUsageSnapshot } from '../src/cli/card-usage-normalize.js';
 import { REPLY_FOOTER_KEYS } from '../src/services/reply-footer.js';
+import { t } from '../src/i18n/index.js';
 
 const facts: CardUsageSnapshot = {
   context: { usedTokens: 100, windowTokens: 1000 }, tokens: { in: 10, out: 20 },
@@ -12,6 +13,47 @@ const facts: CardUsageSnapshot = {
 const opts = { brand: 'SIGNATURE', recipientOpenIds: ['ou_test'], executionDurationMs: 5000, waitingDurationMs: 1000, locale: 'en' as const };
 
 describe('reply footer display policy', () => {
+  it.each(['selected', 'last-execution'] as const)('hides only the %s qualifier across locales and model labels, including serialized retries', source => {
+    for (const locale of ['zh', 'en'] as const) for (const mapped of [false, true]) {
+      const usage: CardUsageSnapshot = { ...facts, reasoningEffortSource: source,
+        ...(mapped ? { modelDisplayName: 'Friendly Model', modelDisplayNameModel: facts.model } : {}) };
+      const original = structuredClone(usage);
+      const suffix = t(source === 'selected' ? 'card.usage.effort_selected' : 'card.usage.effort_last_execution',
+        { effort: '' }, locale).trim();
+      const shown = buildReplyCardFooter({ ...opts, locale, usage });
+      expect(shown?.content).toContain(suffix);
+      const presentation = { footerPreferences: { replyFooterEffortSource: false } };
+      const snapshot = normalizeReplyCardRenderSnapshot(JSON.parse(JSON.stringify({ usage, ...presentation })))!;
+      expect(snapshot.footerPreferences.replyFooterEffortSource).toBe(false);
+      const hidden = buildReplyCardFooter({ ...opts, locale, usage: snapshot.usage, presentation: snapshot });
+      expect(hidden?.content).not.toContain(suffix);
+      expect(hidden?.content).toContain(mapped ? 'Friendly' : facts.model!);
+      expect(hidden?.content?.toLowerCase()).toContain('medium');
+      expect(hidden?.content).toContain('SIGNATURE');
+      expect(hidden?.content).toContain(cardUsageFooterSegment(usage, locale)!);
+      expect(hidden?.content).toContain('ou_test');
+      if (!mapped) expect(hidden?.content).toContain('Max');
+      const restored = buildReplyCardFooter({ ...opts, locale, usage, presentation: { footerPreferences: { replyFooterEffortSource: true } } });
+      expect(restored).toEqual(shown);
+      expect(usage).toEqual(original);
+      expect(snapshot.usage.reasoningEffortSource).toBe(source);
+      for (const card of [
+        buildCanonicalFinalReplyCard({ markdown: 'BODY', ...opts, locale, usage, presentation }),
+        buildMarkdownCard('BODY', 'ou_test', 'SIGNATURE', locale, undefined, 'filesystem', usage, presentation),
+      ]) {
+        expect(card).toContain('BODY');
+        expect(card).not.toContain(suffix);
+        expect(card.toLowerCase()).toContain('medium');
+      }
+    }
+  });
+
+  it('does not invent an effort or leave source-only parentheses', () => {
+    const usage: CardUsageSnapshot = { ...facts, reasoningEffort: undefined, reasoningEffortSource: 'selected' };
+    expect(cardUsageRuntimeSegment(usage, 'zh', { showEffortSource: false })).toEqual(cardUsageRuntimeSegment(usage, 'zh'));
+    expect(cardUsageRuntimeSegment({ ...usage, model: undefined }, 'zh', { showEffortSource: false })).toBeNull();
+  });
+
   it('master off removes every footer block and its divider, preserving body and runtime facts', () => {
     const usage = facts;
     const presentation = { footerPreferences: { replyFooterEnabled: false } };

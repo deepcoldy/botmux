@@ -123,6 +123,45 @@ describe('botmux ask — CLI boundary', () => {
     }
   });
 
+  it.each([['ask', '--help'], ['ask', 'buttons', '--help'], ['ask', '-h'], ['interaction-context', '--help']].map(args => ({ args })))(
+    'help needs neither a live daemon nor a managed session: $args', async ({ args }) => {
+      const dataDir = mkdtempSync(join(tmpdir(), 'botmux-help-'));
+      tempDirs.push(dataDir);
+      const result = await runAsk(dataDir, args, {
+        BOTMUX_SESSION_ID: undefined, BOTMUX_CHAT_ID: undefined, BOTMUX_LARK_APP_ID: undefined,
+      });
+      expect(result.status).toBe(0);
+      expect(result.stdout.length).toBeGreaterThan(0);
+      expect(result.stderr).toBe('');
+    },
+  );
+
+  it('help inside a managed session never posts a card', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-ask-help-session-'));
+    tempDirs.push(dataDir);
+    const posts: string[] = [];
+    const server = createServer((req, res) => {
+      if (req.method === 'POST') posts.push(req.url ?? '');
+      req.resume();
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ kind: 'answered', answers: [['yes']], by: 'ou_test', comment: null }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const registryDir = join(dataDir, 'dashboard-daemons');
+      mkdirSync(registryDir, { recursive: true });
+      writeFileSync(join(registryDir, 'cli_test.json'), JSON.stringify({
+        larkAppId: 'cli_test', ipcPort: (server.address() as AddressInfo).port, lastHeartbeat: Date.now(),
+      }));
+      const result = await runAsk(dataDir, ['ask', 'buttons', '--options', 'yes,no', '继续吗？', '--help']);
+      expect(result.status).toBe(0);
+      expect(result.stdout.length).toBeGreaterThan(0);
+      expect(posts).toEqual([]);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
+    }
+  });
+
   it.each([false, true])('no-deadline CLI uses versioned admission and never downgrades on an old daemon (old: %s)', async oldDaemon => {
     const dataDir = mkdtempSync(join(tmpdir(), 'botmux-ask-no-deadline-'));
     tempDirs.push(dataDir);

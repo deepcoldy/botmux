@@ -6,7 +6,8 @@
  * - tmux is required (PTY 退役): when it's GENUINELY ABSENT and a bot wants the
  *   tmux backend, cli.ts hard-fails `start`/`restart` (non-zero exit, no pm2
  *   spawn) — see shouldHardFailStartupForMissingTmux. A present-but-broken tmux
- *   degrades gracefully via the per-session worker gate instead.
+ *   degrades gracefully via the per-session worker gate instead. It is only
+ *   probed/installed when a configured bot resolves to the tmux backend.
  * - fonts are nice-to-have: failures only print a warning.
  * - herdr is on-demand: only runs when at least one bot in bots.json has
  *   `backendType: 'herdr'`. Avoids dragging an extra binary onto every host.
@@ -72,6 +73,29 @@ export function shouldHardFailStartupForMissingTmux(opts: {
   if (opts.tmuxInstalled) return false;
   if (opts.tmuxBinaryPresent) return false;
   return opts.anyBotWantsTmux;
+}
+
+/**
+ * Whether the startup dependency bootstrap must probe (and possibly install)
+ * tmux. Demand comes from two independent sources:
+ *  1. the current bots.json resolution (`botBackends`, same mapping the hard-fail
+ *     gate uses);
+ *  2. active persisted sessions stamped `backendType: 'tmux'`. Restart recovery
+ *     honors the stamp written at spawn (`getSessionPersistentBackendType`
+ *     precedence: `session.backendType` survives restart even when the bot's
+ *     current config moved to pty/hc), so a fleet with no tmux-configured bot
+ *     can still have tmux sessions that cold-resume on the next message.
+ * `activeSessionBackends === null` means the session store could not be read;
+ * keep the historical always-probe posture in that case (the probe itself is
+ * non-fatal when tmux is present and the hard-fail gate still decides).
+ */
+export function resolveTmuxRequired(
+  botBackends: readonly (string | undefined)[],
+  activeSessionBackends: readonly (string | undefined)[] | null,
+): boolean {
+  if (botBackends.some(backend => backend === 'tmux')) return true;
+  if (activeSessionBackends === null) return true;
+  return activeSessionBackends.some(backend => backend === 'tmux');
 }
 
 /**
@@ -148,17 +172,24 @@ function anyBotWantsHc(defaultBackend: string | undefined = process.env.BACKEND_
   return readBotsJsonRaw().some(bot => !!bot && typeof bot === 'object' && (bot.backendType ?? defaultBackend) === 'hc');
 }
 
-export async function ensureDependencies(): Promise<DependenciesReport> {
+export async function ensureDependencies(options: { tmuxRequired?: boolean } = {}): Promise<DependenciesReport> {
   const platform = detectPlatform();
 
-  // tmux: REQUIRED (PTY 退役). PTY is no longer an automatic fallback, so a
-  // host without functional tmux can't start sessions unless the operator
-  // explicitly opts into the PTY escape hatch (BACKEND_TYPE=pty). Surface this
-  // loudly instead of pretending "常规对话不受影响" — that was true under the
-  // old silent-fallback behavior and is now misleading.
-  const tmux = await ensureTmux(platform);
+  // tmux: REQUIRED (PTY 退役) for bots on the tmux backend. PTY is no longer an
+  // automatic fallback, so a host without functional tmux can't start those
+  // sessions unless the operator explicitly opts into the PTY escape hatch
+  // (BACKEND_TYPE=pty). Surface this loudly instead of pretending
+  // "常规对话不受影响" — that was true under the old silent-fallback behavior
+  // and is now misleading. A fleet with no tmux-backend bot neither probes nor
+  // installs it.
+  const tmuxRequired = options.tmuxRequired !== false;
+  const tmux: TmuxResult = tmuxRequired
+    ? await ensureTmux(platform)
+    : { installed: false, freshInstall: false, reason: 'not required by configured backends' };
   const ptyOptIn = (process.env.BACKEND_TYPE ?? '').toLowerCase() === 'pty';
-  if (tmux.installed) {
+  if (!tmuxRequired) {
+    // Nothing to report: no configured bot uses the tmux backend.
+  } else if (tmux.installed) {
     if (!tmux.freshInstall) console.log(`✓ tmux ${tmux.version} (existing)`);
     // Advisory only: a tmux that passed the functional probe keeps working.
     const advice = tmuxRecommendationWarning(tmux.version, getDefaultLocale());

@@ -56,6 +56,35 @@ export function restartErrorMessage(body: any, status: number, translate: typeof
   return `${translate('sessions.restartFailed')}: ${reason}`;
 }
 
+export interface SessionRowTokenUsage {
+  in?: number | null;
+  out?: number | null;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheCreateTokens?: number;
+  turns?: number;
+  model?: string;
+}
+
+export interface SessionRowContextUsage {
+  usedTokens: number;
+  windowTokens: number | null;
+  percentUsed?: number;
+  compactions: number | null;
+  measuredAt: number;
+  source: string;
+}
+
+export interface SessionRowUsageDisplay {
+  tokenInText: string;
+  tokenOutText: string;
+  contextPercentText: string | null;
+  creditsText: string | null;
+  summaryText: string | null;
+  isRatioOrCreditsOnly: boolean;
+}
+
 export function tokenCount(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
@@ -63,6 +92,67 @@ export function tokenCount(value: unknown): number | null {
 export function formatTokenCount(value: unknown): string {
   const n = tokenCount(value);
   return n === null ? '-' : n.toLocaleString('en-US');
+}
+
+export function formatContextPercentUsed(value: unknown): string | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 100) return null;
+  return `ctx ${Math.round(value)}%`;
+}
+
+export function formatCredits(value: unknown): string | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null;
+  const formatted = value.toFixed(2);
+  return Number(formatted) > 0 ? `${formatted} credits` : null;
+}
+
+export function formatSessionRowUsage(
+  row: {
+    tokenUsage?: SessionRowTokenUsage | null;
+    contextUsage?: Partial<SessionRowContextUsage> | null;
+    credits?: unknown;
+  } | null | undefined,
+): SessionRowUsageDisplay {
+  const inCount = tokenCount(row?.tokenUsage?.in);
+  const outCount = tokenCount(row?.tokenUsage?.out);
+  const contextPercentText = formatContextPercentUsed(row?.contextUsage?.percentUsed);
+  const creditsText = formatCredits(row?.credits);
+
+  const hasPositiveTokens = (inCount !== null && inCount > 0) || (outCount !== null && outCount > 0);
+  const hasAnyTokenCount = inCount !== null || outCount !== null;
+  const hasRatioOrCredits = contextPercentText !== null || creditsText !== null;
+  const isRatioOrCreditsOnly = !hasPositiveTokens && hasRatioOrCredits;
+
+  if (isRatioOrCreditsOnly) {
+    const parts = [contextPercentText, creditsText].filter((part): part is string => part !== null);
+    return {
+      tokenInText: contextPercentText ?? '-',
+      tokenOutText: creditsText ?? '-',
+      contextPercentText,
+      creditsText,
+      summaryText: parts.length > 0 ? parts.join(' · ') : null,
+      isRatioOrCreditsOnly: true,
+    };
+  }
+
+  const tokenInText = formatTokenCount(inCount);
+  const baseTokenOutText = formatTokenCount(outCount);
+  const tokenOutText = creditsText
+    ? (outCount !== null ? `${baseTokenOutText} · ${creditsText}` : creditsText)
+    : baseTokenOutText;
+  const summaryParts = hasAnyTokenCount
+    ? [`${tokenInText} / ${baseTokenOutText}`, contextPercentText, creditsText].filter(
+      (part): part is string => part !== null,
+    )
+    : [];
+
+  return {
+    tokenInText,
+    tokenOutText,
+    contextPercentText,
+    creditsText,
+    summaryText: summaryParts.length > 0 ? summaryParts.join(' · ') : null,
+    isRatioOrCreditsOnly: false,
+  };
 }
 
 export interface SessionExchangePreview {

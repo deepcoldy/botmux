@@ -20,7 +20,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 
-import { createOpenCode2Adapter } from '../src/adapters/cli/opencode2.js';
+import { createOpenCode2Adapter, resolveOpenCode2ResumeSessionId } from '../src/adapters/cli/opencode2.js';
 import { detectOpenCodeSubmit, snapPartBaseline } from '../src/adapters/cli/opencode.js';
 import { opencodeDbPath } from '../src/services/opencode-paths.js';
 import type { PtyHandle } from '../src/adapters/cli/types.js';
@@ -100,6 +100,35 @@ afterEach(() => {
   if (savedXdg === undefined) delete process.env.XDG_DATA_HOME;
   else process.env.XDG_DATA_HOME = savedXdg;
   rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+describe('resolveOpenCode2ResumeSessionId', () => {
+  function seedTextTarget(): void {
+    const db = openDb();
+    seedSession(db, { id: 'ses_bytext' });
+    seedUserPart(db, 'ses_bytext', `<session_id>${BOTMUX_SESSION_ID}</session_id>\n\nresume me`, 1000);
+    db.close();
+  }
+
+  it('prefers a valid persisted native id over the text lookup', () => {
+    seedTextTarget();
+    expect(resolveOpenCode2ResumeSessionId(BOTMUX_SESSION_ID, 'ses_persisted')).toBe('ses_persisted');
+  });
+
+  it('falls back to the text lookup for a malformed persisted id', () => {
+    seedTextTarget();
+    expect(resolveOpenCode2ResumeSessionId(BOTMUX_SESSION_ID, 'not-a-native-id')).toBe('ses_bytext');
+  });
+
+  it('resolves the text-marked native session when no id was persisted', () => {
+    seedTextTarget();
+    expect(resolveOpenCode2ResumeSessionId(BOTMUX_SESSION_ID, undefined)).toBe('ses_bytext');
+  });
+
+  it('returns undefined when neither source has a target', () => {
+    openDb().close();
+    expect(resolveOpenCode2ResumeSessionId(BOTMUX_SESSION_ID, undefined)).toBeUndefined();
+  });
 });
 
 describe('opencode2 buildArgs resume', () => {

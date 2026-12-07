@@ -1808,6 +1808,10 @@ tr[data-chat]:hover { background: var(--surface-muted); cursor: pointer; }
   text-align: center;
   font-variant-numeric: tabular-nums;
 }
+.token-cell-ratio,
+.token-cell-credits {
+  white-space: nowrap;
+}
 .session-location-cell {
   max-width: 220px;
   overflow: hidden;

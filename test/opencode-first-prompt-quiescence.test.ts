@@ -8,12 +8,16 @@ import { createOpenCode2Adapter } from '../src/adapters/cli/opencode2.js';
 // 不超过它就等于没有加长。
 const DETECTOR_DEFAULT_QUIESCENCE_MS = 2_000;
 describe('OpenCode first-prompt quiescence', () => {
-  it.each([
-    ['v1', createOpenCodeAdapter],
-    ['v2', createOpenCode2Adapter],
-  ])('%s adapter has no ready pattern, so it waits for output to go quiet before the first paste', (_label, create) => {
-    const cli = create('/bin/true');
+  it('v1 keeps its upstream quiescence behavior', () => {
+    const cli = createOpenCodeAdapter('/bin/true');
     expect(cli.readyPattern).toBeUndefined();
+    expect(cli.firstPromptQuiescenceMs).toBeGreaterThan(DETECTOR_DEFAULT_QUIESCENCE_MS);
+  });
+  it('v2 waits for the real Composer footer rather than the soft timeout', () => {
+    const cli = createOpenCode2Adapter('/bin/true');
+    expect(cli.readyPattern?.test('shift+tab agents  ctrl+p commands')).toBe(true);
+    expect(cli.readyPattern?.test('Loading OpenCode…')).toBe(false);
+    expect(cli.deferFirstPromptTimeoutUntilReady).toBe(true);
     expect(cli.firstPromptQuiescenceMs).toBeGreaterThan(DETECTOR_DEFAULT_QUIESCENCE_MS);
   });
 });

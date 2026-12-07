@@ -30,6 +30,7 @@ export interface TurnReplyCardPresentation {
   /** 旁路提取的话题内任务步骤与子话题/原生子会话进度（已通过开关与阈值门控）。 */
   taskProgress?: SessionTaskProgressSnapshot;
   showModelInfo?: boolean;
+  showEffortSource?: boolean;
   /** An unconnected `botmux send` process may retain the last host-rendered Ask
    *  footer instead of dropping its live-only owner hint. Recovery never opts in. */
   preserveStoredAskFooter?: boolean;
@@ -387,7 +388,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     ? cardUsageFooterSegment(record.usage, presentation.locale, 'streaming') : null;
   // Final cards already carry their frozen runtime identity in the footer.
   const runtime = !record.finalCard && presentation.showModelInfo !== false && record.usage
-    ? cardUsageRuntimeSegment(record.usage, presentation.locale) : null;
+    ? cardUsageRuntimeSegment(record.usage, presentation.locale, { showEffortSource: presentation.showEffortSource }) : null;
   const usageLine = [usage, runtime].filter(Boolean).join(' · ');
   if (usageLine && !compactRuntime && !simpleFinal) card.body.elements.push({ tag: 'markdown', element_id: 'botmux_turn_usage', text_size: 'notation', content: usageLine });
   if (!terminal && !record.finalCard && ['working', 'waiting'].includes(record.phase) && presentation.canStop) {
@@ -519,14 +520,15 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
 
 export function replyCardPresentation(
   config: Pick<BotConfig, 'cotEnabled' | 'thinkingCardToolResult' | 'replyCardShowTools' | 'noCotChats'
-    | 'hiddenStreamingCardButtons' | 'replyFooterEnabled' | 'replyFooterModel'>,
+    | 'hiddenStreamingCardButtons' | 'replyFooterEnabled' | 'replyFooterModel' | 'replyFooterEffortSource'>,
   chatId: string,
-): Pick<TurnReplyCardPresentation, 'showProcess' | 'showTools' | 'showToolResults' | 'canStop' | 'showModelInfo'> {
+): Pick<TurnReplyCardPresentation, 'showProcess' | 'showTools' | 'showToolResults' | 'canStop' | 'showModelInfo' | 'showEffortSource'> {
   return {
     showProcess: config.cotEnabled !== false && !config.noCotChats?.includes(chatId),
     showTools: config.replyCardShowTools !== false,
     showToolResults: config.thinkingCardToolResult !== false,
     canStop: !config.hiddenStreamingCardButtons?.includes('stop'),
     showModelInfo: resolveReplyFooterPolicy(config).model,
+    showEffortSource: resolveReplyFooterPolicy(config).effortSource,
   };
 }
