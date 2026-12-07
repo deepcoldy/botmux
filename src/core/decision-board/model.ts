@@ -404,9 +404,9 @@ export function effectivePrimaryChat(links: readonly BoardLink[], primaryChat?: 
   return (primaryChat ? chats.find(l => l.ref === primaryChat) : undefined) ?? chats[0];
 }
 
-/** 没有群、也没写无群原因：list / show / 页面据此标「缺群」，提醒管家补。 */
+/** 没有群/话题、也没写无群原因：list / show / 页面据此标「缺群」，提醒管家补。 */
 export function itemMissingChat(item: Pick<BoardItem, 'noChatReason'>, links: readonly BoardLink[]): boolean {
-  return !links.some(l => l.kind === 'chat') && !item.noChatReason?.trim();
+  return !links.some(l => l.kind === 'chat' || l.kind === 'thread') && !item.noChatReason?.trim();
 }
 
 /** 单项详情页的路径入口；Dashboard 收到后 302 到 `/#/board/<app>/<seq>`。 */
@@ -640,7 +640,7 @@ const GUIDE_PRESET_ZH = `你是 owner 的管家，帮 owner 推进他交代的�
 - 每次开工先看 \`botmux board pending\`（owner 已提交、你还没标记执行的决定），再看 \`botmux board list\`。
 
 ## 接任务（owner 在管家群里交代事情时）
-- 每件要跟的事建一项，**必须带上这件事所在的飞书群**：\`botmux board add <标题> --key <去重键> --link chat=oc_… --link pr=owner/repo#12\`。
+- 每件要跟的事建一项，**必须带上这件事所在的飞书群或话题**：群级任务用 \`botmux board add <标题> --key <去重键> --link chat=oc_… --link pr=owner/repo#12\`；具体话题里的任务用 \`--link thread=oc_…/omt_…\`，任务状态只聚合这个话题内的会话。
   群名会自动查出来当标签；挂多个群（任务群 + 几个 PR 评审群）时第一个是主群，owner 在看板上点「进群」打开的就是它，要换用 \`--primary-chat oc_…\`。
   确实没有群（只有 issue、还没开工、你自己处理）：写明原因 \`--no-chat "<原因>"\`，看板上显示「无群：<原因>」。
   群查不到时会拒绝写入：先核对群 ID；确实要先写上，加 \`--allow-unverified-chat\`（看板上标「未核实」）。
@@ -713,7 +713,7 @@ const GUIDE_PRESET_EN = `You are the owner's steward. You push forward the devel
 - Every time you start, check \`botmux board pending\` (decisions the owner submitted that you have not marked handled), then \`botmux board list\`.
 
 ## Taking a task (when the owner asks for something in the steward chat)
-- Create one item per thing to track, and **always link the Feishu chat where the work happens**: \`botmux board add <title> --key <dedupe key> --link chat=oc_… --link pr=owner/repo#12\`.
+- Create one item per thing to track, and **always link its Feishu chat or topic**: use \`botmux board add <title> --key <dedupe key> --link chat=oc_… --link pr=owner/repo#12\` for group-level work, or \`--link thread=oc_…/omt_…\` for a specific topic so task state is aggregated only from that topic's sessions.
   The chat name is looked up and used as the label. With several chats (task chat plus PR review chats) the first one is the main chat, which the owner's "Open chat" button opens; change it with \`--primary-chat oc_…\`.
   If there really is no chat (only an issue, not started yet, or you handle it yourself), say why: \`--no-chat "<reason>"\`; the board shows "No chat: <reason>".
   A chat that cannot be found is rejected: check the chat ID first; to write it anyway, add \`--allow-unverified-chat\` (shown as "Unverified").
@@ -863,14 +863,16 @@ function stewardEntryFlowSection(locale: Locale, cfg?: StewardConfig): string {
   if (!hasDispatch && !hasWorker) return '';
   if (locale === 'en') {
     return `## Private-chat request entry (dispatch group and worker bot configured)
-- Requests the owner sends in this private chat are the entry point for new work: do not create the task topic in this DM. Start a topic in the dispatch group \`{{派活群}}\` (in a topic group, a top-level \`botmux send --chat-id {{派活群}} --top-level\` posts the first message and becomes the topic root), then hand the task to the worker bot \`{{接活bot}}\` in that topic. \`{{接活bot}}\` is the worker's App ID; when you @-mention it in the group topic, use its mention identity as seen by this app and verify it with \`botmux bots list\` in that group.
-- Create the board item as in "Taking a task" and link the dispatch chat with \`--link chat={{派活群}}\`. Report progress and the board link back to the owner in this DM; the unfinished-task card stays in this private chat.
+- Requests the owner sends in this private chat are the entry point for new work: do not create the task topic in this DM. First run \`botmux bots list --chat-id {{派活群}}\` and find the row whose \`larkAppId\` is \`{{接活bot}}\`; use that row's observer-scoped \`openId\` (\`ou_…\`) for \`--mention\`, never the \`cli_…\` App ID itself.
+- Send a top-level seed in the dispatch group with \`botmux send --chat-id {{派活群}} --top-level "<request>"\`. Reply into the returned root message id (\`om_…\`) with \`botmux send --into <om_…> --mention <ou_…:WorkerName> "<handoff>"\` to form the task topic and hand it to the worker. Then run \`botmux quoted <om_…>\` to read the native \`threadId\` (\`omt_…\`).
+- Create the board item with \`--key thread:<omt_…> --link thread={{派活群}}/<omt_…>\` so its title and task state stay bound to that exact topic. Only a group-level task that does not create a topic uses \`--link chat={{派活群}}\`. Report progress and the board link back to the owner in this DM; the unfinished-task card stays in this private chat.
 - To mention the owner, use \`{{owner}}\` (the owner open_id as seen by this bot).
 - If a value remains a literal \`{{...}}\` or is reported as unset, the entry configuration is incomplete: do not guess IDs; ask the owner to set the dispatch group and worker bot in the Dashboard steward section.`;
   }
   return `## 私聊需求入口（已配置派活群和接活 bot）
-- owner 在和你的私聊里直接提的需求是新任务入口：不要把任务话题建在这个私聊里；到派活群 \`{{派活群}}\` 建话题（话题群里用 \`botmux send --chat-id {{派活群}} --top-level\` 发首条，即新话题根），再在话题里把任务交给接活 bot \`{{接活bot}}\`。\`{{接活bot}}\` 是接活 bot 的 App ID；在群话题里 @ 它时用本 app 视角下的 @ 身份，可在该群的会话里用 \`botmux bots list\` 核对。
-- 按下面「接任务」的规则建看板项，并用 \`--link chat={{派活群}}\` 挂上派活群；进展和看板链接回到这个私聊向 owner 回执，未完成任务卡片仍常驻本私聊。
+- owner 在和你的私聊里直接提的需求是新任务入口：不要把任务话题建在这个私聊里。先运行 \`botmux bots list --chat-id {{派活群}}\`，找到 \`larkAppId\` 为 \`{{接活bot}}\` 的那一行；用这一行在本 app 视角下的 \`openId\`（\`ou_…\`）作为 \`--mention\` 的 @ 身份，不要把 \`cli_…\` App ID 直接传给 \`--mention\`。
+- 用 \`botmux send --chat-id {{派活群}} --top-level "<需求>"\` 在派活群发顶层种子消息；再用返回的话题根消息 id（\`om_…\`）执行 \`botmux send --into <om_…> --mention <ou_…:接活bot名字> "<交接内容>"\`，在话题里交接给接活 bot。随后用 \`botmux quoted <om_…>\` 读取原生 \`threadId\`（\`omt_…\`）。
+- 用 \`--key thread:<omt_…> --link thread={{派活群}}/<omt_…>\` 建看板项，让标题链接和任务状态都绑定到这个具体话题；只有不建话题的群级任务才用 \`--link chat={{派活群}}\`。进展和看板链接回到这个私聊向 owner 回执，未完成任务卡片仍常驻本私聊。
 - 需要 @ owner 时用 \`{{owner}}\`（本 bot 视角的 owner open_id）。
 - 某个值仍是字面 \`{{...}}\` 或被列为未设置变量时，说明入口配置不全：不要猜 ID，先请 owner 在 Dashboard 管家分组补全派活群和接活 bot。`;
 }

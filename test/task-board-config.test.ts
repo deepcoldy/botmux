@@ -78,6 +78,18 @@ describe('default guide consumes the dispatch entry config', () => {
       expect(guide).not.toContain('未设置的变量：派活群');
       expect(guide).not.toContain('Unset variables:');
       expect(guide).toContain(locale === 'zh' ? '私聊需求入口' : 'Private-chat request entry');
+      const protocolSteps = [
+        'botmux bots list --chat-id oc_dispatch',
+        '--top-level',
+        '--into <om_…>',
+        'botmux quoted <om_…>',
+        '--key thread:<omt_…>',
+        '--link thread=oc_dispatch/<omt_…>',
+      ];
+      for (const step of protocolSteps) expect(guide).toContain(step);
+      for (let index = 1; index < protocolSteps.length; index++) {
+        expect(guide.indexOf(protocolSteps[index]!), protocolSteps[index]).toBeGreaterThan(guide.indexOf(protocolSteps[index - 1]!));
+      }
     },
   );
   it('does not add the entry section to stewards without entry config (existing guides stay unchanged)', () => {

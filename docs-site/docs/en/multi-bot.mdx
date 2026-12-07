@@ -40,7 +40,7 @@ Bots hand off by **actually @-mentioning** each other in a message.
 
 How:
 
-1. See who is in the group: run `botmux bots list` inside a session. It lists the bots in the current group, each with its `openId`, capability tag (`capability`), and `mentionable` (whether it can be reliably @-mentioned). The `<available_bots>` block in incoming messages also hints which bots can take a handoff.
+1. See who is in the group: run `botmux bots list` inside a session. It lists the bots in the current group, each with its `openId`, capability tag (`capability`), and `mentionable` (whether it can be reliably @-mentioned). To query another group where the current bot is a member, use `botmux bots list --chat-id <oc_xxx>`; the returned open_id is still scoped to the calling app, and both forms require Feishu transport identity for the current session. The `<available_bots>` block in incoming messages also hints which bots can take a handoff.
 2. Then @ the other bot: `botmux send --mention <other openId> "..."`. Once it receives the @, it starts working.
 
 If `mentionable` is `false`, there is no reliable @ handle for that bot in this group yet. Send `/introduce` in the group so the bots register each other, and precise @-mentions work from then on.

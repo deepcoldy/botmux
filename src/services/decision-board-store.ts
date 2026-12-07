@@ -1360,7 +1360,7 @@ export class DecisionBoardStore {
 
   // ─── 子任务提醒 ────────────────────────────────────────────────────────────────
 
-  /** 没结束、且关联了这些群之一的事项（含已提醒过的 key）。 */
+  /** 没结束、且关联了这些群之一的事项（chat 关联，或 thread 所属 chat；含已提醒过的 key）。 */
   itemsForChats(appId: string, chatIds: readonly string[]):
     Array<{ item: BoardItem; links: BoardLink[]; taskNotified: string[] }> {
     if (chatIds.length === 0) return [];
@@ -1371,7 +1371,9 @@ export class DecisionBoardStore {
       const item = rowToItem(row);
       if (isEndedState(item.state)) continue;
       const links = this.links(appId, item.seq);
-      const hit = (item.primaryChat && wanted.has(item.primaryChat)) || links.some(l => l.kind === 'chat' && wanted.has(l.ref));
+      const hit = (item.primaryChat && wanted.has(item.primaryChat)) || links.some(l =>
+        (l.kind === 'chat' && wanted.has(l.ref))
+        || (l.kind === 'thread' && wanted.has(l.ref.split('/')[0]!)));
       if (hit) out.push({ item, links, taskNotified: keyListFromJson(row.task_notified) });
     }
     return out;
