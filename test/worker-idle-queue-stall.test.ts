@@ -921,6 +921,75 @@ describe('held bot→bot input at the real worker drain', () => {
     expect(h.activeTurnAuthority.snapshot()?.turnId).toBe('old-attribution');
   });
 
+  // A foreign bot's message whose first line was @steer: the daemon let it into
+  // the running turn, so a held bot input ahead of it must not keep it back.
+  const steeredBot = (turnId = 'om_steer') => ({
+    turnId, content: 'stop now', steeredBotInput: true as const, trustedCaller: peerBot,
+  });
+
+  it.each(['codex', 'claude-code'])('%s: lets a bot @steer input past held bot inputs into the running turn', async cli => {
+    const h = harness(cli);
+    const held = [heldBot('om_b1'), heldBot('om_b2')];
+    const steer = steeredBot();
+    h.isPromptReady = false;
+    h.pendingMessages = [...held, steer];
+    h.freshnessInputQueue = { takeNormal: vi.fn(() => {
+      expect(h.pendingMessages[0]).toBe(steer);
+      h.pendingMessages.shift();
+      return undefined;
+    }) };
+    await h.flushPending();
+    expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
+    expect(h.pendingMessages).toEqual(held);
+  });
+
+  it('lets a human ahead of a bot @steer input go first, then the steer, keeping the held bots in order', async () => {
+    const h = harness('claude-code');
+    const human = { turnId: 'om_human', content: 'correction',
+      trustedCaller: { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const } };
+    const held = [heldBot('om_b1'), heldBot('om_b2')];
+    h.isPromptReady = false;
+    h.pendingMessages = [held[0], human, held[1], steeredBot()];
+    const written: string[] = [];
+    h.freshnessInputQueue = { takeNormal: vi.fn(() => { written.push(h.pendingMessages[0].turnId); h.pendingMessages.shift(); return undefined; }) };
+    await h.flushPending();
+    await h.flushPending();
+    expect(written).toEqual(['om_human', 'om_steer']);
+    expect(h.pendingMessages).toEqual(held);
+  });
+
+  it('keeps a bot @steer input behind held bots where it could not enter the turn', async () => {
+    const isolated = harness('claude-code');
+    isolated.crossPrincipalIsolationOn = () => true;
+    // A Codex RPC native turn takes only a human steer (hybridRpcInputMaySteer).
+    const rpc = harness('codex');
+    rpc.codexRpcEngine = {};
+    rpc.hybridRpcTurnBlocksAdministrativeInput = () => false;
+    for (const h of [isolated, rpc]) {
+      h.isPromptReady = false;
+      h.pendingMessages = [heldBot(), steeredBot()];
+      h.freshnessInputQueue = { takeNormal: vi.fn() };
+      await h.flushPending();
+      expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+      expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_bot', 'om_steer']);
+    }
+  });
+
+  it('keeps a bot input without the @steer marker, or one the daemon held, behind held bot inputs', async () => {
+    for (const late of [
+      { turnId: 'om_plain', content: 'plain', trustedCaller: peerBot },
+      { ...heldBot('om_late'), steeredBotInput: true as const },
+    ]) {
+      const h = harness('claude-code');
+      h.isPromptReady = false;
+      h.pendingMessages = [heldBot(), late];
+      h.freshnessInputQueue = { takeNormal: vi.fn() };
+      await h.flushPending();
+      expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+      expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_bot', late.turnId]);
+    }
+  });
+
   it('keeps the principal gate when cross-principal isolation is on', async () => {
     const h = harness('claude-code');
     h.crossPrincipalIsolationOn = () => true;
@@ -1110,6 +1179,24 @@ describe('held bot→bot input at the real worker drain', () => {
     // A group serial bot input or workflow handoff is no held bot input: as on master.
     const serial = [serialGroupBot(), human];
     expect(promoteInteractiveInputPastSchedules(serial, () => true, () => true)).toBe(false);
+    // A bot @steer input passes only a bot-only prefix, through the bot gate, and never a schedule.
+    const steer = { turnId: 'om_steer', content: 'stop now', steeredBotInput: true as const,
+      trustedCaller: { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app', senderType: 'bot' as const } };
+    for (const prefix of [[heldBot(), schedule], [schedule, heldBot()], [schedule]]) {
+      const pending = [...prefix, steer];
+      expect(promoteInteractiveInputPastSchedules(pending, () => true, () => true, true)).toBe(false);
+      expect(pending).toEqual([...prefix, steer]);
+    }
+    const blocked = [heldBot(), steer];
+    expect(promoteInteractiveInputPastSchedules(blocked, scheduleGate, () => false, true)).toBe(false);
+    const steerPast = [heldBot('om_b1'), steer];
+    expect(promoteInteractiveInputPastSchedules(steerPast, scheduleGate, botGate, true)).toBe(true);
+    expect(steerPast.map(x => x.turnId)).toEqual(['om_steer', 'om_b1']);
+    // Only when the caller lets steered bots join, and only for a bot caller.
+    expect(promoteInteractiveInputPastSchedules([heldBot(), steer], scheduleGate, botGate)).toBe(false);
+    expect(promoteInteractiveInputPastSchedules([heldBot(), steer], () => true)).toBe(false);
+    const { trustedCaller: _caller, ...callerless } = steer;
+    expect(promoteInteractiveInputPastSchedules([heldBot(), callerless], scheduleGate, botGate, true)).toBe(false);
   });
 });
 

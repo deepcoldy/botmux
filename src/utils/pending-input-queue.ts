@@ -18,6 +18,10 @@ export interface PendingCliInput {
    *  group serial input or workflow handoff): it waits for the visible turn
    *  boundary rather than for the CLI to go idle (isHeldBotInput). */
   foreignBotInput?: true;
+  /** Set by the daemon only for a foreign bot's message that opened with
+   *  `@steer`, so the bot→bot Queue rule let it into the running turn: like a
+   *  human's follow-up it may pass held bot inputs (promoteInteractiveInputPastSchedules). */
+  steeredBotInput?: true;
   content: string;
   /** Refreshed catalog parked for the TraeX RPC write edge; folded into
    *  `content` if the item is written through a plain-text transport instead. */
@@ -484,6 +488,7 @@ function promoteInteractiveInputPastPrefix(
   mayControlActiveTurn: (input: PendingCliInput) => boolean,
   isBlockedSchedule: (item: PendingCliInput) => boolean,
   requireSerialSchedule = true,
+  admitsSteeredBot: () => boolean = () => false,
 ): boolean {
   let index = 0;
   while (index < pending.length) {
@@ -496,7 +501,8 @@ function promoteInteractiveInputPastPrefix(
   }
   if (index === 0 || index === pending.length) return false;
   const input = pending[index]!;
-  if (input.trustedCaller?.senderType !== 'user' || input.trustedCaller.source !== undefined
+  const steeredBot = input.steeredBotInput === true && input.trustedCaller?.senderType === 'bot' && admitsSteeredBot();
+  if ((input.trustedCaller?.senderType !== 'user' && !steeredBot) || input.trustedCaller?.source !== undefined
     || input.queueAfterActiveTurn || input.dispatchAttempt !== undefined
     || input.durablePrimaryInbox || input.codexAppDispatchId || input.queuedActivationToken
     || input.vcMeetingImTurnOrigin || input.taskContinuation || input.noReplay
@@ -559,11 +565,15 @@ export function heldBotInputAllowsTypeAhead(
  * the daemon holds must not keep back a human's live follow-up. A prefix that
  * holds any schedule keeps the schedule's principal gate (`mayControlActiveTurn`);
  * a prefix of only bot inputs uses `mayJoinPastHeldBots`, the gate the human
- * would have met without them. The prefix keeps its own order. */
+ * would have met without them. With `steeredBotsMayJoin`, a foreign bot's
+ * `@steer` message (`steeredBotInput`) may pass a prefix of only bot inputs the
+ * same way, since `@steer` is how a bot asks into the running turn; it never
+ * passes a schedule. The prefix keeps its own order. */
 export function promoteInteractiveInputPastSchedules(
   pending: PendingCliInput[],
   mayControlActiveTurn: (input: PendingCliInput) => boolean,
   mayJoinPastHeldBots?: (input: PendingCliInput) => boolean,
+  steeredBotsMayJoin = false,
 ): boolean {
   let prefixHasSchedule = false;
   return promoteInteractiveInputPastPrefix(pending,
@@ -574,7 +584,9 @@ export function promoteInteractiveInputPastSchedules(
         return true;
       }
       return !!mayJoinPastHeldBots && isHeldBotInput(item);
-    });
+    },
+    true,
+    () => steeredBotsMayJoin && !!mayJoinPastHeldBots && !prefixHasSchedule);
 }
 
 /** A quota hold applies only to automatic ticks, not to an owner's urgent input.
