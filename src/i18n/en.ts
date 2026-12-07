@@ -2894,6 +2894,8 @@ export const messages: Record<string, string> = {
   'settings.openTerminalInFeishuHelp': 'Terminal links open in the Feishu in-app webview by default.',
   'settings.taskProgressInCard': 'Show task & sub-session progress in cards',
   'settings.taskProgressInCardHelp': 'Off by default. Side-channel reads CLI step plans and child topic/subagent status into streaming and unified reply cards.',
+  'settings.botToBotSerialInput': 'Serialize bot-to-bot messages',
+  'settings.botToBotSerialInputHelp': 'Enabled by default. When on, messages from other bots (on this machine or elsewhere) are entered only after this bot finishes its current turn, so a running task is not interrupted mid-flight; only a message whose first semantic line explicitly carries @steer cuts in. When off, other bots are treated like people: on CLIs that accept input while busy (such as Claude Code, Codex, Codex App and Remote Runner), their messages can be inserted directly into the current turn. Takes effect immediately; no restart needed.',
   'settings.enableLocalCliOpen': 'Enable native CLI opening',
   'settings.enableLocalCliOpenHelp': 'Off by default and available only when the daemon runs on macOS. Attach mode enters the same CLI in current tmux / Herdr / ZMX sessions; a ZMX local attach uses the native terminal while Lark remains a plain-text stream. Resume mode starts a separate CLI resume process and may stop Feishu from following the session.',
   'settings.localCliOpenMode': 'Native CLI open mode',
@@ -3075,6 +3077,11 @@ export const messages: Record<string, string> = {
 
   // Scheduler announcements
   'decisionBoard.batch_banner': '📥 Decision board: received {count} decision(s) (batch #{id}); the steward is on it',
+  'decisionBoard.steps.progress': 'Steps {done}/{total}',
+  'decisionBoard.steps.current': '{summary} · Current: {label}',
+  'decisionBoard.steps.currentBlocked': '{summary} · Blocked: {label}',
+  'decisionBoard.steps.allDone': '{summary} · All complete',
+  'decisionBoard.steps.allFinished': '{summary} · All finished',
   'scheduler.task_started': '🕐 Scheduled task “{name}” started',
   'scheduler.task_triggered_target_chat': '🕐 Scheduled task “{name}” triggered in the target chat\nOpen target chat: {link}',
   'scheduler.task_triggered_target_thread': '🕐 Scheduled task “{name}” triggered in the target topic\nOpen target topic: {link}',

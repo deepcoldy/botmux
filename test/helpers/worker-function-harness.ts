@@ -33,7 +33,7 @@ import { isCriticalInterruptKey } from '../../src/adapters/backend/critical-cont
 import { removeTakenUnsentInputs } from '../../src/services/unsent-input-journal.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync, watch as fsWatch } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import {
@@ -88,7 +88,8 @@ import { isStructuredNoticeProtocolMessage } from '../../src/services/structured
 import { rewindableErrorCode, transcriptTurnFailedWithoutOutput } from '../../src/core/failed-turn-rewind.js';
 import { pruneRewindBackupsBeside, registerRewindBackup, rewindBackupDirForSession } from '../../src/core/rewind-backup-retention.js';
 import { readTraexCatalogWithRetry } from '../../src/services/traex-model-catalog-retry.js';
-import { traexAutoModelPolicyKey } from '../../src/services/traex-auto-model.js';
+import { deserializeTraexModelLoadSnapshot } from '../../src/services/traex-model-load-cache.js';
+import { traexAutoModelPolicyKey, traexAutoModelPreflightEnabled } from '../../src/services/traex-auto-model.js';
 import { traexStartupInputReady } from '../../src/core/traex-startup-input.js';
 import { TraexNativeContinuationTracker } from '../../src/core/traex-native-continuation.js';
 import { ANTIGRAVITY_PROGRAM_STATUS_BUSY_REFRESH_MAX_MS, decideFirstPromptTimeoutProgramStatus } from '../../src/core/program-status-gate.js';
@@ -595,8 +596,34 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'rewindBackupDirForSession') return rewindBackupDirForSession;
     if (key === 'registerRewindBackup') return registerRewindBackup;
     if (key === 'readTraexCatalogWithRetry') return readTraexCatalogWithRetry;
+    if (key === 'deserializeTraexModelLoadSnapshot') return deserializeTraexModelLoadSnapshot;
     if (key === 'parseTestMsEnv') return parseTestMsEnv;
+    if (key === 'isAbsolute') return isAbsolute;
     if (key === 'traexAutoModelPolicyKey') return traexAutoModelPolicyKey;
+    if (key === 'traexAutoModelPreflightEnabled') return traexAutoModelPreflightEnabled;
+    if (key === 'traexCatalogReadInFlight') return scope.traexCatalogReadInFlight ??= new Map();
+    if (key === 'traexPreflightTimeoutMs') {
+      if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
+      return dependencies.get(key);
+    }
+    if (key === 'requestHostTraexLoadSnapshot') {
+      if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
+      return dependencies.get(key);
+    }
+    if (key === 'unwrapTraexModelLoadRead') {
+      if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
+      return dependencies.get(key);
+    }
+    if (key === 'currentTraexLoadRead') {
+      // Legacy preflight fixtures mock the snapshot-only API. Forward directly
+      // without adding an extra Promise hop so Bun fake-timer microtask drains
+      // match the direct-read path; unwrapTraexModelLoadRead normalizes it.
+      if (typeof scope.currentTraexLoadSnapshot === 'function') {
+        return (...args: unknown[]) => (scope.currentTraexLoadSnapshot as any)(...args);
+      }
+      if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
+      return dependencies.get(key);
+    }
     if (key === 'reconcileTraexModelCatalog') {
       if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
       return dependencies.get(key);
@@ -766,6 +793,7 @@ export function loadWorkerMessageHandler(name: string, scope: Record<string, unk
       if (key === 'prepareCursorManagedWrite') return prepareCursorManagedWrite;
       if (key === 'createCursorOpeningPromptMarker') return createCursorOpeningPromptMarker;
       if (key === 'applyCursorOpeningPromptMarker') return applyCursorOpeningPromptMarker;
+      if (key === 'deserializeTraexModelLoadSnapshot') return deserializeTraexModelLoadSnapshot;
       return (globalThis as any)[key];
     },
     set: (target, key, value) => { target[key as string] = value; return true; },

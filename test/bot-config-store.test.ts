@@ -1501,6 +1501,32 @@ describe('bot-config store', () => {
     expect(invalid.archiveCodex).toBeUndefined();
   });
 
+  it('botToBotSerialInput tri-state round-trips through /botconfig and unset restores inherit', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('botToBotSerialInput')!;
+    expect(spec.key).toBe('botToBotSerialInput');
+    expect(spec.effect).toBe('immediate');
+    // The field is a tri-state override of a default-ON global: both explicit
+    // booleans persist as-is (true pins serial even though the built-in default
+    // is on), unlike a default-OFF boolean where false would be dropped.
+    for (const enabled of [true, false]) {
+      expect((await store.applyConfigField('app_default', spec, enabled)).ok).toBe(true);
+      expect(readConfig().botToBotSerialInput).toBe(enabled);
+      expect(registry.getBot('app_default').config.botToBotSerialInput).toBe(enabled);
+      const [reloaded] = registry.parseBotConfigsFromText(readFileSync(configPath, 'utf8'));
+      expect(reloaded.botToBotSerialInput).toBe(enabled);
+    }
+    // Clearing the field removes the key and the live override; the config card
+    // renders the unset state as "inherit" (the global/default layer decides).
+    expect((await store.applyConfigField('app_default', spec, null)).ok).toBe(true);
+    expect(readConfig()).not.toHaveProperty('botToBotSerialInput');
+    expect(registry.getBot('app_default').config.botToBotSerialInput).toBeUndefined();
+    const snapshot = store.getConfigSnapshot('app_default');
+    expect(snapshot.ok && snapshot.rows.find(field => field.key === 'botToBotSerialInput')?.value).toBe('inherit');
+    const [invalid] = registry.parseBotConfigsFromText(JSON.stringify([{ ...readConfig(), botToBotSerialInput: 'false' }]));
+    expect(invalid.botToBotSerialInput).toBeUndefined();
+  });
+
   it('displayName round-trips, fires the refresher hook, and clears on null', async () => {
     const { registry, store } = await loaded();
     const spec = store.findConfigField('displayName')!;

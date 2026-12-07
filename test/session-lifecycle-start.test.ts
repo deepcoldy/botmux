@@ -8948,6 +8948,45 @@ describe('bot→bot queue marker', () => {
     const message = worker.send.mock.calls.at(-1)?.[0];
     expect(message).toMatchObject({ turnId: 'om_handoff', queueAfterActiveTurn: true });
     expect(message).not.toHaveProperty('foreignBotInput');
+    expect(message).not.toHaveProperty('steeredBotInput');
+  });
+
+  it('marks a foreign bot\'s @steer input, which goes into the running turn', () => {
+    const { ds, worker } = claudeSession();
+    expect(sendWorkerInput(ds, 'stop now', 'om_steer', {
+      trustedCaller: peerBot, foreignBotSender: true, botSteerRequested: true,
+    })).toBe(true);
+    const message = worker.send.mock.calls.at(-1)?.[0];
+    expect(message).toMatchObject({ turnId: 'om_steer', steeredBotInput: true });
+    expect(message).not.toHaveProperty('queueAfterActiveTurn');
+    expect(message).not.toHaveProperty('foreignBotInput');
+  });
+
+  it('does not mark an @steer that a serial rule still queues', () => {
+    const { ds, worker } = claudeSession();
+    expect(sendWorkerInput(ds, 'node handoff', 'om_handoff', {
+      trustedCaller: peerBot, foreignBotSender: true, botSteerRequested: true, queueAfterActiveTurn: true,
+    })).toBe(true);
+    expect(worker.send.mock.calls.at(-1)?.[0]).not.toHaveProperty('steeredBotInput');
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'claude-code', groupSerialInput: { [ds.chatId]: true } }));
+    expect(sendWorkerInput(ds, 'group fifo', 'om_group', {
+      trustedCaller: { ...peerBot, requestLarkAppId: ds.larkAppId }, foreignBotSender: true, botSteerRequested: true,
+    })).toBe(true);
+    const grouped = worker.send.mock.calls.at(-1)?.[0];
+    expect(grouped).toMatchObject({ turnId: 'om_group', queueAfterActiveTurn: true });
+    expect(grouped).not.toHaveProperty('steeredBotInput');
+  });
+
+  it('does not mark an @steer where the bot→bot rule does not apply', () => {
+    const { ds, worker } = claudeSession();
+    const steer = { trustedCaller: peerBot, foreignBotSender: true as const, botSteerRequested: true as const };
+    const adopted = makeDs({ worker, adoptedFrom: { tmuxTarget: 'bmx-1', originalCliPid: 1 } as any, session: { ...ds.session, cliId: 'claude-code' } });
+    expect(sendWorkerInput(adopted, 'adopted steer', 'om_adopted', steer)).toBe(true);
+    expect(worker.send.mock.calls.at(-1)?.[0]).toMatchObject({ turnId: 'om_adopted' });
+    expect(worker.send.mock.calls.at(-1)?.[0]).not.toHaveProperty('steeredBotInput');
+    expect(sendWorkerInput(ds, 'durable steer', 'om_durable', { ...steer, dispatchAttempt: 1 })).toBe(true);
+    expect(worker.send.mock.calls.at(-1)?.[0]).toMatchObject({ turnId: 'om_durable', dispatchAttempt: 1 });
+    expect(worker.send.mock.calls.at(-1)?.[0]).not.toHaveProperty('steeredBotInput');
   });
 });
 
