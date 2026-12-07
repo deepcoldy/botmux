@@ -535,13 +535,20 @@ export async function replyMessage(
       const fallbackItem = (fallbackDetail?.items ?? []).find(
         (item: { message_id?: string }) => item.message_id === fallbackId,
       ) as { deleted?: boolean; root_id?: string } | undefined;
-      if (!fallbackItem || fallbackItem.deleted === true || fallbackItem.root_id !== messageId) {
+      // Live Feishu message reads carry an explicit `deleted: false`; a missing
+      // or non-boolean marker is an unconfirmed state and must fail closed,
+      // matching readAvailableMessage's `deleted === false` contract.
+      if (!fallbackItem || fallbackItem.deleted !== false || fallbackItem.root_id !== messageId) {
         throw new TopicSendError(
           'TOPIC_SEND_CHECK_FAILED',
           `回退消息 ${fallbackId} 不属于原话题 ${messageId} 或状态无法确认，停止发送；不要改发其他位置。`,
         );
       }
       await assertMessageWriteAllowed(larkAppId, fallbackId, topicLookup.lookup);
+      // The fallback is a second real provider attempt: the beforeWrite source
+      // authority fence must be revalidated immediately before it (its
+      // contract covers every provider attempt, not just the first reply).
+      await options?.beforeWrite?.(topicLookup.lookup);
       effectiveTargetId = fallbackId;
       let retryRes: any;
       try {

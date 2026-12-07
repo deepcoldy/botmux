@@ -288,4 +288,68 @@ describe('replyMessage invisible pre-join thread root fallback (Feishu 230050)',
     expect(mocks.reply.mock.calls[1][0].path.message_id).toBe('om_followed_child');
     expect(mocks.reply.mock.calls[1][0].data.reply_in_thread).toBe(true);
   });
+
+  // R4 (R3 review 6222656462, P2): the fallback is a second real provider
+  // attempt, so the beforeWrite authority fence must run again immediately
+  // before the fallback reply, and unknown liveness state must fail closed.
+  it('re-runs beforeWrite immediately before the fallback provider attempt (positive control)', async () => {
+    rememberVisibleThreadMessage('app_1', 'om_root_prejoin', 'om_trigger_visible');
+    const beforeWrite = vi.fn(async () => undefined);
+    mocks.reply
+      .mockResolvedValueOnce({ code: 230050, msg: 'invisible' })
+      .mockResolvedValueOnce({ code: 0, data: { message_id: 'om_fb_reply' } });
+
+    const replyId = await replyMessage(
+      'app_1', 'om_root_prejoin', 'answer', 'text', true, 'uuid-bw-1',
+      undefined, { beforeWrite },
+    );
+
+    expect(replyId).toBe('om_fb_reply');
+    expect(beforeWrite).toHaveBeenCalledTimes(2);
+    expect(typeof beforeWrite.mock.calls[0][0]).toBe('function');
+    expect(typeof beforeWrite.mock.calls[1][0]).toBe('function');
+    expect(mocks.reply).toHaveBeenCalledTimes(2);
+    expect(mocks.reply.mock.calls[1][0].path.message_id).toBe('om_trigger_visible');
+  });
+
+  it('aborts the fallback when the second beforeWrite refuses, without a second provider call or rejection callback', async () => {
+    rememberVisibleThreadMessage('app_1', 'om_root_prejoin', 'om_trigger_visible');
+    const beforeWrite = vi.fn()
+      .mockResolvedValueOnce(undefined) // fence before the first root attempt
+      .mockRejectedValueOnce(new Error('origin_revoked')); // fence before fallback
+    const onReplyRejected = vi.fn();
+    mocks.reply.mockRejectedValueOnce({ response: { data: { code: 230050, msg: 'invisible' } } });
+
+    await expect(
+      replyMessage(
+        'app_1', 'om_root_prejoin', 'answer', 'text', true, 'uuid-bw-2',
+        undefined, { beforeWrite, onReplyRejected },
+      ),
+    ).rejects.toThrow('origin_revoked');
+
+    expect(beforeWrite).toHaveBeenCalledTimes(2);
+    expect(mocks.reply).toHaveBeenCalledTimes(1);
+    expect(mocks.reply.mock.calls[0][0].path.message_id).toBe('om_root_prejoin');
+    // The authority refusal is not a provider SDK rejection.
+    expect(onReplyRejected).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when the fallback item lacks the explicit deleted:false liveness marker', async () => {
+    rememberVisibleThreadMessage('app_1', 'om_root_prejoin', 'om_trigger_visible');
+    mocks.request.mockImplementation(async ({ url }: { url: string }) => {
+      if (String(url).includes('om_trigger_visible')) {
+        // Same-root match but no deleted marker — state unconfirmed.
+        return { code: 0, data: { items: [{ message_id: 'om_trigger_visible', root_id: 'om_root_prejoin' }] } };
+      }
+      return { code: 230050, msg: 'invisible' };
+    });
+    mocks.reply.mockResolvedValueOnce({ code: 230050, msg: 'invisible' });
+
+    await expect(
+      replyMessage('app_1', 'om_root_prejoin', 'answer', 'text', true, 'uuid-del-1'),
+    ).rejects.toMatchObject({ name: 'TopicSendError', code: 'TOPIC_SEND_CHECK_FAILED' });
+
+    expect(mocks.reply).toHaveBeenCalledTimes(1);
+    expect(mocks.reply.mock.calls[0][0].path.message_id).toBe('om_root_prejoin');
+  });
 });
