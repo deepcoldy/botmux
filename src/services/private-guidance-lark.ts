@@ -24,7 +24,7 @@ import { computeCodexAppSteerable } from '../utils/codex-app-steerable.js';
 import { readPrivateGuidanceMessages } from './codex-app-threads.js';
 import { drainTranscript, extractAssistantText, extractTurnStartText, isMeaningfulUserEvent, pickAssistantTextEvents } from './claude-transcript.js';
 import { codexSessionsRootFromRolloutPath, drainCodexRollout } from './codex-transcript.js';
-import { dutyHistoryTurnPrefix, dutyPublishTurnPrefix, dutyTurnTimeoutMs, privateGuidanceCliId, supportsSessionPrivateGuidance } from '../utils/duty-turn.js';
+import { privateGuidanceCliId, supportsSessionPrivateGuidance } from '../utils/duty-turn.js';
 import { drainGrokUpdates } from './grok-transcript.js';
 import { drainPiTranscript, resetPiPendingTurnState } from './pi-transcript.js';
 import { resolveTraexChildHome } from './traex-paths.js';
@@ -73,15 +73,13 @@ export async function handlePrivateGuidance(
   }
   const view = await privateGuidance(config.session.dataDir, session, body, {
     context: () => openingQuestion(session, deps.getMessageDetail),
-    generate: async (text, images, allowPublish, dispatchTurnId) => {
+    generate: async (text, images, _allowPublish, dispatchTurnId) => {
       if (request?.op !== 'append') return correctOriginalSession(session, text, deps, dispatchTurnId);
       const attachments = materializeDashboardImages(app, images ?? [], session.assistantOwnerOpenId);
       // A queued turn can outlive its dashboard waiter. The attachment sweep owns the worker copy.
-      const result = await dispatchOperatorInput(session, text, 'history', deps, attachments, allowPublish, dispatchTurnId, request.coManager);
-      if (!result.ok) {
-        if (result.errorCode === 'wait_timeout') return { answer: '', draft: '', waiting: true, target: result.replyTarget };
-        throw new Error(result.error || '原会话未返回答复');
-      }
+      const result = await dispatchOperatorInput(session, text, 'history', deps, dispatchTurnId, attachments, request.coManager);
+      if (!result.ok) throw new Error(result.error || '原会话未返回答复');
+      if (result.action === 'queued') return { answer: '', draft: '', waiting: true, target: result.replyTarget };
       if (!result.output?.content?.trim()) throw new Error('原会话未返回答复');
       if (result.output.content === guidanceReceipt(result.triggerId!)) return { answer: '', draft: '', guided: true };
       return { answer: result.output.content.trim(), draft: '', target: result.replyTarget };
@@ -120,7 +118,7 @@ async function openingQuestion(session: Session, readMessage: typeof getMessageD
 
 async function dispatchOperatorInput(
   session: Session, text: string, mode: 'draft' | 'history', deps: GuidanceDependencies,
-  attachments?: LarkAttachment[], allowPublish?: true, stableTurnId?: string, coManager?: { unionId?: string },
+  id: string, attachments?: LarkAttachment[], coManager?: { unionId?: string },
 ) {
   const ds = deps.findActiveBySessionId(session.sessionId);
   const activeSessions = deps.getActiveSessionsRegistry();
@@ -131,8 +129,6 @@ async function dispatchOperatorInput(
   const dashboardOperator = history && (coManager || !deps.getStrictOwnerOpenId(ds.larkAppId)) ? {
     sender: coManager?.unionId ? await deps.resolveVerifiedUserIdentityByUnionId(ds.larkAppId, coManager.unionId) : undefined,
   } : undefined;
-  const prefix = history ? (allowPublish ? dutyPublishTurnPrefix : dutyHistoryTurnPrefix) : 'trg_duty_';
-  const id = stableTurnId ?? prefix + (allowPublish ? `${Date.now() + dutyTurnTimeoutMs}_` : '') + randomUUID();
   const hasNativeSteering = privateGuidanceCliId(ds.session) === 'codex-app';
   const native = hasNativeSteering && !deps.getBotConfig(ds.larkAppId).groupSerialInput?.[ds.session.chatId];
   const steer = native && computeCodexAppSteerable({
@@ -153,7 +149,7 @@ async function dispatchOperatorInput(
     ...(!dashboardOperator && (history || !hasNativeSteering) ? { actor: 'owner' as const } : {}),
     instruction: native ? instruction : withBotSteerDirective(instruction),
     presentation: { topicMessage: null, thinking: 'hidden' },
-    options: { steer: !history && steer, waitForFinalOutput: true, timeoutMs: dutyTurnTimeoutMs },
+    options: { steer: !history && steer, waitForFinalOutput: true, ...(history ? {} : { timeoutMs: 300_000 }) },
   }, { larkAppId: ds.larkAppId, activeSessions }, {
     dashboardOperator, operatorAttachments: attachments, stableTurnId: id,
     operatorMessage: history ? undefined : text, operatorCorrection: native ? undefined : true,
@@ -185,7 +181,7 @@ async function dispatchOperatorInput(
 }
 
 export async function correctOriginalSession(session: Session, text: string, deps: GuidanceDependencies = guidanceDependencies, stableTurnId?: string) {
-  const result = await dispatchOperatorInput(session, text, 'draft', deps, undefined, undefined, stableTurnId);
+  const result = await dispatchOperatorInput(session, text, 'draft', deps, stableTurnId ?? 'trg_duty_' + randomUUID());
   if (!result.ok) {
     if (result.errorCode === 'wait_timeout') return { answer: '', draft: '', waiting: true as const, target: result.replyTarget };
     throw new Error(result.error || '原会话未返回答复');

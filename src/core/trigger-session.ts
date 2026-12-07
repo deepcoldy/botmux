@@ -970,23 +970,24 @@ function waitForSessionFinalOutput(
         resolve({ ok: false, triggerId, errorCode: 'trigger_failed', error: err.message });
       },
     };
+    const backgroundHistory = isHistoryInput(triggerId) && !!onLateFinalOutput && !!onLateFailure;
+    const retainOutcomeSink = () => {
+      waiter.resolve = (text: string) => {
+        onLateFinalOutput?.(text);
+        settled = true;
+        drop();
+      };
+      waiter.reject = (error: Error) => {
+        onLateFailure?.(error);
+        settled = true;
+        drop();
+      };
+    };
     const onTimeout = () => {
       if (settled) return;
       if (onLateFinalOutput || onLateFailure) {
-        // Keep the exact duty-turn sink alive after the synchronous caller has
-        // gone. A final/failure must persist before the worker IPC is acked;
-        // throwing leaves this expired waiter available for a replay.
         waiter.expired = true;
-        waiter.resolve = (text: string) => {
-          onLateFinalOutput?.(text);
-          settled = true;
-          drop();
-        };
-        waiter.reject = (error: Error) => {
-          onLateFailure?.(error);
-          settled = true;
-          drop();
-        };
+        retainOutcomeSink();
       } else {
         settled = true;
         drop();
@@ -997,16 +998,17 @@ function waitForSessionFinalOutput(
       if (settled || waiter.started) return;
       waiter.started = true;
       waiter.createdAt = Date.now();
-      timer = setTimeout(onTimeout, timeoutMs);
+      if (!backgroundHistory) timer = setTimeout(onTimeout, timeoutMs);
     };
     ds.pendingWaitPromises!.set(triggerId, waiter);
     try {
       if (process.env.BOTMUX_FINAL_OUTPUT_HANDOFF === '1') outputDeliveryJournal(config.session.dataDir, ds.larkAppId).rememberSink(ds.session.sessionId, triggerId, { kind: 'http', mode: 'wait' });
-      // Private duty turns can sit behind a long ordinary turn. Only their
-      // worker-start signal consumes the response budget; other HTTP waits keep
-      // the legacy admission-based timing unchanged.
+      // Dashboard history acknowledges dispatch and persists the worker outcome
+      // by turn ID, independently of both the browser and HTTP wait budgets.
+      if (backgroundHistory) retainOutcomeSink();
       if (!isDutyTurn(triggerId) || (!onLateFinalOutput && !onLateFailure)) waiter.start();
       dispatchTurn();
+      if (backgroundHistory) resolve({ ok: true, triggerId, action: 'queued' });
     } catch (err) {
       settled = true;
       if (timer) clearTimeout(timer);

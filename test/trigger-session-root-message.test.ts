@@ -589,7 +589,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
     expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
-  it.each(['owner', 'co-manager'])('keeps the %s private reply sink through queueing and five minutes of execution', async role => {
+  it.each(['owner', 'co-manager'])('acknowledges %s private input immediately and waits for the actual worker outcome', async role => {
     vi.useFakeTimers();
     try {
       const owner = 'ou_fixture_owner';
@@ -609,28 +609,59 @@ describe('triggerSessionTurn rootMessageId target', () => {
       request.options = { waitForFinalOutput: true, timeoutMs: 300_000 };
       const turnId = 'trg_duty_history_queued_budget';
       const onLateFinalOutput = vi.fn();
+      const onLateFailure = vi.fn();
       const result = triggerSessionTurn(request, {
         larkAppId: APP, activeSessions: new Map([[sessionKey(ROOT, APP), ds]]),
-      }, { stableTurnId: turnId, dashboardOperator: role === 'co-manager' ? {} : undefined, operatorCorrection: true, persistInputHistory: false, onLateFinalOutput });
+      }, { stableTurnId: turnId, dashboardOperator: role === 'co-manager' ? {} : undefined, operatorCorrection: true, persistInputHistory: false, onLateFinalOutput, onLateFailure });
       await vi.waitFor(() => expect(ds.pendingWaitPromises?.get(turnId)).toBeDefined());
       const waiter = ds.pendingWaitPromises!.get(turnId)!;
-      let settled = false;
-      void result.then(() => { settled = true; });
+      await expect(result).resolves.toMatchObject({ ok: true, action: 'queued', triggerId: turnId });
       await vi.advanceTimersByTimeAsync(600_000);
-      expect(settled).toBe(false);
       expect(waiter.started).toBe(false);
-
+      const timers = vi.getTimerCount();
       waiter.start!();
-      await vi.advanceTimersByTimeAsync(299_999);
-      expect(settled).toBe(false);
-      await vi.advanceTimersByTimeAsync(1);
-      await expect(result).resolves.toMatchObject({ ok: false, errorCode: 'wait_timeout' });
+      expect(vi.getTimerCount()).toBe(timers);
+      await vi.advanceTimersByTimeAsync(3_600_000);
       expect(ds.pendingWaitPromises!.get(turnId)).toBe(waiter);
-      expect(waiter).toMatchObject({ started: true, expired: true });
       expect(onLateFinalOutput).not.toHaveBeenCalled();
+      expect(onLateFailure).not.toHaveBeenCalled();
+      if (role === 'owner') {
+        waiter.resolve('late answer');
+        expect(onLateFinalOutput).toHaveBeenCalledWith('late answer');
+      } else {
+        const error = new Error('worker exited');
+        waiter.reject!(error);
+        expect(onLateFailure).toHaveBeenCalledWith(error);
+      }
+      expect(ds.pendingWaitPromises!.has(turnId)).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
 
-      waiter.resolve('late answer');
-      expect(onLateFinalOutput).toHaveBeenCalledWith('late answer');
+  it.each(['trg_duty_draft', 'trg_http_wait'])('preserves the caller deadline for %s', async turnId => {
+    vi.useFakeTimers();
+    try {
+      const ds = existingDs({ worker: { send: vi.fn() } as any });
+      const req = ownerRequest();
+      delete req.actor;
+      req.options = { waitForFinalOutput: true, timeoutMs: 1000 };
+      const draft = turnId === 'trg_duty_draft';
+      const sink = vi.fn();
+      const result = triggerSessionTurn(req, {
+        larkAppId: APP, activeSessions: new Map([[sessionKey(ROOT, APP), ds]]),
+      }, { stableTurnId: turnId, ...(draft ? { onLateFinalOutput: sink, onLateFailure: vi.fn() } : {}) });
+      await vi.waitFor(() => expect(ds.pendingWaitPromises?.has(turnId)).toBe(true));
+      const waiter = ds.pendingWaitPromises!.get(turnId)!;
+      if (draft) {
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(waiter.started).toBe(false);
+        waiter.start!();
+      }
+      await vi.advanceTimersByTimeAsync(1000);
+      await expect(result).resolves.toMatchObject({ ok: false, errorCode: 'wait_timeout' });
+      if (draft) {
+        waiter.resolve('draft reply');
+        expect(sink).toHaveBeenCalledWith('draft reply');
+      }
       expect(ds.pendingWaitPromises!.has(turnId)).toBe(false);
     } finally { vi.useRealTimers(); }
   });

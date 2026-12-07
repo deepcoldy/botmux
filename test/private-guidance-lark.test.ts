@@ -100,15 +100,16 @@ it.each(['co-manager', 'no bot owner'])('delivers a private reply for %s without
   expect(options?.dashboardOperator).toBeDefined();
 });
 
-it('keeps a timed-out history turn running and accepts its late final through the trusted sink', async () => {
+it('keeps an accepted history turn running until its final arrives', async () => {
   const session = { sessionId: randomUUID(), chatType: 'group', chatId: 'oc_group', cliId: 'codex-app',
     larkAppId: 'app', cliSessionId: randomUUID() } as Session;
   const { call, open, dispatch, publish } = fixture(session);
-  dispatch.mockResolvedValue({ ok: false, errorCode: 'wait_timeout', error: 'wait timeout' });
+  dispatch.mockResolvedValue({ ok: true, action: 'queued' });
   await call({ op: 'append', text: 'long private task', revision: (await open()).revision });
   await vi.waitFor(async () => expect((await open()).turns[0]?.state).toBe('running'));
   const running = await open();
   expect(running.busy).toBe(true);
+  expect(dispatch.mock.calls[0]![0].options).not.toHaveProperty('timeoutMs');
   const internal = dispatch.mock.calls[0]![2];
   internal?.onLateFinalOutput?.('answer after the caller stopped waiting');
   const answered = await open();
@@ -118,7 +119,7 @@ it('keeps a timed-out history turn running and accepts its late final through th
   expect(publish).toHaveBeenCalledOnce();
 });
 
-it.each(['timeout-first', 'final-first'] as const)('preserves the frozen target across %s settlement for cross-channel dedup', async order => {
+it.each(['accepted-first', 'final-first'] as const)('preserves the frozen target across %s settlement for cross-channel dedup', async order => {
   const session = { sessionId: randomUUID(), chatType: 'group', chatId: 'oc_group', cliId: 'codex-app',
     larkAppId: 'app', cliSessionId: randomUUID(), scope: 'chat', dutyPrivateTranscript: true } as Session;
   const { call, open, dispatch, publish } = fixture(session, { scope: 'chat', chatId: 'oc_group' });
@@ -135,10 +136,10 @@ it.each(['timeout-first', 'final-first'] as const)('preserves the frozen target 
   const pending = await open();
   expect(pending.turns[0]?.target).toEqual({ mode: 'plain', chatId: 'oc_group' });
   const turn = pending.turns[0]!;
-  const timeout = () => settle({ ok: false, triggerId: turn.dispatchTurnId, errorCode: 'wait_timeout', error: 'timeout' });
+  const accepted = () => settle({ ok: true, triggerId: turn.dispatchTurnId, action: 'queued' });
   const final = () => internal?.onLateFinalOutput?.('public answer');
-  if (order === 'timeout-first') { timeout(); await vi.waitFor(async () => expect((await open()).turns[0]?.state).toBe('running')); final(); }
-  else { final(); timeout(); }
+  if (order === 'accepted-first') { accepted(); await vi.waitFor(async () => expect((await open()).turns[0]?.state).toBe('running')); final(); }
+  else { final(); accepted(); }
   await vi.waitFor(async () => expect((await open()).turns[0]?.answer).toBe('public answer'));
   const answered = await open();
   expect(answered.turns[0]?.target).toEqual({ mode: 'plain', chatId: 'oc_group' });

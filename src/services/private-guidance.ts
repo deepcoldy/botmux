@@ -70,7 +70,7 @@ export interface GuidanceView extends RecordData {
 
 export interface GuidanceIo {
   context(): Promise<TopicContext>;
-  generate(prompt: string, attachments?: DashboardUpload[], allowPublish?: true, dispatchTurnId?: string): Promise<{ answer: string; draft: string; guided?: boolean; waiting?: boolean; target?: FrozenSessionReplyTarget }>;
+  generate(prompt: string, attachments: DashboardUpload[] | undefined, allowPublish: true | undefined, dispatchTurnId: string): Promise<{ answer: string; draft: string; guided?: boolean; waiting?: boolean; target?: FrozenSessionReplyTarget }>;
   publish(draft: string, id: string, target: FrozenSessionReplyTarget | undefined, beforeWrite: () => void): Promise<string>;
   conversation(): Promise<GuidanceMessage[]>;
 }
@@ -398,8 +398,9 @@ export async function privateGuidance(dir: string, session: Session, input: unkn
   const history = body.op === 'append';
   const allowPublish = body.allowPublish === true ? true as const : undefined;
   const id = randomUUID();
+  const dispatchTurnId = guidanceDispatchTurnId(id, history, allowPublish);
   const turn: GuidanceTurn = { id, input: text, answer: '', draft: '', askedAt: Date.now(),
-    history, allowPublish, dispatchTurnId: guidanceDispatchTurnId(id, history, allowPublish), state: 'pending' };
+    history, allowPublish, dispatchTurnId, state: 'pending' };
   const attachmentDir = join(base, turn.id);
   try {
     if (uploads.length) {
@@ -421,16 +422,16 @@ export async function privateGuidance(dir: string, session: Session, input: unkn
     let result: Awaited<ReturnType<GuidanceIo['generate']>> | undefined;
     try {
       result = body.allowPublish === true
-        ? await io.generate(text, uploads, true, turn.dispatchTurnId)
-        : uploads.length ? await io.generate(text || '请查看附件。', uploads, undefined, turn.dispatchTurnId)
-          : await io.generate(text, undefined, undefined, turn.dispatchTurnId);
+        ? await io.generate(text, uploads, true, dispatchTurnId)
+        : uploads.length ? await io.generate(text || '请查看附件。', uploads, undefined, dispatchTurnId)
+          : await io.generate(text, undefined, undefined, dispatchTurnId);
     }
     catch { /* The operator's input remains in the timeline. */ }
     try {
       const latest = read();
       const saved = latest.turns.find(t => t.id === turn.id)!;
       if (saved.answeredAt !== undefined) {
-        // A late final can win the race with the timed-out generate() return.
+        // The worker can finish before the caller records dispatch acceptance.
         // Its durable result is authoritative; never move it back to running.
       } else if (result?.waiting) {
         saved.state = 'running';

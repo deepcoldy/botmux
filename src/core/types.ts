@@ -1320,8 +1320,8 @@ export interface DaemonSession {
     resolve: (text: string) => void;
     reject?: (err: Error) => void;
     createdAt?: number;
-    /** Duty turns arm their response budget when the worker actually starts
-     *  them, not while they sit behind another turn in the queue. */
+    /** Mark a duty turn active when its worker starts. Only synchronous callers
+     *  with a deadline also start a response timer. */
     start?: () => void;
     started?: boolean;
     /** The synchronous caller timed out, but the exact duty turn is still live;
