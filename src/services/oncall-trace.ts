@@ -454,11 +454,24 @@ export function ensureSessionOncallTraceDir({
       // same ID. Keep its directory and history and reset the active metadata.
       if (meta.status === 'closed' && stillActive && !stillActive()) return undefined;
       const { loadedSkills } = snapshotSkills(bot, workingDir, cliId);
+      // artifactCursor is the incremental native-evidence checkpoint. An archive
+      // written before this field existed (#4772), or a transcript whose
+      // path/dev/ino identity rotated, is re-baselined to the current end
+      // checkpoint so the next settlement never re-attributes settled history.
+      // For the same transcript identity the persisted offset is kept, so an
+      // unsettled trailing (partial) line is not skipped.
+      const cursorMatches = (cursor: ArtifactCursor | undefined, checkpoint: ArtifactCursor | undefined): boolean =>
+        !!cursor && !!checkpoint && cursor.path === checkpoint.path && cursor.dev === checkpoint.dev && cursor.ino === checkpoint.ino;
+      const nextArtifactCursor = cursorMatches(meta.artifactCursor, checkpoint)
+        ? meta.artifactCursor
+        : (checkpoint ?? meta.artifactCursor);
       if (meta.status === 'closed' || meta.cliId !== cliId || meta.model !== model || meta.workingDir !== workingDir
         || meta.cliSessionId !== cliSessionId || meta.transcriptPath !== transcriptPath
-        || JSON.stringify(meta.loadedSkills) !== JSON.stringify(loadedSkills)) {
+        || JSON.stringify(meta.loadedSkills) !== JSON.stringify(loadedSkills)
+        || nextArtifactCursor !== meta.artifactCursor) {
         writeMeta(files, {
           ...meta, cliId, cliSessionId, transcriptPath, model, workingDir, loadedSkills, status: 'active', closedAt: null, updatedAt: now.toISOString(),
+          artifactCursor: nextArtifactCursor,
         });
       }
       return path;
@@ -752,6 +765,12 @@ export async function recordOncallTraceTurn({
             }));
           const hashes = redacted || alreadyRecorded ? [] :
             traceAttempt('hash skills', () => snapshotSkills(bot, workingDir, cliId, true).hashes) ?? [];
+          // A resolved Claude/Codex transcript whose native read produced no
+          // result (anchor rejection or I/O failure) means tool evidence is
+          // incomplete; surface that instead of looking like a turn with no tools.
+          const nativeReadFailed = !!resolved
+            && (resolved.kind === 'claude' || resolved.kind === 'codex')
+            && !native;
 
           const publish = () => {
             if (redacted || protectedNow()) {
@@ -786,7 +805,7 @@ export async function recordOncallTraceTurn({
               const artifacts = publishTurnArtifacts(files, turn, at, capturedInputs.get(captureKey), native?.artifacts);
               firstHeader = {
                 ...turnHeader, ...artifacts,
-                toolFilesTruncated: (gap && !native?.canRead) || artifacts.toolFilesTruncated || undefined,
+                toolFilesTruncated: (gap && !native?.canRead) || nativeReadFailed || artifacts.toolFilesTruncated || undefined,
               };
               progressBase.transcriptPath = native?.end.path;
               progressBase.artifactCursor = (native?.artifacts?.cursor ?? native?.end) ?? meta.artifactCursor;

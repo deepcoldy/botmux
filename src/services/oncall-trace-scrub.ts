@@ -1,18 +1,26 @@
+import { isSecretIdentifier } from './insight/scrub.js';
+
 const redacted = '<redacted>';
+// The shared classifier already covers camelCase/snake/kebab compounds
+// (accessToken, privateKey, aws_secret_access_key, …) and keeps ordinary
+// key-prefix words (keyword/keypoint/keyboard) non-secret. The trace-specific
+// regex adds the URL/query and BOTMUX_/sig/credential families it owns.
 const sensitiveKey = /^(?:api[-_]?key|auth(?:orization)?|key|pass(?:word|wd)|pwd|(?:access[-_]|refresh[-_]|session[-_]|view[-_]?)?token|secret|sig(?:nature)?|credential|botmux_[\w-]{1,128}|[\w-]{1,128}[-_](?:api[-_]?key|token|secret|password|passwd|pwd|signature|credential))$/i;
 
 // Recognize bounded prefixes. Scan values forward to their delimiters so a
 // long credential is removed whole without backtracking or exposing a suffix.
-const direct = /\b(?:sk-[\w-]{6}|xox[baprs]-[\w-]{10}|(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[\da-zA-Z]{20}|github_pat_[\w]{20}|[ut]-[\w-]{12}|eyJ[\w-]{8}|(?:Bearer|Basic)[ \t])/;
+// Bearer/Basic credentials may follow on the next line (LF/CRLF), matching the
+// pre-#4805 scrubTraceText \s+ semantics.
+const direct = /\b(?:sk-[\w-]{6}|xox[baprs]-[\w-]{10}|(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[\da-zA-Z]{20}|github_pat_[\w]{20}|[ut]-[\w-]{12}|eyJ[\w-]{8}|(?:Bearer|Basic)\s+)/;
 const assignment = /(?<![\w-])(?:--?([\w-]{1,128})(?=[\s=:])|["']?([a-zA-Z][\w-]{0,127})["']?(?=[ \t]{0,64}[=:]))/;
 const tokenChar = /[\w-]/;
 const authChar = /[^\s<>"'`&,;\])}]/;
 const urlChar = /[^\s<>"'`]/;
 const urlPrefix = /https?:\/\//;
-const authPrefix = /^(?:bearer|basic)[ \t]/i;
+const authPrefix = /^(?:bearer|basic)\s/i;
 
 export function isTraceSecretKey(key: string): boolean {
-  return key.length <= 128 && sensitiveKey.test(key);
+  return key.length <= 128 && (sensitiveKey.test(key) || isSecretIdentifier(key));
 }
 
 function scan(text: string, start: number, predicate: RegExp): number {
@@ -28,7 +36,7 @@ function urlEnd(text: string, start: number): number {
 }
 
 function directEnd(text: string, head: string, start: number): number {
-  if (authPrefix.test(head)) return scan(text, scan(text, start, /[ \t]/), authChar);
+  if (authPrefix.test(head)) return scan(text, scan(text, start, /\s/), authChar);
   const end = scan(text, start, tokenChar);
   if (!/^eyJ/i.test(head)) return end;
   if (text[end] !== '.') return -1;

@@ -15,7 +15,8 @@ import {
   captureOncallTraceInput, clearOncallTraceInputs, ensureSessionOncallTraceDir, isOncallTraceEligible, recordOncallTraceClosed, recordOncallTraceTurn,
   suggestOncallTraceDir, validateOncallTraceDir, type OncallTraceMeta,
 } from '../src/services/oncall-trace.js';
-import { scrubTraceArtifactText } from '../src/services/oncall-trace-scrub.js';
+import { scrubTraceArtifactText, isTraceSecretKey } from '../src/services/oncall-trace-scrub.js';
+import { encodeTraceArtifact } from '../src/services/oncall-trace-artifact.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { applyOncallTraceDirEnv, scrubSessionTurnMarkerEnv } from '../src/utils/child-env.js';
 import { acquireFileLockSync } from '../src/utils/file-lock.js';
@@ -465,9 +466,12 @@ describe('Oncall session trace files', () => {
     session.cliId = 'claude-code';
     session.cliSessionId = 'another-native-session';
     transcript = join(homedir(), '.claude', 'projects', session.workingDir!.replace(/[^A-Za-z0-9-]/g, '-'), `${session.cliSessionId}.jsonl`);
-    appendTranscript([user('new native session'), ...claudeTool('new', { command: 'new' }, 'ok')]);
+    // The rotated transcript exists when the refresh pins its path; the new turn rows are written after the
+    // refresh baseline (production fork -> dispatch order), so the artifact cursor starts just before them.
+    appendTranscript([]);
     expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
     expect(readMeta(path)).toMatchObject({ cliSessionId: session.cliSessionId, transcriptPath: realpathSync(transcript) });
+    appendTranscript([user('new native session'), ...claudeTool('new', { command: 'new' }, 'ok')]);
     await record('om_new_native');
     expect(readEvents(path)[1]).toMatchObject({ toolFiles: [{ callId: 'new', file: 'tools/om_new_native-001.json' }] });
   });
@@ -666,6 +670,85 @@ describe('Oncall session trace files', () => {
     expect(readEvents(path)).toEqual([expect.objectContaining({ type: 'turn_redacted', reason: 'protected_results' })]);
     expect(existsSync(join(path, 'inputs'))).toBe(false);
     expect(existsSync(join(path, 'tools'))).toBe(false);
+  });
+
+  it('P2-1: upgrades a #4772 meta without artifactCursor without re-attributing history', async () => {
+    const path = prepare();
+    appendTranscript([user('historical prompt'), ...claudeTool('historical-call', { command: 'old' }, 'old result')]);
+    await record('om_historical');
+    expect(artifact(path, 'tools/om_historical-001.json')).toMatchObject({ callId: 'historical-call' });
+
+    // Simulate an archive written by the pre-#4805 (#4772) code: no artifactCursor / cliSessionId / transcriptPath.
+    const legacy = readMeta(path) as unknown as Record<string, unknown>;
+    for (const field of ['artifactCursor', 'cliSessionId', 'transcriptPath']) delete legacy[field];
+    writeFileSync(join(path, 'meta.json'), JSON.stringify(legacy, null, 2));
+
+    // Refresh on the upgraded archive must establish the baseline cursor at the already-settled transcript end.
+    expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+    const upgraded = readMeta(path);
+    expect(upgraded.artifactCursor).toBeDefined();
+    expect(upgraded.cliSessionId).toBe(session.cliSessionId);
+    expect(upgraded.transcriptPath).toBe(realpathSync(transcript));
+
+    // The next settlement with no new native input must not claim the historical turn.
+    await record('om_current_after_upgrade');
+    const events = readEvents(path);
+    expect(events.at(-1)).not.toHaveProperty('inputFile');
+    expect(events.at(-1)).not.toHaveProperty('toolFiles');
+    expect(existsSync(join(path, 'inputs', 'om_current_after_upgrade.json'))).toBe(false);
+    expect(existsSync(join(path, 'tools', 'om_current_after_upgrade-001.json'))).toBe(false);
+    expect(readdirSync(join(path, 'tools'))).toEqual(['om_historical-001.json']);
+    expect(readdirSync(join(path, 'inputs'))).toEqual(['om_historical.json']);
+  });
+
+  it('P2-1: keeps the existing artifact cursor offset on refresh for the same transcript', async () => {
+    const path = prepare();
+    appendTranscript([user('settled prompt'), ...claudeTool('settled-call', { command: 'a' }, 'a')]);
+    await record('om_settled');
+    const cursorBefore = readMeta(path).artifactCursor;
+    expect(cursorBefore?.offset).toBeGreaterThan(0);
+
+    // A new partial line (no terminating newline) is an unsettled increment the cursor must keep pointing at.
+    appendFileSync(transcript, JSON.stringify(user('partial unfinished')));
+    ensureSessionOncallTraceDir({ bot, session, protection });
+    expect(readMeta(path).artifactCursor).toEqual(cursorBefore);
+  });
+
+  it('P2-1: re-baselines the artifact cursor when the transcript path is replaced (inode rotation)', async () => {
+    const path = prepare();
+    appendTranscript([user('old session'), ...claudeTool('old-call', { command: 'old' }, 'old')]);
+    await record('om_old_turn');
+    const oldCursor = readMeta(path).artifactCursor!;
+
+    // Rotate to a fresh transcript file at the same path. Rename the old generation
+    // away first so the replacement gets a distinct inode (unlink+create can reuse
+    // the just-freed inode on some filesystems). Refresh baselines the new identity
+    // before the new turn rows are written (production fork -> dispatch order).
+    renameSync(transcript, transcript + '.old-generation');
+    appendTranscript([]); // create the new file (single leading newline) so the resolver can pin its path
+    ensureSessionOncallTraceDir({ bot, session, protection });
+    const rotated = readMeta(path).artifactCursor!;
+    expect(rotated.path).toBe(realpathSync(transcript));
+    expect(rotated.ino).not.toBe(oldCursor.ino);
+
+    appendTranscript([user('new session'), ...claudeTool('new-call', { command: 'new' }, 'new')]);
+    await record('om_new_after_rotate');
+    expect(readEvents(path)[1]).toMatchObject({ toolFiles: [{ callId: 'new-call', file: 'tools/om_new_after_rotate-001.json' }] });
+    expect(artifact(path, 'tools/om_new_after_rotate-001.json')).toMatchObject({ callId: 'new-call' });
+  });
+
+  it('P2-4: marks toolFilesTruncated when a supported transcript cannot be read', async () => {
+    const path = prepare();
+    appendTranscript([user('current request'), ...claudeTool('current-call', { command: 'some command' }, 'result')]);
+    // A hardlink sibling raises nlink to 2; withTraceTranscript's nlink===1 anchor rejects the read.
+    linkSync(transcript, transcript + '.hardlink');
+    captureOncallTraceInput(session, 'om_native_open_failure', 'current request', 1);
+    await record('om_native_open_failure');
+    const event = readEvents(path)[0]!;
+    expect(event).toMatchObject({ type: 'turn', inputFile: 'inputs/om_native_open_failure.json', toolFilesTruncated: true });
+    expect(event).not.toHaveProperty('toolFiles');
+    expect(existsSync(join(path, 'tools'))).toBe(false);
+    expect(artifact(path, 'inputs/om_native_open_failure.json')).toMatchObject({ text: 'current request', source: 'dispatch' });
   });
 
   it('bounds each UTF-8 event, drains every message, and closes only once', async () => {
@@ -1066,6 +1149,45 @@ it('scrubs direct, assigned and encoded URL secrets without removing ordinary te
     .toBe('password="<redacted>" https://<redacted>@host/t?ok=yes&amp;token=<redacted>');
   const dense = 'keyword keypoint authorizationish '.repeat(30_000);
   expect(scrubTraceArtifactText(dense)).toBe(dense);
+});
+
+it('P2-2/P2-3: newline-spanning auth credentials and common secret keys stay redacted', () => {
+  // P2-2: Bearer/Basic credentials may sit on the next line (LF / CRLF).
+  expect(scrubTraceArtifactText('Bearer\nabcdefghij')).toBe('<redacted>');
+  expect(scrubTraceArtifactText('Bearer\r\nabcdefghij')).toBe('<redacted>');
+  expect(scrubTraceArtifactText('Basic\nQWxhZGRpbjpvcGVuIHNlc2FtZQ==')).toBe('<redacted>');
+  expect(scrubTraceArtifactText('Authorization: Bearer\nopaque-credential')).toBe('Authorization: <redacted>');
+  expect(scrubTraceArtifactText('Authorization: Basic\ndXNlcjpwYXNz')).toBe('Authorization: <redacted>');
+
+  // P2-3: camelCase / snake_case common credential keys must classify as secret,
+  // while ordinary words containing "key" as a prefix stay non-secret.
+  for (const key of ['accessToken', 'refreshToken', 'sessionToken', 'privateKey', 'private_key', 'aws_secret_access_key']) {
+    expect(isTraceSecretKey(key)).toBe(true);
+  }
+  expect(isTraceSecretKey('keyword')).toBe(false);
+  expect(isTraceSecretKey('keypoint')).toBe(false);
+
+  const encoded = encodeTraceArtifact(
+    { schemaVersion: 1, turnId: 'om_p2_keys' },
+    { input: {
+      accessToken: 'opaque-access', refreshToken: 'opaque-refresh', sessionToken: 'opaque-session',
+      privateKey: 'opaque-pk', private_key: 'opaque-pk2', aws_secret_access_key: 'opaque-aws', keyword: 'keep-word',
+    } },
+  );
+  const saved = JSON.parse(encoded) as { input: Record<string, string> };
+  expect(saved.input).toMatchObject({
+    accessToken: '<redacted>', refreshToken: '<redacted>', sessionToken: '<redacted>',
+    privateKey: '<redacted>', private_key: '<redacted>', aws_secret_access_key: '<redacted>', keyword: 'keep-word',
+  });
+
+  const assigned = scrubTraceArtifactText('accessToken=opaque-access privateKey=opaque-private');
+  expect(assigned).not.toContain('opaque-access');
+  expect(assigned).not.toContain('opaque-private');
+
+  const url = scrubTraceArtifactText('https://h/t?accessToken=opaque-access&private_key=opaque-pk&logid=keep');
+  expect(url).toContain('logid=keep');
+  expect(url).not.toContain('opaque-access');
+  expect(url).not.toContain('opaque-pk');
 });
 
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
