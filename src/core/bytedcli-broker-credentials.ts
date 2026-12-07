@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { constants, existsSync, mkdtempSync, openSync, writeFileSync, closeSync, mkdirSync, rmSync } from 'node:fs';
+import { constants, existsSync, lstatSync, mkdtempSync, openSync, writeFileSync, closeSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { bytedcliHomeFor, bytedcliAccountBindingFingerprint, parseEnvelope, serializedCredentialWork } from '../services/bytedcli-auth.js';
 import { cliAuthEpochAllows, readCliAuthEpoch } from '../services/cli-auth-epoch.js';
@@ -160,9 +160,10 @@ export class BytedcliCredentialResolver implements BytedcliLeaseResolver {
       const code = await request.recheck(); if (code) return code;
       if (!authCurrent() || Date.now() >= expiresAt) return 'authorization_revoked';
       const after = await this.deps.provider.observe({ ...context, signal });
-      if (!authCurrent()) return 'authorization_revoked';
+      const afterCode = await request.recheck(); if (afterCode) return afterCode;
+      if (!authCurrent() || Date.now() >= expiresAt) return 'authorization_revoked';
       if (!after.authenticated || after.loginFingerprint !== before.loginFingerprint) return 'binding_changed';
-      return request.recheck();
+      return undefined;
     };
     const code = await current(); if (code) throw new BytedcliBrokerError(code);
     const stillCurrent = (signal?: AbortSignal) => kind === 'machine'
@@ -177,6 +178,27 @@ export interface BytedcliHostCredentialOptions {
   readonly machineHome: string; readonly machineProfile?: string; readonly privateRoot: string;
   readonly trustedCli: (signal: AbortSignal) => Promise<BytedcliTrustedCli>;
   readonly networkEnv?: Readonly<NodeJS.ProcessEnv>; readonly run?: BytedcliChildRunner;
+}
+/** Audited CLI 0.199.0 uses HOME/profile jwt.*.json caches on Linux and macOS.
+ * The payload may be encrypted: metadata is only a reuse guard for an account
+ * already verified through official userinfo, never an identity source. Track
+ * every host partition so no deployment hostname or credential is needed. */
+function sessionCacheStamp(home: string, profile?: string): string | undefined {
+  const path = join(home, '.local', 'share', 'bytedcli', ...(profile ? ['profiles', profile] : []), 'data');
+  try {
+    const entries = readdirSync(path);
+    if (entries.length > 4096) return undefined;
+    const names = entries.filter(name => /^jwt\.[A-Za-z0-9.-]+\.json$/.test(name)).sort();
+    if (!names.length || names.length > 512) return undefined;
+    const stamps = [];
+    for (const name of names) {
+      const stat = lstatSync(join(path, name), { bigint: true });
+      if (!stat.isFile() || stat.nlink !== 1n || stat.size <= 0n || stat.size > 64n * 1024n || (stat.mode & 0o022n)
+        || process.getuid && stat.uid !== BigInt(process.getuid())) return undefined;
+      stamps.push([name, ...[stat.dev, stat.ino, stat.mode, stat.uid, stat.size, stat.mtimeNs, stat.ctimeNs].map(String)]);
+    }
+    return JSON.stringify([path, stamps]);
+  } catch { return undefined; }
 }
 /** Production wiring: persistent HOME is used only for status/mint. Scoped
  * official userinfo runs in a separate empty HOME and cannot fall back. */
@@ -206,24 +228,54 @@ export async function createBytedcliHostCredentialResolver(options: BytedcliHost
       return result.stdout.toString('utf8');
     } finally { rmSync(root, { recursive: true, force: true }); }
   };
+  const userinfo = async (jwt: string, signal: AbortSignal): Promise<BytedcliOfficialAccount> => {
+    const envelope = parseEnvelope(await sdk(['--json', 'auth', 'userinfo'], signal, undefined, undefined, jwt));
+    if (envelope?.status !== 'success' || !envelope.data || typeof envelope.data !== 'object'
+      || (envelope.data as Record<string, unknown>).auth_source !== 'request_jwt') throw new BytedcliBrokerError('actor_identity_unverified');
+    return envelope.data as BytedcliOfficialAccount;
+  };
+  // One bounded observation cache; leases still verify their own JWT through
+  // official userinfo. Never retain provider bodies or credential text here.
+  let sessionAccount: { tokenFingerprint: string; accountFingerprint: string; expiresAt: number; cacheStamp?: string } | undefined;
   const provider: BytedcliCredentialProvider = {
     observe: async ({ home, profile, signal }) => {
       if (!existsSync(home)) return { authenticated: false };
+      const beforeStatusStamp = sessionCacheStamp(home, profile);
       const envelope = parseEnvelope(await sdk(['--json', 'auth', 'status'], signal, home, profile));
       const data = envelope?.data as Record<string, unknown> | undefined;
       const auth = data?.bytecloud_auth as Record<string, unknown> | undefined;
       if (envelope?.status !== 'success' || typeof data?.authenticated !== 'boolean' || data.auth_as === 'app' || auth?.authType === 'app') {
         throw new BytedcliBrokerError('executor_unavailable');
       }
-      return { authenticated: data.authenticated, loginFingerprint: bytedcliAccountBindingFingerprint(data, auth) };
+      let loginFingerprint = bytedcliAccountBindingFingerprint(data, auth);
+      if (data.authenticated && loginFingerprint && data.auth_source === 'session_jwt') {
+        const beforeMintStamp = sessionCacheStamp(home, profile);
+        let verified = sessionAccount;
+        if (!beforeMintStamp || beforeStatusStamp !== beforeMintStamp || verified?.cacheStamp !== beforeMintStamp || verified.expiresAt <= Date.now() + 5000) {
+          const jwt = (await sdk(['auth', 'get-bytecloud-jwt-token'], signal, home, profile)).trim();
+          const expiresAt = tokenExpiry(jwt, 'cn');
+          const tokenFingerprint = bytedcliSafeFingerprint(jwt);
+          const fingerprint = verified?.tokenFingerprint === tokenFingerprint && verified.expiresAt > Date.now()
+            ? verified.accountFingerprint : accountFingerprint(await userinfo(jwt, signal), jwt);
+          const afterStamp = sessionCacheStamp(home, profile);
+          verified = { tokenFingerprint, expiresAt, accountFingerprint: fingerprint,
+            ...(beforeMintStamp && beforeMintStamp === afterStamp ? { cacheStamp: afterStamp } : {}) };
+          sessionAccount = verified;
+        }
+        const identity = auth?.identity as Record<string, unknown> | undefined;
+        if (typeof identity?.username !== 'string' || typeof identity?.email !== 'string'
+          || verified.accountFingerprint !== bytedcliSafeFingerprint([identity.username, identity.email.toLowerCase()])) {
+          throw new BytedcliBrokerError('binding_changed');
+        }
+        // The official account proves this cache belongs to the SDK login.
+        // Treat its creation/refresh as the same binding, while unknown or
+        // override sources retain their expiry-sensitive checks.
+        loginFingerprint = bytedcliAccountBindingFingerprint({ ...data, auth_source: 'bytecloud_auth' }, auth);
+      }
+      return { authenticated: data.authenticated, loginFingerprint };
     },
     mint: async ({ home, profile, signal }) => (await sdk(['auth', 'get-bytecloud-jwt-token'], signal, home, profile)).trim() || undefined,
-    userinfo: async (jwt, signal) => {
-      const envelope = parseEnvelope(await sdk(['--json', 'auth', 'userinfo'], signal, undefined, undefined, jwt));
-      if (envelope?.status !== 'success' || !envelope.data || typeof envelope.data !== 'object'
-        || (envelope.data as Record<string, unknown>).auth_source !== 'request_jwt') throw new BytedcliBrokerError('actor_identity_unverified');
-      return envelope.data as BytedcliOfficialAccount;
-    },
+    userinfo,
   };
   return new BytedcliCredentialResolver({ machineHome: options.machineHome, machineProfile: options.machineProfile, provider,
     localHome: bytedcliHomeFor, localQueue: serializedCredentialWork, readEpoch: readCliAuthEpoch, epochAllows: cliAuthEpochAllows,

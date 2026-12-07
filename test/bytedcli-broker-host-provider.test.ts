@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createBytedcliHostCredentialResolver } from '../src/core/bytedcli-broker-credentials.js';
 import { bytedcliHomeFor, serializedCredentialWork } from '../src/services/bytedcli-auth.js';
+import { BytedcliExecutor } from '../src/core/bytedcli-executor.js';
+import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
 const platform = { binding: undefined as string | undefined, result: undefined as any, calls: [] as any[] };
 vi.mock('../src/core/platform-credential-source.js', () => ({ activePlatformCredentialBindingKey: () => platform.binding,
   resolvePlatformIdentity: async (args: any) => { platform.calls.push(args); return platform.result; } }));
@@ -13,33 +15,135 @@ afterEach(() => roots.splice(0).forEach(root => rmSync(root, { recursive: true, 
 function setup(authSource = 'request_jwt') {
   const root = mkdtempSync(join(tmpdir(), 'broker-host-')); roots.push(root); const calls: any[] = [];
   const jwt = `e30.${Buffer.from(JSON.stringify({ region: 'cn', exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url')}.signature`;
+  let currentJwt = jwt;
+  let tokenSequence = 0;
+  const accounts = new Map([[jwt, { username: 'person', email: 'person@example.test' }]]);
   const trustedCli = async () => ({ executable: '/trusted/node', prefixArgs: ['/trusted/bytedcli.js'], path: '/trusted:/usr/bin:/bin',
     version: '0.199.0', stillCurrent: () => true });
-  const status = { authenticated: true, auth_as: 'user', auth_source: 'bytecloud_auth', token_expires_at: '2099-01-01T00:00:00.000Z', bytecloud_auth: {
-    site: 'bytedance', authSource: 'bytecloud_auth',
-    identity: { username: 'person', email: 'person@example.test' }, expiresAt: '2099-01-01T00:00:00.000Z' } };
+  const status = { authenticated: true, auth_as: 'user', auth_source: 'bytecloud_auth', token_expires_at: '2099-01-01T00:00:00.000Z' as string | null, bytecloud_auth: {
+    site: 'cn', status: 'ready', initialized: true, authSource: 'login', authType: 'user',
+    identity: { username: 'person', email: 'person@example.test' }, expiresAt: '2099-01-01T00:00:00.000Z', refreshTokenExpiresAt: '2099-01-31T00:00:00.000Z' } };
   let duringMint = () => {};
+  let duringUserinfo = () => {};
+  let duringSdk = () => {};
+  const cachedFiles = new Map<string, string>();
+  const persistCache = (invocation: any) => {
+    const profileIndex = invocation.argv.indexOf('--profile');
+    const data = join(invocation.env.HOME, '.local', 'share', 'bytedcli',
+      ...(profileIndex >= 0 ? ['profiles', invocation.argv[profileIndex + 1]] : []), 'data');
+    const file = join(data, 'jwt.cache.example.test.json');
+    if (cachedFiles.get(file) !== currentJwt) {
+      mkdirSync(data, { recursive: true, mode: 0o700 });
+      writeFileSync(file, JSON.stringify({ host: 'cache.example.test', token: currentJwt }), { mode: 0o600 });
+      cachedFiles.set(file, currentJwt);
+    }
+  };
   const run = async (invocation: any) => {
+    duringSdk();
     calls.push(invocation); expect(invocation.executable).toBe('/trusted/node'); expect(invocation.argv[0]).toBe('/trusted/bytedcli.js');
     expect(invocation.env.NODE_OPTIONS).toBeUndefined(); expect(invocation.env.BYTEDCLI_PROFILE).toBeUndefined();
     expect(invocation.cwd).not.toBe(process.cwd()); expect(invocation.argv).not.toContain(jwt);
     let stdout: string;
-    if (invocation.argv.includes('status')) stdout = JSON.stringify({ status: 'success', data: status });
-    else if (invocation.argv.includes('get-bytecloud-jwt-token')) { duringMint(); stdout = jwt; }
+    if (invocation.argv.includes('status')) {
+      if (status.auth_source === 'session_jwt') persistCache(invocation);
+      stdout = JSON.stringify({ status: 'success', data: status });
+    }
+    else if (invocation.argv.includes('get-bytecloud-jwt-token')) { duringMint(); persistCache(invocation); stdout = currentJwt; }
     else {
       const file = invocation.argv[invocation.argv.indexOf('--bytecloud-user-jwt-file') + 1];
-      expect(readFileSync(file, 'utf8')).toBe(jwt); expect(invocation.env.HOME).not.toBe(root);
+      const requestJwt = readFileSync(file, 'utf8');
+      expect(accounts.has(requestJwt)).toBe(true); expect(invocation.argv).not.toContain(requestJwt); expect(invocation.env.HOME).not.toBe(root);
       expect(invocation.argv).not.toContain('--profile');
-      stdout = JSON.stringify({ status: 'success', data: { username: 'person', email: 'person@example.test', auth_source: authSource } });
+      duringUserinfo();
+      stdout = JSON.stringify({ status: 'success', data: { ...accounts.get(requestJwt), auth_source: authSource } });
     }
     return { stdout: Buffer.from(stdout), stderr: Buffer.alloc(0), exitCode: 0 };
   };
   const request = { region: 'cn' as const, signal: new AbortController().signal, recheck: async () => undefined,
     actor: { credentialOpenId: 'ou_host_test_person', verifiedEmail: 'person@example.test', source: 'local' as const } };
   return { root, calls, request, jwt, status, duringMint: (run: () => void) => { duringMint = run; },
+    duringSdk: (run: () => void) => { duringSdk = run; },
+    duringUserinfo: (run: () => void) => { duringUserinfo = run; },
+    refreshCachedJwt: () => {
+      const account = { username: 'person', email: 'person@example.test' };
+      currentJwt = `e30.${Buffer.from(JSON.stringify({ ...account, sequence: ++tokenSequence, region: 'cn', exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url')}.signature`;
+      accounts.set(currentJwt, account);
+    },
+    changeCachedAccount: () => {
+      const account = { username: 'different', email: 'different@example.test' };
+      currentJwt = `e30.${Buffer.from(JSON.stringify({ ...account, region: 'cn', exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url')}.signature`;
+      accounts.set(currentJwt, account);
+    },
     options: { machineHome: root, machineProfile: 'shared', privateRoot: join(root, 'private'), trustedCli, run } };
 }
 describe('production host credential assembly through fake SDK only', () => {
+  it('keeps three concurrent machine reads within their request deadlines with a stable session JWT cache', async () => {
+    vi.useFakeTimers();
+    let executor: BytedcliExecutor | undefined;
+    try {
+      const s = setup(); s.status.auth_source = 'session_jwt'; s.status.token_expires_at = null;
+      s.duringSdk(() => vi.advanceTimersByTime(2_000));
+      const leases = await createBytedcliHostCredentialResolver(s.options);
+      executor = new BytedcliExecutor({ privateRoot: join(s.root, 'requests'), leases,
+        trustedCli: s.options.trustedCli, audit: { append: async () => {} },
+        run: async () => ({ stdout: Buffer.from('read-result'), stderr: Buffer.alloc(0), exitCode: 0 }) });
+      const responses = await Promise.all(['first', 'second', 'third'].map(requestId => executor!.execute({ requestId,
+        operation: parseBytedcliOperation(['codebase', 'repo', 'get', 'org/repo']),
+        authority: { daemonBootId: 'boot', botAppId: 'app', sessionId: requestId, turnId: 'turn',
+          workerGeneration: 1, dispatchAttempt: 1, policyFingerprint: 'policy', recheck: async () => undefined } })));
+      expect(responses.map(response => response.outcome)).toEqual(['completed', 'completed', 'completed']);
+      expect(responses.map(response => Buffer.from(response.stdoutBase64, 'base64').toString())).toEqual(['read-result', 'read-result', 'read-result']);
+    } finally { await executor?.close(); vi.useRealTimers(); }
+  });
+  it.each(['machine', 'actor'] as const)('allows verified session JWT refresh during %s mint and later lease checks', async kind => {
+    const s = setup(); s.status.auth_source = 'session_jwt'; s.status.token_expires_at = null;
+    if (kind === 'actor') mkdirSync(bytedcliHomeFor(s.request.actor.credentialOpenId), { recursive: true, mode: 0o700 });
+    s.duringMint(() => { s.refreshCachedJwt(); s.status.bytecloud_auth.expiresAt = '2099-02-01T00:00:00.000Z'; });
+    const resolver = await createBytedcliHostCredentialResolver(s.options);
+    const lease = await resolver[kind](s.request);
+    s.refreshCachedJwt();
+    s.status.bytecloud_auth.refreshTokenExpiresAt = '2099-03-01T00:00:00.000Z';
+    expect(await lease.stillCurrent()).toBeUndefined();
+    expect(lease.accountUsername).toBe('person');
+  });
+  it.each(['machine', 'actor'] as const)('allows the SDK to populate its same-account session JWT cache during %s mint', async kind => {
+    const s = setup();
+    if (kind === 'actor') mkdirSync(bytedcliHomeFor(s.request.actor.credentialOpenId), { recursive: true, mode: 0o700 });
+    s.duringMint(() => { s.status.auth_source = 'session_jwt'; s.status.token_expires_at = null; });
+    const resolver = await createBytedcliHostCredentialResolver(s.options);
+    const lease = await resolver[kind](s.request);
+    expect(await lease.stillCurrent()).toBeUndefined();
+  });
+  it.each(['during-mint', 'after-mint'] as const)('rejects a cached JWT account swap %s while SDK identity and expiry remain unchanged', async phase => {
+    const s = setup(); s.status.auth_source = 'session_jwt'; s.status.token_expires_at = null;
+    if (phase === 'during-mint') s.duringMint(s.changeCachedAccount);
+    const resolver = await createBytedcliHostCredentialResolver(s.options);
+    if (phase === 'during-mint') await expect(resolver.machine(s.request)).rejects.toMatchObject({ code: 'binding_changed' });
+    else {
+      const lease = await resolver.machine(s.request); s.changeCachedAccount();
+      await expect(lease.stillCurrent()).rejects.toMatchObject({ code: 'binding_changed' });
+    }
+  });
+  it.each(['userinfo', 'authority'] as const)('rejects the old lease when it expires while waiting for %s during refreshed-token validation', async waitAt => {
+    vi.useFakeTimers();
+    try {
+      const s = setup(); s.status.auth_source = 'session_jwt'; s.status.token_expires_at = null;
+      let authorityWaiting = false;
+      s.request.recheck = async () => {
+        if (authorityWaiting) { authorityWaiting = false; vi.advanceTimersByTime(20_000); }
+        return undefined;
+      };
+      const resolver = await createBytedcliHostCredentialResolver(s.options);
+      const lease = await resolver.machine(s.request);
+      vi.advanceTimersByTime(lease.expiresAt - Date.now() - 10_000);
+      s.refreshCachedJwt();
+      s.duringUserinfo(() => {
+        if (waitAt === 'userinfo') vi.advanceTimersByTime(20_000);
+        else authorityWaiting = true;
+      });
+      expect(await lease.stillCurrent()).toBe('authorization_revoked');
+    } finally { vi.useRealTimers(); }
+  });
   it.each(['machine', 'actor'] as const)('allows same-account refresh during %s mint and later lease checks', async kind => {
     const s = setup();
     if (kind === 'actor') mkdirSync(bytedcliHomeFor(s.request.actor.credentialOpenId), { recursive: true, mode: 0o700 });
@@ -78,6 +182,7 @@ describe('production host credential assembly through fake SDK only', () => {
     delete (s.status as { auth_source?: string }).auth_source;
     delete (s.status as { token_expires_at?: string }).token_expires_at;
     delete (s.status.bytecloud_auth as { expiresAt?: string }).expiresAt;
+    delete (s.status.bytecloud_auth as { refreshTokenExpiresAt?: string }).refreshTokenExpiresAt;
     const resolver = await createBytedcliHostCredentialResolver(s.options);
     await expect(resolver.machine(s.request)).rejects.toMatchObject({ code: 'machine_auth_required' });
   });
