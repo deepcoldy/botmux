@@ -580,14 +580,18 @@ export async function stopPluginServices(
     const desired = options.shutdownSupervisor ? readPluginSupervisorDesired() : undefined;
     const result = options.shutdownSupervisor ? readPluginSupervisorResult() : undefined;
     const hostState = options.shutdownSupervisor ? readPluginSupervisorState() : undefined;
+    const unfinishedProcs = !!hostState?.procs.some(
+      proc => proc.pid > 1 || proc.status === 'online' || proc.status === 'launching',
+    );
     const recoveryEvidence = result !== undefined
       || existsSync(join(pluginSupervisorDir(), 'owner.lock'))
-      || (hostState?.supervisorPid ?? 0) > 0;
+      || (hostState?.supervisorPid ?? 0) > 0
+      || unfinishedProcs;
     const shutdownIncomplete = !!desired && (
       Object.values(desired.services).some(item => item.running)
       || existsSync(join(pluginSupervisorDir(), 'owner.lock'))
       || (hostState?.supervisorPid ?? 0) > 0
-      || !!hostState?.procs.some(proc => proc.pid > 1 || proc.status === 'online' || proc.status === 'launching')
+      || unfinishedProcs
       || (result !== undefined && !hostState)
     );
     const atomicRecovery = shutdownIncomplete && !pluginSupervisorAlive(result)

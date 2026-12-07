@@ -190,6 +190,11 @@ function supervisorMayBeActive(result: PluginSupervisorResult | undefined): bool
 
 export function supervisorIdentityConflict(result: PluginSupervisorResult | undefined): boolean {
   if (supervisorProvenActive()) return false;
+  const state = readPluginSupervisorState();
+  if (state && liveOrUnverified(
+    state.supervisorPid, state.supervisorProcessStart,
+    readFleetDurableProcessIdentity(state.supervisorPid, state.supervisorProcessStart),
+  )) return true;
   if (!result || supervisorProcessExited(result.pid)) return false;
   // A live but unverified or contradictory identity is never a recovery host.
   return true;

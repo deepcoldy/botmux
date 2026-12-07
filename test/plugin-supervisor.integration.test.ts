@@ -560,6 +560,72 @@ describe('plugin services on the built-in supervisor', () => {
       expect(proc(ids[1])?.status).toBe('stopped');
     }, 60_000);
 
+  it('recovers state-only live orphans without a result or owner lock', async () => {
+    const ids = ['state-orphan-a', 'state-orphan-b'];
+    for (const id of ids) fixture(id, { envInheritance: 'system' });
+    await startPluginServices(ids);
+    for (const id of ids) await ready(id);
+    const owner = readPluginSupervisorResult()!.pid;
+    const childPids = ids.map(id => proc(id)!.pid!);
+    process.kill(owner, 'SIGKILL');
+    await until(() => !pidAlive(owner), 'state-orphan host exit');
+    rmSync(pluginSupervisorResultPath(), { force: true });
+    rmSync(join(pluginSupervisorDir(), 'owner.lock'), { force: true });
+    const state = readFleetState(pluginSupervisorStatePath())!;
+    state.supervisorPid = 0;
+    writeFileSync(pluginSupervisorStatePath(), JSON.stringify(state));
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await stopPluginServices(undefined, { shutdownSupervisor: true });
+    }
+    for (const pid of childPids) expect(pidAlive(pid)).toBe(false);
+    const desired = readPluginSupervisorDesired();
+    for (const id of ids) expect(desired.services[id].running).toBe(false);
+    expect(existsSync(join(pluginSupervisorDir(), 'owner.lock'))).toBe(false);
+    expect(readFleetState(pluginSupervisorStatePath())!.supervisorPid).toBe(0);
+
+    await startPluginServices([ids[0]]);
+    await ready(ids[0]);
+    expect(proc(ids[1])?.pid).toBeUndefined();
+    expect(proc(ids[1])?.status).toBe('stopped');
+  }, 60_000);
+
+  it('rejects live state with missing identity without launching a competing host', async () => {
+    const ids = ['triad-a', 'triad-b'];
+    for (const id of ids) fixture(id, { envInheritance: 'system' });
+    await startPluginServices(ids);
+    for (const id of ids) await ready(id);
+    const owner = readPluginSupervisorResult()!.pid;
+    const childPids = ids.map(id => proc(id)!.pid!);
+    const ownerLock = join(pluginSupervisorDir(), 'owner.lock');
+    try {
+      rmSync(pluginSupervisorResultPath(), { force: true });
+      const state = readFleetState(pluginSupervisorStatePath())!;
+      delete state.supervisorProcessStart;
+      writeFileSync(pluginSupervisorStatePath(), JSON.stringify(state));
+      writeFileSync(ownerLock, '');
+      const old = new Date(Date.now() - 2_000);
+      utimesSync(ownerLock, old, old);
+
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        await expect(stopPluginServices(undefined, { shutdownSupervisor: true })).rejects.toThrow();
+        expect(pidAlive(owner)).toBe(true);
+        for (const pid of childPids) expect(pidAlive(pid)).toBe(true);
+        expect(readFleetState(pluginSupervisorStatePath())!.supervisorPid).toBe(owner);
+        expect(readPluginSupervisorResult()).toBeUndefined();
+        expect(existsSync(ownerLock)).toBe(true);
+        const desired = readPluginSupervisorDesired();
+        for (const id of ids) expect(desired.services[id].running).toBe(true);
+      }
+    } finally {
+      if (pidAlive(owner)) process.kill(owner, 'SIGKILL');
+      for (const pid of childPids) {
+        if (pidAlive(pid)) process.kill(pid, 'SIGKILL');
+      }
+      rmSync(ownerLock, { force: true });
+    }
+  }, 30_000);
+
   it('rejects a legacy ACK and rolls back the admitted system service', async () => {
     const { record } = fixture('downgraded-ack');
     const definition = (await loadPluginServiceDefinition(record))!;
