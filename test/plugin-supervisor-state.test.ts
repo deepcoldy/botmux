@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readPluginProcesses, changePluginService } from '../src/core/plugins/supervisor-client.js';
+import { readPluginProcesses, changePluginService, shouldLaunchPluginSupervisor } from '../src/core/plugins/supervisor-client.js';
 import { assertPluginServiceStopped } from '../src/core/plugins/service-manager.js';
 import { readDurableProcessIdentity } from '../src/utils/process-identity.js';
 import {
@@ -62,6 +62,13 @@ describe('plugin supervisor lifecycle evidence', () => {
     expect(readPluginSupervisorResult()?.capabilities).toBeUndefined();
     write(pluginSupervisorResultPath(), { revision: '', pid: process.pid, capabilities: 'external-env-inheritance-v1' });
     expect(() => readPluginSupervisorResult()).toThrow('plugin_supervisor_invalid_result');
+  });
+
+  it('launches a new host only when no current or proven-live owner exists', () => {
+    expect(shouldLaunchPluginSupervisor(false, false, false)).toBe(true);
+    expect(shouldLaunchPluginSupervisor(false, false, true)).toBe(false);
+    expect(shouldLaunchPluginSupervisor(false, true, false)).toBe(false);
+    expect(shouldLaunchPluginSupervisor(true, false, false)).toBe(false);
   });
 
   it.each([

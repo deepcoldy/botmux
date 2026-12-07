@@ -107,11 +107,17 @@ export function resolvePluginServiceRuntime(spec: PluginServiceSpec): PluginServ
   if (direct.kind === 'bun') {
     const standalone = isStandaloneBinary();
     const hostBun = standalone || typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
-    const runtimeArgs = [...direct.args, '--no-env-file'];
+    const runtimeArgs = [...direct.args];
+    const boundaryArgs = ['--no-env-file'];
     if (standalone) {
       env.BUN_BE_BUN = '1';
-      runtimeArgs.push('--preload', ensurePluginServicePreload());
+      boundaryArgs.push('--preload', ensurePluginServicePreload());
     }
+    // Bun treats everything after `--` as positional. Keep both dotenv and
+    // preload controls in the option region instead of turning them into a
+    // script name for the valid `env -S bun --` shebang form.
+    const separator = runtimeArgs.indexOf('--');
+    runtimeArgs.splice(separator === -1 ? runtimeArgs.length : separator, 0, ...boundaryArgs);
     command = hostBun ? process.execPath : direct.command;
     args = [...runtimeArgs, runtime.script, ...runtime.args];
   }

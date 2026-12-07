@@ -19,7 +19,7 @@ import { botmuxHome } from './paths.js';
 import {
   pluginServiceName, pluginSupervisorDir, readPluginSupervisorState,
   pluginSupervisorDesiredPath, readPluginSupervisorDesired, readPluginSupervisorResult,
-  PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE,
+  PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE, PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
   type PluginServiceSpec, type PluginSupervisorResult,
 } from './supervisor-store.js';
 
@@ -106,13 +106,19 @@ export function readPluginProcesses(): PluginProcessInfo[] {
   return [...processes.values()];
 }
 
+export function shouldLaunchPluginSupervisor(hasCurrent: boolean, alive: boolean, provenActive: boolean): boolean {
+  return !hasCurrent && !alive && !provenActive;
+}
+
 function supervisorAlive(result = readPluginSupervisorResult()): boolean {
   return !!result && pidAlive(result.pid) && !!result.processStart
     && readFleetDurableProcessIdentity(result.pid, result.processStart) === result.processStart;
 }
 
-function supportsExternalEnvInheritance(result: PluginSupervisorResult): boolean {
-  return result.capabilities?.includes(PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE) === true;
+function supportsExternalService(result: PluginSupervisorResult, spec: PluginServiceSpec): boolean {
+  if (result.capabilities?.includes(PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE) !== true) return false;
+  return !spec.external.runtime
+    || result.capabilities.includes(PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION);
 }
 
 function liveOrUnverified(pid: number, recorded: string | undefined, current: string | undefined): boolean {
@@ -121,31 +127,53 @@ function liveOrUnverified(pid: number, recorded: string | undefined, current: st
   return recorded === current;
 }
 
-function ownerLockMayBeActive(): boolean {
+interface OwnerLockHolder { pid: number; procStart?: string; bootId?: string }
+
+function readOwnerLockEvidence(): { present: boolean; holder?: OwnerLockHolder } {
   const path = join(pluginSupervisorDir(), 'owner.lock');
-  if (!existsSync(path)) return false;
+  if (!existsSync(path)) return { present: false };
   let raw: string;
-  try { raw = readFileSync(path, 'utf8').trim(); } catch { return true; }
-  let holder: { pid: number; procStart?: string; bootId?: string } | undefined;
+  try { raw = readFileSync(path, 'utf8').trim(); } catch { return { present: true }; }
   try {
-    if (/^\d+$/.test(raw)) holder = { pid: Number(raw) };
-    else {
-      const value = JSON.parse(raw) as { pid?: unknown; procStart?: unknown; bootId?: unknown };
-      if (value && Number.isSafeInteger(value.pid) && (value.pid as number) > 1
-        && (value.procStart === undefined || typeof value.procStart === 'string')
-        && (value.bootId === undefined || typeof value.bootId === 'string')) {
-        holder = value as { pid: number; procStart?: string; bootId?: string };
-      }
+    if (/^\d+$/.test(raw)) {
+      const pid = Number(raw);
+      return Number.isSafeInteger(pid) && pid > 1 ? { present: true, holder: { pid } } : { present: true };
     }
-  } catch { return true; }
-  // An empty/unreadable lock is an initialization window or unknown owner,
+    const value = JSON.parse(raw) as { pid?: unknown; procStart?: unknown; bootId?: unknown };
+    if (value && Number.isSafeInteger(value.pid) && (value.pid as number) > 1
+      && (value.procStart === undefined || typeof value.procStart === 'string')
+      && (value.bootId === undefined || typeof value.bootId === 'string')) {
+      return { present: true, holder: value as OwnerLockHolder };
+    }
+  } catch { /* unreadable/invalid owner evidence is uncertain below */ }
+  return { present: true };
+}
+
+function staleOwnerBoot(holder: OwnerLockHolder): boolean {
+  if (!holder.bootId) return false;
+  const boot = readLinuxBootIdentity();
+  return !!boot && boot !== holder.bootId;
+}
+
+function ownerLockMayBeActive(): boolean {
+  const { present, holder } = readOwnerLockEvidence();
+  if (!present) return false;
+  // Empty/unreadable evidence is an initialization window or unknown owner,
   // never proof that a legacy host is absent.
-  if (!holder || !Number.isSafeInteger(holder.pid) || holder.pid <= 1) return true;
-  if (holder.bootId) {
-    const boot = readLinuxBootIdentity();
-    if (boot && boot !== holder.bootId) return false;
-  }
+  if (!holder) return true;
+  if (staleOwnerBoot(holder)) return false;
   return liveOrUnverified(holder.pid, holder.procStart, readProcessStartIdentity(holder.pid));
+}
+
+function supervisorProvenActive(): boolean {
+  const state = readPluginSupervisorState();
+  if (state?.supervisorProcessStart && pidAlive(state.supervisorPid)
+    && readFleetDurableProcessIdentity(state.supervisorPid, state.supervisorProcessStart) === state.supervisorProcessStart) {
+    return true;
+  }
+  const { holder } = readOwnerLockEvidence();
+  if (!holder?.procStart || staleOwnerBoot(holder)) return false;
+  return pidAlive(holder.pid) && readProcessStartIdentity(holder.pid) === holder.procStart;
 }
 
 function supervisorMayBeActive(result: PluginSupervisorResult | undefined): boolean {
@@ -319,7 +347,7 @@ export async function changePluginService(
       // spawn. Reject BEFORE publishing the desired spec; stop/remove remain
       // available so the operator can replace that host with stop --all.
       const alive = supervisorAlive(result);
-      if ((alive && !supportsExternalEnvInheritance(result!))
+      if ((alive && !supportsExternalService(result!, spec))
         || (!alive && supervisorMayBeActive(result))) {
         throw externalEnvInheritanceHostRequired();
       }
@@ -336,7 +364,7 @@ export async function changePluginService(
   desired.target = pluginId;
   mkdirSync(pluginSupervisorDir(), { recursive: true, mode: 0o700 });
   atomicWriteFileSync(pluginSupervisorDesiredPath(), JSON.stringify(desired), { mode: 0o600, durable: true, followTargetSymlink: false });
-  if (!current && !supervisorAlive()) launchSupervisor();
+  if (shouldLaunchPluginSupervisor(!!current, supervisorAlive(), supervisorProvenActive())) launchSupervisor();
   const timeoutMs = Math.max(30_000, killTimeoutMs + 10_000);
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -348,7 +376,7 @@ export async function changePluginService(
       // A legacy ACK arrives AFTER upsertExternal. Do not merely reject the
       // response: cancel autorestart and stop any child that was just admitted.
       if (operation === 'start' && spec?.external.envInheritance === 'system'
-        && !supportsExternalEnvInheritance(result)) {
+        && !supportsExternalService(result, spec)) {
         const capabilityError = externalEnvInheritanceHostRequired();
         try {
           await changePluginService(pluginId, 'stop');

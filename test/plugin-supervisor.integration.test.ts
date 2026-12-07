@@ -18,6 +18,7 @@ import {
   readPluginSupervisorDesired, readPluginSupervisorResult,
   pluginSupervisorDesiredPath, pluginSupervisorStatePath, pluginSupervisorResultPath,
   pluginSupervisorDir, PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE,
+  PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
 } from '../src/core/plugins/supervisor-store.js';
 import { readFleetState } from '../src/core/fleet-state-store.js';
 import {
@@ -236,6 +237,7 @@ describe('plugin services on the built-in supervisor', () => {
     };
     await startPluginServices(['isolated-env', 'legacy-env']);
     expect(readPluginSupervisorResult()?.capabilities).toContain(PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE);
+    expect(readPluginSupervisorResult()?.capabilities).toContain(PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION);
     await ready('isolated-env'); await ready('legacy-env');
     let previous = check();
     const legacy = JSON.parse(readFileSync(join(home, 'legacy-env.ready'), 'utf8'));
@@ -341,6 +343,26 @@ describe('plugin services on the built-in supervisor', () => {
     expect(proc('crash-runtime')!.configHash).toBe(initialHash);
   }, 45_000);
 
+  it('refuses a runtime spec when the host has only the environment capability', async () => {
+    const { record } = fixture('runtime-capability', {
+      envInheritance: 'system', extensionlessRuntime: 'bun',
+    });
+    const definition = (await loadPluginServiceDefinition(record))!;
+    const spec = resolvePluginServiceSpec(record, definition);
+    expect(spec.external.runtime?.resolveOnSpawn).toBe('shebang');
+    const host = await startLegacyAckHost([PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE]);
+    try {
+      const error = await changePluginService('runtime-capability', 'start', spec).then(
+        () => undefined,
+        reason => reason as Error,
+      );
+      expect(error?.message).toContain('plugin_supervisor_env_inheritance_unsupported');
+      expect(existsSync(pluginSupervisorDesiredPath())).toBe(false);
+    } finally {
+      await host.stop();
+    }
+  }, 30_000);
+
   it('keeps all compatible with a legacy ACK host but refuses system before changing desired', async () => {
     const { record } = fixture('legacy-protocol');
     const definition = (await loadPluginServiceDefinition(record))!;
@@ -390,6 +412,54 @@ describe('plugin services on the built-in supervisor', () => {
       await host.stop();
     }
   }, 30_000);
+
+  it('recovers stop --all after a live supervisor loses its result', async () => {
+    fixture('stop-missing-result', { envInheritance: 'system' });
+    await startPluginServices(['stop-missing-result']);
+    await ready('stop-missing-result');
+    const owner = readFleetState(pluginSupervisorStatePath())!.supervisorPid;
+    const child = proc('stop-missing-result')!.pid!;
+    rmSync(pluginSupervisorResultPath(), { force: true });
+
+    await stopPluginServices(['stop-missing-result'], { shutdownSupervisor: true });
+    expect(pidAlive(owner)).toBe(false);
+    expect(pidAlive(child)).toBe(false);
+    expect(readPluginSupervisorDesired().services['stop-missing-result'].running).toBe(false);
+    expect(existsSync(join(pluginSupervisorDir(), 'owner.lock'))).toBe(false);
+
+    await startPluginServices(['stop-missing-result']);
+    await ready('stop-missing-result');
+    expect(readFleetState(pluginSupervisorStatePath())!.supervisorPid).not.toBe(owner);
+  }, 45_000);
+
+  it('recovers stop --all through a stale empty owner lock and permits a later start', async () => {
+    const { record } = fixture('stale-empty-owner', { envInheritance: 'system' });
+    const spec = resolvePluginServiceSpec(record, (await loadPluginServiceDefinition(record))!);
+    mkdirSync(pluginSupervisorDir(), { recursive: true });
+    writeFileSync(pluginSupervisorDesiredPath(), JSON.stringify({
+      revision: 'crashed-first-start', target: 'stale-empty-owner',
+      services: { 'stale-empty-owner': { spec, running: true } },
+    }));
+    const before = readFileSync(pluginSupervisorDesiredPath(), 'utf8');
+    const ownerLock = join(pluginSupervisorDir(), 'owner.lock');
+    writeFileSync(ownerLock, '');
+    await delay(1_200);
+
+    const error = await changePluginService('stale-empty-owner', 'start', spec).then(
+      () => undefined,
+      reason => reason as Error,
+    );
+    expect(error?.message).toContain('plugin_supervisor_env_inheritance_unsupported');
+    expect(readFileSync(pluginSupervisorDesiredPath(), 'utf8')).toBe(before);
+
+    await stopPluginServices(['stale-empty-owner'], { shutdownSupervisor: true });
+    expect(readPluginSupervisorDesired().services['stale-empty-owner'].running).toBe(false);
+    expect(existsSync(ownerLock)).toBe(false);
+    expect(readFleetState(pluginSupervisorStatePath())!.supervisorPid).toBe(0);
+
+    await startPluginServices(['stale-empty-owner']);
+    await ready('stale-empty-owner');
+  }, 45_000);
 
   it('rejects a legacy ACK and rolls back the admitted system service', async () => {
     const { record } = fixture('downgraded-ack');

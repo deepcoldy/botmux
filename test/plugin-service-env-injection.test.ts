@@ -216,6 +216,11 @@ describe('plugin service host env injection, webhooks port/token, and liveness r
     expect(spec.external.command).toBe(isBunRuntime() ? process.execPath : 'bun');
     expect(spec.external.args).toEqual(['--no-env-file', script]);
 
+    writeFileSync(script, '#!/usr/bin/env -S bun --\nsetInterval(() => {}, 1000);\n');
+    const separated = resolvePluginServiceSpec(record, definition);
+    expect(separated.external.command).toBe(isBunRuntime() ? process.execPath : 'bun');
+    expect(separated.external.args).toEqual(['--no-env-file', '--', script]);
+
     writeFileSync(script, '#!/bin/sh\nexit 0\n');
     const shell = resolvePluginServiceSpec(record, definition);
     expect(shell.external.command).toBe(script);

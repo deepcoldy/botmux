@@ -423,7 +423,7 @@ try {
   writeFileSync(definitionFile, readFileSync(definitionFile, 'utf8')
     .replace("script: './service/server.cjs'", "script: './service/run'"));
   const shebangService = join(plugin, 'dist', 'service', 'run');
-  writeFileSync(shebangService, `#!/usr/bin/env bun\n${readFileSync(join(plugin, 'dist', 'service', 'server.cjs'), 'utf8')}`);
+  writeFileSync(shebangService, `#!/usr/bin/env -S bun --\n${readFileSync(join(plugin, 'dist', 'service', 'server.cjs'), 'utf8')}`);
   chmodSync(shebangService, 0o755);
   cli(['install', plugin]);
   writeFileSync(join(home, '.botmux', 'plugins', 'binary-smoke', 'dist', '.env'), 'SYNTH_CWD_FILE_TOKEN=synthetic-cwd\n');

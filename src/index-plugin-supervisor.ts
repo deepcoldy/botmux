@@ -15,7 +15,7 @@ import { botmuxHome } from './core/plugins/paths.js';
 import {
   pluginSupervisorDir, pluginSupervisorStatePath, pluginSupervisorResultPath,
   readPluginSupervisorDesired, readPluginSupervisorState, type PluginServiceSpec,
-  PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE,
+  PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE, PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
 } from './core/plugins/supervisor-store.js';
 
 installStdioEpipeGuard();
@@ -99,7 +99,10 @@ async function main(): Promise<void> {
     let revision = '';
     const acknowledge = (value: string, error?: string) => atomicWriteFileSync(pluginSupervisorResultPath(), JSON.stringify({
       revision: value, pid: process.pid, processStart: readFleetDurableProcessIdentity(process.pid),
-      capabilities: [PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE], ...(error ? { error } : {}),
+      capabilities: [
+        PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE,
+        PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
+      ], ...(error ? { error } : {}),
     }), { mode: 0o600, followTargetSymlink: false });
     acknowledge('');
     try {

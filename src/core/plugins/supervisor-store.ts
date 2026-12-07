@@ -19,6 +19,8 @@ export const pluginServiceName = (id: string) => `botmux-plugin-${assertValidPlu
 /** Present only in hosts that enforce externalParentEnv at the final spawn
  * boundary. Legacy hosts omit the whole capabilities field. */
 export const PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE = 'external-env-inheritance-v1';
+/** Hosts that re-resolve spec.external.runtime before every actual spawn. */
+export const PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION = 'external-runtime-resolution-v1';
 
 /** Bun reads BUN_BE_BUN before loading the entry. Remove that bootstrap-only
  * switch before plugin code runs, or nested botmux commands enter Bun's CLI.
