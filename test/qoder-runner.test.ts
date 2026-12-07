@@ -415,6 +415,17 @@ async function waitFor(check: () => boolean, timeoutMs = 20_000, label?: string)
   }
 }
 
+/**
+ * Outer per-test budget for the multi-phase real-process suites. Each serial
+ * `waitFor` below polls with a 20s deadline; the heaviest case (the combined
+ * interrupt/Ctrl-C test) chains six such waits across three phases, so the
+ * outer cap must stay above their serial sum (6 × 20s = 120s) plus process
+ * spawn/teardown margin. 150s also stays under the Bun shard harness's
+ * per-test `--timeout=180000`. A tight 30s outer cap can kill a test that is
+ * still progressing through slow phases under CI load (R2 on #4714).
+ */
+const HEAVY_TEST_TIMEOUT_MS = 150_000;
+
 /** Wait until a turn's `final` marker AND the trailing post-final OSC 7501 `idle`
  *  marker have both arrived on stdout (they are written in separate stdout writes
  *  and can arrive across pipe chunks). Comparing byte offsets guarantees a forged
@@ -619,7 +630,7 @@ describe('qoder-runner', () => {
     ]);
     expect(log.filter(e => e.type === 'rpc' && e.msg.method === 'session/prompt')).toHaveLength(3);
     expect(log.filter(e => e.type === 'rpc' && e.msg.method === 'session/close')).toHaveLength(1);
-  }, 30_000);
+  }, HEAVY_TEST_TIMEOUT_MS);
 
   it('publishes null reasoning_observed when model does not expose reasoning_effort', async () => {
     const r = startRunner(['--model', 'qoder-lite']);
@@ -688,7 +699,7 @@ describe('qoder-runner', () => {
       turnId: 'turn-form',
     });
     expect(askServer.requests).toHaveLength(2);
-  }, 30_000);
+  }, HEAVY_TEST_TIMEOUT_MS);
 
   it('releases idle ACP child after --idle-timeout-ms and transparently resumes via session/resume', async () => {
     const r = startRunner(['--idle-timeout-ms', '120']);
@@ -721,7 +732,7 @@ describe('qoder-runner', () => {
     expect(finals).toHaveLength(1);
     expect(finals[0]!.payload.turnId).toBe('turn-forge');
     expect(parseOsc7501Events(r.h.stdout).map(e => e.state)).toEqual(['idle', 'working', 'idle']);
-  }, 30_000);
+  }, HEAVY_TEST_TIMEOUT_MS);
 
   it('exits with code 2 when required CLI arguments are missing or invalid', async () => {
     const child = spawnTsScript(resolve('src/qoder-runner.ts'), ['--permission-mode', 'invalid-mode']) as ChildProcessWithoutNullStreams;
@@ -778,7 +789,7 @@ describe('qoder-runner', () => {
     expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'turn-recover')?.payload).toMatchObject({
       content: 'echo:recovered|images=0|mode=yolo|model=qoder-pro|effort=medium',
     });
-  }, 30_000);
+  }, HEAVY_TEST_TIMEOUT_MS);
 
   it('treats idle interrupt/Ctrl-C as no-op and cleanly unwinds interrupts during session.open() and Ask waits', async () => {
     // 1) Idle interrupt + raw Ctrl-C must be no-ops (no bogus final, runner stays alive).
@@ -817,7 +828,7 @@ describe('qoder-runner', () => {
       errorCode: 'cancelled',
       turnId: 'turn-ask-cancel',
     });
-  }, 30_000);
+  }, HEAVY_TEST_TIMEOUT_MS);
 
   it('discards oversized stdin frames without killing or wedging subsequent valid frames, and forwards dash-prefixed prompts safely', async () => {
     const r = startRunner(['--append-system-prompt', '- leading dash\n--model fake']);
@@ -841,7 +852,7 @@ describe('qoder-runner', () => {
     const spawns = readLog(r.h.log).filter(e => e.type === 'spawn');
     expect(spawns).toHaveLength(1);
     expect(spawns[0].args).toContain('--append-system-prompt=- leading dash\n--model fake');
-  }, 30_000);
+  }, HEAVY_TEST_TIMEOUT_MS);
 
   it('streams structured cot markers for thinking, interim text, _meta toolName, diff, and plan strictly before final without leaking final reply', async () => {
     const r = startRunner();
@@ -944,7 +955,7 @@ describe('qoder-runner', () => {
     expect(budgetCotEntries.some(e => e.kind === 'tool_result' && e.id === 'tc-hang')).toBe(false);
     // Substring check also catches a buffered tail coalesced into a flush entry.
     expect(JSON.stringify(budgetCotEntries)).not.toContain('未到边界的尾部思考');
-  }, 30_000);
+  }, HEAVY_TEST_TIMEOUT_MS);
 
   it('keeps CoT clean across /compact and rejects frames with present-but-invalid identity fail-closed', async () => {
     const r = startRunner();
@@ -1001,5 +1012,5 @@ describe('qoder-runner', () => {
       .flatMap(m => m.payload.entries as Array<Record<string, unknown>>);
     expect(recoveryCot.some(e => e.kind === 'tool_call' && e.id === 'tc-edit-1')).toBe(true);
     expect(recoveryCot.some(e => e.kind === 'tool_result' && e.result === 'edit src/app.ts (+1/-1)')).toBe(true);
-  }, 30_000);
+  }, HEAVY_TEST_TIMEOUT_MS);
 });
