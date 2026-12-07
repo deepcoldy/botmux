@@ -342,7 +342,8 @@ try {
   const pluginState = join(home, '.botmux', 'plugin-supervisor', 'state.json');
   const emptyPath = join(home, 'empty-path');
   mkdirSync(emptyPath);
-  const pluginEnv = { ...childEnv, PATH: emptyPath };
+  const pluginEnv = { ...childEnv, PATH: emptyPath, SYNTH_PARENT_TOKEN: 'synthetic-parent', SYNTH_EMPTY_PASSWORD: '' };
+  writeFileSync(join(home, '.botmux', '.env'), 'SYNTH_HOME_FILE_TOKEN=synthetic-home\n');
   mkdirSync(join(plugin, 'dist', 'service'), { recursive: true });
   writeFileSync(join(plugin, 'package.json'), JSON.stringify({
     name: '@botmux-ai/plugin-binary-smoke', version: '1.0.0', keywords: ['botmux-plugin'],
@@ -351,11 +352,17 @@ try {
   writeFileSync(join(plugin, 'dist', 'package.json'), '{"type":"commonjs"}');
   writeFileSync(join(plugin, 'dist', 'service', 'index.js'), `module.exports = {
     pm2: { script: './service/server.cjs', args: ['argument with spaces'], killTimeoutMs: 500,
-      env: { SMOKE_MARKER: ${JSON.stringify(marker)} } }
+      env: { SMOKE_MARKER: ${JSON.stringify(marker)}, SMOKE_ENV_POLICY: 'all', SYNTH_OWN_TOKEN: 'synthetic-own' } }
   };`);
   writeFileSync(join(plugin, 'dist', 'service', 'server.cjs'), `
     if (process.env.BUN_BE_BUN !== undefined) throw new Error('bootstrap env leaked');
     if (require.main !== module) throw new Error('service is not the main module');
+    if (process.env.SYNTH_OWN_TOKEN !== 'synthetic-own') throw new Error('explicit service env lost');
+    const isolated = process.env.SMOKE_ENV_POLICY === 'system';
+    for (const key of ['SYNTH_PARENT_TOKEN','SYNTH_EMPTY_PASSWORD','SYNTH_HOME_FILE_TOKEN','SYNTH_CWD_FILE_TOKEN']) {
+      if (isolated && Object.hasOwn(process.env,key)) throw new Error('ambient env reached isolated service');
+      if (!isolated && !Object.hasOwn(process.env,key)) throw new Error('legacy env compatibility lost');
+    }
     const nested = require('node:child_process').execFileSync(process.execPath, ['capabilities', '--json'],
       { encoding: 'utf8', timeout: 5000 });
     JSON.parse(nested); // nested botmux must not enter Bun CLI or print help
@@ -390,15 +397,25 @@ try {
   cli(['install', plugin]);
   cli(['service', 'status']);
   if (existsSync(pluginState)) throw new Error('install/status started a supervisor');
+  writeFileSync(join(home, '.botmux', 'plugins', 'binary-smoke', 'dist', '.env'), 'SYNTH_CWD_FILE_TOKEN=synthetic-cwd\n');
   cli(['service', 'start', 'binary-smoke']);
   const firstPid = await ready();
   pluginSupervisorPid = JSON.parse(readFileSync(pluginState, 'utf8')).supervisorPid;
   cli(['uninstall', 'binary-smoke'], 1); // runtime must remain intact while live
   cli(['service', 'stop', 'binary-smoke']);
   if (alive(firstPid)) throw new Error('stop returned with a live service');
+  // The same plugin opts into the generic parent boundary; other plugins keep
+  // the legacy behavior verified above. No host plugin-id special case exists.
+  const definitionFile = join(plugin, 'dist', 'service', 'index.js');
+  writeFileSync(definitionFile, readFileSync(definitionFile, 'utf8')
+    .replace("pm2: { script:", "pm2: { envInheritance: 'system', script:")
+    .replace("SMOKE_ENV_POLICY: 'all'", "SMOKE_ENV_POLICY: 'system'"));
   cli(['install', plugin]); // stopped service permits replacement
+  writeFileSync(join(home, '.botmux', 'plugins', 'binary-smoke', 'dist', '.env'), 'SYNTH_CWD_FILE_TOKEN=synthetic-cwd\n');
   cli(['service', 'start', 'binary-smoke']);
-  const secondPid = await ready(firstPid);
+  let secondPid = await ready(firstPid);
+  process.kill(secondPid, 'SIGKILL');
+  secondPid = await ready(secondPid); // automatic restart repeats the boundary
   cli(['service', 'stop', 'binary-smoke']);
   cli(['uninstall', 'binary-smoke']);
   await delay(750);
@@ -408,7 +425,7 @@ try {
   if ([join(home, '.botmux', 'pm2'), join(home, '.pm2')].some(dir => existsSync(join(dir, 'pm2.pid')))) {
     throw new Error('plugin lifecycle created PM2');
   }
-  console.log('smoke: ✅ plugin service — install/start/HTTP/guard/stop/update/uninstall without PM2');
+  console.log('smoke: ✅ plugin service — install/start/HTTP/env-policy/restart/guard/stop/update/uninstall without PM2');
 
   process.kill(pluginSupervisorPid, 'SIGTERM');
   const shutdownDeadline = Date.now() + 5_000;

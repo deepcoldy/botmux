@@ -6,6 +6,7 @@ import type { FleetBotSpec } from '../fleet-supervisor.js';
 import { parseFleetState } from '../fleet-state-store.js';
 import { assertProjectionIdentity } from '../fleet-supervisor-policy.js';
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
+import { externalEnvInheritance } from '../external-member-env.js';
 
 /** Plugin services have their own instance of the shared fleet supervisor so
  * ordinary bot restarts and --with-plugin retain their existing semantics. */
@@ -74,6 +75,7 @@ export function readPluginSupervisorDesired(): PluginSupervisorDesired {
       || typeof item.running !== 'boolean' || typeof item.spec.external.command !== 'string') {
       throw new Error(`plugin_supervisor_invalid_spec:${id}`);
     }
+    externalEnvInheritance(item.spec.external.envInheritance);
   }
   return value;
 }

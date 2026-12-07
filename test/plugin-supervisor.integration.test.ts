@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawnTsScript } from './helpers/ts-runner.js';
+import { spawnTsScript, isBunRuntime } from './helpers/ts-runner.js';
 import { fileURLToPath } from 'node:url';
 import { installLocalPlugin } from '../src/core/plugins/install.js';
 import {
@@ -20,6 +20,7 @@ import {
 } from '../src/core/fleet-process-identity.js';
 import { readFleetDurableProcessIdentity } from '../src/utils/process-identity.js';
 import { pidAlive } from '../src/core/fleet-supervisor.js';
+import { pluginRuntimeDir } from '../src/core/plugins/paths.js';
 import { sessionTempDir } from '../src/core/session-temp.js';
 import { userSystemdBusEnv } from '../src/core/session-scope.js';
 
@@ -76,7 +77,7 @@ describe('plugin services on the built-in supervisor', () => {
     rmSync(home, { recursive: true, force: true });
   });
 
-  function fixture(id: string, options: { auto?: boolean; linked?: boolean; autorestart?: boolean; killTimeoutMs?: number; body?: string } = {}) {
+  function fixture(id: string, options: { auto?: boolean; linked?: boolean; autorestart?: boolean; killTimeoutMs?: number; body?: string; envInheritance?: 'all' | 'system'; extraEnv?: Record<string, string> } = {}) {
     const root = join(home, id);
     mkdirSync(join(root, 'dist', 'service'), { recursive: true });
     mkdirSync(join(root, 'dist', 'botmux-build'));
@@ -87,7 +88,8 @@ describe('plugin services on the built-in supervisor', () => {
     }));
     writeFileSync(join(root, 'dist', 'service', 'index.js'), `module.exports = {
       pm2: { script: './service/server.cjs', args: ['hello world'],
-        env: { MARKER: ${JSON.stringify(join(home, id + '.ready'))},
+        envInheritance: ${JSON.stringify(options.envInheritance)},
+        env: { ...${JSON.stringify(options.extraEnv ?? {})}, MARKER: ${JSON.stringify(join(home, id + '.ready'))},
           OWN_VALUE: 'kept', CODEX_HOME: '/must-not-leak', BOTMUX_SESSION_ID: 'forged' },
         autorestart: ${options.autorestart !== false}, killTimeoutMs: ${options.killTimeoutMs ?? 150}, watchDelayMs: 150 }
     };`);
@@ -153,6 +155,47 @@ describe('plugin services on the built-in supervisor', () => {
     });
     expect(status, stderr).toBe(0);
   }
+
+  it('system-only services exclude ambient/file env across rebuild, crash restart and host recovery while legacy services retain explicit configuration', async () => {
+    vi.stubEnv('SYNTH_PARENT_TOKEN', 'synthetic-parent');
+    vi.stubEnv('SYNTH_EMPTY_PASSWORD', '');
+    mkdirSync(join(home, '.botmux'), { recursive: true });
+    writeFileSync(join(home, '.botmux', '.env'), 'SYNTH_HOME_FILE_TOKEN=synthetic-home\n');
+    const isolated = fixture('isolated-env', { linked: true, envInheritance: 'system', extraEnv: { SYNTH_OWN_TOKEN: 'synthetic-own' } });
+    fixture('legacy-env', { extraEnv: { SYNTH_OWN_TOKEN: 'synthetic-legacy' } });
+    for (const id of ['isolated-env', 'legacy-env']) writeFileSync(join(pluginRuntimeDir(id), '.env'), 'SYNTH_CWD_FILE_TOKEN=synthetic-cwd\n');
+    const check = () => {
+      const value = JSON.parse(readFileSync(join(home, 'isolated-env.ready'), 'utf8'));
+      expect(value.env.SYNTH_OWN_TOKEN).toBe('synthetic-own');
+      expect(value.env.OWN_VALUE).toBe('kept');
+      expect(value.cwd).toBe(realpathSync(pluginRuntimeDir('isolated-env')));
+      for (const key of ['SYNTH_PARENT_TOKEN', 'SYNTH_EMPTY_PASSWORD', 'SYNTH_HOME_FILE_TOKEN', 'SYNTH_CWD_FILE_TOKEN']) {
+        expect(Object.hasOwn(value.env, key), key).toBe(false);
+      }
+      return value.pid as number;
+    };
+    await startPluginServices(['isolated-env', 'legacy-env']);
+    await ready('isolated-env'); await ready('legacy-env');
+    let previous = check();
+    const legacy = JSON.parse(readFileSync(join(home, 'legacy-env.ready'), 'utf8'));
+    expect(legacy.env.SYNTH_PARENT_TOKEN).toBe('synthetic-parent');
+    expect(Object.hasOwn(legacy.env, 'SYNTH_EMPTY_PASSWORD')).toBe(true);
+    expect(legacy.env.SYNTH_OWN_TOKEN).toBe('synthetic-legacy');
+    if (isBunRuntime()) expect(legacy.env.SYNTH_CWD_FILE_TOKEN).toBe('synthetic-cwd');
+    writeFileSync(join(isolated.root, 'dist', 'botmux-build', 'stamp'), 'second-build');
+    await until(() => readyPid('isolated-env') !== previous && readyPid('isolated-env') === proc('isolated-env')?.pid, 'linked rebuild env');
+    previous = check();
+    process.kill(previous, 'SIGKILL');
+    await until(() => readyPid('isolated-env') !== previous && readyPid('isolated-env') === proc('isolated-env')?.pid, 'automatic restart env');
+    previous = check();
+    const owner = readFleetState(pluginSupervisorStatePath())!.supervisorPid;
+    process.kill(owner, 'SIGKILL');
+    await until(() => !pidAlive(owner), 'old host exit');
+    await startPluginServices(['isolated-env']);
+    await until(() => readyPid('isolated-env') !== previous && readyPid('isolated-env') === proc('isolated-env')?.pid, 'reconstructed host env');
+    check();
+    expect(readPluginSupervisorDesired().services['isolated-env'].spec.external.envInheritance).toBe('system');
+  }, 90_000);
 
   it('explicit stop --all exits the host and releases its owner lock after stopping members', async () => {
     fixture('one');

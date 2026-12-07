@@ -50,6 +50,13 @@ describe('plugin supervisor lifecycle evidence', () => {
     },
   );
 
+  it('rejects an unknown persisted environment policy without treating it as legacy inheritance', () => {
+    write(pluginSupervisorDesiredPath(), { revision: 'start', target: 'demo', services: {
+      demo: { running: true, spec: { name: stopped.name, external: { command: '/synthetic/service', envInheritance: 'system-typo' } } },
+    } });
+    expect(() => readPluginSupervisorDesired()).toThrow('plugin_service_env_inheritance_invalid');
+  });
+
   it.each([
     { procs: [{ ...stopped, pid: '123' }] },
     { procs: [{ pid: process.pid, status: 'online' }] },

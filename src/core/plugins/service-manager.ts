@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { externalEnvInheritance } from '../external-member-env.js';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -248,6 +249,7 @@ function serviceConfigHash(
     cwd: definitionCwd(record, definition),
     args: definition.pm2.args ?? [],
     env: baseEnv,
+    ...(externalEnvInheritance(definition.pm2.envInheritance) === 'system' ? { envInheritance: 'system' } : {}),
     autorestart: definition.pm2.autorestart !== false,
     killTimeoutMs: definition.pm2.killTimeoutMs ?? null,
     watch: linked ? linkedWatchPath(record) : false,
@@ -263,6 +265,7 @@ export function resolvePluginServiceSpec(
   const script = definitionScript(record, definition);
   const javascript = ['.js', '.cjs', '.mjs', '.ts', '.tsx', '.jsx'].includes(extname(script));
   const baseEnv = definitionEnv(record, definition);
+  const envInheritance = externalEnvInheritance(definition.pm2.envInheritance);
   const env: Record<string, string> = {
     ...baseEnv,
     BOTMUX_PLUGIN_LINKED: linked ? '1' : '0',
@@ -272,6 +275,12 @@ export function resolvePluginServiceSpec(
   // https://bun.sh/docs/bundler/executables#act-as-the-bun-cli
   delete env.BUN_BE_BUN;
   const runtimeArgs: string[] = [];
+  // Compiled services run in Bun's CLI mode below; ordinary source Bun uses
+  // the same runtime flag. Node neither accepts nor needs this Bun-only flag.
+  if (javascript && envInheritance === 'system' && (isStandaloneBinary()
+    || typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined')) {
+    runtimeArgs.push('--no-env-file');
+  }
   if (javascript && isStandaloneBinary()) {
     env.BUN_BE_BUN = '1';
     runtimeArgs.push('--preload', ensurePluginServicePreload());
@@ -289,6 +298,7 @@ export function resolvePluginServiceSpec(
       command: javascript ? process.execPath : script,
       args: [...runtimeArgs, ...(javascript ? [script] : []), ...(definition.pm2.args ?? [])],
       cwd: definitionCwd(record, definition), env,
+      ...(envInheritance === 'system' ? { envInheritance } : {}),
       autorestart: definition.pm2.autorestart !== false,
       ...(killTimeoutMs !== undefined ? { killTimeoutMs } : {}),
       configHash: serviceConfigHash(record, definition, linked, baseEnv),

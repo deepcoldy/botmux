@@ -19,6 +19,7 @@ import { join } from 'node:path';
 import { openRotatedAppendLog } from '../utils/log-rotate.js';
 import { isStandaloneBinary, resolveEntrySpawn, type BotmuxEntry } from './self-spawn.js';
 import { scrubExternalMemberEnv } from '../utils/child-env.js';
+import { externalParentEnv, type ExternalEnvInheritance } from './external-member-env.js';
 import { scrubSessionTempEnv } from './session-temp.js';
 import {
   canFleetIdentityProvePidReuse,
@@ -151,6 +152,9 @@ export interface FleetBotSpec {
      *  its own data root must resolve it internally, not via CLAUDE_CONFIG_DIR /
      *  CODEX_HOME. Anything outside the scrubbed families passes through. */
     env?: Record<string, string>;
+    /** Default all preserves legacy inheritance; system uses only OS/toolchain
+     * parent settings before merging the service's explicit env. */
+    envInheritance?: ExternalEnvInheritance;
     /** Hash of the definition this member is being started from; persisted into
      *  fleet-state so a later reconcile can detect "running from a stale config"
      *  and restart it. See FleetProcState.configHash. */
@@ -1004,7 +1008,7 @@ export class FleetSupervisor {
     // while the child resolves it back to the session scratch.
     const childCwd = spec.external?.cwd ?? this.opts.cwd;
     if (spec.external) {
-      childEnv = { ...this.opts.daemonEnv, ...(spec.external.env ?? {}) };
+      childEnv = { ...externalParentEnv(this.opts.daemonEnv, spec.external.envInheritance), ...(spec.external.env ?? {}) };
       scrubExternalMemberEnv(childEnv);
       scrubSessionTempEnv(childEnv, childCwd);
     } else if (entry === 'daemon') {
