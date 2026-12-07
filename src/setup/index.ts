@@ -76,6 +76,29 @@ export function shouldHardFailStartupForMissingTmux(opts: {
 }
 
 /**
+ * Whether the startup dependency bootstrap must probe (and possibly install)
+ * tmux. Demand comes from two independent sources:
+ *  1. the current bots.json resolution (`botBackends`, same mapping the hard-fail
+ *     gate uses);
+ *  2. active persisted sessions stamped `backendType: 'tmux'`. Restart recovery
+ *     honors the stamp written at spawn (`getSessionPersistentBackendType`
+ *     precedence: `session.backendType` survives restart even when the bot's
+ *     current config moved to pty/hc), so a fleet with no tmux-configured bot
+ *     can still have tmux sessions that cold-resume on the next message.
+ * `activeSessionBackends === null` means the session store could not be read;
+ * keep the historical always-probe posture in that case (the probe itself is
+ * non-fatal when tmux is present and the hard-fail gate still decides).
+ */
+export function resolveTmuxRequired(
+  botBackends: readonly (string | undefined)[],
+  activeSessionBackends: readonly (string | undefined)[] | null,
+): boolean {
+  if (botBackends.some(backend => backend === 'tmux')) return true;
+  if (activeSessionBackends === null) return true;
+  return activeSessionBackends.some(backend => backend === 'tmux');
+}
+
+/**
  * Decide whether `botmux start`/`restart` must refuse to spawn the daemon
  * because hc is missing. Same rule as tmux: only a binary that is GENUINELY
  * ABSENT (no discovery candidate on disk) can be fatal; a present binary that

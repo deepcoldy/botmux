@@ -4636,16 +4636,28 @@ async function ensureSystemDependencies(): Promise<void> {
     checkHcDependency,
     ensureDependencies,
     reportHcDependency,
+    resolveTmuxRequired,
     shouldHardFailStartupForMissingHc,
     shouldHardFailStartupForMissingTmux,
   } = await import('./setup/index.js');
   // loadBotsJson() returns [] when bots.json is absent (→ no bot wants tmux) and
   // hard-exits on a malformed file (existing fast-fail) — it never throws here.
   const botBackends: Array<string | undefined> = loadBotsJson().map(b => b?.backendType ?? config.daemon.backendType);
-  const anyBotWantsTmux = botBackends.some(backend => backend === 'tmux');
+  // Restart recovery also needs tmux for active sessions stamped with the tmux
+  // backend at spawn (session.backendType outranks the bot's current config —
+  // see getSessionPersistentBackendType); mirror the hc gate's store read.
+  let activeSessionBackends: Array<string | undefined> | null;
+  try {
+    activeSessionBackends = [...loadSessions().values()]
+      .filter(s => s.status === 'active')
+      .map(s => s.backendType);
+  } catch {
+    activeSessionBackends = null;
+  }
+  const tmuxRequired = resolveTmuxRequired(botBackends, activeSessionBackends);
   let report: Awaited<ReturnType<typeof ensureDependencies>>;
   try {
-    report = await ensureDependencies({ tmuxRequired: anyBotWantsTmux });
+    report = await ensureDependencies({ tmuxRequired });
   } catch (err: any) {
     console.error('');
     console.error(`依赖检测内部错误: ${err?.message ?? String(err)}`);
@@ -4658,7 +4670,7 @@ async function ensureSystemDependencies(): Promise<void> {
   if (shouldHardFailStartupForMissingTmux({
     tmuxInstalled: report.tmux.installed,
     tmuxBinaryPresent: report.tmux.binaryPresent === true,
-    anyBotWantsTmux,
+    anyBotWantsTmux: tmuxRequired,
     ptyOptIn,
   })) {
     console.error('');

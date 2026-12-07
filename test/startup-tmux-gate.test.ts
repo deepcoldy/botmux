@@ -10,7 +10,7 @@
  * Run:  pnpm vitest run test/startup-tmux-gate.test.ts
  */
 import { afterEach, describe, it, expect, vi } from 'vitest';
-import { ensureDependencies, shouldHardFailStartupForMissingTmux } from '../src/setup/index.js';
+import { ensureDependencies, resolveTmuxRequired, shouldHardFailStartupForMissingTmux } from '../src/setup/index.js';
 import { ensureTmux } from '../src/setup/ensure-tmux.js';
 import { ensureFonts } from '../src/setup/ensure-fonts.js';
 
@@ -40,6 +40,31 @@ describe('backend-aware dependency bootstrap', () => {
     expect(ensureTmux).toHaveBeenCalledTimes(2);
     expect(shouldHardFailStartupForMissingTmux({ ...base,
       tmuxInstalled: report.tmux.installed, tmuxBinaryPresent: report.tmux.binaryPresent === true })).toBe(true);
+  });
+});
+
+describe('resolveTmuxRequired (current bot config + stamped active sessions)', () => {
+  it('skips the tmux probe only when neither bots nor active sessions resolve to tmux', () => {
+    expect(resolveTmuxRequired([], [])).toBe(false);
+    expect(resolveTmuxRequired(['pty'], ['pty', 'hc', undefined])).toBe(false);
+  });
+
+  it('requires tmux when any configured bot resolves to tmux', () => {
+    expect(resolveTmuxRequired(['tmux'], [])).toBe(true);
+    expect(resolveTmuxRequired(['pty', 'tmux'], ['pty'])).toBe(true);
+  });
+
+  it('requires tmux for active sessions stamped tmux after the current bots moved to pty/hc', () => {
+    // Restart recovery honors the spawn-time session.backendType stamp
+    // (getSessionPersistentBackendType precedence), so the on-demand gate must
+    // count those historical rows or their cold-resume loses the tmux binary.
+    expect(resolveTmuxRequired(['pty', 'hc'], ['tmux'])).toBe(true);
+    expect(resolveTmuxRequired(['pty'], ['pty', 'tmux', 'hc'])).toBe(true);
+  });
+
+  it('keeps the historical always-probe posture when the session store cannot be read', () => {
+    expect(resolveTmuxRequired([], null)).toBe(true);
+    expect(resolveTmuxRequired(['pty'], null)).toBe(true);
   });
 });
 
