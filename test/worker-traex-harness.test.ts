@@ -361,16 +361,40 @@ describe('TraeX model catalog single-flight, deferred retry, and reconciliation'
     };
     const current = loadWorkerFunction<(timeout: number) => Promise<null>>('currentTraexLoadSnapshot', scope);
     const first = current(8_000);
-    expect(current(8_000)).toBe(first);
+    const shared = current(8_000);
     expect(read).toHaveBeenCalledOnce();
     const firstSignal = (read.mock.calls[0] as any)[0].signal as AbortSignal;
     scope.cliSpawnGeneration = 2;
     const replacement = current(8_000);
     expect(firstSignal.aborted).toBe(true);
     expect(read).toHaveBeenCalledTimes(2);
-    results[0]!(null); await first;
-    expect(current(8_000)).toBe(replacement);
-    results[1]!(null); await replacement;
+    results[0]!(null);
+    expect(await Promise.all([first, shared])).toEqual([null, null]);
+    const sharedReplacement = current(8_000);
+    expect(read).toHaveBeenCalledTimes(2);
+    results[1]!(null);
+    expect(await Promise.all([replacement, sharedReplacement])).toEqual([null, null]);
+  });
+
+  it('keeps catalog and live-load single-flight channels separate within one generation', async () => {
+    const resolvers: Array<(value: any) => void> = [];
+    const read = vi.fn(() => new Promise<any>(resolve => resolvers.push(resolve)));
+    const scope: Record<string, any> = {
+      cliAdapter: { resolvedBin: 'synthetic-native' }, cliSpawnGeneration: 1,
+      lastInitConfig: { workingDir: '/synthetic' }, readTraexModelLoadSnapshot: read,
+      process: { env: {} }, buildSessionChildEnv: () => ({}), botInjectedEnv: () => ({}),
+    };
+    const current = loadWorkerFunction<
+      (timeout: number, cfg?: any, purpose?: 'catalog' | 'load') => Promise<any>
+    >('currentTraexLoadSnapshot', scope);
+
+    const catalog = current(8_000, scope.lastInitConfig, 'catalog');
+    const load = current(8_000, scope.lastInitConfig, 'load');
+    expect(read).toHaveBeenCalledTimes(2);
+    resolvers[0]!({ loads: new Map([['core', 10]]), reasoningEfforts: new Map() });
+    resolvers[1]!({ loads: new Map([['core', 80]]), reasoningEfforts: new Map() });
+    expect((await catalog).loads.get('core')).toBe(10);
+    expect((await load).loads.get('core')).toBe(80);
   });
 
   it('stops deferred startup catalog retrying after the current model starts working', async () => {

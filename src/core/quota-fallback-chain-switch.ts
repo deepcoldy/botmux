@@ -212,6 +212,7 @@ function applyFreshCliLaunch(ds: DaemonSession, snapshot: SessionCliLaunchSnapsh
   s.traexNativeContextReceipt = undefined;
   s.terminalEffortPreferenceEdit = undefined;
   s.topicReasoningEffort = undefined;
+  s.qoderEffortIntent = undefined;
   s.modelFallback = undefined;
   ds.hasHistory = false;
 }
@@ -251,7 +252,7 @@ type SwitchOutcome = 'switched' | 'declined' | 'gone' | 'failed';
 /** Launch decisions and native ids the switch rewrites; restored if the new CLI never starts. */
 const SWITCHED_SESSION_FIELDS = [
   'cliId', 'cliRuntime', 'cliPathOverride', 'cliConfigDir', 'wrapperCli', 'cliLaunchMode', 'agentFrozen',
-  'cliLaunchSnapshot', 'model', 'modelBackendVariant', 'reasoningEffort', 'serviceTier', 'quotaFallback', 'cliSessionId',
+  'cliLaunchSnapshot', 'model', 'modelBackendVariant', 'reasoningEffort', 'qoderEffortIntent', 'serviceTier', 'quotaFallback', 'cliSessionId',
   'pendingForkSession', 'pendingSharedResumeImport', 'pendingSharedResumeImportGeneration', 'pendingSharedResumeImportPrevious', 'codexModelSelection', 'traexAutoModelRuntime', 'traexNativeContextReceipt',
   'terminalEffortPreferenceEdit', 'topicReasoningEffort', 'modelFallback', 'lastFailedTurn',
 ] as const satisfies readonly (keyof Session)[];

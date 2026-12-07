@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { effortTaskFingerprint, findEffortTaskConfirmation, recordEffortTaskConfirmation } from '../src/services/codex-effort-task-state.js';
+import {
+  effortTaskFingerprint,
+  findEffortTaskConfirmation,
+  parseEffortTaskCommand,
+  recordEffortTaskConfirmation,
+} from '../src/services/codex-effort-task-state.js';
 import type { Session, LarkMessage } from '../src/types.js';
 
 const input = { messageId: 'om_task', content: '/effort ultra check', senderId: 'ou_owner', senderType: 'user', mentions: [] } as LarkMessage;
@@ -44,5 +49,56 @@ describe('confirmed effort task state', () => {
     expect(s.codexEffortTaskConfirmations).toHaveLength(64);
     expect(findEffortTaskConfirmation(s, input.messageId)).toBeDefined();
     expect(findEffortTaskConfirmation(s, 'om_1')).toBeDefined();
+  });
+
+  it('parses Qoder extra levels (auto|none|ultracode) strictly for qodercli and rejects them for other CLIs', () => {
+    for (const effort of ['auto', 'none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultracode'] as const) {
+      expect(parseEffortTaskCommand(`/effort ${effort}`, 'qodercli')).toEqual({ effort, task: undefined });
+      expect(parseEffortTaskCommand(`/effort ${effort.toUpperCase()} inspect logs`, 'qodercli')).toEqual({
+        effort,
+        task: 'inspect logs',
+      });
+      expect(parseEffortTaskCommand(`/effort ${effort}\nline 1\n/slash line`, 'qodercli')).toEqual({
+        effort,
+        task: 'line 1\n/slash line',
+      });
+    }
+    // Qoder uses `ultracode`, not Codex's `ultra`.
+    expect(parseEffortTaskCommand('/effort ultra check', 'qodercli')).toBeUndefined();
+
+    // Non-qoder CLIs stay strictly on Codex's low..ultra vocabulary.
+    for (const cliId of [undefined, 'codex', 'codex-app', 'atomcode'] as const) {
+      for (const qoderOnly of ['auto', 'none', 'ultracode'] as const) {
+        expect(parseEffortTaskCommand(`/effort ${qoderOnly}`, cliId)).toBeUndefined();
+        expect(parseEffortTaskCommand(`/effort ${qoderOnly}\ncheck`, cliId)).toBeUndefined();
+      }
+      expect(parseEffortTaskCommand('/effort ultra check', cliId)).toEqual({ effort: 'ultra', task: 'check' });
+    }
+  });
+
+  it('stores EffortTaskConfirmation cleanly for Qoder extra levels without widening Session.reasoningEffort', () => {
+    for (const effort of ['auto', 'none', 'ultracode'] as const) {
+      const s = { sessionId: `s-${effort}`, cliId: 'qodercli', workerGeneration: 1 } as Session;
+      const msg = {
+        messageId: `om_${effort}`,
+        content: `/effort ${effort}\nrun check`,
+        senderId: 'ou_owner',
+        senderType: 'user',
+        mentions: [],
+      } as LarkMessage;
+      recordEffortTaskConfirmation(s, {
+        messageId: msg.messageId,
+        inputHash: effortTaskFingerprint(msg, []),
+        effort,
+        cliId: 'qodercli',
+        workerGeneration: 1,
+        sessionWorkerGeneration: 1,
+      });
+      expect(findEffortTaskConfirmation(s, msg.messageId)).toMatchObject({
+        messageId: msg.messageId,
+        effort,
+        cliId: 'qodercli',
+      });
+    }
   });
 });

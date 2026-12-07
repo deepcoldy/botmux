@@ -30,6 +30,7 @@ import { isBotAdmin } from './grant-owner.js';
 import { publishReplyCardAsk, replyCardAskCanAct } from '../../core/turn-reply-ask.js';
 import {
   isHookPermissionAsk,
+  isPermissionApprovalAsk,
   PERMISSION_ALLOW_ALWAYS_KEY,
   permissionAnswerAllowsAlways,
 } from '../../core/ask-hook/types.js';
@@ -152,20 +153,24 @@ export function createLarkAskCardDispatcher(
       // returns the ORIGINAL message_id instead of posting a second card.
       const uuid = ask.dispatchUuid;
       const truncated = promptTruncated || descriptionsTruncated;
+      // Approval operates on the full native payload, not merely its visible
+      // prefix. renderAskCard measures the real UTF-8 wire budget; if even the
+      // smallest rendering cannot fit, no attachment-first fallback is safe.
+      const permissionApproval = isPermissionApprovalAsk(ask);
+      if (permissionApproval && truncated && !fits) {
+        throw new AskDispatchError('Permission approval card cannot show the full operation', false);
+      }
       const sendAttachment = () => sendPromptAttachment(ask, upload, (content, fileUuid) => canReplyToRoot
         ? reply(ask.larkAppId, replyRoot!, content, 'file', true, fileUuid)
         : sendToRecipient(content, 'file', fileUuid));
       const attachmentFailed = (err: unknown) => logger.warn(`[ask:${ask.askId}] failed to send full-question attachment; sending truncated card only: ${
         err instanceof Error ? err.message : String(err)}`);
       try {
-        // 问题正文或选项说明超出整卡 30KB 预算时卡片内只展示截断版，全文先作为附件发出，
-        // 让审批人始终能看到完整信息（对齐 turn reply card 的 sendOverflow）。
-        // 附件先于卡片发送：瞬时失败整体按同一分类重试，附件 uuid 由 dispatchUuid
-        // 派生，重试/重启重发都会被飞书去重；确定性失败（如缺上传权限）不阻断
-        // 卡片——宁可只看到截断版，也不能让审批卡整张发不出、被误报「未获确认」。
+        // 普通提问正文超预算时发送全文附件和截断卡。权限确认卡必须先可靠送达全文：
+        // 附件失败或卡片无法放下时整卡不发，由 broker 以投递失败结束，bridge 回绝操作。
         if (truncated && fits) {
           try { await sendAttachment(); } catch (err) {
-            if (classifyAskDispatchError(err).retryable) throw err;
+            if (permissionApproval || classifyAskDispatchError(err).retryable) throw err;
             attachmentFailed(err);
           }
         }
