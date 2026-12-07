@@ -10,7 +10,7 @@ import { buildModelChoicesResponse, isKnownSelectionKey } from '../../services/m
 import { WECOM_MESSAGE_CONFIG_KEYS, validateWecomMessageConfig,effectiveWecomMessageConfig,WECOM_OWNER_REMINDER_STATES } from '../../im/wecom/config/message-config.js';
 import { parseBotConfigsFromText } from '../../bot-registry.js';
 import { createCliAdapterSync } from '../../adapters/cli/registry.js';
-import { evaluateReadIsolationGate } from '../../adapters/cli/read-isolation.js';
+import { evaluateReadIsolationGate, qoderReadIsolationRedirectSupported } from '../../adapters/cli/read-isolation.js';
 import { backendSandboxCompatibilityError } from '../../adapters/backend/session-backend-selector.js';
 import { localSandboxApplies } from '../../adapters/backend/sandbox.js';
 import { probeScratchCapability } from '../../adapters/backend/scratch-capability.js';
@@ -189,7 +189,9 @@ export class WecomDashboardConfig {
     }]))[0];
     let adapterSupports = false;
     try {
-      adapterSupports = createCliAdapterSync(cfg.cliId, cfg.cliPathOverride).supportsReadIsolation === true;
+      const adapter = createCliAdapterSync(cfg.cliId, cfg.cliPathOverride);
+      adapterSupports = adapter.supportsReadIsolation === true
+        && qoderReadIsolationRedirectSupported(adapter.id, process.platform);
     } catch { /* unavailable adapter */ }
     const env = {
       ...buildSessionChildEnv(this.memberEnv(), cfg.envPolicy, cfg.envUnset),

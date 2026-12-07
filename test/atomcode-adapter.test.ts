@@ -130,6 +130,47 @@ describe('AtomCode CLI adapter', () => {
     expect(adapter.authPaths).toEqual([canonical]);
   });
 
+  it('omits unresolved bare binary names from sandboxExtraExecPaths to avoid leaking process.cwd()', () => {
+    const adapter = createAtomcodeAdapter('nonexistent-atomcode-bin-never-found-xyz');
+    expect(adapter.sandboxExtraExecPaths?.()).toEqual([]);
+
+    const absAdapter = createAtomcodeAdapter('/bin/true');
+    expect(absAdapter.sandboxExtraExecPaths?.()).toEqual(['/bin/true']);
+  });
+
+  it('refuses a symlinked or non-directory ATOMCODE_HOME leaf in buildArgs', () => {
+    const dir = makeTempDir();
+    const victimDir = join(dir, 'victim-dir');
+    mkdirSync(victimDir, { recursive: true });
+    const liveLink = join(dir, 'live-link-atomcode');
+    symlinkSync(victimDir, liveLink);
+
+    const adapter = createAtomcodeAdapter('/bin/true');
+    for (const candidate of [liveLink, `${liveLink}/`]) {
+      expect(() => adapter.buildArgs({
+        sessionId: 'sess-symlink-leaf',
+        resume: false,
+        env: { ATOMCODE_HOME: candidate },
+      })).toThrow('atomcode_data_dir_symlink_refused');
+    }
+
+    const danglingLink = join(dir, 'dangling-link-atomcode');
+    symlinkSync(join(dir, 'missing-target'), danglingLink);
+    expect(() => adapter.buildArgs({
+      sessionId: 'sess-dangling-leaf',
+      resume: false,
+      env: { ATOMCODE_HOME: danglingLink },
+    })).toThrow('atomcode_data_dir_symlink_refused');
+
+    const regularFile = join(dir, 'not-a-dir');
+    writeFileSync(regularFile, 'plain file\n');
+    expect(() => adapter.buildArgs({
+      sessionId: 'sess-file-leaf',
+      resume: false,
+      env: { ATOMCODE_HOME: regularFile },
+    })).toThrow('invalid_atomcode_data_dir');
+  });
+
   it('rejects session fork on resume', () => {
     const adapter = createAtomcodeAdapter('/bin/true');
     expect(() => adapter.buildArgs({

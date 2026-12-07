@@ -1,5 +1,5 @@
-import { mkdirSync, realpathSync } from 'node:fs';
-import { join } from 'node:path';
+import { lstatSync, mkdirSync } from 'node:fs';
+import { isAbsolute, join, resolve } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { resolveCommandEntry } from './registry.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
@@ -8,10 +8,25 @@ import { runnerArgv0 } from '../../core/self-spawn.js';
 import { resolveRunnerPath } from './runner-path.js';
 import { atomcodeDataDir, atomcodeMcpConfigPath, detectAtomcodeModelCapabilities, detectAtomcodeModels } from '../../services/atomcode-models.js';
 import { atomcodeResumeTargetExists, discoverAtomcodeSessions } from '../../services/atomcode-sessions.js';
+import {
+  canonicalizeDeepestExistingPath,
+  canonicalizeParentPreservingLeaf,
+} from '../../services/qoder-paths.js';
 import { assertNoGlobalBotmuxSkills } from '../../skills/zero-injection.js';
 import type { CliAdapter } from './types.js';
 
 export { atomcodeDataDir } from '../../services/atomcode-models.js';
+
+function assertNotSymlinkDataDir(dirPath: string): void {
+  try {
+    const st = lstatSync(resolve(dirPath));
+    if (st.isSymbolicLink()) throw new Error('atomcode_data_dir_symlink_refused');
+    if (!st.isDirectory()) throw new Error('invalid_atomcode_data_dir');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+    throw err;
+  }
+}
 
 /** Resolve the effective AtomCode data dir matching the child env boundary:
  *  baseEnv applies envPolicy filtering; removals affect inherited values only;
@@ -58,7 +73,8 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
     },
     allowExtraArgs: false,
     sandboxExtraExecPaths() {
-      return [nativeBin()];
+      const bin = nativeBin();
+      return isAbsolute(bin) ? [bin] : [];
     },
     versionCommand() {
       return { bin: nativeBin(), args: ['--version'] };
@@ -87,14 +103,16 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
       // runs before spawn on the effective skills dir; the resolved dir is then
       // pinned for authPaths / mcpGateway / skillsDir via pinnedDataDir.
       const nextDataDir = resolveAtomcodeDataDir(env, envUnset, baseEnv);
+      assertNotSymlinkDataDir(nextDataDir);
       if (promptInjection === 'none') {
-        assertNoGlobalBotmuxSkills(join(nextDataDir, 'skills'));
+        assertNoGlobalBotmuxSkills(join(canonicalizeDeepestExistingPath(nextDataDir), 'skills'));
       }
-      let dataDir = nextDataDir;
-      mkdirSync(dataDir, { recursive: true });
+      mkdirSync(nextDataDir, { recursive: true });
+      assertNotSymlinkDataDir(nextDataDir);
       // Inside bwrap, authPaths are bound at their canonical realpath. Passing the
-      // canonical path to --data-dir ensures ATOMCODE_HOME resolves on symlinked homes.
-      try { dataDir = realpathSync(dataDir); } catch { /* keep resolved path */ }
+      // canonical parent + leaf ensures ATOMCODE_HOME resolves on symlinked homes
+      // without following a symlinked config directory leaf.
+      const dataDir = canonicalizeParentPreservingLeaf(nextDataDir);
       pinnedDataDir = dataDir;
       const args = [
         runnerArgv0('atomcode-runner', resolveRunnerPath('atomcode-runner.js', {

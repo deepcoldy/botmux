@@ -668,9 +668,16 @@ describe('plugin MCP Gateway installer', () => {
     expect(ensureAtomcodeGatewayForEnv(adapter, { HOME: 'relative/home' })).toBeUndefined();
     expect(ensureAtomcodeGatewayForEnv(adapter, { HOME: '~/not-expanded' })).toBeUndefined();
     expect(ensureAtomcodeGatewayForEnv(adapter, { ATOMCODE_HOME: 'relative/atomcode' })).toBeUndefined();
-    expect(ensureAtomcodeGatewayForEnv(adapter, { ATOMCODE_HOME: '~' })).toBeUndefined();
+    expect(ensureAtomcodeGatewayForEnv(adapter, { HOME: 'relative/home', ATOMCODE_HOME: '~' })).toBeUndefined();
     expect(ensureAtomcodeGatewayForEnv(adapter, { HOME: 'relative/home', ATOMCODE_HOME: '~/sub' })).toBeUndefined();
     expect(ensureAtomcodeGatewayForEnv(createAntigravityAdapter('/bin/agy'), { ATOMCODE_HOME: customAtomHome })).toBeUndefined();
+
+    // Exact `ATOMCODE_HOME=~` expands against HOME (matching atomcodeDataDir).
+    const tildeExactHome = join(home, 'tilde-exact-home');
+    const tildeExactReport = ensureAtomcodeGatewayForEnv(adapter, { HOME: tildeExactHome, ATOMCODE_HOME: '~' });
+    expect(tildeExactReport?.state).toBe('installed');
+    expect(tildeExactReport?.configPath).toBe(join(tildeExactHome, 'mcp.json'));
+    expect(existsSync(join(tildeExactHome, 'mcp.json'))).toBe(true);
 
     // Preserves significant trailing whitespace in non-blank HOME (matching native atomcode).
     const spaceHome = `${join(home, 'space-home')}  `;
@@ -684,10 +691,40 @@ describe('plugin MCP Gateway installer', () => {
     expect(customReport?.configPath).toBe(join(customAtomHome, 'mcp.json'));
     expect(ensureAtomcodeGatewayForEnv(adapter, { HOME: relocatedHome, ATOMCODE_HOME: customAtomHome })?.state).toBe('unchanged');
 
-    // Symlinked parent directory coordinates cleanly with canonical target.
+    // Symlinked ancestor ($HOME) coordinates cleanly with the canonical target
+    // while keeping leaf symlink checks intact.
+    const linkedParent = join(home, 'linked-parent');
+    symlinkSync(home, linkedParent);
+    expect(ensureAtomcodeGatewayForEnv(adapter, { ATOMCODE_HOME: join(linkedParent, 'custom-atomcode') })?.state).toBe('unchanged');
+
+    // Symlinked ATOMCODE_HOME leaf itself (live, dangling, or trailing slash) fails closed
+    // without touching the victim directory or creating a lock file there.
+    const victimAtomDir = join(home, 'victim-atomcode-dir');
+    const victimMcpJson = join(victimAtomDir, 'mcp.json');
+    mkdirSync(victimAtomDir, { recursive: true });
+    writeFileSync(victimMcpJson, JSON.stringify({ secret: 'keep-intact' }));
     const linkedAtomHome = join(home, 'linked-atomcode');
-    symlinkSync(customAtomHome, linkedAtomHome);
-    expect(ensureAtomcodeGatewayForEnv(adapter, { ATOMCODE_HOME: linkedAtomHome })?.state).toBe('unchanged');
+    symlinkSync(victimAtomDir, linkedAtomHome);
+    const linkedAdapter = { id: 'atomcode', mcpGateway: { configPath: join(linkedAtomHome, 'mcp.json'), format: 'atomcode-json' as const } };
+    for (const report of [
+      ensureAtomcodeGatewayForEnv(adapter, { ATOMCODE_HOME: linkedAtomHome }),
+      ensureAtomcodeGatewayForEnv(adapter, { ATOMCODE_HOME: `${linkedAtomHome}/` }),
+      ensureGatewayEntry(linkedAdapter),
+      inspectGatewayEntry(linkedAdapter),
+    ]) {
+      expect(report?.state).toBe('adapter-required');
+      expect(report?.warning).toBe('cli_mcp_json_unsafe_file');
+    }
+    expect(JSON.parse(readFileSync(victimMcpJson, 'utf8'))).toEqual({ secret: 'keep-intact' });
+    expect(existsSync(`${victimMcpJson}.lock`)).toBe(false);
+
+    const danglingAtomHome = join(home, 'dangling-atomcode');
+    const danglingTarget = join(home, 'never-created-atomcode');
+    symlinkSync(danglingTarget, danglingAtomHome);
+    const danglingReport = ensureAtomcodeGatewayForEnv(adapter, { ATOMCODE_HOME: danglingAtomHome });
+    expect(danglingReport?.state).toBe('adapter-required');
+    expect(danglingReport?.warning).toBe('cli_mcp_json_unsafe_file');
+    expect(existsSync(danglingTarget)).toBe(false);
 
     const tildeReport = ensureAtomcodeGatewayForEnv(adapter, { HOME: relocatedHome, ATOMCODE_HOME: '~/tilde-atom' });
     expect(tildeReport?.state).toBe('installed');

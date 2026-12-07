@@ -234,7 +234,7 @@ import * as substituteModeStore from '../services/substitute-mode-store.js';
 import { claimPromptContextAmongTurns } from '../services/prompt-context-store.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import { normalizeCliRuntimeConfig, type CliRuntimeConfig } from '../adapters/cli/runtime.js';
-import { evaluateReadIsolationGate } from '../adapters/cli/read-isolation.js';
+import { evaluateReadIsolationGate, qoderReadIsolationRedirectSupported } from '../adapters/cli/read-isolation.js';
 import {
   CURRENT_ACTOR_ROUTE,
 } from '../cli/current-actor.js';
@@ -269,16 +269,21 @@ import {
  *  The dashboard uses it to disable the toggle and to reject persisting an
  *  unenforceable flag, so flipping it on can never brick the bot's next session
  *  (the worker would otherwise refuse to start). Turning it OFF is always allowed. */
-function readIsolationEnforceableFor(cfg: { cliId?: string; cliPathOverride?: string; wrapperCli?: string; cliLaunchMode?: string }): boolean {
+export function readIsolationEnforceableFor(
+  cfg: { cliId?: string; cliPathOverride?: string; wrapperCli?: string; cliLaunchMode?: string },
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   let adapterSupports = false;
   try {
-    adapterSupports = createCliAdapterSync(cfg.cliId as never, cfg.cliPathOverride).supportsReadIsolation === true;
+    const adapter = createCliAdapterSync(cfg.cliId as never, cfg.cliPathOverride);
+    adapterSupports = adapter.supportsReadIsolation === true
+      && qoderReadIsolationRedirectSupported(adapter.id, platform);
   } catch { /* CLI missing / unknown adapter → treat as unenforceable */ }
   return evaluateReadIsolationGate({
     configured: true,
     adapterSupports,
     wrapperCliSet: !!cfg.wrapperCli || !!cfg.cliLaunchMode,
-    platform: process.platform,
+    platform,
     sessionDataDirSet: true,
   }).enabled;
 }
