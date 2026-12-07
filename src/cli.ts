@@ -7324,54 +7324,58 @@ async function cmdSuspend(): Promise<void> {
   const online = listOnlineDaemons();
   let suspended = 0, deferred = 0, skipped = 0, failed = 0;
 
-  // dry-run 的预告要复刻 suspend 路由的分类，而这些判据（实时屏幕状态、是否还有
-  // 存活 worker、backend、adopt）本地 session store 全都没有。每个 daemon 只拉一次
-  // /api/sessions 拿 dashboard 行；拉不到就退回不带判据的旧预告，dry-run 不该因为
-  // 一个 daemon 抽风而失败。
-  const daemonRows = new Map<number, Map<string, any> | null>();
+  type Prediction = 'defer' | 'suspend' | 'no_worker' | 'refuse' | 'not_active' | 'skip_no_daemon' | 'unknown';
+  type SuspendSnapshot = { legacy: boolean; rows: Map<string, any> };
+  const snapshots = new Map<number, SuspendSnapshot | null>();
   let dryRunDegraded = false;
-  // daemon 不在线是**确定可知**的结果，不是未知：真实循环在发请求之前就会因
-  // findDaemon() 为空而跳过。只有「daemon 在线但 /api/sessions 读不到」才是真未知。
-  // 早期版本把这两种混成一个 undefined，于是 listener 那类伪 app id（无对应 daemon）
-  // 的会话被报成「未知」——实测 20/516 条这样的信息损失，而它们的真实结果是"跳过"。
-  type Lookup =
-    | { kind: 'row'; row: any | undefined }
-    | { kind: 'no_daemon'; larkAppId?: string }
-    | { kind: 'unreadable' };
-  const lookupRow = async (sessionId: string, larkAppId?: string): Promise<Lookup> => {
-    const daemon = findDaemon(larkAppId);
-    if (!daemon) return { kind: 'no_daemon', larkAppId };
-    if (!daemonRows.has(daemon.ipcPort)) {
-      try {
-        const res = await fetchDaemonIpc(daemon.ipcPort, '/api/sessions', { method: 'GET' });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const body: any = await res.json();
-        const rows: any[] = Array.isArray(body?.sessions) ? body.sessions : [];
-        daemonRows.set(daemon.ipcPort, new Map(rows.filter(r => r?.sessionId).map(r => [r.sessionId, r])));
-      } catch { daemonRows.set(daemon.ipcPort, null); }
-    }
-    const map = daemonRows.get(daemon.ipcPort);
-    if (!map) { dryRunDegraded = true; return { kind: 'unreadable' }; }
-    return { kind: 'row', row: map.get(sessionId) };
+
+  const readSuspendSnapshot = async (port: number): Promise<SuspendSnapshot | null> => {
+    const options = { method: 'GET', signal: AbortSignal.timeout(5_000) };
+    try {
+      let res = await fetchDaemonIpc(port, '/api/sessions/suspend-preview', options);
+      const legacy = res.status === 404;
+      if (legacy) res = await fetchDaemonIpc(port, '/api/sessions', options);
+      if (!res.ok) return null;
+      const body: { ok?: boolean; sessions?: unknown } | null = await res.json();
+      const rows = body?.sessions;
+      if (!Array.isArray(rows)) return null;
+      if (!legacy && (body?.ok !== true || rows.some(row =>
+        typeof row?.sessionId !== 'string' || typeof row.plan !== 'string'))) return null;
+      return {
+        legacy,
+        rows: new Map(rows.filter(row => row?.sessionId).map(row => [row.sessionId, row])),
+      };
+    } catch { return null; }
   };
-  // 复刻 dashboard-ipc-server 的 suspend 路由分支顺序。行拿不到时返回 undefined
-  // （预告降级为"未知"），绝不猜一个确定的结论。
-  //
-  // ⚠️ 一个分支复刻不了：路由的第一道守卫是 `isSessionTransferring` → 409，而
-  // /api/sessions 的行不暴露 transfer 状态。正在 routing transfer 中的会话会被这里
-  // 预告成 排队/挂起，实际执行拿到 `session_transferring`。transfer 是短暂窗口，
-  // 为一个 dry-run 预告给 SessionRow 加字段不成比例；如果以后行里有了该状态，
-  // 在 adopt 之前补一条分支即可。
-  type Prediction = 'defer' | 'suspend' | 'no_worker' | 'refuse' | 'skip_no_daemon' | 'unknown';
-  const predictSuspend = (lk: Lookup): Prediction => {
-    if (lk.kind === 'no_daemon') return 'skip_no_daemon';
-    if (lk.kind === 'unreadable') return 'unknown';
-    const row = lk.row;
-    // 会话在本地 store 里是 active，但 daemon 的行里没有它——判不出走哪条分支。
+
+  const predictSuspend = async (sessionId: string, larkAppId?: string): Promise<Prediction> => {
+    const daemon = findDaemon(larkAppId);
+    if (!daemon) return 'skip_no_daemon';
+    if (!snapshots.has(daemon.ipcPort)) {
+      snapshots.set(daemon.ipcPort, await readSuspendSnapshot(daemon.ipcPort));
+    }
+    const snapshot = snapshots.get(daemon.ipcPort);
+    if (!snapshot) return 'unknown';
+    const row = snapshot.rows.get(sessionId);
+    if (!snapshot.legacy) {
+      if (!row) return 'not_active';
+      switch (row.plan) {
+        case 'suspend': return 'suspend';
+        case 'defer': return 'defer';
+        case 'no_worker': return 'no_worker';
+        case 'adopt':
+        case 'protected':
+        case 'transferring':
+        case 'not_suspendable': return 'refuse';
+        default: return 'unknown';
+      }
+    }
+
+    // Older daemons only expose list rows, without all of the suspend guards.
     if (!row) return 'unknown';
-    if (row.adopt) return 'refuse';                          // adopt_suspend_unsupported
+    if (row.adopt) return 'refuse';
     if (row.status === 'dormant' || row.status === 'closed') return 'no_worker';
-    if (!isSuspendableBackendType(row.backendType)) return 'refuse';  // backend_not_suspendable
+    if (!isSuspendableBackendType(row.backendType)) return 'refuse';
     if (row.status === 'working' || row.status === 'analyzing') return 'defer';
     return 'suspend';
   };
@@ -7385,17 +7389,21 @@ async function cmdSuspend(): Promise<void> {
         skipped++;
         continue;
       }
-      const predicted = predictSuspend(await lookupRow(s.sessionId, s.larkAppId));
+      const predicted = await predictSuspend(s.sessionId, s.larkAppId);
       switch (predicted) {
         case 'defer': console.log(`· 将排队，${DRY_RUN_DEFER_NOTE}: ${label}`); deferred++; break;
         case 'suspend': console.log(`· 将挂起: ${label}`); break;
         case 'no_worker': console.log(`· 将跳过（本就无存活 CLI）: ${label}`); skipped++; break;
-        case 'refuse': console.log(`· 将拒绝（adopt / 不可挂起 backend）: ${label}`); failed++; break;
+        case 'refuse': console.log(`· 将拒绝（adopt / 不可挂起 backend / 迁移或受保护操作中）: ${label}`); failed++; break;
+        case 'not_active': console.log(`· 将失败（daemon 中会话不活跃）: ${label}`); failed++; break;
         case 'skip_no_daemon':
           console.log(`· 将跳过（daemon 不在线${s.larkAppId ? `: ${s.larkAppId}` : ''}）: ${label}`);
           skipped++;
           break;
-        default: console.log(`? 未知（daemon 在线但状态读不到，无法预告）: ${label}`); break;
+        case 'unknown':
+          dryRunDegraded = true;
+          console.log(`? 未知（daemon 在线但状态读不到，无法预告）: ${label}`);
+          break;
       }
       continue;
     }
@@ -7437,7 +7445,7 @@ async function cmdSuspend(): Promise<void> {
 
   if (dryRun) {
     if (dryRunDegraded) {
-      console.log('\n⚠️  部分会话所属 daemon 在线但 /api/sessions 读失败，这些预告标为「未知」而非猜测。');
+      console.log('\n⚠️  部分会话所属 daemon 在线但挂起预演状态读取失败，这些预告标为「未知」而非猜测。');
     }
     console.log(`DRY-RUN：共 ${matched.length} 个目标${deferred ? `（其中 ${deferred} 个正在回复，会排队）` : ''}，未执行。`);
     return;

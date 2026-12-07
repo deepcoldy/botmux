@@ -1,7 +1,6 @@
 /**
- * `botmux suspend --dry-run` predicts the daemon suspend route from the rows
- * of a live daemon. The backend gate must agree with the route: a persistent
- * backend (hc included) is predicted suspendable, a pty session is refused.
+ * `botmux suspend --dry-run` uses the daemon's suspend plan when available
+ * and retains the backend gate for daemons that only expose session rows.
  */
 import { type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
@@ -29,11 +28,29 @@ const SESSIONS = [
   { sessionId: 'pty00001-1111-4111-8111-111111111111', backendType: 'pty' },
 ];
 
-async function startFakeDaemon(): Promise<number> {
+interface FakeDaemonOptions {
+  listStatus?: 'idle' | 'working';
+  preview?: { status: number; body?: unknown } | 'timeout' | 'truncated';
+}
+
+async function startFakeDaemon(options: FakeDaemonOptions) {
+  const requests: string[] = [];
   const server = createServer((req, res) => {
+    requests.push(`${req.method} ${req.url}`);
+    if (req.method === 'GET' && req.url === '/api/sessions/suspend-preview') {
+      if (options.preview === 'timeout') return;
+      if (options.preview === 'truncated') {
+        res.writeHead(200, { 'content-type': 'application/json', 'content-length': '64' });
+        res.write('{"ok":true,"sessions":[', () => res.destroy());
+        return;
+      }
+      res.writeHead(options.preview?.status ?? 404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(options.preview?.body ?? { error: 'not_found' }));
+      return;
+    }
     if (req.method === 'GET' && req.url === '/api/sessions') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ sessions: SESSIONS.map(s => ({ ...s, status: 'idle' })) }));
+      res.end(JSON.stringify({ sessions: SESSIONS.map(s => ({ ...s, status: options.listStatus ?? 'idle' })) }));
       return;
     }
     res.writeHead(500);
@@ -41,7 +58,7 @@ async function startFakeDaemon(): Promise<number> {
   });
   servers.push(server);
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  return (server.address() as AddressInfo).port;
+  return { port: (server.address() as AddressInfo).port, requests };
 }
 
 function runCli(home: string, dataDir: string, args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
@@ -62,38 +79,81 @@ function runCli(home: string, dataDir: string, args: string[]): Promise<{ status
   });
 }
 
-describe('botmux suspend --dry-run backend gate', () => {
-  it('predicts hc and zmx sessions as suspendable and refuses pty', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'botmux-suspend-dry-run-'));
-    tempDirs.push(root);
-    const home = join(root, 'home');
-    const dataDir = join(root, 'data');
-    mkdirSync(join(home, '.botmux'), { recursive: true });
-    writeFileSync(join(home, '.botmux', '.dashboard-secret'), 'suspend-dry-run-secret', { mode: 0o600 });
-    seedPersistedSessionRows(dataDir, APP_ID, Object.fromEntries(SESSIONS.map(s => [s.sessionId, {
-      sessionId: s.sessionId,
-      chatId: 'oc_dry_run',
-      rootMessageId: `om_${s.backendType}`,
-      title: `${s.backendType}-row`,
-      status: 'active',
-      createdAt: '2026-07-30T00:00:00.000Z',
-      larkAppId: APP_ID,
-      backendType: s.backendType,
-    }])));
-    const port = await startFakeDaemon();
-    mkdirSync(join(dataDir, 'dashboard-daemons'), { recursive: true });
-    writeFileSync(join(dataDir, 'dashboard-daemons', `${APP_ID}.json`), JSON.stringify({
-      larkAppId: APP_ID,
-      ipcPort: port,
-      lastHeartbeat: Date.now(),
-    }));
+async function runDryRun(options: FakeDaemonOptions = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'botmux-suspend-dry-run-'));
+  tempDirs.push(root);
+  const home = join(root, 'home');
+  const dataDir = join(root, 'data');
+  mkdirSync(join(home, '.botmux'), { recursive: true });
+  writeFileSync(join(home, '.botmux', '.dashboard-secret'), 'suspend-dry-run-secret', { mode: 0o600 });
+  seedPersistedSessionRows(dataDir, APP_ID, Object.fromEntries(SESSIONS.map(s => [s.sessionId, {
+    sessionId: s.sessionId,
+    chatId: 'oc_dry_run',
+    rootMessageId: `om_${s.backendType}`,
+    title: `${s.backendType}-row`,
+    status: 'active',
+    createdAt: '2026-07-30T00:00:00.000Z',
+    larkAppId: APP_ID,
+    backendType: s.backendType,
+  }])));
+  const { port, requests } = await startFakeDaemon(options);
+  mkdirSync(join(dataDir, 'dashboard-daemons'), { recursive: true });
+  writeFileSync(join(dataDir, 'dashboard-daemons', `${APP_ID}.json`), JSON.stringify({
+    larkAppId: APP_ID,
+    ipcPort: port,
+    lastHeartbeat: Date.now(),
+  }));
 
-    const result = await runCli(home, dataDir, ['suspend', 'all', '--dry-run']);
+  return { ...await runCli(home, dataDir, ['suspend', 'all', '--dry-run']), requests };
+}
+
+function lineFor(stdout: string, backend: string): string {
+  return stdout.split('\n').find(line => line.includes(`${backend}-row`)) ?? '';
+}
+
+describe('botmux suspend --dry-run', () => {
+  it('keeps the old backend prediction when the daemon has no preview route', async () => {
+    const result = await runDryRun();
 
     expect(result.status, result.stderr).toBe(0);
-    const lineFor = (backend: string) => result.stdout.split('\n').find(line => line.includes(`${backend}-row`)) ?? '';
-    expect(lineFor('hc')).toMatch(/^· 将挂起: /);
-    expect(lineFor('zmx')).toMatch(/^· 将挂起: /);
-    expect(lineFor('pty')).toMatch(/^· 将拒绝/);
+    expect(lineFor(result.stdout, 'hc')).toMatch(/^· 将挂起: /);
+    expect(lineFor(result.stdout, 'zmx')).toMatch(/^· 将挂起: /);
+    expect(lineFor(result.stdout, 'pty')).toMatch(/^· 将拒绝/);
+    expect(result.requests).toEqual(['GET /api/sessions/suspend-preview', 'GET /api/sessions']);
+  });
+
+  it('gets one authoritative preview even when the dashboard row reports working', async () => {
+    const result = await runDryRun({
+      listStatus: 'working',
+      preview: {
+        status: 200,
+        body: {
+          ok: true,
+          sessions: [
+            { sessionId: SESSIONS[0].sessionId, plan: 'suspend' },
+            { sessionId: SESSIONS[1].sessionId, plan: 'defer' },
+          ],
+        },
+      },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(lineFor(result.stdout, 'hc')).toMatch(/^· 将挂起: /);
+    expect(lineFor(result.stdout, 'zmx')).toMatch(/^· 将排队/);
+    expect(lineFor(result.stdout, 'pty')).toMatch(/^· 将失败（daemon 中会话不活跃）/);
+    expect(result.requests).toEqual(['GET /api/sessions/suspend-preview']);
+  });
+
+  it.each([
+    { status: 401 },
+    { status: 503 },
+    { status: 200, body: { ok: true, sessions: [{ sessionId: SESSIONS[0].sessionId }] } },
+    'timeout',
+    'truncated',
+  ] as const)('marks an unusable preview as unknown without falling back (%j)', async (preview) => {
+    const result = await runDryRun({ preview });
+
+    expect(result.status, result.stderr).toBe(0);
+    for (const { backendType } of SESSIONS) expect(lineFor(result.stdout, backendType)).toMatch(/^\? 未知/);
+    expect(result.requests).toEqual(['GET /api/sessions/suspend-preview']);
   });
 });

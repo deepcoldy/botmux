@@ -2886,6 +2886,18 @@ ipcRoute('GET', '/api/session-tag', (req, res) => {
   return jsonRes(res, 200, { ok: true, sessionId, sessionTag: sessionTagSnapshot(session) });
 });
 
+// One snapshot per daemon also serves a bulk CLI preview.
+ipcRoute('GET', '/api/sessions/suspend-preview', (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) {
+    return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  }
+  const sessions = listActiveSessions().map(ds => ({
+    sessionId: ds.session.sessionId,
+    plan: planManualSuspend(ds).kind,
+  }));
+  return jsonRes(res, 200, { ok: true, sessions });
+});
+
 ipcRoute('GET', '/api/sessions/:sessionId', (_req, res, params) => {
   const ds = findActiveBySessionId(params.sessionId);
   if (ds) return jsonRes(res, 200, { session: composeRowFromActive(ds) });
@@ -4467,6 +4479,22 @@ ipcRoute('POST', '/api/sessions/:sessionId/wake', async (req, res, params) => {
   }
 });
 
+type ManualSuspendPlan =
+  | { kind: 'transferring' | 'adopt' | 'protected' | 'no_worker' | 'not_suspendable' | 'suspend' }
+  | { kind: 'defer'; waits: ReturnType<typeof manualSuspendWaits> };
+
+function planManualSuspend(ds: DaemonSession): ManualSuspendPlan {
+  if (isSessionTransferring(ds)) return { kind: 'transferring' };
+  // An adopted worker belongs to the user's terminal.
+  if (ds.adoptedFrom || ds.initConfig?.adoptMode) return { kind: 'adopt' };
+  if (protectedSessionMutationReasons(ds).length > 0) return { kind: 'protected' };
+  // An absent worker already satisfies the request, even if the session still looks busy.
+  if (!ds.worker || ds.worker.killed) return { kind: 'no_worker' };
+  if (!isSuspendableBackendType(ds.initConfig?.backendType)) return { kind: 'not_suspendable' };
+  const waits = manualSuspendWaits(ds);
+  return waits.waitingFor.length > 0 ? { kind: 'defer', waits } : { kind: 'suspend' };
+}
+
 /** Manually suspend one active session: kill the worker + CLI/pane, session
  *  stays active and cold-resumes from its transcript on the next message —
  *  the same semantics the idle-worker sweeper applies over the live cap.
@@ -4478,15 +4506,17 @@ ipcRoute('POST', '/api/sessions/:sessionId/suspend', async (_req, res, params) =
   return withBotTurnMutation(initial.larkAppId, async () => {
   const ds = findActiveBySessionId(params.sessionId);
   if (!ds) return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
-  if (isSessionTransferring(ds)) {
+  const plan = planManualSuspend(ds);
+  if (plan.kind === 'transferring') {
     return jsonRes(res, 409, { ok: false, error: 'session_transferring' });
   }
-  // Adopt/observed sessions: botmux never owned the CLI — suspending would kill
-  // the user's real tmux/zellij pane. Same guard as /restart.
-  if (ds.adoptedFrom || ds.initConfig?.adoptMode) {
+  if (plan.kind === 'adopt') {
     return jsonRes(res, 409, { ok: false, error: 'adopt_suspend_unsupported' });
   }
-  if (rejectProtectedSessionMutation(res, [ds])) return;
+  if (plan.kind === 'protected') {
+    rejectProtectedSessionMutation(res, [ds]);
+    return;
+  }
   if (!ds.worker || ds.worker.killed) {
     // Worker already gone (idle-suspended / crash-stopped / a failed cold
     // launch). The goal state is reached; still cancel any bulk
@@ -4498,25 +4528,13 @@ ipcRoute('POST', '/api/sessions/:sessionId/suspend', async (_req, res, params) =
     }
     return jsonRes(res, 200, { ok: true, sessionId: params.sessionId, suspended: false, reason: 'no_live_worker' });
   }
-  // Producing a reply, still taking in a message, or the last reply not yet
-  // out — killing the worker now would drop that turn or its answer. Queue
-  // instead; worker-pool's runPendingSuspendIfSettled cashes it in once all of
-  // them have settled, and the response names what it waits for. Ordering
-  // matters: the idempotent no-worker branch above must win, so "worker was
-  // already gone" never reports as deferred.
-  //
-  // The suspendability check is part of the queueing condition, not a new guard
-  // ahead of it: a non-suspendable (pty) backend must keep falling through to
-  // suspendWorker's existing 409 rather than get a `deferred` that could only
-  // fail silently at fulfillment time.
-  const waits = manualSuspendWaits(ds);
-  if (waits.waitingFor.length > 0 && isSuspendableBackendType(ds.initConfig?.backendType)) {
-    queueManualSuspend(ds, waits);
+  if (plan.kind === 'defer') {
+    queueManualSuspend(ds, plan.waits);
     return jsonRes(res, 200, {
-      ok: true, sessionId: params.sessionId, suspended: false, reason: 'deferred', ...waits,
+      ok: true, sessionId: params.sessionId, suspended: false, reason: 'deferred', ...plan.waits,
     });
   }
-  if (!isSuspendableBackendType(ds.initConfig?.backendType)) {
+  if (plan.kind === 'not_suspendable') {
     return jsonRes(res, 409, { ok: false, error: 'backend_not_suspendable' });
   }
   if (!await suspendWorkerAsync(ds, 'manual_suspend')) {
