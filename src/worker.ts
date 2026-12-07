@@ -138,6 +138,7 @@ import {
   resolveAtomcodeSpawnIsolationRoots,
   filterLinuxBwrapMaskPaths,
   filterUserAllowPathsUnderSealRoots,
+  resolvePathThroughSymlinksOrNearest,
   assertQoderReadIsolationLayout,
   qoderReadIsolationRedirectSupported,
   resolveQoderSpawnIsolationRoots,
@@ -163,7 +164,7 @@ import {
   wrapperSandboxExitHint,
   type SandboxWrapperLaunch,
 } from './core/sandbox-wrapper-launch.js';
-import { buildFsPolicy, cleanPosixAbsPath, compileToSeatbelt, existingHostBytedcliNativeReadOnlyPaths, hostBytedcliCredentialPaths, hostBytedcliNativeCarvesForDenyPaths, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, larkCliChildDataRoot, FsPolicyConfigError, type HostBytedcliMaskOptions } from './adapters/cli/fs-policy.js';
+import { buildFsPolicy, accessForPath, cleanPosixAbsPath, compileToSeatbelt, existingHostBytedcliNativeReadOnlyPaths, hostBytedcliCredentialPaths, hostBytedcliNativeCarvesForDenyPaths, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, larkCliChildDataRoot, FsPolicyConfigError, type HostBytedcliMaskOptions } from './adapters/cli/fs-policy.js';
 import { botmuxInstallRootMaskPaths } from './adapters/cli/install-root-masks.js';
 import { plausibleConfiguredBotmuxHome } from './core/skills/snapshot.js';
 import { skillStoreDir } from './core/skills/registry-paths.js';
@@ -43992,13 +43993,19 @@ async function spawnCliBody(
         ...botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy),
       });
       const botsRoot = ownBotHome ? canonicalPathNearest(dirname(ownBotHome)) : undefined;
-      const canonicalCandidate = canonicalPathNearest(candidateSource);
+      // Dangling-aware resolution: a planted `~/.atomcode -> <botsRoot>/<other-bot>/atomcode`
+      // symlink must be seen as INSIDE the managed bots root even when its target does not
+      // exist yet — canonicalPathNearest walks the missing leaf and returns the alias,
+      // missing the link target entirely (R3 P1 cross-bot credential copy).
+      const canonicalCandidate = resolvePathThroughSymlinksOrNearest(candidateSource, 'AtomCode provisioning source')
+        ?? canonicalPathNearest(candidateSource);
       const insideBotsRoot = botsRoot !== undefined && (
         canonicalCandidate === botsRoot || canonicalCandidate.startsWith(`${botsRoot}/`)
       );
       if (insideBotsRoot) {
         const fallback = join(homedir(), '.atomcode');
-        const canonicalFallback = canonicalPathNearest(fallback);
+        const canonicalFallback = resolvePathThroughSymlinksOrNearest(fallback, 'AtomCode provisioning fallback')
+          ?? canonicalPathNearest(fallback);
         if (botsRoot !== undefined && (canonicalFallback === botsRoot || canonicalFallback.startsWith(`${botsRoot}/`))) {
           throw new Error('[read-isolation] refusing AtomCode provisioning: host ~/.atomcode resolves inside managed bots root');
         }
@@ -47621,6 +47628,30 @@ async function spawnCliBody(
       if (r.access === 'deny') return true;
       try { return existsSync(r.path); } catch { return false; }
     });
+    // R3 alias-integrity gate (Linux): a deny leaf that is itself a symlink
+    // cannot be covered by a bwrap bind (the mount follows the link), so the
+    // bwrap mount set omits that alias. When the alias's PARENT is exposed
+    // readWrite (the common `workingDir=$HOME` + dotfiles-symlink layout),
+    // the sandboxed process can unlink/replace the HOST symlink through the
+    // rw parent bind — the canonical target staying sealed does not preserve
+    // the host entry. A readOnly or absent parent cannot be unlinked through
+    // the sandbox. Fail closed with an actionable error instead of silently
+    // losing the host alias; macOS Seatbelt denies the alias path directly.
+    if (process.platform === 'linux' && atomcodeIsolationPlan?.denyPaths.length) {
+      for (const aliasPath of atomcodeIsolationPlan.denyPaths) {
+        let aliasIsSymlink = false;
+        try { aliasIsSymlink = lstatSync(aliasPath).isSymbolicLink(); } catch { continue; }
+        if (!aliasIsSymlink) continue;
+        const parentAccess = accessForPath(policy.rules, dirname(aliasPath)).access;
+        if (parentAccess === 'readWrite') {
+          throw new Error(
+            `[read-isolation] refusing AtomCode session ${cfg.sessionId}: host AtomCode root ${aliasPath} is a symlink alias inside a writable sandbox tree; `
+            + 'Linux bwrap cannot mask the alias itself, so the sandbox could delete or replace the host symlink. '
+            + 'Point ATOMCODE_HOME at a real directory, or move the symlink outside the writable working directory, then retry.',
+          );
+        }
+      }
+    }
     // The wrapper runs inside this policy. Name what it cannot reach instead
     // of letting the pane die with a bare ENOENT. Only for a fresh launch: a
     // warm reattach keeps the live pane as it is (it may predate wrappers

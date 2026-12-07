@@ -35,6 +35,7 @@ import {
   filterUserAllowPathsUnderSealRoots,
   resolveAtomcodeReadIsolationPlan,
   resolveAtomcodeSpawnIsolationRoots,
+  resolvePathThroughSymlinksOrNearest,
 } from '../src/adapters/cli/read-isolation.js';
 import { ASSISTANT_NO_REFRESH_TOKEN } from '../src/core/assistant-mode.js';
 import {
@@ -1030,5 +1031,59 @@ describe('AtomCode host-root seal ceiling and Linux symlink-mask filtering (R2 b
     const mountPaths = filterLinuxBwrapMaskPaths(roots.denyPaths);
     expect(mountPaths).toContain(realpathSync(dotfilesAtomcode));
     expect(mountPaths).not.toContain(linkPath);
+  });
+});
+
+describe('AtomCode symlink resolution kernel semantics (R3 blockers)', () => {
+  it('resolves .. inside a symlink target AFTER expanding intermediate symlinks (DOTDOT layout)', () => {
+    const root = realpathSync(tmp());
+    const home = join(root, 'home');
+    const dotfiles = join(root, 'dotfiles');
+    const configDir = join(dotfiles, 'config');
+    const realAtomcode = join(dotfiles, 'atomcode');
+    const links = join(home, 'links');
+    const atomcodeLink = join(home, '.atomcode');
+    const botmuxHome = join(home, '.botmux');
+    const botHome = botHomePath(botmuxHome, 'cli_atom_dotdot');
+    mkdirSync(home, { recursive: true });
+    mkdirSync(configDir, { recursive: true }); // HOME/links -> dotfiles/config (real dir)
+    mkdirSync(botHome, { recursive: true });
+    symlinkSync(configDir, links);
+    // Raw target string keeps the literal `..` (symlinkSync does not normalize).
+    symlinkSync('links/../atomcode', atomcodeLink);
+
+    // The resolver must apply `..` after expanding the intermediate `links`
+    // symlink, landing on <root>/dotfiles/atomcode — not lexical <root>/home/atomcode.
+    const resolved = resolvePathThroughSymlinksOrNearest(atomcodeLink, 'test');
+    expect(resolved).toBe(realAtomcode);
+
+    const roots = resolveAtomcodeSpawnIsolationRoots({
+      botHome,
+      hostAtomcodeDir: atomcodeLink,
+      defaultHostAtomcodeDir: atomcodeLink,
+      workingDir: dotfiles,
+    });
+    expect(roots.denyPaths).toContain(realAtomcode);
+    expect(roots.denyPaths).not.toContain(join(realpathSync(home), 'atomcode'));
+    // The lexical alias is still planned (Seatbelt string rules / containment).
+    expect(roots.denyPaths).toContain(atomcodeLink);
+  });
+
+  it('sees a dangling symlink target inside the managed bots root for containment', () => {
+    const root = realpathSync(tmp());
+    const home = join(root, 'home');
+    const botmuxHome = join(root, '.botmux');
+    const botsRoot = join(botmuxHome, 'bots');
+    const victimAtomcode = join(botsRoot, 'cli_victim', 'atomcode');
+    const alias = join(home, '.atomcode');
+    const currentBotHome = botHomePath(botmuxHome, 'cli_current');
+    mkdirSync(home, { recursive: true });
+    mkdirSync(currentBotHome, { recursive: true });
+    // Target does not exist yet (dangling symlink).
+    symlinkSync(victimAtomcode, alias);
+
+    const resolved = resolvePathThroughSymlinksOrNearest(alias, 'test');
+    expect(resolved).toBe(victimAtomcode);
+    expect(resolved?.startsWith(`${botsRoot}/`)).toBe(true);
   });
 });

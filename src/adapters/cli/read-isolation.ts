@@ -488,76 +488,87 @@ export function resolveQoderSpawnIsolationRoots(input: {
 const MAX_ISOLATION_SYMLINK_HOPS = 40;
 
 /**
- * Resolve `rawPath` to its canonical path without throwing on non-existent
- * directories (walking to the deepest existing ancestor + leaf tail), while
- * still following symlinks — including dangling symlinks — and refusing
- * symlink loops (`ELOOP` or excessive hop count).
- * Returns `'/'` literally when a path resolves to the filesystem root so
- * callers can explicitly reject root layouts.
+ * Resolve `rawPath` through symlinks with KERNEL-style `..` semantics,
+ * without throwing when the final path does not exist (the deepest existing
+ * resolved prefix is kept and the non-existent tail appended). Unlike
+ * `path.resolve`, a `..` inside a symlink target is applied AFTER the
+ * target's own symlink components are expanded — e.g. a link
+ * `HOME/.atomcode -> links/../atomcode` with `HOME/links -> /srv/dotfiles/config`
+ * resolves to `/srv/dotfiles/atomcode`, not the lexically folded
+ * `HOME/atomcode`. Follows dangling symlinks (their target components are
+ * expanded too), and refuses symlink loops / excessive hops. Returns null
+ * only for blank input; callers fall back to the lexical path.
  */
-function resolvePathThroughSymlinksOrNearest(rawPath: string, label: string): string | null {
+export function resolvePathThroughSymlinksOrNearest(rawPath: string, label: string): string | null {
   if (!rawPath || !rawPath.trim()) return null;
-  let current = resolve(rawPath);
-  for (let hop = 0; hop <= MAX_ISOLATION_SYMLINK_HOPS; hop++) {
+  const startSegments = rawPath.startsWith('/')
+    ? rawPath.split('/').filter(Boolean)
+    : [...process.cwd().split('/').filter(Boolean), ...rawPath.split('/').filter(Boolean)];
+  // Segment work queue. `canonical` is the realpath of the resolved existing
+  // directory prefix ('' = filesystem root). `..` pops that prefix, matching
+  // kernel path walking after symlink expansion.
+  let queue = startSegments;
+  let canonical = '';
+  let symlinkHops = 0;
+  let steps = 0;
+  while (queue.length > 0) {
+    if (++steps > 20_000) {
+      throw new Error(`[read-isolation] refusing ${label}: path resolution did not converge at ${JSON.stringify(rawPath)}`);
+    }
+    const seg = queue.shift()!;
+    if (seg === '.') continue;
+    if (seg === '..') {
+      canonical = canonical ? dirname(canonical) : '';
+      continue;
+    }
+    const candidate = join(canonical || '/', seg);
+    let st: ReturnType<typeof lstatSync> | undefined;
     try {
-      const real = realpathSync(current);
-      return dirname(real) === real ? real : normalizeIsolationPath(real);
+      st = lstatSync(candidate);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === 'ELOOP') {
-        throw new Error(`[read-isolation] refusing ${label}: symlink loop at ${JSON.stringify(current)}`);
+        throw new Error(`[read-isolation] refusing ${label}: symlink loop at ${JSON.stringify(candidate)}`);
       }
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-        return canonicalizePathOrNearest(current);
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        // This component (or a file parent) cannot be looked up: the remaining
+        // segments are a non-existent/lexical tail under the resolved prefix.
+        const combined = join(canonical || '/', seg, ...queue);
+        return dirname(combined) === combined ? combined : (normalizeIsolationPath(combined) ?? combined);
       }
+      // Other stat errors (EACCES, …): fall back to the lexical nearest path.
+      return canonicalizePathOrNearest(candidate);
     }
-    const tail: string[] = [];
-    let probe = current;
-    let expandedSymlink = false;
-    while (true) {
-      let st: ReturnType<typeof lstatSync> | undefined;
-      try {
-        st = lstatSync(probe);
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === 'ELOOP') {
-          throw new Error(`[read-isolation] refusing ${label}: symlink loop at ${JSON.stringify(probe)}`);
-        }
+    if (st.isSymbolicLink()) {
+      symlinkHops += 1;
+      if (symlinkHops > MAX_ISOLATION_SYMLINK_HOPS) {
+        throw new Error(`[read-isolation] refusing ${label}: too many symlink levels at ${JSON.stringify(candidate)}`);
       }
-      if (st?.isSymbolicLink()) {
-        if (hop === MAX_ISOLATION_SYMLINK_HOPS) {
-          throw new Error(`[read-isolation] refusing ${label}: too many symlink levels at ${JSON.stringify(probe)}`);
-        }
-        const linkTarget = readlinkSync(probe);
-        const resolvedLink = resolve(dirname(probe), linkTarget);
-        current = tail.length ? join(resolvedLink, ...tail) : resolvedLink;
-        expandedSymlink = true;
-        break;
+      const target = readlinkSync(candidate);
+      const targetSegments = target.split('/').filter(part => part.length > 0);
+      if (target.startsWith('/')) {
+        // An absolute target restarts the walk at the filesystem root.
+        canonical = '';
+        queue = [...targetSegments, ...queue];
+      } else {
+        // A relative target is resolved against the current resolved directory;
+        // its own `..` segments are processed by the same component walk.
+        queue = [...targetSegments, ...queue];
       }
-      if (st) {
-        try {
-          const realAncestor = realpathSync(probe);
-          const combined = tail.length ? join(realAncestor, ...tail) : realAncestor;
-          return dirname(combined) === combined ? combined : normalizeIsolationPath(combined);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'ELOOP') {
-            throw new Error(`[read-isolation] refusing ${label}: symlink loop at ${JSON.stringify(probe)}`);
-          }
-          const combined = tail.length ? join(probe, ...tail) : probe;
-          return dirname(combined) === combined ? combined : normalizeIsolationPath(combined);
-        }
-      }
-      const parent = dirname(probe);
-      if (parent === probe) {
-        const combined = tail.length ? join(probe, ...tail) : probe;
-        return dirname(combined) === combined ? combined : normalizeIsolationPath(combined);
-      }
-      tail.unshift(basename(probe));
-      probe = parent;
+      continue;
     }
-    if (!expandedSymlink) break;
+    // Existing non-symlink component: advance the canonical real prefix.
+    try {
+      canonical = realpathSync(candidate);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ELOOP') {
+        throw new Error(`[read-isolation] refusing ${label}: symlink loop at ${JSON.stringify(candidate)}`);
+      }
+      canonical = candidate;
+    }
   }
-  throw new Error(`[read-isolation] refusing ${label}: too many symlink levels at ${JSON.stringify(rawPath)}`);
+  const resolved = canonical || '/';
+  return dirname(resolved) === resolved ? resolved : (normalizeIsolationPath(resolved) ?? resolved);
 }
 
 function pathCovers(ancestor: string, descendant: string): boolean {
