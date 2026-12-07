@@ -9,7 +9,10 @@ type Json = Record<string, any>;
 const MAX_EARLY_UPDATES = 32;
 const MAX_RUNTIME_MODEL_CHARS = 256;
 const MAX_AVAILABLE_COMMANDS = 256;
-const MAX_COMMAND_NAME_CHARS = 128;
+// Command `name` is the ACP identifier (schema: required string, no maxLength).
+// It is preserved verbatim; this is a hard rejection bound for pathological
+// payloads, never a truncation length (truncating would rewrite the identifier).
+const MAX_COMMAND_NAME_CHARS = 256;
 const MAX_COMMAND_DESCRIPTION_CHARS = 512;
 const MAX_COMMAND_INPUT_HINT_CHARS = 256;
 const MAX_SESSION_TITLE_CHARS = 512;
@@ -216,8 +219,10 @@ export interface QoderAcpAvailableCommand {
 }
 
 export interface QoderAcpSessionInfo {
-  title?: string;
-  updatedAt?: string;
+  /** Session title. `null` means the agent explicitly cleared it (ACP v1). */
+  title?: string | null;
+  /** ISO 8601 last-activity timestamp. `null` means explicitly cleared (ACP v1). */
+  updatedAt?: string | null;
 }
 
 export interface QoderAcpUsageUpdate {
@@ -322,10 +327,6 @@ function parseNonNegativeFinite(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
-function parsePositiveFinite(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
-}
-
 function parseNonNegativeInt(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
@@ -336,6 +337,19 @@ function roundPercent(value: number): number {
 
 function cloneAvailableCommands(commands: readonly QoderAcpAvailableCommand[]): QoderAcpAvailableCommand[] {
   return commands.map(cmd => ({ ...cmd }));
+}
+
+/** Validate an ACP `AvailableCommand.name` identifier. The schema defines it as
+ *  a required plain string with no length rule, so it must not be truncated or
+ *  control-stripped (that would rewrite the identifier and make distinct
+ *  commands collide after dedup). Blank, control-character-bearing, or
+ *  over-long names cause the whole entry to be rejected. */
+function isValidCommandName(raw: unknown): raw is string {
+  return typeof raw === 'string'
+    && raw.length > 0
+    && raw.length <= MAX_COMMAND_NAME_CHARS
+    && raw.trim().length > 0
+    && !/[\x00-\x1f\x7f-\x9f]/.test(raw);
 }
 
 function isSessionMetadataUpdate(sessionUpdate: unknown): boolean {
@@ -355,8 +369,9 @@ export function normalizeQoderAcpAvailableCommands(raw: unknown): QoderAcpAvaila
   for (const item of raw) {
     if (out.length >= MAX_AVAILABLE_COMMANDS) break;
     if (!isObject(item)) continue;
-    const name = sanitizeSingleLineText(item.name, MAX_COMMAND_NAME_CHARS);
-    if (!name || seen.has(name)) continue;
+    if (!isValidCommandName(item.name)) continue;
+    const name = item.name;
+    if (seen.has(name)) continue;
     seen.add(name);
     const description = sanitizeSingleLineText(item.description, MAX_COMMAND_DESCRIPTION_CHARS);
     const rawHint = isObject(item.input) ? item.input.hint : item.inputHint;
@@ -370,17 +385,32 @@ export function normalizeQoderAcpAvailableCommands(raw: unknown): QoderAcpAvaila
   return out;
 }
 
-/** Normalize an ACP `session_info_update` payload into a partial patch (`title`, `updatedAt`).
- *  Returns `undefined` if neither field is present and valid after sanitization. */
+/** Normalize an ACP `session_info_update` payload into a partial patch.
+ *  ACP v1 types `title`/`updatedAt` as `string | null` with "Set to null to
+ *  clear": an explicit `null` is preserved as a `null` patch field (the merge
+ *  deletes the stored value), while an absent or malformed value omits the
+ *  field so the merged snapshot keeps the previous value. Returns `undefined`
+ *  when no usable field is present. */
 export function normalizeQoderAcpSessionInfoUpdate(update: unknown): QoderAcpSessionInfo | undefined {
   if (!isObject(update)) return undefined;
-  const title = sanitizeSingleLineText(update.title, MAX_SESSION_TITLE_CHARS);
-  const updatedAt = sanitizeSingleLineText(update.updatedAt, MAX_SESSION_UPDATED_AT_CHARS);
-  if (title === undefined && updatedAt === undefined) return undefined;
-  return {
-    ...(title !== undefined ? { title } : {}),
-    ...(updatedAt !== undefined ? { updatedAt } : {}),
-  };
+  const patch: QoderAcpSessionInfo = {};
+  if (Object.hasOwn(update, 'title')) {
+    if (update.title === null) {
+      patch.title = null;
+    } else {
+      const title = sanitizeSingleLineText(update.title, MAX_SESSION_TITLE_CHARS);
+      if (title !== undefined) patch.title = title;
+    }
+  }
+  if (Object.hasOwn(update, 'updatedAt')) {
+    if (update.updatedAt === null) {
+      patch.updatedAt = null;
+    } else {
+      const updatedAt = sanitizeSingleLineText(update.updatedAt, MAX_SESSION_UPDATED_AT_CHARS);
+      if (updatedAt !== undefined) patch.updatedAt = updatedAt;
+    }
+  }
+  return Object.keys(patch).length > 0 ? patch : undefined;
 }
 
 /** Normalize an ACP v1 / Qoder `usage_update` payload with strict finite and bounds checks.
@@ -394,10 +424,14 @@ export function normalizeQoderAcpUsageUpdate(update: unknown): QoderAcpUsageUpda
 
   const out: QoderAcpUsageUpdate = {};
 
+  // ACP v1 UsageUpdate.used/size are required uint64 integers (minimum 0).
+  // size=0 is a legal zero window; decimals/negatives/non-numbers violate the
+  // schema and invalidate the whole standard pair (extension fields below are
+  // parsed independently).
   const hasUsed = isPresent(update.used);
   const hasSize = isPresent(update.size);
-  const used = parseNonNegativeFinite(update.used);
-  const size = parsePositiveFinite(update.size);
+  const used = parseNonNegativeInt(update.used);
+  const size = parseNonNegativeInt(update.size);
   const pairValid = (!hasUsed || used !== undefined) && (!hasSize || size !== undefined);
   if (pairValid) {
     if (used !== undefined) out.used = used;
@@ -421,7 +455,7 @@ export function normalizeQoderAcpUsageUpdate(update: unknown): QoderAcpUsageUpda
     if (typeof rawRatio === 'number' && Number.isFinite(rawRatio) && rawRatio >= 0 && rawRatio <= 1) {
       out.percentUsed = roundPercent(rawRatio * 100);
     }
-  } else if (out.used !== undefined && out.size !== undefined) {
+  } else if (out.used !== undefined && out.size !== undefined && out.size > 0) {
     out.percentUsed = Math.min(100, roundPercent((out.used / out.size) * 100));
   }
 
@@ -1013,6 +1047,12 @@ class QoderAcpConnection {
   private hasAvailableCommands = false;
   private sessionInfoSnapshot?: QoderAcpSessionInfo;
   private latestUsageSnapshot?: QoderAcpUsageUpdate;
+  /** Metadata `params` frames arriving while a session-switching RPC
+   *  (session/resume|load or hot fork(switchToFork)) is in flight. They are
+   *  applied only after the new identity commits; on failure the buffer is
+   *  discarded so observers and the Session cache never see the failed target. */
+  private switchMetadataBuffer: Json[] = [];
+  private switchBuffering = false;
   private replayUpdateSink?: (update: Json) => void;
   private stderrChunks: Buffer[] = [];
   private stderrBytes = 0;
@@ -1393,29 +1433,48 @@ class QoderAcpConnection {
     if (this.activeTurn) throw new Error('qoder_acp_busy');
     const sourceSessionId = params.sessionId ?? this.sessionId;
     if (!sourceSessionId) throw new Error('qoder_acp_session_invalid');
-    const result = await this.request('session/fork', {
-      sessionId: sourceSessionId,
-      cwd: params.cwd,
-      mcpServers: params.mcpServers,
-    }, this.requestTimeoutMs);
-    if (typeof result.sessionId !== 'string' || !result.sessionId) {
-      throw new Error('qoder_acp_fork_invalid');
+    const switchToFork = params.switchToFork === true;
+    // Only the identity-switching fork owns a commit boundary. A read-only fork
+    // keeps the source identity; its sibling's frames stay foreign and are
+    // dropped by the normal sessionId guard.
+    if (switchToFork) {
+      this.switchMetadataBuffer = [];
+      this.switchBuffering = true;
     }
-    const forkedState = createEmptyObservedState(result.sessionId);
-    applyPayloadToObservedState(forkedState, result);
-    if (params.switchToFork) {
-      this.sessionId = result.sessionId;
-      this.state = cloneObservedState(forkedState);
-      this.resetTransientSnapshots();
-      this.announceState(true);
+    try {
+      const result = await this.request('session/fork', {
+        sessionId: sourceSessionId,
+        cwd: params.cwd,
+        mcpServers: params.mcpServers,
+      }, this.requestTimeoutMs);
+      if (typeof result.sessionId !== 'string' || !result.sessionId) {
+        throw new Error('qoder_acp_fork_invalid');
+      }
+      const forkedState = createEmptyObservedState(result.sessionId);
+      applyPayloadToObservedState(forkedState, result);
+      if (switchToFork) {
+        this.sessionId = result.sessionId;
+        this.state = cloneObservedState(forkedState);
+        this.resetTransientSnapshots();
+        this.switchBuffering = false;
+        // Metadata that arrived before the fork result is committed with the
+        // new identity instead of being dropped as a foreign-session frame.
+        this.flushSwitchMetadata(result.sessionId);
+        this.announceState(true);
+      }
+      return {
+        sessionId: result.sessionId,
+        ...(isObject(result.modes) ? { modes: result.modes } : {}),
+        ...(isObject(result.models) ? { models: result.models } : {}),
+        ...(Array.isArray(result.configOptions) ? { configOptions: forkedState.configOptions.map(c => ({ ...c })) } : {}),
+        state: cloneObservedState(forkedState),
+      };
+    } catch (error) {
+      // Fork failed before the identity switch: discard buffered target frames;
+      // the source session's snapshots and identity are untouched.
+      this.discardSwitchMetadata();
+      throw error;
     }
-    return {
-      sessionId: result.sessionId,
-      ...(isObject(result.modes) ? { modes: result.modes } : {}),
-      ...(isObject(result.models) ? { models: result.models } : {}),
-      ...(Array.isArray(result.configOptions) ? { configOptions: forkedState.configOptions.map(c => ({ ...c })) } : {}),
-      state: cloneObservedState(forkedState),
-    };
   }
 
   async listSessions(params: { cwd: string; cursor?: string }): Promise<QoderAcpSessionListResult> {
@@ -1449,6 +1508,11 @@ class QoderAcpConnection {
     const prevHasAvailableCommands = this.hasAvailableCommands;
     const prevSessionInfo = this.getSessionInfo();
     const prevLatestUsage = this.getLatestUsage();
+    // Open the commit boundary before the optimistic identity switch: metadata
+    // for the target session is buffered (not applied/announced) until the RPC
+    // succeeds; a failure discards it and restores the previous snapshots.
+    this.switchMetadataBuffer = [];
+    this.switchBuffering = true;
     this.sessionId = params.sessionId;
     this.state = createEmptyObservedState(params.sessionId);
     this.resetTransientSnapshots();
@@ -1468,9 +1532,12 @@ class QoderAcpConnection {
       if (control.sessionId !== undefined && control.sessionId !== params.sessionId) {
         throw new Error('qoder_acp_resume_mismatch');
       }
+      this.switchBuffering = false;
+      this.flushSwitchMetadata(params.sessionId);
       this.announceState(true);
       return this.getObservedState();
     } catch (error) {
+      this.discardSwitchMetadata();
       this.sessionId = prevSessionId;
       this.state = prevState;
       this.availableCommandsList = prevAvailableCommands;
@@ -1480,6 +1547,8 @@ class QoderAcpConnection {
       throw error;
     } finally {
       this.replayUpdateSink = undefined;
+      this.switchBuffering = false;
+      this.switchMetadataBuffer = [];
     }
   }
 
@@ -1941,6 +2010,27 @@ class QoderAcpConnection {
     }
   }
 
+  /** Apply metadata frames buffered during a switch/fork window, keeping only
+   *  frames for the committed session id. Each applied update goes through the
+   *  normal observe/announce path, so observers see the target snapshot once,
+   *  after the switching RPC committed. */
+  private flushSwitchMetadata(committedSessionId: string): void {
+    const buffered = this.switchMetadataBuffer.splice(0);
+    this.switchMetadataBuffer = [];
+    for (const params of buffered) {
+      if (isObject(params) && params.sessionId === committedSessionId && isObject(params.update)) {
+        this.handleSessionMetadataUpdate(params.update);
+      }
+    }
+  }
+
+  /** Drop a switch window's buffered metadata and close the buffering gate.
+   *  Used when the switching RPC fails: no target frame was ever observed. */
+  private discardSwitchMetadata(): void {
+    this.switchBuffering = false;
+    this.switchMetadataBuffer = [];
+  }
+
   private handleMessage(message: unknown): void {
     // Ignore non-JSON-RPC JSON noise lines (e.g. structured logger output on stdout).
     if (!isObject(message) || !Object.hasOwn(message, 'jsonrpc')) {
@@ -2064,6 +2154,13 @@ class QoderAcpConnection {
       throw new Error('qoder_acp_update_session_mismatch');
     }
     const update = params.update;
+    // During a switch/fork RPC window, hold metadata frames (any session id)
+    // until the new identity commits; flush filters by the committed id and
+    // failure discards them. This closes the pre-commit publish/loss race.
+    if (this.switchBuffering && isSessionMetadataUpdate(update.sessionUpdate)) {
+      this.switchMetadataBuffer.push(params);
+      return;
+    }
     if (params.sessionId !== this.sessionId) {
       if (!turn || isSessionMetadataUpdate(update.sessionUpdate)) return;
       throw new Error('qoder_acp_update_session_mismatch');
@@ -2578,6 +2675,12 @@ export class QoderAcpSession {
       this.syncCachedSnapshotsFrom(conn);
       this.opts.onSession?.(this.nativeSessionId);
       return state;
+    } catch (error) {
+      // The connection rolls its snapshots back to the previous session on a
+      // failed switch. Re-sync the Session cache so the getter→cache fallback
+      // used after detach can never expose the failed target's snapshots.
+      if (this.connection) this.syncCachedSnapshotsFrom(this.connection);
+      throw error;
     } finally {
       this.activeOps--;
       this.busy = false;

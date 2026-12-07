@@ -247,6 +247,74 @@ rl.on('line', (line) => {
 
   if (method === 'session/resume') {
     const sess = ensureSession(params.sessionId, params.cwd);
+    if (scenario === 'r3-switch-boundary' && params.sessionId === 'target-bad') {
+      // Target-session metadata is pushed BEFORE the RPC error. The switch
+      // commit boundary must buffer it and discard it on failure (R2 P2-1).
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: 'target-bad',
+          update: {
+            sessionUpdate: 'available_commands_update',
+            availableCommands: [{ name: 'cmd-target', description: 'target command' }],
+          },
+        },
+      });
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: 'target-bad',
+          update: {
+            sessionUpdate: 'session_info_update',
+            title: 'title-target',
+            updatedAt: '2026-12-07T10:00:00.000Z',
+          },
+        },
+      });
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: 'target-bad',
+          update: { sessionUpdate: 'usage_update', percentUsed: 90 },
+        },
+      });
+      send({ id, error: { code: -32602, message: 'session not found' } });
+      return;
+    }
+    if (scenario === 'r3-resume-early' && params.sessionId === 'target-good') {
+      // Target metadata arrives before the successful resume result; the commit
+      // boundary must buffer it and flush exactly once after identity commits.
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: 'target-good',
+          update: {
+            sessionUpdate: 'available_commands_update',
+            availableCommands: [{ name: 'cmd-resume', description: 'resume command' }],
+          },
+        },
+      });
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: 'target-good',
+          update: {
+            sessionUpdate: 'session_info_update',
+            title: 'title-resume',
+            updatedAt: '2026-12-07T10:10:00.000Z',
+          },
+        },
+      });
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: 'target-good',
+          update: { sessionUpdate: 'usage_update', percentUsed: 77 },
+        },
+      });
+      send({ id, result: buildSessionEnvelope(sess) });
+      return;
+    }
     if (scenario === 'fail-resume-target' && params.sessionId === 'bad-resume-target') {
       send({ id, error: { code: -32602, message: 'session not found' } });
       return;
@@ -286,6 +354,39 @@ rl.on('line', (line) => {
       const forkedId = 'qoder-fork-' + (nextSessionNum++);
       const forked = { ...base, id: forkedId, cwd: params.cwd ?? base.cwd };
       sessions.set(forkedId, forked);
+      if (scenario === 'r3-fork-early') {
+        // New-fork metadata arrives before the fork RPC result. The hot
+        // switch-to-fork window must buffer it and commit it with the new id
+        // instead of dropping it as a foreign-session frame (R2 P2-2).
+        send({
+          method: 'session/update',
+          params: {
+            sessionId: forkedId,
+            update: {
+              sessionUpdate: 'available_commands_update',
+              availableCommands: [{ name: 'cmd-fork', description: 'fork command' }],
+            },
+          },
+        });
+        send({
+          method: 'session/update',
+          params: {
+            sessionId: forkedId,
+            update: {
+              sessionUpdate: 'session_info_update',
+              title: 'title-fork',
+              updatedAt: '2026-12-07T10:05:00.000Z',
+            },
+          },
+        });
+        send({
+          method: 'session/update',
+          params: {
+            sessionId: forkedId,
+            update: { sessionUpdate: 'usage_update', percentUsed: 90 },
+          },
+        });
+      }
       send({ id, result: buildSessionEnvelope(forked) });
     };
     if (scenario === 'defer-fork') {
@@ -672,6 +773,47 @@ rl.on('line', (line) => {
       return;
     }
 
+    if (firstText === 'r3-seed') {
+      // Seed the current (source) session with one snapshot of each kind.
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: sess.id,
+          update: {
+            sessionUpdate: 'available_commands_update',
+            availableCommands: [{ name: 'cmd-old', description: 'old command' }],
+          },
+        },
+      });
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: sess.id,
+          update: {
+            sessionUpdate: 'session_info_update',
+            title: 'title-old',
+            updatedAt: '2026-12-07T09:00:00.000Z',
+          },
+        },
+      });
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: sess.id,
+          update: { sessionUpdate: 'usage_update', percentUsed: 10 },
+        },
+      });
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: sess.id,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'seed-ok' } },
+        },
+      });
+      send({ id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+
     if (firstText === 'live-session-info-and-usage') {
       // Foreign session notifications mid-turn must be ignored without failing the turn.
       send({
@@ -718,14 +860,13 @@ rl.on('line', (line) => {
           },
         },
       });
-      // Partial session_info_update #2: only updatedAt -> must preserve existing title!
+      // Partial session_info_update #2: only updatedAt (title field absent) -> merge preserves existing title!
       send({
         method: 'session/update',
         params: {
           sessionId: sess.id,
           update: {
             sessionUpdate: 'session_info_update',
-            title: null,
             updatedAt: '2026-12-07T09:30:00.000Z',
           },
         },
@@ -739,6 +880,18 @@ rl.on('line', (line) => {
             sessionUpdate: 'session_info_update',
             title: '   \\x00\\x1b   ',
             updatedAt: 12345,
+          },
+        },
+      });
+      // Explicit title: null -> ACP "Set to null to clear": the title must be
+      // removed from the merged snapshot and announced as null.
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: sess.id,
+          update: {
+            sessionUpdate: 'session_info_update',
+            title: null,
           },
         },
       });
@@ -2095,6 +2248,21 @@ describe('Qoder ACP live session/update notification normalizers', () => {
     expect(capped).toHaveLength(256);
     expect(capped![0]?.name).toBe('cmd-0');
     expect(capped![255]?.name).toBe('cmd-255');
+
+    // ACP v1 AvailableCommand.name is the command identifier (plain string, no
+    // maxLength): it must be preserved verbatim and deduped on the protocol name.
+    // Two distinct 129-char names must not collapse after 128-char truncation.
+    const longA = 'x'.repeat(128) + 'A';
+    const longB = 'x'.repeat(128) + 'B';
+    const identifierFidelity = normalizeQoderAcpAvailableCommands([
+      { name: longA, description: 'first' },
+      { name: longB, description: 'second' },
+      { name: 'bad\x00name', description: 'control-char identifier rejected' },
+      { name: 'y'.repeat(257), description: 'over-long identifier rejected' },
+      { name: '   ', description: 'blank identifier rejected' },
+    ]);
+    expect(identifierFidelity?.map(cmd => cmd.name)).toEqual([longA, longB]);
+    expect(identifierFidelity?.[0]).toEqual({ name: longA, description: 'first' });
   });
 
   it('normalizes session_info_update with control-char stripping and length bounds', () => {
@@ -2116,6 +2284,21 @@ describe('Qoder ACP live session/update notification normalizers', () => {
     });
     expect(bounded?.title).toHaveLength(512);
     expect(bounded?.updatedAt).toHaveLength(128);
+
+    // ACP v1 SessionInfoUpdate: title/updatedAt are `string | null` and
+    // "Set to null to clear." Explicit null is a clear marker, distinct from an
+    // absent field (partial update keeps the previous value at merge time).
+    expect(normalizeQoderAcpSessionInfoUpdate({ title: null })).toEqual({ title: null });
+    expect(normalizeQoderAcpSessionInfoUpdate({ updatedAt: null })).toEqual({ updatedAt: null });
+    expect(normalizeQoderAcpSessionInfoUpdate({
+      title: null,
+      updatedAt: '2026-12-07T09:30:00.000Z',
+    })).toEqual({ title: null, updatedAt: '2026-12-07T09:30:00.000Z' });
+    // Non-string/non-null values and blank/control-only strings are malformed,
+    // not clears: the patch carries no usable field.
+    expect(normalizeQoderAcpSessionInfoUpdate({ title: 123 })).toBeUndefined();
+    expect(normalizeQoderAcpSessionInfoUpdate({ updatedAt: false })).toBeUndefined();
+    expect(normalizeQoderAcpSessionInfoUpdate({ title: '   \x00\x1b   ' })).toBeUndefined();
   });
 
   it('normalizes usage_update across ACP v1, Qoder ratio/credits, and BYOK token shapes while rejecting malformed/NaN/negative/out-of-range inputs', () => {
@@ -2143,6 +2326,14 @@ describe('Qoder ACP live session/update notification normalizers', () => {
       size: 200_000,
       percentUsed: 100,
     });
+
+    // ACP v1 UsageUpdate.used/size are required uint64 integers (minimum 0):
+    // size=0 is a legal zero window and no ratio is derived; decimals violate
+    // the schema and the whole standard pair is rejected.
+    expect(normalizeQoderAcpUsageUpdate({ used: 0, size: 0 })).toEqual({ used: 0, size: 0 });
+    expect(normalizeQoderAcpUsageUpdate({ used: 100, size: 0 })).toEqual({ used: 100, size: 0 });
+    expect(normalizeQoderAcpUsageUpdate({ used: 1.5, size: 10 })).toBeUndefined();
+    expect(normalizeQoderAcpUsageUpdate({ used: 10, size: 1.5 })).toBeUndefined();
 
     // Explicit percentUsed & contextUsageRatio
     expect(normalizeQoderAcpUsageUpdate({ percentUsed: 63.456 })).toEqual({ percentUsed: 63.46 });
@@ -2180,7 +2371,6 @@ describe('Qoder ACP live session/update notification normalizers', () => {
     expect(normalizeQoderAcpUsageUpdate({ used: Number.NaN, size: 1000 })).toBeUndefined();
     expect(normalizeQoderAcpUsageUpdate({ used: 100, size: Number.POSITIVE_INFINITY })).toBeUndefined();
     expect(normalizeQoderAcpUsageUpdate({ used: -1, size: 1000 })).toBeUndefined();
-    expect(normalizeQoderAcpUsageUpdate({ used: 100, size: 0 })).toBeUndefined();
     expect(normalizeQoderAcpUsageUpdate({ used: 100, size: -1000 })).toBeUndefined();
     expect(normalizeQoderAcpUsageUpdate({ percentUsed: -0.1 })).toBeUndefined();
     expect(normalizeQoderAcpUsageUpdate({ percentUsed: 100.1 })).toBeUndefined();
@@ -2269,20 +2459,22 @@ describe('QoderAcpSession live session/update notifications', () => {
       expect(turn1.stopReason).toBe('end_turn');
       expect(turn1.content).toBe('live-ok');
 
-      // Partial session_info_update merged cleanly without wiping title; malformed & foreign ignored.
+      // Partial update (updatedAt only) preserves title; the explicit title:null
+      // frame clears it (ACP "Set to null to clear"); malformed/foreign ignored.
       expect(infoUpdates).toEqual([
         { title: 'Live Session Title' },
         { title: 'Live Session Title', updatedAt: '2026-12-07T09:30:00.000Z' },
+        { title: null, updatedAt: '2026-12-07T09:30:00.000Z' },
       ]);
       const info = session.sessionInfo();
       expect(info).toEqual({
-        title: 'Live Session Title',
+        title: null,
         updatedAt: '2026-12-07T09:30:00.000Z',
       });
       expect(turn1.sessionInfo).toEqual(info);
-      // Getter returns an immutable copy.
+      // Getter returns an immutable copy; mutating it cannot restore/clear state.
       info!.title = 'mutated';
-      expect(session.sessionInfo()?.title).toBe('Live Session Title');
+      expect(session.sessionInfo()?.title).toBeNull();
 
       // Valid ACP v1 usage_update accepted; malformed & foreign usage_update ignored without clobbering.
       expect(usageUpdates).toEqual([
@@ -2333,20 +2525,28 @@ describe('QoderAcpSession live session/update notifications', () => {
     try {
       await session.runTurn({ content: 'live-session-info-and-usage' });
       expect(session.sessionInfo()).toEqual({
-        title: 'Live Session Title',
+        title: null,
         updatedAt: '2026-12-07T09:30:00.000Z',
       });
       expect(session.latestUsage()?.percentUsed).toBe(12.5);
 
-      // Failed resumeSession must roll back and preserve prior snapshots!
+      // Failed resumeSession must roll back and preserve prior snapshots (the
+      // post-turn state includes the explicit null title clear)!
       await expect(session.resumeSession('bad-resume-target')).rejects.toThrow(QoderAcpRpcError);
-      expect(session.sessionInfo()?.title).toBe('Live Session Title');
+      expect(session.sessionInfo()).toEqual({
+        title: null,
+        updatedAt: '2026-12-07T09:30:00.000Z',
+      });
       expect(session.latestUsage()?.percentUsed).toBe(12.5);
 
-      // Fork with switchToFork=false preserves current session's snapshots.
+      // Fork with switchToFork=false preserves current session's snapshots
+      // (the shared turn sequence ended with an explicit title:null clear).
       const forkedReadonly = await session.fork({ switchToFork: false });
       expect(forkedReadonly.sessionId).toMatch(/^qoder-fork-/);
-      expect(session.sessionInfo()?.title).toBe('Live Session Title');
+      expect(session.sessionInfo()).toEqual({
+        title: null,
+        updatedAt: '2026-12-07T09:30:00.000Z',
+      });
       expect(session.latestUsage()?.percentUsed).toBe(12.5);
 
       // Fork with switchToFork=true resets transient snapshots so prior session data never leaks.
@@ -2355,9 +2555,13 @@ describe('QoderAcpSession live session/update notifications', () => {
       expect(session.latestUsage()).toBeUndefined();
       expect(session.availableCommands()).toEqual([]);
 
-      // Populate again on forked session, then verify idle-release reconnect resets snapshots cleanly.
+      // Populate again on forked session (sequence ends with the null clear),
+      // then verify idle-release reconnect resets snapshots cleanly.
       await session.runTurn({ content: 'live-session-info-and-usage' });
-      expect(session.sessionInfo()?.title).toBe('Live Session Title');
+      expect(session.sessionInfo()).toEqual({
+        title: null,
+        updatedAt: '2026-12-07T09:30:00.000Z',
+      });
       expect(session.latestUsage()?.percentUsed).toBe(12.5);
 
       await waitFor(() => !session.isConnected(), 3_000);
@@ -2370,4 +2574,132 @@ describe('QoderAcpSession live session/update notifications', () => {
       await session.close(true);
     }
   });
+
+  it('keeps failed resume target metadata out of callbacks, getters, and the idle-detach cache fallback (R2 P2-1)', async () => {
+    const f = createFixture({ QODER_TEST_SCENARIO: 'r3-switch-boundary' });
+    const infoCalls: QoderAcpSessionInfo[] = [];
+    const usageCalls: QoderAcpUsageUpdate[] = [];
+    const commandCalls: QoderAcpAvailableCommand[][] = [];
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 80,
+      onSessionInfo: info => infoCalls.push({ ...info }),
+      onUsageUpdate: usage => usageCalls.push({ ...usage }),
+      onAvailableCommands: cmds => commandCalls.push(cmds.map(cmd => ({ ...cmd }))),
+    });
+    const oldInfo = { title: 'title-old', updatedAt: '2026-12-07T09:00:00.000Z' };
+    try {
+      await session.open();
+      const seed = await session.runTurn({ content: 'r3-seed' });
+      expect(seed.stopReason).toBe('end_turn');
+      expect(session.sessionInfo()).toEqual(oldInfo);
+      expect(session.latestUsage()?.percentUsed).toBe(10);
+      expect(session.availableCommands().map(cmd => cmd.name)).toEqual(['cmd-old']);
+      infoCalls.length = 0;
+      usageCalls.length = 0;
+      commandCalls.length = 0;
+
+      await expect(session.resumeSession('target-bad')).rejects.toThrow(QoderAcpRpcError);
+
+      // Immediately after failure the getters delegate to the rolled-back connection.
+      expect(session.sessionInfo()).toEqual(oldInfo);
+      expect(session.latestUsage()?.percentUsed).toBe(10);
+      expect(session.availableCommands().map(cmd => cmd.name)).toEqual(['cmd-old']);
+      // Observers must never have seen the failed target's data (commit boundary).
+      expect(infoCalls).toEqual([]);
+      expect(usageCalls).toEqual([]);
+      expect(commandCalls).toEqual([]);
+
+      // Idle release detaches the connection; getters then fall back to the
+      // Session cache, which must still hold the old session's snapshots.
+      await waitFor(() => !session.isConnected(), 3_000);
+      expect(session.sessionInfo()).toEqual(oldInfo);
+      expect(session.latestUsage()?.percentUsed).toBe(10);
+      expect(session.availableCommands().map(cmd => cmd.name)).toEqual(['cmd-old']);
+      // After close settlement the re-synced cache is still the old session.
+      await new Promise(resolve => setTimeout(resolve, 150));
+      expect(session.sessionInfo()?.title).toBe('title-old');
+      expect(session.latestUsage()?.percentUsed).toBe(10);
+      expect(session.availableCommands().map(cmd => cmd.name)).toEqual(['cmd-old']);
+    } finally {
+      await session.close(true);
+    }
+  }, 30_000);
+
+  it('commits buffered target metadata once after a successful resume (R2 P2-1 success boundary)', async () => {
+    const f = createFixture({ QODER_TEST_SCENARIO: 'r3-resume-early' });
+    const infoCalls: QoderAcpSessionInfo[] = [];
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      onSessionInfo: info => infoCalls.push({ ...info }),
+    });
+    try {
+      await session.open();
+      await session.runTurn({ content: 'r3-seed' });
+      infoCalls.length = 0;
+
+      const state = await session.resumeSession('target-good');
+      expect(state.sessionId).toBe('target-good');
+      expect(session.sessionInfo()).toEqual({
+        title: 'title-resume',
+        updatedAt: '2026-12-07T10:10:00.000Z',
+      });
+      expect(session.latestUsage()).toMatchObject({ percentUsed: 77 });
+      expect(session.availableCommands().map(cmd => cmd.name)).toEqual(['cmd-resume']);
+      // The target snapshot is announced exactly once, after the commit.
+      expect(infoCalls).toEqual([{
+        title: 'title-resume',
+        updatedAt: '2026-12-07T10:10:00.000Z',
+      }]);
+    } finally {
+      await session.close(true);
+    }
+  }, 30_000);
+
+  it('buffers pre-response metadata for hot fork(switchToFork) and isolates switchToFork=false (R2 P2-2)', async () => {
+    const f = createFixture({ QODER_TEST_SCENARIO: 'r3-fork-early' });
+    const infoCalls: QoderAcpSessionInfo[] = [];
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      onSessionInfo: info => infoCalls.push({ ...info }),
+    });
+    try {
+      await session.open();
+      await session.runTurn({ content: 'r3-seed' });
+      expect(session.sessionInfo()?.title).toBe('title-old');
+
+      // switchToFork=false: the sibling fork's pre-response frames are foreign
+      // to the source connection and must not replace the source snapshots.
+      const readonlyFork = await session.fork({ switchToFork: false });
+      expect(readonlyFork.sessionId).toMatch(/^qoder-fork-/);
+      expect(session.sessionInfo()?.title).toBe('title-old');
+      expect(session.latestUsage()?.percentUsed).toBe(10);
+      expect(session.availableCommands().map(cmd => cmd.name)).toEqual(['cmd-old']);
+
+      // switchToFork=true: target metadata arriving before the fork RPC result is
+      // buffered and committed with the new identity (not dropped as foreign).
+      infoCalls.length = 0;
+      const switched = await session.fork({ switchToFork: true });
+      expect(switched.sessionId).toMatch(/^qoder-fork-/);
+      expect(session.sessionInfo()).toEqual({
+        title: 'title-fork',
+        updatedAt: '2026-12-07T10:05:00.000Z',
+      });
+      expect(session.latestUsage()).toMatchObject({ percentUsed: 90 });
+      expect(session.availableCommands().map(cmd => cmd.name)).toEqual(['cmd-fork']);
+      // The committed target snapshot is announced once, after the commit.
+      expect(infoCalls).toEqual([{
+        title: 'title-fork',
+        updatedAt: '2026-12-07T10:05:00.000Z',
+      }]);
+    } finally {
+      await session.close(true);
+    }
+  }, 30_000);
 });
