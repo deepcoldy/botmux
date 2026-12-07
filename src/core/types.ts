@@ -1050,6 +1050,8 @@ export interface DaemonSession {
   };
   /** Latest reasoning effort reported by the live executor. */
   activeReasoningEffort?: string;
+  /** Latest live usage observation pushed by Qoder ACP `usage_update` notifications. */
+  qoderLiveUsage?: import('../services/qoder-live-notifications.js').QoderLiveUsageState;
   /** Native current selection, separate from the last executed turn_context. */
   nativeReasoningObservation?: import('../services/native-reasoning-observation.js').NativeReasoningObservation & { workerGeneration: number };
   /** A confirmed native-menu preference awaiting its first new turn. */

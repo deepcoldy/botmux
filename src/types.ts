@@ -3130,6 +3130,8 @@ export type WorkerToDaemonBase =
   | ({ type: 'atomcode_config_result'; requestId: string } & CodexAppEffortResult)
   | ({ type: 'qoder_effort_result'; requestId: string } & CodexAppEffortResult)
   | ({ type: 'qoder_config_result'; requestId: string } & QoderConfigResult)
+  | { type: 'qoder_usage_update'; nativeSessionId: string; usage: import('./services/qoder-acp.js').QoderAcpUsageUpdate }
+  | { type: 'qoder_session_info'; nativeSessionId: string; info: import('./services/qoder-acp.js').QoderAcpSessionInfo }
   | { type: 'codex_app_interrupt_target'; target?: { guide?: { count: number; tailId: string }; generation: string; turnEpoch: number; replyTurnId: string; dispatchAttempt?: number } }
   | { type: 'codex_app_interrupt_result'; requestId: string; status: 'delivered' | 'stale_turn' | 'delivery_failed' }
   | ({ type: 'codex_cli_effort_result'; requestId: string } & CodexAppEffortResult)
