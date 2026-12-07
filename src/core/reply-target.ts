@@ -376,10 +376,20 @@ export function pickTurnReplyRequester(
     ?? (exactContextSender ? context?.replyTargetSenderOpenId : undefined)
     ?? (s.quoteTargetId === turnId ? s.quoteTargetSenderOpenId : undefined);
   if (!openId?.startsWith('ou_')) return undefined;
-  const isBot = (context?.requesterOpenId === openId ? context.requesterIsBot : undefined)
-    ?? entry?.participants?.find(participant => participant.openId === openId)?.isBot
-    ?? (exactContextSender && context?.replyTargetSenderOpenId === openId ? context.replyTargetSenderIsBot : undefined)
-    ?? (s.quoteTargetId === turnId && s.quoteTargetSenderOpenId === openId ? s.quoteTargetSenderIsBot : undefined);
+  const requesterIsBot = context?.requesterOpenId === openId ? context.requesterIsBot : undefined;
+  const participantIsBot = entry?.participants?.find(participant => participant.openId === openId)?.isBot;
+  const exactReplyTargetIsBot = exactContextSender && context?.replyTargetSenderOpenId === openId
+    ? context.replyTargetSenderIsBot : undefined;
+  const exactLegacyQuoteIsBot = s.quoteTargetId === turnId && s.quoteTargetSenderOpenId === openId
+    ? s.quoteTargetSenderIsBot : undefined;
+  // Ordinary reply-target/quote flags are coarse "recognized peer bot" booleans:
+  // false covers BOTH humans and unrecognized senders. Only requester/participant
+  // tri-state false proves a human. Legacy followed-chat fields are the exception:
+  // their paired flag came from the exact sender tri-state, so false stays valid.
+  const isBot = requesterIsBot ?? participantIsBot
+    ?? (exactFollowedSender ? exactReplyTargetIsBot : undefined)
+    ?? (exactReplyTargetIsBot === true ? true : undefined)
+    ?? (exactLegacyQuoteIsBot === true ? true : undefined);
   return { openId, isBot };
 }
 

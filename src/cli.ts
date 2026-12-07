@@ -17378,7 +17378,10 @@ async function cmdSend(
     let replyRenderSnapshot: ReplyCardRenderSnapshot | undefined;
     const readReplyRenderSnapshot = async () => replyRenderSnapshot ??= await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt);
     // Hiding the footer must not discard the recipient of an exact cross-chat reply.
+    // The implicit/default recipient additionally needs confirmed-human evidence;
+    // explicit --mention/--mention-back directives keep their existing semantics.
     const followedThreadMentionsInBody = replyingToFollowedThread && mentions.length > 0
+      && (!defaultFollowedThreadMention || followedThreadRequester?.isBot === false)
       && !resolveReplyFooterPolicy((await readReplyRenderSnapshot()).footerPreferences).recipients;
     const renderMentionInBody = (openId: string) => followedThreadMentionsInBody || bodyBotOpenIds.has(openId);
     let customCardUsedIds = new Set<string>();

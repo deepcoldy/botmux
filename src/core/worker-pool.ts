@@ -6191,9 +6191,10 @@ function topicReportsToDispatcher(ds: DaemonSession, dispatchRoot: string | unde
 
 /**
  * Evidence about whether a per-turn automatic requester is a Bot.
- * - `bot`/`human`: a paired sender flag (`requesterIsBot` /
- *   `replyTargetSenderIsBot` / quote flag) or the app-scoped known-bot
- *   registry proves it.
+ * - `bot`/`human`: exact requester/participant tri-state evidence, a positive
+ *   legacy bot flag, an exact followed-sender paired flag, or the app-scoped
+ *   known-bot registry proves it. Ordinary legacy reply-target/quote `false`
+ *   only means "not a recognized peer bot" and cannot prove a human.
  * - `unknown`: no definitive flag and the registry is unreadable or simply
  *   lacks the id. The cross-ref registry is a learned-bot store, so absence
  *   from it is not proof of a human; callers that can place a body mention
@@ -6207,23 +6208,30 @@ function automaticRequesterEvidence(
   outputControl?: OutputDeliveryControl,
 ): 'bot' | 'human' | 'unknown' {
   const contexts = [
-    ...(outputControl?.record.sink.kind === 'im' ? [outputControl.record.sink.context] : []),
-    ...[msg.turnId, msg.replyTurnId].map(turnId => turnId ? ds.session.turnReplyContexts?.[turnId] : undefined),
+    ...(outputControl?.record.sink.kind === 'im'
+      ? [{ turnId: msg.replyTurnId ?? msg.turnId, context: outputControl.record.sink.context }] : []),
+    ...[msg.turnId, msg.replyTurnId].map(turnId => ({
+      turnId, context: turnId ? ds.session.turnReplyContexts?.[turnId] : undefined,
+    })),
   ];
-  for (const context of contexts) {
+  for (const { turnId, context } of contexts) {
     if (context?.requesterOpenId === openId) {
       if (context.requesterIsBot === true) return 'bot';
       if (context.requesterIsBot === false) return 'human';
     }
     if (context?.replyTargetSenderOpenId === openId) {
       if (context.replyTargetSenderIsBot === true) return 'bot';
-      if (context.replyTargetSenderIsBot === false) return 'human';
+      if (context.replyTargetSenderIsBot === false && turnId
+        && context.crossChatOrigin && context.sourceMessageId === turnId) return 'human';
     }
   }
-  if (ds.session.quoteTargetSenderOpenId === openId) {
-    if (ds.session.quoteTargetSenderIsBot === true) return 'bot';
-    if (ds.session.quoteTargetSenderIsBot === false) return 'human';
+  for (const turnId of new Set([msg.replyTurnId, msg.turnId].filter((id): id is string => !!id))) {
+    const requester = pickTurnReplyRequester(ds.session, turnId);
+    if (requester?.openId !== openId) continue;
+    if (requester.isBot === true) return 'bot';
+    if (requester.isBot === false) return 'human';
   }
+  if (ds.session.quoteTargetSenderOpenId === openId && ds.session.quoteTargetSenderIsBot === true) return 'bot';
   try {
     return loadKnownBotOpenIdsForApp(ds.larkAppId).has(openId) ? 'bot' : 'unknown';
   } catch {
@@ -41524,8 +41532,8 @@ function deliverFinalOutput(
       // daemonCardFooterRecipientOpenId's owner fallback, these per-turn sources
       // used to bypass both the sender's bot flags and the app-scoped bot map.
       const requesterEvidence: 'bot' | 'human' | 'unknown' = automaticRequesterOpenId !== undefined
-        ? (ordinaryImReply && !zeroPromptReply && automaticRequesterOpenId === initiator?.openId && initiator.isBot !== undefined
-          ? (initiator.isBot ? 'bot' : 'human')
+        ? (ordinaryImReply && !zeroPromptReply && initiator && automaticRequesterOpenId === initiator.openId
+          ? (initiator.isBot === true ? 'bot' : initiator.isBot === false ? 'human' : 'unknown')
           : automaticRequesterEvidence(ds, msg, automaticRequesterOpenId, outputControl))
         : 'human';
       // A verified dispatch report is selected by the effective requester, not
@@ -41547,8 +41555,10 @@ function deliverFinalOutput(
         && ds.session.quoteTargetSenderOpenId === ds.session.ownerOpenId
         && ds.session.quoteTargetSenderIsBot === false;
       const automaticRequesterIsBot = requesterEvidence === 'bot';
+      const ordinaryRequesterNotHuman = ordinaryImReply && !zeroPromptReply
+        && automaticRequesterOpenId !== undefined && requesterEvidence !== 'human';
       const requesterOpenId = managedReceiver || (zeroPromptReply && reportInsteadOfAt) || automaticRequesterIsBot
-        || (runnerDispatchReportBound && requesterEvidence !== 'human')
+        || ordinaryRequesterNotHuman || (runnerDispatchReportBound && requesterEvidence !== 'human')
         ? undefined
         : automaticRequesterOpenId ?? (zeroPromptReply
           ? (reportInsteadOfAt || (initiator && initiator.isBot !== false) ? undefined : initiator?.openId)
@@ -41558,6 +41568,8 @@ function deliverFinalOutput(
             : daemonCardFooterRecipientOpenId(ds));
       if (attempt === 0 && ordinaryImReply && !remoteReply && !effectiveRequesterOpenId) {
         logger.warn(`[${t}] Automatic final has no requester for turn ${replyTurnId}`);
+      } else if (attempt === 0 && ordinaryRequesterNotHuman && requesterEvidence === 'unknown') {
+        logger.warn(`[${t}] Automatic final requester is not proven human for turn ${replyTurnId}; sending without mention`);
       }
       // The zero-prompt card must carry the initiating bot's wakeup in the
       // body whenever the verified-report path is not the delivery channel.
@@ -41667,7 +41679,7 @@ function deliverFinalOutput(
         replyModel: msg.replyModel,
         replyReasoningEffort: msg.replyReasoningEffort,
       }, effectiveCliId);
-      const requesterInBody = ordinaryImReply && cardRecipientOpenId
+      const requesterInBody = ordinaryImReply && requesterEvidence === 'human' && cardRecipientOpenId
         && !resolveReplyFooterPolicy(renderSnapshot.footerPreferences).recipients;
       const finalMarkdown = requesterInBody
         ? `<at id=${cardRecipientOpenId}></at> ${deliveredAssistantText}` : deliveredAssistantText;

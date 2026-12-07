@@ -4017,6 +4017,67 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     });
 
     it.each([
+      { shape: 'persisted coarse false', hiddenFooter: false },
+      { shape: 'persisted coarse false', hiddenFooter: true },
+      { shape: 'legacy open id only', hiddenFooter: false },
+      { shape: 'legacy open id only', hiddenFooter: true },
+      { shape: 'restored output control', hiddenFooter: false },
+      { shape: 'restored output control', hiddenFooter: true },
+    ] as const)('keeps an unknown ordinary requester out of automatic mentions: $shape, hiddenFooter=$hiddenFooter',
+      async ({ shape, hiddenFooter }) => {
+        const sessionReply = vi.fn(async () => 'om_reply');
+        initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+        vi.mocked(getBot).mockReturnValue({ ...getBot('app_test'), config: {
+          ...getBot('app_test').config, cliId: 'codex', ...(hiddenFooter ? { replyFooterRecipients: false } : {}),
+        } });
+        const ds = makeDs();
+        ds.adoptedFrom = undefined;
+        ds.scope = 'chat';
+        ds.session.ownerOpenId = 'ou_owner';
+        ds.session.quoteTargetId = 'om_later';
+        ds.session.quoteTargetSenderOpenId = 'ou_later';
+        const openId = 'ou_unknown_requester';
+        let control: any;
+        if (shape === 'persisted coarse false') {
+          ds.session.turnReplyContexts = { om_unknown: {
+            target, requesterOpenId: openId, quoteTargetId: 'om_unknown',
+            replyTargetSenderOpenId: openId, replyTargetSenderIsBot: false,
+          } };
+          ds.session.replyTargets = { om_unknown: {
+            updatedAt: new Date().toISOString(), senderOpenId: openId, participants: [{ openId }],
+          } };
+        } else if (shape === 'legacy open id only') {
+          ds.session.turnReplyContexts = { om_unknown: { target, requesterOpenId: openId } };
+          ds.session.replyTargets = {};
+        } else {
+          ds.session.turnReplyContexts = {};
+          ds.session.replyTargets = {};
+          control = {
+            record: { sink: { kind: 'im', context: {
+              target, requesterOpenId: openId, replyTargetSenderOpenId: openId, replyTargetSenderIsBot: false,
+            }, chatId: ds.chatId, chatType: ds.chatType } },
+            owns: () => true,
+            freezeTransport: (_key: string, proposed: unknown) => proposed,
+            effect: vi.fn(),
+          };
+        }
+        const { logger } = await import('../src/utils/logger.js');
+        const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        try {
+          const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+          deliver(ds, { ...finalOutputMsg(), turnId: 'om_unknown' }, 'unknown-requester', 0,
+            undefined, control?.owns, target, undefined, undefined, undefined, undefined, control);
+          await vi.advanceTimersByTimeAsync(10);
+
+          expect(sessionReply).toHaveBeenCalledOnce();
+          const card = String(sessionReply.mock.calls[0][1]);
+          expect(card).not.toContain(`<at id=${openId}></at>`);
+          expect(warn).toHaveBeenCalledOnce();
+          expect(warn.mock.calls[0][0]).toContain('om_unknown');
+        } finally { warn.mockRestore(); }
+      });
+
+    it.each([
       { name: 'a final in the original followed thread', kind: 'final', root: 'om_followed', attempt: 2, suppress: true },
       { name: 'a final in a different thread', kind: 'final', root: 'om_other', attempt: 2, suppress: false },
       { name: 'a final from an earlier attempt', kind: 'final', root: 'om_followed', attempt: 1, suppress: false },
@@ -4314,6 +4375,13 @@ describe('Bridge final_output delivery (P2 retry)', () => {
         capabilities: ['meeting.read'], ownedSinks: [], joinedAtIngestSeq: 0, outputChatId: ds.chatId,
       })).toMatchObject({ ok: true });
       ds.session.vcMeetingImTurnOrigins = { om_origin_turn: origin };
+      if (!isBot) {
+        // Current real ingress persists exact tri-state evidence for this turn.
+        // Legacy open-id-only rows stay unknown and are covered by the silent cases above.
+        ds.session.turnReplyContexts = { om_origin_turn: {
+          target, requesterOpenId: replyTargetSenderOpenId, requesterIsBot: false,
+        } };
+      }
       const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
       deliver(ds, { ...finalOutputMsg(), turnId: 'om_origin_turn' }, 'tag', 0);
       await vi.advanceTimersByTimeAsync(10);
