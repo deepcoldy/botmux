@@ -964,6 +964,7 @@ import { beginReplyTargetTurn, buildTurnParticipantsFrom, chatSessionAnsweredRoo
 import { sameTrustedPrincipal } from './core/active-turn-authority.js';
 import { resolveStreamingCardTitle } from './core/cli-auto-title.js';
 import { isSerialGroupInput, trustedSessionController } from './core/trusted-session-controller.js';
+import { resolveBotToBotSerialInput } from './core/bot-to-bot-serial-input.js';
 import {
   cancelCrossPrincipalInterruptionsForFeatureDisable,
   continueCrossPrincipalOwnerWait,
@@ -29695,16 +29696,27 @@ function activeTurnInputCommitted(ds: DaemonSession, turnId: string): boolean {
 /** A Remote Runner steer requires the live provider to have negotiated
  * `turn_steer` (reported by `active_turn_controls`). The active principal
  * steers as itself; another authenticated human of the same bot may steer an
- * interactive human turn under the turn owner's identity when XPI is off. */
+ * interactive human turn under the turn owner's identity when XPI is off.
+ *
+ * A bot caller reaches the steer lane only with the explicit `@steer`
+ * directive (`explicitBotSteer`) or when the effective
+ * `botToBotSerialInput` policy for this bot is OFF — the call site resolves
+ * the tri-state value and passes `allowForeignBotSteer: true` in that case,
+ * so ordinary peer-bot messages are admitted through the same active-turn steer
+ * channel as human messages. Every other gate (negotiated steer control,
+ * committed turn input, handed-back steer id, principal identity, and the
+ * call-site adopted / principalLane / substitute / listener / VC guards) is
+ * unchanged. */
 function durablePrimaryActiveTurnSteerCaller(
   ds: DaemonSession,
   caller: TrustedCaller | undefined,
-  opts: { explicitBotSteer?: boolean; turnId?: string } = {},
+  opts: { explicitBotSteer?: boolean; turnId?: string; allowForeignBotSteer?: boolean } = {},
 ): TrustedCaller | undefined {
   const active = ds.activeInteractiveTurn;
   const backendType = ds.initConfig?.backendType ?? ds.session.backendType;
   const callerRequestedSteer = caller?.senderType === 'user'
-    || (caller?.senderType === 'bot' && opts.explicitBotSteer === true);
+    || (caller?.senderType === 'bot'
+      && (opts.explicitBotSteer === true || opts.allowForeignBotSteer === true));
   if (backendType !== 'remote-runner'
     || !caller
     || !ds.worker
@@ -31327,6 +31339,10 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
         || isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenId),
       isBotSenderType,
       explicitBotSteer: botSteerDirective.requested,
+      // Operator switch OFF (per-bot override > global default-on): ordinary
+      // foreign-bot messages may steer the brand-new Codex App opening turn,
+      // mirroring the thread-reply twin; all safety gates below still apply.
+      allowForeignBotSteer: !resolveBotToBotSerialInput(botCfg, readGlobalConfig()),
       substituteTrigger: !!substituteTrigger,
       controlRewrite: !!newTopicGrill,
       messageListener: !!messageListener,
@@ -34045,6 +34061,13 @@ async function handleThreadReplyAdmittedInner(
   }
   let durablePrimaryActiveTurnSteer = false;
   let steerTrustedCaller: TrustedCaller | undefined;
+  // Effective bot-to-bot serial policy for THIS bot (per-bot tri-state > global
+  // default-on > built-in true), read live. When it is false the three ingress
+  // paths treat a foreign bot like a human on steer-capable runtimes: the
+  // Remote Runner durable steer lane and the Codex App steerable fact both
+  // receive the relaxed foreign-bot lane; the PTY/TUI Queue gate resolves the
+  // same value inside trusted-session-controller.
+  const botToBotSerialInputEnabled = resolveBotToBotSerialInput(getBot(larkAppId).config, readGlobalConfig());
   // Durable-primary rows remain the authoritative FIFO while another turn is
   // active. Do this before native-topic mutation, quota/resource awaits,
   // dashboard preview, reply-target mutation, reactions or worker IPC: a busy
@@ -34054,7 +34077,11 @@ async function handleThreadReplyAdmittedInner(
     steerTrustedCaller = durablePrimaryActiveTurnSteerCaller(
       dsPre,
       threadTrustedCaller,
-      { explicitBotSteer: botSteerRequested, turnId: parsed.messageId },
+      {
+        explicitBotSteer: botSteerRequested,
+        turnId: parsed.messageId,
+        allowForeignBotSteer: !botToBotSerialInputEnabled,
+      },
     );
     durablePrimaryActiveTurnSteer = !!steerTrustedCaller
       && !dsPre.adoptedFrom
@@ -34504,8 +34531,12 @@ async function handleThreadReplyAdmittedInner(
   // and new-topic auto-create paths all need the same frozen value, and several
   // of them return before the later existing-owner branch. Explicit positive
   // only for a plain-human-interactive turn or a foreign bot carrying an
-  // explicit `@steer` directive. Plain @mentions, reports, other bot traffic,
-  // substitute-rewrite, v3-grill, message-listener, VC and adopt stay serial.
+  // explicit `@steer` directive. When the effective botToBotSerialInput is OFF,
+  // the foreign-bot lane is relaxed to ordinary bot messages too
+  // (allowForeignBotSteer); all special-source safety gates below still deny.
+  // Plain @mentions, reports, other bot traffic, substitute-rewrite, v3-grill,
+  // message-listener, VC and adopt stay serial when the switch is at its
+  // default ON.
   // Never inferred from the delivery sink;
   // ignored by acceptCodexAppDispatch for non-codex-app CLIs. A new-topic root
   // must FREEZE this into its opening payload — forkReservedInitialSession is
@@ -34519,6 +34550,7 @@ async function handleThreadReplyAdmittedInner(
     isForeignBot,
     isBotSenderType,
     explicitBotSteer: botSteerRequested,
+    allowForeignBotSteer: !botToBotSerialInputEnabled,
     substituteTrigger: !!substituteTrigger,
     controlRewrite: !!threadGrill || !!ctx.completionProposalContinuation,
     messageListener: !!ctx.messageListener,
