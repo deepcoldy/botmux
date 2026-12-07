@@ -22660,10 +22660,13 @@ const PERMISSION_RESOLVED_BY_CLI =
   'This permission request was already resolved in Claude Code itself, so the Lark/Feishu card no longer applies.';
 
 // 以下 message 是回给模型看的（Claude 把 deny message 作为工具结果交给模型），
-// 所以用英文并直接给出可执行的下一步。
+// 所以用英文并直接给出可执行的下一步。下一步只能是找人确认：不能引导模型改写操作
+// 去绕开确认框，那等于让模型自己规避审批。
+const PERMISSION_DENY_NOT_BYPASS =
+  'Do not rewrite or split the operation to avoid the confirmation; ask the user in chat before trying it again.';
 const PERMISSION_DENY_UNDELIVERED =
   'botmux could not deliver this permission request to the user (the terminal confirmation dialog is not visible from Lark/Feishu), so it was denied automatically. '
-  + 'Rewrite the operation so it does not need interactive confirmation, or ask the user in chat.';
+  + PERMISSION_DENY_NOT_BYPASS;
 
 function permissionDecisionFromResult(
   result: import('./core/ask-types.js').AskResult,
@@ -22681,7 +22684,7 @@ function permissionDecisionFromResult(
     const minutes = Math.max(1, Math.round(timeoutMs / 60_000));
     return format(false,
       `No one approved this permission request within ${minutes} min (the terminal confirmation dialog is not visible from Lark/Feishu), so it was denied automatically. `
-      + 'Rewrite the operation so it does not need interactive confirmation (for example, use a literal path or "${VAR:?}" instead of a bare variable in rm), or ask the user in chat.');
+      + PERMISSION_DENY_NOT_BYPASS);
   }
   return format(false, PERMISSION_DENY_UNDELIVERED);
 }

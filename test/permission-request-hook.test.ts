@@ -136,22 +136,26 @@ describe('runHook — PermissionRequest 裁决', () => {
     expect(d.message).toContain('换成字面路径再删');
   });
 
-  it('超时 → deny，message 给出不需确认的改写建议', async () => {
+  it('超时 → deny，只让模型找人确认，不引导它改写操作绕开确认', async () => {
     const d = decisionOf((await run({ kind: 'timedOut' })).stdout);
     expect(d.behavior).toBe('deny');
     expect(d.message).toMatch(/within 10 min/);
-    expect(d.message).toContain('${VAR:?}');
+    expect(d.message).not.toMatch(/Rewrite the operation|\$\{VAR:\?\}/);
+    expect(d.message).toMatch(/Do not rewrite or split the operation to avoid the confirmation/);
   });
 
   it('卡片失效（invalidated）→ deny，而不是回落到终端确认框', async () => {
     const d = decisionOf((await run({ kind: 'invalidated' } as AskResult)).stdout);
     expect(d.behavior).toBe('deny');
+    expect(d.message).not.toMatch(/Rewrite the operation/);
   });
 
-  it('daemon 返回不可重试错误 → deny', async () => {
+  it('daemon 返回不可重试错误 → deny，同样不引导改写绕开确认', async () => {
     const d = decisionOf((await run(async () => { throw new Error('bad_body'); })).stdout);
     expect(d.behavior).toBe('deny');
     expect(d.message).toMatch(/could not deliver/);
+    expect(d.message).not.toMatch(/Rewrite the operation/);
+    expect(d.message).toMatch(/ask the user in chat/);
   });
 
   it('默认等 10 分钟；BOTMUX_PERMISSION_TIMEOUT_MS 可覆盖但被钳在 hook 进程超时之内', async () => {
