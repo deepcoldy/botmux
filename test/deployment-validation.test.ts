@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, mkdirSync, existsSync } from 'node:fs';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, mkdirSync, existsSync, symlinkSync, unlinkSync, chmodSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { tsEvalArgs, spawnTsScript, spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
@@ -53,6 +53,192 @@ console.log(JSON.stringify(result)); if(p.exitCode)process.exitCode=p.exitCode;`
   const candidate = { command: [command, executable], buildId: 'a'.repeat(64), root };
   return { root, suiteFile, configFile, config, candidate };
 }
+
+function handoffFixture() {
+  const f = fixture({}, `import { appendFileSync, existsSync } from 'node:fs';
+let input='';for await(const chunk of process.stdin)input+=chunk;const c=JSON.parse(input);
+appendFileSync(c.parameters.executions,c.phase+'\\n');
+const status=c.parameters.failureFile&&existsSync(c.parameters.failureFile)?'failed':'passed';
+console.log(JSON.stringify({schemaVersion:1,runId:c.runId,candidateBuildId:c.candidate.buildId,status,cases:[{id:'business',status}]}));`);
+  const executions = join(f.root, 'executions');
+  f.config.deploymentValidation.providers[0]!.parameters.executions = executions;
+  Object.assign(f.config.deploymentValidation, { reuseClaimForMs: 120_000 });
+  writeFileSync(f.configFile, JSON.stringify(f.config));
+  return { ...f, executions, count: () => readFileSync(executions, 'utf8').trim().split('\n').length };
+}
+
+describe('deployment claim handoff', () => {
+  it('supports a bounded deployment-process window without changing the machine config', async () => {
+    const f = handoffFixture(), previous = process.env.BOTMUX_DEPLOYMENT_REUSE_CLAIM_MS;
+    delete (f.config.deploymentValidation as { reuseClaimForMs?: number }).reuseClaimForMs;
+    writeFileSync(f.configFile, JSON.stringify(f.config));
+    try {
+      process.env.BOTMUX_DEPLOYMENT_REUSE_CLAIM_MS = '120000';
+      await verifyDeploymentValidation({ ...f, phase: 'claim' });
+      const permit = await verifyDeploymentValidation({ ...f, phase: 'restart' });
+      expect(f.count()).toBe(1);
+      expect(permit.report).toHaveProperty('reusedFromRunId');
+      process.env.BOTMUX_DEPLOYMENT_REUSE_CLAIM_MS = '300001';
+      await expect(verifyDeploymentValidation({ ...f, phase: 'claim' })).rejects.toThrow('deployment_validation_config_invalid');
+    } finally {
+      if (previous === undefined) delete process.env.BOTMUX_DEPLOYMENT_REUSE_CLAIM_MS;
+      else process.env.BOTMUX_DEPLOYMENT_REUSE_CLAIM_MS = previous;
+    }
+  });
+
+  it.each(['start', 'restart'] as const)('reuses a completed claim once for %s and validates the following deployment again', async phase => {
+    const f = handoffFixture();
+    const claim = await verifyDeploymentValidation({ ...f, phase: 'claim' });
+    const next = await verifyDeploymentValidation({ ...f, phase });
+    expect(f.count()).toBe(1);
+    expect(next.report).toMatchObject({ status: 'passed', reusedFromRunId: claim.report.runId });
+    expect(() => next.assertCurrent()).not.toThrow();
+    await verifyDeploymentValidation({ ...f, phase });
+    expect(f.count()).toBe(2);
+  });
+
+  it('explicit verification always runs the suite and invalidates the prior handoff', async () => {
+    const f = handoffFixture();
+    await verifyDeploymentValidation({ ...f, phase: 'claim' });
+    await verifyDeploymentValidation({ ...f, phase: 'verify' });
+    await verifyDeploymentValidation({ ...f, phase: 'restart' });
+    expect(f.count()).toBe(3);
+  });
+
+  it.each(['candidate', 'suite', 'input', 'config', 'compiled', 'asset', 'inventory', 'environment'] as const)('runs the suite after %s changes between claim and restart', async change => {
+    const f = handoffFixture(), input = join(f.root, 'input.json');
+    writeFileSync(input, 'original');
+    Object.assign(f.config.deploymentValidation.providers[0]!, { inputFiles: [input] });
+    mkdirSync(join(f.root, 'dist'));writeFileSync(join(f.root, 'dist', 'worker.js'), 'v1');
+    writeFileSync(join(f.root, 'dist', 'index.html'), 'v1');
+    writeFileSync(f.configFile, JSON.stringify(f.config));
+    await verifyDeploymentValidation({ ...f, phase: 'claim' });
+    const originalEnv = process.env.BOTMUX_DEPLOYMENT_TEST_INPUT;
+    try {
+      if (change === 'candidate') writeFileSync(f.candidate.command[1]!, 'v2');
+      if (change === 'suite') writeFileSync(f.suiteFile, readFileSync(f.suiteFile, 'utf8') + '\n// changed');
+      if (change === 'input') writeFileSync(input, 'changed');
+      if (change === 'config') writeFileSync(f.configFile, JSON.stringify({ ...f.config, plugins: ['new-plugin'] }));
+      if (change === 'compiled') writeFileSync(join(f.root, 'dist', 'worker.js'), 'v2');
+      if (change === 'asset') writeFileSync(join(f.root, 'dist', 'index.html'), 'v2');
+      if (change === 'inventory') writeFileSync(join(f.root, 'dist', 'new.js'), 'new');
+      if (change === 'environment') process.env.BOTMUX_DEPLOYMENT_TEST_INPUT = 'changed';
+      const permit = await verifyDeploymentValidation({ ...f, phase: 'restart' });
+      expect(f.count()).toBe(2);
+      expect(permit.report).not.toHaveProperty('reusedFromRunId');
+    } finally {
+      if (originalEnv === undefined) delete process.env.BOTMUX_DEPLOYMENT_TEST_INPUT;
+      else process.env.BOTMUX_DEPLOYMENT_TEST_INPUT = originalEnv;
+    }
+  });
+
+  it('expires an old claim and also rejects a reused permit that expires before activation', async () => {
+    const f = handoffFixture(), clock = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+    try {
+      await verifyDeploymentValidation({ ...f, phase: 'claim' });
+      clock.mockReturnValue(1_800_000_120_001);
+      await verifyDeploymentValidation({ ...f, phase: 'restart' });
+      expect(f.count()).toBe(2);
+      await verifyDeploymentValidation({ ...f, phase: 'claim' });
+      const reused = await verifyDeploymentValidation({ ...f, phase: 'restart' });
+      expect(f.count()).toBe(3);
+      clock.mockReturnValue(1_800_000_240_002);
+      expect(() => reused.assertCurrent()).toThrow('deployment_validation');
+    } finally { clock.mockRestore(); }
+  });
+
+  it('cannot replay a previously successful claim after a later claim fails', async () => {
+    const f = handoffFixture(), failureFile = join(f.root, 'external-failure');
+    f.config.deploymentValidation.providers[0]!.parameters.failureFile = failureFile;
+    writeFileSync(f.configFile, JSON.stringify(f.config));
+    await verifyDeploymentValidation({ ...f, phase: 'claim' });
+    writeFileSync(failureFile, 'external read failed');
+    await expect(verifyDeploymentValidation({ ...f, phase: 'claim' })).rejects.toThrow('deployment_validation');
+    unlinkSync(failureFile);
+    await verifyDeploymentValidation({ ...f, phase: 'restart' });
+    expect(f.count()).toBe(3);
+  });
+
+  it('allows only one concurrent restart to consume a claim', async () => {
+    const f = handoffFixture();
+    await verifyDeploymentValidation({ ...f, phase: 'claim' });
+    const results = await Promise.all([
+      verifyDeploymentValidation({ ...f, phase: 'restart' }),
+      verifyDeploymentValidation({ ...f, phase: 'restart' }),
+    ]);
+    expect(f.count()).toBe(2);
+    expect(results.filter(p => 'reusedFromRunId' in p.report)).toHaveLength(1);
+  });
+
+  it('invalidates a claim even when explicit verification fails during candidate preflight', async () => {
+    const f = handoffFixture();
+    await verifyDeploymentValidation({ ...f, phase: 'claim' });
+    await expect(verifyDeploymentValidation({ ...f, candidate: { ...f.candidate, buildId: 'invalid' }, phase: 'verify' })).rejects.toThrow('deployment_validation_candidate_invalid');
+    await verifyDeploymentValidation({ ...f, phase: 'restart' });
+    expect(f.count()).toBe(2);
+  });
+
+  it('does not reuse a claim after the provider working-directory symlink changes', async () => {
+    const f = handoffFixture(), a = join(f.root, 'a'), b = join(f.root, 'b'), cwd = join(f.root, 'cwd');
+    mkdirSync(a);mkdirSync(b);symlinkSync(a, cwd, 'dir');
+    f.config.deploymentValidation.providers[0]!.cwd = cwd;
+    writeFileSync(f.configFile, JSON.stringify(f.config));
+    await verifyDeploymentValidation({ ...f, phase: 'claim' });
+    unlinkSync(cwd);symlinkSync(b, cwd, 'dir');
+    const permit = await verifyDeploymentValidation({ ...f, phase: 'restart' });
+    expect(f.count()).toBe(2);
+    expect(permit.report).not.toHaveProperty('reusedFromRunId');
+    unlinkSync(cwd);symlinkSync(a, cwd, 'dir');
+    expect(() => permit.assertCurrent()).toThrow('deployment_validation_changed');
+  });
+
+  it('invalidates an outstanding reused permit when a later verification fails', async () => {
+    const f = handoffFixture(), failureFile = join(f.root, 'external-failure');
+    f.config.deploymentValidation.providers[0]!.parameters.failureFile = failureFile;
+    writeFileSync(f.configFile, JSON.stringify(f.config));
+    await verifyDeploymentValidation({ ...f, phase: 'claim' });
+    const permit = await verifyDeploymentValidation({ ...f, phase: 'restart' });
+    writeFileSync(failureFile, 'failed');
+    await expect(verifyDeploymentValidation({ ...f, phase: 'verify' })).rejects.toThrow('deployment_validation_checks_failed');
+    expect(() => permit.assertCurrent()).toThrow('deployment_validation_changed');
+  });
+
+  it('invalidates before testing even when another process holds the receipt lock', async () => {
+    const f = handoffFixture(), failureFile = join(f.root, 'external-failure');
+    f.config.deploymentValidation.providers[0]!.parameters.failureFile = failureFile;
+    writeFileSync(f.configFile, JSON.stringify(f.config));
+    let now = 1_800_000_000_000;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const lock = f.configFile + '.deployment-claim.json.lock';
+    try {
+      await verifyDeploymentValidation({ ...f, phase: 'claim' });
+      writeFileSync(lock, String(process.pid));writeFileSync(failureFile, 'failed');
+      clock.mockImplementation(() => (now += 1000));
+      await expect(verifyDeploymentValidation({ ...f, phase: 'verify' })).rejects.toThrow('deployment_validation_checks_failed');
+      unlinkSync(lock);unlinkSync(failureFile);
+      await verifyDeploymentValidation({ ...f, phase: 'restart' });
+      expect(f.count()).toBe(3);
+    } finally { clock.mockRestore(); }
+  });
+
+  it('cannot publish an older claim after generation replacement fails during a newer verification', async () => {
+    if (process.platform === 'win32' || process.getuid?.() === 0) return;
+    const f = handoffFixture(), gate = join(f.root, 'release-old-claim');
+    const originalMode = statSync(f.root).mode & 0o777;
+    f.config.deploymentValidation.providers[0]!.parameters.gate = gate;
+    writeFileSync(f.configFile, JSON.stringify(f.config));
+    writeFileSync(f.suiteFile, readFileSync(f.suiteFile, 'utf8').replace("const status=", `if(c.phase==='claim')while(!existsSync(c.parameters.gate))await new Promise(r=>setTimeout(r,10));\nconst status=`));
+    const old = verifyDeploymentValidation({ ...f, phase: 'claim' });
+    try {
+      await waitForFile(f.executions);
+      chmodSync(f.root, 0o555);
+      await expect(verifyDeploymentValidation({ ...f, phase: 'verify' })).rejects.toThrow('deployment_validation_claim_unavailable');
+    } finally { chmodSync(f.root, originalMode);writeFileSync(gate, 'release'); }
+    await old;
+    await verifyDeploymentValidation({ ...f, phase: 'restart' });
+    expect(f.count()).toBe(2);
+  });
+});
 
 describe('deployment validation', () => {
   it('accepts a matching completed business report and exposes a current permit', async () => {

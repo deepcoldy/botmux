@@ -29,10 +29,10 @@ import { describeBytedcliAuth } from './bytedcli-auth.js';
 import { describeLarkCliAuth } from './lark-cli-auth.js';
 import { userTokenAuthState } from '../utils/user-token.js';
 
-export type TriggerUserToolAuthState = 'authorized' | 'needs-login' | 'unknown';
+export type TriggerUserToolAuthState = 'authorized' | 'needs-login' | 'unknown' | 'revoked';
 
 /** How `state` was decided. See the file header. */
-export type TriggerUserAuthBasis = 'provider-probe' | 'file-present' | 'expiry-check';
+export type TriggerUserAuthBasis = 'provider-probe' | 'file-present' | 'expiry-check' | 'platform-record';
 
 export interface TriggerUserToolStatus {
   state: TriggerUserToolAuthState;
@@ -41,6 +41,9 @@ export interface TriggerUserToolStatus {
   expiresAt?: string;
   /** Legacy user-token refresh expiry. Absent for a device-login file. */
   refreshExpiresAt?: string;
+  authorizedAt?: string;
+  lastUsedAt?: string;
+  consentBasis?: 'self' | 'team' | 'machine';
 }
 
 export interface TriggerUserAuthUserStatus {
@@ -109,12 +112,15 @@ export async function queryTriggerUserAuthStatus(input: {
   appId: string;
   brand: Brand;
   openId: string;
+  signal?: AbortSignal;
 }): Promise<TriggerUserAuthUserStatus> {
+  input.signal?.throwIfAborted();
   const [bytedcli, larkHome, userToken] = await Promise.all([
-    describeBytedcliAuth(input.openId),
+    describeBytedcliAuth(input.openId, input.signal),
     Promise.resolve(describeLarkCliAuth(input.openId)),
     Promise.resolve(userTokenAuthState(input.appId, input.brand, input.openId)),
   ]);
+  input.signal?.throwIfAborted();
   return {
     openId: input.openId,
     coverage: 'local-stores',
