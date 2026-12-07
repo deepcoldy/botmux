@@ -240,61 +240,52 @@ export async function createBytedcliHostCredentialResolver(options: BytedcliHost
   const provider: BytedcliCredentialProvider = {
     observe: async ({ home, profile, signal }) => {
       if (!existsSync(home)) return { authenticated: false };
-      const beforeStatusStamp = sessionCacheStamp(home, profile);
-      const envelope = parseEnvelope(await sdk(['--json', 'auth', 'status'], signal, home, profile));
-      const data = envelope?.data as Record<string, unknown> | undefined;
-      const auth = data?.bytecloud_auth as Record<string, unknown> | undefined;
-      if (envelope?.status !== 'success' || typeof data?.authenticated !== 'boolean' || data.auth_as === 'app' || auth?.authType === 'app') {
-        throw new BytedcliBrokerError('executor_unavailable');
-      }
-      let loginFingerprint = bytedcliAccountBindingFingerprint(data, auth);
-      if (data.authenticated && loginFingerprint && data.auth_source === 'session_jwt') {
-        const beforeMintStamp = sessionCacheStamp(home, profile);
-        let verified = sessionAccount;
-        // True when no verification generation ran (warm reuse already proved
-        // the stamp) or the cache metadata stayed stable across the whole
-        // status→mint→userinfo generation. A false value means the cache changed
-        // while verification was in flight (our own refresh write or a
-        // concurrent account swap); the status payload captured before the wait
-        // is then stale and must be re-read before binding the account.
-        let generationStable = true;
-        if (!beforeMintStamp || beforeStatusStamp !== beforeMintStamp || verified?.cacheStamp !== beforeMintStamp || verified.expiresAt <= Date.now() + 5000) {
-          const jwt = (await sdk(['auth', 'get-bytecloud-jwt-token'], signal, home, profile)).trim();
-          const expiresAt = tokenExpiry(jwt, 'cn');
-          const tokenFingerprint = bytedcliSafeFingerprint(jwt);
-          const fingerprint = verified?.tokenFingerprint === tokenFingerprint && verified.expiresAt > Date.now()
-            ? verified.accountFingerprint : accountFingerprint(await userinfo(jwt, signal), jwt);
-          const afterStamp = sessionCacheStamp(home, profile);
-          generationStable = !!beforeMintStamp && beforeMintStamp === afterStamp;
-          verified = { tokenFingerprint, expiresAt, accountFingerprint: fingerprint,
-            ...(generationStable ? { cacheStamp: afterStamp } : {}) };
-          sessionAccount = verified;
+      // Our own status/mint may refresh the cache. Retry complete generations
+      // within a small bound, but never return or cache an unstable observation.
+      for (let generation = 0; generation < 3; generation += 1) {
+        const beforeStatusStamp = sessionCacheStamp(home, profile);
+        const envelope = parseEnvelope(await sdk(['--json', 'auth', 'status'], signal, home, profile));
+        const data = envelope?.data as Record<string, unknown> | undefined;
+        const auth = data?.bytecloud_auth as Record<string, unknown> | undefined;
+        if (envelope?.status !== 'success' || typeof data?.authenticated !== 'boolean' || data.auth_as === 'app' || auth?.authType === 'app') {
+          throw new BytedcliBrokerError('executor_unavailable');
         }
-        if (!verified) throw new BytedcliBrokerError('executor_unavailable');
-        let identityData = data;
-        let identityAuth = auth;
-        if (!generationStable) {
-          const freshEnvelope = parseEnvelope(await sdk(['--json', 'auth', 'status'], signal, home, profile));
-          const freshData = freshEnvelope?.data as Record<string, unknown> | undefined;
-          const freshAuth = freshData?.bytecloud_auth as Record<string, unknown> | undefined;
-          if (freshEnvelope?.status !== 'success' || typeof freshData?.authenticated !== 'boolean'
-            || freshData.auth_as === 'app' || freshAuth?.authType === 'app') {
-            throw new BytedcliBrokerError('executor_unavailable');
+        let loginFingerprint = bytedcliAccountBindingFingerprint(data, auth);
+        if (data.authenticated && loginFingerprint && data.auth_source === 'session_jwt') {
+          const beforeMintStamp = sessionCacheStamp(home, profile);
+          let verified = sessionAccount;
+          if (!beforeMintStamp || beforeStatusStamp !== beforeMintStamp || verified?.cacheStamp !== beforeMintStamp || verified.expiresAt <= Date.now() + 5000) {
+            const jwt = (await sdk(['auth', 'get-bytecloud-jwt-token'], signal, home, profile)).trim();
+            const expiresAt = tokenExpiry(jwt, 'cn');
+            const tokenFingerprint = bytedcliSafeFingerprint(jwt);
+            const fingerprint = generation === 0 && verified?.tokenFingerprint === tokenFingerprint && verified.expiresAt > Date.now()
+              ? verified.accountFingerprint : accountFingerprint(await userinfo(jwt, signal), jwt);
+            const afterStamp = sessionCacheStamp(home, profile);
+            // All three snapshots belong to one observation. Missing metadata
+            // throughout only disables reuse; a transition in either direction
+            // invalidates the generation and requires a complete retry.
+            if (beforeStatusStamp !== beforeMintStamp || beforeMintStamp !== afterStamp) {
+              if (generation < 2) continue;
+              throw new BytedcliBrokerError('binding_changed');
+            }
+            verified = { tokenFingerprint, expiresAt, accountFingerprint: fingerprint,
+              ...(afterStamp ? { cacheStamp: afterStamp } : {}) };
+            sessionAccount = verified;
           }
-          identityData = freshData;
-          identityAuth = freshAuth;
+          if (!verified) throw new BytedcliBrokerError('executor_unavailable');
+          const identity = auth?.identity as Record<string, unknown> | undefined;
+          if (typeof identity?.username !== 'string' || typeof identity?.email !== 'string'
+            || verified.accountFingerprint !== bytedcliSafeFingerprint([identity.username, identity.email.toLowerCase()])) {
+            throw new BytedcliBrokerError('binding_changed');
+          }
+          // The official account proves this cache belongs to the SDK login.
+          // Treat its creation/refresh as the same binding, while unknown or
+          // override sources retain their expiry-sensitive checks.
+          loginFingerprint = bytedcliAccountBindingFingerprint({ ...data, auth_source: 'bytecloud_auth' }, auth);
         }
-        const identity = identityAuth?.identity as Record<string, unknown> | undefined;
-        if (typeof identity?.username !== 'string' || typeof identity?.email !== 'string'
-          || verified.accountFingerprint !== bytedcliSafeFingerprint([identity.username, identity.email.toLowerCase()])) {
-          throw new BytedcliBrokerError('binding_changed');
-        }
-        // The official account proves this cache belongs to the SDK login.
-        // Treat its creation/refresh as the same binding, while unknown or
-        // override sources retain their expiry-sensitive checks.
-        loginFingerprint = bytedcliAccountBindingFingerprint({ ...identityData, auth_source: 'bytecloud_auth' }, identityAuth);
+        return { authenticated: data.authenticated, loginFingerprint };
       }
-      return { authenticated: data.authenticated, loginFingerprint };
+      throw new BytedcliBrokerError('binding_changed');
     },
     mint: async ({ home, profile, signal }) => (await sdk(['auth', 'get-bytecloud-jwt-token'], signal, home, profile)).trim() || undefined,
     userinfo,
