@@ -11,7 +11,7 @@
  * Run: bun run vitest run test/command-router-oracle-diff.test.ts
  */
 import { describe, it, expect } from 'vitest';
-import { classifySlash, type SlashRouteDecision, type SlashRouteInput } from '../src/core/command-router.js';
+import { classifySlash, parseSlashCommandInvocation, type SlashRouteDecision, type SlashRouteInput } from '../src/core/command-router.js';
 import { SESSION_PHASES, type SessionPhase } from '../src/core/session-phase.js';
 import {
   legacySlashRoute,
@@ -345,5 +345,80 @@ describe('remote-runner delegation oracle delta (#3469)', () => {
         }
       }
     }
+  });
+});
+
+describe('qodercli /effort extra-level multiline payload header gating', () => {
+  it('accepts multiline /effort (auto|none|ultracode) strictly for qodercli and rejects them on other CLIs', () => {
+    for (const level of ['auto', 'none', 'ultracode'] as const) {
+      const multiline = `/effort ${level}\n检查构建状态\n/literal-line`;
+      const qoderDecision = classifySlash({
+        text: multiline,
+        context: 'thread',
+        phase: 'running',
+        cliId: 'qodercli',
+        passthrough: new Set(),
+        coldStartPassthrough: new Set(),
+        senderIsBot: false,
+        acceptSlashFromBots: true,
+      });
+      expect(parseSlashCommandInvocation(multiline, 'qodercli')).toEqual({
+        cmd: '/effort',
+        content: multiline,
+      });
+      expect(qoderDecision).toEqual({
+        kind: 'daemon',
+        cmd: '/effort',
+        content: multiline,
+        sessionPolicy: 'existing_only',
+      });
+
+      for (const otherCli of [undefined, 'codex', 'codex-app', 'atomcode', 'claude-code', 'antigravity'] as const) {
+        expect(parseSlashCommandInvocation(multiline, otherCli), `${String(otherCli)} /effort ${level}`).toBeNull();
+      }
+
+      for (const cfg of PASSTHROUGH_CONFIGS.filter(c => c.cliId !== 'qodercli')) {
+        const otherDecision = classifySlash({
+          text: multiline,
+          context: 'thread',
+          phase: 'dormant',
+          cliId: cfg.cliId,
+          passthrough: cfg.passthrough,
+          coldStartPassthrough: cfg.coldStart,
+          senderIsBot: false,
+          acceptSlashFromBots: true,
+        });
+        expect(otherDecision, `${cfg.name} /effort ${level}`).toEqual({ kind: 'forward', reason: 'discussion' });
+      }
+    }
+
+    // Codex's `ultra` is not a Qoder effort level, so multiline `/effort ultra` is rejected for qodercli
+    // while still accepted for codex / codex-app.
+    expect(classifySlash({
+      text: '/effort ultra\ncheck',
+      context: 'thread',
+      phase: 'running',
+      cliId: 'qodercli',
+      passthrough: new Set(),
+      coldStartPassthrough: new Set(),
+      senderIsBot: false,
+      acceptSlashFromBots: true,
+    })).toEqual({ kind: 'forward', reason: 'discussion' });
+
+    expect(classifySlash({
+      text: '/effort ultra\ncheck',
+      context: 'thread',
+      phase: 'running',
+      cliId: 'codex-app',
+      passthrough: new Set(),
+      coldStartPassthrough: new Set(),
+      senderIsBot: false,
+      acceptSlashFromBots: true,
+    })).toEqual({
+      kind: 'daemon',
+      cmd: '/effort',
+      content: '/effort ultra\ncheck',
+      sessionPolicy: 'existing_only',
+    });
   });
 });

@@ -1375,7 +1375,8 @@ import {
   markPassthroughActivity,
   stampHumanActivity,
 } from './core/session-activity.js';
-import { nextTurnInputOrder, noteTurnInputActivity, noteTurnStarted, turnDispatchedAt } from './core/turn-outcome.js';
+import { isTurnOutcomeExcluded, nextTurnInputOrder, noteHumanTurnBlockResolved, noteTurnBlockedAndSettle, noteTurnInputActivity, noteTurnStarted, turnDispatchedAt } from './core/turn-outcome.js';
+import { hasBlockingTurnDeliveryBlock } from './core/session-task-status.js';
 import { emitSessionLifecycleHook } from './services/session-lifecycle-hooks.js';
 import { botAutoWorktreeEnabled } from './services/default-worktree.js';
 import { createRepoWorktree, isGitWorkTree } from './services/git-worktree.js';
@@ -7759,7 +7760,13 @@ function autoCompactSnapshot(ds: DaemonSession): AutoCompactEligibilitySnapshot 
     queuedActivationCount: ds.session.queuedActivationTail?.length ?? 0,
     cascadeInFlight: !!ds.cascadeInFlight,
     usageLimited: !!ds.usageLimit,
-    agentAttention: !!ds.agentAttention,
+    agentAttention: !!ds.agentAttention || hasBlockingTurnDeliveryBlock({
+      status: ds.lastScreenStatus ?? 'idle',
+      lastMessageAt: ds.lastMessageAt,
+      lastTurn: ds.session.lastTurn,
+      turnDeliveryBlocks: ds.session.turnDeliveryBlocks,
+      busySinceAt: ds.busySinceAt,
+    }),
     finalDeliveriesInFlight: ds.finalOutputDeliveriesInFlight?.size ?? 0,
     backgroundTaskCount: ds.backgroundTaskCount ?? 0,
     awaySummaryPending: ds.awaySummaryPending === true,
@@ -14152,8 +14159,10 @@ ipcRoute('POST', '/api/asks/cli-resolved', async (req, res) => {
 // NOT an agent-facing command. `botmux send --attention` posts the message
 // (direct to Lark) and then calls this to flip ds.agentAttention so the
 // dashboard needs-you column lights up with the reason. Raise-only — clearing
-// happens on the user's next reply (clearAgentAttentionForHumanInbound) or on
-// session close. No thread ping here: `send` already delivered the message.
+// happens on the user's next reply (clearAgentAttentionForHumanInbound), on a
+// later auxiliary result of the same turn, or on session close. The turn's
+// blocker is persisted too, so a restarted daemon does not show it delivered.
+// No thread ping here: `send` already delivered the message.
 ipcRoute('POST', '/api/attention', async (req, res) => {
   let raw: {
     sessionId?: unknown;
@@ -14162,6 +14171,8 @@ ipcRoute('POST', '/api/attention', async (req, res) => {
     originTurnId?: unknown;
     originDispatchAttempt?: unknown;
     originCapability?: unknown;
+    messageId?: unknown;
+    sentAtMs?: unknown;
   };
   try {
     raw = await readJsonBody(req);
@@ -14175,12 +14186,11 @@ ipcRoute('POST', '/api/attention', async (req, res) => {
   for (const s of activeSessions.values()) {
     if (s.session.sessionId === sessionId) { ds = s; break; }
   }
+  const originDispatchAttempt = typeof raw.originDispatchAttempt === 'number'
+    && Number.isSafeInteger(raw.originDispatchAttempt) && raw.originDispatchAttempt > 0
+    ? raw.originDispatchAttempt : undefined;
   if (!isTrustedHostIpcRequest(req)) {
-    const claimedAttempt = typeof raw.originDispatchAttempt === 'number'
-      && Number.isSafeInteger(raw.originDispatchAttempt)
-      && raw.originDispatchAttempt > 0
-      ? raw.originDispatchAttempt
-      : undefined;
+    const claimedAttempt = originDispatchAttempt;
     const verified = authorizeSessionScopedIpc({
       trustedHost: false,
       sessionExists: !!ds,
@@ -14221,10 +14231,25 @@ ipcRoute('POST', '/api/attention', async (req, res) => {
   const rawKind = typeof raw.kind === 'string' ? raw.kind.trim().toLowerCase() : '';
   const kind = ['authz', 'decision', 'blocked', 'help'].includes(rawKind) ? rawKind : 'blocked';
 
-  ds.agentAttention = { kind, reason, at: Date.now(), source: 'agent' };
+  const turnId = typeof raw.originTurnId === 'string' && raw.originTurnId ? raw.originTurnId : undefined;
+  // A replay of an already-resolved blocker (or an older one) raises nothing.
+  if (turnId && !isTurnOutcomeExcluded(ds, turnId) && !noteTurnBlockedAndSettle(
+    ds,
+    turnId,
+    typeof raw.messageId === 'string' && raw.messageId ? raw.messageId : undefined,
+    typeof raw.sentAtMs === 'number' && Number.isFinite(raw.sentAtMs) ? raw.sentAtMs : Date.now(),
+    { ...(originDispatchAttempt !== undefined ? { dispatchAttempt: originDispatchAttempt } : {}), reason },
+  )) {
+    return jsonRes(res, 200, { ok: true, attentionRaised: false });
+  }
+  ds.agentAttention = {
+    kind, reason, at: Date.now(), source: 'agent',
+    ...(turnId ? { turnId } : {}),
+    ...(originDispatchAttempt !== undefined ? { dispatchAttempt: originDispatchAttempt } : {}),
+  };
   publishAttentionPatch(ds);
   emitSessionLifecycleHook(ds, 'session.requires_attention', { reason: 'agent_request', kind, message: reason });
-  return jsonRes(res, 200, { ok: true });
+  return jsonRes(res, 200, { ok: true, attentionRaised: true });
 });
 
 // ─── session-ready IPC route (internal: Claude-family 真就绪信号) ─────────────
@@ -33712,6 +33737,15 @@ async function handleThreadReplyAdmittedInner(
     if (ds) {
       if (ds.session.reportReplyInputId !== undefined && markReportReplyInput(ds.session, parsed.messageId)) {
         sessionStore.updateSession(ds.session);
+      }
+      if (!ctx.completionProposalContinuation && !ctx.cascadeBodyReentry && !ctx.effortTaskReentry) {
+        const parsedAt = Number(parsed.createTime);
+        noteHumanTurnBlockResolved(
+          ds,
+          parsed.messageId,
+          Number.isFinite(parsedAt) && parsedAt > 0 ? parsedAt : Date.now(),
+          ds.agentAttention?.source === 'agent' ? ds.agentAttention.turnId : undefined,
+        );
       }
       clearAgentAttention(ds);
     }

@@ -1,4 +1,4 @@
-import { isNativeReasoningEffort, type NativeReasoningObservation } from '../services/native-reasoning-observation.js';
+import { isNativeReasoningEffortForCli, type NativeReasoningObservation } from '../services/native-reasoning-observation.js';
 import type { DaemonSession } from './types.js';
 
 export function applyNativeReasoningObservation(
@@ -18,7 +18,7 @@ export function applyNativeReasoningObservation(
       || observation.cliSpawnGeneration < 1
       || (ds.localProcessAttestation?.cliSpawnGeneration !== undefined
         && observation.cliSpawnGeneration < ds.localProcessAttestation.cliSpawnGeneration)))
-    || (observation.reasoningEffort !== null && !isNativeReasoningEffort(observation.reasoningEffort))) return false;
+    || (observation.reasoningEffort !== null && !isNativeReasoningEffortForCli(observation.cliId, observation.reasoningEffort))) return false;
   const previous = ds.nativeReasoningObservation;
   const noReading = observation.reasoningEffort === null && !observation.model && observation.observedAtMs === undefined;
   const observedAtMs = observation.observedAtMs ?? (noReading ? previous?.observedAtMs ?? 0 : Date.now());

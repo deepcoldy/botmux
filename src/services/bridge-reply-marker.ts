@@ -20,6 +20,7 @@ export interface RecordBridgeReplyMarkerInput {
   deliveryKind: NonNullable<BridgeSendMarker['deliveryKind']>;
   content: string;
   responseKind?: BridgeSendMarker['responseKind'];
+  taskDelivery?: BridgeSendMarker['taskDelivery'];
   turnId?: string;
   dispatchAttempt?: number;
   terminalCarrier?: BridgeSendMarker['terminalCarrier'];
@@ -91,6 +92,7 @@ function buildBridgeReplyMarker(input: RecordBridgeReplyMarkerInput): BridgeSend
     ...(input.messageId ? { messageId: input.messageId } : {}),
     ...(input.deliveryId ? { deliveryId: input.deliveryId } : {}),
     ...(input.responseKind ? { responseKind: input.responseKind } : {}),
+    ...(input.taskDelivery ? { taskDelivery: input.taskDelivery } : {}),
     ...(input.turnId ? { turnId: input.turnId } : {}),
     ...(input.dispatchAttempt !== undefined ? { dispatchAttempt: input.dispatchAttempt } : {}),
     ...(input.terminalCarrier ? { terminalCarrier: input.terminalCarrier } : {}),
