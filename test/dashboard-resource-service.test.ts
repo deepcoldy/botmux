@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildResourceMonitorDaemonSeeds, createResourceMonitorService, toResourceMonitorDaemonSeed, toResourceMonitorSessionSeed } from '../src/dashboard/resource-monitor-service.js';
+import type { CliMarkerInfo } from '../src/core/resource-monitor/attribution.js';
 import type { ProcfsSample } from '../src/core/resource-monitor/types.js';
 
 function sample(processes: ProcfsSample['processes'], totalCpuTicks = 1000, idleCpuTicks = 0): ProcfsSample {
@@ -505,6 +506,63 @@ describe('ResourceMonitorService', () => {
     resolveSample!(sample([{ pid: 10, ppid: 1, rssBytes: 456, cpuTicks: 20, cmd: 'botmux' }], 2000));
     await second;
     expect(svc.current().botmux?.rssBytes).toBe(456);
+  });
+
+  it('coalesces ticks during marker collection and forwards the collected PSS roots', async () => {
+    let settleMarkers!: (markers: Map<number, CliMarkerInfo>) => void;
+    const pendingMarkers = new Promise<Map<number, CliMarkerInfo>>(resolve => { settleMarkers = resolve; });
+    let markerReads = 0;
+    let roots: number[] | undefined;
+    const svc = createResourceMonitorService({
+      listSessions: () => [],
+      listDaemons: () => [{ larkAppId: 'app', botName: 'bot', pid: 10 }],
+      listBotmuxPids: () => [10],
+      readCliMarkers: () => {
+        markerReads++;
+        return pendingMarkers;
+      },
+      sampleProcfs: (_now, opts) => {
+        roots = [...(opts.pssRoots ?? [])];
+        return sample([{ pid: 10, ppid: 1, rssBytes: 123, cpuTicks: 10, cmd: 'botmux' }]);
+      },
+    });
+
+    const first = svc.sampleOnce();
+    expect(first).toBeInstanceOf(Promise);
+    expect(svc.sampleOnce()).toBeUndefined();
+    expect(markerReads).toBe(1);
+    expect(roots).toBeUndefined();
+    settleMarkers(new Map([[30, { sessionId: 's1', procStart: '100' }]]));
+    await first;
+    expect(roots).toEqual([10, 30]);
+    expect(svc.current().botmux?.rssBytes).toBe(123);
+    await svc.sampleOnce();
+    expect(markerReads).toBe(2);
+  });
+
+  it('clears a fresh sample after a rejected marker read and allows the next tick', async () => {
+    let reads = 0;
+    let samples = 0;
+    const svc = createResourceMonitorService({
+      listSessions: () => [],
+      listDaemons: () => [],
+      readCliMarkers: async () => {
+        if (++reads === 2) throw new Error('marker read failed');
+        return new Map();
+      },
+      sampleProcfs: () => {
+        samples++;
+        return sample([]);
+      },
+    });
+    await svc.sampleOnce();
+    expect(svc.current().supported).toBe(true);
+    await svc.sampleOnce();
+    expect(svc.current().supported).toBe(false);
+    expect(samples).toBe(1);
+    await svc.sampleOnce();
+    expect(svc.current().supported).toBe(true);
+    expect(samples).toBe(2);
   });
 
   it('degrades a rejected asynchronous sample to unsupported instead of throwing', async () => {
