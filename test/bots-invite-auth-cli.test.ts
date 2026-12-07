@@ -5,12 +5,15 @@
  * drive the REAL cli.ts entry with a temp HOME + data dir, a seeded SQLite
  * session row and a PID marker, so the authorization glue in cli.ts is
  * exercised end to end without any Lark network call (the allowed-operator
- * case stops at roster resolution because the target ref is absent).
+ * cases stop at roster resolution because the target ref is absent).
  *
  * Source-structure guard (K3 高危回归绊线): this pins the security boundary of
  * a new write command — a session-shaped process that cannot be attested must
- * never fall through to the host-terminal proxy path, and a marker-attested
- * turn is authorized only through the bot's allowed-users operator rule.
+ * never fall through to the host-terminal proxy path (including partially
+ * cleaned environments that retain any canonical session marker), and a
+ * marker-attested turn is authorized only through the allowlist of the SAME
+ * registry the command loaded (BOTS_CONFIG-aware), not the hard-coded default
+ * ~/.botmux/bots.json.
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -40,7 +43,8 @@ function makeFixture(): Fixture {
   return { root, dataDir };
 }
 
-function seedMarkerTurn(f: Fixture, callerOpenId: string, allowedUsers: string[]): void {
+/** Seed the SQLite session row + the strict PID marker for the test process. */
+function seedMarkerTurn(f: Fixture, callerOpenId: string): void {
   seedPersistedSessionRows(f.dataDir, APP, {
     [SID]: {
       sessionId: SID,
@@ -65,11 +69,22 @@ function seedMarkerTurn(f: Fixture, callerOpenId: string, allowedUsers: string[]
     JSON.stringify({ sessionId: SID, turnId: TURN, procStart }),
     { mode: 0o600 },
   );
-  mkdirSync(join(f.root, '.botmux'), { recursive: true });
-  writeFileSync(
-    join(f.root, '.botmux', 'bots.json'),
-    JSON.stringify([{ larkAppId: APP, cliId: 'claude-code', allowedUsers }]),
-  );
+}
+
+/** Write a bots.json registry at `path` (default: <root>/.botmux/bots.json).
+ *  Entries carry a placeholder secret because loadBotConfigs() validates the
+ *  registry shape (larkAppSecret/clientAssertion required), exactly like a
+ *  real daemon-loaded registry; the operator path under test never calls Lark. */
+function writeRegistry(f: Fixture, allowedUsers: string[], path?: string): string {
+  const file = path ?? join(f.root, '.botmux', 'bots.json');
+  mkdirSync(join(file, '..'), { recursive: true });
+  writeFileSync(file, JSON.stringify([{
+    larkAppId: APP,
+    cliId: 'claude-code',
+    larkAppSecret: 'test-secret-review-only',
+    allowedUsers,
+  }]));
+  return file;
 }
 
 function runInvite(f: Fixture, envExtra: Record<string, string>, args: string[]): { code: number | null; out: string } {
@@ -91,14 +106,20 @@ function runInvite(f: Fixture, envExtra: Record<string, string>, args: string[])
   return { code: r.status, out: `${r.stdout ?? ''}${r.stderr ?? ''}` };
 }
 
+const INVITE_ARGS = ['--chat', CHAT, '--bot', 'cli_target'];
+
 describe('bots invite --bot authorization glue (real CLI)', () => {
-  it('refuses an owner-marker-only process on the host fallback (session-context fail-closed)', () => {
+  it.each([
+    ['owner identity markers', { BOTMUX_OWNER_OPEN_ID: 'ou_owner_marker', __OWNER_OPEN_ID: 'ou_owner_marker' }],
+    ['BOTMUX pane marker (ownerless session)', { BOTMUX: '1' }],
+    ['BOTMUX_CHAT_TYPE', { BOTMUX_CHAT_TYPE: 'group' }],
+    ['BOTMUX_SESSION_SCOPE', { BOTMUX_SESSION_SCOPE: 'chat' }],
+    ['BOTMUX_ROOT_MESSAGE_ID', { BOTMUX_ROOT_MESSAGE_ID: 'om_root' }],
+    ['BOTMUX_READ_ISOLATION verdict', { BOTMUX_READ_ISOLATION: '1' }],
+  ])('refuses a partially cleaned session carrying only %s', (_label, markers) => {
     const f = makeFixture();
     try {
-      const r = runInvite(f, {
-        BOTMUX_OWNER_OPEN_ID: 'ou_owner_marker',
-        __OWNER_OPEN_ID: 'ou_owner_marker',
-      }, ['--chat', CHAT, '--bot', 'cli_target']);
+      const r = runInvite(f, markers, INVITE_ARGS);
       expect(r.code, r.out).toBe(1);
       expect(r.out).toContain('当前进程带有 botmux 会话环境');
       // Must not downgrade to the host proxy path.
@@ -108,11 +129,12 @@ describe('bots invite --bot authorization glue (real CLI)', () => {
     }
   }, 180_000);
 
-  it('denies a marker-attested turn whose caller is not an allowed operator', () => {
+  it('denies a marker-attested turn whose caller is not an allowed operator of the default registry', () => {
     const f = makeFixture();
     try {
-      seedMarkerTurn(f, 'ou_intruder', ['ou_owner']);
-      const r = runInvite(f, { BOTMUX_LARK_APP_ID: APP }, ['--chat', CHAT, '--bot', 'cli_target']);
+      seedMarkerTurn(f, 'ou_intruder');
+      writeRegistry(f, ['ou_owner']);
+      const r = runInvite(f, { BOTMUX_LARK_APP_ID: APP }, INVITE_ARGS);
       expect(r.code, r.out).toBe(1);
       expect(r.out).toContain('会话内补人只允许');
       expect(r.out).toContain('not an allowed bot operator');
@@ -121,11 +143,12 @@ describe('bots invite --bot authorization glue (real CLI)', () => {
     }
   }, 180_000);
 
-  it('lets an allowed operator pass authorization and reach roster resolution (positive control)', () => {
+  it('lets an allowed operator of the default registry pass authorization to roster resolution (positive control)', () => {
     const f = makeFixture();
     try {
-      seedMarkerTurn(f, 'ou_owner', ['ou_owner']);
-      const r = runInvite(f, { BOTMUX_LARK_APP_ID: APP }, ['--chat', CHAT, '--bot', 'cli_target']);
+      seedMarkerTurn(f, 'ou_owner');
+      writeRegistry(f, ['ou_owner']);
+      const r = runInvite(f, { BOTMUX_LARK_APP_ID: APP }, INVITE_ARGS);
       // The target ref is absent from every roster in the fixture, so the
       // command stops at resolution — AFTER the operator gate passed.
       expect(r.code, r.out).toBe(1);
@@ -135,6 +158,38 @@ describe('bots invite --bot authorization glue (real CLI)', () => {
       rmSync(f.root, { recursive: true, force: true });
     }
   }, 180_000);
+
+  it('authorizes the operator fallback against the BOTS_CONFIG registry, not the hard-coded default file', () => {
+    // G1: custom BOTS_CONFIG allows the caller; the default ~/.botmux/bots.json
+    // is absent → the command must use the custom registry and reach resolution.
+    const f1 = makeFixture();
+    try {
+      const custom1 = writeRegistry(f1, ['ou_owner'], join(f1.root, 'custom-bots.json'));
+      seedMarkerTurn(f1, 'ou_owner');
+      const r1 = runInvite(f1, { BOTMUX_LARK_APP_ID: APP, BOTS_CONFIG: custom1 }, INVITE_ARGS);
+      expect(r1.code, r1.out).toBe(1);
+      expect(r1.out).toContain('无法解析的 --bot 引用');
+      expect(r1.out).not.toContain('cannot load bot config');
+    } finally {
+      rmSync(f1.root, { recursive: true, force: true });
+    }
+
+    // G2: custom registry allows only ou_owner; a divergent default file
+    // allows ou_intruder → the intruder must be denied via BOTS_CONFIG.
+    const f2 = makeFixture();
+    try {
+      const custom2 = writeRegistry(f2, ['ou_owner'], join(f2.root, 'custom-bots.json'));
+      writeRegistry(f2, ['ou_intruder']); // default <root>/.botmux/bots.json decoy
+      seedMarkerTurn(f2, 'ou_intruder');
+      const r2 = runInvite(f2, { BOTMUX_LARK_APP_ID: APP, BOTS_CONFIG: custom2 }, INVITE_ARGS);
+      expect(r2.code, r2.out).toBe(1);
+      expect(r2.out).toContain('会话内补人只允许');
+      expect(r2.out).toContain('not an allowed bot operator');
+      expect(r2.out).not.toContain('无法解析的 --bot 引用');
+    } finally {
+      rmSync(f2.root, { recursive: true, force: true });
+    }
+  }, 300_000);
 
   it('keeps the genuine host-terminal path working: --chat required, proxy miss reported', () => {
     const f1 = makeFixture();
@@ -148,7 +203,7 @@ describe('bots invite --bot authorization glue (real CLI)', () => {
 
     const f2 = makeFixture();
     try {
-      const r2 = runInvite(f2, {}, ['--chat', CHAT, '--bot', 'cli_target']);
+      const r2 = runInvite(f2, {}, INVITE_ARGS);
       expect(r2.code, r2.out).toBe(1);
       expect(r2.out).toContain('本机没有已在群');
     } finally {

@@ -23484,10 +23484,17 @@ async function authenticateBotsInviteTurn(): Promise<BotsInviteTurn | null> {
 }
 
 /** The verified caller must be an allowed operator of the session bot: the
- *  daemon's attested verdict when it supplies one, otherwise the host's bots.json
- *  allowlist (same rule as schedule mutations). Fails closed; bot turns and
- *  non-allowlisted members are refused. */
-async function assertBotsInviteCallerIsOperator(turn: BotsInviteTurn): Promise<void> {
+ *  daemon's attested verdict when it supplies one, otherwise the allowlist of
+ *  the SAME registry this command loaded its configs from (`loadBotConfigs()`,
+ *  which honours `BOTS_CONFIG` — never the hard-coded default
+ *  `~/.botmux/bots.json` reader, which would authorize against a different
+ *  deployment's registry in multi-checkout / custom-registry setups). Same
+ *  rule as schedule mutations. Fails closed; bot turns and non-allowlisted
+ *  members are refused. */
+async function assertBotsInviteCallerIsOperator(
+  turn: BotsInviteTurn,
+  configs: ReadonlyArray<{ larkAppId?: string; allowedUsers?: unknown }>,
+): Promise<void> {
   const dataDir = resolveDataDir();
   let attested = turn.attested;
   if (!attested) {
@@ -23501,9 +23508,7 @@ async function assertBotsInviteCallerIsOperator(turn: BotsInviteTurn): Promise<v
     requireScheduleOperatorAuthorization(attested.scheduleOperator);
     return;
   }
-  let bots: any[] = [];
-  try { bots = loadBotsJson(); } catch { bots = []; }
-  const configuredBot = bots.find(bot => bot?.larkAppId === turn.larkAppId);
+  const configuredBot = configs.find(bot => bot?.larkAppId === turn.larkAppId);
   requireScheduleOperatorAuthorization(authorizeScheduleOperator({
     callerOpenId: turn.callerOpenId,
     allowedUsers: configuredBot && (Array.isArray(configuredBot.allowedUsers)
@@ -23555,7 +23560,7 @@ async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; js
   }
   if (turn) {
     try {
-      await assertBotsInviteCallerIsOperator(turn);
+      await assertBotsInviteCallerIsOperator(turn, configs);
     } catch (err: any) {
       fail(`会话内补人只允许由本 bot 的 owner / 授权用户发起的回合执行（${err?.message ?? err}）。`
         + '\n请让 owner 本人在群里提出，或在宿主终端执行 botmux bots invite --chat <chatId> --bot ...');

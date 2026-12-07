@@ -26,6 +26,8 @@
  * by the CLI glue in cli.ts before any of this runs.
  */
 
+import { SESSION_TURN_MARKER_ENV_KEYS } from '../utils/child-env.js';
+
 export type BotsInviteMode =
   | { kind: 'platform' }
   | { kind: 'local'; chatId?: string; botRefs: string[]; jsonStatus: boolean }
@@ -54,33 +56,29 @@ export const BOTS_INVITE_LOCAL_USAGE =
   '用法: botmux bots invite [--chat <chatId>] --bot <name|larkAppId> [--bot ...] [--json-status]';
 
 /**
- * Environment markers that classify a process as a botmux session child rather
- * than a host terminal. The eight routing keys are the session variables the
- * worker exports into the agent shell; `BOTMUX_OWNER_OPEN_ID` / legacy
- * `__OWNER_OPEN_ID` are the per-session owner identity frozen by
- * `applySessionOwnerEnv` (see utils/child-env.ts SESSION_TURN_MARKER_ENV_KEYS,
- * the canonical scrub list). The owner values are context evidence only — they
- * are never caller identity; the caller is always attested through the turn
- * provenance / operator allowlist.
+ * Classify a process as a botmux session child rather than a host terminal.
+ * The marker set is the canonical {@link SESSION_TURN_MARKER_ENV_KEYS} — the
+ * same list fleet entrypoints scrub at process boundaries (routing ids, the
+ * frozen owner identity markers, sandbox/read-isolation verdicts, per-session
+ * display/reply env, …). Maintaining a hand-picked subset here once missed
+ * 35 of the 45 keys: a partially cleaned session (e.g. an ownerless session
+ * that only retains the worker-injected `BOTMUX=1` pane marker, or a
+ * surviving `BOTMUX_CHAT_TYPE` / `BOTMUX_READ_ISOLATION`) fell through to the
+ * host fallback and bypassed the turn operator gate.
  *
- * If turn attestation returns no session but ANY of these markers is set, the
- * process is an agent shell with some variables stripped (or a leaked session
- * environment), never a genuine host terminal: the host fallback must fail
- * closed. A process that strips every marker and severs the process tree is
+ * The marker values are context evidence only — never caller identity; the
+ * caller is always attested through turn provenance / the operator allowlist.
+ * If turn attestation returns no session but ANY canonical marker is set, the
+ * process is an agent shell with variables stripped (or a leaked session
+ * environment), never a genuine host terminal: the host fallback fails closed.
+ * A process that strips every marker and severs the process tree is
  * indistinguishable from a host shell by local signals and stays on the host
  * trust path (the same boundary every host CLI command has).
  */
-export const BOTS_INVITE_SESSION_CONTEXT_ENV = [
-  'BOTMUX_SESSION_ID', 'BOTMUX_LARK_APP_ID', 'BOTMUX_TURN_ID', 'BOTMUX_ORIGIN_CHANNEL_ID',
-  'BOTMUX_SEND_RELAY', 'BOTMUX_DISPATCH_ATTEMPT', 'BOTMUX_CHAT_ID', 'BOTMUX_DAEMON_IPC_PORT',
-  'BOTMUX_OWNER_OPEN_ID', '__OWNER_OPEN_ID',
-] as const;
-
-/** Return the session-context marker keys whose env value is non-empty. */
 export function findBotsInviteSessionContextLeak(
   env: Readonly<Record<string, string | undefined>>,
 ): string[] {
-  return BOTS_INVITE_SESSION_CONTEXT_ENV.filter(key => env[key]?.trim());
+  return SESSION_TURN_MARKER_ENV_KEYS.filter(key => env[key]?.trim());
 }
 
 /** Platform mode stays the default; `--bot` selects the local/federation mode. */

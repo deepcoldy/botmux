@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { SESSION_TURN_MARKER_ENV_KEYS } from '../src/utils/child-env.js';
 import {
   findBotsInviteSessionContextLeak,
   localInviteJsonStatus,
@@ -38,13 +39,28 @@ describe('parseBotsInviteMode', () => {
 });
 
 describe('findBotsInviteSessionContextLeak', () => {
-  it('flags routing markers and the frozen owner identity markers', () => {
+  it('flags the R2 residual shapes: pane marker, chat type/scope, root id, read isolation and owner markers', () => {
     const leak = findBotsInviteSessionContextLeak({
-      BOTMUX_CHAT_ID: 'oc_1',
+      BOTMUX: '1',
+      BOTMUX_CHAT_TYPE: 'group',
+      BOTMUX_SESSION_SCOPE: 'chat',
+      BOTMUX_ROOT_MESSAGE_ID: 'om_root',
+      BOTMUX_READ_ISOLATION: '1',
       BOTMUX_OWNER_OPEN_ID: 'ou_owner',
       __OWNER_OPEN_ID: 'ou_owner',
     });
-    expect(leak).toEqual(expect.arrayContaining(['BOTMUX_CHAT_ID', 'BOTMUX_OWNER_OPEN_ID', '__OWNER_OPEN_ID']));
+    for (const key of [
+      'BOTMUX', 'BOTMUX_CHAT_TYPE', 'BOTMUX_SESSION_SCOPE', 'BOTMUX_ROOT_MESSAGE_ID',
+      'BOTMUX_READ_ISOLATION', 'BOTMUX_OWNER_OPEN_ID', '__OWNER_OPEN_ID',
+    ]) {
+      expect(leak).toContain(key);
+    }
+  });
+
+  it('covers every canonical session-turn marker key (single-source reuse)', () => {
+    for (const key of SESSION_TURN_MARKER_ENV_KEYS) {
+      expect(findBotsInviteSessionContextLeak({ [key]: 'x' })).toContain(key);
+    }
   });
 
   it('returns empty for a clean host terminal and ignores blank values', () => {
