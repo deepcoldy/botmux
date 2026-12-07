@@ -168,6 +168,8 @@ export interface SessionRow extends SessionMessagePreview {
   agentAttention?: { kind: string; reason: string; at: number; source?: 'agent' };
   /** 最近一轮的结果（core/session-task-status.ts）。缺失 = 读不到，前端归空闲。 */
   lastTurn?: SessionLastTurn;
+  /** Durable agent blockers used to restore needs-you before a terminal exists. */
+  turnDeliveryBlocks?: Session['turnDeliveryBlocks'];
   /** Main turn ended but this many background tasks are still running (live rows only). */
   backgroundTaskCount?: number;
   /** True only while a live busy turn is proven to be a silent scheduled run
@@ -546,6 +548,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
         }
       : undefined,
     ...(ds.session.lastTurn ? { lastTurn: ds.session.lastTurn } : {}),
+    ...(ds.session.turnDeliveryBlocks ? { turnDeliveryBlocks: ds.session.turnDeliveryBlocks } : {}),
     ...(ds.backgroundTaskCount !== undefined ? { backgroundTaskCount: ds.backgroundTaskCount } : {}),
     ...(activeTurnSilentSchedule ? { activeTurnSilentSchedule: true } : {}),
     ...(ds.busySinceAt !== undefined ? { busySinceAt: ds.busySinceAt } : {}),
@@ -681,6 +684,7 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     executionCapacity: s.executionCapacity,
     ...queuedActivationRowFields(s),
     ...(s.lastTurn ? { lastTurn: s.lastTurn } : {}),
+    ...(s.turnDeliveryBlocks ? { turnDeliveryBlocks: s.turnDeliveryBlocks } : {}),
     hasHistory: !!(s.cliId || s.lastCliInput || s.backendType || s.adoptedFrom),
     quarantined: !!s.restoreQuarantinedAt,
     ...(failedRestoreRows.has(s.sessionId) ? { restoreFailed: true as const } : {}),

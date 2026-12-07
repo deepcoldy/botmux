@@ -1000,6 +1000,26 @@ export interface Session {
   /** 最近一轮的结果（已交付 / 中断 / 无最终输出），由 daemon 在轮次终态处写入。
    *  只供会话任务状态推导使用（core/session-task-status.ts）。 */
   lastTurn?: import('./core/session-task-status.js').SessionLastTurn;
+  /** Turns whose `botmux send --attention` reported a blocker, keyed by turnId
+   *  (bounded, newest last). Keeps that turn out of「已交付」across a daemon
+   *  restart until a later auxiliary result of the same turn resolves it
+   *  (core/turn-outcome.ts). */
+  turnDeliveryBlocks?: Record<string, {
+    /** When the blocker was sent. */
+    at: number;
+    messageId?: string;
+    /** Exact retry that reported the blocker; absent on legacy rows. */
+    dispatchAttempt?: number;
+    /** Human-readable reason retained for the restored needs-you projection. */
+    reason?: string;
+    terminalStatus?: 'completed' | 'failed' | 'cancelled' | 'ambiguous';
+    /** The auxiliary result message, or a human inbound message, that resolved it. */
+    resolvedBy?: string;
+    resolvedAt?: number;
+    /** Human acknowledgement clears the hand but is not task-result evidence. */
+    resolvedByHuman?: true;
+    resultSummary?: string;
+  }>;
   closedAt?: string;
   /** Set when a HUMAN closed this session explicitly (`/close`, the card's close
    *  button). Such a session is not resumed automatically when the topic gets a
@@ -3580,7 +3600,12 @@ export type WorkerToDaemonBase =
       targetRootMessageId?: string;
       targetSessionId?: string;
       terminalIndependent?: true;
-      replyCardResponseKind?: TurnSendKind }
+      replyCardResponseKind?: TurnSendKind;
+      /** From the send marker: an attention blocker, or a task result. With
+       *  the send time and preview the daemon needs to settle the blocker. */
+      taskDelivery?: import('./services/bridge-fallback-gate.js').BridgeSendMarker['taskDelivery'];
+      sentAtMs?: number;
+      previewText?: string }
   | { type: 'tui_prompt_resolved'; selectedText?: string; cardMessageId?: string; turnId?: string; dispatchAttempt?: number }
   | { type: 'tui_prompt_submit_failed'; cardMessageId?: string; stuckNonce?: number; turnId?: string; dispatchAttempt?: number }
   | { type: 'stuck_warning'; elapsedMs: number; snapshot: string; matchedPattern?: string; turnId?: string; dispatchAttempt?: number; cliLifetime?: number;

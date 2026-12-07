@@ -17605,6 +17605,14 @@ function notifyExplicitRepliesObserved(
       ...(marker.replyCardResponseKind ? { replyCardResponseKind: marker.replyCardResponseKind } : {}),
       ...(marker.responseKind ? { responseKind: marker.responseKind } : {}),
       ...(marker.terminalCarrier ? { terminalCarrier: marker.terminalCarrier } : {}),
+      // A blocker or result speaks only for its exact turn and retry. Legacy
+      // markers without an attempt remain compatible with the observing turn.
+      ...(marker.taskDelivery && marker.turnId === turnId
+        && (marker.dispatchAttempt === undefined || marker.dispatchAttempt === resultDispatchAttempt) ? {
+        taskDelivery: marker.taskDelivery,
+        sentAtMs: marker.sentAtMs,
+        ...(marker.previewText ? { previewText: marker.previewText } : {}),
+      } : {}),
     });
   }
 }
