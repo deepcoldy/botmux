@@ -330,7 +330,7 @@ export type TraexAutoModelAction =
   | { kind: 'load_check'; turnId: string }
   | {
       kind: 'switch';
-      reason: 'new_turn' | 'quota_exhausted' | 'capacity_timeout' | 'queued_backup' | 'available_model' | 'shortest_queue' | 'lowest_load' | 'preflight_available' | 'preflight_lowest_load' | 'model_access_restricted' | 'catalog_unavailable';
+      reason: 'new_turn' | 'quota_exhausted' | 'capacity_timeout' | 'queued_backup' | 'queued_wait' | 'preflight_available' | 'preflight_lowest_load' | 'model_access_restricted' | 'catalog_unavailable';
       turnId: string;
       fromModel: string;
       toModel: string;
@@ -379,10 +379,14 @@ export type TraexAutoModelPreflightDecision =
 /**
  * Worker-local ordered pool state.
  *
- * It intentionally never discovers or appends models. Prefer the first later
- * model whose load allows an attempt (<=100%, or unknown). If that attempt
- * queues, continue forward after brief confirmation. A topic keeps its model
- * and final-wait decision unless per-turn reselection is explicitly enabled.
+ * It intentionally never discovers or appends models. When the active model
+ * stays queued, try later catalog-eligible models strictly in configured order
+ * (load percentages are for display only and never skip candidates). If a
+ * backup confirms queueing, move forward after brief confirmation; once normal
+ * processing begins, stop backup probing. After trying all candidates, stay on
+ * the last model to wait without cycling or backtracking by queue rank. A topic
+ * keeps its model and final-wait decision unless per-turn reselection is
+ * explicitly enabled.
  */
 export class TraexAutoModelController {
   private currentIndex = 0;
@@ -418,7 +422,6 @@ export class TraexAutoModelController {
       && config.models.includes(restored.model)) {
       if (restored.sharedSettings) this.sharedSettings = { ...restored.sharedSettings };
       this.currentIndex = config.models.indexOf(restored.model);
-      this.exhausted = restored.waitingOnFinalModel;
       for (const model of restored.catalogRemovedModels ?? []) {
         if (typeof model === 'string') this.catalogRemovedModels.add(model.toLowerCase());
       }
@@ -427,7 +430,6 @@ export class TraexAutoModelController {
         && Array.isArray(access.blockedModels) && Array.isArray(access.queuedModels)) {
         this.turnId = this.modelAccessRecoveryTurnId = access.turnId;
         this.awaitingActivity = true;
-        this.searchingBackups = !this.exhausted;
         for (const model of access.blockedModels) {
           const index = config.models.indexOf(model);
           if (index >= 0) this.accessBlockedModels.add(index);
@@ -448,6 +450,17 @@ export class TraexAutoModelController {
             }
           }
         }
+      }
+      // Legacy lowest-load / shortest-queue policies could persist
+      // waitingOnFinalModel=true before later pool candidates were ever tried
+      // (for example holding model[0] when all loads exceeded 100%). Under the
+      // sequential try-then-wait policy, ordinary capacity mode may keep a
+      // final-wait latch only when no later catalog-eligible model remains.
+      const legacyPrematureFinalWait = !this.modelAccessRecoveryTurnId
+        && this.nextCatalogEligibleIndex(this.currentIndex) >= 0;
+      this.exhausted = restored.waitingOnFinalModel && !legacyPrematureFinalWait;
+      if (this.modelAccessRecoveryTurnId) {
+        this.searchingBackups = !this.exhausted;
       }
       if (typeof restored.stoppedRecoveryTurnId === 'string' && restored.stoppedRecoveryTurnId
         && (!this.turnId || this.turnId === restored.stoppedRecoveryTurnId)) {
@@ -519,6 +532,17 @@ export class TraexAutoModelController {
   private catalogEligible(index: number): boolean {
     const key = this.config.models[index]?.toLowerCase();
     return !!key && !this.catalogRemovedModels.has(key) && (!this.catalogModels || this.catalogModels.has(key));
+  }
+
+  private nextCatalogEligibleIndex(fromIndex: number): number {
+    for (let index = fromIndex + 1; index < this.config.models.length; index++) {
+      if (this.catalogEligible(index)) return index;
+    }
+    return -1;
+  }
+
+  private catalogEligibleCount(): number {
+    return this.config.models.filter((_, index) => this.catalogEligible(index)).length;
   }
 
   catalogAdmissionDecision(turnId: string): TraexAutoModelAction {
@@ -792,9 +816,9 @@ export class TraexAutoModelController {
 
   /** A failed 3004 terminal cannot wait in its old queue. Exclude that model
    * for this recovery sequence, sharing the persisted bounded candidate set.
-   * The scheduling reason (available_model / shortest_queue / lowest_load …)
-   * is preserved so commitSwitch derives the correct final-wait latch; the
-   * capacityFailure marker only selects the dedicated 3004 notice in the worker. */
+   * The scheduling reason (model_access_restricted / queued_wait) is preserved
+   * so commitSwitch derives the correct final-wait latch; the capacityFailure
+   * marker only selects the dedicated 3004 notice in the worker. */
   observeCapacityFailure(turnId: string, loads: ReadonlyMap<string, number> | null): TraexAutoModelAction {
     const action = this.observeModelAccessFailure(turnId, loads);
     return action.kind === 'switch'
@@ -814,13 +838,10 @@ export class TraexAutoModelController {
       const index = (this.currentIndex + offset) % this.config.models.length;
       if (this.catalogEligible(index) && !blocked(index) && !this.accessQueuedModels.has(index)) untried.push(index);
     }
-    const threshold = this.config.overloadThresholdPercent ?? TRAEX_AUTO_MODEL_DEFAULT_OVERLOAD_THRESHOLD_PERCENT;
-    const index = untried.find(candidate => loadAt(candidate) === undefined || loadAt(candidate)! <= threshold)
-      ?? untried[0];
+    const index = untried[0];
     if (index !== undefined) {
       const percent = loadAt(index);
-      return { kind: 'switch', reason: percent !== undefined && percent <= threshold
-        ? 'available_model' : 'model_access_restricted', restrictionRecovery: true,
+      return { kind: 'switch', reason: 'model_access_restricted', restrictionRecovery: true,
         turnId, fromModel: this.currentModel(), toModel: this.config.models[index]!, toIndex: index,
         ...(percent !== undefined ? { loadPercent: percent } : {}) };
     }
@@ -829,31 +850,22 @@ export class TraexAutoModelController {
     if (!queued.length) {
       this.exhausted = true;
       return { kind: 'exhausted', restrictionRecovery: true, turnId,
-        model: this.currentModel(), modelCount: this.config.models.length };
+        model: this.currentModel(), modelCount: this.catalogEligibleCount() };
     }
-    let best = queued.includes(this.currentIndex) ? this.currentIndex : queued.at(-1)!;
-    let reason: 'lowest_load' | 'shortest_queue' = 'shortest_queue';
-    let position = Infinity;
-    if (queued.every(candidate => loadAt(candidate) !== undefined)) {
-      reason = 'lowest_load';
-      best = queued[0]!;
-      for (const candidate of queued) if (loadAt(candidate)! < loadAt(best)!) best = candidate;
-    } else {
-      for (const candidate of queued) {
-        const evidence = this.queuePositions.get(candidate);
-        if (evidence && evidence.atMs <= Date.now() && Date.now() - evidence.atMs <= 10 * 60_000
-          && evidence.position < position) { best = candidate; position = evidence.position; }
-      }
-    }
-    const evidence = { ...(loadAt(best) !== undefined ? { loadPercent: loadAt(best) } : {}),
-      ...(Number.isFinite(position) ? { queuePosition: position } : {}) };
-    if (best === this.currentIndex) {
+    // Keep the current queued model without backtracking; only when the current
+    // model itself is blocked (cannot wait in place) fall back deterministically
+    // to the last previously queued unblocked candidate and hold it.
+    const target = queued.includes(this.currentIndex) ? this.currentIndex : queued.at(-1)!;
+    const targetLoad = loadAt(target);
+    const evidence = { ...(targetLoad !== undefined ? { loadPercent: targetLoad } : {}) };
+    if (target === this.currentIndex) {
+      this.queueSinceMs = undefined;
       this.exhausted = true;
       return { kind: 'exhausted', restrictionRecovery: true, turnId,
         model: this.currentModel(), modelCount: queued.length, ...evidence };
     }
-    return { kind: 'switch', reason, restrictionRecovery: true, turnId,
-      fromModel: this.currentModel(), toModel: this.config.models[best]!, toIndex: best, ...evidence };
+    return { kind: 'switch', reason: 'queued_wait', restrictionRecovery: true, turnId,
+      fromModel: this.currentModel(), toModel: this.config.models[target]!, toIndex: target, ...evidence };
   }
 
   /** Advance only after the host has admitted the exact native-session restart.
@@ -874,7 +886,7 @@ export class TraexAutoModelController {
     this.turnId = action.turnId;
     this.queueSinceMs = undefined;
     this.liveCapacityQueued = false;
-    this.exhausted = action.reason === 'shortest_queue' || action.reason === 'lowest_load';
+    this.exhausted = action.reason === 'queued_wait';
     const preflight = action.reason === 'preflight_available' || action.reason === 'preflight_lowest_load'
       || action.reason === 'catalog_unavailable';
     this.searchingBackups = action.reason !== 'new_turn' && !preflight && !this.exhausted;
@@ -911,11 +923,11 @@ export class TraexAutoModelController {
     this.loadCheckPending = false;
   }
 
-  /** Read once per attempted model after sustained queueing. A load snapshot
-   * is only an availability hint: an earlier <=100% backup beats a later,
-   * lighter backup. Missing loads require an ordered attempt, not an invented
-   * zero. Reaching the end with complete data chooses one final lowest-load
-   * wait, with preference order breaking ties. */
+  /** Read once per attempted model after sustained queueing (to reconcile
+   * catalog membership and capture display-only load percentages). Load
+   * readings never skip candidates or trigger lowest-load holding: advance
+   * strictly to the next catalog-eligible model in pool order, or hold on the
+   * final candidate without cycling. */
   resolveModelLoads(turnId: string, loads: ReadonlyMap<string, number> | null): TraexAutoModelAction {
     if (turnId !== this.turnId || !this.loadCheckPending || this.recoveryStopped(turnId)) return { kind: 'none' };
     this.loadCheckPending = false;
@@ -930,38 +942,29 @@ export class TraexAutoModelController {
       const value = loads.get(this.config.models[index]!.toLowerCase());
       return value !== undefined && Number.isFinite(value) && value >= 0 ? value : undefined;
     };
-    for (let index = this.currentIndex + 1; index < this.config.models.length; index++) {
-      if (!this.catalogEligible(index)) continue;
-      const percent = loadAt(index);
-      if (percent === undefined || percent <= 100) {
-        return { kind: 'switch', reason: percent === undefined
-          ? this.searchingBackups ? 'queued_backup' : 'capacity_timeout' : 'available_model',
-          turnId, fromModel: this.currentModel(), toModel: this.config.models[index]!, toIndex: index,
-          ...(percent !== undefined ? { loadPercent: percent } : {}) };
-      }
-    }
-    // Do not rank incomplete snapshots. Sequential fallback can still observe
-    // real queue positions and finish with a bounded final queue-rank choice.
-    if (this.config.models.some((_, index) => this.catalogEligible(index) && loadAt(index) === undefined)) return { kind: 'none' };
-    let bestIndex = -1;
-    let bestLoad = Infinity;
-    this.config.models.forEach((_, index) => {
-      if (!this.catalogEligible(index)) return;
-      const percent = loadAt(index)!;
-      if (percent < bestLoad) {
-        bestIndex = index;
-        bestLoad = percent;
-      }
-    });
-    if (bestIndex < 0) return { kind: 'none' };
-    if (bestIndex === this.currentIndex) {
+    const nextIndex = this.nextCatalogEligibleIndex(this.currentIndex);
+    if (nextIndex < 0) {
+      this.queueSinceMs = undefined;
       this.exhausted = true;
-      return { kind: 'exhausted', turnId, model: this.currentModel(),
-        modelCount: this.config.models.length, loadPercent: bestLoad };
+      const currentLoad = loadAt(this.currentIndex);
+      return {
+        kind: 'exhausted',
+        turnId,
+        model: this.currentModel(),
+        modelCount: this.catalogEligibleCount(),
+        ...(currentLoad !== undefined ? { loadPercent: currentLoad } : {}),
+      };
     }
-    return { kind: 'switch', reason: 'lowest_load', turnId,
-      fromModel: this.currentModel(), toModel: this.config.models[bestIndex]!,
-      toIndex: bestIndex, loadPercent: bestLoad };
+    const percent = loadAt(nextIndex);
+    return {
+      kind: 'switch',
+      reason: this.searchingBackups ? 'queued_backup' : 'capacity_timeout',
+      turnId,
+      fromModel: this.currentModel(),
+      toModel: this.config.models[nextIndex]!,
+      toIndex: nextIndex,
+      ...(percent !== undefined ? { loadPercent: percent } : {}),
+    };
   }
 
   observeCapacityQueue(input: {
@@ -1022,36 +1025,15 @@ export class TraexAutoModelController {
       this.queueSinceMs = undefined;
       return this.selectModelAccessCandidate(input.turnId, null);
     }
-    let nextIndex = this.currentIndex + 1;
-    while (nextIndex < this.config.models.length && !this.catalogEligible(nextIndex)) nextIndex++;
+    const nextIndex = this.nextCatalogEligibleIndex(this.currentIndex);
     this.queueSinceMs = undefined;
-    if (nextIndex >= this.config.models.length) {
-      // Compare recent actual queue ranks, never the elapsed spinner duration.
-      // Preserve preference order for ties; unknown/stale ranks cannot win.
-      let bestIndex = this.currentIndex;
-      let bestPosition = Infinity;
-      for (const [index, evidence] of this.queuePositions) {
-        if (!this.catalogEligible(index)) continue;
-        if (input.nowMs - evidence.atMs > 10 * 60_000) continue;
-        if (evidence.position < bestPosition || (evidence.position === bestPosition && index < bestIndex)) {
-          bestIndex = index;
-          bestPosition = evidence.position;
-        }
-      }
-      if (bestIndex !== this.currentIndex) {
-        return {
-          kind: 'switch', reason: 'shortest_queue', turnId: input.turnId,
-          fromModel: this.currentModel(), toModel: this.config.models[bestIndex]!,
-          toIndex: bestIndex, queuePosition: bestPosition,
-        };
-      }
+    if (nextIndex < 0) {
       this.exhausted = true;
       return {
         kind: 'exhausted',
         turnId: input.turnId,
         model: this.currentModel(),
-        modelCount: this.config.models.length,
-        ...(Number.isFinite(bestPosition) ? { queuePosition: bestPosition } : {}),
+        modelCount: this.catalogEligibleCount(),
       };
     }
 
