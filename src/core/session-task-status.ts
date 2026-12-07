@@ -52,6 +52,7 @@ export interface SessionTaskFacts {
   closedAt?: unknown;
   pendingRepo?: unknown;
   tuiPromptActive?: unknown;
+  permissionPromptActive?: unknown;
   agentAttention?: unknown;
   busySinceAt?: unknown;
   lastMessageAt?: unknown;
@@ -163,7 +164,7 @@ export function deriveSessionTaskStatus(input: FactsInput, now: number = Date.no
   const busy = BUSY_RUNTIME_STATUSES.has(status);
   const attention = blockingAttention(facts, busy);
   if (attention?.agent) return needsYou('attention', attention.reason, attention.at);
-  if (facts.tuiPromptActive) return needsYou('tui_prompt');
+  if (facts.tuiPromptActive || facts.permissionPromptActive) return needsYou('tui_prompt');
   if (facts.pendingRepo) return needsYou('pending_repo');
   if (status === 'limited') return needsYou('limited');
   if (status === 'stalled') return needsYou('stalled');
