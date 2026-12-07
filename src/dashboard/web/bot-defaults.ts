@@ -692,8 +692,9 @@ export type BotDefaultsRow = {
   /** Stored readOnly entries naming `/`: refused on save, ignored at spawn. */
   sandboxPathsReadOnlyRoot?: string[];
   /** Whether the unified file sandbox ALSO applies cross-bot read isolation for
-   *  this bot's sessions — true when the CLI (claude/codex) + platform (macOS/Linux)
-   *  + no wrapper can enforce it. Drives the capability label under the toggle. */
+   *  this bot's sessions — true when the CLI (claude-code/codex/atomcode/qodercli)
+   *  + platform (macOS/Linux) + no wrapper can enforce it. Drives the capability
+   *  label under the toggle. */
   readIsolation?: boolean;
   readIsolationSupported?: boolean;
   backendType?: string | null;

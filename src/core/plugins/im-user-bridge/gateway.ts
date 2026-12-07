@@ -16,16 +16,20 @@ import type {
 } from '../types.js';
 import {
   isValidImUserBridgePlatform,
+  parseImUserBridgeAttachments,
   parseImUserBridgeErrorBody,
   parseImUserBridgeReactResponse,
   parseImUserBridgeSendResponse,
   parseImUserBridgeStatusResponse,
   parsePluginImUserBridgeContribution,
+  PLUGIN_IM_USER_BRIDGE_ATTACHMENT_REQUEST_MAX_BYTES,
   PLUGIN_IM_USER_BRIDGE_REACT_TIMEOUT_MS,
   PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES,
   PLUGIN_IM_USER_BRIDGE_RESPONSE_MAX_BYTES,
   PLUGIN_IM_USER_BRIDGE_SEND_TIMEOUT_MS,
+  PLUGIN_IM_USER_BRIDGE_SEND_WITH_ATTACHMENTS_TIMEOUT_MS,
   PLUGIN_IM_USER_BRIDGE_STATUS_TIMEOUT_MS,
+  type ImUserBridgeFeatures,
   type ImUserBridgeReactRequest,
   type ImUserBridgeSendRequest,
   type ImUserBridgeSendSuccessResponse,
@@ -46,8 +50,10 @@ export interface ImUserBridgeGatewayOptions {
   log?: ImUserBridgeGatewayLogger;
   statusTimeoutMs?: number;
   sendTimeoutMs?: number;
+  sendWithAttachmentsTimeoutMs?: number;
   reactTimeoutMs?: number;
   requestMaxBytes?: number;
+  attachmentRequestMaxBytes?: number;
   responseMaxBytes?: number;
   now?: () => number;
 }
@@ -64,6 +70,7 @@ export interface ImUserBridgeProbeEntry {
   ready: boolean;
   authenticated: boolean;
   capabilities: PluginImUserBridgeCapability[];
+  features?: ImUserBridgeFeatures;
   /** Confirmed `#/plugins/...` route only when the plugin declares a dashboard entry. */
   dashboardRoute?: string;
   reason?: string | null;
@@ -197,6 +204,11 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
     PLUGIN_IM_USER_BRIDGE_SEND_TIMEOUT_MS,
     30_000,
   );
+  const sendWithAttachmentsTimeoutMs = boundedLimit(
+    options.sendWithAttachmentsTimeoutMs,
+    PLUGIN_IM_USER_BRIDGE_SEND_WITH_ATTACHMENTS_TIMEOUT_MS,
+    PLUGIN_IM_USER_BRIDGE_SEND_WITH_ATTACHMENTS_TIMEOUT_MS,
+  );
   const reactTimeoutMs = boundedLimit(
     options.reactTimeoutMs,
     PLUGIN_IM_USER_BRIDGE_REACT_TIMEOUT_MS,
@@ -206,6 +218,11 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
     options.requestMaxBytes,
     PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES,
     PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES,
+  );
+  const attachmentRequestMaxBytes = boundedLimit(
+    options.attachmentRequestMaxBytes,
+    PLUGIN_IM_USER_BRIDGE_ATTACHMENT_REQUEST_MAX_BYTES,
+    PLUGIN_IM_USER_BRIDGE_ATTACHMENT_REQUEST_MAX_BYTES,
   );
   const responseMaxBytes = boundedLimit(
     options.responseMaxBytes,
@@ -353,6 +370,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
         ready: status.ready,
         authenticated: status.authenticated,
         capabilities: status.capabilities ?? declaredCaps,
+        ...(status.features ? { features: status.features } : {}),
         ...(status.reason !== undefined ? { reason: status.reason } : {}),
         ...(status.detail ? { detail: status.detail } : {}),
         ...(status.user ? { user: status.user } : {}),
@@ -396,7 +414,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
     requiredCapability?: PluginImUserBridgeCapability,
     probeOpts: { signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<
-    | { ok: true; candidate: ImUserBridgeCandidate }
+    | { ok: true; candidate: ImUserBridgeCandidate; probe?: ImUserBridgeProbeEntry }
     | { ok: false; status: number; code: string; message: string; candidates?: string[] }
   > => {
     const candidates = listCandidates(platform, enabledPluginIds).filter(candidate => (
@@ -464,7 +482,8 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       };
     }
     const selected = candidates.find(candidate => candidate.record.id === readyEntries[0].pluginId)!;
-    return { ok: true, candidate: selected };
+    const probe = probed.find(entry => entry.pluginId === readyEntries[0].pluginId);
+    return { ok: true, candidate: selected, ...(probe ? { probe } : {}) };
   };
 
   const send = async (
@@ -477,9 +496,23 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       timeoutMs?: number;
     },
   ): Promise<ImUserBridgeSendOutcome> => {
+    const hasAttachments = (payload.attachments?.length ?? 0) > 0;
+    const parsedAttachments = parseImUserBridgeAttachments(payload.attachments);
+    if (!parsedAttachments.ok) {
+      return {
+        ok: false,
+        status: 400,
+        code: parsedAttachments.code,
+        message: '附件格式、类型或大小不符合桥接协议限制',
+      };
+    }
+    const timeoutLimitMs = hasAttachments ? sendWithAttachmentsTimeoutMs : sendTimeoutMs;
+    const normalizedPayload: ImUserBridgeSendRequest = parsedAttachments.value && payload.attachments
+      ? { ...payload, attachments: parsedAttachments.value }
+      : payload;
     const budgetMs = opts.timeoutMs !== undefined
-      ? Math.min(sendTimeoutMs, Math.max(0, Math.floor(opts.timeoutMs)))
-      : sendTimeoutMs;
+      ? Math.min(timeoutLimitMs, Math.max(0, Math.floor(opts.timeoutMs)))
+      : timeoutLimitMs;
     const deadlineAt = now() + budgetMs;
     const remainingMs = () => Math.max(0, deadlineAt - now());
 
@@ -500,6 +533,55 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
 
     const { record, contribution } = selection.candidate;
     const pluginId = record.id;
+
+    // Attachments and explicit quote/reply both depend on runtime feature
+    // advertisement; plain text sends keep the original no-probe fast path.
+    const needsFeatureProbe = hasAttachments || Boolean(payload.replyToMessageId);
+    if (needsFeatureProbe) {
+      const probe = selection.probe ?? await probeOne(platform, selection.candidate, {
+        signal: opts.signal,
+        timeoutMs: Math.min(statusTimeoutMs, remainingMs()),
+      });
+      if (!probe.ready || !probe.authenticated || !probe.capabilities.includes('send')) {
+        const timedOut = probe.reason === 'plugin_im_user_bridge_timeout' || opts.signal?.aborted;
+        return {
+          ok: false,
+          status: timedOut ? 504 : 503,
+          code: timedOut ? 'plugin_im_user_bridge_timeout' : 'bridge_not_ready',
+          message: timedOut ? '桥接插件能力探测已超时' : '用户身份桥接插件未就绪或未完成登录',
+          pluginId,
+        };
+      }
+      // Legacy plugins do not return features. Their text/react behavior stays
+      // unchanged, but attachments fail closed before any bytes reach the plugin.
+      const featureCheck = parseImUserBridgeAttachments(normalizedPayload.attachments, probe.features ?? {});
+      if (!featureCheck.ok) {
+        const message = featureCheck.code === 'attachment_image_unsupported'
+          ? '该桥接插件未声明发图片能力'
+          : featureCheck.code === 'attachment_file_unsupported'
+            ? '该桥接插件未声明传文件能力'
+            : '附件超过该桥接插件声明的类型、数量或大小限制';
+        return {
+          ok: false,
+          status: 400,
+          code: featureCheck.code,
+          message,
+          pluginId,
+        };
+      }
+      // Quote/reply is a v1 operation, but an explicit features.quote === false
+      // narrows it (mirrors the Dashboard predicate `features.quote !== false`);
+      // an absent features descriptor keeps legacy plugin compatibility.
+      if (payload.replyToMessageId && probe.features?.quote === false) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'quote_unsupported',
+          message: '该桥接插件未声明支持引用回复',
+          pluginId,
+        };
+      }
+    }
 
     if (opts.signal?.aborted || remainingMs() <= 0) {
       return {
@@ -522,9 +604,10 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       };
     }
 
-    const serialized = JSON.stringify(payload);
+    const serialized = JSON.stringify(normalizedPayload);
     const bodyBytes = Buffer.byteLength(serialized);
-    if (bodyBytes > requestMaxBytes) {
+    const effectiveRequestMaxBytes = hasAttachments ? attachmentRequestMaxBytes : requestMaxBytes;
+    if (bodyBytes > effectiveRequestMaxBytes) {
       return {
         ok: false,
         status: 413,
@@ -703,6 +786,46 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       };
     }
 
+    // Runtime feature narrowing at the protocol boundary. Legacy plugins omit
+    // `features` and keep the v1 add behavior; an explicit
+    // `features.react === false` narrows even the v1 add operation. `remove`
+    // is a v0.2 enhancement that requires an explicit `react: true`. The
+    // Dashboard hides the controls accordingly, but crafted requests are
+    // rejected here before any byte reaches the plugin.
+    const reactProbe = selection.probe ?? await probeOne(platform, selection.candidate, {
+      signal: opts.signal,
+      timeoutMs: Math.min(statusTimeoutMs, remainingMs()),
+    });
+    if (!reactProbe.ready || !reactProbe.authenticated || !reactProbe.capabilities.includes('react')) {
+      const timedOut = reactProbe.reason === 'plugin_im_user_bridge_timeout' || opts.signal?.aborted;
+      return {
+        ok: false,
+        status: timedOut ? 504 : 503,
+        code: timedOut ? 'plugin_im_user_bridge_timeout' : 'bridge_not_ready',
+        message: timedOut ? '桥接插件能力探测已超时' : '用户身份桥接插件未就绪或未完成登录',
+        pluginId,
+      };
+    }
+    if (payload.action === 'remove') {
+      if (reactProbe.features?.react !== true) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'react_remove_unsupported',
+          message: '该桥接插件未声明支持取消表情回应',
+          pluginId,
+        };
+      }
+    } else if (reactProbe.features?.react === false) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'react_unsupported',
+        message: '该桥接插件未声明支持表情回应',
+        pluginId,
+      };
+    }
+
     const target = resolveTarget(pluginId);
     if (!target.ok) {
       return {
@@ -714,7 +837,10 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       };
     }
 
-    const serialized = JSON.stringify(payload);
+    // v1 already means "add" when action is absent. Keep that exact wire shape
+    // for legacy plugins; only the new remove operation needs the added field.
+    const { action, ...payloadWithoutAction } = payload;
+    const serialized = JSON.stringify(action === 'remove' ? payload : payloadWithoutAction);
     const bodyBytes = Buffer.byteLength(serialized);
     if (bodyBytes > requestMaxBytes) {
       return {

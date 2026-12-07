@@ -28,6 +28,68 @@ export interface HistoryReaction {
   operators?: HistoryReactionOperator[];
 }
 
+/** Dashboard-local wire contract for user-bridge features reported by status. */
+export interface UserBridgeFeatures {
+  image?: boolean;
+  file?: boolean;
+  quote?: boolean;
+  react?: boolean;
+  maxImageBytes?: number;
+  maxFileBytes?: number;
+  maxAttachments?: number;
+}
+
+export interface UserBridgeInfo {
+  pluginId: string;
+  displayName: string;
+  platform: string;
+  ready: boolean;
+  authenticated: boolean;
+  capabilities?: string[];
+  features?: UserBridgeFeatures;
+  /** Confirmed `#/plugins/...` route only when the plugin provides a dashboard entry. */
+  dashboardRoute?: string;
+  reason?: string | null;
+  detail?: string;
+  user?: {
+    id: string;
+    name: string;
+    avatarUrl?: string;
+  };
+}
+
+export interface UserBridgeAttachment {
+  kind: 'image' | 'file';
+  name: string;
+  mimeType: string;
+  dataBase64: string;
+  size?: number;
+  width?: number;
+  height?: number;
+}
+
+export interface UserBridgeReplyTarget {
+  messageId: string;
+  senderName: string;
+  summary: string;
+}
+
+export function userBridgeFeatureEnabled(
+  bridge: UserBridgeInfo | null | undefined,
+  feature: 'image' | 'file' | 'react' | 'quote',
+): boolean {
+  if (!bridge?.ready || !bridge.authenticated) return false;
+  // Uploads are new wire behavior and always require an explicit opt-in.
+  if (feature === 'image' || feature === 'file') return bridge.features?.[feature] === true;
+  // v1 already supports replies, and reactions only when the manifest/runtime
+  // capability includes react. A features object may narrow those behaviors,
+  // but partial feature descriptors must not accidentally disable them.
+  if (feature === 'react') {
+    return bridge.capabilities?.includes('react') === true && bridge.features?.react !== false;
+  }
+  return bridge.features?.quote !== false;
+}
+
 export interface HistoryCardHeader {
   title: string;
   subtitle?: string;
@@ -134,6 +196,23 @@ export function mediaProxyUrl(
   if (options?.name) params.set('name', options.name);
   if (options?.download) params.set('download', '1');
   return `/api/sessions/${encodeURIComponent(sessionId)}/media/${encodeURIComponent(messageId)}/${encodeURIComponent(resourceKey)}?${params.toString()}`;
+}
+
+export function historyMessageSummary(message: HistoryMessageItem): string {
+  const content = String(message.content ?? '').trim();
+  if (content) return content.replace(/\s+/g, ' ').slice(0, 240);
+  const file = message.parts?.find(part => part.type === 'file' || part.type === 'video');
+  if (file && (file.type === 'file' || file.type === 'video') && file.fileName) return file.fileName;
+  const labels: Record<string, string> = {
+    image: '[图片]',
+    file: '[文件]',
+    audio: '[语音]',
+    media: '[视频]',
+    sticker: '[表情]',
+    merge_forward: '[合并转发消息]',
+    interactive: '[卡片消息]',
+  };
+  return labels[message.msgType ?? ''] ?? '[消息]';
 }
 
 export function formatFileSize(bytes?: number): string {

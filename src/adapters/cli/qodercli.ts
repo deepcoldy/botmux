@@ -346,6 +346,11 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
           builtinSkillBlock: builtinSkillBlockForInjectsSessionContext(larkAppId, locale, {
             asksViaHook: false,
             whiteboardEnabled: whiteboardEnabled(),
+            launch: {
+              cliId: 'qodercli',
+              backendType: 'pty',
+              redirected: readIsolation === true,
+            },
           }),
           cliId: 'qodercli',
         });
