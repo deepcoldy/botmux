@@ -75,6 +75,7 @@ import { stripDispatchCompletionProtocol } from './core/dispatch.js';
 import { deliverWithDispatchTurnProtocol, dispatchTurnProtocolContextForInbound, hasBoundDispatchKickoff, selectDispatchKickoffContent } from './core/dispatch-turn-protocol.js';
 import { withConfiguredBotOwner } from './core/bot-owner-attribution.js';
 import { readCanonicalBotActorOwnerBindings } from './core/bot-actor-owner-binding.js';
+import { botActorOwnerAuditLine, resolveConfiguredBotOwnerActor } from './core/bot-actor-owner-actor.js';
 import { releaseExplicitAskHandoff, hasExplicitAskHandoff, hydrateLegacyExplicitAskCardRoot, invalidateExplicitAsk, setExplicitAskSessionChecker, retireExplicitAsk, explicitAskSnapshot, setAskOwnerResolver } from './core/ask-broker.js';
 import { createAskOwnerResolver, hasBotOriginEvidence } from './core/ask-owner-answer.js';
 import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskOriginIsLive, explicitAskRetirementBound, explicitAskSessionBound } from './core/explicit-ask-continuation.js';
@@ -5779,11 +5780,36 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
   // identity of the person already bound to their per-turn reply target. Read
   // the origin from that same captured record as the sender; the separately
   // bounded context map can be pruned or rebound while delegation is awaited.
-  const turnSenderOpenId = delegationBlocked
+  const directTurnSenderOpenId = delegationBlocked
     || reply?.crossChatOrigin
     || reply?.participants?.some(p => p.openId === reply.senderOpenId && p.isBot === true)
     || (ds.session.quoteTargetId === turnId && ds.session.quoteTargetSenderIsBot === true)
     ? undefined : reply?.senderOpenId;
+  const botActorOwnerForTurn = !delegatedIdentity && !delegationBlocked && !reply?.crossChatOrigin && !directTurnSenderOpenId
+    ? (() => {
+      const origin = ds.managedTurnOrigin?.turnId === turnId || ds.managedTurnOrigin?.identityTurnId === turnId
+        ? ds.managedTurnOrigin : undefined;
+      const caller = origin?.trustedCaller
+        ?? (ds.activeInteractiveTurn?.turnId === turnId ? ds.activeInteractiveTurn.caller : undefined);
+      let blockedOpenIds: readonly string[] | undefined;
+      try { blockedOpenIds = getBot(ds.larkAppId).resolvedBlockedUsers; } catch { /* ignore */ }
+      return resolveConfiguredBotOwnerActor({
+        policy: botConfig.triggerUserAuth,
+        trustedCaller: caller,
+        callerOpenId: origin?.callerOpenId ?? reply?.senderOpenId,
+        speakers: origin?.speakers,
+        provenanceIncomplete: origin?.provenanceIncomplete,
+        blockedOpenIds,
+      });
+    })()
+    : undefined;
+  if (botActorOwnerForTurn) {
+    logger.info(botActorOwnerAuditLine({
+      route: 'turn-cli-identity', appId: ds.larkAppId, sessionId: ds.session.sessionId,
+      turnId, owner: botActorOwnerForTurn,
+    }));
+  }
+  const turnSenderOpenId = directTurnSenderOpenId ?? botActorOwnerForTurn?.openId;
   const personActor = isPersonActorTurnId(turnId);
   const ownerPersonalAllowedAtStart = personActor && allowsPersonalIdentityForTurn(turnId, botConfig.triggerUserAuth);
   const ownerOrigin = personActor && ds.managedTurnOrigin?.turnId === turnId

@@ -796,6 +796,11 @@ import {
   type OwnerFallbackLookups,
   type OwnerFallbackReason,
 } from './lark-user-owner-fallback.js';
+import {
+  botActorOwnerAuditLine,
+  resolveConfiguredBotOwnerActor,
+  type VerifiedBotActorOwner,
+} from './bot-actor-owner-actor.js';
 import { pickTurnReplyTarget } from './reply-target.js';
 import { isExternalTriggerTurn, isExternallySubmittedTriggerSource } from './turn-origin.js';
 import { resolveDispatchUser } from './dispatch-user-delegation.js';
@@ -2553,6 +2558,14 @@ ipcRoute('POST', CURRENT_ACTOR_ROUTE, async (req, res) => {
     scheduledControlActorMode: ds => {
       try { return configuredCliExecutionMode(getBot(ds.larkAppId).config); }
       catch { return 'managed'; }
+    },
+    botActorOwnerPolicy: ds => {
+      try { return getBot(ds.larkAppId).config.triggerUserAuth; }
+      catch { return undefined; }
+    },
+    blockedOpenIds: ds => {
+      try { return getBot(ds.larkAppId).resolvedBlockedUsers; }
+      catch { return undefined; }
     },
     ...(expectedScheduledTurnId ? { expectedScheduledTurnId } : {}),
   });
@@ -5621,6 +5634,26 @@ function ownerFallbackStillHolds(
     && ownerFallbackOriginStillHolds(fallback.reason, fallback.turnId, ownerFallbackLookups(ds, ds.larkAppId, fallback.turnId));
 }
 
+function liveBotActorOwnerForOrigin(
+  ds: DaemonSession | undefined,
+  origin: DaemonSession['managedTurnOrigin'],
+): VerifiedBotActorOwner | undefined {
+  if (!ds || !origin) return undefined;
+  try {
+    const liveBot = getBot(ds.larkAppId);
+    return resolveConfiguredBotOwnerActor({
+      policy: liveBot.config.triggerUserAuth,
+      trustedCaller: origin.trustedCaller,
+      callerOpenId: origin.callerOpenId,
+      speakers: origin.speakers,
+      provenanceIncomplete: origin.provenanceIncomplete,
+      blockedOpenIds: liveBot.resolvedBlockedUsers,
+    });
+  } catch {
+    return undefined;
+  }
+}
+
 ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res, params) => {
   let body: Record<string, unknown>;
   let rawBody: Buffer;
@@ -5890,13 +5923,25 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   }
   // The turn's own principal (a person, a bot, or nobody) before any fallback.
   const turnPrincipal = choice.speaker?.openId ?? baseSender;
+  // A bound bot turn whose caller matched canonical `botActorOwnerBindings`
+  // acts as that verified human owner when explicitly opted in via
+  // `triggerUserAuth.allowBotActorOwner`.
+  const fallbackTurnId = identityTurnId ?? turnId;
+  const botActorOwner = !detachedForUser && !delegated && body.as === undefined
+    ? liveBotActorOwnerForOrigin(ds, liveOrigin)
+    : undefined;
+  if (botActorOwner) {
+    logger.info(botActorOwnerAuditLine({
+      route: 'lark-tool-identity', appId: bot.larkAppId, sessionId: params.sessionId,
+      turnId: fallbackTurnId, owner: botActorOwner,
+    }));
+  }
   // A turn nobody started (a script, a webhook, a schedule without a creator,
   // a bot dispatch the owner signed) acts as the bot owner; a turn with a
   // person keeps that person (core/lark-user-owner-fallback).
-  const fallbackTurnId = identityTurnId ?? turnId;
-  let ownerFallback: { openId: string; reason: OwnerFallbackReason; turnId: string } | undefined = ownerActorFallback && ownerOpenId
+  let ownerFallback: { openId: string; reason: OwnerFallbackReason; turnId: string } | undefined = !botActorOwner && ownerActorFallback && ownerOpenId
     ? { openId: ownerOpenId, reason: 'owner_actor', turnId: fallbackTurnId } : undefined;
-  if (!ownerFallback && ds && liveOrigin && !detachedForUser && !delegated && body.as === undefined
+  if (!botActorOwner && !ownerFallback && ds && liveOrigin && !detachedForUser && !delegated && body.as === undefined
     && (!turnPrincipal || principalIsBot({ trustedCaller: liveOrigin.trustedCaller, principalOpenId: turnPrincipal }))) {
     const decision = await decideOwnerFallback({
       bot, session: ds.session, ownerOpenId,
@@ -5924,7 +5969,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       decision: { use: 'owner', openId: ownerFallback.openId, reason: ownerFallback.reason }, result,
     }));
   };
-  const originSender = ownerFallback?.openId ?? turnPrincipal;
+  const originSender = botActorOwner?.openId ?? ownerFallback?.openId ?? turnPrincipal;
   const sender = delegated?.targetOpenId ?? originSender;
   if (!sender) {
     if (typeof logOriginAuthRefusal === 'function') {
@@ -6031,6 +6076,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     && stableAfterAwait()
     // The switch, the owner or the turn's speakers may have changed meanwhile.
     && ownerFallbackStillHolds(ds, ownerFallback)
+    && (!botActorOwner || liveBotActorOwnerForOrigin(ds, ds?.managedTurnOrigin)?.openId === botActorOwner.openId)
     && (!!detachedForUser || JSON.stringify(getLarkToolDelegation(config.session.dataDir, params.sessionId, identityTurnId ?? turnId)) === JSON.stringify(delegated));
   const refusalIfChanged = () => jsonRes(res, 409, { ok: false, error: 'The current requesting user changed; retry the command' });
   if (!requestingUserStillCurrent()) return refusalIfChanged();
@@ -6183,9 +6229,17 @@ async function handleProviderAuthRequest(
     message: t('provider_auth.refused', { provider: PROVIDER_LABEL[provider as AuthProvider | 'lark-cli'], reason }, loc),
   });
   const origin = ds.managedTurnOrigin;
-  const callerOpenId = origin?.callerOpenId;
+  const originCallerOpenId = origin?.callerOpenId;
+  const botActorOwner = as === undefined ? liveBotActorOwnerForOrigin(ds, origin) : undefined;
+  const callerOpenId = botActorOwner?.openId ?? originCallerOpenId;
   if (!origin?.turnId || !callerOpenId || !isUsableOpenId(callerOpenId)) {
     return jsonRes(res, 403, { ok: false, error: 'current_actor_unverified' });
+  }
+  if (botActorOwner) {
+    logger.info(botActorOwnerAuditLine({
+      route: 'provider-auth-request', appId: ds.larkAppId, sessionId,
+      turnId: origin.identityTurnId ?? origin.turnId, owner: botActorOwner,
+    }));
   }
   const turnId = origin.identityTurnId ?? origin.turnId;
   if (!allowsPersonalIdentityForTurn(turnId, cfg.triggerUserAuth)) {
@@ -6262,7 +6316,8 @@ async function handleProviderAuthRequest(
       if (findActiveBySessionId(sessionId) !== ds || ds.session.status !== 'active' || ds.worker !== worker
         || !worker || worker.killed || worker.connected === false || ds.workerGeneration !== generation
         || !live || live.turnId !== executionTurnId || (live.identityTurnId ?? live.turnId) !== turnId
-        || live.capability !== capability || live.dispatchAttempt !== dispatchAttempt || live.callerOpenId !== callerOpenId
+        || live.capability !== capability || live.dispatchAttempt !== dispatchAttempt || live.callerOpenId !== originCallerOpenId
+        || (!!botActorOwner && liveBotActorOwnerForOrigin(ds, live)?.openId !== botActorOwner.openId)
         || identityStorageModelForDaemonSession(ds) !== 'proven') return false;
       if (as === undefined) return true;
       try {
@@ -6607,8 +6662,12 @@ for (const action of ['auth-request', 'auth-status']) {
     // authorization (core/lark-user-owner-fallback). Decided once per request;
     // requestingUser re-checks it against the live bot and the live turn.
     const fallbackTurnId = origin.identityTurnId ?? origin.turnId;
+    const initialBotActorOwner = body.as === undefined
+      && !getLarkToolDelegation(config.session.dataDir, params.sessionId, fallbackTurnId)
+      ? liveBotActorOwnerForOrigin(ds, origin)
+      : undefined;
     let ownerFallback: { openId: string; reason: OwnerFallbackReason; turnId: string; callerOpenId?: string } | undefined;
-    if (boundTool && body.as === undefined
+    if (boundTool && body.as === undefined && !initialBotActorOwner
       && !getLarkToolDelegation(config.session.dataDir, params.sessionId, fallbackTurnId)) {
       const ownerOpenId = getOwnerOpenId(ds.larkAppId);
       const frozen = { turnId: fallbackTurnId, ...(origin.callerOpenId ? { callerOpenId: origin.callerOpenId } : {}) };
@@ -6638,7 +6697,11 @@ for (const action of ['auth-request', 'auth-status']) {
         && !(ownerFallback?.reason === 'owner_actor' && ownerFallbackLive(liveOrigin))) return undefined;
       const grant = currentLarkToolDelegation(config.session.dataDir, params.sessionId, liveIdentityTurnId);
       if (!grant) {
-        if (body.as === undefined && ownerFallbackLive(liveOrigin)) return ownerFallback!.openId;
+        if (body.as === undefined) {
+          const botActorOwner = liveBotActorOwnerForOrigin(ds, liveOrigin);
+          if (botActorOwner) return botActorOwner.openId;
+          if (ownerFallbackLive(liveOrigin)) return ownerFallback!.openId;
+        }
         // `BOTMUX_AS` names the speaker asked; else the turn principal.
         const principal = liveOrigin.callerOpenId ? { openId: liveOrigin.callerOpenId, turnId: liveIdentityTurnId } : undefined;
         const speaker = chooseTurnSpeaker(principal, speakersOf(liveOrigin), body.as);
@@ -6660,6 +6723,11 @@ for (const action of ['auth-request', 'auth-status']) {
     if (actingAsOwner && action === 'auth-request') {
       logger.info(ownerFallbackAuditLine({ appId: ds.larkAppId, sessionId: params.sessionId, turnId: fallbackTurnId,
         decision: { use: 'owner', openId: ownerFallback!.openId, reason: ownerFallback!.reason }, result: 'auth_request' }));
+    } else if (initialBotActorOwner && callerOpenId === initialBotActorOwner.openId && action === 'auth-request') {
+      logger.info(botActorOwnerAuditLine({
+        route: 'auth-request', appId: ds.larkAppId, sessionId: params.sessionId,
+        turnId: fallbackTurnId, owner: initialBotActorOwner,
+      }));
     }
     const originCallerOpenId = origin.callerOpenId;
     const turnId = origin.turnId;
