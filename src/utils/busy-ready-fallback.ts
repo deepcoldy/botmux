@@ -97,3 +97,49 @@ export class BusyReadyFallbackGate {
 function vetoed(o: BusyProbeObservation): boolean {
   return o.sessionStateBusy || o.transcriptTurnOpen;
 }
+
+export interface FrozenCliEscalationThresholds {
+  cooldownMs: number;
+}
+
+/** A repeated fallback after an unanswered write disproves the stale-glyph hypothesis. */
+export class FrozenCliEscalationTracker {
+  private lastForcedRevision: number | null = null;
+  private unconfirmedWritesAfterForce = 0;
+  private lastEscalatedAt: number | null = null;
+
+  constructor(private readonly thresholds: () => FrozenCliEscalationThresholds = () => ({ cooldownMs: 120_000 })) {}
+
+  observeScreenRevision(screenRevision: number): void {
+    if (this.lastForcedRevision !== null && screenRevision !== this.lastForcedRevision) this.reset();
+  }
+
+  recordForcedReady(screenRevision: number): void {
+    this.lastForcedRevision = screenRevision;
+    this.unconfirmedWritesAfterForce = 0;
+  }
+
+  recordInputWrite(screenRevision: number): void {
+    this.observeScreenRevision(screenRevision);
+    if (this.lastForcedRevision !== null && screenRevision === this.lastForcedRevision) {
+      this.unconfirmedWritesAfterForce += 1;
+    }
+  }
+
+  shouldEscalateOnRepeatedForce(screenRevision: number, now: number): boolean {
+    this.observeScreenRevision(screenRevision);
+    if (this.lastForcedRevision === null || screenRevision !== this.lastForcedRevision
+      || this.unconfirmedWritesAfterForce < 1) return false;
+    if (this.lastEscalatedAt !== null && now - this.lastEscalatedAt < this.thresholds().cooldownMs) return false;
+    this.lastEscalatedAt = now;
+    this.reset();
+    return true;
+  }
+
+  /** A screen recovery clears the episode, but only a new CLI lifetime clears the cooldown. */
+  reset(clearCooldown = false): void {
+    this.lastForcedRevision = null;
+    this.unconfirmedWritesAfterForce = 0;
+    if (clearCooldown) this.lastEscalatedAt = null;
+  }
+}

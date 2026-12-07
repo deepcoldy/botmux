@@ -3361,6 +3361,13 @@ export type WorkerToDaemonBase =
    *  episode's settled cannot release a newer hold within one worker generation. */
   | { type: 'cli_restart_settled'; outcome: 'verified_ready' | 'failed' | 'aborted' | 'superseded'; reason?: string; episode?: number }
   | {
+    type: 'cli_frozen';
+    reason: 'stale_busy_unresponsive';
+    screenRevision: number;
+    turnId?: string;
+    dispatchAttempt?: number;
+  }
+  | {
     type: 'claude_exit';
     code: number | null;
     signal: string | null;

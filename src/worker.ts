@@ -987,7 +987,7 @@ import {
   type TraexNativeContinuationObservation,
 } from './core/traex-native-continuation.js';
 import { busyProbeRegion } from './utils/busy-probe.js';
-import { BusyReadyFallbackGate } from './utils/busy-ready-fallback.js';
+import { BusyReadyFallbackGate, FrozenCliEscalationTracker } from './utils/busy-ready-fallback.js';
 import {
   BusyReadyDeferralTracker,
   BusyReadyLogThrottle,
@@ -2859,7 +2859,7 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
     ? workerSessionEventScope.physicalExitOrigin()
     : msg.type === 'restart_result'
       ? workerSessionEventScope.liveProcessOrigin()
-      : msg.type === 'user_notify' && !isStructuredNoticeProtocolMessage(msg)
+      : msg.type === 'cli_frozen' || (msg.type === 'user_notify' && !isStructuredNoticeProtocolMessage(msg))
         ? workerSessionEventScope.sameProcessAssignedOrigin?.(
             'turnId' in msg ? msg.turnId : undefined,
             'dispatchAttempt' in msg ? msg.dispatchAttempt : undefined,
@@ -2878,7 +2878,8 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
   // Keep its frozen runtime, without claiming execution acceptance.
   // The native conversation ID is also learned before the first input runs;
   // its turnId is display context, not proof that this attempt was accepted.
-  if (msg.type === 'claude_exit' || msg.type === 'local_process_attestation' || msg.type === 'bytedcli_containment' || msg.type === 'cli_session_id') delete context.scope.execution;
+  // Frozen-CLI evidence concerns the physical process even when its last input was never accepted.
+  if (msg.type === 'claude_exit' || msg.type === 'cli_frozen' || msg.type === 'local_process_attestation' || msg.type === 'bytedcli_containment' || msg.type === 'cli_session_id') delete context.scope.execution;
   // Queue observations belong to this worker process, not to a turn or a
   // runtime: they span turns (including admissions not yet bound to the
   // runtime) and runtimes too. Whatever callback publishes one, it reports the
@@ -4243,6 +4244,7 @@ const busyReadyFallbackGate = new BusyReadyFallbackGate(() => ({
   fallbackMs: BUSY_READY_FALLBACK_MS,
   stableScreenMs: BUSY_STABLE_SCREEN_MS,
 }));
+const frozenCliEscalation = new FrozenCliEscalationTracker(() => ({ cooldownMs: 120_000 }));
 let busyPatternIdleProbeTimer: ReturnType<typeof setTimeout> | null = null;
 let cursorIdleProbeConfirmTimer: ReturnType<typeof setTimeout> | null = null;
 /**
@@ -33875,6 +33877,7 @@ function handlePtyDataChunk(data: string): void {
   const colorQueryOnly = lastInitConfig?.cliId === 'traex' && isTerminalColorQueryOnly(data);
   if (!colorQueryOnly) {
     backendScreenRevision += 1;
+    if (typeof frozenCliEscalation !== 'undefined') frozenCliEscalation.observeScreenRevision(backendScreenRevision);
     if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
   }
   lastPtyActivityAtMs = Date.now();
@@ -33989,6 +33992,7 @@ function handlePtyDataChunk(data: string): void {
  */
 async function onBackendScreenResync(snapshot: string): Promise<void> {
   const revision = ++backendScreenRevision;
+  if (typeof frozenCliEscalation !== 'undefined') frozenCliEscalation.observeScreenRevision(backendScreenRevision);
   if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
   const observedScreenBackend = backend;
   const now = Date.now();
@@ -38401,6 +38405,9 @@ async function flushPending(): Promise<void> {
             ? () => deferClaudePtyReadyWhileStarting(start) : undefined);
         }
         resetFinalTransitionRetryBackoff();
+        if (!writeRpcEngine && typeof frozenCliEscalation !== 'undefined') {
+          frozenCliEscalation.recordInputWrite(backendScreenRevision);
+        }
         if (isCodexAppCliId(lastInitConfig?.cliId)) {
           log(
             `Writing Codex App input to PTY (flush): `
@@ -41648,7 +41655,7 @@ function scheduleBusyPatternIdleProbe(source: string): void {
  * Bounded release for a viewport busy marker that outlives the turn it
  * describes. Called only from the busy-pattern re-probe loop after
  * probeBusyPatternIdle() still deferred. Returns true when it forced
- * prompt-ready (and stopped the loop). It never overrides structured
+ * prompt-ready or reported an unresponsive CLI (and stopped the loop). It never overrides structured
  * session-state busy or a transcript that still holds the turn open, and only
  * acts on positive composer evidence while the screen is frozen, so a
  * genuinely working CLI keeps deferring. */
@@ -41707,6 +41714,18 @@ function maybeForceReadyOnStaleBusyMarker(source: string, be: SessionBackend): b
   };
   busyReadyFallbackGate.observe(observation);
   if (!busyReadyFallbackGate.shouldForceReady(observation)) return false;
+  const escalation = typeof frozenCliEscalation !== 'undefined' ? frozenCliEscalation : undefined;
+  if (escalation?.shouldEscalateOnRepeatedForce(backendScreenRevision, observation.now)) {
+    log(`${source}: CLI remained frozen at screenRevision=${backendScreenRevision} after input write(s) `
+      + 'and repeated stale-busy fallback; reporting cli_frozen');
+    busyReadyFallbackGate.reset();
+    if (typeof send === 'function') send({
+      type: 'cli_frozen', reason: 'stale_busy_unresponsive', screenRevision: backendScreenRevision,
+      turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt,
+    });
+    return true;
+  }
+  escalation?.recordForcedReady(backendScreenRevision);
   log(`${source}: busy marker lingered past the bounded fallback window with the composer visible `
     + 'and the screen frozen; releasing prompt ready');
   busyReadyFallbackGate.reset();
@@ -41714,7 +41733,10 @@ function maybeForceReadyOnStaleBusyMarker(source: string, be: SessionBackend): b
   // The bounded fallback only fires on positive composer evidence; if an
   // input-safety gate still refuses, keep the probe chain alive and preserve
   // the "taken over" return contract for the tick / timeout callers.
-  if (!isPromptReady && busyReadyDeferral.active) scheduleBusyPatternIdleProbe(source);
+  if (!isPromptReady) {
+    escalation?.reset();
+    if (busyReadyDeferral.active) scheduleBusyPatternIdleProbe(source);
+  }
   return true;
 }
 
@@ -42070,6 +42092,7 @@ async function spawnCliBody(
   });
   if (proxyError) throw new Error(proxyError + FROZEN_NETWORK_POLICY_HINT);
   const spawnGeneration = ++cliSpawnGeneration;
+  if (typeof frozenCliEscalation !== 'undefined') frozenCliEscalation.reset(true);
   cursorSpawnDiscovery = undefined;
   bytedcliColdSandboxGeneration = undefined;
   localProtectedMcpContainmentActiveCapabilityIds = [];
@@ -51544,6 +51567,7 @@ function killCli(opts: {
   stopBusyPatternIdleProbe();
   cancelTurnTerminalReadyRecovery();
   busyReadyDeferral.reset();
+  if (typeof frozenCliEscalation !== 'undefined') frozenCliEscalation.reset(true);
   stopStructuredStartGraceRecheck();
   stopSpawnArgvTurnStartFailOpen();
   spawnArgvTurnStartBusyScanTail = '';

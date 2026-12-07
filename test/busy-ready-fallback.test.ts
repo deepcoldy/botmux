@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { BusyReadyFallbackGate, type BusyProbeObservation } from '../src/utils/busy-ready-fallback.js';
+import { BusyReadyFallbackGate, FrozenCliEscalationTracker, type BusyProbeObservation } from '../src/utils/busy-ready-fallback.js';
 
 const FALLBACK_MS = 1000;
 const STABLE_MS = 400;
@@ -128,5 +128,105 @@ describe('BusyReadyFallbackGate', () => {
     gate.observe(obs(5000, 9));
     expect(gate.shouldForceReady(obs(5000 + FALLBACK_MS - 1, 9))).toBe(false);
     expect(gate.shouldForceReady(obs(5000 + FALLBACK_MS, 9))).toBe(true);
+  });
+});
+
+describe('FrozenCliEscalationTracker', () => {
+  const cooldownMs = 1_000;
+  const makeTracker = () => new FrozenCliEscalationTracker(() => ({ cooldownMs }));
+
+  it('does not escalate the first forced-ready or writes without a prior force', () => {
+    const tracker = makeTracker();
+    tracker.recordInputWrite(7);
+    expect(tracker.shouldEscalateOnRepeatedForce(7, 0)).toBe(false);
+    tracker.recordForcedReady(7);
+    expect(tracker.shouldEscalateOnRepeatedForce(7, 0)).toBe(false);
+  });
+
+  it('escalates a repeated force after input writes on the same frozen revision and consumes the episode', () => {
+    const tracker = makeTracker();
+    tracker.recordForcedReady(7);
+    tracker.recordInputWrite(7);
+    tracker.recordInputWrite(7);
+    expect(tracker.shouldEscalateOnRepeatedForce(7, 0)).toBe(true);
+    expect(tracker.shouldEscalateOnRepeatedForce(7, cooldownMs)).toBe(false);
+  });
+
+  it.each(['observe', 'write', 'force'])('clears unanswered-write evidence when a new revision is seen via %s', method => {
+    const tracker = makeTracker();
+    tracker.recordForcedReady(7);
+    tracker.recordInputWrite(7);
+    if (method === 'observe') tracker.observeScreenRevision(8);
+    if (method === 'write') tracker.recordInputWrite(8);
+    if (method === 'force') expect(tracker.shouldEscalateOnRepeatedForce(8, 0)).toBe(false);
+    expect(tracker.shouldEscalateOnRepeatedForce(7, 0)).toBe(false);
+    tracker.recordForcedReady(8);
+    expect(tracker.shouldEscalateOnRepeatedForce(8, 0)).toBe(false);
+    tracker.recordInputWrite(8);
+    expect(tracker.shouldEscalateOnRepeatedForce(8, 0)).toBe(true);
+  });
+
+  it('blocks repeated escalation before the cooldown boundary and permits it at the boundary', () => {
+    const tracker = makeTracker();
+    tracker.recordForcedReady(7);
+    tracker.recordInputWrite(7);
+    expect(tracker.shouldEscalateOnRepeatedForce(7, 0)).toBe(true);
+    tracker.recordForcedReady(7);
+    tracker.recordInputWrite(7);
+    expect(tracker.shouldEscalateOnRepeatedForce(7, cooldownMs - 1)).toBe(false);
+    expect(tracker.shouldEscalateOnRepeatedForce(7, cooldownMs)).toBe(true);
+  });
+
+  it('does not escalate consecutive forced-ready events without a new input write', () => {
+    const tracker = makeTracker();
+    tracker.recordForcedReady(7);
+    expect(tracker.shouldEscalateOnRepeatedForce(7, 0)).toBe(false);
+    tracker.recordForcedReady(7);
+    expect(tracker.shouldEscalateOnRepeatedForce(7, cooldownMs)).toBe(false);
+  });
+
+  it('starts a fresh unanswered-write episode on every forced-ready', () => {
+    const tracker = makeTracker();
+    tracker.recordForcedReady(7);
+    tracker.recordInputWrite(7);
+    tracker.recordForcedReady(7);
+    expect(tracker.shouldEscalateOnRepeatedForce(7, 0)).toBe(false);
+  });
+
+  it('preserves the cooldown across reset and screen recovery', () => {
+    const tracker = makeTracker();
+    tracker.recordForcedReady(7);
+    tracker.recordInputWrite(7);
+    expect(tracker.shouldEscalateOnRepeatedForce(7, 0)).toBe(true);
+    tracker.reset();
+    tracker.recordForcedReady(7);
+    tracker.recordInputWrite(7);
+    tracker.observeScreenRevision(8);
+    tracker.recordForcedReady(8);
+    tracker.recordInputWrite(8);
+    expect(tracker.shouldEscalateOnRepeatedForce(8, cooldownMs - 1)).toBe(false);
+    expect(tracker.shouldEscalateOnRepeatedForce(8, cooldownMs)).toBe(true);
+  });
+
+  it('reset clears the unanswered-write episode', () => {
+    const tracker = makeTracker();
+    tracker.recordForcedReady(7);
+    tracker.recordInputWrite(7);
+    tracker.reset();
+    expect(tracker.shouldEscalateOnRepeatedForce(7, 0)).toBe(false);
+  });
+
+  it('reset(true) clears both the cooldown and unanswered-write episode for a respawn', () => {
+    const tracker = makeTracker();
+    tracker.recordForcedReady(7);
+    tracker.recordInputWrite(7);
+    expect(tracker.shouldEscalateOnRepeatedForce(7, 0)).toBe(true);
+    tracker.recordForcedReady(7);
+    tracker.recordInputWrite(7);
+    tracker.reset(true);
+    expect(tracker.shouldEscalateOnRepeatedForce(7, 1)).toBe(false);
+    tracker.recordForcedReady(7);
+    tracker.recordInputWrite(7);
+    expect(tracker.shouldEscalateOnRepeatedForce(7, 1)).toBe(true);
   });
 });
