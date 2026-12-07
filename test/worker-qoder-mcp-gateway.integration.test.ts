@@ -658,6 +658,7 @@ worker.send({
 
 const deadline = Date.now() + 60_000;
 while (Date.now() < deadline && !existsSync(join(outbox, 'capture.json'))) {
+  if (worker.exitCode !== null || worker.signalCode !== null) break;
   await new Promise(r => setTimeout(r, 50));
 }
 const capture = existsSync(join(outbox, 'capture.json'))

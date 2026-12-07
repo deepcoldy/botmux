@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { killProcessTree } from './helpers/process-tree.js';
 import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
 import { ProgramStatusFramingStream, type ProgramStatusEvent } from '../src/utils/program-status-parser.js';
 
@@ -351,13 +352,38 @@ const children: ChildProcessWithoutNullStreams[] = [];
 const servers: Server[] = [];
 const quote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
 
+async function terminateChild(child: ChildProcessWithoutNullStreams, graceMs = 5_000): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const closed = new Promise<void>(r => child.once('close', () => r()));
+  child.kill('SIGTERM');
+  let escalated = false;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  let hardTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    killTimer = setTimeout(() => {
+      escalated = true;
+      void killProcessTree(child);
+    }, graceMs);
+    killTimer.unref?.();
+    await Promise.race([
+      closed,
+      new Promise<void>(r => {
+        hardTimer = setTimeout(r, graceMs + 3_000);
+        hardTimer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (killTimer) clearTimeout(killTimer);
+    if (hardTimer) clearTimeout(hardTimer);
+  }
+  if (!escalated && child.exitCode === null && child.signalCode === null) {
+    await killProcessTree(child);
+  }
+}
+
 afterEach(async () => {
   for (const child of children.splice(0)) {
-    if (child.exitCode === null && child.signalCode === null) {
-      const closed = new Promise<void>(r => child.once('close', () => r()));
-      child.kill('SIGTERM');
-      await closed;
-    }
+    await terminateChild(child);
   }
   for (const server of servers.splice(0)) {
     const closed = new Promise<void>(r => server.close(() => r()));
