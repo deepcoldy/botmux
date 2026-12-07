@@ -25,6 +25,8 @@ export interface SessionLastTurn {
   detail?: string;
   /** 这个时刻及之前的会话活动是维护性输入（自动压缩），不算新一轮，结果仍代表现状。 */
   heldThrough?: number;
+  /** Exact retry that produced this result; absent on legacy rows. */
+  dispatchAttempt?: number;
 }
 
 /** no_output 的错误码：本轮用 `botmux send --attention` 报了阻碍，还没有本轮的结果回执。 */
@@ -59,6 +61,7 @@ export interface SessionTaskFacts {
   busySinceAt?: unknown;
   lastMessageAt?: unknown;
   lastTurn?: unknown;
+  turnDeliveryBlocks?: unknown;
   openTodos?: unknown;
   /** Dashboard 内存诊断标记：本次启动恢复该会话失败（仅 dashboard 行携带）。 */
   restoreFailed?: unknown;
@@ -91,10 +94,12 @@ export function normalizeLastTurn(raw: unknown): SessionLastTurn | undefined {
     ? normalizePreStartDiagnosticDetail(r.detail) : undefined;
   const heldThrough = finiteMs(r.heldThrough);
   const startedAt = finiteMs(r.startedAt);
+  const dispatchAttempt = finiteMs(r.dispatchAttempt);
   return {
     turnId,
     outcome: r.outcome as TurnOutcome,
     at,
+    ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
     ...(startedAt !== undefined && startedAt <= at ? { startedAt } : {}),
     ...(summary ? { summary: summary.slice(0, TURN_SUMMARY_MAX_CHARS) } : {}),
     ...(errorCode ? { errorCode } : {}),
@@ -123,6 +128,67 @@ function attentionOf(input: FactsInput): { reason?: string; at?: number; agent: 
   if (!a || typeof a !== 'object') return undefined;
   const r = a as Record<string, unknown>;
   return { reason: text(r.reason), at: finiteMs(r.at), agent: r.source === 'agent' };
+}
+
+interface DeliveryBlockFact {
+  turnId: string;
+  at: number;
+  dispatchAttempt?: number;
+  reason?: string;
+  resolvedBy?: string;
+}
+
+function deliveryBlockFacts(input: FactsInput): DeliveryBlockFact[] {
+  const raw = (input as SessionTaskFacts).turnDeliveryBlocks;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+  const out: DeliveryBlockFact[] = [];
+  for (const [turnId, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!value || typeof value !== 'object') continue;
+    const record = value as Record<string, unknown>;
+    const at = finiteMs(record.at);
+    const dispatchAttempt = finiteMs(record.dispatchAttempt);
+    if (!turnId || at === undefined) continue;
+    out.push({
+      turnId, at,
+      ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+      ...(text(record.reason) ? { reason: text(record.reason) } : {}),
+      ...(text(record.resolvedBy) ? { resolvedBy: text(record.resolvedBy) } : {}),
+    });
+  }
+  return out;
+}
+
+/** An unresolved block is the durable counterpart of the in-memory agent hand.
+ * Newer input, a newer busy stretch, or another turn's later result supersedes
+ * it; the block's own terminal result deliberately does not. */
+function blockingDeliveryBlock(input: FactsInput, busy: boolean, now: number): DeliveryBlockFact | undefined {
+  const facts = input as SessionTaskFacts;
+  const status = String(facts.status ?? '');
+  const turn = normalizeLastTurn(facts.lastTurn);
+  const lastMessageAt = finiteMs(facts.lastMessageAt) ?? 0;
+  const maintainedThrough = turn?.heldThrough ?? 0;
+  const activityAt = lastMessageAt <= maintainedThrough ? 0 : lastMessageAt;
+  const busySince = busy ? finiteMs(facts.busySinceAt) ?? 0 : 0;
+  let latest: DeliveryBlockFact | undefined;
+  for (const block of deliveryBlockFacts(input)) {
+    if (block.resolvedBy) continue;
+    if (status === 'dormant' && now - block.at >= RECENT_TURN_WINDOW_MS) continue;
+    if (activityAt > block.at) continue;
+    if (turn?.turnId === block.turnId && turn.dispatchAttempt !== undefined
+      && block.dispatchAttempt !== undefined && turn.dispatchAttempt > block.dispatchAttempt) continue;
+    if (turn && turn.turnId !== block.turnId
+      && Math.max(turn.at, turn.startedAt ?? 0) > block.at) continue;
+    if (busySince > block.at && turn?.turnId !== block.turnId) continue;
+    if (!latest || block.at > latest.at) latest = block;
+  }
+  return latest;
+}
+
+/** Shared by cleanup/maintenance admission so a restored persistent hand has
+ * the same protection as the process-local agentAttention field. */
+export function hasBlockingTurnDeliveryBlock(input: FactsInput, now: number = Date.now()): boolean {
+  const status = String((input as SessionTaskFacts).status ?? '');
+  return !!blockingDeliveryBlock(input, BUSY_RUNTIME_STATUSES.has(status), now);
 }
 
 /**
@@ -166,6 +232,14 @@ export function deriveSessionTaskStatus(input: FactsInput, now: number = Date.no
   const busy = BUSY_RUNTIME_STATUSES.has(status);
   const attention = blockingAttention(facts, busy);
   if (attention?.agent) return needsYou('attention', attention.reason, attention.at);
+  const deliveryBlock = blockingDeliveryBlock(facts, busy, now);
+  const deliveryBlockTurn = currentLastTurn(facts);
+  const alreadyProjected = !!deliveryBlock && !!deliveryBlockTurn
+    && deliveryBlockTurn.turnId === deliveryBlock.turnId
+    && deliveryBlockTurn.outcome === 'no_output' && deliveryBlockTurn.errorCode === TASK_BLOCKED_ERROR_CODE;
+  if (deliveryBlock && !alreadyProjected) {
+    return needsYou('attention', deliveryBlock.reason ?? TASK_BLOCKED_ERROR_CODE, deliveryBlock.at);
+  }
   if (facts.tuiPromptActive) return needsYou('tui_prompt');
   if (facts.pendingRepo) return needsYou('pending_repo');
   if (status === 'limited') return needsYou('limited');
@@ -184,7 +258,10 @@ export function deriveSessionTaskStatus(input: FactsInput, now: number = Date.no
   const staleDormant = status === 'dormant' && turn !== undefined && now - turn.at >= RECENT_TURN_WINDOW_MS;
   if (turn?.outcome === 'interrupted' && !staleDormant) return needsYou('interrupted', turn.detail ?? turn.errorCode, turn.at);
   // 举手那一轮的阻碍落了盘：daemon 重启丢了内存里的举手，也还是「需要你」。
-  if (turn?.outcome === 'no_output' && turn.errorCode === TASK_BLOCKED_ERROR_CODE && !staleDormant) {
+  if (turn?.outcome === 'no_output' && turn.errorCode === TASK_BLOCKED_ERROR_CODE && !staleDormant
+    && !deliveryBlockFacts(facts).some(block => block.turnId === turn.turnId && block.resolvedBy
+      && (block.dispatchAttempt === undefined || turn.dispatchAttempt === undefined
+        || block.dispatchAttempt === turn.dispatchAttempt))) {
     return needsYou('interrupted', turn.errorCode, turn.at);
   }
   if (turn?.outcome === 'delivered') {
@@ -223,12 +300,14 @@ export function taskStatusChangedAt(input: FactsInput): number {
   const attention = attentionOf(facts);
   const turn = normalizeLastTurn(facts.lastTurn);
   const lastMessageAt = finiteMs(facts.lastMessageAt) ?? 0;
+  const deliveryBlockAt = Math.max(0, ...deliveryBlockFacts(facts).filter(block => !block.resolvedBy).map(block => block.at));
   return Math.max(
     0,
     lastMessageAt > (turn?.heldThrough ?? 0) ? lastMessageAt : 0,
     finiteMs(facts.busySinceAt) ?? 0,
     turn?.at ?? 0,
     attention?.at ?? 0,
+    deliveryBlockAt,
   );
 }
 

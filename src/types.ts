@@ -1008,10 +1008,16 @@ export interface Session {
     /** When the blocker was sent. */
     at: number;
     messageId?: string;
+    /** Exact retry that reported the blocker; absent on legacy rows. */
+    dispatchAttempt?: number;
+    /** Human-readable reason retained for the restored needs-you projection. */
+    reason?: string;
     terminalStatus?: 'completed' | 'failed' | 'cancelled' | 'ambiguous';
-    /** The auxiliary result message that resolved it. */
+    /** The auxiliary result message, or a human inbound message, that resolved it. */
     resolvedBy?: string;
     resolvedAt?: number;
+    /** Human acknowledgement clears the hand but is not task-result evidence. */
+    resolvedByHuman?: true;
     resultSummary?: string;
   }>;
   closedAt?: string;

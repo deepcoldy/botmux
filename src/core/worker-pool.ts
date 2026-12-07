@@ -35753,7 +35753,7 @@ function setupWorkerHandlers(
         }
         if (msg.taskDelivery && msg.deliveryKind === 'current_session_send') {
           noteExplicitTaskReceipt(ds, msg);
-          clearResolvedTurnAttention(ds, msg.turnId);
+          clearResolvedTurnAttention(ds, msg.turnId, msg.dispatchAttempt);
         }
         if (ownsLifecycleMutation() && msg.messageId) cliNotices.reply(msg.turnId, msg.responseKind === 'final');
         if (msg.messageId && msg.terminalCarrier) {
@@ -37465,16 +37465,17 @@ function setupWorkerHandlers(
             onClassified: outcome => { delivered = outcome === 'delivered'; },
             isFinalDelivered: answered,
             ...(absorbedLinkEligible() && absorbedHost ? { fallbackTurnId: absorbedHost.hostTurnId } : {}),
-          }).then(async () => {
+          }).then(async (settled) => {
+            clearSupersededAttemptAttention(ds, settled);
             // The turn-end marker catch-up may have resolved this turn's blocker.
-            clearResolvedTurnAttention(ds, msg.turnId);
+            clearResolvedTurnAttention(ds, msg.turnId, msg.dispatchAttempt);
             if (!usesOutcomeBasedTurnReactions(ds)) return;
             // The persistent delivery owner may still be reconciling a provider
             // effect. Keep the original ack until it can report an actual result.
             // A blocked turn's reply was the blocker itself: nothing is left to
             // reconcile, so take the ack down without claiming success.
             if (requiresReply && msg.status === 'completed' && !delivered && !requiredReplyMissing
-              && !isTurnBlocked(ds, msg.turnId)) return;
+              && !isTurnBlocked(ds, msg.turnId, msg.dispatchAttempt)) return;
             await finishTurnReactions(ds, {
               turnId: msg.turnId,
               delivered,
@@ -40550,10 +40551,27 @@ function usesOutcomeBasedTurnReactions(ds: DaemonSession): boolean {
     && !isSharedAdoptSession(ds) && !ds.session.workflowNode && !ds.session.vcMeetingReceiver;
 }
 
+/** A newer retry that really delivered supersedes the same turn's older hand. */
+function clearSupersededAttemptAttention(
+  ds: DaemonSession,
+  settled: { turnId: string; outcome: string; dispatchAttempt?: number } | undefined,
+): void {
+  const hand = ds.agentAttention;
+  if (settled?.outcome !== 'delivered' || settled.dispatchAttempt === undefined
+    || hand?.source !== 'agent' || hand.turnId !== settled.turnId
+    || hand.dispatchAttempt === undefined || hand.dispatchAttempt >= settled.dispatchAttempt) return;
+  ds.agentAttention = undefined;
+  publishAttentionPatch(ds);
+}
+
 /** A turn whose blocker a later result resolved takes its own raised hand down. */
-function clearResolvedTurnAttention(ds: DaemonSession, turnId: string): void {
-  if (!ds.session.turnDeliveryBlocks?.[turnId]?.resolvedBy
-    || ds.agentAttention?.source !== 'agent' || ds.agentAttention.turnId !== turnId) return;
+function clearResolvedTurnAttention(ds: DaemonSession, turnId: string, dispatchAttempt?: number): void {
+  const block = ds.session.turnDeliveryBlocks?.[turnId];
+  if (!block?.resolvedBy || block.resolvedByHuman === true
+    || (block.dispatchAttempt !== undefined && dispatchAttempt !== undefined && block.dispatchAttempt !== dispatchAttempt)
+    || ds.agentAttention?.source !== 'agent' || ds.agentAttention.turnId !== turnId
+    || (ds.agentAttention.dispatchAttempt !== undefined && dispatchAttempt !== undefined
+      && ds.agentAttention.dispatchAttempt !== dispatchAttempt)) return;
   ds.agentAttention = undefined;
   publishAttentionPatch(ds);
 }

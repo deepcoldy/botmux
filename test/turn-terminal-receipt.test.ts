@@ -146,6 +146,7 @@ import { controllerForSession } from '../src/core/session-controller.js';
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { getSession } from '../src/services/session-store.js';
+import { noteHumanTurnBlockResolved } from '../src/core/turn-outcome.js';
 const readOrigin = vi.mocked(readImDeliveryRecoveryOrigin);
 const readEvidence = vi.mocked(readImDeliveryRecoveryEvidence);
 const selectSummary = vi.mocked(generateDeliveryRecoverySummary);
@@ -1300,6 +1301,95 @@ describe('independent turn terminal receipt', () => {
       await observed(newTurn, 'om_new_result', 'result', 'auxiliary', at + 5);
       expect(ds.agentAttention).toBeUndefined();
       expect(ds.session.turnDeliveryBlocks?.[newTurn]).toMatchObject({ resolvedBy: 'om_new_result' });
+    } finally {
+      vi.mocked(getSession).mockReturnValue(undefined);
+    }
+  });
+
+  it('human acknowledgement does not make a late blocked-turn final delivered', async () => {
+    vi.mocked(getSession).mockReturnValue({ status: 'active' } as any);
+    try {
+      const ds = makeDs();
+      const turnId = 'om_human_then_late_final';
+      bindLarkTurn(ds, turnId);
+      __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+      const at = Date.now() - 2_000;
+      await deliver(ds, {
+        type: 'explicit_reply_observed', turnId, messageId: 'om_block', dispatchAttempt: 1,
+        sentAtMs: at, responseKind: 'final', deliveryKind: 'current_session_send',
+        taskDelivery: 'blocked', previewText: '仍缺权限',
+      });
+      await deliver(ds, terminalMsg(turnId, { dispatchAttempt: 1 }));
+      await vi.waitFor(() => expect(ds.session.lastTurn).toMatchObject({
+        turnId, dispatchAttempt: 1, outcome: 'no_output', errorCode: 'task_blocked',
+      }));
+      expect(noteHumanTurnBlockResolved(ds, 'om_human', at + 1_000, turnId)).toBe(true);
+      await deliver(ds, {
+        type: 'explicit_reply_observed', turnId, messageId: 'om_late_final', dispatchAttempt: 1,
+        responseKind: 'final', terminalCarrier: 'standard_reply_card',
+      });
+      expect(ds.session.turnDeliveryBlocks?.[turnId]).toMatchObject({ resolvedByHuman: true });
+      expect(ds.session.lastTurn?.outcome).toBe('no_output');
+    } finally {
+      vi.mocked(getSession).mockReturnValue(undefined);
+    }
+  });
+
+  it('does not clear a newer attempt hand when an older attempt result resolves', async () => {
+    vi.mocked(getSession).mockReturnValue({ status: 'active' } as any);
+    try {
+      const ds = makeDs();
+      const turnId = 'om_turn_attempt_hand';
+      bindLarkTurn(ds, turnId);
+      __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+      const at = Date.now() - 2_000;
+      const observed = (messageId: string, taskDelivery: 'blocked' | 'result', dispatchAttempt: number, sentAtMs: number) => deliver(ds, {
+        type: 'explicit_reply_observed', turnId, messageId, dispatchAttempt, sentAtMs,
+        responseKind: taskDelivery === 'blocked' ? 'final' : 'auxiliary', deliveryKind: 'current_session_send',
+        taskDelivery, previewText: taskDelivery === 'blocked' ? '新 attempt 仍缺权限' : '权限已补',
+      });
+      await observed('om_block_1', 'blocked', 1, at);
+      await observed('om_result_1', 'result', 1, at + 1);
+      await observed('om_block_2', 'blocked', 2, at + 2);
+      ds.agentAttention = {
+        kind: 'blocked', reason: '新 attempt 仍缺权限', at: at + 2,
+        source: 'agent', turnId, dispatchAttempt: 2,
+      };
+      await observed('om_result_1_replay', 'result', 1, at + 3);
+      expect(ds.agentAttention).toMatchObject({ turnId, dispatchAttempt: 2 });
+      await observed('om_result_2', 'result', 2, at + 4);
+      expect(ds.agentAttention).toBeUndefined();
+    } finally {
+      vi.mocked(getSession).mockReturnValue(undefined);
+    }
+  });
+
+  it('a delivered newer attempt clears the same turn older live hand', async () => {
+    vi.mocked(getSession).mockReturnValue({ status: 'active' } as any);
+    try {
+      const ds = makeDs();
+      const turnId = 'om_turn_attempt_delivered';
+      bindLarkTurn(ds, turnId);
+      await new TurnSendLedger(dataDir).execute(
+        { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId, dispatchAttempt: 2 },
+        'final', 'new attempt answer', async () => 'om_final_attempt_2',
+      );
+      __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+      await deliver(ds, {
+        type: 'explicit_reply_observed', turnId, messageId: 'om_block_attempt_1', dispatchAttempt: 1,
+        responseKind: 'final', deliveryKind: 'current_session_send', taskDelivery: 'blocked', sentAtMs: Date.now(),
+      });
+      ds.agentAttention = {
+        kind: 'blocked', reason: '旧 attempt 缺权限', at: Date.now(), source: 'agent', turnId, dispatchAttempt: 1,
+      };
+      await deliver(ds, {
+        type: 'explicit_reply_observed', turnId, messageId: 'om_final_attempt_2', dispatchAttempt: 2,
+        responseKind: 'final', deliveryKind: 'current_session_send', terminalCarrier: 'standard_reply_card',
+      });
+      await deliver(ds, terminalMsg(turnId, { dispatchAttempt: 2 }));
+      await settle(ds);
+      await vi.waitFor(() => expect(ds.session.lastTurn).toMatchObject({ dispatchAttempt: 2, outcome: 'delivered' }));
+      expect(ds.agentAttention).toBeUndefined();
     } finally {
       vi.mocked(getSession).mockReturnValue(undefined);
     }

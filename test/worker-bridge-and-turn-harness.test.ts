@@ -357,7 +357,6 @@ describe('worker explicit reply evidence forwarding', () => {
       deliveryKind: 'current_session_send', responseKind: 'auxiliary', taskDelivery: 'result',
       previewText: '权限已补，迁移跑完', contentLength: 10,
     };
-    // A marker borrowed from another turn must not carry task meaning onto this wire.
     const borrowed: BridgeSendMarker = {
       sentAtMs: 1500, sessionId: 'sid', turnId: 'om_other_turn', messageId: 'om_other_block',
       deliveryKind: 'current_session_send', responseKind: 'progress', taskDelivery: 'blocked',
@@ -377,6 +376,25 @@ describe('worker explicit reply evidence forwarding', () => {
     expect(sent[2]).not.toHaveProperty('taskDelivery');
     expect(sent[2]).not.toHaveProperty('sentAtMs');
     expect(sent[2]).not.toHaveProperty('previewText');
+  });
+
+  it('does not forward task delivery from an older attempt of the same turn', () => {
+    const sent: any[] = [];
+    const notify = loadWorkerFunction<(turnId: string, markers: readonly BridgeSendMarker[], resultDispatchAttempt?: number) => void>(
+      'notifyExplicitRepliesObserved', { send: (message: unknown) => { sent.push(message); } },
+    );
+    const marker = (dispatchAttempt: number | undefined, messageId: string): BridgeSendMarker => ({
+      sentAtMs: 1000, sessionId: 'sid', turnId: 'om_turn', messageId, dispatchAttempt,
+      deliveryKind: 'current_session_send', responseKind: 'progress', taskDelivery: 'blocked',
+      previewText: '缺权限', contentLength: 3,
+    });
+    notify('om_turn', [marker(2, 'om_current'), marker(1, 'om_old'), marker(undefined, 'om_legacy')], 2);
+    expect(sent[0]).toMatchObject({ messageId: 'om_current', dispatchAttempt: 2, taskDelivery: 'blocked' });
+    expect(sent[1]).toMatchObject({ messageId: 'om_old', dispatchAttempt: 2 });
+    expect(sent[1]).not.toHaveProperty('taskDelivery');
+    expect(sent[1]).not.toHaveProperty('previewText');
+    // Legacy evidence without an attempt remains compatible with the observer.
+    expect(sent[2]).toMatchObject({ messageId: 'om_legacy', dispatchAttempt: 2, taskDelivery: 'blocked' });
   });
 });
 

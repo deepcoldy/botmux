@@ -1527,7 +1527,7 @@ export interface DaemonSession {
    *  the agent's own raise; daemon-raised failure notices leave it unset.
    *  `turnId`: the turn that raised it; a later auxiliary result of that turn
    *  also clears it. */
-  agentAttention?: { kind: string; reason: string; at: number; source?: 'agent'; turnId?: string };
+  agentAttention?: { kind: string; reason: string; at: number; source?: 'agent'; turnId?: string; dispatchAttempt?: number };
   /** Start of the current busy stretch (edge into starting/working/analyzing/
    *  active). A prompt-cache keep-alive's own busy period is not stamped. */
   busySinceAt?: number;

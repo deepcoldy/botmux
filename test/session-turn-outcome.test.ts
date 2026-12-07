@@ -40,9 +40,12 @@ import {
   noteDiagnosticFinal,
   noteExplicitTaskReceipt,
   noteFinalOutputReceipt,
+  noteHumanTurnBlockResolved,
   noteFinalReplyText,
   noteLateFinalReply,
   noteTurnBlocked,
+  noteTurnBlockedAndSettle,
+  recoverTurnDeliveryBlocksFromMarkers,
   noteTurnStarted,
   NO_TRANSCRIPT_START_ERROR_CODE,
   readFinalSendPreview,
@@ -57,6 +60,8 @@ import type { DaemonSession } from '../src/core/types.js';
 import { onSessionTaskEvent, type SessionTaskEvent } from '../src/core/session-task-events.js';
 import { markPassthroughActivity, publishAttentionPatch } from '../src/core/session-activity.js';
 import { activeManualColumn, deriveKanbanColumn } from '../src/dashboard/web/kanban-model.js';
+import { Aggregator } from '../src/dashboard/aggregator.js';
+import { bulkDashboardRowOptions, composeRowFromPersistedActive } from '../src/core/dashboard-rows.js';
 
 const dataDir = mkdtempSync(join(tmpdir(), 'turn-outcome-'));
 afterAll(() => rmSync(dataDir, { recursive: true, force: true }));
@@ -513,6 +518,58 @@ describe('noteLateFinalReply', () => {
     const ds = makeDs('s-late-restart', { lastTurn: { turnId: 't1', outcome: 'no_output', at: clock - 10 } });
     expect(noteLateFinalReply(ds, 't1', { now, dataDir })).toBeUndefined();
   });
+
+  it('a host late final upgrades its absorbed member without comparing their attempts', async () => {
+    const ds = makeDs('s-late-merged-host');
+    noteTurnStarted(ds, 'host', clock - 100);
+    noteTurnStarted(ds, 'member', clock - 50);
+    recordTurnAbsorption(ds, 'member', 'host', 1);
+    await recordTurnOutcome(ds, { turnId: 'host', dispatchAttempt: 1, status: 'completed' }, {
+      recoveryHandled: false, isFinalDelivered: () => false, now, dataDir,
+    });
+    await recordTurnOutcome(ds, { turnId: 'member', dispatchAttempt: 2, status: 'completed' }, {
+      recoveryHandled: false, isFinalDelivered: () => false, fallbackTurnId: 'host', now, dataDir,
+    });
+    expect(ds.session.lastTurn).toMatchObject({ turnId: 'member', dispatchAttempt: 2, outcome: 'no_output' });
+    noteFinalReplyText(ds, 'host', '合并轮的迟到答案');
+    expect(noteLateFinalReply(ds, 'host', {
+      now, dataDir, exactAttempt: { dispatchAttempt: 1 },
+    })).toMatchObject({ turnId: 'member', dispatchAttempt: 2, outcome: 'delivered', summary: '合并轮的迟到答案' });
+  });
+
+  it('a host late final cannot bypass the target member human acknowledgement', async () => {
+    const ds = makeDs('s-late-merged-human');
+    noteTurnStarted(ds, 'host', clock - 100);
+    noteTurnStarted(ds, 'member', clock - 50);
+    recordTurnAbsorption(ds, 'member', 'host', 1);
+    await recordTurnOutcome(ds, { turnId: 'host', dispatchAttempt: 1, status: 'completed' }, {
+      recoveryHandled: false, isFinalDelivered: () => false, now, dataDir,
+    });
+    expect(noteTurnBlocked(ds, 'member', 'om_member_block', clock - 10, { dispatchAttempt: 2 })).toBe(true);
+    await recordTurnOutcome(ds, { turnId: 'member', dispatchAttempt: 2, status: 'completed' }, {
+      recoveryHandled: false, isFinalDelivered: () => false, fallbackTurnId: 'host', now, dataDir,
+    });
+    expect(noteHumanTurnBlockResolved(ds, 'om_human', clock + 10, 'member')).toBe(true);
+    noteFinalReplyText(ds, 'host', 'late ordinary host final');
+    expect(noteLateFinalReply(ds, 'host', {
+      now, dataDir, exactAttempt: { dispatchAttempt: 1 },
+    })).toBeUndefined();
+    expect(ds.session.lastTurn).toMatchObject({ turnId: 'member', outcome: 'no_output' });
+    expect(ds.session.turnDeliveryBlocks?.member).toMatchObject({ resolvedByHuman: true });
+  });
+
+  it('an absorbed member reads the host final summary with the host attempt', async () => {
+    const ds = makeDs('s-late-merged-summary');
+    recordTurnAbsorption(ds, 'member', 'host', 1);
+    mkdirSync(join(dataDir, 'turn-sends'), { recursive: true });
+    writeFileSync(join(dataDir, 'turn-sends', `${ds.session.sessionId}.jsonl`), `${JSON.stringify({
+      turnId: 'host', dispatchAttempt: 1, messageId: 'om_host_final', sentAtMs: clock - 10,
+      responseKind: 'final', previewText: '合并轮最终答案',
+    })}\n`);
+    expect(await recordTurnOutcome(ds, { turnId: 'member', dispatchAttempt: 2, status: 'completed' }, {
+      recoveryHandled: false, isFinalDelivered: () => true, fallbackTurnId: 'host', now, dataDir,
+    })).toMatchObject({ outcome: 'delivered', summary: '合并轮最终答案' });
+  });
 });
 
 describe('task blockers (botmux send --attention)', () => {
@@ -619,8 +676,233 @@ describe('task blockers (botmux send --attention)', () => {
     const ds = makeDs('s-block-save-failed');
     h.failNextUpdate = true;
     expect(noteTurnBlocked(ds, 't1', 'om_block', clock - 100)).toBe(true);
-    expect(ds.session.turnDeliveryBlocks).toBeUndefined();
+    // The newest unresolved block stays as an in-memory overlay; rolling back
+    // to an older resolved row would turn it into delivery evidence.
+    expect(ds.session.turnDeliveryBlocks).toEqual({ t1: { at: clock - 100, messageId: 'om_block' } });
     expect(await record(ds, 't1', true)).toMatchObject({ outcome: 'no_output', errorCode: 'task_blocked' });
+  });
+
+  it('a failed second-block save cannot fall back to the first resolved block', async () => {
+    const ds = makeDs('s-block-second-save-failed');
+    expect(await record(ds, 't1', true)).toMatchObject({ outcome: 'delivered' });
+    expect(noteTurnBlocked(ds, 't1', 'om_block_1', clock + 10)).toBe(true);
+    noteExplicitTaskReceipt(ds, result('t1', 'om_result_1', clock + 20));
+    expect(ds.session.turnDeliveryBlocks?.t1?.resolvedBy).toBe('om_result_1');
+    h.failNextUpdate = true;
+    expect(noteTurnBlocked(ds, 't1', 'om_block_2', clock + 30)).toBe(true);
+    expect(ds.session.turnDeliveryBlocks?.t1).toMatchObject({ messageId: 'om_block_2' });
+    expect(ds.session.turnDeliveryBlocks?.t1?.resolvedBy).toBeUndefined();
+    expect(await record(ds, 't1', true)).toMatchObject({ outcome: 'no_output', errorCode: 'task_blocked' });
+  });
+
+  it('a result observed before its blocker is retained and settles the later block', async () => {
+    const ds = makeDs('s-block-out-of-order');
+    expect(await record(ds, 't1', true)).toMatchObject({ outcome: 'delivered' });
+    noteExplicitTaskReceipt(ds, result('t1', 'om_result', clock + 30));
+    expect(ds.session.turnDeliveryBlocks).toBeUndefined();
+    noteExplicitTaskReceipt(ds, {
+      turnId: 't1', messageId: 'om_block', sentAtMs: clock + 10,
+      responseKind: 'final', taskDelivery: 'blocked', previewText: '缺权限',
+    });
+    expect(ds.session.lastTurn).toMatchObject({ outcome: 'delivered', summary: '权限已补，迁移跑完' });
+    expect(ds.session.turnDeliveryBlocks?.t1).toMatchObject({ resolvedBy: 'om_result' });
+  });
+
+  it('an id-less legacy blocker accepts a later auxiliary result', async () => {
+    const ds = makeDs('s-block-id-less');
+    expect(noteTurnBlocked(ds, 't1', undefined, clock - 100)).toBe(true);
+    expect(await record(ds, 't1', true)).toMatchObject({ outcome: 'no_output', errorCode: 'task_blocked' });
+    noteExplicitTaskReceipt(ds, result('t1', 'om_result', clock));
+    expect(ds.session.lastTurn).toMatchObject({ outcome: 'delivered', summary: '权限已补，迁移跑完' });
+    expect(ds.session.turnDeliveryBlocks?.t1?.resolvedBy).toBe('om_result');
+  });
+
+  it('human acknowledgement clears the hand without delivering, then a real result can deliver', async () => {
+    const ds = makeDs('s-block-human');
+    expect(await record(ds, 't1', true)).toMatchObject({ outcome: 'delivered' });
+    expect(noteTurnBlocked(ds, 't1', 'om_block', clock + 10, { reason: '请选择方案' })).toBe(true);
+    expect(noteHumanTurnBlockResolved(ds, 'om_old_human', clock - 20, 't1')).toBe(false);
+    expect(ds.session.turnDeliveryBlocks?.t1?.resolvedBy).toBeUndefined();
+    expect(noteHumanTurnBlockResolved(ds, 'om_human', clock + 20, 't1')).toBe(true);
+    expect(ds.session.lastTurn).toEqual({ turnId: 't1', outcome: 'no_output', at: clock });
+    expect(ds.session.turnDeliveryBlocks?.t1).toMatchObject({ resolvedBy: 'om_human', resolvedByHuman: true });
+    expect(deriveSessionTaskStatus({
+      status: 'idle', lastMessageAt: ds.lastMessageAt,
+      lastTurn: ds.session.lastTurn, turnDeliveryBlocks: ds.session.turnDeliveryBlocks,
+    }).kind).toBe('idle');
+    noteFinalReplyText(ds, 't1', '迟到普通 final');
+    expect(noteLateFinalReply(ds, 't1', { now, dataDir })).toBeUndefined();
+    expect(await record(ds, 't1', true)).toMatchObject({ outcome: 'no_output' });
+    noteExplicitTaskReceipt(ds, result('t1', 'om_result', clock + 30));
+    expect(ds.session.lastTurn).toMatchObject({ outcome: 'delivered', summary: '权限已补，迁移跑完' });
+    expect(ds.session.turnDeliveryBlocks?.t1?.resolvedByHuman).toBeUndefined();
+  });
+
+  it('does not carry blockers or resolutions across dispatch attempts', async () => {
+    const settle = async (ds: DaemonSession, dispatchAttempt: number, delivered: boolean) => recordTurnOutcome(
+      ds, { turnId: 't1', dispatchAttempt, status: 'completed' },
+      { recoveryHandled: false, isFinalDelivered: () => delivered, now, dataDir },
+    );
+    const writeMarkers = (sessionId: string, rows: object[]) => {
+      mkdirSync(join(dataDir, 'turn-sends'), { recursive: true });
+      writeFileSync(join(dataDir, 'turn-sends', `${sessionId}.jsonl`), rows.map(row => JSON.stringify({
+        turnId: 't1', deliveryKind: 'current_session_send', dispatchAttempt: 1, ...row,
+      })).join('\n'));
+    };
+    const blocked = { messageId: 'om_block', sentAtMs: clock - 20, responseKind: 'final', taskDelivery: 'blocked' };
+    const { turnId: _resultTurnId, ...resolved } = result('t1', 'om_result', clock - 10);
+
+    const first = makeDs('s-block-attempt-retry');
+    writeMarkers(first.session.sessionId, [blocked]);
+    expect(await settle(first, 1, false)).toMatchObject({ dispatchAttempt: 1, outcome: 'no_output' });
+    expect(await settle(first, 2, true)).toMatchObject({ dispatchAttempt: 2, outcome: 'delivered' });
+    expect(deriveSessionTaskStatus({
+      status: 'idle', lastMessageAt: first.lastMessageAt,
+      lastTurn: first.session.lastTurn, turnDeliveryBlocks: first.session.turnDeliveryBlocks,
+    }).kind).toBe('delivered');
+
+    const second = makeDs('s-block-attempt-resolved');
+    writeMarkers(second.session.sessionId, [blocked, resolved]);
+    expect(await settle(second, 1, false)).toMatchObject({ dispatchAttempt: 1, outcome: 'delivered' });
+    expect(await settle(second, 2, false)).toMatchObject({ dispatchAttempt: 2, outcome: 'no_output' });
+    expect(second.session.lastTurn?.summary).toBeUndefined();
+
+    const fresh = makeDs('s-block-attempt-fresh-retry');
+    writeMarkers(fresh.session.sessionId, [blocked]);
+    expect(await settle(fresh, 2, true)).toMatchObject({ dispatchAttempt: 2, outcome: 'delivered' });
+    expect(fresh.session.turnDeliveryBlocks).toBeUndefined();
+
+    const late = makeDs('s-block-attempt-late-result');
+    writeMarkers(late.session.sessionId, [blocked]);
+    expect(await settle(late, 1, false)).toMatchObject({ dispatchAttempt: 1, outcome: 'no_output' });
+    expect(await settle(late, 2, false)).toMatchObject({ dispatchAttempt: 2, outcome: 'no_output' });
+    noteExplicitTaskReceipt(late, { ...result('t1', 'om_late_old_result', clock), dispatchAttempt: 1 });
+    expect(late.session.lastTurn).toMatchObject({ dispatchAttempt: 2, outcome: 'no_output' });
+  });
+
+  it('settles an already pending result through the direct attention entry', () => {
+    const ds = makeDs('s-block-direct-pending');
+    noteExplicitTaskReceipt(ds, { ...result('t1', 'om_result', clock + 30), dispatchAttempt: 1 });
+    expect(noteTurnBlockedAndSettle(ds, 't1', 'om_block', clock + 10, { dispatchAttempt: 1 })).toBe(true);
+    expect(ds.session.turnDeliveryBlocks?.t1?.resolvedBy).toBe('om_result');
+  });
+
+  it('keeps a pending newer attempt result when an older attempt resolves', () => {
+    const ds = makeDs('s-block-pending-attempts');
+    expect(noteTurnBlocked(ds, 't1', 'om_block_1', clock + 10, { dispatchAttempt: 1 })).toBe(true);
+    noteExplicitTaskReceipt(ds, { ...result('t1', 'om_result_2', clock + 40), dispatchAttempt: 2 });
+    noteExplicitTaskReceipt(ds, { ...result('t1', 'om_result_1', clock + 20), dispatchAttempt: 1 });
+    expect(ds.session.turnDeliveryBlocks?.t1).toMatchObject({ dispatchAttempt: 1, resolvedBy: 'om_result_1' });
+    noteExplicitTaskReceipt(ds, {
+      turnId: 't1', messageId: 'om_block_2', sentAtMs: clock + 30, dispatchAttempt: 2,
+      responseKind: 'final', taskDelivery: 'blocked',
+    });
+    expect(ds.session.turnDeliveryBlocks?.t1).toMatchObject({ dispatchAttempt: 2, resolvedBy: 'om_result_2' });
+  });
+
+  it('recovers the newest durable block after the Session write failed before terminal', () => {
+    const ds = makeDs('s-block-recover-markers', {
+      lastTurn: { turnId: 't1', outcome: 'delivered', at: clock, dispatchAttempt: 1 },
+      turnDeliveryBlocks: {
+        t1: { at: clock + 10, messageId: 'om_block_1', dispatchAttempt: 1, resolvedBy: 'om_result_1', resolvedAt: clock + 20 },
+      },
+    });
+    mkdirSync(join(dataDir, 'turn-sends'), { recursive: true });
+    writeFileSync(join(dataDir, 'turn-sends', `${ds.session.sessionId}.jsonl`), `${JSON.stringify({
+      turnId: 't1', dispatchAttempt: 1, messageId: 'om_block_2', sentAtMs: clock + 30,
+      responseKind: 'final', deliveryKind: 'current_session_send', taskDelivery: 'blocked', previewText: '新的阻碍',
+    })}\n`);
+    expect(recoverTurnDeliveryBlocksFromMarkers(ds.session, dataDir)).toBe(true);
+    expect(ds.session.turnDeliveryBlocks?.t1).toMatchObject({ messageId: 'om_block_2', reason: '新的阻碍' });
+    expect(ds.session.turnDeliveryBlocks?.t1?.resolvedBy).toBeUndefined();
+    expect(deriveSessionTaskStatus({
+      status: 'dormant', lastMessageAt: ds.lastMessageAt,
+      lastTurn: ds.session.lastTurn, turnDeliveryBlocks: ds.session.turnDeliveryBlocks,
+    }, clock + 31).kind).toBe('needs_you');
+    expect(recoverTurnDeliveryBlocksFromMarkers(ds.session, dataDir)).toBe(false);
+  });
+
+  it('startup recovery ignores maintenance-only blocker markers', () => {
+    const ds = makeDs('s-block-recover-maintenance');
+    mkdirSync(join(dataDir, 'turn-sends'), { recursive: true });
+    writeFileSync(join(dataDir, 'turn-sends', `${ds.session.sessionId}.jsonl`), `${JSON.stringify({
+      turnId: 'auto-compact:probe', messageId: 'om_maintenance', sentAtMs: clock,
+      responseKind: 'final', deliveryKind: 'current_session_send', taskDelivery: 'blocked',
+      previewText: 'maintenance-only blocker',
+    })}\n`);
+    expect(recoverTurnDeliveryBlocksFromMarkers(ds.session, dataDir)).toBe(false);
+    expect(ds.session.turnDeliveryBlocks).toBeUndefined();
+    expect(deriveSessionTaskStatus({
+      status: 'idle', lastMessageAt: ds.lastMessageAt,
+      lastTurn: ds.session.lastTurn, turnDeliveryBlocks: ds.session.turnDeliveryBlocks,
+    }, clock + 1).kind).not.toBe('needs_you');
+  });
+
+  it('attempt 2 block and result do not leave attempt 1 lastTurn poisoned', async () => {
+    const ds = makeDs('s-block-attempt-two-preterminal');
+    expect(await recordTurnOutcome(ds, { turnId: 't1', dispatchAttempt: 1, status: 'completed' }, {
+      recoveryHandled: false, isFinalDelivered: () => true, now, dataDir,
+    })).toMatchObject({ dispatchAttempt: 1, outcome: 'delivered' });
+    expect(noteTurnBlocked(ds, 't1', 'om_block_2', clock + 10, { dispatchAttempt: 2 })).toBe(true);
+    expect(ds.session.lastTurn).toMatchObject({ dispatchAttempt: 1, outcome: 'delivered' });
+    noteExplicitTaskReceipt(ds, { ...result('t1', 'om_result_2', clock + 20), dispatchAttempt: 2 });
+    expect(ds.session.turnDeliveryBlocks?.t1).toMatchObject({ dispatchAttempt: 2, resolvedBy: 'om_result_2' });
+    expect(deriveSessionTaskStatus({
+      status: 'idle', lastMessageAt: ds.lastMessageAt,
+      lastTurn: ds.session.lastTurn, turnDeliveryBlocks: ds.session.turnDeliveryBlocks,
+    }, clock + 21).kind).not.toBe('needs_you');
+  });
+
+  it('a numeric retry does not inherit a legacy unversioned blocked lastTurn', async () => {
+    const legacy = makeDs('s-block-legacy-retry', {
+      lastTurn: { turnId: 't1', outcome: 'no_output', at: clock - 10, errorCode: 'task_blocked' },
+    });
+    expect(await recordTurnOutcome(legacy, { turnId: 't1', dispatchAttempt: 2, status: 'completed' }, {
+      recoveryHandled: false, isFinalDelivered: () => true, now, dataDir,
+    })).toMatchObject({ dispatchAttempt: 2, outcome: 'delivered' });
+
+    const first = makeDs('s-block-legacy-first-attempt', {
+      lastTurn: { turnId: 't1', outcome: 'no_output', at: clock - 10, errorCode: 'task_blocked' },
+    });
+    expect(await recordTurnOutcome(first, { turnId: 't1', dispatchAttempt: 1, status: 'completed' }, {
+      recoveryHandled: false, isFinalDelivered: () => true, now, dataDir,
+    })).toMatchObject({ dispatchAttempt: 1, outcome: 'no_output', errorCode: 'task_blocked' });
+  });
+
+  it('maintenance auto-compact activity cannot supersede an unresolved persisted blocker', () => {
+    const ds = makeDs('s-block-maintenance', {
+      createdAt: new Date(clock - 1_000).toISOString(),
+      lastMessageAt: new Date(clock - 100).toISOString(),
+      lastTurn: { turnId: 't0', outcome: 'delivered', at: clock - 100, summary: '上一轮' },
+      turnDeliveryBlocks: { t1: { at: clock - 50, dispatchAttempt: 1, reason: '仍缺权限' } },
+    });
+    ds.lastMessageAt = clock - 100;
+    markPassthroughActivity(ds, 'auto-compact:probe', clock);
+    expect(ds.session.lastTurn?.heldThrough).toBe(clock);
+    expect(deriveSessionTaskStatus({
+      status: 'idle', lastMessageAt: ds.lastMessageAt,
+      lastTurn: ds.session.lastTurn, turnDeliveryBlocks: ds.session.turnDeliveryBlocks,
+    }, clock).kind).toBe('needs_you');
+  });
+
+  it('save-only late resolution publishes a fresh blocker map to a hydrated dashboard', () => {
+    const ds = makeDs('s-block-save-only-publish', {
+      createdAt: new Date(clock - 1_000).toISOString(),
+      lastMessageAt: new Date(clock - 1_000).toISOString(),
+      lastTurn: { turnId: 't0', outcome: 'delivered', at: clock - 100 },
+      turnDeliveryBlocks: { t1: { at: clock - 50, dispatchAttempt: 1, reason: '仍缺权限' } },
+    });
+    ds.lastMessageAt = clock - 1_000;
+    const aggregator = new Aggregator();
+    const off = dashboardEventBus.subscribe(event => aggregator.applyEvent('app', event));
+    aggregator.hydrateSessions('app', [composeRowFromPersistedActive(ds.session, bulkDashboardRowOptions) as any]);
+    expect(deriveSessionTaskStatus(aggregator.getSession(ds.session.sessionId)!, clock).kind).toBe('needs_you');
+    noteExplicitTaskReceipt(ds, { ...result('t1', 'om_late_result', clock + 30), dispatchAttempt: 1 });
+    expect(ds.session.turnDeliveryBlocks?.t1?.resolvedBy).toBe('om_late_result');
+    const cached = aggregator.getSession(ds.session.sessionId)!;
+    expect(cached.turnDeliveryBlocks).toEqual(ds.session.turnDeliveryBlocks);
+    expect(deriveSessionTaskStatus(cached, clock + 31).kind).not.toBe('needs_you');
+    off();
   });
 });
 

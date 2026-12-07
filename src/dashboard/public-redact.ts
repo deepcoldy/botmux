@@ -250,6 +250,24 @@ function sessionFieldFilterFor(audience: SessionBoardAudience): SessionFieldFilt
   return audience === 'workbench' ? isPrivateForWorkbench : isPrivateForAnonymous;
 }
 
+function redactTurnDeliveryBlocks(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [turnId, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const block = entry as Record<string, unknown>;
+    const safe: Record<string, unknown> = {};
+    for (const key of ['at', 'dispatchAttempt', 'terminalStatus', 'resolvedAt', 'resolvedByHuman'] as const) {
+      if (block[key] !== undefined) safe[key] = block[key];
+    }
+    // Preserve only the resolved fact needed by status derivation, never the
+    // provider message id or human/result prose behind it.
+    if (typeof block.resolvedBy === 'string' && block.resolvedBy) safe.resolvedBy = 'redacted';
+    out[turnId] = safe;
+  }
+  return out;
+}
+
 function omitSessionFields(
   record: Record<string, unknown>,
   isPrivate: SessionFieldFilter,
@@ -257,6 +275,10 @@ function omitSessionFields(
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(record)) {
     if (isPrivate(key)) continue;
+    if (key === 'turnDeliveryBlocks' && isPrivate === isPrivateForAnonymous) {
+      out[key] = redactTurnDeliveryBlocks(value);
+      continue;
+    }
     // lastTurn.summary 是最终回复的正文第一行，等同 preview；结果和时间本身可以公开。
     if (key === 'lastTurn' && isPrivate === isPrivateForAnonymous && value && typeof value === 'object') {
       const { summary: _summary, ...turn } = value as Record<string, unknown>;

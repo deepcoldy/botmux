@@ -25,7 +25,7 @@ import {
   type TurnOutcome,
 } from './session-task-status.js';
 import { emitSessionTaskEvent } from './session-task-events.js';
-import { sameMergedTurnGroup } from './turn-absorption-state.js';
+import { absorbedHostForTurn, sameMergedTurnGroup } from './turn-absorption-state.js';
 import type { DaemonSession } from './types.js';
 
 /** 等本轮 daemon 兜底最终回复投递完成的上限，覆盖现有 0/5/15 秒重试序列。 */
@@ -63,7 +63,11 @@ const finalTexts = new WeakMap<DaemonSession, Map<string, string>>();
 // bound as the summary cache and cap each body; do not add another disk copy.
 const finalFullTexts = new WeakMap<DaemonSession, Map<string, string>>();
 const FINAL_REPLY_CONTEXT_MAX_CHARS = 2_000;
-const finalKinds = new WeakMap<DaemonSession, Map<string, 'answer' | 'diagnostic' | 'blocked'>>();
+interface FinalKind {
+  kind: 'answer' | 'diagnostic' | 'blocked';
+  dispatchAttempt?: number;
+}
+const finalKinds = new WeakMap<DaemonSession, Map<string, FinalKind>>();
 const terminalStatuses = new WeakMap<DaemonSession, Map<string, TurnOutcomeTerminal>>();
 
 export function hasCompletedTurn(ds: DaemonSession, turnId: string, dispatchAttempt?: number): boolean {
@@ -86,17 +90,34 @@ function remember<V>(store: WeakMap<DaemonSession, Map<string, V>>, ds: DaemonSe
 }
 
 function noteAnswered(ds: DaemonSession, turnId: string): void {
-  if (turnId && !isTurnBlocked(ds, turnId)) remember(finalKinds, ds, turnId, 'answer');
+  if (turnId && !isTurnBlocked(ds, turnId)) remember(finalKinds, ds, turnId, { kind: 'answer' });
 }
 
 type TurnDeliveryBlocks = NonNullable<DaemonSession['session']['turnDeliveryBlocks']>;
+type TurnDeliveryBlock = TurnDeliveryBlocks[string];
+
+function attemptsMatch(left: number | undefined, right: number | undefined): boolean {
+  // Missing attempts are legacy evidence and remain compatible with either side.
+  return left === undefined || right === undefined || left === right;
+}
+
+function taskResultResolved(block: TurnDeliveryBlock | undefined): boolean {
+  return !!block?.resolvedBy && block.resolvedByHuman !== true;
+}
 
 /** 本轮报过的阻碍还没被本轮的结果回执解除。阻碍记录没写进盘时，内存里的 'blocked' 仍然算数。 */
-export function isTurnBlocked(ds: DaemonSession, turnId: string): boolean {
+export function isTurnBlocked(ds: DaemonSession, turnId: string, dispatchAttempt?: number): boolean {
+  const memory = finalKinds.get(ds)?.get(turnId);
+  if (memory?.kind === 'blocked' && attemptsMatch(memory.dispatchAttempt, dispatchAttempt)) return true;
   const block = ds.session.turnDeliveryBlocks?.[turnId];
-  if (block) return !block.resolvedBy;
-  return finalKinds.get(ds)?.get(turnId) === 'blocked'
-    || (ds.session.lastTurn?.turnId === turnId && ds.session.lastTurn.errorCode === TASK_BLOCKED_ERROR_CODE);
+  if (block) return attemptsMatch(block.dispatchAttempt, dispatchAttempt) && !block.resolvedBy;
+  const lastTurn = ds.session.lastTurn;
+  if (lastTurn?.turnId !== turnId || lastTurn.errorCode !== TASK_BLOCKED_ERROR_CODE) return false;
+  if (dispatchAttempt === undefined) return true;
+  if (lastTurn.dispatchAttempt !== undefined) return attemptsMatch(lastTurn.dispatchAttempt, dispatchAttempt);
+  // A numeric retry must not inherit an unversioned legacy result forever;
+  // first-attempt compatibility remains conservative.
+  return dispatchAttempt === 1;
 }
 
 function withTurnDeliveryBlock(
@@ -114,6 +135,13 @@ function saveTurnDeliveryBlocks(ds: DaemonSession, previous: TurnDeliveryBlocks 
   try {
     if (sessionStore.getSession(sessionId)?.status !== 'active') throw new Error('session is not active');
     sessionStore.updateSession(ds.session);
+    dashboardEventBus.publish({
+      type: 'session.update',
+      body: {
+        sessionId,
+        patch: { turnDeliveryBlocks: ds.session.turnDeliveryBlocks },
+      },
+    });
     return true;
   } catch (err) {
     ds.session.turnDeliveryBlocks = previous;
@@ -127,66 +155,148 @@ function saveTurnDeliveryBlocks(ds: DaemonSession, previous: TurnDeliveryBlocks 
  * 已交付的同一轮改成「无最终输出 / task_blocked」。重放同一条消息、或早于已记录阻碍 / 已解除
  * 时刻的旧报告不改任何东西，返回 false。写盘失败时阻碍仍留在内存里，轮次终态再从发送标记补记。
  */
-export function noteTurnBlocked(ds: DaemonSession, turnId: string, messageId?: string, at: number = Date.now()): boolean {
+export function noteTurnBlocked(
+  ds: DaemonSession,
+  turnId: string,
+  messageId?: string,
+  at: number = Date.now(),
+  opts: { dispatchAttempt?: number; reason?: string } = {},
+): boolean {
   if (!turnId || isTurnOutcomeExcluded(ds, turnId) || ds.session.status !== 'active') return false;
+  const highWater = ds.turnDispatchAttemptHighWater;
+  if (highWater?.turnId === turnId && opts.dispatchAttempt !== undefined
+    && highWater.dispatchAttempt > opts.dispatchAttempt) return false;
   const previous = ds.session.turnDeliveryBlocks;
   const old = previous?.[turnId];
-  // 同一条消息重放，或同一次发送的附件消息（和主消息共用发送时刻），都算同一次报告。
-  if (old && (old.at === at || (old.messageId !== undefined && old.messageId === messageId))) return !old.resolvedBy;
-  if (old && (at < old.at || (old.resolvedAt !== undefined && at <= old.resolvedAt))) return false;
-  remember(finalKinds, ds, turnId, 'blocked');
+  const differentAttempt = !!old && old.dispatchAttempt !== undefined && opts.dispatchAttempt !== undefined
+    && old.dispatchAttempt !== opts.dispatchAttempt;
+  // An older retry can never replace the newer attempt's delivery state.
+  if (differentAttempt && opts.dispatchAttempt! < old!.dispatchAttempt!) return false;
+  // Same-attempt replay, or attachment messages sharing the primary send time.
+  if (!differentAttempt && old && (old.at === at || (old.messageId !== undefined && old.messageId === messageId))) {
+    return !old.resolvedBy;
+  }
+  if (!differentAttempt && old && (at < old.at || (old.resolvedAt !== undefined && at <= old.resolvedAt))) return false;
   const current = normalizeLastTurn(ds.session.lastTurn);
-  const terminalStatus = terminalStatuses.get(ds)?.get(turnId)?.status ?? old?.terminalStatus
-    ?? (current?.turnId === turnId && current.outcome === 'delivered' ? 'completed' : undefined);
-  ds.session.turnDeliveryBlocks = withTurnDeliveryBlock(previous, turnId, {
+  if (current?.turnId === turnId && current.dispatchAttempt !== undefined && opts.dispatchAttempt !== undefined
+    && current.dispatchAttempt > opts.dispatchAttempt) return false;
+  remember(finalKinds, ds, turnId, {
+    kind: 'blocked',
+    ...(opts.dispatchAttempt !== undefined ? { dispatchAttempt: opts.dispatchAttempt } : {}),
+  });
+  const terminal = terminalStatuses.get(ds)?.get(turnId);
+  const terminalStatus = (terminal && attemptsMatch(terminal.dispatchAttempt, opts.dispatchAttempt) ? terminal.status : undefined)
+    ?? (!differentAttempt ? old?.terminalStatus : undefined)
+    ?? (current?.turnId === turnId && attemptsMatch(current.dispatchAttempt, opts.dispatchAttempt)
+      && current.outcome === 'delivered' ? 'completed' : undefined);
+  const reason = opts.reason?.replace(/\s+/g, ' ').trim().slice(0, 500);
+  const block: TurnDeliveryBlock = {
     at,
     ...(messageId ? { messageId } : {}),
+    ...(opts.dispatchAttempt !== undefined ? { dispatchAttempt: opts.dispatchAttempt } : {}),
+    ...(reason ? { reason } : {}),
     ...(terminalStatus ? { terminalStatus } : {}),
-  });
+  };
+  const next = withTurnDeliveryBlock(previous, turnId, block);
+  ds.session.turnDeliveryBlocks = next;
   let saved: boolean;
-  if (current?.turnId === turnId && current.outcome !== 'interrupted'
+  if (current?.turnId === turnId && attemptsMatch(current.dispatchAttempt, opts.dispatchAttempt)
+    && current.outcome !== 'interrupted'
     && current.errorCode !== TASK_BLOCKED_ERROR_CODE && resultStillCurrent(ds, current)) {
     const { summary: _summary, ...rest } = current;
     saved = commitLastTurn(ds, { ...rest, outcome: 'no_output', errorCode: TASK_BLOCKED_ERROR_CODE });
   } else {
     saved = saveTurnDeliveryBlocks(ds, previous);
   }
-  if (!saved) ds.session.turnDeliveryBlocks = previous;
+  // Keep the newest unresolved block as an in-memory overlay after a failed
+  // write. Restoring an older resolved row would manufacture delivery evidence.
+  if (!saved) ds.session.turnDeliveryBlocks = next;
   return true;
+}
+
+/** All external blocker entry points also settle results that arrived first. */
+export function noteTurnBlockedAndSettle(
+  ds: DaemonSession,
+  turnId: string,
+  messageId?: string,
+  at: number = Date.now(),
+  opts: { dispatchAttempt?: number; reason?: string } = {},
+): boolean {
+  const raised = noteTurnBlocked(ds, turnId, messageId, at, opts);
+  settlePendingTaskResults(ds, turnId, opts.dispatchAttempt);
+  return raised;
+}
+
+interface ExplicitTaskReceipt {
+  turnId: string;
+  messageId?: string;
+  responseKind?: string;
+  taskDelivery?: BridgeSendMarker['taskDelivery'];
+  dispatchAttempt?: number;
+  sentAtMs?: number;
+  previewText?: string;
+}
+
+const pendingTaskResults = new WeakMap<DaemonSession, Map<string, ExplicitTaskReceipt[]>>();
+
+function rememberPendingTaskResult(ds: DaemonSession, receipt: ExplicitTaskReceipt): void {
+  const map = pendingTaskResults.get(ds) ?? new Map<string, ExplicitTaskReceipt[]>();
+  pendingTaskResults.set(ds, map);
+  const rows = (map.get(receipt.turnId) ?? []).filter(row => row.messageId !== receipt.messageId);
+  rows.push({ ...receipt });
+  map.delete(receipt.turnId);
+  map.set(receipt.turnId, rows.slice(-FINAL_TEXT_MEMORY));
+  while (map.size > FINAL_TEXT_MEMORY) map.delete(map.keys().next().value!);
+}
+
+function forgetPendingTaskResult(ds: DaemonSession, turnId: string, messageId: string): void {
+  const map = pendingTaskResults.get(ds);
+  const rows = map?.get(turnId);
+  if (!map || !rows) return;
+  const remaining = rows.filter(row => row.messageId !== messageId);
+  if (remaining.length > 0) map.set(turnId, remaining);
+  else map.delete(turnId);
 }
 
 /**
  * 发送标记或 worker 报来的显式回复回执。阻碍回执记成阻碍；只有本轮之后另发的一条标成任务结果的
  * auxiliary 消息才解除阻碍，轮次已正常结束时把「无最终输出」补成已交付。
  */
-export function noteExplicitTaskReceipt(ds: DaemonSession, receipt: {
-  turnId: string;
-  messageId?: string;
-  responseKind?: string;
-  taskDelivery?: BridgeSendMarker['taskDelivery'];
-  sentAtMs?: number;
-  previewText?: string;
-}): void {
+export function noteExplicitTaskReceipt(ds: DaemonSession, receipt: ExplicitTaskReceipt): void {
   const { turnId, messageId, sentAtMs } = receipt;
   if (!turnId || !messageId || typeof sentAtMs !== 'number' || !Number.isFinite(sentAtMs)) return;
   if (receipt.taskDelivery === 'blocked') {
-    noteTurnBlocked(ds, turnId, messageId, sentAtMs);
+    noteTurnBlockedAndSettle(ds, turnId, messageId, sentAtMs, {
+      ...(receipt.dispatchAttempt !== undefined ? { dispatchAttempt: receipt.dispatchAttempt } : {}),
+      ...(receipt.previewText ? { reason: receipt.previewText } : {}),
+    });
     return;
   }
+  if (receipt.taskDelivery !== 'result' || receipt.responseKind !== 'auxiliary'
+    || ds.session.status !== 'active' || isTurnOutcomeExcluded(ds, turnId)) return;
   const previous = ds.session.turnDeliveryBlocks;
   const block = previous?.[turnId];
-  if (receipt.taskDelivery !== 'result' || receipt.responseKind !== 'auxiliary'
-    || !block?.messageId || block.resolvedBy || block.messageId === messageId || sentAtMs <= block.at
-    || ds.session.status !== 'active' || isTurnOutcomeExcluded(ds, turnId)) return;
+  if (!block || !attemptsMatch(block.dispatchAttempt, receipt.dispatchAttempt)) {
+    // IPC from independent paths can overtake one another. Keep a bounded copy;
+    // the later blocker also consults the durable send-marker tail.
+    rememberPendingTaskResult(ds, receipt);
+    return;
+  }
+  if ((block.resolvedBy && block.resolvedByHuman !== true)
+    || (block.messageId !== undefined && block.messageId === messageId) || sentAtMs <= block.at) return;
   const summary = replySummaryLine(receipt.previewText);
+  const { resolvedByHuman: _human, resultSummary: _oldSummary, ...unresolved } = block;
   ds.session.turnDeliveryBlocks = {
     ...previous,
-    [turnId]: { ...block, resolvedBy: messageId, resolvedAt: sentAtMs, ...(summary ? { resultSummary: summary } : {}) },
+    [turnId]: { ...unresolved, resolvedBy: messageId, resolvedAt: sentAtMs, ...(summary ? { resultSummary: summary } : {}) },
   };
   const current = normalizeLastTurn(ds.session.lastTurn);
-  const completed = (terminalStatuses.get(ds)?.get(turnId)?.status ?? block.terminalStatus) === 'completed';
+  const terminal = terminalStatuses.get(ds)?.get(turnId);
+  const completed = ((terminal && attemptsMatch(terminal.dispatchAttempt, receipt.dispatchAttempt)
+    ? terminal.status : undefined) ?? block.terminalStatus) === 'completed';
   let saved: boolean;
-  if (completed && current?.turnId === turnId && current.outcome === 'no_output' && resultStillCurrent(ds, current)) {
+  if (completed && current?.turnId === turnId && attemptsMatch(current.dispatchAttempt, receipt.dispatchAttempt)
+    && current.outcome === 'no_output' && resultStillCurrent(ds, current)) {
     const { errorCode: _errorCode, summary: _summary, ...rest } = current;
     saved = commitLastTurn(ds, {
       ...rest, outcome: 'delivered', at: Math.max(current.at, sentAtMs), ...(summary ? { summary } : {}),
@@ -198,7 +308,78 @@ export function noteExplicitTaskReceipt(ds: DaemonSession, receipt: {
     ds.session.turnDeliveryBlocks = previous;
     return;
   }
-  remember(finalKinds, ds, turnId, 'answer');
+  forgetPendingTaskResult(ds, turnId, messageId);
+  remember(finalKinds, ds, turnId, {
+    kind: 'answer',
+    ...(receipt.dispatchAttempt !== undefined ? { dispatchAttempt: receipt.dispatchAttempt } : {}),
+  });
+}
+
+/** A block that arrives after its result can still settle from the bounded
+ * memory copy or the durable marker tail. Both sources use the same guard. */
+function settlePendingTaskResults(ds: DaemonSession, turnId: string, dispatchAttempt?: number): void {
+  const block = ds.session.turnDeliveryBlocks?.[turnId];
+  if (!block || block.resolvedBy || !attemptsMatch(block.dispatchAttempt, dispatchAttempt)) return;
+  const pending = pendingTaskResults.get(ds)?.get(turnId) ?? [];
+  const fromDisk = readSendMarkerTail(config.session.dataDir, ds.session.sessionId).filter(marker =>
+    marker.turnId === turnId && marker.taskDelivery === 'result'
+    && marker.deliveryKind === 'current_session_send'
+    && attemptsMatch(marker.dispatchAttempt, dispatchAttempt));
+  const byMessageId = new Map<string, ExplicitTaskReceipt>();
+  for (const receipt of pending) {
+    if (receipt.messageId) byMessageId.set(receipt.messageId, receipt);
+  }
+  for (const marker of fromDisk) {
+    if (marker.messageId) byMessageId.set(marker.messageId, { ...marker, turnId });
+  }
+  const rows = [...byMessageId.values()].sort((left, right) => (left.sentAtMs ?? 0) - (right.sentAtMs ?? 0));
+  for (const receipt of rows) noteExplicitTaskReceipt(ds, receipt);
+}
+
+/** A human reply acknowledges the latest live hand without becoming agent
+ * result evidence. A later real auxiliary result may still deliver the turn. */
+export function noteHumanTurnBlockResolved(
+  ds: DaemonSession,
+  messageId: string,
+  at: number = Date.now(),
+  preferredTurnId?: string,
+): boolean {
+  const previous = ds.session.turnDeliveryBlocks;
+  if (!previous || !messageId || ds.session.status !== 'active') return false;
+  let turnId = preferredTurnId && previous[preferredTurnId] && !previous[preferredTurnId]!.resolvedBy
+    ? preferredTurnId : undefined;
+  if (!turnId && !preferredTurnId) {
+    const candidates = Object.entries(previous).filter(([, block]) => !block.resolvedBy)
+      .sort(([, left], [, right]) => left.at - right.at);
+    turnId = candidates.at(-1)?.[0];
+  }
+  if (!turnId) return false;
+  const block = previous[turnId]!;
+  if (at < block.at) return false;
+  const { resultSummary: _summary, ...withoutResult } = block;
+  const next = {
+    ...previous,
+    [turnId]: { ...withoutResult, resolvedBy: messageId, resolvedAt: at, resolvedByHuman: true as const },
+  };
+  ds.session.turnDeliveryBlocks = next;
+  const current = normalizeLastTurn(ds.session.lastTurn);
+  let saved: boolean;
+  if (current?.turnId === turnId && attemptsMatch(current.dispatchAttempt, block.dispatchAttempt)
+    && current.outcome === 'no_output' && current.errorCode === TASK_BLOCKED_ERROR_CODE && resultStillCurrent(ds, current)) {
+    const { errorCode: _errorCode, ...rest } = current;
+    saved = commitLastTurn(ds, rest);
+  } else {
+    saved = saveTurnDeliveryBlocks(ds, previous);
+  }
+  if (!saved) {
+    ds.session.turnDeliveryBlocks = previous;
+    return false;
+  }
+  remember(finalKinds, ds, turnId, {
+    kind: 'diagnostic',
+    ...(block.dispatchAttempt !== undefined ? { dispatchAttempt: block.dispatchAttempt } : {}),
+  });
+  return true;
 }
 
 let inputOrder = 0;
@@ -273,8 +454,8 @@ export function noteFinalReplyText(ds: DaemonSession, turnId: string, raw: unkno
 
 /** 投递出去的是「没匹配到最终文本」诊断，不是模型的答复：不算本轮的最终回复。 */
 export function noteDiagnosticFinal(ds: DaemonSession, turnId: string): void {
-  if (!turnId || isTurnBlocked(ds, turnId) || finalKinds.get(ds)?.get(turnId) === 'answer') return;
-  remember(finalKinds, ds, turnId, 'diagnostic');
+  if (!turnId || isTurnBlocked(ds, turnId) || finalKinds.get(ds)?.get(turnId)?.kind === 'answer') return;
+  remember(finalKinds, ds, turnId, { kind: 'diagnostic' });
 }
 
 /**
@@ -342,20 +523,75 @@ function readSendMarkerTail(dataDir: string, sessionId: string): BridgeSendMarke
   }
 }
 
+/** Rehydrate the durable blocker overlay after a Session-store write failed.
+ * The append-only send markers survive that failure; only the map is restored,
+ * never a terminal outcome or delivery claim. */
+export function recoverTurnDeliveryBlocksFromMarkers(
+  session: DaemonSession['session'],
+  dataDir: string,
+): boolean {
+  if (session.status !== 'active') return false;
+  let blocks = session.turnDeliveryBlocks;
+  let changed = false;
+  for (const marker of readSendMarkerTail(dataDir, session.sessionId)) {
+    const turnId = marker.turnId;
+    const messageId = marker.messageId;
+    const at = marker.sentAtMs;
+    if (!turnId || !messageId || typeof at !== 'number' || !Number.isFinite(at)
+      || marker.deliveryKind !== 'current_session_send' || isMaintenanceTurnId(turnId)) continue;
+    const old = blocks?.[turnId];
+    if (marker.taskDelivery === 'blocked') {
+      const differentAttempt = !!old && old.dispatchAttempt !== undefined && marker.dispatchAttempt !== undefined
+        && old.dispatchAttempt !== marker.dispatchAttempt;
+      if (differentAttempt && marker.dispatchAttempt! < old!.dispatchAttempt!) continue;
+      if (!differentAttempt && old && (old.at === at || (old.messageId !== undefined && old.messageId === messageId))) continue;
+      if (!differentAttempt && old && (at < old.at || (old.resolvedAt !== undefined && at <= old.resolvedAt))) continue;
+      if (session.lastTurn?.turnId === turnId && session.lastTurn.dispatchAttempt !== undefined
+        && marker.dispatchAttempt !== undefined && session.lastTurn.dispatchAttempt > marker.dispatchAttempt) continue;
+      const reason = marker.previewText?.replace(/\s+/g, ' ').trim().slice(0, 500);
+      blocks = withTurnDeliveryBlock(blocks, turnId, {
+        at, messageId,
+        ...(marker.dispatchAttempt !== undefined ? { dispatchAttempt: marker.dispatchAttempt } : {}),
+        ...(reason ? { reason } : {}),
+        ...(!differentAttempt && old?.terminalStatus ? { terminalStatus: old.terminalStatus } : {}),
+      });
+      changed = true;
+      continue;
+    }
+    if (marker.taskDelivery !== 'result' || marker.responseKind !== 'auxiliary' || !old
+      || !attemptsMatch(old.dispatchAttempt, marker.dispatchAttempt) || old.resolvedBy
+      || (old.messageId !== undefined && old.messageId === messageId) || at <= old.at) continue;
+    const summary = replySummaryLine(marker.previewText);
+    blocks = {
+      ...blocks,
+      [turnId]: { ...old, resolvedBy: messageId, resolvedAt: at, ...(summary ? { resultSummary: summary } : {}) },
+    };
+    changed = true;
+  }
+  if (changed) session.turnDeliveryBlocks = blocks;
+  return changed;
+}
+
 /** `botmux send --response-kind final` 的正文预览在 turn-sends 里，按 turnId 从尾部反查。 */
-function readFinalSendText(dataDir: string, sessionId: string, turnId: string): string | undefined {
+function readFinalSendText(dataDir: string, sessionId: string, turnId: string, dispatchAttempt?: number): string | undefined {
   const rows = readSendMarkerTail(dataDir, sessionId);
   for (let i = rows.length - 1; i >= 0; i--) {
     const row = rows[i]!;
-    if (row.turnId === turnId && row.responseKind === 'final' && typeof row.previewText === 'string') {
+    if (row.turnId === turnId && attemptsMatch(row.dispatchAttempt, dispatchAttempt)
+      && row.responseKind === 'final' && typeof row.previewText === 'string') {
       return row.previewText;
     }
   }
   return undefined;
 }
 
-export function readFinalSendPreview(dataDir: string, sessionId: string, turnId: string): string | undefined {
-  return replySummaryLine(readFinalSendText(dataDir, sessionId, turnId));
+export function readFinalSendPreview(
+  dataDir: string,
+  sessionId: string,
+  turnId: string,
+  dispatchAttempt?: number,
+): string | undefined {
+  return replySummaryLine(readFinalSendText(dataDir, sessionId, turnId, dispatchAttempt));
 }
 
 /** Bounded multiline reply used only as generation context, not as the dashboard summary. */
@@ -363,11 +599,16 @@ export function turnFinalText(ds: DaemonSession, turnId: string, dataDir: string
   return finalFullTexts.get(ds)?.get(turnId) ?? boundedFinalText(readFinalSendText(dataDir, ds.session.sessionId, turnId));
 }
 
-export function turnFinalSummary(ds: DaemonSession, turnId: string, dataDir: string): string | undefined {
+export function turnFinalSummary(
+  ds: DaemonSession,
+  turnId: string,
+  dataDir: string,
+  dispatchAttempt?: number,
+): string | undefined {
   // 解除阻碍的是另发的结果消息，摘要取它，不取报阻碍的那条。
   const block = ds.session.turnDeliveryBlocks?.[turnId];
-  if (block?.resolvedBy) return block.resultSummary;
-  return finalTexts.get(ds)?.get(turnId) ?? readFinalSendPreview(dataDir, ds.session.sessionId, turnId);
+  if (block && attemptsMatch(block.dispatchAttempt, dispatchAttempt) && taskResultResolved(block)) return block.resultSummary;
+  return finalTexts.get(ds)?.get(turnId) ?? readFinalSendPreview(dataDir, ds.session.sessionId, turnId, dispatchAttempt);
 }
 
 function commitLastTurn(ds: DaemonSession, lastTurn: SessionLastTurn): boolean {
@@ -385,7 +626,16 @@ function commitLastTurn(ds: DaemonSession, lastTurn: SessionLastTurn): boolean {
     logger.warn(`[${sessionId.slice(0, 8)}] turn outcome save failed: ${err instanceof Error ? err.message : String(err)}`);
     return false;
   }
-  dashboardEventBus.publish({ type: 'session.update', body: { sessionId, patch: { lastTurn } } });
+  dashboardEventBus.publish({
+    type: 'session.update',
+    body: {
+      sessionId,
+      patch: {
+        lastTurn,
+        ...(ds.session.turnDeliveryBlocks ? { turnDeliveryBlocks: ds.session.turnDeliveryBlocks } : {}),
+      },
+    },
+  });
   const unchanged = previous?.turnId === lastTurn.turnId && previous.outcome === lastTurn.outcome;
   if (lastTurn.outcome !== 'no_output' && !unchanged && ds.session.chatId) emitSessionTaskEvent({ chatId: ds.session.chatId, sessionId });
   return true;
@@ -433,18 +683,23 @@ export async function recordTurnOutcome(
   const dataDir = opts.dataDir ?? config.session.dataDir;
   // 发送标记比举手状态更经得住写盘失败和 daemon 重启：只按它补记阻碍和结果，不重发任何消息。
   for (const marker of readSendMarkerTail(dataDir, ds.session.sessionId)) {
-    if (marker.turnId === terminal.turnId && marker.taskDelivery && marker.deliveryKind === 'current_session_send') {
+    if (marker.turnId === terminal.turnId && marker.taskDelivery
+      && marker.deliveryKind === 'current_session_send'
+      && attemptsMatch(marker.dispatchAttempt, terminal.dispatchAttempt)) {
       noteExplicitTaskReceipt(ds, { ...marker, turnId: terminal.turnId });
     }
   }
-  const blocked = isTurnBlocked(ds, terminal.turnId);
-  const resolved = !!ds.session.turnDeliveryBlocks?.[terminal.turnId]?.resolvedBy;
-  const ownKind = finalKinds.get(ds)?.get(terminal.turnId);
-  const effectiveKind = ownKind ?? (fallbackTurnId ? finalKinds.get(ds)?.get(fallbackTurnId) : undefined);
+  const block = ds.session.turnDeliveryBlocks?.[terminal.turnId];
+  const matchingBlock = block && attemptsMatch(block.dispatchAttempt, terminal.dispatchAttempt) ? block : undefined;
+  const blocked = isTurnBlocked(ds, terminal.turnId, terminal.dispatchAttempt);
+  const resolved = !blocked && taskResultResolved(matchingBlock);
+  const humanAcknowledged = matchingBlock?.resolvedByHuman === true;
+  const ownKind = finalKinds.get(ds)?.get(terminal.turnId)?.kind;
+  const effectiveKind = ownKind ?? (fallbackTurnId ? finalKinds.get(ds)?.get(fallbackTurnId)?.kind : undefined);
   const outcome = classifyTurnOutcome(terminal, {
     recoveryHandled: opts.recoveryHandled,
-    finalDelivered: terminal.status === 'completed' && (resolved
-      || (opts.isFinalDelivered() && !blocked && effectiveKind !== 'diagnostic')),
+    finalDelivered: terminal.status === 'completed' && !blocked && !humanAcknowledged && (resolved
+      || (opts.isFinalDelivered() && effectiveKind !== 'diagnostic')),
   });
   opts.onClassified?.(outcome);
   if (outcomeSeq.get(ds) !== seq) return undefined;
@@ -461,19 +716,25 @@ export async function recordTurnOutcome(
     return undefined;
   }
   heldBackNoOutput.delete(ds);
-  const block = ds.session.turnDeliveryBlocks?.[terminal.turnId];
-  if (block) {
+  if (matchingBlock) {
     // 和本轮结果一起落盘：重启后迟到的结果回执要靠它判断这一轮是否正常结束。
-    ds.session.turnDeliveryBlocks = { ...ds.session.turnDeliveryBlocks, [terminal.turnId]: { ...block, terminalStatus: terminal.status } };
+    ds.session.turnDeliveryBlocks = {
+      ...ds.session.turnDeliveryBlocks,
+      [terminal.turnId]: { ...matchingBlock, terminalStatus: terminal.status },
+    };
   }
+  const fallbackDispatchAttempt = fallbackTurnId
+    ? (absorbedHostForTurn(ds, terminal.turnId)?.hostDispatchAttempt ?? terminal.dispatchAttempt)
+    : undefined;
   const summary = outcome === 'delivered'
-    ? (turnFinalSummary(ds, terminal.turnId, dataDir)
-      ?? (fallbackTurnId ? turnFinalSummary(ds, fallbackTurnId, dataDir) : undefined))
+    ? (turnFinalSummary(ds, terminal.turnId, dataDir, terminal.dispatchAttempt)
+      ?? (fallbackTurnId ? turnFinalSummary(ds, fallbackTurnId, dataDir, fallbackDispatchAttempt) : undefined))
     : undefined;
   const lastTurn: SessionLastTurn = {
     turnId: terminal.turnId,
     outcome,
     at,
+    ...(terminal.dispatchAttempt !== undefined ? { dispatchAttempt: terminal.dispatchAttempt } : {}),
     ...(startedAt !== undefined ? { startedAt } : {}),
     ...(summary ? { summary } : {}),
     ...(outcome === 'interrupted' ? { errorCode: terminal.errorCode ?? terminal.status } : {}),
@@ -526,6 +787,7 @@ export function recordUnstartedTurnExpiry(
     turnId,
     outcome: 'interrupted',
     at,
+    ...(claim.dispatchAttempt !== undefined ? { dispatchAttempt: claim.dispatchAttempt } : {}),
     ...(startedAt !== undefined ? { startedAt } : {}),
     errorCode: NO_TRANSCRIPT_START_ERROR_CODE,
     ...(detail ? { detail } : {}),
@@ -545,28 +807,46 @@ export function noteLateFinalReply(
   turnId: string,
   opts: { now?: () => number; dataDir?: string; exactAttempt?: { dispatchAttempt?: number } } = {},
 ): SessionLastTurn | undefined {
-  // 报了阻碍的轮，之后送达的回复（多是阻碍说明本身）不把它补成已交付。
-  if (isTurnBlocked(ds, turnId)) return undefined;
-  noteAnswered(ds, turnId);
   const terminal = terminalStatuses.get(ds)?.get(turnId);
+  const dispatchAttempt = opts.exactAttempt?.dispatchAttempt ?? terminal?.dispatchAttempt;
+  const block = ds.session.turnDeliveryBlocks?.[turnId];
+  if (block?.resolvedByHuman === true && attemptsMatch(block.dispatchAttempt, dispatchAttempt)) return undefined;
+  // 报了阻碍的轮，之后送达的回复（多是阻碍说明本身）不把它补成已交付。
+  if (isTurnBlocked(ds, turnId, dispatchAttempt)) return undefined;
+  noteAnswered(ds, turnId);
   if (terminal?.status !== 'completed'
     || (opts.exactAttempt && terminal.dispatchAttempt !== opts.exactAttempt.dispatchAttempt)) return undefined;
   const current = ds.session.lastTurn;
   const heldBack = heldBackNoOutput.get(ds);
   // 之后又来了新消息：这一轮已经不是「本轮」，补登会把它重新顶成当前结果。
-  const sameTurnNoOutput = !!current && sameMergedTurnGroup(ds, current.turnId, turnId) && current.outcome === 'no_output' && resultStillCurrent(ds, current);
+  const sameTurnNoOutput = !!current && sameMergedTurnGroup(ds, current.turnId, turnId)
+    && (current.turnId !== turnId || attemptsMatch(current.dispatchAttempt, dispatchAttempt))
+    && current.outcome === 'no_output' && resultStillCurrent(ds, current);
   const heldBackTurn = !!heldBack && sameMergedTurnGroup(ds, heldBack.turnId, turnId) && !(ds.lastMessageAt > heldBack.at);
   if (!sameTurnNoOutput && !heldBackTurn) return undefined;
-  heldBackNoOutput.delete(ds);
   const resolvedTurnId = sameTurnNoOutput ? current!.turnId : heldBack!.turnId;
+  const resolvedDispatchAttempt = resolvedTurnId === turnId ? dispatchAttempt
+    : current?.turnId === resolvedTurnId ? current.dispatchAttempt : undefined;
+  // A merged host's final must still pass the target member's own block/human
+  // guard; attempt numbers are compared only within one concrete turnId.
+  if (isTurnBlocked(ds, resolvedTurnId, resolvedDispatchAttempt)) return undefined;
+  const resolvedBlock = ds.session.turnDeliveryBlocks?.[resolvedTurnId];
+  if (resolvedBlock?.resolvedByHuman === true
+    && attemptsMatch(resolvedBlock.dispatchAttempt, resolvedDispatchAttempt)) return undefined;
+  heldBackNoOutput.delete(ds);
   const dataDir = opts.dataDir ?? config.session.dataDir;
-  const summary = turnFinalSummary(ds, resolvedTurnId, dataDir)
-    ?? (resolvedTurnId !== turnId ? turnFinalSummary(ds, turnId, dataDir) : undefined);
+  const absorbedHost = absorbedHostForTurn(ds, resolvedTurnId);
+  const summaryHostTurnId = absorbedHost?.hostTurnId ?? (resolvedTurnId !== turnId ? turnId : undefined);
+  const summaryHostAttempt = absorbedHost?.hostDispatchAttempt ?? dispatchAttempt;
+  const summary = turnFinalSummary(ds, resolvedTurnId, dataDir, resolvedDispatchAttempt)
+    ?? (summaryHostTurnId && summaryHostTurnId !== resolvedTurnId
+      ? turnFinalSummary(ds, summaryHostTurnId, dataDir, summaryHostAttempt) : undefined);
   const startedAt = turnStarts.get(ds)?.get(resolvedTurnId) ?? turnStarts.get(ds)?.get(turnId);
   const lastTurn: SessionLastTurn = {
     turnId: resolvedTurnId,
     outcome: 'delivered',
     at: (opts.now ?? Date.now)(),
+    ...(resolvedDispatchAttempt !== undefined ? { dispatchAttempt: resolvedDispatchAttempt } : {}),
     ...(startedAt !== undefined ? { startedAt } : {}),
     ...(summary ? { summary } : {}),
   };
