@@ -23263,7 +23263,7 @@ botmux bots — 机器人协作花名册 / 团队补人
 
   try {
     const { listChatBotMembers } = await import('./im/lark/client.js');
-    const chatBots = await listChatBotMembers(appId, targetChatId);
+    const chatBots = await listChatBotMembers(appId, targetChatId, { strict: requestedChatId !== undefined });
     // An explicit cross-chat query is used to obtain mention identities. Legacy
     // fallback rows may carry another app's self-scoped open_id, so expose only
     // rows this observer-scoped result proves mentionable; never "repair" them
@@ -23282,7 +23282,7 @@ botmux bots — 机器人协作花名册 / 团队补人
     }
     // Default current-chat behavior keeps its legacy bots-info.json fallback.
     const result = formatBotInfoEntriesForCli(botEntries, appId, collaborationFactsFor(botEntries.map(bot => bot.larkAppId)));
-    console.log(JSON.stringify({ sessionId: sid, chatId: s.chatId, bots: result, total: result.length, collaborationHelp, note: `chat query failed: ${err.message}` }, null, 2));
+    console.log(JSON.stringify({ sessionId: sid, bots: result, total: result.length, collaborationHelp, note: `chat query failed: ${err.message}` }, null, 2));
   }
 }
 

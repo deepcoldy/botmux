@@ -105,12 +105,23 @@ describe('botmux bots list --chat-id', () => {
     expect(String(result.stderr)).not.toContain('ROSTER_LOOKUP=');
   });
 
-  it('does not substitute a worker self-scoped registry open_id when the live target roster fails', () => {
+  it('fails closed on a live target-roster error without leaking any shared self-scoped open_id', () => {
     seedSession();
     const result = run(['bots', 'list', '--chat-id', 'oc_dispatch'], { mode: 'api-error' });
+    expect(result.status).toBe(1);
+    const combined = `${result.stdout}\n${result.stderr}`;
+    expect(combined).not.toContain('ou_worker_self_registry');
+    expect(combined).not.toContain('ou_caller_self_registry');
+    expect(combined).toContain('live members/bots lookup failed');
+  });
+
+  it('keeps the legacy fallback and response shape for a default current-chat query', () => {
+    seedSession();
+    const result = run(['bots', 'list'], { mode: 'api-error' });
     expect(result.status, String(result.stderr)).toBe(0);
     const payload = JSON.parse(String(result.stdout));
-    expect(payload.bots.find((bot: any) => bot.larkAppId === WORKER_APP_ID)).toBeUndefined();
-    expect(String(result.stdout)).not.toContain('ou_worker_self_registry');
+    expect(payload.chatId).toBe('oc_owner_dm');
+    expect(payload.bots.find((bot: any) => bot.larkAppId === WORKER_APP_ID))
+      .toMatchObject({ openId: 'ou_worker_self_registry', mentionable: false, mentionSource: 'self' });
   });
 });

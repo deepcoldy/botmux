@@ -4106,7 +4106,7 @@ function buildChatBotsFromMembersBotsApi(
   return out;
 }
 
-export async function listChatBotMembers(larkAppId: string, chatId: string): Promise<ChatBotMember[]> {
+export async function listChatBotMembers(larkAppId: string, chatId: string, options: { strict?: boolean } = {}): Promise<ChatBotMember[]> {
   // Single name-key normalizer used for EVERY cross-source name match below
   // (cross-ref ⇄ bots-info ⇄ observed). Trim-only: strips incidental leading/
   // trailing whitespace but stays case-sensitive, so two genuinely distinct bots
@@ -4183,6 +4183,14 @@ export async function listChatBotMembers(larkAppId: string, chatId: string): Pro
   const configured: ChatBotMember[] = configuredResults.filter((r): r is ChatBotMember => r !== null);
 
   const discovery = config.chatBotDiscovery;
+  if (options.strict) {
+    // Explicit cross-chat identity lookups are live-only: every returned openId
+    // must come from this app's /members/bots response for this exact chat. Never
+    // fall back to shared self-scoped registry identities or observed history.
+    const apiResult = await listChatBotsViaMembersBots(larkAppId, chatId, discovery?.listBotsApiTimeoutMs ?? 3_000);
+    if (!apiResult.ok) throw new Error(`live members/bots lookup failed for ${larkAppId} in ${chatId}: ${apiResult.reason}`);
+    return buildChatBotsFromMembersBotsApi(apiResult.items, larkAppId, configured, crossRef, norm);
+  }
   if (discovery?.listBotsApiEnabled) {
     const failureKey = larkAppId;
     const cachedFailure = listBotsApiFailures.get(failureKey);

@@ -942,20 +942,38 @@ export class DecisionBoardService {
     let entries: TaskNoticeEntry[] = [];
     try {
       const watched = chats.filter(c => c !== steward.chatId);
-      const candidates = this.store().itemsForChats(this.appId, watched);
-      if (!candidates.length) return 0;
-      const states = await this.chatStatesFor([candidates.flatMap(({ item, links }) =>
+      const initialCandidates = this.store().itemsForChats(this.appId, watched);
+      if (!initialCandidates.length) return 0;
+      const states = await this.chatStatesFor([initialCandidates.flatMap(({ item, links }) =>
         itemChatScopes(item, links, steward.chatId).filter(scope => watched.includes(scope.chatId)))], true);
       const locale = this.deps.locale();
-      // 读状态可能花了一阵：按此刻的事项判断（期间管家可能已经更新、关掉或改了关联）。
+      // 读取可能花了一阵：必须按此刻的最新事项/关联/去重记录判断，不能用 await 前的
+      // 快照提醒已关闭、已改绑或已被其他写入处理过的事项。新出现的 thread scope 没读
+      // 过状态时排下一轮，绝不拿旧 scope 的结果顶替。
+      const candidates = this.store().itemsForChats(this.appId, watched);
+      const missing = new Set<string>();
+      for (const { item, links } of candidates) {
+        for (const scope of itemChatScopes(item, links, steward.chatId)) {
+          if (watched.includes(scope.chatId) && !states.has(chatTaskScopeKey(scope))) missing.add(scope.chatId);
+        }
+      }
+      if (missing.size) this.retryTaskChats([...missing]);
+      const entryKeys = new Set<string>();
       for (const { item, links, taskNotified } of candidates) {
         const since = stewardUpdatedAt(item);
         const itemLinks = this.itemLinks(item.seq);
         const link = itemLinks.appLink ?? itemLinks.url;
-        for (const scope of itemChatScopes(item, links, steward.chatId)) {
+        const scopes = itemChatScopes(item, links, steward.chatId)
+          .sort((a, b) => Number(!!b.threadId) - Number(!!a.threadId));
+        for (const scope of scopes) {
           const state = watched.includes(scope.chatId) ? states.get(chatTaskScopeKey(scope)) : undefined;
           const hint = state ? taskHintForChat(state, since) : undefined;
           if (!hint || taskNotified.includes(hint.key)) continue;
+          // chat-only 与 thread 可能同时命中同一 session/turn；同一事项的同一结果只
+          // 提醒一次，优先保留更具体的 thread 链接。持久去重 key 保持原协议不变。
+          const entryKey = `${item.seq}:${hint.key}`;
+          if (entryKeys.has(entryKey)) continue;
+          entryKeys.add(entryKey);
           const chatLink = links.find(l => (scope.threadId
             ? l.kind === 'thread' && l.ref === `${scope.chatId}/${scope.threadId}`
             : l.kind === 'chat' && l.ref === scope.chatId));

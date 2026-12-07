@@ -414,7 +414,7 @@ function healChatFields(db: DatabaseSyncLike): void {
       WHERE l.app_id = board_items.app_id AND l.seq = board_items.seq AND l.kind = 'chat' AND l.ref = board_items.primary_chat);`);
   db.exec(`UPDATE board_items SET no_chat_reason = NULL
     WHERE no_chat_reason IS NOT NULL AND EXISTS (SELECT 1 FROM board_links l
-      WHERE l.app_id = board_items.app_id AND l.seq = board_items.seq AND l.kind = 'chat');`);
+      WHERE l.app_id = board_items.app_id AND l.seq = board_items.seq AND l.kind IN ('chat', 'thread'));`);
 }
 
 interface DraftRow {
@@ -759,8 +759,8 @@ export class DecisionBoardStore {
     if (patch.noChatReason !== undefined && !patch.noChatReason.trim()) {
       throw new BoardError('no_chat_reason_required', '--no-chat 要写明为什么没有群');
     }
-    if (patch.noChatReason !== undefined && patch.links?.some(l => l.kind === 'chat')) {
-      throw new BoardError('no_chat_conflict', '同时给了群（--link chat=）和无群原因（--no-chat），只能二选一');
+    if (patch.noChatReason !== undefined && patch.links?.some(l => l.kind === 'chat' || l.kind === 'thread')) {
+      throw new BoardError('no_chat_conflict', '同时给了群/话题（--link chat= 或 --link thread=）和无群原因（--no-chat），只能二选一');
     }
     if (patch.dependsOn && patch.dependsOn.length > BOARD_LIMITS.linksPerItem) {
       throw new BoardError('too_many_depends', `依赖最多 ${BOARD_LIMITS.linksPerItem} 项`);
@@ -810,8 +810,8 @@ export class DecisionBoardStore {
       if (l.label !== undefined) relabelLink.run(l.label, appId, seq, l.kind, l.ref);
       if (check) recheckLink.run(check, name, appId, seq, l.kind, l.ref);
     }
-    // 挂上了群，「无群原因」就不再成立：清掉，之后这项的群再被删光时会重新标成缺群。
-    if (links.some(l => l.kind === 'chat')) {
+    // 挂上了群或话题，「无群原因」就不再成立：清掉，之后这些关联再被删光时会重新标成缺群。
+    if (links.some(l => l.kind === 'chat' || l.kind === 'thread')) {
       this.stmt('UPDATE board_items SET no_chat_reason = NULL WHERE app_id = ? AND seq = ?').run(appId, seq);
     }
     const count = (this.stmt('SELECT COUNT(*) AS n FROM board_links WHERE app_id = ? AND seq = ?').get(appId, seq) as { n: number }).n;
@@ -855,12 +855,14 @@ export class DecisionBoardStore {
 
   /**
    * 主群 / 无群原因。在关联写完之后调用（同一事务），按写完后的关联核对：主群必须是这一项的
-   * chat 关联之一；有 chat 关联时不收无群原因。不改 rev（与关联一样不算待拍板内容）。
+   * chat 关联之一；有 chat 或 thread 关联时不收无群原因。不改 rev（与关联一样不算待拍板内容）。
    */
   private applyChatFields(appId: string, seq: number, patch: ItemPatch, at: number, actorRef?: string): void {
     if (patch.primaryChat === undefined && patch.noChatReason === undefined) return;
     const chats = new Set((this.stmt(`SELECT ref FROM board_links WHERE app_id = ? AND seq = ? AND kind = 'chat'`)
       .all(appId, seq) as Array<{ ref: string }>).map(r => r.ref));
+    const locationCount = (this.stmt(`SELECT COUNT(*) AS n FROM board_links
+      WHERE app_id = ? AND seq = ? AND kind IN ('chat', 'thread')`).get(appId, seq) as { n: number }).n;
     const row = this.itemRow(appId, seq)!;
     if (patch.primaryChat !== undefined) {
       if (!chats.has(patch.primaryChat)) {
@@ -872,8 +874,8 @@ export class DecisionBoardStore {
       }
     }
     if (patch.noChatReason !== undefined) {
-      if (chats.size > 0) {
-        throw new BoardError('chat_already_linked', `#${seq} 已经关联了群，--no-chat 只用于没有群的事项；要去掉群先 --unlink chat=oc_…`);
+      if (locationCount > 0) {
+        throw new BoardError('chat_already_linked', `#${seq} 已经关联了群或话题，--no-chat 只用于没有群的事项；要先去掉全部 chat/thread 关联`);
       }
       const reason = patch.noChatReason.trim();
       if ((row.no_chat_reason ?? '') !== reason) {
