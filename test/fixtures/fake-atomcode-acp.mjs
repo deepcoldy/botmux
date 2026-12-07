@@ -93,10 +93,16 @@ const replyPromptCancelled = (delayMs = 0) => {
   promptId = undefined;
   clearTimeout(pendingCancelTimer);
   pendingCancelTimer = undefined;
-  if (delayMs > 0) {
-    setTimeout(() => send({ id: idToCancel, result: { stopReason: 'cancelled' } }), delayMs);
-  } else {
+  // Deterministic signal that the prompt was settled cooperatively with
+  // stopReason:'cancelled' (as opposed to the parent's 1500ms grace teardown).
+  const emitReply = () => {
+    log({ event: 'prompt_cancel_reply', promptId: idToCancel });
     send({ id: idToCancel, result: { stopReason: 'cancelled' } });
+  };
+  if (delayMs > 0) {
+    setTimeout(emitReply, delayMs);
+  } else {
+    emitReply();
   }
 };
 

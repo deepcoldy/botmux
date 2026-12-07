@@ -37,7 +37,7 @@ const LIVE_CONFIG_TIMEOUT_MS = 6_000;
 const CLOSE_REQUEST_TIMEOUT_MS = 6_000;
 // Brief cooperative window after `session/cancel` so AtomCode can drop its
 // `setsid()` bash tool children before we SIGTERM the ACP process group.
-const CANCEL_GRACE_TIMEOUT_MS = 1_500;
+export const CANCEL_GRACE_TIMEOUT_MS = 1_500;
 const GRACEFUL_EXIT_TIMEOUT_MS = 1_500;
 // Bounded cross-process lease-contention retry window on session/resume|load.
 // Covers an overlapping retiring runner's graceful teardown ceiling
@@ -597,22 +597,18 @@ class AtomcodeAcpConnection {
         try {
           // Unpark any server-initiated permission/form RPC before session/cancel so
           // AtomCode's inline turn loop does not stay blocked until CANCEL_GRACE_TIMEOUT_MS.
-          // Coalesce into a single stdin write so the child receives both frames together
-          // instead of racing prompt settlement against reading session/cancel.
-          const cancelFrames: string[] = [];
           for (const [reqId, reqMethod] of state.incoming) {
             const cancelResult = reqMethod === 'session/request_permission'
               ? { outcome: { outcome: 'cancelled' } }
               : { action: 'cancel' };
-            cancelFrames.push(`${JSON.stringify({ jsonrpc: '2.0', id: reqId, result: cancelResult })}\n`);
+            this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: reqId, result: cancelResult })}\n`);
           }
           state.incoming.clear();
-          cancelFrames.push(`${JSON.stringify({
+          this.child.stdin.write(`${JSON.stringify({
             jsonrpc: '2.0',
             method: 'session/cancel',
             params: { sessionId: this.sessionId },
           })}\n`);
-          this.child.stdin.write(cancelFrames.join(''));
           // Allow AtomCode to process `session/cancel` and drop `setsid()` bash
           // children before escalating to SIGTERM on the ACP process group.
           cancelTimer = setTimeout(() => this.fail(new Error('atomcode_acp_aborted')), CANCEL_GRACE_TIMEOUT_MS);

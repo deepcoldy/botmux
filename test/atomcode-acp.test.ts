@@ -6,6 +6,7 @@ import {
   AtomcodeAcpSession,
   type AtomcodeAcpSessionOptions,
   type AtomcodeAcpTurnOptions,
+  CANCEL_GRACE_TIMEOUT_MS,
   createAtomcodeFrameReader,
   parseAtomcodeIdleTimeout,
 } from '../src/services/atomcode-acp.js';
@@ -620,7 +621,8 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     const tAsk = Date.now();
     await sAsk.close(true);
     await expect(askTurn).rejects.toThrow();
-    expect(Date.now() - tAsk).toBeLessThan(5_000);
+    // Must settle via the cooperative cancel reply before the 1500ms grace teardown.
+    expect(Date.now() - tAsk).toBeLessThan(CANCEL_GRACE_TIMEOUT_MS);
     expect(inputAborted).toBe(true);
     expect(waiting).toBe(false);
     await waitFor(() =>
@@ -629,6 +631,10 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     );
     expect(fAsk.readLog().some(e => e.event === 'interaction_cancelled' && e.id === 'form-1')).toBe(true);
     expect(fAsk.readLog().filter(e => e.event === 'cancel_received')).toHaveLength(1);
+    // Deterministic proof the prompt was settled with stopReason:'cancelled',
+    // not by the parent's grace-timeout forced teardown.
+    await waitFor(() => fAsk.readLog().some(e => e.event === 'prompt_cancel_reply'));
+    expect(fAsk.readLog().filter(e => e.event === 'prompt_cancel_reply')).toHaveLength(1);
     releaseLateInput();
 
     // 4. Negative idleTimeoutMs is rejected fail-closed.
@@ -660,6 +666,8 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     await expect(turn).rejects.toThrow(/aborted/);
     await waitFor(() => f.readLog().some(e => e.event === 'cancel_received'));
     expect(f.readLog().some(e => e.event === 'cancel_received')).toBe(true);
+    await waitFor(() => f.readLog().some(e => e.event === 'prompt_cancel_reply'));
+    expect(f.readLog().filter(e => e.event === 'prompt_cancel_reply')).toHaveLength(1);
     await session.close();
   });
 
@@ -830,13 +838,16 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     const tPerm = Date.now();
     permController.abort();
     await expect(permTurn).rejects.toThrow(/aborted/);
-    expect(Date.now() - tPerm).toBeLessThan(3_000);
+    // Must settle via the cooperative cancel reply before the 1500ms grace teardown.
+    expect(Date.now() - tPerm).toBeLessThan(CANCEL_GRACE_TIMEOUT_MS);
     await waitFor(() =>
       fPerm.readLog().some(e => e.event === 'interaction_cancelled' && e.id === 'perm-1')
       && fPerm.readLog().some(e => e.event === 'cancel_received'),
     );
     expect(fPerm.readLog().some(e => e.event === 'interaction_cancelled' && e.id === 'perm-1')).toBe(true);
     expect(fPerm.readLog().filter(e => e.event === 'cancel_received')).toHaveLength(1);
+    await waitFor(() => fPerm.readLog().some(e => e.event === 'prompt_cancel_reply'));
+    expect(fPerm.readLog().filter(e => e.event === 'prompt_cancel_reply')).toHaveLength(1);
     await sPerm.close();
 
     // 2. close(true) during an active turn sends session/cancel once and waits cooperatively instead of SIGKILLing at 1ms.
@@ -857,9 +868,12 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     await sGrace.close(true);
     await expect(hangTurn).rejects.toThrow(/aborted|closed/);
     expect(Date.now() - tGrace).toBeGreaterThanOrEqual(120);
-    expect(Date.now() - tGrace).toBeLessThan(4_000);
+    // The 150ms delayed cooperative reply must settle before the 1500ms grace escalation.
+    expect(Date.now() - tGrace).toBeLessThan(CANCEL_GRACE_TIMEOUT_MS);
     await waitFor(() => fGrace.readLog().some(e => e.event === 'cancel_received'));
     expect(fGrace.readLog().filter(e => e.event === 'cancel_received')).toHaveLength(1);
+    await waitFor(() => fGrace.readLog().some(e => e.event === 'prompt_cancel_reply'));
+    expect(fGrace.readLog().filter(e => e.event === 'prompt_cancel_reply')).toHaveLength(1);
   });
 
   it('settles active turns and teardown promptly on OS exit even when a detached grandchild inherits stdio', async () => {
