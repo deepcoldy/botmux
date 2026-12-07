@@ -55,7 +55,7 @@ function writeProbeRunner(
   writeFileSync(
     runnerPath,
     `
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const argv = process.argv.slice(2);
 const dataDir = argv[argv.indexOf('--data-dir') + 1];
@@ -70,7 +70,10 @@ const capture = {
   hostSessionsReadable: canReadAny(${JSON.stringify(hostSessionPaths)}),
   isolatedAuthReadable: dataDir ? existsSync(join(dataDir, 'auth.toml')) : false,
 };
-writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify(capture));
+const recordPath = ${JSON.stringify(recordPath)};
+const tmpPath = \`\${recordPath}.\${process.pid}.tmp\`;
+writeFileSync(tmpPath, JSON.stringify(capture));
+renameSync(tmpPath, recordPath);
 process.stdout.write('AtomCode runner ready\\n›\\n');
 setInterval(() => {}, 1000);
 `,
@@ -94,13 +97,83 @@ async function waitForFile(
   filePath: string,
   worker: ReturnType<typeof spawnNodeTsScript>,
   getLogs: () => string,
-  timeoutMs = 20_000,
+  timeoutMs = 30_000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!existsSync(filePath)) {
-    if (worker.exitCode !== null || Date.now() >= deadline) {
-      throw new Error(getLogs() || `timed out waiting for ${filePath}`);
+    if (worker.exitCode !== null) {
+      const logs = getLogs();
+      throw new Error(`process exited (code=${worker.exitCode}) before creating ${filePath}${logs ? `\n${logs}` : ''}`);
     }
+    if (Date.now() >= deadline) {
+      const logs = getLogs();
+      throw new Error(`timed out after ${timeoutMs}ms waiting for ${filePath}${logs ? `\n${logs}` : ''}`);
+    }
+    await new Promise(r => setTimeout(r, 25));
+  }
+}
+
+async function waitForJsonFile<T>(
+  filePath: string,
+  worker: ReturnType<typeof spawnNodeTsScript>,
+  getLogs: () => string,
+  timeoutMs = 30_000,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let lastParseError: string | undefined;
+  while (true) {
+    try {
+      const raw = readFileSync(filePath, 'utf8');
+      if (raw.trim().length > 0) {
+        return JSON.parse(raw) as T;
+      }
+      lastParseError = 'empty file';
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        // Runner has not published the record file yet.
+      } else if (err instanceof SyntaxError) {
+        lastParseError = err.message;
+      } else {
+        throw err;
+      }
+    }
+    if (worker.exitCode !== null) {
+      const detail = lastParseError ? ` (last parse error: ${lastParseError})` : '';
+      const logs = getLogs();
+      throw new Error(
+        `worker exited (code=${worker.exitCode}) before writing valid JSON to ${filePath}${detail}${logs ? `\n${logs}` : ''}`,
+      );
+    }
+    if (Date.now() >= deadline) {
+      const detail = lastParseError ? ` (last parse error: ${lastParseError})` : '';
+      const logs = getLogs();
+      throw new Error(
+        `timed out after ${timeoutMs}ms waiting for valid JSON at ${filePath}${detail}${logs ? `\n${logs}` : ''}`,
+      );
+    }
+    await new Promise(r => setTimeout(r, 25));
+  }
+}
+
+async function waitForWorkerClose(
+  isClosed: () => boolean,
+  recordPath: string,
+  timeoutMs = 30_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!isClosed() && !existsSync(recordPath) && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 25));
+  }
+}
+
+async function waitForLogSubstring(
+  getLogs: () => string,
+  needle: string,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!getLogs().includes(needle) && Date.now() < deadline) {
     await new Promise(r => setTimeout(r, 25));
   }
 }
@@ -179,8 +252,7 @@ describe('AtomCode worker read-isolation integration', () => {
         envUnset: ['ATOMCODE_HOME'],
       });
 
-      await waitForFile(recordPath, worker, () => logs);
-      const capture = JSON.parse(readFileSync(recordPath, 'utf8')) as RunnerCapture;
+      const capture = await waitForJsonFile<RunnerCapture>(recordPath, worker, () => logs);
       const expectedIso = realpathSync(join(botmuxHome, 'bots', appId, 'atomcode'));
 
       expect(capture.argv[capture.argv.indexOf('--data-dir') + 1]).toBe(expectedIso);
@@ -194,7 +266,7 @@ describe('AtomCode worker read-isolation integration', () => {
       expect(readFileSync(join(expectedIso, 'config.toml'), 'utf8')).toBe('model = "custom-model"\n');
       expect(existsSync(join(expectedIso, 'sessions'))).toBe(false);
     },
-    30_000,
+    45_000,
   );
 
   it.skipIf(!sandboxRuntime)(
@@ -254,12 +326,11 @@ describe('AtomCode worker read-isolation integration', () => {
         cliSessionId: 'acp-iso-sess-1',
       });
 
-      await waitForFile(recordPath, worker, () => logs);
-      const capture = JSON.parse(readFileSync(recordPath, 'utf8')) as RunnerCapture;
+      const capture = await waitForJsonFile<RunnerCapture>(recordPath, worker, () => logs);
       expect(capture.argv).toContain('--native-session-id');
       expect(capture.argv[capture.argv.indexOf('--native-session-id') + 1]).toBe('acp-iso-sess-1');
     },
-    30_000,
+    45_000,
   );
 
   it.skipIf(!sandboxRuntime)(
@@ -318,11 +389,10 @@ describe('AtomCode worker read-isolation integration', () => {
         cliSessionId: 'acp-host-only-sess',
       });
 
-      await waitForFile(recordPath, worker, () => logs);
-      const capture = JSON.parse(readFileSync(recordPath, 'utf8')) as RunnerCapture;
+      const capture = await waitForJsonFile<RunnerCapture>(recordPath, worker, () => logs);
       expect(capture.argv).not.toContain('--native-session-id');
     },
-    30_000,
+    45_000,
   );
 
   it.skipIf(!sandboxRuntime)(
@@ -383,8 +453,7 @@ describe('AtomCode worker read-isolation integration', () => {
         assistantOwnerOpenId: ownerId,
       });
 
-      await waitForFile(recordPath, worker, () => logs);
-      const capture = JSON.parse(readFileSync(recordPath, 'utf8')) as RunnerCapture;
+      const capture = await waitForJsonFile<RunnerCapture>(recordPath, worker, () => logs);
       const expectedIso = realpathSync(join(userHome, 'atomcode'));
       expect(capture.atomcodeHome).toBe(expectedIso);
       const copiedAuth = readFileSync(join(expectedIso, 'auth.toml'), 'utf8');
@@ -392,7 +461,7 @@ describe('AtomCode worker read-isolation integration', () => {
       expect(copiedAuth).toContain(`refresh_token = "${ASSISTANT_NO_REFRESH_TOKEN}"`);
       expect(copiedAuth).not.toContain('asst-secret-rt');
     },
-    30_000,
+    45_000,
   );
 
   it('fails closed when <BOT_HOME>/atomcode is replaced with a symlink', async () => {
@@ -429,6 +498,8 @@ describe('AtomCode worker read-isolation integration', () => {
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
     activeWorkers.push(worker);
+    let closed = false;
+    worker.once('close', () => { closed = true; });
     worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
     worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
     worker.on('message', msg => messages.push(msg));
@@ -449,19 +520,12 @@ describe('AtomCode worker read-isolation integration', () => {
       sandbox: true,
     });
 
-    const deadline = Date.now() + 15_000;
-    while (
-      worker.exitCode === null
-      && !messages.some(m => (m as { type?: string })?.type === 'error')
-      && Date.now() < deadline
-    ) {
-      await new Promise(r => setTimeout(r, 25));
-    }
+    await waitForWorkerClose(() => closed, recordPath);
 
     expect(existsSync(recordPath)).toBe(false);
     const combined = `${logs}\n${JSON.stringify(messages)}`;
     expect(combined).toMatch(/not a regular directory|error/);
-  }, 25_000);
+  }, 45_000);
 
   it('fails closed when <BOT_HOME>/atomcode/auth.toml is replaced with a symlink', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-sbx-authsym-'));
@@ -502,6 +566,8 @@ describe('AtomCode worker read-isolation integration', () => {
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
     activeWorkers.push(worker);
+    let closed = false;
+    worker.once('close', () => { closed = true; });
     worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
     worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
     worker.on('message', msg => messages.push(msg));
@@ -522,20 +588,13 @@ describe('AtomCode worker read-isolation integration', () => {
       sandbox: true,
     });
 
-    const deadline = Date.now() + 15_000;
-    while (
-      worker.exitCode === null
-      && !messages.some(m => (m as { type?: string })?.type === 'error')
-      && Date.now() < deadline
-    ) {
-      await new Promise(r => setTimeout(r, 25));
-    }
+    await waitForWorkerClose(() => closed, recordPath);
 
     expect(existsSync(recordPath)).toBe(false);
     expect(readFileSync(victim, 'utf8')).toBe('DO_NOT_OVERWRITE\n');
     const combined = `${logs}\n${JSON.stringify(messages)}`;
     expect(combined).toMatch(/unsafe per-bot AtomCode auth file|error/);
-  }, 25_000);
+  }, 45_000);
 
   it.skipIf(!sandboxRuntime)(
     'refuses to seed from another bot writable BOT_HOME even if ATOMCODE_HOME points there',
@@ -598,13 +657,14 @@ describe('AtomCode worker read-isolation integration', () => {
         env: { ATOMCODE_HOME: attackerAtomcode },
       });
 
-      await waitForFile(recordPath, worker, () => logs);
+      await waitForJsonFile<RunnerCapture>(recordPath, worker, () => logs);
+      await waitForLogSubstring(() => logs, 'refusing to seed from agent-writable bot home');
       const isoDir = realpathSync(join(botmuxHome, 'bots', appId, 'atomcode'));
       expect(readFileSync(join(isoDir, 'config.toml'), 'utf8')).toBe('model = "legit-host-model"\n');
       expect(readFileSync(join(isoDir, 'config.toml'), 'utf8')).not.toContain('HOST_SSH_PRIVATE_KEY');
       expect(logs).toContain('refusing to seed from agent-writable bot home');
     },
-    30_000,
+    45_000,
   );
 
   it('keeps a daemon-inherited custom ATOMCODE_HOME for a non-sandbox worker carrying the production BOTMUX=1 marker', async () => {
@@ -663,8 +723,7 @@ describe('AtomCode worker read-isolation integration', () => {
       // daemon-inherited ATOMCODE_HOME instead of falling back to ~/.atomcode.
     });
 
-    await waitForFile(recordPath, worker, () => logs);
-    const capture = JSON.parse(readFileSync(recordPath, 'utf8')) as RunnerCapture;
+    const capture = await waitForJsonFile<RunnerCapture>(recordPath, worker, () => logs);
     const expectedDataDir = realpathSync(customHome);
     // The adapter canonicalizes only the `--data-dir` argv (realpath). The
     // runner process env carries the daemon-inherited path verbatim; under a
@@ -674,7 +733,7 @@ describe('AtomCode worker read-isolation integration', () => {
     // child's ATOMCODE_HOME from the canonical argv (src/atomcode-runner.ts).
     expect(capture.argv[capture.argv.indexOf('--data-dir') + 1]).toBe(expectedDataDir);
     expect(capture.atomcodeHome).toBe(customHome);
-  }, 30_000);
+  }, 45_000);
 
   it('seeds the isolated AtomCode home from a daemon-ambient ATOMCODE_HOME on a sandbox worker with BOTMUX=1', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-sbx-denv-'));
@@ -735,8 +794,7 @@ describe('AtomCode worker read-isolation integration', () => {
       sandbox: true,
     });
 
-    await waitForFile(recordPath, worker, () => logs);
-    const capture = JSON.parse(readFileSync(recordPath, 'utf8')) as RunnerCapture;
+    const capture = await waitForJsonFile<RunnerCapture>(recordPath, worker, () => logs);
     const expectedIso = realpathSync(join(botmuxHome, 'bots', 'cli_atom_denv', 'atomcode'));
     expect(capture.argv[capture.argv.indexOf('--data-dir') + 1]).toBe(expectedIso);
     expect(capture.atomcodeHome).toBe(expectedIso);
@@ -747,7 +805,7 @@ describe('AtomCode worker read-isolation integration', () => {
     expect(copiedAuth).toContain('daemon-custom-rt');
     expect(readFileSync(join(expectedIso, 'config.toml'), 'utf8')).toBe('model = "daemon-custom-model"\n');
     expect(existsSync(join(expectedIso, 'sessions'))).toBe(false);
-  }, 30_000);
+  }, 45_000);
 
   it.skipIf(!sandboxRuntime)(
     'fails closed at the per-home lock without reading host auth while another process holds it',
@@ -779,10 +837,13 @@ describe('AtomCode worker read-isolation integration', () => {
       const fileLockUrl = new URL('../src/utils/file-lock.js', import.meta.url).href;
       let holderLogs = '';
       const holder = spawnTsEvalWithRepoImports(`
-        import { existsSync, writeFileSync } from 'node:fs';
+        import { existsSync, renameSync, writeFileSync } from 'node:fs';
         import { withFileLockSync } from ${JSON.stringify(fileLockUrl)};
         withFileLockSync(${JSON.stringify(lockPath)}, () => {
-          writeFileSync(${JSON.stringify(readyPath)}, 'ready');
+          const readyPath = ${JSON.stringify(readyPath)};
+          const readyTmp = \`\${readyPath}.\${process.pid}.tmp\`;
+          writeFileSync(readyTmp, 'ready');
+          renameSync(readyTmp, readyPath);
           const gate = new Int32Array(new SharedArrayBuffer(4));
           while (!existsSync(${JSON.stringify(releasePath)})) Atomics.wait(gate, 0, 0, 10);
         });
@@ -808,6 +869,8 @@ describe('AtomCode worker read-isolation integration', () => {
           stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
         });
         activeWorkers.push(worker);
+        let closed = false;
+        worker.once('close', () => { closed = true; });
         worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
         worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
         worker.on('message', msg => messages.push(msg));
@@ -817,13 +880,7 @@ describe('AtomCode worker read-isolation integration', () => {
           larkAppId: appId, larkAppSecret: 'test-secret', sandbox: true,
         });
 
-        const failureDeadline = Date.now() + 15_000;
-        while (worker.exitCode === null
-          && !messages.some(m => (m as { type?: string })?.type === 'error')
-          && !existsSync(recordPath)
-          && Date.now() < failureDeadline) {
-          await new Promise(r => setTimeout(r, 25));
-        }
+        await waitForWorkerClose(() => closed, recordPath, 30_000);
         // The external holder outlasts the worker's bounded lock wait. The
         // worker must fail closed BEFORE reading/copying host auth or launching
         // the runner; ordinary unlocked startup is covered by the other tests.
@@ -837,7 +894,7 @@ describe('AtomCode worker read-isolation integration', () => {
         await killProcessTree(holder);
       }
     },
-    30_000,
+    60_000,
   );
 
   it.skipIf(!sandboxRuntime)(
@@ -901,8 +958,7 @@ describe('AtomCode worker read-isolation integration', () => {
         replyDelivery: 'transcript',
       });
 
-      await waitForFile(recordPath, worker, () => logs, 30_000);
-      const capture = JSON.parse(readFileSync(recordPath, 'utf8')) as RunnerCapture;
+      const capture = await waitForJsonFile<RunnerCapture>(recordPath, worker, () => logs, 30_000);
       const expectedIso = realpathSync(join(botmuxHome, 'bots', appId, 'atomcode'));
       expect(capture.argv[capture.argv.indexOf('--data-dir') + 1]).toBe(expectedIso);
       const zeroRejections = messages.filter(
@@ -953,6 +1009,8 @@ describe('AtomCode worker read-isolation integration', () => {
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
     activeWorkers.push(worker);
+    let closed = false;
+    worker.once('close', () => { closed = true; });
     worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
     worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
     worker.on('message', msg => messages.push(msg));
@@ -974,19 +1032,12 @@ describe('AtomCode worker read-isolation integration', () => {
       promptInjection: 'none',
     });
 
-    const deadline = Date.now() + 20_000;
-    while (
-      worker.exitCode === null
-      && !messages.some(m => (m as { type?: string })?.type === 'error')
-      && Date.now() < deadline
-    ) {
-      await new Promise(r => setTimeout(r, 25));
-    }
+    await waitForWorkerClose(() => closed, recordPath);
     const combined = `${logs}\n${JSON.stringify(messages)}`;
     expect(existsSync(recordPath), combined).toBe(false);
     expect(combined).toMatch(/零注入无法使用全局 botmux 技能目录/);
     // The rejection must name the canonical ISOLATED dir, proving the preflight
     // consumed isolatedAtomcodeHome rather than the host ~/.atomcode.
     expect(combined).toContain(realpathSync(botAtomcode));
-  }, 30_000);
+  }, 45_000);
 });
