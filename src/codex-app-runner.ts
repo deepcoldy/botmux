@@ -1256,13 +1256,15 @@ function handleNativePermission(msg: JsonObject): void {
   const current = client;
   const turn = activeTurn;
   const params = msg.params ?? {};
+  // A retransmitted request id still belongs to the existing waiter. Never turn
+  // it into an early decline while Stop is pending and later answer it again.
+  if (userInputRequests.has(msg.id)) return;
   if (generationFenced || !turn || turn.completed || turn.interruptRequested || !turn.nativeTurnId
     || params.threadId !== threadId || params.turnId !== turn.nativeTurnId
     || typeof params.itemId !== 'string' || !params.itemId) {
     current.respond(msg.id, { decision: 'decline' });
     return;
   }
-  if (userInputRequests.has(msg.id)) return;
   // The approval request carries no diff: bind it to the exact change set that
   // item/started showed, and refuse if that change set is unknown or moves.
   const fileChange = msg.method === 'item/fileChange/requestApproval'

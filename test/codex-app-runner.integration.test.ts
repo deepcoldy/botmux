@@ -1609,6 +1609,9 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     const http = createHttpServer((req, res) => {
       let raw = ''; req.on('data', data => { raw += data; });
       req.on('end', () => { void (async () => {
+        // Bun may report an aborted long poll as an empty request. It is not a
+        // malformed JSON route call and must not poison the test's routeError.
+        if (!raw) { res.writeHead(400).end(); return; }
         const body = JSON.parse(raw); posts.push(body);
         const input = parseAskBody(body);
         if ('error' in input) throw new Error(input.error);
@@ -1670,7 +1673,28 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     } finally { await p.close(); }
   }, 30_000);
 
-  it('an ambiguous Stop timeout keeps the fence and withdraws the pending permission', async () => {
+  it.sequential.each(['duplicate-zero'] as const)('duplicate numeric-zero approval during a delayed Stop rejection keeps one waiter and one response', async () => {
+    const p = await startNativeStopProbe('permission-zero-interrupt-reject-duplicate', 'om_reject_duplicate_zero', true);
+    try {
+      await waitFor(p.harness, () => p.cards.length === 1 && !!p.target());
+      p.control.interrupt('stop', p.target()!.turnEpoch);
+      await waitFor(p.harness, () => p.receipt()?.status === 'delivery_failed');
+      // The retransmission is not a new operation and must not answer decline
+      // ahead of the original card's later accept.
+      expect(p.response(0)).toEqual([]);
+      expect(listPendingAsks()).toHaveLength(1);
+      expect(submitAsk({ askId: p.cards[0]!.askId, nonce: p.cards[0]!.nonce,
+        by: 'ou_owner', selections: [['allow']] })).toBe('accepted');
+      await waitFor(p.harness, () => p.response(0).length === 1);
+      expect(p.response(0)).toEqual([expect.objectContaining({ result: { decision: 'accept' } })]);
+      expect(p.cards).toHaveLength(1);
+      expect(p.posts).toHaveLength(1);
+      await waitFor(p.harness, () => p.control.finals.length === 1);
+      expect(p.routeError()).toBeUndefined();
+    } finally { await p.close(); }
+  }, 30_000);
+
+  it.sequential.each(['permission'] as const)('an ambiguous Stop timeout keeps the fence and withdraws the pending permission', async () => {
     const p = await startNativeStopProbe('permission-interrupt-timeout', 'om_stop_timeout', true);
     try {
       await waitFor(p.harness, () => p.cards.length === 1 && !!p.target());

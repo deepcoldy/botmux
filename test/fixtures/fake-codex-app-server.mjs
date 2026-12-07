@@ -184,7 +184,8 @@ function completeTurn(request) {
   if (behavior.startsWith('permission-')) {
     // A real approval follows model output; never let it share the turn/start response's chunk.
     setTimeout(() => {
-      pendingUserInput = { threadId, turnId, requestId: 9300 + turnAttempt };
+      pendingUserInput = { threadId, turnId,
+        requestId: behavior === 'permission-zero-interrupt-reject-duplicate' ? 0 : 9300 + turnAttempt };
       const params = { threadId: behavior === 'permission-foreign' ? 'other-thread' : threadId,
         turnId, itemId: 'tool-permission', command: 'echo approved-once', cwd: process.cwd() };
       const fileChange = behavior.startsWith('permission-file');
@@ -540,6 +541,14 @@ function handle(request) {
     return;
   }
   if (request.method === 'turn/interrupt' && behavior === 'permission-interrupt-timeout') return;
+  if (request.method === 'turn/interrupt' && behavior === 'permission-zero-interrupt-reject-duplicate') {
+    const pending = pendingUserInput;
+    if (pending) write({ id: pending.requestId, method: 'item/commandExecution/requestApproval',
+      params: { threadId: pending.threadId, turnId: pending.turnId, itemId: 'tool-permission',
+        command: 'echo approved-once', cwd: process.cwd() } });
+    setTimeout(() => reject(request.id, -32000, 'interrupt rejected after duplicate approval'), 300);
+    return;
+  }
   if (request.method === 'turn/interrupt' && (behavior === 'permission-interrupt-reject' || behavior === 'permission-interrupt-reject-race')) {
     const rejectStop = () => reject(request.id, -32000, 'interrupt rejected; original approval remains live');
     if (behavior.endsWith('-race')) setTimeout(rejectStop, 200);
