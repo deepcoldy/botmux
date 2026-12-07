@@ -35084,7 +35084,12 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
         && !!currentBotmuxTurnId
         && q.absorbedIntoTurnId === currentBotmuxTurnId
         && q.absorbedIntoDispatchAttempt === currentBotmuxDispatchAttempt))
-    && pendingMessages.length === 0
+    // A serial successor has not entered the CLI yet. An idle composer while
+    // the current AGY tool is in the background is not its turn boundary:
+    // releasing here lets the queued input replace the old send/report origin.
+    // Ordinary type-ahead interruptions retain their existing behavior.
+    && (pendingMessages.length === 0
+      || (antigravityPendingTasks && pendingMessages[0]?.queueAfterActiveTurn === true))
     && pendingRawInputs.length === 0
     && pendingSessionRename === null
     && !isFlushing;
