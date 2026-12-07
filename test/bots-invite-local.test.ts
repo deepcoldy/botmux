@@ -360,10 +360,14 @@ describe('runLocalInvite post-add read-back', () => {
     expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('Nova'));
   });
 
-  it('cannot confirm two same-named targets from a single NEW name-only row (one-to-one, R6 P2)', async () => {
+  it('does not attribute a shared-name row to the first target by order (R8 ownership counterexample)', async () => {
+    // Two same-named explicit-appId targets; the single NEW name-only row has an
+    // observer openId that (out of band) belongs to cli_b. Without an
+    // appId↔openId binding the pure layer must not guess ownership: neither
+    // target may be reported `added`.
     const readBackPresent = scriptedReader([
       empty(),
-      snap([{ larkAppId: undefined, displayName: 'Nova', openId: 'ou_nova_one' }]),
+      snap([{ larkAppId: undefined, displayName: 'Nova', openId: 'ou_known_as_cli_b' }]),
     ]);
     const a: InviteTarget = { larkAppId: 'cli_a', botName: 'Nova', source: 'federation:x' };
     const b: InviteTarget = { larkAppId: 'cli_b', botName: 'Nova', source: 'federation:y' };
@@ -372,13 +376,15 @@ describe('runLocalInvite post-add read-back', () => {
       deps({ readBackPresent, readBackDelay: vi.fn(async () => {}) }),
     );
     if (!('added' in r)) throw new Error('unexpected refusal');
-    expect(r.added.map(x => x.larkAppId)).toEqual(['cli_a']);
-    expect(r.failed.map(f => f.target.larkAppId)).toEqual(['cli_b']);
     expect(r.ok).toBe(false);
+    expect(r.added.map(x => x.larkAppId).sort()).toEqual([]);
+    expect(r.failed.map(f => f.target.larkAppId).sort()).toEqual(['cli_a', 'cli_b']);
   });
 
-  it('confirms two same-named targets when two distinct NEW name-only rows exist', async () => {
-    const readBackPresent = scriptedReader([
+  it('confirms two same-named targets only via authoritative appId-bound rows', async () => {
+    // Name-only rows for a shared name cannot be attributed (both unconfirmed);
+    // rows bound to each target appId confirm both authoritatively.
+    const nameOnly = scriptedReader([
       empty(),
       snap([
         { larkAppId: undefined, displayName: 'Nova', openId: 'ou_nova_1' },
@@ -387,14 +393,29 @@ describe('runLocalInvite post-add read-back', () => {
     ]);
     const a: InviteTarget = { larkAppId: 'cli_a', botName: 'Nova', source: 'federation:x' };
     const b: InviteTarget = { larkAppId: 'cli_b', botName: 'Nova', source: 'federation:y' };
-    const r = await runLocalInvite(
+    const rNameOnly = await runLocalInvite(
       { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [a, b] },
-      deps({ readBackPresent, readBackDelay: vi.fn(async () => {}) }),
+      deps({ readBackPresent: nameOnly, readBackDelay: vi.fn(async () => {}) }),
     );
-    if (!('added' in r)) throw new Error('unexpected refusal');
-    expect(r.ok).toBe(true);
-    expect(r.added.map(x => x.larkAppId).sort()).toEqual(['cli_a', 'cli_b']);
-    expect(r.failed).toEqual([]);
+    if (!('added' in rNameOnly)) throw new Error('unexpected refusal');
+    expect(rNameOnly.added).toEqual([]);
+    expect(rNameOnly.failed.map(f => f.target.larkAppId).sort()).toEqual(['cli_a', 'cli_b']);
+
+    const appBound = scriptedReader([
+      empty(),
+      snap([
+        { larkAppId: 'cli_a', displayName: 'Nova', openId: 'ou_a' },
+        { larkAppId: 'cli_b', displayName: 'Nova', openId: 'ou_b' },
+      ]),
+    ]);
+    const rApp = await runLocalInvite(
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [a, b] },
+      deps({ readBackPresent: appBound, readBackDelay: vi.fn(async () => {}) }),
+    );
+    if (!('added' in rApp)) throw new Error('unexpected refusal');
+    expect(rApp.ok).toBe(true);
+    expect(rApp.added.map(x => x.larkAppId).sort()).toEqual(['cli_a', 'cli_b']);
+    expect(rApp.failed).toEqual([]);
   });
 
   it('does not confirm a target from a PRE-EXISTING same-name row absent from the new-row diff (R7 P2)', async () => {

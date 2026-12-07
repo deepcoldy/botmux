@@ -269,8 +269,10 @@ function readBackRowKey(r: ReadBackMember): string {
  * Identity rules:
  *  - a post row carrying the target's appId is authoritative `confirmed-app`;
  *  - name evidence requires a NEW post row whose display name equals the
- *    target's botName, which is not bound to a different non-empty appId, and
- *    is assigned one-to-one across targets (one row cannot confirm two bots);
+ *    target's botName and which is not bound to a different non-empty appId;
+ *    when multiple targets share that name, the row cannot be attributed to a
+ *    specific app without an appId/openId binding, so the whole shared-name
+ *    group stays `unconfirmed` (never assigned by target order);
  *  - anything else is `unconfirmed` (caller reports it, never guesses by order).
  * The retry decision and final settlement in {@link runLocalInvite} both use
  * this function so the two cannot diverge.
@@ -286,7 +288,6 @@ export function reconcileInviteJoinEvidence(
   postRows.forEach((r, idx) => {
     if (!preKeys.has(readBackRowKey(r))) newRowIdx.add(idx);
   });
-  const claimedNameRows = new Set<number>();
 
   // Authoritative appId evidence in the post snapshot.
   for (const t of targets) {
@@ -295,7 +296,19 @@ export function reconcileInviteJoinEvidence(
     }
   }
 
-  // New-row name-based confirmation for the rest, one-to-one in target order.
+  // Count same-name groups among targets still needing name evidence. When two
+  // or more targets share a display name, a name-only row has no appId/openId
+  // binding to a specific target (the row may belong to the LATER target);
+  // attributing it by target order would guess ownership and can report the
+  // wrong app as added. Such groups stay unconfirmed (fail-closed); only a
+  // UNIQUE-name target can be confirmed from a new eligible name row.
+  const nameCounts = new Map<string, number>();
+  for (const t of targets) {
+    if (verdicts.has(t.larkAppId)) continue;
+    const name = t.botName.trim();
+    if (name) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+  }
+
   for (const t of targets) {
     if (verdicts.has(t.larkAppId)) continue;
     const name = t.botName.trim();
@@ -303,20 +316,16 @@ export function reconcileInviteJoinEvidence(
       verdicts.set(t.larkAppId, { status: 'unconfirmed' });
       continue;
     }
-    const candidateIdx: number[] = [];
-    postRows.forEach((r, idx) => {
-      if (!newRowIdx.has(idx) || claimedNameRows.has(idx)) return;
-      if ((r.displayName ?? '').trim() !== name) return;
-      // Explicitly bound to a different app → that row belongs to another bot.
-      if (r.larkAppId && r.larkAppId !== t.larkAppId) return;
-      candidateIdx.push(idx);
-    });
-    if (candidateIdx.length === 0) {
+    if ((nameCounts.get(name) ?? 0) > 1) {
       verdicts.set(t.larkAppId, { status: 'unconfirmed' });
-    } else {
-      claimedNameRows.add(candidateIdx[0]);
-      verdicts.set(t.larkAppId, { status: 'confirmed-name' });
+      continue;
     }
+    const hasNewNameEvidence = postRows.some((r, idx) =>
+      newRowIdx.has(idx)
+      && (r.displayName ?? '').trim() === name
+      // A row explicitly bound to another app is evidence for that other bot.
+      && (!r.larkAppId || r.larkAppId === t.larkAppId));
+    verdicts.set(t.larkAppId, hasNewNameEvidence ? { status: 'confirmed-name' } : { status: 'unconfirmed' });
   }
   return verdicts;
 }
