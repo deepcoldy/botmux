@@ -142,8 +142,30 @@ function makeClientRequestId(): string {
   return `ub_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function makeInlineId(sequence: number): string {
-  return `img_${Date.now().toString(36)}_${sequence.toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+/**
+ * RFC-4122 UUIDv4 for inline image anchors. The upstream Open Lark
+ * ComposedImageSchema.id and the inline placeholder grammar
+ * (U+FFFC + 36 lowercase hex/hyphen chars + U+FFFC) strictly require a UUID;
+ * the previous `img_<ts>_<seq>_<rand>` shape was rejected by the upstream
+ * Zod validation with HTTP 400 on real cross-repo integration. Prefer the
+ * platform CSPRNG; fall back to getRandomValues (available in non-secure HTTP
+ * Dashboard origins where crypto.randomUUID is absent) and finally Math.random.
+ */
+export function makeInlineId(): string {
+  const cryptoApi = globalThis.crypto as Crypto | undefined;
+  if (typeof cryptoApi?.randomUUID === 'function') {
+    return cryptoApi.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof cryptoApi?.getRandomValues === 'function') {
+    cryptoApi.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+  bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 10xx
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20, 32)].join('-');
 }
 
 function targetScopeLabel(ctx: UserBridgeSessionContext | undefined): string {
@@ -612,7 +634,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
         mimeType: file.type || 'application/octet-stream',
         size: file.size,
         previewUrl,
-        ...(kind === 'image' && canInlineImages ? { inlineId: makeInlineId(attachmentSeqRef.current) } : {}),
+        ...(kind === 'image' && canInlineImages ? { inlineId: makeInlineId() } : {}),
       };
     });
     const next = [...current, ...additions];

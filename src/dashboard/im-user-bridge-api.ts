@@ -305,7 +305,7 @@ function attachmentValidationMessage(code: string): string {
     case 'invalid_attachment_dimensions': return '图片尺寸必须为合理的正整数';
     case 'attachment_image_unsupported': return '该桥接插件未声明发图片能力';
     case 'attachment_file_unsupported': return '该桥接插件未声明传文件能力';
-    case 'invalid_attachment_inline_id': return 'inlineId 仅可用于图片，且须为 8-64 位字母、数字、下划线或连字符';
+    case 'invalid_attachment_inline_id': return 'inlineId 仅可用于图片，且必须是标准 RFC-4122 UUID（36 位，形如 123e4567-e89b-42d3-a456-426614174000）';
     case 'attachment_inline_image_unsupported': return '该桥接插件未声明支持内联图片';
     default: return '附件格式无效';
   }

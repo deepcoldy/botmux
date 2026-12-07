@@ -32,7 +32,12 @@ export const PLUGIN_IM_USER_BRIDGE_EMOJI_MEDIA_MAX_BYTES = 512 * 1024;
 export const PLUGIN_IM_USER_BRIDGE_OPERATION_TIMEOUT_MS = 10_000;
 export const PLUGIN_IM_USER_BRIDGE_RUNTIME_ENDPOINT_PREFIX = '/botmux/im-user-bridge/';
 export const PLUGIN_IM_USER_BRIDGE_EMOJI_MEDIA_KEY_RE = /^emoji_[A-Za-z0-9._-]{1,120}\.(?:png|webp|gif|jpg|jpeg)$/i;
-export const PLUGIN_IM_USER_BRIDGE_INLINE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+// Inline image ids are RFC-4122 UUIDs end-to-end: the Dashboard composer
+// generates UUIDv4 and the upstream Open Lark ComposedImageSchema.id plus the
+// placeholder grammar (U+FFFC + 36 hex/hyphen chars + U+FFFC) enforce the
+// same shape. Case-insensitive to match Zod's z.string().uuid(); the composer
+// emits lowercase.
+export const PLUGIN_IM_USER_BRIDGE_INLINE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const CAPABILITY_SET: ReadonlySet<string> = new Set(PLUGIN_IM_USER_BRIDGE_CAPABILITIES);
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/g;

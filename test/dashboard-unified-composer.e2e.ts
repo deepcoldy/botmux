@@ -287,7 +287,9 @@ describe('unified history composer in Chromium', () => {
     expect(body.text).toContain('[表情1]');
     expect(body.text).toContain('**please**');
     const inlineId = body.attachments?.[0].inlineId;
-    expect(inlineId).toMatch(/^[A-Za-z0-9_-]{8,64}$/);
+    // The composer must emit an RFC-4122 UUIDv4 (the non-secure http test
+    // origin exercises the getRandomValues fallback, not crypto.randomUUID).
+    expect(inlineId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     expect(body.text).toContain(`￼${inlineId}￼`);
     expect(memberBodies[0]).toEqual({ sessionId: 'session-browser', pluginId: 'bridge-browser', limit: 30 });
     await playwrightExpect(page.getByTestId('optimistic-message')).toBeVisible();

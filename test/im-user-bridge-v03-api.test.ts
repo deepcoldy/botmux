@@ -112,7 +112,9 @@ function inlineImage(): ImUserBridgeAttachment {
     mimeType: 'image/png',
     dataBase64: PNG_BYTES.toString('base64'),
     size: PNG_BYTES.byteLength,
-    inlineId: 'inline_1',
+    // RFC-4122 UUID, matching the composer generator and the upstream Open
+    // Lark ComposedImageSchema.id / placeholder grammar.
+    inlineId: '11111111-1111-4111-8111-111111111111',
   };
 }
 
@@ -296,7 +298,7 @@ describe('imUserBridge v0.3 runtime protocol and composer behavior', () => {
       { body: { text: 'x', mentions: [{ id: 'u', name: 'n', isAll: 'yes' }] }, code: 'invalid_mention' },
       { body: { text: 'x', emojis: Array.from({ length: 101 }, () => ({ key: 'k', label: 'l' })) }, code: 'invalid_emojis' },
       { body: { text: 'x', emojis: [{ key: 'k', label: '' }] }, code: 'invalid_emoji' },
-      { body: { text: 'x', attachments: [{ ...inlineImage(), inlineId: 'short' }] }, code: 'invalid_attachment_inline_id' },
+      { body: { text: 'x', attachments: [{ ...inlineImage(), inlineId: 'img_1733600000_1_abcde' }] }, code: 'invalid_attachment_inline_id' },
       { body: { text: 'x', attachments: [{ ...inlineImage(), kind: 'file', mimeType: 'application/octet-stream' }] }, code: 'invalid_attachment_inline_id' },
     ];
     for (const { body, code } of invalidCases) {

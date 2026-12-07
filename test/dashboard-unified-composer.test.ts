@@ -1,7 +1,7 @@
 import React from 'react';
 import TestRenderer, { act, type ReactTestInstance } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { UserBridgeComposer } from '../src/dashboard/web/session-history/UserBridgeComposer.js';
+import { UserBridgeComposer, makeInlineId } from '../src/dashboard/web/session-history/UserBridgeComposer.js';
 import type { AssistantHistory } from '../src/dashboard/web/session-history/AssistantComposer.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -83,6 +83,13 @@ function composerRoots(): ReactTestInstance[] {
 }
 
 describe('unified history composer', () => {
+  it('generates unique RFC-4122 UUIDv4 inline image ids', () => {
+    const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    const ids = Array.from({ length: 200 }, () => makeInlineId());
+    expect(new Set(ids).size).toBe(200);
+    for (const id of ids) expect(id).toMatch(uuidV4);
+  });
+
   beforeEach(() => {
     vi.stubGlobal('document', {
       querySelector: (selector: string) => selector === 'meta[name="botmux-csrf"]'
