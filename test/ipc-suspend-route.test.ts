@@ -26,11 +26,15 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function postSuspend(sessionId: string): Promise<Response> {
+async function postSuspend(sessionId: string, signed = false): Promise<Response> {
   handle ??= await startIpcServer({ port: 0, host: '127.0.0.1' });
-  return fetch(`http://127.0.0.1:${handle.port}/api/sessions/${sessionId}/suspend`, {
+  const path = `/api/sessions/${sessionId}/suspend`;
+  const headers = { 'content-type': 'application/json' };
+  return fetch(`http://127.0.0.1:${handle.port}${path}`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: signed
+      ? daemonIpcAuthHeaders({ secret: HOST_SECRET, port: handle.port, method: 'POST', path, headers })
+      : headers,
     body: '{}',
   });
 }
@@ -182,6 +186,95 @@ describe('POST /api/sessions/:sessionId/suspend — 延迟挂起', () => {
     expect(res.status).toBe(409);
     expect((await res.json()).error).toBe('adopt_suspend_unsupported');
     expect(ds.pendingSuspendReason).toBeUndefined();
+  });
+});
+
+describe('GET /api/sessions/suspend-preview', () => {
+  async function getPreviews(signed = true, authRequired = true): Promise<Response> {
+    setIpcAuthSecret(HOST_SECRET);
+    handle ??= await startIpcServer({ port: 0, host: '127.0.0.1', authRequired });
+    const path = '/api/sessions/suspend-preview';
+    const headers = signed
+      ? daemonIpcAuthHeaders({ secret: HOST_SECRET, port: handle.port, method: 'GET', path })
+      : {};
+    return fetch(`http://127.0.0.1:${handle.port}${path}`, { headers });
+  }
+
+  it('previews the daemon decisions without queueing or stopping any worker', async () => {
+    const cases = [
+      [activeSession({ lastScreenStatus: undefined, session: { sessionId: 's-ready' } }), 'suspend'],
+      [activeSession({ lastScreenStatus: 'working', session: { sessionId: 's-working' } }), 'defer'],
+      [activeSession({ worker: null, lastScreenStatus: 'working', session: { sessionId: 's-gone' } }), 'no_worker'],
+      [activeSession({ adoptedFrom: 'tmux:user-pane', session: { sessionId: 's-adopted' } }), 'adopt'],
+      [activeSession({ lastScreenStatus: 'working', initConfig: { backendType: 'pty' }, session: { sessionId: 's-pty' } }), 'not_suspendable'],
+      [activeSession({ session: { sessionId: 's-protected', queued: true } }), 'protected'],
+      [activeSession({ session: { sessionId: 's-transfer', queued: true } }), 'transferring'],
+    ] as const;
+    workerPool.setActiveSessionsRegistry(new Map(cases.map(([ds]) => [ds.session.sessionId, ds])));
+    vi.spyOn(workerPool, 'isSessionTransferring')
+      .mockImplementation(ds => ds.session.sessionId === 's-transfer');
+    const suspendSpy = vi.spyOn(workerPool, 'suspendWorkerAsync').mockResolvedValue(true);
+
+    const res = await getPreviews();
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      ok: true,
+      sessions: cases.map(([ds, plan]) => ({ sessionId: ds.session.sessionId, plan })),
+    });
+    expect(suspendSpy).not.toHaveBeenCalled();
+    for (const [ds] of cases) expect(ds.pendingSuspendReason).toBeUndefined();
+  });
+
+  it('requires trusted-host authentication', async () => {
+    const res = await getPreviews(false);
+
+    expect(res.status).toBe(401);
+  });
+
+  it('also denies preview when server-wide auth is disabled', async () => {
+    const res = await getPreviews(false, false);
+
+    expect(res.status).toBe(403);
+  });
+
+  it('rechecks a replacement worker and its new input after the preview', async () => {
+    const original = activeSession({ workerGeneration: 1 });
+    workerPool.setActiveSessionsRegistry(new Map([['s-susp', original]]));
+    const suspendSpy = vi.spyOn(workerPool, 'suspendWorkerAsync').mockResolvedValue(true);
+    expect((await (await getPreviews()).json()).sessions).toEqual([{ sessionId: 's-susp', plan: 'suspend' }]);
+
+    const replacement = activeSession({ workerGeneration: 2 });
+    workerPool.recordWorkerCliInputBacklog(replacement.worker, { pending: true, writingTurnId: 'om_new' });
+    workerPool.setActiveSessionsRegistry(new Map([['s-susp', replacement]]));
+    const response = await postSuspend('s-susp', true);
+
+    expect(await response.json()).toEqual({
+      ok: true, sessionId: 's-susp', suspended: false, reason: 'deferred', waitingFor: ['input'],
+    });
+    expect(suspendSpy).not.toHaveBeenCalled();
+    expect(original.pendingSuspendReason).toBeUndefined();
+    expect(replacement.pendingSuspendGeneration).toBe(2);
+  });
+
+  it('recomputes the final reply wait when the hold expires after preview', async () => {
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const ds = activeSession();
+    const finishDelivery = beginFinalOutputDelivery(ds, 'om_answered');
+    workerPool.setActiveSessionsRegistry(new Map([['s-susp', ds]]));
+    const suspendSpy = vi.spyOn(workerPool, 'suspendWorkerAsync').mockResolvedValue(true);
+    try {
+      expect((await (await getPreviews()).json()).sessions).toEqual([{ sessionId: 's-susp', plan: 'defer' }]);
+      expect(ds.pendingSuspendReason).toBeUndefined();
+      now += 60 * 60_000;
+
+      const response = await postSuspend('s-susp', true);
+      expect(await response.json()).toEqual({ ok: true, sessionId: 's-susp', suspended: true });
+      expect(suspendSpy).toHaveBeenCalledWith(ds, 'manual_suspend');
+    } finally {
+      finishDelivery();
+    }
   });
 });
 
