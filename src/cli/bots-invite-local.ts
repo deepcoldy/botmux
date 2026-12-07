@@ -140,6 +140,9 @@ export interface InviteRosters {
   localBotInfo: ReadonlyArray<{ larkAppId: string; botName: string | null }>;
   /** Platform team + federation rosters (team-bot-directory). */
   teamDirectory: ReadonlyArray<{ larkAppId: string; botName: string; source: string }>;
+  /** App ids that must never become invite targets (e.g. local apiOnly/core-only
+   *  bots that may still be advertised by a stale platform/federation roster). */
+  excludedAppIds?: ReadonlySet<string>;
 }
 
 /**
@@ -153,13 +156,15 @@ export function resolveInviteBotRefs(refs: readonly string[], rosters: InviteRos
 
   const candidates: InviteTarget[] = [];
   for (const c of rosters.localConfigs) {
+    if (rosters.excludedAppIds?.has(c.larkAppId)) continue;
     candidates.push({ larkAppId: c.larkAppId, botName: localName.get(c.larkAppId) ?? c.cliId ?? c.larkAppId, source: 'local' });
   }
   for (const b of rosters.localBotInfo) {
-    if (!b.botName) continue;
+    if (!b.botName || rosters.excludedAppIds?.has(b.larkAppId)) continue;
     candidates.push({ larkAppId: b.larkAppId, botName: b.botName, source: 'local' });
   }
   for (const d of rosters.teamDirectory) {
+    if (rosters.excludedAppIds?.has(d.larkAppId)) continue;
     candidates.push({ larkAppId: d.larkAppId, botName: d.botName, source: d.source });
   }
   const cliIdOf = new Map<string, string>();
@@ -207,11 +212,25 @@ export interface LocalInviteDeps {
   /** Post-write membership read for ACK verification. Feishu can answer code 0
    *  with empty invalid lists while the bot never joined (see getChatBotCount
    *  in services/groups-store). When omitted, no read-back reconciliation runs
-   *  (pure unit convenience); the production CLI always supplies it. */
-  readBackPresent?(proxyAppId: string, chatId: string): Promise<Set<string>>;
+   *  (pure unit convenience); the production CLI always supplies it. Rows carry
+   *  the observer-scoped display name and the bound appId when known; a pure
+   *  remote/federation bot seen via `/members/bots` has `larkAppId` empty (the
+   *  API only gives an observer-scoped bot_id + name), so reconciliation must
+   *  fall back to unique display-name matching rather than treat the missing
+   *  appId as absence. */
+  readBackPresent?(proxyAppId: string, chatId: string): Promise<ReadBackMember[]>;
   /** Delay between read-back attempts so brief membership visibility lag is not
    *  reported as a definite failure. Tests inject an immediate resolve. */
   readBackDelay?(ms: number): Promise<void>;
+}
+
+/** One membership row as needed by post-add reconciliation. */
+export interface ReadBackMember {
+  /** Bound botmux app id; empty/undefined for pure remote bots the observer
+   *  cannot bind to a local/roster app. */
+  larkAppId?: string;
+  /** Observer-scoped display name from the member list. */
+  displayName?: string;
 }
 
 export type LocalInviteResult =
@@ -285,28 +304,49 @@ export async function runLocalInvite(
   if (deps.readBackPresent && toAdd.length > 0) {
     const delay = deps.readBackDelay
       ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
-    let present: Set<string> | null = null;
+    // Presence predicate: appId match is authoritative; for pure remote bots the
+    // observer-scoped member API only carries bot_id + display name (larkAppId
+    // is empty), so fall back to the roster display name. A name hit after a
+    // successful add ACK is sufficient to avoid a false failure, but is flagged
+    // as name-only confirmation below.
+    const isPresent = (t: InviteTarget, rows: ReadBackMember[]): boolean => {
+      if (rows.some(m => !!m.larkAppId && m.larkAppId === t.larkAppId)) return true;
+      const name = t.botName.trim();
+      return !!name && rows.some(m => (m.displayName ?? '').trim() === name);
+    };
+    let members: ReadBackMember[] | null = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        present = await deps.readBackPresent(proxyAppId, chatId);
+        members = await deps.readBackPresent(proxyAppId, chatId);
       } catch (err) {
         deps.warn?.(`写后成员回读失败，未能确认 bot 是否真正入群：${err instanceof Error ? err.message : String(err)}`);
-        present = null;
+        members = null;
         break;
       }
-      const ackedMissing = toAdd.some(t => results.get(t.larkAppId)?.ok && !present!.has(t.larkAppId));
+      const ackedMissing = toAdd.some(t => results.get(t.larkAppId)?.ok && !isPresent(t, members!));
       if (!ackedMissing) break;
       if (attempt === 0) await delay(LOCAL_INVITE_READBACK_DELAY_MS);
     }
-    if (present) {
+    if (members) {
+      const nameOnlyConfirmed: string[] = [];
       for (const t of toAdd) {
         const r = results.get(t.larkAppId);
-        if (r?.ok && !present.has(t.larkAppId)) {
-          results.set(t.larkAppId, {
-            ok: false,
-            error: '飞书已受理添加但写后回读未见该 bot 入群（可能有成员可见延迟，或群设置/群主审批拦截）；请核对群成员后重试',
-          });
+        if (!r?.ok) continue;
+        const byApp = members.some(m => !!m.larkAppId && m.larkAppId === t.larkAppId);
+        if (byApp) continue;
+        const name = t.botName.trim();
+        const nameHit = !!name && members.some(m => (m.displayName ?? '').trim() === name);
+        if (nameHit) {
+          nameOnlyConfirmed.push(t.botName);
+          continue;
         }
+        results.set(t.larkAppId, {
+          ok: false,
+          error: '飞书已受理添加但写后回读未见该 bot 入群（可能有成员可见延迟，或群设置/群主审批拦截）；请核对群成员后重试',
+        });
+      }
+      if (nameOnlyConfirmed.length > 0) {
+        deps.warn?.(`写后回读中 ${nameOnlyConfirmed.join('、')} 仅按显示名确认入群（远端 bot 在成员接口无 appId 映射）；如需强身份核对请用 botmux bots list 复查。`);
       }
     }
   }

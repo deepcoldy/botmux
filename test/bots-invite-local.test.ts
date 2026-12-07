@@ -9,6 +9,7 @@ import {
   runLocalInvite,
   type InviteTarget,
   type LocalInviteDeps,
+  type ReadBackMember,
 } from '../src/cli/bots-invite-local.js';
 
 describe('parseBotsInviteMode', () => {
@@ -220,7 +221,7 @@ describe('runLocalInvite', () => {
 });
 
 describe('runLocalInvite post-add read-back', () => {
-  const t = (id: string): InviteTarget => ({ larkAppId: id, botName: id, source: 'local' });
+  const t = (id: string, name?: string): InviteTarget => ({ larkAppId: id, botName: name ?? id, source: 'local' });
   const immediateDelay = vi.fn(async () => {});
   const deps = (over: Partial<LocalInviteDeps> = {}): LocalInviteDeps => ({
     chatMode: vi.fn(async () => 'group' as const),
@@ -229,9 +230,10 @@ describe('runLocalInvite post-add read-back', () => {
     addBots: vi.fn(async (_p: string, _c: string, ids: string[]) => ids.map(id => ({ id, ok: true }))),
     ...over,
   });
+  const members = (...rows: ReadBackMember[]): ReadBackMember[] => rows;
 
   it('downgrades ACK-ok but absent-after-readback targets to failures (two reads)', async () => {
-    const readBackPresent = vi.fn(async () => new Set<string>());
+    const readBackPresent = vi.fn(async () => members());
     const warn = vi.fn();
     const r = await runLocalInvite(
       { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_missing')] },
@@ -248,10 +250,10 @@ describe('runLocalInvite post-add read-back', () => {
     expect(localInviteJsonStatus(r).invalidBotIds).toEqual(['cli_missing']);
   });
 
-  it('keeps ACK-ok targets as added when the post-read confirms membership', async () => {
-    const readBackPresent = vi.fn(async () => new Set(['cli_a']));
+  it('keeps ACK-ok targets as added when the post-read confirms the appId', async () => {
+    const readBackPresent = vi.fn(async () => members({ larkAppId: 'cli_a', displayName: 'A' }));
     const r = await runLocalInvite(
-      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_a')] },
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_a', 'A')] },
       deps({ readBackPresent, readBackDelay: immediateDelay }),
     );
     expect(readBackPresent).toHaveBeenCalledTimes(1);
@@ -263,10 +265,10 @@ describe('runLocalInvite post-add read-back', () => {
 
   it('retries once for visibility lag and keeps the target when the second read sees it', async () => {
     const readBackPresent = vi.fn()
-      .mockResolvedValueOnce(new Set<string>())
-      .mockResolvedValueOnce(new Set(['cli_a']));
+      .mockResolvedValueOnce(members())
+      .mockResolvedValueOnce(members({ larkAppId: 'cli_a', displayName: 'A' }));
     const r = await runLocalInvite(
-      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_a')] },
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_a', 'A')] },
       deps({ readBackPresent, readBackDelay: immediateDelay }),
     );
     expect(readBackPresent).toHaveBeenCalledTimes(2);
@@ -286,5 +288,55 @@ describe('runLocalInvite post-add read-back', () => {
     if (!('added' in r)) throw new Error('unexpected refusal');
     expect(r.ok).toBe(true);
     expect(r.added.map(x => x.larkAppId)).toEqual(['cli_a']);
+  });
+
+  it('confirms a pure remote target by display name when the member row has no appId (R5 P1)', async () => {
+    // Production shape from buildChatBotsFromMembersBotsApi for an unregistered
+    // federation bot: larkAppId '' (mapped to undefined), observer-scoped name only.
+    const readBackPresent = vi.fn(async () => members({ larkAppId: undefined, displayName: 'RemoteNova' }));
+    const warn = vi.fn();
+    const remote: InviteTarget = { larkAppId: 'cli_remote_nova', botName: 'RemoteNova', source: 'http://hub.example' };
+    const r = await runLocalInvite(
+      { proxyAppId: 'cli_proxy', chatId: 'oc_1', targets: [remote] },
+      deps({ readBackPresent, readBackDelay: vi.fn(async () => {}), warn }),
+    );
+    if (!('added' in r)) throw new Error('unexpected refusal');
+    expect(r.ok).toBe(true);
+    expect(r.added.map(x => x.larkAppId)).toEqual(['cli_remote_nova']);
+    expect(r.failed).toEqual([]);
+    // Name-only identity is surfaced as a warning, not a failure.
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('RemoteNova'));
+  });
+
+  it('reports definite absence when the read-back shows only unrelated name-only members', async () => {
+    const readBackPresent = vi.fn(async () => members({ larkAppId: undefined, displayName: 'SomeOtherBot' }));
+    const r = await runLocalInvite(
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_missing', 'Missing')] },
+      deps({ readBackPresent, readBackDelay: vi.fn(async () => {}) }),
+    );
+    if (!('added' in r)) throw new Error('unexpected refusal');
+    expect(r.ok).toBe(false);
+    expect(r.added).toEqual([]);
+    expect(r.failed.map(f => f.target.larkAppId)).toEqual(['cli_missing']);
+  });
+});
+
+describe('resolveInviteBotRefs excludedAppIds (R5 P2)', () => {
+  const rosters = {
+    localConfigs: [{ larkAppId: 'cli_proxy', cliId: 'codex' }],
+    localBotInfo: [],
+    teamDirectory: [{ larkAppId: 'cli_x', botName: 'CoreOnly', source: 'federation:stale' }],
+  };
+
+  it('excludes an apiOnly app advertised by a remote roster by both appId and name', () => {
+    const r = resolveInviteBotRefs(['cli_x', 'CoreOnly'], { ...rosters, excludedAppIds: new Set(['cli_x']) });
+    expect(r.targets).toEqual([]);
+    expect(r.ambiguous).toEqual([]);
+    expect(r.invalid).toEqual(['cli_x', 'CoreOnly']);
+  });
+
+  it('resolves the same remote entry when no exclusion is supplied', () => {
+    const r = resolveInviteBotRefs(['CoreOnly'], rosters);
+    expect(r.targets.map(t => t.larkAppId)).toEqual(['cli_x']);
   });
 });

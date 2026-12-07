@@ -23669,6 +23669,9 @@ async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; js
     localConfigs: configs.map(c => ({ larkAppId: c.larkAppId, cliId: c.cliId })),
     localBotInfo: readBotsInfoEntries().filter(b => !apiOnlyIds.has(b.larkAppId)),
     teamDirectory,
+    // apiOnly/local core-only apps must never be invite targets even if a stale
+    // platform/federation roster still advertises their appId.
+    excludedAppIds: apiOnlyIds,
   });
   if (resolved.ambiguous.length > 0 || resolved.invalid.length > 0) {
     for (const a of resolved.ambiguous) {
@@ -23694,9 +23697,10 @@ async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; js
     ),
     // Post-write read-back with the pure function's one-retry delay; reconciles
     // ACK-ok-but-absent targets into failures instead of reporting false added.
-    readBackPresent: async (proxy, id) => new Set(
-      (await listChatBotMembers(proxy, id)).map(m => m.larkAppId).filter((x): x is string => !!x),
-    ),
+    // Keep empty-larkAppId remote rows (observer-scoped name-only members) so
+    // the pure reconciliation can match them by display name.
+    readBackPresent: async (proxy, id) => (await listChatBotMembers(proxy, id))
+      .map(m => ({ larkAppId: m.larkAppId || undefined, displayName: m.displayName })),
     addBots: addBotToChat,
     warn: msg => console.error(`⚠️  ${msg}`),
   });
