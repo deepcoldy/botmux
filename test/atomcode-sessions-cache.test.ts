@@ -135,7 +135,11 @@ function writeSession(opts: {
 
 beforeEach(() => {
   __setAtomcodeSessionsReadHookForTest(undefined);
-  __setAtomcodeSessionsNowForTest(undefined);
+  // Fixtures pin mtime to the settled past, but ctime is kernel-managed and is
+  // "now" for freshly written temp files. The horizon now gates on BOTH clocks,
+  // so advance the module clock a fixed margin ahead of real wall time; the
+  // dedicated horizon test overrides this clock itself.
+  __setAtomcodeSessionsNowForTest(() => Date.now() + 60_000);
   resetAtomcodeSessionsCacheForTests();
   prevAtomcodeHome = process.env.ATOMCODE_HOME;
   root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-sessions-cache-'));
@@ -417,10 +421,11 @@ describe('atomcode-sessions stat-cache', () => {
       eventsSize: 0,
     });
 
-    // Once wall clock advances past STABILITY_HORIZON_MS beyond file mtime, caching activates cleanly.
+    // Once wall clock advances past STABILITY_HORIZON_MS beyond file mtime (and
+    // ctime, which lags baseNow by the elapsed probe time), caching activates.
     utimesSync(sess.indexPath, recentDate, recentDate);
     utimesSync(sess.eventsPath, recentDate, recentDate);
-    __setAtomcodeSessionsNowForTest(() => baseNow + stabilityHorizonMs + 50);
+    __setAtomcodeSessionsNowForTest(() => baseNow + stabilityHorizonMs + 5_000);
 
     const openSpy = vi.spyOn(fsPromises, 'open');
     const settledWarmup = await discoverAtomcodeSessions({ limit: 10, dataDir, targetId: `acp-${SESS_1}` });
