@@ -4639,9 +4639,13 @@ async function ensureSystemDependencies(): Promise<void> {
     shouldHardFailStartupForMissingHc,
     shouldHardFailStartupForMissingTmux,
   } = await import('./setup/index.js');
+  // loadBotsJson() returns [] when bots.json is absent (→ no bot wants tmux) and
+  // hard-exits on a malformed file (existing fast-fail) — it never throws here.
+  const botBackends: Array<string | undefined> = loadBotsJson().map(b => b?.backendType ?? config.daemon.backendType);
+  const anyBotWantsTmux = botBackends.some(backend => backend === 'tmux');
   let report: Awaited<ReturnType<typeof ensureDependencies>>;
   try {
-    report = await ensureDependencies();
+    report = await ensureDependencies({ tmuxRequired: anyBotWantsTmux });
   } catch (err: any) {
     console.error('');
     console.error(`依赖检测内部错误: ${err?.message ?? String(err)}`);
@@ -4649,10 +4653,6 @@ async function ensureSystemDependencies(): Promise<void> {
     return;
   }
 
-  // loadBotsJson() returns [] when bots.json is absent (→ no bot wants tmux) and
-  // hard-exits on a malformed file (existing fast-fail) — it never throws here.
-  const botBackends: Array<string | undefined> = loadBotsJson().map(b => b?.backendType ?? config.daemon.backendType);
-  const anyBotWantsTmux = botBackends.some(backend => backend === 'tmux');
   const ptyOptIn = (process.env.BACKEND_TYPE ?? '').toLowerCase() === 'pty';
 
   if (shouldHardFailStartupForMissingTmux({

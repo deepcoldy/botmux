@@ -6,7 +6,8 @@
  * - tmux is required (PTY 退役): when it's GENUINELY ABSENT and a bot wants the
  *   tmux backend, cli.ts hard-fails `start`/`restart` (non-zero exit, no pm2
  *   spawn) — see shouldHardFailStartupForMissingTmux. A present-but-broken tmux
- *   degrades gracefully via the per-session worker gate instead.
+ *   degrades gracefully via the per-session worker gate instead. It is only
+ *   probed/installed when a configured bot resolves to the tmux backend.
  * - fonts are nice-to-have: failures only print a warning.
  * - herdr is on-demand: only runs when at least one bot in bots.json has
  *   `backendType: 'herdr'`. Avoids dragging an extra binary onto every host.
@@ -148,17 +149,24 @@ function anyBotWantsHc(defaultBackend: string | undefined = process.env.BACKEND_
   return readBotsJsonRaw().some(bot => !!bot && typeof bot === 'object' && (bot.backendType ?? defaultBackend) === 'hc');
 }
 
-export async function ensureDependencies(): Promise<DependenciesReport> {
+export async function ensureDependencies(options: { tmuxRequired?: boolean } = {}): Promise<DependenciesReport> {
   const platform = detectPlatform();
 
-  // tmux: REQUIRED (PTY 退役). PTY is no longer an automatic fallback, so a
-  // host without functional tmux can't start sessions unless the operator
-  // explicitly opts into the PTY escape hatch (BACKEND_TYPE=pty). Surface this
-  // loudly instead of pretending "常规对话不受影响" — that was true under the
-  // old silent-fallback behavior and is now misleading.
-  const tmux = await ensureTmux(platform);
+  // tmux: REQUIRED (PTY 退役) for bots on the tmux backend. PTY is no longer an
+  // automatic fallback, so a host without functional tmux can't start those
+  // sessions unless the operator explicitly opts into the PTY escape hatch
+  // (BACKEND_TYPE=pty). Surface this loudly instead of pretending
+  // "常规对话不受影响" — that was true under the old silent-fallback behavior
+  // and is now misleading. A fleet with no tmux-backend bot neither probes nor
+  // installs it.
+  const tmuxRequired = options.tmuxRequired !== false;
+  const tmux: TmuxResult = tmuxRequired
+    ? await ensureTmux(platform)
+    : { installed: false, freshInstall: false, reason: 'not required by configured backends' };
   const ptyOptIn = (process.env.BACKEND_TYPE ?? '').toLowerCase() === 'pty';
-  if (tmux.installed) {
+  if (!tmuxRequired) {
+    // Nothing to report: no configured bot uses the tmux backend.
+  } else if (tmux.installed) {
     if (!tmux.freshInstall) console.log(`✓ tmux ${tmux.version} (existing)`);
     // Advisory only: a tmux that passed the functional probe keeps working.
     const advice = tmuxRecommendationWarning(tmux.version, getDefaultLocale());

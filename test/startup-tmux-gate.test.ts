@@ -9,8 +9,39 @@
  *
  * Run:  pnpm vitest run test/startup-tmux-gate.test.ts
  */
-import { describe, it, expect } from 'vitest';
-import { shouldHardFailStartupForMissingTmux } from '../src/setup/index.js';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { ensureDependencies, shouldHardFailStartupForMissingTmux } from '../src/setup/index.js';
+import { ensureTmux } from '../src/setup/ensure-tmux.js';
+import { ensureFonts } from '../src/setup/ensure-fonts.js';
+
+vi.mock('../src/setup/ensure-tmux.js', () => ({ ensureTmux: vi.fn(async () => ({
+  installed: false, freshInstall: false, binaryPresent: false, reason: 'tmux: command not found',
+})) }));
+vi.mock('../src/setup/ensure-fonts.js', () => ({
+  ensureFonts: vi.fn(async () => ({ ready: [], failed: [] })), botmuxFontDir: vi.fn(),
+}));
+afterEach(() => { vi.restoreAllMocks(); vi.mocked(ensureTmux).mockClear(); vi.mocked(ensureFonts).mockClear(); });
+
+describe('backend-aware dependency bootstrap', () => {
+  it('neither probes, installs nor reports tmux when no configured bot uses it', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    await ensureDependencies({ tmuxRequired: false });
+    expect(ensureTmux).not.toHaveBeenCalled();
+    expect(ensureFonts).toHaveBeenCalledTimes(1);
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it('still checks tmux by default and when a bot needs it', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    await ensureDependencies();
+    const report = await ensureDependencies({ tmuxRequired: true });
+    expect(ensureTmux).toHaveBeenCalledTimes(2);
+    expect(shouldHardFailStartupForMissingTmux({ ...base,
+      tmuxInstalled: report.tmux.installed, tmuxBinaryPresent: report.tmux.binaryPresent === true })).toBe(true);
+  });
+});
 
 const base = {
   tmuxInstalled: false,
