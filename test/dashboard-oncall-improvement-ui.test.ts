@@ -380,3 +380,23 @@ it('keeps a same-named user skill visible and counted separately from the manage
   expect(root.findByProps({ className: 'oncall-v2-existing-list' }).findAllByType('label')
     .some(label => label.props.title === userPath)).toBe(true);
 });
+
+it('shows target file and line number when save is blocked by sensitive_target_content', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+    if (init?.method === 'PUT') {
+      return Response.json({
+        ok: false,
+        error: 'sensitive_target_content',
+        detail: { targetId: 'skill-abc', targetKind: 'skill', targetLabel: 'vca-meeting-summary-ai/SKILL.md', line: 74 },
+      }, { status: 400 });
+    }
+    return Response.json({ config: null, candidates: [], proposals: [] });
+  }));
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot, active: true, patchBot: vi.fn() })); });
+  const root = mounted!.root;
+  const saveBtn = root.findAllByType('button').find(node => node.children.includes(t('botDefaults.oncallV2Save')))!;
+  await act(async () => { saveBtn.props.onClick(); });
+  const expected = t('botDefaults.oncallImproveSensitiveTarget', { target: 'vca-meeting-summary-ai/SKILL.md', line: 74 });
+  expect(root.findAllByProps({ role: 'status' }).some(node => node.children.join('') === expected)).toBe(true);
+});

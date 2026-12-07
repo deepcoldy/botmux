@@ -24,6 +24,7 @@ import {
   frozenReplyContextForTurn,
   inheritTurnReplyRouting,
   isSubstituteTurn,
+  pickTurnReplyRequester,
   pickTurnReplyTarget,
   reconcileCronTaskReplyAnchors,
   registryEntryProvesHumanSender,
@@ -209,6 +210,7 @@ describe('rehomeReplyTargetState', () => {
     ds.session.turnReplyContexts = {
       om_cross: {
         target: { mode: 'plain', chatId: 'oc_source' },
+        requesterOpenId: 'ou_stranger_b', requesterIsBot: false, sourceMessageId: 'om_cross',
         replyTargetSenderOpenId: 'ou_stranger_b', replyTargetSenderIsBot: false, crossChatOrigin,
       },
     };
@@ -222,10 +224,35 @@ describe('rehomeReplyTargetState', () => {
     rehomeReplyTargetState(ds as DaemonSession);
 
     expect(ds.session.turnReplyContexts.om_cross.crossChatOrigin).toEqual(crossChatOrigin);
+    expect(ds.session.turnReplyContexts.om_cross).toMatchObject({
+      requesterOpenId: 'ou_stranger_b', requesterIsBot: false, sourceMessageId: 'om_cross',
+    });
     expect(pickTurnReplyTarget(ds.session, 'om_cross')?.crossChatOrigin).toEqual(crossChatOrigin);
     expect(registryTurnMayAuthenticateHuman(ds.session, 'om_cross')).toBe(false);
     expect(registryEntryProvesHumanSender(pickTurnReplyTarget(ds.session, 'om_cross'))).toBe(false);
     expect(currentGatewayCallerOpenId(ds as DaemonSession, 'om_cross')).toBeUndefined();
+  });
+});
+
+describe('requester evidence tri-state', () => {
+  it('does not promote a persisted unknown sender through the coarse legacy false', () => {
+    const ds = makeDs();
+    ds.session.quoteTargetId = 'om_unknown';
+    ds.session.quoteTargetSenderOpenId = 'ou_unknown_sender';
+    // Ordinary ingress records "recognized peer bot", not proof of a human.
+    ds.session.quoteTargetSenderIsBot = false;
+    beginReplyTargetTurn(ds as DaemonSession, undefined, 'om_unknown', NOW, {
+      senderOpenId: 'ou_unknown_sender',
+      participants: [{ openId: 'ou_unknown_sender' }],
+      sourceMessageId: 'om_unknown',
+    });
+
+    // JSON persistence drops undefined optional fields, exactly as a restored row does.
+    const persisted = JSON.parse(JSON.stringify(ds.session)) as DaemonSession['session'];
+    expect(persisted.turnReplyContexts!.om_unknown).toMatchObject({
+      requesterOpenId: 'ou_unknown_sender', replyTargetSenderIsBot: false,
+    });
+    expect(pickTurnReplyRequester(persisted, 'om_unknown')).toEqual({ openId: 'ou_unknown_sender' });
   });
 });
 

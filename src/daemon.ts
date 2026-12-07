@@ -8158,7 +8158,9 @@ async function submitQueuedMessage(
   beginReplyTargetTurn(ds, root, message.messageId, new Date().toISOString(), {
     quoteOnly: replyTarget?.mode === 'quote',
     senderOpenId: message.senderId,
-    participants: [{ openId: message.senderId, isBot: senderIsBot === true }],
+    participants: [{
+      openId: message.senderId, ...(senderIsBot !== undefined ? { isBot: senderIsBot } : {}),
+    }],
     inThread: !!message.threadId,
     sourceMessageId: message.messageId,
   });

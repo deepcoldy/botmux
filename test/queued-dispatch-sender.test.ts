@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
-import { beginReplyTargetTurn, pickTurnReplyTarget } from '../src/core/reply-target.js';
+import { beginReplyTargetTurn, pickTurnReplyRequester, pickTurnReplyTarget } from '../src/core/reply-target.js';
 import { authorityForDispatch, dispatchCallerFromReply, resolveDispatchSenderUnionId } from '../src/core/dispatch-user-delegation.js';
 
 // Execute the production queue handler without starting its daemon. The real
@@ -13,16 +13,17 @@ if (!declaration) throw new Error('missing queue handler');
 const code = ts.transpileModule(declaration.getText(source), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
 }).outputText;
-function fixture(options: { sender?: 'user' | 'bot'; accept?: boolean; replace?: boolean } = {}) {
+function fixture(options: { sender?: 'user' | 'bot' | 'unknown'; accept?: boolean; replace?: boolean } = {}) {
   const ds: any = { larkAppId: 'cli_source', chatId: 'oc_chat', scope: 'thread', worker: { killed: false },
     session: { sessionId: 'queue-session', rootMessageId: 'om_topic', chatId: 'oc_chat',
       workerGeneration: 1, cliSessionId: 'native-thread' } };
-  const message: any = { messageId: 'om_queued', senderId: 'ou_alice', senderType: options.sender ?? 'user',
+  const message: any = { messageId: 'om_queued', senderId: 'ou_alice',
+    senderType: options.sender === 'unknown' ? undefined : options.sender ?? 'user',
     rootId: 'om_topic', threadId: 'omt_thread', mentions: [] };
   const scope = {
     activeSessions: new Map([['queue-session', ds]]), activeSessionKey: () => 'queue-session',
     config: { session: { dataDir: '/unused' } }, isKnownPeerBot: () => false,
-    senderIsBotTriState: (type: string) => type === 'bot',
+    senderIsBotTriState: (type: string | undefined) => type === 'bot' ? true : type === 'user' ? false : undefined,
     resolveSender: async () => ({ openId: message.senderId }),
     getBot: () => ({ botName: 'source', botOpenId: 'ou_bot' }),
     buildFollowUpCliInput: () => 'queued input', sessionPromptInjection: () => undefined,
@@ -53,6 +54,15 @@ describe('/queue preserves the exact dispatch sender', () => {
     expect(authority).toMatchObject({ openId: 'ou_alice', unionId: 'on_from_message' });
     expect(fromMessage).toHaveBeenCalledExactlyOnceWith('cli_source', 'om_queued');
     expect(fromContact).not.toHaveBeenCalled();
+  });
+  it('preserves a missing platform sender type as unknown through persistence', async () => {
+    const f = fixture({ sender: 'unknown' });
+    expect(await f.submit()).toBe(true);
+    const restored = JSON.parse(JSON.stringify(f.ds.session));
+    expect(restored.turnReplyContexts.om_queued.requesterOpenId).toBe('ou_alice');
+    expect(restored.turnReplyContexts.om_queued).not.toHaveProperty('requesterIsBot');
+    expect(restored.replyTargets.om_queued.participants[0]).not.toHaveProperty('isBot');
+    expect(pickTurnReplyRequester(restored, 'om_queued')).toEqual({ openId: 'ou_alice' });
   });
   it.each([{ accept: false }, { replace: true }])('removes queued sender evidence after rejection or replacement', async options => {
     const f = fixture(options);

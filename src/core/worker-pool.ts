@@ -254,7 +254,7 @@ import {
   initialPiLaunchSessionTitle,
 } from './initial-native-rename.js';
 import { effectiveReplyDelivery, resolveLegacyReplyDeliveryForSession } from './reply-delivery.js';
-import { fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, isSubstituteTurn, normalizeBackgroundTaskPins, pickTurnReplyTarget, reconcileCronTaskReplyAnchors, rehomeReplyTargetState, replyTargetKey, resolveSessionReplyTarget } from './reply-target.js';
+import { fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, isSubstituteTurn, normalizeBackgroundTaskPins, pickTurnReplyRequester, pickTurnReplyTarget, reconcileCronTaskReplyAnchors, rehomeReplyTargetState, replyTargetKey, resolveSessionReplyTarget } from './reply-target.js';
 import { updateMessage, deleteMessage, listChatMessages, listThreadMessages, pinMessage, unpinMessage, listChatPins, sendEphemeralCard, sendUserMessage, addReaction, removeReaction, getMessageChatId, resolveCurrentChatBotOpenIdsByLarkAppIds, MessageWithdrawnError, MessageUpdateExpiredError, type LarkPinRecord } from '../im/lark/client.js';
 import {
   externalAuthorizationTerminalReceiptKindFor,
@@ -427,7 +427,7 @@ import {
   settleRemoteFinalRedeliveryAck,
   noteRemoteFinalRedeliveryPersisted,
 } from './remote-final-redelivery-ack.js';
-import { normalizeReplyFooter } from '../services/reply-footer.js';
+import { normalizeReplyFooter, resolveReplyFooterPolicy } from '../services/reply-footer.js';
 import { measureReplyTiming, type ReplyCardRenderSnapshot } from '../services/reply-card-render.js';
 import { buildDashboardUrl, buildReplyConsoleUrl } from './dashboard-url.js';
 import { pruneSavedTraexModelPool, traexCatalogConfigKey } from '../services/traex-model-pool-prune.js';
@@ -6318,9 +6318,10 @@ function topicReportsToDispatcher(ds: DaemonSession, dispatchRoot: string | unde
 
 /**
  * Evidence about whether a per-turn automatic requester is a Bot.
- * - `bot`/`human`: a paired sender flag (`requesterIsBot` /
- *   `replyTargetSenderIsBot` / quote flag) or the app-scoped known-bot
- *   registry proves it.
+ * - `bot`/`human`: exact requester/participant tri-state evidence, a positive
+ *   legacy bot flag, an exact followed-sender paired flag, or the app-scoped
+ *   known-bot registry proves it. Ordinary legacy reply-target/quote `false`
+ *   only means "not a recognized peer bot" and cannot prove a human.
  * - `unknown`: no definitive flag and the registry is unreadable or simply
  *   lacks the id. The cross-ref registry is a learned-bot store, so absence
  *   from it is not proof of a human; callers that can place a body mention
@@ -6334,23 +6335,30 @@ function automaticRequesterEvidence(
   outputControl?: OutputDeliveryControl,
 ): 'bot' | 'human' | 'unknown' {
   const contexts = [
-    ...(outputControl?.record.sink.kind === 'im' ? [outputControl.record.sink.context] : []),
-    ...[msg.turnId, msg.replyTurnId].map(turnId => turnId ? ds.session.turnReplyContexts?.[turnId] : undefined),
+    ...(outputControl?.record.sink.kind === 'im'
+      ? [{ turnId: msg.replyTurnId ?? msg.turnId, context: outputControl.record.sink.context }] : []),
+    ...[msg.turnId, msg.replyTurnId].map(turnId => ({
+      turnId, context: turnId ? ds.session.turnReplyContexts?.[turnId] : undefined,
+    })),
   ];
-  for (const context of contexts) {
+  for (const { turnId, context } of contexts) {
     if (context?.requesterOpenId === openId) {
       if (context.requesterIsBot === true) return 'bot';
       if (context.requesterIsBot === false) return 'human';
     }
     if (context?.replyTargetSenderOpenId === openId) {
       if (context.replyTargetSenderIsBot === true) return 'bot';
-      if (context.replyTargetSenderIsBot === false) return 'human';
+      if (context.replyTargetSenderIsBot === false && turnId
+        && context.crossChatOrigin && context.sourceMessageId === turnId) return 'human';
     }
   }
-  if (ds.session.quoteTargetSenderOpenId === openId) {
-    if (ds.session.quoteTargetSenderIsBot === true) return 'bot';
-    if (ds.session.quoteTargetSenderIsBot === false) return 'human';
+  for (const turnId of new Set([msg.replyTurnId, msg.turnId].filter((id): id is string => !!id))) {
+    const requester = pickTurnReplyRequester(ds.session, turnId);
+    if (requester?.openId !== openId) continue;
+    if (requester.isBot === true) return 'bot';
+    if (requester.isBot === false) return 'human';
   }
+  if (ds.session.quoteTargetSenderOpenId === openId && ds.session.quoteTargetSenderIsBot === true) return 'bot';
   try {
     return loadKnownBotOpenIdsForApp(ds.larkAppId).has(openId) ? 'bot' : 'unknown';
   } catch {
@@ -41196,6 +41204,7 @@ function deliverFinalOutput(
   handoff?: HandoffDeliveryContext,
   outputControl?: OutputDeliveryControl,
   frozenScheduledTurnId?: string,
+  frozenCrossChatOrigin?: import('../types.js').FrozenSessionReplyContext['crossChatOrigin'] | null,
 ): void {
   const scheduledTurnAuthority = attempt === 0
     ? (ds.managedTurnOrigin?.turnId === msg.turnId ? msg.turnId : undefined)
@@ -41226,6 +41235,12 @@ function deliverFinalOutput(
   };
   try { if (acknowledgeProtectedFinal()) return; }
   catch { logger.error(`[${t}] Protected final receipt unavailable; withholding automatic final`); onComplete?.(false); return; }
+  const replyTurnId = msg.replyTurnId ?? msg.turnId;
+  const outputReplyContext = outputControl?.record.sink.kind === 'im' ? outputControl.record.sink.context : undefined;
+  const remoteReply = frozenCrossChatOrigin !== undefined ? frozenCrossChatOrigin
+    : ds.session.turnReplyContexts?.[replyTurnId]?.crossChatOrigin
+      ?? ds.session.replyTargets?.[replyTurnId]?.crossChatOrigin
+      ?? (replyTurnId === msg.turnId ? outputReplyContext?.crossChatOrigin : undefined) ?? null;
   const unresolvedMsg = msg;
   const linkRefKey = {
     appId: ds.larkAppId,
@@ -41265,7 +41280,7 @@ function deliverFinalOutput(
       setTimeout(() => deliverFinalOutput(
         ds, unresolvedMsg, t, next, onComplete, isStillOwned,
         frozenReplyTarget, frozenRenderSnapshot, frozenInitiator, imageFallback, handoff, outputControl,
-        scheduledTurnAuthority,
+        scheduledTurnAuthority, remoteReply,
       ), FINAL_OUTPUT_RETRY_BACKOFF_MS[next] ?? 0);
       return;
     }
@@ -41284,7 +41299,9 @@ function deliverFinalOutput(
   };
   let renderSnapshot = frozenRenderSnapshot;
   const managedReceiver = !!ds.session.vcMeetingReceiver;
-  const zeroPromptReply = !managedReceiver && (!msg.kind || msg.kind === 'bridge')
+  const scheduledOutput = scheduledTurnAuthority !== undefined || msg.turnId.startsWith('schedule:')
+    || msg.turnId.startsWith('scheduled-');
+  const zeroPromptReply = !managedReceiver && !scheduledOutput && (!msg.kind || msg.kind === 'bridge')
     && sessionPromptInjection(ds) === 'none';
   if (msg.terminalLocal) {
     const terminalContext = ds.session.turnReplyContexts?.[msg.turnId];
@@ -41302,8 +41319,14 @@ function deliverFinalOutput(
     }
     if (terminalContext) frozenReplyTarget ??= { ...terminalContext.target };
   }
-  const initiator = frozenInitiator !== undefined ? frozenInitiator
-    : zeroPromptReply ? zeroPromptFinalInitiator(ds, msg) : null;
+  const ordinaryImReply = !managedReceiver && !scheduledOutput && ds.chatType === 'group'
+    && (!msg.kind || msg.kind === 'bridge') && isHumanInboundTurnId(replyTurnId);
+  // Legacy followed-chat turns still deliver automatic output to the source
+  // session. Do not bring an addressee over from the other chat.
+  const remoteRequester = ordinaryImReply && !!remoteReply;
+  const initiator = remoteRequester ? null : frozenInitiator !== undefined ? frozenInitiator
+    : zeroPromptReply ? zeroPromptFinalInitiator(ds, msg)
+      : ordinaryImReply ? pickTurnReplyRequester(ds.session, replyTurnId) ?? null : null;
   // Wait Mode / HTTP Sync Override:
   // If this turn is being waited for by an HTTP webhook request, intercept the
   // output, resolve the Promise immediately, and DO NOT send it to Lark.
@@ -41449,6 +41472,48 @@ function deliverFinalOutput(
     onComplete?.(true);
     return;
   }
+  // An explicit final in the inbound thread answers the turn even though the
+  // session's fallback target is in another chat. Check under the same lock
+  // the CLI holds across its provider request. A busy or uncertain explicit
+  // delivery stays on the retry path until the primary result is known.
+  let followedThreadFinalId: string | undefined;
+  const readFollowedThreadFinal = (): string | null | undefined => {
+    // OutputDeliveryControl's outer publication already holds the ledger lock.
+    if (!ordinaryImReply || !remoteReply || outputControl) return null;
+    if (followedThreadFinalId) return followedThreadFinalId;
+    const ledger = new TurnSendLedger(config.session.dataDir);
+    const key = { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt };
+    return ledger.tryWithReceiptLock(key, () => {
+      const record = ledger.read(key);
+      if (!record || record.dispatchAttempt !== key.dispatchAttempt) return null;
+      if (!record.final) return record.publication ? undefined : null;
+      const { final } = record;
+      const marker = final.marker;
+      if (!final.messageId || marker?.deliveryKind !== 'detoured_send'
+        || marker.targetChatId !== remoteReply.followedChatId || marker.targetRootMessageId !== remoteReply.followedRootMessageId
+        || !finalBridgeSendMarkerCoversOwnThread({
+          sessionId: key.sessionId, chatId: remoteReply.followedChatId, rootMessageId: remoteReply.followedRootMessageId,
+        }, { ...marker, sentAtMs: final.sentAtMs ?? final.deliveredAtMs })) return null;
+      // The confirmed primary card proves delivery of the answer. Trailing
+      // attachment receipts are tracked by the CLI and may still be pending.
+      followedThreadFinalId = final.messageId;
+      return followedThreadFinalId;
+    });
+  };
+  const acknowledgeFollowedThreadFinal = (): boolean => {
+    if (!followedThreadFinalId) return false;
+    ds.lastBridgeEmittedUuid = finalOutputDedupeKey(ds, msg);
+    confirmLinkRefDraft();
+    onComplete?.(true, followedThreadFinalId);
+    return true;
+  };
+  const followedThreadFinalPending = new Error('Followed-thread final publication pending');
+  const assertFinalStillNeeded = () => {
+    assertProtectedFinalOpen();
+    const receipt = readFollowedThreadFinal();
+    if (receipt === undefined) throw followedThreadFinalPending;
+    if (receipt) throw new Error('Followed-thread final was already delivered');
+  };
   // Capture before the first deferred attempt. Legacy/adopted turns do not
   // necessarily retain a durable reply context after a newer turn starts.
   // Meeting-driven output has its own audited placement and quote policy.
@@ -41536,7 +41601,7 @@ function deliverFinalOutput(
         ...(topicMessageLookup ? { topicMessageLookup } : {}),
         beforeWrite: async () => {
           if (opts?.beforeWrite) await opts.beforeWrite();
-          assertProtectedFinalOpen();
+          assertFinalStillNeeded();
           if (!isStillOwned() || ds.session.status === 'closed') throw new Error('Final output no longer owns delivery');
         },
         ...(groupContextAuthorOrigin ? { groupContextAuthorOrigin } : {}) },
@@ -41544,7 +41609,8 @@ function deliverFinalOutput(
     return frozen ? replayVettedBody(frozen.content, frozen.msgType, reply) : reply();
   };
   const ownsOpenSession = () => { assertProtectedFinalOpen(); return isStillOwned() && ds.session.status !== 'closed'; };
-  setTimeout(async () => {
+  let followedThreadWaitDeadline: number | undefined;
+  const runDeliveryAttempt = async () => {
     if (!isStillOwned()) {
       logger.info(`[${t}] Bridge final_output abandoned — worker/session ownership changed`);
       onComplete?.(false);
@@ -41561,6 +41627,7 @@ function deliverFinalOutput(
     let sendReplyFile = false;
     try {
       if (acknowledgeProtectedFinal()) return;
+      assertFinalStillNeeded();
       // 文档评论入口分流：本轮若来自飞书文档评论（/watch-comment / /subscribe-lark-doc），把正文
       // 发表为文档评论（而非飞书卡片），状态卡/占位卡仍留在飞书会话起点。
       const docTurn = managedReceiver ? undefined : resolveDocCommentTarget(ds, msg.turnId);
@@ -41615,7 +41682,7 @@ function deliverFinalOutput(
       }
 
       // Wrap the model's reply in the same card chrome `botmux send` uses
-      // (schema 2.0 + footer with botmux link + 发送给 owner) so a turn
+      // (schema 2.0 + footer with botmux link and the reply recipient) so a turn
       // delivered via this fallback path looks identical in the Lark thread
       // to one the model sent itself. Markdown rendering, tables, code
       // blocks all flow through the shared `buildCardBodyElements`.
@@ -41753,16 +41820,18 @@ function deliverFinalOutput(
       const zeroPromptDispatchRoot = frozenReplyTarget?.mode === 'thread' ? frozenReplyTarget.rootMessageId
         : ds.scope === 'chat' ? ds.session.replyTargets?.[msg.turnId]?.rootMessageId
           : ds.session.rootMessageId;
-      const automaticRequesterOpenId = handoff?.record.actorOpenId
-        ?? (outputControl?.record.sink.kind === 'im'
-          ? outputControl.record.sink.context.requesterOpenId ?? outputControl.record.sink.context.replyTargetSenderOpenId
-          : undefined)
-        ?? imOrigin?.replyTargetSenderOpenId;
+      const automaticRequesterOpenId = remoteRequester ? undefined : handoff?.record.actorOpenId
+        ?? outputReplyContext?.requesterOpenId
+        ?? (!ordinaryImReply || zeroPromptReply ? outputReplyContext?.replyTargetSenderOpenId : undefined)
+        ?? imOrigin?.replyTargetSenderOpenId
+        ?? (ordinaryImReply && !zeroPromptReply ? initiator?.openId : undefined);
       // The footer is human-facing context, never a bot wakeup channel. Unlike
       // daemonCardFooterRecipientOpenId's owner fallback, these per-turn sources
       // used to bypass both the sender's bot flags and the app-scoped bot map.
       const requesterEvidence: 'bot' | 'human' | 'unknown' = automaticRequesterOpenId !== undefined
-        ? automaticRequesterEvidence(ds, msg, automaticRequesterOpenId, outputControl)
+        ? (ordinaryImReply && !zeroPromptReply && initiator && automaticRequesterOpenId === initiator.openId
+          ? (initiator.isBot === true ? 'bot' : initiator.isBot === false ? 'human' : 'unknown')
+          : automaticRequesterEvidence(ds, msg, automaticRequesterOpenId, outputControl))
         : 'human';
       // A verified dispatch report is selected by the effective requester, not
       // only by the legacy direct initiator. Bot and unknown identities both use
@@ -41783,14 +41852,22 @@ function deliverFinalOutput(
         && ds.session.quoteTargetSenderOpenId === ds.session.ownerOpenId
         && ds.session.quoteTargetSenderIsBot === false;
       const automaticRequesterIsBot = requesterEvidence === 'bot';
+      const ordinaryRequesterNotHuman = ordinaryImReply && !zeroPromptReply
+        && automaticRequesterOpenId !== undefined && requesterEvidence !== 'human';
       const requesterOpenId = managedReceiver || (zeroPromptReply && reportInsteadOfAt) || automaticRequesterIsBot
-        || (runnerDispatchReportBound && requesterEvidence !== 'human')
+        || ordinaryRequesterNotHuman || (runnerDispatchReportBound && requesterEvidence !== 'human')
         ? undefined
         : automaticRequesterOpenId ?? (zeroPromptReply
           ? (reportInsteadOfAt || (initiator && initiator.isBot !== false) ? undefined : initiator?.openId)
-          : runnerDispatchReportBound && !runnerDispatchOwnerIsHuman
+          : ordinaryImReply || scheduledOutput
+            || (runnerDispatchReportBound && !runnerDispatchOwnerIsHuman)
             ? undefined
             : daemonCardFooterRecipientOpenId(ds));
+      if (attempt === 0 && ordinaryImReply && !remoteReply && !effectiveRequesterOpenId) {
+        logger.warn(`[${t}] Automatic final has no requester for turn ${replyTurnId}`);
+      } else if (attempt === 0 && ordinaryRequesterNotHuman && requesterEvidence === 'unknown') {
+        logger.warn(`[${t}] Automatic final requester is not proven human for turn ${replyTurnId}; sending without mention`);
+      }
       // The zero-prompt card must carry the initiating bot's wakeup in the
       // body whenever the verified-report path is not the delivery channel.
       // A per-turn outputControl/handoff requester that is a proven bot — or
@@ -41836,7 +41913,8 @@ function deliverFinalOutput(
           ? (requesterEvidence === 'human'
             ? undefined
             : runnerDeliveryBotRecipientOpenId(ds, effectiveCliId, automaticRequesterOpenId, runnerDispatchReportBound))
-          : runnerDeliveryBotRecipientOpenId(ds, effectiveCliId, undefined, runnerDispatchReportBound))
+          : ordinaryImReply || scheduledOutput
+            ? undefined : runnerDeliveryBotRecipientOpenId(ds, effectiveCliId, undefined, runnerDispatchReportBound))
         : undefined;
       // When the runner body prefix carries the same automatic requester in the
       // degraded-evidence case, drop the footer recipient so the card has one @.
@@ -41898,6 +41976,10 @@ function deliverFinalOutput(
         replyModel: msg.replyModel,
         replyReasoningEffort: msg.replyReasoningEffort,
       }, effectiveCliId);
+      const requesterInBody = ordinaryImReply && requesterEvidence === 'human' && cardRecipientOpenId
+        && !resolveReplyFooterPolicy(renderSnapshot.footerPreferences).recipients;
+      const finalMarkdown = requesterInBody
+        ? `<at id=${cardRecipientOpenId}></at> ${deliveredAssistantText}` : deliveredAssistantText;
       const localTurnTitle = msg.kind === 'local-turn-headless'
         ? tr('card.local_turn_resumed', undefined, localeForBot(ds.larkAppId))
         : isExistingAppServerSharedAdoptPersistedSession(ds.session)
@@ -41939,8 +42021,8 @@ function deliverFinalOutput(
           })
         : buildCanonicalFinalReplyCard({
             markdown: repairReplyMarkdown(msg.restoredTurn && !managedReceiver
-              ? `${restoredTurnNotice(msg.restoredTurn, localeForBot(ds.larkAppId))}\n\n${deliveredAssistantText}`
-              : deliveredAssistantText),
+              ? `${restoredTurnNotice(msg.restoredTurn, localeForBot(ds.larkAppId))}\n\n${finalMarkdown}`
+              : finalMarkdown),
             ...(feedback ? { feedback } : {}),
             recipientOpenId: cardRecipientOpenId,
             brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
@@ -42164,6 +42246,7 @@ function deliverFinalOutput(
         const frozen = outputControl?.freezeTransport('minimax-reply-file', file) ?? file;
         providerOutput = { ...canonicalOutput, content: frozen.content, msgType: frozen.msgType };
       }
+      assertFinalStillNeeded();
       const durableDelivery = durableBridgeFinalOutputHandler
         && !managedReceiver
         && !preparedListenerReply
@@ -42179,6 +42262,7 @@ function deliverFinalOutput(
           })
         : undefined;
       if (acknowledgeProtectedFinal()) return;
+      if (!durableDelivery) assertFinalStillNeeded();
       if (durableDelivery?.kind === 'ambiguous') {
         if (raiseDaemonAttention(ds, 'blocked', `Durable final output is ambiguous: ${durableDelivery.error}`, msg.turnId)) publishAttentionPatch(ds);
         logger.error(`[${t}] Durable final_output ambiguous: ${durableDelivery.error}`);
@@ -42193,7 +42277,7 @@ function deliverFinalOutput(
               ...(feedbackPolicy && feedback ? { feedback: { policy: feedbackPolicy, requesterSubjectId: feedbackRequesterSubjectId } } : {}),
             }, (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.replyTurnId ?? msg.turnId,
               frozenReplyTarget ? { uuid, beforeWrite, replyTarget: frozenReplyTarget } : { uuid, beforeWrite }),
-            { dispatchAttempt: msg.dispatchAttempt, owns: () => { assertProtectedFinalOpen(); return isStillOwned(); },
+            { dispatchAttempt: msg.dispatchAttempt, owns: () => { assertFinalStillNeeded(); return isStillOwned(); },
               ...(resultBinding ? { onPublication: publication => { finalPublication = publication; } } : {}) })
           : undefined;
       const sendFinal = (content: string) => scopedReply(
@@ -42343,10 +42427,23 @@ function deliverFinalOutput(
       confirmLinkRefDraft();
       onComplete?.(true, messageId);
     } catch (err: any) {
+      if (acknowledgeFollowedThreadFinal()) return;
       try { if (acknowledgeProtectedFinal()) return; }
       catch { logger.error(`[${t}] Protected final receipt unavailable; withholding automatic final`); onComplete?.(false); return; }
       if (outputControl && resolveDocCommentTarget(ds, msg.turnId)) { onComplete?.(false); return; }
       if (!isStillOwned()) { onComplete?.(false); return; }
+      if (err === followedThreadFinalPending) {
+        // Match the ledger's 60s lock wait without consuming provider retries.
+        const now = Date.now();
+        followedThreadWaitDeadline ??= now + 60_000;
+        if (now < followedThreadWaitDeadline) {
+          setTimeout(runDeliveryAttempt, Math.min(1_000, followedThreadWaitDeadline - now));
+        } else {
+          logger.warn(`[${t}] Followed-thread final receipt is still pending for ${msg.turnId}`);
+          onComplete?.(false);
+        }
+        return;
+      }
       if (err instanceof ReplyCardWithdrawnError) {
         const deliveredParts = partialResultMessages();
         observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason: 'message_withdrawn' },
@@ -42488,9 +42585,10 @@ function deliverFinalOutput(
         return;
       }
       logger.warn(`[${t}] Bridge final_output attempt ${next} failed (${err.message}); retrying in ${FINAL_OUTPUT_RETRY_BACKOFF_MS[next]}ms`);
-      deliverFinalOutput(ds, msg, t, next, onComplete, isStillOwned, frozenReplyTarget, renderSnapshot, initiator, imageFallback, handoff, outputControl, scheduledTurnAuthority);
+      deliverFinalOutput(ds, msg, t, next, onComplete, isStillOwned, frozenReplyTarget, renderSnapshot, initiator, imageFallback, handoff, outputControl, scheduledTurnAuthority, remoteReply);
     }
-  }, FINAL_OUTPUT_RETRY_BACKOFF_MS[attempt] ?? 0);
+  };
+  setTimeout(runDeliveryAttempt, FINAL_OUTPUT_RETRY_BACKOFF_MS[attempt] ?? 0);
 }
 
 

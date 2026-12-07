@@ -2,6 +2,7 @@ import { parseAgentAliases, parseAlias, type ConnectorAgent } from './agent-temp
 import { ensurePlaybookSkill, inspectPlaybookSkill } from '../services/oncall-improvement/playbook-skill.js';
 import { resolveEntryAgent, validateEntryAgent } from './resolve-entry-agent.js';
 import { getOncallImprovementRuntime, saveOncallImprovementConfig } from '../services/oncall-improvement/runtime.js';
+import { SensitiveTargetContentError } from '../services/oncall-improvement/analyzer.js';
 import { normalizeOncallSelfImprovementConfig } from '../services/oncall-improvement/policy.js';
 import { getStrictOwnerOpenId, ownerUnionIdVerdict } from '../bot-registry.js';
 import { modelRemovalObservation, shouldInterruptRemovedModel, type ModelRemovalTarget } from './model-removal-interrupt.js';
@@ -15760,6 +15761,9 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
     }
     return jsonRes(res, 404, { ok: false, error: 'unknown_action' });
   } catch (error) {
+    if (error instanceof SensitiveTargetContentError) {
+      return jsonRes(res, 400, { ok: false, error: 'sensitive_target_content', detail: error.detail });
+    }
     const code = error instanceof Error && /^[a-z_]+$/.test(error.message) ? error.message : 'oncall_improvement_unavailable';
     return jsonRes(res, code === 'owner_required' ? 403 : code === 'configuration_changed' ? 409 : 400, { ok: false, error: code });
   }
