@@ -53,6 +53,7 @@ import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import { killProcessTree } from './helpers/process-tree.js';
 import { readJsonLines } from './helpers/read-json-lines.js';
+import { createBracketedPasteDecoder } from './helpers/bracketed-paste-collector.js';
 
 const tmuxAvailable = probeTmuxFunctional().ok;
 
@@ -72,29 +73,6 @@ const cfg = JSON.parse(fs.readFileSync(__CONFIG__, 'utf8'));
 const ev = o => fs.appendFileSync(cfg.events, JSON.stringify({ t: Date.now(), ...o }) + '\\n');
 fs.writeFileSync(cfg.pidFile, String(process.pid));
 process.stdin.setRawMode(true);
-let __fpInFrame = false;
-let __fpBuf = '';
-function __fpStrip(chunk) {
-  __fpBuf += chunk;
-  let out = '';
-  const OPEN = String.fromCharCode(27) + '[200~';
-  const CLOSE = String.fromCharCode(27) + '[201~';
-  for (;;) {
-    if (__fpInFrame) {
-      const ci = __fpBuf.indexOf(CLOSE);
-      if (ci < 0) return out;
-      out += __fpBuf.slice(0, ci);
-      __fpBuf = __fpBuf.slice(ci + CLOSE.length);
-      __fpInFrame = false;
-      continue;
-    }
-    const oi = __fpBuf.indexOf(OPEN);
-    if (oi < 0) { out += __fpBuf; __fpBuf = ''; return out; }
-    out += __fpBuf.slice(0, oi);
-    __fpBuf = __fpBuf.slice(oi + OPEN.length);
-    __fpInFrame = true;
-  }
-}
 let composer = '';
 let dialog = null;
 let swallowLeft = cfg.swallowAccepts || 0;
@@ -137,7 +115,7 @@ const submit = () => {
   render();
 };
 const onData = buf => {
-  const s = __fpStrip(buf.toString('utf8'));
+  const s = buf.toString('utf8');
   ev({ kind: 'chunk', text: s });
   if (dialog) {
     if (s === '\\r' && swallowLeft > 0) {
@@ -172,7 +150,8 @@ const onData = buf => {
   composer += s;
   render();
 };
-setTimeout(() => { ev({ kind: 'ready' }); render(); process.stdin.on('data', onData); }, cfg.bootMs);
+const decodeBracketedPaste = (${createBracketedPasteDecoder.toString()})(text => onData(Buffer.from(text)));
+setTimeout(() => { ev({ kind: 'ready' }); render(); process.stdin.on('data', decodeBracketedPaste); }, cfg.bootMs);
 // C: a person answers the dialog in the Web terminal.
 setInterval(() => {
   if (!dialog || !cfg.personFile || !fs.existsSync(cfg.personFile)) return;

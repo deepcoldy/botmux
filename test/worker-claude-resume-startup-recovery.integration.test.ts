@@ -36,6 +36,7 @@ import { cleanupPrivateTmuxRoot } from './helpers/private-tmux-cleanup.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import { killProcessTree } from './helpers/process-tree.js';
 import { readJsonLines } from './helpers/read-json-lines.js';
+import { createBracketedPasteDecoder } from './helpers/bracketed-paste-collector.js';
 import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
 
 beforeAll(() => {
@@ -69,29 +70,6 @@ const cfg = JSON.parse(fs.readFileSync(__CONFIG__, 'utf8'));
 const ev = o => fs.appendFileSync(cfg.events, JSON.stringify({ t: Date.now(), ...o }) + '\\n');
 fs.writeFileSync(cfg.pidFile, String(process.pid));
 process.stdin.setRawMode(true);
-let __fpInFrame = false;
-let __fpBuf = '';
-function __fpStrip(chunk) {
-  __fpBuf += chunk;
-  let out = '';
-  const OPEN = String.fromCharCode(27) + '[200~';
-  const CLOSE = String.fromCharCode(27) + '[201~';
-  for (;;) {
-    if (__fpInFrame) {
-      const ci = __fpBuf.indexOf(CLOSE);
-      if (ci < 0) return out;
-      out += __fpBuf.slice(0, ci);
-      __fpBuf = __fpBuf.slice(ci + CLOSE.length);
-      __fpInFrame = false;
-      continue;
-    }
-    const oi = __fpBuf.indexOf(OPEN);
-    if (oi < 0) { out += __fpBuf; __fpBuf = ''; return out; }
-    out += __fpBuf.slice(0, oi);
-    __fpBuf = __fpBuf.slice(oi + OPEN.length);
-    __fpInFrame = true;
-  }
-}
 let composer = '';
 let swallowsLeft = cfg.swallowCommandEnters || 0;
 let emittedWorkingOnSwallow = false;
@@ -143,7 +121,7 @@ const submit = () => {
   render();
 };
 const onData = buf => {
-  let s = __fpStrip(buf.toString('utf8'));
+  let s = buf.toString('utf8');
   // Strip OSC 7501 probe reply if any reaches stdin.
   s = s.replace(/\\x1b\\]7501;\\?(?:\\x07|\\x1b\\\\)/g, '');
   if (!s) return;
@@ -183,7 +161,8 @@ const onData = buf => {
   composer += s;
   render();
 };
-process.stdin.on('data', onData);
+const decodeBracketedPaste = (${createBracketedPasteDecoder.toString()})(text => onData(Buffer.from(text)));
+process.stdin.on('data', decodeBracketedPaste);
 if (cfg.startBlocked) {
   // Draw a prompt glyph with no busy footer (reproducing --resume mid-load)
   // while authoritatively reporting OSC 7501 state=blocked.
