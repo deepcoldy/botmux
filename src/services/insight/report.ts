@@ -165,7 +165,7 @@ function conversationUnavailable(
   };
 }
 
-function parseForKind(kind: string, path: string, opts: { promptMax?: number } = {}): InsightParseResult | null {
+function parseForKind(kind: string, path: string, opts: import('./types.js').InsightReaderOptions = {}): InsightParseResult | null {
   if (kind === 'claude') return parseClaudeInsight(path, opts);
   if (kind === 'codex' || kind === 'traex') return parseCodexInsight(path, opts);
   if (kind === 'antigravity') return parseAntigravityInsight(path, opts);
@@ -1059,6 +1059,7 @@ function buildDetailTimelineFromParsed(parsed: InsightParseResult, slowThreshold
 function resolveAndParseForPrompt(
   q: InsightReportQuery,
   promptMax: number,
+  maxTranscriptBytes?: number,
 ): { parsed: InsightParseResult; kind: string } | { error: 'unsupported_cli' | 'transcript_missing' | 'parse_error' } {
   if (q.cliId && !SUPPORTED_CLI_IDS.has(q.cliId)) return { error: 'unsupported_cli' };
   const resolved = resolveSessionTranscriptPath(q);
@@ -1066,7 +1067,7 @@ function resolveAndParseForPrompt(
   if (!isSupportedTranscriptKind(resolved.kind)) return { error: 'unsupported_cli' };
   if (!existsSync(resolved.path)) return { error: 'transcript_missing' };
   try {
-    const parsed = parseForKind(resolved.kind, resolved.path, { promptMax });
+    const parsed = parseForKind(resolved.kind, resolved.path, { promptMax, maxTranscriptBytes });
     if (!parsed) return { error: 'unsupported_cli' };
     return { parsed, kind: resolved.kind };
   } catch {
@@ -1116,11 +1117,11 @@ export function buildSafeInsightTurnDetail(
 
 export function buildSafeInsightConversation(
   q: InsightReportQuery,
-  opts: BuildInsightTurnPromptOptions = {},
+  opts: BuildInsightTurnPromptOptions & { maxTranscriptBytes?: number } = {},
 ): SafeInsightConversation {
   const offset = Math.max(0, Math.floor(opts.offset ?? 0));
   const limit = Math.min(Math.max(Math.floor(opts.limit ?? 50) || 50, 1), 200);
-  const resolved = resolveAndParseForPrompt(q, 400);
+  const resolved = resolveAndParseForPrompt(q, 400, opts.maxTranscriptBytes);
   if ('error' in resolved) return conversationUnavailable(q, offset, limit, resolved.error);
   const turnTimeline = buildDetailTimelineFromParsed(resolved.parsed, DEFAULT_SLOW_THRESHOLD_MS);
   let all = filterConversationMessages(buildConversationProjection(turnTimeline), opts);
@@ -1148,6 +1149,7 @@ export function buildSafeInsightConversation(
     ...(hasMore ? { nextOffset } : {}),
     hasMore,
     messages,
+    ...(resolved.parsed.partial ? { partial: true as const } : {}),
   };
 }
 

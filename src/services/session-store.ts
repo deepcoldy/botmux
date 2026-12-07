@@ -2231,7 +2231,14 @@ function persistRow(session: Session, options: {
     if (durable.bytecloudBrokerStrict) session = { ...session, bytecloudBrokerStrict: true };
     if (durable.bytecloudBrokerColdStart) session = { ...session, bytecloudBrokerColdStart: true };
     // A worker may have allocated the trace after another writer read this row.
-    if (durable.oncallTraceDir) session = { ...session, oncallTraceDir: durable.oncallTraceDir };
+    if (durable.oncallTraceDir) {
+      session = {
+        ...session,
+        oncallTraceDir: durable.oncallTraceDir,
+        oncallTraceRoot: durable.oncallTraceRoot
+          ?? (session.oncallTraceDir === durable.oncallTraceDir ? session.oncallTraceRoot : undefined),
+      };
+    }
     // Late metadata must not rewind creation or erase a received identity.
     const opening = durable.sharedThreadOpening;
     if (opening?.phase && !sharedThreadOpeningWrite) {

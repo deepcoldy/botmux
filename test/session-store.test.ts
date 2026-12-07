@@ -310,6 +310,7 @@ describe('shared new topic persistence', () => {
     const session = createSession('chat', 'root-trace', 'Oncall trace', 'group');
     const stale = structuredClone(session);
     session.oncallTraceDir = '/tmp/canonical-oncall-trace/2026-12-07/session';
+    session.oncallTraceRoot = '/tmp/canonical-oncall-trace';
     updateSession(session);
     stale.title = 'later title';
     updateSession(stale);
@@ -317,7 +318,7 @@ describe('shared new topic persistence', () => {
     init('oncall-trace-test');
     const reactivated = reactivateClosedSession(session.sessionId);
     expect(reactivated.ok && reactivated.session).toMatchObject({
-      status: 'active', title: 'later title', oncallTraceDir: session.oncallTraceDir,
+      status: 'active', title: 'later title', oncallTraceDir: session.oncallTraceDir, oncallTraceRoot: session.oncallTraceRoot,
     });
   });
 

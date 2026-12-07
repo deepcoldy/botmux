@@ -655,6 +655,8 @@ export type SessionEntryAgentHit = (
 export interface Session {
   /** Canonical directory assigned to this Oncall session. */
   oncallTraceDir?: string;
+  /** Canonical Oncall root at allocation, independent of subsequent bot edits. */
+  oncallTraceRoot?: string;
   /** Terminal screenshots may retain operator input after a private turn finishes. */
   dutyPrivateTranscript?: boolean;
   /** Host-sticky strict launch fence; a policy edit never reopens credential exports. */

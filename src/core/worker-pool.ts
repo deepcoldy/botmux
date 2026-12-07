@@ -1719,18 +1719,22 @@ function workerOncallTraceDir(
   launch: Pick<Parameters<typeof ensureSessionOncallTraceDir>[0], 'cliId' | 'model' | 'workingDir'>,
 ): string | undefined {
   const prior = ds.session.oncallTraceDir;
+  const priorRoot = ds.session.oncallTraceRoot;
   const trace = {
     bot, session: ds.session, protection: new ProtectedResultStore(config.session.dataDir),
+    stillActive: () => sessionStore.getSessionFresh(ds.session.sessionId)?.status === 'active',
     ...launch,
   };
   const path = ensureSessionOncallTraceDir(trace);
-  if (!path || path === prior) return path;
+  if (!path || path === prior && ds.session.oncallTraceRoot) return path;
   try {
     ds.session.oncallTraceDir = path;
+    ds.session.oncallTraceRoot = dirname(dirname(path));
     sessionStore.updateSession(ds.session);
     return ds.session.oncallTraceDir === path ? path : ensureSessionOncallTraceDir(trace);
   } catch {
-    delete ds.session.oncallTraceDir;
+    ds.session.oncallTraceDir = prior;
+    ds.session.oncallTraceRoot = priorRoot;
     logger.warn('[oncall-trace] WARN persist session directory');
     return undefined;
   }
@@ -1752,7 +1756,7 @@ function queueOncallTraceTurn(
       if (!bot.defaultOncall?.enabled || !bot.defaultOncall.traceDir) return;
       const settled = captured ?? (workerlessSessionId ? sessionStore.getOwnedSession(workerlessSessionId) : undefined);
       if (!settled?.oncallTraceDir) return;
-      recordOncallTraceTurn({
+      void recordOncallTraceTurn({
         bot, session: settled, now,
         protection: new ProtectedResultStore(config.session.dataDir),
         turn: { ...turn, senderOpenId },
@@ -1768,8 +1772,10 @@ function queueOncallTraceClose(larkAppId: string | undefined, session?: Session)
   const now = new Date();
   setImmediate(() => {
     try {
-      if (sessionStore.getOwnedSession(session.sessionId)?.status === 'active') return;
-      recordOncallTraceClosed({ bot: getBot(larkAppId).config, session, reason: 'closed', now });
+      void recordOncallTraceClosed({
+        bot: getBot(larkAppId).config, session, reason: 'closed', now,
+        stillClosed: () => sessionStore.getSessionFresh(session.sessionId)?.status !== 'active',
+      });
     } catch {
       logger.warn('[oncall-trace] WARN resolve closed session context');
     }
