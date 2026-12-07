@@ -493,6 +493,11 @@ export interface CliAdapter {
     envUnset?: readonly string[];
     /** Extra arguments passed to the CLI via CLI_EXTRA_ARGS or configuration. */
     extraArgs?: string[];
+    /** Additional workspace directories explicitly allowed for this session
+     *  (e.g. validated directory entries from `sandboxPaths.readWrite` /
+     *  `readOnly`). Adapters whose CLI supports multi-directory workspace flags
+     *  (such as Qoder CLI `--add-dir`) forward sanitized entries; others ignore it. */
+    additionalDirs?: readonly string[];
     /** Explicit project trust override passed down to adapters with trust policies. */
     trustOverride?: boolean;
     /** Project trust state from session context if resolved. */

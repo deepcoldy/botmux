@@ -273,6 +273,98 @@ describe('Qoder worker read-isolation production integration', () => {
     expect(existsSync(join(work, 'capture.jsonl'))).toBe(false);
     expect(`${logs()}\n${JSON.stringify(messages)}`).toMatch(/Qoder read-isolation layout.*workingDir/);
   }, 30_000);
+
+  it.skipIf(!sandboxRuntime)('forwards safe sandboxPaths directories via --add-dir while excluding host Qoder, denied paths, and files under read isolation', async () => {
+    const root = makeTemp('botmux-qoder-worker-adddir-');
+    const botmuxHome = join(root, '.botmux');
+    const dataDir = join(botmuxHome, 'data');
+    const home = join(root, 'home');
+    const workspace = join(root, 'workspace');
+    const extraRw = join(root, 'extra-rw');
+    const extraRo = join(root, 'extra-ro');
+    const deniedDir = join(root, 'extra-denied');
+    const customQoder = join(root, 'qoder-custom');
+    const defaultHost = join(home, '.qoder');
+    const fileEntry = join(root, 'not-a-dir.txt');
+
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(extraRw, { recursive: true });
+    mkdirSync(extraRo, { recursive: true });
+    mkdirSync(deniedDir, { recursive: true });
+    writeFileSync(join(extraRw, 'rw.txt'), 'RW_OK');
+    writeFileSync(join(extraRo, 'ro.txt'), 'RO_OK');
+    writeFileSync(fileEntry, 'PLAIN_FILE');
+    seedHost(customQoder, 'CUSTOM_AUTH');
+    seedHost(defaultHost, 'DEFAULT_AUTH');
+
+    const runnerPath = join(workspace, 'fake-qoder-adddir-runner.mjs');
+    writeFileSync(runnerPath, `
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const argv = process.argv.slice(2);
+const addDirs = [];
+for (let i = 0; i < argv.length; i++) {
+  if (argv[i] === '--add-dir' && argv[i + 1]) addDirs.push(argv[i + 1]);
+}
+const read = (p) => { try { return readFileSync(p, 'utf8'); } catch { return null; } };
+const capture = {
+  argv,
+  addDirs,
+  rwContent: read(join(${JSON.stringify(extraRw)}, 'rw.txt')),
+  roContent: read(join(${JSON.stringify(extraRo)}, 'ro.txt')),
+  customAuth: read(join(${JSON.stringify(customQoder)}, '.auth', 'user')),
+  defaultAuth: read(join(${JSON.stringify(defaultHost)}, '.auth', 'user')),
+};
+writeFileSync(join(process.cwd(), 'capture.jsonl'), JSON.stringify(capture) + '\\n', { flag: 'a' });
+process.stdout.write('Qoder add-dir runner ready\\n›\\n');
+setInterval(() => {}, 1000);
+`);
+
+    const sessionId = 'qoder-add-dir-isolation';
+    const { worker, logs } = startWorker({
+      sessionId,
+      dataDir,
+      home,
+      runnerPath,
+      customQoder,
+      ambientQoder: customQoder,
+    });
+    worker.send({
+      type: 'init',
+      sessionId,
+      chatId: 'oc_test',
+      rootMessageId: 'om_root',
+      workingDir: workspace,
+      cliId: 'qodercli',
+      cliPathOverride: '/bin/true',
+      backendType: 'pty',
+      prompt: '',
+      turnId: 'om_test',
+      larkAppId: 'cli_qoder_adddir',
+      larkAppSecret: 'test-secret',
+      sandbox: true,
+      sandboxPaths: {
+        readWrite: [extraRw, workspace, deniedDir, home],
+        readOnly: [extraRo, customQoder, defaultHost, fileEntry, botmuxHome],
+        deny: [deniedDir],
+      },
+    });
+    const rows = await waitForCaptures(join(workspace, 'capture.jsonl'), 1, logs);
+    const row = rows[0] as unknown as {
+      addDirs: string[];
+      rwContent: string | null;
+      roContent: string | null;
+      customAuth: string | null;
+      defaultAuth: string | null;
+    };
+    expect(row.addDirs).toEqual([realpathSync(extraRw), realpathSync(extraRo)]);
+    expect(row.rwContent).toBe('RW_OK');
+    expect(row.roContent).toBe('RO_OK');
+    expect(row.customAuth).toBeNull();
+    expect(row.defaultAuth).toBeNull();
+  }, 60_000);
 });
 
 describe.skipIf(!privateNsRuntime)('Qoder scratch resume (real COW, private mount namespace)', () => {
