@@ -706,7 +706,7 @@ function renderAskCardWithCap(
   const locale = localeForBot(ask.larkAppId);
   const mention = askMention(ask, result);
   const presentation = askPresentation(ask);
-  const prompt = (text: string) => (isHookPermissionAsk(ask)
+  const prompt = (text: string) => (isPermissionApprovalAsk(ask)
     ? escapeAnswerText
     : ask.literalPrompt ? escapeMd : escapeQuestion)(capPrompt(text, promptCap, locale));
   const elements: Array<Record<string, unknown>> = [];

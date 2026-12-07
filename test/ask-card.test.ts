@@ -1348,9 +1348,9 @@ describe('createLarkAskCardDispatcher', () => {
     ],
   };
 
-  it('权限卡把 Markdown 链接、命令替换和 at 标记都按字面展示', () => {
+  it.each(['hook', 'native-permission'] as const)('权限卡（%s）把 Markdown 链接、命令替换和 at 标记都按字面展示', originKind => {
     const command = 'printf %s "[click](https://example.com/$(id)) <at id=ou_target></at>"';
-    const ask = makePending({ originKind: 'hook', questions: [{
+    const ask = makePending({ originKind, questions: [{
       prompt: `工具：Bash\n命令：${command}`, multiSelect: false, allowCustom: false, options: permissionOptions['allow/deny'],
     }] });
     const rendered = renderAskCard(ask);
