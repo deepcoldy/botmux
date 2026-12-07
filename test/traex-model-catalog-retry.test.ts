@@ -34,6 +34,12 @@ describe('bounded TraeX catalog flow', () => {
     expect(read).toHaveBeenCalledOnce();
   });
 
+  it('uses null rather than truthiness as the generic retry failure sentinel', async () => {
+    const read = vi.fn(async () => 0);
+    expect(await readTraexCatalogWithRetry({ read, isCurrent: () => true })).toBe(0);
+    expect(read).toHaveBeenCalledOnce();
+  });
+
   it('counts an already failed startup read toward the same three-attempt budget', async () => {
     vi.useFakeTimers();
     const read = vi.fn(async () => null);

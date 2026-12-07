@@ -188,7 +188,10 @@ export class TraexModelLoadCache {
     this.loadFreshTtlMs = options.loadFreshTtlMs ?? TRAEX_MODEL_LOAD_FRESH_TTL_MS;
     this.maxEntries = options.maxEntries ?? TRAEX_MODEL_LOAD_CACHE_MAX_ENTRIES;
     this.now = options.now ?? (() => Date.now());
-    this.reader = options.reader ?? (opts => readTraexModelLoadSnapshot(opts));
+    // Resolve the imported reader only for an actual read. Constructing the
+    // daemon singleton must not dereference it in hosts whose tests partially
+    // mock the model-load module without this unrelated export.
+    this.reader = options.reader ?? (input => readTraexModelLoadSnapshot(input));
   }
 
   read(input: TraexModelLoadCacheReadInput): Promise<TraexModelLoadCacheReadResult> {
@@ -392,10 +395,16 @@ export class TraexModelLoadCache {
       clearTimeout(flight.deadlineTimer);
       flight.deadlineTimer = undefined;
     }
-    if (this.inFlight.get(flight.cacheKey) === flight) {
+    const registered = this.inFlight.get(flight.cacheKey) === flight;
+    if (registered) {
       this.inFlight.delete(flight.cacheKey);
     }
-    if (snapshot) this.storeCache(flight.cacheKey, snapshot);
+    // Once an aborted flight has been replaced, its reader may still settle
+    // late. Never let that obsolete result overwrite the replacement's newer
+    // snapshot (and do not cache a result that completed only after abort).
+    if (snapshot && registered && !flight.abort.signal.aborted) {
+      this.storeCache(flight.cacheKey, snapshot);
+    }
     const waiters = [...flight.waiters];
     flight.waiters.clear();
     const reason = flight.unavailableReason ?? 'unavailable';

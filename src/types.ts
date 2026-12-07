@@ -2703,7 +2703,7 @@ type DaemonToWorkerBase =
   | { type: 'observe_terminal_tail'; requestId: string; sessionId: string; lines: number }
   | { type: 'protected_mcp_secret_channel_result'; requestId: string; ok: boolean; error?: string }
   | { type: 'traex_model_pool_prune_result'; requestId: string; result: import('./services/traex-model-pool-prune.js').TraexModelPoolPruneResult }
-  | { type: 'traex_model_load_result'; requestId: string; snapshot: import('./services/traex-model-load-cache.js').SerializedTraexModelLoadSnapshot | null; source?: import('./services/traex-model-load-cache.js').TraexModelLoadSource; unavailableReason?: string }
+  | { type: 'traex_model_load_result'; requestId: string; snapshot: import('./services/traex-model-load-cache.js').SerializedTraexModelLoadSnapshot | null; source?: import('./services/traex-model-load-cache.js').TraexModelLoadSource; unavailableReason?: string; readContextKey?: string }
   | { type: 'plugin_result_delivery_check'; requestId: string; deliveryRequestId: string }
   | { type: 'plugin_result_delivery_result'; requestId: string; ok: boolean; messageIds?: string[]; error?: string }
   | { type: 'link_ref_register_result'; requestId: string; ok: boolean; companion?: string; stats?: Partial<import('./services/link-ref-types.js').LinkRefExtractionStats>; error?: string }
@@ -3087,8 +3087,8 @@ export type WorkerToDaemon = WorkerToDaemonBase & { sessionContract?: import('./
 export type WorkerToDaemonBase =
   | { type: 'observe_terminal_tail_result'; requestId: string; sessionId: string; lines?: string[] }
   | { type: 'bytedcli_containment'; report: import('./core/bytedcli-broker-containment.js').BytedcliContainmentReport }
-  | { type: 'traex_model_pool_prune'; requestId: string; expectedPolicyKey: string; availableModels: string[]; turnId?: string; dispatchAttempt?: number }
-  | { type: 'traex_model_load_read'; requestId: string; purpose: import('./services/traex-model-load-cache.js').TraexModelLoadPurpose; timeoutMs: number }
+  | { type: 'traex_model_pool_prune'; requestId: string; expectedPolicyKey: string; availableModels: string[]; turnId?: string; dispatchAttempt?: number; expectedReadContextKey?: string; readCliBin?: string }
+  | { type: 'traex_model_load_read'; requestId: string; purpose: import('./services/traex-model-load-cache.js').TraexModelLoadPurpose; timeoutMs: number; cliBin?: string }
   | { type: 'traex_model_load_abort'; requestId: string }
   | import('./services/final-output-handoff.js').FinalOutputOffer
   | { type: 'admit_scheduled_input'; requestId: string; turnId: string }
