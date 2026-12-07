@@ -368,6 +368,25 @@ describe('todoSnapshotFromEntry & parseOpenTodos (Qoder dialect)', () => {
     });
   });
 
+  it('does not revive an older snapshot when the newer Task stream ends empty (all tasks deleted)', () => {
+    // R2 P2（review 6228539335）：删除最后一个 Task 后，较新的任务流末态为空；
+    // 双来源 last-write-wins 必须采用较新来源的 null，不能回退到更早的 TodoWrite 快照。
+    const deletedLastTask = [
+      qoderTodoWrite([{ content: 'old snapshot', status: 'pending' }]),
+      qoderTaskCreate('fc_1', 'new task'),
+      qoderTaskCreateResult('fc_1', 1),
+      qoderTaskUpdate('1', { status: 'deleted' }),
+    ];
+    expect(parseOpenTodos(deletedLastTask, 'qoder')).toBeNull();
+
+    const allDeletedWithoutSnapshot = [
+      qoderTaskCreate('fc_1', 'only task'),
+      qoderTaskCreateResult('fc_1', 1),
+      qoderTaskUpdate('1', { status: 'deleted' }),
+    ];
+    expect(parseOpenTodos(allDeletedWithoutSnapshot, 'qoder')).toBeNull();
+  });
+
   it('ignores non-todo tool calls and sidechain records', () => {
     const entries = [
       { type: 'runtime-config', model: 'fast', reasoningEffort: 'medium' },

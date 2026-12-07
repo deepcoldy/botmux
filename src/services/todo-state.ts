@@ -276,15 +276,16 @@ export function foldTodoEntry(state: TodoFoldState, entry: any): void {
   if (state.kind === 'claude' && state.claudeTasks) foldClaudeTaskEntry(state.claudeTasks, entry);
 }
 
-/** 折叠出末态：整表快照优先，claude 缺失时回退 Task* 重放；qoder 取较新的非空状态。 */
+/** 折叠出末态：整表快照优先，claude 缺失时回退 Task* 重放；qoder 按两来源最后
+ *  活动行序号做 last-write-wins——较新来源的末态即使为 null（如最后一个 Task 被
+ *  删除、任务表清空）也直接采用，不回退到更旧的另一来源快照。 */
 export function finalizeTodoFold(state: TodoFoldState): OpenTodos | null {
   if (state.kind === 'qoder') {
     const taskTodos = state.claudeTasks ? finalizeClaudeTaskState(state.claudeTasks) : null;
-    if (state.latestSnapshot && taskTodos) {
-      return (state.latestTaskSeq ?? 0) > (state.latestSnapshotSeq ?? 0)
-        ? taskTodos
-        : state.latestSnapshot;
-    }
+    const snapshotSeq = state.latestSnapshotSeq ?? 0;
+    const taskSeq = state.latestTaskSeq ?? 0;
+    if (taskSeq > snapshotSeq) return taskTodos;
+    if (snapshotSeq > taskSeq) return state.latestSnapshot;
     return state.latestSnapshot ?? taskTodos;
   }
   if (state.latestSnapshot) return state.latestSnapshot;
