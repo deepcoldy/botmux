@@ -628,7 +628,7 @@ import { doubaoTrajectoryPathForSession, doubaoLiveUser } from './services/douba
 import { commitDoubaoExportMode, doubaoExportOwnsTerminals, DoubaoExportRecovery, exportDoubaoSession, type DoubaoRecoveryView } from './services/doubao-export-recovery.js';
 import { currentHermesStateOffset, drainHermesStateDb, resolveHermesStateDbPath, restoreFilteredHermesUserEvents } from './services/hermes-transcript.js';
 import { filterHermesEventsForBotmuxSession } from './services/hermes-session-filter.js';
-import { currentOpenCode2Offset, drainOpenCode2Session, openCode2TranscriptSource, type OpenCode2TranscriptSource } from './services/opencode2-transcript.js';
+import { currentOpenCode2Offset, drainOpenCode2Session, openCode2TranscriptSource, resolveOpenCode2ResumeSessionId, type OpenCode2TranscriptSource } from './services/opencode2-transcript.js';
 import { currentMtrSessionOffset, drainMtrSession, findLatestMtrSessionByDirectory, findMtrSessionById, type MtrTranscriptSource } from './services/mtr-transcript.js';
 import type { OmpTranscriptState } from './services/omp-transcript.js';
 import {
@@ -44937,6 +44937,11 @@ async function spawnCliBody(
     // Preserve the adapter's existing exact Botmux-to-native lookup, but make
     // its result authoritative BEFORE deciding whether this launch is fresh.
     effectiveCliSessionId = resolveTraexResumeSessionId(effectiveAdapterSessionId, effectiveCliSessionId);
+  }
+  if (effectiveCliId === 'opencode2' && effectiveResume) {
+    // 复用适配器的 <session_id> 文本反查，在预检、buildArgs 与 bridge 挂接前锁定原生会话 ID，
+    // 避免未持久化 cliSessionId 的 resume 在新输入后以 offset=-1 重放历史回合。
+    effectiveCliSessionId = resolveOpenCode2ResumeSessionId(effectiveAdapterSessionId, effectiveCliSessionId);
   }
   // Claude-family transcripts are scoped by cwd. `/cd` keeps the same Botmux /
   // CLI session id, so mirror the newest native transcript into the new cwd's
