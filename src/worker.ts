@@ -42002,6 +42002,12 @@ async function spawnCli(
       throw error;
     }
   }
+  // RPC learns its native thread before this runtime is reserved. That early
+  // notification cannot pass the host's runtime gate, so publish it again once
+  // this exact engine's viewer has a binding. Never borrow a replacement's ID.
+  const rpcSpawnScope = workerSessionEventScope;
+  const rpcSpawnEngine = codexRpcEngine;
+  const rpcSpawnThreadId = remoteThreadId;
   const firstBinding = !workerSessionEventScope.currentBinding();
   if (cfg.prompt && !workerSessionEventScope.canSubmit(cfg.turnId, cfg.dispatchAttempt, cfg.sessionCommand?.execution)) {
     const submissionGate = workerSessionEventScope.inspectSubmissionGate?.(
@@ -42095,6 +42101,12 @@ async function spawnCli(
       throw error;
     }
     await publishRuntimeContract(binding);
+    if (rpcSpawnEngine && rpcSpawnThreadId && !closeRequested
+      && codexRpcEngine === rpcSpawnEngine && remoteThreadId === rpcSpawnThreadId
+      && workerSessionEventScope === rpcSpawnScope
+      && rpcSpawnScope.bindingSharesCurrentProcess(binding.bindingId)) {
+      persistCliSessionId(rpcSpawnThreadId);
+    }
     return spawnOutcome;
   }, execution);
 }
