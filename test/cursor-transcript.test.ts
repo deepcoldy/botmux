@@ -1361,6 +1361,16 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
     expect(starts).toEqual([['first', false], ['follow-up', false], ['literal', true]]);
   });
 
+  it('attributes raw-PTY residue for literal pasted_content-shaped input through the real bridge', () => {
+    const q = new CodexBridgeQueue();
+    const logical = '<pasted_content id="literal">\nline one\nline two\n</pasted_content id="literal">';
+    const recorded = '<pasted_content id="literal">\\\nline one\nline two\n</pasted_content id="literal">';
+    q.mark('literal-wrapper', logical);
+    writeCursorTurn(path, turnBody(recorded, 'wrapper answer'));
+    q.ingest(cursorBridgeSpec.drain(path, 0, rawPtyContext).events);
+    expect(emittedFinals(q)).toEqual(['literal-wrapper:wrapper answer']);
+  });
+
   it('does not attribute a raw-PTY record that only shares the pending prompt prefix after removing residue', () => {
     const q = new CodexBridgeQueue();
     q.mark('pending', '<task>\nRead the example project and summarize the README.');

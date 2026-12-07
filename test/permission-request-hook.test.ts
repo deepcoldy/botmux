@@ -68,11 +68,28 @@ describe('claude adapter — parsePermissionRequest', () => {
     expect(q!.prompt).toContain('命令：rm -f $SCRATCH_DIR/*.png');
   });
 
-  it('超长命令被截断，保证卡片正文不被整段截掉', () => {
-    const long = { ...dangerousRmPayload, tool_input: { command: `echo ${'x'.repeat(2000)}` } };
+  it('超长命令原样完整展示，长前缀之后的危险操作不会被截掉', () => {
+    const command = `echo ${'x'.repeat(2000)}\nrm -rf /srv/data`;
+    const long = { ...dangerousRmPayload, tool_input: { command } };
     const prompt = claudeCodeAdapter.parsePermissionRequest!(long)!.questions[0]!.prompt;
-    expect(prompt.length).toBeLessThan(512);
-    expect(prompt).toContain('…');
+    expect(prompt).toContain(`命令：${command}`);
+    expect(prompt).not.toContain('…');
+  });
+
+  it('Edit / Write 展示完整参数，而不只是目标路径', () => {
+    const edit = { file_path: '/tmp/query.sql', old_string: 'SELECT 1', new_string: `${'-- note\n'.repeat(200)}DROP TABLE t` };
+    const write = { file_path: '/tmp/run.sh', content: `${'#\n'.repeat(500)}rm -rf ~` };
+    for (const [tool_name, tool_input] of [['Edit', edit], ['Write', write]] as const) {
+      const prompt = claudeCodeAdapter.parsePermissionRequest!({ ...dangerousRmPayload, tool_name, tool_input })!.questions[0]!.prompt;
+      expect(prompt).toContain(`参数：${JSON.stringify(tool_input, null, 2)}`);
+    }
+  });
+
+  it('说明之外的字段一个不漏：非字符串的 command 也进参数', () => {
+    const tool_input = { command: ['rm', '-rf', '/srv/data'], description: 'cleanup', timeout: 5 };
+    const prompt = claudeCodeAdapter.parsePermissionRequest!({ ...dangerousRmPayload, tool_input })!.questions[0]!.prompt;
+    expect(prompt).toContain('说明：cleanup');
+    expect(prompt).toContain(`参数：${JSON.stringify({ command: tool_input.command, timeout: 5 }, null, 2)}`);
   });
 
   it('AskUserQuestion 的 PermissionRequest 不当成权限确认（仍走提问卡片）', () => {
@@ -107,10 +124,12 @@ describe('runHook — PermissionRequest 裁决', () => {
     expect(d.message).toContain('先别删');
   });
 
-  it('点「拒绝」→ deny，message 告诉模型别原样重试', async () => {
+  it('点「拒绝」→ deny，不引导模型换写法绕开这次人工裁决', async () => {
     const d = decisionOf((await run(answered([['deny']]))).stdout);
     expect(d.behavior).toBe('deny');
     expect(d.message).toMatch(/denied this operation/);
+    expect(d.message).toMatch(/Do not rewrite or split the operation to avoid the confirmation/);
+    expect(d.message).not.toMatch(/choose a different approach|Rewrite the operation/);
   });
 
   it('话题里直接回文字 → deny，并把原话带给模型', async () => {
@@ -119,22 +138,56 @@ describe('runHook — PermissionRequest 裁决', () => {
     expect(d.message).toContain('换成字面路径再删');
   });
 
-  it('超时 → deny，message 给出不需确认的改写建议', async () => {
+  it('超时 → deny，只让模型找人确认，不引导它改写操作绕开确认', async () => {
     const d = decisionOf((await run({ kind: 'timedOut' })).stdout);
     expect(d.behavior).toBe('deny');
     expect(d.message).toMatch(/within 10 min/);
-    expect(d.message).toContain('${VAR:?}');
+    expect(d.message).not.toMatch(/Rewrite the operation|\$\{VAR:\?\}/);
+    expect(d.message).toMatch(/Do not rewrite or split the operation to avoid the confirmation/);
   });
 
   it('卡片失效（invalidated）→ deny，而不是回落到终端确认框', async () => {
     const d = decisionOf((await run({ kind: 'invalidated' } as AskResult)).stdout);
     expect(d.behavior).toBe('deny');
+    expect(d.message).not.toMatch(/Rewrite the operation/);
   });
 
-  it('daemon 返回不可重试错误 → deny', async () => {
+  it('daemon 返回不可重试错误 → deny，同样不引导改写绕开确认', async () => {
     const d = decisionOf((await run(async () => { throw new Error('bad_body'); })).stdout);
     expect(d.behavior).toBe('deny');
     expect(d.message).toMatch(/could not deliver/);
+    expect(d.message).not.toMatch(/Rewrite the operation/);
+    expect(d.message).toMatch(/ask the user in chat/);
+  });
+
+  it.each(['permission_origin_changed', 'origin_unproven'])('daemon 以 %s 拒收 → deny 并说明身份无法核实，不重试、不说成未送达', async code => {
+    const bodies: unknown[] = [];
+    const { stdout } = await runHook(dangerousRmPayload, FULL_ENV, async body => {
+      bodies.push(body);
+      throw Object.assign(new Error('rejected'), { askErrorCode: code, retryable: false });
+    }, 'claude-code', async () => null, undefined, noOrigin);
+    const d = decisionOf(stdout);
+    expect(d.behavior).toBe('deny');
+    expect(d.message).toContain(`[${code}]`);
+    expect(d.message).toMatch(/identity of this permission request could not be verified/);
+    expect(d.message).not.toMatch(/could not deliver/);
+    expect(bodies).toHaveLength(1);
+  });
+
+  it('其它 daemon 错误码仍按未送达拒绝', async () => {
+    const d = decisionOf((await run(async () => {
+      throw Object.assign(new Error('rejected'), { askErrorCode: 'card_delivery_failed', retryable: false });
+    })).stdout);
+    expect(d).toMatchObject({ behavior: 'deny', message: expect.stringMatching(/could not deliver/) });
+  });
+
+  it('卡片已作答但 daemon 发现提问的会话/回合已变（permission_origin_changed）→ deny，不放行', async () => {
+    const d = decisionOf((await run({
+      kind: 'invalidated', reason: 'permission origin changed', failureCode: 'permission_origin_changed',
+      selected: null, by: null, comment: null, timedOut: false,
+    })).stdout);
+    expect(d.behavior).toBe('deny');
+    expect(d.message).toContain('[permission_origin_changed]');
   });
 
   it('默认等 10 分钟；BOTMUX_PERMISSION_TIMEOUT_MS 可覆盖但被钳在 hook 进程超时之内', async () => {
