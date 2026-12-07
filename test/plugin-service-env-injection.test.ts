@@ -9,6 +9,7 @@ import {
   startPluginServices,
 } from '../src/core/plugins/service-manager.js';
 import { loadPluginServiceDefinition } from '../src/core/plugins/runtime.js';
+import { resolvePluginServiceRuntime, PLUGIN_SERVICE_RUNTIME_PLACEHOLDER_COMMAND } from '../src/core/plugins/service-runtime.js';
 import {
   pluginCardActionTokenPath,
   pluginMaterializedPath,
@@ -212,17 +213,20 @@ describe('plugin service host env injection, webhooks port/token, and liveness r
       pm2: { ...base.pm2, script: './run', envInheritance: 'system' as const },
     };
 
-    const spec = resolvePluginServiceSpec(record, definition);
+    const persisted = resolvePluginServiceSpec(record, definition);
+    expect(persisted.external.command).toBe(PLUGIN_SERVICE_RUNTIME_PLACEHOLDER_COMMAND);
+    expect(persisted.external.args).toEqual([]);
+    const spec = resolvePluginServiceRuntime(persisted);
     expect(spec.external.command).toBe(isBunRuntime() ? process.execPath : 'bun');
     expect(spec.external.args).toEqual(['--no-env-file', script]);
 
     writeFileSync(script, '#!/usr/bin/env -S bun --\nsetInterval(() => {}, 1000);\n');
-    const separated = resolvePluginServiceSpec(record, definition);
+    const separated = resolvePluginServiceRuntime(resolvePluginServiceSpec(record, definition));
     expect(separated.external.command).toBe(isBunRuntime() ? process.execPath : 'bun');
     expect(separated.external.args).toEqual(['--no-env-file', '--', script]);
 
     writeFileSync(script, '#!/bin/sh\nexit 0\n');
-    const shell = resolvePluginServiceSpec(record, definition);
+    const shell = resolvePluginServiceRuntime(resolvePluginServiceSpec(record, definition));
     expect(shell.external.command).toBe(script);
     expect(shell.external.args).toEqual([]);
 

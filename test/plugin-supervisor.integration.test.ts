@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnTsScript, isBunRuntime } from './helpers/ts-runner.js';
@@ -12,7 +12,7 @@ import {
   deletePluginServices, assertPluginServiceStopped, resolvePluginServiceSpec,
 } from '../src/core/plugins/service-manager.js';
 import { loadPluginServiceDefinition } from '../src/core/plugins/runtime.js';
-import { resolvePluginServiceRuntime } from '../src/core/plugins/service-runtime.js';
+import { resolvePluginServiceRuntime, PLUGIN_SERVICE_RUNTIME_PLACEHOLDER_COMMAND } from '../src/core/plugins/service-runtime.js';
 import { changePluginService, readPluginProcesses } from '../src/core/plugins/supervisor-client.js';
 import {
   readPluginSupervisorDesired, readPluginSupervisorResult,
@@ -276,7 +276,9 @@ describe('plugin services on the built-in supervisor', () => {
       return value.pid as number;
     };
     const previous = check();
-    expect(readPluginSupervisorDesired().services['shebang-env'].spec.external.args).toContain('--no-env-file');
+    const persisted = readPluginSupervisorDesired().services['shebang-env'].spec;
+    expect(persisted.external.command).toBe(PLUGIN_SERVICE_RUNTIME_PLACEHOLDER_COMMAND);
+    expect(resolvePluginServiceRuntime(persisted).external.args).toContain('--no-env-file');
     process.kill(previous, 'SIGKILL');
     await until(() => readyPid('shebang-env') !== previous && readyPid('shebang-env') === proc('shebang-env')?.pid, 'shebang restart');
     check();
@@ -459,6 +461,40 @@ describe('plugin services on the built-in supervisor', () => {
 
     await startPluginServices(['stale-empty-owner']);
     await ready('stale-empty-owner');
+  }, 45_000);
+
+  it('atomically stops every desired member during stale recovery without starting any entry', async () => {
+    mkdirSync(pluginSupervisorDir(), { recursive: true });
+    const ownerLock = join(pluginSupervisorDir(), 'owner.lock');
+    writeFileSync(ownerLock, '');
+    const old = new Date(Date.now() - 2_000);
+    utimesSync(ownerLock, old, old);
+    const services: Record<string, unknown> = {};
+    for (const id of ['recovery-a', 'recovery-b']) {
+      const marker = join(home, `${id}.started`);
+      const script = join(home, `${id}.cjs`);
+      writeFileSync(script, `require('node:fs').writeFileSync(${JSON.stringify(marker)}, String(process.pid)); setInterval(() => {}, 1000);\n`);
+      services[id] = {
+        running: true,
+        spec: {
+          name: `botmux-plugin-${id}`, appId: '', botIndex: -1, logBaseName: id,
+          external: {
+            command: process.execPath, args: [script], cwd: home, env: {},
+            envInheritance: 'system', autorestart: true, configHash: `stop-all-${id}`,
+          },
+        },
+      };
+    }
+    writeFileSync(pluginSupervisorDesiredPath(), JSON.stringify({ revision: 'crashed', target: 'recovery-a', services }));
+
+    await stopPluginServices(undefined, { shutdownSupervisor: true });
+    expect(existsSync(join(home, 'recovery-a.started'))).toBe(false);
+    expect(existsSync(join(home, 'recovery-b.started'))).toBe(false);
+    const desired = readPluginSupervisorDesired();
+    expect(desired.services['recovery-a'].running).toBe(false);
+    expect(desired.services['recovery-b'].running).toBe(false);
+    expect(existsSync(ownerLock)).toBe(false);
+    expect(readFleetState(pluginSupervisorStatePath())!.supervisorPid).toBe(0);
   }, 45_000);
 
   it('rejects a legacy ACK and rolls back the admitted system service', async () => {

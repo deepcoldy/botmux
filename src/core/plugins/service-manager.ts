@@ -36,11 +36,11 @@ import {
 } from './substitute-intent/protocol.js';
 import { PLUGIN_WEBHOOK_TOKEN_ENV } from './webhooks/protocol.js';
 import { loadPluginServiceDefinition, type PluginServiceDefinition } from './runtime.js';
-import { resolvePluginServiceRuntime } from './service-runtime.js';
-import { changePluginService, readPluginProcesses, shutdownPluginSupervisor, type PluginProcessInfo } from './supervisor-client.js';
+import { resolvePluginServiceRuntime, PLUGIN_SERVICE_RUNTIME_PLACEHOLDER_COMMAND } from './service-runtime.js';
+import { changeAllPluginServicesStopped, changePluginService, readPluginProcesses, shutdownPluginSupervisor, type PluginProcessInfo } from './supervisor-client.js';
 import {
   ensurePluginServicePreload, pluginServiceName, pluginSupervisorDir,
-  readPluginSupervisorDesired, readPluginSupervisorResult, type PluginServiceSpec,
+  readPluginSupervisorResult, type PluginServiceSpec,
 } from './supervisor-store.js';
 import { isStandaloneBinary } from '../self-spawn.js';
 import type { InstalledPluginRecord, PluginServiceMode, PluginServiceState } from './types.js';
@@ -321,7 +321,22 @@ export function resolvePluginServiceSpec(
     },
     ...(linked ? { watch: { path: linkedWatchPath(record), delayMs: watchDelayMs } } : {}),
   };
-  return runtime ? resolvePluginServiceRuntime(spec) : spec;
+  if (!runtime) return spec;
+  const resolved = resolvePluginServiceRuntime(spec);
+  const persistedEnv = { ...resolved.external.env };
+  delete persistedEnv.BUN_BE_BUN;
+  return {
+    ...resolved,
+    external: {
+      ...resolved.external,
+      // A recovering legacy host ignores `runtime` but must not inherit the
+      // current script in its executable/argv. Only the new spawn-time resolver
+      // may turn this stable wire form back into a real launch.
+      command: PLUGIN_SERVICE_RUNTIME_PLACEHOLDER_COMMAND,
+      args: [],
+      env: persistedEnv,
+    },
+  };
 }
 
 function findService(name: string): PluginProcessInfo | undefined {
@@ -569,7 +584,7 @@ export async function stopPluginServices(
         // A live host consumes this stop and recreates its identified ACK. If
         // it is dead, the normal launch path performs lock arbitration and
         // orphan recovery instead of requiring a result we already lack.
-        await changePluginService(pluginId, 'stop');
+        await changeAllPluginServicesStopped();
       }
     };
     for (const record of selectedRecords(pluginIds, options.autoOnly === true)) {
@@ -602,8 +617,7 @@ export async function stopPluginServices(
         const result = readPluginSupervisorResult();
         if (result?.processStart === undefined
           && existsSync(join(pluginSupervisorDir(), 'owner.lock'))) {
-          const desired = readPluginSupervisorDesired();
-          await stopWithRecovery(desired.target || Object.keys(desired.services)[0] || 'recovery');
+          await changeAllPluginServicesStopped();
         }
       }
       await shutdownPluginSupervisor();

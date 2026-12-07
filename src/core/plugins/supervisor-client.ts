@@ -326,7 +326,7 @@ function launchSupervisor(): void {
  * exec succeeds or the old child exits. Desired state survives a CLI crash. */
 export async function changePluginService(
   pluginId: string,
-  operation: 'start' | 'stop' | 'remove',
+  operation: 'start' | 'stop' | 'remove' | 'stop-all',
   spec?: PluginServiceSpec,
   options: { existingSupervisorOnly?: boolean } = {},
 ): Promise<void> {
@@ -337,8 +337,10 @@ export async function changePluginService(
     assertSupervisorOwner(current);
   }
   const desired = readPluginSupervisorDesired();
-  const killTimeoutMs = spec?.external.killTimeoutMs ?? desired.services[pluginId]?.spec.external.killTimeoutMs ?? 8_000;
-  const name = pluginServiceName(pluginId);
+  const killTimeoutMs = operation === 'stop-all'
+    ? Math.max(8_000, ...Object.values(desired.services).map(item => item.spec.external.killTimeoutMs ?? 8_000))
+    : spec?.external.killTimeoutMs ?? desired.services[pluginId]?.spec.external.killTimeoutMs ?? 8_000;
+  const name = operation === 'stop-all' ? '' : pluginServiceName(pluginId);
   if (operation === 'start') {
     if (!spec || spec.name !== name) throw new Error('plugin_supervisor_spec_required');
     if (spec.external.envInheritance === 'system') {
@@ -355,13 +357,17 @@ export async function changePluginService(
     desired.services[pluginId] = { spec, running: true };
   } else if (operation === 'stop') {
     if (desired.services[pluginId]) desired.services[pluginId].running = false;
-  } else {
+  } else if (operation === 'remove') {
     // Its durable process row remains the source of liveness evidence until
     // the supervisor has stopped the child and acknowledged removal.
     delete desired.services[pluginId];
+  } else {
+    // stop-all is a single atomic revision: a recovering host must never see
+    // another member marked running and resurrect it during global shutdown.
+    for (const item of Object.values(desired.services)) item.running = false;
   }
   desired.revision = randomUUID();
-  desired.target = pluginId;
+  desired.target = operation === 'stop-all' ? '' : pluginId;
   mkdirSync(pluginSupervisorDir(), { recursive: true, mode: 0o700 });
   atomicWriteFileSync(pluginSupervisorDesiredPath(), JSON.stringify(desired), { mode: 0o600, durable: true, followTargetSymlink: false });
   if (shouldLaunchPluginSupervisor(!!current, supervisorAlive(), supervisorProvenActive())) launchSupervisor();
@@ -392,4 +398,10 @@ export async function changePluginService(
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   throw new Error(`plugin_supervisor_timeout:${pluginId}: see ${join(pluginSupervisorDir(), 'supervisor.log')}`);
+}
+
+/** Atomically mark every desired member stopped before a recovery launch or
+ * shutdown, then use the ordinary ACK protocol to confirm the revision. */
+export async function changeAllPluginServicesStopped(): Promise<void> {
+  await changePluginService('', 'stop-all');
 }

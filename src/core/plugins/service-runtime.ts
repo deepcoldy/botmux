@@ -4,6 +4,11 @@ import { createHash } from 'node:crypto';
 import { isStandaloneBinary } from '../self-spawn.js';
 import { ensurePluginServicePreload, type PluginServiceSpec } from './supervisor-store.js';
 
+/** Persisted instead of an executable for dynamic runtime specs. Older hosts
+ * can only try (and fail) to spawn this placeholder; they never receive the
+ * current script in their command/argv. New hosts replace it before spawn. */
+export const PLUGIN_SERVICE_RUNTIME_PLACEHOLDER_COMMAND = '/__botmux_external_runtime_resolution_required__';
+
 /** Runtime evidence for an external entry that is not launched as a JS file by
  * the host itself. `other` means the OS can keep its legacy direct-exec shape;
  * `unknown` must be rejected when system inheritance requires a Bun boundary. */
