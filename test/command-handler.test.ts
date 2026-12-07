@@ -10398,6 +10398,52 @@ describe('handleCommand', () => {
       }
     });
 
+    it('refuses an AtomCode import before mutation when the isolated home cannot be constructed', async () => {
+      const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-adopt-invalid-app-'));
+      const previousDataDir = process.env.SESSION_DATA_DIR;
+      const unsafeAppId = '../escape';
+      process.env.SESSION_DATA_DIR = join(root, 'data');
+      const ds = makeDaemonSession({
+        larkAppId: unsafeAppId,
+        workingDir: '/repo',
+        initConfig: { cliId: 'atomcode', sandbox: true, backendType: 'pty' } as DaemonSession['initConfig'],
+        session: makeSession({
+          cliId: 'atomcode',
+          sandbox: true,
+          workingDir: '/repo',
+          cliSessionId: 'acp-current',
+          projectRouteRevision: 7,
+        }),
+      });
+      const deps = makeDeps(ds);
+      vi.mocked(forkWorker).mockClear();
+      vi.mocked(sessionStore.updateSession).mockClear();
+      try {
+        let importError: unknown;
+        try {
+          await startResumeImportSession({
+            cliSessionId: 'acp-missing', cwd: root, title: 'Missing isolated session', lastActivityAt: 1,
+          }, ds, deps, unsafeAppId);
+        } catch (error) {
+          importError = error;
+        }
+
+        expect(forkWorker).not.toHaveBeenCalled();
+        expect(sessionStore.updateSession).not.toHaveBeenCalled();
+        expect(ds.workingDir).toBe('/repo');
+        expect(ds.session.workingDir).toBe('/repo');
+        expect(ds.session.cliSessionId).toBe('acp-current');
+        expect(ds.session.projectRouteRevision).toBe(7);
+        expect(ds.session.projectImportSource).toBeUndefined();
+        expect(ds.session.pendingSharedResumeImport).toBeUndefined();
+        expect(importError).toBeInstanceOf(Error);
+      } finally {
+        if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+        else process.env.SESSION_DATA_DIR = previousDataDir;
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
     it('allows an AtomCode import only after the isolated index and events pass preflight', async () => {
       const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-adopt-isolated-ok-'));
       const previousDataDir = process.env.SESSION_DATA_DIR;

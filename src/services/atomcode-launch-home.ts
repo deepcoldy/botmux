@@ -103,13 +103,13 @@ export function isolatedAtomcodeHomeForSession(input: {
     envSandbox: input.envSandbox,
   })) return undefined;
 
-  try {
-    const botHome = botHomePath(dirname(resolve(input.sessionDataDir!)), input.larkAppId);
-    const isolationHome = assistantOwner
-      ? assistantUserHome(botHome, assistantOwner)
-      : botHome;
-    return join(isolationHome, 'atomcode');
-  } catch {
-    return undefined;
-  }
+  // Construction failures (notably an unsafe hand-edited app id) must not be
+  // collapsed into "not redirected": the /adopt preflight treats undefined as
+  // permission to continue, so preserve the existing throw-before-mutation
+  // behavior instead of silently skipping the isolated-target guard.
+  const botHome = botHomePath(dirname(resolve(input.sessionDataDir!)), input.larkAppId);
+  const isolationHome = assistantOwner
+    ? assistantUserHome(botHome, assistantOwner)
+    : botHome;
+  return join(isolationHome, 'atomcode');
 }
