@@ -113,20 +113,49 @@ describe('replyMessage invisible pre-join thread root fallback (Feishu 230050)',
     expect(onReplyRejected).toHaveBeenCalledTimes(1);
   });
 
-  it('seeds visible fallbacks strictly per session thread root without leaking to unrelated roots', () => {
+  it('seeds thread anchors from the REAL persisted replyTargets shape (map key = inbound message id)', () => {
+    // Production shape written by beginReplyTargetTurn for thread scope:
+    // replyTargets is Record<turnId, ReplyTargetEntry>; the turn message id
+    // is the KEY, and the value carries no turnId/sourceMessageId/inThread.
     seedVisibleThreadMessagesFromSession('app_1', {
       scope: 'thread',
       rootMessageId: 'om_root_prejoin',
-      currentReplyTarget: { rootMessageId: 'om_root_prejoin', turnId: 'om_turn_1' },
       replyTargets: {
-        om_turn_2: { rootMessageId: 'om_root_prejoin', turnId: 'om_turn_2', sourceMessageId: 'om_turn_2', inThread: true },
-        om_quote_only: { rootMessageId: 'om_plain_quoted', turnId: 'om_quote_only', inThread: false },
+        om_turn_2: { updatedAt: '2026-12-07T12:00:00.000Z', senderOpenId: 'ou_sender_1' },
+        om_turn_3: { updatedAt: '2026-12-07T12:05:00.000Z', senderOpenId: 'ou_sender_2' },
       },
-    });
+    } as any);
 
-    expect(getVisibleThreadMessage('app_1', 'om_root_prejoin')).toBe('om_turn_2');
-    expect(getVisibleThreadMessage('app_1', 'om_plain_quoted')).toBeUndefined();
+    // The newest key wins (same root key is overwritten in insertion order).
+    expect(getVisibleThreadMessage('app_1', 'om_root_prejoin')).toBe('om_turn_3');
     expect(getVisibleThreadMessage('app_1', 'om_unrelated_reply_to')).toBeUndefined();
+  });
+
+  it('seeds the latest inbound child from quoteTargetId for thread sessions', () => {
+    seedVisibleThreadMessagesFromSession('app_1', {
+      scope: 'thread',
+      rootMessageId: 'om_root_prejoin',
+      quoteTargetId: 'om_trigger_visible',
+    } as any);
+
+    expect(getVisibleThreadMessage('app_1', 'om_root_prejoin')).toBe('om_trigger_visible');
+  });
+
+  it('seeds chat-scope topic-alias anchors from entry.rootMessageId plus the map key and skips rootless turns', () => {
+    seedVisibleThreadMessagesFromSession('app_1', {
+      scope: 'chat',
+      chatId: 'oc_chat_1',
+      rootMessageId: 'om_chat_session_first',
+      replyTargets: {
+        // A turn folded from a Lark topic: value carries the topic root.
+        om_chat_topic_child: { rootMessageId: 'om_plain_quoted', updatedAt: '2026-12-07T12:00:00.000Z' },
+        // A plain top-level group turn: no root -> must not seed a thread anchor.
+        om_plain_top_level: { updatedAt: '2026-12-07T12:01:00.000Z', senderOpenId: 'ou_sender_1' },
+      },
+    } as any);
+
+    expect(getVisibleThreadMessage('app_1', 'om_plain_quoted')).toBe('om_chat_topic_child');
+    expect(getVisibleThreadMessage('app_1', 'om_chat_session_first')).toBeUndefined();
   });
 
   it('records the bot reply under res.data.root_id when replying in-thread to a child message', async () => {

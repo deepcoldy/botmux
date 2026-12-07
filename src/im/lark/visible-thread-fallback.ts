@@ -1,3 +1,4 @@
+import type { Session } from '../../types.js';
 import { BoundedMap } from '../../utils/bounded-map.js';
 
 /**
@@ -14,18 +15,17 @@ import { BoundedMap } from '../../utils/bounded-map.js';
 const MAX_VISIBLE_THREAD_FALLBACKS = 2000;
 const visibleThreadMessageFallback = new BoundedMap<string, string>(MAX_VISIBLE_THREAD_FALLBACKS);
 
-export interface VisibleThreadSessionSeed {
-  scope?: string;
-  rootMessageId?: string;
-  quoteTargetId?: string;
-  currentReplyTarget?: { rootMessageId?: string; turnId?: string };
-  replyTargets?: Record<string, {
-    rootMessageId?: string;
-    turnId?: string;
-    sourceMessageId?: string;
-    inThread?: boolean;
-  }>;
-}
+/**
+ * Persisted session fields consumed by the seed. Picked from the real
+ * {@link Session} shape so a drift in `replyTargets` entry fields fails
+ * typecheck instead of silently seeding nothing. Note `replyTargets` is
+ * keyed by the inbound turn message_id; the entry value itself carries no
+ * message-id field (chat-scope routing metadata only).
+ */
+export type VisibleThreadSessionSeed = Pick<
+  Session,
+  'scope' | 'rootMessageId' | 'quoteTargetId' | 'currentReplyTarget' | 'replyTargets'
+>;
 
 function visibleThreadKey(larkAppId: string, rootId: string): string {
   return `${larkAppId}\0${rootId}`;
@@ -65,12 +65,15 @@ export function seedVisibleThreadMessagesFromSession(
     }
   }
   if (session.replyTargets) {
-    for (const entry of Object.values(session.replyTargets)) {
-      const rootId = entry.rootMessageId ?? (isThreadScope ? session.rootMessageId : undefined);
+    // The map KEY is the inbound turn's message_id — a bot-visible message in
+    // the thread that opened the turn. Thread-scope entries carry no root
+    // (routing is the session root); chat-scope topic-alias entries carry
+    // their own rootMessageId. Rootless chat-scope entries are plain
+    // top-level turns and must not seed a thread anchor.
+    for (const [turnMessageId, entry] of Object.entries(session.replyTargets)) {
+      const rootId = entry?.rootMessageId ?? (isThreadScope ? session.rootMessageId : undefined);
       if (!rootId) continue;
-      if (entry.inThread === true || (isThreadScope && rootId === session.rootMessageId)) {
-        rememberVisibleThreadMessage(larkAppId, rootId, entry.sourceMessageId ?? entry.turnId);
-      }
+      rememberVisibleThreadMessage(larkAppId, rootId, turnMessageId);
     }
   }
 }
