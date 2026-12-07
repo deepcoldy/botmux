@@ -15,6 +15,7 @@ import {
   formatScheduleRelativeTime,
   isOnceScheduleExpired,
   parseExpressionToVisual,
+  planCloneForwardConfig,
   previewNextScheduleRuns,
   reconcileBotSwitchChats,
   scheduleInputHasInstant,
@@ -209,6 +210,41 @@ describe('schedules-helpers pure logic', () => {
       .toEqual(['2028-05-15T02:00:00.000Z']);
   });
 
+  it('maps clone forward-execution config to carried DTO fields vs explicit losses', () => {
+    // Same bot + topic position: workingDir/followActive ride the existing DTO;
+    // finite repeat / untilDone / notify are not in the create DTO → losses.
+    const faithful = planCloneForwardConfig(
+      {
+        larkAppId: 'cli_bot_a',
+        workingDir: '/srv/custom-repo',
+        repeat: { times: 2, completed: 1 },
+        untilDone: { deadline: '2026-12-31' },
+        notify: ['failing', 'deadline'],
+        followActive: true,
+      },
+      { larkAppId: 'cli_bot_a', executionPosition: 'topic' },
+    );
+    expect(faithful.workingDir).toBe('/srv/custom-repo');
+    expect(faithful.followActive).toBe(true);
+    expect(faithful.loss).toEqual(['repeat', 'untilDone', 'notify']);
+
+    // Switching bot and leaving topic position turns workingDir/followActive
+    // into losses too; nothing is carried.
+    const switched = planCloneForwardConfig(
+      { larkAppId: 'cli_bot_a', workingDir: '/srv/custom-repo', followActive: true },
+      { larkAppId: 'cli_bot_b', executionPosition: 'top-level' },
+    );
+    expect(switched).toEqual({ loss: ['workingDir', 'followActive'] });
+
+    // Infinite repeat (times null), empty notify list, and no source → no loss.
+    expect(planCloneForwardConfig(
+      { repeat: { times: null, completed: 3 }, notify: [] },
+      { larkAppId: 'cli_bot_a', executionPosition: 'top-level' },
+    )).toEqual({ loss: [] });
+    expect(planCloneForwardConfig(null, { larkAppId: 'cli_bot_a', executionPosition: 'top-level' }))
+      .toEqual({ loss: [] });
+  });
+
   it('summarizes batch operation outcomes accurately', () => {
     expect(summarizeBatchOutcome([
       { kind: 'confirmed' },
@@ -393,6 +429,54 @@ describe('ScheduleFormModal clone, visual builder, and dirty-close guard', () =>
     const previewBox = modal.root.findByProps({ className: 'schedule-preview-runs' });
     expect(previewBox.findAllByType('li')).toHaveLength(5);
   });
+
+  it('requires explicit confirmation before cloning tasks with non-copyable forward config', async () => {
+    const source = {
+      id: 'fwd-1',
+      name: '前向配置任务',
+      schedule: '0 9 * * *',
+      prompt: 'Keep the advanced execution semantics',
+      larkAppId: 'cli_bot_a',
+      chatIds: ['oc_shared'],
+      executionPosition: 'top-level' as const,
+      workingDir: '/srv/custom-repo',
+      repeat: { times: 2, completed: 1 },
+      untilDone: { deadline: '2026-12-31' },
+      notify: ['failing', 'deadline'],
+      followActive: true,
+    };
+    const modal = await renderModal({ mode: 'clone', cloning: source });
+    // The gated submit is synchronous up to confirm(); the confirm resolution
+    // and its .then continuation (which dispatches onSubmit) need a timer flush.
+    const submitForm = () => act(async () => {
+      modal.root.findByType('form').props.onSubmit({ preventDefault() {} });
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+
+    // Cancel the gate: the clone must not be created.
+    vi.mocked(confirm).mockResolvedValueOnce(false);
+    await submitForm();
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(modal.onSubmit).not.toHaveBeenCalled();
+
+    // Confirm: submit carries the same-bot custom working dir; the non-topic
+    // followActive is gated (not carried); the gate message enumerates losses.
+    vi.mocked(confirm).mockResolvedValueOnce(true);
+    await submitForm();
+    expect(modal.onSubmit).toHaveBeenCalledTimes(1);
+    const submitted = modal.onSubmit.mock.calls[0]![0] as Record<string, unknown>;
+    expect(submitted).toMatchObject({
+      name: '前向配置任务 (副本)',
+      larkAppId: 'cli_bot_a',
+      workingDir: '/srv/custom-repo',
+    });
+    expect(submitted.followActive).toBeUndefined();
+    const gateMessage = String(vi.mocked(confirm).mock.calls.at(-1)![0]?.message ?? '');
+    expect(gateMessage).toContain('有限执行次数');
+    expect(gateMessage).toContain('直到完成策略');
+    expect(gateMessage).toContain('失败与到期通知');
+    expect(gateMessage).toContain('话题动态跟随');
+  });
 });
 
 describe('SchedulesPage clone trigger and batch operations', () => {
@@ -508,6 +592,51 @@ describe('SchedulesPage clone trigger and batch operations', () => {
       schedule: '0 9 * * *',
       prompt: 'Check pipeline status carefully',
       chatIds: ['oc_shared'],
+    });
+  });
+
+  it('forwards clone source workingDir and followActive through the POST payload', async () => {
+    store.replaceSnapshot([], [
+      {
+        id: 'task-fwd',
+        name: 'Forward Job',
+        prompt: 'Keep advanced execution config',
+        schedule: '0 9 * * *',
+        parsed: { kind: 'cron', display: '0 9 * * *' },
+        enabled: true,
+        lastStatus: 'ok',
+        larkAppId: 'cli_bot_a',
+        chatIds: ['oc_shared'],
+        executionPosition: 'topic',
+        rootMessageId: 'om_root_1',
+        topicTitle: 'Forward Topic',
+        workingDir: '/srv/custom-repo',
+        followActive: true,
+      },
+    ], 'Asia/Shanghai');
+
+    await act(async () => { renderer = TestRenderer.create(createElement(SchedulesPage)); });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    const root = renderer!.root;
+    const cloneBtn = root.findAllByProps({ 'data-action': 'clone-schedule' })[0]!;
+    await act(async () => { cloneBtn.props.onClick(); });
+
+    const form = root.findAllByType('form').find(f => f.props.className === 'schedule-form')!;
+    await act(async () => { await form.props.onSubmit({ preventDefault() {} }); });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    const postCalls = fetchMock.mock.calls.filter(([url, init]) => (
+      String(url) === '/api/schedules' && (init as RequestInit | undefined)?.method === 'POST'
+    ));
+    expect(postCalls).toHaveLength(1);
+    const body = JSON.parse(String((postCalls[0]![1] as RequestInit).body));
+    expect(body).toMatchObject({
+      larkAppId: 'cli_bot_a',
+      workingDir: '/srv/custom-repo',
+      followActive: true,
+      executionPosition: 'topic',
+      rootMessageId: 'om_root_1',
     });
   });
 });

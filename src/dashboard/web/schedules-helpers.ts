@@ -477,3 +477,71 @@ export function summarizeBatchOutcome(
   }
   return { confirmed, rejected, unconfirmed };
 }
+
+// ── Clone forward-execution config mapping ───────────────────────────────────
+
+export type CloneForwardLossKey = 'repeat' | 'untilDone' | 'notify' | 'workingDir' | 'followActive';
+
+export interface CloneForwardSource {
+  larkAppId?: string;
+  workingDir?: string;
+  /** Runtime `completed` is history and must never be copied; only finite `times` is config. */
+  repeat?: { times?: number | null; completed?: number } | null;
+  untilDone?: unknown;
+  notify?: unknown;
+  followActive?: boolean;
+}
+
+export interface CloneForwardTarget {
+  larkAppId: string;
+  executionPosition: string;
+}
+
+export interface CloneForwardPlan {
+  /** Settings the create chain cannot carry (or that only survive under the
+   *  current bot/position choice); the UI must get an explicit confirm. */
+  loss: CloneForwardLossKey[];
+  /** Custom working directory carried through the existing POST DTO. */
+  workingDir?: string;
+  /** Dynamic topic follow carried through the existing POST DTO (topic only). */
+  followActive?: boolean;
+}
+
+/**
+ * Map a clone source's forward-execution settings onto what the dashboard
+ * create chain can preserve. `repeat`/`untilDone`/`notify` are not accepted by
+ * POST /api/schedules yet, so they are reported as losses for an explicit
+ * confirmation instead of silently producing a semantically different copy.
+ * `workingDir` and `followActive` are already in the create DTO but only carry
+ * when the clone keeps the same bot / a topic execution position.
+ */
+export function planCloneForwardConfig(
+  source: CloneForwardSource | Record<string, unknown> | null | undefined,
+  target: CloneForwardTarget,
+): CloneForwardPlan {
+  if (!source) return { loss: [] };
+  // Dashboard rows are loose Record<string, any> shapes; narrow to the fields
+  // this mapping reads.
+  const s = source as CloneForwardSource;
+  const loss: CloneForwardLossKey[] = [];
+
+  if (s.repeat && typeof s.repeat.times === 'number' && s.repeat.times > 0) {
+    loss.push('repeat');
+  }
+  if (s.untilDone) loss.push('untilDone');
+  if (Array.isArray(s.notify) ? s.notify.length > 0 : Boolean(s.notify)) {
+    loss.push('notify');
+  }
+
+  const customWorkingDir = typeof s.workingDir === 'string' ? s.workingDir.trim() : '';
+  const sameBot = !s.larkAppId || !target.larkAppId || s.larkAppId === target.larkAppId;
+  if (customWorkingDir && !sameBot) loss.push('workingDir');
+
+  const keepsTopic = target.executionPosition === 'topic';
+  if (s.followActive === true && !keepsTopic) loss.push('followActive');
+
+  const plan: CloneForwardPlan = { loss };
+  if (customWorkingDir && sameBot) plan.workingDir = customWorkingDir;
+  if (s.followActive === true && keepsTopic) plan.followActive = true;
+  return plan;
+}

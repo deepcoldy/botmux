@@ -36,6 +36,7 @@ import {
   formatScheduleRelativeTime,
   isOnceScheduleExpired,
   parseExpressionToVisual,
+  planCloneForwardConfig,
   previewNextScheduleRuns,
   reconcileBotSwitchChats,
   summarizeBatchOutcome,
@@ -45,6 +46,7 @@ import {
   type ScheduleFilters,
   type ScheduleSortKey,
   type ScheduleStatusFilter,
+  type CloneForwardPlan,
 } from './schedules-helpers.js';
 import { fetchGroupsSnapshot, type GroupChat } from './groups-api.js';
 import { fetchWorkCalendars, type WorkCalendarOption } from './work-calendars-api.js';
@@ -57,6 +59,7 @@ export {
   formatScheduleRelativeTime,
   isOnceScheduleExpired,
   parseExpressionToVisual,
+  planCloneForwardConfig,
   previewNextScheduleRuns,
   reconcileBotSwitchChats,
   summarizeBatchOutcome,
@@ -1804,6 +1807,8 @@ export function SchedulesPage() {
     updateExecutionPosition: boolean;
     chatIds: string[]; larkAppId: string;
     model: string; reasoningEffort: string; calendar: string; calendarDayType: 'workday' | 'restday';
+    workingDir?: string;
+    followActive?: boolean;
   }): Promise<void> {
     const generation = formGeneration.current;
     const isEditSubmit = formMode === 'edit' && editing !== null;
@@ -1869,6 +1874,8 @@ export function SchedulesPage() {
             topicTitle: data.topicTitle,
             chatIds: data.chatIds,
             larkAppId: data.larkAppId,
+            ...(data.workingDir ? { workingDir: data.workingDir } : {}),
+            ...(data.followActive ? { followActive: true } : {}),
             calendar: data.calendar || null,
             calendarDayType: data.calendar ? data.calendarDayType : null,
             model: data.model,
@@ -2013,57 +2020,57 @@ export function SchedulesPage() {
         <span className="schedules-toolbar-spacer" aria-hidden="true" />
         <span className="schedules-toolbar-count">{rows.length}/{scheduleRows.length}</span>
       </form>
-      {selectedIds.size > 0 ? (
-        <div className="schedules-batch-bar" role="region" aria-label={tr('schedules.batch.barLabel')}>
-          <label className="schedules-batch-select-all">
-            <input
-              type="checkbox"
-              checked={allVisibleSelected}
-              disabled={batchBusy}
-              onChange={toggleSelectAllVisible}
-            />
-            <span>{tr('schedules.batch.selectedCount', { count: selectedIds.size })}</span>
-          </label>
-          <div className="schedules-batch-actions">
-            <button
-              type="button"
-              className="schedule-action-button"
-              data-batch-op="resume"
-              disabled={batchBusy || selectedPausedCount === 0}
-              onClick={() => void handleBatchAction('resume')}
-            >
-              {tr('schedules.batch.resume', { count: selectedPausedCount })}
-            </button>
-            <button
-              type="button"
-              className="schedule-action-button"
-              data-batch-op="pause"
-              disabled={batchBusy || selectedEnabledCount === 0}
-              onClick={() => void handleBatchAction('pause')}
-            >
-              {tr('schedules.batch.pause', { count: selectedEnabledCount })}
-            </button>
-            <button
-              type="button"
-              className="schedule-action-button schedule-batch-delete-button"
-              data-batch-op="delete"
-              disabled={batchBusy}
-              onClick={() => void handleBatchAction('delete')}
-            >
-              {tr('schedules.batch.delete')}
-            </button>
-            <button
-              type="button"
-              className="schedule-action-button"
-              disabled={batchBusy}
-              onClick={() => setSelectedIds(new Set())}
-            >
-              {tr('schedules.batch.clear')}
-            </button>
-          </div>
-        </div>
-      ) : null}
       <section className="overview-block schedules-list-section">
+        {selectedIds.size > 0 ? (
+          <div className="schedules-batch-bar" role="region" aria-label={tr('schedules.batch.barLabel')}>
+            <label className="schedules-batch-select-all">
+              <input
+                type="checkbox"
+                checked={allVisibleSelected}
+                disabled={batchBusy}
+                onChange={toggleSelectAllVisible}
+              />
+              <span>{tr('schedules.batch.selectedCount', { count: selectedIds.size })}</span>
+            </label>
+            <div className="schedules-batch-actions">
+              <button
+                type="button"
+                className="schedule-action-button"
+                data-batch-op="resume"
+                disabled={batchBusy || selectedPausedCount === 0}
+                onClick={() => void handleBatchAction('resume')}
+              >
+                {tr('schedules.batch.resume', { count: selectedPausedCount })}
+              </button>
+              <button
+                type="button"
+                className="schedule-action-button"
+                data-batch-op="pause"
+                disabled={batchBusy || selectedEnabledCount === 0}
+                onClick={() => void handleBatchAction('pause')}
+              >
+                {tr('schedules.batch.pause', { count: selectedEnabledCount })}
+              </button>
+              <button
+                type="button"
+                className="schedule-action-button schedule-batch-delete-button"
+                data-batch-op="delete"
+                disabled={batchBusy}
+                onClick={() => void handleBatchAction('delete')}
+              >
+                {tr('schedules.batch.delete')}
+              </button>
+              <button
+                type="button"
+                className="schedule-action-button"
+                disabled={batchBusy}
+                onClick={() => setSelectedIds(new Set())}
+              >
+                {tr('schedules.batch.clear')}
+              </button>
+            </div>
+          </div>
+        ) : null}
         <div className="schedules-list-wrap">
           {!schedulesReady ? (
             <div id="schedules-tbody" className="empty schedules-list-empty" role="status">{tr('common.loading')}</div>
@@ -2210,6 +2217,10 @@ interface ScheduleFormData {
   calendar: string;
   calendarDayType: 'workday' | 'restday';
   reasoningEffort: string;
+  /** Clone-only: source custom working dir / dynamic-topic follow carried
+   *  through the existing create DTO when the clone keeps bot/position. */
+  workingDir?: string;
+  followActive?: boolean;
 }
 
 const VISUAL_BUILDER_WEEKDAYS: ReadonlyArray<{ value: number; key: string }> = [
@@ -2953,7 +2964,17 @@ export function ScheduleFormModal(props: {
       ? { ...precondition.fields, preconditionEnabled: false }
       : precondition.fields;
     setPreconditionError(null);
-    props.onSubmit({
+
+    // Clone must not silently create a task with different execution semantics.
+    // Settings the create chain cannot carry (finite repeat / until-done /
+    // notify) or that only survive under the current bot/position choice are
+    // enumerated in an unmissable confirm; the rest ride the existing DTO.
+    // The handler stays synchronous for the normal path; only the gated clone
+    // branches wait on the confirm dialog.
+    const forwardPlan: CloneForwardPlan = isClone
+      ? planCloneForwardConfig(source, { larkAppId, executionPosition })
+      : { loss: [] };
+    const submitData: ScheduleFormData = {
       name: name.trim(),
       schedule: schedule.trim(),
       prompt,
@@ -2969,7 +2990,26 @@ export function ScheduleFormModal(props: {
       calendarDayType,
       model: model.trim(),
       reasoningEffort,
-    });
+      ...(isClone
+        ? { workingDir: forwardPlan.workingDir, followActive: forwardPlan.followActive }
+        : {}),
+    };
+
+    if (forwardPlan.loss.length > 0) {
+      const fieldLabels = forwardPlan.loss
+        .map(key => tr(`schedules.cloneForward.${key}`))
+        .join(locale === 'en' ? ', ' : '、');
+      void confirm({
+        title: tr('schedules.cloneForward.title'),
+        message: tr('schedules.cloneForward.message', { fields: fieldLabels }),
+        confirmLabel: tr('schedules.cloneForward.confirm'),
+        cancelLabel: tr('schedules.cloneForward.cancel'),
+      }).then(accepted => {
+        if (accepted) props.onSubmit(submitData);
+      });
+      return;
+    }
+    props.onSubmit(submitData);
   }
 
   const modalTitle = isEdit

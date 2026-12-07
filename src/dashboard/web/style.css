@@ -471,9 +471,23 @@ main:has(.groups-page) .groups-matrix-section > #g-loading {
     overflow: hidden;
   }
 
-  main:has(.schedules-page) .schedules-list-section,
-  main:has(.schedules-page) .schedules-list-wrap {
+  main:has(.schedules-page) .schedules-list-section {
     height: 100%;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  /* The selection batch bar lives inside the list section so it never becomes
+     a fourth grid track of .schedules-page (the 3-row template would collapse
+     the inserted track and let the list cover the bar's buttons). */
+  main:has(.schedules-page) .schedules-batch-bar {
+    flex: none;
+  }
+
+  main:has(.schedules-page) .schedules-list-wrap {
+    flex: 1 1 auto;
     min-height: 0;
     overflow: hidden;
   }
