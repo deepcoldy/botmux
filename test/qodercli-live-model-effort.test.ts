@@ -45,6 +45,7 @@ import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { QoderAcpSession } from '../src/services/qoder-acp.js';
 import { applyWorkerLaunchModel } from '../src/core/worker-launch-model.js';
+import { isNativeReasoningEffort, isNativeReasoningEffortForCli } from '../src/services/native-reasoning-observation.js';
 
 const FAKE_QODER_LIVE_ACP = `
 import { appendFileSync } from 'node:fs';
@@ -1261,6 +1262,7 @@ describe('Qoder worker deferred control-result forwarding', () => {
     );
     expect(await handle1('effort_result', { requestId: 'qoder-extra-none', status: 'applied' })).toBe(true);
     expect(scope1.lastInitConfig.reasoningEffort).toBeUndefined();
+    expect(scope1.lastInitConfig.qoderReasoningEffort).toBe('none');
     expect(sent).toEqual([
       { type: 'qoder_effort_result', requestId: 'qoder-extra-none', status: 'applied' },
     ]);
@@ -1268,7 +1270,7 @@ describe('Qoder worker deferred control-result forwarding', () => {
     // Positive control: a Codex-vocabulary Qoder level still writes the launch
     // effort and registers the deferred id for a future_only first result.
     const scope2: Record<string, any> = {
-      lastInitConfig: { cliId: 'qodercli' },
+      lastInitConfig: { cliId: 'qodercli', qoderReasoningEffort: 'none' },
       cliAdapter: { runnerFramedInput: true },
       pendingQoderEffort: new Map<string, string>([['qoder-codex-high', 'high']]),
       pendingQoderConfig: new Set<string>(),
@@ -1282,15 +1284,94 @@ describe('Qoder worker deferred control-result forwarding', () => {
     );
     expect(await handle2('effort_result', { requestId: 'qoder-codex-high', status: 'future_only' })).toBe(true);
     expect(scope2.lastInitConfig.reasoningEffort).toBe('high');
+    expect(scope2.lastInitConfig.qoderReasoningEffort).toBeUndefined();
     expect(scope2.pendingQoderDeferred.has('qoder-codex-high')).toBe(true);
     expect(sent).toHaveLength(2);
     expect(sent[1]).toMatchObject({
       type: 'qoder_effort_result', requestId: 'qoder-codex-high', status: 'future_only',
     });
 
+    // A real Qoder-only observation also survives the rollback-failed mirror.
+    scope1.pendingQoderEffort.set('qoder-none-rollback-failed', 'none');
+    scope1.lastInitConfig.reasoningEffort = 'high';
+    delete scope1.lastInitConfig.qoderReasoningEffort;
+    expect(await handle1('effort_result', {
+      requestId: 'qoder-none-rollback-failed', status: 'invalid', rollback: 'failed', observedReasoningEffort: 'none',
+    })).toBe(true);
+    expect(scope1.lastInitConfig.reasoningEffort).toBeUndefined();
+    expect(scope1.lastInitConfig.qoderReasoningEffort).toBe('none');
+    expect(sent).toHaveLength(3);
+
     // An unknown request id is rejected by the pending map and forwards nothing.
     expect(await handle1('effort_result', { requestId: 'ghost-id', status: 'applied' })).toBe(false);
-    expect(sent).toHaveLength(2);
+    expect(sent).toHaveLength(3);
+  });
+
+  it('forwards Qoder-only native observations without widening other CLI vocabularies', async () => {
+    const native: any[] = [];
+    const runtime: any[] = [];
+    const scope: Record<string, any> = {
+      lastInitConfig: { cliId: 'qodercli', cliSessionId: 'qoder-native-observation' },
+      cliAdapter: { runnerFramedInput: true },
+      isNativeReasoningEffort,
+      isNativeReasoningEffortForCli,
+      isQoderReasoningEffort,
+      publishNativeReasoningObservation: (value: any) => native.push(value),
+      publishActiveRuntime: (value: any) => runtime.push(value),
+    };
+    const handle = loadWorkerFunction<(kind: string, payload: Record<string, unknown>) => Promise<boolean>>(
+      'handleTrustedCodexAppMarker', scope,
+    );
+    expect(await handle('reasoning_observed', {
+      nativeSessionId: 'qoder-native-observation', reasoningEffort: 'none',
+    })).toBe(true);
+    expect(native).toEqual([{
+      cliId: 'qodercli', nativeSessionId: 'qoder-native-observation', reasoningEffort: 'none', source: 'acp-config',
+    }]);
+    expect(await handle('runtime', {
+      threadId: 'qoder-native-observation', reasoningEffort: 'ultracode',
+    })).toBe(true);
+    expect(runtime).toEqual([{ reasoningEffort: 'ultracode' }]);
+    expect(await handle('runtime', {
+      threadId: 'qoder-native-observation', reasoningEffort: 'ultra',
+    })).toBe(false);
+    expect(runtime).toHaveLength(1);
+  });
+
+  it('clears launch intent on qoder_config admission while preserving an effort deferred final', async () => {
+    const scope: Record<string, any> = {
+      lastInitConfig: { cliId: 'qodercli', qoderReasoningEffort: 'none' },
+      cliAdapter: { runnerFramedInput: true },
+      backend: { write: vi.fn(() => true) },
+      isFlushing: false, commandLineWritesPending: 0, cliRestartInProgress: false,
+      pendingQoderConfig: new Set<string>(), pendingQoderDeferred: new Set<string>(),
+      isCodexReasoningEffort, isQoderReasoningEffort,
+      send: vi.fn(),
+    };
+    await loadWorkerMessageHandler('qoder_config', scope)({ type: 'qoder_config', requestId: 'model-only', model: 'gmodel_latest' });
+    expect(scope.lastInitConfig.qoderReasoningEffort).toBeUndefined();
+    const handle = loadWorkerFunction<(kind: string, payload: Record<string, unknown>) => Promise<boolean>>(
+      'handleTrustedCodexAppMarker', scope,
+    );
+    expect(await handle('config_result', {
+      requestId: 'model-only', status: 'applied', model: 'gmodel_latest', reasoningEffort: 'none',
+    })).toBe(true);
+    expect(scope.lastInitConfig.qoderReasoningEffort).toBeUndefined();
+
+    const effortScope: Record<string, any> = {
+      lastInitConfig: { cliId: 'qodercli', qoderReasoningEffort: 'none' },
+      cliAdapter: { runnerFramedInput: true },
+      pendingQoderConfig: new Set<string>(), pendingQoderDeferred: new Set<string>(['effort-deferred']),
+      isCodexReasoningEffort, isQoderReasoningEffort, send: vi.fn(),
+    };
+    const handleEffortFinal = loadWorkerFunction<(kind: string, payload: Record<string, unknown>) => Promise<boolean>>(
+      'handleTrustedCodexAppMarker', effortScope,
+    );
+    expect(await handleEffortFinal('config_result', {
+      requestId: 'effort-deferred', status: 'applied', deferredFinal: true,
+      reasoningEffort: 'none', observedReasoningEffort: 'none',
+    })).toBe(true);
+    expect(effortScope.lastInitConfig.qoderReasoningEffort).toBe('none');
   });
 });
 
@@ -1389,7 +1470,12 @@ describe('worker-pool & command-handler live zero-restart Qoder /modelpin and /e
     expect(ds.session.reasoningEffort).toBe('low');
     expect(ds.session.modelPin.effort).toBe('low');
 
-    // Switching to Qoder-only effort ('none') clears stale Codex-typed overrides so restart won't resurrect 'low'
+    // Switching to Qoder-only effort ('none') atomically clears stale Codex
+    // overrides and persists a replayable Qoder intent for relaunch.
+    ds.session.cliLaunchSnapshot = {
+      cliId: 'qodercli', state: 'resolved', model: 'gmodel_latest', reasoningEffort: 'low',
+    } as any;
+    store.updateSession(ds.session, { modelPinWrite: true });
     const pendingNone = updateQoderEffort(ds, 'none', 2000, () => true, { source: 'command', setBy: 'ou_owner' });
     const sent3 = worker.send.mock.calls.at(-1)?.[0];
     expect(sent3).toMatchObject({ type: 'qoder_effort', effort: 'none' });
@@ -1397,9 +1483,66 @@ describe('worker-pool & command-handler live zero-restart Qoder /modelpin and /e
     expect(await pendingNone).toMatchObject({ status: 'applied' });
     expect(ds.activeReasoningEffort).toBe('none');
     expect(ds.initConfig.reasoningEffort).toBeUndefined();
+    expect(ds.initConfig.qoderReasoningEffort).toBe('none');
     expect(ds.session.reasoningEffort).toBeUndefined();
     expect(ds.session.modelPin).toMatchObject({ model: 'gmodel_latest' });
     expect(ds.session.modelPin.effort).toBeUndefined();
+    const fresh = store.getSessionFresh(ds.session.sessionId);
+    expect(fresh?.reasoningEffort).toBeUndefined();
+    expect(fresh).toMatchObject({
+      qoderEffortIntent: { model: 'gmodel_latest', effort: 'none' },
+      cliLaunchSnapshot: { reasoningEffort: null },
+    });
+    const { latestPinEffortForRespawn } = await import('../src/core/worker-pool.js');
+    expect(latestPinEffortForRespawn(ds, 'gmodel_latest')).toEqual({
+      reasoningEffort: null, qoderReasoningEffort: 'none', reasoningEffortOptional: false,
+    });
+  });
+
+  it.each(['low', 'medium', 'high', 'xhigh', 'max'] as const)('shared Qoder effort %s replaces a previous Qoder-only intent', async effort => {
+    const { ds, worker } = makeQoderSession('ultimate', 'high');
+    ds.session.qoderEffortIntent = { model: 'ultimate', effort: 'none' };
+    ds.initConfig.qoderReasoningEffort = 'none';
+    delete ds.initConfig.reasoningEffort;
+    store.updateSession(ds.session, { modelPinWrite: true });
+    const pending = updateQoderEffort(ds, effort, 2000);
+    const sent = worker.send.mock.calls[0]?.[0];
+    worker.emit('message', { type: 'qoder_effort_result', requestId: sent.requestId, status: 'applied' });
+    expect(await pending).toMatchObject({ status: 'applied' });
+    const fresh = store.getSessionFresh(ds.session.sessionId);
+    expect(fresh?.qoderEffortIntent).toBeUndefined();
+    expect(fresh?.reasoningEffort).toBe(effort);
+    expect(fresh?.modelPin).toMatchObject({ model: 'ultimate', effort });
+    expect(ds.initConfig.reasoningEffort).toBe(effort);
+    expect(ds.initConfig.qoderReasoningEffort).toBeUndefined();
+    const { latestPinEffortForRespawn } = await import('../src/core/worker-pool.js');
+    expect(latestPinEffortForRespawn(ds, 'ultimate')).toEqual({
+      reasoningEffort: effort, qoderReasoningEffort: null, reasoningEffortOptional: false,
+    });
+  });
+
+  it('clears a model-mismatched Qoder-only intent during worker respawn without pin or shared fallback', async () => {
+    const { ds } = makeQoderSession('ultimate', 'high');
+    ds.session.modelPin = undefined;
+    ds.session.reasoningEffort = undefined;
+    ds.session.qoderEffortIntent = { model: 'ultimate', effort: 'none' };
+    delete ds.modelPinCleared;
+    ds.initConfig.qoderReasoningEffort = 'none';
+    delete ds.initConfig.reasoningEffort;
+    store.updateSession(ds.session, { modelPinWrite: true });
+    expect(ds.session.modelPin).toBeUndefined();
+    expect(store.getSessionFresh(ds.session.sessionId)?.modelPin).toBeUndefined();
+    const { latestPinEffortForRespawn } = await import('../src/core/worker-pool.js');
+    const patch = latestPinEffortForRespawn(ds, 'gmodel_latest');
+    expect(patch).toEqual({ reasoningEffort: null, qoderReasoningEffort: null, reasoningEffortOptional: true });
+    const snapshot: any = { cliId: 'qodercli', model: 'gmodel_latest', qoderReasoningEffort: 'none' };
+    applyWorkerLaunchModel(snapshot, patch);
+    expect(snapshot.qoderReasoningEffort).toBeUndefined();
+    const args = createQodercliAdapter('/bin/true').buildArgs({
+      sessionId: 's', resume: false, model: snapshot.model,
+      reasoningEffort: snapshot.reasoningEffort, qoderReasoningEffort: snapshot.qoderReasoningEffort,
+    });
+    expect(args).not.toContain('--effort');
   });
 
   it('updateQoderConfig clears activeReasoningEffort when switching to non-reasoning fast and rollbackSessionModelPin restores cleanly', async () => {
@@ -1428,6 +1571,70 @@ describe('worker-pool & command-handler live zero-restart Qoder /modelpin and /e
     });
     expect(ds.session.modelPin).toMatchObject({ model: 'ultimate', effort: 'high' });
     expect(ds.session.reasoningEffort).toBe('high');
+  });
+
+  it('restores durable and worker Qoder-only intent when a modelpin hot switch is rejected', async () => {
+    const { ds, worker, rootId } = makeQoderSession('ultimate', 'high');
+    ds.session.reasoningEffort = undefined;
+    delete ds.session.modelPin.effort;
+    ds.session.qoderEffortIntent = { model: 'ultimate', effort: 'none' };
+    delete ds.initConfig.reasoningEffort;
+    ds.initConfig.qoderReasoningEffort = 'none';
+    store.updateSession(ds.session, { modelPinWrite: true });
+    const replies: string[] = [];
+    const deps: any = {
+      activeSessions: new Map([[sessionKey(rootId, app), ds]]),
+      sessionReply: async (_rootId: string, text: string) => { replies.push(text); },
+    };
+    worker.send.mockImplementation((msg: any) => {
+      if (msg.type !== 'qoder_config') return;
+      queueMicrotask(() => worker.emit('message', {
+        type: 'qoder_config_result', requestId: msg.requestId, status: 'invalid', rollback: 'succeeded',
+        observedModel: 'ultimate', observedReasoningEffort: 'high', reason: 'rejected target',
+      }));
+    });
+    await handleCommand('/modelpin', rootId, {
+      messageId: 'qoder-intent-rollback', senderId: 'ou_owner', content: '/modelpin gmodel_latest low', msgType: 'text',
+    } as any, deps, app);
+    expect(replies.at(-1)).toContain('已回滚原设置');
+    const fresh = store.getSessionFresh(ds.session.sessionId);
+    expect(fresh?.qoderEffortIntent).toEqual({ model: 'ultimate', effort: 'none' });
+    expect(fresh?.reasoningEffort).toBeUndefined();
+    expect(fresh?.modelPin).toMatchObject({ model: 'ultimate' });
+    expect(fresh?.modelPin?.effort).toBeUndefined();
+    expect(ds.initConfig.qoderReasoningEffort).toBe('none');
+    expect(ds.initConfig.reasoningEffort).toBeUndefined();
+  });
+
+  it('does not recreate a launch intent from a model-only Qoder observation', async () => {
+    const { ds, worker, rootId } = makeQoderSession('ultimate', 'high');
+    ds.session.reasoningEffort = undefined;
+    delete ds.session.modelPin.effort;
+    ds.session.qoderEffortIntent = { model: 'ultimate', effort: 'none' };
+    delete ds.initConfig.reasoningEffort;
+    ds.initConfig.qoderReasoningEffort = 'none';
+    store.updateSession(ds.session, { modelPinWrite: true });
+    const deps: any = {
+      activeSessions: new Map([[sessionKey(rootId, app), ds]]),
+      sessionReply: async () => {},
+    };
+    worker.send.mockImplementation((msg: any) => {
+      if (msg.type !== 'qoder_config') return;
+      queueMicrotask(() => worker.emit('message', {
+        type: 'qoder_config_result', requestId: msg.requestId, status: 'applied',
+        model: 'gmodel_latest', reasoningEffort: 'none', observedModel: 'gmodel_latest', observedReasoningEffort: 'none',
+      }));
+    });
+    await handleCommand('/modelpin', rootId, {
+      messageId: 'qoder-model-only-observation', senderId: 'ou_owner', content: '/modelpin gmodel_latest', msgType: 'text',
+    } as any, deps, app);
+    expect(ds.activeReasoningEffort).toBe('none');
+    expect(ds.initConfig.qoderReasoningEffort).toBeUndefined();
+    expect(store.getSessionFresh(ds.session.sessionId)?.qoderEffortIntent).toBeUndefined();
+    const { latestPinEffortForRespawn } = await import('../src/core/worker-pool.js');
+    expect(latestPinEffortForRespawn(ds, 'gmodel_latest')).toEqual({
+      reasoningEffort: null, qoderReasoningEffort: null, reasoningEffortOptional: true,
+    });
   });
 
   it('/modelpin on running qodercli hot-switches live without restarting CLI and rolls back on invalid', async () => {
@@ -1828,6 +2035,103 @@ describe('worker-pool & command-handler live zero-restart Qoder /modelpin and /e
     expect(deferred.mock.calls[0]?.[0]).toMatchObject({ status: 'error', deferredFinal: true });
   });
 
+  it('keeps a Qoder-only deferred intent durable and truthful after terminal rejection', async () => {
+    const { ds, worker, rootId } = makeQoderSession('gmodel_latest', 'high');
+    ds.session.cliLaunchSnapshot = {
+      cliId: 'qodercli', state: 'resolved', model: 'gmodel_latest', reasoningEffort: 'high',
+    } as any;
+    store.updateSession(ds.session, { modelPinWrite: true });
+    const replies: string[] = [];
+    const deps: any = {
+      activeSessions: new Map([[sessionKey(rootId, app), ds]]),
+      sessionReply: async (_rootId: string, text: string) => { replies.push(text); },
+    };
+    let requestId = '';
+    worker.send.mockImplementation((msg: any) => {
+      if (msg.type !== 'qoder_effort') return;
+      requestId = msg.requestId;
+      queueMicrotask(() => worker.emit('message', {
+        type: 'qoder_effort_result', requestId, status: 'future_only',
+      }));
+    });
+    await handleCommand('/effort', rootId, {
+      messageId: 'qoder-none-deferred-invalid', senderId: 'ou_owner', content: '/effort none', msgType: 'text',
+    } as any, deps, app);
+    expect(ds.session.reasoningEffort).toBeUndefined();
+    expect(store.getSessionFresh(ds.session.sessionId)).toMatchObject({
+      qoderEffortIntent: { model: 'gmodel_latest', effort: 'none' },
+      cliLaunchSnapshot: { reasoningEffort: null },
+    });
+    worker.emit('message', {
+      type: 'qoder_config_result', requestId, status: 'invalid', deferredFinal: true,
+      rollback: 'succeeded', observedModel: 'gmodel_latest', observedReasoningEffort: 'high', reason: 'deferred rejection',
+    });
+    await waitFor(() => replies.some(text => text.includes('设置已保留')));
+    expect(replies.at(-1)).toContain('下次启动时重试');
+    expect(ds.activeReasoningEffort).toBe('high');
+    const fresh = store.getSessionFresh(ds.session.sessionId);
+    expect(fresh?.qoderEffortIntent).toEqual({ model: 'gmodel_latest', effort: 'none' });
+    expect(fresh?.modelPin?.effort).toBeUndefined();
+    const { latestPinEffortForRespawn } = await import('../src/core/worker-pool.js');
+    expect(latestPinEffortForRespawn(ds, 'gmodel_latest')).toEqual({
+      reasoningEffort: null, qoderReasoningEffort: 'none', reasoningEffortOptional: false,
+    });
+  });
+
+  it('synchronizes a deferred Qoder-only applied result without clearing active or durable intent', async () => {
+    const { ds, worker } = makeQoderSession('gmodel_latest', 'high');
+    const deferred = vi.fn();
+    const pending = updateQoderEffort(ds, 'none', 2000, () => true, undefined, deferred);
+    const sent = worker.send.mock.calls[0]?.[0];
+    worker.emit('message', { type: 'qoder_effort_result', requestId: sent.requestId, status: 'future_only' });
+    expect(await pending).toMatchObject({ status: 'future_only' });
+    worker.emit('message', {
+      type: 'qoder_config_result', requestId: sent.requestId, status: 'applied', deferredFinal: true,
+      model: 'gmodel_latest', reasoningEffort: 'none', observedModel: 'gmodel_latest', observedReasoningEffort: 'none',
+    });
+    await waitFor(() => deferred.mock.calls.length === 1);
+    expect(deferred.mock.calls[0]?.[0]).toMatchObject({ status: 'applied', observedReasoningEffort: 'none' });
+    expect(ds.activeReasoningEffort).toBe('none');
+    expect(ds.initConfig.qoderReasoningEffort).toBe('none');
+    expect(store.getSessionFresh(ds.session.sessionId)?.qoderEffortIntent)
+      .toEqual({ model: 'gmodel_latest', effort: 'none' });
+  });
+
+  it('replays a Qoder-only deferred intent after worker exit during the wait window', async () => {
+    const { ds, worker, rootId } = makeQoderSession('gmodel_latest', 'high');
+    const replies: string[] = [];
+    const deps: any = {
+      activeSessions: new Map([[sessionKey(rootId, app), ds]]),
+      sessionReply: async (_rootId: string, text: string) => { replies.push(text); },
+    };
+    let requestId = '';
+    worker.send.mockImplementation((msg: any) => {
+      if (msg.type !== 'qoder_effort') return;
+      requestId = msg.requestId;
+      queueMicrotask(() => worker.emit('message', {
+        type: 'qoder_effort_result', requestId, status: 'future_only',
+      }));
+    });
+    await handleCommand('/effort', rootId, {
+      messageId: 'qoder-none-worker-exit', senderId: 'ou_owner', content: '/effort none', msgType: 'text',
+    } as any, deps, app);
+    worker.emit('exit', 1, null);
+    await waitFor(() => replies.some(text => text.includes('设置已保留')));
+    expect(store.getSessionFresh(ds.session.sessionId)?.qoderEffortIntent)
+      .toEqual({ model: 'gmodel_latest', effort: 'none' });
+    const { latestPinEffortForRespawn, __testOnly_sessionAgentConfig } = await import('../src/core/worker-pool.js');
+    const respawn = latestPinEffortForRespawn(ds, 'gmodel_latest');
+    expect(respawn).toEqual({ reasoningEffort: null, qoderReasoningEffort: 'none', reasoningEffortOptional: false });
+    const workerSnapshot = { reasoningEffort: 'high' as const };
+    applyWorkerLaunchModel(workerSnapshot, respawn);
+    expect(workerSnapshot.reasoningEffort).toBeUndefined();
+    expect(workerSnapshot).toMatchObject({ qoderReasoningEffort: 'none', reasoningEffortOptional: false });
+    const relaunch = __testOnly_sessionAgentConfig(ds, bot as any);
+    expect(relaunch).toMatchObject({
+      reasoningEffort: undefined, qoderReasoningEffort: 'none', reasoningEffortOptional: false,
+    });
+  });
+
   it('synchronizes observed requested effort into ACP desired state and worker launch config on rollback failure', async () => {
     const fixture = createFakeQoderFixture();
     const scriptPath = join(fixture.root, 'fake-qoder-live-acp.mjs');
@@ -1866,6 +2170,84 @@ describe('worker-pool & command-handler live zero-restart Qoder /modelpin and /e
       requestId: 'rollback-failed-sync', status: 'invalid', rollback: 'failed', observedReasoningEffort: 'low',
     })).toBe(true);
     expect(scope.lastInitConfig.reasoningEffort).toBe('low');
+  });
+
+  it('preserves a committed Qoder-only value through runner, daemon persistence, and worker relaunch state', async () => {
+    const fixture = createFakeQoderFixture();
+    const scriptPath = join(fixture.root, 'fake-qoder-live-acp.mjs');
+    const original = readFileSync(scriptPath, 'utf8');
+    const needle = "if (params.configId === 'reasoning_effort') {";
+    const patched = original.replace(needle, `${needle}
+      if (params.value === 'none') {
+        effort = 'none';
+        emitConfigUpdate();
+        send({ id, error: { code: -32602, message: 'Ambiguous none commit' } });
+        return;
+      }
+      if (params.value === 'high' && effort === 'none') {
+        send({ id, error: { code: -32602, message: 'Injected high rollback refusal' } });
+        return;
+      }`);
+    expect(patched).not.toBe(original);
+    writeFileSync(scriptPath, patched);
+    const r = startRunner(['--model', 'ultimate', '--effort', 'high'], fixture);
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'prompt', text: 'warm-none-rollback', turnId: 'warm-none-rollback' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'warm-none-rollback'));
+
+    const { ds, worker } = makeQoderSession('ultimate', 'high');
+    ds.session.cliLaunchSnapshot = {
+      cliId: 'qodercli', state: 'resolved', model: 'ultimate', reasoningEffort: 'high',
+    } as any;
+    store.updateSession(ds.session, { modelPinWrite: true });
+    const pending = updateQoderEffort(ds, 'none', 2000);
+    const sent = worker.send.mock.calls[0]?.[0];
+    r.sendFrame({ type: 'effort', requestId: sent.requestId, effort: 'none' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === sent.requestId));
+    const result = parseOsc777Markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === sent.requestId)!.payload;
+    expect(result).toMatchObject({ status: 'invalid', rollback: 'failed', observedReasoningEffort: 'none' });
+    const markers = parseOsc777Markers(r.h.stdout);
+    expect(markers.some(m => m.kind === 'reasoning_observed' && m.payload.reasoningEffort === 'none')).toBe(true);
+    expect(markers.some(m => m.kind === 'runtime' && m.payload.reasoningEffort === 'none')).toBe(true);
+
+    worker.emit('message', { type: 'qoder_effort_result', ...result });
+    expect(await pending).toMatchObject({ status: 'invalid', rollback: 'failed', observedReasoningEffort: 'none' });
+    expect(ds.activeReasoningEffort).toBe('none');
+    expect(ds.initConfig.reasoningEffort).toBeUndefined();
+    expect(ds.initConfig.qoderReasoningEffort).toBe('none');
+    const fresh = store.getSessionFresh(ds.session.sessionId);
+    expect(fresh?.reasoningEffort).toBeUndefined();
+    expect(fresh).toMatchObject({
+      qoderEffortIntent: { model: 'ultimate', effort: 'none' },
+      cliLaunchSnapshot: { reasoningEffort: null },
+    });
+    expect(fresh?.modelPin?.effort).toBeUndefined();
+    const { latestPinEffortForRespawn } = await import('../src/core/worker-pool.js');
+    expect(latestPinEffortForRespawn(ds, 'ultimate')).toEqual({
+      reasoningEffort: null, qoderReasoningEffort: 'none', reasoningEffortOptional: false,
+    });
+
+    const forwarded: any[] = [];
+    const scope: Record<string, any> = {
+      lastInitConfig: { cliId: 'qodercli', reasoningEffort: 'high' },
+      cliAdapter: { runnerFramedInput: true },
+      pendingQoderEffort: new Map([[sent.requestId, 'none']]),
+      pendingQoderConfig: new Set<string>(), pendingQoderDeferred: new Set<string>(),
+      isCodexReasoningEffort, isQoderReasoningEffort,
+      send: (msg: any) => forwarded.push(msg),
+    };
+    const handle = loadWorkerFunction<(kind: string, payload: Record<string, unknown>) => Promise<boolean>>(
+      'handleTrustedCodexAppMarker', scope,
+    );
+    expect(await handle('effort_result', result)).toBe(true);
+    expect(scope.lastInitConfig.reasoningEffort).toBeUndefined();
+    expect(scope.lastInitConfig.qoderReasoningEffort).toBe('none');
+    expect(forwarded[0]).toMatchObject({ observedReasoningEffort: 'none' });
+
+    r.sendFrame({ type: 'prompt', text: 'after-none-rollback-refusal', turnId: 'after-none-rollback-refusal' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'after-none-rollback-refusal'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'after-none-rollback-refusal')?.payload.content)
+      .toBe('reply:after-none-rollback-refusal|model=ultimate|effort=none');
   });
 
   it('expires worker pending ids on a real daemon timeout and rejects the late result', async () => {
@@ -2198,7 +2580,7 @@ describe('worker-pool & command-handler live zero-restart Qoder /modelpin and /e
   });
 
   it('merges reasoningEffortOptional in both directions and into adapter argv', () => {
-    const snapshot = { model: 'byok/custom-fast', reasoningEffort: 'low', reasoningEffortOptional: true };
+    const snapshot: any = { model: 'byok/custom-fast', reasoningEffort: 'low', reasoningEffortOptional: true };
     applyWorkerLaunchModel(snapshot, { reasoningEffort: 'low', reasoningEffortOptional: false });
     expect(snapshot.reasoningEffortOptional).toBe(false);
     applyWorkerLaunchModel(snapshot, { reasoningEffort: 'low', reasoningEffortOptional: true });
@@ -2209,6 +2591,12 @@ describe('worker-pool & command-handler live zero-restart Qoder /modelpin and /e
     const optionalArgs = adapter.buildArgs({ ...common, reasoningEffortOptional: true });
     expect(explicitArgs).not.toContain('--effort-optional');
     expect(optionalArgs).toContain('--effort-optional');
+    applyWorkerLaunchModel(snapshot, { reasoningEffort: null, qoderReasoningEffort: 'none', reasoningEffortOptional: false });
+    expect(snapshot).toMatchObject({ reasoningEffort: undefined, qoderReasoningEffort: 'none' });
+    applyWorkerLaunchModel(snapshot, { qoderReasoningEffort: null });
+    expect(snapshot.qoderReasoningEffort).toBeUndefined();
+    const qoderOnlyArgs = adapter.buildArgs({ ...common, qoderReasoningEffort: 'none' });
+    expect(qoderOnlyArgs[qoderOnlyArgs.indexOf('--effort') + 1]).toBe('none');
   });
 
   it('uses the Qoder-specific effort line in /help', async () => {

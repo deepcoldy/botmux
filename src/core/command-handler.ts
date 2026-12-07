@@ -2945,6 +2945,8 @@ export async function handleCommand(
           const previousState = {
             modelPin: ds.session.modelPin ? { ...ds.session.modelPin } : undefined,
             reasoningEffort: ds.session.reasoningEffort,
+            qoderEffortIntent: ds.session.qoderEffortIntent,
+            initQoderReasoningEffort: ds.initConfig?.qoderReasoningEffort,
             snapshotReasoningEffort: ds.session.cliLaunchSnapshot?.reasoningEffort,
             modelPinCleared: ds.modelPinCleared,
           };
@@ -3294,12 +3296,14 @@ export async function handleCommand(
                 ? updateAtomcodeEffort
                 : updateCodexAppEffort)(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message), { source: 'command', setBy: message.senderId });
         const selectionAtConfirmation = JSON.stringify([
-          ds.session.modelPin, ds.session.reasoningEffort, ds.initConfig?.model, ds.initConfig?.reasoningEffort,
+          ds.session.modelPin, ds.session.reasoningEffort, ds.session.qoderEffortIntent,
+          ds.initConfig?.model, ds.initConfig?.reasoningEffort, ds.initConfig?.qoderReasoningEffort,
         ]);
         const canSubmitAttachedTask = () => current()
           && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message)
           && selectionAtConfirmation === JSON.stringify([
-            ds.session.modelPin, ds.session.reasoningEffort, ds.initConfig?.model, ds.initConfig?.reasoningEffort,
+            ds.session.modelPin, ds.session.reasoningEffort, ds.session.qoderEffortIntent,
+            ds.initConfig?.model, ds.initConfig?.reasoningEffort, ds.initConfig?.qoderReasoningEffort,
           ]);
         if (task && cliId === 'qodercli' && result.status === 'future_only' && !confirmation) {
           const deferred = await qoderDeferredOutcome!;
@@ -9253,6 +9257,7 @@ export async function startCodexAppThreadSession(
       delete current.session.cliLaunchMode;
       delete current.session.model;
       delete current.session.reasoningEffort;
+      delete current.session.qoderEffortIntent;
       current.session.serviceTier = 'inherit';
       delete current.session.agentFrozen;
     } else {

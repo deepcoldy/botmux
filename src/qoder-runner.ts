@@ -23,7 +23,6 @@ import {
   validateQoderReasoningEffort,
   type QoderAcpModelInfo,
 } from './services/qoder-models.js';
-import { isNativeReasoningEffort } from './services/native-reasoning-observation.js';
 import type { QoderConfigResult } from './types.js';
 import { QoderCotCollector, batchQoderCotEntries } from './services/qoder-cot.js';
 import { bindQoderTurnBudget, createQoderUserInputHandler } from './services/qoder-user-input.js';
@@ -775,7 +774,7 @@ function toAcpModelInfos(): QoderAcpModelInfo[] {
 
 function emitObservedEffortFromState(state = session.getState()): string | null {
   const current = state.currentReasoningEffort;
-  const observed = current && isNativeReasoningEffort(current) ? current : null;
+  const observed = current && isQoderReasoningEffort(current) ? current : null;
   publishReasoningEffort(observed);
   return observed;
 }
@@ -1017,7 +1016,7 @@ async function handleConfigCommand(
       emitQoderResult('config_result', {
         requestId,
         status: 'future_only',
-        reasoningEffort: isNativeReasoningEffort(check.normalized) ? check.normalized : null,
+        reasoningEffort: isQoderReasoningEffort(check.normalized) ? check.normalized : null,
       });
       return;
     }
@@ -1110,7 +1109,7 @@ async function handleConfigCommand(
       status: 'future_only',
       model: resolvedModelId,
       reasoningEffort: normalizedEffort !== undefined
-        ? (isNativeReasoningEffort(normalizedEffort) ? normalizedEffort : null)
+        ? (isQoderReasoningEffort(normalizedEffort) ? normalizedEffort : null)
         : null,
     });
     return;

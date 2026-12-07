@@ -15304,7 +15304,9 @@ describe('Codex App /effort command', () => {
     await handleCommand('/effort', ROOT_ID, makeLarkMessage('/effort ultra'), deps, LARK_APP_ID);
     expect(updateQoderEffort).not.toHaveBeenCalled();
     expect(deps.sessionReply).toHaveBeenLastCalledWith(ROOT_ID, t('cmd.effort.qoder_usage'), undefined, LARK_APP_ID, 'msg_001');
-    expect(t('cmd.effort.qoder_usage')).toContain('auto|none|low|medium|high|xhigh|max|ultracode');
+    const { QODER_REASONING_EFFORTS } = await import('../src/services/qoder-model-catalog.js');
+    const qoderUsage = t('cmd.effort.qoder_usage');
+    for (const effort of QODER_REASONING_EFFORTS) expect(qoderUsage).toContain(effort);
 
     // Cold-start nativeId === undefined binding during updateQoderEffort keeps canApply() returning true.
     ds.session.cliSessionId = undefined;
