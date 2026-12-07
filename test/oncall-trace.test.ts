@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
   appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync,
-  readdirSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync,
+  readdirSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, parse, sep } from 'node:path';
@@ -784,6 +784,44 @@ describe('Oncall session trace files', () => {
     expect(artifact(path, 'inputs/om_native_open_failure.json')).toMatchObject({ text: 'current request', source: 'dispatch' });
   });
 
+  it('R4 P2-3: persists baseline-required when the checkpoint is unreadable and fails closed until refresh rebuilds it', async () => {
+    const path = prepare();
+    appendTranscript([user('legacy historical'), ...claudeTool('legacy-call', { command: 'legacy' }, 'legacy output')]);
+    await record('om_legacy');
+    expect(artifact(path, 'tools/om_legacy-001.json')).toMatchObject({ callId: 'legacy-call' });
+
+    // Rewrite meta to the #4772 shape (no artifact cursor / new fields) and make the checkpoint read fail
+    // via a hardlink (nlink===1 anchor rejects the transcript).
+    const legacy = readMeta(path) as unknown as Record<string, unknown>;
+    for (const field of ['artifactCursor', 'cliSessionId', 'transcriptPath', 'artifactBaselineRequired']) delete legacy[field];
+    writeFileSync(join(path, 'meta.json'), JSON.stringify(legacy, null, 2));
+    linkSync(transcript, transcript + '.hardlink');
+
+    expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+    expect(readMeta(path).artifactBaselineRequired).toBe(true);
+
+    // Readability returns; without a new ensure the settlement must fail closed instead of scan-zero
+    // re-attributing the legacy history to the current turn.
+    unlinkSync(transcript + '.hardlink');
+    await record('om_after_checkpoint_failure');
+    const failureEvent = readEvents(path).at(-1)!;
+    expect(failureEvent).toMatchObject({ type: 'turn', toolFilesTruncated: true });
+    expect(failureEvent).not.toHaveProperty('toolFiles');
+    expect(existsSync(join(path, 'tools', 'om_after_checkpoint_failure-001.json'))).toBe(false);
+    expect(existsSync(join(path, 'tools', 'om_legacy-001.json'))).toBe(true);
+
+    // A later refresh with a readable checkpoint rebuilds the baseline and clears the requirement;
+    // the next turn is then attributed normally.
+    expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+    const recoveredMeta = readMeta(path);
+    expect(recoveredMeta.artifactBaselineRequired).toBeFalsy();
+    expect(recoveredMeta.artifactCursor).toBeDefined();
+    appendTranscript([user('current after recovery'), ...claudeTool('recovered-call', { command: 'now' }, 'ok')]);
+    await record('om_after_recovery');
+    expect(readEvents(path).at(-1)).toMatchObject({ toolFiles: [{ callId: 'recovered-call', file: 'tools/om_after_recovery-001.json' }] });
+    expect(artifact(path, 'tools/om_after_recovery-001.json')).toMatchObject({ callId: 'recovered-call' });
+  });
+
   it('bounds each UTF-8 event, drains every message, and closes only once', async () => {
     const path = prepare();
     appendTranscript(Array.from({ length: 150 }, (_, i) => user(`${i} ${'长'.repeat(350)}`)));
@@ -1221,6 +1259,45 @@ it('P2-2/P2-3: newline-spanning auth credentials and common secret keys stay red
   expect(url).toContain('logid=keep');
   expect(url).not.toContain('opaque-access');
   expect(url).not.toContain('opaque-pk');
+});
+
+it('R4 P2: trace credential/signature/authorization families normalize camelCase and separator whitespace crosses newlines', () => {
+  // R3 P2-1: the trace-owned families need the same camel/digit normalization as the shared classifier.
+  for (const key of ['userCredential', 'requestSignature', 'proxyAuthorization']) {
+    expect(isTraceSecretKey(key)).toBe(true);
+  }
+  expect(isTraceSecretKey('keyword')).toBe(false);
+  expect(isTraceSecretKey('keypoint')).toBe(false);
+  expect(isTraceSecretKey('authorizationish')).toBe(false);
+
+  const encoded = encodeTraceArtifact(
+    { schemaVersion: 1, turnId: 'om_r4_keys' },
+    { input: {
+      userCredential: 'opaque-user', requestSignature: 'opaque-sig', proxyAuthorization: 'opaque-auth',
+    } },
+  );
+  const saved = JSON.parse(encoded) as { input: Record<string, string> };
+  expect(saved.input).toMatchObject({
+    userCredential: '<redacted>', requestSignature: '<redacted>', proxyAuthorization: '<redacted>',
+  });
+
+  const assigned = scrubTraceArtifactText('userCredential=opaque-user requestSignature=opaque-sig');
+  expect(assigned).not.toContain('opaque-user');
+  expect(assigned).not.toContain('opaque-sig');
+
+  const url = scrubTraceArtifactText('https://h/t?proxyAuthorization=opaque-auth&logid=keep');
+  expect(url).toContain('logid=keep');
+  expect(url).not.toContain('opaque-auth');
+
+  // R3 P2-2: whitespace after an assignment separator may cross LF/CRLF, including a quoted JSON value
+  // and a folded Authorization header value.
+  expect(scrubTraceArtifactText('"accessToken":\n"opaque-access"')).toBe('"accessToken":\n"<redacted>"');
+  expect(scrubTraceArtifactText('Authorization:\r\n opaque-credential')).toBe('Authorization:\r\n <redacted>');
+  expect(scrubTraceArtifactText('accessToken=\n"opaque-next"')).toBe('accessToken=\n"<redacted>"');
+
+  // Empty value at end of input must be a no-op (no crash, no over-consumption).
+  expect(scrubTraceArtifactText('accessToken=')).toBe('accessToken=');
+  expect(scrubTraceArtifactText('userCredential:')).toBe('userCredential:');
 });
 
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {

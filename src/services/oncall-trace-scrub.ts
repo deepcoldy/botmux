@@ -19,8 +19,28 @@ const urlChar = /[^\s<>"'`]/;
 const urlPrefix = /https?:\/\//;
 const authPrefix = /^(?:bearer|basic)\s/i;
 
+// Trace-owned credential families that the shared isSecretIdentifier does not
+// cover (it knows token/secret/key/password/passwd/pwd). Match them on
+// camelCase/digit-normalized segments so userCredential / requestSignature /
+// proxyAuthorization and snake/kebab variants all classify, while exact segment
+// matching keeps ordinary words such as "authorizationish" non-secret.
+const traceSecretSegments = new Set([
+  'auth', 'authorization', 'credential', 'credentials', 'sig', 'signature', 'signatures',
+]);
+
+function hasTraceSecretSegment(key: string): boolean {
+  const normalized = key
+    .replace(/^-+/, '')
+    .replace(/([a-z])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .replace(/([A-Za-z])([0-9])/g, '$1_$2')
+    .replace(/([0-9])([A-Za-z])/g, '$1_$2');
+  return normalized.split(/[-_]+/).filter(Boolean).some(part => traceSecretSegments.has(part.toLowerCase()));
+}
+
 export function isTraceSecretKey(key: string): boolean {
-  return key.length <= 128 && (sensitiveKey.test(key) || isSecretIdentifier(key));
+  return key.length <= 128
+    && (sensitiveKey.test(key) || isSecretIdentifier(key) || hasTraceSecretSegment(key));
 }
 
 function scan(text: string, start: number, predicate: RegExp): number {
@@ -74,8 +94,10 @@ function scrub(text: string, includeUrls: boolean): string {
       substitute = scrubUrl(text.slice(start, end), head.length);
     } else if (match[1] || match[2]) {
       if (!isTraceSecretKey(match[1] ?? match[2]!)) continue;
-      start = scan(text, matches.lastIndex, /[ \t]/);
-      if (text[start] === '=' || text[start] === ':') start = scan(text, start + 1, /[ \t]/);
+      // Whitespace around the separator may span LF/CRLF (folded headers, pretty
+      // JSON); use \s so a value on the next line is still redacted.
+      start = scan(text, matches.lastIndex, /\s/);
+      if (text[start] === '=' || text[start] === ':') start = scan(text, start + 1, /\s/);
       else if (start === matches.lastIndex || !match[1]) continue;
       end = assignmentEnd(text, start);
       if (text[start] === '"' || text[start] === "'") start++;

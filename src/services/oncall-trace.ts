@@ -68,6 +68,13 @@ type TraceCursors = {
   messageCursor?: MessageCursor;
   artifactCursor?: ArtifactCursor;
   protectedGap?: boolean;
+  /**
+   * A history-bearing archive needs an artifact baseline (legacy #4772 meta,
+   * rotated identity, or shrink) but the transcript was unreadable at refresh.
+   * Settlement must fail closed (no scan-zero attribution, toolFilesTruncated)
+   * until a later refresh establishes a matching checkpoint and clears it.
+   */
+  artifactBaselineRequired?: boolean;
 };
 const clearedProgressFields = ['cliSessionId', 'transcriptPath', 'model', 'protectedGap', 'artifactCursor'] as const;
 
@@ -465,15 +472,31 @@ export function ensureSessionOncallTraceDir({
       // An ordinary refresh of the same file must keep unsettled bytes and
       // deferred native turns available for the next settlement.
       const previous = meta.artifactCursor;
-      const artifactCursor = checkpoint && observed
-        && (!previous || !sameArtifactFile(previous, checkpoint) || observed.offset < previous.offset)
-        ? checkpoint : previous;
+      const checkpointReadable = !!(checkpoint && observed);
+      const rebaselineToWatermark = checkpointReadable
+        && (!previous || !sameArtifactFile(previous, checkpoint!) || observed.offset < previous.offset);
+      const artifactCursor = rebaselineToWatermark ? checkpoint! : previous;
+      // Persist an explicit baseline-required state when a history-bearing
+      // archive needs a (re)baseline but no trustworthy checkpoint can be read
+      // now (hardlink/anchor rejection, I/O failure, or open/observed mismatch).
+      // The next settlement then fails closed instead of scanning from offset 0
+      // and re-attributing settled history. A brand-new empty archive with no
+      // archived turns is the normal first-turn scan-zero and stays unflagged.
+      const hasArchivedHistory = meta.turnCount > 0
+        || (meta.recordedTurnIds?.length ?? 0) > 0 || !!meta.messageCursor;
+      const needsBaseline = !previous
+        || (!!observed && !!previous && (!sameArtifactFile(previous, observed) || observed.offset < previous.offset));
+      const artifactBaselineRequired = checkpointReadable
+        ? false
+        : (meta.artifactBaselineRequired === true || (needsBaseline && hasArchivedHistory));
       if (meta.status === 'closed' || meta.cliId !== cliId || meta.model !== model || meta.workingDir !== workingDir
         || meta.cliSessionId !== cliSessionId || meta.transcriptPath !== transcriptPath
         || artifactCursor !== previous
+        || artifactBaselineRequired !== (meta.artifactBaselineRequired === true)
         || JSON.stringify(meta.loadedSkills) !== JSON.stringify(loadedSkills)) {
         writeMeta(files, {
           ...meta, cliId, cliSessionId, transcriptPath, model, workingDir, loadedSkills, artifactCursor,
+          artifactBaselineRequired,
           status: 'active', closedAt: null, updatedAt: now.toISOString(),
         });
       }
@@ -755,7 +778,11 @@ export async function recordOncallTraceTurn({
           const resolved = redacted ? null
             : traceAttempt('resolve settled transcript', () => resolveSessionTranscriptPath(query)) ?? null;
           const gap = meta.protectedGap === true;
-          const native = redacted || alreadyRecorded ? undefined
+          // While a baseline-required state is persisted (baseline could not be
+          // rebuilt at refresh), never scan from offset 0: that would re-attribute
+          // settled history to this turn. Fail closed via nativeReadFailed below.
+          const baselineRequired = meta.artifactBaselineRequired === true;
+          const native = redacted || alreadyRecorded || baselineRequired ? undefined
             : traceAttempt('read transcript artifacts', () => withTraceTranscript(resolved, (path, kind, transcriptFd) => {
               const end = traceTranscriptEnd(path, transcriptFd);
               const boundary = meta.artifactCursor;
