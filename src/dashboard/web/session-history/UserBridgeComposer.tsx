@@ -869,12 +869,19 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     const outgoingForSignature = outgoingAttachments.map(attachment => (
       `${attachment.id}:${attachment.inlineId && encodedInlineIds.has(attachment.inlineId) ? attachment.inlineId : ''}`
     )).join(',');
-    // Bot identity comes from the pill's kind marker (set at insertion from the
-    // member record), never from the display name: a human member sharing the
-    // bot's name must not flip the legacy mentionBot flag and notify the bot.
-    const hasBotPill = documentValue.mentions.some(mention => mention.isBot === true);
+    // In the v0.3 explicit-mention path every selected member (including any
+    // bot) is notified via mentions[] with its authoritative id. The legacy
+    // mentionBot flag therefore follows only the session's requireMention
+    // policy here; a pill for ANOTHER bot (kind=bot but a different identity)
+    // must not additionally @ the session's own bot. The display dedup below
+    // only treats a bot pill whose name matches this session's bot as the
+    // legacy @bot already present in the rendered text.
+    const botDisplayName = sessionContext?.botName || 'Bot';
+    const hasCurrentBotPill = documentValue.mentions.some(
+      mention => mention.isBot === true && mention.name === botDisplayName,
+    );
     const effectiveMention = canMention
-      ? hasBotPill || Boolean(sessionContext?.requireMention)
+      ? Boolean(sessionContext?.requireMention)
       : showMentionToggle ? mentionBot : Boolean(sessionContext?.requireMention);
     const editorType: UserBridgeEditorType = expanded && canPostTitle
       ? 'post'
@@ -990,7 +997,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
         .join('\n');
       const readableText = trimmed.replace(/￼[A-Za-z0-9_-]{8,64}￼/g, '[图片]');
       const outgoingContent = [readableText, attachmentSummary].filter(Boolean).join('\n');
-      const displayContent = effectiveMention && !hasBotPill
+      const displayContent = effectiveMention && !hasCurrentBotPill
         ? `@${sessionContext?.botName || 'Bot'} ${outgoingContent}`
         : outgoingContent;
       props.onMessageSent?.({

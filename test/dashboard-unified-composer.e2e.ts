@@ -48,11 +48,29 @@ describe('unified history composer in Chromium', () => {
         contents: `
           import React, { useState } from 'react';
           import { createRoot } from 'react-dom/client';
+          import MarkdownIt from 'markdown-it';
           import { UserBridgeComposer } from './src/dashboard/web/session-history/UserBridgeComposer.tsx';
           import { readComposerDocument } from './src/dashboard/web/session-history/composer-document.ts';
           const privateCalls = [];
           window.__privateCalls = privateCalls;
           window.__readComposerDocument = readComposerDocument;
+          const md = new MarkdownIt();
+          window.__mdCodeRoundTrip = (text) => {
+            const tokens = md.parse(text, {});
+            const inlineCodes = [];
+            const blocks = [];
+            for (const token of tokens) {
+              if (token.type === 'inline') {
+                for (const child of token.children ?? []) {
+                  if (child.type === 'code_inline') inlineCodes.push(child.content);
+                }
+              }
+              if (token.type === 'fence' || token.type === 'code_block') {
+                blocks.push({ type: token.type, content: token.content });
+              }
+            }
+            return { inlineCodes, blocks };
+          };
           const history = {
             view: {
               revision: 'rev-browser', canAgentPublish: true, busy: true,
@@ -157,6 +175,8 @@ describe('unified history composer in Chromium', () => {
         let bridges: unknown[] = [fullBridge];
         if (statusSession === 'session-nomention') {
           sessionContext = { ...sessionContext, requireMention: false };
+        } else if (statusSession === 'session-otherbot') {
+          sessionContext = { ...sessionContext, requireMention: false };
         } else if (statusSession === 'session-plainpaste') {
           // Mentions supported but richText is not: paste must degrade to plain text.
           bridges = [{ ...fullBridge, features: { mentions: true, endpoints: { members: '/botmux/im-user-bridge/members' } } }];
@@ -179,6 +199,7 @@ describe('unified history composer in Chromium', () => {
           ok: true,
           members: [
             { id: 'ou_bot', name: 'Assistant bot', kind: 'bot', pinyin: 'assistantbot' },
+            { id: 'ou_other_bot', name: 'Other bot', kind: 'bot' },
             { id: 'ou_samename', name: 'Assistant bot', kind: 'user' },
             sessionMember,
             { id: 'ou_three', name: 'Member Three', enName: 'MemberThree', pinyin: 'memberthree', kind: 'user' },
@@ -446,21 +467,62 @@ describe('unified history composer in Chromium', () => {
     expect(sends[0].text).not.toContain('**');
   });
 
-  it('serializes code block blank lines and inline code backticks without altering content', async () => {
+  it('does not enable the current-bot legacy mention when selecting another bot', async () => {
+    await page.evaluate(() => (window as any).__setComposerSession('session-otherbot'));
+    await page.getByTestId('user-bridge-input').waitFor();
+    await page.getByTestId('toggle-mention').click();
+    await page.getByTestId('mention-option-ou_other_bot').waitFor();
+    await page.getByTestId('mention-option-ou_other_bot').click();
+    await page.getByTestId('user-bridge-send').click();
+    await expect.poll(() => sends.length).toBe(1);
+    expect(sendUrls[0]).toBe('/api/sessions/session-otherbot/send-as-user');
+    expect(sends[0].mentionBot).toBe(false);
+    expect(sends[0].mentions).toContainEqual({ id: 'ou_other_bot', name: 'Other bot' });
+    expect(sends[0].mentions).not.toContainEqual(expect.objectContaining({ id: 'ou_bot' }));
+  });
+
+  it('round-trips code spans and fenced blocks through a real Markdown parser', async () => {
     const result = await page.evaluate(() => {
       const read = (window as any).__readComposerDocument as (root: ParentNode) => { text: string };
-      const block = document.createElement('div');
-      block.innerHTML = '<pre>a\n\n\nb</pre>';
-      const blockText = read(block).text;
-      const inline = document.createElement('div');
-      const backtick = String.fromCharCode(96);
-      inline.innerHTML = `<code>a${backtick}b</code>`;
-      const inlineText = read(inline).text;
-      return { blockText, inlineText };
+      const roundTrip = (window as any).__mdCodeRoundTrip as (text: string) => {
+        inlineCodes: string[];
+        blocks: Array<{ type: string; content: string }>;
+      };
+      const bt = String.fromCharCode(96);
+      const inlineCases = ['a' + bt + 'b', bt + 'a', 'a' + bt, bt];
+      const inline = inlineCases.map((input) => {
+        const node = document.createElement('div');
+        const code = document.createElement('code');
+        code.textContent = input;
+        node.appendChild(code);
+        const wire = read(node).text;
+        const parsed = roundTrip(wire);
+        return { input, wire, code: parsed.inlineCodes[0] ?? null };
+      });
+      const blockCode = 'before\n' + bt.repeat(3) + '\nafter';
+      const blockNode = document.createElement('div');
+      const pre = document.createElement('pre');
+      pre.textContent = blockCode;
+      blockNode.appendChild(pre);
+      const blockWire = read(blockNode).text;
+      const blockParsed = roundTrip(blockWire);
+      const blankNode = document.createElement('div');
+      const blankPre = document.createElement('pre');
+      blankPre.textContent = 'a\n\n\nb';
+      blankNode.appendChild(blankPre);
+      const blankWire = read(blankNode).text;
+      const blankParsed = roundTrip(blankWire);
+      return { inline, blockWire, blocks: blockParsed.blocks, blankBlocks: blankParsed.blocks };
     });
-    expect(result.blockText).toContain('```\na\n\n\nb\n```');
-    expect(result.blockText).not.toContain('a\n\nb');
-    expect(result.inlineText).toBe('``a`b``');
-    expect(result.inlineText).not.toContain('\\`');
+    for (const item of result.inline) {
+      expect(item.code, `inline round-trip for ${JSON.stringify(item.input)} wire=${item.wire}`).toBe(item.input);
+    }
+    expect(result.blockWire).toContain('````');
+    const fences = result.blocks.filter(block => block.type === 'fence');
+    expect(fences).toHaveLength(1);
+    expect(fences[0].content.replace(/\n+$/, '')).toBe('before\n```\nafter');
+    const blankFences = result.blankBlocks.filter(block => block.type === 'fence');
+    expect(blankFences).toHaveLength(1);
+    expect(blankFences[0].content.replace(/\n+$/, '')).toBe('a\n\n\nb');
   });
 });

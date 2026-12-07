@@ -47,17 +47,40 @@ function applyMarks(text: string, marks: readonly string[]): string {
     if (mark === 'bold') result = `**${result}**`;
     else if (mark === 'italic') result = `*${result}*`;
     else if (mark === 'strike') result = `~~${result}~~`;
-    else if (mark === 'code') {
-      // Code spans must preserve content byte-for-byte. Pick a backtick
-      // delimiter longer than any run inside the content; escaping inner
-      // backticks with a backslash is wrong because backslashes are literal
-      // inside code spans (e.g. `a`b` must serialize as `` ``a`b`` ``).
-      const longestRun = Math.max(0, ...Array.from(result.matchAll(/`+/g), match => match[0].length));
-      const fence = '`'.repeat(longestRun + 1);
-      result = `${fence}${result}${fence}`;
-    }
+    else if (mark === 'code') result = wrapInlineCode(result);
   }
   return result;
+}
+
+/** Longest run of backticks in a string (0 when there are none). */
+function longestBacktickRun(value: string): number {
+  return Math.max(0, ...Array.from(value.matchAll(/`+/g), match => match[0].length));
+}
+
+/**
+ * Wrap inline code as a valid CommonMark code span whose parsed content equals
+ * `content` byte-for-byte. The delimiter run is one backtick longer than any
+ * run inside the content; when the content itself starts/ends with a backtick
+ * the boundary runs would merge into one longer run and mismatch the delimiter
+ * length, so pad with a space (the parser strips the matching padding space).
+ */
+export function wrapInlineCode(content: string): string {
+  const fence = '`'.repeat(longestBacktickRun(content) + 1);
+  if (content.startsWith('`') || content.endsWith('`')) {
+    return `${fence} ${content} ${fence}`;
+  }
+  return `${fence}${content}${fence}`;
+}
+
+/**
+ * Wrap a fenced code block with a delimiter longer than any backtick run in
+ * the code, so a code line containing ``` (or longer) cannot close the fence
+ * early. Block fences are line-based (newlines separate fence from content),
+ * so no boundary padding is needed.
+ */
+function wrapCodeBlock(code: string): string {
+  const fence = '`'.repeat(Math.max(3, longestBacktickRun(code) + 1));
+  return `\n${fence}\n${code}\n${fence}\n`;
 }
 
 interface SerializationState {
@@ -121,8 +144,8 @@ function serializeNode(node: Node, marks: readonly string[], state: Serializatio
 
   if (tag === 'pre') {
     state.hasFormatting = true;
-    const code = element.textContent ?? '';
-    return `\n\`\`\`\n${code.replace(/^\n+|\n+$/g, '')}\n\`\`\`\n`;
+    const code = (element.textContent ?? '').replace(/^\n+|\n+$/g, '');
+    return wrapCodeBlock(code);
   }
 
   const nextMarks = [...marks];
@@ -172,20 +195,50 @@ export function readComposerDocument(root: ParentNode): ComposerDocument {
 
 /**
  * Collapse runs of 3+ newlines that only exist as block spacing between
- * serialized blocks. Content inside fenced code blocks is byte-preserved:
- * splitting on the fence delimiters and skipping normalization while inside a
- * fence keeps blank lines inside `<pre>` intact.
+ * serialized blocks (at most one blank line between blocks). Lines inside a
+ * fenced code block are byte-preserved: the state machine tracks the opening
+ * fence length (3+ backticks at line start) and only closes on a line whose
+ * backtick run is at least that long, so dynamic fences and code lines that
+ * themselves contain backticks are handled correctly.
  */
 function normalizeSerializedText(text: string): string {
-  const parts = text.split(/(```)/);
-  let insideFence = false;
-  return parts.map(part => {
-    if (part === '```') {
-      insideFence = !insideFence;
-      return part;
+  const lines = text.split('\n');
+  let fenceLength = 0;
+  let blankRun = 0;
+  const out: string[] = [];
+  for (const line of lines) {
+    const fenceMatch = /^(`{3,})/.exec(line);
+    if (fenceMatch) {
+      const runLength = fenceMatch[1].length;
+      if (fenceLength === 0) {
+        fenceLength = runLength;
+        out.push(line);
+        blankRun = 0;
+        continue;
+      }
+      if (runLength >= fenceLength) {
+        fenceLength = 0;
+        out.push(line);
+        blankRun = 0;
+        continue;
+      }
+      // A shorter backtick run inside an open fence is code content.
+      out.push(line);
+      continue;
     }
-    return insideFence ? part : part.replace(/\n{3,}/g, '\n\n');
-  }).join('').replace(/^\n+|\n+$/g, '');
+    if (fenceLength > 0) {
+      out.push(line);
+      continue;
+    }
+    if (line.trim() === '') {
+      blankRun += 1;
+      if (blankRun <= 1) out.push(line);
+      continue;
+    }
+    blankRun = 0;
+    out.push(line);
+  }
+  return out.join('\n').replace(/^\n+|\n+$/g, '');
 }
 
 function currentRange(root: HTMLElement, supplied?: Range | null): Range | null {
