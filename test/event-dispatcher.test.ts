@@ -344,6 +344,7 @@ vi.mock('../src/im/lark/transport/resilient-ws-client.js', () => ({
 // ─── Imports (must be after mocks) ──────────────────────────────────────────
 
 import { __resetAnchorQueues } from '../src/utils/anchor-serializer.js';
+import { clearVisibleThreadMessages, getVisibleThreadMessage } from '../src/im/lark/visible-thread-fallback.js';
 import { __pollMessageListenersOnceForTest, __recoverDurablePrimaryIngressOnceForTest, __resetListenerCircuitsForTest, __setListenerClockForTest, __resetMessageListenerPollCursorForTest, __resetEventClaimsForTest, __resetChatStatsForTest, canOperate, canTalk, createLarkEventDispatcherRuntime, decideRouting, ensureBotOpenId, getGroupStats, isBotMentioned, learnSameOwnerSiblingCrossRef, maybeApplyForceTopicOverride, mentionsAnotherInChatMember, mentionsAnotherMember, markForwardFollowupsSessionsReady, primaryIngressRecoveryScope, rawMessageIngressAnchor, startLarkEventDispatcher, updateBotOpenIdCrossRef, writeBotInfoFile, type EventHandlers } from '../src/im/lark/event-dispatcher.js';
 import * as secretaryV2Command from '../src/secretary-v2/command.js';
 import { resetAssistantMultiUserNoticesForTest } from '../src/im/lark/assistant-command.js';
@@ -1294,6 +1295,63 @@ function seedProtectedResultMessage(dataDir: string, chatId: string, messageId: 
   store.update(context, 'delivery_listener', { message: { messageId, kind: 'primary' } });
   store.update(context, 'delivery_listener', { status: 'delivered' });
 }
+
+describe('visible thread fallback registration (230050 pre-join root)', () => {
+  let runtime: ReturnType<typeof createLarkEventDispatcherRuntime>;
+  let handlers: EventHandlers & ReturnType<typeof makeHandlers>;
+  let priorDataDir: string;
+  let dataDir: string;
+
+  beforeEach(() => {
+    clearVisibleThreadMessages();
+    priorDataDir = config.session.dataDir;
+    dataDir = mkdtempSync(join(tmpdir(), 'botmux-vtf-'));
+    config.session.dataDir = dataDir;
+    setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'group' });
+    handlers = makeHandlers();
+    runtime = createLarkEventDispatcherRuntime(MY_APP_ID, 'secret', handlers);
+    runtime.connect();
+  });
+
+  afterEach(() => {
+    runtime.close();
+    config.session.dataDir = priorDataDir;
+    rmSync(dataDir, { recursive: true, force: true });
+    clearVisibleThreadMessages();
+  });
+
+  async function deliver(event: ReturnType<typeof makeUserMessageEvent>) {
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+  }
+
+  it('registers an inbound in-thread child as the visible anchor for its root', async () => {
+    await deliver(makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      chatId: 'oc_vtf_chat',
+      rootId: 'om_vtf_root_4770',
+      messageId: 'om_vtf_child_4770',
+      threadId: 'omt_vtf_thread_4770',
+      content: JSON.stringify({ text: '@_bot_a in old topic' }),
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    }));
+
+    expect(getVisibleThreadMessage(MY_APP_ID, 'om_vtf_root_4770')).toBe('om_vtf_child_4770');
+  });
+
+  it('does not register when thread_id is absent (quote bubble / non-thread message)', async () => {
+    await deliver(makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      chatId: 'oc_vtf_chat',
+      rootId: 'om_vtf_root_no_thread',
+      messageId: 'om_vtf_child_no_thread',
+      threadId: null,
+      content: JSON.stringify({ text: 'plain group message' }),
+    }));
+
+    expect(getVisibleThreadMessage(MY_APP_ID, 'om_vtf_root_no_thread')).toBeUndefined();
+  });
+});
 
 describe('startLarkEventDispatcher — connection wiring', () => {
   it.each(['feishu', 'lark'] as const)('starts %s with the registered dispatcher and exposes its live status', (brand) => {
