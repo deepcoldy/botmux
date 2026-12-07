@@ -38,6 +38,8 @@ import { sessionExecutionActivity } from './session-execution-activity.js';
 import type { ExecutionActivity } from './execution-activity.js';
 import { supportsSessionPrivateGuidance } from '../utils/duty-turn.js';
 import { isActiveTurnSilentSchedule } from './silent-schedule-turns.js';
+import { listPendingAsks } from './ask-broker.js';
+import { isHookPermissionAsk } from './ask-hook/types.js';
 
 export interface SessionRow extends SessionMessagePreview {
   waiting?: SessionWaiting | null;
@@ -154,6 +156,10 @@ export interface SessionRow extends SessionMessagePreview {
   /** A TUI prompt card is open and waiting for the user's choice.
    *  Feeds the board view's needs-you column. */
   tuiPromptActive?: boolean;
+  /** A native permission card (PermissionRequest hook) is waiting for the
+   *  user; the worker suppresses the TUI notice meanwhile, so tuiPromptActive
+   *  stays false. Feeds the needs-you column too. */
+  permissionPromptActive?: boolean;
   /** The agent raised a hand (`botmux send --attention`) — it hit a blocker
    *  needing human intervention. Carries the human-readable reason so the
    *  board/overview can show *why* at a glance, plus `at` (epoch ms when it
@@ -162,6 +168,8 @@ export interface SessionRow extends SessionMessagePreview {
   agentAttention?: { kind: string; reason: string; at: number; source?: 'agent' };
   /** 最近一轮的结果（core/session-task-status.ts）。缺失 = 读不到，前端归空闲。 */
   lastTurn?: SessionLastTurn;
+  /** Durable agent blockers used to restore needs-you before a terminal exists. */
+  turnDeliveryBlocks?: Session['turnDeliveryBlocks'];
   /** Main turn ended but this many background tasks are still running (live rows only). */
   backgroundTaskCount?: number;
   /** True only while a live busy turn is proven to be a silent scheduled run
@@ -208,6 +216,8 @@ export interface SessionRow extends SessionMessagePreview {
   gitBranch?: string;
   /** Per-turn reply anchors — `botmux send` prefers these over the topic root. */
   replyTargets?: Record<string, ReplyTargetEntry>;
+  /** Retained incoming-message contexts; `botmux send --reply-to` accepts only these ids. */
+  turnReplyContexts?: Session['turnReplyContexts'];
   currentReplyTarget?: Session['currentReplyTarget'];
   quoteTargetId?: string;
   quoteTargetSenderOpenId?: string;
@@ -229,11 +239,12 @@ function composeSendRoutingFields(
   runtimeCurrentReplyTarget?: Session['currentReplyTarget'],
 ): Pick<
   SessionRow,
-  'replyTargets' | 'currentReplyTarget' | 'quoteTargetId' | 'quoteTargetSenderOpenId' | 'codexAppDispatchLedger'
+  'replyTargets' | 'turnReplyContexts' | 'currentReplyTarget' | 'quoteTargetId' | 'quoteTargetSenderOpenId' | 'codexAppDispatchLedger'
 > {
   const currentReplyTarget = runtimeCurrentReplyTarget ?? s.currentReplyTarget;
   return {
     ...(s.replyTargets ? { replyTargets: s.replyTargets } : {}),
+    ...(s.turnReplyContexts ? { turnReplyContexts: s.turnReplyContexts } : {}),
     ...(currentReplyTarget ? { currentReplyTarget } : {}),
     ...(s.quoteTargetId ? { quoteTargetId: s.quoteTargetId } : {}),
     ...(s.quoteTargetSenderOpenId ? { quoteTargetSenderOpenId: s.quoteTargetSenderOpenId } : {}),
@@ -526,6 +537,8 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     executionCapacity: ds.session.executionCapacity,
     ...queuedActivationRowFields(ds.session),
     tuiPromptActive: !!ds.tuiPromptCardId || ds.stuckWarningNonce !== undefined,
+    permissionPromptActive: listPendingAsks().some(ask =>
+      ask.larkAppId === ds.larkAppId && ask.sessionId === ds.session.sessionId && isHookPermissionAsk(ask)),
     agentAttention: ds.agentAttention
       ? {
           kind: ds.agentAttention.kind,
@@ -535,6 +548,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
         }
       : undefined,
     ...(ds.session.lastTurn ? { lastTurn: ds.session.lastTurn } : {}),
+    ...(ds.session.turnDeliveryBlocks ? { turnDeliveryBlocks: ds.session.turnDeliveryBlocks } : {}),
     ...(ds.backgroundTaskCount !== undefined ? { backgroundTaskCount: ds.backgroundTaskCount } : {}),
     ...(activeTurnSilentSchedule ? { activeTurnSilentSchedule: true } : {}),
     ...(ds.busySinceAt !== undefined ? { busySinceAt: ds.busySinceAt } : {}),
@@ -670,6 +684,7 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     executionCapacity: s.executionCapacity,
     ...queuedActivationRowFields(s),
     ...(s.lastTurn ? { lastTurn: s.lastTurn } : {}),
+    ...(s.turnDeliveryBlocks ? { turnDeliveryBlocks: s.turnDeliveryBlocks } : {}),
     hasHistory: !!(s.cliId || s.lastCliInput || s.backendType || s.adoptedFrom),
     quarantined: !!s.restoreQuarantinedAt,
     ...(failedRestoreRows.has(s.sessionId) ? { restoreFailed: true as const } : {}),

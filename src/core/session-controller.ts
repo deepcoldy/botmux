@@ -631,10 +631,10 @@ export class SessionController {
       if (!proven || (context.scope.runtime && !sameRuntime(context.scope.runtime, proven.scope.runtime))
         || (context.scope.execution && proven.scope.execution && context.scope.execution.executionId !== proven.scope.execution.executionId)) return { kind: 'reject', reason: 'output_origin_conflict' };
     }
-    // A native conversation ID observes the runtime even when its opening
-    // input is still queued. Do not reconstruct execution authority from the
-    // notification's display-only turnId (or create an input admission for it).
-    if (message.type !== 'cli_session_id' && !context.scope.execution && typeof message.turnId === 'string' && context.scope.runtime && this.store.authorizedProducer(this.ref, context.scope.runtime, channel)) {
+    // Native conversation IDs and frozen-CLI observations describe the runtime,
+    // not execution acceptance. Never reconstruct/mint execution authority from
+    // their display-only turnIds.
+    if (message.type !== 'cli_session_id' && message.type !== 'cli_frozen' && !context.scope.execution && typeof message.turnId === 'string' && context.scope.runtime && this.store.authorizedProducer(this.ref, context.scope.runtime, channel)) {
       // Scenario 3B late-recovery final_output carries a synthetic `late-recovery-*`
       // turnId anchored to `replyTurnId`. Attach `execution_output` to the
       // originating execution instead of minting an unclosed synthetic contract.

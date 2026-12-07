@@ -1,7 +1,6 @@
 import { spawnOwnedModelProcess } from './constrained-invocation/native-process.js';
 import { applySessionOwnerEnv } from '../utils/child-env.js';
-import { isNativeReasoningEffort } from './native-reasoning-observation.js';
-import type { CodexReasoningEffort } from './codex-reasoning-effort.js';
+import { isQoderReasoningEffort, type QoderReasoningEffort } from './qoder-model-catalog.js';
 import { ensureQoderGatewayForAcpSession } from '../core/plugins/mcp/gateway-installer.js';
 
 type Json = Record<string, any>;
@@ -176,7 +175,7 @@ export interface QoderAcpObservedState {
 
 export interface QoderAcpRuntime {
   model?: string;
-  reasoningEffort?: CodexReasoningEffort;
+  reasoningEffort?: QoderReasoningEffort;
 }
 
 export interface QoderAcpSessionSummary {
@@ -285,7 +284,7 @@ export interface QoderAcpSessionOptions {
   onSession?: (sessionId: string) => void;
   onStateChange?: (state: QoderAcpObservedState) => void;
   onRuntime?: (runtime: QoderAcpRuntime) => void;
-  onReasoningEffort?: (effort: CodexReasoningEffort | null) => void;
+  onReasoningEffort?: (effort: QoderReasoningEffort | null) => void;
   onAvailableCommands?: (commands: QoderAcpAvailableCommand[]) => void;
   onSessionInfo?: (info: QoderAcpSessionInfo) => void;
   onUsageUpdate?: (usage: QoderAcpUsageUpdate) => void;
@@ -908,7 +907,7 @@ function applyPayloadToObservedState(target: QoderAcpObservedState, payload: Jso
 
 function deriveRuntimeFromState(state: QoderAcpObservedState): {
   runtime: QoderAcpRuntime;
-  reasoningEffort: CodexReasoningEffort | null | undefined;
+  reasoningEffort: QoderReasoningEffort | null | undefined;
 } {
   const runtime: QoderAcpRuntime = {};
   if (state.currentModelId && state.currentModelId.length <= MAX_RUNTIME_MODEL_CHARS) {
@@ -916,9 +915,9 @@ function deriveRuntimeFromState(state: QoderAcpObservedState): {
   }
   const hasEffortConfig = state.currentReasoningEffort !== undefined
     || state.configOptions.some(opt => opt.id === 'reasoning_effort' || opt.category === 'thought_level');
-  let reasoningEffort: CodexReasoningEffort | null | undefined;
+  let reasoningEffort: QoderReasoningEffort | null | undefined;
   if (state.currentReasoningEffort !== undefined) {
-    if (isNativeReasoningEffort(state.currentReasoningEffort)) {
+    if (isQoderReasoningEffort(state.currentReasoningEffort)) {
       runtime.reasoningEffort = state.currentReasoningEffort;
       reasoningEffort = state.currentReasoningEffort;
     } else {
@@ -2282,7 +2281,7 @@ export class QoderAcpSession {
   private cachedSessionInfo?: QoderAcpSessionInfo;
   private cachedLatestUsage?: QoderAcpUsageUpdate;
   private announcedRuntime?: QoderAcpRuntime;
-  private announcedReasoningEffort: CodexReasoningEffort | null | undefined;
+  private announcedReasoningEffort: QoderReasoningEffort | null | undefined;
   private hasAnnouncedReasoningEffort = false;
   private lastStderr = '';
 

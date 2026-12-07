@@ -16,6 +16,7 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { recordPerson } from '../src/services/person-directory.js';
 
 vi.mock('../src/utils/user-token.js', () => ({
   // im/lark/client.ts imports this (attachment download); bun rejects a mock
@@ -58,8 +59,8 @@ const { requestCredentialGrant } = await import('../src/platform/credential-gran
 
 const SESSION = 'sess-regional';
 const ALICE = 'ou_alice';
-const BOB = 'ou_bob';
-const UNION_IDS: Record<string, string> = { [ALICE]: 'on_alice', [BOB]: 'on_bob' };
+const BOB = 'ou_bobby';
+const UNION_IDS: Record<string, string> = { [ALICE]: 'on_alice', [BOB]: 'on_bobby' };
 const BINDING = { platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' };
 
 const EXP = Math.floor(Date.now() / 1000) + 7200;
@@ -104,6 +105,12 @@ beforeEach(() => {
   forgetBytedcliIdentityRenewals();
   grantBodies = [];
   platform = { upToDate: true, partitions: {} };
+  // The platform publication gate requires the person record the real event
+  // pipeline learns before a turn. This fixture drives the publication layer
+  // directly with only the union-resolution seam faked, so seed the same
+  // app-scoped mapping the gate checks.
+  recordPerson(botConfig('platform').larkAppId, ALICE, UNION_IDS[ALICE]!);
+  recordPerson(botConfig('platform').larkAppId, BOB, UNION_IDS[BOB]!);
   __setPlatformCredentialDepsForTest({
     readBinding: () => BINDING,
     resolveUnionId: async (_app, openId) => UNION_IDS[openId] ?? null,
@@ -328,13 +335,13 @@ describe('platform grant', () => {
   });
 
   it('gives each turn the partition tokens granted for that turn\'s sender', async () => {
-    platform.partitions = { on_alice: ['i18n'], on_bob: ['i18n'] };
+    platform.partitions = { on_alice: ['i18n'], on_bobby: ['i18n'] };
     await publishFor('platform', ALICE, 'om_turn_1');
     await publishFor('platform', BOB, 'om_turn_2');
-    expect(grantBodies.map(b => b.unionId)).toEqual(['on_alice', 'on_bob']);
-    expect(bytedcli('--site', 'i18n-tt')).toMatchObject({ status: 0, jwt: jwt('i18n', 'on_bob') });
+    expect(grantBodies.map(b => b.unionId)).toEqual(['on_alice', 'on_bobby']);
+    expect(bytedcli('--site', 'i18n-tt')).toMatchObject({ status: 0, jwt: jwt('i18n', 'on_bobby') });
 
-    platform.partitions = { on_alice: ['i18n'], on_bob: [] };
+    platform.partitions = { on_alice: ['i18n'], on_bobby: [] };
     await publishFor('platform', ALICE, 'om_turn_3');
     await publishFor('platform', BOB, 'om_turn_4');
     expectRefused(bytedcli('--site', 'i18n-tt', 'aa', 'query'), 'i18n');
