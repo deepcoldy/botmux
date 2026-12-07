@@ -52,7 +52,7 @@ function stubAgentAuxiliaryReads(): void {
 }
 
 describe('bot defaults task tabs', () => {
-  it('renders five accessible categories and supports pointer selection', () => {
+  it('renders six accessible categories and supports pointer selection', () => {
     const onChange = vi.fn();
     let renderer!: TestRenderer.ReactTestRenderer;
     act(() => {
@@ -63,11 +63,11 @@ describe('bot defaults task tabs', () => {
     });
 
     const tabs = renderer.root.findAllByProps({ role: 'tab' });
-    expect(tabs).toHaveLength(5);
+    expect(tabs).toHaveLength(6);
     expect(tabs[0]!.props['aria-selected']).toBe(true);
     expect(tabs[1]!.props.tabIndex).toBe(-1);
 
-    act(() => tabs[2]!.props.onClick());
+    act(() => tabs[3]!.props.onClick());
     expect(onChange).toHaveBeenCalledWith('security');
   });
 
@@ -85,7 +85,7 @@ describe('bot defaults task tabs', () => {
 
     act(() => tabs[0]!.props.onKeyDown(event('ArrowLeft')));
     expect(onChange).toHaveBeenLastCalledWith('advanced');
-    act(() => tabs[4]!.props.onKeyDown(event('ArrowRight')));
+    act(() => tabs.at(-1)!.props.onKeyDown(event('ArrowRight')));
     expect(onChange).toHaveBeenLastCalledWith('common');
     act(() => tabs[2]!.props.onKeyDown(event('Home')));
     expect(onChange).toHaveBeenLastCalledWith('common');
@@ -2233,8 +2233,8 @@ describe('owner group follow rule editor', () => {
   const defect = { field: 'name', op: 'endsWith', pattern: '[缺陷同步群]' } as const;
   const alertDescription = { field: 'description', op: 'regex', pattern: '报警处理群|告警处理|值班处理|alarm group|incident triage' } as const;
   const closed = { field: 'name', op: 'contains', pattern: '[已关单]' } as const;
-  function render(config?: BotDefaultsRow['ownerGroupFollow']) {
-    let bot: BotDefaultsRow = { larkAppId: 'cli_follow', ownerGroupFollow: config };
+  function render(config?: BotDefaultsRow['ownerGroupFollow'], defaultOncallEnabled = false) {
+    let bot: BotDefaultsRow = { larkAppId: 'cli_follow', ownerGroupFollow: config, defaultOncall: { enabled: defaultOncallEnabled } };
     let renderer!: TestRenderer.ReactTestRenderer;
     const request = vi.fn(async (_url: string, init: RequestInit) => {
       const body = JSON.parse(init.body as string);
@@ -2270,6 +2270,26 @@ describe('owner group follow rule editor', () => {
     };
   }
   const type = (node: TestRenderer.ReactTestInstance, value: string) => act(() => node.props.onChange({ currentTarget: { value } }));
+
+  it('edits the Oncall member limit and keeps the saved value when toggling follow', async () => {
+    const h = render({ enabled: true });
+    const input = () => h.input('ownerGroupFollowMaxOncallChatMembers');
+    expect(input().props.value).toBe('50');
+    for (const invalid of ['', '0', '-3', '4.5', '9007199254740992']) {
+      type(input(), invalid);
+      await h.save();
+      expect(h.request).not.toHaveBeenCalled();
+    }
+    type(input(), '25');
+    await h.save();
+    expect(h.lastBody()).toMatchObject({ enabled: true, maxOncallChatMembers: 25 });
+    await h.toggle(false);
+    expect(h.lastBody()).toEqual({ enabled: false, maxOncallChatMembers: 25 });
+    type(input(), '50');
+    await h.save();
+    expect(h.lastBody()).not.toHaveProperty('maxOncallChatMembers');
+    expect(input().props.value).toBe('50');
+  });
 
   it('switches scope with presets, deduplicates repeated clicks and clears only the include rules in all mode', async () => {
     const h = render({ enabled: true, pollIntervalSeconds: 90, excludeChatIds: ['oc_legacy'] });
@@ -2359,6 +2379,19 @@ describe('owner group follow rule editor', () => {
     expect(result().props.className).toContain('is-skip');
     expect(result().children.join('')).toMatch(/(?:命中排除规则|Matched exclude rule) #1/);
     expect(h.request).not.toHaveBeenCalled();
+  });
+  it('keeps a matching Oncall preview conditional on the actual chat member count', () => {
+    const h = render(undefined, true);
+    const result = () => h.renderer.root.findByType('output').children.join('');
+    const countCheck = /人数检查|member count/i;
+    expect(result()).toMatch(countCheck);
+    act(() => h.preset('defect-sync').props.onClick());
+    type(h.input('ownerGroupFollowTestName'), 'Example [缺陷同步群]');
+    expect(result()).toMatch(/(?:命中包含规则|Matched include rule) #1/);
+    expect(result()).toMatch(countCheck);
+    type(h.input('ownerGroupFollowTestName'), 'Unrelated');
+    expect(result()).toMatch(/未命中任何包含规则|No include rule matched/);
+    expect(result()).not.toMatch(countCheck);
   });
 
   it('toggles only saved settings and resets draft on authoritative filter changes and bot switches', async () => {
@@ -2818,7 +2851,7 @@ describe('reply-card usage display mode', () => {
       .toContain('write_failed');
   });
 
-  it('toggles showUsageQuota independently, rolls back on error, and hides when usageSupported is false', async () => {
+  it('toggles showUsageQuota independently and keeps token controls for CLIs without rolling quotas', async () => {
     const putCardPref = vi.fn(async (patch: Record<string, unknown>) => ({
       ok: true,
       status: 200,
@@ -2827,7 +2860,7 @@ describe('reply-card usage display mode', () => {
     let renderer!: TestRenderer.ReactTestRenderer;
     act(() => {
       renderer = TestRenderer.create(React.createElement(CardBehaviorSection, {
-        bot: { larkAppId: 'cli_quota', usageSupported: true },
+        bot: { larkAppId: 'cli_quota', cliId: 'claude-code', usageSupported: true, usageQuotaSupported: true },
         putCardPref,
       }));
     });
@@ -2849,14 +2882,22 @@ describe('reply-card usage display mode', () => {
     });
     expect(toggle().props.checked).toBe(false);
 
-    // Hidden when usageSupported is false
     act(() => {
       renderer.update(React.createElement(CardBehaviorSection, {
-        bot: { larkAppId: 'cli_quota', usageSupported: false },
+        bot: { larkAppId: 'cli_quota', cliId: 'codex', usageSupported: true, usageQuotaSupported: false },
         putCardPref,
       }));
     });
     expect(renderer.root.findAllByProps({ 'data-action': 'toggle-show-usage-quota' })).toHaveLength(0);
+    expect(renderer.root.findByProps({ id: 'bd-menu-usageDisplay' })).toBeDefined();
+
+    act(() => {
+      renderer.update(React.createElement(CardBehaviorSection, {
+        bot: { larkAppId: 'cli_quota', cliId: 'codex', usageSupported: true, usageQuotaSupported: true },
+        putCardPref,
+      }));
+    });
+    expect(toggle().props.checked).toBe(false);
   });
 });
 

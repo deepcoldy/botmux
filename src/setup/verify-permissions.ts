@@ -18,7 +18,8 @@
  * - 网络/接口错误一律返回结构化结果, 不抛
  */
 import * as Lark from '@larksuiteoapi/node-sdk';
-import { type Brand, larkHosts } from '../im/lark/lark-hosts.js';
+import { type Brand, larkHosts, sdkDomain } from '../im/lark/lark-runtime-hosts.js';
+import { scopeImportFileNameForBrand } from '../utils/lark-scope-catalog.js';
 import { DOC_COMMENT_OAUTH_SCOPES } from '../utils/user-token.js';
 
 // Brand 的单一事实源在 im/lark/lark-hosts.ts；这里 re-export 保持既有导入路径可用。
@@ -184,15 +185,15 @@ export interface RemainingStep {
 }
 
 export function buildScopeDeepLink(appId: string, scopeName: string, brand: Brand = 'feishu'): string {
-  return `${larkHosts(brand).openApi}/app/${appId}/auth?q=${encodeURIComponent(scopeName)}&op_from=openapi&token_type=tenant`;
+  return `${larkHosts(brand).console}/app/${appId}/auth?q=${encodeURIComponent(scopeName)}&op_from=openapi&token_type=tenant`;
 }
 
 export function buildEventSubDeepLink(appId: string, brand: Brand = 'feishu'): string {
-  return `${larkHosts(brand).openApi}/app/${appId}/dev-config/event-sub`;
+  return `${larkHosts(brand).console}/app/${appId}/dev-config/event-sub`;
 }
 
 export function buildAppHomeDeepLink(appId: string, brand: Brand = 'feishu'): string {
-  return `${larkHosts(brand).openApi}/app/${appId}`;
+  return `${larkHosts(brand).console}/app/${appId}`;
 }
 
 // ─── Credential validation ─────────────────────────────────────────────────
@@ -214,10 +215,10 @@ export async function validateCredentials(
   appId: string,
   appSecret: string,
   brand: Brand = 'feishu',
-  opts: { budgetMs?: number; signal?: AbortSignal } = {},
+  opts: { budgetMs?: number; signal?: AbortSignal; openApiBaseUrl?: string } = {},
 ): Promise<CredentialValidation> {
   const budgetMs = opts.budgetMs ?? 10_000;
-  const url = `${larkHosts(brand).openApi}/open-apis/auth/v3/tenant_access_token/internal`;
+  const url = `${larkHosts(brand, opts.openApiBaseUrl).openApi}/open-apis/auth/v3/tenant_access_token/internal`;
 
   // 自家 AbortController 控制总超时; 同时把上层传进来的 signal 也接上.
   const ac = new AbortController();
@@ -284,9 +285,9 @@ export async function readCriticalScopesFromApplicationInfo(
   appId: string,
   appSecret: string,
   brand: Brand = 'feishu',
-  opts: { budgetMs?: number } = {},
+  opts: { budgetMs?: number; openApiBaseUrl?: string } = {},
 ): Promise<CriticalScopeReadbackResult> {
-  const openApi = larkHosts(brand).openApi;
+  const openApi = larkHosts(brand, opts.openApiBaseUrl).openApi;
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), opts.budgetMs ?? 10_000);
   try {
@@ -388,8 +389,9 @@ export async function checkRequiredScopes(
   appId: string,
   appSecret: string,
   brand: Brand = 'feishu',
+  openApiBaseUrl?: string,
 ): Promise<ScopeCheckResult> {
-  const domain = brand === 'lark' ? Lark.Domain.Lark : Lark.Domain.Feishu;
+  const domain = sdkDomain(brand, openApiBaseUrl);
   const client = new Lark.Client({ appId, appSecret, domain, loggerLevel: Lark.LoggerLevel.error });
 
   let resp: any;
@@ -467,11 +469,11 @@ export interface ApplyScopesResult {
 export async function applyScopesUnverified(
   appId: string,
   appSecret: string,
-  opts: { brand?: Brand; budgetMs?: number; signal?: AbortSignal } = {},
+  opts: { brand?: Brand; budgetMs?: number; signal?: AbortSignal; openApiBaseUrl?: string } = {},
 ): Promise<ApplyScopesResult> {
   const brand = opts.brand ?? 'feishu';
   const budgetMs = opts.budgetMs ?? 15_000;
-  const domain = brand === 'lark' ? Lark.Domain.Lark : Lark.Domain.Feishu;
+  const domain = sdkDomain(brand, opts.openApiBaseUrl);
   const client = new Lark.Client({ appId, appSecret, domain, loggerLevel: Lark.LoggerLevel.error });
 
   const timeout = new Promise<ApplyScopesResult>((resolve) => {
@@ -522,7 +524,7 @@ export function buildRemainingSteps(appId: string, brand: Brand = 'feishu'): Rem
   return [
     {
       title:
-        '申请权限 (一次性导入完整 JSON 提交审批) — 进入「权限管理」→「批量导入/导出权限」, 粘贴 ~/.botmux/lark-scopes.json',
+        `申请权限 (一次性导入完整 JSON 提交审批) — 进入「权限管理」→「批量导入/导出权限」, 粘贴 ~/.botmux/${scopeImportFileNameForBrand(brand)}`,
       url: `${buildAppHomeDeepLink(appId, brand)}/auth`,
     },
     {

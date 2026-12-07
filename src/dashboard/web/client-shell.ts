@@ -136,7 +136,7 @@ export function isWebTerminalDashboardHash(hash: string): boolean {
  *
  * The native Botmux Sessions surface owns terminal attachment in those clients;
  * keeping this decision beside the shell parser prevents a future UI control
- * from accidentally minting a write link that the Electron boundary rejects.
+ * from accidentally minting a write link that the native client boundary rejects.
  */
 export function dashboardShellAllowsWebTerminal(
   search = typeof location === 'undefined' ? '' : location.search,

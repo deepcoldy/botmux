@@ -116,6 +116,9 @@ describe('Saved Workflow CLI current-turn authentication', () => {
         chatId: 'oc_real',
         rootMessageId: 'om_real',
         sessionId: 'sess-1',
+        // The receiver correlates the exact authenticated turn, including a
+        // non-human turn. This additive field does not authorize its sender.
+        turnId: 'turn-b',
         // `turn-b` is not a human message id (`om_…`): never frozen as initiator.
         humanTurn: false,
       });

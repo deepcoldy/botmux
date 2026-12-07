@@ -36,6 +36,7 @@ import { isSuspendableBackendType, resolvePersistentBackendTarget } from './pers
 import { isNativeTopicId } from './native-topic-id.js';
 import { sessionExecutionActivity } from './session-execution-activity.js';
 import type { ExecutionActivity } from './execution-activity.js';
+import { supportsSessionPrivateGuidance } from '../utils/duty-turn.js';
 import { isActiveTurnSilentSchedule } from './silent-schedule-turns.js';
 
 export interface SessionRow extends SessionMessagePreview {
@@ -78,6 +79,8 @@ export interface SessionRow extends SessionMessagePreview {
    * sessions expose a basename-derived legacy identity. */
   runtimeId?: string;
   runtimeDisplayName?: string;
+  entryAgent?: NonNullable<Session['cliLaunchSnapshot']>['entryAgent'];
+  entryAgentHit?: Session['entryAgentHit'];
   status: StreamStatus | 'closed' | 'dormant';
   adopt: boolean;
   spawnedAt: number;
@@ -108,6 +111,7 @@ export interface SessionRow extends SessionMessagePreview {
   titleSource?: Session['titleSource'];
   /** Backend stamped at spawn time. Exposed so external surfaces can filter zmx/tmux/etc. */
   backendType?: Session['backendType'];
+  privateGuidanceAllowed?: boolean;
   /** Persisted backing multiplexer host name, not proof the target is currently live. */
   backendSessionName?: string;
   /** 看板视图的手动放置（列 id / 列内排序位置），用户拖拽后持久化在 Session 上。
@@ -140,6 +144,7 @@ export interface SessionRow extends SessionMessagePreview {
   /** Dashboard「创建会话」入待办池：会话已建但 CLI 未起（parked），等激活才开跑。
    *  前端据此在卡片上显示「待开始 / 开始」入口、并把卡片钉在待办池列。 */
   queued?: boolean;
+  executionCapacity?: Session['executionCapacity'];
   /** Live or dormant row waiting for its opening / promoted-tail submission ACK
    *  to clear the durable queued-activation gate. Omitted once settled. */
   queuedActivationPending?: boolean;
@@ -171,10 +176,14 @@ export interface SessionRow extends SessionMessagePreview {
   openTodos?: { total: number; done: number; remaining: number; hasInProgress: boolean; items: Array<{ status: string; text: string }> };
   /** Native Agent CLI token usage for this session. Null means unavailable. */
   tokenUsage?: SessionTokenUsage | null;
+  /** Cumulative provider credit consumption (e.g. Qoder hosted subscription
+   *  models). Omitted when unavailable, non-billable, or zero. */
+  credits?: number;
   /** How full the context is right now (latest request's prompt size, window,
-   *  compactions). Computed together with `tokenUsage` from the same transcript
-   *  read, so it is absent whenever token scans are skipped (bulk lists) or the
-   *  CLI/transcript cannot prove a measurement. Feeds `botmux observe`. */
+   *  compactions, or native `percentUsed` for ratio-only models). Computed
+   *  together with `tokenUsage` from the same transcript read, so it is absent
+   *  whenever token scans are skipped (bulk lists) or the CLI/transcript cannot
+   *  prove a measurement. Feeds `botmux observe`. */
   contextUsage?: ObserveContext;
   /** Worker process PID, active rows only. Used by dashboard resource attribution. */
   workerPid?: number;
@@ -288,6 +297,7 @@ export function sessionLastActivityAtMs(s: Session): number {
 
 interface SessionRowUsage {
   tokenUsage: SessionTokenUsage | null;
+  credits?: number;
   contextUsage?: ObserveContext;
 }
 
@@ -312,8 +322,15 @@ function readSessionRowUsage(s: Session, workingDir?: string): SessionRowUsage {
     try { statuslineWindowTokens = readStatuslineSnapshot(config.session.dataDir, s.sessionId)?.contextWindowTokens; }
     catch { /* best-effort: the window is optional */ }
   }
+  const credits = typeof snapshot.credits === 'number' && Number.isFinite(snapshot.credits) && snapshot.credits > 0
+    ? snapshot.credits
+    : undefined;
   const contextUsage = buildContextUsage({ snapshot, contextObservation, statuslineWindowTokens });
-  return { tokenUsage: snapshot.tokens, ...(contextUsage ? { contextUsage } : {}) };
+  return {
+    tokenUsage: snapshot.tokens,
+    ...(credits !== undefined ? { credits } : {}),
+    ...(contextUsage ? { contextUsage } : {}),
+  };
 }
 
 function sessionOpenTodos(s: Session, workingDir?: string, fresh?: boolean): SessionRow['openTodos'] {
@@ -384,6 +401,12 @@ function sandboxDriftField(s: Session): Pick<SessionRow, 'sandboxDrift'> {
   return drift ? { sandboxDrift: drift } : {};
 }
 
+function privateGuidanceAllowed(s: Session): boolean {
+  try {
+    return s.larkAppId ? supportsSessionPrivateGuidance(s, getBot(s.larkAppId).config) : false;
+  } catch { return false; }
+}
+
 export interface DashboardRowOptions {
   fresh?: boolean;
   /**
@@ -434,6 +457,8 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     cliInstanceId: ds.session.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: ds.session.cliInstanceBinding?.source,
     creationSource: ds.session.creationSource,
+    entryAgent: ds.session.entryAgentHit?.agent ?? ds.session.cliLaunchSnapshot?.entryAgent,
+    entryAgentHit: ds.session.entryAgentHit,
     ...sessionRuntimeFields(ds.session),
     ...modelPinField(ds.session, ds),
     // 待办池(queued)会话 CLI 没起，不该算「忙」——报 'idle' 免得 overview 的忙碌
@@ -465,6 +490,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     titleUpdatedAt: ds.session.titleUpdatedAt,
     titleSource: ds.session.titleSource,
     backendType: ds.session.backendType,
+    privateGuidanceAllowed: !ds.adoptedFrom && privateGuidanceAllowed(ds.session),
     backendSessionName: backendSessionNameForRow(ds.session),
     kanbanColumn: ds.session.kanbanColumn,
     kanbanColumnAt: ds.session.kanbanColumnAt,
@@ -487,6 +513,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     ...(topicId ? { threadId: topicId } : {}),
     pendingRepo: !!ds.pendingRepo,
     queued: !!ds.session.queued,
+    executionCapacity: ds.session.executionCapacity,
     ...queuedActivationRowFields(ds.session),
     tuiPromptActive: !!ds.tuiPromptCardId || ds.stuckWarningNonce !== undefined,
     agentAttention: ds.agentAttention
@@ -529,6 +556,8 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
     cliInstanceId: s.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: s.cliInstanceBinding?.source,
     creationSource: s.creationSource,
+    entryAgent: s.entryAgentHit?.agent ?? s.cliLaunchSnapshot?.entryAgent,
+    entryAgentHit: s.entryAgentHit,
     ...sessionRuntimeFields(s),
     ...modelPinField(s),
     status: 'closed',
@@ -551,6 +580,7 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
     titleUpdatedAt: s.titleUpdatedAt,
     titleSource: s.titleSource,
     backendType: s.backendType,
+    privateGuidanceAllowed: privateGuidanceAllowed(s),
     backendSessionName: backendSessionNameForRow(s),
     kanbanColumn: s.kanbanColumn,
     kanbanColumnAt: s.kanbanColumnAt,
@@ -594,6 +624,8 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     cliInstanceId: s.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: s.cliInstanceBinding?.source,
     creationSource: s.creationSource,
+    entryAgent: s.entryAgentHit?.agent ?? s.cliLaunchSnapshot?.entryAgent,
+    entryAgentHit: s.entryAgentHit,
     ...sessionRuntimeFields(s),
     ...modelPinField(s),
     status: s.queued ? 'idle' : 'dormant',
@@ -613,6 +645,7 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     titleUpdatedAt: s.titleUpdatedAt,
     titleSource: s.titleSource,
     backendType: s.backendType,
+    privateGuidanceAllowed: privateGuidanceAllowed(s),
     backendSessionName: backendSessionNameForRow(s),
     kanbanColumn: s.kanbanColumn,
     kanbanColumnAt: s.kanbanColumnAt,
@@ -624,6 +657,7 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     ...(topicLink ? { feishuThreadLink: topicLink } : {}),
     ...(topicId ? { threadId: topicId } : {}),
     queued: !!s.queued,
+    executionCapacity: s.executionCapacity,
     ...queuedActivationRowFields(s),
     ...(s.lastTurn ? { lastTurn: s.lastTurn } : {}),
     hasHistory: !!(s.cliId || s.lastCliInput || s.backendType || s.adoptedFrom),

@@ -1,11 +1,25 @@
+import { repairReplyMarkdown } from '../src/services/reply-markdown.js';
+import { buildCanonicalFinalReplyCard } from '../src/im/lark/md-card.js';
+import { deliverProtectedResult, ProtectedResultDeliveryError } from '../src/services/protected-result-delivery.js';
+import { ProtectedResultStore } from '../src/services/protected-result-store.js';
+import { turnResultBinding, observeTurnResultDelivery } from '../src/core/turn-result-session.js';
+import { frozenReplyContextForTurn } from '../src/core/reply-target.js';
+import { currentGatewayCallerOpenId } from '../src/core/gateway-turn-caller.js';
+import { awaitTrustedResultDeliveryAck, sendTrustedDeliveryIpcWithBackpressure, consumeTrustedResultDeliverySources, trustedResultTerminalObservation } from '../src/core/plugins/mcp/trusted-result-delivery.js';
+import { resolveTrustedResultDeliveryLinkRefs } from '../src/core/plugins/mcp/trusted-result-delivery.js';
+import { PluginResultArtifactStore } from '../src/core/plugins/mcp/result-artifact-store.js';
+import {assertProtectedDeliveryCallCurrent} from '../src/services/protected-result-call-check.js';
+import {EventEmitter} from 'node:events';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as botRegistry from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import { ActiveTurnAuthority, sameTrustedPrincipal } from '../src/core/active-turn-authority.js';
+import { resultAuthorityScope } from '../src/core/plugins/mcp/result-egress-policy.js';
+import { ProtectedMcpTurnLifetime } from '../src/core/plugins/mcp/protected-turn-lifetime.js';
 import {
   BackgroundTurnAuthorityHold,
   LegacyAgentAckPairer,
@@ -155,6 +169,20 @@ async function createEndToEndHarness(opts: {
     },
     managedOriginCapabilityPath: (dataDir: string, sid: string, ch: string) =>
       join(dataDir, 'origin-caps', `${sid}-${ch}.json`),
+    managedOriginScopedCapabilityPath: (dataDir: string, sid: string, ch: string, capability: string) =>
+      join(dataDir, 'origin-caps', `${sid}-${ch}-${capability}.json`),
+    revokeManagedOriginScopedCapabilityFile: (file: string) => {
+      try { unlinkSync(file); } catch { /* already absent */ }
+      return true;
+    },
+    revokeManagedOriginCapabilityFile: (file: string, expected: { capability: string; turnId?: string; dispatchAttempt?: number }) => {
+      try {
+        const current = JSON.parse(readFileSync(file, 'utf8'));
+        if ((current.capability ?? current.token) === expected.capability
+          && current.turnId === expected.turnId && current.dispatchAttempt === expected.dispatchAttempt) unlinkSync(file);
+      } catch { /* already absent or malformed */ }
+      return true;
+    },
     sameTrustedPrincipal,
     sameWorker,
     sameRuntime,
@@ -336,6 +364,20 @@ async function createEndToEndHarness(opts: {
     parseDaemonIpcPort: () => ipc.port,
     managedOriginCapabilityPath: (dataDir: string, sid: string, ch: string) =>
       join(dataDir, 'origin-caps', `${sid}-${ch}.json`),
+    managedOriginScopedCapabilityPath: (dataDir: string, sid: string, ch: string, capability: string) =>
+      join(dataDir, 'origin-caps', `${sid}-${ch}-${capability}.json`),
+    revokeManagedOriginScopedCapabilityFile: (file: string) => {
+      try { unlinkSync(file); } catch { /* already absent */ }
+      return true;
+    },
+    revokeManagedOriginCapabilityFile: (file: string, expected: { capability: string; turnId?: string; dispatchAttempt?: number }) => {
+      try {
+        const current = JSON.parse(readFileSync(file, 'utf8'));
+        if ((current.capability ?? current.token) === expected.capability
+          && current.turnId === expected.turnId && current.dispatchAttempt === expected.dispatchAttempt) unlinkSync(file);
+      } catch { /* already absent or malformed */ }
+      return true;
+    },
     replaceManagedOriginCapabilityFile: (file: string, content: string) => {
       mkdirSync(join(file, '..'), { recursive: true });
       writeFileSync(file, content, 'utf8');
@@ -521,6 +563,88 @@ async function createEndToEndHarness(opts: {
 }
 
 describe('Issue #3636 Class A — End-to-End Worker + Daemon + IPC (botmux send & --as user)', () => {
+  it('defers the real worker terminal and prompt retirement until protected MCP work settles', async () => {
+    const h = await createEndToEndHarness();
+    const exec = await h.startManagedTurn('om_turn_a', USER_A);
+    const currentIdentity = () => ({ ...h.authority.identity(),
+      sessionOrigin: h.scope.origin(h.authority.identity().turnId, h.authority.identity().dispatchAttempt) });
+    const work = new ProtectedMcpTurnLifetime({ currentIdentity });
+    h.env.protectedMcpTurnLifetime = work;
+    const finish = work.begin({ identity: currentIdentity(), deadlineMs: Date.now() + 60_000, signal: new AbortController().signal });
+    const originalCap = h.ds.managedTurnOrigin.capability;
+    h.scope.run(h.runtimeBinding, () => h.env.emitTurnTerminal('om_turn_a', 'completed'), exec);
+    await h.drainIpc();
+    expect(h.wire.some(m => m.type === 'turn_terminal')).toBe(false);
+    expect(h.env.releaseActiveTurnAuthority('prompt_ready')).toBe(false);
+    expect(h.ds.managedTurnOrigin.capability).toBe(originalCap);
+    expect((await h.callBotmuxSendAttest(originalCap)).status).toBe(200);
+    finish();
+    await new Promise<void>(resolve => queueMicrotask(resolve));
+    await h.drainIpc();
+    expect(h.wire.filter(m => m.type === 'turn_terminal' && m.turnId === 'om_turn_a')).toHaveLength(1);
+    expect(h.authority.snapshot()).toBeUndefined();
+    expect((await h.callBotmuxSendAttest(originalCap)).status).not.toBe(200);
+  });
+
+  it('retires a progress turn without extending generic send or revoking the original protected call', async () => {
+    const h = await createEndToEndHarness();
+    const caller = { ...USER_A, requestUserUnionId: 'on_fixture_a' };
+    const execA = await h.startManagedTurn('om_turn_a', caller);
+    const identity = () => ({ ...h.authority.identity(),
+      sessionOrigin: h.scope.origin(h.authority.identity().turnId, h.authority.identity().dispatchAttempt) });
+    const work = new ProtectedMcpTurnLifetime({ currentIdentity: identity });
+    Object.assign(h.env, { protectedMcpTurnLifetime: work, currentGatewayTrustedTurnIdentity: identity,
+      isClaudeFamilyCli: () => true, resultAuthorityScope, closeRequested: false, cliRestartInProgress: false });
+    h.env.lastInitConfig.protectedResults = true;
+    const begin = loadWorkerFunction<any>('beginProtectedMcpCallLifetime', h.env);
+    const original = identity();
+    const lease = begin({ identity: original, deadlineMs: Date.now() + 60_000, signal: new AbortController().signal });
+    const oldCapability = h.ds.managedTurnOrigin.capability;
+    h.scope.run(h.runtimeBinding, () => h.env.emitTurnTerminal('om_turn_a', 'completed'), execA);
+    await h.drainIpc();
+    // Native submission advances its marker before this turn's authority is published.
+    // This harness has no CLI marker writer, so discard its old A-only snapshot.
+    unlinkSync(h.pidMarkerFile);
+    const execB = await h.startManagedTurn('om_turn_a2', caller);
+    expect(h.authority.snapshot()?.turnId).toBe('om_turn_a2');
+    const progressCapability = h.ds.managedTurnOrigin.capability;
+    h.scope.run(h.runtimeBinding, () => h.env.emitTurnTerminal('om_turn_a2', 'completed'), execB);
+    await h.drainIpc();
+    expect(h.authority.snapshot()).toBeUndefined();
+    expect((await h.callBotmuxSendAttest(oldCapability)).status).not.toBe(200);
+    expect((await h.callBotmuxSendAttest(progressCapability)).status).not.toBe(200);
+    expect(lease.isCurrent(original)).toBe(true);
+    expect(lease.isCurrent({ ...original, caller: { ...caller, requestUserUnionId: 'on_other' } })).toBe(false);
+    lease(); await new Promise<void>(resolve => queueMicrotask(resolve)); await h.drainIpc();
+    expect(h.wire.filter(m => m.type === 'turn_terminal' && m.turnId === 'om_turn_a')).toHaveLength(1);
+    expect(h.authority.snapshot()).toBeUndefined();
+    expect((await h.callBotmuxSendAttest(oldCapability)).status).not.toBe(200);
+    expect(lease.isCurrent(original)).toBe(false);
+  });
+
+  it.each(['closeRequested', 'cliRestartInProgress', 'cliSpawnGeneration', 'runtimeId', 'runtimeEpoch', 'binding'] as const)('the production call fence refuses a changed %s', async field => {
+    const h = await createEndToEndHarness();
+    await h.startManagedTurn('om_turn_a', { ...USER_A, requestUserUnionId: 'on_fixture_a' });
+    const identity = () => ({ ...h.authority.identity(),
+      sessionOrigin: h.scope.origin(h.authority.identity().turnId, h.authority.identity().dispatchAttempt) });
+    const work = new ProtectedMcpTurnLifetime({ currentIdentity: identity });
+    Object.assign(h.env, { protectedMcpTurnLifetime: work, currentGatewayTrustedTurnIdentity: identity,
+      isClaudeFamilyCli: () => true, resultAuthorityScope, closeRequested: false, cliRestartInProgress: false });
+    h.env.lastInitConfig.protectedResults = true;
+    const begin = loadWorkerFunction<any>('beginProtectedMcpCallLifetime', h.env);
+    if (field === 'binding') delete h.runtimeBinding.runtime;
+    const original = identity(), finish = begin({ identity: original, deadlineMs: Date.now() + 60_000, signal: new AbortController().signal });
+    if (field === 'runtimeId' || field === 'runtimeEpoch') {
+      const runtime = h.runtimeBinding.runtime!;
+      const replacement = h.scope.beginRuntime();
+      h.scope.assign(replacement.bindingId, { ...runtime,
+        ...(field === 'runtimeId' ? { runtimeId: 'replacement_runtime' } : { epoch: runtime.epoch + 1 }) });
+    } else if (field === 'binding') h.scope.beginRuntime();
+    else h.env[field] = field === 'cliSpawnGeneration' ? 2 : true;
+    expect(finish.isCurrent(original)).toBe(false);
+    work.clear(); finish();
+  });
+
   it('retains activeTurnAuthority & ds.managedTurnOrigin through background bash wait and tool-only wake micro-turn, then releases & GCs on settlement', async () => {
     const h = await createEndToEndHarness();
     const t0 = Date.now() - 60_000;
@@ -591,6 +715,17 @@ describe('Issue #3636 Class A — End-to-End Worker + Daemon + IPC (botmux send 
     expect(h.tracker.pending()).toBe(0);
     expect(h.hold.phase()).toBe('WAKE_PENDING');
     expect(h.ds.managedTurnOrigin?.turnId).toBe('om_turn_a');
+
+    // Claude runs the native prompt hook before the delivered user record is readable.
+    await h.scope.run(h.runtimeBinding, () => h.handlePromptSubmitted({
+      type: 'prompt_submitted',
+      nativeWake: { requestId: 'owned-wake', taskIds: ['bg_upload_1'], turnId: 'om_turn_a' },
+    }), execA);
+    await h.drainIpc();
+    expect(h.wire).toContainEqual(expect.objectContaining({ type: 'prompt_submitted_processed',
+      requestId: 'owned-wake', disposition: 'retained' }));
+    expect(h.wire.some(m => m.type === 'direct_submit_started')).toBe(false);
+    expect(h.ds.managedTurnOrigin?.capability).toBe(originalCap);
 
     // Wake micro-turn starts (tool-only, NO visible assistant text)
     h.scope.run(h.runtimeBinding, () => {
@@ -917,6 +1052,37 @@ describe('Issue #3636 Class A — End-to-End Worker + Daemon + IPC (botmux send 
     await h4.drainIpc();
     expect(h4.authority.snapshot()).toBeUndefined();
     expect(h4.ds.managedTurnOrigin?.turnId).toBeUndefined();
+  });
+
+  it('revokes on a native wake that does not belong to the held turn without consuming any IM receipt', async () => {
+    const h = await createEndToEndHarness();
+    const t0 = Date.now() - 2_000;
+    h.hold.reset(t0);
+    h.tracker.reset(t0);
+    const execution = await h.startManagedTurn('om_turn_a', USER_A);
+    h.scope.run(h.runtimeBinding, () => {
+      h.env.observeClaudeBackgroundTasks([
+        { type: 'user', uuid: 'launch', timestamp: evIso(t0 + 100), toolUseResult: { backgroundTaskId: 'owned-task' },
+          message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tool1', content: 'fixture' }] } },
+        { type: 'system', subtype: 'turn_duration', uuid: 'terminal', timestamp: evIso(t0 + 200) },
+      ]);
+      h.env.emitTurnTerminal('om_turn_a', 'completed');
+    }, execution);
+    await h.drainIpc();
+    expect(h.hold.phase()).toBe('HELD_WAITING_BG');
+    expect((await h.callLarkAsUser()).status).toBe(200);
+
+    const takeSubmittedIdentity = vi.fn(() => ({ turnId: 'om_queued_im' }));
+    h.env.writtenInputs = { takeSubmittedIdentity };
+    await h.scope.run(h.runtimeBinding, () => h.handlePromptSubmitted({
+      type: 'prompt_submitted',
+      nativeWake: { requestId: 'foreign-wake', taskIds: ['other-task'], turnId: 'om_turn_a' },
+    }), execution);
+    await h.drainIpc();
+    expect(takeSubmittedIdentity).not.toHaveBeenCalled();
+    expect(h.wire).toContainEqual(expect.objectContaining({ type: 'prompt_submitted_processed',
+      requestId: 'foreign-wake', disposition: 'revoked' }));
+    expect((await h.callLarkAsUser()).status).toBe(403);
   });
 
   it('Security (3.10): PID marker stamps backgroundHeld=true so a respawned worker refuses to resurrect om_turn_a', async () => {
@@ -2565,3 +2731,132 @@ describe('Issue #3636 Class A — End-to-End Worker + Daemon + IPC (botmux send 
 });
 
 
+
+
+describe('protected result handoff across foreground turns', () => {
+  it.each(['none', 'cancel', 'close', 'generation', 'deadline', 'missingContext'] as const)('checks the original call after upload intervention: %s', async mode => {
+    const h = await createEndToEndHarness();
+    const caller = { ...USER_A, requestUserUnionId: 'on_fixture_a' };
+    const execution = await h.startManagedTurn('om_turn_a', caller);
+    h.store.bindQueuedExecution(h.controller.ref, execution, h.runtimeBinding.runtime!);
+    const identity = () => ({ ...h.authority.identity(),
+      sessionOrigin: h.scope.origin(h.authority.identity().turnId, h.authority.identity().dispatchAttempt) });
+    const work = new ProtectedMcpTurnLifetime({ currentIdentity: identity });
+    Object.assign(h.env, { protectedMcpTurnLifetime: work, currentGatewayTrustedTurnIdentity: identity,
+      isClaudeFamilyCli: () => true, resultAuthorityScope, closeRequested: false, cliRestartInProgress: false });
+    h.env.lastInitConfig.protectedResults = true;
+    h.ds.session.protectedResults = true;
+    vi.useFakeTimers();
+    const original = identity();
+    const lease = loadWorkerFunction<any>('beginProtectedMcpCallLifetime', h.env)({ identity: original,
+      deadlineMs: Date.now() + 60_000, signal: new AbortController().signal });
+    const capabilityA = h.ds.managedTurnOrigin.capability;
+    h.ds.session.turnReplyContexts = {
+      om_turn_a: { target: { mode: 'thread', chatId: h.ds.chatId, rootMessageId: 'om_original_root' } },
+      om_turn_a2: { target: { mode: 'thread', chatId: h.ds.chatId, rootMessageId: 'om_progress_root' } },
+    };
+    h.scope.run(h.runtimeBinding, () => h.env.emitTurnTerminal('om_turn_a', 'completed'), execution);
+    await h.drainIpc();
+    unlinkSync(h.pidMarkerFile); // The native marker advances when the next foreground starts.
+    const progress = await h.startManagedTurn('om_turn_a2', caller);
+    const capabilityB = h.ds.managedTurnOrigin.capability;
+    h.scope.run(h.runtimeBinding, () => h.env.emitTurnTerminal('om_turn_a2', 'completed'), progress);
+    await h.drainIpc();
+    expect((await h.callBotmuxSendAttest(capabilityA)).status).not.toBe(200);
+    expect((await h.callBotmuxSendAttest(capabilityB)).status).not.toBe(200);
+    expect(lease.isCurrent(original)).toBe(true);
+    let noteUpload!: () => void;
+    const atUpload = new Promise<void>(resolve => { noteUpload = resolve; });
+    const writes: any[] = [];
+    Object.assign(h.hostEnv, { currentGatewayCallerOpenId, managedAuxUiSuppressed: () => false,
+      frozenReplyContextForTurn, turnResultBinding, observeTurnResultDelivery, PluginResultArtifactStore,
+      ProtectedResultStore, deliverProtectedResult, ProtectedResultDeliveryError, buildCanonicalFinalReplyCard,
+      repairReplyMarkdown, assertProtectedDeliveryCallCurrent,
+      // The plugin_result_delivery render callback calls this module-local
+      // predicate inside the source-sliced handleWorkerMessage closure. Bind the
+      // REAL exported production function (its evidence helpers stay in the
+      // worker-pool module scope); an unresolved free variable made render throw
+      // before the upload gate, so noteUpload never fired and this test waited
+      // on atUpload until the runner timeout (the bun shard's 180s wall kill).
+      finalReplyFooterRecipientIsBot: workerPool.finalReplyFooterRecipientIsBot,
+      renderBrandTemplate: () => '', resolveBrandLabel: () => '', localeForBot: () => 'zh',
+      uploadImage: async () => {
+        noteUpload();
+        if (mode !== 'missingContext') await new Promise<void>(resolve => setTimeout(resolve, mode === 'deadline' ? 61_000 : 1000));
+        return 'img_v3_synthetic';
+      },
+      scopedReply: async (body: string, type: string, turnId: string, options: any) => {
+        await options.beforeWrite(); writes.push({ body, type, turnId, options }); return 'om_actual_result';
+      },
+    });
+    const pending = new Map(), emitter = new EventEmitter();
+    for (const method of ['on', 'off', 'once'] as const) h.worker[method] = emitter[method].bind(emitter);
+    class BoundArtifactStore extends PluginResultArtifactStore { constructor() { super({ dataDir: h.root }); } }
+    Object.assign(h.env, { PluginResultArtifactStore: BoundArtifactStore, resolveTrustedResultDeliveryLinkRefs,
+      pendingPluginResultDeliveries: pending, awaitTrustedResultDeliveryAck, sendTrustedDeliveryIpcWithBackpressure,
+      consumeTrustedResultDeliverySources, trustedResultTerminalObservation, notifyExplicitRepliesObserved: () => {} });
+    h.env.sessionEventMetadata = loadWorkerFunction('sessionEventMetadata', h.env);
+    h.env.process.connected = true;
+    h.env.process.send = (message: any, callback: any) => {
+      h.wire.push(message); emitter.emit('message', message); void h.handleWorkerMessage(message); callback?.(null); return true;
+    };
+    const check = loadWorkerMessageHandler('plugin_result_delivery_check', h.env);
+    h.worker.send.mockImplementation((message: any) => {
+      if (message.type === 'plugin_result_delivery_check') { void check(message); return; }
+      if (message.type === 'plugin_result_delivery_result') {
+        const response = pending.get(message.requestId);
+        if (message.ok) response?.resolve({ messageIds: message.messageIds });
+        else response?.reject(new Error(message.error));
+      }
+    });
+    const deliver = loadWorkerFunction<any>('deliverPluginResultThroughHost', h.env);
+    if (mode === 'missingContext') delete h.ds.session.turnReplyContexts;
+    const delivering = deliver({ pluginId: 'data-mcp', identity: original,
+      assertCurrent: () => { if (!lease.isCurrent(original)) throw new Error('stale_call'); },
+      delivery: { schemaVersion: 1, deliveryId: 'delivery_overlap_fixture', readPolicy: 'receipt-only',
+        markdown: 'synthetic result', files: [{ name: 'synthetic.png', data: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]) }] },
+    }).then(() => true, () => false);
+    if (mode === 'missingContext') {
+      // Remove the frozen route before the real host handler starts. The artifact
+      // is otherwise valid, so dropping the guard would visibly send to fallback.
+      expect(await delivering).toBe(false);
+      expect(writes).toHaveLength(0);
+      expect(h.worker.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'plugin_result_delivery_result', ok: false, error: 'missing_frozen_reply_context',
+      }));
+      lease(); work.clear(); return;
+    }
+    await atUpload;
+    if (mode === 'cancel') work.clear();
+    if (mode === 'close') h.env.closeRequested = true;
+    if (mode === 'generation') h.env.cliSpawnGeneration++;
+    await vi.advanceTimersByTimeAsync(mode === 'deadline' ? 61_000 : 1000);
+    expect(await delivering).toBe(mode === 'none');
+    if (mode === 'none') {
+      expect(writes).toHaveLength(1);
+      expect(writes[0].turnId).toBe('om_turn_a');
+      expect(writes[0].options.replyTarget.rootMessageId).toBe('om_original_root');
+    } else {
+      expect(lease.isCurrent(original)).toBe(false);
+      expect(writes).toHaveLength(0);
+    }
+    lease(); await Promise.resolve(); work.clear();
+  });
+
+  it('acknowledges a rejected delivery scope and logs its fixed reason', async () => {
+    const h = await createEndToEndHarness();
+    await h.startManagedTurn('om_turn_a', { ...USER_A, requestUserUnionId: 'on_fixture_a' });
+    const metadata = h.scope.envelope(h.scope.origin('om_turn_a'));
+    metadata.scope.runtime = { ...metadata.scope.runtime!, runtimeId: 'wrong_runtime' };
+    h.worker.send.mockClear(); h.hostEnv.logger.warn.mockClear();
+    await h.handleWorkerMessage({ type: 'plugin_result_delivery', requestId: 'wrong_scope', sessionId: h.sessionId,
+      pluginId: 'data-mcp', turnId: 'om_turn_a', callerOpenId: USER_A.requestUserOpenId,
+      callerUnionId: 'on_fixture_a', deliveryId: 'delivery_overlap_fixture', viewToken: 'a'.repeat(30),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(), fileCount: 0, responseKind: 'final',
+      readPolicy: 'receipt-only', sessionContract: metadata });
+    expect(h.worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'plugin_result_delivery_result', requestId: 'wrong_scope', ok: false,
+    }));
+    expect(h.hostEnv.logger.warn).toHaveBeenCalled();
+  });
+});

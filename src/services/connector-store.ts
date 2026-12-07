@@ -1,7 +1,9 @@
+import type { AgentAlias } from '../core/agent-template-selector.js';
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { config } from '../config.js';
+import type { EntryAgent } from '../core/entry-agent.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { isJsonObject, readJsonFileSoft } from '../utils/json-file.js';
 
@@ -39,6 +41,9 @@ export interface ConnectorDefinition {
   target: {
     mode: ConnectorTargetMode;
     kind: ConnectorTargetKind;
+    agentAliases?: AgentAlias[];
+    agentAliasPath?: string;
+    agent?: EntryAgent;
     botId: string;
     botIds?: string[];
     chatId?: string;

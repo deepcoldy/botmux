@@ -10,9 +10,14 @@ import { FeishuReactionBar } from './FeishuReactionBar.js';
 import {
   formatShortTime,
   formatTimeDivider,
+  historyMessageSummary,
   rawHtml,
   shouldInsertTimeDivider,
+  userBridgeFeatureEnabled,
   type HistoryMessageItem,
+  type HistoryReaction,
+  type UserBridgeInfo,
+  type UserBridgeReplyTarget,
 } from './types.js';
 import './session-history.css';
 
@@ -127,10 +132,48 @@ function MessageRow(props: {
   onJumpToMessage?: (messageId: string) => void;
   onOpenLightbox: (img: LightboxImage) => void;
   onOpenMergeForward: (messageId: string, title?: string) => void;
+  userBridge?: UserBridgeInfo | null;
+  onReply?: (target: UserBridgeReplyTarget) => void;
+  onReactionsChange?: (reactions: HistoryReaction[]) => void;
+  onRefreshHistory?: () => Promise<void> | void;
 }): React.JSX.Element {
   const m = props.message;
   const sender = resolveSenderDisplay(m, props.ownerOpenId);
   const messageId = m.messageId ?? '';
+  const openMessage = !m.deleted && m.msgType !== 'system' && messageId.startsWith('om_');
+  const canReply = Boolean(
+    openMessage
+    && props.onReply
+    && userBridgeFeatureEnabled(props.userBridge, 'quote'),
+  );
+  const interactiveActions = openMessage && (
+    canReply || userBridgeFeatureEnabled(props.userBridge, 'react')
+  ) ? (
+    <div className="fh-msg-actions">
+      <FeishuReactionBar
+        reactions={m.reactions}
+        sessionId={props.sessionId}
+        messageId={messageId}
+        bridge={props.userBridge}
+        onReactionsChange={props.onReactionsChange}
+        onRefreshHistory={props.onRefreshHistory}
+      />
+      {canReply ? (
+        <button
+          type="button"
+          className="fh-reply-action"
+          aria-label={`引用回复 ${sender.name} 的消息`}
+          onClick={() => props.onReply?.({
+            messageId,
+            senderName: sender.name,
+            summary: historyMessageSummary(m),
+          })}
+        >
+          引用回复
+        </button>
+      ) : null}
+    </div>
+  ) : null;
 
   if (m.deleted) {
     return (
@@ -152,6 +195,7 @@ function MessageRow(props: {
         data-message-id={messageId || undefined}
       >
         <span className="fh-system-pill">{String(m.content ?? '').trim() || t('sessions.history.system')}</span>
+        {interactiveActions}
       </div>
     );
   }
@@ -245,7 +289,7 @@ function MessageRow(props: {
           </div>
         ) : null}
 
-        <FeishuReactionBar reactions={m.reactions} />
+        {interactiveActions ?? <FeishuReactionBar reactions={m.reactions} />}
       </div>
 
       {sender.isSelf ? (
@@ -336,6 +380,7 @@ function ForwardedMessageTree(props: {
 }
 
 export interface FeishuHistoryViewProps {
+  messageAction?: (messageId?: string) => React.ReactNode;
   sessionId: string;
   messages: readonly HistoryMessageItem[];
   ownerOpenId?: string;
@@ -344,6 +389,10 @@ export interface FeishuHistoryViewProps {
   loadingMore?: boolean;
   onLoadMore?: () => void;
   scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
+  userBridge?: UserBridgeInfo | null;
+  onReply?: (target: UserBridgeReplyTarget) => void;
+  onReactionsChange?: (messageId: string, reactions: HistoryReaction[]) => void;
+  onRefreshHistory?: () => Promise<void> | void;
 }
 
 export function FeishuHistoryView(props: FeishuHistoryViewProps): React.JSX.Element {
@@ -542,7 +591,14 @@ function SessionHistoryContent(props: FeishuHistoryViewProps): React.JSX.Element
                 onJumpToMessage={handleJumpToMessage}
                 onOpenLightbox={setLightbox}
                 onOpenMergeForward={(id, title) => { setParents([]); handleOpenMergeForward(id, title); }}
+                userBridge={props.userBridge}
+                onReply={props.onReply}
+                onReactionsChange={message.messageId
+                  ? reactions => props.onReactionsChange?.(message.messageId!, reactions)
+                  : undefined}
+                onRefreshHistory={props.onRefreshHistory}
               />
+              {props.messageAction?.(message.messageId)}
             </div>
           );
         })}

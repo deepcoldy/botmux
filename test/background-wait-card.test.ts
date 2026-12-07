@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import { t } from '../src/i18n/index.js';
+import { getCliDisplayName } from '../src/im/lark/card-builder.js';
 
 const mocks = vi.hoisted(() => ({ request: vi.fn(), create: vi.fn(), reply: vi.fn(), patch: vi.fn(), upload: vi.fn() }));
 vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {
@@ -23,10 +24,11 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {
 import {
   initWorkerPool, setActiveSessionsRegistry, getActiveSessionsRegistry, streamCardLabel,
   usageRefreshShouldRun, syncUsageRefreshTimer, USAGE_REFRESH_INTERVAL_MS, sendWorkerInput, retireWorkerProcessOnly,
-  refreshStreamingCardUsage,
+  refreshStreamingCardUsage, buildStreamingCardJson,
   __testOnly_setupWorkerHandlers as setupWorkerHandlers,
 } from '../src/core/worker-pool.js';
 import { clearMemoryWaiting, recordMemoryWaiting, sessionWaiting } from '../src/core/session-waiting.js';
+import { handleCardAction } from '../src/im/lark/card-handler.js';
 import { registerBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import { mergeDashboardConfig } from '../src/global-config.js';
@@ -112,6 +114,210 @@ async function screenUpdate(status: 'working' | 'idle' | 'limited', backgroundTa
 function patchedHeaders(): string[] {
   return mocks.patch.mock.calls.map(([request]) => JSON.parse(request.data.content).header.title.content as string);
 }
+
+describe('More Actions on a live streaming card', () => {
+  const owner = 'ou_panel_owner';
+  function morePanel(card: string) {
+    return JSON.parse(card).elements.find((entry: any) => entry.tag === 'collapsible_panel');
+  }
+  function pinValue(panel: any) {
+    // The pin button lives in its own full-width column_set row.
+    const findPinValue = (node: any): Record<string, string> | undefined => {
+      if (!node || typeof node !== 'object') return undefined;
+      if (node.value?.action === 'pin_more_actions') return node.value;
+      for (const child of Object.values(node)) {
+        const found = Array.isArray(child)
+          ? child.map(findPinValue).find(Boolean)
+          : findPinValue(child);
+        if (found) return found;
+      }
+      return undefined;
+    };
+    return findPinValue(panel);
+  }
+  function click(value: Record<string, string>, user = owner, cardId = 'om_card') {
+    return handleCardAction({ action: { value }, operator: { open_id: user },
+      context: { open_message_id: cardId } }, { activeSessions, sessionReply, lastRepoScan: new Map() }, APP);
+  }
+  beforeEach(() => {
+    vi.stubEnv('BOTMUX_COORDINATION_MODE', 'disabled');
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      replyCardMode: 'legacy', allowedUsers: [owner] });
+  });
+
+  it('pins the native panel across screen PATCHes and clears it on an explicit unpin', async () => {
+    const initial = morePanel(buildStreamingCardJson(ds));
+    expect(initial.expanded).toBe(false);
+    const pin = pinValue(initial);
+    expect(pin?.desired).toBe('open');
+    await click(pin);
+    await vi.waitFor(() => expect(ds.cardPatchInFlight).toBe(false));
+    expect(sessionStore.getSessionFresh(ds.session.sessionId)?.streamMoreActionsPinned).toBe(true);
+    expect(morePanel(mocks.patch.mock.calls.at(-1)![0].data.content).expanded).toBe(true);
+    const previousPatches = mocks.patch.mock.calls.length;
+    await screenUpdate('idle');
+    expect(mocks.patch.mock.calls.length).toBeGreaterThan(previousPatches);
+    const refreshed = morePanel(mocks.patch.mock.calls.at(-1)![0].data.content);
+    expect(refreshed.expanded).toBe(true);
+    await click(pinValue(refreshed));
+    await vi.waitFor(() => expect(ds.cardPatchInFlight).toBe(false));
+    expect(morePanel(mocks.patch.mock.calls.at(-1)![0].data.content).expanded).toBe(false);
+    expect(sessionStore.getSessionFresh(ds.session.sessionId)?.streamMoreActionsPinned).not.toBe(true);
+  });
+
+  it('does not pin in memory after a failed store write and can persist the same click on retry', async () => {
+    const pin = pinValue(morePanel(buildStreamingCardJson(ds)));
+    const dataDir = config.session.dataDir;
+    // A non-owner reader cannot bootstrap a missing database. This fails
+    // before updateSession can restore the cached row from durable storage.
+    try {
+      config.session.dataDir = join(home, 'unavailable');
+      sessionStore.init(APP, { owner: false });
+      const result = await click(pin);
+      expect(result?.toast?.type).toBe('warning');
+      expect(morePanel(buildStreamingCardJson(ds)).expanded).toBe(false);
+      expect(mocks.patch).not.toHaveBeenCalled();
+    } finally {
+      config.session.dataDir = dataDir;
+      sessionStore.init(APP);
+    }
+    await click(pin);
+    await vi.waitFor(() => expect(ds.cardPatchInFlight).toBe(false));
+    sessionStore.init(APP, { owner: false });
+    const restored = sessionStore.getSessionFresh(ds.session.sessionId)!;
+    expect(morePanel(buildStreamingCardJson({ ...ds, session: restored })).expanded).toBe(true);
+  });
+
+  it('delivers the later unpin after an earlier PATCH still in flight', async () => {
+    const slow = Promise.withResolvers<{ code: number }>();
+    mocks.patch.mockImplementationOnce(() => slow.promise);
+    try {
+      const pin = pinValue(morePanel(buildStreamingCardJson(ds)));
+      await click(pin);
+      await vi.waitFor(() => expect(mocks.patch).toHaveBeenCalledOnce());
+      const pinned = morePanel(mocks.patch.mock.calls[0][0].data.content);
+      expect(pinned.expanded).toBe(true);
+      await click(pinValue(pinned));
+      expect(mocks.patch).toHaveBeenCalledOnce();
+      expect(sessionStore.getSessionFresh(ds.session.sessionId)?.streamMoreActionsPinned).toBe(false);
+    } finally {
+      slow.resolve({ code: 0 });
+    }
+    await vi.waitFor(() => expect(ds.cardPatchInFlight).toBe(false));
+    expect(mocks.patch.mock.calls.map(([req]) => morePanel(req.data.content).expanded)).toEqual([true, false]);
+  });
+
+  it('keeps the native panel readable without accepting a pin from a viewer or a stale card', async () => {
+    const panel = morePanel(buildStreamingCardJson(ds));
+    expect(panel.header.title.content).toBeTruthy();
+    const pin = pinValue(panel);
+    expect(pin?.desired).toBe('open');
+    await click(pin, 'ou_viewer');
+    await click(pin, owner, 'om_frozen');
+    await click({ ...pin, card_nonce: 'old' });
+    expect(mocks.patch).not.toHaveBeenCalled();
+    expect(sessionStore.getSessionFresh(ds.session.sessionId)?.streamMoreActionsPinned).not.toBe(true);
+    vi.stubEnv('BOTMUX_COORDINATION_MODE', 'primary');
+    expect(pinValue(morePanel(buildStreamingCardJson(ds)))).toBeUndefined();
+    await click(pin);
+    expect(mocks.patch).not.toHaveBeenCalled();
+  });
+
+  it('omits the pin button when a refresh rebuilds a clicked historical card but keeps it on the live card', async () => {
+    // Kimi R2 P2 shape: the click context is an old message id while the button
+    // value carries the current nonce. The card returned/migrated to om_old must
+    // not render a pin control whose callback the pin branch rejects on the
+    // message-identity guard. The value carries the same actionBase identity a
+    // real refresh button has (the handler resolves ds via value.session_id).
+    const refreshValue: Record<string, string> = {
+      action: 'refresh_screenshot',
+      root_id: 'om_root',
+      session_id: ds.session.sessionId,
+      cli_id: 'claude-code',
+      stream_card_version: '1',
+      card_nonce: 'nonce',
+    };
+
+    // Positive control: the same refresh on the current live card keeps the
+    // pin entry (unpinned → desired open, panel collapsed by default).
+    const liveRefresh = await click(refreshValue, owner, 'om_card');
+    const livePanel = morePanel(JSON.stringify(liveRefresh));
+    expect(pinValue(livePanel)?.desired).toBe('open');
+    expect(livePanel.expanded).toBe(false);
+
+    // Negative: historical message rebuild drops the pin button entirely and
+    // keeps the panel collapsed.
+    const oldRefresh = await click(refreshValue, owner, 'om_old');
+    const oldPanel = morePanel(JSON.stringify(oldRefresh));
+    expect(pinValue(oldPanel)).toBeUndefined();
+    expect(oldPanel.expanded).toBe(false);
+
+    // A forged pin click replayed onto the old message is still rejected and
+    // never persists the shared state.
+    const livePin = pinValue(morePanel(buildStreamingCardJson(ds)))!;
+    const forged = await click(livePin, owner, 'om_old');
+    expect(forged?.toast?.type).toBe('warning');
+    expect(sessionStore.getSessionFresh(ds.session.sessionId)?.streamMoreActionsPinned).not.toBe(true);
+
+    // Once pinned, the boundary is unchanged: the old-card rebuild stays
+    // collapsed with no unpin entry; the live-card rebuild shows the unpin
+    // entry and expanded state.
+    await click(livePin);
+    await vi.waitFor(() => expect(ds.cardPatchInFlight).toBe(false));
+
+    const oldPinned = await click(refreshValue, owner, 'om_old');
+    const oldPinnedPanel = morePanel(JSON.stringify(oldPinned));
+    expect(pinValue(oldPinnedPanel)).toBeUndefined();
+    expect(oldPinnedPanel.expanded).toBe(false);
+
+    const livePinned = await click(refreshValue, owner, 'om_card');
+    const livePinnedPanel = morePanel(JSON.stringify(livePinned));
+    expect(pinValue(livePinnedPanel)?.desired).toBe('closed');
+    expect(livePinnedPanel.expanded).toBe(true);
+  });
+
+  it('omits the pin button on parked or pending live cards so the rendered entry matches the write guard', async () => {
+    // Kimi R3 (review 6205179416): the predicate must exclude the same
+    // parked/pending transition states the pin write branch rejects, otherwise
+    // a refresh rebuild on the current message renders a dead pin button.
+    const refreshValue: Record<string, string> = {
+      action: 'refresh_screenshot',
+      root_id: 'om_root',
+      session_id: ds.session.sessionId,
+      cli_id: 'claude-code',
+      stream_card_version: '1',
+      card_nonce: 'nonce',
+    };
+    const livePin = pinValue(morePanel(buildStreamingCardJson(ds)))!;
+
+    // Parked: the current nonce is parked onto the same live message id.
+    ds.parkedStreamCardNonce = ds.streamCardNonce;
+    const parkedCard = await click(refreshValue, owner, 'om_card');
+    const parkedPanel = morePanel(JSON.stringify(parkedCard));
+    expect(pinValue(parkedPanel)).toBeUndefined();
+    expect(parkedPanel.expanded).toBe(false);
+    // The pin write guard still rejects the click and never persists.
+    const parkedClick = await click(livePin, owner, 'om_card');
+    expect(parkedClick?.toast?.type).toBe('warning');
+    expect(sessionStore.getSessionFresh(ds.session.sessionId)?.streamMoreActionsPinned).not.toBe(true);
+
+    // Pending: a new card is in flight.
+    ds.parkedStreamCardNonce = undefined;
+    ds.streamCardPending = true;
+    const pendingCard = await click(refreshValue, owner, 'om_card');
+    const pendingPanel = morePanel(JSON.stringify(pendingCard));
+    expect(pinValue(pendingPanel)).toBeUndefined();
+    expect(pendingPanel.expanded).toBe(false);
+    const pendingClick = await click(livePin, owner, 'om_card');
+    expect(pendingClick?.toast?.type).toBe('warning');
+    expect(sessionStore.getSessionFresh(ds.session.sessionId)?.streamMoreActionsPinned).not.toBe(true);
+
+    // Positive control: back on a stable live card the refresh keeps the entry.
+    ds.streamCardPending = false;
+    const stableCard = await click(refreshValue, owner, 'om_card');
+    expect(pinValue(morePanel(JSON.stringify(stableCard)))?.desired).toBe('open');
+  });
+});
 
 function patchedWaitingContent(): string | undefined {
   const card = JSON.parse(mocks.patch.mock.calls.at(-1)![0].data.content);
@@ -271,7 +477,12 @@ describe('activity-triggered refresh boundaries', () => {
       await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
       expect(mocks.patch).toHaveBeenCalledTimes(1);
       expect(ds.usageRefreshTimer).toBeDefined();
-      expect(patchedWaitingContent()).toContain(t('card.wait.elapsed', { seconds: 0 }, 'zh'));
+      // First observation lands on elapsedSeconds === 0: the card shows the
+      // hint only, never the "已等待 0 秒 ·" prefix.
+      const firstWaitingLine = patchedWaitingContent()!;
+      expect(firstWaitingLine).toContain(t('card.wait.hint.host_memory', undefined, 'zh'));
+      expect(firstWaitingLine).not.toContain(t('card.wait.elapsed', { seconds: 0 }, 'zh'));
+      expect(firstWaitingLine).not.toContain('已等待');
 
       await vi.advanceTimersByTimeAsync(USAGE_REFRESH_INTERVAL_MS);
       await vi.waitFor(() => expect(mocks.patch).toHaveBeenCalledTimes(2));
@@ -346,6 +557,76 @@ describe('activity-triggered refresh boundaries', () => {
       await vi.advanceTimersByTimeAsync(USAGE_REFRESH_INTERVAL_MS);
       await vi.waitFor(() => expect(mocks.patch).toHaveBeenCalledTimes(2));
       expect(patchedWaitingContent()).toContain(t('card.wait.elapsed', { seconds: 12 }, 'zh'));
+    });
+  });
+
+  it('fans out Pending → Steer only after the completed-write receipt arrives', async () => {
+    await withActivityClock(async () => {
+      // Default beforeEach bot is claude-code (Claude family → Steer delivery class).
+      ds.currentTurnId = 'om_next';
+      ds.session.cliId = 'claude-code';
+      ds.captureIdentity = { workerGeneration: ds.workerGeneration!, revision: 1, turnId: 'om_turn', dispatchAttempt: 1 };
+      ds.streamCardDisplayTarget = { messageId: 'om_card', publication: 1,
+        mode: 'waiting-exact-turn', turnId: 'om_next' };
+      // Mirror the Dashboard store: seed the row, then merge SSE patches over JSON.
+      let row: Record<string, any> = JSON.parse(JSON.stringify(composeRowFromActive(ds, { includeTokenUsage: false })));
+      const stopView = dashboardEventBus.subscribe((event: any) => {
+        if (event.type !== 'session.update' || event.body.sessionId !== ds.session.sessionId) return;
+        row = { ...row, ...JSON.parse(JSON.stringify(event.body.patch)) };
+      });
+      try {
+        // Before the worker reports the queue observation: still in Botmux buffer → Pending.
+        refreshStreamingCardUsage(ds, { stateChange: true });
+        await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+        expect(mocks.patch).toHaveBeenCalledTimes(1);
+        expect(patchedHeaders().at(-1)).toContain(t('card.wait.dispatch.pending', undefined, 'zh'));
+        expect(patchedWaitingContent()).toContain(
+          t('card.wait.hint.dispatch.pending', { cliName: getCliDisplayName('claude-code') }, 'zh'));
+        expect(row.waiting).toMatchObject({ reason: 'previous_turn', dispatch: { state: 'pending' } });
+
+        // The pre-write queue observation alone must keep every surface Pending.
+        await worker.listeners('message')[0]({ type: 'type_ahead_queued', turnId: 'om_next', writeId: 'write-next' });
+        await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+        expect(ds.typeAheadPromptTurnIds).toEqual(['om_next']);
+        expect(mocks.patch).toHaveBeenCalledTimes(2);
+        expect(patchedHeaders().at(-1)).toContain(t('card.wait.dispatch.pending', undefined, 'zh'));
+        expect(row.waiting).toMatchObject({ reason: 'previous_turn', dispatch: { state: 'pending' } });
+
+        // Only the completed-write receipt moves the projection to Steer.
+        await worker.listeners('message')[0]({
+          type: 'type_ahead_delivered', turnId: 'om_next', writeId: 'write-next', delivery: { channel: 'adapter-write' },
+        });
+        await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+        expect(mocks.patch).toHaveBeenCalledTimes(3);
+        expect(patchedHeaders().at(-1)).toContain(t('card.wait.dispatch.steer', undefined, 'zh'));
+        expect(patchedWaitingContent()).toContain(
+          t('card.wait.hint.dispatch.steer', { cliName: getCliDisplayName('claude-code') }, 'zh'));
+        expect(row.waiting).toMatchObject({
+          reason: 'previous_turn', dispatch: { state: 'steer', cliId: 'claude-code' },
+        });
+      } finally {
+        stopView();
+      }
+    });
+  });
+
+  it('renders the Queued state for a CLI without a native steer channel on the delivery edge', async () => {
+    await withActivityClock(async () => {
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'doubao', replyCardMode: 'legacy' });
+      ds.session.cliId = 'doubao';
+      ds.currentTurnId = 'om_next';
+      ds.captureIdentity = { workerGeneration: ds.workerGeneration!, revision: 1, turnId: 'om_turn', dispatchAttempt: 1 };
+      ds.streamCardDisplayTarget = { messageId: 'om_card', publication: 1,
+        mode: 'waiting-exact-turn', turnId: 'om_next' };
+      await worker.listeners('message')[0]({ type: 'type_ahead_queued', turnId: 'om_next', writeId: 'write-next' });
+      await worker.listeners('message')[0]({
+        type: 'type_ahead_delivered', turnId: 'om_next', writeId: 'write-next', delivery: { channel: 'adapter-write' },
+      });
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      expect(patchedHeaders().at(-1)).toContain(t('card.wait.dispatch.queued', undefined, 'zh'));
+      expect(patchedWaitingContent()).toContain(
+        t('card.wait.hint.dispatch.queued', { cliName: getCliDisplayName('doubao') }, 'zh'));
+      expect(sessionWaiting(ds)?.dispatch).toMatchObject({ state: 'queued', cliId: 'doubao' });
     });
   });
 

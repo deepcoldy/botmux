@@ -610,7 +610,7 @@ describe('门禁⑤：acq1 提交但回执丢 + acq2 到服务端前失败 → �
 
 // ─── 门禁④：viewToken 换链立刻回到未知 ──────────────────────────────────────
 describe('门禁④：短时 viewToken 换链后，旧连接的写权限结论必须作废', () => {
-  async function renderTouchFixedPane(links: string[]): Promise<{
+  async function renderTouchFixedPane(links: (string | null)[]): Promise<{
     renderer: TestRenderer.ReactTestRenderer;
     frameWindow: object;
     post(data: unknown, source: unknown): void;
@@ -642,7 +642,7 @@ describe('门禁④：短时 viewToken 换链后，旧连接的写权限结论�
         const url = links[Math.min(issued, links.length - 1)];
         issued += 1;
         // 短时能力：35 秒后到期 → hook 在提前 30 秒的档口重取，正好造出换链。
-        return { url, expiresAt: NOW + 35_000 };
+        return url === null ? { suspended: true, url: null, expiresAt: null } : { url, expiresAt: NOW + 35_000 };
       },
     };
     let renderer!: TestRenderer.ReactTestRenderer;
@@ -673,6 +673,23 @@ describe('门禁④：短时 viewToken 换链后，旧连接的写权限结论�
       },
     };
   }
+
+  it('withdraws a retired boot link on suspended renewal and reconnects after wake', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const touch = await renderTouchFixedPane(['/s/session-a?viewToken=old', null, '/s/session-a?viewToken=new']);
+    try {
+      expect(frameKeys(touch.renderer)).toHaveLength(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(frameKeys(touch.renderer)).toHaveLength(0);
+      expect(JSON.stringify(touch.renderer.toJSON())).toContain('会话已挂起');
+      await act(async () => { await vi.advanceTimersByTimeAsync(8_000); });
+      expect(touch.renderer.root.findByType('iframe').props.src).toContain('viewToken=new');
+    } finally {
+      await act(async () => { touch.renderer.unmount(); });
+      touch.restore();
+    }
+  });
 
   it('旧链报可写 → 换链 → 未知；新 WS 报只读之后才是只读', async () => {
     vi.useFakeTimers();

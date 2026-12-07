@@ -165,9 +165,20 @@ export function summarizeHelpLine(line: string | undefined): string | null {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-function describeSpec(spec: CommandSpec, locale: Locale): string | null {
-  const key = spec.help[0];
+function describeSpec(spec: CommandSpec, locale: Locale, helpKey?: string): string | null {
+  const key = helpKey ?? spec.help[0];
   return key ? summarizeHelpLine(HELP_DICTIONARIES[locale][key]) : null;
+}
+
+/**
+ * 面板描述默认取 schema 的首个 help 键；个别命令在不同 CLI 下的档位与对象不同
+ * （`/effort` 对 AtomCode 只支持 high/max 且走 ACP 热切换，文案是 AtomCode 专用行），
+ * 按当前 Bot CLI 选键，与 command-handler 的 `/help` 组装口径保持一致。
+ */
+function catalogHelpKey(spec: CommandSpec, cliId: string | undefined): string | undefined {
+  if (spec.name === '/effort' && cliId === 'atomcode') return 'cmd.effort.atomcode_usage';
+  if (spec.name === '/effort' && cliId === 'qodercli') return 'cmd.effort.qoder_usage';
+  return spec.help[0];
 }
 
 /** Lark 命令名：小写字母数字开头，只含 `[a-z0-9_-]`（不支持 `:`）。 */
@@ -201,8 +212,9 @@ export function buildAppSlashCommandCatalog(
     // 与命令路由闸共用同一匹配口径，避免数组写法在面板目录里永远匹配不上。
     if (spec.cliId && !commandCliIdMatches(spec.cliId, options.cliId)) continue;
     if (spec.claimWithoutSessionOnly) continue;
-    const zh = describeSpec(spec, 'zh');
-    const en = describeSpec(spec, 'en');
+    const helpKey = catalogHelpKey(spec, options.cliId);
+    const zh = describeSpec(spec, 'zh', helpKey);
+    const en = describeSpec(spec, 'en', helpKey);
     if (!zh || !en) continue;
     const primary = spec.name.replace(/^\/+/, '');
     const names = [spec.name, ...(spec.aliases ?? [])];

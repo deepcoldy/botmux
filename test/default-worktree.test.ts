@@ -25,6 +25,11 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
+import * as registry from '../src/bot-registry.js';
+import * as mod from '../src/services/default-worktree.js';
+import * as worktrees from '../src/services/git-worktree.js';
+import { t } from '../src/i18n/index.js';
+
 let tempRoot: string;
 let configPath: string;
 
@@ -64,6 +69,7 @@ async function loadWithBot(
     wrapperCli?: string;
     env?: Record<string, string>;
     mojo?: Record<string, unknown>;
+    defaultWorkingDirAutoWorktreeNotify?: boolean;
   } = {},
 ) {
   writeFileSync(configPath, JSON.stringify([{
@@ -73,6 +79,7 @@ async function loadWithBot(
     ...(agent.backendType ? { backendType: agent.backendType } : {}),
     defaultWorkingDir: dir,
     ...(autoWorktree ? { defaultWorkingDirAutoWorktree: true } : {}),
+    ...(agent.defaultWorkingDirAutoWorktreeNotify !== undefined ? { defaultWorkingDirAutoWorktreeNotify: agent.defaultWorkingDirAutoWorktreeNotify } : {}),
     ...(agent.sandbox ? { sandbox: agent.sandbox } : {}),
     ...(agent.readIsolation ? { readIsolation: true } : {}),
     ...(agent.apiOnly ? { apiOnly: true } : {}),
@@ -80,10 +87,8 @@ async function loadWithBot(
     ...(agent.env ? { env: agent.env } : {}),
     ...(agent.mojo ? { mojo: agent.mojo } : {}),
   }], null, 2), 'utf-8');
-  vi.resetModules();
-  const registry = await import('../src/bot-registry.js');
+  registry.__testOnly_resetBotRegistry();
   registry.loadBotConfigs().forEach(c => registry.registerBot(c));
-  const mod = await import('../src/services/default-worktree.js');
   return { registry, mod };
 }
 
@@ -94,12 +99,97 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   delete process.env.BOTS_CONFIG;
   rmSync(tempRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
 });
 
 describe('maybeCreateDefaultWorktree', () => {
+  it.each([
+    { cliId: 'claude-code', backendType: 'pty' },
+    { cliId: 'codex', backendType: 'tmux' },
+  ])('silently creates a real worktree for $cliId/$backendType when notices are off', async agent => {
+    const repo = makeRepo('silent');
+    await loadWithBot(repo, true, { ...agent, defaultWorkingDirAutoWorktreeNotify: false });
+    const notify = vi.fn();
+    const result = await mod.maybeCreateDefaultWorktree('app_wt', repo, {
+      isBotDefaultDir: true, locale: 'zh', notify,
+    });
+    expect(result.dir).not.toBe(repo);
+    expect(git(result.dir, 'rev-parse', '--show-toplevel')).toBe(result.dir);
+    expect(git(result.dir, 'rev-parse', '--git-common-dir')).toBe(join(repo, '.git'));
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it('keeps explicit creation feedback even when automatic notices are off', async () => {
+    const repo = makeRepo('explicit-notice');
+    await loadWithBot(repo, false, { defaultWorkingDirAutoWorktreeNotify: false });
+    const notices: string[] = [];
+    const result = await mod.maybeCreateDefaultWorktree('app_wt', repo, {
+      isBotDefaultDir: true, locale: 'zh', force: true, notify: message => { notices.push(message); },
+    });
+    expect(result.dir).not.toBe(repo);
+    expect(notices).toHaveLength(2);
+    expect(notices[0]).toBe(t('worktree.auto_creating', undefined, 'zh'));
+    expect(notices[1]).toContain(result.dir);
+  });
+
+  it.each([true, false])('keeps the initial notice preference (%s) through an in-flight configuration change', async enabled => {
+    const repo = makeRepo('notice-snapshot');
+    await loadWithBot(repo, true, { defaultWorkingDirAutoWorktreeNotify: enabled });
+    const precheck = worktrees.isGitWorkTree;
+    let release!: () => void;
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    vi.spyOn(worktrees, 'isGitWorkTree').mockImplementationOnce(async dir => {
+      await waiting;
+      return precheck(dir);
+    });
+    const notices: string[] = [];
+    const pending = mod.maybeCreateDefaultWorktree('app_wt', repo, {
+      isBotDefaultDir: true, locale: 'zh', notify: message => { notices.push(message); },
+    });
+    registry.getBot('app_wt').config.defaultWorkingDirAutoWorktreeNotify = !enabled;
+    release();
+    const result = await pending;
+    expect(result.dir).not.toBe(repo);
+    expect(notices).toHaveLength(enabled ? 2 : 0);
+  });
+
+  it('still reports a failed creation and base-directory fallback when normal notices are off', async () => {
+    const repo = makeRepo('silent-failure');
+    await loadWithBot(repo, true, { defaultWorkingDirAutoWorktreeNotify: false });
+    vi.spyOn(worktrees, 'createRepoWorktree').mockRejectedValueOnce(new Error('checkout failed'));
+    const notices: string[] = [];
+    const result = await mod.maybeCreateDefaultWorktree('app_wt', repo, {
+      isBotDefaultDir: true, locale: 'zh', notify: message => { notices.push(message); },
+    });
+    expect(result.dir).toBe(repo);
+    expect(notices).toEqual([t('worktree.auto_fallback', { dir: repo, error: 'checkout failed' }, 'zh')]);
+  });
+
+  it('still refuses an unsafe fallback with the file sandbox when notices are off', async () => {
+    const repo = makeRepo('silent-sandbox-failure');
+    await loadWithBot(repo, true, { sandbox: 'oncall', defaultWorkingDirAutoWorktreeNotify: false });
+    vi.spyOn(worktrees, 'createRepoWorktree').mockRejectedValueOnce(new Error('checkout failed'));
+    await expect(mod.maybeCreateDefaultWorktree('app_wt', repo, {
+      isBotDefaultDir: true, locale: 'zh',
+    })).rejects.toBeInstanceOf(mod.AutoWorktreeFailClosedError);
+  });
+
+  it('still reports a Riff branch push failure when normal notices are off', async () => {
+    const repo = makeRepo('silent-push-failure');
+    await loadWithBot(repo, true, { cliId: 'riff', defaultWorkingDirAutoWorktreeNotify: false });
+    vi.spyOn(worktrees, 'pushWorktreeBranch').mockRejectedValueOnce(new Error('push failed'));
+    const notices: string[] = [];
+    const result = await mod.maybeCreateDefaultWorktree('app_wt', repo, {
+      isBotDefaultDir: true, locale: 'zh', notify: message => { notices.push(message); },
+    });
+    expect(result.dir).not.toBe(repo);
+    const branch = git(result.dir, 'branch', '--show-current');
+    expect(notices).toEqual([t('card.repo.riff_worktree_push_failed', { branch, error: 'push failed' }, 'zh')]);
+  });
+
   it.each([
     { cliId: 'claude-code', backendType: 'pty', sandbox: 'oncall' as const },
     { cliId: 'codex', backendType: 'tmux', sandbox: 'scratch' as const },

@@ -12,6 +12,11 @@ import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
 const tmuxAvailable = probeTmuxFunctional().ok;
 const CONVERSATION_ID = '44444444-5555-6666-7777-888888888888';
+// Cold worker startup has its own budget: on a starved runner it must not
+// consume the shorter deadlines for individual behavioural signals.
+const WORKER_BOOT_TIMEOUT_MS = 60_000;
+const EVENT_TIMEOUT_MS = 30_000;
+const CASE_TIMEOUT_MS = 120_000;
 
 const READY_SCREEN = '\x1b[2J\x1b[H\r\nAntigravity ready\r\n────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
 // Deliberately omit `esc to cancel` so screen-only heuristics would misread
@@ -93,9 +98,13 @@ const READY = ${JSON.stringify(READY_SCREEN)};
 const APPROVAL = ${JSON.stringify(APPROVAL_SCREEN)};
 const mode = ${JSON.stringify(opts.mode)};
 const delayedTranscriptMs = ${JSON.stringify(opts.delayedTranscriptMs ?? 0)};
-const historyPath = ${JSON.stringify(historyPath)};
-const transcriptDir = ${JSON.stringify(transcriptDir)};
-const transcriptPath = ${JSON.stringify(transcriptPath)};
+const appDataIdx = args.indexOf('--app_data_dir');
+const resolvedHome = appDataIdx >= 0
+  ? path.join(${JSON.stringify(root)}, '.gemini', args[appDataIdx + 1])
+  : ${JSON.stringify(cliHome)};
+const historyPath = path.join(resolvedHome, 'history.jsonl');
+const transcriptDir = path.join(resolvedHome, 'brain', ${JSON.stringify(CONVERSATION_ID)}, '.system_generated', 'logs');
+const transcriptPath = path.join(transcriptDir, 'transcript.jsonl');
 const signalFile = ${JSON.stringify(signalFile)};
 const cid = ${JSON.stringify(CONVERSATION_ID)};
 let input = '';
@@ -129,7 +138,11 @@ process.stdin.on('data', chunk => {
     fs.appendFileSync(historyPath, JSON.stringify({ display: payload, timestamp: Date.now(), workspace: process.cwd() }) + '\\n');
     if (mode === 'approval' && turn === 1) {
       writeStreamLog();
-      draw('turn-1-working', emitOsc ? OSC.working : '\\r\\nesc to cancel\\r\\n');
+      // Keep working off the wire until approval. The worker logs authority
+      // engagement only for the first accepted status, so making blocked that
+      // first status gives the test an exact consumed-state barrier below.
+      // Approval still exercises the blocked -> working -> done transitions.
+      draw('turn-1-working', '\\r\\nesc to cancel\\r\\n');
       setTimeout(() => draw('turn-1-blocked', (emitOsc ? OSC.blockedPerm : '') + APPROVAL), 200);
       globalThis.finishFirst = () => {
         draw('turn-1-approved', emitOsc ? OSC.working : '\\r\\nesc to cancel\\r\\n');
@@ -261,16 +274,31 @@ describe('Antigravity OSC 7501 worker integration', () => {
       `antigravity ${backendType}: injects OSC 7501 env on >=1.5.10, holds blocked permission dialog off queued input, and completes on done`,
       async () => {
         await withAntigravityWorker({ backendType, cliVersion: '1.5.18', mode: 'approval' }, async h => {
-          await h.waitFor(() => h.pastesAt('turn-1-blocked') !== undefined, 'approval screen reached', 20_000);
+          await h.waitFor(
+            () => h.pastesAt('turn-1-blocked') !== undefined,
+            'approval screen reached',
+            WORKER_BOOT_TIMEOUT_MS,
+          );
           expect(h.capturedEnv()).toEqual({
             AGY_CLI_OSC7501: 'on',
             AGY_CLI_OSC7501_MESSAGES: 'brief',
           });
-          await h.waitFor(() => h.logs().includes('[program-status] status received'), 'OSC 7501 authority engaged');
+          await h.waitFor(
+            () => h.logs().includes('[program-status] status received (state=blocked)'),
+            'worker consumed the OSC 7501 blocked state',
+            EVENT_TIMEOUT_MS,
+          );
+          await h.waitFor(
+            () => h.messages.some(m => m.type === 'prompt_ready'),
+            'initial prompt-ready IPC observed',
+            EVENT_TIMEOUT_MS,
+          );
 
           const readyBefore = h.messages.filter(m => m.type === 'prompt_ready').length;
-          // Queue follow-up while blocked on permission dialog: must stay held
-          // off the dialog even past the 2s screen quiescence window.
+          expect(readyBefore).toBe(1);
+          // Queue follow-up only after the worker (not merely the fake CLI) has
+          // entered blocked. The negative window still crosses the real 2s
+          // screen quiescence threshold; setTimeout cannot shorten it under load.
           h.send({ type: 'message', content: 'second-prompt', turnId: 'om_second' });
           await new Promise(r => setTimeout(r, 4_500));
           expect(h.messages.filter(m => m.type === 'prompt_ready').length).toBe(readyBefore);
@@ -278,12 +306,12 @@ describe('Antigravity OSC 7501 worker integration', () => {
 
           // Approve -> working -> done -> second prompt delivered and completes
           h.signal();
-          await h.waitFor(() => h.pastesAt('turn-1-done') !== undefined, 'first turn completed', 15_000);
-          await h.waitFor(() => h.pastesAt('turn-2-done') !== undefined, 'queued second turn delivered and completed', 15_000);
+          await h.waitFor(() => h.pastesAt('turn-1-done') !== undefined, 'first turn completed', EVENT_TIMEOUT_MS);
+          await h.waitFor(() => h.pastesAt('turn-2-done') !== undefined, 'queued second turn delivered and completed', EVENT_TIMEOUT_MS);
           expect(h.pastesTotal()).toBe(2);
         });
       },
-      45_000,
+      CASE_TIMEOUT_MS,
     );
   }
 

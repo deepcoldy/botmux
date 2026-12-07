@@ -20,6 +20,7 @@ import {
   MULTILINE_COMMANDS,
   ROUTE_SPECIAL_COMMANDS,
   SESSIONLESS_DAEMON_COMMANDS,
+  commandCliIdMatches,
   commandSpec,
 } from '../src/core/command-schema.js';
 import { PASSTHROUGH_COMMANDS } from '../src/core/passthrough-commands.js';
@@ -34,19 +35,20 @@ import {
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const sorted = (s: ReadonlySet<string>) => [...s].sort();
-const INTENTIONAL_NEW_COMMANDS = new Set(['/context-sharing', '/queue', '/dash', '/logout', '/rewind', '/idlecompact', '/models', '/modelpin']);
+const INTENTIONAL_NEW_COMMANDS = new Set(['/context-sharing', '/queue', '/dash', '/logout', '/rewind', '/idlecompact', '/models', '/modelpin', '/tag']);
 const withoutIntentional = (s: ReadonlySet<string>) => new Set([...s].filter(c => !INTENTIONAL_NEW_COMMANDS.has(c)));
 
 describe('command schema ↔ 冻结的 legacy 集合', () => {
   it('DAEMON_COMMANDS 逐字相等', () => {
     expect(sorted(withoutIntentional(DAEMON_COMMANDS))).toEqual(sorted(ORACLE_DAEMON_COMMANDS));
-    expect(sorted(INTENTIONAL_NEW_COMMANDS)).toEqual(['/context-sharing', '/dash', '/idlecompact', '/logout', '/modelpin', '/models', '/queue', '/rewind']);
+    expect(sorted(INTENTIONAL_NEW_COMMANDS)).toEqual(['/context-sharing', '/dash', '/idlecompact', '/logout', '/modelpin', '/models', '/queue', '/rewind', '/tag']);
     expect(commandSpec('/context-sharing')).toMatchObject({ sessionPolicy: 'sessionless' });
     expect(commandSpec('/queue')).toMatchObject({ sessionPolicy: 'existingOnly', multiline: true });
     expect(commandSpec('/dash')).toMatchObject({ sessionPolicy: 'sessionless', mentionless: true });
     expect(commandSpec('/logout')).toMatchObject({ sessionPolicy: 'sessionless', permission: 'talk' });
     expect(commandSpec('/rewind')).toMatchObject({ sessionPolicy: 'existingOnly' });
     expect(commandSpec('/idlecompact')).toMatchObject({ sessionPolicy: 'existingOnly' });
+    expect(commandSpec('/tag')).toMatchObject({ sessionPolicy: 'existingOnly' });
   });
   it('SESSIONLESS / EXISTING_SESSION_ONLY / MULTILINE 逐字相等', () => {
     expect(sorted(withoutIntentional(SESSIONLESS_DAEMON_COMMANDS))).toEqual(sorted(ORACLE_SESSIONLESS_DAEMON_COMMANDS));
@@ -66,8 +68,14 @@ describe('command schema ↔ 冻结的 legacy 集合', () => {
     for (const n of all) expect(n).toMatch(/^\/[a-z][a-z0-9-]*$/);
     expect(commandSpec('/G')?.name).toBe('/group');
   });
-  it('/effort 为 Codex CLI 与 App 注册，不遮蔽其它 CLI 的透传', () => {
-    expect(commandSpec('/effort')).toMatchObject({ cliId: ['codex-app', 'codex'], sessionPolicy: 'existingOnly' });
+  it('/effort 为 Codex CLI/App、AtomCode 与 Qoder 注册，不遮蔽其它 CLI 的透传', () => {
+    // qodercli 的 /effort 走 updateQoderEffort 的 ACP 热切控制帧（PR #4358 评审补登记）；
+    // 漏登记会被路由器判成 unknown_slash 当正文注入，handler 的 qoder 分支不可达。
+    expect(commandSpec('/effort')).toMatchObject({ cliId: ['codex-app', 'codex', 'atomcode', 'qodercli'], sessionPolicy: 'existingOnly' });
+    expect(commandCliIdMatches(commandSpec('/effort')!.cliId!, 'atomcode')).toBe(true);
+    expect(commandCliIdMatches(commandSpec('/effort')!.cliId!, 'codex')).toBe(true);
+    expect(commandCliIdMatches(commandSpec('/effort')!.cliId!, 'qodercli')).toBe(true);
+    expect(commandCliIdMatches(commandSpec('/effort')!.cliId!, 'claude-code')).toBe(false);
     expect(DAEMON_COMMANDS.has('/effort')).toBe(false);
     expect(EXISTING_SESSION_ONLY_DAEMON_COMMANDS.has('/effort')).toBe(false);
     expect(PASSTHROUGH_COMMANDS.has('/effort')).toBe(true);

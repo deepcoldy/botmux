@@ -1,0 +1,362 @@
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { expect, it, vi } from 'vitest';
+import type { BotConfig } from '../src/bot-registry.js';
+import { readTeamRoleStrict } from '../src/core/role-resolver.js';
+import { oncallAuthorizationDiagnostics } from '../src/services/oncall-improvement/authorization-diagnostics.js';
+import { createOncallImprovementRuntime } from '../src/services/oncall-improvement/runtime.js';
+import { ImprovementStore, type ImprovementProposal } from '../src/services/oncall-improvement/store.js';
+
+const appId = 'cli_fixture';
+const owner = 'ou_owner';
+const day = Date.parse('2026-07-14T00:00:00Z');
+function deferred() {
+  let complete!: () => void;
+  const waiting = new Promise<void>(resolve => { complete = resolve; });
+  return { waiting, complete };
+}
+
+function heldOperation() {
+  const gate = deferred();
+  const started = deferred();
+  return {
+    entered: started.waiting,
+    complete: gate.complete,
+    wait() { started.complete(); return gate.waiting; },
+  };
+}
+
+// A mismatched actor takes the ordinary admission path without claiming
+// another run. Until the previous execution settles it still reports busy.
+async function waitForRunToSettle(runtime: ReturnType<typeof createOncallImprovementRuntime>) {
+  await vi.waitFor(async () => {
+    expect((await runtime.run('probe-settled-run', 'ou_observer')).status).toBe('paused');
+  });
+}
+
+function fixture() {
+  const dataDir = realpathSync(mkdtempSync(join(tmpdir(), 'oncall-runtime-')));
+  let now = day + 40 * 60_000;
+  let currentOwner = owner;
+  let ready = true;
+  let deferredAnalysis: ReturnType<typeof heldOperation> | undefined;
+  let deferredNotification: ReturnType<typeof heldOperation> | undefined;
+  let deferredPair: ReturnType<typeof heldOperation> | undefined;
+  let notifications = 0;
+  let pairingNonce = '';
+  const refreshed: ImprovementProposal[] = [];
+  const pairOwners: string[] = [];
+  const config = {
+    enabled: true, time: '01:00', timezone: 'UTC', analyzer: { kind: 'isolated-cli' as const }, teamRole: true, skillPaths: [],
+  };
+  const bot = { larkAppId: appId, defaultOncall: { enabled: true, workingDir: dataDir, since: now }, oncallSelfImprovement: config } as BotConfig;
+  const create = () => createOncallImprovementRuntime(appId, dataDir, {
+    bot: () => bot, owner: () => currentOwner, groups: () => ['oc_fixture'], sessions: () => [], now: () => now,
+    diagnostics: (bot, draft, source, options) => oncallAuthorizationDiagnostics(bot, draft, source, {
+      ...options, readConsole: async () => undefined,
+    }),
+    credential: async () => ready
+      ? { readiness: { state: 'ready', source: 'local', checkedAt: now }, read: async () => ({ code: 0 }) }
+      : { readiness: { state: 'user_authorization_required', source: 'local', checkedAt: now, missingScopes: ['im:message:readonly'] } },
+    collect: async () => ({ coverage: { chatsRead: 1, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false },
+      evidence: [{ id: 'observed', source: 'oncall', text: 'Please repeat the reproduction step.', at: now }] }),
+    analyzer: () => ({ analyze: async () => {
+      await deferredAnalysis?.wait();
+      return JSON.stringify({ edits: [{ targetId: 'team-role', evidenceIds: ['observed'], rationale: 'Avoid repeat questions.',
+        content: 'Record the reproduction steps.' }] });
+    } }),
+    notify: async (_proposal, current) => {
+      if (!current()) throw new Error('stale');
+      const id = 'om_fixture_' + ++notifications;
+      await deferredNotification?.wait();
+      return id;
+    },
+    pair: async (recipient, nonce) => {
+      pairOwners.push(recipient);
+      pairingNonce = nonce;
+      await deferredPair?.wait();
+      return 'om_fixture_pair';
+    },
+    refreshCard: async (proposal, current) => {
+      if (current()) refreshed.push(proposal);
+    },
+  });
+  const runtime = create();
+  const store = new ImprovementStore(dataDir, appId, () => now);
+  return { dataDir, runtime, store, create, bot, config, refreshed, pairOwners,
+    setTime: (value: number) => { now = value; }, setOwner: (value: string) => { currentOwner = value; },
+    pairingNonce: () => pairingNonce, setReady: (value: boolean) => { ready = value; }, blockAnalyzer: () => deferredAnalysis = heldOperation(),
+    blockNotification: () => deferredNotification = heldOperation(), blockPair: () => deferredPair = heldOperation(),
+    dispose() {
+      runtime.stop();
+      deferredAnalysis?.complete();
+      deferredNotification?.complete();
+      deferredPair?.complete();
+      rmSync(dataDir, { recursive: true, force: true });
+    },
+  };
+}
+
+it('defers scheduling until permission is ready and claims only one run on the same day across restart', async () => {
+  const f = fixture();
+  try {
+    f.setReady(false);
+    expect((await f.runtime.check()).state).toBe('user_authorization_required');
+    f.setTime(day + 60 * 60_000);
+    await f.runtime.tick();
+    expect(f.store.read().run).toBeUndefined();
+    f.setReady(true);
+    f.setTime(day + 65 * 60_000);
+    await f.runtime.tick();
+    await vi.waitFor(() => expect(f.store.read().run?.state).toBe('done'));
+    const runId = f.store.read().run?.id;
+    await vi.waitFor(() => expect(f.store.read().proposals[0]?.notification.state).toBe('sent'));
+    f.runtime.stop();
+    const resumed = f.create();
+    await resumed.tick();
+    await vi.waitFor(() => expect(f.store.read().run?.id).toBe(runId));
+    expect(f.store.read().proposals).toHaveLength(1);
+    resumed.stop();
+  } finally { f.dispose(); }
+});
+
+it('fences a manual scan on disable/re-enable and protects a replayed manual key', async () => {
+  const f = fixture();
+  try {
+    const gate = f.blockAnalyzer();
+    const first = await f.runtime.run('fixture-manual-key');
+    expect(first.status).toBe('claimed');
+    await gate.entered;
+    expect(await f.runtime.run('fixture-manual-key')).toEqual({ status: 'duplicate', id: first.id });
+    expect((await f.runtime.run('another-manual-key')).status).toBe('busy');
+    f.config.enabled = false;
+    f.runtime.configChanged();
+    f.config.enabled = true;
+    f.runtime.configChanged();
+    gate.complete();
+    await waitForRunToSettle(f.runtime);
+    expect(f.store.read().run?.state).toBe('superseded');
+    expect(f.store.read().proposals).toHaveLength(0);
+  } finally { f.dispose(); }
+});
+
+it('discards an analyzed result when the owner changes without a reconciliation event', async () => {
+  const f = fixture();
+  try {
+    const gate = f.blockAnalyzer();
+    expect((await f.runtime.run('fixture-manual-key', owner)).status).toBe('claimed');
+    await gate.entered;
+    f.setOwner('ou_new');
+    gate.complete();
+    await waitForRunToSettle(f.runtime);
+    expect(f.store.read().run?.state).toBe('superseded');
+    expect(f.store.read().proposals).toHaveLength(0);
+  } finally { f.dispose(); }
+});
+
+it('discards analysis that returns after its deadline while the owner and claim remain valid', async () => {
+  const f = fixture();
+  const deadline = new AbortController();
+  const mocked = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal);
+  try {
+    const gate = f.blockAnalyzer();
+    expect((await f.runtime.run('fixture-manual-key', owner)).status).toBe('claimed');
+    await gate.entered;
+    deadline.abort(new DOMException('Analysis deadline elapsed', 'TimeoutError'));
+    gate.complete();
+    await waitForRunToSettle(f.runtime);
+    expect(f.store.read().run?.state).toBe('failed');
+    expect(f.store.read().proposals).toHaveLength(0);
+  } finally { mocked.mockRestore(); f.dispose(); }
+});
+
+it.each(['feature', 'Oncall mode'])('uses the next future occurrence after re-enabling %s', async pausedBy => {
+  const f = fixture();
+  try {
+    await f.runtime.check();
+    const state = pausedBy === 'feature' ? f.config : f.bot.defaultOncall!;
+    state.enabled = false;
+    f.runtime.configChanged();
+    f.setTime(day + 26 * 60 * 60_000);
+    state.enabled = true;
+    f.runtime.configChanged();
+    await f.runtime.tick();
+    await waitForRunToSettle(f.runtime);
+    expect(f.store.read().run).toBeUndefined();
+    expect(f.store.read().proposals).toHaveLength(0);
+
+    f.setTime(day + 49 * 60 * 60_000);
+    await vi.waitFor(async () => {
+      await f.runtime.tick();
+      expect(f.store.read().run?.state).toBe('done');
+    });
+    expect(f.store.read().run?.date).toBe('2026-07-16');
+  } finally { f.dispose(); }
+});
+
+it.each(['approve', 'reject'] as const)('refreshes the DM after a Dashboard %s during in-flight delivery', async decision => {
+  const f = fixture();
+  try {
+    const gate = f.blockNotification();
+    expect((await f.runtime.run('fixture-manual-key', owner)).status).toBe('claimed');
+    await gate.entered;
+    const p = f.store.read().proposals[0]!;
+    expect(p.notification).toMatchObject({ state: 'sending' });
+    expect(p.notification.messageId).toBeUndefined();
+    expect(f.runtime.decide({ id: p.id, version: p.version, owner, decision })).toBe(decision === 'approve' ? 'approved' : 'rejected');
+    f.runtime.processApplies();
+    await f.runtime.refreshCard(p.id);
+    expect(f.refreshed).toHaveLength(0);
+
+    gate.complete();
+    await vi.waitFor(() => expect(f.refreshed).toHaveLength(1));
+    expect(f.refreshed[0]).toMatchObject({
+      id: p.id, state: decision === 'approve' ? 'applied' : 'rejected',
+      notification: { state: 'sent', messageId: 'om_fixture_1' },
+    });
+  } finally { f.dispose(); }
+});
+
+it('releases a browser pairing as soon as delivery to a former owner settles', async () => {
+  const f = fixture();
+  try {
+    const gate = f.blockPair();
+    const previous = f.runtime.requestDashboardPair('old-tab');
+    await gate.entered;
+    const oldNonce = f.pairingNonce();
+    f.setOwner('ou_new');
+    gate.complete();
+    expect(await previous).toBeUndefined();
+    expect(await f.runtime.requestDashboardPair('new-tab')).toEqual(expect.any(String));
+    expect(f.pairOwners).toEqual([owner, 'ou_new']);
+    expect(f.runtime.confirmDashboardPair(owner, 'om_fixture_pair', oldNonce)).toBe(false);
+    expect(f.runtime.confirmDashboardPair('ou_new', 'om_fixture_pair', f.pairingNonce())).toBe(true);
+    expect(f.runtime.dashboardPaired('new-tab', 'ou_new')).toBe(true);
+  } finally { f.dispose(); }
+});
+
+it('confirms card and Dashboard decisions against the same durable proposal exactly once', async () => {
+  const f = fixture();
+  try {
+    expect((await f.runtime.run('fixture-manual-key', owner)).status).toBe('claimed');
+    await vi.waitFor(() => expect(f.store.read().proposals[0]?.notification.state).toBe('sent'));
+    const p = f.store.read().proposals[0]!;
+    const input = { id: p.id, version: p.version, owner, decision: 'approve' as const };
+    expect(f.runtime.decide({ ...input, owner: 'ou_other' })).toBe('invalid_proposal');
+    expect(f.runtime.decide({ ...input, card: { nonce: p.nonce, messageId: 'om_wrong' } })).toBe('invalid_proposal');
+    expect(f.runtime.decide({ ...input, card: { nonce: p.nonce, messageId: p.notification.messageId! } })).toBe('approved');
+    expect(f.runtime.decide({ ...input, decision: 'reject' })).toBe('approved');
+    f.runtime.processApplies();
+    f.runtime.processApplies();
+    expect(f.store.read().proposals[0]?.state).toBe('applied');
+    expect(readTeamRoleStrict(appId, f.dataDir).role).toBe('Record the reproduction steps.');
+    f.config.enabled = false;
+    f.runtime.configChanged();
+    expect(f.runtime.rollback(p.id, owner, p.version)).toBe(true);
+    expect(readTeamRoleStrict(appId, f.dataDir).role).toBe('');
+  } finally { f.dispose(); }
+});
+
+it('rejects old proposals and stale browser pairing after an owner change', async () => {
+  const f = fixture();
+  try {
+    await f.runtime.run('fixture-manual-key', owner);
+    await vi.waitFor(() => expect(f.store.read().proposals[0]?.notification.state).toBe('sent'));
+    const p = f.store.read().proposals[0]!;
+    expect(await f.runtime.requestDashboardPair('browser-fixture')).toEqual(expect.any(String));
+    expect(f.runtime.confirmDashboardPair(owner, 'om_wrong', f.pairingNonce())).toBe(false);
+    expect(f.runtime.confirmDashboardPair(owner, 'om_fixture_pair', f.pairingNonce())).toBe(true);
+    expect(f.runtime.dashboardPaired('browser-fixture', owner)).toBe(true);
+    expect(f.runtime.dashboardPaired('different-tab', owner)).toBe(false);
+    f.setOwner('ou_new');
+    expect(f.runtime.confirmDashboardPair(owner, 'om_fixture_pair', p.nonce)).toBe(false);
+    expect(f.runtime.dashboardPaired('browser-fixture', owner)).toBe(false);
+    expect(f.runtime.decide({ id: p.id, version: p.version, owner: 'ou_new', decision: 'approve' })).toBe('invalid_proposal');
+    expect(f.store.read().proposals[0]?.state).toBe('superseded');
+  } finally { f.dispose(); }
+});
+
+it('resumes the same claimed occurrence after shutdown and preserves the daily key', async () => {
+  const f = fixture();
+  try {
+    const gate = f.blockAnalyzer();
+    await f.runtime.check();
+    f.setTime(day + 60 * 60_000);
+    await f.runtime.tick();
+    await vi.waitFor(() => expect(f.store.read().run?.state).toBe('running'));
+    const original = f.store.read().run!;
+    f.runtime.stop();
+    gate.complete();
+    const restored = f.create();
+    try {
+      await new Promise(resolve => setTimeout(resolve, 100));
+      await restored.tick();
+      await vi.waitFor(() => expect(f.store.read().run?.state).toBe('done'));
+      expect(f.store.read().run?.id).toBe(original.id);
+      expect(f.store.read().daily[original.date]).toBe(original.id);
+      expect(f.store.read().proposals).toHaveLength(1);
+    } finally { restored.stop(); }
+  } finally { f.dispose(); }
+});
+
+it('does not suppress an unclaimed local date after a forward clock jump', () => {
+  const f = fixture();
+  try {
+    const state = f.runtime.configChanged().state;
+    const future = f.store.claim('next', '2026-07-15', state.configEpoch, day + 86400000, false);
+    f.store.transaction(row => {
+      if (row.run) row.run.state = 'done';
+      return { value: undefined };
+    });
+    expect(future.status).toBe('claimed');
+    expect(f.store.claim('today', '2026-07-14', state.configEpoch, day, false).status).toBe('claimed');
+    f.store.transaction(row => {
+      if (row.run) row.run.state = 'done';
+      return { value: undefined };
+    });
+    expect(f.store.claim('next', '2026-07-15', state.configEpoch, day + 86400000, false)).toEqual({
+      status: 'duplicate', id: future.id,
+    });
+  } finally { f.dispose(); }
+});
+
+it('checks an unsaved draft without enabling a schedule or changing stored authority', async () => {
+  const f = fixture();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = vi.fn(async () => Response.json({ code: 99991672 })) as typeof fetch;
+  try {
+    f.bot.oncallSelfImprovement = undefined;
+    f.bot.defaultOncall!.enabled = false;
+    const before = f.store.read();
+    const result = await f.runtime.checkDraft(f.config);
+    expect(result.readiness.state).toBe('ready');
+    expect(result.diagnostics.appPermissions.status).toBe('unknown');
+    expect(f.bot.oncallSelfImprovement).toBeUndefined();
+    expect(f.store.read()).toEqual(before);
+  } finally {
+    globalThis.fetch = originalFetch;
+    f.dispose();
+  }
+});
+
+it('does not start OAuth when the application lacks a required user scope', async () => {
+  const f = fixture();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = vi.fn()
+    .mockResolvedValueOnce(Response.json({ code: 0, tenant_access_token: 'token' }))
+    .mockResolvedValueOnce(Response.json({ code: 0, data: { scopes: [
+      { scope_name: 'im:message:readonly', scope_type: 'user', grant_status: 1 },
+      { scope_name: 'offline_access', scope_type: 'user', grant_status: 1 },
+    ] } }));
+  try {
+    f.setReady(false);
+    const result = await f.runtime.authorizeDraft(f.config);
+    expect(result.readiness.state).toBe('user_authorization_required');
+    expect(result.diagnostics.appPermissions.status).toBe('missing');
+    expect(result).not.toHaveProperty('authUrl');
+  } finally {
+    globalThis.fetch = originalFetch;
+    f.dispose();
+  }
+});

@@ -6,7 +6,7 @@
  *
  * Run: pnpm vitest run test/cli-setup-extra-scopes.test.ts
  */
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -20,6 +20,8 @@ const mocks = vi.hoisted(() => ({
   onReadDefaultScopeManifest: vi.fn(),
   startBotViaSupervisor: vi.fn(),
   validateCredentials: vi.fn(),
+  normalizeManagedOwnerEntries: vi.fn(),
+  resolveScannerAllowedUser: vi.fn(),
   rmwBotEntry: vi.fn(),
 }));
 const configStoreActual = vi.hoisted(() => ({ rmwBotEntry: undefined as any }));
@@ -71,7 +73,8 @@ vi.mock('../src/setup/verify-permissions.js', async importOriginal => ({
 
 vi.mock('../src/setup/owner-identity.js', async importOriginal => ({
   ...(await importOriginal<Record<string, unknown>>()),
-  normalizeManagedOwnerEntries: async (entries: string | undefined) => entries,
+  normalizeManagedOwnerEntries: mocks.normalizeManagedOwnerEntries,
+  resolveScannerAllowedUser: mocks.resolveScannerAllowedUser,
   detectUnusableOwnerEntries: async () => [],
 }));
 
@@ -81,6 +84,7 @@ vi.mock('../src/setup/cli-availability.js', async importOriginal => ({
 }));
 
 import { cmdSetupScripted } from '../src/cli.js';
+import { mutateBotsJsonAtomic } from '../src/setup/bots-store.js';
 
 const botsFile = join(homedir(), '.botmux', 'bots.json');
 const scratch = mkdtempSync(join(tmpdir(), 'botmux-cli-extra-scopes-'));
@@ -133,6 +137,7 @@ beforeEach(() => {
   });
   mocks.startBotViaSupervisor.mockReturnValue({ ok: false, reason: 'fleet_down', message: 'daemon 未在运行' });
   mocks.validateCredentials.mockResolvedValue({ ok: true });
+  mocks.normalizeManagedOwnerEntries.mockImplementation(async entries => entries);
   logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
   warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
   vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -306,6 +311,148 @@ describe('setup configure --extra-scopes-file', () => {
     expect(lastJson()).toMatchObject({ ok: false, partial: true, extraScopes: { file: extraFile, merged: true } });
     expect(readBots()[0].extraScopesFile).toBe(extraFile);
   });
+});
+
+describe('setup add across concurrent fleet changes', () => {
+  beforeEach(() => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('network disabled for concurrent setup fixtures'));
+  });
+  function addWithCredentials(appId: string, options: string[] = []) {
+    return cmdSetupScripted(['add', '--app-id', appId, '--app-secret', 'secret-new', '--allowed-users', 'a@b.com',
+      '--working-dir', scratch, '--json', ...options]);
+  }
+
+  function registerWebApp() {
+    mocks.inspectCachedFeishuOpenPlatformSession.mockResolvedValue({
+      ok: true, identity: { userId: 'u_1', tenantId: 't_1' },
+    });
+    mocks.createFeishuOpenPlatformApp.mockResolvedValue({
+      ok: true, appId: 'cli_created', appSecret: 'secret-created', brand: 'feishu',
+    });
+  }
+
+  it('can register the newly created application after an unrelated concurrent fleet edit', async () => {
+    writeBots([botEntry('cli_a')]);
+    registerWebApp();
+    mocks.validateCredentials.mockImplementationOnce(async () => {
+      mutateBotsJsonAtomic(botsFile, current => ({
+        bots: [...current.map(bot => ({ ...bot, model: 'concurrent-model' })), botEntry('cli_b')], result: undefined,
+      }));
+      return { ok: true };
+    });
+    await cmdSetupScripted(['add', '--create-app', '--allowed-users', 'a@b.com', '--working-dir', scratch, '--json']);
+    expect(mocks.createFeishuOpenPlatformApp).toHaveBeenCalledTimes(1);
+    expect(lastJson()).toMatchObject({ ok: true, appId: 'cli_created', appName: 'botmux-1', bot: { processName: 'botmux-2' } });
+    expect(mocks.automateOpenPlatformSetup.mock.calls[0][0].appId).toBe('cli_created');
+    expect(readBots().map(bot => bot.larkAppId)).toEqual(['cli_a', 'cli_b', 'cli_created']);
+    expect(readBots()[0].model).toBe('concurrent-model');
+  });
+
+  it('keeps both independent additions whose credential checks overlapped', async () => {
+    writeBots([]);
+    // Enter the second command after the first has read its snapshot and
+    // reached credential validation, before allowing its commit to proceed.
+    mocks.validateCredentials.mockImplementationOnce(async () => {
+      await addWithCredentials('cli_second');
+      return { ok: true };
+    });
+    await addWithCredentials('cli_first');
+    expect(mocks.validateCredentials).toHaveBeenCalledTimes(2);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    const rows = readBots();
+    expect(rows.map(bot => bot.larkAppId).sort()).toEqual(['cli_first', 'cli_second']);
+    const receipts = logSpy.mock.calls.map(args => String(args[0])).filter(line => line.startsWith('{')).map(line => JSON.parse(line));
+    expect(receipts).toHaveLength(2);
+    for (const receipt of receipts) {
+      expect(receipt).toMatchObject({ ok: true, bot: { processName: `botmux-${rows.findIndex(row => row.larkAppId === receipt.appId)}` } });
+    }
+    expect(mocks.createFeishuOpenPlatformApp).not.toHaveBeenCalled();
+  });
+
+  it.each(['app ID', 'process name'])('retains the winning concurrent %s and returns a recoverable refusal', async collision => {
+    writeBots([botEntry('cli_a')]);
+    registerWebApp();
+    const winner = botEntry(collision === 'app ID' ? 'cli_created' : 'cli_winner', { name: 'shared-process', model: 'winner' });
+    mocks.validateCredentials.mockImplementationOnce(async () => {
+      mutateBotsJsonAtomic(botsFile, current => ({ bots: [...current, winner], result: undefined }));
+      return { ok: true };
+    });
+    await cmdSetupScripted(['add', '--create-app', '--name', 'shared-process', '--allowed-users', 'a@b.com', '--working-dir', scratch, '--json']);
+    expect(lastJson()).toMatchObject({ ok: false, partial: true, appId: 'cli_created' });
+    expect(lastJson().error).toContain(collision === 'app ID' ? 'AppID cli_created' : '进程名');
+    expect(lastJson().continueCommand).toContain('--app-id cli_created');
+    expect(readBots()).toEqual([botEntry('cli_a'), winner]);
+    expect(mocks.createFeishuOpenPlatformApp).toHaveBeenCalledTimes(1);
+    expect(mocks.automateOpenPlatformSetup).not.toHaveBeenCalled();
+  });
+
+  it.each(['malformed', 'invalid entry', 'removed'])('does not replace a %s registry and can continue with the already-created credentials', async state => {
+    writeBots([botEntry('cli_a')]);
+    registerWebApp();
+    mocks.validateCredentials.mockImplementationOnce(async () => {
+      if (state === 'malformed') writeFileSync(botsFile, '{"incomplete"');
+      else if (state === 'invalid entry') writeFileSync(botsFile, '[{"note":"incomplete entry"}]');
+      else rmSync(botsFile);
+      return { ok: true };
+    });
+    await cmdSetupScripted(['add', '--create-app', '--allowed-users', 'a@b.com', '--working-dir', scratch, '--json']);
+    expect(lastJson()).toMatchObject({ ok: false, partial: true, appId: 'cli_created' });
+    expect(lastJson().continueCommand).toContain('--app-id cli_created');
+    if (state === 'malformed') expect(readFileSync(botsFile, 'utf8')).toBe('{"incomplete"');
+    else if (state === 'invalid entry') expect(readFileSync(botsFile, 'utf8')).toBe('[{"note":"incomplete entry"}]');
+    else expect(existsSync(botsFile)).toBe(false);
+    writeBots([botEntry('cli_a')]);
+    await addWithCredentials('cli_created');
+    expect(lastJson()).toMatchObject({ ok: true, appId: 'cli_created' });
+    expect(readBots().map(bot => bot.larkAppId)).toEqual(['cli_a', 'cli_created']);
+    expect(mocks.createFeishuOpenPlatformApp).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['clone', 'source owner'])('preserves the snapshot check for an addition based on the %s', async source => {
+    const original = botEntry('cli_source');
+    writeBots([original]);
+    registerWebApp();
+    const owner = await vi.importActual<typeof import('../src/setup/owner-identity.js')>('../src/setup/owner-identity.js');
+    mocks.normalizeManagedOwnerEntries.mockImplementation(owner.normalizeManagedOwnerEntries);
+    mocks.resolveScannerAllowedUser.mockResolvedValue('on_stable');
+    vi.stubEnv('BOTMUX_LARK_APP_ID', 'cli_source');
+    vi.stubEnv('BOTMUX_OWNER_OPEN_ID', 'ou_owner');
+    try {
+      mocks.validateCredentials.mockImplementationOnce(async () => {
+        mutateBotsJsonAtomic(botsFile, current => ({ bots: current.map(bot => ({ ...bot, model: 'updated-source' })), result: undefined }));
+        return { ok: true };
+      });
+      const allowed = source === 'source owner' ? 'ou_owner' : 'a@b.com';
+      await cmdSetupScripted(['add', '--create-app', '--allowed-users', allowed, '--working-dir', scratch, '--json'],
+        source === 'clone' ? original : undefined);
+      expect(mocks.resolveScannerAllowedUser).toHaveBeenCalledTimes(source === 'source owner' ? 1 : 0);
+      expect(lastJson()).toMatchObject({ ok: false, partial: true, appId: 'cli_created' });
+      expect(readBots()).toEqual([{ ...original, model: 'updated-source' }]);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it('leaves a pending legacy migration to the operator when another registry has been created', async () => {
+    writeBots([]);
+    rmSync(botsFile);
+    const legacyPath = join(homedir(), '.botmux', '.env');
+    const prior = existsSync(legacyPath) ? readFileSync(legacyPath) : null;
+    const legacy = 'LARK_APP_ID=cli_legacy\nLARK_APP_SECRET=test-legacy\n';
+    writeFileSync(legacyPath, legacy);
+    try {
+      mocks.validateCredentials.mockImplementationOnce(async () => {
+        mutateBotsJsonAtomic(botsFile, current => ({ bots: [...current, botEntry('cli_other')], result: undefined }));
+        return { ok: true };
+      });
+      await addWithCredentials('cli_new');
+      expect(lastJson().ok).toBe(false);
+      expect(readBots()).toEqual([botEntry('cli_other')]);
+      expect(readFileSync(legacyPath, 'utf8')).toBe(legacy);
+    } finally {
+      if (prior) writeFileSync(legacyPath, prior);
+      else rmSync(legacyPath, { force: true });
+    }
+  });
+
 });
 
 describe('setup add --extra-scopes-file', () => {
@@ -602,6 +749,10 @@ describe('setup add --extra-scopes-file', () => {
 
   it('add --json 将暂缓记录落盘失败返回为结构化 partial failure 且不重复创建应用', async () => {
     writeBots([]);
+    mocks.validateCredentials.mockImplementationOnce(async () => {
+      mutateBotsJsonAtomic(botsFile, current => ({ bots: [...current, botEntry('cli_other')], result: undefined }));
+      return { ok: true };
+    });
     mocks.automateOpenPlatformSetup.mockResolvedValue({
       ok: true,
       sessionSource: 'botmux_cache',
@@ -629,6 +780,7 @@ describe('setup add --extra-scopes-file', () => {
       partial: true,
       action: 'add',
       appId: 'cli_add_persist_failure',
+      bot: { processName: 'botmux-1' },
       next: 'botmux setup configure cli_add_persist_failure',
     });
     expect(out.openPlatform.approvalDeferredPersistWarning).toContain('forced_disk_full');
@@ -705,5 +857,85 @@ describe('setup add --extra-scopes-file', () => {
       appId: 'cli_cfg_optout',
       autoAvoidApproval: false,
     }));
+  });
+});
+
+describe('setup configure 手动步骤写出的权限 JSON', () => {
+  // 两个品牌的清单内容不同，必须各写各的文件；飞书沿用历史路径。
+  const scopeFile = (brand: 'feishu' | 'lark'): string =>
+    join(homedir(), '.botmux', brand === 'lark' ? 'lark-scopes.lark.json' : 'lark-scopes.json');
+  const readScopes = (brand: 'feishu' | 'lark'): { tenant: string[]; user: string[] } =>
+    JSON.parse(readFileSync(scopeFile(brand), 'utf8')).scopes;
+
+  it('Lark 机器人：去掉 Lark 批量导入不接受的权限项，其余照常', async () => {
+    writeBots([botEntry('cli_a', { brand: 'lark' })]);
+    mocks.automateOpenPlatformSetup.mockResolvedValue({ ok: false, reason: 'unsupported_brand', message: 'lark' });
+
+    await cmdSetupScripted(['configure', 'cli_a']);
+
+    const scopes = readScopes('lark');
+    expect(scopes.tenant).not.toContain('vc:meeting.bot.realtime:write');
+    expect(scopes.user).not.toContain('im:message.urgent.status:write');
+    expect(scopes.tenant).toContain('im:message:send_as_bot');
+    expect(scopes.tenant).toHaveLength(210);
+    expect(scopes.user).toHaveLength(173);
+  });
+
+  it('飞书机器人：清单保持完整并写历史路径', async () => {
+    writeBots([botEntry('cli_a')]);
+    mocks.automateOpenPlatformSetup.mockResolvedValue({ ok: false, reason: 'event_verification_failed', message: 'feishu' });
+
+    await cmdSetupScripted(['configure', 'cli_a']);
+
+    const scopes = readScopes('feishu');
+    expect(scopes.tenant).toContain('vc:meeting.bot.realtime:write');
+    expect(scopes.user).toContain('im:message.urgent.status:write');
+    expect(scopes.tenant).toHaveLength(225);
+    expect(scopes.user).toHaveLength(183);
+  });
+
+  it('混合品牌顺序 setup（Lark → 飞书 → Lark）：两个品牌文件互不覆盖', async () => {
+    writeBots([botEntry('cli_lark', { brand: 'lark' }), botEntry('cli_feishu')]);
+    mocks.automateOpenPlatformSetup.mockResolvedValue({ ok: false, reason: 'automation_unavailable', message: 'seq' });
+
+    await cmdSetupScripted(['configure', 'cli_lark']);
+    expect(readScopes('lark').tenant).toHaveLength(210);
+    expect(readScopes('lark').user).toHaveLength(173);
+
+    await cmdSetupScripted(['configure', 'cli_feishu']);
+    expect(readScopes('feishu').tenant).toHaveLength(225);
+    expect(readScopes('feishu').user).toHaveLength(183);
+    // Lark 文件不能被随后的飞书 setup 覆盖回全量清单。
+    expect(readScopes('lark').tenant).toHaveLength(210);
+    expect(readScopes('lark').user).toHaveLength(173);
+    expect(readScopes('lark').tenant).not.toContain('vc:meeting.bot.realtime:write');
+
+    await cmdSetupScripted(['configure', 'cli_lark']);
+    expect(readScopes('lark').tenant).toHaveLength(210);
+    expect(readScopes('lark').user).toHaveLength(173);
+    expect(readScopes('feishu').tenant).toHaveLength(225);
+    expect(readScopes('feishu').user).toHaveLength(183);
+    expect(readScopes('feishu').tenant).toContain('vc:meeting.bot.realtime:write');
+  });
+
+  it('混合品牌顺序 setup（飞书 → Lark → 飞书）：反向顺序同样隔离', async () => {
+    writeBots([botEntry('cli_feishu'), botEntry('cli_lark', { brand: 'lark' })]);
+    mocks.automateOpenPlatformSetup.mockResolvedValue({ ok: false, reason: 'automation_unavailable', message: 'seq-rev' });
+
+    await cmdSetupScripted(['configure', 'cli_feishu']);
+    expect(readScopes('feishu').tenant).toHaveLength(225);
+
+    await cmdSetupScripted(['configure', 'cli_lark']);
+    expect(readScopes('lark').tenant).toHaveLength(210);
+    expect(readScopes('lark').user).toHaveLength(173);
+    // 飞书历史路径不能被随后的 Lark setup 覆盖成过滤版。
+    expect(readScopes('feishu').tenant).toHaveLength(225);
+    expect(readScopes('feishu').user).toHaveLength(183);
+    expect(readScopes('feishu').tenant).toContain('vc:meeting.bot.realtime:write');
+
+    await cmdSetupScripted(['configure', 'cli_feishu']);
+    expect(readScopes('feishu').tenant).toHaveLength(225);
+    expect(readScopes('lark').tenant).toHaveLength(210);
+    expect(readScopes('lark').tenant).not.toContain('im:message.urgent.status:write');
   });
 });

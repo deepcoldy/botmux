@@ -276,7 +276,7 @@ export function botAvatarUrlFor(name?: string, larkAppId?: string): string | und
  *  headless 的 local_ 身份）返回 null，避免拼出无效地址。 */
 export function larkConsoleUrl(larkAppId?: string, brand?: string): string | null {
   return larkAppId && larkAppId.startsWith('cli_')
-    ? `${larkHosts(normalizeBrand(brand)).openApi}/app/${encodeURIComponent(larkAppId)}`
+    ? `${larkHosts(normalizeBrand(brand)).console}/app/${encodeURIComponent(larkAppId)}`
     : null;
 }
 

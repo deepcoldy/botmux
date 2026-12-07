@@ -5,13 +5,14 @@
  *
  * Run: pnpm vitest run test/bot-config-store.test.ts
  */
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { limitModelOptions } from '../src/core/model-value-pattern.js';
 import { validateCodexServiceTier } from '../src/services/codex-service-tier-catalog.js';
 import { resolveEffectiveFeedbackPolicy, type FeedbackPolicyLayer } from '../src/services/feedback-policy-resolver.js';
+import { claudeConfigIdentity } from '../src/adapters/cli/claude-model-catalog.js';
 
 vi.mock('../src/services/codex-service-tier-catalog.js', () => ({
   validateCodexServiceTier: vi.fn(async () => ({ ok: true })),
@@ -153,6 +154,53 @@ describe('bot-config store', () => {
     return { registry, store, pinStreamingCardChange, sessionGroups, awaySummaryFocusRevocation };
   }
 
+  it('validates and hot-switches a per-Bot OpenAPI origin on save and unset', async () => {
+    const { registry, store } = await loaded();
+    const switchDomain = vi.fn(() => true);
+    registry.registerLarkDomainConnection('app_default', { switchDomain });
+    switchDomain.mockClear();
+    const spec = store.findConfigField('openApiBaseUrl')!;
+
+    expect(await store.applyConfigField('app_default', spec, 'https://open-api.example.com/path'))
+      .toMatchObject({ ok: false, reason: 'invalid_open_api_base_url' });
+    expect(readConfig().openApiBaseUrl).toBeUndefined();
+    expect(switchDomain).not.toHaveBeenCalled();
+
+    expect(await store.applyConfigField('app_default', spec, 'https://open-api.example.com/')).toMatchObject({ ok: true });
+    expect(readConfig().openApiBaseUrl).toBe('https://open-api.example.com');
+    expect(switchDomain).toHaveBeenLastCalledWith('https://open-api.example.com');
+
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
+    expect(readConfig().openApiBaseUrl).toBeUndefined();
+    expect(switchDomain).toHaveBeenLastCalledWith('https://open.feishu.cn');
+  });
+
+  it('rejects persisting clientAssertion + custom OpenAPI base before disk, memory or client change', async () => {
+    // R15（Kimi R14 review 6195803998）：/botconfig 写入必须在 rmwBotEntry
+    // 落盘前按候选 effective origin 拒绝组合；走真实 store，断言失败且
+    // 磁盘 bots.json / 内存 config / 已注册 Client 三者均不变。
+    const { registry, store } = await loaded({
+      larkAppSecret: '',
+      clientAssertion: { command: 'printf', args: ['assertion-token'] },
+    });
+    const appId = 'app_default';
+    const clientBefore = registry.getBot(appId).client;
+    const spec = store.findConfigField('openApiBaseUrl')!;
+
+    const result = await store.applyConfigField(appId, spec, 'https://open-api.example.com');
+
+    expect(result).toMatchObject({ ok: false });
+    const reason = String((result as { reason?: string }).reason ?? '');
+    expect(reason).toContain('client_assertion_custom_base_unsupported');
+    expect(reason).toContain('clientAssertion');
+    // 磁盘未写入自定义基址。
+    expect(readConfig().openApiBaseUrl).toBeUndefined();
+    // 内存 config 未同步。
+    expect(registry.getBot(appId).config.openApiBaseUrl).toBeUndefined();
+    // 落盘前拒绝 → 不触发 refresh，Client 实例保持不变。
+    expect(registry.getBot(appId).client).toBe(clientBefore);
+  });
+
   it('rechecks a card model pick against the persisted custom-only list', async () => {
     const { registry, store } = await loaded({ model: 'opus' });
     const model = store.findConfigField('model')!;
@@ -168,6 +216,201 @@ describe('bot-config store', () => {
     expect(readConfig().model).toBe('gateway/model');
     expect(await store.applyConfigField('app_default', model, null, picker)).toMatchObject({ ok: true });
     expect(readConfig().model).toBeUndefined();
+  });
+
+  it('rejects a default-model card write whose cliConfigDir generation changed under the write lock', async () => {
+    const { store } = await loaded({ model: 'opus', cliConfigDir: '/profiles/b' });
+    const model = store.findConfigField('model')!;
+
+    const stale = await store.applyConfigField('app_default', model, 'a-only-model', {
+      selectionKey: 'claude-code',
+      cliConfigDir: '/profiles/a',
+      requirePickerModelChoice: true,
+    });
+    expect(stale).toMatchObject({ ok: false, reason: 'config_selection_changed' });
+    expect(readConfig().model).toBe('opus');
+
+    const current = await store.applyConfigField('app_default', model, 'b-model', {
+      selectionKey: 'claude-code',
+      cliConfigDir: '/profiles/b',
+      requirePickerModelChoice: true,
+    });
+    expect(current).toMatchObject({ ok: true });
+    expect(readConfig().model).toBe('b-model');
+  });
+
+  it('normalizes a trailing-slash persisted cliConfigDir before the write-lock generation compare', async () => {
+    const { store } = await loaded({ model: 'opus', cliConfigDir: '/profiles/team/' });
+    const model = store.findConfigField('model')!;
+    // 卡片携带 registry 归一化后的无尾斜杠路径；锁内原始 entry 带尾斜杠。
+    const r = await store.applyConfigField('app_default', model, 'team-model', {
+      selectionKey: 'claude-code',
+      cliConfigDir: '/profiles/team',
+      requirePickerModelChoice: true,
+    });
+    expect(r).toMatchObject({ ok: true });
+    expect(readConfig().model).toBe('team-model');
+  });
+
+  it('does not apply the cliConfigDir generation gate to CLIs that do not support config dir', async () => {
+    const { store } = await loaded({ cliId: 'codex', model: 'opus' });
+    const model = store.findConfigField('model')!;
+    const r = await store.applyConfigField('app_default', model, 'gpt-5', {
+      selectionKey: 'codex',
+      cliConfigDir: '/profiles/whatever',
+      requirePickerModelChoice: true,
+    });
+    expect(r).toMatchObject({ ok: true });
+    expect(readConfig().model).toBe('gpt-5');
+  });
+
+  it('R13: 写锁内按当前 replace 严格目录拒绝名单外模型（旧卡绕过），名单内放行', async () => {
+    const { store } = await loaded({ model: 'opus', cliConfigDir: '/profiles/replace' });
+    const model = store.findConfigField('model')!;
+    const precondition = {
+      selectionKey: 'claude-code',
+      cliConfigDir: '/profiles/replace',
+      requirePickerModelChoice: true,
+      strictPickerModels: ['custom-model'],
+    };
+
+    const stale = await store.applyConfigField('app_default', model, 'opus', precondition);
+    expect(stale).toMatchObject({ ok: false, reason: 'config_selection_changed' });
+    expect(readConfig().model).toBe('opus');
+
+    const accepted = await store.applyConfigField('app_default', model, 'custom-model', precondition);
+    expect(accepted).toMatchObject({ ok: true });
+    expect(readConfig().model).toBe('custom-model');
+  });
+
+  it('R13: 严格目录前置条件下清除模型（null）仍放行', async () => {
+    const { store } = await loaded({ model: 'custom-model' });
+    const model = store.findConfigField('model')!;
+    const r = await store.applyConfigField('app_default', model, null, {
+      selectionKey: 'claude-code',
+      requirePickerModelChoice: true,
+      strictPickerModels: ['custom-model'],
+    });
+    expect(r).toMatchObject({ ok: true });
+    expect(readConfig().model).toBeUndefined();
+  });
+
+  it('R16: 严格名单 + settings 代际身份一致才放行；点击后 replace A→B 身份翻转则拒绝', async () => {
+    const { store } = await loaded({ model: 'opus', cliConfigDir: '/profiles/replace' });
+    const model = store.findConfigField('model')!;
+    // 与锁内重读使用同一函数、同一进程环境与目录 → 身份逐字一致（目录不存在时为 :absent 指纹）。
+    const currentIdentity = claudeConfigIdentity(process.env, '/profiles/replace');
+    const precondition = {
+      selectionKey: 'claude-code',
+      cliConfigDir: '/profiles/replace',
+      requirePickerModelChoice: true,
+      strictPickerModels: ['custom-model'],
+    };
+
+    const accepted = await store.applyConfigField('app_default', model, 'custom-model', {
+      ...precondition,
+      strictConfigIdentity: currentIdentity,
+    });
+    expect(accepted).toMatchObject({ ok: true });
+    expect(readConfig().model).toBe('custom-model');
+
+    // 名单仍包含该值，但点击后 settings 代际已从 A 翻到 B（旧身份失效）→ 拒绝落盘。
+    const staleGeneration = await store.applyConfigField('app_default', model, 'custom-model', {
+      ...precondition,
+      strictConfigIdentity: 'replace-generation-A-old-fingerprint',
+    });
+    expect(staleGeneration).toMatchObject({ ok: false, reason: 'config_selection_changed' });
+    // 第二次写入被拒，持久值保持第一次成功写入的 custom-model。
+    expect(readConfig().model).toBe('custom-model');
+  });
+
+  it('R18: 锁内从 fresh entry 重读 replace 名单；无 strict 前置的 append 旧卡在翻转后也被拒', async () => {
+    const profileDir = mkdtempSync(join(tmpdir(), 'botmux-r18-profile-'));
+    writeFileSync(join(profileDir, 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'custom-model' }] },
+    }));
+    // 评审 shell 可能继承 relay 的 ANTHROPIC_BASE_URL/BOTMUX_SANDBOX，会改变
+    // probe 上下文的 override/canProbe 判定；本用例显式隔离这些环境变量。
+    const saved = {
+      base: process.env.ANTHROPIC_BASE_URL,
+      token: process.env.ANTHROPIC_AUTH_TOKEN,
+      sandbox: process.env.BOTMUX_SANDBOX,
+    };
+    delete process.env.ANTHROPIC_BASE_URL;
+    delete process.env.ANTHROPIC_AUTH_TOKEN;
+    delete process.env.BOTMUX_SANDBOX;
+    try {
+      const { store } = await loaded({ model: 'opus', cliConfigDir: profileDir });
+      const model = store.findConfigField('model')!;
+      // 模拟 append 时期渲染的旧卡：不带任何 strict 前置条件。
+      const stale = await store.applyConfigField('app_default', model, 'opus', {
+        selectionKey: 'claude-code',
+        requirePickerModelChoice: true,
+        actorOpenId: 'ou_owner',
+      });
+      expect(stale).toMatchObject({ ok: false, reason: 'config_selection_changed' });
+      expect(readConfig().model).toBe('opus');
+
+      const accepted = await store.applyConfigField('app_default', model, 'custom-model', {
+        selectionKey: 'claude-code',
+        requirePickerModelChoice: true,
+        actorOpenId: 'ou_owner',
+      });
+      expect(accepted).toMatchObject({ ok: true });
+      expect(readConfig().model).toBe('custom-model');
+    } finally {
+      if (saved.base !== undefined) process.env.ANTHROPIC_BASE_URL = saved.base;
+      else delete process.env.ANTHROPIC_BASE_URL;
+      if (saved.token !== undefined) process.env.ANTHROPIC_AUTH_TOKEN = saved.token;
+      else delete process.env.ANTHROPIC_AUTH_TOKEN;
+      if (saved.sandbox !== undefined) process.env.BOTMUX_SANDBOX = saved.sandbox;
+      else delete process.env.BOTMUX_SANDBOX;
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it('R19: customModelsOnly 独占时锁内 fresh settings replace 复核让位，Bot custom 名单内值放行', async () => {
+    const profileDir = mkdtempSync(join(tmpdir(), 'botmux-r19-profile-'));
+    // settings replace 名单与 Bot custom 名单冲突（Kimi R19 复现形态）。
+    writeFileSync(join(profileDir, 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'settings-model' }] },
+    }));
+    const saved = {
+      base: process.env.ANTHROPIC_BASE_URL,
+      token: process.env.ANTHROPIC_AUTH_TOKEN,
+      sandbox: process.env.BOTMUX_SANDBOX,
+    };
+    delete process.env.ANTHROPIC_BASE_URL;
+    delete process.env.ANTHROPIC_AUTH_TOKEN;
+    delete process.env.BOTMUX_SANDBOX;
+    try {
+      const { store } = await loaded({
+        model: 'opus',
+        cliConfigDir: profileDir,
+        customModelsOnly: true,
+        customModels: ['team-model'],
+        allowedUsers: ['ou_owner'],
+      });
+      const model = store.findConfigField('model')!;
+      // 卡片前置带 cliConfigDir 代际；custom-only 校验应放行 team-model，
+      // 且 fresh settings replace 块因 customModelsOnly 门控不得拒绝。
+      const r = await store.applyConfigField('app_default', model, 'team-model', {
+        selectionKey: 'claude-code',
+        cliConfigDir: profileDir,
+        requirePickerModelChoice: true,
+        actorOpenId: 'ou_owner',
+      });
+      expect(r).toMatchObject({ ok: true });
+      expect(readConfig().model).toBe('team-model');
+    } finally {
+      if (saved.base !== undefined) process.env.ANTHROPIC_BASE_URL = saved.base;
+      else delete process.env.ANTHROPIC_BASE_URL;
+      if (saved.token !== undefined) process.env.ANTHROPIC_AUTH_TOKEN = saved.token;
+      else delete process.env.ANTHROPIC_AUTH_TOKEN;
+      if (saved.sandbox !== undefined) process.env.BOTMUX_SANDBOX = saved.sandbox;
+      else delete process.env.BOTMUX_SANDBOX;
+      rmSync(profileDir, { recursive: true, force: true });
+    }
   });
 
   it('keeps visible /botconfig choices eligible when the backend does not use the custom list', async () => {
@@ -535,6 +778,29 @@ describe('bot-config store', () => {
     expect(effectiveReplyDelivery('app_default', cliId)).toBe('transcript');
   });
 
+  it('saves an unrelated field while preserving an unrecognized model/effort pair on disk', async () => {
+    const model = 'grok-uncatalogued';
+    const { registry, store } = await loaded({ cliId: 'grok', model, reasoningEffort: 'xhigh' });
+    const registered = registry.getBot('app_default').config;
+    expect(registered.reasoningEffort).toBeUndefined();
+
+    const field = store.findConfigField('promptInjection')!;
+    expect(await store.applyConfigField('app_default', field, 'none')).toMatchObject({ ok: true });
+    expect(readConfig()).toMatchObject({ cliId: 'grok', model, reasoningEffort: 'xhigh', promptInjection: 'none' });
+    expect(registered.promptInjection).toBe('none');
+    expect(registered.reasoningEffort).toBeUndefined();
+    expect(registry.loadBotConfigs()[0]!.reasoningEffort).toBeUndefined();
+
+    const persisted = readFileSync(configPath, 'utf8');
+    expect(await store.applyConfigField('app_default', store.findConfigField('reasoningEffort')!, 'xhigh'))
+      .toMatchObject({ ok: false, reason: 'reasoning_effort_not_supported_by_model' });
+    expect(await store.applyConfigField('app_default', store.findConfigField('model')!, 'another-uncatalogued-model'))
+      .toMatchObject({ ok: false, reason: 'reasoning_effort_not_supported_by_model' });
+    expect(readFileSync(configPath, 'utf8')).toBe(persisted);
+    expect(registered.model).toBe(model);
+    expect(registered.reasoningEffort).toBeUndefined();
+  });
+
   it.each(['grok-4.7', 'grok-4.7-build-fast'])('toggles zero injection without dropping %s xhigh', async model => {
     const { registry, store } = await loaded({ cliId: 'grok', model, reasoningEffort: 'xhigh', replyDelivery: 'send', backendType: 'tmux' });
     const zero = store.findConfigField('promptInjection')!;
@@ -712,6 +978,9 @@ describe('bot-config store', () => {
     expect(keys).toContain('showReplyTiming');
     expect(keys).toContain('cardActionAckTimeoutMs');
     expect(keys).toContain('herdr');
+    // Executable sessionTag paths and their switch are Dashboard/bots.json only.
+    expect(keys).not.toContain('sessionTag');
+    expect(store.findConfigField('sessionTag')).toBeUndefined();
   });
 
   it('strictly normalizes the herdr JSON field and clears an empty block', async () => {
@@ -964,6 +1233,26 @@ describe('bot-config store', () => {
     expect(cleared).toMatchObject({ ok: true });
     expect(registry.getBot('app_default').config.noProgressNotify).toBeUndefined();
     expect(readConfig().noProgressNotify).toBeUndefined();
+  });
+
+  it('stores a per-bot executionConcurrency override, cold-loads it and rejects invalid limits', async () => {
+    const { store, registry } = await loaded();
+    const spec = store.findConfigField('executionConcurrency')!;
+    expect(spec).toMatchObject({ kind: 'json', effect: 'immediate', clearable: true });
+    const value = { enabled: true, defaultPerInitiator: 2, totalPerBot: 3,
+      perInitiator: { ou_capacity: 1, ou_unlimited: 'unlimited' as const }, maxQueuedSessions: 10 };
+    const parsed = store.coerceConfigValue(spec, JSON.stringify(value));
+    expect(parsed).toEqual({ ok: true, value });
+    if (!parsed.ok) throw new Error(parsed.reason);
+    expect(await store.applyConfigField('app_default', spec, parsed.value)).toMatchObject({ ok: true });
+    expect(registry.getBot('app_default').config.executionConcurrency).toEqual(value);
+    expect(readConfig().executionConcurrency).toEqual(value);
+    const cold = await freshModules();
+    cold.registry.loadBotConfigs().forEach((config: any) => cold.registry.registerBot(config));
+    expect(cold.registry.getBot('app_default').config.executionConcurrency).toEqual(value);
+    expect(store.coerceConfigValue(spec, JSON.stringify({ enabled: true, totalPerBot: -1 })).ok).toBe(false);
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
+    expect(readConfig().executionConcurrency).toBeUndefined();
   });
 
   it('stores a per-bot providerRecovery override, survives a reload, rejects bad values and unsets', async () => {
@@ -1744,6 +2033,62 @@ describe('bot-config store', () => {
     expect(registry.getBot('app_default').config.pinStreamingCard).toBeUndefined();
   });
 
+  it.each(['claudeEffortApplyNow', 'claudeAdvisorButton'] as const)('%s is an immediate default-off switch; only on is written', async (key) => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField(key)!;
+
+    const on = await store.applyConfigField('app_default', spec, true);
+    expect(on).toMatchObject({ ok: true, oldText: 'off', newText: 'on' });
+    expect(readConfig()[key]).toBe(true);
+    expect(registry.getBot('app_default').config[key]).toBe(true);
+
+    const off = await store.applyConfigField('app_default', spec, false);
+    expect(off).toMatchObject({ ok: true, oldText: 'on', newText: 'off' });
+    expect(readConfig()[key]).toBeUndefined();
+    expect(registry.getBot('app_default').config[key]).toBeUndefined();
+  });
+
+  it('claudeAdvisorButtonModel: /botconfig takes one model name and clears back to the default', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('claudeAdvisorButtonModel')!;
+    for (const bad of ['fable; /clear', 'fable opus', '/advisor', 'x'.repeat(65)]) {
+      expect(store.coerceConfigValue(spec, bad)).toMatchObject({ ok: false, reason: 'invalid_claude_advisor_button_model' });
+    }
+    const good = store.coerceConfigValue(spec, ' fable ');
+    expect(good).toEqual({ ok: true, value: 'fable' });
+
+    const set = await store.applyConfigField('app_default', spec, (good as { value: unknown }).value);
+    expect(set.ok).toBe(true);
+    expect(readConfig().claudeAdvisorButtonModel).toBe('fable');
+    expect(registry.getBot('app_default').config.claudeAdvisorButtonModel).toBe('fable');
+
+    const cleared = await store.applyConfigField('app_default', spec, null);
+    expect(cleared.ok).toBe(true);
+    expect(readConfig().claudeAdvisorButtonModel).toBeUndefined();
+    expect(registry.getBot('app_default').config.claudeAdvisorButtonModel).toBeUndefined();
+  });
+
+  it('streamingCardCommandButtons: /botconfig refuses a bad list and writes a good one to disk and the live bot', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('streamingCardCommandButtons')!;
+    const advisor = [{ label: '🧠 Advisor', command: '/advisor fable' }];
+    expect(store.coerceConfigValue(spec, JSON.stringify([...advisor, { label: 'x', command: 'rm -rf /' }])).ok).toBe(false);
+    expect(store.coerceConfigValue(spec, JSON.stringify([{ label: 'x', command: '/clear\u001b[2J' }])).ok).toBe(false);
+    expect(store.coerceConfigValue(spec, '[]').ok).toBe(false);
+    const good = store.coerceConfigValue(spec, JSON.stringify([{ label: ' 🧠 Advisor ', command: '/advisor fable' }]));
+    expect(good).toEqual({ ok: true, value: advisor });
+
+    const set = await store.applyConfigField('app_default', spec, (good as { value: unknown }).value);
+    expect(set.ok).toBe(true);
+    expect(readConfig().streamingCardCommandButtons).toEqual(advisor);
+    expect(registry.getBot('app_default').config.streamingCardCommandButtons).toEqual(advisor);
+
+    const cleared = await store.applyConfigField('app_default', spec, null);
+    expect(cleared.ok).toBe(true);
+    expect(readConfig().streamingCardCommandButtons).toBeUndefined();
+    expect(registry.getBot('app_default').config.streamingCardCommandButtons).toBeUndefined();
+  });
+
   it('notifies pinStreamingCard changes only after disk and live memory are synchronized', async () => {
     const { registry, store, pinStreamingCardChange } = await loaded();
     const spec = store.findConfigField('PINSTREAMINGCARD')!;
@@ -2453,6 +2798,31 @@ describe('bot-config store', () => {
     expect(registry.getBot('app_default').config.customPassthroughCommands).toBeUndefined();
   });
 
+  it('stringList (disabledPassthroughCommands) coerces, persists immediately, and clears on empty', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('disabledPassthroughCommands')!;
+    expect(spec.kind).toBe('stringList');
+    expect(spec.effect).toBe('immediate');
+    expect(store.coerceConfigValue(spec, 'Usage, /DIFF /usage /status /b@d /foo:bar'))
+      .toEqual({ ok: true, value: ['/usage', '/diff', '/foo:bar'] });
+    expect(store.coerceConfigValue(spec, '/status /!bad')).toEqual({ ok: false, reason: 'empty' });
+
+    const r1 = await store.applyConfigField('app_default', spec, ['/usage', '/diff']);
+    expect(r1.ok).toBe(true);
+    if (r1.ok) {
+      expect(r1.oldText).toBe('∅');
+      expect(r1.newText).toBe('/usage, /diff');
+      expect(r1.effect).toBe('immediate');
+    }
+    expect(readConfig().disabledPassthroughCommands).toEqual(['/usage', '/diff']);
+    expect(registry.getBot('app_default').config.disabledPassthroughCommands).toEqual(['/usage', '/diff']);
+
+    const r2 = await store.applyConfigField('app_default', spec, []);
+    expect(r2.ok).toBe(true);
+    expect(readConfig().disabledPassthroughCommands).toBeUndefined();
+    expect(registry.getBot('app_default').config.disabledPassthroughCommands).toBeUndefined();
+  });
+
   it('getConfigCardData surfaces customPassthroughCommands as a space-joined string', async () => {
     const { store } = await loaded({ customPassthroughCommands: ['/goal', '/export'] });
     expect(store.getConfigCardData('app_default')?.customPassthroughCommands).toBe('/goal /export');
@@ -3044,6 +3414,79 @@ describe('bot-config store', () => {
     expect(coerced.ok).toBe(false);
     expect(readConfig().idleSpinSuspend).toBeUndefined();
     expect(readConfig().maxLiveWorkers).toBe(12);
+  });
+  it('R22: CLI 切回 Claude 时保留的旧 model 也要过当前 replace 名单', async () => {
+    const profileDir = mkdtempSync(join(tmpdir(), 'botmux-r22-cli-switch-'));
+    writeFileSync(join(profileDir, 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'custom-model' }] },
+    }));
+    const saved = {
+      base: process.env.ANTHROPIC_BASE_URL, token: process.env.ANTHROPIC_AUTH_TOKEN, sandbox: process.env.BOTMUX_SANDBOX,
+    };
+    delete process.env.ANTHROPIC_BASE_URL;
+    delete process.env.ANTHROPIC_AUTH_TOKEN;
+    delete process.env.BOTMUX_SANDBOX;
+    try {
+      // 起始 Codex bot 保留旧 opus，Claude profile 指向 replace 仅含 custom-model。
+      const { store } = await loaded({ cliId: 'codex', model: 'opus', cliConfigDir: profileDir });
+      const rejected = await store.applyConfigField('app_default', store.findConfigField('cli')!, 'claude-code');
+      expect(rejected).toMatchObject({ ok: false, reason: 'config_selection_changed' });
+      const diskAfterReject = readConfig();
+      expect(diskAfterReject.cliId).toBe('codex');
+      expect(diskAfterReject.model).toBe('opus');
+
+      // 保留的 model 在名单内时切换成功。
+      const { store: store2 } = await loaded({ cliId: 'codex', model: 'custom-model', cliConfigDir: profileDir });
+      const ok = await store2.applyConfigField('app_default', store2.findConfigField('cli')!, 'claude-code');
+      expect(ok).toMatchObject({ ok: true });
+      expect(readConfig().cliId).toBe('claude-code');
+      expect(readConfig().model).toBe('custom-model');
+    } finally {
+      if (saved.base !== undefined) process.env.ANTHROPIC_BASE_URL = saved.base; else delete process.env.ANTHROPIC_BASE_URL;
+      if (saved.token !== undefined) process.env.ANTHROPIC_AUTH_TOKEN = saved.token; else delete process.env.ANTHROPIC_AUTH_TOKEN;
+      if (saved.sandbox !== undefined) process.env.BOTMUX_SANDBOX = saved.sandbox; else delete process.env.BOTMUX_SANDBOX;
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it('R24: wrapped Claude 切回原生时不得用旧 wrapper 跳过 replace 校验', async () => {
+    const profileDir = mkdtempSync(join(tmpdir(), 'botmux-r24-wrap-switch-'));
+    writeFileSync(join(profileDir, 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'custom-model' }] },
+    }));
+    const saved = {
+      base: process.env.ANTHROPIC_BASE_URL, token: process.env.ANTHROPIC_AUTH_TOKEN, sandbox: process.env.BOTMUX_SANDBOX,
+    };
+    delete process.env.ANTHROPIC_BASE_URL;
+    delete process.env.ANTHROPIC_AUTH_TOKEN;
+    delete process.env.BOTMUX_SANDBOX;
+    try {
+      // 起始为 wrapped Claude（旧 wrapper），保留名单外 gateway-only model。
+      const { store } = await loaded({
+        cliId: 'claude-code', wrapperCli: 'some-gateway-wrapper', model: 'gateway-only', cliConfigDir: profileDir,
+      });
+      // 切到原生 claude-code 选择项：旧 wrapper 不得回退，名单外保留 model 应被拒。
+      const rejected = await store.applyConfigField('app_default', store.findConfigField('cli')!, 'claude-code');
+      expect(rejected).toMatchObject({ ok: false, reason: 'config_selection_changed' });
+      const disk = readConfig();
+      expect(disk.wrapperCli).toBe('some-gateway-wrapper');
+      expect(disk.model).toBe('gateway-only');
+
+      // 保留 model 在名单内时切换成功且 wrapper 被清除。
+      const { store: store2 } = await loaded({
+        cliId: 'claude-code', wrapperCli: 'some-gateway-wrapper', model: 'custom-model', cliConfigDir: profileDir,
+      });
+      const ok = await store2.applyConfigField('app_default', store2.findConfigField('cli')!, 'claude-code');
+      expect(ok).toMatchObject({ ok: true });
+      expect(readConfig().cliId).toBe('claude-code');
+      expect(readConfig().wrapperCli).toBeUndefined();
+      expect(readConfig().model).toBe('custom-model');
+    } finally {
+      if (saved.base !== undefined) process.env.ANTHROPIC_BASE_URL = saved.base; else delete process.env.ANTHROPIC_BASE_URL;
+      if (saved.token !== undefined) process.env.ANTHROPIC_AUTH_TOKEN = saved.token; else delete process.env.ANTHROPIC_AUTH_TOKEN;
+      if (saved.sandbox !== undefined) process.env.BOTMUX_SANDBOX = saved.sandbox; else delete process.env.BOTMUX_SANDBOX;
+      rmSync(profileDir, { recursive: true, force: true });
+    }
   });
 });
 

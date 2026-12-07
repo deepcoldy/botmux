@@ -31,6 +31,7 @@ export function MemberAccessSection(props: {
   const [appId, setAppId] = useState(members[0]?.larkAppId ?? '');
   const [displays, setDisplays] = useState<GroupMemberDisplay[] | null>(null);
   const [loadError, setLoadError] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [granted, setGranted] = useState<Set<string>>(() => new Set());
   const [blocked, setBlocked] = useState<BlockedState>({ raw: [], resolved: [] });
   const [search, setSearch] = useState('');
@@ -82,7 +83,8 @@ export function MemberAccessSection(props: {
         setLoadError(true);
       }
     }
-  }, [appId, chat.chatId]);
+    return () => { seqRef.current++; };
+  }, [appId, chat.chatId, loadAttempt]);
 
   const blockedSet = useMemo(() => new Set(blocked.resolved), [blocked]);
 
@@ -296,7 +298,12 @@ export function MemberAccessSection(props: {
         </select>
       </label>
 
-      {loadError ? <p className="hint-warn-inline">{tr('grantAdmin.loadFailed')}</p> : null}
+      {loadError ? (
+        <p className="hint-warn-inline" role="alert">
+          {tr('grantAdmin.loadFailed')}{' '}
+          <button type="button" disabled={busy} onClick={() => setLoadAttempt(n => n + 1)}>{tr('grantAdmin.retryLoad')}</button>
+        </p>
+      ) : null}
       {displays === null && !loadError ? <p className="empty">{tr('grantAdmin.loading')}</p> : null}
 
       {displays !== null ? (

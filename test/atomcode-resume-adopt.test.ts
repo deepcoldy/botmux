@@ -1,7 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
+  existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
@@ -18,10 +20,11 @@ import {
   atomcodeWorkingDirsMatch,
   discoverAtomcodeSessions,
   parseAtomcodeWireSessionId,
-  shouldSkipAtomcodeScratchResumeProbe,
+  shouldSkipScratchResumeProbe,
 } from '../src/services/atomcode-sessions.js';
 import { collectAdoptCandidates } from '../src/services/adopt-picker.js';
 import { resolveAtomcodeAdoptEnv } from '../src/core/session-env-resolve.js';
+import { isIsolatedResumeImportTargetUnavailable } from '../src/core/command-handler.js';
 import { GOAL_COMMAND_OBJECTIVE } from '../src/workflows/v3/contract.js';
 
 const NATIVE_ID = '768dcd96-0438-470a-a4f8-557d90bf450b';
@@ -174,11 +177,13 @@ describe('AtomCode wire ID, workingDir, scratch gate, & env helpers', () => {
     expect(atomcodeWorkingDirsMatch(workDir, '   ')).toBe(false);
   });
 
-  it('skips Tier-1 host probe only for AtomCode scratch sessions', () => {
-    expect(shouldSkipAtomcodeScratchResumeProbe('atomcode', true)).toBe(true);
-    expect(shouldSkipAtomcodeScratchResumeProbe('atomcode', false)).toBe(false);
-    expect(shouldSkipAtomcodeScratchResumeProbe('claude-code', true)).toBe(false);
-    expect(shouldSkipAtomcodeScratchResumeProbe(undefined, true)).toBe(false);
+  it('skips the Tier-1 host probe for AtomCode and Qoder scratch sessions only', () => {
+    expect(shouldSkipScratchResumeProbe('atomcode', true)).toBe(true);
+    expect(shouldSkipScratchResumeProbe('qodercli', true)).toBe(true);
+    expect(shouldSkipScratchResumeProbe('atomcode', false)).toBe(false);
+    expect(shouldSkipScratchResumeProbe('qodercli', false)).toBe(false);
+    expect(shouldSkipScratchResumeProbe('claude-code', true)).toBe(false);
+    expect(shouldSkipScratchResumeProbe(undefined, true)).toBe(false);
   });
 
   it('resolves AtomCode adopt env with envUnset, strict envPolicy, and skipBotSet for /cli snapshots', () => {
@@ -816,4 +821,355 @@ describe('AtomCode listResumableSessions (/adopt discovery)', () => {
     expect(precise.map(r => r.cliSessionId)).toEqual(['acp-old-target']);
     expect(precise[0]?.title).toBe('Old valid target');
   });
+
+  it('targeted lookup skips per-bucket readdir, short-circuits on exclude, handles >4KB events growth, and forwards targetId through collectAdoptCandidates', async () => {
+    const home = process.env.ATOMCODE_HOME!;
+    const { promises: fsp } = await import('node:fs');
+    writeAtomcodeSession({
+      home,
+      bucket: 'bucket-alpha',
+      nativeId: 'direct-hit',
+      indexOverrides: { updated_at: 50_000 },
+      eventsRaw: [
+        JSON.stringify({ header: { version: 15, id: 'direct-hit', created_at: 1, cwd: workDir } }),
+        JSON.stringify({ seq: 1, event: { kind: 'system_note', text: 'p'.repeat(12_000) } }),
+        JSON.stringify({ seq: 2, event: { kind: 'user_message', turn: 1, text: 'Past 4KB buffer growth prompt' } }),
+      ].join('\n') + '\n',
+    });
+    writeAtomcodeSession({
+      home,
+      bucket: 'bucket-beta',
+      nativeId: 'unrelated-other',
+      indexOverrides: { updated_at: 60_000 },
+      userMessages: ['Unrelated'],
+    });
+
+    // 1. Targeted lookup reads sessionsRoot once and NEVER calls fs.readdir on bucket subdirectories.
+    const readdirSpy = vi.spyOn(fsp, 'readdir');
+    try {
+      const hit = await discoverAtomcodeSessions({ limit: 20, dataDir: home, targetId: 'acp-direct-hit' });
+      expect(hit.map(r => ({ id: r.cliSessionId, title: r.title }))).toEqual([
+        { id: 'acp-direct-hit', title: 'Past 4KB buffer growth prompt' },
+      ]);
+      const readdirPaths = readdirSpy.mock.calls.map(c => String(c[0]));
+      expect(readdirPaths).toEqual([join(home, 'sessions')]);
+
+      // 2. Excluded targetId short-circuits before touching the filesystem at all.
+      readdirSpy.mockClear();
+      expect(await discoverAtomcodeSessions({
+        limit: 20, dataDir: home, targetId: 'acp-direct-hit', exclude: new Set(['acp-direct-hit']),
+      })).toEqual([]);
+      expect(await discoverAtomcodeSessions({
+        limit: 20, dataDir: home, targetId: 'direct-hit', exclude: new Set(['direct-hit']),
+      })).toEqual([]);
+      expect(readdirSpy).not.toHaveBeenCalled();
+    } finally {
+      readdirSpy.mockRestore();
+    }
+
+    // 3. Ambiguous multi-bucket duplicate is still dropped on targeted direct-lstat lookup.
+    writeAtomcodeSession({
+      home,
+      bucket: 'bucket-beta',
+      nativeId: 'direct-hit',
+      indexOverrides: { updated_at: 55_000 },
+      userMessages: ['Duplicate copy in second bucket'],
+    });
+    expect(await discoverAtomcodeSessions({ limit: 20, dataDir: home, targetId: 'acp-direct-hit' })).toEqual([]);
+
+    // 4. collectAdoptCandidates forwards options.targetId to discoverResumable.
+    let forwardedTarget: string | undefined;
+    await collectAdoptCandidates(
+      'atomcode',
+      undefined,
+      new Map(),
+      async (_cliId, _path, _active, _limit, _exclude, _env, targetId) => {
+        forwardedTarget = targetId;
+        return [];
+      },
+      20,
+      undefined,
+      { targetId: 'acp-direct-hit', enrichLive: async s => s },
+    );
+    expect(forwardedTarget).toBe('acp-direct-hit');
+  });
+
+  it('targeted lookup resolves a bare native id that itself starts with "acp-" via the literal-bare fallback', async () => {
+    const home = process.env.ATOMCODE_HOME!;
+    // A native id "acp-demo" has wire id "acp-acp-demo". Wire-first
+    // normalization of the user-typed "acp-demo" would strip one prefix and
+    // look for "demo.index", missing the real "acp-demo.index".
+    writeAtomcodeSession({
+      home,
+      bucket: 'bucket-acp-prefix',
+      nativeId: 'acp-demo',
+      indexOverrides: { updated_at: 50_000 },
+      userMessages: ['Double prefix native session'],
+    });
+    const hit = await discoverAtomcodeSessions({ limit: 20, dataDir: home, targetId: 'acp-demo' });
+    expect(hit.map(r => ({ id: r.cliSessionId, title: r.title }))).toEqual([
+      { id: 'acp-acp-demo', title: 'Double prefix native session' },
+    ]);
+
+    // A normal wire id keeps wire-first priority and must not be broken by the
+    // added literal-bare fallback.
+    writeAtomcodeSession({
+      home,
+      bucket: 'bucket-normal',
+      nativeId: NATIVE_ID,
+      indexOverrides: { updated_at: 60_000 },
+      userMessages: ['Normal uuid session'],
+    });
+    const wire = await discoverAtomcodeSessions({ limit: 20, dataDir: home, targetId: WIRE_ID });
+    expect(wire.map(r => r.cliSessionId)).toEqual([WIRE_ID]);
+  });
+
+  it('terminates for a fractional limit whose cap carries a tiny float remainder', async () => {
+    const home = process.env.ATOMCODE_HOME!;
+    // 1002 groups with a present but unparseable .index: each counts as an
+    // inspected group but yields no session. limit=20.000000000000004 makes
+    // maxIndexInspected carry a ~1e-13 fractional tail; without integer
+    // normalization the batch cursor advances by sub-integer steps and the
+    // loop never reaches the cap (observed as a probe timeout).
+    const garbageBucket = 'bucket-garbage';
+    const bucketDir = join(home, 'sessions', garbageBucket);
+    mkdirSync(bucketDir, { recursive: true });
+    for (let i = 0; i < 1002; i++) {
+      writeFileSync(join(bucketDir, `garbage-${String(i).padStart(4, '0')}.index`), 'not-json');
+    }
+    const out = await discoverAtomcodeSessions({ limit: 20.000000000000004, dataDir: home });
+    expect(out).toEqual([]);
+  }, 20_000);
+
+  it.each([
+    ['corrupt primary index', 'corrupt'],
+    ['ambiguous primary copies', 'ambiguous'],
+    ['subagent primary filtered', 'subagent'],
+  ])('literal-bare fallback runs after the primary interpretation fails full validation (%s)', async (_label, shape) => {
+    const home = process.env.ATOMCODE_HOME!;
+    // The literal interpretation "acp-demo" is a valid session in its own bucket.
+    writeAtomcodeSession({
+      home,
+      bucket: 'bucket-literal',
+      nativeId: 'acp-demo',
+      indexOverrides: { updated_at: 50_000 },
+      userMessages: ['Literal double prefix session'],
+    });
+    // The wire-first primary interpretation "demo" has a raw index but cannot
+    // yield a recoverable session.
+    if (shape === 'corrupt') {
+      writeAtomcodeSession({ home, bucket: 'bucket-primary', nativeId: 'demo', indexRaw: 'not-json' });
+    } else if (shape === 'ambiguous') {
+      writeAtomcodeSession({ home, bucket: 'bucket-primary-a', nativeId: 'demo', indexOverrides: { updated_at: 40_000 }, userMessages: ['Primary demo A'] });
+      writeAtomcodeSession({ home, bucket: 'bucket-primary-b', nativeId: 'demo', indexOverrides: { updated_at: 41_000 }, userMessages: ['Primary demo B'] });
+    } else {
+      writeAtomcodeSession({
+        home, bucket: 'bucket-primary', nativeId: 'demo',
+        indexOverrides: { owner: 'subagent' }, userMessages: ['Primary demo subagent'],
+      });
+    }
+    const out = await discoverAtomcodeSessions({ limit: 20, dataDir: home, targetId: 'acp-demo' });
+    expect(out.map(r => r.cliSessionId)).toEqual(['acp-acp-demo']);
+    expect(out[0]?.title).toBe('Literal double prefix session');
+  });
+
+  it('applies exclude per interpretation: a bare "demo" exclusion does not block the literal "acp-demo" fallback', async () => {
+    const home = process.env.ATOMCODE_HOME!;
+    writeAtomcodeSession({
+      home,
+      bucket: 'bucket-literal',
+      nativeId: 'acp-demo',
+      indexOverrides: { updated_at: 50_000 },
+      userMessages: ['Literal session not excluded by demo'],
+    });
+    // The exclude set contains only the PRIMARY bare native id "demo"; the
+    // literal candidate forms "acp-acp-demo" / "acp-demo" are not excluded.
+    const out = await discoverAtomcodeSessions({
+      limit: 20, dataDir: home, targetId: 'acp-demo', exclude: new Set(['demo']),
+    });
+    expect(out.map(r => r.cliSessionId)).toEqual(['acp-acp-demo']);
+
+    // The literal candidate's own bare form is still honored as an exclusion.
+    const blocked = await discoverAtomcodeSessions({
+      limit: 20, dataDir: home, targetId: 'acp-demo', exclude: new Set(['acp-demo']),
+    });
+    expect(blocked).toEqual([]);
+  });
+
+  it('re-validates the bucket real directory before reading events (parent-symlink swap race)', async () => {
+    const home = process.env.ATOMCODE_HOME!;
+    const { promises: fsp } = await import('node:fs');
+    const bucketDir = join(home, 'sessions', 'bucket-race');
+    // Legitimate inside-session fixture (real bucket directory).
+    writeAtomcodeSession({
+      home,
+      bucket: 'bucket-race',
+      nativeId: 'race-victim',
+      indexOverrides: { updated_at: 50_000 },
+      userMessages: ['INSIDE_RACE_TITLE'],
+    });
+    // External bucket tree OUTSIDE the AtomCode sessions root, holding the
+    // swapped-in contents with the attacker-controlled title.
+    const outsideBucket = join(root, 'outside-evil', 'bucket-race');
+    mkdirSync(outsideBucket, { recursive: true });
+    writeFileSync(join(outsideBucket, 'race-victim.index'), JSON.stringify({
+      v: 1, id: 'race-victim', name: 'race-victim', user_renamed: false, ai_named: false,
+      owner: 'native', origin: 'manual', working_dir: workDir,
+      created_at: 1, updated_at: 2, turn_count: 1, message_count: 3,
+      turn_stats: [], format_version: 15,
+    }));
+    writeFileSync(join(outsideBucket, 'race-victim.events'), [
+      JSON.stringify({ header: { version: 15, id: 'race-victim', created_at: 1, cwd: workDir } }),
+      JSON.stringify({ seq: 1, event: { kind: 'user_message', turn: 1, text: 'OUTSIDE_AFTER_PARENT_SYMLINK_SWAP' } }),
+    ].join('\n') + '\n');
+
+    // Swap the real bucket dir for the outside symlink at the events-read
+    // directory re-check (the 2nd lstat of the bucket path; the 1st is the
+    // index-read check). A cached bucket verdict or a skipped per-open check
+    // would miss this and adopt the outside session.
+    const realLstat = fsp.lstat;
+    let bucketLstatCount = 0;
+    const lstatSpy = vi.spyOn(fsp, 'lstat');
+    lstatSpy.mockImplementation((async (path: unknown, ...rest: unknown[]) => {
+      if (String(path) === bucketDir) {
+        bucketLstatCount += 1;
+        if (bucketLstatCount === 2) {
+          rmSync(bucketDir, { recursive: true, force: true });
+          symlinkSync(outsideBucket, bucketDir);
+        }
+      }
+      return (realLstat as (...args: unknown[]) => Promise<unknown>)(path, ...rest);
+    }) as typeof fsp.lstat);
+    try {
+      const out = await discoverAtomcodeSessions({ limit: 20, dataDir: home, targetId: 'race-victim' });
+      // The parent-symlink swap must be rejected by the per-open real-dir
+      // check; no session from outside the sessions tree is adopted.
+      expect(out).toEqual([]);
+      // Positive control: the swap really fired during the scan.
+      expect(bucketLstatCount).toBeGreaterThanOrEqual(2);
+      expect(lstatSync(bucketDir).isSymbolicLink()).toBe(true);
+    } finally {
+      lstatSpy.mockRestore();
+    }
+  });
+
+  it('checks working-dir existence per candidate without memoizing across shared-cwd sessions (cross-batch deletion)', async () => {
+    const home = process.env.ATOMCODE_HOME!;
+    const { promises: fsp } = await import('node:fs');
+    // 12 valid sessions sharing the beforeEach workDir, plus one oldest session
+    // processed last (the 13th candidate).
+    for (let i = 0; i < 12; i++) {
+      const nativeId = `cwdkeep-${String(i).padStart(2, '0')}`;
+      const w = writeAtomcodeSession({
+        home,
+        bucket: 'bucket-cwd',
+        nativeId,
+        indexOverrides: { updated_at: 1_795_849_900_000 + i },
+        userMessages: [`keep prompt ${i}`],
+      });
+      const t = new Date(1_800_000_000_000 + (i + 1) * 1000);
+      utimesSync(w.indexPath, t, t);
+    }
+    const last = writeAtomcodeSession({
+      home,
+      bucket: 'bucket-cwd',
+      nativeId: 'cwdlast',
+      indexOverrides: { updated_at: 1_795_849_900_000 - 1 },
+      userMessages: ['last prompt'],
+    });
+    const oldT = new Date(1_800_000_000_000);
+    utimesSync(last.indexPath, oldT, oldT);
+
+    // Count real cwd stats and remove the shared cwd right before the 13th
+    // check (the last-processed session). A memoized existence verdict would
+    // serve the first "exists" result to all 13 candidates and keep the
+    // deleted-cwd session; per-candidate fresh checks reject it.
+    const realStat = fsp.stat;
+    let workDirStatCount = 0;
+    const statSpy = vi.spyOn(fsp, 'stat');
+    statSpy.mockImplementation((async (path: unknown, ...rest: unknown[]) => {
+      if (String(path) === workDir) {
+        workDirStatCount += 1;
+        if (workDirStatCount === 13) rmSync(workDir, { recursive: true, force: true });
+      }
+      return (realStat as (...args: unknown[]) => Promise<unknown>)(path, ...rest);
+    }) as typeof fsp.stat);
+    try {
+      const out = await discoverAtomcodeSessions({ limit: 20, dataDir: home });
+      const ids = out.map(r => r.cliSessionId).sort();
+      expect(ids).toHaveLength(12);
+      expect(ids).not.toContain('acp-cwdlast');
+      expect(ids).toEqual(
+        Array.from({ length: 12 }, (_, i) => `acp-cwdkeep-${String(i).padStart(2, '0')}`).sort(),
+      );
+      // Positive control: the deletion hook fired on the 13th fresh check.
+      expect(workDirStatCount).toBe(13);
+      expect(existsSync(workDir)).toBe(false);
+    } finally {
+      statSpy.mockRestore();
+    }
+  });
+});
+
+describe('AtomCode /adopt preflight symlink-root chain parity with Qoder', () => {
+  const APP = 'cli_atom_sym_guard';
+
+  function guardInput(atomRoot: string, targetCwd: string, wireId: string) {
+    return {
+      larkAppId: APP,
+      session: {
+        sessionId: 'sess-atom-sym',
+        chatId: 'oc_atom',
+        rootMessageId: 'om_atom',
+        title: 'Atom sym',
+        status: 'active',
+        createdAt: new Date().toISOString(),
+        scope: 'thread',
+        chatType: 'group',
+        larkAppId: APP,
+        workingDir: targetCwd,
+        cliId: 'atomcode',
+      } as unknown as Parameters<typeof isIsolatedResumeImportTargetUnavailable>[0]['session'],
+      initConfig: { cliId: 'atomcode', readIsolation: true, backendType: 'pty' } as Parameters<
+        typeof isIsolatedResumeImportTargetUnavailable
+      >[0]['initConfig'],
+      cliId: 'atomcode',
+      botReadIsolation: true,
+      sessionDataDir: join(root, 'data'),
+      envSandbox: '',
+      target: { cliSessionId: wireId, cwd: targetCwd },
+    };
+  }
+
+  it.skipIf(process.platform !== 'linux')(
+    'fails closed when <BOT_HOME>/atomcode is a symlink to a real AtomCode home',
+    () => {
+      const botHome = join(root, 'bots', APP);
+      const atomRoot = join(botHome, 'atomcode');
+      const targetCwd = workDir;
+
+      // Positive control A: a real (non-symlink) isolated root with a valid
+      // fixture passes the preflight.
+      mkdirSync(atomRoot, { recursive: true });
+      const realFixture = writeAtomcodeSession({ home: atomRoot, workingDir: targetCwd });
+      expect(isIsolatedResumeImportTargetUnavailable(guardInput(atomRoot, targetCwd, realFixture.wireId))).toBe(false);
+
+      // Replace the real root with a symlink to a separate valid AtomCode home.
+      rmSync(atomRoot, { recursive: true, force: true });
+      const linkedHome = join(root, 'real-atom-home');
+      const linkFixture = writeAtomcodeSession({ home: linkedHome, workingDir: targetCwd });
+      mkdirSync(botHome, { recursive: true });
+      symlinkSync(linkedHome, atomRoot);
+
+      // The raw target probe follows the link and accepts the valid transcript...
+      expect(atomcodeResumeTargetExists({
+        cliSessionId: linkFixture.wireId,
+        workingDir: targetCwd,
+        dataDir: atomRoot,
+      })).toBe(true);
+      // ...but the preflight must apply the no-follow chain gate (parity with the
+      // Qoder branch and worker.secureAtomcodeHome) and refuse before mutation.
+      expect(isIsolatedResumeImportTargetUnavailable(guardInput(atomRoot, targetCwd, linkFixture.wireId))).toBe(true);
+    },
+  );
 });

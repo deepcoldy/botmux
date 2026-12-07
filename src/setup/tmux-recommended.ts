@@ -95,6 +95,17 @@ export function isTmuxBelowRecommended(
   return compareTmuxRelease(current, minimum) < 0;
 }
 
+/** True only when both releases parse and `candidate` is strictly newer than `baseline`. */
+export function isTmuxReleaseNewer(
+  candidate: string | null | undefined,
+  baseline: string | null | undefined,
+): boolean {
+  const a = parseTmuxRelease(candidate);
+  const b = parseTmuxRelease(baseline);
+  if (!a || !b) return false;
+  return compareTmuxRelease(a, b) > 0;
+}
+
 /**
  * The console line `botmux start` / `restart` / `status` print for a tmux
  * below the recommendation, or null when there is nothing to say. Advisory

@@ -31,6 +31,67 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
+describe('WorkingDirSection automatic worktree notices', () => {
+  it.each([undefined, true])('requires confirmation of a notice change while keeping ordinary directory saves compatible (%s)', async confirmedNotify => {
+    const request = vi.fn(async (_method: string, _url: string, body: any) => ({ ok: true, status: 200, body: {
+      ok: true, defaultWorkingDir: body.workingDir, defaultWorkingDirAutoWorktree: body.autoWorktree,
+      ...(confirmedNotify !== undefined ? { defaultWorkingDirAutoWorktreeNotify: confirmedNotify } : {}),
+    } }));
+    const patchBot = vi.fn();
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(createElement(BotProfileRequestContext.Provider, { value: request as any },
+      createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, {
+        bot: { larkAppId: 'app_old_daemon', defaultWorkingDir: '/repo', defaultWorkingDirAutoWorktree: true },
+        patchBot, putCardPref: vi.fn(), capabilities: { autoStart: false } as any,
+      })));
+    });
+    activeRenderers.push(renderer);
+    await act(async () => renderer.root.findByProps({ 'data-input': 'workingDir' }).props.onChange({ currentTarget: { value: '/other' } }));
+    await act(async () => renderer.root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
+    expect(patchBot).toHaveBeenCalledWith('app_old_daemon', expect.objectContaining({ defaultWorkingDir: '/other' }));
+    patchBot.mockClear();
+    await act(async () => renderer.root.findByProps({ 'data-input': 'autoWorktreeNotify' }).props.onChange({ currentTarget: { checked: false } }));
+    await act(async () => renderer.root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
+    expect(patchBot).not.toHaveBeenCalled();
+    const status = renderer.root.findAll(node => node.props.attr?.['data-status'] !== undefined)[0];
+    expect(status.props.status?.ok).not.toBe(true);
+    expect(status.props.status?.text).toBeTruthy();
+  });
+
+  it('saves worktree notices through the working-directory form and keeps the preference across visibility changes and refreshes', async () => {
+    const request = vi.fn(async (_method: string, _url: string, body: any) => ({ ok: true, status: 200, body: {
+      ok: true, defaultWorkingDir: body.workingDir, defaultWorkingDirAutoWorktree: body.autoWorktree,
+      defaultWorkingDirAutoWorktreeNotify: body.autoWorktreeNotify,
+    } }));
+    const patchBot = vi.fn();
+    const bot = { larkAppId: 'app_worktree', defaultWorkingDir: '/repo', defaultWorkingDirAutoWorktree: true };
+    const element = (value: typeof bot & { defaultWorkingDirAutoWorktreeNotify?: boolean }) => createElement(BotProfileRequestContext.Provider, { value: request as any },
+      createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, { bot: value, patchBot, putCardPref: vi.fn(), capabilities: { autoStart: false } as any }));
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(element(bot)); });
+    activeRenderers.push(renderer);
+    const notice = () => renderer.root.findByProps({ 'data-input': 'autoWorktreeNotify' });
+    const auto = () => renderer.root.findByProps({ 'data-input': 'autoWorktree' });
+    const row = () => renderer.root.findByProps({ 'data-wd-worktree-notify-row': true });
+    expect(notice().props.checked).toBe(true);
+    expect(row().props.hidden).toBe(false);
+    await act(async () => notice().props.onChange({ currentTarget: { checked: false } }));
+    await act(async () => auto().props.onChange({ currentTarget: { checked: false } }));
+    expect(row().props.hidden).toBe(true);
+    await act(async () => auto().props.onChange({ currentTarget: { checked: true } }));
+    expect(notice().props.checked).toBe(false);
+    await act(async () => renderer.root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
+    expect(request).toHaveBeenCalledWith('PUT', '/api/bots/app_worktree/working-dir-mode', {
+      mode: 'default', workingDir: '/repo', autoWorktree: true, autoWorktreeNotify: false,
+    });
+    expect(patchBot).toHaveBeenCalledWith('app_worktree', expect.objectContaining({ defaultWorkingDirAutoWorktreeNotify: false }));
+    await act(async () => renderer.update(element({ ...bot, defaultWorkingDirAutoWorktreeNotify: false })));
+    expect(notice().props.checked).toBe(false);
+    await act(async () => renderer.update(element({ ...bot, defaultWorkingDirAutoWorktreeNotify: true })));
+    expect(notice().props.checked).toBe(true);
+  });
+});
+
 describe('LocalAddressSection & SenderTagSection card-pref toggles', () => {
   it('LocalAddressSection starts off, saves preference, rolls back failures, and reflects refreshes', async () => {
     const patchBot = vi.fn();
@@ -101,6 +162,64 @@ describe('BotAgentSection save patch & fetchCliOptions probe=none', () => {
     expect(patchBot).toHaveBeenLastCalledWith('cli_forge', expect.objectContaining({
       cliLaunchMode: 'forge-traex', agentSelectionKey: 'forge-x-traex', readIsolation: true, readIsolationSupported: true,
     }));
+  });
+
+  // 迁移自 #4313 合并删除的 dashboard-bot-defaults-agent-save-source.test.ts。
+  // 点真实「保存 Agent」按钮，返回 400 + 指定 body，返回状态栏节点与保存按钮。
+  async function renderAgentSaveFailure(locale: DashboardLocale, response: Record<string, unknown>) {
+    vi.stubGlobal('window', { localStorage: { getItem: () => null, setItem: () => {} } });
+    vi.stubGlobal('document', { documentElement: {}, addEventListener: () => {}, removeEventListener: () => {} });
+    ui.setLocale(locale);
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => new Response(
+      JSON.stringify(init?.method === 'PUT' ? { ok: false, ...response } : { models: [], source: 'static', profiles: [] }),
+      { status: init?.method === 'PUT' ? 400 : 200 },
+    )));
+    const patchBot = vi.fn();
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(createElement(BotAgentSection, {
+        bot: { larkAppId: 'cli_fixture', cliId: 'cursor', model: '', agentSelectionKey: 'cursor' },
+        sessionFallback: 'cursor',
+        cliState: {
+          options: [{ id: 'cursor', label: 'Cursor' }],
+          ttadkModelDefault: '',
+          ttadkModelSuggestions: [],
+        },
+        patchBot,
+      }));
+    });
+    activeRenderers.push(renderer);
+    await act(async () => { renderer.root.findByProps({ 'data-action': 'save-agent' }).props.onClick(); });
+    const status = renderer.root.findAll(node => node.props['data-agent-status'] !== undefined)[0];
+    const saveButton = renderer.root.findByProps({ 'data-action': 'save-agent' });
+    return { status, patchBot, saveButton };
+  }
+
+  it.each([
+    ['zh', 'zero_prompt_unsupported', 'botDefaults.promptInjectionUnsupportedScratch'],
+    ['en', 'zero_prompt_unsupported', 'botDefaults.promptInjectionUnsupportedScratch'],
+    ['zh', 'reply_delivery_unsupported', 'botDefaults.replyDeliverySaveUnsupported'],
+    ['en', 'reply_delivery_unsupported', 'botDefaults.replyDeliverySaveUnsupported'],
+  ] as const)('shows the shared translated invariant copy (%s, %s)', async (locale, code, i18nKey) => {
+    // 期望值从同一份 i18n 字典按 key 取：本用例钉的是「错误码接到了正确文案键」，
+    // 文案本身改写不应让映射测试变红。
+    const expected = createDashboardTranslator(locale)(i18nKey);
+    const { status, patchBot, saveButton } = await renderAgentSaveFailure(locale, { error: code });
+    expect(status.props.children).toContain(expected);
+    expect(patchBot).not.toHaveBeenCalled();
+    expect(saveButton.props.disabled).toBe(false);
+  });
+
+  it.each([
+    ['zh', { error: 'reply_delivery_unsupported', message: 'Server-supplied explanation' }, 'Server-supplied explanation'],
+    ['zh', { error: 'unexpected_failure', reason: 'specific_reason', manualCommand: 'botmux help' }, 'specific_reason（botmux help）'],
+    ['zh', { error: 'unexpected_failure', reason: 'constructor', manualCommand: 'botmux help' }, 'constructor（botmux help）'],
+    ['zh', { error: 'zero_prompt_unsupported', reason: '' }, createDashboardTranslator('zh')('botDefaults.promptInjectionUnsupportedScratch')],
+  ] as const)('keeps server message and raw-reason fallback (%j)', async (locale, response, expected) => {
+    const { status, patchBot, saveButton } = await renderAgentSaveFailure(locale, response);
+    expect(status.props.children).toContain(expected);
+    expect(patchBot).not.toHaveBeenCalled();
+    expect(saveButton.props.disabled).toBe(false);
   });
 
   it('fetchCliOptions passes ?probe=none to skip remote login probing', async () => {

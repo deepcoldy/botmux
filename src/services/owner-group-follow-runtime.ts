@@ -4,7 +4,7 @@ import { platformAuthorizeUrl } from '../core/platform-credential-source.js';
 import { askPlatformToAuthorize } from '../core/platform-authorization-request.js';
 import { hasReason, NOT_AUTHORIZED_REASONS } from '../core/refusal-reasons.js';
 import { larkGet } from '../im/lark/lark-get.js';
-import { chatAppLink, larkHosts, normalizeBrand } from '../im/lark/lark-hosts.js';
+import { chatAppLink, larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 import { sendUserMessage } from '../im/lark/client.js';
 import { resolveUserToken } from '../utils/user-token.js';
 import { logger } from '../utils/logger.js';
@@ -46,34 +46,43 @@ export interface OwnerFollowChatItem {
   description?: string;
 }
 
-/** Bound pagination: never return a partial snapshot to the diff engine. */
-export async function listOwnerFollowChatItems(
+export async function* ownerFollowChatPages(
   page: (cursor?: string) => Promise<any>,
-): Promise<OwnerFollowChatItem[]> {
-  const chats = new Map<string, OwnerFollowChatItem>();
+): AsyncGenerator<{ chats: OwnerFollowChatItem[]; hasMore: boolean }> {
+  const seen = new Set<string>();
   const cursors = new Set<string>();
   let cursor: string | undefined;
   for (let i = 0; i < 100; i++) {
     const data = apiData(await page(cursor));
     if (!data || !Array.isArray(data.items)) throw new OwnerGroupFollowError(true);
+    const chats: OwnerFollowChatItem[] = [];
     for (const item of data.items) {
       if (typeof item?.chat_id !== 'string' || !/^oc_[A-Za-z0-9_-]+$/.test(item.chat_id)) throw new OwnerGroupFollowError(true);
       // The listing retains dissolved groups for chat history; member APIs
       // reject them, so they must never become invitation candidates.
-      if (item.chat_type === 'p2p' || item.chat_status === 'dissolved' || item.chat_status === 'dissolved_save' || chats.has(item.chat_id)) continue;
-      chats.set(item.chat_id, {
+      if (item.chat_type === 'p2p' || item.chat_status === 'dissolved' || item.chat_status === 'dissolved_save' || seen.has(item.chat_id)) continue;
+      seen.add(item.chat_id);
+      chats.push({
         chatId: item.chat_id,
         name: typeof item.name === 'string' ? item.name : undefined,
         description: typeof item.description === 'string' ? item.description : undefined,
       });
     }
-    if (data.has_more === false) return [...chats.values()];
+    if (data.has_more === false) { yield { chats, hasMore: false }; return; }
     if (data.has_more !== true || typeof data.page_token !== 'string'
         || !data.page_token || cursors.has(data.page_token)) throw new OwnerGroupFollowError(true);
     cursor = data.page_token;
     cursors.add(data.page_token);
+    yield { chats, hasMore: true };
   }
   throw new OwnerGroupFollowError(true);
+}
+
+/** Bound pagination: never return a partial snapshot to the diff engine. */
+export async function listOwnerFollowChatItems(page: (cursor?: string) => Promise<any>): Promise<OwnerFollowChatItem[]> {
+  const result: OwnerFollowChatItem[] = [];
+  for await (const { chats } of ownerFollowChatPages(page)) result.push(...chats);
+  return result;
 }
 
 export async function listOwnerFollowChats(page: (cursor?: string) => Promise<any>): Promise<string[]> {
@@ -123,7 +132,10 @@ export function startOwnerGroupFollow(appId: string, dataDir: string): { stop():
     appId, dataDir,
     context: () => {
       const cfg = getBot(appId).config;
-      return { ownerOpenId: getOwnerOpenId(appId), brand: normalizeBrand(cfg.brand), config: cfg.apiOnly ? undefined : cfg.ownerGroupFollow };
+      return {
+        ownerOpenId: getOwnerOpenId(appId), brand: normalizeBrand(cfg.brand),
+        config: cfg.apiOnly ? undefined : cfg.ownerGroupFollow, defaultOncallEnabled: cfg.defaultOncall?.enabled === true,
+      };
     },
     token: async (ownerOpenId, signal) => {
       const cfg = getBot(appId).config;
@@ -134,7 +146,7 @@ export function startOwnerGroupFollow(appId: string, dataDir: string): { stop():
         // An explicit bot setting authorizes this background feature. These
         // identifiers are for platform audit, never a fabricated user turn.
         sessionId: `owner-group-follow:${appId}`,
-        botAppToken: id => resolveUserToken(appId, cfg.larkAppSecret, normalizeBrand(cfg.brand), id, signal),
+        botAppToken: id => resolveUserToken(appId, cfg.larkAppSecret, normalizeBrand(cfg.brand), id, signal, cfg.openApiBaseUrl),
       });
       signal.throwIfAborted();
       if (policy !== boundLarkPlatformPolicy(getBot(appId).config)) throw new OwnerGroupFollowError(true);
@@ -149,7 +161,7 @@ export function startOwnerGroupFollow(appId: string, dataDir: string): { stop():
       return result.credential;
     },
     listChats: (token, signal) => {
-      const host = larkHosts(normalizeBrand(getBot(appId).config.brand)).openApi;
+      const host = larkHosts(normalizeBrand(getBot(appId).config.brand), getBot(appId).config.openApiBaseUrl).openApi;
       return listOwnerFollowChatItems(cursor => {
         const params = new URLSearchParams({ page_size: '100', ...(cursor ? { page_token: cursor } : {}) });
         return userApi(host, token, `/open-apis/im/v1/chats?${params}`, signal);
@@ -169,8 +181,18 @@ export function startOwnerGroupFollow(appId: string, dataDir: string): { stop():
         throw normalized;
       }
     },
+    getChatUserCount: async (chatId, token, signal) => {
+      const host = larkHosts(normalizeBrand(getBot(appId).config.brand), getBot(appId).config.openApiBaseUrl).openApi;
+      const json = await userApi(host, token, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`, signal);
+      const rawCount: unknown = json.data?.user_count;
+      const count = typeof rawCount === 'string' && /^\d+$/.test(rawCount) ? Number(rawCount) : rawCount;
+      if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) {
+        throw new Error('owner group follow invalid chat user count');
+      }
+      return count;
+    },
     invite: async (chatId, token, signal) => {
-      const host = larkHosts(normalizeBrand(getBot(appId).config.brand)).openApi;
+      const host = larkHosts(normalizeBrand(getBot(appId).config.brand), getBot(appId).config.openApiBaseUrl).openApi;
       const json = await userApi(host, token,
         `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members?member_id_type=app_id&succeed_type=2`,
         signal, { id_list: [appId] });

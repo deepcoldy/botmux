@@ -147,6 +147,18 @@ Every item links the Feishu chat where the work happens, so the board can take y
   - Linking an existing chat again re-verifies it: the chat name and verification status are refreshed, the steward's own label is left alone. Older links can get their name filled in this way.
 - **Main chat**: with several chats (a task chat plus some PR review chats) the first one is the main chat, opened by the overview's Open chat button; change it with `--primary-chat oc_…`.
 
+## Private-chat task board card
+
+A steward can use the owner's private chat as its steward conversation. Enable the card with the "Unfinished task board card" toggle in the Dashboard Bot defaults → Steward section (or set `enabled: true`, that private chat's `chatId`, and `taskBoardCard: true` via `/botconfig set steward`). The field defaults to off. Turning it or the steward off changes an existing card to the disabled form at the next sync.
+
+The card lists up to eight unfinished items, oldest first, with their number, title, and elapsed time. A title linked to a topic opens that topic. The card shows how many more items remain and provides an All link to the board. Only the owner can mark an item done; the action records the change in history without creating a batch.
+
+The card refreshes when the ledger changes. When a private-chat turn ends with a final reply, the system posts a new card and collapses the old one if new messages follow it; otherwise it refreshes in place. A turn without a final reply does not trigger this step, so progress-only messages can temporarily leave the card above newer messages until the next sync. Use `botmux send --response-kind final` for replies that should trigger repositioning. Card failures do not prevent ledger writes.
+
+### Rule variables
+
+Steward instructions support `{{name}}` placeholders. Edit them in the Dashboard steward Variables section or set `vars` in `/botconfig set steward`, for example `"vars":{"group":"oc_…","owner":"owner"}`. Keys contain 1–32 Chinese characters, letters, digits, or underscores; there can be at most 20 keys and each value can contain at most 2,000 characters. Configured variables are substituted once; missing valid variables remain in the text with a prompt to ask the owner, and values are not expanded again.
+
 ## Adding the steward to new chats
 
 To post in a chat as itself, the steward has to be a member. So once a steward is on, whenever botmux creates a chat (`/group`, the session chat created from a direct message, `/fork --create`, `/relay --create`, Dashboard group creation, `botmux create-group` and every other entry point) and the steward's owner is a member or the initiator, the creating bot adds the steward too.

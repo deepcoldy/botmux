@@ -81,6 +81,7 @@
 | `STUCK_DETECTOR_ENABLED` | 开 | 输入发出后迟迟没完成一轮时，检查 CLI 是否停在 Codex 的 hook 审核界面，是的话提醒你。设 `false` 关闭 |
 | `STUCK_DETECTOR_TIMEOUT_MS` | `45000` | 上面这项检查在输入发出后多久（毫秒）进行 |
 | `BOTMUX_SCHEDULE_TIMEZONE` | 不设，用页面里选的时区，再没有就用主机时区 | [定时任务](/schedule)用的时区，如 `Asia/Shanghai`。优先级高于「全局设置」页里选的时区；不合法的名字会被忽略 |
+| `BOTMUX_BOT_LOOP_LIMIT` | `6` | 防机器人互相循环的上限：同一话题里，自上次真人发言起 30 分钟内，点名同一个机器人的机器人消息最多处理几条，超出的丢弃并在话题里提示一次。多机器人协作频繁时可调高；必须是 `1`～`1000` 的整数，非法值回退默认值 |
 | `BOTMUX_RECOVERY_FORK_BATCH` | `5` | botmux 重启后恢复会话时，每批重新拉起几个，避免一下子全起来把机器压满。最小 `1` |
 | `BOTMUX_RECOVERY_FORK_DELAY_MS` | `250` | 恢复会话时两批之间隔多久（毫秒）。最小 `0` |
 | `BOTMUX_WORKTREE_SLUG_AI_ENABLED` | 关 | 设 `true` 后，用 AI 给新 worktree 起分支名，见下方「用 AI 给 worktree 起名」 |
@@ -160,6 +161,7 @@
 | `~/.botmux/logs/` | 后台进程日志，也可以用 `botmux logs` 查看 |
 | `~/.botmux/bin/botmux` | 全局 `botmux` 命令的入口脚本（自动写入） |
 | `~/.botmux/lark-scopes.json` | 推荐申请的飞书权限完整清单（setup 时写出，复制后到开放平台批量导入） |
+| `~/.botmux/lark-scopes.lark.json` | Lark 国际版可导入的权限清单（去掉 Lark 后台批量导入不接受的权限；Lark bot 的 setup 列出手动配置步骤时写出） |
 | `~/.botmux/.dashboard-port` | Dashboard 实际监听的端口 |
 | `~/.botmux/.dashboard-secret` | Dashboard 签名密钥（权限 0600，不要外传） |
 | `~/.botmux/audit/` | Dashboard 终端接管审计日志 |

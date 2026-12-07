@@ -882,6 +882,12 @@ export function TerminalPane(props: PaneCommonProps & {
               </div>
             ) : null}
           </>
+        ) : (touch || !props.authenticated) && !externalTerminalUrl && viewLinkPhase === 'suspended' ? (
+          <div className="wb-pane-empty" role="status">
+            <span aria-hidden="true">›_</span>
+            <strong>会话已挂起</strong>
+            <p>发送会话消息可唤醒终端。恢复后将自动连接。</p>
+          </div>
         ) : (touch || !props.authenticated) && !externalTerminalUrl && terminalUrl ? (
           // A terminal exists, we just have no credential for it yet. Say so
           // instead of framing a URL that would answer "Forbidden". 触屏即使已登录也走

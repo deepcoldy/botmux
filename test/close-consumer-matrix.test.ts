@@ -131,6 +131,14 @@ const CONSUMERS: Record<string, Rule> = {
       + 'replays the residual.',
     count: 2,
   },
+  'core/dashboard-ipc-server.ts::stop::closeSession': {
+    category: 'infrastructure',
+    why: 'The administrative capacity route reuses closeSession with its exact token; it returns the whole refused/residual outcome and occupied snapshot, never an accounting reset.',
+  },
+  'core/worker-pool.ts::work::closeSession': {
+    category: 'infrastructure',
+    why: 'The administrative stop wrapper retains refusal/residual and timeout outcomes, releases only the captured token after independently confirmed teardown, and returns the complete close result.',
+  },
   'core/dashboard-ipc-server.ts::closeCurrentGeneration::closeSession': {
     category: 'infrastructure',
     why: 'The close route returns the complete refusal/residual result unchanged; this wrapper only captures the pool-selected generation release ticket.',
@@ -248,7 +256,7 @@ const CONSUMERS: Record<string, Rule> = {
     why: 'Assistant-mode owner left / mode enabled: stops workers that cannot be suspended; '
       + 'no UI is waiting, the wrapper logs refusal and residual.',
   },
-  'daemon.ts::handleThreadReplyAdmitted::closeSession': {
+  'daemon.ts::handleThreadReplyAdmittedInner::closeSession': {
     category: 'user_surface',
     why: '`@session fresh` (dispatch --into --session-mode fresh) on a live topic session: a refusal '
       + 'keeps the session and replies error + remote taskId in the topic; a residual is replied with '

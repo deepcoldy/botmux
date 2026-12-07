@@ -8,7 +8,8 @@ import { t } from './ui.js';
 import { controlCsrfHeaders } from './control-csrf.js';
 import type { WecomOnboardingSnapshot } from '../../im/wecom/contract/dashboard-dto.js';
 import { cliAvailabilityStatus, useCliAvailability } from './cli-availability.js';
-import type { ProviderId } from './providers/types.js';
+// DingTalk setup/identify remains host CLI-only.
+export type OnboardingPlatform = 'lark' | 'wecom';
 
 import {OPEN_BOT_ONBOARDING_EVENT, BOT_ONBOARDING_COMPLETED_EVENT} from './bot-onboarding-events.js';
 export {OPEN_BOT_ONBOARDING_EVENT, BOT_ONBOARDING_COMPLETED_EVENT};
@@ -51,6 +52,8 @@ type OnboardingPermission = {
   /** 提交后回读仍是草稿或状态未知；有值时不能显示已发布/已可使用。 */
   versionWarning?: string;
   scopeWarning?: string;
+  /** 事件订阅未能确认（订阅/回读失败，或 Lark 应用信息接口不返回事件订阅）；CLI 同样会打印。 */
+  eventWarning?: string;
   /** 与 ok 独立：权限/发版全绿也可能没写上 redirect 白名单（见服务端同名字段注释）。 */
   redirectConfigured?: boolean;
   redirectWarning?: string;
@@ -565,6 +568,9 @@ export function PermissionSummary(props: { job: OnboardingJob }): React.JSX.Elem
           <p className="hint-warn" data-onboarding-version-warning="">{permission.versionWarning}</p>
         ) : null}
         {permission.scopeWarning ? <p className="hint-warn">{permission.scopeWarning}</p> : null}
+        {permission.eventWarning ? (
+          <p className="hint-warn" data-onboarding-event-warning="">{permission.eventWarning}</p>
+        ) : null}
         <ApprovalDeferredNotice permission={permission} />
         <RedirectWarning permission={permission} />
       </>
@@ -816,7 +822,7 @@ function OnboardingJobView(props: {
 }
 
 function OnboardingForm(props: {
-  platform: ProviderId;
+  platform: OnboardingPlatform;
   wecomMode: 'qr' | 'manual';
   backend: 'pty' | 'tmux';
   botId: string;
@@ -851,7 +857,7 @@ function OnboardingForm(props: {
   );
   const modelDisabled = selectedCli?.gateway === 'ttadk' && selectedCli.acceptsModel === false;
   // live 探测当前 CLI 的可用模型（ttadk 网关项保持现状，只用静态建议列表）。
-  const [detectedModels, setDetectedModels] = useState<{ models: string[]; source: 'live' | 'static' } | null>(null);
+  const [detectedModels, setDetectedModels] = useState<{ models: string[]; source: 'live' | 'static'; claudePickerReplace?: boolean } | null>(null);
   const cliId = props.form.cliId;
   useEffect(() => {
     if (selectedCli?.gateway === 'ttadk') {
@@ -1108,6 +1114,7 @@ function OnboardingForm(props: {
             detectedLabel={detectedLiveCount > 0
               ? t('botDefaults.modelPickerDetected', { count: detectedLiveCount })
               : undefined}
+            strictCatalogue={detectedModels?.claudePickerReplace === true}
           />
         </div>
       ) : null}
@@ -1302,7 +1309,7 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
   // 企业微信是旁路入口：只有服务端在 cli-options 里声明 canCreateWecomBot 时才露出。
   const [wecomCreatable, setWecomCreatable] = useState(false);
   // 打开即飞书流程（与企微接入前一致）；企业微信只能经旁路入口切换进来。
-  const [platform, setPlatform] = useState<ProviderId>('lark');
+  const [platform, setPlatform] = useState<OnboardingPlatform>('lark');
   const [wecomMode, setWecomMode] = useState<'qr' | 'manual'>('qr');
   const [backend, setBackend] = useState<'pty' | 'tmux'>('pty');
   const [botId, setBotId] = useState('');
@@ -1716,7 +1723,7 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
 
   // 在飞书表单与企业微信流程之间切换：放下当前的企业微信任务，回到所选平台的表单。
   // 切到企业微信时（recover）先找回本账号还没结束、或可以续接的企业微信任务。
-  const selectPlatform = useCallback((next: ProviderId, recover = true) => {
+  const selectPlatform = useCallback((next: OnboardingPlatform, recover = true) => {
     if (next === 'wecom' && !wecomAllowedRef.current) return;
     releaseWecomJob();
     setSubmitting(false);

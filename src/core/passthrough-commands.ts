@@ -69,6 +69,9 @@ export const LOCAL_CLI_COMMANDS: ReadonlySet<string> = new Set([
   '/plugin', '/plugins', '/diff', '/clear', '/new', '/config', '/help', '/memory',
   '/permissions', '/approvals', '/doctor', '/agents', '/hooks', '/resume',
   '/export', '/theme', '/vim', '/statusline', '/output-style',
+  // Claude Code: `/advisor <model|off>` only switches the advisor model locally
+  // ("Advisor set to …", composer back to empty; checked on 2.1.334).
+  '/advisor',
 ]);
 
 export function isLocalCliCommand(cmd: string): boolean {
@@ -119,7 +122,7 @@ export const SLASH_COMMAND_SHAPE = /^\/[a-z0-9][a-z0-9:_-]*$/;
  * left 11 PTY quick-action buttons that silently did nothing. Any gate deciding
  * "can this CLI receive typed input" must call the predicate below, never
  * hand-write a member of this set. */
-const NO_RAW_PASSTHROUGH_CLI_IDS: ReadonlySet<string> = new Set(['codex-app', 'mira', 'mir', 'dsh', 'ebsd', 'minimax', 'atomcode', 'riff']);
+const NO_RAW_PASSTHROUGH_CLI_IDS: ReadonlySet<string> = new Set(['codex-app', 'mira', 'mir', 'dsh', 'ebsd', 'minimax', 'atomcode', 'qodercli', 'riff']);
 
 /**
  * True for a CLI with no raw-passthrough surface (see
@@ -151,13 +154,13 @@ export function cliHasNoRawPassthroughSurface(
   return NO_RAW_PASSTHROUGH_CLI_IDS.has(cliId);
 }
 
-/** Card compaction can also use MiniMax/AtomCode's framed ACP input. This narrow
+/** Card compaction can also use MiniMax/AtomCode/Qoder CLI's framed ACP input. This narrow
  * capability does not enable arbitrary raw TUI commands for their runners. */
 export function cliSupportsCompactAction(
   cliId: string | undefined,
   opts?: { dshRuntime?: 'official' | 'tui' },
 ): boolean {
-  return cliId === 'minimax' || cliId === 'atomcode' || !cliHasNoRawPassthroughSurface(cliId, opts);
+  return cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || !cliHasNoRawPassthroughSurface(cliId, opts);
 }
 
 /**
@@ -230,6 +233,18 @@ export function parseCustomPassthroughInput(raw: string): string[] {
     }
   }
   return [...new Set(out)];
+}
+
+/**
+ * True when a slash-command invocation carries non-whitespace arguments after
+ * its leading `/command` token (e.g. `/model gemini-3.1-pro` → true, `/model`
+ * or `/model   ` → false). Used for adapter-declared commands whose bare form
+ * opens an interactive modal while their parameterized form executes inline.
+ */
+export function slashInvocationHasArgs(content: string): boolean {
+  const trimmed = content.trim();
+  if (!trimmed.startsWith('/')) return false;
+  return /^\/\S+\s+\S/.test(trimmed);
 }
 
 /**

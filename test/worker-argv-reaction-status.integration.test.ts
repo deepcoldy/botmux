@@ -7,6 +7,7 @@ import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker
 import { SessionController } from '../src/core/session-controller.js';
 import { SessionContractStore } from '../src/services/session-contract-store.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
+import { FAKE_PI_SUBMIT_READY_EMIT } from './helpers/fake-pi-submit-ready.js';
 
 const children = new Set<ChildProcess>();
 const tempDirs = new Set<string>();
@@ -55,6 +56,41 @@ afterEach(async () => {
   tempDirs.clear();
 });
 
+// Timing budgets for the real-worker chain exercised by this file. Every case
+// spawns a compiled worker (a large module graph plus the native node-pty
+// binding) and a fake CLI, then drives real PTY frames, the idle detector and
+// the Pi transcript bridge. The wait helpers below used hardcoded 10s windows
+// (12s for readiness/IPC waits) sized on an idle host. Under the Bun shard's
+// one-file-per-process isolation at the shard's four-way concurrency on a
+// saturated runner, cold scheduling plus the scaled quiescence/probe ticks
+// pushed the busy-marker waits to 10.7-11.4s and the 10s deadline fired first
+// in repeated CI waves (#4376; same family as #4513/#4531, hardened by
+// #4624/#4640). The caps only bound a genuinely stuck chain: every wait
+// returns as soon as its deterministic signal is observed.
+//
+// Budget hierarchy — no individual wait may outlive its case timeout:
+//   WORKER_BOOT_TIMEOUT_MS  60s  worker cold start through the first bridge /
+//                                spawn marker. The snapshot compile runs in
+//                                beforeAll (120s hook budget) and is not counted
+//                                here; on a starved shard the worker boot chain
+//                                alone once took ~9s (#2511).
+//   EVENT_TIMEOUT_MS        30s  one post-boot behavioural signal (a screen
+//                                frame, a log marker, settled idle,
+//                                prompt_ready, an IPC message).
+//   CASE_TIMEOUT_MS        120s  per-case ceiling, below the Bun shard runner's
+//                                180s per-test default and above the longest
+//                                staged chain in this file.
+const WORKER_BOOT_TIMEOUT_MS = 60_000;
+const EVENT_TIMEOUT_MS = 30_000;
+const CASE_TIMEOUT_MS = 120_000;
+const POLL_INTERVAL_MS = 25;
+
+function childStateLabel(child: ChildProcess): string {
+  return child.exitCode === null && child.signalCode === null
+    ? `pid=${child.pid} running`
+    : `pid=${child.pid} exitCode=${child.exitCode ?? '-'} signal=${child.signalCode ?? '-'}`;
+}
+
 async function waitForScreenUpdates(
   child: ChildProcess,
   messages: WorkerToDaemon[],
@@ -64,8 +100,10 @@ async function waitForScreenUpdates(
     message: Extract<WorkerToDaemon, { type: 'screen_update' }>,
   ) => boolean = () => true,
   description = 'screen updates',
+  timeoutMs: number = EVENT_TIMEOUT_MS,
 ): Promise<Array<Extract<WorkerToDaemon, { type: 'screen_update' }>>> {
-  const deadline = Date.now() + 10_000;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
   while (Date.now() < deadline) {
     const updates = messages.filter(
       (message): message is Extract<WorkerToDaemon, { type: 'screen_update' }> =>
@@ -73,12 +111,13 @@ async function waitForScreenUpdates(
     );
     if (updates.length >= count) return updates;
     if (child.exitCode !== null || child.signalCode !== null) {
-      throw new Error(`worker exited before ${count} ${description}\n${logs.join('')}`);
+      throw new Error(`worker exited before ${count} ${description} (${childStateLabel(child)})\n${logs.join('')}`);
     }
-    await new Promise(resolvePromise => setTimeout(resolvePromise, 25));
+    await new Promise(resolvePromise => setTimeout(resolvePromise, POLL_INTERVAL_MS));
   }
   throw new Error(
-    `timed out waiting for ${count} ${description}: ${JSON.stringify(messages)}\n${logs.join('')}`,
+    `timed out waiting for ${count} ${description} after ${Date.now() - startedAt}ms `
+    + `(budget ${timeoutMs}ms; ${childStateLabel(child)}): ${JSON.stringify(messages)}\n${logs.join('')}`,
   );
 }
 
@@ -104,8 +143,10 @@ async function waitForSettledIdle(
   messages: WorkerToDaemon[],
   logs: string[],
   quietMs = 500,
+  timeoutMs: number = EVENT_TIMEOUT_MS,
 ): Promise<Array<Extract<WorkerToDaemon, { type: 'screen_update' }>>> {
-  const deadline = Date.now() + 10_000;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
   let idleSince: number | undefined;
   while (Date.now() < deadline) {
     const updates = messages.filter(
@@ -119,56 +160,59 @@ async function waitForSettledIdle(
       idleSince = undefined;
     }
     if (child.exitCode !== null || child.signalCode !== null) {
-      throw new Error(`worker exited before the screen settled idle\n${logs.join('')}`);
+      throw new Error(`worker exited before the screen settled idle (${childStateLabel(child)})\n${logs.join('')}`);
     }
-    await new Promise(resolvePromise => setTimeout(resolvePromise, 25));
+    await new Promise(resolvePromise => setTimeout(resolvePromise, POLL_INTERVAL_MS));
   }
   throw new Error(
-    `timed out waiting for the screen to settle idle: ${JSON.stringify(messages)}\n${logs.join('')}`,
+    `timed out waiting for the screen to settle idle after ${Date.now() - startedAt}ms `
+    + `(budget ${timeoutMs}ms; ${childStateLabel(child)}): ${JSON.stringify(messages)}\n${logs.join('')}`,
   );
 }
-
-/**
- * Worker boot — transpiling src/worker.ts, init, spawning the CLI — runs on the
- * host's time, not the behaviour under test. On a starved bun-test shard it
- * alone took ~9s (#2511), so a test whose first 10s window had to cover boot
- * plus the behaviour timed out right as the behaviour happened. Waiting for
- * boot on its own keeps each behaviour window measured from the spawn: a real
- * regression still fails within that window, a slow host only waits longer.
- */
-const WORKER_BOOT_TIMEOUT_MS = 20_000;
 
 async function waitForLog(
   child: ChildProcess,
   logs: string[],
   needle: string,
-  timeoutMs = 10_000,
+  timeoutMs: number = EVENT_TIMEOUT_MS,
 ): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
   while (Date.now() < deadline) {
-    if (logs.some(entry => entry.includes(needle))) return;
+    // Match the joined stream, not a single stdout chunk: under load a long
+    // marker line can be split across data chunks (same hardening as the
+    // #4640 Pi-queued/Grok fixes).
+    if (logs.join('').includes(needle)) return;
     if (child.exitCode !== null || child.signalCode !== null) {
-      throw new Error(`worker exited before log "${needle}"\n${logs.join('')}`);
+      throw new Error(`worker exited before log "${needle}" (${childStateLabel(child)})\n${logs.join('')}`);
     }
-    await new Promise(resolvePromise => setTimeout(resolvePromise, 25));
+    await new Promise(resolvePromise => setTimeout(resolvePromise, POLL_INTERVAL_MS));
   }
-  throw new Error(`timed out waiting for log "${needle}"\n${logs.join('')}`);
+  throw new Error(
+    `timed out waiting for log "${needle}" after ${Date.now() - startedAt}ms `
+    + `(budget ${timeoutMs}ms; ${childStateLabel(child)})\n${logs.join('')}`,
+  );
 }
 
 async function waitForPromptReady(
   child: ChildProcess,
   messages: WorkerToDaemon[],
   logs: string[],
+  timeoutMs: number = EVENT_TIMEOUT_MS,
 ): Promise<void> {
-  const deadline = Date.now() + 12_000;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
   while (Date.now() < deadline) {
     if (messages.some(message => message.type === 'prompt_ready')) return;
     if (child.exitCode !== null || child.signalCode !== null) {
-      throw new Error(`worker pid=${child.pid} exited before prompt_ready (code=${child.exitCode}, signal=${child.signalCode})\n${JSON.stringify(messages)}\n${logs.join('')}`);
+      throw new Error(`worker ${childStateLabel(child)} exited before prompt_ready\n${JSON.stringify(messages)}\n${logs.join('')}`);
     }
-    await new Promise(resolvePromise => setTimeout(resolvePromise, 25));
+    await new Promise(resolvePromise => setTimeout(resolvePromise, POLL_INTERVAL_MS));
   }
-  throw new Error(`timed out waiting for prompt_ready: ${JSON.stringify(messages)}\n${logs.join('')}`);
+  throw new Error(
+    `timed out waiting for prompt_ready after ${Date.now() - startedAt}ms `
+    + `(budget ${timeoutMs}ms; ${childStateLabel(child)}): ${JSON.stringify(messages)}\n${logs.join('')}`,
+  );
 }
 
 async function waitForMessage<T extends WorkerToDaemon['type']>(
@@ -176,17 +220,23 @@ async function waitForMessage<T extends WorkerToDaemon['type']>(
   messages: WorkerToDaemon[],
   type: T,
   logs: string[],
+  predicate: (message: Extract<WorkerToDaemon, { type: T }>) => boolean = () => true,
+  timeoutMs: number = EVENT_TIMEOUT_MS,
 ): Promise<Extract<WorkerToDaemon, { type: T }>> {
-  const deadline = Date.now() + 12_000;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
   while (Date.now() < deadline) {
-    const found = messages.find((m): m is Extract<WorkerToDaemon, { type: T }> => m.type === type);
+    const found = messages.find((m): m is Extract<WorkerToDaemon, { type: T }> => m.type === type && predicate(m));
     if (found) return found;
     if (child.exitCode !== null || child.signalCode !== null) {
-      throw new Error(`worker exited before ${type}\n${logs.join('')}`);
+      throw new Error(`worker exited before ${type} (${childStateLabel(child)})\n${logs.join('')}`);
     }
-    await new Promise(resolvePromise => setTimeout(resolvePromise, 25));
+    await new Promise(resolvePromise => setTimeout(resolvePromise, POLL_INTERVAL_MS));
   }
-  throw new Error(`timed out waiting for ${type}: ${JSON.stringify(messages)}\n${logs.join('')}`);
+  throw new Error(
+    `timed out waiting for ${type} after ${Date.now() - startedAt}ms `
+    + `(budget ${timeoutMs}ms; ${childStateLabel(child)}): ${JSON.stringify(messages)}\n${logs.join('')}`,
+  );
 }
 
 /** A Pi transcript `message` record, shaped like SessionManager's JSONL. */
@@ -265,9 +315,9 @@ setInterval(() => {}, 1_000);
       larkAppSecret: 'secret',
     } satisfies DaemonToWorker);
 
-    await waitForLog(child, logs, 'model_backend_variant="max"', 30_000);
+    await waitForLog(child, logs, 'model_backend_variant="max"', WORKER_BOOT_TIMEOUT_MS);
     expect(logs.join('')).toContain('Spawning fresh CLI:');
-  }, 40_000);
+  }, CASE_TIMEOUT_MS);
 
   it('attaches a spawned OMP bridge and quiet-flushes one trailing final', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-omp-quiet-final-'));
@@ -323,7 +373,7 @@ setInterval(() => {}, 1_000);
       larkAppSecret: 'secret',
     } satisfies DaemonToWorker);
 
-    await waitForLog(child, logs, 'Codex bridge fresh-empty:');
+    await waitForLog(child, logs, 'Codex bridge fresh-empty:', WORKER_BOOT_TIMEOUT_MS);
     await waitForPromptReady(child, messages, logs);
     child.send({
       type: 'message',
@@ -340,17 +390,19 @@ setInterval(() => {}, 1_000);
     expect(messages.some(message =>
       message.type === 'final_output' && message.turnId === 'om_omp_turn')).toBe(false);
 
-    const deadline = Date.now() + 8_000;
-    while (Date.now() < deadline && !messages.some(message =>
-      message.type === 'final_output' && message.turnId === 'om_omp_turn')) {
-      await new Promise(resolvePromise => setTimeout(resolvePromise, 25));
-    }
+    const finalMessage = await waitForMessage(
+      child,
+      messages,
+      'final_output',
+      logs,
+      message => message.turnId === 'om_omp_turn',
+    );
     const finals = messages.filter(message =>
       message.type === 'final_output' && message.turnId === 'om_omp_turn');
     expect(finals).toHaveLength(1);
-    expect(finals[0]).toMatchObject({ content: 'OMP final answer' });
+    expect(finalMessage).toMatchObject({ content: 'OMP final answer' });
     expect(logs.join('')).toContain('Codex bridge fresh-empty:');
-  }, 20_000);
+  }, CASE_TIMEOUT_MS);
 
   it('waits for the committed ebsd terminal marker instead of quiet-flushing the visible stop', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-ebsd-terminal-'));
@@ -409,7 +461,7 @@ setInterval(() => {}, 1_000);
       larkAppSecret: 'secret',
     } satisfies DaemonToWorker);
 
-    await waitForLog(child, logs, 'Codex bridge fresh-empty:');
+    await waitForLog(child, logs, 'Codex bridge fresh-empty:', WORKER_BOOT_TIMEOUT_MS);
     // The worker's spawn log records the exact fixed argv; the fake's own
     // argv echo never reaches worker stdout (PTY output is not mirrored).
     expect(logs.join('')).toContain('fake-ebsd botmux --session-id sid-worker-ebsd-terminal --auth-mode service');
@@ -449,16 +501,18 @@ setInterval(() => {}, 1_000);
       },
     }) + '\n');
 
-    const deadline = Date.now() + 8_000;
-    while (Date.now() < deadline && !messages.some(message =>
-      message.type === 'final_output' && message.turnId === 'om_ebsd_turn')) {
-      await new Promise(resolvePromise => setTimeout(resolvePromise, 25));
-    }
+    const finalMessage = await waitForMessage(
+      child,
+      messages,
+      'final_output',
+      logs,
+      message => message.turnId === 'om_ebsd_turn',
+    );
     const finals = messages.filter(message =>
       message.type === 'final_output' && message.turnId === 'om_ebsd_turn');
     expect(finals, logs.join('')).toHaveLength(1);
-    expect(finals[0]).toMatchObject({ content: 'visible ebsd answer' });
-  }, 25_000);
+    expect(finalMessage).toMatchObject({ content: 'visible ebsd answer' });
+  }, CASE_TIMEOUT_MS);
 
   it('keeps an argv-baked Pi turn working until its viewport loses Working...', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-pi-busy-'));
@@ -476,15 +530,29 @@ setInterval(() => {}, 1_000);
     const transcriptPath = join(piSessionsDir, `20260810120000_${cliSessionId}.jsonl`);
     writeFileSync(transcriptPath, '');
 
+    const busyStartTrigger = join(root, 'busy-start');
     const clearTrigger = join(root, 'clear-busy');
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
-process.stdout.write('Working...\\n');
-const iv = setInterval(() => {
-  if (!fs.existsSync(${JSON.stringify(clearTrigger)})) return;
-  clearInterval(iv);
-  process.stdout.write('\\x1b[2J\\x1b[HDone after transcript final\\n');
+const busyStart = ${JSON.stringify(busyStartTrigger)};
+const clearTrigger = ${JSON.stringify(clearTrigger)};
+// The Working frame is phase-driven (opened via busyStart), not emitted at
+// startup: the submit-ready OSC proof above is processed first and its
+// rejected ready edge runs idleDetector.reset(), which cancels the quiescence
+// timer armed by a frame coalesced into the same PTY read. Opening the frame
+// after the test observes that barrier arms the 700ms screen-idle timer after
+// the reset, so the busy-marker deferral is deterministic under load (#4376).
+const paintBusy = setInterval(() => {
+  if (!fs.existsSync(busyStart)) return;
+  clearInterval(paintBusy);
+  process.stdout.write('Working...\\n');
+  const clearBusy = setInterval(() => {
+    if (!fs.existsSync(clearTrigger)) return;
+    clearInterval(clearBusy);
+    process.stdout.write('\\x1b[2J\\x1b[HDone after transcript final\\n');
+  }, 25);
 }, 25);
 setInterval(() => {}, 1_000);
 `);
@@ -522,7 +590,13 @@ setInterval(() => {}, 1_000);
       turnId: 'om_turn',
     } satisfies DaemonToWorker);
 
-    await waitForLog(child, logs, 'Codex bridge fresh-empty:');
+    await waitForLog(child, logs, 'Codex bridge fresh-empty:', WORKER_BOOT_TIMEOUT_MS);
+    // Barrier before opening the phase-gated busy frame: the submit-ready
+    // proof's rejected ready edge runs idleDetector.reset() on a microtask;
+    // observing its log means that reset has settled, so the Working frame's
+    // quiescence timer is armed afterwards and cannot be cancelled by coalescing.
+    await waitForLog(child, logs, 'Pi session_start submit-ready marker received', WORKER_BOOT_TIMEOUT_MS);
+    writeFileSync(busyStartTrigger, '');
     appendFileSync(transcriptPath, piTranscriptRecord('user', 'hello from argv'));
 
     await waitForLog(child, logs, 'screen-idle: authoritative viewport still shows busy marker');
@@ -535,7 +609,7 @@ setInterval(() => {}, 1_000);
     const updates = await waitForSettledIdle(child, messages, logs);
     expect(updates[0]?.status).toBe('working');
     expect(updates.at(-1)?.status).toBe('idle');
-  }, 20_000);
+  }, CASE_TIMEOUT_MS);
 
   it('holds prompt ready while Pi 1.3.0 still animates its `⠴ Working` border line', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-pi13-busy-'));
@@ -556,6 +630,7 @@ setInterval(() => {}, 1_000);
     const busyStopMarker = join(root, 'busy-stopped');
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 const frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 let frame = 0;
@@ -613,11 +688,18 @@ setInterval(() => {}, 1_000);
       turnId: 'om_turn',
     } satisfies DaemonToWorker);
 
-    await waitForLog(child, logs, 'Codex bridge fresh-empty:');
+    await waitForLog(child, logs, 'Codex bridge fresh-empty:', WORKER_BOOT_TIMEOUT_MS);
     // Real Pi paints its busy line before it can write a final. Under load the
     // fake's first frame can lag the bridge attach, so wait until the worker's
     // own screen shows it before ending the turn in the transcript.
     await waitForScreenUpdates(child, messages, 1, logs, update => /[\u2800-\u28FF] Working/.test(update.content), 'a screen showing the busy line');
+    // The Pi submit-ready proof can drive one early argv-gate re-arm at
+    // session_start, before the fake's first busy frame; with the proof
+    // handler's conditional flush that rejection is safe. This test guards the
+    // stronger property that the animating Pi 1.3.0 border is recognised as
+    // turn-start evidence once it is on screen, so scope the no-rearm
+    // assertion to log output produced after the busy line was observed.
+    const logsBeforeBusyLine = logs.join('').length;
     // The transcript says the turn is over while the TUI is still busy — the
     // exact window where Pi's transcript final precedes its busy line clearing.
     appendFileSync(transcriptPath,
@@ -631,8 +713,8 @@ setInterval(() => {}, 1_000);
     await waitForPromptReady(child, messages, logs);
     const busyStoppedAt = Number(readFileSync(busyStopMarker, 'utf8'));
     expect(promptReadyAt[0]).toBeGreaterThanOrEqual(busyStoppedAt);
-    expect(logs.join('')).not.toContain('Argv-baked first prompt has not visibly started');
-  }, 30_000);
+    expect(logs.join('').slice(logsBeforeBusyLine)).not.toContain('Argv-baked first prompt has not visibly started');
+  }, CASE_TIMEOUT_MS);
 
   it('does not fail open to idle at the 90s grace while the PTY is still streaming', async () => {
     // The argv first-turn gate fails open after 90s without start evidence
@@ -649,6 +731,7 @@ setInterval(() => {}, 1_000);
     const busyStopMarker = join(root, 'busy-stopped');
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 const frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 let frame = 0;
@@ -707,7 +790,7 @@ setInterval(() => {}, 1_000);
       turnId: 'om_turn',
     } satisfies DaemonToWorker);
 
-    await waitForLog(child, logs, 'holding fail-open until it goes quiet', 25_000);
+    await waitForLog(child, logs, 'holding fail-open until it goes quiet', EVENT_TIMEOUT_MS);
     await new Promise(resolvePromise => setTimeout(resolvePromise, 1_000));
     expect(promptReadyAt, logs.join('')).toHaveLength(0);
     writeFileSync(stopTrigger, '');
@@ -715,7 +798,7 @@ setInterval(() => {}, 1_000);
     await waitForPromptReady(child, messages, logs);
     const busyStoppedAt = Number(readFileSync(busyStopMarker, 'utf8'));
     expect(promptReadyAt[0]).toBeGreaterThanOrEqual(busyStoppedAt);
-  }, 60_000);
+  }, CASE_TIMEOUT_MS);
 
   it('defers a Pi transcript final that lands while the viewport still shows Working...', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-pi-external-busy-'));
@@ -731,15 +814,29 @@ setInterval(() => {}, 1_000);
     const transcriptPath = join(piSessionsDir, `20260810120000_${cliSessionId}.jsonl`);
     writeFileSync(transcriptPath, '');
 
+    const busyStartTrigger = join(root, 'busy-start');
     const clearTrigger = join(root, 'clear-busy');
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
-process.stdout.write('Working...\\n');
-const iv = setInterval(() => {
-  if (!fs.existsSync(${JSON.stringify(clearTrigger)})) return;
-  clearInterval(iv);
-  process.stdout.write('\\x1b[2J\\x1b[HDone after transcript final\\n');
+const busyStart = ${JSON.stringify(busyStartTrigger)};
+const clearTrigger = ${JSON.stringify(clearTrigger)};
+// The Working frame is phase-driven (opened via busyStart), not emitted at
+// startup: the submit-ready OSC proof above is processed first and its
+// rejected ready edge runs idleDetector.reset(), which cancels the quiescence
+// timer armed by a frame coalesced into the same PTY read. Opening the frame
+// after the test observes that barrier arms the 700ms screen-idle timer after
+// the reset, so the busy-marker deferral is deterministic under load (#4376).
+const paintBusy = setInterval(() => {
+  if (!fs.existsSync(busyStart)) return;
+  clearInterval(paintBusy);
+  process.stdout.write('Working...\\n');
+  const clearBusy = setInterval(() => {
+    if (!fs.existsSync(clearTrigger)) return;
+    clearInterval(clearBusy);
+    process.stdout.write('\\x1b[2J\\x1b[HDone after transcript final\\n');
+  }, 25);
 }, 25);
 setInterval(() => {}, 1_000);
 `);
@@ -777,7 +874,10 @@ setInterval(() => {}, 1_000);
       turnId: 'om_turn',
     } satisfies DaemonToWorker);
 
-    await waitForLog(child, logs, 'Codex bridge fresh-empty:');
+    await waitForLog(child, logs, 'Codex bridge fresh-empty:', WORKER_BOOT_TIMEOUT_MS);
+    // Same submit-ready reset barrier as the argv-baked variant above.
+    await waitForLog(child, logs, 'Pi session_start submit-ready marker received', WORKER_BOOT_TIMEOUT_MS);
+    writeFileSync(busyStartTrigger, '');
     appendFileSync(transcriptPath, piTranscriptRecord('user', 'hello from argv'));
     await waitForLog(child, logs, 'screen-idle: authoritative viewport still shows busy marker');
 
@@ -803,7 +903,7 @@ setInterval(() => {}, 1_000);
       'idle screen update',
     );
     expect(updates.at(-1)?.status).toBe('idle');
-  }, 25_000);
+  }, CASE_TIMEOUT_MS);
 
   it('publishes a working card during an argv-baked first turn before it completes', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-pi-first-turn-'));
@@ -833,15 +933,29 @@ setInterval(() => {}, 1_000);
     // whole first turn, then clears the screen so the turn settles idle. The
     // window must span at least a couple of SCREEN_UPDATE_INTERVAL_MS ticks so the
     // first-turn publisher gets a chance to emit the projected working.
+    const busyStartTrigger = join(root, 'busy-start');
     const clearTrigger = join(root, 'clear-busy');
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
-process.stdout.write('Working...\\n');
-const iv = setInterval(() => {
-  if (!fs.existsSync(${JSON.stringify(clearTrigger)})) return;
-  clearInterval(iv);
-  process.stdout.write('\\x1b[2J\\x1b[HDone after transcript final\\n');
+const busyStart = ${JSON.stringify(busyStartTrigger)};
+const clearTrigger = ${JSON.stringify(clearTrigger)};
+// The Working frame is phase-driven (opened via busyStart), not emitted at
+// startup: the submit-ready OSC proof above is processed first and its
+// rejected ready edge runs idleDetector.reset(), which cancels the quiescence
+// timer armed by a frame coalesced into the same PTY read. Opening the frame
+// after the test observes that barrier arms the 700ms screen-idle timer after
+// the reset, so the busy-marker deferral is deterministic under load (#4376).
+const paintBusy = setInterval(() => {
+  if (!fs.existsSync(busyStart)) return;
+  clearInterval(paintBusy);
+  process.stdout.write('Working...\\n');
+  const clearBusy = setInterval(() => {
+    if (!fs.existsSync(clearTrigger)) return;
+    clearInterval(clearBusy);
+    process.stdout.write('\\x1b[2J\\x1b[HDone after transcript final\\n');
+  }, 25);
 }, 25);
 setInterval(() => {}, 1_000);
 `);
@@ -910,8 +1024,11 @@ setInterval(() => {}, 1_000);
       sessionCommand: { version: 2, execution },
     } satisfies DaemonToWorker);
 
-    await waitForLog(child, logs, 'Codex bridge fresh-empty:');
+    await waitForLog(child, logs, 'Codex bridge fresh-empty:', WORKER_BOOT_TIMEOUT_MS);
     appendFileSync(transcriptPath, piTranscriptRecord('user', 'hello from argv'));
+    // Open the phase-gated busy frame so the viewport carries the realistic
+    // Working marker while the first-turn publisher fires its projected working.
+    writeFileSync(busyStartTrigger, '');
 
     // The publisher must emit `working` WHILE the first turn is still running —
     // i.e. before prompt_ready. This log line is the proof it fired through the
@@ -960,7 +1077,7 @@ setInterval(() => {}, 1_000);
       'idle screen update',
     );
     expect(updates.at(-1)?.status).toBe('idle');
-  }, 25_000);
+  }, CASE_TIMEOUT_MS);
 
   it('re-arms a startup-window false idle until the argv-baked Pi first turn visibly starts', async () => {
     // Pi's TUI paints its input box seconds before the CLI begins consuming
@@ -988,6 +1105,7 @@ setInterval(() => {}, 1_000);
     const paintPhase = join(root, 'paint-phase');
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 let painted = '';
 setInterval(() => {
@@ -1066,7 +1184,7 @@ setInterval(() => {
     const updates = await waitForSettledIdle(child, messages, logs);
     expect(updates.some(message => message.status === 'working'), JSON.stringify(messages)).toBe(true);
     expect(updates.at(-1)?.status).toBe('idle');
-  }, WORKER_BOOT_TIMEOUT_MS + 30_000);
+  }, CASE_TIMEOUT_MS);
 
   it('delivers a message queued during startup even when every ready heuristic is lifecycle-blocked', async () => {
     // The terminate-gap deadlock: the argv first turn is transcript-started
@@ -1094,6 +1212,7 @@ setInterval(() => {
     // terminate leaves behind (screen back at the prompt, no terminal record).
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 process.stdout.write('┌─ pi ──────────┐\\n│ ❯ type here   │\\n└───────────────┘\\n');
 setInterval(() => {}, 1_000);
 `);
@@ -1131,7 +1250,7 @@ setInterval(() => {}, 1_000);
       turnId: 'om_turn',
     } satisfies DaemonToWorker);
 
-    await waitForLog(child, logs, 'Codex bridge fresh-empty:');
+    await waitForLog(child, logs, 'Codex bridge fresh-empty:', WORKER_BOOT_TIMEOUT_MS);
     // Turn starts on disk but never terminates (terminate:true gap).
     appendFileSync(transcriptPath, piTranscriptRecord('user', 'hello from argv'));
 
@@ -1151,7 +1270,7 @@ setInterval(() => {}, 1_000);
     // Delivery must not have required (or produced) a false ready edge: the
     // started-without-terminal first turn keeps the session non-ready.
     expect(messages.some(message => message.type === 'prompt_ready'), JSON.stringify(messages)).toBe(false);
-  }, 30_000);
+  }, CASE_TIMEOUT_MS);
 
   it('holds a startup-queued message until turn-start evidence appears, then delivers via type-ahead', async () => {
     // Startup input safety: before ANY turn-start evidence (no busy marker on
@@ -1178,6 +1297,7 @@ setInterval(() => {}, 1_000);
     const streamTrigger = join(root, 'emit-stream');
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 process.stdout.write('┌─ pi ──────────┐\\n│ ❯ type here   │\\n└───────────────┘\\n');
 const iv = setInterval(() => {
@@ -1221,7 +1341,7 @@ setInterval(() => {}, 1_000);
       turnId: 'om_turn',
     } satisfies DaemonToWorker);
 
-    await waitForLog(child, logs, 'Codex bridge fresh-empty:');
+    await waitForLog(child, logs, 'Codex bridge fresh-empty:', WORKER_BOOT_TIMEOUT_MS);
     // Follow-up during the no-evidence startup window → queues.
     child.send({
       type: 'message',
@@ -1248,7 +1368,7 @@ setInterval(() => {}, 1_000);
     writeFileSync(streamTrigger, '');
     await waitForLog(child, logs, 'Writing to PTY (flush): "second message please');
     expect(messages.some(message => message.type === 'prompt_ready'), JSON.stringify(messages)).toBe(false);
-  }, 35_000);
+  }, CASE_TIMEOUT_MS);
 
   it('delivers a startup-queued message when turn-start evidence lands after every probe and timeout died', async () => {
     // The slow-evidence deadlock: the transcript user record lands only AFTER
@@ -1272,6 +1392,7 @@ setInterval(() => {}, 1_000);
     // Input box once, then permanent silence.
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 process.stdout.write('┌─ pi ──────────┐\\n│ ❯ type here   │\\n└───────────────┘\\n');
 setInterval(() => {}, 1_000);
 `);
@@ -1310,7 +1431,7 @@ setInterval(() => {}, 1_000);
       turnId: 'om_turn',
     } satisfies DaemonToWorker);
 
-    await waitForLog(child, logs, 'Codex bridge fresh-empty:');
+    await waitForLog(child, logs, 'Codex bridge fresh-empty:', WORKER_BOOT_TIMEOUT_MS);
     const bridgeReadyAt = Date.now();
     child.send({
       type: 'message',
@@ -1336,7 +1457,7 @@ setInterval(() => {}, 1_000);
     await waitForLog(child, logs, 'releasing startup-queued input');
     await waitForLog(child, logs, 'Writing to PTY (flush): "second message please');
     expect(messages.some(message => message.type === 'prompt_ready'), JSON.stringify(messages)).toBe(false);
-  }, 40_000);
+  }, CASE_TIMEOUT_MS);
 
   it('never lets an idle escape between the two working edges on a Grok-class first turn', async () => {
     // Grok arms spawnArgvInitialPromptBusy (argv-baked prompt +
@@ -1438,7 +1559,9 @@ setInterval(() => {}, 1_000);
     } satisfies DaemonToWorker);
 
     // The first-turn publisher emits the projected working before any ready edge.
-    await waitForLog(child, logs, 'Argv-baked first prompt in flight — publishing projected working');
+    // This is the case's first synchronization point (no bridge wait ahead of
+    // it), so its budget covers the cold worker chain like the bridge waits.
+    await waitForLog(child, logs, 'Argv-baked first prompt in flight — publishing projected working', WORKER_BOOT_TIMEOUT_MS);
     // Then the Grok-class busy arm runs inside markPromptReady() and re-publishes
     // working. Reaching this log proves we passed the generic-snapshot point (9337)
     // that the fix must keep from emitting idle.
@@ -1463,7 +1586,7 @@ setInterval(() => {}, 1_000);
     expect(statuses.length, JSON.stringify(messages)).toBeGreaterThanOrEqual(1);
     expect(statuses.includes('working'), JSON.stringify(messages)).toBe(true);
     expect(statuses.includes('idle'), JSON.stringify(messages)).toBe(false);
-  }, 25_000);
+  }, CASE_TIMEOUT_MS);
 
   it.skipIf(!tmuxAvailable)('keeps an adopted Pi pane working until its viewport loses Working...', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-pi-adopt-busy-'));
@@ -1483,6 +1606,7 @@ setInterval(() => {}, 1_000);
     const finishBusy = join(root, 'finish-busy');
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 import('node:fs').then(({ existsSync }) => {
   const after = (file, text, next) => {
     const timer = setInterval(() => {
@@ -1538,7 +1662,7 @@ setInterval(() => {}, 1_000);
       adoptPaneRows: 50,
     } satisfies DaemonToWorker);
 
-    await waitForLog(child, logs, 'Adopt mode (tmux): observing', 20_000);
+    await waitForLog(child, logs, 'Adopt mode (tmux): observing', WORKER_BOOT_TIMEOUT_MS);
     writeFileSync(startBusy, '');
 
     // Quiescence fires while Working... is on screen: the adopt idle exit must
@@ -1550,7 +1674,7 @@ setInterval(() => {}, 1_000);
 
     writeFileSync(finishBusy, '');
     await waitForPromptReady(child, messages, logs);
-  }, 50_000);
+  }, CASE_TIMEOUT_MS);
 
   it.skipIf(!tmuxAvailable)('publishes the adopted tmux pane CLI pid and start identity before prompt_ready', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-adopt-attest-'));
@@ -1627,7 +1751,7 @@ setInterval(() => {}, 1_000);
       (m, i) => i > attestationIndex && m.type === 'managed_turn_origin' && m.turnId === 'om_turn',
     );
     expect(originAfterAttestation, JSON.stringify(messages)).toBeGreaterThan(attestationIndex);
-  }, 20_000);
+  }, CASE_TIMEOUT_MS);
 
   it('forces the synthetic working seed before classifying a limited settle', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-argv-reaction-'));
@@ -1688,5 +1812,5 @@ setInterval(() => {}, 1_000);
     ]);
     expect(updates[0]?.usageLimit).toBeUndefined();
     expect(updates[1]?.usageLimit?.limited).toBe(true);
-  }, WORKER_BOOT_TIMEOUT_MS + 15_000);
+  }, CASE_TIMEOUT_MS);
 });

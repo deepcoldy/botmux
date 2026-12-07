@@ -105,7 +105,7 @@ describe('feedback page filtering', () => {
     expect(more().props.disabled).toBe(true);
     change('feedback-bot', 'app-b');
     await submit();
-    await act(async () => oldPage.resolve(response({ items: [{ deliveryId: 'stale-page' }] })));
+    await act(async () => oldPage.resolve(response({ items: [{ deliveryId: 'stale-page', createdAt: '2026-10-27T10:00:00.000Z' }] })));
     expect(deliveryIds()).toEqual(['app-b-first']);
   });
 

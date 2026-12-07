@@ -1,5 +1,6 @@
 /**
- * Same-bot CLI/model fallback chain for quota and rate limits.
+ * Same-bot CLI/model fallback chain for quota and rate limits, and (opt-in)
+ * for a Claude turn that ended on an API safety refusal.
  *
  * Step 0 is the bot's own launch configuration; `steps` continue in order.
  * A session only ever moves forward along the chain. Each CLI occupies one
@@ -21,10 +22,28 @@ export interface QuotaFallbackChainStep {
   model?: string;
 }
 
+/**
+ * Where the chain's progress notices (same-CLI retry, switched) go.
+ * `thread` (default): the session's topic; `owner-dm`: a DM to the bot owner
+ * only; `off`: log only. A failed switch still asks the topic for a resend.
+ */
+export type QuotaFallbackNotice = 'thread' | 'owner-dm' | 'off';
+export const QUOTA_FALLBACK_NOTICES: readonly QuotaFallbackNotice[] = ['thread', 'owner-dm', 'off'];
+
+/**
+ * What moves a session along the chain. `refusal` is never a default: it hands
+ * the whole conversation to the next model's service, so a bot opts in by
+ * listing it, and it only ever switches the model on the same CLI.
+ */
+export type QuotaFallbackChainKind = QuotaFallbackKind | 'refusal';
+export const QUOTA_FALLBACK_CHAIN_KINDS: readonly QuotaFallbackChainKind[] = ['usage', 'rate', 'refusal'];
+
 export interface QuotaFallbackChainConfig {
   enabled: true;
-  kinds: QuotaFallbackKind[];
+  kinds: QuotaFallbackChainKind[];
   steps: QuotaFallbackChainStep[];
+  /** Missing means `thread`. */
+  notice?: Exclude<QuotaFallbackNotice, 'thread'>;
 }
 
 /** Where a session currently sits on its bot's chain (1-based step index). */
@@ -32,6 +51,9 @@ export interface QuotaFallbackSessionState {
   step: number;
   cliId: CliId;
   model?: string;
+  /** Logical turn (the user's original turn id) that already switched once
+   *  for a safety refusal; a refusal of its continuation does not switch again. */
+  refusalTurnId?: string;
 }
 
 export interface QuotaFallbackChainBot {
@@ -42,8 +64,8 @@ export interface QuotaFallbackChainBot {
 }
 
 export type QuotaFallbackChainNormalization =
-  | { config: QuotaFallbackChainConfig; error?: undefined }
-  | { config?: undefined; error?: string };
+  | { config: QuotaFallbackChainConfig; error?: undefined; warning?: string }
+  | { config?: undefined; error?: string; warning?: undefined };
 
 function knownCliId(value: unknown): CliId | undefined {
   if (typeof value !== 'string') return undefined;
@@ -69,8 +91,17 @@ export function normalizeQuotaFallbackChainConfig(
   if (isRemoteCliId(bot.cliId) || (bot.backendType !== undefined && isRemoteCliId(bot.backendType))) {
     return { error: 'quotaFallbackChain is not supported for remote backends' };
   }
-  const normalizedKinds = normalizeQuotaFallbackKinds(value.kinds, 'quotaFallbackChain');
+  const normalizedKinds = normalizeQuotaFallbackKinds(value.kinds, 'quotaFallbackChain', QUOTA_FALLBACK_CHAIN_KINDS);
   if ('error' in normalizedKinds) return { error: normalizedKinds.error };
+
+  // Only decides where notices go: an unknown non-null value warns and falls
+  // back to `thread` instead of disabling the whole chain. `undefined`/`null`
+  // mean unset and normalize to the default `thread` without a warning.
+  const warning = value.notice !== undefined && value.notice !== null
+    && !QUOTA_FALLBACK_NOTICES.includes(value.notice as QuotaFallbackNotice)
+    ? `quotaFallbackChain.notice must be one of ${QUOTA_FALLBACK_NOTICES.join(', ')}; using thread`
+    : undefined;
+  const notice = value.notice === 'owner-dm' || value.notice === 'off' ? value.notice : undefined;
 
   if (!Array.isArray(value.steps) || value.steps.length === 0) {
     return { error: 'quotaFallbackChain.steps must contain at least one step' };
@@ -112,14 +143,17 @@ export function normalizeQuotaFallbackChainConfig(
     steps.push(model ? { cliId, model } : { cliId });
     previous = { cliId, model };
   }
-  return { config: { enabled: true, kinds: normalizedKinds.kinds, steps } };
+  return {
+    config: { enabled: true, kinds: normalizedKinds.kinds, steps, ...(notice ? { notice } : {}) },
+    ...(warning ? { warning } : {}),
+  };
 }
 
 /** The step a session moves to after a limit of `kind`, if the chain has one. */
 export function nextQuotaFallbackStep(
   config: QuotaFallbackChainConfig | undefined,
   state: QuotaFallbackSessionState | undefined,
-  kind: QuotaFallbackKind,
+  kind: QuotaFallbackChainKind,
 ): { state: QuotaFallbackSessionState; step: QuotaFallbackChainStep } | undefined {
   if (!config?.enabled || !config.kinds.includes(kind)) return undefined;
   const index = state?.step ?? 0;
@@ -140,7 +174,7 @@ export function quotaFallbackAgentLabel(cliId: CliId, model?: string): string {
  * First input for the next agent. A fresh CLI is told to read the previous
  * agent's session file, the topic history and the workspace before continuing;
  * a same-CLI model switch resumes the native conversation and only needs the
- * continuation.
+ * continuation, worded for why the previous model stopped.
  */
 export function buildQuotaFallbackPrompt(input: {
   freshCli: boolean;
@@ -149,6 +183,7 @@ export function buildQuotaFallbackPrompt(input: {
   userPrompt: string;
   transcriptPath?: string;
   locale: Locale;
+  kind?: QuotaFallbackChainKind;
 }): string {
   const vars = { from: input.from, to: input.to };
   const head = input.freshCli
@@ -160,6 +195,7 @@ export function buildQuotaFallbackPrompt(input: {
         t('worker.quota_chain.handoff_history', {}, input.locale),
         t('worker.quota_chain.handoff_check', {}, input.locale),
       ].join('\n')
-    : t('worker.quota_chain.continue_prompt', vars, input.locale);
+    : t(input.kind === 'refusal' ? 'worker.quota_chain.continue_prompt_refusal' : 'worker.quota_chain.continue_prompt',
+      vars, input.locale);
   return `${head}\n\n${t('worker.quota_chain.request_label', {}, input.locale)}\n${input.userPrompt}`;
 }

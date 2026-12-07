@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import type { DaemonToWorker } from '../src/types.js';
+import { FAKE_PI_SUBMIT_READY_EMIT } from './helpers/fake-pi-submit-ready.js';
 
 const fixtures: { root: string; child: ChildProcess; cliObservation: string }[] = [];
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -57,6 +58,7 @@ describe('real worker session temp injection', () => {
     const workerObservation = join(root, 'worker-env.json');
     const cli = join(root, 'fake-pi');
     writeFileSync(cli, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 if (process.argv.includes('--version')) { console.log('pi 0.1.0'); process.exit(0); }
 fs.writeFileSync(${JSON.stringify(cliObservation)}, JSON.stringify({ pid: process.pid, TMPDIR: process.env.TMPDIR, TMP: process.env.TMP, TEMP: process.env.TEMP, tmpdir: require('node:os').tmpdir() }));

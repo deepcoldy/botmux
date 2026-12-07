@@ -30,6 +30,7 @@ vi.mock('node:child_process', () => ({
 
 import { createCliAdapterSync, resolveEffectiveCliId } from '../src/adapters/cli/registry.js';
 import { t } from '../src/i18n/index.js';
+import { escapeXmlTagLikeTokens } from '../src/utils/xml.js';
 import { busyProbeRegion } from '../src/utils/busy-probe.js';
 import { shouldWriteNow } from '../src/utils/input-gate.js';
 import { isTypeAheadBlockedByBypass, resolvePtyInputPolicy } from '../src/utils/pty-input-policy.js';
@@ -114,7 +115,7 @@ describe('createCliAdapterSync factory', () => {
     if (isRemoteCliId(id) && id !== 'remote-runner') expect(adapter.resolvedBin).toBe('');
     // dsh joins the bundled-Node-runner group (upstream #858): its resolvedBin is
     // the node binary, not the pinned path.
-    else if (id === 'codex-app' || id === 'mira' || id === 'mir' || id === 'dsh' || id === 'minimax' || id === 'atomcode') expect(adapter.resolvedBin).toBe(process.execPath);
+    else if (id === 'codex-app' || id === 'mira' || id === 'mir' || id === 'dsh' || id === 'minimax' || id === 'atomcode' || id === 'qodercli') expect(adapter.resolvedBin).toBe(process.execPath);
     else expect(adapter.resolvedBin).toBe(`/opt/${id}`);
   });
 });
@@ -451,6 +452,53 @@ describe('claude-code buildArgs', () => {
       expect(buildBotmuxShellHints(locale, true).join('\n')).not.toContain('botmux skill show botmux-send');
       expect(buildBotmuxShellHints(locale, false, 'transcript', 'doubao').join('\n')).not.toContain('botmux skill show botmux-send');
     }
+  });
+
+  it.each(['zh', 'en'] as const)('explains how to flag hard human blockers in %s Feishu prompts', locale => {
+    const send = [buildBotmuxSystemPromptText({ locale, cliId: 'codex' }), ...buildBotmuxShellHints(locale, false, 'send', 'codex')];
+    const command = send.filter(prompt => prompt.includes('botmux send --attention'));
+    expect(command).toHaveLength(2);
+    const nativeSkillTranscript = [
+      buildBotmuxSystemPromptText({ locale, cliId: 'codex', replyDelivery: 'transcript', solo: true }),
+      ...buildBotmuxShellHints(locale, false, 'transcript', 'codex'),
+    ];
+    expect(nativeSkillTranscript.filter(prompt => /botmux-send`?.*--attention/.test(prompt))).toHaveLength(2);
+    const noNativeTranscript = buildBotmuxShellHints(locale, false, 'transcript', 'codex', { hasNativeSkillChannel: false }).join('\n');
+    expect(noNativeTranscript).toContain('botmux send --attention');
+    // Independent guard for the dedicated anti-double-forward finish line. The
+    // older minimal-send paragraph also contains the sentinel, so checking only
+    // BOTMUX_NOTHING_TO_SEND would not catch deletion of this instruction.
+    expect(noNativeTranscript).toContain(t('ai.routing.human_blocker_transcript_finish', undefined, locale));
+    for (const prompt of [
+      buildBotmuxSystemPromptText({ locale, noTransport: true, cliId: 'codex' }),
+      ...buildBotmuxShellHints(locale, true, 'send', 'codex'),
+      buildBotmuxSystemPromptText({ locale, cliId: 'doubao', replyDelivery: 'transcript' }),
+      ...buildBotmuxShellHints(locale, false, 'transcript', 'doubao', { hasNativeSkillChannel: false }),
+    ]) expect(prompt).not.toContain('--attention');
+  });
+
+  it.each(['zh', 'en'] as const)('omits only human-blocker guidance when attention send is unsupported in %s', locale => {
+    const systemSend = buildBotmuxSystemPromptText({ locale, cliId: 'codex', attentionSendSupported: false });
+    const shellSend = buildBotmuxShellHints(locale, false, 'send', 'codex', { attentionSendSupported: false }).join('\n');
+    const systemTranscript = buildBotmuxSystemPromptText({ locale, cliId: 'codex', replyDelivery: 'transcript', attentionSendSupported: false });
+    const shellTranscript = buildBotmuxShellHints(locale, false, 'transcript', 'codex', { attentionSendSupported: false }).join('\n');
+    const noNativeTranscript = buildBotmuxShellHints(locale, false, 'transcript', 'codex', {
+      hasNativeSkillChannel: false,
+      attentionSendSupported: false,
+    }).join('\n');
+    for (const prompt of [systemSend, shellSend, systemTranscript, shellTranscript, noNativeTranscript]) {
+      expect(prompt).not.toContain('botmux send --attention');
+      for (const key of ['ai.routing.human_blocker', 'ai.routing.human_blocker_transcript', 'ai.routing.human_blocker_transcript_finish']) {
+        expect(prompt).not.toContain(t(key, undefined, locale));
+      }
+    }
+    // Removing an unsupported optional hand must not remove the existing
+    // ordinary blocker delivery contracts on either reply path.
+    expect(systemSend).toContain(t('ai.routing.usage_send', undefined, locale));
+    expect(shellSend).toContain(t('ai.shell.how_to_send', undefined, locale));
+    expect(systemTranscript).toContain(t('ai.routing.intro_transcript', undefined, locale));
+    expect(shellTranscript).toContain(t('ai.shell.intro_transcript', undefined, locale));
+    expect(noNativeTranscript).toContain(escapeXmlTagLikeTokens(t('ai.shell.send_without_skill_transcript', undefined, locale)));
   });
 
   it('keeps the final-answer feedback hint aligned across both injection paths', () => {
@@ -1038,7 +1086,8 @@ describe('codex buildArgs', () => {
     expect(args).toEqual([
       ...(flag ? ['--dangerously-bypass-hook-trust'] : []),
       '--remote', 'ws://127.0.0.1:9932', 'resume', '--no-alt-screen',
-      '-c', 'check_for_update_on_startup=false', 'thread-xyz',
+      '-c', 'check_for_update_on_startup=false',
+      '-c', 'tui.prompt_suggestions=false', 'thread-xyz',
     ]);
   });
 
@@ -1396,7 +1445,7 @@ describe('codex-app buildArgs', () => {
     expect(quiet).toEqual([...normal, '--strict-resume']);
   });
 
-  it('canonicalizes a symlinked codex so --codex-bin matches the sandbox-authorized path', () => {
+  it('retains a symlinked codex entry so --codex-bin and sandbox exec paths stay identical', () => {
     // Regression, same class as the dsh case below: `codex` on PATH is commonly a
     // symlink CHAIN — measured on the dev box, ~/.local/bin/codex →
     // …/standalone/current/bin/codex → …/releases/<version>/bin/codex, where the
@@ -1430,10 +1479,13 @@ describe('codex-app buildArgs', () => {
       const args = symlinkAdapter.buildArgs({ sessionId: 's', resume: false });
       const binIdx = args.indexOf('--codex-bin');
       expect(binIdx).toBeGreaterThanOrEqual(0);
-      expect(args[binIdx + 1]).toBe(canonicalReal);
-      // Must equal the argv exactly — the sandbox authorizes from THIS list while
-      // the runner spawns the argv; any divergence is the bug.
-      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([canonicalReal]);
+      // Entry-retaining contract (PR #4544): the named symlink entry is spawned
+      // and handed to executableLinks for topology reconstruction; the worker
+      // canonicalizes this same list for the sandbox grants.
+      expect(args[binIdx + 1]).toBe(linkBin);
+      expect(realpathSync(linkBin)).toBe(canonicalReal);
+      // The argv and the declared exec entry stay identical.
+      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([linkBin]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -1488,6 +1540,15 @@ describe('mira buildArgs', () => {
 describe('dsh buildArgs (runner model)', () => {
   const adapter = createDshAdapter('/opt/dsh/bin/dsh');
   const originalBridgeFlag = process.env.BOTMUX_DSH_ASK_BRIDGE;
+
+  it('forwards exact resume identity and keeps fresh launches distinct', () => {
+    const resumed = adapter.buildArgs({ sessionId: 'topic-a', resume: true, resumeSessionId: 'session-native-a' });
+    expect(resumed).toContain('--resume');
+    expect(resumed[resumed.indexOf('--resume-session-id') + 1]).toBe('session-native-a');
+    const fresh = adapter.buildArgs({ sessionId: 'topic-b', resume: false, resumeSessionId: 'stale-id' });
+    expect(fresh).not.toContain('--resume');
+    expect(fresh).not.toContain('stale-id');
+  });
 
   beforeEach(() => {
     process.env.BOTMUX_DSH_ASK_BRIDGE = '0';
@@ -1625,12 +1686,13 @@ describe('dsh buildArgs (runner model)', () => {
     expect(adapter.modelChoices).toEqual(['deepseek-v4-flash', 'deepseek-v4-pro']);
   });
 
-  it('canonicalizes a symlinked bin so --dsh-bin matches the sandbox-authorized path', () => {
+  it('retains a symlinked dsh entry so --dsh-bin and sandbox exec paths stay identical', () => {
     // Regression: a symlink-installed dsh (e.g. ~/.local/bin →
     // SDK package dir) plus a symlinked HOME made the runner spawn the raw
     // symlink path, which the file sandbox never exposes (it authorizes only
     // dirname(realpath(bin))) → `spawn ... ENOENT` crash-loop under sandbox=true.
-    // Both --dsh-bin and sandboxExtraExecPaths() must resolve to the real target.
+    // PR #4544 keeps the named entry for spawn + link topology; the worker
+    // canonicalizes the same list for the sandbox grants.
     const root = mkdtempSync(join(tmpdir(), 'dsh-symlink-'));
     try {
       const realDir = join(root, 'opt', 'runtime');
@@ -1648,8 +1710,11 @@ describe('dsh buildArgs (runner model)', () => {
       const args = symlinkAdapter.buildArgs({ sessionId: 's', resume: false });
       const binIdx = args.indexOf('--dsh-bin');
       expect(binIdx).toBeGreaterThanOrEqual(0);
-      expect(args[binIdx + 1]).toBe(canonicalReal);
-      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([canonicalReal]);
+      // Entry-retaining contract (PR #4544): keep the named symlink entry for
+      // spawn + link reconstruction; the worker canonicalizes for sandbox grants.
+      expect(args[binIdx + 1]).toBe(linkBin);
+      expect(realpathSync(linkBin)).toBe(canonicalReal);
+      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([linkBin]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -2020,14 +2085,12 @@ describe('mir buildArgs (runner model)', () => {
     expect(args).not.toContain('--mircli-bin');
   });
 
-  it('canonicalizes a symlinked mircli so --mircli-bin matches the sandbox-authorized path', () => {
+  it('retains a symlinked mircli entry so --mircli-bin and sandbox exec paths stay identical', () => {
     // Same defect class as codex-app above and dsh below: mir-runner.ts spawns
     // `this.mircliBin || MIRCLI_BIN || 'mircli'` verbatim, while the file sandbox
     // authorizes only dirname(realpath(bin)) (worker.ts `execDirs`) → a raw
-    // symlink path ENOENTs inside the sandbox.
-    //
-    // mir's gap used to be the WIDEST of the three: before this it declared no
-    // sandboxExtraExecPaths at all, so the second-stage binary was never exposed.
+    // symlink path ENOENTs inside the sandbox. PR #4544 keeps the named entry
+    // for spawn + executableLinks topology; grants canonicalize downstream.
     const root = mkdtempSync(join(tmpdir(), 'mircli-symlink-'));
     try {
       const realDir = join(root, 'releases', '2.0.0', 'bin');
@@ -2051,10 +2114,12 @@ describe('mir buildArgs (runner model)', () => {
       const args = symlinkAdapter.buildArgs({ sessionId: 's', resume: false });
       const idx = args.indexOf('--mircli-bin');
       expect(idx).toBeGreaterThanOrEqual(0);
-      expect(args[idx + 1]).toBe(canonicalReal);
-      // The sandbox authorizes from this list while the runner spawns the argv —
-      // any divergence between the two IS the bug.
-      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([canonicalReal]);
+      // Entry-retaining contract (PR #4544): the named symlink entry is spawned
+      // and used for link topology; the worker canonicalizes for sandbox grants.
+      expect(args[idx + 1]).toBe(linkBin);
+      expect(realpathSync(linkBin)).toBe(canonicalReal);
+      // The argv and the declared exec entry stay identical.
+      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([linkBin]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -2193,10 +2258,10 @@ describe('cursor buildArgs', () => {
 
   it('delivers the opening prompt through argv and enables post-ready type-ahead', () => {
     expect(adapter.passesInitialPromptViaArgs).toBe(true);
-    // The positional prompt historically counted toward the inline launch
-    // budget; 8192 matches OpenCode and is retained so short turns stay on
-    // argv while longer ones defer until readyPattern.
-    expect(adapter.maxInitialPromptArgBytes).toBe(8192);
+    // Lark-sized opening prompts (10–19 KB) stay on argv; the budget itself
+    // is covered in initial-prompt-arg-limit.test.ts. Longer ones defer until
+    // readyPattern.
+    expect(adapter.maxInitialPromptArgBytes).toBeGreaterThan(19_000);
     expect(adapter.readyPattern?.test('  → Plan, search, build anything')).toBe(true);
     expect(adapter.deferFirstPromptTimeoutUntilReady).toBe(true);
     expect(adapter.supportsTypeAhead).toBe(true);
@@ -2448,6 +2513,34 @@ describe('opencode buildArgs', () => {
   it('omits --auto when disableCliBypass is set even on a new version', () => {
     const args = adapter.buildArgs({ sessionId: 'sess-6', resume: false, cliVersion: '1.19.1', disableCliBypass: true });
     expect(args).toEqual([]);
+  });
+
+  it('only reports a known unsupported version on the current launch', () => {
+    const launch = { sessionId: 'sess-6', resume: false };
+    for (const opts of [{ cliVersion: 'unknown' }, {}, { cliVersion: '1.17.11', disableCliBypass: true }, { cliVersion: '1.17.12' }]) {
+      adapter.buildArgs({ ...launch, cliVersion: '1.17.11' });
+      expect(adapter.launchNotice?.()).toEqual({
+        kind: 'opencode_auto_needs_newer_cli', flag: '--auto', version: '1.17.11', minVersion: '1.17.12',
+      });
+      adapter.buildArgs({ ...launch, ...opts });
+      expect(adapter.launchNotice?.()).toBeUndefined();
+    }
+  });
+
+  it('resolves a gated option only on a launch that actually injects it', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess-6', resume: false, cliVersion: '1.17.12' });
+    expect(args).toContain('--auto');
+    expect(adapter.launchResolution?.()).toEqual({
+      kind: 'opencode_auto_needs_newer_cli', flag: '--auto', version: '1.17.12',
+    });
+    for (const opts of [
+      { cliVersion: 'unknown' }, {},
+      { cliVersion: '1.17.11' },
+      { cliVersion: '1.17.12', disableCliBypass: true },
+    ]) {
+      adapter.buildArgs({ sessionId: 'sess-6', resume: false, ...opts });
+      expect(adapter.launchResolution?.()).toBeUndefined();
+    }
   });
 
   it('mimo (same adapter family) never gets --auto: it has no such flag', () => {
@@ -4285,6 +4378,23 @@ describe('traex automation trust flags', () => {
   it('omits the reasoning effort launch config when none is configured', () => {
     const args = createTraexAdapter('/bin/traex').buildArgs({ sessionId: 'traex-effort', resume: false });
     expect(args.join(' ')).not.toContain('model_reasoning_effort');
+  });
+
+  it('disables TRAE prompt suggestions for every botmux-owned launch', () => {
+    for (const args of [
+      createTraexAdapter('/bin/traex').buildArgs({ sessionId: 'traex-suggest', resume: false }),
+      createTraexAdapter('/bin/traex').buildArgs({
+        sessionId: 'traex-suggest', resume: true, resumeSessionId: 'native-session',
+      }),
+      createTraexAdapter('/bin/traex').buildArgs({
+        sessionId: 'traex-suggest', resume: true,
+        remoteWsUrl: 'ws://127.0.0.1:9932', remoteThreadId: 'thread-xyz',
+      }),
+    ]) {
+      const idx = args.indexOf('tui.prompt_suggestions=false');
+      expect(idx).toBeGreaterThan(0);
+      expect(args[idx - 1]).toBe('-c');
+    }
   });
 
   it('bypasses both permission and hook-review gates for automation when the hook-trust toggle is on', () => {

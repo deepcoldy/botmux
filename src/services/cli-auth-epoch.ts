@@ -10,12 +10,12 @@
  * A missing stamp is valid only at epoch 0, so upgrading does not force every
  * existing login to scan again.
  */
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
-import { isUsableOpenId } from '../utils/user-token.js';
+import { isUsableOpenId } from '../utils/open-id.js';
 
 const EPOCH_ROOT = join(homedir(), '.botmux', 'data', 'cli-auth-epoch');
 export const CLI_AUTH_EPOCH_STAMP = '.botmux-auth-epoch';
@@ -43,21 +43,30 @@ export function readCliAuthEpoch(openId: string): number {
   return readEpochFile(epochPath(openId));
 }
 
+/** Run a read/compare/write section against the same lock used by revocation. */
+export function withCliAuthEpochLock<T>(key: string, fn: (currentEpoch: number) => T): T {
+  if (!isUsableOpenId(key)) throw new Error(`[cli-auth-epoch] unusable key: ${JSON.stringify(key)}`);
+  const path = epochPath(key);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  return withFileLockSync(path, () => fn(readEpochFile(path)));
+}
+
 /**
  * Advance this person's epoch by one. The read stays inside the lock and must
  * not take it again — `withFileLockSync` is not reentrant.
  */
 export function bumpCliAuthEpoch(openId: string): number {
-  if (!isUsableOpenId(openId)) {
-    throw new Error(`[cli-auth-epoch] unusable open_id: ${JSON.stringify(openId)}`);
-  }
-  const path = epochPath(openId);
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  return withFileLockSync(path, () => {
-    const next = readEpochFile(path) + 1;
-    atomicWriteFileSync(path, String(next), { mode: 0o600 });
+  return withCliAuthEpochLock(openId, current => {
+    const next = current + 1;
+    atomicWriteFileSync(epochPath(openId), String(next), { mode: 0o600 });
     return next;
   });
+}
+
+/** When the epoch of `key` last moved (a revocation); -Infinity when it never did. */
+export function cliAuthEpochChangedAt(key: string): number {
+  if (!isUsableOpenId(key)) return Number.NEGATIVE_INFINITY;
+  try { return statSync(epochPath(key)).mtimeMs; } catch { return Number.NEGATIVE_INFINITY; }
 }
 
 /** True when this HOME may still authenticate `openId`. */

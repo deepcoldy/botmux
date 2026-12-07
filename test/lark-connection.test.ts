@@ -58,6 +58,15 @@ describe('startLarkConnection', () => {
     handle.close();
   });
 
+  it('passes clientAssertionProvider to the resilient WS client when configured', () => {
+    const handle = startLarkConnection('app-test', '', eventDispatcher, 'feishu', {
+      clientAssertion: { command: 'printf', args: ['assertion-token'] },
+    });
+    expect(clients[0].options.appSecret).toBeUndefined();
+    expect(clients[0].options.clientAssertionProvider).toBeDefined();
+    handle.close();
+  });
+
   it('replaces a stalled reconnect, fences retired callbacks, and closes the current generation on leadership loss', () => {
     vi.stubEnv('BOTMUX_LARK_WS_RECONNECT_STALE_MS', '500');
     const onRestarting = vi.fn();
@@ -246,6 +255,33 @@ describe('startLarkConnection — WebSocket proxy', () => {
 
       const agent = capturedWsClientOptions?.agent as any;
       expect(agent?.getProxyForUrl('wss://msg-frontier.feishu.cn/ws', {})).toBe('socks5://127.0.0.1:1080');
+    });
+  });
+
+  it('hot-switches the WS domain, recomputes NO_PROXY, and no-ops for the same origin', () => {
+    withWsProxyEnv({
+      HTTPS_PROXY: 'http://proxy.example:8118',
+      NO_PROXY: 'open-api.example.com',
+    }, () => {
+      const onRestarting = vi.fn();
+      const handle = startLarkConnection('app-test', 'secret', eventDispatcher, 'feishu', { onRestarting });
+      expect(handle.getActiveDomain()).toBe('https://open.feishu.cn');
+      expect(clients[0].options.domain).toBe('https://open.feishu.cn');
+      expect(clients[0].options.agent).toBeDefined();
+      expect(handle.switchDomain('https://open.feishu.cn/')).toBe(false);
+      expect(clients).toHaveLength(1);
+
+      expect(handle.switchDomain('https://open-api.example.com/')).toBe(true);
+      expect(handle.getActiveDomain()).toBe('https://open-api.example.com');
+      expect(clients[0].close).toHaveBeenCalledExactlyOnceWith({ force: true });
+      expect(clients).toHaveLength(2);
+      expect(clients[1].options.domain).toBe('https://open-api.example.com');
+      expect(clients[1].options.agent).toBeUndefined();
+      expect(clients[1].start).toHaveBeenCalledExactlyOnceWith({ eventDispatcher });
+      expect(onRestarting).toHaveBeenCalledOnce();
+      expect(handle.switchDomain('https://open-api.example.com')).toBe(false);
+      expect(clients).toHaveLength(2);
+      handle.close();
     });
   });
 

@@ -10,10 +10,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
 // 侧栏用 createPortal 挂 document.body；测试里改成直接内联渲染
-vi.mock('react-dom', async () => {
-  const actual = await vi.importActual<typeof import('react-dom')>('react-dom');
-  return { ...actual, createPortal: (node: unknown) => node };
-});
+vi.mock('react-dom', () => ({
+  createPortal: (node: unknown) => node,
+}));
 
 const bodyStyle: Record<string, string> = {};
 type DocEvent = { key: string; shiftKey?: boolean; stopPropagation: () => void; preventDefault: () => void };

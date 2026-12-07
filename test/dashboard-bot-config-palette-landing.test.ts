@@ -20,7 +20,7 @@ import {
   type BotDefaultsTab,
 } from '../src/dashboard/web/bot-defaults.js';
 import { publishProviderRoster } from '../src/dashboard/web/provider-roster.js';
-import { botProfileCapabilities, botProfileSectionSupported } from '../src/dashboard/web/providers/profile.js';
+import { botProfileCapabilities, botProfileSectionSupported, botProfileTabs } from '../src/dashboard/web/providers/profile.js';
 import { t, ui } from '../src/dashboard/web/ui.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -29,7 +29,8 @@ const ENV_VIEW = { scope: 'bot', rows: [], reserved: { keys: [], prefixes: [] },
 const cliState = { options: [{ id: 'codex', label: 'Codex' }, { id: 'claude-code', label: 'Claude Code' }, { id: 'codex-app', label: 'Codex App' }], ttadkModelDefault: '', ttadkModelSuggestions: [] } as any;
 
 /** 命令面板会单独列出配置项、且平台能力表对其收窄的区块：逐项校验落点。 */
-const FIELD_CHECKED_SECTIONS = new Set(['card-behavior', 'slash-commands', 'sender-tag', 'role']);
+const ONCALL_AUTOMATION_SECTIONS = ['oncall-owner-group-follow', 'oncall-auto-start'];
+const FIELD_CHECKED_SECTIONS = new Set(['card-behavior', 'slash-commands', 'sender-tag', 'role', 'oncall-self-improve', ...ONCALL_AUTOMATION_SECTIONS]);
 
 function textOf(node: ReactTestInstance | string): string {
   if (typeof node === 'string') return node;
@@ -39,6 +40,9 @@ function textOf(node: ReactTestInstance | string): string {
 function matches(node: ReactTestInstance, selector: string): boolean {
   if (typeof node.type !== 'string') return false;
   if (selector.startsWith('.')) return String(node.props.className ?? '').split(/\s+/).includes(selector.slice(1));
+  const attribute = /^\[([\w-]+)="([^"]+)"\]$/.exec(selector);
+  if (attribute) return node.props[attribute[1]] === attribute[2];
+  if (selector === '.ogf-test-inputs label') return node.type === 'label' && node.parent?.props.className === 'ogf-test-inputs';
   return node.type === selector;
 }
 
@@ -47,6 +51,7 @@ function asElement(node: ReactTestInstance): any {
   return {
     node,
     get textContent() { return textOf(node); },
+    getAttribute(name: string) { return node.props[name] ?? null; },
     querySelectorAll(selector: string) {
       const parts = selector.split(',').map(part => part.trim());
       return node.findAll(child => child !== node && parts.some(part => matches(child, part))).map(asElement);
@@ -81,6 +86,7 @@ function stubFetch(wecomConfig?: Record<string, unknown>): void {
     else if (/\/api\/wecom\/connections\/[^/]+\/config$/.test(url)) body = wecomConfig;
     else if (url.includes('/command-triggers')) body = { enabled: false, commands: [], scope: 'all', chats: [], excludedChats: [], prompt: '' };
     else if (url.includes('/codex-profiles')) body = { status: 'empty', candidates: [] };
+    else if (url.includes('/oncall-self-improvement')) body = { candidates: [], proposals: [] };
     return { ok: true, status: 200, json: async () => body };
   }));
 }
@@ -116,8 +122,8 @@ async function renderCard(element: React.ReactElement, wecomConfig?: Record<stri
 
 function larkCard(bot: Record<string, unknown>): React.ReactElement {
   return React.createElement(BotDefaultsCard, {
-    bot: { larkAppId: 'cli_fixture', botName: 'Fixture', online: true, ...bot } as any,
-    bots: [], cliState, patchBot: () => {}, brandEnabled: true, activeTab: 'common', onTabChange: () => {},
+    bot: { larkAppId: 'cli_fixture', botName: 'Fixture', online: true, receivedReactionEmoji: null, doneReactionEmoji: null, ...bot } as any,
+    bots: [], cliState, patchBot: () => {}, saveReactionEmojis: async () => true, brandEnabled: true, activeTab: 'common', onTabChange: () => {},
     onLocate: () => {}, filterQuery: '', onFilterQuery: () => {}, modifiedOnly: false,
     onModifiedOnly: () => {}, onClearFilter: () => {},
   });
@@ -140,7 +146,14 @@ const wecomConfig = (cli: string, botConfig: Record<string, unknown>, backend = 
 type Platform = 'lark' | 'wecom';
 type Deployment = { name: string; provider: Platform; publish(): void; cards(): Promise<Record<Platform, ReactTestInstance[]>> };
 const larkCards = async (): Promise<ReactTestInstance[]> => [
-  await renderCard(larkCard({ cliId: 'codex', agentSelectionKey: 'codex', backendType: 'herdr', sandbox: true, sandboxMode: 'oncall', replyCardMode: 'legacy', usageSupported: true })),
+  await renderCard(larkCard({
+    cliId: 'codex', agentSelectionKey: 'codex', backendType: 'herdr', sandbox: true, sandboxMode: 'oncall',
+    defaultOncall: { enabled: true }, replyCardMode: 'legacy', usageSupported: true,
+    ownerGroupFollow: { enabled: true, includeRules: [{ field: 'name', op: 'contains', pattern: 'Incident' }] },
+    oncallSelfImprovement: { enabled: true, time: '18:00', timezone: 'Asia/Shanghai', teamRole: true,
+      playbookSkillName: 'oncall-playbook', skillPaths: [],
+      analyzer: { kind: 'openai-compatible', endpoint: 'https://example.test/v1', model: 'fixture' } },
+  })),
   await renderCard(larkCard({ cliId: 'claude-code', agentSelectionKey: 'claude-code', replyCardMode: 'unified', usageSupported: true })),
   await renderCard(larkCard({ cliId: 'codex-app', agentSelectionKey: 'codex-app' })),
 ];
@@ -239,8 +252,8 @@ describe.each(deployments)('$name deployment: ⌘K Bot config index and the conf
       const cards = await deployment.cards();
       // 页面上「看得见的标签」：与深链落点找行时认的同一组元素（区块标题、配置项标题、选项组标题）。
       const shownLabels = (platform: Platform) => new Set(cards[platform].flatMap(root => root.findAll(node => typeof node.type === 'string'
-        && ['h3', 'h4', 'label', 'span', 'strong', 'small'].includes(node.type as string))
-        .map(node => textOf(node).trim())));
+        && ['h3', 'h4', 'h5', 'label', 'span', 'strong', 'small', 'button', 'input', 'select', 'textarea', 'option'].includes(node.type as string))
+        .flatMap(node => [textOf(node).trim(), node.props['aria-label']])));
       const shown = { lark: shownLabels('lark'), wecom: shownLabels('wecom') };
       const misnamed = items
         .filter(item => {
@@ -300,7 +313,7 @@ function contains(outer: ReactTestInstance, inner: ReactTestInstance): boolean {
 /** 企业微信卡上带专属区块无障碍名称的元素，连同它所在的分类面板。 */
 function nativeElements(root: ReactTestInstance): NativeElement[] {
   const found: NativeElement[] = [];
-  for (const tab of BOT_DEFAULTS_TABS) {
+  for (const tab of botProfileTabs(botProfileCapabilities('wecom'))) {
     const panel = root.find(node => node.type === 'div' && node.props.id === `bd-panel-${tab}`);
     for (const block of Object.keys(NATIVE_ARIA_KEYS) as NativeBlock[]) {
       const label = t(NATIVE_ARIA_KEYS[block]);
@@ -564,5 +577,36 @@ describe('WeCom-specific entries by deployment', () => {
     // 卡片确实渲染出来了（运行状态格总在），只是没有专属格子。
     expect(root.findAll(node => node.type === 'section' && node.props['data-runtime-status'] !== undefined)).toHaveLength(1);
     expect(nativeElements(root)).toEqual([]);
+  });
+});
+
+describe('substitute routing audit panel apiOnly gate', () => {
+  afterEach(async () => {
+    await unmountRendered();
+    publishProviderRoster('lark', 1);
+    publishProviderRoster('wecom', 0);
+  });
+
+  const panelTitleNodes = (root: ReactTestInstance): string[] => root
+    .findAll(node => typeof node.type === 'string' && node.type === 'span'
+      && String(node.props.className ?? '').split(/\s+/).includes('bd-section-title'))
+    .map(node => textOf(node).trim())
+    .filter(text => text === t('substituteRoutes.title'));
+
+  it('keeps the ⌘K section tile but does not render the Lark-message panel for apiOnly bots', async () => {
+    publishProviderRoster('lark', 1);
+    const root = await renderCard(larkCard({ apiOnly: true }));
+    // The palette landing anchor (section id) stays mounted for the index contract.
+    const tile = root.findAll(node => typeof node.type === 'string'
+      && node.props.id === 'bd-section-substitute-routes');
+    expect(tile).toHaveLength(1);
+    // The panel depends on the bot's Lark credentials and is excluded for apiOnly.
+    expect(panelTitleNodes(root)).toEqual([]);
+  });
+
+  it('renders the audit panel title for a normal Lark bot', async () => {
+    publishProviderRoster('lark', 1);
+    const root = await renderCard(larkCard());
+    expect(panelTitleNodes(root).length).toBeGreaterThan(0);
   });
 });

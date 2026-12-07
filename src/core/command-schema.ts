@@ -64,6 +64,14 @@ export interface CommandSpec {
    * 恒不相交，先后不可观测，故不再区分位置）。
    */
   readonly special?: CommandSpecialHandler;
+  /**
+   * 命令在任何参数形状下都不消费入口快照：`/adopt` 接管既有外部会话（新会话行用
+   * `source: 'external'`，不带 `cliLaunchSnapshot`）。`/cli` 不同——只有「恰好一个
+   * 可解析 CLI 参数」的显式选择会在处理器里替换快照（由 command-router 的
+   * `isExplicitCliSelection` 判定并放行）；裸 `/cli`、未知/歧义参数只回 usage，
+   * 必须保留入口 Agent。
+   */
+  readonly entryAgentIndependent?: true;
   /** 允许多行正文（`parseSlashCommandInvocation` 的多行豁免）。 */
   readonly multiline?: boolean;
   /** `/help` 组装用的 i18n 键；空数组 = `/help` 不展示（今天只有 `/cli`）。 */
@@ -82,6 +90,8 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: '/status', sessionPolicy: 'default', help: ['help.status'] },
   { name: '/models', sessionPolicy: 'sessionless', help: ['help.models'] },
   { name: '/modelpin', sessionPolicy: 'existingOnly', help: ['help.modelpin'] },
+  { name: '/tag', sessionPolicy: 'existingOnly', help: ['help.tag'],
+    notes: '查询、重发或清空当前会话的归属卡；绝不预建 worker:null 会话' },
   { name: '/retry', sessionPolicy: 'default', help: ['help.retry'] },
   {
     name: '/rewind', sessionPolicy: 'existingOnly', help: ['help.rewind'],
@@ -118,7 +128,7 @@ export const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: '/role', sessionPolicy: 'default', multiline: true,
-    help: ['help.role_show', 'help.role_set', 'help.role_team', 'help.role_cap', 'help.role_profile'],
+    help: ['help.role_show', 'help.role_set', 'help.role_mode', 'help.role_raw', 'help.role_team', 'help.role_cap', 'help.role_profile'],
     notes: '`set` 吃多行 Markdown 正文',
   },
   {
@@ -137,7 +147,7 @@ export const COMMANDS: readonly CommandSpec[] = [
     help: ['help.logout'],
     notes: '只撤销发送者自己的触发人凭据；撤销他人走 dashboard IPC',
   },
-  { name: '/adopt', sessionPolicy: 'default', help: ['help.adopt', 'help.adopt_pane', 'help.adopt_orca'] },
+  { name: '/adopt', sessionPolicy: 'default', entryAgentIndependent: true, help: ['help.adopt', 'help.adopt_pane', 'help.adopt_orca'] },
   {
     name: '/oncall', sessionPolicy: 'default',
     help: ['help.oncall_bind', 'help.oncall_unbind', 'help.oncall_status'],
@@ -206,7 +216,11 @@ export const COMMANDS: readonly CommandSpec[] = [
     notes: '恰好 1 个 token（清理任务 ID）；主干 #956 引入，rebase 时与 oracle 同步登记',
   },
   { name: '/cli', sessionPolicy: 'default', help: [], notes: '恰好 1 个 token；`/help` 不展示' },
-  { name: '/effort', cliId: ['codex-app', 'codex'], sessionPolicy: 'existingOnly', multiline: true, literalBody: true, help: ['cmd.effort.usage'] },
+  // qodercli 的 /effort 由 command-handler 走 updateQoderEffort 的 ACP 热切控制帧
+  // （与 /modelpin 的 updateQoderConfig 同一条链路）；不登记会被路由器判成
+  // unknown_slash 当普通正文注入，handler 里的 qoder 分支永远不可达。
+  { name: '/effort', cliId: ['codex-app', 'codex', 'atomcode', 'qodercli'], sessionPolicy: 'existingOnly', multiline: true, literalBody: true, help: ['cmd.effort.usage'] },
+  { name: '/btw', cliId: 'codex-app', permission: 'talk', sessionPolicy: 'existingOnly', multiline: true, literalBody: true, help: ['help.codex_app_btw'] },
   {
     name: '/resume', claimWithoutSessionOnly: true, permission: 'talk', sessionPolicy: 'sessionless', help: ['help.resume'],
     notes: '无会话时恢复本话题/本群已关闭的会话（不带参数 = 最近一个）；有会话时透传给 CLI 自带的 /resume。'

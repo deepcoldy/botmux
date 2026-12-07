@@ -8,7 +8,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { acquireTraexRuntimeOccupancy, type TraexRuntimeLease } from '../src/services/traex-runtime-gate.js';
+import { appendUnsentInputs, saveUnsentInputs, takeUnsentInputs, UNSENT_INPUT_MAX_AGE_MS } from '../src/services/unsent-input-journal.js';
 import { readTraexRuntimeOccupants } from '../src/services/traex-runtime-registry.js';
+import { FAKE_PI_SUBMIT_READY_EMIT } from './helpers/fake-pi-submit-ready.js';
 
 const children = new Set<ChildProcess>();
 const tempDirs = new Set<string>();
@@ -370,6 +372,7 @@ describe('ordinary IM during real worker init', () => {
     mkdirSync(dataDir, { recursive: true });
     const fakePi = join(root, 'fake-pi');
     writeFakeCli(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 setTimeout(() => process.stdout.write('Ready\\n'), 500);
 setInterval(() => {}, 1_000);
 `);
@@ -442,6 +445,7 @@ setInterval(() => {}, 1_000);
     const inputLog = join(root, 'stdin.log');
     const fakePi = join(root, 'fake-pi');
     writeFakeCli(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 setTimeout(() => process.stdout.write('Ready\\n'), 1_500);
 process.stdin.on('data', chunk => fs.appendFileSync(${JSON.stringify(inputLog)}, chunk.toString()));
@@ -497,6 +501,7 @@ setInterval(() => {}, 1_000);
     mkdirSync(dataDir, { recursive: true });
     const fakePi = join(root, 'fake-pi');
     writeFakeCli(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 setTimeout(() => process.stdout.write('Ready\\n'), 500);
 setInterval(() => {}, 1_000);
 `);
@@ -546,6 +551,7 @@ setInterval(() => {}, 1_000);
     mkdirSync(dataDir, { recursive: true });
     const fakePi = join(root, 'fake-pi');
     writeFakeCli(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 setTimeout(() => process.stdout.write('Ready\\n'), 500);
 setInterval(() => {}, 1_000);
 `);
@@ -597,6 +603,7 @@ setInterval(() => {}, 1_000);
     const inputLog = join(root, 'stdin.log');
     const fakePi = join(root, 'fake-pi');
     writeFakeCli(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 const inputLog = process.env.FAKE_INPUT_LOG;
 let firstSeen = false;
@@ -777,6 +784,7 @@ setInterval(() => {}, 1_000);
     const inputLog = join(root, 'stdin.log');
     const fakePi = join(root, 'fake-pi');
     writeFakeCli(fakePi, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 const inputLog = process.env.FAKE_INPUT_LOG;
 let firstSeen = false;
@@ -996,7 +1004,7 @@ if (process.argv.includes('app-server')) {
     }));
   }, 60_000);
 
-  it('acknowledges an OpenCode argv activation token without a dispatch attempt', async () => {
+  function startOpenCodeArgvActivation(holdReceipt = false) {
     const root = mkdtempSync(join(tmpdir(), 'botmux-opencode-argv-activation-'));
     tempDirs.add(root);
     const dataDir = join(root, 'session');
@@ -1026,14 +1034,25 @@ const fs = require('node:fs');
 const { DatabaseSync } = require('node:sqlite');
 const args = process.argv.slice(2);
 const prompt = args[args.indexOf('--prompt') + 1];
-const db = new DatabaseSync(process.env.OPENCODE_DB_PATH);
-const now = Date.now();
-db.prepare('INSERT INTO message VALUES (?,?,?,?)').run('msg_user', 'ses_activation', now, JSON.stringify({ role: 'user' }));
-db.prepare('INSERT INTO part VALUES (?,?,?,?,?)').run('part_user', 'msg_user', 'ses_activation', now, JSON.stringify({ type: 'text', text: prompt }));
+if (process.env.OPENCODE_HOLD_RECEIPT === '1') {
+  fs.writeFileSync(process.env.OPENCODE_STARTED, 'ready');
+} else {
+  const db = new DatabaseSync(process.env.OPENCODE_DB_PATH);
+  const now = Date.now();
+  db.prepare('INSERT INTO message VALUES (?,?,?,?)').run('msg_user', 'ses_activation', now, JSON.stringify({ role: 'user' }));
+  db.prepare('INSERT INTO part VALUES (?,?,?,?,?)').run('part_user', 'msg_user', 'ses_activation', now, JSON.stringify({ type: 'text', text: prompt }));
+}
 setInterval(() => {}, 1_000);
 `);
     chmodSync(fakeOpenCode, 0o755);
 
+    const journal = join(dataDir, 'turn-marks', `sid-opencode-activation-${runId}.unsent.json`);
+    const old = { content: 'The previous worker did not write this', turnId: 'om_previous' };
+    if (holdReceipt) {
+      saveUnsentInputs(journal, [{ content: 'An already expired message', turnId: 'om_expired' }],
+        Date.now() - UNSENT_INPUT_MAX_AGE_MS - 1_000);
+      appendUnsentInputs(journal, [old]);
+    }
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
     const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
@@ -1043,6 +1062,8 @@ setInterval(() => {}, 1_000);
         HOME: root,
         XDG_DATA_HOME: xdgDataDir,
         OPENCODE_DB_PATH: join(dbDir, 'opencode.db'),
+        OPENCODE_HOLD_RECEIPT: holdReceipt ? '1' : '0',
+        OPENCODE_STARTED: join(root, 'cli-started'),
         SESSION_DATA_DIR: dataDir,
         BOTMUX_SESSION_ID: `sid-opencode-activation-${runId}`,
         // This starts a real Node process: shrinking the 2.4s confirmation
@@ -1078,6 +1099,11 @@ setInterval(() => {}, 1_000);
       turnId: 'om_opencode_initial',
     } satisfies DaemonToWorker);
 
+    return { root, child, messages, logs, journal, old };
+  }
+
+  it('acknowledges an OpenCode argv activation token without a dispatch attempt', async () => {
+    const { messages, logs } = startOpenCodeArgvActivation();
     await waitFor(() => messages.some(message =>
       message.type === 'queued_activation_submitted'
       && message.activationToken === 'opencode-token-only'), logs, 8_000);
@@ -1088,6 +1114,22 @@ setInterval(() => {}, 1_000);
       activationToken: 'opencode-token-only',
     });
   }, 12_000);
+
+  it('preserves the predecessor journal if the worker stops during OpenCode argv confirmation', async () => {
+    const { root, child, messages, logs, journal, old } = startOpenCodeArgvActivation(true);
+    await waitFor(() => existsSync(join(root, 'cli-started')), logs, 8_000);
+    // The real CLI started with argv, but there is no user row to confirm it.
+    // The IPC message that follows init must stay behind the older journal.
+    child.send({ type: 'message', content: 'New queued message', turnId: 'om_later' } satisfies DaemonToWorker);
+    const exited = new Promise<void>(resolve => child.once('exit', () => resolve()));
+    child.disconnect();
+    await exited;
+    expect(messages.some(message => message.type === 'queued_activation_submitted')).toBe(false);
+    const recovered = takeUnsentInputs(journal);
+    expect(recovered.inputs.map(input => input.turnId)).toEqual([old.turnId, 'om_later']);
+    expect(recovered.expired.map(input => input.turnId)).toEqual(['om_expired']);
+    expect(recovered.unconfirmed).toEqual([]);
+  }, 20_000);
 
   it('renames a TraeX native session only after the submitted first turn completes', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-traex-native-title-'));

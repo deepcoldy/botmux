@@ -4,7 +4,7 @@
  * of `botmux observe --session <id>` actually receives, for both CLIs.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DaemonSession } from '../src/core/types.js';
@@ -113,10 +113,129 @@ describe('observe context, end to end', () => {
     expect(observe(liveSession('codex')).context).toMatchObject({ usedTokens: 52_000, compactions: 1, measuredAt: T0 + 30_000 });
   });
 
+  it('Qoder CLI hosted model: ratio-only context and credits flow end to end', () => {
+    const transcript = join(dir, 'qoder-hosted.jsonl');
+    vi.mocked(resolveSessionTranscriptPath).mockReturnValue({ path: transcript, kind: 'qoder-jsonl' });
+    writeFileSync(transcript, [
+      JSON.stringify({ type: 'runtime-config', model: 'fast', reasoningEffort: 'high', contextWindow: null }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'msg_hosted_1',
+          model: 'auto',
+          stop_reason: 'end_turn',
+          usage: {
+            input_tokens: 0,
+            output_tokens: 0,
+            credits: 2.81,
+            billable: true,
+            context_usage_ratio: 0.12,
+          },
+        },
+      }),
+      '',
+    ].join('\n'));
+    const expectedMtime = Math.round(statSync(transcript).mtimeMs);
+    const row = composeRowFromActive(liveSession('qodercli'));
+    expect(row.tokenUsage).toBeNull();
+    expect(row.credits).toBe(2.81);
+    expect(row.contextUsage).toEqual({
+      usedTokens: 0,
+      windowTokens: null,
+      percentUsed: 12,
+      compactions: null,
+      measuredAt: expectedMtime,
+      source: 'qoder-jsonl',
+    });
+
+    const observed = normalizeSessionRow(
+      row as unknown as Parameters<typeof normalizeSessionRow>[0],
+      { observedAt: T0 + 60_000 },
+    );
+    expect(observed.context).toEqual({
+      usedTokens: 0,
+      windowTokens: null,
+      percentUsed: 12,
+      compactions: null,
+      measuredAt: expectedMtime,
+      source: 'qoder-jsonl',
+    });
+    expect(observed.credits).toBe(2.81);
+  });
+
+  it('Qoder CLI hosted non-billable record: retains ratio-only context and omits credits', () => {
+    const transcript = join(dir, 'qoder-nonbillable.jsonl');
+    vi.mocked(resolveSessionTranscriptPath).mockReturnValue({ path: transcript, kind: 'qoder-jsonl' });
+    writeFileSync(transcript, [
+      JSON.stringify({ type: 'runtime-config', model: 'fast', contextWindow: null }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'msg_free_1',
+          model: 'auto',
+          stop_reason: 'end_turn',
+          usage: {
+            input_tokens: 0,
+            output_tokens: 0,
+            credits: 2.81,
+            billable: false,
+            context_usage_ratio: 0.12,
+          },
+        },
+      }),
+      '',
+    ].join('\n'));
+    const row = composeRowFromActive(liveSession('qodercli'));
+    expect('credits' in row).toBe(false);
+    expect(row.contextUsage?.percentUsed).toBe(12);
+
+    const observed = normalizeSessionRow(
+      row as unknown as Parameters<typeof normalizeSessionRow>[0],
+      { observedAt: T0 + 60_000 },
+    );
+    expect('credits' in observed).toBe(false);
+    expect(observed.context?.percentUsed).toBe(12);
+    expect(observed.context?.source).toBe('qoder-jsonl');
+  });
+
+  it('Qoder CLI BYOK model: preserves full token counts without injecting percentUsed or credits', () => {
+    const transcript = join(dir, 'qoder-byok.jsonl');
+    vi.mocked(resolveSessionTranscriptPath).mockReturnValue({ path: transcript, kind: 'qoder-jsonl' });
+    writeFileSync(transcript, [
+      JSON.stringify({ type: 'runtime-config', model: 'claude-sonnet-4', contextWindow: 200_000 }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'msg_byok_1',
+          model: 'claude-sonnet-4',
+          stop_reason: 'end_turn',
+          usage: {
+            input_tokens: 10_000,
+            output_tokens: 500,
+            cache_read_input_tokens: 20_000,
+            cache_creation_input_tokens: 2_000,
+          },
+        },
+      }),
+      '',
+    ].join('\n'));
+    const expectedMtime = Math.round(statSync(transcript).mtimeMs);
+    const observed = observe(liveSession('qodercli'));
+    expect(observed.context).toEqual({
+      usedTokens: 32_000,
+      windowTokens: 200_000,
+      compactions: null,
+      measuredAt: expectedMtime,
+      source: 'qoder-jsonl',
+    });
+    expect('credits' in observed).toBe(false);
+  });
+
   it('a session with no transcript yet has no context key at all', () => {
     vi.mocked(resolveSessionTranscriptPath).mockReturnValue(null);
     const session = observe(liveSession('claude-code'));
     expect(session).not.toHaveProperty('context');
+    expect(session).not.toHaveProperty('credits');
     expect(session.probe.status).toBe('ok');
   });
 });

@@ -11,6 +11,7 @@ import {
   PromptInjectionSection,
   QuotaFallbackChainSection,
   ReplyDeliverySection,
+  SessionTagSection,
   StartupCommandsSection,
   startupCommandsAgentDrift,
   zeroPromptSupportedFor,
@@ -38,14 +39,16 @@ describe('QuotaFallbackChainSection', () => {
     ttadkModelSuggestions: [],
   };
 
-  function renderSection(bot: Record<string, unknown>) {
+  function renderSection(bot: Record<string, unknown>, startCli = 'claude-code') {
     const calls: Array<{ url: string; body?: any }> = [];
     vi.stubGlobal('fetch', vi.fn(async (url: any, init?: RequestInit) => {
       const body = init?.body ? JSON.parse(init.body as string) : undefined;
       calls.push({ url: String(url), body });
       const payload = String(url).startsWith('/api/cli-options/models')
         ? { models: [], source: 'static' }
-        : { ok: true, quotaFallbackChain: body?.enabled ? { enabled: true, kinds: body.kinds, steps: body.steps } : null };
+        : { ok: true, quotaFallbackChain: body?.enabled
+          ? { enabled: true, kinds: body.kinds, steps: body.steps, ...(body.notice ? { notice: body.notice } : {}) }
+          : null };
       return { ok: true, status: 200, json: async () => payload };
     }));
     const patchBot = vi.fn();
@@ -54,7 +57,7 @@ describe('QuotaFallbackChainSection', () => {
       renderer = TestRenderer.create(createElement(QuotaFallbackChainSection, {
         bot: { larkAppId: 'cli_chain', cliId: 'claude-code', model: 'opus', ...bot } as any,
         cliState: CLI_STATE as any,
-        startCli: 'claude-code',
+        startCli,
         patchBot,
       }));
     });
@@ -82,6 +85,53 @@ describe('QuotaFallbackChainSection', () => {
     };
     expect(h.saves()).toEqual([{ url: '/api/bots/cli_chain/quota-fallback-chain', body: expected }]);
     expect(h.patchBot).toHaveBeenLastCalledWith('cli_chain', { quotaFallbackChain: expected });
+  });
+
+  it('keeps the switch notice destination on save and lets it be changed', async () => {
+    const h = renderSection({
+      quotaFallbackChain: { enabled: true, kinds: ['usage', 'rate'], steps: [{ cliId: 'traex', model: 'GPT-6.1-Sol' }], notice: 'owner-dm' },
+    });
+    const notice = () => h.root.findAll(node => node.props.dataInput === 'quotaFallbackChainNotice')[0]!;
+    expect(notice().props.value).toBe('owner-dm');
+    expect(notice().props.options.map((o: any) => o.value)).toEqual(['thread', 'owner-dm', 'off']);
+
+    await act(async () => { await h.root.findByProps({ 'data-action': 'save-quota-fallback-chain' }).props.onClick(); });
+    expect(h.saves().at(-1)!.body).toMatchObject({ notice: 'owner-dm' });
+
+    await act(async () => { notice().props.onChange('off'); });
+    await act(async () => { await h.root.findByProps({ 'data-action': 'save-quota-fallback-chain' }).props.onClick(); });
+    expect(h.saves().at(-1)!.body).toMatchObject({ notice: 'off' });
+    expect(h.patchBot).toHaveBeenLastCalledWith('cli_chain', { quotaFallbackChain: expect.objectContaining({ notice: 'off' }) });
+
+    await act(async () => { notice().props.onChange('thread'); });
+    await act(async () => { await h.root.findByProps({ 'data-action': 'save-quota-fallback-chain' }).props.onClick(); });
+    expect(h.saves().at(-1)!.body).not.toHaveProperty('notice');
+  });
+
+  it('leaves the safety-refusal kind off by default and saves it once ticked', async () => {
+    const h = renderSection({
+      quotaFallbackChain: { enabled: true, kinds: ['usage', 'rate'], steps: [{ cliId: 'claude-code', model: 'gateway-model-a' }] },
+    });
+    const box = () => h.root.findByProps({ 'data-quota-fallback-chain-kind': 'refusal' });
+    expect(box().props.checked).toBe(false);
+    await act(async () => { box().props.onChange({ currentTarget: { checked: true }, target: { checked: true } }); });
+    expect(box().props.checked).toBe(true);
+    await act(async () => { await h.root.findByProps({ 'data-action': 'save-quota-fallback-chain' }).props.onClick(); });
+    expect(h.saves()).toEqual([{
+      url: '/api/bots/cli_chain/quota-fallback-chain',
+      body: { enabled: true, kinds: ['usage', 'rate', 'refusal'], steps: [{ cliId: 'claude-code', model: 'gateway-model-a' }] },
+    }]);
+  });
+
+  it('greys out the safety-refusal kind when neither the bot nor a step runs Claude Code', async () => {
+    const h = renderSection({
+      cliId: 'traex', model: 'GPT-6.1-Sol',
+      quotaFallbackChain: { enabled: true, kinds: ['usage', 'rate'], steps: [{ cliId: 'traex', model: 'DeepSeek-V4.1-Flash' }] },
+    }, 'traex');
+    expect(h.root.findByProps({ 'data-quota-fallback-chain-kind': 'refusal' }).props.disabled).toBe(true);
+    expect(h.root.findByProps({ 'data-quota-fallback-chain-kind': 'rate' }).props.disabled).toBe(false);
+    await act(async () => { h.root.findAll(node => node.props.dataInput === 'quotaFallbackChainCli0')[0]!.props.onChange('claude-code'); });
+    expect(h.root.findByProps({ 'data-quota-fallback-chain-kind': 'refusal' }).props.disabled).toBe(false);
   });
 
   it('refuses to save an enabled chain with a step that has no CLI', async () => {
@@ -460,5 +510,70 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
 
     act(() => { renderer.update(element('app_b', '默认文案')); });
     expect(seedInput().props.value).toBe('默认文案');
+  });
+});
+
+describe('SessionTagSection related-topics switch', () => {
+  function renderSection(bot: Record<string, unknown>) {
+    const calls: Array<{ url: string; body?: any }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: any, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(init.body as string) : undefined;
+      calls.push({ url: String(url), body });
+      return { ok: true, status: 200, json: async () => ({ ok: true, sessionTag: body }) };
+    }));
+    const patchBot = vi.fn();
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(createElement(SessionTagSection, {
+        bot: { larkAppId: 'cli_session_tag_ui', ...bot } as any,
+        patchBot,
+      }));
+    });
+    activeRenderers.push(renderer);
+    const relatedToggle = () => renderer.root.findByProps({ 'data-action': 'toggle-session-related-topics' });
+    const masterToggle = () => renderer.root.findByProps({ 'data-action': 'toggle-session-tag' });
+    const saveButton = () => renderer.root.findByProps({ 'data-action': 'save-session-tag' });
+    return { renderer, patchBot, calls, relatedToggle, masterToggle, saveButton };
+  }
+
+  it('shows the saved related-topics value and disables the sub-switch while the master switch is off', () => {
+    const h = renderSection({
+      sessionTag: { enabled: false, optionsCommand: '', submitCommand: '', timeoutMs: 5000, relatedTopicsHint: true },
+    });
+    expect(h.masterToggle().props.checked).toBe(false);
+    expect(h.relatedToggle().props.checked).toBe(true);
+    expect(h.relatedToggle().props.disabled).toBe(true);
+  });
+
+  it('persists relatedTopicsHint when turned on and patches the row from the daemon echo', async () => {
+    const h = renderSection({
+      sessionTag: { enabled: true, optionsCommand: '/opt/session_tag.py options', submitCommand: '/opt/session_tag.py submit', timeoutMs: 4000 },
+    });
+    expect(h.relatedToggle().props.checked).toBe(false);
+    expect(h.relatedToggle().props.disabled).toBe(false);
+    await act(async () => { h.relatedToggle().props.onChange({ currentTarget: { checked: true } }); });
+    expect(h.relatedToggle().props.checked).toBe(true);
+    await act(async () => { await h.saveButton().props.onClick(); });
+    const puts = h.calls.filter(call => call.url.endsWith('/api/bots/cli_session_tag_ui/session-tag'));
+    expect(puts).toHaveLength(1);
+    expect(puts[0].body).toMatchObject({
+      enabled: true,
+      relatedTopicsHint: true,
+      optionsCommand: '/opt/session_tag.py options',
+      submitCommand: '/opt/session_tag.py submit',
+      timeoutMs: 4000,
+    });
+    expect(h.patchBot).toHaveBeenCalledWith('cli_session_tag_ui', {
+      sessionTag: expect.objectContaining({ relatedTopicsHint: true }),
+    });
+  });
+
+  it('sends relatedTopicsHint false when the sub-switch is unchecked', async () => {
+    const h = renderSection({
+      sessionTag: { enabled: true, optionsCommand: 'options-cmd', submitCommand: 'submit-cmd', timeoutMs: 5000, relatedTopicsHint: true },
+    });
+    await act(async () => { h.relatedToggle().props.onChange({ currentTarget: { checked: false } }); });
+    await act(async () => { await h.saveButton().props.onClick(); });
+    expect(h.calls.at(-1)?.body).toMatchObject({ enabled: true, relatedTopicsHint: false });
   });
 });

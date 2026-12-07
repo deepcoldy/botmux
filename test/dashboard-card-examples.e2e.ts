@@ -16,11 +16,14 @@ describe('message card examples in Bot Defaults', () => {
     const bundle = await build({ stdin: { resolveDir: process.cwd(), loader: 'tsx', contents: `
       import React from 'react';
       import { createRoot } from 'react-dom/client';
-      import { CardBehaviorSection } from './src/dashboard/web/bot-defaults-page.tsx';
+      import { BotDefaultsPage, CardBehaviorSection } from './src/dashboard/web/bot-defaults-page.tsx';
+      import { ui } from './src/dashboard/web/ui.ts';
+      ui.init();
       const root = createRoot(document.getElementById('root'));
       window.writes = [];
       window.render = bot => root.render(<CardBehaviorSection bot={{larkAppId:'cli_demo', ...bot}}
         putCardPref={async patch => { window.writes.push(patch); return {ok:true, status:200, body:{ok:true}}; }} />);
+      window.renderPage = () => root.render(<BotDefaultsPage />);
       window.render({});
     ` }, bundle: true, write: false, platform: 'browser', jsx: 'automatic', loader: { '.css': 'empty' } });
     script = bundle.outputFiles[0].text;
@@ -29,8 +32,8 @@ describe('message card examples in Bot Defaults', () => {
   });
   afterAll(async () => { await browser?.close(); });
 
-  async function open(): Promise<Page> {
-    const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1080, height: 820 } });
+  async function open(locale: 'zh' | 'en' = 'en'): Promise<Page> {
+    const page = await browser.newPage({ locale: locale === 'zh' ? 'zh-CN' : 'en-US', viewport: { width: 1080, height: 820 } });
     await page.route('http://cards.test/', route => route.fulfill({ contentType: 'text/html',
       body: '<html lang="en"><main id="root" class="bot-defaults-page"></main></html>' }));
     await page.goto('http://cards.test/');
@@ -39,6 +42,153 @@ describe('message card examples in Bot Defaults', () => {
     await page.addScriptTag({ content: script });
     return page;
   }
+
+  it.each(['success', 'lost-response'] as const)('%s privacy save keeps an unsaved signature without reloading the editor', async outcome => {
+    const page = await open();
+    let bot = { larkAppId: 'cli_demo', cliId: 'codex', brandLabel: 'Saved label',
+      disableStreamingCard: false, hideClosedCardWorkingDir: false, hideClosedCardResumeCommand: false, cardVisibilityWritePending: false };
+    let reads = 0;
+    let captured!: () => void;
+    let release!: () => void;
+    const reached = new Promise<void>(resolve => { captured = resolve; });
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    await page.route('http://cards.test/api/**', async route => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/api/bots') {
+        reads++;
+        await route.fulfill({ json: { bots: [bot] } });
+      } else if (path === '/api/bots/cli_demo/card-prefs') {
+        bot = { ...bot, ...route.request().postDataJSON() };
+        captured(); await blocked;
+        if (outcome === 'lost-response') await route.fulfill({ status: 500, json: { error: 'fixture lost response' } });
+        else await route.fulfill({ json: { ok: true, ...bot } });
+      } else await route.fulfill({ status: 404, json: {} });
+    });
+    try {
+      await page.evaluate(() => (window as any).renderPage());
+      await page.locator('#bd-tab-cards').click();
+      const draft = page.locator('[data-input="brandLabel"]');
+      await draft.fill('Unsaved label');
+      const toggle = page.locator('[data-action="toggle-hide-closed-card-working-dir"]');
+      await toggle.locator('..').locator('.switch').click();
+      await reached;
+      expect(await draft.inputValue()).toBe('Unsaved label');
+      expect(reads).toBe(1);
+      release();
+      await expect.poll(() => toggle.isDisabled()).toBe(false);
+      expect(await toggle.isChecked()).toBe(true);
+      expect(await draft.inputValue()).toBe('Unsaved label');
+      expect(reads).toBe(outcome === 'success' ? 1 : 2);
+    } finally { release(); await page.close(); }
+  });
+
+  it('keeps a Bot visibility save disabled when navigating away and back', async () => {
+    const page = await open();
+    let bot = { larkAppId: 'cli_demo', cliId: 'codex', hideClosedCardWorkingDir: false, hideClosedCardResumeCommand: false, disableStreamingCard: false, cardVisibilityWritePending: false };
+    let writes = 0;
+    let reads = 0;
+    let captured!: () => void;
+    let release!: () => void;
+    const reached = new Promise<void>(resolve => { captured = resolve; });
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    await page.route('http://cards.test/api/**', async route => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/api/bots') {
+        reads++;
+        await route.fulfill({ json: { bots: [bot, { ...bot, larkAppId: 'cli_other' }] } });
+      } else if (path === '/api/bots/cli_demo/card-prefs') {
+        bot = { ...bot, ...route.request().postDataJSON() };
+        const response = { ...bot };
+        if (++writes === 1) { captured(); await blocked; }
+        await route.fulfill({ json: { ok: true, ...response } });
+      } else await route.fulfill({ status: 404, json: {} });
+    });
+    try {
+      await page.evaluate(() => (window as any).renderPage());
+      await page.locator('#bd-tab-cards').click();
+      const toggle = page.locator('[data-action="toggle-hide-closed-card-working-dir"]');
+      await toggle.locator('..').locator('.switch').click();
+      await reached;
+      await page.locator('[data-appid="cli_other"][role="button"]').click();
+      await page.locator('[data-appid="cli_demo"][role="button"]').click();
+      expect(await toggle.isDisabled()).toBe(true);
+      expect(writes).toBe(1);
+      release();
+      await expect.poll(() => toggle.isDisabled()).toBe(false);
+      expect(await toggle.isChecked()).toBe(true);
+      await toggle.locator('..').locator('.switch').click();
+      await expect.poll(() => toggle.isDisabled()).toBe(false);
+      expect(await toggle.isChecked()).toBe(false);
+      expect(writes).toBe(2);
+      expect(reads).toBe(1);
+    } finally { release(); await page.close(); }
+  });
+
+  it('treats an external pending snapshot as a hint without locking card controls', async () => {
+    const page = await open();
+    let bot = { larkAppId: 'cli_demo', cliId: 'codex', disableStreamingCard: false,
+      hideClosedCardWorkingDir: false, hideClosedCardResumeCommand: false, cardVisibilityWritePending: true };
+    let reads = 0;
+    let writes = 0;
+    await page.route('http://cards.test/api/**', async route => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/api/bots') { reads++; await route.fulfill({ json: { bots: [bot] } }); }
+      else if (path === '/api/bots/cli_demo/card-prefs') {
+        writes++;
+        bot = { ...bot, ...route.request().postDataJSON(), cardVisibilityWritePending: false };
+        await route.fulfill({ json: { ok: true, ...bot } });
+      } else await route.fulfill({ status: 404, json: {} });
+    });
+    try {
+      await page.evaluate(() => (window as any).renderPage());
+      await page.locator('#bd-tab-cards').click();
+      const hint = page.locator('[data-card-visibility-external-pending]');
+      await hint.waitFor();
+      for (const action of ['toggle-disable-streaming', 'toggle-hide-closed-card-working-dir', 'toggle-hide-closed-card-resume-command']) {
+        expect(await page.locator(`[data-action="${action}"]`).isDisabled()).toBe(false);
+      }
+      const toggle = page.locator('[data-action="toggle-hide-closed-card-working-dir"]');
+      await toggle.locator('..').locator('.switch').click();
+      await expect.poll(() => toggle.isDisabled()).toBe(false);
+      expect(await toggle.isChecked()).toBe(true);
+      await hint.waitFor({ state: 'detached' });
+      expect(writes).toBe(1);
+      expect(reads).toBe(1);
+    } finally { await page.close(); }
+  });
+
+  it.each(['zh', 'en'] as const)('%s: shows closed-card privacy options only with separate status enabled and keeps the saved choices', async locale => {
+    const page = await open(locale);
+    const privacy = page.locator('[data-closed-card-options]');
+    const status = page.locator('[data-action="toggle-disable-streaming"]');
+    try {
+      await privacy.waitFor();
+      await page.locator('[data-action="toggle-hide-closed-card-working-dir"]').locator('..').locator('.switch').click({ timeout: 2000 });
+      await page.locator('[data-action="toggle-hide-closed-card-resume-command"]').locator('..').locator('.switch').click({ timeout: 2000 });
+      expect(await page.evaluate(() => (window as any).writes)).toEqual([
+        { hideClosedCardWorkingDir: true }, { hideClosedCardResumeCommand: true },
+      ]);
+      await expect.poll(() => page.locator('[data-action="toggle-hide-closed-card-working-dir"]').isChecked()).toBe(true);
+      await expect.poll(() => page.locator('[data-action="toggle-hide-closed-card-resume-command"]').isChecked()).toBe(true);
+      await expect.poll(() => privacy.locator('input:disabled').count()).toBe(0);
+      if (process.env.BOTMUX_CLOSED_CARD_SCREENSHOT) {
+        await status.locator('..').scrollIntoViewIfNeeded();
+        const statusBox = (await status.locator('..').boundingBox())!;
+        const privacyBox = (await privacy.boundingBox())!;
+        await page.screenshot({ path: process.env.BOTMUX_CLOSED_CARD_SCREENSHOT.replace('.png', `-${locale}.png`),
+          animations: 'disabled', clip: { x: 0, y: Math.max(0, statusBox.y - 10), width: 1080,
+            height: privacyBox.y + privacyBox.height - Math.max(0, statusBox.y - 10) + 10 } });
+      }
+      await page.setViewportSize({ width: 375, height: 820 });
+      expect(await privacy.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+      await status.locator('..').locator('.switch').click({ timeout: 2000 });
+      await privacy.waitFor({ state: 'detached' });
+      await status.locator('..').locator('.switch').click({ timeout: 2000 });
+      await privacy.waitFor();
+      expect(await page.locator('[data-action="toggle-hide-closed-card-working-dir"]').isChecked()).toBe(true);
+      expect(await page.locator('[data-action="toggle-hide-closed-card-resume-command"]').isChecked()).toBe(true);
+    } finally { await page.close(); }
+  });
 
   it('compares split, unified, reactions and quiet examples without changing the bot', async () => {
     const page = await open();

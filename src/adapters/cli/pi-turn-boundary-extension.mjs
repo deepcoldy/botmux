@@ -10,6 +10,28 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 export const PI_TURN_BOUNDARY_CUSTOM_TYPE = 'botmux-turn-settled';
 export const PI_TURN_BOUNDARY_STOP_REASON_ERROR = 'error';
 export const PI_INPUT_QUEUED_CUSTOM_TYPE = 'botmux-input-queued';
+export const PI_SUBMIT_READY_NONCE_ENV = 'BOTMUX_PI_SUBMIT_READY_NONCE';
+export const PI_SUBMIT_READY_KIND = 'botmux-submit-ready';
+
+let submitReadyEmitted = false;
+
+/** Pi paints its editor and runs handleStartupSubmit() before this native
+ *  session_start proof; a prompt typed then is restored into the editor and
+ *  later sent with the NEXT message. Emit a transient OSC 7501 marker that the
+ *  worker consumes before IdleDetector. It is NOT a turn-idle report: we send
+ *  no user message and do not touch the turn lifecycle. Only a fresh
+ *  Botmux-spawned Pi carries the nonce (oh-my-pi shares this extension but the
+ *  worker scrubs the env); emit at most once per process. */
+function emitSubmitReady() {
+  if (submitReadyEmitted) return;
+  const nonce = process.env[PI_SUBMIT_READY_NONCE_ENV];
+  if (!nonce || !/^[A-Za-z0-9_.+-]{1,32}$/.test(nonce)) return;
+  submitReadyEmitted = true;
+  delete process.env[PI_SUBMIT_READY_NONCE_ENV];
+  try {
+    process.stdout.write(`\x1b]7501;state=idle:kind=${PI_SUBMIT_READY_KIND}:id=${nonce}\x07`);
+  } catch { /* a closed stdout must not break native startup */ }
+}
 
 export function lastAssistantStopReason(event) {
   const messages = event?.messages;
@@ -24,6 +46,7 @@ export function lastAssistantStopReason(event) {
 
 export default function registerBotmuxTurnBoundaryExtension(pi) {
   pi.on('session_start', (event, ctx) => {
+    emitSubmitReady();
     const fallbackThinking = process.env.BOTMUX_PI_RESUME_FALLBACK_THINKING;
     delete process.env.BOTMUX_PI_RESUME_FALLBACK_THINKING;
     if (fallbackThinking && (event?.reason === undefined || event.reason === 'startup')) {

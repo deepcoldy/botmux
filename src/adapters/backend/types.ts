@@ -301,6 +301,13 @@ export interface SpawnOpts {
   strictEnv?: boolean;
   /** Worker verified the surviving generation's policy stamp. */
   strictEnvReattach?: boolean;
+  /**
+   * Credential-source launches prepare credentials for exactly this outcome.
+   * A backend whose final probe disagrees must throw before creating a process,
+   * allowing the next launch to redo cold/warm preparation, never downgrade a
+   * predicted reattach into an unprovisioned fresh CLI (or attach after purge).
+   */
+  expectedReattach?: boolean;
   /** Why a Remote Runner state is being resumed. Explicit reactivation may
    * require the provider to replace a resource that was previously cancelled. */
   remoteResumeMode?: 'reattach' | 'rebuild' | 'close-control' | 'orphan-reconcile';
@@ -452,6 +459,18 @@ export interface SessionBackend {
    * Returns plain text; rejects or returns empty when the viewport is unknown. */
   captureViewportAsync?(): Promise<string>;
   /**
+   * Fresh, bounded read of the pane's RECENT text (the last `lines` rows of
+   * scrollback plus the visible viewport) for diagnostic surfaces. One native
+   * async read constrained by timeout + maxBuffer — never a full-history
+   * dump and never blocking the Worker event loop. The returned row array is
+   * already sanitized (control sequences stripped, secrets/env values
+   * masked) by `sanitizeObserveTerminalTail`; sanitizing happens before the
+   * line window is applied. `undefined` means no readable tail right now
+   * (backend exited, native read failed, or empty output) — the method never
+   * throws. Only backends with an authoritative multiplexer read implement it.
+   */
+  captureRecentText?(lines: number, env?: NodeJS.ProcessEnv): Promise<string[] | undefined>;
+  /**
    * Plain current viewport plus the real terminal cursor. Adopt-mode input
    * guards use this to detect an unsubmitted local composer draft before a
    * remote message is written into the same TUI.
@@ -490,6 +509,9 @@ export interface SessionBackend {
   /** Remote Runner `turn_notice`: the accepted turn is waiting on a slow model,
    * or the provider resubmitted it once. Display-only. */
   onTurnNotice?(cb: (notice: string) => void): void;
+  /** Remote Runner external actor authorization request for the exact accepted
+   * turn. Only RemoteRunnerBackend implements it; other backends are unchanged. */
+  onExternalAuthorizationRequested?(cb: (turnId: string) => void): void;
   /** Remote Runner `turn_activity`: the accepted turn just made a tool call of
    * this kind (a fixed code, never the command). Display-only. */
   onTurnActivity?(cb: (kind: string) => void): void;

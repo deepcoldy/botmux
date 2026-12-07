@@ -235,9 +235,15 @@ export type OpenPlatformAutomationResult =
       privilegeRangeWarning?: string;
       subscribedEventCount: number;
       eventWarning?: string;
-      /** 回读后仍缺失的 VC 会议事件。普通建 bot 不阻断,VC listener 保存前必须为空。 */
+      /**
+       * 回读后仍缺失的 VC 会议事件。普通建 bot 不阻断,VC listener 保存前必须为空。
+       * Lark 注册路径的应用信息接口不返回 event 字段,此时为空并由 eventWarning 说明未能回读。
+       */
       missingVcEvents: string[];
-      /** 回读确认事件接收方式已是长连接(ok:true 时恒为 true,显式带回供门函数统一判定)。 */
+      /**
+       * 回读确认事件接收方式已是长连接(ok:true 时恒为 true,显式带回供门函数统一判定)。
+       * 例外同上:Lark 注册路径回读不到 event 时为 true,以 eventWarning 标明未确认。
+       */
       eventModeReady: boolean;
       /**
        * redirect 白名单是否写成功。白名单缺失 = authorize 直接 20029 硬失败
@@ -4269,7 +4275,7 @@ export function isVersionCommitted(payload: unknown, versionId: string): boolean
 }
 
 /** 免审版本从提交到上线实测约 2 秒；回读到「审核中」后按这个节奏复查，合计约 4 秒。 */
-const DEFAULT_REVIEW_SETTLE_DELAYS_MS: readonly number[] = [1_500, 2_500];
+export const DEFAULT_REVIEW_SETTLE_DELAYS_MS: readonly number[] = [1_500, 2_500];
 
 /**
  * `app_version/list` 里某个 versionId 的状态与版本号。找不到返回 undefined。

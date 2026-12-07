@@ -25,8 +25,13 @@ export interface OnlineDaemonInfo {
   bootInstanceId?: string;
   /** Auth protocol advertised atomically with bootInstanceId + ipcPort. */
   workflowIpcProtocol?: string;
+  executionCapacityIpcProtocol?: 'v1';
   /** Internal target-authoritative dispatch launch protocol. */
   dispatchLaunchIpcProtocol?: 'v1';
+  /** Existing-topic first-turn launch with target-verified working directory. */
+  dispatchLaunchTopicStartProtocol?: 'v1';
+  sharedDispatchProtocol?: 'v1';
+  dispatchTopicDefaultsProtocol?: 'v1';
   /** Applies a workflow run's Gate-2 working dir to its node sessions
    *  (design 2026-11-03 §15.4). Absent = an older daemon that ignores it. */
   workflowNodeWorkingDir?: 'v1';
@@ -43,6 +48,7 @@ export interface OnlineDaemonInfo {
   sessionStoreProtocol?: string;
   /** Running binary version. Copy only; never compared by size. */
   botmuxVersion?: string;
+  runtimeBuildId?: string;
   botName?: string;
   cliId?: string;
   pid?: number;
@@ -113,8 +119,14 @@ export function listOnlineDaemons(dataDir?: string, opts: { strict?: boolean } =
         ...(typeof d.workflowIpcProtocol === 'string' && d.workflowIpcProtocol
           ? { workflowIpcProtocol: d.workflowIpcProtocol }
           : {}),
+        ...(d.executionCapacityIpcProtocol === 'v1' ? { executionCapacityIpcProtocol: d.executionCapacityIpcProtocol } : {}),
         ...(d.dispatchLaunchIpcProtocol === 'v1'
           ? { dispatchLaunchIpcProtocol: d.dispatchLaunchIpcProtocol }
+          : {}),
+        ...(d.sharedDispatchProtocol === 'v1' ? { sharedDispatchProtocol: 'v1' as const } : {}),
+        ...(d.dispatchTopicDefaultsProtocol === 'v1' ? { dispatchTopicDefaultsProtocol: 'v1' as const } : {}),
+        ...(d.dispatchLaunchTopicStartProtocol === 'v1'
+          ? { dispatchLaunchTopicStartProtocol: d.dispatchLaunchTopicStartProtocol }
           : {}),
         ...(d.workflowNodeWorkingDir === 'v1' ? { workflowNodeWorkingDir: d.workflowNodeWorkingDir } : {}),
         ...(d.workflowNodeProjectDir === 'v1' ? { workflowNodeProjectDir: d.workflowNodeProjectDir } : {}),
@@ -125,6 +137,8 @@ export function listOnlineDaemons(dataDir?: string, opts: { strict?: boolean } =
         ...(typeof d.botmuxVersion === 'string' && d.botmuxVersion
           ? { botmuxVersion: d.botmuxVersion }
           : {}),
+        ...(typeof d.runtimeBuildId === 'string' && /^[a-f0-9]{64}$/.test(d.runtimeBuildId)
+          ? { runtimeBuildId: d.runtimeBuildId } : {}),
         ...(typeof d.botName === 'string' && d.botName.trim() ? { botName: d.botName.trim() } : {}),
         ...(typeof d.cliId === 'string' && d.cliId.trim() ? { cliId: d.cliId.trim() } : {}),
         pid: d.pid,

@@ -53,6 +53,9 @@ import {
 import type { CliId } from '../adapters/cli/types.js';
 import type { Brand } from '../im/lark/lark-hosts.js';
 import { validateCliLaunchModeConfig } from '../core/cli-launch-mode.js';
+import { resolveBotmuxConfigDir } from '../core/config-dir.js';
+import { writeScopeImportFile } from '../utils/lark-scope-catalog.js';
+import { errorMessage } from '../utils/error-message.js';
 import { buildLocalBotRecord, reallocateLocalBotId } from '../setup/local-bot.js';
 import { checkCliAvailability } from '../setup/cli-availability.js';
 import { invalidWorkingDirs } from '../utils/working-dir.js';
@@ -489,6 +492,8 @@ export interface BotOnboardingManagerOptions {
    * durable config coordinator. Tests and non-primary callers may omit it.
    */
   runBotsMutation?: RunBotsMutation;
+  /** Test seam ONLY: where the manual scope import file is written. Production uses `~/.botmux`. */
+  scopeImportDir?: string;
 }
 
 export interface BotOnboardingJob {
@@ -1471,6 +1476,20 @@ export class BotOnboardingManager {
     this.patch(id, { activationPending: true, activationDeactivating: false });
   }
 
+  /**
+   * 剩余步骤第一步让用户粘贴 `~/.botmux/<按品牌的权限清单>`，这个文件原先只有 CLI setup
+   * 会写；只用 Dashboard 添加 Bot 的机器上没有它。列出步骤前按品牌写出，和 CLI 同一份内容。
+   * 写失败只记日志：步骤照常列出，onboarding 结果不受影响。
+   */
+  private remainingStepsWithScopeFile(appId: string, brand: Brand): RemainingStep[] {
+    try {
+      writeScopeImportFile(brand, this.opts.scopeImportDir ?? resolveBotmuxConfigDir());
+    } catch (err) {
+      logger.warn(`[bot-onboarding] ${appId}: 写权限导入清单失败: ${errorMessage(err)}`);
+    }
+    return buildRemainingSteps(appId, brand);
+  }
+
   private isCancelled(id: string): boolean {
     return this.cancelledJobs.has(id);
   }
@@ -2106,7 +2125,7 @@ export class BotOnboardingManager {
       cliId,
       workingDir,
       addedBotIndex,
-      remainingSteps: buildRemainingSteps(appId, brand),
+      remainingSteps: this.remainingStepsWithScopeFile(appId, brand),
     });
   }
 
@@ -3022,7 +3041,7 @@ export class BotOnboardingManager {
       qrDataUrl: undefined,
       permission,
       ...(error ? { error } : {}),
-      ...(auto.ok ? {} : { remainingSteps: buildRemainingSteps(appId, brand) }),
+      ...(auto.ok ? {} : { remainingSteps: this.remainingStepsWithScopeFile(appId, brand) }),
     });
     this.requireDurableManagedInitialJobs();
   }

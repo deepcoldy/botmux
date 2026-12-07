@@ -60,7 +60,7 @@ If the first run asks about storage, press Enter to use the default. Add the bot
 
 The bot updates its card as it works and posts the result when finished. You can also DM the bot instead of creating a group.
 
-> **Mac users**: [GitHub Releases](https://github.com/deepcoldy/botmux/releases) provides a signed and notarized Botmux Desktop DMG. In the current version, first-time use still requires one command-line initialization using steps 1 and 2 above; an existing configuration opens directly. See [macOS Desktop App](https://deepcoldy.github.io/botmux/en/desktop).
+> **Mac users**: [GitHub Releases](https://github.com/deepcoldy/botmux/releases) provides the signed and notarized native Swift `Botmux.app` (separate Apple Silicon `arm64` and Intel `x64` packages, macOS 13.0+). Double-click to open the local onboarding dashboard and add your first bot — no terminal setup required. The bundled runtime seeds `~/.botmux/app-runtime/botmux`, supports in-app / scheduled auto-updates, and automatically maintains a `~/.botmux/bin/botmux` CLI shim for terminals and agent sessions when missing or broken. See [macOS Desktop App](https://deepcoldy.github.io/botmux/en/desktop).
 
 ## Everyday uses
 
@@ -75,7 +75,7 @@ The bot updates its card as it works and posts the result when finished. You can
 
 - **New-user path**: [Documentation home](https://deepcoldy.github.io/botmux/en/) · [Quickstart](https://deepcoldy.github.io/botmux/en/quickstart) · [FAQ](https://deepcoldy.github.io/botmux/en/faq)
 - **More ways to collaborate**: [Parallel topics](https://deepcoldy.github.io/botmux/en/multi-topic) · [Roles and teams](https://deepcoldy.github.io/botmux/en/roles) · [Separate sessions per person](https://deepcoldy.github.io/botmux/en/global-settings#xpi) · [Voice summaries](https://deepcoldy.github.io/botmux/en/voice)
-- **Supported AI tools**: 30+ CLI / agent adapters, including local NCA and AtomCode. [See the full list and configuration](https://deepcoldy.github.io/botmux/en/adapters).
+- **Supported AI tools**: 30+ CLI / agent adapters, including local NCA, AtomCode, CodeBuddy Code, and Qoder CLI. [See the full list and configuration](https://deepcoldy.github.io/botmux/en/adapters).
 - **Go deeper when needed**: [Command reference](https://deepcoldy.github.io/botmux/en/cli-commands) · [bots.json configuration](https://deepcoldy.github.io/botmux/en/bots-json) · [Zero prompt injection](https://deepcoldy.github.io/botmux/en/bots-json#zero-prompt-injection) · [Best practices](https://deepcoldy.github.io/botmux/en/best-practices) · [Architecture](https://deepcoldy.github.io/botmux/en/architecture)
 - **Multiple machines and teams**: self-host the open-source [Central Platform](https://deepcoldy.github.io/botmux/en/platform); a single machine doesn't need it.
 - **Updates and maintenance**: [Upgrade guide](https://deepcoldy.github.io/botmux/en/cli-commands#upgrade) · [Global settings](https://deepcoldy.github.io/botmux/en/global-settings) · [Common pitfalls](https://deepcoldy.github.io/botmux/en/pitfalls)

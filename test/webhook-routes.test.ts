@@ -1068,6 +1068,34 @@ describe('webhook new-group lifecycle', () => {
   });
 });
 
+it('routes fixed, wait, and new-group turns using the stored connector agent', async () => {
+  const proxyToDaemon = vi.fn(async (_id: string, _path: string, _init: RequestInit) =>
+    new Response(JSON.stringify({ ok: true, action: 'delivered' })));
+  await startWebhookServer({
+    proxyToDaemon, createLifecycleGroup: async () => ({ chatId: 'oc_new', creatorLarkAppId: 'app1' }),
+  });
+  const { upsertConnector } = await import('../src/services/connector-store.js');
+  const fixed = await seedTokenConnector();
+  const newGroup = await seedNewGroupConnector();
+  const fixedAgent = { kind: 'cli', selectionKey: 'codex' } as const;
+  const groupAgent = { kind: 'cli', selectionKey: 'traex' } as const;
+  upsertConnector({ ...fixed, target: { ...fixed.target, agent: fixedAgent } });
+  upsertConnector({ ...newGroup, target: { ...newGroup.target, agent: groupAgent } });
+  const payload = { agent: { kind: 'cli', selectionKey: 'antigravity' }, alert: { id: 'cpu-high' } };
+  for (const query of ['', '?wait=1']) {
+    const response = await fetch(`${baseUrl}/webhook/${fixed.id}/tok_plain_value${query}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
+    });
+    expect(response.status).toBe(200);
+  }
+  expect((await postWebhook(newGroup.id, 'nonce_agents', payload)).status).toBe(200);
+  expect(proxyToDaemon.mock.calls.map(([bot, path, init]) => {
+    const { agent, trigger } = JSON.parse(String(init.body));
+    expect(trigger.envelope.payload).toEqual(payload);
+    return [bot, path, agent];
+  })).toEqual([fixedAgent, fixedAgent, groupAgent].map(agent => ['app1', '/api/trigger/webhook-agent', agent]));
+});
+
 describe('webhook suppressFinalOutput passthrough', () => {
   it('passes suppressFinalOutput onto a loud fixed-chat turn trigger', async () => {
     const captured: any[] = [];
@@ -1211,4 +1239,33 @@ it('collapses a retry across JWT fallback without exposing another identity trig
   const anotherRetry = await connectorRetry();
   expect((await anotherRetry.json()).action).toBe('ignored');
   expect(dispatch).toHaveBeenCalledTimes(1);
+});
+
+it('maps the same alias per connector and rejects unknown selections before creating a group', async () => {
+  const proxyToDaemon = vi.fn(async (_bot: string, _path: string, _init: RequestInit) =>
+    new Response(JSON.stringify({ ok: true, action: 'delivered' })));
+  const createLifecycleGroup = vi.fn();
+  await startWebhookServer({ proxyToDaemon, createLifecycleGroup });
+  const { upsertConnector } = await import('../src/services/connector-store.js');
+  const fixed = await seedTokenConnector();
+  const group = await seedNewGroupConnector();
+  for (const [id, path, agentId] of [[fixed.id, 'botmux.agent', 'ag_alpha'], ['conn_beta', 'routing.team', 'ag_beta']]) {
+    upsertConnector({ ...fixed, id, target: { ...fixed.target, agentAliasPath: path, agentAliases: [{ alias: 'review', agentId }] } });
+    const payload = { botmux: { agent: 'review' }, routing: { team: 'review' }, ticket: 'INC-42' };
+    const response = await fetch(baseUrl + '/webhook/' + id + '/tok_plain_value', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
+    });
+    expect(response.status).toBe(200);
+    const [, endpoint, init] = proxyToDaemon.mock.calls.at(-1)!;
+    expect(endpoint).toBe('/api/trigger/webhook-template');
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      trigger: { envelope: { payload } }, agent: { kind: 'explicit-template', alias: 'review', agentId },
+    });
+  }
+  upsertConnector({ ...group, target: { ...group.target, agentAliases: [{ alias: 'review', agentId: 'ag_deleted' }] } });
+  for (const [i, value] of [null, ['review'], 'unknown', 'review'].entries()) {
+    expect((await postWebhook(group.id, 'alias-group-test-' + i, { botmux: { agent: value }, alert: { id: 'x' } })).status).toBe(400);
+  }
+  expect(createLifecycleGroup).not.toHaveBeenCalled();
+  expect(proxyToDaemon).toHaveBeenCalledTimes(2);
 });

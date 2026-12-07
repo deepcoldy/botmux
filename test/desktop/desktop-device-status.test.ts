@@ -1,26 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
-import { sanitizeDeviceStatusCommandResult } from '../../src/desktop/main/device-status.js';
-import { createMainWindow } from '../../src/desktop/main/window.js';
-
-type AttachWebviewHandler = (event: unknown, webPreferences: Record<string, unknown>) => void;
-const { attachWebviewHandlers } = vi.hoisted(() => ({ attachWebviewHandlers: [] as AttachWebviewHandler[] }));
-
-vi.mock('electron', () => {
-  class BrowserWindow {
-    webContents = {
-      on: (event: string, handler: AttachWebviewHandler) => {
-        if (event === 'will-attach-webview') attachWebviewHandlers.push(handler);
-      },
-      setWindowOpenHandler: () => {},
-    };
-    loadFile = () => Promise.resolve();
-  }
-  return {
-    BrowserWindow,
-    screen: { getPrimaryDisplay: () => ({ workAreaSize: { width: 1920, height: 1080 } }) },
-    shell: { openExternal: () => {} },
-  };
-});
+import { describe, expect, it } from 'vitest';
+import { sanitizeDeviceStatusCommandResult } from '../../src/desktop/host/device-status.js';
 
 describe('desktop device status boundary', () => {
   it('accepts the exact enrolled public status shape', () => {
@@ -91,20 +70,5 @@ describe('desktop device status boundary', () => {
         savedAt: '2026-07-22T06:00:00.000Z',
       }),
     })).toEqual({ ok: false, reason: 'invalid_response' });
-  });
-
-  it('attaches dashboard webviews sandboxed, isolated, and without the privileged shell preload', () => {
-    attachWebviewHandlers.length = 0;
-    createMainWindow('/app/dist/desktop/preload.js', '/app/dist/desktop/renderer');
-    expect(attachWebviewHandlers).toHaveLength(1);
-
-    const webPreferences: Record<string, unknown> = {
-      preload: '/app/dist/desktop/preload.js',
-      nodeIntegration: true,
-      contextIsolation: false,
-      sandbox: false,
-    };
-    attachWebviewHandlers[0]({}, webPreferences);
-    expect(webPreferences).toEqual({ nodeIntegration: false, contextIsolation: true, sandbox: true });
   });
 });

@@ -285,9 +285,11 @@ export const SCRATCH_FAILURE_REASONS = [
   'cwd-not-writable',
   'cwd-write-leaked',
   'mcp-socket',
+  'trusted-command-writable-alias',
   'mac-sandbox-exec-missing',
   'mac-cross-volume',
   'mac-clone-failed',
+  'mac-qoder-root-sealed',
   'mac-unsafe-session-id',
 ] as const;
 export type ScratchFailureReason = (typeof SCRATCH_FAILURE_REASONS)[number];
@@ -360,6 +362,10 @@ const REASON_TEXT: Record<ScratchFailureReason, (f: ScratchFailure) => { what: s
     what: 'MCP 网关的 socket 不可用',
     fix: '重试一次；仍然失败请检查 daemon 日志里的 MCP gateway 报错',
   }),
+  'trusted-command-writable-alias': f => ({
+    what: `可信 Botmux 入口含有可被沙盒替换的符号链接${f.detail ? `（${f.detail}）` : ''}`,
+    fix: '把 BOTMUX_BIN_PATH 改成不带符号链接的绝对路径，或把链接及其父目录移到沙盒只读的位置后重试',
+  }),
   'mac-sandbox-exec-missing': () => ({ what: '找不到 sandbox-exec', fix: 'macOS 自带 /usr/bin/sandbox-exec，请确认系统没有移除它' }),
   'mac-cross-volume': f => ({
     what: `HOME 与 botmux 数据目录不在同一个卷上${f.detail ? `（${f.detail}）` : ''}，无法做 APFS 克隆`,
@@ -368,6 +374,10 @@ const REASON_TEXT: Record<ScratchFailureReason, (f: ScratchFailure) => { what: s
   'mac-clone-failed': f => ({
     what: `复制 HOME 或项目目录失败${f.detail ? `（${f.detail}）` : ''}`,
     fix: '检查磁盘空间，以及 daemon 是否有「完全磁盘访问」权限，然后重试',
+  }),
+  'mac-qoder-root-sealed': f => ({
+    what: `Qoder 配置目录与沙盒封印的凭据/受保护路径重叠${f.detail ? `（${f.detail}）` : ''}；为避免把受保护内容复制进可写克隆，已拒绝启动 scratch`,
+    fix: '把 QODER_CONFIG_DIR 改到不与 ~/.botmux、lark-cli 密钥或自定义拒绝路径重叠的目录（默认 ~/.qoder 即可），或把文件沙盒改成「oncall」后重试',
   }),
   'mac-unsafe-session-id': () => ({ what: '会话 ID 含有不安全字符', fix: '请把 daemon 日志反馈给维护者' }),
 };

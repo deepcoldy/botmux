@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import { spawnNodeTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
 const fixtures: ReturnType<typeof setup>[] = [];
@@ -37,7 +38,10 @@ function setup() {
   mkdirSync(data, { recursive: true });
   mkdirSync(join(state, 'conversations'), { recursive: true });
   const parentFile = join(state, 'conversations', `${parentId}.db`);
-  writeFileSync(parentFile, 'PARENT_IMMUTABLE_STATE');
+  const parentDb = openDatabaseSyncOrThrow(parentFile);
+  parentDb.exec("CREATE TABLE state (value TEXT); INSERT INTO state VALUES ('PARENT_IMMUTABLE_STATE')");
+  parentDb.close();
+  const parentBytes = readFileSync(parentFile);
   const parentLogs = join(state, 'brain', parentId, '.system_generated', 'logs');
   mkdirSync(parentLogs, { recursive: true });
   writeFileSync(join(parentLogs, 'transcript_full.jsonl'), [
@@ -53,7 +57,11 @@ const logFile = args[args.indexOf('--log-file') + 1];
 let current = args[args.indexOf('--conversation') + 1];
 const parent = ${JSON.stringify(parentId)}, child = ${JSON.stringify(childId)};
 const sideId = ${JSON.stringify(sideId)};
-const state = ${JSON.stringify(state)};
+const appDataIdx = args.indexOf('--app_data_dir');
+const state = appDataIdx >= 0
+  ? path.join(${JSON.stringify(root)}, '.gemini', args[appDataIdx + 1])
+  : ${JSON.stringify(state)};
+fs.mkdirSync(path.join(state, 'conversations'), { recursive: true });
 const append = (p, o) => fs.appendFileSync(p, JSON.stringify(o) + '\\n');
 append(${JSON.stringify(launchLog)}, { id: current });
 fs.appendFileSync(${JSON.stringify(cliPids)}, process.pid + '\\n');
@@ -157,7 +165,7 @@ setInterval(() => { void handles; }, 1000);
     clearTimeout(timer);
   }
   const nativeLog = join(state, 'botmux', `${encodeURIComponent(sessionId)}.log`);
-  return { root, state, nativeLog, release, parentFile, launchLog, cliPids, byteLog, children, start, stop, inputs };
+  return { root, state, nativeLog, release, parentFile, parentBytes, launchLog, cliPids, byteLog, children, start, stop, inputs };
 }
 
 afterEach(async () => {
@@ -247,7 +255,7 @@ describe.skipIf(process.platform !== 'linux')('worker Antigravity native fork', 
     expect(g.finals()[1].turnId).toBe('om_queued');
     expect(g.finals()[1].content).toBe('CHILD_REPLY_2');
     expect(f.inputs().filter(r => r.text !== '/fork').map(r => r.id)).toEqual([childId, childId]);
-    expect(readFileSync(f.parentFile, 'utf8')).toBe('PARENT_IMMUTABLE_STATE');
+    expect(readFileSync(f.parentFile).equals(f.parentBytes)).toBe(true);
 
     g.worker.send({ type: 'message', content: 'CHILD_SECOND', turnId: 'om_second' } satisfies DaemonToWorker);
     await waitFor(() => g.finals().length === 3, g.logs);
@@ -271,7 +279,7 @@ describe.skipIf(process.platform !== 'linux')('worker Antigravity native fork', 
     await f.stop(g.worker);
     expect(f.inputs()).toEqual([{ id: parentId, text: '/fork' }]);
     expect(g.ids()).toEqual([]);
-    expect(readFileSync(f.parentFile, 'utf8')).toBe('PARENT_IMMUTABLE_STATE');
+    expect(readFileSync(f.parentFile).equals(f.parentBytes)).toBe(true);
   }, 60_000);
 
   it('refuses an exact-turn interrupt while the native fork is unconfirmed', async () => {

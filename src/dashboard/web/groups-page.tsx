@@ -426,7 +426,8 @@ function RoleCopyNote(props: { result: CopyChatRolesResult; bots: GroupBot[]; tr
       {tr('groups.cloneRolesFailed', { n: result.failed.length, ok: result.copied.length })}
       {result.failed.map(item => (
         <span key={item.larkAppId}>
-          <br /><code>{botNameById(item.larkAppId, props.bots)}</code>: {item.error}
+          <br /><code>{botNameById(item.larkAppId, props.bots)}</code>: {item.error === 'source_role_unconfirmed' ? tr('groups.cloneRoleSourceUnconfirmed')
+            : item.error === 'role_copy_unconfirmed' ? tr('groups.cloneRoleWriteUnconfirmed') : item.error}
         </span>
       ))}
     </p>
@@ -1104,6 +1105,41 @@ export function ProjectGroupModeSection(props: {
     () => chat.projectProgressCard ?? defaultProjectProgressCardConfig(),
   );
   const [runtime, setRuntime] = useState<ProjectGroupRuntimeSummary | null>(chat.projectRuntime ?? null);
+  const [refreshingRuntime, setRefreshingRuntime] = useState(false);
+  const [runtimeReadFailed, setRuntimeReadFailed] = useState(false);
+  // 最近一次由本组件保存成功确认的协作模式。保存后的跟随刷新可能失败，父级快照仍是旧
+  // collaborationMode；刷新入口按这个已保存模式显示，不能只看未保存的单选草稿或旧 props。
+  const [savedMode, setSavedMode] = useState<'standard' | 'project'>(chat.collaborationMode ?? 'standard');
+  useEffect(() => {
+    const incoming = chat.projectRuntime ?? null;
+    // 交错到达的旧快照可能带着更早的 updatedAt：保存接口刚返回的新进度不能被旧快照覆盖。
+    // 提交顺序的根因由 GroupsPage.reloadGroups 的请求代际守卫保证，这里是组件侧第二道防护；
+    // updatedAt 是后端项目状态的同一时钟 ISO 时间，缺失或不可比时退回直接应用。
+    setRuntime(current => {
+      if (incoming && current?.updatedAt && incoming.updatedAt && incoming.updatedAt < current.updatedAt) {
+        return current;
+      }
+      return incoming;
+    });
+    // 只有当前群仍在最新快照中（ManageDialog 据此传 disabled=false）时，这次同步才代表
+    // 成功读取，清掉上一次手动刷新的失败提示。群从快照消失时 DialogHost 回退到打开抽屉时
+    // 捕获的 chat 并传 disabled=true；此时 projectRuntime 引用也可能变化而重跑本 effect，
+    // 但那是 unavailable 回退——缺行逻辑刚设置的 alert 必须保留（R3 剩余项）。
+    if (!props.disabled) setRuntimeReadFailed(false);
+  }, [chat.chatId, chat.projectRuntime, props.disabled]);
+
+  async function refreshRuntime(): Promise<void> {
+    setRefreshingRuntime(true);
+    setRuntimeReadFailed(false);
+    try {
+      const snapshot = await props.onSaved();
+      if (!snapshot.chats.some(row => row.chatId === chat.chatId)) setRuntimeReadFailed(true);
+    } catch {
+      setRuntimeReadFailed(true);
+    } finally {
+      setRefreshingRuntime(false);
+    }
+  }
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState<{ text: string; tone: 'ok' | 'warn' } | null>(null);
   const savedSignatureRef = useRef(collaborationModeSignature(
@@ -1189,6 +1225,7 @@ export function ProjectGroupModeSection(props: {
       savedSignatureRef.current = collaborationModeSignature(
         response.config.mode, nextCoordinator, nextWorkers, nextAutoEnrollWorkers, nextImportNotify, nextProgressCard,
       );
+      setSavedMode(response.config.mode === 'project' ? 'project' : 'standard');
       setRuntime(response.project);
       setStatus(response.cardRefresh === 'deferred'
         ? { text: tr('groups.projectModeSavedCardDeferred'), tone: 'warn' }
@@ -1414,14 +1451,26 @@ export function ProjectGroupModeSection(props: {
           ) : <small>{tr('groups.projectRuntimeEmpty')}</small>}
         </div>
         {runtime ? <span className={runtime.blockerCount > 0 ? 'warn' : ''}>{runtime.phase}</span> : null}
+        {savedMode === 'project' || chat.collaborationMode === 'project' || runtime ? (
+          <button
+            type="button"
+            // 刷新是只读请求：群从最新列表消失时 ManageDialog 会以 disabled 禁用全部写操作，
+            // 但「读取失败请重试」的入口必须仍可点击，否则 alert 与禁用按钮并存、只能关抽屉。
+            disabled={saving || refreshingRuntime}
+            onClick={() => void refreshRuntime()}
+          >
+            {tr('groups.refreshProjectProgress')}
+          </button>
+        ) : null}
       </div>
+      {runtimeReadFailed ? <p role="alert" className="hint-warn">{tr('groups.projectProgressReadFailed')}</p> : null}
 
       <div className="g-project-mode-actions">
         <span className={status?.tone === 'ok' ? 'hint-ok' : status ? 'hint-warn-inline' : ''}>{status?.text ?? ''}</span>
         <button
           type="button"
           className="primary"
-          disabled={props.disabled || saving || !dirty}
+          disabled={props.disabled || saving || refreshingRuntime || !dirty}
           onClick={() => void save()}
         >{saving ? tr('groups.projectModeSaving') : tr('groups.projectModeSave')}</button>
       </div>
@@ -1554,6 +1603,7 @@ function BotSettingsPane(props: {
         <GroupDefaultModelsRow
           chatId={chat.chatId} appId={member.larkAppId} botName={botName}
           cliId={member.agentCliId} botModel={member.agentModel} botEffort={member.agentReasoningEffort}
+          botServiceTier={member.agentServiceTier}
           models={member.defaultModels} disabled={props.disabled}
           onSaved={props.onSaved}
         />
@@ -1594,7 +1644,7 @@ export function ManageDialog(props: {
   initialBotId?: string;
   tr: Translator;
   onClose(): void;
-  onReloadGroups(options?: { force?: boolean }): Promise<GroupsSnapshot>;
+  onReloadGroups(options?: { force?: boolean; strictStaleFailure?: boolean }): Promise<GroupsSnapshot>;
 }) {
   const { chat, tr } = props;
   const available = props.available !== false;
@@ -1612,6 +1662,8 @@ export function ManageDialog(props: {
   const [selectedBotId, setSelectedBotId] = useState(props.initialBotId ?? inChat[0]?.larkAppId ?? '');
   const [chatIdCopied, setChatIdCopied] = useState(false);
   const [leaveSelection, setLeaveSelection] = useState<Set<string>>(() => new Set());
+  const [leaving, setLeaving] = useState(false);
+  const leavePending = useRef(false);
   const inChatIdsRef = useRef(new Set(inChat.map(member => member.larkAppId)));
   inChatIdsRef.current = new Set(inChat.map(member => member.larkAppId));
   const availableRef = useRef(available);
@@ -1654,14 +1706,16 @@ export function ManageDialog(props: {
   }
 
   async function leaveSelected(): Promise<void> {
-    if (!isAlive()) return;
+    if (!isAlive() || leavePending.current) return;
     const selected = [...leaveSelection];
     if (selected.length === 0) { toast('至少选一个机器人', { kind: 'warning' }); return; }
-    const confirmed = await confirm({ title: '退出群聊', message: `确定让 ${selected.length} 个机器人退出群聊？该 bot 在此群的会话会一并关闭。`, danger: true });
-    if (!isAlive() || !confirmed) return;
-    const checked = selected.filter(appId => inChatIdsRef.current.has(appId));
-    if (checked.length === 0) return;
+    leavePending.current = true;
+    setLeaving(true);
     try {
+      const accepted = await confirm({ title: '退出群聊', message: `确定让 ${selected.length} 个机器人退出群聊？该 bot 在此群的会话会一并关闭。`, danger: true });
+      if (!accepted || !isAlive()) return;
+      const checked = selected.filter(appId => inChatIdsRef.current.has(appId));
+      if (checked.length === 0) return;
       const r = await fetch(`/api/groups/${encodeURIComponent(chat.chatId)}/leave`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -1670,8 +1724,23 @@ export function ManageDialog(props: {
       if (!isMounted()) return;
       const respBody = await r.json();
       if (!isMounted()) return;
-      const lines = (respBody.result ?? []).map((x: any) => {
-        if (!x.ok) return `${x.larkAppId}: 失败 (${x.error ?? 'unknown'})`;
+      if (!r.ok || !Array.isArray(respBody?.result)) {
+        toast(`退出群聊未获确认：${respBody?.error ?? `HTTP ${r.status}`}`, { kind: 'error' });
+        return;
+      }
+      const confirmed = new Set<string>();
+      let cleanupWarning = false;
+      const lines = checked.map(appId => {
+        const matches = respBody.result.filter((row: any) => row?.larkAppId === appId);
+        const x = matches.length === 1 ? matches[0] : undefined;
+        if (!x || typeof x.ok !== 'boolean') return `${appId}: 未获确认`;
+        if (!x.ok) return `${appId}: 失败 (${x.error ?? 'unknown'})`;
+        confirmed.add(appId);
+        if (x.closedSessions != null && (!Array.isArray(x.closedSessions)
+          || x.closedSessions.some((row: any) => typeof row?.ok !== 'boolean'))) {
+          cleanupWarning = true;
+          return `${appId}: OK（关联会话的关闭结果未获确认）`;
+        }
         const closed = (x.closedSessions ?? []) as any[];
         const failed = closed.filter(c => !c.ok).length;
         const ok = closed.length - failed;
@@ -1679,20 +1748,33 @@ export function ManageDialog(props: {
         // must not disappear into the plain "closed N" tally.
         const residuals = closed.filter(c => c.ok && c.residual)
           .map(c => describeCloseResidual(c.residual));
+        if (failed || residuals.length) cleanupWarning = true;
         const note = closed.length === 0
           ? ''
           : `（关闭 ${ok} 个会话${failed ? `，${failed} 个失败` : ''}`
             + `${residuals.length ? `，${residuals.length} 个有残留需人工清理：${residuals.join(', ')}` : ''}）`;
         return `${x.larkAppId}: OK${note}`;
       }).join('\n');
-      toast(lines || `Unexpected: ${JSON.stringify(respBody)}`, { kind: 'success' });
-      await props.onReloadGroups({ force: true });
-      if (!isMounted()) return;
+      const complete = confirmed.size === checked.length;
+      toast(lines, { kind: complete && !cleanupWarning ? 'success' : confirmed.size ? 'warning' : 'error' });
+      if (confirmed.size) {
+        setLeaveSelection(current => new Set([...current].filter(id => !confirmed.has(id))));
+      }
+      // 只要拿到了逐机器人的有效回执就强制刷新群名册：全部失败（典型是后端
+      // membership 探测返回 not_in_chat，说明界面成员缓存已陈旧）时也要让列表
+      // 与真实成员状态收敛；陈旧勾选由 [chat.memberBots] 的裁剪 effect 清除。
+      // 窗口仍只在全部勾选都确认时关闭。
+      try {
+        await props.onReloadGroups({ force: true });
+      } catch {
+        if (isMounted()) toast('群列表刷新失败，请手动刷新。', { kind: 'warning' });
+      }
+      if (isMounted() && complete) props.onClose();
     } catch (err) {
-      if (!isMounted()) return;
-      toast('Network error: ' + err, { kind: 'error' });
+      if (isMounted()) toast('退出群聊未获确认：' + err, { kind: 'error' });
     } finally {
-      if (isMounted()) props.onClose();
+      leavePending.current = false;
+      if (isMounted()) setLeaving(false);
     }
   }
 
@@ -1852,7 +1934,9 @@ export function ManageDialog(props: {
             members={inChat}
             disabled={!available}
             tr={tr}
-            onSaved={reload}
+            // 进度刷新/保存后的跟随重读需要区分「自己这一代请求失败」（含被更新请求
+            // 取代的旧代际），否则交错 503 会被 reloadGroups 的默认归一吞掉（R2 第 4 项）。
+            onSaved={() => props.onReloadGroups({ force: true, strictStaleFailure: true })}
           />
         </section>
 
@@ -1878,7 +1962,7 @@ export function ManageDialog(props: {
                       name="leave-bot"
                       value={member.larkAppId}
                       checked={leaveSelection.has(member.larkAppId)}
-                      disabled={!available}
+                      disabled={!available || leaving}
                       onChange={ev => toggleLeave(member.larkAppId, ev.currentTarget.checked)}
                     />
                     <span className="checkbox-row-main">
@@ -1890,7 +1974,7 @@ export function ManageDialog(props: {
               </div>
             )}
             <div className="actions">
-              <button id="g-leave-btn" type="button" disabled={!available || inChat.length === 0} onClick={() => void leaveSelected()}>{tr('groups.leaveSelected')}</button>
+              <button id="g-leave-btn" type="button" disabled={!available || leaving || inChat.length === 0} onClick={() => void leaveSelected()}>{tr('groups.leaveSelected')}</button>
             </div>
           </fieldset>
           <fieldset className="g-disband-field">
@@ -1912,7 +1996,7 @@ function DialogHost(props: {
   tr: Translator;
   onClose(): void;
   onCreated(resp: any, selectedIds: string[], name: string): void;
-  onReloadGroups(options?: { force?: boolean }): Promise<GroupsSnapshot>;
+  onReloadGroups(options?: { force?: boolean; strictStaleFailure?: boolean }): Promise<GroupsSnapshot>;
   onBotsAdded(chatId: string, okIds: string[]): void;
   setTimer(fn: () => void, ms: number): number;
 }) {
@@ -2053,7 +2137,7 @@ function GroupsPage() {
     delayResolversRef.current.set(id, resolve);
   }), []);
 
-  const reloadGroups = useCallback(async (options?: { force?: boolean }): Promise<GroupsSnapshot> => {
+  const reloadGroups = useCallback(async (options?: { force?: boolean; strictStaleFailure?: boolean }): Promise<GroupsSnapshot> => {
     const runId = ++snapshotRequestRunRef.current;
     try {
       const next = await fetchGroupsSnapshot({ force: options?.force });
@@ -2063,7 +2147,12 @@ function GroupsPage() {
       setLoadError(null);
       return next;
     } catch (error) {
-      if (!mountedRef.current || runId !== snapshotRequestRunRef.current) return snapshotRef.current;
+      if (!mountedRef.current) return snapshotRef.current;
+      // 默认保持既有代际策略：非最新一代请求的失败归一为最后快照（更新的请求已在
+      // 接管，避免旧错误打扰其它调用方）。项目进度刷新这条只读路径需要区分自己的失败
+      // （Kimi R2 第 4 项：A 刷新与 B 保存刷新交错、A 503 时不能静默成功），
+      // 由调用方显式传 strictStaleFailure 让旧代际失败也上抛。
+      if (runId !== snapshotRequestRunRef.current && !options?.strictStaleFailure) return snapshotRef.current;
       throw error;
     }
   }, [setSnapshot]);
@@ -2252,6 +2341,7 @@ function GroupsPage() {
     setPage(nextPage);
   }
 
+  const unreadBots = snapshot.bots.filter(bot => snapshot.unavailableBotIds?.includes(bot.larkAppId));
   const renderRow = (chat: GroupChat) => (view === 'session' ? (
     <SessionGroupRow chat={chat} now={now} tr={tr} key={chat.chatId} onManage={openManageDialog} />
   ) : (
@@ -2340,13 +2430,22 @@ function GroupsPage() {
         <RefreshIconButton id="g-refresh" label={tr('groups.refresh')} busy={refreshing} disabled={refreshing} onClick={() => void refresh()} />
       </form>
       {loadError ? <p className="hint-warn">加载群组失败：{loadError}</p> : null}
+      {unreadBots.length > 0 ? <p role="status" className="hint-warn">
+        {tr('groups.partialRoster', { names: unreadBots.map(bot => bot.botName || bot.larkAppId).join('、') })}
+      </p> : null}
       <section className="overview-block groups-matrix-section">
         {loading ? (
           <div id="g-loading"><LoadingState label={tr('common.loading')} /></div>
         ) : (
           <div className="groups-list-wrap" id="g-table-wrap">
             {rows.length === 0 ? (
-              <div className="empty groups-list-empty" id="g-body">{tr(view === 'session' ? 'groups.sessionEmpty' : 'groups.empty')}</div>
+              <div
+                className="empty groups-list-empty"
+                id="g-body"
+                data-empty-state={unreadBots.length ? 'partial' : view === 'session' ? 'session' : 'default'}
+              >
+                {tr(unreadBots.length ? 'groups.emptyPartial' : view === 'session' ? 'groups.sessionEmpty' : 'groups.empty')}
+              </div>
             ) : (
               <OverviewList id="g-body" className="groups-list">
                 {pageWindow.rows.map(renderRow)}

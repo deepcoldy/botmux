@@ -132,6 +132,12 @@ export async function syncAgentToBot(
         result.failures.push({ section: request.section, error: errorText(response.body, response.status) });
         continue;
       }
+      if (request.section === 'workspace' && typeof request.body.autoWorktreeNotify === 'boolean'
+        && request.body.autoWorktreeNotify !== (bot.defaultWorkingDirAutoWorktreeNotify !== false)
+        && response.body?.defaultWorkingDirAutoWorktreeNotify !== request.body.autoWorktreeNotify) {
+        result.failures.push({ section: request.section, error: 'auto_worktree_notify_unconfirmed' });
+        continue;
+      }
       result.pushed.push(request.section);
       written.push(request.section);
       const warning = response.body?.availabilityWarning;

@@ -14,7 +14,10 @@
 // bundles the same file, so the catalog travels with the build (including the
 // compiled binary) instead of depending on a path that exists only in a source
 // checkout.
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import scopeManifest from '../setup/lark-scopes.json' with { type: 'json' };
+import type { Brand } from '../im/lark/lark-hosts.js';
 
 const USER_SCOPES: ReadonlySet<string> = new Set(
   (scopeManifest as { scopes?: { user?: string[] } }).scopes?.user ?? [],
@@ -44,6 +47,7 @@ export const ON_DEMAND_USER_SCOPES: readonly string[] = RESOURCE_DOWNLOAD_OAUTH_
 const EXTRA_USER_SCOPES: ReadonlySet<string> = new Set([
   'im:chat',
   'im:chat:readonly',
+  'im:message.group_msg:get_as_user',
   'docs:document.comment:update',
   'docx:document.block:convert',
   'minutes:minutes.artifacts:read',
@@ -57,6 +61,75 @@ const EXTRA_USER_SCOPES: ReadonlySet<string> = new Set([
   'vc:record:readonly',
   ...ON_DEMAND_USER_SCOPES,
 ]);
+
+/**
+ * 默认清单里，国际版 Lark 开发者后台「批量导入/导出权限」不接受的权限项（逐个粘贴实测）。
+ * 混进任何一个，「下一步」就一直置灰、也不提示是哪一个，整份清单都导不进去。
+ */
+export const LARK_UNSUPPORTED_IMPORT_SCOPES: Readonly<Record<'tenant' | 'user', readonly string[]>> = {
+  tenant: [
+    'ai:llpp:task_execute',
+    'audio_video_ai:meeting_assistance',
+    'auth:user_access_token:read',
+    'comment_sdk:comment_sdk',
+    'component:url_preview',
+    'docs:event.document_deleted:read',
+    'docs:event.document_edited:read',
+    'docs:event.document_opened:read',
+    'docs_tool:docs_tool',
+    'document_ai:kie:llm',
+    'drive:file.like:readonly',
+    'event:failed_event:readonly',
+    'im:chat.access_event.bot_p2p_chat:read',
+    'space:document:create',
+    'vc:meeting.bot.realtime:write',
+  ],
+  user: [
+    'comment_sdk:comment_sdk',
+    'docs:component',
+    'docs:event.document_deleted:read',
+    'docs:event.document_edited:read',
+    'docs:event.document_opened:read',
+    'docs_tool:docs_tool',
+    'drive:file.like:readonly',
+    'im:chat.access_event.bot_p2p_chat:read',
+    'im:message.urgent.status:write',
+    'space:document:create',
+  ],
+};
+
+/** 给用户粘贴到开发者后台批量导入的默认清单：飞书原样，Lark 去掉 {@link LARK_UNSUPPORTED_IMPORT_SCOPES}。 */
+export function importScopeManifestForBrand(brand: Brand): typeof scopeManifest {
+  if (brand !== 'lark') return scopeManifest;
+  const keep = (bucket: 'tenant' | 'user') => {
+    const rejected = new Set(LARK_UNSUPPORTED_IMPORT_SCOPES[bucket]);
+    return scopeManifest.scopes[bucket].filter(name => !rejected.has(name));
+  };
+  return { ...scopeManifest, scopes: { ...scopeManifest.scopes, tenant: keep('tenant'), user: keep('user') } };
+}
+
+/**
+ * 手动导入清单写到用户配置目录（`~/.botmux/`）时的文件名。
+ *
+ * 飞书沿用历史路径 `lark-scopes.json`（`__selfcheck`、fs-policy 白名单、既有文档
+ * 与用户习惯都认它）；Lark 国际版的清单内容不同（剔除后台不接受的项），必须用
+ * 独立文件。同一台机器可以同时挂飞书和 Lark 两个品牌的 bot，顺序跑 setup 时
+ * 共写一个路径会让后一次写出的清单覆盖前一次打印给用户的那份。
+ */
+export function scopeImportFileNameForBrand(brand: Brand): string {
+  return brand === 'lark' ? 'lark-scopes.lark.json' : 'lark-scopes.json';
+}
+
+/**
+ * 把手动导入清单写到 `configDir` 下按品牌命名的文件，返回写出的路径。
+ * CLI setup 和 Dashboard 的「剩余步骤」都让用户去粘贴 `~/.botmux/<这个文件>`，
+ * 两边共用这一个写法，写出的内容一致。
+ */
+export function writeScopeImportFile(brand: Brand, configDir: string): string {
+  const destPath = join(configDir, scopeImportFileNameForBrand(brand));
+  writeFileSync(destPath, `${JSON.stringify(importScopeManifestForBrand(brand), null, 2)}\n`);
+  return destPath;
+}
 
 export function isValidLarkScopeSyntax(scope: string): boolean {
   return /^[a-z0-9_]+(:[a-z0-9_.-]+)+$/i.test(scope) || scope === 'offline_access';
