@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { traexCapacityQueueVisible, traexCapacityQueuePosition, traexModelProgressVisible } from '../src/adapters/cli/traex.js';
 import {
   normalizeTraexAutoModelConfig,
@@ -21,7 +21,9 @@ describe('structured capacity refusal recovery', () => {
     controller.beginTurn('turn');
     for (const model of models.slice(1)) {
       const action = controller.observeCapacityFailure('turn', null);
-      expect(action).toMatchObject({ kind: 'switch', reason: 'capacity_error', toModel: model });
+      // No load evidence: the ordered candidate keeps the conservative
+      // model_access_restricted scheduling reason; the 3004 class is the marker.
+      expect(action).toMatchObject({ kind: 'switch', reason: 'model_access_restricted', capacityFailure: true, toModel: model });
       if (action.kind !== 'switch') throw new Error('missing switch');
       expect(controller.commitSwitch(action)).toBe(true);
       expect(resolveTraexAutoModelSettings(config, model).reasoningEffort).toBe('high');
@@ -38,6 +40,73 @@ describe('structured capacity refusal recovery', () => {
     expect(controller.observeCapacityFailure('other', null).kind).toBe('none');
     controller.requestRecoveryStop('turn');
     expect(controller.observeCapacityFailure('turn', null).kind).toBe('none');
+  });
+
+  // Review R2 blocker: the 3004 wrapper must not rewrite the scheduling reason
+  // away from shortest_queue/lowest_load. commitSwitch derives the final-wait
+  // latch (waitingOnFinalModel) and the reselectPerTurn preferred-reset hold
+  // from that reason; rewriting it to a notification-only reason dropped both
+  // for the branch where the only remaining candidate is a previously queued
+  // model.
+  it('preserves the final-wait latch when a 3004 recovery returns to a queued candidate', () => {
+    vi.useFakeTimers();
+    try {
+      const models = ['A', 'B', 'C', 'D'];
+      const config = { enabled: true as const, models, queueTimeoutMs: 5000, reselectPerTurn: true };
+      const controller = new TraexAutoModelController(config);
+      controller.beginTurn('turn');
+
+      // A and B return 3004 in turn; the ordered walk advances to B then C.
+      for (const expectedModel of ['B', 'C']) {
+        const action = controller.observeCapacityFailure('turn', null);
+        expect(action.kind).toBe('switch');
+        if (action.kind !== 'switch') throw new Error('expected ordered switch');
+        expect(action.toModel).toBe(expectedModel);
+        expect(controller.commitSwitch(action)).toBe(true);
+      }
+      expect(controller.currentModel()).toBe('C');
+
+      // C paints a real queue observation (position 30). After the backup
+      // confirmation window the load-check resolution walks to the untried D;
+      // C stays in the persisted queued-candidate set across the C -> D switch.
+      const queuedAt = Date.now();
+      expect(controller.observeCapacityQueue({
+        turnId: 'turn', queued: true, nowMs: queuedAt, queuePosition: 30,
+      }).kind).toBe('none');
+      vi.advanceTimersByTime(5_000);
+      const loadCheck = controller.observeCapacityQueue({
+        turnId: 'turn', queued: true, nowMs: Date.now(), queuePosition: 30,
+      });
+      expect(loadCheck.kind).toBe('load_check');
+      const toD = controller.resolveModelLoads('turn', null);
+      expect(toD.kind).toBe('switch');
+      if (toD.kind !== 'switch') throw new Error('expected queued recovery to advance to D');
+      expect(toD.toModel).toBe('D');
+      expect(controller.commitSwitch(toD)).toBe(true);
+      expect(controller.currentModel()).toBe('D');
+
+      // D also returns 3004: the only selectable candidate is the queued C, so
+      // the scheduling decision is shortest_queue -> C (a final wait).
+      const finalAction = controller.observeCapacityFailure('turn', null);
+      expect(finalAction.kind).toBe('switch');
+      if (finalAction.kind !== 'switch') throw new Error('expected queued-final switch');
+      expect(finalAction.toModel).toBe('C');
+      expect(finalAction.reason).toBe('shortest_queue');
+      expect(finalAction.capacityFailure).toBe(true);
+      expect(controller.commitSwitch(finalAction)).toBe(true);
+
+      expect(controller.runtimeState('native').waitingOnFinalModel).toBe(true);
+      expect(controller.awaitingPreferredModelReset()).toBe(true);
+
+      // The final-wait latch and the hold survive worker/controller restoration.
+      const restored = new TraexAutoModelController(
+        config, JSON.parse(JSON.stringify(controller.runtimeState('native'))),
+      );
+      expect(restored.runtimeState('native').waitingOnFinalModel).toBe(true);
+      expect(restored.awaitingPreferredModelReset()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

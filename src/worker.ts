@@ -10595,7 +10595,7 @@ function executeTraexAutoModelSwitch(
     || action.reason === 'preflight_lowest_load'
     ? action as Extract<TraexAutoModelPreflightDecision, { kind: 'switch' }>
     : undefined;
-  if (action.reason === 'capacity_error') {
+  if (action.capacityFailure) {
     send({ type: 'user_notify', turnId: action.turnId,
       message: t('card.model_fallback.unavailable', {
         originalModel: action.fromModel, fallbackModel: action.toModel,

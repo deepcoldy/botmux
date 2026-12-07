@@ -86,7 +86,9 @@ describe('model access recovery Worker boundary', () => {
     expect(f.scope.pendingMessages).toHaveLength(1);
     expect(f.scope.pendingMessages[0]).toMatchObject({ turnId: 'turn', traexAutoModelRecovery: true });
     expect(f.scope.emitReadyCodexTurns).not.toHaveBeenCalled();
-    expect(f.scope.log).toHaveBeenCalledWith(expect.stringContaining('capacity_error'));
+    // The scheduling reason is preserved for commitSwitch's final-wait latch;
+    // the 3004 class rides the capacityFailure marker instead of rewriting it.
+    expect(f.scope.log).toHaveBeenCalledWith(expect.stringContaining('available_model'));
     // The 3004 refusal must take the dedicated capacity notice, not fall through
     // to the generic new-turn switch copy when the branch wiring regresses.
     expect(f.scope.send).toHaveBeenCalledWith(expect.objectContaining({
