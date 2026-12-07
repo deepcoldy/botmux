@@ -22,11 +22,10 @@ import { resolveCommandReal } from '../src/adapters/cli/registry.js';
 import {
   defaultGatewayEntry,
   ensureGatewayEntry,
-  ensureQoderConfigGatewayEntry,
   ensureQoderGatewayForAcpSession,
   ensureQoderGatewayForEnv,
   inspectGatewayEntry,
-  resolveQoderGatewayConfigPath,
+  resolveQoderGatewayConfigPathForEnv,
 } from '../src/core/plugins/mcp/gateway-installer.js';
 import {
   MCP_GATEWAY_FORWARDED_ENV_KEYS,
@@ -398,8 +397,8 @@ describe('Qoder CLI MCP Gateway installer & wiring', () => {
     for (const report of [
       inspectGatewayEntry(liveDirDirect),
       ensureGatewayEntry(liveDirDirect),
-      ensureQoderConfigGatewayEntry(liveDirAdapter, { QODER_CONFIG_DIR: liveLinkDir }),
-      ensureQoderConfigGatewayEntry(liveDirAdapter, { QODER_CONFIG_DIR: `${liveLinkDir}/` }),
+      ensureQoderGatewayForEnv(liveDirAdapter, { QODER_CONFIG_DIR: liveLinkDir }),
+      ensureQoderGatewayForEnv(liveDirAdapter, { QODER_CONFIG_DIR: `${liveLinkDir}/` }),
     ]) {
       expect(report?.state).toBe('adapter-required');
       expect(report?.warning).toBe('qoder_mcp_config_symlink_refused');
@@ -423,7 +422,8 @@ describe('Qoder CLI MCP Gateway installer & wiring', () => {
     for (const report of [
       inspectGatewayEntry(danglingDirDirect),
       ensureGatewayEntry(danglingDirDirect),
-      ensureQoderConfigGatewayEntry(liveDirAdapter, { QODER_CONFIG_DIR: danglingLinkDir }),
+      ensureQoderGatewayForEnv(liveDirAdapter, { QODER_CONFIG_DIR: danglingLinkDir }),
+      ensureQoderGatewayForEnv(liveDirAdapter, { QODER_CONFIG_DIR: `${danglingLinkDir}/` }),
     ]) {
       expect(report?.state).toBe('adapter-required');
       expect(report?.warning).toBe('qoder_mcp_config_symlink_refused');
@@ -435,12 +435,12 @@ describe('Qoder CLI MCP Gateway installer & wiring', () => {
     const linkHomeDir = join(root, 'link-home-symlink-test');
     mkdirSync(realHomeDir, { recursive: true });
     symlinkSync(realHomeDir, linkHomeDir);
-    const symHomeReport = ensureQoderConfigGatewayEntry(liveDirAdapter, { HOME: linkHomeDir }, ['QODER_CONFIG_DIR']);
+    const symHomeReport = ensureQoderGatewayForEnv(liveDirAdapter, { HOME: linkHomeDir });
     expect(symHomeReport?.state).toBe('installed');
     expect(symHomeReport?.configPath).toBe(join(realpathSync(realHomeDir), '.qoder', 'settings.json'));
   });
 
-  it('serializes concurrent ensureGatewayEntry and ensureQoderConfigGatewayEntry calls with file lock', async () => {
+  it('serializes concurrent ensureGatewayEntry and ensureQoderGatewayForEnv calls with file lock', async () => {
     const sharedDir = join(root, 'concurrent-qoder');
     const sharedSettings = join(sharedDir, 'settings.json');
     mkdirSync(sharedDir, { recursive: true });
@@ -451,7 +451,7 @@ describe('Qoder CLI MCP Gateway installer & wiring', () => {
 
     const workerScript = join(root, 'concurrent-writer.ts');
     writeFileSync(workerScript, `
-      import { ensureGatewayEntry, ensureQoderConfigGatewayEntry } from ${JSON.stringify(resolve('src/core/plugins/mcp/gateway-installer.ts'))};
+      import { ensureGatewayEntry, ensureQoderGatewayForEnv } from ${JSON.stringify(resolve('src/core/plugins/mcp/gateway-installer.ts'))};
       import { createQodercliAdapter } from ${JSON.stringify(resolve('src/adapters/cli/qodercli.ts'))};
       const mode = process.argv[2];
       const dir = process.argv[3];
@@ -459,7 +459,7 @@ describe('Qoder CLI MCP Gateway installer & wiring', () => {
       const entry = { command: '/usr/local/bin/botmux', args: ['mcp', 'serve'], maxToolTimeoutMs: 600_000 };
       const report = mode === 'direct'
         ? ensureGatewayEntry({ id: 'qodercli', mcpGateway: { format: 'qoder-json', configPath: dir + '/settings.json' } }, entry)
-        : ensureQoderConfigGatewayEntry(adapter, { QODER_CONFIG_DIR: dir }, undefined, entry);
+        : ensureQoderGatewayForEnv(adapter, { QODER_CONFIG_DIR: dir }, entry);
       process.stdout.write(JSON.stringify(report) + '\\n');
     `);
 
@@ -489,39 +489,47 @@ describe('Qoder CLI MCP Gateway installer & wiring', () => {
     expect(existsSync(`${sharedSettings}.lock`)).toBe(false);
   }, 30_000);
 
-  it('resolves QODER_CONFIG_DIR dynamically across default, isolated, tilde, and envUnset overrides', () => {
+  it('resolves QODER_CONFIG_DIR dynamically across default, isolated, tilde, and strict env isolation overrides', () => {
     const adapter = createQodercliAdapter('/bin/true');
     const canonicalHome = realpathSync(home);
 
     // Default ~/.qoder/settings.json
     expect(adapter.mcpGateway?.configPath).toBe(join(canonicalHome, '.qoder', 'settings.json'));
-    expect(resolveQoderGatewayConfigPath()).toBe(join(canonicalHome, '.qoder', 'settings.json'));
+    expect(resolveQoderGatewayConfigPathForEnv({})).toBe(join(canonicalHome, '.qoder', 'settings.json'));
+    expect(resolveQoderGatewayConfigPathForEnv(process.env)).toBe(join(canonicalHome, '.qoder', 'settings.json'));
 
     // Dynamic process.env.QODER_CONFIG_DIR override
     const isolatedDir = join(root, 'bot-a-qoder');
     mkdirSync(isolatedDir, { recursive: true });
     vi.stubEnv('QODER_CONFIG_DIR', isolatedDir);
     expect(adapter.mcpGateway?.configPath).toBe(join(realpathSync(isolatedDir), 'settings.json'));
-    expect(resolveQoderGatewayConfigPath()).toBe(join(realpathSync(isolatedDir), 'settings.json'));
+    expect(resolveQoderGatewayConfigPathForEnv(process.env)).toBe(join(realpathSync(isolatedDir), 'settings.json'));
 
-    // Tilde expansion against per-bot HOME
+    // Tilde expansion against per-bot HOME (~ and ~/custom-qoder)
     const perBotHome = join(root, 'bot-b-home');
     mkdirSync(perBotHome, { recursive: true });
-    expect(resolveQoderGatewayConfigPath({ HOME: perBotHome, QODER_CONFIG_DIR: '~/custom-qoder' }))
+    expect(resolveQoderGatewayConfigPathForEnv({ HOME: perBotHome, QODER_CONFIG_DIR: '~/custom-qoder' }))
       .toBe(join(realpathSync(perBotHome), 'custom-qoder', 'settings.json'));
+    expect(resolveQoderGatewayConfigPathForEnv({ HOME: perBotHome, QODER_CONFIG_DIR: '~' }))
+      .toBe(join(realpathSync(perBotHome), 'settings.json'));
 
-    // envUnset drops inherited QODER_CONFIG_DIR and falls back to <HOME>/.qoder/settings.json
-    expect(resolveQoderGatewayConfigPath({ HOME: perBotHome }, ['QODER_CONFIG_DIR']))
+    // Strict env isolation (matching envUnset / envPolicy): omitting QODER_CONFIG_DIR
+    // never resurrects process.env.QODER_CONFIG_DIR and falls back to <HOME>/.qoder/settings.json
+    expect(resolveQoderGatewayConfigPathForEnv({ HOME: perBotHome }))
       .toBe(join(realpathSync(perBotHome), '.qoder', 'settings.json'));
 
-    // ensureQoderConfigGatewayEntry installs into the isolated QODER_CONFIG_DIR with file lock
+    // Relative paths fail closed (return undefined)
+    expect(resolveQoderGatewayConfigPathForEnv({ QODER_CONFIG_DIR: 'relative/qoder' })).toBeUndefined();
+    expect(resolveQoderGatewayConfigPathForEnv({ HOME: 'relative/home' })).toBeUndefined();
+
+    // ensureQoderGatewayForEnv installs into the isolated QODER_CONFIG_DIR with file lock
     const botCfgDir = join(root, 'bot-c-qoder');
-    const report = ensureQoderConfigGatewayEntry(adapter, { QODER_CONFIG_DIR: botCfgDir });
+    const report = ensureQoderGatewayForEnv(adapter, { QODER_CONFIG_DIR: botCfgDir });
     expect(report?.state).toBe('installed');
     expect(report?.configPath).toBe(join(realpathSync(botCfgDir), 'settings.json'));
     expect(JSON.parse(readFileSync(join(botCfgDir, 'settings.json'), 'utf8')).mcpServers.botmux.command)
       .toBe(join(home, '.botmux', 'bin', 'botmux'));
-    expect(ensureQoderConfigGatewayEntry(adapter, { QODER_CONFIG_DIR: botCfgDir })?.state).toBe('unchanged');
+    expect(ensureQoderGatewayForEnv(adapter, { QODER_CONFIG_DIR: botCfgDir })?.state).toBe('unchanged');
 
     // buildArgs pins adapter.mcpGateway.configPath & authPaths to the session's QODER_CONFIG_DIR
     const sessionCfgDir = join(root, 'session-qoder');
@@ -849,10 +857,9 @@ describe('Qoder CLI MCP Gateway installer & wiring', () => {
     }, null, 2));
 
     const adapter = createQodercliAdapter(qoderBin);
-    const installReport = ensureQoderConfigGatewayEntry(
+    const installReport = ensureQoderGatewayForEnv(
       adapter,
       { QODER_CONFIG_DIR: fencedConfigDir },
-      undefined,
       { command: '/bin/echo', args: ['mcp', 'serve'], maxToolTimeoutMs: 600_000 },
     );
     expect(installReport?.state).toBe('installed');
