@@ -1067,6 +1067,57 @@ describe('held bot→bot input at the real worker drain', () => {
     expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_steer']);
   });
 
+  // R3 P2: rolling the stale promotion back must re-run the current head gates;
+  // the restored held bot must not reach the dequeue seam through gates already
+  // evaluated for the old promoted head.
+  it('does not dequeue the restored held bot after rollback without boundary evidence and while not ready', async () => {
+    const h = harness('claude-code');
+    h.isPromptReady = false;
+    h.pendingMessages = [heldBot(), steeredBot()];
+    const settle = controllableSettle(h);
+    const dequeued = recordDequeueBoundary(h);
+    const flushP = h.flushPending();
+    await vi.waitFor(() => expect(settle.mock).toHaveBeenCalledOnce(), { timeout: 5000 });
+    await settle.entered();
+    // Turn A terminates during the settle await: authority released, no
+    // background/visible-turn evidence, CLI still not prompt-ready.
+    h.activeTurnAuthority.clear();
+    h.isPromptReady = false;
+    settle.resolve();
+    await flushP;
+    expect(dequeued).toEqual([]);
+    expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_bot', 'om_steer']);
+  });
+
+  it('does not dequeue the restored held bot after rollback when a new active turn blocks it', async () => {
+    const ownerCaller = { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const };
+    const h = harness('claude-code');
+    h.crossPrincipalIsolationOn = () => true;
+    h.isPromptReady = false;
+    // Flush starts with turn A owned by the same bot principal as the queued
+    // inputs, so the bot @steer promotion is admitted under isolation.
+    h.activeTurnAuthority.clear();
+    h.activeTurnAuthority.reserve({ turnId: 'om_active_a', caller: peerBot });
+    h.activeTurnAuthority.markStarted({ turnId: 'om_active_a', caller: peerBot });
+    h.pendingMessages = [heldBot('om_held_repl'), steeredBot('om_steer_repl')];
+    const settle = controllableSettle(h);
+    const dequeued = recordDequeueBoundary(h);
+    const flushP = h.flushPending();
+    await vi.waitFor(() => expect(settle.mock).toHaveBeenCalledOnce(), { timeout: 5000 });
+    await settle.entered();
+    // Turn A is replaced by a human-owned active turn B during the await.
+    h.activeTurnAuthority.clear();
+    h.activeTurnAuthority.reserve({ turnId: 'om_next_b', caller: ownerCaller });
+    h.activeTurnAuthority.markStarted({ turnId: 'om_next_b', caller: ownerCaller });
+    h.isPromptReady = false;
+    settle.resolve();
+    await flushP;
+    expect(dequeued).toEqual([]);
+    expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_held_repl', 'om_steer_repl']);
+  });
+
   it('keeps the principal gate when cross-principal isolation is on', async () => {
     const h = harness('claude-code');
     h.crossPrincipalIsolationOn = () => true;

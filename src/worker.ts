@@ -37471,16 +37471,19 @@ async function flushPending(): Promise<void> {
         runtimeSupportsTypeAhead,
       )
     : runtimeSupportsTypeAhead;
-  // Read before an idle hold is superseded below: the supersede itself ends
-  // the hold, and the held bot input must still see the boundary it met.
-  const heldBotTurnClosed = pendingMessages.length > 0 && isHeldBotInput(pendingMessages[0]!)
+  // Boundary observation for the held-admissibility gate. The entry decision
+  // captures the boundary the head met before an idle-hold supersede below:
+  // the supersede itself ends the hold, and the held bot must still see the
+  // boundary it met. The stale-steer rollback path refreshes this for the
+  // restored FIFO head before re-entering the loop gates (R3 P2).
+  let heldBotBoundaryClosed = pendingMessages.length > 0 && isHeldBotInput(pendingMessages[0]!)
     && heldBotVisibleTurnClosed();
   const heldBotMayTypeAhead = (candidate: PendingCliInput | undefined): boolean => heldBotInputAllowsTypeAhead(
     effectiveSupportsTypeAhead,
     durableTurnInFlight,
     candidate,
     directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
-    heldBotTurnClosed,
+    heldBotBoundaryClosed,
   );
   const canSupersedeIdleHoldFor = (candidate: PendingCliInput): boolean => (
     typeof backgroundAuthorityHold !== 'undefined'
@@ -38053,11 +38056,12 @@ async function flushPending(): Promise<void> {
       // Re-validate the flush-start promotion after every async admission await
       // above (settleInputBox / question page / scheduled admission). If the
       // active turn the promoted interactive input was meant to steer has
-      // already closed (a turn terminal landed mid-await), the reorder is stale:
-      // move the promoted head back behind the prefix it crossed so the
-      // restored FIFO head — the earlier held bot input — is what takeNormal
-      // dequeues first. Without this the late steer would open its own turn
-      // ahead of messages that arrived before it (PR #4771 R2 P2).
+      // already closed or been replaced (a turn transition landed mid-await),
+      // the reorder is stale: move the promoted head back behind the prefix it
+      // crossed and re-enter the loop's per-head selection/gates for the
+      // restored FIFO head with fresh authority and visible-turn state. Falling
+      // through to takeNormal here would dequeue the restored held bot through
+      // gates already evaluated for the old promoted head (R3 P2).
       const stalePromotion = pendingInterruptionPromotion;
       pendingInterruptionPromotion = null;
       if (stalePromotion
@@ -38068,6 +38072,12 @@ async function flushPending(): Promise<void> {
         const promotedHead = pendingMessages.shift()!;
         const restoreAt = Math.min(stalePromotion.prefixLength, pendingMessages.length);
         pendingMessages.splice(restoreAt, 0, promotedHead);
+        // The captured boundary state was computed against the promoted steer
+        // head (not a held bot); recompute it for the restored FIFO head so the
+        // re-entered serial/type-ahead gate judges the current terminal /
+        // background-hold state instead of the stale capture.
+        heldBotBoundaryClosed = heldBotVisibleTurnClosed();
+        continue;
       }
       const item = freshnessInputQueue.takeNormal();
       if (!item) break;
