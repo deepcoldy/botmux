@@ -1801,16 +1801,6 @@ describe('AtomcodeAcpSession warm-cancel, stderr ring buffer, stdout noise & use
       await expect(cancelTurn).rejects.toThrow(/atomcode_acp_aborted/);
       expect(isPidAlive(pidBeforeCancel)).toBe(true);
 
-      // Direct cooperative session.cancel() also keeps the warm process alive.
-      const directCancelTurn = session.runTurn({
-        content: 'hang',
-        onUserInput: async () => ({}),
-      }, new AbortController().signal);
-      await waitFor(() => f.readLog().filter(e => e.message?.method === 'session/prompt').length === 3);
-      expect(session.cancel()).toBe(true);
-      await expect(directCancelTurn).rejects.toThrow(/atomcode_acp_aborted/);
-      expect(isPidAlive(pidBeforeCancel)).toBe(true);
-
       // Next turn runs on the exact same warm process and still sees in-session memory!
       const rRecall = await session.runTurn({
         content: 'recall',
@@ -1824,7 +1814,9 @@ describe('AtomcodeAcpSession warm-cancel, stderr ring buffer, stdout noise & use
     const entries = f.readLog();
     expect(entries.filter(e => Array.isArray(e.args))).toHaveLength(1);
     expect(entries.filter(e => e.message?.method === 'session/resume')).toHaveLength(0);
-    expect(entries.filter(e => e.event === 'prompt_cancel_reply')).toHaveLength(2);
+    // Only the AbortSignal-driven `hang` cancel settles cooperatively (the
+    // unused direct session.cancel() API was removed in R3).
+    expect(entries.filter(e => e.event === 'prompt_cancel_reply')).toHaveLength(1);
   });
 
   it('captures bounded 16 KiB stderr diagnostics in exit errors and strips noisy telemetry banners', async () => {
@@ -2036,5 +2028,89 @@ describe('AtomcodeAcpSession warm-cancel, stderr ring buffer, stdout noise & use
     const entries = f.readLog();
     expect(entries.filter(e => Array.isArray(e.args))).toHaveLength(1);
     expect(entries.filter(e => e.message?.method === 'session/resume')).toHaveLength(0);
+  });
+
+  it('fails closed on a truncated JSON prompt response instead of hanging the pending RPC', async () => {
+    // R2 P2-2: a corrupted JSON object that is the prompt's only response must
+    // surface as a protocol error (the pre-PR behavior) rather than being
+    // swallowed as stdout noise and leaving the timeout-less prompt RPC pending.
+    const f = createFixture();
+    const session = new AtomcodeAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      permission: 'full',
+      idleTimeoutMs: 30_000,
+    });
+    try {
+      await expect(session.runTurn({
+        content: 'malformed-prompt-json',
+        onUserInput: async () => ({}),
+      }, new AbortController().signal)).rejects.toThrow(
+        /atomcode_acp_frame_invalid_json|atomcode_acp_protocol_invalid|atomcode_acp_process_exited/,
+      );
+
+      // The session recovers on the next turn via a fresh connection/process.
+      const r = await session.runTurn({
+        content: 'recovery-after-malformed-json',
+        onUserInput: async () => ({}),
+      }, new AbortController().signal);
+      expect(r.content).toContain('echo:recovery-after-malformed-json');
+      expect(f.readLog().filter(e => Array.isArray(e.args))).toHaveLength(2);
+    } finally {
+      await session.close(false);
+    }
+  });
+
+  it('keeps the warm process when an external abort lands while an Ask is pending and the Ask rejection unwinds', async () => {
+    // R2 P2-3 production-path guard. The unused direct session.cancel() API was
+    // removed (its rejection handler only exempted turn.aborted and could fail
+    // the wire on cancelRequested). The real /stop path aborts the turn signal
+    // while a reverse-RPC Ask is parked; the abort-aware Ask handler rejects and
+    // the connection must recognize the aborted turn without tearing down.
+    const f = createFixture();
+    const session = new AtomcodeAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      permission: 'smart',
+      idleTimeoutMs: 30_000,
+    });
+    const receivedMethods: string[] = [];
+    const controller = new AbortController();
+    const turn = session.runTurn({
+      content: 'ask-both',
+      onUserInput: async (method, _params, signal) => {
+        receivedMethods.push(method);
+        await new Promise<void>((_resolve, reject) => {
+          if (signal.aborted) {
+            reject(new Error('ask aborted'));
+            return;
+          }
+          signal.addEventListener('abort', () => reject(new Error('ask aborted')), { once: true });
+        });
+      },
+    }, controller.signal);
+
+    try {
+      await waitFor(() => receivedMethods.length === 2);
+      controller.abort();
+      await expect(turn).rejects.toThrow(/atomcode_acp_aborted/);
+
+      const pid = f.readLog().find(e => Array.isArray(e.args))?.pid;
+      expect(typeof pid).toBe('number');
+      expect(isPidAlive(pid)).toBe(true);
+
+      // The same warm process serves the follow-up turn (no respawn/resume).
+      const rRecall = await session.runTurn({
+        content: 'recall',
+        onUserInput: async () => ({}),
+      }, new AbortController().signal);
+      expect(rRecall.content).toBe('recalled:');
+      expect(isPidAlive(pid)).toBe(true);
+      expect(f.readLog().filter(e => Array.isArray(e.args))).toHaveLength(1);
+    } finally {
+      await session.close(true);
+    }
   });
 });

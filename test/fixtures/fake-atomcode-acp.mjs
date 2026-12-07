@@ -79,9 +79,11 @@ let promptId;
 let promptText;
 let sessionMemory = '';
 let ignoreCancel = false;
-// Wire stopReason used when an Ask-card cancel result (form-uc-1/perm-uc-1)
-// settles the prompt. The PR's own tests assume `end_turn`; the review regression
-// for the real AtomCode cancelled shape opts into `cancelled` via env.
+// Defensive wire-shape toggle for the Ask-cancel settlement. AtomCode v5.2.9
+// source shows Ask cancels degrade to declined/deny tool results and the turn
+// continues (end_turn); a whole-turn `cancelled` only comes from the Cancel
+// path. Forcing `cancelled` here exercises the defensive compatibility branch
+// (the same shape qoder's success path handles), not a claimed AtomCode behavior.
 const ucCancelStopReason = process.env.ATOMCODE_UC_CANCEL_STOP_REASON === 'cancelled' ? 'cancelled' : 'end_turn';
 const update = u => send({ method: 'session/update', params: { sessionId, update: u } });
 const complete = (text, stopReason = 'end_turn', messageId = 'm-final') => {
@@ -428,9 +430,17 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
     if (promptText === 'cancel-stop-reason') {
       // Settle the turn with stopReason:'cancelled' WITHOUT any session/cancel
-      // notification or local abort — the wire shape of an Ask-card cancel whose
-      // interaction result made AtomCode end the turn as cancelled.
+      // notification or local abort — the defensive wire shape of an Ask cancel
+      // whose interaction result made the agent end the turn as cancelled.
       complete('cancel-stop-reason-body', 'cancelled');
+      continue;
+    }
+    if (promptText === 'malformed-prompt-json') {
+      // Return a truncated, unparseable JSON object as the ONLY prompt response.
+      // The session must fail closed (protocol error) instead of leaving the
+      // no-timeout prompt RPC pending forever.
+      process.stdout.write(`{"jsonrpc":"2.0","id":${JSON.stringify(promptId)},"result":{"stopReason":"end_turn"` + '\n');
+      promptId = undefined;
       continue;
     }
     if (promptText === 'ask-form-user-cancel') {

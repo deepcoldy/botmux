@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { resolveCommandEntry } from './registry.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
-import { writeRunnerInput } from './runner-input.js';
+import { writeRunnerInput, RUNNER_INPUT_MAX_LINE_BYTES } from './runner-input.js';
 import { runnerArgv0 } from '../../core/self-spawn.js';
 import { resolveRunnerPath } from './runner-path.js';
 import { atomcodeDataDir, atomcodeMcpConfigPath, detectAtomcodeModelCapabilities, detectAtomcodeModels } from '../../services/atomcode-models.js';
@@ -150,6 +150,9 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
         undefined,
         undefined,
         context?.dispatchAttempt,
+        // Match atomcode-runner's MAX_INPUT_FRAME_BYTES so an oversized turn is
+        // rejected at the write boundary with its turn identity intact.
+        RUNNER_INPUT_MAX_LINE_BYTES,
       );
     },
     runnerFramedInput: true,

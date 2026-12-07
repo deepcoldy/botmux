@@ -163,6 +163,13 @@ describe('atomcode-runner hardening', () => {
     await waitFor(() => r.h.stdout.includes('[AtomCode] input frame exceeds limit'));
     expect(r.h.stderr).toContain('AtomCode input frame exceeds limit');
 
+    // R2 P2-1: the discarded committed frame must still be settled with a
+    // failure final (identity-less; the worker final receiver attributes it to
+    // the current dispatch) instead of leaving the turn without any terminal.
+    await waitFor(() => markers(r.h.stdout).some(
+      m => m.kind === 'final' && m.payload.errorCode === 'input_frame_exceeds_limit',
+    ));
+
     // Runner must still be alive and execute the subsequent valid frame cleanly!
     r.sendRaw({ type: 'message', content: 'alive-after-utf8-oversized', turnId: 'turn-alive', dispatchAttempt: 1 });
     await waitFor(() => markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-alive'));

@@ -10,6 +10,9 @@ import { bridgeAtomcodeForm, bridgeAtomcodePermission } from './services/atomcod
 import { isIgnorableStreamError } from './utils/stdio-epipe-guard.js';
 
 const FRAME_PREFIX = '::botmux-atomcode:';
+// Must stay in sync with RUNNER_INPUT_MAX_LINE_BYTES in
+// src/adapters/cli/runner-input.ts (the worker rejects over-cap frames before
+// writing them). This is the receiving backstop for writers that bypass it.
 const MAX_INPUT_FRAME_BYTES = 4 * 1024 * 1024;
 const FRAME_TURN_ID_MAX_CHARS = 256;
 const FRAME_TURN_ID_KEYS = ['turnId', 'replyTurnId'] as const;
@@ -450,6 +453,16 @@ process.stdin.on('data', (data: string) => {
       if (!closing) {
         output.line('[AtomCode] input frame exceeds limit');
         output.error('AtomCode input frame exceeds limit\n');
+        // The discarded line may carry the turn identity in its tail (the
+        // prompt content precedes replyTurnId in the JSON), so it can no
+        // longer be parsed reliably. Emit an identity-less failure final:
+        // the worker's MinimaxFinalReceiver attributes a turnId-less final
+        // to the current dispatch, so the committed turn is settled instead
+        // of hanging with no terminal.
+        output.marker('final', {
+          errorCode: 'input_frame_exceeds_limit',
+          content: `AtomCode 输入帧超过 ${MAX_INPUT_FRAME_BYTES / (1024 * 1024)} MiB 上限，该回合未被接收，请缩短输入后重试。`,
+        });
       }
       return;
     }

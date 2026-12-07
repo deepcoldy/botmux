@@ -366,8 +366,14 @@ class AtomcodeAcpConnection {
       try {
         parsed = JSON.parse(line);
       } catch {
-        // Ignore stray non-JSON stdout noise (e.g. CLI/plugin warnings) without crashing
-        // the transport or stalling pending JSON-RPC requests.
+        // Plain-text stdout noise (CLI/plugin banners) is safe to ignore. A
+        // line that looks like a JSON object/array but fails to parse is a
+        // corrupted JSON-RPC frame: fail closed so a lost prompt response does
+        // not leave the timeout-less prompt RPC pending forever (R2 P2-2).
+        const trimmedStart = line.trimStart();
+        if (trimmedStart.startsWith('{') || trimmedStart.startsWith('[')) {
+          throw new Error('atomcode_acp_frame_invalid_json');
+        }
         return !this.failure && !this.wireClosed;
       }
       this.handleMessage(parsed);
@@ -623,15 +629,6 @@ class AtomcodeAcpConnection {
     }
   }
 
-  /** Send a cooperative `session/cancel` notification (coalesced with any pending
-   *  interaction cancels) so AtomCode settles with `stopReason: 'cancelled'` while
-   *  keeping the warm connection alive and reusable. */
-  cancelActiveTurn(): boolean {
-    const state = this.activeTurn;
-    if (!state || state.closed) return false;
-    return this.dispatchCancelNotification(state, false);
-  }
-
   /** Execute a single `session/prompt` turn on this live connection. Leaves
    *  the connection warm on `end_turn` and on cooperative `session/cancel`
    *  settling cleanly with `stopReason: 'cancelled'`; any other error, timeout,
@@ -670,7 +667,7 @@ class AtomcodeAcpConnection {
     const onTurnAbort = () => {
       if (state.aborted) return;
       state.aborted = true;
-      this.dispatchCancelNotification(state, true);
+      this.dispatchCancelNotification(state);
     };
     signal.addEventListener('abort', onTurnAbort, { once: true });
 
@@ -700,12 +697,14 @@ class AtomcodeAcpConnection {
       if (state.inputSignal.aborted) {
         throw this.failure ?? new Error('atomcode_acp_question_incomplete');
       }
-      // An Ask card timeout/cancel is answered with a cancel result on the
-      // reverse RPC (no local abort and no `session/cancel` notification);
-      // AtomCode can still settle the prompt with `stopReason: 'cancelled'`.
-      // That is a clean cooperative settlement: keep the warm process and hand
-      // the reason to the runner so the turn settles as cancelled (same contract
-      // as qoder-acp/qoder-runner). Other non-`end_turn` reasons stay fatal.
+      // Defensive compatibility for a clean `cancelled` settlement without a
+      // local abort (no AbortSignal abort, no session/cancel notification).
+      // AtomCode v5.2.9 source shows Ask cancels degrade to declined/deny tool
+      // results and the turn continues (end_turn); a whole-turn `cancelled`
+      // comes from the Cancel path (which the abort branch above handles). But
+      // the ACP wire allows this shape and qoder settles it on its success
+      // path, so keep the warm process and hand the reason to the runner for a
+      // cancelled final. Other non-`end_turn` reasons stay fatal.
       if (result.stopReason === 'cancelled') {
         keepConnectionHealthy = true;
         return { sessionId: this.sessionId, content: state.content, stopReason: 'cancelled' };
@@ -758,11 +757,10 @@ class AtomcodeAcpConnection {
     this.writeStdin(frames.join(''));
   }
 
-  private dispatchCancelNotification(state: ActiveTurnState, isAbort: boolean): boolean {
+  private dispatchCancelNotification(state: ActiveTurnState): boolean {
     if (state.closed) return false;
-    const reason = isAbort ? 'atomcode_acp_aborted' : 'atomcode_acp_cancelled';
     if (!state.turnLifetime.signal.aborted) {
-      state.turnLifetime.abort(new Error(reason));
+      state.turnLifetime.abort(new Error('atomcode_acp_aborted'));
     }
     if (state.cancelRequested) return true;
     state.cancelRequested = true;
@@ -1245,12 +1243,6 @@ export class AtomcodeAcpSession {
   /** Return the bounded 16 KiB tail of stderr from the active or most recently closed ACP child. */
   getStderrDiagnostics(): string {
     return this.connection ? this.connection.getStderrDiagnostics() : this.lastStderr;
-  }
-
-  /** Send a cooperative `session/cancel` notification for the active turn without
-   *  closing the underlying session. Returns `true` if an active turn was signalled. */
-  cancel(): boolean {
-    return this.connection?.cancelActiveTurn() ?? false;
   }
 
   /** Hot-switch model and/or reasoning effort without restarting the runner.
