@@ -136,6 +136,8 @@ import {
   buildCliExecutableReadCarveOuts,
   assertAtomcodeReadIsolationLayout,
   resolveAtomcodeSpawnIsolationRoots,
+  filterLinuxBwrapMaskPaths,
+  filterUserAllowPathsUnderSealRoots,
   assertQoderReadIsolationLayout,
   qoderReadIsolationRedirectSupported,
   resolveQoderSpawnIsolationRoots,
@@ -46980,6 +46982,23 @@ async function spawnCliBody(
           rawQoderBin: adapterExtraExecPaths[0] ?? cliAdapter.versionCommand?.()?.bin,
         })
       : null;
+    // Mandatory AtomCode host-root seals are ceilings over USER sandboxPaths
+    // grants: a deeper explicit readWrite/readOnly entry inside a sealed host
+    // root (the exact auth.toml, a sessions/ subtree, …) must not pierce the
+    // root deny through a nested bind (policy rules resolve deepest-prefix
+    // wins). Ancestor grants stay — the deeper seal deny still wins for the
+    // sealed root itself. Dropped entries are logged so the suppression is
+    // diagnosable rather than silent.
+    const atomcodeSealRoots = atomcodeIsolationPlan?.denyPaths ?? [];
+    const filterUserAllowsAgainstAtomcodeSeal = (paths: string[], tier: 'readWrite' | 'readOnly'): string[] => {
+      const kept = filterUserAllowPathsUnderSealRoots(paths, atomcodeSealRoots);
+      for (const dropped of paths.filter(p => !kept.includes(p))) {
+        log(`[sandbox] sandboxPaths ${tier} entry inside mandatory AtomCode host-root deny root ignored: ${dropped}`);
+      }
+      return kept;
+    };
+    userPaths.readWrite = filterUserAllowsAgainstAtomcodeSeal(userPaths.readWrite, 'readWrite');
+    userPaths.readOnly = filterUserAllowsAgainstAtomcodeSeal(userPaths.readOnly, 'readOnly');
     const execDirs = [cliAdapter.resolvedBin, process.execPath, ...adapterExtraExecPaths]
       .filter((p): p is string => typeof p === 'string' && !!p)
       .map(p => dirname(canonical(p)))
@@ -47168,7 +47187,15 @@ async function spawnCliBody(
       // under both Linux bwrap and macOS Seatbelt so host auth.toml (including
       // refresh_token), sessions/, mcp.json, and logs/ stay invisible even when
       // workingDir covers $HOME or sandboxPaths grants a parent of ATOMCODE_HOME.
-      mandatoryDenyPaths.push(...atomcodeIsolationPlan.denyPaths);
+      // On Linux a deny leaf that is itself a symlink cannot take a bind mask
+      // (bwrap resolves the link while creating the mountpoint and fails ENOENT
+      // when the target is not a mountpoint in the fresh root); the canonical
+      // target deny seals the content, so symlink-alias entries are excluded
+      // from the bwrap mount set only. macOS keeps the full string-rule set.
+      const atomcodeDenyMountPaths = process.platform === 'linux'
+        ? filterLinuxBwrapMaskPaths(atomcodeIsolationPlan.denyPaths)
+        : atomcodeIsolationPlan.denyPaths;
+      mandatoryDenyPaths.push(...atomcodeDenyMountPaths);
     }
     if (qoderIsolationPlan?.denyPaths.length) {
       // Mask host ~/.qoder (and its symlink path if ~/.qoder is itself a symlink)

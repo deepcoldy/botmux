@@ -31,6 +31,8 @@ import {
   ISOLATION_PANE_MARKER_VERSION,
   assertAtomcodeReadIsolationLayout,
   botHomePath,
+  filterLinuxBwrapMaskPaths,
+  filterUserAllowPathsUnderSealRoots,
   resolveAtomcodeReadIsolationPlan,
   resolveAtomcodeSpawnIsolationRoots,
 } from '../src/adapters/cli/read-isolation.js';
@@ -966,4 +968,67 @@ describe('AtomCode read-isolation layout guard & deny-path planning', () => {
       }
     },
   );
+});
+
+describe('AtomCode host-root seal ceiling and Linux symlink-mask filtering (R2 blockers)', () => {
+  it('filterLinuxBwrapMaskPaths drops symlink leaves but keeps real and absent paths', () => {
+    const root = realpathSync(tmp());
+    const realRoot = join(root, 'real-atomcode');
+    const linkRoot = join(root, 'link-atomcode');
+    const absentRoot = join(root, 'not-yet-created', 'atomcode');
+    mkdirSync(realRoot, { recursive: true });
+    symlinkSync(realRoot, linkRoot);
+
+    const kept = filterLinuxBwrapMaskPaths([realRoot, linkRoot, absentRoot]);
+    expect(kept).toContain(realRoot);
+    expect(kept).toContain(absentRoot);
+    expect(kept).not.toContain(linkRoot);
+    // The symlink itself is still visible to lstat (the filter keys on the link).
+    expect(lstatSync(linkRoot).isSymbolicLink()).toBe(true);
+  });
+
+  it('filterUserAllowPathsUnderSealRoots strips deep grants inside seal roots but keeps ancestor grants', () => {
+    const defaultRoot = '/home/u/.atomcode';
+    const customRoot = '/data/atomcode-host';
+    const seals = [defaultRoot, customRoot];
+    const userAllows = [
+      `${defaultRoot}/auth.toml`, // exact credential file deep grant — must be dropped
+      `${defaultRoot}/sessions/b1/s.index`, // subtree deep grant — dropped
+      defaultRoot, // equal to the seal root — dropped
+      '/home/u', // ancestor of the default seal — kept (deeper deny wins)
+      '/home/u/work', // unrelated project — kept
+      `${customRoot}/mcp.json`, // deep grant in custom root — dropped
+      '/data', // ancestor of the custom seal — kept
+      '/opt/tooling', // unrelated — kept
+    ];
+    const kept = filterUserAllowPathsUnderSealRoots(userAllows, seals);
+    expect(kept).toEqual(['/home/u', '/home/u/work', '/data', '/opt/tooling']);
+  });
+
+  it('keeps the symlink alias in the PLAN deny set (Seatbelt/containment) while the Linux mount filter removes it', () => {
+    const root = realpathSync(tmp());
+    const home = join(root, 'home');
+    const dotfilesAtomcode = join(root, 'dotfiles', 'atomcode');
+    const linkPath = join(home, '.atomcode');
+    const botmuxHome = join(home, '.botmux');
+    const botHome = botHomePath(botmuxHome, 'cli_atom_seal');
+    mkdirSync(dotfilesAtomcode, { recursive: true });
+    mkdirSync(botHome, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    symlinkSync(dotfilesAtomcode, linkPath);
+
+    const roots = resolveAtomcodeSpawnIsolationRoots({
+      botHome,
+      hostAtomcodeDir: linkPath,
+      defaultHostAtomcodeDir: linkPath,
+      workingDir: home,
+    });
+    // Planning still names both the canonical target and the lexical alias…
+    expect(roots.denyPaths).toContain(realpathSync(dotfilesAtomcode));
+    expect(roots.denyPaths).toContain(linkPath);
+    // …but the Linux bwrap mount set excludes the un-mountable symlink leaf.
+    const mountPaths = filterLinuxBwrapMaskPaths(roots.denyPaths);
+    expect(mountPaths).toContain(realpathSync(dotfilesAtomcode));
+    expect(mountPaths).not.toContain(linkPath);
+  });
 });

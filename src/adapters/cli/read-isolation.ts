@@ -718,6 +718,51 @@ export function resolveAtomcodeSpawnIsolationRoots(input: {
   };
 }
 
+/**
+ * Keep only deny paths that Linux bwrap can realize as a bind mask. A deny
+ * leaf that is itself a symlink cannot be masked with `--ro-bind`: bwrap
+ * resolves the leaf symlink while creating the mountpoint and fails with
+ * ENOENT when the target is not a mountpoint in the fresh tmpfs root
+ * (reproduced with a dotfiles symlink `~/.atomcode -> <dir outside HOME>`:
+ * `Can't create file at .../.atomcode: No such file or directory`).
+ * The canonical target entry in the same deny set seals the real content:
+ * when an exposed tree reaches the target it is masked directly; otherwise
+ * the absolute link dangles inside the namespace and deny-by-default hides
+ * it (verified with real bwrap: reads through both the link and the
+ * canonical path fail). Real directories and not-yet-existing paths are
+ * kept — the worker pre-creates their mountpoints. macOS Seatbelt consumes
+ * the full set as string rules and creates no mounts, so callers filter
+ * only on Linux.
+ */
+export function filterLinuxBwrapMaskPaths(paths: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const p of paths) {
+    try {
+      if (lstatSync(p).isSymbolicLink()) continue;
+    } catch {
+      // Absent leaf: directory-shaped mask; prepareDirectSandbox creates it.
+    }
+    out.push(p);
+  }
+  return out;
+}
+
+/**
+ * Remove user-supplied sandboxPaths ALLOW entries (readWrite/readOnly) that
+ * reopen a path inside a mandatory CLI host-root seal. The policy compiler
+ * resolves nested rules deepest-prefix-wins, so an explicit user grant on
+ * `~/.atomcode/auth.toml` or a `sessions/` subtree would otherwise host a
+ * nested bind through the root deny and expose the host credential (R2 P1).
+ * Ancestor grants (e.g. readWrite on the parent of the sealed root) are
+ * retained: the deeper seal deny still wins for the root itself.
+ */
+export function filterUserAllowPathsUnderSealRoots(
+  userPaths: readonly string[],
+  sealRoots: readonly string[],
+): string[] {
+  return userPaths.filter(p => !sealRoots.some(root => pathCovers(root, p)));
+}
+
 /** Host device-authority files must never be visible to a chat-driven CLI.
  * New credentials live below DEVICE_AUTHORITY_DIRECTORY; the exact legacy
  * files remain covered for upgrades from older layouts. */
