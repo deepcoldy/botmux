@@ -20,6 +20,7 @@ import { readTraexModelLoads } from '../../services/traex-model-load.js';
 import { isRemoteBackendId } from '../../core/remote-cli-ids.js';
 import { runtimePathOverride } from '../../adapters/cli/runtime.js';
 import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, isSessionModelPickerValue, limitModelOptions } from '../../core/model-value-pattern.js';
+import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from './turn-reply-card-size.js';
 
 export interface ModelPickerLoad {
   /** Missing entries and an unavailable query both mean unknown, never idle. */
@@ -91,19 +92,71 @@ async function pickerLoad(key: string, cfg: BotConfig, session?: DaemonSession):
  * （turn-reply-card-size.ts 的 TURN_REPLY_CARD_MAX_BYTES），单条标签必须有界。
  */
 export const MAX_CARD_MODEL_LABEL_CHARS = 64;
+/** 单条标签的 UTF-8 字节上限：64 码点限制挡不住多字节放大（64 个 emoji = 256B）。 */
+export const MAX_CARD_MODEL_LABEL_BYTES = 192;
 
 /**
  * 清理模型显示名：去掉 C0/C1 控制字符（含 ANSI 转义序列的控制字节）并 trim。
- * 清理后为空或码点数超过 {@link MAX_CARD_MODEL_LABEL_CHARS} 时返回 null——
- * 调用方不写该标签，卡片选项回退到已通过 MODEL_SLUG_PATTERN（≤128 ASCII）
- * 校验的 modelId，避免单个长名称把整张卡顶过飞书大小上限。
+ * 清理后为空、码点数超过 {@link MAX_CARD_MODEL_LABEL_CHARS} 或 UTF-8 字节数
+ * 超过 {@link MAX_CARD_MODEL_LABEL_BYTES} 时返回 null——调用方不写该标签，
+ * 卡片选项回退到已通过 MODEL_SLUG_PATTERN（≤128 ASCII）校验的 modelId。
  */
 export function sanitizeCardModelLabel(raw: string | undefined | null): string | null {
   if (typeof raw !== 'string') return null;
   const cleaned = raw.replace(/[\u0000-\u001F\u007F-\u009F]/g, '').trim();
   if (!cleaned) return null;
   if (Array.from(cleaned).length > MAX_CARD_MODEL_LABEL_CHARS) return null;
+  if (Buffer.byteLength(cleaned, 'utf8') > MAX_CARD_MODEL_LABEL_BYTES) return null;
   return cleaned;
+}
+
+/** 按 UTF-8 字节安全截断文本（不切断多字节字符）；超长时以省略号收尾并预留其字节。 */
+export function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  const ellipsis = '…';
+  const budget = Math.max(0, maxBytes - Buffer.byteLength(ellipsis, 'utf8'));
+  let out = '';
+  let bytes = 0;
+  for (const ch of Array.from(text)) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (bytes + chBytes > budget) break;
+    out += ch;
+    bytes += chBytes;
+  }
+  return out + ellipsis;
+}
+
+/** 预算测量用的代表性 chat id（`oc_` + 32 hex，与真实飞书群 id 等长）。 */
+const BUDGET_PROBE_CHAT_ID = 'oc_0123456789abcdef0123456789abcdef';
+
+/**
+ * 模型卡的整卡预算防线。单标签限长 + 重名追加完整 slug 之后，「最多 50 个选项
+ * × 多字节重名标签 × 最长 161 字符 modelId/variant」的合法组合仍可能超过飞书
+ * 30KB 请求预算（R3 探针实测 30,947 / 34,280 字节）。建卡后按与真实投递同一
+ * 口径的 `turnReplyCardRequestBytes` 计量；超限时逐轮收紧所有下拉文案的 UTF-8
+ * 字节上限（只截断展示文案，option.value 的 modelId 原样保留），直到请求体达标。
+ * 选项数与 value 长度均有硬上界，最紧一档下仅 value/结构就远低于预算，必然收敛。
+ */
+export function fitModelPickerCardToBudget(card: unknown): string {
+  const measure = (value: unknown): number =>
+    turnReplyCardRequestBytes(JSON.stringify(value), BUDGET_PROBE_CHAT_ID);
+  if (measure(card) <= TURN_REPLY_CARD_MAX_BYTES) return JSON.stringify(card);
+  for (const maxTextBytes of [220, 160, 96, 64, 40]) {
+    const cloned: any = JSON.parse(JSON.stringify(card));
+    for (const element of cloned.elements ?? []) {
+      for (const action of element.actions ?? []) {
+        if (action?.tag !== 'select_static') continue;
+        if (action.placeholder?.content) {
+          action.placeholder.content = truncateUtf8Bytes(action.placeholder.content, maxTextBytes);
+        }
+        for (const option of action.options ?? []) {
+          if (option?.text?.content) option.text.content = truncateUtf8Bytes(option.text.content, maxTextBytes);
+        }
+      }
+    }
+    if (measure(cloned) <= TURN_REPLY_CARD_MAX_BYTES) return JSON.stringify(cloned);
+  }
+  return JSON.stringify(card);
 }
 
 function capabilitiesModelLabels(
@@ -713,7 +766,7 @@ export function buildSessionModelPickerCard(
       }] },
     ] : []),
   ] : [];
-  return JSON.stringify({
+  return fitModelPickerCardToBudget({
     config: { wide_screen_mode: true },
     elements: [
       { tag: 'markdown', content: `**${t(claude ? 'card.session_settings.title' : 'card.reply_actions.model_title', undefined, loc)}**` },
@@ -960,7 +1013,7 @@ export function buildDefaultModelPickerCard(
     ...(efforts.length ? [] : [{ tag: 'div', text: { tag: 'plain_text', content: t('card.models.effort_unavailable', undefined, loc) } }]),
   ] : [];
 
-  return JSON.stringify({ config: { wide_screen_mode: true }, elements: [
+  return fitModelPickerCardToBudget({ config: { wide_screen_mode: true }, elements: [
     { tag: 'markdown', content: t('card.models.default_title', undefined, loc) },
     { tag: 'div', text: { tag: 'plain_text', content: t('card.models.default_effect', undefined, loc) } },
     { tag: 'action', actions: [{ tag: 'select_static',

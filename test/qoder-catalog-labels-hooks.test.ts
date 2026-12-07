@@ -9,7 +9,7 @@ import { resolveDispatchLaunchSpec } from '../src/core/dispatch-launch-spec.js';
 import { isConversationTranscriptKind } from '../src/core/quota-fallback-chain-switch.js';
 import { catalogModelLabels } from '../src/dashboard/web/bot-defaults.js';
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
-import { buildDefaultModelPickerCard, buildSessionModelPickerCard, disambiguateCardModelLabels, sanitizeCardModelLabel, MAX_CARD_MODEL_LABEL_CHARS } from '../src/im/lark/session-model-picker.js';
+import { buildDefaultModelPickerCard, buildSessionModelPickerCard, disambiguateCardModelLabels, sanitizeCardModelLabel, truncateUtf8Bytes, fitModelPickerCardToBudget, MAX_CARD_MODEL_LABEL_CHARS, MAX_CARD_MODEL_LABEL_BYTES } from '../src/im/lark/session-model-picker.js';
 import { turnReplyCardRequestBytes, TURN_REPLY_CARD_MAX_BYTES } from '../src/im/lark/turn-reply-card-size.js';
 import { getConfigCardData } from '../src/services/bot-config-store.js';
 import { buildModelChoicesResponse, createModelCatalog } from '../src/services/model-catalog.js';
@@ -458,13 +458,21 @@ describe('飞书模型卡标签 R2 硬化：重名消歧与超长/控制字符�
     expect(ctrlText).toBe('Evil[31mName (current)');
   });
 
-  it('sanitizeCardModelLabel 与 disambiguateCardModelLabels 的纯函数边界', () => {
+  it('sanitizeCardModelLabel / truncateUtf8Bytes / disambiguateCardModelLabels 的边界', () => {
     expect(sanitizeCardModelLabel('  Sonus  ')).toBe('Sonus');
     expect(sanitizeCardModelLabel('a\u0000b\u001bc')).toBe('abc');
     expect(sanitizeCardModelLabel('   ')).toBeNull();
     expect(sanitizeCardModelLabel(null)).toBeNull();
     expect(sanitizeCardModelLabel('x'.repeat(MAX_CARD_MODEL_LABEL_CHARS + 1))).toBeNull();
     expect(sanitizeCardModelLabel('x'.repeat(MAX_CARD_MODEL_LABEL_CHARS))).toHaveLength(MAX_CARD_MODEL_LABEL_CHARS);
+    // 码点不超 64 但 UTF-8 字节超 192（多字节放大）同样拒绝。
+    expect(sanitizeCardModelLabel('😀'.repeat(48))).toBe('😀'.repeat(48)); // 192 bytes / 48 码点
+    expect(sanitizeCardModelLabel('😀'.repeat(49))).toBeNull(); // 196 bytes
+    expect(MAX_CARD_MODEL_LABEL_BYTES).toBe(192);
+    expect(truncateUtf8Bytes('abcdefgh', 6)).toBe('abc…'); // 截断到 3 ASCII + 省略号(3B) = 6B
+    expect(Buffer.byteLength(truncateUtf8Bytes('abcdef', 4), 'utf8')).toBeLessThanOrEqual(4);
+    expect(Buffer.byteLength(truncateUtf8Bytes('😀😀😀', 8), 'utf8')).toBeLessThanOrEqual(8);
+    expect(truncateUtf8Bytes('短', 10)).toBe('短');
     expect(disambiguateCardModelLabels(['a', 'b'], { a: 'GPT-5', b: 'GPT-5' })).toEqual({
       a: 'GPT-5 (a)', b: 'GPT-5 (b)',
     });
@@ -472,3 +480,99 @@ describe('飞书模型卡标签 R2 硬化：重名消歧与超长/控制字符�
     expect(disambiguateCardModelLabels(['a'], undefined)).toBeUndefined();
   });
 });
+
+describe('飞书模型卡 R3 组合边界：最大选项数 × 多字节重名 × 最长 modelId', () => {
+  // Kimi R3 review 6228851934 的真实探针夹具：50 个输入模型 → 默认卡 49 个模型
+  // 选项 + 1 个哨兵；modelId 取 pattern 允许的 128 / 161 字符；重名标签取 64 个
+  // emoji（64 码点、256 UTF-8 字节，恰好绕过旧的 64 码点上限）。
+  const emojiName = '😀'.repeat(64);
+  const slug128 = (i: number): string => `m${String(i).padStart(2, '0')}${'x'.repeat(125)}`; // 1+2+125=128
+  const slug161 = (i: number): string => `m${String(i).padStart(2, '0')}${'x'.repeat(125)}#${'v'.repeat(32)}`; // 128+1+32=161
+  const probeChatId = 'oc_0123456789abcdef0123456789abcdef';
+
+  function buildWorstDefaultCard(mkSlug: (i: number) => string, withLabels: boolean): string {
+    const models = Array.from({ length: 50 }, (_, i) => mkSlug(i));
+    const labels: Record<string, string> = {};
+    if (withLabels) for (const m of models) labels[m] = emojiName;
+    return buildDefaultModelPickerCard(
+      'cli_qoder_r3', models, models[0], 'en', 'qodercli',
+      { cliId: 'qodercli' }, undefined, false, undefined, false,
+      withLabels ? labels : undefined,
+    );
+  }
+
+  it.each([
+    ['128 字符 modelId', slug128],
+    ['161 字符 variant modelId', slug161],
+  ])('$s + 64-emoji 重名标签：请求体必须低于 30KB 且全部 option value 保留', (_name, mk) => {
+    const cardJson = buildWorstDefaultCard(mk, true);
+    const wire = turnReplyCardRequestBytes(cardJson, probeChatId);
+    expect(wire).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    const select = firstSelectLike(cardJson);
+    const values = select.options.map((o: any) => o.value).filter((v: string) => v !== '__unset__');
+    // 49 个模型选项（limit 49，选中项保留）；value 是完整长 slug，不被截断。
+    expect(values).toHaveLength(49);
+    expect(values[0]).toBe(mk(0));
+    expect(values.every((v: string) => v.length >= 128)).toBe(true);
+    // 病态多字节标签被字节预算拒绝后回退 slug：卡片里不得出现 64-emoji 标签。
+    expect(cardJson).not.toContain(emojiName);
+  });
+
+  it('无 extra labels 的最长 slug 组合同样在预算内（安全降级空间）', () => {
+    const cardJson = buildWorstDefaultCard(slug161, false);
+    expect(turnReplyCardRequestBytes(cardJson, probeChatId)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+  });
+
+  it('fitModelPickerCardToBudget 对合成超大卡片逐轮截断文案并保留全部 value', () => {
+    const card = {
+      config: { wide_screen_mode: true },
+      elements: [{
+        tag: 'action',
+        actions: [{
+          tag: 'select_static',
+          placeholder: { tag: 'plain_text', content: 'P'.repeat(5000) },
+          options: Array.from({ length: 50 }, (_, i) => ({
+            text: { tag: 'plain_text', content: `标签${'长'.repeat(1000)}-${i}` },
+            value: slug161(i),
+          })),
+        }],
+      }],
+    };
+    const fitted = fitModelPickerCardToBudget(card);
+    const wire = turnReplyCardRequestBytes(fitted, probeChatId);
+    expect(wire).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    const parsed = JSON.parse(fitted);
+    const select = parsed.elements[0].actions[0];
+    expect(select.options).toHaveLength(50);
+    expect(select.options[0].value).toBe(slug161(0));
+    expect(select.options.every((o: any) => Buffer.byteLength(o.text.content, 'utf8') <= 223)).toBe(true);
+    expect(select.placeholder.content).toContain('…');
+  });
+
+  it('通过 builder 的极端合法组合（192B 重名标签 + 161 字符 slug 后缀）触发整卡预算收敛且 value 不丢', () => {
+    // 64 个 CJK 字符 = 64 码点 / 192 UTF-8 字节，恰好通过单标签两道上限；
+    // 49 个默认卡选项全部重名，消歧再追加 161 字符 slug —— 原始请求体仍超 30KB，
+    // 只能由 builder 末端的 fitModelPickerCardToBudget 收敛。
+    const cjkName = '长'.repeat(64);
+    const models = Array.from({ length: 50 }, (_, i) => slug161(i));
+    const labels: Record<string, string> = {};
+    for (const m of models) labels[m] = cjkName;
+    const cardJson = buildDefaultModelPickerCard(
+      'cli_qoder_r3_fit', models, models[0], 'en', 'qodercli',
+      { cliId: 'qodercli' }, undefined, false, undefined, false, labels,
+    );
+    expect(turnReplyCardRequestBytes(cardJson, probeChatId)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    const select = firstSelectLike(cardJson);
+    const modelOptions = select.options.filter((o: any) => o.value !== '__unset__');
+    expect(modelOptions).toHaveLength(49);
+    expect(modelOptions[0].value).toBe(slug161(0)); // value 原样保留
+    const firstText = modelOptions[0].text.content;
+    expect(Buffer.byteLength(firstText, 'utf8')).toBeLessThanOrEqual(220); // 第一轮 220B 截断档
+    expect(firstText).toContain('…');
+  });
+});
+
+function firstSelectLike(cardJson: string): any {
+  const card = JSON.parse(cardJson);
+  return card.elements.flatMap((el: any) => el.actions ?? []).find((action: any) => action.tag === 'select_static');
+}
