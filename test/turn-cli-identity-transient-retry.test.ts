@@ -34,6 +34,7 @@ vi.mock('../src/services/bytedcli-auth.js', () => ({
   serializedCredentialWork: async (_openId: string, run: () => Promise<unknown>) => run(),
 }));
 let authEpoch = 0;
+const epochRoot = join(tmpdir(), 'botmux-transient-retry-cli-auth-epoch');
 vi.mock('../src/services/cli-auth-epoch.js', () => ({
   readCliAuthEpoch: () => authEpoch,
   bumpCliAuthEpoch: () => ++authEpoch,
@@ -41,6 +42,8 @@ vi.mock('../src/services/cli-auth-epoch.js', () => ({
   cliAuthEpochChangedAt: () => Number.NEGATIVE_INFINITY,
   withCliAuthEpochLock: (_key: string, fn: (epoch: number) => unknown) => fn(authEpoch),
   stampCliAuthEpoch: () => undefined,
+  CLI_AUTH_EPOCH_ROOT: epochRoot,
+  captureCliAuthEpochFile: (key: string) => ({ path: join(epochRoot, key), epoch: authEpoch }),
 }));
 vi.mock('../src/services/lark-cli-auth.js', () => ({
   resolveLarkCliHomeForTurn: vi.fn(async () => null),
