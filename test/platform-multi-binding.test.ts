@@ -1,8 +1,9 @@
 import './helpers/require-fenced-data-dir.js';
-import { existsSync, lstatSync, chmodSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, chmodSync, readFileSync, statSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   PLATFORM_BINDING_PATH,
+  PLATFORM_BINDING_MAX_BYTES,
   clearPlatformBinding,
   normalizePlatformUrl,
   platformBrowserAuthorities,
@@ -174,5 +175,50 @@ describe('multi-platform binding store', () => {
     expect(() => normalizePlatformUrl('https://platform.example.com/path')).toThrow();
     expect(() => normalizePlatformUrl('http://platform.example.com')).toThrow();
     expect(normalizePlatformUrl('http://127.0.0.1:8080/')).toBe('http://127.0.0.1:8080');
+  });
+
+  it('keeps reading legacy non-loopback HTTP v1 bindings after the HTTPS tightening', () => {
+    // R2 P2-2: older versions stored any scheme with no validation. The strict
+    // rule applies to NEW input; persisted legacy rows must not be silently dropped
+    // (which would stop every tunnel after upgrade).
+    const legacyHttp = 'http://platform.internal.example.com';
+    writeRaw({
+      platformUrl: legacyHttp,
+      machineId: 'legacy-http-machine',
+      machineToken: 'legacy-http-token',
+    });
+    expect(readPlatformBinding()).toMatchObject({
+      platformUrl: legacyHttp,
+      machineId: 'legacy-http-machine',
+      machineToken: 'legacy-http-token',
+    });
+    expect(readPlatformBindings()).toHaveLength(1);
+    // New CLI input still enforces HTTPS for non-loopback hosts.
+    expect(() => normalizePlatformUrl(legacyHttp)).toThrow(/https/);
+  });
+
+  it('rejects an over-ceiling commit atomically without changing the existing binding', () => {
+    upsertPlatformBinding(binding(A, 'aaaa1111bbbb2222'));
+    const revisionBefore = readPlatformBindingRevision();
+    const oversized: PlatformBinding = { ...binding(A, 'aaaa1111bbbb2222'), name: 'x'.repeat(PLATFORM_BINDING_MAX_BYTES + 4096) };
+    expect(() => upsertPlatformBinding(oversized)).toThrow(/字节上限/);
+    // The guard runs before the revision tombstone advances and before the leaf write.
+    expect(readPlatformBindingRevision()).toBe(revisionBefore);
+    expect(readPlatformBinding()?.name).toBe('machine-aaaa1111bbbb2222');
+    expect(readPlatformBindings()).toHaveLength(1);
+  });
+
+  it('reads and removes a v2 store larger than the old 64 KiB default ceiling', () => {
+    // R2 P3: the v2 store (bindings + v1 mirror) can exceed 64 KiB. Read, write
+    // and remove must share the raised ceiling, otherwise a committed file is
+    // unreadable and unremovable through the normal paths.
+    upsertPlatformBinding({ ...binding(A, 'aaaa1111bbbb2222'), name: 'y'.repeat(100_000) });
+    const saved = readPlatformBinding();
+    expect(saved?.name).toHaveLength(100_000);
+    expect(statSync(PLATFORM_BINDING_PATH).size).toBeGreaterThan(64 * 1024);
+    const result = removePlatformBinding(A);
+    expect(result.removed).toHaveLength(1);
+    expect(existsSync(PLATFORM_BINDING_PATH)).toBe(false);
+    expect(readPlatformBindings()).toEqual([]);
   });
 });

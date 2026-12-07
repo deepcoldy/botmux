@@ -24,6 +24,7 @@ import type { IncomingMessage } from 'node:http';
 import type { DashboardAuthIdentity } from './h5-auth.js';
 import type { TerminalDashboardActor } from './terminal-control.js';
 import { decideDashboardAuth, decideWorkbenchH5Auth, type AuthDecision } from './auth.js';
+import type { PlatformBinding } from '../platform/binding.js';
 
 export interface DashboardRequestIdentity extends TerminalDashboardActor {
   kind: 'legacy-dashboard' | 'platform-dashboard' | DashboardAuthIdentity['kind'];
@@ -160,6 +161,53 @@ export function platformAuthSessionsToRevoke(
   const observed = new Set<string>();
   for (const r of registries) for (const id of r.authSessionIds()) observed.add(id);
   return [...observed].filter(id => isPlatformDashboardAuthSessionId(id, machineScope));
+}
+
+/**
+ * Resolve which platform binding a Dashboard request belongs to, with the
+ * fail-closed gate for tunnel-bridged requests.
+ *
+ * A request arriving over a platform data bridge carries the bridge's exact
+ * identity (loopback peer port → tunnel registration). That bridge can outlive
+ * the control tunnel and the remote-unbound delete: if the binding row is gone,
+ * or its exact identity is in the durable pending-removal set (the local delete
+ * kept failing), the request must NOT inherit platform identity even though the
+ * platform-injected cookie/role headers are still present. Direct local requests
+ * (no bridge peer) fall back to the current primary binding.
+ *
+ * Extracted from the dashboard request closure so the gate is covered by unit
+ * tests against the production decision instead of only by a 10k-line server.
+ */
+export interface PlatformRequestBindingInput {
+  peer: { machineId: string; platformUrl?: string } | null;
+  bindings: PlatformBinding[];
+  /** Durable pending removals; matching identities stay untrusted. */
+  pendingRemovals?: ReadonlyArray<{ platformUrl?: string; machineId: string }>;
+  primary: PlatformBinding | null;
+}
+
+export interface PlatformRequestBindingResolution {
+  binding: PlatformBinding | null;
+  /** False when a bridged request cannot be attributed to a live, non-revoked binding. */
+  trusted: boolean;
+}
+
+export function resolvePlatformRequestBinding(
+  input: PlatformRequestBindingInput,
+): PlatformRequestBindingResolution {
+  const { peer, bindings, primary } = input;
+  if (!peer) return { binding: primary, trusted: true };
+  const peerBinding = bindings.find(binding =>
+    binding.machineId === peer.machineId
+    && (!peer.platformUrl || binding.platformUrl === peer.platformUrl),
+  ) ?? null;
+  if (!peerBinding) return { binding: null, trusted: false };
+  const revoked = (input.pendingRemovals ?? []).some(pending =>
+    pending.machineId === peerBinding.machineId
+    && (!pending.platformUrl || pending.platformUrl === peerBinding.platformUrl),
+  );
+  if (revoked) return { binding: peerBinding, trusted: false };
+  return { binding: peerBinding, trusted: true };
 }
 
 /**

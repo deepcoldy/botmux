@@ -56,6 +56,7 @@ import {
   platformAuthSessionsToRevoke,
   resolveDashboardIdentity,
   resolveDashboardRequestGate,
+  resolvePlatformRequestBinding,
   type DashboardRequestIdentity,
 } from './dashboard/request-identity.js';
 import { AuthSessionConnectionRegistry } from './dashboard/auth-session-connections.js';
@@ -435,7 +436,9 @@ import type { SafeInsightOverview } from './services/insight/types.js';
 import {
   readPlatformBinding,
   readPlatformBindings,
+  readPendingPlatformRemovals,
   removePlatformBinding,
+  writePendingPlatformRemovals,
   type PlatformBinding,
 } from './platform/binding.js';
 import { startPlatformTunnelClient, type PlatformBotInfo, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
@@ -717,12 +720,18 @@ function previewContentCapabilityAuthSession(capability: string, sessionId: stri
 function dashboardRequestIdentity(req: IncomingMessage): DashboardRequestIdentity | null {
   const peer = platformTunnelIdentityForPeer(req.socket);
   const bindings = readPlatformBindings();
-  const peerBinding = peer ? bindings.find(binding => binding.machineId === peer.machineId
-    && (!peer.platformUrl || binding.platformUrl === peer.platformUrl)) : null;
-  // A data stream may outlive its control socket. Once that exact binding is
-  // removed, its injected cookie/role must stop authenticating immediately.
-  if (peer && !peerBinding) return null;
-  const platformBinding = peerBinding ?? readPlatformBinding();
+  // A data stream may outlive its control socket, and a remote-unbound delete
+  // may keep failing while the row (and the durable pending record) remains.
+  // The extracted resolver fails closed for a bridge whose binding is gone or
+  // whose exact identity is pending revocation; the decision is unit-tested.
+  const resolution = resolvePlatformRequestBinding({
+    peer,
+    bindings,
+    pendingRemovals: readPendingPlatformRemovals(),
+    primary: readPlatformBinding(),
+  });
+  if (!resolution.trusted) return null;
+  const platformBinding = resolution.binding;
   return resolveDashboardIdentity({
     legacyCookie: parseCookie(req.headers.cookie),
     // The persisted file is the active-token authority (currentDashboardToken);
@@ -9939,6 +9948,8 @@ void (async () => {
 const platformTunnels = new PlatformTunnelSupervisor({
   readBindings: readPlatformBindings,
   removeBinding: (platformUrl, expected) => removePlatformBinding(platformUrl, expected),
+  loadPendingRemovals: readPendingPlatformRemovals,
+  persistPendingRemovals: writePendingPlatformRemovals,
   onBindingRemoved: revokeRemovedPlatformBinding,
   signature: binding => JSON.stringify({
     machineId: binding.machineId,

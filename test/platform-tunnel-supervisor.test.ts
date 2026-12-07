@@ -102,6 +102,9 @@ describe('PlatformTunnelSupervisor', () => {
     expect(desired.find(item => item.platformUrl === A)?.machineToken).toBe('new-token');
     expect(newHandle).not.toHaveBeenCalled();
     expect(starts[1]?.stop).not.toHaveBeenCalled();
+    // A stale-generation frame must not emit a revocation callback for the
+    // identity it carries (the replacement stays live and untouched).
+    expect(removed).toEqual([]);
   });
 
   it('failed remote-unbound persistence stops reporting live and retries the exact identity', () => {

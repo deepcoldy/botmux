@@ -1,4 +1,4 @@
-import type { PlatformBinding } from './binding.js';
+import type { PlatformBinding, PendingPlatformRemoval } from './binding.js';
 import type { TunnelClientHandle } from './tunnel-client.js';
 
 export interface PlatformTunnelStatus {
@@ -26,6 +26,15 @@ export interface PlatformTunnelSupervisorOptions {
   onBindingRemoved?: (binding: PlatformBinding) => void;
   /** Include primary/default ownership when it changes per-tunnel behaviour. */
   signature?: (binding: PlatformBinding) => string;
+  /**
+   * Durable pending-removal store. Seeded once at construction so a deletion
+   * that failed in a previous process is retried and the revoked identity is not
+   * restarted after a restart. When omitted, pending state stays in-memory
+   * (unit tests).
+   */
+  loadPendingRemovals?: () => PendingPlatformRemoval[];
+  /** Persist the current exact-identity pending set after every change. */
+  persistPendingRemovals?: (items: PendingPlatformRemoval[]) => void;
   log?: (message: string, error?: unknown) => void;
 }
 
@@ -39,7 +48,22 @@ export class PlatformTunnelSupervisor {
   private reconciling = false;
   private reconcileAgain = false;
 
-  constructor(private readonly options: PlatformTunnelSupervisorOptions) {}
+  constructor(private readonly options: PlatformTunnelSupervisorOptions) {
+    for (const item of options.loadPendingRemovals?.() ?? []) {
+      this.pendingRemovals.set(item.platformUrl, { ...item });
+    }
+  }
+
+  private persistPending(): void {
+    if (!this.options.persistPendingRemovals) return;
+    try {
+      this.options.persistPendingRemovals([...this.pendingRemovals.values()].map(
+        ({ platformUrl, machineId, machineToken }) => ({ platformUrl, machineId, machineToken }),
+      ));
+    } catch (error) {
+      this.options.log?.('持久化待删除解绑记录失败', error);
+    }
+  }
 
   private signature(binding: PlatformBinding): string {
     return this.options.signature?.(binding) ?? JSON.stringify({
@@ -77,6 +101,7 @@ export class PlatformTunnelSupervisor {
               machineToken: source.machineToken,
             });
             this.pendingRemovals.delete(key);
+            this.persistPending();
           } catch (error) {
             this.options.log?.(`重试远端解绑落盘失败 ${key}`, error);
           }
@@ -127,12 +152,14 @@ export class PlatformTunnelSupervisor {
     } catch (error) {
       this.options.log?.(`远端解绑落盘失败 ${source.platformUrl}`, error);
       this.pendingRemovals.set(source.platformUrl, source);
+      this.persistPending();
       const entry = this.tunnels.get(source.platformUrl);
       if (entry) this.stopEntry(source.platformUrl, entry, true);
       else this.options.onBindingRemoved?.(source);
       return;
     }
     this.pendingRemovals.delete(source.platformUrl);
+    this.persistPending();
     if (result.removed.length === 0) return; // stale tunnel: a newer identity stays untouched
     const tracked = this.tunnels.has(source.platformUrl);
     this.reconcile();
