@@ -20,6 +20,14 @@ import {
 import { resolveFileBridgePath } from '../src/services/file-bridge-path.js';
 
 describe('structured-bridge-clis', () => {
+  it('limits the OpenCode 2 bridge to ordinary owned sessions', () => {
+    expect(isStructuredBridgeFallbackActive('opencode2')).toBe(true);
+    expect(isStructuredBridgeFallbackActive('opencode2', true)).toBe(false);
+    expect(isStructuredBridgeFallbackActive('opencode2', false, true)).toBe(false);
+    expect(supportsTranscriptReplyDelivery('opencode2')).toBe(true);
+    expect(supportsZeroPromptStructuredBridge('opencode2')).toBe(false);
+    expect(isStructuredBridgeAdoptCli('opencode2')).toBe(false);
+  });
   it('always-on includes OMP without widening adopt forwarding', () => {
     expect(STRUCTURED_BRIDGE_ALWAYS_CLI_IDS).toContain('grok');
     expect(STRUCTURED_BRIDGE_ALWAYS_CLI_IDS).toContain('oh-my-pi');

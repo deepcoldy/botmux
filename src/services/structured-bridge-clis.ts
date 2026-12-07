@@ -70,6 +70,9 @@ export const STRUCTURED_BRIDGE_ADOPT_CLI_IDS = [
   'antigravity',
 ] as const satisfies readonly CliId[];
 
+export const STRUCTURED_BRIDGE_SPAWN_ONLY_CLI_IDS = ['opencode2'] as const satisfies readonly CliId[];
+const SPAWN_ONLY_SET: ReadonlySet<string> = new Set(STRUCTURED_BRIDGE_SPAWN_ONLY_CLI_IDS);
+
 const ALWAYS_SET: ReadonlySet<string> = new Set(STRUCTURED_BRIDGE_ALWAYS_CLI_IDS);
 const ADOPT_SET: ReadonlySet<string> = new Set(STRUCTURED_BRIDGE_ADOPT_CLI_IDS);
 
@@ -118,6 +121,7 @@ const ZERO_PROMPT_SET: ReadonlySet<string> = new Set(STRUCTURED_BRIDGE_ZERO_PROM
  *  use the queue for attribution, but their interrupted/error shapes are not
  *  yet complete enough to let a started turn suppress screen-ready forever. */
 export const STRUCTURED_BRIDGE_LIFECYCLE_BLOCKING_CLI_IDS = [
+  'opencode2',
   'codex',
   'traex',
   'pi',
@@ -142,6 +146,7 @@ export function isStructuredBridgeFallbackActive(
   zeroPrompt?: boolean,
 ): boolean {
   if (!cliId) return false;
+  if (SPAWN_ONLY_SET.has(cliId)) return adoptMode !== true && zeroPrompt !== true;
   if (ALWAYS_SET.has(cliId)) return true;
   if (cliId === 'antigravity') return adoptMode === true || zeroPrompt === true;
   return false;
@@ -165,7 +170,7 @@ export function supportsZeroPromptStructuredBridge(cliId: string | undefined): b
  * its ordinary send mode and can harvest a missing reply via the runtime
  * fallback in turn-terminal-capability.ts. */
 export function supportsTranscriptReplyDelivery(cliId: string | undefined): boolean {
-  return cliId === 'claude-code' || cliId === 'atomcode' || cliId === 'qodercli' || (!!cliId && ALWAYS_SET.has(cliId));
+  return cliId === 'claude-code' || cliId === 'atomcode' || cliId === 'qodercli' || (!!cliId && (ALWAYS_SET.has(cliId) || SPAWN_ONLY_SET.has(cliId)));
 }
 
 /** Daemon adopt path — forward transcript bind fields. */

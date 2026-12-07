@@ -156,10 +156,9 @@ export function createOpenCode2Adapter(pathOverride?: string): CliAdapter {
     },
 
     completionPattern: undefined,
-    readyPattern: undefined,
-    // Bubble Tea has no reliable prompt anchor: require 4s of silence before
-    // the FIRST paste so cold start / resume→fresh cannot type into a booting
-    // TUI; later cycles return to the normal 2s window.
+    readyPattern: /ctrl\+p\s+commands/i,
+    deferFirstPromptTimeoutUntilReady: true,
+    // 软超时后仍等待 Composer 页脚，就绪后还需满足首次输入的静默窗口。
     firstPromptQuiescenceMs: 4_000,
     busyPattern: undefined,
     isSessionBusy({ sessionId, cliSessionId, isCliProcessAlive }) {
