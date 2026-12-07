@@ -31,6 +31,7 @@ describe('Antigravity transcript turn consumption receipt', () => {
       lastInitConfig: { cliId: 'antigravity', adoptMode: false },
       inputDeliveryObservedCliSessionId: 'native-current',
       codexBridgeRolloutPath: 'transcript',
+      antigravityBridgeReceiptBindingIsAuthoritative: () => true,
       inflightInputs: { onTurnStarted: vi.fn() }, queuedActivationReceipts: {},
       isAuthoritativeStructuredTranscriptTurn,
       inputDeliveryEvidence: { observeAuthoritativeReceipt: vi.fn() },
@@ -46,6 +47,13 @@ describe('Antigravity transcript turn consumption receipt', () => {
     expect(h.scope.acknowledgeNativeInputConsumed).toHaveBeenCalledExactlyOnceWith(
       'om_next', 'antigravity_transcript_user_input', 'native-current', 'transcript:100', 2,
     );
+  });
+
+  it('withholds consumption while the attached path lacks authoritative identity', () => {
+    const h = harness({ antigravityBridgeReceiptBindingIsAuthoritative: () => false });
+    h.observe({ turnId: 'om_next', dispatchAttempt: 2, userUuid: 'transcript:100', started: true,
+      exactUserInputMatch: true }, { exactUserInputMatch: true });
+    expect(h.scope.acknowledgeNativeInputConsumed).not.toHaveBeenCalled();
   });
 
   it.each([

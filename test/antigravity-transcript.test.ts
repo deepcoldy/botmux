@@ -154,6 +154,71 @@ describe('unwrapAntigravityUserInput', () => {
 });
 
 describe('drainAntigravityTranscript', () => {
+  it('retains same-turn out-of-order and step-less tool progress above the explicit-input floor', () => {
+    writeFileSync(path, [
+      line({ ...userRecord('current request'), step_index: 5 }),
+      line(plannerStep({ step: 7, content: 'STEP_SEVEN', toolCalls: [toolCall('read_file')] })),
+      line(plannerStep({ step: 6, content: 'STEP_SIX_AFTER_SEVEN', toolCalls: [toolCall('read_file')] })),
+      line(plannerStep({ step: 5, content: 'STEP_AT_INPUT_FLOOR', toolCalls: [toolCall('read_file')] })),
+      line({
+        source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-09-29T03:00:30Z',
+        content: 'STEPLESS_LEGACY', tool_calls: [toolCall('read_file')],
+      }),
+    ].join(''));
+    const r = drainAntigravityTranscript(path, 0);
+    expect(r.events.filter(event => event.antigravityProgress).map(event => event.assistantMessage))
+      .toEqual(['STEP_SEVEN', 'STEP_SIX_AFTER_SEVEN', 'STEP_AT_INPUT_FLOOR', 'STEPLESS_LEGACY']);
+    expect(r.state.currentUserInputStep).toBe(5);
+    expect(r.events.every(event => !('currentUserInputStep' in event))).toBe(true);
+  });
+
+  it('does not promote a pre-input content-only final to the successor', () => {
+    const queue = new CodexBridgeQueue(() => Date.now());
+    queue.mark('om_A', 'request A', 0);
+    queue.mark('om_B', 'request B', 0);
+    writeFileSync(path, [
+      line({ ...userRecord('request A'), step_index: 0 }),
+      line({ ...userRecord('request B'), step_index: 5 }),
+    ].join(''));
+    let drained = drainAntigravityTranscript(path, 0);
+    queue.ingest(drained.events);
+    queue.drainEmittable();
+
+    appendFileSync(path, line(plannerStep({ step: 4, content: 'LATE_A_FINAL' })));
+    drained = drainAntigravityTranscript(path, drained.newOffset, drained.state);
+    queue.ingest(drained.events);
+    const flushed = drainAntigravityTranscript(path, drained.newOffset, drained.state, { flushTrailingFinal: true });
+    queue.ingest(flushed.events);
+    expect(flushed.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+    expect(queue.drainEmittable()).toEqual([]);
+
+    appendFileSync(path, line(plannerStep({ step: 6, content: 'CURRENT_B_FINAL' })));
+    drained = drainAntigravityTranscript(path, drained.newOffset, flushed.state);
+    const currentFlush = drainAntigravityTranscript(path, drained.newOffset, drained.state, { flushTrailingFinal: true });
+    queue.ingest([...drained.events, ...currentFlush.events]);
+    expect(queue.drainEmittable()).toMatchObject([{ turnId: 'om_B', finalText: 'CURRENT_B_FINAL' }]);
+  });
+
+  it.each(['anonymous', 'named'] as const)('does not let a pre-input tool planner clear the successor %s background wait', kind => {
+    const runningRecord = kind === 'named'
+      ? { ...BG_RUNNING_RECORD, step_index: 6 }
+      : {
+        step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'RUNNING',
+        content: 'Created At: 2026-09-29T03:00:10-07:00\nTool is running as a background task',
+      };
+    writeFileSync(path, [
+      line({ ...userRecord('request B'), step_index: 5 }),
+      line(runningRecord),
+      line(plannerStep({ step: 4, content: 'LATE_A_TOOL', toolCalls: [toolCall('read_file')] })),
+      line(plannerStep({ step: 7, content: 'B_INTERIM_WHILE_COMMAND_RUNNING' })),
+    ].join(''));
+    const drained = drainAntigravityTranscript(path, 0);
+    expect(hasAntigravityPendingTasks(drained.state)).toBe(true);
+    const flushed = drainAntigravityTranscript(path, drained.newOffset, drained.state, { flushTrailingFinal: true });
+    expect(flushed.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+    expect(hasAntigravityPendingTasks(flushed.state)).toBe(true);
+  });
+
   it('holds the content-only terminal as provisional until the quiet-tick flush', () => {
     writeFileSync(path, [
       line(userRecord(USER_REQUEST)),

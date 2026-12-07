@@ -5211,6 +5211,7 @@ function observeAuthoritativeStructuredTurnStart(
     // earlier turn still owns the terminal capture. Adapter write receipts
     // alone cannot prove dequeue; this full-content match can.
     if (lastInitConfig?.cliId === 'antigravity' && !lastInitConfig.adoptMode
+      && antigravityBridgeReceiptBindingIsAuthoritative()
       && codexBridgeRolloutPath && turn.userUuid?.startsWith(`${codexBridgeRolloutPath}:`)) {
       const nativeSessionId = cliSessionId ?? inputDeliveryObservedCliSessionId;
       if (nativeSessionId) acknowledgeNativeInputConsumed(
@@ -16952,6 +16953,10 @@ let codexBridgePendingSessionId: string | undefined;
 /** Antigravity-only: the pending authoritative id corrects an early misbind,
  *  so its eventual ticker rotation must preserve (not retire) the live owner. */
 let antigravityPendingRebind = false;
+/** Current-generation native conversation accepted through the authoritative
+ *  AGY entry point. A path discovered from an early PID/compact-log candidate
+ *  is not consumption-proof authority until it matches this conversation. */
+let antigravityAuthoritativeSession: { generation: number; sessionId: string } | undefined;
 /** Codex session id whose history line matched our submit before the pid
  *  held its rollout open (the rollout is created lazily at that same submit).
  *  Only a candidate: the poller binds it once the observed pid holds that
@@ -22024,6 +22029,9 @@ function rebindAntigravityBridgeTurn(nextPath: string): boolean {
   codexBridgeDetachFile();
   codexBridgeAttach(nextPath, attachMode);
   if (firstLiveOffset !== undefined) codexBridgeOffset = firstLiveOffset;
+  if (typeof acknowledgeAuthoritativeAntigravityInputConsumed === 'function') {
+    acknowledgeAuthoritativeAntigravityInputConsumed();
+  }
   return true;
 }
 
@@ -22063,6 +22071,23 @@ function resolveAcceptedCurrentAntigravitySessionId(pty: {
     adoptMode: lastInitConfig?.adoptMode === true,
   })) return undefined;
   return discoveredSessionId.toLowerCase();
+}
+
+/** Independent native-log proof for consumption authority. Process discovery
+ *  may guide attachment, but the same weak candidate must never promote itself
+ *  into the authority that validates its own transcript user record. */
+function antigravityNativeLogReceiptAuthority(
+  pty: { cliPid?: number; cliCwd?: string },
+  expectedCid: string | undefined,
+): boolean {
+  if (!expectedCid || !cliAdapter?.resolveActiveSessionIdObservation) return false;
+  try {
+    const observation = cliAdapter.resolveActiveSessionIdObservation(pty);
+    return observation?.source === 'native-log'
+      && observation.sessionId.toLowerCase() === expectedCid.toLowerCase();
+  } catch {
+    return false;
+  }
 }
 
 /** Resolve the live Antigravity transcript path even when the structured bridge
@@ -23563,19 +23588,49 @@ function shouldPreserveAntigravitySubmittedTurn(submittedTurnId: string | undefi
   );
 }
 
+function noteAntigravityAuthoritativeSession(cliSessionId: string): void {
+  antigravityAuthoritativeSession = { generation: cliSpawnGeneration, sessionId: cliSessionId.toLowerCase() };
+}
+
+/** Path attachment alone is insufficient: early PID discovery can name a
+ *  sibling. Accept transcript consumption only while the current compact/full
+ *  binding belongs to the authoritative conversation for this CLI generation. */
+function antigravityBridgeReceiptBindingIsAuthoritative(): boolean {
+  const authoritative = antigravityAuthoritativeSession;
+  if (!authoritative || authoritative.generation !== cliSpawnGeneration || !codexBridgeRolloutPath) return false;
+  const agyNativeDir = typeof bridgeNativeSessionDir === 'function' ? bridgeNativeSessionDir('antigravity') : undefined;
+  const authoritativePath = resolveFileBridgePath('antigravity', {
+    sessionId: authoritative.sessionId,
+    ...(agyNativeDir ? { nativeSessionDir: agyNativeDir } : {}),
+  });
+  return !!authoritativePath && isSameAntigravityConversation(authoritativePath, codexBridgeRolloutPath);
+}
+
+/** Replay exact started marks after authority arrives or a rebind commits.
+ *  The observer repeats all ordinary ownership checks; the AGY receipt's
+ *  generation/turn/attempt set makes repeated scans delivery-idempotent. */
+function acknowledgeAuthoritativeAntigravityInputConsumed(): void {
+  if (!codexBridgeFallbackActive() || !antigravityBridgeReceiptBindingIsAuthoritative()) return;
+  for (const turn of codexBridgeQueue.peek()) {
+    if (!turn.started || turn.finalText !== undefined || turn.exactUserInputMatch !== true) continue;
+    observeAuthoritativeStructuredTurnStart(turn, { exactUserInputMatch: true });
+  }
+}
+
 /** Single authoritative entry point for committing a verified Antigravity
  *  conversation ID: persists to daemon, switches/starts the CoT reader, and
  *  notifies the structured bridge (when active) in one place so CoT and
  *  Structured Bridge can never drift onto different conversations. */
 function applyAuthoritativeAntigravitySessionId(
   cliSessionId: string,
-  options: { preserveLiveTurn?: boolean; tryRebindLiveTurn?: boolean; adoptRotationStartMs?: number } = {},
+  options: { preserveLiveTurn?: boolean; tryRebindLiveTurn?: boolean; adoptRotationStartMs?: number; receiptAuthority?: boolean } = {},
 ): void {
   if (!cliSessionId) return;
   if (cliAdapter?.runnerFramedInput) return;
   if (lastInitConfig?.cliId !== 'antigravity') return;
   if (nativeSessionForkPending()) return;
   cliSessionId = cliSessionId.toLowerCase();
+  const { receiptAuthority = true, ...notifyOptions } = options;
   // Admit stale bound IDs as a whole before ANY identity write. A late report
   // for A must not move daemon/CoT back while a different REAL_B rotation is
   // pending, whether or not that pending uses the sticky rebind freeze. A
@@ -23586,12 +23641,18 @@ function applyAuthoritativeAntigravitySessionId(
     const reportedPath = resolveFileBridgePath('antigravity', { sessionId: cliSessionId, ...(agyNativeDir ? { nativeSessionDir: agyNativeDir } : {}) });
     if (decideAntigravityNotifyAction(codexBridgeRolloutPath, reportedPath).kind === 'same') return;
   }
+  if (receiptAuthority && typeof noteAntigravityAuthoritativeSession === 'function') {
+    noteAntigravityAuthoritativeSession(cliSessionId);
+  }
   persistCliSessionId(cliSessionId);
   if (typeof ensureAntigravityCotReader === 'function') {
     ensureAntigravityCotReader(cliSessionId);
   }
   if (typeof codexBridgeFallbackActive === 'function' && codexBridgeFallbackActive()) {
-    codexBridgeNotifyCliSessionId(cliSessionId, options);
+    codexBridgeNotifyCliSessionId(cliSessionId, notifyOptions);
+  }
+  if (typeof acknowledgeAuthoritativeAntigravityInputConsumed === 'function') {
+    acknowledgeAuthoritativeAntigravityInputConsumed();
   }
 }
 
@@ -23604,6 +23665,10 @@ function armAntigravityCotForTurn(): void {
     cliPid: effectivePid,
     cliCwd: lastInitConfig.workingDir,
   });
+  const nativeLogReceiptAuthority = antigravityNativeLogReceiptAuthority({
+    cliPid: effectivePid,
+    cliCwd: lastInitConfig.workingDir,
+  }, discoveredCid);
   const observedCid = typeof inputDeliveryObservedCliSessionId === 'string'
     ? inputDeliveryObservedCliSessionId
     : undefined;
@@ -23618,7 +23683,10 @@ function armAntigravityCotForTurn(): void {
   // Try a synchronous non-sticky rebind if an already-started turn is already
   // present in cid's transcript, without arming a sticky pending-rebind freeze
   // that would poison or deadlock an ordinary pre-write `/new` rotation.
-  applyAuthoritativeAntigravitySessionId(cid, { tryRebindLiveTurn: true });
+  applyAuthoritativeAntigravitySessionId(cid, {
+    tryRebindLiveTurn: true,
+    receiptAuthority: nativeLogReceiptAuthority,
+  });
 }
 
 // ─── Kimi activity observer (read-only) ─────────────────────────────────
@@ -26816,6 +26884,7 @@ function stopCodexBridge(): void {
   stopKimiActivityObserver();
   codexBridgePendingSessionId = undefined;
   antigravityPendingRebind = false;
+  antigravityAuthoritativeSession = undefined;
   codexBridgeUnprovenSession = undefined;
   codexAdoptPendingPid = undefined;
   codexAdoptStartMs = undefined;
@@ -35636,9 +35705,13 @@ function observeAntigravityCliSessionId(pid: number, label = 'spawn'): void {
       // A surviving pane's different native ID may be a genuine offline `/new`.
       // Try an atomic live-owner rebind, but allow normal retirement when the
       // new transcript disproves ownership instead of freezing it forever.
+      const receiptAuthority = antigravityNativeLogReceiptAuthority({
+        cliPid: realPid,
+        cliCwd: lastInitConfig?.workingDir,
+      }, cid);
       const options = lastSpawnPersistentReattach || lastInitConfig?.adoptMode === true
-        ? { tryRebindLiveTurn: true } as const
-        : { preserveLiveTurn: true } as const;
+        ? { tryRebindLiveTurn: true, receiptAuthority } as const
+        : { preserveLiveTurn: true, receiptAuthority } as const;
       applyAuthoritativeAntigravitySessionId(cid, options);
       return;
     }
