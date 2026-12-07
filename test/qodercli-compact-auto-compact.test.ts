@@ -34,6 +34,7 @@ import { finalizeRawCommandDelivery } from '../src/core/raw-command-writer.js';
 import { classifyRawDispatchFailure } from '../src/core/raw-dispatch-failure.js';
 import { readUnattendedComposerScreen } from '../src/core/unattended-composer-screen.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
+import { cascadeTiming } from '../src/core/cli-idle-wait.js';
 import { setActiveSessionsRegistry, stampIdleSinceAt } from '../src/core/worker-pool.js';
 import {
   __testOnly_autoCompactSnapshot as autoCompactSnapshot,
@@ -798,6 +799,50 @@ describe('executeThreadSlash chat /compact guard wiring', () => {
     expect(ds.worker!.send).not.toHaveBeenCalled();
     const expectedBusy = translate('card.action.compact_busy', undefined, localeForBot(APP_ID));
     expect(JSON.stringify(replySpy.mock.calls)).toContain(expectedBusy);
+  });
+
+  it('refuses the second compact when the first cascade compact stays busy and settlement times out', async () => {
+    const { replySpy } = setupBot({ cliId: 'qodercli' });
+    // Entry state is ready + idle so the pre-flight guard passes; the first
+    // delivery fences cliReady=false (production behavior in
+    // deliverPassthroughToExistingSession), which makes the next idle wait /
+    // settle path time out under the shrunk cascade timing.
+    const ds = makeLiveSession('qodercli', { cliReady: true, lastScreenStatus: 'idle' });
+    registerDaemonSession(ds);
+
+    const savedTiming = {
+      idleTimeoutMs: cascadeTiming.idleTimeoutMs,
+      pollMs: cascadeTiming.pollMs,
+      busyGraceMs: cascadeTiming.busyGraceMs,
+    };
+    cascadeTiming.idleTimeoutMs = 40;
+    cascadeTiming.pollMs = 5;
+    cascadeTiming.busyGraceMs = 10;
+    const compactBusyText = translate('card.action.compact_busy', undefined, localeForBot(APP_ID));
+    const sendMock = ds.worker!.send as ReturnType<typeof vi.fn>;
+    try {
+      const handled = await __testOnly_executeThreadSlash(
+        threadSlashContext('om_chat_compact_cascade_timeout', '/compact\n/compact'),
+      );
+      expect(handled).toBe(true);
+
+      // Wait for the detached cascade to reach its terminal decision: either
+      // the buggy path submits the second compact (send count 2) or the fixed
+      // per-item guard emits compact_busy after the first delivery.
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        const replies = JSON.stringify(replySpy.mock.calls);
+        if (sendMock.mock.calls.length >= 2 || replies.includes(compactBusyText)) break;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+
+      // Exactly one compact may be submitted: the first item only. The second
+      // must be re-checked at its actual delivery point on the timeout path.
+      expect(sendMock).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(replySpy.mock.calls)).toContain(compactBusyText);
+    } finally {
+      Object.assign(cascadeTiming, savedTiming);
+    }
   });
 
   it('routes an idle ready qoder session through the real thread entry and fences cliReady', async () => {
