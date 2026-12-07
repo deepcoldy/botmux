@@ -294,11 +294,23 @@ export class TraexModelLoadCache {
     const requestedDeadline = this.now() + timeoutMs;
     const existing = this.inFlight.get(input.cacheKey);
     if (existing) {
-      if (background) existing.background = true;
-      if (requestedDeadline > existing.deadlineMs) {
-        this.armFlightDeadline(existing, requestedDeadline);
+      // An aborted flight's helper is already terminally signaled; its
+      // settlement callback may not have removed the map entry yet (the abort
+      // and the next read can be dispatched in the same IPC batch). Joining
+      // it would attach this fresh request to a dying reader and resolve it
+      // with a misleading abort failure instead of starting a new read. Drop
+      // the stale entry and start a fresh flight. The old flight's
+      // settleFlight still resolves its own waiters, and its identity check
+      // prevents it from deleting the new entry.
+      if (existing.abort.signal.aborted) {
+        this.inFlight.delete(input.cacheKey);
+      } else {
+        if (background) existing.background = true;
+        if (requestedDeadline > existing.deadlineMs) {
+          this.armFlightDeadline(existing, requestedDeadline);
+        }
+        return existing;
       }
-      return existing;
     }
 
     const abort = new AbortController();

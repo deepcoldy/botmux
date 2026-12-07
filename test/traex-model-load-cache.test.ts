@@ -253,6 +253,34 @@ describe('TraexModelLoadCache', () => {
     gate2.resolve(null);
   });
 
+  it('starts a fresh read when a new request joins a flight whose helper was already aborted', async () => {
+    // Generation rotation can deliver the old request's abort and the new
+    // request's read in the same IPC batch: the last waiter leaves and aborts
+    // the shared helper, but the aborted reader's settlement has not drained
+    // yet, so the flight is still in the in-flight map. The new request must
+    // not join the dying flight and inherit an abort failure.
+    const gate1 = deferred<TraexModelLoadSnapshot | null>();
+    const gate2 = deferred<TraexModelLoadSnapshot | null>();
+    let call = 0;
+    const reader = vi.fn(() => (++call === 1 ? gate1.promise : gate2.promise));
+    const cache = new TraexModelLoadCache({ reader });
+    caches.push(cache);
+
+    const ac1 = new AbortController();
+    const w1 = cache.read({ cacheKey: 'cancel-join', purpose: 'load', timeoutMs: 20_000, cliBin: '/bin/traex', signal: ac1.signal });
+    ac1.abort();
+    await expect(w1).resolves.toMatchObject({ source: 'unavailable', unavailableReason: 'aborted' });
+
+    const w2 = cache.read({ cacheKey: 'cancel-join', purpose: 'load', timeoutMs: 20_000, cliBin: '/bin/traex' });
+    expect(reader).toHaveBeenCalledTimes(2);
+
+    gate1.resolve(null);
+    gate2.resolve(makeSnapshot(55));
+    const r2 = await w2;
+    expect(r2.source).toBe('live');
+    expect(r2.snapshot?.loads.get('gpt-6.1-sol')).toBe(55);
+  });
+
   it('never caches empty or failed snapshots and evicts LRU entries above maxEntries', async () => {
     const reader = vi.fn(async ({ cwd }) => {
       if (cwd === '/empty') return { loads: new Map(), reasoningEfforts: new Map(), catalogModels: new Set<string>() };
@@ -481,6 +509,7 @@ describe('Worker <-> Host TraeX model load cache IPC boundary', () => {
     });
     const cache = new TraexModelLoadCache({ reader });
     caches.push(cache);
+    const readSpy = vi.spyOn(cache, 'read');
 
     // Ineligible adopt worker gets immediate unavailable without invoking reader.
     const adoptHost = hostEndpoint({ cache, sessionId: 'adopt-1', adoptMode: true });
@@ -519,6 +548,8 @@ describe('Worker <-> Host TraeX model load cache IPC boundary', () => {
     const first = current(999_999, scope.lastInitConfig, 'catalog');
     expect(reader).toHaveBeenCalledOnce();
     expect(signals[0]!.aborted).toBe(false);
+    // The host clamps the worker-supplied timeout into the supported range.
+    expect(readSpy.mock.calls[0]?.[0]?.timeoutMs).toBe(TRAEX_AUTO_MODEL_MAX_PREFLIGHT_TIMEOUT_MS);
 
     // Rotating generation aborts the first request via IPC.
     scope.cliSpawnGeneration = 2;
@@ -530,6 +561,10 @@ describe('Worker <-> Host TraeX model load cache IPC boundary', () => {
     expect(signals[0]!.aborted).toBe(true);
     gate.resolve(null);
     await second;
+
+    // Lower bound: a sub-100ms worker timeout is clamped up to MIN.
+    await liveHost.handle({ type: 'traex_model_load_read', requestId: 'r-low', purpose: 'catalog', timeoutMs: 1 });
+    expect(readSpy.mock.calls.at(-1)?.[0]?.timeoutMs).toBe(TRAEX_AUTO_MODEL_MIN_PREFLIGHT_TIMEOUT_MS);
   });
 
   it('isolates host cache across different envFingerprints / bot envs and enforces worker safety timeout when host stalls', async () => {
