@@ -300,18 +300,25 @@ describe('TraeX auto-model current-turn continuation real Worker and PTY', () =>
     }
   }, 90_000);
 
-  it('model access restrictions continue through the ordered pool without replaying the original input', async () => {
-    const f = await fixture(true, 'ordered', false, undefined, false, undefined, false,
-      undefined, 0, 0, false, false, { code: 'other', message: 'Model access temporarily restricted.', trigger: 'capacity' });
-    f.child.send({ type: 'message', content: 'original restricted task', turnId: 'om_access' } satisfies DaemonToWorker);
-    await f.wait(() => f.messages.some(message => message.type === 'turn_terminal' && message.turnId === 'om_access' && message.status === 'completed'), 'restriction recovery complete');
+  it.each([
+    { message: 'Model access temporarily restricted.', effort: undefined, withContract: false, exhaustLast: false },
+    { message: 'The model is experiencing high traffic, please try again later (3004)', effort: 'high' as const, withContract: false, exhaustLast: false },
+    { message: 'The model is experiencing high traffic, please try again later (3004)', effort: 'high' as const, withContract: true, exhaustLast: false },
+    { message: 'The model is experiencing high traffic, please try again later (3004)', effort: 'high' as const, withContract: true, exhaustLast: true },
+  ])('native refusal continues through the ordered pool without replaying input: $message (contract=$withContract, exhausted=$exhaustLast)', async ({ message, effort, withContract, exhaustLast }) => {
+    const f = await fixture(true, 'ordered', false, undefined, false, undefined, withContract,
+      undefined, 0, 0, false, false, { code: 'other', message, trigger: 'capacity', effort, exhaustLast },
+      undefined, undefined, false, false, withContract);
+    f.sendInput('original restricted task', 'om_access');
+    await f.wait(() => f.messages.some(message => message.type === 'turn_terminal' && message.turnId === 'om_access' && message.status === (exhaustLast ? 'failed' : 'completed')), 'restriction recovery complete');
     expect(rows(f.launches).map(row => row.model)).toEqual(['core', 'backup', 'last']);
     expect(rows(f.launches).slice(1).every(row => row.args.includes(f.nativeId))).toBe(true);
+    if (effort) expect(rows(f.launches).every(row => row.args.includes('model_reasoning_effort="high"'))).toBe(true);
     expect(rows(f.submissions).filter(row => row.text.startsWith('original restricted task'))).toHaveLength(1);
     expect(f.messages.filter(message => message.type === 'turn_terminal' && message.turnId === 'om_access')).toHaveLength(1);
     // Initial/replacement catalogs (3) plus the two access-recovery reads.
-    expect(rows(f.rpcRequests).filter(row => row.method === 'model/list')).toHaveLength(5);
-    expect(f.messages.filter(message => message.type === 'active_runtime' && message.traexAutoModelRuntime?.modelAccessRecovery?.blockedModels.length === 2).length).toBeGreaterThan(0);
+    expect(rows(f.rpcRequests).filter(row => row.method === 'model/list')).toHaveLength(exhaustLast ? 6 : 5);
+    expect(f.messages.filter(message => message.type === 'active_runtime' && message.traexAutoModelRuntime?.modelAccessRecovery?.blockedModels.length === (exhaustLast ? 3 : 2)).length).toBeGreaterThan(0);
   }, 45_000);
 
   it.each([0, 400])('model access restrictions also skip confirmed quota failures during the same capacity search (receipt delay %sms)', async receiptDelayMs => {
