@@ -923,6 +923,21 @@ describe('interactive selection preserves queue boundaries', () => {
     expect(pending.map((x: any) => x.turnId)).toEqual(['om_held_bot', 'board:app:hint-1', 'om_steer']);
   });
 
+  it('fails closed on a steeredBot-marked hint-shaped item before a human candidate', () => {
+    // Human-candidate control for the P2-1 predicate: without the
+    // `!item.steeredBotInput` exclusion the marker item is skipped as a
+    // transparent hint and the human is wrongly promoted across it (the
+    // steered-candidate case above is backstopped by the crossed-hint guard).
+    const h = harness();
+    const [schedule, human] = h.pendingMessages;
+    const anomalousHint = {
+      turnId: 'board:app:hint-1', content: 'decision-board hint', steeredBotInput: true as const,
+    };
+    const pending = [schedule, anomalousHint, human];
+    expect(promoteInteractiveInputPastSchedules(pending, () => true)).toBe(false);
+    expect(pending.map((x: any) => x.turnId)).toEqual(['schedule:tick', 'board:app:hint-1', 'human-question']);
+  });
+
   it('does not let a bot @steer candidate cross a transparent board hint in the prefix', () => {
     const peerBot = { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app', senderType: 'bot' as const };
     const heldBot = {
