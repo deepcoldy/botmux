@@ -310,14 +310,30 @@ type HostFileReadResult =
   | { status: 'invalid'; reason: string };
 
 /**
- * Read a host source file safely: `O_NOFOLLOW | O_NONBLOCK` + `fstatSync` +
- * bounded `readSync` refuses symlinks, FIFOs/devices, directories, and
- * oversized files even under concurrent growth.
+ * Read a trusted host source file safely. Operator-managed dotfiles symlinks are
+ * resolved to their final target first; that final leaf is then opened with
+ * `O_NOFOLLOW | O_NONBLOCK`, checked with `fstatSync`, and read with a hard byte
+ * bound. Symlinks to FIFOs/devices, dangling links, and oversized targets still
+ * fail closed, while a replaced final symlink cannot be followed by open(2).
  */
 function readHostFile(path: string, maxBytes: number): HostFileReadResult {
+  let readPath = resolve(path);
+  try {
+    if (lstatSync(readPath).isSymbolicLink()) {
+      try {
+        readPath = realpathSync(readPath);
+      } catch {
+        return { status: 'invalid', reason: 'is an unresolvable symlink' };
+      }
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { status: 'missing' };
+    throw error;
+  }
+
   let fd: number;
   try {
-    fd = openSync(path, (constants?.O_RDONLY ?? 0) | noFollowFlag() | nonBlockFlag());
+    fd = openSync(readPath, (constants?.O_RDONLY ?? 0) | noFollowFlag() | nonBlockFlag());
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') return { status: 'missing' };
@@ -359,11 +375,18 @@ function readHostFile(path: string, maxBytes: number): HostFileReadResult {
   }
 }
 
-function assertPinnedRegularFileOrAbsent(leafPath: string, label: string): Stats | null {
+function assertPinnedRegularFileOrAbsent(
+  leafPath: string,
+  label: string,
+  options: { allowHardLinkForAtomicReplace?: boolean } = {},
+): Stats | null {
   const st = lstatOrNull(leafPath);
   if (!st) return null;
   if (st.isSymbolicLink() || !st.isFile()) {
     throw new Error(`${label} is not a regular file`);
+  }
+  if (!options.allowHardLinkForAtomicReplace && st.nlink !== 1) {
+    throw new Error(`${label} must not be a hard link`);
   }
   if (process.platform !== 'win32' && process.getuid && st.uid !== process.getuid()) {
     throw new Error(`${label} is not owned by the current user`);
@@ -471,7 +494,9 @@ function syncAtomcodeAuth(
         } else if (code === 'EACCES') {
           // Unreadable regular file (e.g. sandboxed agent ran `chmod 000 auth.toml`):
           // verify it is not a symlink/non-regular file via lstatSync, then atomically replace it.
-          assertPinnedRegularFileOrAbsent(authDstPinned, 'per-bot AtomCode auth');
+          assertPinnedRegularFileOrAbsent(authDstPinned, 'per-bot AtomCode auth', {
+            allowHardLinkForAtomicReplace: true,
+          });
           forceReplace = true;
           fd = undefined;
         } else {

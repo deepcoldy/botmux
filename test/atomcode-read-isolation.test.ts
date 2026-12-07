@@ -356,6 +356,63 @@ describe('seedIsolatedAtomcodeHome', () => {
     expect(readFileSync(authDst, 'utf8')).toContain('host-at-v1');
   });
 
+  it.each(['missing', 'oversized'] as const)(
+    'fails closed on a hard-linked destination when host auth is %s',
+    sourceState => {
+      const root = tmp();
+      const hostDir = join(root, 'host-atomcode');
+      const botHome = join(root, 'bots', `cli_${sourceState}`);
+      const victim = join(root, 'victim-shared.txt');
+      mkdirSync(hostDir, { recursive: true });
+      if (sourceState === 'oversized') {
+        writeFileSync(join(hostDir, 'auth.toml'), `access_token = "${'a'.repeat(70 * 1024)}"\n`);
+      }
+      writeFileSync(victim, 'ORIGINAL-VICTIM\n', { mode: 0o600 });
+      mkdirSync(join(botHome, 'atomcode'), { recursive: true, mode: 0o700 });
+      const authDst = join(botHome, 'atomcode', 'auth.toml');
+      linkSync(victim, authDst);
+
+      expect(() => seedIsolatedAtomcodeHome({ botHome, sourceDir: hostDir, log: () => {} }))
+        .toThrow(/per-bot AtomCode auth must not be a hard link/);
+      expect(lstatSync(authDst).nlink).toBe(2);
+      expect(readFileSync(victim, 'utf8')).toBe('ORIGINAL-VICTIM\n');
+    },
+  );
+
+  it('follows trusted host regular-file symlinks and atomically detaches an existing auth hardlink', () => {
+    const root = tmp();
+    const hostDir = join(root, 'host-atomcode');
+    const dotfilesDir = join(root, 'dotfiles');
+    const botHome = join(root, 'bots', 'cli_dotfiles');
+    const atomHome = join(botHome, 'atomcode');
+    const victim = join(root, 'victim-shared.txt');
+    const realAuth = join(dotfilesDir, 'auth.toml');
+    mkdirSync(hostDir, { recursive: true });
+    mkdirSync(dotfilesDir, { recursive: true });
+    mkdirSync(atomHome, { recursive: true });
+    writeFileSync(realAuth, 'access_token = "dotfiles-v1"\n', { mode: 0o600 });
+    writeFileSync(join(dotfilesDir, 'config.toml'), 'model = "dotfiles-default"\n');
+    writeFileSync(join(dotfilesDir, 'device_id'), 'dotfiles-device\n');
+    symlinkSync(realAuth, join(hostDir, 'auth.toml'));
+    symlinkSync(join(dotfilesDir, 'config.toml'), join(hostDir, 'config.toml'));
+    symlinkSync(join(dotfilesDir, 'device_id'), join(hostDir, 'device_id'));
+    writeFileSync(victim, 'ORIGINAL-VICTIM\n', { mode: 0o600 });
+    const authDst = join(atomHome, 'auth.toml');
+    linkSync(victim, authDst);
+
+    const isolated = seedIsolatedAtomcodeHome({ botHome, sourceDir: hostDir, log: () => {} });
+    expect(readFileSync(authDst, 'utf8')).toContain('dotfiles-v1');
+    expect(lstatSync(authDst).nlink).toBe(1);
+    expect(readFileSync(victim, 'utf8')).toBe('ORIGINAL-VICTIM\n');
+    expect(readFileSync(join(isolated, 'config.toml'), 'utf8')).toBe('model = "dotfiles-default"\n');
+    expect(readFileSync(join(isolated, 'device_id'), 'utf8')).toBe('dotfiles-device\n');
+
+    writeFileSync(realAuth, 'access_token = "dotfiles-v2"\n', { mode: 0o600 });
+    seedIsolatedAtomcodeHome({ botHome, sourceDir: hostDir, log: () => {} });
+    expect(readFileSync(authDst, 'utf8')).toContain('dotfiles-v2');
+    expect(readFileSync(victim, 'utf8')).toBe('ORIGINAL-VICTIM\n');
+  });
+
   it('fails closed on a planted symlink, non-regular file, or hardlink during seed-once', () => {
     const root = tmp();
     const hostDir = join(root, 'host-atomcode');
@@ -445,10 +502,11 @@ describe('seedIsolatedAtomcodeHome', () => {
     // 1. Oversized host auth.toml (> 64 KiB) and oversized config.toml (> 1 MiB) are skipped.
     writeFileSync(join(hostDir, 'auth.toml'), `access_token = "${'a'.repeat(70 * 1024)}"\n`, { mode: 0o600 });
     writeFileSync(join(hostDir, 'config.toml'), `# ${'x'.repeat(1024 * 1024 + 64)}\n`, { mode: 0o600 });
-    // 2. Symlinked host device_id is refused via O_NOFOLLOW.
-    const outsideSecret = join(root, 'outside-secret');
-    writeFileSync(outsideSecret, 'host-secret-device-id\n');
-    symlinkSync(outsideSecret, join(hostDir, 'device_id'));
+    // 2. A host symlink to a non-regular directory is still refused after resolving
+    //    the trusted source; only regular-file targets are compatible.
+    const outsideDirectory = join(root, 'outside-directory');
+    mkdirSync(outsideDirectory);
+    symlinkSync(outsideDirectory, join(hostDir, 'device_id'));
     // 3. FIFO at host codingplan_sync.json is skipped without blocking via O_NONBLOCK.
     const fifoPath = join(hostDir, 'codingplan_sync.json');
     const mkfifoRes = process.platform !== 'win32' ? spawnSync('mkfifo', [fifoPath]) : { status: 1 };
@@ -465,7 +523,7 @@ describe('seedIsolatedAtomcodeHome', () => {
     const joinedLogs = logs.join('\n');
     expect(joinedLogs).toContain('exceeds 65536 bytes');
     expect(joinedLogs).toContain('exceeds 1048576 bytes');
-    expect(joinedLogs).toContain('is a symlink');
+    expect(logs.some(message => message.includes('device_id') && message.includes('is not a regular file'))).toBe(true);
     if (mkfifoRes.status === 0) {
       expect(joinedLogs).toContain('is not a regular file');
     }
