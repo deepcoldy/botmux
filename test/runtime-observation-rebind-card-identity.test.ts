@@ -188,4 +188,78 @@ describe('same-process runtime observation rebind and post-restart card model id
     };
     expect(withCardRuntimeIdentity(reattachDs, { context: null, tokens: null }, 'antigravity').model).toBe('Claude Opus 5.5 (High)');
   });
+
+  it('keeps the observation sequence watermark continuous on the continued live runtime across reordering', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-runtime-obs-watermark-'));
+    const appId = 'cli_obs_watermark';
+    const store = new SessionContractStore(dir, appId);
+    try {
+      const ref = { appId, sessionId: 'sess-watermark-1' };
+      const ds = {
+        larkAppId: appId,
+        chatId: 'oc_watermark',
+        session: { sessionId: ref.sessionId, larkAppId: appId, status: 'active' },
+        cliReadyGeneration: 0,
+      } as DaemonSession;
+      const controller = new SessionController(ds, store);
+      const worker = controller.bindWorker(1).worker;
+      const scope = new WorkerSessionEventScope(ref, worker);
+      const metadata = loadWorkerFunction<(message: any) => any>('sessionEventMetadata', {
+        workerSessionEventScope: scope,
+        isStructuredNoticeProtocolMessage: () => false,
+      });
+
+      // Launcher binding R1 with a settled turn captured in the observer ALS.
+      const launcher = scope.beginRuntime(undefined, 'physical-cli-wm');
+      const launcherRuntime = controller.reserveBinding(launcher.bindingId, worker);
+      controller.bindRuntime(launcher.bindingId, worker, {
+        backend: 'tmux', physicalId: '100:launcher', nativeSessionId: 'native-wm', proof: 'process_start',
+      });
+      scope.assign(launcher.bindingId, launcherRuntime);
+      const settledTurn = controller.admitInput('om_wm_turn_1', 1);
+      store.bindQueuedExecution(ref, settledTurn, launcherRuntime);
+      store.apply(ref, {
+        type: 'execution_terminal', execution: settledTurn, runtime: launcherRuntime,
+        status: 'succeeded', evidence: 'native_terminal',
+      });
+      scope.noteAdmission({ ref: settledTurn, runtime: launcherRuntime, phase: 'succeeded' });
+
+      // Same-process rebind B2: the predecessor-window wire is minted while B2
+      // is still unassigned on the worker, before the daemon commits R2 with
+      // the continuation chain and the worker assigns B2 to it.
+      const rebind = scope.beginRuntime(undefined, launcher.physicalId);
+      const latePredecessorWire = scope.run(launcher, () => metadata({
+        type: 'active_runtime', model: 'Old Launcher Model', reasoningEffort: null,
+      }), settledTurn);
+      expect(latePredecessorWire.sessionContract.scope.runtime).toEqual(launcherRuntime);
+
+      const liveRuntime = controller.reserveBinding(rebind.bindingId, worker);
+      controller.bindRuntime(rebind.bindingId, worker, {
+        backend: 'tmux', physicalId: '200:real-cli', nativeSessionId: 'native-wm', proof: 'process_start',
+      }, undefined, launcher.bindingId);
+      scope.assign(rebind.bindingId, liveRuntime);
+
+      // A newer direct live-runtime wire is ingested first (deferred/replayed
+      // ordering); its sequence advances the watermark on the live runtime R2.
+      const newerLiveWire = scope.run(rebind, () => metadata({
+        type: 'active_runtime', model: 'New Live Model', reasoningEffort: null,
+      }));
+      expect(newerLiveWire.sessionContract.scope.runtime).toEqual(liveRuntime);
+      expect(controller.ingest(newerLiveWire, worker)).toMatchObject({ kind: 'current' });
+
+      // The older predecessor-window wire is remapped onto R2 and must be
+      // fenced by R2's watermark. Keying the watermark on R1 would admit it
+      // and let the stale observation reach the pool handler and clobber state.
+      expect(controller.ingest(latePredecessorWire, worker)).toMatchObject({
+        kind: 'reject', reason: 'stale_observation_sequence',
+      });
+      // Duplicate delivery of the same wire is fenced by the same watermark.
+      expect(controller.ingest(latePredecessorWire, worker)).toMatchObject({
+        kind: 'reject', reason: 'stale_observation_sequence',
+      });
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
