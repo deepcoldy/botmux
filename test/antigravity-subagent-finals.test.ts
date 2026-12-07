@@ -164,7 +164,11 @@ describe('Antigravity subagent final delivery', () => {
     expect(superseded.map(e => `${e.kind}:${e.text}`)).toEqual(['cot:', 'turn_aborted:', 'user:Next question']);
     expect(superseded[0]).toMatchObject({ assistantMessage: 'Waiting for reviews', antigravityBackgroundProgress: true });
     expect(superseded[1]).toMatchObject({ kind: 'turn_aborted', terminalErrorCode: 'antigravity_turn_superseded' });
-    expect(state).toEqual({});
+    // The superseding explicit input opens a new turn whose logical step floor
+    // is recorded (the drain helper injects step_index; this record is step 6
+    // after launch's five records and the ignored SYSTEM user input). All old
+    // pending-subagent/wait state is reset; only the new input floor remains.
+    expect(state).toEqual({ currentUserInputStep: 6 });
   });
 
   it.each([true, false])('supersedes a managed pending-task turn cleanly without failure notice (hasProvisionalFinal=%s)', hasProvisionalFinal => {

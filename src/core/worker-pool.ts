@@ -31146,7 +31146,23 @@ function setupWorkerHandlers(
           }
         }
         reconcileFoldedOrSteeredStartingCard(msg.turnId, msg.dispatchAttempt, { requireNotCapturing: true });
-        publishWaitingStateChange(ds);
+        // The consumption fact refreshes the waiting projection (Dashboard /
+        // waiting-aware renders). Do NOT run the full streaming-card repaint
+        // here: it rebuilds the card with the host's lastScreenStatus (often
+        // still 'idle' before the host's first working frame) and schedules a
+        // status patch that overrides the 'working' reconcile above, regressing
+        // the folded/steered follow-up card to idle (post-terminal-status-settle
+        // guards). The reconcile patch and subsequent screen edges own card
+        // status; the waiting patch carries the queue-state change.
+        // The consumption fact refreshes the waiting projection (Dashboard /
+        // waiting-aware renders). Do NOT run the full streaming-card repaint
+        // here: it rebuilds the card with the host's lastScreenStatus (often
+        // still 'idle' before the host's first working frame) and schedules a
+        // status patch that overrides the 'working' reconcile above, regressing
+        // the folded/steered follow-up card to idle (post-terminal-status-settle
+        // guards). The reconcile patch and subsequent screen edges own card
+        // status; the waiting patch carries the queue-state change.
+        publishWaitingPatch(ds);
         try {
           cb.onNativeInputConsumed?.(ds, msg, { workerGeneration });
         } catch (err) {
