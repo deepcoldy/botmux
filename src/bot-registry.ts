@@ -2438,6 +2438,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   replyFooterEnabled?: boolean;
   replyFooterBrand?: boolean;
   replyFooterModel?: boolean;
+  /** Show selected/last-execution qualifiers beside reasoning effort. Default on; display only. */
+  replyFooterEffortSource?: boolean;
   replyFooterUsage?: boolean;
   replyFooterRecipients?: boolean;
   replyFooterVoice?: boolean;

@@ -3176,6 +3176,7 @@ function scheduleLocalCliOpenReadinessPatch(ds: DaemonSession): void {
     resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
     undefined,
     ds.session.streamMoreActionsPinned === true,
+    getBot(ds.larkAppId).config,
   );
   scheduleCardPatch(ds, cardJson, undefined, { visibleStatus: status });
 }
@@ -3239,6 +3240,7 @@ export function scheduleActiveRuntimePatch(ds: DaemonSession): boolean {
     resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
     undefined,
     ds.session.streamMoreActionsPinned === true,
+    getBot(ds.larkAppId).config,
   );
   return scheduleCardPatch(ds, cardJson, undefined, { visibleStatus: status });
 }
@@ -3803,6 +3805,7 @@ function scheduleCodexServiceTierPatch(ds: DaemonSession): void {
     resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
     undefined,
     ds.session.streamMoreActionsPinned === true,
+    getBot(ds.larkAppId).config,
   );
   scheduleCardPatch(ds, cardJson, undefined, { visibleStatus: status });
 }
@@ -3926,6 +3929,7 @@ export function refreshStreamingCardUsage(
     resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
     undefined,
     ds.session.streamMoreActionsPinned === true,
+    getBot(ds.larkAppId).config,
   );
   // A caller waiting for delivery does not make this a status correction: like
   // every repaint here it may show work again, so the post-terminal idle receipt
@@ -4025,6 +4029,9 @@ export function scheduleRiffAccessUrlPatch(ds: DaemonSession): void {
     ds.keysPanelOpen === true,
     codexAppStopCardTarget(ds),
     resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+    undefined,
+    undefined,
+    getBot(ds.larkAppId).config,
   );
   scheduleCardPatch(ds, cardJson, undefined, { visibleStatus: status });
 }
@@ -4065,6 +4072,7 @@ function scheduleRemoteCardRefresh(ds: DaemonSession): void {
     resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
     undefined,
     ds.session.streamMoreActionsPinned === true,
+    getBot(ds.larkAppId).config,
   );
   scheduleCardPatch(ds, cardJson, undefined, { visibleStatus: status });
 }
@@ -6646,6 +6654,7 @@ function scheduleUsageLimitCardPatch(ds: DaemonSession): void {
     resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
     undefined,
     ds.session.streamMoreActionsPinned === true,
+    getBot(ds.larkAppId).config,
   );
   scheduleCardPatch(ds, cardJson, undefined, { visibleStatus: 'limited' });
 }
@@ -9586,6 +9595,7 @@ function reconcilePostedStartingCard(
     resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
     undefined,
     ds.session.streamMoreActionsPinned === true,
+    getBot(ds.larkAppId).config,
   );
   scheduleCardPatch(ds, cardJson, turnId, {
     visibleStatus: status,
@@ -10137,6 +10147,7 @@ async function postTurnStartingStatusCard(
     resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
     undefined,
     ds.session.streamMoreActionsPinned === true,
+    getBot(ds.larkAppId).config,
   );
   const bodyHash = hashStreamingCardBody(cardJson);
 
@@ -10373,6 +10384,7 @@ export async function postFreshStreamingCard(
     resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
     undefined,
     ds.session.streamMoreActionsPinned === true,
+    getBot(ds.larkAppId).config,
   );
   const bodyHash = hashStreamingCardBody(cardJson);
   const statusRevisionAtPost = ds.streamCardStatusRevision ?? 0;
@@ -17553,6 +17565,7 @@ export function buildStreamingCardJson(ds: DaemonSession, status?: StreamStatus)
     resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
     ds.cliStartupFailureReason,
     ds.session.streamMoreActionsPinned === true,
+    getBot(ds.larkAppId).config,
   );
 }
 
@@ -31856,6 +31869,7 @@ function setupWorkerHandlers(
               resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
               undefined,
               ds.session.streamMoreActionsPinned === true,
+              getBot(ds.larkAppId).config,
             );
             if (!ownsLifecycleMutation() || !ownsRestoredCard() || !ownsRestoredWrite()) break;
             await updateMessage(restoredAppId, restoredCardId, streamCardJson, { beforeWrite: () => {
@@ -32083,6 +32097,7 @@ function setupWorkerHandlers(
             resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
             undefined,
             ds.session.streamMoreActionsPinned === true,
+            getBot(ds.larkAppId).config,
           );
           bodyHash = hashStreamingCardBody(streamCardJson);
           if (!ownsLifecycleMutation() || !stillOwnsFreshReadyPost()) {
@@ -33951,6 +33966,7 @@ function setupWorkerHandlers(
             resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
             undefined,
             ds.session.streamMoreActionsPinned === true,
+            getBot(ds.larkAppId).config,
           );
           const bodyHash = hashStreamingCardBody(cardJson);
           // Mark POST in-flight via CARD_POSTING_SENTINEL so subsequent
@@ -34168,6 +34184,7 @@ function setupWorkerHandlers(
             resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
             undefined,
             ds.session.streamMoreActionsPinned === true,
+            getBot(ds.larkAppId).config,
           );
           const patchTurnId = (startingCardRecovered || startingExitRetry) && ds.currentTurnId && msg.turnId !== ds.currentTurnId
             ? ds.currentTurnId
@@ -34476,6 +34493,7 @@ function setupWorkerHandlers(
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
           undefined,
           ds.session.streamMoreActionsPinned === true,
+          getBot(ds.larkAppId).config,
         );
         scheduleCardPatch(ds, cardJson, msg.turnId, { visibleStatus: ds.lastScreenStatus });
         break;
@@ -34831,6 +34849,82 @@ function setupWorkerHandlers(
         break;
       }
 
+      case 'cli_frozen': {
+        logger.warn(`[${t}] ${sessionCliDisplayName(ds, botCfg)} reported cli_frozen `
+          + `(reason=${msg.reason}, screenRevision=${msg.screenRevision})`);
+        if (ds.session.status !== 'active' || ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
+        if (isSharedAdoptSession(ds) || ds.adoptedFrom || ds.initConfig?.adoptMode
+          || isRemoteBackendSession(ds) || isSessionTransferring(ds) || hasProtectedSessionMutationOwnership(ds)) {
+          const noticeKey = isSharedAdoptSession(ds) || ds.adoptedFrom || ds.initConfig?.adoptMode
+            ? 'worker.cli_frozen_adopt_notice'
+            : isRemoteBackendSession(ds)
+              ? 'worker.cli_frozen_remote_notice'
+              : isSessionTransferring(ds)
+                ? 'worker.cli_frozen_transfer_notice'
+                : 'worker.cli_frozen_protected_notice';
+          try {
+            await scopedReply(tr(noticeKey, {}, loc), 'text', msg.turnId);
+          } catch (err) {
+            logger.warn(`[${t}] Failed to deliver cli_frozen notice: ${String(err)}`);
+          }
+          break;
+        }
+        if (isSessionRestartInFlight(ds)) {
+          logger.info(`[${t}] Ignored cli_frozen while a restart is in flight`);
+          break;
+        }
+        if (msg.autoRestartEligible !== true) {
+          // Silence alone cannot prove that a CLI's event loop is dead. Without
+          // structured/adapter turn evidence, recover through the operator
+          // rather than killing a possibly healthy long-running turn.
+          try {
+            await scopedReply(tr('worker.cli_frozen_unconfirmed_notice', {}, loc), 'text', msg.turnId);
+          } catch (err) {
+            logger.warn(`[${t}] Failed to deliver unconfirmed frozen notice: ${String(err)}`);
+          }
+          break;
+        }
+        // Frozen restarts share the crash-loop budget with cli_exit restarts
+        // (restartCounts + decideAutoRestart). One frozen evidence generation
+        // takes roughly a minute (two bounded fallback windows plus the
+        // post-write quiet bound), so the policy's default 60s rolling window
+        // would never accumulate across generations; use a 10-minute window
+        // with the same max-3 budget. Exhaustion stops auto-recovery and tells
+        // the user to restart manually; the operator /restart path is ungated.
+        const frozenRestartKey = ds.session.sessionId;
+        const frozenBudget = decideAutoRestart({
+          prev: restartCounts.get(frozenRestartKey),
+          now: Date.now(),
+          code: null,
+          windowMs: 10 * 60_000,
+          defaultMax: 3,
+        });
+        restartCounts.set(frozenRestartKey, frozenBudget.next);
+        if (!frozenBudget.shouldRestart) {
+          logger.warn(`[${t}] Frozen CLI auto-restart budget exhausted (reason=${frozenBudget.reason}, `
+            + `count=${frozenBudget.next.count}); not restarting`);
+          try {
+            await scopedReply(
+              tr('worker.cli_frozen_restart_budget_stopped', { count: frozenBudget.next.count }, loc),
+              'text', msg.turnId,
+            );
+          } catch (err) {
+            logger.warn(`[${t}] Failed to deliver cli_frozen budget notice: ${String(err)}`);
+          }
+          break;
+        }
+        logger.info(`[${t}] Auto-restarting frozen ${sessionCliDisplayName(ds, botCfg)}...`);
+        requestSessionRestart(ds, {
+          source: 'cli_crash',
+          notify: status => {
+            if (status === 'failed' || status === 'timed_out') {
+              logger.warn(`[${t}] Frozen CLI auto-restart ${status}`);
+            }
+          },
+        });
+        break;
+      }
+
       case 'claude_exit': {
         // CLI-generation authority must not outlive the concrete worker/CLI
         // pair that issued it. A delayed message from a replaced Node worker
@@ -35057,6 +35151,9 @@ function setupWorkerHandlers(
               ds.keysPanelOpen === true,
               codexAppStopCardTarget(ds),
               resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+              undefined,
+              undefined,
+              getBot(ds.larkAppId).config,
             );
             scheduleCardPatch(ds, frozenCard, undefined, { visibleStatus: 'idle' });
           }
@@ -35271,6 +35368,9 @@ function setupWorkerHandlers(
               ds.keysPanelOpen === true,
               codexAppStopCardTarget(ds),
               resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+              undefined,
+              undefined,
+              getBot(ds.larkAppId).config,
             );
             scheduleCardPatch(ds, frozenCard, undefined, { visibleStatus: 'idle' });
           }

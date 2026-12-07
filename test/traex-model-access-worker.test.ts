@@ -115,6 +115,40 @@ describe('model access recovery Worker boundary', () => {
     expect(f.scope.currentTraexLoadSnapshot).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { label: 'configured 20s timeout on 3004', preflightTimeoutMs: 20_000, errorCode: TRAEX_CAPACITY_ERROR_CODE, expected: 20_000 },
+    { label: 'configured 20s timeout on access refusal', preflightTimeoutMs: 20_000, errorCode: TRAEX_MODEL_ACCESS_ERROR_CODE, expected: 20_000 },
+    { label: 'default 8s timeout when unset', preflightTimeoutMs: undefined, errorCode: TRAEX_CAPACITY_ERROR_CODE, expected: TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS },
+  ])('forwards $label when reading catalog during refusal recovery', ({ preflightTimeoutMs, errorCode, expected }) => {
+    const controller = new TraexAutoModelController({
+      enabled: true, models, queueTimeoutMs: 5000,
+      ...(preflightTimeoutMs !== undefined ? { preflightTimeoutMs } : {}),
+    });
+    controller.beginTurn('turn');
+    const f = fixture({ traexAutoModelController: controller });
+    f.turn.terminalErrorCode = errorCode;
+    expect(f.recover(f.turn)).toBe(true);
+    expect(f.scope.currentTraexLoadSnapshot).toHaveBeenCalledExactlyOnceWith(expected);
+  });
+
+  it.each([
+    { label: 'configured 20s timeout', preflightTimeoutMs: 20_000, expected: 20_000 },
+    { label: 'default 8s timeout when unset', preflightTimeoutMs: undefined, expected: TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS },
+  ])('forwards $label when reading catalog during queued load_check', async ({ preflightTimeoutMs, expected }) => {
+    vi.useFakeTimers();
+    const controller = new TraexAutoModelController({
+      enabled: true, models, queueTimeoutMs: 5000,
+      ...(preflightTimeoutMs !== undefined ? { preflightTimeoutMs } : {}),
+    });
+    controller.beginTurn('turn');
+    const f = fixture({ traexAutoModelController: controller });
+    const observe = capacityObserver(f, new Promise(() => {}));
+    observe(queuedScreen);
+    await vi.advanceTimersByTimeAsync(5001);
+    observe(queuedScreen);
+    expect(f.scope.currentTraexLoadSnapshot).toHaveBeenCalledExactlyOnceWith(expected, f.scope.lastInitConfig);
+  });
+
   it('records the confirmed refusal before a pending directory read or process loss', () => {
     const f = fixture(); f.recover(f.turn);
     const persisted = JSON.parse(JSON.stringify(f.controller.runtimeState('native')));

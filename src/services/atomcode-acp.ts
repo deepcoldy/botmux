@@ -94,6 +94,10 @@ export interface AtomcodeAcpSessionOptions {
   onReasoningEffort?: (effort: CodexReasoningEffort | null) => void;
   /** Non-fatal setup diagnostics (for example MCP Gateway config warnings). */
   onWarning?: (warning: string) => void;
+  /** Optional low-level observer invoked for each raw chunk written to the ACP
+   *  subprocess's `stdin.write()`. Intended for diagnostics/tests asserting exact
+   *  write boundaries; zero overhead when omitted. */
+  onStdinWrite?: (chunk: string) => void;
 }
 
 export interface AtomcodeAcpResult {
@@ -188,6 +192,7 @@ interface OpenConnectionOptions {
   onSession?: (sessionId: string) => void;
   onRuntimeState?: (runtime: AtomcodeAcpRuntime, effort: CodexReasoningEffort | null | undefined, force?: boolean) => void;
   onWarning?: (warning: string) => void;
+  onStdinWrite?: (chunk: string) => void;
   onDisconnected?: () => void;
 }
 
@@ -254,6 +259,7 @@ class AtomcodeAcpConnection {
   private readonly pending = new Map<number, PendingRpc>();
   private readonly exited: Promise<void>;
   private readonly onRuntimeState?: (runtime: AtomcodeAcpRuntime, effort: CodexReasoningEffort | null | undefined, force?: boolean) => void;
+  private readonly onStdinWrite?: (chunk: string) => void;
   private readonly onDisconnected?: () => void;
   private readonly earlyConfigUpdates: Json[] = [];
 
@@ -292,6 +298,7 @@ class AtomcodeAcpConnection {
     ];
     this.child = spawnOwnedModelProcess(opts.executable, cliArgs, { cwd: opts.cwd, env });
     this.onRuntimeState = opts.onRuntimeState;
+    this.onStdinWrite = opts.onStdinWrite;
     this.onDisconnected = opts.onDisconnected;
     let markExited!: () => void;
     this.exited = new Promise<void>(resolve => {
@@ -593,22 +600,26 @@ class AtomcodeAcpConnection {
       if (state.aborted) return;
       state.aborted = true;
       turnLifetime.abort(new Error('atomcode_acp_aborted'));
-      if (this.sessionId && this.activeTurn === state && !this.failure && !this.wireClosed) {
+      if (this.sessionId && this.activeTurn === state && !this.failure && !this.wireClosed
+        && !this.child.stdin.destroyed && !this.child.stdin.writableEnded) {
         try {
-          // Unpark any server-initiated permission/form RPC before session/cancel so
-          // AtomCode's inline turn loop does not stay blocked until CANCEL_GRACE_TIMEOUT_MS.
+          // Coalesce all pending interaction-cancel responses and `session/cancel`
+          // into a single `stdin.write` call so AtomCode cannot act on an unparked
+          // interaction before `session/cancel` reaches the pipe.
+          const frames: string[] = [];
           for (const [reqId, reqMethod] of state.incoming) {
             const cancelResult = reqMethod === 'session/request_permission'
               ? { outcome: { outcome: 'cancelled' } }
               : { action: 'cancel' };
-            this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: reqId, result: cancelResult })}\n`);
+            frames.push(`${JSON.stringify({ jsonrpc: '2.0', id: reqId, result: cancelResult })}\n`);
           }
           state.incoming.clear();
-          this.child.stdin.write(`${JSON.stringify({
+          frames.push(`${JSON.stringify({
             jsonrpc: '2.0',
             method: 'session/cancel',
             params: { sessionId: this.sessionId },
           })}\n`);
+          this.writeStdin(frames.join(''));
           // Allow AtomCode to process `session/cancel` and drop `setsid()` bash
           // children before escalating to SIGTERM on the ACP process group.
           cancelTimer = setTimeout(() => this.fail(new Error('atomcode_acp_aborted')), CANCEL_GRACE_TIMEOUT_MS);
@@ -675,9 +686,10 @@ class AtomcodeAcpConnection {
     // cancel immediately so blocked onUserInput handlers unblock without stalling.
     const effectiveGraceful = graceful && !this.activeTurn;
     if (!effectiveGraceful && !cooperativeCancel) {
-      if (this.activeTurn && !this.activeTurn.aborted && this.sessionId && !this.failure && !this.wireClosed) {
+      if (this.activeTurn && !this.activeTurn.aborted && this.sessionId && !this.failure && !this.wireClosed
+        && !this.child.stdin.destroyed && !this.child.stdin.writableEnded) {
         try {
-          this.child.stdin.write(`${JSON.stringify({
+          this.writeStdin(`${JSON.stringify({
             jsonrpc: '2.0',
             method: 'session/cancel',
             params: { sessionId: this.sessionId },
@@ -833,11 +845,18 @@ class AtomcodeAcpConnection {
     if (first) this.onDisconnected?.();
   }
 
+  private writeStdin(chunk: string): void {
+    this.child.stdin.write(chunk);
+    if (this.onStdinWrite) {
+      try { this.onStdinWrite(chunk); } catch { /* non-fatal diagnostic */ }
+    }
+  }
+
   private write(message: Json): void {
     if (this.failure || this.wireClosed || this.lifetime.signal.aborted) {
       throw this.failure ?? new Error('atomcode_acp_closed');
     }
-    this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
+    this.writeStdin(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
   }
 
   private request(
@@ -1313,6 +1332,7 @@ export class AtomcodeAcpSession {
               this.publishRuntimeState(runtime, effort, force === true);
             },
             onWarning: this.opts.onWarning,
+            onStdinWrite: this.opts.onStdinWrite,
             onDisconnected: () => {
               if (opened && this.connection === opened) {
                 // Track background exit cleanup so the next turn awaits lease release.

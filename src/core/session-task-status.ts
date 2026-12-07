@@ -57,6 +57,7 @@ export interface SessionTaskFacts {
   closedAt?: unknown;
   pendingRepo?: unknown;
   tuiPromptActive?: unknown;
+  permissionPromptActive?: unknown;
   agentAttention?: unknown;
   busySinceAt?: unknown;
   lastMessageAt?: unknown;
@@ -240,7 +241,7 @@ export function deriveSessionTaskStatus(input: FactsInput, now: number = Date.no
   if (deliveryBlock && !alreadyProjected) {
     return needsYou('attention', deliveryBlock.reason ?? TASK_BLOCKED_ERROR_CODE, deliveryBlock.at);
   }
-  if (facts.tuiPromptActive) return needsYou('tui_prompt');
+  if (facts.tuiPromptActive || facts.permissionPromptActive) return needsYou('tui_prompt');
   if (facts.pendingRepo) return needsYou('pending_repo');
   if (status === 'limited') return needsYou('limited');
   if (status === 'stalled') return needsYou('stalled');

@@ -2780,20 +2780,47 @@ describe('handleCommand', () => {
       expect(writes).toEqual(['reply']);
       expect(vi.mocked(getMessageDetail).mock.calls.map(([, id]) => id)).toEqual(['msg_001']);
     });
-    it('flat DM parent posts the fork panel flat instead of opening a topic around the /forklist message', async () => {
-      // p2p chat mode: the parent anchor is the DM chatId (oc_) and replying
-      // reply_in_thread to the /forklist command would spawn a brand-new DM
-      // topic just to hold the panel. It must flat-send instead.
+    // A flat DM session's root is the DM chatId (oc_) or, for one opened by a
+    // DM message, that first message (om_): replying to the root would bury
+    // the panel in a topic under the conversation's first message.
+    it.each([CHAT_ID, 'om_dm_first_message'])('flat DM parent with root %s posts the fork panel flat instead of opening a topic', async rootMessageId => {
+      // p2p chat mode: replying reply_in_thread to the /forklist command would
+      // spawn a brand-new DM topic just to hold the panel. It must flat-send instead.
       const ds = makeDaemonSession({
         chatType: 'p2p',
         scope: 'chat',
-        session: makeSession({ chatType: 'p2p', scope: 'chat', rootMessageId: CHAT_ID, forkPanelCardId: 'om_old_panel' }),
+        session: makeSession({ chatType: 'p2p', scope: 'chat', rootMessageId, forkPanelCardId: 'om_old_panel' }),
       });
       const deps = makeDeps();
       deps.activeSessions.set(sessionKey(CHAT_ID, LARK_APP_ID), ds);
       await handleCommand('/forklist', CHAT_ID, makeLarkMessage('/forklist'), deps, LARK_APP_ID);
       expect(writes).toEqual(['send']);
       expect(replyMessage).not.toHaveBeenCalled();
+    });
+    const flatDmParent = () => makeDaemonSession({
+      chatType: 'p2p',
+      scope: 'chat',
+      session: makeSession({ chatType: 'p2p', scope: 'chat', rootMessageId: 'om_dm_first_message', forkPanelCardId: 'om_old_panel' }),
+    });
+    it('flat DM /forklist sent inside a native DM topic answers in that topic', async () => {
+      const ds = flatDmParent();
+      const deps = makeDeps();
+      deps.activeSessions.set(sessionKey(CHAT_ID, LARK_APP_ID), ds);
+      deps.invocationReplyTarget = { mode: 'thread', rootMessageId: 'om_dm_topic_root' };
+      await handleCommand('/forklist', CHAT_ID, makeLarkMessage('/forklist'), deps, LARK_APP_ID);
+      expect(writes).toEqual(['reply']);
+      expect(vi.mocked(replyMessage).mock.calls.map(([, target]) => target)).toEqual(['om_dm_topic_root']);
+      expect(sendMessage).not.toHaveBeenCalled();
+    });
+    it('flat DM /forklist keeps the old panel when its command message is gone', async () => {
+      vi.mocked(getMessageDetail).mockImplementation(async (_app, id) => ({ items: [{ message_id: id, deleted: id === 'msg_001' }] }) as any);
+      const ds = flatDmParent();
+      const deps = makeDeps();
+      deps.activeSessions.set(sessionKey(CHAT_ID, LARK_APP_ID), ds);
+      await handleCommand('/forklist', CHAT_ID, makeLarkMessage('/forklist'), deps, LARK_APP_ID);
+      expect(writes).toEqual([]);
+      expect(deleteMessage).not.toHaveBeenCalled();
+      expect(ds.session.forkPanelCardId).toBe('om_old_panel');
     });
     it.each(['', CHAT_ID])('refuses a thread with invalid source root %s', async root => {
       const ds = parent(); ds.session.rootMessageId = root;
@@ -3562,7 +3589,7 @@ describe('handleCommand', () => {
       expect(deleteMessage).toHaveBeenCalledWith(LARK_APP_ID, 'card-msg-id');
     });
 
-    it('flat DM (p2p chat mode): /fork <task> forks in place without the chat_mode API', async () => {
+    it.each([CHAT_ID, 'om_dm_first_message'])('flat DM (p2p chat mode) with root %s: /fork <task> forks in place without the chat_mode API', async rootMessageId => {
       const ds = makeDaemonSession({
         chatType: 'p2p',
         scope: 'chat',
@@ -3570,7 +3597,7 @@ describe('handleCommand', () => {
         session: makeSession({
           chatType: 'p2p',
           scope: 'chat',
-          rootMessageId: CHAT_ID,
+          rootMessageId,
           ownerOpenId: 'ou_sender',
           cliSessionId: 'cli-parent-1',
         }),
@@ -3578,6 +3605,9 @@ describe('handleCommand', () => {
       // Flat DM sessions are keyed by chatId, not by a topic root.
       const deps = makeDeps();
       deps.activeSessions.set(sessionKey(CHAT_ID, LARK_APP_ID), ds);
+      // The fork panel lists the child it reads back from the store.
+      vi.mocked(sessionStore.getSession).mockImplementation(id => id === 'child-sess-1'
+        ? makeSession({ sessionId: 'child-sess-1', chatType: 'p2p', scope: 'thread', larkThreadId: 'omt_child' }) : undefined);
       const task = '私聊里原地分身';
 
       await handleCommand(
@@ -3602,6 +3632,10 @@ describe('handleCommand', () => {
       ]);
       expect(seedReplies[0][2]).toEqual(expect.stringContaining(task));
       expect(seedReplies[0][4]).toBe(true);
+      // The fork panel goes out flat in the DM, never as a reply into a topic.
+      expect(vi.mocked(replyMessage).mock.calls.filter(([, , , msgType]) => msgType === 'interactive')).toEqual([]);
+      expect(vi.mocked(sendMessage).mock.calls.filter(([, , , msgType]) => msgType === 'interactive')
+        .map(([, chatId]) => chatId)).toEqual([CHAT_ID]);
       expect(forkSession).toHaveBeenCalledWith(
         'sess-001',
         CHAT_ID,
@@ -3619,7 +3653,8 @@ describe('handleCommand', () => {
       expect(seedCallOrder).toBeLessThan(recordCallOrder);
       // The flat parent's chatId anchor is not a message id and must not be
       // handed to getMessageDetail; only the anchor itself is resolved.
-      expect(vi.mocked(getMessageThreadId).mock.calls.map(([, id]) => id)).toEqual(['msg_001']);
+      expect(vi.mocked(getMessageThreadId).mock.calls.map(([, id]) => id))
+        .toEqual(rootMessageId === CHAT_ID ? ['msg_001'] : [rootMessageId, 'msg_001']);
       expect(deps.sessionReply).toHaveBeenCalledWith(
         CHAT_ID,
         expect.stringContaining('omt_child'),

@@ -3381,6 +3381,16 @@ export type WorkerToDaemonBase =
    *  episode's settled cannot release a newer hold within one worker generation. */
   | { type: 'cli_restart_settled'; outcome: 'verified_ready' | 'failed' | 'aborted' | 'superseded'; reason?: string; episode?: number }
   | {
+    type: 'cli_frozen';
+    reason: 'stale_busy_unresponsive';
+    screenRevision: number;
+    /** True only when structured/adapter evidence can distinguish an idle
+     * composer from a live turn. Absence/undefined fails safe to manual recovery. */
+    autoRestartEligible?: boolean;
+    turnId?: string;
+    dispatchAttempt?: number;
+  }
+  | {
     type: 'claude_exit';
     code: number | null;
     signal: string | null;

@@ -38,6 +38,8 @@ describe('deriveSessionTaskStatus', () => {
 
   it('maps each human-blocking fact to its own reason', () => {
     expect(deriveSessionTaskStatus({ status: 'idle', tuiPromptActive: true })).toMatchObject({ kind: 'needs_you', reason: 'tui_prompt' });
+    expect(deriveSessionTaskStatus({ status: 'working', permissionPromptActive: true })).toMatchObject({ kind: 'needs_you', reason: 'tui_prompt' });
+    expect(deriveSessionTaskStatus({ status: 'closed', permissionPromptActive: true }).kind).toBe('closed');
     expect(deriveSessionTaskStatus({ status: 'idle', pendingRepo: true })).toMatchObject({ kind: 'needs_you', reason: 'pending_repo' });
     expect(deriveSessionTaskStatus({ status: 'limited' })).toMatchObject({ kind: 'needs_you', reason: 'limited' });
     expect(deriveSessionTaskStatus({ status: 'stalled' })).toMatchObject({ kind: 'needs_you', reason: 'stalled' });
