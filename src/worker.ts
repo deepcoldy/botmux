@@ -40426,7 +40426,7 @@ function sendToPty(
       if (activeTurnBlocks(next)) {
         log(`Queued message (${pendingMessages.length} pending): "${content.substring(0, 80)}" — waiting for active turn ${activeTurnAuthority.snapshot()?.turnId?.slice(0, 12) ?? '-'}`);
       } else {
-        log(`Writing to PTY: "${content.substring(0, 80)}"`);
+        log(`Flush requested for queued message (${pendingMessages.length} pending): "${content.substring(0, 80)}"`);
       }
     }
     flushPending();  // fire-and-forget async; no-op if already flushing
