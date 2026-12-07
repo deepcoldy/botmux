@@ -16,6 +16,10 @@ export const pluginSupervisorDesiredPath = () => join(pluginSupervisorDir(), 'de
 export const pluginSupervisorResultPath = () => join(pluginSupervisorDir(), 'result.json');
 export const pluginServiceName = (id: string) => `botmux-plugin-${assertValidPluginId(id)}`;
 
+/** Present only in hosts that enforce externalParentEnv at the final spawn
+ * boundary. Legacy hosts omit the whole capabilities field. */
+export const PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE = 'external-env-inheritance-v1';
+
 /** Bun reads BUN_BE_BUN before loading the entry. Remove that bootstrap-only
  * switch before plugin code runs, or nested botmux commands enter Bun's CLI.
  * A preload preserves the script's normal argv and require.main semantics. */
@@ -57,6 +61,7 @@ export interface PluginSupervisorResult {
   revision: string;
   pid: number;
   processStart?: string;
+  capabilities?: string[];
   error?: string;
 }
 
@@ -86,6 +91,8 @@ export function readPluginSupervisorResult(): PluginSupervisorResult | undefined
   const value = JSON.parse(readFileSync(file, 'utf8')) as PluginSupervisorResult;
   if (!value || typeof value.revision !== 'string' || !Number.isSafeInteger(value.pid) || value.pid <= 1
     || (value.processStart !== undefined && typeof value.processStart !== 'string')
+    || (value.capabilities !== undefined
+      && (!Array.isArray(value.capabilities) || value.capabilities.some(item => typeof item !== 'string')))
     || (value.error !== undefined && typeof value.error !== 'string')) {
     throw new Error('plugin_supervisor_invalid_result');
   }

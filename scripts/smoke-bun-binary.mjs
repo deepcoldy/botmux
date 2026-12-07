@@ -417,15 +417,30 @@ try {
   process.kill(secondPid, 'SIGKILL');
   secondPid = await ready(secondPid); // automatic restart repeats the boundary
   cli(['service', 'stop', 'binary-smoke']);
+  // Keep the recognized-JS check above, then exercise the same policy through
+  // an extensionless Bun shebang. PATH is still empty: only the embedded Bun
+  // can run this service, and the preload must preserve argv/require.main.
+  writeFileSync(definitionFile, readFileSync(definitionFile, 'utf8')
+    .replace("script: './service/server.cjs'", "script: './service/run'"));
+  const shebangService = join(plugin, 'dist', 'service', 'run');
+  writeFileSync(shebangService, `#!/usr/bin/env bun\n${readFileSync(join(plugin, 'dist', 'service', 'server.cjs'), 'utf8')}`);
+  chmodSync(shebangService, 0o755);
+  cli(['install', plugin]);
+  writeFileSync(join(home, '.botmux', 'plugins', 'binary-smoke', 'dist', '.env'), 'SYNTH_CWD_FILE_TOKEN=synthetic-cwd\n');
+  cli(['service', 'start', 'binary-smoke']);
+  let thirdPid = await ready(secondPid);
+  process.kill(thirdPid, 'SIGKILL');
+  thirdPid = await ready(thirdPid); // persisted shebang launch repeats the boundary
+  cli(['service', 'stop', 'binary-smoke']);
   cli(['uninstall', 'binary-smoke']);
   await delay(750);
-  if (alive(secondPid) || JSON.parse(readFileSync(pluginState, 'utf8')).procs.length !== 0) {
+  if (alive(secondPid) || alive(thirdPid) || JSON.parse(readFileSync(pluginState, 'utf8')).procs.length !== 0) {
     throw new Error('uninstall left a process or restartable member');
   }
   if ([join(home, '.botmux', 'pm2'), join(home, '.pm2')].some(dir => existsSync(join(dir, 'pm2.pid')))) {
     throw new Error('plugin lifecycle created PM2');
   }
-  console.log('smoke: ✅ plugin service — install/start/HTTP/env-policy/restart/guard/stop/update/uninstall without PM2');
+  console.log('smoke: ✅ plugin service — install/start/HTTP/env-policy/shebang/restart/guard/stop/update/uninstall without PM2');
 
   process.kill(pluginSupervisorPid, 'SIGTERM');
   const shutdownDeadline = Date.now() + 5_000;

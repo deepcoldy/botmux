@@ -36,6 +36,7 @@ import {
 } from './substitute-intent/protocol.js';
 import { PLUGIN_WEBHOOK_TOKEN_ENV } from './webhooks/protocol.js';
 import { loadPluginServiceDefinition, type PluginServiceDefinition } from './runtime.js';
+import { readDirectServiceRuntime } from './service-runtime.js';
 import { changePluginService, readPluginProcesses, shutdownPluginSupervisor, type PluginProcessInfo } from './supervisor-client.js';
 import { ensurePluginServicePreload, pluginServiceName, type PluginServiceSpec } from './supervisor-store.js';
 import { isStandaloneBinary } from '../self-spawn.js';
@@ -266,6 +267,15 @@ export function resolvePluginServiceSpec(
   const javascript = ['.js', '.cjs', '.mjs', '.ts', '.tsx', '.jsx'].includes(extname(script));
   const baseEnv = definitionEnv(record, definition);
   const envInheritance = externalEnvInheritance(definition.pm2.envInheritance);
+  const directRuntime = !javascript && envInheritance === 'system'
+    ? readDirectServiceRuntime(script)
+    : undefined;
+  if (directRuntime?.kind === 'unknown') {
+    throw new Error(`plugin_service_runtime_unknown:${record.id}: use a recognized JS extension or an unambiguous Bun shebang`);
+  }
+  const bunShebang = directRuntime?.kind === 'bun' ? directRuntime : undefined;
+  const standalone = isStandaloneBinary();
+  const hostBun = standalone || typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
   const env: Record<string, string> = {
     ...baseEnv,
     BOTMUX_PLUGIN_LINKED: linked ? '1' : '0',
@@ -275,13 +285,14 @@ export function resolvePluginServiceSpec(
   // https://bun.sh/docs/bundler/executables#act-as-the-bun-cli
   delete env.BUN_BE_BUN;
   const runtimeArgs: string[] = [];
-  // Compiled services run in Bun's CLI mode below; ordinary source Bun uses
-  // the same runtime flag. Node neither accepts nor needs this Bun-only flag.
-  if (javascript && envInheritance === 'system' && (isStandaloneBinary()
-    || typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined')) {
+  // Recognized JS uses the host runtime, so Node gets no Bun-only flag. A Bun
+  // shebang always selects Bun: source Bun/standalone use their own executable,
+  // while a Node host launches the parsed interpreter with the same boundary.
+  if (envInheritance === 'system' && (bunShebang || (javascript && hostBun))) {
+    if (bunShebang) runtimeArgs.push(...bunShebang.args);
     runtimeArgs.push('--no-env-file');
   }
-  if (javascript && isStandaloneBinary()) {
+  if ((javascript || bunShebang) && standalone) {
     env.BUN_BE_BUN = '1';
     runtimeArgs.push('--preload', ensurePluginServicePreload());
   }
@@ -295,8 +306,8 @@ export function resolvePluginServiceSpec(
     name: pluginServiceName(record.id), appId: '', botIndex: -1,
     logBaseName: record.id,
     external: {
-      command: javascript ? process.execPath : script,
-      args: [...runtimeArgs, ...(javascript ? [script] : []), ...(definition.pm2.args ?? [])],
+      command: bunShebang && !hostBun ? bunShebang.command : (javascript || bunShebang) ? process.execPath : script,
+      args: [...runtimeArgs, ...((javascript || bunShebang) ? [script] : []), ...(definition.pm2.args ?? [])],
       cwd: definitionCwd(record, definition), env,
       ...(envInheritance === 'system' ? { envInheritance } : {}),
       autorestart: definition.pm2.autorestart !== false,

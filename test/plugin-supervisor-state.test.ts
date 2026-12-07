@@ -7,7 +7,7 @@ import { assertPluginServiceStopped } from '../src/core/plugins/service-manager.
 import { readDurableProcessIdentity } from '../src/utils/process-identity.js';
 import {
   pluginSupervisorDir, pluginSupervisorDesiredPath, pluginSupervisorResultPath,
-  pluginSupervisorStatePath, readPluginSupervisorDesired,
+  pluginSupervisorStatePath, readPluginSupervisorDesired, readPluginSupervisorResult,
 } from '../src/core/plugins/supervisor-store.js';
 
 const legacy = vi.hoisted(() => ({ alive: false }));
@@ -55,6 +55,13 @@ describe('plugin supervisor lifecycle evidence', () => {
       demo: { running: true, spec: { name: stopped.name, external: { command: '/synthetic/service', envInheritance: 'system-typo' } } },
     } });
     expect(() => readPluginSupervisorDesired()).toThrow('plugin_service_env_inheritance_invalid');
+  });
+
+  it('accepts a legacy result without capabilities but rejects a malformed capability list', () => {
+    write(pluginSupervisorResultPath(), { revision: '', pid: process.pid });
+    expect(readPluginSupervisorResult()?.capabilities).toBeUndefined();
+    write(pluginSupervisorResultPath(), { revision: '', pid: process.pid, capabilities: 'external-env-inheritance-v1' });
+    expect(() => readPluginSupervisorResult()).toThrow('plugin_supervisor_invalid_result');
   });
 
   it.each([

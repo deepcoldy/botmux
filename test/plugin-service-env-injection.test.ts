@@ -16,6 +16,7 @@ import {
   pluginRegistryPath,
   pluginServiceStatePath,
   pluginWebhookTokenPath,
+  pluginRuntimeDir,
 } from '../src/core/plugins/paths.js';
 import { materializePlugin } from '../src/core/plugins/materializer.js';
 import { resolveBotmuxBin } from '../src/core/botmux-wrapper.js';
@@ -31,6 +32,7 @@ import {
   readFleetDurableProcessIdentity,
 } from '../src/utils/process-identity.js';
 import { fenceHomeRootedEnv } from './helpers/fence-home-env.js';
+import { isBunRuntime } from './helpers/ts-runner.js';
 
 vi.mock('../src/core/plugins/supervisor-client.js', () => ({
   readPluginProcesses: vi.fn(),
@@ -196,6 +198,42 @@ describe('plugin service host env injection, webhooks port/token, and liveness r
     expect(system.external.envInheritance).toBe('system');
     expect(system.external.configHash).not.toBe(legacy.external.configHash);
     expect(systemAgain.external.configHash).toBe(system.external.configHash);
+  });
+
+  it('launches a Bun shebang with the dotenv boundary and rejects unverified direct runtimes only for system', async () => {
+    const src = join(home, 'src-shebang-spec');
+    writePluginSource(src, { id: 'shebang-spec' });
+    const { record } = installLocalPlugin(src);
+    const base = (await loadPluginServiceDefinition(record))!;
+    const script = join(pluginRuntimeDir(record.id), 'run');
+    writeFileSync(script, '#!/usr/bin/env bun\nsetInterval(() => {}, 1000);\n');
+    const definition = {
+      ...base,
+      pm2: { ...base.pm2, script: './run', envInheritance: 'system' as const },
+    };
+
+    const spec = resolvePluginServiceSpec(record, definition);
+    expect(spec.external.command).toBe(isBunRuntime() ? process.execPath : 'bun');
+    expect(spec.external.args).toEqual(['--no-env-file', script]);
+
+    writeFileSync(script, '#!/bin/sh\nexit 0\n');
+    const shell = resolvePluginServiceSpec(record, definition);
+    expect(shell.external.command).toBe(script);
+    expect(shell.external.args).toEqual([]);
+
+    writeFileSync(script, '#!/usr/bin/env FOO=bar bun\n');
+    expect(() => resolvePluginServiceSpec(record, definition)).toThrow('plugin_service_runtime_unknown:shebang-spec');
+
+    const missing = join(pluginRuntimeDir(record.id), 'missing');
+    const legacy = resolvePluginServiceSpec(record, {
+      ...base,
+      pm2: { ...base.pm2, script: './missing', envInheritance: 'all' as const },
+    });
+    expect(legacy.external.command).toBe(missing);
+    expect(() => resolvePluginServiceSpec(record, {
+      ...base,
+      pm2: { ...base.pm2, script: './missing', envInheritance: 'system' as const },
+    })).toThrow('plugin_service_runtime_unknown:shebang-spec');
   });
 
   it('rejects a webhooks-only plugin without a fixed top-level port (even if pm2.env.PORT is set)', async () => {

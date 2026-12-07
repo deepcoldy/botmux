@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnTsScript, isBunRuntime } from './helpers/ts-runner.js';
@@ -13,7 +13,11 @@ import {
 } from '../src/core/plugins/service-manager.js';
 import { loadPluginServiceDefinition } from '../src/core/plugins/runtime.js';
 import { changePluginService, readPluginProcesses } from '../src/core/plugins/supervisor-client.js';
-import { readPluginSupervisorDesired, pluginSupervisorStatePath, pluginSupervisorResultPath, pluginSupervisorDir } from '../src/core/plugins/supervisor-store.js';
+import {
+  readPluginSupervisorDesired, readPluginSupervisorResult,
+  pluginSupervisorDesiredPath, pluginSupervisorStatePath, pluginSupervisorResultPath,
+  pluginSupervisorDir, PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE,
+} from '../src/core/plugins/supervisor-store.js';
 import { readFleetState } from '../src/core/fleet-state-store.js';
 import {
   inspectFleetProcess, inspectSupervisorState, signalAttestedFleetProcess,
@@ -77,7 +81,7 @@ describe('plugin services on the built-in supervisor', () => {
     rmSync(home, { recursive: true, force: true });
   });
 
-  function fixture(id: string, options: { auto?: boolean; linked?: boolean; autorestart?: boolean; killTimeoutMs?: number; body?: string; envInheritance?: 'all' | 'system'; extraEnv?: Record<string, string> } = {}) {
+  function fixture(id: string, options: { auto?: boolean; linked?: boolean; autorestart?: boolean; killTimeoutMs?: number; body?: string; envInheritance?: 'all' | 'system'; extraEnv?: Record<string, string>; extensionlessBun?: boolean } = {}) {
     const root = join(home, id);
     mkdirSync(join(root, 'dist', 'service'), { recursive: true });
     mkdirSync(join(root, 'dist', 'botmux-build'));
@@ -87,7 +91,7 @@ describe('plugin services on the built-in supervisor', () => {
       botmux: { schemaVersion: 1, id, service: { mode: options.auto ? 'auto' : 'manual' } },
     }));
     writeFileSync(join(root, 'dist', 'service', 'index.js'), `module.exports = {
-      pm2: { script: './service/server.cjs', args: ['hello world'],
+      pm2: { script: ${JSON.stringify(options.extensionlessBun ? './service/run' : './service/server.cjs')}, args: ['hello world'],
         envInheritance: ${JSON.stringify(options.envInheritance)},
         env: { ...${JSON.stringify(options.extraEnv ?? {})}, MARKER: ${JSON.stringify(join(home, id + '.ready'))},
           OWN_VALUE: 'kept', CODEX_HOME: '/must-not-leak', BOTMUX_SESSION_ID: 'forged' },
@@ -109,6 +113,11 @@ describe('plugin services on the built-in supervisor', () => {
       fs.renameSync(tmp, marker);
       setInterval(() => {}, 1000);
     `);
+    if (options.extensionlessBun) {
+      const executable = join(root, 'dist', 'service', 'run');
+      writeFileSync(executable, `#!/usr/bin/env bun\n${readFileSync(join(root, 'dist', 'service', 'server.cjs'), 'utf8')}`);
+      chmodSync(executable, 0o755);
+    }
     return { ...installLocalPlugin(root, { link: options.linked }), root };
   }
   function signalFixtureBody(exitDelayMs?: number): string {
@@ -156,6 +165,38 @@ describe('plugin services on the built-in supervisor', () => {
     expect(status, stderr).toBe(0);
   }
 
+  async function startLegacyAckHost(capabilities?: string[]) {
+    mkdirSync(pluginSupervisorDir(), { recursive: true });
+    const child = spawn(process.execPath, ['-e', `
+      const fs = require('node:fs');
+      process.on('SIGTERM', () => process.exit(0));
+      setInterval(() => {
+        try {
+          const desired = JSON.parse(fs.readFileSync(${JSON.stringify(pluginSupervisorDesiredPath())}, 'utf8'));
+          if (!desired.revision) return;
+          const current = JSON.parse(fs.readFileSync(${JSON.stringify(pluginSupervisorResultPath())}, 'utf8'));
+          const ack = { revision: desired.revision, pid: process.pid, processStart: current.processStart };
+          const tmp = ${JSON.stringify(pluginSupervisorResultPath())} + '.tmp';
+          fs.writeFileSync(tmp, JSON.stringify(ack));
+          fs.renameSync(tmp, ${JSON.stringify(pluginSupervisorResultPath())});
+        } catch { /* the parent publishes/initializes atomically enough for retry */ }
+      }, 25);
+    `], { env: process.env, stdio: 'ignore' });
+    await once(child, 'spawn');
+    const processStart = readFleetDurableProcessIdentity(child.pid!);
+    expect(processStart).toBeTruthy();
+    writeFileSync(pluginSupervisorResultPath(), JSON.stringify({
+      revision: 'legacy', pid: child.pid, processStart, ...(capabilities ? { capabilities } : {}),
+    }));
+    return async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        const exited = once(child, 'exit');
+        child.kill('SIGTERM');
+        await exited;
+      }
+    };
+  }
+
   it('system-only services exclude ambient/file env across rebuild, crash restart and host recovery while legacy services retain explicit configuration', async () => {
     vi.stubEnv('SYNTH_PARENT_TOKEN', 'synthetic-parent');
     vi.stubEnv('SYNTH_EMPTY_PASSWORD', '');
@@ -175,6 +216,7 @@ describe('plugin services on the built-in supervisor', () => {
       return value.pid as number;
     };
     await startPluginServices(['isolated-env', 'legacy-env']);
+    expect(readPluginSupervisorResult()?.capabilities).toContain(PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE);
     await ready('isolated-env'); await ready('legacy-env');
     let previous = check();
     const legacy = JSON.parse(readFileSync(join(home, 'legacy-env.ready'), 'utf8'));
@@ -196,6 +238,73 @@ describe('plugin services on the built-in supervisor', () => {
     check();
     expect(readPluginSupervisorDesired().services['isolated-env'].spec.external.envInheritance).toBe('system');
   }, 90_000);
+
+  it.skipIf(process.platform === 'win32')('system-only extensionless Bun shebang services exclude cwd dotenv across crash restart', async () => {
+    vi.stubEnv('SYNTH_PARENT_TOKEN', 'synthetic-parent');
+    fixture('shebang-env', {
+      envInheritance: 'system', extensionlessBun: true, extraEnv: { SYNTH_OWN_TOKEN: 'synthetic-own' },
+    });
+    writeFileSync(join(pluginRuntimeDir('shebang-env'), '.env'), 'SYNTH_CWD_FILE_TOKEN=synthetic-cwd\n');
+    await startPluginServices(['shebang-env']);
+    await ready('shebang-env');
+    const check = () => {
+      const value = JSON.parse(readFileSync(join(home, 'shebang-env.ready'), 'utf8'));
+      expect(value.env.SYNTH_OWN_TOKEN).toBe('synthetic-own');
+      expect(Object.hasOwn(value.env, 'SYNTH_PARENT_TOKEN')).toBe(false);
+      expect(Object.hasOwn(value.env, 'SYNTH_CWD_FILE_TOKEN')).toBe(false);
+      return value.pid as number;
+    };
+    const previous = check();
+    expect(readPluginSupervisorDesired().services['shebang-env'].spec.external.args).toContain('--no-env-file');
+    process.kill(previous, 'SIGKILL');
+    await until(() => readyPid('shebang-env') !== previous && readyPid('shebang-env') === proc('shebang-env')?.pid, 'shebang restart');
+    check();
+  }, 30_000);
+
+  it('keeps all compatible with a legacy ACK host but refuses system before changing desired', async () => {
+    const { record } = fixture('legacy-protocol');
+    const definition = (await loadPluginServiceDefinition(record))!;
+    const stopHost = await startLegacyAckHost();
+    try {
+      await changePluginService('legacy-protocol', 'start', resolvePluginServiceSpec(record, definition));
+      const before = readFileSync(pluginSupervisorDesiredPath(), 'utf8');
+      const system = resolvePluginServiceSpec(record, {
+        ...definition,
+        pm2: { ...definition.pm2, envInheritance: 'system' },
+      });
+      const error = await changePluginService('legacy-protocol', 'start', system).then(
+        () => undefined,
+        reason => reason as Error,
+      );
+      expect(error?.message).toContain('plugin_supervisor_env_inheritance_unsupported');
+      expect(error?.message).toContain('stop --all');
+      expect(readFileSync(pluginSupervisorDesiredPath(), 'utf8')).toBe(before);
+    } finally {
+      await stopHost();
+    }
+  }, 30_000);
+
+  it('rejects a legacy ACK even when the preflight host advertised the capability', async () => {
+    const { record } = fixture('downgraded-ack');
+    const definition = (await loadPluginServiceDefinition(record))!;
+    const system = resolvePluginServiceSpec(record, {
+      ...definition,
+      pm2: { ...definition.pm2, envInheritance: 'system' },
+    });
+    const stopHost = await startLegacyAckHost([PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE]);
+    try {
+      const error = await changePluginService('downgraded-ack', 'start', system).then(
+        () => undefined,
+        reason => reason as Error,
+      );
+      expect(error?.message).toContain('plugin_supervisor_env_inheritance_unsupported');
+      // Reaching the ACK proves the capable preflight passed; the response was
+      // then deliberately rewritten without the capability by the legacy host.
+      expect(readPluginSupervisorDesired().services['downgraded-ack'].spec.external.envInheritance).toBe('system');
+    } finally {
+      await stopHost();
+    }
+  }, 30_000);
 
   it('explicit stop --all exits the host and releases its owner lock after stopping members', async () => {
     fixture('one');

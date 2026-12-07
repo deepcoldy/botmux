@@ -17,6 +17,7 @@ import { botmuxHome } from './paths.js';
 import {
   pluginServiceName, pluginSupervisorDir, readPluginSupervisorState,
   pluginSupervisorDesiredPath, readPluginSupervisorDesired, readPluginSupervisorResult,
+  PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE,
   type PluginServiceSpec, type PluginSupervisorResult,
 } from './supervisor-store.js';
 
@@ -103,10 +104,18 @@ export function readPluginProcesses(): PluginProcessInfo[] {
   return [...processes.values()];
 }
 
-function supervisorAlive(): boolean {
-  const result = readPluginSupervisorResult();
+function supervisorAlive(result = readPluginSupervisorResult()): boolean {
   return !!result && pidAlive(result.pid) && !!result.processStart
     && readFleetDurableProcessIdentity(result.pid, result.processStart) === result.processStart;
+}
+
+function supportsExternalEnvInheritance(result: PluginSupervisorResult): boolean {
+  return result.capabilities?.includes(PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE) === true;
+}
+
+function externalEnvInheritanceHostRequired(): Error {
+  return new Error('plugin_supervisor_env_inheritance_unsupported: '
+    + 'run "botmux plugin service stop --all" to replace the legacy plugin supervisor, then retry');
 }
 
 function supervisorProcessExited(pid: number): boolean {
@@ -256,6 +265,15 @@ export async function changePluginService(
   const name = pluginServiceName(pluginId);
   if (operation === 'start') {
     if (!spec || spec.name !== name) throw new Error('plugin_supervisor_spec_required');
+    if (spec.external.envInheritance === 'system') {
+      const result = readPluginSupervisorResult();
+      // A legacy host would ignore the new field and ACK a full-environment
+      // spawn. Reject BEFORE publishing the desired spec; stop/remove remain
+      // available so the operator can replace that host with stop --all.
+      if (supervisorAlive(result) && !supportsExternalEnvInheritance(result!)) {
+        throw externalEnvInheritanceHostRequired();
+      }
+    }
     desired.services[pluginId] = { spec, running: true };
   } else if (operation === 'stop') {
     if (desired.services[pluginId]) desired.services[pluginId].running = false;
@@ -278,6 +296,12 @@ export async function changePluginService(
         throw new Error('plugin_supervisor_identity_mismatch');
       }
       if (result.error) throw new Error(result.error);
+      // Do not accept a legacy ACK even if a host changed between the
+      // pre-publish check and this response.
+      if (operation === 'start' && spec?.external.envInheritance === 'system'
+        && !supportsExternalEnvInheritance(result)) {
+        throw externalEnvInheritanceHostRequired();
+      }
       return;
     }
     await new Promise(resolve => setTimeout(resolve, 50));
