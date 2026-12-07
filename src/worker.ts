@@ -5228,8 +5228,16 @@ const deferredTerminalTurnStarts = new WeakSet<object>();
 const sentTerminalTurnStarts = new WeakSet<object>();
 const directSubmitBindingTracker = new DirectSubmitBindingTracker();
 
-function sendTerminalTurnStarted(turn: { turnId: string; markTimeMs?: number; replyContextTurnId?: string }): void {
-  if (!zeroPromptTerminalSync()) return;
+function sendTerminalTurnStarted(turn: {
+  turnId: string; markTimeMs?: number; replyContextTurnId?: string;
+  isLocal?: boolean; isScheduled?: boolean; isBackgroundWake?: boolean; backgroundWakeUnrouted?: boolean;
+}): void {
+  const userTypedLocal = turn.isLocal === true && !turn.isScheduled && !turn.isBackgroundWake
+    && !turn.backgroundWakeUnrouted && turn.turnId.startsWith('local-') && !turn.turnId.startsWith('local-headless-');
+  // Zero-prompt sessions already use this frame for reply context. Other
+  // sessions still need the same deterministic start for permission-card
+  // turn binding; the daemon's reply-context branch remains mode-gated.
+  if (!zeroPromptTerminalSync() && !userTypedLocal) return;
   sentTerminalTurnStarts.add(turn);
   send({ type: 'terminal_turn_started', turnId: turn.turnId, startedAtMs: turn.markTimeMs ?? Date.now(),
     ...(turn.replyContextTurnId ? { replyContextTurnId: turn.replyContextTurnId } : {}) });
@@ -5276,7 +5284,15 @@ function notifyTerminalTurnStarted(
       supersedeBackgroundAuthorityHold('superseded_by_local_turn');
     }
   }
-  if (!zeroPromptTerminalSync()) return;
+  // Default prompt-injection mode does not sync reply context from these
+  // frames, but permission-card origin binding still needs the deterministic
+  // start of a genuine user-typed local turn (the daemon only tracks
+  // activeTerminalLocalTurn from this frame). Everything else keeps the
+  // zero-prompt-only behaviour below. The predicate mirrors
+  // sendTerminalTurnStarted's userTypedLocal gate.
+  const userTypedLocalStart = turn.isLocal === true && !turn.isScheduled && !turn.isBackgroundWake
+    && !turn.backgroundWakeUnrouted && turn.turnId.startsWith('local-') && !turn.turnId.startsWith('local-headless-');
+  if (!zeroPromptTerminalSync() && !userTypedLocalStart) return;
   if (suppressedMonitorWake) {
     deferredTerminalTurnStarts.add(turn);
     return;
