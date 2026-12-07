@@ -7741,6 +7741,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
   return (
     <section className="bd-section">
       <h3 className="bd-section-title">{tr('botDefaults.sectionTriggerUserAuth')}</h3>
+      <p className="bd-section-note"><a href={`#/authorizations?bot=${encodeURIComponent(bot.larkAppId)}`}>{tr('authUsers.open')}</a></p>
       <div className="bd-mode-opts-wrap">
         <FieldTitle>{tr('botDefaults.cliIdentityMode')}</FieldTitle>
         <div className="bd-mode-opt-grid bd-cli-identity-modes" role="radiogroup"

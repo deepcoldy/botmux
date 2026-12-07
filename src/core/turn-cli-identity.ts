@@ -19,6 +19,7 @@ import { normalizeBrand } from '../im/lark/lark-hosts.js';
 import { beginBytedcliLogin, mintBytedcliJwts, type BytedcliJwts } from '../services/bytedcli-auth.js';
 import { resolveLarkCliHomeForTurn, beginLarkCliLogin } from '../services/lark-cli-auth.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
+import { personOf } from '../services/person-directory.js';
 import type { BotConfig } from '../bot-registry.js';
 import { isLarkToolBound } from './lark-tool-binding.js';
 import { rememberLarkToolDelegation, getLarkToolDelegation } from './lark-tool-delegation.js';
@@ -215,6 +216,15 @@ export function trackTurnIdentityPublication<T>(sessionDataDir: string, sessionI
 export function publishTurnCliIdentity(
   args: PublishTurnIdentityArgs,
 ): Promise<ToolIdentityOutcome[]> {
+  // Capture revocation authority before the first provider wait. All initial
+  // publications and the renewal/retry closures retain this same fence.
+  const keys = new Set([args.senderOpenId, args.delegatedIdentity?.credentialOpenId,
+    args.delegatedIdentity?.targetOpenId, args.delegatedIdentity?.unionId].filter((key): key is string => !!key));
+  for (const key of [...keys]) { const person = personOf(key); if (person) keys.add(person.unionId); }
+  const epochs = [...keys].map(key => [key, readCliAuthEpoch(key)] as const);
+  const originalValidation = args.validateBeforeWrite;
+  args = { ...args, validateBeforeWrite: () => publicationValid(originalValidation)
+    && epochs.every(([key, epoch]) => readCliAuthEpoch(key) === epoch) };
   registerBytedcliSessionPolicyReader(args.sessionDataDir, args.sessionId,
     args.currentPolicy ?? (() => args.botConfig.triggerUserAuth));
   return trackTurnIdentityPublication(args.sessionDataDir, args.sessionId, publishTurnCliIdentityNow(args));

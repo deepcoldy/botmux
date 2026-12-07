@@ -10,7 +10,7 @@ function setup() {
   const grants: Array<AbortSignal | undefined> = [];
   __setPlatformCredentialDepsForTest({ readBinding: () => ({ platformUrl: 'https://platform.example.test', machineId: 'machine', machineToken: 'fake-only' }),
     requestGrant: async (_request, options) => { grants.push(options.signal); return { ok: false, reason: 'not_authorized', error: 'missing' }; } });
-  const request = { botConfig: { larkAppId: 'app' }, tool: 'bytedcli' as const, sessionId: 'session', openId: 'ou_signal_person', cloudJwtRegions: ['cn' as const] };
+  const request = { botConfig: { larkAppId: 'cli_signal_fixture' }, tool: 'bytedcli' as const, sessionId: 'session', openId: 'ou_signal_person', cloudJwtRegions: ['cn' as const] };
   return { grants, request };
 }
 describe('request-owned platform identity cancellation', () => {

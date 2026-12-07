@@ -564,6 +564,54 @@ main:has(.groups-page) .groups-matrix-section > #g-loading {
   }
 }
 
+.auth-users-page { max-width: 1320px; }
+.auth-users-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; }
+.auth-users-header h1 { margin: 0 0 8px; }
+.auth-users-header p, .auth-users-scope p { color: var(--muted); margin: 0 0 8px; line-height: 1.65; }
+.auth-users-toolbar { display: flex; flex-wrap: wrap; align-items: end; gap: 16px; margin: 24px 0 18px; }
+.auth-users-toolbar label { display: flex; flex-direction: column; gap: 7px; font-size: 13px; min-width: 170px; }
+.auth-users-search { flex: 1; }
+.auth-users-toolbar input, .auth-users-toolbar select { padding: 10px 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); color: var(--fg); min-height: 42px; }
+.auth-users-scope { padding: 16px 18px; border-radius: 12px; background: var(--accent-soft); font-size: 13px; }
+.auth-users-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin: 22px 0; }
+.auth-users-stats article { display: flex; flex-direction: column; gap: 12px; padding: 18px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; }
+.auth-users-stats span { color: var(--muted); font-size: 13px; }
+.auth-users-stats strong { font-size: 30px; font-variant-numeric: tabular-nums; }
+.auth-users-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); margin-bottom: 18px; }
+.auth-users-table { width: 100%; border-collapse: collapse; text-align: left; }
+.auth-users-table th, .auth-users-table td { padding: 16px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+.auth-users-table th { font-size: 12px; color: var(--muted); background: var(--bg-soft); }
+.auth-users-table tr:last-child td { border-bottom: none; }
+.auth-users-table td:first-child { min-width: 200px; }
+.auth-users-table td:first-child strong, .auth-users-table code, .auth-users-table small { display: block; }
+.auth-users-table code { margin-top: 6px; overflow-wrap: anywhere; font-size: 11px; color: var(--muted); }
+.auth-users-table small { margin-top: 6px; font-size: 11px; color: var(--muted); }
+.auth-state { display: inline-flex; border-radius: 6px; padding: 5px 8px; font-size: 12px; white-space: nowrap; background: var(--bg-soft); color: var(--muted); }
+.auth-state.is-authorized { background: var(--success-soft); color: var(--success); }
+.auth-state.is-unknown { background: var(--warning-soft); color: var(--warning); }
+.auth-users-revoke { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 35%, var(--border)); white-space: nowrap; }
+.auth-users-notice { padding: 12px 16px; border-radius: 9px; line-height: 1.6; font-size: 13px; }
+.auth-users-notice.is-error { color: var(--danger); background: var(--danger-soft); }
+.auth-users-notice.is-warning, .auth-users-unattributed { color: var(--warning); }
+.auth-users-notice.is-warning { background: var(--warning-soft); }
+.auth-users-notice.is-success { color: var(--success); background: var(--success-soft); }
+.auth-users-unattributed, .auth-users-empty { font-size: 13px; line-height: 1.6; }
+@media (max-width: 720px) {
+  .auth-users-header { flex-direction: column; gap: 12px; }
+  .auth-users-toolbar { display: grid; grid-template-columns: 1fr; }
+  .auth-users-toolbar label { min-width: 0; }
+  .auth-users-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .auth-users-stats article { padding: 14px; }
+  .auth-users-table, .auth-users-table tbody { display: block; }
+  .auth-users-table thead { display: none; }
+  .auth-users-table tr { display: grid; grid-template-columns: 1fr 1fr; padding: 16px; gap: 14px; border-bottom: 1px solid var(--border); }
+  .auth-users-table tr:last-child { border-bottom: none; }
+  .auth-users-table td { display: block; padding: 0; border: none; min-width: 0; }
+  .auth-users-table td:first-child, .auth-users-table td:last-child { grid-column: 1 / -1; min-width: 0; }
+  .auth-users-table td[data-label]::before { content: attr(data-label); display: block; font-size: 11px; color: var(--muted); margin-bottom: 6px; }
+  .auth-users-revoke { width: 100%; }
+}
+
 .page {
   display: grid;
   gap: 18px;
