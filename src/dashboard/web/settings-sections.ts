@@ -22,6 +22,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   { id: 'settings-lark-openapi', module: 'settings.moduleGeneral', section: 'settings.sectionLarkOpenApi', fields: ['settings.feishuOpenApiBaseUrl', 'settings.larkOpenApiBaseUrl'] },
   { id: 'settings-cards', module: 'settings.moduleGeneral', section: 'settings.sectionCards', fields: ['settings.modelQueueNotify', 'settings.cardBrandLabel', 'settings.openTerminalInFeishu', 'settings.taskProgressInCard', 'settings.taskProgressMinSteps', 'settings.stuckCardInitiatorKeys', 'settings.enableLocalCliOpen', 'settings.localCliOpenMode'] },
   { id: 'settings-group-creation', module: 'settings.moduleGeneral', section: 'settings.sectionGroupCreation', fields: ['settings.groupNamePrefix', 'settings.groupOwnerNotice'] },
+  { id: 'settings-bot-to-bot', module: 'settings.moduleGeneral', section: 'settings.sectionBotToBot', fields: ['settings.botToBotSerialInput'] },
   {
     id: 'settings-experimental',
     module: 'settings.moduleGeneral',

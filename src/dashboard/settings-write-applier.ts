@@ -62,6 +62,10 @@ export interface ResolvedDashboardSettingsView {
   groupNamePrefix: string;
   /** Whether new groups @-mention their owner with the "group is ready" notice. Default ON. */
   groupOwnerNotice: boolean;
+  /** Machine-wide default for bot-to-bot serial queueing (#4583). Default ON;
+   *  only an explicit stored `false` shows the switch off. Per-bot
+   *  `botToBotSerialInput` tri-state overrides it. */
+  botToBotSerialInput: boolean;
   worktreeRoot: string;
   /** User-owned per-brand OpenAPI origins; empty string means unset. */
   larkOpenApiBaseUrls?: { feishu: string; lark: string };
@@ -315,6 +319,7 @@ export type ApplySettingsWriteResult =
 export type ApplySettingsWriteError =
   | 'invalid_groupNamePrefix'
   | 'invalid_groupOwnerNotice'
+  | 'invalid_botToBotSerialInput'
   | 'invalid_worktreeRoot'
   | 'invalid_publicReadOnly'
   | 'invalid_openTerminalInFeishu'
@@ -535,6 +540,18 @@ export async function applySettingsWrite(
       return { ok: false, error: 'invalid_groupOwnerNotice' };
     }
     groupOwnerNoticePatch = obj.groupOwnerNotice ? null : false;
+  }
+
+  // Bot-to-bot serial queue global default (#4583 companion switch). Same
+  // default-ON storage convention: an explicit `false` persists, `true`
+  // removes the top-level key so untouched installs keep the legacy behaviour
+  // and a future default change still reaches them.
+  let botToBotSerialInputPatch: false | null | undefined;
+  if ('botToBotSerialInput' in obj) {
+    if (typeof obj.botToBotSerialInput !== 'boolean') {
+      return { ok: false, error: 'invalid_botToBotSerialInput' };
+    }
+    botToBotSerialInputPatch = obj.botToBotSerialInput ? null : false;
   }
 
   // The directory must already exist: a typo would otherwise have the next
@@ -1193,6 +1210,11 @@ export async function applySettingsWrite(
 
   if (groupOwnerNoticePatch !== undefined) {
     deps.mergeGlobalConfig({ groupOwnerNotice: groupOwnerNoticePatch });
+    touched = true;
+  }
+
+  if (botToBotSerialInputPatch !== undefined) {
+    deps.mergeGlobalConfig({ botToBotSerialInput: botToBotSerialInputPatch });
     touched = true;
   }
 

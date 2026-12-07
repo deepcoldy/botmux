@@ -15,14 +15,20 @@ interface FakeRunnerRecord {
 
 function writeFakeAtomcodeRunner(runnerPath: string, recordPath: string, replyText: string): void {
   writeFileSync(runnerPath, `
-import { writeFileSync } from 'node:fs';
+import { renameSync, writeFileSync } from 'node:fs';
+const recordPath = ${JSON.stringify(recordPath)};
+let persistSeq = 0;
 const record = {
   argv: process.argv.slice(2),
   replyDeliveryEnv: process.env.BOTMUX_REPLY_DELIVERY ?? null,
   appendSystemPromptEnv: process.env.BOTMUX_APPEND_SYSTEM_PROMPT ?? null,
   receivedFrames: [],
 };
-const persist = () => writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify(record));
+const persist = () => {
+  const tmpPath = \`\${recordPath}.\${process.pid}.\${++persistSeq}.tmp\`;
+  writeFileSync(tmpPath, JSON.stringify(record));
+  renameSync(tmpPath, recordPath);
+};
 const emitMarker = (kind, payload) => {
   const b64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
   process.stdout.write('\\x1b]777;botmux:' + kind + ':' + b64 + '\\x07');
@@ -88,6 +94,8 @@ describe('AtomCode worker replyDelivery and zero-prompt integration', () => {
         },
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       });
+      let closed = false;
+      worker.once('close', () => { closed = true; });
       worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
       worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
       worker.on('message', msg => { if (msg && typeof msg === 'object') messages.push(msg as Record<string, unknown>); });
@@ -109,7 +117,7 @@ describe('AtomCode worker replyDelivery and zero-prompt integration', () => {
 
       const deadline = Date.now() + 25_000;
       while (!messages.some(m => m.type === 'final_output')) {
-        if (worker.exitCode !== null || Date.now() >= deadline) {
+        if ((closed && !messages.some(m => m.type === 'final_output')) || Date.now() >= deadline) {
           throw new Error(`Did not receive final_output. messages=${JSON.stringify(messages)}\nlogs=${logs}`);
         }
         await new Promise(r => setTimeout(r, 25));
@@ -159,6 +167,8 @@ describe('AtomCode worker replyDelivery and zero-prompt integration', () => {
         },
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       });
+      let closed = false;
+      worker.once('close', () => { closed = true; });
       worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
       worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
       worker.on('message', msg => { if (msg && typeof msg === 'object') messages.push(msg as Record<string, unknown>); });
@@ -182,7 +192,7 @@ describe('AtomCode worker replyDelivery and zero-prompt integration', () => {
 
       const deadline = Date.now() + 25_000;
       while (!messages.some(m => m.type === 'final_output')) {
-        if (worker.exitCode !== null || Date.now() >= deadline) {
+        if ((closed && !messages.some(m => m.type === 'final_output')) || Date.now() >= deadline) {
           throw new Error(`Did not receive final_output. messages=${JSON.stringify(messages)}\nlogs=${logs}`);
         }
         await new Promise(r => setTimeout(r, 25));
@@ -234,6 +244,8 @@ describe('AtomCode worker replyDelivery and zero-prompt integration', () => {
         },
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       });
+      let closed = false;
+      worker.once('close', () => { closed = true; });
       worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
       worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
       worker.on('message', msg => { if (msg && typeof msg === 'object') messages.push(msg as Record<string, unknown>); });
@@ -257,7 +269,7 @@ describe('AtomCode worker replyDelivery and zero-prompt integration', () => {
 
       const deadline = Date.now() + 20_000;
       while (!messages.some(m => m.type === 'error')) {
-        if (worker.exitCode !== null && !messages.some(m => m.type === 'error')) {
+        if (closed && !messages.some(m => m.type === 'error')) {
           throw new Error(`Worker exited without error IPC. messages=${JSON.stringify(messages)}\nlogs=${logs}`);
         }
         if (Date.now() >= deadline) {
@@ -306,6 +318,8 @@ describe('AtomCode worker replyDelivery and zero-prompt integration', () => {
         },
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       });
+      let closed = false;
+      worker.once('close', () => { closed = true; });
       worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
       worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
       worker.on('message', msg => { if (msg && typeof msg === 'object') messages.push(msg as Record<string, unknown>); });
@@ -329,7 +343,7 @@ describe('AtomCode worker replyDelivery and zero-prompt integration', () => {
 
       const deadline = Date.now() + 25_000;
       while (!messages.some(m => m.type === 'final_output')) {
-        if (worker.exitCode !== null || Date.now() >= deadline) {
+        if ((closed && !messages.some(m => m.type === 'final_output')) || Date.now() >= deadline) {
           throw new Error(`Did not receive final_output. messages=${JSON.stringify(messages)}\nlogs=${logs}`);
         }
         await new Promise(r => setTimeout(r, 25));
@@ -375,6 +389,8 @@ describe('AtomCode worker replyDelivery and zero-prompt integration', () => {
         },
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       });
+      let closed = false;
+      worker.once('close', () => { closed = true; });
       worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
       worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
       worker.on('message', msg => { if (msg && typeof msg === 'object') messages.push(msg as Record<string, unknown>); });
@@ -396,7 +412,7 @@ describe('AtomCode worker replyDelivery and zero-prompt integration', () => {
 
       const deadline = Date.now() + 25_000;
       while (!messages.some(m => m.type === 'turn_terminal')) {
-        if (worker.exitCode !== null || Date.now() >= deadline) {
+        if ((closed && !messages.some(m => m.type === 'turn_terminal')) || Date.now() >= deadline) {
           throw new Error(`Did not receive turn_terminal. messages=${JSON.stringify(messages)}\nlogs=${logs}`);
         }
         await new Promise(r => setTimeout(r, 25));

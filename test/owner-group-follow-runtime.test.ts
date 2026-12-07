@@ -17,6 +17,7 @@ vi.mock('../src/im/lark/client.js', () => ({ sendUserMessage: mocks.notify }));
 import { startOwnerGroupFollow, callOwnerFollowApi } from '../src/services/owner-group-follow-runtime.js';
 import { OwnerGroupFollowStore } from '../src/services/owner-group-follow-store.js';
 import { notifyOwnerGroupFollowChanged } from '../src/services/owner-group-follow-policy.js';
+import { logger } from '../src/utils/logger.js';
 let dir: string, stop: (() => void) | undefined, owners: (string | { chat_id: string; name?: string; description?: string })[], inviteBody: any;
 const chatDetails = new Map<string, () => Response>();
 const chatDetail = (count: unknown) => Response.json({ code: 0, data: { user_count: count, bot_count: '100' } });
@@ -43,6 +44,14 @@ beforeEach(() => {
 });
 afterEach(() => { stop?.(); stop = undefined; vi.unstubAllGlobals(); vi.useRealTimers(); rmSync(dir, { recursive: true, force: true }); });
 const settle = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
+// Long pagination chains need more microtask drains than the fixed settle().
+const flushUntil = async (predicate: () => boolean, rounds = 20_000): Promise<void> => {
+  for (let i = 0; i < rounds; i++) {
+    if (predicate()) return;
+    await Promise.resolve();
+  }
+  throw new Error('flushUntil condition was not reached');
+};
 const start = async () => { const f = startOwnerGroupFollow(mocks.config.larkAppId, dir); stop = f.stop; await settle(); };
 const scan = async () => { await vi.advanceTimersByTimeAsync(65000); await settle(); };
 const store = () => new OwnerGroupFollowStore(dir, mocks.config.larkAppId);
@@ -250,5 +259,57 @@ describe('owner follow runtime API boundaries', () => {
   it('documented same-chat concurrency error remains retryable', async () => {
     inviteBody = { code: 232019, data: {} };
     await expect(callOwnerFollowApi('https://open.feishu.cn', 'owner-token', '/open-apis/im/v1/chats/oc_new/members', new AbortController().signal, { id_list: ['cli_runtime_probe'] })).rejects.toMatchObject({ retryable: true });
+  });
+  it('establishes the baseline across 105 pages full of dissolved history instead of the old 100-page cap', async () => {
+    const totalPages = 105;
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      const u = new URL(String(url));
+      if (u.pathname !== '/open-apis/im/v1/chats') return new Response(null, { status: 404 });
+      const token = u.searchParams.get('page_token');
+      const pageIndex = token === null ? 0 : Number(token.replace('tok_', ''));
+      const items: any[] = [];
+      for (let i = 0; i < 90; i += 1) {
+        if (i % 3 === 0) items.push({ chat_id: `oc_dissolved_${pageIndex}_${i}`, chat_status: 'dissolved' });
+        else if (i % 3 === 1) items.push({ chat_id: `oc_dissolved_save_${pageIndex}_${i}`, chat_status: 'dissolved_save' });
+        else items.push({ chat_id: `oc_p2p_${pageIndex}_${i}`, chat_type: 'p2p' });
+      }
+      for (let i = 0; i < 10; i += 1) items.push({ chat_id: `oc_big_p${pageIndex}_g${i}`, name: `big ${pageIndex}-${i}` });
+      const body = pageIndex + 1 < totalPages
+        ? { code: 0, data: { items, has_more: true, page_token: `tok_${pageIndex + 1}` } }
+        : { code: 0, data: { items, has_more: false } };
+      return new Response(JSON.stringify(body));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    await start();
+    await flushUntil(() => store().read()?.initialized === true);
+    const state = store().read()!;
+    expect(state.initialized).toBe(true);
+    expect(state.knownChatIds).toHaveLength(totalPages * 10);
+    expect(state.knownChatIds).toContain('oc_big_p0_g0');
+    expect(state.knownChatIds).toContain(`oc_big_p${totalPages - 1}_g9`);
+    const chatListCalls = fetchMock.mock.calls.filter(([url]) => new URL(String(url)).pathname === '/open-apis/im/v1/chats');
+    expect(chatListCalls).toHaveLength(totalPages);
+    expect(new URL(String(chatListCalls[0]![0])).searchParams.get('page_size')).toBe('100');
+    expect(new URL(String(chatListCalls[0]![0])).searchParams.get('sort_type')).toBe('ByCreateTimeAsc');
+    expect(new URL(String(chatListCalls[1]![0])).searchParams.get('page_token')).toBe('tok_1');
+    // The bot-token snapshot path must use the same stable create-time order.
+    expect(mocks.botList.mock.calls[0]?.[2]).toMatchObject({ page_size: 100, sort_type: 'ByCreateTimeAsc' });
+    // The first scan only baselines; no invitation may be fired from old groups.
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
+  });
+  it('logs the explicit repeated-cursor diagnostic through the runtime logger and leaves the baseline uninitialized', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn');
+    const repeatFetch = vi.fn(async () => new Response(JSON.stringify({
+      code: 0,
+      data: { items: [{ chat_id: 'oc_loop' }], has_more: true, page_token: 'stuck' },
+    })));
+    vi.stubGlobal('fetch', repeatFetch);
+    await start();
+    await flushUntil(() => warnSpy.mock.calls.some(call => String(call[0]).includes('pagination integrity failure')));
+    expect(repeatFetch).toHaveBeenCalledTimes(2);
+    expect(warnSpy.mock.calls.some(call => String(call[0]).includes('[owner-group-follow:cli_runtime_probe]')
+      && String(call[0]).includes('pagination integrity failure'))).toBe(true);
+    expect(store().read()?.initialized).toBeFalsy();
+    warnSpy.mockRestore();
   });
 });

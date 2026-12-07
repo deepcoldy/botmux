@@ -86,12 +86,12 @@ describe('structured capacity refusal recovery', () => {
       expect(controller.currentModel()).toBe('D');
 
       // D also returns 3004: the only selectable candidate is the queued C, so
-      // the scheduling decision is shortest_queue -> C (a final wait).
+      // the scheduling decision is queued_wait -> C (a final wait).
       const finalAction = controller.observeCapacityFailure('turn', null);
       expect(finalAction.kind).toBe('switch');
       if (finalAction.kind !== 'switch') throw new Error('expected queued-final switch');
       expect(finalAction.toModel).toBe('C');
-      expect(finalAction.reason).toBe('shortest_queue');
+      expect(finalAction.reason).toBe('queued_wait');
       expect(finalAction.capacityFailure).toBe(true);
       expect(controller.commitSwitch(finalAction)).toBe(true);
 
@@ -388,67 +388,84 @@ describe('TraexAutoModelController', () => {
     expect(controller.observeCapacityQueue({ turnId: 'other', queued: true, nowMs: 50_000 })).toEqual({ kind: 'none' });
   });
 
-  it('uses minimum load only when all backups are busy, then holds without cycles', () => {
-    const controller = new TraexAutoModelController(config);
+  it('tries every candidate in order even when all loads exceed 100%, then stays on the last model without cycling', () => {
+    const controller = new TraexAutoModelController({
+      enabled: true,
+      models: ['6.1-sol', '5.6-sol', '5.6-luna'],
+      queueTimeoutMs: 10_000,
+      switchCooldownMs: 5_000,
+      reselectPerTurn: true,
+    });
+    const highLoads = new Map([
+      ['6.1-sol', 114], ['5.6-sol', 140], ['5.6-luna', 180], ['outside', 0],
+    ]);
     controller.beginTurn('turn-1');
-    controller.observeCapacityQueue({ turnId: 'turn-1', queued: true, nowMs: 0 });
-    expect(controller.observeCapacityQueue({ turnId: 'turn-1', queued: true, nowMs: 10_000 }).kind).toBe('load_check');
-    const action = controller.resolveModelLoads('turn-1', new Map([
-      ['core', 180], ['backup-1', 140], ['backup-2', 120], ['outside', 0],
-    ]));
-    expect(action).toMatchObject({ kind: 'switch', reason: 'lowest_load', toModel: 'backup-2', loadPercent: 120 });
-    if (action.kind === 'switch') controller.commitSwitch(action, 10_000);
+    controller.observeCapacityQueue({ turnId: 'turn-1', queued: true, nowMs: 0, queuePosition: 1629 });
+    expect(controller.observeCapacityQueue({ turnId: 'turn-1', queued: true, nowMs: 10_000, queuePosition: 1629 }).kind).toBe('load_check');
+    const firstSwitch = controller.resolveModelLoads('turn-1', highLoads);
+    expect(firstSwitch).toMatchObject({
+      kind: 'switch', reason: 'capacity_timeout', fromModel: '6.1-sol', toModel: '5.6-sol', toIndex: 1, loadPercent: 140,
+    });
+    if (firstSwitch.kind === 'switch') expect(controller.commitSwitch(firstSwitch, 10_000)).toBe(true);
+
+    // Backup confirms queueing after 1s and moves to the final model even at 180% load.
+    controller.observeCapacityQueue({ turnId: 'turn-1', queued: true, nowMs: 11_000, queuePosition: 500 });
+    expect(controller.observeCapacityQueue({ turnId: 'turn-1', queued: true, nowMs: 12_000, queuePosition: 500 }).kind).toBe('load_check');
+    const secondSwitch = controller.resolveModelLoads('turn-1', highLoads);
+    expect(secondSwitch).toMatchObject({
+      kind: 'switch', reason: 'queued_backup', fromModel: '5.6-sol', toModel: '5.6-luna', toIndex: 2, loadPercent: 180,
+    });
+    if (secondSwitch.kind === 'switch') expect(controller.commitSwitch(secondSwitch, 12_000)).toBe(true);
+
+    // Final model also queues: hold on 5.6-luna without backtracking to lower-load 6.1-sol or cycling.
+    controller.observeCapacityQueue({ turnId: 'turn-1', queued: true, nowMs: 13_000, queuePosition: 9999 });
+    expect(controller.observeCapacityQueue({ turnId: 'turn-1', queued: true, nowMs: 14_000, queuePosition: 9999 }).kind).toBe('load_check');
+    expect(controller.resolveModelLoads('turn-1', highLoads)).toMatchObject({
+      kind: 'exhausted', model: '5.6-luna', modelCount: 3, loadPercent: 180,
+    });
+    expect(controller.currentModel()).toBe('5.6-luna');
     expect(controller.observeCapacityQueue({ turnId: 'turn-1', queued: true, nowMs: 100_000 })).toEqual({ kind: 'none' });
-    expect(controller.beginTurn('turn-2')).toMatchObject({ kind: 'switch', toModel: 'core' });
+    expect(controller.beginTurn('turn-2')).toMatchObject({ kind: 'switch', toModel: '6.1-sol' });
   });
 
-  it.each([100, 50])('prefers the second model at 100%% over the third at %s%%', thirdLoad => {
+  it.each([100, 50, 150])('always picks the next ordered model regardless of a later model load (%s%%)', thirdLoad => {
     const controller = new TraexAutoModelController(config);
     controller.beginTurn('turn-1');
     const action = checkLoads(controller, 0, new Map([
-      ['core', 300], ['backup-1', 100], ['backup-2', thirdLoad], ['outside', 0],
+      ['core', 300], ['backup-1', 120], ['backup-2', thirdLoad], ['outside', 0],
     ]));
-    expect(action).toMatchObject({ kind: 'switch', reason: 'available_model',
-      toModel: 'backup-1', loadPercent: 100 });
+    expect(action).toMatchObject({ kind: 'switch', reason: 'capacity_timeout',
+      toModel: 'backup-1', loadPercent: 120 });
   });
 
-  it('skips a busy second model and selects the third available model', () => {
+  it('does not skip a high-load second model even when the third reports <=100% load', () => {
     const controller = new TraexAutoModelController(config);
     controller.beginTurn('turn-1');
     expect(checkLoads(controller, 0, new Map([
       ['core', 300], ['backup-1', 101], ['backup-2', 100],
-    ]))).toMatchObject({ kind: 'switch', reason: 'available_model', toModel: 'backup-2' });
+    ]))).toMatchObject({ kind: 'switch', reason: 'capacity_timeout', toModel: 'backup-1', loadPercent: 101 });
   });
 
-  it('continues to a later backup if the earlier available backup actually queues', () => {
+  it('continues to a later backup if the earlier backup actually queues, then holds on the last model', () => {
     const controller = new TraexAutoModelController(config);
     controller.beginTurn('turn-1');
     const loads = new Map([['core', 300], ['backup-1', 100], ['backup-2', 100]]);
     const second = checkLoads(controller, 0, loads);
     if (second.kind === 'switch') expect(controller.commitSwitch(second, 10_000)).toBe(true);
     expect(controller.currentModel()).toBe('backup-1');
-    // Actual sustained queueing outranks the earlier availability snapshot.
     const third = checkLoads(controller, 11_000, loads);
-    expect(third).toMatchObject({ kind: 'switch', reason: 'available_model', toModel: 'backup-2' });
+    expect(third).toMatchObject({ kind: 'switch', reason: 'queued_backup', toModel: 'backup-2', loadPercent: 100 });
     if (third.kind === 'switch') controller.commitSwitch(third, 21_000);
-    // End-of-pool: stable preference breaks the final load tie, then no cycles.
+    // End-of-pool: stay on backup-2 without backtracking to backup-1 or cycling.
     const hold = checkLoads(controller, 22_000, loads);
-    expect(hold).toMatchObject({ kind: 'switch', reason: 'lowest_load', toModel: 'backup-1' });
-    if (hold.kind === 'switch') controller.commitSwitch(hold, 32_000);
+    expect(hold).toMatchObject({ kind: 'exhausted', model: 'backup-2', modelCount: 3, loadPercent: 100 });
+    expect(controller.currentModel()).toBe('backup-2');
     expect(controller.observeCapacityQueue({ turnId: 'turn-1', queued: true, nowMs: 100_000 })).toEqual({ kind: 'none' });
     controller.endTurn('turn-1');
     const reset = controller.beginTurn('turn-2');
     expect(reset).toMatchObject({ kind: 'switch', reason: 'new_turn', toModel: 'core' });
     if (reset.kind === 'switch') controller.commitSwitch(reset, 110_000);
     expect(checkLoads(controller, 120_000, loads)).toMatchObject({ kind: 'switch', toModel: 'backup-1' });
-  });
-
-  it('preserves preference for ties when all loads exceed 100%', () => {
-    const controller = new TraexAutoModelController(config);
-    controller.beginTurn('turn-1');
-    expect(checkLoads(controller, 0, new Map([
-      ['core', 300], ['backup-1', 180], ['backup-2', 180],
-    ]))).toMatchObject({ kind: 'switch', reason: 'lowest_load', toModel: 'backup-1' });
   });
 
   it('tries an earlier unknown load before a later available model without inventing zero load', () => {
@@ -473,7 +490,7 @@ describe('TraexAutoModelController', () => {
     expect(checkLoads(controller, 12_000, loads)).toMatchObject({ kind: 'switch', toModel: 'backup-1' });
   });
 
-  it('skips the cooldown within a fallback search and picks the best observed queue rank', () => {
+  it('skips the cooldown within a fallback search and holds the last model without backtracking by queue rank', () => {
     const controller = new TraexAutoModelController({ ...config, models: ['core', 'backup-1'], switchCooldownMs: 60_000 });
     withoutLoads(controller);
     controller.observeCapacityQueue({ turnId: 'turn-1', queued: true, nowMs: 0, queuePosition: 1590 });
@@ -481,29 +498,106 @@ describe('TraexAutoModelController', () => {
     if (action.kind === 'switch') controller.commitSwitch(action, 10_000);
     controller.observeCapacityQueue({ turnId: 'turn-1', queued: true, nowMs: 11_000, queuePosition: 2000 });
     expect(observeWithoutLoads(controller, { turnId: 'turn-1', queued: true, nowMs: 12_000, queuePosition: 2000 }))
-      .toMatchObject({ kind: 'switch', reason: 'shortest_queue', toModel: 'core', queuePosition: 1590 });
+      .toEqual({ kind: 'exhausted', turnId: 'turn-1', model: 'backup-1', modelCount: 2 });
+    expect(controller.currentModel()).toBe('backup-1');
+    expect(controller.observeCapacityQueue({ turnId: 'turn-1', queued: true, nowMs: 120_000, queuePosition: 2000 }))
+      .toEqual({ kind: 'none' });
   });
 
-  it('keeps the selected model and final wait across turns by default, and restores only matching sessions/policies', () => {
+  it('keeps the final model wait across turns by default, and restores only matching sessions/policies', () => {
     const policy = { ...config, reselectPerTurn: false };
     const controller = new TraexAutoModelController(policy);
     controller.beginTurn('turn-1');
-    const action = checkLoads(controller, 0, new Map([['core', 200], ['backup-1', 120], ['backup-2', 140]]));
-    if (action.kind === 'switch') controller.commitSwitch(action, 10_000);
-    expect(controller.currentModel()).toBe('backup-1');
+    const loads = new Map([['core', 200], ['backup-1', 120], ['backup-2', 140]]);
+    const first = checkLoads(controller, 0, loads);
+    if (first.kind === 'switch') controller.commitSwitch(first, 10_000);
+    const second = checkLoads(controller, 11_000, loads);
+    if (second.kind === 'switch') controller.commitSwitch(second, 21_000);
+    expect(checkLoads(controller, 22_000, loads)).toMatchObject({ kind: 'exhausted', model: 'backup-2' });
+    expect(controller.currentModel()).toBe('backup-2');
     controller.endTurn('turn-1');
     expect(controller.beginTurn('turn-2')).toEqual({ kind: 'none' });
     expect(controller.observeCapacityQueue({ turnId: 'turn-2', queued: true, nowMs: 100_000 })).toEqual({ kind: 'none' });
     expect(controller.observeCapacityQueue({ turnId: 'turn-2', queued: true, nowMs: 200_000 })).toEqual({ kind: 'none' });
     const state = controller.runtimeState('native');
+    expect(state.waitingOnFinalModel).toBe(true);
     expect(validTraexAutoModelRuntime(policy, state, 'native')).toBe(true);
     expect(validTraexAutoModelRuntime(policy, state, 'other')).toBe(false);
     expect(validTraexAutoModelRuntime({ ...policy, models: [...policy.models].reverse() }, state, 'native')).toBe(false);
     const restored = new TraexAutoModelController(policy, state);
-    expect(restored.currentModel()).toBe('backup-1');
+    expect(restored.currentModel()).toBe('backup-2');
+    expect(restored.runtimeState('native').waitingOnFinalModel).toBe(true);
     restored.beginTurn('after-restart');
     expect(restored.observeCapacityQueue({ turnId: 'after-restart', queued: true, nowMs: 999_000 })).toEqual({ kind: 'none' });
     expect(new TraexAutoModelController(policy).currentModel()).toBe('core');
+  });
+
+  it('clears legacy premature waitingOnFinalModel states on upgrade so untouched backups are still tried', () => {
+    const policy = {
+      enabled: true as const,
+      models: ['6.1-sol', '5.6-sol', '5.6-luna'],
+      queueTimeoutMs: 10_000,
+      reselectPerTurn: false,
+    };
+    const policyKey = traexAutoModelPolicyKey(policy);
+    // Legacy lowest_load_hold persisted waitingOnFinalModel=true on model[0].
+    const legacyFirst = new TraexAutoModelController(policy, {
+      model: '6.1-sol', waitingOnFinalModel: true, policyKey, nativeSessionId: 'native',
+    });
+    expect(legacyFirst.currentModel()).toBe('6.1-sol');
+    expect(legacyFirst.runtimeState('native').waitingOnFinalModel).toBe(false);
+    legacyFirst.beginTurn('after-upgrade');
+    const loads = new Map([['6.1-sol', 114], ['5.6-sol', 140], ['5.6-luna', 180]]);
+    expect(checkLoads(legacyFirst, 0, loads)).toMatchObject({
+      kind: 'switch', reason: 'capacity_timeout', fromModel: '6.1-sol', toModel: '5.6-sol', loadPercent: 140,
+    });
+
+    // Legacy lowest_load persisted waitingOnFinalModel=true on middle model[1].
+    const legacyMiddle = new TraexAutoModelController(policy, {
+      model: '5.6-sol', waitingOnFinalModel: true, policyKey, nativeSessionId: 'native',
+    });
+    expect(legacyMiddle.currentModel()).toBe('5.6-sol');
+    expect(legacyMiddle.runtimeState('native').waitingOnFinalModel).toBe(false);
+    legacyMiddle.beginTurn('after-upgrade-2');
+    expect(checkLoads(legacyMiddle, 0, loads)).toMatchObject({
+      kind: 'switch', reason: 'capacity_timeout', fromModel: '5.6-sol', toModel: '5.6-luna', loadPercent: 180,
+    });
+
+    // When the trailing candidate was pruned from the catalog, model[1] IS the final model.
+    const prunedLast = new TraexAutoModelController(policy, {
+      model: '5.6-sol', waitingOnFinalModel: true, policyKey, nativeSessionId: 'native',
+      catalogRemovedModels: ['5.6-luna'],
+    });
+    expect(prunedLast.runtimeState('native').waitingOnFinalModel).toBe(true);
+    prunedLast.beginTurn('after-upgrade-3');
+    expect(prunedLast.observeCapacityQueue({ turnId: 'after-upgrade-3', queued: true, nowMs: 60_000 })).toEqual({ kind: 'none' });
+  });
+
+  it('stops switching once a backup starts normal processing, and obeys user stop intervention', () => {
+    const policy = {
+      enabled: true as const,
+      models: ['6.1-sol', '5.6-sol', '5.6-luna'],
+      queueTimeoutMs: 10_000,
+      switchCooldownMs: 60_000,
+      reselectPerTurn: false,
+    };
+    const controller = new TraexAutoModelController(policy);
+    controller.beginTurn('turn-1');
+    const first = checkLoads(controller, 0, new Map([['6.1-sol', 114], ['5.6-sol', 140], ['5.6-luna', 180]]));
+    expect(first).toMatchObject({ kind: 'switch', toModel: '5.6-sol' });
+    if (first.kind === 'switch') expect(controller.commitSwitch(first, 10_000)).toBe(true);
+
+    // Backup starts progressing normally: stops further switching.
+    expect(controller.observeCapacityQueue({ turnId: 'turn-1', queued: false, progressing: true, nowMs: 11_000 })).toEqual({ kind: 'none' });
+    expect(controller.observeCapacityQueue({ turnId: 'turn-1', queued: false, progressing: true, nowMs: 13_000 })).toEqual({ kind: 'none' });
+    expect(controller.currentModel()).toBe('5.6-sol');
+    expect(controller.runtimeState('native').waitingOnFinalModel).toBe(false);
+
+    // User stops recovery: subsequent queueing must never trigger load_check or switch.
+    expect(controller.requestRecoveryStop('turn-1')).toBe(true);
+    expect(controller.observeCapacityQueue({ turnId: 'turn-1', queued: true, nowMs: 100_000 })).toEqual({ kind: 'none' });
+    expect(controller.observeCapacityQueue({ turnId: 'turn-1', queued: true, nowMs: 200_000 })).toEqual({ kind: 'none' });
+    expect(controller.currentModel()).toBe('5.6-sol');
   });
 
   it('keeps a working backup across inputs, but a new sustained queue starts another search', () => {

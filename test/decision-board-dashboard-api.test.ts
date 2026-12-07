@@ -85,6 +85,28 @@ describe('handleDecisionBoardApi', () => {
     expect(workbenchH5Capability('POST', '/api/decision-board/cli_s/items/3/close-in-chat')).toBe('board.decide');
   });
 
+  it('close-in-chat 只透传关闭原因与 closeChildren，类型错误或超长原因在 Dashboard 拒绝', async () => {
+    const d = deps({ canManageHost: false, identity: H5 });
+    const r = await call('POST', '/api/decision-board/cli_s/items/3/close-in-chat', d.deps,
+      { confirmed: true, baseRev: 5, reason: ' 不再推进 ', closeChildren: true, choice: 'A', text: 'forged note' });
+    expect(r.out.status).toBe(200);
+    expect(JSON.parse(String(d.calls[0].init.body))).toEqual({
+      confirmed: true, baseRev: 5, submitter: 'u:on_owner', reason: ' 不再推进 ', closeChildren: true,
+    });
+    const falseResult = await call('POST', '/api/decision-board/cli_s/items/3/close-in-chat', d.deps,
+      { confirmed: true, baseRev: 5, closeChildren: false });
+    expect(falseResult.out.status).toBe(200);
+    expect(JSON.parse(String(d.calls[1].init.body))).toMatchObject({ closeChildren: false });
+    for (const body of [
+      { confirmed: true, baseRev: 5, reason: 1 },
+      { confirmed: true, baseRev: 5, reason: 'x'.repeat(201) },
+      { confirmed: true, baseRev: 5, closeChildren: 'true' },
+    ]) {
+      expect((await call('POST', '/api/decision-board/cli_s/items/3/close-in-chat', d.deps, body)).out.status).toBe(400);
+    }
+    expect(d.calls).toHaveLength(2);
+  });
+
   it('不是看板路径不接手', async () => {
     expect((await call('GET', '/api/sessions', deps().deps)).handled).toBe(false);
   });

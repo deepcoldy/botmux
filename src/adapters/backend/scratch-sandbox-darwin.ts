@@ -344,6 +344,8 @@ export interface PrepareMacScratchOpts {
   home: string;
   cliBin: string;
   cliArgs: string[];
+  /** Optional host environment override (defaults to process.env). */
+  hostEnv?: NodeJS.ProcessEnv;
   /** Credential/secret REAL host paths (read+write denied in the child). */
   denyPaths?: readonly string[];
   /** Nested home subpaths (e.g. `~/.local/share/bytedcli/data`) denied in stage 5
@@ -395,6 +397,10 @@ export interface BuildMacScratchEnvInput {
   shimBin: string;
   hostEnv?: NodeJS.ProcessEnv;
   mcpSocket?: string;
+  /** Authoritative atomcode config/data root inside the session tree. Must be
+   *  the same real clone the rewritten `--data-dir` argv points at; defaults to
+   *  the farm core clone `<homeCloneRoot>/.atomcode`. */
+  atomcodeHome?: string;
   /** Authoritative qoder config root inside the session tree. Must be the same
    *  real clone the rewritten `--config-dir` argv points at; defaults to the
    *  farm core clone `<homeCloneRoot>/.qoder`. */
@@ -412,7 +418,7 @@ export function buildMacScratchEnv(input: BuildMacScratchEnvInput): Record<strin
     TMPDIR: input.tmp,
     TMP: input.tmp,
     TEMP: input.tmp,
-    ATOMCODE_HOME: join(input.homeCloneRoot, '.atomcode'),
+    ATOMCODE_HOME: input.atomcodeHome ?? join(input.homeCloneRoot, '.atomcode'),
     CODEX_HOME: join(input.homeCloneRoot, '.codex'),
     QODER_CONFIG_DIR: input.qoderConfigDir ?? join(input.homeCloneRoot, '.qoder'),
     TRAE_HOME: join(input.homeCloneRoot, '.trae'),
@@ -524,14 +530,58 @@ export function rewriteMacCliFlagValue(
   return out;
 }
 
-export interface MacQoderRootPlan {
-  /** Canonical host config root the adapter passed via `--config-dir`. */
+export interface MacConfigRootPlan {
+  /** Canonical host config/data root resolved for the CLI. */
   hostRoot: string;
-  /** Session-tree path the sandboxed qoder must actually read/write. */
+  /** Session-tree path the sandboxed CLI must actually read/write. */
   cloneRoot: string;
-  /** True when the farm's required core clone at `<homeCloneRoot>/.qoder` is
-   *  already the target (default real `~/.qoder` layout). */
+  /** True when the farm's required core clone under `homeCloneRoot` is
+   *  already the target (default real `~/.<cli>` layout). */
   reuseFarmCoreClone: boolean;
+}
+
+export type MacQoderRootPlan = MacConfigRootPlan;
+export type MacAtomcodeRootPlan = MacConfigRootPlan;
+
+function expandMacHomePath(raw: string | undefined, homeReal: string): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed === '~') return homeReal;
+  if (trimmed.startsWith('~/')) return join(homeReal, trimmed.slice(2));
+  return isAbsolute(trimmed) ? trimmed : null;
+}
+
+function isMinimaxCliArgs(cliArgs: readonly string[]): boolean {
+  return cliArgs.some(a =>
+    a === '--mcode-bin'
+    || a.startsWith('--mcode-bin=')
+    || a === '__minimax-runner'
+    || /(?:^|[/\\])minimax-runner(?:\.[cm]?[jt]s)?$/.test(a),
+  );
+}
+
+function isQoderCliArgs(cliArgs: readonly string[]): boolean {
+  return cliArgs.some(a =>
+    a === '--qoder-bin'
+    || a.startsWith('--qoder-bin=')
+    || a === '--config-dir'
+    || a.startsWith('--config-dir=')
+    || a === '__qoder-runner'
+    || /(?:^|[/\\])qoder-runner(?:\.[cm]?[jt]s)?$/.test(a),
+  );
+}
+
+function isAtomcodeCliArgs(cliArgs: readonly string[], cliBin?: string): boolean {
+  if (cliArgs.some(a =>
+    a === '--atomcode-bin'
+    || a.startsWith('--atomcode-bin=')
+    || a === '__atomcode-runner'
+    || /(?:^|[/\\])atomcode-runner(?:\.[cm]?[jt]s)?$/.test(a),
+  )) {
+    return true;
+  }
+  return typeof cliBin === 'string' && /(?:^|[/\\])atomcode$/.test(cliBin);
 }
 
 /**
@@ -567,6 +617,75 @@ export function planMacQoderConfigRoot(input: {
   return { hostRoot, cloneRoot: join(input.sessionRoot, 'qoder-config'), reuseFarmCoreClone: false };
 }
 
+export interface PlanMacAtomcodeConfigRootInput {
+  cliArgs: readonly string[];
+  cliBin?: string;
+  hostEnv?: NodeJS.ProcessEnv;
+  homeReal: string;
+  homeCloneRoot: string;
+  sessionRoot: string;
+  /** Whether `<homeCloneRoot>/.atomcode` is a real materialised directory (the
+   *  farm's required core clone succeeded), not a symlink or missing. */
+  farmAtomcodeCoreCloneReady: boolean;
+  canonical: (path: string) => string;
+}
+
+/**
+ * Plan where AtomCode's effective data/config root lives inside a macOS scratch
+ * session. The atomcode runner lets `--data-dir` override `ATOMCODE_HOME`
+ * (src/atomcode-runner.ts), and the adapter derives `--data-dir` from the
+ * host's `ATOMCODE_HOME` / `~/.atomcode` before the sandbox exists. Resolution
+ * order: `--data-dir` flag (ignored for MiniMax runners which also pass
+ * `--data-dir` for `MINIMAX_DATA_DIR`) → `hostEnv.ATOMCODE_HOME` → default
+ * `~/.atomcode` (only when invoking AtomCode), expanding `~` against
+ * `homeReal`. The symlink-farm only COW-clones a real top-level `~/.atomcode`;
+ * every custom or symlinked root needs its own session-owned required clone
+ * under `<sessionRoot>/atomcode-config`. Pure: the caller performs the clone
+ * and synchronizes BOTH `env.ATOMCODE_HOME` and `--data-dir` argv to
+ * {@link MacAtomcodeRootPlan.cloneRoot}.
+ */
+export function planMacAtomcodeConfigRoot(
+  input: PlanMacAtomcodeConfigRootInput,
+): MacAtomcodeRootPlan | null {
+  const isMinimax = isMinimaxCliArgs(input.cliArgs);
+  const flagRaw = isMinimax ? undefined : extractMacCliFlagValue(input.cliArgs, '--data-dir');
+
+  let candidate: string | null = null;
+  if (flagRaw !== undefined) {
+    candidate = expandMacHomePath(flagRaw, input.homeReal);
+    if (!candidate) return null;
+  } else {
+    const envRaw = input.hostEnv?.ATOMCODE_HOME;
+    if (typeof envRaw === 'string' && envRaw.trim()) {
+      candidate = expandMacHomePath(envRaw, input.homeReal);
+      if (!candidate) return null;
+    } else if (isAtomcodeCliArgs(input.cliArgs, input.cliBin)) {
+      candidate = join(input.homeReal, '.atomcode');
+    } else {
+      return null;
+    }
+  }
+
+  const hostRoot = input.canonical(candidate);
+  const standardHostRoot = input.canonical(join(input.homeReal, '.atomcode'));
+  const standardCloneRoot = join(input.homeCloneRoot, '.atomcode');
+  if (input.farmAtomcodeCoreCloneReady && hostRoot === standardHostRoot) {
+    return { hostRoot, cloneRoot: standardCloneRoot, reuseFarmCoreClone: true };
+  }
+  return { hostRoot, cloneRoot: join(input.sessionRoot, 'atomcode-config'), reuseFarmCoreClone: false };
+}
+
+/** True when cloning `hostRoot` into `cloneRoot` under `sessionRoot` would
+ *  self-recurse or alias the session tree itself (source contains the clone
+ *  destination, or source lives inside the session root). */
+export function isMacConfigRootSelfReferential(
+  hostRoot: string,
+  cloneRoot: string,
+  sessionRoot: string,
+): boolean {
+  return isMacPathWithin(cloneRoot, hostRoot) || isMacPathWithin(hostRoot, sessionRoot);
+}
+
 /** Normalize a path for containment compares: strip trailing separators but
  *  keep the root separator `/` (stripping it would turn `/` into `''`). */
 function normMacContainPath(p: string): string {
@@ -592,22 +711,23 @@ export function isMacPathWithin(child: string, parent: string): boolean {
 }
 
 /**
- * Bidirectional containment check between the planned qoder source root and
- * the REAL paths the Seatbelt profile seals read+write (authority roots,
- * caller deny paths, macOS lark-keystore paths, nested subpath denies).
+ * Bidirectional containment check between a planned CLI config/data source root
+ * (Qoder `--config-dir`, AtomCode `--data-dir` / `ATOMCODE_HOME`) and the REAL
+ * paths the Seatbelt profile seals read+write (authority roots, caller deny
+ * paths, macOS lark-keystore paths, nested subpath denies).
  *
- * A qoder root that overlaps a sealed path in EITHER direction must not be
+ * A config root that overlaps a sealed path in EITHER direction must not be
  * COW-cloned into a reopened session tree: cloning copies the sealed content
- * (e.g. an explicitly denied `~/.qoder`, or `QODER_CONFIG_DIR` under
- * `~/.botmux`), and the deeper writable grant on the clone would re-open it
- * with no matching deny. Returns the most specific (longest) overlapping
+ * (e.g. an explicitly denied `~/.qoder` or `~/.atomcode`, or a custom root
+ * under `~/.botmux`), and the deeper writable grant on the clone would re-open
+ * it with no matching deny. Returns the most specific (longest) overlapping
  * sealed root for the failure detail, or null when disjoint.
  *
  * Note: write-only farm-degraded seals (non-core custom dirs whose host writes
  * are denied while a COW clone is the intended writable copy) are NOT part of
  * `sealedRoots` — callers pass only read+write credential/authority seals.
  */
-export function findMacQoderSealedOverlap(
+export function findMacConfigRootSealedOverlap(
   hostRoot: string,
   sealedRoots: readonly string[],
 ): string | null {
@@ -622,6 +742,9 @@ export function findMacQoderSealedOverlap(
   }
   return best;
 }
+
+export const findMacQoderSealedOverlap = findMacConfigRootSealedOverlap;
+export const findMacAtomcodeSealedOverlap = findMacConfigRootSealedOverlap;
 
 /** prepareMacScratchSandboxDetailed without the reason: null on any failure. */
 export function prepareMacScratchSandbox(opts: PrepareMacScratchOpts): MacScratchSandboxSpawn | null {
@@ -666,9 +789,9 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
     cleanedUp = true;
     // Clones hold clonefile copies (no -p, but mode bits are preserved: a 555
     // dir would defeat rm) and symlinks. Strip flags, ACLs AND add user-write
-    // recursively over the WHOLE session root (the qoder config clone lives
-    // beside clone/) before deleting — otherwise read-only subtrees leak as
-    // residuals (sweep/teardown share this function).
+    // recursively over the WHOLE session root (dedicated qoder/atomcode config
+    // clones live beside clone/) before deleting — otherwise read-only subtrees
+    // leak as residuals (sweep/teardown share this function).
     spawnSync('/usr/sbin/chflags', ['-R', 'nouchg,noschg', sessionRoot], { stdio: 'ignore' });
     spawnSync('/bin/chmod', ['-RN', sessionRoot], { stdio: 'ignore' });
     spawnSync('/bin/chmod', ['-R', 'u+w', sessionRoot], { stdio: 'ignore' });
@@ -852,87 +975,135 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
   }
   try { mkdirSync(chdirInSandbox, { recursive: true }); } catch { /* exists */ }
 
-  // ── 2b. Qoder authoritative config root ───────────────────────────────────
-  // The qoder runner gives `--config-dir` precedence over QODER_CONFIG_DIR
-  // (src/qoder-runner.ts), and the adapter derives that flag from the host's
-  // QODER_CONFIG_DIR / ~/.qoder before this sandbox exists — so the argv
-  // value is authoritative. The symlink-farm only COW-clones the standard
-  // top-level `~/.qoder` entry; a custom root (a non-core dir under HOME, a
-  // path outside HOME, or a `~/.qoder` symlink whose canonical target is a
-  // sealed farm entry) would otherwise resolve back to the host (write-sealed
-  // → CLI cannot persist state) or to a host-writable temp area (isolation
-  // bypass). Resolve the ACTUAL root, give it a session-owned required COW
-  // clone, and point env + argv at that one real entity below.
-  const farmQoderCoreCloneReady = (() => {
+  // ── 2b. Authoritative CLI config roots (Qoder & AtomCode) ──────────────────
+  // Both runners give their explicit CLI flag (`--config-dir` for Qoder,
+  // `--data-dir` for AtomCode) precedence over the corresponding env var
+  // (`QODER_CONFIG_DIR`, `ATOMCODE_HOME`). The symlink-farm only COW-clones a
+  // real top-level `~/.qoder` / `~/.atomcode` entry; a custom root (non-core
+  // dir under HOME, path outside HOME, or a symlinked default dir) would
+  // otherwise resolve back to the host (write-sealed → crash on write) or to a
+  // host-writable temp area (isolation bypass). Resolve the ACTUAL root, check
+  // sealed-root overlaps + self-recursion, COW-clone into a session-owned dir,
+  // and synchronize env + argv to that one real clone below.
+  const isFarmCoreCloneReady = (dirName: string): boolean => {
     try {
-      const st = lstatSync(join(homeCloneRoot, '.qoder'));
+      const st = lstatSync(join(homeCloneRoot, dirName));
       return st.isDirectory() && !st.isSymbolicLink();
     } catch {
       return false;
     }
-  })();
+  };
+  const sealedConfigRoots: string[] = [];
+  const addSealedConfigRoot = (p: string | undefined): void => {
+    if (!p) return;
+    const c = canonical(p);
+    if (!c || !isAbsolute(c)) return;
+    if (c === sessionRoot || c.startsWith(sessionRoot + sep)) return;
+    sealedConfigRoots.push(c);
+  };
+  for (const r of authorityRoots) addSealedConfigRoot(r);
+  for (const p of opts.denyPaths ?? []) addSealedConfigRoot(p);
+  for (const p of macLarkKeystoreDenies(homeReal)) addSealedConfigRoot(p);
+  for (const p of opts.subpathDenyPaths ?? []) addSealedConfigRoot(p);
+
+  const materializeConfigRoot = (
+    label: 'qoder' | 'atomcode',
+    plan: MacConfigRootPlan,
+    sealedReason: 'mac-qoder-root-sealed' | 'mac-atomcode-root-sealed',
+  ): { ok: true; cloneRoot: string; extraWritable: string[] } | { ok: false; result: MacScratchPrepareResult } => {
+    // P1 guard: a dedicated config clone must never copy a path the profile
+    // seals read+write (authority roots, caller deny paths, macOS lark
+    // keystores, nested subpath denies). Write-only farm degraded seals are
+    // deliberately absent: a non-core custom config root is supposed to get a
+    // writable COW clone while its host stays write-sealed.
+    const overlap = findMacConfigRootSealedOverlap(plan.hostRoot, sealedConfigRoots);
+    if (overlap) {
+      console.error(`[scratch-darwin] ${label} config root ${plan.hostRoot} overlaps sealed path ${overlap} — refusing (fail closed)`);
+      return {
+        ok: false,
+        result: fail(`${label}-root-sealed`, {
+          reason: sealedReason,
+          detail: `${plan.hostRoot} overlaps ${overlap}`,
+        }),
+      };
+    }
+    // Structural guard: refuse self-referential layouts where the source root
+    // contains the clone destination (e.g. config root = $TMPDIR / dataDir) or
+    // where the source lives inside the session tree itself.
+    if (isMacConfigRootSelfReferential(plan.hostRoot, plan.cloneRoot, sessionRoot)) {
+      const containsDest = isMacPathWithin(plan.cloneRoot, plan.hostRoot);
+      const detail = containsDest
+        ? `${label} config root ${plan.hostRoot} contains the clone destination`
+        : `${label} config root ${plan.hostRoot} is inside the session root`;
+      console.error(`[scratch-darwin] ${detail} — refusing self-referential clone`);
+      return {
+        ok: false,
+        result: fail(`${label}-config-clone`, {
+          reason: 'mac-clone-failed',
+          detail,
+        }),
+      };
+    }
+    if (!plan.reuseFarmCoreClone) {
+      cloneOrDegrade(plan.hostRoot, plan.cloneRoot, 'core');
+      if (failedCore.length > 0) {
+        console.error(`[scratch-darwin] required ${label} config clone failed: ${plan.hostRoot}`);
+        return {
+          ok: false,
+          result: fail(`${label}-config-clone`, { reason: 'mac-clone-failed', detail: plan.hostRoot }),
+        };
+      }
+    }
+    // A dedicated clone sits beside clone/ under sessionRoot, so it needs its
+    // own profile write grant (the homeCloneRoot grant does not cover it).
+    return {
+      ok: true,
+      cloneRoot: plan.cloneRoot,
+      extraWritable: plan.reuseFarmCoreClone ? [] : [plan.cloneRoot],
+    };
+  };
+
+  const extraConfigWritable: string[] = [];
+
   const qoderPlan = planMacQoderConfigRoot({
     cliArgs: opts.cliArgs,
     homeReal,
     homeCloneRoot,
     sessionRoot,
-    farmQoderCoreCloneReady,
+    farmQoderCoreCloneReady: isFarmCoreCloneReady('.qoder'),
     canonical,
   });
   let qoderConfigClone: string | undefined;
   if (qoderPlan) {
-    // P1 guard (R3 review #6208557136): the qoder clone must never copy a
-    // path the profile seals read+write. Build the sealed real-path set from
-    // the same sources the profile later denies (authority roots, caller deny
-    // paths, macOS lark keystores, nested subpath denies). The session's own
-    // tree is excluded (caller denies exclude it too). Write-only farm
-    // degraded seals are deliberately absent: a non-core custom config root
-    // is supposed to get a writable COW clone while its host stays write-sealed.
-    const qoderSealedRoots: string[] = [];
-    const addQoderSealed = (p: string | undefined): void => {
-      if (!p) return;
-      const c = canonical(p);
-      if (!c || !isAbsolute(c)) return;
-      if (c === sessionRoot || c.startsWith(sessionRoot + sep)) return;
-      qoderSealedRoots.push(c);
-    };
-    for (const r of authorityRoots) addQoderSealed(r);
-    for (const p of opts.denyPaths ?? []) addQoderSealed(p);
-    for (const p of macLarkKeystoreDenies(homeReal)) addQoderSealed(p);
-    for (const p of opts.subpathDenyPaths ?? []) addQoderSealed(p);
-    const overlap = findMacQoderSealedOverlap(qoderPlan.hostRoot, qoderSealedRoots);
-    if (overlap) {
-      console.error(`[scratch-darwin] qoder config root ${qoderPlan.hostRoot} overlaps sealed path ${overlap} — refusing (fail closed)`);
-      return fail('qoder-root-sealed', {
-        reason: 'mac-qoder-root-sealed',
-        detail: `${qoderPlan.hostRoot} overlaps ${overlap}`,
-      });
-    }
-    qoderConfigClone = qoderPlan.cloneRoot;
-    // Structural guard: the clone destination must not sit INSIDE the source
-    // root (e.g. QODER_CONFIG_DIR=$TMPDIR while the data/session tree lives
-    // under it) — `cp -cR` would copy a tree into its own descendant and
-    // recurse/timeout. Refuse with the ordinary clone failure instead.
-    if (isMacPathWithin(qoderConfigClone, qoderPlan.hostRoot)) {
-      console.error(`[scratch-darwin] qoder clone destination ${qoderConfigClone} is inside source root ${qoderPlan.hostRoot} — refusing self-referential clone`);
-      return fail('qoder-config-clone', {
-        reason: 'mac-clone-failed',
-        detail: `qoder config root ${qoderPlan.hostRoot} contains the clone destination`,
-      });
-    }
-    if (!qoderPlan.reuseFarmCoreClone) {
-      cloneOrDegrade(qoderPlan.hostRoot, qoderConfigClone, 'core');
-      if (failedCore.length > 0) {
-        console.error(`[scratch-darwin] required qoder config clone failed: ${qoderPlan.hostRoot}`);
-        return fail('qoder-config-clone', { reason: 'mac-clone-failed', detail: qoderPlan.hostRoot });
-      }
-    }
+    const res = materializeConfigRoot('qoder', qoderPlan, 'mac-qoder-root-sealed');
+    if (!res.ok) return res.result;
+    qoderConfigClone = res.cloneRoot;
+    extraConfigWritable.push(...res.extraWritable);
   }
-  // The dedicated clone sits beside clone/ under sessionRoot, so it needs its
-  // own profile write grant (the homeCloneRoot grant does not cover it).
-  const qoderExtraWritable = qoderPlan && !qoderPlan.reuseFarmCoreClone && qoderConfigClone
-    ? [qoderConfigClone]
-    : [];
+
+  // Only read ambient process.env.ATOMCODE_HOME when actually invoking AtomCode
+  // (so an unrelated shell export never breaks Claude/Codex/Qoder/MiniMax);
+  // honor an explicitly supplied opts.hostEnv unless invoking Qoder/MiniMax.
+  const atomcodeHostEnv = opts.hostEnv !== undefined
+    ? (isQoderCliArgs(opts.cliArgs) || isMinimaxCliArgs(opts.cliArgs) ? undefined : opts.hostEnv)
+    : (isAtomcodeCliArgs(opts.cliArgs, opts.cliBin) ? process.env : undefined);
+  const atomcodePlan = planMacAtomcodeConfigRoot({
+    cliArgs: opts.cliArgs,
+    cliBin: opts.cliBin,
+    hostEnv: atomcodeHostEnv,
+    homeReal,
+    homeCloneRoot,
+    sessionRoot,
+    farmAtomcodeCoreCloneReady: isFarmCoreCloneReady('.atomcode'),
+    canonical,
+  });
+  let atomcodeConfigClone: string | undefined;
+  if (atomcodePlan) {
+    const res = materializeConfigRoot('atomcode', atomcodePlan, 'mac-atomcode-root-sealed');
+    if (!res.ok) return res.result;
+    atomcodeConfigClone = res.cloneRoot;
+    extraConfigWritable.push(...res.extraWritable);
+  }
 
   const mappings: ScratchPathMapping[] = [
     { from: homeReal, to: homeCloneRoot },
@@ -958,7 +1129,9 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
     dataDir,
     outbox,
     shimBin,
+    hostEnv: opts.hostEnv,
     mcpSocket: sandboxMcpSocket,
+    atomcodeHome: atomcodeConfigClone ?? join(homeCloneRoot, '.atomcode'),
     qoderConfigDir: qoderConfigClone ?? join(homeCloneRoot, '.qoder'),
   });
 
@@ -1021,7 +1194,7 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
   const lines = buildMacScratchProfile({
     net: opts.net !== false,
     authorityRootDenies: [...authorityRoots].sort((a, b) => b.length - a.length),
-    writable: [homeCloneRoot, workCloneRoot, tmp, outbox, shimBin, ...qoderExtraWritable],
+    writable: [homeCloneRoot, workCloneRoot, tmp, outbox, shimBin, ...extraConfigWritable],
     hostWritable,
     readOnlyPaths,
     fileDenyPaths: [...new Set([...callerFileDenies, ...macLarkDenies, ...subpathDenies])],
@@ -1036,13 +1209,15 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
   let execBin: string;
   try { execBin = realpathSync(opts.cliBin); } catch { execBin = opts.cliBin; }
   const remappedCliArgs = remapMacScratchCliArgs(opts.cliArgs, homeReal, homeCloneRoot);
-  // The qoder runner lets `--config-dir` override QODER_CONFIG_DIR; rewrite
-  // the flag to the SAME session-owned clone the env uses. The lexical HOME
-  // remap alone can land on a farm symlink that resolves back to the host for
-  // non-standard config roots (see planMacQoderConfigRoot).
-  const finalCliArgs = qoderConfigClone
+  // Both runners let their explicit dir flag override the env var; rewrite the
+  // flag to the SAME session-owned clone the env uses. The lexical HOME remap
+  // alone can land on a write-sealed farm symlink or diverge for external roots.
+  let finalCliArgs = qoderConfigClone
     ? rewriteMacCliFlagValue(remappedCliArgs, '--config-dir', qoderConfigClone)
     : remappedCliArgs;
+  if (atomcodeConfigClone) {
+    finalCliArgs = rewriteMacCliFlagValue(finalCliArgs, '--data-dir', atomcodeConfigClone);
+  }
   const args = ['-f', profilePath, execBin, ...finalCliArgs];
 
   const meta: MacScratchMeta = {
@@ -1106,7 +1281,7 @@ export function attachMacScratchSession(opts: { sessionId: string; dataDir: stri
 export function teardownMacScratchSession(sessionId: string, dataDirInput: string): void {
   if (!/^[A-Za-z0-9_-]+$/.test(sessionId)) return;
   const sessionRoot = join(canonical(dataDirInput), 'sandboxes', sessionId);
-  // Walk the whole session root: the qoder config clone lives beside clone/.
+  // Walk the whole session root: dedicated qoder/atomcode config clones live beside clone/.
   spawnSync('/usr/sbin/chflags', ['-R', 'nouchg,noschg', sessionRoot], { stdio: 'ignore' });
   spawnSync('/bin/chmod', ['-RN', sessionRoot], { stdio: 'ignore' });
   // Read-only (555) cloned dirs need a user-write bit or rm fails EACCES.

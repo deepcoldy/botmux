@@ -190,6 +190,39 @@ describe('仅关闭，不投递', () => {
     expect(callbackButtons(updated[0]!.card)).toHaveLength(0);
     expect(delivered).toEqual([]);
   });
+  it('级联关闭的子卡重试耗尽后，幂等重试会补刷当前子树卡片且不重复记账', async () => {
+    const root = await addDecide();
+    const childRes = await service.cli({
+      action: 'add', title: '子任务', fields: { question: '继续吗？' }, options: ['A=继续', 'B=停止'], parent: String(root), noChat: '测试',
+    }, { sessionId: 's' }) as { item: { seq: number; rev: number } };
+    const child = childRes.item.seq;
+    await service.cardsIdle();
+    expect(sent).toHaveLength(2);
+    const childMessage = service.store().getCard(APP, child)!.messageId;
+    (service.cards as any).deps.retryDelays = [5, 5];
+    updateImpl = async messageId => { if (messageId === childMessage) throw new Error('rate limited'); };
+    const rootRev = service.store().getItem(APP, root)!.rev;
+    service.closeInChat(root, rootRev, 'local', { closeChildren: true });
+    await service.cardsIdle();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    await service.cardsIdle();
+    expect(updated.some(update => update.messageId === childMessage)).toBe(false);
+
+    updated.length = 0;
+    updateImpl = async () => {};
+    const eventsBefore = [root, child].map(seq => service.store().events(APP, seq));
+    const again = service.closeInChat(root, rootRev, 'local', { closeChildren: true });
+    await service.cardsIdle();
+    expect(again).toMatchObject({ duplicate: true, closedSeqs: [] });
+    expect(updated.map(update => update.messageId)).toEqual([childMessage]);
+    expect(updated[0]!.card.header.template).toBe('grey');
+    expect(callbackButtons(updated[0]!.card)).toHaveLength(0);
+    expect([root, child].map(seq => service.store().events(APP, seq))).toEqual(eventsBefore);
+    expect(service.store().listBatches(APP)).toEqual([]);
+    expect(delivered).toEqual([]);
+    service.cards!.stop();
+  });
+
   it('非 owner、旧版内容、被替换卡片和已禁用卡片均不能关闭', async () => {
     const seq = await addDecide();
     const value = closeValue(currentCard());
