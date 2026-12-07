@@ -4178,7 +4178,18 @@ function buildChatBotsFromMembersBotsApi(
   return out;
 }
 
-export async function listChatBotMembers(larkAppId: string, chatId: string): Promise<ChatBotMember[]> {
+/**
+ * Bot members of a chat with a reliability flag. `reliable` is true only when the
+ * dedicated `/members/bots` discovery succeeded and its observer-scoped list was
+ * returned; otherwise the result is the legacy merge of locally-configured bots
+ * plus event-observed bots, which is a PARTIAL list (pure remote/federation bots
+ * are absent). Callers that use membership absence as negative evidence (e.g.
+ * post-invite read-back) must not treat `reliable:false` rows as proof of absence.
+ */
+export async function listChatBotMembersWithStatus(
+  larkAppId: string,
+  chatId: string,
+): Promise<{ members: ChatBotMember[]; reliable: boolean }> {
   // Single name-key normalizer used for EVERY cross-source name match below
   // (cross-ref ⇄ bots-info ⇄ observed). Trim-only: strips incidental leading/
   // trailing whitespace but stays case-sensitive, so two genuinely distinct bots
@@ -4266,7 +4277,10 @@ export async function listChatBotMembers(larkAppId: string, chatId: string): Pro
       const apiResult = await listChatBotsViaMembersBots(larkAppId, chatId, discovery.listBotsApiTimeoutMs);
       if (apiResult.ok) {
         listBotsApiFailures.delete(failureKey);
-        return buildChatBotsFromMembersBotsApi(apiResult.items, larkAppId, configured, crossRef, norm);
+        return {
+          members: buildChatBotsFromMembersBotsApi(apiResult.items, larkAppId, configured, crossRef, norm),
+          reliable: true,
+        };
       }
       if (apiResult.cacheable) {
         listBotsApiFailures.set(failureKey, { reason: apiResult.reason, expiresAt: now + LIST_BOTS_API_FAILURE_TTL_MS });
@@ -4333,7 +4347,13 @@ export async function listChatBotMembers(larkAppId: string, chatId: string): Pro
     logger.debug(`Failed to load observed bots for ${chatId}: ${err}`);
   }
 
-  return configured;
+  return { members: configured, reliable: false };
+}
+
+/** Bot members of a chat (legacy entries-only shape). Use
+ *  {@link listChatBotMembersWithStatus} when absence is used as evidence. */
+export async function listChatBotMembers(larkAppId: string, chatId: string): Promise<ChatBotMember[]> {
+  return (await listChatBotMembersWithStatus(larkAppId, chatId)).members;
 }
 
 /** Current application only. Throws on missing scope/unknown membership. */

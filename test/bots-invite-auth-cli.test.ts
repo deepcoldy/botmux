@@ -398,8 +398,8 @@ describe('bots invite --bot scheduled-turn exact-live authorization (R4 P2-1)', 
   }, 240_000);
 });
 
-describe('bots invite --bot incomplete remote roster gate (R4 P2-2)', () => {
-  it('refuses name refs when a configured hub source fails, but allows explicit appId refs', () => {
+describe('bots invite --bot incomplete remote roster gate (R4 P2-2 / R7 strict appId)', () => {
+  it('blocks name and appId-shaped-but-unknown refs when a hub source fails; allows exact known appId', () => {
     const f = makeFixture();
     try {
       // One membership pointing at a closed local port: roster fetch fails fast.
@@ -409,29 +409,42 @@ describe('bots invite --bot incomplete remote roster gate (R4 P2-2)', () => {
           syncToken: 'tok', deploymentId: 'd1', joinedAt: 1,
         },
       }));
-      // Session bot (operator allowlist) + a local same-name candidate.
+      // Session bot (operator allowlist) + local candidates.
       writeFileSync(join(f.root, '.botmux', 'bots.json'), JSON.stringify([
         { larkAppId: APP, cliId: 'claude-code', larkAppSecret: 'test-secret', allowedUsers: ['ou_owner'] },
         { larkAppId: 'cli_local_nova', cliId: 'claude-code', larkAppSecret: 'test-secret', allowedUsers: [] },
+        { larkAppId: 'cli_local_clinova', cliId: 'claude-code', larkAppSecret: 'test-secret', allowedUsers: [] },
       ]));
-      // bots-info gives the local candidate its display name 'Nova' (names live
-      // in bots-info.json, not bots.json), so without the gate the name would
-      // silently resolve to the local app despite the failed remote hub.
+      // bots-info gives display names: 'Nova' for cli_local_nova and a
+      // `cli_nova`-shaped NAME for cli_local_clinova (the R7 finding-1 case).
       writeFileSync(join(f.dataDir, 'bots-info.json'), JSON.stringify([
         { larkAppId: 'cli_local_nova', botName: 'Nova' },
+        { larkAppId: 'cli_local_clinova', botName: 'cli_nova' },
       ]));
       seedMarkerTurn(f, 'ou_owner');
 
+      const gateMarker = '无法在当前名册中按精确 appId 确认';
+
       const byName = runInvite(f, { BOTMUX_LARK_APP_ID: APP }, ['--chat', CHAT, '--bot', 'Nova']);
       expect(byName.code, byName.out).toBe(1);
-      expect(byName.out).toContain('名册有 1 个远端来源获取失败');
+      expect(byName.out).toContain(gateMarker);
+      expect(byName.out).toContain('Nova');
       expect(byName.out).toContain('http://127.0.0.1:1');
-      expect(byName.out).not.toContain('无法解析的 --bot 引用');
 
-      const byAppId = runInvite(f, { BOTMUX_LARK_APP_ID: APP }, ['--chat', CHAT, '--bot', 'cli_unknown_remote']);
-      expect(byAppId.code, byAppId.out).toBe(1);
-      expect(byAppId.out).toContain('无法解析的 --bot 引用');
-      expect(byAppId.out).not.toContain('名册有');
+      // `cli_nova` is appId-SHAPED but is a display name of cli_local_clinova
+      // and not a known appId: the strict gate must block the name fallback.
+      const byCliShapedName = runInvite(f, { BOTMUX_LARK_APP_ID: APP }, ['--chat', CHAT, '--bot', 'cli_nova']);
+      expect(byCliShapedName.code, byCliShapedName.out).toBe(1);
+      expect(byCliShapedName.out).toContain(gateMarker);
+      expect(byCliShapedName.out).toContain('cli_nova');
+      expect(byCliShapedName.out).not.toContain('无法解析的 --bot 引用');
+
+      // A ref exactly matching a locally-known appId passes the gate and enters
+      // the invite path (it then fails on the fake Lark transport, not the gate).
+      const byKnownAppId = runInvite(f, { BOTMUX_LARK_APP_ID: APP }, ['--chat', CHAT, '--bot', 'cli_local_nova']);
+      expect(byKnownAppId.code, byKnownAppId.out).toBe(1);
+      expect(byKnownAppId.out).not.toContain(gateMarker);
+      expect(byKnownAppId.out).toContain('查不到群');
     } finally {
       rmSync(f.root, { recursive: true, force: true });
     }

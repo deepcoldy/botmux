@@ -84,6 +84,28 @@ describe('fetchTeamBotDirectoryWithStatus', () => {
     expect(status.entries).toEqual([]);
   });
 
+  it('treats a 200 roster with malformed bot rows (missing appId) as a failed source', async () => {
+    const dataDir = makeDataDir({
+      'http://hub-malformed.example::t1': {
+        hubUrl: 'http://hub-malformed.example', teamId: 't1', teamName: 'Malformed',
+        syncToken: 'tok', deploymentId: 'd1', joinedAt: 1,
+      },
+    });
+    const fetcher: Fetcher = async () => ({
+      ok: true, status: 200,
+      // One row lacks larkAppId (silently dropped by the old parser while the
+      // source was still reported healthy), one valid row.
+      json: async () => ({ ok: true, bots: [
+        { name: 'GhostNova' },
+        { name: 'RealBot', larkAppId: 'cli_real_bot' },
+      ] }),
+    });
+    const status = await fetchTeamBotDirectoryWithStatus(dataDir, { fetcher });
+    expect(status.remoteFailures).toEqual(['http://hub-malformed.example']);
+    // The well-formed row is still returned for exact-appId use.
+    expect(status.entries.map(e => e.larkAppId)).toEqual(['cli_real_bot']);
+  });
+
   it('reports no failures when every hub roster is complete', async () => {
     const dataDir = makeDataDir({
       'http://hub-ok.example::t1': {

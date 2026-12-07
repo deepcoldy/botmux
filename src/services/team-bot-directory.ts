@@ -110,14 +110,27 @@ export async function fetchRemoteHubBotDirectoryWithStatus(
         failedHubs.push(m.hubUrl);
         continue;
       }
+      let malformedRows = 0;
       for (const b of j.bots) {
-        const bname = typeof b?.name === 'string' ? b.name : '';
-        // #668：hub roster 也带 larkTransportEnabled（buildFederatedRoster 透传）——
-        // 显式 false 的 core-only bot 不能作群成员，剔除。
-        if (bname && typeof b?.larkAppId === 'string' && b.larkAppId && !isNoTransport(b?.larkTransportEnabled)) {
-          const dep = typeof b?.deployment?.name === 'string' ? `${m.hubUrl}/${b.deployment.name}` : m.hubUrl;
-          out.push({ larkAppId: b.larkAppId, botName: bname, source: dep });
+        const bname = typeof b?.name === 'string' ? b.name.trim() : '';
+        const bAppId = typeof b?.larkAppId === 'string' ? b.larkAppId.trim() : '';
+        if (!bname || !bAppId) {
+          // A row without a usable name/appId makes the payload an incomplete
+          // directory; the old parser silently dropped it while the hub was still
+          // reported healthy, which let name resolution miss a same-named remote.
+          malformedRows++;
+          continue;
         }
+        // #668：hub roster 也带 larkTransportEnabled（buildFederatedRoster 透传）——
+        // 显式 false 的 core-only bot 是合法条目，按能力边界剔除，不算畸形。
+        if (!isNoTransport(b?.larkTransportEnabled)) {
+          const dep = typeof b?.deployment?.name === 'string' ? `${m.hubUrl}/${b.deployment.name}` : m.hubUrl;
+          out.push({ larkAppId: bAppId, botName: bname, source: dep });
+        }
+      }
+      if (malformedRows > 0) {
+        logger.warn(`[team-bot-directory] hub roster from ${m.hubUrl} has ${malformedRows} malformed bot row(s); treating source as incomplete`);
+        failedHubs.push(m.hubUrl);
       }
     } catch (e: any) {
       logger.warn(`[team-bot-directory] hub roster from ${m.hubUrl} errored: ${e?.message ?? e}`);

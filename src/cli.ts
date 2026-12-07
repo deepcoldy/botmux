@@ -23652,22 +23652,31 @@ async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; js
     proxyAppId = proxy!.larkAppId;
   }
 
-  const { resolveInviteBotRefs, runLocalInvite, localInviteJsonStatus, isLarkAppIdRef } = await import('./cli/bots-invite-local.js');
+  const { resolveInviteBotRefs, runLocalInvite, localInviteJsonStatus } = await import('./cli/bots-invite-local.js');
   const { readBotsInfoEntries } = await import('./im/lark/invite-command.js');
   const { fetchTeamBotDirectoryWithStatus } = await import('./services/team-bot-directory.js');
   const directoryStatus = await fetchTeamBotDirectoryWithStatus(dataDir);
   const teamDirectory = directoryStatus.entries;
-  // A failed remote hub makes the merged roster incomplete: a name that looks
-  // unique locally could be a same-named bot on the unreachable hub. Refuse
-  // NAME-based writes while any remote source failed; explicit cli_ appIds are
-  // exact-matched against the available roster (missing → invalid, fail-closed).
-  // With no remote source configured there are no failures and local names work.
-  if (directoryStatus.remoteFailures.length > 0 && mode.botRefs.some(ref => !isLarkAppIdRef(ref))) {
-    fail(`团队/联邦名册有 ${directoryStatus.remoteFailures.length} 个远端来源获取失败（${directoryStatus.remoteFailures.join('、')}），名册不完整时按名字解析可能把跨机同名 bot 误判为本机 bot。\n请稍后重试，或直接用 larkAppId（cli_…）指定目标。`);
+  const localBotInfo = readBotsInfoEntries().filter(b => !apiOnlyIds.has(b.larkAppId));
+  // A failed/malformed remote source makes the roster incomplete. In that state
+  // the only safe reference is an appId EXACTLY present in the available
+  // rosters: name resolution (including `cli_`-prefixed display names that miss
+  // exact appId and fall back to name matching) could silently pick a same-named
+  // local bot. With no remote failures the full merge + ambiguity rules apply.
+  if (directoryStatus.remoteFailures.length > 0) {
+    const knownAppIds = new Set<string>([
+      ...configs.map(c => c.larkAppId),
+      ...localBotInfo.map(b => b.larkAppId),
+      ...teamDirectory.map(d => d.larkAppId),
+    ]);
+    const unconfirmed = mode.botRefs.map(r => r.trim()).filter(ref => !knownAppIds.has(ref));
+    if (unconfirmed.length > 0) {
+      fail(`团队/联邦名册有 ${directoryStatus.remoteFailures.length} 个远端来源获取失败或返回畸形名册（${directoryStatus.remoteFailures.join('、')}），名册不完整：以下引用无法在当前名册中按精确 appId 确认（${unconfirmed.join(', ')}）。\n按名字解析（含 cli_ 开头但并非已知 appId 的显示名）在名册残缺时可能误选本机同名 bot；请稍后重试，或使用完整名册中可确认的 larkAppId。`);
+    }
   }
   const resolved = resolveInviteBotRefs(mode.botRefs, {
     localConfigs: configs.map(c => ({ larkAppId: c.larkAppId, cliId: c.cliId })),
-    localBotInfo: readBotsInfoEntries().filter(b => !apiOnlyIds.has(b.larkAppId)),
+    localBotInfo,
     teamDirectory,
     // apiOnly/local core-only apps must never be invite targets even if a stale
     // platform/federation roster still advertises their appId.
@@ -23686,7 +23695,7 @@ async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; js
   }
   if (resolved.targets.length === 0) fail('没有要补的 bot。');
 
-  const { getChatModeStrict, listChatBotMembers } = await import('./im/lark/client.js');
+  const { getChatModeStrict, listChatBotMembers, listChatBotMembersWithStatus } = await import('./im/lark/client.js');
   const { isPlatformHallChat } = await import('./services/platform-team-store.js');
   const { addBotToChat } = await import('./services/groups-store.js');
   const result = await runLocalInvite({ proxyAppId: proxyAppId!, chatId: chatId!, targets: resolved.targets }, {
@@ -23696,11 +23705,21 @@ async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; js
       (await listChatBotMembers(proxy, id)).map(m => m.larkAppId).filter((x): x is string => !!x),
     ),
     // Post-write read-back with the pure function's one-retry delay; reconciles
-    // ACK-ok-but-absent targets into failures instead of reporting false added.
-    // Keep empty-larkAppId remote rows (observer-scoped name-only members) so
-    // the pure reconciliation can match them by display name.
-    readBackPresent: async (proxy, id) => (await listChatBotMembers(proxy, id))
-      .map(m => ({ larkAppId: m.larkAppId || undefined, displayName: m.displayName })),
+    // ACK-ok-but-unconfirmed targets into failures instead of reporting false
+    // added. Member rows keep empty-larkAppId remote entries for name matching;
+    // `reliable:false` (degraded discovery) makes the pure layer skip absence
+    // judgments and warn instead.
+    readBackPresent: async (proxy, id) => {
+      const { members, reliable } = await listChatBotMembersWithStatus(proxy, id);
+      return {
+        rows: members.map(m => ({
+          larkAppId: m.larkAppId || undefined,
+          displayName: m.displayName,
+          openId: m.openId || undefined,
+        })),
+        reliable,
+      };
+    },
     addBots: addBotToChat,
     warn: msg => console.error(`⚠️  ${msg}`),
   });
