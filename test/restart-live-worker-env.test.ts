@@ -46,6 +46,7 @@ import {
   __testOnly_resetRestartCoordinator,
 } from '../src/core/worker-pool.js';
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
+import { applyRespawnConfigPatch } from '../src/core/respawn-config-patch.js';
 
 let sessionCounter = 0;
 
@@ -228,6 +229,73 @@ describe('requestSessionRestart live-worker branch carries env (behavioral)', ()
     ds.chatId = 'oc_real_chat';
     ds.session.existingAppServerEndpoint = 'ws://127.0.0.1:1';
     expect(latestSessionEnvForRestart(ds)?.env).toEqual({ ZDOTDIR: '/mine', OTHER: 'x' });
+  });
+
+  it('mirrors the applied env into the daemon snapshot used by host-side model readers', () => {
+    const traexAutoModel = { enabled: true as const, models: ['gpt-6.1-sol'] };
+    getBotMock.mockReturnValue({ config: {
+      cliId: 'traex', model: 'auto', traexAutoModel,
+      env: { TRAEX_PROFILE: 'new-account' }, envUnset: ['OLD_ENDPOINT'],
+    } });
+    const { ds, send } = makeDs();
+    ds.session.cliId = 'traex';
+    ds.session.model = 'gpt-6.1-sol';
+    ds.initConfig = {
+      cliId: 'traex', model: 'gpt-6.1-sol', traexAutoModel, workingDir: '/work',
+      env: { TRAEX_PROFILE: 'old-account' }, envUnset: ['OLD_TOKEN'], envFingerprint: 'fp-old',
+    };
+    const workerInit = structuredClone(ds.initConfig);
+    send.mockImplementation((msg: any) => {
+      // The real Worker applies this same patch before respawning its CLI.
+      applyRespawnConfigPatch(workerInit, msg);
+    });
+
+    requestSessionRestart(ds, observer());
+
+    expect(workerInit.env).toEqual({ TRAEX_PROFILE: 'new-account' });
+    expect(workerInit.envUnset).toEqual(['OLD_ENDPOINT']);
+    expect(workerInit.envFingerprint).not.toBe('fp-old');
+    // The Daemon-side TraeX cache derives both its reader env and cache-key
+    // fingerprint from this object; it must describe the same Worker generation.
+    expect(ds.initConfig.env).toEqual(workerInit.env);
+    expect(ds.initConfig.envUnset).toEqual(workerInit.envUnset);
+    expect(ds.initConfig.envFingerprint).toBe(workerInit.envFingerprint);
+  });
+
+  it('mirrors explicit env clearing instead of retaining the fork-time account', () => {
+    getBotMock.mockReturnValue({ config: {} });
+    const { ds, send } = makeDs();
+    ds.initConfig = {
+      workingDir: '/work', env: { TRAEX_PROFILE: 'old-account' },
+      envUnset: ['OLD_ENDPOINT'], envFingerprint: 'fp-old',
+    };
+    const workerInit = structuredClone(ds.initConfig);
+    send.mockImplementation((msg: any) => applyRespawnConfigPatch(workerInit, msg));
+
+    requestSessionRestart(ds, observer());
+
+    expect(workerInit.env).toBeUndefined();
+    expect(workerInit.envUnset).toBeUndefined();
+    expect(ds.initConfig.env).toBeUndefined();
+    expect(ds.initConfig.envUnset).toBeUndefined();
+    expect(ds.initConfig.envFingerprint).toBe(workerInit.envFingerprint);
+  });
+
+  it('does not mirror a restart environment when IPC send fails', () => {
+    getBotMock.mockReturnValue({ config: { env: { TRAEX_PROFILE: 'new-account' } } });
+    const { ds, send } = makeDs();
+    ds.initConfig = {
+      workingDir: '/work', env: { TRAEX_PROFILE: 'old-account' },
+      envUnset: ['OLD_ENDPOINT'], envFingerprint: 'fp-old',
+    };
+    send.mockImplementation(() => { throw new Error('IPC closed'); });
+
+    const result = requestSessionRestart(ds, observer());
+
+    expect(result?.startFailure?.error).toEqual(new Error('IPC closed'));
+    expect(ds.initConfig).toMatchObject({
+      env: { TRAEX_PROFILE: 'old-account' }, envUnset: ['OLD_ENDPOINT'], envFingerprint: 'fp-old',
+    });
   });
 
   it('sends env:null when no per-bot env is configured (worker clears snapshot)', () => {
