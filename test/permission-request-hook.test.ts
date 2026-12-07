@@ -124,10 +124,12 @@ describe('runHook — PermissionRequest 裁决', () => {
     expect(d.message).toContain('先别删');
   });
 
-  it('点「拒绝」→ deny，message 告诉模型别原样重试', async () => {
+  it('点「拒绝」→ deny，不引导模型换写法绕开这次人工裁决', async () => {
     const d = decisionOf((await run(answered([['deny']]))).stdout);
     expect(d.behavior).toBe('deny');
     expect(d.message).toMatch(/denied this operation/);
+    expect(d.message).toMatch(/Do not rewrite or split the operation to avoid the confirmation/);
+    expect(d.message).not.toMatch(/choose a different approach|Rewrite the operation/);
   });
 
   it('话题里直接回文字 → deny，并把原话带给模型', async () => {

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AskResult, PendingAsk } from '../src/core/ask-types.js';
+import { isHookPermissionAsk } from '../src/core/ask-hook/types.js';
 
 // vi.mock 被 vitest 提升到模块顶层，在 import 之前执行。
 // 用 importOriginal 保留所有真实导出，仅把 submitAsk 替换为可监测的 spy。
@@ -1347,6 +1348,21 @@ describe('createLarkAskCardDispatcher', () => {
     ],
   };
 
+  it('权限卡把 Markdown 链接、命令替换和 at 标记都按字面展示', () => {
+    const command = 'printf %s "[click](https://example.com/$(id)) <at id=ou_target></at>"';
+    const ask = makePending({ originKind: 'hook', questions: [{
+      prompt: `工具：Bash\n命令：${command}`, multiSelect: false, allowCustom: false, options: permissionOptions['allow/deny'],
+    }] });
+    const rendered = renderAskCard(ask);
+    const markdown = allNodes(JSON.parse(rendered.json)).filter(n => n.tag === 'markdown').map(n => n.content).join('\n');
+
+    expect(rendered).toMatchObject({ promptTruncated: false, fits: true });
+    expect(markdown).toContain('https://example.com/$(id)');
+    expect(markdown).not.toContain('[click](');
+    expect(markdown).not.toContain('<at id=ou_target></at>');
+    expect(markdown).toContain('&lt;at id=ou\\_target&gt;&lt;/at&gt;');
+  });
+
   it.each(Object.entries(permissionOptions))('权限确认卡（%s）附件确定性失败：整张不发，不给截断后的批准按钮', async (_name, options) => {
     const reply = vi.fn(async () => 'om_card');
     const upload = vi.fn(async () => { throw Object.assign(new Error('no permission'), { response: { status: 400, data: { code: 99991672 } } }); });
@@ -1358,6 +1374,20 @@ describe('createLarkAskCardDispatcher', () => {
     await expect(dispatcher.send(ask)).rejects.toMatchObject({ retryable: false });
     expect(upload).toHaveBeenCalledTimes(1);
     expect(reply).not.toHaveBeenCalled();
+  });
+
+  it('普通 CoCo allow/deny 提问保留附件失败时发截断卡的旧行为', async () => {
+    const reply = vi.fn(async () => 'om_card');
+    const upload = vi.fn(async () => { throw Object.assign(new Error('no permission'), { response: { status: 400, data: { code: 99991672 } } }); });
+    const dispatcher = createLarkAskCardDispatcher({ replyMessage: reply as any, uploadFile: upload as any });
+    const ask = makePending({ originKind: 'hook', permissionRequest: false, questions: [{
+      prompt: '普通提问'.repeat(10_000), multiSelect: false, allowCustom: false, options: permissionOptions['allow/deny'],
+    }] });
+
+    expect(isHookPermissionAsk(ask)).toBe(false);
+    await expect(dispatcher.send(ask)).resolves.toEqual({ messageId: 'om_card' });
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(reply).toHaveBeenCalledTimes(1);
   });
 
   it('权限确认卡截到最小仍超预算：不发卡也不发附件', async () => {

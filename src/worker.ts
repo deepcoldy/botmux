@@ -5204,8 +5204,16 @@ const deferredTerminalTurnStarts = new WeakSet<object>();
 const sentTerminalTurnStarts = new WeakSet<object>();
 const directSubmitBindingTracker = new DirectSubmitBindingTracker();
 
-function sendTerminalTurnStarted(turn: { turnId: string; markTimeMs?: number; replyContextTurnId?: string }): void {
-  if (!zeroPromptTerminalSync()) return;
+function sendTerminalTurnStarted(turn: {
+  turnId: string; markTimeMs?: number; replyContextTurnId?: string;
+  isLocal?: boolean; isScheduled?: boolean; isBackgroundWake?: boolean; backgroundWakeUnrouted?: boolean;
+}): void {
+  const userTypedLocal = turn.isLocal === true && !turn.isScheduled && !turn.isBackgroundWake
+    && !turn.backgroundWakeUnrouted && turn.turnId.startsWith('local-') && !turn.turnId.startsWith('local-headless-');
+  // Zero-prompt sessions already use this frame for reply context. Other
+  // sessions still need the same deterministic start for permission-card
+  // turn binding; the daemon's reply-context branch remains mode-gated.
+  if (!zeroPromptTerminalSync() && !userTypedLocal) return;
   sentTerminalTurnStarts.add(turn);
   send({ type: 'terminal_turn_started', turnId: turn.turnId, startedAtMs: turn.markTimeMs ?? Date.now(),
     ...(turn.replyContextTurnId ? { replyContextTurnId: turn.replyContextTurnId } : {}) });

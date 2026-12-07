@@ -1416,6 +1416,7 @@ import { isHumanOpenId } from './im/lark/client.js';
 import { submitDocumentAskReply } from './core/ask-broker.js';
 import { shouldReturnAskStartupNotReady, isNativeAsyncAskOrigin, NATIVE_STANDALONE_ASK_ORIGIN } from './core/ask-types.js';
 import { isHookPermissionAsk } from './core/ask-hook/types.js';
+import { getHookAdapter } from './core/ask-hook/registry.js';
 import { computeCocoPickerKeys } from './core/coco-picker-keys.js';
 import { createLarkAskCardDispatcher } from './im/lark/ask-card.js';
 import { replyCardAskTarget } from './core/turn-reply-ask.js';
@@ -13607,6 +13608,15 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
     ? askSession.session.cliLaunchSnapshot?.cliId
       ?? askSession.session.cliId ?? getBot(askSession.larkAppId).config.cliId
     : undefined;
+  if (boundAsk.originKind === 'hook') {
+    const hookAdapter = asyncCliId ? getHookAdapter(asyncCliId) : undefined;
+    // Only an adapter that can actually emit PermissionRequest may mint the
+    // permission identity. Unknown/missing adapters keep the legacy shape
+    // fail-closed; known ordinary-question adapters (notably CoCo) do not.
+    const permissionRequest = isHookPermissionAsk(boundAsk)
+      && (!hookAdapter || !!hookAdapter.parsePermissionRequest);
+    boundAsk = { ...boundAsk, permissionRequest };
+  }
   // A TUI Codex session has no app-server input channel, but it still writes
   // the question to its rollout and consumes the native reply envelope as a
   // normal user message. The hybrid RPC mode keeps the existing app-server
@@ -13630,6 +13640,12 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
   const permissionOwner = askSession?.session.ownerOpenId;
   const permissionTurnId = askOrigin?.turnId;
   const permissionAttempt = askOrigin?.dispatchAttempt;
+  const currentTerminalLocalTurnId = () => {
+    if (!askSession) return undefined;
+    const local = askSession.activeTerminalLocalTurn;
+    return local && local.workerGeneration === askSession.workerGeneration ? local.turnId : undefined;
+  };
+  const permissionTerminalTurnId = currentTerminalLocalTurnId();
   const permissionAskIsCurrent = () => !!askSession && !!askGeneration
     && findActiveBySessionId(boundAsk.sessionId) === askSession
     && isCurrentRoutingGeneration(askGeneration)
@@ -13638,14 +13654,15 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
     && askSession.session.ownerOpenId === permissionOwner
     && !!askWorker && !askWorker.killed && askSession.worker === askWorker
     && askSession.workerGeneration === askWorkerGeneration
-    // A claimed turn must be the live one whenever a managed turn is live (input
-    // typed in the terminal can run without one); a claimed dispatch attempt must
-    // always be the live attempt, so a hook from before a restart or dispatch
-    // retry cannot attach to the next execution.
-    && (typeof body.originTurnId !== 'string' || !permissionTurnId || body.originTurnId === permissionTurnId)
+    // A claimed turn must equal the exact live managed or terminal-local turn.
+    // No-origin legacy terminal requests remain supported, but once registered
+    // their captured terminal identity may not advance or disappear either.
+    && (typeof body.originTurnId !== 'string'
+      || body.originTurnId === (permissionTurnId ?? permissionTerminalTurnId))
     && (body.originDispatchAttempt === undefined || body.originDispatchAttempt === permissionAttempt)
     && askSession.managedTurnOrigin?.turnId === permissionTurnId
-    && askSession.managedTurnOrigin?.dispatchAttempt === permissionAttempt;
+    && askSession.managedTurnOrigin?.dispatchAttempt === permissionAttempt
+    && currentTerminalLocalTurnId() === permissionTerminalTurnId;
   try {
     documentDelivery = askSession
       ? await resolveDocumentAskDelivery(askSession, body.originTurnId,
@@ -13713,6 +13730,7 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
     // Invocation identity (from the hook; enables cross-restart re-attach).
     requestId: boundAsk.requestId,
     originKind: boundAsk.originKind,
+    ...(boundAsk.permissionRequest !== undefined ? { permissionRequest: boundAsk.permissionRequest } : {}),
     ...((documentDelivery?.openId ?? asyncCaller ?? boundAsk.answererOpenId)
       ? { answererOpenId: documentDelivery?.openId ?? asyncCaller ?? boundAsk.answererOpenId } : {}),
     // Authoritative persistence gate (codex P1-4): derive resumability from the
@@ -13721,6 +13739,9 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
     // a restart-surviving mux backend (tmux/herdr/zellij/zmx) is resumable.
     backendSurvivesRestart:
       !!askSession && getSessionPersistentBackendType(askSession) !== undefined,
+    // The broker must reject a stale click itself, before allow_always can
+    // persist auto-approval. The post-answer fence below still guards delivery.
+    ...(permissionAsk ? { permissionOriginIsCurrent: permissionAskIsCurrent } : {}),
   };
   // chat-scope 的调用身份仍是 root=null；冻结提问话题供发卡与文字隔离使用。
   // 内嵌 ask 也保留该位置，避免回复卡尚无 messageId 时首发到群外层或共用会话时吞掉其它话题的输入。

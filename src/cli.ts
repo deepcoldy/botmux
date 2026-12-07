@@ -22700,7 +22700,7 @@ function permissionDecisionFromResult(
     if (permissionAnswerAllows(result)) return format(true);
     return format(false, comment
       ? `The user did not approve this operation. They replied in Lark/Feishu: ${comment.slice(0, 1000)}`
-      : 'The user denied this operation in Lark/Feishu. Do not retry it as-is; choose a different approach or ask the user.');
+      : `The user denied this operation in Lark/Feishu. ${PERMISSION_DENY_NOT_BYPASS}`);
   }
   if (result.kind === 'timedOut') {
     const minutes = Math.max(1, Math.round(timeoutMs / 60_000));

@@ -256,6 +256,10 @@ export interface CreateAskInput {
    *  'explicit' = `botmux ask buttons`, etc.). Namespaces the identity so an
    *  explicit ask can never re-claim a hook ask's card. Defaults to 'hook'. */
   originKind?: string;
+  /** Daemon-derived from the authenticated session's hook adapter. False keeps
+   *  ordinary CoCo/OpenCode allow/deny-shaped questions out of permission-only
+   *  fail-closed paths. Never accepted from CLI JSON. */
+  permissionRequest?: boolean;
   /** DAEMON-COMPUTED authoritative persistence gate (codex P1-4): does the
    *  authenticated issuing session's FROZEN backend survive a daemon restart
    *  (tmux/herdr/zellij/zmx = yes; pty = no)? The broker persists + resumes ONLY
@@ -264,6 +268,10 @@ export interface CreateAskInput {
    *  record that can never be re-claimed. Undefined → treated as false (fail
    *  closed: don't persist when the backend is unknown). */
   backendSurvivesRestart?: boolean;
+  /** Daemon-only live-origin fence for a hook permission answer. Never accepted
+   *  from IPC or persisted: a restored dormant permission card has no live
+   *  execution to approve and must stay fail-closed. */
+  permissionOriginIsCurrent?: () => boolean;
   /** 问题列表，调用方保证每问 `options.length ≥ 2（input 或 inputMode=text 时为空）` 且 key 唯一。 */
   questions: ReadonlyArray<AskQuestion>;
   /** Relative timeout in milliseconds. Zero means no deadline, only for a
@@ -295,6 +303,8 @@ export interface PendingAsk {
   /** Broker origin, exposed only to daemon/card routing so host-owned choice
    * cards can decline arbitrary free-text replies instead of swallowing them. */
   originKind?: string;
+  /** Daemon-derived permission identity; see CreateAskInput.permissionRequest. */
+  permissionRequest?: boolean;
   /** Anti-replay nonce embedded in each button's action value. Click events
    *  whose nonce doesn't match → treated as stale (e.g. card from a previous
    *  daemon process before restart). */

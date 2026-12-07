@@ -11,7 +11,7 @@ import type {
   PendingAsk,
 } from '../../core/ask-types.js';
 import { AskDispatchError, isNativeAsyncAskOrigin } from '../../core/ask-types.js';
-import { applyAskForm, getAskSnapshot, submitAsk, submitAskChoices, submitAskForm, toggleAsk, tryResolveAsk } from '../../core/ask-broker.js';
+import { applyAskForm, getAskSnapshot, isPermissionAskOriginCurrent, submitAsk, submitAskChoices, submitAskForm, toggleAsk, tryResolveAsk } from '../../core/ask-broker.js';
 import { askChoiceProblem } from '../../core/ask-choice.js';
 import { logger } from '../../utils/logger.js';
 import { t, localeForBot, type Locale } from '../../i18n/index.js';
@@ -700,7 +700,9 @@ function renderAskCardWithCap(
   const locale = localeForBot(ask.larkAppId);
   const mention = askMention(ask, result);
   const presentation = askPresentation(ask);
-  const prompt = (text: string) => (ask.literalPrompt ? escapeMd : escapeQuestion)(capPrompt(text, promptCap, locale));
+  const prompt = (text: string) => (isHookPermissionAsk(ask)
+    ? escapeAnswerText
+    : ask.literalPrompt ? escapeMd : escapeQuestion)(capPrompt(text, promptCap, locale));
   const elements: Array<Record<string, unknown>> = [];
   if (ask.deliveryTarget) {
     elements.push({ tag: 'markdown', text_size: 'notation', content: t('card.ask.document_origin', {
@@ -922,9 +924,10 @@ function needsPermissionAllowAlways(
   if (allSelections.length !== 1 || allSelections[0]?.length !== 1 || allSelections[0][0] !== PERMISSION_ALLOW_ALWAYS_KEY) {
     return false;
   }
-  // Stale, settled, expired, or responder-locked asks fall through to the broker
-  // without mutating bots.json so the caller receives the accurate outcome.
+  // Stale, settled, expired, origin-changed, or responder-locked asks fall through
+  // to the broker without mutating bots.json so the caller receives the accurate outcome.
   if (pending.settled || pending.nonce !== nonce) return false;
+  if (!isPermissionAskOriginCurrent(pending.askId)) return false;
   if (pending.deadlineAt !== 0 && Date.now() >= pending.deadlineAt) return false;
   if (pending.answererOpenId && pending.answererOpenId !== by) return false;
   return true;

@@ -35,6 +35,7 @@ import * as asyncTriggerStore from '../src/services/async-trigger-store.js';
 import { resolveAsyncTriggerState } from '../src/services/async-trigger-state.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import { privateGuidance, type GuidanceIo } from '../src/services/private-guidance.js';
+import { productionFunction } from './helpers/codex-async-answer-function-harness.js';
 
 const topicDetailMock = vi.fn(async () => ({ items: [{ message_id: 'om_root', deleted: true }] }));
 const settleCodexAppBtwQuotaMock = vi.hoisted(() => vi.fn(async () => true));
@@ -4587,6 +4588,41 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       expect(sessionReply.mock.calls[2][5]).toMatchObject({ replyTarget: { mode: 'quote', rootMessageId: 'om_new_topic' } });
     },
   );
+
+  it('emits user-typed local turn starts for permission binding without widening other prompt modes', () => {
+    const send = vi.fn();
+    const sendStart = productionFunction('src/worker.ts', 'sendTerminalTurnStarted', {
+      zeroPromptTerminalSync: () => false,
+      sentTerminalTurnStarts: new WeakSet(),
+      send,
+    });
+
+    sendStart({ turnId: 'local-user', isLocal: true });
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'terminal_turn_started', turnId: 'local-user' }));
+    sendStart({ turnId: 'om_managed', isLocal: false });
+    sendStart({ turnId: 'local-headless-wake', isLocal: true, isBackgroundWake: true });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('tracks the exact terminal-local execution in default prompt mode and clears only its own terminal', async () => {
+    initWorkerPool({ sessionReply: vi.fn(async () => 'om_reply'), getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.promptInjection = 'default';
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+    const terminal = (turnId: string) => ({
+      type: 'turn_terminal', sessionId: ds.session.sessionId, turnId, status: 'completed',
+    });
+
+    ds.worker!.emit('message', { type: 'terminal_turn_started', turnId: 'local-a', startedAtMs: Date.now() });
+    expect(ds.activeTerminalLocalTurn).toEqual({ turnId: 'local-a', workerGeneration: ds.workerGeneration });
+    ds.worker!.emit('message', { type: 'terminal_turn_started', turnId: 'local-b', startedAtMs: Date.now() });
+    expect(ds.activeTerminalLocalTurn).toEqual({ turnId: 'local-b', workerGeneration: ds.workerGeneration });
+    ds.worker!.emit('message', terminal('local-a'));
+    expect(ds.activeTerminalLocalTurn?.turnId).toBe('local-b');
+    ds.worker!.emit('message', terminal('local-b'));
+    expect(ds.activeTerminalLocalTurn).toBeUndefined();
+  });
 
   it('does not enable terminal final forwarding in ordinary or adopted sessions', async () => {
     const sessionReply = vi.fn(async () => 'om_reply');

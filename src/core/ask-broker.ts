@@ -86,6 +86,9 @@ interface InternalPending extends Omit<PendingAsk, 'selections'> {
    * reattachByRequest for the two sub-cases (awaiting click / stashed answer).
    */
   dormant?: boolean;
+  /** Runtime-only fence captured by the daemon for hook permission cards.
+   *  Restored dormant cards deliberately have no such live execution proof. */
+  permissionOriginIsCurrent?: () => boolean;
   /** Durable handoff: a terminal result that arrived while dormant, held until
    *  the reconnecting hook claims it. */
   answeredResult?: AskResult;
@@ -307,6 +310,35 @@ function expireAskAtDeadline(ask: InternalPending | undefined): void {
   }
 }
 
+function permissionOriginChanged(ask: InternalPending): boolean {
+  return isHookPermissionAsk(ask) && ask.permissionOriginIsCurrent?.() === false;
+}
+
+function restoredPermissionWithoutFence(ask: InternalPending): boolean {
+  return isHookPermissionAsk(ask) && ask.dormant === true && !ask.permissionOriginIsCurrent;
+}
+
+/** Card-side preflight for the one permission answer that writes persistent
+ *  config. The broker checks again after the async write; a lost race is undone
+ *  by preparePermissionAllowAlways's existing epoch-guarded rollback. */
+export function isPermissionAskOriginCurrent(askId: string): boolean {
+  const ask = pending.get(askId);
+  return !!ask && !ask.settled && isHookPermissionAsk(ask)
+    && !permissionOriginChanged(ask) && !restoredPermissionWithoutFence(ask);
+}
+
+function settlePermissionOriginChanged(ask: InternalPending): void {
+  settle(ask.askId, {
+    kind: 'invalidated', reason: 'permission origin changed', failureCode: 'permission_origin_changed',
+    selected: null, by: null, comment: null, timedOut: false,
+  });
+}
+
+function invalidateChangedPermissionOrigin(ask: InternalPending | undefined): void {
+  if (!ask || ask.settled || !permissionOriginChanged(ask)) return;
+  settlePermissionOriginChanged(ask);
+}
+
 function gateAskDecision(
   ask: InternalPending | undefined,
   input: { nonce?: string; by: string },
@@ -314,6 +346,7 @@ function gateAskDecision(
 ): Exclude<AskClickOutcome, 'accepted' | 'toggled' | 'needs_empty_confirm'> | 'ready' {
   invalidateClosedExplicitAsk(ask);
   expireAskAtDeadline(ask);
+  invalidateChangedPermissionOrigin(ask);
   const gate = gateHumanDecisionAttempt({
     exists: !!ask,
     nonceMatches: !!ask && (input.nonce === undefined || ask.nonce === input.nonce),
@@ -463,6 +496,8 @@ function registerAskInternal(input: CreateAskInput, hostManaged: boolean, signal
       requestId,
       originKind,
       resumable,
+      ...(input.permissionRequest !== undefined ? { permissionRequest: input.permissionRequest } : {}),
+      ...(input.permissionOriginIsCurrent ? { permissionOriginIsCurrent: input.permissionOriginIsCurrent } : {}),
       nonce,
       larkAppId: input.larkAppId,
       chatId: input.chatId,
@@ -555,6 +590,7 @@ function sameIdentity(ask: InternalPending, input: CreateAskInput): boolean {
     ask.answererOpenId === input.answererOpenId &&
     JSON.stringify(ask.deliveryTarget) === JSON.stringify(input.deliveryTarget) &&
     JSON.stringify(ask.nativeGatewayOrigin) === JSON.stringify(input.nativeGatewayOrigin) &&
+    isHookPermissionAsk(ask) === isHookPermissionAsk(input) &&
     questionsShape(ask.questions) === questionsShape(input.questions)
   );
 }
@@ -778,6 +814,7 @@ function persistFromInternal(ask: InternalPending, strict = false): void {
     askKey: ask.askKey,
     requestId: ask.requestId,
     originKind: ask.originKind,
+    ...(ask.permissionRequest !== undefined ? { permissionRequest: ask.permissionRequest } : {}),
     askId: ask.askId,
     nonce: ask.nonce,
     larkAppId: ask.larkAppId,
@@ -930,6 +967,15 @@ function submitAskWith(
       built.push([...sel]);
     }
     answers = built;
+  }
+
+  // A restored permission card has no live execution fence. Preserve ordinary
+  // answer handoff + CLI-outcome takeover, but never let its allow_always choice
+  // create a persistent approval side effect or a green answered settlement.
+  if (restoredPermissionWithoutFence(ask)
+    && answers[0]?.includes(PERMISSION_ALLOW_ALWAYS_KEY)) {
+    settlePermissionOriginChanged(ask);
+    return 'already_settled';
   }
 
   // 空提交二次确认（防手滑）：鉴权 + nonce + 单选约束都过了，若「每个问题都允许空集
@@ -1552,6 +1598,7 @@ export function restorePersistedAsks(now: number = Date.now(), larkAppId?: strin
       askKey: p.askKey,
       requestId: p.requestId,
       originKind: p.originKind,
+      ...(p.permissionRequest !== undefined ? { permissionRequest: p.permissionRequest } : {}),
       resumable: true, // only resumable origins were ever persisted
       nonce: p.nonce,
       larkAppId: p.larkAppId,
@@ -1880,6 +1927,7 @@ function snapshot(ask: InternalPending): PendingAsk {
     timeoutMs: _tm, timeoutStartsAfterDelivery: _td, timeoutStartedAt: _ts,
     askKey: _ak, requestId: _rid, resumable: _rs,
     dormant: _dm, answeredResult: _ar, terminalResult: _tr,
+    permissionOriginIsCurrent: _po,
     legacyUnscopedChatText: _lu,
     ...rest
   } = ask;
