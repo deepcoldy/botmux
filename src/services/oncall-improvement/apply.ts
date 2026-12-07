@@ -1,11 +1,27 @@
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, unlinkSync } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, unlinkSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, normalize, sep } from 'node:path';
 import { homedir } from 'node:os';
+import { ALL_CLI_IDS, createCliAdapterSync } from '../../adapters/cli/registry.js';
+import type { CliId } from '../../adapters/cli/types.js';
 import { invalidateTeamRoleCache, readTeamRoleStrict, teamRolePaths, withTeamRoleLock, type RoleInjectMode } from '../../core/role-resolver.js';
-import { discoverProjectSkills } from '../../core/skills/discovery.js';
+import { readSkillFrontmatter } from '../../core/skills/frontmatter.js';
 import { atomicWriteFileAtSync, atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { withFileLockSync } from '../../utils/file-lock.js';
 import { sha256, type FileSnapshot, type ImprovementProposal, type ImprovementStore } from './store.js';
+
+export interface ImprovementSkillCandidate {
+  name: string;
+  path: string;
+  scope?: 'project' | 'user';
+  sourceLabel?: string;
+}
+
+export interface ImprovementSkillCandidateOptions {
+  cliId?: CliId;
+  includeUserSkills?: boolean;
+  /** Revalidate saved selections across later CLI changes; not needed for the current-CLI picker. */
+  includeAllCliSkills?: boolean;
+}
 
 export interface ImprovementTarget {
   id: string;
@@ -25,25 +41,113 @@ function assertSkillPath(path: string): void {
     || !lstatSync(path).isFile() || lstatSync(path).nlink !== 1) throw new Error('invalid_skill_path');
 }
 
-export function improvementSkillCandidates(workingDir?: string): Array<{ name: string; path: string }> {
-  if (!workingDir) return [];
-  const selected = workingDir.startsWith('~/') ? join(homedir(), workingDir.slice(2)) : workingDir;
-  if (!isAbsolute(selected)) return [];
-  let canonical: string;
-  try { canonical = realpathSync(selected); } catch { return []; }
-  const roots = [join(canonical, '.agents', 'skills'), join(canonical, '.botmux', 'skills')];
-  return discoverProjectSkills(canonical).flatMap(skill => {
-    const path = join(skill.rootDir, 'SKILL.md');
+function expandHomePath(path: string): string {
+  if (path === '~') return homedir();
+  if (path.startsWith('~/')) return join(homedir(), path.slice(2));
+  return path;
+}
+
+function compactHomeLabel(path: string): string {
+  const home = homedir();
+  if (path === home) return '~';
+  if (path.startsWith(`${home}${sep}`)) return `~/${path.slice(home.length + 1)}`;
+  return path;
+}
+
+function scanCanonicalSkillRoot(
+  rootPath: string,
+  scope: 'project' | 'user',
+  sourceLabel: string,
+  seenRoots: Set<string>,
+  seenPaths: Set<string>,
+): ImprovementSkillCandidate[] {
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = realpathSync(rootPath);
+  } catch {
+    return [];
+  }
+  // Project roots were historically required to be real directories beneath the
+  // canonical workspace; do not let a linked root re-label outside files as project skills.
+  if (scope === 'project' && canonicalRoot !== rootPath) return [];
+  if (seenRoots.has(canonicalRoot)) return [];
+  seenRoots.add(canonicalRoot);
+  let entries;
+  try {
+    entries = readdirSync(canonicalRoot, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const out: ImprovementSkillCandidate[] = [];
+  for (const entry of entries) {
+    // Reject symlinks inside a skill root to preserve the no-symlink TOCTOU boundary.
+    if (!entry.isDirectory()) continue;
+    const path = join(canonicalRoot, entry.name, 'SKILL.md');
+    if (seenPaths.has(path)) continue;
     try {
-      // Discover uses realpath. Require the same candidate to be addressable by
-      // its canonical project entry, even when the scanner followed a link.
-      const root = dirname(dirname(path));
-      if (skill.source.type !== 'project' || skill.source.root !== skill.rootDir || !roots.includes(root)) return [];
+      if (dirname(dirname(path)) !== canonicalRoot) continue;
       assertSkillPath(path);
-      if (lstatSync(path).size > maximumFileBytes) return [];
-      return [{ name: skill.name, path }];
-    } catch { return []; }
-  });
+      if (lstatSync(path).size > maximumFileBytes) continue;
+      let name = entry.name;
+      try {
+        const parsed = readSkillFrontmatter(readFileSync(path, 'utf8')).name?.trim();
+        if (parsed) name = parsed;
+      } catch { /* Fall back to directory name. */ }
+      seenPaths.add(path);
+      out.push({ name, path, scope, sourceLabel });
+    } catch { /* Skip invalid, symlinked, hardlinked, or oversized entries. */ }
+  }
+  return out;
+}
+
+export function improvementSkillCandidates(
+  workingDir?: string,
+  options?: ImprovementSkillCandidateOptions,
+): ImprovementSkillCandidate[] {
+  const seenRoots = new Set<string>();
+  const seenPaths = new Set<string>();
+  const projectCandidates: ImprovementSkillCandidate[] = [];
+  if (workingDir) {
+    const selected = expandHomePath(workingDir);
+    if (isAbsolute(selected)) {
+      let canonical: string | undefined;
+      try { canonical = realpathSync(selected); } catch { canonical = undefined; }
+      if (canonical) {
+        const projectRoots: Array<{ dir: string; label: string }> = [
+          { dir: join(canonical, '.agents', 'skills'), label: '.agents/skills' },
+          { dir: join(canonical, '.botmux', 'skills'), label: '.botmux/skills' },
+          { dir: join(canonical, '.claude', 'skills'), label: '.claude/skills' },
+          { dir: join(canonical, '.codex', 'skills'), label: '.codex/skills' },
+        ];
+        for (const root of projectRoots) {
+          projectCandidates.push(...scanCanonicalSkillRoot(root.dir, 'project', root.label, seenRoots, seenPaths));
+        }
+      }
+    }
+  }
+  const userCandidates: ImprovementSkillCandidate[] = [];
+  if (options?.includeUserSkills) {
+    const home = homedir();
+    const userRootPaths: string[] = [
+      join(home, '.botmux', 'skills'),
+      join(home, '.agents', 'skills'),
+    ];
+    const cliIds = options.includeAllCliSkills ? ALL_CLI_IDS : options.cliId ? [options.cliId] : [];
+    for (const cliId of cliIds) {
+      try {
+        const adapter = createCliAdapterSync(cliId);
+        if (adapter.claudeDataDir) userRootPaths.push(join(expandHomePath(adapter.claudeDataDir), 'skills'));
+        if (adapter.skillsDir) userRootPaths.push(expandHomePath(adapter.skillsDir));
+      } catch { /* Unknown or unavailable CLI adapter should not block other skill roots. */ }
+    }
+    userRootPaths.push(join(home, '.codex', 'skills'), join(home, '.claude', 'skills'));
+    for (const rootPath of userRootPaths) {
+      userCandidates.push(...scanCanonicalSkillRoot(rootPath, 'user', compactHomeLabel(rootPath), seenRoots, seenPaths));
+    }
+  }
+  const byName = (a: ImprovementSkillCandidate, b: ImprovementSkillCandidate) =>
+    a.name.localeCompare(b.name) || a.path.localeCompare(b.path);
+  return [...projectCandidates.sort(byName), ...userCandidates.sort(byName)];
 }
 
 function readFileValue(path: string): FileValue | null {

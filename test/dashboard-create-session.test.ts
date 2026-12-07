@@ -148,6 +148,7 @@ vi.mock('../src/bot-registry.js', () => ({
 
 vi.mock('../src/core/dashboard-events.js', () => ({ dashboardEventBus: { publish: vi.fn() } }));
 vi.mock('../src/core/dashboard-rows.js', () => ({
+  bulkDashboardRowOptions: { includeTokenUsage: false, includeTranscriptTodos: false },
   composeRowFromActive: vi.fn((ds: DaemonSession) => ({ sessionId: ds.session.sessionId, queued: !!ds.session.queued })),
   composeRowFromPersistedActive: vi.fn((session: Session) => ({ sessionId: session.sessionId, queued: !!session.queued })),
   setDashboardRestoreFailure: vi.fn(),

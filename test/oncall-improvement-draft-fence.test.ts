@@ -27,7 +27,10 @@ let dataDir = '';
 let bot: BotConfig;
 let runtime: ReturnType<typeof createOncallImprovementRuntime>;
 
-function createRuntime(credential?: () => Promise<unknown>) {
+function createRuntime(
+  credential?: () => Promise<unknown>,
+  exchangeCallback?: (url: string, opts?: { expectedAppId?: string }) => Promise<{ message: string; warning?: string } | null>,
+) {
   dataDir = realpathSync(mkdtempSync(join(tmpdir(), 'oncall-draft-fence-')));
   bot = {
     larkAppId: appId, larkAppSecret: 'fixture-secret', brand: 'feishu',
@@ -38,6 +41,7 @@ function createRuntime(credential?: () => Promise<unknown>) {
   runtime = createOncallImprovementRuntime(appId, dataDir, {
     bot: () => bot, owner: () => owner, groups: () => ['oc_fixture'], sessions: () => [], now: () => now,
     credential: credential ?? (async () => ({ readiness: { state: 'user_authorization_required', source: 'local', checkedAt: now } })),
+    ...(exchangeCallback ? { exchangeCallback } : {}),
     diagnostics: async () => ({
       appPermissions: { status: 'granted', scopes: [] },
       redirect: { status: 'configured', url: 'http://127.0.0.1:9768/callback', settingsUrl: null },
@@ -94,4 +98,49 @@ it('配置未变化时首次补权正常返回修复结果（正对照）', asyn
   });
   const result = await rt.repairPermissions(draft);
   expect(result).toMatchObject({ ok: true, state: 'published' });
+});
+
+it('completeAuthorization 校验回调 URL、透传 expectedAppId 并在兑换成功后复查草稿就绪态', async () => {
+  const exchange = vi.fn(async () => ({ message: '✅ 授权成功' }));
+  const { runtime: rt } = createRuntime(
+    async () => ({ readiness: { state: 'ready', source: 'local', checkedAt: now } }),
+    exchange,
+  );
+  await expect(rt.completeAuthorization('https://example.test/not-loopback', draft)).rejects.toThrow('invalid_callback_url');
+  const callbackUrl = 'http://127.0.0.1:9768/callback?code=abc&state=123';
+  const result = await rt.completeAuthorization(callbackUrl, draft);
+  expect(exchange).toHaveBeenCalledWith(callbackUrl, { expectedAppId: appId });
+  expect(result).toMatchObject({ ok: true, readiness: { state: 'ready', source: 'local' }, canAuthorize: false });
+});
+
+it.each(['localhost', '[::1]'])('completeAuthorization accepts the %s loopback callback offered by the Dashboard', async host => {
+  const exchange = vi.fn(async () => ({ message: '✅ 授权成功' }));
+  const { runtime: rt } = createRuntime(
+    async () => ({ readiness: { state: 'ready', source: 'local', checkedAt: now } }),
+    exchange,
+  );
+  const callbackUrl = `http://${host}:9768/callback?code=abc&state=123`;
+  const result = await rt.completeAuthorization(callbackUrl, draft);
+  expect(result.ok).toBe(true);
+  expect(exchange).toHaveBeenCalledWith(callbackUrl, { expectedAppId: appId });
+});
+
+it('completeAuthorization 在本机回环刚抢先消费 state 时，若复查已就绪仍返回成功且不带过期报错', async () => {
+  const { runtime: rt } = createRuntime(
+    async () => ({ readiness: { state: 'ready', source: 'local', checkedAt: now } }),
+    async () => ({ message: '❌ 授权失败：state 不匹配或已过期，请重新发起授权' }),
+  );
+  const result = await rt.completeAuthorization('http://127.0.0.1:9768/callback?code=abc&state=123', draft);
+  expect(result.ok).toBe(true);
+  expect(result.readiness.state).toBe('ready');
+  expect(result.message).toBeUndefined();
+});
+
+it('completeAuthorization 在兑换期间关闭 Oncall 时中止并抛 configuration_changed', async () => {
+  const { runtime: rt } = createRuntime(undefined, async () => {
+    bot.defaultOncall!.enabled = false;
+    return { message: '✅ 授权成功' };
+  });
+  await expect(rt.completeAuthorization('http://127.0.0.1:9768/callback?code=abc&state=123', draft))
+    .rejects.toThrow('configuration_changed');
 });
