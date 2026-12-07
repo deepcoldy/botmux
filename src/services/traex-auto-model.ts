@@ -330,7 +330,7 @@ export type TraexAutoModelAction =
   | { kind: 'load_check'; turnId: string }
   | {
       kind: 'switch';
-      reason: 'new_turn' | 'quota_exhausted' | 'capacity_timeout' | 'queued_backup' | 'available_model' | 'shortest_queue' | 'lowest_load' | 'preflight_available' | 'preflight_lowest_load' | 'model_access_restricted' | 'catalog_unavailable';
+      reason: 'new_turn' | 'quota_exhausted' | 'capacity_error' | 'capacity_timeout' | 'queued_backup' | 'available_model' | 'shortest_queue' | 'lowest_load' | 'preflight_available' | 'preflight_lowest_load' | 'model_access_restricted' | 'catalog_unavailable';
       turnId: string;
       fromModel: string;
       toModel: string;
@@ -784,6 +784,15 @@ export class TraexAutoModelController {
   observeModelAccessFailure(turnId: string, loads: ReadonlyMap<string, number> | null): TraexAutoModelAction {
     if (!this.recordUnavailableModel(turnId)) return { kind: 'none' };
     return this.selectModelAccessCandidate(turnId, loads);
+  }
+
+  /** A failed 3004 terminal cannot wait in its old queue. Exclude that model
+   * for this recovery sequence, sharing the persisted bounded candidate set. */
+  observeCapacityFailure(turnId: string, loads: ReadonlyMap<string, number> | null): TraexAutoModelAction {
+    const action = this.observeModelAccessFailure(turnId, loads);
+    return action.kind === 'switch'
+      ? { ...action, reason: 'capacity_error', restrictionRecovery: undefined }
+      : action;
   }
 
   private selectModelAccessCandidate(turnId: string, loads: ReadonlyMap<string, number> | null): TraexAutoModelAction {

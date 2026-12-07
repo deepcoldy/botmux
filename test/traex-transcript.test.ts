@@ -2436,6 +2436,24 @@ describe('drainTraexRollout', () => {
     ]);
   });
 
+  it.each([
+    { message: 'The model is experiencing high traffic, please try again later (3004)', codex_error_info: 'other' },
+    { error: { message: 'The model is experiencing high traffic, please try again later (3004)' } },
+  ])('classifies native 3004 failures as capacity refusals rather than generic failures', error => {
+    writeFileSync(path, line(user('original task')) + line(taskCompleteWithError(error)));
+    expect(drainTraexRollout(path, 0).events.at(-1)).toMatchObject({
+      terminalStatus: 'failed', terminalErrorCode: 'traex_capacity_exceeded',
+    });
+  });
+
+  it.each([
+    'high traffic', 'Unrelated error (3004)', 'The model is experiencing high traffic (3005)',
+    '401 Unauthorized', '429 Too Many Requests', 'upstream 503',
+  ])('does not turn unrelated native failures into capacity refusals: %s', message => {
+    writeFileSync(path, line(user('original task')) + line(taskCompleteWithError({ message })));
+    expect(drainTraexRollout(path, 0).events.at(-1)?.terminalErrorCode).not.toBe('traex_capacity_exceeded');
+  });
+
   it('maps a task_complete error payload to a failed terminal (path A: endpoint failure)', () => {
     // Real shape from rollout-…01a0098a….jsonl: traecli writes task_complete
     // with last_agent_message=null AND error when the model endpoint fails.

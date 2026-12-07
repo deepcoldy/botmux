@@ -186,7 +186,7 @@ export async function fixture(enabled: boolean, loadData: false | 'busy' | 'orde
   delaySecondModelOrderNoticeMs = 0, exitFirstReplacement = false, holdPreferredSuccessor = false,
   quota?: { code: string; message?: string; trigger?: 'quota' | 'capacity'; queueModels?: string[];
     modelErrors?: Record<string, { codex_error_info: string; message?: string }>;
-    exhaustLast?: boolean; initial?: boolean; blocked?: boolean },
+    exhaustLast?: boolean; initial?: boolean; blocked?: boolean; effort?: 'high' },
   delayedHistoryReceipt?: { submission: number; ms: number },
   preflight?: { enabled: boolean; initialPrompt?: string; dispatchAttempt?: number;
     probe?: 'success' | 'timeout' | 'failure'; timeoutMs?: number; catalogModels?: string[];
@@ -195,6 +195,9 @@ export async function fixture(enabled: boolean, loadData: false | 'busy' | 'orde
   resumeRolloutDelayMs = 0, observation?: { runId: string; output: string; socket: string }) {
   const scope = sharedScope;
   const root = mkdtempSync(join(tmpdir(), 'botmux-auto-model-'));
+  // Private tmux starts the user's shell in this empty HOME. Suppress zsh's
+  // first-run wizard so it cannot consume the managed CLI launch command.
+  writeFileSync(join(root, '.zshrc'), '# isolated test shell\n');
   scope.roots.push(root);
   if (observation) writeFileSync(join(root, '.zshrc'), '# Isolated test HOME: suppress first-run shell wizard.\n');
   const dataDir = join(root, 'session');
@@ -673,8 +676,8 @@ if (__realSend) process.send = function (msg, callback) {
       reselectPerTurn,
       ...(loadData ? { modelSettings: {
         core: { reasoningEffort: 'high', modelBackendVariant: 'standard' },
-        backup: { reasoningEffort: 'xhigh', modelBackendVariant: 'standard' },
-        last: { reasoningEffort: 'xhigh', modelBackendVariant: 'max' },
+        backup: { reasoningEffort: quota?.effort ?? 'xhigh', modelBackendVariant: 'standard' },
+        last: { reasoningEffort: quota?.effort ?? 'xhigh', modelBackendVariant: 'max' },
       } } : {}),
     } } : {}),
     ...(bootstrap ? { sessionContract: bootstrap } : {}),

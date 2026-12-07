@@ -12,6 +12,35 @@ import {
   TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS,
 } from '../src/services/traex-auto-model.js';
 
+describe('structured capacity refusal recovery', () => {
+  it('tries each configured model once, preserves settings, and stops after the final refusal', () => {
+    const models = ['gpt-6.1-sol', 'gpt-5.6-sol', 'gpt-5.6-luna'];
+    const config = { enabled: true as const, models, queueTimeoutMs: 30000,
+      modelSettings: Object.fromEntries(models.map(model => [model, { reasoningEffort: 'high' as const }])) };
+    let controller = new TraexAutoModelController(config);
+    controller.beginTurn('turn');
+    for (const model of models.slice(1)) {
+      const action = controller.observeCapacityFailure('turn', null);
+      expect(action).toMatchObject({ kind: 'switch', reason: 'capacity_error', toModel: model });
+      if (action.kind !== 'switch') throw new Error('missing switch');
+      expect(controller.commitSwitch(action)).toBe(true);
+      expect(resolveTraexAutoModelSettings(config, model).reasoningEffort).toBe('high');
+      controller = new TraexAutoModelController(config, controller.runtimeState('native'));
+    }
+    expect(controller.observeCapacityFailure('turn', null).kind).toBe('exhausted');
+    expect(controller.observeCapacityFailure('turn', null).kind).toBe('exhausted');
+    expect(controller.currentModel()).toBe(models[2]);
+  });
+
+  it('rejects stale or cancelled capacity recovery', () => {
+    const controller = new TraexAutoModelController({ enabled: true, models: ['a', 'b'], queueTimeoutMs: 30000 });
+    controller.beginTurn('turn');
+    expect(controller.observeCapacityFailure('other', null).kind).toBe('none');
+    controller.requestRecoveryStop('turn');
+    expect(controller.observeCapacityFailure('turn', null).kind).toBe('none');
+  });
+});
+
 describe('normalizeTraexAutoModelConfig', () => {
   it('keeps an ordered five-model allowlist and supplies the default timeout', () => {
     expect(normalizeTraexAutoModelConfig({

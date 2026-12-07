@@ -616,7 +616,7 @@ import {
   type TraexRuntimeLease,
 } from './services/traex-runtime-gate.js';
 import { releaseDirForExecutable } from './services/traex-runtime-snapshot.js';
-import { drainTraexRollout, traexResumeTargetLeftInDefaultHome, resolveTraexResumeSessionId, findTraexRolloutBySessionId, findTraexRolloutByPid, findTraexRolloutSetByPid, readLatestTraexRuntime, traexHistorySidIsOwned, traexSessionIdFromRolloutPath, traexProcessFileSource, type TraexDrainResult, type TraexRuntimeSnapshot } from './services/traex-transcript.js';
+import { TRAEX_CAPACITY_ERROR_CODE, drainTraexRollout, traexResumeTargetLeftInDefaultHome, resolveTraexResumeSessionId, findTraexRolloutBySessionId, findTraexRolloutByPid, findTraexRolloutSetByPid, readLatestTraexRuntime, traexHistorySidIsOwned, traexSessionIdFromRolloutPath, traexProcessFileSource, type TraexDrainResult, type TraexRuntimeSnapshot } from './services/traex-transcript.js';
 import { bridgeCodexUserInput, postCodexAsk } from './services/codex-user-input.js';
 import { TraexQuestionBridge } from './core/traex-question-bridge.js';
 import { TraexTurnCompletionTracker } from './services/traex-turn-completion.js';
@@ -10595,7 +10595,12 @@ function executeTraexAutoModelSwitch(
     || action.reason === 'preflight_lowest_load'
     ? action as Extract<TraexAutoModelPreflightDecision, { kind: 'switch' }>
     : undefined;
-  if (action.restrictionRecovery) {
+  if (action.reason === 'capacity_error') {
+    send({ type: 'user_notify', turnId: action.turnId,
+      message: t('card.model_fallback.unavailable', {
+        originalModel: action.fromModel, fallbackModel: action.toModel, reason: ' (3004)',
+      }) });
+  } else if (action.restrictionRecovery) {
     traexModelAccessSwitchNotice = { action, nativeSessionId };
     send({ type: 'user_notify', turnId: action.turnId, message: t('worker.traex_auto_model.access_search', {
       fromModel: action.fromModel, toModel: action.toModel,
@@ -11003,13 +11008,14 @@ function selectTraexQuotaModelBeforeTurn(head: PendingCliInput): boolean {
   return true;
 }
 
-/** Hold only confirmed quota/access failures before settlement. The same
+/** Hold only confirmed quota/access/capacity failures before settlement. The same
  * native session and ordinary turn must still own recovery after async IO. */
 function recoverTraexQuotaTurn(turn: CodexPendingTurn): boolean {
   const controller = traexAutoModelController;
   const active = activeTurnAuthority.snapshot();
   const accessFailure = turn.terminalErrorCode === TRAEX_MODEL_ACCESS_ERROR_CODE;
-  const capacityRecovery = accessFailure || (turn.terminalErrorCode === TRAEX_QUOTA_ERROR_CODE
+  const capacityFailure = turn.terminalErrorCode === TRAEX_CAPACITY_ERROR_CODE;
+  const capacityRecovery = capacityFailure || accessFailure || (turn.terminalErrorCode === TRAEX_QUOTA_ERROR_CODE
     && controller?.modelAccessRecoveryActive() === true);
   if (!controller || !traexAutoModelRuntimeEligible()
     || (!capacityRecovery && (controller.config.trigger !== 'quota' || turn.terminalErrorCode !== TRAEX_QUOTA_ERROR_CODE))
@@ -11051,11 +11057,13 @@ function recoverTraexQuotaTurn(turn: CodexPendingTurn): boolean {
       && !traexAutoModelTurnReplayForbidden && !cliRestartInProgress && !traexAutoModelSwitching) {
       if (result.kind === 'access') rememberTraexModelLoadSnapshot(result.snapshot);
       const action = result.kind === 'access'
-        ? controller.observeModelAccessFailure(turn.turnId, result.snapshot?.loads ?? null)
+        ? capacityFailure
+          ? controller.observeCapacityFailure(turn.turnId, result.snapshot?.loads ?? null)
+          : controller.observeModelAccessFailure(turn.turnId, result.snapshot?.loads ?? null)
         : controller.observeQuotaFailure(turn.turnId, result.quotas);
       publishActiveRuntime({ model: controller.currentModel(), reasoningEffort: lastInitConfig?.reasoningEffort });
       if (action.kind === 'switch' && executeTraexAutoModelSwitch(action, { resumeCurrentTurn: true })) return;
-      if (action.kind === 'exhausted') turn.terminalErrorSummary = t(capacityRecovery
+      if (action.kind === 'exhausted' && !capacityFailure) turn.terminalErrorSummary = t(capacityRecovery
         ? 'worker.traex_auto_model.access_exhausted' : 'worker.traex_auto_model.quota_exhausted');
     }
     emitReadyCodexTurns([turn]);
