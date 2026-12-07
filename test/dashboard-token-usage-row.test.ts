@@ -20,8 +20,7 @@ vi.mock('../src/core/cost-calculator.js', () => ({
   })),
 }));
 
-vi.mock('../src/services/todo-state.js', async importOriginal => ({
-  ...await importOriginal<typeof import('../src/services/todo-state.js')>(),
+vi.mock('../src/services/todo-state.js', () => ({
   readSessionOpenTodos: vi.fn(() => null),
 }));
 
