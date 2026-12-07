@@ -1401,7 +1401,7 @@ import { botProviderRecoveryPolicy, providerRecoveryPacing } from './provider-re
 import { PROVIDER_RETRY_HINT_MAX_AHEAD_MS } from '../services/provider-retry-hint.js';
 import { publishAttentionPatch, publishClosedSessionPatch, raiseDaemonAttention } from './session-activity.js';
 import { isOrdinaryImTurnId } from './ordinary-im-turn.js';
-import { isSerialGroupInput, shouldQueueAfterActiveTurn, trustedSessionController } from './trusted-session-controller.js';
+import { foreignBotInputWaitsForActiveTurn, isSerialGroupInput, shouldQueueAfterActiveTurn, trustedSessionController } from './trusted-session-controller.js';
 import {
   attachOrdinaryTurnRecovery,
   beginOrdinaryTurnRecovery,
@@ -23897,6 +23897,13 @@ function sendWorkerInputUnmetered(
     ...(opts.botSteerRequested ? { botSteerRequested: true as const } : {}),
   });
   const foreignBotInput = activeTurnQueue && !explicitSerialInput && !isSerialGroupInput(ds, opts.trustedCaller);
+  // The `@steer` that let a foreign bot past the Queue rule also lets it pass
+  // bot inputs that rule already holds in the worker (promoteInteractiveInputPastSchedules).
+  // Only where that rule applies: not durable delivery, a serial input, or a
+  // session the rule skips (Codex App, Remote Runner, adopted).
+  const steeredBotInput = !!opts.foreignBotSender && !!opts.botSteerRequested
+    && opts.dispatchAttempt === undefined && !explicitSerialInput && !isSerialGroupInput(ds, opts.trustedCaller)
+    && foreignBotInputWaitsForActiveTurn(ds, { foreignBotSender: true });
   // Route through sendWorkerSessionInput so an in-flight routing transfer
   // buffers this turn instead of dropping it (master's transfer input gate),
   // while preserving PR #597's accepted-dispatch ledger + reply-context wiring.
@@ -23938,6 +23945,7 @@ function sendWorkerInputUnmetered(
     // even while the experimental cross-principal gate is disabled.
     ...(explicitSerialInput || activeTurnQueue ? { queueAfterActiveTurn: true as const } : {}),
     ...(foreignBotInput ? { foreignBotInput: true as const } : {}),
+    ...(steeredBotInput ? { steeredBotInput: true as const } : {}),
     ...(vcMeetingImTurnOrigin
       ? { vcMeetingImTurnOrigin }
       : {}),

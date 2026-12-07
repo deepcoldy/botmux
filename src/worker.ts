@@ -10474,6 +10474,22 @@ async function preflightTraexAutoModelBeforeSpawn(
           if (ownerTurnId && controller.capacityCurrentlyBlocking()) {
             const choice = controller.resolveModelLoads(ownerTurnId, result.snapshot?.loads ?? null);
             if (choice.kind === 'switch') executeTraexAutoModelSwitch(choice, { resumeCurrentTurn: true });
+            else if (choice.kind === 'exhausted') {
+              publishActiveRuntime({ model: controller.currentModel(), reasoningEffort: lastInitConfig?.reasoningEffort });
+              send({
+                type: 'user_notify',
+                turnId: choice.turnId,
+                message: t(choice.restrictionRecovery
+                  ? 'worker.traex_auto_model.access_wait'
+                  : choice.loadPercent !== undefined
+                    ? 'worker.traex_auto_model.exhausted_with_load'
+                    : 'worker.traex_auto_model.exhausted', {
+                  count: choice.modelCount,
+                  model: choice.model,
+                  load: choice.loadPercent ?? '?',
+                }),
+              });
+            }
           }
         } else {
           if (ownerTurnId) controller.catalogQueryFailed(ownerTurnId);
@@ -10691,16 +10707,14 @@ function executeTraexAutoModelSwitch(
           : action.reason === 'preflight_lowest_load'
             ? 'worker.traex_auto_model.preflight_lowest_load'
         : action.reason === 'capacity_timeout'
-        ? 'worker.traex_auto_model.capacity_switch'
+          ? action.loadPercent !== undefined
+            ? 'worker.traex_auto_model.capacity_switch_with_load'
+            : 'worker.traex_auto_model.capacity_switch'
         : action.reason === 'queued_backup'
-          ? 'worker.traex_auto_model.queued_backup'
-        : action.reason === 'available_model'
-          ? 'worker.traex_auto_model.available_model'
-        : action.reason === 'shortest_queue'
-          ? 'worker.traex_auto_model.shortest_queue'
-          : action.reason === 'lowest_load'
-            ? 'worker.traex_auto_model.lowest_load'
-            : 'worker.traex_auto_model.new_turn_switch',
+          ? action.loadPercent !== undefined
+            ? 'worker.traex_auto_model.queued_backup_with_load'
+            : 'worker.traex_auto_model.queued_backup'
+        : 'worker.traex_auto_model.new_turn_switch',
       {
         fromModel: action.fromModel,
         toModel: action.toModel,
@@ -10860,10 +10874,21 @@ function observeTraexAutoModelCapacity(screen: string): void {
       else if (choice.kind === 'exhausted') {
         publishActiveRuntime({ model: controller.currentModel(), reasoningEffort: lastInitConfig?.reasoningEffort });
         send({ type: 'user_notify', turnId: choice.turnId,
-          message: t(choice.restrictionRecovery ? 'worker.traex_auto_model.access_wait'
-            : 'worker.traex_auto_model.lowest_load_hold', {
-            model: choice.model, load: choice.loadPercent ?? '?',
+          message: t(choice.restrictionRecovery
+            ? 'worker.traex_auto_model.access_wait'
+            : choice.loadPercent !== undefined
+              ? 'worker.traex_auto_model.exhausted_with_load'
+              : 'worker.traex_auto_model.exhausted', {
+            count: choice.modelCount,
+            model: choice.model,
+            load: choice.loadPercent ?? '?',
           }) });
+        log(
+          `TraeX auto-model pool exhausted at ${choice.model} `
+          + `(turn=${choice.turnId.slice(0, 12)}, count=${choice.modelCount}`
+          + (choice.loadPercent !== undefined ? `, load=${choice.loadPercent}%` : '')
+          + ')',
+        );
       } else {
         log('TraeX model load incomplete or queue ended; using bounded ordered fallback');
       }
@@ -37239,6 +37264,29 @@ function traexPersistentReattachSteeringFence(item?: PendingCliInput):
   return physical ? { ...physical, item } : undefined;
 }
 
+/**
+ * Descriptor for the most recent flush-start promotion of an interactive input
+ * (a human follow-up or an authorized foreign-bot `@steer`) past a held
+ * bot/schedule prefix, plus the prefix length it crossed. The reorder is only
+ * valid while the turn it targets is still alive: flushPending awaits several
+ * async admission checks (settleInputBox, the TraeX question page, scheduled
+ * admission) after promoting, and a turn terminal can land inside that window.
+ * The pre-dequeue re-validation rolls a STALE BOT @steer reorder back so the
+ * earlier held bot inputs keep FIFO order instead of the late steer opening
+ * its own turn out of order (PR #4771 R2 P2). Human/schedule promotions keep
+ * their existing boundary semantics and are recorded but never rolled back by
+ * this guard. Module state in production; the worker-function harness resolves
+ * this free variable through its scope proxy.
+ */
+let pendingInterruptionPromotion: {
+  targetTurnId?: string;
+  movedTurnId?: string;
+  prefixLength: number;
+  /** Only the new foreign-bot @steer crossing gets the stale-reorder rollback;
+   *  human/schedule promotions keep their existing boundary semantics. */
+  steeredBot: boolean;
+} | null = null;
+
 /** Reorder only an authorized interactive steer, never settle its host turn. */
 function promotePendingHumanInterruption(): boolean {
   if (!backend || !cliAdapter || cliRestartInProgress || currentInputDeliveryQuarantine()) return false;
@@ -37284,9 +37332,21 @@ function promotePendingHumanInterruption(): boolean {
     // Held bot→bot inputs may sit in the same prefix: a bot-only prefix admits
     // the human exactly when the ordinary type-ahead gate would (it must not
     // change a human's delivery); any schedule in it keeps the principal gate.
+    // A Codex RPC native turn takes only a human steer (hybridRpcInputMaySteer),
+    // so a bot's @steer moved to the head there would only overtake the held bots.
+    const promotionTarget = activeTurnAuthority.snapshot();
     return promoteInteractiveInputPastSchedules(pendingMessages, input =>
       !activeTurnAuthority.blocks(turnAuthorityIdentity(input)),
-    input => !activeTurnBlocks(input));
+    input => !activeTurnBlocks(input), !codexRpcEngine,
+    info => {
+      pendingInterruptionPromotion = {
+        targetTurnId: promotionTarget?.turnId,
+        // The pure function has already unshifted the moved item to the head.
+        movedTurnId: pendingMessages[0]?.turnId,
+        prefixLength: info.prefixLength,
+        steeredBot: pendingMessages[0]?.steeredBotInput === true,
+      };
+    });
   }
   return false;
 }
@@ -37582,16 +37642,19 @@ async function flushPending(): Promise<void> {
         runtimeSupportsTypeAhead,
       )
     : runtimeSupportsTypeAhead;
-  // Read before an idle hold is superseded below: the supersede itself ends
-  // the hold, and the held bot input must still see the boundary it met.
-  const heldBotTurnClosed = pendingMessages.length > 0 && isHeldBotInput(pendingMessages[0]!)
+  // Boundary observation for the held-admissibility gate. The entry decision
+  // captures the boundary the head met before an idle-hold supersede below:
+  // the supersede itself ends the hold, and the held bot must still see the
+  // boundary it met. The stale-steer rollback path refreshes this for the
+  // restored FIFO head before re-entering the loop gates (R3 P2).
+  let heldBotBoundaryClosed = pendingMessages.length > 0 && isHeldBotInput(pendingMessages[0]!)
     && heldBotVisibleTurnClosed();
   const heldBotMayTypeAhead = (candidate: PendingCliInput | undefined): boolean => heldBotInputAllowsTypeAhead(
     effectiveSupportsTypeAhead,
     durableTurnInFlight,
     candidate,
     directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
-    heldBotTurnClosed,
+    heldBotBoundaryClosed,
   );
   const canSupersedeIdleHoldFor = (candidate: PendingCliInput): boolean => (
     typeof backgroundAuthorityHold !== 'undefined'
@@ -37694,7 +37757,11 @@ async function flushPending(): Promise<void> {
   // rejected them as submit_impossible and dropped the dequeued items (#3484).
   const serialRemoteTurns = effectiveBackendType === 'remote-runner';
   isFlushing = true;
-  const promptReadyAtFlushStart = isPromptReady;
+  // Mutable: the stale-steer rollback path re-enters the head gates after an
+  // async await and refreshes this to the readiness observed then (a
+  // prompt-ready edge accepted during settle may have been swallowed by the
+  // active flush mutex).
+  let promptReadyAtFlushStart = isPromptReady;
   let itemsWrittenInThisFlush = 0;
   let itemsDroppedInThisFlush = 0;
   let stopFlushBatchForCodexCaller = false;
@@ -38160,6 +38227,37 @@ async function flushPending(): Promise<void> {
         && !hybridRpcInputMaySteer(catalogAdmissionHead, codexRpcEngine.activeNativeTurnId)) {
         keepPromptReadyAfterHold();
         break;
+      }
+      // Re-validate the flush-start promotion after every async admission await
+      // above (settleInputBox / question page / scheduled admission). If the
+      // active turn the promoted interactive input was meant to steer has
+      // already closed or been replaced (a turn transition landed mid-await),
+      // the reorder is stale: move the promoted head back behind the prefix it
+      // crossed and re-enter the loop's per-head selection/gates for the
+      // restored FIFO head with fresh authority and visible-turn state. Falling
+      // through to takeNormal here would dequeue the restored held bot through
+      // gates already evaluated for the old promoted head (R3 P2).
+      const stalePromotion = pendingInterruptionPromotion;
+      pendingInterruptionPromotion = null;
+      if (stalePromotion
+        && stalePromotion.steeredBot
+        && stalePromotion.prefixLength > 0
+        && pendingMessages[0]?.turnId === stalePromotion.movedTurnId
+        && activeTurnAuthority.snapshot()?.turnId !== stalePromotion.targetTurnId) {
+        const promotedHead = pendingMessages.shift()!;
+        const restoreAt = Math.min(stalePromotion.prefixLength, pendingMessages.length);
+        pendingMessages.splice(restoreAt, 0, promotedHead);
+        // The captured boundary state was computed against the promoted steer
+        // head (not a held bot); recompute it for the restored FIFO head so the
+        // re-entered serial/type-ahead gate judges the current terminal /
+        // background-hold state instead of the stale capture.
+        heldBotBoundaryClosed = heldBotVisibleTurnClosed();
+        // Likewise refresh the frozen entry readiness: a prompt-ready edge that
+        // landed during the await may have had its nested flush swallowed by
+        // isFlushing; the re-entered gates must see readiness as it is now so a
+        // ready restored held head drains in this same flush.
+        promptReadyAtFlushStart = isPromptReady;
+        continue;
       }
       const item = freshnessInputQueue.takeNormal();
       if (!item) break;
@@ -40107,6 +40205,7 @@ function sendToPty(
     scheduledRun?: import('./types.js').Session['scheduledRun'];
     queueAfterActiveTurn?: true;
     foreignBotInput?: true;
+    steeredBotInput?: true;
     codexAppInput?: CodexAppTurnInput;
     dispatchAttempt?: number;
     durablePrimaryInbox?: true;
@@ -40158,6 +40257,7 @@ function sendToPty(
       && traexAutoModelController?.capacityCurrentlyBlocking()))
       ? { queueAfterActiveTurn: true } : {}),
     ...(opts.foreignBotInput ? { foreignBotInput: true } : {}),
+    ...(opts.steeredBotInput ? { steeredBotInput: true } : {}),
     ...(opts.replyTurnId ? { replyTurnId: opts.replyTurnId } : {}),
     ...(opts.codexAppDispatchId ? { codexAppDispatchId: opts.codexAppDispatchId } : {}),
     ...(opts.codexAppSteerable ? { codexAppSteerable: true } : {}),
@@ -59072,6 +59172,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             scheduledRun: msg.scheduledRun,
             ...(effectiveQueueAfterActiveTurn ? { queueAfterActiveTurn: true } : {}),
             ...(msg.foreignBotInput ? { foreignBotInput: true } : {}),
+            ...(msg.steeredBotInput ? { steeredBotInput: true } : {}),
             codexAppInput,
             dispatchAttempt: msg.dispatchAttempt,
             durablePrimaryInbox: msg.durablePrimaryInbox,

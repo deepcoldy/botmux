@@ -142,6 +142,17 @@ describe('owner group follow', () => {
     await h.scan(); expect(h.store.read()?.knownChatIds).toEqual(['oc_old']);
     expect(h.invite).not.toHaveBeenCalled(); await h.scan(); expect(h.invite).toHaveBeenCalledTimes(1);
   });
+  it('logs the explicit pagination limit diagnostic instead of the generic failure and keeps the baseline empty', async () => {
+    const h = harness();
+    h.listChats.mockRejectedValueOnce(new OwnerGroupFollowError(true, false, undefined, {
+      message: 'owner group follow chat listing reached the safety page limit of 2000 pages after scanning 200000 records; refusing to use a partial snapshot as the baseline',
+    }));
+    await h.scan();
+    expect(h.deps.log).toHaveBeenCalledWith(expect.stringContaining('safety page limit of 2000 pages'));
+    expect(h.deps.log).toHaveBeenCalledWith(expect.stringContaining('200000 records'));
+    expect(h.store.read()?.initialized).toBe(false);
+    expect(h.invite).not.toHaveBeenCalled();
+  });
   it('does not invite or consume an attempt when authorization is revoked after listing', async () => {
     const h = harness(); await h.scan(); h.chats(['oc_old', 'oc_new']);
     h.token.mockResolvedValueOnce('scan-token').mockResolvedValueOnce(null);
