@@ -10,6 +10,7 @@ import { TurnExecutionClock } from '../src/services/turn-execution-clock.js';
 import { seedIsolatedCodexHome } from '../src/services/codex-isolated-config.js';
 import { botHomePath } from '../src/adapters/cli/read-isolation.js';
 import { pendingInputMayFlush } from '../src/utils/pending-input-queue.js';
+import { applyOncallTraceDirEnv } from '../src/utils/child-env.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { parseScheduledTurnId } from '../src/core/scheduled-turn-provenance.js';
@@ -459,7 +460,7 @@ function engageHarness(opts: {
     sessionMcpGatewayHost: null,
     MCP_GATEWAY_SOCKET_ENV: 'MCP_SOCKET', MCP_GATEWAY_REQUIRED_ENV: 'MCP_REQUIRED',
     botInjectedEnv: () => ({}), clearBotmuxPromptEnv: noop, applyCodexInstanceEnv: noop,
-    applySessionOwnerEnv: noop, applySessionTagPathEnv: noop, usesLarkToolBinding: () => false, isWorkflowWorker: () => false,
+    applySessionOwnerEnv: noop, applyOncallTraceDirEnv, applySessionTagPathEnv: noop, usesLarkToolBinding: () => false, isWorkflowWorker: () => false,
     cleanupLarkToolBinding: noop, resolveIdentityStorageModel: () => 'none',
     prepareTurnGitConfigEnv: noop, parseDaemonIpcPort: noop, prepareLarkToolEnv: noop,
     workerCliExecutionReport: () => undefined,

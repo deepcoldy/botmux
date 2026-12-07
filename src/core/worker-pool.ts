@@ -30568,7 +30568,7 @@ function setupWorkerHandlers(
                     ...(frozenSender ? { senderOpenId: frozenSender } : {}),
                   };
                   publishTurnFinished(ds, terminal);
-                  queueOncallTraceTurn(ds.larkAppId, ds.session, terminal);
+                  if (ds.session.oncallTraceDir) queueOncallTraceTurn(ds.larkAppId, ds.session, terminal);
                 }
                 return true;
               } catch (err) {
@@ -37326,7 +37326,7 @@ function setupWorkerHandlers(
           else {
             const terminal = recovery && emptyRequiredReply && !answered() ? { ...msg, status: 'failed' as const } : msg;
             publishTurnFinished(ds, terminal);
-            queueOncallTraceTurn(ds.larkAppId, ds.session, terminal);
+            if (ds.session.oncallTraceDir) queueOncallTraceTurn(ds.larkAppId, ds.session, terminal);
           }
         }
         // A TRAE failed final is allowed to precede its terminal. Now that the
