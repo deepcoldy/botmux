@@ -852,6 +852,30 @@ export function stewardGuidePreset(locale: Locale, cfg?: StewardConfig): string 
 }
 
 /**
+ * 「私聊需求入口」条件段：只有显式配置了派活群/接活 bot（steward 新字段或
+ * vars 同名键）时才出现在默认 guide 中，让 Dashboard 两个选择框的值真正进入
+ * 内置规则。段内 {{派活群}}/{{接活bot}}/{{owner}} 由 composeStewardGuide
+ * 统一替换；未配置入口的旧管家拿不到这段，提示词与以前一致。
+ */
+function stewardEntryFlowSection(locale: Locale, cfg?: StewardConfig): string {
+  const hasDispatch = Boolean(cfg?.dispatchChatId || cfg?.vars?.['派活群']);
+  const hasWorker = Boolean(cfg?.workerBot || cfg?.vars?.['接活bot']);
+  if (!hasDispatch && !hasWorker) return '';
+  if (locale === 'en') {
+    return `## Private-chat request entry (dispatch group and worker bot configured)
+- Requests the owner sends in this private chat are the entry point for new work: do not create the task topic in this DM. Start a topic in the dispatch group \`{{派活群}}\` (in a topic group, a top-level \`botmux send --chat-id {{派活群}} --top-level\` posts the first message and becomes the topic root), then hand the task to the worker bot \`{{接活bot}}\` in that topic. \`{{接活bot}}\` is the worker's App ID; when you @-mention it in the group topic, use its mention identity as seen by this app and verify it with \`botmux bots list\` in that group.
+- Create the board item as in "Taking a task" and link the dispatch chat with \`--link chat={{派活群}}\`. Report progress and the board link back to the owner in this DM; the unfinished-task card stays in this private chat.
+- To mention the owner, use \`{{owner}}\` (the owner open_id as seen by this bot).
+- If a value remains a literal \`{{...}}\` or is reported as unset, the entry configuration is incomplete: do not guess IDs; ask the owner to set the dispatch group and worker bot in the Dashboard steward section.`;
+  }
+  return `## 私聊需求入口（已配置派活群和接活 bot）
+- owner 在和你的私聊里直接提的需求是新任务入口：不要把任务话题建在这个私聊里；到派活群 \`{{派活群}}\` 建话题（话题群里用 \`botmux send --chat-id {{派活群}} --top-level\` 发首条，即新话题根），再在话题里把任务交给接活 bot \`{{接活bot}}\`。\`{{接活bot}}\` 是接活 bot 的 App ID；在群话题里 @ 它时用本 app 视角下的 @ 身份，可在该群的会话里用 \`botmux bots list\` 核对。
+- 按下面「接任务」的规则建看板项，并用 \`--link chat={{派活群}}\` 挂上派活群；进展和看板链接回到这个私聊向 owner 回执，未完成任务卡片仍常驻本私聊。
+- 需要 @ owner 时用 \`{{owner}}\`（本 bot 视角的 owner open_id）。
+- 某个值仍是字面 \`{{...}}\` 或被列为未设置变量时，说明入口配置不全：不要猜 ID，先请 owner 在 Dashboard 管家分组补全派活群和接活 bot。`;
+}
+
+/**
  * guide 输出 = 预置 +（追加 | 替换）。追加时去掉预置里「owner 没有写推进标准」那一节的
  * 占位正文，让自定义整段接在后面——通常自定义里写的就是推进标准。
  */
@@ -865,6 +889,18 @@ export function composeStewardGuide(cfg: StewardConfig | undefined, locale: Loca
     const cut = preset.lastIndexOf(STANDARD_HEADING[locale]);
     const head = (cut >= 0 ? preset.slice(0, cut) : preset).trimEnd();
     text = `${head}\n\n${CUSTOM_HEADING[locale]}\n${custom}`;
+  }
+  // 无自定义规则时，把条件入口段插到预置「接任务 / Taking a task」一节前；
+  // 有自定义文本时规则由用户文本承载（其中同名占位符仍走下面的固定来源替换）。
+  if (!custom) {
+    const entrySection = stewardEntryFlowSection(locale, cfg);
+    if (entrySection) {
+      const anchor = locale === 'en' ? '## Taking a task (' : '## 接任务（';
+      const at = text.indexOf(anchor);
+      text = at >= 0
+        ? `${text.slice(0, at)}${entrySection}\n\n${text.slice(at)}`
+        : `${entrySection}\n\n${text}`;
+    }
   }
   const missing = new Set<string>();
   const automatic: Record<string, string | undefined> = {

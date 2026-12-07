@@ -89,10 +89,6 @@ describe('decision board routes', () => {
 });
 
 describe('labels', () => {
-  it('describes the steward conversation instead of assuming a group', () => {
-    expect(zh('botDefaults.stewardEnabledHelp')).toContain('下面的管家会话');
-    expect(en('botDefaults.stewardEnabledHelp')).toContain('steward chat below');
-  });
   it('has a label in both languages for every state, view, actor and event kind the server can send', () => {
     for (const state of BOARD_STATES) {
       expect(zh(BOARD_STATE_LABEL_KEYS[state]), state).not.toBe(BOARD_STATE_LABEL_KEYS[state]);

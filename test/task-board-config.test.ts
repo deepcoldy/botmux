@@ -63,3 +63,39 @@ describe('steward entry fields and automatic variables', () => {
     expect(composeStewardGuide(unchanged, 'zh', 'ou_real')).toBe('普通规则 保留');
   });
 });
+
+describe('default guide consumes the dispatch entry config', () => {
+  const entryCfg = { enabled: true, taskBoardCard: true, dispatchChatId: 'oc_dispatch', workerBot: 'cli_worker' };
+  it.each([['zh', 'ou_owner'], ['en', 'ou_owner']] as const)(
+    'puts the dispatch group, worker app id and owner open id into the default %s preset when no custom rules exist',
+    (locale, owner) => {
+      const guide = composeStewardGuide(entryCfg, locale, owner);
+      expect(guide).toContain('oc_dispatch');
+      expect(guide).toContain('cli_worker');
+      expect(guide).toContain('ou_owner');
+      expect(guide).not.toContain('{{派活群}}');
+      expect(guide).not.toContain('{{接活bot}}');
+      expect(guide).not.toContain('未设置的变量：派活群');
+      expect(guide).not.toContain('Unset variables:');
+      expect(guide).toContain(locale === 'zh' ? '私聊需求入口' : 'Private-chat request entry');
+    },
+  );
+  it('does not add the entry section to stewards without entry config (existing guides stay unchanged)', () => {
+    const zh = composeStewardGuide({ enabled: true, taskBoardCard: true }, 'zh', 'ou_owner');
+    expect(zh).not.toContain('私聊需求入口');
+    expect(zh).not.toContain('oc_dispatch');
+    const en = composeStewardGuide({ enabled: true }, 'en', 'ou_owner');
+    expect(en).not.toContain('Private-chat request entry');
+  });
+  it('gates the entry section on matching vars too and substitutes their values', () => {
+    const guide = composeStewardGuide({ enabled: true, vars: { 派活群: 'oc_v', 接活bot: 'cli_v' } }, 'zh');
+    expect(guide).toContain('私聊需求入口');
+    expect(guide).toContain('oc_v');
+    expect(guide).toContain('cli_v');
+  });
+  it('does not inject the system entry section when custom guide text owns the rules', () => {
+    const guide = composeStewardGuide({ ...entryCfg, guideText: '我的自定义规则 {{派活群}}' }, 'zh', 'ou_owner');
+    expect(guide).not.toContain('私聊需求入口');
+    expect(guide).toContain('我的自定义规则 oc_dispatch');
+  });
+});

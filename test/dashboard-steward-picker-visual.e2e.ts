@@ -3,6 +3,8 @@ import { build } from 'esbuild';
 import { chromium, type Browser, type Page } from 'playwright';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
+// 非文本断言：真实生产 src/dashboard/web/style.css 只作为 Chromium 样式夹具注入，
+// 用例断言的是三个选择框的几何等宽、计算颜色/高度与 chevron 可见性，不断言 CSS 文本。
 describe('steward picker presentation', () => {
   let browser: Browser;
   let page: Page;
