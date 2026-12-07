@@ -17,6 +17,35 @@ export interface MinimaxAcpOptions extends Omit<McodeExecOptions, 'onEvent'> {
 }
 
 const object = (v: unknown): v is Json => !!v && typeof v === 'object' && !Array.isArray(v);
+
+function selectModelOption(control: Json, requested: string): string {
+  const hash = requested.indexOf('#');
+  const model = hash < 0 ? requested : requested.slice(0, hash);
+  const variant = hash < 0 ? undefined : requested.slice(hash + 1);
+  const slash = model.indexOf('/');
+  if (variant === '' || slash < 1 || slash === model.length - 1) throw new Error('mcode_acp_model_invalid');
+
+  const option = Array.isArray(control.configOptions) ? control.configOptions.find(o => o?.id === 'model') : undefined;
+  const legacyPrefix = `m:${encodeURIComponent(model.slice(0, slash))}:${encodeURIComponent(model.slice(slash + 1))}:`;
+  const candidates: Json[] = Array.isArray(option?.options) ? option.options.filter((o: Json) => typeof o?.value === 'string'
+    && (o.value === model || o.value.startsWith(`${model}#`) || o.value.startsWith(legacyPrefix))) : [];
+  const matchesVariant = (candidate: Json, wanted: string) => {
+    const value = candidate.value;
+    if (value === `${model}#${wanted}` || value === `${legacyPrefix}v:${encodeURIComponent(wanted)}`) return true;
+    // New ACP omits the suffix when there is only one variant, but advertises it in metadata.
+    const nativeVariant = candidate._meta?.['minimax-code/model']?.variant;
+    return (value === model && nativeVariant === wanted)
+      || (wanted === 'none-thinking' && (value === `${legacyPrefix}v:` || (value === model && nativeVariant === '')));
+  };
+  const selected = variant !== undefined
+    ? candidates.find(candidate => matchesVariant(candidate, variant))
+    : candidates.find(candidate => candidate.value === option.currentValue)
+      ?? candidates.find(candidate => matchesVariant(candidate, 'thinking'))
+      ?? candidates[0];
+  if (!selected) throw new Error('mcode_acp_model_unavailable');
+  return selected.value;
+}
+
 // Bound retained data, not the cumulative history/tools drained over a long
 // turn. The caller's deadline and owned-process cancellation still bound work.
 const MAX_FRAME_BYTES = 8_000_000;
@@ -51,6 +80,12 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
   const lifetime = new AbortController();
   const inputSignal = AbortSignal.any([signal, lifetime.signal]);
   let sessionId: string | undefined;
+  let sessionPublished = false;
+  const publishSession = () => {
+    if (!sessionId || sessionPublished) return;
+    sessionPublished = true;
+    opts.onSession?.(sessionId);
+  };
   let prompting = false;
   let nativeRuntime = false;
   let success = false;
@@ -107,6 +142,7 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
           return;
         }
         if (incoming.size >= 8) throw new Error('mcode_acp_too_many_questions');
+        publishSession();
         incoming.add(id);
         if (message.method === 'elicitation/create') {
           if (nativeRuntime && questionnaireCursor === undefined) throw new Error('mcode ACP 本轮问卷启动边界不可读');
@@ -148,6 +184,7 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
         if (contentBytes > MINIMAX_FINAL_MAX_BYTES) throw new Error('mcode_acp_content_limit');
         content += update.content.text;
       } else if (update.sessionUpdate === 'tool_call') nextMessage = true;
+      if (['user_message_chunk', 'agent_message_chunk', 'agent_thought_chunk', 'tool_call'].includes(update.sessionUpdate)) publishSession();
       // Thoughts/raw tool inputs are never copied into the public reply.
       opts.onUpdate?.(update);
       return;
@@ -155,8 +192,16 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
     if (typeof message.id !== 'number' || !pending.has(message.id)) throw new Error('mcode_acp_response_unknown');
     const p = pending.get(message.id)!;
     pending.delete(message.id); clearTimeout(p.timer);
-    if (object(message.error)) p.reject(new Error(`mcode ACP: ${typeof message.error.message === 'string' ? message.error.message : 'request failed'}`));
-    else if (object(message.result)) p.resolve(message.result);
+    if (object(message.error)) {
+      const { code, data, message: detail } = message.error;
+      const cause = typeof detail === 'string' ? detail : 'request failed';
+      // An older runner may have saved a provisional ID. Don't replay a turn
+      // in a blank session: an absent ID can also mean the account changed.
+      const missingSession = (p.method === 'session/resume' || p.method === 'session/load')
+        && code === -32002 && data?.uri === sessionId;
+      p.reject(new Error(`mcode ACP: ${cause}${missingSession
+        ? '\n当前 mcode 找不到这条原生会话。请确认账号和数据目录；若无需旧上下文，关闭当前 BotMux 会话后新建会话再发送。' : ''}`));
+    } else if (object(message.result)) p.resolve(message.result);
     else p.reject(new Error('mcode_acp_result_invalid'));
   };
   const readFrames = createMinimaxFrameReader(line => {
@@ -194,35 +239,19 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
       const method = object(init.agentCapabilities?.sessionCapabilities?.resume) ? 'session/resume' : 'session/load';
       control = await request(method, { sessionId, cwd: opts.cwd, mcpServers: [] });
       if (control.sessionId !== undefined && control.sessionId !== sessionId) throw new Error('mcode_acp_resume_mismatch');
+      publishSession();
     } else {
       control = await request('session/new', { cwd: opts.cwd, mcpServers: [] });
       if (typeof control.sessionId !== 'string' || !control.sessionId) throw new Error('mcode_acp_session_invalid');
       sessionId = control.sessionId;
     }
-    opts.onSession?.(sessionId!);
     const configure = async (configId: string, value: string) => {
       const option = Array.isArray(control.configOptions) ? control.configOptions.find((o: Json) => o.id === configId) : undefined;
       if (!option || !Array.isArray(option.options) || !option.options.some((o: Json) => o.value === value)) throw new Error(`mcode ACP 不支持配置 ${configId}=${value}`);
       if (option.currentValue !== value) control = await request('session/set_config_option', { sessionId, configId, value });
     };
     await configure('permissionMode', opts.permission === 'full' ? 'bypassPermissions' : 'auto');
-    if (opts.model) {
-      const hash = opts.model.indexOf('#');
-      const model = hash < 0 ? opts.model : opts.model.slice(0, hash);
-      const variant = hash < 0 ? undefined : opts.model.slice(hash + 1);
-      if (variant === '') throw new Error('mcode_acp_model_invalid');
-      const slash = model.indexOf('/');
-      if (slash < 1 || slash === model.length - 1) throw new Error('mcode_acp_model_invalid');
-      const prefix = `m:${encodeURIComponent(model.slice(0, slash))}:${encodeURIComponent(model.slice(slash + 1))}:`;
-      const option = control.configOptions?.find((o: Json) => o.id === 'model');
-      const candidates = option?.options?.filter((o: Json) => typeof o.value === 'string' && o.value.startsWith(prefix));
-      const selected = variant !== undefined
-        ? candidates?.find((o: Json) => o.value === `${prefix}v:${encodeURIComponent(variant)}`)
-        : candidates?.find((o: Json) => o.value === option.currentValue)
-          ?? candidates?.find((o: Json) => o.value.endsWith(':thinking')) ?? candidates?.[0];
-      if (!selected) throw new Error('mcode_acp_model_unavailable');
-      await configure('model', selected.value);
-    }
+    if (opts.model) await configure('model', selectModelOption(control, opts.model));
     if (opts.effort) await configure('thinkingEffort', opts.effort);
     const before = readMinimaxUsage(dbPath, sessionId!, true)?.tokens;
     questionnaireCursor = minimaxQuestionnaireCursor(dbPath, sessionId!);
@@ -230,6 +259,7 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
     const result = await request('session/prompt', { sessionId, prompt: [{ type: 'text', text: opts.content }] }, false);
     if (incoming.size || failure || inputSignal.aborted) throw failure ?? new Error('mcode_acp_question_incomplete');
     if (result.stopReason !== 'end_turn') throw new Error(`mcode ACP 执行未完成：${result.stopReason ?? 'unknown'}`);
+    publishSession();
     if (nativeQuestions.size) {
       for (;;) {
         inputSignal.throwIfAborted();
@@ -264,5 +294,8 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
     hardKill ??= setTimeout(() => kill('SIGKILL'), 1000);
     await exited;
     clearTimeout(hardKill);
+    // session/new only reserves an ID. A prompt that died before emitting
+    // updates is resumable only if mcode already wrote the session to SQLite.
+    if (prompting && !sessionPublished && sessionId && opts.onSession && readMinimaxUsage(dbPath, sessionId, true)) publishSession();
   }
 }
