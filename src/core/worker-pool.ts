@@ -1377,6 +1377,12 @@ import {
   takeSessionPreviewTarget,
 } from './session-preview-registry.js';
 import { composeRowFromActive } from './dashboard-rows.js';
+import {
+  buildChangedSessionUsagePatchForSession,
+  buildSessionUsagePatchForSession,
+  clearRememberedSessionUsage,
+  rememberSessionUsage,
+} from './dashboard-usage-patch.js';
 import { formatClockTime } from '../utils/clock-time.js';
 import { botProviderRecoveryPolicy, providerRecoveryPacing } from './provider-recovery-config.js';
 import { PROVIDER_RETRY_HINT_MAX_AHEAD_MS } from '../services/provider-retry-hint.js';
@@ -3812,17 +3818,33 @@ function scheduleCodexServiceTierPatch(ds: DaemonSession): void {
   scheduleCardPatch(ds, cardJson, undefined, { visibleStatus: status });
 }
 
-/** How often the live streaming card is re-PATCHed with fresh usage while a
- *  turn executes. 12s stays off the prompt-cache-friendly path; the tick reads
- *  with fresh:true so it bypasses (does not merely out-wait) the usage reader's
- *  15s reparse throttle — the transcript grows per tool step, so each refresh
- *  folds only the newly appended bytes. */
+/** How often the live streaming card and Dashboard row are refreshed with fresh
+ *  usage while a turn executes. 12s stays off the prompt-cache-friendly path;
+ *  the tick reads with fresh:true so it bypasses (does not merely out-wait) the
+ *  usage reader's 15s reparse throttle — the transcript grows per tool step, so
+ *  each refresh folds only the newly appended bytes. */
 export const USAGE_REFRESH_INTERVAL_MS = 12_000;
 
-/** Single source of truth for "this session should be periodically re-rendering
- *  its streaming card with fresh usage right now". Used by both the arm gate and
- *  the interval tick so arm/clear is a state-boundary invariant, not tied to one
- *  PATCH path. Requires: an actively-working turn, a live (non-sentinel, not a
+/** Execution-side eligibility for Dashboard usage publication. Deliberately
+ *  independent of Feishu card availability: a no-card/private-reply/disabled-card
+ *  session still needs its mid-turn SSE row to follow the native transcript. */
+function liveUsagePublicationShouldRun(ds: DaemonSession): boolean {
+  if (ds.lastScreenStatus !== 'working') return false;
+  if (ds.lastTurnTerminalStatus === 'completed' && !sessionHasLiveTurn(ds)
+    && !hasUnsettledAcceptedInput(ds) && (ds.backgroundTaskCount ?? 0) === 0) return false;
+  if (!workerHasInitialized(ds)) return false;
+  if (isBotTaskProgressEnabled(ds.larkAppId)) return true;
+  try {
+    return cliSupportsNativeUsage(sessionCliId(ds, getBot(ds.larkAppId).config));
+  } catch {
+    return false;
+  }
+}
+
+/** Card-rendering eligibility layered on top of the shared execution-side timer.
+ *  The timer itself is armed by liveUsagePublicationShouldRun (Dashboard SSE)
+ *  OR waitingRefreshShouldRun, so these card gates never silence live rows.
+ *  Requires: an actively-working turn, a live (non-sentinel, not a
  *  new-turn handoff) streaming card, the worker initialized (NOT a Web-Terminal
  *  port — ZMX reports ready with port=0), and a CLI
  *  that actually has a native-usage transcript (opencode/pi/… have none
@@ -3833,11 +3855,7 @@ export function usageRefreshShouldRun(ds: DaemonSession): boolean {
   // Never let the 12s usage timer overwrite a cold/unproven `starting` card
   // to stale `working` before a real live working signal exits `starting`.
   if (liveCardIsVisiblyStarting(ds)) return false;
-  if (ds.lastScreenStatus !== 'working') return false;
-  // A real terminal ends periodic execution refresh, even when a stale
-  // viewport still says working. Do not repaint the display-only idle repair.
-  if (ds.lastTurnTerminalStatus === 'completed' && !sessionHasLiveTurn(ds)
-    && !hasUnsettledAcceptedInput(ds) && (ds.backgroundTaskCount ?? 0) === 0) return false;
+  if (!liveUsagePublicationShouldRun(ds)) return false;
   if (streamingCardDisabled(ds) || ds.suppressRecoveryCard) return false;
   // New-turn handoff window: beginNewTurn sets streamCardPending=true and swaps
   // currentTurnTitle while the OLD streamCardId is still present (the live
@@ -3846,10 +3864,7 @@ export function usageRefreshShouldRun(ds: DaemonSession): boolean {
   // managed/silent gate runs. The POST-in-flight sentinel is also covered.
   if (ds.streamCardPending) return false;
   if (!ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL) return false;
-  if (!workerHasInitialized(ds)) return false;
-  const taskProgressEnabled = isBotTaskProgressEnabled(ds.larkAppId);
-  if (!taskProgressEnabled && !cliSupportsNativeUsage(sessionCliId(ds, getBot(ds.larkAppId).config))) return false;
-  if (!taskProgressEnabled) {
+  if (!isBotTaskProgressEnabled(ds.larkAppId)) {
     try {
       if (resolveUsageDisplay(ds.larkAppId) !== 'streaming') {
         const label = streamCardLabel(ds);
@@ -3871,19 +3886,54 @@ function waitingRefreshShouldRun(ds: DaemonSession): boolean {
   return sessionWaitingMatchesCardStatus(label.waiting.reason, effectiveCardRenderStatus(ds));
 }
 
-/** Re-render the current streaming card with usage and/or waiting timing. The
- *  interval tick is self-correcting: if the session no longer qualifies (turn
- *  settled, card gone, limit, etc.) it clears its own timer, bounding any missed
- *  explicit clear to a single interval. Only a usage-qualified periodic tick
- *  reads with fresh:true; waiting-only ticks reuse the cached usage snapshot. */
+/** Read live usage (tokenUsage + optional validated contextUsage + credits) for
+ *  an active session and publish a `session.update` SSE patch ONLY when one of
+ *  those fields actually changed. Supports ratio-only/credits-only models (e.g.
+ *  Qoder hosted models where `tokenUsage` stays `null`) without spamming
+ *  duplicate frames when nothing changed. */
+export function publishLiveSessionUsagePatch(
+  ds: DaemonSession,
+  opts?: { fresh?: boolean },
+): boolean {
+  const row = composeRowFromActive(ds, {
+    fresh: opts?.fresh ?? true,
+    includeTranscriptTodos: false,
+  });
+  if (!row) return false;
+  const patch = buildChangedSessionUsagePatchForSession(ds, row);
+  if (!patch) return false;
+  dashboardEventBus.publish({
+    type: 'session.update',
+    body: {
+      sessionId: ds.session.sessionId,
+      patch,
+    },
+  });
+  return true;
+}
+
+/** Publish fresh Dashboard usage and, when eligible, re-render the streaming
+ *  card on the same bounded tick. The two deliveries have independent gates:
+ *  no-card sessions never receive a Feishu PATCH but still emit SSE usage.
+ *  The interval tick is self-correcting: if neither delivery qualifies it
+ *  clears its own timer, bounding any missed explicit clear to one interval.
+ *  Only an execution-usage-qualified periodic tick reads with fresh:true;
+ *  waiting-only ticks reuse the cached usage snapshot. */
 export function refreshStreamingCardUsage(
   ds: DaemonSession,
   options?: { stateChange?: boolean; onSettled?: (delivered: boolean) => void },
 ): void {
+  const liveUsage = liveUsagePublicationShouldRun(ds);
+  // Dashboard SSE is useful exactly when a Feishu card is unavailable too.
+  // Publish before the card-only early return, but keep state-edge repaints on
+  // the explicit screen_update usage patch to avoid duplicate transcript reads.
+  if (liveUsage && !options?.stateChange) {
+    try { publishLiveSessionUsagePatch(ds, { fresh: true }); } catch { /* best-effort */ }
+  }
   const usage = usageRefreshShouldRun(ds);
   const waiting = waitingRefreshShouldRun(ds);
   if (!usage && !waiting) {
-    clearUsageRefreshTimer(ds);
+    if (!liveUsage) clearUsageRefreshTimer(ds);
     // State edges still repaint when usage is hidden, startup is pending, or
     // the CLI has no native usage transcript. Keep exact card handoff fences.
     if (!options?.stateChange || ds.session.status !== 'active' || streamingCardDisabled(ds)
@@ -3949,18 +3999,17 @@ function flushPendingCodexServiceTierPatch(ds: DaemonSession): void {
   scheduleCodexServiceTierPatch(ds);
 }
 
-/** Bring the periodic usage refresh in line with current state — arm when the
- *  session qualifies, clear otherwise. Idempotent; safe to call after ANY
- *  lastScreenStatus assignment or streaming-card lifecycle change. This is the
- *  single choke point that makes the timer a state-boundary invariant. */
+/** Bring the shared periodic timer in line with current state — arm when live
+ *  Dashboard usage OR waiting-card paint qualifies, clear otherwise. Idempotent;
+ *  safe to call after ANY lastScreenStatus assignment or streaming-card
+ *  lifecycle change. This is the single choke point for the timer invariant. */
 export function syncUsageRefreshTimer(ds: DaemonSession): void {
-  if (usageRefreshShouldRun(ds) || waitingRefreshShouldRun(ds)) armUsageRefreshTimer(ds);
+  if (liveUsagePublicationShouldRun(ds) || waitingRefreshShouldRun(ds)) armUsageRefreshTimer(ds);
   else clearUsageRefreshTimer(ds);
 }
 
-/** Arm the periodic usage refresh. Idempotent — a running timer is left in
- *  place. Callers gate via syncUsageRefreshTimer/usageRefreshShouldRun; this
- *  just owns the setInterval. */
+/** Arm the shared periodic refresh. Idempotent — a running timer is left in
+ *  place. Callers gate via syncUsageRefreshTimer; this just owns setInterval. */
 function armUsageRefreshTimer(ds: DaemonSession): void {
   if (ds.usageRefreshTimer) return;
   ds.usageRefreshTimer = setInterval(() => {
@@ -18182,6 +18231,7 @@ async function closeSessionBody(
     clearDedupReconcileRetryTimer(ds);
     activeReadyFallbackPosts.delete(ds);
     clearStreamingCardPostSlots(ds);
+    clearRememberedSessionUsage(ds);
     killedLive = true;
     if (!ds.exitEventEmitted) {
       ds.exitEventEmitted = true;
@@ -28253,6 +28303,7 @@ function forkWorkerPrepared(
   try {
     const wasSilentBeforeFork = ds.lastPublishedActiveTurnSilentSchedule === true;
     const spawnedRow = composeRowFromActive(ds);
+    if (spawnedRow) rememberSessionUsage(ds, spawnedRow);
     const nextSilent = spawnedRow.activeTurnSilentSchedule === true;
     ds.lastPublishedActiveTurnSilentSchedule = nextSilent;
     dashboardEventBus.publish({
@@ -33712,9 +33763,9 @@ function setupWorkerHandlers(
         // State-boundary clear: the moment we leave `working` (→ idle/limited),
         // stop the periodic usage refresh immediately — BEFORE the aux-UI /
         // card-disabled / recovery early-breaks below, which would otherwise
-        // skip the arm/clear choke point and leave the interval running until it
-        // self-corrects or the worker is killed. Arm stays gated below (needs a
-        // live card + UI gates); only the clear needs to be unconditional here.
+        // skip the timer-sync early-breaks below and leave the interval running
+        // until it self-corrects or the worker is killed. Arm/reconcile stays
+        // gated on execution-side live usage below; only this clear is unconditional.
         if (ds.lastScreenStatus !== 'working') clearUsageRefreshTimer(ds);
 
         const nextWaiting = sessionWaiting(ds);
@@ -33737,6 +33788,7 @@ function setupWorkerHandlers(
           // 本轮输出。绕过 resolver 对懒创建 rollout 的 30s miss 负缓存，否则首轮
           // (spawn 时 rollout 还没落盘)徽标要等 30s 后某次边沿才出现。
           const dashboardRow = composeRowFromActive(ds, { fresh: true });
+          const usagePatch = buildSessionUsagePatchForSession(ds, dashboardRow ?? {});
           dashboardEventBus.publish({
             type: 'session.update',
             body: {
@@ -33744,7 +33796,7 @@ function setupWorkerHandlers(
               patch: {
                 status: ds.lastScreenStatus,
                 lastMessageAt: ds.lastMessageAt,
-                tokenUsage: dashboardRow.tokenUsage,
+                ...usagePatch,
                 previewUserText: dashboardRow.previewUserText,
                 previewBotText: dashboardRow.previewBotText,
                 previewUserFullText: dashboardRow.previewUserFullText,
@@ -34001,7 +34053,8 @@ function setupWorkerHandlers(
           break;
         }
         if (streamingCardDisabled(ds, msg.turnId)) {
-          clearUsageRefreshTimer(ds);
+          // No Feishu card, but the shared timer still drives Dashboard SSE.
+          syncUsageRefreshTimer(ds);
           snapshotUntrackedVisibleCardStatus();
           break;
         }
@@ -34012,7 +34065,7 @@ function setupWorkerHandlers(
         // restart stays there until the next human message.
         if (ds.suppressRecoveryCard
           && (ds.streamCardPending || !ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL)) {
-          clearUsageRefreshTimer(ds);
+          syncUsageRefreshTimer(ds);
           break;
         }
 
@@ -42963,6 +43016,7 @@ function forkAdoptWorkerUnmetered(
   ds.exitEventEmitted = false;
   try {
     const spawnedRow = composeRowFromActive(ds);
+    if (spawnedRow) rememberSessionUsage(ds, spawnedRow);
     const nextSilent = spawnedRow.activeTurnSilentSchedule === true;
     ds.lastPublishedActiveTurnSilentSchedule = nextSilent;
     dashboardEventBus.publish({

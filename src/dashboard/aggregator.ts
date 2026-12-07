@@ -19,6 +19,17 @@ function mergeSpawnedRow(current: Row | undefined, incoming: Row, larkAppId: str
   return next;
 }
 
+function mergeSessionPatch(cur: Row, patch: Record<string, unknown>): Row {
+  const next: Row = { ...cur, ...patch };
+  if (Object.prototype.hasOwnProperty.call(patch, 'credits') && (patch.credits === null || patch.credits === undefined)) {
+    delete next.credits;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'contextUsage') && (patch.contextUsage === null || patch.contextUsage === undefined)) {
+    delete next.contextUsage;
+  }
+  return next;
+}
+
 /**
  * Aggregates session and schedule state across all online daemons.
  * Pure state machine — no I/O. The dashboard process feeds it events from
@@ -52,7 +63,7 @@ export class Aggregator {
             patch.gitBranch = null;
             patch.workspace = null;
           }
-          this.sessions.set(ev.body.sessionId, { ...cur, ...patch });
+          this.sessions.set(ev.body.sessionId, mergeSessionPatch(cur, patch));
           emitted = { ...ev, body: { ...ev.body, patch } };
         }
         break;
