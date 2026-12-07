@@ -166,7 +166,7 @@ export function getBotDefaultOncall(larkAppId: string): {
  */
 export async function updateBotDefaultOncall(
   larkAppId: string,
-  patch: { enabled: boolean; workingDir: string },
+  patch: { enabled: boolean; workingDir: string; traceDir?: string },
 ): Promise<{ ok: true; defaultOncall: BotDefaultOncall } | { ok: false; reason: string }> {
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
@@ -183,17 +183,18 @@ export async function updateBotDefaultOncall(
       // Disabled + empty input → keep the prior path so the toggle is round-
       // trippable. Disabled + explicit non-empty → user is replacing it.
       : (trimmed || prior?.workingDir || '');
+    const traceDir = (patch.enabled ? patch.traceDir ?? prior?.traceDir : prior?.traceDir)?.trim();
     next = {
       enabled: !!patch.enabled,
       workingDir: resolvedWorkingDir,
       since: nextSince,
+      ...(traceDir ? { traceDir } : {}),
     };
     entry.defaultOncall = next;
     return { write: true, result: next };
-  });
+  }, { onCommitted: () => { bot.config.defaultOncall = next!; } });
   if (!r.ok) return { ok: false, reason: r.reason };
 
-  bot.config.defaultOncall = next!;
   logger.info(
     `[oncall:${larkAppId}] defaultOncall ${next!.enabled ? 'enabled' : 'disabled'} ` +
     `(workingDir=${next!.workingDir || '∅'}, since=${next!.since})`,
@@ -227,6 +228,7 @@ export async function setWorkingDirMode(
   workingDir: string,
   autoWorktree = false,
   autoWorktreeNotify?: boolean,
+  traceDir?: string,
 ): Promise<
   | { ok: true; defaultOncall: BotDefaultOncall; defaultWorkingDir: string | null; defaultWorkingDirAutoWorktree: boolean; defaultWorkingDirAutoWorktreeNotify: boolean }
   | { ok: false; reason: string }
@@ -261,6 +263,8 @@ export async function setWorkingDirMode(
       nextOncall = { enabled: false, workingDir: prior?.workingDir ?? '', since: prior?.since ?? 0 };
       nextWorkingDir = mode === 'default' ? dir : null;
     }
+    const nextTraceDir = (mode === 'oncall' ? traceDir ?? prior?.traceDir : prior?.traceDir)?.trim();
+    if (nextTraceDir) nextOncall.traceDir = nextTraceDir;
 
     // Leaving an ENABLED oncall mode: chats that were auto-bound by the
     // defaultOncall flow must be released so they fall back to the bot-level

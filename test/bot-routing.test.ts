@@ -117,6 +117,46 @@ describe('buildFooterAddressing', () => {
     )).toEqual({ sendTo: 'ou_owner', cc: [] });
   });
 
+  it('uses the session quote-sender bot flag when the footer caller is that same sender', () => {
+    // Online daemon detail projection carries quoteTargetSenderIsBot but the
+    // local roster/cross-ref has not learned this bot open_id yet (PR #4782 R2 P2).
+    expect(buildFooterAddressing(
+      {
+        ownerOpenId: 'ou_owner',
+        lastCallerOpenId: 'ou_known_bot_by_session',
+        quoteTargetSenderOpenId: 'ou_known_bot_by_session',
+        quoteTargetSenderIsBot: true,
+      },
+      { isOncall: true, knownBotOpenIds },
+    )).toEqual({ sendTo: 'ou_owner', cc: [] });
+  });
+
+  it('addresses the caller when the matching quote-sender flag says human', () => {
+    expect(buildFooterAddressing(
+      {
+        ownerOpenId: 'ou_owner',
+        lastCallerOpenId: 'ou_human_caller',
+        quoteTargetSenderOpenId: 'ou_human_caller',
+        quoteTargetSenderIsBot: false,
+      },
+      { isOncall: true, knownBotOpenIds },
+    )).toEqual({ sendTo: 'ou_human_caller', cc: [] });
+  });
+
+  it('does not apply the quote-sender bot flag to a different footer caller', () => {
+    // The quote chain can name a different message sender than the latest
+    // caller; the bot bit must only suppress the caller when the ids match.
+    expect(buildFooterAddressing(
+      {
+        ownerOpenId: 'ou_owner',
+        lastCallerOpenId: 'ou_human_caller',
+        quoteTargetSenderOpenId: 'ou_other_bot',
+        quoteTargetSenderIsBot: true,
+      },
+      { isOncall: true, knownBotOpenIds },
+    )).toEqual({ sendTo: 'ou_human_caller', cc: [] });
+  });
+
   it('drops addressing when the resolved recipient would be a bot', () => {
     expect(buildFooterAddressing(
       { ownerOpenId: 'ou_codex_bot', lastCallerOpenId: 'ou_claude_bot' },

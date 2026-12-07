@@ -196,7 +196,7 @@ describe('atomcode-runner', () => {
     expect(calls.some(entry => entry.message?.method === 'session/resume' && entry.message.params.sessionId === 'acp-fixture-session-1')).toBe(true);
   });
 
-  it('recovers cleanly via session/resume after crash, invalid JSON, and Ctrl+C cancellation', async () => {
+  it('recovers cleanly via session/resume after crash or invalid protocol frame and keeps warm ACP alive across cooperative Ctrl+C', async () => {
     const r = startRunner();
     await waitFor(() => /^›$/m.test(r.h.stdout));
 
@@ -234,7 +234,9 @@ describe('atomcode-runner', () => {
     });
 
     const calls = readCalls(r.h.log);
-    expect(calls.filter(entry => entry.message?.method === 'session/resume')).toHaveLength(3);
+    // Crash + invalid protocol frame each trigger session/resume (2 total);
+    // cooperative Ctrl+C preserves the warm ACP child for the follow-up turn.
+    expect(calls.filter(entry => entry.message?.method === 'session/resume')).toHaveLength(2);
   });
 
   it('aborts with turn_budget_exhausted when --turn-timeout-ms expires', async () => {

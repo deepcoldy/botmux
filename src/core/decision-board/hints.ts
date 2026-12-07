@@ -356,7 +356,4 @@ export function formatHintTurnId(larkAppId: string, round: number): string {
   return `board:${larkAppId}:hint-${round}-${++hintTurnSeq}`;
 }
 
-export function parseHintTurnId(turnId: string): { appId: string; round: number; seq?: number } | null {
-  const m = /^board:([^:]+):hint-(\d{1,16})(?:-(\d+))?$/.exec(turnId);
-  return m ? { appId: m[1]!, round: Number(m[2]), ...(m[3] !== undefined ? { seq: Number(m[3]) } : {}) } : null;
-}
+export { parseHintTurnId } from './hint-turn-id.js';

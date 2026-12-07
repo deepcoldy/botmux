@@ -2,6 +2,7 @@ import type { OncallSelfImprovementConfig } from '../../services/oncall-improvem
 import type { AuthorizationDiagnostics } from '../../services/oncall-improvement/authorization-diagnostics.js';
 import type { ImprovementReadiness } from '../../services/oncall-improvement/runtime.js';
 import type { EvidenceRef, ImprovementCoverage, ImprovementProposal } from '../../services/oncall-improvement/store.js';
+import { suggestOncallTraceDir } from '../../utils/oncall-trace-path.js';
 import { DingtalkBotDefaultsCard, dingtalkConnectionLabel, dingtalkErrorText, dingtalkStatusKey } from './dingtalk-bot-defaults-card.js';
 import { useDingtalkConnections } from './dingtalk-connections-section.js';
 import type { AvailableBytedcliOperationPreset, PluginBytedcliOperationPresetsSnapshot } from '../../core/plugins/bytedcli-operation-presets-protocol.js';
@@ -6301,7 +6302,7 @@ function invalidDraftForPermission(draft: OncallSelfImprovementConfig, bot: BotD
     || draft.playbookSkillName !== undefined && !/^[a-z0-9][a-z0-9-]{0,47}$/.test(draft.playbookSkillName);
 }
 
-function OncallWorkspaceOverview({ bot, onAdjustDirectory, onOpenImprovement }: {
+export function OncallWorkspaceOverview({ bot, onAdjustDirectory, onOpenImprovement }: {
   bot: BotDefaultsRow; onAdjustDirectory(): void; onOpenImprovement(): void;
 }) {
   const tr = useT();
@@ -6313,6 +6314,9 @@ function OncallWorkspaceOverview({ bot, onAdjustDirectory, onOpenImprovement }: 
           {tr(working ? 'botDefaults.oncallV2ModeOn' : 'botDefaults.oncallV2ModeOff')}</span>
         {working ? <>
           <span className="oncall-v2-divider oncall-v2-directory"><span>{tr('botDefaults.oncallV2Directory')}</span> <code title={bot.defaultOncall?.workingDir}>{bot.defaultOncall?.workingDir}</code></span>
+          {bot.defaultOncall?.traceDir && <span className="oncall-v2-divider oncall-v2-directory">
+            <span>{tr('botDefaults.oncallTraceDirectory')}</span> <code title={bot.defaultOncall.traceDir}>{bot.defaultOncall.traceDir}</code>
+          </span>}
           <span className="oncall-v2-divider">{tr('botDefaults.oncallV2Groups')} <strong>{tr('botDefaults.oncallV2GroupCount', { count: bot.oncallChatCount ?? 0 })}</strong></span>
         </> : <span>{tr('botDefaults.oncallV2ModeHelp')}</span>}
       </div>
@@ -6921,6 +6925,7 @@ export function WorkingDirSection(props: {
   const initial = workingDirState(bot);
   const [mode, setMode] = useState(initial.mode);
   const [workingDir, setWorkingDir] = useState(initial.workingDir);
+  const [oncallTraceDir, setOncallTraceDir] = useState(bot.defaultOncall?.traceDir ?? '');
   const [autoWorktree, setAutoWorktree] = useState(bot.defaultWorkingDirAutoWorktree === true);
   const [autoWorktreeNotify, setAutoWorktreeNotify] = useState(bot.defaultWorkingDirAutoWorktreeNotify !== false);
   const [status, setStatus] = useState<StatusMessage>(null);
@@ -6939,6 +6944,9 @@ export function WorkingDirSection(props: {
     bot.defaultWorkingDirAutoWorktree,
     bot.defaultWorkingDirAutoWorktreeNotify,
   ]);
+  useEffect(() => {
+    setOncallTraceDir(bot.defaultOncall?.traceDir ?? '');
+  }, [bot.larkAppId, bot.defaultOncall?.traceDir]);
 
   async function save(): Promise<void> {
     setStatus(null);
@@ -6954,6 +6962,7 @@ export function WorkingDirSection(props: {
         workingDir: dir,
         autoWorktree: nextAutoWorktree,
         autoWorktreeNotify,
+        ...(mode === 'oncall' ? { traceDir: oncallTraceDir.trim(), createTraceDir: true } : {}),
       }),
       setStatus,
       setBusy,
@@ -6985,12 +6994,14 @@ export function WorkingDirSection(props: {
         supportsAutoWorktree={props.capabilities?.worktree}
         mode={mode}
         workingDir={workingDir}
+        oncallTraceDir={oncallTraceDir}
         autoWorktree={autoWorktree}
         autoWorktreeNotify={autoWorktreeNotify}
         disabled={busy}
         onChange={patch => {
           if (patch.mode !== undefined) setMode(patch.mode);
           if (patch.workingDir !== undefined) setWorkingDir(patch.workingDir);
+          if (patch.oncallTraceDir !== undefined) setOncallTraceDir(patch.oncallTraceDir);
           if (patch.autoWorktree !== undefined) setAutoWorktree(patch.autoWorktree);
           if (patch.autoWorktreeNotify !== undefined) setAutoWorktreeNotify(patch.autoWorktreeNotify);
         }}
@@ -7023,10 +7034,12 @@ export function WorkingDirModeFields(props: {
   supportsAutoWorktree?:boolean;
   mode: WorkingDirMode;
   workingDir: string;
+  /** Bot-only field. Agent workspace profiles do not manage trace roots. */
+  oncallTraceDir?: string;
   autoWorktree: boolean;
   autoWorktreeNotify?: boolean;
   disabled?: boolean;
-  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; autoWorktree?: boolean; autoWorktreeNotify?: boolean }): void;
+  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; oncallTraceDir?: string; autoWorktree?: boolean; autoWorktreeNotify?: boolean }): void;
   /** 模式组标题行右侧的附加内容（如保存状态）。 */
   children?: ReactNode;
 }) {
@@ -7075,6 +7088,22 @@ export function WorkingDirModeFields(props: {
           <input type="text" data-input="workingDir" placeholder="e.g. /root/iserver/botmux" value={workingDir} disabled={disabled} onChange={event => props.onChange({ workingDir: event.currentTarget.value })} />
         </label>
       </div>
+      {mode === 'oncall' && props.oncallTraceDir !== undefined && <div className="bd-row">
+        <div className="bd-field bd-oncall-trace-field">
+          <label>
+            <span>{tr('botDefaults.oncallTraceDirField')}</span>
+            <input type="text" data-input="oncallTraceDir" placeholder="~/project-oncall-trace"
+              value={props.oncallTraceDir} disabled={disabled}
+              onChange={event => props.onChange({ oncallTraceDir: event.currentTarget.value })} />
+          </label>
+          <button type="button" className="btn-sm" data-action="suggest-oncall-trace-dir"
+            disabled={disabled || !workingDir.trim()}
+            onClick={() => props.onChange({ oncallTraceDir: suggestOncallTraceDir(workingDir) })}>
+            {tr('botDefaults.oncallTraceDirSuggest')}
+          </button>
+          <small>{tr('botDefaults.oncallTraceDirHelp')}</small>
+        </div>
+      </div>}
       {props.supportsAutoWorktree!==false?<label className="toggle-row" data-wd-worktree-row hidden={mode !== 'default'}>
         <input type="checkbox" data-input="autoWorktree" checked={autoWorktree} disabled={disabled} onChange={event => props.onChange({ autoWorktree: event.currentTarget.checked })} />
         <span className="switch" aria-hidden="true" />
