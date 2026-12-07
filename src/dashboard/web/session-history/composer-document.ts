@@ -60,13 +60,18 @@ function longestBacktickRun(value: string): number {
 /**
  * Wrap inline code as a valid CommonMark code span whose parsed content equals
  * `content` byte-for-byte. The delimiter run is one backtick longer than any
- * run inside the content; when the content itself starts/ends with a backtick
- * the boundary runs would merge into one longer run and mismatch the delimiter
- * length, so pad with a space (the parser strips the matching padding space).
+ * run inside the content. A padding space is added on both sides whenever the
+ * raw inner text would otherwise merge with a fence run (content starts/ends
+ * with a backtick) or when CommonMark's code-span normalization would strip an
+ * edge space (content begins AND ends with a space, not all spaces): the
+ * parser removes exactly one outer space from each end, which removes the
+ * added padding and leaves the original content intact.
  */
 export function wrapInlineCode(content: string): string {
   const fence = '`'.repeat(longestBacktickRun(content) + 1);
-  if (content.startsWith('`') || content.endsWith('`')) {
+  const needsPadding = content.startsWith('`') || content.endsWith('`')
+    || (content.startsWith(' ') && content.endsWith(' ') && content.trim() !== '');
+  if (needsPadding) {
     return `${fence} ${content} ${fence}`;
   }
   return `${fence}${content}${fence}`;
@@ -207,7 +212,12 @@ function normalizeSerializedText(text: string): string {
   let blankRun = 0;
   const out: string[] = [];
   for (const line of lines) {
-    const fenceMatch = /^(`{3,})/.exec(line);
+    // Only a line that is ENTIRELY a run of 3+ backticks (plus optional
+    // trailing spaces) is a real block fence. An inline code span whose
+    // delimiter happens to be three backticks (e.g. `a``b` wrapped with a
+    // 3-backtick fence) is a line with other content and must not toggle the
+    // block-fence state, otherwise the following <pre> fence is mispaired.
+    const fenceMatch = /^(`{3,})[ \t]*$/.exec(line);
     if (fenceMatch) {
       const runLength = fenceMatch[1].length;
       if (fenceLength === 0) {

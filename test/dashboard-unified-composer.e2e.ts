@@ -489,7 +489,10 @@ describe('unified history composer in Chromium', () => {
         blocks: Array<{ type: string; content: string }>;
       };
       const bt = String.fromCharCode(96);
-      const inlineCases = ['a' + bt + 'b', bt + 'a', 'a' + bt, bt];
+      // Note: a whitespace-only code node is intentionally not wrapped by
+      // applyMarks (its blank-text guard), so the byte-round-trip cases here
+      // are the non-blank edge contents that can arise from a real selection.
+      const inlineCases = ['a' + bt + 'b', bt + 'a', 'a' + bt, bt, ' a ', '  a  '];
       const inline = inlineCases.map((input) => {
         const node = document.createElement('div');
         const code = document.createElement('code');
@@ -512,7 +515,25 @@ describe('unified history composer in Chromium', () => {
       blankNode.appendChild(blankPre);
       const blankWire = read(blankNode).text;
       const blankParsed = roundTrip(blankWire);
-      return { inline, blockWire, blocks: blockParsed.blocks, blankBlocks: blankParsed.blocks };
+      // Mixed document: an inline code whose delimiter is three backticks sits
+      // in its own paragraph right before a <pre> with blank lines. The
+      // normalizer must not mistake the inline fence for a block fence.
+      const mixedNode = document.createElement('div');
+      const mixedP = document.createElement('p');
+      const mixedCode = document.createElement('code');
+      mixedCode.textContent = 'a' + bt.repeat(2) + 'b';
+      mixedP.appendChild(mixedCode);
+      const mixedPre = document.createElement('pre');
+      mixedPre.textContent = 'x\n\n\ny';
+      mixedNode.appendChild(mixedP);
+      mixedNode.appendChild(mixedPre);
+      const mixedWire = read(mixedNode).text;
+      const mixedParsed = roundTrip(mixedWire);
+      return {
+        inline, blockWire, blocks: blockParsed.blocks,
+        blankBlocks: blankParsed.blocks,
+        mixed: { wire: mixedWire, inlineCodes: mixedParsed.inlineCodes, blocks: mixedParsed.blocks },
+      };
     });
     for (const item of result.inline) {
       expect(item.code, `inline round-trip for ${JSON.stringify(item.input)} wire=${item.wire}`).toBe(item.input);
@@ -524,5 +545,9 @@ describe('unified history composer in Chromium', () => {
     const blankFences = result.blankBlocks.filter(block => block.type === 'fence');
     expect(blankFences).toHaveLength(1);
     expect(blankFences[0].content.replace(/\n+$/, '')).toBe('a\n\n\nb');
+    expect(result.mixed.inlineCodes).toContain('a``b');
+    const mixedFences = result.mixed.blocks.filter(block => block.type === 'fence');
+    expect(mixedFences).toHaveLength(1);
+    expect(mixedFences[0].content.replace(/\n+$/, '')).toBe('x\n\n\ny');
   });
 });
