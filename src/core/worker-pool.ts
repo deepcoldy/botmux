@@ -34837,8 +34837,15 @@ function setupWorkerHandlers(
         if (ds.session.status !== 'active' || ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
         if (isSharedAdoptSession(ds) || ds.adoptedFrom || ds.initConfig?.adoptMode
           || isRemoteBackendSession(ds) || isSessionTransferring(ds) || hasProtectedSessionMutationOwnership(ds)) {
+          const noticeKey = isSharedAdoptSession(ds) || ds.adoptedFrom || ds.initConfig?.adoptMode
+            ? 'worker.cli_frozen_adopt_notice'
+            : isRemoteBackendSession(ds)
+              ? 'worker.cli_frozen_remote_notice'
+              : isSessionTransferring(ds)
+                ? 'worker.cli_frozen_transfer_notice'
+                : 'worker.cli_frozen_protected_notice';
           try {
-            await scopedReply(tr('worker.cli_frozen_notice', {}, loc), 'text', msg.turnId);
+            await scopedReply(tr(noticeKey, {}, loc), 'text', msg.turnId);
           } catch (err) {
             logger.warn(`[${t}] Failed to deliver cli_frozen notice: ${String(err)}`);
           }
@@ -34846,6 +34853,17 @@ function setupWorkerHandlers(
         }
         if (isSessionRestartInFlight(ds)) {
           logger.info(`[${t}] Ignored cli_frozen while a restart is in flight`);
+          break;
+        }
+        if (msg.autoRestartEligible !== true) {
+          // Silence alone cannot prove that a CLI's event loop is dead. Without
+          // structured/adapter turn evidence, recover through the operator
+          // rather than killing a possibly healthy long-running turn.
+          try {
+            await scopedReply(tr('worker.cli_frozen_unconfirmed_notice', {}, loc), 'text', msg.turnId);
+          } catch (err) {
+            logger.warn(`[${t}] Failed to deliver unconfirmed frozen notice: ${String(err)}`);
+          }
           break;
         }
         // Frozen restarts share the crash-loop budget with cli_exit restarts

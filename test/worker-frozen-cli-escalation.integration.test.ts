@@ -30,7 +30,8 @@ import { randomUUID } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
 import { SOURCE_WORKER_LOAD_TIMEOUT_MS, spawnLoadedSourceWorker } from './helpers/source-worker-boot.js';
-import type { WorkerToDaemon } from '../src/types.js';
+import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
+import { cursorProjectSlug } from '../src/services/cursor-transcript.js';
 
 const FAST_TIMING = {
   BOTMUX_TEST_BUSY_READY_FALLBACK_MS: '2000',
@@ -78,9 +79,12 @@ async function startWorker(opts: {
   dataDir: string;
   sessionId: string;
   cliId: string;
+  cliSessionId?: string;
+  resume?: boolean;
+  promptInjection?: 'default' | 'none';
   env: Record<string, string>;
 }): Promise<Generation> {
-  const { fakeCli, root, dataDir, sessionId, cliId, env } = opts;
+  const { fakeCli, root, dataDir, sessionId, cliId, cliSessionId, resume, promptInjection, env } = opts;
   const messages: Generation['messages'] = [];
   const logs: string[] = [];
   const { child, loaded } = spawnLoadedSourceWorker({
@@ -97,7 +101,9 @@ async function startWorker(opts: {
     type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root',
     workingDir: dataDir, cliId, cliPathOverride: fakeCli, backendType: 'pty',
     prompt: '', larkAppId: 'app_test', larkAppSecret: 'secret',
-  } satisfies import('../src/types.js').DaemonToWorker);
+    ...(cliSessionId ? { cliSessionId } : {}), ...(resume ? { resume: true } : {}),
+    ...(promptInjection ? { promptInjection } : {}),
+  } satisfies DaemonToWorker);
   return { child, messages, logs };
 }
 
@@ -176,6 +182,7 @@ setInterval(() => {}, 1_000);
       expect(frozen.turnId).toBe('om_turn_frozen_1');
       expect(typeof frozen.screenRevision).toBe('number');
       expect(frozen.screenRevision).toBeGreaterThan(0);
+      expect(frozen.autoRestartEligible).toBe(true);
     }
     // The real turn input reached the wedged fake CLI's stdin.
     await waitFor(() => existsSync(stdinLog) && readFileSync(stdinLog, 'utf8').includes('stuck task'), 10_000, g, 'stdin bytes');
@@ -184,28 +191,51 @@ setInterval(() => {}, 1_000);
     expect(cliFrozen(g, before)).toHaveLength(1);
   }, SOURCE_WORKER_LOAD_TIMEOUT_MS + 75_000);
 
-  it('E2: a healthy quiet Cursor turn that redraws recovers without cli_frozen', async () => {
+  it('E2: a healthy Cursor turn with an open structured turn never escalates, even beyond the quiet bound', async () => {
     const root = mkdtempSync(join(tmpdir(), 'bmx-frozen-cursor-'));
     roots.push(root);
     const dataDir = join(root, 'session');
     mkdirSync(dataDir, { recursive: true });
     const stdinLog = join(root, 'stdin.log');
-    const healthyAt = 6_000;
+    const chatId = randomUUID();
+    const transcript = join(root, '.cursor', 'projects', cursorProjectSlug(dataDir),
+      'agent-transcripts', chatId, `${chatId}.jsonl`);
+    mkdirSync(join(transcript, '..'), { recursive: true });
+    writeFileSync(transcript, '');
+    const healthyAt = 12_000;
     const fakeCli = join(root, 'fake-cursor');
     writeNodeFakeCli(fakeCli, `
 if (process.argv.includes('--version')) { console.log('cursor-agent 1.0.0'); process.exit(0); }
 const fs = require('node:fs');
 try { process.stdin.setRawMode && process.stdin.setRawMode(true); } catch {}
 process.stdout.write(${JSON.stringify(CURSOR_STALE_SCREEN)});
-process.stdin.on('data', chunk => { try { fs.appendFileSync(${JSON.stringify(stdinLog)}, chunk); } catch {} });
-setTimeout(() => { process.stdout.write(${JSON.stringify(CURSOR_HEALTHY_SCREEN)}); }, ${healthyAt});
+const row = (role, text) => JSON.stringify({ role, message: { content: [{ type: 'text', text }] } }) + '\\n';
+let typed = '';
+let armed = false;
+process.stdin.on('data', chunk => {
+  try { fs.appendFileSync(${JSON.stringify(stdinLog)}, chunk); } catch {}
+  typed += chunk.toString();
+  if (armed || !typed.includes('healthy-long-quiet-turn')) return;
+  armed = true;
+  // The complete physical input (including the generated routing marker) starts
+  // a REAL structured turn. Its final is deliberately later than both the
+  // escalation quiet bound and the pre-start lease.
+  setTimeout(() => fs.appendFileSync(${JSON.stringify(transcript)}, row('user', typed)), 100);
+});
+setTimeout(() => {
+  fs.appendFileSync(${JSON.stringify(transcript)}, row('assistant', 'healthy final'));
+  process.stdout.write(${JSON.stringify(CURSOR_HEALTHY_SCREEN)});
+}, ${healthyAt});
 setInterval(() => {}, 1_000);
 `);
     const sid = `frozen-cursor-${randomUUID()}`;
     const g = await startWorker({
-      fakeCli, root, dataDir, sessionId: sid, cliId: 'cursor',
-      // Quiet confirmation (8s) outlasts the healthy redraw (6s).
-      env: { ...FAST_TIMING, BOTMUX_TEST_FROZEN_CLI_WRITE_QUIET_MS: '8000' },
+      fakeCli, root, dataDir, sessionId: sid, cliId: 'cursor', cliSessionId: chatId, resume: true,
+      promptInjection: 'none',
+      env: {
+        ...FAST_TIMING, BOTMUX_TEST_FROZEN_CLI_WRITE_QUIET_MS: '2000',
+        BOTMUX_TEST_STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS: '1000',
+      },
     });
 
     await waitFor(() => g.messages.some(m => m.msg.type === 'prompt_ready'), 25_000, g, 'first prompt_ready');
@@ -213,18 +243,86 @@ setInterval(() => {}, 1_000);
 
     const before = g.messages.length;
     const sentAt = Date.now();
-    g.child.send({ type: 'message', content: 'please build the thing', turnId: 'om_cursor_healthy_1' });
+    g.child.send({ type: 'message', content: 'healthy-long-quiet-turn', turnId: 'om_cursor_healthy_1' });
 
-    // Well past the compressed escalation timeline but before/around the quiet
-    // bound: the healthy redraw at 6s must disarm the episode.
+    // Quiet=2s and the pre-start lease=1s both expire before the healthy final
+    // at 12s. Only the open structured turn may veto escalation in this window.
     await new Promise(r => setTimeout(r, 14_000));
     expect(cliFrozen(g, before), `healthy Cursor turn was falsely frozen\n${g.logs.join('')}`).toHaveLength(0);
-    expect(existsSync(stdinLog) && readFileSync(stdinLog, 'utf8').includes('build the thing')).toBe(true);
+    expect(existsSync(stdinLog) && readFileSync(stdinLog, 'utf8').includes('healthy-long-quiet-turn')).toBe(true);
 
-    // After the healthy redraw the worker publishes readiness for the turn.
     await waitFor(
       () => g.messages.slice(before).some(m => m.msg.type === 'prompt_ready' && m.at >= sentAt - 1000),
       12_000, g, 'post-recovery prompt_ready',
     );
   }, SOURCE_WORKER_LOAD_TIMEOUT_MS + 60_000);
+
+  it('E3: CodeBuddy input sanitized to empty crosses the repeated fallback without frozen evidence', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'bmx-frozen-codebuddy-'));
+    roots.push(root);
+    const dataDir = join(root, 'session');
+    mkdirSync(dataDir, { recursive: true });
+    const stdinLog = join(root, 'stdin.log');
+    const fakeCli = join(root, 'fake-codebuddy');
+    const screen = ['\x1b[2J\x1b[H', 'Fake CodeBuddy', '', 'esc to stop', '>', ''].join('\r\n');
+    writeNodeFakeCli(fakeCli, `
+const fs = require('node:fs');
+if (process.argv.includes('--version')) { console.log('1.0.0'); process.exit(0); }
+process.stdout.write(${JSON.stringify(screen)});
+setTimeout(() => process.stdout.write(${JSON.stringify(screen)}), 500);
+try { process.stdin.setRawMode && process.stdin.setRawMode(true); } catch {}
+process.stdin.on('data', chunk => fs.appendFileSync(${JSON.stringify(stdinLog)}, chunk));
+setInterval(() => {}, 1_000);
+`);
+    const sid = `frozen-codebuddy-${randomUUID()}`;
+    const g = await startWorker({
+      fakeCli, root, dataDir, sessionId: sid, cliId: 'codebuddy',
+      env: {
+        ...FAST_TIMING, BOTMUX_TEST_FROZEN_CLI_WRITE_QUIET_MS: '1000',
+        BOTMUX_TEST_FIRST_PROMPT_TIMEOUT_MS: '100', BOTMUX_TEST_FIRST_PROMPT_HARD_TIMEOUT_MS: '100',
+      },
+    });
+
+    await waitFor(() => g.messages.some(m => m.msg.type === 'prompt_ready'), 25_000, g, 'first prompt_ready');
+    const before = g.messages.length;
+    g.child.send({ type: 'message', content: '\u001b', turnId: 'om_codebuddy_rejected' });
+
+    // The old bug emitted frozen INSTEAD OF the second ordinary fallback.
+    await waitFor(() => (g.logs.join('').match(/bounded fallback window/g) ?? []).length >= 2,
+      25_000, g, 'second ordinary fallback after the rejected write');
+    expect(cliFrozen(g, before)).toHaveLength(0);
+    expect(existsSync(stdinLog)).toBe(false);
+  }, SOURCE_WORKER_LOAD_TIMEOUT_MS + 50_000);
+
+  it('E4: Claude input sanitized to empty never reaches the PTY or frozen escalation', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'bmx-frozen-claude-empty-'));
+    roots.push(root);
+    const dataDir = join(root, 'session');
+    mkdirSync(dataDir, { recursive: true });
+    const stdinLog = join(root, 'stdin.log');
+    const fakeCli = join(root, 'fake-claude');
+    writeNodeFakeCli(fakeCli, `
+if (process.argv.includes('--version')) { console.log('2.1.305 (Claude Code)'); process.exit(0); }
+const fs = require('node:fs');
+try { process.stdin.setRawMode && process.stdin.setRawMode(true); } catch {}
+process.stdout.write(${JSON.stringify(CLAUDE_STALE_SCREEN)});
+process.stdin.on('data', chunk => { try { fs.appendFileSync(${JSON.stringify(stdinLog)}, chunk); } catch {} });
+setInterval(() => {}, 1_000);
+`);
+    const sid = `frozen-claude-empty-${randomUUID()}`;
+    const g = await startWorker({
+      fakeCli, root, dataDir, sessionId: sid, cliId: 'claude-code', promptInjection: 'none',
+      env: { ...FAST_TIMING, BOTMUX_TEST_FROZEN_CLI_WRITE_QUIET_MS: '1000' },
+    });
+
+    await waitFor(() => g.messages.some(m => m.msg.type === 'prompt_ready'), 25_000, g, 'first prompt_ready');
+    const before = g.messages.length;
+    g.child.send({ type: 'message', content: '​', turnId: 'om_empty_invisible' });
+
+    // U+200B is removed by sanitizeClaudeInput. Paste delimiters and Enter alone
+    // must not become evidence for a frozen turn; the adapter refuses first.
+    await new Promise(r => setTimeout(r, 10_000));
+    expect(cliFrozen(g, before), `empty Claude input triggered frozen recovery\n${g.logs.join('')}`).toHaveLength(0);
+    expect(existsSync(stdinLog)).toBe(false);
+  }, SOURCE_WORKER_LOAD_TIMEOUT_MS + 45_000);
 });

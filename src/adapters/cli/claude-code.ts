@@ -1498,6 +1498,11 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         return !!matched;
       };
       const unconfirmed = () => ({ ...buildResult(false), recheck });
+      // Transport delimiters are not user input. Sanitizers can remove the
+      // entire logical payload (for example U+200B); do not paste an empty
+      // frame or press Enter, and never present that as unanswered CLI work.
+      // An intentionally empty original input still submits an existing draft.
+      if (content.trim().length > 0 && !sanitizedContent.trim()) return buildResult(false);
       const submitKeySupportedByBackend = pty.sendSpecialKeys
         ? !!keybindings.submitKeys
         : !!keybindings.rawSubmitSequence;

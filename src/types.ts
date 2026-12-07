@@ -3364,6 +3364,9 @@ export type WorkerToDaemonBase =
     type: 'cli_frozen';
     reason: 'stale_busy_unresponsive';
     screenRevision: number;
+    /** True only when structured/adapter evidence can distinguish an idle
+     * composer from a live turn. Absence/undefined fails safe to manual recovery. */
+    autoRestartEligible?: boolean;
     turnId?: string;
     dispatchAttempt?: number;
   }

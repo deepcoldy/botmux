@@ -117,6 +117,7 @@ export class FrozenCliEscalationTracker {
   private unconfirmedWritesAfterForce = 0;
   private lastEscalatedAt: number | null = null;
   private lastWriteAt: number | null = null;
+  private lastForcedAt: number | null = null;
 
   constructor(private readonly thresholds: () => FrozenCliEscalationThresholds = () => ({ cooldownMs: 120_000 })) {}
 
@@ -124,10 +125,11 @@ export class FrozenCliEscalationTracker {
     if (this.lastForcedRevision !== null && screenRevision !== this.lastForcedRevision) this.reset();
   }
 
-  recordForcedReady(screenRevision: number): void {
+  recordForcedReady(screenRevision: number, now: number = Date.now()): void {
     this.lastForcedRevision = screenRevision;
     this.unconfirmedWritesAfterForce = 0;
     this.lastWriteAt = null;
+    this.lastForcedAt = now;
   }
 
   recordInputWrite(screenRevision: number, now: number = Date.now()): void {
@@ -148,16 +150,28 @@ export class FrozenCliEscalationTracker {
    *  - `escalate`: evidence is ripe and the cooldown allows; the episode is
    *    consumed (cooldown armed).
    *  - `wait`: the same frozen revision still has an unanswered write, but the
-   *    post-write quiet bound has not elapsed. The caller must keep the probe
-   *    chain alive and must NOT release prompt-ready or re-arm the episode.
+   *    post-write quiet bound has not elapsed or a structured turn is active.
+   *    The caller keeps the probe chain alive and must NOT release prompt-ready
+   *    or re-arm the episode.
    *  - `none`: escalation conditions are not met (no armed episode, revision
    *    moved, no write, or cooldown active); the caller takes the normal
    *    second-fallback path.
    */
-  escalationDecision(screenRevision: number, now: number): 'escalate' | 'wait' | 'none' {
+  escalationDecision(screenRevision: number, now: number, activity: {
+    activeTurn?: boolean;
+    activityAtMs?: number;
+  } = {}): 'escalate' | 'wait' | 'none' {
     this.observeScreenRevision(screenRevision);
+    const episodeStartedAt = this.lastWriteAt ?? this.lastForcedAt;
+    if (episodeStartedAt !== null && (activity.activityAtMs ?? 0) > episodeStartedAt) {
+      // Any structured transcript/bridge activity after the first release or
+      // accepted write proves the CLI advanced. It is not a frozen process.
+      this.reset();
+      return 'none';
+    }
     if (this.lastForcedRevision === null || screenRevision !== this.lastForcedRevision
       || this.unconfirmedWritesAfterForce < 1) return 'none';
+    if (activity.activeTurn) return 'wait';
     if (this.lastEscalatedAt !== null && now - this.lastEscalatedAt < this.thresholds().cooldownMs) return 'none';
     const writeQuietMs = this.thresholds().writeQuietMs ?? 0;
     if (writeQuietMs > 0 && this.lastWriteAt !== null && now - this.lastWriteAt < writeQuietMs) return 'wait';
@@ -176,6 +190,7 @@ export class FrozenCliEscalationTracker {
     this.lastForcedRevision = null;
     this.unconfirmedWritesAfterForce = 0;
     this.lastWriteAt = null;
+    this.lastForcedAt = null;
     if (clearCooldown) this.lastEscalatedAt = null;
   }
 }

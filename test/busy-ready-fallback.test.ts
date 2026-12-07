@@ -262,4 +262,22 @@ describe('FrozenCliEscalationTracker', () => {
     tracker.recordInputWrite(7, 100);
     expect(tracker.escalationDecision(7, 100)).toBe('escalate');
   });
+
+  it('holds escalation while a structured turn is active and resets on newer bridge activity', () => {
+    const tracker = new FrozenCliEscalationTracker(() => ({ cooldownMs: 1_000, writeQuietMs: 5_000 }));
+    tracker.recordForcedReady(7, 0);
+    tracker.recordInputWrite(7, 1_000);
+    expect(tracker.escalationDecision(7, 6_000, { activeTurn: true, activityAtMs: 1_000 })).toBe('wait');
+    expect(tracker.escalationDecision(7, 100_000, { activeTurn: true, activityAtMs: 1_000 })).toBe('wait');
+    expect(tracker.hasArmedEpisode()).toBe(true);
+    expect(tracker.escalationDecision(7, 100_001, { activeTurn: true, activityAtMs: 100_001 })).toBe('none');
+    expect(tracker.hasArmedEpisode()).toBe(false);
+  });
+
+  it('does not reset on structured activity older than the accepted write', () => {
+    const tracker = new FrozenCliEscalationTracker(() => ({ cooldownMs: 1_000, writeQuietMs: 5_000 }));
+    tracker.recordForcedReady(7, 0);
+    tracker.recordInputWrite(7, 10_000);
+    expect(tracker.escalationDecision(7, 15_000, { activeTurn: false, activityAtMs: 9_999 })).toBe('escalate');
+  });
 });

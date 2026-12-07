@@ -988,6 +988,7 @@ import {
 } from './core/traex-native-continuation.js';
 import { busyProbeRegion } from './utils/busy-probe.js';
 import { BusyReadyFallbackGate, FrozenCliEscalationTracker } from './utils/busy-ready-fallback.js';
+import { hasAcceptedFrozenWriteEvidence, trackAcceptedPtyWrites } from './utils/input-write-evidence.js';
 import {
   BusyReadyDeferralTracker,
   BusyReadyLogThrottle,
@@ -38022,6 +38023,10 @@ async function flushPending(): Promise<void> {
       const writeBackend = backend;
       const writeAdapter = cliAdapter;
       const writeRpcEngine = codexRpcEngine;
+      let acceptedFrozenWriteBytes = 0;
+      const frozenInputHandle = trackAcceptedPtyWrites(adapterInputHandle(writeBackend), bytes => {
+        acceptedFrozenWriteBytes += bytes;
+      });
       const writeInterruptGeneration = cliInterruptGeneration;
       const writeWebInputGeneration = webTerminalInputGeneration;
       const writeContinuationIsCurrent = (): boolean => (
@@ -38713,7 +38718,7 @@ async function flushPending(): Promise<void> {
             () => runScheduledCliInputWrite(item, scheduledWriteIsCurrent,
               isScheduledWrite ? prepareNormalWrite : () => {},
               () => writeAdapter.writeStructuredInput!(
-              adapterInputHandle(writeBackend),
+              frozenInputHandle,
               msg,
               item.codexAppInput!,
               {
@@ -38786,7 +38791,7 @@ async function flushPending(): Promise<void> {
                 if (!deferredQueueOwned) prepareNormalWrite();
               } : () => {},
               () => writeAdapter.writeInput(
-              adapterInputHandle(writeBackend),
+              frozenInputHandle,
               msg,
               {
                 turnId: item.turnId,
@@ -38892,16 +38897,10 @@ async function flushPending(): Promise<void> {
                 : { channel: 'adapter-write' };
           send({ type: 'type_ahead_delivered', turnId: item.turnId, writeId: typeAheadWriteId, delivery });
         }
-        // Record frozen-escalation evidence only AFTER the adapter settled the
-        // write. A definite pre-dispatch refusal (`submitted: false` with no
-        // deferred recheck — e.g. CodeBuddy sanitizing ESC-only input to empty,
-        // or an unsupported submit key) never reached the PTY and must not count
-        // as an unanswered write. A `submitted: false` result carrying a
-        // `recheck` means the bytes were dispatched but submit confirmation is
-        // still pending (Claude's transcript fingerprint retries), so it counts.
-        const writeDispatchedForFrozen = !writeRpcEngine
-          && (result?.submitted !== false
-            || Boolean((result as { recheck?: unknown } | undefined)?.recheck));
+        // Record frozen-escalation evidence only at the actual backend write
+        // boundary. Adapter results (including recheck) cannot prove that any
+        // byte was dispatched: submit guards and sanitizers may refuse first.
+        const writeDispatchedForFrozen = hasAcceptedFrozenWriteEvidence(writeRpcEngine, acceptedFrozenWriteBytes);
         if (writeDispatchedForFrozen && typeof frozenCliEscalation !== 'undefined') {
           frozenCliEscalation.recordInputWrite(backendScreenRevision, Date.now());
         }
@@ -38914,7 +38913,7 @@ async function flushPending(): Promise<void> {
         // deferred recheck still saw active PTY output).
         if (cliAdapter.reliableTurnTerminal !== true) {
           scheduleBusyPatternIdleProbe(`${cliName()} post-submit`);
-        } else if (typeof frozenCliEscalation !== 'undefined' && frozenCliEscalation.hasArmedEpisode()) {
+        } else if (writeDispatchedForFrozen && typeof frozenCliEscalation !== 'undefined' && frozenCliEscalation.hasArmedEpisode()) {
           // Narrow exception: the stale-busy fallback already force-released one
           // episode on this frozen screen and the accepted write above stays at
           // the same revision. Re-arm the bounded fallback/escalation chain for
@@ -41754,28 +41753,33 @@ function maybeForceReadyOnStaleBusyMarker(source: string, be: SessionBackend): b
   busyReadyFallbackGate.observe(observation);
   if (!busyReadyFallbackGate.shouldForceReady(observation)) return false;
   const escalation = typeof frozenCliEscalation !== 'undefined' ? frozenCliEscalation : undefined;
-  const escalationDecision = escalation?.escalationDecision(backendScreenRevision, observation.now) ?? 'none';
+  const structuredTurnActive = hasStructuredLifecycleBlock()
+    || (codexBridgeFallbackActive() && codexBridgeQueue.hasBlockingTurn());
+  const escalationDecision = escalation?.escalationDecision(backendScreenRevision, observation.now, {
+    activeTurn: structuredTurnActive,
+    activityAtMs: lastStructuredBridgeActivityAtMs,
+  }) ?? 'none';
   if (escalationDecision === 'escalate') {
+    const autoRestartEligible = !!bridgeJsonlPath || codexBridgeFallbackActive()
+      || typeof cliAdapter.isSessionBusy === 'function';
     log(`${source}: CLI remained frozen at screenRevision=${backendScreenRevision} after input write(s) `
-      + 'and repeated stale-busy fallback; reporting cli_frozen');
+      + `and repeated stale-busy fallback; reporting cli_frozen (autoRestartEligible=${autoRestartEligible})`);
     busyReadyFallbackGate.reset();
     if (typeof send === 'function') send({
       type: 'cli_frozen', reason: 'stale_busy_unresponsive', screenRevision: backendScreenRevision,
+      autoRestartEligible,
       turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt,
     });
     return true;
   }
   if (escalationDecision === 'wait') {
-    // The frozen revision + unanswered write are established but the
-    // post-write quiet bound has not elapsed. Return false so the probe tick
-    // reschedules: do not release prompt-ready and do not consume the armed
-    // episode. A screen revision change resets the tracker on the next chunk
-    // or decision; once the bound elapses the next tick escalates.
-    log(`${source}: repeated stale-busy at frozen screenRevision=${backendScreenRevision} after unanswered `
-      + 'write(s); holding cli_frozen until the post-write quiet bound elapses');
+    // Quiet time is only a lower bound. A structured turn/pre-start lease holds
+    // escalation without releasing ready; newer bridge activity resets it above.
+    log(`${source}: frozen escalation held (structuredTurnActive=${structuredTurnActive}) `
+      + `at screenRevision=${backendScreenRevision}`);
     return false;
   }
-  escalation?.recordForcedReady(backendScreenRevision);
+  escalation?.recordForcedReady(backendScreenRevision, observation.now);
   log(`${source}: busy marker lingered past the bounded fallback window with the composer visible `
     + 'and the screen frozen; releasing prompt ready');
   busyReadyFallbackGate.reset();

@@ -34,6 +34,10 @@ function harness(options: { settle?: boolean; dbOnly?: boolean } = {}) {
     busyProbeRegion, stripAnsiScreenText: (text: string) => text,
     CURSOR_FOLLOW_UPS_PANEL,
     traexQuestionHoldsIdle: () => false, reattachedTurnStillOpen: () => false,
+    hasStructuredLifecycleBlock: () => false,
+    codexBridgeFallbackActive: () => false,
+    codexBridgeQueue: { hasBlockingTurn: () => false },
+    lastStructuredBridgeActivityAtMs: 0,
     settleBackendScreenBeforeIdle: vi.fn(async () => ({ proceed: true })),
     shouldRearmBusyProbeAfterSettleAbort,
     warnPromptReadySkipped: vi.fn(), log: vi.fn(), cliName: () => 'test-cli',
@@ -467,6 +471,7 @@ describe('terminal prompt-ready recovery', () => {
   it.each(['test-cli', 'cursor'])('reports cli_frozen instead of releasing repeated unresponsive %s input', async cli => {
     const { scope, recover } = harness();
     scope.frozenCliEscalation = new FrozenCliEscalationTracker(() => ({ cooldownMs: 120_000 }));
+    scope.codexBridgeFallbackActive = () => cli === 'cursor';
     scope.send = vi.fn();
     if (cli === 'cursor') {
       scope.cliAdapter = createCursorAdapter('/bin/cursor-agent');
@@ -487,6 +492,7 @@ describe('terminal prompt-ready recovery', () => {
 
     expect(scope.send).toHaveBeenCalledExactlyOnceWith({
       type: 'cli_frozen', reason: 'stale_busy_unresponsive', screenRevision: 1,
+      autoRestartEligible: true,
       turnId: 'turn-2', dispatchAttempt: 2,
     });
     expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
@@ -727,9 +733,11 @@ describe('worker pool frozen CLI recovery', () => {
       loc: 'zh',
     };
     const handle = loadWorkerPoolMessageHandlers(['cli_frozen'], scope, true);
-    const report = () => handle({
+    const report = (overrides: Record<string, unknown> = {}) => handle({
       type: 'cli_frozen', reason: 'stale_busy_unresponsive', screenRevision: 7,
+      autoRestartEligible: true,
       turnId: 'turn-2', dispatchAttempt: 2,
+      ...overrides,
     });
     return { ds, scope, report };
   }
@@ -778,7 +786,11 @@ describe('worker pool frozen CLI recovery', () => {
       if (guard === 'protected') scope.hasProtectedSessionMutationOwnership = () => true;
       await report();
       expect(scope.requestSessionRestart).not.toHaveBeenCalled();
-      expect(scope.scopedReply).toHaveBeenCalledExactlyOnceWith(expect.any(String), 'text', 'turn-2');
+      const expectedKey = guard === 'remote' ? 'worker.cli_frozen_remote_notice'
+        : guard === 'transferring' ? 'worker.cli_frozen_transfer_notice'
+          : guard === 'protected' ? 'worker.cli_frozen_protected_notice'
+            : 'worker.cli_frozen_adopt_notice';
+      expect(scope.scopedReply).toHaveBeenCalledExactlyOnceWith(expectedKey, 'text', 'turn-2');
     },
   );
 
@@ -818,8 +830,18 @@ describe('worker pool frozen CLI recovery', () => {
     scope.isRemoteBackendSession = () => true;
     await report();
     expect(scope.scopedReply).toHaveBeenCalledExactlyOnceWith(
-      'worker.cli_frozen_notice', 'text', 'turn-2',
+      'worker.cli_frozen_remote_notice', 'text', 'turn-2',
     );
     expect(scope.requestSessionRestart).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, false])('fails safe to manual recovery when auto-restart eligibility is %s', async eligible => {
+    const { scope, report } = poolHarness();
+    await report({ autoRestartEligible: eligible });
+    expect(scope.requestSessionRestart).not.toHaveBeenCalled();
+    expect(scope.scopedReply).toHaveBeenCalledExactlyOnceWith(
+      'worker.cli_frozen_unconfirmed_notice', 'text', 'turn-2',
+    );
+    expect(scope.restartCounts.size).toBe(0);
   });
 });
