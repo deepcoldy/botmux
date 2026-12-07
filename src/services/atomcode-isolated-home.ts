@@ -28,6 +28,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   statSync,
@@ -35,7 +36,7 @@ import {
   writeFileSync,
   type Stats,
 } from 'node:fs';
-import { isAbsolute, join, relative } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { parse as parseToml, stringify as stringifyToml } from 'smol-toml';
 import { ASSISTANT_NO_REFRESH_TOKEN } from '../core/assistant-mode.js';
 import { atomcodeDataDir } from './atomcode-models.js';
@@ -49,6 +50,19 @@ export const ATOMCODE_SEED_ONCE_FILES = [
 ] as const;
 
 const MAX_ATOMCODE_AUTH_BYTES = 64 * 1024;
+const MAX_ATOMCODE_SEED_FILE_BYTES = 1024 * 1024;
+
+// Look up open(2) flags lazily so test suites with partial `node:fs` mocks
+// never fail at module evaluation time.
+function noFollowFlag(): number {
+  return process.platform === 'win32' ? 0 : (constants?.O_NOFOLLOW ?? 0);
+}
+function nonBlockFlag(): number {
+  return process.platform === 'win32' ? 0 : (constants?.O_NONBLOCK ?? 0);
+}
+function directoryFlag(): number {
+  return process.platform === 'win32' ? 0 : (constants?.O_DIRECTORY ?? 0);
+}
 
 function isInside(parent: string, child: string): boolean {
   const rel = relative(parent, child);
@@ -72,15 +86,15 @@ function lstatOrNull(path: string): Stats | null {
 }
 
 function openRealDirectoryNoFollow(dirPath: string, label: string): number {
-  const flags = constants.O_RDONLY
-    | (constants.O_DIRECTORY ?? 0)
-    | (process.platform === 'win32' ? 0 : constants.O_NOFOLLOW);
+  const flags = (constants?.O_RDONLY ?? 0)
+    | directoryFlag()
+    | noFollowFlag();
   let fd: number;
   try {
     fd = openSync(dirPath, flags);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ELOOP' || code === 'ENOTDIR') {
+    if (code === 'ELOOP' || code === 'ENOTDIR' || code === 'EMLINK') {
       throw new Error(`${label} is not a regular directory`);
     }
     throw error;
@@ -119,20 +133,27 @@ interface PinnedAtomcodeHome {
  * `<BOT_HOME>/atomcode` cannot redirect writes or chmods to host files.
  */
 function openPinnedAtomcodeHome(botHome: string): PinnedAtomcodeHome {
-  const botStat = lstatOrNull(botHome);
+  if (!botHome || !botHome.trim()) {
+    throw new Error('per-bot home path is empty');
+  }
+  // Normalize via `resolve` to strip trailing slashes and `/.`, which on POSIX
+  // would otherwise cause `lstatSync` and `openSync(..., O_NOFOLLOW)` to follow
+  // a symlink at `botHome`.
+  const normalizedBotHome = resolve(botHome);
+  const botStat = lstatOrNull(normalizedBotHome);
   if (botStat) {
     if (botStat.isSymbolicLink() || !botStat.isDirectory()) {
       throw new Error('per-bot home is not a regular directory');
     }
   } else {
-    mkdirSync(botHome, { recursive: true, mode: 0o700 });
+    mkdirSync(normalizedBotHome, { recursive: true, mode: 0o700 });
   }
-  const botFd = openRealDirectoryNoFollow(botHome, 'per-bot home');
+  const botFd = openRealDirectoryNoFollow(normalizedBotHome, 'per-bot home');
   let canonicalBotHome: string;
   let botStats: import('node:fs').Stats;
   try {
     botStats = fstatSync(botFd);
-    canonicalBotHome = realpathSync(botHome);
+    canonicalBotHome = realpathSync(normalizedBotHome);
     const canonStat = statSync(canonicalBotHome);
     if (!sameInode(botStats, canonStat)) {
       throw new Error('per-bot home changed during validation');
@@ -283,16 +304,71 @@ export function stripAtomcodeRefreshToken(raw: string): string {
   return stringifyToml(value as Record<string, unknown>);
 }
 
-/** The host file belongs to the operator (often a dotfiles symlink): following it is fine. */
-function readHostFile(path: string): Buffer | null | 'not_file' {
+type HostFileReadResult =
+  | { status: 'ok'; data: Buffer }
+  | { status: 'missing' }
+  | { status: 'invalid'; reason: string };
+
+/**
+ * Read a host source file safely: `O_NOFOLLOW | O_NONBLOCK` + `fstatSync` +
+ * bounded `readSync` refuses symlinks, FIFOs/devices, directories, and
+ * oversized files even under concurrent growth.
+ */
+function readHostFile(path: string, maxBytes: number): HostFileReadResult {
+  let fd: number;
   try {
-    return readFileSync(path);
+    fd = openSync(path, (constants?.O_RDONLY ?? 0) | noFollowFlag() | nonBlockFlag());
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') return null;
-    if (code === 'EISDIR') return 'not_file';
+    if (code === 'ENOENT') return { status: 'missing' };
+    if (code === 'ELOOP' || code === 'EMLINK') return { status: 'invalid', reason: 'is a symlink' };
+    if (code === 'EISDIR') return { status: 'invalid', reason: 'is a directory' };
+    if (code === 'ENXIO' || code === 'EOPNOTSUPP') return { status: 'invalid', reason: 'is not a regular file' };
     throw error;
   }
+
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) return { status: 'invalid', reason: 'is not a regular file' };
+    if (st.size > maxBytes) return { status: 'invalid', reason: `exceeds ${maxBytes} bytes` };
+
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkSize = Math.min(64 * 1024, maxBytes + 1);
+    while (true) {
+      const remaining = maxBytes + 1 - total;
+      const buf = Buffer.allocUnsafe(Math.min(chunkSize, remaining));
+      const bytesRead = readSync(fd, buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        return { status: 'invalid', reason: `exceeds ${maxBytes} bytes` };
+      }
+      chunks.push(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+    }
+    return {
+      status: 'ok',
+      data: total === 0
+        ? Buffer.alloc(0)
+        : chunks.length === 1
+          ? chunks[0]!
+          : Buffer.concat(chunks, total),
+    };
+  } finally {
+    try { closeSync(fd); } catch { /* best effort */ }
+  }
+}
+
+function assertPinnedRegularFileOrAbsent(leafPath: string, label: string): Stats | null {
+  const st = lstatOrNull(leafPath);
+  if (!st) return null;
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`${label} is not a regular file`);
+  }
+  if (process.platform !== 'win32' && process.getuid && st.uid !== process.getuid()) {
+    throw new Error(`${label} is not owned by the current user`);
+  }
+  return st;
 }
 
 /** Atomically write a 0600 file inside the pinned directory without following symlinks. */
@@ -309,7 +385,7 @@ function writePinnedFile0600(
     const flags = constants.O_WRONLY
       | constants.O_CREAT
       | constants.O_EXCL
-      | (process.platform === 'win32' ? 0 : constants.O_NOFOLLOW);
+      | noFollowFlag();
     pinned.verifyBeforeWrite();
     fd = openSync(tmp, flags, 0o600);
     if (typeof data === 'string') {
@@ -351,21 +427,28 @@ function syncAtomcodeAuth(
   // worker also holds a per-home lock; this bounded retry additionally covers
   // direct callers and an operator re-login outside that lock.
   for (let attempt = 0; attempt < 4; attempt++) {
-    const hostBytes = readHostFile(authSrc);
-    const sourcePresent = Buffer.isBuffer(hostBytes);
+    const hostResult = readHostFile(authSrc, MAX_ATOMCODE_AUTH_BYTES);
+    const sourcePresent = hostResult.status === 'ok';
     log(
       `[atomcode-auth] source=${authSrc} destination=${authDstLog} credential=${sourcePresent ? 'present' : 'missing'}`,
     );
-    if (hostBytes === 'not_file') {
-      log(`[atomcode-auth] WARN host ${authSrc} is not a regular file; auth.toml not synced`);
-      const st = lstatOrNull(authDstPinned);
-      return st !== null && !st.isSymbolicLink() && st.isFile();
+    if (hostResult.status === 'invalid') {
+      log(`[atomcode-auth] WARN host ${authSrc} skipped (${hostResult.reason}); auth.toml not synced`);
+      try {
+        return assertPinnedRegularFileOrAbsent(authDstPinned, 'per-bot AtomCode auth') !== null;
+      } catch (error) {
+        throw new Error(`unsafe per-bot AtomCode auth file: ${(error as Error).message}`);
+      }
     }
     if (!sourcePresent) {
-      const st = lstatOrNull(authDstPinned);
-      return st !== null && !st.isSymbolicLink() && st.isFile();
+      try {
+        return assertPinnedRegularFileOrAbsent(authDstPinned, 'per-bot AtomCode auth') !== null;
+      } catch (error) {
+        throw new Error(`unsafe per-bot AtomCode auth file: ${(error as Error).message}`);
+      }
     }
 
+    const hostBytes = hostResult.data;
     const raw = hostBytes.toString('utf8');
     const prepared = stripRefreshTokenInCopy ? stripAtomcodeRefreshToken(raw) : raw;
     const body = prepared.endsWith('\n') ? prepared : `${prepared}\n`;
@@ -374,17 +457,23 @@ function syncAtomcodeAuth(
     let forceReplace = false;
     let fd: number | undefined;
     try {
-      const flags = constants.O_RDONLY
-        | (process.platform === 'win32' ? 0 : constants.O_NOFOLLOW)
-        | (constants.O_NONBLOCK ?? 0);
+      const flags = (constants?.O_RDONLY ?? 0)
+        | noFollowFlag()
+        | nonBlockFlag();
       try {
         fd = openSync(authDstPinned, flags);
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         if (code === 'ENOENT') {
           fd = undefined;
-        } else if (code === 'ELOOP' || code === 'EISDIR') {
+        } else if (code === 'ELOOP' || code === 'EISDIR' || code === 'ENXIO' || code === 'EMLINK') {
           throw new Error('per-bot AtomCode auth is not a regular file');
+        } else if (code === 'EACCES') {
+          // Unreadable regular file (e.g. sandboxed agent ran `chmod 000 auth.toml`):
+          // verify it is not a symlink/non-regular file via lstatSync, then atomically replace it.
+          assertPinnedRegularFileOrAbsent(authDstPinned, 'per-bot AtomCode auth');
+          forceReplace = true;
+          fd = undefined;
         } else {
           throw error;
         }
@@ -418,11 +507,11 @@ function syncAtomcodeAuth(
     const needsWrite = forceReplace || current === null || current.trim() !== prepared.trim();
     // Even an equal destination only proves it matches OUR snapshot, not the
     // latest host login. Revalidate before both return and write paths.
-    const latest = readHostFile(authSrc);
-    if (!Buffer.isBuffer(latest)) {
+    const latest = readHostFile(authSrc, MAX_ATOMCODE_AUTH_BYTES);
+    if (latest.status !== 'ok') {
       throw new Error('host AtomCode auth changed or became unavailable during provisioning');
     }
-    if (!latest.equals(hostBytes)) {
+    if (!latest.data.equals(hostBytes)) {
       if (attempt === 3) throw new Error('host AtomCode auth changed repeatedly during provisioning');
       continue;
     }
@@ -442,16 +531,25 @@ function seedFileOnce(
   const targetPinned = join(pinned.ioRoot, fileName);
   const existing = lstatOrNull(targetPinned);
   if (existing) {
-    return !existing.isSymbolicLink() && existing.isFile();
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new Error(`unsafe per-bot AtomCode ${fileName}: not a regular file`);
+    }
+    if (existing.nlink !== 1) {
+      throw new Error(`unsafe per-bot AtomCode ${fileName}: must not be a hard link`);
+    }
+    if (process.platform !== 'win32' && process.getuid && existing.uid !== process.getuid()) {
+      throw new Error(`unsafe per-bot AtomCode ${fileName}: not owned by the current user`);
+    }
+    return true;
   }
   const hostPath = join(sourceDir, fileName);
-  const host = readHostFile(hostPath);
-  if (host === null) return false;
-  if (host === 'not_file') {
-    log(`[atomcode-home] WARN host ${hostPath} is not a regular file; ${fileName} not seeded`);
+  const host = readHostFile(hostPath, MAX_ATOMCODE_SEED_FILE_BYTES);
+  if (host.status === 'missing') return false;
+  if (host.status === 'invalid') {
+    log(`[atomcode-home] WARN host ${hostPath} skipped (${host.reason}); ${fileName} not seeded`);
     return false;
   }
-  writePinnedFile0600(pinned, fileName, host, false);
+  writePinnedFile0600(pinned, fileName, host.data, false);
   log(`[atomcode-home] seeded ${join(pinned.canonicalPath, fileName)} from ${hostPath}`);
   return true;
 }

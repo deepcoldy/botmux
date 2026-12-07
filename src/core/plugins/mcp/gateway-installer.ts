@@ -19,6 +19,11 @@ import { atomicWriteFileSync } from '../../../utils/atomic-write.js';
 import { withFileLockSync } from '../../../utils/file-lock.js';
 import { expandHomePath } from '../../../utils/working-dir.js';
 import { readPluginRegistry } from '../../../services/plugin-registry-store.js';
+import {
+  QODER_DEFAULT_DIR_NAME,
+  canonicalizeParentPreservingLeaf,
+  resolveQoderHome,
+} from '../../../services/qoder-paths.js';
 import { readMaterializedPlugin } from '../materializer.js';
 import { readGlobalConfig } from '../../../global-config.js';
 import {
@@ -295,7 +300,10 @@ interface JsonConfigSnapshot {
 function readSafeRegularJsonFileSync(path: string): string | undefined {
   let fd: number | undefined;
   try {
-    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    const posixFlags = process.platform === 'win32'
+      ? 0
+      : ((fsConstants?.O_NOFOLLOW ?? 0) | (fsConstants?.O_NONBLOCK ?? 0));
+    fd = openSync(path, (fsConstants?.O_RDONLY ?? 0) | posixFlags);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
     if (code === 'ENOENT') return undefined;
@@ -464,20 +472,43 @@ function ensureAntigravityEntry(path: string, entry: GatewayEntry): boolean {
   return ensureManagedJsonServerEntry(path, antigravityGatewayJsonValue(entry));
 }
 
+function assertNotSymlinkAtomcodeConfigDir(dirPath: string): boolean {
+  const normalized = resolve(dirPath);
+  try {
+    const st = lstatSync(normalized);
+    if (st.isSymbolicLink()) throw new Error('cli_mcp_json_unsafe_file');
+    if (!st.isDirectory()) throw new Error('invalid_cli_mcp_json_config');
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
 function ensureAtomcodeEntry(path: string, entry: GatewayEntry): boolean {
+  const normalized = resolve(path);
+  const dir = dirname(normalized);
+  // Refuse symlinked ATOMCODE_HOME config dir or mcp.json BEFORE creating dirs or lock files.
+  assertNotSymlinkAtomcodeConfigDir(dir);
+  assertSafeJsonWriteTarget(normalized);
   const desired = atomcodeGatewayJsonValue(entry);
   // Fast read-only pre-check: avoid creating a lock file (or failing on a
   // read-only mount) when the target config already carries the exact entry.
-  const precheck = readJsonConfigSnapshot(path, true);
+  const precheck = readJsonConfigSnapshot(normalized, true);
   if (precheck.raw !== undefined) {
     const servers = managedJsonServers(precheck.data);
     if (isDeepStrictEqual(servers.botmux, desired)) return false;
   }
-  mkdirSync(dirname(path), { recursive: true });
-  // Canonicalize the parent directory for the lock target so daemon ensureCliEnv,
-  // host worker pre-spawn, and canonicalized runner processes share one lock.
-  const lockTarget = join(canonicalOrResolved(dirname(path)), basename(path));
-  return withFileLockSync(lockTarget, () => ensureManagedJsonServerEntry(path, desired));
+  mkdirSync(dir, { recursive: true });
+  assertNotSymlinkAtomcodeConfigDir(dir);
+  // Canonicalize only the parent directory for the lock target (preserving leaf)
+  // so symlinked-$HOME callers and canonicalized runners share one lock file
+  // without dereferencing a symlinked ATOMCODE_HOME leaf.
+  const lockTarget = join(canonicalizeParentPreservingLeaf(dir), basename(normalized));
+  return withFileLockSync(lockTarget, () => {
+    assertNotSymlinkAtomcodeConfigDir(dir);
+    return ensureManagedJsonServerEntry(normalized, desired);
+  });
 }
 
 function qoderGatewayJsonValue(entry: GatewayEntry): Record<string, unknown> {
@@ -534,8 +565,8 @@ function readQoderJsonConfigSnapshot(path: string): JsonConfigSnapshot {
   try {
     const posixFlags = process.platform === 'win32'
       ? 0
-      : (fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
-    fd = openSync(normalized, fsConstants.O_RDONLY | posixFlags);
+      : ((fsConstants?.O_NOFOLLOW ?? 0) | (fsConstants?.O_NONBLOCK ?? 0));
+    fd = openSync(normalized, (fsConstants?.O_RDONLY ?? 0) | posixFlags);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === 'ENOENT') return { data: {}, raw: undefined };
@@ -703,8 +734,17 @@ export function inspectGatewayEntry(
           && isOwnedJsonEntry((servers as Record<string, unknown>).botmux);
         break;
       }
-      case 'antigravity-json':
+      case 'antigravity-json': {
+        const snap = readJsonConfigSnapshot(path, true);
+        if (snap.raw === undefined) return { cliId: adapter.id, state: 'absent', configPath: path };
+        const servers = managedJsonServers(snap.data);
+        configured = isOwnedEnabledJsonEntry(servers.botmux);
+        break;
+      }
       case 'atomcode-json': {
+        if (!assertNotSymlinkAtomcodeConfigDir(dirname(resolve(path)))) {
+          return { cliId: adapter.id, state: 'absent', configPath: path };
+        }
         const snap = readJsonConfigSnapshot(path, true);
         if (snap.raw === undefined) return { cliId: adapter.id, state: 'absent', configPath: path };
         const servers = managedJsonServers(snap.data);
@@ -828,11 +868,14 @@ export function ensureEffectiveHomeGatewayEntry(
 
 function resolveAtomcodeGatewayConfigPath(env: NodeJS.ProcessEnv): string | undefined {
   // Mirror atomcodeDataDir + native atomcode: preserve literal whitespace in
-  // non-blank HOME, only expand leading `~/`, and never write to relative paths.
+  // non-blank HOME, expand exact `~` and leading `~/`, and never write to relative paths.
   const effectiveHome = env.HOME?.trim() ? env.HOME : homedir();
   const configured = env.ATOMCODE_HOME?.trim();
   if (configured) {
-    if (configured.startsWith('~/')) {
+    if (configured === '~') {
+      return isAbsolute(effectiveHome) ? join(effectiveHome, 'mcp.json') : undefined;
+    }
+    if (configured.startsWith('~/') || (process.platform === 'win32' && configured.startsWith('~\\'))) {
       return isAbsolute(effectiveHome) ? join(effectiveHome, configured.slice(2), 'mcp.json') : undefined;
     }
     return isAbsolute(configured) ? join(configured, 'mcp.json') : undefined;
@@ -874,30 +917,6 @@ export function ensureAtomcodeGatewayForAcpSession(
   return ensureAtomcodeGatewayForEnv(adapter, env, entry);
 }
 
-function canonicalNearest(path: string): string {
-  const abs = resolve(path);
-  const tail: string[] = [];
-  let cursor = abs;
-  while (true) {
-    try {
-      const real = realpathSync(cursor);
-      return tail.length ? join(real, ...tail.reverse()) : real;
-    } catch {
-      const parent = dirname(cursor);
-      if (parent === cursor) return abs;
-      tail.push(basename(cursor));
-      cursor = parent;
-    }
-  }
-}
-
-function canonicalizeParentPreservingLeaf(path: string): string {
-  const abs = resolve(path);
-  const parent = dirname(abs);
-  if (parent === abs) return abs;
-  return join(canonicalNearest(parent), basename(abs));
-}
-
 /**
  * Resolve Qoder CLI's `settings.json` path from the supplied effective child
  * environment: `<QODER_CONFIG_DIR>/settings.json` when `QODER_CONFIG_DIR` is
@@ -912,14 +931,14 @@ export function resolveQoderGatewayConfigPathForEnv(env: NodeJS.ProcessEnv): str
   // Mirror qoderConfigDir + ensureAtomcodeGatewayForEnv: read strictly from the
   // supplied effective env (never resurrecting keys stripped from process.env by
   // envPolicy or envUnset) and never write to relative paths.
-  const effectiveHome = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+  const effectiveHome = resolveQoderHome(env);
   const configured = env.QODER_CONFIG_DIR?.trim();
   let dir: string;
   if (configured) {
     if (configured === '~') {
       if (!isAbsolute(effectiveHome)) return undefined;
       dir = effectiveHome;
-    } else if (configured.startsWith('~/')) {
+    } else if (configured.startsWith('~/') || (process.platform === 'win32' && configured.startsWith('~\\'))) {
       if (!isAbsolute(effectiveHome)) return undefined;
       dir = resolve(effectiveHome, configured.slice(2));
     } else {
@@ -928,7 +947,7 @@ export function resolveQoderGatewayConfigPathForEnv(env: NodeJS.ProcessEnv): str
     }
   } else {
     if (!isAbsolute(effectiveHome)) return undefined;
-    dir = join(effectiveHome, '.qoder');
+    dir = join(effectiveHome, QODER_DEFAULT_DIR_NAME);
   }
   return join(canonicalizeParentPreservingLeaf(dir), 'settings.json');
 }

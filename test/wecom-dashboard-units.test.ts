@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
 import { handleWecomConnectionsApi } from '../src/dashboard/wecom/api.js';
 import { WecomDashboardConfig } from '../src/dashboard/wecom/config.js';
+import { readIsolationEnforceableFor } from '../src/core/dashboard-ipc-server.js';
 import { handleWecomSessionApi, mergeWecomSessionSnapshot } from '../src/dashboard/wecom/session-api.js';
 import { WecomTerminalFront } from '../src/dashboard/wecom/terminal.js';
 import { requestWecomSessionControl } from '../src/dashboard/wecom/gateway-control-client.js';
@@ -290,5 +291,66 @@ describe('WeCom gateway control, config discovery, and native command triggers',
     expect(service.commandTriggers(id, ['/solve', '/stop', '/native-command'])).toMatchObject({
       results: [{ cmd: '/solve', kind: null }, { cmd: '/stop', kind: 'daemon' }, { cmd: '/native-command', kind: 'passthrough' }],
     });
+  });
+
+  it('reports qodercli readIsolationSupported as false on darwin in both Dashboard IPC and WeCom config', () => {
+    // Dashboard IPC helper gates qodercli via qoderReadIsolationRedirectSupported.
+    expect(readIsolationEnforceableFor({ cliId: 'qodercli' }, 'darwin')).toBe(false);
+    expect(readIsolationEnforceableFor({ cliId: 'qodercli' }, 'linux')).toBe(true);
+    expect(readIsolationEnforceableFor({ cliId: 'codex' }, 'darwin')).toBe(true);
+    expect(readIsolationEnforceableFor({ cliId: 'atomcode' }, 'darwin')).toBe(true);
+    expect(readIsolationEnforceableFor({ cliId: 'qodercli', wrapperCli: 'custom' }, 'linux')).toBe(false);
+
+    // WeCom Dashboard config runtime() applies the same platform gate.
+    const root = mkdtempSync(join(tmpdir(), 'wecom-qoder-platform-'));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const qoderFile = join(root, 'config.json');
+    writeFileSync(qoderFile, JSON.stringify({
+      botId: 'qoder-wecom-bot',
+      secretEnv: 'FAKE_SECRET',
+      allowedUsers: ['alice'],
+      coreUrl: 'http://127.0.0.1:19445',
+      managedCore: {
+        botId: 'local_qoder',
+        cli: 'qodercli',
+        backend: 'pty',
+        workingDirectory: root,
+        stateDir: join(root, 'core-qoder'),
+        port: 19445,
+      },
+    }));
+    const codexFile = join(root, 'codex.json');
+    writeFileSync(codexFile, JSON.stringify({
+      botId: 'codex-wecom-bot',
+      secretEnv: 'FAKE_SECRET',
+      allowedUsers: ['alice'],
+      coreUrl: 'http://127.0.0.1:19446',
+      managedCore: {
+        botId: 'local_codex',
+        cli: 'codex',
+        backend: 'pty',
+        workingDirectory: root,
+        stateDir: join(root, 'core-codex'),
+        port: 19446,
+      },
+    }));
+    writeFileSync(join(root, 'config-registry.json'), JSON.stringify({ version: 1, paths: [qoderFile, codexFile] }));
+
+    const service = new WecomDashboardConfig(root, () => ({}));
+    const qoderId = wecomConfigId(qoderFile);
+    const codexId = wecomConfigId(codexFile);
+
+    const origDesc = Object.getOwnPropertyDescriptor(process, 'platform');
+    try {
+      Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+      expect(service.get(qoderId).runtime?.readIsolationSupported).toBe(false);
+      expect(service.get(codexId).runtime?.readIsolationSupported).toBe(true);
+
+      Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+      expect(service.get(qoderId).runtime?.readIsolationSupported).toBe(true);
+      expect(service.get(codexId).runtime?.readIsolationSupported).toBe(true);
+    } finally {
+      if (origDesc) Object.defineProperty(process, 'platform', origDesc);
+    }
   });
 });

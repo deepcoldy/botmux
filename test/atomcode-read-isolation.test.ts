@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -137,7 +138,7 @@ describe('secureAtomcodeHome', () => {
     expect(() => secureAtomcodeHome(botHome)).toThrow(/not a regular directory/);
   });
 
-  it('rejects a symlinked BOT_HOME root', () => {
+  it('rejects a symlinked BOT_HOME root, including trailing-slash and /. paths', () => {
     const root = tmp();
     const target = join(root, 'real');
     const link = join(root, 'bot-link');
@@ -145,6 +146,8 @@ describe('secureAtomcodeHome', () => {
     symlinkSync(target, link);
 
     expect(() => secureAtomcodeHome(link)).toThrow(/not a regular directory/);
+    expect(() => secureAtomcodeHome(`${link}/`)).toThrow(/not a regular directory/);
+    expect(() => secureAtomcodeHome(`${link}/.`)).toThrow(/not a regular directory/);
   });
 });
 
@@ -353,19 +356,119 @@ describe('seedIsolatedAtomcodeHome', () => {
     expect(readFileSync(authDst, 'utf8')).toContain('host-at-v1');
   });
 
-  it('does not follow a planted symlink at config.toml during seed-once', () => {
+  it('fails closed on a planted symlink, non-regular file, or hardlink during seed-once', () => {
     const root = tmp();
     const hostDir = join(root, 'host-atomcode');
     const botHome = join(root, 'bots', 'cli_a');
     const victim = join(root, 'victim-config.toml');
     populateHost(hostDir);
     mkdirSync(join(botHome, 'atomcode'), { recursive: true, mode: 0o700 });
-    symlinkSync(victim, join(botHome, 'atomcode', 'config.toml'));
+    const cfgDst = join(botHome, 'atomcode', 'config.toml');
+    symlinkSync(victim, cfgDst);
 
-    seedIsolatedAtomcodeHome({ botHome, sourceDir: hostDir, log: () => {} });
-
+    expect(() => seedIsolatedAtomcodeHome({ botHome, sourceDir: hostDir, log: () => {} }))
+      .toThrow(/unsafe per-bot AtomCode config\.toml: not a regular file/);
     expect(existsSync(victim)).toBe(false);
-    expect(lstatSync(join(botHome, 'atomcode', 'config.toml')).isSymbolicLink()).toBe(true);
+    expect(lstatSync(cfgDst).isSymbolicLink()).toBe(true);
+
+    // Non-regular directory at config.toml also fails closed.
+    rmSync(cfgDst, { force: true });
+    mkdirSync(cfgDst, { mode: 0o700 });
+    expect(() => seedIsolatedAtomcodeHome({ botHome, sourceDir: hostDir, log: () => {} }))
+      .toThrow(/unsafe per-bot AtomCode config\.toml: not a regular file/);
+    rmSync(cfgDst, { recursive: true, force: true });
+
+    // Hardlink (nlink !== 1) at config.toml also fails closed.
+    writeFileSync(victim, 'SHARED-VICTIM\n', { mode: 0o600 });
+    linkSync(victim, cfgDst);
+    expect(lstatSync(cfgDst).nlink).toBe(2);
+    expect(() => seedIsolatedAtomcodeHome({ botHome, sourceDir: hostDir, log: () => {} }))
+      .toThrow(/unsafe per-bot AtomCode config\.toml: must not be a hard link/);
+    expect(readFileSync(victim, 'utf8')).toBe('SHARED-VICTIM\n');
+  });
+
+  it('fails closed on symlinked destination auth.toml even when host auth.toml is absent', () => {
+    const root = tmp();
+    const emptyHostDir = join(root, 'empty-host');
+    const botHome = join(root, 'bots', 'cli_missing_host');
+    const victim = join(root, 'victim-auth.toml');
+    mkdirSync(emptyHostDir, { recursive: true });
+    writeFileSync(victim, 'DO-NOT-TOUCH\n');
+    mkdirSync(join(botHome, 'atomcode'), { recursive: true, mode: 0o700 });
+    symlinkSync(victim, join(botHome, 'atomcode', 'auth.toml'));
+
+    expect(() => seedIsolatedAtomcodeHome({ botHome, sourceDir: emptyHostDir, log: () => {} }))
+      .toThrow(/unsafe per-bot AtomCode auth file/);
+    expect(readFileSync(victim, 'utf8')).toBe('DO-NOT-TOUCH\n');
+  });
+
+  it('recovers from chmod 000 regular auth.toml via atomic replacement without following symlinks', () => {
+    if (process.platform === 'win32' || process.getuid?.() === 0) return;
+    const root = tmp();
+    const hostDir = join(root, 'host-atomcode');
+    const botHome = join(root, 'bots', 'cli_chmod000');
+    populateHost(hostDir);
+    mkdirSync(join(botHome, 'atomcode'), { recursive: true, mode: 0o700 });
+    const authDst = join(botHome, 'atomcode', 'auth.toml');
+    writeFileSync(authDst, 'stale = true\n', { mode: 0o600 });
+    chmodSync(authDst, 0o000);
+
+    try {
+      seedIsolatedAtomcodeHome({ botHome, sourceDir: hostDir, log: () => {} });
+      expect(statSync(authDst).mode & 0o777).toBe(0o600);
+      expect(readFileSync(authDst, 'utf8')).toContain('host-at-v1');
+    } finally {
+      try { chmodSync(authDst, 0o600); } catch { /* replaced */ }
+    }
+
+    // A symlink pointing to an unreadable 0000 file must still fail closed.
+    const victim = join(root, 'unreadable-victim.toml');
+    writeFileSync(victim, 'SECRET\n', { mode: 0o600 });
+    chmodSync(victim, 0o000);
+    rmSync(authDst, { force: true });
+    symlinkSync(victim, authDst);
+    try {
+      expect(() => seedIsolatedAtomcodeHome({ botHome, sourceDir: hostDir, log: () => {} }))
+        .toThrow(/unsafe per-bot AtomCode auth file/);
+    } finally {
+      chmodSync(victim, 0o600);
+      expect(readFileSync(victim, 'utf8')).toBe('SECRET\n');
+    }
+  });
+
+  it('rejects symlinked, FIFO, and oversized host source files without blocking or OOM', () => {
+    const root = tmp();
+    const hostDir = join(root, 'host-untrusted');
+    const botHome = join(root, 'bots', 'cli_host_bounds');
+    mkdirSync(hostDir, { recursive: true });
+
+    // 1. Oversized host auth.toml (> 64 KiB) and oversized config.toml (> 1 MiB) are skipped.
+    writeFileSync(join(hostDir, 'auth.toml'), `access_token = "${'a'.repeat(70 * 1024)}"\n`, { mode: 0o600 });
+    writeFileSync(join(hostDir, 'config.toml'), `# ${'x'.repeat(1024 * 1024 + 64)}\n`, { mode: 0o600 });
+    // 2. Symlinked host device_id is refused via O_NOFOLLOW.
+    const outsideSecret = join(root, 'outside-secret');
+    writeFileSync(outsideSecret, 'host-secret-device-id\n');
+    symlinkSync(outsideSecret, join(hostDir, 'device_id'));
+    // 3. FIFO at host codingplan_sync.json is skipped without blocking via O_NONBLOCK.
+    const fifoPath = join(hostDir, 'codingplan_sync.json');
+    const mkfifoRes = process.platform !== 'win32' ? spawnSync('mkfifo', [fifoPath]) : { status: 1 };
+
+    const logs: string[] = [];
+    const isoDir = seedIsolatedAtomcodeHome({ botHome, sourceDir: hostDir, log: m => logs.push(m) });
+
+    expect(existsSync(join(isoDir, 'auth.toml'))).toBe(false);
+    expect(existsSync(join(isoDir, 'config.toml'))).toBe(false);
+    expect(existsSync(join(isoDir, 'device_id'))).toBe(false);
+    if (mkfifoRes.status === 0) {
+      expect(existsSync(join(isoDir, 'codingplan_sync.json'))).toBe(false);
+    }
+    const joinedLogs = logs.join('\n');
+    expect(joinedLogs).toContain('exceeds 65536 bytes');
+    expect(joinedLogs).toContain('exceeds 1048576 bytes');
+    expect(joinedLogs).toContain('is a symlink');
+    if (mkfifoRes.status === 0) {
+      expect(joinedLogs).toContain('is not a regular file');
+    }
   });
 
   it('replaces an oversized (>64 KiB) regular auth.toml cleanly instead of self-DoSing', () => {
