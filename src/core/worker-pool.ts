@@ -31146,6 +31146,7 @@ function setupWorkerHandlers(
           }
         }
         reconcileFoldedOrSteeredStartingCard(msg.turnId, msg.dispatchAttempt, { requireNotCapturing: true });
+        publishWaitingStateChange(ds);
         try {
           cb.onNativeInputConsumed?.(ds, msg, { workerGeneration });
         } catch (err) {
@@ -36445,7 +36446,7 @@ function setupWorkerHandlers(
         const refusalReplayBehindNewerTurn = refusalReplay === 'failed'
           && ds.lastCliInputTurnId !== undefined && ds.lastCliInputTurnId !== msg.turnId;
         releaseRawInputFenceOnTerminal(ds, msg.turnId);
-        if (effectiveCliId === 'codex') terminateProgressDelivery(ds, msg.turnId, msg.dispatchAttempt);
+        if (effectiveCliId === 'codex' || effectiveCliId === 'antigravity') terminateProgressDelivery(ds, msg.turnId, msg.dispatchAttempt);
         cliAutoTitlePoller.trigger();
         const isPrivateReplySession = privateReplyEnabled(ds.session);
         const turnHasCrossChatOrigin = (turnId: string): boolean =>
@@ -38567,13 +38568,13 @@ function setupWorkerHandlers(
       case 'final_output': {
         if (msg.turnId) callbacks?.onCodexCapacitySettle?.(ds, 'final_output', msg.turnId);
         if (!msg.handoff) {
-          if (effectiveCliId === 'codex' && msg.sessionId === ds.session.sessionId) terminateProgressDelivery(ds, msg.turnId, msg.dispatchAttempt);
+          if ((effectiveCliId === 'codex' || effectiveCliId === 'antigravity') && msg.sessionId === ds.session.sessionId) terminateProgressDelivery(ds, msg.turnId, msg.dispatchAttempt);
           await processFinalOutput(msg);
           break;
         }
         try {
           if (!journal || msg.handoff.version !== 2 || msg.handoff.token !== ds.initConfig?.finalOutputHandoff?.token || msg.sessionId !== ds.session.sessionId) throw new Error('output_handoff_not_authorized');
-          if (effectiveCliId === 'codex') terminateProgressDelivery(ds, msg.turnId, msg.dispatchAttempt);
+          if (effectiveCliId === 'codex' || effectiveCliId === 'antigravity') terminateProgressDelivery(ds, msg.turnId, msg.dispatchAttempt);
           cliAutoTitlePoller.trigger();
           const snapshot = outputSnapshot(ds.larkAppId, msg);
           if (snapshot.id !== msg.handoff.id || snapshot.fingerprint !== msg.handoff.fingerprint) throw new Error('output_handoff_conflict');
@@ -38668,15 +38669,16 @@ function setupWorkerHandlers(
         // Replied under that message, which the reply quotes, so the card
         // omits the question. Presentation only: the turn's lifecycle is
         // unchanged.
-        const backgroundProgress = isAntigravityBackgroundReply(effectiveCliId, msg);
-        if (!backgroundProgress && !ds.adoptedFrom && effectiveCliId !== 'codex') {
+        const automaticAntigravityProgress = isAntigravityBackgroundReply(effectiveCliId, msg);
+        const backgroundProgress = automaticAntigravityProgress && msg.backgroundProgress === true;
+        if (!automaticAntigravityProgress && !ds.adoptedFrom && effectiveCliId !== 'codex') {
           logger.warn(`[${t}] Ignored absorbed_reply from a session that cannot fold input`);
           break;
         }
         // Opt-in per bot, read live: turning it off stops posting at once.
         let followUpReply = false;
         try { followUpReply = getBot(ds.larkAppId).config.followUpReply === true; } catch { /* bot gone */ }
-        if (!backgroundProgress && !followUpReply) {
+        if (!automaticAntigravityProgress && !followUpReply) {
           logger.info(`[${t}] Follow-up reply not posted: followUpReply is off`);
           break;
         }
@@ -38721,6 +38723,7 @@ function setupWorkerHandlers(
           const stillWanted = () => {
             if (!progressDeliveryIsCurrent(ds, progressDelivery)) return false;
             if (!ownsLifecycleMutation() || managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) return false;
+            if (automaticAntigravityProgress) return true;
             try { return getBot(ds.larkAppId).config.followUpReply === true; } catch { return false; }
           };
           const result = await deliverWithRetry(
@@ -38729,6 +38732,17 @@ function setupWorkerHandlers(
             (attempt, err) => logger.warn(`[${t}] Progress reply attempt ${attempt} failed: ${err instanceof Error ? err.message : String(err)}`),
           );
           if (!result.delivered) logger.warn(`[${t}] Progress reply for turn ${msg.turnId.substring(0, 8)} not delivered`);
+          if (result.delivered && automaticAntigravityProgress) {
+            try {
+              if (!worker.killed) worker.send({
+                type: 'absorbed_reply_delivered', turnId: msg.turnId,
+                ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+                replyUuid: msg.replyUuid,
+              });
+            } catch (error) {
+              logger.debug(`[${t}] Progress reply delivery receipt not sent: ${String(error)}`);
+            }
+          }
           break;
         }
         // Retry this reply like a bridge final — a

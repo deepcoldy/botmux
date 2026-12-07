@@ -5164,6 +5164,7 @@ function observeAuthoritativeClaudeTurnStart(
 function observeAuthoritativeStructuredTurnStart(
   turn: {
     turnId: string;
+    userUuid?: string;
     dispatchAttempt?: number;
     started?: boolean;
     provisionalTaskStartedAtMs?: number;
@@ -5206,6 +5207,16 @@ function observeAuthoritativeStructuredTurnStart(
       },
       { source: 'structured-transcript', ...(cliSessionId ? { cliSessionId } : {}) },
     );
+    // The native transcript consumed this exact queued input even when an
+    // earlier turn still owns the terminal capture. Adapter write receipts
+    // alone cannot prove dequeue; this full-content match can.
+    if (lastInitConfig?.cliId === 'antigravity' && !lastInitConfig.adoptMode
+      && codexBridgeRolloutPath && turn.userUuid?.startsWith(`${codexBridgeRolloutPath}:`)) {
+      const nativeSessionId = cliSessionId ?? inputDeliveryObservedCliSessionId;
+      if (nativeSessionId) acknowledgeNativeInputConsumed(
+        turn.turnId, 'antigravity_transcript_user_input', nativeSessionId, turn.userUuid, turn.dispatchAttempt,
+      );
+    }
   }
 }
 
@@ -16776,7 +16787,12 @@ function publishAntigravityBackgroundReply(turn: CodexPendingTurn, candidate: Co
 }
 
 function observeCodexMidTurnReply(ev: CodexBridgeEvent, turn: CodexPendingTurn): void {
-  if (structuredBridgeIs('antigravity') && ev.antigravityBackgroundProgress && ev.assistantMessage) {
+  if (structuredBridgeIs('antigravity')
+    && (ev.antigravityBackgroundProgress || ev.antigravityProgress) && ev.assistantMessage) {
+    // A restored pending turn may replay its earlier planner records. Only
+    // new ordinary progress is useful; background replies retain their own
+    // recovery and final-send suppression contract.
+    if (ev.antigravityProgress && ev.timestampMs < WORKER_STARTED_AT_MS - 1_000) return;
     publishAntigravityBackgroundReply(turn, { ...ev, text: ev.assistantMessage });
     return;
   }

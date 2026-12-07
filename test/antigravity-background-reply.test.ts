@@ -20,6 +20,7 @@ function rig() {
     antigravityPendingRebind: false,
     antigravityBridgeState: () => scope.state,
     state: {},
+    WORKER_STARTED_AT_MS: 0,
     hasAntigravityPendingTasks,
     antigravityBackgroundReplyPreview: new AntigravityBackgroundReplyPreview(),
     codexBridgeFallbackActive: () => true,
@@ -85,6 +86,32 @@ const answer = (content: string) => ({ type: 'PLANNER_RESPONSE', content });
 const running = { type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: native/task-watcher' };
 
 describe('Antigravity replies while background work is still running', () => {
+  it('posts planner text alongside foreground tools once and keeps the final independent', () => {
+    const h = rig();
+    try {
+      h.queue.mark('om_foreground', 'Evaluate this issue', Date.now());
+      h.append(user('Evaluate this issue'), {
+        type: 'PLANNER_RESPONSE', status: 'DONE', content: 'I am checking the implementation.',
+        tool_calls: [{ name: 'read_file', args: { path: 'worker.ts' } }],
+      });
+      const progress = h.scope.send.mock.calls.map(([msg]: any[]) => msg);
+      expect(progress).toEqual([expect.objectContaining({
+        type: 'absorbed_reply', turnId: 'om_foreground',
+        answer: 'I am checking the implementation.', progress: true, antigravityProgress: true,
+      })]);
+      expect(progress[0].backgroundProgress).toBeUndefined();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      h.tick(); h.tick();
+      expect(h.scope.send).toHaveBeenCalledTimes(1);
+      h.append(answer('Here is the completed evaluation.'));
+      h.scope.newTask = false;
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([
+        { turnId: 'om_foreground', finalText: 'Here is the completed evaluation.' },
+      ]);
+    } finally { h.close(); }
+  });
+
   it('publishes the ready answer without settling work and lets a new turn finish over the old footer count', () => {
     vi.useFakeTimers();
     const h = rig();

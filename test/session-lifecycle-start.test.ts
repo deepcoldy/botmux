@@ -14090,6 +14090,42 @@ describe('folded-turn reply relay', () => {
     ({ type: 'absorbed_reply', turnId, answer, replyUuid, source });
   const settle = () => new Promise(resolveTick => setTimeout(resolveTick, 20));
 
+  it('relays ordinary Antigravity progress without followUpReply and acknowledges only a successful post', async () => {
+    vi.useFakeTimers();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', followUpReply: false }));
+    const sessionReply = vi.fn(async (..._args: unknown[]) => 'om_progress')
+      .mockRejectedValueOnce(new Error('transient'));
+    const { ds, worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+    worker.emit('message', { ...reply('om_task', 'Checking implementation'), progress: true, antigravityProgress: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(ds.finalOutputDeliveriesInFlight?.size ?? 0).toBe(0);
+    expect(worker.send.mock.calls.some(([msg]: any[]) => msg.type === 'absorbed_reply_delivered')).toBe(false);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(sessionReply).toHaveBeenCalledTimes(2);
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'absorbed_reply_delivered', turnId: 'om_task', replyUuid: 'om_task-a1',
+    }));
+  });
+
+  it.each(['turn_terminal', 'final_output'] as const)('cancels an Antigravity progress retry at %s', async terminal => {
+    vi.useFakeTimers();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', followUpReply: false }));
+    const sessionReply = vi.fn(async (..._args: unknown[]) => 'om_reply')
+      .mockRejectedValueOnce(new Error('transient'));
+    const { ds, worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+    worker.emit('message', { ...reply('om_task', 'STALE_PROGRESS'), progress: true, antigravityProgress: true });
+    await vi.advanceTimersByTimeAsync(0);
+    worker.emit('message', terminal === 'turn_terminal'
+      ? { type: terminal, sessionId: ds.session.sessionId, turnId: 'om_task', status: 'completed' }
+      : { type: terminal, sessionId: ds.session.sessionId, turnId: 'om_task', lastUuid: 'final', content: 'FINAL' });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(sessionReply.mock.calls.filter(call => String(call[1]).includes('STALE_PROGRESS'))).toHaveLength(1);
+    worker.emit('message', { ...reply('om_task', 'LATE_PROGRESS', 'text', 'late'), progress: true, antigravityProgress: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply.mock.calls.some(call => String(call[1]).includes('LATE_PROGRESS'))).toBe(false);
+  });
+
   it('delivers Antigravity background text without followUpReply and retries through a superseded terminal', async () => {
     vi.useFakeTimers();
     vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', followUpReply: false }));

@@ -1631,6 +1631,16 @@ function foldRecord(
       return latchErrorState(state, step, turn);
     }
     if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) {
+      const progressText = typeof obj.content === 'string' ? obj.content.trim() : '';
+      if (progressText && (obj.status === undefined || obj.status === 'DONE')
+        && (!adoptMode || state.sourceTurnId)) {
+        events.push({
+          uuid: `${path}:${lineStart}`, timestampMs, kind: 'cot', text: '', ...turn,
+          assistantMessage: hasTruncatedContent(obj)
+            ? `${progressText}\n\n${ANTIGRAVITY_TRUNCATED_REPLY_NOTICE}` : progressText,
+          antigravityProgress: true,
+        });
+      }
       // Provenance decides whether the wait is over:
       //  - EVERY call is a task launch/poll tool → the background-wait
       //    mechanism is still operating; this neither confirms nor cancels.
