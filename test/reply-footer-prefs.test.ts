@@ -24,6 +24,8 @@ import * as registry from '../src/bot-registry.js';
 import * as botConfigStore from '../src/services/bot-config-store.js';
 import * as store from '../src/services/card-prefs-store.js';
 import * as pinStreamingCardChange from '../src/services/pin-streaming-card-change.js';
+import { buildStreamingCard } from '../src/im/lark/card-builder.js';
+import { cardUsageRuntimeSegment, type CardUsageSnapshot } from '../src/im/lark/md-card.js';
 
 async function freshModules() {
   registry.__testOnly_resetBotRegistry();
@@ -60,6 +62,35 @@ describe('reply footer preference persistence', () => {
     return JSON.parse(readFileSync(configPath, 'utf-8'))[0];
   }
 
+  it('shares the source preference between Dashboard, slash config, registry reloads and traditional streaming cards', async () => {
+    writeConfig();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    const usage: CardUsageSnapshot = { context: null, tokens: null, model: 'gpt-6.1-sol', reasoningEffort: 'high', reasoningEffortSource: 'selected' };
+    const render = () => buildStreamingCard('s', 'r', 'https://example.com', 'TITLE', '', 'working', 'codex', 'hidden',
+      undefined, undefined, false, false, 'zh', undefined, undefined, false, usage,
+      undefined, undefined, undefined, undefined, [], false, undefined, false, undefined, true, undefined, undefined,
+      registry.resolveReplyFooterPreferences('app_default'));
+    expect(render()).toContain(cardUsageRuntimeSegment(usage, 'zh'));
+    await store.updateBotCardPrefs('app_default', { replyFooterEffortSource: false });
+    expect(readConfig().replyFooterEffortSource).toBe(false);
+    expect(store.getBotCardPrefs('app_default').replyFooterEffortSource).toBe(false);
+    expect(render()).toContain(cardUsageRuntimeSegment(usage, 'zh', { showEffortSource: false }));
+    expect(render()).not.toContain(cardUsageRuntimeSegment(usage, 'zh'));
+    registry.__testOnly_resetBotRegistry();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    expect(render()).not.toContain(cardUsageRuntimeSegment(usage, 'zh'));
+    await store.updateBotCardPrefs('app_default', { replyFooterEnabled: false, replyFooterModel: false });
+    await store.updateBotCardPrefs('app_default', { replyFooterEnabled: true, replyFooterModel: true });
+    expect(readConfig().replyFooterEffortSource).toBe(false);
+    const spec = botConfigStore.findConfigField('replyFooterEffortSource')!;
+    await botConfigStore.applyConfigField('app_default', spec, true);
+    expect(readConfig()).not.toHaveProperty('replyFooterEffortSource');
+    expect(render()).toContain(cardUsageRuntimeSegment(usage, 'zh'));
+    await botConfigStore.applyConfigField('app_default', spec, false);
+    expect(render()).not.toContain(cardUsageRuntimeSegment(usage, 'zh'));
+    expect(usage.reasoningEffortSource).toBe('selected');
+  });
+
   it('preserves footer blocks and signature through master off, edits, and on', async () => {
     writeConfig({ brandLabel: 'KEEP THIS SIGNATURE', replyFooterModel: false, usageDisplay: 'footer' });
     const { registry, store, botConfigStore } = await freshModules();
@@ -84,9 +115,9 @@ describe('reply footer preference persistence', () => {
   it('uses own-bot env only when config is unavailable and ignores other bot identities', async () => {
     const { registry } = await freshModules();
     process.env.BOTMUX_LARK_APP_ID = 'own-app';
-    process.env.BOTMUX_REPLY_FOOTER = JSON.stringify({ replyFooterEnabled: false, replyFooterModel: false, unexpected: false });
+    process.env.BOTMUX_REPLY_FOOTER = JSON.stringify({ replyFooterEnabled: false, replyFooterModel: false, replyFooterEffortSource: false, unexpected: false });
     try {
-      expect(registry.resolveReplyFooterPreferences('own-app')).toEqual({ replyFooterEnabled: false, replyFooterModel: false });
+      expect(registry.resolveReplyFooterPreferences('own-app')).toEqual({ replyFooterEnabled: false, replyFooterModel: false, replyFooterEffortSource: false });
       expect(registry.resolveReplyFooterPreferences('other-app')).toEqual({});
       process.env.BOTMUX_REPLY_FOOTER = '{invalid';
       expect(registry.resolveReplyFooterPreferences('own-app')).toEqual({});
