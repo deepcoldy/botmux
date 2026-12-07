@@ -31,9 +31,17 @@ export interface OwnerGroupFollowIssue {
   authorizeUrl?: string;
   guidance?: string;
 }
+/** Structured diagnostics carried by pagination/transport failures. */
+export interface OwnerGroupFollowErrorDetail {
+  /** Specific, greppable log message; overrides the generic API-failed text. */
+  message?: string;
+  /** The failure is a rate-limit response (HTTP 429 / Feishu 99991400). */
+  rateLimited?: boolean;
+}
 export class OwnerGroupFollowError extends Error {
-  constructor(public readonly retryable: boolean, public readonly authorization = false, public readonly issue?: OwnerGroupFollowIssue) {
-    super(authorization ? 'owner group follow authorization required' : 'owner group follow API failed');
+  constructor(public readonly retryable: boolean, public readonly authorization = false, public readonly issue?: OwnerGroupFollowIssue,
+    public readonly detail?: OwnerGroupFollowErrorDetail) {
+    super(detail?.message ?? (authorization ? 'owner group follow authorization required' : 'owner group follow API failed'));
   }
 }
 
