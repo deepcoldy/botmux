@@ -110,7 +110,7 @@ export function shouldLaunchPluginSupervisor(hasCurrent: boolean, alive: boolean
   return !hasCurrent && !alive && !provenActive;
 }
 
-function supervisorAlive(result = readPluginSupervisorResult()): boolean {
+export function pluginSupervisorAlive(result = readPluginSupervisorResult()): boolean {
   return !!result && pidAlive(result.pid) && !!result.processStart
     && readFleetDurableProcessIdentity(result.pid, result.processStart) === result.processStart;
 }
@@ -348,7 +348,7 @@ export async function changePluginService(
       // A legacy host would ignore the new field and ACK a full-environment
       // spawn. Reject BEFORE publishing the desired spec; stop/remove remain
       // available so the operator can replace that host with stop --all.
-      const alive = supervisorAlive(result);
+      const alive = pluginSupervisorAlive(result);
       if ((alive && !supportsExternalService(result!, spec))
         || (!alive && supervisorMayBeActive(result))) {
         throw externalEnvInheritanceHostRequired();
@@ -370,7 +370,7 @@ export async function changePluginService(
   desired.target = operation === 'stop-all' ? '' : pluginId;
   mkdirSync(pluginSupervisorDir(), { recursive: true, mode: 0o700 });
   atomicWriteFileSync(pluginSupervisorDesiredPath(), JSON.stringify(desired), { mode: 0o600, durable: true, followTargetSymlink: false });
-  if (shouldLaunchPluginSupervisor(!!current, supervisorAlive(), supervisorProvenActive())) launchSupervisor();
+  if (shouldLaunchPluginSupervisor(!!current, pluginSupervisorAlive(), supervisorProvenActive())) launchSupervisor();
   const timeoutMs = Math.max(30_000, killTimeoutMs + 10_000);
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {

@@ -497,6 +497,31 @@ describe('plugin services on the built-in supervisor', () => {
     expect(readFleetState(pluginSupervisorStatePath())!.supervisorPid).toBe(0);
   }, 45_000);
 
+  it('stops every running desired with a fully identified dead result and never resurrects a sibling', async () => {
+    const ids = ['dead-result-a', 'dead-result-b'];
+    for (const id of ids) fixture(id, { envInheritance: 'system' });
+    await startPluginServices(ids);
+    for (const id of ids) await ready(id);
+    const owner = readFleetState(pluginSupervisorStatePath())!.supervisorPid;
+    const childPids = ids.map(id => proc(id)!.pid!);
+    process.kill(owner, 'SIGKILL');
+    await until(() => !pidAlive(owner), 'dead-result host exit');
+    for (const pid of childPids) process.kill(pid, 'SIGKILL');
+    await until(() => childPids.every(pid => !pidAlive(pid)), 'dead-result children exit');
+
+    await stopPluginServices(undefined, { shutdownSupervisor: true });
+    const desired = readPluginSupervisorDesired();
+    for (const id of ids) expect(desired.services[id].running).toBe(false);
+    expect(existsSync(join(pluginSupervisorDir(), 'owner.lock'))).toBe(false);
+    expect(readFleetState(pluginSupervisorStatePath())!.supervisorPid).toBe(0);
+
+    await startPluginServices([ids[0]]);
+    await ready(ids[0]);
+    expect(proc(ids[1])?.pid).toBeUndefined();
+    expect(proc(ids[1])?.status).toBe('stopped');
+    expect(JSON.parse(readFileSync(join(home, 'dead-result-b.ready'), 'utf8')).pid).toBe(childPids[1]);
+  }, 45_000);
+
   it('rejects a legacy ACK and rolls back the admitted system service', async () => {
     const { record } = fixture('downgraded-ack');
     const definition = (await loadPluginServiceDefinition(record))!;

@@ -37,10 +37,10 @@ import {
 import { PLUGIN_WEBHOOK_TOKEN_ENV } from './webhooks/protocol.js';
 import { loadPluginServiceDefinition, type PluginServiceDefinition } from './runtime.js';
 import { resolvePluginServiceRuntime, PLUGIN_SERVICE_RUNTIME_PLACEHOLDER_COMMAND } from './service-runtime.js';
-import { changeAllPluginServicesStopped, changePluginService, readPluginProcesses, shutdownPluginSupervisor, type PluginProcessInfo } from './supervisor-client.js';
+import { changeAllPluginServicesStopped, changePluginService, pluginSupervisorAlive, readPluginProcesses, shutdownPluginSupervisor, type PluginProcessInfo } from './supervisor-client.js';
 import {
   ensurePluginServicePreload, pluginServiceName, pluginSupervisorDir,
-  readPluginSupervisorResult, type PluginServiceSpec,
+  readPluginSupervisorDesired, readPluginSupervisorResult, readPluginSupervisorState, type PluginServiceSpec,
 } from './supervisor-store.js';
 import { isStandaloneBinary } from '../self-spawn.js';
 import type { InstalledPluginRecord, PluginServiceMode, PluginServiceState } from './types.js';
@@ -567,39 +567,34 @@ export async function stopPluginServices(
   options: { autoOnly?: boolean; shutdownSupervisor?: boolean } = {},
 ): Promise<PluginServiceReport[]> {
   return withPluginServiceLock(async () => {
+    const beforeShutdown = options.shutdownSupervisor ? readPluginProcesses() : undefined;
+    const desired = options.shutdownSupervisor ? readPluginSupervisorDesired() : undefined;
+    const result = options.shutdownSupervisor ? readPluginSupervisorResult() : undefined;
+    const recoveryEvidence = result !== undefined
+      || existsSync(join(pluginSupervisorDir(), 'owner.lock'))
+      || (readPluginSupervisorState()?.supervisorPid ?? 0) > 0;
+    const atomicRecovery = !!desired && Object.values(desired.services).some(item => item.running)
+      && !pluginSupervisorAlive(result) && recoveryEvidence;
+    if (atomicRecovery) {
+      // Cover every running desired BEFORE any per-member stopped shortcut or
+      // recovery launch. A dead but fully identified result must not bypass
+      // this atomic stop and resurrect siblings on a later single start.
+      await changeAllPluginServicesStopped();
+    }
     const reports: PluginServiceReport[] = [];
-    let stopRequested = false;
-    const stopWithRecovery = async (pluginId: string) => {
-      stopRequested = true;
-      if (!options.shutdownSupervisor) {
-        await changePluginService(pluginId, 'stop');
-        return;
-      }
-      try {
-        await changePluginService(pluginId, 'stop', undefined, { existingSupervisorOnly: true });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        if (message !== 'plugin_supervisor_shutdown_incomplete'
-          && !message.startsWith('plugin_supervisor_identity_unknown')) throw error;
-        // A live host consumes this stop and recreates its identified ACK. If
-        // it is dead, the normal launch path performs lock arbitration and
-        // orphan recovery instead of requiring a result we already lack.
-        await changeAllPluginServicesStopped();
-      }
-    };
     for (const record of selectedRecords(pluginIds, options.autoOnly === true)) {
       try {
         const definition = await loadPluginServiceDefinition(record);
         if (!definition) continue;
         const name = pluginServiceName(record.id);
-        const before = findService(name);
+        const before = beforeShutdown?.find(item => item.name === name) ?? findService(name);
         if (!before) {
           const state = writeServiceState(record, definition, before);
           reports.push(reportFromState(record, 'not-running', state));
           continue;
         }
-        if (!options.shutdownSupervisor || !isStoppedService(before)) {
-          await stopWithRecovery(record.id);
+        if (!options.shutdownSupervisor || (!atomicRecovery && !isStoppedService(before))) {
+          await changePluginService(record.id, 'stop', undefined, { existingSupervisorOnly: options.shutdownSupervisor });
         }
         const app = findService(name);
         const state = writeServiceState(record, definition, app);
@@ -612,13 +607,6 @@ export async function stopPluginServices(
       const failures = reports.filter(report => report.action === 'failed');
       if (failures.length > 0) {
         throw new Error(`plugin_service_stop_failed:${failures.map(report => `${report.pluginId}:${report.warning}`).join(';')}`);
-      }
-      if (!stopRequested) {
-        const result = readPluginSupervisorResult();
-        if (result?.processStart === undefined
-          && existsSync(join(pluginSupervisorDir(), 'owner.lock'))) {
-          await changeAllPluginServicesStopped();
-        }
       }
       await shutdownPluginSupervisor();
     }
