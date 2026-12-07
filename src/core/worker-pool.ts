@@ -317,6 +317,7 @@ import {
   PROTECTED_HTTP_EGRESS_SOCKET_ENV,
 } from './protected-http-egress-host.js';
 import { resolveSessionEnv, sessionSkipsBotEnvSet, type ResolvedSessionEnv } from './session-env-resolve.js';
+import { applyRespawnConfigPatch } from './respawn-config-patch.js';
 import { sessionEnvFingerprint } from '../services/session-env-stamp.js';
 import { normalizeExistingAppServerEndpoint } from './existing-app-server.js';
 import { PROCESS_TABLE_MAX_BUFFER } from '../utils/exec-limits.js';
@@ -470,7 +471,7 @@ import { resolvePricingConfig, type ResolvedModelPricing } from '../services/mod
 import type { BotConfig } from '../bot-registry.js';
 import { RestartCoordinator, type RestartObserver, type RestartSource } from './restart-coordinator.js';
 import { runtimeBuildIdentity } from '../utils/runtime-build-id.js';
-import { scrubWorkflowWorkerEnv } from '../utils/child-env.js';
+import { applySessionOwnerEnv, scrubWorkflowWorkerEnv } from '../utils/child-env.js';
 import { getLinkRefRuntime } from '../services/link-ref-runtime.js';
 import { prepareLinkRefTurnPayload } from './link-ref-turn.js';
 import { resolveEffectiveLinkRefMode } from '../services/link-ref-config.js';
@@ -12473,9 +12474,10 @@ export function requestSessionRestart(
         // In-worker respawn: the next prompt belongs to a NEW CLI generation.
         ds.cliReady = false;
         try {
+          const restartEnv = opts.topicEffort ? undefined : restartSessionEnvFields(ds);
           ds.worker.send({ type: 'restart', attemptId, ...restartIpcReason(observer.source), ...cwdMove,
             ...(opts.allowUnconfirmedActivationReplay === true ? { allowUnconfirmedActivationReplay: true as const } : {}),
-            ...(opts.topicEffort ? {} : { ...restartSessionEnvFields(ds), ...pinEffort }), model, codexModelPinApply,
+            ...(opts.topicEffort ? {} : { ...restartEnv, ...pinEffort }), model, codexModelPinApply,
             ...(opts.topicEffort ? { topicEffort: opts.topicEffort } : {}),
             traexAutoModel: opts.topicEffort ? null : latestTraexAutoModelForRespawn(ds),
             ...(opts.topicEffort ? {} : { codexRpcInput: latestCodexRpcInputForRespawn(ds),
@@ -12484,6 +12486,17 @@ export function requestSessionRestart(
               replyDelivery: latestReplyDeliveryForRespawn(ds),
               ...latestLaunchCommandsForRespawn(ds),
               ...(nextStatuslineLaunchGen ? { statuslineLaunchGen: nextStatuslineLaunchGen } : {}) }) } as DaemonToWorker);
+          // The Worker folds this tri-state patch into lastInitConfig before
+          // respawning. Mirror exactly the fields that were actually sent into
+          // the Daemon snapshot too: host-side TraeX catalog readers derive
+          // their environment, cache-key fingerprint and cwd from ds.initConfig.
+          // Do this only after send succeeds; undefined keeps the old snapshot,
+          // while null explicitly clears it just as it does in the Worker.
+          if (ds.initConfig && (restartEnv?.env !== undefined || cwdMove.updateWorkingDir)) {
+            applyRespawnConfigPatch(ds.initConfig, {
+              ...restartEnv, workingDir: cwdMove.updateWorkingDir,
+            });
+          }
           ds.cliStartupFailureReason = undefined;
         } catch (sendError) {
           // IPC send failed before the worker was told to respawn: roll back
@@ -30788,7 +30801,7 @@ function setupWorkerHandlers(
           } satisfies DaemonToWorker);
           break;
         }
-        const cacheKey = `${liveContextKey}\0${traexExecutableFingerprint(cliBin)}\0${initCfg?.envFingerprint ?? ''}`;
+        const cacheKey = `${liveContextKey}\0${traexExecutableFingerprint(cliBin)}\0${initCfg?.envFingerprint ?? ''}\0${initCfg?.ownerOpenId ?? ''}`;
         const env: NodeJS.ProcessEnv = {
           ...buildSessionChildEnv(
             process.env,
@@ -30802,6 +30815,10 @@ function setupWorkerHandlers(
             initCfg?.protectedMcpPolicy,
           ),
         };
+        // Match the previous worker-local helper boundary: the authenticated
+        // session owner is host authority, applied only after configurable env
+        // merges, and ownerless sessions must clear both inherited spellings.
+        applySessionOwnerEnv(env, initCfg?.ownerOpenId);
         const ac = new AbortController();
         pendingTraexLoadReadAborts.set(msg.requestId, ac);
         void traexModelLoadCache.read({

@@ -590,11 +590,24 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'parseTestMsEnv') return parseTestMsEnv;
     if (key === 'traexAutoModelPolicyKey') return traexAutoModelPolicyKey;
     if (key === 'traexAutoModelPreflightEnabled') return traexAutoModelPreflightEnabled;
+    if (key === 'traexCatalogReadInFlight') return scope.traexCatalogReadInFlight ??= new Map();
     if (key === 'traexPreflightTimeoutMs') {
       if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
       return dependencies.get(key);
     }
     if (key === 'requestHostTraexLoadSnapshot') {
+      if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
+      return dependencies.get(key);
+    }
+    if (key === 'currentTraexLoadRead') {
+      // Legacy preflight fixtures mock the snapshot-only API. Adapt those mocks
+      // to the source-carrying result; an unmocked scope loads the real reader.
+      if (typeof scope.currentTraexLoadSnapshot === 'function') {
+        return async (...args: unknown[]) => {
+          const snapshot = await (scope.currentTraexLoadSnapshot as any)(...args);
+          return { snapshot, source: snapshot ? 'live' : 'unavailable' };
+        };
+      }
       if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
       return dependencies.get(key);
     }

@@ -1134,6 +1134,7 @@ import {
 } from './services/traex-model-load.js';
 import {
   deserializeTraexModelLoadSnapshot,
+  type TraexModelLoadCacheReadResult,
   type TraexModelLoadPurpose,
   type TraexModelLoadSource,
 } from './services/traex-model-load-cache.js';
@@ -10139,7 +10140,11 @@ const pendingTraexModelLoadReads = new Map<string, {
   resolve: (result: { snapshot: TraexModelLoadSnapshot | null; source?: TraexModelLoadSource; unavailableReason?: string }) => void;
   timeout: ReturnType<typeof setTimeout>;
 }>();
-let traexCatalogReadInFlight: { generation: number; abort: AbortController; promise: Promise<TraexModelLoadSnapshot | null> } | undefined;
+const traexCatalogReadInFlight = new Map<TraexModelLoadPurpose, {
+  generation: number;
+  abort: AbortController;
+  promise: Promise<TraexModelLoadCacheReadResult>;
+}>();
 let traexCatalogRetryPending: { controller: TraexAutoModelController; generation: number; turnId?: string } | undefined;
 const traexCatalogEmptyNoticeTurns = new WeakMap<TraexAutoModelController, Set<string>>();
 
@@ -10165,9 +10170,15 @@ async function reconcileTraexModelCatalog(
   isCurrent: () => boolean,
   turnId?: string,
   dispatchAttempt?: number,
+  readMeta: { source?: TraexModelLoadSource } = {},
 ): Promise<boolean> {
   const available = snapshot?.catalogModels;
   if (!isCurrent()) return false;
+  // SWR staleness is suitable for fail-open launch only. A formerly complete
+  // catalog is not current authority for irreversible bots.json pruning or a
+  // catalog-empty launch block; the host's background live refresh supplies
+  // the next authoritative result instead.
+  if (readMeta.source === 'stale_cache') return true;
   if (!available?.size) return true;
   if (controller.config.models.every(model => available.has(model.toLowerCase()))) {
     controller.observeModelCatalog(available);
@@ -10373,6 +10384,7 @@ async function preflightTraexAutoModelBeforeSpawn(
     || !cliAdapter) return;
 
   const startedAtMs = Date.now();
+  let readResult: TraexModelLoadCacheReadResult = { snapshot: null, source: 'unavailable' };
   let snapshot: TraexModelLoadSnapshot | null = null;
   // Fresh init 的 prompt/turnId 属于新回合；恢复运行时可能仍带旧 recovery turn，
   // 且 beginTurn 的重选动作可能尚未提交，不能让旧回合接管目录归属。
@@ -10388,13 +10400,14 @@ async function preflightTraexAutoModelBeforeSpawn(
   const current = () => options.spawnGeneration === cliSpawnGeneration && controller === traexAutoModelController
     && (!ownerTurnId || !controller.recoveryStopped(ownerTurnId))
     && (controller.currentTurnId() === ownerTurnId || (ownerTurnId !== undefined && controller.currentTurnId() === undefined));
-  const read = () => currentTraexLoadSnapshot(
+  const read = () => currentTraexLoadRead(
     traexPreflightTimeoutMs(controller),
     cfg,
     traexAutoModelPreflightEnabled(controller.config) ? 'load' : 'catalog',
   );
   try {
-    snapshot = await read();
+    readResult = await read();
+    snapshot = readResult.snapshot;
   } catch (error) {
     log(`TraeX preflight load query failed before spawn: ${String(error)}`);
   }
@@ -10413,14 +10426,23 @@ async function preflightTraexAutoModelBeforeSpawn(
       + `and retrying in background while startup or selection remains unresolved`
       + (ownerTurnId ? ` (turn=${ownerTurnId.slice(0, 12)})` : ''),
     );
-    void readTraexCatalogWithRetry({ read, isCurrent: stillNeeded, firstReadFailed: true })
+    void readTraexCatalogWithRetry({
+      read: async () => {
+        const result = await read();
+        return result.snapshot ? result : null;
+      },
+      isCurrent: stillNeeded, firstReadFailed: true,
+    })
       .then(async result => {
         if (!stillNeeded()) return;
         if (result) {
-          if (!await reconcileTraexModelCatalog(result, controller, cfg, stillNeeded, ownerTurnId, ownerDispatchAttempt)) return;
-          rememberTraexModelLoadSnapshot(result);
+          if (!await reconcileTraexModelCatalog(
+            result.snapshot, controller, cfg, stillNeeded, ownerTurnId, ownerDispatchAttempt,
+            { source: result.source },
+          )) return;
+          rememberTraexModelLoadSnapshot(result.snapshot);
           if (ownerTurnId && controller.capacityCurrentlyBlocking()) {
-            const choice = controller.resolveModelLoads(ownerTurnId, result.loads);
+            const choice = controller.resolveModelLoads(ownerTurnId, result.snapshot?.loads ?? null);
             if (choice.kind === 'switch') executeTraexAutoModelSwitch(choice, { resumeCurrentTurn: true });
           }
         } else {
@@ -10435,7 +10457,9 @@ async function preflightTraexAutoModelBeforeSpawn(
       });
     return;
   }
-  if (!await reconcileTraexModelCatalog(snapshot, controller, cfg, current, ownerTurnId, ownerDispatchAttempt)) {
+  if (!await reconcileTraexModelCatalog(
+    snapshot, controller, cfg, current, ownerTurnId, ownerDispatchAttempt, { source: readResult.source },
+  )) {
     if (cfg.traexAutoModel?.catalogUnavailable) throw new Error(t('worker.traex_auto_model.catalog_empty'));
     throw new CliSpawnSupersededError();
   }
@@ -10838,41 +10862,49 @@ function requestHostTraexLoadSnapshot(
   timeoutMs: number,
   purpose: TraexModelLoadPurpose,
   signal: AbortSignal,
-): Promise<TraexModelLoadSnapshot | null> {
-  if (signal.aborted || typeof process.send !== 'function') return Promise.resolve(null);
+): Promise<TraexModelLoadCacheReadResult> {
+  if (signal.aborted || typeof process.send !== 'function') {
+    return Promise.resolve({
+      snapshot: null, source: 'unavailable',
+      unavailableReason: signal.aborted ? 'aborted' : 'host IPC unavailable',
+    });
+  }
   const requestId = randomUUID();
-  return new Promise<TraexModelLoadSnapshot | null>(resolve => {
+  return new Promise<TraexModelLoadCacheReadResult>(resolve => {
     let settled = false;
-    const finish = (
-      snapshot: TraexModelLoadSnapshot | null,
-      unavailableReason?: string,
-    ) => {
+    const finish = (result: TraexModelLoadCacheReadResult) => {
       if (settled) return;
       settled = true;
       pendingTraexModelLoadReads.delete(requestId);
       clearTimeout(timeout);
       signal.removeEventListener('abort', onAbort);
-      if (!snapshot && unavailableReason) {
-        log(`TraeX model load read unavailable: ${unavailableReason}`);
+      if (!result.snapshot && result.unavailableReason) {
+        log(`TraeX model load read unavailable: ${result.unavailableReason}`);
       }
-      resolve(snapshot);
+      resolve(result);
     };
     const onAbort = () => {
       try {
         process.send?.({ type: 'traex_model_load_abort', requestId } satisfies WorkerToDaemon);
       } catch { /* best-effort cancel */ }
-      finish(null);
+      finish({ snapshot: null, source: 'unavailable', unavailableReason: 'aborted' });
     };
     const timeout = setTimeout(() => {
       try {
         process.send?.({ type: 'traex_model_load_abort', requestId } satisfies WorkerToDaemon);
       } catch { /* best-effort cancel */ }
-      finish(null, `host cache read timed out after ${timeoutMs}ms`);
+      finish({
+        snapshot: null, source: 'unavailable',
+        unavailableReason: `host cache read timed out after ${timeoutMs}ms`,
+      });
     }, Math.max(1, timeoutMs) + 2_000);
     timeout.unref?.();
     pendingTraexModelLoadReads.set(requestId, {
       timeout,
-      resolve: result => finish(result.snapshot, result.unavailableReason),
+      resolve: result => finish({
+        ...result,
+        source: result.source ?? (result.snapshot ? 'live' : 'unavailable'),
+      }),
     });
     signal.addEventListener('abort', onAbort, { once: true });
     try {
@@ -10883,9 +10915,48 @@ function requestHostTraexLoadSnapshot(
         timeoutMs,
       } satisfies WorkerToDaemon);
     } catch {
-      finish(null, 'host cache IPC send failed');
+      finish({ snapshot: null, source: 'unavailable', unavailableReason: 'host cache IPC send failed' });
     }
   });
+}
+
+function currentTraexLoadRead(
+  timeoutMs: number,
+  cfg = lastInitConfig,
+  purpose: TraexModelLoadPurpose = 'load',
+): Promise<TraexModelLoadCacheReadResult> {
+  if (!cliAdapter || !lastInitConfig) {
+    return Promise.resolve({ snapshot: null, source: 'unavailable' });
+  }
+  const existing = traexCatalogReadInFlight.get(purpose);
+  if (existing?.generation === cliSpawnGeneration) return existing.promise;
+  for (const [otherPurpose, token] of traexCatalogReadInFlight) {
+    if (token.generation === cliSpawnGeneration) continue;
+    token.abort.abort();
+    traexCatalogReadInFlight.delete(otherPurpose);
+  }
+  const config = cfg!;
+  const abort = new AbortController();
+  const promise: Promise<TraexModelLoadCacheReadResult> =
+    config.traexModelLoadCache === true && typeof process.send === 'function'
+      ? requestHostTraexLoadSnapshot(timeoutMs, purpose, abort.signal)
+      : readTraexModelLoadSnapshot({
+        cliBin: cliAdapter.resolvedBin,
+        cwd: config.workingDir,
+        timeoutMs,
+        signal: abort.signal,
+        onUnavailable: reason => log(`TraeX model load read unavailable: ${reason}`),
+        env: {
+          ...buildSessionChildEnv(process.env, config.envPolicy, config.envUnset, config.protectedMcpPolicy),
+          ...botInjectedEnv(config.env, config.envPolicy, config.protectedMcpPolicy),
+        },
+      }).then(snapshot => ({ snapshot, source: snapshot ? 'live' as const : 'unavailable' as const }));
+  const token = { generation: cliSpawnGeneration, abort, promise };
+  traexCatalogReadInFlight.set(purpose, token);
+  void token.promise.finally(() => {
+    if (traexCatalogReadInFlight.get(purpose) === token) traexCatalogReadInFlight.delete(purpose);
+  }).catch(() => {});
+  return token.promise;
 }
 
 function currentTraexLoadSnapshot(
@@ -10893,30 +10964,7 @@ function currentTraexLoadSnapshot(
   cfg = lastInitConfig,
   purpose: TraexModelLoadPurpose = 'load',
 ): Promise<TraexModelLoadSnapshot | null> {
-  if (!cliAdapter || !lastInitConfig) return Promise.resolve(null);
-  if (traexCatalogReadInFlight?.generation === cliSpawnGeneration) return traexCatalogReadInFlight.promise;
-  traexCatalogReadInFlight?.abort.abort();
-  const config = cfg!;
-  const abort = new AbortController();
-  const promise = config.traexModelLoadCache === true && typeof process.send === 'function'
-    ? requestHostTraexLoadSnapshot(timeoutMs, purpose, abort.signal)
-    : readTraexModelLoadSnapshot({
-      cliBin: cliAdapter.resolvedBin,
-      cwd: config.workingDir,
-      timeoutMs,
-      signal: abort.signal,
-      onUnavailable: reason => log(`TraeX model load read unavailable: ${reason}`),
-      env: {
-        ...buildSessionChildEnv(process.env, config.envPolicy, config.envUnset, config.protectedMcpPolicy),
-        ...botInjectedEnv(config.env, config.envPolicy, config.protectedMcpPolicy),
-      },
-    });
-  const token = { generation: cliSpawnGeneration, abort, promise };
-  traexCatalogReadInFlight = token;
-  void token.promise.finally(() => {
-    if (traexCatalogReadInFlight === token) traexCatalogReadInFlight = undefined;
-  }).catch(() => {});
-  return token.promise;
+  return currentTraexLoadRead(timeoutMs, cfg, purpose).then(result => result.snapshot);
 }
 
 function selectTraexCapacityModelBeforeTurn(head: PendingCliInput): boolean {
