@@ -8,7 +8,7 @@ import { config } from '../src/config.js';
 import * as botRegistry from '../src/bot-registry.js';
 import * as workerBudget from '../src/core/worker-budget.js';
 import * as workerPool from '../src/core/worker-pool.js';
-import { triggerSessionTurn } from '../src/core/trigger-session.js';
+import { triggerSessionTurn, reconcileIdempotencyLeasesOnBoot } from '../src/core/trigger-session.js';
 import * as sessionStore from '../src/services/session-store.js';
 import * as asyncStore from '../src/services/async-trigger-store.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -31,13 +31,13 @@ const spawn = vi.fn(() => {
   return child as any;
 });
 
-function post(key: string): Promise<TriggerResponse> {
+function post(key: string, keyed = true): Promise<TriggerResponse> {
   const request: TriggerRequest = {
     source: { type: 'webhook' },
     target: { kind: 'turn', botId: APP },
     instruction: 'Run the queued task',
     envelope: { format: 'text', sourceName: 'capacity fixture', trusted: false },
-    options: { asyncReturnSessionId: true, idempotencyKey: key },
+    options: { asyncReturnSessionId: true, ...(keyed ? { idempotencyKey: key } : {}) },
   };
   return triggerSessionTurn(request, { larkAppId: APP, activeSessions, triggerEnv: ENV });
 }
@@ -109,4 +109,53 @@ it.each(['credentials', 'missingEnv'] as const)('settles a queued env turn after
   await vi.advanceTimersByTimeAsync(21_000);
   expect(await post('waiting')).toMatchObject({ state: 'failed', idempotent: true });
   expect(spawn).toHaveBeenCalledOnce();
+});
+
+it.each([false, true])('settles a queued env refusal after a daemon restart (keyed=%s)', async keyed => {
+  const busy = await post('busy-restart', keyed);
+  const busySession = [...activeSessions.values()].find(ds => ds.session.sessionId === busy.target?.sessionId)!;
+  busySession.worker!.emit('message', { type: 'worker_ipc_ready' });
+  const queued = await post('waiting-restart', keyed);
+  const waiting = [...activeSessions.values()].find(ds => ds.session.sessionId === queued.target?.sessionId)!;
+  const waitingId = waiting.session.sessionId;
+  expect(asyncStore.lookup(waitingId, queued.triggerId!)?.result.status).toBe('pending');
+
+  // Rebuild every runtime owner from the real SQLite rows. In particular, the
+  // in-memory async map and executionCapacityWaiterOptions must not survive.
+  sessionStore.init(APP);
+  let restoredEntries = [...activeSessions.entries()].map(([key, ds]) => {
+    const session = sessionStore.getSessionFresh(ds.session.sessionId)!;
+    const restored = {
+      ...ds, session, worker: null, triggerEnv: undefined,
+      asyncTriggerResults: undefined, idempotentAsyncTurns: undefined,
+    } as DaemonSession;
+    return [key, restored] as const;
+  });
+  activeSessions.clear();
+  workerPool.initWorkerPool({
+    larkAppId: APP, sessionReply: async () => '', getSessionWorkingDir: () => dir,
+    getActiveCount: () => 0, closeSession: async () => {}, onWorkerGenerationRetired: async () => {},
+  });
+  workerPool.setActiveSessionsRegistry(activeSessions);
+  // Match daemon boot order: previous-boot idempotency leases converge before
+  // capacity restore. Unkeyed async requests have no lease to converge.
+  const quarantined = await reconcileIdempotencyLeasesOnBoot(APP, 'restart-boot');
+  restoredEntries = restoredEntries.filter(([, ds]) => !quarantined.has(ds.session.sessionId));
+  for (const [key, ds] of restoredEntries) activeSessions.set(key, ds);
+  bot.executionConcurrency!.totalPerBot = 2;
+  workerPool.reconcileExecutionCapacityBeforeRestore(restoredEntries.map(([, ds]) => ds.session));
+  workerPool.resumeExecutionCapacityQueue();
+  await vi.advanceTimersByTimeAsync(0);
+
+  if (!keyed) {
+    expect(sessionStore.readExecutionCapacityState(APP)?.records[waitingId]).toMatchObject({
+      phase: 'rejected', reason: 'capacity_fork_rejected',
+    });
+  }
+  expect(spawn).toHaveBeenCalledOnce();
+  expect(asyncStore.lookup(waitingId, queued.triggerId!)?.result.status).toBe('failed');
+  if (keyed) {
+    expect(await post('waiting-restart')).toMatchObject({ state: 'failed', idempotent: true });
+    expect(spawn).toHaveBeenCalledOnce();
+  }
 });
