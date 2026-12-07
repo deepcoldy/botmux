@@ -15731,6 +15731,7 @@ async function cmdSend(
   }
 
   const { getMessageDetail: getTopicMessageDetail } = await import('./im/lark/client.js');
+  const { seedVisibleThreadMessagesFromSession } = await import('./im/lark/visible-thread-fallback.js');
   const lookupTopic: TopicMessageLookup = (app, id) =>
     getTopicMessageDetail(app, id, { userCardContent: false, timeoutMs: 10000 });
   // Source routing deliberately ignores explicit destination overrides.
@@ -15744,6 +15745,12 @@ async function cmdSend(
     replyTargetTurnId: topicSourceTurn?.turnId,
     replyTargetQuoteOnly: topicSourceTurn?.quoteOnly, currentTurnId: topicSourceTurnId,
   });
+  // Seed visible thread fallbacks for CLI subprocesses (daemon's in-memory map
+  // is not shared here) strictly keyed by each session's own thread roots so
+  // pre-join invisible roots (Feishu 230050) fall back to a live in-thread
+  // message without ever leaking across explicit `--reply-to` destinations.
+  seedVisibleThreadMessagesFromSession(topicSourceSession.larkAppId ?? appId, topicSourceSession);
+  seedVisibleThreadMessagesFromSession(appId, s);
   checkSendTopics = async (lookup = createTopicMessageLookupCache(lookupTopic).lookup) => {
     const sourceAppId = topicSourceSession.larkAppId ?? appId;
     if (getBot(sourceAppId).config.topicUnavailablePolicy === 'stop') {
