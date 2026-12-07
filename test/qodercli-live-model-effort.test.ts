@@ -13,6 +13,7 @@ import * as store from '../src/services/session-store.js';
 import {
   QODER_MODEL_CHOICES,
   QODER_REASONING_EFFORTS,
+  isQoderReasoningEffort,
   parseQoderListModelsOutput,
   resolveQoderModelId,
 } from '../src/services/qoder-models.js';
@@ -1237,6 +1238,59 @@ describe('Qoder worker deferred control-result forwarding', () => {
     expect(sent[1]).toMatchObject({
       type: 'qoder_config_result', requestId: 'deferred-backend-exit', status: 'error', deferredFinal: true,
     });
+  });
+
+  it('clears the Codex-typed worker launch effort for Qoder-only /effort results and keeps Codex levels', async () => {
+    // Review regression for PR #4740: handleTrustedCodexAppMarker's qoder
+    // effort_result branch must mirror the daemon-side stale-override clear.
+    // Without the `isQoderReasoningEffort(requestedEffort)` delete, an in-worker
+    // runner respawn would re-launch with the superseded Codex effort.
+    const sent: any[] = [];
+    const scope1: Record<string, any> = {
+      lastInitConfig: { cliId: 'qodercli', reasoningEffort: 'high' },
+      cliAdapter: { runnerFramedInput: true },
+      pendingQoderEffort: new Map<string, string>([['qoder-extra-none', 'none']]),
+      pendingQoderConfig: new Set<string>(),
+      pendingQoderDeferred: new Set<string>(),
+      isCodexReasoningEffort,
+      isQoderReasoningEffort,
+      send: (msg: any) => sent.push(msg),
+    };
+    const handle1 = loadWorkerFunction<(kind: string, payload: Record<string, unknown>) => Promise<boolean>>(
+      'handleTrustedCodexAppMarker', scope1,
+    );
+    expect(await handle1('effort_result', { requestId: 'qoder-extra-none', status: 'applied' })).toBe(true);
+    expect(scope1.lastInitConfig.reasoningEffort).toBeUndefined();
+    expect(sent).toEqual([
+      { type: 'qoder_effort_result', requestId: 'qoder-extra-none', status: 'applied' },
+    ]);
+
+    // Positive control: a Codex-vocabulary Qoder level still writes the launch
+    // effort and registers the deferred id for a future_only first result.
+    const scope2: Record<string, any> = {
+      lastInitConfig: { cliId: 'qodercli' },
+      cliAdapter: { runnerFramedInput: true },
+      pendingQoderEffort: new Map<string, string>([['qoder-codex-high', 'high']]),
+      pendingQoderConfig: new Set<string>(),
+      pendingQoderDeferred: new Set<string>(),
+      isCodexReasoningEffort,
+      isQoderReasoningEffort,
+      send: (msg: any) => sent.push(msg),
+    };
+    const handle2 = loadWorkerFunction<(kind: string, payload: Record<string, unknown>) => Promise<boolean>>(
+      'handleTrustedCodexAppMarker', scope2,
+    );
+    expect(await handle2('effort_result', { requestId: 'qoder-codex-high', status: 'future_only' })).toBe(true);
+    expect(scope2.lastInitConfig.reasoningEffort).toBe('high');
+    expect(scope2.pendingQoderDeferred.has('qoder-codex-high')).toBe(true);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toMatchObject({
+      type: 'qoder_effort_result', requestId: 'qoder-codex-high', status: 'future_only',
+    });
+
+    // An unknown request id is rejected by the pending map and forwards nothing.
+    expect(await handle1('effort_result', { requestId: 'ghost-id', status: 'applied' })).toBe(false);
+    expect(sent).toHaveLength(2);
   });
 });
 
