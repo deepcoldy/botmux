@@ -3,7 +3,11 @@
  * CLI / 后端 / 沙盒实时计算开关是否可用，不依赖 daemon 下发的快照）。
  * 不得 import bot-registry 等 node 模块；core/prompt-injection.ts 重新导出。
  */
-import { supportsTranscriptReplyDelivery, supportsZeroPromptStructuredBridge } from '../services/structured-bridge-clis.js';
+import {
+  isStructuredBridgeSpawnOnlyCli,
+  supportsTranscriptReplyDelivery,
+  supportsZeroPromptStructuredBridge,
+} from '../services/structured-bridge-clis.js';
 
 export type ZeroPromptSandboxValue = boolean | 'off' | 'oncall' | 'scratch';
 
@@ -84,7 +88,7 @@ export function zeroPromptInjectionUnsupportedReason(
   cliId: string | undefined,
   opts?: ZeroPromptSupportOpts,
 ): ZeroPromptUnsupportedReason | null {
-  const localTranscript = supportsTranscriptReplyDelivery(cliId)
+  const localTranscript = (supportsTranscriptReplyDelivery(cliId) && !isStructuredBridgeSpawnOnlyCli(cliId))
     || supportsZeroPromptStructuredBridge(cliId);
   if (!localTranscript) return 'cli_unsupported';
   if (opts?.backendType
@@ -152,7 +156,7 @@ export function supportsTranscriptReplyDeliveryForBot(
  * into the sandbox's private tmpfs. An allowlist makes a newly added transcript
  * CLI without host-state mounts fall back to `send` by default. */
 export const ONCALL_HOST_VIEW_TRANSCRIPT_CLI_IDS: ReadonlySet<string> = new Set([
-  'claude-code', 'atomcode', 'codex', 'traex', 'coco', 'mtr', 'pi', 'oh-my-pi', 'ebsd', 'grok', 'cursor', 'doubao', 'nca', 'codebuddy', 'qodercli',
+  'claude-code', 'atomcode', 'codex', 'traex', 'coco', 'mtr', 'pi', 'oh-my-pi', 'ebsd', 'grok', 'cursor', 'doubao', 'nca', 'codebuddy', 'qodercli', 'opencode2',
 ]);
 
 /** Zero-injection has one extra transcript-capable CLI: antigravity only

@@ -24038,6 +24038,11 @@ function codexBridgeNotifyCliSessionId(
   if (structuredBridgeIs('antigravity')) cliSessionId = cliSessionId.toLowerCase();
   if (!codexBridgeFallbackActive()) return;
   if (structuredBridgeIs('opencode2')) {
+    if (openCode2BridgeSource && openCode2BridgeSource.sessionId !== cliSessionId) {
+      log(`Keeping current OpenCode 2 bridge ${openCode2BridgeSource.sessionId} — ignoring unverified rebind to ${cliSessionId}`);
+      openCode2BridgeIngest();
+      return;
+    }
     openCode2BridgeAttach(cliSessionId);
     openCode2BridgeIngest();
     return;
@@ -51413,18 +51418,23 @@ async function spawnCliBody(
     }
     markPromptReady();
   };
-  // Composer 页脚可能分多段绘制，从当前屏幕补充就绪证据，后续仍需通过静默与忙态检查。
+  // Composer 页脚可能分多段绘制，需同时满足首轮静默窗口与当前屏幕就绪，再补充就绪证据。
   if (cfg.cliId === 'opencode2') {
+    const quietMs = parseTestMsEnv('BOTMUX_TEST_IDLE_QUIESCENCE_MS')
+      ?? cliAdapter?.firstPromptQuiescenceMs
+      ?? 2_000;
     const probeComposer = (): void => {
       if (!awaitingFirstPrompt || backend !== firstPromptBackend || cliSpawnGeneration !== firstPromptGeneration) return;
-      let composerVisible = false;
-      try {
-        composerVisible = cliAdapter?.readyPattern?.test(stripAnsiScreenText(captureBackendScreen(firstPromptBackend))) === true;
-      } catch { /* 屏幕不可读时继续等待。 */ }
-      if (composerVisible && !probeStartupBlocker('OpenCode 2 Composer probe')) {
-        if (idleDetector?.seedReadyEvidence(true)) log('OpenCode 2 Composer verified from backend viewport');
+      if (Date.now() - lastPtyOutputAtMs >= quietMs) {
+        let composerVisible = false;
+        try {
+          composerVisible = cliAdapter?.readyPattern?.test(stripAnsiScreenText(captureBackendScreen(firstPromptBackend))) === true;
+        } catch { /* 屏幕不可读时继续等待。 */ }
+        if (composerVisible && !probeStartupBlocker('OpenCode 2 Composer probe')) {
+          if (idleDetector?.seedReadyEvidence(true)) log('OpenCode 2 Composer verified from backend viewport');
+        }
       }
-      if (awaitingFirstPrompt && backend === firstPromptBackend) {
+      if (awaitingFirstPrompt && backend === firstPromptBackend && cliSpawnGeneration === firstPromptGeneration) {
         const timer = setTimeout(probeComposer, 1_000);
         timer.unref?.();
       }

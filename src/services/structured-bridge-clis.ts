@@ -73,6 +73,10 @@ export const STRUCTURED_BRIDGE_ADOPT_CLI_IDS = [
 export const STRUCTURED_BRIDGE_SPAWN_ONLY_CLI_IDS = ['opencode2'] as const satisfies readonly CliId[];
 const SPAWN_ONLY_SET: ReadonlySet<string> = new Set(STRUCTURED_BRIDGE_SPAWN_ONLY_CLI_IDS);
 
+export function isStructuredBridgeSpawnOnlyCli(cliId: string | undefined): boolean {
+  return !!cliId && SPAWN_ONLY_SET.has(cliId);
+}
+
 const ALWAYS_SET: ReadonlySet<string> = new Set(STRUCTURED_BRIDGE_ALWAYS_CLI_IDS);
 const ADOPT_SET: ReadonlySet<string> = new Set(STRUCTURED_BRIDGE_ADOPT_CLI_IDS);
 

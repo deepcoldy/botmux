@@ -31,7 +31,7 @@ export function currentOpenCode2Offset(source: OpenCode2TranscriptSource): numbe
   } catch {
     return -1;
   } finally {
-    db.close();
+    try { db.close(); } catch { /* ignore */ }
   }
 }
 
@@ -55,8 +55,14 @@ export function drainOpenCode2Session(
     const rows = db.prepare(
       'SELECT id,type,seq,time_created,data FROM session_message WHERE session_id = ? AND seq > ? ORDER BY seq LIMIT 10000',
     ).all(source.sessionId, offset) as MessageRow[];
-    // 先解析整批记录，避免遇到损坏行时提前确认或推进游标。
-    const parsed = rows.map(row => ({ row, data: JSON.parse(row.data) as Record<string, any> }));
+    // 先解析整批记录，避免遇到损坏行或非对象载荷时提前确认或推进游标。
+    const parsed = rows.map(row => {
+      const data = JSON.parse(row.data);
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        throw new Error('non-object session_message data');
+      }
+      return { row, data: data as Record<string, any> };
+    });
     const events: CodexBridgeEvent[] = [];
     let newOffset = offset;
     let finalText = '';
@@ -77,27 +83,38 @@ export function drainOpenCode2Session(
         runningTool = false;
       } else if (row.type === 'assistant') {
         const parts = Array.isArray(data.content) ? data.content : [];
-        runningTool = parts.some(part => part?.type === 'tool'
+        const rowRunningTool = parts.some(part => part?.type === 'tool'
           && ['pending', 'running'].includes(part.state?.status));
+        if (rowRunningTool) runningTool = true;
         if (data.time?.completed != null && data.finish
-          && !['tool-calls', 'tool_calls', 'error'].includes(data.finish) && !runningTool) {
+          && !['tool-calls', 'tool_calls', 'error'].includes(data.finish) && !rowRunningTool) {
           finalText = textContent(data);
           finalSeen = true;
+        } else {
+          // 后续 assistant 行若非终态（工具调用、错误或流式写入中），清除之前暂存的终态文本。
+          finalSeen = false;
+          finalText = '';
         }
       } else if (row.type === 'idle') {
+        if (!userSeen) {
+          // 基线之前已开始回合的收尾 idle：直接推进游标跳过，避免在途重启后游标永久卡死。
+          newOffset = row.seq;
+          finalSeen = false;
+          finalText = '';
+          runningTool = false;
+          continue;
+        }
         const succeeded = data.outcome === 'succeeded';
         // 成功需要完整的终态；失败或中断时，遗留工具行可能仍标记为运行中。
         if (succeeded && (!finalSeen || runningTool)) break;
-        if (userSeen) {
-          const interrupted = ['interrupted', 'aborted', 'cancelled', 'canceled'].includes(data.outcome);
-          events.push({
-            ...base,
-            kind: 'assistant_final',
-            text: succeeded ? finalText : '',
-            terminalStatus: succeeded ? 'completed' : interrupted ? 'ambiguous' : 'failed',
-            ...(!succeeded ? { terminalErrorCode: interrupted ? 'opencode_turn_interrupted' : 'opencode_turn_failed' } : {}),
-          });
-        }
+        const interrupted = ['interrupted', 'aborted', 'cancelled', 'canceled'].includes(data.outcome);
+        events.push({
+          ...base,
+          kind: 'assistant_final',
+          text: succeeded ? finalText : '',
+          terminalStatus: succeeded ? 'completed' : interrupted ? 'ambiguous' : 'failed',
+          ...(!succeeded ? { terminalErrorCode: interrupted ? 'opencode_turn_interrupted' : 'opencode_turn_failed' } : {}),
+        });
         newOffset = row.seq;
         userSeen = false;
         finalSeen = false;
@@ -109,6 +126,6 @@ export function drainOpenCode2Session(
   } catch {
     return empty;
   } finally {
-    db.close();
+    try { db.close(); } catch { /* ignore */ }
   }
 }

@@ -12,6 +12,7 @@ import {
   isStructuredBridgeAdoptIdleCli,
   isStructuredBridgeAdoptInputCli,
   isStructuredBridgeLifecycleBlockingCli,
+  isStructuredBridgeSpawnOnlyCli,
   supportsZeroPromptStructuredBridge,
   supportsTranscriptReplyDelivery,
   STRUCTURED_BRIDGE_ALWAYS_CLI_IDS,
@@ -24,6 +25,8 @@ describe('structured-bridge-clis', () => {
     expect(isStructuredBridgeFallbackActive('opencode2')).toBe(true);
     expect(isStructuredBridgeFallbackActive('opencode2', true)).toBe(false);
     expect(isStructuredBridgeFallbackActive('opencode2', false, true)).toBe(false);
+    expect(isStructuredBridgeSpawnOnlyCli('opencode2')).toBe(true);
+    expect(isStructuredBridgeSpawnOnlyCli('codex')).toBe(false);
     expect(supportsTranscriptReplyDelivery('opencode2')).toBe(true);
     expect(supportsZeroPromptStructuredBridge('opencode2')).toBe(false);
     expect(isStructuredBridgeAdoptCli('opencode2')).toBe(false);

@@ -332,12 +332,13 @@ export function isOpenCodeSessionBusy(
         ).get(cliSessionId);
         const invalidLegacy = db.prepare('SELECT 1 FROM message WHERE session_id=? AND NOT json_valid(data) LIMIT 1').get(cliSessionId);
         if (!nativeV2 && !invalidLegacy) {
-          const user = db.prepare("SELECT id FROM message WHERE session_id=? AND CASE WHEN json_valid(data) THEN json_extract(data,'$.role') END='user' ORDER BY time_created DESC LIMIT 1").get(cliSessionId) as { id: string } | undefined;
-          const last = db.prepare("SELECT data FROM message WHERE session_id=? AND CASE WHEN json_valid(data) THEN json_extract(data,'$.role') END='assistant' ORDER BY time_created DESC LIMIT 1").get(cliSessionId) as { data: string } | undefined;
+          const user = db.prepare("SELECT id FROM message WHERE session_id=? AND CASE WHEN json_valid(data) THEN json_extract(data,'$.role') END='user' ORDER BY time_created DESC, rowid DESC LIMIT 1").get(cliSessionId) as { id: string } | undefined;
+          const last = db.prepare("SELECT data FROM message WHERE session_id=? AND CASE WHEN json_valid(data) THEN json_extract(data,'$.role') END='assistant' ORDER BY time_created DESC, rowid DESC LIMIT 1").get(cliSessionId) as { data: string } | undefined;
           const newest = db.prepare('SELECT MAX(time_updated) AS t FROM message WHERE session_id=?').get(cliSessionId) as { t?: number } | undefined;
           if (user && last && (newest?.t ?? Date.now()) < freshBaseline) {
             const terminal = JSON.parse(last.data);
-            if (terminal.parentID === user.id && typeof terminal.time?.completed === 'number'
+            if (terminal && typeof terminal === 'object' && terminal.parentID === user.id
+              && typeof terminal.time?.completed === 'number'
               && (terminal.finish === 'stop' || terminal.error)) return false;
           }
         }

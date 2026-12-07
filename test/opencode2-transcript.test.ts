@@ -2,12 +2,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from '../src/services/sqlite-compat.js';
 import { currentOpenCode2Offset, drainOpenCode2Session, type OpenCode2TranscriptSource } from '../src/services/opencode2-transcript.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 
 let root: string;
-let db: DatabaseSync;
+let db: DatabaseSyncLike;
 let source: OpenCode2TranscriptSource;
 const now = 1_800_000_000_000;
 const prompt = 'unique input';
@@ -24,10 +24,13 @@ function idle(seq = 3, outcome = 'succeeded'): void { row(seq, 'idle', { outcome
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'oc2-transcript-'));
   source = { dbPath: join(root, 'opencode.db'), sessionId: 'ses_own' };
-  db = new DatabaseSync(source.dbPath);
+  db = openDatabaseSyncOrThrow(source.dbPath);
   db.exec('CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT)');
 });
-afterEach(() => { db.close(); rmSync(root, { recursive: true, force: true }); });
+afterEach(() => {
+  try { db.close(); } catch { /* ignore */ }
+  rmSync(root, { recursive: true, force: true });
+});
 
 describe('OpenCode 2 authoritative turn completion', () => {
   it('does not settle on a completed tool-step preamble or a quiet long tool', () => {
@@ -85,5 +88,47 @@ describe('OpenCode 2 authoritative turn completion', () => {
     user(); answer(); idle();
     db.prepare('UPDATE session_message SET data=? WHERE id=?').run('not json', 'ses_own-2');
     expect(drainOpenCode2Session(source, -1)).toEqual({ events: [], newOffset: -1 });
+  });
+  it('fails closed on non-object JSON payloads', () => {
+    user(); answer(); idle();
+    db.prepare('UPDATE session_message SET data=? WHERE id=?').run('null', 'ses_own-2');
+    expect(drainOpenCode2Session(source, -1)).toEqual({ events: [], newOffset: -1 });
+  });
+  it('advances past a pre-baseline idle after mid-turn worker restart so later turns still drain', () => {
+    user(1, 'in-flight before restart');
+    row(2, 'assistant', { content: [{ type: 'text', text: 'partial' }] });
+    const baseline = currentOpenCode2Offset(source);
+    expect(baseline).toBe(2);
+    // 原回合在重启后原地写完 assistant 并追加 idle：游标在 2，看不到 user(1)。
+    db.prepare('UPDATE session_message SET data=? WHERE id=?')
+      .run(JSON.stringify({ finish: 'stop', time: { completed: now + 3 }, content: [{ type: 'text', text: 'done' }] }), 'ses_own-2');
+    idle(3, 'succeeded');
+    const afterRestartIdle = drainOpenCode2Session(source, baseline);
+    expect(afterRestartIdle).toEqual({ events: [], newOffset: 3 });
+    // 后续新回合必须继续正常采集，不能被前一条基线外 idle 永久卡住。
+    user(4, 'next prompt');
+    answer(5, 'next answer');
+    idle(6, 'succeeded');
+    const nextTurn = drainOpenCode2Session(source, afterRestartIdle.newOffset);
+    expect(nextTurn.events.map(e => e.text)).toEqual(['next prompt', 'next answer']);
+    expect(nextTurn.newOffset).toBe(6);
+  });
+  it('keeps runningTool sticky across multiple assistant rows in the same turn', () => {
+    user(1);
+    row(2, 'assistant', { content: [{ type: 'tool', state: { status: 'running' } }] });
+    answer(3, 'premature final');
+    idle(4, 'succeeded');
+    const result = drainOpenCode2Session(source, -1);
+    expect(result.events.map(e => e.kind)).toEqual(['user']);
+    expect(result.newOffset).toBe(-1);
+  });
+  it('clears earlier final text when a later assistant row in the same turn is non-terminal', () => {
+    user(1);
+    answer(2, 'stale step text', 'stop');
+    answer(3, 'continuing with tool', 'tool-calls');
+    idle(4, 'succeeded');
+    const result = drainOpenCode2Session(source, -1);
+    expect(result.events.map(e => e.kind)).toEqual(['user']);
+    expect(result.newOffset).toBe(-1);
   });
 });
