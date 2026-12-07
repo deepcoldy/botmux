@@ -188,7 +188,6 @@ describe('screen_update working -> idle CoT finalization (real adapter registry)
   });
 
   it.each<[string, SetupOptions]>([
-    ['opencode2 without runner framing', { cliId: 'opencode2' }],
     ['kimi', { cliId: 'kimi' }],
     ['dsh-tui without a runner terminal', { cliId: 'dsh', dshRuntime: 'tui' }],
     ['cursor with scratch disabling the host bridge', { cliId: 'cursor', scratch: true }],
@@ -483,6 +482,7 @@ describe('screen_update working -> idle CoT finalization (real adapter registry)
     ['mir OSC', { cliId: 'mir' }],
     ['minimax runner framing', { cliId: 'minimax' }],
     ['ordinary cursor structured bridge', { cliId: 'cursor' }],
+    ['opencode2 structured transcript bridge', { cliId: 'opencode2' }],
     ['remote-runner backend', { cliId: 'remote-runner', backendType: 'remote-runner' }],
   ])('does not finalize CoT on idle for %s (uses turn_terminal)', (_label, opts) => {
     const { ds, worker } = setup(opts);
