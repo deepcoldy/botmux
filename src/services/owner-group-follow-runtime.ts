@@ -28,6 +28,18 @@ export const OWNER_FOLLOW_PAGE_RATE_LIMIT_RETRIES = 2;
 /** Backoff before the 1st/2nd rate-limit retry (ms); indexed by attempt. */
 const RATE_LIMIT_BACKOFF_MS = [500, 1_500] as const;
 
+/**
+ * Stable order for the two authoritative full chat snapshots. Create time is
+ * immutable, so cursor pages cannot shift records between requests.
+ * ByActiveTimeDesc is unsafe here: active-time order changes mid-traversal
+ * (a group receives a message and jumps toward the front), so the cursor walk
+ * can skip that group while the response still ends with has_more=false.
+ * The Feishu chat-list doc warns the skipped group must be refetched from
+ * page 1; an undetected skip excludes an old group from the baseline and the
+ * next round misclassifies it as newly joined and invites the bot.
+ */
+const OWNER_FOLLOW_CHAT_SORT_TYPE = 'ByCreateTimeAsc' as const;
+
 /** Internal cancellation: the follower releases, rather than retains, its notice claim. */
 class OwnerGroupFollowNotificationCancelled extends Error {}
 
@@ -276,11 +288,11 @@ export function startOwnerGroupFollow(appId: string, dataDir: string): { stop():
     listChats: (token, signal) => {
       const host = larkHosts(normalizeBrand(getBot(appId).config.brand), getBot(appId).config.openApiBaseUrl).openApi;
       return listOwnerFollowChatItems(cursor => {
-        // Active-first ordering is not relied upon for correctness (the diff
-        // consumes the complete set), but keeps large traversals deterministic
-        // and matches the oncall expansion listing.
+        // Create-time ascending is a stable cursor order (create time never
+        // changes). Active-time descending can reorder groups between pages
+        // and silently skip records, corrupting the complete baseline.
         const params = new URLSearchParams({
-          page_size: '100', sort_type: 'ByActiveTimeDesc',
+          page_size: '100', sort_type: OWNER_FOLLOW_CHAT_SORT_TYPE,
           ...(cursor ? { page_token: cursor } : {}),
         });
         return userApi(host, token, `/open-apis/im/v1/chats?${params}`, signal);
@@ -289,7 +301,7 @@ export function startOwnerGroupFollow(appId: string, dataDir: string): { stop():
     listBotChats: async signal => {
       try {
         return await listOwnerFollowChats(cursor => larkGet(getBotClient(appId), '/open-apis/im/v1/chats',
-          { page_size: 100, sort_type: 'ByActiveTimeDesc', ...(cursor ? { page_token: cursor } : {}) },
+          { page_size: 100, sort_type: OWNER_FOLLOW_CHAT_SORT_TYPE, ...(cursor ? { page_token: cursor } : {}) },
           { signal, timeoutMs: 15_000 }), { signal });
       } catch (error) {
         const normalized = normalizeTransportError(error);

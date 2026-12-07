@@ -290,8 +290,10 @@ describe('owner follow runtime API boundaries', () => {
     const chatListCalls = fetchMock.mock.calls.filter(([url]) => new URL(String(url)).pathname === '/open-apis/im/v1/chats');
     expect(chatListCalls).toHaveLength(totalPages);
     expect(new URL(String(chatListCalls[0]![0])).searchParams.get('page_size')).toBe('100');
-    expect(new URL(String(chatListCalls[0]![0])).searchParams.get('sort_type')).toBe('ByActiveTimeDesc');
+    expect(new URL(String(chatListCalls[0]![0])).searchParams.get('sort_type')).toBe('ByCreateTimeAsc');
     expect(new URL(String(chatListCalls[1]![0])).searchParams.get('page_token')).toBe('tok_1');
+    // The bot-token snapshot path must use the same stable create-time order.
+    expect(mocks.botList.mock.calls[0]?.[2]).toMatchObject({ page_size: 100, sort_type: 'ByCreateTimeAsc' });
     // The first scan only baselines; no invitation may be fired from old groups.
     expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
   });
