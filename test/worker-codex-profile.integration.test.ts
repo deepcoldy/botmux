@@ -9,7 +9,7 @@ import { preferredManagedTmuxSocket, tmuxSocketArgs } from '../src/adapters/back
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import type { DaemonToWorker } from '../src/types.js';
 
-for (const [backendType, mode] of [['pty', 'valid'], ['tmux', 'valid'], ['pty', 'config-dir'], ['tmux', 'config-dir'], ['tmux', 'config-rpc'], ['pty', 'config-profile'], ['tmux', 'config-profile'], ['pty', 'missing'], ['tmux', 'rpc'], ['pty', 'isolated'], ['pty', 'adopt']] as const) {
+for (const [backendType, mode] of [['pty', 'valid'], ['tmux', 'valid'], ['pty', 'config-dir'], ['tmux', 'config-dir'], ['tmux', 'config-rpc'], ['pty', 'config-profile'], ['tmux', 'config-profile'], ['pty', 'missing'], ['tmux', 'rpc'], ['pty', 'isolated'], ['pty', 'adopt'], ['pty', 'config-adopt']] as const) {
 it.skipIf(backendType === 'tmux' && !probeTmuxFunctional().ok)(`validates real ${backendType} worker profile launch: ${mode}`, async () => {
   const dir = mkdtempSync(join('/tmp', 'worker-profile-'));
   const data = join(dir, 'data'); const home = join(dir, 'codex');
@@ -45,17 +45,18 @@ setInterval(() => {}, 1000);
   try {
     child.send!({ type: 'init', sessionId, chatId: 'oc_profile', rootMessageId: 'om_profile', workingDir: data,
       cliId: 'codex', cliRuntime: { id: 'fixture', displayName: 'Fixture', source: 'configured', executable: binary, update: { provider: 'none' } }, cliPathOverride: binary,
-      ...((mode === 'config-dir' || mode === 'config-rpc') ? { cliConfigDir: home } : { codexProfile: 'selected', codexProfileHome: home }), backendType, launchShell: '/bin/bash', codexRpcInput: mode === 'rpc' || mode === 'config-rpc',
+      ...((mode === 'config-dir' || mode === 'config-rpc' || mode === 'config-adopt') ? { cliConfigDir: home } : { codexProfile: 'selected', codexProfileHome: home }), backendType, launchShell: '/bin/bash', codexRpcInput: mode === 'rpc' || mode === 'config-rpc',
       ...(mode === 'config-profile' ? { cliConfigDir: home } : {}),
       ...(mode === 'isolated' ? { codexAuthSync: 'isolated' as const } : {}),
-      ...(mode === 'adopt' ? { adoptMode: true } : {}),
+      ...((mode === 'adopt' || mode === 'config-adopt') ? { adoptMode: true } : {}),
       model: 'explicit-model', prompt: mode === 'config-rpc' ? 'test the configured home' : '', larkAppId: 'profile_test', larkAppSecret: 'test', apiOnly: true,
     } satisfies DaemonToWorker);
     const deadline = Date.now() + 20000;
     while (!existsSync(report) && child.exitCode === null && Date.now() < deadline) await new Promise(r => setTimeout(r, 50));
     if (mode !== 'valid' && mode !== 'config-dir' && mode !== 'config-profile' && mode !== 'config-rpc') {
       expect(existsSync(report)).toBe(false);
-      expect(logs).toMatch(/not_found|unsupported_launch|not supported by the RPC|unsupported for adopted/);
+      if (mode === 'config-adopt') expect(logs).toContain('Codex cliConfigDir requires managed local');
+      else expect(logs).toMatch(/not_found|unsupported_launch|not supported by the RPC|unsupported for adopted/);
       return;
     }
     if (backendType === 'tmux' && !existsSync(report)) {
