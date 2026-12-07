@@ -35,6 +35,9 @@ import { setActiveSessionsRegistry, stampIdleSinceAt } from '../src/core/worker-
 import {
   __testOnly_autoCompactSnapshot as autoCompactSnapshot,
   __testOnly_deliverPassthroughToExistingSession as deliverPassthrough,
+  __testOnly_activeSessions,
+  __testOnly_executeThreadSlash,
+  type ThreadSlashContext,
 } from '../src/daemon.js';
 import * as sessionStore from '../src/services/session-store.js';
 import { contextPercentUsed } from '../src/im/lark/md-card.js';
@@ -690,5 +693,107 @@ describe('unattendedRawInputRefusal for framed runners vs TUI CLIs', () => {
       inputPending: false,
       runnerFramedInput: false,
     })).toBe('no_screen_evidence');
+  });
+});
+
+describe('executeThreadSlash chat /compact guard wiring', () => {
+  beforeEach(() => {
+    vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => undefined as any);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    __testOnly_activeSessions.clear();
+    setActiveSessionsRegistry(new Map());
+    __testOnly_resetBotRegistry();
+  });
+
+  function threadSlashContext(messageId: string): ThreadSlashContext {
+    return {
+      ctx: {
+        chatId: 'oc_qoder_compact',
+        messageId,
+        chatType: 'group',
+        scope: 'thread',
+        anchor: 'om_root_qoder',
+        larkAppId: APP_ID,
+      } as ThreadSlashContext['ctx'],
+      data: {
+        sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
+        message: {
+          message_id: messageId,
+          chat_id: 'oc_qoder_compact',
+          chat_type: 'group',
+          message_type: 'text',
+          content: JSON.stringify({ text: '/compact' }),
+        },
+      },
+      larkAppId: APP_ID,
+      scope: 'thread',
+      anchor: 'om_root_qoder',
+      replyRootId: 'om_root_qoder',
+      parsed: { messageId, content: '/compact', senderId: 'ou_owner', mentions: [] } as ThreadSlashContext['parsed'],
+      resources: [],
+      cmdContent: '/compact',
+      routingChatId: 'oc_qoder_compact',
+      chatType: 'group',
+      chatId: 'oc_qoder_compact',
+      senderOpenId: 'ou_owner',
+      senderUnionId: undefined,
+      teamTrustUnionId: undefined,
+      teamTrustAppId: undefined,
+      isBotSenderType: false,
+      isForeignBotSender: false,
+      substituteTrigger: undefined,
+      getThreadSender: async () => ({ openId: 'ou_owner', type: 'user' as const }),
+    };
+  }
+
+  function registerDaemonSession(ds: DaemonSession): void {
+    __testOnly_activeSessions.set(sessionKey('om_root_qoder', APP_ID), ds);
+  }
+
+  it('replies compact_busy and delivers nothing when cliReady is false', async () => {
+    const { replySpy } = setupBot({ cliId: 'qodercli' });
+    const ds = makeLiveSession('qodercli', { cliReady: false });
+    registerDaemonSession(ds);
+
+    const handled = await __testOnly_executeThreadSlash(threadSlashContext('om_chat_compact_busy1'));
+
+    expect(handled).toBe(true);
+    expect(ds.worker!.send).not.toHaveBeenCalled();
+    // The guard must surface the same busy copy as the compact card button
+    // (English fixture locale here; accept the Chinese source copy too).
+    expect(JSON.stringify(replySpy.mock.calls)).toMatch(/still processing work|会话仍在处理任务/);
+  });
+
+  it('replies compact_busy and delivers nothing when the live screen is working', async () => {
+    const { replySpy } = setupBot({ cliId: 'qodercli' });
+    const ds = makeLiveSession('qodercli', { cliReady: true, lastScreenStatus: 'working' });
+    registerDaemonSession(ds);
+
+    const handled = await __testOnly_executeThreadSlash(threadSlashContext('om_chat_compact_busy2'));
+
+    expect(handled).toBe(true);
+    expect(ds.worker!.send).not.toHaveBeenCalled();
+    expect(JSON.stringify(replySpy.mock.calls)).toMatch(/still processing work|会话仍在处理任务/);
+  });
+
+  it('routes an idle ready qoder session through the real thread entry and fences cliReady', async () => {
+    setupBot({ cliId: 'qodercli' });
+    const ds = makeLiveSession('qodercli', { cliReady: true, lastScreenStatus: 'idle' });
+    registerDaemonSession(ds);
+
+    const handled = await __testOnly_executeThreadSlash(threadSlashContext('om_chat_compact_idle'));
+
+    expect(handled).toBe(true);
+    expect(ds.cliReady).toBe(false);
+    expect(ds.worker!.send).toHaveBeenCalledTimes(1);
+    const payload = (ds.worker!.send as ReturnType<typeof vi.fn>).mock.calls[0]![0] as {
+      type: string; content: string; turnId?: string;
+    };
+    expect(payload).toMatchObject({ type: 'raw_input', content: '/compact', turnId: 'om_chat_compact_idle' });
+    expect(payload.content).not.toContain('<sender>');
+    expect(payload.content).not.toContain('<user_message>');
   });
 });
