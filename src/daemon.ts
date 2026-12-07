@@ -7970,6 +7970,9 @@ function beginNewTurn(ds: DaemonSession, title: string, turnId: string, opts: { 
       ds.keysPanelOpen === true,
       undefined,
       resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+      undefined,
+      undefined,
+      getBot(ds.larkAppId).config,
     );
     scheduleCardPatch(ds, frozenCard);
 

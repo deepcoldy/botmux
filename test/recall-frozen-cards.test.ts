@@ -568,6 +568,14 @@ describe('restoreUsageLimitRuntimeState', () => {
       undefined,
       // 29th arg: shared More-Actions panel pin state — no pin persisted in this fixture.
       false,
+      // 30th arg: live bot config threaded for the reply-footer effort-source
+      // display preference (replyFooterEffortSource defaults to on; the config
+      // object is the same mock bot config installed above).
+      {
+        larkAppId: APP_ID,
+        cliId: 'claude-code',
+        ...(configured === undefined ? {} : { streamingCardFoldedLayout: configured }),
+      },
     );
     expect(updateMessageMock).toHaveBeenCalledWith(APP_ID, 'om_live_limit', '{}');
   });

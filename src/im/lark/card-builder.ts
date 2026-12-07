@@ -26,6 +26,7 @@ import {
 import { t, type Locale } from '../../i18n/index.js';
 import { formatClockTime } from '../../utils/clock-time.js';
 import { cardModelFallbackNotice, cardUsageFooterSegment, cardUsageRuntimeSegment, contextOverCompactThreshold, type CardUsageSnapshot } from './md-card.js';
+import { resolveReplyFooterPolicy, type ReplyFooterPreferences } from '../../services/reply-footer.js';
 import { readGlobalConfigBestEffort } from '../../global-config.js';
 import type { ConfigCardData } from '../../services/bot-config-store.js';
 import { isLocalCliOpenEnabled } from '../../services/local-cli-opener.js';
@@ -1302,7 +1303,7 @@ const MODEL_FALLBACK_NOTICE_TEXT_SIZE = 'x-small';
 
 function pushStreamBody(
   elements: any[],
-  opts: { status: StreamStatus; usageLimit?: CliUsageLimitState; displayMode: DisplayMode; imageKey?: string; cliName: string; locale?: Locale; usage?: CardUsageSnapshot; screenshotUnavailable?: boolean; activity?: boolean | StreamCardLabel },
+  opts: { status: StreamStatus; usageLimit?: CliUsageLimitState; displayMode: DisplayMode; imageKey?: string; cliName: string; locale?: Locale; usage?: CardUsageSnapshot; screenshotUnavailable?: boolean; activity?: boolean | StreamCardLabel; footerPreferences?: ReplyFooterPreferences },
 ): void {
   const { status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable } = opts;
   const activity = opts.activity;
@@ -1376,7 +1377,7 @@ function pushStreamBody(
   const usageSeg = usage
     ? cardUsageFooterSegment(usage, locale, 'streaming', { compactHintThreshold: contextCompactThreshold() })
     : null;
-  const runtimeSeg = usage ? cardUsageRuntimeSegment(usage, locale) : null;
+  const runtimeSeg = usage ? cardUsageRuntimeSegment(usage, locale, { showEffortSource: resolveReplyFooterPolicy(opts.footerPreferences).effortSource }) : null;
   if (usageSeg || runtimeSeg) {
     // Usage metrics + runtime identity render as ONE single-line text run in a
     // single markdown element, joined by ` · ` — not a two-column split. This
@@ -1462,6 +1463,8 @@ export function buildStreamingCard(
   startupFailureReason?: string,
   /** Omitted for static/frozen cards that have no live owner to accept a pin. */
   moreActionsPinned?: boolean,
+  /** Display policy is kept separate from native usage facts. */
+  footerPreferences?: ReplyFooterPreferences,
 ): string {
   const effectiveCliId = cliId ?? 'claude-code';
   const cliName = runtimeDisplayName?.trim() || getCliDisplayName(effectiveCliId);
@@ -1481,7 +1484,7 @@ export function buildStreamingCard(
   if (startupFailureReason) elements.push({ tag: 'markdown', content: startupFailureReason });
 
   // ── Output body (shared with the private snapshot card) ──────────────────
-  pushStreamBody(elements, { status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable, activity: silentIdle });
+  pushStreamBody(elements, { status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable, activity: silentIdle, footerPreferences });
 
   // ── 上下文余量：**不再单独渲染一行** ────────────────────────────────────
   // 曾经这里 push 过一行 `📊 上下文 N%`，但卡片下方本来就有 usage footer

@@ -15691,17 +15691,20 @@ describe('PUT /api/bot-card-prefs — reply footer master and blocks', () => {
       handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
       const base = `http://127.0.0.1:${handle.port}`;
       const save = (body: unknown) => fetch(`${base}/api/bot-card-prefs`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-      const disabled = await save({ replyFooterEnabled: false, replyFooterUsage: false, showReplyTiming: true });
+      const disabled = await save({ replyFooterEnabled: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
       expect(disabled.status).toBe(200);
-      expect(await disabled.json()).toMatchObject({ ok: true, replyFooterEnabled: false, replyFooterModel: false, replyFooterUsage: false, showReplyTiming: true });
+      expect(await disabled.json()).toMatchObject({ ok: true, replyFooterEnabled: false, replyFooterModel: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
+      expect((await save({ replyFooterEffortSource: 'false' })).status).toBe(400);
       const invalid = await save({ replyFooterEnabled: 'true', replyFooterModel: true });
       expect(invalid.status).toBe(400);
       expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({ replyFooterEnabled: false, replyFooterModel: false });
       const enabled = await save({ replyFooterEnabled: true });
       expect(enabled.status).toBe(200);
       const readback = await (await fetch(`${base}/api/bot-default-oncall`)).json();
-      expect(readback).toMatchObject({ replyFooterModel: false, replyFooterUsage: false, showReplyTiming: true });
+      expect(readback).toMatchObject({ replyFooterModel: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
       expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({ replyFooterModel: false, replyFooterUsage: false, brandLabel: 'KEEP' });
+      expect((await save({ replyFooterEffortSource: true })).status).toBe(200);
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).not.toHaveProperty('replyFooterEffortSource');
     } finally {
       if (handle) await handle.close();
       handle = null;

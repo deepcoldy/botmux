@@ -8724,7 +8724,7 @@ export async function handleCommand(
           );
         }
         try {
-          await upsertForkPanelCard(ds, loc, { preferredReplyToMessageId: message.messageId });
+          await upsertForkPanelCard(ds, loc, { preferredReplyToMessageId: message.messageId, dmTopicRootId: invocationThreadRoot(deps) });
         } catch (err) {
           logger.warn(
             `[${logTag}] /fork --create panel refresh failed: `
@@ -8739,7 +8739,7 @@ export async function handleCommand(
           await replyNoSession(replyHere, loc, 'cmd.fork.no_session');
           break;
         }
-        await upsertForkPanelCard(ds, loc, { allowEmpty: true, preferredReplyToMessageId: message.messageId });
+        await upsertForkPanelCard(ds, loc, { allowEmpty: true, preferredReplyToMessageId: message.messageId, dmTopicRootId: invocationThreadRoot(deps) });
         break;
       }
 
@@ -10060,13 +10060,21 @@ export async function startForkSubtopicSession(
   }
 }
 
+function invocationThreadRoot(deps: CommandHandlerDeps): string | undefined {
+  return deps.invocationReplyTarget?.mode === 'thread' ? deps.invocationReplyTarget.rootMessageId : undefined;
+}
+
 /** Re-post the parent session's fork panel at the bottom of the topic. Reading
  *  each child row from the store keeps `/forklist` status current without
  *  coupling child lifecycle to its parent. */
 async function upsertForkPanelCard(
   parentDs: DaemonSession,
   loc: Locale,
-  opts?: { allowEmpty?: boolean; preferredReplyToMessageId?: string; sourceOptions?: OutboundMessageOptions },
+  opts?: {
+    allowEmpty?: boolean; preferredReplyToMessageId?: string; sourceOptions?: OutboundMessageOptions;
+    /** Flat DM only: root of the native DM topic the command was sent in. */
+    dmTopicRootId?: string;
+  },
 ): Promise<void> {
   const appId = parentDs.larkAppId;
   const chatId = parentDs.chatId;
@@ -10097,12 +10105,18 @@ async function upsertForkPanelCard(
   const rootId = parentDs.session.rootMessageId?.startsWith('oc_')
     ? undefined : parentDs.session.rootMessageId;
   // 扁平私聊（p2pMode=chat）的 /forklist：命令消息是 DM 顶层消息，对它
-  // reply_in_thread 会凭空开一个把面板装进去的新话题。父会话 root 又是
-  // chatId（oc_，无法 reply）。直接平坦发到 DM，与 /fork 成功时的面板同形。
+  // reply_in_thread 会凭空开一个把面板装进去的新话题。父会话 root 是 chatId
+  // （oc_，无法 reply），或这段 DM 的第一条消息（om_）——回复它同样会在那条
+  // 旧消息下开话题，把面板藏进去。顶层命令直接平坦发到 DM；在 DM 原生话题里
+  // 发的命令回到那个话题。
   const flatP2pParent = parentDs.chatType === 'p2p' && parentDs.scope === 'chat';
   const replyTargets: string[] = [];
-  if (!flatP2pParent && opts?.preferredReplyToMessageId) replyTargets.push(opts?.preferredReplyToMessageId);
-  if (rootId && rootId !== opts?.preferredReplyToMessageId) replyTargets.push(rootId);
+  if (flatP2pParent) {
+    if (opts?.dmTopicRootId) replyTargets.push(opts.dmTopicRootId);
+  } else {
+    if (opts?.preferredReplyToMessageId) replyTargets.push(opts?.preferredReplyToMessageId);
+    if (rootId && rootId !== opts?.preferredReplyToMessageId) replyTargets.push(rootId);
+  }
   let cardId: string | undefined;
   for (const target of replyTargets) {
     try {
@@ -10119,7 +10133,7 @@ async function upsertForkPanelCard(
     }
   }
   if (!cardId) {
-    logger.warn('[fork-panel] all reply targets failed; falling back to a flat chat message');
+    if (replyTargets.length) logger.warn('[fork-panel] all reply targets failed; falling back to a flat chat message');
     try {
       cardId = sourceOptions
         ? await sendMessage(appId, chatId, cardBody, 'interactive', undefined, undefined, sourceOptions)
@@ -10127,7 +10141,7 @@ async function upsertForkPanelCard(
     } catch (sendErr) {
       if (stopOnFailure) throw sendErr;
       logger.warn(
-        `[fork-panel] failed to post panel card via both reply and flat send: `
+        `[fork-panel] failed to post panel card via ${replyTargets.length ? 'both reply and flat send' : 'flat send'}: `
         + `${sendErr instanceof Error ? sendErr.message : sendErr}`,
       );
     }

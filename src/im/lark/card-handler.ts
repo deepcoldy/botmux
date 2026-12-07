@@ -4882,6 +4882,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
           undefined,
           clickedCardMoreActionsPinned(ds, cardMessageId),
+          getBot(ds.larkAppId).config,
         );
         scheduleCardPatch(ds, cardJson);
       }
@@ -5667,6 +5668,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           // not ds.streamCardId: omit the pin control (the helper also covers
           // the nonce-mismatch frozen case via the message identity check).
           clickedCardMoreActionsPinned(ds, cardMessageId),
+          getBot(ds.larkAppId).config,
         );
         return { cardJson, unavailable };
       };
@@ -5942,6 +5944,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
           undefined,
           clickedCardMoreActionsPinned(ds, cardMessageId),
+          getBot(ds.larkAppId).config,
         );
         if (cardMessageId && cardMessageId !== ds.streamCardId) {
           updateMessage(ds.larkAppId, cardMessageId, cardJson).catch(err =>
@@ -6060,6 +6063,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
           undefined,
           clickedCardMoreActionsPinned(ds, cardMessageId),
+          getBot(ds.larkAppId).config,
         );
         return {
           toast: { type: 'success', content: t('card.action.stop_sent', { cliName: sessionCliDisplayName(ds) }, locDs) },
@@ -6495,6 +6499,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
           undefined,
           clickedCardMoreActionsPinned(ds, cardMessageId),
+          getBot(ds.larkAppId).config,
         );
         try { return JSON.parse(cardJson); } catch { /* fall through */ }
       }

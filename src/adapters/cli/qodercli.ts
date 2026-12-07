@@ -1,5 +1,5 @@
-import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { lstatSync, mkdirSync } from 'node:fs';
+import { isAbsolute, join, resolve } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { capabilitySlugs, detectModelsViaExec, type DebugModelCapabilities } from './model-catalog-json.js';
 import { resolveCommandEntry } from './registry.js';
@@ -15,9 +15,13 @@ import {
   buildQoderModelCapabilities,
   findQoderBuiltinModel,
   parseQoderListModelsOutput,
-  qoderConfigDir,
   type QoderAcpModelInfo,
 } from '../../services/qoder-models.js';
+import {
+  canonicalizeDeepestExistingPath,
+  canonicalizeParentPreservingLeaf,
+  qoderConfigDir,
+} from '../../services/qoder-paths.js';
 import {
   discoverQoderSessions,
   isValidQoderSessionId,
@@ -28,37 +32,11 @@ import type { CliAdapter, CliModelDetectionOptions } from './types.js';
 
 const DEFAULT_QODER_FORK_TIMEOUT_MS = 15_000;
 
-// qoderConfigDir 的唯一实现保留在 services/qoder-models.ts（#4358 的纯目录拆分
-// 同时让 Dashboard 浏览器 bundle 不接触 node 内置模块）；这里 re-export 以保持
-// test/qodercli-adapter.test.ts 等既有 `from './qodercli.js'` 导入路径。
+// qoderConfigDir 的唯一实现保留在纯叶子模块 services/qoder-paths.ts（同时让
+// Dashboard 浏览器 bundle 通过 services/qoder-model-catalog.ts 不接触 node
+// 内置模块）；这里 re-export 以保持 test/qodercli-adapter.test.ts 等既有
+// `from './qodercli.js'` 导入路径。
 export { qoderConfigDir };
-
-function canonicalizePath(path: string): string {
-  const abs = resolve(path);
-  const tail: string[] = [];
-  let cursor = abs;
-  while (true) {
-    try {
-      const real = realpathSync(cursor);
-      return tail.length ? join(real, ...tail.reverse()) : real;
-    } catch {
-      const parent = dirname(cursor);
-      if (parent === cursor) return abs;
-      tail.push(basename(cursor));
-      cursor = parent;
-    }
-  }
-}
-
-/** Canonicalize only the parent of `<QODER_CONFIG_DIR>`, preserving the leaf
- *  component so symlinked `$HOME` hosts resolve cleanly without dereferencing
- *  a symlinked config directory itself. */
-function canonicalizeConfigDir(path: string): string {
-  const abs = resolve(path);
-  const parent = dirname(abs);
-  if (parent === abs) return abs;
-  return join(canonicalizePath(parent), basename(abs));
-}
 
 function assertNotSymlinkConfigDir(dirPath: string): void {
   try {
@@ -92,7 +70,7 @@ export function buildQoderSpawnEnv(
 ): Record<string, string> {
   const nativeEnv = effectiveQoderEnv(env, envUnset, baseEnv);
   return {
-    QODER_CONFIG_DIR: canonicalizeConfigDir(qoderConfigDir(nativeEnv)),
+    QODER_CONFIG_DIR: canonicalizeParentPreservingLeaf(qoderConfigDir(nativeEnv)),
   };
 }
 
@@ -103,7 +81,7 @@ export function resolveQoderSkillsDir(
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): string {
   const nativeEnv = effectiveQoderEnv(env, envUnset, baseEnv);
-  return join(canonicalizePath(qoderConfigDir(nativeEnv)), 'skills');
+  return join(canonicalizeDeepestExistingPath(qoderConfigDir(nativeEnv)), 'skills');
 }
 
 export interface ForkQoderSessionOptions {
@@ -140,7 +118,7 @@ export async function forkQoderSession(
   }
   const nativeEnv = effectiveQoderEnv(opts.env, opts.envUnset);
   const explicitConfigDir = opts.configDir?.trim();
-  const resolvedConfigDir = canonicalizePath(
+  const resolvedConfigDir = canonicalizeDeepestExistingPath(
     explicitConfigDir
       ? qoderConfigDir({ ...nativeEnv, QODER_CONFIG_DIR: explicitConfigDir })
       : qoderConfigDir(nativeEnv),
@@ -182,7 +160,7 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
   const rawBin = pathOverride?.trim() || 'qodercli';
   let cachedBin: string | undefined;
   let configuredDataDir: string | undefined;
-  const activeDataDir = (): string => configuredDataDir ?? canonicalizeConfigDir(qoderConfigDir());
+  const activeDataDir = (): string => configuredDataDir ?? canonicalizeParentPreservingLeaf(qoderConfigDir());
   // Spawn/probe target must keep the lexical entry (symlink chain and argv[0]):
   // name-sensitive launchers (Volta shims, multi-hop bin/qodercli -> hop ->
   // dispatcher) key off the entry basename. resolveCommandReal would collapse
@@ -302,14 +280,14 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
       // Zero-injection preflight: fail closed if the resolved global skills
       // directory already contains botmux-* skills (review R2 fix boundary).
       if (promptInjection === 'none') {
-        assertNoGlobalBotmuxSkills(join(canonicalizePath(resolvedDir), 'skills'));
+        assertNoGlobalBotmuxSkills(join(canonicalizeDeepestExistingPath(resolvedDir), 'skills'));
       }
       mkdirSync(resolvedDir, { recursive: true });
       assertNotSymlinkConfigDir(resolvedDir);
       // Inside bwrap, authPaths are bound at their canonical realpath. Passing the
       // canonical parent + leaf ensures QODER_CONFIG_DIR resolves on symlinked homes
       // without following a symlinked config directory leaf.
-      configuredDataDir = canonicalizeConfigDir(resolvedDir);
+      configuredDataDir = canonicalizeParentPreservingLeaf(resolvedDir);
 
       const args = [
         runnerArgv0('qoder-runner', resolveRunnerPath('qoder-runner.js', {

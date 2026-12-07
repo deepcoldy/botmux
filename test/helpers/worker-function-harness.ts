@@ -114,6 +114,7 @@ import {
 } from '../../src/core/background-turn-authority.js';
 import { backgroundTaskSettledIds, eventTimeMs, isClaudeTurnDurationEvent } from '../../src/services/claude-transcript.js';
 import { BusyReadyDeferralTracker, BusyReadyLogThrottle } from '../../src/utils/busy-ready-deferral.js';
+import { hasAcceptedFrozenWriteEvidence, trackAcceptedPtyWrites } from '../../src/utils/input-write-evidence.js';
 import { ClaudePermissionNoticeTracker } from '../../src/services/claude-action-prompt.js';
 import {
   inspectAntigravityAccounts,
@@ -575,6 +576,11 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     }
     if (key === 'finalBridgeSendMarkerCoversOwnThread') return finalBridgeSendMarkerCoversOwnThread;
     if (key === 'isStructuredNoticeProtocolMessage') return isStructuredNoticeProtocolMessage;
+    // flushPending observes accepted PTY write bytes through this util; the
+    // AST-extracted function cannot see worker.ts's module import, so wire the
+    // real implementation for both the Node/vitest and Bun harness paths.
+    if (key === 'trackAcceptedPtyWrites') return trackAcceptedPtyWrites;
+    if (key === 'hasAcceptedFrozenWriteEvidence') return hasAcceptedFrozenWriteEvidence;
     if (key === 'decideFirstPromptTimeoutProgramStatus') return decideFirstPromptTimeoutProgramStatus;
     if (key === 'paneReplyDeliveryFromProcessTree') return paneReplyDeliveryFromProcessTree;
     if (key === 'REPLY_DELIVERY_ENV') return REPLY_DELIVERY_ENV;

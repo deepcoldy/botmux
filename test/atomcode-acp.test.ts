@@ -70,6 +70,7 @@ async function runSingleTurn(
     permission: opts.permission,
     idleTimeoutMs: 0,
     onSession: opts.onSession,
+    onStdinWrite: opts.onStdinWrite,
   });
   try {
     return await session.runTurn({
@@ -1451,5 +1452,255 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     });
     const res4 = await throwingWarnSession.runTurn({ content: 'turn-4', onUserInput: async () => ({}) }, new AbortController().signal);
     expect(res4.content).toContain('echo:turn-4');
+  });
+});
+
+describe('AtomcodeAcpSession atomic cancel stdin write', () => {
+  function parseNdjsonChunk(chunk: string): unknown[] {
+    expect(chunk.endsWith('\n')).toBe(true);
+    return chunk.slice(0, -1).split('\n').map(line => JSON.parse(line));
+  }
+
+  it('coalesces pending elicitation/create cancel response and session/cancel into a single stdin.write', async () => {
+    const f = createFixture();
+    const stdinWrites: string[] = [];
+    const session = new AtomcodeAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      permission: 'smart',
+      idleTimeoutMs: 30_000,
+      onStdinWrite: chunk => stdinWrites.push(chunk),
+    });
+    let waiting = false;
+    const controller = new AbortController();
+    const turn = session.runTurn({
+      content: 'ask-form',
+      onInteractionPending: w => { waiting = w; },
+      onUserInput: async (_method, _params, signal) => {
+        await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        return { action: 'cancel' };
+      },
+    }, controller.signal);
+
+    try {
+      await waitFor(() => waiting);
+      const writesBeforeAbort = stdinWrites.length;
+      controller.abort();
+      await expect(turn).rejects.toThrow(/aborted/);
+
+      const cancelWrites = stdinWrites.slice(writesBeforeAbort);
+      expect(cancelWrites).toHaveLength(1);
+      expect(parseNdjsonChunk(cancelWrites[0]!)).toEqual([
+        { jsonrpc: '2.0', id: 'form-1', result: { action: 'cancel' } },
+        { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'acp-fixture-session-1' } },
+      ]);
+
+      await waitFor(() =>
+        f.readLog().some(e => e.event === 'interaction_cancelled' && e.id === 'form-1')
+        && f.readLog().some(e => e.event === 'prompt_cancel_reply'),
+      );
+      expect(f.readLog().filter(e => e.event === 'cancel_received')).toHaveLength(1);
+      expect(f.readLog().filter(e => e.event === 'prompt_cancel_reply')).toHaveLength(1);
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('coalesces pending session/request_permission cancel response and session/cancel into a single stdin.write', async () => {
+    const f = createFixture();
+    const stdinWrites: string[] = [];
+    const session = new AtomcodeAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      permission: 'smart',
+      idleTimeoutMs: 30_000,
+      onStdinWrite: chunk => stdinWrites.push(chunk),
+    });
+    let waiting = false;
+    const controller = new AbortController();
+    const turn = session.runTurn({
+      content: 'ask-permission',
+      onInteractionPending: w => { waiting = w; },
+      onUserInput: async (_method, _params, signal) => {
+        await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        return { outcome: { outcome: 'cancelled' } };
+      },
+    }, controller.signal);
+
+    try {
+      await waitFor(() => waiting);
+      const writesBeforeAbort = stdinWrites.length;
+      controller.abort();
+      await expect(turn).rejects.toThrow(/aborted/);
+
+      const cancelWrites = stdinWrites.slice(writesBeforeAbort);
+      expect(cancelWrites).toHaveLength(1);
+      expect(parseNdjsonChunk(cancelWrites[0]!)).toEqual([
+        { jsonrpc: '2.0', id: 'perm-1', result: { outcome: { outcome: 'cancelled' } } },
+        { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'acp-fixture-session-1' } },
+      ]);
+
+      await waitFor(() =>
+        f.readLog().some(e => e.event === 'interaction_cancelled' && e.id === 'perm-1')
+        && f.readLog().some(e => e.event === 'prompt_cancel_reply'),
+      );
+      expect(f.readLog().filter(e => e.event === 'cancel_received')).toHaveLength(1);
+      expect(f.readLog().filter(e => e.event === 'prompt_cancel_reply')).toHaveLength(1);
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('coalesces multiple concurrent pending interactions and session/cancel into a single stdin.write', async () => {
+    const f = createFixture();
+    const stdinWrites: string[] = [];
+    const session = new AtomcodeAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      permission: 'smart',
+      idleTimeoutMs: 30_000,
+      onStdinWrite: chunk => stdinWrites.push(chunk),
+    });
+    const receivedMethods: string[] = [];
+    const controller = new AbortController();
+    const turn = session.runTurn({
+      content: 'ask-both',
+      onUserInput: async (method, _params, signal) => {
+        receivedMethods.push(method);
+        await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        return method === 'session/request_permission'
+          ? { outcome: { outcome: 'cancelled' } }
+          : { action: 'cancel' };
+      },
+    }, controller.signal);
+
+    try {
+      await waitFor(() => receivedMethods.length === 2);
+      const writesBeforeAbort = stdinWrites.length;
+      controller.abort();
+      await expect(turn).rejects.toThrow(/aborted/);
+
+      const cancelWrites = stdinWrites.slice(writesBeforeAbort);
+      expect(cancelWrites).toHaveLength(1);
+      expect(parseNdjsonChunk(cancelWrites[0]!)).toEqual([
+        { jsonrpc: '2.0', id: 'form-1', result: { action: 'cancel' } },
+        { jsonrpc: '2.0', id: 'perm-1', result: { outcome: { outcome: 'cancelled' } } },
+        { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'acp-fixture-session-1' } },
+      ]);
+
+      await waitFor(() =>
+        f.readLog().some(e => e.event === 'interaction_cancelled' && e.id === 'form-1')
+        && f.readLog().some(e => e.event === 'interaction_cancelled' && e.id === 'perm-1')
+        && f.readLog().some(e => e.event === 'prompt_cancel_reply'),
+      );
+      expect(f.readLog().filter(e => e.event === 'cancel_received')).toHaveLength(1);
+      expect(f.readLog().filter(e => e.event === 'prompt_cancel_reply')).toHaveLength(1);
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('writes a single session/cancel frame on abort when no interaction is pending', async () => {
+    const f = createFixture();
+    const stdinWrites: string[] = [];
+    const session = new AtomcodeAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      permission: 'full',
+      idleTimeoutMs: 30_000,
+      onStdinWrite: chunk => stdinWrites.push(chunk),
+    });
+    const controller = new AbortController();
+    const turn = session.runTurn({
+      content: 'hang',
+      onUserInput: async () => ({}),
+    }, controller.signal);
+
+    try {
+      await waitFor(() => f.readLog().some(e => e.message?.method === 'session/prompt'));
+      const writesBeforeAbort = stdinWrites.length;
+      controller.abort();
+      await expect(turn).rejects.toThrow(/aborted/);
+
+      const cancelWrites = stdinWrites.slice(writesBeforeAbort);
+      expect(cancelWrites).toHaveLength(1);
+      expect(parseNdjsonChunk(cancelWrites[0]!)).toEqual([
+        { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'acp-fixture-session-1' } },
+      ]);
+
+      await waitFor(() => f.readLog().some(e => e.event === 'prompt_cancel_reply'));
+      expect(f.readLog().filter(e => e.event === 'cancel_received')).toHaveLength(1);
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('handles already-closed child stdin and throwing onStdinWrite observer safely without uncaught errors', async () => {
+    // 1. Child closes its stdin pipe while staying alive -> abort rejects cleanly with no uncaught EPIPE.
+    const fClosed = createFixture();
+    const sClosed = new AtomcodeAcpSession({
+      executable: fClosed.bin,
+      cwd: fClosed.root,
+      env: fClosed.env,
+      permission: 'smart',
+      idleTimeoutMs: 30_000,
+    });
+    let waitingClosed = false;
+    const closedController = new AbortController();
+    const closedTurn = sClosed.runTurn({
+      content: 'ask-form-close-stdin',
+      onInteractionPending: w => { waitingClosed = w; },
+      onUserInput: async (_method, _params, signal) => {
+        await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        return { action: 'cancel' };
+      },
+    }, closedController.signal);
+
+    try {
+      await waitFor(() => waitingClosed && fClosed.readLog().some(e => e.event === 'stdin_closed'));
+      const tClosed = Date.now();
+      closedController.abort();
+      await expect(closedTurn).rejects.toThrow(/aborted|transport_closed/);
+      expect(Date.now() - tClosed).toBeLessThan(CANCEL_GRACE_TIMEOUT_MS + 3_000);
+    } finally {
+      await sClosed.close(false);
+    }
+
+    // 2. A throwing onStdinWrite observer stays strictly non-fatal during cooperative cancel.
+    const fThrow = createFixture();
+    const sThrow = new AtomcodeAcpSession({
+      executable: fThrow.bin,
+      cwd: fThrow.root,
+      env: fThrow.env,
+      permission: 'smart',
+      idleTimeoutMs: 30_000,
+      onStdinWrite: () => { throw new Error('stdin_observer_boom'); },
+    });
+    let waitingThrow = false;
+    const throwController = new AbortController();
+    const throwTurn = sThrow.runTurn({
+      content: 'ask-form',
+      onInteractionPending: w => { waitingThrow = w; },
+      onUserInput: async (_method, _params, signal) => {
+        await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        return { action: 'cancel' };
+      },
+    }, throwController.signal);
+
+    try {
+      await waitFor(() => waitingThrow);
+      throwController.abort();
+      await expect(throwTurn).rejects.toThrow(/aborted/);
+      await waitFor(() =>
+        fThrow.readLog().some(e => e.event === 'interaction_cancelled' && e.id === 'form-1')
+        && fThrow.readLog().some(e => e.event === 'prompt_cancel_reply'),
+      );
+    } finally {
+      await sThrow.close();
+    }
   });
 });

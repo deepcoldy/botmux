@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TurnReplyCardStore, type TurnReplyCardTransport } from '../src/services/turn-reply-card.js';
@@ -21,6 +21,7 @@ describe('message card examples in Bot Defaults', () => {
       ui.init();
       const root = createRoot(document.getElementById('root'));
       window.writes = [];
+      window.setLocale = locale => ui.setLocale(locale);
       window.render = bot => root.render(<CardBehaviorSection bot={{larkAppId:'cli_demo', ...bot}}
         putCardPref={async patch => { window.writes.push(patch); return {ok:true, status:200, body:{ok:true}}; }} />);
       window.renderPage = () => root.render(<BotDefaultsPage />);
@@ -32,16 +33,85 @@ describe('message card examples in Bot Defaults', () => {
   });
   afterAll(async () => { await browser?.close(); });
 
-  async function open(locale: 'zh' | 'en' = 'en'): Promise<Page> {
-    const page = await browser.newPage({ locale: locale === 'zh' ? 'zh-CN' : 'en-US', viewport: { width: 1080, height: 820 } });
+  async function open(locale: 'zh' | 'en' = 'en', touch = false): Promise<Page> {
+    const page = await browser.newPage({ locale: locale === 'zh' ? 'zh-CN' : 'en-US', hasTouch: touch, isMobile: touch,
+      viewport: touch ? { width: 390, height: 844 } : { width: 1080, height: 820 } });
     await page.route('http://cards.test/', route => route.fulfill({ contentType: 'text/html',
-      body: '<html lang="en"><main id="root" class="bot-defaults-page"></main></html>' }));
+      body: '<html lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><main id="root" class="bot-defaults-page"></main></body></html>' }));
     await page.goto('http://cards.test/');
     // 非文本断言：style.css 仅作为真实样式表注入 Chromium 夹具，本测试不断言其源码文本；窄屏不溢出、元素显隐与计数均由 Playwright 行为断言。
     await page.addStyleTag({ content: readFileSync('src/dashboard/web/style.css', 'utf8') });
     await page.addScriptTag({ content: script });
     return page;
   }
+
+  it.each(['zh', 'en'] as const)('shows reasoning effort examples only in help and saves the independent switch (%s)', async locale => {
+    const page = await open(locale);
+    try {
+      await page.evaluate(locale => { (window as any).setLocale(locale); (window as any).render({ cliId: 'codex' }); }, locale);
+      const group = page.locator('[data-reply-footer-group]');
+      const toggle = page.locator('[data-action="toggle-replyFooterEffortSource"]');
+      const tip = toggle.locator('..').locator('.ui-info-tip[tabindex="0"]');
+      const popup = page.locator('.ui-info-pop');
+      await expect.poll(() => toggle.isChecked()).toBe(true);
+      expect(await group.innerText()).not.toContain('GPT-6.1-Sol');
+      await tip.hover();
+      await expect.poll(() => popup.isVisible()).toBe(true);
+      expect((await popup.innerText()).match(/GPT-6\.1-Sol/g)).toHaveLength(2);
+      expect(await popup.innerText()).toContain('/ ');
+      if (process.env.BOTMUX_TEST_ARTIFACT_DIR && locale === 'zh') {
+        mkdirSync(process.env.BOTMUX_TEST_ARTIFACT_DIR, { recursive: true });
+        await popup.screenshot({ path: join(process.env.BOTMUX_TEST_ARTIFACT_DIR, 'effort-source-help.png') });
+      }
+      await page.mouse.move(1070, 10);
+      await tip.focus();
+      await page.keyboard.press('Escape');
+      await expect.poll(() => popup.isVisible()).toBe(false);
+      await page.keyboard.press('Enter');
+      await expect.poll(() => popup.isVisible()).toBe(true);
+      expect(await toggle.isChecked()).toBe(true);
+      await page.keyboard.press('Escape');
+      await expect.poll(() => popup.isVisible()).toBe(false);
+      if (process.env.BOTMUX_TEST_ARTIFACT_DIR && locale === 'zh') {
+        await group.screenshot({ path: join(process.env.BOTMUX_TEST_ARTIFACT_DIR, 'effort-source-on.png') });
+      }
+      await toggle.locator('..').locator('.switch').click();
+      await expect.poll(() => toggle.isChecked()).toBe(false);
+      await expect.poll(() => page.evaluate(() => (window as any).writes.at(-1))).toEqual({ replyFooterEffortSource: false });
+      expect(await group.innerText()).not.toContain('GPT-6.1-Sol');
+      if (process.env.BOTMUX_TEST_ARTIFACT_DIR && locale === 'zh') {
+        await group.screenshot({ path: join(process.env.BOTMUX_TEST_ARTIFACT_DIR, 'effort-source-off.png') });
+      }
+      await page.setViewportSize({ width: 390, height: 844 });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      await page.evaluate(() => (window as any).render({ cliId: 'codex', replyFooterEffortSource: false, replyFooterModel: false }));
+      expect(await group.innerText()).not.toContain('GPT-6.1-Sol');
+      expect(await toggle.isChecked()).toBe(false);
+    } finally { await page.close(); }
+  });
+
+  it('opens reasoning effort help by touch without changing the switch', async () => {
+    const page = await open('zh', true);
+    try {
+      await page.evaluate(() => { (window as any).setLocale('zh'); (window as any).render({ cliId: 'codex' }); });
+      const toggle = page.locator('[data-action="toggle-replyFooterEffortSource"]');
+      const tip = toggle.locator('..').locator('.ui-info-tip[tabindex="0"]');
+      const popup = page.locator('.ui-info-pop');
+      await tip.tap();
+      await expect.poll(() => popup.isVisible()).toBe(true);
+      expect(await toggle.isChecked()).toBe(true);
+      expect((await popup.innerText()).match(/GPT-6\.1-Sol/g)).toHaveLength(2);
+      expect(await page.evaluate(() => innerWidth)).toBe(390);
+      expect(await popup.evaluate(el => {
+        const rect = el.getBoundingClientRect();
+        return rect.left >= 0 && rect.right <= innerWidth && el.scrollWidth <= el.clientWidth;
+      })).toBe(true);
+      if (process.env.BOTMUX_TEST_ARTIFACT_DIR) {
+        mkdirSync(process.env.BOTMUX_TEST_ARTIFACT_DIR, { recursive: true });
+        await popup.screenshot({ path: join(process.env.BOTMUX_TEST_ARTIFACT_DIR, 'effort-source-help-mobile.png') });
+      }
+    } finally { await page.close(); }
+  });
 
   it.each(['success', 'lost-response'] as const)('%s privacy save keeps an unsaved signature without reloading the editor', async outcome => {
     const page = await open();
