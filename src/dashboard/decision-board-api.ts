@@ -290,11 +290,15 @@ export async function handleDecisionBoardApi(
   mm = /^\/items\/(\d{1,9})\/close-in-chat$/.exec(rest);
   if (method === 'POST' && mm) {
     const body = await readBody(JSON_BODY_MAX_BYTES);
-    if (!body || body.confirmed !== true || !Number.isSafeInteger(body.baseRev)) {
+    if (!body || body.confirmed !== true || !Number.isSafeInteger(body.baseRev)
+      || (body.reason !== undefined && (typeof body.reason !== 'string' || body.reason.trim().length > 200))
+      || (body.closeChildren !== undefined && typeof body.closeChildren !== 'boolean')) {
       json(res, 400, { ok: false, error: 'bad_request' }); return true;
     }
     await post(`${PREFIX}/items/${mm[1]}/close-in-chat`, {
       confirmed: true, baseRev: body.baseRev, submitter: decisionBoardSubmitter(deps.identity),
+      ...(typeof body.reason === 'string' ? { reason: body.reason } : {}),
+      ...(typeof body.closeChildren === 'boolean' ? { closeChildren: body.closeChildren } : {}),
     });
     return true;
   }

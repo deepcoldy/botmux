@@ -2895,6 +2895,8 @@ export const messages: Record<string, string> = {
   'settings.openTerminalInFeishuHelp': '终端链接默认在飞书 webview 打开。',
   'settings.taskProgressInCard': '卡片内展示任务与子会话进度',
   'settings.taskProgressInCardHelp': '默认关闭。旁路读取 CLI 步骤计划与关联子话题/子会话进度，嵌入流式卡与统一回复卡。',
+  'settings.botToBotSerialInput': 'Bot 间消息串行排队',
+  'settings.botToBotSerialInputHelp': '默认开启。开启后，其他 Bot 发来的消息（无论是否同机）会在本 Bot 当前回合结束后再输入，避免中途打断正在执行的任务，只有正文首行显式带 @steer 才插入；关闭后，其他 Bot 的消息与真人一样，在支持忙时输入的 CLI（如 Claude Code、Codex、Codex App、Remote Runner）上可直接插入当前回合。实时生效，无需重启。',
   'settings.enableLocalCliOpen': '启用本机 CLI 直开',
   'settings.enableLocalCliOpenHelp': '默认关闭，仅 macOS daemon 可用。附加模式支持当前 tmux / Herdr / ZMX 会话并进入同一个 CLI；ZMX 本地 attach 使用原生终端，飞书侧仍为纯文本流。resume 模式会另起 CLI resume 进程，可能使飞书侧不再跟随该会话。',
   'settings.localCliOpenMode': '本机 CLI 打开模式',
@@ -3079,6 +3081,11 @@ export const messages: Record<string, string> = {
 
   // Scheduler announcements
   'decisionBoard.batch_banner': '📥 决策看板：收到 {count} 项决定（批次 #{id}），管家开始处理',
+  'decisionBoard.steps.progress': '步骤 {done}/{total}',
+  'decisionBoard.steps.current': '{summary} · 当前：{label}',
+  'decisionBoard.steps.currentBlocked': '{summary} · 当前阻塞：{label}',
+  'decisionBoard.steps.allDone': '{summary} · 全部完成',
+  'decisionBoard.steps.allFinished': '{summary} · 全部结束',
   'scheduler.task_started': '🕐 定时任务「{name}」开始执行',
   'scheduler.task_triggered_target_chat': '🕐 定时任务「{name}」已在目标群聊触发\n打开目标群聊：{link}',
   'scheduler.task_triggered_target_thread': '🕐 定时任务「{name}」已在目标话题触发\n打开目标话题：{link}',

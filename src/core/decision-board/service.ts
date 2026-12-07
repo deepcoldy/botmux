@@ -111,9 +111,15 @@ import {
   type BoardLink,
   type BoardOption,
   type BoardState,
+  type BoardStep,
+  type BoardStepUpdate,
   type BoardUnlink,
   type BoardView,
   type StewardConfig,
+  normalizeBoardSteps,
+  parseBoardStepSpec,
+  parseBoardStepUpdateSpec,
+  summarizeBoardSteps,
 } from './model.js';
 
 export interface DecisionBoardServiceDeps {
@@ -247,6 +253,14 @@ export interface BoardCliRequest {
   parent?: unknown;
   /** `--waiting-on "<在等谁>" | none` */
   waitingOn?: unknown;
+  /** `--step` 原始 spec 数组。 */
+  steps?: unknown;
+  /** `--steps-json` 原始 JSON 文本。 */
+  stepsJson?: unknown;
+  /** `--step-status` 原始 spec 数组，仅 set。 */
+  stepUpdates?: unknown;
+  /** `--clear-steps`，仅 set。 */
+  clearSteps?: unknown;
 }
 
 /** 建项缺群时的报错：写清楚群 / 话题与无群原因三种写法（管家照着改命令即可）。 */
@@ -542,6 +556,43 @@ export class DecisionBoardService {
       const value = req.waitingOn.trim();
       patch.waitingOn = !value || value.toLowerCase() === 'none' ? null : value;
     }
+    if (req.steps !== undefined && req.stepsJson !== undefined) {
+      throw new BoardError('invalid_steps', '--step 与 --steps-json 只能二选一');
+    }
+    if (req.steps !== undefined) {
+      if (!Array.isArray(req.steps)) throw new BoardError('invalid_steps', '--step 必须是字符串数组');
+      const steps: BoardStep[] = [];
+      for (const spec of req.steps) {
+        if (typeof spec !== 'string') throw new BoardError('invalid_steps', '--step 必须是字符串');
+        const parsed = parseBoardStepSpec(spec);
+        if (!parsed.ok) throw new BoardError('invalid_steps', parsed.error);
+        steps.push(parsed.value);
+      }
+      const normalized = normalizeBoardSteps(steps);
+      if (!normalized.ok) throw new BoardError('invalid_steps', normalized.error);
+      patch.steps = normalized.value;
+    }
+    if (req.stepsJson !== undefined) {
+      if (typeof req.stepsJson !== 'string') throw new BoardError('invalid_steps', '--steps-json 必须是 JSON 数组文本');
+      let raw: unknown;
+      try { raw = JSON.parse(req.stepsJson); } catch { throw new BoardError('invalid_steps', '--steps-json 不是合法 JSON'); }
+      if (!Array.isArray(raw)) throw new BoardError('invalid_steps', '--steps-json 必须是 JSON 数组');
+      const normalized = normalizeBoardSteps(raw);
+      if (!normalized.ok) throw new BoardError('invalid_steps', normalized.error);
+      patch.steps = normalized.value;
+    }
+    if (req.stepUpdates !== undefined) {
+      if (!Array.isArray(req.stepUpdates)) throw new BoardError('invalid_step_update', '--step-status 必须是字符串数组');
+      const updates: BoardStepUpdate[] = [];
+      for (const spec of req.stepUpdates) {
+        if (typeof spec !== 'string') throw new BoardError('invalid_step_update', '--step-status 必须是字符串');
+        const parsed = parseBoardStepUpdateSpec(spec);
+        if (!parsed.ok) throw new BoardError('invalid_step_update', parsed.error);
+        updates.push(parsed.value);
+      }
+      patch.stepUpdates = updates;
+    }
+    if (req.clearSteps === true) patch.steps = null;
     if (req.clearAsk === true) {
       patch.question = null;
       patch.options = [];
@@ -665,7 +716,9 @@ export class DecisionBoardService {
           pendingDecisions: i.pendingDecisions, updatedAt: i.updatedAt, lastActivityAt: i.lastActivityAt, ownActivityAt: i.ownActivityAt,
           ...(i.nextCheckAt !== undefined ? { nextCheckAt: i.nextCheckAt } : {}),
           ...(i.waitingOn ? { waitingOn: i.waitingOn } : {}),
+          ...(i.steps?.length ? { steps: i.steps } : {}),
           ...(i.parent ? { parentSeq: i.parent.seq } : {}), ...(i.childStats ? { childStats: i.childStats } : {}),
+          ...(i.children?.length ? { children: i.children } : {}),
           ...this.itemLinks(i.seq),
           ...this.chatState(i, i.links),
           ...(this.withVisibleHint(i).hint ? { hint: i.hint } : {}),
@@ -679,6 +732,7 @@ export class DecisionBoardService {
           item: this.itemOut(seq),
           ...(detail.parent ? { parent: detail.parent } : {}),
           ...(detail.children.length ? { children: detail.children, childStats: detail.childStats } : {}),
+          ...(detail.item.steps?.length ? { stepSummary: summarizeBoardSteps(detail.item.steps) } : {}),
           lastActivityAt: detail.lastActivityAt,
           links: this.renderLinks(detail.links, detail.item.primaryChat),
           // owner 没提交的草稿（收进历史留底的）不给管家看：草稿点提交才发给管家。
@@ -1007,10 +1061,13 @@ export class DecisionBoardService {
   }
 
   /** Owner-only UI action; never calls submit, submitCard, deliverBatch or deliver. */
-  closeInChat(seq: number, baseRev: number, actorRef: string) {
+  closeInChat(seq: number, baseRev: number, actorRef: string, options: { reason?: string; closeChildren?: boolean } = {}) {
     this.requireSteward();
-    const result = this.store().closeInChat(this.appId, seq, baseRev, actorRef, undefined, this.deps.locale());
-    this.syncCard(seq);
+    const result = this.store().closeInChat(this.appId, seq, baseRev, actorRef, undefined, this.deps.locale(), options);
+    // closedSeqs 只表示本次新写入；幂等重试也要给上次没刷成功的子孙卡片一次定向对账机会。
+    const cardSeqs = result.closedSeqs.length ? result.closedSeqs
+      : result.duplicate && options.closeChildren ? this.store().subtreeSeqs(this.appId, seq) : [seq];
+    for (const cardSeq of cardSeqs) this.syncCard(cardSeq);
     return result;
   }
 
@@ -1205,6 +1262,7 @@ export class DecisionBoardService {
       rev: item.rev,
       ...(item.parentSeq !== undefined ? { parentSeq: item.parentSeq } : {}),
       ...(item.waitingOn ? { waitingOn: item.waitingOn } : {}),
+      ...(item.steps?.length ? { steps: item.steps } : {}),
       ...(primary ? { primaryChatId: primary.ref } : {}),
       links: rendered.map(l => ({ kind: l.kind, ref: l.ref, text: l.text, ...(l.url ? { url: l.url } : {}), ...(l.primary ? { primary: true as const } : {}) })),
       createdAt: item.createdAt,
