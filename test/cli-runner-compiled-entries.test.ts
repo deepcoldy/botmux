@@ -50,6 +50,7 @@ import { createMiraAdapter } from '../src/adapters/cli/mira.js';
 import { createMinimaxAdapter } from '../src/adapters/cli/minimax.js';
 import { createAntigravityAcpAdapter } from '../src/adapters/cli/antigravity-acp.js';
 import { createMirAdapter } from '../src/adapters/cli/mir.js';
+import { createFreeLoopAdapter } from '../src/adapters/cli/freeloop.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const REAL_ARGV1 = process.argv[1];
@@ -64,6 +65,7 @@ const ADAPTERS: ReadonlyArray<{ id: string; entry: BotmuxEntry; make: () => { bu
   { id: 'mira', entry: 'mira-runner', make: () => createMiraAdapter() as never },
   { id: 'minimax', entry: 'minimax-runner', make: () => createMinimaxAdapter('/bin/true') as never },
   { id: 'antigravity-acp', entry: 'antigravity-runner', make: () => createAntigravityAcpAdapter('/bin/true') as never },
+  { id: 'freeloop', entry: 'freeloop-runner', make: () => createFreeLoopAdapter('/bin/true') as never },
   { id: 'mir', entry: 'mir-runner', make: () => createMirAdapter() as never },
 ];
 
@@ -106,7 +108,7 @@ describe('CLI-adapter runners — compiled binary form', () => {
     // fleet entries, whose launch path is resolveEntrySpawn, not this one.
     expect([...RUNNER_ENTRIES]).toEqual([
       'codex-app-runner', 'dsh-runner', 'mira-runner', 'mir-runner',
-      'minimax-runner', 'antigravity-runner', 'lark-tool-runner', 'cli-identity-runner',
+      'minimax-runner', 'antigravity-runner', 'freeloop-runner', 'lark-tool-runner', 'cli-identity-runner',
     ]);
   });
 });

@@ -80,6 +80,8 @@ describe('native skill discovery reaches every CLI that ships skills', () => {
       zcode: 'global',
       // Doubao CLI discovers user skills under ~/Doubao/skills.
       doubao: 'global',
+      // FreeLoop is driven via generic ACP v1 without a native global skills dir.
+      freeloop: 'none',
     };
     // Two-way key equality. `Record<CliId, …>` looks like tsc enforces
     // exhaustiveness, but this file lives in test/ and tsconfig only includes

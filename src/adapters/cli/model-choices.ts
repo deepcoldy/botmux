@@ -102,4 +102,6 @@ export const CLI_MODEL_CHOICES: Readonly<Record<CliId, readonly string[] | undef
   // Display names accepted by `doubao --model` (2.36). The live list is
   // account-dependent; detectModels() reads it from the CLI on demand.
   doubao: ['Auto', '豆包 2.1 Lite', '豆包 2.1 Pro', 'DeepSeek V4.1 Flash', 'GPT-6.1 Sol', '豆包 2.1 Turbo'],
+  // Local providers and models are discovered on demand via `freeloop providers --json`.
+  freeloop: ['auto'],
 };

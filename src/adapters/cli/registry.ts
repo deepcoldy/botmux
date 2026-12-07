@@ -42,6 +42,7 @@ import { createMinimaxAdapter } from './minimax.js';
 import { createRemoteRunnerAdapter } from './remote-runner.js';
 import { createZcodeAdapter } from './zcode.js';
 import { createDoubaoAdapter, doubaoBridgeSpec } from './doubao.js';
+import { createFreeLoopAdapter } from './freeloop.js';
 import { retiredCli, retiredCliNotice } from './retired-cli.js';
 
 /**
@@ -102,6 +103,8 @@ const RAW_CLI_EXECUTABLES: Readonly<Record<CliId, string | undefined>> = {
   zcode: 'zcode',
   // npm launcher (`scripts/run.cjs`) that execs the native runtime.
   doubao: 'doubao',
+  // FreeLoop — generic ACP v1 stdio server (`freeloop acp`), wrapped by freeloop-runner.
+  freeloop: 'freeloop',
 };
 
 /**
@@ -171,6 +174,7 @@ const CLI_SHORT_ALIASES: Readonly<Record<CliId, readonly string[]>> = {
   codem: [],
   zcode: [],
   doubao: [],
+  freeloop: [],
 };
 
 /** Every non-id name of each CLI: its program name, then its short aliases. */
@@ -473,6 +477,7 @@ export function createCliAdapterSync(id: CliId, pathOverride?: string, opts?: Cl
     case 'remote-runner': return createRemoteRunnerAdapter(pathOverride);
     case 'zcode': return createZcodeAdapter(pathOverride);
     case 'doubao': return createDoubaoAdapter(pathOverride);
+    case 'freeloop': return createFreeLoopAdapter(pathOverride);
     default:
       // A session persisted on a removed CLI (e.g. switched with `/cli gemini`)
       // fails with the migration notice, not a bare "unknown adapter".
