@@ -144,6 +144,37 @@ export function validateImprovementOutput(raw: string, targets: ImprovementTarge
   return edits;
 }
 
+export interface SensitiveTargetContentDetail {
+  targetId: string;
+  targetKind: ImprovementTarget['kind'];
+  targetLabel: string;
+  line: number;
+}
+
+export class SensitiveTargetContentError extends Error {
+  readonly detail: SensitiveTargetContentDetail;
+  constructor(detail: SensitiveTargetContentDetail) {
+    super('sensitive_target_content');
+    this.name = 'SensitiveTargetContentError';
+    this.detail = detail;
+  }
+}
+
+function improvementTargetLabel(target: ImprovementTarget): string {
+  if (target.kind === 'role' || !target.path) return target.id;
+  const parts = target.path.split(/[\\/]/).filter(Boolean);
+  return parts.length >= 2 ? `${parts.at(-2)}/${parts.at(-1)}` : target.path;
+}
+
+function firstDiffLine(before: string, after: string): number {
+  const len = Math.min(before.length, after.length);
+  let idx = 0;
+  while (idx < len && before.charCodeAt(idx) === after.charCodeAt(idx)) idx++;
+  let line = 1;
+  for (let i = 0; i < idx; i++) if (before.charCodeAt(i) === 10) line++;
+  return line;
+}
+
 const inputLimit = 160_000;
 const envelopeBytes = Buffer.byteLength('{"targets":[],"evidence":[]}');
 // Leave enough space for at least one of the collector's bounded evidence entries.
@@ -154,7 +185,19 @@ export function prepareImprovementTargets(targets: ImprovementTarget[]) {
   return targets.map(target => {
     const content = target.content.slice(skillBom(target).length);
     const normalized = safetyText(content);
-    if (scrubSecrets(normalized) !== normalized || scrubSecrets(content) !== content) throw new Error('sensitive_target_content');
+    const scrubbedNormalized = scrubSecrets(normalized);
+    const scrubbedContent = scrubSecrets(content);
+    if (scrubbedNormalized !== normalized || scrubbedContent !== content) {
+      const line = scrubbedContent !== content
+        ? firstDiffLine(content, scrubbedContent)
+        : firstDiffLine(normalized, scrubbedNormalized);
+      throw new SensitiveTargetContentError({
+        targetId: target.id,
+        targetKind: target.kind,
+        targetLabel: improvementTargetLabel(target),
+        line,
+      });
+    }
     if (seen.has(target.id)) throw new Error('duplicate_analyzer_target');
     seen.add(target.id);
     const json = JSON.stringify({ id: target.id, kind: target.kind, content, mode: target.mode });

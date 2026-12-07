@@ -64,4 +64,44 @@ describe('insight scrub', () => {
     expect(out.text).toContain('token=<redacted>');
     expect(out.text).not.toContain('topsecret');
   });
+
+  it('does not false-positive on words merely containing key/token as a substring', () => {
+    const clean = [
+      'search-psm-log --keyword <logid>',
+      'cmd --keywords foo --keyframe 10 --search-keyword bar',
+      'keypoint: check latency',
+      'keyword: timeout',
+      'tokenizer: cl100k_base',
+      'keyboard=us',
+      'monkey=banana',
+      'API_KEYWORD=abc',
+      'searchKeyword=xyz',
+    ].join('\n');
+    expect(scrubSecrets(clean)).toBe(clean);
+  });
+
+  it('still redacts camelCase, snake_case, kebab-case, and common compound secret identifiers', () => {
+    expect(scrubSecrets('apiKey=s3cr3t')).toBe('apiKey=<redacted>');
+    expect(scrubSecrets('apikey=s3cr3t')).toBe('apikey=<redacted>');
+    expect(scrubSecrets('accessToken: tok_123')).toBe('accessToken:<redacted>');
+    expect(scrubSecrets('larkAppSecret=shhh')).toBe('larkAppSecret=<redacted>');
+    expect(scrubSecrets('clientsecret: shhh')).toBe('clientsecret:<redacted>');
+    expect(scrubSecrets('dbPassword=pw123')).toBe('dbPassword=<redacted>');
+    expect(scrubSecrets('SSHKey=priv')).toBe('SSHKey=<redacted>');
+    expect(scrubSecrets('cmd --api-key VAL --apiKey VAL2 --apikey VAL3')).toBe('cmd --api-key <redacted> --apiKey <redacted> --apikey <redacted>');
+    expect(scrubSecrets('cmd --client-secret SEC --auth_token TOK')).toBe('cmd --client-secret <redacted> --auth_token <redacted>');
+  });
+
+  it('still scrubs an actual secret appearing right after a skipped non-secret identifier', () => {
+    expect(scrubSecrets('keyword: api_key=real_secret')).toBe('keyword: api_key=<redacted>');
+    expect(scrubSecrets('search --keyword --token real_token')).toBe('search --keyword --token <redacted>');
+  });
+
+  it('stays linear on repeated non-secret keyword assignments', () => {
+    const hostile = 'keyword: ok '.repeat(40_000);
+    const t0 = Date.now();
+    const out = scrubSecrets(hostile);
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(out).toBe(hostile);
+  });
 });

@@ -12,6 +12,31 @@
 
 const KEY = '(?:token|secret|key|password|passwd|pwd)';
 
+const SECRET_WORD_SEGMENTS = new Set([
+  'token', 'tokens', 'secret', 'secrets', 'key', 'keys',
+  'password', 'passwords', 'passwd', 'pwd',
+]);
+const SECRET_COMPOUND_SUFFIX = /(?:token|tokens|secret|secrets|password|passwords|passwd|apikey|appkey|authkey|accesskey|secretkey|privatekey|privkey|signingkey|masterkey|clientkey|sessionkey|encryptionkey|webhookkey|botkey|userkey)$/;
+
+/** Whether an identifier or CLI flag denotes a secret/credential field rather
+ *  than an unrelated word containing "key"/"token" as a substring (e.g.
+ *  `--keyword`, `keypoint`, `keyframe`, `keyboard`, `tokenizer`, `monkey`). */
+export function isSecretIdentifier(raw: string): boolean {
+  const stripped = raw.replace(/^-+/, '');
+  if (!stripped) return false;
+  const normalized = stripped
+    .replace(/([a-z])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .replace(/([A-Za-z])([0-9])/g, '$1_$2')
+    .replace(/([0-9])([A-Za-z])/g, '$1_$2');
+  for (const part of normalized.split(/[-_]+/)) {
+    const lower = part.toLowerCase();
+    if (!lower) continue;
+    if (SECRET_WORD_SEGMENTS.has(lower) || SECRET_COMPOUND_SUFFIX.test(lower)) return true;
+  }
+  return false;
+}
+
 /** Whole-token secret shapes that can be redacted wholesale (no key=value). */
 const DIRECT_SECRET_PATTERNS: RegExp[] = [
   /\bsk-[A-Za-z0-9_-]{6,}\b/g,
@@ -28,25 +53,43 @@ const DIRECT_SECRET_PATTERNS: RegExp[] = [
  *  unbounded greedy: it sits at the tail (nothing required after it), so it can't
  *  backtrack quadratically, and it MUST consume the whole secret to its delimiter
  *  — a bound there would redact only the first N chars and leak the tail. */
-const KEY_VALUE_SECRET_PATTERNS: RegExp[] = [
-  new RegExp(`\\b([A-Za-z0-9_-]{0,48}${KEY}[A-Za-z0-9_-]{0,48})\\s*(=|:)\\s*([^\\s&]+)`, 'gi'),
-  /\b(BOTMUX_[A-Z0-9_]{0,64}|LARK_APP_SECRET|OPENAI_API_KEY|ANTHROPIC_API_KEY)\s*(=|:)\s*([^\s&]+)/g,
-  new RegExp(`(--?[A-Za-z0-9_-]{0,48}${KEY}[A-Za-z0-9_-]{0,48})\\s+([^\\s]+)`, 'gi'),
-  /(https?:\/\/[^\s?]+)\?([^\s]+)/gi,
-];
+const KEY_ASSIGN_PATTERN = new RegExp(`\\b([A-Za-z0-9_-]{0,48}${KEY}[A-Za-z0-9_-]{0,48})\\s*(=|:)\\s*([^\\s&]+)`, 'gi');
+const EXPLICIT_ENV_PATTERN = /\b(BOTMUX_[A-Z0-9_]{0,64}|LARK_APP_SECRET|OPENAI_API_KEY|ANTHROPIC_API_KEY)\s*(=|:)\s*([^\s&]+)/g;
+const FLAG_VALUE_PATTERN = new RegExp(`(--?[A-Za-z0-9_-]{0,48}${KEY}[A-Za-z0-9_-]{0,48})\\s+([^\\s]+)`, 'gi');
+const URL_QUERY_PATTERN = /(https?:\/\/[^\s?]+)\?([^\s]+)/gi;
+
+function replaceBoundedKeyMatches(
+  text: string,
+  pattern: RegExp,
+  format: (ident: string, sepOrValue: string) => string,
+): string {
+  const re = new RegExp(pattern.source, pattern.flags);
+  let out = '';
+  let last = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const ident = match[1]!;
+    if (!isSecretIdentifier(ident)) {
+      // Advance only past the non-secret identifier so an actual secret sitting
+      // in the value slot (e.g. `keyword: api_key=secret`) is still scanned.
+      re.lastIndex = Math.max(match.index + ident.length, match.index + 1);
+      continue;
+    }
+    out += text.slice(last, match.index) + format(ident, match[2]!);
+    last = re.lastIndex;
+  }
+  return last === 0 ? text : out + text.slice(last);
+}
 
 /** Scrub known secret shapes. Linear in input length (bounded quantifiers).
  *  Callers should bound input length first (see safeScrubAndTruncate). */
 export function scrubSecrets(text: string): string {
   let out = text;
   for (const re of DIRECT_SECRET_PATTERNS) out = out.replace(re, '<redacted>');
-  for (const re of KEY_VALUE_SECRET_PATTERNS) {
-    out = out.replace(re, (_m, a: string, sepOrValue: string) => {
-      if (typeof a === 'string' && a.startsWith('http')) return `${a}?<redacted>`;
-      if (typeof a === 'string' && a.startsWith('-')) return `${a} <redacted>`;
-      return `${a}${sepOrValue}<redacted>`;
-    });
-  }
+  out = replaceBoundedKeyMatches(out, KEY_ASSIGN_PATTERN, (ident, sep) => `${ident}${sep}<redacted>`);
+  out = out.replace(EXPLICIT_ENV_PATTERN, (_m, a: string, sep: string) => `${a}${sep}<redacted>`);
+  out = replaceBoundedKeyMatches(out, FLAG_VALUE_PATTERN, ident => `${ident} <redacted>`);
+  out = out.replace(URL_QUERY_PATTERN, (_m, a: string) => `${a}?<redacted>`);
   return out;
 }
 
