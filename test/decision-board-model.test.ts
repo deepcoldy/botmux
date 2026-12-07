@@ -5,6 +5,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   cleanChatName,
+  applyBoardStepUpdates,
   BOARD_STATE_LABELS,
   formatBatchEntries,
   composeStewardGuide,
@@ -19,6 +20,9 @@ import {
   formatBoardTurnId,
   linkUrl,
   normalizeStewardConfig,
+  normalizeBoardSteps,
+  parseBoardStepSpec,
+  parseBoardStepUpdateSpec,
   parseBoardTurnId,
   parseItemRef,
   parseLinkSpec,
@@ -73,6 +77,43 @@ describe('CLI 参数解析', () => {
     expect(parseUnlinkSpec('pr=not-a-pr')).toEqual({ kind: 'pr', raw: 'not-a-pr' });
     expect(parseUnlinkSpec('jira=ABC-1')).toHaveProperty('error');
     expect(parseUnlinkSpec('chat=')).toHaveProperty('error');
+  });
+});
+
+describe('分步骤模型', () => {
+  it('校验并规整显式步骤，拒绝超数、非法状态、超长文案和不安全 / 重复 id', () => {
+    expect(normalizeBoardSteps(null)).toEqual({ ok: true, value: null });
+    expect(normalizeBoardSteps([])).toEqual({ ok: true, value: null });
+    expect(normalizeBoardSteps([{ id: ' implement ', label: ' 开发实现 ', status: 'active', note: ' 补测试 ' }]))
+      .toEqual({ ok: true, value: [{ id: 'implement', label: '开发实现', status: 'active', note: '补测试' }] });
+    expect(normalizeBoardSteps(Array.from({ length: 21 }, (_, i) => ({ label: `s${i}`, status: 'pending' })))).toHaveProperty('error');
+    expect(normalizeBoardSteps([{ label: 'x', status: 'unknown' }])).toHaveProperty('error');
+    expect(normalizeBoardSteps([{ label: ' ', status: 'pending' }])).toHaveProperty('error');
+    expect(normalizeBoardSteps([{ label: 'x'.repeat(81), status: 'pending' }])).toHaveProperty('error');
+    expect(normalizeBoardSteps([{ label: 'x', status: 'pending', note: 'n'.repeat(201) }])).toHaveProperty('error');
+    expect(normalizeBoardSteps([{ id: '../bad', label: 'x', status: 'pending' }])).toHaveProperty('error');
+    expect(normalizeBoardSteps([{ id: 'same', label: 'a', status: 'pending' }, { id: 'same', label: 'b', status: 'done' }])).toHaveProperty('error');
+  });
+
+  it('CLI step spec 缺省 pending，备注可含冒号；局部更新按 id、序号、精确标题并支持清备注', () => {
+    expect(parseBoardStepSpec('需求确认')).toEqual({ ok: true, value: { label: '需求确认', status: 'pending' } });
+    expect(parseBoardStepSpec('开发实现=active:接口: UI 联调')).toEqual({ ok: true, value: { label: '开发实现', status: 'active', note: '接口: UI 联调' } });
+    expect(parseBoardStepUpdateSpec('2=done:完成')).toEqual({ ok: true, value: { target: '2', status: 'done', note: '完成' } });
+    expect(parseBoardStepUpdateSpec('2=nope')).toHaveProperty('error');
+    const steps = [
+      { id: 'design', label: '设计', status: 'pending' as const, note: '旧备注' },
+      { label: '开发', status: 'pending' as const },
+      { label: '验收', status: 'pending' as const },
+    ];
+    const byId = applyBoardStepUpdates(steps, [{ target: 'design', status: 'done', note: null }]);
+    expect(byId.ok && byId.value[0]).toMatchObject({ id: 'design', status: 'done' });
+    expect(byId.ok && byId.value[0]).not.toHaveProperty('note');
+    const byOrdinal = applyBoardStepUpdates(steps, [{ target: '2', status: 'active', note: '实现中' }]);
+    expect(byOrdinal.ok && byOrdinal.value[1]).toMatchObject({ status: 'active', note: '实现中' });
+    const byLabel = applyBoardStepUpdates(steps, [{ target: '验收', status: 'blocked' }]);
+    expect(byLabel.ok && byLabel.value[2]).toMatchObject({ status: 'blocked' });
+    expect(applyBoardStepUpdates(steps, [{ target: '不存在', status: 'done' }])).toHaveProperty('error');
+    expect(applyBoardStepUpdates([{ label: '同名', status: 'pending' }, { label: '同名', status: 'pending' }], [{ target: '同名', status: 'done' }])).toHaveProperty('error');
   });
 });
 

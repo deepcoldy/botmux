@@ -7847,10 +7847,15 @@ decisionBoardRoute('POST', '/api/decision-board/items/:seq/close-in-chat', async
   const seq = decisionBoardSeq(params.seq);
   const body = await readJsonBody<Record<string, unknown>>(req, 4096).catch(() => undefined);
   const submitter = decisionBoardAuthor(body?.submitter);
-  if (seq === null || !submitter || body?.confirmed !== true || !Number.isSafeInteger(body.baseRev)) {
+  if (seq === null || !submitter || body?.confirmed !== true || !Number.isSafeInteger(body.baseRev)
+    || (body.reason !== undefined && (typeof body.reason !== 'string' || body.reason.trim().length > 200))
+    || (body.closeChildren !== undefined && typeof body.closeChildren !== 'boolean')) {
     return jsonRes(res, 400, { ok: false, error: 'bad_request' });
   }
-  const result = service.closeInChat(seq, body.baseRev as number, submitter);
+  const result = service.closeInChat(seq, body.baseRev as number, submitter, {
+    ...(typeof body.reason === 'string' ? { reason: body.reason } : {}),
+    ...(typeof body.closeChildren === 'boolean' ? { closeChildren: body.closeChildren } : {}),
+  });
   await service.cardsIdle();
   jsonRes(res, 200, { ok: true, ...result });
 });

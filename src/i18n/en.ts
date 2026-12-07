@@ -3075,6 +3075,11 @@ export const messages: Record<string, string> = {
 
   // Scheduler announcements
   'decisionBoard.batch_banner': '📥 Decision board: received {count} decision(s) (batch #{id}); the steward is on it',
+  'decisionBoard.steps.progress': 'Steps {done}/{total}',
+  'decisionBoard.steps.current': '{summary} · Current: {label}',
+  'decisionBoard.steps.currentBlocked': '{summary} · Blocked: {label}',
+  'decisionBoard.steps.allDone': '{summary} · All complete',
+  'decisionBoard.steps.allFinished': '{summary} · All finished',
   'scheduler.task_started': '🕐 Scheduled task “{name}” started',
   'scheduler.task_triggered_target_chat': '🕐 Scheduled task “{name}” triggered in the target chat\nOpen target chat: {link}',
   'scheduler.task_triggered_target_thread': '🕐 Scheduled task “{name}” triggered in the target topic\nOpen target topic: {link}',

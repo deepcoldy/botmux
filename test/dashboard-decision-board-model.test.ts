@@ -18,6 +18,8 @@ import {
   knownTaskHint,
   boardItemHash,
   boardRelativeTime,
+  boardStepSummaryText,
+  boardStepsView,
   boardSummaryHash,
   checkBoardImages,
   draftNeedsReview,
@@ -40,6 +42,7 @@ import {
   boardNeighbors,
   itemChatView,
   nonChatLinks,
+  openBoardChildCount,
   navListFrom,
   parseNavList,
   viewForItemState,
@@ -85,6 +88,46 @@ describe('decision board routes', () => {
       expect(findDashboardRoute(hash)?.id, hash).toBe('decision-board');
     }
     expect(findDashboardRoute('#/bot-defaults?bot=cli_a')?.id).toBe('bot-defaults');
+  });
+});
+
+describe('分步骤视图模型', () => {
+  const children = [
+    { seq: 1, title: '需求', state: 'done' as const },
+    { seq: 2, title: '旧方案', state: 'closed' as const },
+    { seq: 3, title: '开发', state: 'active' as const },
+    { seq: 4, title: '等待评审', state: 'waiting' as const },
+    { seq: 5, title: '待拍板', state: 'decide' as const },
+    { seq: 6, title: '待验收', state: 'accept' as const },
+  ];
+
+  it('没有显式步骤时按直接子任务派生状态并保留 childSeq，摘要优先指出阻塞', () => {
+    const view = boardStepsView(item({ steps: undefined }), children);
+    expect(view.derived).toBe(true);
+    expect(view.steps.map(step => [step.childSeq, step.status])).toEqual([
+      [1, 'done'], [2, 'skipped'], [3, 'active'], [4, 'blocked'], [5, 'blocked'], [6, 'blocked'],
+    ]);
+    expect(view.summary).toMatchObject({ completed: 1, finished: 2, total: 6, blocked: { label: '等待评审' } });
+    expect(boardStepSummaryText(view.summary, zh)).toBe('1/6 · 当前阻塞：等待评审');
+    expect(boardStepSummaryText(view.summary, en)).toBe('1/6 · Blocked: 等待评审');
+  });
+
+  it('显式步骤优先于子任务，全部完成与带跳过的全部结束摘要不混淆', () => {
+    const explicit = boardStepsView(item({ steps: [{ label: '唯一步骤', status: 'done' }] }), children);
+    expect(explicit.derived).toBe(false);
+    expect(explicit.steps.map(step => step.label)).toEqual(['唯一步骤']);
+    expect(explicit.steps[0]).not.toHaveProperty('childSeq');
+    expect(boardStepSummaryText(explicit.summary, zh)).toBe('1/1 · 全部完成');
+    const skipped = boardStepsView(item({ steps: [{ label: '完成', status: 'done' }, { label: '不做', status: 'skipped' }] }), undefined);
+    expect(skipped.summary).toMatchObject({ completed: 1, finished: 2, allDone: false, allFinished: true });
+    expect(boardStepSummaryText(skipped.summary, zh)).toBe('1/2 · 全部结束');
+  });
+
+  it('关闭确认的子任务数按未结束计算；有实际 children 时不只信聚合', () => {
+    const childStats = { total: 6, done: 1, closed: 1 };
+    expect(openBoardChildCount({ childStats })).toBe(4);
+    expect(openBoardChildCount({ childStats, children: children.slice(0, 3) })).toBe(1);
+    expect(openBoardChildCount({ childStats: { ...childStats, total: 0, done: 1 } })).toBe(0);
   });
 });
 

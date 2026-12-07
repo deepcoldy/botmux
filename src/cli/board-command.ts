@@ -15,6 +15,8 @@ import {
   boardExplainerTooLargeText,
 } from '../core/decision-board/files.js';
 import { boardCheckStatus, boardIdleTooLong, boardLastActivity, nestBoardList, readyToWrapUp, type ChildStats } from '../core/decision-board/overview.js';
+import { summarizeBoardSteps, type BoardStep, type BoardStepSummary } from '../core/decision-board/steps.js';
+import { t } from '../i18n/index.js';
 
 const MB = 1024 * 1024;
 
@@ -56,6 +58,10 @@ export const BOARD_CLI_USAGE = `botmux board — 决策看板（只在管家 bot
   --parent <编号>         挂到另一项下面当子任务（它是那一项的一部分），可以多层；none 取消。
                           和 --depends-on 不同：依赖是「等它先做完」，父子是「它是我的一部分」；不能依赖自己的上级
   --waiting-on <谁>       在等谁：PR 作者 / 评审群 / 外部团队…（等待中的项写上，看板总览里显示；改成别的状态时自动清掉）；none 清空
+  --step "标题[=状态[:备注]]" 可重复：整组设置显式步骤，缺省状态 pending；状态 pending / active / done / blocked / skipped
+  --steps-json <JSON数组>  整组设置步骤（每项 {id?,label,status,note?}，最多 20 步）；与 --step 二选一
+  --step-status "目标=状态[:备注]" 可重复，仅 set：按 id、精确标题或 1-based 序号局部更新一步
+  --clear-steps            仅 set：清空显式步骤（有子任务时看板回到自动派生进度）
   --dismiss-hint          仅 set：收起这一项当前的提示（「建议关闭 / 建议推进 / 该看一眼」），同一条不再出现
   --note <一句话>         同时往历史里记一句
   --title <新标题>        仅 set
@@ -72,8 +78,9 @@ const VALUE_FLAGS = new Set([
   '--view', '--key', '--state', '--stage', '--kind', '--repo', '--summary', '--progress', '--ask',
   '--option', '--recommend', '--reason', '--link', '--unlink', '--note', '--title', '--session-id',
   '--primary-chat', '--no-chat', '--close-when', '--depends-on', '--next-check', '--parent', '--waiting-on',
+  '--step', '--steps-json', '--step-status',
 ]);
-const BOOL_FLAGS = new Set(['--json', '--handled', '--receipt', '--clear-ask', '--allow-unverified-chat', '--dismiss-hint', '--help', '-h']);
+const BOOL_FLAGS = new Set(['--json', '--handled', '--receipt', '--clear-ask', '--clear-steps', '--allow-unverified-chat', '--dismiss-hint', '--help', '-h']);
 
 /** 字段 flag → daemon 侧 patch 字段名。 */
 const FIELD_FLAGS: Record<string, string> = {
@@ -184,6 +191,8 @@ export function parseBoardArgs(argv: string[]): { ok: true; help: true } | { ok:
         if (t.flags.has('--title')) return { ok: false, error: 'add 的标题写在位置参数里，不用 --title' };
         if (t.bools.has('--clear-ask')) return { ok: false, error: 'add 不支持 --clear-ask' };
         if (t.flags.has('--unlink')) return { ok: false, error: 'add 不支持 --unlink，删关联用 set <编号> --unlink' };
+        if (t.flags.has('--step-status')) return { ok: false, error: 'add 不支持 --step-status，局部更新用 set <编号> --step-status' };
+        if (t.bools.has('--clear-steps')) return { ok: false, error: 'add 不支持 --clear-steps' };
       } else {
         if (pos.length !== 1) return { ok: false, error: '用法: botmux board set <编号|key> [字段…]' };
         request.ref = pos[0];
@@ -215,6 +224,15 @@ export function parseBoardArgs(argv: string[]): { ok: true; help: true } | { ok:
       if (parent !== undefined) request.parent = parent;
       const waitingOn = single('--waiting-on');
       if (waitingOn !== undefined) request.waitingOn = waitingOn;
+      if (t.flags.has('--step') && t.flags.has('--steps-json')) return { ok: false, error: '--step 与 --steps-json 只能二选一' };
+      if (t.bools.has('--clear-steps') && (t.flags.has('--step') || t.flags.has('--steps-json') || t.flags.has('--step-status'))) {
+        return { ok: false, error: '--clear-steps 不能与 --step / --steps-json / --step-status 同用' };
+      }
+      if (t.flags.get('--step')?.length) request.steps = t.flags.get('--step');
+      const stepsJson = single('--steps-json');
+      if (stepsJson !== undefined) request.stepsJson = stepsJson;
+      if (t.flags.get('--step-status')?.length) request.stepUpdates = t.flags.get('--step-status');
+      if (t.bools.has('--clear-steps')) request.clearSteps = true;
       if (t.bools.has('--dismiss-hint')) {
         if (action === 'add') return { ok: false, error: 'add 不支持 --dismiss-hint，收起提示用 set <编号> --dismiss-hint' };
         request.dismissHint = true;
@@ -222,7 +240,8 @@ export function parseBoardArgs(argv: string[]): { ok: true; help: true } | { ok:
       if (action === 'set' && Object.keys(request.fields as object).length === 0 && !request.options && !request.links && !request.unlinks
         && !request.clearAsk && request.primaryChat === undefined && request.noChat === undefined
         && request.closeWhen === undefined && request.dependsOn === undefined && request.nextCheck === undefined && !request.dismissHint
-        && request.parent === undefined && request.waitingOn === undefined) {
+        && request.parent === undefined && request.waitingOn === undefined && request.steps === undefined && request.stepsJson === undefined
+        && request.stepUpdates === undefined && !request.clearSteps) {
         return { ok: false, error: 'set 至少要改一个字段' };
       }
       break;
@@ -254,6 +273,7 @@ export function parseBoardArgs(argv: string[]): { ok: true; help: true } | { ok:
   if (t.bools.has('--handled') && action !== 'history') return { ok: false, error: `${action} 不支持 --handled` };
   if (t.bools.has('--receipt') && action !== 'history') return { ok: false, error: `${action} 不支持 --receipt` };
   if (t.bools.has('--clear-ask') && action !== 'set') return { ok: false, error: `${action} 不支持 --clear-ask` };
+  if (t.bools.has('--clear-steps') && action !== 'set') return { ok: false, error: `${action} 不支持 --clear-steps` };
   if (t.bools.has('--dismiss-hint') && action !== 'set') return { ok: false, error: `${action} 不支持 --dismiss-hint` };
   if (t.bools.has('--allow-unverified-chat') && action !== 'add' && action !== 'set') {
     return { ok: false, error: `${action} 不支持 --allow-unverified-chat` };
@@ -323,17 +343,31 @@ interface ListItem {
   mainChat?: MainChat; chatCount?: number; noChatReason?: string; missingChat?: boolean;
   hint?: { kind?: string; reason?: string };
   parentSeq?: number; childStats?: ChildStats; lastActivityAt?: number; ownActivityAt?: number; nextCheckAt?: number; waitingOn?: string;
+  steps?: BoardStep[];
 }
 
 const ENDED_STATES = new Set(['done', 'closed']);
 
-/**
- * 跟进状况：「子任务 3/5（都已结束，可以收尾）」「在等：PR 作者」「⏰过了复查时间」「⏳4 天没动」。
- * 旧 daemon 不给这些字段时是空串。
- */
+function formatStepSummary(summary: BoardStepSummary): string {
+  const base = t('decisionBoard.steps.progress', { done: summary.completed, total: summary.total });
+  if (summary.blocked) return t('decisionBoard.steps.currentBlocked', { summary: base, label: summary.blocked.label });
+  if (summary.current) return t('decisionBoard.steps.current', { summary: base, label: summary.current.label });
+  if (summary.allDone) return t('decisionBoard.steps.allDone', { summary: base });
+  if (summary.allFinished) return t('decisionBoard.steps.allFinished', { summary: base });
+  return base;
+}
+
+const STEP_ICONS: Record<BoardStep['status'], string> = { done: '✓', active: '●', blocked: '⏸', pending: '○', skipped: '⊘' };
+
+function formatStepLines(steps: readonly BoardStep[]): string[] {
+  return steps.map((step, index) => `  ${STEP_ICONS[step.status]} ${index + 1}. ${step.label}${step.note ? ` — ${step.note}` : ''}`);
+}
+
+/** 跟进状况：「步骤 2/5 · 当前：开发」「子任务 3/5（都已结束，可以收尾）」「在等：PR 作者」等。 */
 function trackTag(i: ListItem, now: number): string {
   const ended = !!i.state && ENDED_STATES.has(i.state);
   const parts: string[] = [];
+  if (i.steps?.length) parts.push(formatStepSummary(summarizeBoardSteps(i.steps)));
   if (i.childStats?.total) {
     const finished = i.childStats.done + i.childStats.closed;
     const ready = !!i.state && readyToWrapUp({ state: i.state as never, childStats: i.childStats });
@@ -430,7 +464,13 @@ ${link}` : ''}`;
         return lines.join('\n');
       }).join('\n');
     }
-    case 'show':
+    case 'show': {
+      const summary = body.stepSummary as BoardStepSummary | undefined;
+      const item = body.item as ListItem | undefined;
+      if (!summary || !item?.steps?.length) return JSON.stringify(body, null, 2);
+      // 保留原有完整字段输出，同时在最前面给人一眼可读的进度摘要与逐步状态。
+      return [formatStepSummary(summary), ...formatStepLines(item.steps), JSON.stringify(body, null, 2)].join('\n');
+    }
     default:
       return JSON.stringify(body, null, 2);
   }
