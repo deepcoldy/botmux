@@ -20401,7 +20401,19 @@ describe('assistant mode without multi-user groups (assistantGroupChat off)', ()
 describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coalescing and <p> unwrapping', () => {
   let handlers: ReturnType<typeof makeHandlers>;
 
+  const flushPlanAWork = async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    await vi.advanceTimersByTimeAsync(0);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+
+  const advanceCoalesceWindow = async (ms = 35) => {
+    await vi.advanceTimersByTimeAsync(ms);
+    await flushPlanAWork();
+  };
+
   beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     capturedHandlers = {};
     __resetAnchorQueues();
     __resetEventClaimsForTest();
@@ -20423,6 +20435,8 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
   });
 
   afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
     config.daemon.forwardFollowupWaitMs = 0;
     mockListChatMemberOpenIds.mockReset().mockResolvedValue([]);
     mockListCurrentChatBotMembers.mockReset().mockResolvedValue([]);
@@ -20466,7 +20480,7 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
     await capturedHandlers['im.message.receive_v1'](multi);
     await capturedHandlers['im.message.receive_v1'](literal);
     await capturedHandlers['im.message.receive_v1'](slash);
-    await flushEventWork();
+    await flushPlanAWork();
 
     expect(handlers.handleThreadReply).toHaveBeenCalledTimes(4);
     expect(handlers.handleThreadReply).toHaveBeenNthCalledWith(
@@ -20515,11 +20529,11 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
     });
 
     await capturedHandlers['im.message.receive_v1'](seed);
-    await flushEventWork();
+    await flushPlanAWork();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
 
     await capturedHandlers['im.message.receive_v1'](cmdFollowup);
-    await flushEventWork();
+    await flushPlanAWork();
     expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
     expect(handlers.handleThreadReply).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -20531,8 +20545,7 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
       expect.objectContaining({ forwardSeedData: undefined }),
     );
 
-    await new Promise(resolve => setTimeout(resolve, 35));
-    await flushEventWork();
+    await advanceCoalesceWindow(35);
     expect(handlers.handleThreadReply).toHaveBeenCalledTimes(2);
     expect(handlers.handleThreadReply).toHaveBeenNthCalledWith(2, seed, expect.objectContaining({ anchor: chatId }));
   });
@@ -20568,11 +20581,11 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
       });
 
       await capturedHandlers['im.message.receive_v1'](seed);
-      await flushEventWork();
+      await flushPlanAWork();
       expect(handlers.handleThreadReply).not.toHaveBeenCalled();
 
       await capturedHandlers['im.message.receive_v1'](followup);
-      await flushEventWork();
+      await flushPlanAWork();
 
       expect(handlers.handleNewTopic).not.toHaveBeenCalled();
       expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
@@ -20590,7 +20603,7 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
         }),
       );
 
-      await new Promise(resolve => setTimeout(resolve, 35));
+      await advanceCoalesceWindow(35);
       expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
     },
   );
@@ -20618,11 +20631,11 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
     });
 
     await capturedHandlers['im.message.receive_v1'](seed);
-    await flushEventWork();
+    await flushPlanAWork();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
 
     await capturedHandlers['im.message.receive_v1'](followup);
-    await flushEventWork();
+    await flushPlanAWork();
 
     expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
     expect(handlers.handleThreadReply).toHaveBeenCalledWith(
@@ -20662,11 +20675,11 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
     });
 
     await capturedHandlers['im.message.receive_v1'](seedNew);
-    await flushEventWork();
+    await flushPlanAWork();
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
 
     await capturedHandlers['im.message.receive_v1'](followupNew);
-    await flushEventWork();
+    await flushPlanAWork();
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -20704,7 +20717,7 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
 
     await capturedHandlers['im.message.receive_v1'](groupText);
     await capturedHandlers['im.message.receive_v1'](p2pText);
-    await flushEventWork();
+    await flushPlanAWork();
 
     expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
     expect(handlers.handleThreadReply).toHaveBeenCalledWith(groupText, expect.objectContaining({ anchor: groupChatId }));
@@ -20730,7 +20743,7 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
     });
 
     await capturedHandlers['im.message.receive_v1'](seed);
-    await flushEventWork();
+    await flushPlanAWork();
 
     expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
     expect(handlers.handleThreadReply).toHaveBeenCalledWith(seed, expect.objectContaining({ anchor: chatId }));
@@ -20750,11 +20763,10 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
     });
 
     await capturedHandlers['im.message.receive_v1'](seed);
-    await flushEventWork();
+    await flushPlanAWork();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
 
-    await new Promise(resolve => setTimeout(resolve, 35));
-    await flushEventWork();
+    await advanceCoalesceWindow(35);
     expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
     expect(handlers.handleThreadReply).toHaveBeenCalledWith(seed, expect.objectContaining({
       scope: 'chat',
@@ -20762,7 +20774,7 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
       forwardSeedData: undefined,
     }));
 
-    await new Promise(resolve => setTimeout(resolve, 35));
+    await advanceCoalesceWindow(35);
     expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
   });
 
@@ -20791,14 +20803,14 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
     });
 
     await capturedHandlers['im.message.receive_v1'](imageSeed);
-    await flushEventWork();
+    await flushPlanAWork();
     expect(order).toEqual([]);
 
     await capturedHandlers['im.message.receive_v1'](unrelatedText);
-    await flushEventWork();
+    await flushPlanAWork();
     expect(order).toEqual(['msg-fifo-1', 'msg-fifo-2']);
 
-    await new Promise(resolve => setTimeout(resolve, 35));
+    await advanceCoalesceWindow(35);
     expect(order).toEqual(['msg-fifo-1', 'msg-fifo-2']);
   });
 
@@ -20816,7 +20828,7 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
     });
 
     await capturedHandlers['im.message.receive_v1'](seed);
-    await flushEventWork();
+    await flushPlanAWork();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
 
     // Revoke original sender mid-window: their follow-up must NOT steal the seed.
@@ -20836,11 +20848,10 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
       chatType: 'group',
     });
     await capturedHandlers['im.message.receive_v1'](revokedFollowup);
-    await flushEventWork();
+    await flushPlanAWork();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
 
-    await new Promise(resolve => setTimeout(resolve, 35));
-    await flushEventWork();
+    await advanceCoalesceWindow(35);
     expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
     expect(handlers.handleThreadReply).toHaveBeenCalledWith(seed, expect.objectContaining({
       forwardSeedData: undefined,
@@ -20880,11 +20891,11 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
     });
 
     await capturedHandlers['im.message.receive_v1'](seed);
-    await flushEventWork();
+    await flushPlanAWork();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
 
     await capturedHandlers['im.message.receive_v1'](otherSenderFollowup);
-    await flushEventWork();
+    await flushPlanAWork();
     expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
     expect(handlers.handleThreadReply).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -20896,8 +20907,7 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
       expect.objectContaining({ forwardSeedData: undefined }),
     );
 
-    await new Promise(resolve => setTimeout(resolve, 35));
-    await flushEventWork();
+    await advanceCoalesceWindow(35);
     expect(handlers.handleThreadReply).toHaveBeenCalledTimes(2);
     expect(handlers.handleThreadReply).toHaveBeenNthCalledWith(2, seed, expect.objectContaining({
       forwardSeedData: undefined,
@@ -20940,13 +20950,12 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
     });
 
     await capturedHandlers['im.message.receive_v1'](seed);
-    await flushEventWork();
+    await flushPlanAWork();
     await capturedHandlers['im.message.receive_v1'](redirectFollowup);
-    await flushEventWork();
+    await flushPlanAWork();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
 
-    await new Promise(resolve => setTimeout(resolve, 35));
-    await flushEventWork();
+    await advanceCoalesceWindow(35);
     expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
     expect(handlers.handleThreadReply).toHaveBeenCalledWith(seed, expect.objectContaining({
       forwardSeedData: undefined,
@@ -20975,9 +20984,9 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
     });
 
     await capturedHandlers['im.message.receive_v1'](seed2);
-    await flushEventWork();
+    await flushPlanAWork();
     await capturedHandlers['im.message.receive_v1'](outOfChatFollowup);
-    await flushEventWork();
+    await flushPlanAWork();
     expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
     expect(handlers.handleThreadReply).toHaveBeenCalledWith(
       expect.objectContaining({ message: expect.objectContaining({ message_id: 'msg-multi-outofchat' }) }),
@@ -21021,9 +21030,9 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
     });
 
     await capturedHandlers['im.message.receive_v1'](seed);
-    await flushEventWork();
+    await flushPlanAWork();
     await capturedHandlers['im.message.receive_v1'](followup);
-    await flushEventWork();
+    await flushPlanAWork();
 
     expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
     expect(handlers.handleThreadReply).toHaveBeenCalledWith(
@@ -21056,9 +21065,9 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
     });
 
     await capturedHandlers['im.message.receive_v1'](seed);
-    await flushEventWork();
+    await flushPlanAWork();
     await capturedHandlers['im.message.receive_v1'](topicFollowup);
-    await flushEventWork();
+    await flushPlanAWork();
 
     // Title-prefixed `/t` opens a fresh thread-scope topic instead of folding back into chat-scope.
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
@@ -21067,8 +21076,7 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
       expect.objectContaining({ scope: 'thread', anchor: 'msg-t-followup', forwardSeedData: undefined }),
     );
 
-    await new Promise(resolve => setTimeout(resolve, 35));
-    await flushEventWork();
+    await advanceCoalesceWindow(35);
     expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
     expect(handlers.handleThreadReply).toHaveBeenCalledWith(seed, expect.objectContaining({ scope: 'chat', anchor: chatId }));
   });
@@ -21099,9 +21107,9 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
     });
 
     await capturedHandlers['im.message.receive_v1'](seed);
-    await flushEventWork();
+    await flushPlanAWork();
     await capturedHandlers['im.message.receive_v1'](followup);
-    await flushEventWork();
+    await flushPlanAWork();
 
     expect(handlers.beforeSessionTurn).toHaveBeenCalledOnce();
     expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
@@ -21128,7 +21136,7 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
     });
 
     await capturedHandlers['im.message.receive_v1'](replyImage);
-    await flushEventWork();
+    await flushPlanAWork();
     expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
     expect(handlers.handleThreadReply).toHaveBeenCalledWith(replyImage, expect.objectContaining({ anchor: chatId }));
   });
@@ -21167,7 +21175,7 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
     capturedHandlers = {};
     startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
     markForwardFollowupsSessionsReady(MY_APP_ID);
-    await flushEventWork();
+    await flushPlanAWork();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
 
     const postRestartComment = makeUserMessageEvent({
@@ -21181,7 +21189,7 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
       chatType: 'group',
     });
     await capturedHandlers['im.message.receive_v1'](postRestartComment);
-    await flushEventWork();
+    await flushPlanAWork();
 
     expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
     expect(handlers.handleThreadReply).toHaveBeenCalledWith(
@@ -21219,7 +21227,7 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
       chatType: 'group',
     });
     await capturedHandlers['im.message.receive_v1'](seed);
-    await flushEventWork();
+    await flushPlanAWork();
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
 
@@ -21237,17 +21245,15 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
       chatType: 'group',
     });
     await capturedHandlers['im.message.receive_v1'](ignoredFollowup);
-    await flushEventWork();
-    await new Promise(resolve => setTimeout(resolve, 40));
-    await flushEventWork();
+    await flushPlanAWork();
+    await advanceCoalesceWindow(40);
 
     expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(seed, expect.objectContaining({
       forwardSeedData: undefined,
     }));
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
-    await new Promise(resolve => setTimeout(resolve, 40));
-    await flushEventWork();
+    await advanceCoalesceWindow(40);
     expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
   });
 
