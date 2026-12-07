@@ -10,6 +10,7 @@ import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store
 import { rememberProvenIdentityContent, recallProvenIdentityContent, sessionIdentityDataDir } from '../src/core/cli-identity.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { bumpCliAuthEpoch } from '../src/services/cli-auth-epoch.js';
+import { recordPerson } from '../src/services/person-directory.js';
 import { registerScheduledBackgroundExecution, resolveDetachedScheduledExecutionIdentity,
   resolveRegisteredBackgroundContext, revokeScheduledBackgroundExecution } from '../src/core/detached-scheduled-identity.js';
 
@@ -59,17 +60,21 @@ beforeEach(async () => {
   h.root = mkdtempSync(join(tmpdir(), 'registered-bg-'));
   h.store = ScheduleAuthorityStore.open(h.root); h.store.initializeApp(app, []);
   h.store.createDirect({ id: 'abcd1234', larkAppId: app, chatId: 'oc_bg', enabled: true,
-    ownerOpenId: 'ou_bg', ownerUnionId: 'on_bg', name: 'job', prompt: 'work', workingDir: '/repo',
+    ownerOpenId: 'ou_bg0001', ownerUnionId: 'on_bg0001', name: 'job', prompt: 'work', workingDir: '/repo',
     parsed: { kind: 'interval', minutes: 30, display: 'every 30m' }, createdAt: new Date().toISOString() } as any);
   h.session = { sessionId: 's-bg', larkAppId: app, chatId: 'oc_bg', status: 'active', creationSource: 'message', sandbox: 'off' };
   h.ds = { session: h.session, larkAppId: app, chatId: 'oc_bg', workerGeneration: 1,
     worker: { pid: process.pid, killed: false, connected: true },
     reportedIdentityModel: { model: 'proven' },
     localProcessAttestation: { workerGeneration: 1, cliPid: process.pid, cliProcStart: readProcessStartIdentity(process.pid) },
-    managedTurnOrigin: { turnId: turn, callerOpenId: 'ou_bg', dispatchAttempt: 1,
+    managedTurnOrigin: { turnId: turn, callerOpenId: 'ou_bg0001', dispatchAttempt: 1,
       capability: 'a'.repeat(64), preexistingProcessIdentities: [`${process.pid}:${readProcessStartIdentity(process.pid)}`] } };
   h.allowed = true; h.jobs = undefined; h.storageModel = 'proven'; h.delay = h.publishes = 0; h.realPublish = false;
   h.bot = { larkAppId: app, apiOnly: false };
+  // The platform publication gate checks the learned app-scoped person record;
+  // the scheduled job fixture already carries the principal, so seed the same
+  // mapping the event pipeline would have recorded.
+  recordPerson(app, 'ou_bg0001', 'on_bg0001');
   rootProcess = spawnTsEval('setInterval(() => {}, 1000)', { stdio: 'ignore' });
   await once(rootProcess, 'spawn');
 });
@@ -199,7 +204,7 @@ describe.skipIf(process.platform !== 'linux')('registered scheduled identity', (
     writeFileSync(join(dir, 'identity-layout'), 'proven-v1');
     const result = await resolveDetachedScheduledExecutionIdentity(input());
     expect(result?.identityTurnId).toBe(turn);
-    expect(result?.env).toContain("BOTMUX_IDENTITY_OPEN_ID='ou_bg'");
+    expect(result?.env).toContain("BOTMUX_IDENTITY_OPEN_ID='ou_bg0001'");
     expect(h.publishes).toBe(1);
   });
   it.each(['pause', 'revoke', 'operator', 'claim', 'auth-epoch', 'close', 'expiry', 'policy'] as const)(
@@ -214,7 +219,7 @@ describe.skipIf(process.platform !== 'linux')('registered scheduled identity', (
       if (change === 'operator') h.allowed = false;
       if (change === 'claim') h.store.updateTask(app, 'abcd1234', (t: any) => ({ ...t,
         runAsClaim: { larkAppId: app, openId: 'ou_new', unionId: 'on_new', claimedAt: new Date().toISOString() } }));
-      if (change === 'auth-epoch') bumpCliAuthEpoch('ou_bg');
+      if (change === 'auth-epoch') bumpCliAuthEpoch('ou_bg0001');
       if (change === 'close') h.session.status = 'closed';
       if (change === 'policy') h.bot.triggerUserAuth = { credentialSource: 'platform', enabled: true };
       if (change === 'expiry') await vi.advanceTimersByTimeAsync(86_400_000);
@@ -248,11 +253,11 @@ describe.skipIf(process.platform !== 'linux')('registered scheduled identity', (
     let grants = 0;
     platformCredentials.__setPlatformCredentialDepsForTest({
       readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }),
-      resolveUnionId: async () => 'on_bg',
+      resolveUnionId: async () => 'on_bg0001',
       requestGrant: async () => {
         grants++;
         return { ok: true, value: {
-          tool: 'bytedcli', unionId: 'on_bg', expiresAt: Date.now() + 3_600_000,
+          tool: 'bytedcli', unionId: 'on_bg0001', expiresAt: Date.now() + 3_600_000,
           cloudJwtRegions: ['i18n'], cloudJwtRegionStates: { i18n: 'failed' },
           variables: { BYTEDCLI_USER_CLOUD_JWT: jwt(7200) },
         } };
@@ -275,7 +280,7 @@ describe.skipIf(process.platform !== 'linux')('registered scheduled identity', (
   it.each(['BYTEDCLI_USER_CLOUD_JWT', 'BYTEDCLI_USER_CODE_JWT', 'BOTMUX_IDENTITY_CLOUD_JWT_I18N',
     'BOTMUX_IDENTITY_CLOUD_JWT_I18NBD', 'BOTMUX_IDENTITY_CLOUD_JWT_TX'])('refreshes an expired %s independently', async field => {
       const job = registerScheduledBackgroundExecution(input())!; h.ds.managedTurnOrigin = undefined;
-      const env = `BOTMUX_IDENTITY_MODE='local'\nBOTMUX_IDENTITY_OPEN_ID='ou_bg'\n`
+      const env = `BOTMUX_IDENTITY_MODE='local'\nBOTMUX_IDENTITY_OPEN_ID='ou_bg0001'\n`
         + ['BYTEDCLI_USER_CLOUD_JWT', 'BYTEDCLI_USER_CODE_JWT', 'BOTMUX_IDENTITY_CLOUD_JWT_I18N',
           'BOTMUX_IDENTITY_CLOUD_JWT_I18NBD', 'BOTMUX_IDENTITY_CLOUD_JWT_TX']
           .map(key => `${key}='${jwt(key === field ? -60 : 7200)}'`).join('\n');
