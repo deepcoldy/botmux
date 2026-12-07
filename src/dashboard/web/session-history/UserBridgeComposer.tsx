@@ -298,6 +298,8 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   const memberQueryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const memberRequestSeqRef = useRef(0);
   const memberRequestAbortRef = useRef<AbortController | null>(null);
+  const emojiRequestSeqRef = useRef(0);
+  const emojiRequestAbortRef = useRef<AbortController | null>(null);
   const pendingRequestRef = useRef<{
     sessionId: string;
     bridgePluginId: string;
@@ -333,6 +335,8 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     if (memberQueryTimerRef.current) clearTimeout(memberQueryTimerRef.current);
     memberRequestSeqRef.current += 1;
     memberRequestAbortRef.current?.abort();
+    emojiRequestSeqRef.current += 1;
+    emojiRequestAbortRef.current?.abort();
   }, []);
 
   useEffect(() => {
@@ -347,6 +351,9 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     memberRequestSeqRef.current += 1;
     memberRequestAbortRef.current?.abort();
     memberRequestAbortRef.current = null;
+    emojiRequestSeqRef.current += 1;
+    emojiRequestAbortRef.current?.abort();
+    emojiRequestAbortRef.current = null;
     pendingRequestRef.current = null;
     clearRefreshTimers();
     setStatus(null);
@@ -456,6 +463,9 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     memberRequestSeqRef.current += 1;
     memberRequestAbortRef.current?.abort();
     memberRequestAbortRef.current = null;
+    emojiRequestSeqRef.current += 1;
+    emojiRequestAbortRef.current?.abort();
+    emojiRequestAbortRef.current = null;
     clearAttachments();
     setAttachmentError(null);
     setActivePanel(null);
@@ -720,11 +730,23 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
 
   const loadNativeEmojis = useCallback(async () => {
     if (!selectedBridge || !canNativeEmoji || nativeEmojiLoaded) return;
+    // Generation + abort guard mirrors loadMembers: a catalog response from a
+    // bridge/session that has since been switched away must never overwrite the
+    // current catalog or feed emoji metadata into the wrong plugin's send.
+    const requestSeq = ++emojiRequestSeqRef.current;
+    emojiRequestAbortRef.current?.abort();
+    const controller = new AbortController();
+    emojiRequestAbortRef.current = controller;
+    const isCurrent = () => requestSeq === emojiRequestSeqRef.current;
     setEmojiLoading(true);
     try {
       const query = new URLSearchParams({ pluginId: selectedBridge.pluginId, platform });
-      const response = await fetch(`/api/im-user-bridge/emojis?${query.toString()}`, { cache: 'no-store' });
+      const response = await fetch(`/api/im-user-bridge/emojis?${query.toString()}`, {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
       const body = await response.json().catch(() => ({})) as Record<string, any>;
+      if (!isCurrent()) return;
       if (!response.ok || body.ok !== true || !Array.isArray(body.emojis)) throw new Error('emoji_load_failed');
       const loaded = body.emojis as UserBridgeEmojiDescriptor[];
       setEmojiItems(loaded.length > 0 ? loaded : FALLBACK_EMOJIS);
@@ -732,13 +754,18 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       setEmojiGroups(groups);
       setActiveEmojiGroup(groups[0]?.id ?? 'all');
       setNativeEmojiLoaded(loaded.length > 0);
-    } catch {
+    } catch (error) {
+      if (!isCurrent()) return;
+      if ((error as { name?: string } | null)?.name === 'AbortError') return;
       setEmojiItems(FALLBACK_EMOJIS);
       setEmojiGroups([]);
       setActiveEmojiGroup('all');
       setNativeEmojiLoaded(false);
     } finally {
-      setEmojiLoading(false);
+      if (isCurrent()) {
+        setEmojiLoading(false);
+        emojiRequestAbortRef.current = null;
+      }
     }
   }, [canNativeEmoji, nativeEmojiLoaded, platform, selectedBridge]);
 

@@ -253,6 +253,92 @@ describe('unified history composer', () => {
     });
   });
 
+  it('does not let a late emoji catalog from a switched-away bridge overwrite the current bridge', async () => {
+    const sentBodies: any[] = [];
+    const emojiRequests: string[] = [];
+    let resolveBridgeAEmojis: (response: Response) => void = () => {};
+    const bridgeAEmojisPending = new Promise<Response>((resolve) => {
+      resolveBridgeAEmojis = resolve;
+    });
+    const emojiEndpoints = {
+      emojis: '/botmux/im-user-bridge/emojis',
+      media: '/botmux/im-user-bridge/emoji-media',
+    };
+    const twoBridgeStatus = jsonResponse({
+      ok: true,
+      available: true,
+      bridges: [
+        { ...bridge(), pluginId: 'bridge-a', displayName: 'Bridge A', features: { emojis: true, endpoints: emojiEndpoints } },
+        { ...bridge(), pluginId: 'bridge-b', displayName: 'Bridge B', features: { emojis: true, endpoints: emojiEndpoints } },
+      ],
+      sessionContext: statusBody().sessionContext,
+    });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith('/api/im-user-bridge/status')) return twoBridgeStatus;
+      if (url.startsWith('/api/im-user-bridge/emojis')) {
+        emojiRequests.push(url);
+        if (url.includes('pluginId=bridge-a')) return bridgeAEmojisPending;
+        return jsonResponse({ ok: true, emojis: [{ key: 'emoji_b.png', label: 'B Emoji' }], groups: [] });
+      }
+      sentBodies.push(JSON.parse(String(init?.body ?? '{}')));
+      return jsonResponse({ ok: true, messageId: 'om_race' });
+    }));
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(UserBridgeComposer, {
+        sessionId: 'session-emoji-race', open: true,
+      }));
+    });
+    await flush();
+    expect(renderer!.root.findByProps({ 'data-testid': 'user-bridge-select' }).props.value).toBe('bridge-a');
+
+    // Open the emoji panel for bridge A; its catalog response stays pending.
+    await act(async () => renderer!.root.findByProps({ 'data-testid': 'toggle-emoji' }).props.onClick());
+    await flush();
+    expect(emojiRequests.some(url => url.includes('pluginId=bridge-a'))).toBe(true);
+
+    // Switch to bridge B; the bridge-change effect closes the panel and resets catalog state.
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'user-bridge-select' }).props.onChange({
+        currentTarget: { value: 'bridge-b' },
+      });
+    });
+    await flush();
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'emoji-panel' })).toHaveLength(0);
+
+    // Reopen for B; B's catalog returns immediately.
+    await act(async () => renderer!.root.findByProps({ 'data-testid': 'toggle-emoji' }).props.onClick());
+    await flush();
+    expect(renderer!.root.findByProps({ 'aria-label': '插入表情 B Emoji' })).toBeDefined();
+
+    // A's late catalog arrives after the switch.
+    await act(async () => {
+      resolveBridgeAEmojis(jsonResponse({
+        ok: true,
+        emojis: [{ key: 'emoji_a.png', label: 'A Emoji' }],
+        groups: [],
+      }));
+      await flush();
+    });
+
+    // The stale A catalog must not replace B's panel.
+    expect(renderer!.root.findAllByProps({ 'aria-label': '插入表情 A Emoji' })).toHaveLength(0);
+    expect(renderer!.root.findByProps({ 'aria-label': '插入表情 B Emoji' })).toBeDefined();
+
+    // Sending the visible B emoji must carry B's plugin id and B's emoji metadata.
+    await act(async () => renderer!.root.findByProps({ 'aria-label': '插入表情 B Emoji' }).props.onClick());
+    expect(renderer!.root.findByProps({ 'data-testid': 'user-bridge-input' }).props.value).toBe('[B Emoji]');
+    await act(async () => renderer!.root.findByProps({ 'data-testid': 'user-bridge-send' }).props.onClick());
+    await flush();
+    expect(sentBodies).toHaveLength(1);
+    expect(sentBodies[0]).toMatchObject({
+      bridgePluginId: 'bridge-b',
+      text: '[B Emoji]',
+      emojis: [{ key: 'emoji_b.png', label: 'B Emoji' }],
+    });
+    expect(sentBodies[0].emojis).not.toContainEqual(expect.objectContaining({ key: 'emoji_a.png' }));
+  });
+
   it('layers Escape over popovers, expanded Post editing, and quote cancellation', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(statusBody({
       richText: true,
