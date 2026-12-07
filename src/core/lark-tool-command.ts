@@ -135,8 +135,11 @@ export function parseLarkToolInvocation(
     || root === 'doctor' && doctorOffline;
   const supportsAs = metadata.flags.has('--as');
   if (sawAs && !supportsAs && !showHelp) throw new Error('This lark-cli command does not accept --as');
+  // auth check has no --as flag; it checks the user token's scopes, never tenant ones.
+  if (!passthroughProfile && root === 'auth' && sub === 'check') mode = 'user';
+  // Read-only auth diagnostics run against the bound identity; anything else here changes accounts.
   if (!offline && !passthroughProfile && ['auth', 'profile', 'config', 'update'].includes(root)
-    && !(root === 'auth' && sub === 'status')) {
+    && !(root === 'auth' && ['status', 'scopes', 'check'].includes(sub))) {
     throw new Error('Managed lark-cli cannot change accounts. For this application authorization use botmux auth request --scope "<required scopes>" --json');
   }
   return { args: output, mode, sawAs, offline, supportsAs, showHelp, literalIndex, passthroughProfile };
