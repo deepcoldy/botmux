@@ -926,6 +926,30 @@ describe('Oncall session trace files', () => {
     expect(readdirSync(join(path, 'tools'))).toEqual(['om_b-001.json']);
   });
 
+  it('R7 P2-4: a late second refresh after the first turn is written keeps the empty-first-generation baseline', async () => {
+    const path = prepare(); // archive created with no transcript -> artifactBaselineEmpty=true
+    // The worker writes the first turn before any settlement; a second refresh runs with the file already present.
+    appendTranscript([user('first turn prompt'), ...claudeTool('first-turn-call', { command: 'first' }, 'first output')]);
+    expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+    const afterLateRefresh = readMeta(path);
+    expect(afterLateRefresh.artifactBaselineEmpty).toBe(true);
+    expect(afterLateRefresh.artifactCursor).toBeUndefined();
+
+    await record('om_first_after_late_refresh');
+    const event = readEvents(path)[0]!;
+    expect(event).toMatchObject({
+      type: 'turn',
+      inputFile: 'inputs/om_first_after_late_refresh.json',
+      toolFiles: [{ callId: 'first-turn-call', file: 'tools/om_first_after_late_refresh-001.json' }],
+    });
+    expect(event).not.toHaveProperty('toolFilesTruncated');
+    expect(artifact(path, 'inputs/om_first_after_late_refresh.json')).toMatchObject({ text: 'first turn prompt', source: 'transcript' });
+    expect(artifact(path, 'tools/om_first_after_late_refresh-001.json')).toMatchObject({ callId: 'first-turn-call', status: 'ok' });
+    // The successful first settlement consumes the sticky empty marker and advances the cursor.
+    expect(readMeta(path).artifactBaselineEmpty).toBeFalsy();
+    expect(readMeta(path).artifactCursor).toBeDefined();
+  });
+
   it('bounds each UTF-8 event, drains every message, and closes only once', async () => {
     const path = prepare();
     appendTranscript(Array.from({ length: 150 }, (_, i) => user(`${i} ${'长'.repeat(350)}`)));

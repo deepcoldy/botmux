@@ -482,18 +482,37 @@ export function ensureSessionOncallTraceDir({
       // An ordinary refresh of the same file must keep unsettled bytes and
       // deferred native turns available for the next settlement.
       const previous = meta.artifactCursor;
-      // If this launch already knows the same session has no history, the
-      // file may legitimately appear before a queued refresh gets the lock.
-      const firstNativeFile = meta.artifactBaselineEmpty === true && opened === 'missing'
-        && readback !== undefined && meta.cliId === cliId
-        && meta.cliSessionId === cliSessionId && meta.workingDir === workingDir;
-      const sameBoundary = previous
-        ? observed && sameArtifactFile(previous, observed) && previous.offset <= observed.offset
-        : firstNativeFile;
-      const establishBaseline = meta.artifactBaselineRequired === true || !sameBoundary;
-      const artifactCursor = establishBaseline && checkpoint ? checkpoint : previous;
-      const artifactBaselineRequired = establishBaseline && !checkpoint || undefined;
-      const artifactBaselineEmpty = !establishBaseline ? meta.artifactBaselineEmpty : undefined;
+      // A confirmed-empty first generation stays pending across refreshes for
+      // the same CLI/native session/workingDir until the first successful native
+      // settlement advances the cursor and clears artifactBaselineEmpty. A late
+      // refresh must not baseline to the current EOF: the worker may already
+      // have written the first turn, and advancing would swallow its evidence.
+      const stickyFirstGeneration = meta.artifactBaselineEmpty === true
+        && meta.cliId === cliId && meta.cliSessionId === cliSessionId
+        && meta.workingDir === workingDir;
+      let artifactCursor: ArtifactCursor | undefined = previous;
+      let artifactBaselineRequired: boolean | undefined;
+      let artifactBaselineEmpty: true | undefined = meta.artifactBaselineEmpty;
+      if (stickyFirstGeneration) {
+        // Keep the absent cursor and the empty marker; settlement scans from
+        // zero under the confirmed-empty first-generation exception.
+        artifactCursor = previous;
+        artifactBaselineRequired = undefined;
+        artifactBaselineEmpty = true;
+      } else {
+        // If this launch already knows the same session has no history, the
+        // file may legitimately appear before a queued refresh gets the lock.
+        const firstNativeFile = meta.artifactBaselineEmpty === true && opened === 'missing'
+          && readback !== undefined && meta.cliId === cliId
+          && meta.cliSessionId === cliSessionId && meta.workingDir === workingDir;
+        const sameBoundary = previous
+          ? observed && sameArtifactFile(previous, observed) && previous.offset <= observed.offset
+          : firstNativeFile;
+        const establishBaseline = meta.artifactBaselineRequired === true || !sameBoundary;
+        artifactCursor = establishBaseline && checkpoint ? checkpoint : previous;
+        artifactBaselineRequired = establishBaseline && !checkpoint || undefined;
+        artifactBaselineEmpty = !establishBaseline ? meta.artifactBaselineEmpty : undefined;
+      }
       if (meta.status === 'closed' || meta.cliId !== cliId || meta.model !== model || meta.workingDir !== workingDir
         || meta.cliSessionId !== cliSessionId || meta.transcriptPath !== transcriptPath
         || artifactCursor !== previous || artifactBaselineRequired !== (meta.artifactBaselineRequired || undefined)
