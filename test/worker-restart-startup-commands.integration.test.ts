@@ -45,6 +45,29 @@ const cfg = JSON.parse(fs.readFileSync(__CONFIG__, 'utf8'));
 const ev = o => fs.appendFileSync(cfg.events, JSON.stringify({ t: Date.now(), pid: process.pid, ...o }) + '\\n');
 fs.appendFileSync(cfg.pidFile, process.pid + '\\n');
 process.stdin.setRawMode(true);
+let __fpInFrame = false;
+let __fpBuf = '';
+function __fpStrip(chunk) {
+  __fpBuf += chunk;
+  let out = '';
+  const OPEN = String.fromCharCode(27) + '[200~';
+  const CLOSE = String.fromCharCode(27) + '[201~';
+  for (;;) {
+    if (__fpInFrame) {
+      const ci = __fpBuf.indexOf(CLOSE);
+      if (ci < 0) return out;
+      out += __fpBuf.slice(0, ci);
+      __fpBuf = __fpBuf.slice(ci + CLOSE.length);
+      __fpInFrame = false;
+      continue;
+    }
+    const oi = __fpBuf.indexOf(OPEN);
+    if (oi < 0) { out += __fpBuf; __fpBuf = ''; return out; }
+    out += __fpBuf.slice(0, oi);
+    __fpBuf = __fpBuf.slice(oi + OPEN.length);
+    __fpInFrame = true;
+  }
+}
 let composer = '';
 const rule = '─'.repeat(48);
 const render = () => {
@@ -87,7 +110,7 @@ const submit = () => {
   render();
 };
 process.stdin.on('data', buf => {
-  for (const ch of buf.toString('utf8')) {
+  for (const ch of __fpStrip(buf.toString('utf8'))) {
     // Claude's soft newline: a trailing backslash before Enter continues the draft.
     if (ch === '\\r' && composer.endsWith('\\\\')) composer = composer.slice(0, -1) + '\\n';
     else if (ch === '\\r') submit();

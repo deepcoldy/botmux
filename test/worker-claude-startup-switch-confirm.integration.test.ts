@@ -72,6 +72,29 @@ const cfg = JSON.parse(fs.readFileSync(__CONFIG__, 'utf8'));
 const ev = o => fs.appendFileSync(cfg.events, JSON.stringify({ t: Date.now(), ...o }) + '\\n');
 fs.writeFileSync(cfg.pidFile, String(process.pid));
 process.stdin.setRawMode(true);
+let __fpInFrame = false;
+let __fpBuf = '';
+function __fpStrip(chunk) {
+  __fpBuf += chunk;
+  let out = '';
+  const OPEN = String.fromCharCode(27) + '[200~';
+  const CLOSE = String.fromCharCode(27) + '[201~';
+  for (;;) {
+    if (__fpInFrame) {
+      const ci = __fpBuf.indexOf(CLOSE);
+      if (ci < 0) return out;
+      out += __fpBuf.slice(0, ci);
+      __fpBuf = __fpBuf.slice(ci + CLOSE.length);
+      __fpInFrame = false;
+      continue;
+    }
+    const oi = __fpBuf.indexOf(OPEN);
+    if (oi < 0) { out += __fpBuf; __fpBuf = ''; return out; }
+    out += __fpBuf.slice(0, oi);
+    __fpBuf = __fpBuf.slice(oi + OPEN.length);
+    __fpInFrame = true;
+  }
+}
 let composer = '';
 let dialog = null;
 let swallowLeft = cfg.swallowAccepts || 0;
@@ -114,7 +137,7 @@ const submit = () => {
   render();
 };
 const onData = buf => {
-  const s = buf.toString('utf8');
+  const s = __fpStrip(buf.toString('utf8'));
   ev({ kind: 'chunk', text: s });
   if (dialog) {
     if (s === '\\r' && swallowLeft > 0) {
