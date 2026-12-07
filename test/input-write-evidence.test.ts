@@ -63,10 +63,10 @@ describe('frozen escalation uses explicit accepted-write evidence', () => {
     expect(decisionAfter(bytes)).toEqual({ decision: 'none', armed: true });
   });
 
-  it('does not count Claude input sanitized to empty before the paste frame', async () => {
+  it.each(['​', '﻿'])('does not count Claude input sanitized to empty before the paste frame (%s)', async input => {
     const adapter = createClaudeCodeAdapter('/bin/claude');
     const pty = recordingPty();
-    const { bytes, result } = await settle(adapter, pty, '​');
+    const { bytes, result } = await settle(adapter, pty, input);
     expect(result).toEqual({ submitted: false });
     expect(pty.log).toHaveLength(0);
     expect(bytes).toBe(0);

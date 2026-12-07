@@ -294,7 +294,7 @@ setInterval(() => {}, 1_000);
     expect(existsSync(stdinLog)).toBe(false);
   }, SOURCE_WORKER_LOAD_TIMEOUT_MS + 50_000);
 
-  it('E4: Claude input sanitized to empty never reaches the PTY or frozen escalation', async () => {
+  it.each(['​', '﻿'])('E4: Claude input sanitized to empty never reaches the PTY or frozen escalation (%s)', async input => {
     const root = mkdtempSync(join(tmpdir(), 'bmx-frozen-claude-empty-'));
     roots.push(root);
     const dataDir = join(root, 'session');
@@ -317,10 +317,10 @@ setInterval(() => {}, 1_000);
 
     await waitFor(() => g.messages.some(m => m.msg.type === 'prompt_ready'), 25_000, g, 'first prompt_ready');
     const before = g.messages.length;
-    g.child.send({ type: 'message', content: '​', turnId: 'om_empty_invisible' });
+    g.child.send({ type: 'message', content: input, turnId: 'om_empty_invisible' });
 
-    // U+200B is removed by sanitizeClaudeInput. Paste delimiters and Enter alone
-    // must not become evidence for a frozen turn; the adapter refuses first.
+    // U+200B and U+FEFF are removed by sanitizeClaudeInput. Paste delimiters and
+    // Enter alone must not become evidence for a frozen turn; the adapter refuses first.
     await new Promise(r => setTimeout(r, 10_000));
     expect(cliFrozen(g, before), `empty Claude input triggered frozen recovery\n${g.logs.join('')}`).toHaveLength(0);
     expect(existsSync(stdinLog)).toBe(false);
