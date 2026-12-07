@@ -161,7 +161,9 @@ describe('atomcode-runner hardening', () => {
     r.h.child.stdin.write(multiByteOversized);
 
     await waitFor(() => r.h.stdout.includes('[AtomCode] input frame exceeds limit'));
-    expect(r.h.stderr).toContain('AtomCode input frame exceeds limit');
+    // stdout and stderr are separate streams; wait for the diagnostic instead of
+    // asserting immediately (one observed cross-stream scheduling race).
+    await waitFor(() => r.h.stderr.includes('AtomCode input frame exceeds limit'));
 
     // R2 P2-1: the discarded committed frame must still be settled with a
     // failure final (identity-less; the worker final receiver attributes it to

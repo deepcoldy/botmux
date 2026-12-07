@@ -99,6 +99,39 @@ describe('parseAtomcodeForm', () => {
       },
     })).toThrow();
   });
+
+  it('disambiguates colliding titled options when a title already uses the suffix form', () => {
+    // R3 P2 (review 6229041722): same double-collision class on the form path.
+    const parsed = parseAtomcodeForm({
+      mode: 'form',
+      message: 'Pick',
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          answer: {
+            type: 'string',
+            title: 'Answer',
+            oneOf: [
+              { const: 'a', title: 'Allow' },
+              { const: 'b', title: 'Allow' },
+              { const: 'c', title: 'Allow (1)' },
+            ],
+          },
+        },
+        required: ['answer'],
+      },
+    });
+    const field = parsed.fields[0]!;
+    const labels = field.options!.map(o => o.label);
+    expect(new Set(labels).size).toBe(3);
+    expect(labels).toContain('Allow (1)');
+    const labelByValue = new Map(field.options!.map(o => [o.value, o.label]));
+    expect(labelByValue.get('c')).toBe('Allow (1)');
+    // The two duplicate-titled options receive collision-free suffix labels.
+    expect(labelByValue.get('a')).not.toBe('Allow');
+    expect(labelByValue.get('b')).not.toBe('Allow');
+    expect(labelByValue.get('a')).not.toBe(labelByValue.get('b'));
+  });
 });
 
 describe('bridgeAtomcodeForm', () => {
@@ -407,5 +440,34 @@ describe('formatAtomcodePermissionPrompt & bridgeAtomcodePermission', () => {
     }, new AbortController().signal, async () => {
       throw new Error('Confirmation card could not be delivered');
     })).rejects.toThrow(/could not be delivered/);
+  });
+
+  it('keeps labels unique when duplicate names already include suffix-style labels and maps selection back to the option', async () => {
+    // R3 P2 (review 6229041722): the index-based disambiguation appended
+    // ` (i+1)` to every repeated label. For options named Allow / Allow /
+    // `Allow (1)` it produced Allow (1) / Allow (2) / Allow (1), tripping the
+    // uniqueness guard and throwing `unsupported` before any card was shown.
+    // Suffix assignment must avoid every raw label and every assigned label.
+    let seenLabels: string[] = [];
+    const res = await bridgeAtomcodePermission(ctx, {
+      sessionId: 'acp-1',
+      toolCall: { toolCallId: 'tc-collide', title: 'run', kind: 'execute' },
+      options: [
+        { optionId: 'opt_a', name: 'Allow' },
+        { optionId: 'opt_b', name: 'Allow' },
+        { optionId: 'opt_c', name: 'Allow (1)' },
+      ],
+    }, new AbortController().signal, async (_c, params) => {
+      seenLabels = (params as any).questions[0].options.map((o: any) => o.label);
+      // Select the 2nd card option, which follows option order and corresponds
+      // to the 2nd original `Allow` (opt_b).
+      return { answers: { permission: { answers: [seenLabels[1]!] } } };
+    });
+
+    expect(seenLabels).toHaveLength(3);
+    expect(new Set(seenLabels).size).toBe(3);
+    // The pre-existing suffix-style raw label is reserved and preserved.
+    expect(seenLabels).toContain('Allow (1)');
+    expect(res).toEqual({ outcome: { outcome: 'selected', optionId: 'opt_b' } });
   });
 });
