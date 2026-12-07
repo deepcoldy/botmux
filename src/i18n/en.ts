@@ -2181,6 +2181,8 @@ export const messages: Record<string, string> = {
   'worker.crash_loop_stopped': '⚠️ {cliName} crashed {count} times in 1 minute. Auto-restart disabled. Send a message to retry.',
   'worker.crash_permanent_exit_stopped': '⚠️ {cliName} exited with a deterministic failure (exit code {code}) and auto-restart is disabled — restarting will not fix this (typical causes: missing/expired identity or credentials, CLI not installed or not on the path). Fix it, then send a message to retry.',
   'worker.crash_diagnostic_terminal': 'The web terminal, where available, preserves the last startup output. Fix the issue, then send a new message to retry.',
+  'worker.cli_frozen_notice': 'The terminal appears frozen and unresponsive. This session is protected, so it was not restarted automatically; check the terminal or run /restart manually.',
+  'worker.cli_frozen_restart_budget_stopped': 'The CLI froze repeatedly and reached the automatic restart limit, so auto-recovery stopped. Check the CLI state and run /restart manually.',
   'worker.crash_recent_output': 'Recent terminal output:',
   'worker.sandbox_namespace_unsupported': 'This environment does not support the {kind} namespace the sandbox needs (common in containers and nested sandboxes), so the bwrap sandbox cannot start. See {docUrl}',
   'worker.mojo_lineage_quarantined': '⚠️ This session was created before botmux recorded which mojo control plane (endpoint / workspace) it ran on, so its earlier remote session cannot be verified.\nIt has been parked rather than discarded — the previous context will NOT continue, and this input uses a fresh mojo session on the current configuration. The parked id is kept on the session for manual cleanup: {lineage}',

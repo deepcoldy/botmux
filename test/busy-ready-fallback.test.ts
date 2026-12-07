@@ -229,4 +229,37 @@ describe('FrozenCliEscalationTracker', () => {
     tracker.recordInputWrite(7);
     expect(tracker.shouldEscalateOnRepeatedForce(7, 1)).toBe(true);
   });
+
+  it('waits for the post-write quiet bound (decision=wait) and escalates at the boundary', () => {
+    const tracker = new FrozenCliEscalationTracker(() => ({ cooldownMs: 1_000, writeQuietMs: 5_000 }));
+    tracker.recordForcedReady(7);
+    tracker.recordInputWrite(7, 1_000);
+    // Before the quiet bound: wait must not consume the episode or arm cooldown.
+    expect(tracker.escalationDecision(7, 2_000)).toBe('wait');
+    expect(tracker.escalationDecision(7, 5_999)).toBe('wait');
+    expect(tracker.hasArmedEpisode()).toBe(true);
+    // At the boundary the same evidence escalates and consumes the episode.
+    expect(tracker.escalationDecision(7, 6_000)).toBe('escalate');
+    expect(tracker.hasArmedEpisode()).toBe(false);
+    expect(tracker.escalationDecision(7, 6_000)).toBe('none');
+  });
+
+  it('returns none and clears the episode when the revision moves during the quiet wait', () => {
+    const tracker = new FrozenCliEscalationTracker(() => ({ cooldownMs: 1_000, writeQuietMs: 5_000 }));
+    tracker.recordForcedReady(7);
+    tracker.recordInputWrite(7, 0);
+    expect(tracker.escalationDecision(8, 1_000)).toBe('none');
+    expect(tracker.hasArmedEpisode()).toBe(false);
+    // A new episode can arm on the new revision.
+    tracker.recordForcedReady(8);
+    tracker.recordInputWrite(8, 1_000);
+    expect(tracker.escalationDecision(8, 6_000)).toBe('escalate');
+  });
+
+  it('records the write clock and escalates immediately when no quiet bound is configured', () => {
+    const tracker = new FrozenCliEscalationTracker(() => ({ cooldownMs: 1_000 }));
+    tracker.recordForcedReady(7);
+    tracker.recordInputWrite(7, 100);
+    expect(tracker.escalationDecision(7, 100)).toBe('escalate');
+  });
 });

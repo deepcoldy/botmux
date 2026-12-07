@@ -2179,6 +2179,8 @@ export const messages: Record<string, string> = {
   'worker.crash_loop_stopped': '⚠️ {cliName} 在 1 分钟内崩溃 {count} 次，已停止自动重启。发消息可触发重新启动。',
   'worker.crash_permanent_exit_stopped': '⚠️ {cliName} 因确定性错误退出（退出码 {code}），已停止自动重启——这类失败重启也不会变好（常见原因：身份/凭证缺失、CLI 未安装或路径不可用）。修复后发消息可重新启动。',
   'worker.crash_diagnostic_terminal': 'Web 终端（若可用）保留了最后一次启动输出，可打开查看；修复问题后发新消息会重新启动。',
+  'worker.cli_frozen_notice': '终端疑似冻屏无响应。为保护当前会话，未自动重启；请检查终端或手动 /restart。',
+  'worker.cli_frozen_restart_budget_stopped': '终端反复冻屏，已达到自动重启次数上限，停止自动恢复；请检查 CLI 状态后手动 /restart。',
   'worker.crash_recent_output': '最近终端输出：',
   'worker.sandbox_namespace_unsupported': '当前环境不支持沙盒需要的 {kind} namespace（常见于容器或嵌套沙盒），bwrap 沙盒无法启动。说明见 {docUrl}',
   'worker.mojo_lineage_quarantined': '⚠️ 这个会话创建于 botmux 记录 mojo 控制面（endpoint / workspace）之前，因此无法确认它此前的远端会话跑在哪里。\n该远端会话已被暂存而非丢弃：原有上下文不会延续，本次输入使用当前配置上的新 mojo 会话。暂存的 id 保留在会话上以便人工清理：{lineage}',

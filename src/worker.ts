@@ -4240,11 +4240,24 @@ const TRAEX_AUTO_MODEL_CONTINUATION_GRANT_TIMEOUT_MS = parseTestMsEnv('BOTMUX_TE
  */
 const BUSY_READY_FALLBACK_MS = Number(process.env.BOTMUX_TEST_BUSY_READY_FALLBACK_MS) || 17_500;
 const BUSY_STABLE_SCREEN_MS = Number(process.env.BOTMUX_TEST_BUSY_STABLE_SCREEN_MS) || 7_000;
+/**
+ * Extra post-write quiet bound for the frozen-CLI escalation. A healthy CLI
+ * turn can leave the PTY screen unchanged for tens of seconds during a long
+ * model/tool pause with a static TUI (real Claude 2.1.319 turns measured
+ * 12–35s with zero PTY bytes, see the bounded-fallback integration fixture).
+ * Escalation waits this long after the last ACCEPTED write at the frozen
+ * revision; any screen revision resets the episode immediately. The env
+ * override exists only for deterministic worker tests.
+ */
+const FROZEN_CLI_WRITE_QUIET_MS = parseTestMsEnv('BOTMUX_TEST_FROZEN_CLI_WRITE_QUIET_MS') ?? 45_000;
 const busyReadyFallbackGate = new BusyReadyFallbackGate(() => ({
   fallbackMs: BUSY_READY_FALLBACK_MS,
   stableScreenMs: BUSY_STABLE_SCREEN_MS,
 }));
-const frozenCliEscalation = new FrozenCliEscalationTracker(() => ({ cooldownMs: 120_000 }));
+const frozenCliEscalation = new FrozenCliEscalationTracker(() => ({
+  cooldownMs: 120_000,
+  writeQuietMs: FROZEN_CLI_WRITE_QUIET_MS,
+}));
 let busyPatternIdleProbeTimer: ReturnType<typeof setTimeout> | null = null;
 let cursorIdleProbeConfirmTimer: ReturnType<typeof setTimeout> | null = null;
 /**
@@ -38405,9 +38418,10 @@ async function flushPending(): Promise<void> {
             ? () => deferClaudePtyReadyWhileStarting(start) : undefined);
         }
         resetFinalTransitionRetryBackoff();
-        if (!writeRpcEngine && typeof frozenCliEscalation !== 'undefined') {
-          frozenCliEscalation.recordInputWrite(backendScreenRevision);
-        }
+        // NOTE: the frozen-escalation write evidence is recorded AFTER the
+        // adapter write is accepted (near the post-submit probe re-arm below),
+        // not in this pre-write hook: a sanitized-empty or refused write must
+        // not count as an unanswered input.
         if (isCodexAppCliId(lastInitConfig?.cliId)) {
           log(
             `Writing Codex App input to PTY (flush): `
@@ -38878,7 +38892,20 @@ async function flushPending(): Promise<void> {
                 : { channel: 'adapter-write' };
           send({ type: 'type_ahead_delivered', turnId: item.turnId, writeId: typeAheadWriteId, delivery });
         }
-        // Transcript-backed CLIs (Grok/Codex/… reliableTurnTerminal) own idle via
+        // Record frozen-escalation evidence only AFTER the adapter settled the
+        // write. A definite pre-dispatch refusal (`submitted: false` with no
+        // deferred recheck — e.g. CodeBuddy sanitizing ESC-only input to empty,
+        // or an unsupported submit key) never reached the PTY and must not count
+        // as an unanswered write. A `submitted: false` result carrying a
+        // `recheck` means the bytes were dispatched but submit confirmation is
+        // still pending (Claude's transcript fingerprint retries), so it counts.
+        const writeDispatchedForFrozen = !writeRpcEngine
+          && (result?.submitted !== false
+            || Boolean((result as { recheck?: unknown } | undefined)?.recheck));
+        if (writeDispatchedForFrozen && typeof frozenCliEscalation !== 'undefined') {
+          frozenCliEscalation.recordInputWrite(backendScreenRevision, Date.now());
+        }
+        // Transcript-backed CLIs (Grok/Codex/Claude/… reliableTurnTerminal) own idle via
         // assistant_final → fireIdle. Their busyPattern is often missing for
         // several seconds after submit (or never matches the current TUI chrome),
         // so a post-submit "busy marker absent" probe falsely marks prompt ready
@@ -38887,6 +38914,15 @@ async function flushPending(): Promise<void> {
         // deferred recheck still saw active PTY output).
         if (cliAdapter.reliableTurnTerminal !== true) {
           scheduleBusyPatternIdleProbe(`${cliName()} post-submit`);
+        } else if (typeof frozenCliEscalation !== 'undefined' && frozenCliEscalation.hasArmedEpisode()) {
+          // Narrow exception: the stale-busy fallback already force-released one
+          // episode on this frozen screen and the accepted write above stays at
+          // the same revision. Re-arm the bounded fallback/escalation chain for
+          // reliable-terminal CLIs as well; without this their post-submit chain
+          // is never scheduled and a wedged CLI cannot reach cli_frozen. The
+          // re-armed tick keeps every authoritative veto (transcript turn open,
+          // structured session busy, composer evidence, Cursor quiet gates).
+          scheduleBusyPatternIdleProbe(`${cliName()} frozen-escalation post-write`);
         }
       } catch (err: any) {
         if ((lateScheduledHold || retiredAfterAdmission) && !normalWritePrepared) {
@@ -41655,7 +41691,10 @@ function scheduleBusyPatternIdleProbe(source: string): void {
  * Bounded release for a viewport busy marker that outlives the turn it
  * describes. Called only from the busy-pattern re-probe loop after
  * probeBusyPatternIdle() still deferred. Returns true when it forced
- * prompt-ready or reported an unresponsive CLI (and stopped the loop). It never overrides structured
+ * prompt-ready or reported an unresponsive CLI (and stopped the loop);
+ * returns false when the tick should keep rescheduling, including the
+ * post-write quiet-confirmation wait before a frozen escalation. It never
+ * overrides structured
  * session-state busy or a transcript that still holds the turn open, and only
  * acts on positive composer evidence while the screen is frozen, so a
  * genuinely working CLI keeps deferring. */
@@ -41715,7 +41754,8 @@ function maybeForceReadyOnStaleBusyMarker(source: string, be: SessionBackend): b
   busyReadyFallbackGate.observe(observation);
   if (!busyReadyFallbackGate.shouldForceReady(observation)) return false;
   const escalation = typeof frozenCliEscalation !== 'undefined' ? frozenCliEscalation : undefined;
-  if (escalation?.shouldEscalateOnRepeatedForce(backendScreenRevision, observation.now)) {
+  const escalationDecision = escalation?.escalationDecision(backendScreenRevision, observation.now) ?? 'none';
+  if (escalationDecision === 'escalate') {
     log(`${source}: CLI remained frozen at screenRevision=${backendScreenRevision} after input write(s) `
       + 'and repeated stale-busy fallback; reporting cli_frozen');
     busyReadyFallbackGate.reset();
@@ -41724,6 +41764,16 @@ function maybeForceReadyOnStaleBusyMarker(source: string, be: SessionBackend): b
       turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt,
     });
     return true;
+  }
+  if (escalationDecision === 'wait') {
+    // The frozen revision + unanswered write are established but the
+    // post-write quiet bound has not elapsed. Return false so the probe tick
+    // reschedules: do not release prompt-ready and do not consume the armed
+    // episode. A screen revision change resets the tracker on the next chunk
+    // or decision; once the bound elapses the next tick escalates.
+    log(`${source}: repeated stale-busy at frozen screenRevision=${backendScreenRevision} after unanswered `
+      + 'write(s); holding cli_frozen until the post-write quiet bound elapses');
+    return false;
   }
   escalation?.recordForcedReady(backendScreenRevision);
   log(`${source}: busy marker lingered past the bounded fallback window with the composer visible `

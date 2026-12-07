@@ -34838,7 +34838,7 @@ function setupWorkerHandlers(
         if (isSharedAdoptSession(ds) || ds.adoptedFrom || ds.initConfig?.adoptMode
           || isRemoteBackendSession(ds) || isSessionTransferring(ds) || hasProtectedSessionMutationOwnership(ds)) {
           try {
-            await scopedReply('终端疑似冻屏无响应。为保护当前会话，未自动重启；请检查终端或手动 /restart。', 'text', msg.turnId);
+            await scopedReply(tr('worker.cli_frozen_notice', {}, loc), 'text', msg.turnId);
           } catch (err) {
             logger.warn(`[${t}] Failed to deliver cli_frozen notice: ${String(err)}`);
           }
@@ -34846,6 +34846,35 @@ function setupWorkerHandlers(
         }
         if (isSessionRestartInFlight(ds)) {
           logger.info(`[${t}] Ignored cli_frozen while a restart is in flight`);
+          break;
+        }
+        // Frozen restarts share the crash-loop budget with cli_exit restarts
+        // (restartCounts + decideAutoRestart). One frozen evidence generation
+        // takes roughly a minute (two bounded fallback windows plus the
+        // post-write quiet bound), so the policy's default 60s rolling window
+        // would never accumulate across generations; use a 10-minute window
+        // with the same max-3 budget. Exhaustion stops auto-recovery and tells
+        // the user to restart manually; the operator /restart path is ungated.
+        const frozenRestartKey = ds.session.sessionId;
+        const frozenBudget = decideAutoRestart({
+          prev: restartCounts.get(frozenRestartKey),
+          now: Date.now(),
+          code: null,
+          windowMs: 10 * 60_000,
+          defaultMax: 3,
+        });
+        restartCounts.set(frozenRestartKey, frozenBudget.next);
+        if (!frozenBudget.shouldRestart) {
+          logger.warn(`[${t}] Frozen CLI auto-restart budget exhausted (reason=${frozenBudget.reason}, `
+            + `count=${frozenBudget.next.count}); not restarting`);
+          try {
+            await scopedReply(
+              tr('worker.cli_frozen_restart_budget_stopped', { count: frozenBudget.next.count }, loc),
+              'text', msg.turnId,
+            );
+          } catch (err) {
+            logger.warn(`[${t}] Failed to deliver cli_frozen budget notice: ${String(err)}`);
+          }
           break;
         }
         logger.info(`[${t}] Auto-restarting frozen ${sessionCliDisplayName(ds, botCfg)}...`);

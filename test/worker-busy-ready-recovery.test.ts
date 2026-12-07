@@ -3,6 +3,7 @@ import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { BusyReadyDeferralTracker, shouldRearmBusyProbeAfterSettleAbort } from '../src/utils/busy-ready-deferral.js';
 import { BusyReadyFallbackGate, FrozenCliEscalationTracker } from '../src/utils/busy-ready-fallback.js';
 import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-harness.js';
+import { decideAutoRestart } from '../src/core/restart-policy.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
 import { SessionEventGateway } from '../src/core/session-event-gateway.js';
 import { busyProbeRegion } from '../src/utils/busy-probe.js';
@@ -718,6 +719,12 @@ describe('worker pool frozen CLI recovery', () => {
       isSessionRestartInFlight: () => false,
       requestSessionRestart: vi.fn(() => ({ attemptId: 'restart-1' })),
       scopedReply: vi.fn(async () => 'notice'),
+      // The extracted cli_frozen clause calls the real restart budget and the
+      // i18n translator; the sliced clause cannot see worker-pool module scope.
+      decideAutoRestart,
+      restartCounts: new Map<string, unknown>(),
+      tr: (key: string) => key,
+      loc: 'zh',
     };
     const handle = loadWorkerPoolMessageHandlers(['cli_frozen'], scope, true);
     const report = () => handle({
@@ -790,5 +797,29 @@ describe('worker pool frozen CLI recovery', () => {
     await expect(report()).resolves.toBeUndefined();
     expect(scope.requestSessionRestart).not.toHaveBeenCalled();
     expect(scope.logger.warn).toHaveBeenCalledTimes(2);
+  });
+
+  it('routes repeated frozen reports through the shared restart budget and stops at the cap', async () => {
+    const { scope, report } = poolHarness();
+    // Four frozen generations within the 10-minute frozen budget window:
+    // the policy allows max 3 restarts (count 1..3), the 4th is denied.
+    for (let i = 0; i < 3; i += 1) await report();
+    expect(scope.requestSessionRestart).toHaveBeenCalledTimes(3);
+    await report();
+    expect(scope.requestSessionRestart).toHaveBeenCalledTimes(3);
+    expect(scope.scopedReply).toHaveBeenLastCalledWith(
+      'worker.cli_frozen_restart_budget_stopped', 'text', 'turn-2',
+    );
+    expect(scope.logger.warn).toHaveBeenCalledWith(expect.stringContaining('budget exhausted'));
+  });
+
+  it('uses the i18n key for the protected-session notice', async () => {
+    const { scope, report } = poolHarness();
+    scope.isRemoteBackendSession = () => true;
+    await report();
+    expect(scope.scopedReply).toHaveBeenCalledExactlyOnceWith(
+      'worker.cli_frozen_notice', 'text', 'turn-2',
+    );
+    expect(scope.requestSessionRestart).not.toHaveBeenCalled();
   });
 });
