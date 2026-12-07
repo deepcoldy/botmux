@@ -628,7 +628,7 @@ import { doubaoTrajectoryPathForSession, doubaoLiveUser } from './services/douba
 import { commitDoubaoExportMode, doubaoExportOwnsTerminals, DoubaoExportRecovery, exportDoubaoSession, type DoubaoRecoveryView } from './services/doubao-export-recovery.js';
 import { currentHermesStateOffset, drainHermesStateDb, resolveHermesStateDbPath, restoreFilteredHermesUserEvents } from './services/hermes-transcript.js';
 import { filterHermesEventsForBotmuxSession } from './services/hermes-session-filter.js';
-import { currentOpenCode2Offset, drainOpenCode2Session, openCode2TranscriptSource, resolveOpenCode2ResumeSessionId, type OpenCode2TranscriptSource } from './services/opencode2-transcript.js';
+import { currentOpenCode2Offset, drainOpenCode2Session, openCode2TranscriptSource, type OpenCode2TranscriptSource } from './services/opencode2-transcript.js';
 import { currentMtrSessionOffset, drainMtrSession, findLatestMtrSessionByDirectory, findMtrSessionById, type MtrTranscriptSource } from './services/mtr-transcript.js';
 import type { OmpTranscriptState } from './services/omp-transcript.js';
 import {
@@ -741,6 +741,7 @@ import {
   resolveRenderDimensions,
 } from './utils/render-dimensions.js';
 import { bridgeSpecFor, createCliAdapterSync, locateOnPath, resolveCommandEntry, resolveCommandReal, resolveEffectiveCliId } from './adapters/cli/registry.js';
+import { resolveOpenCode2ResumeSessionId } from './adapters/cli/opencode2.js';
 import { parsePiInstallUpdatedNotice, readPiInstallVersion } from './adapters/cli/pi.js';
 import { appendCursorInputMarker, applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, CURSOR_FOLLOW_UPS_PANEL, cursorOpeningBridgeMarkInput, cursorStopLeftParkedFollowUp, prepareCursorManagedWrite } from './adapters/cli/cursor.js';
 import { cliAdapterBindsOwnershipPid } from './adapters/cli/ownership-pid.js';
@@ -44938,10 +44939,15 @@ async function spawnCliBody(
     // its result authoritative BEFORE deciding whether this launch is fresh.
     effectiveCliSessionId = resolveTraexResumeSessionId(effectiveAdapterSessionId, effectiveCliSessionId);
   }
-  if (effectiveCliId === 'opencode2' && effectiveResume) {
-    // 复用适配器的 <session_id> 文本反查，在预检、buildArgs 与 bridge 挂接前锁定原生会话 ID，
-    // 避免未持久化 cliSessionId 的 resume 在新输入后以 offset=-1 重放历史回合。
-    effectiveCliSessionId = resolveOpenCode2ResumeSessionId(effectiveAdapterSessionId, effectiveCliSessionId);
+  if (effectiveCliId === 'opencode2' && effectiveResume && !willReattachPersistent && !effectiveCliSessionId) {
+    // 在预检、buildArgs 与 bridge 挂接前锁定同一原生目标；持久 pane 重 attach 不改绑既有身份。
+    const resolved = resolveOpenCode2ResumeSessionId(cfg.sessionId, effectiveCliSessionId);
+    if (resolved) {
+      effectiveCliSessionId = resolved;
+      log(`Resolved OpenCode 2 resume target before spawn: ${resolved}`);
+    }
+    // 候选须先经 tier-1 与真实提交确认。此处不调用 persistCliSessionId：
+    // 它会提前设置 inputDeliveryObservedCliSessionId，并把候选 ID 归入当前 turn。
   }
   // Claude-family transcripts are scoped by cwd. `/cd` keeps the same Botmux /
   // CLI session id, so mirror the newest native transcript into the new cwd's

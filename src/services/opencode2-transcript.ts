@@ -1,5 +1,4 @@
 import { existsSync } from 'node:fs';
-import { isOpenCodeSessionId, latestOpenCodeSessionForBotmuxSession } from '../adapters/cli/opencode.js';
 import { opencodeDbPath } from './opencode-paths.js';
 import { openDatabaseSyncNow } from './sqlite-compat.js';
 import type { CodexBridgeEvent } from './codex-transcript.js';
@@ -19,16 +18,6 @@ export interface OpenCode2TranscriptSource {
 
 export function openCode2TranscriptSource(sessionId: string): OpenCode2TranscriptSource {
   return { sessionId, dbPath: opencodeDbPath() };
-}
-
-/** 复用适配器的 `<session_id>` 文本反查规则，在预检、buildArgs 与 bridge 挂接前锁定原生会话 ID。 */
-export function resolveOpenCode2ResumeSessionId(
-  botmuxSessionId?: string,
-  persistedNativeId?: string,
-  dbPath?: string,
-): string | undefined {
-  if (isOpenCodeSessionId(persistedNativeId)) return persistedNativeId;
-  return botmuxSessionId ? latestOpenCodeSessionForBotmuxSession(botmuxSessionId, 'v2', dbPath) : undefined;
 }
 
 export function currentOpenCode2Offset(source: OpenCode2TranscriptSource): number {

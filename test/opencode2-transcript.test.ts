@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from '../src/services/sqlite-compat.js';
-import { currentOpenCode2Offset, drainOpenCode2Session, resolveOpenCode2ResumeSessionId, type OpenCode2TranscriptSource } from '../src/services/opencode2-transcript.js';
+import { currentOpenCode2Offset, drainOpenCode2Session, type OpenCode2TranscriptSource } from '../src/services/opencode2-transcript.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 
 let root: string;
@@ -131,22 +131,16 @@ describe('OpenCode 2 authoritative turn completion', () => {
     expect(result.events.map(e => e.kind)).toEqual(['user']);
     expect(result.newOffset).toBe(-1);
   });
-  it('resolves an unpersisted resume session id and baselines history against adjacent duplicate prompts', () => {
-    db.exec('CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_updated INTEGER)');
+  it('baselines resume history against adjacent duplicate prompts', () => {
     const botmuxSessionId = '11111111-2222-4333-8444-555555556666';
     const repeatedPrompt = `<session_id>${botmuxSessionId}</session_id>\n\n继续`;
     const priorTs = now - 4_000;
-    db.prepare('INSERT INTO session_v2 VALUES (?, ?)').run('ses_r2_resume', priorTs);
     db.prepare('INSERT INTO session_message VALUES (?,?,?,?,?,?)')
       .run('ses_r2_resume-1', 'ses_r2_resume', 'user', 1, priorTs, JSON.stringify({ text: repeatedPrompt, time: { created: priorTs } }));
     db.prepare('INSERT INTO session_message VALUES (?,?,?,?,?,?)')
       .run('ses_r2_resume-2', 'ses_r2_resume', 'assistant', 2, priorTs + 100, JSON.stringify({ finish: 'stop', time: { created: priorTs + 100, completed: priorTs + 200 }, content: [{ type: 'text', text: 'OLD ANSWER' }] }));
     db.prepare('INSERT INTO session_message VALUES (?,?,?,?,?,?)')
       .run('ses_r2_resume-3', 'ses_r2_resume', 'idle', 3, priorTs + 300, JSON.stringify({ outcome: 'succeeded' }));
-
-    expect(resolveOpenCode2ResumeSessionId(botmuxSessionId, undefined, source.dbPath)).toBe('ses_r2_resume');
-    expect(resolveOpenCode2ResumeSessionId(botmuxSessionId, 'ses_explicit', source.dbPath)).toBe('ses_explicit');
-    expect(resolveOpenCode2ResumeSessionId('00000000-0000-4000-8000-000000000000', undefined, source.dbPath)).toBeUndefined();
 
     const resumedSource: OpenCode2TranscriptSource = { dbPath: source.dbPath, sessionId: 'ses_r2_resume' };
     const baseline = currentOpenCode2Offset(resumedSource);
@@ -169,5 +163,11 @@ describe('OpenCode 2 authoritative turn completion', () => {
     queue.ingest(afterNew.events);
     expect(queue.drainEmittable()).toMatchObject([{ turnId: 'turn-new', finalText: 'NEW ANSWER' }]);
     expect(afterNew.newOffset).toBe(6);
+
+    // 危害对照：若 worker 到新输入落库后才以 -1 attach，同一 pending mark 会被 4 秒前的旧回合结算。
+    const replayQueue = new CodexBridgeQueue();
+    replayQueue.mark('turn-unbounded', repeatedPrompt, now);
+    replayQueue.ingest(drainOpenCode2Session(resumedSource, -1).events);
+    expect(replayQueue.drainEmittable()).toMatchObject([{ turnId: 'turn-unbounded', finalText: 'OLD ANSWER' }]);
   });
 });

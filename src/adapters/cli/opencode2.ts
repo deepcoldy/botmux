@@ -54,6 +54,15 @@ function lacksRootAutoFlag(cliVersion: string | undefined): boolean {
   return build >= 14598 && build <= 16396;
 }
 
+/** worker 预检与适配器共用的原生恢复目标解析；合法持久化 ID 优先，其余按 Botmux 标记反查。 */
+export function resolveOpenCode2ResumeSessionId(
+  botmuxSessionId: string,
+  persistedCliSessionId: string | undefined,
+): string | undefined {
+  if (isOpenCodeSessionId(persistedCliSessionId)) return persistedCliSessionId;
+  return latestOpenCodeSessionForBotmuxSession(botmuxSessionId, 'v2');
+}
+
 export function createOpenCode2Adapter(pathOverride?: string): CliAdapter {
   const rawBin = pathOverride ?? 'opencode2';
   let cachedBin: string | undefined;
@@ -80,7 +89,7 @@ export function createOpenCode2Adapter(pathOverride?: string): CliAdapter {
       }
       // 注意：没有 --model —— V2 TUI 顶层不接受该标志（传了直接打帮助退出）。
       const openCodeSessionId = resume
-        ? (isOpenCodeSessionId(resumeSessionId) ? resumeSessionId : latestOpenCodeSessionForBotmuxSession(sessionId, 'v2'))
+        ? resolveOpenCode2ResumeSessionId(sessionId, resumeSessionId)
         : undefined;
       if (openCodeSessionId) {
         args.push('--session', openCodeSessionId);
@@ -95,7 +104,7 @@ export function createOpenCode2Adapter(pathOverride?: string): CliAdapter {
     passesInitialPromptViaArgs: false,
 
     buildResumeCommand({ sessionId, cliSessionId }) {
-      const sid = isOpenCodeSessionId(cliSessionId) ? cliSessionId : latestOpenCodeSessionForBotmuxSession(sessionId, 'v2');
+      const sid = resolveOpenCode2ResumeSessionId(sessionId, cliSessionId);
       if (!sid) return null;
       return `opencode2 -s ${sid}`;
     },
@@ -106,7 +115,7 @@ export function createOpenCode2Adapter(pathOverride?: string): CliAdapter {
      *  （worker 落回全新会话并提示），避免 `Session not found` exit 1 被放大成
      *  daemon 自动重启 crash-loop。DB 读不了 → undefined，交给 worker 二级护栏。 */
     checkResumeTargetExists({ sessionId, cliSessionId }) {
-      const sid = isOpenCodeSessionId(cliSessionId) ? cliSessionId : latestOpenCodeSessionForBotmuxSession(sessionId, 'v2');
+      const sid = resolveOpenCode2ResumeSessionId(sessionId, cliSessionId);
       if (!sid) {
         return withDb(() => true) === null ? undefined : false;
       }
