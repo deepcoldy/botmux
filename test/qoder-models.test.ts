@@ -7,6 +7,7 @@ import {
   QODER_BUILTIN_MODELS,
   QODER_MODEL_CHOICES,
   QODER_REASONING_EFFORTS,
+  QODER_STATIC_FALLBACK_MARKER,
   buildQoderModelCapabilities,
   buildQoderModelChoiceLabels,
   extractQoderReasoningEffortConfig,
@@ -529,28 +530,33 @@ describe('parseQoderListModelsOutput & parseQoderAcpAvailableModels', () => {
 });
 
 describe('buildQoderModelCapabilities', () => {
-  it('builds static capabilities with empirically verified reasoning efforts and defaults', () => {
+  it('builds static capabilities with empirically verified reasoning efforts, display names, defaults, and static-fallback marker', () => {
     const caps = buildQoderModelCapabilities();
     expect(caps).toHaveLength(18);
     expect(caps.map(c => c.slug)).toEqual([...QODER_MODEL_CHOICES]);
+    expect((caps as unknown as Record<string, unknown>)[QODER_STATIC_FALLBACK_MARKER]).toBe(true);
+    expect(Object.keys(caps)).not.toContain(QODER_STATIC_FALLBACK_MARKER);
 
     const bySlug = new Map(caps.map(c => [c.slug, c]));
     expect(bySlug.get('ultimate')).toEqual({
       slug: 'ultimate',
+      displayName: 'Ultimate',
       serviceTiers: [],
       reasoningEfforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
       defaultReasoningEffort: 'xhigh',
     });
     expect(bySlug.get('gmodel_latest')).toEqual({
       slug: 'gmodel_latest',
+      displayName: 'GLM-5.4',
       serviceTiers: [],
       reasoningEfforts: ['none', 'low', 'high', 'max'],
       defaultReasoningEffort: 'high',
     });
-    expect(bySlug.get('fast')).toEqual({ slug: 'fast', serviceTiers: [] });
-    expect(bySlug.get('efficient')).toEqual({ slug: 'efficient', serviceTiers: [] });
-    expect(bySlug.get('auto')).toEqual({ slug: 'auto', serviceTiers: [] });
-    expect(bySlug.get('qmodel_latest')).toEqual({ slug: 'qmodel_latest', serviceTiers: [] });
+    expect(bySlug.get('smodel')).toEqual({ slug: 'smodel', displayName: 'Sonus', serviceTiers: [] });
+    expect(bySlug.get('fast')).toEqual({ slug: 'fast', displayName: 'Fast', serviceTiers: [] });
+    expect(bySlug.get('efficient')).toEqual({ slug: 'efficient', displayName: 'Efficient', serviceTiers: [] });
+    expect(bySlug.get('auto')).toEqual({ slug: 'auto', displayName: 'Auto', serviceTiers: [] });
+    expect(bySlug.get('qmodel_latest')).toEqual({ slug: 'qmodel_latest', displayName: 'Qwen4-Max', serviceTiers: [] });
   });
 
   it('applies dynamic ACP models and per-model effortByModel overrides (including clearing)', () => {
@@ -576,26 +582,31 @@ describe('buildQoderModelCapabilities', () => {
       effortByModel,
       defaultEffortByModel,
     });
+    expect((caps as unknown as Record<string, unknown>)[QODER_STATIC_FALLBACK_MARKER]).toBeUndefined();
 
     expect(caps).toEqual([
       {
         slug: 'ultimate',
+        displayName: 'Ultimate',
         serviceTiers: [],
         reasoningEfforts: ['low', 'high'],
         defaultReasoningEffort: 'high',
       },
       {
         slug: 'qmodel_latest',
+        displayName: 'Qwen4-Max',
         serviceTiers: [],
         reasoningEfforts: ['none', 'low', 'high', 'max'],
         defaultReasoningEffort: 'high',
       },
       {
         slug: 'fast',
+        displayName: 'Fast',
         serviceTiers: [],
       },
       {
         slug: 'byok/o3',
+        displayName: 'OpenAI o3',
         serviceTiers: [],
         reasoningEfforts: ['low', 'medium', 'high'],
       },
@@ -607,7 +618,7 @@ describe('buildQoderModelCapabilities', () => {
       dynamicModels: [{ modelId: 'ultimate', name: 'Ultimate' }],
       effortByModel: new Map([['ultimate', []]]),
     });
-    expect(caps).toEqual([{ slug: 'ultimate', serviceTiers: [] }]);
+    expect(caps).toEqual([{ slug: 'ultimate', displayName: 'Ultimate', serviceTiers: [] }]);
   });
 
   it('drops a dynamic default effort that is absent from the advertised effort list', () => {
@@ -623,6 +634,7 @@ describe('buildQoderModelCapabilities', () => {
     expect(capsWithStaticFallback).toEqual([
       {
         slug: 'gmodel_latest',
+        displayName: 'GLM-5.4',
         serviceTiers: [],
         reasoningEfforts: ['none', 'low', 'high', 'max'],
         defaultReasoningEffort: 'high',
@@ -636,7 +648,7 @@ describe('buildQoderModelCapabilities', () => {
       defaultEffortByModel: new Map([['smodel', 'xhigh']]),
     });
     expect(capsWithoutStaticDefault).toEqual([
-      { slug: 'smodel', serviceTiers: [], reasoningEfforts: ['low', 'high'] },
+      { slug: 'smodel', displayName: 'Sonus', serviceTiers: [], reasoningEfforts: ['low', 'high'] },
     ]);
   });
 
@@ -667,12 +679,14 @@ describe('buildQoderModelCapabilities', () => {
     expect(caps).toEqual([
       {
         slug: 'gmodel_latest',
+        displayName: 'GLM-5.4',
         serviceTiers: [],
         reasoningEfforts: ['none', 'low', 'high', 'max'],
         defaultReasoningEffort: 'high',
       },
       {
         slug: 'openrouter/claude-sonnet-4',
+        displayName: 'Claude Sonnet 4',
         serviceTiers: [],
       },
       {
@@ -718,12 +732,14 @@ describe('buildQoderModelCapabilities', () => {
     expect(caps).toEqual([
       {
         slug: 'gmodel_latest',
+        displayName: 'GLM-5.4',
         serviceTiers: [],
         reasoningEfforts: ['none', 'low', 'high', 'max'],
         defaultReasoningEffort: 'high',
       },
       {
         slug: 'my-gateway/R1',
+        displayName: 'Gateway R1',
         serviceTiers: [],
         reasoningEfforts: ['low', 'high'],
         defaultReasoningEffort: 'high',

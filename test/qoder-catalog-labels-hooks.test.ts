@@ -1,0 +1,378 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
+import { createQodercliAdapter } from '../src/adapters/cli/qodercli.js';
+import { createDispatchModelDetector } from '../src/cli/dispatch-model-probe.js';
+import { resolveDispatchLaunchSpec } from '../src/core/dispatch-launch-spec.js';
+import { isConversationTranscriptKind } from '../src/core/quota-fallback-chain-switch.js';
+import { catalogModelLabels } from '../src/dashboard/web/bot-defaults.js';
+import { invalidateGlobalConfigCache } from '../src/global-config.js';
+import { buildDefaultModelPickerCard, buildSessionModelPickerCard } from '../src/im/lark/session-model-picker.js';
+import { getConfigCardData } from '../src/services/bot-config-store.js';
+import { buildModelChoicesResponse, createModelCatalog } from '../src/services/model-catalog.js';
+import { QODER_MODEL_CHOICES, QODER_STATIC_FALLBACK_MARKER } from '../src/services/qoder-model-catalog.js';
+import {
+  ONE_SHOT_ARGV,
+  generateOneShotTitle,
+  oneShotTitleAllowed,
+  supportsOneShotTitle,
+} from '../src/services/session-group-title.js';
+import { resolveNodeExecutable } from './helpers/ts-runner.js';
+
+const tempDirs: string[] = [];
+const savedEnv: Record<string, string | undefined> = {};
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function setEnv(key: string, value: string | undefined): void {
+  if (!(key in savedEnv)) savedEnv[key] = process.env[key];
+  if (value === undefined) delete process.env[key];
+  else process.env[key] = value;
+}
+
+afterEach(() => {
+  __testOnly_resetBotRegistry();
+  for (const [key, value] of Object.entries(savedEnv)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+    delete savedEnv[key];
+  }
+  invalidateGlobalConfigCache();
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('Qoder model catalog offline fallback cache non-poisoning', () => {
+  it('marks offline --list-models fallback, skips the 10-minute cache, and recovers when live output returns', async () => {
+    const dir = makeTempDir('botmux-qoder-cache-');
+    const cfgDir = join(dir, 'qoder-cfg');
+    mkdirSync(cfgDir, { recursive: true });
+    const stateFile = join(dir, 'state');
+    const countFile = join(dir, 'count');
+    writeFileSync(stateFile, 'offline');
+    writeFileSync(countFile, '');
+
+    const fakeBin = join(dir, 'qodercli-fake');
+    writeFileSync(
+      fakeBin,
+      `#!/bin/sh
+echo "1" >> "${countFile}"
+if [ "$(cat "${stateFile}")" = "offline" ]; then
+  echo "Not logged in. Run qodercli login." >&2
+  exit 1
+fi
+printf "MODEL\\nUltimate\\nSonus\\nGLM-5.4\\nbyok/live-model\\n"
+`,
+      { mode: 0o755 },
+    );
+
+    const adapter = createQodercliAdapter(fakeBin);
+
+    // 1) Direct adapter capabilities and slugs both carry non-enumerable static-fallback marker when offline.
+    const offlineCaps = await adapter.detectModelCapabilities!({ env: { QODER_CONFIG_DIR: cfgDir } });
+    expect(offlineCaps).not.toBeNull();
+    expect((offlineCaps as unknown as Record<string, unknown>)[QODER_STATIC_FALLBACK_MARKER]).toBe(true);
+    expect(Object.keys(offlineCaps!)).not.toContain(QODER_STATIC_FALLBACK_MARKER);
+
+    const offlineSlugs = await adapter.detectModels!({ env: { QODER_CONFIG_DIR: cfgDir } });
+    expect(offlineSlugs).not.toBeNull();
+    expect((offlineSlugs as unknown as Record<string, unknown>)[QODER_STATIC_FALLBACK_MARKER]).toBe(true);
+
+    // Reset counter before testing model-catalog caching behavior.
+    writeFileSync(countFile, '');
+    const catalog = createModelCatalog();
+    let nowMs = 1_000;
+    const opts = {
+      now: () => nowMs,
+      adapterFactory: () => adapter,
+      probeEnv: { QODER_CONFIG_DIR: cfgDir },
+      runtimeExecutable: fakeBin,
+    };
+
+    // 2) Offline call returns static fallback with staticFallback=true and does NOT write to TTL cache.
+    const first = await catalog.detectModelCatalog('qodercli', opts);
+    expect(first?.staticFallback).toBe(true);
+    expect(first?.models).toEqual([...QODER_MODEL_CHOICES]);
+    expect(readFileSync(countFile, 'utf8').trim().split('\n').filter(Boolean)).toHaveLength(1);
+
+    // 3) Second call 1s later (well within 10min TTL) MUST re-probe instead of serving poisoned fallback.
+    nowMs += 1_000;
+    writeFileSync(stateFile, 'online');
+    const second = await catalog.detectModelCatalog('qodercli', opts);
+    expect(second?.staticFallback).toBeUndefined();
+    expect(second?.models).toEqual(['ultimate', 'smodel', 'gmodel_latest', 'byok/live-model']);
+    expect(readFileSync(countFile, 'utf8').trim().split('\n').filter(Boolean)).toHaveLength(2);
+
+    // 4) Third call 1s later hits the 10-minute TTL cache (no extra CLI exec).
+    nowMs += 1_000;
+    const third = await catalog.detectModelCatalog('qodercli', opts);
+    expect(third?.models).toEqual(['ultimate', 'smodel', 'gmodel_latest', 'byok/live-model']);
+    expect(readFileSync(countFile, 'utf8').trim().split('\n').filter(Boolean)).toHaveLength(2);
+  });
+
+  it('reports source=static in buildModelChoicesResponse when Qoder --list-models is offline, and source=live with displayName when online', async () => {
+    const dir = makeTempDir('botmux-qoder-resp-');
+    const cfgDir = join(dir, 'qoder-cfg');
+    mkdirSync(cfgDir, { recursive: true });
+    const stateFile = join(dir, 'state');
+    writeFileSync(stateFile, 'offline');
+    const fakeBin = join(dir, 'qodercli-resp');
+    writeFileSync(
+      fakeBin,
+      `#!/bin/sh
+if [ "$(cat "${stateFile}")" = "offline" ]; then
+  exit 1
+fi
+printf "MODEL\\nSonus\\nGLM-5.4\\n"
+`,
+      { mode: 0o755 },
+    );
+
+    const adapter = createQodercliAdapter(fakeBin);
+    const runtimeContext = `qoder-resp-${Date.now()}-${Math.random()}`;
+    const offlineResp = await buildModelChoicesResponse('qodercli', {
+      adapterFactory: () => adapter,
+      probeEnv: { QODER_CONFIG_DIR: cfgDir },
+      runtimeExecutable: fakeBin,
+      runtimeContext,
+    });
+    expect(offlineResp.source).toBe('static');
+    expect(offlineResp.modelCapabilities?.find(c => c.slug === 'smodel')?.displayName).toBe('Sonus');
+
+    // Recover online with the SAME runtimeContext: offline response must not have poisoned singletonCache!
+    writeFileSync(stateFile, 'online');
+    const onlineResp = await buildModelChoicesResponse('qodercli', {
+      adapterFactory: () => adapter,
+      probeEnv: { QODER_CONFIG_DIR: cfgDir },
+      runtimeExecutable: fakeBin,
+      runtimeContext,
+    });
+    expect(onlineResp.source).toBe('live');
+    expect(onlineResp.models).toEqual(['smodel', 'gmodel_latest']);
+    expect(onlineResp.modelCapabilities).toEqual([
+      { slug: 'smodel', displayName: 'Sonus', serviceTiers: [] },
+      { slug: 'gmodel_latest', displayName: 'GLM-5.4', serviceTiers: [] },
+    ]);
+  });
+
+  it('rejects Qoder static fallback in resolveDispatchLaunchSpec and createDispatchModelDetector', async () => {
+    const dir = makeTempDir('botmux-qoder-dispatch-');
+    const cfgDir = join(dir, 'qoder-cfg');
+    mkdirSync(cfgDir, { recursive: true });
+    const fakeBin = join(dir, 'qodercli-offline');
+    writeFileSync(fakeBin, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const adapter = createQodercliAdapter(fakeBin);
+
+    // Direct resolveDispatchLaunchSpec rejects QODER_STATIC_FALLBACK_MARKER array.
+    const directRes = await resolveDispatchLaunchSpec({
+      requested: { model: 'smodel' },
+      target: { cliId: 'qodercli' },
+      detectModels: () => adapter.detectModels!({ env: { QODER_CONFIG_DIR: cfgDir } }),
+    });
+    expect(directRes.ok).toBe(false);
+
+    // Dispatch detector also fails closed via cached model catalog.
+    const detector = createDispatchModelDetector({
+      target: { larkAppId: 'cli_qoder_dispatch_offline', cliId: 'qodercli', env: { QODER_CONFIG_DIR: cfgDir } } as any,
+      callerEnv: { PATH: process.env.PATH },
+      adapter,
+      catalog: createModelCatalog(),
+    });
+    await expect(detector()).resolves.toBeNull();
+  });
+});
+
+describe('Friendly Qoder model display labels across pickers and Dashboard', () => {
+  it('renders human-readable Qoder model names in session /models picker while keeping exact modelId values', () => {
+    registerBot({
+      larkAppId: 'cli_qoder_picker',
+      larkAppSecret: 'secret',
+      cliId: 'qodercli',
+      allowedUsers: ['ou_owner'],
+    } as any);
+
+    const ds = {
+      larkAppId: 'cli_qoder_picker',
+      chatId: 'oc_qoder',
+      activeModel: 'smodel',
+      session: {
+        sessionId: 'sess-qoder-picker',
+        chatId: 'oc_qoder',
+        cliId: 'qodercli',
+        model: 'smodel',
+      },
+    } as any;
+
+    const card = JSON.parse(buildSessionModelPickerCard(
+      ds,
+      'om_root',
+      ['smodel', 'cmodel', 'jmodel', 'gmodel_latest', 'qmodel_latest', 'dmodel', 'mmodel', 'byok/o3'],
+      'smodel',
+      'en',
+      'session_model_pick',
+      undefined,
+      undefined,
+      { 'byok/o3': 'OpenAI o3' },
+    ));
+
+    const selectAction = card.elements
+      .flatMap((el: any) => el.actions ?? [])
+      .find((action: any) => action.tag === 'select_static');
+    expect(selectAction).toBeDefined();
+    expect(selectAction.initial_option).toBe('smodel');
+    expect(selectAction.placeholder.content).toBe('Sonus');
+
+    const optionPairs = selectAction.options.map((opt: any) => [opt.value, opt.text.content]);
+    expect(optionPairs).toEqual([
+      ['smodel', 'Sonus (current)'],
+      ['cmodel', 'Cantus'],
+      ['jmodel', 'Step-5'],
+      ['gmodel_latest', 'GLM-5.4'],
+      ['qmodel_latest', 'Qwen4-Max'],
+      ['dmodel', 'DeepSeek-V4-Pro'],
+      ['mmodel', 'MiniMax-M3.1-Flash'],
+      ['byok/o3', 'OpenAI o3'],
+    ]);
+  });
+
+  it('renders friendly Qoder model names in default model picker card while keeping exact modelId values', () => {
+    const card = JSON.parse(buildDefaultModelPickerCard(
+      'cli_qoder_default',
+      ['smodel', 'cmodel', 'gmodel_latest', 'mmodel'],
+      'gmodel_latest',
+      'en',
+      'qodercli',
+      { cliId: 'qodercli' },
+    ));
+
+    const selectAction = card.elements
+      .flatMap((el: any) => el.actions ?? [])
+      .find((action: any) => action.tag === 'select_static');
+    expect(selectAction).toBeDefined();
+    expect(selectAction.initial_option).toBe('gmodel_latest');
+    expect(selectAction.placeholder.content).toBe('GLM-5.4');
+    expect(selectAction.options.slice(1).map((opt: any) => [opt.value, opt.text.content])).toEqual([
+      ['smodel', 'Sonus'],
+      ['cmodel', 'Cantus'],
+      ['gmodel_latest', 'GLM-5.4'],
+      ['mmodel', 'MiniMax-M3.1-Flash'],
+    ]);
+  });
+
+  it('populates modelChoiceLabels for qodercli bots in /botconfig card data and Dashboard catalogModelLabels', () => {
+    registerBot({
+      larkAppId: 'cli_qoder_config_card',
+      larkAppSecret: 'secret',
+      cliId: 'qodercli',
+      model: 'smodel',
+      allowedUsers: ['ou_owner'],
+    } as any);
+
+    const cardData = getConfigCardData('cli_qoder_config_card', ['smodel', 'cmodel', 'jmodel', 'gmodel_latest']);
+    expect(cardData?.model).toBe('smodel');
+    expect(cardData?.modelChoices).toEqual(['smodel', 'cmodel', 'jmodel', 'gmodel_latest']);
+    expect(cardData?.modelChoiceLabels).toEqual({
+      smodel: 'Sonus',
+      cmodel: 'Cantus',
+      jmodel: 'Step-5',
+      gmodel_latest: 'GLM-5.4',
+    });
+
+    const dashLabels = catalogModelLabels(
+      ['smodel', 'cmodel', 'jmodel', 'gmodel_latest', 'qmodel_latest', 'dmodel', 'mmodel'],
+      undefined,
+      'qodercli',
+    );
+    expect(dashLabels).toEqual({
+      smodel: 'Sonus',
+      cmodel: 'Cantus',
+      jmodel: 'Step-5',
+      gmodel_latest: 'GLM-5.4',
+      qmodel_latest: 'Qwen4-Max',
+      dmodel: 'DeepSeek-V4-Pro',
+      mmodel: 'MiniMax-M3.1-Flash',
+    });
+  });
+});
+
+describe('Quota-fallback cross-CLI transcript handoff allowlist', () => {
+  it('allows qoder-jsonl native transcripts while excluding atomcode index metadata', () => {
+    expect(isConversationTranscriptKind('qoder-jsonl')).toBe(true);
+    expect(isConversationTranscriptKind('atomcode')).toBe(false);
+    expect(isConversationTranscriptKind('minimax')).toBe(false);
+    expect(isConversationTranscriptKind('claude')).toBe(true);
+  });
+});
+
+describe('Qoder and AtomCode auto session/group title one-shot hooks', () => {
+  it.each([
+    {
+      cliId: 'qodercli' as const,
+      expectedPrefix: ['--permission-mode', 'dont_ask', '--tools', '', '--no-session-persistence', '-p', '--'],
+    },
+    {
+      cliId: 'atomcode' as const,
+      expectedPrefix: ['--ephemeral', '--no-tools', '--no-telemetry', '--dev', '-p'],
+    },
+  ])('executes generateOneShotTitle for $cliId with verified non-interactive argv ordering', async ({ cliId, expectedPrefix }) => {
+    if (process.platform === 'win32') return;
+    const home = makeTempDir(`botmux-title-${cliId}-`);
+    const configFile = join(home, 'global.json');
+    const argvLog = join(home, 'argv.json');
+    writeFileSync(configFile, '{}');
+    setEnv('HOME', home);
+    setEnv('USERPROFILE', home);
+    setEnv('SESSION_DATA_DIR', join(home, '.botmux', 'data'));
+    setEnv('BOTMUX_GLOBAL_CONFIG_FILE', configFile);
+    setEnv('BOTMUX_SANDBOX', '0');
+    invalidateGlobalConfigCache();
+
+    const node = resolveNodeExecutable();
+    if (!node) throw new Error('real Node executable is required for one-shot title fixture');
+    const fakeCli = join(home, `fake-${cliId}.mjs`);
+    writeFileSync(
+      fakeCli,
+      `#!${node}
+import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(argvLog)}, JSON.stringify(process.argv.slice(2)));
+console.log('Refactor Auth Flow');
+`,
+      { mode: 0o700 },
+    );
+
+    expect(supportsOneShotTitle(cliId)).toBe(true);
+    expect(ONE_SHOT_ARGV[cliId]?.slice(1)).toEqual(expectedPrefix);
+    expect(oneShotTitleAllowed({ cliId, sandbox: 'off' })).toBe(true);
+
+    const appId = `cli_title_${cliId}`;
+    registerBot({
+      larkAppId: appId,
+      larkAppSecret: 'secret',
+      cliId,
+      cliPathOverride: fakeCli,
+      sandbox: 'off',
+      allowedUsers: ['ou_owner'],
+    } as any);
+
+    const title = await generateOneShotTitle({
+      larkAppId: appId,
+      chatId: `oc_title_${cliId}`,
+      userText: 'Please refactor the OAuth login callback',
+      maxLen: 20,
+      logTag: `test-${cliId}`,
+    });
+
+    expect(title).toBe('Refactor Auth Flow');
+    const observedArgv = JSON.parse(readFileSync(argvLog, 'utf8')) as string[];
+    expect(observedArgv.slice(0, expectedPrefix.length)).toEqual(expectedPrefix);
+    expect(observedArgv).toHaveLength(expectedPrefix.length + 1);
+    expect(observedArgv.at(-1)).toContain('Please refactor the OAuth login callback');
+  });
+});

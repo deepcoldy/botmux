@@ -10,7 +10,8 @@ import { createCliAdapterSync } from '../../adapters/cli/registry.js';
 import { staticModelChoices, mergeModelChoices, detectModelCatalog } from '../../services/model-catalog.js';
 import { modelCatalogProbeContext, type ModelCatalogProbeContext } from '../../dashboard/model-catalog-request.js';
 import { freshClaudeStrictModels, authorizeClaudeModelWrite } from '../../services/claude-replace-policy.js';
-import { isTtadkWrapper, lookupCliSelectionForBotShape, selectionKeyForBot, ttadkAcceptsModel } from '../../setup/cli-selection.js';
+import { isTtadkWrapper, lookupCliSelection, lookupCliSelectionForBotShape, selectionKeyForBot, ttadkAcceptsModel } from '../../setup/cli-selection.js';
+import { buildQoderModelChoiceLabels } from '../../services/qoder-model-catalog.js';
 import { t, type Locale } from '../../i18n/index.js';
 import { cliHasNoRawPassthroughSurface } from '../../core/passthrough-commands.js';
 import { canOperate } from './event-dispatcher.js';
@@ -83,13 +84,70 @@ async function pickerLoad(key: string, cfg: BotConfig, session?: DaemonSession):
   } catch { return unavailable; }
 }
 
-function modelOptionLabel(model: string, load: ModelPickerLoad | undefined, loc: Locale): string {
-  if (!load) return model;
+function capabilitiesModelLabels(
+  capabilities: readonly { readonly slug: string; readonly displayName?: string }[] | undefined,
+): Record<string, string> | undefined {
+  if (!capabilities || capabilities.length === 0) return undefined;
+  const labels: Record<string, string> = {};
+  let count = 0;
+  for (const entry of capabilities) {
+    const slug = entry.slug.trim();
+    const displayName = entry.displayName?.trim();
+    if (!slug || !displayName || displayName === slug) continue;
+    Object.defineProperty(labels, slug, {
+      value: displayName,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    count += 1;
+  }
+  return count > 0 ? labels : undefined;
+}
+
+function resolveModelChoiceLabels(
+  cliId: string | undefined,
+  models: readonly string[],
+  extra?: Readonly<Record<string, string>>,
+): Readonly<Record<string, string>> | undefined {
+  if (cliId !== 'qodercli') return extra;
+  const labels = buildQoderModelChoiceLabels(models);
+  if (!extra) return labels;
+  for (const [slug, label] of Object.entries(extra)) {
+    const trimmed = label.trim();
+    if (!trimmed) continue;
+    Object.defineProperty(labels, slug, {
+      value: trimmed,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return labels;
+}
+
+function displayModelName(
+  model: string,
+  labels?: Readonly<Record<string, string>>,
+): string {
+  return labels && Object.prototype.hasOwnProperty.call(labels, model)
+    ? labels[model]!
+    : model;
+}
+
+function modelOptionLabel(
+  model: string,
+  load: ModelPickerLoad | undefined,
+  loc: Locale,
+  labels?: Readonly<Record<string, string>>,
+): string {
+  const display = displayModelName(model, labels);
+  if (!load) return display;
   const percent = load.loads?.get(model.trim().toLowerCase());
   const label = percent === undefined
     ? t('card.models.load_unknown', undefined, loc)
     : t('card.models.load_percent', { percent }, loc);
-  return `${model} · ${label}`;
+  return `${display} · ${label}`;
 }
 
 function modelLoadNote(load: ModelPickerLoad | undefined, loc: Locale) {
@@ -154,6 +212,8 @@ export interface ResolvedPickerCatalogue {
    * configured/custom/active/pinned/静态内置都不得回灌为选项，当前值只作占位状态。
    */
   readonly replaceBuiltIn: boolean;
+  /** Optional `modelId -> displayName` labels from live/static capabilities. */
+  readonly modelLabels?: Readonly<Record<string, string>>;
 }
 
 /**
@@ -165,7 +225,11 @@ export interface ResolvedPickerCatalogue {
 async function detectPickerCatalogueWithProbe(
   key: string,
   probe: ModelCatalogProbeContext,
-): Promise<{ models: readonly string[] | null; replaceBuiltIn: boolean }> {
+): Promise<{
+  models: readonly string[] | null;
+  replaceBuiltIn: boolean;
+  modelLabels?: Readonly<Record<string, string>>;
+}> {
   try {
     const catalog = await detectModelCatalog(key, {
       runtimeContext: probe.runtimeContext,
@@ -179,9 +243,11 @@ async function detectPickerCatalogueWithProbe(
         requestedCliId === probe.cliId && probe.configDir ? { configDir: probe.configDir } : undefined,
       ),
     });
+    const modelLabels = capabilitiesModelLabels(catalog?.modelCapabilities);
     return {
       models: catalog?.models ?? null,
       replaceBuiltIn: catalog?.claudePickerReplace === true,
+      ...(modelLabels ? { modelLabels } : {}),
     };
   } catch {
     return { models: null, replaceBuiltIn: false };
@@ -191,7 +257,11 @@ async function detectPickerCatalogueWithProbe(
 async function detectPickerCatalogue(
   key: string,
   botConfig: BotConfig | undefined,
-): Promise<{ models: readonly string[] | null; replaceBuiltIn: boolean }> {
+): Promise<{
+  models: readonly string[] | null;
+  replaceBuiltIn: boolean;
+  modelLabels?: Readonly<Record<string, string>>;
+}> {
   try {
     const probe = modelCatalogProbeContext(key, botConfig, process.env);
     if (!probe.canProbe) return { models: null, replaceBuiltIn: false };
@@ -280,6 +350,7 @@ async function resolvedPickerCatalogue(
   return {
     models: [...new Set([...custom, ...fallback, ...models].filter(accepts))],
     replaceBuiltIn: false,
+    ...(compatible && liveCatalogue.modelLabels ? { modelLabels: liveCatalogue.modelLabels } : {}),
   };
 }
 
@@ -347,7 +418,11 @@ function pickerSource(appId: string, session: DaemonSession | undefined, include
 
 function pickerModels(
   source: PickerSourceSnapshot,
-  live: { models: readonly string[] | null; replaceBuiltIn: boolean } | null,
+  live: {
+    models: readonly string[] | null;
+    replaceBuiltIn: boolean;
+    modelLabels?: Readonly<Record<string, string>>;
+  } | null,
   session?: DaemonSession,
 ): ResolvedPickerCatalogue {
   const { config, useConfigured } = source;
@@ -372,6 +447,7 @@ function pickerModels(
   return {
     models: [...new Set([...custom, ...fallback, ...models].filter(accepts))],
     replaceBuiltIn: false,
+    ...(live?.modelLabels ? { modelLabels: live.modelLabels } : {}),
   };
 }
 
@@ -389,7 +465,11 @@ async function resolvePickerData(
   appId: string, session: DaemonSession | undefined, includeLoad: boolean,
 ): Promise<ResolvedPickerData> {
   let source = pickerSource(appId, session, includeLoad);
-  let live: { models: readonly string[] | null; replaceBuiltIn: boolean } | null = null;
+  let live: {
+    models: readonly string[] | null;
+    replaceBuiltIn: boolean;
+    modelLabels?: Readonly<Record<string, string>>;
+  } | null = null;
   let load: ModelPickerLoad = unknownLoad;
   let stable = false;
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -419,6 +499,7 @@ async function resolvePickerData(
   return {
     models: catalogue.models,
     replaceBuiltIn: catalogue.replaceBuiltIn,
+    ...(catalogue.modelLabels ? { modelLabels: catalogue.modelLabels } : {}),
     load,
     customModelsOnly: source.customModelsOnly,
     cliConfigDir: source.config.cliConfigDir ?? '',
@@ -522,9 +603,11 @@ export function buildSessionModelPickerCard(
   action: ModelPickerAction = 'reply_model_pick',
   load?: ModelPickerLoad,
   privateRecipient?: string,
+  modelLabels?: Readonly<Record<string, string>>,
 ): string {
   // Only render slugs the inject path would accept: a live-detected catalogue
   // entry with exotic characters must not render into a dead option.
+  const cliId = sessionCliId(ds);
   const claude = sessionUsesClaudeCode(ds);
   const claudeEffort = claude ? sessionReasoningControl(ds) : undefined;
   const botConfig = claude || ds.session.modelPin ? getBot(ds.larkAppId).config : undefined;
@@ -537,6 +620,7 @@ export function buildSessionModelPickerCard(
   const startupModelOverride = claude && (ds.session.cliLaunchSnapshot?.startupCommands ?? botConfig?.startupCommands)
     ?.some(command => /^\/model\s+\S/i.test(command.trim()));
   const safeModels = limitModelOptions(models.filter(model => MODEL_SLUG_PATTERN.test(model)), selection, false, observedModel);
+  const labels = resolveModelChoiceLabels(cliId, selection ? [selection, ...safeModels] : safeModels, modelLabels);
   const effort = !claude && action === 'session_model_pick' ? topicReasoningControl(ds) : undefined;
   const binding = {
     session_id: ds.session.sessionId, root_id: rootId, lark_app_id: ds.larkAppId, chat_id: ds.chatId,
@@ -586,12 +670,12 @@ export function buildSessionModelPickerCard(
         tag: 'action',
         actions: [{
           tag: 'select_static',
-          placeholder: { tag: 'plain_text', content: selection || t(claude ? 'card.models.cli_default' : 'card.reply_actions.model', undefined, loc) },
+          placeholder: { tag: 'plain_text', content: selection ? displayModelName(selection, labels) : t(claude ? 'card.models.cli_default' : 'card.reply_actions.model', undefined, loc) },
           ...(selection && safeModels.includes(selection) ? { initial_option: selection } : {}),
           options: safeModels.map(model => ({
             text: {
               tag: 'plain_text',
-              content: modelOptionLabel(model, load, loc)
+              content: modelOptionLabel(model, load, loc, labels)
                 + (observationIsCurrent && model === observedModel ? ` ${t('card.reply_actions.model_current', undefined, loc)}` : ''),
             },
             value: model,
@@ -633,7 +717,7 @@ export async function deliverSessionModelPicker(
   reply: (rootId: string, content: string, msgType?: string) => Promise<string>,
 ): Promise<void> {
   const render = (recipient?: string) => buildSessionModelPickerCard(ds, rootId, data.models,
-    ds.activeModel?.trim() || ds.session.model?.trim() || undefined, loc, action, data.load, recipient);
+    ds.activeModel?.trim() || ds.session.model?.trim() || undefined, loc, action, data.load, recipient, data.modelLabels);
   const changed = () => reply(rootId, t('card.models.changed', undefined, loc));
   if (!data.isCurrent()) { await changed(); return; }
   const privateRecipient = sessionUsesClaudeCode(ds) && ds.scope === 'chat' && ds.chatType !== 'p2p'
@@ -690,6 +774,7 @@ export function defaultModelChoices(appId: string): Promise<readonly string[]> {
 /** 默认模型卡片数据；cliConfigDir 是 models 对应的配置目录代际。 */
 export interface DefaultModelPickerData {
   models: readonly string[];
+  modelLabels?: Readonly<Record<string, string>>;
   load: ModelPickerLoad;
   customModelsOnly: boolean;
   cliConfigDir: string;
@@ -755,6 +840,7 @@ export async function defaultModelPickerData(appId: string): Promise<DefaultMode
     if (generation === defaultPickerGeneration(appId, current)) {
       return {
         models: customModelsOnly ? current.customModels ?? [] : catalogue.models,
+        ...(catalogue.modelLabels ? { modelLabels: catalogue.modelLabels } : {}),
         load,
         customModelsOnly,
         cliConfigDir: current.cliConfigDir ?? '',
@@ -782,13 +868,17 @@ export function buildDefaultModelPickerCard(
   cliConfigDir?: string,
   /** R13：Claude replaceBuiltInOptions 严格目录；为 true 时不把 currentModel 补成选项。 */
   replaceBuiltIn = false,
+  modelLabels?: Readonly<Record<string, string>>,
 ): string {
   const safe = [...models].filter(model => DEFAULT_MODEL_VALUE_PATTERN.test(model));
   // replace 严格目录下当前值若不在声明 options 中，只由 placeholder 作状态展示，
   // 绝不能 unshift 回选项（否则被替换掉的内置模型仍可选可存）。
   if (!customModelsOnly && !replaceBuiltIn && currentModel && DEFAULT_MODEL_VALUE_PATTERN.test(currentModel) && !safe.includes(currentModel)) safe.unshift(currentModel);
+  const cliId = reasoning?.cliId ?? lookupCliSelection(selectionKey)?.cliId;
+  const limited = limitModelOptions(safe, currentModel, true);
+  const labels = resolveModelChoiceLabels(cliId, currentModel ? [currentModel, ...limited] : limited, modelLabels);
   const choices = [{ text: t('card.models.cli_default', undefined, loc), value: CONFIG_UNSET },
-    ...limitModelOptions(safe, currentModel, true).map(model => ({ text: modelOptionLabel(model, load, loc), value: model }))];
+    ...limited.map(model => ({ text: modelOptionLabel(model, load, loc, labels), value: model }))];
   const initial = currentModel && choices.some(c => c.value === currentModel) ? currentModel
     : (customModelsOnly || replaceBuiltIn) && currentModel ? undefined : CONFIG_UNSET;
   const efforts = reasoning ? reasoningEffortsForCliModel(reasoning.cliId, currentModel) : [];
@@ -811,7 +901,7 @@ export function buildDefaultModelPickerCard(
     { tag: 'div', text: { tag: 'plain_text', content: t('card.models.default_effect', undefined, loc) } },
     { tag: 'action', actions: [{ tag: 'select_static',
       ...(initial !== undefined ? { initial_option: initial } : {}),
-      placeholder: { tag: 'plain_text', content: currentModel || t('card.models.cli_default', undefined, loc) },
+      placeholder: { tag: 'plain_text', content: (currentModel ? displayModelName(currentModel, labels) : undefined) || t('card.models.cli_default', undefined, loc) },
       options: choices.map(c => ({ text: { tag: 'plain_text', content: c.text }, value: c.value })),
       value: { action: 'models_default_pick', lark_app_id: appId, selection_key: selectionKey, loc,
         cli_config_dir: cliConfigDir ?? '' },
@@ -893,5 +983,5 @@ export async function showDefaultModelPicker(
   }
   await reply(rootId, buildDefaultModelPickerCard(appId, data.models, current.config.model, loc, selectionKey,
     { cliId: current.config.cliId, effort: current.config.reasoningEffort }, data.load, data.customModelsOnly,
-    cliConfigDir, data.replaceBuiltIn), 'interactive');
+    cliConfigDir, data.replaceBuiltIn, data.modelLabels), 'interactive');
 }
