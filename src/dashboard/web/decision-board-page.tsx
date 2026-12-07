@@ -38,6 +38,7 @@ import {
 } from './decision-board-api.js';
 import {
   BOARD_NAV_STORAGE_KEY,
+  BOARD_STEP_STATUS_LABEL_KEYS,
   boardNeighbors,
   navListFrom,
   parseNavList,
@@ -70,6 +71,9 @@ import {
   boardClock,
   boardItemHash,
   boardRelativeTime,
+  boardStepListTitle,
+  boardStepSummaryText,
+  boardStepsView,
   boardSummaryHash,
   chatTaskLine,
   chatTaskSummaryText,
@@ -83,6 +87,7 @@ import {
   knownTaskHint,
   newSubmitNonce,
   nonChatLinks,
+  openBoardChildCount,
   orderSubmitCandidates,
   parseBoardHash,
   pickBoard,
@@ -106,9 +111,12 @@ import {
   type BoardFile,
   type BoardHint,
   type BoardItem,
+  type BoardItemRef,
   type BoardListResponse,
   type BoardRoute,
   type BoardState,
+  type BoardStepStatus,
+  type BoardStepView,
   type BoardSummary,
   type BoardItemSummary,
   type BoardPageView,
@@ -177,6 +185,65 @@ function StateChip(props: { state: BoardState; stage?: string }) {
   const tr = useT();
   const text = stateChipText(props.state, props.stage, tr);
   return <span className={`dboard-state dboard-state-${props.state}`} title={text}>{text}</span>;
+}
+
+type BoardStepItem = Pick<BoardItem, 'steps'>;
+type BoardStepChildren = readonly BoardItemRef[] | undefined;
+
+/** 列表 / 总览的紧凑分段进度条；悬停可看完整步骤清单。 */
+function StepMini(props: { item: BoardStepItem; children?: BoardStepChildren }) {
+  const tr = useT();
+  const view = boardStepsView(props.item, props.children);
+  if (!view.steps.length) return null;
+  return (
+    <span className="dboard-step-mini" data-step-source={view.derived ? 'children' : 'explicit'}
+      data-step-progress={`${view.summary.completed}/${view.summary.total}`} title={boardStepListTitle(view.steps, tr)}>
+      <span className="dboard-step-mini-track" aria-hidden="true">
+        {view.steps.map((step, index) => <span key={step.id ?? step.childSeq ?? index} className={`dboard-step-segment is-${step.status}`} data-step-status={step.status} />)}
+      </span>
+      <span className="dboard-step-mini-summary">{boardStepSummaryText(view.summary, tr)}</span>
+    </span>
+  );
+}
+
+const BOARD_STEP_ICONS: Record<BoardStepStatus, string> = { done: '✓', active: '●', blocked: '⏸', pending: '○', skipped: '⊘' };
+
+function StepNode(props: { appId: string; step: BoardStepView; index: number }) {
+  const tr = useT();
+  const { step } = props;
+  const body = <>
+    <span className="dboard-step-node-icon" aria-hidden="true">{BOARD_STEP_ICONS[step.status]}</span>
+    <span className="dboard-step-node-body">
+      <span className="dboard-step-node-title"><span className="dboard-step-node-index">{props.index + 1}.</span>{step.label}</span>
+      <span className="dboard-step-node-status">{tr(BOARD_STEP_STATUS_LABEL_KEYS[step.status])}</span>
+      {step.note ? <span className="dboard-step-node-note">{step.note}</span> : null}
+    </span>
+  </>;
+  const className = `dboard-step-node is-${step.status}${step.status === 'active' || step.status === 'blocked' ? ' is-current' : ''}`;
+  return step.childSeq !== undefined ? (
+    <a className={className} href={boardItemHash(props.appId, step.childSeq)} data-child-step={step.childSeq}
+      aria-label={tr('decisionBoard.stepOpenChild', { n: props.index + 1, label: step.label })}>{body}</a>
+  ) : <div className={className} data-step-status={step.status}>{body}</div>;
+}
+
+/** 详情页完整 Stepper；宽屏紧凑网格，350px 侧栏由 CSS 转为纵向时间线。 */
+function StepPanel(props: { appId: string; item: BoardStepItem; children?: BoardStepChildren }) {
+  const tr = useT();
+  const view = boardStepsView(props.item, props.children);
+  if (!view.steps.length) return null;
+  return (
+    <section className="dboard-block dboard-steps" aria-label={tr('decisionBoard.stepsTitle')} data-step-source={view.derived ? 'children' : 'explicit'}>
+      <h2 className="dboard-block-title">
+        {tr('decisionBoard.stepsTitle')}
+        <small>{tr('decisionBoard.stepCount', { done: view.summary.completed, total: view.summary.total })}</small>
+        {view.derived ? <span className="dboard-steps-derived">{tr('decisionBoard.stepsFromChildren')}</span> : null}
+      </h2>
+      <p className="dboard-steps-summary">{boardStepSummaryText(view.summary, tr)}</p>
+      <ol className="dboard-steps-list">
+        {view.steps.map((step, index) => <li key={step.id ?? step.childSeq ?? index}><StepNode appId={props.appId} step={step} index={index} /></li>)}
+      </ol>
+    </section>
+  );
 }
 
 function Markdown(props: { text: string; className?: string }) {
@@ -617,13 +684,15 @@ function BatchList(props: { appId: string; batches: BoardBatch[]; now: number; o
 
 // ─── 汇总页 ─────────────────────────────────────────────────────────────────
 
-/** 待拍板 / 待验收的事项 owner 可以直接关闭（不生成决定）。 */
+/** 所有未结束事项都可由 owner 直接关闭（不生成批次、不唤醒管家）。 */
 function closableInChat(state: BoardState): boolean {
-  return state === 'decide' || state === 'accept';
+  return !isBoardItemEnded(state);
 }
 
 function CloseInChatButton(props: {
-  appId: string; item: Pick<BoardItem, 'seq' | 'rev' | 'state'>; disabled?: boolean;
+  appId: string;
+  item: Pick<BoardItem, 'seq' | 'rev' | 'state'> & { childStats?: ChildStats; children?: readonly BoardItemRef[] };
+  disabled?: boolean;
   beforeClose?(): Promise<unknown>; onChanged(): void;
 }) {
   const tr = useT();
@@ -631,7 +700,16 @@ function CloseInChatButton(props: {
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const [error, setError] = useState('');
+  const [reason, setReason] = useState('');
+  const [closeChildren, setCloseChildren] = useState(true);
+  const openChildren = openBoardChildCount(props.item);
   if (!closableInChat(props.item.state)) return null;
+  function openDialog(): void {
+    setReason('');
+    setCloseChildren(true);
+    setError('');
+    setOpen(true);
+  }
   async function closeOnly(): Promise<void> {
     if (busyRef.current) return;
     busyRef.current = true;
@@ -640,7 +718,10 @@ function CloseInChatButton(props: {
     try {
       // Settle autosave before clearing this item's draft; never submit it.
       await props.beforeClose?.();
-      await closeBoardItemInChat(props.appId, props.item.seq, props.item.rev);
+      await closeBoardItemInChat(props.appId, props.item.seq, props.item.rev, {
+        ...(reason.trim() ? { reason: reason.trim() } : {}),
+        ...(openChildren > 0 ? { closeChildren } : {}),
+      });
       setOpen(false);
       props.onChanged();
     } catch (err) {
@@ -652,12 +733,24 @@ function CloseInChatButton(props: {
   }
   return <>
     <button type="button" className="dboard-text-btn" disabled={props.disabled || busy}
-      data-action="close-in-chat" onClick={() => setOpen(true)}>{tr('decisionBoard.closeInChat')}</button>
+      data-action="close-in-chat" onClick={openDialog}>{tr('decisionBoard.closeInChat')}</button>
     <ModalDialog open={open} className="confirm-modal-dialog" aria-label={tr('decisionBoard.closeInChatTitle')}
       backdropClose={!busy} onRequestClose={() => { if (!busy) setOpen(false); }}>
       <div className="confirm-modal-card">
         <h3 className="confirm-modal-title">{tr('decisionBoard.closeInChatTitle')}</h3>
         <p className="confirm-modal-message">{tr('decisionBoard.closeInChatBody')}</p>
+        <label className="dboard-close-reason">
+          <span>{tr('decisionBoard.closeReasonLabel')}</span>
+          <input type="text" value={reason} maxLength={200} disabled={busy} data-action="close-reason"
+            placeholder={tr('decisionBoard.closeReasonPlaceholder')} onChange={event => setReason(event.currentTarget.value)} />
+        </label>
+        {openChildren > 0 ? (
+          <label className="dboard-close-children">
+            <input type="checkbox" checked={closeChildren} disabled={busy} data-action="close-children"
+              onChange={event => setCloseChildren(event.currentTarget.checked)} />
+            <span>{tr('decisionBoard.closeChildren', { n: openChildren })}</span>
+          </label>
+        ) : null}
         {error ? <p className="confirm-modal-message dboard-error-line" role="alert">{error}</p> : null}
         <div className="confirm-modal-footer">
           <button type="button" className="btn-cancel" disabled={busy} onClick={() => setOpen(false)}>{tr('decisionBoard.cancel')}</button>
@@ -721,6 +814,7 @@ function BoardRow(props: { appId: string; item: BoardListResponse['items'][numbe
             <span className="dboard-seq">#{item.seq}</span>
             <strong>{item.title}</strong>
           </span>
+          <StepMini item={item} children={item.children} />
           <RowTreeLine item={item} showParent={depth === 0} />
           {item.state === 'closed' ? <span className="dboard-row-ask">{tr('decisionBoard.closeInChatDone')}</span> : null}
           {asking && (question || item.recommend) ? (
@@ -771,7 +865,7 @@ function TrackingChips(props: { item: Parameters<typeof trackingView>[0]; now: n
   );
 }
 
-function OverviewRowItem(props: { appId: string; row: ReturnType<typeof buildBoardOverview<BoardItemSummary>>[number]['rows'][number]; now: number }) {
+function OverviewRowItem(props: { appId: string; row: ReturnType<typeof buildBoardOverview<BoardItemSummary>>[number]['rows'][number]; now: number; onChanged(): void }) {
   const { item, depth, group } = props.row;
   return (
     <li className={`dboard-ov-row${group ? '' : ' is-context'}`} data-seq={item.seq} data-group={group ?? 'context'}
@@ -783,6 +877,7 @@ function OverviewRowItem(props: { appId: string; row: ReturnType<typeof buildBoa
           <strong>{item.title}</strong>
           {item.unseen ? <span className="dboard-row-dot" aria-hidden="true">●</span> : null}
         </span>
+        <StepMini item={item} children={item.children} />
         {/* 顶格却有上级：搜索把上级筛掉了，写明属于谁。 */}
         {!depth && item.parent ? <RowTreeLine item={{ ...item, childStats: undefined }} showParent /> : null}
         <span className="dboard-ov-meta">
@@ -791,6 +886,7 @@ function OverviewRowItem(props: { appId: string; row: ReturnType<typeof buildBoa
           <ChildProgress state={item.state} stats={item.childStats} />
         </span>
       </a>
+      <span className="dboard-ov-actions"><CloseInChatButton appId={props.appId} item={item} onChanged={props.onChanged} /></span>
     </li>
   );
 }
@@ -799,7 +895,7 @@ function OverviewRowItem(props: { appId: string; row: ReturnType<typeof buildBoa
  * 总览：所有没结束的事项一屏看完，按「最该看的在最上面」分组（规则见 overview.ts）。每项写状态和阶段、在等谁、
  * 最近一次进展、下次复查；一棵任务树整体放在它里面最该看的那一项所在的组。
  */
-function BoardOverview(props: { appId: string; items: readonly BoardItemSummary[]; sections: ReturnType<typeof buildBoardOverview<BoardItemSummary>>; now: number }) {
+function BoardOverview(props: { appId: string; items: readonly BoardItemSummary[]; sections: ReturnType<typeof buildBoardOverview<BoardItemSummary>>; now: number; onChanged(): void }) {
   const tr = useT();
   // 顶上这一排按每一项自己的组数：一棵树被排进「要你拍板」时，树里过了复查时间的子任务照样算进「过了复查时间」。
   const counts = overviewGroupCounts(props.items, props.now);
@@ -820,7 +916,7 @@ function BoardOverview(props: { appId: string; items: readonly BoardItemSummary[
             <small>{tr(OVERVIEW_GROUP_KEYS[section.group].hint)}</small>
           </h2>
           <ul className="dboard-list dboard-ov-list">
-            {section.rows.map(row => <OverviewRowItem key={row.item.seq} appId={props.appId} row={row} now={props.now} />)}
+            {section.rows.map(row => <OverviewRowItem key={row.item.seq} appId={props.appId} row={row} now={props.now} onChanged={props.onChanged} />)}
           </ul>
         </section>
       ))}
@@ -1022,7 +1118,7 @@ export function BoardSummaryView(props: { route: BoardRoute }) {
           {currentList ? (
             overview ? (
               overview.length
-                ? <BoardOverview appId={activeAppId} items={items} sections={overview} now={now} />
+                ? <BoardOverview appId={activeAppId} items={items} sections={overview} now={now} onChanged={() => setReloadTick(n => n + 1)} />
                 : <p className="dboard-empty-line">{debouncedQuery ? tr('decisionBoard.emptySearch', { q: debouncedQuery }) : tr(BOARD_EMPTY_VIEW_KEYS[view])}</p>
             ) : items.length ? (
               <ul className={`dboard-list${listLoading ? ' is-loading' : ''}`}>
@@ -1811,11 +1907,12 @@ export function ItemDetailView(props: { appId: string; seq: number }) {
       {/* 包一层块容器：.page 是 grid，按钮直接做格子会被拉满整行（文字居中、整行都能点到）。 */}
       {closableInChat(item.state) ? (
         <div>
-          <CloseInChatButton appId={appId} item={item} disabled={uploads.length > 0}
+          <CloseInChatButton appId={appId} item={{ ...item, childStats: detail.childStats, children: detail.children }} disabled={uploads.length > 0}
             beforeClose={() => editor.flush()} onChanged={() => { editor.reset(null); void load({ resetDraft: true }); }} />
         </div>
       ) : null}
       {item.state === 'closed' ? <p className="dboard-detail-meta" role="status">{tr('decisionBoard.closeInChatDone')}</p> : null}
+      <StepPanel appId={appId} item={item} children={detail.children} />
       <HintBanner hint={item.hint} />
       <TaskHintChip hint={detail.taskHint} banner />
       <ChatPanel seq={item.seq} view={itemChatView(item, detail.links)} />

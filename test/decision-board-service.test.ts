@@ -125,14 +125,15 @@ describe('close in chat', () => {
     await service.redeliverUndelivered();
     expect(delivered).toEqual([]);
   });
-  it('rejects stale versions, wrong state and disabled steward without modifying anything', async () => {
+  it('rejects stale versions and disabled steward without modifying anything', async () => {
     const item = await addDecideItem();
     expect(() => service.closeInChat(item.seq, item.rev - 1, 'local')).toThrow();
     expect(service.detail(item.seq, 'owner').item.state).toBe('decide');
     service.store().updateItem(APP, item.seq, { state: 'active' });
-    expect(() => service.closeInChat(item.seq, item.rev + 1, 'local')).toThrow();
-    steward = undefined;
     expect(() => service.closeInChat(item.seq, item.rev, 'local')).toThrow();
+    expect(service.detail(item.seq, 'owner').item.state).toBe('active');
+    steward = undefined;
+    expect(() => service.closeInChat(item.seq, item.rev + 1, 'local')).toThrow();
     expect(delivered).toEqual([]);
   });
   it('管家把带草稿的事项置为 done：草稿收进历史、不再算待提交，迟到提交按草稿不在了拒绝且不建批次', async () => {
@@ -168,6 +169,62 @@ describe('close in chat', () => {
     expect(res).toMatchObject({ duplicate: false, item: { state: 'closed', rev: acceptRev + 1 } });
     expect(service.detail(item.seq, 'owner').draft).toBeUndefined();
     expect(service.store().listBatches(APP)).toEqual([]);
+  });
+
+  it.each([
+    ['decide', '本人关闭（无需再拍板）'],
+    ['accept', '本人关闭（无需再拍板）'],
+    ['active', '本人关闭（不再推进）'],
+    ['waiting', '本人关闭（不再推进）'],
+  ] as const)('%s 都可一键关闭，按原状态记默认事件且不创建批次或唤醒管家', async (state, history) => {
+    const item = await addDecideItem(state);
+    if (state !== 'decide') service.store().updateItem(APP, item.seq, { state, waitingOn: state === 'waiting' ? '外部依赖' : null }, 'steward');
+    const before = service.detail(item.seq, 'owner').item;
+    const result = service.closeInChat(item.seq, before.rev, 'local');
+    expect(result).toMatchObject({ duplicate: false, closedSeqs: [item.seq], item: { state: 'closed' } });
+    expect(result.item.waitingOn).toBeUndefined();
+    expect(service.detail(item.seq, 'owner').events[0]).toMatchObject({ actor: 'owner', kind: 'state', text: history });
+    expect(service.store().listBatches(APP)).toEqual([]);
+    expect(delivered).toEqual([]);
+  });
+
+  it('active 关闭可附简短原因；closeChildren 级联仍只直写存储，不投递', async () => {
+    const root = await addDecideItem('root');
+    service.store().updateItem(APP, root.seq, { state: 'active' }, 'steward');
+    const rootRev = service.store().getItem(APP, root.seq)!.rev;
+    const child = service.store().addItem(APP, { title: 'child', state: 'waiting', parentSeq: root.seq }, 'steward').item;
+    const grand = service.store().addItem(APP, { title: 'grand', state: 'active', parentSeq: child.seq }, 'steward').item;
+    const result = service.closeInChat(root.seq, rootRev, 'local', { reason: ' 方向变了 ', closeChildren: true });
+    expect(result.closedSeqs).toEqual([root.seq, child.seq, grand.seq]);
+    expect(service.detail(root.seq, 'owner').events[0]!.text).toBe('本人关闭（不再推进）；原因：方向变了');
+    expect(service.store().listBatches(APP)).toEqual([]);
+    expect(delivered).toEqual([]);
+  });
+});
+
+describe('分步骤服务与 owner 契约', () => {
+  it('CLI add/set 写步骤，show 给摘要，stepUpdates 局部推进，ownerDetail 同步透出并可清空', async () => {
+    const added = await service.cli({
+      action: 'add', title: '多步骤任务', noChat: '测试', steps: ['设计=done', '开发=active:实现中'],
+      stepsJson: undefined,
+    }, { sessionId: 'steward' });
+    const seq = (added.item as { seq: number }).seq;
+    // steps 与 stepsJson 互斥；上面 stepsJson: undefined 等同没传。
+    expect(added.item).toMatchObject({ steps: [{ label: '设计', status: 'done' }, { label: '开发', status: 'active', note: '实现中' }] });
+    const shown = await service.cli({ action: 'show', ref: String(seq) }, { sessionId: 'steward' });
+    expect(shown.stepSummary).toMatchObject({ completed: 1, total: 2, current: { label: '开发' } });
+    const updated = await service.cli({ action: 'set', ref: String(seq), stepUpdates: ['2=done', '验收=blocked'] }, { sessionId: 'steward' })
+      .catch((error: unknown) => error);
+    // 不存在的步骤不能让前面的局部更新落库。
+    expect(updated).toMatchObject({ code: 'step_not_found' });
+    expect(service.store().getItem(APP, seq)!.steps![1]!.status).toBe('active');
+    const advanced = await service.cli({ action: 'set', ref: String(seq), stepsJson: JSON.stringify([
+      { id: 'design', label: '设计', status: 'done' }, { id: 'impl', label: '开发', status: 'active' }, { label: '验收', status: 'pending' },
+    ]), stepUpdates: ['impl=done', '3=active'] }, { sessionId: 'steward' });
+    expect(advanced.item).toMatchObject({ steps: [{}, { id: 'impl', status: 'done' }, { status: 'active' }] });
+    expect(service.ownerDetail(seq).item.steps).toHaveLength(3);
+    const cleared = await service.cli({ action: 'set', ref: String(seq), clearSteps: true }, { sessionId: 'steward' });
+    expect(cleared.item).not.toHaveProperty('steps');
   });
 });
 
