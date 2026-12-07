@@ -21,6 +21,7 @@
  *   - `model_provider`      — which provider the Bot's sessions use
  *   - `model_providers`     — the provider table (base_url / wire_api /
  *                             env_key / http_headers / requires_openai_auth …)
+ *   - `openai_base_url`     — endpoint override for the built-in OpenAI provider
  *
  * Deliberately NOT copied (`model_reasoning_effort` included, even though it is
  * "a model key"): reasoning effort is pinned to `low` by the caller's
@@ -41,7 +42,7 @@ import { parse, stringify } from 'smol-toml';
 
 /** Top-level `config.toml` keys the isolated title home inherits. See the file
  *  header for why each one is here and why nothing else is. */
-export const TITLE_CONFIG_INHERITED_KEYS = ['model', 'model_provider', 'model_providers'] as const;
+const TITLE_CONFIG_INHERITED_KEYS = ['model', 'model_provider', 'model_providers', 'openai_base_url'] as const;
 
 /** Same ceiling `codex-profiles.readToml` uses for a config we only inspect. */
 const MAX_CONFIG_BYTES = 256 * 1024;

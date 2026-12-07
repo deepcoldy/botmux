@@ -1528,8 +1528,10 @@ export interface DaemonSession {
    *  closes. Distinct from tuiPromptCardId (which is a
    *  rendered TUI menu detected by screen-analyzer) — this is deliberate,
    *  agent-initiated, and carries no rendered options. `source: 'agent'` marks
-   *  the agent's own raise; daemon-raised failure notices leave it unset. */
-  agentAttention?: { kind: string; reason: string; at: number; source?: 'agent' };
+   *  the agent's own raise; daemon-raised failure notices leave it unset.
+   *  `turnId`: the turn that raised it; a later auxiliary result of that turn
+   *  also clears it. */
+  agentAttention?: { kind: string; reason: string; at: number; source?: 'agent'; turnId?: string; dispatchAttempt?: number };
   /** Start of the current busy stretch (edge into starting/working/analyzing/
    *  active). A prompt-cache keep-alive's own busy period is not stamped. */
   busySinceAt?: number;

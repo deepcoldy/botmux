@@ -93,6 +93,12 @@ export function isHookPermissionAsk(ask: { originKind?: string; permissionReques
     || keys === `${PERMISSION_ALLOW_KEY}\n${PERMISSION_ALLOW_ALWAYS_KEY}\n${PERMISSION_DENY_KEY}`;
 }
 
+/** Any card whose Allow answer authorizes a real operation. Delivery policy is
+ * shared by hook permission prompts and Codex App's native-permission cards. */
+export function isPermissionApprovalAsk(ask: { originKind?: string; questions: ReadonlyArray<AskQuestion> }): boolean {
+  return ask.originKind === 'native-permission' || isHookPermissionAsk(ask);
+}
+
 /** 带「允许，以后本 Bot 自动允许」选项的 hook 权限确认卡（需要独立卡片承接终态「关闭自动允许」按钮）。 */
 export function isHookPermissionAskWithAutoApprove(ask: { originKind?: string; questions: ReadonlyArray<AskQuestion> }): boolean {
   return isHookPermissionAsk(ask)

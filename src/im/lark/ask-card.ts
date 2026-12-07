@@ -30,6 +30,7 @@ import { isBotAdmin } from './grant-owner.js';
 import { publishReplyCardAsk, replyCardAskCanAct } from '../../core/turn-reply-ask.js';
 import {
   isHookPermissionAsk,
+  isPermissionApprovalAsk,
   PERMISSION_ALLOW_ALWAYS_KEY,
   permissionAnswerAllowsAlways,
 } from '../../core/ask-hook/types.js';
@@ -152,10 +153,14 @@ export function createLarkAskCardDispatcher(
       // returns the ORIGINAL message_id instead of posting a second card.
       const uuid = ask.dispatchUuid;
       const truncated = promptTruncated || descriptionsTruncated;
-      // 权限确认卡批准的是真实工具操作：审批人看不到完整参数时不能发出「允许」按钮。
-      const permissionApproval = isHookPermissionAsk(ask);
+      // 权限确认卡（hook 权限请求与 Codex App native-permission）批准的是真实
+      // 操作：审批人看不到完整内容时不能发出「允许」按钮。isPermissionApprovalAsk
+      // 是 isHookPermissionAsk 的超集（后者保留 daemon 派生 permissionRequest=false
+      // 时排除 CoCo 普通 allow/deny 提问的语义）；renderAskCard 按真实 UTF-8 线预算
+      // 测量，截到最小仍放不下时附件优先的降级也不安全，整卡不发。
+      const permissionApproval = isPermissionApprovalAsk(ask);
       if (permissionApproval && truncated && !fits) {
-        throw new AskDispatchError('Permission approval card cannot show the full tool input', false);
+        throw new AskDispatchError('Permission approval card cannot show the full operation', false);
       }
       const sendAttachment = () => sendPromptAttachment(ask, upload, (content, fileUuid) => canReplyToRoot
         ? reply(ask.larkAppId, replyRoot!, content, 'file', true, fileUuid)
@@ -163,12 +168,13 @@ export function createLarkAskCardDispatcher(
       const attachmentFailed = (err: unknown) => logger.warn(`[ask:${ask.askId}] failed to send full-question attachment; sending truncated card only: ${
         err instanceof Error ? err.message : String(err)}`);
       try {
-        // 问题正文或选项说明超出整卡 30KB 预算时卡片内只展示截断版，全文先作为附件发出，
+        // 问题正文或选项说明超出整卡预算时卡片内只展示截断版，全文先作为附件发出，
         // 让审批人始终能看到完整信息（对齐 turn reply card 的 sendOverflow）。
         // 附件先于卡片发送：瞬时失败整体按同一分类重试，附件 uuid 由 dispatchUuid
-        // 派生，重试/重启重发都会被飞书去重；确定性失败（如缺上传权限）不阻断
-        // 普通提问卡——宁可只看到截断版，也不能让提问整张发不出、被误报「未获确认」。
-        // 权限确认卡例外：全文不可见就整张不发，hook 按未送达拒绝。
+        // 派生，重试/重启重发都会被飞书去重；普通提问卡的确定性附件失败不阻断发卡
+        // （宁可只看到截断版，也不能让提问整张发不出）。权限确认卡（hook 与
+        // native-permission）例外：附件失败或全文不可见就整张不发，由 broker 以
+        // 投递失败结束、bridge 回绝操作。
         if (truncated && fits) {
           try { await sendAttachment(); } catch (err) {
             if (permissionApproval || classifyAskDispatchError(err).retryable) throw err;

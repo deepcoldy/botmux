@@ -1,6 +1,7 @@
 import { normalizeDelegatedSlashCommand } from './delegated-slash.js';
 import { isTraeLoginCompleteCommandText } from './trae-login-command.js';
 import { resolveCliName } from '../adapters/cli/registry.js';
+import { QODER_REASONING_EFFORTS } from '../services/qoder-model-catalog.js';
 /**
  * 命令路由器 —— 斜杠命令的**分类层**（设计 docs/design/2026-09-11-command-router.md R1 / §5）。
  *
@@ -31,6 +32,9 @@ import {
 import { PASSTHROUGH_COMMANDS } from './passthrough-commands.js';
 import { docWatchCommandNeedsSession } from './doc-watch-command.js';
 import { phaseHasLiveWorker, phaseHasSession, type SessionPhase } from './session-phase.js';
+
+const DEFAULT_EFFORT_HEADER_RE = /^\/effort\s+(?:low|medium|high|xhigh|max|ultra)(?:\s|$)/i;
+const QODER_EFFORT_HEADER_RE = new RegExp(`^\\/effort\\s+(?:${QODER_REASONING_EFFORTS.join('|')})(?:\\s|$)`, 'i');
 
 export interface SlashCommandInvocation {
   cmd: string;
@@ -71,8 +75,11 @@ export function parseSlashCommandInvocation(
 
   // Explicit payload commands keep their entire body, including examples.
   const spec = commandSpec(cmd);
+  const effortHeaderMatches = cliId === 'qodercli'
+    ? QODER_EFFORT_HEADER_RE.test(trimmed)
+    : DEFAULT_EFFORT_HEADER_RE.test(trimmed);
   const cliPayload = !!spec?.cliId && commandCliIdMatches(spec.cliId, cliId) && spec.multiline === true
-    && (spec.name !== '/effort' || /^\/effort\s+(?:low|medium|high|xhigh|max|ultra)(?:\s|$)/i.test(trimmed));
+    && (spec.name !== '/effort' || effortHeaderMatches);
   // Antigravity sends the entire side question to a separate native
   // conversation. Splitting later lines into a cascade would send that part
   // of the question into the main conversation instead.

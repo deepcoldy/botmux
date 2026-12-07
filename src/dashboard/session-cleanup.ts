@@ -1,4 +1,5 @@
 import type { ParsedCloseResidual } from '../core/close-residual.js';
+import { hasBlockingTurnDeliveryBlock } from '../core/session-task-status.js';
 export const AUTO_CLEANUP_HOUR_OPTIONS = [24, 72, 168] as const;
 /** Zero means every eligible idle/dormant row, without an age filter. */
 export const IDLE_CLEANUP_HOUR_OPTIONS = [1, ...AUTO_CLEANUP_HOUR_OPTIONS, 0] as const;
@@ -24,6 +25,9 @@ export interface IdleCleanupSessionRow {
   pendingRepo?: unknown;
   tuiPromptActive?: unknown;
   agentAttention?: unknown;
+  lastTurn?: unknown;
+  turnDeliveryBlocks?: unknown;
+  busySinceAt?: unknown;
   locked?: unknown;
   webPort?: unknown;
   /** Owning daemon's app id — used to route the per-session close via
@@ -70,7 +74,7 @@ export function isIdleCleanupCandidate(
   // In-flight queued activations and buffered tails are protected the same way.
   if (row.queued || hasQueuedActivationHold(row)) return false;
   if (row.locked) return false;
-  if (row.pendingRepo || row.tuiPromptActive || row.agentAttention) return false;
+  if (row.pendingRepo || row.tuiPromptActive || row.agentAttention || hasBlockingTurnDeliveryBlock(row, now)) return false;
   if (hours === 0) return true;
   const last = numericTime(row.lastMessageAt);
   return last !== null && last < idleCleanupCutoffMs(hours, now);
@@ -90,7 +94,7 @@ export function isDormantCleanupCandidate(
   if (row.status !== 'dormant') return false;
   if (hasQueuedActivationHold(row)) return false;
   if (row.locked) return false;
-  if (row.pendingRepo || row.tuiPromptActive || row.agentAttention) return false;
+  if (row.pendingRepo || row.tuiPromptActive || row.agentAttention || hasBlockingTurnDeliveryBlock(row, now)) return false;
   if (row.webPort !== undefined && row.webPort !== null) return false;
   if (hours === 0) return true;
   const last = numericTime(row.lastMessageAt);

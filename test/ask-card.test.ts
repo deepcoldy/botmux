@@ -1419,6 +1419,47 @@ describe('createLarkAskCardDispatcher', () => {
     expect(uploaded).toContain(prompt);
   });
 
+  it.each(['native-permission', 'hook'] as const)('权限卡（%s）CJK 超 UTF-8 预算且附件失败：整卡不发', async originKind => {
+    const prompt = `原生请求内容：${'删'.repeat(12_000)}HIDDEN_OPERATION_TAIL`;
+    const ask = makePending({ originKind, questions: [{ prompt, multiSelect: false, allowCustom: false,
+      options: [{ key: 'allow', label: '允许本次' }, { key: 'deny', label: '拒绝' }] }] });
+    expect(renderAskCard(ask)).toMatchObject({ promptTruncated: true, fits: true });
+    expect(renderAskCard(ask).json).not.toContain('HIDDEN_OPERATION_TAIL');
+    const reply = vi.fn(async () => 'om_card');
+    const upload = vi.fn(async () => { throw Object.assign(new Error('no permission'), { response: { status: 400, data: { code: 99991672 } } }); });
+    await expect(createLarkAskCardDispatcher({ replyMessage: reply as any, uploadFile: upload as any }).send(ask))
+      .rejects.toMatchObject({ retryable: false });
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(reply).not.toHaveBeenCalled();
+  });
+
+  it('native-permission 超预算但全文附件送达：先附件后截断卡，附件保留操作尾部', async () => {
+    const prompt = `原生请求内容：${'删'.repeat(12_000)}VISIBLE_IN_FULL_ATTACHMENT`;
+    const ask = makePending({ originKind: 'native-permission', questions: [{ prompt, multiSelect: false, allowCustom: false,
+      options: [{ key: 'allow', label: '允许本次' }, { key: 'deny', label: '拒绝' }] }] });
+    const types: string[] = [];
+    let uploaded = '';
+    const reply = vi.fn(async (_app: string, _root: string, _content: string, type: string) => { types.push(type); return 'om_card'; });
+    const upload = vi.fn(async (_app: string, path: string) => { uploaded = readFileSync(path, 'utf8'); return 'fk_native'; });
+    await expect(createLarkAskCardDispatcher({ replyMessage: reply as any, uploadFile: upload as any }).send(ask))
+      .resolves.toEqual({ messageId: 'om_card' });
+    expect(types).toEqual(['file', 'interactive']);
+    expect(uploaded).toContain(prompt);
+    expect(uploaded).toContain('VISIBLE_IN_FULL_ATTACHMENT');
+  });
+
+  it('native-permission 截到最小仍超预算：不发卡也不上传附件', async () => {
+    const ask = makePending({ originKind: 'native-permission', questions: [{ prompt: '审批操作', multiSelect: false, allowCustom: false,
+      options: [{ key: 'allow', label: `允许${'很长'.repeat(20_000)}` }, { key: 'deny', label: '拒绝' }] }] });
+    expect(renderAskCard(ask).fits).toBe(false);
+    const reply = vi.fn(async () => 'om_card');
+    const upload = vi.fn(async () => 'fk_native');
+    await expect(createLarkAskCardDispatcher({ replyMessage: reply as any, uploadFile: upload as any }).send(ask))
+      .rejects.toMatchObject({ retryable: false });
+    expect(reply).not.toHaveBeenCalled();
+    expect(upload).not.toHaveBeenCalled();
+  });
+
   it('只截了选项说明：同样先发附件再发卡，附件含完整说明', async () => {
     const types: string[] = [];
     let uploaded = '';

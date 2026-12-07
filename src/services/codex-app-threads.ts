@@ -620,7 +620,7 @@ function withAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
 
 /**
  * 标题线程只继承登录凭证与 provider 接线（`model` / `model_provider` /
- * `model_providers`），不加载用户的 MCP、插件、hooks、projects 或全局 Skill 配置。
+ * `model_providers` / `openai_base_url`），不加载用户的 MCP、插件、hooks、projects 或全局 Skill 配置。
  *
  * provider 必须在场：只带 auth.json 会让自定义网关 Bot 掉回 codex 内置 `openai`
  * provider —— 要么直接失败（永远占位名），要么用宿主 ChatGPT 账号在默认端点偷偷
