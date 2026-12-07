@@ -170,6 +170,34 @@ describe('plugin service host env injection, webhooks port/token, and liveness r
     }
   });
 
+  it('binds envInheritance into the service config hash so a policy switch changes the fingerprint', async () => {
+    const src = join(home, 'src-policy-hash');
+    writePluginSource(src, { id: 'policy-hash', pm2Env: { CUSTOM_VAR: 'keep-me' } });
+    const { record } = installLocalPlugin(src);
+    const base = (await loadPluginServiceDefinition(record))!;
+    const withPolicy = (envInheritance: 'all' | 'system' | undefined) =>
+      resolvePluginServiceSpec(record, {
+        ...base,
+        pm2: { ...base.pm2, ...(envInheritance === undefined ? {} : { envInheritance }) },
+      });
+
+    const legacy = withPolicy(undefined);
+    const explicitAll = withPolicy('all');
+    const system = withPolicy('system');
+    const systemAgain = withPolicy('system');
+
+    // Undeclared and explicit 'all' normalize to the same legacy policy: the
+    // persisted spec omits the field and the config fingerprint is identical.
+    expect(legacy.external.envInheritance).toBeUndefined();
+    expect(explicitAll.external.envInheritance).toBeUndefined();
+    expect(legacy.external.configHash).toBe(explicitAll.external.configHash);
+    // Selecting 'system' carries the field and moves the fingerprint; repeated
+    // resolution is stable.
+    expect(system.external.envInheritance).toBe('system');
+    expect(system.external.configHash).not.toBe(legacy.external.configHash);
+    expect(systemAgain.external.configHash).toBe(system.external.configHash);
+  });
+
   it('rejects a webhooks-only plugin without a fixed top-level port (even if pm2.env.PORT is set)', async () => {
     const srcNoPort = join(home, 'src-no-port');
     writePluginSource(srcNoPort, {
