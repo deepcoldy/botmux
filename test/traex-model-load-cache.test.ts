@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import {
@@ -34,6 +34,7 @@ import {
 } from '../src/core/worker-pool.js';
 import * as botRegistry from '../src/bot-registry.js';
 import * as sessionStore from '../src/services/session-store.js';
+import { createTraexAdapter } from '../src/adapters/cli/traex.js';
 
 function makeSnapshot(load = 25, models = ['gpt-6.1-sol', 'gpt-5.6-sol']): TraexModelLoadSnapshot {
   return {
@@ -441,6 +442,7 @@ describe('Worker <-> Host TraeX model load cache IPC boundary', () => {
       createCliAdapterSync: (_id: string, override?: string) => ({ resolvedBin: override ?? options.cliPathOverride ?? '/synthetic/traex' }),
       isAbsolute,
       resolve,
+      realpathSync,
       protectedMcpRedactedEnvKeys,
       pruneSavedTraexModelPool: pruneSpy,
       buildSessionChildEnv,
@@ -763,6 +765,34 @@ describe('Worker <-> Host TraeX model load cache IPC boundary', () => {
     expect(ownerlessEnv?.__OWNER_OPEN_ID).toBeUndefined();
   });
 
+  it('keeps legacy relative launchers on the original worker-local reader', async () => {
+    const cliAdapter = createTraexAdapter('./vendorTraex');
+    const localSnapshot = makeSnapshot(45);
+    const localReader = vi.fn(async () => localSnapshot);
+    const scope: Record<string, any> = {
+      cliAdapter,
+      cliSpawnGeneration: 1,
+      lastInitConfig: { workingDir: '/synthetic/work', traexModelLoadCache: true as const },
+      pendingTraexModelLoadReads: new Map<string, any>(),
+      randomUUID: () => 'relative-launcher',
+      process: { env: {}, send: vi.fn(() => { throw new Error('host must not be called'); }) },
+      readTraexModelLoadSnapshot: localReader,
+      buildSessionChildEnv,
+      botInjectedEnv,
+      log: vi.fn(),
+    };
+    const current = loadWorkerFunction<(timeout: number) => Promise<TraexModelLoadSnapshot | null>>(
+      'currentTraexLoadSnapshot', scope,
+    );
+
+    await expect(current(8_000)).resolves.toBe(localSnapshot);
+    expect(cliAdapter.resolvedBin).toBe('./vendorTraex');
+    expect(localReader).toHaveBeenCalledWith(expect.objectContaining({
+      cliBin: './vendorTraex', cwd: '/synthetic/work',
+    }));
+    expect(scope.process.send).not.toHaveBeenCalled();
+  });
+
   it('uses the gate-selected executable rather than re-resolving the configured install', async () => {
     const reader = vi.fn(async ({ cliBin }: { cliBin: string }) => (
       makeSnapshot(cliBin === '/runtime/lease-snapshot-v1' ? 80 : 10)
@@ -817,6 +847,47 @@ describe('Worker <-> Host TraeX model load cache IPC boundary', () => {
       [undefined, '/synthetic/work'],
       ['account-a', '/synthetic/work-b'],
     ]);
+  });
+
+  it('invalidates cache and prune context when a cwd symlink is retargeted in place', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'traex-cwd-retarget-'));
+    tempDirs.push(root);
+    const dirA = join(root, 'a');
+    const dirB = join(root, 'b');
+    const current = join(root, 'current');
+    mkdirSync(dirA);
+    mkdirSync(dirB);
+    symlinkSync(dirA, current, 'dir');
+    const reader = vi.fn(async ({ cwd }: { cwd?: string }) => (
+      makeSnapshot(cwd && realpathSync(cwd) === realpathSync(dirB) ? 80 : 10)
+    ));
+    const cache = new TraexModelLoadCache({ reader });
+    caches.push(cache);
+    const host = hostEndpoint({ cache, sessionId: 'cwd-retarget', workingDir: current });
+
+    await host.handle({ type: 'traex_model_load_read', requestId: 'cwd-a-read', purpose: 'catalog', timeoutMs: 20_000 });
+    await vi.waitFor(() => expect(host.worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'traex_model_load_result', requestId: 'cwd-a-read', source: 'live',
+    })));
+    const oldReadContextKey = host.worker.send.mock.calls
+      .map(([message]) => message)
+      .find(message => message.requestId === 'cwd-a-read')?.readContextKey;
+
+    unlinkSync(current);
+    symlinkSync(dirB, current, 'dir');
+    await host.handle({ type: 'traex_model_load_read', requestId: 'cwd-b-read', purpose: 'catalog', timeoutMs: 20_000 });
+    await vi.waitFor(() => expect(host.worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'traex_model_load_result', requestId: 'cwd-b-read', source: 'live',
+      snapshot: expect.objectContaining({ loads: expect.arrayContaining([['gpt-6.1-sol', 80]]) }),
+    })));
+    expect(reader).toHaveBeenCalledTimes(2);
+
+    await host.handle({
+      type: 'traex_model_pool_prune', requestId: 'cwd-retarget-prune',
+      expectedPolicyKey: 'policy', availableModels: ['gpt-6.1-sol'],
+      expectedReadContextKey: oldReadContextKey, readCliBin: '/synthetic/traex',
+    });
+    await expect(host.pruneSpy.mock.results[0]!.value).resolves.toMatchObject({ status: 'superseded' });
   });
 
   it('contains IPC reply failures without an unhandled rejection or a second send', async () => {

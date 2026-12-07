@@ -33,7 +33,7 @@ import { isCriticalInterruptKey } from '../../src/adapters/backend/critical-cont
 import { removeTakenUnsentInputs } from '../../src/services/unsent-input-journal.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync, watch as fsWatch } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import {
@@ -588,6 +588,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'readTraexCatalogWithRetry') return readTraexCatalogWithRetry;
     if (key === 'deserializeTraexModelLoadSnapshot') return deserializeTraexModelLoadSnapshot;
     if (key === 'parseTestMsEnv') return parseTestMsEnv;
+    if (key === 'isAbsolute') return isAbsolute;
     if (key === 'traexAutoModelPolicyKey') return traexAutoModelPolicyKey;
     if (key === 'traexAutoModelPreflightEnabled') return traexAutoModelPreflightEnabled;
     if (key === 'traexCatalogReadInFlight') return scope.traexCatalogReadInFlight ??= new Map();

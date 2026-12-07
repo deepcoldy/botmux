@@ -30692,6 +30692,12 @@ function setupWorkerHandlers(
     }
     const rawCwd = initCfg?.workingDir ?? ds.workingDir;
     const cwd = rawCwd ? resolve(rawCwd) : undefined;
+    let physicalCwd = cwd;
+    if (cwd) {
+      // A lexical path alone cannot invalidate a symlink retargeted in place.
+      // Missing paths retain the lexical identity until launch/recovery recreates them.
+      try { physicalCwd = realpathSync(cwd); } catch { /* keep lexical fallback */ }
+    }
     const redactedEnvKeys = protectedMcpRedactedEnvKeys(initCfg?.protectedMcpPolicy).sort();
     const cacheKey = [
       traexCatalogConfigKey(liveBotCfg),
@@ -30699,7 +30705,7 @@ function setupWorkerHandlers(
       initCfg?.envFingerprint ?? '',
       initCfg?.ownerOpenId ?? '',
       JSON.stringify(redactedEnvKeys),
-      cwd ?? '',
+      physicalCwd ?? '',
     ].join('\0');
     const env: NodeJS.ProcessEnv = {
       ...buildSessionChildEnv(

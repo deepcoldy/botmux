@@ -10955,6 +10955,7 @@ function currentTraexLoadRead(
   const abort = new AbortController();
   const promise: Promise<CurrentTraexModelLoadResult> =
     config.traexModelLoadCache === true && typeof process.send === 'function'
+      && isAbsolute(cliAdapter.resolvedBin)
       ? requestHostTraexLoadSnapshot(timeoutMs, purpose, cliAdapter.resolvedBin, abort.signal)
       : readTraexModelLoadSnapshot({
         cliBin: cliAdapter.resolvedBin,
