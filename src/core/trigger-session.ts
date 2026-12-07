@@ -102,6 +102,8 @@ export interface TriggerSessionInternalOptions {
   creatorBirthAlarm?: string;
   /** Text entered by the authenticated operator, delivered as native user input. */
   operatorMessage?: string;
+  /** Authenticated Dashboard input without a personal tool credential. */
+  dashboardOperator?: { sender?: ResolvedSender };
   operatorAttachments?: LarkAttachment[];
   operatorCorrection?: true;
   /** Reject a host-only event before reserving its at-most-once turn lease. */
@@ -1201,6 +1203,7 @@ function buildExistingSessionContent(
   owner?: ResolvedSender,
   rootMessageId?: string,
   attachments?: LarkAttachment[],
+  dashboardOperator?: TriggerSessionInternalOptions['dashboardOperator'],
 ) {
   ensureSessionWhiteboard(ds);
   const botCfg = getBot(larkAppId).config;
@@ -1221,9 +1224,8 @@ function buildExistingSessionContent(
     sessionBackendType: ds.session.backendType,
     promptInjection: sessionPromptInjection(ds),
     turnId,
+    ...(owner || dashboardOperator ? { sender: owner ?? dashboardOperator?.sender, messageLocation: { rootMessageId } } : {}),
     ...(owner ? {
-      sender: owner,
-      messageLocation: { rootMessageId },
       trustedCaller: { requestLarkAppId: larkAppId, requestUserOpenId: owner.openId, senderType: 'user' },
     } : {}),
   });
@@ -1345,7 +1347,8 @@ async function dispatchSessionTurn(
   const stableTurnId = internal?.stableTurnId?.trim();
   const ownerActor = req.actor === 'owner';
   const runAs = req.runAs;
-  const hostInstructionOnly = ownerActor || (runAs !== undefined && !deps.verifiedUserWebhook);
+  const dashboardOperator = internal?.dashboardOperator;
+  const hostInstructionOnly = !!dashboardOperator || ownerActor || (runAs !== undefined && !deps.verifiedUserWebhook);
   const triggerId = webhookCredential?.id ?? (stableTurnId || `trg_${ownerActor ? 'owner_' : runAs !== undefined ? 'runas_' : ''}${randomUUID()}`);
   rememberTriggerTurn(triggerId, req.source.type);
   if (deps.externalRequest === true) rememberExternalTriggerTurn(triggerId);
@@ -1511,7 +1514,7 @@ async function dispatchSessionTurn(
 
   const dryRun = !!req.options?.dryRun;
   const dutyTurn = isDutyTurn(triggerId);
-  const privateHistory = ownerActor && dutyTurn;
+  const privateHistory = (ownerActor || !!dashboardOperator) && dutyTurn;
   // Only the authenticated dashboard marks a private turn as a queued
   // correction. The directive is for Botmux and never part of the prompt.
   const operatorCorrection = dutyTurn && req.instruction && internal?.operatorCorrection === true
@@ -2029,7 +2032,7 @@ async function dispatchSessionTurn(
 
     const workerIsLive = !!target.worker && !target.worker.killed;
     const replyAnchor = target.currentReplyTarget ?? target.session.currentReplyTarget;
-    const ownerRoot = owner
+    const ownerRoot = owner || dashboardOperator
       ? (sharedTopicRootId ?? (target.scope === 'thread' ? target.session.rootMessageId : replyAnchor?.rootMessageId))
       : undefined;
     let content: ReturnType<typeof buildExistingSessionContent>;
@@ -2037,7 +2040,8 @@ async function dispatchSessionTurn(
       if (!owner) stageTriggerReadModel(target, req, triggerId, undefined, sharedTopicRootId);
       content = buildExistingSessionContent(
         target, prompt, larkAppId, chatId, codexAppText, codexAppApplicationContext,
-        owner && hostInstructionOnly ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext, triggerId, owner, ownerRoot, internal?.operatorAttachments,
+        (owner || dashboardOperator) && hostInstructionOnly ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext,
+        triggerId, owner, ownerRoot, internal?.operatorAttachments, dashboardOperator,
       );
     } catch (err) {
       withdrawSharedTopicSeed();

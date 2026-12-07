@@ -24,6 +24,8 @@ function fixture(session: Session, runtime: Partial<DaemonSession> = {}) {
   const deps = {
     getBotConfig: () => ({ larkAppId: 'app', larkAppSecret: 'fixture', cliId: 'codex-app' as const,
       workingDir: '/tmp', groupSerialInput: { [serialChat]: true as const } }),
+    getStrictOwnerOpenId: (): string | undefined => 'ou_owner',
+    resolveVerifiedUserIdentityByUnionId: async () => undefined,
     resolveDashboardAdminOpenIds: () => ['ou_staff'],
     resolveUserUnionId: async () => ({ unionId: 'on_staff' }),
     getMessageDetail: readQuestion,
@@ -37,7 +39,7 @@ function fixture(session: Session, runtime: Partial<DaemonSession> = {}) {
     if (!('revision' in view)) throw new Error('missing conversation');
     return view;
   };
-  return { ds, call, open, dispatch, guide, publish, readQuestion };
+  return { ds, deps, call, open, dispatch, guide, publish, readQuestion };
 }
 
 it('keeps internal turns off the group transport and publishes only the selected draft', async () => {
@@ -82,6 +84,20 @@ it('returns history replies to the operator and publishes exactly the earlier an
   await call({ op: 'publish-answer', turnId: selected, revision: history.revision });
   await call({ op: 'publish-answer', turnId: selected, revision: (await open()).revision });
   expect(publish.mock.calls).toEqual([[session.sessionId, 'first private answer', expect.stringMatching(/^duty_/), undefined, expect.any(Function)]]);
+});
+
+it.each(['co-manager', 'no bot owner'])('delivers a private reply for %s without assuming a personal owner identity', async role => {
+  const session = { sessionId: randomUUID(), chatType: 'group', chatId: 'oc_group', cliId: 'codex-app',
+    larkAppId: 'app', cliSessionId: randomUUID() } as Session;
+  const { call, open, dispatch, deps } = fixture(session);
+  if (role === 'no bot owner') deps.getStrictOwnerOpenId = () => undefined;
+  dispatch.mockResolvedValue({ ok: true, output: { content: 'private answer' } });
+  await call({ op: 'append', text: 'private question', revision: (await open()).revision,
+    ...(role === 'co-manager' ? { coManager: { unionId: 'on_staff' } } : {}) });
+  await vi.waitFor(async () => expect((await open()).turns[0]?.answer).toBe('private answer'));
+  const [request, , options] = dispatch.mock.calls[0]!;
+  expect(request.actor).toBeUndefined();
+  expect(options?.dashboardOperator).toBeDefined();
 });
 
 it('keeps a timed-out history turn running and accepts its late final through the trusted sink', async () => {

@@ -2815,8 +2815,8 @@ export function SessionsPage(): React.JSX.Element {
     [rows, tableLimit],
   );
   const historyRow = historyState && rowsById.get(historyState.sessionId);
-  const assistantSession = ui.authed && historyRow && supportsPrivateGuidance(historyRow) ? historyRow.sessionId : undefined;
-  const assistantNotes = useAssistantNotes(assistantSession, refreshHistoryModal);
+  const assistantSession = ui.workbenchCapabilities.canAppendPrivateHistory && historyRow && supportsPrivateGuidance(historyRow) ? historyRow.sessionId : undefined;
+  const assistantNotes = useAssistantNotes(ui.hostTerminal ? assistantSession : undefined, refreshHistoryModal);
   const privateHistory = usePrivateHistory(assistantSession);
   const historyNotes = [...(assistantNotes?.notes ?? []), ...privateHistory.notes];
   const historyWithNotes = historyState && historyNotes.length ? {
@@ -3689,6 +3689,7 @@ export function SessionsPage(): React.JSX.Element {
           if (!view || !turn) return null;
           const target = (turn.target ? turn.target.mode === 'thread' : historyState?.scope === 'thread') ? '原话题' : '原群';
           if (turn.published) return <span className="fh-private-publish">{turn.publishedBy === 'agent' ? '已由助手代发到' : '已发到'}{target}</span>;
+          if (!ui.hostTerminal) return null;
           return <button className="fh-private-publish" type="button"
             disabled={sending || view.busy || historyRow?.status === 'closed'} onClick={async () => {
               if (await request('publish-answer', { turnId: turn.id, revision: view.revision }) && assistantSession) {
@@ -3704,6 +3705,7 @@ export function SessionsPage(): React.JSX.Element {
             sessionId={historyState.sessionId}
             open={!!historyState}
             assistantEnabled={Boolean(assistantSession && historyRow?.status !== 'closed')}
+            assistantOwnerActions={ui.hostTerminal}
             assistantHistory={privateHistory}
             onNavigatePlugin={closeHistoryModal}
             onMessageSent={msg => appendHistoryOptimisticMessage(historyState.sessionId, msg)}

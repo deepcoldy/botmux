@@ -131,7 +131,7 @@ vi.mock('../src/core/session-manager.js', async importOriginal => ({
 }));
 
 function ownerAwareFollowUpBuilder(actual: typeof import('../src/core/session-manager.js')) {
-  return (...args: Parameters<typeof actual.buildFollowUpCliInput>) => args[2]?.trustedCaller?.requestUserOpenId
+  return (...args: Parameters<typeof actual.buildFollowUpCliInput>) => args[2]?.sender
     ? actual.buildFollowUpCliInput(...args)
     : mockBuildFollowUpCliInput(...args);
 }
@@ -368,6 +368,34 @@ describe('triggerSessionTurn rootMessageId target', () => {
     expect(mockForkWorker).not.toHaveBeenCalled();
   });
 
+  it('delivers private Dashboard input to the original worker with multiple operators and no bot owner', async () => {
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: APP, larkAppSecret: 'fixture', cliId: 'codex-app', allowedUsers: ['ou_staff_a', 'ou_staff_b'],
+    }]))[0]!);
+    const worker = { send: vi.fn() };
+    const ds = existingDs({ worker: worker as any });
+    ds.session.cliId = 'codex-app';
+    const req: TriggerRequest = {
+      source: { type: 'ui', connectorId: 'duty-sessions' },
+      target: { kind: 'turn', botId: APP, sessionId: ds.session.sessionId },
+      envelope: { format: 'text', sourceName: '值班人员', trusted: false },
+      instruction: 'private clue',
+      presentation: { topicMessage: null, thinking: 'hidden' },
+    };
+    const result = await triggerSessionTurn(req, {
+      larkAppId: APP, activeSessions: new Map([[sessionKey(ROOT, APP), ds]]),
+    }, { stableTurnId: 'trg_duty_history_fixture', dashboardOperator: { sender: { openId: 'ou_staff_b', type: 'user' } } });
+    expect(result.ok).toBe(true);
+    const [input] = worker.send.mock.calls[0]!;
+    expect(input.codexAppInput.text).toBe(req.instruction);
+    expect(input.content).toContain('<botmux_http_response_mode>');
+    expect(JSON.stringify(input.codexAppInput)).toContain('ou_staff_b');
+    expect(JSON.stringify(input.codexAppInput)).toContain(ROOT);
+    expect(input.trustedCaller).toBeUndefined();
+    expect(mockSendMessage).not.toHaveBeenCalled();
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+  });
+
   describe('owner identified by union_id', () => {
     const OWNER = 'ou_fixture_owner';
     const OWNER_UNION = 'on_fixture_owner';
@@ -561,7 +589,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
     expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
-  it('starts a duty response budget at worker start and preserves a late-final sink after timeout', async () => {
+  it.each(['owner', 'co-manager'])('keeps the %s private reply sink through queueing and five minutes of execution', async role => {
     vi.useFakeTimers();
     try {
       const owner = 'ou_fixture_owner';
@@ -574,25 +602,26 @@ describe('triggerSessionTurn rootMessageId target', () => {
       const send = vi.fn();
       const ds = existingDs({ worker: { send } as any });
       const request = ownerRequest();
+      if (role === 'co-manager') delete request.actor;
       request.source = { type: 'ui', connectorId: 'duty-sessions' };
       request.instruction = 'long queued private task';
       request.presentation = { topicMessage: null, thinking: 'hidden' };
-      request.options = { waitForFinalOutput: true, timeoutMs: 1500 };
+      request.options = { waitForFinalOutput: true, timeoutMs: 300_000 };
       const turnId = 'trg_duty_history_queued_budget';
       const onLateFinalOutput = vi.fn();
       const result = triggerSessionTurn(request, {
         larkAppId: APP, activeSessions: new Map([[sessionKey(ROOT, APP), ds]]),
-      }, { stableTurnId: turnId, operatorCorrection: true, persistInputHistory: false, onLateFinalOutput });
+      }, { stableTurnId: turnId, dashboardOperator: role === 'co-manager' ? {} : undefined, operatorCorrection: true, persistInputHistory: false, onLateFinalOutput });
       await vi.waitFor(() => expect(ds.pendingWaitPromises?.get(turnId)).toBeDefined());
       const waiter = ds.pendingWaitPromises!.get(turnId)!;
       let settled = false;
       void result.then(() => { settled = true; });
-      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(600_000);
       expect(settled).toBe(false);
       expect(waiter.started).toBe(false);
 
       waiter.start!();
-      await vi.advanceTimersByTimeAsync(1499);
+      await vi.advanceTimersByTimeAsync(299_999);
       expect(settled).toBe(false);
       await vi.advanceTimersByTimeAsync(1);
       await expect(result).resolves.toMatchObject({ ok: false, errorCode: 'wait_timeout' });
