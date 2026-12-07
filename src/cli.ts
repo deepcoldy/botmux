@@ -17733,6 +17733,7 @@ async function cmdSend(
                 ...replyCardPresentation(botCfg, targetChatId), locale: localeForBot(appId), workingDir: s.workingDir,
                 showLiveUsage: resolveUsageDisplay(appId) === 'streaming',
                 showModelInfo: resolveReplyFooterPolicy(renderSnapshot.footerPreferences).model,
+                showEffortSource: resolveReplyFooterPolicy(renderSnapshot.footerPreferences).effortSource,
                 canStop: replyCardPresentation(botCfg, targetChatId).canStop && botCfg.codexRpcInput !== true,
                 preserveStoredAskFooter: true,
                 ...(taskProgress ? { taskProgress } : {}),
