@@ -107,6 +107,8 @@ export interface AtomcodeAcpSessionOptions {
 export interface AtomcodeAcpResult {
   sessionId: string;
   content: string;
+  /** Wire stopReason of the settled prompt turn (e.g. `end_turn`, `cancelled`). */
+  stopReason?: string;
 }
 
 export interface AtomcodeLiveConfigResult {
@@ -697,6 +699,16 @@ class AtomcodeAcpConnection {
       }
       if (state.inputSignal.aborted) {
         throw this.failure ?? new Error('atomcode_acp_question_incomplete');
+      }
+      // An Ask card timeout/cancel is answered with a cancel result on the
+      // reverse RPC (no local abort and no `session/cancel` notification);
+      // AtomCode can still settle the prompt with `stopReason: 'cancelled'`.
+      // That is a clean cooperative settlement: keep the warm process and hand
+      // the reason to the runner so the turn settles as cancelled (same contract
+      // as qoder-acp/qoder-runner). Other non-`end_turn` reasons stay fatal.
+      if (result.stopReason === 'cancelled') {
+        keepConnectionHealthy = true;
+        return { sessionId: this.sessionId, content: state.content, stopReason: 'cancelled' };
       }
       if (result.stopReason !== 'end_turn') {
         throw new Error(`atomcode ACP 执行未完成：${result.stopReason ?? 'unknown'}`);

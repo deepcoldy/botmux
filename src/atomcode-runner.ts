@@ -195,15 +195,36 @@ async function drain(): Promise<void> {
           },
         }, controller.signal);
         if (!closing) {
-          // Flush any trailing reasoning and open tools before final settles the reply card.
-          try { emitCot(cot.flush()); } catch { /* ignore */ }
-          writeMinimaxFinal(output, {
-            content: result.content,
-            ...(turn.turnId ? { turnId: turn.turnId } : {}),
-            ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
-            startedAtMs,
-            completedAtMs: Date.now(),
-          });
+          if (result.stopReason === 'cancelled') {
+            // Ask-card timeout/cancel (or an interaction cancel result) settled the
+            // turn cooperatively without a local Ctrl-C abort. Settle the reply card
+            // as cancelled and keep the warm ACP process reusable (mirrors qoder-runner).
+            try { emitCot(cot.flush()); } catch { /* ignore */ }
+            const cancelledMessage = result.content || 'AtomCode 本轮执行已中断。';
+            if (!result.content) {
+              finishDisplay();
+              displayText(cancelledMessage);
+              finishDisplay();
+            }
+            writeMinimaxFinal(output, {
+              content: cancelledMessage,
+              errorCode: 'cancelled',
+              ...(turn.turnId ? { turnId: turn.turnId } : {}),
+              ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+              startedAtMs,
+              completedAtMs: Date.now(),
+            });
+          } else {
+            // Flush any trailing reasoning and open tools before final settles the reply card.
+            try { emitCot(cot.flush()); } catch { /* ignore */ }
+            writeMinimaxFinal(output, {
+              content: result.content,
+              ...(turn.turnId ? { turnId: turn.turnId } : {}),
+              ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+              startedAtMs,
+              completedAtMs: Date.now(),
+            });
+          }
         }
       } catch (error) {
         if (!closing) {

@@ -79,6 +79,10 @@ let promptId;
 let promptText;
 let sessionMemory = '';
 let ignoreCancel = false;
+// Wire stopReason used when an Ask-card cancel result (form-uc-1/perm-uc-1)
+// settles the prompt. The PR's own tests assume `end_turn`; the review regression
+// for the real AtomCode cancelled shape opts into `cancelled` via env.
+const ucCancelStopReason = process.env.ATOMCODE_UC_CANCEL_STOP_REASON === 'cancelled' ? 'cancelled' : 'end_turn';
 const update = u => send({ method: 'session/update', params: { sessionId, update: u } });
 const complete = (text, stopReason = 'end_turn', messageId = 'm-final') => {
   const id = promptId;
@@ -422,6 +426,13 @@ for await (const line of createInterface({ input: process.stdin })) {
       });
       continue;
     }
+    if (promptText === 'cancel-stop-reason') {
+      // Settle the turn with stopReason:'cancelled' WITHOUT any session/cancel
+      // notification or local abort — the wire shape of an Ask-card cancel whose
+      // interaction result made AtomCode end the turn as cancelled.
+      complete('cancel-stop-reason-body', 'cancelled');
+      continue;
+    }
     if (promptText === 'ask-form-user-cancel') {
       send({
         id: 'form-uc-1',
@@ -593,9 +604,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       complete(`perm:${JSON.stringify(message.result)}`);
     }
   } else if (id === 'form-uc-1') {
-    complete(`form-uc:${JSON.stringify(message.result)}`);
+    complete(`form-uc:${JSON.stringify(message.result)}`, ucCancelStopReason);
   } else if (id === 'perm-uc-1') {
-    complete(`perm-uc:${JSON.stringify(message.result)}`);
+    complete(`perm-uc:${JSON.stringify(message.result)}`, ucCancelStopReason);
   } else if (id === 'unk-1') {
     complete(`unsupported:${message.error?.code}`);
   }

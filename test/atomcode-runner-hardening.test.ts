@@ -209,4 +209,31 @@ describe('atomcode-runner hardening', () => {
     expect(stderrFinal?.errorCode).toBe('execution_failed');
     expect(stderrFinal?.content).toContain('authentication failed (401 invalid token)');
   });
+
+  it('classifies a clean stopReason=cancelled settlement as a cancelled final and keeps the warm process', async () => {
+    const r = startRunner();
+    await waitFor(() => /^›$/m.test(r.h.stdout));
+
+    r.sendRaw({ type: 'message', content: 'remember:runner-cancel-shape', turnId: 't-rem', dispatchAttempt: 1 });
+    await waitFor(() => markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 't-rem'));
+
+    // Fixture settles immediately with stopReason 'cancelled' (Ask-card cancel
+    // wire shape: no Ctrl-C byte, no local abort, no session/cancel).
+    r.sendRaw({ type: 'message', content: 'cancel-stop-reason', turnId: 't-canc', dispatchAttempt: 1 });
+    await waitFor(() => markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 't-canc'));
+    const cancFinal = markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 't-canc')?.payload;
+    expect(cancFinal?.errorCode).toBe('cancelled');
+    expect(cancFinal?.content).toBe('cancel-stop-reason-body');
+
+    // The same warm ACP child still serves the next turn with in-session memory.
+    r.sendRaw({ type: 'message', content: 'recall', turnId: 't-recall', dispatchAttempt: 1 });
+    await waitFor(() => markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 't-recall'));
+    expect(markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 't-recall')?.payload)
+      .toMatchObject({ content: 'recalled:runner-cancel-shape', turnId: 't-recall' });
+
+    const calls = readCalls(r.h.log);
+    expect(calls.filter(e => Array.isArray(e.args))).toHaveLength(1);
+    expect(calls.filter(e => e.message?.method === 'session/resume')).toHaveLength(0);
+    expect(r.h.child.exitCode).toBeNull();
+  });
 });

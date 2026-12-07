@@ -1973,4 +1973,68 @@ describe('AtomcodeAcpSession warm-cancel, stderr ring buffer, stdout noise & use
     expect(entries.filter(e => Array.isArray(e.args))).toHaveLength(1);
     expect(entries.filter(e => e.message?.method === 'session/resume')).toHaveLength(0);
   });
+
+  it('keeps the warm ACP alive and returns stopReason cancelled when an Ask-card cancel settles as cancelled without abort', async () => {
+    // Review regression for PR #4797: the fixture's Ask-cancel branches normally
+    // settle with end_turn; with ATOMCODE_UC_CANCEL_STOP_REASON=cancelled they
+    // reproduce the wire shape the production qoder path handles on its success
+    // branch (interaction cancel result -> prompt stopReason 'cancelled', no
+    // local AbortSignal abort and no session/cancel notification).
+    const f = createFixture({ ATOMCODE_UC_CANCEL_STOP_REASON: 'cancelled' });
+    const session = new AtomcodeAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      permission: 'smart',
+      idleTimeoutMs: 30_000,
+    });
+    const ctx = { sessionId: 'sess-1', larkAppId: 'cli_test', chatId: 'oc_test' };
+    try {
+      const rForm = await session.runTurn({
+        content: 'ask-form-user-cancel',
+        onUserInput: (method, params, signal) =>
+          method === 'elicitation/create'
+            ? bridgeAtomcodeForm(ctx, params, signal, async () => {
+              throw new Error('ask not answered (timedOut)');
+            })
+            : bridgeAtomcodePermission(ctx, params, signal, async () => {
+              throw new Error('ask not answered (timedOut)');
+            }),
+      }, new AbortController().signal);
+      expect(rForm.stopReason).toBe('cancelled');
+      expect(rForm.content).toBe('form-uc:{"action":"cancel"}');
+      const pidBefore = f.readLog().find(e => Array.isArray(e.args))?.pid;
+      expect(typeof pidBefore).toBe('number');
+      expect(isPidAlive(pidBefore)).toBe(true);
+
+      const rPerm = await session.runTurn({
+        content: 'ask-permission-user-cancel',
+        onUserInput: (method, params, signal) =>
+          method === 'elicitation/create'
+            ? bridgeAtomcodeForm(ctx, params, signal, async () => {
+              throw new Error('ask not answered (invalidated)');
+            })
+            : bridgeAtomcodePermission(ctx, params, signal, async () => {
+              throw new Error('ask not answered (invalidated)');
+            }),
+      }, new AbortController().signal);
+      expect(rPerm.stopReason).toBe('cancelled');
+      expect(rPerm.content).toBe('perm-uc:{"outcome":{"outcome":"cancelled"}}');
+      expect(isPidAlive(pidBefore)).toBe(true);
+
+      // Follow-up turn reuses the exact same warm process.
+      const rFollow = await session.runTurn({
+        content: 'review-followup-still-warm',
+        onUserInput: async () => ({}),
+      }, new AbortController().signal);
+      expect(rFollow.content).toContain('echo:review-followup-still-warm');
+      expect(isPidAlive(pidBefore)).toBe(true);
+    } finally {
+      await session.close(true);
+    }
+
+    const entries = f.readLog();
+    expect(entries.filter(e => Array.isArray(e.args))).toHaveLength(1);
+    expect(entries.filter(e => e.message?.method === 'session/resume')).toHaveLength(0);
+  });
 });
