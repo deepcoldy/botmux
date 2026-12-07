@@ -55,6 +55,12 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('isTurnBlocked' in scope)) scope.isTurnBlocked = () => false;
   if (!('noteExplicitTaskReceipt' in scope)) scope.noteExplicitTaskReceipt = () => {};
   if (!('clearResolvedTurnAttention' in scope)) scope.clearResolvedTurnAttention = () => {};
+  // PR #4750's terminal .then also clears an older attempt's live hand when a
+  // newer retry delivered. Sliced fixtures carry no agentAttention and the
+  // extracted clause cannot see this module-local declaration; an inert no-op
+  // keeps the reaction chain executable. The real supersession is covered by
+  // turn-terminal-receipt.test.ts against the full handler.
+  if (!('clearSupersededAttemptAttention' in scope)) scope.clearSupersededAttemptAttention = () => {};
   // direct_submit_started / terminal_input record opaque submission IDs through
   // a module-local recovery ledger. Unrelated sliced fixtures use legacy no-ID
   // messages and carry no directInputSubmissions map; an inert miss preserves
