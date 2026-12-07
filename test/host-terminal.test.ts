@@ -18,7 +18,7 @@ vi.mock('../src/platform/secure-host-file.js', () => ({
 import { createHostTerminalManager, hostLoginEnv, resolveLoginShell, type HostTerminalManager } from '../src/dashboard/host-terminal.js';
 import { HOST_TERMINAL_HIGH_WATER } from '../src/dashboard/host-terminal-protocol.js';
 import { classifyManagementUpgrade, managementUpgradeOrigin } from '../src/dashboard/control-csrf.js';
-import { readPlatformBinding } from '../src/platform/binding.js';
+import { PLATFORM_BINDING_PATH, readPlatformBinding } from '../src/platform/binding.js';
 import { resolveDashboardIdentity } from '../src/dashboard/request-identity.js';
 import { parseCookie } from '../src/dashboard/auth.js';
 
@@ -33,14 +33,21 @@ const COOKIE = `botmux_dashboard_token=${TOKEN}`;
 const SHELL = '/bin/sh';
 
 function bindPlatform(): void {
-  readSecureHostFileSync.mockReturnValue(JSON.stringify({
-    platformUrl: `https://${PLATFORM_HOST}`,
-    machineId: MACHINE_ID,
-    machineToken: 'tkn',
-  }));
+  // 本套件把整个 secure-host-file 模块打桩；绑定状态只在 platform.json 一个叶子上。
+  // 绑定代际墓碑（platform-binding-revision）与待删除记录（platform-pending-removals.json）
+  // 是后续新增的兄弟叶子，粗粒度 mock 若对所有路径返回平台 JSON，会让代际解析失败、
+  // readPlatformBindings 兜底为空，CSRF 候选 authority 丢掉 m- 子域而误拒正例。
+  readSecureHostFileSync.mockImplementation((filePath: unknown) =>
+    filePath === PLATFORM_BINDING_PATH
+      ? JSON.stringify({
+          platformUrl: `https://${PLATFORM_HOST}`,
+          machineId: MACHINE_ID,
+          machineToken: 'tkn',
+        })
+      : null);
 }
 function unbindPlatform(): void {
-  readSecureHostFileSync.mockReturnValue(null);
+  readSecureHostFileSync.mockImplementation(() => null);
 }
 
 type Harness = { server: Server; base: string; wsBase: string; mgr: HostTerminalManager };
