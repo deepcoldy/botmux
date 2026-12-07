@@ -1,8 +1,9 @@
 import { createElement } from 'react';
 import TestRenderer, { act, type ReactTestInstance } from 'react-test-renderer';
 import { afterEach, expect, it, vi } from 'vitest';
-import { OncallImprovementSection } from '../src/dashboard/web/bot-defaults-page.js';
+import { OncallImprovementSection, OncallWorkspaceOverview, WorkingDirSection } from '../src/dashboard/web/bot-defaults-page.js';
 import { t } from '../src/dashboard/web/ui.js';
+import { BotProfileRequestContext } from '../src/dashboard/web/wecom-bot-config.js';
 
 const bot = { larkAppId: 'cli_fixture', cliId: 'codex', botName: 'Fixture', defaultOncall: { enabled: true, workingDir: '/tmp' } } as Parameters<typeof OncallImprovementSection>[0]['bot'];
 
@@ -11,6 +12,58 @@ afterEach(async () => {
   if (mounted) await act(async () => mounted?.unmount());
   mounted = undefined;
   vi.unstubAllGlobals();
+});
+
+it('shows the trace field only in Oncall mode and saves the generated sibling directory', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const initial = { ...bot, defaultWorkingDir: '/repos/project/', defaultOncall: { enabled: false, traceDir: '~/stored' } };
+  const request = vi.fn(async (_method: string, _url: string, body: { workingDir: string; traceDir: string }) => ({
+    ok: true, status: 200,
+    body: { ok: true, defaultWorkingDir: null, defaultOncall: { enabled: true, workingDir: body.workingDir, traceDir: body.traceDir } },
+  }));
+  const patchBot = vi.fn();
+  const form = (value: typeof initial) => createElement(BotProfileRequestContext.Provider, { value: request as any },
+    createElement(WorkingDirSection, { bot: value, patchBot, putCardPref: vi.fn(), capabilities: { autoStart: false } as any }));
+  await act(async () => { mounted = TestRenderer.create(form(initial)); });
+  const root = mounted!.root;
+  const selectMode = (mode: string) => act(async () => root.findByProps({ 'data-value': mode, role: 'radio' }).props.onClick());
+  const trace = () => root.findByProps({ 'data-input': 'oncallTraceDir' });
+  const suggest = () => root.findByProps({ 'data-action': 'suggest-oncall-trace-dir' });
+  const workingDir = () => root.findByProps({ 'data-input': 'workingDir' });
+  expect(root.findAllByProps({ 'data-input': 'oncallTraceDir' })).toHaveLength(0);
+  await selectMode('oncall');
+  expect(trace().props.value).toBe('~/stored');
+  await act(async () => workingDir().props.onChange({ currentTarget: { value: '' } }));
+  expect(suggest().props.disabled).toBe(true);
+  await act(async () => workingDir().props.onChange({ currentTarget: { value: '/repos/project/' } }));
+  await act(async () => suggest().props.onClick());
+  expect(trace().props.value).toBe('/repos/project-oncall-trace');
+  await selectMode('off');
+  expect(root.findAllByProps({ 'data-input': 'oncallTraceDir' })).toHaveLength(0);
+  await selectMode('oncall');
+  await act(async () => root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
+  expect(request).toHaveBeenCalledWith('PUT', '/api/bots/cli_fixture/working-dir-mode', expect.objectContaining({
+    mode: 'oncall', traceDir: '/repos/project-oncall-trace', createTraceDir: true,
+  }));
+  expect(patchBot).toHaveBeenCalledWith('cli_fixture', expect.objectContaining({
+    defaultOncall: { enabled: true, workingDir: '/repos/project/', traceDir: '/repos/project-oncall-trace' },
+  }));
+
+  await act(async () => mounted!.update(form({ ...initial, defaultOncall: { enabled: true, traceDir: '~/updated' } })));
+  expect(trace().props.value).toBe('~/updated');
+});
+
+it('shows the full trace path in the Oncall overview when enabled', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const traceDir = '/very/long/path/project-oncall-trace';
+  const overview = (enabled: boolean) => createElement(OncallWorkspaceOverview, {
+    bot: { ...bot, defaultOncall: { enabled, workingDir: '/repos/project', traceDir } },
+    onAdjustDirectory: vi.fn(), onOpenImprovement: vi.fn(),
+  });
+  await act(async () => { mounted = TestRenderer.create(overview(true)); });
+  expect(mounted!.root.findByProps({ title: traceDir }).children).toEqual([traceDir]);
+  await act(async () => mounted!.update(overview(false)));
+  expect(mounted!.root.findAllByProps({ title: traceDir })).toHaveLength(0);
 });
 
 it('checks and authorizes the unsaved draft, then rechecks once on focus', async () => {

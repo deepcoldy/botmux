@@ -3864,6 +3864,7 @@ async function configuredBotDefaultsRecoveryRows(
         }, {
           displayName: bot.displayName ?? null,
           larkBotName: persistedNames.get(bot.larkAppId) ?? null,
+          defaultOncall: bot.defaultOncall,
           commandTriggersConfigured: Boolean(bot.commandTriggers?.commands.length),
           blockedUsersConfigured: Boolean(bot.blockedUsers?.length),
           // 离线行也要带上磁盘里的保存值（如竖放排版、默认关的 larkToolBinding），

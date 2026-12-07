@@ -1331,6 +1331,7 @@ export interface BotDefaultOncall {
   enabled: boolean;
   workingDir: string;
   since: number;
+  traceDir?: string;
 }
 
 export interface SubstituteTarget {
@@ -4744,7 +4745,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       const since = typeof rawDefault.since === 'number' && Number.isFinite(rawDefault.since)
         ? rawDefault.since
         : 0;
-      defaultOncall = { enabled: enabled && !!workingDir, workingDir, since };
+      const traceDir = typeof rawDefault.traceDir === 'string' ? rawDefault.traceDir.trim() : '';
+      defaultOncall = { enabled: enabled && !!workingDir, workingDir, since, ...(traceDir ? { traceDir } : {}) };
     }
 
     let defaultOncallAutoboundChats: string[] | undefined;

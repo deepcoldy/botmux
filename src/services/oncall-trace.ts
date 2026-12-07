@@ -1,0 +1,456 @@
+import { createHash } from 'node:crypto';
+import {
+  closeSync, constants, fchmodSync, fstatSync, fsyncSync, ftruncateSync, lstatSync,
+  mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync, writeFileSync,
+} from 'node:fs';
+import { basename, dirname, isAbsolute, join, normalize, relative, sep } from 'node:path';
+import { findOncallChat, type BotConfig } from '../bot-registry.js';
+import { turnFinishedStatus, type TurnFinishedTerminalStatus } from '../core/turn-finished-event.js';
+import { readSkillFrontmatter } from '../core/skills/frontmatter.js';
+import { directSkillNames, packIdsInPolicy } from '../core/skills/references.js';
+import type { Session } from '../types.js';
+import { atomicWriteFileAtSync, atomicWriteFileSync } from '../utils/atomic-write.js';
+import { logger } from '../utils/logger.js';
+import { expandHomePath } from '../utils/working-dir.js';
+import { buildSafeInsightConversation } from './insight/report.js';
+import { scrubSecrets } from './insight/scrub.js';
+import type { InsightConversationMessage } from './insight/types.js';
+import { improvementSkillCandidates } from './oncall-improvement/apply.js';
+import type { ProtectedResultStore } from './protected-result-store.js';
+import { readSkillPackRegistry } from './skill-pack-store.js';
+import { readSkillRegistry } from './skill-registry-store.js';
+
+export { suggestOncallTraceDir } from '../utils/oncall-trace-path.js';
+
+export interface OncallTraceMeta {
+  schemaVersion: 1;
+  sessionId: string;
+  larkAppId: string;
+  cliId: string;
+  model?: string;
+  chatId: string;
+  chatName?: string;
+  rootMessageId?: string;
+  scope?: string;
+  workingDir?: string;
+  createdAt: string;
+  updatedAt: string;
+  closedAt: string | null;
+  status: 'active' | 'closed';
+  turnCount: number;
+  /** Serialized [turnId, dispatchAttempt] keys, newest 200. */
+  recordedTurnIds: string[];
+  loadedSkills: Array<{ name: string; path: string; sha256: string }>;
+}
+
+type TraceDirValidation = { ok: true; resolvedPath: string } | { ok: false; error: string };
+type MessageCursor = { transcript: string; offset: number };
+type TraceProgress = Pick<OncallTraceMeta, 'status' | 'updatedAt' | 'closedAt' | 'turnCount' | 'recordedTurnIds'>
+  & { messageCursor?: MessageCursor };
+type DiskMeta = OncallTraceMeta & {
+  messageCursor?: MessageCursor;
+  // The checkpoint is enough to reconcile a crashed append without copying any
+  // message body into meta.json or rescanning the entire events file.
+  pendingAppend?: { offset: number; bytes: number; sha256: string; progress: TraceProgress };
+};
+
+type TraceSession = Pick<Session, 'sessionId' | 'chatId' | 'chatType' | 'chatDisplayName' | 'title'
+  | 'createdAt' | 'rootMessageId' | 'scope' | 'workingDir' | 'cliId' | 'cliSessionId'
+  | 'cliLaunchSnapshot' | 'model' | 'protectedResults' | 'oncallTraceDir' | 'status'>;
+type Protection = Pick<ProtectedResultStore, 'sessionHasProtection'>;
+type TraceContext = {
+  bot: BotConfig;
+  session: TraceSession;
+  now?: Date;
+};
+type TraceTurn = {
+  turnId: string;
+  dispatchAttempt?: number;
+  status: TurnFinishedTerminalStatus;
+  senderOpenId?: string;
+};
+
+const maxEventBytes = 64 * 1024;
+const maxSkillBytes = 64 * 1024;
+const maxRecordedTurns = 200;
+const noFollow = constants.O_NOFOLLOW | constants.O_NONBLOCK;
+
+function isMissing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === 'ENOENT';
+}
+
+function invalidRoot(path: string): boolean {
+  return path === sep || path.split(sep).includes('.git');
+}
+
+export function validateOncallTraceDir(raw: string, opts?: { createIfMissing?: boolean }): TraceDirValidation {
+  const input = raw.trim();
+  const expanded = input.startsWith('~/') ? expandHomePath(input) : input;
+  if (!isAbsolute(expanded) || expanded.includes('\0') || expanded.split(sep).includes('.git')) {
+    return { ok: false, error: 'invalid_trace_dir' };
+  }
+  const target = normalize(expanded).replace(/\/+$/, '') || sep;
+  if (invalidRoot(target)) return { ok: false, error: 'invalid_trace_dir' };
+
+  try {
+    let ancestor = target;
+    for (;;) {
+      try {
+        // lstat distinguishes a missing leaf from a dangling symlink. Do not
+        // treat the latter as a directory we are allowed to create.
+        lstatSync(ancestor);
+        break;
+      } catch (error) {
+        if (!isMissing(error)) throw error;
+        ancestor = dirname(ancestor);
+      }
+    }
+    const canonical = realpathSync(ancestor);
+    if (!statSync(canonical).isDirectory()) return { ok: false, error: 'traceDir_not_directory' };
+    if (canonical.split(sep).includes('.git')) return { ok: false, error: 'invalid_trace_dir' };
+    if (ancestor === target) {
+      return invalidRoot(canonical)
+        ? { ok: false, error: 'invalid_trace_dir' }
+        : { ok: true, resolvedPath: canonical };
+    }
+    if (opts?.createIfMissing !== true) return { ok: false, error: 'traceDir_not_found' };
+
+    const destination = join(canonical, relative(ancestor, target));
+    mkdirSync(destination, { recursive: true, mode: 0o700 });
+    const resolvedPath = realpathSync(destination);
+    if (resolvedPath !== destination || invalidRoot(resolvedPath) || !statSync(resolvedPath).isDirectory()) {
+      return { ok: false, error: 'invalid_trace_dir' };
+    }
+    return { ok: true, resolvedPath };
+  } catch (error) {
+    return { ok: false, error: isMissing(error) ? 'invalid_trace_dir' : 'traceDir_unavailable' };
+  }
+}
+
+export function isOncallTraceEligible(bot: BotConfig, session: Pick<Session, 'chatId' | 'chatType'>): boolean {
+  return bot.defaultOncall?.enabled === true && !!bot.defaultOncall.traceDir?.trim()
+    && session.chatType === 'group' && !!findOncallChat(bot.larkAppId, session.chatId);
+}
+
+function traceRoot(bot: BotConfig): string {
+  const result = validateOncallTraceDir(bot.defaultOncall?.traceDir ?? '');
+  if (!result.ok) throw new Error(result.error);
+  return result.resolvedPath;
+}
+
+function sha256(value: Buffer): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function scrubTraceText(value: string): string {
+  return scrubSecrets(value.replace(/\b(?:Bearer|Basic)\s+[\w.+/=:-]{8,}/gi, '<redacted>')
+    .replace(/\b[ut]-[\w-]{12,}\b/g, '<redacted>'));
+}
+
+function warn(operation: string, error: unknown): void {
+  // File/parser exceptions can embed path components or document contents.
+  const code = (error as NodeJS.ErrnoException)?.code;
+  logger.warn(`[oncall-trace] WARN ${operation}${code ? ` (${code})` : ''}`);
+}
+
+function traceAttempt<T>(operation: string, action: () => T): T | undefined {
+  try { return action(); } catch (error) { warn(operation, error); return undefined; }
+}
+
+function isBelow(root: string, path: string): boolean {
+  const rel = relative(root, path);
+  return !!rel && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function checkTraceDirectory(root: string, path: string): void {
+  if (!isAbsolute(path) || normalize(path) !== path || !isBelow(root, path)
+    || invalidRoot(path) || realpathSync(path) !== path || !statSync(path).isDirectory()) {
+    throw new Error('invalid_session_trace_directory');
+  }
+}
+
+type TraceFiles = { dir: string; fd?: number };
+
+function withTraceFiles<T>(root: string, path: string, operation: (files: TraceFiles) => T): T {
+  checkTraceDirectory(root, path);
+  if (process.platform !== 'linux') return operation({ dir: path });
+  const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  const dir = `/proc/self/fd/${fd}`;
+  try {
+    // Anchor file operations to the validated directory even if a CLI swaps
+    // out a leaf or a parent path between the check and the actual write.
+    if (realpathSync(dir) !== path) throw new Error('session_trace_directory_changed');
+    return operation({ dir, fd });
+  } finally { closeSync(fd); }
+}
+
+function openTraceFile(path: string, flags: number): number {
+  const fd = openSync(path, flags | noFollow, 0o600);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error('invalid_session_trace_file');
+    return fd;
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+function readMeta(files: TraceFiles, bot: BotConfig, session: TraceSession): DiskMeta {
+  const fd = openTraceFile(join(files.dir, 'meta.json'), constants.O_RDONLY);
+  try {
+    const meta: DiskMeta = JSON.parse(readFileSync(fd, 'utf8'));
+    if (meta.schemaVersion !== 1 || meta.sessionId !== session.sessionId || meta.larkAppId !== bot.larkAppId
+      || meta.chatId !== session.chatId) throw new Error('session_trace_identity_mismatch');
+    return meta;
+  } finally { closeSync(fd); }
+}
+
+function writeMeta(files: TraceFiles, meta: DiskMeta): void {
+  const data = JSON.stringify(meta, null, 2) + '\n';
+  const opts = { mode: 0o600, durable: true, followTargetSymlink: false };
+  if (files.fd === undefined) atomicWriteFileSync(join(files.dir, 'meta.json'), data, opts);
+  else atomicWriteFileAtSync(files.fd, 'meta.json', data, opts);
+}
+
+function snapshotSkills(bot: BotConfig, workingDir: string | undefined, cliId: BotConfig['cliId']): OncallTraceMeta['loadedSkills'] {
+  const bound = bot.oncallSelfImprovement?.skillPaths ?? [];
+  const selected = new Set(directSkillNames(bot.skills));
+  const packIds = packIdsInPolicy(bot.skills);
+  if (packIds.length) {
+    const { packs } = readSkillPackRegistry();
+    for (const id of packIds) {
+      for (const name of directSkillNames(packs[id])) selected.add(name);
+    }
+  }
+  const candidates = improvementSkillCandidates(workingDir, { cliId, includeUserSkills: selected.size > 0 });
+  const chosen = candidates.filter(candidate => candidate.scope === 'project' || selected.has(candidate.name));
+  for (const path of bound) chosen.push({ name: basename(dirname(path)), path });
+  if (selected.size) {
+    for (const skill of Object.values(readSkillRegistry().skills)) {
+      if (selected.has(skill.name)) chosen.push({ name: skill.name, path: join(skill.rootDir, skill.entrypoint) });
+    }
+  }
+
+  const skills = new Map<string, OncallTraceMeta['loadedSkills'][number]>();
+  for (const candidate of chosen) {
+    try {
+      const path = realpathSync(candidate.path);
+      if (skills.has(path)) continue;
+      const fd = openTraceFile(path, constants.O_RDONLY);
+      try {
+        if (fstatSync(fd).size > maxSkillBytes) continue;
+        const content = readFileSync(fd);
+        const name = readSkillFrontmatter(content.toString('utf8')).name || candidate.name;
+        skills.set(path, { name, path, sha256: sha256(content) });
+      } finally { closeSync(fd); }
+    } catch { /* One unavailable skill must not hide the rest of the snapshot. */ }
+  }
+  return [...skills.values()];
+}
+
+function isProtected(bot: BotConfig, session: TraceSession, protection: Protection): boolean {
+  return session.protectedResults === true || protection.sessionHasProtection(bot.larkAppId, session.sessionId);
+}
+
+function sessionTracePath(root: string, session: TraceSession, title: string, now: Date): string {
+  const created = new Date(session.createdAt);
+  const time = Number.isNaN(created.getTime()) ? now : created;
+  const pad = (part: number) => String(part).padStart(2, '0');
+  const day = `${time.getFullYear()}-${pad(time.getMonth() + 1)}-${pad(time.getDate())}`;
+  const clock = [time.getHours(), time.getMinutes(), time.getSeconds()].map(pad).join('');
+  const clean = (value: string) => scrubTraceText(value).replace(/[^\p{L}\p{N}_-]+/gu, '-')
+    .replace(/-+/g, '-').replace(/^-|-$/g, '');
+  const slug = Array.from(clean(title)).slice(0, 32).join('') || `chat-${clean(session.chatId.slice(-6))}`;
+  const id = session.sessionId.slice(0, 8).replace(/[^A-Za-z0-9_-]/g, '_');
+  return join(root, day, `${clock}-${slug}-${id}`);
+}
+
+export function ensureSessionOncallTraceDir({
+  bot, session, protection, now = new Date(), cliId = session.cliId ?? bot.cliId,
+  model = session.model ?? bot.model, workingDir = session.workingDir,
+}: TraceContext & { protection: Protection; cliId?: BotConfig['cliId']; model?: string; workingDir?: string }): string | undefined {
+  return traceAttempt('prepare session directory', () => {
+    if (session.status === 'closed' || !isOncallTraceEligible(bot, session)) return undefined;
+    const root = traceRoot(bot);
+    const path = session.oncallTraceDir ?? sessionTracePath(
+      root, session, session.chatDisplayName || (isProtected(bot, session, protection) ? '' : session.title), now,
+    );
+    if (!session.oncallTraceDir) {
+      const day = dirname(path);
+      mkdirSync(day, { recursive: true, mode: 0o700 });
+      checkTraceDirectory(root, day);
+      mkdirSync(path, { recursive: true, mode: 0o700 });
+    }
+
+    return withTraceFiles(root, path, files => {
+      let meta: DiskMeta;
+      try {
+        meta = readMeta(files, bot, session);
+      } catch (error) {
+        if (session.oncallTraceDir || !isMissing(error)) throw error;
+        const at = now.toISOString();
+        meta = {
+          schemaVersion: 1,
+          sessionId: session.sessionId,
+          larkAppId: bot.larkAppId,
+          cliId,
+          model,
+          chatId: session.chatId,
+          chatName: session.chatDisplayName ? scrubTraceText(session.chatDisplayName) : undefined,
+          rootMessageId: session.rootMessageId,
+          scope: session.scope,
+          workingDir,
+          createdAt: session.createdAt || at,
+          updatedAt: at,
+          closedAt: null,
+          status: 'active',
+          turnCount: 0,
+          recordedTurnIds: [],
+          loadedSkills: snapshotSkills(bot, workingDir, cliId),
+        };
+        writeMeta(files, meta);
+        return path;
+      }
+      if (meta.pendingAppend) {
+        const pending = meta;
+        withEventFile(join(files.dir, 'events.jsonl'), fd => { meta = reconcileAppend(files, fd, pending); });
+      }
+      // An explicit resume can reactivate a closed BotMux session under the
+      // same ID. Keep its directory and history and reset the active metadata.
+      const loadedSkills = snapshotSkills(bot, workingDir, cliId);
+      if (meta.status === 'closed' || meta.cliId !== cliId || meta.model !== model || meta.workingDir !== workingDir
+        || JSON.stringify(meta.loadedSkills) !== JSON.stringify(loadedSkills)) {
+        writeMeta(files, {
+          ...meta, cliId, model, workingDir, loadedSkills, status: 'active', closedAt: null, updatedAt: now.toISOString(),
+        });
+      }
+      return path;
+    });
+  });
+}
+
+function reconcileAppend(files: TraceFiles, fd: number, meta: DiskMeta): DiskMeta {
+  const { pendingAppend: pending, ...previous } = meta;
+  if (!pending) return meta;
+  const size = fstatSync(fd).size;
+  if (size < pending.offset || size > pending.offset + pending.bytes
+    || pending.bytes < 1 || pending.bytes > maxEventBytes) throw new Error('session_trace_events_changed');
+  let recovered: DiskMeta = previous;
+  if (size === pending.offset + pending.bytes) {
+    const data = Buffer.alloc(pending.bytes);
+    if (readSync(fd, data, 0, data.length, pending.offset) !== data.length || sha256(data) !== pending.sha256) {
+      throw new Error('session_trace_events_changed');
+    }
+    recovered = { ...previous, ...pending.progress };
+  } else if (size > pending.offset) {
+    // Only an incomplete record is removed. All completed history stays intact.
+    ftruncateSync(fd, pending.offset);
+  }
+  fsyncSync(fd);
+  writeMeta(files, recovered);
+  return recovered;
+}
+
+function appendEvent(files: TraceFiles, fd: number, meta: DiskMeta, event: string, progress: TraceProgress): void {
+  const data = Buffer.from(event + '\n');
+  if (data.length > maxEventBytes) throw new Error('session_trace_event_too_large');
+  const pendingAppend = { offset: fstatSync(fd).size, bytes: data.length, sha256: sha256(data), progress };
+  writeMeta(files, { ...meta, pendingAppend });
+  writeFileSync(fd, data);
+  fsyncSync(fd);
+  writeMeta(files, { ...meta, ...progress });
+}
+
+function withEventFile(path: string, operation: (fd: number) => void): void {
+  const fd = openTraceFile(path, constants.O_CREAT | constants.O_RDWR | constants.O_APPEND);
+  try {
+    fchmodSync(fd, 0o600);
+    operation(fd);
+  } finally { closeSync(fd); }
+}
+
+function encodeSafeEvent(value: object): string {
+  return JSON.stringify(value, (_key, item: unknown) => typeof item === 'string' ? scrubTraceText(item) : item);
+}
+
+function encodeTurn(header: object, messages: InsightConversationMessage[], hasMore: boolean): string {
+  const prefix = encodeSafeEvent(header).slice(0, -1) + ',"messages":[';
+  const plainSuffix = ']}';
+  const truncatedSuffix = '],"truncated":true}';
+  const limit = maxEventBytes - Buffer.byteLength(truncatedSuffix) - 1;
+  const entries: string[] = [];
+  let bytes = Buffer.byteLength(prefix);
+  for (const message of messages) {
+    const encoded = encodeSafeEvent(message);
+    bytes += Buffer.byteLength(encoded) + Number(entries.length > 0);
+    if (bytes > limit) break;
+    entries.push(encoded);
+  }
+  return prefix + entries.join(',') + (hasMore || entries.length < messages.length ? truncatedSuffix : plainSuffix);
+}
+
+export function recordOncallTraceTurn({
+  bot, session, protection, turn, now = new Date(),
+}: TraceContext & { protection: Protection; turn: TraceTurn }): void {
+  traceAttempt('record settled turn', () => {
+    const path = session.oncallTraceDir;
+    if (!path || !isOncallTraceEligible(bot, session)) return;
+    const redacted = isProtected(bot, session, protection);
+    withTraceFiles(traceRoot(bot), path, files => {
+      const stored = readMeta(files, bot, session);
+      withEventFile(join(files.dir, 'events.jsonl'), fd => {
+        const meta = reconcileAppend(files, fd, stored);
+        const key = JSON.stringify([turn.turnId, turn.dispatchAttempt ?? null]);
+        if (meta.status === 'closed' || meta.recordedTurnIds.includes(key)) return;
+        const at = now.toISOString();
+        const { turnId, dispatchAttempt, senderOpenId, status: terminalStatus } = turn;
+        const status = turnFinishedStatus(terminalStatus);
+        let cursor = meta.messageCursor;
+        let event: string;
+        if (redacted) {
+          event = encodeSafeEvent({ type: 'turn_redacted', at, turnId, status, terminalStatus, reason: 'protected_results' });
+        } else {
+          const cliId = session.cliLaunchSnapshot?.cliId ?? session.cliId ?? bot.cliId;
+          const transcript = JSON.stringify([cliId, session.cliSessionId]);
+          const offset = cursor?.transcript === transcript ? cursor.offset : 0;
+          const query = {
+            sessionId: session.sessionId, larkAppId: bot.larkAppId, cliId,
+            cliSessionId: session.cliSessionId, cwd: session.workingDir ?? meta.workingDir,
+          };
+          const projection = buildSafeInsightConversation(query, { offset, limit: 200 });
+          if (projection.status === 'ok') cursor = { transcript, offset: projection.total };
+          event = encodeTurn(
+            { type: 'turn', at, turnId, dispatchAttempt, status, terminalStatus, senderOpenId },
+            projection.messages, projection.hasMore,
+          );
+        }
+        appendEvent(files, fd, meta, event, {
+          status: meta.status, closedAt: meta.closedAt, updatedAt: at, turnCount: meta.turnCount + 1,
+          recordedTurnIds: [...meta.recordedTurnIds, key].slice(-maxRecordedTurns), messageCursor: cursor,
+        });
+      });
+    });
+  });
+}
+
+export function recordOncallTraceClosed({
+  bot, session, reason, now = new Date(),
+}: TraceContext & { reason: string }): void {
+  traceAttempt('record session close', () => {
+    const path = session.oncallTraceDir;
+    if (!path) return;
+    withTraceFiles(traceRoot(bot), path, files => {
+      const stored = readMeta(files, bot, session);
+      withEventFile(join(files.dir, 'events.jsonl'), fd => {
+        const meta = reconcileAppend(files, fd, stored);
+        if (meta.status === 'closed') return;
+        const at = now.toISOString();
+        appendEvent(files, fd, meta, encodeSafeEvent({ type: 'session_closed', at, reason }), {
+          status: 'closed', closedAt: at, updatedAt: at, turnCount: meta.turnCount,
+          recordedTurnIds: meta.recordedTurnIds, messageCursor: meta.messageCursor,
+        });
+      });
+    });
+  });
+}
