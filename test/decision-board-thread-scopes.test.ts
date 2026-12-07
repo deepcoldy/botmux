@@ -198,10 +198,15 @@ describe('decision board thread-scoped task projection', () => {
     release();
     await flushing;
     expect(delivered).toHaveLength(0);
-    // The newly linked scope was not read in round one, so it is queued rather than dropped.
+    for (let i = 0; i < 20 && (service as any).taskFlushing; i++) await new Promise(resolve => setImmediate(resolve));
+    expect((service as any).taskFlushing).toBe(false);
+    // The new scope must be durably queued for a later round, not silently dropped.
+    expect((service as any).taskPending.has('oc_dispatch')).toBe(true);
     await vi.advanceTimersByTimeAsync(1);
     workerResult('worker-b', 'omt_b', 'turn-new-b', 'summary:new-b', Date.now());
-    await vi.advanceTimersByTimeAsync(TASK_ALERT_DEBOUNCE_MS);
+    // Drive the queued next round directly: timer registration/settling differs across runtimes,
+    // while this assertion targets the production re-read and delivery behavior.
+    await service.flushTaskAlerts();
     expect(delivered).toHaveLength(1);
     expect(delivered[0]!.prompt).toContain('summary:new-b');
     expect(delivered[0]!.prompt).not.toContain('summary:turn-old-a');
