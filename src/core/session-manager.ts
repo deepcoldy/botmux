@@ -100,7 +100,7 @@ import { sameRuntimeIdentity, type CliRuntimeConfig, type CliRuntimeSnapshot } f
 import type { CliLaunchMode } from './cli-launch-mode.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { clearSessionPreviewTarget } from './session-preview-registry.js';
-import { composeRowFromActive, composeRowFromPersistedActive, setDashboardRestoreFailure } from './dashboard-rows.js';
+import { bulkDashboardRowOptions, composeRowFromActive, composeRowFromPersistedActive, setDashboardRestoreFailure } from './dashboard-rows.js';
 import {
   composeSpawnCodexAppContext,
   composeSpawnUserContent,
@@ -400,7 +400,7 @@ function quarantineUnregisteredRestoreSession(session: Session, reason: string):
   try {
     dashboardEventBus.publish({
       type: 'session.spawned',
-      body: { session: composeRowFromPersistedActive(session) },
+      body: { session: composeRowFromPersistedActive(session, bulkDashboardRowOptions) },
     });
   } catch (err) {
     // Visibility projection is best-effort; it must never turn one isolated
@@ -4087,7 +4087,7 @@ export async function restoreActiveSessions(
           continue;
         }
         restoredByThisInvocation.push(ds);
-        announceSessionRow(ds);
+        announceSessionRow(ds, bulkDashboardRowOptions);
         forkAdoptWorker(ds, { restoredFromMetadata: true });
         logger.info(`[${session.sessionId.substring(0, 8)}] Restored adopt session (target: ${adoptTargetLabel(adopted)}, scope: ${scope})`);
         continue;
@@ -4201,7 +4201,7 @@ export async function restoreActiveSessions(
       restoredByThisInvocation.push(ds);
       // 重启后把待办池卡片重新广播给 dashboard，否则会从看板消失（#277 同款修复，
       // 我这条 queued 分支提前 continue 绕过了下面的 announceSessionRow，要自己补）。
-      announceSessionRow(ds);
+      announceSessionRow(ds, bulkDashboardRowOptions);
       if (restoredPendingRepo && !session.executionCapacity) {
         try {
           await resumeRestoredPendingRepoSetup(ds, activeSessions, options.prepareTurn);
@@ -4520,7 +4520,7 @@ export async function restoreActiveSessions(
       continue;
     }
     restoredByThisInvocation.push(ds);
-    announceSessionRow(ds);
+    announceSessionRow(ds, bulkDashboardRowOptions);
 
     if (session.initialUserTurnPending) {
       // `hasHistory: true` above means "there may be a CLI process/transcript to
@@ -4546,7 +4546,7 @@ export async function restoreActiveSessions(
           const current = sessionStore.getSessionFresh(session.sessionId);
           if (current?.status === 'active') {
             setDashboardRestoreFailure(current.sessionId, true);
-            dashboardEventBus.publish({ type: 'session.spawned', body: { session: composeRowFromPersistedActive(current) } });
+            dashboardEventBus.publish({ type: 'session.spawned', body: { session: composeRowFromPersistedActive(current, bulkDashboardRowOptions) } });
           }
         } catch (readError) {
           logger.warn(`Could not display restore failure for ${session.sessionId.substring(0, 8)}: ${String(readError)}`);

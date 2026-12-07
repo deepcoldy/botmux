@@ -1151,7 +1151,7 @@ describe('restoreActiveSessions — persistent-backend zombie-close decision', (
     expect(announceSessionRow).toHaveBeenCalledTimes(1);
     expect(announceSessionRow).toHaveBeenCalledWith(expect.objectContaining({
       session: expect.objectContaining({ sessionId: s.sessionId }),
-    }));
+    }), { includeTokenUsage: false, includeTranscriptTodos: false });
     expect(closeSession).not.toHaveBeenCalled();
     const ds = map.get(sessionKey('om_missing', 'app_test'));
     expect(ds).toBeDefined();              // active record retained…

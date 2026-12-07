@@ -742,6 +742,8 @@ import {
   composeRowFromClosed,
   composeRowFromPersistedActive,
   feishuChatLink,
+  bulkDashboardRowOptions,
+  type DashboardRowOptions,
   setBotName as setRowsBotName,
   getBotName,
   type SessionRow,
@@ -2567,7 +2569,7 @@ export { composeRowFromActive, composeRowFromClosed, composeRowFromPersistedActi
 export function setBotName(name: string): void { setRowsBotName(name); }
 
 function composeDashboardSessionRows(
-  opts?: { includeTokenUsage?: boolean },
+  opts?: DashboardRowOptions,
   canonicalSessions?: Session[],
 ): SessionRow[] {
   if (canonicalSessions) {
@@ -2736,7 +2738,7 @@ ipcRoute('GET', '/api/sessions', async (_req, res) => {
     try {
       const sessions = await durableSessionListHandler();
       return jsonRes(res, 200, {
-        sessions: composeDashboardSessionRows({ includeTokenUsage: false }, sessions),
+        sessions: composeDashboardSessionRows(bulkDashboardRowOptions, sessions),
       });
     } catch (error) {
       return jsonRes(res, 503, {
@@ -2745,7 +2747,7 @@ ipcRoute('GET', '/api/sessions', async (_req, res) => {
       });
     }
   }
-  return jsonRes(res, 200, { sessions: composeDashboardSessionRows({ includeTokenUsage: false }) });
+  return jsonRes(res, 200, { sessions: composeDashboardSessionRows(bulkDashboardRowOptions) });
 });
 
 // This route deliberately has NO session-capability/public allowlist entry.
@@ -9616,7 +9618,7 @@ ipcRoute('GET', '/api/sessions/:sessionId/insight/turn/:turnIndex', (req, res, p
 ipcRoute('GET', '/api/insights/summary', async (req, res) => {
   const url = new URL(req.url ?? '/', 'http://localhost');
   const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit') ?? '200', 10) || 200, 1), 500);
-  const rows = composeDashboardSessionRows({ includeTokenUsage: false });
+  const rows = composeDashboardSessionRows(bulkDashboardRowOptions);
   const overview = await buildSafeInsightOverview(rows.map(row => {
     const session = findSessionRecord(row.sessionId);
     return {
@@ -15695,6 +15697,20 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
       if (getStrictOwnerOpenId(appId) !== owner) return jsonRes(res, 403, { ok: false, error: 'owner_required' });
       return jsonRes(res, 200, { ok: true, ...result });
     }
+    if (action === 'oauth-callback') {
+      if (typeof body.callbackUrl !== 'string') return jsonRes(res, 400, { ok: false, error: 'invalid_callback_url' });
+      let draft: ReturnType<typeof normalizeOncallSelfImprovementConfig> | undefined;
+      if ('config' in body && body.config !== undefined) {
+        draft = normalizeOncallSelfImprovementConfig(body.config);
+        if (!draft) return jsonRes(res, 400, { ok: false, error: 'invalid_oncall_improvement_config' });
+      }
+      const result = await runtime.completeAuthorization(body.callbackUrl, draft ?? undefined);
+      if (getStrictOwnerOpenId(appId) !== owner) return jsonRes(res, 403, { ok: false, error: 'owner_required' });
+      return jsonRes(res, result.ok ? 200 : 400, {
+        ...result,
+        ...(result.ok ? {} : { error: 'oauth_exchange_failed' }),
+      });
+    }
     if (action === 'run') {
       if (typeof body.key !== 'string' || !/^[a-zA-Z0-9_-]{16,80}$/.test(body.key)) {
         return jsonRes(res, 400, { ok: false, error: 'invalid_idempotency_key' });
@@ -15735,7 +15751,7 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
   }
 }
 for (const method of ['GET', 'PUT']) ipcRoute(method, '/api/oncall-self-improvement', (req, res) => oncallImprovementRequest(req, res));
-for (const action of ['check', 'authorize', 'run', 'approve', 'reject', 'rollback', 'pair', 'repair-permissions', 'playbook-skill']) {
+for (const action of ['check', 'authorize', 'oauth-callback', 'run', 'approve', 'reject', 'rollback', 'pair', 'repair-permissions', 'playbook-skill']) {
   ipcRoute('POST', `/api/oncall-self-improvement/${action}`, (req, res) => oncallImprovementRequest(req, res, action));
 }
 
@@ -17239,7 +17255,7 @@ ipcRoute('GET', '/api/events', (_req, res) => {
     const activeIds = new Set<string>();
     for (const ds of listActiveSessions()) {
       activeIds.add(ds.session.sessionId);
-      res.write(`event: session.spawned\ndata: ${JSON.stringify({ session: composeRowFromActive(ds) })}\n\n`);
+      res.write(`event: session.spawned\ndata: ${JSON.stringify({ session: composeRowFromActive(ds, bulkDashboardRowOptions) })}\n\n`);
     }
     // Persisted active rows may be intentionally absent from the runtime Map
     // after an inconclusive exact-backend teardown. Replay them as dormant
@@ -17247,7 +17263,7 @@ ipcRoute('GET', '/api/events', (_req, res) => {
     // /api/sessions and never synthesize a closed row.
     for (const s of sessionStore.listSessions()) {
       if (s.status !== 'active' || activeIds.has(s.sessionId)) continue;
-      res.write(`event: session.spawned\ndata: ${JSON.stringify({ session: composeRowFromPersistedActive(s) })}\n\n`);
+      res.write(`event: session.spawned\ndata: ${JSON.stringify({ session: composeRowFromPersistedActive(s, bulkDashboardRowOptions) })}\n\n`);
     }
     // Also replay sessions CLOSED during this run as `session.spawned` carrying a
     // closed row. The active-only replay above can't cover a restore-time zombie:
@@ -17267,7 +17283,7 @@ ipcRoute('GET', '/api/events', (_req, res) => {
       if (s.status !== 'closed' || activeIds.has(s.sessionId)) continue;
       const closedMs = s.closedAt ? Date.parse(s.closedAt) : NaN;
       if (!Number.isFinite(closedMs) || closedMs < PROCESS_START_MS) continue;
-      res.write(`event: session.spawned\ndata: ${JSON.stringify({ session: composeRowFromClosed(s) })}\n\n`);
+      res.write(`event: session.spawned\ndata: ${JSON.stringify({ session: composeRowFromClosed(s, bulkDashboardRowOptions) })}\n\n`);
     }
   } catch (err) {
     logger.warn(`[dashboard-ipc] /api/events snapshot replay failed: ${err}`);

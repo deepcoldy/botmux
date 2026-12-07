@@ -6226,7 +6226,7 @@ interface ImprovementView {
   diagnostics?: AuthorizationDiagnostics;
   pendingCount?: number;
   chatNames?: Record<string, string>;
-  candidates: Array<{ name: string; path: string }>;
+  candidates: Array<{ name: string; path: string; scope?: 'project' | 'user'; sourceLabel?: string }>;
   run: { state: string; error?: string; coverage?: ImprovementCoverage } | null;
   nextCursor?: string;
   cursorExpired?: boolean;
@@ -6237,6 +6237,21 @@ interface ImprovementView {
     snapshot?: Array<{ kind: string; path?: string; existed: boolean; expectedNewSha256: string | null }>;
     edits: Array<{ targetId: string; kind: 'skill' | 'role'; path?: string; rationale: string; evidenceIds: string[]; diff: string }>;
   }>;
+}
+
+function isLoopbackAuthUrl(authUrl: string, fallbackRedirectUrl?: string | null, source?: string): boolean {
+  if (source === 'platform') return false;
+  let redirect = fallbackRedirectUrl ?? '';
+  try {
+    redirect = new URL(authUrl).searchParams.get('redirect_uri') || redirect;
+  } catch { /* ignore malformed authUrl */ }
+  if (!redirect) return source === 'local';
+  try {
+    const host = new URL(redirect).hostname;
+    return host === '127.0.0.1' || host === 'localhost' || host === '[::1]';
+  } catch {
+    return /^https?:\/\/127\.0\.0\.1[:/]/i.test(redirect);
+  }
 }
 
 function oncallRequestId(): string {
@@ -6332,7 +6347,9 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [authorization, setAuthorization] = useState<(ImprovementAuthorizationResponse & { scopeKey: string }) | null>(null);
-  const [authLink, setAuthLink] = useState<{ href: string; scopeKey: string } | null>(null);
+  const [authLink, setAuthLink] = useState<{ href: string; scopeKey: string; loopback: boolean } | null>(null);
+  const [callbackUrl, setCallbackUrl] = useState('');
+  const [skillQuery, setSkillQuery] = useState('');
   const [copied, setCopied] = useState(false);
   const followUp = useRef(false);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -6366,7 +6383,10 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     setBusy(true);
     setNotice('');
     setRepairUrl(undefined);
-    if (command === 'authorize') setAuthLink(null);
+    if (command === 'authorize') {
+      setAuthLink(null);
+      setCallbackUrl('');
+    }
     try {
       const saved = command === 'save';
       const headers = { 'x-botmux-oncall-browser': browser, ...controlCsrfHeaders() };
@@ -6375,7 +6395,10 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
       const updateAuthorization = () => {
         if (!responseReadiness) return;
         setAuthorization({ readiness: responseReadiness, diagnostics: result.body.diagnostics, scopeKey });
-        if (responseReadiness.state === 'ready') setAuthLink(null);
+        if (responseReadiness.state === 'ready') {
+          setAuthLink(null);
+          setCallbackUrl('');
+        }
       };
       if (command === 'repair-permissions' && result.status >= 200 && result.status < 300 && result.body?.reason) {
         setNotice(tr(`botDefaults.oncallV2RepairReason.${String(result.body.reason)}`));
@@ -6388,8 +6411,16 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         setPages([]);
       }
       if (!result.ok) {
+        if (command === 'oauth-callback') updateAuthorization();
         if (result.status === 403) setOwnerRequired(true);
-        setNotice(tr('botDefaults.oncallImproveActionFailed', { reason: String(result.body?.error ?? result.status) }));
+        const rawMessage = typeof result.body?.message === 'string' ? result.body.message.replace(/^[❌✅]\s*/u, '').trim() : '';
+        if (command === 'oauth-callback' && rawMessage) {
+          setNotice(rawMessage);
+        } else if (command === 'oauth-callback' && result.body?.error === 'invalid_callback_url') {
+          setNotice(tr('botDefaults.oncallV2CallbackInvalid'));
+        } else {
+          setNotice(tr('botDefaults.oncallImproveActionFailed', { reason: String(result.body?.error ?? result.status) }));
+        }
         return;
       }
       if (saved) {
@@ -6399,7 +6430,19 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         patchBot(bot.larkAppId, { oncallSelfImprovement: result.body.config });
         setNotice(tr('botDefaults.oncallImproveSaved'));
       }
-      if (command === 'check' || command === 'authorize' || command === 'repair-permissions') updateAuthorization();
+      if (command === 'check' || command === 'authorize' || command === 'oauth-callback' || command === 'repair-permissions') updateAuthorization();
+      if (command === 'oauth-callback') {
+        setCallbackUrl('');
+        followUp.current = false;
+        const warning = typeof result.body?.warning === 'string' ? result.body.warning.trim() : '';
+        const message = typeof result.body?.message === 'string' ? result.body.message.replace(/^[❌✅]\s*/u, '').trim() : '';
+        // Preserve the exchange's account-attribution detail (including a forwarded-link
+        // mismatch) and append any missing-scope warning instead of hiding either behind a generic notice.
+        const detail = [message, warning].filter(Boolean).join(' ');
+        if (detail) setNotice(detail);
+        else if (responseReadiness?.state === 'ready') setNotice(tr('botDefaults.oncallV2CallbackDone'));
+        else setNotice(tr('botDefaults.oncallV2CallbackNotReady'));
+      }
       if (command === 'repair-permissions') {
         const state = result.body?.state;
         if (state === 'published' || state === 'unchanged') setNotice(tr(`botDefaults.oncallV2RepairSuccess.${state}`));
@@ -6416,7 +6459,8 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         setNotice(tr('botDefaults.oncallImproveRunResult', { state: result.body.status }));
       }
       if (command === 'authorize' && typeof result.body?.authUrl === 'string' && result.body.authUrl.startsWith('https://')) {
-        setAuthLink({ href: result.body.authUrl, scopeKey });
+        const loopback = isLoopbackAuthUrl(result.body.authUrl, result.body?.diagnostics?.redirect?.url, responseReadiness?.source);
+        setAuthLink({ href: result.body.authUrl, scopeKey, loopback });
         followUp.current = true;
         try { window.open(result.body.authUrl, '_blank', 'noopener,noreferrer'); } catch { /* The fallback stays visible. */ }
       }
@@ -6479,17 +6523,40 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const invalidName = playbookEnabled && !/^[a-z0-9][a-z0-9-]{0,47}$/.test(playbookName);
   const needsRules = scope === 'rules' && !(useFollow ? bot.ownerGroupFollow?.includeRules?.length : userRules?.includeRules?.length);
   const needsTarget = draft.enabled && !draft.teamRole && !draft.skillPaths.length && !playbookEnabled;
+  const excludedManaged = (path: string, name = playbookName) => {
+    const candidate = view?.candidates.find(item => item.path === path);
+    return !!name && candidate?.scope === 'project' && candidate.sourceLabel === '.botmux/skills'
+      && path.endsWith(`/.botmux/skills/${name}/SKILL.md`);
+  };
+  const playbookBound = draft.skillPaths.some(path => excludedManaged(path));
+  const savedPlaybook = saved?.playbookSkillName;
+  const skillChoices: ImprovementView['candidates'] = [...(view?.candidates ?? []), ...draft.skillPaths.filter(path => !view?.candidates.some(item => item.path === path)).map(path => ({ name: path.split('/').at(-2) ?? path, path }))]
+    .filter(item => !excludedManaged(item.path));
+  const selectedExistingCount = draft.skillPaths.filter(path => !excludedManaged(path)).length;
+  // 自动建手册开启时，托管手册路径始终占后端 skillPaths 12 条上限中的 1 席
+  // （已绑定状态下它也在 draft.skillPaths 里，只是不计入 selectedExistingCount）。
+  const maxExistingSkills = playbookEnabled ? 11 : 12;
+  const skillCapExceeded = selectedExistingCount > maxExistingSkills;
   const saveReason = authDisabledReason || (!view ? tr('botDefaults.oncallImproveUnavailable') : invalidName
-    ? tr('botDefaults.oncallV2SkillFormat') : needsTarget ? tr('botDefaults.oncallImproveTargetRequired')
+    ? tr('botDefaults.oncallV2SkillFormat') : skillCapExceeded
+      ? tr('botDefaults.oncallV2SelectedSkills', { count: selectedExistingCount, max: maxExistingSkills })
+    : needsTarget ? tr('botDefaults.oncallImproveTargetRequired')
     : needsRules ? tr('botDefaults.ownerGroupFollowIncludeRequired') : '');
   const runReason = authDisabledReason || (!view ? tr('botDefaults.oncallImproveUnavailable')
     : view.run?.state === 'running' ? tr('botDefaults.oncallImproveAlreadyRunning')
     : !ready ? tr('botDefaults.oncallImproveReadBeforeRun') : !view.config?.enabled || isDirty ? tr('botDefaults.oncallImproveSaveBeforeRun') : '');
-  const excludedManaged = (path: string, name = playbookName) => !!name && path.endsWith(`/.botmux/skills/${name}/SKILL.md`);
-  const playbookBound = draft.skillPaths.some(path => excludedManaged(path));
-  const savedPlaybook = saved?.playbookSkillName;
-  const skillChoices = [...(view?.candidates ?? []), ...draft.skillPaths.filter(path => !view?.candidates.some(item => item.path === path)).map(path => ({ name: path.split('/').at(-2) ?? path, path }))]
-    .filter(item => !excludedManaged(item.path));
+  const normalizedSkillQuery = skillQuery.trim().toLowerCase();
+  const visibleSkills = skillChoices
+    .filter(item => !normalizedSkillQuery
+      || item.name.toLowerCase().includes(normalizedSkillQuery)
+      || item.path.toLowerCase().includes(normalizedSkillQuery)
+      || (item.sourceLabel ?? '').toLowerCase().includes(normalizedSkillQuery))
+    .sort((a, b) => Number(draft.skillPaths.includes(b.path)) - Number(draft.skillPaths.includes(a.path)));
+  const submitCallback = () => {
+    const trimmed = callbackUrl.trim();
+    if (!trimmed || authDisabled) return;
+    void action('oauth-callback', { callbackUrl: trimmed, config: draft });
+  };
   const activeProposal = view?.proposals[0];
   const presets = ['18:00', '20:00', '22:00'];
   const showCustomTime = customTime || !presets.includes(draft.time);
@@ -6576,8 +6643,24 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         </p>}
         {needsRepair && <button type="button" className="btn-sm" disabled={authDisabled || invalidName || needsRules} onClick={() => void action('check', { config: draft })}>{tr('botDefaults.oncallImproveRecheck')}</button>}
       </details>}
-      {!needsRepair && authLink?.scopeKey === scopeKey && <a className="oncall-v2-button" href={authLink.href} target="_blank" rel="noopener noreferrer"
-        onClick={() => { followUp.current = true; }}>{tr('botDefaults.oncallImproveOpenAuth')}</a>}
+      {!needsRepair && authLink?.scopeKey === scopeKey && <div className="oncall-v2-callback">
+        <div className="oncall-v2-inline">
+          <a className="oncall-v2-button" href={authLink.href} target="_blank" rel="noopener noreferrer"
+            onClick={() => { followUp.current = true; }}>{tr('botDefaults.oncallImproveOpenAuth')}</a>
+        </div>
+        {authLink.loopback && <>
+          <p className="oncall-v2-callback-hint">{tV2('CallbackHint')}</p>
+          <div className="oncall-v2-callback-form">
+            <input type="url" value={callbackUrl} disabled={authDisabled}
+              aria-label={tV2('CallbackLabel')}
+              placeholder="http://127.0.0.1:9768/callback?code=…&state=…"
+              onChange={event => setCallbackUrl(event.currentTarget.value)}
+              onKeyDown={event => { if (event.key === 'Enter' && callbackUrl.trim() && !authDisabled) { event.preventDefault(); submitCallback(); } }} />
+            <button type="button" className="btn-sm btn-primary" disabled={authDisabled || !callbackUrl.trim()}
+              onClick={submitCallback}>{tV2('CallbackSubmit')}</button>
+          </div>
+        </>}
+      </div>}
       {notice && <small role="status">{notice}{repairUrl && !needsRepair && <>{' '}<a href={repairUrl} target="_blank" rel="noopener noreferrer">{tV2('Manual')}</a></>}</small>}
     </section>}
     {working && <section className="oncall-v2-card" aria-labelledby="oncall-improve-title">
@@ -6631,7 +6714,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
       </section>
       <section className="oncall-v2-step">{stepHeading(3, tV2('Targets'), tV2('TargetsHint'))}
         <div className="oncall-v2-target-grid">
-          <div className={`oncall-v2-choice ${playbookEnabled ? 'is-current' : ''}`}>
+          <div className={`oncall-v2-choice ${playbookEnabled || selectedExistingCount > 0 ? 'is-current' : ''}`}>
             <div className="oncall-v2-choice-head"><label><input type="checkbox" checked={playbookEnabled} disabled={disabled}
               onChange={event => setDraft({ ...draft, playbookSkillName: event.currentTarget.checked ? savedPlaybook ?? 'oncall-playbook' : undefined,
                 skillPaths: event.currentTarget.checked ? draft.skillPaths : draft.skillPaths.filter(path => !excludedManaged(path)) })} />
@@ -6645,11 +6728,29 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
             </>}
             <div className="oncall-v2-links">
               {playbookEnabled && <button type="button" className="oncall-v2-text-button" disabled={disabled || invalidName} onClick={() => void previewTemplate()}>{tV2('PreviewTemplate')}</button>}
-              <div className="oncall-v2-existing-skills"><h5>{tV2('LinkSkills')}</h5>
-                {skillChoices.length ? skillChoices.map(item => <label className="oncall-improve-check" key={item.path} title={item.path}>
-                  <input type="checkbox" checked={draft.skillPaths.includes(item.path)} disabled={disabled}
-                    onChange={event => setDraft({ ...draft, skillPaths: event.currentTarget.checked ? [...draft.skillPaths, item.path] : draft.skillPaths.filter(path => path !== item.path) })} />{item.name}
-                </label>) : <p>{tV2('NoSkills')}</p>}
+              <div className="oncall-v2-existing-skills">
+                <div className="oncall-v2-existing-head">
+                  <h5>{tV2('LinkSkills')}</h5>
+                  {selectedExistingCount > 0 && <small className="oncall-v2-existing-count">{tV2('SelectedSkills', { count: selectedExistingCount, max: maxExistingSkills })}</small>}
+                </div>
+                {skillChoices.length > 6 && <input type="search" className="oncall-v2-skill-search"
+                  value={skillQuery} disabled={disabled} aria-label={tV2('FilterSkills')}
+                  placeholder={tV2('FilterSkills')} onChange={event => setSkillQuery(event.currentTarget.value)} />}
+                {visibleSkills.length ? <div className="oncall-v2-existing-list">{visibleSkills.map(item => {
+                  const checkedSkill = draft.skillPaths.includes(item.path);
+                  const limitReached = !checkedSkill && selectedExistingCount >= maxExistingSkills;
+                  const sourceText = item.scope === 'project'
+                    ? tV2('SkillSourceProject', { label: item.sourceLabel ?? '.agents/skills' })
+                    : item.sourceLabel;
+                  return <label className="oncall-improve-check" key={item.path} title={item.path}>
+                    <input type="checkbox" checked={checkedSkill} disabled={disabled || limitReached}
+                      onChange={event => setDraft({ ...draft, skillPaths: event.currentTarget.checked
+                        ? [...new Set([...draft.skillPaths, item.path])]
+                        : draft.skillPaths.filter(path => path !== item.path) })} />
+                    <span className="oncall-v2-skill-label">{item.name}</span>
+                    {sourceText && <small className="oncall-v2-skill-source">{sourceText}</small>}
+                  </label>;
+                })}</div> : <p>{skillChoices.length ? tV2('NoMatchingSkills') : tV2('NoSkills')}</p>}
               </div>
             </div>
             {template !== undefined && <pre className="oncall-improve-diff">{template ?? tr('botDefaults.oncallImproveUnavailable')}</pre>}

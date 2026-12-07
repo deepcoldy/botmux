@@ -819,6 +819,7 @@ vi.mock('../src/im/lark/cot-message.js', () => ({
 
 import { DAEMON_COMMANDS, SESSIONLESS_DAEMON_COMMANDS, EXISTING_SESSION_ONLY_DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, cliHasNoRawPassthroughSurface, resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveAdapterExcludedPassthroughCommands, resolveAdapterArgRequiredPassthroughCommands, classifyBlockedPassthroughCommand, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, reconcileRetiredEffortTaskInput, handleCardCommand, handleCotCommand, handleTermLinkCommand, parseSlashCommandInvocation, startAdoptSession, startResumeImportSession, startCodexAppThreadSession, startForkSubtopicSession, discoverResumableSessionsForBot, isIsolatedResumeImportTargetUnavailable } from '../src/core/command-handler.js';
 import { setCardMode } from '../src/services/card-mode-store.js';
+import { atomcodeResumeTargetExists } from '../src/services/atomcode-sessions.js';
 import { qoderProjectSlug } from '../src/services/qoder-sessions.js';
 import { assistantUserHome, assistantWorkDir } from '../src/core/assistant-mode.js';
 import { setChatStreamingCardPin } from '../src/services/pin-streaming-card-mode-store.js';
@@ -10397,6 +10398,52 @@ describe('handleCommand', () => {
       }
     });
 
+    it('refuses an AtomCode import before mutation when the isolated home cannot be constructed', async () => {
+      const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-adopt-invalid-app-'));
+      const previousDataDir = process.env.SESSION_DATA_DIR;
+      const unsafeAppId = '../escape';
+      process.env.SESSION_DATA_DIR = join(root, 'data');
+      const ds = makeDaemonSession({
+        larkAppId: unsafeAppId,
+        workingDir: '/repo',
+        initConfig: { cliId: 'atomcode', sandbox: true, backendType: 'pty' } as DaemonSession['initConfig'],
+        session: makeSession({
+          cliId: 'atomcode',
+          sandbox: true,
+          workingDir: '/repo',
+          cliSessionId: 'acp-current',
+          projectRouteRevision: 7,
+        }),
+      });
+      const deps = makeDeps(ds);
+      vi.mocked(forkWorker).mockClear();
+      vi.mocked(sessionStore.updateSession).mockClear();
+      try {
+        let importError: unknown;
+        try {
+          await startResumeImportSession({
+            cliSessionId: 'acp-missing', cwd: root, title: 'Missing isolated session', lastActivityAt: 1,
+          }, ds, deps, unsafeAppId);
+        } catch (error) {
+          importError = error;
+        }
+
+        expect(forkWorker).not.toHaveBeenCalled();
+        expect(sessionStore.updateSession).not.toHaveBeenCalled();
+        expect(ds.workingDir).toBe('/repo');
+        expect(ds.session.workingDir).toBe('/repo');
+        expect(ds.session.cliSessionId).toBe('acp-current');
+        expect(ds.session.projectRouteRevision).toBe(7);
+        expect(ds.session.projectImportSource).toBeUndefined();
+        expect(ds.session.pendingSharedResumeImport).toBeUndefined();
+        expect(importError).toBeInstanceOf(Error);
+      } finally {
+        if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+        else process.env.SESSION_DATA_DIR = previousDataDir;
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
     it('allows an AtomCode import only after the isolated index and events pass preflight', async () => {
       const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-adopt-isolated-ok-'));
       const previousDataDir = process.env.SESSION_DATA_DIR;
@@ -10429,6 +10476,199 @@ describe('handleCommand', () => {
         rmSync(root, { recursive: true, force: true });
       }
     });
+
+    it.skipIf(process.platform === 'win32')(
+      'refuses an AtomCode import when the isolated BOT_HOME/atomcode root is a symlink, with zero writes and zero fork',
+      async () => {
+        const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-adopt-symlink-root-'));
+        const previousDataDir = process.env.SESSION_DATA_DIR;
+        const previousBotmuxSandbox = process.env.BOTMUX_SANDBOX;
+        const realFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+        const targetCwd = join(root, 'project-symlink-root');
+        const nativeId = 'atomcode-symlink-root-target';
+        const wireId = `acp-${nativeId}`;
+        const realAtomcodeRoot = join(root, 'real-atomcode-root');
+        const botHome = join(root, 'bots', LARK_APP_ID);
+        const linkedAtomcodeRoot = join(botHome, 'atomcode');
+
+        realFs.mkdirSync(targetCwd, { recursive: true });
+        const realBucket = join(realAtomcodeRoot, 'sessions', 'bucket-symlink-root');
+        realFs.mkdirSync(realBucket, { recursive: true });
+        realFs.writeFileSync(
+          join(realBucket, `${nativeId}.index`),
+          JSON.stringify({ v: 1, id: nativeId, working_dir: targetCwd }),
+        );
+        realFs.writeFileSync(
+          join(realBucket, `${nativeId}.events`),
+          `${JSON.stringify({ header: { version: 15, id: nativeId, created_at: 1700000000 } })}\n`,
+        );
+        // <BOT_HOME>/atomcode itself is a symlink to a real AtomCode data dir
+        // holding valid .index + .events. The bare target probe follows the link;
+        // the worker's secureAtomcodeHome rejects this root.
+        realFs.mkdirSync(botHome, { recursive: true });
+        realFs.symlinkSync(realAtomcodeRoot, linkedAtomcodeRoot);
+        process.env.SESSION_DATA_DIR = join(root, 'data');
+        delete process.env.BOTMUX_SANDBOX;
+
+        const ds = makeDaemonSession({
+          workingDir: '/repo',
+          initConfig: { cliId: 'atomcode', sandbox: true, backendType: 'pty' } as DaemonSession['initConfig'],
+          session: makeSession({
+            cliId: 'atomcode',
+            sandbox: true,
+            workingDir: '/repo',
+            cliSessionId: 'acp-current',
+            projectRouteRevision: 7,
+          }),
+        });
+        const deps = makeDeps(ds);
+        vi.mocked(forkWorker).mockClear();
+        vi.mocked(sessionStore.updateSession).mockClear();
+        try {
+          // Positive control: bare atomcodeResumeTargetExists follows the symlinked root.
+          expect(atomcodeResumeTargetExists({
+            cliSessionId: wireId,
+            workingDir: targetCwd,
+            dataDir: linkedAtomcodeRoot,
+          })).toBe(true);
+
+          await startResumeImportSession({
+            cliSessionId: wireId, cwd: targetCwd, title: 'Symlink root AtomCode', lastActivityAt: 1,
+          }, ds, deps, LARK_APP_ID);
+
+          expect(forkWorker).not.toHaveBeenCalled();
+          expect(sessionStore.updateSession).not.toHaveBeenCalled();
+          expect(ds.workingDir).toBe('/repo');
+          expect(ds.session.workingDir).toBe('/repo');
+          expect(ds.session.cliSessionId).toBe('acp-current');
+          expect(ds.session.projectRouteRevision).toBe(7);
+          expect(ds.session.projectImportSource).toBeUndefined();
+          expect(ds.session.pendingSharedResumeImport).toBeUndefined();
+          const reply = vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1] as string;
+          expect(reply).toContain('atomcode');
+          expect(reply).toContain('已取消导入');
+          expect(reply).not.toContain('已恢复 AtomCode 历史会话');
+        } finally {
+          if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+          else process.env.SESSION_DATA_DIR = previousDataDir;
+          if (previousBotmuxSandbox === undefined) delete process.env.BOTMUX_SANDBOX;
+          else process.env.BOTMUX_SANDBOX = previousBotmuxSandbox;
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it.skipIf(process.platform === 'win32')(
+      'refuses an AtomCode assistantMode import when BOT_HOME/users/<owner> or BOT_HOME/users is a symlink, with zero writes and zero fork',
+      async () => {
+        const ownerOpenId = 'ou_0123456789abcdef0123456789abcdef';
+        const realFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+        const previousGetBot = vi.mocked(getBot).getMockImplementation();
+        vi.mocked(getBot).mockImplementation(((id?: string) => {
+          const bot = defaultGetBot(id);
+          return {
+            ...bot,
+            config: { ...bot.config, cliId: 'atomcode', readIsolation: true, assistantMode: true },
+          };
+        }) as any);
+        onTestFinished(() => {
+          if (previousGetBot) vi.mocked(getBot).mockImplementation(previousGetBot);
+        });
+
+        for (const variant of ['owner-link', 'users-link'] as const) {
+          const root = mkdtempSync(join(tmpdir(), `botmux-atomcode-adopt-assistant-${variant}-`));
+          const previousDataDir = process.env.SESSION_DATA_DIR;
+          const previousBotmuxSandbox = process.env.BOTMUX_SANDBOX;
+          const botHome = join(root, 'bots', LARK_APP_ID);
+          const ownerHome = assistantUserHome(botHome, ownerOpenId);
+          const targetCwd = assistantWorkDir(ownerHome);
+          const nativeId = `atomcode-assistant-${variant}`;
+          const wireId = `acp-${nativeId}`;
+
+          try {
+            if (variant === 'owner-link') {
+              const realOwnerHome = join(root, 'real-owner-home');
+              const realBucket = join(realOwnerHome, 'atomcode', 'sessions', 'bucket-owner');
+              realFs.mkdirSync(realBucket, { recursive: true });
+              realFs.writeFileSync(
+                join(realBucket, `${nativeId}.index`),
+                JSON.stringify({ v: 1, id: nativeId, working_dir: targetCwd }),
+              );
+              realFs.writeFileSync(
+                join(realBucket, `${nativeId}.events`),
+                `${JSON.stringify({ header: { version: 15, id: nativeId, created_at: 1700000000 } })}\n`,
+              );
+              realFs.mkdirSync(join(botHome, 'users'), { recursive: true });
+              realFs.symlinkSync(realOwnerHome, ownerHome);
+            } else {
+              const realUsersDir = join(root, 'real-users-dir');
+              const realBucket = join(realUsersDir, ownerOpenId, 'atomcode', 'sessions', 'bucket-users');
+              realFs.mkdirSync(realBucket, { recursive: true });
+              realFs.writeFileSync(
+                join(realBucket, `${nativeId}.index`),
+                JSON.stringify({ v: 1, id: nativeId, working_dir: targetCwd }),
+              );
+              realFs.writeFileSync(
+                join(realBucket, `${nativeId}.events`),
+                `${JSON.stringify({ header: { version: 15, id: nativeId, created_at: 1700000000 } })}\n`,
+              );
+              realFs.mkdirSync(botHome, { recursive: true });
+              realFs.symlinkSync(realUsersDir, join(botHome, 'users'));
+            }
+
+            process.env.SESSION_DATA_DIR = join(root, 'data');
+            delete process.env.BOTMUX_SANDBOX;
+
+            // Positive control: bare atomcodeResumeTargetExists follows the symlinked chain.
+            expect(atomcodeResumeTargetExists({
+              cliSessionId: wireId,
+              workingDir: targetCwd,
+              dataDir: join(ownerHome, 'atomcode'),
+            })).toBe(true);
+
+            const ds = makeDaemonSession({
+              workingDir: targetCwd,
+              initConfig: {
+                cliId: 'atomcode',
+                backendType: 'pty',
+                assistantOwnerOpenId: ownerOpenId,
+              } as DaemonSession['initConfig'],
+              session: makeSession({
+                cliId: 'atomcode',
+                workingDir: targetCwd,
+                cliSessionId: 'acp-assistant-current',
+                projectRouteRevision: 5,
+                assistantOwnerOpenId: ownerOpenId,
+              }),
+            });
+            const deps = makeDeps(ds);
+            vi.mocked(forkWorker).mockClear();
+            vi.mocked(sessionStore.updateSession).mockClear();
+
+            await startResumeImportSession({
+              cliSessionId: wireId, cwd: targetCwd, title: `Assistant ${variant}`, lastActivityAt: 1,
+            }, ds, deps, LARK_APP_ID);
+
+            expect(forkWorker).not.toHaveBeenCalled();
+            expect(sessionStore.updateSession).not.toHaveBeenCalled();
+            expect(ds.workingDir).toBe(targetCwd);
+            expect(ds.session.workingDir).toBe(targetCwd);
+            expect(ds.session.cliSessionId).toBe('acp-assistant-current');
+            expect(ds.session.projectRouteRevision).toBe(5);
+            expect(ds.session.projectImportSource).toBeUndefined();
+            expect(ds.session.pendingSharedResumeImport).toBeUndefined();
+            const reply = vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1] as string;
+            expect(reply).toContain('已取消导入');
+          } finally {
+            if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+            else process.env.SESSION_DATA_DIR = previousDataDir;
+            if (previousBotmuxSandbox === undefined) delete process.env.BOTMUX_SANDBOX;
+            else process.env.BOTMUX_SANDBOX = previousBotmuxSandbox;
+            rmSync(root, { recursive: true, force: true });
+          }
+        }
+      },
+    );
 
     it.skipIf(process.platform !== 'linux')(
       'refuses a host-only Qoder CLI import before mutating durable session state or calling forkWorker',

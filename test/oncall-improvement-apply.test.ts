@@ -78,6 +78,66 @@ it('discovers canonical skills through a symlinked workspace ancestor and reject
   const candidates = improvementSkillCandidates(join(ancestor, 'repo'));
   expect(candidates.map(candidate => candidate.path).sort()).toEqual([...skills].sort());
   expect(improvementSkillCandidates(join(ancestor, 'unavailable'))).toEqual([]);
+
+  // Project-level .claude/skills and .codex/skills are also discovered while keeping symlink rejection.
+  const codexSkillDir = join(workspace, '.codex', 'skills', 'oncall-triage');
+  mkdirSync(codexSkillDir, { recursive: true });
+  const codexSkillPath = join(codexSkillDir, 'SKILL.md');
+  writeFileSync(codexSkillPath, '---\nname: oncall-triage\n---\nTriage steps');
+  symlinkSync(outside, join(workspace, '.codex', 'skills', 'outside-codex-link'));
+  const claudeSkillDir = join(workspace, '.claude', 'skills', 'incident-checklist');
+  mkdirSync(claudeSkillDir, { recursive: true });
+  const claudeSkillPath = join(claudeSkillDir, 'SKILL.md');
+  writeFileSync(claudeSkillPath, 'Checklist');
+
+  const expandedProject = improvementSkillCandidates(join(ancestor, 'repo'));
+  expect(expandedProject.map(candidate => candidate.path).sort()).toEqual([...skills, codexSkillPath, claudeSkillPath].sort());
+});
+
+it('rejects a project skill root that is itself a symlink out of the workspace', () => {
+  const workspace = join(dataDir, 'linked-root-workspace');
+  const outsideRoot = join(dataDir, 'outside-root');
+  mkdirSync(join(workspace, '.agents'), { recursive: true });
+  mkdirSync(join(outsideRoot, 'runbook'), { recursive: true });
+  writeFileSync(join(outsideRoot, 'runbook', 'SKILL.md'), 'Outside the project');
+  symlinkSync(outsideRoot, join(workspace, '.agents', 'skills'), 'dir');
+
+  expect(improvementSkillCandidates(workspace)).toEqual([]);
+});
+
+it('discovers canonical user-level skills when includeUserSkills is enabled and keeps symlink rejection', () => {
+  const fakeHome = realpathSync(mkdtempSync(join(tmpdir(), 'oncall-user-skills-')));
+  const prevHome = process.env.HOME;
+  process.env.HOME = fakeHome;
+  try {
+    const agentsSkillDir = join(fakeHome, '.agents', 'skills', 'vca-meeting-summary-ai');
+    mkdirSync(agentsSkillDir, { recursive: true });
+    const agentsSkillPath = join(agentsSkillDir, 'SKILL.md');
+    writeFileSync(agentsSkillPath, '---\nname: vca-meeting-summary-ai\n---\nSummary runbook');
+
+    const codexSkillDir = join(fakeHome, '.codex', 'skills', 'bytehealth');
+    mkdirSync(codexSkillDir, { recursive: true });
+    const codexSkillPath = join(codexSkillDir, 'SKILL.md');
+    writeFileSync(codexSkillPath, 'Health check');
+
+    // Symlink inside ~/.codex/skills pointing to ~/.agents/skills must not duplicate or bypass symlink check.
+    symlinkSync(agentsSkillDir, join(fakeHome, '.codex', 'skills', 'vca-meeting-summary-ai'));
+    const outsideDir = join(fakeHome, 'outside-skill');
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(join(outsideDir, 'SKILL.md'), 'Outside');
+    symlinkSync(outsideDir, join(fakeHome, '.agents', 'skills', 'outside-link'));
+
+    const found = improvementSkillCandidates(join(dataDir, 'repo'), { cliId: 'codex', includeUserSkills: true });
+    const byPath = new Map(found.map(item => [item.path, item]));
+    expect(byPath.get(agentsSkillPath)).toMatchObject({ name: 'vca-meeting-summary-ai', scope: 'user' });
+    expect(byPath.get(codexSkillPath)).toMatchObject({ name: 'bytehealth', scope: 'user' });
+    expect(byPath.has(join(outsideDir, 'SKILL.md'))).toBe(false);
+    expect(found.filter(item => item.name === 'vca-meeting-summary-ai')).toHaveLength(1);
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
 });
 
 it('applies a complete batch then reverse-CAS preserves post-approval human edits', () => {

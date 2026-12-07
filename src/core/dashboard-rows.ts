@@ -333,17 +333,22 @@ function readSessionRowUsage(s: Session, workingDir?: string): SessionRowUsage {
   };
 }
 
-function sessionOpenTodos(s: Session, workingDir?: string, fresh?: boolean): SessionRow['openTodos'] {
+const observedTodos = new WeakMap<Session, SessionRow['openTodos']>();
+
+function sessionOpenTodos(s: Session, workingDir?: string, opts?: DashboardRowOptions): SessionRow['openTodos'] {
   const remotePersisted = normalizeRemoteRunnerTurnTodos(s.openTodos);
   if (remotePersisted) return remotePersisted;
-  return readSessionOpenTodos({
+  if (opts?.includeTranscriptTodos === false) return observedTodos.get(s);
+  const todos = readSessionOpenTodos({
     cliId: s.cliId ?? 'unknown',
     sessionId: s.sessionId,
     cliSessionId: s.cliSessionId,
     cwd: workingDir ?? s.workingDir,
     larkAppId: s.larkAppId,
-    fresh,
+    fresh: opts?.fresh,
   }) ?? undefined;
+  observedTodos.set(s, todos);
+  return todos;
 }
 
 function directChatDisplayName(s: Session, larkAppId?: string): string | undefined {
@@ -416,7 +421,12 @@ export interface DashboardRowOptions {
    * on-demand usage.
    */
   includeTokenUsage?: boolean;
+  includeTranscriptTodos?: boolean;
 }
+
+/** A fleet snapshot may contain thousands of cold sessions. Read transcripts
+ * only when composing an individual session's live update or detail. */
+export const bulkDashboardRowOptions = { includeTokenUsage: false, includeTranscriptTodos: false } as const;
 
 function maybeSessionRowUsage(
   s: Session,
@@ -529,7 +539,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     ...(activeTurnSilentSchedule ? { activeTurnSilentSchedule: true } : {}),
     ...(ds.busySinceAt !== undefined ? { busySinceAt: ds.busySinceAt } : {}),
     ...maybeSessionRowUsage(ds.session, ds.workingDir, opts),
-    openTodos: sessionOpenTodos(ds.session, ds.workingDir, opts?.fresh),
+    openTodos: sessionOpenTodos(ds.session, ds.workingDir, opts),
     ...(ds.worker?.pid !== undefined ? { workerPid: ds.worker.pid } : {}),
     ...(ds.adoptedFrom?.originalCliPid !== undefined ? { adoptCliPid: ds.adoptedFrom.originalCliPid } : {}),
     ...sandboxDriftField(ds.session),
