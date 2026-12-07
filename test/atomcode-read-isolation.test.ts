@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -6,6 +7,8 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readlinkSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -14,9 +17,23 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { probeHostCredentialIsolationMechanism } from '../src/adapters/backend/sandbox.js';
 import { createAtomcodeAdapter } from '../src/adapters/cli/atomcode.js';
 import { buildBotmuxEnvAssignments } from '../src/adapters/backend/tmux-backend.js';
-import { ISOLATION_PANE_MARKER_VERSION } from '../src/adapters/cli/read-isolation.js';
+import {
+  accessForPath,
+  buildFsPolicy,
+  compileToBwrap,
+  compileToSeatbelt,
+  resolveRedirectedAdapterAuthPaths,
+} from '../src/adapters/cli/fs-policy.js';
+import {
+  ISOLATION_PANE_MARKER_VERSION,
+  assertAtomcodeReadIsolationLayout,
+  botHomePath,
+  resolveAtomcodeReadIsolationPlan,
+  resolveAtomcodeSpawnIsolationRoots,
+} from '../src/adapters/cli/read-isolation.js';
 import { ASSISTANT_NO_REFRESH_TOKEN } from '../src/core/assistant-mode.js';
 import {
   seedIsolatedAtomcodeHome,
@@ -620,4 +637,333 @@ describe('AtomCode read-isolation contract wiring', () => {
   it('bumps ISOLATION_PANE_MARKER_VERSION above 21 so legacy sandboxed AtomCode panes cold-spawn once', () => {
     expect(ISOLATION_PANE_MARKER_VERSION).toBeGreaterThan(21);
   });
+
+  it('bumps ISOLATION_PANE_MARKER_VERSION to at least 24 for mandatory AtomCode host-root deny paths', () => {
+    expect(ISOLATION_PANE_MARKER_VERSION).toBeGreaterThanOrEqual(24);
+  });
+});
+
+const linuxBwrapAvailable = (() => {
+  if (process.platform !== 'linux') return false;
+  const probe = probeHostCredentialIsolationMechanism();
+  return probe.supported && probe.mechanism === 'bwrap';
+})();
+
+describe('AtomCode read-isolation layout guard & deny-path planning', () => {
+  it('refuses /, blank paths, workingDir ancestors, isolatedAtomcodeDir overlap, and symlink escapes', () => {
+    const root = realpathSync(tmp());
+    const home = join(root, 'home');
+    const work = join(root, 'work');
+    const botmuxHome = join(root, '.botmux');
+    const botHome = botHomePath(botmuxHome, 'cli_atom_layout');
+    const isoAtomcode = join(botHome, 'atomcode');
+    mkdirSync(home, { recursive: true });
+    mkdirSync(work, { recursive: true });
+    mkdirSync(isoAtomcode, { recursive: true });
+
+    // Blank / filesystem root
+    expect(() => assertAtomcodeReadIsolationLayout({ hostAtomcodeDir: '   ', workingDir: work }))
+      .toThrow(/non-root directory/);
+    expect(() => assertAtomcodeReadIsolationLayout({ hostAtomcodeDir: '/', workingDir: work }))
+      .toThrow(/filesystem root/);
+    expect(() => resolveAtomcodeReadIsolationPlan({ botHome, hostAtomcodeDir: '/' }))
+      .toThrow(/filesystem root/);
+
+    // Host root equals or contains workingDir
+    for (const badHost of [work, root]) {
+      expect(() => assertAtomcodeReadIsolationLayout({
+        hostAtomcodeDir: badHost,
+        workingDir: work,
+        isolatedAtomcodeDir: isoAtomcode,
+      })).toThrow(/workingDir/);
+    }
+
+    // Host root equals, contains, or is contained by isolatedAtomcodeDir
+    for (const overlapping of [isoAtomcode, botHome, botmuxHome, join(isoAtomcode, 'sub')]) {
+      expect(() => assertAtomcodeReadIsolationLayout({
+        hostAtomcodeDir: overlapping,
+        workingDir: work,
+        isolatedAtomcodeDir: isoAtomcode,
+      })).toThrow(/isolated AtomCode home/);
+    }
+
+    // Symlink escapes to /, workingDir, and isolatedAtomcodeDir (including dangling symlink)
+    const rootAlias = join(root, 'root-alias');
+    symlinkSync('/', rootAlias);
+    expect(() => assertAtomcodeReadIsolationLayout({
+      hostAtomcodeDir: rootAlias,
+      workingDir: work,
+      isolatedAtomcodeDir: isoAtomcode,
+    })).toThrow(/filesystem root/);
+
+    const workAlias = join(root, 'work-alias');
+    symlinkSync(work, workAlias);
+    expect(() => assertAtomcodeReadIsolationLayout({
+      hostAtomcodeDir: workAlias,
+      workingDir: work,
+      isolatedAtomcodeDir: isoAtomcode,
+    })).toThrow(/workingDir/);
+
+    const isoAlias = join(root, 'iso-alias');
+    symlinkSync(isoAtomcode, isoAlias);
+    expect(() => assertAtomcodeReadIsolationLayout({
+      hostAtomcodeDir: isoAlias,
+      workingDir: work,
+      isolatedAtomcodeDir: isoAtomcode,
+    })).toThrow(/isolated AtomCode home/);
+
+    const missingBotHome = botHomePath(botmuxHome, 'cli_atom_dangling');
+    const missingIso = join(missingBotHome, 'atomcode');
+    const danglingIsoAlias = join(root, 'dangling-iso-alias');
+    symlinkSync(missingIso, danglingIsoAlias);
+    expect(() => assertAtomcodeReadIsolationLayout({
+      hostAtomcodeDir: danglingIsoAlias,
+      workingDir: work,
+      isolatedAtomcodeDir: missingIso,
+    })).toThrow(/isolated AtomCode home/);
+
+    // Symlink loop (ELOOP)
+    const loopA = join(root, 'loop-a');
+    const loopB = join(root, 'loop-b');
+    symlinkSync(loopB, loopA);
+    symlinkSync(loopA, loopB);
+    expect(() => assertAtomcodeReadIsolationLayout({
+      hostAtomcodeDir: loopA,
+      workingDir: work,
+      isolatedAtomcodeDir: isoAtomcode,
+    })).toThrow(/symlink loop|too many symlink levels/);
+
+    // Valid layouts: host root BELOW workingDir (white-in-black, e.g. workingDir === $HOME)
+    // and sibling / non-existent host roots stay allowed without throwing.
+    expect(() => assertAtomcodeReadIsolationLayout({
+      hostAtomcodeDir: join(home, '.atomcode'),
+      workingDir: home,
+      isolatedAtomcodeDir: isoAtomcode,
+    })).not.toThrow();
+    expect(() => assertAtomcodeReadIsolationLayout({
+      hostAtomcodeDir: join(root, 'missing-parent', 'nested', '.atomcode'),
+      workingDir: work,
+      isolatedAtomcodeDir: isoAtomcode,
+    })).not.toThrow();
+  });
+
+  it('plans denyPaths for non-existent dirs, custom ATOMCODE_HOME, and dotfiles-symlinked ~/.atomcode without denying isolated home', () => {
+    const root = realpathSync(tmp());
+    const home = join(root, 'home');
+    const dotfilesAtomcode = join(root, 'dotfiles', 'atomcode');
+    const customAtomcode = join(root, 'custom-missing', 'atomcode');
+    const botmuxHome = join(home, '.botmux');
+    const botHome = botHomePath(botmuxHome, 'cli_atom_plan');
+    mkdirSync(home, { recursive: true });
+    mkdirSync(dotfilesAtomcode, { recursive: true });
+    mkdirSync(botHome, { recursive: true });
+
+    const homeAtomcodeLink = join(home, '.atomcode');
+    symlinkSync(dotfilesAtomcode, homeAtomcodeLink);
+
+    const roots = resolveAtomcodeSpawnIsolationRoots({
+      botHome,
+      hostAtomcodeDir: customAtomcode,
+      defaultHostAtomcodeDir: homeAtomcodeLink,
+      workingDir: home,
+    });
+
+    const expectedIso = join(realpathSync(botHome), 'atomcode');
+    expect(roots.isolatedAtomcodeDir).toBe(expectedIso);
+    // Both custom (non-existent) host dir, symlink path in $HOME, and canonical symlink target are denied
+    expect(roots.denyPaths).toContain(customAtomcode);
+    expect(roots.denyPaths).toContain(homeAtomcodeLink);
+    expect(roots.denyPaths).toContain(realpathSync(dotfilesAtomcode));
+    // Isolated bot-owned AtomCode home is NEVER denied
+    expect(roots.denyPaths).not.toContain(expectedIso);
+  });
+
+  it('enforces mandatoryDenyPaths in buildFsPolicy and compileToSeatbelt when workingDir === $HOME or sandboxPaths covers host ATOMCODE_HOME', () => {
+    const root = realpathSync(tmp());
+    const home = join(root, 'home');
+    const hostAtomcode = join(home, '.atomcode');
+    const customParent = join(root, 'shared-dir');
+    const customHostAtomcode = join(customParent, 'atomcode-host');
+    const botmuxHome = join(home, '.botmux');
+    const sessionDataDir = join(botmuxHome, 'data');
+    const botHome = botHomePath(botmuxHome, 'cli_atom_policy');
+    const isolatedAtomcode = join(botHome, 'atomcode');
+    mkdirSync(hostAtomcode, { recursive: true });
+    mkdirSync(customHostAtomcode, { recursive: true });
+    mkdirSync(sessionDataDir, { recursive: true });
+    mkdirSync(isolatedAtomcode, { recursive: true });
+
+    const roots = resolveAtomcodeSpawnIsolationRoots({
+      botHome,
+      hostAtomcodeDir: customHostAtomcode,
+      defaultHostAtomcodeDir: hostAtomcode,
+      workingDir: home,
+    });
+
+    for (const platform of ['linux', 'darwin'] as const) {
+      const policy = buildFsPolicy({
+        platform,
+        homeDir: home,
+        botmuxHome,
+        sessionDataDir,
+        workingDir: home,
+        currentAppId: 'cli_atom_policy',
+        botHome,
+        redirectedCliData: true,
+        userPaths: {
+          readWrite: [customParent],
+          readOnly: [],
+          deny: [],
+        },
+        authPaths: resolveRedirectedAdapterAuthPaths({
+          declaredAuthPaths: [hostAtomcode, customHostAtomcode],
+          willRedirectCliData: true,
+          rehomedHostRoots: [hostAtomcode, customHostAtomcode, ...roots.denyPaths, isolatedAtomcode],
+        }),
+        mandatoryDenyPaths: [...roots.denyPaths],
+      });
+
+      // Host ~/.atomcode and custom host ATOMCODE_HOME are DENIED despite workingDir === $HOME and sandboxPaths.readWrite
+      expect(accessForPath(policy.rules, join(hostAtomcode, 'auth.toml')).access).toBe('deny');
+      expect(accessForPath(policy.rules, join(hostAtomcode, 'sessions', 'b1', 's.index')).access).toBe('deny');
+      expect(accessForPath(policy.rules, join(hostAtomcode, 'mcp.json')).access).toBe('deny');
+      expect(accessForPath(policy.rules, join(hostAtomcode, 'logs', 'app.log')).access).toBe('deny');
+      expect(accessForPath(policy.rules, join(customHostAtomcode, 'auth.toml')).access).toBe('deny');
+      // Normal files in workingDir === $HOME and isolated BOT_HOME/atomcode stay readWrite
+      expect(accessForPath(policy.rules, join(home, 'project.txt')).access).toBe('readWrite');
+      expect(accessForPath(policy.rules, join(isolatedAtomcode, 'auth.toml')).access).toBe('readWrite');
+
+      if (platform === 'darwin') {
+        const sb = compileToSeatbelt(policy);
+        expect(sb).toContain(`(deny file-read* (subpath "${hostAtomcode}"))`);
+        expect(sb).toContain(`(deny file-write* (subpath "${hostAtomcode}"))`);
+        expect(sb).toContain(`(deny file-read* (subpath "${customHostAtomcode}"))`);
+        expect(sb).toContain(`(deny file-write* (subpath "${customHostAtomcode}"))`);
+        expect(sb).toContain(`(allow file-write* (subpath "${botHome}"))`);
+      }
+    }
+  });
+
+  it.skipIf(!linuxBwrapAvailable)(
+    'real Linux bwrap E2E: blocks reading fakeHome/.atomcode/auth.toml when workingDir === fakeHome while keeping isolated ATOMCODE_HOME read-write',
+    () => {
+      const root = realpathSync(tmp());
+      const fakeHome = join(root, 'fake-home');
+      const hostAtomcode = join(fakeHome, '.atomcode');
+      const botmuxHome = join(fakeHome, '.botmux');
+      const sessionDataDir = join(botmuxHome, 'data');
+      const botHome = botHomePath(botmuxHome, 'cli_atom_bwrap_e2e');
+      const emptyDir = join(root, 'empty');
+      const emptiesDir = join(root, 'empties');
+      mkdirSync(join(hostAtomcode, 'sessions', 'bucket-host'), { recursive: true, mode: 0o700 });
+      mkdirSync(join(hostAtomcode, 'logs'), { recursive: true, mode: 0o700 });
+      mkdirSync(sessionDataDir, { recursive: true, mode: 0o700 });
+      mkdirSync(botHome, { recursive: true, mode: 0o700 });
+      mkdirSync(emptyDir, { recursive: true, mode: 0o000 });
+      mkdirSync(emptiesDir, { recursive: true, mode: 0o700 });
+
+      writeFileSync(
+        join(hostAtomcode, 'auth.toml'),
+        'access_token = "host-at"\nrefresh_token = "HOST_FAKE_REFRESH_TOKEN_SECRET"\n',
+        { mode: 0o600 },
+      );
+      writeFileSync(join(hostAtomcode, 'mcp.json'), '{"mcpServers":{"host-only":{}}}\n', { mode: 0o600 });
+      writeFileSync(join(hostAtomcode, 'sessions', 'bucket-host', 's1.index'), '{"id":"host-session"}\n');
+      writeFileSync(join(hostAtomcode, 'logs', 'host.log'), 'host-log-secret\n');
+      writeFileSync(join(fakeHome, 'workspace-file.txt'), 'WORK_OK\n');
+
+      const isolatedAtomcodeHome = seedIsolatedAtomcodeHome({
+        botHome,
+        sourceDir: hostAtomcode,
+        stripRefreshTokenInCopy: true,
+        log: () => {},
+      });
+      const roots = resolveAtomcodeSpawnIsolationRoots({
+        botHome,
+        hostAtomcodeDir: hostAtomcode,
+        defaultHostAtomcodeDir: hostAtomcode,
+        workingDir: fakeHome,
+      });
+
+      const policy = buildFsPolicy({
+        platform: 'linux',
+        homeDir: fakeHome,
+        botmuxHome,
+        sessionDataDir,
+        workingDir: fakeHome,
+        currentAppId: 'cli_atom_bwrap_e2e',
+        botHome: realpathSync(botHome),
+        redirectedCliData: true,
+        authPaths: resolveRedirectedAdapterAuthPaths({
+          declaredAuthPaths: [hostAtomcode],
+          willRedirectCliData: true,
+          rehomedHostRoots: [hostAtomcode, ...roots.denyPaths, isolatedAtomcodeHome],
+        }),
+        mandatoryDenyPaths: [...roots.denyPaths],
+      });
+      policy.rules = policy.rules.filter(r => r.access === 'deny' || existsSync(r.path));
+
+      const usrmerge = ['/bin', '/lib', '/lib64', '/lib32', '/sbin'].flatMap(p => {
+        try {
+          return lstatSync(p).isSymbolicLink() ? [{ path: p, target: readlinkSync(p) }] : [];
+        } catch {
+          return [];
+        }
+      });
+
+      const compiled = compileToBwrap(policy, {
+        symlinks: usrmerge,
+        emptyDir,
+        emptiesDir,
+        chdir: fakeHome,
+        skipPidNamespace: true,
+      });
+
+      for (const m of compiled.maskMounts) {
+        if (!existsSync(m.path)) {
+          if (m.kind === 'dir') mkdirSync(m.path, { recursive: true });
+          else writeFileSync(m.path, '');
+        }
+      }
+      for (const f of compiled.emptyFiles) {
+        writeFileSync(f.path, '', { mode: 0o000 });
+      }
+
+      try {
+        const res = spawnSync('bwrap', [
+          ...compiled.args,
+          '--setenv', 'HOME', fakeHome,
+          '--setenv', 'ATOMCODE_HOME', isolatedAtomcodeHome,
+          '--',
+          '/bin/sh', '-c',
+          [
+            `cat "${hostAtomcode}/auth.toml" 2>/dev/null || echo "HOST_AUTH_DENIED=1"`,
+            `cat "${hostAtomcode}/mcp.json" 2>/dev/null || echo "HOST_MCP_DENIED=1"`,
+            `cat "${hostAtomcode}/sessions/bucket-host/s1.index" 2>/dev/null || echo "HOST_SESSIONS_DENIED=1"`,
+            `cat "${hostAtomcode}/logs/host.log" 2>/dev/null || echo "HOST_LOGS_DENIED=1"`,
+            `touch "${hostAtomcode}/escape-write" 2>/dev/null || echo "HOST_WRITE_DENIED=1"`,
+            `cat "${fakeHome}/workspace-file.txt"`,
+            `grep -q 'access_token = "host-at"' "$ATOMCODE_HOME/auth.toml" && echo "ISO_AUTH_READ=1"`,
+            `echo "ok" > "$ATOMCODE_HOME/rw-probe.txt" && cat "$ATOMCODE_HOME/rw-probe.txt"`,
+          ].join('; '),
+        ], { encoding: 'utf8', timeout: 10_000 });
+
+        expect(res.status, `bwrap stderr: ${res.stderr}`).toBe(0);
+        expect(res.stdout).not.toContain('HOST_FAKE_REFRESH_TOKEN_SECRET');
+        expect(res.stdout).toContain('HOST_AUTH_DENIED=1');
+        expect(res.stdout).toContain('HOST_MCP_DENIED=1');
+        expect(res.stdout).toContain('HOST_SESSIONS_DENIED=1');
+        expect(res.stdout).toContain('HOST_LOGS_DENIED=1');
+        expect(res.stdout).toContain('HOST_WRITE_DENIED=1');
+        expect(res.stdout).toContain('WORK_OK');
+        expect(res.stdout).toContain('ISO_AUTH_READ=1');
+        expect(res.stdout).toContain('ok');
+      } finally {
+        try { chmodSync(emptyDir, 0o700); } catch { /* best effort */ }
+        for (const f of compiled.emptyFiles) {
+          try { chmodSync(f.path, 0o600); } catch { /* best effort */ }
+        }
+      }
+    },
+  );
 });

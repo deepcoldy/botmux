@@ -21,7 +21,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { openSync, closeSync, ftruncateSync, writeSync, fsyncSync, fchmodSync, readFileSync, unlinkSync, existsSync, mkdirSync, realpathSync, constants as fsConstants } from 'node:fs';
+import { openSync, closeSync, ftruncateSync, writeSync, fsyncSync, fchmodSync, readFileSync, unlinkSync, existsSync, lstatSync, mkdirSync, readlinkSync, realpathSync, constants as fsConstants } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { withFileLockSync } from '../../utils/file-lock.js';
 import type { SessionProbe } from '../backend/types.js';
@@ -485,6 +485,239 @@ export function resolveQoderSpawnIsolationRoots(input: {
   };
 }
 
+const MAX_ISOLATION_SYMLINK_HOPS = 40;
+
+/**
+ * Resolve `rawPath` to its canonical path without throwing on non-existent
+ * directories (walking to the deepest existing ancestor + leaf tail), while
+ * still following symlinks — including dangling symlinks — and refusing
+ * symlink loops (`ELOOP` or excessive hop count).
+ * Returns `'/'` literally when a path resolves to the filesystem root so
+ * callers can explicitly reject root layouts.
+ */
+function resolvePathThroughSymlinksOrNearest(rawPath: string, label: string): string | null {
+  if (!rawPath || !rawPath.trim()) return null;
+  let current = resolve(rawPath);
+  for (let hop = 0; hop <= MAX_ISOLATION_SYMLINK_HOPS; hop++) {
+    try {
+      const real = realpathSync(current);
+      return dirname(real) === real ? real : normalizeIsolationPath(real);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ELOOP') {
+        throw new Error(`[read-isolation] refusing ${label}: symlink loop at ${JSON.stringify(current)}`);
+      }
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        return canonicalizePathOrNearest(current);
+      }
+    }
+    const tail: string[] = [];
+    let probe = current;
+    let expandedSymlink = false;
+    while (true) {
+      let st: ReturnType<typeof lstatSync> | undefined;
+      try {
+        st = lstatSync(probe);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ELOOP') {
+          throw new Error(`[read-isolation] refusing ${label}: symlink loop at ${JSON.stringify(probe)}`);
+        }
+      }
+      if (st?.isSymbolicLink()) {
+        if (hop === MAX_ISOLATION_SYMLINK_HOPS) {
+          throw new Error(`[read-isolation] refusing ${label}: too many symlink levels at ${JSON.stringify(probe)}`);
+        }
+        const linkTarget = readlinkSync(probe);
+        const resolvedLink = resolve(dirname(probe), linkTarget);
+        current = tail.length ? join(resolvedLink, ...tail) : resolvedLink;
+        expandedSymlink = true;
+        break;
+      }
+      if (st) {
+        try {
+          const realAncestor = realpathSync(probe);
+          const combined = tail.length ? join(realAncestor, ...tail) : realAncestor;
+          return dirname(combined) === combined ? combined : normalizeIsolationPath(combined);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ELOOP') {
+            throw new Error(`[read-isolation] refusing ${label}: symlink loop at ${JSON.stringify(probe)}`);
+          }
+          const combined = tail.length ? join(probe, ...tail) : probe;
+          return dirname(combined) === combined ? combined : normalizeIsolationPath(combined);
+        }
+      }
+      const parent = dirname(probe);
+      if (parent === probe) {
+        const combined = tail.length ? join(probe, ...tail) : probe;
+        return dirname(combined) === combined ? combined : normalizeIsolationPath(combined);
+      }
+      tail.unshift(basename(probe));
+      probe = parent;
+    }
+    if (!expandedSymlink) break;
+  }
+  throw new Error(`[read-isolation] refusing ${label}: too many symlink levels at ${JSON.stringify(rawPath)}`);
+}
+
+function pathCovers(ancestor: string, descendant: string): boolean {
+  return descendant === ancestor || descendant.startsWith(`${ancestor}/`);
+}
+
+function pathsOverlap(a: string, b: string): boolean {
+  return pathCovers(a, b) || pathCovers(b, a);
+}
+
+/**
+ * Reject AtomCode host-root layouts that cannot be safely denied without either
+ * dropping the deny (filesystem root), hiding the project (host root equals or
+ * contains workingDir), or colliding with the bot's isolated AtomCode home
+ * (host root equals, contains, or is contained by isolatedAtomcodeDir).
+ * A host root BELOW workingDir is the intentional white-in-black layout
+ * (default `~/.atomcode` under `workingDir=~`) and stays valid.
+ * Both lexical and symlink-resolved canonical paths (including dangling
+ * symlinks) are checked so a symlink cannot escape into `/`, `workingDir`, or
+ * `isolatedAtomcodeDir`.
+ */
+export function assertAtomcodeReadIsolationLayout(input: {
+  hostAtomcodeDir: string;
+  workingDir?: string;
+  isolatedAtomcodeDir?: string;
+}): void {
+  const label = 'AtomCode read-isolation layout';
+  const rawHost = input.hostAtomcodeDir.trim();
+  if (!rawHost) {
+    throw new Error('[read-isolation] ATOMCODE_HOME must name a non-root directory');
+  }
+  const refuse = (detail: string): never => {
+    throw new Error(`[read-isolation] refusing ${label}: ${detail}`);
+  };
+  const hostAbs = resolve(rawHost);
+  if (dirname(hostAbs) === hostAbs) {
+    refuse(`ATOMCODE_HOME=${JSON.stringify(hostAbs)} is the filesystem root; choose a dedicated directory`);
+  }
+
+  const canonicalHost = resolvePathThroughSymlinksOrNearest(hostAbs, label) ?? hostAbs;
+  if (dirname(canonicalHost) === canonicalHost) {
+    refuse(`ATOMCODE_HOME resolves to filesystem root ${JSON.stringify(canonicalHost)}`);
+  }
+
+  const canonicalHostParent = resolvePathThroughSymlinksOrNearest(dirname(hostAbs), label);
+  const hostLinkPath = canonicalHostParent
+    ? normalizeIsolationPath(join(canonicalHostParent, basename(hostAbs)))
+    : null;
+  if (hostLinkPath && dirname(hostLinkPath) === hostLinkPath) {
+    refuse(`ATOMCODE_HOME resolves to filesystem root ${JSON.stringify(hostLinkPath)}`);
+  }
+
+  if (input.workingDir !== undefined) {
+    const workAbs = resolve(input.workingDir);
+    const canonicalWork = resolvePathThroughSymlinksOrNearest(workAbs, label) ?? workAbs;
+    if (
+      pathCovers(hostAbs, workAbs)
+      || pathCovers(canonicalHost, canonicalWork)
+      || (hostLinkPath !== null && pathCovers(hostLinkPath, canonicalWork))
+    ) {
+      refuse(
+        `ATOMCODE_HOME=${JSON.stringify(canonicalHost)} equals or contains workingDir ${JSON.stringify(canonicalWork)}; `
+        + 'masking it would hide the project. Move the AtomCode host data dir below the working dir or outside it',
+      );
+    }
+  }
+
+  if (input.isolatedAtomcodeDir !== undefined) {
+    const rawIso = input.isolatedAtomcodeDir.trim();
+    if (rawIso) {
+      const isoAbs = resolve(rawIso);
+      const canonicalIso = resolvePathThroughSymlinksOrNearest(isoAbs, label) ?? isoAbs;
+      if (
+        pathsOverlap(hostAbs, isoAbs)
+        || pathsOverlap(canonicalHost, canonicalIso)
+        || (hostLinkPath !== null && pathsOverlap(hostLinkPath, canonicalIso))
+      ) {
+        refuse(
+          `ATOMCODE_HOME=${JSON.stringify(canonicalHost)} overlaps isolated AtomCode home ${JSON.stringify(canonicalIso)}; `
+          + 'masking the host root would break or expose per-bot isolation',
+        );
+      }
+    }
+  }
+}
+
+export interface AtomcodeReadIsolationPlan {
+  /** Canonical per-bot AtomCode home directory (`<BOT_HOME>/atomcode`). */
+  isolatedAtomcodeDir: string;
+  /** Canonical host AtomCode directory to mask on Linux bwrap & macOS Seatbelt. */
+  hostAtomcodeDir: string | null;
+  /** Host paths to deny under both Linux bwrap and macOS Seatbelt. */
+  denyPaths: string[];
+}
+
+/**
+ * Resolve the per-bot AtomCode read-isolation plan:
+ * - validates the host root against `/`, `workingDir`, and `<BOT_HOME>/atomcode`,
+ * - computes canonicalized and parent-canonicalized leaf deny paths (without
+ *   throwing when the host dir does not exist yet), so both a symlinked
+ *   `~/.atomcode` entry and its canonical target are denied under `bwrap` and
+ *   macOS Seatbelt while `<BOT_HOME>/atomcode` stays readable/writable.
+ */
+export function resolveAtomcodeReadIsolationPlan(input: {
+  botHome: string;
+  hostAtomcodeDir: string;
+  workingDir?: string;
+}): AtomcodeReadIsolationPlan {
+  const label = 'AtomCode read-isolation layout';
+  const rawIsolated = join(input.botHome, 'atomcode');
+  const isolatedAtomcodeDir = resolvePathThroughSymlinksOrNearest(rawIsolated, label) ?? rawIsolated;
+  assertAtomcodeReadIsolationLayout({
+    hostAtomcodeDir: input.hostAtomcodeDir,
+    workingDir: input.workingDir,
+    isolatedAtomcodeDir,
+  });
+  const absHost = resolve(input.hostAtomcodeDir.trim());
+  const canonicalHost = resolvePathThroughSymlinksOrNearest(absHost, label);
+  const canonicalHostParent = resolvePathThroughSymlinksOrNearest(dirname(absHost), label);
+  const hostLinkPath = canonicalHostParent
+    ? normalizeIsolationPath(join(canonicalHostParent, basename(absHost)))
+    : null;
+  const denyPaths = dedupe(
+    [canonicalHost, hostLinkPath].filter((p): p is string => !!p),
+  );
+  return {
+    isolatedAtomcodeDir,
+    hostAtomcodeDir: canonicalHost,
+    denyPaths,
+  };
+}
+
+/**
+ * Compose the mandatory deny set for an AtomCode spawn when the operator's
+ * effective `ATOMCODE_HOME` (a custom host root) differs from the default
+ * `~/.atomcode`. Both roots are validated and masked under Linux bwrap and
+ * macOS Seatbelt; the bot's own `<BOT_HOME>/atomcode` is never denied.
+ */
+export function resolveAtomcodeSpawnIsolationRoots(input: {
+  botHome: string;
+  hostAtomcodeDir: string;
+  defaultHostAtomcodeDir: string;
+  workingDir?: string;
+}): { isolatedAtomcodeDir: string; denyPaths: string[] } {
+  const primary = resolveAtomcodeReadIsolationPlan({
+    botHome: input.botHome,
+    hostAtomcodeDir: input.hostAtomcodeDir,
+    workingDir: input.workingDir,
+  });
+  const fallback = resolveAtomcodeReadIsolationPlan({
+    botHome: input.botHome,
+    hostAtomcodeDir: input.defaultHostAtomcodeDir,
+    workingDir: input.workingDir,
+  });
+  return {
+    isolatedAtomcodeDir: primary.isolatedAtomcodeDir,
+    denyPaths: dedupe([...primary.denyPaths, ...fallback.denyPaths]),
+  };
+}
+
 /** Host device-authority files must never be visible to a chat-driven CLI.
  * New credentials live below DEVICE_AUTHORITY_DIRECTORY; the exact legacy
  * files remain covered for upgrades from older layouts. */
@@ -783,7 +1016,12 @@ export function buildSeatbeltProfile(
 // read-only so symlinked qodercli binaries resolve while host `.auth`,
 // `projects`, and `settings.json` stay hidden. Persistent panes launched before
 // this version must cold-spawn once under the updated contract.
-export const ISOLATION_PANE_MARKER_VERSION = 23;
+// 24 pushes AtomCode's host roots (`~/.atomcode` and custom host ATOMCODE_HOME)
+// into `mandatoryDenyPaths` under both Linux bwrap and macOS Seatbelt so broad
+// `workingDir=~` or parent `sandboxPaths` grants can no longer expose host
+// `auth.toml` (including `refresh_token`), `sessions/`, `mcp.json`, or `logs/`.
+// Persistent AtomCode panes launched before v24 must cold-spawn once.
+export const ISOLATION_PANE_MARKER_VERSION = 24;
 
 export type IsolationCapability = 'credential' | 'read' | 'write';
 

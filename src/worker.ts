@@ -134,6 +134,8 @@ import {
   botHomePath,
   shouldRedirectCliData,
   buildCliExecutableReadCarveOuts,
+  assertAtomcodeReadIsolationLayout,
+  resolveAtomcodeSpawnIsolationRoots,
   assertQoderReadIsolationLayout,
   qoderReadIsolationRedirectSupported,
   resolveQoderSpawnIsolationRoots,
@@ -43993,10 +43995,34 @@ async function spawnCliBody(
         canonicalCandidate === botsRoot || canonicalCandidate.startsWith(`${botsRoot}/`)
       );
       if (insideBotsRoot) {
+        const fallback = join(homedir(), '.atomcode');
+        const canonicalFallback = canonicalPathNearest(fallback);
+        if (botsRoot !== undefined && (canonicalFallback === botsRoot || canonicalFallback.startsWith(`${botsRoot}/`))) {
+          throw new Error('[read-isolation] refusing AtomCode provisioning: host ~/.atomcode resolves inside managed bots root');
+        }
         log(`[atomcode-home] WARN refusing to seed from agent-writable bot home ${candidateSource}; falling back to ~/.atomcode`);
-        atomcodeHostSourceDir = join(homedir(), '.atomcode');
+        atomcodeHostSourceDir = fallback;
       } else {
         atomcodeHostSourceDir = candidateSource;
+      }
+      const layoutWorkingDir = cfg.workingDir === '~'
+        ? homedir()
+        : cfg.workingDir.startsWith('~/')
+          ? join(homedir(), cfg.workingDir.slice(2))
+          : cfg.workingDir;
+      const expectedIsolatedAtomcode = join(isolationBotHome, 'atomcode');
+      assertAtomcodeReadIsolationLayout({
+        hostAtomcodeDir: atomcodeHostSourceDir,
+        workingDir: layoutWorkingDir,
+        isolatedAtomcodeDir: expectedIsolatedAtomcode,
+      });
+      const defaultHostAtomcode = join(homedir(), '.atomcode');
+      if (defaultHostAtomcode !== atomcodeHostSourceDir) {
+        assertAtomcodeReadIsolationLayout({
+          hostAtomcodeDir: defaultHostAtomcode,
+          workingDir: layoutWorkingDir,
+          isolatedAtomcodeDir: expectedIsolatedAtomcode,
+        });
       }
     }
     // Captured before the redirect below: with a config profile the adapter's
@@ -46938,6 +46964,14 @@ async function spawnCliBody(
     // resolvers (e.g. CodeM's per-call shell probe) or a version-manager switch
     // between the two calls (grant A / links B → ENOENT).
     const adapterExtraExecPaths = cliAdapter.sandboxExtraExecPaths?.() ?? [];
+    const atomcodeIsolationPlan = isolatedAtomcodeHome && isolationBotHome
+      ? resolveAtomcodeSpawnIsolationRoots({
+          botHome: isolationBotHome,
+          hostAtomcodeDir: atomcodeHostSourceDir ?? join(lexicalHome, '.atomcode'),
+          defaultHostAtomcodeDir: join(lexicalHome, '.atomcode'),
+          workingDir: expandTildeLexical(cfg.workingDir),
+        })
+      : null;
     const qoderIsolationPlan = isolatedQoderHome && isolationBotHome
       ? resolveQoderSpawnIsolationRoots({
           botHome: isolationBotHome,
@@ -46950,11 +46984,15 @@ async function spawnCliBody(
       .filter((p): p is string => typeof p === 'string' && !!p)
       .map(p => dirname(canonical(p)))
       .filter(dir => {
-        // Under Qoder read isolation, host ~/.qoder (and any symlinked alias) is masked;
-        // only the verified ~/.qoder/bin carve-out (added via qoderIsolationPlan below) may pierce it.
-        const deniedQoderRoots = qoderIsolationPlan?.denyPaths;
-        if (!deniedQoderRoots?.length) return true;
-        return !deniedQoderRoots.some(root => dir === root || dir.startsWith(`${root}/`));
+        // Under Qoder / AtomCode read isolation, host ~/.qoder and host ~/.atomcode
+        // (and any custom/symlinked alias) are masked; for Qoder only the verified
+        // ~/.qoder/bin carve-out (added via qoderIsolationPlan below) may pierce it.
+        const deniedHostCliRoots = [
+          ...(qoderIsolationPlan?.denyPaths ?? []),
+          ...(atomcodeIsolationPlan?.denyPaths ?? []),
+        ];
+        if (!deniedHostCliRoots.length) return true;
+        return !deniedHostCliRoots.some(root => dir === root || dir.startsWith(`${root}/`));
       });
     const execCarve = [
       ...buildCliExecutableReadCarveOuts({
@@ -47061,6 +47099,7 @@ async function spawnCliBody(
           atomcodeHostSourceDir ? canonical(atomcodeHostSourceDir) : undefined,
           `${lexicalHome}/.atomcode`,
           `${sandboxHome}/.atomcode`,
+          ...(atomcodeIsolationPlan?.denyPaths ?? []),
           isolatedAtomcodeHome,
         ].filter((r): r is string => !!r)
       : [];
@@ -47123,6 +47162,13 @@ async function spawnCliBody(
     // the child can't see them.
     if (process.platform === 'linux') {
       mandatoryDenyPaths.push(join(canonical(dataDir), 'sandboxes', cfg.sessionId));
+    }
+    if (atomcodeIsolationPlan?.denyPaths.length) {
+      // Mask host ~/.atomcode (and any custom host ATOMCODE_HOME / symlink alias)
+      // under both Linux bwrap and macOS Seatbelt so host auth.toml (including
+      // refresh_token), sessions/, mcp.json, and logs/ stay invisible even when
+      // workingDir covers $HOME or sandboxPaths grants a parent of ATOMCODE_HOME.
+      mandatoryDenyPaths.push(...atomcodeIsolationPlan.denyPaths);
     }
     if (qoderIsolationPlan?.denyPaths.length) {
       // Mask host ~/.qoder (and its symlink path if ~/.qoder is itself a symlink)
