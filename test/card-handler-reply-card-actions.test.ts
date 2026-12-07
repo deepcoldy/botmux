@@ -180,9 +180,6 @@ let catalogReplaceBuiltIn = false;
 const readTraexModelLoadsMock = vi.fn(async (..._args: any[]) => null as Map<string, number> | null);
 vi.mock('../src/services/traex-model-load.js', () => ({
   readTraexModelLoads: (...args: any[]) => readTraexModelLoadsMock(...args),
-  // worker-pool's shared cache imports the snapshot reader too; these card
-  // tests never invoke it, but the named export must exist on the module mock.
-  readTraexModelLoadSnapshot: async () => null,
 }));
 vi.mock('../src/services/model-catalog.js', () => ({
   staticModelChoices: (...args: any[]) => staticModelChoicesMock(...args),

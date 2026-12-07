@@ -188,7 +188,10 @@ export class TraexModelLoadCache {
     this.loadFreshTtlMs = options.loadFreshTtlMs ?? TRAEX_MODEL_LOAD_FRESH_TTL_MS;
     this.maxEntries = options.maxEntries ?? TRAEX_MODEL_LOAD_CACHE_MAX_ENTRIES;
     this.now = options.now ?? (() => Date.now());
-    this.reader = options.reader ?? readTraexModelLoadSnapshot;
+    // Resolve the imported reader only for an actual read. Constructing the
+    // daemon singleton must not dereference it in hosts whose tests partially
+    // mock the model-load module without this unrelated export.
+    this.reader = options.reader ?? (input => readTraexModelLoadSnapshot(input));
   }
 
   read(input: TraexModelLoadCacheReadInput): Promise<TraexModelLoadCacheReadResult> {

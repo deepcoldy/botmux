@@ -17,9 +17,6 @@ let liveReplaceBuiltIn = false;
 
 vi.mock('../src/services/traex-model-load.js', () => ({
   readTraexModelLoads: (...args: any[]) => readTraexModelLoadsMock(...args),
-  // The shared daemon cache imports this named export; the picker tests do not
-  // execute it, but the mocked module must still satisfy the import boundary.
-  readTraexModelLoadSnapshot: async () => null,
 }));
 
 vi.mock('../src/services/model-catalog.js', () => ({
