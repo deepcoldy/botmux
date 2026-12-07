@@ -32,6 +32,9 @@ const log = (entry) => {
 const send = (obj) => {
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
 };
+const sendBatch = (entries) => {
+  process.stdout.write(entries.map(obj => JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n').join(''));
+};
 
 log({ type: 'spawn', pid: process.pid, ppid: process.ppid, args: process.argv.slice(2), cwd: process.cwd() });
 
@@ -123,6 +126,32 @@ function buildSessionEnvelope(sess) {
     },
     configOptions: buildConfigOptions(sess),
   };
+}
+
+function buildCoalescedSwitchFrames(id, sess, includeHistory) {
+  const pre = [
+    { sessionUpdate: 'current_mode_update', currentModeId: 'acceptEdits' },
+    { sessionUpdate: 'config_option_update', configOptions: buildConfigOptions({ ...sess, effort: 'low' }).filter(opt => opt.id === 'reasoning_effort') },
+    { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'cmd-coalesced-pre', description: 'pre' }] },
+    { sessionUpdate: 'session_info_update', title: 'title-coalesced-pre' },
+    { sessionUpdate: 'usage_update', percentUsed: 20 },
+  ];
+  const post = [
+    { sessionUpdate: 'current_mode_update', currentModeId: 'yolo' },
+    { sessionUpdate: 'config_option_update', configOptions: buildConfigOptions({ ...sess, effort: 'high' }).filter(opt => opt.id === 'reasoning_effort') },
+    { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'cmd-coalesced-post', description: 'post' }] },
+    { sessionUpdate: 'session_info_update', title: 'title-coalesced-post' },
+    { sessionUpdate: 'usage_update', percentUsed: 99 },
+  ];
+  const history = includeHistory
+    ? [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'history-before-result' } }]
+    : [];
+  return [
+    ...pre.map(update => ({ method: 'session/update', params: { sessionId: sess.id, update } })),
+    ...history.map(update => ({ method: 'session/update', params: { sessionId: sess.id, update } })),
+    { id, result: buildSessionEnvelope(sess) },
+    ...post.map(update => ({ method: 'session/update', params: { sessionId: sess.id, update } })),
+  ];
 }
 
 function ensureSession(id, cwd) {
@@ -247,6 +276,25 @@ rl.on('line', (line) => {
 
   if (method === 'session/resume') {
     const sess = ensureSession(params.sessionId, params.cwd);
+    if (scenario === 'r4-coalesced-resume') {
+      sendBatch(buildCoalescedSwitchFrames(id, sess, false));
+      return;
+    }
+    if (scenario === 'r3-switch-overflow' && params.sessionId === 'target-overflow') {
+      for (let index = 0; index < 256; index++) {
+        send({
+          method: 'session/update',
+          params: {
+            sessionId: 'target-overflow',
+            update: { sessionUpdate: 'session_info_update', title: 'overflow-' + index },
+          },
+        });
+      }
+      // Without a bounded fail-closed queue the RPC would succeed; the test
+      // therefore distinguishes the guard deterministically instead of timing out.
+      send({ id, result: buildSessionEnvelope(sess) });
+      return;
+    }
     if (scenario === 'r3-switch-boundary' && params.sessionId === 'target-bad') {
       // Target-session metadata is pushed BEFORE the RPC error. The switch
       // commit boundary must buffer it and discard it on failure (R2 P2-1).
@@ -288,6 +336,20 @@ rl.on('line', (line) => {
         method: 'session/update',
         params: {
           sessionId: 'target-good',
+          update: { sessionUpdate: 'current_mode_update', currentModeId: 'yolo' },
+        },
+      });
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: 'target-good',
+          update: { sessionUpdate: 'config_option_update', configOptions: buildConfigOptions({ ...sess, effort: 'high' }) },
+        },
+      });
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: 'target-good',
           update: {
             sessionUpdate: 'available_commands_update',
             availableCommands: [{ name: 'cmd-resume', description: 'resume command' }],
@@ -320,6 +382,10 @@ rl.on('line', (line) => {
       return;
     }
     const completeResume = () => send({ id, result: buildSessionEnvelope(sess) });
+    if (scenario === 'r4-defer-target-resume' && params.sessionId === 'target-good') {
+      deferUntilRelease(completeResume);
+      return;
+    }
     if (scenario === 'defer-resume') {
       deferUntilRelease(completeResume);
       return;
@@ -330,6 +396,23 @@ rl.on('line', (line) => {
 
   if (method === 'session/load') {
     const sess = ensureSession(params.sessionId, params.cwd);
+    if (scenario === 'r4-coalesced-load') {
+      sendBatch(buildCoalescedSwitchFrames(id, sess, true));
+      return;
+    }
+    if (scenario === 'r3-load-early') {
+      const updates = [
+        { sessionUpdate: 'config_option_update', configOptions: buildConfigOptions({ ...sess, effort: 'high' }) },
+        { sessionUpdate: 'current_mode_update', currentModeId: 'yolo' },
+        { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'cmd-load', description: 'load command' }] },
+        { sessionUpdate: 'session_info_update', title: 'title-load', updatedAt: '2026-12-07T11:00:00.000Z' },
+        { sessionUpdate: 'usage_update', percentUsed: 66 },
+        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'replayed history turn' } },
+      ];
+      for (const update of updates) send({ method: 'session/update', params: { sessionId: sess.id, update } });
+      send({ id, result: buildSessionEnvelope(sess) });
+      return;
+    }
     send({
       method: 'session/update',
       params: {
@@ -354,10 +437,28 @@ rl.on('line', (line) => {
       const forkedId = 'qoder-fork-' + (nextSessionNum++);
       const forked = { ...base, id: forkedId, cwd: params.cwd ?? base.cwd };
       sessions.set(forkedId, forked);
+      if (scenario === 'r4-coalesced-fork') {
+        sendBatch(buildCoalescedSwitchFrames(id, forked, false));
+        return;
+      }
       if (scenario === 'r3-fork-early') {
         // New-fork metadata arrives before the fork RPC result. The hot
         // switch-to-fork window must buffer it and commit it with the new id
         // instead of dropping it as a foreign-session frame (R2 P2-2).
+        send({
+          method: 'session/update',
+          params: {
+            sessionId: forkedId,
+            update: { sessionUpdate: 'current_mode_update', currentModeId: 'yolo' },
+          },
+        });
+        send({
+          method: 'session/update',
+          params: {
+            sessionId: forkedId,
+            update: { sessionUpdate: 'config_option_update', configOptions: buildConfigOptions({ ...forked, effort: 'high' }) },
+          },
+        });
         send({
           method: 'session/update',
           params: {
@@ -2334,6 +2435,11 @@ describe('Qoder ACP live session/update notification normalizers', () => {
     expect(normalizeQoderAcpUsageUpdate({ used: 100, size: 0 })).toEqual({ used: 100, size: 0 });
     expect(normalizeQoderAcpUsageUpdate({ used: 1.5, size: 10 })).toBeUndefined();
     expect(normalizeQoderAcpUsageUpdate({ used: 10, size: 1.5 })).toBeUndefined();
+    // ACP requires used+size as a pair. Reject only the malformed standard pair,
+    // while preserving independently valid Qoder extension fields.
+    expect(normalizeQoderAcpUsageUpdate({ used: 75 })).toBeUndefined();
+    expect(normalizeQoderAcpUsageUpdate({ size: 100 })).toBeUndefined();
+    expect(normalizeQoderAcpUsageUpdate({ used: 75, contextUsageRatio: 0.5 })).toEqual({ percentUsed: 50 });
 
     // Explicit percentUsed & contextUsageRatio
     expect(normalizeQoderAcpUsageUpdate({ percentUsed: 63.456 })).toEqual({ percentUsed: 63.46 });
@@ -2379,6 +2485,13 @@ describe('Qoder ACP live session/update notification normalizers', () => {
     expect(normalizeQoderAcpUsageUpdate({ contextUsageRatio: 1.01 })).toBeUndefined();
     expect(normalizeQoderAcpUsageUpdate({ cost: { amount: -1, currency: 'USD' } })).toBeUndefined();
     expect(normalizeQoderAcpUsageUpdate({ cost: { amount: Number.NaN, currency: 'USD' } })).toBeUndefined();
+    // Cost.amount and Cost.currency are both required; omit only the incomplete cost.
+    expect(normalizeQoderAcpUsageUpdate({ used: 1, size: 2, cost: { amount: 0.5 } })).toEqual({
+      used: 1,
+      size: 2,
+      percentUsed: 50,
+    });
+    expect(normalizeQoderAcpUsageUpdate({ cost: { amount: 0.5, currency: '  \x00 ' } })).toBeUndefined();
     expect(normalizeQoderAcpUsageUpdate({ credits: -0.5 })).toBeUndefined();
     expect(normalizeQoderAcpUsageUpdate({ inputTokens: -1, outputTokens: 1.5, cacheReadTokens: Number.NaN })).toBeUndefined();
   });
@@ -2628,46 +2741,74 @@ describe('QoderAcpSession live session/update notifications', () => {
     }
   }, 30_000);
 
-  it('commits buffered target metadata once after a successful resume (R2 P2-1 success boundary)', async () => {
+  it('commits identity before publishing one wire-ordered resume snapshot', async () => {
     const f = createFixture({ QODER_TEST_SCENARIO: 'r3-resume-early' });
     const infoCalls: QoderAcpSessionInfo[] = [];
+    const events: string[] = [];
     const session = new QoderAcpSession({
       executable: f.bin,
       cwd: f.root,
       env: f.env,
-      onSessionInfo: info => infoCalls.push({ ...info }),
+      onSession: () => events.push(`session:${session.sessionId}`),
+      onStateChange: () => events.push(`state:${session.sessionId}`),
+      onAvailableCommands: () => events.push(`commands:${session.sessionId}`),
+      onSessionInfo: info => {
+        infoCalls.push({ ...info });
+        events.push(`info:${session.sessionId}`);
+      },
+      onUsageUpdate: () => events.push(`usage:${session.sessionId}`),
     });
     try {
       await session.open();
       await session.runTurn({ content: 'r3-seed' });
       infoCalls.length = 0;
+      events.length = 0;
 
       const state = await session.resumeSession('target-good');
       expect(state.sessionId).toBe('target-good');
+      // Earlier buffered yolo/high notifications must not overwrite the later
+      // RPC result envelope (default/medium + its available capabilities).
+      expect(state.currentModeId).toBe('default');
+      expect(state.currentReasoningEffort).toBe('medium');
+      expect(state.availableModes.some(mode => mode.id === state.currentModeId)).toBe(true);
       expect(session.sessionInfo()).toEqual({
         title: 'title-resume',
         updatedAt: '2026-12-07T10:10:00.000Z',
       });
       expect(session.latestUsage()).toMatchObject({ percentUsed: 77 });
       expect(session.availableCommands().map(cmd => cmd.name)).toEqual(['cmd-resume']);
-      // The target snapshot is announced exactly once, after the commit.
       expect(infoCalls).toEqual([{
         title: 'title-resume',
         updatedAt: '2026-12-07T10:10:00.000Z',
       }]);
+      expect(events).toEqual([
+        'session:target-good',
+        'state:target-good',
+        'commands:target-good',
+        'info:target-good',
+        'usage:target-good',
+      ]);
     } finally {
       await session.close(true);
     }
   }, 30_000);
 
-  it('buffers pre-response metadata for hot fork(switchToFork) and isolates switchToFork=false (R2 P2-2)', async () => {
+  it('commits identity before publishing one wire-ordered hot-fork snapshot and isolates read-only fork', async () => {
     const f = createFixture({ QODER_TEST_SCENARIO: 'r3-fork-early' });
     const infoCalls: QoderAcpSessionInfo[] = [];
+    const events: string[] = [];
     const session = new QoderAcpSession({
       executable: f.bin,
       cwd: f.root,
       env: f.env,
-      onSessionInfo: info => infoCalls.push({ ...info }),
+      onSession: () => events.push(`session:${session.sessionId}`),
+      onStateChange: () => events.push(`state:${session.sessionId}`),
+      onAvailableCommands: () => events.push(`commands:${session.sessionId}`),
+      onSessionInfo: info => {
+        infoCalls.push({ ...info });
+        events.push(`info:${session.sessionId}`);
+      },
+      onUsageUpdate: () => events.push(`usage:${session.sessionId}`),
     });
     try {
       await session.open();
@@ -2682,22 +2823,327 @@ describe('QoderAcpSession live session/update notifications', () => {
       expect(session.latestUsage()?.percentUsed).toBe(10);
       expect(session.availableCommands().map(cmd => cmd.name)).toEqual(['cmd-old']);
 
-      // switchToFork=true: target metadata arriving before the fork RPC result is
-      // buffered and committed with the new identity (not dropped as foreign).
       infoCalls.length = 0;
+      events.length = 0;
       const switched = await session.fork({ switchToFork: true });
       expect(switched.sessionId).toMatch(/^qoder-fork-/);
+      expect(switched.state.currentModeId).toBe('default');
+      expect(switched.state.currentReasoningEffort).toBe('medium');
+      expect(switched.state.availableModes.some(mode => mode.id === switched.state.currentModeId)).toBe(true);
       expect(session.sessionInfo()).toEqual({
         title: 'title-fork',
         updatedAt: '2026-12-07T10:05:00.000Z',
       });
       expect(session.latestUsage()).toMatchObject({ percentUsed: 90 });
       expect(session.availableCommands().map(cmd => cmd.name)).toEqual(['cmd-fork']);
-      // The committed target snapshot is announced once, after the commit.
       expect(infoCalls).toEqual([{
         title: 'title-fork',
         updatedAt: '2026-12-07T10:05:00.000Z',
       }]);
+      expect(events).toEqual([
+        `session:${switched.sessionId}`,
+        `state:${switched.sessionId}`,
+        `commands:${switched.sessionId}`,
+        `info:${switched.sessionId}`,
+        `usage:${switched.sessionId}`,
+      ]);
+    } finally {
+      await session.close(true);
+    }
+  }, 30_000);
+
+  it('fails closed and clears buffered switch metadata at the queue bound', async () => {
+    const f = createFixture({ QODER_TEST_SCENARIO: 'r3-switch-overflow' });
+    const infoCalls: QoderAcpSessionInfo[] = [];
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      onSessionInfo: info => infoCalls.push({ ...info }),
+    });
+    try {
+      await session.open();
+      await session.runTurn({ content: 'r3-seed' });
+      infoCalls.length = 0;
+      await expect(session.resumeSession('target-overflow')).rejects.toThrow('qoder_acp_switch_update_limit');
+      expect(infoCalls).toEqual([]);
+      expect(session.sessionId).toBe('qoder-sess-1');
+      expect(session.getState().sessionId).toBe('qoder-sess-1');
+      expect(session.sessionInfo()?.title).toBe('title-old');
+      expect(session.latestUsage()?.percentUsed).toBe(10);
+      expect(session.availableCommands().map(cmd => cmd.name)).toEqual(['cmd-old']);
+      expect(session.isConnected()).toBe(false);
+    } finally {
+      await session.close(true);
+    }
+  }, 30_000);
+
+  it('rolls back identity, observed state, and all metadata when abort wins after a committed resume result', async () => {
+    const f = createFixture({ QODER_TEST_SCENARIO: 'r3-resume-early' });
+    const controller = new AbortController();
+    const sessionEvents: string[] = [];
+    const rollbackEvents: string[] = [];
+    const mirror: {
+      sessionId?: string;
+      state?: QoderAcpObservedState;
+      commands: QoderAcpAvailableCommand[];
+      info?: QoderAcpSessionInfo;
+      usage?: QoderAcpUsageUpdate;
+    } = { commands: [] };
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      onSession: sessionId => {
+        sessionEvents.push(sessionId);
+        mirror.sessionId = sessionId;
+        rollbackEvents.push(`session:${session.sessionId}`);
+      },
+      onStateChange: state => {
+        mirror.state = structuredClone(state);
+        rollbackEvents.push(`state:${session.sessionId}`);
+        if (state.sessionId === 'target-good' && state.currentModeId === 'default') controller.abort();
+      },
+      onAvailableCommands: commands => {
+        mirror.commands = structuredClone(commands);
+        rollbackEvents.push(`commands:${session.sessionId}`);
+      },
+      onSessionInfo: info => {
+        mirror.info = structuredClone(info);
+        rollbackEvents.push(`info:${session.sessionId}`);
+      },
+      onUsageUpdate: usage => {
+        mirror.usage = structuredClone(usage);
+        rollbackEvents.push(`usage:${session.sessionId}`);
+      },
+    });
+    try {
+      await session.open();
+      await session.runTurn({ content: 'r3-seed' });
+      const before = session.getState();
+      sessionEvents.length = 0;
+
+      await expect(session.resumeSession('target-good', {}, controller.signal)).rejects.toThrow('qoder_acp_aborted');
+      expect(session.sessionId).toBe('qoder-sess-1');
+      expect(session.getState()).toEqual(before);
+      expect(session.sessionInfo()?.title).toBe('title-old');
+      expect(session.latestUsage()?.percentUsed).toBe(10);
+      expect(session.availableCommands().map(cmd => cmd.name)).toEqual(['cmd-old']);
+      expect(sessionEvents).toEqual(['target-good', 'qoder-sess-1']);
+      expect(mirror).toEqual({
+        sessionId: 'qoder-sess-1',
+        state: before,
+        commands: [{ name: 'cmd-old', description: 'old command' }],
+        info: { title: 'title-old', updatedAt: '2026-12-07T09:00:00.000Z' },
+        usage: { percentUsed: 10 },
+      });
+      expect(rollbackEvents.slice(-5)).toEqual([
+        'session:qoder-sess-1',
+        'state:qoder-sess-1',
+        'commands:qoder-sess-1',
+        'info:qoder-sess-1',
+        'usage:qoder-sess-1',
+      ]);
+      expect(session.isConnected()).toBe(false);
+    } finally {
+      await session.close(true);
+    }
+  }, 30_000);
+
+  it('replays every committed hot-load metadata type exactly once after identity commit', async () => {
+    const f = createFixture({ QODER_TEST_SCENARIO: 'r3-load-early' });
+    const replay: string[] = [];
+    const replayIdentities: Array<string | undefined> = [];
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+    });
+    try {
+      await session.open();
+      await session.runTurn({ content: 'r3-seed' });
+      const state = await session.loadSession('target-good', {
+        onReplayUpdate: update => {
+          replay.push(String(update.sessionUpdate));
+          replayIdentities.push(session.sessionId);
+        },
+      });
+      const expectedMetadata = [
+        'config_option_update',
+        'current_mode_update',
+        'available_commands_update',
+        'session_info_update',
+        'usage_update',
+      ];
+      // Content replay was already live; each buffered metadata frame then
+      // arrives once, in wire order, after the outer identity has committed.
+      expect(replay).toEqual(['agent_message_chunk', ...expectedMetadata]);
+      expect(replayIdentities).toEqual(['qoder-sess-1', ...expectedMetadata.map(() => 'target-good')]);
+      expect(state.currentModeId).toBe('default');
+      expect(state.currentReasoningEffort).toBe('medium');
+      expect(state.availableModes.some(mode => mode.id === state.currentModeId)).toBe(true);
+      expect(session.sessionInfo()).toEqual({ title: 'title-load', updatedAt: '2026-12-07T11:00:00.000Z' });
+      expect(session.latestUsage()).toMatchObject({ percentUsed: 66 });
+      expect(session.availableCommands().map(cmd => cmd.name)).toEqual(['cmd-load']);
+    } finally {
+      await session.close(true);
+    }
+  }, 30_000);
+
+  it('keeps result-following notifications live when a whole switch arrives in one stdout batch', async () => {
+    for (const method of ['resume', 'load', 'fork'] as const) {
+      const f = createFixture({ QODER_TEST_SCENARIO: `r4-coalesced-${method}` });
+      const replay: string[] = [];
+      const session = new QoderAcpSession({ executable: f.bin, cwd: f.root, env: f.env });
+      try {
+        await session.open();
+        let state: QoderAcpObservedState;
+        if (method === 'resume') {
+          state = await session.resumeSession('target-good');
+        } else if (method === 'load') {
+          state = await session.loadSession('target-good', {
+            onReplayUpdate: update => replay.push(String(update.sessionUpdate)),
+          });
+        } else {
+          state = (await session.fork({ switchToFork: true })).state;
+        }
+        await waitFor(() => session.getState().currentModeId === 'yolo'
+          && session.getState().currentReasoningEffort === 'high'
+          && session.sessionInfo()?.title === 'title-coalesced-post'
+          && session.latestUsage()?.percentUsed === 99
+          && session.availableCommands().some(cmd => cmd.name === 'cmd-coalesced-post'));
+        state = session.getState();
+        expect(state.currentModeId).toBe('yolo');
+        expect(state.currentReasoningEffort).toBe('high');
+        expect(state.availableModes.some(mode => mode.id === state.currentModeId)).toBe(true);
+        expect(session.sessionInfo()?.title).toBe('title-coalesced-post');
+        expect(session.latestUsage()?.percentUsed).toBe(99);
+        expect(session.availableCommands().map(cmd => cmd.name)).toEqual(['cmd-coalesced-post']);
+        if (method === 'load') {
+          // Only pre-result metadata is replay history. Post-result frames in
+          // the same chunk must be live updates and never enter this list.
+          expect(replay).toEqual([
+            'agent_message_chunk',
+            'current_mode_update',
+            'config_option_update',
+            'available_commands_update',
+            'session_info_update',
+            'usage_update',
+          ]);
+        }
+      } finally {
+        await session.close(true);
+      }
+    }
+  }, 30_000);
+
+  it('preserves an independent clearDesiredConfig across pre-commit and post-commit aborts', async () => {
+    for (const afterCommit of [false, true]) {
+      const f = createFixture({ QODER_TEST_SCENARIO: 'r4-defer-target-resume' });
+      const controller = new AbortController();
+      let armed = false;
+      const session = new QoderAcpSession({
+        executable: f.bin,
+        cwd: f.root,
+        env: f.env,
+        effort: 'high',
+        onStateChange: state => {
+          if (armed && afterCommit && state.sessionId === 'target-good') controller.abort();
+        },
+      });
+      const effortWrites = () => f.readLog().filter(entry =>
+        entry.type === 'in' && entry.message?.method === 'session/set_config_option').length;
+      try {
+        await session.open();
+        const initialWrites = effortWrites();
+        armed = true;
+        const pending = session.resumeSession('target-good', {}, controller.signal).then(
+          () => ({ error: '' }),
+          error => ({ error: error instanceof Error ? error.message : String(error) }),
+        );
+        await waitFor(() => f.readLog().some(entry =>
+          entry.type === 'in'
+          && entry.message?.method === 'session/resume'
+          && entry.message?.params?.sessionId === 'target-good'));
+        session.clearDesiredConfig();
+        expect(session.getDesiredConfig()).toEqual({});
+        if (afterCommit) f.releaseDeferred();
+        else controller.abort();
+        const outcome = await pending;
+        expect(outcome.error).toBe('qoder_acp_aborted');
+        expect(session.getDesiredConfig()).toEqual({});
+
+        await session.open();
+        expect(session.getDesiredConfig()).toEqual({});
+        expect(session.getState().currentReasoningEffort).toBe('medium');
+        expect(effortWrites()).toBe(initialWrites);
+      } finally {
+        await session.close(true);
+      }
+    }
+  }, 30_000);
+
+  it('publishes explicit empty info and usage snapshots when rollback source never had them', async () => {
+    const f = createFixture({ QODER_TEST_SCENARIO: 'r3-resume-early' });
+    const controller = new AbortController();
+    const events: string[] = [];
+    const mirror: {
+      sessionId?: string;
+      state?: QoderAcpObservedState;
+      commands: QoderAcpAvailableCommand[];
+      info?: QoderAcpSessionInfo;
+      usage?: QoderAcpUsageUpdate;
+    } = { commands: [] };
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      onSession: id => {
+        mirror.sessionId = id;
+        events.push(`session:${session.sessionId}`);
+      },
+      onStateChange: state => {
+        mirror.state = structuredClone(state);
+        events.push(`state:${session.sessionId}`);
+        if (state.sessionId === 'target-good') controller.abort();
+      },
+      onAvailableCommands: commands => {
+        mirror.commands = structuredClone(commands);
+        events.push(`commands:${session.sessionId}`);
+      },
+      onSessionInfo: info => {
+        mirror.info = structuredClone(info);
+        events.push(`info:${session.sessionId}`);
+      },
+      onUsageUpdate: usage => {
+        mirror.usage = structuredClone(usage);
+        events.push(`usage:${session.sessionId}`);
+      },
+    });
+    try {
+      await session.open();
+      expect(session.sessionInfo()).toBeUndefined();
+      expect(session.latestUsage()).toBeUndefined();
+
+      await expect(session.resumeSession('target-good', {}, controller.signal)).rejects.toThrow('qoder_acp_aborted');
+      expect(session.sessionId).toBe('qoder-sess-1');
+      expect(session.sessionInfo()).toBeUndefined();
+      expect(session.latestUsage()).toBeUndefined();
+      expect(session.availableCommands()).toEqual([]);
+      expect(mirror).toEqual({
+        sessionId: 'qoder-sess-1',
+        state: session.getState(),
+        commands: [],
+        info: {},
+        usage: {},
+      });
+      expect(events.slice(-5)).toEqual([
+        'session:qoder-sess-1',
+        'state:qoder-sess-1',
+        'commands:qoder-sess-1',
+        'info:qoder-sess-1',
+        'usage:qoder-sess-1',
+      ]);
     } finally {
       await session.close(true);
     }

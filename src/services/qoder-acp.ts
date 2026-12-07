@@ -432,7 +432,8 @@ export function normalizeQoderAcpUsageUpdate(update: unknown): QoderAcpUsageUpda
   const hasSize = isPresent(update.size);
   const used = parseNonNegativeInt(update.used);
   const size = parseNonNegativeInt(update.size);
-  const pairValid = (!hasUsed || used !== undefined) && (!hasSize || size !== undefined);
+  const pairValid = (!hasUsed && !hasSize)
+    || (hasUsed && hasSize && used !== undefined && size !== undefined);
   if (pairValid) {
     if (used !== undefined) out.used = used;
     if (size !== undefined) out.size = size;
@@ -461,10 +462,10 @@ export function normalizeQoderAcpUsageUpdate(update: unknown): QoderAcpUsageUpda
 
   if (isObject(update.cost)) {
     const amount = parseNonNegativeFinite(update.cost.amount);
-    if (amount !== undefined) {
+    const currency = sanitizeSingleLineText(update.cost.currency, MAX_COST_CURRENCY_CHARS);
+    if (amount !== undefined && currency !== undefined) {
       out.costAmount = amount;
-      const currency = sanitizeSingleLineText(update.cost.currency, MAX_COST_CURRENCY_CHARS);
-      if (currency !== undefined) out.costCurrency = currency;
+      out.costCurrency = currency;
     }
   }
 
@@ -1428,12 +1429,19 @@ class QoderAcpConnection {
     cwd: string;
     mcpServers: QoderAcpMcpServer[];
     switchToFork?: boolean;
+    onCommit?: (sessionId: string) => void;
   }): Promise<QoderAcpForkResult> {
     if (!this.isAlive()) throw this.failure ?? new Error('qoder_acp_closed');
     if (this.activeTurn) throw new Error('qoder_acp_busy');
     const sourceSessionId = params.sessionId ?? this.sessionId;
     if (!sourceSessionId) throw new Error('qoder_acp_session_invalid');
     const switchToFork = params.switchToFork === true;
+    const prevSessionId = this.sessionId;
+    const prevState = cloneObservedState(this.state);
+    const prevAvailableCommands = cloneAvailableCommands(this.availableCommandsList);
+    const prevHasAvailableCommands = this.hasAvailableCommands;
+    const prevSessionInfo = this.getSessionInfo();
+    const prevLatestUsage = this.getLatestUsage();
     // Only the identity-switching fork owns a commit boundary. A read-only fork
     // keeps the source identity; its sibling's frames stay foreign and are
     // dropped by the normal sessionId guard.
@@ -1446,22 +1454,30 @@ class QoderAcpConnection {
         sessionId: sourceSessionId,
         cwd: params.cwd,
         mcpServers: params.mcpServers,
-      }, this.requestTimeoutMs);
-      if (typeof result.sessionId !== 'string' || !result.sessionId) {
-        throw new Error('qoder_acp_fork_invalid');
-      }
-      const forkedState = createEmptyObservedState(result.sessionId);
-      applyPayloadToObservedState(forkedState, result);
-      if (switchToFork) {
-        this.sessionId = result.sessionId;
-        this.state = cloneObservedState(forkedState);
-        this.resetTransientSnapshots();
-        this.switchBuffering = false;
-        // Metadata that arrived before the fork result is committed with the
-        // new identity instead of being dropped as a foreign-session frame.
-        this.flushSwitchMetadata(result.sessionId);
-        this.announceState(true);
-      }
+      }, this.requestTimeoutMs, value => {
+        if (typeof value.sessionId !== 'string' || !value.sessionId) {
+          throw new Error('qoder_acp_fork_invalid');
+        }
+        if (switchToFork) {
+          this.sessionId = value.sessionId;
+          this.state = createEmptyObservedState(value.sessionId);
+          this.resetTransientSnapshots();
+          // Commit at the response boundary so later frames in the same stdout
+          // batch take the live path and land after the result state.
+          this.applySwitchMetadata(value.sessionId);
+          this.observeState(value);
+          params.onCommit?.(value.sessionId);
+          this.switchBuffering = false;
+          this.settleState();
+        }
+      });
+      const forkedState = switchToFork
+        ? this.getObservedState()
+        : (() => {
+          const state = createEmptyObservedState(result.sessionId);
+          applyPayloadToObservedState(state, result);
+          return state;
+        })();
       return {
         sessionId: result.sessionId,
         ...(isObject(result.modes) ? { modes: result.modes } : {}),
@@ -1470,10 +1486,21 @@ class QoderAcpConnection {
         state: cloneObservedState(forkedState),
       };
     } catch (error) {
-      // Fork failed before the identity switch: discard buffered target frames;
-      // the source session's snapshots and identity are untouched.
-      this.discardSwitchMetadata();
+      if (switchToFork) {
+        this.discardSwitchMetadata();
+        this.sessionId = prevSessionId;
+        this.state = prevState;
+        this.availableCommandsList = prevAvailableCommands;
+        this.hasAvailableCommands = prevHasAvailableCommands;
+        this.sessionInfoSnapshot = prevSessionInfo;
+        this.latestUsageSnapshot = prevLatestUsage;
+      }
       throw error;
+    } finally {
+      if (switchToFork) {
+        this.switchBuffering = false;
+        this.switchMetadataBuffer = [];
+      }
     }
   }
 
@@ -1499,6 +1526,7 @@ class QoderAcpConnection {
       cwd: string;
       mcpServers: QoderAcpMcpServer[];
       onReplayUpdate?: (update: Json) => void;
+      onCommit?: (sessionId: string) => void;
     },
   ): Promise<QoderAcpObservedState> {
     if (!this.isReusable()) throw this.failure ?? new Error('qoder_acp_closed');
@@ -1508,9 +1536,9 @@ class QoderAcpConnection {
     const prevHasAvailableCommands = this.hasAvailableCommands;
     const prevSessionInfo = this.getSessionInfo();
     const prevLatestUsage = this.getLatestUsage();
-    // Open the commit boundary before the optimistic identity switch: metadata
-    // for the target session is buffered (not applied/announced) until the RPC
-    // succeeds; a failure discards it and restores the previous snapshots.
+    // Buffer every metadata frame until the RPC commits. Internal state is then
+    // built in original wire order (notifications first, result second), while
+    // all public announcements remain gated by `switchBuffering`.
     this.switchMetadataBuffer = [];
     this.switchBuffering = true;
     this.sessionId = params.sessionId;
@@ -1520,21 +1548,24 @@ class QoderAcpConnection {
       this.replayUpdateSink = params.onReplayUpdate ?? this.onReplayUpdate;
     }
     try {
-      const control = await this.request(method, {
+      await this.request(method, {
         sessionId: params.sessionId,
         cwd: params.cwd,
         mcpServers: params.mcpServers,
       }, this.requestTimeoutMs, result => {
-        if (result.sessionId === undefined || result.sessionId === this.sessionId) {
-          this.observeState(result);
+        if (result.sessionId !== undefined && result.sessionId !== params.sessionId) {
+          throw new Error('qoder_acp_resume_mismatch');
         }
+        // Commit synchronously at the response boundary. Frames dispatched after
+        // this callback are post-result live updates, never pre-result replay.
+        const replayUpdates = this.applySwitchMetadata(params.sessionId);
+        this.observeState(result);
+        params.onCommit?.(params.sessionId);
+        this.replayCommittedUpdates(replayUpdates);
+        this.replayUpdateSink = undefined;
+        this.switchBuffering = false;
+        this.settleState();
       });
-      if (control.sessionId !== undefined && control.sessionId !== params.sessionId) {
-        throw new Error('qoder_acp_resume_mismatch');
-      }
-      this.switchBuffering = false;
-      this.flushSwitchMetadata(params.sessionId);
-      this.announceState(true);
       return this.getObservedState();
     } catch (error) {
       this.discardSwitchMetadata();
@@ -1927,7 +1958,7 @@ class QoderAcpConnection {
   }
 
   private announceState(force = false): void {
-    if (!this.stateSettled || this.closingRequested || this.wireClosed || this.failure) return;
+    if (!this.stateSettled || this.switchBuffering || this.closingRequested || this.wireClosed || this.failure) return;
     try {
       this.onStateObserved?.(this.getObservedState(), force);
     } catch { /* cosmetic observers must not break execution */ }
@@ -1950,7 +1981,7 @@ class QoderAcpConnection {
   }
 
   private announceAvailableCommands(): void {
-    if (!this.stateSettled || this.closingRequested || this.wireClosed || this.failure) return;
+    if (!this.stateSettled || this.switchBuffering || this.closingRequested || this.wireClosed || this.failure) return;
     try {
       this.onAvailableCommands?.(this.getAvailableCommands());
     } catch { /* cosmetic observers must not break execution */ }
@@ -1970,7 +2001,7 @@ class QoderAcpConnection {
   }
 
   private announceSessionInfo(): void {
-    if (!this.stateSettled || this.closingRequested || this.wireClosed || this.failure || !this.sessionInfoSnapshot) return;
+    if (!this.stateSettled || this.switchBuffering || this.closingRequested || this.wireClosed || this.failure || !this.sessionInfoSnapshot) return;
     try {
       this.onSessionInfo?.({ ...this.sessionInfoSnapshot });
     } catch { /* cosmetic observers must not break execution */ }
@@ -1984,7 +2015,7 @@ class QoderAcpConnection {
   }
 
   private announceUsageUpdate(): void {
-    if (!this.stateSettled || this.closingRequested || this.wireClosed || this.failure || !this.latestUsageSnapshot) return;
+    if (!this.stateSettled || this.switchBuffering || this.closingRequested || this.wireClosed || this.failure || !this.latestUsageSnapshot) return;
     try {
       this.onUsageUpdate?.({ ...this.latestUsageSnapshot });
     } catch { /* cosmetic observers must not break execution */ }
@@ -2010,18 +2041,29 @@ class QoderAcpConnection {
     }
   }
 
-  /** Apply metadata frames buffered during a switch/fork window, keeping only
-   *  frames for the committed session id. Each applied update goes through the
-   *  normal observe/announce path, so observers see the target snapshot once,
-   *  after the switching RPC committed. */
-  private flushSwitchMetadata(committedSessionId: string): void {
+  /** Apply buffered metadata before the later RPC result, preserving wire order.
+   *  Announcements stay gated by `switchBuffering`; the returned updates are
+   *  replayed only after the outer Session identity has committed. */
+  private applySwitchMetadata(committedSessionId: string): Json[] {
     const buffered = this.switchMetadataBuffer.splice(0);
     this.switchMetadataBuffer = [];
+    const applied: Json[] = [];
     for (const params of buffered) {
       if (isObject(params) && params.sessionId === committedSessionId && isObject(params.update)) {
         this.handleSessionMetadataUpdate(params.update);
+        applied.push(params.update);
       }
     }
+    return applied;
+  }
+
+  private replayCommittedUpdates(updates: readonly Json[]): void {
+    for (const update of updates) this.emitReplayUpdate(update);
+  }
+
+  private emitReplayUpdate(update: Json): void {
+    if (!this.replayUpdateSink) return;
+    try { this.replayUpdateSink(update); } catch { /* replay observer must not break load */ }
   }
 
   /** Drop a switch window's buffered metadata and close the buffering gate.
@@ -2158,6 +2200,9 @@ class QoderAcpConnection {
     // until the new identity commits; flush filters by the committed id and
     // failure discards them. This closes the pre-commit publish/loss race.
     if (this.switchBuffering && isSessionMetadataUpdate(update.sessionUpdate)) {
+      if (this.switchMetadataBuffer.length >= MAX_EARLY_UPDATES) {
+        throw new Error('qoder_acp_switch_update_limit');
+      }
       this.switchMetadataBuffer.push(params);
       return;
     }
@@ -2171,9 +2216,7 @@ class QoderAcpConnection {
   private handleSessionUpdate(update: Json, turn: ActiveTurnState | undefined): void {
     this.handleSessionMetadataUpdate(update);
     if (!turn || turn.closed) {
-      if (this.replayUpdateSink) {
-        try { this.replayUpdateSink(update); } catch { /* replay observer must not break load */ }
-      }
+      this.emitReplayUpdate(update);
       return;
     }
     if (update.sessionUpdate === 'agent_message_chunk') {
@@ -2508,28 +2551,96 @@ export class QoderAcpSession {
     signal?: AbortSignal,
   ): Promise<QoderAcpForkResult> {
     const opSignal = this.beginExclusiveOperation(signal);
+    const switching = options.switchToFork === true;
+    const previousNativeSessionId = this.nativeSessionId;
+    const previousInitialLoadPending = this.initialLoadPending;
+    const previousForkPending = this.forkPending;
+    let previousObservedState: QoderAcpObservedState | undefined;
+    let previousAvailableCommands: QoderAcpAvailableCommand[] | undefined;
+    let previousSessionInfo: QoderAcpSessionInfo | undefined;
+    let previousLatestUsage: QoderAcpUsageUpdate | undefined;
+    let conn: QoderAcpConnection | undefined;
+    let commitAttempted = false;
+    let committedSessionEventId: string | undefined;
+    let abortRollbackPublished = false;
+    const commitIdentity = (committedSessionId: string) => {
+      const committedConn = conn!;
+      commitAttempted = true;
+      this.nativeSessionId = committedSessionId;
+      this.initialLoadPending = false;
+      this.forkPending = false;
+      this.observedState = committedConn.getObservedState();
+      this.syncCachedSnapshotsFrom(committedConn);
+      if (committedSessionEventId === undefined) {
+        committedSessionEventId = committedSessionId;
+        this.opts.onSession?.(committedSessionId);
+      }
+    };
+    const rollbackAfterAbort = () => {
+      if (!commitAttempted || !previousObservedState || !previousAvailableCommands) {
+        if (previousObservedState && !this.disposed) this.publishObservedState(previousObservedState, true);
+        return;
+      }
+      this.nativeSessionId = previousNativeSessionId;
+      this.initialLoadPending = previousInitialLoadPending;
+      this.forkPending = previousForkPending;
+      this.observedState = previousObservedState;
+      this.cachedAvailableCommands = cloneAvailableCommands(previousAvailableCommands);
+      this.cachedSessionInfo = previousSessionInfo ? { ...previousSessionInfo } : undefined;
+      this.cachedLatestUsage = previousLatestUsage ? { ...previousLatestUsage } : undefined;
+      abortRollbackPublished = true;
+      if (!this.disposed) {
+        if (committedSessionEventId && previousNativeSessionId && committedSessionEventId !== previousNativeSessionId) {
+          try { this.opts.onSession?.(previousNativeSessionId); } catch { /* rollback observer */ }
+        }
+        this.publishObservedState(previousObservedState, true);
+        this.announceCachedSnapshots();
+      }
+    };
     try {
-      const conn = await this.ensureConnection(opSignal);
+      conn = await this.ensureConnection(opSignal);
+      previousObservedState = conn.getObservedState();
+      previousAvailableCommands = conn.getAvailableCommands();
+      previousSessionInfo = conn.getSessionInfo();
+      previousLatestUsage = conn.getLatestUsage();
       const mcpServers = options.mcpServers !== undefined
         ? normalizeQoderAcpMcpServers(options.mcpServers)
         : this.mcpServers;
-      const result = await this.awaitExclusiveOperation(conn, () => conn.fork({
+      const result = await this.awaitExclusiveOperation(conn, () => conn!.fork({
         sessionId: options.sessionId,
         cwd: options.cwd ?? this.cwd,
         mcpServers,
         switchToFork: options.switchToFork,
-      }), opSignal);
-      if (options.switchToFork) {
-        this.nativeSessionId = result.sessionId;
-        this.initialLoadPending = false;
-        this.forkPending = false;
+        onCommit: switching ? commitIdentity : undefined,
+      }), opSignal, undefined, rollbackAfterAbort);
+      if (switching) {
         this.desiredModeId = undefined;
         this.desiredModel = undefined;
         this.desiredEffort = undefined;
         this.syncCachedSnapshotsFrom(conn);
-        this.opts.onSession?.(result.sessionId);
       }
       return result;
+    } catch (error) {
+      if (commitAttempted && previousObservedState && previousAvailableCommands) {
+        if (!abortRollbackPublished) {
+          this.nativeSessionId = previousNativeSessionId;
+          this.initialLoadPending = previousInitialLoadPending;
+          this.forkPending = previousForkPending;
+          this.observedState = previousObservedState;
+          this.cachedAvailableCommands = cloneAvailableCommands(previousAvailableCommands);
+          this.cachedSessionInfo = previousSessionInfo ? { ...previousSessionInfo } : undefined;
+          this.cachedLatestUsage = previousLatestUsage ? { ...previousLatestUsage } : undefined;
+          if (committedSessionEventId && previousNativeSessionId && committedSessionEventId !== previousNativeSessionId) {
+            try { this.opts.onSession?.(previousNativeSessionId); } catch { /* rollback notification must not replace the operation error */ }
+          }
+        }
+      } else if (conn) {
+        this.observedState = conn.getObservedState();
+        this.syncCachedSnapshotsFrom(conn);
+      } else if (this.connection) {
+        this.syncCachedSnapshotsFrom(this.connection);
+      }
+      throw error;
     } finally {
       this.endExclusiveOperation();
     }
@@ -2654,32 +2765,98 @@ export class QoderAcpSession {
     this.busy = true;
     this.activeOps++;
     this.clearIdleTimer();
+    const targetSessionId = sessionId.trim();
+    const previousNativeSessionId = this.nativeSessionId;
+    const previousInitialLoadPending = this.initialLoadPending;
+    const previousForkPending = this.forkPending;
+    let previousObservedState: QoderAcpObservedState | undefined;
+    let previousAvailableCommands: QoderAcpAvailableCommand[] | undefined;
+    let previousSessionInfo: QoderAcpSessionInfo | undefined;
+    let previousLatestUsage: QoderAcpUsageUpdate | undefined;
+    let conn: QoderAcpConnection | undefined;
+    let commitAttempted = false;
+    let committedSessionEventId: string | undefined;
+    let abortRollbackPublished = false;
+    const commitIdentity = (committedSessionId: string) => {
+      const committedConn = conn!;
+      commitAttempted = true;
+      this.nativeSessionId = committedSessionId;
+      this.initialLoadPending = false;
+      this.forkPending = false;
+      // Make onSession observe the same final state through either the live
+      // connection or the detached-cache fallback.
+      this.observedState = committedConn.getObservedState();
+      this.syncCachedSnapshotsFrom(committedConn);
+      if (committedSessionEventId === undefined) {
+        committedSessionEventId = committedSessionId;
+        this.opts.onSession?.(committedSessionId);
+      }
+    };
+    const rollbackAfterAbort = () => {
+      if (!commitAttempted || !previousObservedState || !previousAvailableCommands) {
+        if (previousObservedState && !this.disposed) this.publishObservedState(previousObservedState, true);
+        return;
+      }
+      this.nativeSessionId = previousNativeSessionId;
+      this.initialLoadPending = previousInitialLoadPending;
+      this.forkPending = previousForkPending;
+      this.observedState = previousObservedState;
+      this.cachedAvailableCommands = cloneAvailableCommands(previousAvailableCommands);
+      this.cachedSessionInfo = previousSessionInfo ? { ...previousSessionInfo } : undefined;
+      this.cachedLatestUsage = previousLatestUsage ? { ...previousLatestUsage } : undefined;
+      abortRollbackPublished = true;
+      if (!this.disposed) {
+        if (committedSessionEventId && previousNativeSessionId && committedSessionEventId !== previousNativeSessionId) {
+          try { this.opts.onSession?.(previousNativeSessionId); } catch { /* rollback observer */ }
+        }
+        this.publishObservedState(previousObservedState, true);
+        this.announceCachedSnapshots();
+      }
+    };
     const opSignal = signal ? AbortSignal.any([signal, this.lifecycle.signal]) : this.lifecycle.signal;
     try {
-      const conn = await this.ensureConnection(opSignal);
+      conn = await this.ensureConnection(opSignal);
+      previousObservedState = conn.getObservedState();
+      previousAvailableCommands = conn.getAvailableCommands();
+      previousSessionInfo = conn.getSessionInfo();
+      previousLatestUsage = conn.getLatestUsage();
       const mcpServers = options.mcpServers !== undefined
         ? normalizeQoderAcpMcpServers(options.mcpServers)
         : this.mcpServers;
-      const state = await this.awaitExclusiveOperation(conn, () => conn.switchSession(method, {
-        sessionId: sessionId.trim(),
+      const state = await this.awaitExclusiveOperation(conn, () => conn!.switchSession(method, {
+        sessionId: targetSessionId,
         cwd: options.cwd ?? this.cwd,
         mcpServers,
         onReplayUpdate: options.onReplayUpdate,
-      }), opSignal);
-      this.nativeSessionId = sessionId.trim();
-      this.initialLoadPending = false;
-      this.forkPending = false;
+        onCommit: commitIdentity,
+      }), opSignal, undefined, rollbackAfterAbort);
+      // Desired overrides are committed only on normal success. Abort/rollback
+      // must not overwrite an independent clearDesiredConfig() from the RPC window.
       this.desiredModeId = undefined;
       this.desiredModel = undefined;
       this.desiredEffort = undefined;
       this.syncCachedSnapshotsFrom(conn);
-      this.opts.onSession?.(this.nativeSessionId);
       return state;
     } catch (error) {
-      // The connection rolls its snapshots back to the previous session on a
-      // failed switch. Re-sync the Session cache so the getter→cache fallback
-      // used after detach can never expose the failed target's snapshots.
-      if (this.connection) this.syncCachedSnapshotsFrom(this.connection);
+      if (commitAttempted && previousObservedState && previousAvailableCommands) {
+        if (!abortRollbackPublished) {
+          this.nativeSessionId = previousNativeSessionId;
+          this.initialLoadPending = previousInitialLoadPending;
+          this.forkPending = previousForkPending;
+          this.observedState = previousObservedState;
+          this.cachedAvailableCommands = cloneAvailableCommands(previousAvailableCommands);
+          this.cachedSessionInfo = previousSessionInfo ? { ...previousSessionInfo } : undefined;
+          this.cachedLatestUsage = previousLatestUsage ? { ...previousLatestUsage } : undefined;
+          if (committedSessionEventId && previousNativeSessionId && committedSessionEventId !== previousNativeSessionId) {
+            try { this.opts.onSession?.(previousNativeSessionId); } catch { /* rollback notification must not replace the operation error */ }
+          }
+        }
+      } else if (conn) {
+        this.observedState = conn.getObservedState();
+        this.syncCachedSnapshotsFrom(conn);
+      } else if (this.connection) {
+        this.syncCachedSnapshotsFrom(this.connection);
+      }
       throw error;
     } finally {
       this.activeOps--;
@@ -2713,6 +2890,7 @@ export class QoderAcpSession {
     operation: () => Promise<T>,
     signal: AbortSignal,
     onCommittedSuccess?: (value: T) => void,
+    onAbortSettled?: () => void,
   ): Promise<T> {
     let pending: Promise<T> | undefined;
     const previousState = conn.getObservedState();
@@ -2735,7 +2913,9 @@ export class QoderAcpSession {
           () => ({ ok: false as const }),
         );
         await closing;
-        if (settled.ok && onCommittedSuccess) {
+        if (onAbortSettled) {
+          onAbortSettled();
+        } else if (settled.ok && onCommittedSuccess) {
           // Runtime settings survive this transport. If their RPC was
           // acknowledged despite the caller-visible abort, retain the actual
           // committed state and desired values instead of resurrecting stale
@@ -2949,6 +3129,14 @@ export class QoderAcpSession {
     this.cachedAvailableCommands = [];
     this.cachedSessionInfo = undefined;
     this.cachedLatestUsage = undefined;
+  }
+
+  private announceCachedSnapshots(): void {
+    try { this.opts.onAvailableCommands?.(cloneAvailableCommands(this.cachedAvailableCommands)); } catch { /* rollback observer */ }
+    // Rollback is also the clear signal for snapshots the source never had.
+    // Without an explicit empty object, observer mirrors retain the target value.
+    try { this.opts.onSessionInfo?.({ ...(this.cachedSessionInfo ?? {}) }); } catch { /* rollback observer */ }
+    try { this.opts.onUsageUpdate?.({ ...(this.cachedLatestUsage ?? {}) }); } catch { /* rollback observer */ }
   }
 
   private syncCachedSnapshotsFrom(conn: QoderAcpConnection): void {
