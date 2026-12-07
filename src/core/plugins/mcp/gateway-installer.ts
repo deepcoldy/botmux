@@ -874,15 +874,6 @@ export function ensureAtomcodeGatewayForAcpSession(
   return ensureAtomcodeGatewayForEnv(adapter, env, entry);
 }
 
-function effectiveEnvForGateway(
-  env?: NodeJS.ProcessEnv,
-  envUnset?: readonly string[],
-): NodeJS.ProcessEnv {
-  const inherited = { ...process.env };
-  for (const key of envUnset ?? []) delete inherited[key];
-  return { ...inherited, ...env };
-}
-
 function canonicalNearest(path: string): string {
   const abs = resolve(path);
   const tail: string[] = [];
@@ -908,53 +899,16 @@ function canonicalizeParentPreservingLeaf(path: string): string {
 }
 
 /**
- * Resolve Qoder CLI's `settings.json` path from the effective child environment:
- * `<QODER_CONFIG_DIR>/settings.json` when `QODER_CONFIG_DIR` is non-blank,
- * otherwise `<HOME>/.qoder/settings.json`.
+ * Resolve Qoder CLI's `settings.json` path from the supplied effective child
+ * environment: `<QODER_CONFIG_DIR>/settings.json` when `QODER_CONFIG_DIR` is
+ * non-blank, otherwise `<HOME>/.qoder/settings.json`.
  *
- * Canonicalizes only the parent of `<QODER_CONFIG_DIR>` so symlinked `$HOME`
- * hosts resolve consistently without dereferencing a symlinked config dir leaf.
+ * Reads strictly from `env` (never resurrecting keys stripped from `process.env`
+ * by `envPolicy` or `envUnset`), rejects relative paths, and canonicalizes only
+ * the parent of `<QODER_CONFIG_DIR>` so symlinked `$HOME` hosts resolve
+ * consistently without dereferencing a symlinked config dir leaf.
  */
-export function resolveQoderGatewayConfigPath(
-  env?: NodeJS.ProcessEnv,
-  envUnset?: readonly string[],
-): string {
-  const nativeEnv = effectiveEnvForGateway(env, envUnset);
-  const home = nativeEnv.HOME?.trim() || nativeEnv.USERPROFILE?.trim() || homedir();
-  const configured = nativeEnv.QODER_CONFIG_DIR?.trim();
-  const dir = configured
-    ? configured === '~'
-      ? home
-      : configured.startsWith('~/')
-        ? resolve(home, configured.slice(2))
-        : resolve(configured)
-    : join(home, '.qoder');
-  return join(canonicalizeParentPreservingLeaf(dir), 'settings.json');
-}
-
-/**
- * Ensure the Botmux MCP Gateway entry in Qoder CLI's resolved `settings.json`
- * (supporting both default `~/.qoder/settings.json` and isolated
- * `<QODER_CONFIG_DIR>/settings.json` or relocated `HOME`), guarded by a file lock.
- */
-export function ensureQoderConfigGatewayEntry(
-  adapter: Pick<CliAdapter, 'id' | 'mcpGateway'>,
-  env?: NodeJS.ProcessEnv,
-  envUnset?: readonly string[],
-  entry: GatewayEntry = defaultGatewayEntry(),
-): GatewayEntryReport | undefined {
-  const spec = adapter.mcpGateway;
-  if (!spec || spec.format !== 'qoder-json') return undefined;
-  const targetPath = (env !== undefined || envUnset !== undefined)
-    ? resolveQoderGatewayConfigPath(env, envUnset)
-    : configPath(spec);
-  return ensureGatewayEntry(
-    { id: adapter.id, mcpGateway: { ...spec, configPath: targetPath } },
-    entry,
-  );
-}
-
-function resolveQoderGatewayConfigPathForEnv(env: NodeJS.ProcessEnv): string | undefined {
+export function resolveQoderGatewayConfigPathForEnv(env: NodeJS.ProcessEnv): string | undefined {
   // Mirror qoderConfigDir + ensureAtomcodeGatewayForEnv: read strictly from the
   // supplied effective env (never resurrecting keys stripped from process.env by
   // envPolicy or envUnset) and never write to relative paths.
