@@ -23424,6 +23424,49 @@ interface BotsInviteTurn {
 }
 
 /**
+ * Bridge the one-shot scheduled-task window for this command. A one-shot task
+ * is marked `enabled:false / disabledReason:'once_completed'` as soon as its
+ * model turn is dispatched, while that exact turn is still running; the strict
+ * provenance resolver then reports `task_disabled`. Mirror the schedule path in
+ * detectAuthenticatedCurrentSession: only the owning daemon's exact-turn liveness
+ * proof (`/api/current-actor` with expectedScheduledTurnId) may restore
+ * provenance for the marker's turn. Manual-disabled / historical turns and any
+ * proof failure return null so the caller fails closed with the original error.
+ */
+async function proveLiveScheduledTurn(
+  dataDir: string,
+  envSessionId?: string,
+): Promise<{ sessionId: string; turnId: string; callerOpenId: string; larkAppId: string } | null> {
+  try {
+    const marker = findLiveAncestorSessionContext(dataDir, process.ppid, envSessionId);
+    const scheduledSession = marker?.sessionId ? loadSessions().get(marker.sessionId) : undefined;
+    if (!marker?.turnId || !scheduledSession?.larkAppId) return null;
+    const daemonPort = (() => {
+      try {
+        return findDaemon(scheduledSession.larkAppId)?.ipcPort
+          ?? resolveDaemonIpcPort(undefined, process.env.BOTMUX_DAEMON_IPC_PORT);
+      } catch {
+        return resolveDaemonIpcPort(undefined, process.env.BOTMUX_DAEMON_IPC_PORT);
+      }
+    })();
+    if (!daemonPort) return null;
+    const { resolveCurrentActor } = await import('./cli/current-actor.js');
+    await resolveCurrentActor({
+      ipcPort: daemonPort,
+      sessionId: marker.sessionId,
+      expectedScheduledTurnId: marker.turnId,
+    });
+    return resolveCurrentTurnProvenance({
+      dataDir,
+      envSessionId,
+      isScheduledTurnLive: turnId => turnId === marker.turnId,
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The verified caller of THIS turn and the session it runs in. Unlike
  * detectAuthenticatedCurrentSession (schedule ownership), it does not require
  * caller === session owner: in a group the session owner can be whoever spoke
@@ -23438,16 +23481,29 @@ async function authenticateBotsInviteTurn(): Promise<BotsInviteTurn | null> {
   try {
     provenance = resolveCurrentTurnProvenance({ dataDir, envSessionId: process.env.BOTMUX_SESSION_ID });
   } catch (hostError) {
-    // Linux bwrap hides host ancestry; exchange this turn's managed-origin
-    // capability for the daemon's proof instead.
-    attested = await attestCurrentManagedOrigin(dataDir);
-    if (!attested?.callerOpenId || !attested.larkAppId) throw hostError;
-    provenance = {
-      sessionId: attested.sessionId,
-      turnId: attested.turnId,
-      callerOpenId: attested.callerOpenId,
-      larkAppId: attested.larkAppId,
-    };
+    // Auto-completed one-shot scheduled tasks are disabled while their turn is
+    // still running; bridge via the daemon's exact-turn liveness proof before
+    // falling back to the managed-origin (bwrap) attestation.
+    if (hostError instanceof CurrentTurnProvenanceError
+      && hostError.scheduledTurnAuthError === 'task_disabled') {
+      const live = await proveLiveScheduledTurn(dataDir, process.env.BOTMUX_SESSION_ID);
+      if (live) {
+        provenance = live;
+      } else {
+        throw hostError;
+      }
+    } else {
+      // Linux bwrap hides host ancestry; exchange this turn's managed-origin
+      // capability for the daemon's proof instead.
+      attested = await attestCurrentManagedOrigin(dataDir);
+      if (!attested?.callerOpenId || !attested.larkAppId) throw hostError;
+      provenance = {
+        sessionId: attested.sessionId,
+        turnId: attested.turnId,
+        callerOpenId: attested.callerOpenId,
+        larkAppId: attested.larkAppId,
+      };
+    }
   }
   if (!provenance) {
     attested = await attestCurrentManagedOrigin(dataDir).catch(() => undefined);
@@ -23596,10 +23652,19 @@ async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; js
     proxyAppId = proxy!.larkAppId;
   }
 
-  const { resolveInviteBotRefs, runLocalInvite, localInviteJsonStatus } = await import('./cli/bots-invite-local.js');
+  const { resolveInviteBotRefs, runLocalInvite, localInviteJsonStatus, isLarkAppIdRef } = await import('./cli/bots-invite-local.js');
   const { readBotsInfoEntries } = await import('./im/lark/invite-command.js');
-  const { fetchTeamBotDirectory, hasAnyTeamDirectorySource } = await import('./services/team-bot-directory.js');
-  const teamDirectory = hasAnyTeamDirectorySource(dataDir) ? await fetchTeamBotDirectory(dataDir) : [];
+  const { fetchTeamBotDirectoryWithStatus } = await import('./services/team-bot-directory.js');
+  const directoryStatus = await fetchTeamBotDirectoryWithStatus(dataDir);
+  const teamDirectory = directoryStatus.entries;
+  // A failed remote hub makes the merged roster incomplete: a name that looks
+  // unique locally could be a same-named bot on the unreachable hub. Refuse
+  // NAME-based writes while any remote source failed; explicit cli_ appIds are
+  // exact-matched against the available roster (missing → invalid, fail-closed).
+  // With no remote source configured there are no failures and local names work.
+  if (directoryStatus.remoteFailures.length > 0 && mode.botRefs.some(ref => !isLarkAppIdRef(ref))) {
+    fail(`团队/联邦名册有 ${directoryStatus.remoteFailures.length} 个远端来源获取失败（${directoryStatus.remoteFailures.join('、')}），名册不完整时按名字解析可能把跨机同名 bot 误判为本机 bot。\n请稍后重试，或直接用 larkAppId（cli_…）指定目标。`);
+  }
   const resolved = resolveInviteBotRefs(mode.botRefs, {
     localConfigs: configs.map(c => ({ larkAppId: c.larkAppId, cliId: c.cliId })),
     localBotInfo: readBotsInfoEntries().filter(b => !apiOnlyIds.has(b.larkAppId)),
@@ -23625,6 +23690,11 @@ async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; js
     chatMode: getChatModeStrict,
     isHallChat: id => isPlatformHallChat(dataDir, id),
     botAppIdsInChat: async (proxy, id) => new Set(
+      (await listChatBotMembers(proxy, id)).map(m => m.larkAppId).filter((x): x is string => !!x),
+    ),
+    // Post-write read-back with the pure function's one-retry delay; reconciles
+    // ACK-ok-but-absent targets into failures instead of reporting false added.
+    readBackPresent: async (proxy, id) => new Set(
       (await listChatBotMembers(proxy, id)).map(m => m.larkAppId).filter((x): x is string => !!x),
     ),
     addBots: addBotToChat,

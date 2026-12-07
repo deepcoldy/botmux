@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { SESSION_TURN_MARKER_ENV_KEYS } from '../src/utils/child-env.js';
 import {
   findBotsInviteSessionContextLeak,
+  isLarkAppIdRef,
   localInviteJsonStatus,
   parseBotsInviteMode,
   resolveInviteBotRefs,
@@ -66,6 +67,18 @@ describe('findBotsInviteSessionContextLeak', () => {
   it('returns empty for a clean host terminal and ignores blank values', () => {
     expect(findBotsInviteSessionContextLeak({ PATH: '/usr/bin:/bin', HOME: '/home/ops' })).toEqual([]);
     expect(findBotsInviteSessionContextLeak({ BOTMUX_SESSION_ID: '   ', __OWNER_OPEN_ID: '' })).toEqual([]);
+  });
+});
+
+describe('isLarkAppIdRef', () => {
+  it('recognises cli_ app ids (including test-shaped ids) but not display names', () => {
+    expect(isLarkAppIdRef('cli_a96331feca385cdd')).toBe(true);
+    expect(isLarkAppIdRef('cli_local_nova')).toBe(true);
+    expect(isLarkAppIdRef('  cli_remote_e  ')).toBe(true);
+    expect(isLarkAppIdRef('Nova')).toBe(false);
+    expect(isLarkAppIdRef('Codex 远程')).toBe(false);
+    expect(isLarkAppIdRef('cli')).toBe(false);
+    expect(isLarkAppIdRef('')).toBe(false);
   });
 });
 
@@ -203,5 +216,75 @@ describe('runLocalInvite', () => {
       added: ['cli_a', 'cli_b', 'cli_d', 'cli_e', 'cli_f'],
       already: [],
     });
+  });
+});
+
+describe('runLocalInvite post-add read-back', () => {
+  const t = (id: string): InviteTarget => ({ larkAppId: id, botName: id, source: 'local' });
+  const immediateDelay = vi.fn(async () => {});
+  const deps = (over: Partial<LocalInviteDeps> = {}): LocalInviteDeps => ({
+    chatMode: vi.fn(async () => 'group' as const),
+    isHallChat: vi.fn(() => false),
+    botAppIdsInChat: vi.fn(async () => new Set<string>()),
+    addBots: vi.fn(async (_p: string, _c: string, ids: string[]) => ids.map(id => ({ id, ok: true }))),
+    ...over,
+  });
+
+  it('downgrades ACK-ok but absent-after-readback targets to failures (two reads)', async () => {
+    const readBackPresent = vi.fn(async () => new Set<string>());
+    const warn = vi.fn();
+    const r = await runLocalInvite(
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_missing')] },
+      deps({ readBackPresent, readBackDelay: immediateDelay, warn }),
+    );
+    expect(readBackPresent).toHaveBeenCalledTimes(2);
+    expect(immediateDelay).toHaveBeenCalledTimes(1);
+    if (!('added' in r)) throw new Error('unexpected refusal');
+    expect(r.ok).toBe(false);
+    expect(r.added).toEqual([]);
+    expect(r.failed).toHaveLength(1);
+    expect(r.failed[0].target.larkAppId).toBe('cli_missing');
+    expect(r.failed[0].error).toContain('回读');
+    expect(localInviteJsonStatus(r).invalidBotIds).toEqual(['cli_missing']);
+  });
+
+  it('keeps ACK-ok targets as added when the post-read confirms membership', async () => {
+    const readBackPresent = vi.fn(async () => new Set(['cli_a']));
+    const r = await runLocalInvite(
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_a')] },
+      deps({ readBackPresent, readBackDelay: immediateDelay }),
+    );
+    expect(readBackPresent).toHaveBeenCalledTimes(1);
+    if (!('added' in r)) throw new Error('unexpected refusal');
+    expect(r.ok).toBe(true);
+    expect(r.added.map(x => x.larkAppId)).toEqual(['cli_a']);
+    expect(r.failed).toEqual([]);
+  });
+
+  it('retries once for visibility lag and keeps the target when the second read sees it', async () => {
+    const readBackPresent = vi.fn()
+      .mockResolvedValueOnce(new Set<string>())
+      .mockResolvedValueOnce(new Set(['cli_a']));
+    const r = await runLocalInvite(
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_a')] },
+      deps({ readBackPresent, readBackDelay: immediateDelay }),
+    );
+    expect(readBackPresent).toHaveBeenCalledTimes(2);
+    if (!('added' in r)) throw new Error('unexpected refusal');
+    expect(r.ok).toBe(true);
+    expect(r.added.map(x => x.larkAppId)).toEqual(['cli_a']);
+  });
+
+  it('warns and retains ACK results when the read-back itself throws', async () => {
+    const readBackPresent = vi.fn(async () => { throw new Error('membership API 500'); });
+    const warn = vi.fn();
+    const r = await runLocalInvite(
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_a')] },
+      deps({ readBackPresent, readBackDelay: immediateDelay, warn }),
+    );
+    expect(warn).toHaveBeenCalled();
+    if (!('added' in r)) throw new Error('unexpected refusal');
+    expect(r.ok).toBe(true);
+    expect(r.added.map(x => x.larkAppId)).toEqual(['cli_a']);
   });
 });

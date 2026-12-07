@@ -19,8 +19,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createServer, type Server } from 'node:http';
 import { describe, expect, it } from 'vitest';
-import { spawnSyncTsScript } from './helpers/ts-runner.js';
+import { spawnSyncTsScript, spawnTsScript } from './helpers/ts-runner.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { readProcessStartIdentity } from '../src/core/session-marker.js';
 
@@ -105,6 +106,119 @@ function runInvite(f: Fixture, envExtra: Record<string, string>, args: string[])
   });
   return { code: r.status, out: `${r.stdout ?? ''}${r.stderr ?? ''}` };
 }
+
+/** Async spawn so an in-test fake daemon HTTP server can answer while the CLI runs. */
+function runInviteAsync(
+  f: Fixture,
+  envExtra: Record<string, string>,
+  args: string[],
+): Promise<{ code: number | null; out: string }> {
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH ?? '',
+    HOME: f.root,
+    SESSION_DATA_DIR: f.dataDir,
+    NO_COLOR: '1',
+    ...envExtra,
+  };
+  const child = spawnTsScript(cli, ['bots', 'invite', ...args], {
+    cwd: repoRoot,
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let out = '';
+  child.stdout?.on('data', d => { out += d; });
+  child.stderr?.on('data', d => { out += d; });
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* exited */ }
+      reject(new Error('invite CLI timed out'));
+    }, 170_000);
+    child.on('error', err => { clearTimeout(timer); reject(err); });
+    child.on('close', code => { clearTimeout(timer); resolve({ code, out }); });
+  });
+}
+
+/** Start a minimal fake daemon answering POST /api/current-actor with a valid doc. */
+async function startFakeActorDaemon(): Promise<{ server: Server; port: number; seenTurns: string[] }> {
+  const seenTurns: string[] = [];
+  const server = createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/api/current-actor') {
+      let body = '';
+      req.on('data', c => { body += c; });
+      req.on('end', () => {
+        let expected = '';
+        try { expected = JSON.parse(body).expectedScheduledTurnId ?? ''; } catch { /* ignore */ }
+        seenTurns.push(expected);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          schema: 'botmux.current-actor.v2',
+          status: 'verified',
+          actor: { email: 'owner@example.com' },
+          chatId: CHAT,
+          turnId: expected || 'om_actor_turn',
+        }));
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end('{}');
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  return { server, port, seenTurns };
+}
+
+function closeServer(server: Server): Promise<void> {
+  return new Promise(resolve => server.close(() => resolve()));
+}
+
+/** Seed a scheduled-turn marker + active session + per-bot schedules.json + registry. */
+function seedScheduledTurn(f: Fixture, task: Record<string, unknown>, turnId: string, ownerOpenId = 'ou_owner'): void {
+  seedPersistedSessionRows(f.dataDir, APP, {
+    [SID]: {
+      sessionId: SID,
+      status: 'active',
+      larkAppId: APP,
+      chatId: CHAT,
+      rootMessageId: 'om_root',
+      scope: 'chat',
+      chatType: 'group',
+      workingDir: f.root,
+      cliId: 'claude-code',
+      quoteTargetId: turnId,
+      lastCallerOpenId: ownerOpenId,
+    },
+  });
+  const procStart = readProcessStartIdentity(process.pid);
+  if (!procStart) throw new Error('cannot read test process start identity');
+  writeFileSync(
+    join(f.dataDir, '.botmux-cli-pids', String(process.pid)),
+    JSON.stringify({ sessionId: SID, turnId, procStart }),
+    { mode: 0o600 },
+  );
+  const botsDir = join(f.root, '.botmux', 'bots', APP);
+  mkdirSync(botsDir, { recursive: true });
+  writeFileSync(join(botsDir, 'schedules.json'), JSON.stringify({ [String(task.id)]: task }));
+  writeRegistry(f, [ownerOpenId]);
+}
+
+const baseScheduledTask = (over: Record<string, unknown>): Record<string, unknown> => ({
+  name: 'review-task',
+  prompt: 'do the thing',
+  workingDir: '/tmp',
+  chatId: CHAT,
+  larkAppId: APP,
+  scope: 'chat',
+  executionPosition: 'new-topic',
+  deliver: 'origin',
+  createdAt: '2026-01-01T00:00:00.000Z',
+  ownerOpenId: 'ou_owner',
+  ...over,
+});
 
 const INVITE_ARGS = ['--chat', CHAT, '--bot', 'cli_target'];
 
@@ -210,4 +324,116 @@ describe('bots invite --bot authorization glue (real CLI)', () => {
       rmSync(f2.root, { recursive: true, force: true });
     }
   }, 180_000);
+});
+
+describe('bots invite --bot scheduled-turn exact-live authorization (R4 P2-1)', () => {
+  const scheduleTurnId = (taskId: string) => `schedule:${taskId}:11111111-2222-4333-8444-555555555555`;
+
+  it('allows an enabled scheduled task turn through to roster resolution', async () => {
+    const f = makeFixture();
+    try {
+      const tid = 'a1b2c3d4';
+      seedScheduledTurn(f, baseScheduledTask({
+        id: tid,
+        schedule: '0 12 * * *',
+        parsed: { kind: 'cron', expr: '0 12 * * *', display: 'daily' },
+        enabled: true,
+        nextRunAt: '2030-01-01T04:00:00.000Z',
+      }), scheduleTurnId(tid));
+      const r = await runInviteAsync(f, { BOTMUX_LARK_APP_ID: APP }, INVITE_ARGS);
+      expect(r.code, r.out).toBe(1);
+      expect(r.out).toContain('无法解析的 --bot 引用');
+      expect(r.out).not.toContain('定时任务已被禁用');
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }, 240_000);
+
+  it('bridges an auto-completed one-shot whose exact turn is still live via the daemon actor proof', async () => {
+    const f = makeFixture();
+    const daemon = await startFakeActorDaemon();
+    try {
+      const tid = 'b2c3d4e5';
+      const turnId = scheduleTurnId(tid);
+      seedScheduledTurn(f, baseScheduledTask({
+        id: tid,
+        schedule: 'once',
+        parsed: { kind: 'once' },
+        enabled: false,
+        disabledReason: 'once_completed',
+      }), turnId);
+      const r = await runInviteAsync(f, { BOTMUX_LARK_APP_ID: APP, BOTMUX_DAEMON_IPC_PORT: String(daemon.port) }, INVITE_ARGS);
+      expect(r.code, r.out).toBe(1);
+      expect(r.out).toContain('无法解析的 --bot 引用');
+      expect(r.out).not.toContain('定时任务已被禁用');
+      expect(daemon.seenTurns).toContain(turnId);
+    } finally {
+      await closeServer(daemon.server);
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }, 240_000);
+
+  it('rejects a manually disabled scheduled task even when the actor daemon answers', async () => {
+    const f = makeFixture();
+    const daemon = await startFakeActorDaemon();
+    try {
+      const tid = 'c3d4e5f6';
+      const turnId = scheduleTurnId(tid);
+      seedScheduledTurn(f, baseScheduledTask({
+        id: tid,
+        schedule: '0 12 * * *',
+        parsed: { kind: 'cron', expr: '0 12 * * *', display: 'daily' },
+        enabled: false,
+        disabledReason: 'manual',
+        disabledReasonAt: '2026-01-02T00:00:00.000Z',
+      }), turnId);
+      const r = await runInviteAsync(f, { BOTMUX_LARK_APP_ID: APP, BOTMUX_DAEMON_IPC_PORT: String(daemon.port) }, INVITE_ARGS);
+      expect(r.code, r.out).toBe(1);
+      expect(r.out).toContain('定时任务已被禁用');
+      expect(r.out).not.toContain('无法解析的 --bot 引用');
+    } finally {
+      await closeServer(daemon.server);
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }, 240_000);
+});
+
+describe('bots invite --bot incomplete remote roster gate (R4 P2-2)', () => {
+  it('refuses name refs when a configured hub source fails, but allows explicit appId refs', () => {
+    const f = makeFixture();
+    try {
+      // One membership pointing at a closed local port: roster fetch fails fast.
+      writeFileSync(join(f.dataDir, 'federation-memberships.json'), JSON.stringify({
+        'http://127.0.0.1:1::t1': {
+          hubUrl: 'http://127.0.0.1:1', teamId: 't1', teamName: 'dead-hub',
+          syncToken: 'tok', deploymentId: 'd1', joinedAt: 1,
+        },
+      }));
+      // Session bot (operator allowlist) + a local same-name candidate.
+      writeFileSync(join(f.root, '.botmux', 'bots.json'), JSON.stringify([
+        { larkAppId: APP, cliId: 'claude-code', larkAppSecret: 'test-secret', allowedUsers: ['ou_owner'] },
+        { larkAppId: 'cli_local_nova', cliId: 'claude-code', larkAppSecret: 'test-secret', allowedUsers: [] },
+      ]));
+      // bots-info gives the local candidate its display name 'Nova' (names live
+      // in bots-info.json, not bots.json), so without the gate the name would
+      // silently resolve to the local app despite the failed remote hub.
+      writeFileSync(join(f.dataDir, 'bots-info.json'), JSON.stringify([
+        { larkAppId: 'cli_local_nova', botName: 'Nova' },
+      ]));
+      seedMarkerTurn(f, 'ou_owner');
+
+      const byName = runInvite(f, { BOTMUX_LARK_APP_ID: APP }, ['--chat', CHAT, '--bot', 'Nova']);
+      expect(byName.code, byName.out).toBe(1);
+      expect(byName.out).toContain('名册有 1 个远端来源获取失败');
+      expect(byName.out).toContain('http://127.0.0.1:1');
+      expect(byName.out).not.toContain('无法解析的 --bot 引用');
+
+      const byAppId = runInvite(f, { BOTMUX_LARK_APP_ID: APP }, ['--chat', CHAT, '--bot', 'cli_unknown_remote']);
+      expect(byAppId.code, byAppId.out).toBe(1);
+      expect(byAppId.out).toContain('无法解析的 --bot 引用');
+      expect(byAppId.out).not.toContain('名册有');
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }, 240_000);
 });

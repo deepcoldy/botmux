@@ -78,13 +78,25 @@ export function readLocalTeamBotDirectory(dataDir: string): TeamBotMatch[] {
   return dedupeByAppId(out);
 }
 
-/** 远端源：本机作为 spoke 加入的每个 hub，拉 /api/federation/roster。单 hub 失败不拖垮整体。 */
-export async function fetchRemoteHubBotDirectory(
+/** Result of a remote-hub roster fetch: entries plus the hub URLs that could
+ *  not be read. Read-only/display callers may ignore `failedHubs`; a write
+ *  path that resolves NAMES against this directory must treat a failed source
+ *  as an incomplete roster (a same-named bot on the missing hub could otherwise
+ *  be silently resolved to the local app). */
+export interface RemoteHubDirectoryResult {
+  entries: TeamBotMatch[];
+  failedHubs: string[];
+}
+
+/** 远端源：本机作为 spoke 加入的每个 hub，拉 /api/federation/roster。单 hub 失败不拖垮整体，
+ *  但失败的 hub 会记入 `failedHubs`，供按名字执行写入的调用方 fail-closed。 */
+export async function fetchRemoteHubBotDirectoryWithStatus(
   dataDir: string,
   opts: { fetcher?: Fetcher; timeoutMs?: number } = {},
-): Promise<TeamBotMatch[]> {
+): Promise<RemoteHubDirectoryResult> {
   const fetcher: Fetcher = opts.fetcher ?? (fetch as unknown as Fetcher);
   const out: TeamBotMatch[] = [];
+  const failedHubs: string[] = [];
 
   for (const m of listMemberships(dataDir)) {
     try {
@@ -95,6 +107,7 @@ export async function fetchRemoteHubBotDirectory(
       const j = await r.json().catch(() => ({} as any));
       if (!r.ok || j?.ok !== true || !Array.isArray(j?.bots)) {
         logger.warn(`[team-bot-directory] hub roster from ${m.hubUrl} failed: status=${r.status} err=${j?.error ?? 'no bots'}`);
+        failedHubs.push(m.hubUrl);
         continue;
       }
       for (const b of j.bots) {
@@ -108,10 +121,19 @@ export async function fetchRemoteHubBotDirectory(
       }
     } catch (e: any) {
       logger.warn(`[team-bot-directory] hub roster from ${m.hubUrl} errored: ${e?.message ?? e}`);
+      failedHubs.push(m.hubUrl);
     }
   }
 
-  return dedupeByAppId(out);
+  return { entries: dedupeByAppId(out), failedHubs };
+}
+
+/** 远端目录条目（忽略失败来源；只读/展示路径用）。 */
+export async function fetchRemoteHubBotDirectory(
+  dataDir: string,
+  opts: { fetcher?: Fetcher; timeoutMs?: number } = {},
+): Promise<TeamBotMatch[]> {
+  return (await fetchRemoteHubBotDirectoryWithStatus(dataDir, opts)).entries;
 }
 
 /** 是否有任何团队名册源可读（没有时 /invite 直接走 unresolved，不花 HTTP）。 */
@@ -121,15 +143,24 @@ export function hasAnyTeamDirectorySource(dataDir: string): boolean {
     || listMemberships(dataDir).length > 0;
 }
 
+/** 三源合并目录 + 远端失败来源。按 appId 去重，保留先出现的来源标签。 */
+export async function fetchTeamBotDirectoryWithStatus(
+  dataDir: string,
+  opts: { fetcher?: Fetcher; timeoutMs?: number } = {},
+): Promise<{ entries: TeamBotMatch[]; remoteFailures: string[] }> {
+  const remote = await fetchRemoteHubBotDirectoryWithStatus(dataDir, opts);
+  return {
+    entries: dedupeByAppId([...readLocalTeamBotDirectory(dataDir), ...remote.entries]),
+    remoteFailures: remote.failedHubs,
+  };
+}
+
 /** 三源合并的完整目录：本地两源 + 每个 membership hub。按 appId 去重，保留先出现的来源标签。 */
 export async function fetchTeamBotDirectory(
   dataDir: string,
   opts: { fetcher?: Fetcher; timeoutMs?: number } = {},
 ): Promise<TeamBotMatch[]> {
-  return dedupeByAppId([
-    ...readLocalTeamBotDirectory(dataDir),
-    ...await fetchRemoteHubBotDirectory(dataDir, opts),
-  ]);
+  return (await fetchTeamBotDirectoryWithStatus(dataDir, opts)).entries;
 }
 
 function dedupeByAppId(list: TeamBotMatch[]): TeamBotMatch[] {

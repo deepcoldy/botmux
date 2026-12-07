@@ -81,6 +81,16 @@ export function findBotsInviteSessionContextLeak(
   return SESSION_TURN_MARKER_ENV_KEYS.filter(key => env[key]?.trim());
 }
 
+/** Lark app ids look like `cli_` + an alphanumeric/underscore/dash body.
+ *  A `--bot` ref in this shape is an explicit appId (exact match, safe against
+ *  an incomplete name roster); anything else is a display name whose resolution
+ *  depends on the roster being complete. */
+const LARK_APP_ID_REF_RE = /^cli_[A-Za-z0-9][A-Za-z0-9_-]{3,}$/;
+
+export function isLarkAppIdRef(ref: string): boolean {
+  return LARK_APP_ID_REF_RE.test(ref.trim());
+}
+
 /** Platform mode stays the default; `--bot` selects the local/federation mode. */
 export function parseBotsInviteMode(rest: readonly string[]): BotsInviteMode {
   if (!hasFlag(rest, '--bot')) return { kind: 'platform' };
@@ -194,6 +204,14 @@ export interface LocalInviteDeps {
   botAppIdsInChat(proxyAppId: string, chatId: string): Promise<Set<string>>;
   addBots(proxyAppId: string, chatId: string, appIds: string[]): Promise<Array<{ id: string; ok: boolean; error?: string }>>;
   warn?(message: string): void;
+  /** Post-write membership read for ACK verification. Feishu can answer code 0
+   *  with empty invalid lists while the bot never joined (see getChatBotCount
+   *  in services/groups-store). When omitted, no read-back reconciliation runs
+   *  (pure unit convenience); the production CLI always supplies it. */
+  readBackPresent?(proxyAppId: string, chatId: string): Promise<Set<string>>;
+  /** Delay between read-back attempts so brief membership visibility lag is not
+   *  reported as a definite failure. Tests inject an immediate resolve. */
+  readBackDelay?(ms: number): Promise<void>;
 }
 
 export type LocalInviteResult =
@@ -208,6 +226,10 @@ export type LocalInviteResult =
 
 /** Feishu's chatMembers.create rejects id lists above ~5 (see group-creator). */
 export const LOCAL_INVITE_BATCH_SIZE = 5;
+
+/** Delay between the two post-add membership reads, to ride out brief member
+ *  visibility lag before declaring a definite shortfall. */
+export const LOCAL_INVITE_READBACK_DELAY_MS = 1_200;
 
 export async function runLocalInvite(
   input: { proxyAppId: string; chatId: string; targets: readonly InviteTarget[] },
@@ -250,6 +272,42 @@ export async function runLocalInvite(
     for (const id of batch) {
       const hit = r.find(x => x.id === id);
       results.set(id, hit ? { ok: hit.ok, error: hit.error } : { ok: false, error: 'no result' });
+    }
+  }
+
+  // Post-write read-back: an add ACK (code 0, empty invalid list) is not proof
+  // of membership — Feishu has returned success while the bot never appeared
+  // (documented in services/groups-store.ts getChatBotCount; create-group does
+  // the same reconciliation). Re-read membership once after a short delay for
+  // visibility lag, then downgrade ACK-ok-but-absent targets to failures so the
+  // CLI never reports them as confirmed `added`/`ok:true`. A failed read-back
+  // only warns (cannot invent a shortfall), matching create-group semantics.
+  if (deps.readBackPresent && toAdd.length > 0) {
+    const delay = deps.readBackDelay
+      ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
+    let present: Set<string> | null = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        present = await deps.readBackPresent(proxyAppId, chatId);
+      } catch (err) {
+        deps.warn?.(`写后成员回读失败，未能确认 bot 是否真正入群：${err instanceof Error ? err.message : String(err)}`);
+        present = null;
+        break;
+      }
+      const ackedMissing = toAdd.some(t => results.get(t.larkAppId)?.ok && !present!.has(t.larkAppId));
+      if (!ackedMissing) break;
+      if (attempt === 0) await delay(LOCAL_INVITE_READBACK_DELAY_MS);
+    }
+    if (present) {
+      for (const t of toAdd) {
+        const r = results.get(t.larkAppId);
+        if (r?.ok && !present.has(t.larkAppId)) {
+          results.set(t.larkAppId, {
+            ok: false,
+            error: '飞书已受理添加但写后回读未见该 bot 入群（可能有成员可见延迟，或群设置/群主审批拦截）；请核对群成员后重试',
+          });
+        }
+      }
     }
   }
 
