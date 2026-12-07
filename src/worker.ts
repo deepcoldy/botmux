@@ -628,6 +628,7 @@ import { doubaoTrajectoryPathForSession, doubaoLiveUser } from './services/douba
 import { commitDoubaoExportMode, doubaoExportOwnsTerminals, DoubaoExportRecovery, exportDoubaoSession, type DoubaoRecoveryView } from './services/doubao-export-recovery.js';
 import { currentHermesStateOffset, drainHermesStateDb, resolveHermesStateDbPath, restoreFilteredHermesUserEvents } from './services/hermes-transcript.js';
 import { filterHermesEventsForBotmuxSession } from './services/hermes-session-filter.js';
+import { currentOpenCode2Offset, drainOpenCode2Session, openCode2TranscriptSource, type OpenCode2TranscriptSource } from './services/opencode2-transcript.js';
 import { currentMtrSessionOffset, drainMtrSession, findLatestMtrSessionByDirectory, findMtrSessionById, type MtrTranscriptSource } from './services/mtr-transcript.js';
 import type { OmpTranscriptState } from './services/omp-transcript.js';
 import {
@@ -637,6 +638,7 @@ import {
 import { resolveFileBridgePath } from './services/file-bridge-path.js';
 import {
   STRUCTURED_BRIDGE_ALWAYS_CLI_IDS,
+  STRUCTURED_BRIDGE_SPAWN_ONLY_CLI_IDS,
   STRUCTURED_BRIDGE_ZERO_PROMPT_CLI_IDS,
   isStructuredBridgeAdoptIdleCli,
   isStructuredBridgeAdoptInputCli,
@@ -739,6 +741,7 @@ import {
   resolveRenderDimensions,
 } from './utils/render-dimensions.js';
 import { bridgeSpecFor, createCliAdapterSync, locateOnPath, resolveCommandEntry, resolveCommandReal, resolveEffectiveCliId } from './adapters/cli/registry.js';
+import { resolveOpenCode2ResumeSessionId } from './adapters/cli/opencode2.js';
 import { parsePiInstallUpdatedNotice, readPiInstallVersion } from './adapters/cli/pi.js';
 import { appendCursorInputMarker, applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, CURSOR_FOLLOW_UPS_PANEL, cursorOpeningBridgeMarkInput, cursorStopLeftParkedFollowUp, prepareCursorManagedWrite } from './adapters/cli/cursor.js';
 import { cliAdapterBindsOwnershipPid } from './adapters/cli/ownership-pid.js';
@@ -16925,6 +16928,8 @@ let hermesBridgeSourceSessionId: string | undefined;
 let mtrBridgeSource: MtrTranscriptSource | undefined;
 let mtrBridgeOffset = 0;
 let mtrBridgeBaselineDone = false;
+let openCode2BridgeSource: OpenCode2TranscriptSource | undefined;
+let openCode2BridgeOffset = -1;
 /** Codex sessionId we received via writeInput but haven't yet resolved a
  *  rollout file for. The poller keeps retrying — the file appears on
  *  Codex's first user submit, but with some race delay after our submit
@@ -21905,6 +21910,7 @@ function hasStructuredLifecycleBlock(): boolean {
  *  services/structured-bridge-clis.ts 的清单，拼错会编译失败。 */
 type StructuredBridgeCliId =
   | (typeof STRUCTURED_BRIDGE_ALWAYS_CLI_IDS)[number]
+  | (typeof STRUCTURED_BRIDGE_SPAWN_ONLY_CLI_IDS)[number]
   | (typeof STRUCTURED_BRIDGE_ZERO_PROMPT_CLI_IDS)[number];
 
 function structuredBridgeIs(cliId: StructuredBridgeCliId): boolean {
@@ -22531,6 +22537,11 @@ function codexBridgeStartTimer(): void {
   // before late-attach could leave a bare fingerprint at the head forever.
   codexBridgeTimer = setInterval(() => {
     try {
+      if (structuredBridgeIs('opencode2')) {
+        openCode2BridgeIngest();
+        if (isPromptReady) emitReadyCodexTurns();
+        return;
+      }
       if (structuredBridgeIs('hermes')) {
         // Use lastSpawnEffectiveResume (written by spawnCli AFTER the
         // two-tier fallback), NOT lastInitConfig.resume. Otherwise a
@@ -22853,6 +22864,28 @@ function settleDoubaoExportTurn(turn: CodexPendingTurn, answer: string | undefin
   });
   emitReadyCodexTurns();
   redriveRejectedStructuredReady();
+}
+
+function openCode2BridgeAttach(nativeSessionId: string, baselineExisting = false): void {
+  if (openCode2BridgeSource?.sessionId === nativeSessionId) return;
+  if (openCode2BridgeSource) openCode2BridgeIngest();
+  openCode2BridgeSource = openCode2TranscriptSource(nativeSessionId);
+  openCode2BridgeOffset = baselineExisting ? currentOpenCode2Offset(openCode2BridgeSource) : -1;
+  log(`OpenCode 2 bridge attached: ${nativeSessionId} offset=${openCode2BridgeOffset}`);
+  codexBridgeStartTimer();
+}
+
+function openCode2BridgeIngest(): void {
+  if (!openCode2BridgeSource) return;
+  const result = drainOpenCode2Session(openCode2BridgeSource, openCode2BridgeOffset);
+  openCode2BridgeOffset = result.newOffset;
+  if (result.events.length > 0) lastStructuredBridgeActivityAtMs = Date.now();
+  codexBridgeQueue.ingest(result.events);
+  pruneExpiredStructuredHeadsAndEmit('OpenCode 2 ingest');
+  if (result.events.some(event => event.kind === 'assistant_final')) {
+    emitReadyCodexTurns();
+    idleDetector?.fireIdle();
+  }
 }
 
 function hermesBridgeAttach(mode: 'baseline-existing' | 'fresh-empty'): void {
@@ -24037,6 +24070,16 @@ function codexBridgeNotifyCliSessionId(
   if (lastInitConfig?.cliId === 'cursor' && cursorHcLaunch) return;
   if (structuredBridgeIs('antigravity')) cliSessionId = cliSessionId.toLowerCase();
   if (!codexBridgeFallbackActive()) return;
+  if (structuredBridgeIs('opencode2')) {
+    if (openCode2BridgeSource && openCode2BridgeSource.sessionId !== cliSessionId) {
+      log(`Keeping current OpenCode 2 bridge ${openCode2BridgeSource.sessionId} — ignoring unverified rebind to ${cliSessionId}`);
+      openCode2BridgeIngest();
+      return;
+    }
+    openCode2BridgeAttach(cliSessionId);
+    openCode2BridgeIngest();
+    return;
+  }
   // A reported (proven) id supersedes any not-yet-owned history candidate.
   codexBridgeUnprovenSession = undefined;
   if (codexBridgeRolloutPath) {
@@ -24666,6 +24709,10 @@ function codexBridgeIngest(opts: {
     rpcTurnsAwaitingActivation.keys(),
     opts.hydrationOwnerKey,
   )) return false;
+  if (structuredBridgeIs('opencode2')) {
+    openCode2BridgeIngest();
+    return true;
+  }
   if (structuredBridgeIs('hermes')) {
     hermesBridgeIngest();
     return true;
@@ -26740,6 +26787,8 @@ function stopCodexBridge(): void {
   mtrBridgeSource = undefined;
   mtrBridgeOffset = 0;
   mtrBridgeBaselineDone = false;
+  openCode2BridgeSource = undefined;
+  openCode2BridgeOffset = -1;
   structuredMissingFinalWatchdog?.observe(undefined);
   codexBridgeQueue.clearPending();
   codexBridgeQueue.setLocalTurns(false);
@@ -44983,6 +45032,16 @@ async function spawnCliBody(
     // its result authoritative BEFORE deciding whether this launch is fresh.
     effectiveCliSessionId = resolveTraexResumeSessionId(effectiveAdapterSessionId, effectiveCliSessionId);
   }
+  if (effectiveCliId === 'opencode2' && effectiveResume && !willReattachPersistent && !effectiveCliSessionId) {
+    // 在预检、buildArgs 与 bridge 挂接前锁定同一原生目标；持久 pane 重 attach 不改绑既有身份。
+    const resolved = resolveOpenCode2ResumeSessionId(cfg.sessionId, effectiveCliSessionId);
+    if (resolved) {
+      effectiveCliSessionId = resolved;
+      log(`Resolved OpenCode 2 resume target before spawn: ${resolved}`);
+    }
+    // 候选须先经 tier-1 与真实提交确认。此处不调用 persistCliSessionId：
+    // 它会提前设置 inputDeliveryObservedCliSessionId，并把候选 ID 归入当前 turn。
+  }
   // Claude-family transcripts are scoped by cwd. `/cd` keeps the same Botmux /
   // CLI session id, so mirror the newest native transcript into the new cwd's
   // project directory before the adapter probes or launches `--resume`.
@@ -49910,7 +49969,10 @@ async function spawnCliBody(
     }
   }
   const spawnBridge = bridgeSpecFor(cfg.cliId)?.spawn;
-  if (cfg.cliId === 'hermes') {
+  if (cfg.cliId === 'opencode2' && codexBridgeFallbackActive()) {
+    if (effectiveResume && effectiveCliSessionId) openCode2BridgeAttach(effectiveCliSessionId, true);
+    codexBridgeStartTimer();
+  } else if (cfg.cliId === 'hermes') {
     hermesBridgeAttach(effectiveResume ? 'baseline-existing' : 'fresh-empty');
   } else if (spawnBridge && codexBridgeFallbackActive()) {
     // File-backed CLIs that declare a spawn policy: codex / traex / cursor /
@@ -51460,6 +51522,30 @@ async function spawnCliBody(
     }
     markPromptReady();
   };
+  // Composer 页脚可能分多段绘制，需同时满足首轮静默窗口与当前屏幕就绪，再补充就绪证据。
+  if (cfg.cliId === 'opencode2') {
+    const quietMs = parseTestMsEnv('BOTMUX_TEST_IDLE_QUIESCENCE_MS')
+      ?? cliAdapter?.firstPromptQuiescenceMs
+      ?? 2_000;
+    const probeComposer = (): void => {
+      if (!awaitingFirstPrompt || backend !== firstPromptBackend || cliSpawnGeneration !== firstPromptGeneration) return;
+      if (Date.now() - lastPtyOutputAtMs >= quietMs) {
+        let composerVisible = false;
+        try {
+          composerVisible = cliAdapter?.readyPattern?.test(stripAnsiScreenText(captureBackendScreen(firstPromptBackend))) === true;
+        } catch { /* 屏幕不可读时继续等待。 */ }
+        if (composerVisible && !probeStartupBlocker('OpenCode 2 Composer probe')) {
+          if (idleDetector?.seedReadyEvidence(true)) log('OpenCode 2 Composer verified from backend viewport');
+        }
+      }
+      if (awaitingFirstPrompt && backend === firstPromptBackend && cliSpawnGeneration === firstPromptGeneration) {
+        const timer = setTimeout(probeComposer, 1_000);
+        timer.unref?.();
+      }
+    };
+    const timer = setTimeout(probeComposer, 1_000);
+    timer.unref?.();
+  }
   setTimeout(() => releaseFirstPromptTimeout(FIRST_PROMPT_TIMEOUT_MS, false), FIRST_PROMPT_TIMEOUT_MS);
   scheduleTraexFirstPromptReadiness(firstPromptBackend);
 
