@@ -41,6 +41,7 @@ import { ensureLeadOnlyPluginDir } from '../../skills/lead-only-guard.js';
 import { ensureClaudeWakeMod } from '../../skills/claude-wake-mod.js';
 import { CLAUDE_NATIVE_WAKE_MARKER, supportsClaudeNativeWakeMod } from '../../services/claude-native-wake.js';
 import { decideStartupSwitchConfirm } from '../../utils/claude-switch-confirm.js';
+import { unwrapClaudePastedContent } from '../../utils/prompt-display-strip.js';
 
 /** Resolve cwd to its canonical (symlink-free) absolute path for project-hash
  *  computation. Claude Code itself runs `process.cwd()` which the kernel returns
@@ -504,24 +505,34 @@ const LARK_METADATA_HEADER_RE = /^\[(?:(?:用户引用了消息|User quoted a me
  *  malformed nests of these tag literals (e.g. a literal '<role <sender/>' soup botmux never
  *  emits) are handled on a best-effort basis with no byte-for-byte guarantee; the scanner is
  *  linear (O(N)) even on such pathological input. */
+function stripLarkMetadataHeaders(text: string): string {
+  let current = text.trimStart();
+  for (;;) {
+    const next = current.replace(LARK_METADATA_HEADER_RE, '').trimStart();
+    if (next === current) return current.trim();
+    current = next;
+  }
+}
+
 export function extractMessageContentForFingerprint(content: string): string {
   if (typeof content !== 'string') return '';
+  const unwrappedContent = unwrapClaudePastedContent(content);
 
   // 1. Fast, linear search for <user_message>...</user_message> (avoids regex quadratic backtracking)
   const openTag = '<user_message>';
   const closeTag = '</user_message>';
-  const openIdx = content.indexOf(openTag);
+  const openIdx = unwrappedContent.indexOf(openTag);
   if (openIdx !== -1) {
-    const closeIdx = content.indexOf(closeTag, openIdx + openTag.length);
+    const closeIdx = unwrappedContent.indexOf(closeTag, openIdx + openTag.length);
     if (closeIdx !== -1) {
-      const inner = content.slice(openIdx + openTag.length, closeIdx);
+      const inner = unwrappedContent.slice(openIdx + openTag.length, closeIdx);
       // Unwrap <botmux_task ...>...</botmux_task> wrapper tags (preserving the
       // inner instruction body) so truncated task-envelope turns still produce
       // a submit fingerprint matching the recorded user line.
       const unwrapped = inner
         .replace(/^\s*<botmux_task\b[^>]*>\s*/i, '')
         .replace(/\s*<\/botmux_task>\s*$/i, '');
-      const cleaned = unwrapped.replace(LARK_METADATA_HEADER_RE, '').trim();
+      const cleaned = stripLarkMetadataHeaders(unwrapped);
       if (cleaned.length > 0) return cleaned;
       const rawCleaned = inner.trim();
       if (rawCleaned.length > 0) return rawCleaned;
@@ -531,9 +542,9 @@ export function extractMessageContentForFingerprint(content: string): string {
   // 2. Fallback for hook injection mode or bare transcript mode where <user_message> is omitted.
   //    Walks all known envelope blocks (<summary_memory>, <chat_context_policy>, <chat_context>, etc.),
   //    unwraps <botmux_task> tags (keeping the task body), and strips metadata headers.
-  const stripped = unwrapBotmuxTaskTags(stripBotmuxEnvelopeBlocks(content));
-  const cleaned = stripped.replace(LARK_METADATA_HEADER_RE, '').trim();
-  return cleaned.length > 0 ? cleaned : content.trim();
+  const stripped = unwrapBotmuxTaskTags(stripBotmuxEnvelopeBlocks(unwrappedContent));
+  const cleaned = stripLarkMetadataHeaders(stripped);
+  return cleaned.length > 0 ? cleaned : unwrappedContent.trim();
 }
 
 export function makeSubmitFingerprint(content: string, len = 30): string | undefined {
@@ -1363,10 +1374,12 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
     startupCommandConfirmation: decideStartupSwitchConfirm,
 
     async writeInput(pty, content) {
-      // HERDR advertises an explicit bracketed-paste frame: send the complete
-      // payload once so newlines stay literal rather than depending on per-line
-      // backslash + Enter behavior. Keep the existing JSONL receipt gate below.
-      // Other keyed transports retain their established typing strategy:
+      // Backends with explicit bracketed paste (`TmuxPipeBackend` via explicit
+      // ESC[200~ + `paste-buffer -r` + ESC[201~, and HERDR) send the complete
+      // payload in one frame so embedded newlines and `@mention` lines stay
+      // literal rather than splitting on per-line `\` + Enter. Keep the
+      // existing JSONL receipt gate below and retain the keyed fallback when
+      // a transport omits `sendBracketedPaste`.
       // Type content like a human: literal text via send-keys -l, and each
       // newline replaced by `\` + Enter (Claude Code's documented soft-newline
       // idiom — keeps content in the input box without submitting). The final

@@ -2,7 +2,9 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSyn
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { claudeCommandRecordMarker, createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
+import { claudeCommandRecordMarker, createClaudeCodeAdapter, extractMessageContentForFingerprint } from '../src/adapters/cli/claude-code.js';
+import { normaliseTranscriptFingerprintCandidates } from '../src/services/claude-transcript.js';
+import { sessionTitleInput } from '../src/core/session-title-content.js';
 import type { PtyHandle } from '../src/adapters/cli/types.js';
 
 const tempDirs: string[] = [];
@@ -125,6 +127,37 @@ describe('Claude submission transport acceptance', () => {
     expect(r3?.recheck?.()).toBe(false);
     appendFileSync(p3.claudeJsonlPath!, JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), message: { role: 'user', content: 'ok' } }) + '\n');
     expect(r3?.recheck?.()).toBe(true);
+  });
+
+  it('delivers standalone @Claude dispatch multiline payload in one paste and confirms <pasted_content> receipts', async () => {
+    const dispatchPrompt = [
+      '<role context="team" chat_id="oc_test">Lead</role>',
+      '',
+      '[来自 antigravity 的 @mention]',
+      '@Claude',
+      '',
+      '请按 Skill grounded-review 审查 PR #1585',
+      '背景：',
+      '- 第 1 项\\反斜杠',
+    ].join('\n');
+
+    const pty = handle();
+    pty.sendBracketedPaste = vi.fn(() => true);
+    pty.sendSpecialKeys = vi.fn(() => false);
+    const pending = await submit(pty, dispatchPrompt);
+    expect(pty.sendBracketedPaste).toHaveBeenCalledExactlyOnceWith(dispatchPrompt);
+    expect(pty.sendText).not.toHaveBeenCalled();
+
+    const pastedRecord = `\n\n<pasted_content id="0022">\n${dispatchPrompt}\n</pasted_content id="0022">\n`;
+    appendFileSync(pty.claudeJsonlPath!, JSON.stringify({
+      type: 'user',
+      timestamp: new Date().toISOString(),
+      message: { role: 'user', content: pastedRecord },
+    }) + '\n');
+    expect(pending?.recheck?.()).toBe(true);
+    expect(extractMessageContentForFingerprint(pastedRecord)).toBe(extractMessageContentForFingerprint(dispatchPrompt));
+    expect(normaliseTranscriptFingerprintCandidates(pastedRecord)[0]).toBe(normaliseTranscriptFingerprintCandidates(dispatchPrompt)[0]);
+    expect(sessionTitleInput(pastedRecord, [{ name: 'Claude' }]).text).toBe('请按 Skill grounded-review 审查 PR #1585 背景： - 第 1 项\\反斜杠');
   });
 });
 

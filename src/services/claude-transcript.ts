@@ -23,6 +23,7 @@ import { boundSubjectForTransport, subjectFromInputObject } from './cot-subject.
 // provider-retry-hint 同样零依赖（只用语言内建）。
 import { parseProviderRetryAtMs } from './provider-retry-hint.js';
 import { PROMPT_CACHE_KEEPALIVE_TAG } from './prompt-cache-policy.js';
+import { unwrapClaudePastedContent } from '../utils/prompt-display-strip.js';
 
 /** Read the session identity published by one live Claude Code process. */
 export function readClaudeSessionMeta(
@@ -2736,9 +2737,15 @@ export function normaliseForFingerprint(s: string): string {
  * to N in the second.
  */
 export function normaliseTranscriptFingerprintCandidates(s: string): string[] {
-  const legacy = normaliseForFingerprint(s);
-  const withoutSoftNewlineResidue = normaliseForFingerprint(s.replace(/\\(?=\r?\n)/g, ''));
-  return withoutSoftNewlineResidue === legacy ? [legacy] : [legacy, withoutSoftNewlineResidue];
+  const unwrapped = unwrapClaudePastedContent(s);
+  const legacy = normaliseForFingerprint(unwrapped);
+  const withoutSoftNewlineResidue = normaliseForFingerprint(unwrapped.replace(/\\(?=\r?\n)/g, ''));
+  const candidates = withoutSoftNewlineResidue === legacy ? [legacy] : [legacy, withoutSoftNewlineResidue];
+  if (unwrapped !== s) {
+    const rawLegacy = normaliseForFingerprint(s);
+    if (!candidates.includes(rawLegacy)) candidates.push(rawLegacy);
+  }
+  return candidates;
 }
 
 /**

@@ -175,3 +175,13 @@ export function unwrapBotmuxTaskTags(text: string): string {
     .replace(/<botmux_task\b[^<>]*>/gi, '')
     .replace(/<\/botmux_task>/gi, '');
 }
+
+const CLAUDE_PASTED_CONTENT_WRAPPER_RE = /^\s*<pasted_content\b[^<>]*>\r?\n?([\s\S]*?)\r?\n?<\/pasted_content\b[^<>]*>\s*$/;
+
+/** Unwrap the `<pasted_content id="…">…</pasted_content id="…">` shell that
+ *  Claude Code ≥2.1.33x writes around multi-line bracketed pastes in transcript
+ *  `user` and `queue-operation` records. */
+export function unwrapClaudePastedContent(text: string): string {
+  const match = CLAUDE_PASTED_CONTENT_WRAPPER_RE.exec(text);
+  return match ? match[1]! : text;
+}
