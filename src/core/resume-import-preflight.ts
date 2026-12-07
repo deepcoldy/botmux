@@ -5,12 +5,12 @@ import type { ResumableSession } from '../adapters/cli/types.js';
 import { config } from '../config.js';
 import { atomcodeResumeTargetExists } from '../services/atomcode-sessions.js';
 import { isolatedAtomcodeHomeForSession } from '../services/atomcode-launch-home.js';
-import { qoderResumeTargetExists } from '../services/qoder-sessions.js';
 import {
   buildUntrustedChainForIsolatedDir,
-  isolatedQoderHomeForSession,
   isSafeUntrustedDirChain,
-} from '../services/qoder-launch-home.js';
+} from '../services/isolated-dir-chain.js';
+import { qoderResumeTargetExists } from '../services/qoder-sessions.js';
+import { isolatedQoderHomeForSession } from '../services/qoder-launch-home.js';
 import {
   assistantUserHome,
   assistantWorkDir,

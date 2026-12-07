@@ -7,7 +7,15 @@ import { qoderConfigDir } from '../adapters/cli/qodercli.js';
 import { config } from '../config.js';
 import { assistantUserHome, isValidAssistantOpenId, type NextForkLaunchFacts } from '../core/assistant-mode.js';
 import type { DaemonSession } from '../core/types.js';
+import {
+  buildUntrustedChainForIsolatedDir,
+  isSafeUntrustedDirChain,
+} from './isolated-dir-chain.js';
 import { isolatedQoderConfigDir } from './qoder-isolated-home.js';
+export {
+  buildUntrustedChainForIsolatedDir,
+  isSafeUntrustedDirChain,
+} from './isolated-dir-chain.js';
 import {
   findQoderSessionJsonlPath,
   isValidQoderSessionId,
@@ -63,29 +71,6 @@ function isDirectoryNoFollow(path: string): boolean {
   } catch {
     return false;
   }
-}
-
-/**
- * Verify that none of the untrusted (agent-writable) path components exist as a
- * symlink or non-directory. Missing (`ENOENT`) segments are allowed because a
- * session may be closed before creating its leaf directory; any existing
- * symlink or non-directory fails closed.
- *
- * Exported for the `/adopt` resume-import preflight (`isIsolatedResumeImportTargetUnavailable`),
- * which must apply the same chain gate as `qoderLocalResumeConfigDirForSession`
- * and the worker's `secureQoderHome` before accepting an isolated target.
- */
-export function isSafeUntrustedDirChain(paths: readonly string[]): boolean {
-  for (const p of paths) {
-    try {
-      const st = lstatSync(p);
-      if (st.isSymbolicLink() || !st.isDirectory()) return false;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      return false;
-    }
-  }
-  return true;
 }
 
 function regularFileMtimeNoFollow(path: string | null): number | null {
@@ -157,28 +142,6 @@ function assistantBotHomeQoderDir(
   } catch {
     return null;
   }
-}
-
-export function buildUntrustedChainForIsolatedDir(
-  resolvedIsolated: string,
-  larkAppId: string | undefined,
-  assistantOwnerOpenId: string | undefined,
-  sessionDataDir: string | undefined,
-): string[] {
-  if (larkAppId && sessionDataDir?.trim()) {
-    try {
-      const botHome = botHomePath(dirname(resolve(sessionDataDir)), larkAppId);
-      if (assistantOwnerOpenId && isValidAssistantOpenId(assistantOwnerOpenId)) {
-        const usersDir = join(botHome, 'users');
-        const userHome = assistantUserHome(botHome, assistantOwnerOpenId);
-        return [botHome, usersDir, userHome, resolvedIsolated];
-      }
-      return [botHome, resolvedIsolated];
-    } catch {
-      // Fall back to direct parent + leaf check below.
-    }
-  }
-  return [dirname(resolvedIsolated), resolvedIsolated];
 }
 
 /**

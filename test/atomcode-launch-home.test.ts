@@ -1,5 +1,12 @@
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { isolatedAtomcodeHomeForSession } from '../src/services/atomcode-launch-home.js';
+import {
+  buildUntrustedChainForIsolatedDir,
+  isolatedAtomcodeHomeForSession,
+  isSafeUntrustedDirChain,
+} from '../src/services/atomcode-launch-home.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 function resolveHome(overrides: {
@@ -59,4 +66,96 @@ describe('isolatedAtomcodeHomeForSession', () => {
     expect(resolveHome({ session: { cliId: 'codex' } })).toBeUndefined();
     expect(resolveHome({ session: { assistantOwnerOpenId: 'not-an-open-id' } })).toBeUndefined();
   });
+});
+
+describe('AtomCode untrusted isolated dir chain helpers', () => {
+  const OWNER = 'ou_0123456789abcdef0123456789abcdef';
+
+  it('builds the ordered untrusted chain for regular, assistantMode, and fallback layouts', () => {
+    expect(buildUntrustedChainForIsolatedDir(
+      '/srv/bm/bots/cli_atom/atomcode',
+      'cli_atom',
+      undefined,
+      '/srv/bm/data',
+    )).toEqual([
+      '/srv/bm/bots/cli_atom',
+      '/srv/bm/bots/cli_atom/atomcode',
+    ]);
+
+    expect(buildUntrustedChainForIsolatedDir(
+      `/srv/bm/bots/cli_atom/users/${OWNER}/atomcode`,
+      'cli_atom',
+      OWNER,
+      '/srv/bm/data',
+    )).toEqual([
+      '/srv/bm/bots/cli_atom',
+      '/srv/bm/bots/cli_atom/users',
+      `/srv/bm/bots/cli_atom/users/${OWNER}`,
+      `/srv/bm/bots/cli_atom/users/${OWNER}/atomcode`,
+    ]);
+
+    // Missing/invalid larkAppId or sessionDataDir falls back to [dirname(isolated), isolated].
+    expect(buildUntrustedChainForIsolatedDir(
+      '/srv/bm/bots/cli_atom/atomcode',
+      undefined,
+      undefined,
+      '/srv/bm/data',
+    )).toEqual([
+      '/srv/bm/bots/cli_atom',
+      '/srv/bm/bots/cli_atom/atomcode',
+    ]);
+    expect(buildUntrustedChainForIsolatedDir(
+      '/srv/bm/bots/cli_atom/atomcode',
+      '../escape',
+      undefined,
+      '/srv/bm/data',
+    )).toEqual([
+      '/srv/bm/bots/cli_atom',
+      '/srv/bm/bots/cli_atom/atomcode',
+    ]);
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'accepts real directories and missing (ENOENT) segments, and rejects symlinks or non-directory files',
+    () => {
+      const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-chain-'));
+      try {
+        const botHome = join(root, 'bots', 'cli_atom');
+        const usersDir = join(botHome, 'users');
+        const ownerHome = join(usersDir, OWNER);
+        const atomDir = join(ownerHome, 'atomcode');
+
+        // All missing -> allowed (ENOENT skipped).
+        expect(isSafeUntrustedDirChain([botHome, usersDir, ownerHome, atomDir])).toBe(true);
+
+        // Real directories -> allowed.
+        mkdirSync(atomDir, { recursive: true });
+        expect(isSafeUntrustedDirChain([botHome, usersDir, ownerHome, atomDir])).toBe(true);
+
+        // Regular file at leaf -> rejected.
+        rmSync(atomDir, { recursive: true, force: true });
+        writeFileSync(atomDir, 'not-a-dir');
+        expect(isSafeUntrustedDirChain([botHome, usersDir, ownerHome, atomDir])).toBe(false);
+
+        // Symlink at leaf -> rejected.
+        const outside = join(root, 'outside');
+        mkdirSync(outside, { recursive: true });
+        rmSync(atomDir, { force: true });
+        symlinkSync(outside, atomDir);
+        expect(isSafeUntrustedDirChain([botHome, usersDir, ownerHome, atomDir])).toBe(false);
+
+        // Symlink at intermediate users/<owner> -> rejected.
+        rmSync(ownerHome, { recursive: true, force: true });
+        symlinkSync(outside, ownerHome);
+        expect(isSafeUntrustedDirChain([botHome, usersDir, ownerHome, atomDir])).toBe(false);
+
+        // Symlink at intermediate users -> rejected.
+        rmSync(usersDir, { recursive: true, force: true });
+        symlinkSync(outside, usersDir);
+        expect(isSafeUntrustedDirChain([botHome, usersDir, ownerHome, atomDir])).toBe(false);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 });
