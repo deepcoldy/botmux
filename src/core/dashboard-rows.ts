@@ -21,6 +21,7 @@ import { sessionSandboxDrift, type SandboxMode } from '../adapters/cli/sandbox-m
 import { type Brand, chatAppLink, threadAppLink } from '../im/lark/lark-hosts.js';
 import { getSessionUsageWithContext, type SessionTokenUsage } from './cost-calculator.js';
 import { buildContextUsage } from './session-context-usage.js';
+import { sanitizeSessionUsageCredits } from './dashboard-usage-patch.js';
 import type { ObserveContext } from '../services/session-observe.js';
 import { readStatuslineSnapshot } from '../services/statusline-snapshot.js';
 import { config } from '../config.js';
@@ -303,7 +304,7 @@ interface SessionRowUsage {
 
 /** One transcript read (via the shared stat/incremental cache) feeds both the
  *  cumulative token totals and the context gauge — never two scans. */
-function readSessionRowUsage(s: Session, workingDir?: string): SessionRowUsage {
+function readSessionRowUsage(s: Session, workingDir?: string, opts?: DashboardRowOptions): SessionRowUsage {
   const cliId = s.cliId ?? 'unknown';
   const { snapshot, contextObservation } = getSessionUsageWithContext({
     cliId,
@@ -311,6 +312,7 @@ function readSessionRowUsage(s: Session, workingDir?: string): SessionRowUsage {
     cliSessionId: s.cliSessionId,
     cwd: workingDir ?? s.workingDir,
     larkAppId: s.larkAppId,
+    ...(opts?.fresh !== undefined ? { fresh: opts.fresh } : {}),
   });
   // A Remote Runner transcript lives behind the provider boundary; the
   // daemon-host resolver would be reading the wrong filesystem.
@@ -322,9 +324,7 @@ function readSessionRowUsage(s: Session, workingDir?: string): SessionRowUsage {
     try { statuslineWindowTokens = readStatuslineSnapshot(config.session.dataDir, s.sessionId)?.contextWindowTokens; }
     catch { /* best-effort: the window is optional */ }
   }
-  const credits = typeof snapshot.credits === 'number' && Number.isFinite(snapshot.credits) && snapshot.credits > 0
-    ? snapshot.credits
-    : undefined;
+  const credits = sanitizeSessionUsageCredits(snapshot.credits);
   const contextUsage = buildContextUsage({ snapshot, contextObservation, statuslineWindowTokens });
   return {
     tokenUsage: snapshot.tokens,
@@ -435,7 +435,7 @@ function maybeSessionRowUsage(
   opts2?: { usePersistedSnapshot?: boolean },
 ): SessionRowUsage {
   if (opts2?.usePersistedSnapshot && s.tokenUsage !== undefined) return { tokenUsage: s.tokenUsage };
-  return opts?.includeTokenUsage === false ? { tokenUsage: null } : readSessionRowUsage(s, workingDir);
+  return opts?.includeTokenUsage === false ? { tokenUsage: null } : readSessionRowUsage(s, workingDir, opts);
 }
 
 export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptions): SessionRow {

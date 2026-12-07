@@ -1375,6 +1375,12 @@ import {
   takeSessionPreviewTarget,
 } from './session-preview-registry.js';
 import { composeRowFromActive } from './dashboard-rows.js';
+import {
+  buildChangedSessionUsagePatchForSession,
+  buildSessionUsagePatchForSession,
+  clearRememberedSessionUsage,
+  rememberSessionUsage,
+} from './dashboard-usage-patch.js';
 import { formatClockTime } from '../utils/clock-time.js';
 import { botProviderRecoveryPolicy, providerRecoveryPacing } from './provider-recovery-config.js';
 import { PROVIDER_RETRY_HINT_MAX_AHEAD_MS } from '../services/provider-retry-hint.js';
@@ -3869,6 +3875,32 @@ function waitingRefreshShouldRun(ds: DaemonSession): boolean {
   return sessionWaitingMatchesCardStatus(label.waiting.reason, effectiveCardRenderStatus(ds));
 }
 
+/** Read live usage (tokenUsage + optional validated contextUsage + credits) for
+ *  an active session and publish a `session.update` SSE patch ONLY when one of
+ *  those fields actually changed. Supports ratio-only/credits-only models (e.g.
+ *  Qoder hosted models where `tokenUsage` stays `null`) without spamming
+ *  duplicate frames when nothing changed. */
+export function publishLiveSessionUsagePatch(
+  ds: DaemonSession,
+  opts?: { fresh?: boolean },
+): boolean {
+  const row = composeRowFromActive(ds, {
+    fresh: opts?.fresh ?? true,
+    includeTranscriptTodos: false,
+  });
+  if (!row) return false;
+  const patch = buildChangedSessionUsagePatchForSession(ds, row);
+  if (!patch) return false;
+  dashboardEventBus.publish({
+    type: 'session.update',
+    body: {
+      sessionId: ds.session.sessionId,
+      patch,
+    },
+  });
+  return true;
+}
+
 /** Re-render the current streaming card with usage and/or waiting timing. The
  *  interval tick is self-correcting: if the session no longer qualifies (turn
  *  settled, card gone, limit, etc.) it clears its own timer, bounding any missed
@@ -3939,6 +3971,9 @@ export function refreshStreamingCardUsage(
     visibleStatus: waiting && !usage ? effectiveCardRenderStatus(ds) : ds.lastScreenStatus ?? 'working',
     ...(options?.onSettled ? { onSettled: options.onSettled } : {}),
   });
+  if (usage && !options?.stateChange) {
+    try { publishLiveSessionUsagePatch(ds, { fresh: true }); } catch { /* best-effort */ }
+  }
 }
 
 function flushPendingCodexServiceTierPatch(ds: DaemonSession): void {
@@ -18100,6 +18135,7 @@ async function closeSessionBody(
     clearDedupReconcileRetryTimer(ds);
     activeReadyFallbackPosts.delete(ds);
     clearStreamingCardPostSlots(ds);
+    clearRememberedSessionUsage(ds);
     killedLive = true;
     if (!ds.exitEventEmitted) {
       ds.exitEventEmitted = true;
@@ -28125,6 +28161,7 @@ function forkWorkerPrepared(
   try {
     const wasSilentBeforeFork = ds.lastPublishedActiveTurnSilentSchedule === true;
     const spawnedRow = composeRowFromActive(ds);
+    if (spawnedRow) rememberSessionUsage(ds, spawnedRow);
     const nextSilent = spawnedRow.activeTurnSilentSchedule === true;
     ds.lastPublishedActiveTurnSilentSchedule = nextSilent;
     dashboardEventBus.publish({
@@ -33609,6 +33646,7 @@ function setupWorkerHandlers(
           // 本轮输出。绕过 resolver 对懒创建 rollout 的 30s miss 负缓存，否则首轮
           // (spawn 时 rollout 还没落盘)徽标要等 30s 后某次边沿才出现。
           const dashboardRow = composeRowFromActive(ds, { fresh: true });
+          const usagePatch = buildSessionUsagePatchForSession(ds, dashboardRow ?? {});
           dashboardEventBus.publish({
             type: 'session.update',
             body: {
@@ -33616,7 +33654,7 @@ function setupWorkerHandlers(
               patch: {
                 status: ds.lastScreenStatus,
                 lastMessageAt: ds.lastMessageAt,
-                tokenUsage: dashboardRow.tokenUsage,
+                ...usagePatch,
                 previewUserText: dashboardRow.previewUserText,
                 previewBotText: dashboardRow.previewBotText,
                 previewUserFullText: dashboardRow.previewUserFullText,
@@ -42724,6 +42762,7 @@ function forkAdoptWorkerUnmetered(
   ds.exitEventEmitted = false;
   try {
     const spawnedRow = composeRowFromActive(ds);
+    if (spawnedRow) rememberSessionUsage(ds, spawnedRow);
     const nextSilent = spawnedRow.activeTurnSilentSchedule === true;
     ds.lastPublishedActiveTurnSilentSchedule = nextSilent;
     dashboardEventBus.publish({
