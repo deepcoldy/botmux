@@ -70,8 +70,19 @@ function unwrappedPrompt(text: string): string {
   return from >= 0 && to >= from + open.length ? text.slice(from + open.length, to).replace(/^\r?\n|\r?\n$/g, '') : text;
 }
 
+function isCurrentTraceSnapshot(fd: number, end: ArtifactCursor): boolean {
+  try {
+    const current = lstatSync(end.path);
+    return current.isFile() && current.nlink === 1 && current.dev === end.dev && current.ino === end.ino
+      && fstatSync(fd).size >= end.offset;
+  } catch {
+    return false;
+  }
+}
+
 export function readTranscriptArtifacts(
-  kind: string, fd: number, end: ArtifactCursor, previous: ArtifactCursor | undefined, turnId: string, dispatchText?: string,
+  kind: string, fd: number, end: ArtifactCursor, previous: ArtifactCursor | undefined, turnId: string,
+  dispatch?: { text: string; truncated: boolean },
 ): TranscriptArtifacts {
   const { path } = end;
   const continuing = previous?.path === path && previous.dev === end.dev && previous.ino === end.ino
@@ -93,7 +104,7 @@ export function readTranscriptArtifacts(
   let current: NativeTurn | undefined;
   let mirror: { text: string; id?: string; dialects: Set<string> } | undefined;
   let lineStart = from;
-  const expected = dispatchText === undefined ? undefined : unwrappedPrompt(dispatchText);
+  const expected = dispatch && !dispatch.truncated ? unwrappedPrompt(dispatch.text) : undefined;
   function nextTurn(origin: number, prompt?: NativePrompt): NativeTurn {
     const group: NativeTurn = { from: origin, prompt, calls: [] };
     groups.push(group);
@@ -192,27 +203,16 @@ export function readTranscriptArtifacts(
     pos += bytes;
   }
   if (skip) { cursor.offset = pos; cursor.skipLine = true; }
-  // The caller validated the boundary at the supplied EOF. If the file
-  // shrank during the scan, none of the bytes in this window can be assigned.
-  if (fstatSync(fd).size < end.offset) return { ...result, truncated: true, boundaryChanged: true };
+  // The validated descriptor may now belong to an old path generation.
+  // Recheck before assigning any records from this window.
+  if (!isCurrentTraceSnapshot(fd, end)) return { ...result, truncated: true, boundaryChanged: true };
   const available = groups.filter(group => !assigned.has(group.from));
   const byId = available.filter(group => group.prompt?.id === turnId);
   const byText = expected === undefined ? [] : available.filter(group => group.prompt?.text === expected);
-  // A transcript-only recovery is safe when one native turn is visible. If
-  // several turns arrived together, require an ID or unambiguous prompt match.
-  // Cross-turn mis-attribution guard: when re-processing a revisit window that
-  // already has assigned groups (a leftover native turn from an earlier batch,
-  // e.g. B settled first and C re-reads the leftover A), a sole remaining
-  // group whose prompt conflicts with the current dispatch text must not be
-  // claimed by the single-group fallback — keep it unresolved and signal
-  // truncation. On a fresh scan the sole group is the current turn's own
-  // evidence, so the fallback (and truncation-tolerant capture comparison)
-  // stays available; a prompt-less pure tool group or recovery without dispatch
-  // text also keeps the fallback.
+  // A single visible group can recover a transcript-only or truncated
+  // dispatch. Respect a complete dispatch whose prompt contradicts it.
   const sole = available.length === 1 ? available[0] : undefined;
-  const leftoverScan = continuing && (assigned.size > 0 || previous?.revisitFrom !== undefined);
-  const promptConflict = !!sole?.prompt?.text && expected !== undefined
-    && sole.prompt.text !== expected && leftoverScan;
+  const promptConflict = expected !== undefined && sole?.prompt !== undefined && sole.prompt.text !== expected;
   const selected = byId.length === 1 ? byId[0] : byText.length === 1 ? byText[0]
     : sole && !promptConflict ? sole : undefined;
   if (selected) {
@@ -220,7 +220,7 @@ export function readTranscriptArtifacts(
     result.prompt = selected.prompt?.text;
     result.tools = selected.calls;
     result.truncated ||= selected.truncated === true;
-  } else if (available.some(group => group.calls.length > 0)) {
+  } else if (promptConflict || available.some(group => group.calls.length > 0)) {
     result.truncated = true;
   }
 

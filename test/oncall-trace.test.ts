@@ -431,6 +431,21 @@ describe('Oncall session trace files', () => {
     expect(readEvents(path)[0]).toMatchObject({ inputFile: input, toolFiles: [{ file: tool, seq: 1, truncated: true }] });
   });
 
+  it.each(['plain', 'URL-encoded'])('never archives a long JWT prefix cut by the input cap (%s)', async encoding => {
+    const path = prepare();
+    const jwtParts = ['eyJ' + 'h'.repeat(2000), 'p'.repeat(50), 'ss'];
+    const partialJwt = encoding === 'plain' ? jwtParts.join('.') : 'https://host/trace?value=' + jwtParts.join('%2E');
+    const useful = 'retain this triage context ';
+    const prefix = useful + ' '.repeat(1024 * 1024 - useful.length - partialJwt.length);
+    captureOncallTraceInput(session, 'om_truncated_jwt', prefix + partialJwt + 'signature-end', 1);
+    await record('om_truncated_jwt');
+    const saved = artifact(path, 'inputs/om_truncated_jwt.json');
+    expect(saved.truncated).toBe(true);
+    expect(String(saved.text).startsWith(useful)).toBe(true);
+    expect(String(saved.text).includes('eyJ')).toBe(false);
+    expect(/h{100}/.test(String(saved.text))).toBe(false);
+  });
+
   it('archives raw Claude tool input and block output in call order, without duplicating them on the next turn', async () => {
     const path = prepare();
     const url = 'https://host/trace?logid=123&region=cn';
@@ -526,6 +541,21 @@ describe('Oncall session trace files', () => {
     expect(events[1]).toMatchObject({ toolFiles: [{ callId: 'call-a' }] });
     expect(events[2]).not.toHaveProperty('toolFiles');
     expect(readdirSync(join(path, 'tools')).sort()).toEqual(['om_a-001.json', 'om_b-001.json']);
+  });
+
+  it('does not assign a fresh native tool group to a contradictory complete dispatch', async () => {
+    const path = prepare();
+    captureOncallTraceInput(session, 'om_fresh_conflict', 'completely different complete dispatch', 1);
+    appendTranscript([user('native A prompt'), ...claudeTool('fresh-a-call', {}, 'A')]);
+    await record('om_fresh_conflict');
+    const conflict = readEvents(path)[0];
+    expect(conflict).toMatchObject({ inputFile: 'inputs/om_fresh_conflict.json', toolFilesTruncated: true });
+    expect(conflict).not.toHaveProperty('toolFiles');
+    expect(artifact(path, String(conflict.inputFile)).text).toBe('completely different complete dispatch');
+
+    captureOncallTraceInput(session, 'om_fresh_a', 'native A prompt', 1);
+    await record('om_fresh_a');
+    expect(readEvents(path)[1]).toMatchObject({ toolFiles: [{ callId: 'fresh-a-call' }] });
   });
 
   it('keeps settled artifact files and reconciles their tool cursor after a completed append crash', async () => {
@@ -679,7 +709,7 @@ describe('Oncall session trace files', () => {
       mkdirSync(join(path, 'inputs'), { mode: 0o700 });
       (kind === 'file symlink' ? symlinkSync : linkSync)(sentinel, join(path, 'inputs', 'om_linked.json'));
     }
-    captureOncallTraceInput(session, 'om_linked', 'would overwrite', 1);
+    captureOncallTraceInput(session, 'om_linked', 'request', 1);
     appendTranscript([user('request'), ...claudeTool('tool', { command: 'some' }, 'result')]);
     await record('om_linked');
     expect(readFileSync(sentinel, 'utf8')).toBe(outsideData);
@@ -794,6 +824,22 @@ describe('Oncall session trace files', () => {
       appendTranscript([user('replacement history'), ...claudeTool('replacement-call', {}, 'old')]);
 
       const artifacts = readTranscriptArtifacts('claude', fd, end, checkpoint, 'om_during_shrink');
+      expect(artifacts).toMatchObject({ boundaryChanged: true, truncated: true, tools: [] });
+      expect(artifacts).not.toHaveProperty('prompt');
+    } finally { closeSync(fd); }
+  });
+
+  it.each(['replaced', 'missing', 'hardlinked'])('rejects a native scan when the validated path was %s', change => {
+    appendTranscript([user('old generation prompt'), ...claudeTool('old-generation-call', {}, 'old')]);
+    const fd = openSync(transcript, 'r');
+    try {
+      const end = traceTranscriptEnd(transcript, fd);
+      if (change === 'hardlinked') linkSync(transcript, transcript + '.duplicate');
+      else {
+        renameSync(transcript, transcript + '.rotated');
+        if (change === 'replaced') appendTranscript([user('new generation prompt')]);
+      }
+      const artifacts = readTranscriptArtifacts('claude', fd, end, undefined, 'om_path_changed');
       expect(artifacts).toMatchObject({ boundaryChanged: true, truncated: true, tools: [] });
       expect(artifacts).not.toHaveProperty('prompt');
     } finally { closeSync(fd); }

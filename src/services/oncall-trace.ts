@@ -131,7 +131,9 @@ export function captureOncallTraceInput(
   // The last token may be only a prefix of a credential. Omit it when the
   // dispatch exceeds the in-memory byte cap, before running the scrubber.
   if (input.truncated) {
-    input.text = scrubTraceArtifactText(input.text).replace(/[\w.-]{1,32}$/, '');
+    let cutoff = input.text.length;
+    while (cutoff > 0 && !/\s/.test(input.text[cutoff - 1]!)) cutoff--;
+    input.text = scrubTraceArtifactText(input.text.slice(0, cutoff));
   }
   capturedInputs.set(key, { ...input, sessionId: session.sessionId });
   if (capturedInputs.size > maxCapturedInputs) capturedInputs.delete(capturedInputs.keys().next().value!);
@@ -822,7 +824,7 @@ export async function recordOncallTraceTurn({
                 && (!gap || (!!boundary && sameArtifactFile(boundary, end) && boundary.offset <= end.offset));
               const captured = capturedInputs.get(captureKey);
               const artifacts = canRead
-                ? readTranscriptArtifacts(kind, transcriptFd, end, boundary, turnId, captured?.text) : undefined;
+                ? readTranscriptArtifacts(kind, transcriptFd, end, boundary, turnId, captured) : undefined;
               const readValid = artifacts?.boundaryChanged !== true;
               return {
                 end, canRead: canRead && readValid, boundaryValid: boundaryMatches && readValid,
