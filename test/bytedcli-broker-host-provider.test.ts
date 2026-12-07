@@ -144,6 +144,52 @@ describe('production host credential assembly through fake SDK only', () => {
       expect(await lease.stillCurrent()).toBe('authorization_revoked');
     } finally { vi.useRealTimers(); }
   });
+  it.each(['machine', 'actor'] as const)('fails closed when the cache account swaps during the userinfo wait after a same-account refresh (%s)', async kind => {
+    const s = setup(); s.status.auth_source = 'session_jwt'; s.status.token_expires_at = null;
+    if (kind === 'actor') mkdirSync(bytedcliHomeFor(s.request.actor.credentialOpenId), { recursive: true, mode: 0o700 });
+    const resolver = await createBytedcliHostCredentialResolver(s.options);
+    const lease = await resolver[kind](s.request);
+    // 同账号刷新产生新令牌并落缓存，迫使下一次 stillCurrent 重新进入 mint/userinfo 代际。
+    s.refreshCachedJwt();
+    const dataDir = kind === 'machine'
+      ? join(s.root, '.local', 'share', 'bytedcli', 'profiles', 'shared', 'data')
+      : join(bytedcliHomeFor(s.request.actor.credentialOpenId), '.local', 'share', 'bytedcli', 'data');
+    const cacheFile = join(dataDir, 'jwt.cache.example.test.json');
+    // 在官方 userinfo 等待窗口内把持久缓存换成另一账号，并让随后的 status 投影反映该账号。
+    // 快照代际失配后必须用等待后的新鲜 status 重新锚定，不能沿用等待前的身份放行。
+    s.duringUserinfo(() => {
+      s.changeCachedAccount();
+      s.status.bytecloud_auth.identity = { username: 'different', email: 'different@example.test' };
+      writeFileSync(cacheFile, JSON.stringify({ host: 'cache.example.test', token: 'race-swap' }), { mode: 0o600 });
+    });
+    await expect(lease.stillCurrent()).rejects.toMatchObject({ code: 'binding_changed' });
+  });
+  it('dispatches zero business calls when pre-dispatch revalidation observes a mid-userinfo cache swap', async () => {
+    const s = setup(); s.status.auth_source = 'session_jwt'; s.status.token_expires_at = null;
+    const resolver = await createBytedcliHostCredentialResolver(s.options);
+    const lease = await resolver.machine(s.request);
+    s.refreshCachedJwt();
+    const cacheFile = join(s.root, '.local', 'share', 'bytedcli', 'profiles', 'shared', 'data', 'jwt.cache.example.test.json');
+    s.duringUserinfo(() => {
+      s.changeCachedAccount();
+      s.status.bytecloud_auth.identity = { username: 'different', email: 'different@example.test' };
+      writeFileSync(cacheFile, JSON.stringify({ host: 'cache.example.test', token: 'race-swap' }), { mode: 0o600 });
+    });
+    let businessCalls = 0;
+    const executor = new BytedcliExecutor({ privateRoot: join(s.root, 'requests'),
+      leases: { machine: async () => lease, actor: async () => { throw new Error('unused actor lease'); } } as any,
+      trustedCli: s.options.trustedCli, audit: { append: async () => {} },
+      run: async () => { businessCalls += 1; return { stdout: Buffer.from('read-result'), stderr: Buffer.alloc(0), exitCode: 0 }; } });
+    try {
+      const response = await executor.execute({ requestId: 'r2-race-exec-4777',
+        operation: parseBytedcliOperation(['codebase', 'repo', 'get', 'org/repo']),
+        authority: { daemonBootId: 'boot', botAppId: 'app', sessionId: 'r2race', turnId: 'turn',
+          workerGeneration: 1, dispatchAttempt: 1, policyFingerprint: 'policy', recheck: async () => undefined } } as any);
+      expect(businessCalls).toBe(0);
+      expect(response.outcome).toBe('rejected');
+      expect(response.errorCode).toBe('binding_changed');
+    } finally { await executor.close(); }
+  });
   it.each(['machine', 'actor'] as const)('allows same-account refresh during %s mint and later lease checks', async kind => {
     const s = setup();
     if (kind === 'actor') mkdirSync(bytedcliHomeFor(s.request.actor.credentialOpenId), { recursive: true, mode: 0o700 });
