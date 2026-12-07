@@ -410,11 +410,18 @@ export function ensureSessionOncallTraceDir({
     }
 
     const target = traceLockTarget(bot, session);
+    const cliSessionId = session.cliSessionId;
+    const query = traceQuery(bot, session, cliId, workingDir);
+    const readCheckpoint = () => traceAttempt('resolve transcript', () =>
+      withTraceTranscript(resolveSessionTranscriptPath(query), (path, _kind, fd) => traceTranscriptEnd(path, fd)));
+    // The worker can start as soon as this method returns, even if metadata
+    // refresh is queued. Capture its launch boundary before waiting for a lock.
+    const opened = readCheckpoint();
     const prepare = () => withTraceFiles(root, path, files => {
-      const cliSessionId = session.cliSessionId;
-      const checkpoint = traceAttempt('resolve transcript', () =>
-        withTraceTranscript(resolveSessionTranscriptPath(traceQuery(bot, session, cliId, workingDir)), (path, _kind, fd) => traceTranscriptEnd(path, fd)));
-      const transcriptPath = checkpoint?.path;
+      const observed = readCheckpoint();
+      const transcriptPath = observed?.path;
+      const checkpoint = opened && observed && sameArtifactFile(opened, observed) && opened.offset <= observed.offset
+        ? opened : undefined;
       let meta: DiskMeta;
       try {
         meta = readMeta(files, bot, session);
@@ -454,24 +461,20 @@ export function ensureSessionOncallTraceDir({
       // same ID. Keep its directory and history and reset the active metadata.
       if (meta.status === 'closed' && stillActive && !stillActive()) return undefined;
       const { loadedSkills } = snapshotSkills(bot, workingDir, cliId);
-      // artifactCursor is the incremental native-evidence checkpoint. An archive
-      // written before this field existed (#4772), or a transcript whose
-      // path/dev/ino identity rotated, is re-baselined to the current end
-      // checkpoint so the next settlement never re-attributes settled history.
-      // For the same transcript identity the persisted offset is kept, so an
-      // unsettled trailing (partial) line is not skipped.
-      const cursorMatches = (cursor: ArtifactCursor | undefined, checkpoint: ArtifactCursor | undefined): boolean =>
-        !!cursor && !!checkpoint && cursor.path === checkpoint.path && cursor.dev === checkpoint.dev && cursor.ino === checkpoint.ino;
-      const nextArtifactCursor = cursorMatches(meta.artifactCursor, checkpoint)
-        ? meta.artifactCursor
-        : (checkpoint ?? meta.artifactCursor);
+      // Start new/legacy transcript generations at the open-time watermark.
+      // An ordinary refresh of the same file must keep unsettled bytes and
+      // deferred native turns available for the next settlement.
+      const previous = meta.artifactCursor;
+      const artifactCursor = checkpoint && observed
+        && (!previous || !sameArtifactFile(previous, checkpoint) || observed.offset < previous.offset)
+        ? checkpoint : previous;
       if (meta.status === 'closed' || meta.cliId !== cliId || meta.model !== model || meta.workingDir !== workingDir
         || meta.cliSessionId !== cliSessionId || meta.transcriptPath !== transcriptPath
-        || JSON.stringify(meta.loadedSkills) !== JSON.stringify(loadedSkills)
-        || nextArtifactCursor !== meta.artifactCursor) {
+        || artifactCursor !== previous
+        || JSON.stringify(meta.loadedSkills) !== JSON.stringify(loadedSkills)) {
         writeMeta(files, {
-          ...meta, cliId, cliSessionId, transcriptPath, model, workingDir, loadedSkills, status: 'active', closedAt: null, updatedAt: now.toISOString(),
-          artifactCursor: nextArtifactCursor,
+          ...meta, cliId, cliSessionId, transcriptPath, model, workingDir, loadedSkills, artifactCursor,
+          status: 'active', closedAt: null, updatedAt: now.toISOString(),
         });
       }
       return path;
@@ -490,6 +493,10 @@ export function ensureSessionOncallTraceDir({
       return path;
     }
   });
+}
+
+function sameArtifactFile(left: ArtifactCursor, right: ArtifactCursor): boolean {
+  return left.path === right.path && left.dev === right.dev && left.ino === right.ino;
 }
 
 function reconcileAppend(files: TraceFiles, fd: number, meta: DiskMeta): DiskMeta {

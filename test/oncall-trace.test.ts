@@ -365,6 +365,39 @@ describe('Oncall session trace files', () => {
     expect(artifact(path, 'inputs/om_new_request.json').text).toBe('new request');
   });
 
+  it('keeps post-open native evidence when a rotated transcript refresh waits for the trace lock', async () => {
+    appendTranscript([user('original transcript')]);
+    const path = prepare();
+    renameSync(transcript, transcript + '.rotated');
+    appendTranscript([user('replacement transcript history')]);
+    const key = createHash('sha256').update(JSON.stringify([bot.larkAppId, session.sessionId])).digest('hex');
+    const lease = acquireFileLockSync(join(process.env.SESSION_DATA_DIR!, 'oncall-trace-locks', key));
+    let settled: Promise<void>;
+    try {
+      expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+      appendTranscript([user('prompt after open'), ...claudeTool('after-open-call', {}, 'current output')]);
+      settled = record('om_after_locked_open');
+    } finally { lease.release(); }
+    await settled;
+    expect(artifact(path, 'inputs/om_after_locked_open.json').text).toBe('prompt after open');
+    expect(readEvents(path)[0]).toMatchObject({ toolFiles: [{ callId: 'after-open-call' }] });
+  });
+
+  it('checkpoints a confirmed same-inode shrink before reading current tools', async () => {
+    appendTranscript([user('x'.repeat(1_500))]);
+    const path = prepare();
+    const inode = statSync(transcript).ino;
+    truncateSync(transcript, 0);
+    appendTranscript([user('short rewritten history'), ...claudeTool('rewritten-call', {}, 'history')]);
+    expect(statSync(transcript).ino).toBe(inode);
+    expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+    await record('om_empty_after_shrink');
+    expect(readEvents(path)[0]).not.toHaveProperty('toolFiles');
+    appendTranscript([user('current after shrink'), ...claudeTool('current-after-shrink', {}, 'current')]);
+    await record('om_after_shrink');
+    expect(readEvents(path)[1]).toMatchObject({ toolFiles: [{ callId: 'current-after-shrink' }] });
+  });
+
   it('recovers a full input from newly observed transcript entries after losing dispatch memory', async () => {
     const path = prepare();
     const prompt = '故障明细'.repeat(220) + ' https://host/trace?logid=123&region=cn';
