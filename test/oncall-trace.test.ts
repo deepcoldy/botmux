@@ -7,6 +7,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, parse, sep } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildBotmuxEnvAssignments } from '../src/adapters/backend/tmux-backend.js';
+import { botHomePath } from '../src/adapters/cli/read-isolation.js';
 import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
 import { __testOnly_resetBotRegistry, loadBotConfigs, registerBot, type BotConfig } from '../src/bot-registry.js';
 import {
@@ -192,7 +193,7 @@ describe('Oncall session trace files', () => {
         loadedSkills: expect.arrayContaining([
           { name: 'project', path: join(projectSkill, 'SKILL.md'), sha256: hash('project') },
           { name: 'bound', path: join(boundSkill, 'SKILL.md'), sha256: hash('bound') },
-          { name: 'explicit', path: join(explicitSkill, 'SKILL.md'), sha256: hash('explicit') },
+          { name: 'explicit', path: realpathSync(join(explicitSkill, 'SKILL.md')), sha256: hash('explicit') },
         ]),
       });
       expect(readMeta(path).loadedSkills).toHaveLength(3);
@@ -248,6 +249,33 @@ describe('Oncall session trace files', () => {
     expect(readMeta(path).recordedTurnIds).toHaveLength(3);
   });
 
+  it('does not replay earlier messages when a later identical command marks them as retries', async () => {
+    const path = prepare();
+    const tool = (id: string, now = start) => ({
+      type: 'assistant', timestamp: now.toISOString(), message: { role: 'assistant', content: [
+        { type: 'tool_use', id, name: 'Bash', input: { command: 'git status --short' } },
+      ] },
+    });
+    const result = (id: string, now = start) => ({
+      type: 'user', timestamp: now.toISOString(), message: { role: 'user', content: [
+        { type: 'tool_result', tool_use_id: id, content: 'done' },
+      ] },
+    });
+    appendTranscript([user('first request'), tool('tool-one'), result('tool-one')]);
+    await record('om_first_command');
+    const firstDelta = readEvents(path)[0].conversationDelta as { throughOffset: number };
+    appendTranscript([user('second request', later), tool('tool-two', later), result('tool-two', later)]);
+    await record('om_second_command');
+    const secondDelta = readEvents(path)[1].conversationDelta as {
+      fromOffset: number; throughOffset: number; messages: Array<{ text?: string }>;
+    };
+    expect(secondDelta.fromOffset).toBe(firstDelta.throughOffset);
+    expect(secondDelta.throughOffset).toBe(firstDelta.throughOffset + 2);
+    expect(secondDelta.messages).toHaveLength(2);
+    expect(secondDelta.messages[0]).toMatchObject({ text: 'second request' });
+    expect(JSON.stringify(secondDelta.messages)).not.toContain('first request');
+  });
+
   it.each(['session flag', 'durable protection store'])('writes only the redacted placeholder when protected by %s', async source => {
     const path = prepare();
     const secret = 'undelivered protected result';
@@ -269,7 +297,7 @@ describe('Oncall session trace files', () => {
     expect(readMeta(path).turnCount).toBe(2);
   });
 
-  it('bounds each UTF-8 event and closes only once', async () => {
+  it('bounds each UTF-8 event, drains every message, and closes only once', async () => {
     const path = prepare();
     appendTranscript(Array.from({ length: 150 }, (_, i) => user(`${i} ${'长'.repeat(350)}`)));
     await record('om_long');
@@ -277,13 +305,43 @@ describe('Oncall session trace files', () => {
     await recordOncallTraceClosed({ bot, session: { ...session }, reason: 'duplicate' });
     await record('om_after_close');
     const log = readFileSync(join(path, 'events.jsonl'), 'utf8');
-    expect(log.trim().split('\n')).toHaveLength(2);
     for (const line of log.trim().split('\n')) expect(Buffer.byteLength(line + '\n')).toBeLessThanOrEqual(64 * 1024);
-    expect(readEvents(path)).toEqual([
-      expect.objectContaining({ type: 'turn', conversationDelta: expect.objectContaining({ truncated: true }) }),
-      { type: 'session_closed', at: later.toISOString(), reason: 'user_closed' },
+    const events = readEvents(path);
+    const turns = events.filter(event => event.type === 'turn');
+    expect(turns.length).toBeGreaterThan(1);
+    let offset = 0;
+    let messageCount = 0;
+    for (const event of turns) {
+      const delta = event.conversationDelta as { fromOffset: number; throughOffset: number; messages: unknown[] };
+      expect(delta.fromOffset).toBe(offset);
+      offset = delta.throughOffset;
+      messageCount += delta.messages.length;
+    }
+    expect({ offset, messageCount }).toEqual({ offset: 150, messageCount: 150 });
+    expect(events.at(-1)).toEqual({ type: 'session_closed', at: later.toISOString(), reason: 'user_closed' });
+    expect(readMeta(path)).toMatchObject({
+      status: 'closed', closedAt: later.toISOString(), turnCount: 1, messageCursor: { offset: 150 },
+    });
+  });
+
+  it('drains projection pages without skipping the first message beyond the page limit', async () => {
+    const path = prepare();
+    appendTranscript(Array.from({ length: 201 }, (_, i) => user(`message ${i}`)));
+    await record('om_page');
+    let events = readEvents(path);
+    expect(events).toHaveLength(2);
+    expect(events.map(event => (event.conversationDelta as { messages: unknown[] }).messages.length)).toEqual([200, 1]);
+    expect(events.map(event => event.conversationDelta)).toEqual([
+      expect.objectContaining({ fromOffset: 0, throughOffset: 200 }),
+      expect.objectContaining({ fromOffset: 200, throughOffset: 201 }),
     ]);
-    expect(readMeta(path)).toMatchObject({ status: 'closed', closedAt: later.toISOString(), turnCount: 1 });
+    expect(readMeta(path)).toMatchObject({ turnCount: 1, recordedTurnIds: [JSON.stringify(['om_page', 1])], messageCursor: { offset: 201 } });
+    appendTranscript([user('message 201')]);
+    await record('om_after_page');
+    events = readEvents(path);
+    expect(events.at(-1)?.conversationDelta).toMatchObject({
+      fromOffset: 201, throughOffset: 202, messages: [expect.objectContaining({ text: 'message 201' })],
+    });
   });
 
   it.each(['completed', 'torn'])('recovers a %s append when the final metadata update was interrupted', async shape => {
@@ -420,6 +478,104 @@ describe('Oncall session trace files', () => {
     expect(readMeta(path)).toMatchObject({ status: 'closed', turnCount: 2 });
   });
 
+  it('resumes an interrupted continuation without counting the settlement twice', async () => {
+    const path = prepare();
+    appendTranscript(Array.from({ length: 201 }, (_, i) => user(`message ${i}`)));
+    await record('om_interrupted_page');
+    const eventsPath = join(path, 'events.jsonl');
+    const completed = readFileSync(eventsPath, 'utf8');
+    const finalMeta = readMeta(path) as OncallTraceMeta & {
+      messageCursor: { transcript: string; offset: number; prefixSha256?: string };
+    };
+    const firstDelta = JSON.parse(completed.split('\n')[0]).conversationDelta as {
+      messages: Array<{ id: string; text?: string; event?: { kind: string; intent?: object } }>;
+    };
+    let firstAnchor = 'oncall-trace-prefix-v1';
+    for (const message of firstDelta.messages) {
+      const messageHash = createHash('sha256').update(JSON.stringify([
+        message.id, message.text, message.event?.kind, message.event?.intent,
+      ])).digest('hex');
+      firstAnchor = createHash('sha256').update(`${firstAnchor}:${messageHash}`).digest('hex');
+    }
+    writeFileSync(eventsPath, completed.split('\n')[0] + '\n');
+    writeFileSync(join(path, 'meta.json'), JSON.stringify({
+      ...finalMeta, messageCursor: { ...finalMeta.messageCursor, offset: 200, prefixSha256: firstAnchor },
+    }));
+    await record('om_interrupted_page');
+    const events = readEvents(path);
+    expect(events).toHaveLength(2);
+    expect(events.map(event => event.conversationDelta)).toEqual([
+      expect.objectContaining({ fromOffset: 0, throughOffset: 200 }),
+      expect.objectContaining({ fromOffset: 200, throughOffset: 201 }),
+    ]);
+    expect(readMeta(path)).toMatchObject({
+      turnCount: 1, recordedTurnIds: [JSON.stringify(['om_interrupted_page', 1])], messageCursor: { offset: 201 },
+    });
+  });
+
+  it('replays a transcript that shrank within the same resolved path', async () => {
+    const path = prepare();
+    appendTranscript([user('old first'), user('old second'), user('old third')]);
+    await record('om_before_rewind');
+    writeFileSync(transcript, JSON.stringify(user('after rewind')) + '\n');
+    await record('om_after_rewind');
+    expect(readEvents(path)[1]).toMatchObject({
+      conversationDelta: {
+        fromOffset: 0, throughOffset: 1,
+        messages: [expect.objectContaining({ text: 'after rewind' })],
+      },
+    });
+  });
+
+  it('replays a same-path replacement whose new projection is longer than the old offset', async () => {
+    const path = prepare();
+    appendTranscript([user('old zero'), user('old one'), user('old two')]);
+    await record('om_before_replace');
+    writeFileSync(transcript, ['new zero', 'new one', 'new two', 'new three']
+      .map(text => JSON.stringify(user(text))).join('\n') + '\n');
+    await record('om_after_replace');
+    expect(readEvents(path)[1]).toMatchObject({
+      conversationDelta: {
+        fromOffset: 0, throughOffset: 4,
+        messages: [
+          expect.objectContaining({ text: 'new zero' }), expect.objectContaining({ text: 'new one' }),
+          expect.objectContaining({ text: 'new two' }), expect.objectContaining({ text: 'new three' }),
+        ],
+      },
+    });
+  });
+
+  it('replays when earlier content changes even if the last consumed message is preserved', async () => {
+    const path = prepare();
+    appendTranscript([user('old zero'), user('stable one')]);
+    await record('om_before_preserved_anchor');
+    writeFileSync(transcript, ['new zero', 'stable one', 'new two']
+      .map(text => JSON.stringify(user(text))).join('\n') + '\n');
+    await record('om_after_preserved_anchor');
+    expect(readEvents(path)[1]).toMatchObject({
+      conversationDelta: {
+        fromOffset: 0, throughOffset: 3,
+        messages: [
+          expect.objectContaining({ text: 'new zero' }), expect.objectContaining({ text: 'stable one' }),
+          expect.objectContaining({ text: 'new two' }),
+        ],
+      },
+    });
+  });
+
+  it('infers the original root for a legacy directory-only row after a root edit', async () => {
+    const path = prepare();
+    await record('om_legacy_before');
+    const legacy = { ...session, oncallTraceRoot: undefined };
+    bot.defaultOncall!.traceDir = join(dir, 'trace-after-legacy');
+    mkdirSync(bot.defaultOncall!.traceDir);
+    expect(ensureSessionOncallTraceDir({ bot, session: legacy, protection })).toBe(path);
+    await record('om_legacy_after', 1, legacy);
+    await recordOncallTraceClosed({ bot, session: legacy, reason: 'closed', now: later });
+    expect(readEvents(path).map(event => event.type)).toEqual(['turn', 'turn', 'session_closed']);
+    expect(readMeta(path)).toMatchObject({ status: 'closed', turnCount: 2 });
+  });
+
   it('marks unavailable projections and leaves an over-budget transcript cursor untouched', async () => {
     const path = prepare();
     await record('om_unsupported', 1, { ...session, cliId: 'grok' });
@@ -452,6 +608,29 @@ describe('Oncall session trace files', () => {
     } finally { rmSync(dirname(originalTranscript), { recursive: true, force: true }); }
   });
 
+  it('resets the cursor when the resolver switches transcript files within one cwd', async () => {
+    const path = prepare();
+    appendTranscript([user('global first'), user('global second')]);
+    await record('om_global');
+    const originalTranscript = transcript;
+    const project = session.workingDir!.replace(/[^A-Za-z0-9-]/g, '-');
+    const claudeHome = join(botHomePath(dirname(process.env.SESSION_DATA_DIR!), bot.larkAppId), 'claude');
+    transcript = join(claudeHome, 'projects', project, `${session.cliSessionId}.jsonl`);
+    try {
+      appendTranscript([user('global first'), user('global second'), user('sandbox third'), user('sandbox fourth')]);
+      await record('om_sandbox');
+      expect(readEvents(path)[1]).toMatchObject({
+        conversationDelta: {
+          fromOffset: 0, throughOffset: 4,
+          messages: [
+            expect.objectContaining({ text: 'global first' }), expect.objectContaining({ text: 'global second' }),
+            expect.objectContaining({ text: 'sandbox third' }), expect.objectContaining({ text: 'sandbox fourth' }),
+          ],
+        },
+      });
+    } finally { rmSync(dirname(originalTranscript), { recursive: true, force: true }); }
+  });
+
   it('labels a conversation delta independently of out-of-order settlement IDs', async () => {
     const path = prepare();
     appendTranscript([user('native A'), user('native B')]);
@@ -471,6 +650,13 @@ describe('Oncall session trace files', () => {
     expect(readMeta(path).model).toBe('model-fixture');
     await record('om_model_changed', 1, { ...session, model: 'model-after-respawn' });
     expect(readMeta(path).model).toBe('model-after-respawn');
+  });
+
+  it('clears a stale launch model when an in-worker restart returns to the CLI default', async () => {
+    const path = prepare();
+    expect(readMeta(path).model).toBe('model-fixture');
+    await record('om_model_cleared', 1, { ...session, model: undefined });
+    expect(readMeta(path).model).toBeUndefined();
   });
 
   it('queues reactivation before later settlements when another writer holds the lock', async () => {

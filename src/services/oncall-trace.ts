@@ -20,9 +20,11 @@ import { buildSafeInsightConversation } from './insight/report.js';
 import { scrubSecrets } from './insight/scrub.js';
 import type { InsightConversationMessage } from './insight/types.js';
 import { improvementSkillCandidates } from './oncall-improvement/apply.js';
+import { oncallTraceLockDirectory } from './project-authority-paths.js';
 import type { ProtectedResultStore } from './protected-result-store.js';
 import { readSkillPackRegistry } from './skill-pack-store.js';
 import { readSkillRegistry } from './skill-registry-store.js';
+import { resolveSessionTranscriptPath } from './transcript-resolver.js';
 
 export { suggestOncallTraceDir } from '../utils/oncall-trace-path.js';
 
@@ -48,7 +50,7 @@ export interface OncallTraceMeta {
 }
 
 type TraceDirValidation = { ok: true; resolvedPath: string } | { ok: false; error: string };
-type MessageCursor = { transcript: string; offset: number };
+type MessageCursor = { transcript: string; offset: number; prefixSha256?: string };
 type TraceProgress = Pick<OncallTraceMeta, 'status' | 'updatedAt' | 'closedAt' | 'turnCount' | 'recordedTurnIds'
   | 'cliId' | 'model' | 'workingDir'>
   & { messageCursor?: MessageCursor };
@@ -147,8 +149,11 @@ function traceRoot(bot: BotConfig): string {
 }
 
 function sessionTraceRoot(bot: BotConfig, session: TraceSession): string {
-  const root = session.oncallTraceRoot;
-  if (!session.oncallTraceDir || !root) return traceRoot(bot);
+  if (!session.oncallTraceDir) return traceRoot(bot);
+  // Rows allocated before oncallTraceRoot existed still carry the canonical
+  // <root>/<day>/<session> directory. Recover that root instead of stranding
+  // them when the operator later chooses a different root for new sessions.
+  const root = session.oncallTraceRoot ?? dirname(dirname(session.oncallTraceDir));
   if (dirname(dirname(session.oncallTraceDir)) !== root || invalidRoot(root) || realpathSync(root) !== root) {
     throw new Error('invalid_persisted_trace_root');
   }
@@ -204,7 +209,7 @@ function withTraceFiles<T>(root: string, path: string, operation: (files: TraceF
 function traceLockTarget(bot: BotConfig, session: TraceSession): string {
   // Keep host-owned coordination files outside the artifact directory that
   // the sandbox grants to the CLI.
-  const dir = join(config.session.dataDir, 'oncall-trace-locks');
+  const dir = oncallTraceLockDirectory(config.session.dataDir);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const key = sha256(Buffer.from(JSON.stringify([bot.larkAppId, session.sessionId])));
   return join(dir, key);
@@ -440,20 +445,46 @@ function encodeSafeEvent(value: object): string {
   return JSON.stringify(value, (_key, item: unknown) => typeof item === 'string' ? scrubTraceText(item) : item);
 }
 
-function encodeTurn(header: object, delta: object, messages: InsightConversationMessage[], hasMore: boolean): string {
+function stableMessageSha256(message: InsightConversationMessage): string {
+  // Insight recomputes retry tags, severity, diagnostics and completion context
+  // from the WHOLE transcript. Anchor only source-stable identity and intent so
+  // an ordinary append cannot retroactively invalidate an already-written turn.
+  return sha256(Buffer.from(JSON.stringify([
+    message.id, message.text, message.event?.kind, message.event?.intent,
+  ])));
+}
+
+const emptyPrefixSha256 = 'oncall-trace-prefix-v1';
+function stablePrefixSha256(messages: readonly InsightConversationMessage[], seed = emptyPrefixSha256): string {
+  let hash = seed;
+  for (const message of messages) hash = sha256(Buffer.from(`${hash}:${stableMessageSha256(message)}`));
+  return hash;
+}
+
+function encodeTurn(
+  header: object, delta: object, messages: InsightConversationMessage[], hasMore: boolean,
+): { event: string; encodedCount: number } {
   const prefix = encodeSafeEvent({ ...header, conversationDelta: delta }).slice(0, -2) + ',"messages":[';
-  const plainSuffix = ']}}';
-  const truncatedSuffix = '],"truncated":true}}';
-  const limit = maxEventBytes - Buffer.byteLength(truncatedSuffix) - 1;
+  const fromOffset = (delta as { fromOffset: number }).fromOffset;
+  const suffix = (throughOffset: number, truncated: boolean) =>
+    `],"throughOffset":${throughOffset}${truncated ? ',"truncated":true' : ''}}}`;
+  // Reserve the longest possible suffix up front. throughOffset lives after the
+  // message array so its final value can reflect exactly what was encoded.
+  const limit = maxEventBytes - Buffer.byteLength(suffix(fromOffset + messages.length, true)) - 1;
   const entries: string[] = [];
   let bytes = Buffer.byteLength(prefix);
   for (const message of messages) {
+    if (entries.length >= 200) break;
     const encoded = encodeSafeEvent(message);
     bytes += Buffer.byteLength(encoded) + Number(entries.length > 0);
     if (bytes > limit) break;
     entries.push(encoded);
   }
-  return prefix + entries.join(',') + (hasMore || entries.length < messages.length ? truncatedSuffix : plainSuffix);
+  const truncated = hasMore || entries.length < messages.length;
+  return {
+    event: prefix + entries.join(',') + suffix(fromOffset + entries.length, truncated),
+    encodedCount: entries.length,
+  };
 }
 
 export async function recordOncallTraceTurn({
@@ -470,46 +501,109 @@ export async function recordOncallTraceTurn({
         withEventFile(join(files.dir, 'events.jsonl'), fd => {
           const meta = reconcileAppend(files, fd, stored);
           const key = JSON.stringify([turn.turnId, turn.dispatchAttempt ?? null]);
-          if (meta.status === 'closed' || meta.recordedTurnIds.includes(key)) return;
+          if (meta.status === 'closed') return;
+          const alreadyRecorded = meta.recordedTurnIds.includes(key);
           const at = now.toISOString();
           const { turnId, dispatchAttempt, senderOpenId, status: terminalStatus } = turn;
           const status = turnFinishedStatus(terminalStatus);
           const cliId = session.cliId ?? session.cliLaunchSnapshot?.cliId ?? bot.cliId;
-          const model = session.model ?? meta.model;
+          const model = session.model ?? bot.model;
           const workingDir = session.workingDir ?? meta.workingDir;
-          let cursor = meta.messageCursor;
-          let event: string;
+          const progressBase: TraceProgress = {
+            cliId, model, workingDir,
+            status: meta.status, closedAt: meta.closedAt, updatedAt: at,
+            turnCount: meta.turnCount + (alreadyRecorded ? 0 : 1),
+            recordedTurnIds: alreadyRecorded
+              ? meta.recordedTurnIds : [...meta.recordedTurnIds, key].slice(-maxRecordedTurns),
+          };
           if (redacted) {
-            event = encodeSafeEvent({ type: 'turn_redacted', at, turnId, status, terminalStatus, reason: 'protected_results' });
-          } else {
-            let project = workingDir;
-            try { if (workingDir) project = realpathSync(expandHomePath(workingDir)); } catch { /* use the selected path */ }
-            const transcript = JSON.stringify([cliId, session.cliSessionId, project]);
-            const offset = cursor?.transcript === transcript ? cursor.offset : 0;
-            const query = {
-              sessionId: session.sessionId, larkAppId: bot.larkAppId, cliId,
-              cliSessionId: session.cliSessionId, cwd: workingDir,
-            };
-            const projection = buildSafeInsightConversation(query, { offset, limit: 200, maxTranscriptBytes: maxTraceTranscriptBytes });
-            const observed = projection.status === 'ok' && (!projection.partial || projection.total > offset);
-            if (observed) cursor = { transcript, offset: projection.total };
+            if (!alreadyRecorded) {
+              appendEvent(files, fd, meta,
+                encodeSafeEvent({ type: 'turn_redacted', at, turnId, status, terminalStatus, reason: 'protected_results' }),
+                { ...progressBase, messageCursor: meta.messageCursor });
+            }
+            return;
+          }
+
+          let cursor = meta.messageCursor;
+          let project = workingDir;
+          try { if (workingDir) project = realpathSync(expandHomePath(workingDir)); } catch { /* use the selected path */ }
+          const query = {
+            sessionId: session.sessionId, larkAppId: bot.larkAppId, cliId,
+            cliSessionId: session.cliSessionId, cwd: workingDir,
+          };
+          const resolved = resolveSessionTranscriptPath(query);
+          let transcriptPath = resolved?.path ?? project;
+          if (resolved) {
+            try { transcriptPath = realpathSync(resolved.path); } catch { transcriptPath = resolved.path; }
+          }
+          const transcript = JSON.stringify([cliId, session.cliSessionId, transcriptPath]);
+          let offset = cursor?.transcript === transcript ? cursor.offset : 0;
+          const projection = buildSafeInsightConversation(query, {
+            offset: 0, limit: 200, maxTranscriptBytes: maxTraceTranscriptBytes,
+            transcriptResolution: resolved, returnAll: true,
+          });
+          let messages = projection.messages;
+          let prefixSha256: string | undefined;
+          if (offset > 0 && projection.status === 'ok') {
+            if (projection.messages.length < offset) {
+              if (!projection.partial) offset = 0;
+              else {
+                // An over-budget projection cannot prove a shorter prefix. Keep
+                // the old offset without pretending the file was truncated.
+                messages = [];
+                prefixSha256 = cursor?.prefixSha256;
+              }
+            } else {
+              const candidate = stablePrefixSha256(projection.messages.slice(0, offset));
+              if (cursor?.prefixSha256 !== candidate) offset = 0;
+              else {
+                prefixSha256 = candidate;
+                messages = projection.messages.slice(offset);
+              }
+            }
+          }
+          if (offset === 0) messages = projection.messages;
+          const observed = projection.status === 'ok' && (!projection.partial || projection.total > offset);
+          let currentMeta = meta;
+          let wroteBatch = false;
+          for (;;) {
+            if (messages.length === 0) {
+              if (!alreadyRecorded && !wroteBatch) {
+                if (observed) cursor = { transcript, offset, ...(prefixSha256 ? { prefixSha256 } : {}) };
+                const encoded = encodeTurn(
+                  { type: 'turn', at, turnId, dispatchAttempt, status, terminalStatus, senderOpenId },
+                  {
+                    status: projection.status, ...(projection.partial ? { partial: true } : {}),
+                    fromOffset: offset,
+                  },
+                  [], false,
+                );
+                appendEvent(files, fd, currentMeta, encoded.event, { ...progressBase, messageCursor: cursor });
+              }
+              break;
+            }
             // Native conversation entries carry native turn indexes, which aren't
-            // BotMux settlement IDs. This is the newly observed range in the
-            // transcript, independent of which BotMux turn settled first.
-            event = encodeTurn(
+            // BotMux settlement IDs. Each batch is an honest transcript delta;
+            // only actually encoded entries advance the durable cursor.
+            const encoded = encodeTurn(
               { type: 'turn', at, turnId, dispatchAttempt, status, terminalStatus, senderOpenId },
               {
                 status: projection.status, ...(projection.partial ? { partial: true } : {}),
-                fromOffset: offset, throughOffset: observed ? projection.total : offset,
+                fromOffset: offset,
               },
-              projection.messages, projection.hasMore,
+              messages, false,
             );
+            if (encoded.encodedCount < 1) throw new Error('session_trace_message_too_large');
+            const consumed = messages.slice(0, encoded.encodedCount);
+            offset += encoded.encodedCount;
+            prefixSha256 = stablePrefixSha256(consumed, prefixSha256);
+            cursor = { transcript, offset, prefixSha256 };
+            appendEvent(files, fd, currentMeta, encoded.event, { ...progressBase, messageCursor: cursor });
+            currentMeta = { ...currentMeta, ...progressBase, messageCursor: cursor };
+            messages = messages.slice(encoded.encodedCount);
+            wroteBatch = true;
           }
-          appendEvent(files, fd, meta, event, {
-            cliId, model, workingDir,
-            status: meta.status, closedAt: meta.closedAt, updatedAt: at, turnCount: meta.turnCount + 1,
-            recordedTurnIds: [...meta.recordedTurnIds, key].slice(-maxRecordedTurns), messageCursor: cursor,
-          });
       });
       });
     });
