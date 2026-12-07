@@ -21,6 +21,14 @@ import { scrubSecrets } from './insight/scrub.js';
 import type { InsightConversationMessage } from './insight/types.js';
 import { improvementSkillCandidates } from './oncall-improvement/apply.js';
 import { oncallTraceLockDirectory } from './project-authority-paths.js';
+import {
+  boundedTraceText, encodeTraceArtifact, maxArtifactBytes, persistTraceArtifact, safeTraceTurnId, traceLabel,
+} from './oncall-trace-artifact.js';
+import { scrubTraceArtifactText } from './oncall-trace-scrub.js';
+import { hashTraceSkill, type SkillHash } from './oncall-trace-skills.js';
+import {
+  maxTraceTools, readTranscriptArtifacts, traceTranscriptEnd, withTraceTranscript, type ArtifactCursor, type TranscriptArtifacts,
+} from './oncall-trace-transcript.js';
 import type { ProtectedResultStore } from './protected-result-store.js';
 import { readSkillPackRegistry } from './skill-pack-store.js';
 import { readSkillRegistry } from './skill-registry-store.js';
@@ -33,6 +41,8 @@ export interface OncallTraceMeta {
   sessionId: string;
   larkAppId: string;
   cliId: string;
+  cliSessionId?: string;
+  transcriptPath?: string;
   model?: string;
   chatId: string;
   chatName?: string;
@@ -46,25 +56,35 @@ export interface OncallTraceMeta {
   turnCount: number;
   /** Serialized [turnId, dispatchAttempt] keys, newest 200. */
   recordedTurnIds: string[];
-  loadedSkills: Array<{ name: string; path: string; sha256: string }>;
+  loadedSkills: Array<{ name: string; path: string } & ({ sha256: string } | { skipped: 'too_large' })>;
 }
 
 type TraceDirValidation = { ok: true; resolvedPath: string } | { ok: false; error: string };
 type MessageCursor = { transcript: string; offset: number; prefixSha256?: string };
 type TraceProgress = Pick<OncallTraceMeta, 'status' | 'updatedAt' | 'closedAt' | 'turnCount' | 'recordedTurnIds'
-  | 'cliId' | 'model' | 'workingDir'>
-  & { messageCursor?: MessageCursor };
-type DiskMeta = OncallTraceMeta & {
+  | 'cliId' | 'cliSessionId' | 'transcriptPath' | 'model' | 'workingDir'>
+  & TraceCursors;
+type TraceCursors = {
   messageCursor?: MessageCursor;
+  artifactCursor?: ArtifactCursor;
+  protectedGap?: boolean;
+};
+const clearedProgressFields = ['cliSessionId', 'transcriptPath', 'model', 'protectedGap', 'artifactCursor'] as const;
+
+type DiskMeta = OncallTraceMeta & TraceCursors & {
   // The checkpoint is enough to reconcile a crashed append without copying any
   // message body into meta.json or rescanning the entire events file.
-  pendingAppend?: { offset: number; bytes: number; sha256: string; progress: TraceProgress };
+  pendingAppend?: {
+    offset: number; bytes: number; sha256: string; progress: TraceProgress;
+    cleared?: Array<typeof clearedProgressFields[number]>;
+  };
 };
 
 type TraceSession = Pick<Session, 'sessionId' | 'chatId' | 'chatType' | 'chatDisplayName' | 'title'
   | 'createdAt' | 'rootMessageId' | 'scope' | 'workingDir' | 'cliId' | 'cliSessionId'
   | 'cliLaunchSnapshot' | 'model' | 'protectedResults' | 'oncallTraceDir' | 'oncallTraceRoot' | 'status'>;
-type Protection = Pick<ProtectedResultStore, 'sessionHasProtection'>;
+type Protection = Pick<ProtectedResultStore, 'sessionHasProtection'>
+  & Partial<Pick<ProtectedResultStore, 'withTraceProtectionFence'>>;
 type TraceContext = {
   bot: BotConfig;
   session: TraceSession;
@@ -84,6 +104,33 @@ const maxTraceTranscriptBytes = 2 * 1024 * 1024;
 const maxRecordedTurns = 200;
 const noFollow = constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const pendingTraceWrites = new Map<string, Promise<unknown>>();
+type CapturedInput = ReturnType<typeof boundedTraceText> & { sessionId: string };
+const capturedInputs = new Map<string, CapturedInput>();
+const maxCapturedInputs = 256;
+
+function inputKey(sessionId: string, turnId: string, attempt?: number): string {
+  return JSON.stringify([sessionId, turnId, attempt ?? null]);
+}
+
+export function captureOncallTraceInput(
+  session: Pick<TraceSession, 'sessionId' | 'protectedResults'>, turnId: string | undefined, text: string, attempt?: number,
+): void {
+  if (!turnId || !text || session.protectedResults) return;
+  const key = inputKey(session.sessionId, turnId, attempt);
+  if (capturedInputs.has(key)) return;
+  const input = boundedTraceText(text, maxArtifactBytes);
+  // The last token may be only a prefix of a credential. Omit it when the
+  // dispatch exceeds the in-memory byte cap, before running the scrubber.
+  if (input.truncated) {
+    input.text = scrubTraceArtifactText(input.text).replace(/[\w.-]{1,32}$/, '');
+  }
+  capturedInputs.set(key, { ...input, sessionId: session.sessionId });
+  if (capturedInputs.size > maxCapturedInputs) capturedInputs.delete(capturedInputs.keys().next().value!);
+}
+
+export function clearOncallTraceInputs(sessionId: string): void {
+  for (const [key, input] of capturedInputs) if (input.sessionId === sessionId) capturedInputs.delete(key);
+}
 
 function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === 'ENOENT';
@@ -165,8 +212,7 @@ function sha256(value: Buffer): string {
 }
 
 function scrubTraceText(value: string): string {
-  return scrubSecrets(value.replace(/\b(?:Bearer|Basic)\s+[\w.+/=:-]{8,}/gi, '<redacted>')
-    .replace(/\b[ut]-[\w-]{12,}\b/g, '<redacted>'));
+  return scrubSecrets(scrubTraceArtifactText(value));
 }
 
 function warn(operation: string, error: unknown): void {
@@ -191,18 +237,37 @@ function checkTraceDirectory(root: string, path: string): void {
   }
 }
 
-type TraceFiles = { dir: string; fd?: number };
+type TraceFiles = { dir: string; path: string; fd?: number };
 
 function withTraceFiles<T>(root: string, path: string, operation: (files: TraceFiles) => T): T {
   checkTraceDirectory(root, path);
-  if (process.platform !== 'linux') return operation({ dir: path });
+  if (process.platform !== 'linux') return operation({ dir: path, path });
   const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   const dir = `/proc/self/fd/${fd}`;
   try {
     // Anchor file operations to the validated directory even if a CLI swaps
     // out a leaf or a parent path between the check and the actual write.
     if (realpathSync(dir) !== path) throw new Error('session_trace_directory_changed');
-    return operation({ dir, fd });
+    return operation({ dir, path, fd });
+  } finally { closeSync(fd); }
+}
+
+function withArtifactDir<T>(parent: TraceFiles, name: 'inputs' | 'tools', operation: (files: TraceFiles) => T): T {
+  const child = join(parent.dir, name);
+  const path = join(parent.path, name);
+  let created = false;
+  try { mkdirSync(child, { mode: 0o700 }); created = true; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+
+  const fd = openSync(child, constants.O_RDONLY | constants.O_DIRECTORY | noFollow);
+  try {
+    const stat = fstatSync(fd);
+    const entry = lstatSync(child);
+    const dir = process.platform === 'linux' ? `/proc/self/fd/${fd}` : child;
+    if (!stat.isDirectory() || !entry.isDirectory() || entry.dev !== stat.dev || entry.ino !== stat.ino
+      || (stat.mode & 0o777) !== 0o700 || realpathSync(dir) !== path) throw new Error('invalid_trace_artifact_directory');
+    if (created && parent.fd !== undefined) fsyncSync(parent.fd);
+    return operation({ dir, path, fd });
   } finally { closeSync(fd); }
 }
 
@@ -267,7 +332,9 @@ function writeMeta(files: TraceFiles, meta: DiskMeta): void {
   else atomicWriteFileAtSync(files.fd, 'meta.json', data, opts);
 }
 
-function snapshotSkills(bot: BotConfig, workingDir: string | undefined, cliId: BotConfig['cliId']): OncallTraceMeta['loadedSkills'] {
+function snapshotSkills(
+  bot: BotConfig, workingDir: string | undefined, cliId: BotConfig['cliId'], hashDirectories = false,
+): { loadedSkills: OncallTraceMeta['loadedSkills']; hashes: SkillHash[] } {
   const bound = bot.oncallSelfImprovement?.skillPaths ?? [];
   const selected = new Set(directSkillNames(bot.skills));
   const packIds = packIdsInPolicy(bot.skills);
@@ -277,7 +344,7 @@ function snapshotSkills(bot: BotConfig, workingDir: string | undefined, cliId: B
       for (const name of directSkillNames(packs[id])) selected.add(name);
     }
   }
-  const candidates = improvementSkillCandidates(workingDir, { cliId, includeUserSkills: selected.size > 0 });
+  const candidates = improvementSkillCandidates(workingDir, { cliId, includeUserSkills: selected.size > 0, includeOversizedEntrypoints: true });
   const chosen = candidates.filter(candidate => candidate.scope === 'project' || selected.has(candidate.name));
   for (const path of bound) chosen.push({ name: basename(dirname(path)), path });
   if (selected.size) {
@@ -287,6 +354,9 @@ function snapshotSkills(bot: BotConfig, workingDir: string | undefined, cliId: B
   }
 
   const skills = new Map<string, OncallTraceMeta['loadedSkills'][number]>();
+  const hashes: SkillHash[] = [];
+  let project: string | undefined;
+  try { if (workingDir) project = realpathSync(expandHomePath(workingDir)); } catch { /* unavailable project */ }
   for (const candidate of chosen) {
     try {
       const path = realpathSync(candidate.path);
@@ -294,13 +364,13 @@ function snapshotSkills(bot: BotConfig, workingDir: string | undefined, cliId: B
       const fd = openTraceFile(path, constants.O_RDONLY);
       try {
         const content = readBoundedFileSync(fd, maxSkillBytes);
-        if (!content) continue;
-        const name = readSkillFrontmatter(content.toString('utf8')).name || candidate.name;
-        skills.set(path, { name, path, sha256: sha256(content) });
+        const name = content ? readSkillFrontmatter(content.toString('utf8')).name || candidate.name : candidate.name;
+        skills.set(path, content ? { name, path, sha256: sha256(content) } : { name, path, skipped: 'too_large' });
+        if (hashDirectories) hashes.push(hashTraceSkill(name, path, project));
       } finally { closeSync(fd); }
     } catch { /* One unavailable skill must not hide the rest of the snapshot. */ }
   }
-  return [...skills.values()];
+  return { loadedSkills: [...skills.values()], hashes };
 }
 
 function isProtected(bot: BotConfig, session: TraceSession, protection: Protection): boolean {
@@ -341,6 +411,10 @@ export function ensureSessionOncallTraceDir({
 
     const target = traceLockTarget(bot, session);
     const prepare = () => withTraceFiles(root, path, files => {
+      const cliSessionId = session.cliSessionId;
+      const checkpoint = traceAttempt('resolve transcript', () =>
+        withTraceTranscript(resolveSessionTranscriptPath(traceQuery(bot, session, cliId, workingDir)), (path, _kind, fd) => traceTranscriptEnd(path, fd)));
+      const transcriptPath = checkpoint?.path;
       let meta: DiskMeta;
       try {
         meta = readMeta(files, bot, session);
@@ -352,6 +426,8 @@ export function ensureSessionOncallTraceDir({
           sessionId: session.sessionId,
           larkAppId: bot.larkAppId,
           cliId,
+          cliSessionId,
+          transcriptPath,
           model,
           chatId: session.chatId,
           chatName: session.chatDisplayName ? scrubTraceText(session.chatDisplayName) : undefined,
@@ -364,7 +440,8 @@ export function ensureSessionOncallTraceDir({
           status: 'active',
           turnCount: 0,
           recordedTurnIds: [],
-          loadedSkills: snapshotSkills(bot, workingDir, cliId),
+          loadedSkills: snapshotSkills(bot, workingDir, cliId).loadedSkills,
+          artifactCursor: checkpoint,
         };
         writeMeta(files, meta);
         return path;
@@ -376,11 +453,12 @@ export function ensureSessionOncallTraceDir({
       // An explicit resume can reactivate a closed BotMux session under the
       // same ID. Keep its directory and history and reset the active metadata.
       if (meta.status === 'closed' && stillActive && !stillActive()) return undefined;
-      const loadedSkills = snapshotSkills(bot, workingDir, cliId);
+      const { loadedSkills } = snapshotSkills(bot, workingDir, cliId);
       if (meta.status === 'closed' || meta.cliId !== cliId || meta.model !== model || meta.workingDir !== workingDir
+        || meta.cliSessionId !== cliSessionId || meta.transcriptPath !== transcriptPath
         || JSON.stringify(meta.loadedSkills) !== JSON.stringify(loadedSkills)) {
         writeMeta(files, {
-          ...meta, cliId, model, workingDir, loadedSkills, status: 'active', closedAt: null, updatedAt: now.toISOString(),
+          ...meta, cliId, cliSessionId, transcriptPath, model, workingDir, loadedSkills, status: 'active', closedAt: null, updatedAt: now.toISOString(),
         });
       }
       return path;
@@ -414,6 +492,9 @@ function reconcileAppend(files: TraceFiles, fd: number, meta: DiskMeta): DiskMet
       throw new Error('session_trace_events_changed');
     }
     recovered = { ...previous, ...pending.progress };
+    for (const field of clearedProgressFields) {
+      if (pending.cleared?.includes(field)) delete recovered[field];
+    }
   } else if (size > pending.offset) {
     // Only an incomplete record is removed. All completed history stays intact.
     ftruncateSync(fd, pending.offset);
@@ -426,7 +507,8 @@ function reconcileAppend(files: TraceFiles, fd: number, meta: DiskMeta): DiskMet
 function appendEvent(files: TraceFiles, fd: number, meta: DiskMeta, event: string, progress: TraceProgress): void {
   const data = Buffer.from(event + '\n');
   if (data.length > maxEventBytes) throw new Error('session_trace_event_too_large');
-  const pendingAppend = { offset: fstatSync(fd).size, bytes: data.length, sha256: sha256(data), progress };
+  const cleared = clearedProgressFields.filter(field => meta[field] !== undefined && progress[field] === undefined);
+  const pendingAppend = { offset: fstatSync(fd).size, bytes: data.length, sha256: sha256(data), progress, cleared };
   writeMeta(files, { ...meta, pendingAppend });
   writeFileSync(fd, data);
   fsyncSync(fd);
@@ -462,10 +544,10 @@ function stablePrefixSha256(messages: readonly InsightConversationMessage[], see
 }
 
 function encodeTurn(
-  header: object, delta: object, messages: InsightConversationMessage[], hasMore: boolean,
+  header: object, delta: { fromOffset: number }, messages: InsightConversationMessage[], hasMore: boolean,
 ): { event: string; encodedCount: number } {
-  const prefix = encodeSafeEvent({ ...header, conversationDelta: delta }).slice(0, -2) + ',"messages":[';
-  const fromOffset = (delta as { fromOffset: number }).fromOffset;
+  const prefix = JSON.stringify({ ...header, conversationDelta: delta }).slice(0, -2) + ',"messages":[';
+  const { fromOffset } = delta;
   const suffix = (throughOffset: number, truncated: boolean) =>
     `],"throughOffset":${throughOffset}${truncated ? ',"truncated":true' : ''}}}`;
   // Reserve the longest possible suffix up front. throughOffset lives after the
@@ -487,15 +569,143 @@ function encodeTurn(
   };
 }
 
+function traceQuery(bot: BotConfig, session: TraceSession, cliId: BotConfig['cliId'], cwd?: string) {
+  return { sessionId: session.sessionId, larkAppId: bot.larkAppId, cliId, cliSessionId: session.cliSessionId, cwd, fresh: true };
+}
+
+type ToolFile = { seq: number; callId?: string; toolName: string; file: string; truncated: boolean };
+
+function publishTurnArtifacts(
+  files: TraceFiles, turn: TraceTurn, at: string, captured: CapturedInput | undefined, artifacts?: TranscriptArtifacts,
+): { inputFile?: string; toolFiles?: ToolFile[]; toolFilesTruncated?: true } {
+  const safeId = safeTraceTurnId(turn.turnId);
+  const turnId = traceLabel(turn.turnId, 256);
+  let inputFile: string | undefined;
+  const text = captured?.text ?? artifacts?.prompt;
+  if (text || captured?.truncated) {
+    const leaf = safeId + '.json';
+    inputFile = traceAttempt('write input artifact', () => withArtifactDir(files, 'inputs', dir => {
+      const saved = persistTraceArtifact(dir.dir, dir.fd, leaf, () => encodeTraceArtifact({
+        schemaVersion: 1, turnId, at, dispatchAttempt: turn.dispatchAttempt,
+        senderOpenId: turn.senderOpenId && traceLabel(turn.senderOpenId, 128),
+        source: captured ? 'dispatch' : 'transcript',
+      }, { text }, captured?.truncated));
+      if (saved.schemaVersion !== 1 || saved.turnId !== turnId || typeof saved.text !== 'string') {
+        throw new Error('invalid_trace_input_artifact');
+      }
+      return 'inputs/' + leaf;
+    }));
+  }
+  let toolFilesTruncated = artifacts?.truncated === true;
+  const toolFiles: ToolFile[] = [];
+  if (artifacts?.tools.length) {
+    const written = traceAttempt('write tool artifacts', () => withArtifactDir(files, 'tools', dir => {
+      let next = 1;
+      for (const tool of artifacts.tools) {
+        const callId = traceLabel(tool.callId, 96);
+        const toolName = traceLabel(tool.toolName, 96);
+        const fields = { input: tool.input, ...(tool.status === 'pending' ? {} : { output: tool.output }) };
+        let matched = false;
+        while (next <= maxTraceTools) {
+          const seq = next++;
+          const leaf = `${safeId}-${String(seq).padStart(3, '0')}.json`;
+          const saved = traceAttempt('write tool artifact', () =>
+            persistTraceArtifact(dir.dir, dir.fd, leaf, () => encodeTraceArtifact(
+              { schemaVersion: 1, turnId, seq, callId, toolName, status: tool.status, at },
+              fields, artifacts.truncated && tool.status === 'pending',
+            )));
+          if (!saved || saved.schemaVersion !== 1 || saved.turnId !== turnId || saved.seq !== seq
+            || typeof saved.truncated !== 'boolean') break;
+          // A later dispatch attempt of this turn shares the filename
+          // namespace. Leave earlier calls in place and append new ones.
+          if (saved.callId !== callId || saved.toolName !== toolName) continue;
+          toolFiles.push({ seq, callId, toolName, file: 'tools/' + leaf, truncated: saved.truncated });
+          matched = true;
+          break;
+        }
+        if (!matched) toolFilesTruncated = true;
+      }
+      return true;
+    }));
+    if (!written) toolFilesTruncated = true;
+  }
+  return {
+    inputFile, toolFiles: toolFiles.length ? toolFiles : undefined,
+    toolFilesTruncated: toolFilesTruncated ? true : undefined,
+  };
+}
+
+function turnWithSkills(
+  header: object, hashes: SkillHash[], delta: { fromOffset: number }, messages: InsightConversationMessage[], hasMore: boolean,
+) {
+  const skillsHash: SkillHash[] = [];
+  // Keep artifact references first. Fill the remaining header budget before
+  // giving any space to conversation messages.
+  let bytes = Buffer.byteLength(JSON.stringify({ ...header, skillsHash, skillsHashTruncated: true, conversationDelta: delta })) + 64;
+  for (const skill of hashes) {
+    const clean = { ...skill, name: traceLabel(skill.name, 256), path: traceLabel(skill.path, 4096) };
+    bytes += Buffer.byteLength(JSON.stringify(clean)) + 1;
+    if (bytes > maxEventBytes) break;
+    skillsHash.push(clean);
+  }
+  return encodeTurn({ ...header, skillsHash, skillsHashTruncated: skillsHash.length < hashes.length || undefined },
+    delta, messages, hasMore);
+}
+
+function traceConversationRange(
+  previous: MessageCursor | undefined, transcript: string,
+  projection: ReturnType<typeof buildSafeInsightConversation> | undefined, gap: boolean,
+) {
+  const available = projection?.messages ?? [];
+  let offset = previous?.transcript === transcript ? previous.offset : 0;
+  let cursor = previous;
+  let prefixSha256: string | undefined;
+  let messages = available;
+  let gapCleared = false;
+  if (gap) {
+    // A protected turn may have advanced the transcript without publishing
+    // conversation. Prove a complete prefix before resuming visible deltas.
+    messages = [];
+    if (projection?.status === 'ok' && !projection.partial) {
+      offset = available.length;
+      prefixSha256 = stablePrefixSha256(available);
+      cursor = { transcript, offset, prefixSha256 };
+      gapCleared = true;
+    }
+    return { cursor, offset, messages, prefixSha256, gapCleared };
+  }
+  if (offset > 0 && projection?.status === 'ok') {
+    if (available.length < offset) {
+      if (!projection.partial) offset = 0;
+      else {
+        messages = [];
+        prefixSha256 = previous?.prefixSha256;
+      }
+    } else {
+      const candidate = stablePrefixSha256(available.slice(0, offset));
+      if (previous?.prefixSha256 !== candidate) offset = 0;
+      else {
+        prefixSha256 = candidate;
+        messages = available.slice(offset);
+      }
+    }
+  }
+  if (projection?.status === 'ok' && (!projection.partial || projection.total > offset)) {
+    cursor = { transcript, offset, ...(prefixSha256 ? { prefixSha256 } : {}) };
+  }
+  return { cursor, offset, messages, prefixSha256, gapCleared };
+}
+
 export async function recordOncallTraceTurn({
-  bot, session, protection, turn, now = new Date(),
-}: TraceContext & { protection: Protection; turn: TraceTurn }): Promise<void> {
+  bot, session, protection, turn, now = new Date(), isSessionProtected,
+}: TraceContext & { protection: Protection; turn: TraceTurn; isSessionProtected?: () => boolean }): Promise<void> {
+  const captureKey = inputKey(session.sessionId, turn.turnId, turn.dispatchAttempt);
+  const protectedNow = () => isProtected(bot, session, protection) || isSessionProtected?.() === true;
   try {
     const path = session.oncallTraceDir;
     if (!path || !isOncallTraceEligible(bot, session)) return;
     await withQueuedTraceLock(traceLockTarget(bot, session), () => {
       if (!isOncallTraceEligible(bot, session)) return;
-      const redacted = isProtected(bot, session, protection);
       withTraceFiles(sessionTraceRoot(bot, session), path, files => {
         const stored = readMeta(files, bot, session);
         withEventFile(join(files.dir, 'events.jsonl'), fd => {
@@ -507,107 +717,114 @@ export async function recordOncallTraceTurn({
           const { turnId, dispatchAttempt, senderOpenId, status: terminalStatus } = turn;
           const status = turnFinishedStatus(terminalStatus);
           const cliId = session.cliId ?? session.cliLaunchSnapshot?.cliId ?? bot.cliId;
+          const cliSessionId = session.cliSessionId;
           const model = session.model ?? bot.model;
           const workingDir = session.workingDir ?? meta.workingDir;
+          const query = traceQuery(bot, session, cliId, workingDir);
+          const header = { at, turnId: traceLabel(turnId, 256), status, terminalStatus };
           const progressBase: TraceProgress = {
-            cliId, model, workingDir,
+            cliId, cliSessionId, transcriptPath: meta.transcriptPath, model, workingDir,
             status: meta.status, closedAt: meta.closedAt, updatedAt: at,
-            turnCount: meta.turnCount + (alreadyRecorded ? 0 : 1),
+            turnCount: meta.turnCount + Number(!alreadyRecorded),
             recordedTurnIds: alreadyRecorded
               ? meta.recordedTurnIds : [...meta.recordedTurnIds, key].slice(-maxRecordedTurns),
+            artifactCursor: meta.artifactCursor, protectedGap: meta.protectedGap,
           };
-          if (redacted) {
-            if (!alreadyRecorded) {
-              appendEvent(files, fd, meta,
-                encodeSafeEvent({ type: 'turn_redacted', at, turnId, status, terminalStatus, reason: 'protected_results' }),
-                { ...progressBase, messageCursor: meta.messageCursor });
-            }
-            return;
-          }
 
-          let cursor = meta.messageCursor;
-          let project = workingDir;
-          try { if (workingDir) project = realpathSync(expandHomePath(workingDir)); } catch { /* use the selected path */ }
-          const query = {
-            sessionId: session.sessionId, larkAppId: bot.larkAppId, cliId,
-            cliSessionId: session.cliSessionId, cwd: workingDir,
+          const redacted = protectedNow();
+          const resolved = redacted ? null
+            : traceAttempt('resolve settled transcript', () => resolveSessionTranscriptPath(query)) ?? null;
+          const gap = meta.protectedGap === true;
+          const native = redacted || alreadyRecorded ? undefined
+            : traceAttempt('read transcript artifacts', () => withTraceTranscript(resolved, (path, kind, transcriptFd) => {
+              const end = traceTranscriptEnd(path, transcriptFd);
+              const boundary = meta.artifactCursor;
+              const canRead = !gap || boundary?.path === path
+                && boundary.dev === end.dev && boundary.ino === end.ino && boundary.offset <= end.offset;
+              const captured = capturedInputs.get(captureKey);
+              return { end, canRead, artifacts: canRead
+                ? readTranscriptArtifacts(path, kind, transcriptFd, boundary, turnId, captured?.text) : undefined };
+            }));
+          const projection = redacted || alreadyRecorded && gap ? undefined : traceAttempt('read conversation delta', () =>
+            buildSafeInsightConversation(query, {
+              offset: 0, limit: 200, maxTranscriptBytes: maxTraceTranscriptBytes,
+              transcriptResolution: resolved, returnAll: true,
+            }));
+          const hashes = redacted || alreadyRecorded ? [] :
+            traceAttempt('hash skills', () => snapshotSkills(bot, workingDir, cliId, true).hashes) ?? [];
+
+          const publish = () => {
+            if (redacted || protectedNow()) {
+              if (alreadyRecorded) return;
+              const checkpoint = traceAttempt('checkpoint protected transcript', () =>
+                withTraceTranscript(resolveSessionTranscriptPath(query), (path, _kind, transcriptFd) =>
+                  traceTranscriptEnd(path, transcriptFd)));
+              appendEvent(files, fd, meta,
+                encodeSafeEvent({ type: 'turn_redacted', ...header, reason: 'protected_results' }),
+                { ...progressBase, transcriptPath: checkpoint?.path, messageCursor: meta.messageCursor,
+                  artifactCursor: checkpoint, protectedGap: true });
+              return;
+            }
+            if (alreadyRecorded && gap) return;
+
+            let transcriptPath = resolved?.path ?? workingDir;
+            try { if (transcriptPath) transcriptPath = realpathSync(expandHomePath(transcriptPath)); }
+            catch { /* Use the resolved path as the projection identity. */ }
+            const transcript = JSON.stringify([cliId, cliSessionId, transcriptPath]);
+            const range = traceConversationRange(meta.messageCursor, transcript, projection, gap);
+            let { cursor, offset, messages, prefixSha256 } = range;
+            const delta = {
+              status: projection?.status ?? 'parse_error',
+              ...(projection?.partial ? { partial: true } : {}),
+            };
+            const turnHeader = {
+              type: 'turn', ...header, dispatchAttempt,
+              senderOpenId: senderOpenId && traceLabel(senderOpenId, 128),
+            };
+            let firstHeader: object | undefined;
+            if (!alreadyRecorded) {
+              const artifacts = publishTurnArtifacts(files, turn, at, capturedInputs.get(captureKey), native?.artifacts);
+              firstHeader = {
+                ...turnHeader, ...artifacts,
+                toolFilesTruncated: (gap && !native?.canRead) || artifacts.toolFilesTruncated || undefined,
+              };
+              progressBase.transcriptPath = native?.end.path;
+              progressBase.artifactCursor = (native?.artifacts?.cursor ?? native?.end) ?? meta.artifactCursor;
+              progressBase.protectedGap = gap && !range.gapCleared || undefined;
+            }
+
+            let currentMeta = meta;
+            while (messages.length || firstHeader) {
+              const batchDelta = { ...delta, fromOffset: offset };
+              const batch = firstHeader
+                ? turnWithSkills(firstHeader, hashes, batchDelta, messages, gap)
+                : encodeTurn(turnHeader, batchDelta, messages, false);
+              if (batch.encodedCount) {
+                const consumed = messages.slice(0, batch.encodedCount);
+                offset += batch.encodedCount;
+                prefixSha256 = stablePrefixSha256(consumed, prefixSha256);
+                cursor = { transcript, offset, prefixSha256 };
+                messages = messages.slice(batch.encodedCount);
+              } else if (!firstHeader) {
+                throw new Error('session_trace_message_too_large');
+              }
+              // Advance only the conversation messages this event actually
+              // contains. The first event also commits the artifact cursor and
+              // receipt. Retried continuations never reassign native tools.
+              const progress = { ...progressBase, messageCursor: cursor };
+              appendEvent(files, fd, currentMeta, batch.event, progress);
+              currentMeta = { ...currentMeta, ...progress };
+              firstHeader = undefined;
+            }
           };
-          const resolved = resolveSessionTranscriptPath(query);
-          let transcriptPath = resolved?.path ?? project;
-          if (resolved) {
-            try { transcriptPath = realpathSync(resolved.path); } catch { transcriptPath = resolved.path; }
-          }
-          const transcript = JSON.stringify([cliId, session.cliSessionId, transcriptPath]);
-          let offset = cursor?.transcript === transcript ? cursor.offset : 0;
-          const projection = buildSafeInsightConversation(query, {
-            offset: 0, limit: 200, maxTranscriptBytes: maxTraceTranscriptBytes,
-            transcriptResolution: resolved, returnAll: true,
-          });
-          let messages = projection.messages;
-          let prefixSha256: string | undefined;
-          if (offset > 0 && projection.status === 'ok') {
-            if (projection.messages.length < offset) {
-              if (!projection.partial) offset = 0;
-              else {
-                // An over-budget projection cannot prove a shorter prefix. Keep
-                // the old offset without pretending the file was truncated.
-                messages = [];
-                prefixSha256 = cursor?.prefixSha256;
-              }
-            } else {
-              const candidate = stablePrefixSha256(projection.messages.slice(0, offset));
-              if (cursor?.prefixSha256 !== candidate) offset = 0;
-              else {
-                prefixSha256 = candidate;
-                messages = projection.messages.slice(offset);
-              }
-            }
-          }
-          if (offset === 0) messages = projection.messages;
-          const observed = projection.status === 'ok' && (!projection.partial || projection.total > offset);
-          let currentMeta = meta;
-          let wroteBatch = false;
-          for (;;) {
-            if (messages.length === 0) {
-              if (!alreadyRecorded && !wroteBatch) {
-                if (observed) cursor = { transcript, offset, ...(prefixSha256 ? { prefixSha256 } : {}) };
-                const encoded = encodeTurn(
-                  { type: 'turn', at, turnId, dispatchAttempt, status, terminalStatus, senderOpenId },
-                  {
-                    status: projection.status, ...(projection.partial ? { partial: true } : {}),
-                    fromOffset: offset,
-                  },
-                  [], false,
-                );
-                appendEvent(files, fd, currentMeta, encoded.event, { ...progressBase, messageCursor: cursor });
-              }
-              break;
-            }
-            // Native conversation entries carry native turn indexes, which aren't
-            // BotMux settlement IDs. Each batch is an honest transcript delta;
-            // only actually encoded entries advance the durable cursor.
-            const encoded = encodeTurn(
-              { type: 'turn', at, turnId, dispatchAttempt, status, terminalStatus, senderOpenId },
-              {
-                status: projection.status, ...(projection.partial ? { partial: true } : {}),
-                fromOffset: offset,
-              },
-              messages, false,
-            );
-            if (encoded.encodedCount < 1) throw new Error('session_trace_message_too_large');
-            const consumed = messages.slice(0, encoded.encodedCount);
-            offset += encoded.encodedCount;
-            prefixSha256 = stablePrefixSha256(consumed, prefixSha256);
-            cursor = { transcript, offset, prefixSha256 };
-            appendEvent(files, fd, currentMeta, encoded.event, { ...progressBase, messageCursor: cursor });
-            currentMeta = { ...currentMeta, ...progressBase, messageCursor: cursor };
-            messages = messages.slice(encoded.encodedCount);
-            wroteBatch = true;
-          }
-      });
+
+          if (protection.withTraceProtectionFence) protection.withTraceProtectionFence(session.chatId, publish);
+          else publish();
+        });
       });
     });
   } catch (error) { warn('record settled turn', error); }
+  finally { capturedInputs.delete(captureKey); }
 }
 
 export async function recordOncallTraceClosed({
@@ -618,6 +835,7 @@ export async function recordOncallTraceClosed({
     if (!path) return;
     await withQueuedTraceLock(traceLockTarget(bot, session), () => {
       if (stillClosed && !stillClosed()) return;
+      clearOncallTraceInputs(session.sessionId);
       withTraceFiles(sessionTraceRoot(bot, session), path, files => {
         const stored = readMeta(files, bot, session);
         withEventFile(join(files.dir, 'events.jsonl'), fd => {
@@ -625,9 +843,11 @@ export async function recordOncallTraceClosed({
           if (meta.status === 'closed') return;
           const at = now.toISOString();
           appendEvent(files, fd, meta, encodeSafeEvent({ type: 'session_closed', at, reason }), {
-            cliId: meta.cliId, model: meta.model, workingDir: meta.workingDir,
+            cliId: meta.cliId, cliSessionId: meta.cliSessionId, transcriptPath: meta.transcriptPath,
+            model: meta.model, workingDir: meta.workingDir,
             status: 'closed', closedAt: at, updatedAt: at, turnCount: meta.turnCount,
             recordedTurnIds: meta.recordedTurnIds, messageCursor: meta.messageCursor,
+            artifactCursor: meta.artifactCursor, protectedGap: meta.protectedGap,
           });
       });
       });

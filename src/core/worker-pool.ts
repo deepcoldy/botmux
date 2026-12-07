@@ -372,7 +372,10 @@ import { buildTrustedResultDeliveryCard } from '../im/lark/trusted-result-delive
 import { resolvePluginResultAccessUrl } from './plugin-result-access-url.js';
 import { PluginResultArtifactStore } from './plugins/mcp/result-artifact-store.js';
 import { ProtectedResultStore } from '../services/protected-result-store.js';
-import { ensureSessionOncallTraceDir, recordOncallTraceClosed, recordOncallTraceTurn } from '../services/oncall-trace.js';
+import {
+  captureOncallTraceInput, ensureSessionOncallTraceDir,
+  recordOncallTraceClosed, recordOncallTraceTurn,
+} from '../services/oncall-trace.js';
 import { deliverProtectedResult, ProtectedResultDeliveryError } from '../services/protected-result-delivery.js';
 import { replyWithImageFallback } from '../im/lark/card-image-fallback.js';
 import { resolveReplyImages, type ReplyImageState } from '../im/lark/reply-images.js';
@@ -1753,6 +1756,17 @@ function workerOncallTraceDir(
   }
 }
 
+function rememberOncallTraceDispatch(
+  ds: DaemonSession, turnId: string | undefined, text: string, attempt?: number,
+): void {
+  if (!turnId || !text || ds.session.protectedResults) return;
+  try {
+    captureOncallTraceInput(ds.session, turnId, text, attempt);
+  } catch {
+    logger.warn('[oncall-trace] WARN capture dispatched input');
+  }
+}
+
 function queueOncallTraceTurn(
   larkAppId: string,
   session: Session | undefined,
@@ -1766,11 +1780,12 @@ function queueOncallTraceTurn(
   setImmediate(() => {
     try {
       const bot = getBot(larkAppId).config;
-      if (!bot.defaultOncall?.enabled || !bot.defaultOncall.traceDir) return;
       const settled = captured ?? (workerlessSessionId ? sessionStore.getOwnedSession(workerlessSessionId) : undefined);
       if (!settled?.oncallTraceDir) return;
       void recordOncallTraceTurn({
         bot, session: settled, now,
+        isSessionProtected: () => session?.protectedResults === true
+          || sessionStore.getSessionFresh(settled.sessionId)?.protectedResults === true,
         protection: new ProtectedResultStore(config.session.dataDir),
         turn: { ...turn, senderOpenId },
       });
@@ -5660,6 +5675,9 @@ export function ensureReadonlyTaskContinuationAttached(
             authorizationMode: 'inherited',
           },
         } satisfies Extract<DaemonToWorker, { type: 'message' }>);
+        if (ds.session.oncallTraceDir) {
+          rememberOncallTraceDispatch(ds, dispatch.turnId, dispatch.prompt, dispatch.dispatchAttempt);
+        }
         ds.activeInteractiveTurn = {
           turnId: dispatch.turnId,
           caller: { ...current.trustedCaller },
@@ -19590,6 +19608,10 @@ function sendOrdinaryImDeliveryAttempt(record: OrdinaryImDelivery): boolean {
         + `turn=${record.turnId.substring(0, 16)} generation=${record.workerGeneration} attempt=${attempt}`,
       );
     });
+    if (record.ds.session.oncallTraceDir) {
+      rememberOncallTraceDispatch(record.ds, record.turnId,
+        record.message.type === 'init' ? record.message.prompt : record.message.content, record.message.dispatchAttempt);
+    }
     // send() false is backpressure, not rejection; its callback can still succeed.
     acceptQueuedRecoveryReplyCardHandoff(record.ds, record.turnId);
   } catch (err) {
@@ -20197,6 +20219,9 @@ export function sendWorkerSessionInput(
       }
       if (!current(queued)) { abort(queued); return; }
       const sent = worker.send(annotated);
+      if (annotated.type === 'message' && ds.session.oncallTraceDir) {
+        rememberOncallTraceDispatch(ds, annotated.turnId, annotated.content, annotated.dispatchAttempt);
+      }
       if (onIpcDispatched && sent !== false && ds.worker === worker && canForkRegisteredSession(ds)) onIpcDispatched();
     } catch (error) {
       if (!queued) throw error;
@@ -21396,6 +21421,9 @@ function releaseTransferInputGate(
           if (!afterWorkerIpcBootstrap(worker, () => {
             if (!assistantTransferInputDeliveryAllowed(ds, message, 'transfer replay after bootstrap')) return;
             const sent = worker.send(message);
+            if (message.type === 'message' && ds.session.oncallTraceDir) {
+              rememberOncallTraceDispatch(ds, message.turnId, message.content, message.dispatchAttempt);
+            }
             const listenerRaw = ds.messageListenerPassthrough;
             // A buffered raw command gains the replacement's generation only at
             // actual replay. A newer business input keeps the old marker superseded.
@@ -24698,6 +24726,9 @@ export function promoteQueuedActivationTail(
       ...(vcMeetingImTurnOrigin ? { vcMeetingImTurnOrigin } : {}),
       ...(admittedExecution ? { sessionCommand: { version: 2 as const, execution: admittedExecution } } : {}),
     } as DaemonToWorker);
+    if (ds.session.oncallTraceDir) {
+      rememberOncallTraceDispatch(ds, head.turnId, exactInput.content, head.dispatchAttempt);
+    }
     if (head.turnId) acceptQueuedRecoveryReplyCardHandoff(ds, head.turnId);
     rememberScheduledTurnCaller(ds, head.turnId, exactInput.trustedCaller);
     recordAdmittedOrdinaryUserTurn(ds, head.turnId, {
@@ -28325,6 +28356,9 @@ function forkWorkerPrepared(
       if (!continuationStillAllowed()) delete initMsg.deploymentContinuation;
       onIpcDispatchAttempted?.();
       const sent = worker.send(initMsg);
+      if (ds.session.oncallTraceDir) {
+        rememberOncallTraceDispatch(ds, initMsg.turnId, initMsg.prompt, initMsg.dispatchAttempt);
+      }
       // Backpressure is not a refusal: the transport still owns the message.
       if (initAttributionTurnId && ds.worker === worker) acceptQueuedRecoveryReplyCardHandoff(ds, initAttributionTurnId);
       if (sent !== false && ds.worker === worker) {
@@ -43369,6 +43403,9 @@ function forkAdoptWorkerUnmetered(
     if (ds.worker !== worker || ds.workerGeneration !== workerGeneration || !canForkRegisteredSession(ds)) return;
     opts?.onIpcDispatchAttempted?.();
     worker.send(initMsg);
+    if (initMsg.type === 'init' && ds.session.oncallTraceDir) {
+      rememberOncallTraceDispatch(ds, initMsg.turnId, initMsg.prompt, initMsg.dispatchAttempt);
+    }
   });
   } catch (err) {
     if (ds.initConfig === initMsg) ds.initConfig = previousInitConfig;

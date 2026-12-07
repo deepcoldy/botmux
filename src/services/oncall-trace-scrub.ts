@@ -1,0 +1,121 @@
+const redacted = '<redacted>';
+const sensitiveKey = /^(?:api[-_]?key|auth(?:orization)?|key|pass(?:word|wd)|pwd|(?:access[-_]|refresh[-_]|session[-_]|view[-_]?)?token|secret|sig(?:nature)?|credential|botmux_[\w-]{1,128}|[\w-]{1,128}[-_](?:api[-_]?key|token|secret|password|passwd|pwd|signature|credential))$/i;
+
+// Recognize bounded prefixes. Scan values forward to their delimiters so a
+// long credential is removed whole without backtracking or exposing a suffix.
+const direct = /\b(?:sk-[\w-]{6}|xox[baprs]-[\w-]{10}|(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[\da-zA-Z]{20}|github_pat_[\w]{20}|[ut]-[\w-]{12}|eyJ[\w-]{8}|(?:Bearer|Basic)[ \t])/;
+const assignment = /(?<![\w-])(?:--?([\w-]{1,128})(?=[\s=:])|["']?([a-zA-Z][\w-]{0,127})["']?(?=[ \t]{0,64}[=:]))/;
+const tokenChar = /[\w-]/;
+const authChar = /[^\s<>"'`&,;\])}]/;
+const urlChar = /[^\s<>"'`]/;
+const urlPrefix = /https?:\/\//;
+const authPrefix = /^(?:bearer|basic)[ \t]/i;
+
+export function isTraceSecretKey(key: string): boolean {
+  return key.length <= 128 && sensitiveKey.test(key);
+}
+
+function scan(text: string, start: number, predicate: RegExp): number {
+  let end = start;
+  while (end < text.length && predicate.test(text[end]!)) end++;
+  return end;
+}
+
+function urlEnd(text: string, start: number): number {
+  let end = scan(text, start, urlChar);
+  while (text.startsWith(redacted, end)) end = scan(text, end + redacted.length, urlChar);
+  return end;
+}
+
+function directEnd(text: string, head: string, start: number): number {
+  if (authPrefix.test(head)) return scan(text, scan(text, start, /[ \t]/), authChar);
+  const end = scan(text, start, tokenChar);
+  if (!/^eyJ/i.test(head)) return end;
+  if (text[end] !== '.') return -1;
+  const payload = scan(text, end + 1, tokenChar);
+  if (payload < end + 7 || text[payload] !== '.') return -1;
+  const signature = scan(text, payload + 1, tokenChar);
+  return signature >= payload + 5 ? signature : -1;
+}
+
+function assignmentEnd(text: string, start: number): number {
+  const quote = text[start];
+  if (quote === '"' || quote === "'") {
+    let end = start + 1;
+    while (end < text.length && text[end] !== quote) end += text[end] === '\\' && end + 1 < text.length ? 2 : 1;
+    return end;
+  }
+  const prefix = text.slice(start, start + 8);
+  const auth = authPrefix.exec(prefix);
+  if (auth) return directEnd(text, auth[0], start + auth[0].length);
+  if (/^https?:\/\//i.test(prefix)) return urlEnd(text, start);
+  return scan(text, start, /[^\s&,"'`\])}<>;]/);
+}
+
+function scrub(text: string, includeUrls: boolean): string {
+  const matches = new RegExp((includeUrls ? urlPrefix.source + '|' : '') + direct.source + '|' + assignment.source, 'gi');
+  const parts: string[] = [];
+  let used = 0;
+  for (let match; (match = matches.exec(text));) {
+    const head = match[0];
+    let start = match.index;
+    let end: number;
+    let substitute = redacted;
+    if (includeUrls && /^https?:\/\//i.test(head)) {
+      end = urlEnd(text, matches.lastIndex);
+      substitute = scrubUrl(text.slice(start, end), head.length);
+    } else if (match[1] || match[2]) {
+      if (!isTraceSecretKey(match[1] ?? match[2]!)) continue;
+      start = scan(text, matches.lastIndex, /[ \t]/);
+      if (text[start] === '=' || text[start] === ':') start = scan(text, start + 1, /[ \t]/);
+      else if (start === matches.lastIndex || !match[1]) continue;
+      end = assignmentEnd(text, start);
+      if (text[start] === '"' || text[start] === "'") start++;
+    } else {
+      end = directEnd(text, head, matches.lastIndex);
+      if (end === matches.lastIndex && authPrefix.test(head)) continue;
+    }
+    if (end <= start) continue;
+    parts.push(text.slice(used, start), substitute);
+    used = matches.lastIndex = end;
+  }
+  return used ? parts.join('') + text.slice(used) : text;
+}
+
+function decodeQuery(value: string): string {
+  const normalized = value.replace(/\+/g, ' ');
+  try { return decodeURIComponent(normalized); }
+  catch { return normalized.replace(/%([\da-f]{2})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16))); }
+}
+
+function scrubUrl(url: string, schemeLength: number): string {
+  const queryAt = url.indexOf('?');
+  const fragmentAt = url.indexOf('#');
+  const hasQuery = queryAt !== -1 && (fragmentAt === -1 || fragmentAt > queryAt);
+  const pathEnd = hasQuery ? queryAt : fragmentAt === -1 ? url.length : fragmentAt;
+  let path = url.slice(0, pathEnd);
+  const authority = path.slice(schemeLength).split('/', 1)[0]!;
+  const userInfoEnd = authority.lastIndexOf('@');
+  if (userInfoEnd !== -1) path = path.slice(0, schemeLength) + redacted + path.slice(schemeLength + userInfoEnd);
+  const fragment = fragmentAt === -1 ? '' : scrub(url.slice(fragmentAt), false);
+  if (!hasQuery) return scrub(path, false) + fragment;
+
+  const query = url.slice(queryAt + 1, fragmentAt === -1 ? undefined : fragmentAt);
+  const entries = query.split(/(&(?:amp;)?)/i).map((entry, index) => {
+    if (index % 2) return entry;
+    const equal = entry.indexOf('=');
+    if (equal === -1) return scrub(entry, false);
+    const value = entry.slice(equal + 1);
+    const key = decodeQuery(entry.slice(0, equal));
+    const decoded = decodeQuery(value);
+    return entry.slice(0, equal + 1) + (
+      isTraceSecretKey(key) || key.toLowerCase() === 't' && decoded.length >= 8 || scrub(decoded, false) !== decoded
+        ? redacted : value
+    );
+  });
+  return scrub(path, false) + '?' + entries.join('') + fragment;
+}
+
+export function scrubTraceArtifactText(value: string): string {
+  return scrub(value, true);
+}
