@@ -2864,11 +2864,16 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
   // ran. Keeping the launcher's retired binding strands the live runtime and
   // its crash recovery while the worker itself remains alive. The same-process
   // proof still leaves delayed exits from a replaced backend in history.
+  const sameProcessRuntimeObservation = msg.type === 'active_runtime'
+    || msg.type === 'native_reasoning'
+    || msg.type === 'claude_effort'
+    || msg.type === 'model_fallback'
+    || msg.type === 'codex_service_tier';
   const liveProcessOrigin = msg.type === 'claude_exit'
     ? workerSessionEventScope.physicalExitOrigin()
     : msg.type === 'restart_result'
       ? workerSessionEventScope.liveProcessOrigin()
-      : msg.type === 'cli_frozen' || (msg.type === 'user_notify' && !isStructuredNoticeProtocolMessage(msg))
+      : sameProcessRuntimeObservation || msg.type === 'cli_frozen' || (msg.type === 'user_notify' && !isStructuredNoticeProtocolMessage(msg))
         ? workerSessionEventScope.sameProcessAssignedOrigin?.(
             'turnId' in msg ? msg.turnId : undefined,
             'dispatchAttempt' in msg ? msg.dispatchAttempt : undefined,
@@ -2887,8 +2892,9 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
   // Keep its frozen runtime, without claiming execution acceptance.
   // The native conversation ID is also learned before the first input runs;
   // its turnId is display context, not proof that this attempt was accepted.
-  // Frozen-CLI evidence concerns the physical process even when its last input was never accepted.
-  if (msg.type === 'claude_exit' || msg.type === 'cli_frozen' || msg.type === 'local_process_attestation' || msg.type === 'bytedcli_containment' || msg.type === 'cli_session_id') delete context.scope.execution;
+  // Frozen-CLI evidence and turnless runtime observations concern the physical
+  // process even when armed inside an earlier turn's async context.
+  if (sameProcessRuntimeObservation || msg.type === 'claude_exit' || msg.type === 'cli_frozen' || msg.type === 'local_process_attestation' || msg.type === 'bytedcli_containment' || msg.type === 'cli_session_id') delete context.scope.execution;
   // Queue observations belong to this worker process, not to a turn or a
   // runtime: they span turns (including admissions not yet bound to the
   // runtime) and runtimes too. Whatever callback publishes one, it reports the

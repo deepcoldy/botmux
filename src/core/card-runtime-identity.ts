@@ -14,7 +14,15 @@ export function withCardRuntimeIdentity(
   snapshot: CardUsageSnapshot,
   effectiveCliId: CliId | undefined = ds.session.cliId,
 ): CardUsageSnapshot {
-  const runtimeModel = ds.activeModel?.trim() || ds.session.model?.trim();
+  const configuredModel = ds.session.model?.trim();
+  const activeModel = ds.activeModel?.trim();
+  // Match resolveExpectedStatuslineModel: after a fresh respawn invalidates
+  // the previous CLI's activeModel (or seeds pre-restart transcript/DB history
+  // before the new CLI emits a live turn), prefer an explicit launch model.
+  const liveActiveModel = ds.statuslineActiveModelStale || ds.activeModelFromSeed
+    ? undefined
+    : activeModel;
+  const runtimeModel = liveActiveModel || configuredModel || activeModel;
   const candidate = ds.nativeReasoningObservation;
   const observed = candidate && candidate.cliId === effectiveCliId && candidate.nativeSessionId === ds.session.cliSessionId
     && candidate.workerGeneration === ds.workerGeneration

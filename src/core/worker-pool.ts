@@ -31990,6 +31990,9 @@ function setupWorkerHandlers(
         if (isFreshSpawn && (effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') && ds.activeModel !== undefined) {
           ds.activeModel = undefined;
           retiredReasoning = true;
+        } else if (!msg.statuslineReattach && isFreshSpawn && ds.activeModel && ds.session.model?.trim()
+          && ds.activeModel.trim() !== ds.session.model.trim()) {
+          retiredReasoning = true;
         }
         if (retiredReasoning) scheduleActiveRuntimePatch(ds);
         break;
