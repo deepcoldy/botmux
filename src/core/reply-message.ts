@@ -165,7 +165,7 @@ export function renderCrossChatReplyHint(cross: NonNullable<InboundMessageLocati
   return `<cross_chat_reply_hint chat_id="${followedChatId}" root_message_id="${rootId}" default_reply_chat_id="${sourceChatId}">`
     + `本条消息来自跨群（${followedChatId}）的话题（${rootId}），是对本会话此前跨群发送消息的回复。`
     + `直接执行 \`botmux send\` 默认仍发送到主会话群（${sourceChatId}）；`
-    + `若需在该跨群话题内回复对方，请显式加传参：\`botmux send --chat-id ${followedChatId} --into ${rootId}\`。`
+    + `回复这条消息可用 \`botmux send --chat-id ${followedChatId} --into ${rootId} --mention-back\`，会 @ 本轮发消息的人。只发进度且无需提醒时，改用 \`--no-mention\`。`
     + `</cross_chat_reply_hint>`;
 }
 

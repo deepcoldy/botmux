@@ -89,6 +89,7 @@ import { cleanupSessionBridgeSendMarkersNow } from '../src/services/session-stor
 import { renderCrossChatReplyHint, renderInboundMessageLocation, crossChatOriginForSend, crossChatSenderForSend } from '../src/core/reply-message.js';
 import {
   beginReplyTargetTurn,
+  pickTurnReplyRequester,
   pickTurnReplyTarget,
   registryEntryProvesHumanSender,
   registryTurnMayAuthenticateHuman,
@@ -369,6 +370,9 @@ describe('cross-chat followed thread binding', () => {
     expect(ds.session.turnReplyContexts['om_reply_in_b'].quoteTargetId).toBeUndefined();
     expect(ds.session.turnReplyContexts['om_reply_in_b'].crossChatOrigin).toEqual(crossChatOrigin);
     expect(ds.session.turnReplyContexts['om_reply_in_b'].replyTargetSenderOpenId).toBe('ou_reviewer_b');
+    expect(ds.session.turnReplyContexts['om_reply_in_b']).toMatchObject({
+      requesterOpenId: 'ou_reviewer_b', requesterIsBot: false, sourceMessageId: 'om_reply_in_b',
+    });
     const picked = pickTurnReplyTarget(ds.session, 'om_reply_in_b');
     expect(picked?.senderOpenId).toBe('ou_reviewer_b');
     expect(registryTurnMayAuthenticateHuman(ds.session, 'om_reply_in_b')).toBe(false);
@@ -444,6 +448,13 @@ describe('cross-chat followed thread binding', () => {
     }
     expect(ds.session.replyTargets.om_reply_in_b).toBeUndefined();
     expect(ds.session.turnReplyContexts.om_reply_in_b.crossChatOrigin).toBeDefined();
+    expect(pickTurnReplyRequester(ds.session, 'om_reply_in_b')).toEqual({ openId: 'ou_stranger_b', isBot: false });
+    // A restored pre-upgrade row can still prove the sender from the frozen
+    // cross-chat fields once the short index is gone.
+    delete ds.session.turnReplyContexts.om_reply_in_b.requesterOpenId;
+    delete ds.session.turnReplyContexts.om_reply_in_b.requesterIsBot;
+    ds.session.turnReplyContexts.om_reply_in_b.sourceMessageId = 'om_reply_in_b';
+    expect(pickTurnReplyRequester(ds.session, 'om_reply_in_b')).toEqual({ openId: 'ou_stranger_b', isBot: false });
     expect(registryTurnMayAuthenticateHuman(ds.session, 'om_reply_in_b')).toBe(false);
     ds.session.failedTurnRecovery = {
       turnId: 'om_reply_in_b',
