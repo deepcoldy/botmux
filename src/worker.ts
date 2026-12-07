@@ -130,9 +130,7 @@ import {
   policyOffTombstoneValid,
   provenancePendingContent,
   provenancePendingNonce,
-  sendCredFilePath,
-  sendCredUpdateLockTarget,
-  writeSendCredFile,
+  writeWorkerSendCred,
   botHomePath,
   shouldRedirectCliData,
   buildCliExecutableReadCarveOuts,
@@ -45339,15 +45337,11 @@ async function spawnCliBody(
   // The worker itself runs on the host (NOT sandboxed) and keeps full access.
   if (sandboxRequested && process.env.SESSION_DATA_DIR) {
     try {
-      const credPath = sendCredFilePath(process.env.SESSION_DATA_DIR, cfg.larkAppId);
-      mkdirSync(dirname(credPath), { recursive: true });
       // In place on purpose (see writeSendCredFile): a rename would defeat the
       // running Linux mask and leave a readable temp sibling in BOT_HOME.
-      writeSendCredFile(
-        credPath,
-        JSON.stringify({ larkAppId: cfg.larkAppId, larkAppSecret: cfg.larkAppSecret, brand: cfg.brand, apiOnly: cfg.apiOnly, feedback: cfg.feedback }),
-        sendCredUpdateLockTarget(process.env.SESSION_DATA_DIR, credPath),
-      );
+      writeWorkerSendCred(process.env.SESSION_DATA_DIR, {
+        larkAppId: cfg.larkAppId, larkAppSecret: cfg.larkAppSecret, brand: cfg.brand, apiOnly: cfg.apiOnly, feedback: cfg.feedback,
+      });
     } catch (e) {
       log(`[sandbox] WARN could not write send-cred file: ${(e as Error).message}`);
     }

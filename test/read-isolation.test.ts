@@ -1,5 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { stripComments } from './helpers/bun-leg-selectors.js';
 import {
   evaluateReadIsolationGate,
@@ -23,6 +25,7 @@ import {
   botHomePath,
   buildCliExecutableReadCarveOuts,
   sendCredFilePath,
+  writeWorkerSendCred,
   assertSafeAppId,
   normalizeIsolationPath,
   shouldRedirectCliData,
@@ -116,6 +119,38 @@ describe('per-bot private storage primitives', () => {
     for (const bad of ['a/b', '..', '.', '...', 'x/../y', '']) {
       expect(() => assertSafeAppId(bad)).toThrow();
     }
+  });
+});
+
+describe('worker send-cred write', () => {
+  let root = '';
+  afterEach(() => { if (root) rmSync(root, { recursive: true, force: true }); root = ''; });
+
+  it('keeps the live per-bot credential when a worker has no secret', () => {
+    root = mkdtempSync(join(tmpdir(), 'botmux-worker-send-cred-'));
+    const dataDir = join(root, 'data');
+    const credential = { larkAppId: 'cli_test', larkAppSecret: 'test-only-secret', brand: 'feishu' as const };
+    writeWorkerSendCred(dataDir, credential);
+    const path = sendCredFilePath(dataDir, 'cli_test');
+    const original = readFileSync(path, 'utf8');
+    const inode = statSync(path).ino;
+    // A no-transport session of the same bot (HTTP virtual chat, apiOnly) gets no secret.
+    for (const larkAppSecret of [undefined, '', '  ']) {
+      writeWorkerSendCred(dataDir, { larkAppId: 'cli_test', larkAppSecret, apiOnly: true });
+      expect(readFileSync(path, 'utf8')).toBe(original);
+    }
+    writeWorkerSendCred(dataDir, { ...credential, larkAppSecret: 'rotated-test-only-secret' });
+    expect(JSON.parse(readFileSync(path, 'utf8')).larkAppSecret).toBe('rotated-test-only-secret');
+    // Still in place: a running Linux mask stays attached to this inode.
+    expect(statSync(path).ino).toBe(inode);
+    if (process.platform !== 'win32') expect(statSync(path).mode & 0o777).toBe(0o600);
+  });
+
+  it('creates no credential file for a worker without a secret', () => {
+    root = mkdtempSync(join(tmpdir(), 'botmux-worker-send-cred-'));
+    const dataDir = join(root, 'data');
+    writeWorkerSendCred(dataDir, { larkAppId: 'cli_test', larkAppSecret: '' });
+    expect(existsSync(sendCredFilePath(dataDir, 'cli_test'))).toBe(false);
   });
 });
 
