@@ -138,6 +138,21 @@ export function writeSendCredFile(path: string, json: string, lockTarget?: strin
   withSendCredWriteLock(path, lockTarget, () => writeSendCredFileUnlocked(path, json));
 }
 
+/** A sandboxed worker's write of its own bot's send-cred.json (in place, under
+ *  the host-private lock — see writeSendCredFile). The file is per BOT, not per
+ *  session: a worker that carries no secret (HTTP-virtual / apiOnly session, see
+ *  larkTransportEnabled) must leave it alone, or it erases the secret a live
+ *  transport session of the same bot still sends with. Such a worker's sandbox
+ *  is denied this file anyway. */
+export function writeWorkerSendCred(sessionDataDir: string, cred: {
+  larkAppId: string; larkAppSecret?: string; brand?: string; apiOnly?: boolean; feedback?: unknown;
+}): void {
+  if (!cred.larkAppSecret?.trim()) return;
+  const credPath = sendCredFilePath(sessionDataDir, cred.larkAppId);
+  mkdirSync(dirname(credPath), { recursive: true });
+  writeSendCredFile(credPath, JSON.stringify(cred), sendCredUpdateLockTarget(sessionDataDir, credPath));
+}
+
 /** Serialize the feedback read-modify-write with worker writes to the same
  *  credential. Reading outside this lock could overwrite a concurrent update. */
 export function updateSendCredFile(

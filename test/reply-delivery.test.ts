@@ -305,7 +305,7 @@ describe('effectiveReplyDelivery', () => {
     }
     // 其余转写 CLI 按真实 HOME 找文件，读不到 overlay 里的写入：scratch 下回落 send。
     // 除 hermes 外，这些适配器也声明了 oncall 的宿主状态目录 bind。
-    for (const cliId of ['grok', 'pi', 'oh-my-pi', 'ebsd', 'coco', 'mtr', 'cursor', 'doubao']) {
+    for (const cliId of ['grok', 'pi', 'oh-my-pi', 'ebsd', 'coco', 'mtr', 'cursor', 'doubao', 'opencode2']) {
       expect(supportsTranscriptReplyDeliveryForBot(cliId, { sandbox: 'scratch' })).toBe(false);
       expect(supportsTranscriptReplyDeliveryForBot(cliId, { sandbox: 'oncall' })).toBe(true);
       expect(supportsTranscriptReplyDeliveryForBot(cliId)).toBe(true);
@@ -333,6 +333,10 @@ describe('effectiveReplyDelivery', () => {
     expect(supportsZeroPromptInjection('hermes', { sandbox: 'oncall' })).toBe(false);
     expect(zeroPromptInjectionUnsupportedReason('hermes', { sandbox: 'oncall' })).toBe('oncall_unsupported_for_cli');
     expect(supportsZeroPromptInjection('hermes')).toBe(true);
+    // opencode2 仅支持托管非零注入会话，零注入下必须 fail-closed 回落 send，不能静默丢回复。
+    mockBotConfig({ promptInjection: 'none' });
+    expect(zeroPromptInjectionUnsupportedReason('opencode2')).toBe('cli_unsupported');
+    expect(effectiveReplyDelivery('app_zero_oc2', 'opencode2')).toBe('send');
     // 存活会话显式冻结 promptInjection=none 时，live config 不再负责拒绝；
     // 必须靠 effectiveReplyDelivery 的 zeroPrompt 分支按 sessionSandbox 回落。
     mockBotConfig({});

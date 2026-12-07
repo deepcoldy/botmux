@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { BusyReadyDeferralTracker, shouldRearmBusyProbeAfterSettleAbort } from '../src/utils/busy-ready-deferral.js';
-import { BusyReadyFallbackGate } from '../src/utils/busy-ready-fallback.js';
+import { BusyReadyFallbackGate, FrozenCliEscalationTracker } from '../src/utils/busy-ready-fallback.js';
+import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-harness.js';
+import { decideAutoRestart } from '../src/core/restart-policy.js';
+import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
+import { SessionEventGateway } from '../src/core/session-event-gateway.js';
 import { busyProbeRegion } from '../src/utils/busy-probe.js';
 import { CURSOR_FOLLOW_UPS_PANEL, createCursorAdapter } from '../src/adapters/cli/cursor.js';
 
@@ -30,6 +34,10 @@ function harness(options: { settle?: boolean; dbOnly?: boolean } = {}) {
     busyProbeRegion, stripAnsiScreenText: (text: string) => text,
     CURSOR_FOLLOW_UPS_PANEL,
     traexQuestionHoldsIdle: () => false, reattachedTurnStillOpen: () => false,
+    hasStructuredLifecycleBlock: () => false,
+    codexBridgeFallbackActive: () => false,
+    codexBridgeQueue: { hasBlockingTurn: () => false },
+    lastStructuredBridgeActivityAtMs: 0,
     settleBackendScreenBeforeIdle: vi.fn(async () => ({ proceed: true })),
     shouldRearmBusyProbeAfterSettleAbort,
     warnPromptReadySkipped: vi.fn(), log: vi.fn(), cliName: () => 'test-cli',
@@ -460,6 +468,87 @@ describe('terminal prompt-ready recovery', () => {
     expect(h.scope.busyReadyDeferral.active).toBe(false);
   });
 
+  it.each(['test-cli', 'cursor'])('reports cli_frozen instead of releasing repeated unresponsive %s input', async cli => {
+    const { scope, recover } = harness();
+    scope.frozenCliEscalation = new FrozenCliEscalationTracker(() => ({ cooldownMs: 120_000 }));
+    scope.codexBridgeFallbackActive = () => cli === 'cursor';
+    scope.send = vi.fn();
+    if (cli === 'cursor') {
+      scope.cliAdapter = createCursorAdapter('/bin/cursor-agent');
+      scope.screen = '→ Add a follow-up   ctrl+c to stop';
+    }
+    recover();
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
+    expect(scope.send).not.toHaveBeenCalled();
+
+    scope.isPromptReady = false;
+    scope.awaitingFirstPrompt = false;
+    scope.currentBotmuxTurnId = 'turn-2';
+    scope.currentBotmuxDispatchAttempt = 2;
+    scope.frozenCliEscalation.recordInputWrite(scope.backendScreenRevision);
+    scope.scheduleBusyPatternIdleProbe('post-submit');
+    await vi.advanceTimersByTimeAsync(3_000);
+
+    expect(scope.send).toHaveBeenCalledExactlyOnceWith({
+      type: 'cli_frozen', reason: 'stale_busy_unresponsive', screenRevision: 1,
+      autoRestartEligible: true,
+      turnId: 'turn-2', dispatchAttempt: 2,
+    });
+    expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
+    expect(scope.isPromptReady).toBe(false);
+    expect(scope.busyPatternIdleProbeTimer).toBeNull();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(scope.send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['no write', 'screen refreshed'])('keeps the original readiness fallback when there is %s', async kind => {
+    const { scope, recover } = harness();
+    scope.frozenCliEscalation = new FrozenCliEscalationTracker();
+    scope.send = vi.fn();
+    recover();
+    await vi.advanceTimersByTimeAsync(3_000);
+    scope.isPromptReady = false;
+    if (kind === 'screen refreshed') {
+      scope.frozenCliEscalation.recordInputWrite(scope.backendScreenRevision);
+      scope.backendScreenRevision += 1;
+    }
+    scope.scheduleBusyPatternIdleProbe('post-submit');
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(scope.markPromptReady).toHaveBeenCalledTimes(2);
+    expect(scope.send).not.toHaveBeenCalled();
+  });
+
+  it.each(['DB busy', 'open transcript'])('does not escalate unanswered input while %s vetoes the fallback', async kind => {
+    const { scope, recover } = harness();
+    scope.frozenCliEscalation = new FrozenCliEscalationTracker();
+    scope.send = vi.fn();
+    recover();
+    await vi.advanceTimersByTimeAsync(3_000);
+    scope.isPromptReady = false;
+    scope.frozenCliEscalation.recordInputWrite(scope.backendScreenRevision);
+    if (kind === 'DB busy') scope.dbBusy = true;
+    else {
+      scope.bridgeJsonlPath = 'inert';
+      scope.claudeTranscriptLatestTurnState = () => 'open';
+    }
+    scope.scheduleBusyPatternIdleProbe('post-submit');
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
+    expect(scope.send).not.toHaveBeenCalled();
+  });
+
+  it('keeps an escalation safe in an extracted scope without send', async () => {
+    const { scope, recover } = harness();
+    scope.frozenCliEscalation = new FrozenCliEscalationTracker();
+    scope.frozenCliEscalation.recordForcedReady(scope.backendScreenRevision);
+    scope.frozenCliEscalation.recordInputWrite(scope.backendScreenRevision);
+    recover();
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    expect(scope.busyPatternIdleProbeTimer).toBeNull();
+  });
+
   it.each(['DB busy', 'no composer', 'changing screen', 'open transcript'])('does not override %s after a terminal', async kind => {
     const h = harness();
     if (kind === 'DB busy') h.scope.dbBusy = true;
@@ -562,5 +651,197 @@ describe('terminal prompt-ready recovery', () => {
     expect(h.scope.idleDetector.reset).toHaveBeenCalled();
     expect(h.scope.isPromptReady).toBe(false);
     expect(h.scope.forceReadyAfterTurnTerminal).toBe(false);
+  });
+});
+
+describe('frozen CLI IPC runtime scope', () => {
+  it('uses the assigned same-process runtime without claiming that an unanswered input was accepted', () => {
+    const ref = { appId: 'app', sessionId: 'sid' };
+    const worker = { workerId: 'worker', generation: 1 };
+    const eventScope = new WorkerSessionEventScope(ref, worker);
+    const old = eventScope.beginRuntime(undefined, 'physical-cli');
+    eventScope.assign(old.bindingId, { runtimeId: 'old-runtime', epoch: 1 });
+    const execution = { executionId: 'queued-input', turnId: 'turn-2', dispatchAttempt: 2 };
+    eventScope.rememberExecution(execution, old);
+    const stamp = loadWorkerFunction('sessionEventMetadata', { workerSessionEventScope: eventScope });
+    let report!: () => any;
+    eventScope.run(old, () => {
+      report = eventScope.bind(() => stamp({
+        type: 'cli_frozen', reason: 'stale_busy_unresponsive', screenRevision: 1,
+        turnId: execution.turnId, dispatchAttempt: execution.dispatchAttempt,
+      }));
+    }, execution);
+    const current = eventScope.beginRuntime(undefined, 'physical-cli');
+    const runtime = { runtimeId: 'current-runtime', epoch: 2 };
+    eventScope.assign(current.bindingId, runtime);
+    const message = report();
+    expect(message.sessionContract.scope.runtime).toEqual(runtime);
+    expect(message.sessionContract.scope.execution).toBeUndefined();
+    const gateway = new SessionEventGateway({
+      read: () => ({ worker, activeRuntime: runtime, lifecycle: 'active' }),
+      authorizedProducer: () => true,
+    } as any, ref);
+    expect(gateway.admit(message.type, message.sessionContract, worker).kind).toBe('current');
+  });
+
+  it('does not let a replaced physical process report a freeze for its successor', () => {
+    const ref = { appId: 'app', sessionId: 'sid' };
+    const worker = { workerId: 'worker', generation: 1 };
+    const eventScope = new WorkerSessionEventScope(ref, worker);
+    const old = eventScope.beginRuntime(undefined, 'old-process');
+    const oldRuntime = { runtimeId: 'old-runtime', epoch: 1 };
+    eventScope.assign(old.bindingId, oldRuntime);
+    const stamp = loadWorkerFunction('sessionEventMetadata', { workerSessionEventScope: eventScope });
+    let report!: () => any;
+    eventScope.run(old, () => {
+      report = eventScope.bind(() => stamp({ type: 'cli_frozen', reason: 'stale_busy_unresponsive', screenRevision: 1 }));
+    });
+    const current = eventScope.beginRuntime(undefined, 'new-process');
+    const runtime = { runtimeId: 'new-runtime', epoch: 2 };
+    eventScope.assign(current.bindingId, runtime);
+    const message = report();
+    expect(message.sessionContract.scope.runtime).toEqual(oldRuntime);
+    const gateway = new SessionEventGateway({
+      read: () => ({ worker, activeRuntime: runtime, lifecycle: 'active' }),
+      authorizedProducer: () => true,
+      continuedExecution: () => false,
+    } as any, ref);
+    expect(gateway.admit(message.type, message.sessionContract, worker).kind).toBe('reject');
+  });
+});
+
+describe('worker pool frozen CLI recovery', () => {
+  function poolHarness() {
+    const worker = {};
+    const ds: any = { session: { sessionId: 'sid', status: 'active' }, worker, workerGeneration: 1, initConfig: {} };
+    const scope: Record<string, any> = {
+      ds, worker, workerGeneration: 1, t: 'sid', botCfg: {},
+      sessionCliDisplayName: () => 'test-cli',
+      logger: { warn: vi.fn(), info: vi.fn() },
+      isSharedAdoptSession: () => false,
+      isRemoteBackendSession: () => false,
+      isSessionTransferring: () => false,
+      hasProtectedSessionMutationOwnership: () => false,
+      isSessionRestartInFlight: () => false,
+      requestSessionRestart: vi.fn(() => ({ attemptId: 'restart-1' })),
+      scopedReply: vi.fn(async () => 'notice'),
+      // The extracted cli_frozen clause calls the real restart budget and the
+      // i18n translator; the sliced clause cannot see worker-pool module scope.
+      decideAutoRestart,
+      restartCounts: new Map<string, unknown>(),
+      tr: (key: string) => key,
+      loc: 'zh',
+    };
+    const handle = loadWorkerPoolMessageHandlers(['cli_frozen'], scope, true);
+    const report = (overrides: Record<string, unknown> = {}) => handle({
+      type: 'cli_frozen', reason: 'stale_busy_unresponsive', screenRevision: 7,
+      autoRestartEligible: true,
+      turnId: 'turn-2', dispatchAttempt: 2,
+      ...overrides,
+    });
+    return { ds, scope, report };
+  }
+
+  it('requests a coordinated in-place crash restart for an active local session', async () => {
+    const { ds, scope, report } = poolHarness();
+    await report();
+    expect(scope.requestSessionRestart).toHaveBeenCalledExactlyOnceWith(ds, {
+      source: 'cli_crash', notify: expect.any(Function),
+    });
+    expect(scope.scopedReply).not.toHaveBeenCalled();
+    const observer = scope.requestSessionRestart.mock.calls[0][1];
+    scope.logger.warn.mockClear();
+    observer.notify('succeeded');
+    expect(scope.logger.warn).not.toHaveBeenCalled();
+    observer.notify('failed');
+    observer.notify('timed_out');
+    expect(scope.logger.warn).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['suspended', 'closed'])('does not restart or notify a %s session', async status => {
+    const { ds, scope, report } = poolHarness();
+    ds.session.status = status;
+    await report();
+    expect(scope.requestSessionRestart).not.toHaveBeenCalled();
+    expect(scope.scopedReply).not.toHaveBeenCalled();
+  });
+
+  it.each(['worker', 'generation'])('ignores reports from a stale %s', async stale => {
+    const { ds, scope, report } = poolHarness();
+    if (stale === 'worker') ds.worker = {};
+    else ds.workerGeneration += 1;
+    await report();
+    expect(scope.requestSessionRestart).not.toHaveBeenCalled();
+    expect(scope.scopedReply).not.toHaveBeenCalled();
+  });
+
+  it.each(['shared adopt', 'adoptedFrom', 'adoptMode', 'remote', 'transferring', 'protected'])(
+    'notifies without automatically restarting a %s session', async guard => {
+      const { ds, scope, report } = poolHarness();
+      if (guard === 'shared adopt') scope.isSharedAdoptSession = () => true;
+      if (guard === 'adoptedFrom') ds.adoptedFrom = 'external-session';
+      if (guard === 'adoptMode') ds.initConfig.adoptMode = true;
+      if (guard === 'remote') scope.isRemoteBackendSession = () => true;
+      if (guard === 'transferring') scope.isSessionTransferring = () => true;
+      if (guard === 'protected') scope.hasProtectedSessionMutationOwnership = () => true;
+      await report();
+      expect(scope.requestSessionRestart).not.toHaveBeenCalled();
+      const expectedKey = guard === 'remote' ? 'worker.cli_frozen_remote_notice'
+        : guard === 'transferring' ? 'worker.cli_frozen_transfer_notice'
+          : guard === 'protected' ? 'worker.cli_frozen_protected_notice'
+            : 'worker.cli_frozen_adopt_notice';
+      expect(scope.scopedReply).toHaveBeenCalledExactlyOnceWith(expectedKey, 'text', 'turn-2');
+    },
+  );
+
+  it('ignores a frozen report while a restart is already in flight', async () => {
+    const { scope, report } = poolHarness();
+    scope.isSessionRestartInFlight = () => true;
+    await report();
+    expect(scope.requestSessionRestart).not.toHaveBeenCalled();
+    expect(scope.scopedReply).not.toHaveBeenCalled();
+  });
+
+  it('contains a failed protected-session notice without bypassing the restart guard', async () => {
+    const { scope, report } = poolHarness();
+    scope.hasProtectedSessionMutationOwnership = () => true;
+    scope.scopedReply.mockRejectedValueOnce(new Error('offline'));
+    await expect(report()).resolves.toBeUndefined();
+    expect(scope.requestSessionRestart).not.toHaveBeenCalled();
+    expect(scope.logger.warn).toHaveBeenCalledTimes(2);
+  });
+
+  it('routes repeated frozen reports through the shared restart budget and stops at the cap', async () => {
+    const { scope, report } = poolHarness();
+    // Four frozen generations within the 10-minute frozen budget window:
+    // the policy allows max 3 restarts (count 1..3), the 4th is denied.
+    for (let i = 0; i < 3; i += 1) await report();
+    expect(scope.requestSessionRestart).toHaveBeenCalledTimes(3);
+    await report();
+    expect(scope.requestSessionRestart).toHaveBeenCalledTimes(3);
+    expect(scope.scopedReply).toHaveBeenLastCalledWith(
+      'worker.cli_frozen_restart_budget_stopped', 'text', 'turn-2',
+    );
+    expect(scope.logger.warn).toHaveBeenCalledWith(expect.stringContaining('budget exhausted'));
+  });
+
+  it('uses the i18n key for the protected-session notice', async () => {
+    const { scope, report } = poolHarness();
+    scope.isRemoteBackendSession = () => true;
+    await report();
+    expect(scope.scopedReply).toHaveBeenCalledExactlyOnceWith(
+      'worker.cli_frozen_remote_notice', 'text', 'turn-2',
+    );
+    expect(scope.requestSessionRestart).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, false])('fails safe to manual recovery when auto-restart eligibility is %s', async eligible => {
+    const { scope, report } = poolHarness();
+    await report({ autoRestartEligible: eligible });
+    expect(scope.requestSessionRestart).not.toHaveBeenCalled();
+    expect(scope.scopedReply).toHaveBeenCalledExactlyOnceWith(
+      'worker.cli_frozen_unconfirmed_notice', 'text', 'turn-2',
+    );
+    expect(scope.restartCounts.size).toBe(0);
   });
 });

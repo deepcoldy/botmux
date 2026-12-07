@@ -147,6 +147,18 @@ export function larkCliHomeFor(openId: string): string {
   return join(larkCliHomeRootOverride ?? LARK_CLI_HOME_ROOT_DEFAULT, openId);
 }
 
+/** Local inventory only: a HOME is a candidate, not proof of authorization. */
+export function listLarkCliAuthOpenIds(): string[] {
+  try {
+    return readdirSync(larkCliHomeRootOverride ?? LARK_CLI_HOME_ROOT_DEFAULT, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && isUsableOpenId(entry.name) && entry.name.startsWith('ou_'))
+      .map(entry => entry.name);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
 function larkCliConfigPath(home: string): string {
   return join(home, '.lark-cli', 'config.json');
 }

@@ -85,6 +85,14 @@ export function postJson(url: string, body: unknown, opts: PostJsonOptions = {})
 
 /** 同 {@link postJson} 的连接口径（含 family 钉死），只是不带请求体的 GET。 */
 export function getJson(url: string, opts: PostJsonOptions = {}): Promise<PostJsonResult> {
+  return requestJsonWithoutBody('GET', url, opts);
+}
+
+export function deleteJson(url: string, opts: PostJsonOptions = {}): Promise<PostJsonResult> {
+  return requestJsonWithoutBody('DELETE', url, opts);
+}
+
+function requestJsonWithoutBody(method: 'GET' | 'DELETE', url: string, opts: PostJsonOptions): Promise<PostJsonResult> {
   const { family, timeoutMs = 10_000, headers, freshConnection, signal } = opts;
   const u = new URL(url);
   const doRequest = u.protocol === 'https:' ? httpsRequest : httpRequest;
@@ -94,7 +102,7 @@ export function getJson(url: string, opts: PostJsonOptions = {}): Promise<PostJs
         host: u.hostname,
         port: u.port || (u.protocol === 'https:' ? 443 : 80),
         path: `${u.pathname}${u.search}`,
-        method: 'GET',
+        method,
         family,
         timeout: timeoutMs,
         ...(freshConnection ? { agent: false } : {}),
