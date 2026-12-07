@@ -341,6 +341,43 @@ describe('worker explicit reply evidence forwarding', () => {
     expect(sent).toHaveLength(1);
     expect(sent[0]).toMatchObject({ type: 'explicit_reply_observed', turnId: 'om_successor', dispatchAttempt: 1 });
   });
+
+  it('forwards task-delivery markers only for the exact turn they belong to', () => {
+    const sent: any[] = [];
+    const notify = loadWorkerFunction<(turnId: string, markers: readonly BridgeSendMarker[], resultDispatchAttempt?: number) => void>(
+      'notifyExplicitRepliesObserved', { send: (message: unknown) => { sent.push(message); } },
+    );
+    const blocker: BridgeSendMarker = {
+      sentAtMs: 1000, sessionId: 'sid', turnId: 'om_turn', messageId: 'om_block',
+      deliveryKind: 'current_session_send', responseKind: 'progress', taskDelivery: 'blocked',
+      previewText: '缺生产库权限', contentLength: 6,
+    };
+    const result: BridgeSendMarker = {
+      sentAtMs: 2000, sessionId: 'sid', turnId: 'om_turn', messageId: 'om_result',
+      deliveryKind: 'current_session_send', responseKind: 'auxiliary', taskDelivery: 'result',
+      previewText: '权限已补，迁移跑完', contentLength: 10,
+    };
+    // A marker borrowed from another turn must not carry task meaning onto this wire.
+    const borrowed: BridgeSendMarker = {
+      sentAtMs: 1500, sessionId: 'sid', turnId: 'om_other_turn', messageId: 'om_other_block',
+      deliveryKind: 'current_session_send', responseKind: 'progress', taskDelivery: 'blocked',
+      previewText: '别的轮的阻碍', contentLength: 8,
+    };
+    notify('om_turn', [blocker, result, borrowed]);
+    expect(sent).toHaveLength(3);
+    expect(sent[0]).toMatchObject({
+      type: 'explicit_reply_observed', turnId: 'om_turn', messageId: 'om_block',
+      taskDelivery: 'blocked', sentAtMs: 1000, previewText: '缺生产库权限',
+    });
+    expect(sent[1]).toMatchObject({
+      type: 'explicit_reply_observed', turnId: 'om_turn', messageId: 'om_result',
+      taskDelivery: 'result', sentAtMs: 2000, previewText: '权限已补，迁移跑完',
+    });
+    expect(sent[2]).toMatchObject({ type: 'explicit_reply_observed', turnId: 'om_turn', messageId: 'om_other_block' });
+    expect(sent[2]).not.toHaveProperty('taskDelivery');
+    expect(sent[2]).not.toHaveProperty('sentAtMs');
+    expect(sent[2]).not.toHaveProperty('previewText');
+  });
 });
 
 describe('native goal observer runtime scope', () => {
