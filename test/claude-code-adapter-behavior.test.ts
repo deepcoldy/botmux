@@ -4,8 +4,8 @@ import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { claudeCommandRecordMarker, createClaudeCodeAdapter, extractMessageContentForFingerprint, makeSubmitFingerprint } from '../src/adapters/cli/claude-code.js';
 import { normaliseForFingerprint, normaliseTranscriptFingerprintCandidates } from '../src/services/claude-transcript.js';
-import { unwrapClaudePastedContent } from '../src/utils/prompt-display-strip.js';
 import { sessionTitleInput } from '../src/core/session-title-content.js';
+import { unwrapClaudePastedContent } from '../src/utils/prompt-display-strip.js';
 import type { PtyHandle } from '../src/adapters/cli/types.js';
 
 const tempDirs: string[] = [];
@@ -175,7 +175,7 @@ describe('Claude submission transport acceptance', () => {
     }) + '\n');
     expect(pending?.recheck?.()).toBe(true);
     expect(extractMessageContentForFingerprint(pastedRecord)).toBe(extractMessageContentForFingerprint(dispatchPrompt));
-    expect(normaliseTranscriptFingerprintCandidates(pastedRecord)).toEqual(normaliseTranscriptFingerprintCandidates(dispatchPrompt));
+    expect(normaliseTranscriptFingerprintCandidates(pastedRecord)).toContain(normaliseTranscriptFingerprintCandidates(dispatchPrompt)[0]);
     expect(sessionTitleInput(pastedRecord, [{ name: 'Claude' }]).text).toBe('请按 Skill grounded-review 审查 PR #1585 背景： - 第 1 项\\反斜杠');
 
     // Busy queue-operation enqueue wrapped in <pasted_content> also confirms on a fresh handle.
@@ -206,6 +206,119 @@ describe('Claude submission transport acceptance', () => {
     const collapsedTranscript = normaliseForFingerprint(stackedHeaderPrompt);
     expect(extractMessageContentForFingerprint(collapsedTranscript)).toBe('@Claude 请看这条跟进');
     expect(makeSubmitFingerprint(stackedHeaderPrompt)).toBe('@Claude 请看这条跟进'.slice(0, 30));
+  });
+
+  it('keeps literal pasted_content distinct on send and unwraps only the recorded transport shell', async () => {
+    const literal = '<pasted_content id="literal">\nfoo\n</pasted_content id="literal">';
+    const rawFingerprint = normaliseForFingerprint(literal);
+    expect(makeSubmitFingerprint(literal, rawFingerprint.length)).toBe(rawFingerprint);
+    expect(makeSubmitFingerprint(literal, rawFingerprint.length, { unwrapPastedContent: false })).toBe(rawFingerprint);
+    expect(makeSubmitFingerprint(literal, rawFingerprint.length, { unwrapPastedContent: true })).toBe('foo');
+
+    const dropped = handle();
+    appendFileSync(dropped.claudeJsonlPath!, JSON.stringify({
+      type: 'user', timestamp: new Date().toISOString(), message: { role: 'user', content: 'foo' },
+    }) + '\n');
+    dropped.sendBracketedPaste = vi.fn(() => true);
+    dropped.sendSpecialKeys = vi.fn(() => false);
+    const missing = await submit(dropped, literal);
+    expect(missing?.submitted).toBe(false);
+    expect(missing?.recheck?.()).toBe(false);
+
+    const nested = handle();
+    appendFileSync(nested.claudeJsonlPath!, JSON.stringify({
+      type: 'user', timestamp: new Date().toISOString(), message: {
+        role: 'user', content: `<pasted_content id="outer">\n${literal}\n</pasted_content id="outer">`,
+      },
+    }) + '\n');
+    nested.sendBracketedPaste = vi.fn(() => true);
+    nested.sendSpecialKeys = vi.fn(() => false);
+    const plain = await submit(nested, 'foo');
+    expect(plain?.recheck?.()).toBe(false);
+
+    const received = handle();
+    received.sendBracketedPaste = vi.fn(() => true);
+    received.sendSpecialKeys = vi.fn(() => false);
+    const delivered = await submit(received, literal);
+    const recorded = `<pasted_content id="outer">\n${literal}\n</pasted_content id="outer">`;
+    appendFileSync(received.claudeJsonlPath!, JSON.stringify({
+      type: 'user', timestamp: new Date().toISOString(), message: { role: 'user', content: recorded },
+    }) + '\n');
+    expect(delivered?.recheck?.()).toBe(true);
+  });
+
+  it('does not let the sibling short-fingerprint fallback unwrap outbound literal input', async () => {
+    const body = 'foo with enough content';
+    const literal = `<pasted_content id="literal">\n${body}\n</pasted_content id="literal">`;
+    const pty = handle();
+    pty.sendBracketedPaste = vi.fn(() => true);
+    pty.sendSpecialKeys = vi.fn(() => true);
+    const originalPath = pty.claudeJsonlPath!;
+    const sibling = join(dirname(originalPath), 'sibling.jsonl');
+    writeFileSync(sibling, JSON.stringify({
+      type: 'user', timestamp: new Date().toISOString(), message: { role: 'user', content: body },
+    }) + '\n');
+
+    const result = await submit(pty, literal);
+    expect(result?.submitted).toBe(false);
+    expect(pty.claudeJsonlPath).toBe(originalPath);
+  });
+
+  it('rejects payload-blind post-baseline nested receipts in the fast submit loop', async () => {
+    const literal = '<pasted_content id="literal">\nfoo\n</pasted_content id="literal">';
+    const nested = `<pasted_content id="outer">\n${literal}\n</pasted_content id="outer">`;
+    const pty = handle();
+    pty.sendBracketedPaste = vi.fn(() => true);
+    pty.sendSpecialKeys = vi.fn(() => {
+      appendFileSync(pty.claudeJsonlPath!, JSON.stringify({
+        type: 'user', timestamp: new Date().toISOString(), message: { role: 'user', content: nested },
+      }) + '\n');
+      return true;
+    });
+    const result = await submit(pty, 'foo');
+    expect(result?.submitted).toBe(false);
+  });
+
+  it('rejects nested sibling receipts for plain input in directory and cross-project fallbacks', async () => {
+    const body = 'foo with enough content';
+    const literal = `<pasted_content id="literal">\n${body}\n</pasted_content id="literal">`;
+    const nested = `<pasted_content id="outer">\n${literal}\n</pasted_content id="outer">`;
+    const pty = handle();
+    pty.sendBracketedPaste = vi.fn(() => true);
+    pty.sendSpecialKeys = vi.fn(() => true);
+    const originalPath = pty.claudeJsonlPath!;
+    writeFileSync(join(dirname(originalPath), 'nested-sibling.jsonl'), JSON.stringify({
+      type: 'user', timestamp: new Date().toISOString(), message: { role: 'user', content: nested },
+    }) + '\n');
+
+    const result = await submit(pty, body);
+    expect(result?.submitted).toBe(false);
+    expect(pty.claudeJsonlPath).toBe(originalPath);
+  });
+
+  it('strips stacked metadata headers exposed by envelope removal', () => {
+    const headers = Array.from({ length: 256 }, (_, index) => `${index === 0 ? '' : ' '}[来自 bot 的 @mention]`).join('\n');
+    expect(extractMessageContentForFingerprint(`<role>Lead</role>${headers}\npayload`)).toBe('payload');
+  });
+  it('preserves metadata cleanup after every JavaScript line-separator shape', () => {
+    for (const separator of ['\r', '\r\n', ' ', ' ']) {
+      expect(extractMessageContentForFingerprint(`prefix${separator}[来自 bot 的 @mention]${separator}payload`))
+        .toBe(`prefix${separator}payload`);
+    }
+  });
+});
+
+describe('Claude pasted_content wrapper identity', () => {
+  it('unwraps only matching literal tag names and matching opening/closing ids', () => {
+    expect(unwrapClaudePastedContent('<pasted_content>\nfoo\n</pasted_content>')).toBe('foo');
+    expect(unwrapClaudePastedContent(' <pasted_content id="same">\r\nfoo\r\n</pasted_content id="same"> ')).toBe('foo');
+    expect(unwrapClaudePastedContent('<pasted_content id=same>\nfoo\n</pasted_content id=same>')).toBe('foo');
+    for (const literal of [
+      '<pasted_content-note>\nfoo\n</pasted_content-note>',
+      '<pasted_content id="one">\nfoo\n</pasted_content id="two">',
+      '<pasted_content id="one">\nfoo\n</pasted_content>',
+      '<pasted_content id=one>\nfoo\n</pasted_content id=two>',
+    ]) expect(unwrapClaudePastedContent(literal)).toBe(literal);
   });
 });
 

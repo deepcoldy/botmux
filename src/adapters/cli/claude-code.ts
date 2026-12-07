@@ -28,7 +28,14 @@ import { detectClaudeModels } from './claude-model-catalog.js';
 import { resolveCommand } from './registry.js';
 import { claudeCompactionHookCommand, claudeStopFailureHookCommand, sessionReadyHookCommand, statuslineHookCommand, userPromptHookCommand } from '../hook-command.js';
 import type { CliAdapter, CliId, CliModelDetectionOptions, PtyHandle } from './types.js';
-import { CLAUDE_STRIPPED_INVISIBLE_RE, findJsonlContainingFingerprint, jsonlContainsFingerprint, normaliseForFingerprint } from '../../services/claude-transcript.js';
+import {
+  CLAUDE_STRIPPED_INVISIBLE_RE,
+  findJsonlContainingFingerprint,
+  jsonlContainsFingerprint,
+  normaliseForFingerprint,
+  normaliseTranscriptFingerprintCandidateSet,
+  stringifyUserContent,
+} from '../../services/claude-transcript.js';
 import { CLAUDE_REASONING_EFFORTS } from '../../services/codex-reasoning-effort.js';
 import { GOAL_ENV } from '../../workflows/v3/contract.js';
 import { buildBotmuxSystemPromptText } from './shared-hints.js';
@@ -408,18 +415,6 @@ const CLAUDE_PLUGIN_DIR = join(homedir(), '.botmux', 'claude-plugin');
  *  superset — `ultra` is a codex/traex level Claude rejects. */
 const CLAUDE_EFFORT_LEVELS = new Set<string>(CLAUDE_REASONING_EFFORTS);
 
-/** Substrings that indicate Claude Code received our submit. We accept either:
- *  - `"role":"user","content":"` — direct submission while idle (the canonical
- *    user-message line; tool-result lines have array content `"content":[{...`
- *    so they never match).
- *  - `"operation":"enqueue"` — type-ahead submission while Claude is busy.
- *    Claude Code logs a `{"type":"queue-operation","operation":"enqueue",...}`
- *    line at the moment of submit and only later (after the current turn ends)
- *    promotes it to a `queued_command` attachment — never to a `role:user`
- *    string-content line. Without this marker, every type-ahead submit would
- *    falsely report failure. */
-const SUBMIT_MARKERS = ['"role":"user","content":"', '"operation":"enqueue"'];
-
 function currentFileSize(path: string): number {
   if (!existsSync(path)) return 0;
   try { return statSync(path).size; } catch { return 0; }
@@ -441,9 +436,30 @@ function readDeltaText(path: string, fromByte: number): string | undefined {
   return buf.toString('utf8');
 }
 
-function deltaHasSubmit(path: string, fromByte: number): boolean {
+function deltaHasSubmit(
+  path: string,
+  fromByte: number,
+  payloadMatches: (candidate: string) => boolean,
+): boolean {
   const text = readDeltaText(path, fromByte);
-  return !!text && SUBMIT_MARKERS.some(m => text.includes(m));
+  if (!text) return false;
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let event: any;
+    try { event = JSON.parse(line); } catch { continue; }
+    let content: string;
+    if (event?.message?.role === 'user' && typeof event.message.content === 'string') {
+      content = event.message.content;
+    } else if (event?.type === 'queue-operation' && event.operation === 'enqueue') {
+      content = typeof event.content === 'string' ? event.content : stringifyUserContent(event.content);
+    } else {
+      continue;
+    }
+    const candidates = normaliseTranscriptFingerprintCandidateSet(content).candidates;
+    if (candidates.some(payloadMatches)) return true;
+  }
+  return false;
 }
 
 /** Transcript marker of an executed slash command. Claude Code records every
@@ -458,10 +474,15 @@ export function claudeCommandRecordMarker(commandLine: string): string | undefin
   return `<command-name>${name}</command-name>`;
 }
 
-async function waitForSubmit(path: string, baseByte: number, timeoutMs: number): Promise<boolean> {
+async function waitForSubmit(
+  path: string,
+  baseByte: number,
+  timeoutMs: number,
+  payloadMatches: (candidate: string) => boolean,
+): Promise<boolean> {
   const deadline = Date.now() + scaleMs(timeoutMs);
   while (Date.now() < deadline) {
-    if (deltaHasSubmit(path, baseByte)) return true;
+    if (deltaHasSubmit(path, baseByte, payloadMatches)) return true;
     await delay(100);
   }
   return false;
@@ -487,16 +508,30 @@ export function sanitizeClaudeInput(content: string): string {
 }
 
 /** Lark metadata headers prepended to user messages (e.g. quote hint and foreign bot handoff).
- *  Supports both Chinese and English i18n templates. */
-const LARK_METADATA_HEADER_RE = /^\[(?:(?:用户引用了消息|User quoted a message)[^\]\n]*|来自\s+[^\]\n]+?\s+的 @mention|@mention from\s+[^\]\n]+?)\]\s*/gm;
+ *  Supports both Chinese and English i18n templates. Sticky matching is driven
+ *  only at line starts (or where a prior removal creates one) by the scanner below. */
+const LARK_METADATA_HEADER_STICKY_RE = /\[(?:(?:用户引用了消息|User quoted a message)[^\]\n]*|来自\s+[^\]\n]+?\s+的 @mention|@mention from\s+[^\]\n]+?)\]\s*/y;
+const JAVASCRIPT_MULTILINE_BREAK_RE = new RegExp(`[${String.fromCharCode(13, 10, 0x2028, 0x2029)}]`, 'g');
 
 function stripLarkMetadataHeaders(text: string): string {
-  let current = text.trimStart();
-  for (;;) {
-    const next = current.replace(LARK_METADATA_HEADER_RE, '').trimStart();
-    if (next === current) return current.trim();
-    current = next;
+  const source = text.trimStart();
+  const kept: string[] = [];
+  let copyFrom = 0;
+  let cursor = 0;
+  while (cursor < source.length) {
+    LARK_METADATA_HEADER_STICKY_RE.lastIndex = cursor;
+    if (LARK_METADATA_HEADER_STICKY_RE.exec(source)) {
+      kept.push(source.slice(copyFrom, cursor));
+      cursor = LARK_METADATA_HEADER_STICKY_RE.lastIndex;
+      copyFrom = cursor;
+      continue;
+    }
+    JAVASCRIPT_MULTILINE_BREAK_RE.lastIndex = cursor;
+    if (!JAVASCRIPT_MULTILINE_BREAK_RE.exec(source)) break;
+    cursor = JAVASCRIPT_MULTILINE_BREAK_RE.lastIndex;
   }
+  kept.push(source.slice(copyFrom));
+  return kept.join('').trim();
 }
 
 /** Strip BotMux system envelopes and metadata headers from prompt content
@@ -514,9 +549,16 @@ function stripLarkMetadataHeaders(text: string): string {
  *  malformed nests of these tag literals (e.g. a literal '<role <sender/>' soup botmux never
  *  emits) are handled on a best-effort basis with no byte-for-byte guarantee; the scanner is
  *  linear (O(N)) even on such pathological input. */
-export function extractMessageContentForFingerprint(content: string): string {
+export function extractMessageContentForFingerprint(
+  content: string,
+  options: { unwrapPastedContent?: boolean } = {},
+): string {
   if (typeof content !== 'string') return '';
-  const unwrappedContent = unwrapClaudePastedContent(content);
+  // Only transcript read-back may discard Claude's transport shell. Outbound
+  // logical input keeps a literal pasted_content element as part of its identity.
+  const unwrappedContent = options.unwrapPastedContent === false
+    ? content
+    : unwrapClaudePastedContent(content);
 
   // 1. Fast, linear search for <user_message>...</user_message> (avoids regex quadratic backtracking)
   const openTag = '<user_message>';
@@ -547,9 +589,17 @@ export function extractMessageContentForFingerprint(content: string): string {
   return cleaned.length > 0 ? cleaned : unwrappedContent.trim();
 }
 
-export function makeSubmitFingerprint(content: string, len = 30): string | undefined {
+export function makeSubmitFingerprint(
+  content: string,
+  len = 30,
+  options: { unwrapPastedContent?: boolean } = {},
+): string | undefined {
   const sanitized = sanitizeClaudeInput(content);
-  const payload = extractMessageContentForFingerprint(sanitized);
+  // Submit fingerprints describe outbound logical input by default. Transcript
+  // read-back callers must opt into transport-shell removal explicitly.
+  const payload = extractMessageContentForFingerprint(sanitized, {
+    unwrapPastedContent: options.unwrapPastedContent ?? false,
+  });
   const collapsed = normaliseForFingerprint(payload || sanitized);
   return collapsed.length > 0 ? collapsed.substring(0, len) : undefined;
 }
@@ -1431,19 +1481,21 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       // submit may already be in the rotated jsonl from before our re-resolve.
       const sanitizedContent = sanitizeClaudeInput(content);
       let baseByte = pty.claudeJsonlPath ? currentFileSize(pty.claudeJsonlPath) : 0;
-      const submitFingerprint = makeSubmitFingerprint(sanitizedContent);
+      const submitFingerprint = makeSubmitFingerprint(sanitizedContent, 30, { unwrapPastedContent: false });
       // Deferred activation settlement must not turn a 30-char prefix into
       // whole-input proof. Match the entire normalized user payload instead;
       // this still tolerates BotMux envelopes and soft-newline read-back through
       // the JSONL matcher's existing transcript candidates.
       const submitFullContent = normaliseForFingerprint(
-        extractMessageContentForFingerprint(sanitizedContent) || sanitizedContent,
+        extractMessageContentForFingerprint(sanitizedContent, { unwrapPastedContent: false }) || sanitizedContent,
       );
       // Exact payload equality on BOTH sides, not substring containment. This
       // rejects a short input (e.g. "ok") found inside an unrelated longer user
       // message while allowing legal BotMux wrappers and soft-newline variants.
+      // The candidate generator has already removed at most one transport shell.
+      // Do not unwrap again here: nested literal wrappers are distinct user input.
       const submitPayloadMatches = (candidate: string): boolean => (
-        normaliseForFingerprint(extractMessageContentForFingerprint(candidate) || candidate)
+        normaliseForFingerprint(extractMessageContentForFingerprint(candidate, { unwrapPastedContent: false }) || candidate)
         === submitFullContent
       );
       const submitSearchMinMtime = Date.now() - 60_000;
@@ -1548,7 +1600,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
 
         // First check: did our submit land past baseByte on the currently
         // pinned path? Fast path for the common case (no rotation).
-        if (await waitForSubmit(startPath, baseByte, timeoutMs)) return true;
+        if (await waitForSubmit(startPath, baseByte, timeoutMs, submitPayloadMatches)) return true;
 
         // Second: did Claude rotate sessionId mid-flight? The pid file
         // is rewritten by `--resume` (fresh spawn) but NOT by in-pane
@@ -1573,6 +1625,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
               if (jsonlContainsFingerprint(newPath, submitFingerprint, {
                 includeQueueOperations: true,
                 minEventTimestampMs: submitSearchMinMtime,
+                candidateMatcher: submitPayloadMatches,
               })) {
                 // Sync baseByte to end-of-file so subsequent confirms in
                 // this writeInput pass don't re-trigger on the same line.
@@ -1581,7 +1634,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
               }
             }
             if (newPath) {
-              if (await waitForSubmit(newPath, rotatedBaseByte, switched ? 200 : 0)) {
+              if (await waitForSubmit(newPath, rotatedBaseByte, switched ? 200 : 0, submitPayloadMatches)) {
                 if (switched) baseByte = currentFileSize(newPath);
                 return true;
               }
@@ -1603,6 +1656,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
             minMtimeMs: submitSearchMinMtime,
             minEventTimestampMs: submitSearchMinMtime,
             includeQueueOperations: true,
+            candidateMatcher: submitPayloadMatches,
           });
           if (matched) {
             pty.claudeJsonlPath = matched;
@@ -1641,6 +1695,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
           minMtimeMs: submitSearchMinMtime,
           minEventTimestampMs: submitSearchMinMtime,
           includeQueueOperations: true,
+          candidateMatcher: submitPayloadMatches,
         });
         if (matched) {
           pty.claudeJsonlPath = matched;

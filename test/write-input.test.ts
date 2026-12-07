@@ -1432,6 +1432,35 @@ describe('claude-code writeInput submission confirmation', () => {
     expect(pty.sendSpecialKeys).toHaveBeenCalledTimes(1);
   });
 
+  it('pid resolver: rejects a nested literal fingerprint in a pre-existing rotated transcript', async () => {
+    const cwd = '/tmp/pid-resolver-nested-receipt';
+    const startSessionId = '12121212-1212-4121-8121-121212121212';
+    const rotatedSessionId = '34343434-3434-4343-8343-343434343434';
+    const startPath = makeJsonlForSession('pid-resolver-nested-receipt', startSessionId, cwd);
+    const rotatedPath = makeJsonlForSession('pid-resolver-nested-receipt', rotatedSessionId, cwd);
+    const body = 'foo with enough content';
+    const literal = `<pasted_content id="literal">\n${body}\n</pasted_content id="literal">`;
+    const nested = `<pasted_content id="outer">\n${literal}\n</pasted_content id="outer">`;
+    writeFileSync(rotatedPath, JSON.stringify({
+      type: 'user', timestamp: new Date().toISOString(), message: { role: 'user', content: nested },
+    }) + '\n');
+    writeClaudePidFile(9998, { sessionId: startSessionId, cwd });
+
+    const adapter = createClaudeCodeAdapter('/bin/claude');
+    const pty: PtyHandle = {
+      claudeJsonlPath: startPath,
+      cliPid: 9998,
+      cliCwd: cwd,
+      write: vi.fn(),
+      sendText: vi.fn(),
+      sendSpecialKeys: vi.fn((key: string) => {
+        if (key === 'Enter') writeClaudePidFile(9998, { sessionId: rotatedSessionId, cwd });
+      }),
+    };
+    const result = await adapter.writeInput(pty, body);
+    expect(result).toMatchObject({ submitted: false, cliSessionId: rotatedSessionId });
+  });
+
   it('pid resolver: polls rotated JSONL from its own baseline when append follows pid update', async () => {
     // Keep the intended 800ms → 850ms ordering deterministic under full-suite
     // CPU pressure. With scaled real timers the gap is only 2.5ms, so the

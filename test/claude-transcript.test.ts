@@ -14,6 +14,7 @@ import { hasTrailingBridgeSentinelLine, shouldSuppressBridgeEmit } from '../src/
 import {
   drainTranscript,
   normaliseForFingerprint,
+  normaliseTranscriptFingerprintCandidates,
   pickAssistantTextEvents,
   extractAssistantText,
   joinAssistantText,
@@ -1961,6 +1962,17 @@ describe('soft-newline residue in transcript fingerprint searches', () => {
   const sent = 'echo foo\\\nbar with enough content to identify the turn';
   const recorded = 'echo foo\\\\\nbar with enough content to identify the turn';
   const fingerprint = normaliseForFingerprint(sent).slice(0, 30);
+
+  it('keeps raw candidate positions stable and appends unwrapped variants', () => {
+    const logical = '<pasted_content id="literal">\nline one\nline two\n</pasted_content id="literal">';
+    const recorded = '<pasted_content id="literal">\\\nline one\nline two\n</pasted_content id="literal">';
+    expect(normaliseTranscriptFingerprintCandidates(recorded)).toEqual([
+      normaliseForFingerprint(recorded),
+      normaliseForFingerprint(logical),
+      '\\ line one line two',
+      'line one line two',
+    ]);
+  });
 
   it('matches residue-bearing user records in direct, fan-out, and exact-content searches', () => {
     appendLine({ type: 'user', message: { role: 'user', content: recorded } });

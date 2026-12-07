@@ -2726,21 +2726,40 @@ export function normaliseForFingerprint(s: string): string {
 
 /**
  * Normalisation candidates for input read back from a CLI transcript.
- * The first candidate is always the legacy identity above. The second drops
- * at most one backslash immediately before each LF/CRLF, tolerating the
- * soft-newline markers that CLIs can leave behind (e.g. Ink paste bursts).
+ * The first two candidates preserve the original raw-text contract: legacy
+ * identity, then at most one backslash dropped before each LF/CRLF. Consumers
+ * such as Cursor rely on those exact positions for soft-newline attribution.
  *
- * The second candidate is comparison-only: never use it to create a mark, a
- * persisted hash, or full-content consumption evidence. In particular, a
- * genuine line-ending backslash remains significant in the first candidate,
- * while N genuine backslashes plus one residual marker still normalise back
- * to N in the second.
+ * Claude's real pasted_content transport shell adds unwrapped legacy/residue
+ * variants only after those raw candidates. Residue variants are comparison-only:
+ * never use them to create a mark, a persisted hash, or consumption evidence.
+ * Exact-consumption roles are exposed separately by the candidate-set view below,
+ * rather than inferred from an appended candidate's array position. A genuine
+ * line-ending backslash remains significant in the raw first candidate throughout.
  */
-export function normaliseTranscriptFingerprintCandidates(s: string): string[] {
+export function normaliseTranscriptFingerprintCandidateSet(s: string): {
+  candidates: string[];
+  /** Complete values that may prove exact consumption (never residue variants). */
+  exactCandidates: string[];
+} {
+  const legacy = normaliseForFingerprint(s);
+  const withoutSoftNewlineResidue = normaliseForFingerprint(s.replace(/\\(?=\r?\n)/g, ''));
+  const candidates = withoutSoftNewlineResidue === legacy ? [legacy] : [legacy, withoutSoftNewlineResidue];
+  const exactCandidates = [legacy];
   const unwrapped = unwrapClaudePastedContent(s);
-  const legacy = normaliseForFingerprint(unwrapped);
-  const withoutSoftNewlineResidue = normaliseForFingerprint(unwrapped.replace(/\\(?=\r?\n)/g, ''));
-  return withoutSoftNewlineResidue === legacy ? [legacy] : [legacy, withoutSoftNewlineResidue];
+  if (unwrapped !== s) {
+    const unwrappedLegacy = normaliseForFingerprint(unwrapped);
+    const unwrappedWithoutResidue = normaliseForFingerprint(unwrapped.replace(/\\(?=\r?\n)/g, ''));
+    for (const candidate of [unwrappedLegacy, unwrappedWithoutResidue]) {
+      if (!candidates.includes(candidate)) candidates.push(candidate);
+    }
+    if (!exactCandidates.includes(unwrappedLegacy)) exactCandidates.push(unwrappedLegacy);
+  }
+  return { candidates, exactCandidates };
+}
+
+export function normaliseTranscriptFingerprintCandidates(s: string): string[] {
+  return normaliseTranscriptFingerprintCandidateSet(s).candidates;
 }
 
 /**
