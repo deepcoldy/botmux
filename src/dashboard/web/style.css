@@ -471,9 +471,23 @@ main:has(.groups-page) .groups-matrix-section > #g-loading {
     overflow: hidden;
   }
 
-  main:has(.schedules-page) .schedules-list-section,
-  main:has(.schedules-page) .schedules-list-wrap {
+  main:has(.schedules-page) .schedules-list-section {
     height: 100%;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  /* The selection batch bar lives inside the list section so it never becomes
+     a fourth grid track of .schedules-page (the 3-row template would collapse
+     the inserted track and let the list cover the bar's buttons). */
+  main:has(.schedules-page) .schedules-batch-bar {
+    flex: none;
+  }
+
+  main:has(.schedules-page) .schedules-list-wrap {
+    flex: 1 1 auto;
     min-height: 0;
     overflow: hidden;
   }
@@ -13898,9 +13912,171 @@ tbody tr[data-chat]:hover {
 .schedule-list-row .schedule-actions {
   display: inline-flex;
   align-items: center;
-  flex-wrap: nowrap;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px;
   justify-content: flex-end;
+}
+
+.schedule-actions-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 8px;
+}
+
+.schedule-actions-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--border-soft);
+  margin: 0 2px;
+}
+
+.schedule-list-row.is-selected {
+  background: color-mix(in srgb, var(--accent) 5%, var(--surface));
+}
+
+.schedule-list-row.has-error {
+  border-left: 3px solid var(--danger);
+}
+
+.schedule-row-select {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  margin-right: 2px;
+}
+
+.schedule-row-select input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  cursor: pointer;
+  accent-color: var(--accent);
+}
+
+.schedule-state.error {
+  border-color: color-mix(in srgb, var(--danger) 48%, var(--border-soft));
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface));
+  color: var(--danger);
+}
+
+.schedule-row-prompt {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.schedule-row-error {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 8px;
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--border-soft));
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--danger) 7%, var(--surface));
+  color: var(--danger);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.schedule-row-error > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.schedule-row-error:hover {
+  background: color-mix(in srgb, var(--danger) 12%, var(--surface));
+}
+
+.schedules-filter-reset {
+  padding: 4px 10px;
+  font-size: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.schedules-filter-reset:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.schedules-batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border-soft));
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+}
+
+.schedules-batch-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.schedules-batch-select-all input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+}
+
+.schedules-batch-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.schedules-batch-actions button {
+  padding: 4px 10px;
+  font-size: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.schedules-batch-actions button:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.schedules-batch-actions button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.schedules-batch-actions .schedule-batch-delete-button {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--border-soft));
+}
+
+.schedules-batch-actions .schedule-batch-delete-button:hover:not(:disabled) {
+  border-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface));
+  color: var(--danger);
 }
 
 .schedule-list-row .schedule-actions button {
@@ -27297,17 +27473,25 @@ button.ui-refresh-button.is-loading .ui-action-icon {
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-lg);
   box-shadow: var(--sh-lg);
-  width: min(560px, calc(100vw - 32px));
+  width: min(640px, calc(100vw - 32px));
   max-height: 90dvh;
-  overflow-y: auto;
+  overflow: hidden;
   padding: 0;
   color: var(--text);
 }
 
 .schedule-form-dialog-content {
+  display: flex;
+  flex-direction: column;
   width: 100%;
   min-width: 0;
-  padding: 24px;
+  max-height: 90dvh;
+}
+
+.schedule-form-header {
+  flex: none;
+  padding: 20px 24px 12px;
+  border-bottom: 1px solid var(--border-soft);
 }
 
 .schedule-form-dialog::backdrop {
@@ -27316,15 +27500,264 @@ button.ui-refresh-button.is-loading .ui-action-icon {
 }
 
 .schedule-form-dialog h2 {
-  margin: 0 0 16px;
+  margin: 0;
   font-size: var(--fs-17);
+}
+
+.schedule-form-clone-banner {
+  margin: 8px 0 0;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border-soft));
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.schedule-form-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 6px 0 0;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.schedule-form-notice.is-warning {
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border-soft));
+  background: color-mix(in srgb, var(--warning) 10%, var(--surface));
+  color: var(--text);
+}
+
+.schedule-form-notice.is-info {
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border-soft));
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface));
+  color: var(--muted);
+}
+
+.schedule-form-notice button {
+  flex: none;
+  padding: 2px 8px;
+  font-size: 11px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.schedule-form-notice button:hover {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .schedule-form {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  gap: 0;
+}
+
+.schedule-form-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
   min-width: 0;
   gap: 14px;
+  padding: 16px 24px;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.schedule-form-footer {
+  flex: none;
+  padding: 12px 24px 18px;
+  border-top: 1px solid var(--border-soft);
+  background: var(--surface);
+}
+
+.schedule-prompt-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.schedule-prompt-expand-btn {
+  padding: 2px 8px;
+  font-size: 11px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.schedule-prompt-expand-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.schedule-prompt-textarea {
+  min-height: 112px;
+  resize: vertical;
+}
+
+.schedule-prompt-textarea.is-expanded {
+  min-height: 260px;
+}
+
+.schedule-advanced-section {
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--surface-muted) 28%, var(--surface));
+}
+
+.schedule-advanced-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.schedule-advanced-summary::-webkit-details-marker {
+  display: none;
+}
+
+.schedule-advanced-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.schedule-advanced-title::before {
+  content: "▸";
+  display: inline-block;
+  margin-right: 6px;
+  color: var(--muted);
+  transition: transform 150ms ease;
+}
+
+.schedule-advanced-section[open] .schedule-advanced-title::before {
+  transform: rotate(90deg);
+}
+
+.schedule-advanced-badges {
+  font-size: 11px;
+  color: var(--accent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.schedule-advanced-badges.is-empty {
+  color: var(--faint);
+}
+
+.schedule-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 12px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.schedule-visual-builder {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  margin-bottom: 4px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--surface-muted) 42%, var(--surface));
+}
+
+.schedule-builder-modes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.schedule-builder-mode-btn,
+.schedule-builder-day-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.schedule-builder-mode-btn.is-active,
+.schedule-builder-day-btn.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.schedule-builder-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.schedule-builder-control,
+.schedule-builder-interval {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.schedule-builder-interval input[type="number"] {
+  width: 72px;
+}
+
+.schedule-builder-weekdays {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.schedule-preview-runs {
+  margin-top: 4px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border-soft);
+  background: color-mix(in srgb, var(--surface-muted) 30%, transparent);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.schedule-preview-runs-label {
+  display: block;
+  margin-bottom: 4px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.schedule-preview-runs ol {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 2px 12px;
 }
 
 .schedule-form-field {
