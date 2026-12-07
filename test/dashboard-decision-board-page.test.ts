@@ -112,7 +112,7 @@ describe('close item UI', () => {
     serve();
     await act(async () => { renderer = TestRenderer.create(React.createElement(ItemDetailView, { appId: 'cli_a', seq: 31 })); });
     await flush();
-    expect(action('close-in-chat').children).toContain('关闭此项');
+    expect(action('close-in-chat').children).toContain(zh('decisionBoard.closeInChat'));
     await act(async () => action('close-in-chat').props.onClick());
     expect(text()).toContain(zh('decisionBoard.closeInChatBody'));
     expect(calls('POST', '/close-in-chat')).toHaveLength(0);
@@ -134,7 +134,7 @@ describe('close item UI', () => {
     serve(true);
     await act(async () => { renderer = TestRenderer.create(React.createElement(BoardSummaryView, { route: { appId: 'cli_a', view: 'all' } })); });
     for (let i = 0; i < 4; i++) await flush();
-    expect(action('close-in-chat').children).toContain('关闭此项');
+    expect(action('close-in-chat').children).toContain(zh('decisionBoard.closeInChat'));
     await act(async () => action('close-in-chat').props.onClick());
     expect(text()).toContain(zh('decisionBoard.closeInChatBody'));
     await act(async () => action('confirm-close-in-chat').props.onClick());
@@ -155,6 +155,127 @@ describe('close item UI', () => {
     expect(calls('POST', '/close-in-chat')).toHaveLength(1);
     expect(calls('POST', '/submit')).toEqual([]);
     expect(renderer!.root.findAll(n => n.type === 'button' && n.props['data-action'] === 'close-in-chat')).toEqual([]);
+  });
+});
+
+describe('all-state close and step progress UI', () => {
+  beforeEach(() => {
+    resetBoardNavMemory();
+    vi.stubGlobal('location', { hash: '#/board/cli_a/31', pathname: '/', search: '' });
+    vi.stubGlobal('history', { state: null, replaceState: () => {} });
+  });
+  const action = (name: string) => renderer!.root.find(n => n.type === 'button' && n.props['data-action'] === name);
+  const byClass = (name: string) => renderer!.root.findAll(n => typeof n.type === 'string' && String(n.props.className ?? '').split(' ').includes(name));
+
+  it.each(['decide', 'accept', 'active', 'waiting'] as const)('%s 详情都有关闭按钮，原因与默认联动子任务准确透传', async state => {
+    let posted: any;
+    let closed = false;
+    const children = [
+      { seq: 41, title: '已完成', state: 'done' as const },
+      { seq: 42, title: '进行中', state: 'active' as const },
+      { seq: 43, title: '等待中', state: 'waiting' as const },
+    ];
+    routes = (_url, init) => {
+      if (_url.endsWith('/items/31') && (init.method ?? 'GET') === 'GET') {
+        return json({ ok: true, ...detail(31, {
+          item: boardItem(31, { state: closed ? 'closed' : state }), children, childStats: { total: 3, done: 1, closed: 0 },
+        }) });
+      }
+      if (_url.endsWith('/seen')) return json({ ok: true });
+      if (_url.endsWith('/close-in-chat')) {
+        posted = JSON.parse(String(init.body)); closed = true; return json({ ok: true, item: { state: 'closed' }, duplicate: false, closedSeqs: [31, 42, 43] });
+      }
+      return json({ ok: false, error: 'unexpected' }, 404);
+    };
+    await act(async () => { renderer = TestRenderer.create(React.createElement(ItemDetailView, { appId: 'cli_a', seq: 31 })); });
+    await flush();
+    await act(async () => action('close-in-chat').props.onClick());
+    const reason = renderer!.root.find(n => n.type === 'input' && n.props['data-action'] === 'close-reason');
+    const cascade = renderer!.root.find(n => n.type === 'input' && n.props['data-action'] === 'close-children');
+    expect(cascade.props.checked).toBe(true);
+    expect(text()).toContain(zh('decisionBoard.closeChildren', { n: 2 }));
+    await act(async () => reason.props.onChange({ currentTarget: { value: '  停止推进  ' } }));
+    if (state === 'active') await act(async () => cascade.props.onChange({ currentTarget: { checked: false } }));
+    await act(async () => action('confirm-close-in-chat').props.onClick());
+    await flush();
+    expect(posted).toEqual({ baseRev: 5, confirmed: true, reason: '停止推进', closeChildren: state !== 'active' });
+    expect(calls('POST', '/submit')).toEqual([]);
+  });
+
+  it('列表渲染显式与子任务派生的分段进度条，active / waiting 行可关闭；总览也有关闭入口', async () => {
+    const items = [
+      {
+        ...boardItem(41, { state: 'active', steps: [
+          { label: '设计', status: 'done' as const }, { label: '开发', status: 'active' as const }, { label: '验收', status: 'pending' as const },
+        ] }), links: [], hasDraft: false, pendingDecisions: 0, unseen: false,
+      },
+      {
+        ...boardItem(42, { state: 'waiting', steps: undefined }), links: [], hasDraft: false, pendingDecisions: 0, unseen: false,
+        childStats: { total: 3, done: 1, closed: 1 },
+        children: [
+          { seq: 51, title: '需求', state: 'done' as const }, { seq: 52, title: '旧方案', state: 'closed' as const }, { seq: 53, title: '评审', state: 'waiting' as const },
+        ],
+      },
+    ];
+    routes = url => {
+      if (url.endsWith('/boards')) return json({ ok: true, boards: [{ larkAppId: 'cli_a', botName: 'Steward', online: true, steward: { enabled: true, ready: true } }] });
+      if (url.includes('/items?')) return json({ ok: true, view: 'all', steward: { enabled: true, ready: true }, counts: { decide: 0, active: 2, all: 2 }, items, drafts: [], batches: [] });
+      return json({ ok: false, error: 'unexpected' }, 404);
+    };
+    await act(async () => { renderer = TestRenderer.create(React.createElement(BoardSummaryView, { route: { appId: 'cli_a', view: 'all' } })); });
+    for (let i = 0; i < 4; i++) await flush();
+    const minis = byClass('dboard-step-mini');
+    expect(minis.map(n => n.props['data-step-source'])).toEqual(['explicit', 'children']);
+    expect(minis[0]!.props.title).toContain('开发');
+    const segments = renderer!.root.findAll(n => n.props['data-step-status'] && String(n.props.className ?? '').includes('dboard-step-segment'));
+    expect(segments.map(n => n.props['data-step-status'])).toEqual(['done', 'active', 'pending', 'done', 'skipped', 'blocked']);
+    expect(renderer!.root.findAll(n => n.type === 'button' && n.props['data-action'] === 'close-in-chat')).toHaveLength(2);
+
+    await act(async () => renderer!.unmount());
+    await act(async () => { renderer = TestRenderer.create(React.createElement(BoardSummaryView, { route: { appId: 'cli_a', view: 'overview' } })); });
+    for (let i = 0; i < 4; i++) await flush();
+    expect(byClass('dboard-step-mini')).toHaveLength(2);
+    expect(renderer!.root.findAll(n => n.type === 'button' && n.props['data-action'] === 'close-in-chat')).toHaveLength(2);
+  });
+
+  it('详情 Stepper 展示每步状态、备注与当前阻塞', async () => {
+    routes = url => {
+      if (url.endsWith('/items/31')) return json({ ok: true, ...detail(31, { item: boardItem(31, { state: 'active', steps: [
+        { label: '设计', status: 'done' }, { label: '开发', status: 'active', note: '补测试' }, { label: '联调', status: 'blocked', note: '等环境' },
+        { label: '验收', status: 'pending' }, { label: '旧方案', status: 'skipped' },
+      ] }) }) });
+      if (url.endsWith('/seen')) return json({ ok: true });
+      return json({ ok: false, error: 'unexpected' }, 404);
+    };
+    await act(async () => { renderer = TestRenderer.create(React.createElement(ItemDetailView, { appId: 'cli_a', seq: 31 })); });
+    await flush();
+    const panel = renderer!.root.find(n => n.type === 'section' && String(n.props.className ?? '').includes('dboard-steps'));
+    expect(panel.props['data-step-source']).toBe('explicit');
+    expect(textOf(panel)).toContain(zh('decisionBoard.stepCount', { done: 1, total: 5 }));
+    expect(textOf(panel)).toContain(zh('decisionBoard.stepCurrentBlocked', { summary: '1/5', label: '联调' }));
+    expect(textOf(panel)).toContain('补测试');
+    expect(textOf(panel)).toContain('等环境');
+    expect(renderer!.root.findAll(n => n.props['data-child-step'])).toEqual([]);
+  });
+
+  it('详情由子任务派生 Stepper，步骤节点链接到对应子任务', async () => {
+    routes = url => {
+      if (url.endsWith('/items/31')) return json({ ok: true, ...detail(31, {
+        item: boardItem(31, { state: 'active', steps: undefined }),
+        children: [{ seq: 61, title: '需求', state: 'done' }, { seq: 62, title: '开发', state: 'active' }, { seq: 63, title: '旧方案', state: 'closed' }],
+        childStats: { total: 3, done: 1, closed: 1 },
+      }) });
+      if (url.endsWith('/seen')) return json({ ok: true });
+      return json({ ok: false, error: 'unexpected' }, 404);
+    };
+    await act(async () => { renderer = TestRenderer.create(React.createElement(ItemDetailView, { appId: 'cli_a', seq: 31 })); });
+    await flush();
+    const links = renderer!.root.findAll(n => n.type === 'a' && n.props['data-child-step'] !== undefined);
+    expect(links.map(n => [n.props['data-child-step'], n.props.href])).toEqual([
+      [61, '#/board/cli_a/61'], [62, '#/board/cli_a/62'], [63, '#/board/cli_a/63'],
+    ]);
+    expect(textOf(links[1]!)).toContain('开发');
+    expect(textOf(links[1]!)).toContain(zh('decisionBoard.stepActive'));
   });
 });
 

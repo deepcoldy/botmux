@@ -7848,10 +7848,15 @@ decisionBoardRoute('POST', '/api/decision-board/items/:seq/close-in-chat', async
   const seq = decisionBoardSeq(params.seq);
   const body = await readJsonBody<Record<string, unknown>>(req, 4096).catch(() => undefined);
   const submitter = decisionBoardAuthor(body?.submitter);
-  if (seq === null || !submitter || body?.confirmed !== true || !Number.isSafeInteger(body.baseRev)) {
+  if (seq === null || !submitter || body?.confirmed !== true || !Number.isSafeInteger(body.baseRev)
+    || (body.reason !== undefined && (typeof body.reason !== 'string' || body.reason.trim().length > 200))
+    || (body.closeChildren !== undefined && typeof body.closeChildren !== 'boolean')) {
     return jsonRes(res, 400, { ok: false, error: 'bad_request' });
   }
-  const result = service.closeInChat(seq, body.baseRev as number, submitter);
+  const result = service.closeInChat(seq, body.baseRev as number, submitter, {
+    ...(typeof body.reason === 'string' ? { reason: body.reason } : {}),
+    ...(typeof body.closeChildren === 'boolean' ? { closeChildren: body.closeChildren } : {}),
+  });
   await service.cardsIdle();
   jsonRes(res, 200, { ok: true, ...result });
 });
@@ -13622,6 +13627,11 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     hideLocalAddresses: cardPrefs.hideLocalAddresses,
     overloadAlert: cardPrefs.overloadAlert,
     botToBotSameDir: cardPrefs.botToBotSameDir,
+    // Tri-state bot-to-bot serial queue override must round-trip through the
+    // online oncall projection too: the dashboard aggregates this response into
+    // the Bot Defaults row, and a missing field would make a saved true/false
+    // snap back to "follow global" after every refetch.
+    botToBotSerialInput: cardPrefs.botToBotSerialInput,
     autoInviteOwnerOnGroupAdd: cardPrefs.autoInviteOwnerOnGroupAdd,
     autoStartOnGroupJoin: cardPrefs.autoStartOnGroupJoin,
     autoStartOnGroupJoinPrompt: cardPrefs.autoStartOnGroupJoinPrompt,
@@ -13857,6 +13867,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     receivedReactionEmoji?: unknown;
     doneReactionEmoji?: unknown;
     disableStreamingCard?: unknown; streamingCardFoldedLayout?: unknown; claudeEffortApplyNow?: unknown; claudeAdvisorButton?: unknown; streamingCardAutoTitle?: unknown; hiddenStreamingCardButtons?: unknown; pinStreamingCard?: unknown; silentTurnReactions?: unknown; suppressResumeSuccessNotice?: unknown; hideClosedCardWorkingDir?: unknown; hideClosedCardResumeCommand?: unknown; codexAppCleanInput?: unknown; codexBrowser?: unknown; codexBrowserAutoApproveOrigins?: unknown; writableTerminalLinkInCard?: unknown; goalStatusCard?: unknown; followUpReply?: unknown; foldBackgroundUpdates?: unknown; privateCard?: unknown; replyCardActions?: unknown; replyCardNextStep?: unknown; replyCardRecap?: unknown; taskProgressInCard?: unknown; taskProgressMinSteps?: unknown; cotEnabled?: unknown; thinkingCard?: unknown;
+    botToBotSerialInput?: unknown;
     botToBotSameDir?: unknown;
     autoStartOnGroupJoin?: unknown; autoStartOnGroupJoinPrompt?: unknown; autoStartOnGroupJoinSeed?: unknown; autoStartOnGroupJoinSeedDefault?: unknown; autoStartOnNewTopic?: unknown; autoStartExcludedChats?: unknown; autoInviteOwnerOnGroupAdd?: unknown;
     groupJoinCommandEnabled?: unknown; groupJoinCommand?: unknown;
@@ -13881,6 +13892,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     receivedReactionEmoji?: string | null;
     doneReactionEmoji?: string | null;
     disableStreamingCard?: boolean; streamingCardFoldedLayout?: boolean; claudeEffortApplyNow?: boolean; claudeAdvisorButton?: boolean; streamingCardAutoTitle?: boolean; hiddenStreamingCardButtons?: StreamingCardButtonId[]; pinStreamingCard?: boolean; silentTurnReactions?: boolean; suppressResumeSuccessNotice?: boolean; hideClosedCardWorkingDir?: boolean; hideClosedCardResumeCommand?: boolean; codexAppCleanInput?: boolean; codexBrowser?: boolean; codexBrowserAutoApproveOrigins?: boolean; writableTerminalLinkInCard?: boolean; goalStatusCard?: boolean; followUpReply?: boolean; foldBackgroundUpdates?: boolean; privateCard?: boolean; replyCardActions?: boolean; replyCardNextStep?: boolean; replyCardRecap?: boolean; taskProgressInCard?: boolean | null; taskProgressMinSteps?: number | null; cotEnabled?: boolean;
+    botToBotSerialInput?: boolean | null;
     botToBotSameDir?: boolean;
     autoStartOnGroupJoin?: boolean; autoStartOnGroupJoinPrompt?: string; autoStartOnGroupJoinSeed?: string; autoStartOnNewTopic?: boolean; autoStartExcludedChats?: string[]; autoInviteOwnerOnGroupAdd?: boolean;
     groupJoinCommandEnabled?: boolean; groupJoinCommand?: string;
@@ -14000,6 +14012,14 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
       return jsonRes(res, 400, { ok: false, error: 'invalid_taskProgressInCard' });
     }
     patch.taskProgressInCard = body.taskProgressInCard;
+  }
+  if (body.botToBotSerialInput !== undefined) {
+    // Tri-state: true/false pin the per-bot override; null clears it to inherit
+    // the global botToBotSerialInput (default ON).
+    if (body.botToBotSerialInput !== null && typeof body.botToBotSerialInput !== 'boolean') {
+      return jsonRes(res, 400, { ok: false, error: 'invalid_botToBotSerialInput' });
+    }
+    patch.botToBotSerialInput = body.botToBotSerialInput;
   }
   if (body.taskProgressMinSteps !== undefined) {
     if (body.taskProgressMinSteps !== null

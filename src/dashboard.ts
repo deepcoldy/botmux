@@ -1540,6 +1540,10 @@ interface ResolvedDashboardSettings {
   groupNamePrefix: string;
   /** Machine-wide "group is ready" @-owner notice on every creation path. Default ON. */
   groupOwnerNotice: boolean;
+  /** Machine-wide default for the #4583 bot-to-bot serial queue. Default ON;
+   *  only an explicit stored false shows the switch off. Per-bot tri-state
+   *  `botToBotSerialInput` overrides it. */
+  botToBotSerialInput: boolean;
   /** Machine-wide directory for new botmux-created worktrees; '' = next to the repo. */
   worktreeRoot: string;
   larkOpenApiBaseUrls: { feishu: string; lark: string };
@@ -2334,6 +2338,9 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
   const larkCli = checkLarkCliVersion();
   return {
     ...resolveGroupCreationSettings(global),
+    // Default ON — only an explicit stored false disables (matches the resolver
+    // core/bot-to-bot-serial-input.ts and the settings-write storage convention).
+    botToBotSerialInput: global.botToBotSerialInput !== false,
     worktreeRoot: global.worktreeRoot ?? '',
     larkOpenApiBaseUrls: {
       feishu: global.larkOpenApiBaseUrls?.feishu ?? '',

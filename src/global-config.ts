@@ -462,6 +462,19 @@ export interface GlobalConfig {
    *  inherited baseline and before each bot's own layer (core/session-env.ts).
    *  Managed from Dashboard「设置 → 会话环境变量」. Values may be credentials. */
   sessionEnv?: EnvLayer;
+  /** Machine-wide default for serializing messages from OTHER bots behind the
+   *  active CLI turn (#4583 bot-to-bot Queue). Missing / `true` keeps the
+   *  legacy behaviour: ordinary peer-bot messages wait for the current turn
+   *  (only a first-line `@steer` cuts in). An explicit `false` lets foreign-bot
+   *  messages enter the normal busy-input/steer path exactly like human
+   *  messages on steer-capable CLIs (Claude Code, Codex, Codex App, Remote
+   *  Runner). Each bot's `bots.json` `botToBotSerialInput` tri-state
+   *  (`true`/`false`/absent=inherit) overrides this; the unified resolver is
+   *  `resolveBotToBotSerialInput(botCfg, globalCfg)` in
+   *  core/bot-to-bot-serial-input.ts. Read live on every ingress decision (2s
+   *  config cache), so a Dashboard flip needs no restart. The Dashboard write
+   *  follows the default-on convention and stores only an explicit `false`. */
+  botToBotSerialInput?: boolean;
 }
 
 export interface GlobalSkillConfig {
@@ -1353,6 +1366,12 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   if (scheduleDelegation) out.scheduleDelegation = scheduleDelegation;
   const sessionEnv = globalEnvLayer(raw.sessionEnv);
   if (!isEmptyEnvLayer(sessionEnv)) out.sessionEnv = sessionEnv;
+  // Top-level bot-to-bot serial queue switch (default ON when absent). Keep an
+  // explicit boolean either way so a stored `false` round-trips and the
+  // resolver's `?? true` default only applies to missing/garbage values.
+  if (typeof raw.botToBotSerialInput === 'boolean') {
+    out.botToBotSerialInput = raw.botToBotSerialInput;
+  }
   return out;
 }
 

@@ -755,3 +755,121 @@ describe('群关联：主群、无群原因、核实状态', () => {
     expect(store.getItem(APP, item.seq)!.primaryChat).toBe('oc_legacy');
   });
 });
+
+describe('分步骤持久化', () => {
+  it('v3 老库补可空 steps_json，存量与旧构建新写入都没有显式步骤，版本号不升', () => {
+    const item = store.addItem(APP, { title: 'old' }, undefined, 500).item;
+    store.close();
+    const db = openDatabaseSyncOrThrow(decisionBoardDbPath(dir));
+    db.exec('ALTER TABLE board_items DROP COLUMN steps_json;');
+    // 模拟旧构建的显式列 INSERT：不知道 steps_json 也能照常写。
+    db.prepare(`INSERT INTO board_items (app_id, seq, item_key, title, state, stage, kind, repo, summary, progress,
+      question, options_json, recommend, recommend_reason, rev, created_at, updated_at, state_at)
+      VALUES (?, 99, NULL, '旧构建建的', 'active', NULL, NULL, NULL, NULL, NULL, NULL, '[]', NULL, NULL, 1, 800, 800, 800)`).run(APP);
+    db.close();
+
+    store = DecisionBoardStore.open(dir);
+    const raw = openDatabaseSyncOrThrow(decisionBoardDbPath(dir));
+    expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(3);
+    expect(raw.prepare('PRAGMA table_info(board_items)').all()).toEqual(expect.arrayContaining([expect.objectContaining({ name: 'steps_json' })]));
+    expect(raw.prepare('SELECT steps_json FROM board_items WHERE app_id = ? AND seq = ?').get(APP, item.seq)).toEqual({ steps_json: null });
+    expect(raw.prepare('SELECT steps_json FROM board_items WHERE app_id = ? AND seq = 99').get(APP)).toEqual({ steps_json: null });
+    raw.close();
+    expect(store.getItem(APP, item.seq)).not.toHaveProperty('steps');
+    expect(store.getItem(APP, 99)).not.toHaveProperty('steps');
+
+    const withSteps = store.updateItem(APP, item.seq, { steps: [{ id: 'impl', label: '实现', status: 'active' }] });
+    expect(withSteps.steps).toEqual([{ id: 'impl', label: '实现', status: 'active' }]);
+    store.close();
+    store = DecisionBoardStore.open(dir);
+    expect(store.getItem(APP, item.seq)!.steps).toEqual(withSteps.steps);
+  });
+
+  it('steps 整组替换与 stepUpdates 按 id / 序号 / 标题更新，每次只记一条历史，失败整组回滚', () => {
+    const item = store.addItem(APP, { title: 'multi', steps: [
+      { id: 'design', label: '设计', status: 'done' },
+      { label: '开发', status: 'pending' },
+      { label: '验收', status: 'pending' },
+    ] }).item;
+    const updated = store.updateItem(APP, item.seq, { stepUpdates: [
+      { target: 'design', status: 'done', note: '已确认' },
+      { target: '2', status: 'active', note: '实现中' },
+      { target: '验收', status: 'blocked', note: '等环境' },
+    ] }, 'steward', 2_000);
+    expect(updated.steps).toEqual([
+      { id: 'design', label: '设计', status: 'done', note: '已确认' },
+      { label: '开发', status: 'active', note: '实现中' },
+      { label: '验收', status: 'blocked', note: '等环境' },
+    ]);
+    expect(updated.rev).toBe(item.rev + 1);
+    expect(store.events(APP, item.seq).filter(e => e.kind === 'edit' && e.text.startsWith('步骤进度：'))).toHaveLength(2); // add + 本次 set
+
+    const before = store.detail(APP, item.seq)!;
+    expect(() => store.updateItem(APP, item.seq, { stepUpdates: [
+      { target: '2', status: 'done' }, { target: '不存在', status: 'done' },
+    ] })).toThrow(/没有找到步骤/);
+    expect(store.getItem(APP, item.seq)).toEqual(before.item);
+    expect(store.events(APP, item.seq)).toEqual(before.events);
+
+    const cleared = store.updateItem(APP, item.seq, { steps: null }, 'steward', 3_000);
+    expect(cleared.steps).toBeUndefined();
+    expect(store.events(APP, item.seq)[0]).toMatchObject({ kind: 'edit', text: '步骤进度：已清空' });
+    expect(store.listItems(APP, 'all')[0]!.steps).toBeUndefined();
+  });
+});
+
+describe('owner 级联关闭', () => {
+  it('closeChildren 在同一事务关闭全部未结束子孙并归档各自草稿；中途失败全部回滚，重试幂等', () => {
+    const root = store.addItem(APP, { title: 'root', state: 'active', waitingOn: '旧等待' }, 'steward', 1_000).item;
+    const child = store.addItem(APP, { title: 'child', state: 'waiting', parentSeq: root.seq, nextCheckAt: 2_000 }, 'steward', 1_000).item;
+    const grand = store.addItem(APP, { title: 'grand', state: 'decide', parentSeq: child.seq }, 'steward', 1_000).item;
+    const done = store.addItem(APP, { title: 'done', state: 'done', parentSeq: root.seq }, 'steward', 1_000).item;
+    for (const item of [root, child, grand]) store.putDraft(APP, item.seq, 'owner', { text: `draft ${item.seq}`, baseRev: item.rev });
+    store.sweepHints(APP, { now: 3_000, locale: 'zh', prState: () => undefined });
+    expect(store.getItem(APP, child.seq)!.hint).toBeDefined();
+
+    const raw = openDatabaseSyncOrThrow(decisionBoardDbPath(dir));
+    raw.exec(`CREATE TRIGGER fail_grand_close BEFORE UPDATE ON board_items
+      WHEN OLD.app_id = '${APP}' AND OLD.seq = ${grand.seq} AND NEW.state = 'closed'
+      BEGIN SELECT RAISE(ABORT, 'injected child failure'); END;`);
+    raw.close();
+    expect(() => store.closeInChat(APP, root.seq, root.rev, 'local', 4_000, 'zh', { reason: '不再继续', closeChildren: true }))
+      .toThrow(/injected child failure/);
+    for (const item of [root, child, grand]) {
+      expect(store.getItem(APP, item.seq)!.state).toBe(item.state);
+      expect(store.getDraft(APP, item.seq, 'owner')).toBeDefined();
+    }
+
+    const fix = openDatabaseSyncOrThrow(decisionBoardDbPath(dir));
+    fix.exec('DROP TRIGGER fail_grand_close;');
+    fix.close();
+    const result = store.closeInChat(APP, root.seq, root.rev, 'local', 5_000, 'zh', { reason: ' 不再继续 ', closeChildren: true });
+    expect(result.duplicate).toBe(false);
+    expect(result.closedSeqs).toEqual([root.seq, child.seq, grand.seq]);
+    for (const item of [root, child, grand]) {
+      const closed = store.getItem(APP, item.seq)!;
+      expect(closed.state).toBe('closed');
+      expect(closed.waitingOn).toBeUndefined();
+      expect(closed.hint).toBeUndefined();
+      expect(store.getDraft(APP, item.seq, 'owner')).toBeUndefined();
+      expect(store.detail(APP, item.seq)!.events.some(e => e.kind === 'draft')).toBe(true);
+      expect(store.events(APP, item.seq).some(e => e.kind === 'state' && e.text.includes('原因：不再继续'))).toBe(true);
+    }
+    expect(store.getItem(APP, done.seq)!.state).toBe('done');
+    expect(store.events(APP, grand.seq).some(e => e.text.includes(`由父项 #${root.seq} 联动结束`))).toBe(true);
+    expect(store.listBatches(APP)).toEqual([]);
+
+    const eventsBefore = [root, child, grand].map(item => store.events(APP, item.seq));
+    expect(store.closeInChat(APP, root.seq, root.rev, 'local', 6_000, 'zh', { closeChildren: true }))
+      .toMatchObject({ duplicate: true, closedSeqs: [] });
+    expect([root, child, grand].map(item => store.events(APP, item.seq))).toEqual(eventsBefore);
+  });
+
+  it('不传 closeChildren 时只关本项，未结束子孙保持原状', () => {
+    const root = store.addItem(APP, { title: 'root', state: 'active' }).item;
+    const child = store.addItem(APP, { title: 'child', state: 'active', parentSeq: root.seq }).item;
+    store.closeInChat(APP, root.seq, root.rev, 'local');
+    expect(store.getItem(APP, root.seq)!.state).toBe('closed');
+    expect(store.getItem(APP, child.seq)!.state).toBe('active');
+  });
+});

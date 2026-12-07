@@ -184,7 +184,7 @@ import { sandboxBoolValue, normalizeScratchStorage, frozenSessionSandboxMode, se
  * Extracted from daemon.ts for modularity.
  */
 import { execSync, type ChildProcess } from 'node:child_process';
-import { join, dirname, basename, resolve } from 'node:path';
+import { join, dirname, basename, resolve, isAbsolute } from 'node:path';
 import { homedir } from 'node:os';
 import { installCursorUsageHook } from '../services/cursor-usage-hook.js';
 import { statSync, lstatSync, readFileSync, readdirSync, mkdirSync, existsSync, realpathSync, unlinkSync } from 'node:fs';
@@ -307,6 +307,7 @@ import {
   PROTECTED_MCP_SECRET_FD_ENV,
   prepareProtectedMcpWorkerProvisioning,
   protectedMcpCurrentRedactedEnvKeys,
+  protectedMcpRedactedEnvKeys,
   protectedMcpContainmentConfigured,
   serveProtectedMcpSecrets,
 } from './protected-mcp-capabilities.js';
@@ -319,6 +320,7 @@ import {
   PROTECTED_HTTP_EGRESS_SOCKET_ENV,
 } from './protected-http-egress-host.js';
 import { resolveSessionEnv, sessionSkipsBotEnvSet, type ResolvedSessionEnv } from './session-env-resolve.js';
+import { applyRespawnConfigPatch } from './respawn-config-patch.js';
 import { sessionEnvFingerprint } from '../services/session-env-stamp.js';
 import { normalizeExistingAppServerEndpoint } from './existing-app-server.js';
 import { PROCESS_TABLE_MAX_BUFFER } from '../utils/exec-limits.js';
@@ -431,8 +433,18 @@ import { normalizeReplyFooter, resolveReplyFooterPolicy } from '../services/repl
 import { measureReplyTiming, type ReplyCardRenderSnapshot } from '../services/reply-card-render.js';
 import { buildDashboardUrl, buildReplyConsoleUrl } from './dashboard-url.js';
 import { pruneSavedTraexModelPool, traexCatalogConfigKey } from '../services/traex-model-pool-prune.js';
+import {
+  TraexModelLoadCache,
+  serializeTraexModelLoadSnapshot,
+  traexExecutableFingerprint,
+} from '../services/traex-model-load-cache.js';
 import { fixedTraexUnavailableModelNotice } from '../services/traex-model-unavailable-notice.js';
-import type { TraexAutoModelConfig } from '../services/traex-auto-model.js';
+import {
+  TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS,
+  TRAEX_AUTO_MODEL_MAX_PREFLIGHT_TIMEOUT_MS,
+  TRAEX_AUTO_MODEL_MIN_PREFLIGHT_TIMEOUT_MS,
+  type TraexAutoModelConfig,
+} from '../services/traex-auto-model.js';
 import { withCardRuntimeIdentity } from './card-runtime-identity.js';
 import { withModelDisplayName } from '../services/model-display-name.js';
 import { applyClaudeEffortObservation } from './claude-effort-observation.js';
@@ -463,7 +475,7 @@ import { resolvePricingConfig, type ResolvedModelPricing } from '../services/mod
 import type { BotConfig } from '../bot-registry.js';
 import { RestartCoordinator, type RestartObserver, type RestartSource } from './restart-coordinator.js';
 import { runtimeBuildIdentity } from '../utils/runtime-build-id.js';
-import { scrubWorkflowWorkerEnv } from '../utils/child-env.js';
+import { applySessionOwnerEnv, scrubWorkflowWorkerEnv } from '../utils/child-env.js';
 import { getLinkRefRuntime } from '../services/link-ref-runtime.js';
 import { prepareLinkRefTurnPayload } from './link-ref-turn.js';
 import { resolveEffectiveLinkRefMode } from '../services/link-ref-config.js';
@@ -534,6 +546,7 @@ const topicEffortRestartReadiness = new Map<string, { attemptId: string; worker:
  * the synchronous start-failure catch.
  */
 const untouchedRestartReadiness = new Map<string, { workerReady: boolean; cliReady: boolean }>();
+const traexModelLoadCache = new TraexModelLoadCache();
 
 /** The worker emits a successful pin receipt once. A transient checkpoint write
  * failure therefore needs a daemon-owned, bounded retry rather than relying on
@@ -12625,9 +12638,10 @@ export function requestSessionRestart(
         // In-worker respawn: the next prompt belongs to a NEW CLI generation.
         ds.cliReady = false;
         try {
+          const restartEnv = opts.topicEffort ? undefined : restartSessionEnvFields(ds);
           ds.worker.send({ type: 'restart', attemptId, ...restartIpcReason(observer.source), ...cwdMove,
             ...(opts.allowUnconfirmedActivationReplay === true ? { allowUnconfirmedActivationReplay: true as const } : {}),
-            ...(opts.topicEffort ? {} : { ...restartSessionEnvFields(ds), ...pinEffort }), model, codexModelPinApply,
+            ...(opts.topicEffort ? {} : { ...restartEnv, ...pinEffort }), model, codexModelPinApply,
             ...(opts.topicEffort ? { topicEffort: opts.topicEffort } : {}),
             traexAutoModel: opts.topicEffort ? null : latestTraexAutoModelForRespawn(ds),
             ...(opts.topicEffort ? {} : { codexRpcInput: latestCodexRpcInputForRespawn(ds),
@@ -12636,6 +12650,17 @@ export function requestSessionRestart(
               replyDelivery: latestReplyDeliveryForRespawn(ds),
               ...latestLaunchCommandsForRespawn(ds),
               ...(nextStatuslineLaunchGen ? { statuslineLaunchGen: nextStatuslineLaunchGen } : {}) }) } as DaemonToWorker);
+          // The Worker folds this tri-state patch into lastInitConfig before
+          // respawning. Mirror exactly the fields that were actually sent into
+          // the Daemon snapshot too: host-side TraeX catalog readers derive
+          // their environment, cache-key fingerprint and cwd from ds.initConfig.
+          // Do this only after send succeeds; undefined keeps the old snapshot,
+          // while null explicitly clears it just as it does in the Worker.
+          if (ds.initConfig && (restartEnv?.env !== undefined || cwdMove.updateWorkingDir)) {
+            applyRespawnConfigPatch(ds.initConfig, {
+              ...restartEnv, workingDir: cwdMove.updateWorkingDir,
+            });
+          }
           ds.cliStartupFailureReason = undefined;
         } catch (sendError) {
           // IPC send failed before the worker was told to respawn: roll back
@@ -27880,6 +27905,7 @@ function forkWorkerPrepared(
     launchShell: agentCfg.launchShell,
     model: agentCfg.model,
     traexAutoModel: agentCfg.traexAutoModel,
+    ...(agentCfg.traexAutoModel?.enabled ? { traexModelLoadCache: true as const } : {}),
     traexAutoModelRuntime: ds.session.traexAutoModelRuntime,
     modelBackendVariant: agentCfg.modelBackendVariant,
     reasoningEffort: agentCfg.reasoningEffort,
@@ -30110,6 +30136,7 @@ function setupWorkerHandlers(
     if (!chainOwnsLimit) notifyOwnerAndHandOff();
   };
   const traexCatalogContextKey = traexCatalogConfigKey(botCfg);
+  const pendingTraexLoadReadAborts = new Map<string, AbortController>();
   ensureOrdinaryTurnRecoveryAttached(ds, botCfg);
   ensureReadonlyTaskContinuationAttached(ds, botCfg);
   resumeTurnNotices(ds);
@@ -30897,6 +30924,73 @@ function setupWorkerHandlers(
   };
   if (journal) universalOutputProcessors.set(outputProcessorKey(ds), { worker, run: runOutput });
 
+  const traexModelReadContext = (requestedCliBin?: string): {
+    cliBin: string;
+    cwd?: string;
+    cacheKey: string;
+    env: NodeJS.ProcessEnv;
+  } => {
+    const initCfg = ds.initConfig;
+    const liveBotCfg = (() => {
+      try { return getBot(ds.larkAppId).config; } catch { return botCfg; }
+    })();
+    let cliBin: string;
+    if (requestedCliBin !== undefined) {
+      // The adapter path arrives on the private parent<->Worker IPC channel,
+      // which the CLI itself cannot write. It may name the gate's verified
+      // snapshot rather than the mutable configured entry. Keep the absolute
+      // path boundary; session/worker eligibility is enforced by the caller.
+      if (!isAbsolute(requestedCliBin) || requestedCliBin.includes('\0')) {
+        throw new Error('TraeX model reader requires an absolute executable path');
+      }
+      cliBin = requestedCliBin;
+    } else {
+      // Compatibility with an older Worker that predates the path carrier.
+      cliBin = createCliAdapterSync(
+        'traex',
+        initCfg?.cliRuntime?.executable
+          ?? initCfg?.cliPathOverride
+          ?? liveBotCfg.cliRuntime?.executable
+          ?? liveBotCfg.cliPathOverride,
+      ).resolvedBin;
+    }
+    const rawCwd = initCfg?.workingDir ?? ds.workingDir;
+    const cwd = rawCwd ? resolve(rawCwd) : undefined;
+    let physicalCwd = cwd;
+    if (cwd) {
+      // A lexical path alone cannot invalidate a symlink retargeted in place.
+      // Missing paths retain the lexical identity until launch/recovery recreates them.
+      try { physicalCwd = realpathSync(cwd); } catch { /* keep lexical fallback */ }
+    }
+    const redactedEnvKeys = protectedMcpRedactedEnvKeys(initCfg?.protectedMcpPolicy).sort();
+    const cacheKey = [
+      traexCatalogConfigKey(liveBotCfg),
+      traexExecutableFingerprint(cliBin),
+      initCfg?.envFingerprint ?? '',
+      initCfg?.ownerOpenId ?? '',
+      JSON.stringify(redactedEnvKeys),
+      physicalCwd ?? '',
+    ].join('\0');
+    const env: NodeJS.ProcessEnv = {
+      ...buildSessionChildEnv(
+        process.env,
+        initCfg?.envPolicy ?? liveBotCfg.envPolicy,
+        initCfg?.envUnset,
+        initCfg?.protectedMcpPolicy,
+      ),
+      ...botInjectedEnv(
+        initCfg?.env,
+        initCfg?.envPolicy ?? liveBotCfg.envPolicy,
+        initCfg?.protectedMcpPolicy,
+      ),
+    };
+    // Match the previous worker-local helper boundary: the authenticated
+    // session owner is host authority, applied only after configurable env
+    // merges, and ownerless sessions must clear both inherited spellings.
+    applySessionOwnerEnv(env, initCfg?.ownerOpenId);
+    return { cliBin, cwd, cacheKey, env };
+  };
+
   const handleLegacyWorkerMessage = async (msg: WorkerToDaemon): Promise<void> => {
     // Every IPC message is scoped to the child generation that emitted it.
     // A replaced worker can drain queued messages after the new child has been
@@ -30944,10 +31038,20 @@ function setupWorkerHandlers(
             && matching.every(execution => !execution.cancelRequested && !execution.terminal
               && !['succeeded', 'failed', 'cancelled'].includes(execution.phase));
         };
+        const readContextCurrent = () => {
+          if (!msg.expectedReadContextKey) return true;
+          if (!msg.readCliBin) return false;
+          try {
+            return traexModelReadContext(msg.readCliBin).cacheKey === msg.expectedReadContextKey;
+          } catch {
+            return false;
+          }
+        };
         const current = () => ownsWorkerSession()
           && ds.workerGeneration === workerGeneration && effectiveCliId === 'traex'
           && !ds.initConfig?.adoptMode && !ds.initConfig?.wrapperCli
           && !ds.initConfig?.existingAppServerEndpoint && !isRemoteBackendSession(ds)
+          && readContextCurrent()
           && (!msg.turnId || executionCurrent());
         let result: import('../services/traex-model-pool-prune.js').TraexModelPoolPruneResult;
         try {
@@ -30979,6 +31083,87 @@ function setupWorkerHandlers(
         if (current() && worker.connected) worker.send({
           type: 'traex_model_pool_prune_result', requestId: msg.requestId, result,
         } satisfies DaemonToWorker);
+        break;
+      }
+      case 'traex_model_load_abort': {
+        const ac = pendingTraexLoadReadAborts.get(msg.requestId);
+        if (ac) {
+          pendingTraexLoadReadAborts.delete(msg.requestId);
+          ac.abort();
+        }
+        break;
+      }
+      case 'traex_model_load_read': {
+        const reply = (
+          result: Omit<Extract<DaemonToWorker, { type: 'traex_model_load_result' }>, 'type' | 'requestId'>,
+        ): void => {
+          if (!worker.connected) return;
+          try {
+            worker.send({ type: 'traex_model_load_result', requestId: msg.requestId, ...result });
+          } catch (error) {
+            // The channel may close after the connected check. A failed success
+            // reply must not cascade into another unprotected send/rejection.
+            logger.info(`[${t}] TraeX model load result send failed: ${String(error)}`);
+          }
+        };
+        const eligible = ownsWorkerSession()
+          && ds.workerGeneration === workerGeneration
+          && effectiveCliId === 'traex'
+          && !ds.initConfig?.adoptMode
+          && !ds.initConfig?.wrapperCli
+          && !ds.initConfig?.existingAppServerEndpoint
+          && !isRemoteBackendSession(ds);
+        if (!eligible) {
+          reply({ snapshot: null, source: 'unavailable', unavailableReason: 'not_eligible' });
+          break;
+        }
+        const purpose = msg.purpose === 'catalog' ? 'catalog' : 'load';
+        const rawTimeout = Number.isFinite(msg.timeoutMs)
+          ? Math.floor(msg.timeoutMs)
+          : TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS;
+        const timeoutMs = Math.min(
+          TRAEX_AUTO_MODEL_MAX_PREFLIGHT_TIMEOUT_MS,
+          Math.max(TRAEX_AUTO_MODEL_MIN_PREFLIGHT_TIMEOUT_MS, rawTimeout),
+        );
+        let context: ReturnType<typeof traexModelReadContext>;
+        try {
+          context = traexModelReadContext(msg.cliBin);
+        } catch {
+          reply({ snapshot: null, source: 'unavailable', unavailableReason: 'adapter_unavailable' });
+          break;
+        }
+        const { cacheKey, cliBin, cwd, env } = context;
+        const ac = new AbortController();
+        pendingTraexLoadReadAborts.set(msg.requestId, ac);
+        void traexModelLoadCache.read({
+          cacheKey,
+          purpose,
+          timeoutMs,
+          cliBin,
+          env,
+          cwd,
+          signal: ac.signal,
+          onUnavailable: reason => logger.info(`[${t}] TraeX model load cache unavailable (${purpose}): ${reason}`),
+        }).then(result => {
+          pendingTraexLoadReadAborts.delete(msg.requestId);
+          if (ac.signal.aborted) return;
+          if (!ownsWorkerSession() || ds.workerGeneration !== workerGeneration) return;
+          reply({
+            snapshot: result.snapshot ? serializeTraexModelLoadSnapshot(result.snapshot) : null,
+            source: result.source,
+            ...(result.unavailableReason ? { unavailableReason: result.unavailableReason } : {}),
+            readContextKey: cacheKey,
+          });
+        }).catch(error => {
+          pendingTraexLoadReadAborts.delete(msg.requestId);
+          if (ac.signal.aborted) return;
+          logger.warn(`[${t}] TraeX model load cache read failed: ${String(error)}`);
+          if (!ownsWorkerSession() || ds.workerGeneration !== workerGeneration) return;
+          reply({
+            snapshot: null, source: 'unavailable', unavailableReason: 'cache_read_error',
+            readContextKey: cacheKey,
+          });
+        });
         break;
       }
       case 'codex_app_interrupt_target': {
@@ -39117,7 +39302,10 @@ function setupWorkerHandlers(
     // Catalog maintenance precedes native spawn, so it cannot require an
     // executor binding. The private child channel, current worker generation,
     // account/config fingerprint and locked policy CAS authorize it instead.
-    if (msg.type === 'traex_model_pool_prune' || msg.type === 'admit_scheduled_input') return handleLegacyWorkerMessage(msg);
+    if (msg.type === 'traex_model_pool_prune'
+      || msg.type === 'traex_model_load_read'
+      || msg.type === 'traex_model_load_abort'
+      || msg.type === 'admit_scheduled_input') return handleLegacyWorkerMessage(msg);
     // V1 recovery authenticates its frozen offer/token in the existing host
     // store. It cannot acquire executor control from a new worker envelope.
     if (msg.type === 'final_output_offer') return handleLegacyWorkerMessage(msg);
@@ -39787,6 +39975,8 @@ function setupWorkerHandlers(
   });
 
   worker.on('exit', (code, signal) => {
+    for (const ac of pendingTraexLoadReadAborts.values()) ac.abort();
+    pendingTraexLoadReadAborts.clear();
     cliAutoTitlePoller.dispose();
     if (ds.cliAutoTitleControl === cliAutoTitlePoller) ds.cliAutoTitleControl = undefined;
     const currentWorker = ds.worker === worker;

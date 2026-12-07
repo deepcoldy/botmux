@@ -1,5 +1,10 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { assertSendTopicsAvailable, createTopicMessageLookupCache } from '../src/cli/topic-send-guard.js';
+import { clearVisibleThreadMessages, rememberVisibleThreadMessage } from '../src/im/lark/visible-thread-fallback.js';
+
+afterEach(() => {
+  clearVisibleThreadMessages();
+});
 describe('topic send guard', () => {
   it.each([undefined, 'legacy'] as const)('preserves legacy behavior without extra queries for %s', async policy => {
     const get = vi.fn(async () => { throw new Error('network'); });
@@ -64,5 +69,39 @@ describe('topic send guard', () => {
     const get = vi.fn();
     await assertSendTopicsAvailable('app', [undefined, null], get, 'stop');
     expect(get).not.toHaveBeenCalled();
+  });
+  it('allows replying to a live thread message whose pre-join root returns 230050 (invisible)', async () => {
+    const get = vi.fn(async (_app: string, id: string) => {
+      if (id === 'om_root_old') throw { response: { data: { code: 230050 } } };
+      return { items: [{ message_id: id, deleted: false, root_id: 'om_root_old' }] };
+    });
+    await expect(assertSendTopicsAvailable('app', ['om_reply_live'], get, 'stop')).resolves.toBeUndefined();
+    expect(get.mock.calls.map(([, id]) => id)).toEqual(['om_reply_live', 'om_root_old']);
+  });
+  it('allows an invisible pre-join root (230050) when a remembered visible message in the same thread is live', async () => {
+    rememberVisibleThreadMessage('app', 'om_root_old', 'om_reply_live');
+    const get = vi.fn(async (_app: string, id: string) => {
+      if (id === 'om_root_old') throw { code: 230050 };
+      return { items: [{ message_id: id, deleted: false, root_id: 'om_root_old' }] };
+    });
+    await expect(assertSendTopicsAvailable('app', ['om_root_old'], get, 'stop')).resolves.toBeUndefined();
+    expect(get.mock.calls.map(([, id]) => id)).toEqual(['om_root_old', 'om_reply_live']);
+  });
+  it('rejects an invisible root (230050) when no fallback exists, fallback is withdrawn, or fallback belongs to a different root', async () => {
+    const get = vi.fn(async (_app: string, id: string) => {
+      if (id === 'om_root_old') throw new Error('Failed to get message: The message is invisible to the operator. (code: 230050)');
+      if (id === 'om_withdrawn_reply') return { items: [{ message_id: id, deleted: true, root_id: 'om_root_old' }] };
+      return { items: [{ message_id: id, deleted: false, root_id: 'om_other_root' }] };
+    });
+    await expect(assertSendTopicsAvailable('app', ['om_root_old'], get, 'stop'))
+      .rejects.toMatchObject({ code: 'TOPIC_SEND_CHECK_FAILED' });
+
+    rememberVisibleThreadMessage('app', 'om_root_old', 'om_wrong_thread');
+    await expect(assertSendTopicsAvailable('app', ['om_root_old'], get, 'stop'))
+      .rejects.toMatchObject({ code: 'TOPIC_SEND_CHECK_FAILED' });
+
+    rememberVisibleThreadMessage('app', 'om_root_old', 'om_withdrawn_reply');
+    await expect(assertSendTopicsAvailable('app', ['om_root_old'], get, 'stop'))
+      .rejects.toMatchObject({ code: 'TOPIC_SEND_BLOCKED' });
   });
 });

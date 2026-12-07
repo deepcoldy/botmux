@@ -196,7 +196,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.commandTriggerChats', 'botDefaults.commandTriggerExcludedChats',
     ],
   },
-  { id: 'cross-bot', tab: 'sessions', titleKey: 'botDefaults.sectionCrossBot', fieldKeys: ['botDefaults.botToBotSameDir'] },
+  { id: 'cross-bot', tab: 'sessions', titleKey: 'botDefaults.sectionCrossBot', fieldKeys: ['botDefaults.botToBotSameDir', 'botDefaults.botToBotSerialInput'] },
   { id: 'session-cap', tab: 'sessions', titleKey: 'botDefaults.sectionSessionCap', fieldKeys: ['botDefaults.maxLiveWorkers', 'botDefaults.idleSuspendMinutes'] },
   { id: 'execution-concurrency', tab: 'sessions', titleKey: 'botDefaults.sectionExecutionConcurrency', fieldKeys: [
     'executionConcurrency.enabled', 'executionConcurrency.defaultPerInitiator', 'executionConcurrency.totalPerBot',
@@ -744,6 +744,12 @@ export type BotDefaultsRow = {
   taskProgressInCardDefault?: boolean;
   taskProgressMinSteps?: number | null;
   taskProgressMinStepsDefault?: number;
+  /** Tri-state Bot-to-Bot serial queue override: null/undefined = follow global
+   *  `botToBotSerialInput` (default ON), true = force serial, false = allow
+   *  foreign-bot messages into the busy-input/steer path. */
+  botToBotSerialInput?: boolean | null;
+  /** Resolved global effective value used by the inherit option label. */
+  botToBotSerialInputDefault?: boolean;
   /** Bot-level master switch for the native CoT (thinking process) message.
    *  Default ON — only an explicit false means disabled. */
   cotEnabled?: boolean;
@@ -952,7 +958,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['task-routing', fields(bot.taskRouting)],
     ['substitute', fields(bot.substituteMode)],
     ['command-trigger', bot.commandTriggersConfigured !== false],
-    ['cross-bot', bot.botToBotSameDir === false],
+    ['cross-bot', bot.botToBotSameDir === false || bot.botToBotSerialInput != null],
     ['session-cap', bot.maxLiveWorkers != null || bot.idleSuspendMinutes != null],
     ['execution-concurrency', fields(bot.executionConcurrency)],
     ['codex-archive', bot.archiveCodex != null],

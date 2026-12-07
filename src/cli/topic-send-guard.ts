@@ -1,3 +1,6 @@
+import { extractLarkBusinessCode, LARK_CODE_MESSAGE_INVISIBLE, LARK_CODE_MESSAGE_WITHDRAWN } from '../im/lark/lark-errors.js';
+import { getVisibleThreadMessage } from '../im/lark/visible-thread-fallback.js';
+
 export interface TopicMessageDetail {
   items?: { message_id?: string; deleted?: boolean; root_id?: string }[];
 }
@@ -9,6 +12,10 @@ export class TopicSendError extends Error {
     super(`${code}: ${message}`, options);
     this.name = 'TopicSendError';
   }
+}
+
+function isMessageInvisibleCause(cause: unknown): boolean {
+  return extractLarkBusinessCode(cause) === LARK_CODE_MESSAGE_INVISIBLE;
 }
 
 /** One delivery owns this cache; failed/unknown/deleted lookups are never cached. */
@@ -49,8 +56,8 @@ async function readAvailableMessage(
   let detail: TopicMessageDetail;
   try { detail = await getMessage(appId, messageId); }
   catch (cause) {
-    const error = cause as { name?: string; code?: unknown; response?: { data?: { code?: unknown } } };
-    if (error?.name === 'MessageWithdrawnError' || (error?.response?.data?.code ?? error?.code) === 230011) {
+    const error = cause as { name?: string };
+    if (error?.name === 'MessageWithdrawnError' || extractLarkBusinessCode(cause) === LARK_CODE_MESSAGE_WITHDRAWN) {
       throw new TopicSendError('TOPIC_SEND_BLOCKED', `原话题 ${messageId} 已撤回，停止发送。不要重试或改发其他位置。`, { cause });
     }
     throw new TopicSendError('TOPIC_SEND_CHECK_FAILED', `查询原话题 ${messageId} 失败，暂停发送；不要改发顶层、跨群或新建话题。`, { cause });
@@ -73,11 +80,31 @@ export async function assertMessageTopicAvailable(
   getMessage: (appId: string, messageId: string) => Promise<TopicMessageDetail>,
 ): Promise<void> {
   if (!messageId) throw new TopicSendError('TOPIC_SEND_CHECK_FAILED', '缺少原消息依据，暂停发送。');
-  const message = await readAvailableMessage(appId, messageId, getMessage);
+  let message: NonNullable<TopicMessageDetail['items']>[number];
+  try {
+    message = await readAvailableMessage(appId, messageId, getMessage);
+  } catch (err) {
+    if (err instanceof TopicSendError && isMessageInvisibleCause(err.cause)) {
+      const fallbackId = getVisibleThreadMessage(appId, messageId);
+      if (fallbackId && fallbackId !== messageId) {
+        const fallback = await readAvailableMessage(appId, fallbackId, getMessage);
+        if (fallback.root_id === messageId) return;
+      }
+    }
+    throw err;
+  }
   if (message.root_id != null && typeof message.root_id !== 'string') {
     throw new TopicSendError('TOPIC_SEND_CHECK_FAILED', '原话题身份无法确认，暂停发送。');
   }
   if (message.root_id && message.root_id !== messageId) {
-    await readAvailableMessage(appId, message.root_id, getMessage);
+    try {
+      await readAvailableMessage(appId, message.root_id, getMessage);
+    } catch (err) {
+      // A pre-join thread root returns 230050 (invisible to operator), not 230011
+      // (withdrawn). Since `messageId` itself is already verified live in this
+      // thread (`deleted === false`), allow replying inside the live thread.
+      if (err instanceof TopicSendError && isMessageInvisibleCause(err.cause)) return;
+      throw err;
+    }
   }
 }
