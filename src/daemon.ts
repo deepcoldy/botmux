@@ -36195,6 +36195,28 @@ async function handleThreadReplyAdmittedInner(
  * 搬出，零行为变化）。比新话题入口多了三样：按 existingDs 推导相位、runtime 级联的派发与在飞
  * 推迟、透传送进已有会话。返回 true 表示已处理，入口应直接 return。
  */
+/**
+ * Chat `/compact` on the qoder framed runner mirrors the compact card button
+ * guard (card-handler `compact_session`): ACP compaction is a separate turn,
+ * not interactive steering. While a business turn is active or the session
+ * cannot accept a direct command, the chat path must reply `compact_busy` and
+ * deliver nothing — otherwise reply ownership and the cliReady fence are
+ * rotated for a non-idempotent compaction that would queue behind the active
+ * turn. Shared by the single-command passthrough branch and the runtime
+ * cascade pre-flight so a `/compact\n/compact` message cannot bypass the guard
+ * through the cascade's busy-delivery path. `cmd` is the router's normalized
+ * first token, so `/compact <instructions>` matches as well.
+ */
+function qoderChatCompactBusy(
+  ds: DaemonSession | undefined,
+  cliId: string | undefined,
+  cmd: string,
+): boolean {
+  if (cliId !== 'qodercli' || cmd !== '/compact' || !ds) return false;
+  if (!ds.worker || ds.worker.killed || isSessionTransferring(ds)) return false;
+  return !ds.cliReady || !sessionAcceptsDirectCommand(ds);
+}
+
 export interface ThreadSlashContext {
   getOpeningSnapshot?: () => Session['cliLaunchSnapshot'];
   trustedCaller?: TrustedCaller;
@@ -36398,6 +36420,15 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
         await cascadeDeps.sessionReply(anchor, argRequiredReply, 'text', larkAppId);
         return true;
       }
+    }
+    // The single-command compact busy guard must cover cascades too: a
+    // `/compact\n/compact` message would otherwise enter runPassthroughCascade
+    // and its busy/timeout delivery path could submit several non-idempotent
+    // compactions to a session that cannot accept a direct command.
+    if (slashDecision.items.some(item => item.kind === 'passthrough'
+      && qoderChatCompactBusy(cascadeDs, passthroughCliId, item.cmd))) {
+      await cascadeDeps.sessionReply(anchor, tr('card.action.compact_busy', undefined, localeForBot(larkAppId)), 'text', larkAppId);
+      return true;
     }
     // 消息已被 detached 的定序器接管：之后的失败由它自己在话题里提示，不再诱导重发。
     markIngressAdmitted(ctx);
@@ -36684,12 +36715,10 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           return true;
         }
         // Qoder CLI ACP compaction is a framed turn, not interactive steering:
-        // mirror the compact card action guard so chat `/compact` (including
-        // `/compact <instructions>`) does not rotate reply ownership while a
-        // business turn is still active.
-        if (passthroughCliId === 'qodercli' && cmd === '/compact'
-          && ds.worker && !ds.worker.killed && !isSessionTransferring(ds)
-          && (!ds.cliReady || !sessionAcceptsDirectCommand(ds))) {
+        // mirror the compact card action guard (same predicate as the cascade
+        // pre-flight) so chat `/compact` (including `/compact <instructions>`)
+        // does not rotate reply ownership while a business turn is active.
+        if (qoderChatCompactBusy(ds, passthroughCliId, cmd)) {
           await invocationDeps.sessionReply(anchor, tr('card.action.compact_busy', undefined, localeForBot(larkAppId)), 'text', larkAppId);
           return true;
         }

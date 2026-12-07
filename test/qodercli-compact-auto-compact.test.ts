@@ -24,8 +24,11 @@ import {
 import {
   cliHasNoRawPassthroughSurface,
   cliSupportsCompactAction,
+  isCompactCommandContent,
   narrowFramedPassthroughCommands,
 } from '../src/core/passthrough-commands.js';
+import { minimaxCompactQueueSuppressesPromptReady } from '../src/core/inject-queue-policy.js';
+import { t as translate, localeForBot } from '../src/i18n/index.js';
 import { promptCacheKeepaliveRefusal } from '../src/core/prompt-cache-keepalive-gate.js';
 import { finalizeRawCommandDelivery } from '../src/core/raw-command-writer.js';
 import { classifyRawDispatchFailure } from '../src/core/raw-dispatch-failure.js';
@@ -708,7 +711,7 @@ describe('executeThreadSlash chat /compact guard wiring', () => {
     __testOnly_resetBotRegistry();
   });
 
-  function threadSlashContext(messageId: string): ThreadSlashContext {
+  function threadSlashContext(messageId: string, text = '/compact'): ThreadSlashContext {
     return {
       ctx: {
         chatId: 'oc_qoder_compact',
@@ -725,16 +728,16 @@ describe('executeThreadSlash chat /compact guard wiring', () => {
           chat_id: 'oc_qoder_compact',
           chat_type: 'group',
           message_type: 'text',
-          content: JSON.stringify({ text: '/compact' }),
+          content: JSON.stringify({ text }),
         },
       },
       larkAppId: APP_ID,
       scope: 'thread',
       anchor: 'om_root_qoder',
       replyRootId: 'om_root_qoder',
-      parsed: { messageId, content: '/compact', senderId: 'ou_owner', mentions: [] } as ThreadSlashContext['parsed'],
+      parsed: { messageId, content: text, senderId: 'ou_owner', mentions: [] } as ThreadSlashContext['parsed'],
       resources: [],
-      cmdContent: '/compact',
+      cmdContent: text,
       routingChatId: 'oc_qoder_compact',
       chatType: 'group',
       chatId: 'oc_qoder_compact',
@@ -762,9 +765,10 @@ describe('executeThreadSlash chat /compact guard wiring', () => {
 
     expect(handled).toBe(true);
     expect(ds.worker!.send).not.toHaveBeenCalled();
-    // The guard must surface the same busy copy as the compact card button
-    // (English fixture locale here; accept the Chinese source copy too).
-    expect(JSON.stringify(replySpy.mock.calls)).toMatch(/still processing work|会话仍在处理任务/);
+    // Assert the compact_busy i18n key is wired; derive the expected wording
+    // from the catalog instead of pinning the translated copy.
+    const expectedBusy = translate('card.action.compact_busy', undefined, localeForBot(APP_ID));
+    expect(JSON.stringify(replySpy.mock.calls)).toContain(expectedBusy);
   });
 
   it('replies compact_busy and delivers nothing when the live screen is working', async () => {
@@ -776,7 +780,24 @@ describe('executeThreadSlash chat /compact guard wiring', () => {
 
     expect(handled).toBe(true);
     expect(ds.worker!.send).not.toHaveBeenCalled();
-    expect(JSON.stringify(replySpy.mock.calls)).toMatch(/still processing work|会话仍在处理任务/);
+    const expectedBusy = translate('card.action.compact_busy', undefined, localeForBot(APP_ID));
+    expect(JSON.stringify(replySpy.mock.calls)).toContain(expectedBusy);
+  });
+
+  it('does not let a /compact\\n/compact runtime cascade bypass the busy guard', async () => {
+    const { replySpy } = setupBot({ cliId: 'qodercli' });
+    const ds = makeLiveSession('qodercli', { cliReady: false });
+    registerDaemonSession(ds);
+
+    const handled = await __testOnly_executeThreadSlash(
+      threadSlashContext('om_chat_compact_cascade_busy', '/compact\n/compact'),
+    );
+
+    expect(handled).toBe(true);
+    // The cascade must be rejected before runPassthroughCascade submits any item.
+    expect(ds.worker!.send).not.toHaveBeenCalled();
+    const expectedBusy = translate('card.action.compact_busy', undefined, localeForBot(APP_ID));
+    expect(JSON.stringify(replySpy.mock.calls)).toContain(expectedBusy);
   });
 
   it('routes an idle ready qoder session through the real thread entry and fences cliReady', async () => {
@@ -795,5 +816,106 @@ describe('executeThreadSlash chat /compact guard wiring', () => {
     expect(payload).toMatchObject({ type: 'raw_input', content: '/compact', turnId: 'om_chat_compact_idle' });
     expect(payload.content).not.toContain('<sender>');
     expect(payload.content).not.toContain('<user_message>');
+  });
+});
+
+describe('compact command-family matching for parameterized /compact', () => {
+  it('recognizes /compact with instructions and whitespace/case variants without prefix false positives', () => {
+    expect(isCompactCommandContent('/compact')).toBe(true);
+    expect(isCompactCommandContent('  /compact  ')).toBe(true);
+    expect(isCompactCommandContent('/compact focus on auth changes')).toBe(true);
+    expect(isCompactCommandContent('/COMPACT focus')).toBe(true);
+    expect(isCompactCommandContent('/compact\tnow')).toBe(true);
+    // First-token family match must not swallow look-alike commands.
+    expect(isCompactCommandContent('/compactness')).toBe(false);
+    expect(isCompactCommandContent('/compact-now')).toBe(false);
+    expect(isCompactCommandContent('/clear')).toBe(false);
+    expect(isCompactCommandContent('')).toBe(false);
+    expect(isCompactCommandContent(undefined)).toBe(false);
+    expect(isCompactCommandContent(null)).toBe(false);
+  });
+
+  it('makes prompt-ready suppression count a queued parameterized compact', () => {
+    expect(minimaxCompactQueueSuppressesPromptReady('qodercli', [{ content: '/compact focus on auth' }])).toBe(true);
+    expect(minimaxCompactQueueSuppressesPromptReady('qodercli', [
+      { content: '/compact' },
+      { content: '/clear' },
+    ])).toBe(true);
+    expect(minimaxCompactQueueSuppressesPromptReady('atomcode', [{ content: '  /compact instructions  ' }])).toBe(true);
+    expect(minimaxCompactQueueSuppressesPromptReady('qodercli', [{ content: '/clear' }])).toBe(false);
+    // The CLI scoping of the suppression gate is unchanged.
+    expect(minimaxCompactQueueSuppressesPromptReady('claude-code', [{ content: '/compact x' }])).toBe(false);
+  });
+
+  it('holds a parameterized compact in deliverRawInput when the runner is not prompt-ready', async () => {
+    const written: string[] = [];
+    const backend = { write: vi.fn((bytes: string) => { written.push(bytes); return true; }) };
+    const adapter = createQodercliAdapter('/not-executed');
+    expect(adapter.runnerFramedInput).toBe(true);
+    const pendingRawInputs: Array<{ content: string; turnId?: string }> = [];
+
+    class SubmissionWriteError extends Error {
+      constructor(
+        message: string,
+        readonly recoveryFailureReason?: string,
+        readonly submissionStarted = true,
+        readonly runnerGenerationUnsafe = false,
+      ) { super(message); }
+    }
+
+    const scope: Record<string, any> = {
+      cliAdapter: adapter,
+      SubmissionWriteError,
+      commandLineWriteTail: Promise.resolve(),
+      commandLineWritesPending: 0,
+      backend,
+      lastInitConfig: { cliId: 'qodercli', adoptMode: false },
+      isPromptReady: false,
+      isFlushing: false,
+      cliRestartInProgress: false,
+      currentBotmuxTurnId: undefined,
+      pendingRawInputs,
+      captureRevision: 0,
+      captureIdentityAnnounced: false,
+      renderer: undefined,
+      usageLimitTracker: { beginTurn() {} },
+      currentUsageLimitSnapshot: () => undefined,
+      applyMojoLivePatch() {},
+      tmuxScrolledHalfPages: 0,
+      traexAutoModelController: undefined,
+      activeTurnAuthority: { inheritOrStartControl: () => true },
+      setCaptureIdentity: (id: string) => { scope.currentBotmuxTurnId = id; },
+      markTurnRetired() {},
+      markTurnExecutionStart() {},
+      stampMojoTurnMark() {},
+      writeCliPidMarker() {},
+      publishSandboxRelayCapability() {},
+      claudeBtwQuestion: () => undefined,
+      classifyRawDispatchFailure,
+      isWorkflowWorker: () => false,
+      claudeSwitchKindForCommand,
+      disarmSwitchConfirm() {},
+      disarmBtwCapture() {},
+      emitTurnTerminal() {},
+      send() {},
+      sendFatalWorkerErrorAndExit: async () => {},
+      finalizeRawCommandDelivery,
+      flushPending: async () => {},
+      idleDetector: { reset() {} },
+      log() {},
+      t: (s: string) => s,
+      cliName: () => 'Qoder CLI',
+    };
+    for (const name of ['sendRawCommandLine', 'runAmbiguousSubmissionTransaction', 'sendRawCommandLineWithRecoveryFence', 'deliverRawInput']) {
+      scope[name] = loadWorkerFunction(name, scope);
+    }
+
+    await scope.deliverRawInput({ type: 'raw_input', content: '/compact focus on auth changes', turnId: 'qoder-compact-args-turn' });
+
+    // The readiness hold must queue the invocation instead of writing the frame
+    // into a runner that has not announced a ready prompt.
+    expect(written).toHaveLength(0);
+    expect(pendingRawInputs).toHaveLength(1);
+    expect(pendingRawInputs[0]!.content).toBe('/compact focus on auth changes');
   });
 });

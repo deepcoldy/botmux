@@ -179,6 +179,22 @@ export function narrowFramedPassthroughCommands(cliId: string | undefined): read
 }
 
 /**
+ * True when raw CLI input is a `/compact` command-family invocation: the first
+ * whitespace-delimited token is `/compact` (case-insensitive), so the argument
+ * form `/compact focus on auth` is recognized as the same command as the bare
+ * `/compact` maintenance line. The worker's compact-specific safety gates
+ * (busy queue hold, prompt-ready suppression, untouched-write recovery) keyed
+ * on an exact bare-string comparison and otherwise let the argument form —
+ * which the qoder narrow chat route permits — bypass those gates. Matching by
+ * first token also avoids prefix false positives such as `/compactness`.
+ */
+export function isCompactCommandContent(content: string | undefined | null): boolean {
+  if (!content) return false;
+  const firstToken = content.trim().split(/\s+/, 1)[0] ?? '';
+  return firstToken.toLowerCase() === '/compact';
+}
+
+/**
  * Normalize a single custom passthrough command: lowercase, must match the
  * slash-command shape, and must not shadow a daemon command (passthrough is
  * checked BEFORE DAEMON_COMMANDS in the router). Returns null for anything that
