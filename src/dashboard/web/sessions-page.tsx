@@ -140,7 +140,7 @@ import {
 } from './session-history/UserBridgeComposer.js';
 
 import { supportsPrivateGuidance } from '../../utils/duty-turn.js';
-import { AssistantComposer, useAssistantNotes, usePrivateHistory } from './session-history/AssistantComposer.js';
+import { useAssistantNotes, usePrivateHistory } from './session-history/AssistantComposer.js';
 
 type SessionRow = Record<string, any> & {
   sessionId: string;
@@ -3684,10 +3684,11 @@ export function SessionsPage(): React.JSX.Element {
         onLoadMore={loadMoreSessionHistory}
         footer={historyState ? (<>
           {assistantNotes?.error && <div role="status">{assistantNotes.error}</div>}
-          {assistantSession && historyRow?.status !== 'closed' && <AssistantComposer key={assistantSession} history={privateHistory} />}
           <UserBridgeComposer
             sessionId={historyState.sessionId}
             open={!!historyState}
+            assistantEnabled={Boolean(assistantSession && historyRow?.status !== 'closed')}
+            assistantHistory={privateHistory}
             onNavigatePlugin={closeHistoryModal}
             onMessageSent={msg => appendHistoryOptimisticMessage(historyState.sessionId, msg)}
             onRefreshHistory={() => refreshHistoryModal(historyState.sessionId)}

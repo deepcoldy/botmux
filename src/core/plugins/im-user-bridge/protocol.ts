@@ -22,6 +22,17 @@ export const PLUGIN_IM_USER_BRIDGE_MAX_IMAGE_BYTES = 7 * 1024 * 1024;
 export const PLUGIN_IM_USER_BRIDGE_MAX_FILE_BYTES = 20 * 1024 * 1024;
 export const PLUGIN_IM_USER_BRIDGE_MAX_ATTACHMENTS = 5;
 export const PLUGIN_IM_USER_BRIDGE_MAX_ATTACHMENT_TOTAL_BYTES = 25 * 1024 * 1024;
+export const PLUGIN_IM_USER_BRIDGE_MAX_TITLE_LENGTH = 256;
+export const PLUGIN_IM_USER_BRIDGE_MAX_MENTIONS = 50;
+export const PLUGIN_IM_USER_BRIDGE_MAX_EMOJIS = 100;
+export const PLUGIN_IM_USER_BRIDGE_MAX_MEMBERS = 500;
+export const PLUGIN_IM_USER_BRIDGE_MAX_MEMBER_QUERY_LENGTH = 128;
+export const PLUGIN_IM_USER_BRIDGE_MAX_MEMBER_LIMIT = 100;
+export const PLUGIN_IM_USER_BRIDGE_EMOJI_MEDIA_MAX_BYTES = 512 * 1024;
+export const PLUGIN_IM_USER_BRIDGE_OPERATION_TIMEOUT_MS = 10_000;
+export const PLUGIN_IM_USER_BRIDGE_RUNTIME_ENDPOINT_PREFIX = '/botmux/im-user-bridge/';
+export const PLUGIN_IM_USER_BRIDGE_EMOJI_MEDIA_KEY_RE = /^emoji_[A-Za-z0-9._-]{1,120}\.(?:png|webp|gif|jpg|jpeg)$/i;
+export const PLUGIN_IM_USER_BRIDGE_INLINE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 
 const CAPABILITY_SET: ReadonlySet<string> = new Set(PLUGIN_IM_USER_BRIDGE_CAPABILITIES);
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/g;
@@ -40,6 +51,10 @@ const SECRET_PATTERNS: ReadonlyArray<{ re: RegExp; replacement: string }> = [
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function isValidImUserBridgeEmojiMediaKey(value: unknown): value is string {
+  return typeof value === 'string' && PLUGIN_IM_USER_BRIDGE_EMOJI_MEDIA_KEY_RE.test(value);
 }
 
 export function isValidImUserBridgePlatform(value: unknown): value is string {
@@ -314,14 +329,81 @@ export interface ImUserBridgeUserInfo {
   avatarUrl?: string;
 }
 
+export interface ImUserBridgeRuntimeEndpoints {
+  members?: string;
+  emojis?: string;
+  media?: string;
+}
+
 export interface ImUserBridgeFeatures {
   image?: boolean;
   file?: boolean;
   quote?: boolean;
   react?: boolean;
+  mentions?: boolean;
+  emojis?: boolean;
+  richText?: boolean;
+  postTitle?: boolean;
+  inlineImages?: boolean;
+  endpoints?: ImUserBridgeRuntimeEndpoints;
   maxImageBytes?: number;
   maxFileBytes?: number;
   maxAttachments?: number;
+}
+
+export type ImUserBridgeEditorType = 'simple' | 'rich' | 'markdown' | 'post';
+
+export interface ImUserBridgeMention {
+  id: string;
+  name: string;
+  isAll?: boolean;
+}
+
+export interface ImUserBridgeEmoji {
+  key: string;
+  label: string;
+}
+
+export interface ImUserBridgeMember {
+  id: string;
+  name: string;
+  enName?: string;
+  pinyin?: string;
+  kind: 'bot' | 'user';
+}
+
+export interface ImUserBridgeMembersRequest {
+  platform: string;
+  sessionId: string;
+  chatId: string;
+  scope: 'thread' | 'chat';
+  chatType: 'group' | 'p2p';
+  q?: string;
+  limit?: number;
+}
+
+export interface ImUserBridgeMembersResponse {
+  ok: true;
+  members: ImUserBridgeMember[];
+  supportsMentionAll: boolean;
+}
+
+export interface ImUserBridgeEmojiDescriptor extends ImUserBridgeEmoji {
+  iconKey?: string;
+  skinKeys?: string[];
+}
+
+export interface ImUserBridgeEmojiGroup {
+  id: string;
+  keys: string[];
+}
+
+export type ImUserBridgeEmojiMediaContentType = 'image/png' | 'image/webp' | 'image/gif' | 'image/jpeg';
+
+export interface ImUserBridgeEmojisResponse {
+  ok: true;
+  emojis: ImUserBridgeEmojiDescriptor[];
+  groups: ImUserBridgeEmojiGroup[];
 }
 
 export interface ImUserBridgeAttachment {
@@ -333,6 +415,8 @@ export interface ImUserBridgeAttachment {
   size?: number;
   width?: number;
   height?: number;
+  /** Composer-local identifier used to place an image inline in rich content. */
+  inlineId?: string;
 }
 
 export type ImUserBridgeAttachmentParseResult =
@@ -374,6 +458,10 @@ export interface ImUserBridgeSendRequest {
   replyToMessageId?: string;
   replyToAnchor?: ImUserBridgeMessageAnchor;
   text: string;
+  editorType?: ImUserBridgeEditorType;
+  title?: string;
+  mentions?: ImUserBridgeMention[];
+  emojis?: ImUserBridgeEmoji[];
   attachments?: ImUserBridgeAttachment[];
   mentionBot?: ImUserBridgeMentionBot;
   clientRequestId?: string;
@@ -410,11 +498,42 @@ export interface ImUserBridgePluginErrorBody {
 const ATTACHMENT_NAME_UNSAFE_RE = /[\u0000-\u001f\u007f/\\:]/;
 const MIME_TYPE_RE = /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}$/;
 
+function parseRuntimeEndpoint(raw: unknown): string | undefined {
+  try {
+    const endpoint = validateStrictPluginHttpPath(raw, {
+      allowRoot: false,
+      allowTrailingSlash: false,
+      errorCode: 'invalid_plugin_im_user_bridge_runtime_endpoint',
+    });
+    return endpoint.startsWith(PLUGIN_IM_USER_BRIDGE_RUNTIME_ENDPOINT_PREFIX) ? endpoint : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function parseFeatures(raw: unknown): ImUserBridgeFeatures | undefined {
   if (!isPlainObject(raw)) return undefined;
   const features: ImUserBridgeFeatures = {};
-  for (const key of ['image', 'file', 'quote', 'react'] as const) {
+  for (const key of [
+    'image',
+    'file',
+    'quote',
+    'react',
+    'mentions',
+    'emojis',
+    'richText',
+    'postTitle',
+    'inlineImages',
+  ] as const) {
     if (typeof raw[key] === 'boolean') features[key] = raw[key];
+  }
+  if (isPlainObject(raw.endpoints)) {
+    const endpoints: ImUserBridgeRuntimeEndpoints = {};
+    for (const key of ['members', 'emojis', 'media'] as const) {
+      const endpoint = parseRuntimeEndpoint(raw.endpoints[key]);
+      if (endpoint) endpoints[key] = endpoint;
+    }
+    if (Object.keys(endpoints).length > 0) features.endpoints = endpoints;
   }
   const limits = [
     ['maxImageBytes', PLUGIN_IM_USER_BRIDGE_MAX_IMAGE_BYTES],
@@ -475,6 +594,18 @@ export function parseImUserBridgeAttachments(
     }
     if (features && kind === 'file' && features.file !== true) {
       return { ok: false, code: 'attachment_file_unsupported' };
+    }
+    if (entry.inlineId !== undefined) {
+      if (
+        kind !== 'image'
+        || typeof entry.inlineId !== 'string'
+        || !PLUGIN_IM_USER_BRIDGE_INLINE_ID_RE.test(entry.inlineId)
+      ) {
+        return { ok: false, code: 'invalid_attachment_inline_id' };
+      }
+      if (features && features.inlineImages !== true) {
+        return { ok: false, code: 'attachment_inline_image_unsupported' };
+      }
     }
     if (typeof entry.name !== 'string' || ATTACHMENT_NAME_UNSAFE_RE.test(entry.name)) {
       return { ok: false, code: 'invalid_attachment_name' };
@@ -541,6 +672,7 @@ export function parseImUserBridgeAttachments(
       ...(entry.size !== undefined ? { size: decodedBytes } : {}),
       ...(entry.width !== undefined ? { width: entry.width as number } : {}),
       ...(entry.height !== undefined ? { height: entry.height as number } : {}),
+      ...(entry.inlineId !== undefined ? { inlineId: entry.inlineId as string } : {}),
     });
   }
   return { ok: true, value: attachments };
@@ -607,6 +739,94 @@ export function parseImUserBridgeStatusResponse(
     ...(features ? { features } : {}),
     ...(detail ? { detail } : {}),
   };
+}
+
+export function parseImUserBridgeMembersResponse(
+  raw: unknown,
+  expectedPlatform: string,
+  chatType: 'group' | 'p2p',
+  secretsToRedact: readonly string[] = [],
+): ImUserBridgeMembersResponse {
+  if (!isPlainObject(raw) || raw.ok !== true || !Array.isArray(raw.members)) {
+    throw new Error('invalid_plugin_im_user_bridge_members_response');
+  }
+  if (raw.platform !== undefined && raw.platform !== expectedPlatform) {
+    throw new Error('plugin_im_user_bridge_platform_mismatch');
+  }
+  const members: ImUserBridgeMember[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw.members.slice(0, PLUGIN_IM_USER_BRIDGE_MAX_MEMBERS)) {
+    if (!isPlainObject(entry) || (entry.kind !== 'bot' && entry.kind !== 'user')) continue;
+    const id = sanitizeBridgeText(entry.id, 128, secretsToRedact);
+    const name = sanitizeBridgeText(entry.name, 128, secretsToRedact);
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    const enName = sanitizeBridgeText(entry.enName, 128, secretsToRedact);
+    const pinyin = sanitizeBridgeText(entry.pinyin, 128, secretsToRedact);
+    members.push({
+      id,
+      name,
+      ...(enName ? { enName } : {}),
+      ...(pinyin ? { pinyin } : {}),
+      kind: entry.kind,
+    });
+  }
+  return {
+    ok: true,
+    members,
+    supportsMentionAll: chatType !== 'p2p' && raw.supportsMentionAll === true,
+  };
+}
+
+export function parseImUserBridgeEmojisResponse(
+  raw: unknown,
+  expectedPlatform: string,
+  secretsToRedact: readonly string[] = [],
+): ImUserBridgeEmojisResponse {
+  if (!isPlainObject(raw) || raw.ok !== true || !Array.isArray(raw.emojis)) {
+    throw new Error('invalid_plugin_im_user_bridge_emojis_response');
+  }
+  if (raw.platform !== undefined && raw.platform !== expectedPlatform) {
+    throw new Error('plugin_im_user_bridge_platform_mismatch');
+  }
+  const emojis: ImUserBridgeEmojiDescriptor[] = [];
+  const seenKeys = new Set<string>();
+  for (const entry of raw.emojis.slice(0, 500)) {
+    if (!isPlainObject(entry)) continue;
+    const key = sanitizeBridgeText(entry.key, 128, secretsToRedact);
+    const label = sanitizeBridgeText(entry.label, 128, secretsToRedact);
+    if (!key || !label || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    const iconKey = sanitizeBridgeText(entry.iconKey, 128, secretsToRedact);
+    const skinKeys = Array.isArray(entry.skinKeys)
+      ? [...new Set(entry.skinKeys
+          .slice(0, 16)
+          .map(value => sanitizeBridgeText(value, 128, secretsToRedact))
+          .filter((value): value is string => Boolean(value)))]
+      : undefined;
+    emojis.push({
+      key,
+      label,
+      ...(iconKey ? { iconKey } : {}),
+      ...(skinKeys && skinKeys.length > 0 ? { skinKeys } : {}),
+    });
+  }
+  const groups: ImUserBridgeEmojiGroup[] = [];
+  const seenGroups = new Set<string>();
+  if (Array.isArray(raw.groups)) {
+    for (const entry of raw.groups.slice(0, 50)) {
+      if (!isPlainObject(entry) || !Array.isArray(entry.keys)) continue;
+      const id = sanitizeBridgeText(entry.id, 128, secretsToRedact);
+      if (!id || seenGroups.has(id)) continue;
+      const keys = [...new Set(entry.keys
+        .slice(0, 1_000)
+        .map(value => sanitizeBridgeText(value, 128, secretsToRedact))
+        .filter((value): value is string => Boolean(value) && seenKeys.has(value as string)))];
+      seenGroups.add(id);
+      groups.push({ id, keys });
+    }
+  }
+  return { ok: true, emojis, groups };
 }
 
 export function parseImUserBridgeSendResponse(

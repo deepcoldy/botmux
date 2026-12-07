@@ -13,12 +13,22 @@ import { readGlobalConfig } from '../global-config.js';
 import { resolveEffectivePluginIds } from '../core/plugins/effective.js';
 import { isValidPluginId, normalizePluginIdList } from '../core/plugins/ids.js';
 import {
+  isValidImUserBridgeEmojiMediaKey,
   isValidImUserBridgePlatform,
   parseImUserBridgeAttachments,
   PLUGIN_IM_USER_BRIDGE_ATTACHMENT_REQUEST_MAX_BYTES,
+  PLUGIN_IM_USER_BRIDGE_MAX_EMOJIS,
+  PLUGIN_IM_USER_BRIDGE_MAX_MEMBER_LIMIT,
+  PLUGIN_IM_USER_BRIDGE_MAX_MEMBER_QUERY_LENGTH,
+  PLUGIN_IM_USER_BRIDGE_MAX_MENTIONS,
   PLUGIN_IM_USER_BRIDGE_MAX_TEXT_LENGTH,
+  PLUGIN_IM_USER_BRIDGE_MAX_TITLE_LENGTH,
   sanitizeBridgeText,
   type ImUserBridgeAttachment,
+  type ImUserBridgeEditorType,
+  type ImUserBridgeEmoji,
+  type ImUserBridgeMembersRequest,
+  type ImUserBridgeMention,
   type ImUserBridgeMentionBot,
   type ImUserBridgeMessageAnchor,
   type ImUserBridgeReactRequest,
@@ -60,6 +70,9 @@ const SEND_AS_USER_PROXY_TIMEOUT_MS = 20_000;
 const SEND_AS_USER_ATTACHMENTS_PROXY_TIMEOUT_MS = 45_000;
 const REACT_AS_USER_TOTAL_DEADLINE_MS = 13_000;
 const REACT_AS_USER_PROXY_TIMEOUT_MS = 15_000;
+const MEMBERS_TOTAL_DEADLINE_MS = 13_000;
+const MEMBERS_PROXY_TIMEOUT_MS = 15_000;
+const BRIDGE_OPERATION_PROXY_TIMEOUT_MS = 12_000;
 const MIN_SEND_RESERVE_FOR_ANCHOR_MS = 3_000;
 const MIN_USER_PROFILE_BUDGET_MS = 200;
 const CHAT_MODE_FETCH_TIMEOUT_MS = 2_000;
@@ -155,6 +168,10 @@ export interface ImUserBridgeApiDeps {
 
 export interface ParsedSendAsUserInput {
   text: string;
+  editorType?: ImUserBridgeEditorType;
+  title?: string;
+  mentions?: ImUserBridgeMention[];
+  emojis?: ImUserBridgeEmoji[];
   attachments?: ImUserBridgeAttachment[];
   mentionBot?: boolean;
   replyToMessageId?: string;
@@ -176,6 +193,17 @@ export type ParseSendAsUserInputResult =
 
 export type ParseReactAsUserInputResult =
   | { ok: true; value: ParsedReactAsUserInput }
+  | { ok: false; status: 400; code: string; message: string };
+
+export interface ParsedImUserBridgeMembersInput {
+  sessionId: string;
+  pluginId?: string;
+  q?: string;
+  limit?: number;
+}
+
+export type ParseImUserBridgeMembersInputResult =
+  | { ok: true; value: ParsedImUserBridgeMembersInput }
   | { ok: false; status: 400; code: string; message: string };
 
 interface RootAnchorCacheEntry {
@@ -277,6 +305,8 @@ function attachmentValidationMessage(code: string): string {
     case 'invalid_attachment_dimensions': return '图片尺寸必须为合理的正整数';
     case 'attachment_image_unsupported': return '该桥接插件未声明发图片能力';
     case 'attachment_file_unsupported': return '该桥接插件未声明传文件能力';
+    case 'invalid_attachment_inline_id': return 'inlineId 仅可用于图片，且须为 8-64 位字母、数字、下划线或连字符';
+    case 'attachment_inline_image_unsupported': return '该桥接插件未声明支持内联图片';
     default: return '附件格式无效';
   }
 }
@@ -326,6 +356,70 @@ export function parseSendAsUserClientBody(raw: unknown): ParseSendAsUserInputRes
       code: 'text_too_long',
       message: `消息内容超过最大长度限制（${PLUGIN_IM_USER_BRIDGE_MAX_TEXT_LENGTH} 字符）`,
     };
+  }
+
+  let editorType: ImUserBridgeEditorType | undefined;
+  if (raw.editorType !== undefined) {
+    if (raw.editorType !== 'simple' && raw.editorType !== 'rich' && raw.editorType !== 'markdown' && raw.editorType !== 'post') {
+      return { ok: false, status: 400, code: 'invalid_editor_type', message: 'editorType 格式非法' };
+    }
+    editorType = raw.editorType;
+  }
+
+  let title: string | undefined;
+  if (raw.title !== undefined) {
+    if (typeof raw.title !== 'string') {
+      return { ok: false, status: 400, code: 'invalid_title', message: 'title 必须为字符串' };
+    }
+    title = raw.title.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+    if (Array.from(title).length > PLUGIN_IM_USER_BRIDGE_MAX_TITLE_LENGTH) {
+      return { ok: false, status: 400, code: 'title_too_long', message: 'title 不能超过 256 个字符' };
+    }
+  }
+
+  const cleanComposerString = (value: unknown): string | undefined => {
+    if (typeof value !== 'string') return undefined;
+    const cleaned = value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+    if (!cleaned || Array.from(cleaned).length > 128) return undefined;
+    return cleaned;
+  };
+
+  let mentions: ImUserBridgeMention[] | undefined;
+  if (raw.mentions !== undefined) {
+    if (!Array.isArray(raw.mentions) || raw.mentions.length > PLUGIN_IM_USER_BRIDGE_MAX_MENTIONS) {
+      return { ok: false, status: 400, code: 'invalid_mentions', message: 'mentions 最多支持 50 项' };
+    }
+    mentions = [];
+    for (const entry of raw.mentions) {
+      if (!isPlainObject(entry)) {
+        return { ok: false, status: 400, code: 'invalid_mention', message: 'mention 格式非法' };
+      }
+      const id = cleanComposerString(entry.id);
+      const name = cleanComposerString(entry.name);
+      if (!id || !name || (entry.isAll !== undefined && typeof entry.isAll !== 'boolean')) {
+        return { ok: false, status: 400, code: 'invalid_mention', message: 'mention 格式非法' };
+      }
+      mentions.push({ id, name, ...(entry.isAll !== undefined ? { isAll: entry.isAll } : {}) });
+    }
+  }
+
+  let emojis: ImUserBridgeEmoji[] | undefined;
+  if (raw.emojis !== undefined) {
+    if (!Array.isArray(raw.emojis) || raw.emojis.length > PLUGIN_IM_USER_BRIDGE_MAX_EMOJIS) {
+      return { ok: false, status: 400, code: 'invalid_emojis', message: 'emojis 最多支持 100 项' };
+    }
+    emojis = [];
+    for (const entry of raw.emojis) {
+      if (!isPlainObject(entry)) {
+        return { ok: false, status: 400, code: 'invalid_emoji', message: 'emoji 格式非法' };
+      }
+      const key = cleanComposerString(entry.key);
+      const label = cleanComposerString(entry.label);
+      if (!key || !label) {
+        return { ok: false, status: 400, code: 'invalid_emoji', message: 'emoji 格式非法' };
+      }
+      emojis.push({ key, label });
+    }
   }
 
   let mentionBot: boolean | undefined;
@@ -393,6 +487,10 @@ export function parseSendAsUserClientBody(raw: unknown): ParseSendAsUserInputRes
     ok: true,
     value: {
       text: trimmed,
+      ...(editorType !== undefined ? { editorType } : {}),
+      ...(title !== undefined ? { title } : {}),
+      ...(mentions !== undefined ? { mentions } : {}),
+      ...(emojis !== undefined ? { emojis } : {}),
       ...(attachments && attachments.length > 0 ? { attachments } : {}),
       ...(mentionBot !== undefined ? { mentionBot } : {}),
       ...(replyToMessageId ? { replyToMessageId } : {}),
@@ -454,6 +552,58 @@ export function parseReactAsUserClientBody(raw: unknown): ParseReactAsUserInputR
       emojiType,
       action,
       ...(bridgePluginId ? { bridgePluginId } : {}),
+    },
+  };
+}
+
+export function parseImUserBridgeMembersClientBody(raw: unknown): ParseImUserBridgeMembersInputResult {
+  if (!isPlainObject(raw)) {
+    return { ok: false, status: 400, code: 'invalid_body', message: '请求体必须为 JSON 对象' };
+  }
+  const allowedFields = new Set(['sessionId', 'pluginId', 'q', 'limit']);
+  if (Object.keys(raw).some(key => !allowedFields.has(key))) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'forbidden_target_override',
+      message: '成员查询目标只能由所属会话确定，且请求体不能包含未知字段',
+    };
+  }
+  if (typeof raw.sessionId !== 'string') {
+    return { ok: false, status: 400, code: 'invalid_session_id', message: 'sessionId 格式非法' };
+  }
+  const sessionId = raw.sessionId.trim();
+  if (!sessionId || sessionId.length > 256 || /[\u0000-\u001f\u007f]/.test(sessionId)) {
+    return { ok: false, status: 400, code: 'invalid_session_id', message: 'sessionId 格式非法' };
+  }
+  let pluginId: string | undefined;
+  if (raw.pluginId !== undefined) {
+    if (typeof raw.pluginId !== 'string' || !isValidPluginId(raw.pluginId.trim())) {
+      return { ok: false, status: 400, code: 'invalid_bridge_plugin_id', message: 'pluginId 格式非法' };
+    }
+    pluginId = raw.pluginId.trim();
+  }
+  let q: string | undefined;
+  if (raw.q !== undefined) {
+    if (typeof raw.q !== 'string') {
+      return { ok: false, status: 400, code: 'invalid_member_query', message: 'q 必须为字符串' };
+    }
+    q = sanitizeBridgeText(raw.q, PLUGIN_IM_USER_BRIDGE_MAX_MEMBER_QUERY_LENGTH);
+  }
+  let limit: number | undefined;
+  if (raw.limit !== undefined) {
+    if (typeof raw.limit !== 'number' || !Number.isFinite(raw.limit)) {
+      return { ok: false, status: 400, code: 'invalid_member_limit', message: 'limit 必须为有限数字' };
+    }
+    limit = Math.min(PLUGIN_IM_USER_BRIDGE_MAX_MEMBER_LIMIT, Math.max(1, Math.floor(raw.limit)));
+  }
+  return {
+    ok: true,
+    value: {
+      sessionId,
+      ...(pluginId ? { pluginId } : {}),
+      ...(q ? { q } : {}),
+      ...(limit !== undefined ? { limit } : {}),
     },
   };
 }
@@ -1300,6 +1450,10 @@ export async function handleSendAsUserRequest(
       ...(parsedInput.value.replyToMessageId ? { replyToMessageId: parsedInput.value.replyToMessageId } : {}),
       ...(replyToAnchor ? { replyToAnchor } : {}),
       text: parsedInput.value.text,
+      ...(parsedInput.value.editorType !== undefined ? { editorType: parsedInput.value.editorType } : {}),
+      ...(parsedInput.value.title !== undefined ? { title: parsedInput.value.title } : {}),
+      ...(parsedInput.value.mentions !== undefined ? { mentions: parsedInput.value.mentions } : {}),
+      ...(parsedInput.value.emojis !== undefined ? { emojis: parsedInput.value.emojis } : {}),
       ...(parsedInput.value.attachments ? { attachments: parsedInput.value.attachments } : {}),
       mentionBot,
       ...(parsedInput.value.clientRequestId ? { clientRequestId: parsedInput.value.clientRequestId } : {}),
@@ -1526,6 +1680,223 @@ export async function handleReactAsUserRequest(
   }
 }
 
+export async function handleImUserBridgeMembersRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: ImUserBridgeApiDeps = {},
+): Promise<void> {
+  const now = deps.now ?? Date.now;
+  const startedAt = now();
+  const deadlineController = new AbortController();
+  const deadlineTimer = setTimeout(() => {
+    deadlineController.abort(new DOMException('members_deadline_exceeded', 'AbortError'));
+  }, MEMBERS_TOTAL_DEADLINE_MS);
+  deadlineTimer.unref?.();
+  const onClientDisconnect = () => {
+    if (!res.writableEnded) deadlineController.abort(new DOMException('client_disconnected', 'AbortError'));
+  };
+  res.on('close', onClientDisconnect);
+  try {
+    let rawBody: unknown;
+    try {
+      rawBody = await (deps.readBody ?? readBoundedJsonBody)(req, MAX_SEND_BODY_BYTES);
+    } catch (error) {
+      if (error instanceof BodyTooLargeError || (error instanceof Error && error.message === 'body_too_large')) {
+        writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' });
+      } else {
+        writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' });
+      }
+      return;
+    }
+    const parsed = parseImUserBridgeMembersClientBody(rawBody);
+    if (!parsed.ok) {
+      writeJson(res, parsed.status, { ok: false, code: parsed.code, error: parsed.code, message: parsed.message });
+      return;
+    }
+    const target = await resolveSessionTarget(parsed.value.sessionId, DEFAULT_PLATFORM, deps, {
+      allowChatModeNetwork: true,
+    });
+    if (!target.supported) {
+      const status = target.reason === 'session_not_found' ? 404 : 422;
+      const code = target.reason ?? 'session_not_supported';
+      writeJson(res, status, {
+        ok: false,
+        code,
+        error: code,
+        message: status === 404 ? '会话不存在' : '当前会话不支持查询成员',
+      });
+      return;
+    }
+    if (!target.chatType) {
+      writeJson(res, 422, {
+        ok: false,
+        code: 'chat_type_unavailable',
+        error: 'chat_type_unavailable',
+        message: '无法权威确定会话类型',
+      });
+      return;
+    }
+    const appId = target.appId!;
+    const payload: ImUserBridgeMembersRequest = {
+      platform: DEFAULT_PLATFORM,
+      sessionId: parsed.value.sessionId,
+      chatId: target.chatId!,
+      scope: target.scope,
+      chatType: target.chatType,
+      ...(parsed.value.q ? { q: parsed.value.q } : {}),
+      ...(parsed.value.limit !== undefined ? { limit: parsed.value.limit } : {}),
+    };
+    const resolveEnabled = deps.resolveEnabledPluginIds ?? defaultResolveEnabledBridgePluginIds;
+    const outcome = await getGateway(deps).members(DEFAULT_PLATFORM, payload, {
+      enabledPluginIds: resolveEnabled(appId),
+      bridgePluginId: parsed.value.pluginId,
+      signal: deadlineController.signal,
+      timeoutMs: Math.max(0, MEMBERS_TOTAL_DEADLINE_MS - (now() - startedAt)),
+    });
+    if (deadlineController.signal.aborted && !res.writableEnded) {
+      writeJson(res, 504, {
+        ok: false,
+        code: 'plugin_im_user_bridge_timeout',
+        error: 'plugin_im_user_bridge_timeout',
+        message: '成员查询超时',
+      });
+      return;
+    }
+    if (outcome.ok) {
+      writeJson(res, 200, outcome.result);
+      return;
+    }
+    writeJson(res, outcome.status, {
+      ok: false,
+      code: outcome.code,
+      error: outcome.code,
+      message: outcome.message,
+      ...(outcome.candidates ? { candidates: outcome.candidates } : {}),
+    });
+  } finally {
+    clearTimeout(deadlineTimer);
+    res.off('close', onClientDisconnect);
+  }
+}
+
+function parseBridgeOperationQuery(url: URL): { platform: string; pluginId?: string } | { error: string } {
+  const platform = url.searchParams.get('platform')?.trim() || DEFAULT_PLATFORM;
+  if (!isValidImUserBridgePlatform(platform)) return { error: 'invalid_platform' };
+  const rawPluginId = url.searchParams.get('pluginId')?.trim();
+  if (rawPluginId && !isValidPluginId(rawPluginId)) return { error: 'invalid_bridge_plugin_id' };
+  return { platform, ...(rawPluginId ? { pluginId: rawPluginId } : {}) };
+}
+
+function createLocalBridgeOperationDeadline(res: ServerResponse): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException('bridge_operation_deadline_exceeded', 'AbortError'));
+  }, BRIDGE_OPERATION_PROXY_TIMEOUT_MS);
+  timer.unref?.();
+  const onClose = () => {
+    if (!res.writableEnded) controller.abort(new DOMException('client_disconnected', 'AbortError'));
+  };
+  res.on('close', onClose);
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      res.off('close', onClose);
+    },
+  };
+}
+
+export async function handleImUserBridgeEmojisRequest(
+  _req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  deps: ImUserBridgeApiDeps = {},
+): Promise<void> {
+  const query = parseBridgeOperationQuery(url);
+  if ('error' in query) {
+    writeJson(res, 400, { ok: false, code: query.error, error: query.error, message: '查询参数格式非法' });
+    return;
+  }
+  const deadline = createLocalBridgeOperationDeadline(res);
+  try {
+    const resolveEnabled = deps.resolveEnabledPluginIds ?? defaultResolveEnabledBridgePluginIds;
+    const outcome = await getGateway(deps).emojis(query.platform, {
+      enabledPluginIds: resolveEnabled(),
+      bridgePluginId: query.pluginId,
+      signal: deadline.signal,
+      timeoutMs: BRIDGE_OPERATION_PROXY_TIMEOUT_MS,
+    });
+    if (outcome.ok) {
+      writeJson(res, 200, outcome.result);
+      return;
+    }
+    writeJson(res, outcome.status, {
+      ok: false,
+      code: outcome.code,
+      error: outcome.code,
+      message: outcome.message,
+      ...(outcome.candidates ? { candidates: outcome.candidates } : {}),
+    });
+  } finally {
+    deadline.cleanup();
+  }
+}
+
+export async function handleImUserBridgeEmojiMediaRequest(
+  _req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  deps: ImUserBridgeApiDeps = {},
+): Promise<void> {
+  const query = parseBridgeOperationQuery(url);
+  if ('error' in query) {
+    writeJson(res, 400, { ok: false, code: query.error, error: query.error, message: '查询参数格式非法' });
+    return;
+  }
+  const key = url.searchParams.get('key');
+  if (!isValidImUserBridgeEmojiMediaKey(key)) {
+    writeJson(res, 400, {
+      ok: false,
+      code: 'invalid_emoji_media_key',
+      error: 'invalid_emoji_media_key',
+      message: '表情媒体 key 格式非法',
+    });
+    return;
+  }
+  const deadline = createLocalBridgeOperationDeadline(res);
+  try {
+    const resolveEnabled = deps.resolveEnabledPluginIds ?? defaultResolveEnabledBridgePluginIds;
+    const outcome = await getGateway(deps).emojiMedia(query.platform, key, {
+      enabledPluginIds: resolveEnabled(),
+      bridgePluginId: query.pluginId,
+      signal: deadline.signal,
+      timeoutMs: BRIDGE_OPERATION_PROXY_TIMEOUT_MS,
+    });
+    if (outcome.ok) {
+      res.writeHead(200, {
+        'content-type': outcome.result.contentType,
+        'content-length': String(outcome.result.bytes.byteLength),
+        'cache-control': 'private, max-age=86400',
+        'x-content-type-options': 'nosniff',
+      });
+      res.end(outcome.result.bytes);
+      return;
+    }
+    writeJson(res, outcome.status, {
+      ok: false,
+      code: outcome.code,
+      error: outcome.code,
+      message: outcome.message,
+      ...(outcome.candidates ? { candidates: outcome.candidates } : {}),
+    });
+  } finally {
+    deadline.cleanup();
+  }
+}
+
 export interface DashboardImUserBridgeHttpDeps {
   identity: DashboardRequestIdentity | null;
   csrfTokens: ControlCsrfTokens;
@@ -1535,10 +1906,10 @@ export interface DashboardImUserBridgeHttpDeps {
 }
 
 /**
- * Dashboard HTTP server gateway for `GET /api/im-user-bridge/status` and
- * `POST /api/sessions/:sessionId/send-as-user`. Enforces admin authority and
- * control CSRF/Origin checks before proxying session-scoped calls to the owning
- * daemon IPC server.
+ * Dashboard HTTP server gateway for bridge status/runtime operations and
+ * session-scoped send/react actions. Enforces admin authority and control
+ * CSRF/Origin checks; session-scoped member queries are proxied to the owning
+ * daemon IPC server while emoji catalog/media queries use local plugin access.
  */
 export async function handleDashboardImUserBridgeHttp(
   req: IncomingMessage,
@@ -1546,6 +1917,149 @@ export async function handleDashboardImUserBridgeHttp(
   url: URL,
   deps: DashboardImUserBridgeHttpDeps,
 ): Promise<boolean> {
+  if (url.pathname === '/api/im-user-bridge/emojis' || url.pathname === '/api/im-user-bridge/emoji-media') {
+    if (req.method !== 'GET') {
+      res.setHeader('allow', 'GET');
+      writeJson(res, 405, {
+        ok: false,
+        code: 'method_not_allowed',
+        error: 'method_not_allowed',
+        message: '仅支持 GET 请求',
+      });
+      return true;
+    }
+    if (!deps.identity || !deps.identity.canManageHost) {
+      writeJson(res, 403, {
+        ok: false,
+        code: 'admin_required',
+        error: 'admin_required',
+        message: '仅管理员可查询用户身份桥接表情',
+      });
+      return true;
+    }
+    const originState = controlRequestOriginState(req.headers);
+    if (
+      originState === 'foreign'
+      || (originState === 'unknown' && req.headers.referer && !refererMatchesHost(req.headers))
+    ) {
+      writeJson(res, 403, {
+        ok: false,
+        code: 'control_origin_forbidden',
+        error: 'control_origin_forbidden',
+        message: '拒绝跨站来源请求',
+      });
+      return true;
+    }
+    if (url.pathname.endsWith('/emoji-media')) {
+      await handleImUserBridgeEmojiMediaRequest(req, res, url, deps.statusDeps);
+    } else {
+      await handleImUserBridgeEmojisRequest(req, res, url, deps.statusDeps);
+    }
+    return true;
+  }
+
+  if (url.pathname === '/api/im-user-bridge/members') {
+    if (req.method !== 'POST') {
+      res.setHeader('allow', 'POST');
+      writeJson(res, 405, {
+        ok: false,
+        code: 'method_not_allowed',
+        error: 'method_not_allowed',
+        message: '仅支持 POST 请求',
+      });
+      return true;
+    }
+    if (!deps.identity || !deps.identity.canManageHost) {
+      writeJson(res, 403, {
+        ok: false,
+        code: 'admin_required',
+        error: 'admin_required',
+        message: '仅管理员可查询会话成员',
+      });
+      return true;
+    }
+    const csrfVerdict = guardControlRequest({
+      headers: req.headers,
+      authSessionId: deps.identity.authSessionId,
+      tokens: deps.csrfTokens,
+    });
+    if (!csrfVerdict.ok) {
+      writeJson(res, csrfVerdict.status, {
+        ok: false,
+        code: csrfVerdict.error,
+        error: csrfVerdict.error,
+        message: '跨站或 CSRF 校验失败，请刷新页面后重试',
+      });
+      return true;
+    }
+    let rawBody: unknown;
+    try {
+      rawBody = await readBoundedJsonBody(req, MAX_SEND_BODY_BYTES);
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) {
+        writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' });
+      } else {
+        writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' });
+      }
+      return true;
+    }
+    const parsed = parseImUserBridgeMembersClientBody(rawBody);
+    if (!parsed.ok) {
+      writeJson(res, parsed.status, { ok: false, code: parsed.code, error: parsed.code, message: parsed.message });
+      return true;
+    }
+    const owner = deps.ownerOf(parsed.value.sessionId);
+    if (!owner) {
+      writeJson(res, 404, {
+        ok: false,
+        code: 'unknown_session',
+        error: 'unknown_session',
+        message: '会话不存在',
+      });
+      return true;
+    }
+    const proxyController = new AbortController();
+    const proxyTimer = setTimeout(() => {
+      proxyController.abort(new DOMException('daemon_members_timeout', 'TimeoutError'));
+    }, MEMBERS_PROXY_TIMEOUT_MS);
+    proxyTimer.unref?.();
+    const onClientClose = () => {
+      if (!res.writableEnded) proxyController.abort(new DOMException('client_disconnected', 'AbortError'));
+    };
+    res.on('close', onClientClose);
+    if (res.destroyed || res.writableEnded) onClientClose();
+    try {
+      const upstream = await deps.proxyToDaemon(owner, '/api/im-user-bridge/members', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(parsed.value),
+        signal: proxyController.signal,
+      });
+      if (proxyController.signal.aborted || res.destroyed || res.writableEnded) return true;
+      const text = await upstream.text();
+      if (proxyController.signal.aborted || res.destroyed || res.writableEnded) return true;
+      res.writeHead(upstream.status, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+      });
+      res.end(text);
+    } catch (err: any) {
+      if (res.destroyed || res.writableEnded) return true;
+      const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+      writeJson(res, timedOut ? 504 : 502, {
+        ok: false,
+        code: timedOut ? 'daemon_timeout' : 'daemon_unreachable',
+        error: timedOut ? 'daemon_timeout' : 'daemon_unreachable',
+        message: '查询会话成员失败',
+      });
+    } finally {
+      clearTimeout(proxyTimer);
+      res.off('close', onClientClose);
+    }
+    return true;
+  }
+
   if (url.pathname === '/api/im-user-bridge/status') {
     if (req.method !== 'GET') {
       res.setHeader('allow', 'GET');

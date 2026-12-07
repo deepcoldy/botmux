@@ -4,13 +4,52 @@ import {
   formatFileSize,
   userBridgeFeatureEnabled,
   type UserBridgeAttachment,
+  type UserBridgeEditorType,
+  type UserBridgeEmoji,
+  type UserBridgeEmojiDescriptor,
+  type UserBridgeEmojiGroup,
   type UserBridgeFeatures,
   type UserBridgeInfo,
+  type UserBridgeMember,
+  type UserBridgeMention,
   type UserBridgeReplyTarget,
 } from './types.js';
+import {
+  applyComposerFormat,
+  captureComposerSelection,
+  deleteAdjacentComposerToken,
+  insertComposerText,
+  insertEmojiAtCursor,
+  insertInlineImageAnchor,
+  insertMentionAtCursor,
+  mentionTriggerAtCursor,
+  readComposerDocument,
+  removeInlineImageAnchor,
+  type ComposerDocument,
+  type ComposerFormat,
+} from './composer-document.js';
+import { ComposerIcon } from './ComposerIcons.js';
+import {
+  EmojiPanel,
+  FormatToolbar,
+  LinkPopover,
+  MentionPanel,
+  type EmojiPanelItem,
+} from './UserBridgePanels.js';
+import {
+  AssistantComposer,
+  AssistantEditor,
+  AssistantQueueStrip,
+  type AssistantHistory,
+} from './AssistantComposer.js';
 import './UserBridgeComposer.css';
 
-export type { UserBridgeAttachment, UserBridgeFeatures, UserBridgeInfo, UserBridgeReplyTarget } from './types.js';
+export type {
+  UserBridgeAttachment,
+  UserBridgeFeatures,
+  UserBridgeInfo,
+  UserBridgeReplyTarget,
+} from './types.js';
 
 export interface UserBridgeSessionContext {
   supported: boolean;
@@ -58,6 +97,9 @@ export interface UserBridgeComposerProps {
   replyTo?: UserBridgeReplyTarget | null;
   onReplyTargetChange?: (target: UserBridgeReplyTarget | null) => void;
   onBridgeChange?: (bridge: UserBridgeInfo | null) => void;
+  /** Enables the in-shell private assistant mode when the session supports it. */
+  assistantHistory?: AssistantHistory;
+  assistantEnabled?: boolean;
 }
 
 const DEFAULT_REFRESH_DELAYS_MS: readonly number[] = [1_200, 3_500, 7_000];
@@ -99,10 +141,14 @@ function makeClientRequestId(): string {
   return `ub_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function makeInlineId(sequence: number): string {
+  return `img_${Date.now().toString(36)}_${sequence.toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
 function targetScopeLabel(ctx: UserBridgeSessionContext | undefined): string {
-  if (ctx?.chatType === 'p2p' || ctx?.chatMode === 'p2p') return '当前飞书私聊';
-  if (ctx?.scope === 'chat') return '当前飞书群';
-  return '当前飞书话题';
+  if (ctx?.chatType === 'p2p' || ctx?.chatMode === 'p2p') return '当前私聊';
+  if (ctx?.scope === 'chat') return '当前群';
+  return '当前话题';
 }
 
 function shouldShowMentionToggle(ctx: UserBridgeSessionContext | undefined): boolean {
@@ -128,6 +174,7 @@ interface PendingBridgeAttachment {
   previewUrl?: string;
   width?: number;
   height?: number;
+  inlineId?: string;
 }
 
 const DEFAULT_MAX_IMAGE_BYTES = 7 * 1024 * 1024;
@@ -160,34 +207,101 @@ async function fileBase64(file: File): Promise<string> {
   return btoa(binary);
 }
 
+const FALLBACK_EMOJIS: EmojiPanelItem[] = [
+  { key: 'fallback-smile', label: '微笑', glyph: '😊' },
+  { key: 'fallback-laugh', label: '大笑', glyph: '😄' },
+  { key: 'fallback-joy', label: '笑哭', glyph: '😂' },
+  { key: 'fallback-wink', label: '眨眼', glyph: '😉' },
+  { key: 'fallback-thinking', label: '思考', glyph: '🤔' },
+  { key: 'fallback-thumbsup', label: '点赞', glyph: '👍' },
+  { key: 'fallback-clap', label: '鼓掌', glyph: '👏' },
+  { key: 'fallback-heart', label: '爱心', glyph: '❤️' },
+  { key: 'fallback-party', label: '庆祝', glyph: '🎉' },
+  { key: 'fallback-fire', label: '火', glyph: '🔥' },
+  { key: 'fallback-rocket', label: '火箭', glyph: '🚀' },
+  { key: 'fallback-eyes', label: '在看', glyph: '👀' },
+  { key: 'fallback-cry', label: '哭', glyph: '😢' },
+  { key: 'fallback-sob', label: '大哭', glyph: '😭' },
+  { key: 'fallback-surprised', label: '惊讶', glyph: '😮' },
+  { key: 'fallback-angry', label: '生气', glyph: '😠' },
+  { key: 'fallback-thanks', label: '感谢', glyph: '🙏' },
+  { key: 'fallback-muscle', label: '加油', glyph: '💪' },
+  { key: 'fallback-coffee', label: '咖啡', glyph: '☕' },
+  { key: 'fallback-rose', label: '玫瑰', glyph: '🌹' },
+  { key: 'fallback-check', label: '完成', glyph: '✅' },
+  { key: 'fallback-cross', label: '错误', glyph: '❌' },
+  { key: 'fallback-star', label: '星星', glyph: '⭐' },
+  { key: 'fallback-hundred', label: '满分', glyph: '💯' },
+];
+
+type ActivePanel = 'mention' | 'emoji' | 'link' | null;
+type ComposerMode = 'bridge' | 'assistant';
+
+function emptyDocument(text: string, legacyEmojis: UserBridgeEmoji[] = []): ComposerDocument {
+  return {
+    text,
+    mentions: [],
+    emojis: legacyEmojis.filter((emoji, index, all) => (
+      text.includes(`[${emoji.label}]`)
+      && all.findIndex(candidate => candidate.key === emoji.key && candidate.label === emoji.label) === index
+    )),
+    inlineImageIds: [],
+    hasFormatting: false,
+  };
+}
+
 export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.Element | null {
   const platform = props.platform ?? 'lark';
   const refreshDelays = props.refreshDelaysMs ?? DEFAULT_REFRESH_DELAYS_MS;
+  const assistantEnabled = Boolean(props.assistantEnabled && props.assistantHistory);
 
   const [status, setStatus] = useState<UserBridgeStatusResponse | null>(null);
   const [selectedBridgeId, setSelectedBridgeId] = useState<string>('');
   const [mentionBot, setMentionBot] = useState<boolean>(false);
   const [text, setText] = useState<string>('');
+  const [legacyEmojis, setLegacyEmojis] = useState<UserBridgeEmoji[]>([]);
   const [sending, setSending] = useState<boolean>(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<PendingBridgeAttachment[]>([]);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [dropActive, setDropActive] = useState(false);
+  const [mode, setMode] = useState<ComposerMode>('bridge');
+  const [activePanel, setActivePanel] = useState<ActivePanel>(null);
+  const [formatOpen, setFormatOpen] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [title, setTitle] = useState('');
+  const [linkHref, setLinkHref] = useState('');
+
+  const [mentionQuery, setMentionQuery] = useState('');
+  const [members, setMembers] = useState<UserBridgeMember[]>([]);
+  const [membersLoading, setMembersLoading] = useState(false);
+  const [membersError, setMembersError] = useState<string | null>(null);
+  const [supportsMentionAll, setSupportsMentionAll] = useState(false);
+  const [mentionActiveIndex, setMentionActiveIndex] = useState(0);
+
+  const [emojiQuery, setEmojiQuery] = useState('');
+  const [emojiItems, setEmojiItems] = useState<EmojiPanelItem[]>(FALLBACK_EMOJIS);
+  const [emojiGroups, setEmojiGroups] = useState<UserBridgeEmojiGroup[]>([]);
+  const [activeEmojiGroup, setActiveEmojiGroup] = useState('all');
+  const [emojiLoading, setEmojiLoading] = useState(false);
+  const [nativeEmojiLoaded, setNativeEmojiLoaded] = useState(false);
 
   const sendingRef = useRef(false);
   const sendEpochRef = useRef(0);
   const attachmentSeqRef = useRef(0);
   const attachmentsRef = useRef<PendingBridgeAttachment[]>([]);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const richEditorRef = useRef<HTMLDivElement | null>(null);
+  const savedRangeRef = useRef<Range | null>(null);
   const imagePickerRef = useRef<HTMLInputElement | null>(null);
   const filePickerRef = useRef<HTMLInputElement | null>(null);
+  const memberQueryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const memberRequestSeqRef = useRef(0);
+  const memberRequestAbortRef = useRef<AbortController | null>(null);
   const pendingRequestRef = useRef<{
     sessionId: string;
     bridgePluginId: string;
-    text: string;
-    mentionBot: boolean;
-    attachmentsKey: string;
-    replyToMessageId?: string;
+    signature: string;
     clientRequestId: string;
   } | null>(null);
   const composingRef = useRef(false);
@@ -216,14 +330,23 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
         URL.revokeObjectURL(attachment.previewUrl);
       }
     }
+    if (memberQueryTimerRef.current) clearTimeout(memberQueryTimerRef.current);
+    memberRequestSeqRef.current += 1;
+    memberRequestAbortRef.current?.abort();
   }, []);
 
   useEffect(() => {
-    if (props.replyTo) composerRef.current?.focus();
+    if (props.replyTo) {
+      if (richEditorRef.current) richEditorRef.current.focus();
+      else composerRef.current?.focus();
+    }
   }, [props.replyTo?.messageId]);
 
   useEffect(() => {
     sendEpochRef.current += 1;
+    memberRequestSeqRef.current += 1;
+    memberRequestAbortRef.current?.abort();
+    memberRequestAbortRef.current = null;
     pendingRequestRef.current = null;
     clearRefreshTimers();
     setStatus(null);
@@ -231,13 +354,24 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     setAttachmentError(null);
     setDropActive(false);
     setText('');
+    setLegacyEmojis([]);
+    setTitle('');
+    setExpanded(false);
+    setFormatOpen(false);
+    setActivePanel(null);
+    setMode('bridge');
+    setMentionQuery('');
+    setMembers([]);
+    setEmojiQuery('');
+    setNativeEmojiLoaded(false);
+    setEmojiItems(FALLBACK_EMOJIS);
+    setEmojiGroups([]);
     clearAttachments();
     setSending(false);
     sendingRef.current = false;
+    if (richEditorRef.current) richEditorRef.current.replaceChildren();
 
-    if (!props.open || !props.sessionId) {
-      return;
-    }
+    if (!props.open || !props.sessionId) return;
 
     const controller = new AbortController();
     let cancelled = false;
@@ -307,11 +441,30 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   const canImage = userBridgeFeatureEnabled(selectedBridge, 'image');
   const canFile = userBridgeFeatureEnabled(selectedBridge, 'file');
   const canUpload = canImage || canFile;
+  const canMention = userBridgeFeatureEnabled(selectedBridge, 'mentions')
+    && Boolean(selectedBridge?.features?.endpoints?.members);
+  const canNativeEmoji = userBridgeFeatureEnabled(selectedBridge, 'emojis')
+    && Boolean(selectedBridge?.features?.endpoints?.emojis)
+    && Boolean(selectedBridge?.features?.endpoints?.media);
+  const canRichText = userBridgeFeatureEnabled(selectedBridge, 'richText');
+  const canPostTitle = userBridgeFeatureEnabled(selectedBridge, 'postTitle');
+  const canInlineImages = userBridgeFeatureEnabled(selectedBridge, 'inlineImages');
+  const richEditor = canMention || canRichText || canInlineImages;
   const limits = attachmentLimits(selectedBridge?.features);
 
   useEffect(() => {
+    memberRequestSeqRef.current += 1;
+    memberRequestAbortRef.current?.abort();
+    memberRequestAbortRef.current = null;
     clearAttachments();
     setAttachmentError(null);
+    setActivePanel(null);
+    setNativeEmojiLoaded(false);
+    setEmojiItems(FALLBACK_EMOJIS);
+    setEmojiGroups([]);
+    setLegacyEmojis([]);
+    if (richEditorRef.current) richEditorRef.current.replaceChildren();
+    setText('');
   }, [selectedBridge?.pluginId, clearAttachments]);
   useEffect(() => {
     if (props.replyTo && selectedBridge && !userBridgeFeatureEnabled(selectedBridge, 'quote')) {
@@ -320,7 +473,8 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   }, [selectedBridge, props.replyTo, props.onReplyTargetChange]);
 
   const sessionContext = status?.sessionContext;
-  const showMentionToggle = shouldShowMentionToggle(sessionContext);
+  const showMentionToggle = shouldShowMentionToggle(sessionContext) && !canMention;
+  const showMentionShortcut = shouldShowMentionToggle(sessionContext) && canMention;
 
   const scheduleBoundedRefresh = useCallback((epoch: number) => {
     clearRefreshTimers();
@@ -333,6 +487,47 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       timersRef.current.add(timer);
     }
   }, [clearRefreshTimers, refreshDelays]);
+
+  const readCurrentDocument = useCallback((): ComposerDocument => {
+    if (richEditor && richEditorRef.current) return readComposerDocument(richEditorRef.current);
+    return emptyDocument(text, legacyEmojis);
+  }, [richEditor, text, legacyEmojis]);
+
+  const syncRichEditor = useCallback(() => {
+    const editor = richEditorRef.current;
+    if (!editor) return;
+    const documentValue = readComposerDocument(editor);
+    setText(documentValue.text);
+    savedRangeRef.current = captureComposerSelection(editor);
+    if (canMention) {
+      const trigger = mentionTriggerAtCursor(editor);
+      if (trigger) {
+        savedRangeRef.current = trigger.range;
+        setActivePanel('mention');
+        setMentionQuery(trigger.query);
+        setMentionActiveIndex(0);
+      } else {
+        setActivePanel(current => current === 'mention' ? null : current);
+      }
+    }
+  }, [canMention]);
+
+  const insertLegacyText = useCallback((value: string) => {
+    const input = composerRef.current;
+    if (!input) {
+      setText(current => current + value);
+      return;
+    }
+    const start = input.selectionStart ?? input.value.length;
+    const end = input.selectionEnd ?? start;
+    const next = `${input.value.slice(0, start)}${value}${input.value.slice(end)}`.slice(0, MAX_COMPOSER_TEXT_LENGTH);
+    setText(next);
+    requestAnimationFrame(() => {
+      input.focus();
+      const caret = Math.min(start + value.length, next.length);
+      input.setSelectionRange(caret, caret);
+    });
+  }, []);
 
   const addAttachments = useCallback((files: readonly File[], expectedKind?: 'image' | 'file'): void => {
     if (files.length === 0 || sendingRef.current) return;
@@ -347,11 +542,6 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       setAttachmentError('附件总大小不能超过 25 MiB，请减少或压缩后重试');
       return;
     }
-    // The dedicated pickers state their intent: the image picker only accepts
-    // images, while the file picker sends everything as kind:"file" — the
-    // protocol allows a file attachment to carry an image/* MIME, so a
-    // file-only bridge can still receive a PNG chosen via 选文件. Drag/drop
-    // and paste fall back to MIME-based classification.
     const classifyKind = (file: File): 'image' | 'file' => {
       if (expectedKind === 'image') return 'image';
       if (expectedKind === 'file') return 'file';
@@ -394,14 +584,22 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
         mimeType: file.type || 'application/octet-stream',
         size: file.size,
         previewUrl,
+        ...(kind === 'image' && canInlineImages ? { inlineId: makeInlineId(attachmentSeqRef.current) } : {}),
       };
     });
     const next = [...current, ...additions];
     attachmentsRef.current = next;
     setAttachments(next);
     setAttachmentError(null);
-    composerRef.current?.focus();
-  }, [canFile, canImage, limits.maxAttachments, limits.maxFileBytes, limits.maxImageBytes]);
+    if (canInlineImages && richEditorRef.current) {
+      for (const attachment of additions) {
+        if (attachment.inlineId) insertInlineImageAnchor(richEditorRef.current, attachment.inlineId);
+      }
+      syncRichEditor();
+    }
+    if (richEditorRef.current) richEditorRef.current.focus();
+    else composerRef.current?.focus();
+  }, [canFile, canImage, canInlineImages, limits.maxAttachments, limits.maxFileBytes, limits.maxImageBytes, syncRichEditor]);
 
   const removeAttachment = useCallback((id: string): void => {
     const current = attachmentsRef.current;
@@ -409,46 +607,253 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     if (removed?.previewUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
       URL.revokeObjectURL(removed.previewUrl);
     }
+    if (removed?.inlineId && richEditorRef.current) {
+      removeInlineImageAnchor(richEditorRef.current, removed.inlineId);
+      syncRichEditor();
+    }
     const next = current.filter(attachment => attachment.id !== id);
     attachmentsRef.current = next;
     setAttachments(next);
     setAttachmentError(null);
-  }, []);
+  }, [syncRichEditor]);
+
+  const loadMembers = useCallback(async (query: string): Promise<UserBridgeMember[] | null> => {
+    if (!selectedBridge || !canMention) return null;
+    const requestSeq = ++memberRequestSeqRef.current;
+    memberRequestAbortRef.current?.abort();
+    const controller = new AbortController();
+    memberRequestAbortRef.current = controller;
+    const isCurrent = () => requestSeq === memberRequestSeqRef.current;
+    setMembersLoading(true);
+    setMembersError(null);
+    try {
+      const response = await fetch('/api/im-user-bridge/members', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...controlCsrfHeaders() },
+        body: JSON.stringify({
+          sessionId: props.sessionId,
+          pluginId: selectedBridge.pluginId,
+          ...(query.trim() ? { q: query.trim() } : {}),
+          limit: 30,
+        }),
+        signal: controller.signal,
+      });
+      const body = await response.json().catch(() => ({})) as Record<string, any>;
+      if (!isCurrent()) return null;
+      if (!response.ok || body.ok !== true || !Array.isArray(body.members)) {
+        throw new Error(typeof body.message === 'string' ? body.message : '成员列表加载失败');
+      }
+      setMembers(body.members as UserBridgeMember[]);
+      setSupportsMentionAll(body.supportsMentionAll === true);
+      setMentionActiveIndex(0);
+      return body.members as UserBridgeMember[];
+    } catch (error) {
+      if (!isCurrent()) return null;
+      setMembers([]);
+      setSupportsMentionAll(false);
+      setMembersError(error instanceof Error ? error.message : '成员列表加载失败');
+      return [];
+    } finally {
+      if (isCurrent()) {
+        setMembersLoading(false);
+        memberRequestAbortRef.current = null;
+      }
+    }
+  }, [canMention, props.sessionId, selectedBridge]);
+
+  const scheduleMemberQuery = useCallback((query: string) => {
+    if (memberQueryTimerRef.current) clearTimeout(memberQueryTimerRef.current);
+    memberQueryTimerRef.current = setTimeout(() => {
+      memberQueryTimerRef.current = null;
+      void loadMembers(query);
+    }, 160);
+  }, [loadMembers]);
+
+  useEffect(() => {
+    if (activePanel === 'mention') scheduleMemberQuery(mentionQuery);
+    return () => {
+      if (memberQueryTimerRef.current) {
+        clearTimeout(memberQueryTimerRef.current);
+        memberQueryTimerRef.current = null;
+      }
+    };
+  }, [activePanel, mentionQuery, scheduleMemberQuery]);
+
+  const openMentionPanel = useCallback((query = '') => {
+    if (!canMention) return;
+    if (richEditorRef.current) {
+      const trigger = mentionTriggerAtCursor(richEditorRef.current);
+      savedRangeRef.current = trigger?.range ?? captureComposerSelection(richEditorRef.current);
+    }
+    setActivePanel('mention');
+    setMentionQuery(query);
+    setMentionActiveIndex(0);
+  }, [canMention]);
+
+  const mentionEntries = useMemo<UserBridgeMember[]>(() => [
+    ...(supportsMentionAll ? [{ id: 'all', name: '所有人', kind: 'user' as const, isAll: true }] : []),
+    ...members,
+  ], [members, supportsMentionAll]);
+
+  const selectMention = useCallback((member: UserBridgeMember) => {
+    if (richEditorRef.current) {
+      insertMentionAtCursor(richEditorRef.current, member, savedRangeRef.current);
+      syncRichEditor();
+    }
+    setActivePanel(null);
+    setMentionQuery('');
+  }, [syncRichEditor]);
+
+  const mentionCurrentBot = useCallback(async () => {
+    const botName = sessionContext?.botName || 'Bot';
+    if (!canMention) {
+      setMentionBot(current => !current);
+      return;
+    }
+    const candidates = await loadMembers(botName);
+    if (candidates === null) return;
+    const bot = candidates.find(member => member.kind === 'bot' && member.name === botName)
+      ?? candidates.find(member => member.kind === 'bot');
+    if (bot) selectMention(bot);
+    else openMentionPanel(botName);
+  }, [canMention, loadMembers, openMentionPanel, selectMention, sessionContext?.botName]);
+
+  const loadNativeEmojis = useCallback(async () => {
+    if (!selectedBridge || !canNativeEmoji || nativeEmojiLoaded) return;
+    setEmojiLoading(true);
+    try {
+      const query = new URLSearchParams({ pluginId: selectedBridge.pluginId, platform });
+      const response = await fetch(`/api/im-user-bridge/emojis?${query.toString()}`, { cache: 'no-store' });
+      const body = await response.json().catch(() => ({})) as Record<string, any>;
+      if (!response.ok || body.ok !== true || !Array.isArray(body.emojis)) throw new Error('emoji_load_failed');
+      const loaded = body.emojis as UserBridgeEmojiDescriptor[];
+      setEmojiItems(loaded.length > 0 ? loaded : FALLBACK_EMOJIS);
+      const groups = Array.isArray(body.groups) ? body.groups as UserBridgeEmojiGroup[] : [];
+      setEmojiGroups(groups);
+      setActiveEmojiGroup(groups[0]?.id ?? 'all');
+      setNativeEmojiLoaded(loaded.length > 0);
+    } catch {
+      setEmojiItems(FALLBACK_EMOJIS);
+      setEmojiGroups([]);
+      setActiveEmojiGroup('all');
+      setNativeEmojiLoaded(false);
+    } finally {
+      setEmojiLoading(false);
+    }
+  }, [canNativeEmoji, nativeEmojiLoaded, platform, selectedBridge]);
+
+  const openEmojiPanel = useCallback(() => {
+    if (richEditorRef.current) savedRangeRef.current = captureComposerSelection(richEditorRef.current);
+    setActivePanel(current => current === 'emoji' ? null : 'emoji');
+    setEmojiQuery('');
+    if (canNativeEmoji) void loadNativeEmojis();
+    else {
+      setEmojiItems(FALLBACK_EMOJIS);
+      setEmojiGroups([]);
+      setActiveEmojiGroup('all');
+    }
+  }, [canNativeEmoji, loadNativeEmojis]);
+
+  const selectEmoji = useCallback((emoji: EmojiPanelItem) => {
+    if (richEditorRef.current) {
+      insertEmojiAtCursor(richEditorRef.current, emoji, savedRangeRef.current);
+      syncRichEditor();
+    } else if (emoji.glyph) {
+      insertLegacyText(emoji.glyph);
+    } else {
+      insertLegacyText(`[${emoji.label}]`);
+      setLegacyEmojis(current => [...current, { key: emoji.key, label: emoji.label }]);
+    }
+    setActivePanel(null);
+  }, [insertLegacyText, syncRichEditor]);
+
+  const emojiMediaUrl = useCallback((emoji: EmojiPanelItem): string => {
+    const query = new URLSearchParams({
+      pluginId: selectedBridge?.pluginId ?? '',
+      platform,
+      key: emoji.iconKey || emoji.key,
+    });
+    return `/api/im-user-bridge/emoji-media?${query.toString()}`;
+  }, [platform, selectedBridge?.pluginId]);
+
+  const applyFormat = useCallback((format: ComposerFormat) => {
+    if (!richEditorRef.current) return;
+    if (format === 'link') {
+      savedRangeRef.current = captureComposerSelection(richEditorRef.current);
+      setLinkHref('');
+      setActivePanel('link');
+      return;
+    }
+    applyComposerFormat(richEditorRef.current, format, { range: captureComposerSelection(richEditorRef.current) });
+    syncRichEditor();
+  }, [syncRichEditor]);
+
+  const submitLink = useCallback(() => {
+    if (!richEditorRef.current || !linkHref.trim()) return;
+    applyComposerFormat(richEditorRef.current, 'link', { href: linkHref, range: savedRangeRef.current });
+    syncRichEditor();
+    setActivePanel(null);
+    setLinkHref('');
+  }, [linkHref, syncRichEditor]);
 
   const handleSend = useCallback(async () => {
     if (sendingRef.current || !selectedBridge) return;
-    const trimmed = text.trim();
+    const documentValue = readCurrentDocument();
+    const trimmed = documentValue.text.trim();
     const outgoingAttachments = attachmentsRef.current;
     if (!trimmed && outgoingAttachments.length === 0) return;
+    if (Array.from(trimmed).length > MAX_COMPOSER_TEXT_LENGTH) {
+      setErrorText(`消息内容超过最大长度限制（${MAX_COMPOSER_TEXT_LENGTH} 字符）`);
+      return;
+    }
 
     const epoch = sendEpochRef.current;
     const replyToMessageId = props.replyTo?.messageId;
-    const attachmentsKey = outgoingAttachments.map(attachment => attachment.id).join(',');
+    const encodedInlineIds = new Set(documentValue.inlineImageIds);
+    const outgoingForSignature = outgoingAttachments.map(attachment => (
+      `${attachment.id}:${attachment.inlineId && encodedInlineIds.has(attachment.inlineId) ? attachment.inlineId : ''}`
+    )).join(',');
+    const hasBotPill = documentValue.mentions.some(mention => (
+      mention.name === (sessionContext?.botName || 'Bot')
+    ));
+    const effectiveMention = canMention
+      ? hasBotPill || Boolean(sessionContext?.requireMention)
+      : showMentionToggle ? mentionBot : Boolean(sessionContext?.requireMention);
+    const editorType: UserBridgeEditorType = expanded && canPostTitle
+      ? 'post'
+      : documentValue.hasFormatting ? 'markdown' : 'simple';
+    const outgoingTitle = expanded && canPostTitle ? title.trim() : '';
+    const outgoingMentions: UserBridgeMention[] = canMention ? documentValue.mentions : [];
+    const outgoingEmojis: UserBridgeEmoji[] = canNativeEmoji ? documentValue.emojis : [];
+    const signature = JSON.stringify({
+      text: trimmed,
+      mentionBot: effectiveMention,
+      attachments: outgoingForSignature,
+      replyToMessageId,
+      editorType,
+      title: outgoingTitle,
+      mentions: outgoingMentions,
+      emojis: outgoingEmojis,
+    });
     sendingRef.current = true;
     setSending(true);
     setErrorText(null);
     setAttachmentError(null);
+    setActivePanel(null);
 
-    const effectiveMention = showMentionToggle ? mentionBot : Boolean(sessionContext?.requireMention);
     const prevPending = pendingRequestRef.current;
     const clientRequestId = (
       prevPending
       && prevPending.sessionId === props.sessionId
       && prevPending.bridgePluginId === selectedBridge.pluginId
-      && prevPending.text === trimmed
-      && prevPending.mentionBot === effectiveMention
-      && prevPending.attachmentsKey === attachmentsKey
-      && prevPending.replyToMessageId === replyToMessageId
+      && prevPending.signature === signature
     )
       ? prevPending.clientRequestId
       : makeClientRequestId();
     pendingRequestRef.current = {
       sessionId: props.sessionId,
       bridgePluginId: selectedBridge.pluginId,
-      text: trimmed,
-      mentionBot: effectiveMention,
-      attachmentsKey,
-      ...(replyToMessageId ? { replyToMessageId } : {}),
+      signature,
       clientRequestId,
     };
 
@@ -463,6 +868,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
           size: attachment.size,
           ...(attachment.width ? { width: attachment.width } : {}),
           ...(attachment.height ? { height: attachment.height } : {}),
+          ...(attachment.inlineId && encodedInlineIds.has(attachment.inlineId) ? { inlineId: attachment.inlineId } : {}),
         })));
       } catch {
         if (sendEpochRef.current === epoch) setAttachmentError('读取附件失败，请重新选择');
@@ -482,6 +888,10 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
           clientRequestId,
           ...(encodedAttachments.length > 0 ? { attachments: encodedAttachments } : {}),
           ...(replyToMessageId ? { replyToMessageId } : {}),
+          ...(editorType !== 'simple' ? { editorType } : {}),
+          ...(outgoingTitle ? { title: outgoingTitle } : {}),
+          ...(outgoingMentions.length > 0 ? { mentions: outgoingMentions } : {}),
+          ...(outgoingEmojis.length > 0 ? { emojis: outgoingEmojis } : {}),
         }),
       });
       if (sendEpochRef.current !== epoch) return;
@@ -506,6 +916,11 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
 
       pendingRequestRef.current = null;
       setText('');
+      setLegacyEmojis([]);
+      setTitle('');
+      setExpanded(false);
+      setFormatOpen(false);
+      if (richEditorRef.current) richEditorRef.current.replaceChildren();
       clearAttachments();
       if (replyToMessageId) props.onReplyTargetChange?.(null);
       const sentAt = typeof body.sentAt === 'number' && Number.isFinite(body.sentAt)
@@ -514,8 +929,9 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       const attachmentSummary = outgoingAttachments
         .map(attachment => `[${attachment.kind === 'image' ? '图片' : '文件'}] ${attachment.name}`)
         .join('\n');
-      const outgoingContent = [trimmed, attachmentSummary].filter(Boolean).join('\n');
-      const displayContent = effectiveMention
+      const readableText = trimmed.replace(/￼[A-Za-z0-9_-]{8,64}￼/g, '[图片]');
+      const outgoingContent = [readableText, attachmentSummary].filter(Boolean).join('\n');
+      const displayContent = effectiveMention && !hasBotPill
         ? `@${sessionContext?.botName || 'Bot'} ${outgoingContent}`
         : outgoingContent;
       props.onMessageSent?.({
@@ -548,23 +964,111 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       }
     }
   }, [
+    canMention,
+    canNativeEmoji,
+    canPostTitle,
     clearAttachments,
+    expanded,
     mentionBot,
     props.onMessageSent,
     props.onReplyTargetChange,
     props.replyTo?.messageId,
     props.sessionId,
+    readCurrentDocument,
     scheduleBoundedRefresh,
     selectedBridge,
     sessionContext?.botName,
     sessionContext?.requireMention,
     showMentionToggle,
-    text,
+    title,
   ]);
 
+  const handleEscape = useCallback((event: {
+    preventDefault: () => void;
+    stopPropagation: () => void;
+  }) => {
+    if (activePanel) {
+      event.preventDefault();
+      event.stopPropagation();
+      setActivePanel(null);
+      if (richEditorRef.current) richEditorRef.current.focus();
+      return;
+    }
+    if (expanded) {
+      event.preventDefault();
+      event.stopPropagation();
+      setExpanded(false);
+      setFormatOpen(false);
+      return;
+    }
+    if (props.replyTo) {
+      event.preventDefault();
+      event.stopPropagation();
+      props.onReplyTargetChange?.(null);
+    }
+  }, [activePanel, expanded, props]);
+
+  const handleMentionKeyboard = useCallback((event: {
+    key: string;
+    preventDefault: () => void;
+    stopPropagation: () => void;
+  }): boolean => {
+    if (activePanel !== 'mention') return false;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      event.stopPropagation();
+      const direction = event.key === 'ArrowDown' ? 1 : -1;
+      setMentionActiveIndex(current => (
+        mentionEntries.length > 0
+          ? (current + direction + mentionEntries.length) % mentionEntries.length
+          : 0
+      ));
+      return true;
+    }
+    if ((event.key === 'Enter' || event.key === 'Tab') && mentionEntries.length > 0) {
+      event.preventDefault();
+      event.stopPropagation();
+      selectMention(mentionEntries[Math.min(mentionActiveIndex, mentionEntries.length - 1)]);
+      return true;
+    }
+    return event.key === 'Enter';
+  }, [activePanel, mentionActiveIndex, mentionEntries, selectMention]);
+
+  const handleEditorKeyDown = useCallback((event: React.KeyboardEvent<HTMLElement>) => {
+    if (event.key === 'Escape') {
+      handleEscape(event);
+      return;
+    }
+    const native = event.nativeEvent as { isComposing?: boolean; keyCode?: number } | undefined;
+    if (composingRef.current || native?.isComposing || native?.keyCode === 229) return;
+    if (handleMentionKeyboard(event)) return;
+    if (
+      (event.key === 'Backspace' || event.key === 'Delete')
+      && richEditorRef.current
+      && deleteAdjacentComposerToken(richEditorRef.current, event.key === 'Backspace' ? 'Backward' : 'Forward')
+    ) {
+      event.preventDefault();
+      syncRichEditor();
+      return;
+    }
+    if (activePanel && event.key === 'Enter') {
+      event.preventDefault();
+      return;
+    }
+    if (event.key !== 'Enter') return;
+    const submit = expanded ? (event.metaKey || event.ctrlKey) : !event.shiftKey;
+    if (!submit) return;
+    event.preventDefault();
+    void handleSend();
+  }, [activePanel, expanded, handleEscape, handleMentionKeyboard, handleSend, syncRichEditor]);
+
   if (!props.open || !props.sessionId) return null;
-  if (!status || !status.available || status.bridges.length === 0) return null;
-  if (sessionContext && sessionContext.supported === false) return null;
+
+  const assistantFallback = assistantEnabled && props.assistantHistory
+    ? <AssistantComposer key={props.sessionId} history={props.assistantHistory} />
+    : null;
+  if (!status || !status.available || status.bridges.length === 0) return assistantFallback;
+  if (sessionContext && sessionContext.supported === false) return assistantFallback;
 
   if (readyBridges.length === 0) {
     const first = status.bridges[0];
@@ -572,7 +1076,8 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     const configHref = typeof first.dashboardRoute === 'string' && first.dashboardRoute.startsWith('#/plugins/')
       ? first.dashboardRoute
       : '#/plugins';
-    return (
+    return <>
+      {assistantFallback}
       <div className="user-bridge-notice" data-testid="user-bridge-notice">
         <span className="user-bridge-notice-text">
           用户身份桥接插件（{pluginLabel}）尚未完成配置或登录，暂无法以真人身份发送消息
@@ -585,227 +1090,404 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
           前往插件配置
         </a>
       </div>
-    );
+    </>;
   }
 
   const activeBridge = selectedBridge!;
   const identityName = activeBridge.user?.name || activeBridge.displayName || activeBridge.pluginId;
   const scopeLabel = targetScopeLabel(sessionContext);
+  const placeholder = `${sessionContext?.scope === 'thread' ? '回复' : '发送给'} ${scopeLabel} · 以 ${identityName}`;
+  const privateView = props.assistantHistory?.view;
+  const showPrivateStatus = Boolean(
+    assistantEnabled
+    && mode === 'bridge'
+    && privateView?.active
+    && ((privateView.active.queued ?? 0) > 0 || privateView.busy || privateView.active.question),
+  );
+  const modeSwitch = assistantEnabled ? (
+    <div className="ub-mode-switch" role="tablist" aria-label="输入模式">
+      <button
+        type="button"
+        role="tab"
+        aria-selected={mode === 'bridge'}
+        className={mode === 'bridge' ? 'is-active' : ''}
+        data-testid="mode-bridge"
+        onClick={() => { setMode('bridge'); setActivePanel(null); }}
+      ><ComposerIcon name="chat" size={14} />发到飞书</button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={mode === 'assistant'}
+        className={mode === 'assistant' ? 'is-active' : ''}
+        data-testid="mode-assistant"
+        onClick={() => { setMode('assistant'); setActivePanel(null); }}
+      ><ComposerIcon name="assistant" size={14} />私下补充 AI</button>
+    </div>
+  ) : null;
+  const hasOutgoingContent = Boolean(text.trim() || attachments.length > 0);
 
   return (
     <div
-      className={`user-bridge-composer${dropActive ? ' is-drop-active' : ''}`}
+      className={`user-bridge-composer ub-native${dropActive ? ' is-drop-active' : ''}${expanded ? ' is-expanded' : ''}`}
       data-testid="user-bridge-composer"
       onKeyDown={event => {
-        if (event.key === 'Escape' && props.replyTo) {
-          event.preventDefault();
-          event.stopPropagation();
-          props.onReplyTargetChange?.(null);
-        }
+        if (event.key === 'Escape') handleEscape(event);
+        else if (
+          composingRef.current
+          || event.nativeEvent.isComposing
+          || event.nativeEvent.keyCode === 229
+        ) return;
+        else if (event.target !== richEditorRef.current) handleMentionKeyboard(event);
       }}
       onDragOver={event => {
-        if (!canUpload || sending) return;
+        if (!canUpload || sending || mode !== 'bridge') return;
         const types = event.dataTransfer?.types;
         if (types && !Array.from(types).includes('Files')) return;
         event.preventDefault();
         if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
         setDropActive(true);
       }}
-      onDragLeave={() => setDropActive(false)}
+      onDragLeave={event => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropActive(false);
+      }}
       onDrop={event => {
-        if (!canUpload || sending) return;
+        if (!canUpload || sending || mode !== 'bridge') return;
         event.preventDefault();
         setDropActive(false);
         addAttachments(Array.from(event.dataTransfer?.files ?? []));
       }}
     >
-      <div className="user-bridge-header">
-        <span className="user-bridge-identity" data-testid="user-bridge-identity">
-          {activeBridge.user?.avatarUrl ? (
-            <img
-              className="user-bridge-avatar"
-              src={activeBridge.user.avatarUrl}
-              alt=""
-              decoding="async"
-              referrerPolicy="no-referrer"
-            />
-          ) : null}
-          <span>以真人身份 {identityName} 发送到{scopeLabel}</span>
-        </span>
-        <span className="user-bridge-controls">
-          {readyBridges.length > 1 ? (
-            <select
-              className="user-bridge-select"
-              aria-label="选择用户身份桥接插件"
-              data-testid="user-bridge-select"
-              value={activeBridge.pluginId}
-              disabled={sending}
-              onChange={event => setSelectedBridgeId(event.currentTarget.value)}
-            >
-              {readyBridges.map(bridge => (
-                <option key={bridge.pluginId} value={bridge.pluginId}>
-                  {bridge.user?.name ? `${bridge.user.name} (${bridge.displayName || bridge.pluginId})` : (bridge.displayName || bridge.pluginId)}
-                </option>
-              ))}
-            </select>
-          ) : null}
-          {showMentionToggle ? (
-            <label className="user-bridge-mention-toggle">
+      <div className="ub-shell">
+        {assistantEnabled && props.assistantHistory ? (
+          <div
+            className="ub-mode-panel"
+            data-testid="assistant-mode-panel"
+            hidden={mode !== 'assistant'}
+          >
+            <AssistantEditor history={props.assistantHistory} embedded />
+            <div className="ub-toolbar ub-assistant-mode-toolbar">{mode === 'assistant' ? modeSwitch : null}</div>
+          </div>
+        ) : null}
+        <div className="ub-mode-panel" data-testid="bridge-mode-panel" hidden={mode === 'assistant'}>
+            {showPrivateStatus && props.assistantHistory ? (
+              <div className="ub-private-status" data-testid="private-queue-strip">
+                <span>{privateView?.busy ? '助手正在回复' : '助手正在处理'} · {privateView?.active?.queued ?? 0} 条待引导</span>
+                <AssistantQueueStrip history={props.assistantHistory} compact />
+              </div>
+            ) : null}
+            {props.replyTo ? (
+              <div className="user-bridge-reply" data-testid="user-bridge-reply">
+                <span className="user-bridge-reply-label">回复 {props.replyTo.senderName}：</span>
+                <span className="user-bridge-reply-summary">{props.replyTo.summary}</span>
+                <button
+                  type="button"
+                  className="user-bridge-reply-clear"
+                  aria-label="取消引用回复"
+                  disabled={sending}
+                  onClick={() => props.onReplyTargetChange?.(null)}
+                >×</button>
+              </div>
+            ) : null}
+            {errorText ? <div className="user-bridge-error" role="alert" data-testid="user-bridge-error">{errorText}</div> : null}
+            {attachmentError ? <div className="user-bridge-error" role="alert" data-testid="user-bridge-attachment-error">{attachmentError}</div> : null}
+            {expanded && canPostTitle ? (
               <input
-                type="checkbox"
-                data-testid="user-bridge-mention-toggle"
-                checked={mentionBot}
+                className="ub-post-title"
+                data-testid="post-title-input"
+                aria-label="添加标题"
+                placeholder="添加标题…"
+                maxLength={256}
+                value={title}
                 disabled={sending}
-                onChange={event => setMentionBot(event.currentTarget.checked)}
+                onChange={event => setTitle(event.currentTarget.value)}
               />
-              <span>@{sessionContext?.botName || 'Bot'}</span>
-            </label>
-          ) : null}
-        </span>
-      </div>
-      {props.replyTo ? (
-        <div className="user-bridge-reply" data-testid="user-bridge-reply">
-          <span className="user-bridge-reply-label">回复 {props.replyTo.senderName}</span>
-          <span className="user-bridge-reply-summary">{props.replyTo.summary}</span>
-          <button
-            type="button"
-            className="user-bridge-reply-clear"
-            aria-label="取消引用回复"
-            disabled={sending}
-            onClick={() => props.onReplyTargetChange?.(null)}
-          >×</button>
-        </div>
-      ) : null}
-      {errorText ? (
-        <div className="user-bridge-error" role="alert" data-testid="user-bridge-error">
-          {errorText}
-        </div>
-      ) : null}
-      {attachmentError ? (
-        <div className="user-bridge-error" role="alert" data-testid="user-bridge-attachment-error">
-          {attachmentError}
-        </div>
-      ) : null}
-      {attachments.length > 0 ? (
-        <div className="user-bridge-attachments" role="group" aria-label="待发送附件">
-          {attachments.map(attachment => (
-            <div className="user-bridge-attachment" key={attachment.id} data-testid="user-bridge-attachment">
-              {attachment.kind === 'image' ? (
-                <img
-                  className="user-bridge-attachment-thumb"
-                  src={attachment.previewUrl}
-                  alt={attachment.name}
-                  onLoad={event => {
-                    const width = event.currentTarget.naturalWidth;
-                    const height = event.currentTarget.naturalHeight;
-                    if (!width || !height || (attachment.width === width && attachment.height === height)) return;
-                    const next = attachmentsRef.current.map(item => item.id === attachment.id ? { ...item, width, height } : item);
-                    attachmentsRef.current = next;
-                    setAttachments(next);
-                  }}
-                />
-              ) : <span className="user-bridge-file-icon" aria-hidden="true">FILE</span>}
-              <span className="user-bridge-attachment-info">
-                <strong title={attachment.name}>{attachment.name}</strong>
-                <small>{formatFileSize(attachment.size) || '0 B'}</small>
-              </span>
-              <button
-                type="button"
-                className="user-bridge-attachment-remove"
-                aria-label={`移除附件 ${attachment.name}`}
+            ) : null}
+            {formatOpen && canRichText ? <FormatToolbar onAction={applyFormat} /> : null}
+            {attachments.length > 0 ? (
+              <div className="user-bridge-attachments" role="group" aria-label="待发送附件">
+                {attachments.map(attachment => (
+                  <div className="user-bridge-attachment" key={attachment.id} data-testid="user-bridge-attachment">
+                    {attachment.kind === 'image' ? (
+                      <img
+                        className="user-bridge-attachment-thumb"
+                        src={attachment.previewUrl}
+                        alt={attachment.name}
+                        onLoad={event => {
+                          const width = event.currentTarget.naturalWidth;
+                          const height = event.currentTarget.naturalHeight;
+                          if (!width || !height || (attachment.width === width && attachment.height === height)) return;
+                          const next = attachmentsRef.current.map(item => item.id === attachment.id ? { ...item, width, height } : item);
+                          attachmentsRef.current = next;
+                          setAttachments(next);
+                        }}
+                      />
+                    ) : <span className="user-bridge-file-icon" aria-hidden="true">FILE</span>}
+                    <span className="user-bridge-attachment-info">
+                      <strong title={attachment.name}>{attachment.name}</strong>
+                      <small>{formatFileSize(attachment.size) || '0 B'}</small>
+                    </span>
+                    <button
+                      type="button"
+                      className="user-bridge-attachment-remove"
+                      aria-label={`移除附件 ${attachment.name}`}
+                      disabled={sending}
+                      onClick={() => removeAttachment(attachment.id)}
+                    >×</button>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+            <input
+              ref={imagePickerRef}
+              type="file"
+              accept="image/*"
+              multiple
+              hidden
+              data-testid="user-bridge-image-picker"
+              onChange={event => {
+                const files = Array.from(event.currentTarget.files ?? []);
+                event.currentTarget.value = '';
+                addAttachments(files, 'image');
+              }}
+            />
+            <input
+              ref={filePickerRef}
+              type="file"
+              multiple
+              hidden
+              data-testid="user-bridge-file-picker"
+              onChange={event => {
+                const files = Array.from(event.currentTarget.files ?? []);
+                event.currentTarget.value = '';
+                addAttachments(files, 'file');
+              }}
+            />
+            {richEditor ? (
+              <div
+                ref={richEditorRef}
+                className="user-bridge-textarea ub-rich-editor"
+                data-testid="user-bridge-input"
+                data-placeholder={placeholder}
+                role="textbox"
+                aria-label={placeholder}
+                aria-multiline="true"
+                contentEditable={!sending}
+                suppressContentEditableWarning
+                onInput={syncRichEditor}
+                onKeyUp={() => {
+                  if (richEditorRef.current) {
+                    const trigger = mentionTriggerAtCursor(richEditorRef.current);
+                    savedRangeRef.current = trigger?.range ?? captureComposerSelection(richEditorRef.current);
+                  }
+                }}
+                onMouseUp={() => {
+                  if (richEditorRef.current) {
+                    const trigger = mentionTriggerAtCursor(richEditorRef.current);
+                    savedRangeRef.current = trigger?.range ?? captureComposerSelection(richEditorRef.current);
+                  }
+                }}
+                onPaste={event => {
+                  if (!canImage || sending) return;
+                  const directFiles = Array.from(event.clipboardData?.files ?? []).filter(file => file.type.toLowerCase().startsWith('image/'));
+                  const files = directFiles.length > 0 ? directFiles : Array.from(event.clipboardData?.items ?? []).flatMap(item => {
+                    if (item.kind !== 'file') return [];
+                    const file = item.getAsFile();
+                    return file && file.type.toLowerCase().startsWith('image/') ? [file] : [];
+                  });
+                  if (files.length > 0) {
+                    event.preventDefault();
+                    addAttachments(files, 'image');
+                  }
+                }}
+                onCompositionStart={() => { composingRef.current = true; }}
+                onCompositionEnd={() => { composingRef.current = false; syncRichEditor(); }}
+                onKeyDown={handleEditorKeyDown}
+              />
+            ) : (
+              <textarea
+                ref={composerRef}
+                className="user-bridge-textarea"
+                data-testid="user-bridge-input"
+                rows={expanded ? 9 : 1}
+                maxLength={MAX_COMPOSER_TEXT_LENGTH}
+                placeholder={placeholder}
+                value={text}
                 disabled={sending}
-                onClick={() => removeAttachment(attachment.id)}
-              >×</button>
+                onChange={event => setText(event.currentTarget.value)}
+                onPaste={event => {
+                  if (!canImage || sending) return;
+                  const directFiles = Array.from(event.clipboardData?.files ?? []).filter(file => file.type.toLowerCase().startsWith('image/'));
+                  const files = directFiles.length > 0 ? directFiles : Array.from(event.clipboardData?.items ?? []).flatMap(item => {
+                    if (item.kind !== 'file') return [];
+                    const file = item.getAsFile();
+                    return file && file.type.toLowerCase().startsWith('image/') ? [file] : [];
+                  });
+                  if (files.length > 0) {
+                    event.preventDefault();
+                    addAttachments(files, 'image');
+                  }
+                }}
+                onCompositionStart={() => { composingRef.current = true; }}
+                onCompositionEnd={() => { composingRef.current = false; }}
+                onKeyDown={handleEditorKeyDown}
+              />
+            )}
+            <div className="ub-toolbar" role="toolbar" aria-label="消息工具栏">
+              <div className="ub-toolbar-left">
+                {mode === 'bridge' ? modeSwitch : null}
+                {readyBridges.length > 1 ? (
+                  <select
+                    className="user-bridge-select"
+                    aria-label="选择用户身份桥接插件"
+                    data-testid="user-bridge-select"
+                    value={activeBridge.pluginId}
+                    disabled={sending}
+                    onChange={event => setSelectedBridgeId(event.currentTarget.value)}
+                  >
+                    {readyBridges.map(bridge => (
+                      <option key={bridge.pluginId} value={bridge.pluginId}>
+                        {bridge.user?.name ? `${bridge.user.name} (${bridge.displayName || bridge.pluginId})` : (bridge.displayName || bridge.pluginId)}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className="ub-identity-token" data-testid="user-bridge-identity" title={`${placeholder}`}>
+                    {activeBridge.user?.avatarUrl ? <img className="user-bridge-avatar" src={activeBridge.user.avatarUrl} alt="" referrerPolicy="no-referrer" /> : null}
+                    <span>{identityName}</span>
+                  </span>
+                )}
+                {readyBridges.length > 1 ? <span className="ub-identity-token" data-testid="user-bridge-identity">{identityName}</span> : null}
+                {showMentionToggle ? (
+                  <label className="user-bridge-mention-toggle ub-mention-chip">
+                    <input
+                      type="checkbox"
+                      data-testid="user-bridge-mention-toggle"
+                      checked={mentionBot}
+                      disabled={sending}
+                      onChange={event => setMentionBot(event.currentTarget.checked)}
+                    />
+                    <span>@{sessionContext?.botName || 'Bot'}</span>
+                  </label>
+                ) : null}
+                {showMentionShortcut ? (
+                  <button
+                    type="button"
+                    className="ub-mention-chip ub-quick-mention"
+                    data-testid="quick-mention-bot"
+                    disabled={sending}
+                    onClick={() => void mentionCurrentBot()}
+                  >@{sessionContext?.botName || 'Bot'}</button>
+                ) : null}
+              </div>
+              <div className="ub-toolbar-actions">
+                {canRichText ? (
+                  <button
+                    type="button"
+                    className={`ub-tool-button ub-aa-button${formatOpen ? ' is-active' : ''}`}
+                    aria-label="富文本格式"
+                    title="富文本格式"
+                    data-testid="toggle-format"
+                    aria-expanded={formatOpen}
+                    disabled={sending}
+                    onMouseDown={event => event.preventDefault()}
+                    onClick={() => setFormatOpen(current => !current)}
+                  >Aa</button>
+                ) : null}
+                <button
+                  type="button"
+                  className={`ub-tool-button${activePanel === 'emoji' ? ' is-active' : ''}`}
+                  aria-label="表情"
+                  title="表情"
+                  data-testid="toggle-emoji"
+                  disabled={sending}
+                  onMouseDown={event => event.preventDefault()}
+                  onClick={openEmojiPanel}
+                ><ComposerIcon name="emoji" /></button>
+                {canMention ? (
+                  <button
+                    type="button"
+                    className={`ub-tool-button${activePanel === 'mention' ? ' is-active' : ''}`}
+                    aria-label="提及成员"
+                    title="提及成员"
+                    data-testid="toggle-mention"
+                    disabled={sending}
+                    onMouseDown={event => event.preventDefault()}
+                    onClick={() => {
+                      if (richEditorRef.current) insertComposerText(richEditorRef.current, '@');
+                      openMentionPanel('');
+                    }}
+                  ><ComposerIcon name="at" /></button>
+                ) : null}
+                {canImage ? (
+                  <button type="button" className="ub-tool-button" aria-label="选择图片" title="图片" disabled={sending} onMouseDown={event => event.preventDefault()} onClick={() => imagePickerRef.current?.click()}>
+                    <ComposerIcon name="image" />
+                  </button>
+                ) : null}
+                {canFile ? (
+                  <button type="button" className="ub-tool-button" aria-label="选择文件" title="文件" disabled={sending} onMouseDown={event => event.preventDefault()} onClick={() => filePickerRef.current?.click()}>
+                    <ComposerIcon name="attachment" />
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className={`ub-tool-button${expanded ? ' is-active' : ''}`}
+                  aria-label={expanded ? '收起编辑区' : '展开编辑区'}
+                  title={expanded ? '收起编辑区 · Esc' : (canPostTitle ? '展开 Post 编辑' : '展开编辑区')}
+                  data-testid="toggle-expanded"
+                  aria-expanded={expanded}
+                  disabled={sending}
+                  onMouseDown={event => event.preventDefault()}
+                  onClick={() => {
+                    setExpanded(current => {
+                      if (!current && canRichText) setFormatOpen(true);
+                      if (current) setFormatOpen(false);
+                      return !current;
+                    });
+                  }}
+                ><ComposerIcon name={expanded ? 'collapse' : 'expand'} /></button>
+                <span className="ub-toolbar-divider" aria-hidden="true" />
+                <button
+                  type="button"
+                  className="ub-send-button"
+                  data-testid="user-bridge-send"
+                  aria-label={sending ? '发送中' : '发送'}
+                  title={expanded ? '发送 · Cmd/Ctrl+Enter' : '发送 · Enter'}
+                  disabled={sending || !hasOutgoingContent}
+                  onClick={() => void handleSend()}
+                >
+                  {sending ? <span className="ub-send-spinner" aria-hidden="true" /> : <ComposerIcon name="send" size={19} />}
+                </button>
+              </div>
             </div>
-          ))}
+            {activePanel === 'mention' ? (
+              <MentionPanel
+                query={mentionQuery}
+                members={members}
+                supportsMentionAll={supportsMentionAll}
+                loading={membersLoading}
+                error={membersError}
+                activeIndex={mentionActiveIndex}
+                onQueryChange={query => { setMentionQuery(query); setMentionActiveIndex(0); }}
+                onActiveIndexChange={setMentionActiveIndex}
+                onSelect={selectMention}
+              />
+            ) : null}
+            {activePanel === 'emoji' ? (
+              <EmojiPanel
+                query={emojiQuery}
+                emojis={emojiItems}
+                groups={emojiGroups}
+                activeGroup={activeEmojiGroup}
+                loading={emojiLoading}
+                native={canNativeEmoji && nativeEmojiLoaded}
+                mediaUrl={emojiMediaUrl}
+                onQueryChange={setEmojiQuery}
+                onActiveGroupChange={setActiveEmojiGroup}
+                onSelect={selectEmoji}
+              />
+            ) : null}
+            {activePanel === 'link' ? <LinkPopover value={linkHref} onChange={setLinkHref} onSubmit={submitLink} /> : null}
         </div>
-      ) : null}
-      {canUpload ? (
-        <div className="user-bridge-attachment-toolbar" role="group" aria-label="添加附件">
-          <input
-            ref={imagePickerRef}
-            type="file"
-            accept="image/*"
-            multiple
-            hidden
-            data-testid="user-bridge-image-picker"
-            onChange={event => {
-              const files = Array.from(event.currentTarget.files ?? []);
-              event.currentTarget.value = '';
-              addAttachments(files, 'image');
-            }}
-          />
-          <input
-            ref={filePickerRef}
-            type="file"
-            multiple
-            hidden
-            data-testid="user-bridge-file-picker"
-            onChange={event => {
-              const files = Array.from(event.currentTarget.files ?? []);
-              event.currentTarget.value = '';
-              addAttachments(files, 'file');
-            }}
-          />
-          {canImage ? (
-            <button type="button" className="user-bridge-attachment-btn" aria-label="选择图片" disabled={sending} onClick={() => imagePickerRef.current?.click()}>
-              <span aria-hidden="true">🖼️</span><span>选图</span>
-            </button>
-          ) : null}
-          {canFile ? (
-            <button type="button" className="user-bridge-attachment-btn" aria-label="选择文件" disabled={sending} onClick={() => filePickerRef.current?.click()}>
-              <span aria-hidden="true">📎</span><span>选文件</span>
-            </button>
-          ) : null}
-          <span className="user-bridge-attachment-hint">可粘贴图片或拖拽附件</span>
-        </div>
-      ) : null}
-      <div className="user-bridge-input-row">
-        <textarea
-          ref={composerRef}
-          className="user-bridge-textarea"
-          data-testid="user-bridge-input"
-          rows={2}
-          maxLength={MAX_COMPOSER_TEXT_LENGTH}
-          placeholder={canUpload ? '输入消息，可粘贴图片或拖拽附件；Enter 发送' : '输入消息，Enter 发送，Shift+Enter 换行'}
-          value={text}
-          disabled={sending}
-          onChange={event => setText(event.currentTarget.value)}
-          onPaste={event => {
-            if (!canImage || sending) return;
-            const directFiles = Array.from(event.clipboardData?.files ?? []).filter(file => file.type.toLowerCase().startsWith('image/'));
-            const files = directFiles.length > 0 ? directFiles : Array.from(event.clipboardData?.items ?? []).flatMap(item => {
-              if (item.kind !== 'file') return [];
-              const file = item.getAsFile();
-              return file && file.type.toLowerCase().startsWith('image/') ? [file] : [];
-            });
-            if (files.length > 0) {
-              event.preventDefault();
-              addAttachments(files, 'image');
-            }
-          }}
-          onCompositionStart={() => { composingRef.current = true; }}
-          onCompositionEnd={() => { composingRef.current = false; }}
-          onKeyDown={event => {
-            if (event.key === 'Enter' && !event.shiftKey) {
-              const native = event.nativeEvent as { isComposing?: boolean; keyCode?: number } | undefined;
-              if (composingRef.current || native?.isComposing || native?.keyCode === 229) {
-                return;
-              }
-              event.preventDefault();
-              void handleSend();
-            }
-          }}
-        />
-        <button
-          type="button"
-          className="user-bridge-send-btn"
-          data-testid="user-bridge-send"
-          disabled={sending || (!text.trim() && attachments.length === 0)}
-          onClick={() => void handleSend()}
-        >
-          {sending ? '发送中…' : '发送'}
-        </button>
       </div>
     </div>
   );
