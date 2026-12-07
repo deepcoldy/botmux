@@ -69,7 +69,7 @@ import { TmuxPipeBackend } from '../../src/adapters/backend/tmux-pipe-backend.js
 import { traexQuestionFlowVisible } from '../../src/utils/traex-question-page.js';
 import { TraexTurnCompletionTracker } from '../../src/services/traex-turn-completion.js';
 import { antigravityBlockingPageTail } from '../../src/utils/antigravity-blocking-page.js';
-import { isNativeReasoningEffort } from '../../src/services/native-reasoning-observation.js';
+import { isNativeReasoningEffort, isNativeReasoningEffortForCli } from '../../src/services/native-reasoning-observation.js';
 import { readNativeReasoningFooter } from '../../src/utils/native-reasoning-footer.js';
 import { readGrokRuntimeObservation } from '../../src/services/grok-runtime-observer.js';
 import { ClaudeEffortObserver } from '../../src/services/claude-effort-observer.js';
@@ -540,6 +540,10 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'contractTerminalStatus') return contractTerminalStatus;
     if (key === 'executionObserverSupported') return executionObserverSupported;
     if (key === 'isNativeReasoningEffort') return isNativeReasoningEffort;
+    // PR #4740 made the shared ACP runtime marker gate CLI-aware; sliced
+    // worker functions lose the module import, so the harness supplies the
+    // real predicate for scopes that do not stub it (atomcode-runtime etc.).
+    if (key === 'isNativeReasoningEffortForCli') return isNativeReasoningEffortForCli;
     if (key === 'readNativeReasoningFooter') return readNativeReasoningFooter;
     if (key === 'readGrokRuntimeObservation') return readGrokRuntimeObservation;
     if (typeof key === 'string' && Object.hasOwn(runtimeReservation, key)) return (runtimeReservation as Record<string, unknown>)[key];
