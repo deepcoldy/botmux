@@ -188,6 +188,27 @@ describe('schedules-helpers pure logic', () => {
     expect(previewNextScheduleRuns('2028-05-15T10:00+08:00', 5, 'Asia/Shanghai', now, scheduleInputHasInstant)).toHaveLength(1);
   });
 
+  it('orders Sunday last in weekly output and computes exact interval preview instants', () => {
+    const base = defaultScheduleBuilderState();
+    // Cron dow 0=Sunday; the builder sorts the Sunday sentinel (0) after Saturday (6).
+    expect(buildExpressionFromVisual({ ...base, mode: 'weekly', time: '10:00', weekdays: [0, 6] }))
+      .toBe('0 10 * * 6,0');
+    expect(parseExpressionToVisual('0 10 * * 6,0')).toMatchObject({ mode: 'weekly', weekdays: [6, 0] });
+
+    const now = Date.parse('2026-12-07T00:00:00.000Z');
+    expect(previewNextScheduleRuns('every 30m', 2, undefined, now)).toEqual([
+      '2026-12-07T00:30:00.000Z',
+      '2026-12-07T01:00:00.000Z',
+    ]);
+    expect(previewNextScheduleRuns('每2小时', 2, 'Asia/Shanghai', now)).toEqual([
+      '2026-12-07T02:00:00.000Z',
+      '2026-12-07T04:00:00.000Z',
+    ]);
+    // Explicit-offset one-shot previews the exact instant in UTC.
+    expect(previewNextScheduleRuns('2028-05-15T10:00+08:00', 5, 'Asia/Shanghai', now, scheduleInputHasInstant))
+      .toEqual(['2028-05-15T02:00:00.000Z']);
+  });
+
   it('summarizes batch operation outcomes accurately', () => {
     expect(summarizeBatchOutcome([
       { kind: 'confirmed' },
@@ -402,6 +423,8 @@ describe('SchedulesPage clone trigger and batch operations', () => {
         lastError: 'Connection refused',
         larkAppId: 'cli_bot_a',
         chatIds: ['oc_shared'],
+        lastRunAt: '2026-12-07T01:00:00.000Z',
+        nextRunAt: '2026-12-08T01:00:00.000Z',
       },
       {
         id: 'task-paused',
@@ -413,6 +436,9 @@ describe('SchedulesPage clone trigger and batch operations', () => {
         lastStatus: 'ok',
         larkAppId: 'cli_bot_b',
         chatIds: ['oc_shared'],
+        // Pausing leaves the last computed plan time in place; it is now stale.
+        lastRunAt: '2026-12-06T18:00:00.000Z',
+        nextRunAt: '2026-12-07T04:00:00.000Z',
       },
     ], 'Asia/Shanghai');
   });
@@ -432,6 +458,16 @@ describe('SchedulesPage clone trigger and batch operations', () => {
     // Prompt summary & inline error banner visible on row card
     expect(root.findAllByProps({ className: 'schedule-row-prompt' }).some(p => textOf(p).includes('Check pipeline status'))).toBe(true);
     expect(root.findByProps({ className: 'schedule-row-error' })).toBeDefined();
+
+    // A paused row keeps a stale planned nextRunAt (the scheduler does not
+    // advance it while disabled); it must fall back to the absolute time and
+    // never show the relative "overdue" label. The helper-level overdue
+    // wording is positively pinned in the pure-logic test above.
+    const pausedRow = root.findAllByType('li').find(li => textOf(li).includes('Paused Job'))!;
+    const pausedText = textOf(pausedRow);
+    expect(pausedText).not.toContain('已超时');
+    expect(pausedText).not.toContain('overdue');
+    expect(pausedText).toContain('2026');
 
     // Select both rows via row checkboxes
     const checkboxes = root.findAllByProps({ className: 'schedule-row-select' }).map(l => l.findByType('input'));

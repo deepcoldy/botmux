@@ -1262,7 +1262,12 @@ function ScheduleRowCard(props: {
   const hasError = s.lastStatus === 'error';
   const nextFull = fmtScheduleDate(s.nextRunAt, scheduleTimeZone);
   const lastFull = fmtScheduleDate(s.lastRunAt, scheduleTimeZone);
-  const nextRel = formatScheduleRelativeTime(s.nextRunAt, Date.now(), locale, 'future');
+  // Pausing keeps the task's last computed nextRunAt (the scheduler does not
+  // advance it while disabled), so a stale past timestamp on a paused row must
+  // not be labelled "overdue"; show the absolute planned time instead.
+  const nextRel = s.enabled
+    ? formatScheduleRelativeTime(s.nextRunAt, Date.now(), locale, 'future')
+    : nextFull;
   const lastRel = formatScheduleRelativeTime(s.lastRunAt, Date.now(), locale, 'past');
   const calendarLabel = s.calendar
     ? scheduleCalendarLabel(s.calendar, s.calendarCheck?.displayNames ?? s.lastCalendarCheck?.displayNames, locale)
