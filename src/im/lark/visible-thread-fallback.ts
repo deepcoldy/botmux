@@ -66,11 +66,21 @@ export function seedVisibleThreadMessagesFromSession(
   }
   if (session.replyTargets) {
     // The map KEY is the inbound turn's message_id — a bot-visible message in
-    // the thread that opened the turn. Thread-scope entries carry no root
-    // (routing is the session root); chat-scope topic-alias entries carry
-    // their own rootMessageId. Rootless chat-scope entries are plain
-    // top-level turns and must not seed a thread anchor.
+    // the thread that opened the turn. Two attribution rules:
+    //  - Cross-chat follow turns (crossChatOrigin) arrived from the FOLLOWED
+    //    group's thread: the key belongs to followedRootMessageId, never to
+    //    this source session's root. Attaching it to session.rootMessageId
+    //    would redirect a source-root fallback into another group.
+    //  - Ordinary entries: chat-scope topic aliases carry their own
+    //    rootMessageId; thread-scope entries route off the session root.
+    //    Rootless chat-scope entries are plain top-level turns and must not
+    //    seed a thread anchor.
     for (const [turnMessageId, entry] of Object.entries(session.replyTargets)) {
+      const followedRootId = entry?.crossChatOrigin?.followedRootMessageId;
+      if (followedRootId) {
+        rememberVisibleThreadMessage(larkAppId, followedRootId, turnMessageId);
+        continue;
+      }
       const rootId = entry?.rootMessageId ?? (isThreadScope ? session.rootMessageId : undefined);
       if (!rootId) continue;
       rememberVisibleThreadMessage(larkAppId, rootId, turnMessageId);

@@ -526,6 +526,21 @@ export async function replyMessage(
         `[lark] Reply target ${messageId} is invisible to bot (${LARK_CODE_MESSAGE_INVISIBLE}); `
         + `retrying in-thread reply via visible thread message ${fallbackId}`,
       );
+      // Unconditional same-thread proof for the remembered anchor. The map is
+      // rebuilt from event/session data and a stale or cross-chat entry must
+      // never redirect a reply into another thread/group: legacy policy has no
+      // pre-send guard, so verify the fallback's own root here for every
+      // policy and fail closed on any mismatch or unreadable state.
+      const fallbackDetail = await topicLookup.lookup(larkAppId, fallbackId);
+      const fallbackItem = (fallbackDetail?.items ?? []).find(
+        (item: { message_id?: string }) => item.message_id === fallbackId,
+      ) as { deleted?: boolean; root_id?: string } | undefined;
+      if (!fallbackItem || fallbackItem.deleted === true || fallbackItem.root_id !== messageId) {
+        throw new TopicSendError(
+          'TOPIC_SEND_CHECK_FAILED',
+          `回退消息 ${fallbackId} 不属于原话题 ${messageId} 或状态无法确认，停止发送；不要改发其他位置。`,
+        );
+      }
       await assertMessageWriteAllowed(larkAppId, fallbackId, topicLookup.lookup);
       effectiveTargetId = fallbackId;
       let retryRes: any;
