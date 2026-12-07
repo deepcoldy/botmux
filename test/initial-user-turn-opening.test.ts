@@ -795,6 +795,81 @@ describe('empty-started session — first real business turn must use the new-to
     expect(opts?.codexAppSteerable).toBeUndefined();
   });
 
+  it('live worker: bot-to-bot serial switch OFF admits a plain foreign-bot message as steerable via production wiring', async () => {
+    const anchor = 'om_b2b_off_steer_root';
+    registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId: 'codex-app',
+      botToBotSerialInput: false,
+      allowedUsers: [OWNER],
+      oncallChats: [{ chatId: CHAT, workingDir: '/tmp' }],
+    }).resolvedAllowedUsers = [OWNER];
+    expect(getBot(APP).config.botToBotSerialInput).toBe(false);
+    seedEmptyStarted(anchor, { cliId: 'codex-app' });
+
+    await handleThreadReply(
+      makeEventData('om_b2b_off_steer_msg', '普通跨 Bot 协作消息，没有 steer 指令', anchor, { senderType: 'bot' }),
+      makeCtx(anchor, 'om_b2b_off_steer_msg'),
+    );
+
+    // The daemon reads the per-bot tri-state (false) and passes
+    // allowForeignBotSteer through the REAL call site; the test never injects
+    // the flag. Forcing the call-site argument to false must bite this case.
+    const opts = mocks.sendWorkerInput.mock.calls[0]?.[3];
+    expect(opts?.codexAppSteerable).toBe(true);
+  });
+
+  it('live worker: per-group serial ON blocks the relaxed foreign-bot steer even when the bot-to-bot switch is OFF', async () => {
+    const anchor = 'om_group_serial_b2b_off_root';
+    registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId: 'codex-app',
+      botToBotSerialInput: false,
+      groupSerialInput: { [CHAT]: true },
+      allowedUsers: [OWNER],
+      oncallChats: [{ chatId: CHAT, workingDir: '/tmp' }],
+    }).resolvedAllowedUsers = [OWNER];
+    expect(getBot(APP).config.groupSerialInput?.[CHAT]).toBe(true);
+    seedEmptyStarted(anchor, { cliId: 'codex-app' });
+
+    await handleThreadReply(
+      makeEventData('om_group_serial_b2b_off_msg', '群串行开启时的普通跨 Bot 消息', anchor, { senderType: 'bot' }),
+      makeCtx(anchor, 'om_group_serial_b2b_off_msg'),
+    );
+
+    // The group FIFO rule overrides the relaxed bot-to-bot lane: the steer
+    // authorization must not reach the Codex App runner.
+    const opts = mocks.sendWorkerInput.mock.calls[0]?.[3];
+    expect(opts?.codexAppSteerable).toBeUndefined();
+  });
+
+  it('live worker: per-group serial ON keeps an explicit steer foreign-bot message out of the steer lane', async () => {
+    const anchor = 'om_group_serial_steer_root';
+    registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId: 'codex-app',
+      groupSerialInput: { [CHAT]: true },
+      allowedUsers: [OWNER],
+      oncallChats: [{ chatId: CHAT, workingDir: '/tmp' }],
+    }).resolvedAllowedUsers = [OWNER];
+    seedEmptyStarted(anchor, { cliId: 'codex-app' });
+
+    await handleThreadReply(
+      makeEventData('om_group_serial_steer_msg', '@steer\n群串行开启时显式插队也应排队', anchor, { senderType: 'bot' }),
+      makeCtx(anchor, 'om_group_serial_steer_msg'),
+    );
+
+    const opts = mocks.sendWorkerInput.mock.calls[0]?.[3];
+    expect(opts?.codexAppSteerable).toBeUndefined();
+    // The directive is still parsed and stripped even though the queue wins.
+    const payload = liveInputs()[0]!;
+    expect(payload.content).toContain('群串行开启时显式插队也应排队');
+    expect(payload.content).not.toContain('@steer');
+  });
+
   it('worker-null refork: a plain human Codex App opening carries the frozen steerable flag on the fork payload (R4-B1)', async () => {
     const anchor = 'om_steer_cold_root';
     registerBot({

@@ -34092,7 +34092,14 @@ async function handleThreadReplyAdmittedInner(
       && !ctx.completionProposalContinuation
       && !ctx.messageListener
       && !dsPre.session.vcMeetingReceiver
-      && !ctx.vcMeetingImTurnOrigin;
+      && !ctx.vcMeetingImTurnOrigin
+      // The per-group serial rule is an operator-chosen FIFO for EVERY caller
+      // in the chat (humans included), so it also closes the durable steer lane:
+      // a steer cut-in (explicit @steer or the relaxed bot-to-bot lane when the
+      // global/per-bot switch is off) must not bypass groupSerialInput. This
+      // matches the PTY/TUI composition isSerialGroupInput ||
+      // foreignBotInputWaitsForActiveTurn in shouldQueueAfterActiveTurn.
+      && !isSerialGroupInput(dsPre, threadTrustedCaller);
     const disposition = durablePrimaryExistingTurnDisposition({
       session: dsPre.session,
       worker: dsPre.worker,
@@ -34542,7 +34549,12 @@ async function handleThreadReplyAdmittedInner(
   // must FREEZE this into its opening payload — forkReservedInitialSession is
   // shared by bot-added / scheduler / system bootstrap and only COPIES an
   // explicit upstream true, never defaults it.
-  const codexAppSteerable = computeCodexAppSteerable({
+  // The per-group serial rule overrides every steer lane for this chat: when
+  // groupSerialInput is on, even a plain human or an explicit @steer must wait
+  // behind the active turn (same composition as the PTY/TUI queue gate). An
+  // auto-create path with no existing session has no active turn to cut into.
+  const groupSerialBlocksCodexSteer = !ds || isSerialGroupInput(ds, threadTrustedCaller);
+  const codexAppSteerable = !groupSerialBlocksCodexSteer && computeCodexAppSteerable({
     // Positive real-human gate (R7-B1 fail-closed): senderType must be 'user'.
     // isForeignBot already folds in the isKnownPeerBot cross-ref fallback.
     humanSender: parsed.senderType === 'user',
