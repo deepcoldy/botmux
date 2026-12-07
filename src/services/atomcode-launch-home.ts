@@ -3,6 +3,10 @@ import { resolveLocalSandboxMode } from '../adapters/backend/sandbox.js';
 import { botHomePath, shouldRedirectCliData } from '../adapters/cli/read-isolation.js';
 import { assistantUserHome, isValidAssistantOpenId, type NextForkLaunchFacts } from '../core/assistant-mode.js';
 import type { DaemonSession } from '../core/types.js';
+export {
+  buildUntrustedChainForIsolatedDir,
+  isSafeUntrustedDirChain,
+} from './isolated-dir-chain.js';
 
 type MojoSandboxConfig = { cloud?: boolean; localDaemon?: boolean; wrapperCli?: string };
 
@@ -99,9 +103,13 @@ export function isolatedAtomcodeHomeForSession(input: {
     envSandbox: input.envSandbox,
   })) return undefined;
 
-  const botHome = botHomePath(dirname(resolve(input.sessionDataDir!)), input.larkAppId);
-  const isolationHome = assistantOwner
-    ? assistantUserHome(botHome, assistantOwner)
-    : botHome;
-  return join(isolationHome, 'atomcode');
+  try {
+    const botHome = botHomePath(dirname(resolve(input.sessionDataDir!)), input.larkAppId);
+    const isolationHome = assistantOwner
+      ? assistantUserHome(botHome, assistantOwner)
+      : botHome;
+    return join(isolationHome, 'atomcode');
+  } catch {
+    return undefined;
+  }
 }
