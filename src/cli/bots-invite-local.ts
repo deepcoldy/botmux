@@ -121,6 +121,15 @@ export interface ResolvedInviteRefs {
   targets: InviteTarget[];
   ambiguous: Array<{ ref: string; candidates: InviteTarget[] }>;
   invalid: string[];
+  /**
+   * Trimmed display names that map to MORE THAN ONE distinct app in the merged
+   * roster (after excludedAppIds). A live member row carrying such a name can
+   * never be treated as positive presence evidence for one specific target, so
+   * the pre-write name idempotency skip must not use it. Computed over the full
+   * candidate universe, not just the invoked refs: an explicit appId ref still
+   * carries its shared display name.
+   */
+  ambiguousNames: string[];
 }
 
 export interface InviteRosters {
@@ -160,7 +169,22 @@ export function resolveInviteBotRefs(refs: readonly string[], rosters: InviteRos
   const cliIdOf = new Map<string, string>();
   for (const c of rosters.localConfigs) if (c.cliId) cliIdOf.set(c.larkAppId, c.cliId);
 
-  const out: ResolvedInviteRefs = { targets: [], ambiguous: [], invalid: [] };
+  // Names shared by distinct apps across the WHOLE merged roster (duplicate
+  // candidate rows for one app collapse via the appId set).
+  const nameAppIds = new Map<string, Set<string>>();
+  for (const c of candidates) {
+    const name = c.botName.trim();
+    if (!name) continue;
+    const apps = nameAppIds.get(name) ?? new Set<string>();
+    apps.add(c.larkAppId);
+    nameAppIds.set(name, apps);
+  }
+  const ambiguousNames = [...nameAppIds.entries()]
+    .filter(([, apps]) => apps.size > 1)
+    .map(([name]) => name)
+    .sort();
+
+  const out: ResolvedInviteRefs = { targets: [], ambiguous: [], invalid: [], ambiguousNames };
   const seen = new Set<string>();
   for (const raw of refs) {
     const ref = raw.trim();
@@ -199,36 +223,34 @@ export interface LocalInviteDeps {
   botAppIdsInChat(proxyAppId: string, chatId: string): Promise<Set<string>>;
   addBots(proxyAppId: string, chatId: string, appIds: string[]): Promise<Array<{ id: string; ok: boolean; error?: string }>>;
   warn?(message: string): void;
-  /** Post-write membership read for ACK verification. Feishu can answer code 0
-   *  with empty invalid lists while the bot never joined (see getChatBotCount
-   *  in services/groups-store). When omitted, no read-back reconciliation runs
-   *  (pure unit convenience); the production CLI always supplies it. `reliable`
-   *  is false when the member discovery degraded to a partial list (members/bots
-   *  unavailable/failed): absence must then NOT be used as negative evidence. */
-  readBackPresent?(proxyAppId: string, chatId: string): Promise<ReadBackPresence>;
-  /** Delay between read-back attempts so brief membership visibility lag is not
-   *  reported as a definite failure. Tests inject an immediate resolve. */
+  /** Reliable bot count of the chat (`chat.get` bot_count), used for count-based
+   *  post-add shortfall detection — the same signal create-group uses. Undefined
+   *  when the lookup fails. */
+  readBackBotCount?(proxyAppId: string, chatId: string): Promise<number | undefined>;
+  /** Reliable pre-write member rows for idempotent name-based already-skip of
+   *  pure remote bots (the appId pre-read cannot see their empty-appId rows). */
+  readExistingMembers?(proxyAppId: string, chatId: string): Promise<{ rows: ReadBackMember[]; reliable: boolean }>;
+  /** Delay between count reads for visibility lag (tests inject immediate). */
   readBackDelay?(ms: number): Promise<void>;
 }
 
-/** One membership row as needed by post-add reconciliation. */
+/** One membership row used by the pre-write idempotent name skip. */
 export interface ReadBackMember {
   /** Bound botmux app id; empty/undefined for pure remote bots the observer
    *  cannot bind to a local/roster app. */
   larkAppId?: string;
   /** Observer-scoped display name from the member list. */
   displayName?: string;
-  /** Observer-scoped member handle (the `/members/bots` `bot_id`, an open_id
-   *  in the observer app's namespace). Stable across pre/post reads and used to
-   *  diff newly joined rows from pre-existing members. */
-  openId?: string;
 }
 
-/** Result of a post-add membership read. `reliable:false` means the rows are a
- *  known-partial degraded discovery result and cannot prove a target absent. */
-export interface ReadBackPresence {
-  rows: ReadBackMember[];
-  reliable: boolean;
+/** Count-based post-add verification result (create-group style). */
+export interface InviteCountReadback {
+  beforeCount: number;
+  afterCount: number;
+  /** ACK-accepted new targets expected to increase the bot count. */
+  expectedDelta: number;
+  actualDelta: number;
+  shortfall: number;
 }
 
 export type LocalInviteResult =
@@ -239,99 +261,81 @@ export type LocalInviteResult =
       added: InviteTarget[];
       already: InviteTarget[];
       failed: Array<{ target: InviteTarget; error: string }>;
+      readback?: InviteCountReadback;
     };
 
 /** Feishu's chatMembers.create rejects id lists above ~5 (see group-creator). */
 export const LOCAL_INVITE_BATCH_SIZE = 5;
 
-/** Delay between the two post-add membership reads, to ride out brief member
- *  visibility lag before declaring a definite shortfall. */
+/** Delay between the two post-add count reads, to ride out brief visibility lag. */
 export const LOCAL_INVITE_READBACK_DELAY_MS = 1_200;
 
-/** How one ACK-ok target is evidenced by the pre/post membership read-backs. */
-export type InviteJoinVerdict =
-  | { status: 'confirmed-app' }
-  | { status: 'confirmed-name' }
-  | { status: 'unconfirmed' };
-
-function readBackRowKey(r: ReadBackMember): string {
-  if (r.openId) return `open:${r.openId}`;
-  return `row:${r.larkAppId ?? ''}|${(r.displayName ?? '').trim()}`;
+/**
+ * Count-based shortfall reconciliation. Feishu can ACK code 0 with empty
+ * invalid lists while bots never join (the documented getChatBotCount quirk);
+ * the reliable `bot_count` delta catches the definite shortfall without fragile
+ * per-target name/appId attribution. Returns null when a count is unavailable
+ * or the observed delta covers the ACK-accepted new targets.
+ */
+export function reconcileInviteCount(input: {
+  beforeCount?: number;
+  afterCount?: number;
+  ackedNewCount: number;
+}): InviteCountReadback | null {
+  const { beforeCount, afterCount, ackedNewCount } = input;
+  if (beforeCount === undefined || afterCount === undefined) return null;
+  const actualDelta = afterCount - beforeCount;
+  if (actualDelta >= ackedNewCount) return null;
+  return {
+    beforeCount,
+    afterCount,
+    expectedDelta: ackedNewCount,
+    actualDelta,
+    shortfall: ackedNewCount - actualDelta,
+  };
 }
 
 /**
- * Reconcile ACK-ok invite targets against PRE-write and POST-write member
- * snapshots with fail-closed identity rules. A post row only evidences a NEW
- * join when it was absent from the pre snapshot (matched by observer-scoped
- * openId); a same-named row that already existed before the invite must not
- * confirm a target whose add did not actually land.
- *
- * Identity rules:
- *  - a post row carrying the target's appId is authoritative `confirmed-app`;
- *  - name evidence requires a NEW post row whose display name equals the
- *    target's botName and which is not bound to a different non-empty appId;
- *    when multiple targets share that name, the row cannot be attributed to a
- *    specific app without an appId/openId binding, so the whole shared-name
- *    group stays `unconfirmed` (never assigned by target order);
- *  - anything else is `unconfirmed` (caller reports it, never guesses by order).
- * The retry decision and final settlement in {@link runLocalInvite} both use
- * this function so the two cannot diverge.
+ * Positive pre-write presence evidence for idempotent skip of pure remote bots
+ * that the appId-based pre-read cannot see (their member rows carry no appId).
+ * A name match is accepted only when ALL of these hold:
+ *  - the target's name is unique among the invoked targets (a shared-name group
+ *    cannot be mapped to one target);
+ *  - the name is not shared by several apps in the FULL merged roster
+ *    (`ambiguousNames`, e.g. an explicit appId ref whose display name collides
+ *    with another roster app that may own the unbound live row);
+ *  - a member row has the exact trimmed name and is either unbound or bound to
+ *    this same appId (a row explicitly bound to a different app is not evidence).
  */
-export function reconcileInviteJoinEvidence(
+export function findNameAlreadyPresent(
   targets: readonly InviteTarget[],
-  preRows: readonly ReadBackMember[],
-  postRows: readonly ReadBackMember[],
-): Map<string, InviteJoinVerdict> {
-  const verdicts = new Map<string, InviteJoinVerdict>();
-  const preKeys = new Set(preRows.map(readBackRowKey));
-  const newRowIdx = new Set<number>();
-  postRows.forEach((r, idx) => {
-    if (!preKeys.has(readBackRowKey(r))) newRowIdx.add(idx);
-  });
-
-  // Authoritative appId evidence in the post snapshot.
-  for (const t of targets) {
-    if (postRows.some(r => !!r.larkAppId && r.larkAppId === t.larkAppId)) {
-      verdicts.set(t.larkAppId, { status: 'confirmed-app' });
-    }
-  }
-
-  // Count same-name groups among targets still needing name evidence. When two
-  // or more targets share a display name, a name-only row has no appId/openId
-  // binding to a specific target (the row may belong to the LATER target);
-  // attributing it by target order would guess ownership and can report the
-  // wrong app as added. Such groups stay unconfirmed (fail-closed); only a
-  // UNIQUE-name target can be confirmed from a new eligible name row.
+  members: readonly ReadBackMember[],
+  ambiguousNames: ReadonlySet<string> = new Set(),
+): Set<string> {
+  const present = new Set<string>();
   const nameCounts = new Map<string, number>();
   for (const t of targets) {
-    if (verdicts.has(t.larkAppId)) continue;
     const name = t.botName.trim();
     if (name) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
   }
-
   for (const t of targets) {
-    if (verdicts.has(t.larkAppId)) continue;
     const name = t.botName.trim();
-    if (!name) {
-      verdicts.set(t.larkAppId, { status: 'unconfirmed' });
-      continue;
-    }
-    if ((nameCounts.get(name) ?? 0) > 1) {
-      verdicts.set(t.larkAppId, { status: 'unconfirmed' });
-      continue;
-    }
-    const hasNewNameEvidence = postRows.some((r, idx) =>
-      newRowIdx.has(idx)
-      && (r.displayName ?? '').trim() === name
-      // A row explicitly bound to another app is evidence for that other bot.
-      && (!r.larkAppId || r.larkAppId === t.larkAppId));
-    verdicts.set(t.larkAppId, hasNewNameEvidence ? { status: 'confirmed-name' } : { status: 'unconfirmed' });
+    if (!name || (nameCounts.get(name) ?? 0) > 1 || ambiguousNames.has(name)) continue;
+    const hit = members.some(m => (m.displayName ?? '').trim() === name
+      && (!m.larkAppId || m.larkAppId === t.larkAppId));
+    if (hit) present.add(t.larkAppId);
   }
-  return verdicts;
+  return present;
 }
 
 export async function runLocalInvite(
-  input: { proxyAppId: string; chatId: string; targets: readonly InviteTarget[] },
+  input: {
+    proxyAppId: string;
+    chatId: string;
+    targets: readonly InviteTarget[];
+    /** Display names shared by multiple apps in the full roster; name-skip disabled for them. */
+    ambiguousNames?: ReadonlySet<string>;
+  },
   deps: LocalInviteDeps,
 ): Promise<LocalInviteResult> {
   const { proxyAppId, chatId } = input;
@@ -347,25 +351,38 @@ export async function runLocalInvite(
     deps.warn?.(`读取群内 bot 列表失败，「已在群内」判断降级为由飞书加成员接口兜底：${err instanceof Error ? err.message : String(err)}`);
   }
 
+  // Idempotent skip for pure remote bots: the appId pre-read only sees rows
+  // bound to a local appId; a reliable member snapshot with unique display-name
+  // evidence lets us skip bots already in the chat (e.g. duplicate re-runs).
+  let nameAlready = new Set<string>();
+  if (deps.readExistingMembers) {
+    try {
+      const snap = await deps.readExistingMembers(proxyAppId, chatId);
+      if (snap.reliable) nameAlready = findNameAlreadyPresent(input.targets, snap.rows, input.ambiguousNames);
+    } catch (err) {
+      deps.warn?.(`读取群成员快照失败，远端 bot 的幂等跳过降级：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   const already: InviteTarget[] = [];
   const toAdd: InviteTarget[] = [];
   for (const t of input.targets) {
-    if (t.larkAppId === proxyAppId || present.has(t.larkAppId)) already.push(t);
-    else toAdd.push(t);
+    if (t.larkAppId === proxyAppId || present.has(t.larkAppId) || nameAlready.has(t.larkAppId)) {
+      already.push(t);
+    } else {
+      toAdd.push(t);
+    }
   }
 
   const byId = new Map(toAdd.map(t => [t.larkAppId, t]));
   const results = new Map<string, { ok: boolean; error?: string }>();
-  // Baseline membership snapshot BEFORE any write; post-read evidence must be a
-  // NEW row, otherwise a same-named member that was already in the chat could
-  // falsely confirm an add that never landed.
-  let prePresence: ReadBackPresence | null = null;
-  if (deps.readBackPresent && toAdd.length > 0) {
+  // Baseline reliable bot count before writes (count-based shortfall check).
+  let beforeCount: number | undefined;
+  if (deps.readBackBotCount && toAdd.length > 0) {
     try {
-      prePresence = await deps.readBackPresent(proxyAppId, chatId);
-    } catch (err) {
-      deps.warn?.(`写前成员快照失败，回读将无法区分既有同名成员：${err instanceof Error ? err.message : String(err)}`);
-      prePresence = null;
+      beforeCount = await deps.readBackBotCount(proxyAppId, chatId);
+    } catch {
+      beforeCount = undefined;
     }
   }
   for (let i = 0; i < toAdd.length; i += LOCAL_INVITE_BATCH_SIZE) {
@@ -386,65 +403,34 @@ export async function runLocalInvite(
     }
   }
 
-  // Post-write read-back against the pre-write baseline: an add ACK (code 0,
-  // empty invalid list) is not proof of membership, and a same-named row that
-  // already existed before the invite must not confirm a new add. Re-read once
-  // after a short delay for visibility lag; reconcile with
-  // reconcileInviteJoinEvidence (shared by retry and settlement). A failed or
-  // degraded read only warns (cannot invent a shortfall), matching create-group.
-  if (deps.readBackPresent && toAdd.length > 0) {
+  // Count-based post-add verification (create-group pattern): the reliable
+  // bot_count delta catches the Feishu "ACK code 0 but nobody joined" quirk
+  // without fragile per-target name/appId attribution. One delayed re-read
+  // rides out visibility lag. A definite shortfall makes the result not-ok.
+  let readback: InviteCountReadback | undefined;
+  if (deps.readBackBotCount && toAdd.length > 0) {
     const delay = deps.readBackDelay
       ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
-    const ackedTargets = toAdd.filter(t => results.get(t.larkAppId)?.ok);
-    const baselineReliable = prePresence?.reliable === true;
-    const preRows = prePresence?.rows ?? [];
-    let presence: ReadBackPresence | null = null;
-    let verdicts = new Map<string, InviteJoinVerdict>();
-    let degraded = !baselineReliable;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        presence = await deps.readBackPresent(proxyAppId, chatId);
-      } catch (err) {
-        deps.warn?.(`写后成员回读失败，未能确认 bot 是否真正入群：${err instanceof Error ? err.message : String(err)}`);
-        presence = null;
-        degraded = true;
-        break;
-      }
-      // A degraded/partial discovery (members/bots unavailable/failed) must not
-      // supply negative evidence: the legacy list omits pure remote bots.
-      if (!presence.reliable) {
-        degraded = true;
-        break;
-      }
-      verdicts = reconcileInviteJoinEvidence(ackedTargets, preRows, presence.rows);
-      const allConfirmed = ackedTargets.every(t => {
-        const s = verdicts.get(t.larkAppId)?.status;
-        return s === 'confirmed-app' || s === 'confirmed-name';
-      });
-      if (allConfirmed) break;
-      if (attempt === 0) await delay(LOCAL_INVITE_READBACK_DELAY_MS);
+    const ackedNewCount = toAdd.filter(t => results.get(t.larkAppId)?.ok).length;
+    let afterCount: number | undefined;
+    try {
+      afterCount = await deps.readBackBotCount(proxyAppId, chatId);
+    } catch {
+      afterCount = undefined;
     }
-    if (degraded) {
-      deps.warn?.('写前/写后成员发现接口降级或快照不完整，回读未能建立新增成员证据，未据此判定缺席；请用 botmux bots list 核对入群结果。');
-    } else if (presence) {
-      const nameOnlyConfirmed: string[] = [];
-      for (const t of ackedTargets) {
-        const verdict = verdicts.get(t.larkAppId);
-        if (verdict?.status === 'confirmed-app') continue;
-        if (verdict?.status === 'confirmed-name') {
-          nameOnlyConfirmed.push(t.botName);
-          continue;
-        }
-        // No unique NEW identity evidence (absent row, pre-existing same-name
-        // member, cross-app-bound row, or shared name row) → report unconfirmed.
-        results.set(t.larkAppId, {
-          ok: false,
-          error: '飞书已受理添加但写前/写后回读未能确认该 bot 为本次新增入群（同名成员可能早已在群、属于其它应用，或存在可见延迟/群设置拦截）；请核对群成员后重试',
-        });
+    let shortfall = reconcileInviteCount({ beforeCount, afterCount, ackedNewCount });
+    if (shortfall && beforeCount !== undefined) {
+      await delay(LOCAL_INVITE_READBACK_DELAY_MS);
+      try {
+        afterCount = await deps.readBackBotCount(proxyAppId, chatId);
+      } catch {
+        afterCount = undefined;
       }
-      if (nameOnlyConfirmed.length > 0) {
-        deps.warn?.(`写后回读中 ${nameOnlyConfirmed.join('、')} 仅按新增同名行一对一确认入群（远端 bot 在成员接口无 appId 映射）；如需强身份核对请用 botmux bots list 复查。`);
-      }
+      shortfall = reconcileInviteCount({ beforeCount, afterCount, ackedNewCount });
+    }
+    readback = shortfall ?? undefined;
+    if (readback?.shortfall) {
+      deps.warn?.(`写后 bot 计数回读：预期新增 ${readback.expectedDelta} 个，实际计数增加 ${readback.actualDelta}（${readback.beforeCount}→${readback.afterCount}）；可能有 bot 未真正入群或存在可见延迟，请用 botmux bots list 核对。`);
     }
   }
 
@@ -455,7 +441,14 @@ export async function runLocalInvite(
     if (r.ok) added.push(target);
     else failed.push({ target, error: r.error ?? 'unknown' });
   }
-  return { ok: failed.length === 0, chatId, added, already, failed };
+  return {
+    ok: failed.length === 0 && !readback?.shortfall,
+    chatId,
+    added,
+    already,
+    failed,
+    ...(readback ? { readback } : {}),
+  };
 }
 
 /** `--json-status` line: same keys as platform mode, plus local-mode detail. */

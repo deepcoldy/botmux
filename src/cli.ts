@@ -23695,28 +23695,37 @@ async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; js
   }
   if (resolved.targets.length === 0) fail('没有要补的 bot。');
 
-  const { getChatModeStrict, listChatBotMembers, listChatBotMembersWithStatus } = await import('./im/lark/client.js');
+  const { getChatModeStrict, listChatBotMembersWithStatus } = await import('./im/lark/client.js');
   const { isPlatformHallChat } = await import('./services/platform-team-store.js');
-  const { addBotToChat } = await import('./services/groups-store.js');
-  const result = await runLocalInvite({ proxyAppId: proxyAppId!, chatId: chatId!, targets: resolved.targets }, {
+  const { addBotToChat, getChatBotCount } = await import('./services/groups-store.js');
+  // Names that cannot support a unique name-based already-skip: shared by several
+  // roster apps, OR any target name while remote roster sources failed (the
+  // candidate universe is incomplete, so a collision on a failed hub is invisible).
+  const nameAmbiguous = directoryStatus.remoteFailures.length > 0
+    ? new Set(resolved.targets.map(t => t.botName.trim()))
+    : new Set(resolved.ambiguousNames);
+  // One pre-write member snapshot feeds BOTH the authoritative appId pre-skip
+  // and the unique-name idempotent skip, so the two views never disagree.
+  let memberSnapshot: Awaited<ReturnType<typeof listChatBotMembersWithStatus>> | undefined;
+  const loadMemberSnapshot = async (proxy: string, id: string) => {
+    if (!memberSnapshot) memberSnapshot = await listChatBotMembersWithStatus(proxy, id);
+    return memberSnapshot;
+  };
+  const result = await runLocalInvite({
+    proxyAppId: proxyAppId!, chatId: chatId!, targets: resolved.targets, ambiguousNames: nameAmbiguous,
+  }, {
     chatMode: getChatModeStrict,
     isHallChat: id => isPlatformHallChat(dataDir, id),
     botAppIdsInChat: async (proxy, id) => new Set(
-      (await listChatBotMembers(proxy, id)).map(m => m.larkAppId).filter((x): x is string => !!x),
+      (await loadMemberSnapshot(proxy, id)).members.map(m => m.larkAppId).filter((x): x is string => !!x),
     ),
-    // Post-write read-back with the pure function's one-retry delay; reconciles
-    // ACK-ok-but-unconfirmed targets into failures instead of reporting false
-    // added. Member rows keep empty-larkAppId remote entries for name matching;
-    // `reliable:false` (degraded discovery) makes the pure layer skip absence
-    // judgments and warn instead.
-    readBackPresent: async (proxy, id) => {
-      const { members, reliable } = await listChatBotMembersWithStatus(proxy, id);
+    // Count-based post-add shortfall detection (create-group pattern).
+    readBackBotCount: (proxy, id) => getChatBotCount(proxy, id),
+    // Reliable pre-write rows for unique-name idempotent skip of remote bots.
+    readExistingMembers: async (proxy, id) => {
+      const { members, reliable } = await loadMemberSnapshot(proxy, id);
       return {
-        rows: members.map(m => ({
-          larkAppId: m.larkAppId || undefined,
-          displayName: m.displayName,
-          openId: m.openId || undefined,
-        })),
+        rows: members.map(m => ({ larkAppId: m.larkAppId || undefined, displayName: m.displayName })),
         reliable,
       };
     },
@@ -23737,13 +23746,25 @@ async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; js
   if (result.added.length > 0) console.error(`✅ 已拉进群：${result.added.map(label).join('、')}`);
   if (result.already.length > 0) console.error(`ℹ️  已在群内：${result.already.map(label).join('、')}`);
   for (const f of result.failed) {
-    console.error(`⚠️  ${label(f.target)} 没拉进来：${f.error}`);
+    // A timeout / gateway error means the add request's outcome is unknown: the
+    // server may have committed the join despite the lost ACK (same shape as the
+    // owner-transfer 504 case). Never state such a target definitively as absent.
+    if (/timeout|timed out|network|fetch failed|ECONN|ENOTFOUND|EAI_AGAIN|gateway|502|503|504/i.test(f.error)) {
+      console.error(`⚠️  ${label(f.target)} 的加群请求超时或网络失败，结果未知（服务端可能已生效），请用 botmux bots list 核对：${f.error}`);
+    } else {
+      console.error(`⚠️  ${label(f.target)} 没拉进来：${f.error}`);
+    }
   }
   if (result.failed.length > 0) {
     console.error('   常见原因：被拉的应用没开「允许其他应用将机器人拉入群聊」（飞书错误码 230003），或群设置了仅群主可拉人。');
     process.exitCode = 1;
   } else if (result.added.length > 0) {
     console.error('   被拉的 bot 入群后，由它所在机器的 daemon 自动把它的 owner 拉进群（需对方 daemon 在线）。');
+  }
+  // Count-based read-back detected a definite shortfall (the warn line already
+  // explains it); make the command exit non-zero even when per-id ACKs were ok.
+  if ('readback' in result && result.readback?.shortfall) {
+    process.exitCode = 1;
   }
 }
 

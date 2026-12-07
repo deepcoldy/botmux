@@ -2,8 +2,10 @@ import { describe, expect, it, vi } from 'vitest';
 import { SESSION_TURN_MARKER_ENV_KEYS } from '../src/utils/child-env.js';
 import {
   findBotsInviteSessionContextLeak,
+  findNameAlreadyPresent,
   localInviteJsonStatus,
   parseBotsInviteMode,
+  reconcileInviteCount,
   resolveInviteBotRefs,
   runLocalInvite,
   type InviteTarget,
@@ -104,6 +106,15 @@ describe('resolveInviteBotRefs', () => {
     expect(r.targets).toEqual([]);
     expect(r.ambiguous).toHaveLength(1);
     expect(r.ambiguous[0].candidates.map(c => c.larkAppId).sort()).toEqual(['cli_local_b', 'cli_remote_dup']);
+    expect(r.ambiguousNames).toEqual(['Nova']);
+  });
+
+  it('lists only names backed by multiple distinct apps in ambiguousNames (duplicate rows collapse)', () => {
+    const r = resolveInviteBotRefs(['atlas'], rosters);
+    expect(r.targets.map(t => t.larkAppId)).toEqual(['cli_local_a']);
+    // Atlas appears on the local config, local bot info AND the federation
+    // roster for the same app — one distinct app → not ambiguous.
+    expect(r.ambiguousNames).toEqual(['Nova']);
   });
 
   it('an explicit app id settles the ambiguity', () => {
@@ -207,9 +218,73 @@ describe('runLocalInvite', () => {
   });
 });
 
-describe('runLocalInvite post-add read-back', () => {
+describe('reconcileInviteCount (count-based shortfall)', () => {
+  it('returns null when either count is unavailable', () => {
+    expect(reconcileInviteCount({ beforeCount: undefined, afterCount: 3, ackedNewCount: 1 })).toBeNull();
+    expect(reconcileInviteCount({ beforeCount: 2, afterCount: undefined, ackedNewCount: 1 })).toBeNull();
+  });
+
+  it('returns null when the observed delta covers the ACK-accepted new targets', () => {
+    expect(reconcileInviteCount({ beforeCount: 3, afterCount: 4, ackedNewCount: 1 })).toBeNull();
+    // A larger delta (e.g. other bots joining concurrently) is not a shortfall.
+    expect(reconcileInviteCount({ beforeCount: 3, afterCount: 6, ackedNewCount: 2 })).toBeNull();
+  });
+
+  it('reports the definite shortfall arithmetic', () => {
+    expect(reconcileInviteCount({ beforeCount: 3, afterCount: 3, ackedNewCount: 2 })).toEqual({
+      beforeCount: 3,
+      afterCount: 3,
+      expectedDelta: 2,
+      actualDelta: 0,
+      shortfall: 2,
+    });
+    expect(reconcileInviteCount({ beforeCount: 5, afterCount: 6, ackedNewCount: 3 }))
+      .toMatchObject({ expectedDelta: 3, actualDelta: 1, shortfall: 2 });
+  });
+});
+
+describe('findNameAlreadyPresent (unique-name positive pre-skip)', () => {
+  const remote = (id: string, name: string): InviteTarget => ({ larkAppId: id, botName: name, source: 'federation:x' });
+
+  it('skips a target when a unique-name unbound member row exists (pure remote bot)', () => {
+    const members: ReadBackMember[] = [{ displayName: 'RemoteNova' }];
+    expect(findNameAlreadyPresent([remote('cli_remote', 'RemoteNova')], members))
+      .toEqual(new Set(['cli_remote']));
+  });
+
+  it('accepts a row bound to the same appId but rejects a row bound to a different app', () => {
+    expect(findNameAlreadyPresent([remote('cli_wanted', 'Nova')], [{ larkAppId: 'cli_wanted', displayName: 'Nova' }]))
+      .toEqual(new Set(['cli_wanted']));
+    expect(findNameAlreadyPresent([remote('cli_wanted', 'Nova')], [{ larkAppId: 'cli_other', displayName: 'Nova' }]))
+      .toEqual(new Set());
+  });
+
+  it('never name-skips when several targets share the same name (ambiguous group)', () => {
+    const a = remote('cli_a', 'Nova');
+    const b = remote('cli_b', 'Nova');
+    expect(findNameAlreadyPresent([a, b], [{ displayName: 'Nova' }, { displayName: 'Nova' }])).toEqual(new Set());
+  });
+
+  it('does not name-skip a single invoked target when the name is shared by other roster apps', () => {
+    // Explicit appId ref cli_x/Nova; the unbound Nova row in chat may belong to
+    // the OTHER roster app cli_y/Nova. Roster-global ambiguity must veto the skip.
+    const x = remote('cli_x', 'Nova');
+    const members: ReadBackMember[] = [{ displayName: 'Nova' }];
+    expect(findNameAlreadyPresent([x], members, new Set(['Nova']))).toEqual(new Set());
+    // Without the roster ambiguity veto the same row would skip (positive control).
+    expect(findNameAlreadyPresent([x], members)).toEqual(new Set(['cli_x']));
+  });
+
+  it('ignores unrelated names and trims surrounding whitespace', () => {
+    expect(findNameAlreadyPresent(
+      [remote('cli_a', 'Nova')],
+      [{ displayName: 'SomeOther' }, { displayName: '  Nova  ' }],
+    )).toEqual(new Set(['cli_a']));
+  });
+});
+
+describe('runLocalInvite R10 count verification + conservative pre-skip', () => {
   const t = (id: string, name?: string): InviteTarget => ({ larkAppId: id, botName: name ?? id, source: 'local' });
-  const immediateDelay = vi.fn(async () => {});
   const deps = (over: Partial<LocalInviteDeps> = {}): LocalInviteDeps => ({
     chatMode: vi.fn(async () => 'group' as const),
     isHallChat: vi.fn(() => false),
@@ -217,224 +292,200 @@ describe('runLocalInvite post-add read-back', () => {
     addBots: vi.fn(async (_p: string, _c: string, ids: string[]) => ids.map(id => ({ id, ok: true }))),
     ...over,
   });
-  const snap = (rows: ReadBackMember[], reliable = true) => ({ rows, reliable });
-  const empty = () => snap([]);
-  // The snapshot reader is called once BEFORE writes and once/twice AFTER.
-  const scriptedReader = (script: Array<{ rows: ReadBackMember[]; reliable: boolean }>) => {
+  // Count reader scripted per call: [before, first-after, delayed-after...].
+  const scriptedCounts = (script: number[]) => {
     let calls = 0;
     return vi.fn(async () => script[Math.min(calls++, script.length - 1)]);
   };
 
-  it('downgrades ACK-ok but absent-after-readback targets to failures (pre+two post reads)', async () => {
-    const readBackPresent = scriptedReader([empty(), empty(), empty()]);
+  it('flags ACK-ok targets as not-ok when the bot count shows a definite shortfall', async () => {
+    const delay = vi.fn(async () => {});
     const warn = vi.fn();
+    const counts = scriptedCounts([3, 3, 3]);
     const r = await runLocalInvite(
       { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_missing', 'Missing')] },
-      deps({ readBackPresent, readBackDelay: immediateDelay, warn }),
+      deps({ readBackBotCount: counts, readBackDelay: delay, warn }),
     );
-    expect(readBackPresent).toHaveBeenCalledTimes(3);
-    expect(immediateDelay).toHaveBeenCalledTimes(1);
+    expect(counts).toHaveBeenCalledTimes(3); // before + after + one delayed re-read
+    expect(delay).toHaveBeenCalledTimes(1);
     if (!('added' in r)) throw new Error('unexpected refusal');
     expect(r.ok).toBe(false);
-    expect(r.added).toEqual([]);
-    expect(r.failed).toHaveLength(1);
-    expect(r.failed[0].target.larkAppId).toBe('cli_missing');
-    expect(r.failed[0].error).toContain('回读');
-    expect(localInviteJsonStatus(r).invalidBotIds).toEqual(['cli_missing']);
+    // The ACK ledger still records what the API accepted; the count readback is
+    // the independent verdict and drives ok/exit status.
+    expect(r.added.map(x => x.larkAppId)).toEqual(['cli_missing']);
+    expect(r.failed).toEqual([]);
+    expect(r.readback).toEqual({
+      beforeCount: 3, afterCount: 3, expectedDelta: 1, actualDelta: 0, shortfall: 1,
+    });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('计数回读'));
+    expect(localInviteJsonStatus(r).ok).toBe(false);
   });
 
-  it('keeps ACK-ok targets as added when the post-read confirms the appId', async () => {
-    const readBackPresent = scriptedReader([
-      empty(),
-      snap([{ larkAppId: 'cli_a', displayName: 'A' }]),
-    ]);
+  it('returns ok without readback when the count delta corroborates the ACKs', async () => {
+    const delay = vi.fn(async () => {});
+    const counts = scriptedCounts([3, 4]);
     const r = await runLocalInvite(
       { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_a', 'A')] },
-      deps({ readBackPresent, readBackDelay: immediateDelay }),
+      deps({ readBackBotCount: counts, readBackDelay: delay }),
     );
-    expect(readBackPresent).toHaveBeenCalledTimes(2);
+    expect(counts).toHaveBeenCalledTimes(2);
+    expect(delay).not.toHaveBeenCalled();
     if (!('added' in r)) throw new Error('unexpected refusal');
     expect(r.ok).toBe(true);
+    expect(r.readback).toBeUndefined();
     expect(r.added.map(x => x.larkAppId)).toEqual(['cli_a']);
-    expect(r.failed).toEqual([]);
   });
 
-  it('retries once for visibility lag and keeps the target when the second post read sees it', async () => {
+  it('rides out visibility lag with one delayed re-read and then corroborates', async () => {
     const delay = vi.fn(async () => {});
-    const readBackPresent = scriptedReader([
-      empty(),
-      empty(),
-      snap([{ larkAppId: undefined, displayName: 'A', openId: 'ou_a' }]),
-    ]);
+    const counts = scriptedCounts([3, 3, 4]);
     const r = await runLocalInvite(
       { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_a', 'A')] },
-      deps({ readBackPresent, readBackDelay: delay }),
+      deps({ readBackBotCount: counts, readBackDelay: delay }),
     );
-    expect(readBackPresent).toHaveBeenCalledTimes(3);
+    expect(counts).toHaveBeenCalledTimes(3);
     expect(delay).toHaveBeenCalledTimes(1);
     if (!('added' in r)) throw new Error('unexpected refusal');
     expect(r.ok).toBe(true);
-    expect(r.added.map(x => x.larkAppId)).toEqual(['cli_a']);
+    expect(r.readback).toBeUndefined();
   });
 
-  it('warns and retains ACK results when the snapshot reader throws', async () => {
-    const readBackPresent = vi.fn(async () => { throw new Error('membership API 500'); });
+  it('stays ACK-based and silent when count reads are unavailable', async () => {
     const warn = vi.fn();
+    const counts = vi.fn(async () => undefined);
     const r = await runLocalInvite(
       { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_a')] },
-      deps({ readBackPresent, readBackDelay: immediateDelay, warn }),
+      deps({ readBackBotCount: counts, warn }),
     );
-    expect(warn).toHaveBeenCalled();
     if (!('added' in r)) throw new Error('unexpected refusal');
     expect(r.ok).toBe(true);
-    expect(r.added.map(x => x.larkAppId)).toEqual(['cli_a']);
+    expect(r.readback).toBeUndefined();
+    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('计数回读'));
+
+    const throwing = vi.fn(async () => { throw new Error('chat get 500'); });
+    const r2 = await runLocalInvite(
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_b')] },
+      deps({ readBackBotCount: throwing }),
+    );
+    if (!('added' in r2)) throw new Error('unexpected refusal');
+    expect(r2.ok).toBe(true);
+    expect(r2.readback).toBeUndefined();
   });
 
-  it('does not downgrade ACK-ok targets when member discovery is degraded (reliable:false)', async () => {
-    const readBackPresent = scriptedReader([
-      snap([], false),
-      snap([], false),
-    ]);
-    const warn = vi.fn();
+  it('idempotently skips a pure remote bot already present under a unique unbound name (R9 finding #3)', async () => {
     const remote: InviteTarget = { larkAppId: 'cli_remote_nova', botName: 'RemoteNova', source: 'federation:x' };
+    const readExistingMembers = vi.fn(async () => ({
+      rows: [{ larkAppId: undefined, displayName: 'RemoteNova' }],
+      reliable: true,
+    }));
+    const addBots = vi.fn(async () => [{ id: 'cli_remote_nova', ok: true }]);
+    const counts = vi.fn(async () => 9);
     const r = await runLocalInvite(
       { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [remote] },
-      deps({ readBackPresent, readBackDelay: immediateDelay, warn }),
-    );
-    expect(readBackPresent).toHaveBeenCalledTimes(2);
-    if (!('added' in r)) throw new Error('unexpected refusal');
-    expect(r.ok).toBe(true);
-    expect(r.added.map(x => x.larkAppId)).toEqual(['cli_remote_nova']);
-    expect(r.failed).toEqual([]);
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('降级'));
-  });
-
-  it('confirms a pure remote target by a NEW name-only row (R5 P1)', async () => {
-    const readBackPresent = scriptedReader([
-      empty(),
-      snap([{ larkAppId: undefined, displayName: 'RemoteNova', openId: 'ou_remote_new' }]),
-    ]);
-    const warn = vi.fn();
-    const remote: InviteTarget = { larkAppId: 'cli_remote_nova', botName: 'RemoteNova', source: 'federation:x' };
-    const r = await runLocalInvite(
-      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [remote] },
-      deps({ readBackPresent, readBackDelay: vi.fn(async () => {}), warn }),
+      deps({ readExistingMembers, addBots, readBackBotCount: counts }),
     );
     if (!('added' in r)) throw new Error('unexpected refusal');
     expect(r.ok).toBe(true);
-    expect(r.added.map(x => x.larkAppId)).toEqual(['cli_remote_nova']);
-    expect(r.failed).toEqual([]);
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('RemoteNova'));
-  });
-
-  it('reports absence when the post read-back shows only unrelated name-only members', async () => {
-    const readBackPresent = scriptedReader([
-      empty(),
-      snap([{ larkAppId: undefined, displayName: 'SomeOtherBot', openId: 'ou_other' }]),
-    ]);
-    const r = await runLocalInvite(
-      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_missing', 'Missing')] },
-      deps({ readBackPresent, readBackDelay: vi.fn(async () => {}) }),
-    );
-    if (!('added' in r)) throw new Error('unexpected refusal');
-    expect(r.ok).toBe(false);
+    expect(r.already.map(x => x.larkAppId)).toEqual(['cli_remote_nova']);
     expect(r.added).toEqual([]);
-    expect(r.failed.map(f => f.target.larkAppId)).toEqual(['cli_missing']);
+    expect(r.failed).toEqual([]);
+    expect(addBots).not.toHaveBeenCalled();
+    // Nothing to add → no baseline/post count reads either.
+    expect(counts).not.toHaveBeenCalled();
+    expect(readExistingMembers).toHaveBeenCalledTimes(1);
   });
 
-  it('does not accept a same-name row already bound to a DIFFERENT app as evidence (R6 P2)', async () => {
-    const readBackPresent = scriptedReader([
-      empty(),
-      snap([{ larkAppId: 'cli_other', displayName: 'Nova', openId: 'ou_other_app' }]),
-    ]);
-    const wanted: InviteTarget = { larkAppId: 'cli_wanted', botName: 'Nova', source: 'federation:x' };
+  it('does not name-skip an explicit-appId target whose name is roster-ambiguous', async () => {
+    // One invoked target cli_x/Nova (explicit appId), but the merged roster has
+    // another app under the same name and the live Nova row is unbound. The
+    // ambiguity veto must force the write path (appId/count verification), not
+    // a false "already".
+    const x: InviteTarget = { larkAppId: 'cli_x', botName: 'Nova', source: 'federation:hub-a' };
+    const readExistingMembers = vi.fn(async () => ({
+      rows: [{ larkAppId: undefined, displayName: 'Nova' }],
+      reliable: true,
+    }));
+    const addBots = vi.fn(async (_p: string, _c: string, ids: string[]) => ids.map(id => ({ id, ok: true })));
+    const counts = scriptedCounts([3, 4]);
+    const r = await runLocalInvite(
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [x], ambiguousNames: new Set(['Nova']) },
+      deps({ readExistingMembers, addBots, readBackBotCount: counts, readBackDelay: vi.fn(async () => {}) }),
+    );
+    if (!('added' in r)) throw new Error('unexpected refusal');
+    expect(r.already).toEqual([]);
+    expect(r.added.map(t => t.larkAppId)).toEqual(['cli_x']);
+    expect(addBots).toHaveBeenCalledWith('cli_p', 'oc_1', ['cli_x']);
+    expect(r.ok).toBe(true);
+  });
+
+  it('does not name-skip from an unreliable member snapshot (malformed/legacy list)', async () => {
+    const remote: InviteTarget = { larkAppId: 'cli_remote_nova', botName: 'RemoteNova', source: 'federation:x' };
+    const readExistingMembers = vi.fn(async () => ({
+      rows: [{ larkAppId: undefined, displayName: 'RemoteNova' }],
+      reliable: false,
+    }));
+    const addBots = vi.fn(async (_p: string, _c: string, ids: string[]) => ids.map(id => ({ id, ok: true })));
+    const counts = scriptedCounts([4, 5]);
+    const r = await runLocalInvite(
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [remote] },
+      deps({ readExistingMembers, addBots, readBackBotCount: counts, readBackDelay: vi.fn(async () => {}) }),
+    );
+    if (!('added' in r)) throw new Error('unexpected refusal');
+    expect(r.ok).toBe(true);
+    expect(r.already).toEqual([]);
+    expect(r.added.map(x => x.larkAppId)).toEqual(['cli_remote_nova']);
+    expect(addBots).toHaveBeenCalledWith('cli_p', 'oc_1', ['cli_remote_nova']);
+  });
+
+  it('does not treat a cliId fallback label as the Lark display name (R9 finding #4)', async () => {
+    // bots-info missing: the resolver falls back to the local cliId and puts it
+    // in InviteTarget.botName; the live row's actual display name differs. The
+    // count-based verdict must still confirm the successful join.
+    const localByCliId: InviteTarget = { larkAppId: 'cli_local', botName: 'claude-code', source: 'local' };
+    const readExistingMembers = vi.fn(async () => ({
+      rows: [{ larkAppId: '', displayName: 'Actual Lark Name' }],
+      reliable: true,
+    }));
+    const counts = scriptedCounts([2, 3]);
+    const r = await runLocalInvite(
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [localByCliId] },
+      deps({ readExistingMembers, readBackBotCount: counts, readBackDelay: vi.fn(async () => {}) }),
+    );
+    if (!('added' in r)) throw new Error('unexpected refusal');
+    expect(r.ok).toBe(true);
+    expect(r.added.map(x => x.larkAppId)).toEqual(['cli_local']);
+    expect(r.failed).toEqual([]);
+  });
+
+  it('keeps the raw ACK ledger for the timeout-vs-ACK swap without name attribution (R9 finding #1)', async () => {
+    // A=cli_a/Nova: the add call times out but the server committed A's join;
+    // B=cli_b/Nova: ACK ok but B never joined. Count delta (1) matches the
+    // single ACK-ok target, so the count layer cannot and does not attribute
+    // identity by name; the timeout target stays in `failed` and the whole
+    // result is not-ok (operator must verify outcome).
+    const a: InviteTarget = { larkAppId: 'cli_a', botName: 'Nova', source: 'local' };
+    const b: InviteTarget = { larkAppId: 'cli_b', botName: 'Nova', source: 'local' };
+    const addBots = vi.fn(async (_p: string, _c: string, ids: string[]) => {
+      expect(ids.sort()).toEqual(['cli_a', 'cli_b']);
+      return [
+        { id: 'cli_a', ok: false, error: 'timeout after server commit' },
+        { id: 'cli_b', ok: true },
+      ];
+    });
+    const counts = scriptedCounts([3, 4]);
     const warn = vi.fn();
     const r = await runLocalInvite(
-      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [wanted] },
-      deps({ readBackPresent, readBackDelay: vi.fn(async () => {}), warn }),
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [a, b] },
+      deps({ addBots, readBackBotCount: counts, readBackDelay: vi.fn(async () => {}), warn }),
     );
     if (!('added' in r)) throw new Error('unexpected refusal');
     expect(r.ok).toBe(false);
-    expect(r.added.map(x => x.larkAppId)).toEqual([]);
-    expect(r.failed.map(f => f.target.larkAppId)).toEqual(['cli_wanted']);
-    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('Nova'));
-  });
-
-  it('does not attribute a shared-name row to the first target by order (R8 ownership counterexample)', async () => {
-    // Two same-named explicit-appId targets; the single NEW name-only row has an
-    // observer openId that (out of band) belongs to cli_b. Without an
-    // appId↔openId binding the pure layer must not guess ownership: neither
-    // target may be reported `added`.
-    const readBackPresent = scriptedReader([
-      empty(),
-      snap([{ larkAppId: undefined, displayName: 'Nova', openId: 'ou_known_as_cli_b' }]),
-    ]);
-    const a: InviteTarget = { larkAppId: 'cli_a', botName: 'Nova', source: 'federation:x' };
-    const b: InviteTarget = { larkAppId: 'cli_b', botName: 'Nova', source: 'federation:y' };
-    const r = await runLocalInvite(
-      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [a, b] },
-      deps({ readBackPresent, readBackDelay: vi.fn(async () => {}) }),
-    );
-    if (!('added' in r)) throw new Error('unexpected refusal');
-    expect(r.ok).toBe(false);
-    expect(r.added.map(x => x.larkAppId).sort()).toEqual([]);
-    expect(r.failed.map(f => f.target.larkAppId).sort()).toEqual(['cli_a', 'cli_b']);
-  });
-
-  it('confirms two same-named targets only via authoritative appId-bound rows', async () => {
-    // Name-only rows for a shared name cannot be attributed (both unconfirmed);
-    // rows bound to each target appId confirm both authoritatively.
-    const nameOnly = scriptedReader([
-      empty(),
-      snap([
-        { larkAppId: undefined, displayName: 'Nova', openId: 'ou_nova_1' },
-        { larkAppId: undefined, displayName: 'Nova', openId: 'ou_nova_2' },
-      ]),
-    ]);
-    const a: InviteTarget = { larkAppId: 'cli_a', botName: 'Nova', source: 'federation:x' };
-    const b: InviteTarget = { larkAppId: 'cli_b', botName: 'Nova', source: 'federation:y' };
-    const rNameOnly = await runLocalInvite(
-      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [a, b] },
-      deps({ readBackPresent: nameOnly, readBackDelay: vi.fn(async () => {}) }),
-    );
-    if (!('added' in rNameOnly)) throw new Error('unexpected refusal');
-    expect(rNameOnly.added).toEqual([]);
-    expect(rNameOnly.failed.map(f => f.target.larkAppId).sort()).toEqual(['cli_a', 'cli_b']);
-
-    const appBound = scriptedReader([
-      empty(),
-      snap([
-        { larkAppId: 'cli_a', displayName: 'Nova', openId: 'ou_a' },
-        { larkAppId: 'cli_b', displayName: 'Nova', openId: 'ou_b' },
-      ]),
-    ]);
-    const rApp = await runLocalInvite(
-      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [a, b] },
-      deps({ readBackPresent: appBound, readBackDelay: vi.fn(async () => {}) }),
-    );
-    if (!('added' in rApp)) throw new Error('unexpected refusal');
-    expect(rApp.ok).toBe(true);
-    expect(rApp.added.map(x => x.larkAppId).sort()).toEqual(['cli_a', 'cli_b']);
-    expect(rApp.failed).toEqual([]);
-  });
-
-  it('does not confirm a target from a PRE-EXISTING same-name row absent from the new-row diff (R7 P2)', async () => {
-    // The Nova row was already in the chat before the invite (same observer
-    // openId in pre and post); cli_wanted actually never joined.
-    const oldNova = { larkAppId: undefined, displayName: 'Nova', openId: 'ou_old_nova' };
-    const readBackPresent = scriptedReader([
-      snap([oldNova]),
-      snap([oldNova]),
-    ]);
-    const wanted: InviteTarget = { larkAppId: 'cli_wanted', botName: 'Nova', source: 'federation:x' };
-    const r = await runLocalInvite(
-      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [wanted] },
-      deps({ readBackPresent, readBackDelay: vi.fn(async () => {}) }),
-    );
-    if (!('added' in r)) throw new Error('unexpected refusal');
-    expect(r.ok).toBe(false);
-    expect(r.added.map(x => x.larkAppId)).toEqual([]);
-    expect(r.failed.map(f => f.target.larkAppId)).toEqual(['cli_wanted']);
+    expect(r.added.map(x => x.larkAppId)).toEqual(['cli_b']);
+    expect(r.failed).toEqual([{ target: a, error: 'timeout after server commit' }]);
+    // No per-target name attribution layer exists anymore: no count shortfall
+    // is fabricated from the ambiguous shared name.
+    expect(r.readback).toBeUndefined();
+    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('计数回读'));
   });
 });
 

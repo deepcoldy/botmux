@@ -3792,7 +3792,7 @@ export type ChatBotMember = {
 
 type ChatBotListApiItem = { botId: string; botName: string };
 type ChatBotListApiResult =
-  | { ok: true; items: ChatBotListApiItem[] }
+  | { ok: true; items: ChatBotListApiItem[]; /** Raw rows dropped for missing/empty bot_id or bot_name. */ malformed: number }
   | { ok: false; reason: string; cacheable: boolean; timeoutMs?: number };
 
 /**
@@ -3846,13 +3846,18 @@ async function listChatBotsViaMembersBots(
     if (res?.code !== 0) return { ok: false, reason: `code=${res?.code ?? 'unknown'} msg=${res?.msg ?? ''}`, cacheable: false };
     const rawItems = res?.data?.items;
     if (!Array.isArray(rawItems)) return { ok: false, reason: 'invalid_items', cacheable: true };
-    const items = rawItems
-      .map((it: any) => ({
-        botId: String(it?.bot_id ?? '').trim(),
-        botName: String(it?.bot_name ?? '').trim(),
-      }))
-      .filter((it: ChatBotListApiItem) => it.botId && it.botName);
-    return { ok: true, items };
+    const items: ChatBotListApiItem[] = [];
+    let malformed = 0;
+    for (const it of rawItems as any[]) {
+      const botId = String(it?.bot_id ?? '').trim();
+      const botName = String(it?.bot_name ?? '').trim();
+      // A row missing either identity field cannot be bound or displayed; count
+      // it so callers can mark the snapshot incomplete instead of treating the
+      // filtered list as a complete absence proof.
+      if (!botId || !botName) { malformed++; continue; }
+      items.push({ botId, botName });
+    }
+    return { ok: true, items, malformed };
   } catch (err: any) {
     return {
       ok: false,
@@ -4150,11 +4155,25 @@ function buildChatBotsFromMembersBotsApi(
   }
 
   const out: ChatBotMember[] = [];
-  const seenOpenIds = new Set<string>();
+  // De-duplicate raw rows by observer-scoped bot_id first, then count live
+  // display names. open_id is app-scoped and two DISTINCT bots can share a
+  // display name in the observer's view; when a live name is not unique,
+  // name-based binding to a uniquely-named configured app would attach BOTH
+  // open_ids to that one app (a false identity). Such rows may only bind via
+  // the trusted open_id map below.
+  const liveRows = new Map<string, ChatBotListApiItem>();
   for (const item of items) {
-    if (seenOpenIds.has(item.botId)) continue;
+    if (!liveRows.has(item.botId)) liveRows.set(item.botId, item);
+  }
+  const liveNameCounts = new Map<string, number>();
+  for (const item of liveRows.values()) {
     const key = norm(item.botName);
-    const matches = configuredByName.get(key) ?? [];
+    liveNameCounts.set(key, (liveNameCounts.get(key) ?? 0) + 1);
+  }
+  for (const item of liveRows.values()) {
+    const key = norm(item.botName);
+    const liveNameUnique = (liveNameCounts.get(key) ?? 0) === 1;
+    const matches = liveNameUnique ? (configuredByName.get(key) ?? []) : [];
     const bound = (matches.length === 1 ? matches[0] : undefined) ?? configuredByOpenId.get(item.botId);
     const crossHit = crossRef.get(key);
     const isSelf = bound?.larkAppId === currentLarkAppId;
@@ -4173,18 +4192,20 @@ function buildChatBotsFromMembersBotsApi(
       mentionable: true,
       mentionSource,
     });
-    seenOpenIds.add(item.botId);
   }
   return out;
 }
 
 /**
  * Bot members of a chat with a reliability flag. `reliable` is true only when the
- * dedicated `/members/bots` discovery succeeded and its observer-scoped list was
- * returned; otherwise the result is the legacy merge of locally-configured bots
- * plus event-observed bots, which is a PARTIAL list (pure remote/federation bots
- * are absent). Callers that use membership absence as negative evidence (e.g.
- * post-invite read-back) must not treat `reliable:false` rows as proof of absence.
+ * dedicated `/members/bots` discovery succeeded AND every raw row carried a valid
+ * bot_id + bot_name (a malformed row means the snapshot may be incomplete, so it
+ * is reported unreliable even though the valid rows are returned); otherwise the
+ * result is the legacy merge of locally-configured bots plus event-observed bots,
+ * which is a PARTIAL list (pure remote/federation bots are absent). Callers that
+ * use membership absence or name presence as evidence (e.g. invite idempotency /
+ * post-invite read-back) must not treat `reliable:false` rows as a complete
+ * snapshot.
  */
 export async function listChatBotMembersWithStatus(
   larkAppId: string,
@@ -4279,7 +4300,8 @@ export async function listChatBotMembersWithStatus(
         listBotsApiFailures.delete(failureKey);
         return {
           members: buildChatBotsFromMembersBotsApi(apiResult.items, larkAppId, configured, crossRef, norm),
-          reliable: true,
+          // Malformed raw rows were dropped: the list is not a complete snapshot.
+          reliable: apiResult.malformed === 0,
         };
       }
       if (apiResult.cacheable) {
