@@ -37,7 +37,7 @@ const LIVE_CONFIG_TIMEOUT_MS = 6_000;
 const CLOSE_REQUEST_TIMEOUT_MS = 6_000;
 // Brief cooperative window after `session/cancel` so AtomCode can drop its
 // `setsid()` bash tool children before we SIGTERM the ACP process group.
-const CANCEL_GRACE_TIMEOUT_MS = 1_500;
+export const CANCEL_GRACE_TIMEOUT_MS = 1_500;
 const GRACEFUL_EXIT_TIMEOUT_MS = 1_500;
 // Bounded cross-process lease-contention retry window on session/resume|load.
 // Covers an overlapping retiring runner's graceful teardown ceiling

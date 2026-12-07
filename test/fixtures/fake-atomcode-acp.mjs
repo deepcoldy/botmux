@@ -84,6 +84,24 @@ const complete = (text, stopReason = 'end_turn', messageId = 'm-final') => {
   update({ sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } });
   if (id !== undefined) send({ id, result: { stopReason } });
 };
+const replyPromptCancelled = (delayMs = 0) => {
+  const idToCancel = promptId;
+  if (idToCancel === undefined) return;
+  promptId = undefined;
+  // Deterministic signal that the prompt was settled cooperatively with
+  // stopReason:'cancelled' (as opposed to the parent's 1500ms grace teardown).
+  // The caller (session/cancel handler) has already appended cancel_received,
+  // so the log ordering is cancel_received -> prompt_cancel_reply -> reply sent.
+  const emitReply = () => {
+    log({ event: 'prompt_cancel_reply', promptId: idToCancel });
+    send({ id: idToCancel, result: { stopReason: 'cancelled' } });
+  };
+  if (delayMs > 0) {
+    setTimeout(emitReply, delayMs);
+  } else {
+    emitReply();
+  }
+};
 
 for await (const line of createInterface({ input: process.stdin })) {
   const message = JSON.parse(line);
@@ -222,15 +240,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   } else if (method === 'session/cancel') {
     log({ event: 'cancel_received', pid: process.pid });
     const cancelDelay = Number(process.env.ATOMCODE_ACP_CANCEL_DELAY_MS ?? '0');
-    const idToCancel = promptId;
-    promptId = undefined;
-    if (idToCancel !== undefined) {
-      if (cancelDelay > 0) {
-        setTimeout(() => send({ id: idToCancel, result: { stopReason: 'cancelled' } }), cancelDelay);
-      } else {
-        send({ id: idToCancel, result: { stopReason: 'cancelled' } });
-      }
-    }
+    replyPromptCancelled(cancelDelay);
   } else if (method === 'session/prompt') {
     promptId = id;
     promptText = params.prompt[0].text;
@@ -445,19 +455,18 @@ for await (const line of createInterface({ input: process.stdin })) {
     complete(`echo:${promptText}|mode=${mode}|model=${model}|effort=${effort}`);
   } else if (id === 'form-1') {
     if (message.result?.action === 'cancel') {
+      // Record the unparked interaction cancellation but keep the prompt pending:
+      // the cancelled prompt reply is released only by the session/cancel handler
+      // below, establishing a deterministic cancel_received -> reply ordering
+      // instead of racing a fixed-yield timer against frame delivery.
       log({ event: 'interaction_cancelled', id, result: message.result });
-      const idToCancel = promptId;
-      promptId = undefined;
-      if (idToCancel !== undefined) setTimeout(() => send({ id: idToCancel, result: { stopReason: 'cancelled' } }), 0);
     } else {
       complete(`form:${JSON.stringify(message.result)}`);
     }
   } else if (id === 'perm-1') {
     if (message.result?.outcome?.outcome === 'cancelled') {
+      // Same deterministic ordering as form-1: wait for session/cancel.
       log({ event: 'interaction_cancelled', id, result: message.result });
-      const idToCancel = promptId;
-      promptId = undefined;
-      if (idToCancel !== undefined) setTimeout(() => send({ id: idToCancel, result: { stopReason: 'cancelled' } }), 0);
     } else {
       complete(`perm:${JSON.stringify(message.result)}`);
     }
