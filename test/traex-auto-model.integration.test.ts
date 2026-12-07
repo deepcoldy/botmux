@@ -123,10 +123,12 @@ describe('TraeX auto-model real Worker and PTY', () => {
   it('keeps planned model recovery silent and still reports a later genuine crash', async () => {
     const f = await fixture(true, 'busy');
     f.child.send({ type: 'message', content: 'original ask', turnId: 'om_original' } satisfies DaemonToWorker);
-    await f.wait(() => rows(f.submissions).length === 2, 'Auto continuation');
-    expect(rows(f.launches).map(row => row.model)).toEqual(['core', 'last']);
+    await f.wait(() => f.messages.some(message => message.type === 'user_notify' && message.message.includes('保持等待')), 'Auto exhaustion on last');
+    expect(rows(f.launches).map(row => row.model)).toEqual(['core', 'backup', 'last']);
     expect(rows(f.launches).every(row => row.args.at(-1) === f.nativeId)).toBe(true);
+    expect(rows(f.submissions)).toHaveLength(3);
     expect(rows(f.submissions)[1].text).toBe(t('worker.traex_auto_model.continue_prompt'));
+    expect(rows(f.submissions)[2].text).toBe(t('worker.traex_auto_model.continue_prompt'));
     expect(interruptionNotices(f.messages)).toHaveLength(0);
 
     // The replacement's submitted continuation now owns the still-open turn.
@@ -136,9 +138,9 @@ describe('TraeX auto-model real Worker and PTY', () => {
     await f.wait(() => f.messages.some(message => message.type === 'claude_exit'), 'genuine replacement crash');
     f.child.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
     await f.wait(() => interruptionNotices(f.messages).length === 1, 'genuine interruption notice');
-    await f.wait(() => rows(f.submissions).length === 3, 'genuine restart continuation');
+    await f.wait(() => rows(f.submissions).length === 4, 'genuine restart continuation');
     expect(interruptionNotices(f.messages)[0]).toMatchObject({ turnId: 'om_original' });
-    expect(rows(f.submissions)[2].text).toContain(interruptionNote());
+    expect(rows(f.submissions)[3].text).toContain(interruptionNote());
     expect(rows(f.submissions).filter(row => row.text.startsWith('original ask'))).toHaveLength(1);
   }, 60_000);
 
@@ -152,7 +154,7 @@ describe('TraeX auto-model real Worker and PTY', () => {
     f.child.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
     await f.wait(() => interruptionNotices(f.messages).length === 1, 'failed replacement interruption notice');
     expect(interruptionNotices(f.messages)[0]).toMatchObject({ turnId: 'om_original' });
-    expect(rows(f.launches).map(row => row.model)).toEqual(['core', 'last', 'last']);
+    expect(rows(f.launches).map(row => row.model)).toEqual(['core', 'backup', 'backup']);
     expect(rows(f.submissions).filter(row => row.text.startsWith('original ask'))).toHaveLength(1);
   }, 60_000);
 
@@ -271,7 +273,7 @@ describe('TraeX auto-model real Worker and PTY', () => {
     const f = await fixture(true, 'busy', false, undefined, false, undefined, true);
     expect(f.init.resume).toBe(false);
     f.child.send({ type: 'message', content: 'fresh original ask', turnId: 'om_fresh' } satisfies DaemonToWorker);
-    await f.wait(() => rows(f.submissions).length === 2, 'fresh-topic capacity switch');
+    await f.wait(() => rows(f.submissions).length === 3, 'fresh-topic sequential capacity switches');
     const currentRuntime = () => f.messages.filter(message => message.type === 'active_runtime')
       .map(message => message.traexAutoModelRuntime).filter(Boolean).at(-1);
     await f.wait(() => currentRuntime()?.waitingOnFinalModel === true, 'final-model hold published');
@@ -283,14 +285,14 @@ describe('TraeX auto-model real Worker and PTY', () => {
     const readyCount = f.messages.filter(message => message.type === 'prompt_ready').length;
     f.child.send({ type: 'restart', reason: 'operator', model: 'core', codexRpcInput: false,
       traexAutoModel: f.init.traexAutoModel } satisfies DaemonToWorker);
-    await f.wait(() => rows(f.launches).length === 3
+    await f.wait(() => rows(f.launches).length === 4
       && f.messages.filter(message => message.type === 'prompt_ready').length > readyCount, 'same-worker restarted CLI ready');
-    expect(rows(f.launches).map(row => row.model)).toEqual(['core', 'last', 'last']);
-    expect(rows(f.launches)[2].args).toEqual(rows(f.launches)[1].args);
+    expect(rows(f.launches).map(row => row.model)).toEqual(['core', 'backup', 'last', 'last']);
+    expect(rows(f.launches)[3].args).toEqual(rows(f.launches)[2].args);
 
     const queryCount = rows(f.rpcRequests).length;
     await new Promise(resolveWait => setTimeout(resolveWait, 2_400));
-    expect(rows(f.launches)).toHaveLength(3);
+    expect(rows(f.launches)).toHaveLength(4);
     expect(rows(f.rpcRequests)).toHaveLength(queryCount);
     expect(currentRuntime()).toMatchObject({ model: 'last', waitingOnFinalModel: true,
       skillCatalogFingerprint: before.skillCatalogFingerprint });
@@ -300,7 +302,7 @@ describe('TraeX auto-model real Worker and PTY', () => {
     writeFileSync(f.release, 'finish resumed turn');
     f.child.send({ type: 'message', content: 'next ask after restart', turnId: 'om_after_restart' } satisfies DaemonToWorker);
     await f.wait(() => rows(f.submissions).some(row => row.text.startsWith('next ask after restart')), 'input after restart');
-    expect(rows(f.launches)).toHaveLength(3);
+    expect(rows(f.launches)).toHaveLength(4);
     expect(rows(f.submissions).filter(row => row.text.startsWith('fresh original ask'))).toHaveLength(1);
     expect(rows(f.submissions).slice(1).filter(row => row.text.includes('botmux_skills_refresh'))).toEqual([]);
   }, 80_000);
@@ -466,36 +468,37 @@ describe('TraeX auto-model real Worker and PTY', () => {
       .toEqual([expect.objectContaining({ model: 'last' })]);
   }, 60_000);
 
-  it('when all loads are high, holds the lowest allowlisted model and publishes its card identity', async () => {
+  it('when all loads are high, tries every allowlisted model in order, holds the last model and publishes its card identity', async () => {
     const f = await fixture(true, 'busy', false, { global: true, override: false });
     f.child.send({ type: 'message', content: 'original ask', turnId: 'om_first' } satisfies DaemonToWorker);
-    await f.wait(() => rows(f.submissions).length === 2, 'lowest-load continuation');
-    // A walk to 'backup' means the capacity load read was unavailable or its
-    // reply was discarded; the worker log names which (#3535).
-    expect(rows(f.launches).map(row => row.model), f.logs.join('')).toEqual(['core', 'last']);
+    await f.wait(() => f.messages.some(message => message.type === 'user_notify' && message.message.includes('保持等待')), 'final-model hold after trying all high-load models', 55_000);
+    expect(rows(f.launches).map(row => row.model), f.logs.join('')).toEqual(['core', 'backup', 'last']);
     expect(rows(f.launches)[0].args).toContain('model_reasoning_effort="high"');
     expect(rows(f.launches)[0].args).toContain('model_backend_variant="standard"');
     expect(rows(f.launches)[1].args).toContain('model_reasoning_effort="xhigh"');
-    expect(rows(f.launches)[1].args).toContain('model_backend_variant="max"');
-    expect(rows(f.submissions).map(row => row.model)).toEqual(['core', 'last']);
+    expect(rows(f.launches)[1].args).toContain('model_backend_variant="standard"');
+    expect(rows(f.launches)[2].args).toContain('model_reasoning_effort="xhigh"');
+    expect(rows(f.launches)[2].args).toContain('model_backend_variant="max"');
+    expect(rows(f.submissions).map(row => row.model)).toEqual(['core', 'backup', 'last']);
     await f.wait(() => f.messages.some(message => message.type === 'active_runtime' && message.model === 'last'), 'card model identity');
     expect(f.messages).toContainEqual(expect.objectContaining({ type: 'active_runtime', model: 'last',
       reasoningEffort: 'xhigh', modelBackendVariant: 'max' }));
-    expect(f.messages.filter(message => message.type === 'user_notify' && message.message.includes('120%'))).toHaveLength(1);
+    expect(f.messages.filter(message => message.type === 'user_notify' && message.message.includes('160%'))).toHaveLength(1);
+    expect(f.messages.filter(message => message.type === 'user_notify' && message.message.includes('120%'))).toHaveLength(2);
     await new Promise(resolveWait => setTimeout(resolveWait, 2_400));
-    expect(rows(f.launches)).toHaveLength(2);
+    expect(rows(f.launches)).toHaveLength(3);
     expect(rows(f.submissions).filter(row => row.text.startsWith('original ask'))).toHaveLength(1);
-    // Initial catalog + capacity load + replacement catalog; no inference RPC.
+    // Three launch catalogs and one load check for each queued candidate; no inference RPC.
     expect(rows(f.rpcRequests).map(row => row.method)).toEqual(
-      Array.from({ length: 3 }, () => ['initialize', 'initialized', 'model/list']).flat(),
+      Array.from({ length: 6 }, () => ['initialize', 'initialized', 'model/list']).flat(),
     );
     writeFileSync(f.release, 'go');
     f.child.send({ type: 'message', content: 'next ask', turnId: 'om_next' } satisfies DaemonToWorker);
     await f.wait(() => rows(f.submissions).some(row => row.text === 'next ask'), 'sticky input without repeated skill catalog');
-    expect(rows(f.launches).map(row => row.model)).toEqual(['core', 'last']);
+    expect(rows(f.launches).map(row => row.model)).toEqual(['core', 'backup', 'last']);
     expect(f.messages).toContainEqual(expect.objectContaining({ type: 'active_runtime',
       traexAutoModelRuntime: expect.objectContaining({ model: 'last', waitingOnFinalModel: true }) }));
-  }, 55_000);
+  }, 65_000);
 
   it('prefers the earlier available model, proceeds if it queues, then retains it for the next turn', async () => {
     // Last positional arg: hold the 2nd capacity-switch notice in the worker

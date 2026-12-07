@@ -40,6 +40,7 @@ import {
   LARK_CODE_EPHEMERAL_DELETED,
   LARK_CODE_EPHEMERAL_NOT_GROUP,
   LARK_CODE_MESSAGE_DELETED,
+  LARK_CODE_MESSAGE_INVISIBLE,
   LARK_CODE_MESSAGE_RECALL_EXPIRED,
   LARK_CODE_MESSAGE_UPDATE_EXPIRED,
   LARK_CODE_MESSAGE_WITHDRAWN,
@@ -49,6 +50,7 @@ import {
   classifyContactErrorCode,
   type DefinitiveContactErrorCode,
 } from './lark-errors.js';
+import { getVisibleThreadMessage, rememberVisibleThreadMessage } from './visible-thread-fallback.js';
 import type { ChatContext } from '../../types.js';
 import { downloadResourceWithRange, getResourceErrorCode, isResourceSizeLimitError, LARK_RESOURCE_SIZE_LIMIT_CODE, ResourceTooLargeError, type ResourceStream } from './resource-range-download.js';
 import { fdWriteAll } from './async-fd.js';
@@ -504,44 +506,114 @@ export async function replyMessage(
       ? JSON.stringify({ text: content })
       : msgType === 'interactive' ? stampBotmuxCallbackMarkers(content) : content;
 
+    const sendReply = (targetMessageId: string) => c.im.v1.message.reply({
+      path: { message_id: targetMessageId },
+      data: {
+        msg_type: msgType as any,
+        content: body,
+        ...(replyInThread ? { reply_in_thread: true } : {}),
+        uuid: wireUuid,
+      },
+    });
+
+    let effectiveTargetId = messageId;
     let res: any;
-    try {
-      res = await c.im.v1.message.reply({
-        path: { message_id: messageId },
-        data: {
-          msg_type: msgType as any,
-          content: body,
-          ...(replyInThread ? { reply_in_thread: true } : {}),
-          uuid: wireUuid,
-        },
-      });
-    } catch (err: any) {
-      onReplyRejected(err);
-      if (getLarkErrorCode(err) === LARK_CODE_MESSAGE_WITHDRAWN) {
-        throw withdrawnWriteError(larkAppId, messageId);
+    const tryFallbackForInvisibleRoot = async (): Promise<any | undefined> => {
+      if (!replyInThread) return undefined;
+      const fallbackId = getVisibleThreadMessage(larkAppId, messageId);
+      if (!fallbackId || fallbackId === messageId) return undefined;
+      logger.warn(
+        `[lark] Reply target ${messageId} is invisible to bot (${LARK_CODE_MESSAGE_INVISIBLE}); `
+        + `retrying in-thread reply via visible thread message ${fallbackId}`,
+      );
+      // Unconditional same-thread proof for the remembered anchor. The map is
+      // rebuilt from event/session data and a stale or cross-chat entry must
+      // never redirect a reply into another thread/group: legacy policy has no
+      // pre-send guard, so verify the fallback's own root here for every
+      // policy and fail closed on any mismatch or unreadable state.
+      const fallbackDetail = await topicLookup.lookup(larkAppId, fallbackId);
+      const fallbackItem = (fallbackDetail?.items ?? []).find(
+        (item: { message_id?: string }) => item.message_id === fallbackId,
+      ) as { deleted?: boolean; root_id?: string } | undefined;
+      // Live Feishu message reads carry an explicit `deleted: false`; a missing
+      // or non-boolean marker is an unconfirmed state and must fail closed,
+      // matching readAvailableMessage's `deleted === false` contract.
+      if (!fallbackItem || fallbackItem.deleted !== false || fallbackItem.root_id !== messageId) {
+        throw new TopicSendError(
+          'TOPIC_SEND_CHECK_FAILED',
+          `回退消息 ${fallbackId} 不属于原话题 ${messageId} 或状态无法确认，停止发送；不要改发其他位置。`,
+        );
       }
-      throw err;
+      await assertMessageWriteAllowed(larkAppId, fallbackId, topicLookup.lookup);
+      // The fallback is a second real provider attempt: the beforeWrite source
+      // authority fence must be revalidated immediately before it (its
+      // contract covers every provider attempt, not just the first reply).
+      await options?.beforeWrite?.(topicLookup.lookup);
+      effectiveTargetId = fallbackId;
+      let retryRes: any;
+      try {
+        retryRes = await sendReply(fallbackId);
+      } catch (retryErr: any) {
+        onReplyRejected(retryErr);
+        if (getLarkErrorCode(retryErr) === LARK_CODE_MESSAGE_WITHDRAWN) {
+          throw withdrawnWriteError(larkAppId, fallbackId);
+        }
+        throw retryErr;
+      }
+      if (retryRes.code !== 0) {
+        const retryError = larkApiError('reply message', retryRes);
+        onReplyRejected(retryError);
+        if (retryRes.code === LARK_CODE_MESSAGE_WITHDRAWN) throw withdrawnWriteError(larkAppId, fallbackId);
+        throw retryError;
+      }
+      return retryRes;
+    };
+
+    try {
+      res = await sendReply(messageId);
+    } catch (err: any) {
+      if (getLarkErrorCode(err) === LARK_CODE_MESSAGE_INVISIBLE) {
+        const retried = await tryFallbackForInvisibleRoot();
+        if (retried) res = retried;
+      }
+      if (!res) {
+        onReplyRejected(err);
+        if (getLarkErrorCode(err) === LARK_CODE_MESSAGE_WITHDRAWN) {
+          throw withdrawnWriteError(larkAppId, messageId);
+        }
+        throw err;
+      }
     }
 
     if (res.code !== 0) {
-      const error = larkApiError('reply message', res);
-      onReplyRejected(error);
-      if (res.code === LARK_CODE_MESSAGE_WITHDRAWN) throw withdrawnWriteError(larkAppId, messageId);
-      throw error;
+      if (res.code === LARK_CODE_MESSAGE_INVISIBLE) {
+        const retried = await tryFallbackForInvisibleRoot();
+        if (retried) res = retried;
+      }
+      if (res.code !== 0) {
+        const error = larkApiError('reply message', res);
+        onReplyRejected(error);
+        if (res.code === LARK_CODE_MESSAGE_WITHDRAWN) throw withdrawnWriteError(larkAppId, messageId);
+        throw error;
+      }
     }
 
     const replyId = res.data?.message_id;
     if (!replyId) throw new Error('No message_id in reply response');
+    if (replyInThread) {
+      const threadRoot = typeof res.data?.root_id === 'string' && res.data.root_id ? res.data.root_id : messageId;
+      rememberVisibleThreadMessage(larkAppId, threadRoot, replyId);
+    }
     if (msgType === 'interactive') {
       recordCardSnapshot(replyId, body, {
         larkAppId,
         ...(typeof hookContext?.chatId === 'string' ? { chatId: hookContext.chatId } : {}),
       });
     }
-    logger.info(`Replied ${replyId} to message ${messageId} [msgType=${msgType}, replyInThread=${replyInThread}]`);
-    await recordPublishedGroupContext(larkAppId, { ...res.data, parent_id: messageId }, body, msgType,
+    logger.info(`Replied ${replyId} to message ${effectiveTargetId} [msgType=${msgType}, replyInThread=${replyInThread}]`);
+    await recordPublishedGroupContext(larkAppId, { ...res.data, parent_id: effectiveTargetId }, body, msgType,
       typeof hookContext?.chatId === 'string' ? hookContext.chatId : undefined, options?.groupContextAuthorOrigin,
-      replyInThread ? { conversationScope: 'thread' } : {}, messageId);
+      replyInThread ? { conversationScope: 'thread' } : {}, effectiveTargetId);
     await emitOutboundHookIfAllowed(options, 'outbound.reply', {
         ...hookContext,
         larkAppId,

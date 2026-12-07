@@ -12,6 +12,17 @@ const groupId = /^oc_[\w-]+$/;
 const messageId = /^om_[\w-]+$/;
 const threadId = /^omt_[\w-]+$/;
 
+/**
+ * The improvement expansion only fills a 24-chat evidence budget and its read
+ * calls carry a short per-request timeout, so its group traversal keeps the
+ * historical 100-page bound: a huge retained-chat history must not turn a
+ * scheduled analysis into a full-history scan. A bound exhaustion fails the
+ * expansion only (the caller records expansion_list_unavailable and keeps the
+ * bound Oncall groups). The owner-group-follow baseline uses the much higher
+ * OWNER_FOLLOW_CHAT_PAGE_LIMIT instead.
+ */
+export const IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT = 100;
+
 export function evidenceText(raw: string): string {
   const cleaned = raw
     .replace(/<attachments\b[^>]*>[\s\S]*?<\/attachments>/gi, '')
@@ -74,7 +85,9 @@ export async function* improvementChatCandidates(
     if (broad) {
       if (!remaining) { onTruncation?.(); return; }
       const excluded = new Set(expansion.excludeChatIds);
-      for await (const { chats, hasMore } of ownerFollowChatPages(page)) {
+      for await (const { chats, hasMore } of ownerFollowChatPages(page, {
+        maxPages: IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT, signal,
+      })) {
         signal.throwIfAborted();
         const eligible = chats.filter(chat => !seen.has(chat.chatId) && !excluded.has(chat.chatId));
         const picked = eligible.slice(0, remaining);
@@ -87,7 +100,9 @@ export async function* improvementChatCandidates(
       }
       return;
     }
-    for (const chat of await listOwnerFollowChatItems(page)) {
+    for (const chat of await listOwnerFollowChatItems(page, {
+      maxPages: IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT, signal,
+    })) {
       if (seen.has(chat.chatId) || !evaluateOwnerGroupFollowFilter(expansion, chat).matched) continue;
       if (remaining === 0) { onTruncation?.(); return; }
       remaining--;

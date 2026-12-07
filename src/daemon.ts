@@ -30,6 +30,7 @@ import { recordDeploymentContinuation, cancelDeploymentContinuation } from './se
 import { deploymentContinuationAuthority } from './core/deployment-continuation-authority.js';
 import { shareVcMeetingSummary } from './services/vc-meeting-summary-share.js';
 import { getChatRoutingFacts, isCurrentBotInChat, resolveUnionIdFromOpenIdStrict } from './im/lark/client.js';
+import { seedVisibleThreadMessagesFromSession } from './im/lark/visible-thread-fallback.js';
 import { handleSandboxSendRouteRequest, SANDBOX_SEND_ROUTE_AUTHORIZE_ROUTE } from './core/sandbox-send-route.js';
 import { currentGatewayCallerOpenId } from './core/gateway-turn-caller.js';
 import { buildSessionChatContext, handleSessionChatTool, SESSION_CHAT_TOOLS_ROUTE } from './core/session-chat-tools.js';
@@ -1418,6 +1419,8 @@ import { resolveDocumentAskDelivery } from './core/doc-comment-ask.js';
 import { isHumanOpenId } from './im/lark/client.js';
 import { submitDocumentAskReply } from './core/ask-broker.js';
 import { shouldReturnAskStartupNotReady, isNativeAsyncAskOrigin, NATIVE_STANDALONE_ASK_ORIGIN } from './core/ask-types.js';
+import { isHookPermissionAsk } from './core/ask-hook/types.js';
+import { getHookAdapter } from './core/ask-hook/registry.js';
 import { computeCocoPickerKeys } from './core/coco-picker-keys.js';
 import { createLarkAskCardDispatcher } from './im/lark/ask-card.js';
 import { replyCardAskTarget } from './core/turn-reply-ask.js';
@@ -1699,6 +1702,11 @@ async function restoreSessionsAndScheduleStartupRecovery(opts: {
   driveRestoredPrincipalLane: (ds: DaemonSession) => void;
 }): Promise<Array<XpiSharedCwdStartupNotice | PrincipalLaneStartupNotice>> {
   const restoredQuarantineNotices = await opts.restoreSessions();
+  for (const ds of activeSessions.values()) {
+    if (ds.larkAppId === opts.larkAppId) {
+      seedVisibleThreadMessagesFromSession(opts.larkAppId, ds.session);
+    }
+  }
   const restoredAt = Date.now();
   const quarantineNotices = restoredQuarantineNotices ?? [];
   scheduleRestoredStreamingCardPinRecovery(opts.larkAppId);
@@ -13620,6 +13628,15 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
     ? askSession.session.cliLaunchSnapshot?.cliId
       ?? askSession.session.cliId ?? getBot(askSession.larkAppId).config.cliId
     : undefined;
+  if (boundAsk.originKind === 'hook') {
+    const hookAdapter = asyncCliId ? getHookAdapter(asyncCliId) : undefined;
+    // Only an adapter that can actually emit PermissionRequest may mint the
+    // permission identity. Unknown/missing adapters keep the legacy shape
+    // fail-closed; known ordinary-question adapters (notably CoCo) do not.
+    const permissionRequest = isHookPermissionAsk(boundAsk)
+      && (!hookAdapter || !!hookAdapter.parsePermissionRequest);
+    boundAsk = { ...boundAsk, permissionRequest };
+  }
   // A TUI Codex session has no app-server input channel, but it still writes
   // the question to its rollout and consumes the native reply envelope as a
   // normal user message. The hybrid RPC mode keeps the existing app-server
@@ -13635,6 +13652,37 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
   const askWorker = askSession?.worker;
   const askOrigin = askSession?.managedTurnOrigin;
   const askWorkerGeneration = askSession?.workerGeneration;
+  // A hook permission card approves one tool call of one live execution. Bind
+  // it to the session, routing generation, worker and turn seen here: a card
+  // left by an earlier worker, restart or turn must not be registered, and its
+  // answer must not reach the hook once any of them changed while it waited.
+  const permissionAsk = isHookPermissionAsk(boundAsk);
+  const permissionOwner = askSession?.session.ownerOpenId;
+  const permissionTurnId = askOrigin?.turnId;
+  const permissionAttempt = askOrigin?.dispatchAttempt;
+  const currentTerminalLocalTurnId = () => {
+    if (!askSession) return undefined;
+    const local = askSession.activeTerminalLocalTurn;
+    return local && local.workerGeneration === askSession.workerGeneration ? local.turnId : undefined;
+  };
+  const permissionTerminalTurnId = currentTerminalLocalTurnId();
+  const permissionAskIsCurrent = () => !!askSession && !!askGeneration
+    && findActiveBySessionId(boundAsk.sessionId) === askSession
+    && isCurrentRoutingGeneration(askGeneration)
+    && askSession.larkAppId === boundAsk.larkAppId && askSession.chatId === boundAsk.chatId
+    && (askSession.session.scope === 'chat' ? null : askSession.session.rootMessageId) === boundAsk.rootMessageId
+    && askSession.session.ownerOpenId === permissionOwner
+    && !!askWorker && !askWorker.killed && askSession.worker === askWorker
+    && askSession.workerGeneration === askWorkerGeneration
+    // A claimed turn must equal the exact live managed or terminal-local turn.
+    // No-origin legacy terminal requests remain supported, but once registered
+    // their captured terminal identity may not advance or disappear either.
+    && (typeof body.originTurnId !== 'string'
+      || body.originTurnId === (permissionTurnId ?? permissionTerminalTurnId))
+    && (body.originDispatchAttempt === undefined || body.originDispatchAttempt === permissionAttempt)
+    && askSession.managedTurnOrigin?.turnId === permissionTurnId
+    && askSession.managedTurnOrigin?.dispatchAttempt === permissionAttempt
+    && currentTerminalLocalTurnId() === permissionTerminalTurnId;
   try {
     documentDelivery = askSession
       ? await resolveDocumentAskDelivery(askSession, body.originTurnId,
@@ -13702,6 +13750,7 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
     // Invocation identity (from the hook; enables cross-restart re-attach).
     requestId: boundAsk.requestId,
     originKind: boundAsk.originKind,
+    ...(boundAsk.permissionRequest !== undefined ? { permissionRequest: boundAsk.permissionRequest } : {}),
     ...((documentDelivery?.openId ?? asyncCaller ?? boundAsk.answererOpenId)
       ? { answererOpenId: documentDelivery?.openId ?? asyncCaller ?? boundAsk.answererOpenId } : {}),
     // Authoritative persistence gate (codex P1-4): derive resumability from the
@@ -13710,6 +13759,9 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
     // a restart-surviving mux backend (tmux/herdr/zellij/zmx) is resumable.
     backendSurvivesRestart:
       !!askSession && getSessionPersistentBackendType(askSession) !== undefined,
+    // The broker must reject a stale click itself, before allow_always can
+    // persist auto-approval. The post-answer fence below still guards delivery.
+    ...(permissionAsk ? { permissionOriginIsCurrent: permissionAskIsCurrent } : {}),
   };
   // chat-scope 的调用身份仍是 root=null；冻结提问话题供发卡与文字隔离使用。
   // 内嵌 ask 也保留该位置，避免回复卡尚无 messageId 时首发到群外层或共用会话时吞掉其它话题的输入。
@@ -13732,6 +13784,9 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
     logger.warn(`[ask:${boundAsk.sessionId.slice(0, 8)}] --mention ${requestedMention.slice(0, 12)} is not a human of this app; card sent without the mention`);
   }
   const presentation = { ...cardRoot, ...(mentionedOpenId ? { mentionedOpenId } : {}) };
+  if (permissionAsk && !permissionAskIsCurrent()) {
+    return jsonRes(res, 409, { ok: false, error: 'permission_origin_changed' });
+  }
   const managedExplicit = askInput.originKind === 'explicit' && !!askInput.requestId && !!askSession;
   const explicitInput = { ...askInput, originKind: 'host_explicit', requestId: askInput.requestId! };
   if (body.acknowledge === true) {
@@ -13756,6 +13811,10 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
       : undefined, presentation)
     : await registerAskForResponse({ ...askInput, ...presentation }, res);
   if (res.destroyed) return;
+  if (permissionAsk && result.kind === 'answered' && !permissionAskIsCurrent()) {
+    return jsonRes(res, 200, { kind: 'invalidated', reason: 'permission origin changed',
+      failureCode: 'permission_origin_changed', selected: null, by: null, comment: null, timedOut: false });
+  }
 
   if (boundAsk.originKind === NATIVE_STANDALONE_ASK_ORIGIN && askSession && result.kind === 'answered') {
     const actor = askAnswerActorFor(result);

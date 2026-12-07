@@ -184,4 +184,15 @@ describe('scratchFailureNotice', () => {
     expect(text).toContain('sudo apt-get install -y fuse-overlayfs');
     expect(scratchFailureNotice({ reason: 'stale-mount', detail: '/d/sandboxes/s/root' })).toContain('umount -R /d/sandboxes/s/root');
   });
+
+  it('reports actionable notices for mac-qoder-root-sealed and mac-atomcode-root-sealed', () => {
+    expect(SCRATCH_FAILURE_REASONS).toContain('mac-qoder-root-sealed');
+    expect(SCRATCH_FAILURE_REASONS).toContain('mac-atomcode-root-sealed');
+    const qoderNotice = scratchFailureNotice({ reason: 'mac-qoder-root-sealed', detail: '/Users/u/.botmux/q overlaps /Users/u/.botmux' });
+    expect(qoderNotice).toContain('QODER_CONFIG_DIR');
+    expect(qoderNotice).toContain('/Users/u/.botmux/q overlaps /Users/u/.botmux');
+    const atomcodeNotice = scratchFailureNotice({ reason: 'mac-atomcode-root-sealed', detail: '/Users/u/.botmux/a overlaps /Users/u/.botmux' });
+    expect(atomcodeNotice).toContain('ATOMCODE_HOME');
+    expect(atomcodeNotice).toContain('/Users/u/.botmux/a overlaps /Users/u/.botmux');
+  });
 });

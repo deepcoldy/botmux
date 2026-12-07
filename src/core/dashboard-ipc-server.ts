@@ -564,6 +564,7 @@ import {
 } from '../dashboard/session-history-structured.js';
 import {
   handleImUserBridgeStatusRequest,
+  handleImUserBridgeMembersRequest,
   handleReactAsUserRequest,
   handleSendAsUserRequest,
 } from '../dashboard/im-user-bridge-api.js';
@@ -9242,6 +9243,14 @@ const daemonImUserBridgeForbiddenPorts = (req: IncomingMessage): Set<number> => 
 ipcRoute('GET', '/api/im-user-bridge/status', async (req, res) => {
   const url = new URL(req.url ?? '/', 'http://localhost');
   await handleImUserBridgeStatusRequest(req, res, url, {
+    findSessionRecord: findOwnedSessionRecord,
+    defaultLarkAppId: () => cachedLarkAppId,
+    forbiddenPorts: () => daemonImUserBridgeForbiddenPorts(req),
+  });
+});
+
+ipcRoute('POST', '/api/im-user-bridge/members', async (req, res) => {
+  await handleImUserBridgeMembersRequest(req, res, {
     findSessionRecord: findOwnedSessionRecord,
     defaultLarkAppId: () => cachedLarkAppId,
     forbiddenPorts: () => daemonImUserBridgeForbiddenPorts(req),

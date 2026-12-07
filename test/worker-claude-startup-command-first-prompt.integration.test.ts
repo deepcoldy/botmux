@@ -50,6 +50,7 @@ import { cleanupPrivateTmuxRoot } from './helpers/private-tmux-cleanup.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import { killProcessTree } from './helpers/process-tree.js';
 import { readJsonLines } from './helpers/read-json-lines.js';
+import { createBracketedPasteDecoder } from './helpers/bracketed-paste-collector.js';
 import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
 
 beforeAll(() => {
@@ -169,7 +170,8 @@ const onData = buf => {
   composer += s;
   render();
 };
-setTimeout(() => { ev({ kind: 'ready' }); render(); process.stdin.on('data', onData); }, cfg.bootMs);
+const decodeBracketedPaste = (${createBracketedPasteDecoder.toString()})(text => onData(Buffer.from(text)));
+setTimeout(() => { ev({ kind: 'ready' }); render(); process.stdin.on('data', decodeBracketedPaste); }, cfg.bootMs);
 setInterval(() => {
   if (cfg.holdPromptRecord || released || !cfg.releaseFile || !fs.existsSync(cfg.releaseFile)) return;
   released = true;
@@ -185,8 +187,9 @@ describe('startup fake CLI consumes a byte stream rather than write packets', ()
     const fs = { readFileSync: () => JSON.stringify({ events: 'events', transcript: 'transcript', pidFile: 'pid' }),
       writeFileSync: vi.fn(), mkdirSync: vi.fn(), existsSync: () => false,
       appendFileSync: (path: string, line: string) => { if (path === 'events') events.push(JSON.parse(line)); } };
-    const input = runInNewContext(FAKE_CLAUDE.replace('#!/usr/bin/env node', '').replace('__CONFIG__', '"config"') + '\nonData;', {
+    const input = runInNewContext(FAKE_CLAUDE.replace('#!/usr/bin/env node', '').replace('__CONFIG__', '"config"') + '\ndecodeBracketedPaste;', {
       require: (id: string) => id === 'node:fs' ? fs : { dirname: () => '.' },
+      Buffer,
       process: { argv: [], pid: 123, stdin: { setRawMode: vi.fn(), on: vi.fn() }, stdout: { write: vi.fn() } },
       setTimeout: vi.fn(), setInterval: vi.fn(), clearInterval: vi.fn(),
     }) as (chunk: Buffer) => void;
@@ -205,6 +208,14 @@ describe('startup fake CLI consumes a byte stream rather than write packets', ()
     h.input('/effort xhigh\rfirst question\r');
     expect(h.events.filter(event => event.kind === 'paste')).toHaveLength(1);
     expect(h.events.filter(event => event.kind === 'submit')).toEqual([]);
+  });
+
+  it('decodes an explicit command paste before its independent Enter', () => {
+    const h = inputStream();
+    h.input('\x1b[200~/effort xhigh\x1b[201~');
+    h.input('\r');
+    expect(h.events.filter(event => event.kind === 'chunk').map(event => event.text)).toEqual(['/effort xhigh', '\r']);
+    expect(h.events.filter(event => event.kind === 'submit').map(event => event.text)).toEqual(['/effort xhigh']);
   });
 });
 

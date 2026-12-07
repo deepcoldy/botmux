@@ -105,10 +105,10 @@ describe('bounded per-turn model access recovery', () => {
     expect(pool.awaitingModelActivity()).toBe(false);
     expect(pool.currentModel()).toBe(models[2]);
   });
-  it('skips known busy candidates to try the first later known-available model', () => {
+  it('tries the next candidate in pool order even when its reported load exceeds 100%', () => {
     const pool = create();
     expect(commit(pool, pool.observeModelAccessFailure('turn', loadMap([0, 200, 60, 10])))).toMatchObject({
-      toModel: models[2], loadPercent: 60,
+      toModel: models[1], reason: 'model_access_restricted', loadPercent: 200,
     });
   });
   it('tries unknown-load candidates without claiming a non-queued load', () => {
@@ -144,17 +144,17 @@ describe('bounded per-turn model access recovery', () => {
     commit(pool, pool.observeModelAccessFailure('turn', loads));
     commit(pool, pool.observeModelAccessFailure('turn', loads));
     commit(pool, confirmedQueue(pool, loads, 15));
-    expect(commit(pool, pool.observeModelAccessFailure('turn', loads))).toMatchObject({ toModel: models[2], reason: 'lowest_load' });
+    expect(commit(pool, pool.observeModelAccessFailure('turn', loads))).toMatchObject({ toModel: models[2], reason: 'queued_wait' });
     expect(pool.runtimeState('native').waitingOnFinalModel).toBe(true);
     expect(pool.observeModelAccessFailure('turn', loads)).toMatchObject({ kind: 'exhausted', restrictionRecovery: true });
   });
-  it('uses actual queue evidence when the load catalog is unavailable', () => {
+  it('falls back to the last queued unblocked candidate when the load catalog is unavailable', () => {
     const pool = create();
     commit(pool, pool.observeModelAccessFailure('turn', null));
     commit(pool, pool.observeModelAccessFailure('turn', null));
     commit(pool, confirmedQueue(pool, null, 9));
     expect(commit(pool, pool.observeModelAccessFailure('turn', null))).toMatchObject({
-      toModel: models[2], reason: 'shortest_queue', queuePosition: 9,
+      toModel: models[2], reason: 'queued_wait',
     });
   });
   it('preserves queue evidence even when the queue exposes no rank', () => {
@@ -173,7 +173,7 @@ describe('bounded per-turn model access recovery', () => {
     expect(commit(pool, confirmedQueue(pool, loadMap([0, 10, 200, 300]))).toModel).toBe(models[2]);
     expect(commit(pool, pool.observeModelAccessFailure('turn', loadMap([0, 10, 200, 300]))).toModel).toBe(models[3]);
   });
-  it('retains recent queue ranks through disk persistence and a fresh controller', () => {
+  it('falls back to the last queued candidate without backtracking by queue rank after disk persistence', () => {
     const pool = create(); commit(pool, pool.observeModelAccessFailure('turn', null));
     commit(pool, confirmedQueue(pool, null, 1));
     commit(pool, confirmedQueue(pool, null, 99));
@@ -181,10 +181,10 @@ describe('bounded per-turn model access recovery', () => {
     const path = join(root, 'runtime.json'); writeFileSync(path, JSON.stringify(pool.runtimeState('native')));
     const restored = new TraexAutoModelController(config, JSON.parse(readFileSync(path, 'utf8')));
     expect(restored.observeModelAccessFailure('turn', null)).toMatchObject({
-      kind: 'switch', toModel: models[1], queuePosition: 1, reason: 'shortest_queue',
+      kind: 'switch', toModel: models[2], reason: 'queued_wait',
     });
   });
-  it('does not trust stale, future, invalid or out-of-pool persisted queue ranks', () => {
+  it('sanitizes stale, future, invalid or out-of-pool persisted queue ranks without affecting deterministic fallback', () => {
     const pool = create(); commit(pool, pool.observeModelAccessFailure('turn', null));
     commit(pool, confirmedQueue(pool, null, 1)); commit(pool, confirmedQueue(pool, null, 99));
     const state = pool.runtimeState('native');
@@ -199,7 +199,7 @@ describe('bounded per-turn model access recovery', () => {
     ];
     const restored = new TraexAutoModelController(config, state);
     expect(restored.runtimeState('native').modelAccessRecovery?.queuePositions).toHaveLength(1);
-    expect(restored.observeModelAccessFailure('turn', null)).toMatchObject({ toModel: models[1], queuePosition: 1 });
+    expect(restored.observeModelAccessFailure('turn', null)).toMatchObject({ toModel: models[2], reason: 'queued_wait' });
   });
   it('accepts legacy access-recovery state without persisted queue ranks', () => {
     const pool = create(); commit(pool, pool.observeModelAccessFailure('turn', null));
@@ -248,7 +248,7 @@ describe('bounded per-turn model access recovery', () => {
     expect(pool.observeModelAccessFailure('stale', null)).toEqual({ kind: 'none' });
     expect(pool.runtimeState('native').modelAccessRecovery).toBeUndefined();
     commit(pool, pool.observeModelAccessFailure('turn', null));
-    expect(pool.commitSwitch({ kind: 'switch', reason: 'lowest_load', turnId: 'turn', fromModel: models[1]!, toModel: models[0]!, toIndex: 0 })).toBe(false);
+    expect(pool.commitSwitch({ kind: 'switch', reason: 'queued_wait', turnId: 'turn', fromModel: models[1]!, toModel: models[0]!, toIndex: 0 })).toBe(false);
   });
   it('leaves quota-only capacity policy unchanged until an access failure starts recovery', () => {
     const pool = create({ trigger: 'quota' });

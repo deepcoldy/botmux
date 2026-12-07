@@ -2208,6 +2208,7 @@ describe('bot→bot input on a session with a running turn', () => {
     const serial = await send('om_serial_bot', 'Here is the review result', { openId: 'ou_peer_bot', type: 'app' });
     expect(serial).toMatchObject({ queueAfterActiveTurn: true, trustedCaller: { senderType: 'bot' } });
     expect(serial).not.toHaveProperty('foreignBotInput');
+    expect(serial).not.toHaveProperty('steeredBotInput');
   });
 
   it('keeps a human follow-up on the CLI busy-input path', async () => {
@@ -2255,6 +2256,7 @@ describe('bot→bot input on a session with a running turn', () => {
     ]), ctxFor('om_post_plain'));
     const plain = captured('om_post_plain');
     expect(plain).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true });
+    expect(plain).not.toHaveProperty('steeredBotInput');
     expect(plain.content).toContain('here is the review result');
 
     // The spaced display name is rendered from the inline at node; same-line @steer is consumed.
@@ -2266,6 +2268,7 @@ describe('bot→bot input on a session with a running turn', () => {
     expect(steered).toBeDefined();
     expect(steered).not.toHaveProperty('queueAfterActiveTurn');
     expect(steered).not.toHaveProperty('foreignBotInput');
+    expect(steered).toMatchObject({ steeredBotInput: true });
     expect(steered.content).toContain('fix the rebase first');
     expect(steered.content).not.toContain('@steer');
     expect(steered.content).toContain('@Claude Code');
@@ -2290,6 +2293,7 @@ describe('bot→bot input on a session with a running turn', () => {
     expect(ja).toBeDefined();
     expect(ja).not.toHaveProperty('queueAfterActiveTurn');
     expect(ja).not.toHaveProperty('foreignBotInput');
+    expect(ja).toMatchObject({ steeredBotInput: true });
     expect(ja.content).toContain('fix the locale and card shapes');
     expect(ja.content).not.toContain('@steer');
 
@@ -2358,6 +2362,7 @@ describe('bot→bot input on a session with a running turn', () => {
     expect(routed).toBeDefined();
     expect(routed).not.toHaveProperty('queueAfterActiveTurn');
     expect(routed).not.toHaveProperty('foreignBotInput');
+    expect(routed).toMatchObject({ steeredBotInput: true });
     expect(routed.content).toContain('fix it');
     expect(routed.content).not.toContain('@steer');
   });
@@ -2438,6 +2443,7 @@ describe('bot→bot input on a session with a running turn', () => {
     expect(replayed).toBeDefined();
     expect(replayed).not.toHaveProperty('queueAfterActiveTurn');
     expect(replayed).not.toHaveProperty('foreignBotInput');
+    expect(replayed).toMatchObject({ steeredBotInput: true });
     // The fresh join session may wrap the first turn with opening context; the
     // replay body itself must survive verbatim and carry no directive.
     expect(replayed.content).toContain('Use the new API');
