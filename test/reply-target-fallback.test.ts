@@ -209,6 +209,7 @@ describe('rehomeReplyTargetState', () => {
     ds.session.turnReplyContexts = {
       om_cross: {
         target: { mode: 'plain', chatId: 'oc_source' },
+        requesterOpenId: 'ou_stranger_b', requesterIsBot: false, sourceMessageId: 'om_cross',
         replyTargetSenderOpenId: 'ou_stranger_b', replyTargetSenderIsBot: false, crossChatOrigin,
       },
     };
@@ -222,6 +223,9 @@ describe('rehomeReplyTargetState', () => {
     rehomeReplyTargetState(ds as DaemonSession);
 
     expect(ds.session.turnReplyContexts.om_cross.crossChatOrigin).toEqual(crossChatOrigin);
+    expect(ds.session.turnReplyContexts.om_cross).toMatchObject({
+      requesterOpenId: 'ou_stranger_b', requesterIsBot: false, sourceMessageId: 'om_cross',
+    });
     expect(pickTurnReplyTarget(ds.session, 'om_cross')?.crossChatOrigin).toEqual(crossChatOrigin);
     expect(registryTurnMayAuthenticateHuman(ds.session, 'om_cross')).toBe(false);
     expect(registryEntryProvesHumanSender(pickTurnReplyTarget(ds.session, 'om_cross'))).toBe(false);

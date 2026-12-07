@@ -58,7 +58,7 @@ function runCli(args: string[], env: NodeJS.ProcessEnv): Promise<{
 const replyCaptureFixture = join(__dirname, 'fixtures', 'send-reply-card-capture.ts');
 
 /** Run `botmux send` through the real CLI with Lark HTTP captured (no network). */
-function runCapturedSend(args: string[], session: Record<string, unknown>, turnId = 'om_turn_capture') {
+function runCapturedSend(args: string[], session: Record<string, unknown>, turnId = 'om_turn_capture', botConfig = {}) {
   const root = mkdtempSync(join(tmpdir(), 'botmux-send-capture-'));
   const dataDir = join(root, 'data');
   try {
@@ -66,6 +66,7 @@ function runCapturedSend(args: string[], session: Record<string, unknown>, turnI
     writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({ sessionId: 'sid_capture', turnId }));
     writeFileSync(join(root, 'bots.json'), JSON.stringify([{
       larkAppId: 'cli_test', larkAppSecret: 'test-secret', cliId: 'codex', replyCardMode: 'legacy',
+      ...botConfig,
     }]));
     seedPersistedSessionRows(dataDir, 'cli_test', { sid_capture: {
       sessionId: 'sid_capture', status: 'active', cliId: 'codex', larkAppId: 'cli_test',
@@ -154,6 +155,46 @@ describe('cmdSend hook context wiring', () => {
       expect(result.status).toBe(2);
       expect(result.requests).toEqual([]);
     }
+  }, 40_000);
+
+  it.each([
+    { name: 'default recipient', flags: [], expected: ['ou_requester'] },
+    { name: 'mention-back with multiple participants', flags: ['--mention-back'], expected: ['ou_requester'] },
+    { name: 'an explicit final', flags: ['--mention-back'], expected: ['ou_requester'], final: true },
+    { name: 'explicit recipient', flags: ['--mention', 'ou_0123456789abcdef0123456789abcdef'], expected: ['ou_0123456789abcdef0123456789abcdef'] },
+    { name: 'explicit silence', flags: ['--no-mention'], expected: [] },
+    { name: 'only the durable requester survives', flags: [], expected: ['ou_requester'], pruned: true },
+    { name: 'missing requester', flags: [], expected: [], pruned: true, missing: true },
+    { name: 'a bot does not receive a default wakeup', flags: [], expected: [], pruned: true, bot: true },
+    { name: 'unrelated topic requires a mention decision', flags: [], expected: [], unrelated: true },
+  ])('addresses a followed-thread reply with $name', ({ flags, expected, pruned, missing, bot, unrelated, final }) => {
+    const crossChatOrigin = { sourceChatId: 'oc_test', followedChatId: 'oc_followed', followedRootMessageId: 'om_followed' };
+    const result = runCapturedSend([
+      '--chat-id', 'oc_followed', '--into', unrelated ? 'om_unrelated' : 'om_followed',
+      '--response-kind', final ? 'final' : 'progress', ...flags, 'answer',
+    ], {
+      ownerOpenId: 'ou_owner', quoteTargetId: 'om_newer', quoteTargetSenderOpenId: 'ou_newer',
+      turnReplyContexts: { om_turn_a: {
+        target: { mode: 'thread', rootMessageId: 'om_root' }, crossChatOrigin,
+        ...(pruned && !missing ? { requesterOpenId: 'ou_requester', requesterIsBot: bot === true } : {}),
+      } },
+      replyTargets: pruned ? {} : { om_turn_a: {
+        updatedAt: new Date().toISOString(), crossChatOrigin, senderOpenId: 'ou_requester',
+        participants: [{ openId: 'ou_requester', isBot: false }, { openId: 'ou_other', isBot: false }],
+      } },
+    }, 'om_turn_a', { replyFooterEnabled: false });
+
+    if (unrelated) {
+      expect(result.status, result.stderr).toBe(2);
+      expect(result.requests).toEqual([]);
+      return;
+    }
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.requests).toHaveLength(1);
+    expect(result.requests[0].path).toContain('/messages/om_followed/reply');
+    const card = result.requests[0].body.content as string;
+    expect([...card.matchAll(/<at id=(ou_\w+)><\/at>/g)].map(match => match[1])).toEqual(expected);
+    expect(card).not.toContain('botmux_reply_footer');
   }, 40_000);
 
   it.each(['http_async', 'suppressed'] as const)(

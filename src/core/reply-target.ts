@@ -353,6 +353,36 @@ export function pickTurnReplyTarget(
   return s.currentReplyTarget;
 }
 
+/** Notification identity from the exact inbound turn. A reply/quote author
+ * may differ from the requester, even when the quote was frozen per turn. */
+export function pickTurnReplyRequester(
+  s: Pick<Session, 'replyTargets' | 'quoteTargetId' | 'quoteTargetSenderOpenId' | 'quoteTargetSenderIsBot'> & {
+    turnReplyContexts?: Record<string, Pick<FrozenSessionReplyContext,
+      'requesterOpenId' | 'requesterIsBot' | 'sourceMessageId' | 'quoteTargetId' | 'replyTargetSenderOpenId'
+      | 'replyTargetSenderIsBot' | 'crossChatOrigin'>>;
+  },
+  turnId: string,
+): { openId: string; isBot?: boolean } | undefined {
+  const context = s.turnReplyContexts?.[turnId];
+  const entry = s.replyTargets?.[turnId];
+  const exactQuote = context?.quoteTargetId === turnId || (context?.sourceMessageId !== undefined
+    && context.quoteTargetId === context.sourceMessageId);
+  // Legacy cross-chat contexts used the reply-target fields for the actual
+  // inbound sender. The paired flag only existed when ingestion knew that sender.
+  const exactFollowedSender = context?.crossChatOrigin && context.sourceMessageId === turnId
+    && context.replyTargetSenderIsBot !== undefined;
+  const exactContextSender = exactQuote || exactFollowedSender;
+  const openId = context?.requesterOpenId ?? entry?.senderOpenId
+    ?? (exactContextSender ? context?.replyTargetSenderOpenId : undefined)
+    ?? (s.quoteTargetId === turnId ? s.quoteTargetSenderOpenId : undefined);
+  if (!openId?.startsWith('ou_')) return undefined;
+  const isBot = (context?.requesterOpenId === openId ? context.requesterIsBot : undefined)
+    ?? entry?.participants?.find(participant => participant.openId === openId)?.isBot
+    ?? (exactContextSender && context?.replyTargetSenderOpenId === openId ? context.replyTargetSenderIsBot : undefined)
+    ?? (s.quoteTargetId === turnId && s.quoteTargetSenderOpenId === openId ? s.quoteTargetSenderIsBot : undefined);
+  return { openId, isBot };
+}
+
 /** Whether `turnId` is a chat-scope substitute turn that disables the
  * streaming card. Thread-scope substitute turns keep their normal card. With
  * no turn context, falls back to the latest-accepted chat turn's flag; callers
@@ -494,7 +524,8 @@ export function beginReplyTargetTurn(
   delete exactContexts[turnId];
   exactContexts[turnId] = {
     target: exactTarget,
-    ...(opts?.senderOpenId && (process.env.BOTMUX_FINAL_OUTPUT_HANDOFF === '1' || durableImRepliesEnabled(ds.larkAppId) || ds.initConfig?.finalOutputHandoff?.admitNew)
+    ...(opts?.senderOpenId && (!opts.synthetic || process.env.BOTMUX_FINAL_OUTPUT_HANDOFF === '1'
+      || durableImRepliesEnabled(ds.larkAppId) || ds.initConfig?.finalOutputHandoff?.admitNew)
       ? { requesterOpenId: opts.senderOpenId,
           ...(opts.participants?.some(p => p.openId === opts.senderOpenId)
             ? { requesterIsBot: opts.participants.find(p => p.openId === opts.senderOpenId)!.isBot }
@@ -741,7 +772,14 @@ export function rehomeReplyTargetState(ds: DaemonSession): void {
         ...(context.replyTargetSenderIsBot !== undefined
           ? { replyTargetSenderIsBot: context.replyTargetSenderIsBot }
           : {}),
-        ...(context.crossChatOrigin ? { crossChatOrigin: context.crossChatOrigin } : {}),
+        // The followed thread remains an explicit destination after a move.
+        // Preserve its requester evidence even when the short index is pruned.
+        ...(context.crossChatOrigin ? {
+          crossChatOrigin: context.crossChatOrigin,
+          requesterOpenId: context.requesterOpenId,
+          requesterIsBot: context.requesterIsBot,
+          sourceMessageId: context.sourceMessageId,
+        } : {}),
         // `inThread` is deliberately NOT carried over: it describes the shape of
         // the inbound message in the SOURCE chat, which says nothing about the
         // new destination. Readers treat its absence as "unknown" and fall back
