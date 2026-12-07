@@ -38181,5 +38181,27 @@ dialog.workspace-agents-dialog[open] { display: flex; flex-direction: column; ga
 .oncall-v2-automation .ogf-tester { padding: 10px 0; }
 .oncall-v2-automation h5, .oncall-v2 h5 { margin: 0 0 6px; color: var(--fg); }
 .oncall-v2-automation .ogf-test-inputs { margin-top: 7px; }
-.oncall-v2-existing-skills { min-width: 0; }
-.oncall-v2-existing-skills label { display: flex; align-items: center; gap: 6px; }
+.oncall-v2-callback { display: grid; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border-soft); }
+.oncall-v2-callback-hint { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.5; }
+.oncall-v2-callback-form { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.oncall-v2-callback-form input {
+  flex: 1 1 280px; min-width: 0; padding: 6px 10px; font-size: 12px; font-family: var(--mono);
+  border: 1px solid var(--border-soft); border-radius: 8px; background: var(--surface); color: var(--fg);
+}
+.oncall-v2-existing-skills { min-width: 0; display: grid; gap: 6px; }
+.oncall-v2-existing-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.oncall-v2-existing-head h5 { margin: 0; }
+.oncall-v2-existing-count { font-size: 11px; color: var(--muted); }
+.oncall-v2-skill-search {
+  width: 100%; max-width: 320px; padding: 5px 9px; font-size: 12px;
+  border: 1px solid var(--border-soft); border-radius: 8px; background: var(--surface); color: var(--fg);
+}
+.oncall-v2-existing-list {
+  display: grid; gap: 4px; max-height: 220px; overflow-y: auto; padding-right: 4px;
+}
+.oncall-v2-existing-skills label { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.oncall-v2-skill-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oncall-v2-skill-source {
+  margin-inline-start: auto; flex: none; font-size: 11px; color: var(--muted);
+  font-family: var(--mono); opacity: 0.85;
+}

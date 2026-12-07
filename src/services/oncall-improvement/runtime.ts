@@ -12,7 +12,7 @@ import { larkHosts, normalizeBrand } from '../../im/lark/lark-runtime-hosts.js';
 import { sendUserMessage, updateMessage } from '../../im/lark/client.js';
 import { localeForBot } from '../../i18n/index.js';
 import { buildOncallImprovementCard, ONCALL_IMPROVEMENT_PAIR_ACTION } from '../../im/lark/oncall-improvement-card.js';
-import { generateAuthUrl, resolveUserTokenWithScopes } from '../../utils/user-token.js';
+import { generateAuthUrl, handleCallbackUrlDetailed, isCallbackUrl, resolveUserTokenWithScopes } from '../../utils/user-token.js';
 import { withFileLock, FileLockTimeoutError } from '../../utils/file-lock.js';
 import { logger } from '../../utils/logger.js';
 import { rmwBotEntry } from '../config-store.js';
@@ -133,6 +133,7 @@ type RuntimeDeps = {
   bot: () => BotConfig; owner: () => string | undefined; groups: () => string[];
   sessions: typeof listSessionsStrict; now: () => number; credential: typeof checkOncallImprovementCredential;
   diagnostics?: typeof oncallAuthorizationDiagnostics;
+  exchangeCallback?: typeof handleCallbackUrlDetailed;
   collect: typeof collectImprovementEvidence; analyzer: typeof analyzerFor;
   refreshCard?: (proposal: ImprovementProposal, current: () => boolean) => Promise<void>;
   pair?: (owner: string, nonce: string, code: string) => Promise<string>;
@@ -214,7 +215,10 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       && diagnostics.redirect.status !== 'missing' && diagnostics.publication.status !== 'unpublished';
     return { auth, diagnostics, canAuthorize };
   }
-  const candidates = () => improvementSkillCandidates(deps.bot().defaultOncall?.workingDir);
+  const candidates = () => {
+    const bot = deps.bot();
+    return improvementSkillCandidates(bot.defaultOncall?.workingDir, { cliId: bot.cliId, includeUserSkills: true });
+  };
   const applyOptions = {
     appId, dataDir, store,
     current: (proposal: Pick<ImprovementProposal, 'epoch' | 'owner'>) => valid(proposal.epoch, proposal.owner),
@@ -548,6 +552,29 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       return { readiness: auth.readiness, diagnostics, canAuthorize, delivery: result.kind,
         ...(result.kind === 'legacy' && page ? { authUrl: platformIncrementalAuthorizeUrl(page, scopes) } : {}) };
     },
+    async completeAuthorization(callbackUrl: string, settings?: OncallSelfImprovementConfig) {
+      const bot = deps.bot(), owner = deps.owner();
+      if (!eligible(bot) || !owner) throw new Error('owner_required');
+      const trimmed = callbackUrl.trim();
+      if (!isCallbackUrl(trimmed)) throw new Error('invalid_callback_url');
+      const fingerprint = draftAuthority();
+      const current = () => !closed && draftAuthority() === fingerprint;
+      const detailed = await (deps.exchangeCallback ?? handleCallbackUrlDetailed)(trimmed, { expectedAppId: appId });
+      if (!current()) throw new Error('configuration_changed');
+      const exchanged = !!detailed?.message.startsWith('✅');
+      const checked = settings ? await inspectDraft(bot, owner, settings) : undefined;
+      const fallbackReadiness = !settings ? (await permission(reconcile(), AbortSignal.timeout(28_000))).readiness : undefined;
+      if (!current()) throw new Error('configuration_changed');
+      const nextReadiness = checked?.auth.readiness ?? fallbackReadiness!;
+      const ok = exchanged || nextReadiness.state === 'ready';
+      return {
+        ok,
+        ...(exchanged && detailed?.message ? { message: detailed.message } : !ok && detailed?.message ? { message: detailed.message } : {}),
+        ...(exchanged && detailed?.warning ? { warning: detailed.warning } : {}),
+        readiness: nextReadiness,
+        ...(checked ? { diagnostics: checked.diagnostics, canAuthorize: checked.canAuthorize } : {}),
+      };
+    },
     async requestAuthorization() {
       const ctx = reconcile();
       const auth = await permission(ctx, AbortSignal.timeout(28_000));
@@ -661,7 +688,9 @@ export async function saveOncallImprovementConfig(appId: string, owner: string, 
   const draft = normalizeOncallSelfImprovementConfig(raw);
   if (!eligible(bot.config) || getStrictOwnerOpenId(appId) !== owner) throw new Error('owner_required');
   if (draft?.skillPaths.length) {
-    const allowed = new Set(improvementSkillCandidates(bot.config.defaultOncall?.workingDir).map(c => c.path));
+    const allowed = new Set(improvementSkillCandidates(bot.config.defaultOncall?.workingDir, {
+      cliId: bot.config.cliId, includeUserSkills: true,
+    }).map(c => c.path));
     if (!draft.skillPaths.every(path => allowed.has(path))) throw new Error('skill_not_allowed');
   }
   if (draft?.enabled) {

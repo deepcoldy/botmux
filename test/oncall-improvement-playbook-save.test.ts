@@ -55,3 +55,41 @@ it('creates and binds the named playbook on save and preserves edits across re-s
   const rePersisted = JSON.parse(readFileSync(configPath, 'utf8'))[0];
   expect(rePersisted.oncallSelfImprovement.skillPaths).toEqual([skillPath]);
 });
+
+it('saves an existing user-level skill without creating a new playbook and rejects arbitrary files', async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'pr4694-existing-skill-save-')));
+  workingDir = join(root, 'workdir');
+  const fakeHome = join(root, 'home');
+  const userSkillDir = join(fakeHome, '.agents', 'skills', 'vca-meeting-summary-ai');
+  const randomDir = join(root, 'random');
+  mkdirSync(workingDir, { recursive: true });
+  mkdirSync(userSkillDir, { recursive: true });
+  mkdirSync(randomDir, { recursive: true });
+  const userSkillPath = join(userSkillDir, 'SKILL.md');
+  const randomSkillPath = join(randomDir, 'SKILL.md');
+  writeFileSync(userSkillPath, '---\nname: vca-meeting-summary-ai\n---\nExisting runbook');
+  writeFileSync(randomSkillPath, 'Not in any skill root');
+
+  configPath = join(root, 'bots.json');
+  writeFileSync(configPath, JSON.stringify([{
+    larkAppId: appId, larkAppSecret: 'fixture-secret', brand: 'feishu', cliId: 'codex',
+    allowedUsers: [owner], defaultOncall: { enabled: true, workingDir, since: 0 },
+  }], null, 2), 'utf-8');
+  vi.stubEnv('BOTS_CONFIG', configPath);
+  vi.stubEnv('HOME', fakeHome);
+  registry.__testOnly_resetBotRegistry();
+  registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+
+  await saveOncallImprovementConfig(appId, owner, {
+    enabled: true, time: '18:00', timezone: 'UTC', teamRole: false,
+    skillPaths: [userSkillPath], analyzer: { kind: 'isolated-cli' },
+  });
+  const persisted = JSON.parse(readFileSync(configPath, 'utf8'))[0];
+  expect(persisted.oncallSelfImprovement.playbookSkillName).toBeUndefined();
+  expect(persisted.oncallSelfImprovement.skillPaths).toEqual([userSkillPath]);
+
+  await expect(saveOncallImprovementConfig(appId, owner, {
+    enabled: true, time: '18:00', timezone: 'UTC', teamRole: false,
+    skillPaths: [randomSkillPath], analyzer: { kind: 'isolated-cli' },
+  })).rejects.toThrow('skill_not_allowed');
+});

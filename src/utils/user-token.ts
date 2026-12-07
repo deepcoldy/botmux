@@ -1217,7 +1217,10 @@ async function describeCallbackMissingScopes(pending: PendingLogin, grantedScope
  * 自动回调页面（Dashboard `/oauth/callback`、回环 127.0.0.1:9768）成功时只显示固定文案，
  * 必须单独拿到 warning 才能把它显示出来。
  */
-export async function handleCallbackUrlDetailed(url: string): Promise<{ message: string; warning?: string } | null> {
+export async function handleCallbackUrlDetailed(
+  url: string,
+  options?: { expectedAppId?: string },
+): Promise<{ message: string; warning?: string } | null> {
   // Match callback URL pattern
   const match = url.match(/[?&]code=([^&]+)/);
   const stateMatch = url.match(/[?&]state=([^&]+)/);
@@ -1229,6 +1232,9 @@ export async function handleCallbackUrlDetailed(url: string): Promise<{ message:
   const pending = pendingLogins.get(state) ?? loadPendingLogin(state);
   if (!pending) {
     return { message: '❌ 授权失败：state 不匹配或已过期，请重新发起授权' };
+  }
+  if (options?.expectedAppId && pending.appId !== options.expectedAppId) {
+    return { message: '❌ 授权失败：该回调链接不属于当前机器人，请核对后重试' };
   }
 
   pendingLogins.delete(state);

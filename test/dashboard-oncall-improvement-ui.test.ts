@@ -125,3 +125,99 @@ it('does not check authorization in the background until Oncall is open or the s
   await act(async () => { mounted!.update(createElement(OncallImprovementSection, { ...props, active: true })); });
   expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/check'))).toHaveLength(1);
 });
+
+it('supports pasting a remote 127.0.0.1 callback URL to complete authorization and shows exchange errors', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const open = vi.fn();
+  const browser = new EventTarget();
+  Object.assign(browser, { open });
+  vi.stubGlobal('window', browser);
+  const authUrl = 'https://accounts.feishu.cn/open-apis/authen/v1/authorize?client_id=cli_fixture&redirect_uri=http%3A%2F%2F127.0.0.1%3A9768%2Fcallback&state=abc';
+  let callbackAttempts = 0;
+  const fetcher = vi.fn(async (input: string | URL | Request, _init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith('/authorize')) {
+      return Response.json({ readiness: { state: 'user_authorization_required', source: 'local' }, authUrl });
+    }
+    if (path.endsWith('/oauth-callback')) {
+      callbackAttempts += 1;
+      if (callbackAttempts === 1) {
+        return Response.json({
+          ok: false, error: 'oauth_exchange_failed', message: '❌ 授权失败：该回调链接不属于当前机器人',
+          readiness: { state: 'user_authorization_required', source: 'local' },
+        }, { status: 400 });
+      }
+      return Response.json({
+        ok: true, message: '✅ 授权成功',
+        readiness: { state: 'ready', source: 'local' },
+      });
+    }
+    return Response.json({ config: null, candidates: [], proposals: [] });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot, active: true, patchBot: vi.fn() })); });
+  const root = mounted!.root;
+  const button = (key: string) => root.findAllByType('button').find(node => node.children.includes(t(`botDefaults.${key}`)))!;
+  await act(async () => { button('oncallV2Consent').props.onClick(); });
+
+  const input = root.findByProps({ type: 'url' });
+  await act(async () => {
+    input.props.onChange({ currentTarget: { value: 'http://127.0.0.1:9768/callback?code=bad&state=other' } });
+  });
+  await act(async () => { button('oncallV2CallbackSubmit').props.onClick(); });
+  expect(root.findAllByProps({ role: 'status' }).some(node => node.children.join('').includes('该回调链接不属于当前机器人'))).toBe(true);
+
+  await act(async () => {
+    root.findByProps({ type: 'url' }).props.onChange({ currentTarget: { value: 'http://127.0.0.1:9768/callback?code=good&state=abc' } });
+  });
+  await act(async () => { button('oncallV2CallbackSubmit').props.onClick(); });
+  expect(root.findAllByProps({ type: 'url' })).toHaveLength(0);
+  const callbackCalls = fetcher.mock.calls.filter(([u]) => String(u).endsWith('/oauth-callback'));
+  expect(callbackCalls).toHaveLength(2);
+  expect(JSON.parse(String(callbackCalls[1]?.[1]?.body))).toMatchObject({
+    callbackUrl: 'http://127.0.0.1:9768/callback?code=good&state=abc',
+    config: expect.objectContaining({ time: '18:00' }),
+  });
+});
+
+it('filters and selects existing user-level skills even when auto-playbook is unchecked', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const candidates = [
+    { name: 'repo-guide', path: '/repo/.agents/skills/repo-guide/SKILL.md', scope: 'project', sourceLabel: '.agents/skills' },
+    ...Array.from({ length: 6 }, (_, i) => ({
+      name: `extra-skill-${i}`, path: `/home/u/.agents/skills/extra-skill-${i}/SKILL.md`, scope: 'user', sourceLabel: '~/.agents/skills',
+    })),
+    { name: 'vca-meeting-summary-ai', path: '/home/u/.agents/skills/vca-meeting-summary-ai/SKILL.md', scope: 'user', sourceLabel: '~/.agents/skills' },
+  ];
+  let savedBody: Record<string, unknown> | undefined;
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (init?.method === 'PUT' && path.endsWith('/oncall-self-improvement')) {
+      savedBody = JSON.parse(String(init.body));
+      return Response.json({ config: savedBody?.config, candidates, proposals: [], readiness: { state: 'ready', source: 'local' } });
+    }
+    return Response.json({ config: null, candidates, proposals: [] });
+  }));
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot, active: true, patchBot: vi.fn() })); });
+  const root = mounted!.root;
+  // Uncheck auto-created playbook skill, filter for vca-meeting-summary-ai, select it, and save.
+  const skillCard = root.findAllByProps({ className: 'oncall-v2-choice is-current' })
+    .find(node => node.findAllByType('strong').some(el => el.children.includes(t('botDefaults.oncallV2Skill'))))!;
+  const playbookCheckbox = skillCard.findAllByType('input').find(el => el.props.type === 'checkbox')!;
+  await act(async () => { playbookCheckbox.props.onChange({ currentTarget: { checked: false } }); });
+
+  const search = root.findByProps({ type: 'search' });
+  await act(async () => { search.props.onChange({ currentTarget: { value: 'vca-meeting' } }); });
+  const existingBox = root.findByProps({ className: 'oncall-v2-existing-list' }).findAllByType('input');
+  expect(existingBox).toHaveLength(1);
+  await act(async () => { existingBox[0]!.props.onChange({ currentTarget: { checked: true } }); });
+
+  const saveBtn = root.findAllByType('button').find(node => node.children.includes(t('botDefaults.oncallV2Save')))!;
+  await act(async () => { saveBtn.props.onClick(); });
+  expect(savedBody).toMatchObject({
+    config: {
+      skillPaths: ['/home/u/.agents/skills/vca-meeting-summary-ai/SKILL.md'],
+    },
+  });
+  expect((savedBody as { config?: Record<string, unknown> })?.config).not.toHaveProperty('playbookSkillName');
+});
