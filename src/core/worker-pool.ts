@@ -12011,6 +12011,21 @@ function restartSessionEnvFields(ds: DaemonSession): { env?: Record<string, stri
   return latest ? { env: latest.env, envUnset: latest.envUnset, envFingerprint: latest.envFingerprint } : { env: undefined };
 }
 
+function mirrorRestartEnvToInitConfig(
+  initConfig: NonNullable<DaemonSession['initConfig']>,
+  restartEnv: { env?: Record<string, string> | null; envUnset?: string[] | null; envFingerprint?: string },
+): void {
+  if (restartEnv.env !== undefined) {
+    initConfig.env = restartEnv.env === null ? undefined : { ...restartEnv.env };
+  }
+  if (restartEnv.envUnset !== undefined) {
+    initConfig.envUnset = restartEnv.envUnset === null ? undefined : [...restartEnv.envUnset];
+  }
+  if (restartEnv.envFingerprint !== undefined) {
+    initConfig.envFingerprint = restartEnv.envFingerprint;
+  }
+}
+
 /**
  * Fold the unprovable keys of an env payload into the generation's ledger.
  *
@@ -12473,9 +12488,10 @@ export function requestSessionRestart(
         // In-worker respawn: the next prompt belongs to a NEW CLI generation.
         ds.cliReady = false;
         try {
+          const restartEnv = opts.topicEffort ? undefined : restartSessionEnvFields(ds);
           ds.worker.send({ type: 'restart', attemptId, ...restartIpcReason(observer.source), ...cwdMove,
             ...(opts.allowUnconfirmedActivationReplay === true ? { allowUnconfirmedActivationReplay: true as const } : {}),
-            ...(opts.topicEffort ? {} : { ...restartSessionEnvFields(ds), ...pinEffort }), model, codexModelPinApply,
+            ...(restartEnv ? { ...restartEnv, ...pinEffort } : {}), model, codexModelPinApply,
             ...(opts.topicEffort ? { topicEffort: opts.topicEffort } : {}),
             traexAutoModel: opts.topicEffort ? null : latestTraexAutoModelForRespawn(ds),
             ...(opts.topicEffort ? {} : { codexRpcInput: latestCodexRpcInputForRespawn(ds),
@@ -12484,6 +12500,9 @@ export function requestSessionRestart(
               replyDelivery: latestReplyDeliveryForRespawn(ds),
               ...latestLaunchCommandsForRespawn(ds),
               ...(nextStatuslineLaunchGen ? { statuslineLaunchGen: nextStatuslineLaunchGen } : {}) }) } as DaemonToWorker);
+          if (restartEnv && ds.initConfig) {
+            mirrorRestartEnvToInitConfig(ds.initConfig, restartEnv);
+          }
           ds.cliStartupFailureReason = undefined;
         } catch (sendError) {
           // IPC send failed before the worker was told to respawn: roll back

@@ -23,6 +23,9 @@ import {
 import { traexCatalogConfigKey } from '../src/services/traex-model-pool-prune.js';
 import { buildSessionChildEnv, botInjectedEnv } from '../src/core/env-policy.js';
 import { activeSessionKey, sessionAnchorId } from '../src/core/types.js';
+import { __testOnly_resetRestartCoordinator, requestSessionRestart } from '../src/core/worker-pool.js';
+import * as registry from '../src/bot-registry.js';
+import * as sessionStore from '../src/services/session-store.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { loadWorkerPoolClosure, loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 
@@ -614,5 +617,110 @@ describe('Worker <-> Host TraeX model load cache IPC boundary', () => {
     expect(await stalled).toBeNull();
     expect(sent).toContainEqual({ type: 'traex_model_load_abort', requestId: 'req-stall' });
     expect(scope.log).toHaveBeenCalledWith(expect.stringContaining('timed out after 5000ms'));
+  });
+
+  it('mirrors live restart env tri-state into ds.initConfig so host cache derives updated env and fingerprint', async () => {
+    const prevDrop = process.env.TRAEX_LEGACY_FLAG;
+    process.env.TRAEX_LEGACY_FLAG = 'present-in-daemon';
+    try {
+      const seenEnvs: Array<{ profile?: string; dropped?: string }> = [];
+      const reader = vi.fn(async ({ env }: { env?: NodeJS.ProcessEnv }) => {
+        seenEnvs.push({ profile: env?.TRAEX_PROFILE, dropped: env?.TRAEX_LEGACY_FLAG });
+        if (env?.TRAEX_PROFILE === 'b') return makeSnapshot(80);
+        if (env?.TRAEX_PROFILE === 'a') return makeSnapshot(10);
+        return makeSnapshot(45);
+      });
+      const cache = new TraexModelLoadCache({ reader });
+      caches.push(cache);
+
+      const host = hostEndpoint({
+        cache,
+        sessionId: 'restart-env-sync',
+        envFingerprint: 'fp-initial-a',
+        botEnv: { TRAEX_PROFILE: 'a' },
+      });
+      host.ds.worker.killed = false;
+
+      const liveBotConfig: any = {
+        larkAppId: 'app_test',
+        cliId: 'traex',
+        model: 'auto',
+        env: { TRAEX_PROFILE: 'b' },
+        envUnset: ['TRAEX_LEGACY_FLAG'],
+        traexAutoModel: { enabled: true, models: ['gpt-6.1-sol', 'gpt-5.6-sol'], queueTimeoutMs: 30_000 },
+      };
+      const getBotSpy = vi.spyOn(registry, 'getBot').mockReturnValue({ config: liveBotConfig } as any);
+      vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => {});
+
+      // 1) Before restart: host cache reads fork-time env ('a').
+      await host.handle({ type: 'traex_model_load_read', requestId: 'r-before', purpose: 'catalog', timeoutMs: 20_000 });
+      await vi.waitFor(() => expect(host.worker.send).toHaveBeenCalledWith(expect.objectContaining({
+        requestId: 'r-before',
+        source: 'live',
+        snapshot: expect.objectContaining({ loads: expect.arrayContaining([['gpt-6.1-sol', 10]]) }),
+      })));
+      expect(seenEnvs).toEqual([{ profile: 'a', dropped: 'present-in-daemon' }]);
+
+      // 2) Live /restart hot-updates bot env ('b') + envUnset -> ds.initConfig mirrors new tri-state,
+      //    so the next host cache read misses the old 'a' entry and passes the new env to reader.
+      __testOnly_resetRestartCoordinator();
+      requestSessionRestart(host.ds, { source: 'slash', notify: vi.fn(async () => {}) } as any);
+      expect(host.ds.initConfig.env).toEqual({ TRAEX_PROFILE: 'b' });
+      expect(host.ds.initConfig.envUnset).toEqual(['TRAEX_LEGACY_FLAG']);
+      const fpAfterB = host.ds.initConfig.envFingerprint;
+      expect(fpAfterB).toBeTruthy();
+      expect(fpAfterB).not.toBe('fp-initial-a');
+
+      await host.handle({ type: 'traex_model_load_read', requestId: 'r-after-b', purpose: 'catalog', timeoutMs: 20_000 });
+      await vi.waitFor(() => expect(host.worker.send).toHaveBeenCalledWith(expect.objectContaining({
+        requestId: 'r-after-b',
+        source: 'live',
+        snapshot: expect.objectContaining({ loads: expect.arrayContaining([['gpt-6.1-sol', 80]]) }),
+      })));
+      expect(seenEnvs.at(-1)).toEqual({ profile: 'b', dropped: undefined });
+
+      // 3) Explicitly clearing bot env + envUnset sends null -> clears ds.initConfig fields & updates fingerprint.
+      liveBotConfig.env = undefined;
+      liveBotConfig.envUnset = undefined;
+      __testOnly_resetRestartCoordinator();
+      requestSessionRestart(host.ds, { source: 'slash', notify: vi.fn(async () => {}) } as any);
+      expect(host.ds.initConfig.env).toBeUndefined();
+      expect(host.ds.initConfig.envUnset).toBeUndefined();
+      const fpAfterClear = host.ds.initConfig.envFingerprint;
+      expect(fpAfterClear).toBeTruthy();
+      expect(fpAfterClear).not.toBe(fpAfterB);
+
+      await host.handle({ type: 'traex_model_load_read', requestId: 'r-after-clear', purpose: 'catalog', timeoutMs: 20_000 });
+      await vi.waitFor(() => expect(host.worker.send).toHaveBeenCalledWith(expect.objectContaining({
+        requestId: 'r-after-clear',
+        source: 'live',
+        snapshot: expect.objectContaining({ loads: expect.arrayContaining([['gpt-6.1-sol', 45]]) }),
+      })));
+      expect(seenEnvs.at(-1)).toEqual({ profile: undefined, dropped: 'present-in-daemon' });
+
+      // 4) Failed restart IPC send must NOT mutate ds.initConfig.
+      liveBotConfig.env = { TRAEX_PROFILE: 'should-not-apply' };
+      __testOnly_resetRestartCoordinator();
+      host.worker.send.mockImplementationOnce(() => { throw new Error('ipc disconnected'); });
+      requestSessionRestart(host.ds, { source: 'slash', notify: vi.fn(async () => {}) } as any);
+      expect(host.ds.initConfig.env).toBeUndefined();
+      expect(host.ds.initConfig.envFingerprint).toBe(fpAfterClear);
+
+      // 5) Deregistered bot (env undefined tri-state) must preserve existing ds.initConfig snapshot.
+      host.ds.initConfig.env = { TRAEX_PROFILE: 'kept' };
+      host.ds.initConfig.envUnset = ['KEPT_UNSET'];
+      host.ds.initConfig.envFingerprint = 'fp-kept';
+      getBotSpy.mockImplementation(() => { throw new Error('bot deregistered'); });
+      __testOnly_resetRestartCoordinator();
+      requestSessionRestart(host.ds, { source: 'slash', notify: vi.fn(async () => {}) } as any);
+      expect(host.ds.initConfig.env).toEqual({ TRAEX_PROFILE: 'kept' });
+      expect(host.ds.initConfig.envUnset).toEqual(['KEPT_UNSET']);
+      expect(host.ds.initConfig.envFingerprint).toBe('fp-kept');
+    } finally {
+      __testOnly_resetRestartCoordinator();
+      vi.restoreAllMocks();
+      if (prevDrop === undefined) delete process.env.TRAEX_LEGACY_FLAG;
+      else process.env.TRAEX_LEGACY_FLAG = prevDrop;
+    }
   });
 });

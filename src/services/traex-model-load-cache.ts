@@ -188,7 +188,7 @@ export class TraexModelLoadCache {
     this.loadFreshTtlMs = options.loadFreshTtlMs ?? TRAEX_MODEL_LOAD_FRESH_TTL_MS;
     this.maxEntries = options.maxEntries ?? TRAEX_MODEL_LOAD_CACHE_MAX_ENTRIES;
     this.now = options.now ?? (() => Date.now());
-    this.reader = options.reader ?? readTraexModelLoadSnapshot;
+    this.reader = options.reader ?? (opts => readTraexModelLoadSnapshot(opts));
   }
 
   read(input: TraexModelLoadCacheReadInput): Promise<TraexModelLoadCacheReadResult> {
