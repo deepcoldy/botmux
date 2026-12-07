@@ -1,5 +1,8 @@
 import { closeSync, openSync, readSync } from 'node:fs';
 import { basename } from 'node:path';
+import { createHash } from 'node:crypto';
+import { isStandaloneBinary } from '../self-spawn.js';
+import { ensurePluginServicePreload, type PluginServiceSpec } from './supervisor-store.js';
 
 /** Runtime evidence for an external entry that is not launched as a JS file by
  * the host itself. `other` means the OS can keep its legacy direct-exec shape;
@@ -74,4 +77,50 @@ export function readDirectServiceRuntime(script: string): DirectServiceRuntime {
       try { closeSync(fd); } catch { /* the spawn/rejection reports the entry failure */ }
     }
   }
+}
+
+function runtimeConfigHash(baseConfigHash: string, runtime: DirectServiceRuntime): string {
+  const fingerprint = runtime.kind === 'bun'
+    ? { kind: 'bun', command: runtime.command, args: runtime.args }
+    : { kind: runtime.kind };
+  // Fixed-shape objects have deterministic insertion order; no user-owned
+  // object keys participate in this secondary runtime fingerprint.
+  return createHash('sha256').update(JSON.stringify({ baseConfigHash, runtime: fingerprint }))
+    .digest('hex').slice(0, 16);
+}
+
+/** Refresh a persisted direct executable immediately before every spawn. Only
+ * stable inputs live in desired.json; command/argv/env/hash are derived from
+ * the CURRENT shebang so linked writes and crash recovery cannot strand an
+ * old runtime decision. */
+export function resolvePluginServiceRuntime(spec: PluginServiceSpec): PluginServiceSpec {
+  const runtime = spec.external.runtime;
+  if (!runtime) return spec;
+  const direct = readDirectServiceRuntime(runtime.script);
+  if (direct.kind === 'unknown') {
+    throw new Error(`plugin_service_runtime_unknown:${runtime.pluginId}: use a recognized JS extension or an unambiguous Bun shebang`);
+  }
+  const env: Record<string, string> = { ...spec.external.env };
+  delete env.BUN_BE_BUN;
+  let command = runtime.script;
+  let args = [...runtime.args];
+  if (direct.kind === 'bun') {
+    const standalone = isStandaloneBinary();
+    const hostBun = standalone || typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
+    const runtimeArgs = [...direct.args, '--no-env-file'];
+    if (standalone) {
+      env.BUN_BE_BUN = '1';
+      runtimeArgs.push('--preload', ensurePluginServicePreload());
+    }
+    command = hostBun ? process.execPath : direct.command;
+    args = [...runtimeArgs, runtime.script, ...runtime.args];
+  }
+  return {
+    ...spec,
+    external: {
+      ...spec.external,
+      command, args, env,
+      configHash: runtimeConfigHash(runtime.baseConfigHash, direct),
+    },
+  };
 }

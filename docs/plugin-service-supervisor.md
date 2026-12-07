@@ -15,9 +15,9 @@
 
 服务可在 `pm2` 定义中声明 `envInheritance: 'system'`。宿主在每次实际 spawn（含自动重启、linked 重建和恢复）时，只从父环境保留 OS、路径、地区、证书与代理等系统设置，再合并该服务显式的 `env`；现有会话/身份 scrub 仍在合并后执行。未声明或指定 `all` 时继续旧的继承行为，不会按变量名批量删除其它插件的配置。此选项进入配置摘要和持久服务定义，非法值拒绝启动。
 
-系统继承的 JavaScript 服务由 Bun 执行时，会带 `--no-env-file`，防止运行目录里的 `.env` 再次注入未声明配置；直接由 Node 运行 JavaScript 时不接收这个 Bun 专用参数。无扩展名或其它扩展名的可执行入口若明确声明 Bun shebang（包括直接 Bun 路径、`env bun` 与无引号的 `env -S bun`），也改用受控 Bun 启动：源码 Bun 使用当前运行时，Node 宿主解析 shebang 中的 Bun，单文件版继续以 `BUN_BE_BUN` 使用内嵌 Bun 并清掉启动标记。无法确定运行时或 dotenv 语义的 shebang 在 `system` 下拒绝启动；`all` 不做这项探测，保持旧的直接执行行为。Bun 编译入口本身可能已加载 supervisor 目录配置，因此过滤放在最终服务 spawn 边界，而非只清一次 supervisor 的父环境；这也避免一刀切改变其他插件的默认配置渠道。[Bun 环境变量说明](https://bun.com/docs/runtime/environment-variables)
+系统继承的 JavaScript 服务由 Bun 执行时，会带 `--no-env-file`，防止运行目录里的 `.env` 再次注入未声明配置；直接由 Node 运行 JavaScript 时不接收这个 Bun 专用参数。无扩展名或其它扩展名的可执行入口若明确声明 Bun shebang（包括直接 Bun 路径、`env bun` 与无引号的 `env -S bun`），也改用受控 Bun 启动：源码 Bun 使用当前运行时，Node 宿主解析 shebang 中的 Bun，单文件版继续以 `BUN_BE_BUN` 使用内嵌 Bun 并清掉启动标记。无法确定运行时或 dotenv 语义的 shebang 在 `system` 下拒绝启动；`all` 不做这项探测，保持旧的直接执行行为。直接入口在持久定义中只保存脚本、用户参数和基础配置摘要，宿主在每次实际 spawn（包括 linked 重建、崩溃重启和宿主恢复）前重新读取 shebang，派生当前 command、argv、启动标记和运行时配置摘要，不复用旧文件世代的判断。Bun 编译入口本身可能已加载 supervisor 目录配置，因此过滤放在最终服务 spawn 边界，而非只清一次 supervisor 的父环境；这也避免一刀切改变其他插件的默认配置渠道。[Bun 环境变量说明](https://bun.com/docs/runtime/environment-variables)
 
-需要隔离的插件应显式传递自己的配置文件路径及所需变量，保留插件自己的敏感环境拒绝检查。`system` 是配置继承策略，不是文件或网络沙盒；显式声明的服务配置仍会生效，系统代理或证书设置也可能包含部署信息。修改策略后须重新解析并启动该服务。新宿主在结果协议中声明环境继承能力；新 CLI 发布 `system` 前会检查存活宿主，并在 ACK 时再次核对，旧协议宿主不能被当作已完成隔离。若存活宿主来自旧版本，启动会明确失败并提示先运行 `botmux plugin service stop --all` 安全替换宿主，再重试；`all`、停止与删除不受这项能力检查影响。
+需要隔离的插件应显式传递自己的配置文件路径及所需变量，保留插件自己的敏感环境拒绝检查。`system` 是配置继承策略，不是文件或网络沙盒；显式声明的服务配置仍会生效，系统代理或证书设置也可能包含部署信息。修改策略后须重新解析并启动该服务。新宿主在结果协议中声明环境继承能力；新 CLI 发布 `system` 前会结合结果、宿主状态与 owner lock 核对存活宿主，结果缺失或身份不完整但宿主仍可能存活时同样拒绝，不能把不确定当成无宿主。ACK 时再次核对能力；若旧协议回包已经先于检查产生了启动副作用，会补发停止、取消重启并把目标保持为 `running:false`，清理失败则同时报告能力错误与清理错误。若存活宿主来自旧版本，启动会明确失败并提示先运行 `botmux plugin service stop --all` 安全替换宿主，再重试；`all`、停止与删除不受这项能力检查影响。
 
 ## 状态与故障恢复
 

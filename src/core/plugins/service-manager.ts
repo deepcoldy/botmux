@@ -36,7 +36,7 @@ import {
 } from './substitute-intent/protocol.js';
 import { PLUGIN_WEBHOOK_TOKEN_ENV } from './webhooks/protocol.js';
 import { loadPluginServiceDefinition, type PluginServiceDefinition } from './runtime.js';
-import { readDirectServiceRuntime } from './service-runtime.js';
+import { resolvePluginServiceRuntime } from './service-runtime.js';
 import { changePluginService, readPluginProcesses, shutdownPluginSupervisor, type PluginProcessInfo } from './supervisor-client.js';
 import { ensurePluginServicePreload, pluginServiceName, type PluginServiceSpec } from './supervisor-store.js';
 import { isStandaloneBinary } from '../self-spawn.js';
@@ -267,13 +267,6 @@ export function resolvePluginServiceSpec(
   const javascript = ['.js', '.cjs', '.mjs', '.ts', '.tsx', '.jsx'].includes(extname(script));
   const baseEnv = definitionEnv(record, definition);
   const envInheritance = externalEnvInheritance(definition.pm2.envInheritance);
-  const directRuntime = !javascript && envInheritance === 'system'
-    ? readDirectServiceRuntime(script)
-    : undefined;
-  if (directRuntime?.kind === 'unknown') {
-    throw new Error(`plugin_service_runtime_unknown:${record.id}: use a recognized JS extension or an unambiguous Bun shebang`);
-  }
-  const bunShebang = directRuntime?.kind === 'bun' ? directRuntime : undefined;
   const standalone = isStandaloneBinary();
   const hostBun = standalone || typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
   const env: Record<string, string> = {
@@ -285,14 +278,12 @@ export function resolvePluginServiceSpec(
   // https://bun.sh/docs/bundler/executables#act-as-the-bun-cli
   delete env.BUN_BE_BUN;
   const runtimeArgs: string[] = [];
-  // Recognized JS uses the host runtime, so Node gets no Bun-only flag. A Bun
-  // shebang always selects Bun: source Bun/standalone use their own executable,
-  // while a Node host launches the parsed interpreter with the same boundary.
-  if (envInheritance === 'system' && (bunShebang || (javascript && hostBun))) {
-    if (bunShebang) runtimeArgs.push(...bunShebang.args);
+  // Recognized JS uses the host runtime, so Node gets no Bun-only flag.
+  // Direct executables are derived separately on every spawn below.
+  if (javascript && envInheritance === 'system' && hostBun) {
     runtimeArgs.push('--no-env-file');
   }
-  if ((javascript || bunShebang) && standalone) {
+  if (javascript && standalone) {
     env.BUN_BE_BUN = '1';
     runtimeArgs.push('--preload', ensurePluginServicePreload());
   }
@@ -302,20 +293,32 @@ export function resolvePluginServiceSpec(
   const killTimeoutMs = Number.isFinite(definition.pm2.killTimeoutMs)
     ? Math.max(0, Number(definition.pm2.killTimeoutMs))
     : undefined;
-  return {
+  const baseConfigHash = serviceConfigHash(record, definition, linked, baseEnv);
+  const runtime = !javascript && envInheritance === 'system'
+    ? {
+        resolveOnSpawn: 'shebang' as const,
+        pluginId: record.id,
+        script,
+        args: [...(definition.pm2.args ?? [])],
+        baseConfigHash,
+      }
+    : undefined;
+  const spec: PluginServiceSpec = {
     name: pluginServiceName(record.id), appId: '', botIndex: -1,
     logBaseName: record.id,
     external: {
-      command: bunShebang && !hostBun ? bunShebang.command : (javascript || bunShebang) ? process.execPath : script,
-      args: [...runtimeArgs, ...((javascript || bunShebang) ? [script] : []), ...(definition.pm2.args ?? [])],
+      command: javascript ? process.execPath : script,
+      args: [...runtimeArgs, ...(javascript ? [script] : []), ...(definition.pm2.args ?? [])],
       cwd: definitionCwd(record, definition), env,
       ...(envInheritance === 'system' ? { envInheritance } : {}),
+      ...(runtime ? { runtime } : {}),
       autorestart: definition.pm2.autorestart !== false,
       ...(killTimeoutMs !== undefined ? { killTimeoutMs } : {}),
-      configHash: serviceConfigHash(record, definition, linked, baseEnv),
+      configHash: baseConfigHash,
     },
     ...(linked ? { watch: { path: linkedWatchPath(record), delayMs: watchDelayMs } } : {}),
   };
+  return runtime ? resolvePluginServiceRuntime(spec) : spec;
 }
 
 function findService(name: string): PluginProcessInfo | undefined {

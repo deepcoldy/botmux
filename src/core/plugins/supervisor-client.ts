@@ -1,11 +1,13 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
-import { isLinuxZombie, readFleetDurableProcessIdentity } from '../../utils/process-identity.js';
+import {
+  isLinuxZombie, readFleetDurableProcessIdentity, readLinuxBootIdentity, readProcessStartIdentity,
+} from '../../utils/process-identity.js';
 import { scrubExternalMemberEnv } from '../../utils/child-env.js';
 import { scrubSessionTempEnv } from '../session-temp.js';
 import { pidNotProvablyGone } from '../../utils/process-alive.js';
@@ -113,9 +115,55 @@ function supportsExternalEnvInheritance(result: PluginSupervisorResult): boolean
   return result.capabilities?.includes(PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE) === true;
 }
 
+function liveOrUnverified(pid: number, recorded: string | undefined, current: string | undefined): boolean {
+  if (!pidAlive(pid)) return false;
+  if (!recorded || !current) return true;
+  return recorded === current;
+}
+
+function ownerLockMayBeActive(): boolean {
+  const path = join(pluginSupervisorDir(), 'owner.lock');
+  if (!existsSync(path)) return false;
+  let raw: string;
+  try { raw = readFileSync(path, 'utf8').trim(); } catch { return true; }
+  let holder: { pid: number; procStart?: string; bootId?: string } | undefined;
+  try {
+    if (/^\d+$/.test(raw)) holder = { pid: Number(raw) };
+    else {
+      const value = JSON.parse(raw) as { pid?: unknown; procStart?: unknown; bootId?: unknown };
+      if (value && Number.isSafeInteger(value.pid) && (value.pid as number) > 1
+        && (value.procStart === undefined || typeof value.procStart === 'string')
+        && (value.bootId === undefined || typeof value.bootId === 'string')) {
+        holder = value as { pid: number; procStart?: string; bootId?: string };
+      }
+    }
+  } catch { return true; }
+  // An empty/unreadable lock is an initialization window or unknown owner,
+  // never proof that a legacy host is absent.
+  if (!holder || !Number.isSafeInteger(holder.pid) || holder.pid <= 1) return true;
+  if (holder.bootId) {
+    const boot = readLinuxBootIdentity();
+    if (boot && boot !== holder.bootId) return false;
+  }
+  return liveOrUnverified(holder.pid, holder.procStart, readProcessStartIdentity(holder.pid));
+}
+
+function supervisorMayBeActive(result: PluginSupervisorResult | undefined): boolean {
+  if (result && liveOrUnverified(
+    result.pid, result.processStart, readFleetDurableProcessIdentity(result.pid, result.processStart),
+  )) return true;
+  const state = readPluginSupervisorState();
+  if (state && liveOrUnverified(
+    state.supervisorPid, state.supervisorProcessStart,
+    readFleetDurableProcessIdentity(state.supervisorPid, state.supervisorProcessStart),
+  )) return true;
+  return ownerLockMayBeActive();
+}
+
 function externalEnvInheritanceHostRequired(): Error {
   return new Error('plugin_supervisor_env_inheritance_unsupported: '
-    + 'run "botmux plugin service stop --all" to replace the legacy plugin supervisor, then retry');
+    + 'a legacy or unverified plugin supervisor may be active; '
+    + 'run "botmux plugin service stop --all" to replace it, then retry');
 }
 
 function supervisorProcessExited(pid: number): boolean {
@@ -270,7 +318,9 @@ export async function changePluginService(
       // A legacy host would ignore the new field and ACK a full-environment
       // spawn. Reject BEFORE publishing the desired spec; stop/remove remain
       // available so the operator can replace that host with stop --all.
-      if (supervisorAlive(result) && !supportsExternalEnvInheritance(result!)) {
+      const alive = supervisorAlive(result);
+      if ((alive && !supportsExternalEnvInheritance(result!))
+        || (!alive && supervisorMayBeActive(result))) {
         throw externalEnvInheritanceHostRequired();
       }
     }
@@ -295,13 +345,20 @@ export async function changePluginService(
       if (current && (result.pid !== current.pid || result.processStart !== current.processStart)) {
         throw new Error('plugin_supervisor_identity_mismatch');
       }
-      if (result.error) throw new Error(result.error);
-      // Do not accept a legacy ACK even if a host changed between the
-      // pre-publish check and this response.
+      // A legacy ACK arrives AFTER upsertExternal. Do not merely reject the
+      // response: cancel autorestart and stop any child that was just admitted.
       if (operation === 'start' && spec?.external.envInheritance === 'system'
         && !supportsExternalEnvInheritance(result)) {
-        throw externalEnvInheritanceHostRequired();
+        const capabilityError = externalEnvInheritanceHostRequired();
+        try {
+          await changePluginService(pluginId, 'stop');
+        } catch (cleanupError) {
+          throw new Error(`${capabilityError.message}; plugin_supervisor_env_inheritance_cleanup_failed:`
+            + `${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`);
+        }
+        throw capabilityError;
       }
+      if (result.error) throw new Error(result.error);
       return;
     }
     await new Promise(resolve => setTimeout(resolve, 50));

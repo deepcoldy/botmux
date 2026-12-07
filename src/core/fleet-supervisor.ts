@@ -155,6 +155,16 @@ export interface FleetBotSpec {
     /** Default all preserves legacy inheritance; system uses only OS/toolchain
      * parent settings before merging the service's explicit env. */
     envInheritance?: ExternalEnvInheritance;
+    /** A direct executable whose runtime must be re-read at EVERY spawn. The
+     * command/args above are the current resolved launch; these inputs let the
+     * supervisor refresh them after linked builds and before crash recovery. */
+    runtime?: {
+      resolveOnSpawn: 'shebang';
+      pluginId: string;
+      script: string;
+      args: string[];
+      baseConfigHash: string;
+    };
     /** Hash of the definition this member is being started from; persisted into
      *  fleet-state so a later reconcile can detect "running from a stale config"
      *  and restart it. See FleetProcState.configHash. */
@@ -189,6 +199,9 @@ export interface FleetSupervisorOptions {
   log?: (msg: string) => void;
   /** Injected for process-identity edge-case tests. */
   processIdentityRuntime?: FleetProcessIdentityRuntime;
+  /** Re-resolves dynamic external runtimes before explicit reconciliation and
+   * every actual spawn. Required whenever spec.external.runtime is present. */
+  resolveExternalSpec?: (spec: FleetBotSpec) => FleetBotSpec;
   /** Fresh resolution of a member group, read on every start-member /
    *  stop-member and group reconcile. May throw when the group's source cannot
    *  be read; the operation is then refused and nothing is changed. Absent →
@@ -283,6 +296,12 @@ export class FleetSupervisor {
     this.killTimeoutMs = opts.killTimeoutMs ?? FLEET_DAEMON_KILL_TIMEOUT_MS;
     this.log = opts.log ?? ((m) => console.error(`[fleet-supervisor] ${m}`));
     this.now = opts.now ?? Date.now;
+  }
+
+  private resolveExternalSpec(spec: FleetBotSpec): FleetBotSpec {
+    if (!spec.external?.runtime) return spec;
+    if (!this.opts.resolveExternalSpec) throw new Error(`fleet: external runtime resolver required:${spec.name}`);
+    return this.opts.resolveExternalSpec(spec);
   }
 
   /** Process names can change after setup/clone. Keep an active daemon's name
@@ -560,6 +579,9 @@ export class FleetSupervisor {
    * Callers serialize this with remove/stop; a matching live definition is a no-op. */
   async upsertExternal(spec: FleetBotSpec): Promise<void> {
     if (!spec.external) throw new Error('fleet: external spec required');
+    // Refresh before comparing with the running generation. A linked shebang
+    // may have changed even when the persisted definition did not.
+    spec = this.resolveExternalSpec(spec);
     const known = this.knownSpecs.get(spec.name);
     if (known && JSON.stringify(known.external) !== JSON.stringify(spec.external)) {
       await this.stopOneBot(spec.name);
@@ -891,6 +913,18 @@ export class FleetSupervisor {
     if (this.stopping) return;
     // A full reconcile may remove/reassign this member while retirement waits.
     if (this.knownSpecs.get(spec.name)?.appId !== spec.appId) return;
+    if (spec.external?.runtime) {
+      try {
+        // Crash/backoff and linked restarts must re-read the entry, not reuse
+        // the runtime decision persisted for an older file generation.
+        spec = this.resolveExternalSpec(spec);
+        this.knownSpecs.set(spec.name, spec);
+      } catch (error) {
+        if (isRestart) this.markStopped(spec.name, { code: 1, signal: null }, 'errored');
+        rejectAdmission(error);
+        return;
+      }
+    }
     const runtime = this.opts.processIdentityRuntime ?? fleetProcessIdentityRuntime;
     const unowned = (readFleetState(this.opts.statePath)?.procs ?? []).filter(p =>
       (p.name === spec.name

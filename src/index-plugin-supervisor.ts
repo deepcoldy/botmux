@@ -10,6 +10,7 @@ import { scrubExternalMemberEnv } from './utils/child-env.js';
 import { scrubSessionTempEnv } from './core/session-temp.js';
 import { installStdioEpipeGuard } from './utils/stdio-epipe-guard.js';
 import { moveSupervisorIntoFleetScope } from './core/fleet-scope.js';
+import { resolvePluginServiceRuntime } from './core/plugins/service-runtime.js';
 import { botmuxHome } from './core/plugins/paths.js';
 import {
   pluginSupervisorDir, pluginSupervisorStatePath, pluginSupervisorResultPath,
@@ -85,6 +86,7 @@ async function main(): Promise<void> {
     const supervisor = new FleetSupervisor({
       statePath: pluginSupervisorStatePath(), distDir: '', cwd: botmuxHome(),
       daemonEnv: { ...process.env }, logDir: join(pluginSupervisorDir(), 'logs'),
+      resolveExternalSpec: spec => resolvePluginServiceRuntime(spec as PluginServiceSpec),
     });
     // The lifetime owner lock above already excludes a second live owner.
     if (!supervisor.start([])) throw new Error('plugin_supervisor_state_owned_by_live_supervisor');
