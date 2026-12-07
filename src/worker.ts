@@ -383,6 +383,7 @@ import { envPolicyRequiresColdStart, readEnvPolicyStamp, writeEnvPolicyStamp } f
 import { writeSessionEnvStamp } from './services/session-env-stamp.js';
 import { resumeFallbackNotice } from './services/resume-fallback-notice.js';
 import { cliModelSupportsReasoningEffort, codexAppResumeRestoresReasoningEffort, codexReasoningEffortDroppedNotice, isCodexReasoningEffort, resolveCodexLaunchReasoningEffort } from './services/codex-reasoning-effort.js';
+import { isQoderReasoningEffort } from './services/qoder-model-catalog.js';
 import { normalizeExistingAppServerEndpoint } from './core/existing-app-server.js';
 import { resolveChildBotsConfig } from './core/config-dir.js';
 import {
@@ -32210,9 +32211,12 @@ async function handleTrustedCodexAppMarker(
     if (!pendingQoderEffort.has(payload.requestId)) return false;
     pendingQoderEffort.delete(payload.requestId);
     if (payload.status === 'future_only') pendingQoderDeferred.add(payload.requestId);
-    if ((payload.status === 'applied' || payload.status === 'future_only')
-      && lastInitConfig && isCodexReasoningEffort(requestedEffort)) {
-      lastInitConfig.reasoningEffort = requestedEffort;
+    if ((payload.status === 'applied' || payload.status === 'future_only') && lastInitConfig) {
+      if (isCodexReasoningEffort(requestedEffort)) {
+        lastInitConfig.reasoningEffort = requestedEffort;
+      } else if (isQoderReasoningEffort(requestedEffort)) {
+        delete lastInitConfig.reasoningEffort;
+      }
     }
     if (payload.rollback === 'failed' && lastInitConfig) {
       if (payload.observedReasoningEffort === null) delete lastInitConfig.reasoningEffort;

@@ -266,6 +266,7 @@ import { cardMessageTitle, staleWorkingCardIds, streamingCardTitleClaimsWork } f
 import { codexServiceTierBadge, isCodexServiceTierCliId, type CodexServiceTier } from '../services/codex-service-tier.js';
 import { isFableModelId, normalizeClaudeModelId, ABSORBED_REPLY_MAX_CHARS } from '../services/claude-transcript.js';
 import { ATOMCODE_REASONING_EFFORTS, cliModelMayKeepReasoningEffort, cliModelSupportsReasoningEffort, isBackendVariantCliId, isCodexReasoningEffort, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../services/codex-reasoning-effort.js';
+import { isQoderReasoningEffort } from '../services/qoder-model-catalog.js';
 import { RPC_CAPABLE_CLIS } from '../codex-rpc-lifecycle.js';
 import { resolveCodexRpcInput } from '../services/codex-rpc-input-policy.js';
 import { loadFrozenCards, saveFrozenCards } from '../services/frozen-card-store.js';
@@ -15270,6 +15271,42 @@ function persistEffortSelection(ds: DaemonSession, effort: NonNullable<Session['
   }
 }
 
+/** Clear any stale Codex-typed persisted effort override when Qoder switches to
+ *  a Qoder-only level (`auto` / `none` / `ultracode`) outside `Session['reasoningEffort']`,
+ *  so a later restart cannot silently resurrect the superseded effort. */
+function clearNonCodexEffortOverride(ds: DaemonSession, model: string | undefined): void {
+  const beforePin = ds.session.modelPin;
+  const matchedPinWithEffort = !!beforePin?.effort && samePinModel(beforePin.model, model);
+  const beforeEffort = ds.session.reasoningEffort;
+  const beforeSnapshot = ds.session.cliLaunchSnapshot?.reasoningEffort ?? null;
+  if (!matchedPinWithEffort && beforeEffort === undefined && beforeSnapshot === null) return;
+  if (matchedPinWithEffort) {
+    const { rows } = sessionStore.mutateOwnedSessionsAtomically([ds.session.sessionId], fresh => {
+      const row = fresh.get(ds.session.sessionId)!;
+      if (JSON.stringify(row.modelPin) !== JSON.stringify(beforePin)) throw new Error('model_pin_changed');
+      if (row.modelPin) {
+        const nextPin = { ...row.modelPin };
+        delete nextPin.effort;
+        row.modelPin = nextPin;
+      }
+      delete row.reasoningEffort;
+      if (row.cliLaunchSnapshot) row.cliLaunchSnapshot.reasoningEffort = null;
+      return true;
+    }, { modelPinWrite: true });
+    Object.assign(ds.session, rows.get(ds.session.sessionId)!);
+    dashboardEventBus.publish({ type: 'session.update', body: { sessionId: ds.session.sessionId, patch: { modelPin: sessionModelPinView(ds) } } });
+    return;
+  }
+  delete ds.session.reasoningEffort;
+  if (ds.session.cliLaunchSnapshot) ds.session.cliLaunchSnapshot.reasoningEffort = null;
+  try { sessionStore.updateSession(ds.session); }
+  catch (error) {
+    ds.session.reasoningEffort = beforeEffort;
+    if (ds.session.cliLaunchSnapshot) ds.session.cliLaunchSnapshot.reasoningEffort = beforeSnapshot;
+    throw error;
+  }
+}
+
 function effortAuthorityAllowed(check: () => boolean): boolean {
   try { return check(); } catch { return false; }
 }
@@ -20564,13 +20601,20 @@ export function updateQoderEffort(
         if (typeof msg.observedModel === 'string' && msg.observedModel.trim()) ds.activeModel = msg.observedModel.trim();
         const observedEffort = msg.observedReasoningEffort;
         if (observedEffort !== undefined) ds.activeReasoningEffort = observedEffort ?? undefined;
-        if (msg.rollback === 'failed' && observedEffort === effort && isCodexReasoningEffort(observedEffort)) {
+        if (msg.rollback === 'failed' && observedEffort === effort) {
           // The native write committed but compensation failed. Preserve the
-          // actually observed user-requested value so restart cannot resurrect
-          // the older preference; a successful rollback takes the other branch.
-          try { persistEffortSelection(ds, observedEffort, selectedModel, actor); }
-          catch { return finish({ status: 'error' }); }
-          if (ds.initConfig) ds.initConfig.reasoningEffort = observedEffort;
+          // actually observed user-requested value (or clear any stale Codex
+          // override for Qoder-only levels) so restart cannot resurrect the
+          // older preference; a successful rollback takes the other branch.
+          if (isCodexReasoningEffort(observedEffort)) {
+            try { persistEffortSelection(ds, observedEffort, selectedModel, actor); }
+            catch { return finish({ status: 'error' }); }
+            if (ds.initConfig) ds.initConfig.reasoningEffort = observedEffort;
+          } else if (isQoderReasoningEffort(observedEffort)) {
+            try { clearNonCodexEffortOverride(ds, selectedModel); }
+            catch { return finish({ status: 'error' }); }
+            if (ds.initConfig) delete ds.initConfig.reasoningEffort;
+          }
         }
         try { scheduleActiveRuntimePatch(ds); } catch { /* ignore */ }
       }
@@ -20579,6 +20623,12 @@ export function updateQoderEffort(
           try { persistEffortSelection(ds, effort, selectedModel, actor); }
           catch { return finish({ status: 'error' }); }
           if (ds.initConfig) ds.initConfig.reasoningEffort = effort;
+          if (msg.status === 'applied') ds.activeReasoningEffort = effort;
+          try { scheduleActiveRuntimePatch(ds); } catch { /* ignore */ }
+        } else if (isQoderReasoningEffort(effort)) {
+          try { clearNonCodexEffortOverride(ds, selectedModel); }
+          catch { return finish({ status: 'error' }); }
+          if (ds.initConfig) delete ds.initConfig.reasoningEffort;
           if (msg.status === 'applied') ds.activeReasoningEffort = effort;
           try { scheduleActiveRuntimePatch(ds); } catch { /* ignore */ }
         }

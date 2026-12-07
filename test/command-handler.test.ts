@@ -817,7 +817,7 @@ vi.mock('../src/im/lark/cot-message.js', () => ({
 
 // ─── Imports (after mocks) ──────────────────────────────────────────────────
 
-import { DAEMON_COMMANDS, SESSIONLESS_DAEMON_COMMANDS, EXISTING_SESSION_ONLY_DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, cliHasNoRawPassthroughSurface, resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveAdapterExcludedPassthroughCommands, resolveAdapterArgRequiredPassthroughCommands, classifyBlockedPassthroughCommand, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, handleCardCommand, handleCotCommand, handleTermLinkCommand, parseSlashCommandInvocation, startAdoptSession, startResumeImportSession, startCodexAppThreadSession, startForkSubtopicSession, discoverResumableSessionsForBot, isIsolatedResumeImportTargetUnavailable } from '../src/core/command-handler.js';
+import { DAEMON_COMMANDS, SESSIONLESS_DAEMON_COMMANDS, EXISTING_SESSION_ONLY_DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, cliHasNoRawPassthroughSurface, resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveAdapterExcludedPassthroughCommands, resolveAdapterArgRequiredPassthroughCommands, classifyBlockedPassthroughCommand, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, reconcileRetiredEffortTaskInput, handleCardCommand, handleCotCommand, handleTermLinkCommand, parseSlashCommandInvocation, startAdoptSession, startResumeImportSession, startCodexAppThreadSession, startForkSubtopicSession, discoverResumableSessionsForBot, isIsolatedResumeImportTargetUnavailable } from '../src/core/command-handler.js';
 import { setCardMode } from '../src/services/card-mode-store.js';
 import { qoderProjectSlug } from '../src/services/qoder-sessions.js';
 import { assistantUserHome, assistantWorkDir } from '../src/core/assistant-mode.js';
@@ -839,7 +839,7 @@ import { withBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
 import { setProjectAssociationConsumer } from '../src/core/project-session-association-events.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { LarkMessage, Session } from '../src/types.js';
-import { type CloseSessionResult, closeSession, closeSession as closeWorkerPoolSession, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, forkSession, isForkCapableSession, getCurrentCliVersion, deliverEphemeralOrReply, deliverWritableTerminalCardTo, requestSessionRestart, writeSessionModelPin, updateAtomcodeEffort, updateAtomcodeRuntimeConfig, updateCodexAppEffort, updateCodexCliEffort, sendWorkerSessionInput, withActiveSessionKeyLock, postFreshStreamingCard, reconcileBotStreamingCardPins, dshRuntimeForSession } from '../src/core/worker-pool.js';
+import { type CloseSessionResult, closeSession, closeSession as closeWorkerPoolSession, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, forkSession, isForkCapableSession, getCurrentCliVersion, deliverEphemeralOrReply, deliverWritableTerminalCardTo, requestSessionRestart, writeSessionModelPin, updateAtomcodeEffort, updateAtomcodeRuntimeConfig, updateQoderEffort, updateCodexAppEffort, updateCodexCliEffort, sendWorkerSessionInput, withActiveSessionKeyLock, postFreshStreamingCard, reconcileBotStreamingCardPins, dshRuntimeForSession } from '../src/core/worker-pool.js';
 import { dashboardEventBus, type DashboardEvent } from '../src/core/dashboard-events.js';
 import { publishClosedSessionPatch } from '../src/core/session-activity.js';
 import { getOwnerOpenId } from '../src/bot-registry.js';
@@ -15036,6 +15036,90 @@ describe('Codex App /effort command', () => {
     });
     await handleCommand('/effort', ROOT_ID, makeLarkMessage('/effort max'), deps, LARK_APP_ID);
     expect(canApplyResult).toBe(true);
+  });
+
+  it('routes Qoder /effort extra levels (auto|none|ultracode), cold-start nativeId binding, and confirmation replay cleanly', async () => {
+    const ds = makeDaemonSession({ session: makeSession({ cliId: 'qodercli', cliSessionId: 'qoder-sess-1', workerGeneration: 1 }), lastScreenStatus: 'idle' });
+    const deps = makeDeps(ds);
+    const submit = vi.fn(async () => true);
+    Object.assign(deps, { submitEffortTask: submit });
+
+    for (const effort of ['auto', 'none', 'ultracode'] as const) {
+      vi.mocked(updateQoderEffort).mockResolvedValueOnce({ status: 'applied' });
+      await handleCommand('/effort', ROOT_ID, makeLarkMessage(`/effort ${effort}\n检查任务`), deps, LARK_APP_ID);
+      expect(updateQoderEffort).toHaveBeenLastCalledWith(
+        ds,
+        effort,
+        undefined,
+        expect.any(Function),
+        { source: 'command', setBy: 'ou_sender' },
+        expect.any(Function),
+        true,
+      );
+      expect(submit).toHaveBeenLastCalledWith(ds, expect.objectContaining({ content: `/effort ${effort}\n检查任务` }), '检查任务', undefined);
+    }
+
+    // Qoder rejects Codex-only `ultra` with Qoder usage (including extra levels).
+    vi.mocked(updateQoderEffort).mockClear();
+    await handleCommand('/effort', ROOT_ID, makeLarkMessage('/effort ultra'), deps, LARK_APP_ID);
+    expect(updateQoderEffort).not.toHaveBeenCalled();
+    expect(deps.sessionReply).toHaveBeenLastCalledWith(ROOT_ID, t('cmd.effort.qoder_usage'), undefined, LARK_APP_ID, 'msg_001');
+    expect(t('cmd.effort.qoder_usage')).toContain('auto|none|low|medium|high|xhigh|max|ultracode');
+
+    // Cold-start nativeId === undefined binding during updateQoderEffort keeps canApply() returning true.
+    ds.session.cliSessionId = undefined;
+    let canApplyResult: boolean | undefined;
+    vi.mocked(updateQoderEffort).mockImplementationOnce(async (target, _effort, _timeout, canApply) => {
+      target.session.cliSessionId = 'qoder-cold-1';
+      canApplyResult = canApply?.();
+      return { status: 'applied' };
+    });
+    await handleCommand('/effort', ROOT_ID, makeLarkMessage('/effort none'), deps, LARK_APP_ID);
+    expect(canApplyResult).toBe(true);
+
+    // Confirmation replay for a Qoder extra-level task uses cmd.effort.cli_next_turn and keeps reconcile active.
+    const replayMessage = makeLarkMessage('/effort none 复查结果', { messageId: 'msg_qoder_replay' });
+    ds.session.cliSessionId = 'qoder-cold-1';
+    ds.session.codexEffortTaskConfirmations = [{
+      version: 1,
+      messageId: replayMessage.messageId,
+      inputHash: 'sha256:qoder-replay',
+      effort: 'none',
+      cliId: 'qodercli',
+      nativeId: 'qoder-cold-1',
+      workerGeneration: ds.workerGeneration,
+      sessionWorkerGeneration: ds.session.workerGeneration,
+    }];
+    const replayDeps = {
+      ...makeDeps(ds),
+      submitEffortTask: vi.fn(async () => true),
+      effortTaskReplay: {
+        inputHash: 'sha256:qoder-replay',
+        checkpoint: vi.fn(async () => {}),
+        complete: vi.fn(),
+        retry: vi.fn(),
+      },
+    };
+    expect(await reconcileRetiredEffortTaskInput(ds, ROOT_ID, replayMessage, replayDeps, LARK_APP_ID)).toBe(false);
+    vi.mocked(updateQoderEffort).mockClear();
+    await handleCommand('/effort', ROOT_ID, replayMessage, replayDeps, LARK_APP_ID);
+    expect(updateQoderEffort).not.toHaveBeenCalled();
+    expect(replayDeps.sessionReply).toHaveBeenCalledWith(
+      ROOT_ID,
+      t('cmd.effort.cli_next_turn', { effort: 'none', choices: '' }),
+      undefined,
+      LARK_APP_ID,
+      replayMessage.messageId,
+    );
+    expect(replayDeps.submitEffortTask).toHaveBeenCalledWith(ds, replayMessage, '复查结果', undefined);
+
+    // Generation mismatch retires the Qoder extra-level task and surfaces the exact original task.
+    ds.session.workerGeneration = (ds.session.workerGeneration ?? 1) + 1;
+    expect(await reconcileRetiredEffortTaskInput(ds, ROOT_ID, replayMessage, replayDeps, LARK_APP_ID)).toBe(true);
+    expect(replayDeps.sessionReply).toHaveBeenLastCalledWith(
+      ROOT_ID,
+      t('cmd.effort.task_not_submitted', { task: '复查结果' }),
+    );
   });
 
   it('hot-switches AtomCode /modelpin live, rolls back on invalid, and falls back to restart on unavailable', async () => {

@@ -17,12 +17,13 @@ import {
 } from './services/qoder-acp.js';
 import {
   findQoderBuiltinModel,
+  isQoderReasoningEffort,
+  normalizeEffortList,
   resolveQoderModelId,
   validateQoderReasoningEffort,
   type QoderAcpModelInfo,
 } from './services/qoder-models.js';
 import { isNativeReasoningEffort } from './services/native-reasoning-observation.js';
-import { QODERCLI_REASONING_EFFORTS } from './services/codex-reasoning-effort.js';
 import type { QoderConfigResult } from './types.js';
 import { QoderCotCollector, batchQoderCotEntries } from './services/qoder-cot.js';
 import { bindQoderTurnBudget, createQoderUserInputHandler } from './services/qoder-user-input.js';
@@ -619,39 +620,18 @@ function maybeEmitStartupEffortRejection(error: unknown): void {
   }
 }
 
-/** Public /effort accepts only BotMux's Qoder vocabulary. ACP-native values such
- *  as auto/none/ultracode remain valid transport data but are never suggested as
- *  commands the parser would reject. */
+function publicQoderEffortChoices(values: readonly string[]): string[] {
+  return normalizeEffortList(values).filter(isQoderReasoningEffort);
+}
+
+/** Public Qoder `/effort` accepts `QODER_REASONING_EFFORTS` (`auto|none|low|medium|high|xhigh|max|ultracode`),
+ *  narrowed dynamically to the active model's ACP `supported` list when available. */
 function validateQoderCommandEffort(
   effort: string,
   supported?: readonly string[],
 ): ReturnType<typeof validateQoderReasoningEffort> {
-  const normalized = effort.trim().toLowerCase();
-  const allowed = supported === undefined
-    ? undefined
-    : new Set(supported.map(value => value.trim().toLowerCase()));
-  const choices = QODERCLI_REASONING_EFFORTS.filter(value => !allowed || allowed.has(value));
-  if (!normalized || !QODERCLI_REASONING_EFFORTS.includes(normalized as typeof QODERCLI_REASONING_EFFORTS[number])) {
-    return {
-      ok: false,
-      reason: `Invalid reasoning effort "${normalized}". Supported values: ${choices.join(', ')}.`,
-      supported: [...choices],
-    };
-  }
-  const check = validateQoderReasoningEffort(normalized, supported);
-  if (check.ok) return check;
-  return {
-    ok: false,
-    reason: choices.length === 0
-      ? 'This model does not support reasoning_effort.'
-      : `Reasoning effort "${normalized}" is not supported by this model. Supported values: ${choices.join(', ')}.`,
-    supported: [...choices],
-  };
-}
-
-function publicQoderEffortChoices(values: readonly string[]): string[] {
-  const allowed = new Set(values.map(value => value.trim().toLowerCase()));
-  return QODERCLI_REASONING_EFFORTS.filter(value => allowed.has(value));
+  const allowed = supported !== undefined ? publicQoderEffortChoices(supported) : undefined;
+  return validateQoderReasoningEffort(effort, allowed);
 }
 
 async function rollbackQoderRuntime(input: {

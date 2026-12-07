@@ -2357,15 +2357,15 @@ export async function reconcileRetiredEffortTaskInput(
   ds: DaemonSession, rootId: string, message: LarkMessage, deps: CommandHandlerDeps, larkAppId: string, nativeAudit?: { original: string; observed: string },
 ): Promise<boolean> {
   const replay = deps.effortTaskReplay;
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
   const confirmation = replay && findEffortTaskConfirmation(ds.session, message.messageId);
-  const command = parseEffortTaskCommand(message.content);
+  const command = parseEffortTaskCommand(message.content, cliId);
   const senderChanged = confirmation?.senderIdentityHash
     ? confirmation.senderIdentityHash !== effortTaskSenderFingerprint(message)
     : nativeAudit !== undefined && nativeAudit.original !== nativeAudit.observed;
   if (!replay || !confirmation || (!command?.task && confirmation.terminal !== 'ignored' && !senderChanged)) return false;
   const worker = ds.worker, workerGeneration = ds.workerGeneration;
   const generation = ds.session.workerGeneration, nativeId = ds.session.cliSessionId, sessionId = ds.session.sessionId;
-  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
   const committed = ds.session.durablePrimaryInputCommits?.some(proof => proof.turnId === message.messageId);
   const current = () => deps.activeSessions.get(sessionKey(rootId, larkAppId)) === ds
     && ds.session.sessionId === sessionId && ds.worker === worker && ds.workerGeneration === workerGeneration
@@ -3237,7 +3237,7 @@ export async function handleCommand(
           break;
         }
         const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
-        const effortCommand = parseEffortTaskCommand(message.content);
+        const effortCommand = parseEffortTaskCommand(message.content, cliId);
         if (!effortCommand) {
           const usageKey = cliId === 'atomcode'
             ? 'cmd.effort.atomcode_usage'
@@ -3274,7 +3274,7 @@ export async function handleCommand(
           ? new Promise<import('../types.js').QoderConfigResult>(resolve => { resolveQoderDeferred = resolve; })
           : undefined;
         let result: import('../types.js').CodexAppEffortResult = confirmation
-          ? { status: 'future_only', reason: cliId === 'codex' || cliId === 'atomcode' ? 'cli_next_turn' : undefined }
+          ? { status: 'future_only', reason: cliId === 'codex' || cliId === 'atomcode' || cliId === 'qodercli' ? 'cli_next_turn' : undefined }
           : cliId === 'qodercli'
             ? await updateQoderEffort(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message),
               { source: 'command', setBy: message.senderId }, async deferred => {
@@ -3319,7 +3319,7 @@ export async function handleCommand(
           try {
             recordEffortTaskConfirmation(ds.session, { messageId: message.messageId, inputHash: replay.inputHash,
               senderIdentityHash: effortTaskSenderFingerprint(message),
-              effort: effort as NonNullable<import('../types.js').Session['reasoningEffort']>, cliId: cliId!,
+              effort: effort as import('../services/codex-effort-task-state.js').EffortTaskConfirmation['effort'], cliId: cliId!,
               nativeId: ds.session.cliSessionId ?? nativeId, workerGeneration, sessionWorkerGeneration: generation });
             sessionStore.updateSession(ds.session);
             await replay.checkpoint(ds.session, current);

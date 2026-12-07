@@ -12,6 +12,7 @@ import * as dispatcher from '../src/im/lark/event-dispatcher.js';
 import * as store from '../src/services/session-store.js';
 import {
   QODER_MODEL_CHOICES,
+  QODER_REASONING_EFFORTS,
   parseQoderListModelsOutput,
   resolveQoderModelId,
 } from '../src/services/qoder-models.js';
@@ -480,7 +481,7 @@ describe('qoder-runner live effort & config framed commands', () => {
     expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'pre-bad-effort')?.payload).toEqual({
       requestId: 'pre-bad-effort',
       status: 'invalid',
-      choices: [...QODERCLI_REASONING_EFFORTS],
+      choices: [...QODER_REASONING_EFFORTS],
     });
 
     // Invalid model+effort pair before ACP opens (fast rejects effort)
@@ -581,7 +582,7 @@ describe('qoder-runner live effort & config framed commands', () => {
     expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'eff-glm-medium')?.payload).toEqual({
       requestId: 'eff-glm-medium',
       status: 'invalid',
-      choices: ['low', 'high', 'max'],
+      choices: ['none', 'low', 'high', 'max'],
     });
 
     // 5) Apply `low` on gmodel_latest
@@ -690,17 +691,35 @@ describe('qoder-runner live effort & config framed commands', () => {
     expect(readLog(r.h.log).filter(e => e.type === 'spawn')).toHaveLength(1);
   });
 
-  it('rejects native-only effort values that the public /effort grammar cannot accept', async () => {
-    const r = startRunner();
+  it('accepts Qoder extra effort level `none` on models that advertise it while rejecting unsupported `ultracode`/`ultra`', async () => {
+    const r = startRunner(['--model', 'gmodel_latest', '--effort', 'high']);
     await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
-    r.sendFrame({ type: 'effort', requestId: 'native-only-none', effort: 'none' });
-    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === 'native-only-none'));
-    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'native-only-none')?.payload).toEqual({
-      requestId: 'native-only-none',
-      status: 'invalid',
-      choices: [...QODERCLI_REASONING_EFFORTS],
+    r.sendFrame({ type: 'prompt', text: 'warm', turnId: 'turn-warm' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-warm'));
+
+    // `none` is advertised by gmodel_latest and accepted by Qoder /effort grammar.
+    r.sendFrame({ type: 'effort', requestId: 'qoder-extra-none', effort: 'none' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === 'qoder-extra-none'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'qoder-extra-none')?.payload).toEqual({
+      requestId: 'qoder-extra-none',
+      status: 'applied',
     });
-    expect(readLog(r.h.log).filter(e => e.type === 'spawn')).toHaveLength(0);
+
+    // `ultracode` is valid in Qoder's global enum, but rejected on gmodel_latest with the exact live supported list.
+    r.sendFrame({ type: 'effort', requestId: 'qoder-extra-ultracode', effort: 'ultracode' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === 'qoder-extra-ultracode'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'qoder-extra-ultracode')?.payload).toEqual({
+      requestId: 'qoder-extra-ultracode',
+      status: 'invalid',
+      choices: ['none', 'low', 'high', 'max'],
+    });
+
+    r.sendFrame({ type: 'prompt', text: 'after-none', turnId: 'turn-after-none' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-after-none'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'turn-after-none')?.payload).toMatchObject({
+      content: 'reply:after-none|model=gmodel_latest|effort=none',
+    });
+    expect(readLog(r.h.log).filter(e => e.type === 'spawn')).toHaveLength(1);
   });
 
   it('settles a cold explicit BYOK effort as invalid instead of silently running with the model default', async () => {
@@ -1315,6 +1334,18 @@ describe('worker-pool & command-handler live zero-restart Qoder /modelpin and /e
     expect(await pendingInvalid).toMatchObject({ status: 'invalid', choices: ['none', 'low', 'high', 'max'] });
     expect(ds.session.reasoningEffort).toBe('low');
     expect(ds.session.modelPin.effort).toBe('low');
+
+    // Switching to Qoder-only effort ('none') clears stale Codex-typed overrides so restart won't resurrect 'low'
+    const pendingNone = updateQoderEffort(ds, 'none', 2000, () => true, { source: 'command', setBy: 'ou_owner' });
+    const sent3 = worker.send.mock.calls.at(-1)?.[0];
+    expect(sent3).toMatchObject({ type: 'qoder_effort', effort: 'none' });
+    worker.emit('message', { type: 'qoder_effort_result', requestId: sent3.requestId, status: 'applied' });
+    expect(await pendingNone).toMatchObject({ status: 'applied' });
+    expect(ds.activeReasoningEffort).toBe('none');
+    expect(ds.initConfig.reasoningEffort).toBeUndefined();
+    expect(ds.session.reasoningEffort).toBeUndefined();
+    expect(ds.session.modelPin).toMatchObject({ model: 'gmodel_latest' });
+    expect(ds.session.modelPin.effort).toBeUndefined();
   });
 
   it('updateQoderConfig clears activeReasoningEffort when switching to non-reasoning fast and rollbackSessionModelPin restores cleanly', async () => {
@@ -2160,13 +2191,31 @@ describe('Qoder /effort router registration (review regression)', () => {
     } as any);
   }
 
-  it('routes /effort levels on qodercli to the daemon handler with existing_only policy', () => {
-    for (const text of ['/effort low', '/effort medium', '/effort high', '/effort xhigh', '/effort max']) {
+  it('routes /effort levels (including Qoder extra levels auto/none/ultracode and multiline payloads) on qodercli', () => {
+    for (const text of [
+      '/effort auto',
+      '/effort none',
+      '/effort low',
+      '/effort medium',
+      '/effort high',
+      '/effort xhigh',
+      '/effort max',
+      '/effort ultracode',
+      '/effort auto\ncheck status',
+      '/effort none\ncheck status',
+      '/effort ultracode\ncheck status',
+    ]) {
       const decision = route(text, 'qodercli');
       expect(decision.kind, text).toBe('daemon');
       if (decision.kind === 'daemon') {
         expect(decision.cmd, text).toBe('/effort');
         expect(decision.sessionPolicy, text).toBe('existing_only');
+      }
+    }
+    // Non-qoder CLIs must NOT accept Qoder-only extra levels in multiline payload headers.
+    for (const otherCli of ['codex', 'codex-app', 'atomcode'] as const) {
+      for (const level of ['auto', 'none', 'ultracode'] as const) {
+        expect(route(`/effort ${level}\ncheck status`, otherCli)).toEqual({ kind: 'forward', reason: 'discussion' });
       }
     }
   });
