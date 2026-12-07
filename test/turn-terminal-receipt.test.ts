@@ -1271,6 +1271,40 @@ describe('independent turn terminal receipt', () => {
     expect(addReaction).not.toHaveBeenCalledWith(appId, turnId, expect.anything());
   });
 
+  it('does not clear a newer turn raised hand when an older turn blocker resolves', async () => {
+    vi.mocked(getSession).mockReturnValue({ status: 'active' } as any);
+    try {
+      const ds = makeDs();
+      const oldTurn = 'om_turn_old_block';
+      const newTurn = 'om_turn_new_block';
+      bindLarkTurn(ds, oldTurn);
+      bindLarkTurn(ds, newTurn);
+      __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+      const at = Date.now() - 2_000;
+      const observed = (turnId: string, messageId: string, taskDelivery: 'blocked' | 'result', responseKind: 'final' | 'auxiliary', sentAtMs: number) => deliver(ds, {
+        type: 'explicit_reply_observed', turnId, messageId, responseKind, deliveryKind: 'current_session_send',
+        taskDelivery, sentAtMs, previewText: '权限已补，迁移跑完',
+      });
+      // The old turn raises and resolves its own blocker, taking its hand down.
+      await observed(oldTurn, 'om_old_block', 'blocked', 'final', at);
+      ds.agentAttention = { kind: 'blocked', reason: 'old needs permission', at, source: 'agent', turnId: oldTurn };
+      await observed(oldTurn, 'om_old_result', 'result', 'auxiliary', at + 2);
+      expect(ds.agentAttention).toBeUndefined();
+      // The single agentAttention slot now belongs to a newer turn; a replayed
+      // old-turn result must not clear the newer hand (cross-turn guard).
+      ds.agentAttention = { kind: 'blocked', reason: 'new turn still blocked', at: at + 3, source: 'agent', turnId: newTurn };
+      await observed(oldTurn, 'om_old_result', 'result', 'auxiliary', at + 2);
+      expect(ds.agentAttention).toMatchObject({ source: 'agent', turnId: newTurn, reason: 'new turn still blocked' });
+      // The new turn's own blocker then resolves and clears its hand.
+      await observed(newTurn, 'om_new_block', 'blocked', 'final', at + 4);
+      await observed(newTurn, 'om_new_result', 'result', 'auxiliary', at + 5);
+      expect(ds.agentAttention).toBeUndefined();
+      expect(ds.session.turnDeliveryBlocks?.[newTurn]).toMatchObject({ resolvedBy: 'om_new_result' });
+    } finally {
+      vi.mocked(getSession).mockReturnValue(undefined);
+    }
+  });
+
   it('broadcasts a committed recap revocation through the active-session registry', () => {
     const target = makeDs();
     (target.worker as any).connected = true;
