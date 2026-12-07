@@ -201,3 +201,22 @@ export function buildChangedSessionUsagePatchForSession(
   publishedSessionUsage.set(sessionKeyObj, next);
   return patch;
 }
+
+/** Project the last remembered usage onto an active bulk row without I/O.
+ *  GET snapshots and SSE attach replays share this projection, so neither can
+ *  erase live values merely because transcript scans were intentionally skipped.
+ *  No remembered entry means the original empty bulk row (important after a
+ *  daemon restart); an empty remembered entry explicitly stays empty too. */
+export function projectRememberedSessionUsage<T extends SessionUsagePatchInput>(
+  sessionKeyObj: object,
+  row: T,
+): T {
+  const previous = publishedSessionUsage.get(sessionKeyObj);
+  if (!previous) return row;
+  const next = { ...row, tokenUsage: previous.tokenUsage };
+  delete next.contextUsage;
+  delete next.credits;
+  if (previous.contextUsage !== undefined) next.contextUsage = previous.contextUsage;
+  if (previous.credits !== undefined) next.credits = previous.credits;
+  return next;
+}

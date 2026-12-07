@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -20,12 +20,14 @@ import {
 } from '../src/core/dashboard-usage-patch.js';
 import { startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import { __resetSessionUsageCachesForTest } from '../src/core/cost-calculator.js';
+import * as sessionStore from '../src/services/session-store.js';
 import {
   __resetQoderUsageCacheForTest,
   qoderProjectSlug,
 } from '../src/services/qoder-usage.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import { Aggregator } from '../src/dashboard/aggregator.js';
+import { reconcileDaemonSessions } from '../src/dashboard/daemon-reconcile.js';
 import { Store, mergeSessionUpdatePatch } from '../src/dashboard/web/store.js';
 import {
   SessionDetailsDrawer,
@@ -560,6 +562,7 @@ describe('Real loopback IPC SSE /api/events E2E for Qoder hosted ratio-only cont
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     if (sse) {
       await sse.close();
       sse = null;
@@ -891,5 +894,159 @@ describe('Real loopback IPC SSE /api/events E2E for Qoder hosted ratio-only cont
         source: 'qoder-jsonl',
       },
     });
+  });
+
+  it('arms and publishes on a real working→working screen_update when the Feishu streaming card is disabled', async () => {
+    const sessionId = 'qoder-e2e-no-card';
+    const cliSessionId = 'f3c8e9a1-4b2d-4c1a-9e8f-666666666666';
+    const worker = Object.assign(new EventEmitter(), {
+      pid: process.pid,
+      killed: false,
+      send: () => true,
+      kill: () => true,
+    });
+    const ds = createActiveQoderSession(sessionId, cliSessionId);
+    ds.worker = worker as any;
+    ds.workerGeneration = 1;
+    ds.session.workerGeneration = 1;
+    ds.streamCardId = 'om_card_disabled';
+    registerBot({
+      larkAppId: ds.larkAppId,
+      larkAppSecret: 'test-secret',
+      cliId: 'qodercli',
+      privateCard: true,
+      disableStreamingCard: true,
+    } as any);
+    workerPool.initWorkerPool({
+      sessionReply: async () => 'om_reply',
+      getSessionWorkingDir: () => workspaceDir,
+      getActiveCount: () => 1,
+      closeSession: async () => ({ ok: true }),
+    } as any);
+    workerPool.setActiveSessionsRegistry(new Map<string, DaemonSession>([
+      [sessionKey(ds.session.rootMessageId, ds.larkAppId), ds],
+    ]));
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+    sse = new LiveSseClient(`http://127.0.0.1:${handle.port}/api/events`);
+    await sse.nextEvent(
+      ev => ev.type === 'session.spawned' && ev.body?.session?.sessionId === sessionId,
+    );
+    writeFileSync(qoderJsonlPath(cliSessionId), `${makeQoderAssistantLine({
+      id: 'msg_no_card', requestId: 'req_no_card', ratio: 0.12, credits: 1.5, billable: true,
+    })}\n`, 'utf8');
+    sessionStore.init(ds.larkAppId);
+    sessionStore.updateSession(ds.session);
+    workerPool.__testOnly_setupWorkerHandlers(ds, worker as any, { ready: true, failureNotified: false }, 1);
+
+    expect(workerPool.usageRefreshShouldRun(ds)).toBe(false);
+    vi.useFakeTimers();
+    try {
+      // Production entry: no manual pre-arm and no status edge (working→working).
+      worker.emit('message', { type: 'screen_update', status: 'working', content: 'still working' });
+      expect(ds.usageRefreshTimer).toBeDefined();
+      await vi.advanceTimersByTimeAsync(workerPool.USAGE_REFRESH_INTERVAL_MS);
+      vi.useRealTimers();
+      const update = await sse.nextEvent(
+        ev => ev.type === 'session.update' && ev.body?.sessionId === sessionId
+          && ev.body?.patch?.contextUsage?.percentUsed === 12,
+      );
+      expect(update.body.patch).toMatchObject({
+        tokenUsage: null,
+        credits: 1.5,
+        contextUsage: { percentUsed: 12, source: 'qoder-jsonl' },
+      });
+    } finally {
+      vi.useRealTimers();
+      ds.lastScreenStatus = 'idle';
+      workerPool.syncUsageRefreshTimer(ds);
+      expect(ds.usageRefreshTimer).toBeUndefined();
+      sessionStore.init(ds.larkAppId, { owner: false });
+    }
+  });
+
+  it('keeps remembered usage across late attach, reconnect, and primary REST reconcile without changing the dedup baseline', async () => {
+    const sessionId = 'qoder-e2e-reconnect';
+    const cliSessionId = 'f3c8e9a1-4b2d-4c1a-9e8f-777777777777';
+    const ds = createActiveQoderSession(sessionId, cliSessionId);
+    workerPool.setActiveSessionsRegistry(new Map<string, DaemonSession>([
+      [sessionKey(ds.session.rootMessageId, ds.larkAppId), ds],
+    ]));
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+    writeFileSync(qoderJsonlPath(cliSessionId), `${makeQoderAssistantLine({
+      id: 'msg_reconnect', requestId: 'req_reconnect', ratio: 0.24, credits: 2.81, billable: true,
+    })}\n`, 'utf8');
+
+    // No SSE client is attached yet. The daemon remembers the latest publication.
+    expect(workerPool.publishLiveSessionUsagePatch(ds)).toBe(true);
+    const aggregator = new Aggregator();
+    const clientStore = new Store();
+    aggregator.on(ev => clientStore.applySse(ev.type, ev.body));
+
+    function expectCurrentUsage(): void {
+      const aggregated = aggregator.getSession(sessionId)!;
+      expect(extractTokenCells(renderTable([aggregated]))).toEqual(['ctx 24%', '2.81 credits']);
+      const browser = clientStore.sessions.get(sessionId)!;
+      expect(extractTokenCells(renderTable([browser]))).toEqual(['ctx 24%', '2.81 credits']);
+    }
+
+    async function reconcilePrimaryBulkRows(): Promise<void> {
+      const refreshed = await reconcileDaemonSessions(
+        { larkAppId: ds.larkAppId, ipcPort: handle!.port } as any,
+        aggregator,
+        new AbortController().signal,
+        async port => {
+          const response = await fetch(`http://127.0.0.1:${port}/api/sessions`);
+          if (!response.ok) throw new Error(`snapshot HTTP ${response.status}`);
+          return await response.json() as { sessions: any[] };
+        },
+      );
+      expect(refreshed).toBeDefined();
+      // hydrateSessions does not emit to listeners; the browser's following
+      // primary-mode GET installs the reconciled aggregate as a new snapshot.
+      clientStore.replaceSnapshot(aggregator.getSessions() as any, []);
+    }
+
+    async function attachAndReconcile(): Promise<void> {
+      sse = new LiveSseClient(`http://127.0.0.1:${handle!.port}/api/events`);
+      const spawned = await sse.nextEvent(
+        ev => ev.type === 'session.spawned' && ev.body?.session?.sessionId === sessionId,
+      );
+      // The bulk row itself carries the remembered projection; no extra update
+      // frame or fresh transcript read is needed for this connection.
+      expect(spawned.body.session).toMatchObject({
+        tokenUsage: null,
+        credits: 2.81,
+        contextUsage: { percentUsed: 24, source: 'qoder-jsonl' },
+      });
+      aggregator.applyEvent(ds.larkAppId, spawned as any);
+      expectCurrentUsage();
+      await reconcilePrimaryBulkRows();
+      expectCurrentUsage();
+    }
+
+    // Late attach and reconnect both survive the primary REST reconcile that
+    // immediately follows them in the real dashboard. Keep the first connection
+    // open during the second attach to prove replay is not broadcast to others.
+    await attachAndReconcile();
+    const earlierConnection = sse;
+    await attachAndReconcile();
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(earlierConnection!.drainMatching(
+      ev => ev.type === 'session.update' && ev.body?.sessionId === sessionId,
+    )).toEqual([]);
+    await earlierConnection!.close();
+    expect(workerPool.publishLiveSessionUsagePatch(ds)).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(sse.drainMatching(ev => ev.type === 'session.update' && ev.body?.sessionId === sessionId)).toEqual([]);
+
+    // A restarted daemon has no remembered baseline. The next authoritative
+    // bulk snapshot must clear stale browser values rather than preserve them.
+    clearRememberedSessionUsage(ds);
+    await reconcilePrimaryBulkRows();
+    for (const afterRestart of [aggregator.getSession(sessionId)!, clientStore.sessions.get(sessionId)!]) {
+      expect('contextUsage' in afterRestart).toBe(false);
+      expect('credits' in afterRestart).toBe(false);
+      expect(extractTokenCells(renderTable([afterRestart]))).toEqual(['-', '-']);
+    }
   });
 });

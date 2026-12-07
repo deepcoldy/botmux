@@ -748,6 +748,7 @@ import {
   getBotName,
   type SessionRow,
 } from './dashboard-rows.js';
+import { projectRememberedSessionUsage } from './dashboard-usage-patch.js';
 import { getBotBrand, getBot, getBotClient, getBotOpenId, getOwnerOpenId, getLoadedConfigProvenance, loadBotConfigs, findOncallChat, listOncallChats, effectiveDefaultWorkingDir, readBotSkillPolicy, getBotTuiSlashAllow, reloadBotOpenApiBaseUrl, updateBotNativeSubagentRuntime, MAX_TURN_TIMEOUT_MS, normalizeDshProfile, LarkTransportDisabledError, type BotConfig, type NativeSubagentRuntimeConfigState, type UsageDisplayMode, type MessageListenerConfig } from '../bot-registry.js';
 import { generateAuthUrl, tryHandleCallbackUrl, getFeedGroupAuthStatus, isUsableOpenId, listAuthorizedUsers, FEED_GROUP_OAUTH_SCOPES, requestUserAuthorization, type UserAuthorizationPollResult } from '../utils/user-token.js';
 import { describeMissingUserScopes, type AppVersionReviewLookup } from '../utils/lark-app-version.js';
@@ -2568,6 +2569,16 @@ export { composeRowFromActive, composeRowFromClosed, composeRowFromPersistedActi
 // holder.
 export function setBotName(name: string): void { setRowsBotName(name); }
 
+function composeActiveDashboardRow(ds: DaemonSession, opts?: DashboardRowOptions): SessionRow {
+  const row = composeRowFromActive(ds, opts);
+  // Bulk snapshots deliberately skip native transcript reads. Merge only the
+  // remembered last-published usage so GET hydration and SSE replay cannot
+  // erase live values; an empty/restarted baseline keeps the empty bulk row.
+  return opts?.includeTokenUsage === false
+    ? projectRememberedSessionUsage(ds, row)
+    : row;
+}
+
 function composeDashboardSessionRows(
   opts?: DashboardRowOptions,
   canonicalSessions?: Session[],
@@ -2579,13 +2590,13 @@ function composeDashboardSessionRows(
     return canonicalSessions.map(session => {
       const live = activeById.get(session.sessionId);
       return live && session.status === 'active'
-        ? composeRowFromActive(live, opts)
+        ? composeActiveDashboardRow(live, opts)
         : session.status === 'active'
           ? composeRowFromPersistedActive(session, opts)
           : composeRowFromClosed(session, opts);
     });
   }
-  const active = listActiveSessions().map((ds) => composeRowFromActive(ds, opts));
+  const active = listActiveSessions().map((ds) => composeActiveDashboardRow(ds, opts));
   const activeIds = new Set(active.map(row => row.sessionId));
   const persisted = sessionStore.listSessions();
   const unregisteredActive = persisted
@@ -17256,7 +17267,10 @@ ipcRoute('GET', '/api/events', (_req, res) => {
     const activeIds = new Set<string>();
     for (const ds of listActiveSessions()) {
       activeIds.add(ds.session.sessionId);
-      res.write(`event: session.spawned\ndata: ${JSON.stringify({ session: composeRowFromActive(ds, bulkDashboardRowOptions) })}\n\n`);
+      // The same no-I/O remembered-usage projection feeds both this replay and
+      // GET /api/sessions. No extra update frame is needed, and other SSE
+      // connections receive nothing when a new subscriber attaches.
+      res.write(`event: session.spawned\ndata: ${JSON.stringify({ session: composeActiveDashboardRow(ds, bulkDashboardRowOptions) })}\n\n`);
     }
     // Persisted active rows may be intentionally absent from the runtime Map
     // after an inconclusive exact-backend teardown. Replay them as dormant
