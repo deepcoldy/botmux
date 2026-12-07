@@ -34549,11 +34549,13 @@ async function handleThreadReplyAdmittedInner(
   // must FREEZE this into its opening payload — forkReservedInitialSession is
   // shared by bot-added / scheduler / system bootstrap and only COPIES an
   // explicit upstream true, never defaults it.
-  // The per-group serial rule overrides every steer lane for this chat: when
-  // groupSerialInput is on, even a plain human or an explicit @steer must wait
-  // behind the active turn (same composition as the PTY/TUI queue gate). An
-  // auto-create path with no existing session has no active turn to cut into.
-  const groupSerialBlocksCodexSteer = !ds || isSerialGroupInput(ds, threadTrustedCaller);
+  // The per-group serial rule overrides every steer lane for an EXISTING
+  // session in this chat: when groupSerialInput is on, even a plain human or
+  // an explicit steer must wait behind the active turn (same composition as
+  // the PTY/TUI queue gate). The thread-reply auto-create branch has
+  // ds === undefined (the opening turn is being born, no active turn to cut
+  // into), so the group gate must not suppress its opening steer fact.
+  const groupSerialBlocksCodexSteer = ds !== undefined && isSerialGroupInput(ds, threadTrustedCaller);
   const codexAppSteerable = !groupSerialBlocksCodexSteer && computeCodexAppSteerable({
     // Positive real-human gate (R7-B1 fail-closed): senderType must be 'user'.
     // isForeignBot already folds in the isKnownPeerBot cross-ref fallback.

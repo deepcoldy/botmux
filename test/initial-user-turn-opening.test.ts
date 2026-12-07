@@ -894,6 +894,32 @@ describe('empty-started session — first real business turn must use the new-to
     expect(openingPayload?.codexAppSteerable).toBe(true);
   });
 
+  it('auto-create with no existing session: a plain human Codex App opening keeps the frozen steerable flag', async () => {
+    // Regression for the PR #4762 group gate: the empty-session auto-create path
+    // has ds === undefined and no active turn to queue behind, so the group-serial
+    // gate must NOT force codexAppSteerable=false there (the inverted
+    // `!ds || ...` condition did exactly that and dropped the opening flag).
+    const anchor = 'om_autocreate_codex_app_root';
+    registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId: 'codex-app',
+      allowedUsers: [OWNER],
+      oncallChats: [{ chatId: CHAT, workingDir: '/tmp' }],
+    }).resolvedAllowedUsers = [OWNER];
+    // Deliberately do NOT seed activeSessions: handleThreadReply takes the
+    // auto-create branch with no pre-existing DaemonSession.
+
+    await handleThreadReply(
+      makeEventData('om_autocreate_codex_app_msg', '新话题里的第一条真人消息', anchor),
+      makeCtx(anchor, 'om_autocreate_codex_app_msg'),
+    );
+
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    const openingPayload = mocks.forkWorker.mock.calls[0]?.[1] as any;
+    expect(openingPayload?.codexAppSteerable).toBe(true);
+  });
+
   // ─── worker-null / refork ───────────────────────────────────────────────────
 
   it('worker-null refork: opens with new-topic context and does NOT resume a never-used CLI', async () => {
