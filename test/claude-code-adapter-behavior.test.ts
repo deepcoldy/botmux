@@ -2,8 +2,9 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSyn
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { claudeCommandRecordMarker, createClaudeCodeAdapter, extractMessageContentForFingerprint } from '../src/adapters/cli/claude-code.js';
-import { normaliseTranscriptFingerprintCandidates } from '../src/services/claude-transcript.js';
+import { claudeCommandRecordMarker, createClaudeCodeAdapter, extractMessageContentForFingerprint, makeSubmitFingerprint } from '../src/adapters/cli/claude-code.js';
+import { normaliseForFingerprint, normaliseTranscriptFingerprintCandidates } from '../src/services/claude-transcript.js';
+import { unwrapClaudePastedContent } from '../src/utils/prompt-display-strip.js';
 import { sessionTitleInput } from '../src/core/session-title-content.js';
 import type { PtyHandle } from '../src/adapters/cli/types.js';
 
@@ -148,6 +149,24 @@ describe('Claude submission transport acceptance', () => {
     expect(pty.sendBracketedPaste).toHaveBeenCalledExactlyOnceWith(dispatchPrompt);
     expect(pty.sendText).not.toHaveBeenCalled();
 
+    // Negative checks before the real record lands: different body or prefix inside <pasted_content> stays false.
+    const wrongPasted = `\n\n<pasted_content id="0021">\n@Claude\n\nunrelated body\n</pasted_content id="0021">\n`;
+    appendFileSync(pty.claudeJsonlPath!, JSON.stringify({
+      type: 'user',
+      timestamp: new Date().toISOString(),
+      message: { role: 'user', content: wrongPasted },
+    }) + '\n');
+    expect(pending?.recheck?.()).toBe(false);
+
+    const prefixOnlyPasted = `<pasted_content id="0023">\n${dispatchPrompt.slice(0, dispatchPrompt.indexOf('背景'))}\n</pasted_content id="0023">`;
+    appendFileSync(pty.claudeJsonlPath!, JSON.stringify({
+      type: 'queue-operation',
+      operation: 'enqueue',
+      content: prefixOnlyPasted,
+      timestamp: new Date().toISOString(),
+    }) + '\n');
+    expect(pending?.recheck?.()).toBe(false);
+
     const pastedRecord = `\n\n<pasted_content id="0022">\n${dispatchPrompt}\n</pasted_content id="0022">\n`;
     appendFileSync(pty.claudeJsonlPath!, JSON.stringify({
       type: 'user',
@@ -156,8 +175,37 @@ describe('Claude submission transport acceptance', () => {
     }) + '\n');
     expect(pending?.recheck?.()).toBe(true);
     expect(extractMessageContentForFingerprint(pastedRecord)).toBe(extractMessageContentForFingerprint(dispatchPrompt));
-    expect(normaliseTranscriptFingerprintCandidates(pastedRecord)[0]).toBe(normaliseTranscriptFingerprintCandidates(dispatchPrompt)[0]);
+    expect(normaliseTranscriptFingerprintCandidates(pastedRecord)).toEqual(normaliseTranscriptFingerprintCandidates(dispatchPrompt));
     expect(sessionTitleInput(pastedRecord, [{ name: 'Claude' }]).text).toBe('请按 Skill grounded-review 审查 PR #1585 背景： - 第 1 项\\反斜杠');
+
+    // Busy queue-operation enqueue wrapped in <pasted_content> also confirms on a fresh handle.
+    const busyPty = handle();
+    busyPty.sendBracketedPaste = vi.fn(() => true);
+    busyPty.sendSpecialKeys = vi.fn(() => false);
+    const busyPending = await submit(busyPty, dispatchPrompt);
+    appendFileSync(busyPty.claudeJsonlPath!, JSON.stringify({
+      type: 'queue-operation',
+      operation: 'enqueue',
+      content: `<pasted_content id="6b5a">\n${dispatchPrompt}\n</pasted_content id="6b5a">`,
+      timestamp: new Date().toISOString(),
+    }) + '\n');
+    expect(busyPending?.recheck?.()).toBe(true);
+
+    // Stacked pasted_content blocks must NOT unwrap mismatched outer ids.
+    const stacked = '<pasted_content id="1">\nfirst\n</pasted_content id="1">\n\n<pasted_content id="2">\nsecond\n</pasted_content id="2">';
+    expect(unwrapClaudePastedContent(stacked)).toBe(stacked);
+
+    // Whitespace-collapsed transcript candidates still strip stacked Lark metadata headers.
+    const stackedHeaderPrompt = [
+      '<role context="team" chat_id="oc_test">Lead</role>',
+      '',
+      '[用户引用了消息 om_ref123]',
+      '[来自 antigravity 的 @mention]',
+      '@Claude 请看这条跟进',
+    ].join('\n');
+    const collapsedTranscript = normaliseForFingerprint(stackedHeaderPrompt);
+    expect(extractMessageContentForFingerprint(collapsedTranscript)).toBe('@Claude 请看这条跟进');
+    expect(makeSubmitFingerprint(stackedHeaderPrompt)).toBe('@Claude 请看这条跟进'.slice(0, 30));
   });
 });
 

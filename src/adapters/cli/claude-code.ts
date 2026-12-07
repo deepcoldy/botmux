@@ -490,6 +490,15 @@ export function sanitizeClaudeInput(content: string): string {
  *  Supports both Chinese and English i18n templates. */
 const LARK_METADATA_HEADER_RE = /^\[(?:(?:用户引用了消息|User quoted a message)[^\]\n]*|来自\s+[^\]\n]+?\s+的 @mention|@mention from\s+[^\]\n]+?)\]\s*/gm;
 
+function stripLarkMetadataHeaders(text: string): string {
+  let current = text.trimStart();
+  for (;;) {
+    const next = current.replace(LARK_METADATA_HEADER_RE, '').trimStart();
+    if (next === current) return current.trim();
+    current = next;
+  }
+}
+
 /** Strip BotMux system envelopes and metadata headers from prompt content
  *  to extract the unique user payload for submit fingerprinting.
  *
@@ -505,15 +514,6 @@ const LARK_METADATA_HEADER_RE = /^\[(?:(?:用户引用了消息|User quoted a me
  *  malformed nests of these tag literals (e.g. a literal '<role <sender/>' soup botmux never
  *  emits) are handled on a best-effort basis with no byte-for-byte guarantee; the scanner is
  *  linear (O(N)) even on such pathological input. */
-function stripLarkMetadataHeaders(text: string): string {
-  let current = text.trimStart();
-  for (;;) {
-    const next = current.replace(LARK_METADATA_HEADER_RE, '').trimStart();
-    if (next === current) return current.trim();
-    current = next;
-  }
-}
-
 export function extractMessageContentForFingerprint(content: string): string {
   if (typeof content !== 'string') return '';
   const unwrappedContent = unwrapClaudePastedContent(content);
@@ -1376,34 +1376,14 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
     async writeInput(pty, content) {
       // Backends with explicit bracketed paste (`TmuxPipeBackend` via explicit
       // ESC[200~ + `paste-buffer -r` + ESC[201~, and HERDR) send the complete
-      // payload in one frame so embedded newlines and `@mention` lines stay
-      // literal rather than splitting on per-line `\` + Enter. Keep the
-      // existing JSONL receipt gate below and retain the keyed fallback when
-      // a transport omits `sendBracketedPaste`.
-      // Type content like a human: literal text via send-keys -l, and each
-      // newline replaced by `\` + Enter (Claude Code's documented soft-newline
-      // idiom — keeps content in the input box without submitting). The final
-      // Enter at the bottom is the unambiguous submit. This sidesteps tmux
-      // bracketed-paste mode entirely, which was unreliable: Claude Code can
-      // toggle bracketed-paste off mid-session (after slash commands etc.),
-      // making tmux's paste-buffer drop the markers and turning embedded \r
-      // into Enters that fragment the message into multiple submits.
+      // sanitized payload in one frame so embedded newlines and `@mention`
+      // lines stay literal rather than splitting on `\` + Enter.
       //
-      // Each tmux send-keys is byte-bounded AND throttled so the cumulative
-      // input rate stays below Claude Code's paste-burst threshold. Throttling
-      // only between lines is insufficient: one long quoted-message line can
-      // itself flip Ink into paste mode, after which subsequent `\` + Enter
-      // pairs are kept as literal `\\\r` instead of soft-newline markers.
-      //
-      // The first writeInput after spawn lands before Ink's startup render
-      // pass has fully drained, so even short messages trip paste-burst —
-      // wait briefly to let the queue settle and use a larger throttle for
-      // that call only. Subsequent writes hit a quiescent TUI and can stay
-      // on the lighter throttle.
-      //
-      // Trailing Enter is still subject to Claude Code's paste-burst heuristic
-      // (rapid input followed by Enter can be coalesced as paste), so we keep
-      // the JSONL retry loop below as the source of truth for "did it submit".
+      // Backends that omit `sendBracketedPaste` fall back to keyed typing:
+      // literal text via `sendText` with each newline encoded as `\` + Enter
+      // (or raw Enter when `enterIsNewline`), throttled and byte-bounded below
+      // Claude Code's paste-burst threshold. Keep the JSONL retry loop below
+      // as the shared source of truth for submit confirmation across transports.
       const hasImagePath = /\.(jpe?g|png|gif|webp|svg|bmp)\b/i.test(content);
       const submitDelay = hasImagePath ? 800 : 500;
       const isFirstWrite = !claudeFirstWriteSeen.has(pty);

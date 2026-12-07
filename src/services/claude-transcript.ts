@@ -2740,12 +2740,7 @@ export function normaliseTranscriptFingerprintCandidates(s: string): string[] {
   const unwrapped = unwrapClaudePastedContent(s);
   const legacy = normaliseForFingerprint(unwrapped);
   const withoutSoftNewlineResidue = normaliseForFingerprint(unwrapped.replace(/\\(?=\r?\n)/g, ''));
-  const candidates = withoutSoftNewlineResidue === legacy ? [legacy] : [legacy, withoutSoftNewlineResidue];
-  if (unwrapped !== s) {
-    const rawLegacy = normaliseForFingerprint(s);
-    if (!candidates.includes(rawLegacy)) candidates.push(rawLegacy);
-  }
-  return candidates;
+  return withoutSoftNewlineResidue === legacy ? [legacy] : [legacy, withoutSoftNewlineResidue];
 }
 
 /**

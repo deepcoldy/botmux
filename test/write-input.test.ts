@@ -3,11 +3,10 @@
  * method calls for each adapter in tmux vs non-tmux mode.
  *
  * Actual behavior (not the intended/ideal design):
- * - Claude Code (tmux): types content like a human via sendText, replacing
- *   each \n with a `\` + Enter pair (Claude Code's documented soft-newline
- *   idiom). Final Enter submits. Sidesteps tmux bracketed-paste mode, which
- *   was unreliable: Claude Code can toggle it off mid-session and turn pasted
- *   newlines into separate submits.
+ * - Claude Code (tmux): uses explicit bracketed paste (`sendBracketedPaste`) +
+ *   Enter when the backend exposes it (TmuxPipeBackend via ESC[200~ +
+ *   load-buffer/paste-buffer -r + ESC[201~, and HERDR); falls back to chunked
+ *   `sendText` per line + `\` + Enter on keyed mocks omitting `sendBracketedPaste`.
  * - Claude Code (raw PTY): keeps the explicit \x1b[200~...\x1b[201~ wrapping
  *   since we control the markers directly there.
  * - CoCo (tmux): single pasteText with whole content + delayed Enter — tmux
@@ -192,9 +191,20 @@ function makeTmuxPty(opts?: { confirmCodexSubmit?: boolean; codexSessionId?: str
       if (confirmCodexSubmit && key === 'Enter') appendCodexHistory(submittedText, opts?.codexSessionId);
     }),
     pasteText: vi.fn((text: string) => { submittedText = text; }),
+    sendBracketedPaste: vi.fn((text: string) => { submittedText = text; }),
     submitBracketedPaste: vi.fn((text: string) => {
       if (confirmCodexSubmit) appendCodexHistory(text, opts?.codexSessionId);
     }),
+  } satisfies PtyHandle;
+}
+
+/** Tmux-shaped mock without `sendBracketedPaste`, exercising keyed `sendText` fallbacks. */
+function makeKeyedTmuxPty() {
+  return {
+    write: vi.fn(),
+    sendText: vi.fn(),
+    sendSpecialKeys: vi.fn(),
+    pasteText: vi.fn(),
   } satisfies PtyHandle;
 }
 
@@ -240,10 +250,8 @@ const APP_RUNNER_ADAPTERS: AdapterEntry[] = [
   ['mira', createMiraAdapter()],
 ];
 
-/** Adapters that type per-line + `\` soft-newline + Enter (Claude Code idiom). */
-const HUMAN_TYPING_ADAPTERS: AdapterEntry[] = [
-  ['claude-code', createClaudeCodeAdapter('/bin/claude')],
-];
+/** Claude Code: explicit bracketed paste when supported, else keyed soft-newline typing. */
+const CLAUDE_CODE_ADAPTER: AdapterEntry = ['claude-code', createClaudeCodeAdapter('/bin/claude')];
 
 /** Adapters that use tmux pasteText (load-buffer + paste-buffer -d) with
  *  delayed Enter — CoCo / Trae CLI, Kimi, Pi, and Hermes. See coco.ts for the
@@ -266,13 +274,13 @@ const PASTE_BUFFER_ADAPTERS: AdapterEntry[] = [
 const CODEX_SUBMIT_ADAPTER: AdapterEntry = ['codex', createCodexAdapter('/bin/codex')];
 const BRACKETED_PASTE_FALLBACK_ADAPTERS: AdapterEntry[] = [
   CODEX_SUBMIT_ADAPTER,
-  ...HUMAN_TYPING_ADAPTERS,
+  CLAUDE_CODE_ADAPTER,
   ...PASTE_BUFFER_ADAPTERS,
 ];
 
 const ALL_ADAPTERS: AdapterEntry[] = [
   CODEX_SUBMIT_ADAPTER,
-  ...HUMAN_TYPING_ADAPTERS,
+  CLAUDE_CODE_ADAPTER,
   ...PASTE_BUFFER_ADAPTERS,
   ...PLAIN_ADAPTERS,
   OPENCODE_ADAPTER,
@@ -345,7 +353,24 @@ describe('Pi paste submission', () => {
 });
 
 describe('writeInput: single-line, tmux mode', () => {
-  it.each([...HUMAN_TYPING_ADAPTERS, ...PLAIN_ADAPTERS, OPENCODE_ADAPTER])('%s: sendText + Enter, no pasteText', async (_name, adapter) => {
+  it('claude-code: sendBracketedPaste + Enter, no sendText or pasteText', async () => {
+    const pty = makeTmuxPty();
+    await CLAUDE_CODE_ADAPTER[1].writeInput(pty, 'hello world');
+    expect(pty.sendBracketedPaste).toHaveBeenCalledExactlyOnceWith('hello world');
+    expect(pty.sendSpecialKeys).toHaveBeenCalledWith('Enter');
+    expect(pty.sendText).not.toHaveBeenCalled();
+    expect(pty.pasteText).not.toHaveBeenCalled();
+  });
+
+  it('claude-code (keyed fallback): sendText + Enter when sendBracketedPaste is absent', async () => {
+    const pty = makeKeyedTmuxPty();
+    await CLAUDE_CODE_ADAPTER[1].writeInput(pty, 'hello world');
+    expect(pty.sendText).toHaveBeenCalledWith('hello world');
+    expect(pty.sendSpecialKeys).toHaveBeenCalledWith('Enter');
+    expect(pty.pasteText).not.toHaveBeenCalled();
+  });
+
+  it.each([...PLAIN_ADAPTERS, OPENCODE_ADAPTER])('%s: sendText + Enter, no pasteText', async (_name, adapter) => {
     const pty = makeTmuxPty();
     await adapter.writeInput(pty, 'hello world');
     expect(pty.sendText).toHaveBeenCalledWith('hello world');
@@ -477,14 +502,23 @@ describe('writeInput: multiline, tmux mode', () => {
     expect(pty.pasteText).not.toHaveBeenCalled();
   });
 
-  it.each(HUMAN_TYPING_ADAPTERS)('%s: sendText per-line + `\\` + Enter for soft newlines, no pasteText', async (_name, adapter) => {
+  it('claude-code: sendBracketedPaste(whole) + Enter in tmux mode, no sendText or pasteText', async () => {
+    const pty = makeTmuxPty();
+    await CLAUDE_CODE_ADAPTER[1].writeInput(pty, MULTILINE);
+    expect(pty.sendBracketedPaste).toHaveBeenCalledExactlyOnceWith(MULTILINE);
+    expect(pty.sendSpecialKeys).toHaveBeenLastCalledWith('Enter');
+    expect(pty.sendText).not.toHaveBeenCalled();
+    expect(pty.pasteText).not.toHaveBeenCalled();
+  });
+
+  it('claude-code (keyed fallback): sendText per-line + `\\` + Enter when sendBracketedPaste is absent', async () => {
     // 'first line\n\nSession ID: abc-123' splits into 3 lines: non-empty, empty, non-empty.
     // Expected calls (in order):
     //   sendText('first line'), sendText('\\'), sendSpecialKeys('Enter')   ← soft-newline 1
     //   sendText('\\'), sendSpecialKeys('Enter')                            ← soft-newline 2 (skip empty content)
     //   sendText('Session ID: abc-123'), sendSpecialKeys('Enter')           ← submit
-    const pty = makeTmuxPty();
-    await adapter.writeInput(pty, MULTILINE);
+    const pty = makeKeyedTmuxPty();
+    await CLAUDE_CODE_ADAPTER[1].writeInput(pty, MULTILINE);
     expect(pty.pasteText).not.toHaveBeenCalled();
     expect(pty.sendText).toHaveBeenCalledWith('first line');
     expect(pty.sendText).toHaveBeenCalledWith('Session ID: abc-123');
@@ -503,12 +537,17 @@ describe('writeInput: multiline, tmux mode', () => {
     try {
       const pty = makeTmuxPty();
       await adapter.writeInput(pty, MULTILINE);
+      expect(pty.sendBracketedPaste).toHaveBeenCalledExactlyOnceWith(MULTILINE);
+      expect(pty.sendSpecialKeys.mock.calls).toEqual([['M-Enter']]);
 
-      expect(pty.pasteText).not.toHaveBeenCalled();
-      expect(pty.sendText).toHaveBeenCalledWith('first line');
-      expect(pty.sendText).toHaveBeenCalledWith('Session ID: abc-123');
-      expect(pty.sendText).not.toHaveBeenCalledWith('\\');
-      expect(pty.sendSpecialKeys.mock.calls).toEqual([
+      const keyedPty = makeKeyedTmuxPty();
+      await adapter.writeInput(keyedPty, MULTILINE);
+
+      expect(keyedPty.pasteText).not.toHaveBeenCalled();
+      expect(keyedPty.sendText).toHaveBeenCalledWith('first line');
+      expect(keyedPty.sendText).toHaveBeenCalledWith('Session ID: abc-123');
+      expect(keyedPty.sendText).not.toHaveBeenCalledWith('\\');
+      expect(keyedPty.sendSpecialKeys.mock.calls).toEqual([
         ['Enter'],
         ['Enter'],
         ['M-Enter'],
@@ -574,6 +613,7 @@ describe('writeInput: multiline, tmux mode', () => {
       const pty = makeTmuxPty();
       const result = await adapter.writeInput(pty, MULTILINE);
 
+      expect(pty.sendBracketedPaste).not.toHaveBeenCalled();
       expect(pty.pasteText).not.toHaveBeenCalled();
       expect(pty.sendText).not.toHaveBeenCalled();
       expect(pty.sendSpecialKeys).not.toHaveBeenCalled();
@@ -768,10 +808,20 @@ describe('writeInput: multiline preserves unicode and session IDs', () => {
     expect(pty.sendSpecialKeys).toHaveBeenLastCalledWith('Enter');
   });
 
-  it.each(HUMAN_TYPING_ADAPTERS)('%s: each non-empty line round-trips via sendText (tmux)', async (_name, adapter) => {
+  it('claude-code: whole content round-trips via sendBracketedPaste intact (tmux)', async () => {
     const pty = makeTmuxPty();
     const followUp = '帮我看看\n\nSession ID: dece91fd-abc';
-    await adapter.writeInput(pty, followUp);
+    await CLAUDE_CODE_ADAPTER[1].writeInput(pty, followUp);
+
+    expect(pty.sendBracketedPaste).toHaveBeenCalledExactlyOnceWith(followUp);
+    expect(pty.sendText).not.toHaveBeenCalled();
+    expect(pty.sendSpecialKeys).toHaveBeenLastCalledWith('Enter');
+  });
+
+  it('claude-code (keyed fallback): each non-empty line round-trips via sendText (tmux)', async () => {
+    const pty = makeKeyedTmuxPty();
+    const followUp = '帮我看看\n\nSession ID: dece91fd-abc';
+    await CLAUDE_CODE_ADAPTER[1].writeInput(pty, followUp);
 
     expect(pty.sendText).toHaveBeenCalledWith('帮我看看');
     expect(pty.sendText).toHaveBeenCalledWith('Session ID: dece91fd-abc');
@@ -1056,8 +1106,8 @@ describe('writeInput: edge cases', () => {
     expect(result).toBeUndefined();
   });
 
-  it('claude-code: image path in multiline still types via sendText', async () => {
-    const pty = makeTmuxPty();
+  it('claude-code (keyed fallback): image path in multiline still types via sendText', async () => {
+    const pty = makeKeyedTmuxPty();
     const adapter = createClaudeCodeAdapter('/bin/claude');
     await adapter.writeInput(pty, 'check /tmp/a.png\n\nSession ID: x');
     expect(pty.pasteText).not.toHaveBeenCalled();
@@ -1066,8 +1116,8 @@ describe('writeInput: edge cases', () => {
     expect(pty.sendSpecialKeys).toHaveBeenLastCalledWith('Enter');
   });
 
-  it('claude-code: chunks one long Unicode line into paced UTF-8-safe sends', async () => {
-    const pty = makeTmuxPty();
+  it('claude-code (keyed fallback): chunks one long Unicode line into paced UTF-8-safe sends', async () => {
+    const pty = makeKeyedTmuxPty();
     const adapter = createClaudeCodeAdapter('/bin/claude');
     const content = `<user_message>${'中文🙂abc'.repeat(80)}</user_message>`;
 
