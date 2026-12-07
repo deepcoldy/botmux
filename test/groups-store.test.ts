@@ -287,6 +287,32 @@ describe('groups-store wrappers', () => {
     expect(r[0].error).toContain('230003');
   });
 
+  it.each([
+    ['ENETUNREACH', 'network unreachable'],
+    ['EPIPE', 'write epipe'],
+    ['ERR_STREAM_PREMATURE_CLOSE', 'stream closed prematurely'],
+    ['ECONNRESET', 'connection reset'],
+    ['ETIMEDOUT', 'connect timed out'],
+  ])('addBotToChat classifies response-less Node transport code %s as unknown', async (code, message) => {
+    // Generic message text that the string classifier would not recognize on
+    // its own: the structured string code must drive the unknown verdict.
+    const thrown = Object.assign(new Error(message), { code });
+    chatMembersCreateStub.mockRejectedValueOnce(thrown);
+    const r = await addBotToChat('appA', 'c1', ['cli_Y']);
+    expect(r[0].outcome).toBe('unknown');
+  });
+
+  it('addBotToChat parses a JSON-string response body for the business rejection', async () => {
+    const thrown = Object.assign(new Error('Request failed with status code 400'), {
+      response: { status: 400, data: JSON.stringify({ code: 230003, msg: 'bot cannot be added' }) },
+    });
+    chatMembersCreateStub.mockRejectedValueOnce(thrown);
+    const r = await addBotToChat('appA', 'c1', ['cli_Y']);
+    expect(r[0].outcome).toBe('rejected');
+    expect(r[0].error).toContain('230003');
+    expect(r[0].error).toContain('bot cannot be added');
+  });
+
   it('createChat returns chatId and forwards bot list (excluding creator)', async () => {
     chatCreateStub.mockResolvedValueOnce({
       code: 0,
