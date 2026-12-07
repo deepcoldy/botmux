@@ -6,6 +6,7 @@ import { hostname, homedir } from 'node:os';
 import { join } from 'node:path';
 import {
   normalizePlatformUrl,
+  normalizePersistedPlatformUrl,
   readPlatformBinding,
   readPlatformBindingByUrl,
   readPlatformBindings,
@@ -519,7 +520,7 @@ export async function cmdUnbind(
     const bindings = readPlatformBindings();
     let target: string | undefined;
     if (args[0] === '--all') target = undefined;
-    else if (args[0]) target = normalizePlatformUrl(args[0]);
+    else if (args[0]) target = normalizePersistedPlatformUrl(args[0]);
     else if (bindings.length > 1) {
       console.error('当前绑定了多个平台；为避免误删，请指定 <平台地址> 或 --all：');
       printBindings(bindings, readPlatformBinding()?.platformUrl ?? null);

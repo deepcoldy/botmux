@@ -193,8 +193,22 @@ describe('multi-platform binding store', () => {
       machineToken: 'legacy-http-token',
     });
     expect(readPlatformBindings()).toHaveLength(1);
-    // New CLI input still enforces HTTPS for non-loopback hosts.
+    // New CLI bind input still enforces HTTPS for non-loopback hosts.
     expect(() => normalizePlatformUrl(legacyHttp)).toThrow(/https/);
+    // Existing identities remain fully operable: lookup, primary selection and
+    // source-platform team writeback all use persisted-URL normalization.
+    expect(readPlatformBindingByUrl(legacyHttp)?.machineId).toBe('legacy-http-machine');
+    expect(setPrimaryPlatformBinding(legacyHttp).platformUrl).toBe(legacyHttp);
+    expect(setPlatformTeams([{ teamId: 'legacy-team', teamName: 'Legacy Team' }], legacyHttp, {
+      machineId: 'legacy-http-machine',
+      machineToken: 'legacy-http-token',
+    })).toEqual([{ teamId: 'legacy-team', teamName: 'Legacy Team' }]);
+    expect(readPlatformBinding()?.teams).toEqual([{ teamId: 'legacy-team', teamName: 'Legacy Team' }]);
+    expect(removePlatformBinding(legacyHttp, {
+      machineId: 'legacy-http-machine',
+      machineToken: 'legacy-http-token',
+    }).removed).toHaveLength(1);
+    expect(readPlatformBindings()).toEqual([]);
   });
 
   it('rejects an over-ceiling commit atomically without changing the existing binding', () => {

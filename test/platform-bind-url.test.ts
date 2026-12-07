@@ -337,4 +337,19 @@ describe('legacy blob and multi-platform subcommands', () => {
     expect(h.bindings).toEqual([]);
     expect(h.primary).toBeNull();
   });
+
+  it.each([
+    ['implicit single-platform target', [] as string[]],
+    ['explicit legacy URL', ['http://platform.internal.example.com']],
+  ])('unbinds a persisted non-loopback HTTP v1 binding with an %s', async (_name, args) => {
+    writeSecureHostFileSync(PLATFORM_BINDING_PATH, JSON.stringify({
+      platformUrl: 'http://platform.internal.example.com',
+      machineId: 'legacy-http-machine',
+      machineToken: 'legacy-http-token',
+    }));
+    await cmdUnbind(args, deps());
+    expect(process.exitCode).toBe(0);
+    expect(h.bindings).toEqual([]);
+    expect(h.poke).toHaveBeenCalledWith(expect.objectContaining({ path: '/__cli/platform-rebind' }));
+  });
 });

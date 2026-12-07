@@ -53,6 +53,7 @@ import {
 } from './dashboard/auth.js';
 import {
   isPlatformDashboardAuthSessionId,
+  isPlatformDashboardAuthSessionLiveForBindings,
   platformAuthSessionsToRevoke,
   resolveDashboardIdentity,
   resolveDashboardRequestGate,
@@ -436,9 +437,10 @@ import type { SafeInsightOverview } from './services/insight/types.js';
 import {
   readPlatformBinding,
   readPlatformBindings,
+  addPendingPlatformRemoval,
+  removePendingPlatformRemoval,
   readPendingPlatformRemovals,
   removePlatformBinding,
-  writePendingPlatformRemovals,
   type PlatformBinding,
 } from './platform/binding.js';
 import { startPlatformTunnelClient, type PlatformBotInfo, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
@@ -681,6 +683,11 @@ function platformDashboardActorScope(machineId: string, platformUrl?: string): s
   return hmac.digest('base64url');
 }
 
+/** Null is an explicit untrusted-store state, never an empty revocation set. */
+function readPendingRemovalsForIdentity(): ReturnType<typeof readPendingPlatformRemovals> | null {
+  try { return readPendingPlatformRemovals(); } catch { return null; }
+}
+
 /**
  * P1-5 liveness for a bound terminal read capability: `false` means the auth
  * session it was minted under is over (H5 logout/expiry, dashboard token
@@ -697,17 +704,12 @@ function terminalAuthSessionLive(authSessionId: string): boolean {
   if (dashboardSessions.liveAuthSession(authSessionId)) return true;
   const activeToken = currentDashboardToken();
   if (activeToken && authSessionId === legacyDashboardAuthSessionId(activeToken)) return true;
-  for (const binding of readPlatformBindings()) {
-    // ⚠️ 不要在这里硬枚举 `${scope}:owner|teammate|guest`：平台注入
-    // `X-Botmux-Actor` 后，协管者的 authSessionId 多出一段 actor
-    // （`<scope>:<actor>:<role>`），三个字面量会全部落空 → 协管者的终端只读链接
-    // 被判成「认证已结束」而 403。识别交给 request-identity 的同一份格式定义。
-    if (isPlatformDashboardAuthSessionId(authSessionId, platformDashboardActorScope(binding.machineId, binding.platformUrl))
-      || isPlatformDashboardAuthSessionId(authSessionId, platformDashboardActorScope(binding.machineId))) {
-      return true;
-    }
-  }
-  return false;
+  return isPlatformDashboardAuthSessionLiveForBindings({
+    authSessionId,
+    bindings: readPlatformBindings(),
+    pendingRemovals: readPendingRemovalsForIdentity(),
+    platformActorScope: platformDashboardActorScope,
+  });
 }
 
 /** P1-8：预览内容凭据所属的认证会话（校验失败 → null，不予绑定）。 */
@@ -727,7 +729,7 @@ function dashboardRequestIdentity(req: IncomingMessage): DashboardRequestIdentit
   const resolution = resolvePlatformRequestBinding({
     peer,
     bindings,
-    pendingRemovals: readPendingPlatformRemovals(),
+    pendingRemovals: readPendingRemovalsForIdentity(),
     primary: readPlatformBinding(),
   });
   if (!resolution.trusted) return null;
@@ -9948,8 +9950,11 @@ void (async () => {
 const platformTunnels = new PlatformTunnelSupervisor({
   readBindings: readPlatformBindings,
   removeBinding: (platformUrl, expected) => removePlatformBinding(platformUrl, expected),
-  loadPendingRemovals: readPendingPlatformRemovals,
-  persistPendingRemovals: writePendingPlatformRemovals,
+  pendingStore: {
+    load: readPendingPlatformRemovals,
+    add: addPendingPlatformRemoval,
+    remove: removePendingPlatformRemoval,
+  },
   onBindingRemoved: revokeRemovedPlatformBinding,
   signature: binding => JSON.stringify({
     machineId: binding.machineId,

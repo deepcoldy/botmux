@@ -164,6 +164,47 @@ export function platformAuthSessionsToRevoke(
 }
 
 /**
+ * Liveness for platform-issued terminal/preview capabilities. These credentials
+ * are presented independently of the request cookie, so the cookie-oriented
+ * bridge gate cannot revoke them: their authSessionId must be checked against
+ * the same durable pending-removal state here.
+ *
+ * URL-scoped sessions are revoked only by their exact URL+machine identity.
+ * Legacy scopes contain just machineId, so any pending row for that machine
+ * kills the ambiguous legacy session. An unreadable pending store (`null`)
+ * fails closed for every matching platform session. Siblings with another
+ * machineId remain live.
+ */
+export function isPlatformDashboardAuthSessionLiveForBindings(input: {
+  authSessionId: string;
+  bindings: readonly PlatformBinding[];
+  pendingRemovals: ReadonlyArray<{ platformUrl?: string; machineId: string }> | null;
+  platformActorScope: (machineId: string, platformUrl?: string) => string;
+}): boolean {
+  const { authSessionId, bindings, pendingRemovals, platformActorScope } = input;
+  const pendingFor = (binding: PlatformBinding, legacy: boolean): boolean => {
+    if (pendingRemovals === null) return true;
+    return pendingRemovals.some(pending => pending.machineId === binding.machineId
+      && (legacy || !pending.platformUrl || pending.platformUrl === binding.platformUrl));
+  };
+  // Check exact URL scopes before ambiguous legacy scopes. A same-machine
+  // sibling's legacy match must not make a revoked URL-scoped session live.
+  for (const binding of bindings) {
+    const scope = platformActorScope(binding.machineId, binding.platformUrl);
+    if (isPlatformDashboardAuthSessionId(authSessionId, scope)) {
+      return !pendingFor(binding, false);
+    }
+  }
+  for (const binding of bindings) {
+    const legacyScope = platformActorScope(binding.machineId);
+    if (isPlatformDashboardAuthSessionId(authSessionId, legacyScope)) {
+      return !pendingFor(binding, true);
+    }
+  }
+  return false;
+}
+
+/**
  * Resolve which platform binding a Dashboard request belongs to, with the
  * fail-closed gate for tunnel-bridged requests.
  *
@@ -181,8 +222,8 @@ export function platformAuthSessionsToRevoke(
 export interface PlatformRequestBindingInput {
   peer: { machineId: string; platformUrl?: string } | null;
   bindings: PlatformBinding[];
-  /** Durable pending removals; matching identities stay untrusted. */
-  pendingRemovals?: ReadonlyArray<{ platformUrl?: string; machineId: string }>;
+  /** Durable pending removals; null means the store exists but is untrusted. */
+  pendingRemovals?: ReadonlyArray<{ platformUrl?: string; machineId: string }> | null;
   primary: PlatformBinding | null;
 }
 
@@ -202,6 +243,7 @@ export function resolvePlatformRequestBinding(
     && (!peer.platformUrl || binding.platformUrl === peer.platformUrl),
   ) ?? null;
   if (!peerBinding) return { binding: null, trusted: false };
+  if (input.pendingRemovals === null) return { binding: peerBinding, trusted: false };
   const revoked = (input.pendingRemovals ?? []).some(pending =>
     pending.machineId === peerBinding.machineId
     && (!pending.platformUrl || pending.platformUrl === peerBinding.platformUrl),

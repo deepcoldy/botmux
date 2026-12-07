@@ -1,20 +1,25 @@
 import './helpers/require-fenced-data-dir.js';
-import { unlinkSync } from 'node:fs';
+import { chmodSync, existsSync, unlinkSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   PLATFORM_BINDING_PATH,
   PLATFORM_PENDING_REMOVALS_PATH,
+  addPendingPlatformRemoval,
   clearPlatformBinding,
   readPendingPlatformRemovals,
   readPlatformBindings,
+  removePendingPlatformRemoval,
   removePlatformBinding,
   upsertPlatformBinding,
-  writePendingPlatformRemovals,
-  type PendingPlatformRemoval,
+  setPlatformTeams,
+  type PlatformBinding,
 } from '../src/platform/binding.js';
-import { PlatformTunnelSupervisor } from '../src/platform/tunnel-supervisor.js';
+import { writeSecureHostFileSync } from '../src/platform/secure-host-file.js';
+import { PlatformTunnelSupervisor, type PlatformPendingRemovalStore } from '../src/platform/tunnel-supervisor.js';
 import {
+  isPlatformDashboardAuthSessionLiveForBindings,
+  platformDashboardAuthSessionId,
   resolveDashboardIdentity,
   resolvePlatformRequestBinding,
 } from '../src/dashboard/request-identity.js';
@@ -32,71 +37,104 @@ function hardClean(): void {
 }
 
 beforeEach(hardClean);
-afterEach(hardClean);
+afterEach(() => {
+  try { chmodSync(PLATFORM_PENDING_REMOVALS_PATH, 0o600); } catch { /* absent */ }
+  hardClean();
+});
 
-describe('durable pending remote-unbound removals (R2 P2-1)', () => {
-  it('round-trips exact identities and drops malformed/duplicate records', () => {
-    const records: PendingPlatformRemoval[] = [
-      { ...ID_A },
-      { ...ID_A }, // duplicate key
-      { platformUrl: B, machineId: 'machine-b', machineToken: 'tok-b' },
-      { platformUrl: 'not-a-url', machineId: 'x', machineToken: 'y' } as PendingPlatformRemoval,
-      { platformUrl: A, machineId: '', machineToken: 'tok' } as PendingPlatformRemoval,
-    ];
-    writePendingPlatformRemovals(records);
-    const loaded = readPendingPlatformRemovals();
-    expect(loaded).toEqual([
-      { platformUrl: A, machineId: 'machine-a', machineToken: 'tok-a' },
-      { platformUrl: B, machineId: 'machine-b', machineToken: 'tok-b' },
-    ]);
-    expect(readPendingPlatformRemovals()).toHaveLength(2);
+function pendingStore(): PlatformPendingRemovalStore {
+  return {
+    load: readPendingPlatformRemovals,
+    add: item => { addPendingPlatformRemoval(item); },
+    remove: item => { removePendingPlatformRemoval(item); },
+  };
+}
+
+function pendingIdentities(): Array<{ platformUrl: string; machineId: string; machineToken: string }> {
+  return readPendingPlatformRemovals().map(({ platformUrl, machineId, machineToken }) => ({
+    platformUrl, machineId, machineToken,
+  }));
+}
+
+describe('durable pending remote-unbound removals', () => {
+  it('treats only a missing file as empty and adds/removes exact operation generations idempotently', () => {
+    expect(readPendingPlatformRemovals()).toEqual([]);
+    const first = { ...ID_A, removalId: 'revocation-a-1' };
+    const secondSameIdentity = { ...ID_A, removalId: 'revocation-a-2' };
+    const replacement = { ...ID_A, machineToken: 'tok-a-new', removalId: 'revocation-a-new' };
+    const pendingB = { ...ID_B, removalId: 'revocation-b-1' };
+    expect(addPendingPlatformRemoval(first)).toBe(true);
+    expect(addPendingPlatformRemoval(first)).toBe(false);
+    expect(addPendingPlatformRemoval(secondSameIdentity)).toBe(true);
+    expect(addPendingPlatformRemoval(replacement)).toBe(true);
+    expect(addPendingPlatformRemoval(pendingB)).toBe(true);
+    expect(readPendingPlatformRemovals()).toEqual([first, secondSameIdentity, replacement, pendingB]);
+
+    expect(removePendingPlatformRemoval(first)).toBe(true);
+    expect(removePendingPlatformRemoval(first)).toBe(false);
+    // Clearing the old operation cannot clear a newer generation of the same identity.
+    expect(readPendingPlatformRemovals()).toEqual([secondSameIdentity, replacement, pendingB]);
+    expect(removePendingPlatformRemoval(secondSameIdentity)).toBe(true);
+    expect(removePendingPlatformRemoval(replacement)).toBe(true);
+    expect(removePendingPlatformRemoval(pendingB)).toBe(true);
+    expect(existsSync(PLATFORM_PENDING_REMOVALS_PATH)).toBe(false);
+  });
+
+  it('migrates identity-only v1 rows without letting their cleanup erase a new generation', () => {
+    writeSecureHostFileSync(PLATFORM_PENDING_REMOVALS_PATH, JSON.stringify({ version: 1, items: [ID_A] }));
+    const [legacy] = readPendingPlatformRemovals();
+    expect(legacy.removalId).toMatch(/^legacy-/);
+    const fresh = { ...ID_A, removalId: 'fresh-revocation-after-legacy' };
+    addPendingPlatformRemoval(fresh);
+    expect(removePendingPlatformRemoval(ID_A)).toBe(true);
+    expect(readPendingPlatformRemovals()).toEqual([fresh]);
+  });
+
+  it('throws on corrupt JSON, invalid shapes and unsafe permissions instead of dropping revocations', () => {
+    writeSecureHostFileSync(PLATFORM_PENDING_REMOVALS_PATH, '{not-json\n');
+    expect(() => readPendingPlatformRemovals()).toThrow(/损坏/);
+
+    writeSecureHostFileSync(PLATFORM_PENDING_REMOVALS_PATH, JSON.stringify({ version: 1, items: [{ ...ID_A, machineId: '' }] }));
+    expect(() => readPendingPlatformRemovals()).toThrow(/损坏/);
+
+    writeSecureHostFileSync(PLATFORM_PENDING_REMOVALS_PATH, JSON.stringify({ version: 1, items: [ID_A] }));
+    expect(pendingIdentities()).toEqual([ID_A]);
+    chmodSync(PLATFORM_PENDING_REMOVALS_PATH, 0o640);
+    expect(() => readPendingPlatformRemovals()).toThrow(/0600/);
   });
 
   it('persists a failed unbound and a restarted supervisor retries the real delete without restarting the tunnel', () => {
     upsertPlatformBinding({ ...ID_A, name: 'A' });
-    const persist = vi.fn(writePendingPlatformRemovals);
-
-    // First process: the conditional delete keeps failing (e.g. transient disk error).
-    let hooks1: { onUnbound: (b: typeof ID_A) => void } | undefined;
+    let hooks1: { onUnbound: (b: PlatformBinding) => void } | undefined;
     const starts1: string[] = [];
     const sup1 = new PlatformTunnelSupervisor({
       readBindings: () => readPlatformBindings(),
       removeBinding: () => { throw new Error('read-only binding file'); },
-      loadPendingRemovals: readPendingPlatformRemovals,
-      persistPendingRemovals: persist,
+      pendingStore: pendingStore(),
       onBindingRemoved: () => {},
       log: () => {},
       startTunnel: (binding, hooks) => {
         starts1.push(binding.platformUrl);
-        hooks1 = hooks as typeof hooks1;
-        return { stop: vi.fn() } as never;
+        hooks1 = hooks;
+        return { stop: vi.fn() };
       },
     });
     sup1.reconcile();
     expect(starts1).toEqual([A]);
     hooks1!.onUnbound({ ...ID_A });
+    expect(pendingIdentities()).toEqual([{ ...ID_A }]);
+    expect(sup1.status()).toEqual([{ platformUrl: A, machineId: ID_A.machineId, running: false }]);
 
-    // The exact identity is now durable on disk.
-    expect(readPendingPlatformRemovals()).toEqual([{ ...ID_A }]);
-    expect(persist).toHaveBeenCalled();
-    expect(sup1.status()).toEqual([{ platformUrl: A, machineId: 'machine-a', running: false }]);
-
-    // Simulate process restart: a fresh supervisor loads the pending record and
-    // uses the REAL conditional delete against the still-present binding.
     const starts2: string[] = [];
     const sup2 = new PlatformTunnelSupervisor({
       readBindings: () => readPlatformBindings(),
       removeBinding: (url, expected) => removePlatformBinding(url, expected),
-      loadPendingRemovals: readPendingPlatformRemovals,
-      persistPendingRemovals: writePendingPlatformRemovals,
+      pendingStore: pendingStore(),
       onBindingRemoved: () => {},
       log: () => {},
-      startTunnel: (binding) => { starts2.push(binding.platformUrl); return { stop: vi.fn() } as never; },
+      startTunnel: (binding) => { starts2.push(binding.platformUrl); return { stop: vi.fn() }; },
     });
     sup2.reconcile();
-
-    // The pending delete succeeded on retry: binding and pending record are gone,
-    // and the revoked identity is never restarted.
     expect(readPlatformBindings()).toEqual([]);
     expect(readPendingPlatformRemovals()).toEqual([]);
     expect(starts2).toEqual([]);
@@ -105,95 +143,244 @@ describe('durable pending remote-unbound removals (R2 P2-1)', () => {
 
   it('keeps the revoked identity stopped across restart when the delete keeps failing', () => {
     upsertPlatformBinding({ ...ID_A, name: 'A' });
-    // A previous process crashed after recording the pending removal.
-    writePendingPlatformRemovals([{ ...ID_A }]);
-
+    addPendingPlatformRemoval(ID_A);
     const starts: string[] = [];
     const sup = new PlatformTunnelSupervisor({
       readBindings: () => readPlatformBindings(),
       removeBinding: () => { throw new Error('disk still broken'); },
-      loadPendingRemovals: readPendingPlatformRemovals,
-      persistPendingRemovals: writePendingPlatformRemovals,
+      pendingStore: pendingStore(),
       onBindingRemoved: () => {},
       log: () => {},
-      startTunnel: (binding) => { starts.push(binding.platformUrl); return { stop: vi.fn() } as never; },
+      startTunnel: (binding) => { starts.push(binding.platformUrl); return { stop: vi.fn() }; },
     });
     sup.reconcile();
-
-    // Retry failed; the pending key is excluded from desired, so no tunnel starts.
     expect(starts).toEqual([]);
-    expect(sup.status()).toEqual([{ platformUrl: A, machineId: 'machine-a', running: false }]);
-    // The durable record is retained for the next attempt.
-    expect(readPendingPlatformRemovals()).toEqual([{ ...ID_A }]);
+    expect(sup.status()).toEqual([{ platformUrl: A, machineId: ID_A.machineId, running: false }]);
+    expect(pendingIdentities()).toEqual([{ ...ID_A }]);
+  });
+
+  it('does not start bindings while pending state is corrupt and recovers after explicit repair', () => {
+    upsertPlatformBinding({ ...ID_A, name: 'A' });
+    writeSecureHostFileSync(PLATFORM_PENDING_REMOVALS_PATH, '{broken\n');
+    const starts: string[] = [];
+    const stop = vi.fn();
+    const sup = new PlatformTunnelSupervisor({
+      readBindings: () => readPlatformBindings(),
+      removeBinding: (url, expected) => removePlatformBinding(url, expected),
+      pendingStore: pendingStore(),
+      log: () => {},
+      startTunnel: binding => { starts.push(binding.platformUrl); return { stop }; },
+    });
+    sup.reconcile();
+    expect(starts).toEqual([]);
+    expect(sup.status()[0]?.running).toBe(false);
+
+    unlinkSync(PLATFORM_PENDING_REMOVALS_PATH);
+    sup.reconcile();
+    expect(starts).toEqual([A]);
+    expect(sup.status()[0]?.running).toBe(true);
+  });
+
+  it('merges two same-HOME supervisors and refreshes cross-process additions without lost cleanup', () => {
+    upsertPlatformBinding({ ...ID_A, name: 'A' });
+    upsertPlatformBinding({ ...ID_B, name: 'B' });
+    const starts1: string[] = [];
+    const starts2: string[] = [];
+    const hooks1 = new Map<string, { onUnbound: (b: PlatformBinding) => void }>();
+    const hooks2 = new Map<string, { onUnbound: (b: PlatformBinding) => void }>();
+    const stops1 = new Map<string, ReturnType<typeof vi.fn>>();
+    const stops2 = new Map<string, ReturnType<typeof vi.fn>>();
+    let failA1 = true;
+    const start = (starts: string[], hooks: Map<string, { onUnbound: (b: PlatformBinding) => void }>, stops: Map<string, ReturnType<typeof vi.fn>>) =>
+      (binding: PlatformBinding, supplied: { onUnbound: (b: PlatformBinding) => void }) => {
+        starts.push(binding.platformUrl);
+        hooks.set(binding.platformUrl, supplied);
+        const stop = vi.fn();
+        stops.set(binding.platformUrl, stop);
+        return { stop };
+      };
+    const sup1 = new PlatformTunnelSupervisor({
+      readBindings: () => readPlatformBindings(),
+      removeBinding: (url, expected) => {
+        if ((url === A && failA1) || url === B) throw new Error(`write failed ${url}`);
+        return removePlatformBinding(url, expected);
+      },
+      pendingStore: pendingStore(),
+      startTunnel: start(starts1, hooks1, stops1),
+      log: () => {},
+    });
+    const sup2 = new PlatformTunnelSupervisor({
+      readBindings: () => readPlatformBindings(),
+      removeBinding: () => { throw new Error('second dashboard write failed'); },
+      pendingStore: pendingStore(),
+      startTunnel: start(starts2, hooks2, stops2),
+      log: () => {},
+    });
+    sup1.reconcile();
+    sup2.reconcile();
+    expect(starts1).toEqual([A, B]);
+    expect(starts2).toEqual([A, B]);
+
+    hooks1.get(A)!.onUnbound({ ...ID_A });
+    expect(pendingIdentities()).toEqual([ID_A]);
+    sup2.reconcile(); // observes dashboard 1's new record and stops its A tunnel
+    expect(stops2.get(A)).toHaveBeenCalledTimes(1);
+    expect(stops2.get(B)).not.toHaveBeenCalled();
+
+    hooks2.get(B)!.onUnbound({ ...ID_B });
+    expect(pendingIdentities()).toEqual([ID_A, ID_B]); // the old [A] -> [B] lost update is gone
+    failA1 = false;
+    sup1.reconcile(); // exact A cleanup must retain B's pending record
+    expect(pendingIdentities()).toEqual([ID_B]);
+    expect(readPlatformBindings().map(item => item.platformUrl)).toEqual([B]);
+    sup2.reconcile();
+    expect(starts1).toEqual([A, B]);
+    expect(starts2).toEqual([A, B]);
+    expect(sup2.status()).toEqual([{ platformUrl: B, machineId: ID_B.machineId, running: false }]);
+  });
+
+  it('does not let an old delete clear a fresh same-identity rebind revocation', () => {
+    const ID: PlatformBinding = { platformUrl: A, machineId: 'machine-a', machineToken: 'tok-a' };
+    let hooks1: { onUnbound: (b: PlatformBinding) => void } | undefined;
+    let hooks2: { onUnbound: (b: PlatformBinding) => void } | undefined;
+    let interleave = true;
+    let failSubsequentDelete = false;
+    const sup2 = new PlatformTunnelSupervisor({
+      readBindings: () => readPlatformBindings(),
+      removeBinding: () => { throw new Error('dashboard 2 binding write failed'); },
+      pendingStore: pendingStore(),
+      newRemovalId: () => 'fresh-rebind-revocation',
+      startTunnel: (_binding, hooks) => { hooks2 = hooks; return { stop: vi.fn() }; },
+      log: () => {},
+    });
+    const sup1 = new PlatformTunnelSupervisor({
+      readBindings: () => readPlatformBindings(),
+      removeBinding: (url, expected) => {
+        if (failSubsequentDelete) throw new Error('keep the fresh retry pending for assertions');
+        const result = removePlatformBinding(url, expected);
+        if (interleave && result.removed.length > 0) {
+          interleave = false;
+          // Human rebinds the same credential under a new display name before
+          // dashboard 1 has finished its successful old-generation delete.
+          upsertPlatformBinding({ ...ID, name: 'rebound-generation' });
+          sup2.reconcile(); // name signature creates a genuinely new tunnel generation
+          hooks2!.onUnbound({ ...ID });
+          failSubsequentDelete = true;
+        }
+        return result;
+      },
+      pendingStore: pendingStore(),
+      newRemovalId: () => 'stale-dashboard-1-revocation',
+      startTunnel: (_binding, hooks) => { hooks1 = hooks; return { stop: vi.fn() }; },
+      log: () => {},
+    });
+    upsertPlatformBinding(ID);
+    sup1.reconcile();
+    sup2.reconcile();
+    hooks1!.onUnbound({ ...ID });
+
+    const pending = readPendingPlatformRemovals();
+    expect(pending).toHaveLength(1);
+    expect(pending[0]).toMatchObject({ ...ID, removalId: 'fresh-rebind-revocation' });
+    expect(readPlatformBindings()[0]?.name).toBe('rebound-generation');
+    expect(sup1.status()).toEqual([{ platformUrl: A, machineId: ID.machineId, running: false }]);
+    expect(resolvePlatformRequestBinding({
+      peer: { platformUrl: A, machineId: ID.machineId },
+      bindings: readPlatformBindings(),
+      pendingRemovals: pending,
+      primary: readPlatformBindings()[0] ?? null,
+    }).trusted).toBe(false);
+  });
+
+  it('retries a legacy HTTP pending deletion successfully after restart', () => {
+    const legacy: PlatformBinding = {
+      platformUrl: 'http://platform.internal.example.com',
+      machineId: 'legacy-http-machine',
+      machineToken: 'legacy-http-token',
+    };
+    writeSecureHostFileSync(PLATFORM_BINDING_PATH, JSON.stringify(legacy));
+    addPendingPlatformRemoval(legacy);
+    setPlatformTeams([{ teamId: 'legacy-team', teamName: 'Legacy Team' }], legacy.platformUrl, {
+      machineId: legacy.machineId,
+      machineToken: legacy.machineToken,
+    });
+    expect(readPlatformBindings()[0]?.teams?.[0]?.teamId).toBe('legacy-team');
+    const starts: string[] = [];
+    const sup = new PlatformTunnelSupervisor({
+      readBindings: () => readPlatformBindings(),
+      removeBinding: (url, expected) => removePlatformBinding(url, expected),
+      pendingStore: pendingStore(),
+      startTunnel: binding => { starts.push(binding.platformUrl); return { stop: vi.fn() }; },
+      log: () => {},
+    });
+    sup.reconcile();
+    expect(starts).toEqual([]);
+    expect(readPlatformBindings()).toEqual([]);
+    expect(readPendingPlatformRemovals()).toEqual([]);
   });
 });
 
-describe('platform request binding fail-closed gate (R2 P2-1 identity layer)', () => {
+describe('platform request and capability revocation', () => {
   const bindings = [
     { ...ID_A, name: 'A' },
     { ...ID_B, name: 'B' },
   ];
+  const actorScope = (machineId: string, platformUrl?: string) => `${platformUrl ?? 'legacy'}|${machineId}`;
+  const live = (authSessionId: string, pendingRemovals: ReadonlyArray<{ platformUrl?: string; machineId: string }> | null) =>
+    isPlatformDashboardAuthSessionLiveForBindings({ authSessionId, bindings, pendingRemovals, platformActorScope: actorScope });
 
-  it('uses the primary for direct local requests without a bridge peer', () => {
-    const resolution = resolvePlatformRequestBinding({ peer: null, bindings, primary: bindings[0]! });
-    expect(resolution.trusted).toBe(true);
-    expect(resolution.binding?.platformUrl).toBe(A);
+  it('uses primary only for direct requests and fails bridge identity closed for missing/pending/untrusted state', () => {
+    expect(resolvePlatformRequestBinding({ peer: null, bindings, primary: bindings[0]! }).trusted).toBe(true);
+    expect(resolvePlatformRequestBinding({
+      peer: { machineId: ID_A.machineId, platformUrl: A }, bindings, primary: bindings[0]!, pendingRemovals: [],
+    })).toEqual({ binding: bindings[0], trusted: true });
+    expect(resolvePlatformRequestBinding({
+      peer: { machineId: 'gone', platformUrl: A }, bindings, primary: bindings[0]!, pendingRemovals: [],
+    }).trusted).toBe(false);
+    expect(resolvePlatformRequestBinding({
+      peer: { machineId: ID_A.machineId, platformUrl: A }, bindings, primary: bindings[0]!, pendingRemovals: [ID_A],
+    }).trusted).toBe(false);
+    expect(resolvePlatformRequestBinding({
+      peer: { machineId: ID_A.machineId, platformUrl: A }, bindings, primary: bindings[0]!, pendingRemovals: null,
+    }).trusted).toBe(false);
   });
 
-  it('attributes a bridge peer to its exact binding', () => {
-    const resolution = resolvePlatformRequestBinding({
-      peer: { machineId: 'machine-a', platformUrl: A },
-      bindings,
-      primary: bindings[0]!,
-    });
-    expect(resolution.trusted).toBe(true);
-    expect(resolution.binding?.machineId).toBe('machine-a');
+  it('kills URL and legacy capabilities for pending identities without killing different-machine siblings', () => {
+    const urlA = platformDashboardAuthSessionId(actorScope(ID_A.machineId, A), 'on_a', 'owner');
+    const legacyA = platformDashboardAuthSessionId(actorScope(ID_A.machineId), 'on_a', 'owner');
+    const urlB = platformDashboardAuthSessionId(actorScope(ID_B.machineId, B), 'on_b', 'owner');
+    const legacyB = platformDashboardAuthSessionId(actorScope(ID_B.machineId), 'on_b', 'owner');
+    expect([live(urlA, []), live(legacyA, []), live(urlB, []), live(legacyB, [])]).toEqual([true, true, true, true]);
+    expect([live(urlA, [ID_A]), live(legacyA, [ID_A]), live(urlB, [ID_A]), live(legacyB, [ID_A])])
+      .toEqual([false, false, true, true]);
+    expect([live(urlA, null), live(legacyA, null), live(urlB, null), live(legacyB, null)])
+      .toEqual([false, false, false, false]);
+    expect(live('not-a-platform-session', [])).toBe(false);
   });
 
-  it('fails closed when the bridge identity no longer matches a persisted binding', () => {
+  it('documents that pending-denied request headers would otherwise have management authority', () => {
     const resolution = resolvePlatformRequestBinding({
-      peer: { machineId: 'gone-machine', platformUrl: A },
-      bindings,
-      primary: bindings[0]!,
+      peer: { machineId: ID_A.machineId, platformUrl: A }, bindings, pendingRemovals: [ID_A], primary: bindings[0]!,
     });
     expect(resolution.trusted).toBe(false);
-    expect(resolution.binding).toBeNull();
-  });
-
-  it('fails closed when the exact identity is in the durable pending-removal set', () => {
-    const resolution = resolvePlatformRequestBinding({
-      peer: { machineId: 'machine-a', platformUrl: A },
-      bindings,
-      pendingRemovals: [{ platformUrl: A, machineId: 'machine-a' }],
-      primary: bindings[0]!,
-    });
-    expect(resolution.trusted).toBe(false);
-    // The row still exists (delete failed); the dashboard closure must return null
-    // before resolving platform identity, so injected headers cannot authenticate.
     const identity = resolveDashboardIdentity({
-      legacyCookie: 'active-token',
-      activeToken: 'active-token',
-      roleHeader: 'owner',
-      actorHeader: 'on_person',
-      scopesHeader: 'dashboard:manage',
-      platformMachineId: resolution.binding?.machineId ?? null,
+      legacyCookie: 'active-token', activeToken: 'active-token', roleHeader: 'owner', actorHeader: 'on_person',
+      scopesHeader: 'dashboard:manage', platformMachineId: resolution.binding?.machineId ?? null,
       platformUrl: resolution.binding?.platformUrl ?? null,
-      platformActorScope: (machineId: string, platformUrl?: string) => `scope:${machineId}:${platformUrl ?? ''}`,
-      legacyAuthSessionId: (token: string) => `legacy-${token}`,
-      h5: null,
+      platformActorScope: actorScope, legacyAuthSessionId: token => `legacy-${token}`, h5: null,
     });
-    // The closure short-circuits before this call; this documents that without the
-    // gate the same headers would yield full platform management identity.
     expect(identity?.kind).toBe('platform-dashboard');
     expect(identity?.canManageHost).toBe(true);
   });
 
-  // 源码结构护栏(K3)：dashboardRequestIdentity 是解绑后旧数据桥鉴权的唯一收口。
-  // R2 变异删掉该门时改动 9 文件仍 95/95 全绿；纯函数测试守决策，这里守调用点接线。
-  it('dashboard identity closure wires the extracted fail-closed resolver', async () => {
+  // 源码结构护栏(K3)：dashboard 闭包无法直接 import；这里守的是 viewToken HTTP/WS
+  // 与 preview content capability 共用的唯一 liveness 接线，纯决策由上面的行为用例验证。
+  it('dashboard terminal and preview capability paths wire the pending-aware liveness decision', async () => {
     const src = await readFile(new URL('../src/dashboard.ts', import.meta.url), 'utf8');
-    expect(src).toContain('resolvePlatformRequestBinding');
-    expect(src).toMatch(/if \(!resolution\.trusted\) return null/);
-    expect(src).toContain('readPendingPlatformRemovals()');
+    expect(src).toContain('isPlatformDashboardAuthSessionLiveForBindings({');
+    expect(src).toMatch(/pendingRemovals:\s*readPendingRemovalsForIdentity\(\)/);
+    expect(src).toContain('isAuthSessionLive: terminalAuthSessionLive');
+    expect(src).toContain('verified.ok && terminalAuthSessionLive(verified.claims.authSessionId)');
+    expect(src).toContain('resolvePlatformRequestBinding({');
   });
 });
