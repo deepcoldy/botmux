@@ -214,6 +214,8 @@ export interface SessionRow extends SessionMessagePreview {
   gitBranch?: string;
   /** Per-turn reply anchors — `botmux send` prefers these over the topic root. */
   replyTargets?: Record<string, ReplyTargetEntry>;
+  /** Retained incoming-message contexts; `botmux send --reply-to` accepts only these ids. */
+  turnReplyContexts?: Session['turnReplyContexts'];
   currentReplyTarget?: Session['currentReplyTarget'];
   quoteTargetId?: string;
   quoteTargetSenderOpenId?: string;
@@ -235,11 +237,12 @@ function composeSendRoutingFields(
   runtimeCurrentReplyTarget?: Session['currentReplyTarget'],
 ): Pick<
   SessionRow,
-  'replyTargets' | 'currentReplyTarget' | 'quoteTargetId' | 'quoteTargetSenderOpenId' | 'codexAppDispatchLedger'
+  'replyTargets' | 'turnReplyContexts' | 'currentReplyTarget' | 'quoteTargetId' | 'quoteTargetSenderOpenId' | 'codexAppDispatchLedger'
 > {
   const currentReplyTarget = runtimeCurrentReplyTarget ?? s.currentReplyTarget;
   return {
     ...(s.replyTargets ? { replyTargets: s.replyTargets } : {}),
+    ...(s.turnReplyContexts ? { turnReplyContexts: s.turnReplyContexts } : {}),
     ...(currentReplyTarget ? { currentReplyTarget } : {}),
     ...(s.quoteTargetId ? { quoteTargetId: s.quoteTargetId } : {}),
     ...(s.quoteTargetSenderOpenId ? { quoteTargetSenderOpenId: s.quoteTargetSenderOpenId } : {}),

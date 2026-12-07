@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DaemonSession } from '../src/core/types.js';
 import { deriveSessionTaskStatus } from '../src/core/session-task-status.js';
+import { selectReplyMessageId } from '../src/core/reply-message.js';
 
 const pendingAsks: Array<Record<string, unknown>> = [];
 vi.mock('../src/core/ask-broker.js', () => ({ listPendingAsks: () => pendingAsks }));
@@ -36,6 +37,23 @@ describe('dashboard resource row fields', () => {
     expect(deriveSessionTaskStatus(row)).toMatchObject({ kind: 'needs_you', reason: 'tui_prompt' });
     pendingAsks.length = 0;
     expect(deriveSessionTaskStatus(composeRowFromActive(ds)).kind).toBe('working');
+  });
+
+  it('keeps retained incoming reply contexts on active, persisted-active and closed rows', () => {
+    // `botmux send` resolves its session through the daemon's GET /api/sessions/:id,
+    // which serves these rows; --reply-to accepts only a retained om_ id.
+    const session = { sessionId: 'sid', larkAppId: 'app', cliId: 'codex' as const,
+      status: 'active' as const, createdAt: '2026-07-09T00:00:00.000Z',
+      chatId: 'oc_chat', rootMessageId: 'om_first', title: 'topic',
+      turnReplyContexts: { om_question: { target: { mode: 'plain' as const, chatId: 'oc_chat' } } } };
+    const ds = { session, larkAppId: 'app', chatId: 'oc_chat', chatType: 'group', scope: 'chat',
+      workerPort: null, workerToken: null, spawnedAt: 1, lastMessageAt: 2 } as unknown as DaemonSession;
+    for (const composed of [composeRowFromActive(ds), composeRowFromPersistedActive(session),
+      composeRowFromClosed({ ...session, status: 'closed' })]) {
+      const row = JSON.parse(JSON.stringify(composed));
+      expect(selectReplyMessageId(row, undefined, undefined, 'om_question')).toBe('om_question');
+      expect(() => selectReplyMessageId(row, undefined, undefined, 'om_unknown')).toThrow();
+    }
   });
 
   it('exposes active worker and adopted CLI pids', () => {
