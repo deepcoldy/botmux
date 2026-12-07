@@ -987,7 +987,8 @@ import {
   type TraexNativeContinuationObservation,
 } from './core/traex-native-continuation.js';
 import { busyProbeRegion } from './utils/busy-probe.js';
-import { BusyReadyFallbackGate } from './utils/busy-ready-fallback.js';
+import { BusyReadyFallbackGate, FrozenCliEscalationTracker } from './utils/busy-ready-fallback.js';
+import { hasAcceptedFrozenWriteEvidence, trackAcceptedPtyWrites } from './utils/input-write-evidence.js';
 import {
   BusyReadyDeferralTracker,
   BusyReadyLogThrottle,
@@ -2859,7 +2860,7 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
     ? workerSessionEventScope.physicalExitOrigin()
     : msg.type === 'restart_result'
       ? workerSessionEventScope.liveProcessOrigin()
-      : msg.type === 'user_notify' && !isStructuredNoticeProtocolMessage(msg)
+      : msg.type === 'cli_frozen' || (msg.type === 'user_notify' && !isStructuredNoticeProtocolMessage(msg))
         ? workerSessionEventScope.sameProcessAssignedOrigin?.(
             'turnId' in msg ? msg.turnId : undefined,
             'dispatchAttempt' in msg ? msg.dispatchAttempt : undefined,
@@ -2878,7 +2879,8 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
   // Keep its frozen runtime, without claiming execution acceptance.
   // The native conversation ID is also learned before the first input runs;
   // its turnId is display context, not proof that this attempt was accepted.
-  if (msg.type === 'claude_exit' || msg.type === 'local_process_attestation' || msg.type === 'bytedcli_containment' || msg.type === 'cli_session_id') delete context.scope.execution;
+  // Frozen-CLI evidence concerns the physical process even when its last input was never accepted.
+  if (msg.type === 'claude_exit' || msg.type === 'cli_frozen' || msg.type === 'local_process_attestation' || msg.type === 'bytedcli_containment' || msg.type === 'cli_session_id') delete context.scope.execution;
   // Queue observations belong to this worker process, not to a turn or a
   // runtime: they span turns (including admissions not yet bound to the
   // runtime) and runtimes too. Whatever callback publishes one, it reports the
@@ -4239,9 +4241,23 @@ const TRAEX_AUTO_MODEL_CONTINUATION_GRANT_TIMEOUT_MS = parseTestMsEnv('BOTMUX_TE
  */
 const BUSY_READY_FALLBACK_MS = Number(process.env.BOTMUX_TEST_BUSY_READY_FALLBACK_MS) || 17_500;
 const BUSY_STABLE_SCREEN_MS = Number(process.env.BOTMUX_TEST_BUSY_STABLE_SCREEN_MS) || 7_000;
+/**
+ * Extra post-write quiet bound for the frozen-CLI escalation. A healthy CLI
+ * turn can leave the PTY screen unchanged for tens of seconds during a long
+ * model/tool pause with a static TUI (real Claude 2.1.319 turns measured
+ * 12–35s with zero PTY bytes, see the bounded-fallback integration fixture).
+ * Escalation waits this long after the last ACCEPTED write at the frozen
+ * revision; any screen revision resets the episode immediately. The env
+ * override exists only for deterministic worker tests.
+ */
+const FROZEN_CLI_WRITE_QUIET_MS = parseTestMsEnv('BOTMUX_TEST_FROZEN_CLI_WRITE_QUIET_MS') ?? 45_000;
 const busyReadyFallbackGate = new BusyReadyFallbackGate(() => ({
   fallbackMs: BUSY_READY_FALLBACK_MS,
   stableScreenMs: BUSY_STABLE_SCREEN_MS,
+}));
+const frozenCliEscalation = new FrozenCliEscalationTracker(() => ({
+  cooldownMs: 120_000,
+  writeQuietMs: FROZEN_CLI_WRITE_QUIET_MS,
 }));
 let busyPatternIdleProbeTimer: ReturnType<typeof setTimeout> | null = null;
 let cursorIdleProbeConfirmTimer: ReturnType<typeof setTimeout> | null = null;
@@ -33891,6 +33907,7 @@ function handlePtyDataChunk(data: string): void {
   const colorQueryOnly = lastInitConfig?.cliId === 'traex' && isTerminalColorQueryOnly(data);
   if (!colorQueryOnly) {
     backendScreenRevision += 1;
+    if (typeof frozenCliEscalation !== 'undefined') frozenCliEscalation.observeScreenRevision(backendScreenRevision);
     if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
   }
   lastPtyActivityAtMs = Date.now();
@@ -34005,6 +34022,7 @@ function handlePtyDataChunk(data: string): void {
  */
 async function onBackendScreenResync(snapshot: string): Promise<void> {
   const revision = ++backendScreenRevision;
+  if (typeof frozenCliEscalation !== 'undefined') frozenCliEscalation.observeScreenRevision(backendScreenRevision);
   if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
   const observedScreenBackend = backend;
   const now = Date.now();
@@ -38021,6 +38039,10 @@ async function flushPending(): Promise<void> {
       const writeBackend = backend;
       const writeAdapter = cliAdapter;
       const writeRpcEngine = codexRpcEngine;
+      let acceptedFrozenWriteBytes = 0;
+      const frozenInputHandle = trackAcceptedPtyWrites(adapterInputHandle(writeBackend), bytes => {
+        acceptedFrozenWriteBytes += bytes;
+      });
       const writeInterruptGeneration = cliInterruptGeneration;
       const writeWebInputGeneration = webTerminalInputGeneration;
       const writeContinuationIsCurrent = (): boolean => (
@@ -38417,6 +38439,10 @@ async function flushPending(): Promise<void> {
             ? () => deferClaudePtyReadyWhileStarting(start) : undefined);
         }
         resetFinalTransitionRetryBackoff();
+        // NOTE: the frozen-escalation write evidence is recorded AFTER the
+        // adapter write is accepted (near the post-submit probe re-arm below),
+        // not in this pre-write hook: a sanitized-empty or refused write must
+        // not count as an unanswered input.
         if (isCodexAppCliId(lastInitConfig?.cliId)) {
           log(
             `Writing Codex App input to PTY (flush): `
@@ -38708,7 +38734,7 @@ async function flushPending(): Promise<void> {
             () => runScheduledCliInputWrite(item, scheduledWriteIsCurrent,
               isScheduledWrite ? prepareNormalWrite : () => {},
               () => writeAdapter.writeStructuredInput!(
-              adapterInputHandle(writeBackend),
+              frozenInputHandle,
               msg,
               item.codexAppInput!,
               {
@@ -38781,7 +38807,7 @@ async function flushPending(): Promise<void> {
                 if (!deferredQueueOwned) prepareNormalWrite();
               } : () => {},
               () => writeAdapter.writeInput(
-              adapterInputHandle(writeBackend),
+              frozenInputHandle,
               msg,
               {
                 turnId: item.turnId,
@@ -38887,7 +38913,14 @@ async function flushPending(): Promise<void> {
                 : { channel: 'adapter-write' };
           send({ type: 'type_ahead_delivered', turnId: item.turnId, writeId: typeAheadWriteId, delivery });
         }
-        // Transcript-backed CLIs (Grok/Codex/… reliableTurnTerminal) own idle via
+        // Record frozen-escalation evidence only at the actual backend write
+        // boundary. Adapter results (including recheck) cannot prove that any
+        // byte was dispatched: submit guards and sanitizers may refuse first.
+        const writeDispatchedForFrozen = hasAcceptedFrozenWriteEvidence(writeRpcEngine, acceptedFrozenWriteBytes);
+        if (writeDispatchedForFrozen && typeof frozenCliEscalation !== 'undefined') {
+          frozenCliEscalation.recordInputWrite(backendScreenRevision, Date.now());
+        }
+        // Transcript-backed CLIs (Grok/Codex/Claude/… reliableTurnTerminal) own idle via
         // assistant_final → fireIdle. Their busyPattern is often missing for
         // several seconds after submit (or never matches the current TUI chrome),
         // so a post-submit "busy marker absent" probe falsely marks prompt ready
@@ -38896,6 +38929,15 @@ async function flushPending(): Promise<void> {
         // deferred recheck still saw active PTY output).
         if (cliAdapter.reliableTurnTerminal !== true) {
           scheduleBusyPatternIdleProbe(`${cliName()} post-submit`);
+        } else if (writeDispatchedForFrozen && typeof frozenCliEscalation !== 'undefined' && frozenCliEscalation.hasArmedEpisode()) {
+          // Narrow exception: the stale-busy fallback already force-released one
+          // episode on this frozen screen and the accepted write above stays at
+          // the same revision. Re-arm the bounded fallback/escalation chain for
+          // reliable-terminal CLIs as well; without this their post-submit chain
+          // is never scheduled and a wedged CLI cannot reach cli_frozen. The
+          // re-armed tick keeps every authoritative veto (transcript turn open,
+          // structured session busy, composer evidence, Cursor quiet gates).
+          scheduleBusyPatternIdleProbe(`${cliName()} frozen-escalation post-write`);
         }
       } catch (err: any) {
         if ((lateScheduledHold || retiredAfterAdmission) && !normalWritePrepared) {
@@ -41664,7 +41706,10 @@ function scheduleBusyPatternIdleProbe(source: string): void {
  * Bounded release for a viewport busy marker that outlives the turn it
  * describes. Called only from the busy-pattern re-probe loop after
  * probeBusyPatternIdle() still deferred. Returns true when it forced
- * prompt-ready (and stopped the loop). It never overrides structured
+ * prompt-ready or reported an unresponsive CLI (and stopped the loop);
+ * returns false when the tick should keep rescheduling, including the
+ * post-write quiet-confirmation wait before a frozen escalation. It never
+ * overrides structured
  * session-state busy or a transcript that still holds the turn open, and only
  * acts on positive composer evidence while the screen is frozen, so a
  * genuinely working CLI keeps deferring. */
@@ -41723,6 +41768,34 @@ function maybeForceReadyOnStaleBusyMarker(source: string, be: SessionBackend): b
   };
   busyReadyFallbackGate.observe(observation);
   if (!busyReadyFallbackGate.shouldForceReady(observation)) return false;
+  const escalation = typeof frozenCliEscalation !== 'undefined' ? frozenCliEscalation : undefined;
+  const structuredTurnActive = hasStructuredLifecycleBlock()
+    || (codexBridgeFallbackActive() && codexBridgeQueue.hasBlockingTurn());
+  const escalationDecision = escalation?.escalationDecision(backendScreenRevision, observation.now, {
+    activeTurn: structuredTurnActive,
+    activityAtMs: lastStructuredBridgeActivityAtMs,
+  }) ?? 'none';
+  if (escalationDecision === 'escalate') {
+    const autoRestartEligible = !!bridgeJsonlPath || codexBridgeFallbackActive()
+      || typeof cliAdapter.isSessionBusy === 'function';
+    log(`${source}: CLI remained frozen at screenRevision=${backendScreenRevision} after input write(s) `
+      + `and repeated stale-busy fallback; reporting cli_frozen (autoRestartEligible=${autoRestartEligible})`);
+    busyReadyFallbackGate.reset();
+    if (typeof send === 'function') send({
+      type: 'cli_frozen', reason: 'stale_busy_unresponsive', screenRevision: backendScreenRevision,
+      autoRestartEligible,
+      turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt,
+    });
+    return true;
+  }
+  if (escalationDecision === 'wait') {
+    // Quiet time is only a lower bound. A structured turn/pre-start lease holds
+    // escalation without releasing ready; newer bridge activity resets it above.
+    log(`${source}: frozen escalation held (structuredTurnActive=${structuredTurnActive}) `
+      + `at screenRevision=${backendScreenRevision}`);
+    return false;
+  }
+  escalation?.recordForcedReady(backendScreenRevision, observation.now);
   log(`${source}: busy marker lingered past the bounded fallback window with the composer visible `
     + 'and the screen frozen; releasing prompt ready');
   busyReadyFallbackGate.reset();
@@ -41730,7 +41803,10 @@ function maybeForceReadyOnStaleBusyMarker(source: string, be: SessionBackend): b
   // The bounded fallback only fires on positive composer evidence; if an
   // input-safety gate still refuses, keep the probe chain alive and preserve
   // the "taken over" return contract for the tick / timeout callers.
-  if (!isPromptReady && busyReadyDeferral.active) scheduleBusyPatternIdleProbe(source);
+  if (!isPromptReady) {
+    escalation?.reset();
+    if (busyReadyDeferral.active) scheduleBusyPatternIdleProbe(source);
+  }
   return true;
 }
 
@@ -42086,6 +42162,7 @@ async function spawnCliBody(
   });
   if (proxyError) throw new Error(proxyError + FROZEN_NETWORK_POLICY_HINT);
   const spawnGeneration = ++cliSpawnGeneration;
+  if (typeof frozenCliEscalation !== 'undefined') frozenCliEscalation.reset(true);
   cursorSpawnDiscovery = undefined;
   bytedcliColdSandboxGeneration = undefined;
   localProtectedMcpContainmentActiveCapabilityIds = [];
@@ -51560,6 +51637,7 @@ function killCli(opts: {
   stopBusyPatternIdleProbe();
   cancelTurnTerminalReadyRecovery();
   busyReadyDeferral.reset();
+  if (typeof frozenCliEscalation !== 'undefined') frozenCliEscalation.reset(true);
   stopStructuredStartGraceRecheck();
   stopSpawnArgvTurnStartFailOpen();
   spawnArgvTurnStartBusyScanTail = '';
