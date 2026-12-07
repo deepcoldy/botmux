@@ -53,6 +53,7 @@ import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import { killProcessTree } from './helpers/process-tree.js';
 import { readJsonLines } from './helpers/read-json-lines.js';
+import { createBracketedPasteDecoder } from './helpers/bracketed-paste-collector.js';
 
 const tmuxAvailable = probeTmuxFunctional().ok;
 
@@ -149,7 +150,8 @@ const onData = buf => {
   composer += s;
   render();
 };
-setTimeout(() => { ev({ kind: 'ready' }); render(); process.stdin.on('data', onData); }, cfg.bootMs);
+const decodeBracketedPaste = (${createBracketedPasteDecoder.toString()})(text => onData(Buffer.from(text)));
+setTimeout(() => { ev({ kind: 'ready' }); render(); process.stdin.on('data', decodeBracketedPaste); }, cfg.bootMs);
 // C: a person answers the dialog in the Web terminal.
 setInterval(() => {
   if (!dialog || !cfg.personFile || !fs.existsSync(cfg.personFile)) return;

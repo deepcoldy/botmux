@@ -7,6 +7,7 @@ import { createClaudeCodeAdapter, claudeJsonlPathForSession } from '../src/adapt
 import { stripAnsiScreenText } from '../src/utils/idle-detector.js';
 import { ensureClaudeFolderTrust } from '../src/core/worker-pool.js';
 import { resolveCommand } from '../src/adapters/cli/registry.js';
+import { unwrapClaudePastedContent } from '../src/utils/prompt-display-strip.js';
 
 function records(path: string): any[] {
   if (!existsSync(path)) return [];
@@ -18,9 +19,7 @@ function textOf(content: unknown): string {
 }
 // Native Claude may wrap a bracketed paste in a generated attachment tag.
 function queuedPayload(content: unknown): unknown {
-  if (typeof content !== 'string') return content;
-  const match = /^<pasted_content id="([^"]+)">\n([\s\S]*)\n<\/pasted_content id="\1">$/.exec(content);
-  return match ? match[2] : content;
+  return typeof content === 'string' ? unwrapClaudePastedContent(content) : content;
 }
 async function until(predicate: () => boolean, label: string, timeout = 90_000) {
   const deadline = Date.now() + timeout;
