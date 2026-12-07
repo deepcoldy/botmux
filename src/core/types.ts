@@ -1046,14 +1046,8 @@ export interface DaemonSession {
   };
   /** Latest reasoning effort reported by the live executor. */
   activeReasoningEffort?: string;
-  /** Latest runtime execution mode reported by an ACP/runner executor (e.g. Qoder 'yolo' | 'default'). */
-  activeRuntimeMode?: string;
   /** Latest live usage observation pushed by Qoder ACP `usage_update` notifications. */
   qoderLiveUsage?: import('../services/qoder-live-notifications.js').QoderLiveUsageState;
-  /** Latest live session metadata pushed by Qoder ACP `session_info_update` notifications. */
-  qoderSessionInfo?: import('../services/qoder-live-notifications.js').QoderLiveSessionInfoState;
-  /** Latest available slash commands advertised by Qoder ACP `available_commands_update`. */
-  qoderAvailableCommands?: import('../services/qoder-live-notifications.js').QoderLiveAvailableCommandsState;
   /** Native current selection, separate from the last executed turn_context. */
   nativeReasoningObservation?: import('../services/native-reasoning-observation.js').NativeReasoningObservation & { workerGeneration: number };
   /** A confirmed native-menu preference awaiting its first new turn. */

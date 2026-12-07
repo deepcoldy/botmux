@@ -10,20 +10,15 @@ import { dashboardEventBus, type DashboardEvent } from '../src/core/dashboard-ev
 import { clearRememberedSessionUsage } from '../src/core/dashboard-usage-patch.js';
 import { hasManualSessionTitle } from '../src/core/session-title-content.js';
 import {
-  getDaemonQoderLiveMetadata,
   getDaemonSessionUsageSnapshot,
   publishLiveSessionUsagePatch,
 } from '../src/core/worker-pool.js';
 import {
-  QODER_LIVE_MAX_AVAILABLE_COMMANDS,
-  QODER_LIVE_MAX_AVAILABLE_COMMANDS_BYTES,
-  boundQoderAvailableCommands,
   compactQoderSessionInfo,
   compactQoderUsageUpdate,
   mergeQoderLiveUsage,
   mergeQoderLiveUsageWithRowUsage,
   mergeQoderLiveUsageWithSnapshot,
-  mergeQoderSessionInfo,
 } from '../src/services/qoder-live-notifications.js';
 import { qoderProjectSlug } from '../src/services/qoder-usage.js';
 import { isNativeReasoningEffort, isNativeReasoningEffortForCli } from '../src/services/native-reasoning-observation.js';
@@ -93,13 +88,6 @@ rl.on('line', (line) => {
   }
   if (method === 'session/new') {
     send({ id, result: envelope() });
-    emitUpdate({
-      sessionUpdate: 'available_commands_update',
-      availableCommands: [
-        { name: 'compact', description: 'Compact context', input: { hint: '[focus]' } },
-        { name: 'rename', description: 'Rename session', input: { hint: '<title>' } },
-      ],
-    });
     return;
   }
   if (method === 'session/set_mode') {
@@ -155,40 +143,16 @@ rl.on('line', (line) => {
         title: 'Live ACP Title',
         updatedAt: '2026-12-07T18:30:00Z',
       });
-      // Mode flip mid-turn (model/effort unchanged)
-      mode = 'default';
-      emitUpdate({ sessionUpdate: 'current_mode_update', currentModeId: 'default' });
       emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done-live-all' } });
       send({ id, result: { stopReason: 'end_turn' } });
       return;
     }
-    if (text === 'clear-and-huge-cmds') {
+    if (text === 'clear-title') {
       emitUpdate({
         sessionUpdate: 'session_info_update',
         title: null,
       });
-      const huge = [];
-      for (let i = 0; i < 300; i++) {
-        huge.push({
-          name: 'cmd_' + i,
-          description: 'D'.repeat(450),
-          input: { hint: 'H'.repeat(200) },
-        });
-      }
-      emitUpdate({
-        sessionUpdate: 'available_commands_update',
-        availableCommands: huge,
-      });
-      emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done-huge' } });
-      send({ id, result: { stopReason: 'end_turn' } });
-      return;
-    }
-    if (text === 'empty-cmds') {
-      emitUpdate({
-        sessionUpdate: 'available_commands_update',
-        availableCommands: [],
-      });
-      emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done-empty' } });
+      emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done-clear' } });
       send({ id, result: { stopReason: 'end_turn' } });
       return;
     }
@@ -381,36 +345,22 @@ describe('Qoder ACP live notifications — pure helpers', () => {
     expect(snapMerged.credits).toBe(9.0);
   });
 
-  it('merges session_info patches with ACP v1 explicit null clear semantics', () => {
-    const sid = 'qoder-info-1';
-    const s1 = mergeQoderSessionInfo(undefined, sid, { title: 'Investigate bug', updatedAt: '2026-12-07T18:00:00Z' }, 1000);
-    expect(s1).toEqual({ nativeSessionId: sid, title: 'Investigate bug', updatedAt: '2026-12-07T18:00:00Z', updatedAtMs: 1000 });
-
-    const s2 = mergeQoderSessionInfo(s1, sid, { title: null }, 2000);
-    expect(s2).toEqual({ nativeSessionId: sid, updatedAt: '2026-12-07T18:00:00Z', updatedAtMs: 2000 });
-
-    const s3 = mergeQoderSessionInfo(s2, sid, { updatedAt: null }, 3000);
-    expect(s3).toBeUndefined();
-  });
-
-  it('bounds and deduplicates huge available_commands lists under byte and count ceilings', () => {
-    const huge = Array.from({ length: 400 }, (_, i) => ({
-      name: i === 5 ? 'cmd_0' : `cmd_${i}`,
-      description: 'X'.repeat(600),
-      inputHint: 'Y'.repeat(300),
-    }));
-    const bounded = boundQoderAvailableCommands(huge);
-    expect(bounded.length).toBeGreaterThan(0);
-    expect(bounded.length).toBeLessThanOrEqual(QODER_LIVE_MAX_AVAILABLE_COMMANDS);
-    expect(Buffer.byteLength(JSON.stringify(bounded), 'utf8')).toBeLessThanOrEqual(QODER_LIVE_MAX_AVAILABLE_COMMANDS_BYTES);
-    expect(new Set(bounded.map(c => c.name)).size).toBe(bounded.length);
-    expect(bounded[0].description?.length).toBe(512);
-    expect(bounded[0].inputHint?.length).toBe(256);
-
+  it('compacts usage/session_info payloads, rejects malformed fields, and preserves ACP v1 null clears', () => {
     // Compact rejects invalid/empty usage and session info
     expect(compactQoderUsageUpdate({ used: -1, size: 100 })).toBeUndefined();
     expect(compactQoderUsageUpdate({ used: 10 })).toBeUndefined();
+    expect(compactQoderUsageUpdate({ percentUsed: 101 })).toBeUndefined();
+    expect(compactQoderUsageUpdate({ costAmount: 1 })).toBeUndefined();
     expect(compactQoderSessionInfo({})).toBeUndefined();
+
+    // ACP v1 explicit null clear markers survive compaction
+    expect(compactQoderSessionInfo({ title: null })).toEqual({ title: null });
+    expect(compactQoderSessionInfo({ title: 'ok', updatedAt: null })).toEqual({ title: 'ok', updatedAt: null });
+    // Control characters are stripped by the single-line sanitizer
+    expect(compactQoderSessionInfo({ title: 'bad\x07title' })).toEqual({ title: 'badtitle' });
+
+    // Valid used/size pair derives a rounded percent
+    expect(compactQoderUsageUpdate({ used: 10, size: 100 })).toMatchObject({ used: 10, size: 100, percentUsed: 10 });
   });
 });
 
@@ -423,7 +373,7 @@ describe('Qoder runner live notifications -> OSC markers', () => {
     while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true });
   });
 
-  it('emits bounded, deduplicated available_commands, usage_update, session_info, and runtime.mode markers', async () => {
+  it('emits deduplicated usage_update and session_info markers, including ACP v1 null clear', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-qoder-runner-live-'));
     dirs.push(dir);
     const fakeBin = makeFakeExecutable(dir, FAKE_QODER_LIVE_NOTIFICATIONS_ACP);
@@ -439,19 +389,6 @@ describe('Qoder runner live notifications -> OSC markers', () => {
 
     harness.sendTurn('live-all', 'turn-1');
     await harness.waitForMarker(m => m.kind === 'final' && m.payload.turnId === 'turn-1');
-
-    // Initial runtime has mode='yolo' and mid-turn current_mode_update emits mode='default'
-    const runtimeMarkers = harness.markers.filter(m => m.kind === 'runtime');
-    expect(runtimeMarkers.some(m => m.payload.mode === 'yolo')).toBe(true);
-    expect(runtimeMarkers.some(m => m.payload.mode === 'default')).toBe(true);
-
-    // Initial available_commands emitted
-    const cmdMarkers = harness.markers.filter(m => m.kind === 'available_commands');
-    expect(cmdMarkers).toHaveLength(1);
-    expect(cmdMarkers[0].payload.commands).toEqual([
-      { name: 'compact', description: 'Compact context', inputHint: '[focus]' },
-      { name: 'rename', description: 'Rename session', inputHint: '<title>' },
-    ]);
 
     // usage_update deduplicates identical frame, emits size > 0 with percentUsed AND size === 0 without NaN
     const usageMarkers = harness.markers.filter(m => m.kind === 'usage_update');
@@ -481,8 +418,9 @@ describe('Qoder runner live notifications -> OSC markers', () => {
       updatedAt: '2026-12-07T18:30:00Z',
     });
 
-    // Turn 2: null clear + huge 300-command payload bounded under 64 KiB
-    harness.sendTurn('clear-and-huge-cmds', 'turn-2');
+    // Turn 2: explicit ACP v1 title null clear is forwarded with the merged
+    // snapshot's untouched updatedAt sibling field.
+    harness.sendTurn('clear-title', 'turn-2');
     await harness.waitForMarker(m => m.kind === 'final' && m.payload.turnId === 'turn-2');
 
     const infoAfterClear = harness.markers.filter(m => m.kind === 'session_info');
@@ -492,20 +430,6 @@ describe('Qoder runner live notifications -> OSC markers', () => {
       title: null,
       updatedAt: '2026-12-07T18:30:00Z',
     });
-
-    const cmdsAfterHuge = harness.markers.filter(m => m.kind === 'available_commands');
-    expect(cmdsAfterHuge).toHaveLength(2);
-    const boundedList = cmdsAfterHuge[1].payload.commands as unknown[];
-    expect(boundedList.length).toBeGreaterThan(0);
-    expect(boundedList.length).toBeLessThan(300);
-    expect(Buffer.byteLength(JSON.stringify(boundedList), 'utf8')).toBeLessThanOrEqual(QODER_LIVE_MAX_AVAILABLE_COMMANDS_BYTES);
-
-    // Turn 3: empty available_commands clears the list
-    harness.sendTurn('empty-cmds', 'turn-3');
-    await harness.waitForMarker(m => m.kind === 'final' && m.payload.turnId === 'turn-3');
-    const cmdsAfterEmpty = harness.markers.filter(m => m.kind === 'available_commands');
-    expect(cmdsAfterEmpty).toHaveLength(3);
-    expect(cmdsAfterEmpty[2].payload.commands).toEqual([]);
   }, 15_000);
 });
 
@@ -537,54 +461,7 @@ describe('Worker handleTrustedCodexAppMarker + publishActiveRuntime for Qoder li
     return { scope, sent, handle };
   }
 
-  it('forwards runtime.mode through handleTrustedCodexAppMarker and publishActiveRuntime, rejecting invalid mode', async () => {
-    const { sent, handle } = createWorkerScope();
-
-    expect(await handle('runtime', {
-      threadId: 'qoder-sid-1',
-      model: 'qoder-pro',
-      reasoningEffort: 'high',
-      mode: 'yolo',
-    })).toBe(true);
-    expect(sent).toEqual([{
-      type: 'active_runtime',
-      model: 'qoder-pro',
-      reasoningEffort: 'high',
-      mode: 'yolo',
-    }]);
-
-    // Duplicate runtime with identical mode deduplicates
-    expect(await handle('runtime', {
-      threadId: 'qoder-sid-1',
-      model: 'qoder-pro',
-      reasoningEffort: 'high',
-      mode: 'yolo',
-    })).toBe(true);
-    expect(sent).toHaveLength(1);
-
-    // Mode-only change re-publishes active_runtime with new mode
-    expect(await handle('runtime', {
-      threadId: 'qoder-sid-1',
-      model: 'qoder-pro',
-      reasoningEffort: 'high',
-      mode: 'default',
-    })).toBe(true);
-    expect(sent).toHaveLength(2);
-    expect(sent[1]).toEqual({
-      type: 'active_runtime',
-      model: 'qoder-pro',
-      reasoningEffort: 'high',
-      mode: 'default',
-    });
-
-    // Invalid mode (control char / blank / too long) fails closed
-    expect(await handle('runtime', { threadId: 'qoder-sid-1', model: 'qoder-pro', mode: 'bad\nmode' })).toBe(false);
-    expect(await handle('runtime', { threadId: 'qoder-sid-1', model: 'qoder-pro', mode: '   ' })).toBe(false);
-    expect(await handle('runtime', { threadId: 'qoder-sid-1', model: 'qoder-pro', mode: 'a'.repeat(65) })).toBe(false);
-    expect(sent).toHaveLength(2);
-  });
-
-  it('validates and forwards usage_update, session_info, and available_commands markers fail-closed', async () => {
+  it('validates and forwards usage_update and session_info markers fail-closed', async () => {
     const { sent, handle } = createWorkerScope();
 
     // Valid usage_update
@@ -657,42 +534,8 @@ describe('Worker handleTrustedCodexAppMarker + publishActiveRuntime for Qoder li
     expect(await handle('session_info', { threadId: 'qoder-sid-1', title: '   ' })).toBe(false);
     expect(await handle('session_info', { threadId: 'qoder-sid-1' })).toBe(false);
 
-    // Valid available_commands (including dedup and empty replacement)
-    expect(await handle('available_commands', {
-      threadId: 'qoder-sid-1',
-      commands: [
-        { name: 'compact', description: 'Compact context', inputHint: '[focus]' },
-        { name: 'compact', description: 'Duplicate ignored' },
-        { name: 'rename', description: 'Rename' },
-      ],
-    })).toBe(true);
-    expect(sent[4]).toEqual({
-      type: 'qoder_available_commands',
-      nativeSessionId: 'qoder-sid-1',
-      commands: [
-        { name: 'compact', description: 'Compact context', inputHint: '[focus]' },
-        { name: 'rename', description: 'Rename' },
-      ],
-    });
-
-    expect(await handle('available_commands', {
-      threadId: 'qoder-sid-1',
-      commands: [],
-    })).toBe(true);
-    expect(sent[5]).toEqual({
-      type: 'qoder_available_commands',
-      nativeSessionId: 'qoder-sid-1',
-      commands: [],
-    });
-
-    // Invalid available_commands fails closed
-    expect(await handle('available_commands', { threadId: 'qoder-sid-1', commands: 'not-array' })).toBe(false);
-    expect(await handle('available_commands', { threadId: 'qoder-sid-1', commands: [{ name: 'bad\nname' }] })).toBe(false);
-    expect(await handle('available_commands', {
-      threadId: 'qoder-sid-1',
-      commands: Array.from({ length: 257 }, (_, i) => ({ name: `c${i}` })),
-    })).toBe(false);
-    expect(sent).toHaveLength(6);
+    // Exactly the four valid forwards (usage pair, usage size=0, session set, session null)
+    expect(sent).toHaveLength(4);
   });
 });
 
@@ -781,8 +624,6 @@ describe('WorkerPool live Qoder notifications -> Dashboard SSE, title sync, and 
       t: 'test',
       logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn() },
       mergeQoderLiveUsage,
-      mergeQoderSessionInfo,
-      boundQoderAvailableCommands,
       publishLiveSessionUsagePatch,
       hasManualSessionTitle,
       applyNativeTitle: (title: string) => {
@@ -805,7 +646,7 @@ describe('WorkerPool live Qoder notifications -> Dashboard SSE, title sync, and 
     if (!sharedPoolScope || !sharedPoolHandler) {
       sharedPoolScope = { ...nextScope };
       sharedPoolHandler = loadWorkerPoolMessageHandlers(
-        ['active_runtime', 'qoder_usage_update', 'qoder_session_info', 'qoder_available_commands'],
+        ['qoder_usage_update', 'qoder_session_info'],
         sharedPoolScope,
       );
     } else {
@@ -924,19 +765,12 @@ describe('WorkerPool live Qoder notifications -> Dashboard SSE, title sync, and 
     expect(nativeTitles).toEqual(['ACP Summarized Topic']);
     expect(ds.session.title).toBe('ACP Summarized Topic');
     expect(ds.session.cliAutoTitle).toBe('ACP Summarized Topic');
-    expect(getDaemonQoderLiveMetadata(ds).sessionInfo).toEqual({
-      title: 'ACP Summarized Topic',
-      updatedAt: '2026-12-07T18:40:00Z',
-    });
 
-    // Explicit null clear clears qoderSessionInfo.title + cliAutoTitle + nativeSessionTitle without blanking session.title
+    // Explicit null clear drops the auto/native title fields without blanking the canonical session title
     handler({
       type: 'qoder_session_info',
       nativeSessionId: 'qoder-native-pool-1',
       info: { title: null },
-    });
-    expect(getDaemonQoderLiveMetadata(ds).sessionInfo).toEqual({
-      updatedAt: '2026-12-07T18:40:00Z',
     });
     expect(ds.session.cliAutoTitle).toBeUndefined();
     expect(ds.session.nativeSessionTitle).toBeUndefined();
@@ -987,64 +821,47 @@ describe('WorkerPool live Qoder notifications -> Dashboard SSE, title sync, and 
     expect(topicTitle.ds.session.cliAutoTitle).toBe('Auto Summary');
   });
 
-  it('stores runtime.mode and available_commands with replacement semantics and fences stale workers/sessions', () => {
+  it('fences live usage/session events by native session id and stale worker generation', () => {
     const { ds, worker } = makeDs();
-    const { handler, runtimePatches } = createPoolHandler(ds, worker);
+    const { handler, nativeTitles } = createPoolHandler(ds, worker);
 
-    // runtime.mode preserved on active_runtime
-    handler({ type: 'active_runtime', model: 'qoder-pro', reasoningEffort: 'high', mode: 'yolo' });
-    expect(ds.activeRuntimeMode).toBe('yolo');
-    expect(getDaemonQoderLiveMetadata(ds).mode).toBe('yolo');
-    expect(runtimePatches).toHaveLength(1);
-
-    // Mode-only change updates ds.activeRuntimeMode without dropping model/effort
-    handler({ type: 'active_runtime', model: 'qoder-pro', reasoningEffort: 'high', mode: 'default' });
-    expect(ds.activeRuntimeMode).toBe('default');
-    expect(ds.activeModel).toBe('qoder-pro');
-    expect(ds.activeReasoningEffort).toBe('high');
-    expect(runtimePatches).toHaveLength(2);
-
-    // available_commands stored and replaced cleanly (including empty clear)
+    // Positive control: current generation and matching native id ingest usage.
     handler({
-      type: 'qoder_available_commands',
+      type: 'qoder_usage_update',
       nativeSessionId: 'qoder-native-pool-1',
-      commands: [
-        { name: 'compact', description: 'Compact context' },
-        { name: 'goal', description: 'Manage goal', inputHint: '<objective>' },
-      ],
+      usage: { used: 100, size: 200 },
     });
-    const meta1 = getDaemonQoderLiveMetadata(ds);
-    expect(meta1.availableCommands).toEqual([
-      { name: 'compact', description: 'Compact context' },
-      { name: 'goal', description: 'Manage goal', inputHint: '<objective>' },
-    ]);
-    // Returned snapshot is a defensive clone
-    meta1.availableCommands![0].name = 'mutated';
-    expect(getDaemonQoderLiveMetadata(ds).availableCommands![0].name).toBe('compact');
+    expect(ds.qoderLiveUsage?.nativeSessionId).toBe('qoder-native-pool-1');
+    expect(ds.qoderLiveUsage?.contextUsage?.usedTokens).toBe(100);
 
-    // Replacement with empty array clears commands
+    // Mismatched native session id is dropped before state or title effects.
     handler({
-      type: 'qoder_available_commands',
-      nativeSessionId: 'qoder-native-pool-1',
-      commands: [],
-    });
-    expect(getDaemonQoderLiveMetadata(ds).availableCommands).toEqual([]);
-
-    // Mismatched nativeSessionId is fail-closed ignored
-    handler({
-      type: 'qoder_available_commands',
+      type: 'qoder_usage_update',
       nativeSessionId: 'other-session-id',
-      commands: [{ name: 'stale' }],
+      usage: { used: 999, size: 1000 },
     });
-    expect(getDaemonQoderLiveMetadata(ds).availableCommands).toEqual([]);
+    expect(ds.qoderLiveUsage?.contextUsage?.usedTokens).toBe(100);
+    handler({
+      type: 'qoder_session_info',
+      nativeSessionId: 'other-session-id',
+      info: { title: 'Should Not Apply' },
+    });
+    expect(nativeTitles).toEqual([]);
+    expect(ds.session.title).toBe('Initial auto title');
 
-    // Stale worker generation is fail-closed ignored
-    const stalePool = createPoolHandler(ds, { killed: true }, { workerGeneration: 99 });
+    // Stale worker generation (same worker object, old generation) is ignored.
+    const stalePool = createPoolHandler(ds, worker, { workerGeneration: 99 });
     stalePool.handler({
-      type: 'qoder_available_commands',
+      type: 'qoder_usage_update',
       nativeSessionId: 'qoder-native-pool-1',
-      commands: [{ name: 'from-stale-worker' }],
+      usage: { used: 999, size: 1000 },
     });
-    expect(getDaemonQoderLiveMetadata(ds).availableCommands).toEqual([]);
+    expect(ds.qoderLiveUsage?.contextUsage?.usedTokens).toBe(100);
+    stalePool.handler({
+      type: 'qoder_session_info',
+      nativeSessionId: 'qoder-native-pool-1',
+      info: { title: 'Stale Worker Title' },
+    });
+    expect(stalePool.nativeTitles).toEqual([]);
   });
 });

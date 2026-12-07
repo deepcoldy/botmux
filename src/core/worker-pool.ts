@@ -1408,13 +1408,9 @@ import {
   rememberSessionUsage,
 } from './dashboard-usage-patch.js';
 import {
-  boundQoderAvailableCommands,
   mergeQoderLiveUsage,
   mergeQoderLiveUsageWithSnapshot,
-  mergeQoderSessionInfo,
-  type QoderLiveUsageState,
 } from '../services/qoder-live-notifications.js';
-import type { QoderAcpAvailableCommand } from '../services/qoder-acp.js';
 import { formatClockTime } from '../utils/clock-time.js';
 import { botProviderRecoveryPolicy, providerRecoveryPacing } from './provider-recovery-config.js';
 import { PROVIDER_RETRY_HINT_MAX_AHEAD_MS } from '../services/provider-retry-hint.js';
@@ -3942,51 +3938,6 @@ export function publishLiveSessionUsagePatch(
     },
   });
   return true;
-}
-
-export interface QoderLiveSessionMetadataSnapshot {
-  mode?: string;
-  availableCommands?: QoderAcpAvailableCommand[];
-  sessionInfo?: { title?: string; updatedAt?: string };
-  usage?: QoderLiveUsageState;
-}
-
-/** Return a defensive snapshot of live Qoder ACP metadata attached to one
- *  active DaemonSession, fenced to its current native session ID. */
-export function getDaemonQoderLiveMetadata(ds: DaemonSession): QoderLiveSessionMetadataSnapshot {
-  const nativeSessionId = ds.session.cliSessionId;
-  const matches = (id: string | undefined): boolean => !!nativeSessionId && id === nativeSessionId;
-  return {
-    ...(ds.activeRuntimeMode ? { mode: ds.activeRuntimeMode } : {}),
-    ...(ds.qoderAvailableCommands && matches(ds.qoderAvailableCommands.nativeSessionId)
-      ? { availableCommands: ds.qoderAvailableCommands.commands.map(cmd => ({ ...cmd })) }
-      : {}),
-    ...(ds.qoderSessionInfo && matches(ds.qoderSessionInfo.nativeSessionId)
-      ? {
-          sessionInfo: {
-            ...(ds.qoderSessionInfo.title !== undefined ? { title: ds.qoderSessionInfo.title } : {}),
-            ...(ds.qoderSessionInfo.updatedAt !== undefined ? { updatedAt: ds.qoderSessionInfo.updatedAt } : {}),
-          },
-        }
-      : {}),
-    ...(ds.qoderLiveUsage && matches(ds.qoderLiveUsage.nativeSessionId)
-      ? {
-          usage: {
-            ...ds.qoderLiveUsage,
-            ...(ds.qoderLiveUsage.contextUsage ? { contextUsage: { ...ds.qoderLiveUsage.contextUsage } } : {}),
-          },
-        }
-      : {}),
-  };
-}
-
-/** Look up live Qoder ACP metadata for an active session by sessionId. */
-export function getSessionQoderLiveMetadata(sessionId: string): QoderLiveSessionMetadataSnapshot | undefined {
-  if (!activeSessionsRegistry) return undefined;
-  for (const ds of activeSessionsRegistry.values()) {
-    if (ds.session.sessionId === sessionId) return getDaemonQoderLiveMetadata(ds);
-  }
-  return undefined;
 }
 
 /** Publish fresh Dashboard usage and, when eligible, re-render the streaming
@@ -28656,10 +28607,7 @@ function setupWorkerHandlers(
   ds.activeModel = undefined;
   ds.activeModelFromSeed = false;
   ds.activeReasoningEffort = undefined;
-  ds.activeRuntimeMode = undefined;
   ds.qoderLiveUsage = undefined;
-  ds.qoderSessionInfo = undefined;
-  ds.qoderAvailableCommands = undefined;
   ds.nativeReasoningObservation = undefined;
   ds.activeModelBackendVariant = undefined;
   // The model-fallback notice is the ONE runtime fact a worker generation does
@@ -33341,8 +33289,6 @@ function setupWorkerHandlers(
         }
         if (nativeEpisodeChanged) {
           ds.qoderLiveUsage = undefined;
-          ds.qoderSessionInfo = undefined;
-          ds.qoderAvailableCommands = undefined;
         }
         ds.session.cliSessionId = msg.cliSessionId;
         try {
@@ -33472,7 +33418,6 @@ function setupWorkerHandlers(
         }
         const model = msg.model?.trim() || undefined;
         const reasoningEffort = msg.reasoningEffort?.trim() || undefined;
-        const mode = typeof msg.mode === 'string' && msg.mode.trim() ? msg.mode.trim() : undefined;
         const variant = msg.modelBackendVariant;
         if (msg.traexAutoModelRuntime
           && effectiveCliId === 'traex'
@@ -33485,7 +33430,6 @@ function setupWorkerHandlers(
         if (
           ds.activeModel === model
           && ds.activeReasoningEffort === reasoningEffort
-          && (mode === undefined || ds.activeRuntimeMode === mode)
           && (variant === undefined || ds.activeModelBackendVariant === variant)
         ) {
           if (model) {
@@ -33511,7 +33455,6 @@ function setupWorkerHandlers(
           ds.activeModelFromSeed = false;
         }
         ds.activeReasoningEffort = reasoningEffort;
-        if (mode !== undefined) ds.activeRuntimeMode = mode;
         if (ds.codexCliEffortConfirmed?.effort === reasoningEffort) ds.codexCliEffortConfirmed = undefined;
         if (variant !== undefined) ds.activeModelBackendVariant = variant;
         if (ds.session.dispatchLaunchSpec && model) {
@@ -33556,7 +33499,6 @@ function setupWorkerHandlers(
         }
         if (effectiveCliId !== 'qodercli') break;
         if (!ds.session.cliSessionId || ds.session.cliSessionId !== msg.nativeSessionId) break;
-        ds.qoderSessionInfo = mergeQoderSessionInfo(ds.qoderSessionInfo, msg.nativeSessionId, msg.info);
         if (Object.hasOwn(msg.info, 'title')) {
           if (msg.info.title === null) {
             if (!hasManualSessionTitle(ds.session)) {
@@ -33590,25 +33532,6 @@ function setupWorkerHandlers(
             if (title) applyNativeTitle(title);
           }
         }
-        break;
-      }
-
-      case 'qoder_available_commands': {
-        if (
-          ds.worker !== worker
-          || ds.workerGeneration !== workerGeneration
-          || ds.session.workerGeneration !== workerGeneration
-        ) {
-          logger.warn(`[${t}] Ignored qoder_available_commands from stale worker generation`);
-          break;
-        }
-        if (effectiveCliId !== 'qodercli') break;
-        if (!ds.session.cliSessionId || ds.session.cliSessionId !== msg.nativeSessionId) break;
-        ds.qoderAvailableCommands = {
-          nativeSessionId: msg.nativeSessionId,
-          commands: boundQoderAvailableCommands(msg.commands),
-          updatedAtMs: Date.now(),
-        };
         break;
       }
 

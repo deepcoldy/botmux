@@ -1,11 +1,10 @@
 /**
- * Pure normalization, bounding, and merge helpers for live Qoder ACP
- * notifications (`usage_update`, `session_info_update`, `available_commands_update`,
- * and runtime `mode`) flowing from qoder-runner -> worker -> worker-pool/dashboard.
+ * Pure normalization and merge helpers for live Qoder ACP notifications
+ * (`usage_update` and `session_info_update`) flowing from qoder-runner ->
+ * worker -> worker-pool/dashboard.
  */
 import type { ObserveContext } from './session-observe.js';
 import type {
-  QoderAcpAvailableCommand,
   QoderAcpSessionInfo,
   QoderAcpUsageUpdate,
 } from './qoder-acp.js';
@@ -15,43 +14,9 @@ import {
   sanitizeSessionUsageCredits,
 } from '../core/dashboard-usage-patch.js';
 
-export const QODER_LIVE_MAX_AVAILABLE_COMMANDS = 256;
-export const QODER_LIVE_MAX_AVAILABLE_COMMANDS_BYTES = 64 * 1024;
-export const QODER_LIVE_MAX_COMMAND_NAME_CHARS = 256;
-export const QODER_LIVE_MAX_COMMAND_DESCRIPTION_CHARS = 512;
-export const QODER_LIVE_MAX_COMMAND_INPUT_HINT_CHARS = 256;
 export const QODER_LIVE_MAX_SESSION_TITLE_CHARS = 512;
 export const QODER_LIVE_MAX_SESSION_UPDATED_AT_CHARS = 128;
 export const QODER_LIVE_MAX_COST_CURRENCY_CHARS = 16;
-export const QODER_LIVE_MAX_RUNTIME_MODE_CHARS = 64;
-
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f]/;
-
-export interface QoderLiveUsageState {
-  nativeSessionId: string;
-  measuredAtMs: number;
-  contextUsage?: ObserveContext;
-  credits?: number;
-  costAmount?: number;
-  costCurrency?: string;
-  inputTokens?: number;
-  outputTokens?: number;
-  cacheReadTokens?: number;
-  cacheWriteTokens?: number;
-}
-
-export interface QoderLiveSessionInfoState {
-  nativeSessionId: string;
-  title?: string;
-  updatedAt?: string;
-  updatedAtMs: number;
-}
-
-export interface QoderLiveAvailableCommandsState {
-  nativeSessionId: string;
-  commands: QoderAcpAvailableCommand[];
-  updatedAtMs: number;
-}
 
 function isNonNegativeSafeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -77,57 +42,6 @@ function sanitizeSingleLine(raw: unknown, maxChars: number): string | undefined 
     .trim();
   if (!cleaned) return undefined;
   return cleaned.length > maxChars ? cleaned.slice(0, maxChars) : cleaned;
-}
-
-export function sanitizeQoderRuntimeMode(raw: unknown): string | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > QODER_LIVE_MAX_RUNTIME_MODE_CHARS || CONTROL_CHAR_RE.test(trimmed)) {
-    return undefined;
-  }
-  return trimmed;
-}
-
-function isValidCommandName(raw: unknown): raw is string {
-  return typeof raw === 'string'
-    && raw.length > 0
-    && raw.length <= QODER_LIVE_MAX_COMMAND_NAME_CHARS
-    && raw.trim().length > 0
-    && !CONTROL_CHAR_RE.test(raw);
-}
-
-/** Normalize and byte-bound a Qoder ACP command list so pathological payloads
- *  can never blow runner control marker or IPC budgets. */
-export function boundQoderAvailableCommands(
-  commands: readonly QoderAcpAvailableCommand[],
-  maxBytes = QODER_LIVE_MAX_AVAILABLE_COMMANDS_BYTES,
-): QoderAcpAvailableCommand[] {
-  if (!Array.isArray(commands)) return [];
-  const budget = Number.isFinite(maxBytes) && maxBytes >= 2 ? Math.floor(maxBytes) : QODER_LIVE_MAX_AVAILABLE_COMMANDS_BYTES;
-  const out: QoderAcpAvailableCommand[] = [];
-  const seen = new Set<string>();
-  let usedBytes = 2; // `[]`
-
-  for (const item of commands) {
-    if (out.length >= QODER_LIVE_MAX_AVAILABLE_COMMANDS) break;
-    if (!item || typeof item !== 'object') continue;
-    if (!isValidCommandName(item.name) || seen.has(item.name)) continue;
-
-    const description = sanitizeSingleLine(item.description, QODER_LIVE_MAX_COMMAND_DESCRIPTION_CHARS);
-    const inputHint = sanitizeSingleLine(item.inputHint, QODER_LIVE_MAX_COMMAND_INPUT_HINT_CHARS);
-    const entry: QoderAcpAvailableCommand = {
-      name: item.name,
-      ...(description !== undefined ? { description } : {}),
-      ...(inputHint !== undefined ? { inputHint } : {}),
-    };
-    const entryBytes = Buffer.byteLength(JSON.stringify(entry), 'utf8') + (out.length > 0 ? 1 : 0);
-    if (usedBytes + entryBytes > budget) break;
-
-    seen.add(item.name);
-    out.push(entry);
-    usedBytes += entryBytes;
-  }
-  return out;
 }
 
 /** Validate and compact a Qoder ACP `usage_update` payload for marker/IPC transport. */
@@ -193,6 +107,19 @@ export function compactQoderSessionInfo(info: QoderAcpSessionInfo | undefined): 
   }
 
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export interface QoderLiveUsageState {
+  nativeSessionId: string;
+  measuredAtMs: number;
+  contextUsage?: ObserveContext;
+  credits?: number;
+  costAmount?: number;
+  costCurrency?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
 }
 
 /** Merge a live Qoder ACP `usage_update` into the session's live state.
@@ -365,33 +292,4 @@ export function mergeQoderLiveUsageWithSnapshot(
     context,
     ...(credits !== undefined ? { credits } : {}),
   };
-}
-
-/** Merge a Qoder ACP `session_info_update` patch into session metadata, honoring
- *  ACP v1 explicit `null` clears without losing untouched sibling fields. */
-export function mergeQoderSessionInfo(
-  previous: QoderLiveSessionInfoState | undefined,
-  nativeSessionId: string,
-  patch: QoderAcpSessionInfo,
-  updatedAtMs = Date.now(),
-): QoderLiveSessionInfoState | undefined {
-  if (!nativeSessionId) return previous;
-  const normalized = compactQoderSessionInfo(patch);
-  if (!normalized) return previous;
-
-  const next: QoderLiveSessionInfoState = previous?.nativeSessionId === nativeSessionId
-    ? { ...previous, updatedAtMs }
-    : { nativeSessionId, updatedAtMs };
-
-  if (Object.hasOwn(normalized, 'title')) {
-    if (normalized.title === null) delete next.title;
-    else if (normalized.title !== undefined) next.title = normalized.title;
-  }
-
-  if (Object.hasOwn(normalized, 'updatedAt')) {
-    if (normalized.updatedAt === null) delete next.updatedAt;
-    else if (normalized.updatedAt !== undefined) next.updatedAt = normalized.updatedAt;
-  }
-
-  return next.title !== undefined || next.updatedAt !== undefined ? next : undefined;
 }

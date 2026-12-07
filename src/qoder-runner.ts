@@ -9,10 +9,8 @@ import {
   QoderAcpSession,
   normalizeQoderAcpMcpServers,
   parseQoderIdleTimeout,
-  type QoderAcpAvailableCommand,
   type QoderAcpMcpServer,
   type QoderAcpModeId,
-  type QoderAcpRuntime,
   type QoderAcpSessionInfo,
   type QoderAcpUsageUpdate,
   type QoderImagePromptBlock,
@@ -20,10 +18,8 @@ import {
   type QoderPromptBlock,
 } from './services/qoder-acp.js';
 import {
-  boundQoderAvailableCommands,
   compactQoderSessionInfo,
   compactQoderUsageUpdate,
-  sanitizeQoderRuntimeMode,
 } from './services/qoder-live-notifications.js';
 import {
   findQoderBuiltinModel,
@@ -192,13 +188,10 @@ function emitProgramStatus(state: 'idle' | 'working'): void {
 
 let nativeSessionId = values.get('--native-session-id')?.trim() || undefined;
 let observedModeId: string | undefined;
-let lastObservedRuntime: QoderAcpRuntime | undefined;
 let hasPublishedReasoningEffort = false;
 let lastPublishedReasoningEffort: string | null | undefined;
-let lastPublishedRuntimeKey: string | undefined;
 let lastPublishedUsageKey: string | undefined;
 let lastPublishedSessionInfoKey: string | undefined;
-let lastPublishedCommandsKey: string | undefined;
 
 function publishReasoningEffort(reasoningEffort: string | null): void {
   if (closing || !nativeSessionId) return;
@@ -206,20 +199,6 @@ function publishReasoningEffort(reasoningEffort: string | null): void {
   hasPublishedReasoningEffort = true;
   lastPublishedReasoningEffort = reasoningEffort;
   output.marker('reasoning_observed', { nativeSessionId, reasoningEffort });
-}
-
-function publishRuntimeMarker(runtime: QoderAcpRuntime, mode?: string): void {
-  if (closing || !nativeSessionId) return;
-  const normalizedMode = sanitizeQoderRuntimeMode(mode);
-  const payload = {
-    threadId: nativeSessionId,
-    ...runtime,
-    ...(normalizedMode ? { mode: normalizedMode } : {}),
-  };
-  const key = JSON.stringify(payload);
-  if (key === lastPublishedRuntimeKey) return;
-  lastPublishedRuntimeKey = key;
-  output.marker('runtime', payload);
 }
 
 function publishUsageUpdate(usage: QoderAcpUsageUpdate): void {
@@ -248,19 +227,6 @@ function publishSessionInfo(info: QoderAcpSessionInfo): void {
   if (key === lastPublishedSessionInfoKey) return;
   lastPublishedSessionInfoKey = key;
   output.marker('session_info', payload);
-}
-
-function publishAvailableCommands(commands: readonly QoderAcpAvailableCommand[]): void {
-  if (closing || !nativeSessionId) return;
-  const bounded = boundQoderAvailableCommands(commands);
-  const payload = {
-    threadId: nativeSessionId,
-    commands: bounded,
-  };
-  const key = JSON.stringify(payload);
-  if (key === lastPublishedCommandsKey) return;
-  lastPublishedCommandsKey = key;
-  output.marker('available_commands', payload);
 }
 
 const initialModel = values.get('--model') ? resolveQoderModelId(values.get('--model')!) || undefined : undefined;
@@ -292,21 +258,14 @@ const session = new QoderAcpSession({
     if (nativeSessionId === sessionId) return;
     nativeSessionId = sessionId;
     observedModeId = undefined;
-    lastObservedRuntime = undefined;
     hasPublishedReasoningEffort = false;
     lastPublishedReasoningEffort = undefined;
-    lastPublishedRuntimeKey = undefined;
     lastPublishedUsageKey = undefined;
     lastPublishedSessionInfoKey = undefined;
-    lastPublishedCommandsKey = undefined;
     if (!closing) output.marker('thread', { threadId: sessionId });
   },
   onStateChange(state) {
-    const prevMode = observedModeId;
     observedModeId = state.currentModeId;
-    if (prevMode !== undefined && observedModeId && observedModeId !== prevMode) {
-      publishRuntimeMarker(lastObservedRuntime ?? {}, observedModeId);
-    }
     // Publish explicit `null` when a session reports configOptions without any
     // reasoning_effort control (e.g., models that do not support reasoning effort).
     if (
@@ -320,14 +279,16 @@ const session = new QoderAcpSession({
     }
   },
   onRuntime(runtime) {
-    lastObservedRuntime = { ...runtime };
-    publishRuntimeMarker(runtime, observedModeId ?? session.getState().currentModeId);
+    if (closing || !nativeSessionId) return;
+    const mode = observedModeId ?? session.getState().currentModeId;
+    output.marker('runtime', {
+      threadId: nativeSessionId,
+      ...runtime,
+      ...(mode ? { mode } : {}),
+    });
   },
   onReasoningEffort(reasoningEffort) {
     publishReasoningEffort(reasoningEffort);
-  },
-  onAvailableCommands(commands) {
-    publishAvailableCommands(commands);
   },
   onSessionInfo(info) {
     publishSessionInfo(info);

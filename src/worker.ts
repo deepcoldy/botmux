@@ -16882,7 +16882,7 @@ let lastResolvedSandboxMode: string | undefined;
 let piBridgeSessionDir: string | undefined;
 let codexAdoptRecoveryAttempted = false;
 let structuredBridgeRecoveryAttempted = false;
-let publishedActiveRuntime: TraexRuntimeSnapshot & { mode?: string } = {};
+let publishedActiveRuntime: TraexRuntimeSnapshot = {};
 let activeRuntimePublished = false;
 let publishedAutoModelVariant: 'standard' | 'max' | null | undefined;
 let publishedAutoModelStateKey: string | undefined;
@@ -17013,7 +17013,7 @@ const codexServiceTierTracker = new CodexServiceTierTracker(
   snapshot => send({ type: 'codex_service_tier', snapshot }),
 );
 
-function publishActiveRuntime(runtime: TraexRuntimeSnapshot & { mode?: string }, opts?: { seeded?: boolean }): void {
+function publishActiveRuntime(runtime: TraexRuntimeSnapshot, opts?: { seeded?: boolean }): void {
   const seeded = opts?.seeded === true;
   if (traexAutoModelRuntimeEligible() && runtime.model
     && !traexAutoModelSwitching && !traexAutoModelController?.currentTurnId()) {
@@ -17036,18 +17036,16 @@ function publishActiveRuntime(runtime: TraexRuntimeSnapshot & { mode?: string },
   if (autoState && lastInitConfig) lastInitConfig.traexAutoModelRuntime = autoState;
   const autoVariant = traexAutoModelRuntimeEligible()
     ? lastInitConfig?.modelBackendVariant ?? null : undefined;
-  const normalized: TraexRuntimeSnapshot & { mode?: string } = {
+  const normalized: TraexRuntimeSnapshot = {
     ...(runtime.model?.trim() ? { model: runtime.model.trim() } : {}),
     ...(runtime.reasoningEffort?.trim()
       ? { reasoningEffort: runtime.reasoningEffort.trim() }
       : {}),
-    ...(runtime.mode?.trim() ? { mode: runtime.mode.trim() } : {}),
   };
   if (
     activeRuntimePublished
     && normalized.model === publishedActiveRuntime.model
     && normalized.reasoningEffort === publishedActiveRuntime.reasoningEffort
-    && normalized.mode === publishedActiveRuntime.mode
     && autoVariant === publishedAutoModelVariant
     && autoStateKey === publishedAutoModelStateKey
     && (seeded || !publishedActiveRuntimeSeeded)
@@ -17063,7 +17061,6 @@ function publishActiveRuntime(runtime: TraexRuntimeSnapshot & { mode?: string },
     type: 'active_runtime',
     model: normalized.model ?? null,
     reasoningEffort: normalized.reasoningEffort ?? null,
-    ...(normalized.mode ? { mode: normalized.mode } : {}),
     ...(autoVariant !== undefined ? { modelBackendVariant: autoVariant } : {}),
     ...(autoState ? { traexAutoModelRuntime: autoState } : {}),
     ...(seeded ? { seeded: true } : {}),
@@ -32377,25 +32374,16 @@ async function handleTrustedCodexAppMarker(
     return true;
   }
   if (kind === 'runtime' && acpRuntimeCliId) {
-    const modeRaw = payload.mode;
     if (typeof payload.threadId !== 'string' || !lastInitConfig?.cliSessionId || payload.threadId !== lastInitConfig.cliSessionId
       || (payload.model !== undefined && (typeof payload.model !== 'string' || payload.model.length > 256))
       || (payload.reasoningEffort !== undefined && (
         typeof payload.reasoningEffort !== 'string'
         || payload.reasoningEffort.length > 32
         || ((acpRuntimeCliId === 'atomcode' || acpRuntimeCliId === 'qodercli') && !isNativeReasoningEffortForCli(acpRuntimeCliId, payload.reasoningEffort))
-      ))
-      || (modeRaw !== undefined && (
-        typeof modeRaw !== 'string'
-        || !modeRaw.trim()
-        || modeRaw.trim().length > 64
-        || /[\x00-\x1f\x7f-\x9f]/.test(modeRaw)
       ))) return false;
-    const mode = typeof modeRaw === 'string' ? modeRaw.trim() : undefined;
     publishActiveRuntime({
       ...(typeof payload.model === 'string' ? { model: payload.model } : {}),
       ...(typeof payload.reasoningEffort === 'string' ? { reasoningEffort: payload.reasoningEffort } : {}),
-      ...(mode ? { mode } : {}),
     });
     return true;
   }
@@ -32637,53 +32625,6 @@ async function handleTrustedCodexAppMarker(
       type: 'qoder_session_info',
       nativeSessionId: payload.threadId,
       info,
-    });
-    return true;
-  }
-  if (kind === 'available_commands' && acpRuntimeCliId === 'qodercli') {
-    if (typeof payload.threadId !== 'string' || !lastInitConfig?.cliSessionId || payload.threadId !== lastInitConfig.cliSessionId) {
-      return false;
-    }
-    if (!Array.isArray(payload.commands) || payload.commands.length > 256) return false;
-    const commands: import('./services/qoder-acp.js').QoderAcpAvailableCommand[] = [];
-    const seen = new Set<string>();
-    let usedBytes = 2;
-    for (const rawItem of payload.commands) {
-      if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) return false;
-      const item = rawItem as Record<string, unknown>;
-      if (
-        typeof item.name !== 'string'
-        || item.name.length === 0
-        || item.name.length > 256
-        || item.name.trim().length === 0
-        || /[\x00-\x1f\x7f-\x9f]/.test(item.name)
-      ) return false;
-      if (
-        item.description !== undefined
-        && (typeof item.description !== 'string' || item.description.length > 512 || /[\x00-\x1f\x7f-\x9f]/.test(item.description))
-      ) return false;
-      if (
-        item.inputHint !== undefined
-        && (typeof item.inputHint !== 'string' || item.inputHint.length > 256 || /[\x00-\x1f\x7f-\x9f]/.test(item.inputHint))
-      ) return false;
-      if (seen.has(item.name)) continue;
-      const description = typeof item.description === 'string' && item.description.trim() ? item.description.trim() : undefined;
-      const inputHint = typeof item.inputHint === 'string' && item.inputHint.trim() ? item.inputHint.trim() : undefined;
-      const entry: import('./services/qoder-acp.js').QoderAcpAvailableCommand = {
-        name: item.name,
-        ...(description !== undefined ? { description } : {}),
-        ...(inputHint !== undefined ? { inputHint } : {}),
-      };
-      const entryBytes = Buffer.byteLength(JSON.stringify(entry), 'utf8') + (commands.length > 0 ? 1 : 0);
-      if (usedBytes + entryBytes > 65_536) break;
-      seen.add(item.name);
-      commands.push(entry);
-      usedBytes += entryBytes;
-    }
-    send({
-      type: 'qoder_available_commands',
-      nativeSessionId: payload.threadId,
-      commands,
     });
     return true;
   }
