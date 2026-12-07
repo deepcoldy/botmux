@@ -208,9 +208,12 @@ export interface SessionRow extends SessionMessagePreview {
   gitBranch?: string;
   /** Per-turn reply anchors — `botmux send` prefers these over the topic root. */
   replyTargets?: Record<string, ReplyTargetEntry>;
+  turnReplyContexts?: Session['turnReplyContexts'];
   currentReplyTarget?: Session['currentReplyTarget'];
   quoteTargetId?: string;
   quoteTargetSenderOpenId?: string;
+  quoteTargetSenderIsBot?: boolean;
+  lastCallerOpenId?: string;
   codexAppDispatchLedger?: CodexAppDispatchLedgerEntry[];
 }
 
@@ -227,16 +230,29 @@ export function queuedActivationRowFields(
 function composeSendRoutingFields(
   s: Session,
   runtimeCurrentReplyTarget?: Session['currentReplyTarget'],
+  opts?: DashboardRowOptions,
 ): Pick<
   SessionRow,
-  'replyTargets' | 'currentReplyTarget' | 'quoteTargetId' | 'quoteTargetSenderOpenId' | 'codexAppDispatchLedger'
+  | 'replyTargets'
+  | 'turnReplyContexts'
+  | 'currentReplyTarget'
+  | 'quoteTargetId'
+  | 'quoteTargetSenderOpenId'
+  | 'quoteTargetSenderIsBot'
+  | 'lastCallerOpenId'
+  | 'codexAppDispatchLedger'
 > {
   const currentReplyTarget = runtimeCurrentReplyTarget ?? s.currentReplyTarget;
   return {
     ...(s.replyTargets ? { replyTargets: s.replyTargets } : {}),
+    ...(opts?.includeTurnReplyContexts !== false && s.turnReplyContexts
+      ? { turnReplyContexts: s.turnReplyContexts }
+      : {}),
     ...(currentReplyTarget ? { currentReplyTarget } : {}),
     ...(s.quoteTargetId ? { quoteTargetId: s.quoteTargetId } : {}),
     ...(s.quoteTargetSenderOpenId ? { quoteTargetSenderOpenId: s.quoteTargetSenderOpenId } : {}),
+    ...(s.quoteTargetSenderIsBot !== undefined ? { quoteTargetSenderIsBot: s.quoteTargetSenderIsBot } : {}),
+    ...(s.lastCallerOpenId ? { lastCallerOpenId: s.lastCallerOpenId } : {}),
     ...(s.codexAppDispatchLedger ? { codexAppDispatchLedger: s.codexAppDispatchLedger } : {}),
   };
 }
@@ -422,11 +438,18 @@ export interface DashboardRowOptions {
    */
   includeTokenUsage?: boolean;
   includeTranscriptTodos?: boolean;
+  /** Per-turn frozen reply contexts (up to 256 entries/session); needed by
+   *  `GET /api/sessions/:id` (`botmux send`), omitted on bulk list snapshots. */
+  includeTurnReplyContexts?: boolean;
 }
 
 /** A fleet snapshot may contain thousands of cold sessions. Read transcripts
  * only when composing an individual session's live update or detail. */
-export const bulkDashboardRowOptions = { includeTokenUsage: false, includeTranscriptTodos: false } as const;
+export const bulkDashboardRowOptions = {
+  includeTokenUsage: false,
+  includeTranscriptTodos: false,
+  includeTurnReplyContexts: false,
+} as const;
 
 function maybeSessionRowUsage(
   s: Session,
@@ -544,7 +567,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     ...(ds.adoptedFrom?.originalCliPid !== undefined ? { adoptCliPid: ds.adoptedFrom.originalCliPid } : {}),
     ...sandboxDriftField(ds.session),
     ...buildSessionMessagePreview(ds.session),
-    ...composeSendRoutingFields(ds.session, ds.currentReplyTarget),
+    ...composeSendRoutingFields(ds.session, ds.currentReplyTarget, opts),
   };
 }
 
@@ -604,7 +627,7 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
     ...(topicId ? { threadId: topicId } : {}),
     ...maybeSessionRowUsage(s, undefined, opts, { usePersistedSnapshot: true }),
     ...buildSessionMessagePreview(s),
-    ...composeSendRoutingFields(s),
+    ...composeSendRoutingFields(s, undefined, opts),
   };
 }
 
@@ -676,6 +699,6 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     ...sandboxDriftField(s),
     ...maybeSessionRowUsage(s, undefined, opts),
     ...buildSessionMessagePreview(s),
-    ...composeSendRoutingFields(s),
+    ...composeSendRoutingFields(s, undefined, opts),
   };
 }
