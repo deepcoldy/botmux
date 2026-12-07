@@ -381,6 +381,7 @@ import { envPolicyRequiresColdStart, readEnvPolicyStamp, writeEnvPolicyStamp } f
 import { writeSessionEnvStamp } from './services/session-env-stamp.js';
 import { resumeFallbackNotice } from './services/resume-fallback-notice.js';
 import { cliModelSupportsReasoningEffort, codexAppResumeRestoresReasoningEffort, codexReasoningEffortDroppedNotice, isCodexReasoningEffort, resolveCodexLaunchReasoningEffort } from './services/codex-reasoning-effort.js';
+import { isQoderReasoningEffort } from './services/qoder-model-catalog.js';
 import { normalizeExistingAppServerEndpoint } from './core/existing-app-server.js';
 import { resolveChildBotsConfig } from './core/config-dir.js';
 import {
@@ -790,7 +791,7 @@ import { cliProcessAliveFromBackend } from './adapters/cli/backend-liveness.js';
 import { clearStatuslineSnapshot, statuslineDir } from './services/statusline-snapshot.js';
 import { ClaudeEffortObserver } from './services/claude-effort-observer.js';
 import { TerminalEffortChoiceTracker, terminalEffortPreferenceKey, readClaudeEffortCommandReceipt, type TerminalEffortBinding, type TerminalEffortChoice } from './services/terminal-effort-choice.js';
-import { isNativeReasoningEffort, type NativeReasoningObservation, type AppliedReasoningSelection } from './services/native-reasoning-observation.js';
+import { isNativeReasoningEffort, isNativeReasoningEffortForCli, type NativeReasoningObservation, type AppliedReasoningSelection } from './services/native-reasoning-observation.js';
 import { readGrokRuntimeObservation } from './services/grok-runtime-observer.js';
 import { readNativeReasoningFooter } from './utils/native-reasoning-footer.js';
 import { turnSendLedgerSessionDir } from './services/turn-send-ledger.js';
@@ -16009,7 +16010,7 @@ function publishNativeReasoningObservation(observed: NativeReasoningObservation)
     if (nativeReasoningClock?.owner === owner && observed.observedAtMs < nativeReasoningClock.atMs) return;
     nativeReasoningClock = { owner, atMs: observed.observedAtMs };
   }
-  const userSelection = confirmedTerminalEffortChoice({ cliId: observed.cliId, nativeSessionId: observed.nativeSessionId, cliSpawnGeneration },
+  const userSelection = observed.cliId === 'qodercli' ? undefined : confirmedTerminalEffortChoice({ cliId: observed.cliId, nativeSessionId: observed.nativeSessionId, cliSpawnGeneration },
     observed.reasoningEffort, observed.observedAtMs, observed.source as 'native-settings' | 'native-footer' | 'native-summary', observed.model);
   if (userSelection) observed = { ...observed, userSelection };
   const { observedAtMs: _time, ...value } = observed;
@@ -32161,12 +32162,19 @@ async function handleTrustedCodexAppMarker(
     ? lastInitConfig.cliId
     : undefined;
   if (kind === 'reasoning_observed' && acpRuntimeCliId) {
-    if (typeof payload.nativeSessionId !== 'string'
-      || ((acpRuntimeCliId === 'atomcode' || acpRuntimeCliId === 'qodercli')
-        && (!lastInitConfig?.cliSessionId || payload.nativeSessionId !== lastInitConfig.cliSessionId))
-      || (payload.reasoningEffort !== null && !isNativeReasoningEffort(payload.reasoningEffort))) return false;
+    if (typeof payload.nativeSessionId !== 'string') return false;
+    const reasoningEffort = payload.reasoningEffort;
+    if (acpRuntimeCliId === 'qodercli') {
+      if (!lastInitConfig?.cliSessionId || payload.nativeSessionId !== lastInitConfig.cliSessionId
+        || (reasoningEffort !== null && !isQoderReasoningEffort(reasoningEffort))) return false;
+      publishNativeReasoningObservation({ cliId: 'qodercli', nativeSessionId: payload.nativeSessionId,
+        reasoningEffort, source: 'acp-config' });
+      return true;
+    }
+    if ((acpRuntimeCliId === 'atomcode' && (!lastInitConfig?.cliSessionId || payload.nativeSessionId !== lastInitConfig.cliSessionId))
+      || (reasoningEffort !== null && !isNativeReasoningEffort(reasoningEffort))) return false;
     publishNativeReasoningObservation({ cliId: acpRuntimeCliId, nativeSessionId: payload.nativeSessionId,
-      reasoningEffort: payload.reasoningEffort, source: 'acp-config' });
+      reasoningEffort, source: 'acp-config' });
     return true;
   }
   if (kind === 'interrupt_target' && control && isCodexAppCliId(lastInitConfig?.cliId)) {
@@ -32217,7 +32225,7 @@ async function handleTrustedCodexAppMarker(
       || (payload.reasoningEffort !== undefined && (
         typeof payload.reasoningEffort !== 'string'
         || payload.reasoningEffort.length > 32
-        || ((acpRuntimeCliId === 'atomcode' || acpRuntimeCliId === 'qodercli') && !isNativeReasoningEffort(payload.reasoningEffort))
+        || ((acpRuntimeCliId === 'atomcode' || acpRuntimeCliId === 'qodercli') && !isNativeReasoningEffortForCli(acpRuntimeCliId, payload.reasoningEffort))
       ))) return false;
     publishActiveRuntime({
       ...(typeof payload.model === 'string' ? { model: payload.model } : {}),
@@ -32280,14 +32288,23 @@ async function handleTrustedCodexAppMarker(
     if (!pendingQoderEffort.has(payload.requestId)) return false;
     pendingQoderEffort.delete(payload.requestId);
     if (payload.status === 'future_only') pendingQoderDeferred.add(payload.requestId);
-    if ((payload.status === 'applied' || payload.status === 'future_only')
-      && lastInitConfig && isCodexReasoningEffort(requestedEffort)) {
-      lastInitConfig.reasoningEffort = requestedEffort;
+    if ((payload.status === 'applied' || payload.status === 'future_only') && lastInitConfig) {
+      if (isCodexReasoningEffort(requestedEffort)) {
+        lastInitConfig.reasoningEffort = requestedEffort;
+        delete lastInitConfig.qoderReasoningEffort;
+      } else if (isQoderReasoningEffort(requestedEffort)) {
+        delete lastInitConfig.reasoningEffort;
+        lastInitConfig.qoderReasoningEffort = requestedEffort;
+      }
     }
     if (payload.rollback === 'failed' && lastInitConfig) {
       if (payload.observedReasoningEffort === null) delete lastInitConfig.reasoningEffort;
       else if (isCodexReasoningEffort(payload.observedReasoningEffort)) {
         lastInitConfig.reasoningEffort = payload.observedReasoningEffort;
+        delete lastInitConfig.qoderReasoningEffort;
+      } else if (payload.observedReasoningEffort === requestedEffort && isQoderReasoningEffort(payload.observedReasoningEffort)) {
+        delete lastInitConfig.reasoningEffort;
+        lastInitConfig.qoderReasoningEffort = payload.observedReasoningEffort;
       }
     }
     send({
@@ -32332,8 +32349,14 @@ async function handleTrustedCodexAppMarker(
       }
       if (payload.reasoningEffort === null) {
         delete lastInitConfig.reasoningEffort;
+        delete lastInitConfig.qoderReasoningEffort;
       } else if (typeof payload.reasoningEffort === 'string' && isCodexReasoningEffort(payload.reasoningEffort)) {
         lastInitConfig.reasoningEffort = payload.reasoningEffort;
+        delete lastInitConfig.qoderReasoningEffort;
+      } else if (typeof payload.reasoningEffort === 'string' && isQoderReasoningEffort(payload.reasoningEffort)) {
+        // qoder_config admission clears the old intent; /effort establishes its
+        // own via effort_result. A passive config observation creates neither.
+        delete lastInitConfig.reasoningEffort;
       }
     }
     if (payload.rollback === 'failed' && lastInitConfig) {
@@ -32343,6 +32366,9 @@ async function handleTrustedCodexAppMarker(
       if (payload.observedReasoningEffort === null) delete lastInitConfig.reasoningEffort;
       else if (isCodexReasoningEffort(payload.observedReasoningEffort)) {
         lastInitConfig.reasoningEffort = payload.observedReasoningEffort;
+        delete lastInitConfig.qoderReasoningEffort;
+      } else if (isQoderReasoningEffort(payload.observedReasoningEffort)) {
+        delete lastInitConfig.reasoningEffort;
       }
     }
     send({
@@ -45817,6 +45843,7 @@ async function spawnCliBody(
     // dsh runner only; other adapters ignore the field.
     dshProfile: cfg.dshProfile,
     reasoningEffort: launchReasoningEffort,
+    qoderReasoningEffort: cfg.qoderReasoningEffort,
     reasoningEffortOptional: cfg.reasoningEffortOptional,
     ...(isCodexAppCliId(cfg.cliId) ? {
       // The runner needs this only for a missing-thread fresh fallback. Match
@@ -59175,6 +59202,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             }
           }
           pendingQoderConfig.add(msg.requestId);
+          if (lastInitConfig) delete lastInitConfig.qoderReasoningEffort;
         }
       } catch {
         send({ type: 'qoder_config_result', requestId: msg.requestId, status: 'error' });

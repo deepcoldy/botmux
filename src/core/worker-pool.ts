@@ -245,6 +245,7 @@ import {
   resolveSessionGroupSettings,
   resolveTopicReasoningEffort,
   resolveSessionLaunchEffort,
+  resolveQoderEffortIntent,
   assertSessionLaunchModelChoiceAllowed,
   isSessionLaunchModelBlockedError,
 } from './session-model.js';
@@ -266,6 +267,7 @@ import { cardMessageTitle, staleWorkingCardIds, streamingCardTitleClaimsWork } f
 import { codexServiceTierBadge, isCodexServiceTierCliId, type CodexServiceTier } from '../services/codex-service-tier.js';
 import { isFableModelId, normalizeClaudeModelId, ABSORBED_REPLY_MAX_CHARS } from '../services/claude-transcript.js';
 import { ATOMCODE_REASONING_EFFORTS, cliModelMayKeepReasoningEffort, cliModelSupportsReasoningEffort, isBackendVariantCliId, isCodexReasoningEffort, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../services/codex-reasoning-effort.js';
+import { isQoderReasoningEffort, type QoderReasoningEffort } from '../services/qoder-model-catalog.js';
 import { RPC_CAPABLE_CLIS } from '../codex-rpc-lifecycle.js';
 import { resolveCodexRpcInput } from '../services/codex-rpc-input-policy.js';
 import { loadFrozenCards, saveFrozenCards } from '../services/frozen-card-store.js';
@@ -5707,7 +5709,7 @@ function sessionAgentConfig(
   ds: DaemonSession,
   botCfg: { cliId: CliId; cliRuntime?: CliRuntimeConfig; cliPathOverride?: string; cliConfigDir?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; model?: string; traexAutoModel?: TraexAutoModelConfig; modelBackendVariant?: 'standard' | 'max'; reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'; launchShell?: string; startupCommands?: string[]; env?: Record<string, string>; backendType?: string; riff?: unknown; codexRpcInput?: boolean; readIsolation?: boolean; assistantMode?: boolean },
   options: { allowTraexCatalogEmptyReattach?: boolean; reattachLiveBackend?: boolean } = {},
-): { codexProfile?: string; codexProfileHome?: string; cliId: CliId; cliRuntime?: CliRuntimeSnapshot; cliPathOverride?: string; cliConfigDir?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; model?: string; traexAutoModel?: TraexAutoModelConfig; modelBackendVariant?: 'standard' | 'max'; reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'; reasoningEffortOptional?: boolean; serviceTier?: CodexServiceTier; launchShell?: string; startupCommands?: string[] } {
+): { codexProfile?: string; codexProfileHome?: string; cliId: CliId; cliRuntime?: CliRuntimeSnapshot; cliPathOverride?: string; cliConfigDir?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; model?: string; traexAutoModel?: TraexAutoModelConfig; modelBackendVariant?: 'standard' | 'max'; reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'; qoderReasoningEffort?: QoderReasoningEffort; reasoningEffortOptional?: boolean; serviceTier?: CodexServiceTier; launchShell?: string; startupCommands?: string[] } {
   const launchModelChoice = () => {
     const choice = resolveSessionLaunchModelChoice(ds, botCfg);
     // A live persistent pane is only observed, never launched. Preserve the
@@ -5901,6 +5903,7 @@ function sessionAgentConfig(
   refreshNativeCodexModel(ds, botCfg);
   const modelChoice = launchModelChoice();
   const model = modelChoice.model;
+  const qoderEffort = resolveQoderEffortIntent(ds, botCfg, model);
   recordLaunchModel(ds, model, { reattach: options.reattachLiveBackend === true });
   // Effort is frozen per session, but whether it is *supported* depends on the
   // model this spawn actually uses — which is resolved live above, not frozen.
@@ -5928,7 +5931,10 @@ function sessionAgentConfig(
     traexAutoModel: modelChoice.traexAutoModel,
     modelBackendVariant: ds.session.modelBackendVariant,
     reasoningEffort: resolveSessionLaunchEffort(ds, botCfg, model, ds.session.reasoningEffort),
-    reasoningEffortOptional: (ds.session.cliId ?? botCfg.cliId) === 'qodercli' ? ds.session.modelPin?.effort === undefined : undefined,
+    qoderReasoningEffort: qoderEffort,
+    reasoningEffortOptional: (ds.session.cliId ?? botCfg.cliId) === 'qodercli'
+      ? qoderEffort ? false : ds.session.modelPin?.effort === undefined
+      : undefined,
     serviceTier: sessionServiceTier(ds, ds.session.cliId ?? botCfg.cliId),
     launchShell: botCfg.launchShell,
     startupCommands: botCfg.startupCommands,
@@ -12098,18 +12104,33 @@ export function latestModelForRespawn(
   return model ?? null;
 }
 
-export function latestPinEffortForRespawn(ds: DaemonSession, launchModel?: string): { reasoningEffort?: import('../services/codex-reasoning-effort.js').CodexReasoningEffort | null; reasoningEffortOptional?: boolean } {
+export function latestPinEffortForRespawn(ds: DaemonSession, launchModel?: string): {
+  reasoningEffort?: import('../services/codex-reasoning-effort.js').CodexReasoningEffort | null;
+  qoderReasoningEffort?: QoderReasoningEffort | null;
+  reasoningEffortOptional?: boolean;
+} {
   const claude = sessionUsesClaudeCode(ds);
   const qoder = (ds.session.cliLaunchSnapshot?.cliId ?? ds.initConfig?.cliId ?? ds.session.cliId) === 'qodercli';
   const fallback = claude ? claudeLaunchEffortFallback(ds) : ds.session.reasoningEffort;
-  if (!ds.session.modelPin && !ds.modelPinCleared && !((claude || qoder) && fallback)) return {};
+  let qoderEffort: QoderReasoningEffort | undefined;
+  if (qoder) {
+    try {
+      const cfg = getBot(ds.larkAppId).config;
+      qoderEffort = resolveQoderEffortIntent(ds, cfg, launchModel ?? resolveSessionLaunchModel(ds, cfg));
+    } catch { return {}; }
+  }
+  if (!ds.session.modelPin && !ds.modelPinCleared && !((claude || qoder) && fallback)
+    && !(qoder && ds.session.qoderEffortIntent)) return {};
   try {
     const cfg = getBot(ds.larkAppId).config;
     const model = launchModel ?? resolveSessionLaunchModel(ds, cfg);
     const effort = resolveSessionLaunchEffort(ds, cfg, model, fallback);
     return {
-      reasoningEffort: effort ?? null,
-      ...(qoder ? { reasoningEffortOptional: !(ds.session.modelPin && ds.session.modelPin.effort !== undefined) } : {}),
+      reasoningEffort: qoderEffort ? null : effort ?? null,
+      ...(qoder ? {
+        qoderReasoningEffort: qoderEffort ?? null,
+        reasoningEffortOptional: qoderEffort ? false : !(ds.session.modelPin && ds.session.modelPin.effort !== undefined),
+      } : {}),
     };
   } catch { return {}; } // deregistered bot: keep the worker's existing snapshot
 }
@@ -12122,7 +12143,8 @@ export function writeSessionModelPin(
   pin: ModelPin | undefined,
   opts: { reasoningCatalog?: import('../services/codex-reasoning-effort.js').ReasoningCatalog | null; compareAndSet?: true } = {},
 ): boolean {
-  if (!pin && !ds.session.modelPin) return false;
+  const qoder = (ds.session.cliLaunchSnapshot?.cliId ?? ds.initConfig?.cliId ?? ds.session.cliId) === 'qodercli';
+  if (!pin && !ds.session.modelPin && !(qoder && ds.session.qoderEffortIntent)) return false;
   const explicitEffort = pin?.effort !== undefined;
   if (isSessionTransferring(ds) || isSessionRestartInFlight(ds) || isSessionEffortChangeInFlight(ds)) throw new Error('会话正在迁移、重启或修改推理强度，请稍后重试');
   if (ds.session.dispatchLaunchSpec) throw new Error('dispatch 会话使用冻结的启动规格，不支持话题固定');
@@ -12153,19 +12175,27 @@ export function writeSessionModelPin(
     if (error) throw new Error(error);
   }
   const before = ds.session.modelPin;
+  const beforeQoderIntent = ds.session.qoderEffortIntent;
   if (opts.compareAndSet) {
     const { rows } = sessionStore.mutateOwnedSessionsAtomically([ds.session.sessionId], fresh => {
       const row = fresh.get(ds.session.sessionId)!;
       if (JSON.stringify(row.modelPin) !== JSON.stringify(before)) throw new Error('model_pin_changed');
       if (!sameClaudeSettingsTarget(ds, row)) throw new Error('session_model_changed');
       row.modelPin = pin;
+      if (qoder) delete row.qoderEffortIntent;
     }, { modelPinWrite: true, nonblocking: true });
     Object.assign(ds.session, rows.get(ds.session.sessionId)!);
   } else {
     ds.session.modelPin = pin;
+    if (qoder) delete ds.session.qoderEffortIntent;
     try { sessionStore.updateSession(ds.session, { modelPinWrite: true }); }
-    catch (error) { ds.session.modelPin = before; throw error; }
+    catch (error) {
+      ds.session.modelPin = before;
+      ds.session.qoderEffortIntent = beforeQoderIntent;
+      throw error;
+    }
   }
+  if (qoder && ds.initConfig) delete ds.initConfig.qoderReasoningEffort;
   // Persist the explicit choice first. A failed write must leave the running
   // capacity fallback intact. Trigger/API overrides keep their original priority.
   if (pin && ds.codexCapacityOverride) {
@@ -12191,12 +12221,16 @@ export function rollbackSessionModelPin(
   previous: {
     modelPin?: ModelPin;
     reasoningEffort?: Session['reasoningEffort'];
+    qoderEffortIntent?: Session['qoderEffortIntent'];
+    initQoderReasoningEffort?: QoderReasoningEffort;
     snapshotReasoningEffort?: Session['reasoningEffort'] | null;
     modelPinCleared?: boolean;
   },
 ): void {
   ds.session.modelPin = previous.modelPin;
   ds.session.reasoningEffort = previous.reasoningEffort;
+  ds.session.qoderEffortIntent = previous.qoderEffortIntent;
+  if (ds.initConfig) ds.initConfig.qoderReasoningEffort = previous.initQoderReasoningEffort;
   if (ds.session.cliLaunchSnapshot && previous.snapshotReasoningEffort !== undefined) {
     ds.session.cliLaunchSnapshot.reasoningEffort = previous.snapshotReasoningEffort;
   }
@@ -15227,6 +15261,8 @@ function persistEffortSelection(ds: DaemonSession, effort: NonNullable<Session['
   const snapshot = ds.session.cliLaunchSnapshot;
   const beforeSnapshot = snapshot?.reasoningEffort ?? null;
   const beforePreferenceEdit = ds.session.terminalEffortPreferenceEdit;
+  const beforeQoderIntent = ds.session.qoderEffortIntent;
+  const qoder = (ds.session.cliLaunchSnapshot?.cliId ?? ds.initConfig?.cliId ?? ds.session.cliId) === 'qodercli';
   const preferenceEdit = config.terminalEffortWriteback ? { atMs: Date.now(), source: 'explicit' as const } : undefined;
   const claude = !topic && sessionUsesClaudeCode(ds);
   const matched = !!beforePin && (claude ? beforePin.model === model : samePinModel(beforePin.model, model));
@@ -15248,6 +15284,7 @@ function persistEffortSelection(ds: DaemonSession, effort: NonNullable<Session['
           && (!matched || beforePin.effort === effort)) return false;
       }
       if (preferenceEdit) row.terminalEffortPreferenceEdit = preferenceEdit;
+      if (qoder) delete row.qoderEffortIntent;
       if (matched) row.modelPin = { ...row.modelPin!, effort, ...actor, setAt: new Date().toISOString() };
       if (topic && model) row.topicReasoningEffort = { model, effort };
       else {
@@ -15265,12 +15302,14 @@ function persistEffortSelection(ds: DaemonSession, effort: NonNullable<Session['
       if (snapshot) snapshot.reasoningEffort = effort;
     }
     if (preferenceEdit) ds.session.terminalEffortPreferenceEdit = preferenceEdit;
+    if (qoder) delete ds.session.qoderEffortIntent;
     try { sessionStore.updateSession(ds.session); }
     catch (error) {
       ds.session.modelPin = beforePin;
       ds.session.terminalEffortPreferenceEdit = beforePreferenceEdit;
       ds.session.reasoningEffort = beforeEffort;
       ds.session.topicReasoningEffort = beforeTopic;
+      ds.session.qoderEffortIntent = beforeQoderIntent;
       if (ds.session.cliLaunchSnapshot) ds.session.cliLaunchSnapshot.reasoningEffort = beforeSnapshot;
       throw error;
     }
@@ -15282,12 +15321,55 @@ function persistEffortSelection(ds: DaemonSession, effort: NonNullable<Session['
   }
 }
 
+/** Persist a Qoder-only intent and remove the superseded Codex overrides in the
+ * same row write. The intent survives deferred failure so relaunch can retry it. */
+function persistQoderExtraEffortSelection(ds: DaemonSession, effort: QoderReasoningEffort, model: string | undefined): void {
+  if (!isQoderReasoningEffort(effort) || isCodexReasoningEffort(effort)) throw new Error('qoder_only_effort_required');
+  const beforePin = ds.session.modelPin;
+  const matchedPin = !!beforePin && samePinModel(beforePin.model, model);
+  const beforeEffort = ds.session.reasoningEffort;
+  const beforeSnapshot = ds.session.cliLaunchSnapshot?.reasoningEffort ?? null;
+  const beforeQoderIntent = ds.session.qoderEffortIntent;
+  const nextIntent = { effort, ...(model?.trim() ? { model: model.trim() } : {}) };
+  if (JSON.stringify(beforeQoderIntent) === JSON.stringify(nextIntent)
+    && !(matchedPin && beforePin?.effort) && beforeEffort === undefined && beforeSnapshot === null) return;
+  if (matchedPin) {
+    const { rows } = sessionStore.mutateOwnedSessionsAtomically([ds.session.sessionId], fresh => {
+      const row = fresh.get(ds.session.sessionId)!;
+      if (JSON.stringify(row.modelPin) !== JSON.stringify(beforePin)) throw new Error('model_pin_changed');
+      if (row.modelPin) {
+        const nextPin = { ...row.modelPin };
+        delete nextPin.effort;
+        row.modelPin = nextPin;
+      }
+      delete row.reasoningEffort;
+      if (row.cliLaunchSnapshot) row.cliLaunchSnapshot.reasoningEffort = null;
+      row.qoderEffortIntent = nextIntent;
+      return true;
+    }, { modelPinWrite: true });
+    Object.assign(ds.session, rows.get(ds.session.sessionId)!);
+    dashboardEventBus.publish({ type: 'session.update', body: { sessionId: ds.session.sessionId, patch: { modelPin: sessionModelPinView(ds) } } });
+    return;
+  }
+  delete ds.session.reasoningEffort;
+  if (ds.session.cliLaunchSnapshot) ds.session.cliLaunchSnapshot.reasoningEffort = null;
+  ds.session.qoderEffortIntent = nextIntent;
+  try { sessionStore.updateSession(ds.session); }
+  catch (error) {
+    ds.session.modelPin = beforePin;
+    ds.session.reasoningEffort = beforeEffort;
+    ds.session.qoderEffortIntent = beforeQoderIntent;
+    if (ds.session.cliLaunchSnapshot) ds.session.cliLaunchSnapshot.reasoningEffort = beforeSnapshot;
+    throw error;
+  }
+}
+
 function effortAuthorityAllowed(check: () => boolean): boolean {
   try { return check(); } catch { return false; }
 }
 
 function effortSelectionStamp(ds: DaemonSession): string {
-  return JSON.stringify([ds.session.modelPin, ds.session.reasoningEffort, currentEffortModel(ds)]);
+  return JSON.stringify([ds.session.modelPin, ds.session.reasoningEffort, ds.session.qoderEffortIntent, currentEffortModel(ds)]);
 }
 
 export function sessionUsesClaudeCode(ds: DaemonSession): boolean {
@@ -20577,13 +20659,26 @@ export function updateQoderEffort(
         if (typeof msg.observedModel === 'string' && msg.observedModel.trim()) ds.activeModel = msg.observedModel.trim();
         const observedEffort = msg.observedReasoningEffort;
         if (observedEffort !== undefined) ds.activeReasoningEffort = observedEffort ?? undefined;
-        if (msg.rollback === 'failed' && observedEffort === effort && isCodexReasoningEffort(observedEffort)) {
+        if (msg.rollback === 'failed' && observedEffort === effort) {
           // The native write committed but compensation failed. Preserve the
-          // actually observed user-requested value so restart cannot resurrect
-          // the older preference; a successful rollback takes the other branch.
-          try { persistEffortSelection(ds, observedEffort, selectedModel, actor); }
-          catch { return finish({ status: 'error' }); }
-          if (ds.initConfig) ds.initConfig.reasoningEffort = observedEffort;
+          // actually observed user-requested value (or clear any stale Codex
+          // override for Qoder-only levels) so restart cannot resurrect the
+          // older preference; a successful rollback takes the other branch.
+          if (isCodexReasoningEffort(observedEffort)) {
+            try { persistEffortSelection(ds, observedEffort, selectedModel, actor); }
+            catch { return finish({ status: 'error' }); }
+            if (ds.initConfig) {
+              ds.initConfig.reasoningEffort = observedEffort;
+              delete ds.initConfig.qoderReasoningEffort;
+            }
+          } else if (isQoderReasoningEffort(observedEffort)) {
+            try { persistQoderExtraEffortSelection(ds, observedEffort, selectedModel); }
+            catch { return finish({ status: 'error' }); }
+            if (ds.initConfig) {
+              delete ds.initConfig.reasoningEffort;
+              ds.initConfig.qoderReasoningEffort = observedEffort;
+            }
+          }
         }
         try { scheduleActiveRuntimePatch(ds); } catch { /* ignore */ }
       }
@@ -20591,7 +20686,19 @@ export function updateQoderEffort(
         if (isCodexReasoningEffort(effort)) {
           try { persistEffortSelection(ds, effort, selectedModel, actor); }
           catch { return finish({ status: 'error' }); }
-          if (ds.initConfig) ds.initConfig.reasoningEffort = effort;
+          if (ds.initConfig) {
+            ds.initConfig.reasoningEffort = effort;
+            delete ds.initConfig.qoderReasoningEffort;
+          }
+          if (msg.status === 'applied') ds.activeReasoningEffort = effort;
+          try { scheduleActiveRuntimePatch(ds); } catch { /* ignore */ }
+        } else if (isQoderReasoningEffort(effort)) {
+          try { persistQoderExtraEffortSelection(ds, effort, selectedModel); }
+          catch { return finish({ status: 'error' }); }
+          if (ds.initConfig) {
+            delete ds.initConfig.reasoningEffort;
+            ds.initConfig.qoderReasoningEffort = effort;
+          }
           if (msg.status === 'applied') ds.activeReasoningEffort = effort;
           try { scheduleActiveRuntimePatch(ds); } catch { /* ignore */ }
         }
@@ -20749,11 +20856,32 @@ export function updateQoderConfig(
             }
           }
         }
+        if ((patch.model !== undefined || patch.effort !== undefined) && ds.session.qoderEffortIntent) {
+          const beforeQoderIntent = ds.session.qoderEffortIntent;
+          delete ds.session.qoderEffortIntent;
+          try { sessionStore.updateSession(ds.session); }
+          catch {
+            ds.session.qoderEffortIntent = beforeQoderIntent;
+            return finish({ status: 'error' });
+          }
+        }
         if (msg.reasoningEffort === null) {
-          if (ds.initConfig) delete ds.initConfig.reasoningEffort;
+          if (ds.initConfig) {
+            delete ds.initConfig.reasoningEffort;
+            delete ds.initConfig.qoderReasoningEffort;
+          }
           if (msg.status === 'applied') ds.activeReasoningEffort = undefined;
         } else if (typeof msg.reasoningEffort === 'string' && isCodexReasoningEffort(msg.reasoningEffort)) {
-          if (ds.initConfig) ds.initConfig.reasoningEffort = msg.reasoningEffort;
+          if (ds.initConfig) {
+            ds.initConfig.reasoningEffort = msg.reasoningEffort;
+            delete ds.initConfig.qoderReasoningEffort;
+          }
+          if (msg.status === 'applied') ds.activeReasoningEffort = msg.reasoningEffort;
+        } else if (typeof msg.reasoningEffort === 'string' && isQoderReasoningEffort(msg.reasoningEffort)) {
+          if (ds.initConfig) {
+            delete ds.initConfig.reasoningEffort;
+            delete ds.initConfig.qoderReasoningEffort;
+          }
           if (msg.status === 'applied') ds.activeReasoningEffort = msg.reasoningEffort;
         }
         try { scheduleActiveRuntimePatch(ds); } catch { /* ignore */ }
