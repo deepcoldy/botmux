@@ -27,7 +27,7 @@ import { createCodexAppAdapter } from '../src/adapters/cli/codex-app.js';
 import { captureTitleBootstrap } from '../src/core/session-title.js';
 import { CODEX_APP_ACTIVE_WRITER_EXIT_CODE } from '../src/services/codex-app-runner-protocol.js';
 import { parseAskBody, registerAskForResponse } from '../src/core/ask-api.js';
-import { _resetForTest as resetAskBroker, setCardDispatcher, setCanTalkChecker, submitAsk, submitCustomReply } from '../src/core/ask-broker.js';
+import { _resetForTest as resetAskBroker, listPendingAsks, setCardDispatcher, setCanTalkChecker, submitAsk, submitCustomReply } from '../src/core/ask-broker.js';
 import { deliverCodexAsyncAnswer, codexAsyncAnswerSteerTarget, codexAsyncAnswerSteerable } from '../src/services/codex-async-user-input.js';
 import type { PendingAsk } from '../src/core/ask-types.js';
 import {
@@ -1487,6 +1487,93 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
         }
       } finally {
         await stopChild(harness.child); await control.close();
+        http.closeAllConnections(); await new Promise<void>(resolve => http.close(() => resolve()));
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  // The ask broker is process-global: these cases share it and must not overlap.
+  it.sequential.each(['allow', 'deny', 'wrong-answerer', 'timeout', 'refused', 'foreign', 'duplicate', 'cancelled', 'bypass', 'resume',
+    'file-allow', 'file-missing', 'file-changed'] as const)(
+    'binds a native permission to one human-approved operation when CLI bypass is disabled: %s', async outcome => {
+      resetAskBroker(); setCanTalkChecker((_app, _chat, by) => by === 'ou_owner');
+      const dir = mkdtempSync(join(tmpdir(), 'botmux-native-permission-'));
+      const fakeCodex = join(dir, 'fake-codex');
+      const logPath = join(dir, 'requests.jsonl');
+      copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex); chmodSync(fakeCodex, 0o755);
+      const control = new ControlCollector(dir); await control.listen();
+      const posts: any[] = [], cards: PendingAsk[] = [];
+      let routeError: unknown;
+      setCardDispatcher({ send: async ask => { cards.push(ask); return { messageId: 'om_permission' }; } });
+      const http = createHttpServer((req, res) => {
+        let raw = ''; req.on('data', data => { raw += data; });
+        req.on('end', () => { void (async () => {
+          if (!raw) { res.writeHead(400).end(); return; }
+          const body = JSON.parse(raw);
+          posts.push(body);
+          const input = parseAskBody(body);
+          if ('error' in input) throw new Error(input.error);
+          if (outcome === 'refused') { res.writeHead(403).end(); return; }
+          const result = await registerAskForResponse({ ...input,
+            timeoutMs: outcome === 'timeout' ? 1000 : input.timeoutMs, backendSurvivesRestart: false }, res);
+          if (!res.destroyed) res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(result));
+        })().catch(error => { routeError = error; res.writeHead(500).end(); }); });
+      });
+      await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
+      const port = (http.address() as { port: number }).port;
+      writeFileSync(join(dir, '.botmux-origin-capability.json'), JSON.stringify({ sessionId: SESSION_ID,
+        capability: 'a'.repeat(64), turnId: 'om_permission_input', dispatchAttempt: 1, ipcPort: port }), { mode: 0o600 });
+      const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', `permission-${outcome}`, control.bootstrap.path, {
+        extraArgs: outcome === 'bypass' ? [] : ['--disable-cli-bypass'],
+        ...(outcome === 'resume' ? { threadId: 'thread-previous' } : {}),
+        env: { BOTMUX_SEND_RELAY: dir, BOTMUX_ORIGIN_CHANNEL_ID: '', SESSION_DATA_DIR: dir,
+          BOTMUX_LARK_APP_ID: 'app-test', BOTMUX_CHAT_ID: 'oc_test', BOTMUX_ROOT_MESSAGE_ID: 'om_test', BOTMUX_WORKFLOW: '0' },
+      });
+      const replies = () => readRequests(logPath).filter(r => r.id === 9301 && r.result !== undefined);
+      try {
+        await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
+        const policy = outcome === 'bypass' ? 'never' : 'on-request';
+        expect(readRequests(logPath).find(r => r.method === (outcome === 'resume' ? 'thread/resume' : 'thread/start'))
+          ?.params.approvalPolicy).toBe(policy);
+        harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput('Run one operation', undefined, 'om_permission_input')}\r`);
+        await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+        // turn/start's policy overrides the thread's, so it must not re-open the bypass.
+        expect(readRequests(logPath).find(r => r.method === 'turn/start')?.params.approvalPolicy).toBe(policy);
+        if (!['refused', 'foreign', 'bypass', 'file-missing'].includes(outcome)) {
+          await waitFor(harness, () => cards.length === 1);
+          expect(posts[0]).toMatchObject({ originKind: 'native-permission', originTurnId: 'om_permission_input', timeoutMs: 600_000,
+            questions: [{ allowCustom: false, options: [{ key: 'allow' }, { key: 'deny' }] }] });
+          expect(posts[0]).not.toHaveProperty('answererOpenId');
+          expect(replies()).toEqual([]);
+          if (outcome === 'cancelled') {
+            await waitFor(harness, () => listPendingAsks().length === 0);
+            expect(submitAsk({ askId: cards[0].askId, nonce: cards[0].nonce,
+              by: 'ou_owner', selections: [['allow']] })).not.toBe('accepted');
+          } else if (outcome !== 'timeout') {
+            if (outcome.startsWith('file')) {
+              expect(cards[0].questions[0].prompt).toContain('-old\\n+new');
+              if (outcome === 'file-changed') await new Promise(resolve => setTimeout(resolve, 200));
+            }
+            if (outcome === 'wrong-answerer') expect(submitAsk({ askId: cards[0].askId, nonce: cards[0].nonce,
+              by: 'ou_other', selections: [['allow']] })).toBe('unauthorized');
+            expect(submitAsk({ askId: cards[0].askId, nonce: cards[0].nonce, by: 'ou_owner',
+              selections: [[outcome === 'deny' || outcome === 'wrong-answerer' ? 'deny' : 'allow']] })).toBe('accepted');
+          }
+        }
+        if (outcome === 'cancelled') {
+          await new Promise(resolve => setTimeout(resolve, 200));
+          expect(replies()).toEqual([]);
+        } else {
+          await waitFor(harness, () => control.finals.length > 0);
+          expect(replies()).toHaveLength(1);
+          expect(replies()[0].result).toEqual({ decision: outcome === 'bypass' ? 'acceptForSession'
+            : ['allow', 'duplicate', 'resume', 'file-allow'].includes(outcome) ? 'accept' : 'decline' });
+        }
+        expect(posts).toHaveLength(['bypass', 'foreign', 'file-missing'].includes(outcome) ? 0 : 1);
+        expect(routeError).toBeUndefined();
+      } finally {
+        await stopChild(harness.child); await control.close(); resetAskBroker();
         http.closeAllConnections(); await new Promise<void>(resolve => http.close(() => resolve()));
         rmSync(dir, { recursive: true, force: true });
       }

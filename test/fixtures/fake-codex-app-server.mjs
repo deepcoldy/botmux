@@ -181,6 +181,31 @@ function completeTurn(request) {
       params: { threadId, turnId, tool: 'forbidden-test-tool' },
     });
   }
+  if (behavior.startsWith('permission-')) {
+    // A real approval follows model output; never let it share the turn/start response's chunk.
+    setTimeout(() => {
+      pendingUserInput = { threadId, turnId, requestId: 9300 + turnAttempt };
+      const params = { threadId: behavior === 'permission-foreign' ? 'other-thread' : threadId,
+        turnId, itemId: 'tool-permission', command: 'echo approved-once', cwd: process.cwd() };
+      const fileChange = behavior.startsWith('permission-file');
+      if (fileChange && behavior !== 'permission-file-missing') {
+        notify('item/started', { threadId, turnId, item: { id: params.itemId, type: 'fileChange', status: 'inProgress',
+          changes: [{ path: '/tmp/native-permission.txt', kind: { type: 'update' }, diff: '-old\n+new' }] } });
+      }
+      write({ id: pendingUserInput.requestId,
+        method: fileChange ? 'item/fileChange/requestApproval' : 'item/commandExecution/requestApproval', params });
+      if (behavior === 'permission-duplicate') write({ id: pendingUserInput.requestId,
+        method: 'item/commandExecution/requestApproval', params });
+      if (behavior === 'permission-cancelled') setTimeout(() => {
+        notify('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } }); pendingUserInput = undefined;
+      }, 200);
+      if (behavior === 'permission-file-changed') setTimeout(() => {
+        notify('item/started', { threadId, turnId, item: { id: params.itemId, type: 'fileChange', status: 'inProgress',
+          changes: [{ path: '/tmp/other.txt', kind: { type: 'update' }, diff: '-old\n+other' }] } });
+      }, 100);
+    }, 50);
+    return;
+  }
   if (behavior.startsWith('user-input')) {
     pendingUserInput = { threadId, turnId, requestId: behavior === 'user-input-string' ? 'native-question-1' : 9200 + turnAttempt };
     const questions = [
@@ -495,7 +520,7 @@ function emitTurnCompletion(threadId, turnId, outputSchema) {
 function handle(request) {
   if (logPath) appendFileSync(logPath, JSON.stringify(request) + '\n');
   if (request.result !== undefined || request.error !== undefined) {
-    if (behavior.startsWith('user-input') && pendingUserInput && request.id === pendingUserInput.requestId) {
+    if ((behavior.startsWith('user-input') || behavior.startsWith('permission-')) && pendingUserInput && request.id === pendingUserInput.requestId) {
       const { threadId, turnId } = pendingUserInput;
       pendingUserInput = undefined;
       notify('item/completed', { threadId, turnId, item: {

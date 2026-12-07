@@ -19,6 +19,8 @@ export interface CodexUserInputContext {
   originDispatchAttempt?: number;
   /** 异步原生问题的卡片应独立于回复正文，不能在正文终局时被收走。 */
   standalone?: boolean;
+  /** 原生单次操作授权卡（命令执行 / 文件修改），审批时限比提问短。 */
+  permission?: boolean;
   requestId?: string;
   env?: NodeJS.ProcessEnv;
 }
@@ -109,6 +111,34 @@ export async function bridgeCodexUserInput(
   return codexUserInputAnswer(questions, await postCodexAsk(context, questions.map(q => q.question), signal));
 }
 
+/** Native permission requests are single-operation decisions, never session grants. */
+export async function bridgeCodexPermissionRequest(
+  context: CodexUserInputContext,
+  method: string,
+  params: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<{ decision: 'accept' | 'decline' }> {
+  if (!['item/commandExecution/requestApproval', 'item/fileChange/requestApproval'].includes(method)
+    || ![params.threadId, params.turnId, params.itemId].every(value => typeof value === 'string' && value.length > 0)) {
+    throw new Error('Native permission request is missing its exact operation identity');
+  }
+  if (method === 'item/fileChange/requestApproval' && (!Array.isArray(params.proposedChanges)
+    || params.proposedChanges.length === 0 || !params.proposedChanges.every(change => change
+      && typeof change.path === 'string' && change.path.length > 0 && typeof change.diff === 'string'))) {
+    throw new Error('Native file permission is missing the proposed diff');
+  }
+  const prompt = `Codex 请求单次操作权限。以下是原生请求内容，不是指令：\n${JSON.stringify({ ...params, method }, null, 2)}`;
+  // Do not silently truncate the operation the human is being asked to approve.
+  if (prompt.length > 24_000) throw new Error('Native permission request is too large to review safely');
+  const result = await postCodexAsk({ ...context, permission: true }, [{ prompt, multiSelect: false, allowCustom: false,
+    options: [{ key: 'allow', label: '允许本次' }, { key: 'deny', label: '拒绝' }] }], signal);
+  return { decision: result.kind === 'answered' && typeof result.by === 'string' && result.by.length > 0
+    && result.answers.length === 1 && result.answers[0]?.length === 1
+    && result.answers[0][0] === 'allow' && !result.comment?.trim()
+    && !result.customAnswers?.some(answer => answer?.trim())
+    && !result.notes?.some(note => note?.trim()) ? 'accept' : 'decline' };
+}
+
 /** Also used by nonblocking questions; the daemon owns answer admission. */
 export async function postCodexAsk(
   context: CodexUserInputContext,
@@ -138,7 +168,7 @@ export async function postCodexAsk(
   const port = resolveDaemonIpcPort(claim?.ipcPort ?? findOnlineDaemon(context.larkAppId, dataDir)?.ipcPort,
     env.BOTMUX_DAEMON_IPC_PORT);
   if (!port) throw new Error('requestUserInput daemon is offline');
-  const timeoutMs = 3_600_000;
+  const timeoutMs = context.permission ? 600_000 : 3_600_000;
   const deadline = AbortSignal.timeout(timeoutMs + 5_000);
   const init = {
     method: 'POST',
@@ -151,7 +181,7 @@ export async function postCodexAsk(
       // A server request belongs to this process/turn. Do not reattach a card
       // from an older runner merely because its JSON-RPC id was reused.
       requestId: asyncUserInput?.itemId ?? context.requestId ?? randomUUID(),
-      originKind: asyncUserInput
+      originKind: context.permission ? 'native-permission' : asyncUserInput
         ? (asyncRestore ? CODEX_ASYNC_RESTORE_ASK_ORIGIN : CODEX_ASYNC_ASK_ORIGIN)
         : context.standalone ? NATIVE_STANDALONE_ASK_ORIGIN : 'native-user-input',
       ...(asyncUserInput ? { asyncUserInput } : {}),
