@@ -306,12 +306,14 @@ export interface InviteCountReadback {
 }
 
 /**
- * Certainty of a count shortfall. `definite` = the pre-write member snapshot was
- * reliable, so the counted targets were not known-already members and the flat
- * delta is a real deficit. `uncertain` = discovery was degraded/ambiguous: the
- * flat count may be an idempotent no-op for a bot already in the chat (or a
- * lost-ACK join), so the discrepancy is reported for human verification rather
- * than as a confirmed missing bot.
+ * Certainty of a count shortfall. `definite` = the pre-write membership
+ * evidence was complete AND the shortfall targets had unique name keys, so the
+ * flat delta is a real deficit. `uncertain` = discovery was degraded (snapshot
+ * unreliable/read failed) OR the name key is shared (duplicate live rows under
+ * distinct open_ids, shared roster/invoked names): a flat count may be an
+ * idempotent no-op for a bot already in the chat (or a lost-ACK join), so the
+ * discrepancy is reported for human verification rather than as a confirmed
+ * missing bot.
  */
 export type InviteCountCertainty = 'definite' | 'uncertain';
 export type InviteCountVerdict = InviteCountReadback & { certainty: InviteCountCertainty };
@@ -451,11 +453,41 @@ export async function runLocalInvite(
   // unit seams that only script counts).
   let nameAlready = new Set<string>();
   let preSnapshotReliable = true;
+  // Even a RELIABLE snapshot cannot uniquely attribute a shared display name:
+  // when the live rows carry duplicate names (distinct observer open_ids) or the
+  // name is shared among invoked/roster apps, a target that stays in `toAdd`
+  // under that key may be an already-present bot behind one of the rows (its
+  // add is an idempotent no-op ACK and the count stays flat). A shortfall in
+  // that shape is `uncertain`, not a confirmed deficit.
+  let identityAmbiguous = false;
   if (deps.readExistingMembers) {
     try {
       const snap = await deps.readExistingMembers(proxyAppId, chatId);
       preSnapshotReliable = snap.reliable;
-      if (snap.reliable) nameAlready = findNameAlreadyPresent(input.targets, snap.rows, input.ambiguousNames);
+      if (snap.reliable) {
+        nameAlready = findNameAlreadyPresent(input.targets, snap.rows, input.ambiguousNames);
+        const memberNameCounts = new Map<string, number>();
+        for (const m of snap.rows) {
+          const n = (m.displayName ?? '').trim();
+          if (n) memberNameCounts.set(n, (memberNameCounts.get(n) ?? 0) + 1);
+        }
+        const targetNameCounts = new Map<string, number>();
+        for (const t of input.targets) {
+          const n = t.botName.trim();
+          if (n) targetNameCounts.set(n, (targetNameCounts.get(n) ?? 0) + 1);
+        }
+        for (const t of input.targets) {
+          if (t.larkAppId === proxyAppId || present.has(t.larkAppId) || nameAlready.has(t.larkAppId)) continue;
+          const n = t.botName.trim();
+          if (!n) continue;
+          if ((memberNameCounts.get(n) ?? 0) > 1
+            || (targetNameCounts.get(n) ?? 0) > 1
+            || input.ambiguousNames?.has(n)) {
+            identityAmbiguous = true;
+            break;
+          }
+        }
+      }
     } catch (err) {
       preSnapshotReliable = false;
       deps.warn?.(`读取群成员快照失败，远端 bot 的幂等跳过降级：${err instanceof Error ? err.message : String(err)}`);
@@ -520,7 +552,7 @@ export async function runLocalInvite(
   if (deps.readBackBotCount && toAdd.length > 0) {
     const delay = deps.readBackDelay
       ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
-    const certainty: InviteCountCertainty = preSnapshotReliable ? 'definite' : 'uncertain';
+    const certainty: InviteCountCertainty = (preSnapshotReliable && !identityAmbiguous) ? 'definite' : 'uncertain';
     const ackedNewCount = toAdd.filter(t => results.get(t.larkAppId)?.ok).length;
     let afterCount: number | undefined;
     try {
@@ -565,7 +597,7 @@ export async function runLocalInvite(
     }
     if (readback?.shortfall) {
       if (certainty === 'uncertain') {
-        deps.warn?.(`写后 bot 计数未按受理数增长（预期新增 ${readback.expectedDelta}，实际增加 ${readback.actualDelta}，${readback.beforeCount}→${readback.afterCount}），但写前成员快照不可靠：这可能是已在群内 bot 的幂等 no-op，也可能是 bot 未真正入群；按不确定处理，请用 botmux bots list 核对。`);
+        deps.warn?.(`写后 bot 计数未按受理数增长（预期新增 ${readback.expectedDelta}，实际增加 ${readback.actualDelta}，${readback.beforeCount}→${readback.afterCount}），但写前成员证据不足以唯一归属（快照不可靠，或存在同名多行 / 共享名）：这可能是已在群内 bot 的幂等 no-op，也可能是 bot 未真正入群；按不确定处理，请用 botmux bots list 核对。`);
       } else {
         deps.warn?.(`写后 bot 计数回读：预期新增 ${readback.expectedDelta} 个，实际计数增加 ${readback.actualDelta}（${readback.beforeCount}→${readback.afterCount}）；可能有 bot 未真正入群或存在可见延迟，请用 botmux bots list 核对。`);
       }

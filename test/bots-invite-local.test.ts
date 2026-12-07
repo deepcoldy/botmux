@@ -688,6 +688,45 @@ describe('runLocalInvite R10 count verification + conservative pre-skip', () => 
     expect(localInviteJsonStatus(r).countReadback).toMatchObject({ certainty: 'uncertain', shortfall: 1 });
   });
 
+  it('marks a flat-count shortfall uncertain when a RELIABLE snapshot has duplicate same-name rows (R13 P2-B nuance)', async () => {
+    // The snapshot API succeeded (reliable:true) but two distinct observer
+    // open_ids share the name Nova; the R11 uniqueness gate vetoes the name
+    // skip, so the target is written. If it was already present behind one of
+    // the rows, the add is a no-op ACK and the count stays flat. The shortfall
+    // must be `uncertain` (identity not uniquely attributable), not definite.
+    const warn = vi.fn();
+    const readExistingMembers = vi.fn(async () => ({
+      rows: [{ displayName: 'Nova' }, { displayName: 'Nova' }],
+      reliable: true,
+    }));
+    const counts = scriptedCounts([3, 3, 3]);
+    const r = await runLocalInvite(
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [{ larkAppId: 'cli_remote', botName: 'Nova', source: 'federation:x' }] },
+      deps({ readExistingMembers, readBackBotCount: counts, readBackDelay: vi.fn(async () => {}), warn }),
+    );
+    if (!('added' in r)) throw new Error('unexpected refusal');
+    expect(r.ok).toBe(false);
+    expect(r.readback).toMatchObject({ shortfall: 1, certainty: 'uncertain' });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('同名多行'));
+    expect(localInviteJsonStatus(r).countReadback).toMatchObject({ certainty: 'uncertain' });
+  });
+
+  it('keeps certainty definite when a reliable snapshot has a unique absent name and a flat count', async () => {
+    // Control: reliable snapshot, one unrelated row with a different name,
+    // target name has zero matching rows → the flat count is a definite deficit.
+    const readExistingMembers = vi.fn(async () => ({
+      rows: [{ displayName: 'SomeOtherBot' }],
+      reliable: true,
+    }));
+    const counts = scriptedCounts([3, 3, 3]);
+    const r = await runLocalInvite(
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_missing', 'Missing')] },
+      deps({ readExistingMembers, readBackBotCount: counts, readBackDelay: vi.fn(async () => {}) }),
+    );
+    if (!('added' in r)) throw new Error('unexpected refusal');
+    expect(r.readback).toMatchObject({ shortfall: 1, certainty: 'definite' });
+  });
+
   it('treats count corroboration as aggregate-only evidence (R12 P2-A masking boundary)', async () => {
     // A=cli_a ACK-ok but actually absent; an unrelated bot C joins in the same
     // window so bot_count moves 3→4 and the delta covers the single ACK. The
