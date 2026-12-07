@@ -134,6 +134,11 @@ import {
   botHomePath,
   shouldRedirectCliData,
   buildCliExecutableReadCarveOuts,
+  assertAtomcodeReadIsolationLayout,
+  resolveAtomcodeSpawnIsolationRoots,
+  filterLinuxBwrapMaskPaths,
+  filterUserAllowPathsUnderSealRoots,
+  resolvePathThroughSymlinksOrNearest,
   assertQoderReadIsolationLayout,
   qoderReadIsolationRedirectSupported,
   resolveQoderSpawnIsolationRoots,
@@ -159,7 +164,7 @@ import {
   wrapperSandboxExitHint,
   type SandboxWrapperLaunch,
 } from './core/sandbox-wrapper-launch.js';
-import { buildFsPolicy, cleanPosixAbsPath, compileToSeatbelt, existingHostBytedcliNativeReadOnlyPaths, hostBytedcliCredentialPaths, hostBytedcliNativeCarvesForDenyPaths, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, larkCliChildDataRoot, FsPolicyConfigError, type HostBytedcliMaskOptions } from './adapters/cli/fs-policy.js';
+import { buildFsPolicy, accessForPath, cleanPosixAbsPath, compileToSeatbelt, existingHostBytedcliNativeReadOnlyPaths, hostBytedcliCredentialPaths, hostBytedcliNativeCarvesForDenyPaths, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, larkCliChildDataRoot, FsPolicyConfigError, type HostBytedcliMaskOptions } from './adapters/cli/fs-policy.js';
 import { botmuxInstallRootMaskPaths } from './adapters/cli/install-root-masks.js';
 import { plausibleConfiguredBotmuxHome } from './core/skills/snapshot.js';
 import { skillStoreDir } from './core/skills/registry-paths.js';
@@ -44118,15 +44123,45 @@ async function spawnCliBody(
         ...botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy),
       });
       const botsRoot = ownBotHome ? canonicalPathNearest(dirname(ownBotHome)) : undefined;
-      const canonicalCandidate = canonicalPathNearest(candidateSource);
+      // Dangling-aware resolution: a planted `~/.atomcode -> <botsRoot>/<other-bot>/atomcode`
+      // symlink must be seen as INSIDE the managed bots root even when its target does not
+      // exist yet — canonicalPathNearest walks the missing leaf and returns the alias,
+      // missing the link target entirely (R3 P1 cross-bot credential copy).
+      const canonicalCandidate = resolvePathThroughSymlinksOrNearest(candidateSource, 'AtomCode provisioning source')
+        ?? canonicalPathNearest(candidateSource);
       const insideBotsRoot = botsRoot !== undefined && (
         canonicalCandidate === botsRoot || canonicalCandidate.startsWith(`${botsRoot}/`)
       );
       if (insideBotsRoot) {
+        const fallback = join(homedir(), '.atomcode');
+        const canonicalFallback = resolvePathThroughSymlinksOrNearest(fallback, 'AtomCode provisioning fallback')
+          ?? canonicalPathNearest(fallback);
+        if (botsRoot !== undefined && (canonicalFallback === botsRoot || canonicalFallback.startsWith(`${botsRoot}/`))) {
+          throw new Error('[read-isolation] refusing AtomCode provisioning: host ~/.atomcode resolves inside managed bots root');
+        }
         log(`[atomcode-home] WARN refusing to seed from agent-writable bot home ${candidateSource}; falling back to ~/.atomcode`);
-        atomcodeHostSourceDir = join(homedir(), '.atomcode');
+        atomcodeHostSourceDir = fallback;
       } else {
         atomcodeHostSourceDir = candidateSource;
+      }
+      const layoutWorkingDir = cfg.workingDir === '~'
+        ? homedir()
+        : cfg.workingDir.startsWith('~/')
+          ? join(homedir(), cfg.workingDir.slice(2))
+          : cfg.workingDir;
+      const expectedIsolatedAtomcode = join(isolationBotHome, 'atomcode');
+      assertAtomcodeReadIsolationLayout({
+        hostAtomcodeDir: atomcodeHostSourceDir,
+        workingDir: layoutWorkingDir,
+        isolatedAtomcodeDir: expectedIsolatedAtomcode,
+      });
+      const defaultHostAtomcode = join(homedir(), '.atomcode');
+      if (defaultHostAtomcode !== atomcodeHostSourceDir) {
+        assertAtomcodeReadIsolationLayout({
+          hostAtomcodeDir: defaultHostAtomcode,
+          workingDir: layoutWorkingDir,
+          isolatedAtomcodeDir: expectedIsolatedAtomcode,
+        });
       }
     }
     // Captured before the redirect below: with a config profile the adapter's
@@ -47070,6 +47105,14 @@ async function spawnCliBody(
     // resolvers (e.g. CodeM's per-call shell probe) or a version-manager switch
     // between the two calls (grant A / links B → ENOENT).
     const adapterExtraExecPaths = cliAdapter.sandboxExtraExecPaths?.() ?? [];
+    const atomcodeIsolationPlan = isolatedAtomcodeHome && isolationBotHome
+      ? resolveAtomcodeSpawnIsolationRoots({
+          botHome: isolationBotHome,
+          hostAtomcodeDir: atomcodeHostSourceDir ?? join(lexicalHome, '.atomcode'),
+          defaultHostAtomcodeDir: join(lexicalHome, '.atomcode'),
+          workingDir: expandTildeLexical(cfg.workingDir),
+        })
+      : null;
     const qoderIsolationPlan = isolatedQoderHome && isolationBotHome
       ? resolveQoderSpawnIsolationRoots({
           botHome: isolationBotHome,
@@ -47078,15 +47121,36 @@ async function spawnCliBody(
           rawQoderBin: adapterExtraExecPaths[0] ?? cliAdapter.versionCommand?.()?.bin,
         })
       : null;
+    // Mandatory AtomCode host-root seals are ceilings over USER sandboxPaths
+    // grants: a deeper explicit readWrite/readOnly entry inside a sealed host
+    // root (the exact auth.toml, a sessions/ subtree, …) must not pierce the
+    // root deny through a nested bind (policy rules resolve deepest-prefix
+    // wins). Ancestor grants stay — the deeper seal deny still wins for the
+    // sealed root itself. Dropped entries are logged so the suppression is
+    // diagnosable rather than silent.
+    const atomcodeSealRoots = atomcodeIsolationPlan?.denyPaths ?? [];
+    const filterUserAllowsAgainstAtomcodeSeal = (paths: string[], tier: 'readWrite' | 'readOnly'): string[] => {
+      const kept = filterUserAllowPathsUnderSealRoots(paths, atomcodeSealRoots);
+      for (const dropped of paths.filter(p => !kept.includes(p))) {
+        log(`[sandbox] sandboxPaths ${tier} entry inside mandatory AtomCode host-root deny root ignored: ${dropped}`);
+      }
+      return kept;
+    };
+    userPaths.readWrite = filterUserAllowsAgainstAtomcodeSeal(userPaths.readWrite, 'readWrite');
+    userPaths.readOnly = filterUserAllowsAgainstAtomcodeSeal(userPaths.readOnly, 'readOnly');
     const execDirs = [cliAdapter.resolvedBin, process.execPath, ...adapterExtraExecPaths]
       .filter((p): p is string => typeof p === 'string' && !!p)
       .map(p => dirname(canonical(p)))
       .filter(dir => {
-        // Under Qoder read isolation, host ~/.qoder (and any symlinked alias) is masked;
-        // only the verified ~/.qoder/bin carve-out (added via qoderIsolationPlan below) may pierce it.
-        const deniedQoderRoots = qoderIsolationPlan?.denyPaths;
-        if (!deniedQoderRoots?.length) return true;
-        return !deniedQoderRoots.some(root => dir === root || dir.startsWith(`${root}/`));
+        // Under Qoder / AtomCode read isolation, host ~/.qoder and host ~/.atomcode
+        // (and any custom/symlinked alias) are masked; for Qoder only the verified
+        // ~/.qoder/bin carve-out (added via qoderIsolationPlan below) may pierce it.
+        const deniedHostCliRoots = [
+          ...(qoderIsolationPlan?.denyPaths ?? []),
+          ...(atomcodeIsolationPlan?.denyPaths ?? []),
+        ];
+        if (!deniedHostCliRoots.length) return true;
+        return !deniedHostCliRoots.some(root => dir === root || dir.startsWith(`${root}/`));
       });
     const execCarve = [
       ...buildCliExecutableReadCarveOuts({
@@ -47193,6 +47257,7 @@ async function spawnCliBody(
           atomcodeHostSourceDir ? canonical(atomcodeHostSourceDir) : undefined,
           `${lexicalHome}/.atomcode`,
           `${sandboxHome}/.atomcode`,
+          ...(atomcodeIsolationPlan?.denyPaths ?? []),
           isolatedAtomcodeHome,
         ].filter((r): r is string => !!r)
       : [];
@@ -47255,6 +47320,21 @@ async function spawnCliBody(
     // the child can't see them.
     if (process.platform === 'linux') {
       mandatoryDenyPaths.push(join(canonical(dataDir), 'sandboxes', cfg.sessionId));
+    }
+    if (atomcodeIsolationPlan?.denyPaths.length) {
+      // Mask host ~/.atomcode (and any custom host ATOMCODE_HOME / symlink alias)
+      // under both Linux bwrap and macOS Seatbelt so host auth.toml (including
+      // refresh_token), sessions/, mcp.json, and logs/ stay invisible even when
+      // workingDir covers $HOME or sandboxPaths grants a parent of ATOMCODE_HOME.
+      // On Linux a deny leaf that is itself a symlink cannot take a bind mask
+      // (bwrap resolves the link while creating the mountpoint and fails ENOENT
+      // when the target is not a mountpoint in the fresh root); the canonical
+      // target deny seals the content, so symlink-alias entries are excluded
+      // from the bwrap mount set only. macOS keeps the full string-rule set.
+      const atomcodeDenyMountPaths = process.platform === 'linux'
+        ? filterLinuxBwrapMaskPaths(atomcodeIsolationPlan.denyPaths)
+        : atomcodeIsolationPlan.denyPaths;
+      mandatoryDenyPaths.push(...atomcodeDenyMountPaths);
     }
     if (qoderIsolationPlan?.denyPaths.length) {
       // Mask host ~/.qoder (and its symlink path if ~/.qoder is itself a symlink)
@@ -47682,6 +47762,30 @@ async function spawnCliBody(
       if (r.access === 'deny') return true;
       try { return existsSync(r.path); } catch { return false; }
     });
+    // R3 alias-integrity gate (Linux): a deny leaf that is itself a symlink
+    // cannot be covered by a bwrap bind (the mount follows the link), so the
+    // bwrap mount set omits that alias. When the alias's PARENT is exposed
+    // readWrite (the common `workingDir=$HOME` + dotfiles-symlink layout),
+    // the sandboxed process can unlink/replace the HOST symlink through the
+    // rw parent bind — the canonical target staying sealed does not preserve
+    // the host entry. A readOnly or absent parent cannot be unlinked through
+    // the sandbox. Fail closed with an actionable error instead of silently
+    // losing the host alias; macOS Seatbelt denies the alias path directly.
+    if (process.platform === 'linux' && atomcodeIsolationPlan?.denyPaths.length) {
+      for (const aliasPath of atomcodeIsolationPlan.denyPaths) {
+        let aliasIsSymlink = false;
+        try { aliasIsSymlink = lstatSync(aliasPath).isSymbolicLink(); } catch { continue; }
+        if (!aliasIsSymlink) continue;
+        const parentAccess = accessForPath(policy.rules, dirname(aliasPath)).access;
+        if (parentAccess === 'readWrite') {
+          throw new Error(
+            `[read-isolation] refusing AtomCode session ${cfg.sessionId}: host AtomCode root ${aliasPath} is a symlink alias inside a writable sandbox tree; `
+            + 'Linux bwrap cannot mask the alias itself, so the sandbox could delete or replace the host symlink. '
+            + 'Point ATOMCODE_HOME at a real directory, or move the symlink outside the writable working directory, then retry.',
+          );
+        }
+      }
+    }
     // The wrapper runs inside this policy. Name what it cannot reach instead
     // of letting the pane die with a bare ENOENT. Only for a fresh launch: a
     // warm reattach keeps the live pane as it is (it may predate wrappers
