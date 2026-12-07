@@ -30,7 +30,7 @@ Notes:
   session to a new or existing Lark chat, then sends and publishes a summary of
   prior context.`;
 
-const SUMMARY_PROMPT = [
+export const SUMMARY_PROMPT = [
   '请总结这个 headless session 到目前为止的上下文。',
   '',
   '请包含:',
@@ -188,7 +188,7 @@ function parseSessionArgs(args: readonly string[]): SessionParsedCommand {
       return { ok: false, error: 'session start currently requires --headless' };
     }
     const promptFile = one(rest, '--prompt-file')?.trim();
-    const prompt = one(rest, '--prompt') ?? stdinText();
+    const prompt = one(rest, '--prompt') ?? (promptFile ? '' : stdinText());
     if (!promptFile && !prompt.trim()) {
       return { ok: false, error: 'pass --prompt-file, --prompt, or stdin' };
     }
@@ -322,6 +322,25 @@ function compactStartOutput(raw: any): Record<string, unknown> {
   };
 }
 
+/** Outcome of the `session start` → `headless run --wait --json` hand-off.
+ *  That command exits 1 but still prints its JSON when the wait times out or
+ *  the turn fails; those keep the compact shape. Anything else non-zero (no
+ *  wait result, e.g. a rejected submission) is passed through unchanged. */
+export function sessionStartOutcome(result: { status: number; stdout: string }):
+  | { kind: 'compact'; code: number; raw: any; output: Record<string, unknown> }
+  | { kind: 'passthrough'; code: number }
+  | { kind: 'invalid'; error: string } {
+  let raw: any;
+  try { raw = parseJson(result.stdout); } catch (error) {
+    return result.status !== 0
+      ? { kind: 'passthrough', code: result.status }
+      : { kind: 'invalid', error: (error as Error).message };
+  }
+  if (result.status !== 0 && raw?.result === undefined) return { kind: 'passthrough', code: result.status };
+  const output = compactStartOutput(raw);
+  return { kind: 'compact', code: result.status !== 0 ? result.status : raw?.ok === true ? 0 : 1, raw, output };
+}
+
 export function parseSessionCommandForTest(args: readonly string[]): SessionParsedCommand {
   return parseSessionArgs(args);
 }
@@ -341,10 +360,11 @@ export async function cmdSession(args: readonly string[]): Promise<number> {
   dataDir();
 
   if (parsed.kind === 'passthrough') {
-    const result = runBotmux(['headless', parsed.headlessSubcommand, ...parsed.args]);
-    if (result.stdout) process.stdout.write(result.stdout);
-    if (result.stderr) process.stderr.write(result.stderr);
-    return result.status;
+    const resolved = resolveCliSpawn(cliScriptPath(), ['headless', parsed.headlessSubcommand, ...parsed.args]);
+    // Transparent aliases can emit more than spawnSync's captured-output limit.
+    const result = spawnSync(resolved.command, resolved.args, { stdio: ['ignore', 'inherit', 'inherit'] });
+    if (result.error) process.stderr.write(`${result.error.message}\n`);
+    return result.status ?? 1;
   }
 
   if (parsed.kind === 'start') {
@@ -358,27 +378,33 @@ export async function cmdSession(args: readonly string[]): Promise<number> {
     if (parsed.promptFile) headlessArgs.push('--prompt-file', parsed.promptFile);
     else if (parsed.prompt) headlessArgs.push('--prompt', parsed.prompt);
     const result = runBotmux(headlessArgs);
-    if (result.status !== 0) {
-      if (result.stderr) process.stderr.write(result.stderr);
+    if (result.status !== 0 && result.stderr) process.stderr.write(result.stderr);
+    const outcome = sessionStartOutcome(result);
+    if (outcome.kind === 'invalid') return fail(`headless run did not return JSON: ${outcome.error}`, parsed.json);
+    if (outcome.kind === 'passthrough') {
       if (result.stdout) process.stdout.write(result.stdout);
-      return result.status;
+      return outcome.code;
     }
-    let raw: any;
-    try { raw = parseJson(result.stdout); } catch (error) {
-      return fail(`headless run did not return JSON: ${(error as Error).message}`, parsed.json);
-    }
-    const output = compactStartOutput(raw);
-    if (parsed.json) printJson(output);
+    if (parsed.json) printJson(outcome.output);
     else {
-      process.stdout.write(`${output.sessionId ?? ''}\n`);
-      const content = raw?.result?.output?.content;
+      process.stdout.write(`${outcome.output.sessionId ?? ''}\n`);
+      const content = outcome.raw?.result?.output?.content;
       if (typeof content === 'string' && content) process.stdout.write(`${content}\n`);
     }
-    return raw?.ok === true ? 0 : 1;
+    return outcome.code;
   }
 
   const record = sessionRecord(parsed.session);
   if (!record) return fail(`headless session not found: ${parsed.session}`, parsed.json);
+
+  // Validate local input before creating a chat or binding the session.
+  let prompt: string;
+  try {
+    prompt = summaryPrompt(parsed);
+  } catch (error) {
+    return fail(`cannot read summary prompt file: ${error instanceof Error ? error.message : String(error)}`, parsed.json, 2);
+  }
+  if (!prompt.trim()) return fail('summary prompt is empty', parsed.json, 2);
 
   let chatId = parsed.chatId;
   let createGroup: Record<string, unknown> | undefined;
@@ -430,7 +456,7 @@ export async function cmdSession(args: readonly string[]): Promise<number> {
     '--session',
     parsed.session,
     '--prompt',
-    summaryPrompt(parsed),
+    prompt,
     '--wait',
     '--json',
   ];

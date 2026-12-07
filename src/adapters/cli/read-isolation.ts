@@ -22,7 +22,7 @@
 
 import { createHash } from 'node:crypto';
 import { openSync, closeSync, ftruncateSync, writeSync, fsyncSync, fchmodSync, readFileSync, unlinkSync, existsSync, mkdirSync, realpathSync, constants as fsConstants } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { withFileLockSync } from '../../utils/file-lock.js';
 import type { SessionProbe } from '../backend/types.js';
 import {
@@ -30,6 +30,13 @@ import {
   DEVICE_CREDENTIAL_FILE,
   DEVICE_ENROLLMENT_JOURNAL_FILE,
 } from '../../platform/device-paths.js';
+import {
+  QODER_CONFIG_DIR_ENV,
+  buildQoderIsolatedEnv,
+  hostQoderConfigDir,
+  isolatedQoderConfigDir,
+  resolveQoderBinCarveOutPath,
+} from '../../services/qoder-isolated-home.js';
 
 /** Normalize a path for the deny/allow lists: require ABSOLUTE, strip trailing
  *  slashes, reject `..` traversal. Returns null for anything unusable so the
@@ -219,12 +226,248 @@ export function buildCliExecutableReadCarveOuts(input: {
   cliId: string;
   resolvedBin: string;
 }): string[] {
-  if (input.cliId !== 'codex') return [];
   const h = input.homeDir.replace(/\/+$/, '');
   const bin = normalizeIsolationPath(input.resolvedBin);
-  const standaloneRoot = `${h}/.codex/packages/standalone`;
-  if (!bin || (bin !== standaloneRoot && !bin.startsWith(`${standaloneRoot}/`))) return [];
-  return [standaloneRoot];
+  if (!bin) return [];
+  if (input.cliId === 'codex') {
+    const standaloneRoot = `${h}/.codex/packages/standalone`;
+    if (bin !== standaloneRoot && !bin.startsWith(`${standaloneRoot}/`)) return [];
+    return [standaloneRoot];
+  }
+  if (input.cliId === 'qodercli') {
+    const qoderBinRoot = `${h}/.qoder/bin`;
+    if (!bin.startsWith(`${qoderBinRoot}/`)) return [];
+    return [qoderBinRoot];
+  }
+  return [];
+}
+
+function canonicalizePathOrNearest(p: string): string | null {
+  if (!p || !p.trim()) return null;
+  const abs = resolve(p);
+  try {
+    return normalizeIsolationPath(realpathSync(abs));
+  } catch {
+    const tail: string[] = [];
+    let current = abs;
+    while (true) {
+      const parent = dirname(current);
+      if (parent === current) return normalizeIsolationPath(abs);
+      tail.unshift(basename(current));
+      current = parent;
+      try {
+        return normalizeIsolationPath(join(realpathSync(current), ...tail));
+      } catch {
+        // Walk up to the deepest existing ancestor.
+      }
+    }
+  }
+}
+
+/**
+ * Reject Qoder host-root layouts that cannot be masked without either dropping
+ * the deny (filesystem root) or masking the project itself (host root equals
+ * or contains workingDir). A host root BELOW workingDir is the intentional
+ * white-in-black layout (default ~/.qoder under workingDir=~) and stays valid.
+ * Both lexical and canonical paths are checked so a symlink cannot turn into a
+ * filesystem root or working-dir ancestor after the lexical check.
+ */
+export function assertQoderReadIsolationLayout(input: {
+  hostQoderDir: string;
+  workingDir?: string;
+}): void {
+  const rawHost = input.hostQoderDir.trim();
+  if (!rawHost) {
+    throw new Error('[read-isolation] QODER_CONFIG_DIR must name a non-root directory');
+  }
+  const hostAbs = resolve(rawHost);
+  const refuse = (detail: string): never => {
+    throw new Error(`[read-isolation] refusing Qoder read-isolation layout: ${detail}`);
+  };
+  if (dirname(hostAbs) === hostAbs) {
+    refuse(`QODER_CONFIG_DIR=${JSON.stringify(hostAbs)} is the filesystem root; choose a dedicated directory`);
+  }
+
+  let realHost: string | undefined;
+  try { realHost = realpathSync(hostAbs); } catch { /* nearest-ancestor fallback below */ }
+  if (realHost && dirname(realHost) === realHost) {
+    refuse(`QODER_CONFIG_DIR resolves to filesystem root ${JSON.stringify(realHost)}`);
+  }
+  const host = canonicalizePathOrNearest(hostAbs) ?? realHost ?? hostAbs;
+  if (input.workingDir === undefined) return;
+
+  const workAbs = resolve(input.workingDir);
+  const work = canonicalizePathOrNearest(workAbs) ?? workAbs;
+  if (work === host || work.startsWith(`${host}/`)) {
+    refuse(
+      `QODER_CONFIG_DIR=${JSON.stringify(host)} equals or contains workingDir ${JSON.stringify(work)}; `
+      + 'masking it would hide the project. Move the Qoder host config below the working dir or outside it',
+    );
+  }
+}
+
+export interface QoderReadIsolationPlan {
+  /** Canonical per-bot Qoder config directory (`<BOT_HOME>/qoder`). */
+  isolatedConfigDir: string;
+  /** Spawn environment override (`{ QODER_CONFIG_DIR: isolatedConfigDir }`). */
+  env: Record<string, string>;
+  /** Canonical host `~/.qoder` directory to mask on Linux bwrap & macOS Seatbelt. */
+  hostQoderDir: string | null;
+  /** Verified read-only `<canonicalHostQoder>/bin` carve-out path, or `null`. */
+  binCarveOutPath: string | null;
+  /** Host paths to deny under both Linux bwrap and macOS Seatbelt. */
+  denyPaths: string[];
+  /** Verified read-only executable carve-outs beneath `hostQoderDir`. */
+  readOnlyCarveOutPaths: string[];
+}
+
+/**
+ * Resolve the per-bot Qoder read-isolation plan:
+ * - redirects `QODER_CONFIG_DIR` to `<BOT_HOME>/qoder` (canonicalized),
+ * - masks the canonical host `~/.qoder` directory, and
+ * - calls `resolveQoderBinCarveOutPath(rawQoderBin, hostQoderDir)` so a host
+ *   `qodercli` binary installed inside `~/.qoder/bin/...` stays executable
+ *   read-only while `.auth/`, `projects/`, `settings.json`, and `history.jsonl`
+ *   remain 100% invisible.
+ */
+export function resolveQoderReadIsolationPlan(input: {
+  botHome: string;
+  hostQoderDir?: string;
+  rawQoderBin?: string;
+}): QoderReadIsolationPlan {
+  const rawIsolated = isolatedQoderConfigDir(input.botHome);
+  const isolatedConfigDir = canonicalizePathOrNearest(rawIsolated) ?? rawIsolated;
+  const rawHostQoder = input.hostQoderDir ?? hostQoderConfigDir();
+  assertQoderReadIsolationLayout({ hostQoderDir: rawHostQoder });
+  const absHostQoder = rawHostQoder.trim() ? resolve(rawHostQoder) : '';
+  const canonicalHostQoder = canonicalizePathOrNearest(rawHostQoder);
+  // If host `~/.qoder` itself is a symlink (e.g. dotfiles symlink to another dir),
+  // also deny the parent-canonicalized symlink path under `$HOME` so a broad
+  // `workingDir=~` grant cannot unlink/replace the host symlink.
+  const canonicalHostQoderParent = absHostQoder
+    ? canonicalizePathOrNearest(dirname(absHostQoder))
+    : null;
+  const hostQoderLinkPath = canonicalHostQoderParent && absHostQoder
+    ? normalizeIsolationPath(join(canonicalHostQoderParent, basename(absHostQoder)))
+    : null;
+  const denyPaths = dedupe(
+    [canonicalHostQoder, hostQoderLinkPath].filter((p): p is string => !!p),
+  );
+  const binCarveOutPath = input.rawQoderBin
+    ? resolveQoderBinCarveOutPath(input.rawQoderBin, rawHostQoder)
+    : null;
+  const normalizedCarveOut = binCarveOutPath ? normalizeIsolationPath(binCarveOutPath) : null;
+  const verifiedCarveOut = canonicalHostQoder
+    && normalizedCarveOut
+    && normalizedCarveOut.startsWith(`${canonicalHostQoder}/`)
+    ? normalizedCarveOut
+    : null;
+
+  return {
+    isolatedConfigDir,
+    env: buildQoderIsolatedEnv(isolatedConfigDir),
+    hostQoderDir: canonicalHostQoder,
+    binCarveOutPath: verifiedCarveOut,
+    denyPaths,
+    readOnlyCarveOutPaths: verifiedCarveOut ? [verifiedCarveOut] : [],
+  };
+}
+
+/**
+ * Emit Linux `bwrap` isolation arguments for Qoder CLI:
+ * masks host `~/.qoder` with `--tmpfs` FIRST, selectively re-binds ONLY the
+ * verified `~/.qoder/bin` carve-out read-only STRICTLY AFTER the `--tmpfs`
+ * mask, re-seals the `~/.qoder` tmpfs read-only (`--remount-ro`), and sets
+ * `QODER_CONFIG_DIR=<BOT_HOME>/qoder`.
+ */
+export function buildQoderBwrapIsolationArgs(
+  plan: Pick<QoderReadIsolationPlan, 'isolatedConfigDir' | 'hostQoderDir' | 'binCarveOutPath'>,
+): string[] {
+  const args: string[] = [];
+  const host = plan.hostQoderDir ? normalizeIsolationPath(plan.hostQoderDir) : null;
+  const carve = plan.binCarveOutPath ? normalizeIsolationPath(plan.binCarveOutPath) : null;
+  if (host) {
+    args.push('--tmpfs', host);
+    if (carve && carve.startsWith(`${host}/`)) {
+      args.push('--ro-bind', carve, carve);
+    }
+    args.push('--remount-ro', host);
+  }
+  const isolated = normalizeIsolationPath(plan.isolatedConfigDir) ?? plan.isolatedConfigDir;
+  args.push('--setenv', QODER_CONFIG_DIR_ENV, isolated);
+  return args;
+}
+
+/**
+ * Emit macOS Seatbelt rules for Qoder CLI read isolation (last-match-wins):
+ * denies read+write of host `~/.qoder`, then when `binCarveOutPath` is present
+ * grants literal metadata traversal on host `~/.qoder` plus read+exec-only
+ * access on `<canonicalHostQoder>/bin`.
+ */
+export function buildQoderSeatbeltRules(
+  plan: Pick<QoderReadIsolationPlan, 'hostQoderDir' | 'binCarveOutPath'>,
+): string[] {
+  const normalizedHost = plan.hostQoderDir ? normalizeIsolationPath(plan.hostQoderDir) : null;
+  if (!normalizedHost) return [];
+  const normalizedCarve = plan.binCarveOutPath ? normalizeIsolationPath(plan.binCarveOutPath) : null;
+  const esc = (p: string) => p.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const host = esc(normalizedHost);
+  const rules = [`(deny file-read* file-write* (subpath "${host}"))`];
+  if (normalizedCarve && normalizedCarve.startsWith(`${normalizedHost}/`)) {
+    const carve = esc(normalizedCarve);
+    rules.push(`(allow file-read-metadata (literal "${host}"))`);
+    rules.push(`(allow file-read* process-exec* (subpath "${carve}"))`);
+    rules.push(`(deny file-write* (subpath "${carve}"))`);
+  }
+  return rules;
+}
+
+/**
+ * Whether the Qoder read-isolation REDIRECT is enabled on this platform.
+ * Qoder's per-bot home provisioning pins directories through Linux
+ * `/proc/self/fd` descriptors (see `services/qoder-isolated-home.ts`
+ * `openPinnedDirectory`); the Darwin anchor is not implemented and
+ * provisioning fails closed there. Until the macOS path is implemented and
+ * verified on a Mac, the Qoder redirect is Linux-only — on Darwin Qoder keeps
+ * the released generic-sandbox behavior instead of crashing at provisioning.
+ * The Seatbelt rule builders above stay platform-pure and are tested so the
+ * Darwin enablement is a gate flip plus the anchor work. Other CLIs are
+ * unaffected.
+ */
+export function qoderReadIsolationRedirectSupported(cliId: string, platform: NodeJS.Platform): boolean {
+  return cliId !== 'qodercli' || platform === 'linux';
+}
+
+/**
+ * Compose the deny/carve sets for a Qoder spawn when the operator's effective
+ * `QODER_CONFIG_DIR` (a custom host root) differs from the default `~/.qoder`.
+ * Both roots are masked, and the verified read-only `bin` carve is resolved
+ * against each root: the qoder binary may be installed under the default
+ * `~/.qoder/bin` while the config/data root is customized. Deduped; the worker
+ * consumes only the two path arrays.
+ */
+export function resolveQoderSpawnIsolationRoots(input: {
+  botHome: string;
+  hostQoderDir: string;
+  defaultHostQoderDir: string;
+  rawQoderBin?: string;
+}): { denyPaths: string[]; readOnlyCarveOutPaths: string[] } {
+  const plans = [
+    resolveQoderReadIsolationPlan({
+      botHome: input.botHome,
+      hostQoderDir: input.hostQoderDir,
+      rawQoderBin: input.rawQoderBin,
+    }),
+    resolveQoderReadIsolationPlan({
+      botHome: input.botHome,
+      hostQoderDir: input.defaultHostQoderDir,
+      rawQoderBin: input.rawQoderBin,
+    }),
+  ];
+  return {
+    denyPaths: [...new Set(plans.flatMap(plan => plan.denyPaths))],
+    readOnlyCarveOutPaths: [...new Set(plans.flatMap(plan => plan.readOnlyCarveOutPaths))],
+  };
 }
 
 /** Host device-authority files must never be visible to a chat-driven CLI.
@@ -516,7 +759,16 @@ export function buildSeatbeltProfile(
 // across credential-only and scratch panes. A persistent pane launched before
 // this version must cold-spawn once so it cannot retain unmasked read/write
 // access to other bots' and sessions' structured turns.
-export const ISOLATION_PANE_MARKER_VERSION = 21;
+// 22 enables read isolation for AtomCode (redirecting ATOMCODE_HOME/--data-dir
+// into BOT_HOME/atomcode and dropping host ~/.atomcode from authPaths). A
+// persistent sandboxed AtomCode pane launched before v22 mounted host
+// ~/.atomcode read-write and must cold-spawn once under the isolated contract.
+// 23 wires Qoder CLI read isolation (`QODER_CONFIG_DIR=<BOT_HOME>/qoder`),
+// masks host `~/.qoder`, and selectively carves out host `~/.qoder/bin`
+// read-only so symlinked qodercli binaries resolve while host `.auth`,
+// `projects`, and `settings.json` stay hidden. Persistent panes launched before
+// this version must cold-spawn once under the updated contract.
+export const ISOLATION_PANE_MARKER_VERSION = 23;
 
 export type IsolationCapability = 'credential' | 'read' | 'write';
 

@@ -1,5 +1,6 @@
 /** Browser regression coverage for the full-height sessions page: optional bars keep their own height. */
 import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { build } from 'esbuild';
 import { chromium, type Browser } from 'playwright';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -16,11 +17,15 @@ interface LayoutBox {
 }
 
 interface Layout {
+  restoreFailedIds: Array<string | null>;
+  /** 每个带恢复失败语义属性的卡片，其看板圆点当前的 data-task（只在看板视图有圆点）。 */
+  restoreFailedDots: Array<{ id: string | null; task: string | null }>;
   children: LayoutBox[];
   pageBottom: number;
   pageClientHeight: number;
   pageScrollHeight: number;
   stageHeight: number;
+  staleSessions: Array<string | null>;
   /** null 表示这次没有分页提示（没有更早的已关闭会话）。 */
   hintButtonHitsHint: boolean | null;
 }
@@ -65,9 +70,9 @@ describe('sessions page full-height layout in Chromium', () => {
 
   afterAll(async () => { await browser?.close(); });
 
-  async function measure(view: 'kanban' | 'table', extra: Extra, sessions: Row[] = rows): Promise<Layout> {
+  async function openSessions(view: 'kanban' | 'table', extra: Extra, sessions: Row[], width = 1440, theme = 'dark') {
     // 入场动画带位移，关掉后量到的是静止布局。
-    const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
+    const context = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: 'reduce' });
     try {
       await context.addInitScript(mode => { localStorage.setItem('botmux.dashboard.sessions.view', mode); }, view);
       await context.route('http://layout.test/**', async route => {
@@ -75,7 +80,7 @@ describe('sessions page full-height layout in Chromium', () => {
         if (url.pathname === '/') {
           return route.fulfill({
             contentType: 'text/html',
-            body: '<html lang="zh"><head><link rel="stylesheet" href="/style.css"></head><body>'
+            body: `<html lang="zh" data-theme="${theme}"><head><link rel="stylesheet" href="/style.css"></head><body>`
               + '<div class="app-shell"><div class="chrome-body"><div class="workspace"><main id="root"></main></div></div></div>'
               + '<script type="module" src="/entry.js"></script></body></html>',
           });
@@ -89,7 +94,17 @@ describe('sessions page full-height layout in Chromium', () => {
       });
       const page = await context.newPage();
       await page.goto('http://layout.test/#/sessions');
-      await page.locator(view === 'kanban' ? '.kanban-column header' : '.sessions-view-stage table thead').first().waitFor();
+      await page.locator(view === 'kanban' ? '.kanban-column header' : '.sessions-view-stage table thead').first().waitFor({ state: 'attached' });
+      return { context, page };
+    } catch (error) {
+      await context.close();
+      throw error;
+    }
+  }
+
+  async function measure(view: 'kanban' | 'table', extra: Extra, sessions: Row[] = rows): Promise<Layout> {
+    const { context, page } = await openSessions(view, extra, sessions);
+    try {
       if (sessions.some(row => row.status === 'closed')) await page.locator('.sessions-history-pagination button').waitFor();
       if (extra === 'docFailures') await page.locator('.sessions-page > .doc-comment-failures').waitFor();
       if (extra === 'bulkBar') {
@@ -109,6 +124,16 @@ describe('sessions page full-height layout in Chromium', () => {
         const hit = button ? document.elementFromPoint(button.x + button.width / 2, button.y + button.height / 2) : null;
         const pageBox = root.getBoundingClientRect();
         return {
+          restoreFailedIds: [...stage.querySelectorAll('[data-restore-failed="true"]')]
+            .map(el => el.closest('[data-id]')?.getAttribute('data-id'))
+            .filter((id): id is string => Boolean(id)),
+          restoreFailedDots: [...stage.querySelectorAll('[data-restore-failed="true"]')].map(el => {
+            const card = el.closest('[data-id]');
+            return {
+              id: card?.getAttribute('data-id') ?? null,
+              task: card?.querySelector('.kanban-card-dot')?.getAttribute('data-task') ?? null,
+            };
+          }),
           children: inFlow.map(el => {
             const box = el.getBoundingClientRect();
             return { name: el.id || el.className.split(' ')[0], top: box.top, bottom: box.bottom, clientHeight: el.clientHeight, scrollHeight: el.scrollHeight };
@@ -117,6 +142,7 @@ describe('sessions page full-height layout in Chromium', () => {
           pageClientHeight: root.clientHeight,
           pageScrollHeight: root.scrollHeight,
           stageHeight: stage.getBoundingClientRect().height,
+          staleSessions: [...stage.querySelectorAll('[data-snapshot-stale]')].map(badge => badge.closest('[data-id]')?.getAttribute('data-id') ?? null),
           hintButtonHitsHint: hint ? !!hit && hint.contains(hit) : null,
         };
       });
@@ -126,6 +152,179 @@ describe('sessions page full-height layout in Chromium', () => {
   }
 
   for (const view of ['kanban', 'table'] as const) {
+    it(`${view} combines independent scope and task choices, with linked chips and zero-result recovery`, async () => {
+      const sample = [
+        { ...rows[0], sessionId: 'fixture-idle', status: 'idle', workerPid: 101, cliId: 'claude-code', title: 'Alpha session' },
+        { ...rows[1], sessionId: 'fixture-work', status: 'working', workerPid: 102, cliId: 'codex', title: 'Beta session' },
+        { ...rows[2], sessionId: 'fixture-sleep', status: 'dormant', workerPid: null, title: 'Sleeping session' },
+        { ...rows[3], sessionId: 'fixture-closed', status: 'closed', workerPid: 103, title: 'History session' },
+      ];
+      const { context, page } = await openSessions(view, 'none', sample);
+      try {
+        const chip = (kind: string) => page.locator(`[data-runtime-filter="${kind}"]`);
+        const visibleIds = () => page.locator(view === 'table' ? '#sessions-table tbody tr[data-id]' : '.kanban-card[data-id]');
+        await chip('resident').click();
+        await expect.poll(() => visibleIds().count()).toBe(2);
+        expect(await visibleIds().evaluateAll(elements => elements.map(el => el.getAttribute('data-id')))).toEqual(expect.arrayContaining(['fixture-idle', 'fixture-work']));
+        expect(await chip('resident').getAttribute('aria-pressed')).toBe('true');
+        expect(await chip('dormant').locator('b').textContent()).toBe('1');
+        await page.locator('.sessions-status-filter .sect-sort-trigger').click();
+        await page.getByRole('option', { name: '进行中', exact: true }).waitFor();
+        expect(await page.getByRole('option', { name: '休眠', exact: true }).count()).toBe(0);
+        expect(await page.getByRole('option', { name: '已关闭', exact: true }).count()).toBe(0);
+        await page.getByRole('option', { name: '进行中', exact: true }).click();
+        await expect.poll(() => visibleIds().count()).toBe(1);
+        expect(await chip('resident').getAttribute('aria-pressed')).toBe('true');
+        expect(await chip('logical').locator('b').textContent()).toBe('1');
+        expect(await page.locator('.sessions-scope-filter .sect-sort-value, .sessions-status-filter .sect-sort-value')
+          .evaluateAll(labels => labels.every(label => label.scrollWidth <= label.clientWidth))).toBe(true);
+        if (view === 'table' && process.env.BOTMUX_TEST_SCREENSHOT_DIR) {
+          await page.screenshot({ path: join(process.env.BOTMUX_TEST_SCREENSHOT_DIR, 'session-scope-task-filters.png'), animations: 'disabled' });
+        }
+
+        await page.locator('.sessions-scope-filter .sect-sort-trigger').click();
+        await page.getByRole('option', { name: '休眠', exact: true }).waitFor();
+        expect(await page.getByRole('option', { name: '进行中', exact: true }).count()).toBe(0);
+        await page.getByRole('option', { name: '休眠', exact: true }).click();
+        await page.locator('.sessions-filter-empty').waitFor();
+        expect(await chip('dormant').getAttribute('aria-pressed')).toBe('true');
+        expect(await page.locator('.sessions-status-filter .sect-sort-trigger').textContent()).toContain('进行中');
+        await page.getByRole('button', { name: '清除任务状态筛选', exact: true }).click();
+        await expect.poll(() => visibleIds().getAttribute('data-id')).toBe('fixture-sleep');
+        await chip('resident').click();
+
+        await chip('dormant').click();
+        await expect.poll(() => visibleIds().getAttribute('data-id')).toBe('fixture-sleep');
+        await chip('dormant').click();
+        await expect.poll(() => visibleIds().count()).toBe(3);
+        await page.locator('#filters input[name="q"]').fill('Beta session');
+        await chip('resident').click();
+        await expect.poll(() => visibleIds().getAttribute('data-id')).toBe('fixture-work');
+        expect(await chip('dormant').locator('b').textContent()).toBe('0');
+        if (view === 'table' && process.env.BOTMUX_TEST_SCREENSHOT_DIR) {
+          await page.screenshot({ path: join(process.env.BOTMUX_TEST_SCREENSHOT_DIR, 'session-status-resident.png'), animations: 'disabled' });
+        }
+        await chip('dormant').click();
+        await page.locator('.sessions-filter-empty').waitFor();
+        expect(await chip('dormant').getAttribute('aria-pressed')).toBe('true');
+        if (view === 'table' && process.env.BOTMUX_TEST_SCREENSHOT_DIR) {
+          await page.screenshot({ path: join(process.env.BOTMUX_TEST_SCREENSHOT_DIR, 'session-status-empty.png'), animations: 'disabled' });
+        }
+        await page.getByRole('button', { name: '查看可继续会话', exact: true }).click();
+        await expect.poll(() => visibleIds().count()).toBe(1);
+        expect(await page.locator('#filters input[name="q"]').inputValue()).toBe('Beta session');
+        await page.locator('#filters input[name="q"]').fill('no matching title');
+        await page.getByRole('button', { name: '清除搜索和筛选', exact: true }).click();
+        await expect.poll(() => visibleIds().count()).toBe(view === 'table' ? 3 : 2);
+        expect(await page.locator('#filters input[name="q"]').inputValue()).toBe('');
+
+        await page.locator('.sessions-scope-filter .sect-sort-trigger').click();
+        await page.getByRole('option', { name: '已关闭', exact: true }).click();
+        await expect.poll(() => visibleIds().getAttribute('data-id')).toBe('fixture-closed');
+        await chip('resident').click();
+        await page.locator('.sessions-status-filter .sect-sort-trigger').click();
+        await page.getByRole('option', { name: '进行中', exact: true }).click();
+        await page.locator('.sessions-view-toggle button').filter({ hasText: view === 'table' ? '看板' : '表格' }).click();
+        const nextIds = page.locator(view === 'table' ? '.kanban-card[data-id]' : '#sessions-table tbody tr[data-id]');
+        await expect.poll(() => nextIds.getAttribute('data-id')).toBe('fixture-work');
+        expect(await chip('resident').getAttribute('aria-pressed')).toBe('true');
+        expect(await page.locator('.sessions-status-filter .sect-sort-trigger').textContent()).toContain('进行中');
+        // Other shared dropdown consumers keep their flat menus and selection behavior.
+        await page.locator('.sessions-filter-chips .sect-sort-trigger').filter({ hasText: 'CLI' }).click();
+        await page.getByRole('option', { name: 'claude-code', exact: true }).click();
+        await page.locator('.sessions-filter-empty').waitFor();
+        await page.getByRole('button', { name: '清除任务状态筛选', exact: true }).click();
+        await expect.poll(() => nextIds.getAttribute('data-id')).toBe('fixture-idle');
+      } finally { await context.close(); }
+    });
+  }
+
+  it('keeps zero-count chips keyboard accessible and clickable in a narrow viewport', async () => {
+    const { context, page } = await openSessions('table', 'none', [{ ...rows[0], workerPid: 101 }], 375, 'light');
+    try {
+      const dormant = page.locator('[data-runtime-filter="dormant"]');
+      await dormant.focus();
+      await page.keyboard.press('Space');
+      await page.locator('.sessions-filter-empty').waitFor();
+      expect(await dormant.getAttribute('aria-pressed')).toBe('true');
+      const accessible = await dormant.evaluate(el => {
+        const rect = el.getBoundingClientRect();
+        const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+        return rect.left >= 0 && rect.right <= window.innerWidth && !!hit && el.contains(hit);
+      });
+      expect(accessible).toBe(true);
+      await page.keyboard.press('Enter');
+      await page.locator('#sessions-table tbody tr[data-id]').waitFor();
+    } finally { await context.close(); }
+  });
+
+  it('keeps table paging, sorting and select-all bounded when the runtime scope changes', async () => {
+    const sample = Array.from({ length: 1000 }, (_, index) => ({
+      ...rows[0], sessionId: `paged-${index}`, workerPid: index + 100,
+      title: `Scoped session ${String(index).padStart(4, '0')}`, lastMessageAt: 1700000000000 + index,
+    }));
+    const { context, page } = await openSessions('table', 'none', sample);
+    try {
+      await page.locator('[data-runtime-filter="resident"]').click();
+      const tableRows = page.locator('#sessions-table tbody tr[data-id]');
+      const initialCount = await tableRows.count();
+      expect(initialCount).toBeGreaterThan(0);
+      expect(initialCount).toBeLessThan(sample.length);
+      await page.locator('#select-all').check();
+      expect(await tableRows.locator('input:checked').count()).toBe(initialCount);
+      await page.locator('.sessions-table-more').click();
+      await expect.poll(() => tableRows.count()).toBeGreaterThan(initialCount);
+      expect(await tableRows.locator('input:checked').count()).toBe(initialCount);
+      expect(await tableRows.locator('input:not(:checked)').count()).toBe((await tableRows.count()) - initialCount);
+      await page.locator('th[data-sort="title"]').click();
+      await expect.poll(() => tableRows.first().getAttribute('data-id')).toBe('paged-0');
+      expect(await tableRows.count()).toBe(initialCount);
+      await page.locator('[data-runtime-filter="dormant"]').click();
+      await page.locator('.sessions-filter-empty').waitFor();
+      expect(await page.locator('#bulk-count').textContent()).toContain(String(initialCount));
+      await page.locator('[data-runtime-filter="resident"]').click();
+      await expect.poll(() => tableRows.count()).toBe(initialCount);
+      expect(await tableRows.first().getAttribute('data-id')).toBe('paged-0');
+    } finally { await context.close(); }
+  });
+
+  it('keeps every session on the kanban for an explicit "all incl. closed" scope and across the table-to-kanban switch', async () => {
+    const sample = [
+      { ...rows[0], sessionId: 'p2-idle', status: 'idle', workerPid: 101, cliId: 'claude-code', title: 'P2 idle session' },
+      { ...rows[1], sessionId: 'p2-work', status: 'working', workerPid: 102, cliId: 'codex', title: 'P2 work session' },
+      { ...rows[2], sessionId: 'p2-sleep', status: 'dormant', workerPid: null, title: 'P2 sleeping session' },
+      { ...rows[3], sessionId: 'p2-closed', status: 'closed', workerPid: 103, title: 'P2 history session' },
+    ];
+    const { context, page } = await openSessions('kanban', 'none', sample);
+    try {
+      const cards = page.locator('.kanban-card[data-id]');
+      const cardIds = () => cards.evaluateAll(elements => elements.map(el => el.getAttribute('data-id')).sort());
+      // 默认看板（空 scope）保留收起：无待办的空闲行与长期休眠行离板，只剩 working 与 closed。
+      await expect.poll(() => cards.count()).toBe(2);
+      expect(await cardIds()).toEqual(['p2-closed', 'p2-work']);
+
+      // 显式选择「全部（含已关闭）」：看板必须展示全部四条，不再套用默认收起。
+      await page.locator('.sessions-scope-filter .sect-sort-trigger').click();
+      await page.getByRole('option', { name: '全部（含已关闭）', exact: true }).click();
+      await expect.poll(() => cards.count()).toBe(4);
+      expect(await cardIds()).toEqual(['p2-closed', 'p2-idle', 'p2-sleep', 'p2-work']);
+
+      // 表格下显式「全部」四行可见；切回看板后显式 scope 仍不得触发收起。
+      await page.locator('.sessions-view-toggle button').filter({ hasText: '表格' }).click();
+      const tableRows = page.locator('#sessions-table tbody tr[data-id]');
+      await expect.poll(() => tableRows.count()).toBe(4);
+      await page.locator('.sessions-view-toggle button').filter({ hasText: '看板' }).click();
+      await expect.poll(() => cards.count()).toBe(4);
+      expect(await cardIds()).toEqual(['p2-closed', 'p2-idle', 'p2-sleep', 'p2-work']);
+    } finally { await context.close(); }
+  });
+
+  for (const view of ['kanban', 'table'] as const) {
+    it(`${view} distinguishes cached sessions from fresh sessions`, async () => {
+      const sample = [{ ...rows[0], snapshotStale: true }, rows[1]];
+      expect((await measure(view, 'none', sample)).staleSessions).toEqual([rows[0].sessionId]);
+    });
+
     for (const extra of ['none', 'bulkBar', 'docFailures'] as const) {
       it(`${view} view with the history banner${extra === 'none' ? '' : ` and ${extra}`} stacks every bar at its own height`, async () => {
         const layout = await measure(view, extra);
@@ -164,6 +363,25 @@ describe('sessions page full-height layout in Chromium', () => {
         expect(heightOf(short, name), name).toBeCloseTo(heightOf(full, name), 0);
       }
       expect(Math.abs(short.pageBottom - short.children[short.children.length - 1].bottom)).toBeLessThanOrEqual(1);
+    });
+
+    it(`${view} shows startup failures on otherwise dormant rows and clears the indication on closed rows`, async () => {
+      const fixture = [
+        // 带一条刚交付的 lastTurn：旧任务态推导会把它算成 delivered（圆点绿色 done），
+        // 只有圆点接线复用展示态推导后才应是恢复失败的 need 色。
+        { ...rows[0], status: 'dormant', restoreFailed: true, lastTurn: { turnId: 'restore-failed-delivered', outcome: 'delivered', at: Date.now() - 60 * 60 * 1000 } },
+        { ...rows[1], status: 'dormant' },
+        ...rows.slice(-52, -1),
+        { ...rows[rows.length - 1], restoreFailed: true },
+      ];
+      const layout = await measure(view, 'none', fixture);
+      expect(layout.restoreFailedIds).toEqual([fixture[0].sessionId]);
+      if (view === 'kanban') {
+        // 这处 JSX 接线（.kanban-card-dot 的 data-task）曾仍走原始任务态，
+        // 语义属性与纯函数测试都覆盖不到，必须在真实 Chromium 里量圆点。
+        const dot = layout.restoreFailedDots.find(entry => entry.id === fixture[0].sessionId);
+        expect(dot?.task, 'restore-failed card dot should use the attention tone').toBe('need');
+      }
     });
   }
 });

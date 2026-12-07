@@ -74,7 +74,7 @@ vi.mock('../src/im/lark/card-handler.js', () => ({ runAutoWorktreeCommit: vi.fn(
 let forkShouldThrow = false;
 const mockForkWorker = vi.fn(() => { if (forkShouldThrow) throw new Error('injected fork failure'); });
 const mockCloseSession = vi.fn(async () => ({ ok: true, outcome: 'closed', alreadyClosed: false, known: true }));
-vi.mock('../src/core/worker-pool.js', () => ({
+vi.mock('../src/core/worker-pool.js', async () => ({
   dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
   forkWorker: (...a: any[]) => mockForkWorker(...a),
   sendWorkerInput: vi.fn(() => true),
@@ -83,10 +83,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
   closeSession: (...a: any[]) => mockCloseSession(...a),
   closeSessionForBackgroundCleanup: (...a: any[]) => mockCloseSession(a[0]),
   getDaemonBootId: () => 'boot-CURRENT',
-  // master refactor: trigger-session now takes the active-session key lock and
-  // checks the queued-activation admission gate. The lock just runs the action;
-  // no queued-activation gate in these fresh-async-virtual tests.
-  withActiveSessionKeyLock: (_map: any, _key: string, action: () => any) => action(),
+  withActiveSessionKeyLock: (await import('../src/core/active-session-key-lock.js')).withActiveSessionKeyLock,
   hasQueuedActivationAdmissionGate: () => false,
 }));
 
@@ -140,11 +137,41 @@ describe('triggerSessionTurn — idempotency dispatch (real stores)', () => {
     expect(mockForkWorker).toHaveBeenCalledTimes(1); // still ONE fork
   });
 
+  it('replays an accepted key after alias removal and refuses a fresh delivery', async () => {
+    const deps = { larkAppId: APP, activeSessions: new Map() };
+    const first = await triggerSessionTurn(freshAsyncReq('accepted'), deps);
+    const revoked = { ...deps, connectorAgent: { kind: 'template-replay-only' as const } };
+    expect(await triggerSessionTurn(freshAsyncReq('accepted'), revoked)).toMatchObject({
+      idempotent: true, target: { sessionId: first.target!.sessionId },
+    });
+    expect(await triggerSessionTurn(freshAsyncReq('fresh'), revoked)).toMatchObject({ ok: false, errorCode: 'bad_request' });
+    expect(mockForkWorker).toHaveBeenCalledTimes(1);
+    expect(idempotencyStore.lookup(APP, 'fresh')).toBeUndefined();
+  });
+
   it('same key + DIFFERENT payload → 409 idempotency_conflict, no second fork', async () => {
     await triggerSessionTurn(freshAsyncReq('k-3', 'payload A'), { larkAppId: APP, activeSessions: new Map() });
     const conflict = await triggerSessionTurn(freshAsyncReq('k-3', 'payload B'), { larkAppId: APP, activeSessions: new Map() });
     expect(conflict.ok).toBe(false);
     expect(conflict.errorCode).toBe('idempotency_conflict');
+    expect(mockForkWorker).toHaveBeenCalledTimes(1);
+  });
+
+  it('chooses one default-pool agent for concurrent HTTP retries and keeps it after reconfiguration', async () => {
+    const candidate = { agent: { kind: 'cli' as const, selectionKey: 'codex' }, weight: 1 };
+    const groupCandidate = { agent: { kind: 'template' as const, agentId: 'missing-group-template' }, weight: 1 };
+    const deps = { larkAppId: APP, activeSessions: new Map(), connectorAgent: {
+      kind: 'weighted' as const, candidates: [candidate], groups: [{ chatId: 'oc_project', candidates: [groupCandidate] }],
+    } };
+    const req = freshAsyncReq('k-weighted');
+    const [first, retry] = await Promise.all([triggerSessionTurn(req, deps), triggerSessionTurn(req, deps)]);
+    expect(first).toMatchObject({ ok: true, idempotent: false });
+    expect(retry.target?.sessionId).toBe(first.target?.sessionId);
+    expect(retry.idempotent).toBe(true);
+    expect(createdSessions).toHaveLength(1);
+    expect(createdSessions[0].cliId).toBe('codex');
+    const later = await triggerSessionTurn(req, { ...deps, connectorAgent: groupCandidate.agent });
+    expect(later.target?.sessionId).toBe(first.target?.sessionId);
     expect(mockForkWorker).toHaveBeenCalledTimes(1);
   });
 

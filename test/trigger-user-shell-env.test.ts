@@ -32,7 +32,24 @@ const assembly = ts.transpileModule(worker.slice(start, end), {
 const assemble = new Function('cfg', 'process', 'sessionIdentityBinDir', 'join', 'GIT_ASKPASS_BASENAME',
   'perBotInjectEnv', 'sandboxRequested', 'effectiveResume',
   'effectiveAdapterSessionId', 'boundLark', 'larkToolBindingPath', 'identityDataDir',
-  'isMessageListenerTaskAnchor', 'capabilityOn', `${assembly}\nreturn identityShellEnv;`);
+  'isMessageListenerTaskAnchor', 'capabilityOn',
+  // The extracted assembly's pre-buildArgs re-check reads the spawn-local
+  // AtomCode isolation pin (worker.ts `isolatedAtomcodeHome`).
+  'isolatedAtomcodeHome',
+  // PR #4362 added the sibling Qoder pin (`else if (isolatedQoderHome)`) in the
+  // same childEnv block inside this slice; the shell-env scenarios never launch
+  // Qoder, so the injected value is inert but the binding must exist.
+  'isolatedQoderHome',
+  // The slice now also spans the Antigravity terminal launch-prep block
+  // (PR #4543), which reads spawn-local transport/cli identity. These shell-env
+  // contract scenarios never launch Antigravity; inert values make every
+  // Antigravity branch short-circuit before its other free variables.
+  'agyTransport', 'effectiveCliId',
+  // The Herdr resume-target wiring (PR #4287) added an unconditional
+  // `let nativeResumeTarget = effectiveCliSessionId;` inside this slice; the
+  // spawn-local native id is inert for these shell-env contract scenarios.
+  'effectiveCliSessionId',
+  `${assembly}\nreturn identityShellEnv;`);
 
 function workerShellEnv(sessionDataDir: string | undefined, enabled = true, tools = ['bytedcli'], boundLark = false, path?: string, sandboxRequested = false, launch: { cliId?: string; wrapperCli?: string; path?: string } = {}): Record<string, string> {
   return assemble(
@@ -40,6 +57,15 @@ function workerShellEnv(sessionDataDir: string | undefined, enabled = true, tool
     { env: { PATH: path, ...(sessionDataDir === undefined ? {} : { SESSION_DATA_DIR: sessionDataDir, BOTMUX_DAEMON_IPC_PORT: '12345' }) } },
     sessionIdentityBinDir, join, GIT_ASKPASS_BASENAME, { PATH: launch.path }, sandboxRequested, false, 'native-session', boundLark, larkToolBindingPath, sessionDataDir,
     isMessageListenerTaskAnchor, capabilityOn,
+    // These shell-env contract scenarios never launch AtomCode read isolation;
+    // the `isolatedAtomcodeHome && ...` guard short-circuits on undefined.
+    undefined,
+    // Inert Qoder isolation pin for the PR #4362 branch in the same slice.
+    undefined,
+    // Inert Antigravity spawn locals (see the Function parameter list).
+    undefined, undefined,
+    // Inert spawn-local native resume id for the PR #4287 slice line.
+    undefined,
   );
 }
 

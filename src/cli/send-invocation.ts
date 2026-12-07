@@ -33,6 +33,7 @@ export const SEND_FLAG_SPECS: readonly SendFlagSpec[] = [
   { names: ['--no-quote'], kind: 'bool' },
   { names: ['--mention-back'], kind: 'bool' },
   { names: ['--no-mention'], kind: 'bool' },
+  { names: ['--no-auto-mention'], kind: 'bool' },
   { names: ['--voice'], kind: 'bool' },
   { names: ['--slash'], kind: 'bool' },
   { names: ['--remote-runner-outbound'], kind: 'bool' },

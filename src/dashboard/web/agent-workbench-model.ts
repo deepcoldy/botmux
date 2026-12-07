@@ -49,6 +49,8 @@ export interface WorkbenchSessionRow {
   lastMessageAt?: number;
   closedAt?: number;
   chatId?: string;
+  backendType?: string;
+  privateGuidanceAllowed?: boolean;
   chatType?: 'group' | 'p2p';
   chatDisplayName?: string;
   scope?: 'thread' | 'chat';
@@ -61,6 +63,7 @@ export interface WorkbenchSessionRow {
   preview?: WorkbenchPreviewDescriptor | null;
   pendingRepo?: boolean;
   queued?: boolean;
+  executionCapacity?: { phase: string; reason?: string; queuedAt?: number; pendingInputs?: number };
   tuiPromptActive?: boolean;
   agentAttention?: { kind?: string; reason?: string; at?: number } | null;
   [key: string]: unknown;
@@ -299,6 +302,9 @@ export function attentionSummary(session: WorkbenchSessionRow): string | null {
   if (session.agentAttention) return 'Agent 请求协助';
   if (session.pendingRepo) return '需要选择仓库';
   if (session.tuiPromptActive) return '终端有待确认的提示';
+  if (session.executionCapacity?.phase === 'waiting_for_capacity') return '等待执行容量';
+  if (session.executionCapacity?.phase === 'reconciliation_required') return '执行状态待确认';
+  if (session.executionCapacity?.phase === 'rejected') return `执行请求已拒绝：${session.executionCapacity.reason ?? 'capacity'}`;
   if (session.queued) return '待启动';
   if (session.status === 'limited') return '用量已达上限';
   return null;
@@ -348,6 +354,7 @@ export function sessionSearchText(session: WorkbenchSessionRow): string {
     session.workingDir,
     session.gitBranch,
     session.chatDisplayName,
+    session.chatId,
     attentionSummary(session),
   ].filter(Boolean).join('\n').toLocaleLowerCase();
 }

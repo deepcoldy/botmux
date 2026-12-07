@@ -11,6 +11,7 @@ import {
   RECENT_TURN_WINDOW_MS,
   currentLastTurn,
   deriveSessionTaskStatus,
+  deriveDisplayTaskStatus,
   normalizeLastTurn,
   taskStatusChangedAt,
   type SessionTaskFacts,
@@ -22,6 +23,8 @@ export { KANBAN_COLUMN_IDS, normalizeKanbanColumn, type SessionKanbanColumn };
 interface KanbanRowLike extends SessionTaskFacts {
   status?: string;
   queued?: unknown;
+  executionCapacity?: { phase?: string };
+  restoreFailed?: boolean;
   backgroundTaskCount?: unknown;
   kanbanColumn?: unknown;
   kanbanColumnAt?: unknown;
@@ -73,11 +76,13 @@ export function kanbanColumnForTaskStatus(status: SessionTaskStatus): SessionKan
 }
 
 /** 会话归属哪一列：已关闭一律「已完成」；停起未开始的在「待办池」；仍有效的手动
- *  放置以手动为准；其余按会话任务状态归列。 */
+ *  放置以手动为准；其余按会话任务状态归列。启动恢复失败的非关闭行按 needs_you
+ *  归入「需要你」列（deriveDisplayTaskStatus），与卡片 need 色状态行一致。 */
 export function deriveKanbanColumn(s: KanbanRowLike): SessionKanbanColumn {
   if (s.status === 'closed') return 'done';
+  if (s.executionCapacity?.phase === 'waiting_for_capacity') return 'todo';
   if (s.queued) return 'backlog';
-  return activeManualColumn(s) ?? kanbanColumnForTaskStatus(deriveSessionTaskStatus(s));
+  return activeManualColumn(s) ?? kanbanColumnForTaskStatus(deriveDisplayTaskStatus(s));
 }
 
 /** 排队输入、后台工作和未结事项不因 CLI 休眠而消失。 */
@@ -91,14 +96,17 @@ function hasPendingWork(s: KanbanRowLike, now: number = Date.now()): boolean {
     ? (openTodos as Record<string, unknown>).remaining : undefined;
   // A delivered turn still owns status/column derivation, but it must not hide
   // unfinished TODO evidence from the independent off-board decision.
-  return !!s.queued || finiteOrZero(s.backgroundTaskCount) > 0
+  return s.restoreFailed === true || !!s.queued || finiteOrZero(s.backgroundTaskCount) > 0
     || (typeof remaining === 'number' && remaining > 0) || awaitingTurnOutcome
+    || s.executionCapacity?.phase === 'waiting_for_capacity'
+    || s.executionCapacity?.phase === 'reconciliation_required'
     || task.kind === 'unfinished' || task.kind === 'needs_you';
 }
 
 /** 看板上默认不放的会话：休眠（进程已退出、下条消息冷恢复）、没有待办或仍有效的手动放置，
  *  且最近一轮不在 24 小时内。休眠会话动辄几千个，全铺上去既看不过来、又拖垮渲染。 */
 export function isOffBoardDormant(s: KanbanRowLike, now: number = Date.now()): boolean {
+  if (s.executionCapacity?.phase === 'waiting_for_capacity' || s.executionCapacity?.phase === 'reconciliation_required') return false;
   if (s.status !== 'dormant' || activeManualColumn(s) || hasPendingWork(s, now)) return false;
   const turnAt = normalizeLastTurn(s.lastTurn)?.at;
   return turnAt === undefined || now - turnAt >= RECENT_TURN_ON_BOARD_MS;

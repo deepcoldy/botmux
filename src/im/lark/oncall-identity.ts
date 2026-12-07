@@ -6,17 +6,18 @@ import { oncallUsername, type OncallGroupTarget } from '../../services/oncall-gr
 import type { CardActionData } from './card-handler.js';
 import { resolveSender } from './identity-cache.js';
 import { larkGet } from './lark-get.js';
-import { normalizeBrand, sdkDomain } from './lark-hosts.js';
+import { normalizeBrand, sdkDomain } from './lark-runtime-hosts.js';
 
-let shared: { settings: OncallIdentityApp; client: Client; tenantKey?: string } | undefined;
+let shared: { settings: OncallIdentityApp; client: Client; tenantKey?: string; domain: string } | undefined;
 
-async function identityClient(settings: OncallIdentityApp) {
-  if (!shared || shared.settings.appId !== settings.appId || shared.settings.appSecret !== settings.appSecret || shared.settings.brand !== settings.brand) {
+async function identityClient(settings: OncallIdentityApp, openApiBaseUrl?: string) {
+  const domain = sdkDomain(settings.brand, openApiBaseUrl);
+  if (!shared || shared.settings.appId !== settings.appId || shared.settings.appSecret !== settings.appSecret || shared.settings.brand !== settings.brand || shared.domain !== domain) {
     const { Client, DefaultCache } = await import('@larksuiteoapi/node-sdk');
-    shared = { settings, client: new Client({ appId: settings.appId, appSecret: settings.appSecret,
+    shared = { settings, domain, client: new Client({ appId: settings.appId, appSecret: settings.appSecret,
       // The SDK's default cache is process-global and keyed only by app ID.
       // Keep it per credential generation so rotation cannot reuse an old token.
-      cache: new DefaultCache(), domain: sdkDomain(settings.brand),
+      cache: new DefaultCache(), domain,
       logger: { error() {}, warn() {}, info() {}, debug() {}, trace() {} } }) };
   }
   return shared;
@@ -41,7 +42,7 @@ export async function resolveOncallUsername(appId: string, operator: CardActionD
     || typeof tenantKey !== 'string' || !tenantKey) throw new Error('飞书回调缺少提单人 user_id 或租户信息，请为当前机器人开通“获取用户 user ID”权限并发布');
   let email: unknown;
   try {
-    const entry = await identityClient(settings);
+    const entry = await identityClient(settings, bot.openApiBaseUrl);
     if (!entry.tenantKey) {
       const tenant = await larkGet(entry.client, '/open-apis/tenant/v2/tenant/query', {}, { timeoutMs: 5_000 });
       if (tenant?.code !== 0 || typeof tenant.data?.tenant?.tenant_key !== 'string') throw new Error();

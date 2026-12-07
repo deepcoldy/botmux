@@ -65,7 +65,7 @@ export interface ResolveSubtopicHandoffDeps {
   findActiveSessionsByRoot: (rootId: string) => SubtopicSessionSnapshot[];
   findActiveChatScopeSessionsByChat?: (chatId: string) => SubtopicSessionSnapshot[];
   readSessionsByRoots?: (roots: ReadonlySet<string>) => SubtopicSessionSnapshot[];
-  doesBotAnswerTopicWithoutMention: (targetAppId: string, chatId: string, observerAppId?: string) => boolean | 'unknown';
+  doesBotAnswerTopicWithoutMention: (targetAppId: string, chatId: string, rootId: string, observerAppId?: string) => boolean | 'unknown';
   getConfiguredBots?: () => ReadonlyArray<ConfiguredBotIdentity>;
 }
 
@@ -207,7 +207,16 @@ function collectActiveThreadSessionsAtRoot(
   for (const s of deps.findActiveSessionsByRoot(rootId)) {
     pushIfMatch(s);
   }
-  return out;
+  // Every daemon merges its local live view before the shared store. Never let
+  // that observer-dependent insertion order choose a different worker per bot.
+  return out.sort((a, b) => {
+    const aApp = a.larkAppId ?? '';
+    const bApp = b.larkAppId ?? '';
+    if (aApp !== bApp) return aApp < bApp ? -1 : 1;
+    const aSession = a.sessionId ?? '';
+    const bSession = b.sessionId ?? '';
+    return aSession === bSession ? 0 : (aSession < bSession ? -1 : 1);
+  });
 }
 
 function resolveIdentifierToAppIds(
@@ -309,17 +318,20 @@ export function resolveManagedSubtopicMentionlessHandoff(
   const hasProjectCoordinator = !!coordinatorAppId;
   const activeThreadSessions = collectActiveThreadSessionsAtRoot(deps, rootId, chatId);
 
-  // Non-project groups: only another bot's active imported thread session counts;
-  // this bot's own imported session is never a handoff (it answers there itself).
+  // Non-project groups: choose one imported worker by the same stable order in
+  // every daemon. The selected worker answers itself; all others honor its
+  // active/unknown answer state instead of selecting their own local first row.
   if (!hasProjectCoordinator) {
-    const imported = activeThreadSessions.find(
-      s => !!s.projectImportSource && s.larkAppId !== currentAppId,
-    );
+    const imported = activeThreadSessions.find(s => !!s.projectImportSource);
     if (!imported?.larkAppId) return null;
+    const sourceAnswersWithoutMention = deps.doesBotAnswerTopicWithoutMention(
+      imported.larkAppId, chatId, rootId, currentAppId,
+    );
+    if (imported.larkAppId === currentAppId && sourceAnswersWithoutMention === true) return null;
     return {
       kind: 'imported',
       sourceLarkAppId: imported.larkAppId,
-      sourceAnswersWithoutMention: deps.doesBotAnswerTopicWithoutMention(imported.larkAppId, chatId, currentAppId),
+      sourceAnswersWithoutMention,
       hasProjectCoordinator: false,
       isProjectCoordinator: false,
     };
@@ -436,11 +448,12 @@ export function resolveManagedSubtopicMentionlessHandoff(
     ? 'imported'
     : (matchedDispatch ? 'dispatch' : 'workstream');
 
-  // If a worker in this managed subtopic has免@ enabled (`topic`/`ambient`/`never`)
-  // AND its thread session at (rootId, chatId) is STILL ALIVE, keep routing to that
-  // worker and make the coordinator + all other bots yield (no double-reply).
+  // If a worker in this managed subtopic has免@ enabled (`topic`/`ambient`/`never`
+  // or an active lease at this exact root) AND its thread session at
+  // `(rootId, chatId)` is STILL ALIVE, keep routing to that worker and make the
+  // coordinator + all other bots yield (no double-reply).
   const liveAnsweringWorker = candidateWorkers.find(
-    appId => activeWorkerAppIds.has(appId) && deps.doesBotAnswerTopicWithoutMention(appId, chatId, currentAppId) === true,
+    appId => activeWorkerAppIds.has(appId) && deps.doesBotAnswerTopicWithoutMention(appId, chatId, rootId, currentAppId) === true,
   );
   if (liveAnsweringWorker) {
     if (currentAppId === liveAnsweringWorker) {
@@ -456,7 +469,7 @@ export function resolveManagedSubtopicMentionlessHandoff(
   }
 
   const liveUnknownWorker = candidateWorkers.find(
-    appId => activeWorkerAppIds.has(appId) && deps.doesBotAnswerTopicWithoutMention(appId, chatId, currentAppId) === 'unknown',
+    appId => activeWorkerAppIds.has(appId) && deps.doesBotAnswerTopicWithoutMention(appId, chatId, rootId, currentAppId) === 'unknown',
   );
   if (liveUnknownWorker) {
     if (currentAppId === liveUnknownWorker) {
@@ -478,7 +491,7 @@ export function resolveManagedSubtopicMentionlessHandoff(
       const peerId = nonEmpty(s.larkAppId);
       if (!peerId || peerId === currentAppId) continue;
       if (s.status === 'active' && s.chatId === chatId && s.scope === 'chat' && s.replyThreadAliases?.[rootId]) {
-        if (deps.doesBotAnswerTopicWithoutMention(peerId, chatId, currentAppId) !== false) {
+        if (deps.doesBotAnswerTopicWithoutMention(peerId, chatId, rootId, currentAppId) !== false) {
           thirdBotContinuesViaAlias = true;
           break;
         }

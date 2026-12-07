@@ -84,7 +84,8 @@ const after = flag => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1
 const logFile = after('--log-file');
 const ev = o => fs.appendFileSync(cfg.events, JSON.stringify({ t: Date.now(), pid: process.pid, ...o }) + '\\n');
 ev({ kind: 'start', args });
-const home = path.join(cfg.home, '.gemini', 'antigravity-cli');
+const appDataDir = after('--app_data_dir');
+const home = path.join(cfg.home, '.gemini', appDataDir || 'antigravity-cli');
 const logs = path.join(home, 'brain', cfg.conversationId, '.system_generated', 'logs');
 for (const dir of [logs, path.join(home, 'conversations'), path.join(home, 'presence')]) fs.mkdirSync(dir, { recursive: true });
 let presence;

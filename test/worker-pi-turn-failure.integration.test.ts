@@ -26,14 +26,30 @@ afterEach(async () => {
   root = undefined;
 });
 
-async function waitUntil(check: () => boolean, logs: string[]): Promise<void> {
-  const deadline = Date.now() + 15_000;
+// This test spawns a real worker process that loads the full worker module
+// graph. On a loaded CI runner (the full Bun shard runs hundreds of files with
+// concurrent child processes) the worker cold start — spawn, TS module load,
+// init and bridge attach — can take well over the old shared 15s budget: two
+// CI runs on 2026-12-01 saw the first "Worker started" line only ~14.6s after
+// the test began, so the boot readiness wait expired before the bridge marker
+// appeared. Boot readiness therefore gets its own generous budget; the waits
+// after the transcript is appended only poll an already-booted worker.
+const WORKER_BOOT_TIMEOUT_MS = 60_000;
+const TURN_SETTLE_TIMEOUT_MS = 30_000;
+const TEST_TIMEOUT_MS = 120_000;
+
+async function waitUntil(
+  check: () => boolean,
+  logs: string[],
+  timeoutMs: number = TURN_SETTLE_TIMEOUT_MS,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (check()) return;
     if (child?.exitCode !== null || child?.signalCode !== null) throw new Error(`Worker exited\n${logs.join('')}`);
     await new Promise(done => setTimeout(done, 20));
   }
-  throw new Error(`Timed out\n${logs.join('')}`);
+  throw new Error(`Timed out after ${timeoutMs}ms\n${logs.join('')}`);
 }
 
 describe('Pi worker: a turn Pi aborts on an unresolvable model credential', () => {
@@ -53,6 +69,8 @@ describe('Pi worker: a turn Pi aborts on an unresolvable model credential', () =
     // worker happened to check the screen before the busy line was drawn.
     writeFileSync(fakePi, `#!/usr/bin/env node
 process.stdout.write('Working...\\n');
+const submitReady = process.env.BOTMUX_PI_SUBMIT_READY_NONCE;
+if (submitReady) process.stdout.write('\\x1b]7501;state=idle:kind=botmux-submit-ready:id=' + submitReady + '\\x07');
 process.stdin.resume();
 import('node:fs').then(({ readFileSync }) => {
   const settle = setInterval(() => {
@@ -86,7 +104,7 @@ setInterval(() => {}, 1000);
       backendType: 'pty', prompt: 'review the PR', larkAppId: 'app_test', larkAppSecret: 'test-only',
       turnId: 'om_pi_turn',
     } satisfies DaemonToWorker);
-    await waitUntil(() => logs.some(line => line.includes('Codex bridge fresh-empty:')), logs);
+    await waitUntil(() => logs.some(line => line.includes('Codex bridge fresh-empty:')), logs, WORKER_BOOT_TIMEOUT_MS);
 
     const at = () => new Date().toISOString();
     const errorMessage = 'API key auth failed for provider super-relay: Failed to resolve API key for provider "super-relay" from shell command: bytedcli auth get-bytecloud-jwt-token';
@@ -113,5 +131,5 @@ setInterval(() => {}, 1000);
     const terminal = messages.find(msg => msg.type === 'turn_terminal');
     expect(terminal).toMatchObject({ turnId: 'om_pi_turn', status: 'failed', errorCode: 'pi_credential_unavailable' });
     expect(messages.indexOf(finals[0])).toBeLessThan(messages.indexOf(terminal!));
-  }, 30_000);
+  }, TEST_TIMEOUT_MS);
 });

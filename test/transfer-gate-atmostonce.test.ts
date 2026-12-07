@@ -103,7 +103,7 @@ async function forkThroughOpenTransferGate(
   expect(replacementSend).not.toHaveBeenCalled(); // buffered behind the gate
 
   releaseDetach(true);
-  await expect(moving).resolves.toEqual({ ok: true });
+  await expect(moving).resolves.toMatchObject({ ok: true });
 
   return replacementSend.mock.calls.map((c) => c[0] as any).find((m) => m?.type === 'message');
 }
@@ -169,7 +169,7 @@ describe('transfer-gate atMostOnce forwarding (codex #818 P1-5)', () => {
     expect(forkMock).not.toHaveBeenCalled();
     releaseDetach(true);
     releaseCleanup();
-    await expect(moving).resolves.toEqual({ ok: true });
+    await expect(moving).resolves.toMatchObject({ ok: true });
     expect(forkMock).toHaveBeenCalledTimes(1);
     expect(retired).toEqual([1]);
     expect(admission).toHaveBeenLastCalledWith('accepted');

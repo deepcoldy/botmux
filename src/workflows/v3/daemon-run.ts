@@ -1,3 +1,6 @@
+import { unexecutedCapacityPreparations } from './execution-capacity-rollback.js';
+import type { V3WorkflowGateApproval } from './event-contract.js';
+import { workflowGateApprovalFromEvents } from './human-gate-policy.js';
 import { chatBoundWorkflowWriteOptions } from './botmux-host-policy.js';
 /**
  * Daemon-driven v3 run — the Feishu-product execution path (vs `cli-run.ts`'s
@@ -853,6 +856,8 @@ export interface V3DaemonRunDeps {
   baseDir?: string;
   /** bot config source (default live bots.json) — injectable for tests. */
   loadBots?: () => BotConfig[];
+  /** Live host authority: actor revocation or deleted/paused tasks stop auto approval. */
+  isWorkflowGateActorAllowed?: (approval: V3WorkflowGateApproval) => boolean;
   /** Build the ephemeral pool's runNode — injectable for tests. Default = real pool. */
   makeRunNode?: (resolveLarkAppSecret: (larkAppId: string) => string | undefined) => V3RuntimeDeps['runNode'];
   /** Manifest validator — injectable for tests. Default = real readAndValidateManifest wrapper. */
@@ -888,6 +893,25 @@ export interface V3DaemonRunDeps {
   now?: () => number;
   /** Observability sink for external transport failures. */
   onExternalError?: V3RuntimeDeps['onExternalError'];
+}
+
+function automaticApprovalForRun(
+  runDir: string,
+  deps: Pick<V3DaemonRunDeps, 'loadBots' | 'isWorkflowGateActorAllowed'>,
+): V3WorkflowGateApproval | undefined {
+  const events = readJournal(join(runDir, 'journal.ndjson'));
+  if (!events.some(event => event.type === 'runStarted' && event.workflowGateApproval)) return undefined;
+  const envelope = readRunEnvelope(runDir);
+  if (envelope.kind !== 'ok' || envelope.envelope.source.kind !== 'saved_definition') return undefined;
+  const binding = envelope.envelope.chatBinding;
+  const approval = workflowGateApprovalFromEvents(
+    events,
+    (deps.loadBots ?? loadBotConfigs)().find(bot => bot.larkAppId === binding?.larkAppId),
+    binding,
+  );
+  // The live host authority seam is mandatory: an offline/dev caller does
+  // not gain automatic approval from a journal stamp alone.
+  return approval && deps.isWorkflowGateActorAllowed?.(approval) === true ? approval : undefined;
 }
 
 /**
@@ -986,10 +1010,29 @@ export async function driveV3Run(runId: string, deps: V3DaemonRunDeps): Promise<
     ),
     ...(deps.cancelSignal ? { cancelSignal: deps.cancelSignal } : {}),
     // Real BOTMUX_* identity env for worker CLI children (see RunNodeRequest.chatBinding).
+    ...(context.envelope?.creatorBirthRef ? { creatorBirthRef: context.envelope.creatorBirthRef } : {}),
     ...(binding ? { chatBinding: binding } : {}),
   };
 
-  const outcome = await runWorkflow(dag, runtimeDeps, opts);
+  let outcome: V3RunOutcome;
+  for (;;) {
+    outcome = await runWorkflow(dag, runtimeDeps, opts);
+    if (outcome.reason !== 'awaitingGate' && outcome.reason !== 'awaitingExternal') break;
+    let advanced = false;
+    for (const gate of outcome.pendingWaits) {
+      // Read after the async drive and for each gate: disabling the flag while
+      // a worker runs affects its next approval. Legacy/non-opted-in runs have no stamp.
+      const approval = automaticApprovalForRun(runDir, deps);
+      if (!approval || deps.cancelSignal?.aborted) break;
+      const selected = gate.approveOptions.find(option => gate.options.includes(option));
+      if (!selected) continue;
+      const decision = resolveV3GateClick(baseDir, runId, {
+        waitId: gate.waitId, selected, by: approval.ownerOpenId, automaticApproval: approval,
+      });
+      if (decision.kind === 'resolved' || decision.kind === 'voided') advanced = true;
+    }
+    if (!advanced) break;
+  }
 
   if (wasAlreadyTerminal) {
     // Re-drive of an already-finished run: no work re-ran, so don't re-post
@@ -1081,7 +1124,7 @@ export type V3GateClickOutcome =
 export function resolveV3GateClick(
   baseDir: string,
   runId: string,
-  input: { waitId: string; selected: string; by: string },
+  input: { waitId: string; selected: string; by: string; automaticApproval?: V3WorkflowGateApproval },
 ): V3GateClickOutcome {
   const runDir = safeRunDir(baseDir, runId);
   const journalPath = join(runDir, 'journal.ndjson');
@@ -1112,6 +1155,11 @@ export function resolveV3GateClick(
     }
   }
   if (!canResolveGateWait(wait, input.by)) return { kind: 'unauthorized' };
+  if (input.automaticApproval) {
+    const origin = readJournal(journalPath).find(event => event.type === 'runStarted')?.workflowGateApproval;
+    if (input.by !== input.automaticApproval.ownerOpenId
+      || JSON.stringify(origin) !== JSON.stringify(input.automaticApproval)) return { kind: 'unauthorized' };
+  }
   const resolution = selectedResolution(wait, input.selected);
   if (!resolution) return { kind: 'stale-run', reason: 'no-wait' };
 
@@ -1121,6 +1169,7 @@ export function resolveV3GateClick(
     resolution,
     input.by,
     input.selected,
+    input.automaticApproval,
   );
   if (!settled.changed) {
     return { kind: 'already-settled', status: settled.wait.status };
@@ -1144,6 +1193,8 @@ export function resolveV3GateClick(
   // the node re-gates under its new definition — and the wait must say so.
   const recorded = withJournalMutationSync(journalPath, ({ events: latest, append }) => {
     if (gateVoidedByRevision(latest, input.waitId)) return false;
+    // A concurrent cancel must not turn an automatic decision into new work.
+    if (input.automaticApproval && materialize([...latest]).runStatus !== 'running') return false;
     append({
       type: 'gateResolved',
       // nodeId from the WAIT FILE, not caller input (codex review #1): the wait is
@@ -1155,6 +1206,7 @@ export function resolveV3GateClick(
       resolution,
       by: input.by,
       selected: input.selected,
+      ...(input.automaticApproval ? { automaticApproval: input.automaticApproval } : {}),
       ...(trustedHost
         ? { hostApproval: trustedHost.hostApproval }
         : resolvedWait.hostApproval ? { hostApproval: resolvedWait.hostApproval } : {}),
@@ -1616,6 +1668,7 @@ export interface V3GateRunnerDeps {
   onDriveEnd?: (runId: string) => void | Promise<void>;
   /** runtime deps passthrough (tests inject; daemon uses real pool). */
   loadBots?: V3DaemonRunDeps['loadBots'];
+  isWorkflowGateActorAllowed?: V3DaemonRunDeps['isWorkflowGateActorAllowed'];
   makeRunNode?: V3DaemonRunDeps['makeRunNode'];
   validateManifest?: V3DaemonRunDeps['validateManifest'];
   maxParallel?: number;
@@ -1757,6 +1810,7 @@ export function createV3GateRunner(deps: V3GateRunnerDeps) {
                   const outcome = await driveV3Run(runId, {
                     baseDir,
                     loadBots: deps.loadBots,
+                    isWorkflowGateActorAllowed: deps.isWorkflowGateActorAllowed,
                     makeRunNode: deps.makeRunNode,
                     validateManifest: deps.validateManifest,
                     maxParallel: deps.maxParallel,
@@ -1863,6 +1917,7 @@ export function createV3GateRunner(deps: V3GateRunnerDeps) {
       return;
     }
     for (const rec of recs) {
+      const autoDrive = rec.repost.length > 0 && !!automaticApprovalForRun(rec.runDir, deps);
       if (rec.binding) {
         // When `resume` is true a self-healed gate lets the run be re-driven, and
         // that drive (driveV3Run, suspend mode) re-posts every STILL-pending gate
@@ -1870,7 +1925,7 @@ export function createV3GateRunner(deps: V3GateRunnerDeps) {
         // card in the "one gate healed + another still pending" case, so skip it
         // and let the drive own the re-post (codex nit #10). The blocked/loop/
         // revisit grant reposts always carry resume:false, so they're unaffected.
-        if (!rec.resume) {
+        if (!rec.resume && !autoDrive) {
           for (const gate of rec.repost) {
             try {
               await postGateCardOnce(rec.binding, gate, rec.runId);
@@ -1901,7 +1956,7 @@ export function createV3GateRunner(deps: V3GateRunnerDeps) {
           }
         }
       }
-      if (rec.resume) driveDetached(rec.runId);
+      if (rec.resume || autoDrive) driveDetached(rec.runId);
     }
   }
 
@@ -1961,7 +2016,7 @@ export function reconcileV3PendingGates(baseDir: string = defaultBaseDir(), owne
         snap.runStatus === 'failed' ||
         snap.runStatus === 'cancelled'
       ) {
-        if (!hasOpenAttempts) continue;
+        if (!hasOpenAttempts && unexecutedCapacityPreparations(runDir, runId, events).length === 0) continue;
         const binding = readV3RunChatBinding(runDir);
         if (ownerLarkAppId && binding?.larkAppId !== ownerLarkAppId) continue;
         if (!binding) continue;
@@ -2225,6 +2280,7 @@ function reconcileOneRun(
         resolution: wait.status,
         by: wait.by ?? 'system',
         selected: wait.selected,
+        ...(wait.automaticApproval ? { automaticApproval: wait.automaticApproval } : {}),
         ...(trustedHostGate
           ? { hostApproval: trustedHostGate.hostApproval }
           : wait.hostApproval ? { hostApproval: wait.hostApproval } : {}),

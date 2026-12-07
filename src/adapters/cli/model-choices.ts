@@ -1,4 +1,5 @@
 import type { CliId } from './types.js';
+import { QODER_MODEL_CHOICES } from '../../services/qoder-model-catalog.js';
 
 /** Static model metadata shared by adapters and the Dashboard.
  * Keep this module free of adapter construction, executable lookup and I/O:
@@ -98,6 +99,10 @@ export const CLI_MODEL_CHOICES: Readonly<Record<CliId, readonly string[] | undef
   'remote-runner': undefined,
   nca: undefined,
   atomcode: undefined,
+  // Tier aliases listed by `codebuddy --help` (2.188.0); the concrete model
+  // IDs in that same list are accepted too.
+  codebuddy: ['default-model', 'deep-model', 'balanced-model', 'fast-model'],
+  qodercli: [...QODER_MODEL_CHOICES],
   'codem': undefined,
   // Personal providers are discovered on demand; never perform I/O here.
   zcode: undefined,

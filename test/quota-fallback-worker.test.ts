@@ -15,6 +15,30 @@ const mocks = vi.hoisted(() => ({
   deleteMessage: vi.fn(),
 }));
 
+const lifecycleHooks = vi.hoisted(() => vi.fn());
+const recoveryTerminals = vi.hoisted(() => vi.fn());
+vi.mock('../src/services/session-lifecycle-hooks.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/services/session-lifecycle-hooks.js')>();
+  return {
+    ...actual,
+    emitSessionLifecycleHook: (...args: Parameters<typeof actual.emitSessionLifecycleHook>) => {
+      lifecycleHooks(args[1], args[2]);
+      return actual.emitSessionLifecycleHook(...args);
+    },
+  };
+});
+
+vi.mock('../src/services/ordinary-turn-recovery.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/services/ordinary-turn-recovery.js')>();
+  return {
+    ...actual,
+    handleOrdinaryTurnRecoveryTerminal: (...args: Parameters<typeof actual.handleOrdinaryTurnRecoveryTerminal>) => {
+      recoveryTerminals((args[1] as { turnId?: string }).turnId);
+      return actual.handleOrdinaryTurnRecoveryTerminal(...args);
+    },
+  };
+});
+
 vi.mock('@larksuiteoapi/node-sdk', () => {
   class FakeClient { constructor(public opts: Record<string, unknown>) {} }
   return { Client: FakeClient };
@@ -55,6 +79,9 @@ import type { CliUsageLimitState } from '../src/utils/cli-usage-limit.js';
 import { __testOnly_resetQuotaFallbackEvents } from '../src/services/quota-fallback.js';
 import { startQuotaFallbackChainSwitch } from '../src/core/quota-fallback-chain-switch.js';
 import { withBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
+import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
+import { replyCardKey } from '../src/core/turn-reply-card.js';
+import { config } from '../src/config.js';
 
 const SOURCE = 'cli_qfsource';
 const TARGET = 'cli_qftarget';
@@ -485,6 +512,7 @@ describe('same-bot quota fallback chain wiring', () => {
   function setupChain(
     sessionReply: ReturnType<typeof vi.fn>,
     startSwitch: (ds: DaemonSession, trigger: any) => boolean,
+    notifyOwner?: ReturnType<typeof vi.fn>,
   ): void {
     initWorkerPool({
       sessionReply,
@@ -492,6 +520,7 @@ describe('same-bot quota fallback chain wiring', () => {
       getActiveCount: () => 1,
       closeSession: vi.fn(),
       startQuotaFallbackChainSwitch: startSwitch,
+      ...(notifyOwner ? { notifyOwner } : {}),
     } as any);
   }
 
@@ -507,8 +536,9 @@ describe('same-bot quota fallback chain wiring', () => {
 
   it('hands a limited edge to the chain before the owner notice and backup-bot handoff', async () => {
     const sessionReply = vi.fn(async () => 'om_reply');
-    const chain = vi.fn(() => true);
-    setupChain(sessionReply, chain);
+    const chain = vi.fn((..._args: any[]) => true);
+    const notifyOwner = vi.fn(async () => {});
+    setupChain(sessionReply, chain, notifyOwner);
     const worker = fakeWorker();
     const ds = makeDs({ worker, workerPort: 9999 });
     __testOnly_setupWorkerHandlers(ds, worker);
@@ -518,6 +548,8 @@ describe('same-bot quota fallback chain wiring', () => {
 
     expect(chain).toHaveBeenCalledTimes(1);
     expect(chain.mock.calls[0]![1]).toMatchObject({ kind: 'rate', transient: false, sourceTurnId: TURN, worker });
+    await chain.mock.calls[0]![1].notifyOwner('x');
+    expect(notifyOwner).toHaveBeenCalledWith(SOURCE, 'x');
     expect(sessionReply.mock.calls.filter(call => String(call[1]).includes('<at id=ou_owner>'))).toHaveLength(0);
     expect(fallbackReplies(sessionReply)).toHaveLength(0);
   });
@@ -568,7 +600,7 @@ describe('same-bot quota fallback chain wiring', () => {
 
   it('marks a rate limit without a provider reset time as transient', async () => {
     const sessionReply = vi.fn(async () => 'om_reply');
-    const chain = vi.fn(() => true);
+    const chain = vi.fn((..._args: any[]) => true);
     setupChain(sessionReply, chain);
     const worker = fakeWorker();
     const ds = makeDs({ worker, workerPort: 9999 });
@@ -581,6 +613,26 @@ describe('same-bot quota fallback chain wiring', () => {
     await flush();
 
     expect(chain.mock.calls[0]![1]).toMatchObject({ kind: 'rate', transient: true });
+    // No owner DM wired: the switch must see that and keep its own fallback.
+    expect(chain.mock.calls[0]![1].notifyOwner).toBeUndefined();
+  });
+
+  it('passes no owner DM on a TraeX quota terminal when the daemon wired none', async () => {
+    const sessionReply = vi.fn(async () => 'om_reply');
+    const chain = vi.fn((..._args: any[]) => true);
+    setupChain(sessionReply, chain);
+    const worker = fakeWorker();
+    const ds = makeDs({ worker, workerPort: 9999 });
+    __testOnly_setupWorkerHandlers(ds, worker);
+
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: TURN,
+      status: 'failed', errorCode: 'traex_usage_limit_exceeded',
+    });
+    await flush();
+
+    expect(chain).toHaveBeenCalledTimes(1);
+    expect(chain.mock.calls[0]![1].notifyOwner).toBeUndefined();
   });
 
   it('keeps the existing notice and handoff when the chain declines', async () => {
@@ -641,8 +693,9 @@ describe('same-bot quota fallback chain wiring', () => {
 
   it('treats a TraeX quota failure terminal as a usage limit', async () => {
     const sessionReply = vi.fn(async () => 'om_reply');
-    const chain = vi.fn(() => true);
-    setupChain(sessionReply, chain);
+    const chain = vi.fn((..._args: any[]) => true);
+    const notifyOwner = vi.fn(async () => {});
+    setupChain(sessionReply, chain, notifyOwner);
     const worker = fakeWorker();
     const ds = makeDs({ worker, workerPort: 9999 });
     __testOnly_setupWorkerHandlers(ds, worker);
@@ -655,6 +708,8 @@ describe('same-bot quota fallback chain wiring', () => {
 
     expect(chain).toHaveBeenCalledTimes(1);
     expect(chain.mock.calls[0]![1]).toMatchObject({ kind: 'usage', sourceTurnId: TURN, worker });
+    await chain.mock.calls[0]![1].notifyOwner('x');
+    expect(notifyOwner).toHaveBeenCalledWith(SOURCE, 'x');
   });
 
   it('hands a TraeX quota terminal to the backup bot when the chain declines', async () => {
@@ -701,5 +756,203 @@ describe('same-bot quota fallback chain wiring', () => {
     });
     await flush();
     expect(fallbackReplies(sessionReply)).toHaveLength(1);
+  });
+
+  function refusalTerminal(ds: DaemonSession, worker: any, extra: Record<string, unknown> = {}): void {
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: TURN,
+      status: 'failed', errorCode: 'provider_invalid_request', retryable: false, safetyRefusal: true, ...extra,
+    });
+  }
+  const interactiveReplies = (sessionReply: ReturnType<typeof vi.fn>) =>
+    sessionReply.mock.calls.filter(call => (call as unknown[])[2] === 'interactive');
+
+  function registerSource(replyCardMode: 'legacy' | 'unified'): void {
+    registerBot({
+      larkAppId: SOURCE, larkAppSecret: 'source-secret', cliId: 'claude-code', allowedUsers: ['ou_owner'],
+      disableStreamingCard: replyCardMode === 'legacy', replyCardMode,
+      quotaFallbackBot: { enabled: true, targetAppId: TARGET, kinds: ['usage', 'rate'], message: 'Fixed daemon handoff.' },
+    } as any);
+  }
+
+  function refusalDs(chain: ReturnType<typeof vi.fn>, sessionReply: ReturnType<typeof vi.fn>, session: Record<string, unknown> = {}) {
+    setupChain(sessionReply, chain as any);
+    const worker = fakeWorker();
+    const ds = makeDs({ worker, workerPort: 9999 });
+    Object.assign(ds.session, { cliId: 'claude-code', ...session });
+    recordTerminalFailure(ds);
+    __testOnly_setupWorkerHandlers(ds, worker);
+    return { ds, worker };
+  }
+
+  /** Everything the turn's failure leaves behind. */
+  const failureTrace = (ds: DaemonSession, sessionReply: ReturnType<typeof vi.fn>) => {
+    const card = new TurnReplyCardStore(config.session.dataDir).read(replyCardKey(ds, TURN));
+    return {
+      cards: interactiveReplies(sessionReply).length,
+      cardPhase: card?.phase,
+      lastTurn: ds.session.lastTurn ? { outcome: ds.session.lastTurn.outcome, errorCode: (ds.session.lastTurn as any).errorCode } : undefined,
+      attention: ds.agentAttention?.kind,
+      hooks: lifecycleHooks.mock.calls.filter(([event]) => event === 'session.requires_attention').map(([, body]) => body.reason),
+      recoveryTerminals: recoveryTerminals.mock.calls.filter(([turnId]) => turnId === TURN).length,
+    };
+  };
+
+  type FailureTrace = ReturnType<typeof failureTrace>;
+  /** Waits for the failure handling to land instead of a fixed number of ticks. */
+  const failedUsually = (mode: 'legacy' | 'unified') => (trace: FailureTrace) =>
+    trace.lastTurn !== undefined && (mode === 'legacy' ? trace.cards >= 1 : trace.cardPhase === 'failed');
+  async function settledTrace(ds: DaemonSession, sessionReply: ReturnType<typeof vi.fn>, until: (trace: FailureTrace) => boolean) {
+    await vi.waitFor(() => expect(until(failureTrace(ds, sessionReply))).toBe(true), { timeout: 5_000, interval: 5 });
+    await flush();
+    return failureTrace(ds, sessionReply);
+  }
+
+  /** Run one refusal terminal through a chain stub; `settle` decides it. */
+  let replacedDs: DaemonSession | undefined;
+  async function runRefusal(
+    replyCardMode: 'legacy' | 'unified',
+    chainTakes: boolean,
+    settle?: (trigger: any) => Promise<void> | void,
+    onDs?: (ds: DaemonSession) => void,
+    until: (trace: FailureTrace) => boolean = failedUsually(replyCardMode),
+  ) {
+    registerSource(replyCardMode);
+    lifecycleHooks.mockClear();
+    recoveryTerminals.mockClear();
+    const sessionReply = vi.fn(async () => 'om_reply');
+    const chain = vi.fn((..._args: any[]) => chainTakes);
+    const { ds, worker } = refusalDs(chain, sessionReply);
+    onDs?.(ds);
+    refusalTerminal(ds, worker);
+    await flush();
+    const held = failureTrace(ds, sessionReply);
+    if (settle) await settle(chain.mock.calls[0]![1]);
+    return { ds, chain, held, after: await settledTrace(ds, sessionReply, until) };
+  }
+
+  /** Hold a refusal, move the session to another worker, then fail the held turn. */
+  async function replacedThenFailed(mode: 'legacy' | 'unified', meanwhile: (ds: DaemonSession) => void,
+    until: (trace: FailureTrace) => boolean) {
+    return runRefusal(mode, true, async trigger => {
+      const ds = replacedDs!;
+      ds.worker = fakeWorker() as any;
+      ds.workerGeneration = (ds.workerGeneration ?? 0) + 1;
+      ds.session.workerGeneration = ds.workerGeneration;
+      meanwhile(ds);
+      await trigger.settleRefusedTurn('failed');
+    }, ds => { replacedDs = ds; }, until);
+  }
+
+  describe.each(['legacy', 'unified'] as const)('safety refusal with %s reply cards', mode => {
+    it('a switch that does not go ahead leaves exactly what an untaken refusal leaves', async () => {
+      const usual = await runRefusal(mode, false);
+      expect(usual.after.lastTurn).toBeDefined();
+      expect(usual.after.recoveryTerminals).toBe(1);
+      expect(usual.after.cardPhase ?? 'legacy').toBe(mode === 'unified' ? 'failed' : 'legacy');
+      if (mode === 'legacy') expect(usual.after).toMatchObject({ cards: 1, attention: 'blocked', hooks: ['claude_terminal_failure_unrecovered'] });
+
+      const declined = await runRefusal(mode, true, trigger => trigger.settleRefusedTurn('failed'));
+      // Held untouched until the switch decides.
+      expect(declined.held).toMatchObject({ cards: 0, lastTurn: undefined, attention: undefined, hooks: [] });
+      expect(declined.held.cardPhase).not.toBe('failed');
+      expect(declined.after).toEqual(usual.after);
+    });
+
+    it('a held turn whose worker was replaced meanwhile (/restart, idle suspend…) fails exactly like an untaken refusal', async () => {
+      const usual = await runRefusal(mode, false);
+      const replaced = await replacedThenFailed(mode, () => {}, failedUsually(mode));
+      expect(replaced.held).toMatchObject({ cards: 0, lastTurn: undefined, hooks: [] });
+      expect(replaced.after).toEqual(usual.after);
+    });
+
+    it.each([
+      ['already settled', { turnId: 'om_newer', outcome: 'delivered', at: 1 }],
+      ['still running', undefined],
+    ])('a held turn failed behind a newer turn that is %s shows its failure but leaves the session status alone', async (_name, newerLastTurn) => {
+      const replaced = await replacedThenFailed(mode, ds => {
+        ds.lastCliInputTurnId = 'om_newer';
+        if (newerLastTurn) ds.session.lastTurn = { ...newerLastTurn, at: Date.now() } as any;
+      }, trace => (mode === 'legacy' ? trace.cards >= 1 : trace.cardPhase === 'failed'));
+      expect(replaced.after.lastTurn).toEqual(newerLastTurn ? { outcome: 'delivered', errorCode: undefined } : undefined);
+      expect(replaced.ds.session.lastTurn?.turnId).toBe(newerLastTurn ? 'om_newer' : undefined);
+      expect(replaced.after).toMatchObject({ attention: undefined, hooks: [] });
+    });
+
+    it('a held turn failed after /close neither raises attention nor fires the hook', async () => {
+      const closed = await replacedThenFailed(mode, ds => {
+        ds.worker = null as any;
+        ds.session.status = 'closed' as any;
+      }, trace => (mode === 'legacy' ? trace.cards >= 1 : true));
+      expect(closed.after).toMatchObject({ attention: undefined, hooks: [] });
+      if (mode === 'legacy') expect(closed.after.cards).toBe(1);
+      else {
+        // No card is filled in for a closed session.
+        expect(closed.after.cards).toBe(closed.held.cards);
+        expect(closed.after.cardPhase).not.toBe('failed');
+      }
+    });
+
+    it('a switch that goes ahead retires the turn without a failure', async () => {
+      const switched = await runRefusal(mode, true, trigger => trigger.settleRefusedTurn('switched'), undefined, () => true);
+      expect(switched.chain.mock.calls[0]![1]).toMatchObject({ kind: 'refusal', sourceTurnId: TURN });
+      expect(switched.after).toMatchObject({ lastTurn: undefined, attention: undefined, hooks: [], recoveryTerminals: 0 });
+      expect(switched.after.cardPhase).not.toBe('failed');
+      expect(switched.after.cards).toBe(switched.held.cards);
+    });
+  });
+
+  it('settles the held turn once, even if the switch reports twice', async () => {
+    const once = await runRefusal('legacy', true, async trigger => {
+      await trigger.settleRefusedTurn('failed');
+      await trigger.settleRefusedTurn('failed');
+    });
+    await flush();
+    expect(once.after.cards).toBe(1);
+  });
+
+  it('settles a switch declined while the terminal is still being received', async () => {
+    registerSource('legacy');
+    lifecycleHooks.mockClear();
+    const sessionReply = vi.fn(async () => 'om_reply');
+    const chain = vi.fn((_ds: any, trigger: any) => { void trigger.settleRefusedTurn('failed'); return true; });
+    const { ds, worker } = refusalDs(chain, sessionReply);
+    refusalTerminal(ds, worker);
+    expect(await settledTrace(ds, sessionReply, failedUsually('legacy'))).toMatchObject({ cards: 1, attention: 'blocked' });
+  });
+
+  it.each([
+    ['an invalid request without the refusal flag', {}, { safetyRefusal: undefined }],
+    ['a flagged terminal from another CLI', { cliId: 'traex' }, {}],
+    ['a VC meeting receiver session', { vcMeetingReceiver: { meetingId: 'm1' } }, {}],
+  ])('does not offer %s to the chain', async (_name, session, extra) => {
+    const sessionReply = vi.fn(async () => 'om_reply');
+    const chain = vi.fn((..._args: any[]) => true);
+    const { ds, worker } = refusalDs(chain, sessionReply, session);
+    refusalTerminal(ds, worker, extra);
+    await flush();
+    expect(chain).not.toHaveBeenCalled();
+  });
+
+  it('ignores a replay mark sent over IPC: a stale worker cannot pass it off as a held turn', async () => {
+    registerSource('legacy');
+    const sessionReply = vi.fn(async () => 'om_reply');
+    const { ds, worker } = refusalDs(vi.fn((..._args: any[]) => false), sessionReply);
+    ds.worker = fakeWorker() as any;
+    refusalTerminal(ds, worker, { botmuxRefusalReplay: 'failed' });
+    await flush();
+    expect(interactiveReplies(sessionReply)).toHaveLength(0);
+    expect(ds.session.lastTurn).toBeUndefined();
+  });
+
+  it('settles an async HTTP caller with the failure instead of switching behind it', async () => {
+    const sessionReply = vi.fn(async () => 'om_reply');
+    const chain = vi.fn((..._args: any[]) => true);
+    const { ds, worker } = refusalDs(chain, sessionReply);
+    (ds as any).asyncTriggerResults = new Map([[TURN, { status: 'pending', createdAt: Date.now() }]]);
+    refusalTerminal(ds, worker);
+    await vi.waitFor(() => expect((ds as any).asyncTriggerResults.get(TURN).status).toBe('failed'), { timeout: 5_000, interval: 5 });
+    expect(chain).not.toHaveBeenCalled();
+    expect((ds as any).asyncTriggerResults.get(TURN)).toMatchObject({ status: 'failed', terminalErrorCode: 'provider_invalid_request' });
   });
 });

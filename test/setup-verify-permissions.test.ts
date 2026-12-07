@@ -10,13 +10,15 @@ import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 vi.mock('@larksuiteoapi/node-sdk', () => {
   const scopeListMock = vi.fn();
   const scopeApplyMock = vi.fn();
+  const clientCtor = vi.fn();
   // bun's vi.mock replaces the module but does not surface extra named
   // exports like `__scopeListMock` (measured: scopeListMock is undefined and
   // every `beforeEach` throws). Stash the spies on globalThis so the test
   // body can reset them under both runners.
-  (globalThis as { __botmuxSetupVerifySdkMocks?: { scopeListMock: ReturnType<typeof vi.fn>; scopeApplyMock: ReturnType<typeof vi.fn> } }).__botmuxSetupVerifySdkMocks = {
+  (globalThis as { __botmuxSetupVerifySdkMocks?: { scopeListMock: ReturnType<typeof vi.fn>; scopeApplyMock: ReturnType<typeof vi.fn>; clientCtor: ReturnType<typeof vi.fn> } }).__botmuxSetupVerifySdkMocks = {
     scopeListMock,
     scopeApplyMock,
+    clientCtor,
   };
   class FakeClient {
     application = { scope: { list: scopeListMock, apply: scopeApplyMock } };
@@ -24,7 +26,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
     // 411 guard) instead of the generated scope.list; delegate to the same
     // scopeListMock so existing mockResolved/mockRejected setups still apply.
     request = (...args: unknown[]) => scopeListMock(...args);
-    constructor(_: unknown) {}
+    constructor(options: unknown) { clientCtor(options); }
   }
   return {
     Client: FakeClient,
@@ -47,14 +49,18 @@ import {
   DOC_WATCH_SCOPES,
   VC_MEETING_BOT_EVENTS,
   VC_MEETING_FEATURE_SCOPES,
+  VC_MEETING_REALTIME_VOICE_SCOPES,
+  checkVcMeetingPreflightScopes,
   APP_SLASH_COMMAND_FEATURE_SCOPES,
 } from '../src/setup/verify-permissions.js';
+import { LARK_UNSUPPORTED_IMPORT_SCOPES } from '../src/utils/lark-scope-catalog.js';
 import { DOC_COMMENT_OAUTH_SCOPES } from '../src/utils/user-token.js';
 
-const { scopeListMock, scopeApplyMock } = (globalThis as {
+const { scopeListMock, scopeApplyMock, clientCtor } = (globalThis as {
   __botmuxSetupVerifySdkMocks: {
     scopeListMock: ReturnType<typeof vi.fn>;
     scopeApplyMock: ReturnType<typeof vi.fn>;
+    clientCtor: ReturnType<typeof vi.fn>;
   };
 }).__botmuxSetupVerifySdkMocks;
 
@@ -63,6 +69,7 @@ const fetchMock = vi.fn();
 beforeEach(() => {
   scopeListMock.mockReset();
   scopeApplyMock.mockReset();
+  clientCtor.mockClear();
   fetchMock.mockReset();
   vi.stubGlobal('fetch', fetchMock);
 });
@@ -152,6 +159,16 @@ describe('validateCredentials', () => {
     fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => ({ code: 0, tenant_access_token: 'x' }) });
     await validateCredentials('cli_x', 'sec', 'lark');
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain('open.larksuite.com');
+  });
+
+  it('uses a custom OpenAPI origin without changing console deep links', async () => {
+    fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => ({ code: 0, tenant_access_token: 'x' }) });
+    await validateCredentials('cli_x', 'sec', 'feishu', { openApiBaseUrl: 'https://open-api.example.com/' });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('https://open-api.example.com/open-apis/auth/v3/tenant_access_token/internal');
+    expect(buildScopeDeepLink('cli_x', 'im:message', 'feishu')).toBe(
+      'https://open.feishu.cn/app/cli_x/auth?q=im%3Amessage&op_from=openapi&token_type=tenant',
+    );
+    expect(buildEventSubDeepLink('cli_x', 'lark')).toBe('https://open.larksuite.com/app/cli_x/dev-config/event-sub');
   });
 });
 
@@ -246,6 +263,12 @@ describe('checkRequiredScopes (helper, not in main path)', () => {
     if (!r.ok) expect(r.error).toBe('need_self_manage');
   });
 
+  it('passes a custom origin to the SDK domain', async () => {
+    scopeListMock.mockResolvedValue({ code: 0, data: { scopes: [] } });
+    await checkRequiredScopes('cli_x', 'sec', 'lark', 'https://open-api.example.com/');
+    expect(clientCtor).toHaveBeenCalledWith(expect.objectContaining({ domain: 'https://open-api.example.com' }));
+  });
+
   it('classifies SDK throw as network', async () => {
     scopeListMock.mockRejectedValue(new Error('network'));
     const r = await checkRequiredScopes('cli_x', 'sec', 'feishu');
@@ -302,6 +325,13 @@ describe('deep-link builders', () => {
     // 主线收敛到 2 步: 权限申请 + 重定向 URL (PersonalAgent 默认配好事件/bot 不再列)
     expect(steps.length).toBe(2);
     for (const s of steps) expect(s.url).toContain('open.larksuite.com');
+    // 手动导入提示里的文件必须与 writeScopesJsonToConfigDir 按品牌写出的路径一致，
+    // 否则混合品牌顺序 setup 后提示会指向被另一品牌覆盖的清单。
+    expect(steps[0].title).toContain('~/.botmux/lark-scopes.lark.json');
+    expect(steps[0].title).not.toContain('~/.botmux/lark-scopes.json');
+    const feishuSteps = buildRemainingSteps('cli_x', 'feishu');
+    expect(feishuSteps[0].title).toContain('~/.botmux/lark-scopes.json');
+    expect(feishuSteps[0].title).not.toContain('lark-scopes.lark.json');
   });
 
   describe('重定向 URL 提示按实际配置生成', () => {
@@ -558,5 +588,64 @@ describe('BOTMUX_REQUIRED_SCOPES', () => {
       'vc.bot.meeting_ended_v1',
       'vc.meeting.participant_meeting_joined_v1',
     ]);
+  });
+});
+
+describe('checkVcMeetingPreflightScopes', () => {
+  const feature = VC_MEETING_FEATURE_SCOPES.map(s => s.name);
+  const realtime = VC_MEETING_REALTIME_VOICE_SCOPES.map(s => s.name);
+
+  it('keeps the Feishu results: realtime voice scope checked only when explicitly enabled', () => {
+    const grantedFeature = new Set(feature);
+    expect(checkVcMeetingPreflightScopes('feishu', true, grantedFeature))
+      .toEqual({ ok: false, error: `缺少权限: ${realtime.join(', ')}` });
+    expect(checkVcMeetingPreflightScopes('feishu', true, new Set([...feature, ...realtime]))).toEqual({ ok: true });
+    expect(checkVcMeetingPreflightScopes('feishu', undefined, grantedFeature)).toEqual({ ok: true });
+    expect(checkVcMeetingPreflightScopes('feishu', false, grantedFeature)).toEqual({ ok: true });
+    expect(checkVcMeetingPreflightScopes('feishu', undefined, new Set()))
+      .toEqual({ ok: false, error: `缺少权限: ${feature.join(', ')}` });
+  });
+
+  it.each([true, undefined])('reports a Lark platform limit, not ready, when realtime voice is on (enabled=%s)', enabled => {
+    const result = checkVcMeetingPreflightScopes('lark', enabled, new Set(feature));
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.larkUnavailable).toBe(true);
+    expect(result.error).toContain('vc:meeting.bot.realtime:write');
+    expect(result.error).not.toContain('缺少权限');
+    // 锁定恢复路径（关掉实时语音），不钉具体按钮文案。
+    expect(result.error).toContain('取消勾选');
+    expect(LARK_UNSUPPORTED_IMPORT_SCOPES.tenant).toContain('vc:meeting.bot.realtime:write');
+  });
+
+  it('reports grantable Lark scopes as missing first, without the Lark-absent one', () => {
+    expect(checkVcMeetingPreflightScopes('lark', true, new Set(feature.slice(1))))
+      .toEqual({ ok: false, error: `缺少权限: ${feature[0]}` });
+  });
+
+  it('does not report the platform limit if Lark ever grants the scope', () => {
+    expect(checkVcMeetingPreflightScopes('lark', true, new Set([...feature, ...realtime]))).toEqual({ ok: true });
+  });
+
+  it('is ready on Lark when realtime voice is explicitly disabled', () => {
+    expect(checkVcMeetingPreflightScopes('lark', false, new Set(feature))).toEqual({ ok: true });
+  });
+
+  it('skips the realtime scope when the VC agent master switch is explicitly off (R2 P2 regression)', () => {
+    const grantedFeature = new Set(feature);
+    // P2 夹具：Lark bot，vcMeetingAgent.enabled=false，realtimeVoice 未配置，三项基础权限已授予。
+    // 修复前误报 larkUnavailable；修复后与改动前一致返回就绪。
+    expect(checkVcMeetingPreflightScopes('lark', undefined, grantedFeature, false)).toEqual({ ok: true });
+    // 父级总开关关闭优先于 realtimeVoice.enabled 的显式 true。
+    expect(checkVcMeetingPreflightScopes('lark', true, grantedFeature, false)).toEqual({ ok: true });
+    // 总开关关闭时三项基础会议权限仍按预检职责核对（按钮是独立的前置配置动作）。
+    expect(checkVcMeetingPreflightScopes('lark', undefined, new Set(feature.slice(1)), false))
+      .toEqual({ ok: false, error: `缺少权限: ${feature[0]}` });
+    // 父级显式开启/未配置时，Lark 未配置实时语音仍走默认开启的平台限制判定。
+    const active = checkVcMeetingPreflightScopes('lark', undefined, grantedFeature, true);
+    expect(active.ok).toBe(false);
+    if (!active.ok) expect(active.larkUnavailable).toBe(true);
+    // 飞书在父开关关闭时同样跳过实时语音核对，即使 realtimeVoice.enabled 显式 true。
+    expect(checkVcMeetingPreflightScopes('feishu', true, grantedFeature, false)).toEqual({ ok: true });
   });
 });

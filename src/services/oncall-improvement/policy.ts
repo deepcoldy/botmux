@@ -1,0 +1,136 @@
+import { isAbsolute, normalize } from 'node:path';
+import { isValidTimeZone, zonedDateParts } from '../../utils/timezone.js';
+import { normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from '../owner-group-follow-policy.js';
+
+export type AnalyzerConfig = { kind: 'isolated-cli' } | {
+  kind: 'openai-compatible';
+  endpoint: string;
+  model: string;
+  apiKeyEnv?: string;
+};
+
+export function validatePlaybookSkillName(name: string): boolean {
+  return /^[a-z0-9][a-z0-9-]{0,47}$/.test(name);
+}
+
+export interface OncallSelfImprovementConfig {
+  enabled: boolean;
+  time: string;
+  timezone: string;
+  analyzer: AnalyzerConfig;
+  teamRole: boolean;
+  skillPaths: string[];
+  playbookSkillName?: string;
+  expansion?: { kind: 'all' } | { kind: 'follow' } | { kind: 'rules'; rules: OwnerGroupFollowConfig };
+}
+
+export const ONCALL_BASE_SCOPES = ['im:message:readonly', 'im:message.group_msg:get_as_user', 'offline_access'] as const;
+export function requiredScopes(config: OncallSelfImprovementConfig): string[] {
+  return [...ONCALL_BASE_SCOPES, ...(config.expansion ? ['im:chat:read'] : [])];
+}
+
+function record(raw: unknown, keys: readonly string[]): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(key => !keys.includes(key))) {
+    throw new Error('invalid_oncall_improvement_config');
+  }
+  return raw as Record<string, unknown>;
+}
+
+export function normalizeOncallSelfImprovementConfig(raw: unknown): OncallSelfImprovementConfig | undefined {
+  if (raw == null) return undefined;
+  const value = record(raw, ['enabled', 'time', 'timezone', 'analyzer', 'teamRole', 'skillPaths', 'playbookSkillName', 'expansion']);
+  const { enabled, time, timezone, teamRole, skillPaths, playbookSkillName } = value;
+  if (typeof enabled !== 'boolean' || typeof teamRole !== 'boolean'
+    || typeof time !== 'string' || !/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(time)
+    || typeof timezone !== 'string' || !/^[A-Za-z][A-Za-z0-9_+\-/]{0,79}$/.test(timezone)
+    || !isValidTimeZone(timezone) || !Array.isArray(skillPaths) || skillPaths.length > 12) {
+    throw new Error('invalid_oncall_improvement_config');
+  }
+  const paths = [...new Set(skillPaths.map(rawPath => {
+    if (typeof rawPath !== 'string' || rawPath.length > 4096 || !isAbsolute(rawPath)
+      || rawPath.includes('\0') || normalize(rawPath) !== rawPath || !rawPath.endsWith('/SKILL.md')) {
+      throw new Error('invalid_skill_path');
+    }
+    return rawPath;
+  }))].sort();
+  if (playbookSkillName !== undefined && (typeof playbookSkillName !== 'string' || !validatePlaybookSkillName(playbookSkillName))) {
+    throw new Error('invalid_playbook_skill_name');
+  }
+  if (enabled && !teamRole && !paths.length && !playbookSkillName) throw new Error('target_required');
+
+  const a = record(value.analyzer ?? { kind: 'isolated-cli' }, ['kind', 'endpoint', 'model', 'apiKeyEnv']);
+  let analyzer: AnalyzerConfig;
+  if (a.kind === 'isolated-cli' && Object.keys(a).length === 1) {
+    analyzer = { kind: 'isolated-cli' };
+  } else if (a.kind === 'openai-compatible' && typeof a.endpoint === 'string' && a.endpoint.length <= 2048
+    && typeof a.model === 'string' && a.model.trim().length > 0 && a.model.length <= 150
+    && (a.apiKeyEnv === undefined || (typeof a.apiKeyEnv === 'string' && /^BOTMUX_ONCALL_MODEL_[A-Z0-9_]+$/.test(a.apiKeyEnv)))) {
+    const url = new URL(a.endpoint);
+    const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+    if ((url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback))
+      || url.username || url.password || url.search || url.hash || !url.pathname.endsWith('/chat/completions')) {
+      throw new Error('invalid_analyzer_endpoint');
+    }
+    analyzer = { kind: 'openai-compatible', endpoint: url.href, model: a.model.trim(),
+      ...(typeof a.apiKeyEnv === 'string' ? { apiKeyEnv: a.apiKeyEnv } : {}) };
+  } else {
+    throw new Error('invalid_analyzer');
+  }
+  let expansion: OncallSelfImprovementConfig['expansion'];
+  if (value.expansion !== undefined) {
+    const e = record(value.expansion, ['kind', 'rules']);
+    if ((e.kind === 'follow' || e.kind === 'all') && e.rules === undefined) expansion = { kind: e.kind };
+    else if (e.kind === 'rules') {
+      const rules = normalizeOwnerGroupFollowConfig(e.rules);
+      if (!rules?.includeRules?.length) throw new Error('expansion_include_required');
+      expansion = { kind: 'rules', rules };
+    } else throw new Error('invalid_expansion');
+  }
+  return { enabled, time, timezone, analyzer, teamRole, skillPaths: paths, ...(playbookSkillName ? { playbookSkillName } : {}), ...(expansion ? { expansion } : {}) };
+}
+
+const minute = 60_000;
+const day = 24 * 60 * minute;
+const formatters = new Map<string, Intl.DateTimeFormat>();
+
+function wallTime(timezone: string, instant: number): number {
+  let formatter = formatters.get(timezone);
+  if (!formatter) {
+    if (formatters.size >= 40) formatters.clear();
+    formatter = new Intl.DateTimeFormat('en', { timeZone: timezone, hourCycle: 'h23',
+      year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric' });
+    formatters.set(timezone, formatter);
+  }
+  const parts = Object.fromEntries(formatter.formatToParts(instant).map(p => [p.type, Number(p.value)]));
+  return Date.UTC(parts.year!, parts.month! - 1, parts.day!, parts.hour!, parts.minute!);
+}
+
+function instantForWall(timezone: string, target: number): number | undefined {
+  const offsets = new Set([-day, 0, day].map(delta => wallTime(timezone, target + delta) - (target + delta)));
+  const candidates = [...offsets].map(offset => target - offset).sort((a, b) => a - b);
+  const exact = candidates.find(candidate => wallTime(timezone, candidate) === target);
+  if (exact !== undefined) return exact;
+  const end = (Math.floor(target / day) + 1) * day;
+  for (let candidate = candidates[0]!; candidate <= candidates.at(-1)!; candidate += minute) {
+    const wall = wallTime(timezone, candidate);
+    if (wall >= target && wall < end) return candidate;
+  }
+  return undefined;
+}
+
+export interface ImprovementWindow { date: string; startAt: number; dueAt?: number; nextAt: number }
+
+export function improvementWindow(config: Pick<OncallSelfImprovementConfig, 'timezone' | 'time'>, now: number): ImprovementWindow {
+  const { timezone, time } = config;
+  const { year, month, day: date } = zonedDateParts(timezone, now);
+  const localMidnight = Date.UTC(year, month - 1, date);
+  const [hour, min] = time.split(':').map(Number);
+  const target = localMidnight + (hour! * 60 + min!) * minute;
+  const dueAt = instantForWall(timezone, target);
+  let nextAt = dueAt;
+  for (let offset = 1; nextAt === undefined || nextAt <= now; offset++) {
+    nextAt = instantForWall(timezone, target + offset * day);
+  }
+  return { date: new Date(localMidnight).toISOString().slice(0, 10),
+    startAt: instantForWall(timezone, localMidnight) ?? now, dueAt, nextAt };
+}

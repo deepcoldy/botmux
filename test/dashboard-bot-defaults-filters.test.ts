@@ -66,7 +66,7 @@ describe('Bot settings summaries', () => {
       commandTriggersConfigured: true, blockedUsersConfigured: true,
     });
     expect(modified).toEqual(new Set([
-      'agent', 'working-dir', 'command-trigger', 'codex-archive', 'prompt-cache', 'startup-commands', 'sandbox',
+      'agent', 'working-dir', 'oncall-owner-group-follow', 'command-trigger', 'codex-archive', 'prompt-cache', 'startup-commands', 'sandbox',
       'trigger-user-auth', 'lark-tool-binding', 'blocked-users', 'card-behavior', 'local-address', 'reply-delivery',
     ]));
   });
@@ -86,6 +86,40 @@ describe('Bot settings summaries', () => {
     ) as BotDefaultsRow;
     expect(offline.sessionOwnerReminder).toEqual(saved);
     expect(botModifiedSectionIds(offline).has('owner-reminder')).toBe(true);
+  });
+
+  it('treats the session-tag default timeout as unmodified but custom values as changed', () => {
+    // N1 regression: the section predicate used `timeoutMs != null`, so a saved
+    // config carrying the built-in default 5000ms was always flagged modified.
+    const pristine = {
+      larkAppId: 'tag-default',
+      sessionTag: { enabled: false, optionsCommand: '', submitCommand: '', timeoutMs: 5000 },
+    } as BotDefaultsRow;
+    expect(botModifiedSectionIds(pristine).has('session-tag')).toBe(false);
+
+    const customTimeout = {
+      larkAppId: 'tag-custom-timeout',
+      sessionTag: { enabled: false, optionsCommand: '', submitCommand: '', timeoutMs: 12000 },
+    } as BotDefaultsRow;
+    expect(botModifiedSectionIds(customTimeout).has('session-tag')).toBe(true);
+
+    const enabled = {
+      larkAppId: 'tag-enabled',
+      sessionTag: { enabled: true, optionsCommand: 'opts', submitCommand: 'submit', timeoutMs: 5000 },
+    } as BotDefaultsRow;
+    expect(botModifiedSectionIds(enabled).has('session-tag')).toBe(true);
+
+    // Unconfigured row (no sessionTag block) is never modified.
+    const unconfigured = { larkAppId: 'tag-none' } as BotDefaultsRow;
+    expect(botModifiedSectionIds(unconfigured).has('session-tag')).toBe(false);
+
+    // A saved command draft (commands present, switch off, default timeout) is a
+    // real customization because the command paths differ from the empty default.
+    const commandDraft = {
+      larkAppId: 'tag-draft',
+      sessionTag: { enabled: false, optionsCommand: 'sh /opt/opts.sh', submitCommand: '', timeoutMs: 5000 },
+    } as BotDefaultsRow;
+    expect(botModifiedSectionIds(commandDraft).has('session-tag')).toBe(true);
   });
 
   it('recognizes explicit standard, topic stop, and a preserved oncall directory as customized', () => {
@@ -111,6 +145,13 @@ describe('Bot settings summaries', () => {
     });
     expect(empty).not.toContain('command-trigger');
     expect(empty).not.toContain('blocked-users');
+  });
+
+  it('keeps the modified automation on Working Directory for a Lark-branded Bot', () => {
+    const modified = botModifiedSectionIds({ ...maple, brand: 'lark', ownerGroupFollow: { enabled: true }, autoStartOnGroupJoin: true });
+    expect(modified).toContain('working-dir');
+    expect(modified).not.toContain('oncall-owner-group-follow');
+    expect(modified).not.toContain('oncall-auto-start');
   });
 });
 
@@ -212,11 +253,53 @@ describe('BotDefaultsPage summary and filters', () => {
     });
   }
 
+  it('exposes both Oncall automation forms and their rule editors ahead of daily self-improvement', async () => {
+    await mount();
+    await click({ id: 'bd-tab-oncall' });
+    const panel = renderer.root.findByProps({ id: 'bd-panel-oncall' });
+    expect(panel.props.hidden).toBe(false);
+    expect(panel.findAll(node => node.type === 'section' && node.props.id?.startsWith('bd-section-oncall-')).map(node => node.props.id))
+      .toEqual(['bd-section-oncall-owner-group-follow', 'bd-section-oncall-auto-start', 'bd-section-oncall-self-improve']);
+    const follow = tile('oncall-owner-group-follow');
+    expect(follow.findAllByType('details')).toHaveLength(0);
+    for (const list of ['includeRules', 'excludeRules']) {
+      const rules = follow.findByProps({ 'data-owner-group-follow-rules': list });
+      expect(rules.findByProps({ 'data-input': 'ownerGroupFollowRulePattern' })).toBeDefined();
+    }
+    expect(follow.findByProps({ 'data-input': 'ownerGroupFollowTestName' })).toBeDefined();
+    const autoStart = tile('oncall-auto-start');
+    expect(autoStart.findAllByType('details')).toHaveLength(0);
+    for (const field of ['autoJoinPrompt', 'autoJoinSeed', 'groupJoinCommand', 'autoStartExcludedChats']) {
+      expect(autoStart.findByProps({ 'data-input': field })).toBeDefined();
+    }
+  });
+
+  it('selects an Oncall tab-only link without scrolling to the sticky tab button', async () => {
+    const scrollIntoView = vi.fn();
+    const tabButton = { scrollIntoView, style: {}, offsetWidth: 100, classList: { add: vi.fn(), remove: vi.fn() } };
+    const getElementById = vi.fn(id => id === 'bd-tab-oncall' ? tabButton : null);
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal('location', { hash: '#/bot-defaults?tab=oncall' });
+    vi.stubGlobal('window', {
+      requestAnimationFrame: (callback: FrameRequestCallback) => frames.push(callback),
+      cancelAnimationFrame: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn(),
+      setTimeout: vi.fn(), matchMedia: () => ({ matches: false }),
+    });
+    vi.stubGlobal('document', { getElementById, querySelector: () => null });
+    await mount();
+    expect(renderer.root.findByProps({ id: 'bd-tab-oncall' }).props['aria-selected']).toBe(true);
+    await act(async () => { for (const frame of frames) frame(0); });
+    expect(tabButton.classList.add).toHaveBeenCalledWith('palette-target-flash');
+    expect(scrollIntoView).not.toHaveBeenCalled();
+  });
+
   it('matches titles and translated field labels, combines filters and clears no results', async () => {
     await mount();
+    await click({ id: 'bd-tab-oncall' });
     await input(t('botDefaults.ownerGroupFollowEnabled').toLocaleUpperCase());
-    expect(tile('working-dir').props.hidden).toBe(false);
-    expect(tile('agent').props.hidden).toBe(true);
+    expect(tile('oncall-owner-group-follow').props.hidden).toBe(false);
+    expect(tile('oncall-auto-start').props.hidden).toBe(true);
+    await click({ id: 'bd-tab-common' });
     await input(t('botDefaults.sectionRole'));
     expect(tile('role').props.hidden).toBe(false);
     await click({ 'data-action': 'bot-defaults-modified-only' });

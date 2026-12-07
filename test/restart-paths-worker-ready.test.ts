@@ -105,7 +105,10 @@ function makeFakeWorker() {
 let seq = 0;
 
 /** A live, ready, idle session wired to the real worker-pool IPC handler. */
-function armSession(): { ds: DaemonSession; worker: any; sessionId: string } {
+function armSession(options: {
+  startupState?: { ready: boolean; failureNotified: boolean; onPreReadyExit?: () => void };
+  configure?: (ds: DaemonSession) => void;
+} = {}): { ds: DaemonSession; worker: any; sessionId: string } {
   const sessionId = `sid-restart-paths-${++seq}`;
   const worker = makeFakeWorker();
   const ds = {
@@ -124,7 +127,7 @@ function armSession(): { ds: DaemonSession; worker: any; sessionId: string } {
     worker,
     workerPort: 9999,
     workerToken: 'tok',
-    workerReady: true,
+    workerReady: !options.startupState || options.startupState.ready,
     cliReady: true,
     larkAppId: APP_ID,
     chatId: 'oc_chat',
@@ -137,9 +140,12 @@ function armSession(): { ds: DaemonSession; worker: any; sessionId: string } {
     lastScreenContent: '',
     lastScreenStatus: 'idle',
   } as unknown as DaemonSession;
+  options.configure?.(ds);
   workerPool.setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
-  workerPool.__testOnly_setupWorkerHandlers(ds, worker);
-  expect(workerPool.isSessionLifecycleInFlight(ds)).toBe(false);
+  workerPool.__testOnly_setupWorkerHandlers(ds, worker, options.startupState);
+  expect(workerPool.isSessionLifecycleInFlight(ds)).toBe(
+    options.startupState ? !options.startupState.ready : false,
+  );
   return { ds, worker, sessionId };
 }
 
@@ -331,6 +337,74 @@ describe('#1863 CLI crash auto-restart (reason cli_crash)', () => {
     expect(ds.inPlaceRestartTurnTerminal?.workerGeneration).toBe(attestedGeneration);
   });
 
+  it('routes a failed+untouched restart_result through onSessionRestartAborted (R17 supplemental 6210488219 P2-3)', () => {
+    // The default beforeEach pool has no abort callback; re-init with a spy
+    // before arming so the real IPC handler uses it.
+    const onAborted = vi.fn();
+    workerPool.initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'),
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+      onSessionRestartAborted: onAborted,
+    } as any);
+    const { ds, worker } = armSession();
+    const observer = { source: 'slash' as const, notify: vi.fn() };
+
+    const attempt = workerPool.requestSessionRestart(ds, observer)!;
+    expect(restartSends(worker)).toHaveLength(1);
+
+    // Worker rejects before any restart effect: old CLI stays healthy and no
+    // begin/ready/exit edge will release the choke-opened hold.
+    worker.emit('message', {
+      type: 'restart_result', attemptId: attempt.attemptId, status: 'failed', untouched: true,
+    });
+
+    expect(onAborted).toHaveBeenCalledTimes(1);
+    const [abortDs, context] = onAborted.mock.calls[0];
+    expect(abortDs).toBe(ds);
+    expect(context.workerGeneration).toBe(ds.workerGeneration);
+    expect(context.error).toBeInstanceOf(Error);
+    // R18 supplemental P2-2: the optimistic workerReady/cliReady clears from
+    // requestSessionRestart are rolled back by the untouched receipt, so the
+    // abort re-observe passes the real readiness gate (arm can fire at 5s).
+    expect(ds.workerReady).toBe(true);
+    expect(ds.cliReady).toBe(true);
+
+    // A non-untouched failure (effects happened; exit/settled convergence owns
+    // the hold) must NOT route through the pre-effect abort hook.
+    onAborted.mockClear();
+    const second = workerPool.requestSessionRestart(ds, observer)!;
+    worker.emit('message', {
+      type: 'restart_result', attemptId: second.attemptId, status: 'failed',
+    });
+    expect(onAborted).not.toHaveBeenCalled();
+  });
+
+  it('routes a correlated succeeded restart_result through onSessionRestartSucceeded (R22 P2-1)', () => {
+    const onSucceeded = vi.fn();
+    workerPool.initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'),
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+      onSessionRestartSucceeded: onSucceeded,
+    } as any);
+    const { ds, worker } = armSession();
+    const attempt = workerPool.requestSessionRestart(ds, { source: 'slash', notify: vi.fn() })!;
+    expect(restartSends(worker)).toHaveLength(1);
+
+    worker.emit('message', {
+      type: 'restart_result', attemptId: attempt.attemptId, status: 'succeeded', category: 'prompt_ready',
+    });
+
+    expect(onSucceeded).toHaveBeenCalledTimes(1);
+    const [cbDs, context] = onSucceeded.mock.calls[0];
+    expect(cbDs).toBe(ds);
+    expect(context.workerGeneration).toBe(ds.workerGeneration);
+    expect(context.attemptId).toBe(attempt.attemptId);
+  });
+
   it('a crash while a /restart attempt is in flight joins it instead of stacking a second respawn', async () => {
     const { ds, worker, sessionId } = armSession();
     const manual = workerPool.requestSessionRestart(ds, { source: 'slash', notify: vi.fn() })!;
@@ -515,5 +589,51 @@ describe('#1863 role-switch cwd move (updateWorkingDir)', () => {
     expect(await res.json()).toEqual({ ok: true, mode: 'cold-restart', dir: roleDirReal });
     expect(killSpy).toHaveBeenCalledWith(ds);
     expect(ds.session.workingDir).toBe(roleDirReal);
+  });
+
+  it('dispatches ordinary and recovered Remote Runner commit IPC through the real handler', async () => {
+    const commits: string[] = [];
+    const recovered: string[] = [];
+    workerPool.initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'),
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+      onTurnInputCommitted: (_ds: DaemonSession, msg: any) => { commits.push(msg.turnId); },
+      onRecoveredTurnAcknowledged: (_ds: DaemonSession, msg: any) => { recovered.push(msg.turnId); },
+    } as any);
+    const { worker } = armSession({
+      configure: ds => {
+        ds.session.backendType = 'remote-runner';
+        ds.initConfig = { backendType: 'remote-runner' } as any;
+      },
+    });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_opening' });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(commits).toEqual(['om_opening']);
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_recovered', recoveredTurn: true });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(commits).toEqual(['om_opening', 'om_recovered']);
+    expect(recovered).toEqual(['om_recovered']);
+  });
+
+  it('does not count deliberate pre-ready close as an unexpected takeover failure', () => {
+    const onPreReadyExit = vi.fn();
+    const { ds, worker } = armSession({
+      startupState: { ready: false, failureNotified: false, onPreReadyExit },
+    });
+    worker.killed = true;
+    ds.session.status = 'closed';
+    worker.emit('exit', 0, null);
+    expect(onPreReadyExit).not.toHaveBeenCalled();
+  });
+
+  it('still reports an unexpected pre-ready exit through the budget hook', () => {
+    const onPreReadyExit = vi.fn();
+    const { worker } = armSession({
+      startupState: { ready: false, failureNotified: false, onPreReadyExit },
+    });
+    worker.emit('exit', 1, null);
+    expect(onPreReadyExit).toHaveBeenCalledOnce();
   });
 });

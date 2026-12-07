@@ -21,8 +21,8 @@ const ALL_SCOPE_GROUP_LIMIT: Record<PaletteKind, number> = {
   session: 5,
   skill: 4,
   agent: 4,
-  // 5：搜「Bot 配置」时它的五个分类能一屏全部露出。
-  setting: 5,
+  // 搜「Bot 配置」时六个飞书配置分类能一屏全部露出。
+  setting: 6,
   bot: 3,
   page: 4,
   action: 3,
@@ -61,6 +61,8 @@ export interface PaletteItem {
   avatar?: { name: string; larkAppId?: string };
   /** 页面行沿用侧边栏图标的 id（组件按 id 取图标）。 */
   iconId?: string;
+  /** 顶级导航页面自身的 id；子页面不设置。用于直接导航命中优先于设置子项。 */
+  mainPageId?: string;
   /** 同分时的排序先验（0..1）：活跃、最近、待处理更高。 */
   boost?: number;
   /**
@@ -272,6 +274,15 @@ interface PreparedFields {
 }
 
 const prepared = new WeakMap<PaletteItem, PreparedFields>();
+
+/** Exact own id / title / alias of a top-level page is an explicit navigation
+ * intent. Its page group must not be interposed by a same-named setting tree. */
+function directMainPageMatch(item: PaletteItem, tokens: readonly string[]): boolean {
+  if (!item.mainPageId) return false;
+  const phrase = tokens.join(' ');
+  const fields = prepare(item);
+  return item.mainPageId.toLowerCase() === phrase || fields.title === phrase || fields.keywords.includes(phrase);
+}
 
 function prepare(item: PaletteItem): PreparedFields {
   let fields = prepared.get(item);
@@ -495,9 +506,16 @@ export function searchPalette(input: {
       || b.match.score - a.match.score
       || (b.item.boost ?? 0) - (a.item.boost ?? 0)
       || a.order - b.order);
-    return { kind, list, best: list[0]!.match.score + (list[0]!.item.boost ?? 0) };
+    return {
+      kind, list,
+      best: list[0]!.match.score + (list[0]!.item.boost ?? 0),
+      directMainPage: kind === 'page' && list.some(({ item }) => directMainPageMatch(item, tokens)),
+    };
   });
-  ranked.sort((a, b) => b.best - a.best || kindRank(a.kind) - kindRank(b.kind));
+  // Exact navigation intent outranks a setting group before its child items can
+  // interpose. Every other query keeps the existing score/kind ordering.
+  ranked.sort((a, b) => Number(b.directMainPage) - Number(a.directMainPage)
+    || b.best - a.best || kindRank(a.kind) - kindRank(b.kind));
 
   const groups: PaletteGroup[] = ranked.map(({ kind, list }) => groupRows(kind, list, scope, input.expanded));
   return { groups, rows: flatten(groups), counts };

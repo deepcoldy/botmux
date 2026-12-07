@@ -16,13 +16,15 @@
  * Run:  bunx vitest run test/herdr-backend.test.ts
  */
 import { EventEmitter } from 'node:events';
-import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { basename, dirname } from 'node:path';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest';
 
 // Command assertions use the bare name whether or not this host has herdr on PATH.
 vi.mock('../src/utils/herdr-executable.js', () => ({ herdrExecutable: () => 'herdr' }));
 vi.mock('node:child_process', () => ({
+  execFile: vi.fn(),
   execFileSync: vi.fn(),
   spawn: vi.fn(),
 }));
@@ -39,6 +41,11 @@ import {
 import { withFileLockSync } from '../src/utils/file-lock.js';
 import { logger } from '../src/utils/logger.js';
 import { scheduleWrapperRealCliPid } from '../src/core/session-discovery.js';
+import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
+import { createCodexAdapter } from '../src/adapters/cli/codex.js';
+import { createGeniusAdapter } from '../src/adapters/cli/genius.js';
+import { createGrokAdapter } from '../src/adapters/cli/grok.js';
+import { createHermesAdapter } from '../src/adapters/cli/hermes.js';
 
 const mockedExecFileSync = vi.mocked(execFileSync);
 const mockedSpawn = vi.mocked(spawn);
@@ -1316,7 +1323,12 @@ describe('HerdrBackend.spawn', () => {
     const pane = (id: string, value: string, status = 'idle') =>
       ({ pane_id: id, agent: 'claude', agent_status: status, agent_session: { kind: 'id', value } });
 
-    function spawnResume(panes: unknown[], resume = true, overrides: HerdrResponseHandler[] = []) {
+    function spawnResume(
+      panes: unknown[],
+      resume = true,
+      overrides: HerdrResponseHandler[] = [],
+      launch?: { args: string[]; resumeCliSessionId: string | undefined },
+    ) {
       setHerdrResponses([
         ...overrides,
         { match: a => a[0] === 'session' && a[1] === 'list', reply: () => EXISTING_SESSION_REPLY },
@@ -1329,11 +1341,69 @@ describe('HerdrBackend.spawn', () => {
       ]);
       vi.spyOn(logger, 'warn').mockImplementation(() => undefined as any);
       const be = new HerdrBackend(SESSION);
-      be.spawn('claude', ['--resume', SID], { cwd: '/work', cols: 80, rows: 24, env: {}, resumeCliSessionId: resume ? SID : undefined });
+      const args = launch?.args ?? ['--resume', SID];
+      const resumeCliSessionId = launch ? launch.resumeCliSessionId : resume ? SID : undefined;
+      be.spawn('claude', args, { cwd: '/work', cols: 80, rows: 24, env: {}, resumeCliSessionId });
       be.kill();
     }
     const callIndex = (...needles: string[]) =>
       mockedExecFileSync.mock.calls.findIndex(c => needles.every(n => (c[1] as string[]).includes(n)));
+
+    it.each([
+      ['Claude Code', createClaudeCodeAdapter],
+      ['Genius', createGeniusAdapter],
+      ['Grok', createGrokAdapter],
+      ['Hermes', createHermesAdapter],
+    ] as const)('guards %s cold resume when only the Botmux id exists', (_name, createAdapter) => {
+      let resumeTarget: string | undefined;
+      const args = createAdapter().buildArgs({
+        sessionId: SID,
+        resume: true,
+        onResumeTarget: target => { resumeTarget = target; },
+      });
+      expect(args[args.indexOf('--resume') + 1]).toBe(SID);
+      const resumeCliSessionId = resolveHerdrResumeCliSessionId(true, false, resumeTarget);
+      spawnResume([pane('9-1', SID), pane('9-2', 'another-session-id')], true, [], { args, resumeCliSessionId });
+      expect(herdrCall('pane', 'close', '9-1')).toBeDefined();
+      expect(herdrCall('pane', 'close', '9-2')).toBeUndefined();
+      expect(callIndex('pane', 'close', '9-1')).toBeLessThan(callIndex('agent', 'start'));
+    });
+
+    it('uses the native Codex id from history and skips the pane with the Botmux id', () => {
+      const home = mkdtempSync(join(tmpdir(), 'herdr-codex-resume-'));
+      const previousHome = process.env.CODEX_HOME;
+      process.env.CODEX_HOME = home;
+      onTestFinished(() => {
+        if (previousHome === undefined) delete process.env.CODEX_HOME;
+        else process.env.CODEX_HOME = previousHome;
+        rmSync(home, { recursive: true, force: true });
+      });
+      const nativeId = '92437ba0-4689-4a13-8910-dd17a033bbe5';
+      writeFileSync(join(home, 'history.jsonl'), `${JSON.stringify({ session_id: nativeId, text: `<session_id>${SID}</session_id>` })}\n`);
+      let resumeTarget: string | undefined;
+      const adapter = createCodexAdapter();
+      const args = adapter.buildArgs({
+        sessionId: SID,
+        resume: true,
+        disableCliBypass: true,
+        onResumeTarget: target => { resumeTarget = target; },
+      });
+      expect(args).toContain('resume');
+      expect(args.at(-1)).toBe(nativeId);
+      const resumeCliSessionId = resolveHerdrResumeCliSessionId(true, false, resumeTarget);
+      spawnResume([
+        { ...pane('9-1', SID), agent: 'codex' },
+        { ...pane('9-2', nativeId), agent: 'codex' },
+      ], true, [], { args, resumeCliSessionId });
+      expect(herdrCall('pane', 'close', '9-1')).toBeUndefined();
+      expect(herdrCall('pane', 'close', '9-2')).toBeDefined();
+      expect(resolveHerdrResumeCliSessionId(true, true, resumeTarget)).toBeUndefined();
+
+      const onResumeTarget = vi.fn();
+      expect(adapter.buildArgs({ sessionId: 'unmapped', resume: true, disableCliBypass: true, onResumeTarget }))
+        .not.toContain('resume');
+      expect(onResumeTarget).not.toHaveBeenCalled();
+    });
 
     it('closes every settled restored pane before starting the new CLI', () => {
       spawnResume([pane('9-1', SID), pane('9-1b', SID, 'done'), pane('9-2', 'another-session-id')]);

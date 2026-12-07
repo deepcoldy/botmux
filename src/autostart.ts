@@ -233,6 +233,63 @@ export function mergePathEntries(preferred: string, fallback: string, separator 
 }
 
 /**
+ * Merge PATH strings collected across login and interactive shell probes while
+ * preserving user-prepended directory precedence.
+ *
+ * Why {@link mergePathEntries} is wrong across `-lc` and `-ic`: on Debian and
+ * Ubuntu, `~/.bashrc` starts with `case $- in *i*) ;; *) return;; esac`, and on
+ * hosts with a standalone `~/.bash_profile` that does not source `~/.bashrc`,
+ * login probes (`-lic` / `-lc`) emit `/home/u/.local/bin:/usr/local/bin:/usr/bin:/bin`
+ * while `-ic` runs `conda init` / `nvm` / `pyenv` and prepends user tool dirs
+ * AHEAD of `/usr/local/bin:/usr/bin`. Appending unseen `-ic` entries at the
+ * tail of `-lc` inverted that order, placing `/usr/bin/tmux` ahead of
+ * `~/miniconda3/bin/tmux` in the rendered systemd unit.
+ *
+ * Each contiguous run of unseen entries in a later probe is inserted right
+ * before the first subsequent entry from that probe that already exists in
+ * `out` (or appended at the end when no subsequent entry is in `out`).
+ */
+export function mergeShellProbePaths(paths: readonly string[], separator = ':'): string {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const rawPath of paths) {
+    const entries: string[] = [];
+    const localSeen = new Set<string>();
+    for (const raw of rawPath.split(separator)) {
+      const entry = raw.trim();
+      if (!entry || localSeen.has(entry)) continue;
+      localSeen.add(entry);
+      entries.push(entry);
+    }
+    if (out.length === 0) {
+      for (const entry of entries) {
+        seen.add(entry);
+        out.push(entry);
+      }
+      continue;
+    }
+    let i = 0;
+    while (i < entries.length) {
+      if (seen.has(entries[i]!)) {
+        i++;
+        continue;
+      }
+      const run: string[] = [];
+      while (i < entries.length && !seen.has(entries[i]!)) {
+        run.push(entries[i]!);
+        i++;
+      }
+      const anchor = i < entries.length ? entries[i] : undefined;
+      const anchorIdx = anchor !== undefined ? out.indexOf(anchor) : -1;
+      const insertAt = anchorIdx >= 0 ? anchorIdx : out.length;
+      out.splice(insertAt, 0, ...run);
+      for (const item of run) seen.add(item);
+    }
+  }
+  return out.join(separator);
+}
+
+/**
  * The PATH the boot hook must run with.
  *
  * WHY A MERGE AND NOT "THE CALLER'S PATH": the hook was historically rendered
@@ -390,30 +447,90 @@ const LOGIN_PATH_MARKER = 'BOTMUX_LOGIN_PATH=';
  * The probe is a plain argv exec (no shell interpolation of user input), with
  * a timeout and stdin closed so a profile cannot block it.
  */
-export function resolveLoginShellPath(timeoutMs = 5_000): string | undefined {
-  const shells = ['/bin/sh', '/bin/bash', '/bin/zsh', process.env.SHELL ?? '']
+export function resolveLoginShellPath(
+  timeoutMs = 5_000,
+  totalBudgetMs?: number,
+): string | undefined {
+  if (process.platform === 'win32') return undefined;
+  let passwdShell = '';
+  if (!process.env.SHELL) {
+    try { passwdShell = userInfo().shell ?? ''; } catch { passwdShell = ''; }
+  }
+  // Probe full user shells before `/bin/sh`: on Debian/Ubuntu `/bin/sh` is dash,
+  // which ignores `~/.bashrc` / `~/.zshrc` and would otherwise seed system dirs
+  // ahead of user toolchains when $SHELL is unset (e.g. inside systemd).
+  const shells = [process.env.SHELL ?? '', passwdShell, '/bin/bash', '/bin/zsh', '/bin/sh']
     .filter((sh, i, all) => sh && all.indexOf(sh) === i);
   const separator = ':';
-  const collected: string[] = [];
+  // Start from a clean system baseline PATH rather than inheriting a potentially
+  // inverted daemon/unit PATH (`...:/usr/bin:/bin:~/miniconda3/bin`), which would
+  // cause idempotency guards (`case ":$PATH:"`) and seen-sets to retain the
+  // inverted order instead of letting the user's rc files prepend cleanly.
+  const probeEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    PATH: process.platform === 'darwin'
+      ? '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+      : '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+  };
+  delete probeEnv.BOTMUX_IDENTITY_BIN;
+  if (isCliIdentityPath(probeEnv.ZDOTDIR)) delete probeEnv.ZDOTDIR;
+  if (isCliIdentityPath(probeEnv.BASH_ENV)) delete probeEnv.BASH_ENV;
+
+  const deadline = totalBudgetMs !== undefined ? Date.now() + Math.max(0, totalBudgetMs) : undefined;
+  const perShellPaths: string[] = [];
   for (const sh of shells) {
-    for (const flags of ['-lc', '-ic']) {
-      const result = spawnSync(
-        sh,
-        [flags, `printf '%s%s\\n' '${LOGIN_PATH_MARKER}' "$PATH"`],
-        { encoding: 'utf-8', timeout: timeoutMs, stdio: ['ignore', 'pipe', 'ignore'] },
-      );
+    const flagSets = basename(sh) === 'sh' ? ['-lc', '-ic'] : ['-lic', '-lc', '-ic'];
+    const shellCollected: string[] = [];
+    let loginTimedOut = false;
+    for (let idx = 0; idx < flagSets.length; idx++) {
+      const flags = flagSets[idx]!;
+      // If `-lic` already hung in the login profile, `-lc` will hang in the
+      // exact same login profile and starve `-ic`: skip straight to `-ic`.
+      if (flags === '-lc' && loginTimedOut) continue;
+      let callTimeout = timeoutMs;
+      if (deadline !== undefined) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        // Reserve half of the remaining budget when `-ic` is still ahead so a
+        // slow `.bash_profile` cannot starve `.bashrc`.
+        const reserveForInteractive = flags !== '-ic' && flagSets.includes('-ic');
+        const cap = reserveForInteractive ? Math.max(1, Math.floor(remaining / 2)) : remaining;
+        callTimeout = Math.min(timeoutMs, cap);
+      }
+      let result: ReturnType<typeof spawnSync>;
+      try {
+        result = spawnSync(
+          sh,
+          [flags, `printf '%s%s\\n' '${LOGIN_PATH_MARKER}' "$PATH"`],
+          { encoding: 'utf-8', timeout: callTimeout, stdio: ['ignore', 'pipe', 'ignore'], env: probeEnv },
+        );
+      } catch {
+        continue;
+      }
+      const errCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
+      if (errCode === 'ETIMEDOUT' || result.signal) {
+        if (flags === '-lic' || flags === '-lc') loginTimedOut = true;
+        continue;
+      }
       if (result.status !== 0) continue;
       // rc files may print banners before the marker line; take only the
       // marked line so a banner can never end up inside the boot PATH.
-      const line = (result.stdout ?? '')
+      const line = String(result.stdout ?? '')
         .split(/\r?\n/)
         .find((l) => l.startsWith(LOGIN_PATH_MARKER));
       const value = line?.slice(LOGIN_PATH_MARKER.length).trim();
-      if (value) collected.push(value);
+      if (value) shellCollected.push(value);
     }
+    if (shellCollected.length > 0) {
+      // Within ONE shell, preserve interactive-prepended order ahead of system
+      // dirs; across DIFFERENT shells, fallback shells only fill missing entries
+      // and never jump ahead of the user's primary $SHELL.
+      perShellPaths.push(mergeShellProbePaths(shellCollected, separator));
+    }
+    if (deadline !== undefined && Date.now() >= deadline) break;
   }
-  if (collected.length === 0) return undefined;
-  return collected.reduce((acc, value) => mergePathEntries(acc, value, separator), '');
+  if (perShellPaths.length === 0) return undefined;
+  return perShellPaths.reduce((acc, value) => mergePathEntries(acc, value, separator), '');
 }
 
 const FNM_MULTISHELL_SEGMENT = '/fnm_multishells/';
@@ -431,6 +548,32 @@ function durableFnmPath(entry: string): string | undefined {
     if (!resolved.includes(FNM_MULTISHELL_SEGMENT)) return resolved;
   } catch { /* dead shim: no durable directory behind it */ }
   return undefined;
+}
+
+/**
+ * Strip transient / session-scoped entries (`cli-identity/*.bin`, `/tmp/arg0/`,
+ * `.botmux-server-bin/<pid>`, dead `fnm_multishells` shims) and rewrite live
+ * `fnm_multishells` shims to their durable installation dir, without injecting
+ * a fallback when empty.
+ */
+export function sanitizeDurablePathEntries(
+  pathValue: string,
+  targetPlatform: NodeJS.Platform = process.platform,
+): string {
+  const separator = targetPlatform === 'win32' ? ';' : ':';
+  const entries = pathValue
+    .split(separator)
+    .map(entry => entry.trim())
+    .filter(Boolean)
+    .filter(entry => !isCliIdentityPath(entry))
+    .filter(entry => !entry.replace(/\\/g, '/').includes('/tmp/arg0/'))
+    .filter(entry => {
+      const norm = entry.replace(/\\/g, '/').replace(/\/+$/, '');
+      return !norm.includes('/.botmux-server-bin/') && !norm.endsWith('/.botmux-server-bin');
+    })
+    .map(durableFnmPath)
+    .filter((entry): entry is string => !!entry);
+  return [...new Set(entries)].join(separator);
 }
 
 export function autostartPath(
@@ -462,15 +605,7 @@ export function autostartPath(
   // (`…/fnm/node-versions/<ver>/installation/bin`), and only dropped when it no
   // longer resolves. Resolution is stable across runs (the alias target does
   // not carry the pid/timestamp), so renders stay idempotent.
-  const separator = targetPlatform === 'win32' ? ';' : ':';
-  const entries = pathValue
-    .split(separator)
-    .filter(Boolean)
-    .filter(entry => !isCliIdentityPath(entry))
-    .filter(entry => !entry.replace(/\\/g, '/').includes('/tmp/arg0/'))
-    .map(durableFnmPath)
-    .filter((entry): entry is string => !!entry);
-  const stable = [...new Set(entries)].join(separator);
+  const stable = sanitizeDurablePathEntries(pathValue, targetPlatform);
   if (stable) return stable;
   if (targetPlatform === 'win32') {
     return WINDOWS_FALLBACK_PATH;

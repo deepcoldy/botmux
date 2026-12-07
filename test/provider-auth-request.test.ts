@@ -23,7 +23,7 @@ let deps: ProviderAuthDeps & { deliver: ReturnType<typeof vi.fn> };
 beforeEach(() => {
   __resetProviderAuthForTest();
   clock = 1_000_000;
-  meego = { state: 'link', authUrl: MEEGO_URL };
+  meego = { state: 'link', authUrl: MEEGO_URL, deliveryId: 'delivery-proof-1' };
   delivery = 'dm';
   deps = {
     requestMeegoLogin: vi.fn(async () => meego),
@@ -31,12 +31,61 @@ beforeEach(() => {
     adoptBytedcliForTurn: vi.fn(async () => 'none' as 'adopted' | 'already' | 'none' | 'unavailable'),
     startBytedcliLogin: vi.fn(async () => ({ state: 'challenge', challenge: { authUrl: BYTED_URL, completeToken: 'tok-b' } }) as BytedcliLoginStart),
     deliver: vi.fn(async () => delivery),
+    meegoLinkDelivered: vi.fn(),
     now: () => clock,
   };
 });
 
 const ask = (provider: 'meego' | 'bytedcli', openId = 'ou_alice', more: { chatId?: string; tenant?: 'dcar' } = {}) =>
   requestProviderAuth({ provider, openId, locale: 'zh', chatId: 'oc_topic', ...more }, deps);
+
+describe('requestProviderAuth — Meego login shared across bots', () => {
+  let consented: boolean;
+  let declined: boolean;
+  let offered: ReturnType<typeof vi.fn>;
+  beforeEach(() => {
+    meego = { state: 'ready' };
+    consented = false;
+    declined = false;
+    offered = vi.fn(async () => 'dm' as const);
+    deps.sharedLoginConsent = { granted: () => consented, declined: () => declined, offer: offered };
+  });
+
+  it('the person declined this bot: nothing is sent and the agent is told not to retry', async () => {
+    declined = true;
+    const r = await ask('meego');
+    expect(r.status).toBe('undeliverable');
+    expect(r.message).toContain('拒绝了这个机器人');
+    expect(offered).not.toHaveBeenCalled();
+  });
+
+  it('logged in through another bot: asks the person once, privately, and does not report ready', async () => {
+    const r = await ask('meego');
+    expect(r).toMatchObject({ status: 'delivered', delivery: 'dm' });
+    expect(r.message).toContain('还没同意这个机器人使用这份登录');
+    expect((await ask('meego')).status).toBe('pending');
+    expect(offered).toHaveBeenCalledTimes(1);
+    expect(deps.deliver).not.toHaveBeenCalled();
+  });
+
+  it('the card reached no one: undeliverable', async () => {
+    offered.mockResolvedValue('failed');
+    expect((await ask('meego')).status).toBe('undeliverable');
+  });
+
+  it('allowed: ready, nothing sent', async () => {
+    consented = true;
+    expect((await ask('meego')).status).toBe('ready');
+    expect(offered).not.toHaveBeenCalled();
+  });
+
+  it('not logged in anywhere: the login link goes out as before', async () => {
+    meego = { state: 'link', authUrl: MEEGO_URL };
+    expect((await ask('meego')).status).toBe('delivered');
+    expect(offered).not.toHaveBeenCalled();
+    expect(deps.deliver).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('requestProviderAuth — Meego', () => {
   it('logged in: ready, nothing sent', async () => {
@@ -54,6 +103,38 @@ describe('requestProviderAuth — Meego', () => {
     expect(command).toBe('/login meego');
     expect(r.message).not.toContain(MEEGO_URL);
     expect(r.message).not.toMatch(/https?:\/\//);
+  });
+
+  it.each(['inline', 'dm', 'ephemeral', 'platform_dm'] as const)('confirms requester consent after a Meego link write succeeds via %s', async outcome => {
+    delivery = outcome;
+    await ask('meego');
+    expect(deps.meegoLinkDelivered).toHaveBeenCalledExactlyOnceWith('delivery-proof-1');
+
+    await ask('meego'); // dedup-only pending sends and confirms nothing new
+    expect(deps.meegoLinkDelivered).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not confirm a Meego link that failed or was cancelled before writing', async () => {
+    for (const outcome of ['dm_failed', 'out_of_range', 'cancelled_before_write'] as const) {
+      __resetProviderAuthForTest();
+      deps.deliver.mockClear();
+      vi.mocked(deps.meegoLinkDelivered!).mockClear();
+      delivery = outcome;
+      expect((await ask('meego')).status).toBe('undeliverable');
+      expect(deps.meegoLinkDelivered).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each(['meego', 'bytedcli'] as const)('keeps the availability refusal for repeated %s requests', async provider => {
+    delivery = 'out_of_range';
+    const first = await ask(provider);
+    expect(first).toMatchObject({ status: 'undeliverable', delivery: 'out_of_range' });
+    expect(await ask(provider)).toEqual(first);
+    expect(deps.deliver).toHaveBeenCalledTimes(1);
+    clock += LINK_RESEND_MS;
+    delivery = 'platform_dm';
+    expect(await ask(provider)).toMatchObject({ status: 'delivered', delivery: 'platform_dm' });
+    expect(deps.deliver).toHaveBeenCalledTimes(2);
   });
 
   it('a burst of refused commands sends the link once; it goes again after a while', async () => {

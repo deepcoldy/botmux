@@ -17,6 +17,81 @@ export interface UnavailableSkillEntry {
   detail?: string;
 }
 
+/** Minimum length for an exact redaction candidate. Short strings such as
+ *  `/`, `\`, `.`, `C:\`, or `~/` are never candidates: replacing them would
+ *  corrupt ordinary prose instead of removing a host path. */
+const MIN_REDACTION_CANDIDATE_LENGTH = 4;
+
+/** A safe exact-match candidate must look like a real path/URI and must not be
+ *  a bare root. */
+export function isSafeRedactionCandidate(candidate: unknown): candidate is string {
+  if (typeof candidate !== 'string') return false;
+  if (candidate.length < MIN_REDACTION_CANDIDATE_LENGTH) return false;
+  if (!/[\\/]/.test(candidate)) return false;
+  if (/^[\\/]+$/.test(candidate)) return false;
+  if (/^[A-Za-z]:[\\/]?$/.test(candidate)) return false;
+  if (/^(?:\.{1,2}|~)[\\/]?$/.test(candidate)) return false;
+  return true;
+}
+
+/** Merge internal redaction candidates, dropping unsafe/duplicate entries and
+ *  sorting longest-first so a longer path is claimed before its prefix. */
+export function mergeRedactionCandidates(
+  existing: readonly string[] | undefined,
+  additions: readonly string[] | undefined,
+): string[] {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const candidate of [...(existing ?? []), ...(additions ?? [])]) {
+    if (!isSafeRedactionCandidate(candidate) || seen.has(candidate)) continue;
+    seen.add(candidate);
+    merged.push(candidate);
+  }
+  return merged.sort((a, b) => b.length - a.length);
+}
+
+/**
+ * Stable repair-guidance openings that follow the embedded source path in
+ * `formatUnavailableSkillDiagnostic`'s `at ${sourcePath}. ${guidance}`. They
+ * anchor recovery of exact paths from legacy diagnostics written before
+ * `redactionCandidates` existed.
+ */
+const LEGACY_DIAGNOSTIC_GUIDANCE_ANCHORS = [
+  'Reinstall in copy mode',
+  'Repair or update the plugin',
+  'Restore the project Skill directory',
+  'Repair or reinstall the package/source directory',
+  'Reinstall or update with',
+];
+
+/**
+ * Recover exact source paths from `skill_source_missing` diagnostic messages
+ * produced by older versions that have no `redactionCandidates` field. The
+ * formatter embeds the path as `at ${sourcePath}.` followed by one of the
+ * stable guidance openings; a non-greedy capture anchored at the guidance
+ * start tolerates dots and spaces inside the path itself (e.g.
+ * `/home/alice/Acme Corp. Confidential Plans`). Recovered strings go through
+ * the same safety filter and exact replacement as preflight candidates.
+ */
+export function extractLegacySourcePathCandidates(
+  diagnostics: readonly SkillDiagnostic[] | undefined,
+): string[] {
+  if (!diagnostics || diagnostics.length === 0) return [];
+  const anchor = LEGACY_DIAGNOSTIC_GUIDANCE_ANCHORS
+    .map((phrase) => phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('|');
+  const re = new RegExp(`\\bat\\s+([\\s\\S]+?)\\.\\s+(?=${anchor})`, 'g');
+  const recovered: string[] = [];
+  for (const diagnostic of diagnostics) {
+    if (diagnostic?.code !== 'skill_source_missing' || typeof diagnostic.message !== 'string') continue;
+    for (const match of diagnostic.message.matchAll(re)) {
+      const candidate = match[1]?.trim();
+      if (isSafeRedactionCandidate(candidate)) recovered.push(candidate);
+    }
+  }
+  return mergeRedactionCandidates(undefined, recovered);
+}
+
 export type SkillSourceHealth =
   | { ok: true }
   | { ok: false; reason: SkillSourceIssueReason; detail?: string };
@@ -213,11 +288,16 @@ export function filterAvailableSessionSkills(manifest: SessionSkillManifest): Se
     });
   }
 
+  const redactionCandidates = mergeRedactionCandidates(
+    manifest.redactionCandidates,
+    unavailableSkills.map((entry) => entry.sourcePath),
+  );
   return {
     manifest: {
       ...manifest,
       prioritySkills: availableSkills,
       diagnostics: [...manifest.diagnostics, ...skillDiagnostics],
+      ...(redactionCandidates.length > 0 ? { redactionCandidates } : {}),
     },
     availableSkills,
     unavailableSkills,

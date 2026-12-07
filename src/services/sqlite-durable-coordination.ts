@@ -15,6 +15,8 @@ import type {
   CompleteOutboxAttemptInput,
   ControlOperationAttempt,
   ControlOperationMutationResult,
+  DeleteAuxiliaryStateInput,
+  DeleteAuxiliaryStateResult,
   DurableAuxiliaryStateRecord,
   DurableCoordinationStore,
   DurableControlOperationRecord,
@@ -51,10 +53,13 @@ import type {
   WriteAuxiliaryStateInput,
   WriteAuxiliaryStateResult,
 } from './durable-coordination.js';
-import { DURABLE_INBOX_LANE_LARK_MESSAGE } from './durable-coordination.js';
+import {
+  DURABLE_INBOX_LANE_LARK_MESSAGE,
+  DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND,
+} from './durable-coordination.js';
 import { durableInboxPayloadsAreEquivalent } from './durable-inbox-idempotency.js';
 
-export const SQLITE_DURABLE_COORDINATION_SCHEMA_VERSION = 4;
+export const SQLITE_DURABLE_COORDINATION_SCHEMA_VERSION = 5;
 
 export interface SqliteDurableCoordinationOptions {
   /** 测试 seam；生产默认使用当前进程时钟。 */
@@ -89,6 +94,13 @@ CREATE TABLE IF NOT EXISTS durable_auxiliary_state (
   updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS durable_auxiliary_revision_floor (
+  singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+  min_create_revision INTEGER NOT NULL DEFAULT 0 CHECK(min_create_revision >= 0)
+);
+INSERT OR IGNORE INTO durable_auxiliary_revision_floor(singleton, min_create_revision)
+  VALUES(1, 0);
+
 CREATE TABLE IF NOT EXISTS durable_inbox (
   event_id TEXT PRIMARY KEY,
   lane TEXT NOT NULL DEFAULT 'lark-message',
@@ -119,6 +131,7 @@ INSERT OR IGNORE INTO durable_inbox_order(event_id)
 CREATE TABLE IF NOT EXISTS durable_outbox (
   message_id TEXT PRIMARY KEY,
   session_key TEXT NOT NULL,
+  fifo_lane TEXT NOT NULL DEFAULT 'main' CHECK(fifo_lane IN ('main', 'lark-close-command')),
   payload_json TEXT NOT NULL,
   payload_hash TEXT NOT NULL,
   origin_epoch INTEGER NOT NULL CHECK(origin_epoch >= 1),
@@ -274,6 +287,29 @@ function parseJson(value: string): DurableJson {
   return JSON.parse(value) as DurableJson;
 }
 
+function migrateLarkCloseCommandFeedbackLanes(db: DatabaseSyncLike): void {
+  const operations = db.prepare(
+    `SELECT operation_id, payload_json, state, result_json FROM durable_control_operations
+       WHERE operation_id LIKE 'lark-command.session-control:%'`,
+  ).all() as {
+    operation_id: string; payload_json: string; state: string; result_json: string | null;
+  }[];
+  for (const operation of operations) {
+    const payload = parseJson(operation.payload_json);
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) || payload.action !== 'close') continue;
+    if (operation.state !== 'completed' || operation.result_json === null) continue;
+    const result = parseJson(operation.result_json);
+    if (!result || typeof result !== 'object' || Array.isArray(result)
+        || result.type !== 'botmux.lark.session-control-result'
+        || result.action !== 'close' || result.status !== 'closed') continue;
+    const digest = createHash('sha256').update(operation.operation_id, 'utf8').digest('hex');
+    db.prepare('UPDATE durable_outbox SET fifo_lane = ? WHERE message_id = ?').run(
+      DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND,
+      `control_notice_${digest}`,
+    );
+  }
+}
+
 function sessionLease(row: LeaseRow): SessionLease {
   return {
     sessionKey: row.session_key,
@@ -413,6 +449,22 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
       });
       schemaVersion = 4;
     }
+    if (schemaVersion === 4) {
+      this.transaction(() => {
+        const outboxColumns = this.db.prepare('PRAGMA table_info(durable_outbox)').all() as { name: string }[];
+        if (!outboxColumns.some(column => column.name === 'fifo_lane')) {
+          this.db.exec(
+            "ALTER TABLE durable_outbox ADD COLUMN fifo_lane TEXT NOT NULL DEFAULT 'main' "
+            + "CHECK(fifo_lane IN ('main', 'lark-close-command'));",
+          );
+        }
+        migrateLarkCloseCommandFeedbackLanes(this.db);
+        this.db.prepare(
+          'UPDATE durable_coordination_meta SET schema_version = ? WHERE singleton = 1',
+        ).run(5);
+      });
+      schemaVersion = 5;
+    }
     if (schemaVersion !== undefined && schemaVersion !== SQLITE_DURABLE_COORDINATION_SCHEMA_VERSION) {
       throw new Error(`unsupported durable coordination schema version ${schemaVersion}`);
     }
@@ -462,6 +514,10 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
 
   private now(): number {
     return timestamp(this.clock(), 'store clock');
+  }
+
+  async readStoreTime(): Promise<number> {
+    return this.now();
   }
 
   async readSessionLease(sessionKey: string): Promise<SessionLease | undefined> {
@@ -660,7 +716,14 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
       if (input.expectedRevision === null ? !!row : !row || Number(row.revision) !== input.expectedRevision) {
         return { kind: 'conflict' as const, ...(row ? { current: auxiliaryStateRecord(row) } : {}) };
       }
-      const revision = row ? Number(row.revision) + 1 : 1;
+      const revision = row
+        ? Number(row.revision) + 1
+        : (() => {
+          const floorRow = this.db.prepare(
+            'SELECT min_create_revision FROM durable_auxiliary_revision_floor WHERE singleton = 1',
+          ).get() as { min_create_revision: number } | undefined;
+          return (floorRow ? Number(floorRow.min_create_revision) : 0) + 1;
+        })();
       this.db.prepare(
         'INSERT INTO durable_auxiliary_state(state_key, revision, value_json, updated_at) VALUES(?, ?, ?, ?) '
         + 'ON CONFLICT(state_key) DO UPDATE SET revision = excluded.revision, '
@@ -670,6 +733,29 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
         kind: 'written' as const,
         record: { stateKey: input.lease.sessionKey, revision, value: input.value, updatedAt: now },
       };
+    });
+  }
+
+  async deleteAuxiliaryState(input: DeleteAuxiliaryStateInput): Promise<DeleteAuxiliaryStateResult> {
+    const now = this.now();
+    if (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1) {
+      throw new Error('expectedRevision must be a positive safe integer');
+    }
+    return this.transaction(() => {
+      if (!this.leaseIsCurrent(input.lease, now)) return { kind: 'stale_lease' as const };
+      const row = this.db.prepare(
+        'SELECT state_key, revision, value_json, updated_at FROM durable_auxiliary_state WHERE state_key = ?',
+      ).get(input.lease.sessionKey) as AuxiliaryStateRow | undefined;
+      if (!row) return { kind: 'not_found' as const };
+      if (Number(row.revision) !== input.expectedRevision) {
+        return { kind: 'conflict' as const, current: auxiliaryStateRecord(row) };
+      }
+      this.db.prepare(
+        'INSERT INTO durable_auxiliary_revision_floor(singleton, min_create_revision) VALUES(1, ?) '
+        + 'ON CONFLICT(singleton) DO UPDATE SET min_create_revision = MAX(min_create_revision, excluded.min_create_revision)',
+      ).run(Number(row.revision));
+      this.db.prepare('DELETE FROM durable_auxiliary_state WHERE state_key = ?').run(input.lease.sessionKey);
+      return { kind: 'deleted' as const };
     });
   }
 
@@ -893,13 +979,14 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
       if (!this.leaseIsCurrent(input.lease, now)) return { kind: 'stale_lease' as const };
       const inserted = this.db.prepare(
         `INSERT INTO durable_outbox(
-           message_id, session_key, payload_json, payload_hash, origin_epoch, state,
+           message_id, session_key, fifo_lane, payload_json, payload_hash, origin_epoch, state,
            visible_at, created_at, updated_at
-         ) VALUES(?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+         ) VALUES(?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
          ON CONFLICT(message_id) DO NOTHING`,
       ).run(
         input.message.messageId,
         input.message.sessionKey,
+        input.message.fifoLane ?? 'main',
         payload.json,
         payload.hash,
         input.lease.epoch,
@@ -914,9 +1001,10 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
         return { kind: 'inserted' as const };
       }
       const current = this.db.prepare(
-        'SELECT session_key, payload_hash FROM durable_outbox WHERE message_id = ?',
-      ).get(input.message.messageId) as { session_key: string; payload_hash: string };
-      return current.session_key === input.message.sessionKey && current.payload_hash === payload.hash
+        'SELECT session_key, fifo_lane, payload_hash FROM durable_outbox WHERE message_id = ?',
+      ).get(input.message.messageId) as { session_key: string; fifo_lane: string; payload_hash: string };
+      const sameLane = input.message.fifoLane === undefined || current.fifo_lane === input.message.fifoLane;
+      return current.session_key === input.message.sessionKey && current.payload_hash === payload.hash && sameLane
         ? { kind: 'duplicate' as const }
         : { kind: 'conflict' as const };
     });
@@ -954,6 +1042,7 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
               SELECT 1 FROM durable_outbox earlier
                JOIN durable_outbox_order earlier_order ON earlier_order.message_id = earlier.message_id
                WHERE earlier.session_key = o.session_key
+                 AND earlier.fifo_lane = o.fifo_lane
                  AND earlier.state != 'delivered'
                  AND earlier_order.sequence < current_order.sequence
             )
@@ -1097,6 +1186,7 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
               SELECT 1 FROM durable_outbox earlier
                JOIN durable_outbox_order earlier_order ON earlier_order.message_id = earlier.message_id
                WHERE earlier.session_key = o.session_key
+                 AND earlier.fifo_lane = o.fifo_lane
                  AND earlier.state != 'delivered'
                  AND earlier_order.sequence < current_order.sequence
             )

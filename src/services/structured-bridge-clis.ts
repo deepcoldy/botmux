@@ -43,6 +43,10 @@ export const STRUCTURED_BRIDGE_ALWAYS_CLI_IDS = [
   // and stays OUT of the lifecycle-blocking list.
   'doubao',
   'nca',
+  // CodeBuddy Code: user / final records in its session JSONL; a turn ends on
+  // `turn-metrics` or an incomplete assistant record. No complete terminal
+  // contract for every abort shape, so it stays out of the lifecycle-blocking list.
+  'codebuddy',
 ] as const satisfies readonly CliId[];
 
 /** Adopt must forward pid/cwd/cliSessionId for these (CLIs whose worker
@@ -154,12 +158,14 @@ export function supportsZeroPromptStructuredBridge(cliId: string | undefined): b
 }
 
 /** Automatic final replies for ordinary bot-spawned CLI sessions. Claude uses
- * its own transcript bridge; the remaining drivers share the structured one.
- * This predicate governs opting into `replyDelivery: transcript`. Antigravity
- * keeps its ordinary send mode and can harvest a missing reply via the
- * runtime fallback in turn-terminal-capability.ts. */
+ * its own transcript bridge; AtomCode and Qoder CLI emit authoritative per-turn
+ * `final` control records over their runner OSC channel (not the disk-tailing
+ * structured bridge); the remaining drivers share the structured one. This
+ * predicate governs opting into `replyDelivery: transcript`. Antigravity keeps
+ * its ordinary send mode and can harvest a missing reply via the runtime
+ * fallback in turn-terminal-capability.ts. */
 export function supportsTranscriptReplyDelivery(cliId: string | undefined): boolean {
-  return cliId === 'claude-code' || (!!cliId && ALWAYS_SET.has(cliId));
+  return cliId === 'claude-code' || cliId === 'atomcode' || cliId === 'qodercli' || (!!cliId && ALWAYS_SET.has(cliId));
 }
 
 /** Daemon adopt path — forward transcript bind fields. */

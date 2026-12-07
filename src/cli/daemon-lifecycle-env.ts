@@ -82,6 +82,16 @@ export const DAEMON_ENV_KEYS = [
   'BOTMUX_COORDINATION_PROVIDER_ARGS_JSON',
   'BOTMUX_COORDINATION_PROVIDER_HANDSHAKE_TIMEOUT_MS',
   'BOTMUX_COORDINATION_PROVIDER_REQUEST_TIMEOUT_MS',
+  // Provider-neutral durable replica pool controls (non-secret; active only in primary mode).
+  'BOTMUX_REPLICA_ID',
+  'BOTMUX_REPLICA_POOL_ENABLED',
+  'BOTMUX_REPLICA_HEARTBEAT_MS',
+  'BOTMUX_REPLICA_TTL_MS',
+  'BOTMUX_REPLICA_MAX_SESSIONS',
+  'BOTMUX_REPLICA_LOAD_SKEW_THRESHOLD',
+  'BOTMUX_REPLICA_NODE_RETENTION_MS',
+  'BOTMUX_REPLICA_CONTROL_RETENTION_MS',
+  'BOTMUX_REPLICA_GC_INTERVAL_MS',
   'BOTMUX_FORWARD_FOLLOWUP_WAIT_MS',
   // Per-step sender display-name lookup budget. Must ride the file snapshot:
   // unlike a shell start, a restart issued from inside a session (or a
@@ -99,6 +109,14 @@ export const DAEMON_ENV_KEYS = [
   // ignored on those restarts and deleting the key can never restore the 60s
   // default.
   'BOTMUX_WORKTREE_CREATE_TIMEOUT_MS',
+  // Bot↔Bot mention-loop breaker cap consumed by src/services/bot-loop-breaker.ts
+  // (resolveBotLoopLimit; default 6, valid integer 1..1000). Same file-authority
+  // requirement as the budgets above: the breaker runs inside the daemon and a
+  // restart issued from a session inherits the old daemon's value while the
+  // daemon's dotenv load never overrides an inherited key. Without this entry an
+  // edited ~/.botmux/.env value is ignored on that restart path and deleting the
+  // key can never restore the default cap.
+  'BOTMUX_BOT_LOOP_LIMIT',
   // Extra source addresses accepted by the local-peer ring of the internal
   // HMAC endpoints (utils/loopback-peers.ts): hosts whose kernel reports a
   // same-machine loopback peer as a LAN IP. Consumed by both the daemons

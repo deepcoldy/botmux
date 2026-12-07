@@ -9,6 +9,7 @@ import type { CodexExecutable, CodexProcess } from '../src/services/codex-sessio
 import { classifyMergedRestart, decideRestartReceipt, decideUpgradeLaunchConvergence, restartLaunchSettings } from '../src/core/restart-followup-policy.js';
 import { isCodexAppCliId } from '../src/adapters/cli/types.js';
 import { minimaxCompactQueueSuppressesPromptReady } from '../src/core/inject-queue-policy.js';
+import { takeCodexModelPinApply } from '../src/core/worker-launch-model.js';
 
 const source = readFileSync(join(process.cwd(), 'src/worker.ts'), 'utf8');
 const parsed = ts.createSourceFile('worker.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
@@ -69,6 +70,9 @@ function harness() {
     replacementSpawnInProgress: false,
     rawInputRestartGate: false,
     cliSpawnGeneration: 9,
+    // R16 stable restart-episode token state read/mutated by autoUpgradeCodex.
+    restartEpisodeSeq: 0,
+    activeRestartEpisode: 0,
     intentionalRestartBackend: undefined,
     awaitingFirstPrompt: false,
     isPromptReady: true,
@@ -125,6 +129,8 @@ function harness() {
     clearTimeout,
     // Correlated restart attempt bookkeeping (#1863).
     activeRestartAttemptId: undefined,
+    appliedCodexModelPin: undefined,
+    takeCodexModelPinApply,
     pendingTopicEffortRestart: undefined,
     restartWindowLaunch: undefined,
     pendingLaunchConvergence: undefined,
@@ -607,6 +613,56 @@ describe('worker Codex session automatic upgrade', () => {
     const receiptAt = sent.indexOf('restart_result');
     expect(receiptAt).toBeGreaterThan(sent.indexOf('cli_runtime_version'));
     expect(sent[receiptAt - 1]).toBe('prompt_ready');
+  });
+
+  it('applies a folded pin only in the requested restore pass and consumes it after upgrade', async () => {
+    const h = harness();
+    h.state.codexRpcEligible = vi.fn(() => true);
+    const intent = { model: 'gpt-pin', reasoningEffort: 'high' as const, setAt: 'pin-generation-1' };
+    const done = h.run();
+    await untilSpawned(h, 1);
+    h.state.lastInitConfig.model = intent.model;
+    h.state.lastInitConfig.reasoningEffort = intent.reasoningEffort;
+    h.state.lastInitConfig.codexModelPinApply = intent;
+    h.state.foldRestartIntoWindow('folded-pin');
+    expect(h.state.pendingLaunchConvergence?.attemptId).toBe('folded-pin');
+    h.state.isPromptReady = true;
+    h.state.settleRestartAttemptOnReady('prompt-ready');
+    h.ready();
+    await untilSpawned(h, 2);
+    h.state.isPromptReady = true;
+    h.state.settleRestartAttemptOnReady('prompt-ready');
+    h.ready();
+    expect(await done).toBeUndefined();
+    expect(h.state.engageCodexRpc.mock.calls.map((call: any[]) => call[0].codexModelPinApply)).toEqual([
+      undefined, intent,
+    ]);
+    expect(h.state.spawnCli.mock.calls[1][0].codexModelPinApply).toEqual(intent);
+    expect(h.state.lastInitConfig.codexModelPinApply).toBeUndefined();
+  });
+
+  it('keeps an early folded pin out of the thread restore before its requested pass', async () => {
+    const h = harness();
+    h.state.codexRpcEligible = vi.fn(() => true);
+    const intent = { model: 'gpt-pin', reasoningEffort: 'high' as const, setAt: 'pin-generation-1' };
+    const done = h.run();
+    h.state.lastInitConfig.model = intent.model;
+    h.state.lastInitConfig.reasoningEffort = intent.reasoningEffort;
+    h.state.lastInitConfig.codexModelPinApply = intent;
+    h.state.foldRestartIntoWindow('folded-early-pin');
+    await untilSpawned(h, 1);
+    h.state.isPromptReady = true;
+    h.state.settleRestartAttemptOnReady('prompt-ready');
+    h.ready();
+    await untilSpawned(h, 2);
+    h.state.isPromptReady = true;
+    h.state.settleRestartAttemptOnReady('prompt-ready');
+    h.ready();
+    expect(await done).toBeUndefined();
+    expect(h.state.engageCodexRpc.mock.calls.map((call: any[]) => call[0].codexModelPinApply)).toEqual([
+      undefined, intent,
+    ]);
+    expect(h.state.lastInitConfig.codexModelPinApply).toBeUndefined();
   });
 
   it.each([

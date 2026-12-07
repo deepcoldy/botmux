@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { hasStructuredBridgeTurnTerminal } from '../src/services/turn-terminal-capability.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 // Source-level wiring for plan B (#932) ON TOP of #2009's footer-aware drain
 // and baseline. #2009 already guarantees attach never needs to wait on an
@@ -21,6 +23,53 @@ function functionSlice(name: string, nextName: string): string {
   return source.slice(start, end);
 }
 
+function cursorPoller(options: { ready?: boolean; adopt?: boolean; released?: string } = {}) {
+  let now = 0;
+  let tick: (() => void) | undefined;
+  const queue = new CodexBridgeQueue(() => now);
+  const busyCapMs = 120_000;
+  for (const turnId of ['opening', 'followup']) {
+    queue.mark(turnId, `${turnId} prompt`, now);
+    queue.confirmPendingTurn(turnId, now);
+  }
+  const prune = () => queue.pruneExpiredPreStartHeads();
+  const ingest = vi.fn(() => {
+    prune();
+    return queue.peek().map(turn => turn.turnId);
+  });
+  const log = vi.fn();
+  loadWorkerFunction<() => void>('codexBridgeStartTimer', {
+    codexBridgeTimer: undefined,
+    structuredBridgeIs: (cliId: string) => cliId === 'cursor',
+    lastInitConfig: { cliId: 'cursor', adoptMode: options.adopt },
+    isPromptReady: options.ready ?? false,
+    Date: { now: () => now },
+    setInterval: (callback: () => void) => { tick = callback; return 1; },
+    cursorBridgeLateAttach: () => undefined,
+    codexBridgeQueue: queue,
+    CURSOR_BUSY_REFRESH_MAX_MS: busyCapMs,
+    cliHeldInputReleased: new Set(queue.peek().filter(turn => turn.turnId === options.released)),
+    codexBridgeIngest: ingest,
+    emitReadyCodexTurns: vi.fn(),
+    pruneExpiredStructuredHeadsAndEmit: prune,
+    log,
+  })();
+  log.mockClear();
+  return {
+    queue,
+    busyCapMs,
+    poll(at: number) {
+      now = at;
+      if (!tick) throw new Error('Cursor poller did not start');
+      ingest.mockClear();
+      tick();
+      expect(log).not.toHaveBeenCalled();
+      expect(ingest).toHaveBeenCalledTimes(1);
+      return ingest.mock.results[0]?.value;
+    },
+  };
+}
+
 describe('cursor plan B worker wiring (on #2009)', () => {
   // 源码结构护栏(K3)：cursor 的「忘 botmux send 自动补发」兜底链路埋在
   // worker.ts 的闭包里（timer tick / codexBridgeFallbackActive / spawnCli /
@@ -30,17 +79,21 @@ describe('cursor plan B worker wiring (on #2009)', () => {
   // （忙时刷租约+硬上限、scratch 闸门的三处读写、spawn 链接链、in-binding
   // 轮转重绑），任一环节被未来重构误删即红，与 #2009 的 attach-wiring
   // K3 护栏同形态。
-  it('poller refreshes queued leases while busy (non-adopt) with a hard since-mark cap', () => {
-    const tickStart = source.indexOf("if (structuredBridgeIs('cursor')) {", source.indexOf('function codexBridgeStartTimer'));
-    const tickBody = source.slice(tickStart, source.indexOf("if (isPromptReady) emitReadyCodexTurns();", tickStart));
-    // Refreshes EVERY queued head (argv confirmed first turn + successors),
-    // BEFORE codexBridgeIngest()'s own prune runs.
-    const refreshAt = tickBody.indexOf('codexBridgeQueue.refreshUnstartedHeadAttributionLease(Date.now(), CURSOR_BUSY_REFRESH_MAX_MS)');
-    const ingestAt = tickBody.indexOf('codexBridgeIngest()');
-    expect(refreshAt).toBeGreaterThanOrEqual(0);
-    expect(ingestAt).toBeGreaterThan(refreshAt);
-    // Only while the CLI is busy and not in adopt mode.
-    expect(tickBody).toContain('!isPromptReady && !lastInitConfig?.adoptMode');
+  it('preserves busy queued turns before ingest prunes, but bounds the refresh window', () => {
+    const poller = cursorPoller();
+    expect(poller.poll(37_000)).toEqual(['opening', 'followup']);
+    expect(poller.poll(poller.busyCapMs)).toEqual(['opening', 'followup']);
+    poller.poll(poller.busyCapMs + 1);
+    expect(poller.queue.peek().map(turn => turn.submitConfirmedAtMs)).toEqual([poller.busyCapMs, poller.busyCapMs]);
+    expect(poller.poll(poller.busyCapMs + 21_000)).toEqual([]);
+  });
+
+  it.each([{ ready: true }, { adopt: true }])('preserves ordinary expiry when %j', options => {
+    expect(cursorPoller(options).poll(37_000)).toEqual([]);
+  });
+
+  it('does not extend a released input lease while Cursor is busy', () => {
+    expect(cursorPoller({ released: 'opening' }).poll(37_000)).toEqual(['followup']);
   });
 
   // scratch 判定已抽成可导出的纯函数，直接验证行为而非读取实现文本。
@@ -66,7 +119,11 @@ describe('cursor plan B worker wiring (on #2009)', () => {
   // 源码结构护栏(K3)：兜底链路埋在 worker.ts 闭包无行为入口，钉住源码不变量（理由见 describe 上方总注）。
   it('a re-reported DIFFERENT cursor chat while bound drains and re-attaches (rotation / observer correction)', () => {
     const start = source.indexOf('function codexBridgeNotifyCliSessionId');
-    const body = source.slice(start, start + 10000);
+    // 按函数边界切到下一个顶层 function，不用定长 10000 窗口：本函数前段的
+    // CodeBuddy /clear 轮换分支等随功能增长，定长窗口会把 cursor 分支挤出切片。
+    const nextTopLevel = source.slice(start + 1).search(/\n(?:export )?(?:async )?function /);
+    expect(nextTopLevel).toBeGreaterThan(0);
+    const body = source.slice(start, start + 1 + nextTopLevel);
     const cursorBound = body.slice(body.indexOf("if (structuredBridgeIs('cursor')) {", body.indexOf('if (codexBridgeRolloutPath)')));
     // Same chat → no-op; different chat → drain retired, detach, re-attach.
     expect(cursorBound).toContain('currentChat.toLowerCase() === cliSessionId.toLowerCase()');

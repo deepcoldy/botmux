@@ -24,6 +24,8 @@ import { join, resolve, sep } from 'node:path';
 import { loadBotConfigs, type BotConfig } from '../../bot-registry.js';
 import { validateWorkingDir } from '../../core/working-dir.js';
 import { checkNodeWorkingDir, comparableSessionDir, realWorkingDir, type NodeWorkingDirOperate } from '../../core/working-dir-range.js';
+import { freezeOwnedRunBirthReference, resolveV3RunBirthForAuthorization } from './botmux-run-birth.js';
+import { v3ExecutionCapacityEnabled } from './botmux-execution-capacity.js';
 import { resolveCurrentTurnProvenance } from '../../core/current-turn-provenance.js';
 import { isHumanInboundTurnId } from '../../core/reply-target.js';
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
@@ -583,6 +585,7 @@ export function authorizeAdHocRun(
   bots: BotConfig[],
   now: Date = new Date(),
   opts: {
+    creatorBirthRef?: import('./runtime-host-contract.js').ExecutionCreatorBirthReference;
     workingDirOverride?: string;
     nodeExecutor?: 'bot';
     handoffIdentity?: V3HandoffIdentityRecord;
@@ -683,11 +686,13 @@ export function authorizeAdHocRun(
       { mode: 0o600 },
     );
 
+    const creatorBirthRef = opts.creatorBirthRef ?? freezeOwnedRunBirthReference(cur.runId, chatBinding);
     const envelope = makeAdHocRunEnvelope({
       runId: cur.runId,
       createdAt: cur.createdAt,
       authorizedAt: now.toISOString(),
       ...(chatBinding ? { chatBinding } : {}),
+      ...(creatorBirthRef ? { creatorBirthRef } : {}),
       ...(chatBinding?.ownerOpenId ? { authorizedByOpenId: chatBinding.ownerOpenId } : {}),
       ...(opts.nodeExecutor ? { nodeExecutor: opts.nodeExecutor } : {}),
       ...(nodeWorkingDir !== undefined ? { nodeWorkingDir } : {}),
@@ -1543,7 +1548,10 @@ export async function cmdWorkflowHost(
         const frozenDir = frozenNodeWorkingDir(before.envelope);
         if (frozenDir !== undefined) summary.push(`工作目录：${frozenDir}（已在首次批准时冻结）`);
       }
+      const creatorBirthRef = before.kind === 'missing' && currentCaller && v3ExecutionCapacityEnabled(currentCaller.larkAppId)
+        ? await resolveV3RunBirthForAuthorization(runId, currentCaller, (deps.resolveCurrentTurnId ?? currentTurnIdFromEnv)(), { kind: 'approve-dag' }) : undefined;
       const authorized = authorizeAdHocRun(runDir, bots, now, {
+        ...(creatorBirthRef ? { creatorBirthRef } : {}),
         workingDirOverride: nodeExecutor === 'bot' ? botWorkingDir : workingDirOverride,
         ...(nodeExecutor ? { nodeExecutor } : {}),
         ...(handoffIdentity ? { handoffIdentity } : {}),

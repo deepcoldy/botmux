@@ -5,6 +5,16 @@ import { fenceHomeRootedEnv } from './helpers/fence-home-env.js';
 import { installSessionDataDirFence } from './helpers/session-data-dir-fence.js';
 import { installSystemdFence, systemdFenceError, takeSystemdFenceViolations } from './helpers/systemd-fence.js';
 
+// The capacity/recovery adversarial suites (execution-capacity-* / round2-* /
+// guard-adequacy-* child fixtures) gate their real-subprocess probes on the same
+// fenced-run markers that scripts/fenced-run.ts sets. The standard `vitest run
+// --project unit` entry and the CI shards must provide them too, otherwise those
+// files fail at their explicit fence guard instead of exercising the code. The
+// HOME/SESSION_DATA_DIR/systemd/tmux fences installed below give the same
+// isolation; src scope code treats BOTMUX_FENCED_RUN as "use only env bus vars".
+process.env.BOTMUX_FENCED_RUN = '1';
+process.env.BOTMUX_NO_CLAIM = '1';
+
 // Disposable SESSION_DATA_DIR / mojo workspace root for this file (shared with
 // the e2e project's setup file).
 const { fileRoot } = installSessionDataDirFence(inject('testSessionDataRoot'), 'file-');

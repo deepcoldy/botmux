@@ -1,7 +1,9 @@
+import type { AgentAlias } from '../core/agent-template-selector.js';
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { config } from '../config.js';
+import type { EntryAgent } from '../core/entry-agent.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { isJsonObject, readJsonFileSoft } from '../utils/json-file.js';
 
@@ -39,6 +41,9 @@ export interface ConnectorDefinition {
   target: {
     mode: ConnectorTargetMode;
     kind: ConnectorTargetKind;
+    agentAliases?: AgentAlias[];
+    agentAliasPath?: string;
+    agent?: EntryAgent;
     botId: string;
     botIds?: string[];
     chatId?: string;
@@ -70,6 +75,8 @@ export interface ConnectorDefinition {
      *  `{{alias}}` or `{{mention alias}}` tokens in `text`. */
     extractors?: Record<string, ConnectorTopicMessageExtractor>;
   };
+  /** Hide the native thinking bubble on turns created by this connector. */
+  hideThinking?: boolean;
   /** When true, the daemon drops the trailing final_output reply for turns this
    *  webhook fires (the live streaming card / start notice still show). Lets a
    *  webhook that only needs the bot's in-topic `botmux send` output avoid the

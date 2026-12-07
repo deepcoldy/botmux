@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import { gunzipSync } from 'node:zlib';
 import { normalizeHistoryReadFilters, type HistoryReadFilterOptions } from '../../core/history-read-options.js';
 
 export const REMOTE_RUNNER_PROTOCOL = 'botmux.remote-runner';
@@ -33,6 +34,10 @@ export const REMOTE_RUNNER_OUTBOUND_CAPABILITIES = [
   'outbound_message',
   'outbound_message_explicit_mention',
   'outbound_message_final',
+  'outbound_message_schedule_self_cleanup',
+  /** Images and files travel as descriptions of Host files the provider has
+   * already copied below `<SESSION_DATA_DIR>/remote-outbound`. */
+  'outbound_message_host_files',
 ] as const;
 
 /** Optional provider-to-host access to a small BotMux session tool surface.
@@ -44,12 +49,325 @@ export const REMOTE_RUNNER_SESSION_TOOL_CAPABILITIES = [
   'session_tool',
   'session_tool_schedule',
   'session_tool_schedule_actor',
+  'session_tool_attachment_files',
 ] as const;
 
 /** Optional recovery of a provider-owned turn that survived the host process. */
 export const REMOTE_RUNNER_TURN_RECOVERY_CAPABILITIES = [
   'turn_recovery',
+  /** The provider can prove that a previously submitted turn has lost its
+   * bound remote resource without replaying the turn. */
+  'orphan_reconciliation',
+  /** With `orphan_reconciliation`, the provider may answer an orphan proof
+   * with a structured "not an orphan" verdict (the remote is alive or the
+   * Session is dormant but resumable) instead of failing the proof. */
+  'orphan_reconciliation_verdict',
+  /** With `orphan_reconciliation_verdict`, the provider reports a proven
+   * not-orphan Session that still owns an in-flight turn as
+   * `remote_turn_inflight`, so the host re-attaches and recovers that turn
+   * instead of releasing it with nobody driving it. */
+  'orphan_reconciliation_turn_inflight',
 ] as const;
+
+/** Optional delivery confirmation of a turn's final answer. The provider keeps
+ * each emitted final until the host reports it durably handed off, and offers
+ * unconfirmed ones again in `ready.pendingFinals` to whichever host attaches
+ * next — a host that froze or restarted after receiving a final no longer
+ * loses it. */
+export const REMOTE_RUNNER_FINAL_ACK_CAPABILITIES = [
+  'final_ack',
+] as const;
+
+/** Optional in-turn user steering. The steer augments one already-active
+ * execution; it never creates another final-owning model turn.
+ * `turn_steer_sender` builds on it: the host also names who actually sent the
+ * steer (`steerSenderOpenId`), for the provider's audit only. The steer still
+ * runs as `trustedCaller` (the turn's initiator when someone else steers), and
+ * a provider must never authorize anything with the sender.
+ *
+ * `turn_steer_unknown_survivable`: the provider keeps the active turn running
+ * when it cannot prove whether a steer reached the model, and settles that
+ * steer itself when the turn ends (it checks the model history). A host that
+ * negotiated it treats a provider-declared ambiguous steer as this one input
+ * not being confirmed, not as the provider generation being lost: it hands the
+ * input back instead of killing the provider. */
+export const REMOTE_RUNNER_TURN_STEER_CAPABILITIES = [
+  'turn_steer',
+  'turn_steer_sender',
+  'turn_steer_unknown_survivable',
+] as const;
+
+/** Optional display-only startup milestones (`startup_progress` events).
+ * `startup_progress_retry`: the platform failed a freshly created sandbox and
+ * marked it retryable, so the provider creates it again after a backoff,
+ * reporting the repeatable `sandbox_create_retry` stage before each retry so
+ * the host restarts the pending startup deadline a bounded number of times.
+ * `startup_progress_resume_retry`: does the same for a paused sandbox the
+ * platform did not resume, reporting `sandbox_resume_retry` before each step. */
+export const REMOTE_RUNNER_STARTUP_PROGRESS_CAPABILITIES = [
+  'startup_progress',
+  'startup_progress_retry',
+  'startup_progress_resume_retry',
+] as const;
+
+/** A provider that negotiated `turn_notice` reports, during an accepted turn,
+ * that the model has produced nothing for a long time (`model_slow`) or that it
+ * interrupted the request and resubmitted it once (`model_retrying`).
+ * Display-only: the host shows it on the live card. */
+export const REMOTE_RUNNER_TURN_NOTICE_CAPABILITIES = ['turn_notice'] as const;
+/** Optional host-owned per-actor authorization. The event carries only a turn
+ * id; links, accounts, credentials, and raw scopes never cross this protocol. */
+export const REMOTE_RUNNER_EXTERNAL_AUTHORIZATION_CAPABILITIES = ['external_actor_authorization'] as const;
+export const REMOTE_RUNNER_TURN_NOTICES = ['model_slow', 'model_retrying'] as const;
+export type RemoteRunnerTurnNotice = typeof REMOTE_RUNNER_TURN_NOTICES[number];
+
+/** A provider that negotiated `turn_activity` reports, during an accepted turn,
+ * the kind of each new tool call the model makes, so a long step with no
+ * message still shows a short status on the live card. Only a fixed kind code
+ * travels — never the command, its arguments, or its output. Display-only. */
+export const REMOTE_RUNNER_TURN_ACTIVITY_CAPABILITIES = ['turn_activity'] as const;
+export const REMOTE_RUNNER_TURN_ACTIVITY_KINDS = [
+  'lark_im', 'lark_docs', 'lark_calendar', 'lark_contact', 'lark',
+  'send_message', 'botmux',
+  'git', 'http', 'test', 'python', 'node', 'build', 'process', 'file_ops', 'search', 'read', 'wait',
+  'command', 'wait_command', 'edit_file', 'plan', 'view_image', 'web_search', 'mcp_tool', 'tool',
+] as const;
+export type RemoteRunnerTurnActivityKind = typeof REMOTE_RUNNER_TURN_ACTIVITY_KINDS[number];
+
+/** A provider that negotiated `turn_todos` reports, during an accepted turn,
+ * the latest plan/TODO snapshot extracted from the agent's native planning
+ * tool, so the live card renders completed / in-progress / pending steps in
+ * real time. Display-only. */
+export const REMOTE_RUNNER_TURN_TODOS_CAPABILITIES = ['turn_todos'] as const;
+
+export const REMOTE_RUNNER_TERMINAL_HISTORY_CAPABILITIES = ['terminal_history'] as const;
+export const MAX_REMOTE_RUNNER_TERMINAL_HISTORY_RAW_BYTES = 256 * 1024;
+export const MAX_REMOTE_RUNNER_TERMINAL_HISTORY_GZIP_BASE64_CHARS = 384 * 1024;
+
+export interface RemoteRunnerTerminalHistorySnapshot {
+  generation: number;
+  cols: number;
+  rows: number;
+  capturedAtMs: number;
+  gzipBase64: string;
+}
+
+const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+export function normalizeRemoteRunnerTerminalHistorySnapshot(
+  raw: unknown,
+): RemoteRunnerTerminalHistorySnapshot | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  const generation = value.generation;
+  const cols = value.cols;
+  const rows = value.rows;
+  const capturedAtMs = value.capturedAtMs;
+  const gzipBase64 = value.gzipBase64;
+  if (
+    !Number.isSafeInteger(generation) || Number(generation) < 0
+    || !Number.isSafeInteger(cols) || Number(cols) < 1 || Number(cols) > 1000
+    || !Number.isSafeInteger(rows) || Number(rows) < 1 || Number(rows) > 1000
+    || !Number.isSafeInteger(capturedAtMs) || Number(capturedAtMs) <= 0
+    || typeof gzipBase64 !== 'string'
+    || gzipBase64.length === 0
+    || gzipBase64.length > MAX_REMOTE_RUNNER_TERMINAL_HISTORY_GZIP_BASE64_CHARS
+    || gzipBase64.length % 4 !== 0
+    || !BASE64_RE.test(gzipBase64)
+  ) {
+    return undefined;
+  }
+  try {
+    const uncompressed = gunzipSync(Buffer.from(gzipBase64, 'base64'), {
+      maxOutputLength: MAX_REMOTE_RUNNER_TERMINAL_HISTORY_RAW_BYTES,
+    });
+    if (uncompressed.byteLength === 0 || uncompressed.includes(0)) return undefined;
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(uncompressed);
+    if (!text.trim()) return undefined;
+  } catch {
+    return undefined;
+  }
+  return {
+    generation: Number(generation),
+    cols: Number(cols),
+    rows: Number(rows),
+    capturedAtMs: Number(capturedAtMs),
+    gzipBase64,
+  };
+}
+
+export const REMOTE_RUNNER_TURN_TODO_STATUSES = ['pending', 'in_progress', 'completed'] as const;
+export type RemoteRunnerTurnTodoStatus = typeof REMOTE_RUNNER_TURN_TODO_STATUSES[number];
+export const MAX_REMOTE_RUNNER_TURN_TODO_ITEMS = 24;
+export const MAX_REMOTE_RUNNER_TURN_TODO_TEXT_CHARS = 120;
+export const MAX_REMOTE_RUNNER_TURN_TODO_EXPLANATION_CHARS = 240;
+
+export interface RemoteRunnerTurnTodoItem {
+  status: RemoteRunnerTurnTodoStatus;
+  text: string;
+}
+
+export interface RemoteRunnerTurnTodos {
+  total: number;
+  done: number;
+  remaining: number;
+  hasInProgress: boolean;
+  items: RemoteRunnerTurnTodoItem[];
+  explanation?: string;
+}
+
+export function normalizeRemoteRunnerTurnTodos(raw: unknown): RemoteRunnerTurnTodos | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  for (const key of Object.keys(value)) {
+    if (key !== 'total' && key !== 'done' && key !== 'remaining'
+        && key !== 'hasInProgress' && key !== 'items' && key !== 'explanation') {
+      return undefined;
+    }
+  }
+  if (!Array.isArray(value.items) || value.items.length === 0
+      || value.items.length > MAX_REMOTE_RUNNER_TURN_TODO_ITEMS) {
+    return undefined;
+  }
+  if (!Number.isSafeInteger(value.total) || !Number.isSafeInteger(value.done)
+      || !Number.isSafeInteger(value.remaining) || typeof value.hasInProgress !== 'boolean') {
+    return undefined;
+  }
+  const total = Number(value.total);
+  const done = Number(value.done);
+  const remaining = Number(value.remaining);
+  if (total < value.items.length || done < 0 || remaining < 0 || done + remaining !== total) {
+    return undefined;
+  }
+  const items: RemoteRunnerTurnTodoItem[] = [];
+  for (const rawItem of value.items) {
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) return undefined;
+    const item = rawItem as Record<string, unknown>;
+    if (Object.keys(item).some(k => k !== 'status' && k !== 'text')) return undefined;
+    if (!(REMOTE_RUNNER_TURN_TODO_STATUSES as readonly unknown[]).includes(item.status)) return undefined;
+    if (typeof item.text !== 'string') return undefined;
+    const text = item.text.trim();
+    // eslint-disable-next-line no-control-regex
+    if (!text || text.length > MAX_REMOTE_RUNNER_TURN_TODO_TEXT_CHARS || /[\x00-\x1f\x7f]/.test(text)) {
+      return undefined;
+    }
+    items.push({ status: item.status as RemoteRunnerTurnTodoStatus, text });
+  }
+  let explanation: string | undefined;
+  if (value.explanation !== undefined) {
+    if (typeof value.explanation !== 'string') return undefined;
+    const cleaned = value.explanation.trim();
+    // eslint-disable-next-line no-control-regex
+    if (!cleaned || cleaned.length > MAX_REMOTE_RUNNER_TURN_TODO_EXPLANATION_CHARS || /[\x00-\x1f\x7f]/.test(cleaned)) {
+      return undefined;
+    }
+    explanation = cleaned;
+  }
+  return {
+    total,
+    done,
+    remaining,
+    hasInProgress: value.hasInProgress,
+    items,
+    ...(explanation ? { explanation } : {}),
+  };
+}
+
+/** Capabilities the host can use when a provider advertises them, without the
+ * bot config pinning them in `requiredCapabilities`. The host lists them in
+ * hello `optionalCapabilities`; a provider that does not implement one simply
+ * leaves it out of its hello and the host keeps the pre-existing behavior
+ * (follow-ups wait for the active turn, `/stop` stays unsupported). Pinning
+ * stays reserved for capabilities whose absence must fail the handshake. */
+export const REMOTE_RUNNER_HOST_OPTIONAL_CAPABILITIES = [
+  'turn_steer',
+  'turn_steer_sender',
+  'turn_steer_unknown_survivable',
+  'terminal_input',
+  'orphan_reconciliation_verdict',
+  'orphan_reconciliation_turn_inflight',
+  'startup_progress',
+  'startup_progress_retry',
+  'startup_progress_resume_retry',
+  'final_ack',
+  'session_tool_attachment_files',
+  'outbound_message_host_files',
+  'turn_notice',
+  'external_actor_authorization',
+  'turn_activity',
+  'turn_todos',
+  'terminal_history',
+] as const;
+
+export interface RemoteRunnerPendingFinal {
+  turnId: string;
+  content: string;
+}
+
+/** Provider-side bound on unconfirmed finals carried by one `ready`. */
+export const MAX_REMOTE_RUNNER_PENDING_FINALS = 4;
+
+function normalizePendingFinals(raw: unknown): RemoteRunnerPendingFinal[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_REMOTE_RUNNER_PENDING_FINALS) {
+    return undefined;
+  }
+  const finals: RemoteRunnerPendingFinal[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return undefined;
+    const value = entry as Record<string, unknown>;
+    if (Object.keys(value).some(key => key !== 'turnId' && key !== 'content')) return undefined;
+    if (typeof value.turnId !== 'string' || !ID_RE.test(value.turnId)
+        || typeof value.content !== 'string') return undefined;
+    finals.push({ turnId: value.turnId, content: value.content });
+  }
+  return new Set(finals.map(final => final.turnId)).size === finals.length ? finals : undefined;
+}
+
+/** Structured answer to an `orphan-reconcile` resume when the Session is not
+ * an orphan. Only sent after `orphan_reconciliation_verdict` was negotiated. */
+export interface RemoteRunnerOrphanVerdict {
+  verdict: 'not_orphan';
+  reason: 'remote_alive' | 'remote_resumable' | 'remote_turn_inflight';
+}
+
+export function normalizeRemoteRunnerOrphanVerdict(
+  raw: unknown,
+): RemoteRunnerOrphanVerdict | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  if (Object.keys(value).some(key => key !== 'verdict' && key !== 'reason')) return undefined;
+  if (value.verdict !== 'not_orphan') return undefined;
+  if (value.reason !== 'remote_alive'
+      && value.reason !== 'remote_resumable'
+      && value.reason !== 'remote_turn_inflight') return undefined;
+  return { verdict: 'not_orphan', reason: value.reason };
+}
+
+/** Repeatable startup stage: the sandbox is being created again (`startup_progress_retry`). */
+export const REMOTE_RUNNER_SANDBOX_RETRY_STAGE = 'sandbox_create_retry';
+/** Repeatable startup stage: a paused sandbox is being resumed again or
+ * replaced from its snapshot (`startup_progress_resume_retry`). */
+export const REMOTE_RUNNER_SANDBOX_RESUME_RETRY_STAGE = 'sandbox_resume_retry';
+/** How many times one startup may restart its deadline on a retry stage;
+ * matches the provider's own retry bound. */
+export const MAX_REMOTE_RUNNER_STARTUP_RETRY_REARMS = 3;
+
+/** Startup stages a provider may report through `startup_progress` while a
+ * start/resume request or a not-yet-acknowledged turn is still preparing. The
+ * host owns the user-facing wording; an unknown but well-formed stage from a
+ * newer provider is accepted and shown as the generic starting state. */
+export const REMOTE_RUNNER_STARTUP_STAGES = [
+  'sandbox_check',
+  'sandbox_resume',
+  REMOTE_RUNNER_SANDBOX_RESUME_RETRY_STAGE,
+  'sandbox_create',
+  REMOTE_RUNNER_SANDBOX_RETRY_STAGE,
+  'sandbox_init',
+  'tools_prepare',
+  'cli_start',
+] as const;
+export type RemoteRunnerStartupStage = typeof REMOTE_RUNNER_STARTUP_STAGES[number];
+const STARTUP_STAGE_RE = /^[a-z][a-z0-9_]{0,47}$/;
 
 export const REMOTE_RUNNER_CAPABILITIES = [
   ...REMOTE_RUNNER_BASE_CAPABILITIES,
@@ -57,6 +375,14 @@ export const REMOTE_RUNNER_CAPABILITIES = [
   ...REMOTE_RUNNER_OUTBOUND_CAPABILITIES,
   ...REMOTE_RUNNER_SESSION_TOOL_CAPABILITIES,
   ...REMOTE_RUNNER_TURN_RECOVERY_CAPABILITIES,
+  ...REMOTE_RUNNER_TURN_STEER_CAPABILITIES,
+  ...REMOTE_RUNNER_STARTUP_PROGRESS_CAPABILITIES,
+  ...REMOTE_RUNNER_TURN_NOTICE_CAPABILITIES,
+  ...REMOTE_RUNNER_EXTERNAL_AUTHORIZATION_CAPABILITIES,
+  ...REMOTE_RUNNER_TURN_ACTIVITY_CAPABILITIES,
+  ...REMOTE_RUNNER_TURN_TODOS_CAPABILITIES,
+  ...REMOTE_RUNNER_TERMINAL_HISTORY_CAPABILITIES,
+  ...REMOTE_RUNNER_FINAL_ACK_CAPABILITIES,
 ] as const;
 
 export type RemoteRunnerCapability = typeof REMOTE_RUNNER_CAPABILITIES[number];
@@ -77,6 +403,19 @@ export interface RemoteRunnerBackendState {
   remoteSessionId?: string;
   agentThreadId?: string;
   providerState?: JsonObject;
+  webTerminal?: RemoteRunnerWebTerminal;
+}
+
+/**
+ * A live terminal the provider runs alongside the current remote session:
+ * writable and read-only ttyd endpoints behind a reverse proxy. The protocol
+ * layer validates URL shape only; host allowlisting and proxying belong to the
+ * web terminal proxy layer.
+ */
+export interface RemoteRunnerWebTerminal {
+  kind: 'ttyd';
+  writeUrl: string;
+  readUrl: string;
 }
 
 /**
@@ -107,6 +446,8 @@ export interface RemoteRunnerUsageSnapshot {
   model?: string;
   reasoningEffort?: string;
   modelBackendVariant?: string;
+  /** Cumulative provider credit consumption (e.g. hosted subscription models). */
+  credits?: number;
 }
 
 /** Generation fence plus the latest provider-native usage snapshot. */
@@ -183,10 +524,38 @@ export interface RemoteRunnerRecoveredTurn {
 export type RemoteRunnerOutboundResponseKind = 'progress' | 'auxiliary' | 'final';
 export type RemoteRunnerOutboundMention = 'none' | 'requester' | 'explicit';
 
-export interface RemoteRunnerOutboundImage {
+export type RemoteRunnerOutboundImageMimeType = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
+
+/** `outbound_message_host_files`: a file the provider copied below
+ * `<SESSION_DATA_DIR>/remote-outbound`; the host re-validates path, size and
+ * digest before sending it. */
+export interface RemoteRunnerOutboundHostFile {
+  /** Relative to `<SESSION_DATA_DIR>/remote-outbound`, `/`-separated. */
+  path: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
+/** Inline transfer: bytes travel inside the outbound_message line. */
+export interface RemoteRunnerOutboundInlineImage {
   name: string;
-  mimeType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
+  mimeType: RemoteRunnerOutboundImageMimeType;
   dataBase64: string;
+}
+
+export interface RemoteRunnerOutboundHostFileImage {
+  name: string;
+  mimeType: RemoteRunnerOutboundImageMimeType;
+  hostFile: RemoteRunnerOutboundHostFile;
+}
+
+export type RemoteRunnerOutboundImage =
+  | RemoteRunnerOutboundInlineImage
+  | RemoteRunnerOutboundHostFileImage;
+
+export interface RemoteRunnerOutboundFile {
+  name: string;
+  hostFile: RemoteRunnerOutboundHostFile;
 }
 
 /** A message request emitted by a provider for the active turn. Routing is
@@ -201,13 +570,28 @@ export interface RemoteRunnerOutboundMessage {
   responseKind: RemoteRunnerOutboundResponseKind;
   mention: RemoteRunnerOutboundMention;
   mentions?: string[];
+  /** All inline or all host files, never mixed. */
   images?: RemoteRunnerOutboundImage[];
+  /** Only with `outbound_message_host_files`; sent before the message card. */
+  files?: RemoteRunnerOutboundFile[];
+  /** Ask the ordinary host final-send path to remove the exact scheduled task
+   * only after its final delivery is durably recorded. */
+  scheduleRemoveSelf?: true;
+}
+
+export interface RemoteRunnerScheduleSelfCleanup {
+  requested: true;
+  taskId: string;
+  removed: boolean;
+  replay?: boolean;
+  error?: string;
 }
 
 export type RemoteRunnerOutboundMessageResult =
   | {
       outcome: 'delivered';
       messageId: string;
+      scheduleSelfCleanup?: RemoteRunnerScheduleSelfCleanup;
     }
   | {
       outcome: 'rejected' | 'unknown';
@@ -220,6 +604,7 @@ export type RemoteRunnerSessionToolRequest =
       tool: 'history';
       limit?: number;
       scope?: 'session' | 'thread' | 'chat' | 'ambient';
+      chatId?: string;
     } & HistoryReadFilterOptions
   | {
       tool: 'quoted';
@@ -238,7 +623,10 @@ export type RemoteRunnerSessionToolRequest =
       schedule: string;
       prompt: string;
       name?: string;
+      /** Optional target chat id; the daemon decides whether cross-chat scheduling is allowed. */
+      chatId?: string;
       position?: 'top-level' | 'topic' | 'new-topic';
+      bindSession?: boolean;
       followActive?: boolean;
       topicTitle?: string;
       silent?: boolean;
@@ -252,6 +640,10 @@ export type RemoteRunnerSessionToolRequest =
       taskId: string;
       schedule?: string;
       prompt?: string;
+      name?: string;
+      chatId?: string;
+      model?: string | null;
+      silent?: boolean;
       calendar?: string | null;
       calendarDayType?: 'workday' | 'restday';
     }
@@ -272,12 +664,38 @@ export interface RemoteRunnerSessionToolOperation {
   controllerOpenId?: string;
 }
 
-export interface RemoteRunnerSessionToolAttachment {
+interface RemoteRunnerSessionToolAttachmentBase {
   placeholder: string;
   name: string;
   type: 'image' | 'file';
   mimeType?: string;
+}
+
+/** Inline transfer: bytes travel inside the session_tool_result line. */
+export interface RemoteRunnerSessionToolInlineAttachment extends RemoteRunnerSessionToolAttachmentBase {
   dataBase64: string;
+}
+
+/** `session_tool_attachment_files`: the provider runs on the same host, so the
+ * host hands over only a description of a file below its attachment root. The
+ * provider re-validates the path, size and digest before copying the file into
+ * the remote workspace so large files never enter the JSONL protocol line. */
+export interface RemoteRunnerSessionToolHostFileAttachment extends RemoteRunnerSessionToolAttachmentBase {
+  hostFile: {
+    /** Relative to `<SESSION_DATA_DIR>/attachments`, `/`-separated. */
+    path: string;
+    sizeBytes: number;
+    sha256: string;
+  };
+}
+
+export type RemoteRunnerSessionToolAttachment =
+  | RemoteRunnerSessionToolInlineAttachment
+  | RemoteRunnerSessionToolHostFileAttachment;
+
+/** How the host may return quoted attachments to the current provider. */
+export interface RemoteRunnerSessionToolHostCapabilities {
+  attachmentTransfer: 'inline' | 'host_file';
 }
 
 export type RemoteRunnerSessionToolResult =
@@ -305,6 +723,8 @@ export type RemoteRunnerCommand =
       type: 'hello';
       sessionId: string;
       requiredCapabilities: RemoteRunnerCapability[];
+      /** Additive: providers that predate it ignore the field. */
+      optionalCapabilities?: RemoteRunnerCapability[];
     })
   | (RemoteRunnerCommandBase & {
       type: 'start';
@@ -320,8 +740,13 @@ export type RemoteRunnerCommand =
       cwd: string;
       state: RemoteRunnerBackendState;
       /** `rebuild` means the prior remote resource was explicitly cancelled;
-       * the provider must create a new generation before reporting ready. */
-      resumeMode?: 'reattach' | 'rebuild';
+       * the provider must create a new generation before reporting ready.
+       * `close-control` means the provider is only being rehydrated to run
+       * `cancel`; it must not accept a model turn from that startup.
+       * `orphan-reconcile` is stricter: `ready` is an authoritative proof that
+       * the submitted turn's bound remote resource is already gone (or carries
+       * an explicit `orphanReconciliation` verdict). */
+      resumeMode?: 'reattach' | 'rebuild' | 'close-control' | 'orphan-reconcile';
       model?: string;
       modelBackendVariant?: 'standard' | 'max';
       reasoningEffort?: string;
@@ -332,6 +757,26 @@ export type RemoteRunnerCommand =
       content: string;
       dispatchAttempt?: number;
       trustedCaller?: RemoteRunnerTrustedCaller;
+    })
+  | (RemoteRunnerCommandBase & {
+      type: 'turn_steer';
+      /** Existing final-owning turn that must still be active. */
+      turnId: string;
+      /** Exact host ingress identity of this subordinate user input. */
+      steerId: string;
+      generation: number;
+      content: string;
+      dispatchAttempt?: number;
+      trustedCaller?: RemoteRunnerTrustedCaller;
+      /** Audit only, and only after `turn_steer_sender` was negotiated: the
+       * open_id of whoever actually sent this steer. Never an identity to run
+       * or authorize as — that stays `trustedCaller`. */
+      steerSenderOpenId?: string;
+    })
+  | (RemoteRunnerCommandBase & {
+      /** The final of `turnId` is durably handed off; the provider may drop it. */
+      type: 'final_ack';
+      turnId: string;
     })
   | (RemoteRunnerCommandBase & { type: 'cancel' })
   | (RemoteRunnerCommandBase & { type: 'detach' })
@@ -381,6 +826,9 @@ export type RemoteRunnerEvent =
       requestId: string;
       state: RemoteRunnerBackendState;
       recoveredTurn?: RemoteRunnerRecoveredTurn;
+      orphanReconciliation?: RemoteRunnerOrphanVerdict;
+      /** Finals emitted earlier that no host has confirmed yet (`final_ack`). */
+      pendingFinals?: RemoteRunnerPendingFinal[];
     })
   | (RemoteRunnerEventBase & {
       type: 'progress';
@@ -397,6 +845,8 @@ export type RemoteRunnerEvent =
       mention: RemoteRunnerOutboundMention;
       mentions?: string[];
       images?: RemoteRunnerOutboundImage[];
+      files?: RemoteRunnerOutboundFile[];
+      scheduleRemoveSelf?: true;
     })
   | (RemoteRunnerEventBase & {
       type: 'session_tool';
@@ -415,6 +865,8 @@ export type RemoteRunnerEvent =
       state?: RemoteRunnerBackendState;
       /** Optional additive v1 field. Older BotMux versions safely ignore it. */
       usage?: RemoteRunnerUsageReport;
+      /** Optional provider codes still unresolved when the turn completed. */
+      unresolvedCredentialErrors?: string[];
     })
   | (RemoteRunnerEventBase & {
       type: 'failure';
@@ -424,6 +876,35 @@ export type RemoteRunnerEvent =
       message: string;
       status: 'failed' | 'ambiguous' | 'cancelled';
       retryable: boolean;
+    })
+  | (RemoteRunnerEventBase & {
+      /** Display-only startup milestone. It never acknowledges a turn. */
+      type: 'startup_progress';
+      stage: string;
+      /** Present while a turn is preparing; absent during start/resume. */
+      turnId?: string;
+    })
+  | (RemoteRunnerEventBase & {
+      /** The accepted `turnId` is waiting on a slow model (`turn_notice`). */
+      type: 'turn_notice';
+      turnId: string;
+      notice: RemoteRunnerTurnNotice;
+    })
+  | (RemoteRunnerEventBase & {
+      type: 'external_actor_authorization_requested';
+      turnId: string;
+    })
+  | (RemoteRunnerEventBase & {
+      /** The accepted `turnId` just made a tool call of this kind (`turn_activity`). */
+      type: 'turn_activity';
+      turnId: string;
+      kind: RemoteRunnerTurnActivityKind;
+    })
+  | (RemoteRunnerEventBase & {
+      /** Latest plan/TODO snapshot for the accepted `turnId` (`turn_todos`). */
+      type: 'turn_todos';
+      turnId: string;
+      todos: RemoteRunnerTurnTodos;
     })
   | (RemoteRunnerEventBase & {
       type: 'access_url';
@@ -440,6 +921,15 @@ export type RemoteRunnerEvent =
       cols: number;
       rows: number;
       snapshot: string;
+    })
+  | (RemoteRunnerEventBase & {
+      /** Bounded ANSI scrollback snapshot of the latest turn (`terminal_history`). */
+      type: 'terminal_history';
+      generation: number;
+      cols: number;
+      rows: number;
+      capturedAtMs: number;
+      gzipBase64: string;
     })
   | (RemoteRunnerEventBase & {
       type: 'status';
@@ -462,8 +952,19 @@ export function isCliFlagShapedRemoteRunnerValue(value: string): boolean {
 export const MAX_REMOTE_RUNNER_OUTBOUND_MESSAGE_BYTES = 32 * 1024;
 export const MAX_REMOTE_RUNNER_OUTBOUND_IMAGES = 4;
 export const MAX_REMOTE_RUNNER_OUTBOUND_IMAGE_BYTES = 2 * 1024 * 1024;
+/** Host-file transfer bounds: Lark accepts images up to 10 MiB and files up
+ * to 30 MiB; one outbound message carries at most 100 MiB in total. */
+export const MAX_REMOTE_RUNNER_OUTBOUND_HOST_IMAGES = 9;
+export const MAX_REMOTE_RUNNER_OUTBOUND_HOST_IMAGE_BYTES = 10 * 1024 * 1024;
+export const MAX_REMOTE_RUNNER_OUTBOUND_FILES = 5;
+export const MAX_REMOTE_RUNNER_OUTBOUND_FILE_BYTES = 30 * 1024 * 1024;
+export const MAX_REMOTE_RUNNER_OUTBOUND_HOST_FILES_TOTAL_BYTES = 100 * 1024 * 1024;
+export const MAX_REMOTE_RUNNER_OUTBOUND_HOST_FILE_PATH_BYTES = 4096;
+const MAX_REMOTE_RUNNER_OUTBOUND_HOST_FILE_PATH_DEPTH = 32;
 export const MAX_REMOTE_RUNNER_SESSION_TOOL_TEXT_BYTES = 512 * 1024;
 export const MAX_REMOTE_RUNNER_SESSION_TOOL_ATTACHMENT_BYTES = 512 * 1024;
+export const MAX_REMOTE_RUNNER_SESSION_TOOL_FILE_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+export const MAX_REMOTE_RUNNER_SESSION_TOOL_FILE_ATTACHMENTS_TOTAL_BYTES = 100 * 1024 * 1024;
 const SENSITIVE_STATE_KEY_PARTS = [
   'token',
   'secret',
@@ -507,6 +1008,32 @@ function optionalId(value: unknown): string | undefined | null {
   return id && ID_RE.test(id) ? id : null;
 }
 
+const DNS_HOST_RE = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+function webTerminalUrl(value: unknown): string | undefined {
+  const raw = nonEmptyString(value, 512);
+  if (!raw) return undefined;
+  let url: URL;
+  try { url = new URL(raw); } catch { return undefined; }
+  if (url.protocol !== 'https:' || url.username || url.password || url.port
+      || url.pathname !== '/' || url.search || url.hash
+      || !DNS_HOST_RE.test(url.hostname)) {
+    return undefined;
+  }
+  return url.toString();
+}
+
+/** Invalid or foreign web terminal data is dropped, never fatal: the session
+ * keeps working with the snapshot terminal. */
+function normalizeWebTerminal(value: unknown): RemoteRunnerWebTerminal | undefined {
+  const raw = record(value);
+  if (!raw || raw.kind !== 'ttyd') return undefined;
+  const writeUrl = webTerminalUrl(raw.writeUrl);
+  const readUrl = webTerminalUrl(raw.readUrl);
+  if (!writeUrl || !readUrl || writeUrl === readUrl) return undefined;
+  return { kind: 'ttyd', writeUrl, readUrl };
+}
+
 export function normalizeRemoteRunnerBackendState(
   value: unknown,
 ): RemoteRunnerBackendState | undefined {
@@ -528,6 +1055,7 @@ export function normalizeRemoteRunnerBackendState(
     }
     providerState = candidate as JsonObject;
   }
+  const webTerminal = remoteSessionId ? normalizeWebTerminal(raw.webTerminal) : undefined;
 
   return {
     version: REMOTE_RUNNER_PROTOCOL_VERSION,
@@ -536,7 +1064,21 @@ export function normalizeRemoteRunnerBackendState(
     ...(remoteSessionId ? { remoteSessionId } : {}),
     ...(agentThreadId ? { agentThreadId } : {}),
     ...(providerState ? { providerState } : {}),
+    ...(webTerminal ? { webTerminal } : {}),
   };
+}
+
+/**
+ * Which remote lineage a state names: provider, generation, remote session,
+ * and agent thread. Two states with the same key point at the same remote
+ * resources even when their JSON differs (key order after persistence, a
+ * re-normalized or dropped web terminal, provider bookkeeping).
+ */
+export function remoteRunnerLineageKey(value: unknown): string {
+  const state = normalizeRemoteRunnerBackendState(value);
+  return JSON.stringify(state
+    ? [state.provider, state.generation, state.remoteSessionId ?? null, state.agentThreadId ?? null]
+    : null);
 }
 
 function validBase(raw: Record<string, unknown>): boolean {
@@ -705,6 +1247,14 @@ export function normalizeRemoteRunnerUsageReport(
     return undefined;
   }
 
+  const credits = snapshotRaw.credits;
+  if (credits !== undefined
+      && (typeof credits !== 'number'
+        || !Number.isFinite(credits)
+        || credits < 0)) {
+    return undefined;
+  }
+
   return {
     generation,
     snapshot: {
@@ -714,6 +1264,7 @@ export function normalizeRemoteRunnerUsageReport(
       ...(model ? { model } : {}),
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(modelBackendVariant ? { modelBackendVariant } : {}),
+      ...(credits !== undefined && credits > 0 ? { credits } : {}),
     },
   };
 }
@@ -734,6 +1285,13 @@ function boundedUtf8String(value: unknown, maxBytes: number, trim = false): stri
 
 const SCHEDULE_TASK_ID_RE = /^[0-9a-f]{8}$/;
 const LARK_OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{1,160}$/;
+
+/** `turn_steer.steerSenderOpenId` as the host may send it: a bare Lark
+ * open_id, untrimmed. Anything else is left out of the command. */
+export function normalizeRemoteRunnerSteerSenderOpenId(value: unknown): string | undefined {
+  return typeof value === 'string' && LARK_OPEN_ID_RE.test(value) ? value : undefined;
+}
+
 const SCHEDULE_REASONING_EFFORTS = new Set([
   'low', 'medium', 'high', 'xhigh', 'max', 'ultra',
 ]);
@@ -773,12 +1331,11 @@ function imageNameMatchesMime(name: string, mimeType: string): boolean {
   return false;
 }
 
-function normalizeRemoteRunnerOutboundImages(
-  value: unknown,
-): RemoteRunnerOutboundImage[] | undefined {
-  if (value === undefined) return [];
-  if (!Array.isArray(value) || value.length > MAX_REMOTE_RUNNER_OUTBOUND_IMAGES) return undefined;
-  const images: RemoteRunnerOutboundImage[] = [];
+function normalizeRemoteRunnerOutboundInlineImages(
+  value: unknown[],
+): RemoteRunnerOutboundInlineImage[] | undefined {
+  if (value.length > MAX_REMOTE_RUNNER_OUTBOUND_IMAGES) return undefined;
+  const images: RemoteRunnerOutboundInlineImage[] = [];
   const names = new Set<string>();
   let totalBytes = 0;
   for (const item of value) {
@@ -802,11 +1359,129 @@ function normalizeRemoteRunnerOutboundImages(
     names.add(name);
     images.push({
       name,
-      mimeType: mimeType as RemoteRunnerOutboundImage['mimeType'],
+      mimeType: mimeType as RemoteRunnerOutboundImageMimeType,
       dataBase64,
     });
   }
   return images;
+}
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+// eslint-disable-next-line no-control-regex
+const OUTBOUND_FILE_NAME_FORBIDDEN_RE = /[\u0000-\u001f\u007f/\\]/;
+
+/** File names are shown to people in chat, so anything printable is fine
+ * except path separators; at most 128 UTF-8 bytes and no leading dot. */
+export function isValidRemoteRunnerOutboundFileName(name: string): boolean {
+  return name.length > 0
+    && Buffer.byteLength(name, 'utf8') <= 128
+    && !name.startsWith('.')
+    && name.trim() === name
+    && !OUTBOUND_FILE_NAME_FORBIDDEN_RE.test(name);
+}
+
+/** `path` is relative to `<SESSION_DATA_DIR>/remote-outbound`; absolute
+ * paths, `.`, `..` and empty segments are refused here and again on open. */
+export function remoteRunnerOutboundHostFilePathParts(path: string): string[] | undefined {
+  if (!path || path.startsWith('/') || path.includes('\0')
+      || Buffer.byteLength(path, 'utf8') > MAX_REMOTE_RUNNER_OUTBOUND_HOST_FILE_PATH_BYTES) {
+    return undefined;
+  }
+  const parts = path.split('/');
+  if (parts.length > MAX_REMOTE_RUNNER_OUTBOUND_HOST_FILE_PATH_DEPTH
+      || parts.some(part => part === '' || part === '.' || part === '..'
+        || Buffer.byteLength(part, 'utf8') > 255)) {
+    return undefined;
+  }
+  return parts;
+}
+
+function normalizeRemoteRunnerOutboundHostFile(
+  value: unknown,
+  maxBytes: number,
+): RemoteRunnerOutboundHostFile | undefined {
+  const raw = record(value);
+  if (!raw || !hasExactKeys(raw, ['path', 'sizeBytes', 'sha256'])) return undefined;
+  const { path, sizeBytes, sha256 } = raw;
+  if (typeof path !== 'string' || !remoteRunnerOutboundHostFilePathParts(path)
+      || !Number.isSafeInteger(sizeBytes) || Number(sizeBytes) <= 0
+      || Number(sizeBytes) > maxBytes
+      || typeof sha256 !== 'string' || !SHA256_HEX_RE.test(sha256)) {
+    return undefined;
+  }
+  return { path, sizeBytes: Number(sizeBytes), sha256 };
+}
+
+function normalizeRemoteRunnerOutboundHostFileImages(
+  value: unknown[],
+): RemoteRunnerOutboundHostFileImage[] | undefined {
+  if (value.length > MAX_REMOTE_RUNNER_OUTBOUND_HOST_IMAGES) return undefined;
+  const images: RemoteRunnerOutboundHostFileImage[] = [];
+  const names = new Set<string>();
+  for (const item of value) {
+    const raw = record(item);
+    if (!raw || !hasExactKeys(raw, ['name', 'mimeType', 'hostFile'])) return undefined;
+    const name = nonEmptyString(raw.name, 160);
+    const mimeType = raw.mimeType;
+    const hostFile = normalizeRemoteRunnerOutboundHostFile(
+      raw.hostFile,
+      MAX_REMOTE_RUNNER_OUTBOUND_HOST_IMAGE_BYTES,
+    );
+    if (!name || !OUTBOUND_IMAGE_NAME_RE.test(name) || names.has(name)
+        || typeof mimeType !== 'string' || !OUTBOUND_IMAGE_MIME_TYPES.has(mimeType)
+        || !imageNameMatchesMime(name, mimeType)
+        || !hostFile) {
+      return undefined;
+    }
+    names.add(name);
+    images.push({ name, mimeType: mimeType as RemoteRunnerOutboundImageMimeType, hostFile });
+  }
+  return images;
+}
+
+function normalizeRemoteRunnerOutboundImages(
+  value: unknown,
+): RemoteRunnerOutboundImage[] | undefined {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) return undefined;
+  const first = record(value[0]);
+  return first && 'hostFile' in first
+    ? normalizeRemoteRunnerOutboundHostFileImages(value)
+    : normalizeRemoteRunnerOutboundInlineImages(value);
+}
+
+function normalizeRemoteRunnerOutboundFiles(
+  value: unknown,
+): RemoteRunnerOutboundFile[] | undefined {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length === 0
+      || value.length > MAX_REMOTE_RUNNER_OUTBOUND_FILES) return undefined;
+  const files: RemoteRunnerOutboundFile[] = [];
+  const names = new Set<string>();
+  for (const item of value) {
+    const raw = record(item);
+    if (!raw || !hasExactKeys(raw, ['name', 'hostFile'])) return undefined;
+    const name = raw.name;
+    const hostFile = normalizeRemoteRunnerOutboundHostFile(
+      raw.hostFile,
+      MAX_REMOTE_RUNNER_OUTBOUND_FILE_BYTES,
+    );
+    if (typeof name !== 'string' || !isValidRemoteRunnerOutboundFileName(name)
+        || names.has(name) || !hostFile) {
+      return undefined;
+    }
+    names.add(name);
+    files.push({ name, hostFile });
+  }
+  return files;
+}
+
+/** True when the message moves bytes as Host files. */
+export function remoteRunnerOutboundUsesHostFiles(
+  message: Pick<RemoteRunnerOutboundMessage, 'images' | 'files'>,
+): boolean {
+  return (message.files?.length ?? 0) > 0
+    || (message.images ?? []).some(image => 'hostFile' in image);
 }
 
 export function normalizeRemoteRunnerSessionToolRequest(
@@ -816,7 +1491,7 @@ export function normalizeRemoteRunnerSessionToolRequest(
   if (!raw || typeof raw.tool !== 'string') return undefined;
 
   if (raw.tool === 'history') {
-    const allowed = new Set(['tool', 'limit', 'scope', 'withCardJson', 'view', 'query', 'types', 'since', 'until']);
+    const allowed = new Set(['tool', 'limit', 'scope', 'chatId', 'withCardJson', 'view', 'query', 'types', 'since', 'until']);
     if (Object.keys(raw).some(key => !allowed.has(key))) return undefined;
     const limit = raw.limit === undefined ? undefined : nonNegativeInteger(raw.limit);
     if (raw.limit !== undefined && (limit === undefined || limit < 1 || limit > 100)) {
@@ -826,12 +1501,17 @@ export function normalizeRemoteRunnerSessionToolRequest(
     if (scope !== undefined && !['session', 'thread', 'chat', 'ambient'].includes(scope)) {
       return undefined;
     }
+    const chatId = raw.chatId === undefined ? undefined : boundedUtf8String(raw.chatId, 160, true);
+    if (raw.chatId !== undefined && (!chatId || !/^oc_[A-Za-z0-9_-]{1,128}$/.test(chatId))) {
+      return undefined;
+    }
     const filters = normalizeHistoryReadFilters(raw);
     if (!filters) return undefined;
     return {
       tool: 'history',
       ...(limit !== undefined ? { limit } : {}),
       ...(scope !== undefined ? { scope: scope as 'session' | 'thread' | 'chat' | 'ambient' } : {}),
+      ...(chatId !== undefined ? { chatId } : {}),
       ...filters,
     };
   }
@@ -881,7 +1561,7 @@ export function normalizeRemoteRunnerSessionToolRequest(
 
   if (raw.tool === 'schedule.add') {
     const allowed = new Set([
-      'tool', 'schedule', 'prompt', 'name', 'position', 'followActive',
+      'tool', 'schedule', 'prompt', 'name', 'chatId', 'position', 'bindSession', 'followActive',
       'topicTitle', 'silent', 'model', 'reasoningEffort', 'calendar',
       'calendarDayType',
     ]);
@@ -889,6 +1569,7 @@ export function normalizeRemoteRunnerSessionToolRequest(
     const schedule = boundedUtf8String(raw.schedule, 512, true);
     const prompt = boundedUtf8String(raw.prompt, 32 * 1024);
     const name = raw.name === undefined ? undefined : boundedUtf8String(raw.name, 512, true);
+    const chatId = raw.chatId === undefined ? undefined : boundedUtf8String(raw.chatId, 160, true);
     const position = raw.position === undefined ? undefined : String(raw.position);
     const topicTitle = raw.topicTitle === undefined
       ? undefined
@@ -905,7 +1586,9 @@ export function normalizeRemoteRunnerSessionToolRequest(
       : String(raw.calendarDayType);
     if (!schedule || !prompt
       || (raw.name !== undefined && !name)
+      || (raw.chatId !== undefined && (!chatId || !/^oc_[A-Za-z0-9_-]{1,128}$/.test(chatId)))
       || (position !== undefined && !['top-level', 'topic', 'new-topic'].includes(position))
+      || (raw.bindSession !== undefined && typeof raw.bindSession !== 'boolean')
       || (raw.followActive !== undefined && typeof raw.followActive !== 'boolean')
       || (raw.topicTitle !== undefined && !topicTitle)
       || (raw.silent !== undefined && typeof raw.silent !== 'boolean')
@@ -916,15 +1599,21 @@ export function normalizeRemoteRunnerSessionToolRequest(
       return undefined;
     }
     const resolvedPosition = position ?? 'top-level';
+    if (raw.bindSession === true && resolvedPosition !== 'topic') return undefined;
+    if (raw.bindSession === true && raw.followActive === true) return undefined;
     if (raw.followActive === true && resolvedPosition !== 'topic') return undefined;
     if (topicTitle && resolvedPosition !== 'new-topic') return undefined;
     if (topicTitle && Array.from(topicTitle).length > 200) return undefined;
+    // A topic in another group cannot be named from here; only its top level or a new topic.
+    if (chatId && resolvedPosition === 'topic') return undefined;
     return {
       tool: 'schedule.add',
       schedule,
       prompt,
       ...(name ? { name } : {}),
+      ...(chatId ? { chatId } : {}),
       ...(position ? { position: position as 'top-level' | 'topic' | 'new-topic' } : {}),
+      ...(raw.bindSession !== undefined ? { bindSession: raw.bindSession } : {}),
       ...(raw.followActive !== undefined ? { followActive: raw.followActive } : {}),
       ...(topicTitle ? { topicTitle } : {}),
       ...(raw.silent !== undefined ? { silent: raw.silent } : {}),
@@ -936,11 +1625,19 @@ export function normalizeRemoteRunnerSessionToolRequest(
   }
 
   if (raw.tool === 'schedule.update') {
-    const allowed = new Set(['tool', 'taskId', 'schedule', 'prompt', 'calendar', 'calendarDayType']);
+    const allowed = new Set([
+      'tool', 'taskId', 'schedule', 'prompt', 'name', 'chatId', 'model', 'silent',
+      'calendar', 'calendarDayType',
+    ]);
     if (Object.keys(raw).some(key => !allowed.has(key))) return undefined;
     const taskId = boundedUtf8String(raw.taskId, 8, true);
-    const schedule = raw.schedule === undefined ? undefined : boundedUtf8String(raw.schedule, 256, true);
+    const schedule = raw.schedule === undefined ? undefined : boundedUtf8String(raw.schedule, 512, true);
     const prompt = raw.prompt === undefined ? undefined : boundedUtf8String(raw.prompt, 32 * 1024);
+    const name = raw.name === undefined ? undefined : boundedUtf8String(raw.name, 512, true);
+    const chatId = raw.chatId === undefined ? undefined : boundedUtf8String(raw.chatId, 160, true);
+    const model = raw.model === undefined || raw.model === null
+      ? raw.model
+      : boundedUtf8String(raw.model, 256, true);
     const calendar = raw.calendar === undefined || raw.calendar === null
       ? raw.calendar
       : boundedUtf8String(raw.calendar, 256, true);
@@ -950,9 +1647,15 @@ export function normalizeRemoteRunnerSessionToolRequest(
     if (!taskId || !SCHEDULE_TASK_ID_RE.test(taskId)
       || (raw.schedule !== undefined && !schedule)
       || (raw.prompt !== undefined && !prompt)
+      || (raw.name !== undefined && !name)
+      || (raw.chatId !== undefined && (!chatId || !/^oc_[A-Za-z0-9_-]{1,128}$/.test(chatId)))
+      || (raw.model !== undefined && raw.model !== null && (!model || !ID_RE.test(model)))
+      || (raw.silent !== undefined && typeof raw.silent !== 'boolean')
       || (raw.calendar !== undefined && raw.calendar !== null && !calendar)
       || (calendarDayType !== undefined && !['workday', 'restday'].includes(calendarDayType))
-      || (schedule === undefined && prompt === undefined && raw.calendar === undefined && calendarDayType === undefined)) {
+      || (schedule === undefined && prompt === undefined && name === undefined
+        && chatId === undefined && raw.model === undefined && raw.silent === undefined
+        && raw.calendar === undefined && calendarDayType === undefined)) {
       return undefined;
     }
     return {
@@ -960,6 +1663,10 @@ export function normalizeRemoteRunnerSessionToolRequest(
       taskId,
       ...(schedule !== undefined ? { schedule } : {}),
       ...(prompt !== undefined ? { prompt } : {}),
+      ...(name !== undefined ? { name } : {}),
+      ...(chatId !== undefined ? { chatId } : {}),
+      ...(raw.model !== undefined ? { model: model as string | null } : {}),
+      ...(raw.silent !== undefined ? { silent: raw.silent } : {}),
       ...(raw.calendar !== undefined ? { calendar: calendar as string | null } : {}),
       ...(calendarDayType ? { calendarDayType: calendarDayType as 'workday' | 'restday' } : {}),
     };
@@ -1007,9 +1714,19 @@ export function parseRemoteRunnerEvent(value: unknown): RemoteRunnerEvent | unde
         ? undefined
         : normalizeRecoveredTurn(raw.recoveredTurn);
       if (!id || (raw.recoveredTurn !== undefined && !recoveredTurn)) return undefined;
+      const orphanReconciliation = raw.orphanReconciliation === undefined
+        ? undefined
+        : normalizeRemoteRunnerOrphanVerdict(raw.orphanReconciliation);
+      if (raw.orphanReconciliation !== undefined && !orphanReconciliation) return undefined;
+      const pendingFinals = raw.pendingFinals === undefined
+        ? undefined
+        : normalizePendingFinals(raw.pendingFinals);
+      if (raw.pendingFinals !== undefined && !pendingFinals) return undefined;
       return { protocol: REMOTE_RUNNER_PROTOCOL, version: REMOTE_RUNNER_PROTOCOL_VERSION,
         type: 'ready', requestId: id, state,
-        ...(recoveredTurn ? { recoveredTurn } : {}) };
+        ...(recoveredTurn ? { recoveredTurn } : {}),
+        ...(orphanReconciliation ? { orphanReconciliation } : {}),
+        ...(pendingFinals ? { pendingFinals } : {}) };
     }
     return { protocol: REMOTE_RUNNER_PROTOCOL, version: REMOTE_RUNNER_PROTOCOL_VERSION,
       type: 'lineage_changed', state };
@@ -1028,15 +1745,25 @@ export function parseRemoteRunnerEvent(value: unknown): RemoteRunnerEvent | unde
       ? undefined
       : normalizeRemoteRunnerUsageReport(raw.usage);
     if (raw.usage !== undefined && !usage) return undefined;
+    const unresolvedCredentialErrors = Array.isArray(raw.unresolvedCredentialErrors)
+      ? raw.unresolvedCredentialErrors.slice(0, 16).filter(
+        (code): code is string => typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code),
+      ) : [];
     return { protocol: REMOTE_RUNNER_PROTOCOL, version: REMOTE_RUNNER_PROTOCOL_VERSION,
       type: 'final', turnId, content: raw.content,
-      ...(state ? { state } : {}), ...(usage ? { usage } : {}) };
+      ...(state ? { state } : {}), ...(usage ? { usage } : {}),
+      ...(unresolvedCredentialErrors.length ? { unresolvedCredentialErrors } : {}) };
   }
 
   if (raw.type === 'outbound_message') {
     const operationId = nonEmptyString(raw.operationId, 256);
     const turnId = nonEmptyString(raw.turnId, 256);
     const images = normalizeRemoteRunnerOutboundImages(raw.images);
+    const files = normalizeRemoteRunnerOutboundFiles(raw.files);
+    const hostFileBytes = [
+      ...(images ?? []).flatMap(image => ('hostFile' in image ? [image.hostFile.sizeBytes] : [])),
+      ...(files ?? []).map(file => file.hostFile.sizeBytes),
+    ].reduce((total, size) => total + size, 0);
     const mentions = raw.mentions === undefined
       ? []
       : (Array.isArray(raw.mentions)
@@ -1056,6 +1783,11 @@ export function parseRemoteRunnerEvent(value: unknown): RemoteRunnerEvent | unde
       ? mentions !== undefined && mentions.length > 0
       : ['none', 'requester'].includes(mention)
         && raw.mentions === undefined;
+    const scheduleRemoveSelf = raw.scheduleRemoveSelf === true
+      ? true
+      : raw.scheduleRemoveSelf === undefined
+        ? undefined
+        : null;
     if (!operationId || !ID_RE.test(operationId)
         || !turnId || !ID_RE.test(turnId)
         || !Number.isSafeInteger(raw.generation) || Number(raw.generation) < 0
@@ -1064,7 +1796,13 @@ export function parseRemoteRunnerEvent(value: unknown): RemoteRunnerEvent | unde
         || Buffer.byteLength(raw.content, 'utf8') > MAX_REMOTE_RUNNER_OUTBOUND_MESSAGE_BYTES
         || !['progress', 'auxiliary', 'final'].includes(String(raw.responseKind))
         || !mentionShapeValid
-        || images === undefined) {
+        || scheduleRemoveSelf === null
+        || (scheduleRemoveSelf === true && raw.responseKind !== 'final')
+        || images === undefined
+        || files === undefined
+        // Files only travel as Host files, so they never mix with inline images.
+        || (files.length > 0 && images.some(image => !('hostFile' in image)))
+        || hostFileBytes > MAX_REMOTE_RUNNER_OUTBOUND_HOST_FILES_TOTAL_BYTES) {
       return undefined;
     }
     return {
@@ -1079,6 +1817,8 @@ export function parseRemoteRunnerEvent(value: unknown): RemoteRunnerEvent | unde
       mention: mention as RemoteRunnerOutboundMention,
       ...(mention === 'explicit' ? { mentions } : {}),
       ...(images.length ? { images } : {}),
+      ...(files.length ? { files } : {}),
+      ...(scheduleRemoveSelf ? { scheduleRemoveSelf } : {}),
     };
   }
 
@@ -1131,6 +1871,51 @@ export function parseRemoteRunnerEvent(value: unknown): RemoteRunnerEvent | unde
     };
   }
 
+  if (raw.type === 'startup_progress') {
+    const stage = typeof raw.stage === 'string' && STARTUP_STAGE_RE.test(raw.stage) ? raw.stage : undefined;
+    const turnId = raw.turnId === undefined ? undefined : nonEmptyString(raw.turnId, 256);
+    if (!stage || (raw.turnId !== undefined && !turnId)) return undefined;
+    return { protocol: REMOTE_RUNNER_PROTOCOL, version: REMOTE_RUNNER_PROTOCOL_VERSION,
+      type: 'startup_progress', stage, ...(turnId ? { turnId } : {}) };
+  }
+
+  if (raw.type === 'turn_notice') {
+    const turnId = nonEmptyString(raw.turnId, 256);
+    if (!turnId || !ID_RE.test(turnId)
+        || !(REMOTE_RUNNER_TURN_NOTICES as readonly unknown[]).includes(raw.notice)) {
+      return undefined;
+    }
+    return { protocol: REMOTE_RUNNER_PROTOCOL, version: REMOTE_RUNNER_PROTOCOL_VERSION,
+      type: 'turn_notice', turnId, notice: raw.notice as RemoteRunnerTurnNotice };
+  }
+
+  if (raw.type === 'external_actor_authorization_requested') {
+    const turnId = nonEmptyString(raw.turnId, 256);
+    if (!turnId || !ID_RE.test(turnId)) return undefined;
+    return { protocol: REMOTE_RUNNER_PROTOCOL, version: REMOTE_RUNNER_PROTOCOL_VERSION,
+      type: 'external_actor_authorization_requested', turnId };
+  }
+
+  if (raw.type === 'turn_activity') {
+    const turnId = nonEmptyString(raw.turnId, 256);
+    if (!turnId || !ID_RE.test(turnId)
+        || !(REMOTE_RUNNER_TURN_ACTIVITY_KINDS as readonly unknown[]).includes(raw.kind)) {
+      return undefined;
+    }
+    return { protocol: REMOTE_RUNNER_PROTOCOL, version: REMOTE_RUNNER_PROTOCOL_VERSION,
+      type: 'turn_activity', turnId, kind: raw.kind as RemoteRunnerTurnActivityKind };
+  }
+
+  if (raw.type === 'turn_todos') {
+    const turnId = nonEmptyString(raw.turnId, 256);
+    const todos = normalizeRemoteRunnerTurnTodos(raw.todos);
+    if (!turnId || !ID_RE.test(turnId) || !todos) {
+      return undefined;
+    }
+    return { protocol: REMOTE_RUNNER_PROTOCOL, version: REMOTE_RUNNER_PROTOCOL_VERSION,
+      type: 'turn_todos', turnId, todos };
+  }
+
   if (raw.type === 'access_url') {
     const url = nonEmptyString(raw.url, 4096);
     if (!url) return undefined;
@@ -1162,6 +1947,24 @@ export function parseRemoteRunnerEvent(value: unknown): RemoteRunnerEvent | unde
       cols: Number(raw.cols),
       rows: Number(raw.rows),
       snapshot: raw.snapshot,
+    };
+  }
+
+  if (raw.type === 'terminal_history') {
+    for (const key of Object.keys(raw)) {
+      if (key !== 'protocol' && key !== 'version' && key !== 'type'
+          && key !== 'generation' && key !== 'cols' && key !== 'rows'
+          && key !== 'capturedAtMs' && key !== 'gzipBase64') {
+        return undefined;
+      }
+    }
+    const normalized = normalizeRemoteRunnerTerminalHistorySnapshot(raw);
+    if (!normalized) return undefined;
+    return {
+      protocol: REMOTE_RUNNER_PROTOCOL,
+      version: REMOTE_RUNNER_PROTOCOL_VERSION,
+      type: 'terminal_history',
+      ...normalized,
     };
   }
 

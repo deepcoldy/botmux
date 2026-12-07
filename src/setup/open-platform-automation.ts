@@ -235,9 +235,15 @@ export type OpenPlatformAutomationResult =
       privilegeRangeWarning?: string;
       subscribedEventCount: number;
       eventWarning?: string;
-      /** 回读后仍缺失的 VC 会议事件。普通建 bot 不阻断,VC listener 保存前必须为空。 */
+      /**
+       * 回读后仍缺失的 VC 会议事件。普通建 bot 不阻断,VC listener 保存前必须为空。
+       * Lark 注册路径的应用信息接口不返回 event 字段,此时为空并由 eventWarning 说明未能回读。
+       */
       missingVcEvents: string[];
-      /** 回读确认事件接收方式已是长连接(ok:true 时恒为 true,显式带回供门函数统一判定)。 */
+      /**
+       * 回读确认事件接收方式已是长连接(ok:true 时恒为 true,显式带回供门函数统一判定)。
+       * 例外同上:Lark 注册路径回读不到 event 时为 true,以 eventWarning 标明未确认。
+       */
       eventModeReady: boolean;
       /**
        * redirect 白名单是否写成功。白名单缺失 = authorize 直接 20029 硬失败
@@ -1291,7 +1297,7 @@ export interface WriteRedirectWhitelistOptions {
  * referer 绑死单个 appId 的内联 postJson。
  *
  * 瞬态写入失败会在总截止时间内恢复至多两轮，每轮先重新读取现值再合并写；
- * 写成功后必须读回确认。尚未提交写入时，读现值遇到网络抖动也按同一退避重读；
+ * 写成功后必须读回确认。尚未提交写入时，读现值遇到网络抖动、HTTP 5xx 或 10008 也按同一退避重读；
  * 截止时间内始终读不回就保持零写入。权限/登录拒绝不重试，创建/发布等其它 POST 不受影响。
  * **只在「URL 被 console 判非法」这一类错误上**兜底写一次「线上现值 ∪
  * 127.0.0.1 那条」：`wanted` 里某条 URL 的格式被拒时整批会一起失败，最小集能保住
@@ -1353,7 +1359,7 @@ export async function writeRedirectWhitelist(
         const mutation = mutationSubmitted ? { mutationSubmitted: true } : {};
         if (result.status === 'skipped_unreadable') {
           if (!mutationSubmitted && attempt < TRANSIENT_FETCH_RETRY_DELAYS_MS.length
-            && isLikelyTransientNetworkError(readFailure)) {
+            && isTransientRedirectRequestError(readFailure)) {
             unreadable = result;
             await waitForRedirectRetry(TRANSIENT_FETCH_RETRY_DELAYS_MS[attempt], controller.signal);
             continue;
@@ -1413,12 +1419,16 @@ function latestRedirectWriteError(error: unknown): unknown {
 
 function isRetryableRedirectWriteError(err: unknown): boolean {
   err = latestRedirectWriteError(err);
+  return err instanceof RedirectWhitelistNotConfirmedError || isTransientRedirectRequestError(err);
+}
+
+function isTransientRedirectRequestError(err: unknown): boolean {
   if (openPlatformWebSessionExpired(err) || openPlatformOwnerAccessDenied(err)) return false;
   if (err instanceof OpenPlatformApiError) {
     if (err.status === 401 || err.status === 403) return false;
     return err.status >= 500 || asRecord(err.payload).code === 10008;
   }
-  return err instanceof RedirectWhitelistNotConfirmedError || isLikelyTransientNetworkError(err);
+  return isLikelyTransientNetworkError(err);
 }
 
 function waitForRedirectRetry(ms: number, signal: AbortSignal): Promise<void> {
@@ -4265,7 +4275,7 @@ export function isVersionCommitted(payload: unknown, versionId: string): boolean
 }
 
 /** 免审版本从提交到上线实测约 2 秒；回读到「审核中」后按这个节奏复查，合计约 4 秒。 */
-const DEFAULT_REVIEW_SETTLE_DELAYS_MS: readonly number[] = [1_500, 2_500];
+export const DEFAULT_REVIEW_SETTLE_DELAYS_MS: readonly number[] = [1_500, 2_500];
 
 /**
  * `app_version/list` 里某个 versionId 的状态与版本号。找不到返回 undefined。

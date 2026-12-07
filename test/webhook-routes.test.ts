@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { createHmac, createPrivateKey, sign as signEd25519 } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -19,12 +19,14 @@ let dataDir = '';
 let prevDataDir: string | undefined;
 
 async function startWebhookServer(opts: {
+  platformBridge?: boolean;
   createLifecycleGroup?: any;
   proxyToDaemon?: any;
   resolveMentionIdentities?: any;
 } = {}): Promise<void> {
   vi.resetModules();
   const { handleWebhookRoute } = await import('../src/dashboard/webhook-routes.js');
+  const { registerPlatformTunnelBridge } = await import('../src/platform/tunnel-peers.js');
   const proxyToDaemon = opts.proxyToDaemon ?? vi.fn(async () => ({
     status: 200,
     text: async () => JSON.stringify({ ok: true, triggerId: 'trg_upstream', action: 'delivered', target: { kind: 'turn', chatId: 'oc_new' } }),
@@ -39,6 +41,9 @@ async function startWebhookServer(opts: {
     res.writeHead(404, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ error: 'not_found' }));
   });
+  if (opts.platformBridge) {
+    server.on('connection', socket => socket.once('close', registerPlatformTunnelBridge(socket.remotePort)));
+  }
   await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve));
   const addr = server.address();
   if (!addr || typeof addr === 'string') throw new Error('bad test server address');
@@ -211,6 +216,104 @@ afterEach(async () => {
 });
 
 describe('webhook route verification helpers', () => {
+  it('binds the person in a Go-signed delivery after connector verification and consumes its proof once', async () => {
+    const fixture = JSON.parse(readFileSync(new URL('./fixtures/webhook-user.json', import.meta.url), 'utf8'));
+    const dispatch = vi.fn(async (_bot: string, _path: string, _init: RequestInit) =>
+      new Response(JSON.stringify({ ok: true, triggerId: 'verified-turn', action: 'delivered' })));
+    await startWebhookServer({ platformBridge: true, proxyToDaemon: dispatch });
+    await seedTokenConnector();
+    const { registerWebhookUserKey, userWebhookPrefix, webhookAssertionHeader } = await import('../src/platform/webhook-user.js');
+    const { validateTriggerRequest } = await import('../src/services/trigger-types.js');
+    registerWebhookUserKey({}, fixture.machine, fixture.publicKey);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue((fixture.at - 5) * 1000);
+    const post = (body: string, headers: Record<string, string> = {}) => fetch(baseUrl + userWebhookPrefix + fixture.target, {
+      method: 'POST', headers: { ...fixture.headers, [webhookAssertionHeader]: fixture.assertion, ...headers }, body,
+    });
+    expect((await post(fixture.body, { authorization: 'Bearer invalid' })).status).toBe(401);
+    expect((await post(fixture.body + ' ')).status).toBe(401);
+    expect((await post(fixture.body, { 'x-botmux-chat-id': 'elsewhere' })).status).toBe(401);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect((await post(fixture.body)).status).toBe(200);
+    const [, path, init] = dispatch.mock.calls[0]!;
+    expect(path).toBe('/api/trigger/webhook-user');
+    const trigger = JSON.parse(String(init.body));
+    expect(trigger.runAs).toBe('person@example.com');
+    expect(trigger.envelope).toMatchObject({ trusted: false, payload: { sender_username: 'unverified', alert: 'ci-red' } });
+    expect(trigger.payloadTrusted).toBeUndefined();
+    expect(String(init.body)).not.toContain(fixture.assertion);
+    expect(validateTriggerRequest(trigger, true).ok).toBe(true);
+    expect(validateTriggerRequest(trigger).ok).toBe(false);
+    clock.mockReturnValue((fixture.at + 26) * 1000);
+    expect((await post(fixture.body)).status).toBe(409);
+    clock.mockReturnValue((fixture.at + 30) * 1000);
+    expect((await post(fixture.body)).status).toBe(401);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('passes a signed tool handoff only on the trusted IPC hop', async () => {
+    const fixture = JSON.parse(readFileSync(new URL('./fixtures/webhook-user.json', import.meta.url), 'utf8'));
+    const dispatch = vi.fn(async (_bot: string, _path: string, _init: RequestInit) =>
+      new Response(JSON.stringify({ ok: true, triggerId: 'verified-credential-turn', action: 'delivered' })));
+    await startWebhookServer({ platformBridge: true, proxyToDaemon: dispatch });
+    await seedTokenConnector();
+    const { registerWebhookUserKey, userWebhookPrefix, webhookAssertionHeader } = await import('../src/platform/webhook-user.js');
+    registerWebhookUserKey({}, fixture.machine, fixture.publicKey);
+    vi.spyOn(Date, 'now').mockReturnValue(fixture.at * 1000);
+    const [header, encodedClaims] = String(fixture.assertion).split('.');
+    const claims = JSON.parse(Buffer.from(encodedClaims!, 'base64url').toString('utf8'));
+    const data = `${header}.${Buffer.from(JSON.stringify({ ...claims, credential: true })).toString('base64url')}`;
+    const seed = createHmac('sha256', 'webhook conformance fixture').update('botmux/webhook-user/v1/ed25519').digest('base64url');
+    const key = createPrivateKey({ key: { kty: 'OKP', crv: 'Ed25519', x: fixture.publicKey, d: seed }, format: 'jwk' });
+    const proof = `${data}.${signEd25519(null, Buffer.from(data), key).toString('base64url')}`;
+    const res = await fetch(baseUrl + userWebhookPrefix + fixture.target, {
+      method: 'POST',
+      headers: { ...fixture.headers, [webhookAssertionHeader]: proof, 'x-botmux-daemon-webhook-tool-proof': 'caller override' },
+      body: fixture.body,
+    });
+    expect(res.status).toBe(200);
+    const [, path, init] = dispatch.mock.calls[0]!;
+    expect(path).toBe('/api/trigger/webhook-user');
+    expect(new Headers(init.headers).get('x-botmux-daemon-webhook-tool-proof')).toBe(proof);
+    expect(String(init.body)).not.toContain(proof);
+    expect(String(init.body)).not.toContain('caller override');
+  });
+
+  it.each(['Rpc-Persist-Jwt-Token', 'X-Botmux-Webhook-User-Auth'])(
+    'keeps the legacy %s HMAC header usable by direct connectors', async (headerName) => {
+      const dispatch = vi.fn(async () =>
+        new Response(JSON.stringify({ ok: true, triggerId: 'legacy-turn', action: 'delivered' })));
+      await startWebhookServer({ proxyToDaemon: dispatch });
+      const connector = await seedTokenConnector();
+      const { createWebhookSecret } = await import('../src/services/webhook-key.js');
+      const { upsertConnector } = await import('../src/services/connector-store.js');
+      const secret = createWebhookSecret('review-legacy-secret');
+      upsertConnector({
+        ...connector,
+        verify: { ...connector.verify, type: 'hmac-sha256', secretRef: secret.ref, signatureHeader: headerName },
+        promptEnvelope: { ...connector.promptEnvelope, headerAllowlist: [headerName] },
+      });
+      const ts = String(Math.floor(Date.now() / 1000));
+      const headers = (body: string) => ({
+        'x-botmux-timestamp': ts, 'x-botmux-nonce': 'legacy-test',
+        [headerName]: sign('review-legacy-secret', ts, body),
+      });
+      const target = baseUrl + '/webhook/' + connector.id;
+      expect((await fetch(target + '?capabilities=1', { headers: headers('') })).status).toBe(200);
+      const body = '{"legacy":true}';
+      expect((await fetch(target, { method: 'POST', headers: headers(body), body })).status).toBe(200);
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      if (headerName === 'Rpc-Persist-Jwt-Token') {
+        expect(JSON.stringify(dispatch.mock.calls)).not.toContain(headers(body)[headerName]);
+      } else {
+        expect(JSON.stringify(dispatch.mock.calls)).toContain(headers(body)[headerName]);
+      }
+    });
+
+  it('rejects a signed user webhook on an ordinary loopback connection', async () => {
+    await startWebhookServer();
+    const { userWebhookPrefix } = await import('../src/platform/webhook-user.js');
+    expect((await fetch(baseUrl + userWebhookPrefix + '/webhook/conn_token', { method: 'POST' })).status).toBe(403);
+  });
   it('strictly verifies direct open_ids with the target bot before mentioning them', async () => {
     const resolveRaw = vi.fn(async (_botId: string, identities: string[]) => ({
       map: new Map(identities.map(identity => [identity, 'ou_resolved_email'])),
@@ -394,6 +497,37 @@ describe('webhook token mode', () => {
     expect(res.status).toBe(200);
     expect(captured[0].presentation).toEqual({ topicMessage: 'Alert from simple' });
     expect(captured[0].envelope.payload.presentation.topicMessage).toBe('untrusted override');
+  });
+
+  it.each([
+    ['default', undefined, undefined],
+    ['none', undefined, null],
+    ['custom', 'ping from {source}', 'ping from simple'],
+    ['template', 'heartbeat {{title}}', 'heartbeat topic'],
+    ['template', '{{missing}}', undefined],
+  ] as const)('forwards the connector native thinking policy with %s topic presentation', async (mode, text, topicMessage) => {
+    const captured: import('../src/services/trigger-types.js').TriggerRequest[] = [];
+    await startWebhookServer({ proxyToDaemon: vi.fn(async (_appId: string, _path: string, init: RequestInit) => {
+      captured.push(JSON.parse(String(init.body)));
+      return { status: 200, text: async () => JSON.stringify({ ok: true, action: 'delivered' }) };
+    }) as any });
+    const connector = await seedTokenConnector();
+    const { upsertConnector } = await import('../src/services/connector-store.js');
+    const webhook = `${baseUrl}/webhook/conn_token/tok_plain_value`;
+    const fire = async (body: object) => {
+      const res = await fetch(webhook, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      expect(res.status).toBe(200);
+    };
+    await fire({ presentation: { thinking: 'hidden' } });
+    expect(captured[0]?.presentation).toBeUndefined();
+
+    upsertConnector({ ...connector, hideThinking: true, topicMessage: {
+      mode, ...(text ? { text } : {}),
+      ...(mode === 'template' ? { extractors: { title: { path: '$.title', kind: 'text' } } } : {}),
+    } });
+    await fire({ title: 'topic', presentation: { thinking: 'visible' } });
+    expect(captured[1]?.presentation).toEqual({ thinking: 'hidden', ...(topicMessage === undefined ? {} : { topicMessage }) });
+    expect(captured[1]?.options?.suppressFinalOutput).toBeUndefined();
   });
 
   it('renders a connector-owned trusted template with safe payload fields and resolved mentions', async () => {
@@ -934,6 +1068,34 @@ describe('webhook new-group lifecycle', () => {
   });
 });
 
+it('routes fixed, wait, and new-group turns using the stored connector agent', async () => {
+  const proxyToDaemon = vi.fn(async (_id: string, _path: string, _init: RequestInit) =>
+    new Response(JSON.stringify({ ok: true, action: 'delivered' })));
+  await startWebhookServer({
+    proxyToDaemon, createLifecycleGroup: async () => ({ chatId: 'oc_new', creatorLarkAppId: 'app1' }),
+  });
+  const { upsertConnector } = await import('../src/services/connector-store.js');
+  const fixed = await seedTokenConnector();
+  const newGroup = await seedNewGroupConnector();
+  const fixedAgent = { kind: 'cli', selectionKey: 'codex' } as const;
+  const groupAgent = { kind: 'cli', selectionKey: 'traex' } as const;
+  upsertConnector({ ...fixed, target: { ...fixed.target, agent: fixedAgent } });
+  upsertConnector({ ...newGroup, target: { ...newGroup.target, agent: groupAgent } });
+  const payload = { agent: { kind: 'cli', selectionKey: 'antigravity' }, alert: { id: 'cpu-high' } };
+  for (const query of ['', '?wait=1']) {
+    const response = await fetch(`${baseUrl}/webhook/${fixed.id}/tok_plain_value${query}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
+    });
+    expect(response.status).toBe(200);
+  }
+  expect((await postWebhook(newGroup.id, 'nonce_agents', payload)).status).toBe(200);
+  expect(proxyToDaemon.mock.calls.map(([bot, path, init]) => {
+    const { agent, trigger } = JSON.parse(String(init.body));
+    expect(trigger.envelope.payload).toEqual(payload);
+    return [bot, path, agent];
+  })).toEqual([fixedAgent, fixedAgent, groupAgent].map(agent => ['app1', '/api/trigger/webhook-agent', agent]));
+});
+
 describe('webhook suppressFinalOutput passthrough', () => {
   it('passes suppressFinalOutput onto a loud fixed-chat turn trigger', async () => {
     const captured: any[] = [];
@@ -1040,4 +1202,70 @@ describe('legacy workflow connector tombstone', () => {
     });
     expect(captured).toHaveLength(0);
   });
+});
+
+it('collapses a retry across JWT fallback without exposing another identity trigger', async () => {
+  const fixture = JSON.parse(readFileSync(new URL('./fixtures/webhook-user.json', import.meta.url), 'utf8'));
+  const dispatch = vi.fn(async () =>
+    new Response(JSON.stringify({ ok: true, triggerId: 'synthetic-turn', action: 'delivered' })));
+  await startWebhookServer({ platformBridge: true, proxyToDaemon: dispatch });
+  await seedTokenConnector();
+  const { registerWebhookUserKey, userWebhookPrefix, webhookAssertionHeader } = await import('../src/platform/webhook-user.js');
+  registerWebhookUserKey({}, fixture.machine, fixture.publicKey);
+  vi.spyOn(Date, 'now').mockReturnValue(fixture.at * 1000);
+  const { createHash } = await import('node:crypto');
+  const headers = { ...fixture.headers, 'idempotency-key': 'review-event' };
+  const hash = createHash('sha256');
+  for (const field of ['POST', fixture.target, headers.authorization, '', headers['x-botmux-chat-id'],
+    '', '', '', '', '', '', '', headers['idempotency-key'], '']) hash.update(field).update('\0');
+  const request = hash.update(fixture.body).digest('base64url');
+  const [header, encodedClaims] = String(fixture.assertion).split('.');
+  const claims = JSON.parse(Buffer.from(encodedClaims!, 'base64url').toString('utf8'));
+  const data = header + '.' + Buffer.from(JSON.stringify({ ...claims, request })).toString('base64url');
+  const seed = createHmac('sha256', 'webhook conformance fixture').update('botmux/webhook-user/v1/ed25519').digest('base64url');
+  const key = createPrivateKey({ key: { kty: 'OKP', crv: 'Ed25519', x: fixture.publicKey, d: seed }, format: 'jwk' });
+  const proof = data + '.' + signEd25519(null, Buffer.from(data), key).toString('base64url');
+  const verified = await fetch(baseUrl + userWebhookPrefix + fixture.target, {
+    method: 'POST', headers: { ...headers, [webhookAssertionHeader]: proof }, body: fixture.body,
+  });
+  expect(verified.status).toBe(200);
+  const connectorRetry = () => fetch(baseUrl + fixture.target, { method: 'POST', headers, body: fixture.body });
+  const fallback = await connectorRetry();
+  expect(fallback.status).toBe(200);
+  const duplicate = await fallback.json();
+  expect(duplicate.action).toBe('ignored');
+  expect(duplicate.idempotency.firstTriggerId).toBeUndefined();
+  expect(dispatch).toHaveBeenCalledTimes(1);
+  const anotherRetry = await connectorRetry();
+  expect((await anotherRetry.json()).action).toBe('ignored');
+  expect(dispatch).toHaveBeenCalledTimes(1);
+});
+
+it('maps the same alias per connector and rejects unknown selections before creating a group', async () => {
+  const proxyToDaemon = vi.fn(async (_bot: string, _path: string, _init: RequestInit) =>
+    new Response(JSON.stringify({ ok: true, action: 'delivered' })));
+  const createLifecycleGroup = vi.fn();
+  await startWebhookServer({ proxyToDaemon, createLifecycleGroup });
+  const { upsertConnector } = await import('../src/services/connector-store.js');
+  const fixed = await seedTokenConnector();
+  const group = await seedNewGroupConnector();
+  for (const [id, path, agentId] of [[fixed.id, 'botmux.agent', 'ag_alpha'], ['conn_beta', 'routing.team', 'ag_beta']]) {
+    upsertConnector({ ...fixed, id, target: { ...fixed.target, agentAliasPath: path, agentAliases: [{ alias: 'review', agentId }] } });
+    const payload = { botmux: { agent: 'review' }, routing: { team: 'review' }, ticket: 'INC-42' };
+    const response = await fetch(baseUrl + '/webhook/' + id + '/tok_plain_value', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
+    });
+    expect(response.status).toBe(200);
+    const [, endpoint, init] = proxyToDaemon.mock.calls.at(-1)!;
+    expect(endpoint).toBe('/api/trigger/webhook-template');
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      trigger: { envelope: { payload } }, agent: { kind: 'explicit-template', alias: 'review', agentId },
+    });
+  }
+  upsertConnector({ ...group, target: { ...group.target, agentAliases: [{ alias: 'review', agentId: 'ag_deleted' }] } });
+  for (const [i, value] of [null, ['review'], 'unknown', 'review'].entries()) {
+    expect((await postWebhook(group.id, 'alias-group-test-' + i, { botmux: { agent: value }, alert: { id: 'x' } })).status).toBe(400);
+  }
+  expect(createLifecycleGroup).not.toHaveBeenCalled();
+  expect(proxyToDaemon).toHaveBeenCalledTimes(2);
 });

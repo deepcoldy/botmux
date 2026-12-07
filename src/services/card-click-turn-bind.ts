@@ -31,9 +31,11 @@ import { sessionPromptInjection } from '../core/prompt-injection.js';
 import { plannedOpeningBackendType } from '../core/opening-backend.js';
 import { markSessionActivity } from '../core/session-activity.js';
 import { normalizeLastTurn } from '../core/session-task-status.js';
+import { currentReplyCardTurnId } from '../core/reply-card-turn-ownership.js';
 import { buildFollowUpCliInput, buildNewTopicCliInput, rememberLastCliInput } from '../core/session-manager.js';
 import { forkWorker, getCurrentCliVersion, sendWorkerInput, withActiveSessionKeyLock } from '../core/worker-pool.js';
 import { ensureQueue } from './message-queue.js';
+import { claimInitialUserTurn, releaseInitialUserTurn } from '../core/initial-user-turn.js';
 import * as sessionStore from './session-store.js';
 import { logger } from '../utils/logger.js';
 import {
@@ -209,9 +211,10 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
 
   function nextStepCurrent(session: CardClickBoundSession, turnId: string): boolean {
     const ds = liveSession(session);
+    const currentTurnId = currentReplyCardTurnId(ds);
     if (deps.activeSessions.get(activeSessionKey(ds)) !== ds
       || ds.session.status !== 'active'
-      || (ds.currentTurnId !== undefined && ds.currentTurnId !== turnId)
+      || (currentTurnId !== undefined && currentTurnId !== turnId)
       || getBot(ds.larkAppId).config.replyCardNextStep !== true) return false;
     const delivered = normalizeLastTurn(ds.session.lastTurn);
     const inputLineage = [ds.lastCliInputTurnId, ds.session.lastCliInputTurnId];
@@ -228,7 +231,7 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
     const terminalKnown = ds.lastTurnTerminalTurnId !== undefined || ds.lastTurnTerminalStatus !== undefined;
     const terminalCompleted = ds.lastTurnTerminalTurnId === turnId && ds.lastTurnTerminalStatus === 'completed';
     if (terminalKnown && !terminalCompleted) return false;
-    if (terminalCompleted && ds.currentTurnId === turnId) return true;
+    if (terminalCompleted && currentTurnId === turnId) return true;
     // After a restart, a late matching terminal may arrive before currentTurnId
     // is rebuilt. The durable result must include its dispatch timestamp so an
     // outcome that settled after newer input cannot authorize the old button.
@@ -314,7 +317,7 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
     const mayRollback = () => args.responseToTurnId === undefined
       || (deps.activeSessions.get(activeSessionKey(ds)) === ds
         && ds.session.status === 'active'
-        && (ds.currentTurnId === undefined || ds.currentTurnId === args.responseToTurnId));
+        && (currentReplyCardTurnId(ds) === undefined || currentReplyCardTurnId(ds) === args.responseToTurnId));
     try {
       await deps.noteTurnReceived(ds, turnId, args.prompt, sender, turnId);
     } catch (err) {
@@ -343,52 +346,65 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
     const bot = getBot(ds.larkAppId);
     const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? bot.config.cliId;
     const live = !!ds.worker && !ds.worker.killed;
-    const opening = !ds.hasHistory && !live;
-    const input = opening
-      ? buildNewTopicCliInput(
-        args.prompt, ds.session.sessionId, cliId, undefined, undefined, undefined, undefined, undefined,
-        { name: bot.botName, openId: bot.botOpenId }, localeForBot(ds.larkAppId), sender,
-        {
-          promptInjection: sessionPromptInjection(ds),
+    // A card can be the first business turn of an empty-started or restored
+    // session too. The durable marker, not worker/history shape alone, decides
+    // whether this payload must be a new-topic opening.
+    const claimedOpening = claimInitialUserTurn(ds);
+    const opening = claimedOpening || (!ds.hasHistory && !live);
+    const hadPriorCliInput = !!(ds.lastCliInput ?? ds.session.lastCliInput);
+    const openingResume = ds.hasHistory && !(claimedOpening && !hadPriorCliInput);
+    let sent = false;
+    try {
+      const input = opening
+        ? buildNewTopicCliInput(
+          args.prompt, ds.session.sessionId, cliId, undefined, undefined, undefined, undefined, undefined,
+          { name: bot.botName, openId: bot.botOpenId }, localeForBot(ds.larkAppId), sender,
+          {
+            promptInjection: sessionPromptInjection(ds),
+            larkAppId: ds.larkAppId,
+            chatId: ds.chatId,
+            turnId,
+            trustedCaller,
+            sessionBackendType: plannedOpeningBackendType(ds, cliId, bot.config),
+            selfMention: { name: bot.botName, openId: bot.botOpenId },
+            ...(claimedOpening ? { freshColdOpening: !openingResume, larkToolResume: openingResume } : {}),
+          },
+        )
+        : buildFollowUpCliInput(args.prompt, ds.session.sessionId, {
+          cliId,
+          sender,
+          turnId,
           larkAppId: ds.larkAppId,
           chatId: ds.chatId,
-          turnId,
-          trustedCaller,
-          sessionBackendType: plannedOpeningBackendType(ds, cliId, bot.config),
           selfMention: { name: bot.botName, openId: bot.botOpenId },
-        },
-      )
-      : buildFollowUpCliInput(args.prompt, ds.session.sessionId, {
-        cliId,
-        sender,
+          sessionBackendType: ds.session.backendType,
+          promptInjection: sessionPromptInjection(ds),
+          trustedCaller,
+        });
+      ds.activeInteractiveTurn = {
         turnId,
-        larkAppId: ds.larkAppId,
-        chatId: ds.chatId,
-        selfMention: { name: bot.botName, openId: bot.botOpenId },
-        sessionBackendType: ds.session.backendType,
-        promptInjection: sessionPromptInjection(ds),
-        trustedCaller,
-      });
-    ds.activeInteractiveTurn = {
-      turnId,
-      caller: { ...trustedCaller },
-      userPrompt: args.prompt,
-    };
-    const sent = live
-      ? sendWorkerInput(ds, input, turnId, { trustedCaller })
-      : forkWorker(ds, input, { resume: ds.hasHistory, turnId, trustedCaller });
-    if (!sent) {
-      rollback();
-      return { ok: false, reason: 'delivery_failed' };
+        caller: { ...trustedCaller },
+        userPrompt: args.prompt,
+      };
+      sent = live
+        ? sendWorkerInput(ds, input, turnId, { trustedCaller })
+        : forkWorker(ds, input, { resume: openingResume, turnId, trustedCaller });
+      if (!sent) {
+        rollback();
+        return { ok: false, reason: 'delivery_failed' };
+      }
+      try { deps.beginNewTurn(ds, args.prompt, turnId); } catch (err) {
+        logger.warn(`[card-click-turn] beginNewTurn failed for ${turnId}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      rememberLastCliInput(ds, args.prompt, input, turnId);
+      markSessionActivity(ds, Date.now(), { human: true });
+      sessionStore.updateSession(ds.session);
+      logger.info(`[card-click-turn] ${ds.session.sessionId.slice(0, 8)} turn ${turnId} sender=${senderOpenId}`);
+      return { ok: true, turnId };
+    } finally {
+      // Once accepted, later bookkeeping failures must not create a second opening.
+      if (claimedOpening && !sent) releaseInitialUserTurn(ds);
     }
-    try { deps.beginNewTurn(ds, args.prompt, turnId); } catch (err) {
-      logger.warn(`[card-click-turn] beginNewTurn failed for ${turnId}: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    rememberLastCliInput(ds, args.prompt, input, turnId);
-    markSessionActivity(ds, Date.now(), { human: true });
-    sessionStore.updateSession(ds.session);
-    logger.info(`[card-click-turn] ${ds.session.sessionId.slice(0, 8)} turn ${turnId} sender=${senderOpenId}`);
-    return { ok: true, turnId };
   }
 
   async function startTurn(

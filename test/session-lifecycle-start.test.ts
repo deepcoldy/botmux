@@ -4,6 +4,8 @@
 // 2026-11-06 一次绕过 setupFiles 的全量运行里，真实的 opencode 插件就是这样被改写的。
 import { isInsideDir } from './helpers/require-fenced-data-dir.js';
 import { EventEmitter, once } from 'node:events';
+import { uploadFile } from '../src/im/lark/client.js';
+import * as replyFile from '../src/im/lark/reply-file.js';
 import type { ChildProcess } from 'node:child_process';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { applyQueuedCodexAppLegacyFallback } from '../src/core/session-create.js';
@@ -68,6 +70,11 @@ vi.mock('../src/services/hook-runner.js', () => ({
   emitHookEvent: (...args: unknown[]) => emitHookEventMock(...args),
 }));
 
+const offerSessionTagOnSpawnMock = vi.hoisted(() => vi.fn());
+vi.mock('../src/services/session-tag.js', () => ({
+  offerSessionTagOnSpawn: offerSessionTagOnSpawnMock,
+}));
+
 vi.mock('../src/core/self-spawn.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/core/self-spawn.js')>();
   return {
@@ -92,6 +99,7 @@ vi.mock('../src/im/lark/client.js', () => {
   return {
     updateMessage: vi.fn(async () => {}),
     deleteMessage: vi.fn(async () => {}),
+    uploadFile: vi.fn(async () => 'file_reply'),
     MessageWithdrawnError,
   };
 });
@@ -306,6 +314,8 @@ import {
   sendWorkerInput,
   admitQueuedActivationTail,
   setActiveSessionsRegistry,
+  getCurrentCliVersion,
+  setCurrentCliVersion,
   suspendWorker,
   currentGatewayCallerOpenId,
   __testOnly_setSuspendBackingVerifier,
@@ -362,6 +372,8 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import { cliSelectionSnapshot } from '../src/core/cli-selection-snapshot.js';
+import { runtimeInstallationKey } from '../src/adapters/cli/runtime.js';
+import { qoderProjectSlug } from '../src/services/qoder-sessions.js';
 
 // 上面那些钩子和配置都按 homedir() 落盘：HOME 不在本文件的测试围栏内就拒绝加载，一个文件都不写。
 if (!isInsideDir(homedir(), process.env.__TEST_DATA_DIR_FENCE)) {
@@ -472,6 +484,57 @@ describe('new topics on the existing shared server', () => {
     setActiveSessionsRegistry(new Map([[activeSessionKey(replacement), replacement]]));
     return replacement;
   }
+
+  it('attaches a shared fork without fabricating an opening user message', async () => {
+    const ds = setup();
+    ds.session.sharedThreadOpening!.sourceThreadId = 'source-thread';
+    sharedOpenMock.mockImplementation(async () => {
+      expect(ds.session.queuedActivationInput).toBeUndefined();
+      ds.session.cliSessionId = 'fork-thread';
+      ds.session.existingAppServerEndpoint = 'unix:///tmp/shared-test.sock';
+      return 'fork-thread';
+    });
+    expect(() => forkWorker(ds, '', true)).not.toThrow();
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalledOnce());
+    expect(ds.initConfig).toMatchObject({ cliSessionId: 'fork-thread', resume: true, prompt: '' });
+    expect(ds.session.queuedActivationInput).toBeUndefined();
+  });
+
+  it('replays the first task arriving while the empty fork opener is still creating the thread', async () => {
+    const ds = setup();
+    ds.session.sharedThreadOpening!.sourceThreadId = 'source-thread';
+    let releaseOpening!: () => void;
+    sharedOpenMock.mockImplementation(() => new Promise<void>(resolve => {
+      releaseOpening = () => {
+        // The mocked opener normally binds inside openSharedThread; the IIFE
+        // re-reads the persisted row after the call settles.
+        ds.session.cliSessionId = 'fork-thread';
+        ds.session.existingAppServerEndpoint = 'unix:///tmp/shared-test.sock';
+        resolve();
+      };
+    }));
+
+    // /fork --create with no task: the empty opener only reserves the server thread.
+    expect(() => forkWorker(ds, '', true)).not.toThrow();
+    await vi.waitFor(() => expect(sharedOpenMock).toHaveBeenCalledOnce());
+    expect(forkMock).not.toHaveBeenCalled();
+
+    // The user's first real task reaches the new group before thread/fork settles.
+    forkWorker(ds, 'first task', 'om_first_task');
+    expect(ds.session.queuedActivationInput?.content).toBe('first task');
+    expect(ds.session.queuedActivationToken).toBeTruthy();
+
+    // The opener finishes binding; it must serve the promoted head instead of
+    // aborting its replay on the activation-token change from undefined -> token.
+    releaseOpening();
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalledOnce(), { timeout: 5000 });
+    expect(ds.initConfig).toMatchObject({
+      cliSessionId: 'fork-thread',
+      existingAppServerEndpoint: 'unix:///tmp/shared-test.sock',
+      resume: true,
+      prompt: 'first task',
+    });
+  });
 
   it('journals the first input before creation and retains a successor in the existing FIFO', async () => {
     const ds = setup();
@@ -2653,6 +2716,256 @@ describe('host memory pressure worker admission', () => {
     expect(admissions).toEqual(['accepted']);
   });
 
+  it.skipIf(process.platform !== 'linux').each([
+    { allowed: false, expectedForks: 0, expectedStarted: false, expectedAdmission: 'rejected' },
+    { allowed: true, expectedForks: 1, expectedStarted: true, expectedAdmission: 'accepted' },
+  ])('runs the durable resume-import preflight at the prepared-fork boundary (allowed=$allowed)', ({
+    allowed, expectedForks, expectedStarted, expectedAdmission,
+  }) => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-final-import-preflight-'));
+    const previousDataDir = process.env.SESSION_DATA_DIR;
+    const targetId = allowed ? 'isolated-resume-target' : 'missing-resume-target';
+    try {
+      process.env.SESSION_DATA_DIR = join(root, 'data');
+      vi.mocked(getBot).mockImplementation(() => defaultBot({
+        cliId: 'qodercli', wrapperCli: undefined, readIsolation: true,
+      }));
+      const ds = makeDs();
+      ds.session.cliId = 'qodercli';
+      ds.session.pendingSharedResumeImport = targetId;
+      ds.session.pendingSharedResumeImportPrevious = {
+        workingDir: REPO, title: 'Start Test', hasHistory: false,
+      };
+      ds.initConfig = { cliId: 'qodercli', readIsolation: true, backendType: 'pty' } as any;
+      if (allowed) {
+        const projectDir = join(root, 'bots', 'app_test', 'qoder', 'projects', qoderProjectSlug(REPO));
+        mkdirSync(projectDir, { recursive: true });
+        writeFileSync(join(projectDir, `${targetId}.jsonl`),
+          `${JSON.stringify({ type: 'workspace-directories', directories: [REPO] })}\n`
+          + `${JSON.stringify({ type: 'user', cwd: REPO, message: { role: 'user', content: 'resume' } })}\n`);
+      }
+      const admissions: string[] = [];
+
+      expect(forkWorker(ds, '', true, {
+        onAdmission: admission => admissions.push(admission),
+      })).toBe(expectedStarted);
+
+      expect(forkMock).toHaveBeenCalledTimes(expectedForks);
+      expect(admissions).toEqual([expectedAdmission]);
+    } finally {
+      if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = previousDataDir;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux').each([
+    { allowed: false, expectedAdmission: 'rejected' },
+    { allowed: true, expectedAdmission: 'accepted' },
+  ])('settles a durable resume import without an admission callback ($expectedAdmission)', async ({ allowed, expectedAdmission }) => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-durable-import-settlement-'));
+    const previousDataDir = process.env.SESSION_DATA_DIR;
+    const targetId = allowed ? 'durable-resume-target' : 'durable-missing-target';
+    const sessionReply = vi.fn(async () => 'om_reply');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1 });
+    try {
+      process.env.SESSION_DATA_DIR = join(root, 'data');
+      vi.mocked(getBot).mockImplementation(() => defaultBot({
+        cliId: 'qodercli', wrapperCli: undefined, readIsolation: true,
+      }));
+      const ds = makeDs({ hasHistory: true });
+      ds.session.cliId = 'qodercli';
+      ds.session.cliSessionId = targetId;
+      ds.session.title = 'Imported target';
+      ds.session.projectRouteRevision = 8;
+      ds.session.projectImportSource = 'resume_import';
+      ds.session.pendingSharedResumeImport = targetId;
+      ds.session.pendingSharedResumeImportPrevious = {
+        workingDir: REPO,
+        cliSessionId: 'previous-cli',
+        title: 'Original session',
+        projectRouteRevision: 4,
+        hasHistory: false,
+      };
+      ds.initConfig = { cliId: 'qodercli', readIsolation: true, backendType: 'pty' } as any;
+      if (allowed) {
+        const projectDir = join(root, 'bots', 'app_test', 'qoder', 'projects', qoderProjectSlug(REPO));
+        mkdirSync(projectDir, { recursive: true });
+        writeFileSync(join(projectDir, `${targetId}.jsonl`),
+          `${JSON.stringify({ type: 'workspace-directories', directories: [REPO] })}\n`
+          + `${JSON.stringify({ type: 'user', cwd: REPO, message: { role: 'user', content: 'resume' } })}\n`);
+      }
+
+      expect(forkWorker(ds, '', true)).toBe(allowed);
+      await vi.waitFor(() => expect(sessionReply).toHaveBeenCalled());
+
+      if (expectedAdmission === 'accepted') {
+        expect(ds.session.cliSessionId).toBe(targetId);
+        expect(ds.session.pendingSharedResumeImportPrevious).toBeUndefined();
+        expect(sessionReply.mock.calls.at(-1)?.[1]).toBe(tr('cmd.adopt.resume_success', {
+          cliName: 'Codex', project: REPO.split('/').pop(), title: 'Imported target',
+        }, botLocale(getBot(ds.larkAppId).config)));
+
+        // A later import on the same ds is a new transaction, not a duplicate.
+        const secondId = 'durable-second-target';
+        const secondProjectDir = join(root, 'bots', 'app_test', 'qoder', 'projects', qoderProjectSlug(REPO));
+        writeFileSync(join(secondProjectDir, `${secondId}.jsonl`),
+          `${JSON.stringify({ type: 'workspace-directories', directories: [REPO] })}\n`
+          + `${JSON.stringify({ type: 'user', cwd: REPO, message: { role: 'user', content: 'second' } })}\n`);
+        ds.session.cliSessionId = secondId;
+        ds.session.title = 'Second target';
+        ds.session.pendingSharedResumeImport = secondId;
+        ds.session.pendingSharedResumeImportPrevious = {
+          workingDir: REPO, cliSessionId: targetId, title: 'Imported target', hasHistory: true,
+        };
+        expect(forkWorker(ds, '', true)).toBe(true);
+        await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(2));
+        expect(ds.session.pendingSharedResumeImportPrevious).toBeUndefined();
+      } else {
+        expect(ds.session.cliSessionId).toBe('previous-cli');
+        expect(ds.session.title).toBe('Original session');
+        expect(ds.session.projectRouteRevision).toBe(4);
+        expect(ds.session.pendingSharedResumeImport).toBeUndefined();
+        expect(ds.session.pendingSharedResumeImportPrevious).toBeUndefined();
+        expect(ds.hasHistory).toBe(false);
+        expect('hasHistory' in ds.session).toBe(false);
+        expect(sessionReply.mock.calls.at(-1)?.[1]).toBe(tr('cmd.adopt.resume_start_failed', {
+          cliName: 'Codex',
+        }, botLocale(getBot(ds.larkAppId).config)));
+      }
+    } finally {
+      if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = previousDataDir;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')(
+    'uses the live config at the actual deferred launch when revalidating a durable resume import',
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), 'botmux-deferred-durable-import-'));
+      const previousDataDir = process.env.SESSION_DATA_DIR;
+      const targetId = 'shared-resume-target';
+      const ownerOpenId = 'ou_0123456789abcdef0123456789abcdef';
+      const ds = makeDs({ hasHistory: true });
+      ds.session.cliId = 'qodercli';
+      ds.session.assistantOwnerOpenId = ownerOpenId;
+      ds.session.pendingSharedResumeImport = targetId;
+      ds.session.pendingSharedResumeImportPrevious = {
+        workingDir: REPO, title: 'Start Test', hasHistory: true,
+      };
+      ds.initConfig = { cliId: 'qodercli', readIsolation: true, backendType: 'pty' } as any;
+      const projectDir = join(root, 'bots', 'app_test', 'qoder', 'projects', qoderProjectSlug(REPO));
+      mkdirSync(projectDir, { recursive: true });
+      writeFileSync(join(projectDir, `${targetId}.jsonl`),
+        `${JSON.stringify({ type: 'workspace-directories', directories: [REPO] })}\n`
+        + `${JSON.stringify({ type: 'user', cwd: REPO, message: { role: 'user', content: 'resume' } })}\n`);
+      process.env.SESSION_DATA_DIR = join(root, 'data');
+      setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+      let liveAssistantMode = false;
+      vi.mocked(getBot).mockImplementation(() => defaultBot({
+        cliId: 'qodercli', wrapperCli: undefined, readIsolation: true, assistantMode: liveAssistantMode,
+      }));
+      acquireDeviceIsolationFreeze({
+        nonce: 'n'.repeat(32),
+        inventoryGeneration: 'g1',
+        leaseIdFactory: () => 'lease-1',
+      });
+      const admissions: string[] = [];
+      try {
+        expect(forkWorker(ds, '', { resume: true, turnId: 'om_deferred_import' }, {
+          onAdmission: admission => admissions.push(admission),
+        })).toBe(true);
+        expect(admissions).toEqual(['deferred']);
+
+        liveAssistantMode = true;
+        releaseDeviceIsolationFreeze({ nonce: 'n'.repeat(32), leaseId: 'lease-1' });
+        await vi.waitFor(() => expect(admissions).toContain('rejected'));
+
+        expect(forkMock).not.toHaveBeenCalled();
+      } finally {
+        setActiveSessionsRegistry(undefined);
+        resetDeviceIsolationActivationForTest();
+        if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+        else process.env.SESSION_DATA_DIR = previousDataDir;
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux').each([
+    { allowed: false },
+    { allowed: true },
+  ])('settles a deferred durable import without a callback (allowed=$allowed)', async ({ allowed }) => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-deferred-no-callback-import-'));
+    const previousDataDir = process.env.SESSION_DATA_DIR;
+    const targetId = allowed ? 'deferred-no-callback-target' : 'deferred-no-callback-missing';
+    const sessionReply = vi.fn(async () => 'om_reply');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1 });
+    const ds = makeDs({ hasHistory: true });
+    ds.session.cliId = 'qodercli';
+    ds.session.cliSessionId = targetId;
+    ds.session.title = 'Deferred target';
+    ds.session.projectRouteRevision = 8;
+    ds.session.projectImportSource = 'resume_import';
+    ds.session.pendingSharedResumeImport = targetId;
+    ds.session.pendingSharedResumeImportPrevious = {
+      workingDir: REPO,
+      cliSessionId: 'previous-cli',
+      title: 'Original session',
+      projectRouteRevision: 4,
+      hasHistory: false,
+    };
+    ds.initConfig = { cliId: 'qodercli', readIsolation: true, backendType: 'pty' } as any;
+    try {
+      process.env.SESSION_DATA_DIR = join(root, 'data');
+      vi.mocked(getBot).mockImplementation(() => defaultBot({
+        cliId: 'qodercli', wrapperCli: undefined, readIsolation: true,
+      }));
+      if (allowed) {
+        const projectDir = join(root, 'bots', 'app_test', 'qoder', 'projects', qoderProjectSlug(REPO));
+        mkdirSync(projectDir, { recursive: true });
+        writeFileSync(join(projectDir, `${targetId}.jsonl`),
+          `${JSON.stringify({ type: 'workspace-directories', directories: [REPO] })}\n`
+          + `${JSON.stringify({ type: 'user', cwd: REPO, message: { role: 'user', content: 'resume' } })}\n`);
+      }
+      setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+      acquireDeviceIsolationFreeze({
+        nonce: 'n'.repeat(32),
+        inventoryGeneration: 'g1',
+        leaseIdFactory: () => 'lease-1',
+      });
+
+      expect(forkWorker(ds, '', { resume: true, turnId: 'om_deferred_no_callback' })).toBe(true);
+      releaseDeviceIsolationFreeze({ nonce: 'n'.repeat(32), leaseId: 'lease-1' });
+      await vi.waitFor(() => expect(sessionReply).toHaveBeenCalled());
+
+      expect(forkMock).toHaveBeenCalledTimes(allowed ? 1 : 0);
+      expect(ds.session.pendingSharedResumeImportPrevious).toBeUndefined();
+      if (allowed) {
+        expect(ds.session.cliSessionId).toBe(targetId);
+        expect(sessionReply.mock.calls.at(-1)?.[1]).toBe(tr('cmd.adopt.resume_success', {
+          cliName: 'Codex', project: REPO.split('/').pop(), title: 'Deferred target',
+        }, botLocale(getBot(ds.larkAppId).config)));
+      } else {
+        expect(ds.session.cliSessionId).toBe('previous-cli');
+        expect(ds.session.title).toBe('Original session');
+        expect(ds.session.projectRouteRevision).toBe(4);
+        expect(ds.session.pendingSharedResumeImport).toBeUndefined();
+        expect(ds.hasHistory).toBe(false);
+        expect(sessionReply.mock.calls.at(-1)?.[1]).toBe(tr('cmd.adopt.resume_start_failed', {
+          cliName: 'Codex',
+        }, botLocale(getBot(ds.larkAppId).config)));
+      }
+    } finally {
+      setActiveSessionsRegistry(undefined);
+      resetDeviceIsolationActivationForTest();
+      if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = previousDataDir;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('forks the worker without daemon-only sentinels, bot tokens, or the egress socket locator', () => {
     // The sentinel is the daemon/dashboard cores' private exit code: a worker
     // that inherited it would exit 90 on a clean stop, read as a crash.
@@ -2793,8 +3106,7 @@ describe('host memory pressure worker admission', () => {
       getActiveCount: () => 1,
       closeSession: vi.fn(),
     });
-    // Both synchronous forks read marginal (the retry re-check is the third
-    // read and resolves allowed via the default mock); they must coalesce.
+    // Both synchronous forks read marginal and share the same reclaim pass.
     checkWorkerAdmissionMock.mockReturnValueOnce(marginalDecision as any);
     checkWorkerAdmissionMock.mockReturnValueOnce(marginalDecision as any);
     const ds = makeDs();
@@ -2811,9 +3123,8 @@ describe('host memory pressure worker admission', () => {
 
     expect(forkMock).toHaveBeenCalledTimes(1);
     expect(admissions).toEqual(['deferred', 'deferred', 'accepted', 'accepted']);
-    // Coalescing means exactly ONE re-check: the two synchronous fork reads +
-    // one retry re-read + one recursive fork read = 4 admission evaluations.
-    expect(checkWorkerAdmissionMock.mock.calls).toHaveLength(4);
+    // Two initial reads, one fresh read per waiter, and one recursive fork read.
+    expect(checkWorkerAdmissionMock.mock.calls).toHaveLength(5);
 
     const worker = forkMock.mock.results[0]!.value;
     worker.emit('message', { type: 'worker_ipc_ready' });
@@ -2828,6 +3139,48 @@ describe('host memory pressure worker admission', () => {
       content: 'second prompt',
       atMostOnce: true,
     }));
+  });
+
+  it('reports independent outcomes for concurrent marginal forks for different sessions', async () => {
+    vi.useFakeTimers();
+    const sessionReply = vi.fn(async () => 'om_reply');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO,
+      getActiveCount: () => 2, closeSession: vi.fn() });
+    const allowed = { ...marginalDecision, allowed: true, reasons: [] };
+    const blocked = { ...marginalDecision,
+      pressure: { ...marginalDecision.pressure, memoryFullAvg10: 25 } };
+    checkWorkerAdmissionMock.mockReturnValueOnce(marginalDecision as any)
+      .mockReturnValueOnce(marginalDecision as any)
+      .mockReturnValueOnce(allowed as any).mockReturnValueOnce(blocked as any)
+      .mockReturnValue(allowed as any);
+    const first = makeDs();
+    const second = makeDs();
+    second.session.sessionId = 'sid-second-marginal';
+    second.session.rootMessageId = 'om_second_root';
+    setActiveSessionsRegistry(new Map([[activeSessionKey(first), first], [activeSessionKey(second), second]]));
+    const firstAdmission = vi.fn();
+    const secondAdmission = vi.fn();
+    const blockedNotice = vi.fn();
+
+    expect(forkWorker(first, 'first prompt', 'om_first', { onAdmission: firstAdmission })).toBe(true);
+    expect(forkWorker(second, 'second prompt', 'om_second', {
+      onAdmission: secondAdmission, onAdmissionBlocked: blockedNotice,
+    })).toBe(true);
+    expect(firstAdmission.mock.calls).toEqual([['deferred']]);
+    expect(secondAdmission.mock.calls).toEqual([['deferred']]);
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(firstAdmission.mock.calls).toEqual([['deferred'], ['accepted']]);
+    expect(secondAdmission.mock.calls).toEqual([['deferred'], ['rejected']]);
+    expect(blockedNotice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ turnId: 'om_second' }));
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(forkMock).toHaveBeenCalledTimes(1);
+    expect(second.worker).toBeNull();
+    const worker = forkMock.mock.results[0]!.value;
+    worker.emit('message', { type: 'worker_ipc_ready' });
+    expect(vi.mocked(worker.send).mock.calls.at(-1)?.[0]).toMatchObject({
+      type: 'init', prompt: 'first prompt', turnId: 'om_first',
+    });
   });
 
   it('keeps a coalesced grouped fork in the leased queue instead of routing without a slot', async () => {
@@ -8536,6 +8889,214 @@ describe('TraeX RPC ordinary follow-up steer policy', () => {
   });
 });
 
+describe('OpenCode 2 nightly worker init', () => {
+  it.each(['managed', 'adopted', 'unprobed'])('reads the installation selected for a %s launch', mode => {
+    const bin = join(REPO, 'fixture-oc2-' + mode);
+    const runtimeKey = runtimeInstallationKey({ cliId: 'opencode2', cliPathOverride: bin });
+    const previous = getCurrentCliVersion(runtimeKey);
+    const previousFallback = getCurrentCliVersion();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'opencode2', cliPathOverride: bin, wrapperCli: undefined }));
+    try {
+      if (mode !== 'unprobed') setCurrentCliVersion('2 v0.0.0-next-16334', runtimeKey);
+      setCurrentCliVersion('2 v0.0.0-beta-17823');
+      const ds = makeDs();
+      if (mode === 'adopted') {
+        ds.adoptedFrom = { source: 'tmux', tmuxTarget: 'work:0.0', originalCliPid: 4242, sessionId: 'ses_fixture', cliId: 'opencode2', cwd: REPO };
+        expect(forkAdoptWorker(ds)).toBe('accepted');
+      } else {
+        expect(forkWorker(ds, 'hello', false)).toBe(true);
+      }
+      const child = forkMock.mock.results.at(-1)!.value;
+      if (mode !== 'adopted') child.emit('message', { type: 'ready', port: 3456, token: 'fixture' });
+      expect(child.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'init', cliId: 'opencode2', cliPathOverride: bin,
+        cliVersion: mode === 'unprobed' ? 'unknown' : '2 v0.0.0-next-16334',
+      }));
+    } finally {
+      setCurrentCliVersion(previous, runtimeKey);
+      setCurrentCliVersion(previousFallback);
+    }
+  });
+});
+
+describe('bot→bot queue marker', () => {
+  const peerBot = {
+    requestUserOpenId: 'ou_peer_bot', requestUserUnionId: 'on_peer_bot',
+    requestLarkAppId: 'app_test', senderType: 'bot' as const,
+  };
+
+  function claudeSession(): { ds: DaemonSession; worker: ReturnType<typeof makeFakeWorker> } {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'claude-code', groupSerialInput: undefined }));
+    const worker = makeFakeWorker();
+    const base = makeDs();
+    return { ds: makeDs({ worker, session: { ...base.session, cliId: 'claude-code' } }), worker };
+  }
+
+  it('marks only an input the bot→bot rule alone holds', () => {
+    const { ds, worker } = claudeSession();
+    expect(sendWorkerInput(ds, 'review result', 'om_bot', { trustedCaller: peerBot, foreignBotSender: true })).toBe(true);
+    expect(worker.send).toHaveBeenLastCalledWith(expect.objectContaining({
+      turnId: 'om_bot', queueAfterActiveTurn: true, foreignBotInput: true,
+    }));
+  });
+
+  it('keeps a workflow main-topic handoff on its own serial rule', () => {
+    const { ds, worker } = claudeSession();
+    expect(sendWorkerInput(ds, 'node handoff', 'om_handoff', {
+      trustedCaller: peerBot, foreignBotSender: true, queueAfterActiveTurn: true,
+    })).toBe(true);
+    const message = worker.send.mock.calls.at(-1)?.[0];
+    expect(message).toMatchObject({ turnId: 'om_handoff', queueAfterActiveTurn: true });
+    expect(message).not.toHaveProperty('foreignBotInput');
+  });
+});
+
+describe('OpenCode version in worker init', () => {
+  it.each(['managed', 'adopted'])('sends the probed installation version to the %s worker', mode => {
+    const bin = join(REPO, 'fixture-opencode');
+    const runtimeKey = runtimeInstallationKey({ cliId: 'opencode', cliPathOverride: bin });
+    const previous = getCurrentCliVersion(runtimeKey);
+    const previousFallback = getCurrentCliVersion();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'opencode', cliPathOverride: bin, wrapperCli: undefined }));
+    try {
+      setCurrentCliVersion('1.17.11', runtimeKey);
+      setCurrentCliVersion('1.19.1'); // Another installation probed more recently.
+      const ds = makeDs();
+      if (mode === 'managed') {
+        expect(forkWorker(ds, 'hello', false)).toBe(true);
+      } else {
+        ds.adoptedFrom = { source: 'tmux', tmuxTarget: 'work:0.0', originalCliPid: 4242, sessionId: 'adopted-opencode', cliId: 'opencode', cwd: REPO };
+        expect(forkAdoptWorker(ds)).toBe('accepted');
+      }
+      const child = forkMock.mock.results.at(-1)!.value;
+      if (mode === 'managed') child.emit('message', { type: 'ready', port: 3456, token: 'test' });
+      expect(child.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'init', cliId: 'opencode', cliVersion: '1.17.11',
+      }));
+    } finally {
+      setCurrentCliVersion(previous, runtimeKey);
+      setCurrentCliVersion(previousFallback);
+    }
+  });
+});
+
+describe('OpenCode launch notice visible delivery', () => {
+  it('flushes a silent launch report at a visible receipt and latches only after delivery', async () => {
+    const sessionReply = vi.fn(async () => 'om_notice');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1, closeSession: vi.fn() });
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'opencode', wrapperCli: undefined }));
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker });
+    ds.silentScheduledTurns = new Map([['om_silent', Date.now()]]);
+    __testOnly_setupWorkerHandlers(ds, worker);
+    const key = 'opencode-auto-1.17.11';
+    const notice = {
+      type: 'user_notify',
+      cliLaunchNotice: { key, kind: 'opencode_auto_needs_newer_cli', flag: '--auto', version: '1.17.11' },
+      message: 'upgrade OpenCode to 1.17.12', turnId: 'om_silent',
+    };
+
+    worker.emit('message', notice);
+    await vi.waitFor(() => expect(ds.cliLaunchNoticePending?.has(key)).toBe(true));
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(worker.send).not.toHaveBeenCalledWith({ type: 'cli_launch_notice_ack', key });
+
+    // The visible input does not launch a CLI and produces no second report.
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_visible' });
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(1));
+    expect(sessionReply.mock.calls[0]?.[1]).toBe(notice.message);
+    expect(sessionReply.mock.calls[0]?.[4]).toBe('om_visible');
+    await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith({ type: 'cli_launch_notice_ack', key }));
+
+    // A launch racing the ACK may report again: the daemon retries the ACK but
+    // never spends another visible notification on the same key.
+    worker.emit('message', { ...notice, turnId: 'om_visible' });
+    await vi.waitFor(() => expect(vi.mocked(worker.send).mock.calls.filter(([msg]) =>
+      msg.type === 'cli_launch_notice_ack' && msg.key === key)).toHaveLength(2));
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps an attempt-scoped suppressed replay report pending until a visible receipt', async () => {
+    const sessionReply = vi.fn(async () => 'om_notice');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1, closeSession: vi.fn() });
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'opencode', wrapperCli: undefined }));
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker });
+    // The replay turn has no silent-scheduled id; it is suppressed only through
+    // the attempt watermark (ordinaryManagedSuppression: attempt <= armedThrough).
+    ds.suppressedFinalOutputTurns = new Map([['om_replay', 1]]);
+    __testOnly_setupWorkerHandlers(ds, worker);
+    const key = 'opencode-auto-1.17.11';
+    const replayNotice = {
+      type: 'user_notify',
+      cliLaunchNotice: { key, kind: 'opencode_auto_needs_newer_cli', flag: '--auto', version: '1.17.11' },
+      message: 'upgrade OpenCode to 1.17.12', turnId: 'om_replay', dispatchAttempt: 1,
+    };
+
+    worker.emit('message', replayNotice);
+    await vi.waitFor(() => expect(ds.cliLaunchNoticePending?.has(key)).toBe(true));
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(worker.send).not.toHaveBeenCalledWith({ type: 'cli_launch_notice_ack', key });
+
+    // A teardown may repeat the same fact with empty attribution. It must
+    // inherit the pending replay pair rather than becoming a visible report.
+    worker.emit('message', { ...replayNotice, turnId: undefined, dispatchAttempt: undefined });
+    await vi.waitFor(() => expect(ds.cliLaunchNoticePending?.get(key)).toMatchObject({
+      turnId: 'om_replay', dispatchAttempt: 1,
+    }));
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(worker.send).not.toHaveBeenCalledWith({ type: 'cli_launch_notice_ack', key });
+
+    // The real attempt-scoped replay receipt is committed, not received: the
+    // latter is reserved for attemptless ordinary IM. Its exact attempt must
+    // still keep the pending report suppressed.
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_replay', dispatchAttempt: 1 });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(worker.send).not.toHaveBeenCalledWith({ type: 'cli_launch_notice_ack', key });
+
+    // A later ordinary visible input flushes the pending notice once, attributed
+    // to the visible turn; the replay attempt watermark does not gate it.
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_visible' });
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(1));
+    expect(sessionReply.mock.calls[0]?.[1]).toBe(replayNotice.message);
+    expect(sessionReply.mock.calls[0]?.[4]).toBe('om_visible');
+    await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith({ type: 'cli_launch_notice_ack', key }));
+  });
+
+  it('settles a pending old-version notice on a supported launch resolution', async () => {
+    const sessionReply = vi.fn(async () => 'om_notice');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1, closeSession: vi.fn() });
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'opencode', wrapperCli: undefined }));
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker });
+    ds.silentScheduledTurns = new Map([['om_silent', Date.now()]]);
+    __testOnly_setupWorkerHandlers(ds, worker);
+    const oldKey = 'opencode-auto-1.17.11';
+    worker.emit('message', {
+      type: 'user_notify',
+      cliLaunchNotice: { key: oldKey, kind: 'opencode_auto_needs_newer_cli', flag: '--auto', version: '1.17.11' },
+      message: 'upgrade OpenCode to 1.17.12', turnId: 'om_silent',
+    });
+    await vi.waitFor(() => expect(ds.cliLaunchNoticePending?.has(oldKey)).toBe(true));
+
+    worker.emit('message', {
+      type: 'cli_launch_notice_resolved', turnId: 'om_silent',
+      cliLaunchNotice: {
+        key: 'opencode-auto-1.17.12', kind: 'opencode_auto_needs_newer_cli', flag: '--auto', version: '1.17.12',
+        pendingKeys: [oldKey],
+      },
+    });
+    await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith({ type: 'cli_launch_notice_ack', key: oldKey }));
+    expect(ds.cliLaunchNoticePending?.size ?? 0).toBe(0);
+    expect(sessionReply).not.toHaveBeenCalled();
+
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_visible' });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(sessionReply).not.toHaveBeenCalled();
+  });
+});
+
 describe('adopt worker re-fork forwards the incoming turn (PR#293 issue #3)', () => {
   // A tmux-adopted claude-code session whose bridge worker has exited. When a
   // new Lark turn arrives, the daemon's worker-null branch now routes adopt
@@ -8741,6 +9302,38 @@ describe('adopt worker re-fork forwards the incoming turn (PR#293 issue #3)', ()
 });
 
 describe('session.start lifecycle integration', () => {
+  it('offers sessionTag after session.start with a detached read-only snapshot', () => {
+    const base = makeDs();
+    const sessionTag = {
+      nonce: 'nonce-one', messageId: 'om_card',
+      options: { options: [{ value: 'proj-a', text: 'Core service' }], toggles: [] },
+      selection: { path: ['proj-a'], toggles: {} }, seq: 1, submittedSeq: 1,
+      sentAt: '2026-11-28T00:00:00.000Z',
+    };
+    const ds = makeDs({ session: { ...base.session, sessionTag } });
+    forkWorker(ds, 'hello', false);
+
+    const startCall = emitHookEventMock.mock.calls.find(call => call[0] === 'session.start');
+    expect(startCall).toBeDefined();
+    expect(offerSessionTagOnSpawnMock).toHaveBeenCalledOnce();
+    expect(offerSessionTagOnSpawnMock.mock.invocationCallOrder[0]!)
+      .toBeGreaterThan(emitHookEventMock.mock.invocationCallOrder[emitHookEventMock.mock.calls.indexOf(startCall!)]!);
+    expect(ds.initConfig?.sessionTag).toEqual(sessionTag);
+    expect(ds.initConfig?.sessionTag).not.toBe(sessionTag);
+
+    const options = offerSessionTagOnSpawnMock.mock.calls[0]![1];
+    expect(options.sessionGone()).toBe(false);
+    contractController.value = { store: { read: () => ({ lifecycle: 'closing' }) } };
+    try { expect(options.sessionGone()).toBe(true); }
+    finally { contractController.value = undefined; }
+  });
+
+  it('does not offer sessionTag to a meeting receiver', () => {
+    const base = makeDs();
+    forkWorker(makeDs({ session: { ...base.session, vcMeetingReceiver: true } }), 'hello', false);
+    expect(offerSessionTagOnSpawnMock).not.toHaveBeenCalled();
+  });
+
   it('emits session.start after forkWorker spawns a worker', () => {
     forkWorker(makeDs(), 'hello', false);
 
@@ -10981,6 +11574,146 @@ describe('worker startup failure delivery', () => {
     expect(forkMock).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['managed', 'adopted'])('waits for the failed %s worker if its exit follows startup backoff', async mode => {
+    vi.useFakeTimers();
+    const adoptedFrom = { source: 'tmux', tmuxTarget: 'original:0.0', originalCliPid: 4242,
+      sessionId: 'original-cli-session', cliId: 'traex', cwd: REPO } as const;
+    const ds = makeDs(mode === 'adopted' ? { adoptedFrom } : {});
+    if (mode === 'adopted') forkAdoptWorker(ds);
+    else forkWorker(ds, '', true);
+    const previous = ds.worker as any;
+    previous.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(forkMock).toHaveBeenCalledTimes(1);
+    previous.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(forkMock).toHaveBeenCalledTimes(2);
+    expect(ds.startupAutoRetry?.attempts).toBe(1);
+    const init = (ds.worker as any).send.mock.calls.map(([msg]: any[]) => msg).find((msg: any) => msg.type === 'init');
+    if (mode === 'adopted') expect(init).toMatchObject({ adoptMode: true, adoptTmuxTarget: 'original:0.0' });
+    else expect(init).toMatchObject({ resume: true });
+  });
+
+  it.each(['closed', 'replaced', 'killed'])('does not resurrect a %s session after late startup exit', async mode => {
+    vi.useFakeTimers();
+    const ds = makeDs();
+    forkWorker(ds, '', true);
+    const previous = ds.worker as any;
+    previous.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    await vi.advanceTimersByTimeAsync(240_000);
+    if (mode === 'closed') ds.session.status = 'closed';
+    if (mode === 'replaced') ds.worker = makeFakeWorker();
+    if (mode === 'killed') previous.killed = true;
+    previous.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(forkMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not infer the failed child exited from a slot cleared for retirement', async () => {
+    vi.useFakeTimers();
+    const ds = makeDs();
+    forkWorker(ds, '', true);
+    const old = ds.worker as any;
+    old.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    await vi.advanceTimersByTimeAsync(0);
+    ds.worker = null;
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(forkMock).toHaveBeenCalledTimes(1);
+    old.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(forkMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a managed retry which failed before it could fork', async () => {
+    vi.useFakeTimers();
+    const sessionReply = vi.fn(async () => 'om_failure');
+    const getSessionWorkingDir = vi.fn(() => REPO);
+    initWorkerPool({ sessionReply, getSessionWorkingDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    forkWorker(ds, '', true);
+    const previous = ds.worker as any;
+    previous.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    await vi.advanceTimersByTimeAsync(0);
+    previous.emit('exit', 1);
+    getSessionWorkingDir.mockImplementation(() => { throw new Error('workspace unavailable for retry'); });
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(forkMock).toHaveBeenCalledTimes(1);
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(String(sessionReply.mock.calls[0]?.[1])).toContain('workspace unavailable');
+  });
+
+  it('keeps the silent retry for a previously-ready managed worker whose exit precedes backoff', async () => {
+    vi.useFakeTimers();
+    const sessionReply = vi.fn(async () => 'om_failure');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    forkWorker(ds, '', true);
+    const previous = ds.worker as any;
+    // This generation already reached prompt-ready; the transient error comes
+    // from a later CLI recovery/restart failure, not the initial launch.
+    previous.emit('message', { type: 'ready', port: 3456, token: 'token' });
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.workerReady).toBe(true);
+    previous.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.startupAutoRetry?.attempts).toBe(1);
+    // The fatal worker exits before the first backoff elapses.
+    previous.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(forkMock).toHaveBeenCalledTimes(2);
+    expect(sessionReply).not.toHaveBeenCalled();
+    const init = (ds.worker as any).send.mock.calls.map(([msg]: any[]) => msg).find((msg: any) => msg.type === 'init');
+    expect(init).toMatchObject({ resume: true });
+  });
+
+  it('keeps the silent retry for a previously-ready managed worker when backoff elapses first', async () => {
+    vi.useFakeTimers();
+    const sessionReply = vi.fn(async () => 'om_failure');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    forkWorker(ds, '', true);
+    const previous = ds.worker as any;
+    previous.emit('message', { type: 'ready', port: 3456, token: 'token' });
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    previous.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    // Backoff fires while the failed child still occupies the slot: the restart
+    // gate waits for the exit signal instead of forking a second worker.
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(forkMock).toHaveBeenCalledTimes(1);
+    previous.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(forkMock).toHaveBeenCalledTimes(2);
+    expect(sessionReply).not.toHaveBeenCalled();
+    const init = (ds.worker as any).send.mock.calls.map(([msg]: any[]) => msg).find((msg: any) => msg.type === 'init');
+    expect(init).toMatchObject({ resume: true });
+  });
+
+  it('keeps the adopt bridge retry for a previously-ready adopted worker whose exit precedes backoff', async () => {
+    vi.useFakeTimers();
+    const sessionReply = vi.fn(async () => 'om_failure');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1, closeSession: vi.fn() });
+    const adoptedFrom = { source: 'tmux', tmuxTarget: 'original:0.0', originalCliPid: 4242,
+      sessionId: 'original-cli-session', cliId: 'traex', cwd: REPO } as const;
+    const ds = makeDs({ adoptedFrom });
+    ds.session.adoptedFrom = ds.adoptedFrom;
+    forkAdoptWorker(ds);
+    const previous = ds.worker as any;
+    previous.emit('message', { type: 'ready', port: 3456, token: 'token' });
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.workerReady).toBe(true);
+    previous.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    await vi.advanceTimersByTimeAsync(0);
+    previous.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(forkMock).toHaveBeenCalledTimes(2);
+    expect(sessionReply).not.toHaveBeenCalled();
+    const init = (ds.worker as any).send.mock.calls.map(([msg]: any[]) => msg).find((msg: any) => msg.type === 'init');
+    expect(init).toMatchObject({ adoptMode: true, adoptTmuxTarget: 'original:0.0' });
+  });
+
   it('still retries an ordinary CLI startup through the managed launch path', async () => {
     vi.useFakeTimers();
     const ds = makeDs();
@@ -11283,6 +12016,105 @@ describe('worker startup failure delivery', () => {
 
     expect(sessionReply).toHaveBeenCalledTimes(1);
     expect(sessionReply.mock.calls[0]?.[1]).toContain('CLI relaunch dependency disappeared');
+  });
+
+  it.each(['managed', 'adopt'] as const)('lets the %s worker finish an acknowledged transfer after a real late IPC write', async mode => {
+    // Use an actual IPC channel: send() on the disconnected ChildProcess emits
+    // a next-tick error, separately from the child's subsequent exit. The
+    // snippet is self-contained (no repo imports); spawnTsEval picks the
+    // runtime eval form and passes cwd/stdio (including the 'ipc' slot) through.
+    const child = spawnTsEval(`
+      process.on('message', msg => {
+        if (msg.type !== 'detach_for_transfer') return;
+        process.send({ type: 'transfer_detached', requestId: msg.requestId }, () => process.disconnect());
+      });
+      setInterval(() => {}, 60000);
+    `, { cwd: REPO, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    const exited = new Promise<void>(resolve => child.once('exit', () => resolve()));
+    const onOwnerDiagnostic = vi.fn();
+    const sessionReply = vi.fn(async () => 'om_reply');
+    initWorkerPool({ sessionReply, onOwnerDiagnostic, getSessionWorkingDir: () => REPO,
+      getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs(mode === 'adopt' ? { adoptedFrom: {
+      tmuxTarget: 'fixture:0.0', originalCliPid: 23456, cliId: 'codex', cwd: REPO,
+    } } : {});
+    forkMock.mockImplementationOnce(() => child);
+    try {
+      if (mode === 'adopt') forkAdoptWorker(ds, { turnId: 'om_adopt' });
+      else forkWorker(ds, 'hello', { turnId: 'om_start' });
+      expect(ds.worker).toBe(child);
+      const disconnected = once(child, 'disconnect');
+      const detached = detachWorkerForTransfer(ds, { timeoutMs: 3000 });
+      await disconnected;
+      // The responder has an acknowledged transfer, but exit has not released
+      // the exact child yet. A late reply must not interfere with its fence.
+      expect(ds.worker).toBe(child);
+      expect(child.exitCode).toBeNull();
+      const writeError = new Promise<NodeJS.ErrnoException>(resolve => child.once('error', resolve));
+      // Deliver the last worker message now, as if its handler had been queued
+      // behind the detach. The production handler writes its goal_update_ack.
+      child.emit('message', { type: 'goal_update', goal: null, signature: 'last-goal-update' } satisfies WorkerToDaemon);
+      expect((await writeError).code).toBe('ERR_IPC_CHANNEL_CLOSED');
+      expect(ds.worker).toBe(child);
+      expect(onOwnerDiagnostic).not.toHaveBeenCalled();
+      expect(emitHookEventMock).not.toHaveBeenCalledWith('session.requires_attention',
+        expect.objectContaining({ reason: 'worker_fork_error' }));
+      child.kill('SIGTERM');
+      await expect(detached).resolves.toBe(true);
+      expect(ds.worker).toBeNull();
+      expect(sessionReply).not.toHaveBeenCalled();
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      await exited;
+    }
+  });
+
+  it.each(['managed', 'adopt'] as const)('reports a disconnected but unretired %s worker as a real fault', async mode => {
+    const onOwnerDiagnostic = vi.fn();
+    initWorkerPool({ sessionReply: vi.fn(async () => 'om_reply'), onOwnerDiagnostic, getSessionWorkingDir: () => REPO,
+      getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs(mode === 'adopt' ? { adoptedFrom: {
+      tmuxTarget: 'fixture:0.0', originalCliPid: 23456, cliId: 'codex', cwd: REPO,
+    } } : {});
+    // The session still has an older retiring child while this replacement
+    // becomes current. Only the precise retired child can suppress an IPC error.
+    const previous = makeFakeWorker();
+    ds.worker = previous;
+    if (mode === 'adopt') forkAdoptWorker(ds, { turnId: 'om_adopt' });
+    else forkWorker(ds, 'hello', { turnId: 'om_start' });
+    const child = ds.worker!;
+    expect(child).not.toBe(previous);
+    expect(previous.kill).toHaveBeenCalled();
+    Object.assign(child, { connected: false, signalCode: null, exitCode: null });
+    child.emit('error', Object.assign(new Error('broken pipe'), { code: 'EPIPE' }));
+    await vi.waitFor(() => expect(onOwnerDiagnostic).toHaveBeenCalledOnce());
+    previous.emit('exit', 0);
+    expect(emitHookEventMock).toHaveBeenCalledWith('session.requires_attention', expect.objectContaining({ reason: 'worker_fork_error' }));
+  });
+
+  it.each([['EPIPE', 0], ['ECONNRESET', 0], ['EIO', 1]] as const)('classifies %s during transfer by its error code', async (code, expectedDiagnostics) => {
+    const onOwnerDiagnostic = vi.fn();
+    initWorkerPool({ sessionReply: vi.fn(async () => 'om_reply'), onOwnerDiagnostic, getSessionWorkingDir: () => REPO,
+      getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    forkWorker(ds, 'hello', { turnId: 'om_start' });
+    const child = ds.worker!;
+    Object.assign(child, { connected: true, signalCode: null, exitCode: null });
+    let requestId: string | undefined;
+    vi.mocked(child.send).mockImplementation((msg: any, callback?: any) => {
+      if (msg.type === 'detach_for_transfer') requestId = msg.requestId;
+      callback?.(null);
+      return true;
+    });
+    const detached = detachWorkerForTransfer(ds, { timeoutMs: 1000 });
+    expect(requestId).toBeTruthy();
+    // Even an EPIPE-looking message is not proof of IPC failure without
+    // one of the expected transport codes.
+    child.emit('error', Object.assign(new Error('EPIPE in a child operation'), { code }));
+    expect(onOwnerDiagnostic).toHaveBeenCalledTimes(expectedDiagnostics);
+    child.emit('message', { type: 'transfer_detached', requestId });
+    child.emit('exit', 0, null);
+    await detached;
   });
 
   it('marks a current adopt fork failure as requiring attention and replies once', async () => {
@@ -12931,6 +13763,246 @@ describe('Codex capacity recovery', () => {
   });
 });
 
+describe('Codex transient (gateway 5xx / connection) recovery', () => {
+  /** One live bot object, so a `/botconfig` flip mid-test is visible to the
+   *  already-attached coordinator exactly as in production. */
+  async function boot(botOverrides: Record<string, unknown> = {}) {
+    const bot = defaultBot({ codexTransientRecovery: true, ...botOverrides });
+    vi.mocked(getBot).mockImplementation(() => bot);
+    vi.useFakeTimers();
+    const sessionReply = vi.fn(async () => 'om_card');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    forkWorker(ds, 'original task', 'om_gateway');
+    const worker = forkMock.mock.results.at(-1)!.value;
+    worker.emit('message', { type: 'ready', port: 3456, token: 'token' });
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_gateway' });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_gateway' });
+    await vi.advanceTimersByTimeAsync(0);
+    vi.mocked(worker.send).mockImplementation((_message: any, callback?: (err?: Error | null) => void) => {
+      callback?.(null); return true;
+    });
+    worker.send.mockClear(); sessionReply.mockClear();
+    return { bot, ds, worker, sessionReply };
+  }
+  function continuations(worker: any) {
+    return vi.mocked(worker.send).mock.calls.map(call => call[0] as any)
+      .filter(message => message?.type === 'message' && message.turnId?.startsWith('bmx-recovery-'));
+  }
+  function fail(ds: DaemonSession, worker: any, turnId = 'om_gateway', errorCode = 'codex_upstream_error') {
+    worker.emit('message', { type: 'final_output', turnId, lastUuid: turnId, content: 'gateway diagnostic', turnFailed: true, turnFailureCode: errorCode });
+    worker.emit('message', { type: 'turn_terminal', sessionId: ds.session.sessionId, turnId, status: 'failed', errorCode });
+  }
+  function accept(worker: any, turnId: string) {
+    worker.emit('message', { type: 'turn_input_received', turnId });
+    worker.emit('message', { type: 'turn_input_committed', turnId });
+  }
+  /** Fail the original turn and every continuation until the ladder runs out. */
+  async function failUntilExhausted(ds: DaemonSession, worker: any, errorCode: string) {
+    fail(ds, worker, 'om_gateway', errorCode);
+    await vi.advanceTimersByTimeAsync(0);
+    for (let index = 0; index < 20; index++) {
+      if (ds.session.ordinaryTurnRecovery?.status !== 'backoff') break;
+      await vi.advanceTimersByTimeAsync(Math.max(0, ds.session.ordinaryTurnRecovery.nextAttemptAt! - Date.now()));
+      await vi.advanceTimersByTimeAsync(0);
+      const continued = continuations(worker)[index];
+      accept(worker, continued.turnId);
+      fail(ds, worker, continued.turnId, errorCode);
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    await vi.advanceTimersByTimeAsync(600_000);
+  }
+
+  it.each(['codex_upstream_error', 'codex_connection_failed'])(
+    'continues %s five times without an early card, then posts one generic failure card', async errorCode => {
+      const { ds, worker, sessionReply } = await boot();
+      await failUntilExhausted(ds, worker, errorCode);
+      const sent = continuations(worker);
+      expect(sent).toHaveLength(5);
+      expect(new Set(sent.map(message => message.turnId)).size).toBe(5);
+      expect(sent[0].content).toContain('checkpoint');
+      expect(ds.session.ordinaryTurnRecovery).toMatchObject({ status: 'exhausted', continuationsStarted: 5 });
+      // Six failed terminals, one card: nothing was posted while recovering.
+      expect(sessionReply).toHaveBeenCalledOnce();
+      expect(sessionReply.mock.calls[0][1]).toContain('recovery-failed');
+      expect(ds.agentAttention?.reason).not.toMatch(/切换模型|change models/);
+    },
+  );
+
+  it('waits longer between later attempts', async () => {
+    const { ds, worker } = await boot();
+    fail(ds, worker);
+    await vi.advanceTimersByTimeAsync(0);
+    const delays: number[] = [];
+    for (let index = 0; index < 5; index++) {
+      const state = ds.session.ordinaryTurnRecovery!;
+      expect(state.status).toBe('backoff');
+      delays.push(state.nextAttemptAt! - Date.now());
+      await vi.advanceTimersByTimeAsync(state.nextAttemptAt! - Date.now());
+      await vi.advanceTimersByTimeAsync(0);
+      const continued = continuations(worker)[index];
+      accept(worker, continued.turnId);
+      fail(ds, worker, continued.turnId);
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    for (let index = 1; index < delays.length; index++) expect(delays[index]).toBeGreaterThan(delays[index - 1]);
+  });
+
+  it('a 503 that recovers on a continuation settles without any failure card', async () => {
+    const { ds, worker, sessionReply } = await boot();
+    fail(ds, worker);
+    await vi.advanceTimersByTimeAsync(15_000);
+    const [continued] = continuations(worker);
+    accept(worker, continued.turnId);
+    worker.emit('message', { type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: continued.turnId, status: 'completed' });
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(continuations(worker)).toHaveLength(1);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('completed');
+    expect(sessionReply).not.toHaveBeenCalled();
+  });
+
+  it('with only capacity recovery on, a 503 keeps its immediate failure card', async () => {
+    const { ds, worker, sessionReply } = await boot({ codexTransientRecovery: undefined, codexCapacityRecovery: true });
+    fail(ds, worker);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(sessionReply).toHaveBeenCalledOnce();
+  });
+
+  it('with only transient recovery on, a capacity refusal keeps its immediate failure card', async () => {
+    const { ds, worker, sessionReply } = await boot();
+    fail(ds, worker, 'om_gateway', 'codex_capacity_exceeded');
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(sessionReply).toHaveBeenCalledOnce();
+  });
+
+  it('turning the switch on applies from the next turn without restarting the session', async () => {
+    const { bot, ds, worker, sessionReply } = await boot({ codexTransientRecovery: undefined, codexCapacityRecovery: true });
+    bot.config.codexTransientRecovery = true;
+    expect(sendWorkerInput(ds, 'next task', 'om_next')).toBe(true);
+    accept(worker, 'om_next');
+    await vi.advanceTimersByTimeAsync(0);
+    fail(ds, worker, 'om_next');
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(continuations(worker)).toHaveLength(1);
+    expect(sessionReply).not.toHaveBeenCalled();
+  });
+
+  it('turning the switch on between the two IPCs of a failure keeps that failure on its card', async () => {
+    const { bot, ds, worker, sessionReply } = await boot({ codexTransientRecovery: undefined, codexCapacityRecovery: true });
+    diagnostic(worker, 'om_gateway', 'codex_upstream_error');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).toHaveBeenCalledOnce();
+    bot.config.codexTransientRecovery = true;
+    terminal(ds, worker, 'om_gateway', 'codex_upstream_error');
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(sessionReply).toHaveBeenCalledOnce();
+  });
+
+  it('turning the switch off during a wait stops at the due time with exactly one notice', async () => {
+    const { bot, ds, worker, sessionReply } = await boot({ codexCapacityRecovery: true });
+    fail(ds, worker);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('backoff');
+    bot.config.codexTransientRecovery = false;
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(ds.session.ordinaryTurnRecovery).toMatchObject({ status: 'attention_required', lastErrorCode: 'recovery_disabled' });
+    expect(sessionReply).toHaveBeenCalledOnce();
+    expect(ds.agentAttention?.reason).not.toMatch(/容量|capacity/i);
+  });
+
+  it('new user input during the wait cancels recovery', async () => {
+    const { ds, worker } = await boot();
+    fail(ds, worker);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(sendWorkerInput(ds, 'new task', 'om_new')).toBe(true);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(continuations(worker)).toHaveLength(0);
+  });
+
+  // A failure arrives as two IPCs (diagnostic final_output and turn_terminal)
+  // in either order; a switch flipped between them must still yield one card.
+  function diagnostic(worker: any, turnId: string, errorCode: string) {
+    worker.emit('message', { type: 'final_output', turnId, lastUuid: turnId, content: 'gateway diagnostic', turnFailed: true, turnFailureCode: errorCode });
+  }
+  function terminal(ds: DaemonSession, worker: any, turnId: string, errorCode: string) {
+    worker.emit('message', { type: 'turn_terminal', sessionId: ds.session.sessionId, turnId, status: 'failed', errorCode });
+  }
+  const CAPACITY_TEXT = /容量|capacity/i;
+
+  it.each([
+    ['both switches on', { codexCapacityRecovery: true }],
+    ['transient only', {}],
+  ])('diagnostic first, switch off, terminal: exactly one card (%s)', async (_label, overrides) => {
+    const { bot, ds, worker, sessionReply } = await boot(overrides);
+    diagnostic(worker, 'om_gateway', 'codex_upstream_error');
+    await vi.advanceTimersByTimeAsync(0);
+    bot.config.codexTransientRecovery = false;
+    terminal(ds, worker, 'om_gateway', 'codex_upstream_error');
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(sessionReply).toHaveBeenCalledOnce();
+    expect(ds.agentAttention?.reason).not.toMatch(CAPACITY_TEXT);
+  });
+
+  it.each([
+    ['both switches on', { codexCapacityRecovery: true }],
+    ['transient only', {}],
+  ])('terminal first, switch off during the wait, late diagnostic: exactly one card (%s)', async (_label, overrides) => {
+    const { bot, ds, worker, sessionReply } = await boot(overrides);
+    terminal(ds, worker, 'om_gateway', 'codex_upstream_error');
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('backoff');
+    bot.config.codexTransientRecovery = false;
+    diagnostic(worker, 'om_gateway', 'codex_upstream_error');
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(sessionReply).toHaveBeenCalledOnce();
+    expect(ds.agentAttention?.reason).not.toMatch(CAPACITY_TEXT);
+  });
+
+  it('capacity-only opt-out between the two IPCs keeps the capacity wording', async () => {
+    const { bot, ds, worker, sessionReply } = await boot({ codexTransientRecovery: undefined, codexCapacityRecovery: true });
+    diagnostic(worker, 'om_gateway', 'codex_capacity_exceeded');
+    await vi.advanceTimersByTimeAsync(0);
+    bot.config.codexCapacityRecovery = false;
+    terminal(ds, worker, 'om_gateway', 'codex_capacity_exceeded');
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(sessionReply).toHaveBeenCalledOnce();
+    expect(ds.agentAttention?.reason).toMatch(CAPACITY_TEXT);
+  });
+
+  it('a later turn after turning the switch off gets the ordinary 503 card again', async () => {
+    const { bot, ds, worker, sessionReply } = await boot({ codexCapacityRecovery: true });
+    bot.config.codexTransientRecovery = false;
+    expect(sendWorkerInput(ds, 'next task', 'om_next')).toBe(true);
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_next' });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_next' });
+    await vi.advanceTimersByTimeAsync(0);
+    sessionReply.mockClear();
+    fail(ds, worker, 'om_next');
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(sessionReply).toHaveBeenCalledOnce();
+    // The turn's own diagnostic as an ordinary reply, not a recovery notice.
+    expect(sessionReply.mock.calls[0][1]).toContain('gateway diagnostic');
+    expect(ds.agentAttention?.reason ?? '').not.toMatch(/自动续跑|continuation/i);
+  });
+
+  it.each(['codex_auth_failed', 'codex_rate_limited', 'codex_invalid_request', 'codex_payload_too_large'])(
+    'never continues %s', async errorCode => {
+      const { ds, worker, sessionReply } = await boot({ codexCapacityRecovery: true });
+      fail(ds, worker, 'om_gateway', errorCode);
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(continuations(worker)).toHaveLength(0);
+      expect(sessionReply).toHaveBeenCalledOnce();
+    },
+  );
+});
+
 it('an admitted Codex successor fences old recovery even when saving its new state fails', async () => {
   vi.mocked(getBot).mockImplementation(() => defaultBot({ codexCapacityRecovery: true }));
   vi.useFakeTimers();
@@ -13017,6 +14089,51 @@ describe('folded-turn reply relay', () => {
   const reply = (turnId: string, answer: string, source: 'text' | 'thinking' = 'text', replyUuid = `${turnId}-a1`) =>
     ({ type: 'absorbed_reply', turnId, answer, replyUuid, source });
   const settle = () => new Promise(resolveTick => setTimeout(resolveTick, 20));
+
+  it('delivers Antigravity background text without followUpReply and retries through a superseded terminal', async () => {
+    vi.useFakeTimers();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', followUpReply: false }));
+    const sessionReply = vi.fn(async (..._args: unknown[]) => 'om_reply')
+      .mockRejectedValueOnce(new Error('lark transient failure'));
+    const { ds, worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+    worker.emit('message', { ...reply('om_bg', 'Completed report'), progress: true, backgroundProgress: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(ds.finalOutputDeliveriesInFlight?.size).toBe(1);
+    worker.emit('message', { type: 'turn_terminal', turnId: 'om_bg', status: 'ambiguous', terminalErrorCode: 'antigravity_turn_superseded' });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(sessionReply).toHaveBeenCalledTimes(2);
+    expect(sessionReply.mock.calls.map(call => (call[5] as { uuid: string }).uuid)[1])
+      .toBe((sessionReply.mock.calls[0][5] as { uuid: string }).uuid);
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'absorbed_reply_delivered', turnId: 'om_bg' }));
+  });
+
+  it('delivers the entire long background report as a file and acknowledges only after the file succeeds', async () => {
+    vi.useFakeTimers();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', followUpReply: false }));
+    const prepare = vi.spyOn(replyFile, 'prepareReplyFile').mockImplementation(async source => ({
+      sourceDigest: 'source', policy: 'test', bytes: Buffer.from(source), digest: 'digest',
+    }));
+    try {
+      const sessionReply = vi.fn(async (...args: unknown[]) => {
+        if (args[2] === 'file' && !fileFailed) { fileFailed = true; throw new Error('temporary file send failure'); }
+        return 'om_reply';
+      });
+      let fileFailed = false;
+      const { worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+      const report = `${'完整报告😀'.repeat(2000)}TAIL_OF_FULL_REPORT`;
+      worker.emit('message', { ...reply('om_long_bg', report), progress: true, backgroundProgress: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(worker.send.mock.calls.some(call => call[0]?.type === 'absorbed_reply_delivered')).toBe(false);
+      expect(vi.mocked(uploadFile).mock.calls.at(-1)?.[1].bytes.toString()).toBe(report);
+      await vi.advanceTimersByTimeAsync(5000);
+      const files = sessionReply.mock.calls.filter(call => call[2] === 'file');
+      expect(files).toHaveLength(2);
+      expect(files.map(call => call[4])).toEqual(['om_long_bg', 'om_long_bg']);
+      expect((files[0][5] as { uuid: string }).uuid).toBe((files[1][5] as { uuid: string }).uuid);
+      expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'absorbed_reply_delivered', turnId: 'om_long_bg' }));
+    } finally { prepare.mockRestore(); }
+  });
 
   it('replies under the folded message, capping a long answer', async () => {
     const { sessionReply, worker } = forkWithReply(adopted);
@@ -13536,4 +14653,205 @@ describe('quota fallback chain step launch', () => {
     expect(String(refused ?? '')).toMatch(/bot env/);
     expect(init).toBeUndefined();
   });
+});
+
+describe('shared resume-import replacement generation', () => {
+  afterEach(() => resetDeviceIsolationActivationForTest());
+
+  function importDs(target = 'native-a') {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', wrapperCli: undefined }));
+    const ds = makeDs();
+    ds.session.cliId = 'antigravity';
+    ds.session.cliSessionId = target;
+    ds.session.pendingSharedResumeImport = target;
+    ds.session.pendingSharedResumeImportGeneration = undefined;
+    ds.hasHistory = true;
+    return ds;
+  }
+
+  async function spawnImportWorker(ds: DaemonSession, resume = true) {
+    expect(forkWorker(ds, '', resume)).toBe(true);
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalled());
+    const worker = forkMock.mock.results.at(-1)!.value;
+    const init = vi.mocked(worker.send).mock.calls.map((call: any[]) => call[0]).find((m: any) => m?.type === 'init');
+    return { worker, init };
+  }
+
+  it('binds exact resume and clears superseded import intents', async () => {
+    const exact = importDs();
+    const exactSpawn = await spawnImportWorker(exact);
+    expect(exactSpawn.init).toMatchObject({
+      cliId: 'antigravity', cliSessionId: 'native-a', resume: true, allowSharedResumeImport: true,
+    });
+    expect(exact.session.pendingSharedResumeImportGeneration).toBe(exact.workerGeneration);
+
+    vi.mocked(forkMock).mockClear();
+    const mismatch = importDs('native-other');
+    mismatch.session.cliSessionId = 'native-a';
+    const mismatchSpawn = await spawnImportWorker(mismatch);
+    expect(mismatchSpawn.init.cliSessionId).toBe('native-a');
+    expect(mismatchSpawn.init.allowSharedResumeImport).toBeUndefined();
+    expect(mismatch.session.pendingSharedResumeImport).toBeUndefined();
+    expect(mismatch.session.pendingSharedResumeImportGeneration).toBeUndefined();
+
+    vi.mocked(forkMock).mockClear();
+    const fresh = importDs();
+    const freshSpawn = await spawnImportWorker(fresh, false);
+    expect(freshSpawn.init.resume).toBe(false);
+    expect(freshSpawn.init.allowSharedResumeImport).toBeUndefined();
+    expect(fresh.session.pendingSharedResumeImport).toBeUndefined();
+    expect(fresh.session.pendingSharedResumeImportGeneration).toBeUndefined();
+  });
+
+  it('keeps an unbound intent retryable when its generation write fails', async () => {
+    const ds = importDs();
+    vi.mocked(sessionStore.updateSession).mockImplementation((session: any) => {
+      if (session.pendingSharedResumeImportGeneration !== undefined) throw new Error('binding disk full');
+    });
+
+    expect(() => forkWorker(ds, '', true)).toThrow('binding disk full');
+    expect(forkMock).not.toHaveBeenCalled();
+    expect(ds.session.pendingSharedResumeImport).toBe('native-a');
+    expect(ds.session.pendingSharedResumeImportGeneration).toBeUndefined();
+
+    vi.mocked(sessionStore.updateSession).mockImplementation(() => undefined);
+    const retry = await spawnImportWorker(ds);
+    expect(retry.init).toMatchObject({ cliSessionId: 'native-a', allowSharedResumeImport: true });
+    expect(ds.session.pendingSharedResumeImportGeneration).toBe(ds.workerGeneration);
+  });
+
+  it('imports B instead of carrying a contradictory pending native fork', async () => {
+    const ds = importDs('native-b');
+    ds.session.pendingForkSession = true;
+    ds.session.forkedFrom = 'parent-botmux-session';
+    setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+    const spawned = await spawnImportWorker(ds);
+    expect(spawned.init).toMatchObject({
+      cliSessionId: 'native-b', allowSharedResumeImport: true, forkSession: false,
+    });
+    expect(spawned.init.forkSourceSessionId).toBeUndefined();
+    expect(ds.session.pendingForkSession).toBeUndefined();
+
+    spawned.worker.emit('message', { type: 'cli_session_id', cliSessionId: 'native-b' });
+    await vi.waitFor(() => expect(ds.session.pendingSharedResumeImport).toBeUndefined());
+    expect(ds.session.cliSessionId).toBe('native-b');
+    expect(ds.session.pendingForkSession).toBeUndefined();
+  });
+
+  it('rejects fork-minted C before ready, then accepts its duplicate after the import ready', async () => {
+    const ds = importDs('native-b');
+    ds.session.pendingForkSession = true;
+    ds.session.forkedFrom = 'parent-botmux-session';
+    setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+    const spawned = await spawnImportWorker(ds);
+    expect(spawned.init).toMatchObject({ forkSession: false, allowSharedResumeImport: true });
+    expect(ds.session.pendingForkSession).toBeUndefined();
+
+    spawned.worker.emit('message', { type: 'cli_session_id', cliSessionId: 'native-c' });
+    await Promise.resolve();
+    expect(ds.session.cliSessionId).toBe('native-b');
+    expect(ds.session.pendingSharedResumeImport).toBe('native-b');
+
+    spawned.worker.emit('message', { type: 'ready', port: 0, token: 'import-ready' });
+    await vi.waitFor(() => expect(ds.session.pendingSharedResumeImport).toBeUndefined());
+    spawned.worker.emit('message', { type: 'cli_session_id', cliSessionId: 'native-c' });
+    await vi.waitFor(() => expect(ds.session.cliSessionId).toBe('native-c'));
+    expect(ds.session.pendingForkSession).toBeUndefined();
+  });
+
+  it.each([false, true])('adopt supersedes a pending import and accepts C (restored=%s)', async restored => {
+    const ds = importDs('native-b');
+    setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+    await spawnImportWorker(ds);
+    expect(ds.session.pendingSharedResumeImportGeneration).toBe(ds.workerGeneration);
+    ds.adoptedFrom = {
+      source: 'tmux', tmuxTarget: 'adopt-c:0.0', originalCliPid: 23456,
+      cliId: 'antigravity', cwd: REPO, sessionId: 'native-b',
+    } as any;
+
+    expect(forkAdoptWorker(ds, { restoredFromMetadata: restored })).toBe('accepted');
+    expect(ds.session.pendingSharedResumeImport).toBeUndefined();
+    expect(ds.session.pendingSharedResumeImportGeneration).toBeUndefined();
+
+    const adoptedWorker = forkMock.mock.results.at(-1)!.value;
+    adoptedWorker.emit('message', { type: 'cli_session_id', cliSessionId: 'native-c' });
+    await vi.waitFor(() => expect(ds.session.cliSessionId).toBe('native-c'));
+    expect(ds.adoptedFrom?.sessionId).toBe('native-c');
+  });
+
+  it('keeps ready consumption retryable when its receipt write fails', async () => {
+    const ds = importDs();
+    setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+    const spawned = await spawnImportWorker(ds);
+    let fail = true;
+    vi.mocked(sessionStore.updateSession).mockImplementation(() => {
+      if (fail) {
+        fail = false;
+        throw new Error('ready receipt disk full');
+      }
+    });
+
+    spawned.worker.emit('message', { type: 'ready', port: 0, token: 'first-ready' });
+    await vi.waitFor(() => expect(sessionStore.updateSession).toHaveBeenCalled());
+    expect(ds.session.pendingSharedResumeImport).toBe('native-a');
+    expect(ds.session.pendingSharedResumeImportGeneration).toBe(ds.workerGeneration);
+    expect(ds.initConfig.allowSharedResumeImport).toBe(true);
+
+    spawned.worker.emit('message', { type: 'ready', port: 0, token: 'retry-ready' });
+    await vi.waitFor(() => expect(ds.session.pendingSharedResumeImport).toBeUndefined());
+    expect(ds.session.pendingSharedResumeImportGeneration).toBeUndefined();
+    expect(ds.initConfig.allowSharedResumeImport).toBe(false);
+  });
+
+  it.each(['ready', 'cli_session_id'] as const)(
+    'keeps B authoritative across a deferred A→B replacement and late A %s', async receipt => {
+      const ds = importDs('native-a');
+      setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+      const first = await spawnImportWorker(ds);
+      const generationA = ds.workerGeneration!;
+      expect(first.init).toMatchObject({ cliSessionId: 'native-a', allowSharedResumeImport: true });
+      expect(ds.session.pendingSharedResumeImportGeneration).toBe(generationA);
+
+      const acquired = acquireDeviceIsolationFreeze({
+        nonce: 'r'.repeat(32), inventoryGeneration: `shared-import-${receipt}`, leaseMs: 30_000,
+      });
+      expect(acquired.ok).toBe(true);
+      if (!acquired.ok) return;
+      try {
+        // The second explicit import is persisted before forkWorker defers its
+        // replacement, exactly as startResumeImportSession does.
+        ds.session.cliSessionId = 'native-b';
+        ds.session.pendingSharedResumeImport = 'native-b';
+        ds.session.pendingSharedResumeImportGeneration = undefined;
+        expect(forkWorker(ds, '', true)).toBe(true);
+        expect(forkMock).toHaveBeenCalledTimes(1);
+
+        first.worker.emit('message', receipt === 'ready'
+          ? { type: 'ready', port: 0, token: 'old-ready' }
+          : { type: 'cli_session_id', cliSessionId: 'native-a' });
+        await Promise.resolve();
+        expect(ds.session.pendingSharedResumeImport).toBe('native-b');
+        expect(ds.session.pendingSharedResumeImportGeneration).toBeUndefined();
+        expect(ds.session.cliSessionId).toBe('native-b');
+
+        releaseDeviceIsolationFreeze({ nonce: 'r'.repeat(32), leaseId: acquired.lease.leaseId });
+        await vi.waitFor(() => expect(forkMock).toHaveBeenCalledTimes(2));
+        const replacement = forkMock.mock.results.at(-1)!.value;
+        const init = vi.mocked(replacement.send).mock.calls.map((call: any[]) => call[0]).find((m: any) => m?.type === 'init');
+        expect(init).toMatchObject({ cliSessionId: 'native-b', resume: true, allowSharedResumeImport: true });
+        expect(ds.workerGeneration).toBeGreaterThan(generationA);
+        expect(ds.session.pendingSharedResumeImportGeneration).toBe(ds.workerGeneration);
+
+        replacement.emit('message', receipt === 'ready'
+          ? { type: 'ready', port: 0, token: 'replacement-ready' }
+          : { type: 'cli_session_id', cliSessionId: 'native-b' });
+        await vi.waitFor(() => expect(ds.session.pendingSharedResumeImport).toBeUndefined());
+        expect(ds.session.pendingSharedResumeImportGeneration).toBeUndefined();
+        expect(ds.session.cliSessionId).toBe('native-b');
+        expect(ds.initConfig.allowSharedResumeImport).toBe(false);
+      } finally {
+        releaseDeviceIsolationFreeze({ nonce: 'r'.repeat(32), leaseId: acquired.lease.leaseId });
+      }
+    },
+  );
 });

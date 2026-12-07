@@ -2,6 +2,7 @@ import type { DaemonSession } from './types.js';
 import type { ScheduledTask } from '../types.js';
 import { logger } from '../utils/logger.js';
 import * as sessionStore from '../services/session-store.js';
+import { authorizationContinuationHolds } from './external-authorization-lifecycle.js';
 
 /** Worker → daemon terminal error code: a hidden schedule run's CLI never
  *  recorded the prompt it was started with, so the run never executed (#1607). */
@@ -388,6 +389,9 @@ export async function settleDeferredScheduleRun(
   }
   const rootMessageId = deps.reconcile(ds);
   if (rootMessageId) return { action: 'materialized', rootMessageId };
+  // Reconciliation/materialization wins. Only an otherwise unmaterialized run
+  // is retained while its authorized continuation still needs this session.
+  if (authorizationContinuationHolds(ds)) return { action: 'ignored' };
   const result = await deps.closeSession(ds.session.sessionId);
   if (!result.ok) {
     return { action: 'close_refused', ...(result.error ? { error: result.error } : {}) };

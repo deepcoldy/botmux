@@ -90,6 +90,60 @@ describe('deliverAuthLink', () => {
   });
 });
 
+describe('deliverAuthLink: person outside the bot availability (230013)', () => {
+  const refused = () => Object.assign(new Error('Failed to send: Bot has NO availability to this user. (code: 230013)'), { code: 230013 });
+
+  it('the platform bot DMs the same message; the group only hears that', async () => {
+    const h = harness(async () => { throw refused(); });
+    const relayViaPlatform = vi.fn(async () => 'sent' as const);
+    const notifyAdmins = vi.fn(async () => true);
+    const sendEphemeral = vi.fn(async () => undefined);
+    expect(await deliverAuthLink({
+      privateChat: false, openId: 'ou_a', text: LINK, ...h, locale: 'zh', sendEphemeral,
+      outOfRange: () => ({ botName: '语音bot', relayViaPlatform, notifyAdmins }),
+    })).toBe('platform_dm');
+    expect(relayViaPlatform).toHaveBeenCalledWith(LINK);
+    expect(sendEphemeral).not.toHaveBeenCalled();
+    expect(notifyAdmins).not.toHaveBeenCalled();
+    expect(h.inPlace).toEqual([t('auth_link.sent_by_platform', undefined, 'zh')]);
+  });
+
+  it('nothing reaches the person: the group is told they are outside the bot range and the admins are asked', async () => {
+    const h = harness(async () => { throw refused(); });
+    const notifyAdmins = vi.fn(async () => true);
+    expect(await deliverAuthLink({
+      privateChat: false, openId: 'ou_a', text: LINK, ...h, locale: 'zh',
+      sendEphemeral: async () => { throw new Error('18053'); },
+      outOfRange: () => ({ botName: '语音bot', relayViaPlatform: async () => 'undeliverable', notifyAdmins }),
+    })).toBe('out_of_range');
+    expect(notifyAdmins).toHaveBeenCalledTimes(1);
+    expect(h.inPlace).toEqual([t('auth_link.out_of_range_admins_told', { bot: '语音bot' }, 'zh')]);
+    expect(h.inPlace.join('')).not.toContain(LINK);
+  });
+
+  it('unbound host and no admin reached: the group is told to contact the admin', async () => {
+    const h = harness(async () => { throw refused(); });
+    expect(await deliverAuthLink({
+      privateChat: false, openId: 'ou_a', text: LINK, ...h, locale: 'zh',
+      outOfRange: () => ({ botName: '语音bot', notifyAdmins: async () => false }),
+    })).toBe('out_of_range');
+    expect(h.inPlace).toEqual([t('auth_link.out_of_range', { bot: '语音bot' }, 'zh')]);
+  });
+
+  it('other DM failures keep the existing path: no relay, no admin notice', async () => {
+    const h = harness(async () => { throw Object.assign(new Error('frequency limited (code: 99991400)'), { code: 99991400 }); });
+    const relayViaPlatform = vi.fn(async () => 'sent' as const);
+    const notifyAdmins = vi.fn(async () => true);
+    expect(await deliverAuthLink({
+      privateChat: false, openId: 'ou_a', text: LINK, ...h, locale: 'zh', privateCommand: '/login meego',
+      outOfRange: () => ({ botName: '语音bot', relayViaPlatform, notifyAdmins }),
+    })).toBe('dm_failed');
+    expect(relayViaPlatform).not.toHaveBeenCalled();
+    expect(notifyAdmins).not.toHaveBeenCalled();
+    expect(h.inPlace).toEqual([t('auth_link.dm_failed', { command: '/login meego' }, 'zh')]);
+  });
+});
+
 describe('directOrEphemeral', () => {
   it('sends a direct message when it can be delivered', async () => {
     const direct = vi.fn(async () => 'om_dm');

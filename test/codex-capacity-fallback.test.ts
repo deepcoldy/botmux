@@ -11,6 +11,7 @@ import {
   setCardDispatcher,
 } from '../src/core/ask-broker.js';
 import type { AskResult, CreateAskInput } from '../src/core/ask-types.js';
+import { tryWithBotTurnMutation, withBotTurnAdmission } from '../src/core/bot-turn-mutation-gate.js';
 import { recordFailedTurnTerminal } from '../src/core/failed-turn-recovery.js';
 import {
   buildCodexCapacityFallbackPrompt,
@@ -693,6 +694,51 @@ describe('handleCodexCapacityRetry', () => {
     expect(ds.codexCapacityFallback).toBeUndefined();
     expect(reply).not.toHaveBeenCalled();
   });
+
+  it.each(['killWorker', 'worker_exit'])(
+    'clears an externally retired source on %s while the downgrade waits for admission to drain',
+    async reason => {
+      const ds = makeDs();
+      const oldWorker = ds.worker;
+      const mutationRequested = vi.fn();
+      const mutationEntered = vi.fn();
+      let releaseAdmission!: () => void;
+      const admissionHeld = new Promise<void>(resolve => { releaseAdmission = resolve; });
+      const admission = withBotTurnAdmission(APP, () => admissionHeld);
+      const harness = makeDeps(ds, {
+        withBotTurnMutation: (appId, timeoutMs, action) => {
+          const queued = tryWithBotTurnMutation(appId, timeoutMs, () => {
+            mutationEntered();
+            return action();
+          });
+          mutationRequested();
+          return queued;
+        },
+      });
+      const { trigger, reply } = makeTrigger(ds);
+
+      try {
+        expect(handleCodexCapacityRetry(ds, trigger, harness.deps)).toBe(true);
+        await vi.waitFor(() => expect(mutationRequested).toHaveBeenCalledOnce());
+        expect(mutationEntered).not.toHaveBeenCalled();
+        expect(ds.codexCapacityFallback?.switching).toBe(true);
+        settleCodexCapacityFallback(ds, reason, undefined, { invalidateAsk: harness.deps.invalidateAsk });
+        if (reason === 'killWorker') oldWorker.killed = true;
+        else oldWorker.exitCode = 0;
+        ds.worker = null;
+      } finally {
+        releaseAdmission();
+        await admission;
+      }
+      await vi.waitFor(() => expect(mutationEntered).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(ds.codexCapacityFallback).toBeUndefined());
+      expect(harness.updatedSessions).toHaveLength(0);
+      expect(harness.killed).toHaveLength(0);
+      expect(harness.destroyedPanes).toHaveLength(0);
+      expect(harness.forkedCalls).toHaveLength(0);
+      expect(reply).not.toHaveBeenCalled();
+    },
+  );
 
   it('does not mistake the switch-owned kill and new generation for external terminal cancellation', async () => {
     const ds = makeDs();

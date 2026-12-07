@@ -731,7 +731,7 @@ export class DecisionBoardStore {
     const r = this.stmt(`INSERT INTO board_events (app_id, seq, at, actor, actor_ref, kind, text, file_ids_json, batch_id, ask_key, dedupe_key, hint_key)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(appId, seq, at, actor, actorRef ?? null, kind, text,
       fileIds.length ? JSON.stringify(fileIds) : null, batchId ?? null, askKey ?? null, dedupeKey ?? null, hintKey ?? null);
-    if (actor === 'steward') {
+    if (actor === 'steward' && kind !== 'receipt') {
       this.stmt('UPDATE board_items SET steward_event_at = ? WHERE app_id = ? AND seq = ?').run(at, appId, seq);
     }
     return Number(r.lastInsertRowid);
@@ -1168,6 +1168,23 @@ export class DecisionBoardStore {
     });
   }
 
+  /** Owner marks an unfinished task done from the task board, without creating a batch. */
+  finishTaskFromCard(appId: string, seq: number, actorRef: string, now = Date.now(), locale: Locale = 'zh'): boolean {
+    return this.tx(() => {
+      const row = this.itemRow(appId, seq);
+      if (!row) return false;
+      const item = rowToItem(row);
+      if (isEndedState(item.state)) return false;
+      this.dismissCurrentHint(appId, seq, row);
+      this.stmt(`UPDATE board_items SET state = 'done', state_at = ?, updated_at = ?, waiting_on = NULL, rev = rev + 1
+        WHERE app_id = ? AND seq = ?`).run(now, now, appId, seq);
+      this.insertEvent(appId, seq, now, 'owner', actorRef, 'state', '在看板卡片上标记完成');
+      if (item.parentSeq !== undefined) this.refreshWrapUpHint(appId, item.parentSeq);
+      this.archiveStaleDrafts(appId, { seq, locale, now, before: item });
+      return true;
+    });
+  }
+
   /** Owner closes an item that no longer needs a decision. No batch/decision/outbox is created. */
   closeInChat(appId: string, seq: number, baseRev: number, actorRef: string, now = Date.now(), locale: Locale = 'zh') {
     return this.tx(() => {
@@ -1198,15 +1215,21 @@ export class DecisionBoardStore {
    * 管家追加一条历史；handled=true 时把这一项【最早一个未执行批次】里的决定标为已执行
    * （时间线上这条历史就是对那条决定的回复）。只标最早批次：同一事项连提多个批次时，
    * 管家按 pending 的批次顺序逐项处理，一条 --handled 不能把后面批次的决定连带标掉。
+   * receipt=true 只记录上报回执，保留原进展和巡检状态。
    */
-  appendHistory(appId: string, seq: number, text: string, opts: { handled?: boolean; actorRef?: string; fileIds?: string[] } = {},
+  appendHistory(appId: string, seq: number, text: string,
+    opts: { handled?: boolean; receipt?: boolean; actorRef?: string; fileIds?: string[] } = {},
     now = Date.now()): { eventId: number; handled: number } {
     checkLen('历史', text, BOARD_LIMITS.note);
     if (!text.trim()) throw new BoardError('text_required', '历史内容不能为空');
+    if (opts.receipt && opts.handled) throw new BoardError('invalid_receipt', '--handled 与 --receipt 不能同时使用');
     return this.tx(() => {
       if (!this.itemRow(appId, seq)) throw new BoardError('item_not_found', `没有 #${seq}`);
-      const eventId = this.insertEvent(appId, seq, now, 'steward', opts.actorRef, opts.handled ? 'reply' : 'note',
-        text.trim(), opts.fileIds ?? []);
+      if (opts.receipt) {
+        const eventId = this.insertEvent(appId, seq, now, 'steward', opts.actorRef, 'receipt', text.trim(), opts.fileIds ?? []);
+        return { eventId, handled: 0 };
+      }
+      const eventId = this.insertEvent(appId, seq, now, 'steward', opts.actorRef, opts.handled ? 'reply' : 'note', text.trim(), opts.fileIds ?? []);
       let handled = 0;
       if (opts.handled) {
         handled = Number(this.stmt(`UPDATE board_decisions SET handled_at = ?
@@ -1491,10 +1514,10 @@ export class DecisionBoardStore {
 
   /**
    * 每项最近一条「有人动过」的历史时间：管家和 owner 写的都算，系统自动记的（巡检提示、覆盖说明）和收进历史的
-   * 草稿不算——它们不是进展。
+   * 草稿和上报回执不算进展。
    */
   lastActivityTimes(appId: string): Map<number, number> {
-    const rows = this.stmt(`SELECT seq, MAX(at) AS at FROM board_events WHERE app_id = ? AND actor != 'system' AND kind != 'draft' GROUP BY seq`)
+    const rows = this.stmt(`SELECT seq, MAX(at) AS at FROM board_events WHERE app_id = ? AND actor != 'system' AND kind NOT IN ('draft', 'receipt') GROUP BY seq`)
       .all(appId) as Array<{ seq: number; at: number }>;
     return new Map(rows.map(r => [r.seq, r.at]));
   }

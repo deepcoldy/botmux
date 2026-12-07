@@ -44,6 +44,8 @@ import { InputDeliveryEvidenceTracker } from '../src/services/input-delivery-evi
 import { LocalPassthroughTurnTracker } from '../src/core/local-passthrough-turn.js';
 import { isStructuredBridgeLifecycleBlockingCli } from '../src/services/structured-bridge-clis.js';
 import { PtyOutputGeneration } from '../src/utils/runtime-screen-status.js';
+import { IdleDetector } from '../src/utils/idle-detector.js';
+import type { CliAdapter } from '../src/adapters/cli/types.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { WrittenInputLedger } from '../src/services/prompt-submission-match.js';
 import { fingerprintPromptText } from '../src/services/prompt-context-store.js';
@@ -220,7 +222,7 @@ describe('Claude PTY readiness before native submit evidence', () => {
     const localTracker = new LocalPassthroughTurnTracker();
     const localTerminals: unknown[][] = [];
     const rawLocal = { type: 'raw_input', content: '/clear', turnId: 'om_local_clear' } as const;
-    const detector = { reset: vi.fn(), fireIdle: vi.fn(), feed: vi.fn(), programStatusHeldBusy: vi.fn(() => false) };
+    const detector = { reset: vi.fn(), fireIdle: vi.fn(), feed: vi.fn(), programStatusHeldBusy: vi.fn(() => false), releasePredecessorHold: vi.fn(), programStatusActive: vi.fn(() => true) };
     const release = vi.fn((_reason: string, exact: { turnId: string; dispatchAttempt?: number }) => authority.releaseExact(exact));
     const scope: Record<string, unknown> = {
       CLAUDE_PTY_START_GRACE_MS: graceMs,
@@ -283,7 +285,7 @@ describe('Claude PTY readiness before native submit evidence', () => {
     return {
       scope, turnId, authority, detector, output, release, queue,
       localTracker, localTerminals,
-      defer: loadWorkerFunction<() => boolean>('deferClaudePtyReadyWhileStarting', scope),
+      defer: loadWorkerFunction<(expectedWrite?: unknown) => boolean>('deferClaudePtyReadyWhileStarting', scope),
       supersede: scope.revokeDeferredClaudePtyAuthority as () => void,
       blocksQueuedInput: () => Boolean((scope.currentUnstartedDeferredClaudePtyReady as () => unknown)()),
       snapshotLocal: () => (scope.snapshotClaudePreStartForLocalPassthrough as (msg: unknown) => unknown)(rawLocal),
@@ -292,6 +294,16 @@ describe('Claude PTY readiness before native submit evidence', () => {
       rotateTranscript: () => (scope.beginNewBridgeTranscriptGeneration as () => void)(),
     };
   }
+
+  it('honors a native start already on disk when a changed done summary arrives without a working report', () => {
+    const h = harness();
+    const write = (h.scope.currentClaudePtyStartEvidence as () => unknown)();
+    expect(write).toBeDefined();
+    h.scope.bridgeIngest = () => h.queue.ingest([mkUser('accepted', 'ordinary prompt')]);
+    expect(h.defer(write)).toBe(false);
+    expect(h.queue.peek()[0]?.started).toBe(true);
+    expect(h.detector.reset).not.toHaveBeenCalled();
+  });
 
   it('re-drives a quiet dropped input at the original write deadline even after repeated idle edges', () => {
     const h = harness();
@@ -336,6 +348,65 @@ describe('Claude PTY readiness before native submit evidence', () => {
     vi.advanceTimersByTime(busyCapMs - graceMs);
     expect(h.authority.identity().turnId).toBeUndefined();
     expect(h.detector.fireIdle).not.toHaveBeenCalled();
+    // R4 P1-b: the cap terminal exit must release the detector's folded hold.
+    expect(h.detector.releasePredecessorHold).toHaveBeenCalledTimes(1);
+  });
+
+  function makeRealIdleDetector(): { detector: IdleDetector; idle: string[] } {
+    const cli: CliAdapter = {
+      id: 'test-claude', resolvedBin: '/usr/bin/test', buildArgs: () => [],
+      writeInput: async () => {}, readyPattern: /❯/, systemHints: [], altScreen: false,
+    };
+    const detector = new IdleDetector(cli);
+    const idle: string[] = [];
+    detector.onIdle((source) => idle.push(source));
+    return { detector, idle };
+  }
+
+  it('R4 P1-b: cap exit releases the real folded hold so a late child closure publishes', () => {
+    const h = harness();
+    const { detector: real, idle } = makeRealIdleDetector();
+    // Drive the production defer/recheck chain against the real detector.
+    h.scope.idleDetector = real;
+    const start = (h.scope.currentClaudePtyStartEvidence as () => unknown)();
+    expect(start).toBeDefined();
+    real.observeProgramStatus({ state: 'working' });
+    real.reset({ inputCycle: true });
+    real.noteClaudePtyWrite(() => h.defer(start));
+    real.observeProgramStatus({ state: 'working', id: 'agent/1' });
+    real.observeProgramStatus({ state: 'done', msg: 'A root' });
+    expect(idle).toEqual([]);
+    // First deadline: positive child busy re-arms the cap wait.
+    vi.advanceTimersByTime(graceMs);
+    expect(h.authority.identity().turnId).toBe(h.turnId);
+    // Cap deadline: timeout authority release + hold release; child still busy.
+    vi.advanceTimersByTime(busyCapMs - graceMs);
+    expect(h.authority.identity().turnId).toBeUndefined();
+    expect(idle).toEqual([]);
+    // The surviving child closes afterwards: the hold must no longer block it.
+    real.observeProgramStatus({ state: 'done', id: 'agent/1' });
+    expect(idle).toEqual(['program-status']);
+    real.dispose();
+  });
+
+  it('R4 P1-a: stale-output recheck exit takes over the real folded hold via fireIdle', () => {
+    const h = harness();
+    const { detector: real, idle } = makeRealIdleDetector();
+    h.scope.idleDetector = real;
+    const start = (h.scope.currentClaudePtyStartEvidence as () => unknown)();
+    real.observeProgramStatus({ state: 'working' });
+    real.reset({ inputCycle: true });
+    real.noteClaudePtyWrite(() => h.defer(start));
+    real.observeProgramStatus({ state: 'done', msg: 'A root' });
+    expect(idle).toEqual([]);
+    // PTY output repainted after the defer armed its generation snapshot.
+    h.output.observe();
+    vi.advanceTimersByTime(graceMs);
+    // The recheck releases timeout authority, feeds the new screen (a no-op
+    // for idle in OSC authority mode), and must still settle via fireIdle.
+    expect(h.authority.identity().turnId).toBeUndefined();
+    expect(idle).toEqual(['external']);
+    real.dispose();
   });
 
   it('revokes on confirmed local intervention before Claude reports the start, and cannot re-arm', () => {

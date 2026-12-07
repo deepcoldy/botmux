@@ -139,10 +139,26 @@ export interface V3AutoProvenance {
  *  dependants ran out. */
 export type V3CheckpointReleaseReason = 'wakeTurnEnded' | 'wakeNotDelivered' | 'wakeSessionEnded' | 'holdTimeout';
 
+/** Authenticated run origin, supplied by the owning daemon, never IPC payload. */
+export type V3WorkflowGateOrigin = {
+  turnId: string;
+  ownerOpenId: string;
+  larkAppId: string;
+  chatId: string;
+  /** Required for relay/scheduled turns. Direct daemon-authenticated IM commands
+   *  may omit it only when the frozen run binding also has no live session. */
+  sessionId?: string;
+} & ({ kind: 'scheduled'; taskId: string } | { kind: 'chat' });
+
+export type V3WorkflowGateApproval = V3WorkflowGateOrigin & {
+  policy: 'workflowAutoApproveHumanGates';
+};
+
 export type V3Event =
   | {
       type: 'runStarted';
       runId: string;
+      workflowGateApproval?: V3WorkflowGateApproval;
       /** Stamped by a runtime executing goal nodes through bot sessions. */
       nodeExecutor?: 'bot';
     }
@@ -392,6 +408,14 @@ export type V3Event =
       revisitTo?: string;
     }
   | {
+      /** Scheduling audit only, not executor-stop or quota-release proof. The
+       * immutable prepared attempt remains consumed after admission detaches. */
+      type: 'nodeCapacityAdmissionWithdrawn';
+      nodeId: string;
+      instanceId?: string;
+      attemptId: string;
+    }
+  | {
       type: 'nodeRetryRequested';
       nodeId: string;
       instanceId?: string;
@@ -453,6 +477,7 @@ export type V3Event =
       resolution: 'approved' | 'rejected';
       by: string;
       selected?: string;
+      automaticApproval?: V3WorkflowGateApproval;
       hostApproval?: { attemptId: string; approvalDigest: string; inputHash: string };
     }
   | {

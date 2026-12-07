@@ -23,6 +23,7 @@ export function botProfileCapabilities(kind: ProviderKind, context: ProfileConte
 export function botProfileTabs(caps: BotProfileCapabilities): BotProfileTab[] {
   return [
     ...(caps.agent || caps.workingDirectory || caps.role ? ['common' as const] : []),
+    ...(caps.provider === 'lark' && caps.workingDirectory ? ['oncall' as const] : []),
     ...(caps.sessions ? ['sessions' as const] : []),
     ...(caps.security ? ['security' as const] : []),
     ...(caps.cards ? ['cards' as const] : []),
@@ -39,6 +40,7 @@ export function botProfileSectionSupported(
   if (section.provider) return section.provider === caps.provider && caps.platformSections;
   if (section.id === 'agent') return caps.agent;
   if (section.id === 'working-dir') return caps.workingDirectory;
+  if (section.tab === 'oncall') return caps.provider === 'lark' && caps.workingDirectory;
   if (section.id === 'role') return caps.role;
   if (section.id === 'backend') return caps.backend;
   if (section.tab === 'sessions') return caps.sessions;
@@ -69,6 +71,11 @@ export const CARD_BEHAVIOR_FIELD_LABEL_KEYS: Readonly<Record<CardBehaviorField, 
   replyCardMode: ['botDefaults.replyCardMode'],
   disableStreamingCard: ['botDefaults.autoStreaming'],
   silentTurnReactions: ['botDefaults.silentTurnReactions'],
+  receivedReactionEmoji: ['botDefaults.receivedReactionEmoji'],
+  doneReactionEmoji: ['botDefaults.doneReactionEmoji'],
+  suppressResumeSuccessNotice: ['botDefaults.suppressResumeSuccessNotice'],
+  hideClosedCardWorkingDir: ['botDefaults.hideClosedCardWorkingDir'],
+  hideClosedCardResumeCommand: ['botDefaults.hideClosedCardResumeCommand'],
   goalStatusCard: ['botDefaults.goalStatusCard'],
   cotEnabled: ['botDefaults.cotEnabled', 'botDefaults.replyCardTools'],
   replyCardShowTools: ['botDefaults.replyCardShowTools'],
@@ -85,6 +92,7 @@ export const CARD_BEHAVIOR_FIELD_LABEL_KEYS: Readonly<Record<CardBehaviorField, 
   writableTerminalLinkInCard: ['botDefaults.writableLink'],
   replyCardActions: ['botDefaults.replyCardActions'],
   privateCard: ['botDefaults.privateCard'],
+  taskProgressInCard: ['botDefaults.taskProgressInCard', 'botDefaults.taskProgressMinSteps'],
 };
 
 const STREAMING_BUTTON_KEY_PREFIX = 'botDefaults.streamingButton.';
@@ -129,10 +137,10 @@ export function botProfileFieldSupported(
   if (section === 'working-dir' && !caps.workingDirectoryModes) {
     return [
       'botDefaults.groupWorkingDir', 'botDefaults.workingDirField',
-      ...(caps.worktree ? ['botDefaults.autoWorktree'] : []),
+      ...(caps.worktree ? ['botDefaults.autoWorktree', 'botDefaults.autoWorktreeNotify'] : []),
     ].includes(key);
   }
-  if (!caps.worktree && key === 'botDefaults.autoWorktree') return false;
+  if (!caps.worktree && (key === 'botDefaults.autoWorktree' || key === 'botDefaults.autoWorktreeNotify')) return false;
   return true;
 }
 
@@ -154,6 +162,7 @@ export function botProfileSectionProps(caps: BotProfileCapabilities) {
     },
     slashCommands: {
       supportsNative: botProfileFieldSupported(caps, 'slash-commands', 'botDefaults.nativeSlashTitle'),
+      supportsDisabledPassthrough: botProfileFieldSupported(caps, 'slash-commands', 'botDefaults.disabledPassthrough'),
       supportsTalkOnly: botProfileFieldSupported(caps, 'slash-commands', 'botDefaults.canTalkDaemon'),
       supportsBareRename: botProfileFieldSupported(caps, 'slash-commands', 'botDefaults.bareRenamePassthrough'),
     },

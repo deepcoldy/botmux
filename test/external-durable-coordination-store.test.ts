@@ -40,6 +40,9 @@ describe('external durable coordination provider', () => {
   it('handshakes and forwards coordination calls without a shell', async () => {
     const store = await ExternalDurableCoordinationStore.connect(providerCommand());
     expect(store.provider).toBe('fixture');
+    // Old providers do not advertise readStoreTime. Durable consumers must treat
+    // that as unsupported rather than inferring time from lease arithmetic.
+    expect(store.readStoreTime).toBeUndefined();
     const acquisition = await store.acquireSessionLease({
       sessionKey: 'session-a',
       ownerId: 'worker-a',
@@ -131,6 +134,7 @@ describe('external durable coordination provider', () => {
   });
 
   it.each([
+    ['readStoreTime', -1],
     ['enqueueControlOperation', { kind: 'applied' }],
     ['beginControlOperationAttempt', {
       kind: 'applied',
@@ -256,6 +260,13 @@ describe('external durable coordination provider', () => {
     expect(warnings.some(msg => msg.includes('timed out'))).toBe(true);
   });
 
+  it('exposes readStoreTime only when advertised by provider hello capabilities', async () => {
+    const store = await ExternalDurableCoordinationStore.connect(providerCommand(['--store-time-capability']));
+    expect(typeof store.readStoreTime).toBe('function');
+    await expect(store.readStoreTime!()).resolves.toBe(234);
+    await store.close();
+  });
+
   it('exposes readSessionLease only when advertised by provider hello capabilities and redacts stderr', async () => {
     const stderrLines: string[] = [];
     const store = await ExternalDurableCoordinationStore.connect({
@@ -274,6 +285,25 @@ describe('external durable coordination provider', () => {
     expect(stderrLines.join('\n')).not.toContain('topsecret');
     expect(stderrLines.join('\n')).toContain('[redacted]');
     await store.close();
+  });
+
+  it('exposes deleteAuxiliaryState only when advertised by provider hello capabilities', async () => {
+    const legacy = await ExternalDurableCoordinationStore.connect(providerCommand());
+    expect(legacy.deleteAuxiliaryState).toBeUndefined();
+    await legacy.close();
+
+    const modern = await ExternalDurableCoordinationStore.connect(
+      providerCommand(['--delete-auxiliary-capability']),
+    );
+    expect(typeof modern.deleteAuxiliaryState).toBe('function');
+    const lease = { sessionKey: 'auxiliary::k', ownerId: 'o', epoch: 1, leaseUntil: 9_999 };
+    await expect(modern.deleteAuxiliaryState!({ lease, expectedRevision: 1 }))
+      .resolves.toEqual({ kind: 'deleted' });
+    await expect(modern.deleteAuxiliaryState!({ lease, expectedRevision: 2 }))
+      .resolves.toEqual({ kind: 'not_found' });
+    await expect(modern.deleteAuxiliaryState!({ lease, expectedRevision: 3 }))
+      .resolves.toMatchObject({ kind: 'conflict', current: { stateKey: 'auxiliary::k', revision: 9 } });
+    await modern.close();
   });
 });
 

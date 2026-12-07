@@ -3,9 +3,9 @@
  * default off).
  *
  * Leaf module (no imports), mirroring i18n's setBotLookup: bot-registry pushes
- * its resolver in at load time, so the reply entries, the Lark transport and the
- * prompt builders read the switch without importing the registry. Until a
- * resolver is registered every bot reads as off.
+ * its resolver in at load time, so the model-output entries and the Lark
+ * transport read the switch without importing the registry. Until a resolver
+ * is registered every bot reads as off.
  */
 
 /** Spawn-time snapshot of the switch for processes that cannot read bots.json

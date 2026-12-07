@@ -29,14 +29,16 @@ export type ProviderAuthStatus = 'ready' | 'delivered' | 'pending' | 'undelivera
 
 export interface ProviderAuthResult {
   status: ProviderAuthStatus;
-  /** `platform_dm`: the platform's own bot sent the person its authorization card. */
-  delivery?: AuthLinkDelivery | 'platform_dm';
+  /** `platform_dm`: the platform's own bot sent the person its authorization card or this bot's link. */
+  delivery?: AuthLinkDelivery;
   /** For the agent. Never carries the link. */
   message: string;
 }
 
 export interface ProviderAuthDeps {
   requestMeegoLogin: (openId: string, tenant?: MeegoTenant) => Promise<MeegoLoginRequest>;
+  /** Confirm only after a Meego link's private provider write succeeded. */
+  meegoLinkDelivered?: (deliveryId: string) => void;
   /** True once the person's ByteCloud login works (finishing one they approved
    *  meanwhile); 'unknown' when the provider cannot be asked. */
   bytedcliAuthorized: (openId: string) => Promise<boolean | 'unknown'>;
@@ -51,6 +53,17 @@ export interface ProviderAuthDeps {
   /** The originating credential route is still valid. */
   isCurrent?: () => boolean;
   now?: () => number;
+  /** Meego: whether the person let this bot use the login they share across
+   *  bots (services/shared-login-consent.ts), and how to ask them privately. */
+  sharedLoginConsent?: SharedLoginConsentDeps;
+}
+
+export interface SharedLoginConsentDeps {
+  granted: () => boolean;
+  /** The person declined this bot: it does not ask again until they consent. */
+  declined: () => boolean;
+  /** Sends the person the consent card privately; `failed` when it reached no one. */
+  offer: () => Promise<'dm' | 'ephemeral' | 'failed'>;
 }
 
 export const PROVIDER_LABEL: Record<AuthProvider | 'lark-cli', string> = { meego: 'Meego', bytedcli: 'ByteCloud', 'lark-cli': 'lark-cli' };
@@ -61,7 +74,7 @@ export function meegoLoginCommand(tenant?: MeegoTenant): string {
   return tenant ? `/login meego ${tenant}` : '/login meego';
 }
 
-const recent = new Map<string, { at: number; reached: boolean }>();
+const recent = new Map<string, { at: number; status: 'pending' | 'undeliverable' | 'out_of_range' }>();
 
 export async function requestProviderAuth(
   input: { provider: AuthProvider; openId: string; locale?: Locale; chatId?: string; tenant?: MeegoTenant },
@@ -69,15 +82,21 @@ export async function requestProviderAuth(
 ): Promise<ProviderAuthResult> {
   const { provider, openId, locale, tenant } = input;
   const vars = { provider: PROVIDER_LABEL[provider] };
-  let link: { authUrl: string; text: string; command: string };
+  let link: { authUrl: string; text: string; command: string; deliveryId?: string };
   if (provider === 'meego') {
     const login = await deps.requestMeegoLogin(openId, tenant);
-    if (login.state === 'ready') return { status: 'ready', message: t('provider_auth.ready_meego', undefined, locale) };
+    if (login.state === 'ready') {
+      if (deps.sharedLoginConsent && !deps.sharedLoginConsent.granted()) {
+        return await offerSharedLoginConsent(input, deps.sharedLoginConsent, deps.now);
+      }
+      return { status: 'ready', message: t('provider_auth.ready_meego', undefined, locale) };
+    }
     if (login.state === 'unavailable') {
       return { status: 'unavailable', message: t('provider_auth.unavailable', { ...vars, detail: login.detail }, locale) };
     }
     link = {
       authUrl: login.authUrl,
+      ...(login.deliveryId ? { deliveryId: login.deliveryId } : {}),
       text: [t('auth_link.meego_title', undefined, locale), login.authUrl, '', t('auth_link.meego_footer', undefined, locale)].join('\n'),
       command: meegoLoginCommand(tenant),
     };
@@ -123,6 +142,31 @@ export async function requestProviderAuth(
   return deliverProviderLink(input, link, deps);
 }
 
+/** Asks the person once per interval and conversation whether this bot may use their shared login. */
+export async function offerSharedLoginConsent(
+  input: { provider: AuthProvider; openId: string; locale?: Locale; chatId?: string },
+  consent: SharedLoginConsentDeps,
+  now: () => number = Date.now,
+): Promise<ProviderAuthResult> {
+  const { provider, openId, locale, chatId } = input;
+  const vars = { provider: PROVIDER_LABEL[provider] };
+  if (consent.declined()) return { status: 'undeliverable', message: t('provider_auth.consent_declined', { ...vars, command: meegoLoginCommand() }, locale) };
+  const key = JSON.stringify(['consent', provider, openId, chatId ?? '']);
+  const last = recent.get(key);
+  if (last && now() - last.at < LINK_RESEND_MS) {
+    return last.status === 'pending'
+      ? { status: 'pending', message: t('provider_auth.consent_pending', vars, locale) }
+      : { status: 'undeliverable', delivery: 'dm_failed', message: t('provider_auth.consent_undeliverable', vars, locale) };
+  }
+  const claimed = { at: now(), status: 'pending' as const };
+  recent.set(key, claimed);
+  const delivery = await consent.offer();
+  if (recent.get(key) === claimed) recent.set(key, { at: claimed.at, status: delivery === 'failed' ? 'undeliverable' : 'pending' });
+  return delivery === 'failed'
+    ? { status: 'undeliverable', delivery: 'dm_failed', message: t('provider_auth.consent_undeliverable', vars, locale) }
+    : { status: 'delivered', delivery, message: t('provider_auth.consent_delivered', vars, locale) };
+}
+
 /** The platform credentials page: one entry for lark-user and ByteCloud. */
 export function platformAuthLink(page: string, locale?: Locale): { authUrl: string; text: string; command: string } {
   return {
@@ -135,8 +179,8 @@ export function platformAuthLink(page: string, locale?: Locale): { authUrl: stri
 /** Delivers `link` privately, once per interval for the same link, and answers the agent without it. */
 export async function deliverProviderLink(
   input: { provider: AuthProvider | 'lark-cli'; openId: string; locale?: Locale; chatId?: string; tenant?: MeegoTenant },
-  link: { authUrl: string; text: string; command: string },
-  deps: Pick<ProviderAuthDeps, 'deliver' | 'now'>,
+  link: { authUrl: string; text: string; command: string; deliveryId?: string },
+  deps: Pick<ProviderAuthDeps, 'deliver' | 'now' | 'meegoLinkDelivered'>,
 ): Promise<ProviderAuthResult> {
   const { provider, openId, locale, chatId, tenant } = input;
   const vars = { provider: PROVIDER_LABEL[provider] };
@@ -145,14 +189,17 @@ export async function deliverProviderLink(
   const key = JSON.stringify([link.authUrl, tenant ?? '', openId, chatId ?? '']);
   const last = recent.get(key);
   if (last && now() - last.at < LINK_RESEND_MS) {
-    return last.reached
+    if (last.status === 'out_of_range') {
+      return { status: 'undeliverable', delivery: 'out_of_range', message: t('provider_auth.out_of_range', vars, locale) };
+    }
+    return last.status === 'pending'
       ? { status: 'pending', message: t('provider_auth.pending', vars, locale) }
       : { status: 'undeliverable', delivery: 'dm_failed', message: t('provider_auth.undeliverable', vars, locale) };
   }
   const at = now();
   for (const [k, v] of recent) if (at - v.at >= LINK_RESEND_MS) recent.delete(k);
   // Claimed before sending, so refusals that arrive while it goes out wait for it.
-  const claimed = { at, reached: true };
+  const claimed = { at, status: 'pending' as const };
   recent.set(key, claimed);
   const delivery = await deps.deliver(link.text, link.command);
   if (delivery === 'cancelled_before_write') {
@@ -161,14 +208,20 @@ export async function deliverProviderLink(
     // A delivery that outlived its claim must not overwrite a newer attempt.
     // dm_failed is also used for unknown post-write outcomes, so it never
     // proves that releasing the claim would be safe.
-    recent.set(key, { at, reached: delivery !== 'dm_failed' });
+    recent.set(key, { at, status: delivery === 'out_of_range' ? 'out_of_range' : delivery === 'dm_failed' ? 'undeliverable' : 'pending' });
+  }
+  if (provider === 'meego' && link.deliveryId
+    && (delivery === 'inline' || delivery === 'dm' || delivery === 'ephemeral' || delivery === 'platform_dm')) {
+    deps.meegoLinkDelivered?.(link.deliveryId);
   }
   switch (delivery) {
     case 'inline': return { status: 'delivered', delivery, message: t('provider_auth.delivered_inline', vars, locale) };
     case 'dm': return { status: 'delivered', delivery, message: t('provider_auth.delivered_dm', vars, locale) };
     case 'ephemeral': return { status: 'delivered', delivery, message: t('provider_auth.delivered_ephemeral', vars, locale) };
+    case 'platform_dm': return { status: 'delivered', delivery, message: t('provider_auth.delivered_platform', vars, locale) };
     case 'cancelled_before_write':
     case 'dm_failed': return { status: 'undeliverable', delivery: 'dm_failed', message: t('provider_auth.undeliverable', vars, locale) };
+    case 'out_of_range': return { status: 'undeliverable', delivery, message: t('provider_auth.out_of_range', vars, locale) };
   }
 }
 

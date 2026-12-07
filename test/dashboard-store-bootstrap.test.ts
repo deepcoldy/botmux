@@ -827,6 +827,75 @@ describe('closed session history loading', () => {
     expect(store.sessions.get('deep')?.status).toBe('working');
   });
 
+  it('refreshes a previously loaded archive row’s snapshot marker without replacing newer session data', async () => {
+    const { store } = await import('../src/dashboard/web/store.js');
+    const latest = { sessionId: 'archived', status: 'closed', title: 'Live update' };
+    store.replaceSessionsSnapshot([latest], { closedCursor: 'older' });
+    const archive = { ...latest, title: 'Older title' };
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ sessions: [{ ...archive, snapshotStale: true }] }))
+      .mockResolvedValueOnce(jsonResponse({ sessions: [archive] })));
+    await store.searchClosedSessions('first query');
+    expect(store.sessions.get(latest.sessionId)).toMatchObject({ title: 'Live update', snapshotStale: true });
+    await store.searchClosedSessions('second query');
+    expect(store.sessions.get(latest.sessionId)?.title).toBe('Live update');
+    expect(store.sessions.get(latest.sessionId)?.snapshotStale).toBeUndefined();
+  });
+
+  it('keeps the newer freshness marker when an older concurrent page response resolves late (stale late)', async () => {
+    const { store } = await import('../src/dashboard/web/store.js');
+    store.replaceSessionsSnapshot(
+      [{ sessionId: 'race-stale-late', status: 'closed', title: 'Base' }],
+      { closedCursor: 'race-cursor-1' },
+    );
+    const oldStale = deferred<Response>();
+    const newFresh = deferred<Response>();
+    vi.stubGlobal('fetch', vi.fn()
+      .mockReturnValueOnce(oldStale.promise)
+      .mockReturnValueOnce(newFresh.promise));
+    // Request A starts first (older observation) but is delayed; B starts
+    // second (newer observation) and resolves first.
+    const older = store.searchClosedSessions('race stale late old query');
+    const newer = store.searchClosedSessions('race stale late new query');
+    newFresh.resolve(jsonResponse({
+      sessions: [{ sessionId: 'race-stale-late', status: 'closed', title: 'Base' }],
+    }));
+    await newer;
+    expect(store.sessions.get('race-stale-late')?.snapshotStale).toBeUndefined();
+    oldStale.resolve(jsonResponse({
+      sessions: [{ sessionId: 'race-stale-late', status: 'closed', title: 'Base', snapshotStale: true }],
+    }));
+    await older;
+    // The older response must not overwrite the newer fresh observation.
+    expect(store.sessions.get('race-stale-late')?.snapshotStale).toBeUndefined();
+  });
+
+  it('keeps the newer stale marker when an older concurrent page response resolves late (fresh late)', async () => {
+    const { store } = await import('../src/dashboard/web/store.js');
+    store.replaceSessionsSnapshot(
+      [{ sessionId: 'race-fresh-late', status: 'closed', title: 'Base' }],
+      { closedCursor: 'race-cursor-2' },
+    );
+    const oldFresh = deferred<Response>();
+    const newStale = deferred<Response>();
+    vi.stubGlobal('fetch', vi.fn()
+      .mockReturnValueOnce(oldFresh.promise)
+      .mockReturnValueOnce(newStale.promise));
+    const older = store.searchClosedSessions('race fresh late old query');
+    const newer = store.searchClosedSessions('race fresh late new query');
+    newStale.resolve(jsonResponse({
+      sessions: [{ sessionId: 'race-fresh-late', status: 'closed', title: 'Base', snapshotStale: true }],
+    }));
+    await newer;
+    expect(store.sessions.get('race-fresh-late')?.snapshotStale).toBe(true);
+    oldFresh.resolve(jsonResponse({
+      sessions: [{ sessionId: 'race-fresh-late', status: 'closed', title: 'Base' }],
+    }));
+    await older;
+    // The older fresh response must not clear the newer stale warning.
+    expect(store.sessions.get('race-fresh-late')?.snapshotStale).toBe(true);
+  });
+
   it('keeps the cursor on failure so retry fetches the same bounded page', async () => {
     const { store } = await import('../src/dashboard/web/store.js');
     store.replaceSnapshot([], [], undefined, { closedCursor: 'retry-cursor' });
@@ -950,5 +1019,41 @@ describe('closed history survives the reconciles a normal visit triggers', () =>
     // The next click continues past what is already on screen instead of re-adding it.
     await store.loadMoreClosedSessions();
     expect(store.sessions.size).toBe(269);
+  });
+});
+
+describe('content search request ownership', () => {
+  it('keeps the newest same-query result and separates an unavailable result in the other surface', async () => {
+    const { Store, contentSearchForQuery } = await import('../src/dashboard/web/store.js');
+    const requests: Array<{ path: string; reply: ReturnType<typeof deferred<Response>> }> = [];
+    const searchStore = new Store(path => {
+      const reply = deferred<Response>();
+      requests.push({ path, reply });
+      return reply.promise;
+    });
+    const first = searchStore.searchContent('deploy', 'workbench');
+    const middle = searchStore.searchContent('build', 'workbench');
+    const newest = searchStore.searchContent('deploy', 'workbench');
+    const other = searchStore.searchContent('deploy', 'command-palette');
+    expect(requests.map(({ path }) => new URL(path, 'http://localhost').searchParams.get('q')))
+      .toEqual(['deploy', 'build', 'deploy', 'deploy']);
+    const inFlight = searchStore.getSnapshot().contentSearch;
+    const result = { sessionId: 'newest', snippet: 'deployed yesterday', time: null };
+    requests[2].reply.resolve(jsonResponse({ contentSearch: 'ok', contentMatches: [result], sessions: [] }));
+    await newest;
+    requests[3].reply.resolve(new Response(null, { status: 503 }));
+    await other;
+    requests[1].reply.resolve(jsonResponse({ contentSearch: 'unavailable', sessions: [] }));
+    requests[0].reply.resolve(new Response(null, { status: 503 }));
+    await Promise.all([first, middle]);
+
+    const final = searchStore.getSnapshot().contentSearch;
+    expect(contentSearchForQuery(inFlight, 'deploy', 'workbench')?.status).toBe('loading');
+    expect(contentSearchForQuery(final, 'deploy', 'workbench')?.matches.get('newest')).toEqual({
+      snippet: result.snippet, time: null, rank: 0,
+    });
+    expect(contentSearchForQuery(final, 'build', 'workbench')).toBeUndefined();
+    expect(contentSearchForQuery(final, 'deploy', 'command-palette')?.status).toBe('unavailable');
+    expect(requests).toHaveLength(4);
   });
 });

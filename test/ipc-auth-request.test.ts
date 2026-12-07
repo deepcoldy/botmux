@@ -12,6 +12,7 @@ import * as identities from '../src/im/lark/identity-cache.js';
 import * as tokens from '../src/utils/user-token.js';
 import * as cliIdentity from '../src/core/cli-identity.js';
 import * as larkClient from '../src/im/lark/client.js';
+import * as escalation from '../src/core/auth-link-escalation.js';
 import { config } from '../src/config.js';
 import { rememberLarkToolDelegation, clearLarkToolDelegations } from '../src/core/lark-tool-delegation.js';
 import * as meegoAuth from '../src/services/meego-auth.js';
@@ -20,6 +21,7 @@ import * as larkCliAuth from '../src/services/lark-cli-auth.js';
 import { __resetUnattendedNoticesForTest } from '../src/core/capability-authorization.js';
 import { sessionAuthRequests } from '../src/core/session-auth-requests.js';
 import { __resetProviderAuthForTest } from '../src/core/provider-auth-request.js';
+import { __resetPersonDirectoryForTest } from '../src/services/person-directory.js';
 import { __setPlatformCredentialDepsForTest } from '../src/core/platform-credential-source.js';
 import { __resetPlatformAuthorizationRequestForTest } from '../src/core/platform-authorization-request.js';
 import type { CredentialGrantRequest, CredentialGrantResult } from '../src/platform/credential-grant-client.js';
@@ -38,6 +40,7 @@ let ipc: IpcServerHandle;
 let session: any;
 
 beforeEach(async () => {
+  __resetPersonDirectoryForTest();
   session = {
     session: { sessionId: 'auth-session', status: 'active', backendType: 'pty' },
     // A 1:1 chat with the requester: the only place auth request hands the
@@ -85,6 +88,26 @@ function post(action = 'auth-request', overrides: Record<string, unknown> = {}, 
 
 describe('agent authorization in a group chat', () => {
   beforeEach(() => { session.chatType = 'group'; });
+
+  it('retains the platform delivery receipt through request reuse and authorization completion', async () => {
+    vi.spyOn(larkClient, 'sendUserMessage').mockRejectedValue(Object.assign(new Error('out of range'), { code: 230013 }));
+    const relay = vi.fn(async () => 'sent' as const);
+    const notifyAdmins = vi.fn(async () => true);
+    vi.spyOn(escalation, 'outOfRangeEscalation').mockReturnValue({ botName: 'Test bot', relayViaPlatform: relay, notifyAdmins });
+    const ephemeral = vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_private');
+    const response = await post();
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body).toMatchObject({ ok: true, delivery: 'platform_dm' });
+    expect(JSON.stringify(body)).not.toContain(AUTH_URL);
+    expect(relay).toHaveBeenCalledWith(expect.stringContaining(AUTH_URL));
+    expect(ephemeral).not.toHaveBeenCalled();
+    expect(notifyAdmins).not.toHaveBeenCalled();
+    expect(await (await post()).json()).toMatchObject({ requestId: body.requestId, delivery: 'platform_dm' });
+    expect(relay).toHaveBeenCalledTimes(1);
+    poll.mockResolvedValue({ status: 'ready', token: 'authorized-after-platform-dm' });
+    expect(await (await post('auth-status', { requestId: body.requestId })).json()).toEqual({ ok: true, status: 'ready' });
+  });
 
   it('DMs the link to the requester and never returns it to the agent', async () => {
     const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
@@ -263,7 +286,7 @@ describe('agent authorization', () => {
     const request = await (await post()).json();
     expect(request).toMatchObject({ ok: true, authUrl: AUTH_URL });
     expect(tokens.requestUserAuthorization).toHaveBeenCalledExactlyOnceWith(
-      'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_target_human', expect.any(Function),
+      'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_target_human', expect.any(Function), undefined,
     );
     expect(identities.resolveVerifiedUserIdentity).not.toHaveBeenCalled();
     poll.mockResolvedValue({ status: 'ready', token: 'target-app-grant' });
@@ -368,7 +391,7 @@ describe('agent authorization', () => {
       ok: true, authUrl: AUTH_URL, requestId: expect.any(String), scopes: ['offline_access', 'im:chat:read'], expiresIn: 600, autoCallback: true,
     });
     expect(tokens.requestUserAuthorization).toHaveBeenCalledWith(
-      'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_sender', expect.any(Function),
+      'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_sender', expect.any(Function), undefined,
     );
   });
 
@@ -391,7 +414,7 @@ describe('agent authorization', () => {
     const scopes = ['im:chat', 'im:chat:readonly', 'im:chat:read'];
     expect((await post('auth-request', { scopes })).status).toBe(200);
     expect(tokens.requestUserAuthorization).toHaveBeenCalledWith(
-      'cli_test', 'test-secret', 'feishu', scopes, 'ou_sender', expect.any(Function),
+      'cli_test', 'test-secret', 'feishu', scopes, 'ou_sender', expect.any(Function), undefined,
     );
   });
 
@@ -749,7 +772,7 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ ok: true, authUrl: AUTH_URL, autoCallback: true });
     expect(tokens.requestUserAuthorization).toHaveBeenCalledWith(
-      'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_host', expect.any(Function),
+      'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_host', expect.any(Function), undefined,
     );
   });
 
@@ -762,7 +785,7 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
     const request = await (await hostPost('auth-request')).json();
     expect(request).toMatchObject({ ok: true, authUrl: AUTH_URL });
     expect(tokens.requestUserAuthorization).toHaveBeenCalledWith(
-      'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_target_human', expect.any(Function),
+      'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_target_human', expect.any(Function), undefined,
     );
     poll.mockResolvedValue({ status: 'ready', token: 'target-app-grant' });
     expect(await (await hostPost('auth-status', { requestId: request.requestId })).json()).toEqual({ ok: true, status: 'ready' });
@@ -858,7 +881,7 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
     const body = await response.json() as Record<string, unknown>;
     expect(body).toMatchObject({ ok: true, provider: 'meego', status: 'delivered', delivery: 'dm' });
     expect(JSON.stringify(body)).not.toContain(MEEGO_URL);
-    expect(meegoAuth.requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', undefined);
+    expect(meegoAuth.requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', undefined, 'cli_test');
     expect(dm).toHaveBeenCalledTimes(1);
     expect(dm.mock.calls[0].slice(0, 2)).toEqual(['cli_test', 'ou_sender']);
     expect(dm.mock.calls[0][2]).toContain(MEEGO_URL);
@@ -1596,7 +1619,7 @@ esac
         // A subsequent real Meego request still privately delivers its own link.
         expect(await (await ask({ unattended: true, provider: 'meego' })).json())
           .toMatchObject({ ok: true, status: 'delivered' });
-        expect(meegoAuth.requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', undefined);
+        expect(meegoAuth.requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', undefined, 'cli_test');
         expect(platformRequest).toHaveBeenCalledTimes(1);
         expect(dm).toHaveBeenCalledTimes(1);
         expect(dm.mock.calls[0][2]).toContain(MEEGO_URL);
@@ -1735,7 +1758,7 @@ esac
   it('passes the Meego tenant through, and only a tenant bytedcli knows', async () => {
     vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
     expect((await ask({ tenant: 'dcar' })).status).toBe(200);
-    expect(meegoAuth.requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', 'dcar');
+    expect(meegoAuth.requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', 'dcar', 'cli_test');
     expect((await ask({ tenant: 'other' })).status).toBe(400);
     expect((await ask({ provider: 'bytedcli', tenant: 'dcar' })).status).toBe(400);
     expect(meegoAuth.requestMeegoLogin).toHaveBeenCalledTimes(1);

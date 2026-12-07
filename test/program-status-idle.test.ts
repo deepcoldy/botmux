@@ -120,6 +120,418 @@ describe('IdleDetector program status', () => {
     detector.dispose();
   });
 
+  it('defers previous Claude summaries across a late child clear until fresh work completes', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working', id: 'agent' });
+    detector.observeProgramStatus({ state: 'done', msg: 'Previous answer' });
+    expect(idle).not.toHaveBeenCalled();
+    detector.observeProgramStatus({ state: 'done', id: 'agent' });
+    expect(idle).toHaveBeenCalledTimes(1);
+
+    detector.reset({ inputCycle: true });
+    const defer = vi.fn(() => true);
+    detector.noteClaudePtyWrite(defer);
+    detector.observeProgramStatus({ state: 'done', msg: 'Previous summary' });
+    detector.observeProgramStatus({ state: 'clear', id: 'agent' });
+    detector.observeProgramStatus({ state: 'done', msg: 'Revised previous summary' });
+    expect(defer).toHaveBeenCalledTimes(2);
+    expect(idle).toHaveBeenCalledTimes(1);
+
+    detector.observeProgramStatus({ state: 'working' });
+    detector.observeProgramStatus({ state: 'done', msg: 'Current answer' });
+    expect(defer).toHaveBeenCalledTimes(2);
+    expect(idle).toHaveBeenCalledTimes(2);
+    expect(idle).toHaveBeenLastCalledWith('program-status');
+    detector.dispose();
+  });
+
+  it('honors a native Claude terminal once the owning write no longer defers', () => {
+    const detector = new IdleDetector(makeCli());
+    detector.observeProgramStatus({ state: 'done', msg: 'Previous answer' });
+    detector.reset({ inputCycle: true });
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    const defer = vi.fn(() => false);
+    detector.noteClaudePtyWrite(defer);
+    detector.observeProgramStatus({ state: 'done', msg: 'Current answer' });
+    expect(defer).toHaveBeenCalledOnce();
+    expect(idle).toHaveBeenCalledWith('program-status');
+    detector.dispose();
+  });
+
+  it.each([
+    ['a bare done', { msg: undefined }],
+    ['an unchanged summary', {}],
+    ['a different app', { app: 'another-app', msg: 'Current answer' }],
+    ['a different kind', { kind: 'summary', msg: 'Current answer' }],
+    ['different progress', { progress: 100, msg: 'Current answer' }],
+  ] as const)('publishes %s without treating it as a previous Claude summary', (_name, update) => {
+    const detector = new IdleDetector(makeCli());
+    const previous = { state: 'done', app: 'claude-code', msg: 'Previous answer' } as const;
+    detector.observeProgramStatus(previous);
+    detector.reset({ inputCycle: true });
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    const defer = vi.fn(() => true);
+    detector.noteClaudePtyWrite(defer);
+
+    detector.observeProgramStatus({ ...previous, ...update });
+
+    expect(defer).not.toHaveBeenCalled();
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  it('does not carry a previous Claude done through two writes with no intervening report', () => {
+    const detector = new IdleDetector(makeCli());
+    detector.observeProgramStatus({ state: 'done', msg: 'Previous answer' });
+    const defer = vi.fn(() => true);
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(defer);
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(defer);
+
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'done', msg: 'Answer to the second write' });
+    expect(defer).not.toHaveBeenCalled();
+    expect(idle).toHaveBeenCalledWith('program-status');
+    detector.dispose();
+  });
+
+  it('does not deliver an old summary to a write started by the transcript drain', () => {
+    const detector = new IdleDetector(makeCli());
+    detector.observeProgramStatus({ state: 'done' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => {
+      detector.reset({ inputCycle: true });
+      return false;
+    });
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'done', msg: 'Previous result' });
+    expect(idle).not.toHaveBeenCalled();
+    detector.observeProgramStatus({ state: 'working' });
+    detector.observeProgramStatus({ state: 'done' });
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  it('defers the done of a turn that was still working when the next write landed', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+
+    // The previous turn already delivered its final answer, so the next IM
+    // message is written as a fresh turn before Claude reports done.
+    detector.reset({ inputCycle: true });
+    const defer = vi.fn(() => true);
+    detector.noteClaudePtyWrite(defer);
+    detector.observeProgramStatus({ state: 'working', msg: 'Wrapping up' });
+    detector.observeProgramStatus({ state: 'done', msg: 'Previous answer' });
+    expect(defer).toHaveBeenCalledOnce();
+    expect(idle).not.toHaveBeenCalled();
+
+    detector.observeProgramStatus({ state: 'working' });
+    detector.observeProgramStatus({ state: 'done', msg: 'Current answer' });
+    expect(defer).toHaveBeenCalledOnce();
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  it.each([
+    ['working', { state: 'working' }],
+    ['blocked', { state: 'blocked', kind: 'permission' }],
+  ] as const)('leaves a deferred predecessor done ready for the bounded recheck (root %s at write)', (_name, atWrite) => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus(atWrite);
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'done', msg: 'Answer' });
+    expect(idle).not.toHaveBeenCalled();
+    // The write's start-grace recheck publishes ready unless the CLI is busy;
+    // a fast or absorbed turn reports no further done of its own.
+    expect(detector.programStatusHeldBusy()).toBe(false);
+    expect(detector.programStatusBlock()).toBeNull();
+    detector.fireIdle();
+    expect(idle).toHaveBeenCalledOnce();
+    detector.dispose();
+  });
+
+  it.each(['idle', 'error'] as const)('defers a predecessor that ends with %s', (state) => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    const defer = vi.fn(() => true);
+    detector.noteClaudePtyWrite(defer);
+    detector.observeProgramStatus({ state, msg: 'Previous turn' });
+    expect(defer).toHaveBeenCalledOnce();
+    expect(idle).not.toHaveBeenCalled();
+    detector.observeProgramStatus({ state: 'working' });
+    detector.observeProgramStatus({ state: 'done', msg: 'Current answer' });
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  it('publishes the done once the owning write no longer defers it', () => {
+    const detector = new IdleDetector(makeCli());
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    const defer = vi.fn(() => false);
+    detector.noteClaudePtyWrite(defer);
+    detector.observeProgramStatus({ state: 'done', msg: 'Current answer' });
+    expect(defer).toHaveBeenCalledOnce();
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  it('does not guard writes made without a pending Claude submission', () => {
+    const detector = new IdleDetector(makeCli());
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.noteClaudePtyWrite();
+    detector.observeProgramStatus({ state: 'done', msg: 'Answer' });
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  it('drops the guard when a later write starts a new input cycle', () => {
+    const detector = new IdleDetector(makeCli());
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    const defer = vi.fn(() => true);
+    detector.noteClaudePtyWrite(defer);
+    detector.observeProgramStatus({ state: 'done', msg: 'Previous answer' });
+    expect(defer).toHaveBeenCalledOnce();
+
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(defer);
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'done', msg: 'Answer to the second write' });
+    expect(defer).toHaveBeenCalledOnce();
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  // R2 CHANGES_REQUESTED (review 6209048255): the pending-predecessor hold
+  // must survive the first folded root terminal. A second predecessor root
+  // terminal (revised summary / following idle) or a child record closing /
+  // clearing drives applyProgramStatus and must not publish the stale folded
+  // root while the owning write is still unconfirmed.
+  it.each([
+    ['a revised root done after the first deferred done', (d: IdleDetector) => {
+      d.observeProgramStatus({ state: 'done', msg: 'A answer v1' });
+      d.observeProgramStatus({ state: 'done', msg: 'A answer v2 revised summary' });
+    }],
+    ['a root idle after the first deferred done', (d: IdleDetector) => {
+      d.observeProgramStatus({ state: 'done', msg: 'A answer' });
+      d.observeProgramStatus({ state: 'idle' });
+    }],
+    ['a working child closes after the folded root done', (d: IdleDetector) => {
+      d.observeProgramStatus({ state: 'working', id: 'agent/1' });
+      d.observeProgramStatus({ state: 'done', msg: 'A root' });
+      d.observeProgramStatus({ state: 'done', id: 'agent/1' });
+    }],
+    ['a blocked child clears after the folded root done', (d: IdleDetector) => {
+      d.observeProgramStatus({ state: 'blocked', id: 'q/1', kind: 'permission', msg: 'Allow?' });
+      d.observeProgramStatus({ state: 'done', msg: 'A root' });
+      d.observeProgramStatus({ state: 'clear', id: 'q/1' });
+    }],
+  ] as const)('keeps holding the predecessor terminal through %s', (_name, predecessorSequence) => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    // Production-faithful defer gate in the unconfirmed-write window: the
+    // real closure runs detector.reset() before arming its bounded recheck.
+    const defer = vi.fn(() => { detector.reset(); return true; });
+    detector.noteClaudePtyWrite(defer);
+    predecessorSequence(detector);
+    expect(idle).not.toHaveBeenCalled();
+    // Positive control: the new turn's own root busy supersedes the hold;
+    // its terminal then publishes exactly one program-status edge.
+    detector.observeProgramStatus({ state: 'working' });
+    detector.observeProgramStatus({ state: 'done', msg: 'B answer' });
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  it('clears an unconsumed predecessor hold when a new input cycle starts', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    const defer = vi.fn(() => true);
+    detector.noteClaudePtyWrite(defer);
+    // A new write cycle starts before any predecessor terminal arrives.
+    detector.reset({ inputCycle: true });
+    detector.observeProgramStatus({ state: 'done', msg: 'old predecessor' });
+    expect(defer).not.toHaveBeenCalled();
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  it('releases the hold at a later root terminal once the owning write no longer defers', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    const defer = vi.fn()
+      .mockReturnValueOnce(true)  // first terminal: submission unconfirmed -> fold
+      .mockReturnValueOnce(false); // second terminal: confirmed/grace expired -> publish
+    detector.noteClaudePtyWrite(defer);
+    detector.observeProgramStatus({ state: 'done', msg: 'A answer v1' });
+    expect(idle).not.toHaveBeenCalled();
+    detector.observeProgramStatus({ state: 'done', msg: 'A answer v2' });
+    expect(defer).toHaveBeenCalledTimes(2);
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  it('keeps the hold when defer re-arms a fresh predecessor guard re-entrantly', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    const secondDefer = vi.fn(() => false);
+    const firstDefer = vi.fn(() => {
+      // The transcript drain drives another write inside the defer gate.
+      detector.noteClaudePtyWrite(secondDefer);
+      return true;
+    });
+    detector.noteClaudePtyWrite(firstDefer);
+    detector.observeProgramStatus({ state: 'done', msg: 'A' });
+    expect(firstDefer).toHaveBeenCalledOnce();
+    expect(idle).not.toHaveBeenCalled();
+    // The re-armed guard owns the next terminal; its gate no longer defers,
+    // so that terminal takes the ordinary publish path.
+    detector.observeProgramStatus({ state: 'done', msg: 'C' });
+    expect(secondDefer).toHaveBeenCalledOnce();
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  it('lets the bounded start-grace recheck fireIdle take over a folded hold', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'working', id: 'agent/1' });
+    detector.observeProgramStatus({ state: 'done', msg: 'A root' });
+    // The child closure would previously publish the folded root terminal.
+    detector.observeProgramStatus({ state: 'done', id: 'agent/1' });
+    expect(idle).not.toHaveBeenCalled();
+    expect(detector.programStatusHeldBusy()).toBe(false);
+    // The worker recheck's non-busy path calls fireIdle().
+    detector.fireIdle();
+    expect(idle).toHaveBeenCalledExactlyOnceWith('external');
+    detector.dispose();
+  });
+
+  // R4 P2 (review 6209133443): the folded hold must gate EVERY
+  // program-status publish outlet, not only applyProgramStatus.
+  function heldFoldedDetector(cli: CliAdapter = makeCli()): { detector: IdleDetector; idle: ReturnType<typeof vi.fn> } {
+    const detector = new IdleDetector(cli);
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    // Production-faithful defer gate in the unconfirmed-write window.
+    detector.noteClaudePtyWrite(() => { detector.reset(); return true; });
+    detector.observeProgramStatus({ state: 'done', msg: 'A folded terminal' });
+    return { detector, idle };
+  }
+
+  it('withholds seedReadyEvidence program-status republish while the hold is folded', () => {
+    const { detector, idle } = heldFoldedDetector();
+    expect(detector.seedReadyEvidence(true)).toBe(true);
+    expect(idle).not.toHaveBeenCalled();
+    detector.observeProgramStatus({ state: 'working' });
+    detector.observeProgramStatus({ state: 'done', msg: 'B answer' });
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  it('withholds resetReadyEvidence republish while the hold is folded', () => {
+    const { detector, idle } = heldFoldedDetector();
+    detector.resetReadyEvidence();
+    expect(idle).not.toHaveBeenCalled();
+    detector.observeProgramStatus({ state: 'working' });
+    detector.observeProgramStatus({ state: 'done', msg: 'B answer' });
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  it('withholds publishHeldProgramStatusTerminal driven by startup banner completion while folded', () => {
+    const cli: CliAdapter = { ...makeCli(), startupPendingPattern: /loading/i, startupReadyPattern: /❯/ };
+    const { detector, idle } = heldFoldedDetector(cli);
+    expect(detector.observeStartupScreen('model loading')).toBe(false);
+    expect(detector.observeStartupScreen('ready ❯')).toBe(true);
+    expect(idle).not.toHaveBeenCalled();
+    detector.observeProgramStatus({ state: 'working' });
+    detector.observeProgramStatus({ state: 'done', msg: 'B answer' });
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  it('watchdog releases a folded hold and re-drives the terminal after the bound', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'done', msg: 'A' });
+    expect(idle).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(60_000);
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  it('watchdog clears the hold while busy so a later child closure publishes', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'working', id: 'agent/1' });
+    detector.observeProgramStatus({ state: 'done', msg: 'A root' });
+    expect(idle).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(60_000);
+    // Watchdog fires while the child is still busy: no publish, hold released.
+    expect(idle).not.toHaveBeenCalled();
+    detector.observeProgramStatus({ state: 'done', id: 'agent/1' });
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  it('releasePredecessorHold lets a later root terminal publish without waiting for the watchdog', () => {
+    const { detector, idle } = heldFoldedDetector();
+    detector.releasePredecessorHold();
+    detector.observeProgramStatus({ state: 'done', msg: 'A revised summary' });
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
   it('publishes error as a terminal edge and keeps the message', () => {
     const detector = new IdleDetector(makeCli());
     const cb = vi.fn();

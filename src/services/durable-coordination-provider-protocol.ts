@@ -5,6 +5,7 @@ export const DURABLE_COORDINATION_PROVIDER_PROTOCOL_VERSION = 1 as const;
 export const MAX_DURABLE_COORDINATION_PROVIDER_LINE_BYTES = 4 * 1024 * 1024;
 
 export const DURABLE_COORDINATION_PROVIDER_METHODS = [
+  'readStoreTime',
   'readSessionLease',
   'acquireSessionLease',
   'renewSessionLease',
@@ -15,6 +16,7 @@ export const DURABLE_COORDINATION_PROVIDER_METHODS = [
   'readAuxiliaryState',
   'listAuxiliaryStates',
   'writeAuxiliaryState',
+  'deleteAuxiliaryState',
   'enqueueInbox',
   'enqueueInboxWithLease',
   'claimNextInbox',
@@ -239,6 +241,9 @@ export function validateDurableCoordinationProviderResult(
 ): DurableJson {
   let valid = false;
   switch (method) {
+    case 'readStoreTime':
+      valid = integer(value);
+      break;
     case 'readSessionLease':
       valid = value === null || lease(value);
       break;
@@ -295,6 +300,13 @@ export function validateDurableCoordinationProviderResult(
         : item.kind === 'conflict'
           ? item.current === undefined || auxiliaryStateRecord(item.current)
           : true);
+      break;
+    }
+    case 'deleteAuxiliaryState': {
+      const item = oneOfKinds(value, ['deleted', 'not_found', 'conflict', 'stale_lease']);
+      valid = !!item && (item.kind === 'conflict'
+        ? item.current === undefined || auxiliaryStateRecord(item.current)
+        : true);
       break;
     }
     case 'enqueueInbox': {

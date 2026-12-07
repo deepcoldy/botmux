@@ -149,7 +149,8 @@ function diffValue(tr: Translate, cliState: CliOptionsState, field: AgentDiffFie
     case 'workspaceMode': return workspaceModeLabel(tr, value);
     case 'sandboxMode': return sandboxModeLabel(tr, value);
     case 'backendType': return backendLabel(tr, value);
-    case 'autoWorktree': return value === 'true' ? tr('agents.valueOn') : tr('agents.valueOff');
+    case 'autoWorktree':
+    case 'autoWorktreeNotify': return value === 'true' ? tr('agents.valueOn') : tr('agents.valueOff');
     case 'startupCommands': return value ? value.split('\n').join(' / ') : tr('agents.valueNone');
     case 'promptInjection': return value === 'none' ? tr('agents.valueOn') : tr('agents.valueOff');
     default: return value || tr('agents.valueDefault');
@@ -186,7 +187,7 @@ function linkStatusText(tr: Translate, status: AgentLinkStatus): string {
   return tr('agents.stateSynced');
 }
 
-function summarizeSync(tr: Translate, results: readonly BotSyncResult[], bots: readonly BotDefaultsRow[]): { text: string; ok: boolean } {
+export function summarizeSync(tr: Translate, results: readonly BotSyncResult[], bots: readonly BotDefaultsRow[]): { text: string; ok: boolean } {
   const failed = results.filter(result => result.failures.length > 0);
   const closed = results.reduce((sum, result) => sum + result.closedSessions, 0);
   const residual = results.reduce((sum, result) => sum + result.residualSessions, 0);
@@ -198,7 +199,9 @@ function summarizeSync(tr: Translate, results: readonly BotSyncResult[], bots: r
     const error = first.failures[0]!.error;
     const reason = error === 'offline' ? tr('agents.stateOffline')
       : error === 'zero_prompt_unsupported' ? tr('agents.syncZeroPromptUnsupported')
-        : error;
+        : error === 'reply_delivery_unsupported' ? tr('botDefaults.replyDeliverySaveUnsupported')
+          : error === 'auto_worktree_notify_unconfirmed' ? tr('botDefaults.autoWorktreeNotifyUnconfirmed')
+          : error;
     parts.push(tr('agents.syncSomeFailed', { failed: failed.length, total: results.length, name, reason }));
   }
   if (closed > 0) parts.push(tr('botDefaults.agentClosedCount', { count: closed }));
@@ -698,7 +701,7 @@ type Draft = {
   name: string;
   description: string;
   exec: { on: boolean; cliId: string; model: string; reasoningEffort: string; configDir: string };
-  workspace: { on: boolean; mode: AgentWorkspaceMode; workingDir: string; autoWorktree: boolean };
+  workspace: { on: boolean; mode: AgentWorkspaceMode; workingDir: string; autoWorktree: boolean; autoWorktreeNotify?: boolean };
   sandbox: { on: boolean; mode: (typeof AGENT_SANDBOX_MODES)[number] };
   backend: { on: boolean; backendType: string };
   startup: { on: boolean; text: string };
@@ -721,6 +724,7 @@ function draftFromAgent(agent: AgentProfile): Draft {
       mode: agent.workspace?.mode ?? 'default',
       workingDir: agent.workspace?.workingDir ?? '',
       autoWorktree: agent.workspace?.autoWorktree ?? false,
+      autoWorktreeNotify: agent.workspace ? agent.workspace.autoWorktreeNotify : true,
     },
     sandbox: { on: !!agent.sandbox, mode: agent.sandbox?.mode ?? 'off' },
     backend: { on: !!agent.backend, backendType: agent.backend?.backendType ?? '' },
@@ -746,6 +750,7 @@ function inputFromDraft(draft: Draft): AgentInput {
         mode: draft.workspace.mode,
         workingDir: draft.workspace.mode === 'off' ? '' : draft.workspace.workingDir.trim(),
         autoWorktree: draft.workspace.mode === 'default' && draft.workspace.autoWorktree,
+        ...(draft.workspace.autoWorktreeNotify !== undefined ? { autoWorktreeNotify: draft.workspace.autoWorktreeNotify } : {}),
       },
     } : {}),
     ...(draft.sandbox.on ? { sandbox: { mode: draft.sandbox.mode } } : {}),
@@ -903,6 +908,7 @@ function AgentEditor(props: {
               mode={draft.workspace.mode}
               workingDir={draft.workspace.workingDir}
               autoWorktree={draft.workspace.autoWorktree}
+              autoWorktreeNotify={draft.workspace.autoWorktreeNotify}
               disabled={disabled}
               onChange={value => patch('workspace', value)}
             />
@@ -1076,11 +1082,11 @@ export function ExecFields(props: {
 }) {
   const tr = useT();
   const { draft, cliState } = props;
-  const [detected, setDetected] = useState<{ key: string; models: string[]; live: number } | null>(null);
+  const [detected, setDetected] = useState<{ key: string; models: string[]; live: number; replace: boolean } | null>(null);
   useEffect(() => {
     let stale = false;
     void fetchDetectedModels(draft.cliId).then(result => {
-      if (!stale) setDetected({ key: draft.cliId, models: result?.models ?? [], live: result?.source === 'live' ? result.models.length : 0 });
+      if (!stale) setDetected({ key: draft.cliId, models: result?.models ?? [], live: result?.source === 'live' ? result.models.length : 0, replace: result?.claudePickerReplace === true });
     });
     return () => { stale = true; };
   }, [draft.cliId]);
@@ -1142,6 +1148,7 @@ export function ExecFields(props: {
             menuClassName="bd-field-menu"
             detectedCount={detected?.live || undefined}
             detectedLabel={detected?.live ? tr('botDefaults.modelPickerDetected', { count: detected.live }) : undefined}
+            strictCatalogue={detected?.replace === true}
             onChange={model => {
               const allowed = reasoningEffortsForCliModel(cliId, model || undefined);
               props.onChange({ model, reasoningEffort: allowed.includes(draft.reasoningEffort as never) ? draft.reasoningEffort : '' });

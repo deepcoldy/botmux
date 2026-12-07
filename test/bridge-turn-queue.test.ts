@@ -12,9 +12,9 @@
  *   - drainEmittable holds back started turns that have no assistant text
  *     yet (e.g. Claude is still in tool-use mid-turn)
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { BridgeTurnQueue, CLI_QUEUE_HOLD_MAX_MS, isHeldInCliQueue, isHeldPendingMark, makeFingerprint, isTruncatedMatch, normaliseForFingerprint, takeAbsorbedReplyCandidates, type BridgePendingTurn } from '../src/services/bridge-turn-queue.js';
+import { BridgeTurnQueue, CLI_QUEUE_HOLD_MAX_MS, PROVISIONAL_EXIT_WATCH_MS, isHeldInCliQueue, isHeldPendingMark, makeFingerprint, isTruncatedMatch, normaliseForFingerprint, takeAbsorbedReplyCandidates, type BridgePendingTurn } from '../src/services/bridge-turn-queue.js';
 import { shouldSuppressBridgeEmit, type BridgeSendMarker } from '../src/services/bridge-fallback-gate.js';
 import type { AbsorbedReplyCollector, TranscriptEvent } from '../src/services/claude-transcript.js';
 
@@ -473,6 +473,14 @@ describe('BridgeTurnQueue', () => {
     // Lark turn 2 keeps only its own uuid — local-a does NOT bleed in
     expect(ready[2].assistantUuids).toEqual(['a2']);
     expect(ready[2].isLocal).toBeFalsy();
+  });
+
+  it('direct-submit live evidence is stamped only by an explicitly live ingest batch', () => {
+    const observed: BridgePendingTurn[] = [];
+    const q = new BridgeTurnQueue(turn => observed.push(turn));
+    q.ingest([user('history-local')]);
+    q.ingest([user('live-local')], undefined, undefined, undefined, undefined, undefined, { directSubmitLive: true });
+    expect(observed.map(turn => turn.directSubmitLive)).toEqual([undefined, true]);
   });
 
   it('idempotent ingest: replaying same events does not double-attribute', () => {
@@ -2123,7 +2131,61 @@ describe('BridgeTurnQueue', () => {
       expect(ready[0].replyAnchorTurnId).toBe('om_A');
     });
 
-    it('keeps the create-time topic when OTHER topics receive messages before a fire', () => {
+    it('holds a scheduled turn at the idle terminalBoundary while its split tool is unresolved and keeps the create-topic anchor', () => {
+    // R8 P2: the wake idle hold must also cover isScheduled headless turns,
+    // which carry replyAnchorTurnId to the topic where the CronCreate task was
+    // created. An early idle pop would detach the later final into an ordinary
+    // local-headless turn and lose isScheduled/replyAnchorTurnId.
+    const q = new BridgeTurnQueue();
+    q.mark('om_anchor', makeFingerprint('create a cron please'));
+    q.ingest([
+      user('uA', 'create a cron please full text'),
+      cronCreateCall('block-1'),
+      cronCreateAck('block-1', 'job1'),
+      assistant('aA', 'scheduled it'),
+    ]);
+    q.drainEmittable({ terminalBoundary: true }); // registers job1 -> om_anchor
+
+    q.ingest([scheduledFire('sf1', { taskId: 'job1', fireId: 'fire1' })]);
+    q.ingest([{
+      type: 'assistant', uuid: 'sched-tool', parentUuid: 'sf1',
+      message: { id: 'm1', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+        content: [{ type: 'tool_use', id: 'tu-sched', name: 'Bash', input: { command: 'pwd' } }] },
+    }] as TranscriptEvent);
+    q.ingest([{
+      type: 'assistant', uuid: 'sched-suffix', parentUuid: 'sched-tool',
+      message: { id: 'm1', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+        content: [{ type: 'text', text: 'Checking.' }] },
+    }] as TranscriptEvent);
+
+    const schedHead = q.peek()[0];
+    expect(schedHead).toMatchObject({ turnId: 'scheduled-fire1', isScheduled: true, isLocal: true, replyAnchorTurnId: 'om_anchor' });
+    expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
+    // The screen-idle terminalBoundary drain must not pop the scheduled turn mid-tool.
+    expect(q.drainEmittable({ terminalBoundary: true })).toEqual([]);
+    expect(q.peek()[0]).toBe(schedHead);
+
+    q.ingest([{
+      type: 'user', uuid: 'sched-result', parentUuid: 'sched-tool',
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-sched', content: 'ok' }] },
+    }] as TranscriptEvent);
+    q.ingest([{
+      type: 'assistant', uuid: 'sched-final', parentUuid: 'sched-result',
+      message: { id: 'm2', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done.' }] },
+    }] as TranscriptEvent);
+
+    const ready = q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+    const scheduled = ready.find(turn => turn.isScheduled);
+    expect(scheduled).toMatchObject({
+      turnId: 'scheduled-fire1',
+      isScheduled: true,
+      replyAnchorTurnId: 'om_anchor',
+      terminalOutcome: { status: 'completed' },
+    });
+    expect(scheduled?.assistantUuids).toEqual(['sched-suffix', 'sched-final']);
+  });
+
+  it('keeps the create-time topic when OTHER topics receive messages before a fire', () => {
       const q = new BridgeTurnQueue();
       // Task created inside topic A.
       q.mark('om_A', makeFingerprint('set up cron in A'));
@@ -3286,6 +3348,282 @@ describe('Claude background-task wake turns', () => {
     expect(later?.replyAnchorTurnId).toBeUndefined();
   });
 
+  it('marker-less wake keeps a pre-text tool response open across its same-ID visible suffix', () => {
+    // While a background wake is armed, a text-less leading tool_use must
+    // buffer the response id and pending tool ids; the first visible suffix
+    // synthesises the headless wake turn and must correlate back to that tool
+    // block. Otherwise the suffix is accepted as completed while the tool has
+    // not returned.
+    const q = new BridgeTurnQueue();
+    markLark(q, 'om_wake_split_tool', '盯一下后台任务');
+    const t = Date.now();
+    const isoAt = (ms: number) => new Date(ms).toISOString();
+    q.ingest([
+      user('w2-launch-user', '盯一下后台任务', isoAt(t)),
+      { type: 'assistant', uuid: 'w2-launch-tool', timestamp: isoAt(t + 10), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', id: 'call-task', name: 'Bash', input: { command: 'watch' } }] } } as TranscriptEvent,
+      { type: 'user', uuid: 'w2-launch-ack', timestamp: isoAt(t + 20), isSidechain: false,
+        toolUseResult: { backgroundTaskId: 'task-w2' },
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call-task', content: 'running' }] } } as TranscriptEvent,
+      { type: 'assistant', uuid: 'w2-launch-final', timestamp: isoAt(t + 30), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '已启动' }] } } as TranscriptEvent,
+    ]);
+    q.noteDurationMarkerWaitExpired();
+    expect(q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true })
+      .map(turn => turn.turnId)).toEqual(['om_wake_split_tool']);
+
+    // The settled task's completion notice opens the background wake.
+    q.ingest([{ type: 'user', uuid: 'w2-wake-notice', timestamp: isoAt(t + 1_000), isSidechain: false,
+      promptSource: 'system',
+      message: { role: 'user', content: '<task-notification>\n<task-id>task-w2</task-id>\n<status>completed</status>\n</task-notification>' } } as TranscriptEvent]);
+
+    // Text-less leading tool block of the wake response (shared message id).
+    q.ingest([{ type: 'assistant', uuid: 'w2-wake-tool', timestamp: isoAt(t + 1_100), isSidechain: false,
+      message: { id: 'w2-resp', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+        content: [{ type: 'tool_use', id: 'w2-call', name: 'Bash', input: { command: 'check' } }] } } as TranscriptEvent]);
+    // Visible suffix of the SAME response; no tool result yet.
+    q.ingest([{ type: 'assistant', uuid: 'w2-wake-suffix', parentUuid: 'w2-wake-tool', timestamp: isoAt(t + 1_200), isSidechain: false,
+      message: { id: 'w2-resp', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+        content: [{ type: 'text', text: 'Checking the result.' }] } } as TranscriptEvent]);
+
+    const wakeHead = q.peek()[0];
+    expect(wakeHead).toMatchObject({ isBackgroundWake: true, replyAnchorTurnId: 'om_wake_split_tool' });
+    expect(q.getOpenTurnEvidence(wakeHead!).unmatchedToolUseCount).toBe(1);
+    expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
+
+    // Tool result, then the next response closes the wake on its duration marker.
+    q.ingest([{ type: 'user', uuid: 'w2-wake-result', parentUuid: 'w2-wake-tool', timestamp: isoAt(t + 8_000), isSidechain: false,
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'w2-call', content: 'ok' }] } } as TranscriptEvent]);
+    q.ingest([
+      { type: 'assistant', uuid: 'w2-wake-final', parentUuid: 'w2-wake-result', timestamp: isoAt(t + 8_200), isSidechain: false,
+        message: { id: 'w2-resp-final', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'All done.' }] } } as TranscriptEvent,
+      { type: 'system', subtype: 'turn_duration', uuid: 'w2-wake-duration', parentUuid: 'w2-wake-final', timestamp: isoAt(t + 8_200), isSidechain: false } as TranscriptEvent,
+    ]);
+    const ready = q.drainEmittable({ explicitTerminalOnly: true });
+    const wake = ready.find(turn => turn.isBackgroundWake);
+    expect(wake).toMatchObject({
+      isBackgroundWake: true,
+      replyAnchorTurnId: 'om_wake_split_tool',
+      terminalOutcome: { status: 'completed' },
+    });
+    expect(wake?.assistantUuids).toEqual(['w2-wake-suffix', 'w2-wake-final']);
+  });
+
+  it('marker-less wake resets the pre-text tool response identity at a new api-request boundary', () => {
+    // A text-less tool response is buffered on the armed wake. Its tool result
+    // arrives, then an authoritative main-thread api-request starts the next
+    // model request. A final that reuses the same message id (proxy id reuse)
+    // after that boundary must settle as the new response instead of being
+    // correlated as a sibling of the pre-request tool block.
+    const q = new BridgeTurnQueue();
+    markLark(q, 'om_r3_request_boundary', '盯一下后台任务');
+    const t = Date.now();
+    const isoAt = (ms: number) => new Date(ms).toISOString();
+    q.ingest([
+      user('r3b-launch-user', '盯一下后台任务', isoAt(t)),
+      { type: 'assistant', uuid: 'r3b-launch-tool', timestamp: isoAt(t + 10), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', id: 'call-task', name: 'Bash', input: { command: 'watch' } }] } } as TranscriptEvent,
+      { type: 'user', uuid: 'r3b-launch-ack', timestamp: isoAt(t + 20), isSidechain: false,
+        toolUseResult: { backgroundTaskId: 'task-r3b' },
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call-task', content: 'running' }] } } as TranscriptEvent,
+      { type: 'assistant', uuid: 'r3b-launch-final', timestamp: isoAt(t + 30), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '已启动' }] } } as TranscriptEvent,
+    ]);
+    q.noteDurationMarkerWaitExpired();
+    expect(q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true })
+      .map(turn => turn.turnId)).toEqual(['om_r3_request_boundary']);
+
+    q.ingest([{ type: 'user', uuid: 'r3b-wake-notice', timestamp: isoAt(t + 1_000), isSidechain: false,
+      promptSource: 'system',
+      message: { role: 'user', content: '<task-notification>\n<task-id>task-r3b</task-id>\n<status>completed</status>\n</task-notification>' } } as TranscriptEvent]);
+
+    q.ingest([{ type: 'assistant', uuid: 'r3b-wake-tool', timestamp: isoAt(t + 1_100), isSidechain: false,
+      message: { id: 'w1', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+        content: [{ type: 'tool_use', id: 'tu-tool', name: 'Bash', input: { command: 'check' } }] } } as TranscriptEvent]);
+    q.ingest([{ type: 'user', uuid: 'r3b-wake-result', timestamp: isoAt(t + 1_200), isSidechain: false,
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-tool', content: 'ok' }] } } as TranscriptEvent]);
+    q.ingest([{ type: 'api-request', id: 'req-new-r3b', timestamp: isoAt(t + 1_300), querySource: 'repl_main_thread' } as TranscriptEvent]);
+    q.ingest([{ type: 'assistant', uuid: 'r3b-wake-final', timestamp: isoAt(t + 1_400), isSidechain: false,
+      message: { id: 'w1', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'All done.' }] } } as TranscriptEvent]);
+
+    const ready = q.drainEmittable({ explicitTerminalOnly: true });
+    const wake = ready.find(turn => turn.isBackgroundWake);
+    expect(wake).toMatchObject({
+      isBackgroundWake: true,
+      replyAnchorTurnId: 'om_r3_request_boundary',
+      terminalOutcome: { status: 'completed' },
+    });
+    expect(wake?.assistantUuids).toEqual(['r3b-wake-final']);
+  });
+
+  it.each([
+    ['Stop hook feedback', {
+      type: 'user', uuid: 'w-hook-feedback', isMeta: true,
+      message: { role: 'user', content: 'Stop hook feedback: rewrite the answer.' },
+    }],
+    ['continuation attachment', {
+      type: 'attachment', uuid: 'w-hook-attachment',
+      attachment: { type: 'hook_blocking_error', hookEvent: 'Stop', hookName: 'Stop' },
+    }],
+    ['blocking summary', {
+      type: 'system', subtype: 'stop_hook_summary', uuid: 'w-hook-summary',
+      preventedContinuation: false, hookAdditionalContext: ['Continue.'],
+    }],
+  ] satisfies [string, TranscriptEvent][])(
+    'pre-text wake clears the buffered tool identity at the %s boundary before headless synthesis',
+    (_label, hookEv) => {
+      // The wake is armed but has no visible text yet (collecting === null);
+      // the split tool response identity lives on pendingBackgroundWake. A
+      // Stop-hook forced continuation is a response boundary there too: the
+      // buffered id must be dropped so the same-id final synthesises a
+      // settleable headless wake turn instead of sticking to the old tool.
+      const q = new BridgeTurnQueue();
+      markLark(q, 'om_r5_wake_hook', '盯一下后台任务');
+      const t = Date.now();
+      const isoAt = (ms: number) => new Date(ms).toISOString();
+      q.ingest([
+        user('r5-launch-user', '盯一下后台任务', isoAt(t)),
+        { type: 'assistant', uuid: 'r5-launch-tool', timestamp: isoAt(t + 10), isSidechain: false,
+          message: { role: 'assistant', stop_reason: 'tool_use',
+            content: [{ type: 'tool_use', id: 'call-task', name: 'Bash', input: { command: 'watch' } }] } } as TranscriptEvent,
+        { type: 'user', uuid: 'r5-launch-ack', timestamp: isoAt(t + 20), isSidechain: false,
+          toolUseResult: { backgroundTaskId: 'task-r5' },
+          message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call-task', content: 'running' }] } } as TranscriptEvent,
+        { type: 'assistant', uuid: 'r5-launch-final', timestamp: isoAt(t + 30), isSidechain: false,
+          message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '已启动' }] } } as TranscriptEvent,
+      ]);
+      q.noteDurationMarkerWaitExpired();
+      q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+
+      q.ingest([{ type: 'user', uuid: 'r5-wake-notice', timestamp: isoAt(t + 1_000), isSidechain: false,
+        promptSource: 'system',
+        message: { role: 'user', content: '<task-notification>\n<task-id>task-r5</task-id>\n<status>completed</status>\n</task-notification>' } } as TranscriptEvent]);
+
+      // Text-less tool block of the wake response is buffered on the wake.
+      q.ingest([{ type: 'assistant', uuid: 'r5-wake-tool', timestamp: isoAt(t + 1_100), isSidechain: false,
+        message: { id: 'w1', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+          content: [{ type: 'tool_use', id: 'tu-tool', name: 'Bash', input: { command: 'check' } }] } } as TranscriptEvent]);
+      // Stop-hook forced continuation arrives while still pre-text.
+      q.ingest([hookEv]);
+      // The post-continuation visible final reuses message id w1.
+      q.ingest([{ type: 'assistant', uuid: 'r5-wake-final', timestamp: isoAt(t + 1_400), isSidechain: false,
+        message: { id: 'w1', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'All done.' }] } } as TranscriptEvent]);
+
+      const ready = q.drainEmittable({ explicitTerminalOnly: true });
+      const wake = ready.find(turn => turn.isBackgroundWake);
+      expect(wake).toMatchObject({
+        isBackgroundWake: true,
+        replyAnchorTurnId: 'om_r5_wake_hook',
+        terminalOutcome: { status: 'completed' },
+      });
+      expect(wake?.assistantUuids).toEqual(['r5-wake-final']);
+    },
+  );
+
+  it('holds a background wake at the idle terminalBoundary while its split tool is unresolved and keeps the final anchored', () => {
+    // R7 P2: ingest-side correlation only suppresses terminalObserved. The
+    // idle terminalBoundary drain can still pop the local isBackgroundWake
+    // headless turn mid-tool (local turns skip the non-local open-turn and
+    // Scenario3 re-attached holds). The later real final would then synthesise
+    // a fresh local-headless turn and lose isBackgroundWake/replyAnchorTurnId.
+    // The idle drain must hold the wake (bounded) through tool result -> final.
+    const q = new BridgeTurnQueue();
+    markLark(q, 'om_r7_chain', '盯一下后台任务');
+    const t = Date.now();
+    const isoAt = (ms: number) => new Date(ms).toISOString();
+    q.ingest([
+      user('r7-launch-user', '盯一下后台任务', isoAt(t)),
+      { type: 'assistant', uuid: 'r7-launch-tool', timestamp: isoAt(t + 10), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', id: 'call-task', name: 'Bash', input: { command: 'watch' } }] } } as TranscriptEvent,
+      { type: 'user', uuid: 'r7-launch-ack', timestamp: isoAt(t + 20), isSidechain: false,
+        toolUseResult: { backgroundTaskId: 'task-r7' },
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call-task', content: 'running' }] } } as TranscriptEvent,
+      { type: 'assistant', uuid: 'r7-launch-final', timestamp: isoAt(t + 30), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '已启动' }] } } as TranscriptEvent,
+    ]);
+    q.noteDurationMarkerWaitExpired();
+    q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+
+    q.ingest([{ type: 'user', uuid: 'r7-wake-notice', timestamp: isoAt(t + 1_000), isSidechain: false,
+      promptSource: 'system',
+      message: { role: 'user', content: '<task-notification>\n<task-id>task-r7</task-id>\n<status>completed</status>\n</task-notification>' } } as TranscriptEvent]);
+
+    // Text-less tool response buffered on the wake.
+    q.ingest([{ type: 'assistant', uuid: 'r7-wake-tool', timestamp: isoAt(t + 1_100), isSidechain: false,
+      message: { id: 'm1', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+        content: [{ type: 'tool_use', id: 'tu-tool', name: 'Bash', input: { command: 'check' } }] } } as TranscriptEvent]);
+    // Same-ID visible suffix synthesises the local background-wake headless turn.
+    q.ingest([{ type: 'assistant', uuid: 'r7-wake-suffix', parentUuid: 'r7-wake-tool', timestamp: isoAt(t + 1_200), isSidechain: false,
+      message: { id: 'm1', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+        content: [{ type: 'text', text: 'Checking the result.' }] } } as TranscriptEvent]);
+
+    const wakeHead = q.peek()[0];
+    expect(wakeHead).toMatchObject({ isBackgroundWake: true, replyAnchorTurnId: 'om_r7_chain' });
+    expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
+    // The screen-idle terminalBoundary drain must not pop the wake mid-tool.
+    expect(q.drainEmittable({ terminalBoundary: true })).toEqual([]);
+    expect(q.peek()[0]).toBe(wakeHead);
+
+    // Tool result resolves the pending tool; the next response final closes it.
+    q.ingest([{ type: 'user', uuid: 'r7-wake-result', parentUuid: 'r7-wake-tool', timestamp: isoAt(t + 8_000), isSidechain: false,
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-tool', content: 'ok' }] } } as TranscriptEvent]);
+    q.ingest([{ type: 'assistant', uuid: 'r7-wake-final', parentUuid: 'r7-wake-result', timestamp: isoAt(t + 8_200), isSidechain: false,
+      message: { id: 'm2', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'All done.' }] } } as TranscriptEvent]);
+
+    const ready = q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+    const wake = ready.find(turn => turn.isBackgroundWake);
+    expect(wake).toMatchObject({
+      isBackgroundWake: true,
+      replyAnchorTurnId: 'om_r7_chain',
+      terminalOutcome: { status: 'completed' },
+    });
+    expect(wake?.assistantUuids).toEqual(['r7-wake-suffix', 'r7-wake-final']);
+  });
+
+  it('reconciles a pre-text tool result against the armed wake buffer before suffix synthesis', () => {
+    // When the tool result lands while the wake is still in its text-less
+    // pre-text phase, its tool id must leave the wake buffer so the headless
+    // turn synthesised from the later same-response suffix does not inherit a
+    // stale unmatched-tool count.
+    const q = new BridgeTurnQueue();
+    markLark(q, 'om_r3_result_align', '盯一下后台任务');
+    const t = Date.now();
+    const isoAt = (ms: number) => new Date(ms).toISOString();
+    q.ingest([
+      user('r3c-launch-user', '盯一下后台任务', isoAt(t)),
+      { type: 'assistant', uuid: 'r3c-launch-tool', timestamp: isoAt(t + 10), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', id: 'call-task', name: 'Bash', input: { command: 'watch' } }] } } as TranscriptEvent,
+      { type: 'user', uuid: 'r3c-launch-ack', timestamp: isoAt(t + 20), isSidechain: false,
+        toolUseResult: { backgroundTaskId: 'task-r3c' },
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call-task', content: 'running' }] } } as TranscriptEvent,
+      { type: 'assistant', uuid: 'r3c-launch-final', timestamp: isoAt(t + 30), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '已启动' }] } } as TranscriptEvent,
+    ]);
+    q.noteDurationMarkerWaitExpired();
+    q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+
+    q.ingest([{ type: 'user', uuid: 'r3c-wake-notice', timestamp: isoAt(t + 1_000), isSidechain: false,
+      promptSource: 'system',
+      message: { role: 'user', content: '<task-notification>\n<task-id>task-r3c</task-id>\n<status>completed</status>\n</task-notification>' } } as TranscriptEvent]);
+    q.ingest([{ type: 'assistant', uuid: 'r3c-wake-tool', timestamp: isoAt(t + 1_100), isSidechain: false,
+      message: { id: 'w1', role: 'assistant', stop_reason: 'prohibited_content',
+        content: [{ type: 'tool_use', id: 'tu-tool', name: 'Bash', input: { command: 'check' } }] } } as TranscriptEvent]);
+    q.ingest([{ type: 'user', uuid: 'r3c-wake-result', timestamp: isoAt(t + 1_200), isSidechain: false,
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-tool', content: 'ok' }] } } as TranscriptEvent]);
+    q.ingest([{ type: 'assistant', uuid: 'r3c-wake-suffix', parentUuid: 'r3c-wake-tool', timestamp: isoAt(t + 1_300), isSidechain: false,
+      message: { id: 'w1', role: 'assistant', stop_reason: 'prohibited_content',
+        content: [{ type: 'text', text: 'Checking the result.' }] } } as TranscriptEvent]);
+
+    const head = q.peek()[0];
+    expect(head).toMatchObject({ isBackgroundWake: true, replyAnchorTurnId: 'om_r3_result_align' });
+    expect(q.getOpenTurnEvidence(head!).unmatchedToolUseCount).toBe(0);
+    expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
+  });
+
   it('a wake cut by a provider error before any text lends nothing to a later headless turn (marker-writing transcript)', () => {
     // The Lark turn closed with its duration marker; the wake turn is cut by a
     // server error and writes no marker of its own; later assistant text
@@ -4270,6 +4608,435 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
     timestamp: new Date().toISOString(),
   });
 
+  it.each([
+    'append order', 'ancestor order', 'unscoped replay', 'unrelated final', 'unrelated duration',
+    'textless current duration', 'older identical user', 'same-tick identical user', 'missing user timestamp',
+    'different native session', 'plugin user', 'different path', 'different generation', 'different inode',
+    'cursor reset', 'expired window', 'proof on deadline-crossing poll',
+  ] as const)('attributes a managed HTTP final only with exact native proof in %s', scenario => {
+    const rawReads: string[] = [];
+    const finalOwners: string[] = [];
+    const durationOwners: string[] = [];
+    const authorityEvents: string[] = [];
+    const q = new BridgeTurnQueue(undefined, undefined, undefined, events => {
+      rawReads.push(...events.map(event => event.uuid!));
+    });
+    const turnId = 'trg_exact_http';
+    const sessionId = '8a67fd00-3528-41d6-a316-2bf960c489ad';
+    const path = `/t/${sessionId}.jsonl`;
+    const prompt = 'Run the exact HTTP append-order check.';
+    const startedAt = Date.now();
+    const at = (offset: number) => new Date(startedAt + offset).toISOString();
+    const attachment = (uuid: string, parentUuid: string, offset: number): TranscriptEvent => ({
+      type: 'attachment', attachment: { type: 'hook_success' }, uuid, parentUuid, sessionId, timestamp: at(offset),
+    });
+    const ready: BridgePendingTurn[] = [];
+    const rawOrder: string[] = [];
+    let offset = 0;
+    const poll = (events: TranscriptEvent[], switchSource = false) => {
+      rawOrder.push(...events.map(event => event.uuid!));
+      const start = switchSource && scenario === 'cursor reset' ? 0 : offset;
+      offset = start + events.length * 128;
+      const attributed = q.ingest(
+        events,
+        switchSource && scenario === 'different path' ? `/other/${sessionId}.jsonl` : path,
+        (event, turn) => { if (event.uuid === 'final') finalOwners.push(turn.turnId); },
+        (event, turn) => { if (event.uuid === 'duration') durationOwners.push(turn.turnId); },
+        undefined,
+        scenario !== 'unscoped replay' ? {
+          nativeSessionId: sessionId,
+          generation: switchSource && scenario === 'different generation' ? 2 : 1,
+          fileIdentity: switchSource && scenario === 'different inode' ? '3:7' : '3:5',
+          start, end: offset,
+        } : undefined,
+      );
+      authorityEvents.push(...attributed.map(event => event.uuid!));
+      ready.push(...q.drainEmittable({ explicitTerminalOnly: true }));
+    };
+
+    const staleTime = ['older identical user', 'same-tick identical user', 'missing user timestamp'].includes(scenario);
+    const start = mkUser('user', prompt, {
+      sessionId, ...(scenario === 'plugin user' ? { origin: { kind: 'plugin' } } : {}),
+      timestamp: scenario === 'missing user timestamp' ? undefined
+        : scenario === 'older identical user' ? at(-5_000) : scenario === 'same-tick identical user' ? at(0) : at(10),
+    });
+    const firstAttachment = attachment('first-attachment', scenario === 'unrelated final' ? 'final' : 'user', -1);
+    const lastAttachment = attachment('last-attachment', 'first-attachment', 1490);
+    if (scenario === 'different native session') lastAttachment.sessionId = 'another-session';
+    const final = mkAssistant('final', 'last-attachment', [{ type: 'text', text: 'Exact reply.' }], 'end_turn', {
+      sessionId, timestamp: at(1700),
+    });
+    const durationParent = scenario === 'textless current duration' ? 'user'
+      : scenario === 'unrelated duration' ? 'unrelated-root' : 'final';
+    const afterFinal = attachment('after-final', durationParent, 1780);
+    const duration = { ...mkDuration('duration', 'after-final'), sessionId, timestamp: at(1790) };
+    q.mark(turnId, makeFingerprint(prompt), startedAt, normaliseForFingerprint(prompt));
+    if (scenario === 'ancestor order') {
+      poll([start, firstAttachment]);
+      poll([lastAttachment]);
+      poll([final, afterFinal, duration]);
+    } else {
+      // Preserve producer append order, including a duration before a missing ancestor.
+      poll([final]);
+      const middle = [start, afterFinal, duration, firstAttachment];
+      if (scenario === 'unrelated duration') middle.push({ type: 'other', uuid: 'unrelated-root', sessionId });
+      poll(middle, true);
+      if (scenario === 'append order' || scenario === 'proof on deadline-crossing poll') {
+        expect(ready).toEqual([]);
+        expect(finalOwners).toEqual([]);
+        expect(durationOwners).toEqual([]);
+      }
+      if (scenario === 'expired window' || scenario === 'proof on deadline-crossing poll') {
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(startedAt + 3_000);
+        try {
+          if (scenario === 'expired window') poll([]);
+          else poll([lastAttachment]);
+        } finally {
+          clock.mockRestore();
+        }
+      }
+      if (scenario !== 'proof on deadline-crossing poll') poll([lastAttachment], true);
+    }
+
+    expect(rawReads).toEqual(rawOrder);
+    if (['append order', 'ancestor order', 'proof on deadline-crossing poll'].includes(scenario)) {
+      expect(ready.map(turn => ({
+        turnId: turn.turnId, local: turn.isLocal === true, exact: turn.exactContentMatch === true,
+        assistants: turn.assistantUuids, terminal: turn.terminalObserved,
+      }))).toEqual([{ turnId, local: false, exact: true, assistants: ['final'], terminal: true }]);
+      expect(finalOwners).toEqual([turnId]);
+      expect(durationOwners).toEqual([turnId]);
+    } else if (['different path', 'different generation', 'different inode', 'cursor reset'].includes(scenario)) {
+      // The read identity changed: the held inverted final is released through
+      // ordinary fail-open attribution to a local headless turn — never to the
+      // HTTP mark — and must not be dropped.
+      expect(finalOwners).toEqual(['local-headless-final']);
+    } else if (scenario === 'textless current duration') {
+      expect(finalOwners).toEqual(['local-headless-final']);
+      expect(durationOwners).toEqual([turnId]);
+      expect(authorityEvents).toContain('duration');
+      expect(authorityEvents).not.toContain('final');
+      expect(ready.find(turn => turn.turnId === turnId)).toMatchObject({
+        exactContentMatch: true, assistantUuids: [], terminalObserved: true,
+      });
+    } else {
+      expect(finalOwners).toEqual(['local-headless-final']);
+      expect(ready.find(turn => turn.turnId === turnId)?.assistantUuids ?? []).toEqual([]);
+      if (scenario !== 'unscoped replay') {
+        // The orphan final is excluded from the worker authority/turn-end return.
+        expect(authorityEvents).not.toContain('final');
+        if (['unrelated final', 'different native session', 'expired window'].includes(scenario)) {
+          // The duration's native chain positively reaches the orphan final kept
+          // as a local headless turn: it stays suppressed from the HTTP mark
+          // and from the authority return.
+          expect(durationOwners).not.toContain(turnId);
+          expect(authorityEvents).not.toContain('duration');
+        } else if (['older identical user', 'same-tick identical user', 'missing user timestamp', 'plugin user'].includes(scenario)) {
+          // The non-current user is excluded from the HTTP mark and synthesises
+          // a local turn; the consumed duration closes that local turn through
+          // the ordinary path instead of being swallowed and stranding it.
+          expect(durationOwners).toEqual(['local-user']);
+          expect(authorityEvents).toContain('duration');
+        } else {
+          // 'unrelated duration': ancestry cannot reach the orphan; fail-open
+          // ordinary close of the active HTTP mark (base-equivalent).
+          expect(durationOwners).toEqual([turnId]);
+          expect(authorityEvents).toContain('duration');
+        }
+      }
+      if (staleTime) {
+        expect(q.peek().find(turn => turn.turnId === turnId)?.started).toBe(false);
+        const currentUser = mkUser('current-user', prompt, { sessionId, timestamp: at(1900) });
+        const currentFinal = mkAssistant('current-final', 'current-user', [{ type: 'text', text: 'Current reply.' }], 'end_turn', {
+          sessionId, timestamp: at(2000),
+        });
+        const currentDuration = { ...mkDuration('current-duration', 'current-final'), sessionId, timestamp: at(2100) };
+        poll([currentUser, currentFinal, currentDuration]);
+        expect(ready.find(turn => turn.turnId === turnId)).toMatchObject({
+          exactContentMatch: true, assistantUuids: ['current-final'], terminalObserved: true,
+        });
+      }
+    }
+  });
+
+  it('flushes a held managed-HTTP window when a scope-less ingest touches the same path', () => {
+    // Overlap guard: while the repair window holds the inverted final
+    // (suppressed from the loop, not yet seen), another same-path ingest
+    // without a read scope (rotation flush / switch-live scan / scope-less
+    // skip drain) must flush the held records through ordinary attribution
+    // instead of dropping them past the committed cursor.
+    const sessionId = '8a67fd00-3528-41d6-a316-2bf960c489ad';
+    const path = `/t/${sessionId}.jsonl`;
+    const prompt = 'Run the scope-less flush check.';
+    const startedAt = Date.now();
+    const at = (offset: number) => new Date(startedAt + offset).toISOString();
+    const orphanFinal: TranscriptEvent = {
+      type: 'assistant', uuid: 'orphan-final', parentUuid: 'last-attachment', sessionId,
+      timestamp: at(1700),
+      message: {
+        role: 'assistant', model: 'claude-opus-4-8', stop_reason: 'end_turn',
+        content: [{ type: 'text', text: 'Exact reply.' }],
+      },
+    };
+    const q = new BridgeTurnQueue();
+    const turnId = 'trg_scope_flush';
+    q.mark(turnId, makeFingerprint(prompt), startedAt, normaliseForFingerprint(prompt));
+    const scope = { nativeSessionId: sessionId, generation: 1, fileIdentity: '3:5', start: 0, end: 128 };
+
+    const suppressed = q.ingest([orphanFinal], path, undefined, undefined, undefined, scope);
+    expect(suppressed.map(event => event.uuid)).toEqual([]);
+
+    // The scope-less call closes the window; its flush must feed the held
+    // final through ordinary attribution (observer sees the local headless
+    // ownership), not drop it.
+    const attributedTo: string[] = [];
+    q.ingest([], path, (event, turn) => {
+      if (event.uuid === 'orphan-final') attributedTo.push(turn.turnId);
+    });
+    expect(attributedTo).toEqual(['local-headless-orphan-final']);
+
+    // The native duration marker then closes the flushed headless turn and
+    // the explicit-terminal drain releases it with the reply attached.
+    const orphanDuration: TranscriptEvent = {
+      type: 'system', subtype: 'turn_duration', uuid: 'orphan-duration',
+      parentUuid: 'orphan-final', sessionId, timestamp: at(1800),
+    };
+    q.ingest([orphanDuration], path);
+    const ready = q.drainEmittable({ explicitTerminalOnly: true });
+    const headless = ready.find(turn => turn.turnId === 'local-headless-orphan-final');
+    expect(headless).toMatchObject({
+      isLocal: true, assistantUuids: ['orphan-final'], terminalObserved: true,
+      closedByDurationMarker: true,
+    });
+  });
+
+  it('does not arm the managed-HTTP window on a visible assistant block without end_turn', () => {
+    const sessionId = '8a67fd00-3528-41d6-a316-2bf960c489ad';
+    const path = `/t/${sessionId}.jsonl`;
+    const prompt = 'Run the non-terminal arming check.';
+    const startedAt = Date.now();
+    const streaming: TranscriptEvent = {
+      type: 'assistant', uuid: 'stream-block', parentUuid: 'user', sessionId,
+      timestamp: new Date(startedAt + 100).toISOString(),
+      message: {
+        role: 'assistant', model: 'claude-opus-4-8', stop_reason: null,
+        content: [{ type: 'text', text: 'partial visible text' }],
+      },
+    };
+    const q = new BridgeTurnQueue();
+    q.mark('trg_nonterminal', makeFingerprint(prompt), startedAt, normaliseForFingerprint(prompt));
+    const scope = { nativeSessionId: sessionId, generation: 1, fileIdentity: '3:5', start: 0, end: 200 };
+    // The end_turn arming predicate must keep this batch on the ordinary path
+    // (a non-terminal block is not the window's proven final anchor).
+    const returned = q.ingest([streaming], path, undefined, undefined, undefined, scope);
+    expect(returned.map(event => event.uuid)).toEqual(['stream-block']);
+  });
+
+  it('does not arm the managed-HTTP window past the event-count bound', () => {
+    const sessionId = '8a67fd00-3528-41d6-a316-2bf960c489ad';
+    const path = `/t/${sessionId}.jsonl`;
+    const prompt = 'Run the event-count bound check.';
+    const startedAt = Date.now();
+    const finalEvent: TranscriptEvent = {
+      type: 'assistant', uuid: 'big-final', parentUuid: 'last-attachment', sessionId,
+      timestamp: new Date(startedAt + 1700).toISOString(),
+      message: {
+        role: 'assistant', model: 'claude-opus-4-8', stop_reason: 'end_turn',
+        content: [{ type: 'text', text: 'Exact reply.' }],
+      },
+    };
+    // 128 non-boundary progress records plus the qualifying final = 129,
+    // one over MANAGED_HTTP_APPEND_MAX_EVENTS (128).
+    const noise: TranscriptEvent[] = Array.from({ length: 128 }, (_, i) => ({
+      type: 'progress', uuid: `progress-${i}`, sessionId,
+      timestamp: new Date(startedAt + i).toISOString(),
+    }));
+    const batch = [finalEvent, ...noise];
+    const q = new BridgeTurnQueue();
+    q.mark('trg_bounds', makeFingerprint(prompt), startedAt, normaliseForFingerprint(prompt));
+    const scope = { nativeSessionId: sessionId, generation: 1, fileIdentity: '3:5', start: 0, end: 100_000 };
+    const returned = q.ingest(batch, path, undefined, undefined, undefined, scope);
+    expect(returned).toHaveLength(129);
+    expect(returned.some(event => event.uuid === 'big-final')).toBe(true);
+  });
+
+  // R2 regressions for review #6172086646 (CHANGES_REQUESTED at 8c791a1):
+  // window teardown must release held evidence with correct provenance and
+  // must not swallow legitimate current-turn duration markers.
+  describe('managed-HTTP window teardown release (review 6172086646)', () => {
+    const S = '8a67fd00-3528-41d6-a316-2bf960c489ad';
+    const pathA = `/t/${S}.jsonl`;
+    const pathB = `/t/other-${S}.jsonl`;
+    const prompt = 'Run the exact HTTP append-order check.';
+    const startedAt = Date.now();
+    const at = (offset: number) => new Date(startedAt + offset).toISOString();
+    const scopeOf = (start: number, end: number, over: Record<string, unknown> = {}) =>
+      ({ nativeSessionId: S, generation: 1, fileIdentity: '3:5', start, end, ...over });
+    const finalEvent = (uuid: string, parent: string): TranscriptEvent => ({
+      type: 'assistant', uuid, parentUuid: parent, sessionId: S, timestamp: at(1700),
+      message: { role: 'assistant', model: 'x', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Exact reply.' }] },
+    });
+    const userEvent = (uuid: string, text: string, parentUuid: string | null = null): TranscriptEvent => ({
+      type: 'user', uuid, parentUuid, sessionId: S, timestamp: at(10),
+      message: { role: 'user', content: [{ type: 'text', text }] },
+    });
+    const durationEvent = (uuid: string, parent: string): TranscriptEvent => ({
+      type: 'system', subtype: 'turn_duration', uuid, parentUuid: parent, sessionId: S, timestamp: at(1790),
+    });
+
+    it('releases a cross-scope stale window under its original path so body recovery keeps the final', () => {
+      const q = new BridgeTurnQueue();
+      const turnId = 'trg_r2_b1';
+      q.mark(turnId, makeFingerprint(prompt), startedAt, normaliseForFingerprint(prompt));
+      const owners: string[] = [];
+      q.ingest([finalEvent('r2-final', 'r2-att')], pathA,
+        (ev, turn) => { if (ev.uuid === 'r2-final') owners.push(turn.turnId); },
+        undefined, undefined, scopeOf(0, 128));
+      // Identity discontinuity on a different path: the old window must be
+      // released under path A, not stamped with path B. The observer is passed
+      // on this call and forwarded to the recursive window release.
+      q.ingest([userEvent('r2-user-b', prompt)], pathB,
+        (ev, turn) => { if (ev.uuid === 'r2-final') owners.push(turn.turnId); },
+        undefined, undefined,
+        scopeOf(128, 256, { fileIdentity: '3:9' }));
+      const headless = q.peek().find(turn => turn.turnId === 'local-headless-r2-final');
+      expect(owners).toEqual(['local-headless-r2-final']);
+      expect(headless?.sourceJsonlPath).toBe(pathA);
+    });
+
+    it('does not swallow the duration of a truncation-bound current turn', () => {
+      const envelope = '<user_message> <botmux_task trusted="true"> Please run the migration and report results </botmux_task> </user_message>';
+      const tail = 'Please run the migration and report results </botmux_task> </user_message>';
+      const q = new BridgeTurnQueue();
+      const turnId = 'trg_r2_b2a';
+      q.mark(turnId, makeFingerprint(envelope), startedAt, normaliseForFingerprint(envelope));
+      const durationOwners: string[] = [];
+      q.ingest([finalEvent('r2-final', 'r2-att')], pathA, undefined, undefined, undefined, scopeOf(0, 128));
+      // The recorded user line is the provable truncation tail (binds via
+      // truncationMatch with exactContentMatch=false); its duration must close
+      // the HTTP mark through the ordinary path.
+      q.ingest([userEvent('r2-user', tail), durationEvent('r2-dur', 'r2-user')], pathA,
+        undefined, (ev, turn) => { if (ev.uuid === 'r2-dur') durationOwners.push(turn.turnId); },
+        undefined, scopeOf(128, 384));
+      expect(durationOwners).toEqual([turnId]);
+      const trg = q.peek().find(turn => turn.turnId === turnId);
+      expect(trg?.started).toBe(true);
+      expect(trg?.exactContentMatch).toBe(false);
+      expect(trg?.closedByDurationMarker).toBe(true);
+    });
+
+    it('closes the current mark duration when the overflow release has no uuid index', () => {
+      const q = new BridgeTurnQueue();
+      const turnId = 'trg_r2_b2b';
+      q.mark(turnId, makeFingerprint(prompt), startedAt, normaliseForFingerprint(prompt));
+      const durationOwners: string[] = [];
+      q.ingest([finalEvent('r2-final', 'r2-att')], pathA, undefined, undefined, undefined, scopeOf(0, 128));
+      const noise: TranscriptEvent[] = Array.from({ length: 130 }, (_, i) => ({
+        type: 'progress', uuid: `r2-noise-${i}`, sessionId: S, timestamp: at(i),
+      }));
+      q.ingest([...noise, userEvent('r2-user', prompt), durationEvent('r2-dur', 'r2-user')], pathA,
+        undefined, (ev, turn) => { if (ev.uuid === 'r2-dur') durationOwners.push(turn.turnId); },
+        undefined, scopeOf(128, 200_000));
+      expect(durationOwners).toEqual([turnId]);
+      expect(q.peek().find(turn => turn.turnId === turnId)?.closedByDurationMarker).toBe(true);
+    });
+
+    it('accepts an assistant backbone ancestor in the duration chain and settles the turn', () => {
+      const q = new BridgeTurnQueue();
+      const turnId = 'trg_r2_b2c';
+      q.mark(turnId, makeFingerprint(prompt), startedAt, normaliseForFingerprint(prompt));
+      const durationOwners: string[] = [];
+      q.ingest([finalEvent('r2-final', 'r2-att')], pathA, undefined, undefined, undefined, scopeOf(0, 128));
+      const thinking: TranscriptEvent = {
+        type: 'assistant', uuid: 'r2-think', parentUuid: 'r2-user', sessionId: S, timestamp: at(1600),
+        message: { role: 'assistant', model: 'x', stop_reason: 'end_turn', content: [{ type: 'thinking', thinking: 'hmm' }] },
+      };
+      q.ingest([userEvent('r2-user', prompt), thinking, durationEvent('r2-dur', 'r2-think')], pathA,
+        undefined, (ev, turn) => { if (ev.uuid === 'r2-dur') durationOwners.push(turn.turnId); },
+        undefined, scopeOf(128, 512));
+      expect(durationOwners).toEqual([turnId]);
+      const ready = q.drainEmittable({ explicitTerminalOnly: true });
+      expect(ready.some(turn => turn.turnId === turnId)).toBe(true);
+    });
+
+    it('flushes the buffered window once under its original path at teardown', () => {
+      const observedPaths: string[] = [];
+      const q = new BridgeTurnQueue(undefined, undefined, undefined, (events, path) => {
+        if (events.some(ev => ev.uuid === 'r2-final')) observedPaths.push(path);
+      });
+      const turnId = 'trg_r2_b3';
+      q.mark(turnId, makeFingerprint(prompt), startedAt, normaliseForFingerprint(prompt));
+      q.ingest([finalEvent('r2-final', 'r2-att')], pathA,
+        undefined, undefined, undefined, scopeOf(0, 128));
+      expect(q.peek()).toHaveLength(1);
+      q.flushManagedHttpAppendWindow();
+      q.flushManagedHttpAppendWindow();
+      q.ingest([durationEvent('r2-dur', 'r2-final')], pathA);
+      const ready = q.drainEmittable({ explicitTerminalOnly: true }).filter(turn => turn.isLocal);
+      expect(ready).toEqual([expect.objectContaining({
+        turnId: 'local-headless-r2-final', sourceJsonlPath: pathA, assistantUuids: ['r2-final'], closedByDurationMarker: true,
+      })]);
+      expect(observedPaths).toEqual([pathA]);
+    });
+
+    it('attributes held records before resetting generation-specific evidence', () => {
+      const q = new BridgeTurnQueue();
+      q.mark('trg_r2_reset', makeFingerprint(prompt), startedAt, normaliseForFingerprint(prompt));
+      q.ingest([finalEvent('r2-reset-final', 'r2-reset-att')], pathA,
+        undefined, undefined, undefined, scopeOf(0, 128));
+      expect(q.peek()).toHaveLength(1);
+      q.resetDurationMarkerVerdicts();
+      expect(q.peek().find(turn => turn.isLocal)).toMatchObject({
+        turnId: 'local-headless-r2-reset-final', sourceJsonlPath: pathA, assistantUuids: ['r2-reset-final'],
+      });
+    });
+
+    it('keeps an isolated stale fallback duration out of HTTP authority and the new writer verdict', () => {
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(startedAt);
+        const q = new BridgeTurnQueue();
+        const oldPrompt = 'Run a previous turn.';
+        q.mark('om_old', makeFingerprint(oldPrompt), startedAt - 3000, normaliseForFingerprint(oldPrompt));
+        q.ingest([
+          { ...userEvent('old-user', oldPrompt), timestamp: at(-2900) },
+          { ...finalEvent('old-final', 'old-user'), timestamp: at(-2500) },
+          { ...durationEvent('old-duration', 'old-final'), timestamp: at(-2400) },
+        ], pathA);
+        expect(q.drainEmittable({ explicitTerminalOnly: true }).map(turn => turn.turnId)).toEqual(['om_old']);
+        q.resetDurationMarkerVerdicts();
+        q.ingest([{
+          ...userEvent('stale-nudge', '[Your previous response had no visible output. Please continue and produce a user-visible response.]', 'old-final'),
+          timestamp: at(-100),
+        }], pathA);
+
+        const turnId = 'trg_after_rotation';
+        q.mark(turnId, makeFingerprint(prompt), startedAt, normaliseForFingerprint(prompt));
+        const scope = { generation: 2, fileIdentity: '3:9' };
+        expect(q.ingest([finalEvent('stale-final', 'stale-nudge')], pathB,
+          undefined, undefined, undefined, scopeOf(0, 128, scope))).toEqual([]);
+        vi.advanceTimersByTime(PROVISIONAL_EXIT_WATCH_MS);
+        const returned = q.ingest([
+          userEvent('current-user', prompt),
+          durationEvent('stale-duration', 'stale-final'),
+          finalEvent('current-final', 'current-user'),
+        ], pathB, undefined, undefined, undefined, scopeOf(128, 512, scope));
+
+        expect(returned.map(ev => ev.uuid)).toEqual(['current-user', 'current-final']);
+        expect(q.peek()).toHaveLength(1);
+        const [current] = q.peek();
+        expect(current).toMatchObject({ turnId, assistantUuids: ['current-final'] });
+        expect(q.isFreshHeadAwaitingMarker(current)).toBe(true);
+        q.ingest([durationEvent('current-duration', 'current-final')], pathB);
+        expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([expect.objectContaining({
+          turnId, closedByDurationMarker: true, assistantUuids: ['current-final'],
+        })]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   it('tracks api-request, unmatched tool_use (including <synthetic>), tool_result, attachment, progress, and sidechain activity', () => {
     const q = new BridgeTurnQueue();
     q.mark('om_1', makeFingerprint('run full check'), Date.now(), 'run full check');
@@ -4325,6 +5092,115 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
     ], '/t/s.jsonl');
     expect(q.openLiveNonLocalTurn()).toBeUndefined();
   });
+
+  it.each([true, false])('keeps later blocks of a tool response open (observed result: %s)', observedResult => {
+    const q = new BridgeTurnQueue();
+    const prompt = 'check the working directory';
+    const path = '/t/s.jsonl';
+    q.mark('om_tool_response', makeFingerprint(prompt), Date.now(), prompt);
+    q.ingest([mkUser('u1', prompt)], path);
+    const head = q.peek()[0];
+    const response = { id: 'm1', role: 'assistant', model: 'proxy-model', stop_reason: 'max_tokens' };
+
+    q.ingest([{
+      type: 'assistant', uuid: 'a_tool', parentUuid: 'u1',
+      message: { ...response, content: [{ type: 'tool_use', id: 'tu1', name: 'Bash', input: { command: 'pwd' } }] },
+    }], path);
+    q.ingest([{
+      type: 'assistant', uuid: 'a_note', parentUuid: 'a_tool',
+      message: { ...response, content: [{ type: 'text', text: 'Checking the current directory.' }] },
+    }], path);
+    expect(q.openLiveNonLocalTurn()).toBe(head);
+    expect(q.getOpenTurnEvidence(head).unmatchedToolUseCount).toBe(1);
+    expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
+
+    if (observedResult) {
+      q.ingest([mkToolResult('tr1', 'a_note', 'tu1')], path);
+      expect(q.getOpenTurnEvidence(head)).toMatchObject({ unmatchedToolUseCount: 0, awaitingPostToolAssistant: true });
+    }
+    q.ingest([{
+      type: 'assistant', uuid: 'a_final', parentUuid: observedResult ? 'tr1' : 'a_note',
+      message: { ...response, id: 'm2', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done.' }] },
+    }], path);
+    expect(head.terminalOutcome).toEqual({ status: 'completed' });
+    const ready = q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+    expect(ready).toEqual([head]);
+  });
+
+  it('accepts a terminal with a reused message ID after a new main-thread request', () => {
+    const q = new BridgeTurnQueue();
+    q.mark('om_new_request', makeFingerprint('check'), Date.now(), 'check');
+    const message = { id: 'm1', role: 'assistant', stop_reason: 'end_turn' };
+    q.ingest([
+      mkUser('u1', 'check'),
+      { type: 'assistant', uuid: 'a_tool', message: { ...message, content: [{ type: 'tool_use', id: 'tu1', name: 'Read' }] } },
+      mkToolResult('tr1', 'a_tool', 'tu1'),
+    ]);
+    const head = q.peek()[0];
+    q.ingest([{
+      type: 'assistant', uuid: 'a_suffix',
+      message: { ...message, content: [{ type: 'thinking', thinking: 'Checking.' }] },
+    }]);
+    expect(q.getOpenTurnEvidence(head).awaitingPostToolAssistant).toBe(true);
+
+    q.ingest([
+      { type: 'api-request', id: 'req2', querySource: 'repl_main_thread' },
+      { type: 'assistant', uuid: 'a_final', message: { ...message, content: [{ type: 'text', text: 'Done.' }] } },
+    ]);
+    expect(q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true })).toEqual([head]);
+    expect(head.terminalOutcome).toEqual({ status: 'completed' });
+  });
+
+  it.each([
+    ['Stop hook feedback', {
+      type: 'user', uuid: 'hook-feedback', isMeta: true,
+      message: { role: 'user', content: 'Stop hook feedback: the answer must be rewritten to include the check result.' },
+    }],
+    ['continuation attachment', {
+      type: 'attachment', uuid: 'hook-attachment',
+      attachment: { type: 'hook_blocking_error', hookEvent: 'Stop', hookName: 'Stop' },
+    }],
+    ['blocking summary', {
+      type: 'system', subtype: 'stop_hook_summary', uuid: 'hook-summary',
+      preventedContinuation: false, hookAdditionalContext: ['Continue and rewrite the final answer.'],
+    }],
+  ] satisfies [string, TranscriptEvent][])(
+    'clears the split tool response identity at the %s boundary so a reused-id final settles',
+    (_label, hookEv) => {
+      // A Stop-hook forced continuation is an explicit old-response-end /
+      // continuation-start boundary, just like api-request. Without resetting
+      // live.toolResponseId, a post-continuation final that reuses the message
+      // id is correlated as a sibling of the pre-hook tool response and the
+      // turn never reaches terminalObserved.
+      const q = new BridgeTurnQueue();
+      const prompt = 'check the working directory';
+      const path = '/t/s.jsonl';
+      q.mark('om_hook_boundary', makeFingerprint(prompt), Date.now(), prompt);
+      q.ingest([mkUser('u1', prompt)], path);
+      const head = q.peek()[0];
+      const response = { id: 'm1', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content' };
+      q.ingest([{
+        type: 'assistant', uuid: 'a_tool', parentUuid: 'u1',
+        message: { ...response, content: [{ type: 'tool_use', id: 'tu1', name: 'Bash', input: { command: 'pwd' } }] },
+      }], path);
+      q.ingest([{
+        type: 'assistant', uuid: 'a_suffix', parentUuid: 'a_tool',
+        message: { ...response, content: [{ type: 'text', text: 'Checking.' }] },
+      }], path);
+      expect(q.openLiveNonLocalTurn()).toBe(head);
+      expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
+
+      q.ingest([hookEv], path);
+      q.ingest([{
+        type: 'assistant', uuid: 'a_final',
+        message: { id: 'm1', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done.' }] },
+      }], path);
+
+      const ready = q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+      expect(ready).toEqual([head]);
+      expect(head.terminalOutcome).toEqual({ status: 'completed' });
+    },
+  );
 
   it('closes collecting turn as cancelled/user_interrupted on Esc/Ctrl-C markers without synthesising local-*', () => {
     for (const interruptEv of [
@@ -4400,6 +5276,94 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
       expect(extra[0].isLocal).toBe(true);
     }
   });
+
+  it.each([true, false])('retains tool response identity through an unobserved close (tool already read: %s)', toolAlreadyRead => {
+    const q = new BridgeTurnQueue();
+    const path = '/t/s.jsonl';
+    q.mark('om_tool_recover', makeFingerprint('check'), Date.now(), 'check');
+    q.ingest([mkUser('u1', 'check')], path);
+    const message = { id: 'm1', role: 'assistant', stop_reason: 'prohibited_content' };
+    const tool: TranscriptEvent = {
+      type: 'assistant', uuid: 'a_tool', parentUuid: 'u1',
+      message: { ...message, content: [{ type: 'tool_use', id: 'tu1', name: 'Read' }] },
+    };
+    if (toolAlreadyRead) q.ingest([tool], path);
+    expect(q.drainEmittable({ terminalBoundary: true })[0]?.turnId).toBe('om_tool_recover');
+    if (!toolAlreadyRead) q.ingest([tool], path);
+    q.ingest([{
+      type: 'assistant', uuid: 'a_suffix', parentUuid: 'a_tool',
+      message: { ...message, content: [{ type: 'text', text: 'Checking.' }] },
+    }], path);
+
+    const reopened = q.openLiveNonLocalTurn();
+    expect(reopened?.turnId).toBe('om_tool_recover');
+    expect(q.getOpenTurnEvidence(reopened!).unmatchedToolUseCount).toBe(1);
+    expect(q.drainEmittable({ terminalBoundary: true })).toEqual([]);
+  });
+
+  it.each([
+    ['Stop hook feedback', {
+      type: 'user', uuid: 's3-hook-feedback', isMeta: true,
+      message: { role: 'user', content: 'Stop hook feedback: rewrite the answer.' },
+    }, false],
+    ['continuation attachment', {
+      type: 'attachment', uuid: 's3-hook-attachment',
+      attachment: { type: 'hook_blocking_error', hookEvent: 'Stop', hookName: 'Stop' },
+    }, true],
+    ['blocking summary', {
+      type: 'system', subtype: 'stop_hook_summary', uuid: 's3-hook-summary',
+      preventedContinuation: false, hookAdditionalContext: ['Continue.'],
+    }, true],
+  ] satisfies [string, TranscriptEvent, boolean][])(
+    'Scenario3 anchor drops the tool identity at the %s boundary so the reused-id final settles',
+    (_label, hookEv, recoversAnchor) => {
+      // Kimi R6: the bounded unobserved drain snapshots recentUnobservedTurn
+      // with toolResponseId=m1 from the original split response. A Stop-hook
+      // continuation while only the anchor exists must invalidate that id;
+      // otherwise the same-ID final recovers the Scenario3 turn and promotes
+      // the stale id, sticking the final as a tool-response sibling.
+      const q = new BridgeTurnQueue();
+      const path = '/t/s.jsonl';
+      q.mark('om_r6_s3', makeFingerprint('check'), Date.now(), 'check');
+      q.ingest([mkUser('u1', 'check')], path);
+      const message = { id: 'm1', role: 'assistant', stop_reason: 'prohibited_content' };
+      q.ingest([
+        {
+          type: 'assistant', uuid: 'a_tool', parentUuid: 'u1',
+          message: { ...message, content: [{ type: 'tool_use', id: 'tu1', name: 'Read' }] },
+        },
+        {
+          type: 'assistant', uuid: 'a_text', parentUuid: 'a_tool',
+          message: { ...message, content: [{ type: 'text', text: 'Checking.' }] },
+        },
+      ], path);
+      const popped = q.drainEmittable({ terminalBoundary: true });
+      expect(popped[0]?.turnId).toBe('om_r6_s3');
+      expect(q.openLiveNonLocalTurn()).toBeUndefined();
+
+      q.ingest([hookEv], path);
+      q.ingest([{
+        type: 'assistant', uuid: 'a_final', parentUuid: 'a_text',
+        message: { id: 'm1', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done.' }] },
+      }], path);
+
+      const ready = q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+      expect(ready).toHaveLength(1);
+      expect(ready[0].terminalOutcome).toEqual({ status: 'completed' });
+      if (recoversAnchor) {
+        // The anchor already carried trailing text at the bounded drain, so the
+        // late final restores as a `late-recovery-*` turn anchored to the
+        // original Lark turn (Scenario 3A in-place card patching).
+        expect(ready[0].turnId).toBe('late-recovery-a_final');
+        expect(ready[0].replyAnchorTurnId).toBe('om_r6_s3');
+      } else {
+        // The feedback user record is a non-tool user event that invalidates
+        // the late-recovery anchor (Wall 1); the final then synthesises a
+        // local headless turn, which still settles completed.
+        expect(ready[0].turnId.startsWith('local-headless-')).toBe(true);
+      }
+    },
+  );
 
   it('Scenario 3 re-attachment restores execution evidence and survives another idle before the final', () => {
     for (const resultFirst of [false, true]) {
@@ -4773,5 +5737,140 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
     q.ingest([request], '/t/s.jsonl');
 
     expect(q.getOpenTurnEvidence(head).activitySeq).toBe(before);
+  });
+});
+
+describe('BridgeTurnQueue API safety refusal terminal', () => {
+  // The shape Claude Code writes when a turn ends on a refusal it does not
+  // retry: an API-error frame carrying the stream's `stop_reason`.
+  const refusalFrame = (uuid: string): TranscriptEvent => ({
+    type: 'assistant', uuid, timestamp: '2026-12-05T10:00:05.000Z',
+    isApiErrorMessage: true, error: 'invalid_request',
+    message: {
+      role: 'assistant', model: '<synthetic>', stop_reason: 'refusal',
+      stop_details: { category: 'cyber', explanation: null },
+      content: [{ type: 'text', text: "API Error: Claude Code can't help with this. Start a new session to continue." }],
+    } as any,
+  });
+  const reply = (uuid: string, text: string): TranscriptEvent => ({
+    type: 'assistant', uuid, timestamp: '2026-12-05T10:00:09.000Z',
+    message: { role: 'assistant', model: 'claude-opus-4-8', stop_reason: 'end_turn', content: [{ type: 'text', text }] },
+  });
+  const duration = (uuid: string): TranscriptEvent => ({ type: 'system', subtype: 'turn_duration', uuid });
+
+  it('ends the turn as a non-retryable refusal failure', () => {
+    const q = new BridgeTurnQueue();
+    q.mark('t1');
+    q.ingest([user('u1'), refusalFrame('r1'), duration('d1')]);
+    const [failed] = q.drainEmittable({ explicitTerminalOnly: true });
+    expect(failed.turnId).toBe('t1');
+    expect(failed.assistantUuids).toEqual([]);
+    expect(failed.terminalOutcome).toEqual({ status: 'failed', errorCode: 'provider_invalid_request', retryable: false, safetyRefusal: true });
+  });
+
+  it('completes a turn whose refusal Claude Code itself retried on a fallback model', () => {
+    const q = new BridgeTurnQueue();
+    q.mark('t1');
+    q.ingest([
+      user('u1'),
+      {
+        type: 'system', subtype: 'model_refusal_fallback', uuid: 'fb1', timestamp: '2026-12-05T10:00:05.000Z',
+        originalModel: 'claude-fable-5-1[1m]', fallbackModel: 'claude-opus-4-8[1m]', trigger: 'refusal',
+        apiRefusalCategory: 'cyber',
+      } as TranscriptEvent,
+      reply('a1', 'Fixed the login error.'),
+      duration('d1'),
+    ]);
+    const [done] = q.drainEmittable({ explicitTerminalOnly: true });
+    expect(done.terminalOutcome).toEqual({ status: 'completed' });
+  });
+
+  it('completes a turn where the model declined in an ordinary reply', () => {
+    const q = new BridgeTurnQueue();
+    q.mark('t1');
+    q.ingest([user('u1'), reply('a1', "I can't help with that request."), duration('d1')]);
+    const [done] = q.drainEmittable({ explicitTerminalOnly: true });
+    expect(done.terminalOutcome).toEqual({ status: 'completed' });
+  });
+});
+
+describe('BridgeTurnQueue safety refusal, recorded shapes (Claude Code 2.1.299–2.1.332)', () => {
+  // De-identified from real transcripts: Claude Code first retries a refused
+  // reply once on the same model (a notice plus a meta user record), and only
+  // when that is refused too writes model_refusal_no_fallback and the
+  // synthetic error frame that ends the turn.
+  const ts = (s: number) => `2026-10-16T01:59:${String(s).padStart(2, '0')}.000Z`;
+  const plainRefusal = (uuid: string, s: number): TranscriptEvent => ({
+    type: 'assistant', uuid, timestamp: ts(s), requestId: `req_${uuid}`,
+    message: {
+      role: 'assistant', model: 'claude-opus-5-5', stop_reason: 'refusal',
+      stop_details: { type: 'refusal', category: 'cyber', explanation: null },
+      content: [{ type: 'thinking', thinking: '…', signature: 'sig' }],
+    } as any,
+  } as TranscriptEvent);
+  const continueOnce = (n: number, s: number): TranscriptEvent[] => [
+    {
+      type: 'system', subtype: 'informational', uuid: `notice-${n}`, timestamp: ts(s), level: 'notice',
+      content: "Opus's safeguards stopped the response above · continuing once with that noted",
+    } as TranscriptEvent,
+    {
+      type: 'user', uuid: `meta-${n}`, timestamp: ts(s), isMeta: true,
+      message: { role: 'user', content: 'Your response above was stopped by a safety classifier.' },
+    },
+  ];
+  const noFallback = (s: number): TranscriptEvent => ({
+    type: 'system', subtype: 'model_refusal_no_fallback', uuid: 'nofb', timestamp: ts(s), level: 'warning',
+    originalModel: 'Opus', apiRefusalCategory: 'cyber', refusedUserMessageUuid: null, content: '…',
+  } as TranscriptEvent);
+  const syntheticFrame = (s: number, stopDetails = true): TranscriptEvent => ({
+    type: 'assistant', uuid: 'synthetic', timestamp: ts(s), isApiErrorMessage: true, error: 'invalid_request',
+    message: {
+      role: 'assistant', model: '<synthetic>', stop_reason: 'refusal',
+      ...(stopDetails ? { stop_details: { type: 'refusal', category: 'cyber', explanation: null } } : {}),
+      content: [{ type: 'text', text: "API Error: Claude Code can't help with this." }],
+    } as any,
+  });
+  const answer = (s: number): TranscriptEvent => ({
+    type: 'assistant', uuid: 'answer', timestamp: ts(s),
+    message: { role: 'assistant', model: 'claude-opus-5-5', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done.' }] },
+  });
+  const duration = (s: number): TranscriptEvent => ({ type: 'system', subtype: 'turn_duration', uuid: 'dur', timestamp: ts(s) });
+
+  /** Feed one record at a time and drain after each, as the worker does. */
+  function play(events: TranscriptEvent[], opts: { explicitTerminalOnly?: boolean }) {
+    const q = new BridgeTurnQueue();
+    q.mark('t1');
+    const emitted: ReturnType<BridgeTurnQueue['drainEmittable']> = [];
+    for (const ev of [user('u1', 'fix the login error'), ...events]) {
+      q.ingest([ev]);
+      emitted.push(...q.drainEmittable(opts));
+    }
+    return emitted;
+  }
+
+  it.each([
+    ['with the turn_duration marker', { explicitTerminalOnly: true }],
+    ['without it', {}],
+  ])('ends a twice-refused turn on the synthetic frame as a refusal (%s)', (_name, opts) => {
+    const emitted = play([
+      plainRefusal('r1', 2), ...continueOnce(1, 3), plainRefusal('r2', 17), noFallback(17), syntheticFrame(17), duration(18),
+    ], opts);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]!.turnId).toBe('t1');
+    expect(emitted[0]!.terminalOutcome).toEqual({ status: 'failed', errorCode: 'provider_invalid_request', retryable: false, safetyRefusal: true });
+  });
+
+  it.each([
+    ['with the turn_duration marker', { explicitTerminalOnly: true }],
+    ['without it', {}],
+  ])('completes a turn the same model answered after one refused reply (%s)', (_name, opts) => {
+    const emitted = play([plainRefusal('r1', 2), ...continueOnce(1, 3), answer(30), duration(31)], opts);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]!.terminalOutcome).toEqual({ status: 'completed' });
+  });
+
+  it('reads a synthetic frame without stop_details as a refusal (a gateway on 2.1.303 omits it)', () => {
+    const emitted = play([...continueOnce(1, 3), noFallback(5), syntheticFrame(5, false), duration(6)], { explicitTerminalOnly: true });
+    expect(emitted[0]!.terminalOutcome).toEqual({ status: 'failed', errorCode: 'provider_invalid_request', retryable: false, safetyRefusal: true });
   });
 });

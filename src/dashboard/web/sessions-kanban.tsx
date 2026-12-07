@@ -33,8 +33,9 @@ import {
 } from './ui.js';
 import { deriveSessionBoardColumn, sessionExchangePreview } from './sessions.js';
 import { deriveSessionTaskStatus } from '../../core/session-task-status.js';
-import { sessionTaskCardLine, sessionTaskStatusText, taskTone } from './session-task-view.js';
+import { sessionTaskCardLine, sessionTaskStatusText, sessionTaskTone } from './session-task-view.js';
 import { previewMarkdownHtml } from './preview-markdown.js';
+import { SessionSnapshotBadge } from './session-snapshot-badge.js';
 import { SandboxDriftChip } from './session-sandbox-drift-chip.js';
 import { useT } from './react-hooks.js';
 
@@ -536,7 +537,9 @@ function KanbanCardBase(props: {
   const repo = repoBasename(row.workingDir);
   const taskStatus = deriveSessionTaskStatus(row);
   const waitingNow = useSessionWaitingNow(taskStatus.kind !== 'closed' && row.waiting != null);
-  const taskLine = sessionTaskCardLine(taskStatus, waitingNow ?? Date.now(), row.executionActivity, row.waiting);
+  const taskLine = row.restoreFailed && row.status !== 'closed'
+    ? { tone: 'need', label: t('sessions.restoreFailed'), detail: undefined }
+    : sessionTaskCardLine(taskStatus, waitingNow ?? Date.now(), row.executionActivity, row.waiting);
   // 状态色条：需要你 / 进行中 / 没做完 / 已交付 / 空闲（deriveSessionBoardColumn）；已关闭单独一色。
   const signalKind = deriveSessionBoardColumn(row) ?? 'closed';
   const exchange = sessionExchangePreview(row);
@@ -605,6 +608,7 @@ function KanbanCardBase(props: {
       className={className}
       data-id={row.sessionId}
       data-signal={signalKind}
+      data-restore-failed={row.restoreFailed === true && row.status !== 'closed' ? 'true' : undefined}
       tabIndex={0}
       role="button"
       aria-label={String(title)}
@@ -631,6 +635,7 @@ function KanbanCardBase(props: {
           />
         ) : null}
         <span className={`badge cli-${cssToken(row.cliId)}`}>{row.cliId ?? 'unknown'}</span>
+        <SessionSnapshotBadge stale={row.snapshotStale} />
         {row.adopt ?<span className="badge">adopt</span> : null}
         {row.locked ? <span className="session-lock-badge" title={t('sessions.locked')}>{t('sessions.locked')}</span> : null}
         <SandboxDriftChip row={row} />{sessionSupports(row, 'modelPin') ? <ModelPinChip row={row} /> : null}
@@ -677,7 +682,7 @@ function KanbanCardBase(props: {
           <span
             className="kanban-card-dot"
             data-status={cssToken(status)}
-            data-task={taskTone(taskStatus)}
+            data-task={sessionTaskTone(row)}
             title={sessionTaskStatusText(row, waitingNow)}
           />
         </span>

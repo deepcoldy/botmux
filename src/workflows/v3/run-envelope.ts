@@ -91,6 +91,7 @@ const baseShape = {
   runId: runIdSchema,
   createdAt: timestampSchema,
   chatBinding: chatBindingSchema.optional(),
+  creatorBirthRef: z.object({ receiverBot: nonEmptyString, birthId: z.string().min(1).max(1024), nonce: z.string().uuid() }).strict().optional(),
 };
 
 /**
@@ -1149,6 +1150,7 @@ interface CommonBuilderInput {
   runId: string;
   createdAt: string;
   chatBinding?: RunChatBinding;
+  creatorBirthRef?: import('./runtime-host-contract.js').ExecutionCreatorBirthReference;
 }
 
 export function makeAdHocRunEnvelope(input: CommonBuilderInput & {
@@ -1168,6 +1170,7 @@ export function makeAdHocRunEnvelope(input: CommonBuilderInput & {
     runId: input.runId,
     createdAt: input.createdAt,
     ...(input.chatBinding ? { chatBinding: input.chatBinding } : {}),
+    ...(input.creatorBirthRef ? { creatorBirthRef: input.creatorBirthRef } : {}),
     ...(input.nodeExecutor ? { nodeExecutor: input.nodeExecutor } : {}),
     ...(input.nodeWorkingDir !== undefined ? { nodeWorkingDir: input.nodeWorkingDir } : {}),
     ...(input.nodeProjectDir !== undefined ? { nodeProjectDir: input.nodeProjectDir } : {}),
@@ -1204,6 +1207,7 @@ export function makeSavedDefinitionRunEnvelope(input: CommonBuilderInput & {
     runId: input.runId,
     createdAt: input.createdAt,
     ...(input.chatBinding ? { chatBinding: input.chatBinding } : {}),
+    ...(input.creatorBirthRef ? { creatorBirthRef: input.creatorBirthRef } : {}),
     ...(input.nodeExecutor ? { nodeExecutor: input.nodeExecutor } : {}),
     ...(input.nodeProjectDir !== undefined ? { nodeProjectDir: input.nodeProjectDir } : {}),
     source: {
@@ -1238,6 +1242,7 @@ export function makeManualCliRunEnvelope(input: CommonBuilderInput & {
     runId: input.runId,
     createdAt: input.createdAt,
     ...(input.chatBinding ? { chatBinding: input.chatBinding } : {}),
+    ...(input.creatorBirthRef ? { creatorBirthRef: input.creatorBirthRef } : {}),
     source: { kind: 'manual_cli' },
     artifacts: input.artifacts,
     authorization: {
@@ -1263,6 +1268,7 @@ export function makeLegacyV3RunEnvelope(input: CommonBuilderInput & {
     runId: input.runId,
     createdAt: input.createdAt,
     ...(input.chatBinding ? { chatBinding: input.chatBinding } : {}),
+    ...(input.creatorBirthRef ? { creatorBirthRef: input.creatorBirthRef } : {}),
     source: { kind: 'legacy_v3', original: input.original },
     artifacts: input.artifacts,
     authorization: {

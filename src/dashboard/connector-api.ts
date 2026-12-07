@@ -1,4 +1,7 @@
+import { parseAgentAliases } from '../core/agent-template-selector.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { parseEntryAgent } from '../core/entry-agent.js';
+import { validateEntryAgent } from '../core/resolve-entry-agent.js';
 import {
   deleteConnector,
   getConnector,
@@ -300,6 +303,35 @@ function normalizeConnectorInput(
   if (!['turn', 'workflow'].includes(targetKind)) return { ok: false, error: 'bad_target_kind' };
   const botId = typeof target.botId === 'string' && target.botId.trim() ? target.botId.trim() : prior?.target.botId;
   if (!botId) return { ok: false, error: 'target_bot_required' };
+  let agent = prior?.target.agent;
+  if (targetProvided && hasOwn(target, 'agent')) {
+    try {
+      agent = parseEntryAgent(target.agent);
+      if (agent && targetKind !== 'turn') return { ok: false, error: 'agent_requires_turn_target' };
+      if (agent && JSON.stringify(agent) !== JSON.stringify(prior?.target.agent)) validateEntryAgent(agent);
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : 'invalid_entry_agent' };
+    }
+  }
+  let agentAliases = prior?.target.agentAliases;
+  let agentAliasPath = prior?.target.agentAliasPath;
+  try {
+    if (hasOwn(target, 'agentAliases')) {
+      agentAliases = parseAgentAliases(target.agentAliases);
+      for (const item of agentAliases ?? []) {
+        if (!prior?.target.agentAliases?.some(old => old.agentId === item.agentId)) {
+          validateEntryAgent({ kind: 'template', agentId: item.agentId });
+        }
+      }
+    }
+    if (hasOwn(target, 'agentAliasPath')) {
+      const path = target.agentAliasPath;
+      if (path != null && (typeof path !== 'string' || !/^(?:\$\.)?[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/.test(path))) throw new Error('Invalid Agent alias field path');
+      agentAliasPath = path ?? undefined;
+    }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'invalid_agent_alias' };
+  }
   const botIds = hasOwn(target, 'botIds')
     ? Array.from(new Set(stringList(target.botIds).map(x => x.trim()).filter(Boolean)))
     : prior?.target.botIds;
@@ -334,6 +366,12 @@ function normalizeConnectorInput(
       : prior?.verify.type ?? 'token';
   const topicMessage = normalizeTopicMessage(c.topicMessage, prior?.topicMessage);
   if (!topicMessage.ok) return topicMessage;
+  if (c.hideThinking !== undefined && typeof c.hideThinking !== 'boolean') {
+    return { ok: false, error: 'invalid_hide_thinking' };
+  }
+  if (c.hideThinking === true && targetKind !== 'turn') {
+    return { ok: false, error: 'hide_thinking_requires_turn_target' };
+  }
 
   const now = new Date().toISOString();
   const next: ConnectorDefinition = {
@@ -358,6 +396,8 @@ function normalizeConnectorInput(
       mode: targetMode as ConnectorDefinition['target']['mode'],
       kind: targetKind as ConnectorDefinition['target']['kind'],
       botId,
+      ...(agentAliases && targetKind === 'turn' ? { agentAliases, ...(agentAliasPath ? { agentAliasPath } : {}) } : {}),
+      ...(agent && targetKind === 'turn' ? { agent } : {}),
       ...(botIds && botIds.length > 0 ? { botIds: botIds.includes(botId) ? botIds : [botId, ...botIds] } : {}),
       ...(chatId ? { chatId } : {}),
       ...(targetMode === 'dynamic'
@@ -383,6 +423,7 @@ function normalizeConnectorInput(
       ...(bool(promptEnvelope.trustPayload, prior?.promptEnvelope.trustPayload === true) ? { trustPayload: true } : {}),
     },
     topicMessage: topicMessage.value,
+    ...(targetKind === 'turn' && (c.hideThinking ?? prior?.hideThinking) === true ? { hideThinking: true } : {}),
     ...(bool(c.suppressFinalOutput, prior?.suppressFinalOutput ?? false) ? { suppressFinalOutput: true } : {}),
     loggingPolicy: {
       storePayload: bool(loggingPolicy.storePayload, prior?.loggingPolicy.storePayload ?? true),

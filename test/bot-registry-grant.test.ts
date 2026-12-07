@@ -463,3 +463,16 @@ describe('bot-registry talker schedule policy (scheduleCreateByTalkers / schedul
     expect(absent.scheduleTalkerMaxTasks).toBeUndefined();
   });
 });
+
+
+describe('scheduled workflow gate policy parsing', () => {
+  it.each([undefined, false, 'true', 1, null])('only explicit true opts in; %s stays off', value => {
+    const [bot] = parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'cli_gate_policy', larkAppSecret: 's', workflowAutoApproveHumanGates: value }]));
+    expect(bot!.workflowAutoApproveHumanGates).toBeUndefined();
+  });
+  it('accepts the boolean opt-in without changing sibling policy', () => {
+    const [bot] = parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'cli_gate_policy', larkAppSecret: 's', workflowAutoApproveHumanGates: true }]));
+    expect(bot!.workflowAutoApproveHumanGates).toBe(true);
+    expect(bot!.scheduleCreateByTalkers).toBeUndefined();
+  });
+});

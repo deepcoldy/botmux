@@ -32,11 +32,13 @@ import { maybeReloadBrowserForStaleRouteChunk } from './stale-chunk-reload.js';
 import { buildBotCards, loadGroupsSnapshot } from './overview.js';
 import { BOT_ONBOARDING_COMPLETED_EVENT, BotOnboardingCreateButton, BotOnboardingDialog, OPEN_BOT_ONBOARDING_EVENT, openBotOnboarding } from './bot-onboarding.js';
 import { startWecomRosterSync, type WecomRosterSync } from './wecom-roster-sync.js';
+import { startDingtalkRosterSync } from './dingtalk-roster-sync.js';
 import { requestOpenCreateSession } from './create-session-entry.js';
 import { InfoTip } from './dashboard-components.js';
 import { PLUGIN_PINS_CHANGED_EVENT } from './plugin-events.js';
 import {
   updateAndRestartBotmux,
+  hasDashboardVersionData,
   type BotmuxUpdatePhase,
   type BinaryUpdateStatus,
   type UpdateStatusSnapshot,
@@ -106,6 +108,8 @@ type TopbarStatusSummary = {
   attentionNotice: TopbarAttentionNotice | null;
 };
 type BotmuxUpdateStatus = {
+  /** A later status read was unusable. The retained version is display-only. */
+  readFailed?: boolean;
   current: string;
   latest: string | null;
   versionLookupOk: boolean;
@@ -116,6 +120,7 @@ type BotmuxUpdateStatus = {
   /** Whether /api/update/rollback can actually drive this install. Absent on
    *  older backends; see the fallback where it is consumed. */
   rollbackSupported?: boolean;
+  sourceReleasePending?: boolean;
   updateCommand: string | null;
   node: { version: string; required: number; ok: boolean };
   installs: { entries: Array<{ binPath: string }>; multiple: boolean };
@@ -172,6 +177,7 @@ let lastAuthProbeAt = 0;
 const AUTH_REPROBE_MS = 10_000;
 /** 企业微信名册同步；每次探明登录态之后告诉它一声（身份降级时清掉企业微信行）。 */
 let wecomRoster: WecomRosterSync | null = null;
+let dingtalkRoster: ReturnType<typeof startDingtalkRosterSync> | null = null;
 let publicReadOnly = false;
 let activeHash = location.hash || '#/';
 let ownerAvatar: OwnerAvatar | null = null;
@@ -179,6 +185,12 @@ let updateBehind = false;
 let latestVersion: string | null = null;
 let updateBadgeKind: 'botmux' | 'runtime' | null = null;
 let botmuxUpdateStatus: BotmuxUpdateStatus | null = null;
+// 周期检查与手动刷新可能交叠，只认最后发出的那次读取（#4221）。
+let updateBadgeRequestSeq = 0;
+// 交叠读取的等待者注册表：每个 checkUpdateBadge 调用持有一个结果 deferred，
+// 由「最新发出的代际」结算时统一扇出 resolve。中间代请求挂起（不返回）不会
+// 阻塞更早的等待者——最新代一结算，所有未决调用都拿到它的成败（R3 review 6209498549）。
+const updateBadgeWaiters = new Set<{ resolve: (ok: boolean) => void }>();
 let routeRoot: HTMLElement | null = null;
 let appRoot: ReturnType<typeof createRoot> | null = null;
 
@@ -723,7 +735,8 @@ function TopbarVersionControl(props: {
   const [binaryStatus, setBinaryStatus] = useState<BinaryUpdateStatus | null>(null);
   const [observeKind, setObserveKind] = useState<OtherUpdateState | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [refreshFailed, setRefreshFailed] = useState(false);
+  const [lastRefreshFailed, setRefreshFailed] = useState(false);
+  const refreshFailed = lastRefreshFailed || status?.readFailed === true;
   const [errorDetail, setErrorDetail] = useState('');
   const [rollbackOpen, setRollbackOpen] = useState(false);
   const [rollbackLoaded, setRollbackLoaded] = useState(false);
@@ -882,9 +895,10 @@ function TopbarVersionControl(props: {
   const behind = status.behind && !!status.latest;
   const unknown = !status.latest;
   const mirrorFallback = status.latestSource === 'configured-fallback';
-  const automatic = behind && status.updateSupported && !status.localDevInstall && status.node.ok;
+  const restartPending = status.sourceReleasePending === true;
+  const automatic = behind && !restartPending && status.updateSupported && !status.localDevInstall && status.node.ok;
   // Older backends omit rollbackSupported; retain their update capability fallback.
-  const rollbackSupported = (status.rollbackSupported ?? status.updateSupported)
+  const rollbackSupported = !restartPending && (status.rollbackSupported ?? status.updateSupported)
     && !status.localDevInstall && status.node.ok;
   const busy = phase === 'updating' || phase === 'restarting';
   // Progress-ring geometry. R=20 → circumference C; the arc fills clockwise
@@ -993,7 +1007,7 @@ function TopbarVersionControl(props: {
   };
 
   const run = async () => {
-    if (!behind) return;
+    if (!behind && !restartPending) return;
     if (!automatic) {
       setOpen(false);
       location.hash = '#/settings';
@@ -1030,7 +1044,8 @@ function TopbarVersionControl(props: {
         setPhase('idle');
         setProgress(0);
         setBinaryStatus(null);
-        setRefreshFailed(!await props.onRefresh());
+        const statusOk = await props.onRefresh();
+        setRefreshFailed(!statusOk);
         return;
       }
       if (!result.restarted) {
@@ -1129,8 +1144,10 @@ function TopbarVersionControl(props: {
     setRefreshFailed(false);
     try {
       const statusOk = await props.onRefresh();
-      if (rollbackOpen) await loadRollbackVersions(true);
+      // 失败标志先于回滚列表读取落地：回滚列表有自己的加载/失败状态，不应让
+      // 它的慢响应推迟版本刷新的失败提示（R3 review 非阻断观察；该顺序 base 既有）。
       setRefreshFailed(!statusOk);
+      if (rollbackOpen) await loadRollbackVersions(true);
     } finally {
       setRefreshing(false);
     }
@@ -1154,7 +1171,9 @@ function TopbarVersionControl(props: {
         ? activeRollback
           ? t('update.rollbackFailed', { detail: errorDetail })
           : t('update.updateFailed', { detail: errorDetail })
-        : refreshFailed
+        : restartPending
+          ? t('update.source_release_restart_required')
+          : refreshFailed
           ? t('update.topbarRefreshFailed')
           : behind
           ? automatic
@@ -1167,15 +1186,20 @@ function TopbarVersionControl(props: {
               ? t('update.mirrorUpToDate')
               : t('update.upToDate')
             : t('update.checkUnavailable');
-  const action = !automatic
+  const action = restartPending
+    ? t('update.topbarRestartSettings')
+    : !automatic
     ? t('update.topbarReview')
     : phase === 'error'
       ? t('update.topbarRetry')
       : phase === 'idle'
         ? t('update.topbarAction')
         : t('update.topbarWorking');
-  const versionSignal = phase === 'error' || (refreshFailed && unknown)
+  const messageIsError = phase === 'error' || (refreshFailed && !restartPending);
+  const versionSignal = phase === 'error' || (refreshFailed && unknown && !restartPending)
     ? { className: 'is-error', symbol: '!' }
+    : restartPending
+      ? { className: 'has-update', symbol: '↻' }
     : behind
       ? { className: 'has-update', symbol: '↑' }
       : unknown
@@ -1187,7 +1211,7 @@ function TopbarVersionControl(props: {
       <button
         ref={triggerRef}
         type="button"
-        className={`dashboard-version-chip${behind ? ' has-update' : ''}${unknown ? ' is-unknown' : ''}${phase === 'error' ? ' is-error' : ''}`}
+        className={`dashboard-version-chip${behind || restartPending ? ' has-update' : ''}${unknown && !restartPending ? ' is-unknown' : ''}${phase === 'error' ? ' is-error' : ''}`}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={`${currentVersion}. ${message}`}
@@ -1267,10 +1291,13 @@ function TopbarVersionControl(props: {
               )}
             </div>
             <p
-              className={`dashboard-version-message${phase === 'error' || refreshFailed ? ' is-error' : ''}`}
-              role={phase === 'error' || refreshFailed ? 'alert' : 'status'}
+              className={`dashboard-version-message${messageIsError ? ' is-error' : ''}`}
+              role={messageIsError ? 'alert' : 'status'}
               aria-live="polite"
             >{message}</p>
+            {restartPending && refreshFailed && phase === 'idle' ? (
+              <p className="dashboard-version-message is-error" role="alert">{t('update.topbarRefreshFailed')}</p>
+            ) : null}
             {status.runningDaemonRestartHint ? (
               <p className="dashboard-version-message" role="status">{status.runningDaemonRestartHint}</p>
             ) : null}
@@ -1390,7 +1417,7 @@ function TopbarVersionControl(props: {
               </details>
             ) : null}
           </div>
-          {behind && !rollbackOpen && !activeRollback ? (
+          {restartPending || (behind && !rollbackOpen && !activeRollback) ? (
             <footer className="dashboard-version-popover-actions">
               <button type="button" className="dashboard-version-secondary" onClick={() => setOpen(false)}>
                 {busy ? t('update.topbarClose') : t('update.topbarLater')}
@@ -1903,6 +1930,7 @@ async function loadAuthState(): Promise<void> {
       showAuthExpiredOverlay(loginUrl);
     }
   } catch { /* keep defaults */ }
+  dingtalkRoster?.onAuthStateLoaded();
   wecomRoster?.onAuthStateLoaded();
   await capabilitiesProbe;
 }
@@ -1962,34 +1990,76 @@ async function persistLocale(locale: DashboardLocale): Promise<void> {
   } catch { /* best-effort; UI already switched locally */ }
 }
 
-async function checkUpdateBadge(force = false): Promise<boolean> {
-  if (!isAuthed) return false;
+/**
+ * 最新代读取结算后，把它的成败扇给所有仍在等待的 checkUpdateBadge 调用方。
+ * 只有「最后发出的代际」的结果是权威的；更早的代际自行结算时不 resolve 自己的
+ * 等待者，因此挂起的中间代不会挡住更早的手动/更新后刷新（三代交叠 HoL 修复）。
+ */
+function settleLatestBadgeGeneration(seq: number, ok: boolean): void {
+  if (seq !== updateBadgeRequestSeq) return;
+  for (const waiter of updateBadgeWaiters) waiter.resolve(ok);
+  updateBadgeWaiters.clear();
+}
+
+function checkUpdateBadge(force = false): Promise<boolean> {
+  if (!isAuthed) return Promise.resolve(false);
+  const seq = ++updateBadgeRequestSeq;
+  // 调用方（手动刷新/更新后刷新）等待这个 deferred；它由最新代结算统一 resolve，
+  // 而不是由本次请求自身的返回决定——本次若已被更新的读取取代，结果以最新代为准。
+  let resolveWaiter!: (ok: boolean) => void;
+  const result = new Promise<boolean>(resolve => { resolveWaiter = resolve; });
+  updateBadgeWaiters.add({ resolve: resolveWaiter });
+  void runBadgeCheck(seq, force);
+  return result;
+}
+
+async function runBadgeCheck(seq: number, force: boolean): Promise<void> {
+  let ok = false;
   try {
     const r = await fetch(`/api/update/status${force ? '?refresh=1' : ''}`, { cache: 'no-store' });
-    if (!r.ok) return false;
-    const j = await r.json();
-    botmuxUpdateStatus = j as BotmuxUpdateStatus;
-    const runtime = Array.isArray(j.cliUpdates)
-      ? j.cliUpdates.find((entry: any) => entry?.updateAvailable === true && entry?.latest)
-      : null;
-    if (j.behind === true && j.latest) {
-      updateBehind = true;
-      updateBadgeKind = 'botmux';
-      latestVersion = String(j.latest);
-    } else if (runtime) {
-      updateBehind = true;
-      updateBadgeKind = 'runtime';
-      latestVersion = String(runtime.latest);
+    if (!r.ok) {
+      ok = false;
     } else {
-      updateBehind = false;
-      updateBadgeKind = null;
-      latestVersion = null;
+      const j = await r.json().catch(() => null);
+      // 代际守卫：被更晚发出的读取取代后，本次不写任何模块状态。
+      if (seq !== updateBadgeRequestSeq) return;
+      if (!hasDashboardVersionData(j)) {
+        if (botmuxUpdateStatus) {
+          botmuxUpdateStatus = { ...botmuxUpdateStatus, readFailed: true, updateSupported: false, rollbackSupported: false };
+          updateBehind = false;
+          updateBadgeKind = null;
+          latestVersion = null;
+          renderShell();
+        }
+        ok = false;
+      } else {
+        botmuxUpdateStatus = { ...j, readFailed: false } as BotmuxUpdateStatus;
+        const runtime = Array.isArray(j.cliUpdates)
+          ? j.cliUpdates.find((entry: any) => entry?.updateAvailable === true && entry?.latest)
+          : null;
+        if (j.behind === true && j.latest) {
+          updateBehind = true;
+          updateBadgeKind = 'botmux';
+          latestVersion = String(j.latest);
+        } else if (runtime) {
+          updateBehind = true;
+          updateBadgeKind = 'runtime';
+          latestVersion = String(runtime.latest);
+        } else {
+          updateBehind = false;
+          updateBadgeKind = null;
+          latestVersion = null;
+        }
+        renderShell();
+        ok = j.versionLookupOk !== false;
+      }
     }
-    renderShell();
-    return j.versionLookupOk !== false;
   } catch {
-    return false;
+    ok = false;
   }
+  // 仅当本次仍是最新代时结果才权威并扇出；stale 代际自行结束时不触发，
+  // 其等待者由更新的代际结算转接。
+  settleLatestBadgeGeneration(seq, ok);
 }
 
 function renderAuthRequiredPage(host: HTMLElement): void {
@@ -2166,6 +2236,8 @@ void (async () => {
   // 企业微信名册跟着看板快照走：快照说有企业微信连接才拉企业微信名单（见 wecom-roster-sync.ts）。
   const roster = startWecomRosterSync({ canRead: () => ui.authed, onUpdate: renderShell });
   wecomRoster = roster;
+  const dingRoster = startDingtalkRosterSync({ canRead: () => ui.authed && ui.hostTerminal, onUpdate: renderShell });
+  dingtalkRoster = dingRoster;
   // Mount the selected page immediately. Its shell/skeleton and independent
   // Bot configuration reads must not wait for global session/schedule data.
   await runDashboardStartup({
@@ -2180,6 +2252,7 @@ void (async () => {
       // 企业微信会话只对本机管理身份可见：服务端有变化时只给这种身份的 /events 推提示帧，
       // 收到才读一次（见 store.ts 的 readProviderSessions）；纯飞书部署收不到提示，不发这条请求。
       canReadProviderSessions: () => ui.authed,
+      onBoardSnapshot: dingRoster.onSessionSnapshot,
       onSessionSnapshot: roster.onSessionSnapshot,
     }),
     afterNextPaint,

@@ -34,6 +34,28 @@ describe('quotaFallbackChain config', () => {
     expect(normalizeQuotaFallbackChainConfig(undefined, CLAUDE_BOT)).toEqual({});
   });
 
+  it('keeps a non-default switch notice destination and drops the default one', () => {
+    const steps = [{ cliId: 'traex', model: 'GPT-6.1-Sol' }];
+    for (const notice of ['owner-dm', 'off'] as const) {
+      expect(normalizeQuotaFallbackChainConfig({ enabled: true, steps, notice }, CLAUDE_BOT))
+        .toEqual({ config: { enabled: true, kinds: ['usage', 'rate'], steps, notice } });
+    }
+    expect(normalizeQuotaFallbackChainConfig({ enabled: true, steps, notice: 'thread' }, CLAUDE_BOT))
+      .toEqual({ config: { enabled: true, kinds: ['usage', 'rate'], steps } });
+    const unknownNotice = normalizeQuotaFallbackChainConfig({ enabled: true, steps, notice: 'group' }, CLAUDE_BOT);
+    // The typo falls back to thread (notice dropped from config) and surfaces a
+    // warning that names the field; the exact log wording is not the contract.
+    expect(unknownNotice.config).toEqual({ enabled: true, kinds: ['usage', 'rate'], steps });
+    expect(unknownNotice.warning).toEqual(expect.any(String));
+    expect(unknownNotice.warning).toContain('notice');
+  });
+
+  it('treats an explicit null notice as unset (thread default) without a warning', () => {
+    const steps = [{ cliId: 'traex', model: 'GPT-6.1-Sol' }];
+    expect(normalizeQuotaFallbackChainConfig({ enabled: true, steps, notice: null }, CLAUDE_BOT))
+      .toEqual({ config: { enabled: true, kinds: ['usage', 'rate'], steps } });
+  });
+
   it.each([
     ['returns to a CLI it left', [{ cliId: 'traex', model: 'GPT-6.1-Sol' }, { cliId: 'claude-code', model: 'sonnet' }], /returns to claude-code/],
     ['repeats the bot default', [{ cliId: 'claude-code', model: 'claude-opus-5-5' }], /repeats the previous/],
@@ -48,6 +70,26 @@ describe('quotaFallbackChain config', () => {
     const result = normalizeQuotaFallbackChainConfig({ enabled: true, steps }, CLAUDE_BOT);
     expect(result.config).toBeUndefined();
     expect(result.error).toMatch(error);
+  });
+
+  it('keeps the chain from bots.json when only its notice is misspelled', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'quota-chain-notice-'));
+    const path = join(dir, 'bots.json');
+    const previous = process.env.BOTS_CONFIG;
+    try {
+      process.env.BOTS_CONFIG = path;
+      writeFileSync(path, JSON.stringify([
+        { larkAppId: 'cli_chainnotice', larkAppSecret: 'fixture', cliId: 'claude-code',
+          quotaFallbackChain: { enabled: true, steps: [{ cliId: 'traex', model: 'GPT-6.1-Sol' }], notice: 'owner_dm' } },
+      ]));
+      expect(loadBotConfigs().map(bot => bot.quotaFallbackChain)).toEqual([
+        { enabled: true, kinds: ['usage', 'rate'], steps: [{ cliId: 'traex', model: 'GPT-6.1-Sol' }] },
+      ]);
+    } finally {
+      if (previous === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = previous;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('loads a valid chain from bots.json and disables an invalid one as a unit', () => {
@@ -71,6 +113,20 @@ describe('quotaFallbackChain config', () => {
       else process.env.BOTS_CONFIG = previous;
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('takes refusal only when listed, and rejects unknown kinds as a unit', () => {
+    const steps = [{ cliId: 'claude-code', model: 'claude-opus-4-8' }];
+    expect(normalizeQuotaFallbackChainConfig({ enabled: true, steps }, CLAUDE_BOT).config?.kinds).toEqual(['usage', 'rate']);
+    expect(normalizeQuotaFallbackChainConfig({ enabled: true, kinds: ['rate', 'refusal', 'refusal'], steps }, CLAUDE_BOT).config?.kinds)
+      .toEqual(['rate', 'refusal']);
+    expect(normalizeQuotaFallbackChainConfig({ enabled: true, kinds: ['refusal'], steps }, CLAUDE_BOT).config?.kinds)
+      .toEqual(['refusal']);
+    const bad = normalizeQuotaFallbackChainConfig({ enabled: true, kinds: ['usage', 'safety'], steps }, CLAUDE_BOT);
+    expect(bad.config).toBeUndefined();
+    expect(bad.error).toBe('quotaFallbackChain.kinds accepts only usage, rate and refusal');
+    expect(normalizeQuotaFallbackChainConfig({ enabled: true, kinds: 'refusal', steps }, CLAUDE_BOT).error)
+      .toBe('quotaFallbackChain.kinds must be an array containing usage, rate and/or refusal');
   });
 
   it('applies the bot-level launch constraints of a per-session CLI choice', () => {
@@ -100,6 +156,7 @@ describe('quotaFallbackChain progression', () => {
 
   it('only reacts to the configured limit kinds', () => {
     expect(nextQuotaFallbackStep(config, undefined, 'rate')).toBeUndefined();
+    expect(nextQuotaFallbackStep(config, undefined, 'refusal')).toBeUndefined();
     expect(nextQuotaFallbackStep(undefined, undefined, 'usage')).toBeUndefined();
   });
 
@@ -135,6 +192,15 @@ describe('quotaFallbackChain handoff prompt', () => {
     const prompt = buildQuotaFallbackPrompt({ ...base, freshCli: true });
     expect(prompt).toContain('会话记录没找到');
     expect(prompt).toContain('botmux history');
+  });
+
+  it('tells a resumed conversation that a safety refusal, not quota, caused the switch', () => {
+    const quota = buildQuotaFallbackPrompt({ ...base, freshCli: false });
+    const refusal = buildQuotaFallbackPrompt({ ...base, freshCli: false, kind: 'refusal' });
+    expect(quota).toContain('额度');
+    expect(refusal).toContain('安全拦截');
+    expect(refusal).not.toContain('额度');
+    expect(refusal.endsWith('把登录页的报错修掉')).toBe(true);
   });
 
   it('asks a resumed conversation only to continue the interrupted request', () => {
