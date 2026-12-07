@@ -358,6 +358,7 @@ import {
 } from './workflows/v3/session-relay-client.js';
 import { fetchDaemonIpc, loadDaemonIpcSecret } from './core/daemon-ipc-auth.js';
 import { postSessionScopedSignal } from './core/session-scoped-signal.js';
+import { findBotsInviteSessionContextLeak } from './cli/bots-invite-local.js';
 import {
   SANDBOX_STATUS_NOTE,
   detectSandboxContext,
@@ -23407,13 +23408,11 @@ async function tryAutoAddPlatformBot(
   }
 }
 
-/** Session-routing variables a botmux worker exports into the agent's shell. Any
- *  of them on a process that is not an attested session means "agent shell with
- *  some variables stripped", never "host terminal". */
-const BOTS_INVITE_SESSION_ENV = [
-  'BOTMUX_SESSION_ID', 'BOTMUX_LARK_APP_ID', 'BOTMUX_TURN_ID', 'BOTMUX_ORIGIN_CHANNEL_ID',
-  'BOTMUX_SEND_RELAY', 'BOTMUX_DISPATCH_ATTEMPT', 'BOTMUX_CHAT_ID', 'BOTMUX_DAEMON_IPC_PORT',
-] as const;
+/**
+ * Session-context marker classification for the host-terminal fallback lives in
+ * {@link findBotsInviteSessionContextLeak} (pure + unit-tested), including the
+ * frozen owner-identity markers.
+ */
 
 interface BotsInviteTurn {
   sessionId: string;
@@ -23576,7 +23575,7 @@ async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; js
     }
     if (process.env.BOTMUX_LARK_APP_ID === proxyAppId) await registerSelfFromCredFile();
   } else {
-    const leaked = BOTS_INVITE_SESSION_ENV.filter(k => process.env[k]?.trim());
+    const leaked = findBotsInviteSessionContextLeak(process.env);
     if (leaked.length > 0 || detectSandboxContext().inSandbox) {
       fail('当前进程带有 botmux 会话环境或运行在沙箱里，但核验不到本轮会话，拒绝补人。'
         + '会话外请在宿主终端直接执行。');

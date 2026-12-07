@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  findBotsInviteSessionContextLeak,
   localInviteJsonStatus,
   parseBotsInviteMode,
   resolveInviteBotRefs,
@@ -33,6 +34,22 @@ describe('parseBotsInviteMode', () => {
     expect(parseBotsInviteMode(['--bot', '--json-status']).kind).toBe('error');
     expect(parseBotsInviteMode(['--bot', 'A', '--chat']).kind).toBe('error');
     expect(parseBotsInviteMode(['--bot', 'A', '--chat', 'oc_1', '--chat', 'oc_2']).kind).toBe('error');
+  });
+});
+
+describe('findBotsInviteSessionContextLeak', () => {
+  it('flags routing markers and the frozen owner identity markers', () => {
+    const leak = findBotsInviteSessionContextLeak({
+      BOTMUX_CHAT_ID: 'oc_1',
+      BOTMUX_OWNER_OPEN_ID: 'ou_owner',
+      __OWNER_OPEN_ID: 'ou_owner',
+    });
+    expect(leak).toEqual(expect.arrayContaining(['BOTMUX_CHAT_ID', 'BOTMUX_OWNER_OPEN_ID', '__OWNER_OPEN_ID']));
+  });
+
+  it('returns empty for a clean host terminal and ignores blank values', () => {
+    expect(findBotsInviteSessionContextLeak({ PATH: '/usr/bin:/bin', HOME: '/home/ops' })).toEqual([]);
+    expect(findBotsInviteSessionContextLeak({ BOTMUX_SESSION_ID: '   ', __OWNER_OPEN_ID: '' })).toEqual([]);
   });
 });
 
