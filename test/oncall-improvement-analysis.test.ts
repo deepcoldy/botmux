@@ -275,4 +275,27 @@ describe('Oncall analyzer boundary', () => {
     });
     expect(JSON.stringify(sensitive.detail)).not.toContain('REAL_SECRET_VALUE');
   });
+
+  it('blocks unknown concatenated *key credentials at the target gate but keeps ordinary -key words (R2 P2-1)', () => {
+    for (const name of ['mykey', 'dbkey', 'sshkey', 'hmackey', 'sharedkey', 'serverkey']) {
+      const target = {
+        id: `skill-${name}`, kind: 'skill' as const,
+        path: `/home/u/.agents/skills/${name}/SKILL.md`,
+        content: `run tool --${name} DO_NOT_USE_REAL_VALUE\n`,
+      };
+      let caught: unknown;
+      try { prepareImprovementTargets([target]); } catch (err) { caught = err; }
+      expect(caught).toBeInstanceOf(SensitiveTargetContentError);
+      if (caught instanceof SensitiveTargetContentError) {
+        expect(JSON.stringify(caught.detail)).not.toContain('DO_NOT_USE_REAL_VALUE');
+      }
+    }
+
+    const ordinary = {
+      id: 'skill-ordinary-key-words', kind: 'skill' as const,
+      path: '/home/u/.agents/skills/notes/SKILL.md',
+      content: 'docs: monkey=banana, hotkey=Ctrl+C, turkey=food, and `--keyword <logid>`\n',
+    };
+    expect(() => prepareImprovementTargets([ordinary])).not.toThrow();
+  });
 });

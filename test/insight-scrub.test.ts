@@ -104,4 +104,43 @@ describe('insight scrub', () => {
     expect(Date.now() - t0).toBeLessThan(1000);
     expect(out).toBe(hostile);
   });
+
+  // R2 P2-1 (review 6221665330): unknown lowercase concatenated *key names
+  // must stay redacted — the gate is fail-closed, not an allowlist of compounds.
+  it('fails closed on unknown concatenated *key credential identifiers', () => {
+    for (const name of ['mykey', 'dbkey', 'sshkey', 'hmackey', 'sharedkey', 'serverkey', 'passkey', 'rediskey', 'publickey']) {
+      expect(scrubSecrets(`${name}=DO_NOT_USE_REAL_VALUE`)).toBe(`${name}=<redacted>`);
+      expect(scrubSecrets(`cmd --${name} DO_NOT_USE_REAL_VALUE`)).toBe(`cmd --${name} <redacted>`);
+    }
+  });
+
+  // The trailing-*key default-deny must not reintroduce the original false
+  // positives for ordinary English/UI words that happen to end in -key.
+  it('keeps ordinary words ending in -key unredacted', () => {
+    const clean = [
+      'monkey=banana',
+      'monkeys in the tree',
+      'turkey for dinner',
+      'hockey practice',
+      'donkey cart',
+      'jockey rider',
+      'whiskey glass',
+      'hotkey=Ctrl+C',
+      'Mickey Mouse',
+    ].join('\n');
+    expect(scrubSecrets(clean)).toBe(clean);
+  });
+
+  // R2 P2-2: whitespace-free non-secret chains made the greedy-value + rewind
+  // scan quadratic (~3s at 256KiB). The split candidate scan must stay linear.
+  it('stays linear on whitespace-free non-secret key chains', () => {
+    const chains = ['keyword:'.repeat(32_768), 'keyboard='.repeat(29_127)]; // ~256KiB each
+    for (const hostile of chains) {
+      const t0 = Date.now();
+      const out = scrubSecrets(hostile);
+      const ms = Date.now() - t0;
+      expect(ms).toBeLessThan(1000);
+      expect(out).toBe(hostile);
+    }
+  });
 });
