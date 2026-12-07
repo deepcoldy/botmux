@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   GROK_COMMON_REASONING_EFFORTS,
   GROK_REASONING_EFFORTS,
+  cliModelMayKeepReasoningEffort,
   cliModelSupportsReasoningEffort,
   codexModelSupportsReasoningEffort,
   codexReasoningEffortsForModel,
@@ -64,6 +65,26 @@ describe('Codex model-aware reasoning efforts', () => {
   it('allows max but not ultra for luna', () => {
     expect(codexModelSupportsReasoningEffort('gpt-5.6-luna', 'max')).toBe(true);
     expect(codexModelSupportsReasoningEffort('gpt-5.6-luna', 'ultra')).toBe(false);
+  });
+
+  it('resolves provider-prefixed config values to the same table row', () => {
+    for (const model of ['gpt-6-luna', 'gateway/gpt-6-luna', 'custom.gateway/gpt-6-luna', ' CUSTOM.Gateway/GPT-6-Luna ']) {
+      expect(codexReasoningEffortsForModel(model)).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+      expect(codexModelSupportsReasoningEffort(model, 'max')).toBe(true);
+      expect(codexModelSupportsReasoningEffort(model, 'ultra')).toBe(false);
+    }
+    expect(codexReasoningEffortsForModel('custom.gateway/gpt-6.1-sol')).toContain('ultra');
+    // The keep-rule runs where no catalogue is available; it must agree.
+    expect(cliModelMayKeepReasoningEffort('codex', 'custom.gateway/gpt-6-luna', 'max')).toBe(true);
+    expect(cliModelMayKeepReasoningEffort('codex', 'custom.gateway/gpt-6-luna', 'ultra')).toBe(false);
+  });
+
+  it('keeps catalogue lookups on the verbatim slug, not the stripped key', () => {
+    const catalog = [
+      { slug: 'gateway/gpt-6-luna', reasoningEfforts: ['low', 'medium', 'high'] },
+      { slug: 'gpt-6-luna', reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+    ];
+    expect(codexReasoningEffortsForModel('gateway/gpt-6-luna', catalog)).toEqual(['low', 'medium', 'high']);
   });
 
   it('fails closed to the four-level common intersection for unknown models', () => {

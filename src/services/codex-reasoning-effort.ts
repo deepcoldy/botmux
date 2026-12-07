@@ -143,10 +143,23 @@ export function isCodexReasoningEffort(value: unknown): value is CodexReasoningE
   return typeof value === 'string' && CODEX_REASONING_EFFORTS.includes(value as CodexReasoningEffort);
 }
 
-/** Levels the static table has verified for exactly this model; undefined when
- *  the table has no row for it. */
-function verifiedCodexReasoningEfforts(model: string | undefined): readonly CodexReasoningEffort[] | undefined {
+/** The capability tables key on the bare model name, while bot config carries
+ *  the transport it goes through (`gateway/gpt-6-luna`, `custom.<id>/…`). Strip
+ *  that routing prefix so a prefixed id is not mistaken for an unknown model
+ *  and silently capped at the common four. Catalogue slugs stay untouched:
+ *  those are the runtime's own names and must match verbatim. */
+function modelCatalogKey(model: string | undefined): string {
   const normalized = model?.trim().toLowerCase() ?? '';
+  const withoutCustom = normalized.replace(/^custom\./, '');
+  const slash = withoutCustom.lastIndexOf('/');
+  return slash === -1 ? withoutCustom : withoutCustom.slice(slash + 1);
+}
+
+/** Levels the static table has verified for exactly this model; undefined when
+ *  the table has no row for it. Provider-prefixed config values resolve to the
+ *  same row as the bare model name. */
+function verifiedCodexReasoningEfforts(model: string | undefined): readonly CodexReasoningEffort[] | undefined {
+  const normalized = modelCatalogKey(model);
   if (SIX_LEVEL_MODELS.has(normalized)) return CODEX_REASONING_EFFORTS;
   if (FIVE_LEVEL_MODELS.has(normalized)) return CODEX_REASONING_EFFORTS.slice(0, 5);
   return undefined;
