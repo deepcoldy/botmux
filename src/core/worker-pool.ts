@@ -1416,7 +1416,7 @@ import { botProviderRecoveryPolicy, providerRecoveryPacing } from './provider-re
 import { PROVIDER_RETRY_HINT_MAX_AHEAD_MS } from '../services/provider-retry-hint.js';
 import { publishAttentionPatch, publishClosedSessionPatch, raiseDaemonAttention } from './session-activity.js';
 import { isOrdinaryImTurnId } from './ordinary-im-turn.js';
-import { isSerialGroupInput, shouldQueueAfterActiveTurn, trustedSessionController } from './trusted-session-controller.js';
+import { foreignBotInputWaitsForActiveTurn, isSerialGroupInput, shouldQueueAfterActiveTurn, trustedSessionController } from './trusted-session-controller.js';
 import {
   attachOrdinaryTurnRecovery,
   beginOrdinaryTurnRecovery,
@@ -23912,6 +23912,13 @@ function sendWorkerInputUnmetered(
     ...(opts.botSteerRequested ? { botSteerRequested: true as const } : {}),
   });
   const foreignBotInput = activeTurnQueue && !explicitSerialInput && !isSerialGroupInput(ds, opts.trustedCaller);
+  // The `@steer` that let a foreign bot past the Queue rule also lets it pass
+  // bot inputs that rule already holds in the worker (promoteInteractiveInputPastSchedules).
+  // Only where that rule applies: not durable delivery, a serial input, or a
+  // session the rule skips (Codex App, Remote Runner, adopted).
+  const steeredBotInput = !!opts.foreignBotSender && !!opts.botSteerRequested
+    && opts.dispatchAttempt === undefined && !explicitSerialInput && !isSerialGroupInput(ds, opts.trustedCaller)
+    && foreignBotInputWaitsForActiveTurn(ds, { foreignBotSender: true });
   // Route through sendWorkerSessionInput so an in-flight routing transfer
   // buffers this turn instead of dropping it (master's transfer input gate),
   // while preserving PR #597's accepted-dispatch ledger + reply-context wiring.
@@ -23953,6 +23960,7 @@ function sendWorkerInputUnmetered(
     // even while the experimental cross-principal gate is disabled.
     ...(explicitSerialInput || activeTurnQueue ? { queueAfterActiveTurn: true as const } : {}),
     ...(foreignBotInput ? { foreignBotInput: true as const } : {}),
+    ...(steeredBotInput ? { steeredBotInput: true as const } : {}),
     ...(vcMeetingImTurnOrigin
       ? { vcMeetingImTurnOrigin }
       : {}),
@@ -31219,6 +31227,12 @@ function setupWorkerHandlers(
         break;
       }
       case 'terminal_turn_started': {
+        // Track execution identity in every prompt mode, even where reply-context
+        // capture below is disabled. A newer local turn supersedes the old one;
+        // an out-of-order terminal may only clear its own id.
+        if (ownsLifecycleMutation() && isTerminalTypedTurnId(msg.turnId)) {
+          ds.activeTerminalLocalTurn = { turnId: msg.turnId, workerGeneration };
+        }
         if (sessionPromptInjection(ds) !== 'none' || ds.adoptedFrom || ds.session.adoptedFrom
           || ds.session.vcMeetingReceiver || !ds.chatId.startsWith('oc_')
           || !Number.isFinite(msg.startedAtMs)) break;
@@ -37150,6 +37164,10 @@ function setupWorkerHandlers(
         // to a notice: clear the epoch so a later stuck-working self-heal is not
         // permanently suppressed by stale liveness.
         if (isTerminalTypedTurnId(msg.turnId)) {
+          if (ds.activeTerminalLocalTurn?.turnId === msg.turnId
+            && ds.activeTerminalLocalTurn.workerGeneration === workerGeneration) {
+            ds.activeTerminalLocalTurn = undefined;
+          }
           workersWithLiveWorkingStatus.delete(worker);
           closePostTerminalLiveWorkEpisode(ds);
         }

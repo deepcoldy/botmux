@@ -21954,9 +21954,9 @@ async function cmdCreateGroupTeam(rest: string[]): Promise<void> {
  */
 async function postAsk(body: Record<string, unknown>): Promise<import('./core/ask-types.js').AskResult> {
   type AskResult = import('./core/ask-types.js').AskResult;
-  type AskError = Error & { exitCode: number; retryable: boolean };
-  const mkErr = (message: string, retryable: boolean): AskError =>
-    Object.assign(new Error(message), { exitCode: 3, retryable });
+  type AskError = Error & { exitCode: number; retryable: boolean; askErrorCode?: string };
+  const mkErr = (message: string, retryable: boolean, askErrorCode?: string): AskError =>
+    Object.assign(new Error(message), { exitCode: 3, retryable, ...(askErrorCode ? { askErrorCode } : {}) });
 
   const larkAppId = body.larkAppId as string;
   const daemon = findDaemon(larkAppId);
@@ -21983,13 +21983,21 @@ async function postAsk(body: Record<string, unknown>): Promise<import('./core/as
 
   if (!res.ok) {
     let errBody = '';
-    try { errBody = (await res.text()).slice(0, 200); } catch { /* */ }
+    // The daemon's error code lets a permission hook say why it denied
+    // (e.g. a stale origin is not a card delivery failure).
+    let askErrorCode: string | undefined;
+    try {
+      const text = await res.text();
+      errBody = text.slice(0, 200);
+      const error = JSON.parse(text)?.error;
+      if (typeof error === 'string' && /^[a-z][a-z0-9_]{0,79}$/.test(error)) askErrorCode = error;
+    } catch { /* a non-JSON body keeps only the HTTP status */ }
     // Only transient server states are retryable. A deterministic 4xx (bad
     // body, capability denied, unsupported chat) will fail identically forever;
     // 502/503/504 mean the daemon is up but not ready (startup window) → retry.
     // Shared pure classifier (unit-tested directly — codex P1-3 seam).
     const retryable = isRetryableAskHttpStatus(res.status);
-    throw mkErr(`botmux ask: daemon HTTP ${res.status}: ${errBody}`, retryable);
+    throw mkErr(`botmux ask: daemon HTTP ${res.status}: ${errBody}`, retryable, askErrorCode);
   }
 
   try {
@@ -22576,6 +22584,7 @@ export async function runHook(
   // Blocking here keeps Claude spinning; the native picker never renders.
   const deadline = Date.now() + timeoutMs;
   const abandonAsk = new AbortController();
+  let askFailureCode: string | undefined;
   const awaitAsk = async (): Promise<import('./core/ask-types.js').AskResult | null> => {
     let attempt = 0;
     while (true) {
@@ -22583,6 +22592,7 @@ export async function runHook(
         return await postAskFn(body);
       } catch (err) {
         if (abandonAsk.signal.aborted) return null;
+        askFailureCode = (err as { askErrorCode?: string } | undefined)?.askErrorCode;
         // Retry ONLY genuinely transient failures (daemon unreachable / network /
         // 502-503-504 startup-not-ready — see postAsk's `retryable`). That is the
         // restart-in-progress case. A deterministic error (4xx bad body /
@@ -22644,7 +22654,7 @@ export async function runHook(
   } else {
     result = await awaitAsk();
   }
-  if (!result) return unresolved(PERMISSION_DENY_UNDELIVERED);
+  if (!result) return unresolved(permissionFailureMessage(askFailureCode));
 
   if (permissionParsed && adapter.formatPermissionDecision) {
     return { stdout: permissionDecisionFromResult(result, timeoutMs, adapter.formatPermissionDecision) };
@@ -22730,10 +22740,25 @@ const PERMISSION_RESOLVED_BY_CLI =
   'This permission request was already resolved in Claude Code itself, so the Lark/Feishu card no longer applies.';
 
 // 以下 message 是回给模型看的（Claude 把 deny message 作为工具结果交给模型），
-// 所以用英文并直接给出可执行的下一步。
+// 所以用英文并直接给出可执行的下一步。下一步只能是找人确认：不能引导模型改写操作
+// 去绕开确认框，那等于让模型自己规避审批。
+const PERMISSION_DENY_NOT_BYPASS =
+  'Do not rewrite or split the operation to avoid the confirmation; ask the user in chat before trying it again.';
 const PERMISSION_DENY_UNDELIVERED =
   'botmux could not deliver this permission request to the user (the terminal confirmation dialog is not visible from Lark/Feishu), so it was denied automatically. '
-  + 'Rewrite the operation so it does not need interactive confirmation, or ask the user in chat.';
+  + PERMISSION_DENY_NOT_BYPASS;
+
+/** The daemon refused or dropped the ask because it could not tie it to the
+ *  current session, worker and turn: say so instead of "could not deliver". */
+const PERMISSION_IDENTITY_CODES = new Set(['permission_origin_changed', 'origin_unproven']);
+
+function permissionFailureMessage(code: string | undefined): string {
+  if (!code || !PERMISSION_IDENTITY_CODES.has(code)) return PERMISSION_DENY_UNDELIVERED;
+  return `[${code}] The identity of this permission request could not be verified: botmux could not tie it to the current session, worker and turn `
+    + '(for example after a restart or a turn change), so it was denied automatically. '
+    + 'This is not a card delivery failure, and no approval was granted. '
+    + PERMISSION_DENY_NOT_BYPASS;
+}
 
 function permissionDecisionFromResult(
   result: import('./core/ask-types.js').AskResult,
@@ -22745,15 +22770,15 @@ function permissionDecisionFromResult(
     if (permissionAnswerAllows(result)) return format(true);
     return format(false, comment
       ? `The user did not approve this operation. They replied in Lark/Feishu: ${comment.slice(0, 1000)}`
-      : 'The user denied this operation in Lark/Feishu. Do not retry it as-is; choose a different approach or ask the user.');
+      : `The user denied this operation in Lark/Feishu. ${PERMISSION_DENY_NOT_BYPASS}`);
   }
   if (result.kind === 'timedOut') {
     const minutes = Math.max(1, Math.round(timeoutMs / 60_000));
     return format(false,
       `No one approved this permission request within ${minutes} min (the terminal confirmation dialog is not visible from Lark/Feishu), so it was denied automatically. `
-      + 'Rewrite the operation so it does not need interactive confirmation (for example, use a literal path or "${VAR:?}" instead of a bare variable in rm), or ask the user in chat.');
+      + PERMISSION_DENY_NOT_BYPASS);
   }
-  return format(false, PERMISSION_DENY_UNDELIVERED);
+  return format(false, permissionFailureMessage(result.failureCode));
 }
 
 /**

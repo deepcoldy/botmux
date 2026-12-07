@@ -28,6 +28,8 @@ import { createAskPersistStore } from '../src/core/ask-persist-store.js';
 import { askResponseBody, parseAskBody, registerAskForResponse, verifiedAskMention } from '../src/core/ask-api.js';
 import { codexAsyncAnswerNeedsRawInput, codexAsyncAskOriginEligible } from '../src/services/codex-async-user-input.js';
 import { NATIVE_STANDALONE_ASK_ORIGIN } from '../src/core/ask-types.js';
+import { isHookPermissionAsk } from '../src/core/ask-hook/types.js';
+import { getHookAdapter } from '../src/core/ask-hook/registry.js';
 import { authorizeSessionScopedIpc, bindSessionScopedIpcIdentity } from '../src/core/daemon-ipc-session-auth.js';
 import { frozenReplyContextForTurn } from '../src/core/reply-target.js';
 import { isSilentMessageListenerSession } from '../src/core/message-listener-silence.js';
@@ -115,6 +117,7 @@ function post(body: Record<string, unknown>, options: { replyCardTarget?: unknow
     jsonRes: (_res: unknown, status: number, payload: unknown) => { responses.push({ status, payload }); },
     parseAskBody,
     NATIVE_STANDALONE_ASK_ORIGIN,
+    isHookPermissionAsk, getHookAdapter,
     findActiveBySessionId: (id: string) => id === SESSION ? ds : undefined,
     shouldReturnAskStartupNotReady: () => false,
     isTrustedHostIpcRequest: () => true,
