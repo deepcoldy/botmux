@@ -250,6 +250,66 @@ export const LOCAL_INVITE_BATCH_SIZE = 5;
  *  visibility lag before declaring a definite shortfall. */
 export const LOCAL_INVITE_READBACK_DELAY_MS = 1_200;
 
+/** How one ACK-ok target is evidenced by the post-add member read-back. */
+export type InviteReadBackVerdict =
+  | { status: 'confirmed-app' }
+  | { status: 'confirmed-name' }
+  | { status: 'missing' };
+
+/**
+ * Reconcile ACK-ok invite targets against post-add member rows with fail-closed
+ * identity rules. The observer-scoped member API may omit appId for pure remote
+ * bots (only a bot_id handle + display name), so display-name matching is
+ * allowed, but:
+ *  - a row carrying a NON-EMPTY appId different from the target's is bound to
+ *    another bot and can never evidence this target (a same-named row bound to
+ *    `cli_other` is not evidence for `cli_wanted`);
+ *  - a name-only row can confirm AT MOST ONE target (one-to-one assignment in
+ *    target order): two same-named targets cannot share a single name row;
+ *  - authoritative appId matches do not consume name rows.
+ * The retry decision and the final settlement in {@link runLocalInvite} both use
+ * this function so the two cannot diverge.
+ */
+export function reconcileInviteReadBack(
+  targets: readonly InviteTarget[],
+  rows: readonly ReadBackMember[],
+): Map<string, InviteReadBackVerdict> {
+  const verdicts = new Map<string, InviteReadBackVerdict>();
+  const claimedNameRows = new Set<number>();
+
+  // Authoritative appId confirmations first.
+  for (const t of targets) {
+    if (rows.some(r => !!r.larkAppId && r.larkAppId === t.larkAppId)) {
+      verdicts.set(t.larkAppId, { status: 'confirmed-app' });
+    }
+  }
+
+  // Name-based confirmation for the rest, one-to-one in target order.
+  for (const t of targets) {
+    if (verdicts.has(t.larkAppId)) continue;
+    const name = t.botName.trim();
+    if (!name) {
+      verdicts.set(t.larkAppId, { status: 'missing' });
+      continue;
+    }
+    const candidateIdx: number[] = [];
+    rows.forEach((r, idx) => {
+      if (claimedNameRows.has(idx)) return;
+      if ((r.displayName ?? '').trim() !== name) return;
+      // Explicitly bound to a different app → that row belongs to another bot.
+      if (r.larkAppId && r.larkAppId !== t.larkAppId) return;
+      candidateIdx.push(idx);
+    });
+    if (candidateIdx.length === 0) {
+      verdicts.set(t.larkAppId, { status: 'missing' });
+    } else {
+      claimedNameRows.add(candidateIdx[0]);
+      verdicts.set(t.larkAppId, { status: 'confirmed-name' });
+    }
+  }
+  return verdicts;
+}
+
 export async function runLocalInvite(
   input: { proxyAppId: string; chatId: string; targets: readonly InviteTarget[] },
   deps: LocalInviteDeps,
@@ -298,23 +358,17 @@ export async function runLocalInvite(
   // of membership — Feishu has returned success while the bot never appeared
   // (documented in services/groups-store.ts getChatBotCount; create-group does
   // the same reconciliation). Re-read membership once after a short delay for
-  // visibility lag, then downgrade ACK-ok-but-absent targets to failures so the
-  // CLI never reports them as confirmed `added`/`ok:true`. A failed read-back
-  // only warns (cannot invent a shortfall), matching create-group semantics.
+  // visibility lag, then downgrade ACK-ok targets without valid identity
+  // evidence to failures so the CLI never reports false `added`/`ok:true`.
+  // The retry decision and final settlement share reconcileInviteReadBack.
+  // A failed read-back only warns (cannot invent a shortfall), matching
+  // create-group semantics.
   if (deps.readBackPresent && toAdd.length > 0) {
     const delay = deps.readBackDelay
       ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
-    // Presence predicate: appId match is authoritative; for pure remote bots the
-    // observer-scoped member API only carries bot_id + display name (larkAppId
-    // is empty), so fall back to the roster display name. A name hit after a
-    // successful add ACK is sufficient to avoid a false failure, but is flagged
-    // as name-only confirmation below.
-    const isPresent = (t: InviteTarget, rows: ReadBackMember[]): boolean => {
-      if (rows.some(m => !!m.larkAppId && m.larkAppId === t.larkAppId)) return true;
-      const name = t.botName.trim();
-      return !!name && rows.some(m => (m.displayName ?? '').trim() === name);
-    };
+    const ackedTargets = toAdd.filter(t => results.get(t.larkAppId)?.ok);
     let members: ReadBackMember[] | null = null;
+    let verdicts = new Map<string, InviteReadBackVerdict>();
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         members = await deps.readBackPresent(proxyAppId, chatId);
@@ -323,30 +377,27 @@ export async function runLocalInvite(
         members = null;
         break;
       }
-      const ackedMissing = toAdd.some(t => results.get(t.larkAppId)?.ok && !isPresent(t, members!));
-      if (!ackedMissing) break;
+      verdicts = reconcileInviteReadBack(ackedTargets, members);
+      const allConfirmed = ackedTargets.every(t => verdicts.get(t.larkAppId)?.status !== 'missing');
+      if (allConfirmed) break;
       if (attempt === 0) await delay(LOCAL_INVITE_READBACK_DELAY_MS);
     }
     if (members) {
       const nameOnlyConfirmed: string[] = [];
-      for (const t of toAdd) {
-        const r = results.get(t.larkAppId);
-        if (!r?.ok) continue;
-        const byApp = members.some(m => !!m.larkAppId && m.larkAppId === t.larkAppId);
-        if (byApp) continue;
-        const name = t.botName.trim();
-        const nameHit = !!name && members.some(m => (m.displayName ?? '').trim() === name);
-        if (nameHit) {
+      for (const t of ackedTargets) {
+        const verdict = verdicts.get(t.larkAppId);
+        if (verdict?.status === 'confirmed-app') continue;
+        if (verdict?.status === 'confirmed-name') {
           nameOnlyConfirmed.push(t.botName);
           continue;
         }
         results.set(t.larkAppId, {
           ok: false,
-          error: '飞书已受理添加但写后回读未见该 bot 入群（可能有成员可见延迟，或群设置/群主审批拦截）；请核对群成员后重试',
+          error: '飞书已受理添加但写后回读未能确认该 bot 入群（同名成员可能属于其它应用，或存在成员可见延迟/群设置拦截）；请核对群成员后重试',
         });
       }
       if (nameOnlyConfirmed.length > 0) {
-        deps.warn?.(`写后回读中 ${nameOnlyConfirmed.join('、')} 仅按显示名确认入群（远端 bot 在成员接口无 appId 映射）；如需强身份核对请用 botmux bots list 复查。`);
+        deps.warn?.(`写后回读中 ${nameOnlyConfirmed.join('、')} 仅按显示名一对一确认入群（远端 bot 在成员接口无 appId 映射）；如需强身份核对请用 botmux bots list 复查。`);
       }
     }
   }

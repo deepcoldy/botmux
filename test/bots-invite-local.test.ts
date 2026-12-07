@@ -319,6 +319,55 @@ describe('runLocalInvite post-add read-back', () => {
     expect(r.added).toEqual([]);
     expect(r.failed.map(f => f.target.larkAppId)).toEqual(['cli_missing']);
   });
+
+  it('does not accept a same-name row already bound to a DIFFERENT app as evidence (R6 P2)', async () => {
+    // Target cli_wanted/Nova; the only Nova member row is bound to cli_other.
+    const readBackPresent = vi.fn(async () => members({ larkAppId: 'cli_other', displayName: 'Nova' }));
+    const wanted: InviteTarget = { larkAppId: 'cli_wanted', botName: 'Nova', source: 'federation:x' };
+    const warn = vi.fn();
+    const r = await runLocalInvite(
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [wanted] },
+      deps({ readBackPresent, readBackDelay: vi.fn(async () => {}), warn }),
+    );
+    if (!('added' in r)) throw new Error('unexpected refusal');
+    expect(r.ok).toBe(false);
+    expect(r.added.map(x => x.larkAppId)).toEqual([]);
+    expect(r.failed.map(f => f.target.larkAppId)).toEqual(['cli_wanted']);
+    // The cli_other-bound row must not produce a name-only confirmation warning.
+    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('Nova'));
+  });
+
+  it('cannot confirm two same-named targets from a single name-only row (one-to-one, R6 P2)', async () => {
+    const readBackPresent = vi.fn(async () => members({ larkAppId: undefined, displayName: 'Nova' }));
+    const a: InviteTarget = { larkAppId: 'cli_a', botName: 'Nova', source: 'federation:x' };
+    const b: InviteTarget = { larkAppId: 'cli_b', botName: 'Nova', source: 'federation:y' };
+    const r = await runLocalInvite(
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [a, b] },
+      deps({ readBackPresent, readBackDelay: vi.fn(async () => {}) }),
+    );
+    if (!('added' in r)) throw new Error('unexpected refusal');
+    // One row evidences at most one target (first in order); the other fails.
+    expect(r.added.map(x => x.larkAppId)).toEqual(['cli_a']);
+    expect(r.failed.map(f => f.target.larkAppId)).toEqual(['cli_b']);
+    expect(r.ok).toBe(false);
+  });
+
+  it('confirms two same-named targets when two distinct name-only rows exist', async () => {
+    const readBackPresent = vi.fn(async () => members(
+      { larkAppId: undefined, displayName: 'Nova' },
+      { larkAppId: undefined, displayName: 'Nova' },
+    ));
+    const a: InviteTarget = { larkAppId: 'cli_a', botName: 'Nova', source: 'federation:x' };
+    const b: InviteTarget = { larkAppId: 'cli_b', botName: 'Nova', source: 'federation:y' };
+    const r = await runLocalInvite(
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [a, b] },
+      deps({ readBackPresent, readBackDelay: vi.fn(async () => {}) }),
+    );
+    if (!('added' in r)) throw new Error('unexpected refusal');
+    expect(r.ok).toBe(true);
+    expect(r.added.map(x => x.larkAppId).sort()).toEqual(['cli_a', 'cli_b']);
+    expect(r.failed).toEqual([]);
+  });
 });
 
 describe('resolveInviteBotRefs excludedAppIds (R5 P2)', () => {
