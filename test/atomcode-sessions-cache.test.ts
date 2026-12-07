@@ -643,6 +643,10 @@ describe('atomcode-sessions stat-cache', () => {
       if (kind !== 'events-async' || hookPath !== sess.eventsPath || !armedEventsAsync) return;
       armedEventsAsync = false;
       appendFileSync(hookPath, `${JSON.stringify({ seq: 50, event: { kind: 'turn_end', turn: 1 } })}\n`);
+      // Re-pin mtime to the settled timestamp so the horizon gate stays eligible:
+      // this probe must isolate the pre/post-read signature guard, since the append
+      // alone would refresh mtime to "now" and let the horizon reject the cache.
+      utimesSync(hookPath, past, past);
     });
 
     const tornDiscover = await discoverAtomcodeSessions({ limit: 10, dataDir, targetId: `acp-${SESS_1}` });
@@ -679,6 +683,8 @@ describe('atomcode-sessions stat-cache', () => {
       armedIndexAsync = false;
       // Append trailing whitespace to the SAME open inode so fstatSync(fd) observes size change!
       appendFileSync(hookPath, '   \n');
+      // Keep mtime settled so the decisive rejection is the sigBefore/sigAfter guard.
+      utimesSync(hookPath, past, past);
     });
 
     const tornIdxDiscover = await discoverAtomcodeSessions({ limit: 10, dataDir, targetId: `acp-${SESS_1}` });
@@ -700,9 +706,11 @@ describe('atomcode-sessions stat-cache', () => {
       if (kind === 'index-sync' && hookPath === sess2.indexPath && armedIndexSync) {
         armedIndexSync = false;
         appendFileSync(hookPath, ' \n');
+        utimesSync(hookPath, past, past);
       } else if (kind === 'events-sync' && hookPath === sess2.eventsPath && armedEventsSync) {
         armedEventsSync = false;
         appendFileSync(hookPath, `${JSON.stringify({ seq: 9, event: { kind: 'turn_end', turn: 1 } })}\n`);
+        utimesSync(hookPath, past, past);
       }
     });
 
