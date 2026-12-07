@@ -95,6 +95,16 @@ describe('deriveSessionTaskStatus', () => {
     })).toEqual({ kind: 'needs_you', reason: 'interrupted', detail: 'api_error', at: T0 });
   });
 
+  it.each(['idle', 'dormant'])('a persisted task blocker needs you without in-memory attention (%s)', status => {
+    const facts = { status, lastMessageAt: T0 - 10, lastTurn: { turnId: 't1', outcome: 'no_output', at: T0, errorCode: 'task_blocked' } };
+    expect(deriveSessionTaskStatus(facts, T0 + 1))
+      .toEqual({ kind: 'needs_you', reason: 'interrupted', detail: 'task_blocked', at: T0 });
+    expect(deriveKanbanColumn(facts, T0 + 1)).toBe('in_review');
+    expect(deriveSessionTaskStatus({ ...facts, lastMessageAt: T0 + 1 }, T0 + 2).kind).toBe('idle');
+    expect(deriveSessionTaskStatus(facts, T0 + RECENT_TURN_WINDOW_MS).kind)
+      .toBe(status === 'dormant' ? 'idle' : 'needs_you');
+  });
+
   it('idle after a delivered turn is delivered, with time and first line', () => {
     expect(deriveSessionTaskStatus({ status: 'idle', lastMessageAt: T0 - 10, lastTurn: delivered(T0, 'PR 已开') }))
       .toEqual({ kind: 'delivered', at: T0, summary: 'PR 已开' });

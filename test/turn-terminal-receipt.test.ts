@@ -6,7 +6,7 @@ import { recoverEmptyImReply } from '../src/services/im-delivery-recovery.js';
  */
 import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -119,7 +119,7 @@ import { beginOrdinaryTurnRecovery, disposeOrdinaryTurnRecovery } from '../src/s
 import { beginFinalOutputDelivery, waitForFinalOutputDeliveryDrain } from '../src/core/final-output-delivery-drain.js';
 import { armSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
 import { buildTurnFailedCard, buildTurnTerminalFooterPatch, buildTurnTerminalReceiptCard } from '../src/im/lark/card-builder.js';
-import { getMessageDetail, updateMessage, resolveCardKitId, patchCardStreamElement, insertCardElements, replaceCardElement } from '../src/im/lark/client.js';
+import { addReaction, getMessageDetail, removeReaction, updateMessage, resolveCardKitId, patchCardStreamElement, insertCardElements, replaceCardElement } from '../src/im/lark/client.js';
 import { nextStepIdle, noteNextStepTurnStarted } from '../src/core/next-step-suggestion.js';
 import { nextStepIo } from '../src/core/next-step-io.js';
 import { recapIdle } from '../src/core/turn-recap-state.js';
@@ -145,6 +145,7 @@ import { outputSnapshot } from '../src/services/universal-output-handoff.js';
 import { controllerForSession } from '../src/core/session-controller.js';
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
+import { getSession } from '../src/services/session-store.js';
 const readOrigin = vi.mocked(readImDeliveryRecoveryOrigin);
 const readEvidence = vi.mocked(readImDeliveryRecoveryEvidence);
 const selectSummary = vi.mocked(generateDeliveryRecoverySummary);
@@ -1192,6 +1193,82 @@ describe('independent turn terminal receipt', () => {
     expect(requests).toEqual(asked ? [{ type: 'away_summary_focus', turnId: 'om_turn_away' }] : []);
     // Nothing goes on the card until the CLI writes the recap.
     expect(insertCardElements).not.toHaveBeenCalled();
+  });
+
+  it('takes a raised hand down only when a later auxiliary result of that turn resolves its blocker', async () => {
+    vi.mocked(getSession).mockReturnValue({ status: 'active' } as any);
+    try {
+      const ds = makeDs();
+      const turnId = 'om_turn_blocked';
+      bindLarkTurn(ds, turnId);
+      __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+      const at = Date.now() - 1_000;
+      const observed = (messageId: string, taskDelivery: 'blocked' | 'result', responseKind: 'final' | 'auxiliary', sentAtMs: number) => deliver(ds, {
+        type: 'explicit_reply_observed', turnId, messageId, responseKind, deliveryKind: 'current_session_send',
+        taskDelivery, sentAtMs, previewText: '权限已补，迁移跑完',
+      });
+      await observed('om_block', 'blocked', 'final', at);
+      expect(ds.session.turnDeliveryBlocks?.[turnId]).toMatchObject({ at, messageId: 'om_block' });
+      ds.agentAttention = { kind: 'blocked', reason: '缺权限', at, source: 'agent', turnId };
+      await observed('om_final', 'result', 'final', at + 1);
+      expect(ds.agentAttention).toBeDefined();
+      await observed('om_result', 'result', 'auxiliary', at + 2);
+      expect(ds.agentAttention).toBeUndefined();
+      expect(ds.session.turnDeliveryBlocks?.[turnId]).toMatchObject({ resolvedBy: 'om_result' });
+    } finally {
+      vi.mocked(getSession).mockReturnValue(undefined);
+    }
+  });
+
+  it('takes the hand down when the turn-end marker catch-up finds the resolving result', async () => {
+    vi.mocked(getSession).mockReturnValue({ status: 'active' } as any);
+    const markers = join(dataDir, 'turn-sends', 'sid-terminal-receipt.jsonl');
+    try {
+      const ds = makeDs();
+      const turnId = 'om_turn_blocked_catchup';
+      bindLarkTurn(ds, turnId);
+      __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+      const at = Date.now() - 1_000;
+      ds.agentAttention = { kind: 'blocked', reason: '缺权限', at, source: 'agent', turnId };
+      mkdirSync(join(dataDir, 'turn-sends'), { recursive: true });
+      writeFileSync(markers, [
+        { messageId: 'om_block', sentAtMs: at, responseKind: 'final', taskDelivery: 'blocked' },
+        { messageId: 'om_result', sentAtMs: at + 1, responseKind: 'auxiliary', taskDelivery: 'result', previewText: '权限已补' },
+      ].map(m => JSON.stringify({ turnId, deliveryKind: 'current_session_send', ...m })).join('\n'));
+      await deliver(ds, terminalMsg(turnId));
+      await settle(ds);
+      await vi.waitFor(() => expect(ds.agentAttention).toBeUndefined());
+      expect(ds.session.turnDeliveryBlocks?.[turnId]).toMatchObject({ messageId: 'om_block', resolvedBy: 'om_result' });
+    } finally {
+      rmSync(markers, { force: true });
+      vi.mocked(getSession).mockReturnValue(undefined);
+    }
+  });
+
+  it('takes the ack down without DONE when a required-reply turn ends blocked', async () => {
+    const ds = makeDs();
+    const turnId = 'om_required_blocked';
+    bindLarkTurn(ds, turnId, 'om_original_topic');
+    const appId = ds.larkAppId;
+    const sessionId = ds.session.sessionId;
+    ds.initConfig = { finalOutputHandoff: { version: 2, token: 'trial', frozenImOnly: true } } as DaemonSession['initConfig'];
+    outputDeliveryJournal(dataDir, appId).rememberSink(sessionId, turnId, {
+      kind: 'im', context: { target: { mode: 'thread', rootMessageId: 'om_original_topic' } },
+      chatId: ds.chatId, chatType: ds.chatType, answerRequired: true,
+    });
+    // `botmux send --attention --response-kind final`: the ledger holds the final, the marker says it is a blocker.
+    await new TurnSendLedger(dataDir).execute({ larkAppId: appId, sessionId, turnId, dispatchAttempt: 2 },
+      'final', 'attention', async () => 'om_block');
+    ds.pendingAckReactions = [{ messageId: turnId, reactionId: 'rid_blocked' }];
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+    await deliver(ds, {
+      type: 'explicit_reply_observed', turnId, messageId: 'om_block', responseKind: 'final',
+      deliveryKind: 'current_session_send', taskDelivery: 'blocked', sentAtMs: Date.now(), dispatchAttempt: 2,
+    });
+    await deliver(ds, terminalMsg(turnId, { dispatchAttempt: 2 }));
+    await settle(ds);
+    await vi.waitFor(() => expect(removeReaction).toHaveBeenCalledWith(appId, turnId, 'rid_blocked'));
+    expect(addReaction).not.toHaveBeenCalledWith(appId, turnId, expect.anything());
   });
 
   it('broadcasts a committed recap revocation through the active-session registry', () => {

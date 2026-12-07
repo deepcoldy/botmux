@@ -17578,6 +17578,12 @@ function notifyExplicitRepliesObserved(
       ...(marker.replyCardResponseKind ? { replyCardResponseKind: marker.replyCardResponseKind } : {}),
       ...(marker.responseKind ? { responseKind: marker.responseKind } : {}),
       ...(marker.terminalCarrier ? { terminalCarrier: marker.terminalCarrier } : {}),
+      // A blocker or result speaks only for the turn that sent it, never a borrowing successor.
+      ...(marker.taskDelivery && marker.turnId === turnId ? {
+        taskDelivery: marker.taskDelivery,
+        sentAtMs: marker.sentAtMs,
+        ...(marker.previewText ? { previewText: marker.previewText } : {}),
+      } : {}),
     });
   }
 }

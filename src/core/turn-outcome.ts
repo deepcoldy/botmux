@@ -10,6 +10,7 @@ import { SUPPORTED_LOCALES, t } from '../i18n/index.js';
 import * as sessionStore from '../services/session-store.js';
 import { shouldNotifyTurnFailure } from '../services/turn-failure-notice.js';
 import { NO_TRANSCRIPT_START_ERROR_CODE, preStartDiagnosticDetail } from '../services/pre-start-diagnostic.js';
+import type { BridgeSendMarker } from '../services/bridge-fallback-gate.js';
 export { NO_TRANSCRIPT_START_ERROR_CODE } from '../services/pre-start-diagnostic.js';
 import { logger } from '../utils/logger.js';
 import { dashboardEventBus } from './dashboard-events.js';
@@ -19,6 +20,7 @@ import {
   lastTurnCurrentThrough,
   normalizeLastTurn,
   replySummaryLine,
+  TASK_BLOCKED_ERROR_CODE,
   type SessionLastTurn,
   type TurnOutcome,
 } from './session-task-status.js';
@@ -61,7 +63,7 @@ const finalTexts = new WeakMap<DaemonSession, Map<string, string>>();
 // bound as the summary cache and cap each body; do not add another disk copy.
 const finalFullTexts = new WeakMap<DaemonSession, Map<string, string>>();
 const FINAL_REPLY_CONTEXT_MAX_CHARS = 2_000;
-const finalKinds = new WeakMap<DaemonSession, Map<string, 'answer' | 'diagnostic'>>();
+const finalKinds = new WeakMap<DaemonSession, Map<string, 'answer' | 'diagnostic' | 'blocked'>>();
 const terminalStatuses = new WeakMap<DaemonSession, Map<string, TurnOutcomeTerminal>>();
 
 export function hasCompletedTurn(ds: DaemonSession, turnId: string, dispatchAttempt?: number): boolean {
@@ -84,7 +86,119 @@ function remember<V>(store: WeakMap<DaemonSession, Map<string, V>>, ds: DaemonSe
 }
 
 function noteAnswered(ds: DaemonSession, turnId: string): void {
-  if (turnId) remember(finalKinds, ds, turnId, 'answer');
+  if (turnId && !isTurnBlocked(ds, turnId)) remember(finalKinds, ds, turnId, 'answer');
+}
+
+type TurnDeliveryBlocks = NonNullable<DaemonSession['session']['turnDeliveryBlocks']>;
+
+/** 本轮报过的阻碍还没被本轮的结果回执解除。阻碍记录没写进盘时，内存里的 'blocked' 仍然算数。 */
+export function isTurnBlocked(ds: DaemonSession, turnId: string): boolean {
+  const block = ds.session.turnDeliveryBlocks?.[turnId];
+  if (block) return !block.resolvedBy;
+  return finalKinds.get(ds)?.get(turnId) === 'blocked'
+    || (ds.session.lastTurn?.turnId === turnId && ds.session.lastTurn.errorCode === TASK_BLOCKED_ERROR_CODE);
+}
+
+function withTurnDeliveryBlock(
+  blocks: TurnDeliveryBlocks | undefined,
+  turnId: string,
+  block: TurnDeliveryBlocks[string],
+): TurnDeliveryBlocks {
+  const { [turnId]: _previous, ...rest } = blocks ?? {};
+  return Object.fromEntries([...Object.entries(rest), [turnId, block]].slice(-FINAL_TEXT_MEMORY));
+}
+
+/** 只改了阻碍记录时单独写盘；写不进去就退回原来的记录。 */
+function saveTurnDeliveryBlocks(ds: DaemonSession, previous: TurnDeliveryBlocks | undefined): boolean {
+  const sessionId = ds.session.sessionId;
+  try {
+    if (sessionStore.getSession(sessionId)?.status !== 'active') throw new Error('session is not active');
+    sessionStore.updateSession(ds.session);
+    return true;
+  } catch (err) {
+    ds.session.turnDeliveryBlocks = previous;
+    logger.warn(`[${sessionId.slice(0, 8)}] task blocker save failed: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+}
+
+/**
+ * `botmux send --attention` 报了本轮的阻碍：这一轮不算交付，daemon 重启后也一样。已经记成
+ * 已交付的同一轮改成「无最终输出 / task_blocked」。重放同一条消息、或早于已记录阻碍 / 已解除
+ * 时刻的旧报告不改任何东西，返回 false。写盘失败时阻碍仍留在内存里，轮次终态再从发送标记补记。
+ */
+export function noteTurnBlocked(ds: DaemonSession, turnId: string, messageId?: string, at: number = Date.now()): boolean {
+  if (!turnId || isTurnOutcomeExcluded(ds, turnId) || ds.session.status !== 'active') return false;
+  const previous = ds.session.turnDeliveryBlocks;
+  const old = previous?.[turnId];
+  // 同一条消息重放，或同一次发送的附件消息（和主消息共用发送时刻），都算同一次报告。
+  if (old && (old.at === at || (old.messageId !== undefined && old.messageId === messageId))) return !old.resolvedBy;
+  if (old && (at < old.at || (old.resolvedAt !== undefined && at <= old.resolvedAt))) return false;
+  remember(finalKinds, ds, turnId, 'blocked');
+  const current = normalizeLastTurn(ds.session.lastTurn);
+  const terminalStatus = terminalStatuses.get(ds)?.get(turnId)?.status ?? old?.terminalStatus
+    ?? (current?.turnId === turnId && current.outcome === 'delivered' ? 'completed' : undefined);
+  ds.session.turnDeliveryBlocks = withTurnDeliveryBlock(previous, turnId, {
+    at,
+    ...(messageId ? { messageId } : {}),
+    ...(terminalStatus ? { terminalStatus } : {}),
+  });
+  let saved: boolean;
+  if (current?.turnId === turnId && current.outcome !== 'interrupted'
+    && current.errorCode !== TASK_BLOCKED_ERROR_CODE && resultStillCurrent(ds, current)) {
+    const { summary: _summary, ...rest } = current;
+    saved = commitLastTurn(ds, { ...rest, outcome: 'no_output', errorCode: TASK_BLOCKED_ERROR_CODE });
+  } else {
+    saved = saveTurnDeliveryBlocks(ds, previous);
+  }
+  if (!saved) ds.session.turnDeliveryBlocks = previous;
+  return true;
+}
+
+/**
+ * 发送标记或 worker 报来的显式回复回执。阻碍回执记成阻碍；只有本轮之后另发的一条标成任务结果的
+ * auxiliary 消息才解除阻碍，轮次已正常结束时把「无最终输出」补成已交付。
+ */
+export function noteExplicitTaskReceipt(ds: DaemonSession, receipt: {
+  turnId: string;
+  messageId?: string;
+  responseKind?: string;
+  taskDelivery?: BridgeSendMarker['taskDelivery'];
+  sentAtMs?: number;
+  previewText?: string;
+}): void {
+  const { turnId, messageId, sentAtMs } = receipt;
+  if (!turnId || !messageId || typeof sentAtMs !== 'number' || !Number.isFinite(sentAtMs)) return;
+  if (receipt.taskDelivery === 'blocked') {
+    noteTurnBlocked(ds, turnId, messageId, sentAtMs);
+    return;
+  }
+  const previous = ds.session.turnDeliveryBlocks;
+  const block = previous?.[turnId];
+  if (receipt.taskDelivery !== 'result' || receipt.responseKind !== 'auxiliary'
+    || !block?.messageId || block.resolvedBy || block.messageId === messageId || sentAtMs <= block.at
+    || ds.session.status !== 'active' || isTurnOutcomeExcluded(ds, turnId)) return;
+  const summary = replySummaryLine(receipt.previewText);
+  ds.session.turnDeliveryBlocks = {
+    ...previous,
+    [turnId]: { ...block, resolvedBy: messageId, resolvedAt: sentAtMs, ...(summary ? { resultSummary: summary } : {}) },
+  };
+  const current = normalizeLastTurn(ds.session.lastTurn);
+  const completed = (terminalStatuses.get(ds)?.get(turnId)?.status ?? block.terminalStatus) === 'completed';
+  let saved: boolean;
+  if (completed && current?.turnId === turnId && current.outcome === 'no_output' && resultStillCurrent(ds, current)) {
+    const { errorCode: _errorCode, summary: _summary, ...rest } = current;
+    saved = commitLastTurn(ds, {
+      ...rest, outcome: 'delivered', at: Math.max(current.at, sentAtMs), ...(summary ? { summary } : {}),
+    });
+  } else {
+    saved = saveTurnDeliveryBlocks(ds, previous);
+  }
+  if (!saved) {
+    ds.session.turnDeliveryBlocks = previous;
+    return;
+  }
+  remember(finalKinds, ds, turnId, 'answer');
 }
 
 let inputOrder = 0;
@@ -159,7 +273,7 @@ export function noteFinalReplyText(ds: DaemonSession, turnId: string, raw: unkno
 
 /** 投递出去的是「没匹配到最终文本」诊断，不是模型的答复：不算本轮的最终回复。 */
 export function noteDiagnosticFinal(ds: DaemonSession, turnId: string): void {
-  if (!turnId || finalKinds.get(ds)?.get(turnId) === 'answer') return;
+  if (!turnId || isTurnBlocked(ds, turnId) || finalKinds.get(ds)?.get(turnId) === 'answer') return;
   remember(finalKinds, ds, turnId, 'diagnostic');
 }
 
@@ -196,37 +310,48 @@ function resultStillCurrent(ds: DaemonSession, turn: SessionLastTurn | undefined
   return !!turn && !(ds.lastMessageAt > lastTurnCurrentThrough(turn));
 }
 
-/** `botmux send --response-kind final` 的正文预览在 turn-sends 里，按 turnId 从尾部反查。 */
-function readFinalSendText(dataDir: string, sessionId: string, turnId: string): string | undefined {
+/** turn-sends 尾部的发送标记，按写入顺序。 */
+function readSendMarkerTail(dataDir: string, sessionId: string): BridgeSendMarker[] {
   const path = join(dataDir, 'turn-sends', `${sessionId}.jsonl`);
-  if (!existsSync(path)) return undefined;
+  if (!existsSync(path)) return [];
   let fd: number | undefined;
   try {
     fd = openSync(path, 'r');
     const size = fstatSync(fd).size;
     const length = Math.min(size, MARKER_TAIL_BYTES);
-    if (length <= 0) return undefined;
+    if (length <= 0) return [];
     const buffer = Buffer.allocUnsafe(length);
     const read = readSync(fd, buffer, 0, length, size - length);
     const lines = buffer.subarray(0, read).toString('utf8').split('\n');
     if (size > length) lines.shift();
-    for (let i = lines.length - 1; i >= 0; i--) {
-      if (!lines[i]!.trim()) continue;
+    const rows: BridgeSendMarker[] = [];
+    for (const line of lines) {
+      if (!line.trim()) continue;
       try {
-        const row = JSON.parse(lines[i]!);
-        if (row?.turnId === turnId && row.responseKind === 'final' && typeof row.previewText === 'string') {
-          return row.previewText;
-        }
+        const row = JSON.parse(line);
+        if (row && typeof row === 'object') rows.push(row);
       } catch { /* 并发写入的半行 */ }
     }
-    return undefined;
+    return rows;
   } catch {
-    return undefined;
+    return [];
   } finally {
     if (fd !== undefined) {
       try { closeSync(fd); } catch { /* best effort */ }
     }
   }
+}
+
+/** `botmux send --response-kind final` 的正文预览在 turn-sends 里，按 turnId 从尾部反查。 */
+function readFinalSendText(dataDir: string, sessionId: string, turnId: string): string | undefined {
+  const rows = readSendMarkerTail(dataDir, sessionId);
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i]!;
+    if (row.turnId === turnId && row.responseKind === 'final' && typeof row.previewText === 'string') {
+      return row.previewText;
+    }
+  }
+  return undefined;
 }
 
 export function readFinalSendPreview(dataDir: string, sessionId: string, turnId: string): string | undefined {
@@ -239,6 +364,9 @@ export function turnFinalText(ds: DaemonSession, turnId: string, dataDir: string
 }
 
 export function turnFinalSummary(ds: DaemonSession, turnId: string, dataDir: string): string | undefined {
+  // 解除阻碍的是另发的结果消息，摘要取它，不取报阻碍的那条。
+  const block = ds.session.turnDeliveryBlocks?.[turnId];
+  if (block?.resolvedBy) return block.resultSummary;
   return finalTexts.get(ds)?.get(turnId) ?? readFinalSendPreview(dataDir, ds.session.sessionId, turnId);
 }
 
@@ -302,12 +430,21 @@ export async function recordTurnOutcome(
       now,
     );
   }
+  const dataDir = opts.dataDir ?? config.session.dataDir;
+  // 发送标记比举手状态更经得住写盘失败和 daemon 重启：只按它补记阻碍和结果，不重发任何消息。
+  for (const marker of readSendMarkerTail(dataDir, ds.session.sessionId)) {
+    if (marker.turnId === terminal.turnId && marker.taskDelivery && marker.deliveryKind === 'current_session_send') {
+      noteExplicitTaskReceipt(ds, { ...marker, turnId: terminal.turnId });
+    }
+  }
+  const blocked = isTurnBlocked(ds, terminal.turnId);
+  const resolved = !!ds.session.turnDeliveryBlocks?.[terminal.turnId]?.resolvedBy;
   const ownKind = finalKinds.get(ds)?.get(terminal.turnId);
   const effectiveKind = ownKind ?? (fallbackTurnId ? finalKinds.get(ds)?.get(fallbackTurnId) : undefined);
   const outcome = classifyTurnOutcome(terminal, {
     recoveryHandled: opts.recoveryHandled,
-    finalDelivered: terminal.status === 'completed' && opts.isFinalDelivered()
-      && effectiveKind !== 'diagnostic',
+    finalDelivered: terminal.status === 'completed' && (resolved
+      || (opts.isFinalDelivered() && !blocked && effectiveKind !== 'diagnostic')),
   });
   opts.onClassified?.(outcome);
   if (outcomeSeq.get(ds) !== seq) return undefined;
@@ -318,12 +455,17 @@ export async function recordTurnOutcome(
   // 不该盖掉还代表现状的上一个结果。上一个结果落定之前就开始的轮例外：那是收尾时追发的消息，
   // 它的结果才是现状（追发时间早于上一个结果的落定时间，光比最近消息时间看不出来）。
   const followUp = startedAt !== undefined && current !== undefined && startedAt < current.at;
-  if (outcome === 'no_output' && current?.turnId !== terminal.turnId && resultStillCurrent(ds, current) && !followUp) {
+  // 报了阻碍的轮是要人接手的新情况，即使没有新消息也盖掉上一个结果（例如定时巡检举手）。
+  if (outcome === 'no_output' && !blocked && current?.turnId !== terminal.turnId && resultStillCurrent(ds, current) && !followUp) {
     heldBackNoOutput.set(ds, { turnId: terminal.turnId, at });
     return undefined;
   }
   heldBackNoOutput.delete(ds);
-  const dataDir = opts.dataDir ?? config.session.dataDir;
+  const block = ds.session.turnDeliveryBlocks?.[terminal.turnId];
+  if (block) {
+    // 和本轮结果一起落盘：重启后迟到的结果回执要靠它判断这一轮是否正常结束。
+    ds.session.turnDeliveryBlocks = { ...ds.session.turnDeliveryBlocks, [terminal.turnId]: { ...block, terminalStatus: terminal.status } };
+  }
   const summary = outcome === 'delivered'
     ? (turnFinalSummary(ds, terminal.turnId, dataDir)
       ?? (fallbackTurnId ? turnFinalSummary(ds, fallbackTurnId, dataDir) : undefined))
@@ -335,6 +477,7 @@ export async function recordTurnOutcome(
     ...(startedAt !== undefined ? { startedAt } : {}),
     ...(summary ? { summary } : {}),
     ...(outcome === 'interrupted' ? { errorCode: terminal.errorCode ?? terminal.status } : {}),
+    ...(outcome === 'no_output' && blocked ? { errorCode: TASK_BLOCKED_ERROR_CODE } : {}),
   };
   return commitLastTurn(ds, lastTurn) ? lastTurn : undefined;
 }
@@ -402,6 +545,8 @@ export function noteLateFinalReply(
   turnId: string,
   opts: { now?: () => number; dataDir?: string; exactAttempt?: { dispatchAttempt?: number } } = {},
 ): SessionLastTurn | undefined {
+  // 报了阻碍的轮，之后送达的回复（多是阻碍说明本身）不把它补成已交付。
+  if (isTurnBlocked(ds, turnId)) return undefined;
   noteAnswered(ds, turnId);
   const terminal = terminalStatuses.get(ds)?.get(turnId);
   if (terminal?.status !== 'completed'

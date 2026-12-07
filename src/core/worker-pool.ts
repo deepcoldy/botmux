@@ -479,7 +479,7 @@ import { attachWorkflowSidebarEntry, workflowNodeSessionEntry } from '../im/lark
 import { resolveWorkflowEntryLink } from './workflow-entry-link.js';
 import { beginFinalOutputDelivery, onFinalOutputDeliverySettled, waitForTurnFinalOutputDeliveryDrain } from './final-output-delivery-drain.js';
 import { BUSY_RUNTIME_STATUSES } from './session-task-status.js';
-import { hasCompletedTurn, holdLastTurnThroughExcludedTerminal, isTurnOutcomeExcluded, noteFinalOutputReceipt, noteLateFinalReply, recordTurnOutcome, recordUnstartedTurnExpiry } from './turn-outcome.js';
+import { hasCompletedTurn, holdLastTurnThroughExcludedTerminal, isTurnBlocked, isTurnOutcomeExcluded, noteExplicitTaskReceipt, noteFinalOutputReceipt, noteLateFinalReply, recordTurnOutcome, recordUnstartedTurnExpiry } from './turn-outcome.js';
 import { validateFinalOutputSnapshot, type FinalOutputOffer } from '../services/final-output-handoff.js';
 import { FinalOutputHandoffStore, type StoredFinalOutput } from '../services/final-output-handoff-store.js';
 import { FinalOutputHandoffHost, FinalOutputRejectedError, type FinalOutputDeliveryControl } from '../services/final-output-handoff-host.js';
@@ -35751,6 +35751,10 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Ignored explicit_reply_observed from stale worker generation`);
           break;
         }
+        if (msg.taskDelivery && msg.deliveryKind === 'current_session_send') {
+          noteExplicitTaskReceipt(ds, msg);
+          clearResolvedTurnAttention(ds, msg.turnId);
+        }
         if (ownsLifecycleMutation() && msg.messageId) cliNotices.reply(msg.turnId, msg.responseKind === 'final');
         if (msg.messageId && msg.terminalCarrier) {
           recordTurnTerminalCarrier(ds, msg.turnId, {
@@ -37462,10 +37466,15 @@ function setupWorkerHandlers(
             isFinalDelivered: answered,
             ...(absorbedLinkEligible() && absorbedHost ? { fallbackTurnId: absorbedHost.hostTurnId } : {}),
           }).then(async () => {
+            // The turn-end marker catch-up may have resolved this turn's blocker.
+            clearResolvedTurnAttention(ds, msg.turnId);
             if (!usesOutcomeBasedTurnReactions(ds)) return;
             // The persistent delivery owner may still be reconciling a provider
             // effect. Keep the original ack until it can report an actual result.
-            if (requiresReply && msg.status === 'completed' && !delivered && !requiredReplyMissing) return;
+            // A blocked turn's reply was the blocker itself: nothing is left to
+            // reconcile, so take the ack down without claiming success.
+            if (requiresReply && msg.status === 'completed' && !delivered && !requiredReplyMissing
+              && !isTurnBlocked(ds, msg.turnId)) return;
             await finishTurnReactions(ds, {
               turnId: msg.turnId,
               delivered,
@@ -40539,6 +40548,14 @@ export function sessionUsesTurnTerminal(ds: DaemonSession, botCfg?: BotConfig): 
 function usesOutcomeBasedTurnReactions(ds: DaemonSession): boolean {
   return isStructuredBridgeLifecycleBlockingCli(sessionCliId(ds, getBot(ds.larkAppId).config))
     && !isSharedAdoptSession(ds) && !ds.session.workflowNode && !ds.session.vcMeetingReceiver;
+}
+
+/** A turn whose blocker a later result resolved takes its own raised hand down. */
+function clearResolvedTurnAttention(ds: DaemonSession, turnId: string): void {
+  if (!ds.session.turnDeliveryBlocks?.[turnId]?.resolvedBy
+    || ds.agentAttention?.source !== 'agent' || ds.agentAttention.turnId !== turnId) return;
+  ds.agentAttention = undefined;
+  publishAttentionPatch(ds);
 }
 
 /** Settle only the acknowledged messages belonging to the proven terminal.

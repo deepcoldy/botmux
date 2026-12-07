@@ -19,13 +19,16 @@ export interface SessionLastTurn {
   startedAt?: number;
   /** 最终回复第一行（仅 delivered）。 */
   summary?: string;
-  /** 中断时的错误码（仅 interrupted）。 */
+  /** 中断时的错误码（interrupted）；no_output 只会带 TASK_BLOCKED_ERROR_CODE。 */
   errorCode?: string;
   /** Allowlisted provider diagnosis for an unstarted turn, never terminal text. */
   detail?: string;
   /** 这个时刻及之前的会话活动是维护性输入（自动压缩），不算新一轮，结果仍代表现状。 */
   heldThrough?: number;
 }
+
+/** no_output 的错误码：本轮用 `botmux send --attention` 报了阻碍，还没有本轮的结果回执。 */
+export const TASK_BLOCKED_ERROR_CODE = 'task_blocked';
 
 /** 本轮结果的时效窗口：休眠会话超过它的中断不再算「需要你」，也不再留在看板上。 */
 export const RECENT_TURN_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -180,6 +183,10 @@ export function deriveSessionTaskStatus(input: FactsInput, now: number = Date.no
   // 休眠多日的旧中断没人接手也不会再动，留在「需要你」里只会越积越多。
   const staleDormant = status === 'dormant' && turn !== undefined && now - turn.at >= RECENT_TURN_WINDOW_MS;
   if (turn?.outcome === 'interrupted' && !staleDormant) return needsYou('interrupted', turn.detail ?? turn.errorCode, turn.at);
+  // 举手那一轮的阻碍落了盘：daemon 重启丢了内存里的举手，也还是「需要你」。
+  if (turn?.outcome === 'no_output' && turn.errorCode === TASK_BLOCKED_ERROR_CODE && !staleDormant) {
+    return needsYou('interrupted', turn.errorCode, turn.at);
+  }
   if (turn?.outcome === 'delivered') {
     return turn.summary ? { kind: 'delivered', at: turn.at, summary: turn.summary } : { kind: 'delivered', at: turn.at };
   }

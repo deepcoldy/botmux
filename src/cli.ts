@@ -16697,11 +16697,16 @@ async function cmdSend(
   ): import('./services/turn-send-ledger.js').TurnSendLedgerMarkerInput => {
     const markerSessionId = originSessionId ?? sid;
     const detoured = !!sendTopLevel || !!overrideChatId || !!sendInto || markerSessionId !== sid;
+    // 举手的消息报的是本轮的阻碍；之后另发的 auxiliary 才是解除阻碍的结果。
+    const taskDelivery = detoured ? undefined
+      : attention.requested ? 'blocked' as const
+        : effectiveResponseKind === 'auxiliary' ? 'result' as const : undefined;
     return {
       deliveryKind: detoured ? 'detoured_send' : 'current_session_send',
       ...(attachmentsExpected !== undefined ? { attachmentsExpected } : {}),
       content: sentContent,
       responseKind: effectiveResponseKind,
+      ...(taskDelivery ? { taskDelivery } : {}),
       dispatchAttempt: originDispatchAttempt,
       replyCardResponseKind: unifiedReply ? effectiveResponseKind : undefined,
       terminalIndependent: remoteRunnerOutbound && effectiveResponseKind !== 'final' ? true : undefined,
@@ -18234,6 +18239,8 @@ async function cmdSend(
             originCapability,
             originTurnId: attentionOrigin?.turnId,
             originDispatchAttempt: attentionOrigin?.dispatchAttempt,
+            messageId,
+            sentAtMs: primarySentAtMs,
           }),
         } satisfies RequestInit;
         let secret: string | undefined;
@@ -18242,8 +18249,10 @@ async function cmdSend(
           ? await fetchDaemonIpc(attentionPort, '/api/attention', request, secret)
           : await loopbackFetch(`http://127.0.0.1:${attentionPort}/api/attention`, request);
         if (!res.ok) throw new Error(`daemon HTTP ${res.status}`);
-        attentionRaised = true;
-        console.error(`🙋 已举手：本会话已进 dashboard「需要你」列（用户回复后自动撤下）`);
+        const result = await res.json().catch(() => ({})) as { attentionRaised?: boolean };
+        // 旧 daemon 不回这个字段，按已举手算。
+        attentionRaised = result.attentionRaised !== false;
+        if (attentionRaised) console.error(`🙋 已举手：本会话已进 dashboard「需要你」列（用户回复后自动撤下）`);
       } catch (err) {
         attentionRaised = false;
         attentionError = err instanceof Error ? err.message : String(err);
