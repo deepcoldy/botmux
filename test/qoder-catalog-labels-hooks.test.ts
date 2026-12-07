@@ -566,9 +566,10 @@ describe('飞书模型卡 R3 组合边界：最大选项数 × 多字节重名 �
     const modelOptions = select.options.filter((o: any) => o.value !== '__unset__');
     expect(modelOptions).toHaveLength(49);
     expect(modelOptions[0].value).toBe(slug161(0)); // value 原样保留
-    const firstText = modelOptions[0].text.content;
-    expect(Buffer.byteLength(firstText, 'utf8')).toBeLessThanOrEqual(220); // 第一轮 220B 截断档
-    expect(firstText).toContain('…');
+    // R4 起预算降级对模型下拉回退完整 modelId（而非截断 name (slug)），文案唯一。
+    expect(modelOptions[0].text.content).toBe(slug161(0));
+    const fitTexts = modelOptions.map((o: any) => o.text.content);
+    expect(new Set(fitTexts).size).toBe(modelOptions.length);
   });
 });
 
@@ -576,3 +577,36 @@ function firstSelectLike(cardJson: string): any {
   const card = JSON.parse(cardJson);
   return card.elements.flatMap((el: any) => el.actions ?? []).find((action: any) => action.tag === 'select_static');
 }
+
+describe('飞书模型卡 R4：预算降级不得重新引入重名歧义', () => {
+  const probeChatId = 'oc_0123456789abcdef0123456789abcdef';
+  // Kimi R4 review 6229165219 探针夹具：161 字符 modelId 共享前 159 字符、
+  // 仅末两位不同（差异落在 DEFAULT_MODEL_VALUE_PATTERN 的 #variant 尾部）。
+  const slugR4 = (i: number): string => `m${'x'.repeat(127)}#${'v'.repeat(30)}${String(i).padStart(2, '0')}`;
+  const cjkName = '长'.repeat(64); // 64 码点 / 192 UTF-8 字节，恰好通过单标签两道上限
+
+  it('长公共前缀 + 末尾差异的重名标签触发预算降级时，显示文案必须与 value 一样唯一', () => {
+    const models = Array.from({ length: 50 }, (_, i) => slugR4(i));
+    const labels: Record<string, string> = {};
+    for (const m of models) labels[m] = cjkName;
+    const cardJson = buildDefaultModelPickerCard(
+      'cli_qoder_r4', models, models[0], 'en', 'qodercli',
+      { cliId: 'qodercli' }, undefined, false, undefined, false, labels,
+    );
+    // 整卡预算仍须达标。
+    expect(turnReplyCardRequestBytes(cardJson, probeChatId)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    const select = firstSelectLike(cardJson);
+    expect(select.value.action).toBe('models_default_pick');
+    const modelOptions = select.options.filter((o: any) => o.value !== '__unset__');
+    expect(modelOptions).toHaveLength(49);
+    // 全部完整 value 保留（含末尾两位差异）。
+    expect(modelOptions.map((o: any) => o.value)).toEqual(models.slice(0, 49).map((_, i) => slugR4(i)));
+    // 关键不变量：降级后的显示文案两两不同（旧的整串截断会把末尾差异抹成同一个省略号）。
+    const texts = modelOptions.map((o: any) => o.text.content);
+    expect(new Set(texts).size).toBe(modelOptions.length);
+    // 预算降级策略：模型选项文案回退为完整 modelId（唯一且有界），不再截断 name (slug)。
+    expect(texts).toEqual(modelOptions.map((o: any) => o.value));
+    // 占位符同步回退到当前选中的完整 slug。
+    expect(select.placeholder.content).toBe(models[0]);
+  });
+});

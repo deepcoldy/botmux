@@ -129,34 +129,82 @@ export function truncateUtf8Bytes(text: string, maxBytes: number): string {
 /** 预算测量用的代表性 chat id（`oc_` + 32 hex，与真实飞书群 id 等长）。 */
 const BUDGET_PROBE_CHAT_ID = 'oc_0123456789abcdef0123456789abcdef';
 
+/** 模型选择下拉的 action 名（区别于推理强度下拉的 `*_effort_pick`）。 */
+const MODEL_PICK_ACTION_NAMES = new Set([
+  'reply_model_pick',
+  'session_model_pick',
+  'models_default_pick',
+]);
+
 /**
  * 模型卡的整卡预算防线。单标签限长 + 重名追加完整 slug 之后，「最多 50 个选项
  * × 多字节重名标签 × 最长 161 字符 modelId/variant」的合法组合仍可能超过飞书
  * 30KB 请求预算（R3 探针实测 30,947 / 34,280 字节）。建卡后按与真实投递同一
- * 口径的 `turnReplyCardRequestBytes` 计量；超限时逐轮收紧所有下拉文案的 UTF-8
- * 字节上限（只截断展示文案，option.value 的 modelId 原样保留），直到请求体达标。
- * 选项数与 value 长度均有硬上界，最紧一档下仅 value/结构就远低于预算，必然收敛。
+ * 口径的 `turnReplyCardRequestBytes` 计量。
+ *
+ * 超限时的降级必须保住 P2-2 的可区分性：不能对 `FriendlyName (modelId)` 整串
+ * 字节截断——当重名 slug 共享长公共前缀、仅末尾不同时，截断会抹掉唯一差异，
+ * 让多个选项重新显示成同一个文案（R4 review 6229165219 探针 uniqueTexts=1）。
+ * 因此模型下拉直接把选项文案回退为完整 modelId：option.value 本就是唯一且有
+ * 长度上界（会话 ≤128、默认含 variant ≤161）的 slug，回退后文案两两不同且尺寸
+ * 有界（R3 已实测全 slug 路径 ≤21KB）。其它下拉（推理强度等固定短选项）做
+ * 温和字节截断；最后再用逐轮硬截断保证任意卡片形状都收敛到预算内。
  */
 export function fitModelPickerCardToBudget(card: unknown): string {
   const measure = (value: unknown): number =>
     turnReplyCardRequestBytes(JSON.stringify(value), BUDGET_PROBE_CHAT_ID);
   if (measure(card) <= TURN_REPLY_CARD_MAX_BYTES) return JSON.stringify(card);
-  for (const maxTextBytes of [220, 160, 96, 64, 40]) {
-    const cloned: any = JSON.parse(JSON.stringify(card));
+
+  const cloned: any = JSON.parse(JSON.stringify(card));
+  const walkSelects = (fn: (select: any) => void): void => {
     for (const element of cloned.elements ?? []) {
       for (const action of element.actions ?? []) {
-        if (action?.tag !== 'select_static') continue;
-        if (action.placeholder?.content) {
-          action.placeholder.content = truncateUtf8Bytes(action.placeholder.content, maxTextBytes);
-        }
-        for (const option of action.options ?? []) {
-          if (option?.text?.content) option.text.content = truncateUtf8Bytes(option.text.content, maxTextBytes);
-        }
+        if (action?.tag === 'select_static') fn(action);
       }
     }
+  };
+
+  // 第一降级档：模型下拉文案整体回退完整 modelId（保留「CLI 默认」哨兵文案）。
+  walkSelects((select) => {
+    if (!MODEL_PICK_ACTION_NAMES.has(select.value?.action)) return;
+    for (const option of select.options ?? []) {
+      if (option?.value != null && option.value !== CONFIG_UNSET) {
+        option.text = { tag: 'plain_text', content: String(option.value) };
+      }
+    }
+    if (
+      typeof select.initial_option === 'string'
+      && select.initial_option !== CONFIG_UNSET
+      && select.placeholder?.content
+    ) {
+      select.placeholder.content = select.initial_option;
+    }
+  });
+  // 非模型下拉（推理强度等固定短选项）：一次温和字节截断兜底。
+  walkSelects((select) => {
+    if (MODEL_PICK_ACTION_NAMES.has(select.value?.action)) return;
+    if (select.placeholder?.content) {
+      select.placeholder.content = truncateUtf8Bytes(select.placeholder.content, 96);
+    }
+    for (const option of select.options ?? []) {
+      if (option?.text?.content) option.text.content = truncateUtf8Bytes(option.text.content, 96);
+    }
+  });
+  if (measure(cloned) <= TURN_REPLY_CARD_MAX_BYTES) return JSON.stringify(cloned);
+
+  // 最终兜底：所有下拉文案逐轮硬截断（模型下拉回退 slug 后理论上已必然达标）。
+  for (const maxTextBytes of [220, 160, 96, 64, 40]) {
+    walkSelects((select) => {
+      if (select.placeholder?.content) {
+        select.placeholder.content = truncateUtf8Bytes(select.placeholder.content, maxTextBytes);
+      }
+      for (const option of select.options ?? []) {
+        if (option?.text?.content) option.text.content = truncateUtf8Bytes(option.text.content, maxTextBytes);
+      }
+    });
     if (measure(cloned) <= TURN_REPLY_CARD_MAX_BYTES) return JSON.stringify(cloned);
   }
-  return JSON.stringify(card);
+  return JSON.stringify(cloned);
 }
 
 function capabilitiesModelLabels(
