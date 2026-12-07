@@ -220,6 +220,11 @@ describe('send --diff CLI', () => {
         expect(attention.status, String(attention.stderr)).toBe(0);
         expect(captured(attention.stdout)).toHaveLength(1);
         expect(String(attention.stderr)).not.toContain('需要文本 reason');
+        // 举手的消息记成本轮的阻碍，不是本轮的交付。
+        const markers = readFileSync(join(dataDir, 'turn-sends', `${sessionId}.jsonl`), 'utf8').trim().split('\n')
+          .map(line => JSON.parse(line));
+        expect(markers.at(-1)).toMatchObject({ turnId, responseKind: 'progress', taskDelivery: 'blocked' });
+        expect(markers.at(-1).messageId).toBeTruthy();
       }
       const first = run();
       expect(first.status, String(first.stderr)).toBe(0);

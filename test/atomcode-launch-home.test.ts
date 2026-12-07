@@ -3,13 +3,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
-  buildUntrustedChainForIsolatedDir,
+  atomcodeLocalResumeHomeForSession,
   isolatedAtomcodeHomeForSession,
-  isSafeUntrustedDirChain,
 } from '../src/services/atomcode-launch-home.js';
+import {
+  buildUntrustedChainForIsolatedDir,
+  isSafeUntrustedDirChain,
+} from '../src/services/isolated-dir-chain.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 function resolveHome(overrides: {
+  larkAppId?: string;
   session?: Partial<DaemonSession['session']>;
   initConfig?: Partial<DaemonSession['initConfig']>;
   botReadIsolation?: boolean;
@@ -17,7 +21,7 @@ function resolveHome(overrides: {
   sessionDataDir?: string;
 } = {}): string | undefined {
   return isolatedAtomcodeHomeForSession({
-    larkAppId: 'cli_atom',
+    larkAppId: overrides.larkAppId ?? 'cli_atom',
     session: {
       cliId: 'atomcode', sandbox: true, backendType: 'pty',
       ...overrides.session,
@@ -32,8 +36,9 @@ function resolveHome(overrides: {
 }
 
 describe('isolatedAtomcodeHomeForSession', () => {
-  it('derives the regular and assistant BOT_HOME roots from frozen launch facts', () => {
+  it('derives the regular, oncall, and assistant BOT_HOME roots from frozen launch facts', () => {
     expect(resolveHome()).toBe('/srv/bm/bots/cli_atom/atomcode');
+    expect(resolveHome({ session: { sandbox: 'oncall' } })).toBe('/srv/bm/bots/cli_atom/atomcode');
     expect(resolveHome({
       session: { assistantOwnerOpenId: 'ou_0123456789abcdef0123456789abcdef' },
     })).toBe('/srv/bm/bots/cli_atom/users/ou_0123456789abcdef0123456789abcdef/atomcode');
@@ -48,6 +53,12 @@ describe('isolatedAtomcodeHomeForSession', () => {
     // forkWorker still forwards the LIVE bot readIsolation value.
     expect(resolveHome({ session: { sandbox: undefined }, botReadIsolation: true }))
       .toBe('/srv/bm/bots/cli_atom/atomcode');
+    // Explicit initConfig.readIsolation: false wins over live botReadIsolation.
+    expect(resolveHome({
+      session: { sandbox: undefined },
+      initConfig: { backendType: 'pty', readIsolation: false },
+      botReadIsolation: true,
+    })).toBeUndefined();
     expect(resolveHome({ session: { backendType: 'riff' } })).toBeUndefined();
   });
 
@@ -65,6 +76,23 @@ describe('isolatedAtomcodeHomeForSession', () => {
   it('does not build a path from another CLI or an invalid assistant owner', () => {
     expect(resolveHome({ session: { cliId: 'codex' } })).toBeUndefined();
     expect(resolveHome({ session: { assistantOwnerOpenId: 'not-an-open-id' } })).toBeUndefined();
+  });
+
+  it('preserves botHomePath throw on unsafe larkAppId while local-resume resolver fails closed', () => {
+    expect(() => resolveHome({ larkAppId: '../escape' })).toThrow();
+    expect(atomcodeLocalResumeHomeForSession({
+      larkAppId: '../escape',
+      session: {
+        sessionId: 'bm-unsafe',
+        cliId: 'atomcode',
+        cliSessionId: 'acp-native-1',
+        sandbox: true,
+        backendType: 'pty',
+        workingDir: '/tmp/work',
+      } as DaemonSession['session'],
+      sessionDataDir: '/srv/bm/data',
+      envSandbox: '',
+    })).toBeNull();
   });
 });
 

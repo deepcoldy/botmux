@@ -28,6 +28,8 @@ const mocks = vi.hoisted(() => {
       openId ? { openId, type: 'user' as const } : undefined
     )),
     updateSession: vi.fn(),
+    getSession: vi.fn(),
+    useFakeGetSession: false,
     forkWorker: vi.fn(),
   };
 });
@@ -50,7 +52,11 @@ vi.mock('../src/im/lark/client.js', async () => {
 
 vi.mock('../src/services/session-store.js', async () => {
   const actual = await vi.importActual<any>('../src/services/session-store.js');
-  return { ...actual, updateSession: mocks.updateSession };
+  return {
+    ...actual,
+    updateSession: mocks.updateSession,
+    getSession: (...args: any[]) => mocks.useFakeGetSession ? mocks.getSession(...args) : actual.getSession(...args),
+  };
 });
 
 vi.mock('../src/im/lark/identity-cache.js', async () => {
@@ -69,6 +75,7 @@ import { join } from 'node:path';
 
 import { registerBot } from '../src/bot-registry.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
+import { deriveSessionTaskStatus } from '../src/core/session-task-status.js';
 import {
   __testOnly_activeSessions as activeSessions,
   __testOnly_handleThreadReply as handleThreadReply,
@@ -206,6 +213,8 @@ async function restoreOrphanedHookAsk(): Promise<PendingAsk> {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.getSession.mockReset();
+  mocks.useFakeGetSession = false;
   storeRoot = mkdtempSync(join(tmpdir(), 'botmux-ask-dormant-route-'));
   cards = [];
   settled = [];
@@ -258,6 +267,61 @@ describe('hook ask that is still waiting (unchanged behaviour)', () => {
 
     expect(await waiting).toMatchObject({ kind: 'answered', comment: '取消后重新部署吧' });
     expect(workerStrings(send)).not.toContain('取消后重新部署吧');
+  });
+
+  it('human ask answers settle a persistent blocker before the activity-clock early return', async () => {
+    mocks.useFakeGetSession = true;
+    mocks.getSession.mockReturnValue({ status: 'active' });
+    const { ds, send } = seedChatSession();
+    const at = Date.now() - 1_000;
+    ds.lastMessageAt = at - 100;
+    ds.session.lastMessageAt = new Date(at - 100).toISOString();
+    ds.session.lastTurn = { turnId: 'om_blocked', outcome: 'no_output', at, errorCode: 'task_blocked' };
+    ds.session.turnDeliveryBlocks = {
+      om_blocked: { at: at - 10, messageId: 'om_block', terminalStatus: 'completed', reason: '请选择方案' },
+    };
+    ds.agentAttention = { kind: 'decision', reason: '请选择方案', at: at - 10, source: 'agent', turnId: 'om_blocked' };
+    const waiting = registerAsk(hookAsk());
+    await vi.waitFor(() => expect(cards).toHaveLength(1));
+
+    await handleThreadReply(makeEventData('om_human_answer', '取消后重新部署吧'), makeCtx('om_human_answer'));
+
+    expect(await waiting).toMatchObject({ kind: 'answered' });
+    expect(ds.agentAttention).toBeUndefined();
+    expect(ds.session.turnDeliveryBlocks?.om_blocked).toMatchObject({
+      resolvedBy: 'om_human_answer', resolvedByHuman: true,
+    });
+    expect(ds.session.lastTurn).toMatchObject({ outcome: 'no_output' });
+    expect(ds.session.lastTurn?.errorCode).toBeUndefined();
+    // The ask route returned before markSessionActivity; the persistent block
+    // must not resurrect needs-you through the old lastTurn.
+    expect(ds.lastMessageAt).toBe(at - 100);
+    expect(deriveSessionTaskStatus({
+      status: 'idle', lastMessageAt: ds.lastMessageAt,
+      lastTurn: ds.session.lastTurn, turnDeliveryBlocks: ds.session.turnDeliveryBlocks,
+    }).kind).toBe('idle');
+    expect(workerStrings(send)).not.toContain('取消后重新部署吧');
+  });
+
+  it('synthetic completion continuation is not a fresh human acknowledgement', async () => {
+    mocks.useFakeGetSession = true;
+    mocks.getSession.mockReturnValue({ status: 'active' });
+    const { ds } = seedChatSession();
+    const at = Date.now() - 1_000;
+    ds.lastMessageAt = at - 100;
+    ds.session.lastMessageAt = new Date(at - 100).toISOString();
+    ds.session.lastTurn = { turnId: 'om_blocked', outcome: 'no_output', at, errorCode: 'task_blocked' };
+    ds.session.turnDeliveryBlocks = {
+      om_blocked: { at: at - 10, messageId: 'om_block', terminalStatus: 'completed', reason: '新阻碍' },
+    };
+    ds.agentAttention = { kind: 'blocked', reason: '新阻碍', at: at - 10, source: 'agent', turnId: 'om_blocked' };
+    await handleThreadReply(makeEventData('om_synthetic_continuation', '继续执行下一步'), {
+      ...makeCtx('om_synthetic_continuation'), completionProposalContinuation: true,
+    });
+    expect(ds.session.turnDeliveryBlocks?.om_blocked?.resolvedBy).toBeUndefined();
+    expect(ds.session.turnDeliveryBlocks?.om_blocked?.resolvedByHuman).toBeUndefined();
+    // A synthetic continuation may start real work that later supersedes the
+    // projection, but it must not fabricate a human resolution receipt.
   });
 
   it('私聊连续会话中，回复旧消息仍可回答当前 ask；显式 /t 私聊话题与外层私聊 ask 隔离', async () => {

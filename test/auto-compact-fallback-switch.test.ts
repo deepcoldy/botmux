@@ -55,6 +55,19 @@ describe('auto-compact snapshot vs quota fallback switch', () => {
     expect(autoCompactBlockers(switching)).toContain('protected_mutation');
     expect(isAutoCompactEligible(switching)).toBe(false);
   });
+
+  it('a restored persistent blocker holds maintenance even without a live hand', () => {
+    const ds = makeDs();
+    const at = Date.now();
+    ds.lastMessageAt = at - 300;
+    ds.session.lastTurn = { turnId: 'old', outcome: 'delivered', at: at - 200 };
+    ds.session.turnDeliveryBlocks = { current: { at: at - 100, reason: '仍缺权限' } };
+    const blocked = __testOnly_autoCompactSnapshot(ds);
+    expect(blocked.agentAttention).toBe(true);
+    expect(autoCompactBlockers(blocked)).toContain('agent_attention');
+    ds.session.turnDeliveryBlocks.current.resolvedBy = 'om_result';
+    expect(__testOnly_autoCompactSnapshot(ds).agentAttention).toBe(false);
+  });
 });
 
 describe('AutoCompactCoordinator arm during a quota fallback switch', () => {

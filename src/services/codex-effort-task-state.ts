@@ -1,12 +1,13 @@
 import { computeInputHash } from '../utils/canonical-input-hash.js';
 import type { LarkMessage, Session } from '../types.js';
 import type { MessageResource } from '../im/lark/message-parser.js';
+import { QODER_REASONING_EFFORTS, type QoderReasoningEffort } from './qoder-model-catalog.js';
 
 export interface EffortTaskConfirmation {
   version: 1;
   messageId: string;
   inputHash: string;
-  effort: NonNullable<Session['reasoningEffort']>;
+  effort: NonNullable<Session['reasoningEffort']> | QoderReasoningEffort;
   cliId: string;
   nativeId?: string;
   workerGeneration?: number;
@@ -29,9 +30,13 @@ export function effortTaskFingerprint(message: LarkMessage, resources: MessageRe
     mentions: message.mentions, resources });
 }
 
+const DEFAULT_EFFORT_TASK_RE = /^\/effort\s+(low|medium|high|xhigh|max|ultra)(?:\s+([\s\S]*))?$/i;
+const QODER_EFFORT_TASK_RE = new RegExp(`^\\/effort\\s+(${QODER_REASONING_EFFORTS.join('|')})(?:\\s+([\\s\\S]*))?$`, 'i');
+
 /** Shared existing grammar; this is receipt reconciliation, not slash admission. */
-export function parseEffortTaskCommand(content: string): { effort: string; task?: string } | undefined {
-  const match = /^\/effort\s+(low|medium|high|xhigh|max|ultra)(?:\s+([\s\S]*))?$/i.exec(content.trim());
+export function parseEffortTaskCommand(content: string, cliId?: string): { effort: string; task?: string } | undefined {
+  const pattern = cliId === 'qodercli' ? QODER_EFFORT_TASK_RE : DEFAULT_EFFORT_TASK_RE;
+  const match = pattern.exec(content.trim());
   return match ? { effort: match[1]!.toLowerCase(), task: match[2]?.trim() } : undefined;
 }
 export function effortTaskSenderFingerprint(message: LarkMessage): string {

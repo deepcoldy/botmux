@@ -222,6 +222,42 @@ describe('isOpenCodeSessionBusy V2', () => {
   });
   const toolPart = (status: 'running' | 'completed') => ({ type: 'tool', tool: 'bash', state: { status } });
 
+  function migratedHistory() {
+    const db = openV1Db(); db.close();
+    const v2 = openV2Db(); const old = Date.now() - 86_400_000;
+    for (const [id, role, data] of [
+      ['legacy_user', 'user', { role: 'user' }],
+      ['legacy_assistant', 'assistant', { role: 'assistant', parentID: 'legacy_user', finish: 'stop', time: { created: old + 1, completed: old + 2 } }],
+    ] as const) {
+      v2.prepare('INSERT INTO message VALUES (?,?,?,?,?)').run(id, 'legacy', old, old, JSON.stringify(data));
+      insertV2(v2, 'legacy', id, role, old, data);
+    }
+    return v2;
+  }
+
+  it('admits a completed V1 import without inventing an idle event', () => {
+    migratedHistory().close();
+    expect(isOpenCodeSessionBusy('legacy', 'v2', undefined, undefined, () => true)).toBe(false);
+  });
+
+  it('retains the strict idle gate as soon as a migrated session receives a native V2 turn', () => {
+    const db = migratedHistory();
+    const old = Date.now() - 500_000;
+    insertV2(db, 'legacy', 'native_user', 'user', old, { text: 'long task' });
+    insertV2(db, 'legacy', 'native_assistant', 'assistant', old + 1, assistant(old + 1, old + 2));
+    db.close();
+    expect(isOpenCodeSessionBusy('legacy', 'v2', undefined, undefined, () => true)).toBe(true);
+  });
+
+  it('does not admit an unanswered legacy input merely because it is old', () => {
+    const db = migratedHistory();
+    const old = Date.now() - 500_000;
+    db.prepare('INSERT INTO message VALUES (?,?,?,?,?)').run('unanswered', 'legacy', old, old, JSON.stringify({ role: 'user' }));
+    insertV2(db, 'legacy', 'unanswered', 'user', old, { text: 'unanswered' });
+    db.close();
+    expect(isOpenCodeSessionBusy('legacy', 'v2', undefined, undefined, () => true)).toBe(true);
+  });
+
   it('returns true when a fresh tool part is running in session_message', () => {
     const db = openV2Db();
     const sid = 'ses_v2_running';

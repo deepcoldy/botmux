@@ -1247,7 +1247,10 @@ describe('starting card health watchdog', () => {
       await post(ds, TURN);
       await vi.advanceTimersByTimeAsync(STARTING_CARD_HEALTH_DELAY_MS);
       expect(lastPatchedStatus()).toBe('stalled');
-      expect(ds.usageRefreshTimer).toBeUndefined();
+      // The shared 12s timer now also serves Dashboard SSE and is armed by
+      // execution-side eligibility alone; the cold/stalled card gate still
+      // suppresses the Feishu PATCH inside the tick (asserted below).
+      expect(ds.usageRefreshTimer).toBeDefined();
       updateMessageMock.mockClear();
 
       // Keep streaming enabled through this tick: the old implementation would
@@ -1570,7 +1573,9 @@ describe('starting card health watchdog', () => {
     try {
       await post(ds, TURN);
       await vi.advanceTimersByTimeAsync(STARTING_CARD_HEALTH_DELAY_MS);
-      expect(ds.usageRefreshTimer).toBeUndefined();
+      // Cold-start health pending: the shared timer stays armed for Dashboard
+      // SSE; card repaint remains gated until the screenshot proves health.
+      expect(ds.usageRefreshTimer).toBeDefined();
       updateMessageMock.mockClear();
 
       (ds.worker as any).emit('message', {
@@ -2797,7 +2802,10 @@ describe('starting card live-working projection, folded follow-ups, races, and s
       await posting;
       await vi.advanceTimersByTimeAsync(0);
       expect(patchedStatuses()).toEqual(['starting']);
-      expect(ds1.usageRefreshTimer).toBeUndefined();
+      // New-turn handoff / cold-start card state no longer disarms the shared
+      // timer: it keeps publishing Dashboard SSE while the card gates suppress
+      // any streaming-card PATCH during the handoff window (asserted below).
+      expect(ds1.usageRefreshTimer).toBeDefined();
       updateMessageMock.mockClear();
 
       // Advance 36s with zero frames -> 0 spurious 'working' usage ticks; at 45s degrades to 'stalled'.

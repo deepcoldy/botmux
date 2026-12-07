@@ -5,7 +5,11 @@ export interface DeploymentValidationProvider {
   required: boolean; timeoutMs: number; parameters: Record<string, unknown>;
   inputFiles: string[];
 }
-export interface DeploymentValidationConfig { providers: DeploymentValidationProvider[] }
+export interface DeploymentValidationConfig {
+  providers: DeploymentValidationProvider[];
+  /** Opt-in: these providers permit claim results to cover one immediate activation. */
+  reuseClaimForMs?: number;
+}
 function invalid(): never { throw new Error('deployment_validation_config_invalid'); }
 function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -17,8 +21,11 @@ function argument(value: unknown): value is string {
 /** Strict deployment reader; a malformed opt-in must never turn into a no-op. */
 export function parseDeploymentValidationConfig(raw: unknown): DeploymentValidationConfig | undefined {
   if (raw === undefined) return undefined;
-  if (!record(raw) || Object.keys(raw).some(key => key !== 'providers')
+  if (!record(raw) || Object.keys(raw).some(key => !['providers', 'reuseClaimForMs'].includes(key))
     || !Array.isArray(raw.providers) || raw.providers.length > 8) invalid();
+  const reuseClaimForMs = raw.reuseClaimForMs;
+  if (reuseClaimForMs !== undefined && (typeof reuseClaimForMs !== 'number'
+    || !Number.isSafeInteger(reuseClaimForMs) || reuseClaimForMs < 0 || reuseClaimForMs > 300_000)) invalid();
   const ids = new Set<string>();
   return { providers: raw.providers.map(value => {
     if (!record(value) || Object.keys(value).some(key => !['id','suiteFile','runner','cwd','required','timeoutMs','parameters','inputFiles'].includes(key))) invalid();
@@ -36,5 +43,5 @@ export function parseDeploymentValidationConfig(raw: unknown): DeploymentValidat
     if (Buffer.byteLength(JSON.stringify(parameters)) > 128 * 1024) invalid();
     return { id: value.id, suiteFile: value.suiteFile, runner: [...value.runner], cwd: value.cwd,
       required: value.required !== false, timeoutMs, parameters, inputFiles: [...inputFiles] } as DeploymentValidationProvider;
-  }) };
+  }), ...(reuseClaimForMs !== undefined ? { reuseClaimForMs } : {}) };
 }

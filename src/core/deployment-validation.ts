@@ -4,6 +4,7 @@ import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'n
 import { delimiter, isAbsolute, join } from 'node:path';
 import { applySessionOwnerEnv, scrubSessionTurnMarkerEnv } from '../utils/child-env.js';
 import { parseDeploymentValidationConfig, type DeploymentValidationConfig, type DeploymentValidationProvider } from './deployment-validation-config.js';
+import { DeploymentValidationClaim } from './deployment-validation-claim.js';
 export { parseDeploymentValidationConfig } from './deployment-validation-config.js';
 export type { DeploymentValidationConfig, DeploymentValidationProvider } from './deployment-validation-config.js';
 
@@ -14,7 +15,9 @@ export interface DeploymentValidationReport {
   runId: string;
   candidateBuildId?: string;
   status: 'passed' | 'skipped';
-  providers: { id: string; status: DeploymentCheckStatus; errorCode?: string }[];
+  reusedFromRunId?: string;
+  durationMs?: number;
+  providers: { id: string; status: DeploymentCheckStatus; errorCode?: string; durationMs?: number }[];
 }
 export interface DeploymentValidationPermit { report: DeploymentValidationReport; assertCurrent(): void }
 
@@ -59,6 +62,29 @@ function resolveRunner(command: string, env: NodeJS.ProcessEnv): string {
     }
   }
   fail('deployment_validation_runner_unavailable');
+}
+
+function validationEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  scrubSessionTurnMarkerEnv(env);
+  applySessionOwnerEnv(env, undefined);
+  delete env.BUN_BE_BUN;
+  // Bun/npm decorate each script differently. Do not expose these labels to
+  // providers, so claim and activation genuinely receive the same environment.
+  delete env.npm_lifecycle_event;
+  delete env.npm_lifecycle_script;
+  delete env._;
+  return env;
+}
+const envStamp = (env: NodeJS.ProcessEnv): string => JSON.stringify(Object.entries(env).sort(([a], [b]) => a.localeCompare(b)));
+
+function claimWindow(config: DeploymentValidationConfig | undefined): number {
+  const raw = process.env.BOTMUX_DEPLOYMENT_REUSE_CLAIM_MS;
+  if (raw === undefined) return config?.reuseClaimForMs ?? 0;
+  if (!/^(0|[1-9][0-9]*)$/.test(raw)) fail('deployment_validation_config_invalid');
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value > 300_000) fail('deployment_validation_config_invalid');
+  return value;
 }
 
 interface ProcessResult { code: number | null; stdout: string; errorCode?: string }
@@ -135,23 +161,46 @@ export async function verifyDeploymentValidation(options: {
   phase: 'claim' | 'start' | 'restart' | 'verify';
   candidate: DeploymentCandidate | (() => DeploymentCandidate);
 }): Promise<DeploymentValidationPermit> {
+  const started = performance.now();
+  const runId = randomUUID();
+  let claim: DeploymentValidationClaim | undefined, beganClaim = false;
   let cancelled=false;
   const cancel=():void=>{cancelled=true;};
   process.on('SIGTERM',cancel);process.on('SIGINT',cancel);
   try{
   const configGeneration = existsSync(options.configFile) ? fingerprint(options.configFile,true) : 'missing';
   const initialConfig = readConfig(options.configFile), configStamp = JSON.stringify(initialConfig);
-  const runId = randomUUID();
+  claim = initialConfig?.providers.length && (initialConfig.reuseClaimForMs
+    || process.env.BOTMUX_DEPLOYMENT_REUSE_CLAIM_MS !== undefined)
+    ? new DeploymentValidationClaim(options.configFile) : undefined;
+  if (claim && (options.phase === 'claim' || options.phase === 'verify')) {
+    claim.begin(runId); beganClaim = true;
+  }
+  const reuseClaimForMs = claimWindow(initialConfig);
   const snapshots = new Map<string, { stamp: string; content: boolean }>();
+  const directorySnapshots = new Map<string, string>();
+  const resolutions: (() => boolean)[] = [];
+  const directoryStamp = (path: string): string => {
+    const actual = realpathSync(path), stat = statSync(actual, { bigint: true });
+    if (!stat.isDirectory()) fail('deployment_validation_file_invalid');
+    return [actual, stat.dev, stat.ino, stat.mode].join(':');
+  };
   let runtimeInventory: (() => string) | undefined;
   let inventoryStamp: string | undefined;
+  let environmentStamp: string | undefined;
+  let reusedWindow: { completedAt: number; expiresAt: number; generation: string; generationIdentity: string } | undefined;
   const remember = (path: string, content = false): void => { snapshots.set(path, { stamp: fingerprint(path, content), content }); };
   const assertCurrent = (): void => {
     if(cancelled)fail('deployment_validation_cancelled');
+    if (reusedWindow && (Date.now() < reusedWindow.completedAt || Date.now() >= reusedWindow.expiresAt)) fail('deployment_validation_claim_expired');
     try {
       if (JSON.stringify(readConfig(options.configFile)) !== configStamp) fail('deployment_validation_changed');
       for (const [path,snapshot] of snapshots) if (fingerprint(path,snapshot.content) !== snapshot.stamp) fail('deployment_validation_changed');
+      for (const [path,stamp] of directorySnapshots) if (directoryStamp(path) !== stamp) fail('deployment_validation_changed');
+      if (resolutions.some(current => !current())) fail('deployment_validation_changed');
+      if (reusedWindow && !claim?.isCurrent(reusedWindow.generation, reusedWindow.generationIdentity)) fail('deployment_validation_changed');
       if (runtimeInventory && runtimeInventory() !== inventoryStamp) fail('deployment_validation_changed');
+      if (environmentStamp !== undefined && envStamp(validationEnv()) !== environmentStamp) fail('deployment_validation_changed');
     } catch { fail('deployment_validation_changed'); }
   };
   if (!initialConfig?.providers.length) {
@@ -173,7 +222,7 @@ export async function verifyDeploymentValidation(options: {
         for (const item of readdirSync(directory, { withFileTypes: true })) {
           const path = join(directory,item.name);
           if (item.isDirectory()) scan(path);
-          else if (/\.(js|json)$/.test(item.name)) files.push(path);
+          else files.push(path);
         }
       };
       scan(runtimeRoot); return JSON.stringify(files.sort());
@@ -183,22 +232,23 @@ export async function verifyDeploymentValidation(options: {
       for (const item of readdirSync(directory, { withFileTypes: true })) {
         const path = join(directory, item.name);
         if (item.isDirectory()) visit(path);
-        else if (item.isFile() && /\.(js|json)$/.test(item.name)) remember(path, true);
+        else remember(path, true);
       }
     };
     visit(runtimeRoot);
   }
-  const env = { ...process.env };
-  scrubSessionTurnMarkerEnv(env);
-  applySessionOwnerEnv(env, undefined);
-  delete env.BUN_BE_BUN;
+  const env = validationEnv();
+  environmentStamp = envStamp(env);
   const report: DeploymentValidationReport = { schemaVersion: 1, runId, candidateBuildId: candidate.buildId, status: 'passed', providers: [] };
+  const providers: DeploymentValidationProvider[] = [];
   for (const configuredProvider of initialConfig.providers) {
     let provider: DeploymentValidationProvider;
     try {
       const suiteFile = realpathSync(configuredProvider.suiteFile), cwd = realpathSync(configuredProvider.cwd);
       if (!statSync(cwd).isDirectory()) fail('deployment_validation_file_invalid');
       const runner = [resolveRunner(configuredProvider.runner[0]!,env), ...configuredProvider.runner.slice(1)];
+      directorySnapshots.set(configuredProvider.cwd, directoryStamp(configuredProvider.cwd));
+      resolutions.push(() => resolveRunner(configuredProvider.runner[0]!, validationEnv()) === runner[0]);
       remember(configuredProvider.suiteFile,true); remember(runner[0]!,true);
       for (const inputFile of configuredProvider.inputFiles) remember(inputFile, true);
       provider = { ...configuredProvider, suiteFile, cwd, runner };
@@ -207,17 +257,50 @@ export async function verifyDeploymentValidation(options: {
       report.providers.push({ id: configuredProvider.id, status: 'blocked', errorCode: 'deployment_validation_file_unavailable' });
       continue;
     }
+    providers.push(provider);
+  }
+  assertCurrent();
+  // The hash binds the exact config generation, every declared input and
+  // compiled module, runner, argv, cwd and sanitized environment. No credentials
+  // or file contents are persisted in the handoff.
+  const key = createHash('sha256').update(JSON.stringify({ candidate: {
+    ...candidate, command: candidate.command.map(path => isAbsolute(path) ? realpathSync(path) : path),
+    ...(candidate.root ? { root: realpathSync(candidate.root) } : {}),
+  }, providers, snapshots: [...snapshots].sort(([a], [b]) => a.localeCompare(b)),
+    directories: [...directorySnapshots].sort(([a], [b]) => a.localeCompare(b)), inventoryStamp, environmentStamp })).digest('hex');
+  if (claim && reuseClaimForMs && (options.phase === 'start' || options.phase === 'restart')) {
+    const reused = claim.take(key, reuseClaimForMs, initialConfig.providers.map(p => p.id));
+    if (reused && reused.report.candidateBuildId === candidate.buildId) {
+      reusedWindow = { ...reused, generation: reused.report.runId };
+      assertCurrent();
+      console.error(`部署验收复用已通过的认领结果: ${reused.report.runId}`);
+      return { report: { ...reused.report, runId, reusedFromRunId: reused.report.runId,
+        durationMs: Math.round(performance.now() - started) }, assertCurrent };
+    }
+  }
+  // A fresh verification invalidates old results before doing any long work.
+  // Generation checks keep an older overlapping claim from republishing them.
+  if (claim && !beganClaim) { claim.begin(runId); beganClaim = true; }
+  for (const provider of providers) {
+    const providerStarted = performance.now();
     const input = JSON.stringify({ schemaVersion: 1, runId, phase: options.phase, candidate, parameters: provider.parameters });
     const result = await executeProvider(provider,input,env);
     if(cancelled || result.errorCode==='deployment_validation_cancelled')fail('deployment_validation_cancelled');
     const verdict = result.errorCode ? { status: 'failed' as const, errorCode: result.errorCode }
       : result.code !== 0 ? { status: 'failed' as const, errorCode: 'deployment_validation_exit_failed' }
       : reportPassed(result.stdout,runId,candidate.buildId);
-    report.providers.push({ id: provider.id, ...verdict });
+    report.providers.push({ id: provider.id, ...verdict, durationMs: Math.round(performance.now() - providerStarted) });
     assertCurrent();
     if (provider.required && verdict.status !== 'passed') fail(`${verdict.errorCode ?? 'deployment_validation_failed'}:${provider.id}`);
   }
   assertCurrent();
+  report.durationMs = Math.round(performance.now() - started);
+  if (reuseClaimForMs && options.phase === 'claim' && report.providers.every(p => p.status === 'passed')) claim?.complete(runId, key, report);
   return { report, assertCurrent };
+  }catch(error){
+    // Activation preflight can fail before reaching take(); it must not leave
+    // the previous claim available for a later retry either.
+    if (claim && !beganClaim) { try { claim.begin(runId); } catch { /* original failure wins */ } }
+    throw error;
   }finally{process.removeListener('SIGTERM',cancel);process.removeListener('SIGINT',cancel);}
 }
