@@ -45,6 +45,24 @@ function session(overrides: Partial<DaemonSession> = {}): DaemonSession {
 }
 
 describe('localCliCommandForSession', () => {
+  it('executes the frozen Codex Home with a custom binary after bot config changes', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'resume-codex-home-'));
+    try {
+      const bin = join(dir, 'codex fixture');
+      writeFileSync(bin, '#!/bin/sh\nprintf "%s|%s" "$CODEX_HOME" "$*"\n', { mode: 0o700 });
+      const home = join(dir, "home with ' quote");
+      const ds = session();
+      ds.workingDir = dir;
+      Object.assign(ds.session, { cliConfigDir: home, agentFrozen: true, cliPathOverride: bin });
+      const result = localCliCommandForSession(ds);
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error(result.error);
+      const child = spawnSync('/bin/sh', ['-c', result.command], { encoding: 'utf8', env: { ...process.env, CODEX_HOME: '/wrong-home' } });
+      expect(child.status, child.stderr).toBe(0);
+      expect(child.stdout).toBe(`${home}|resume codex-native-session`);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('builds a native CLI resume command instead of attaching botmux tmux', () => {
     const result = localCliCommandForSession(session());
 

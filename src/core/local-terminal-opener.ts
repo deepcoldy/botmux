@@ -35,6 +35,7 @@ type LocalCliCommandResult =
 interface EffectiveCliConfig {
   cliId: CliId;
   cliPathOverride?: string;
+  cliConfigDir?: string;
   wrapperCli?: string;
   cliLaunchMode?: CliLaunchMode;
   model?: string;
@@ -69,6 +70,8 @@ function effectiveCliConfig(ds: DaemonSession): EffectiveCliConfig {
   return {
     cliId: (ds.session.cliId ?? ds.initConfig?.cliId ?? botCfg?.cliId ?? 'claude-code') as CliId,
     cliPathOverride: ds.session.cliPathOverride ?? ds.initConfig?.cliPathOverride ?? botCfg?.cliPathOverride,
+    cliConfigDir: ds.session.adoptedFrom ? undefined : ds.session.cliConfigDir
+      ?? (ds.session.cliId === 'codex' ? ds.session.codexProfileHome : undefined),
     wrapperCli: ds.session.wrapperCli ?? ds.initConfig?.wrapperCli ?? botCfg?.wrapperCli,
     cliLaunchMode: ds.session.cliLaunchMode ?? ds.initConfig?.cliLaunchMode ?? (ds.session.agentFrozen ? undefined : botCfg?.cliLaunchMode),
     // The model is not frozen onto the session: prefer what this session was
@@ -131,7 +134,7 @@ export function localCliCommandForSession(ds: DaemonSession): LocalCliCommandRes
   const cd = `cd ${shellQuote(cwd)}`;
   let adapter: ReturnType<typeof createCliAdapterSync>;
   try {
-    adapter = createCliAdapterSync(cfg.cliId, cfg.cliPathOverride);
+    adapter = createCliAdapterSync(cfg.cliId, cfg.cliPathOverride, { configDir: cfg.cliConfigDir });
   } catch (err) {
     return { ok: false, error: 'adapter_error', cliId: cfg.cliId, detail: err instanceof Error ? err.message : String(err) };
   }

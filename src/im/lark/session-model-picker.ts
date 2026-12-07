@@ -1,3 +1,4 @@
+import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 import { resolveSessionLaunchModel, resolveSessionModelPinView } from '../../core/session-model.js';
 import { modelPinText } from '../../core/model-pin.js';
 import { isCodexReasoningEffort, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../../services/codex-reasoning-effort.js';
@@ -126,7 +127,7 @@ function sessionModelCatalogueContext(ds: DaemonSession, bot: BotConfig) {
   // externally launched adopt target. Unknown launchers must not substitute
   // the host's native CLI catalogue either.
   const canProbe = !adopted && !session.cliInstanceBinding && !session.existingAppServerEndpoint
-    && !session.codexProfile && (!configDir || (matchesBot && cliId === 'claude-code'))
+    && !session.codexProfile && (!configDir || (matchesBot && cliSupportsConfigDir(cliId)))
     && !!lookupCliSelectionForBotShape(cliId, wrapper, launchMode)
     && (matchesBot || !executable);
   // configDir 是本次探测实际读取的配置根：探测在途时管理员切换 Bot 的
@@ -226,7 +227,7 @@ async function resolvedPickerCatalogue(
   const context = (config: BotConfig) => session ? sessionModelCatalogueContext(session, config) : {
     key: selectionKeyForBot(config.cliId, config.wrapperCli, config.cliLaunchMode),
     matchesBot: true,
-    canProbe: !config.codexProfile && (!config.cliConfigDir || config.cliId === 'claude-code')
+    canProbe: !config.codexProfile && (!config.cliConfigDir || cliSupportsConfigDir(config.cliId))
       && !!lookupCliSelectionForBotShape(config.cliId, config.wrapperCli, config.cliLaunchMode),
     // 与 sessionModelCatalogueContext 返回的有效配置根对齐，供 compatible 比对。
     configDir: config.cliConfigDir,
@@ -313,7 +314,7 @@ function pickerSource(appId: string, session: DaemonSession | undefined, include
   const ctx = session ? sessionModelCatalogueContext(session, config) : {
     key: selectionKeyForBot(config.cliId, config.wrapperCli, config.cliLaunchMode),
     matchesBot: true,
-    canProbe: !config.codexProfile && (!config.cliConfigDir || config.cliId === 'claude-code')
+    canProbe: !config.codexProfile && (!config.cliConfigDir || cliSupportsConfigDir(config.cliId))
       && !!lookupCliSelectionForBotShape(config.cliId, config.wrapperCli, config.cliLaunchMode),
     configDir: config.cliConfigDir,
   };

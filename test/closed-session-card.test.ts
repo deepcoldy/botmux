@@ -65,6 +65,15 @@ function markdown(cardJson: string): string {
 }
 
 describe('buildClosedSessionCard — frozen runtime resume identity', () => {
+  it('keeps the frozen Codex Home when decorating a custom resume executable', () => {
+    const ds = makeSession();
+    ds.session.cliConfigDir = '/profiles/old home';
+    ds.session.cliPathOverride = '/opt/frozen-codex';
+    const content = markdown(buildClosedSessionCard(ds, 'zh'));
+    expect(content).toContain("CODEX_HOME='/profiles/old home' '/opt/frozen-codex' resume codex-thread");
+    expect(content).not.toContain('/opt/current-codex');
+  });
+
   beforeEach(() => {
     botConfig.cliRuntime = {
       id: 'current-codex',

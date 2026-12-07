@@ -1,3 +1,4 @@
+import { expandHomePath } from '../utils/working-dir.js';
 import {
   consumeTerminalWakeHoldForAttach,
   holdTerminalWakeForHandshake,
@@ -5882,8 +5883,9 @@ function sessionAgentConfig(
     // the frozen branch below must never back-fill today's bot profile. An adopted
     // session wraps an external CLI that already runs on its own (default) data
     // root, so it never takes the bot's profile either.
-    ds.session.cliConfigDir = cliSupportsConfigDir(ds.session.cliId) && !ds.session.adoptedFrom
-      ? ds.session.cliConfigDir ?? botCfg.cliConfigDir
+    ds.session.cliConfigDir = cliSupportsConfigDir(ds.session.cliId) && !ds.session.adoptedFrom && !ds.session.cliInstanceBinding
+      ? ds.session.cliConfigDir ?? (ds.session.cliId === 'codex' && ds.session.codexProfileHome
+        ? ds.session.codexProfileHome : botCfg.cliConfigDir)
       : undefined;
     ds.session.reasoningEffort = isConfigurableReasoningCliId(ds.session.cliId)
       ? ds.session.reasoningEffort ?? botCfg.reasoningEffort
@@ -36760,7 +36762,9 @@ function setupWorkerHandlers(
           const binding = ds.session.cliInstanceBinding ?? ds.initConfig?.cliInstanceBinding;
           recovery = await recoverEmptyImReply({
             dataDir: config.session.dataDir, key, sink: frozenSink, journal,
-            botOpenId: getBot(ds.larkAppId).botOpenId, codexHome: binding?.codexHome,
+            botOpenId: getBot(ds.larkAppId).botOpenId,
+            codexHome: binding?.codexHome ?? (ds.session.cliConfigDir || ds.session.codexProfileHome
+              ? expandHomePath((ds.session.cliConfigDir ?? ds.session.codexProfileHome)!) : undefined),
             assertCurrent,
             publishFinal: async content => {
               assertCurrent();

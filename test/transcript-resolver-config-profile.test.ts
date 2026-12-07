@@ -189,3 +189,28 @@ it('finds a Pi transcript in the profile directory saved by its worker', () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+describe('Codex frozen home transcript lookup', () => {
+  it('reads only the owning session home, without cross-home fallback', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-codex-home-'));
+    const sid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    try {
+      const profile = join(root, 'actual');
+      vi.stubEnv('CODEX_HOME', join(root, 'default'));
+      const day = join(profile, 'sessions', '2026', '12', '07');
+      mkdirSync(day, { recursive: true });
+      const path = join(day, `rollout-2026-12-07T21-00-00-${sid}.jsonl`);
+      writeFileSync(path, JSON.stringify({ type: 'session_meta', payload: { id: sid } }) + '\n');
+      sessions.set('custom', { larkAppId: 'cli_owner', cliConfigDir: profile });
+      const q = { cliId: 'codex' as const, sessionId: 'custom', cliSessionId: sid, larkAppId: 'cli_owner' };
+      expect(resolveSessionTranscriptPath(q)).toEqual({ path, kind: 'codex' });
+      expect(resolveSessionTranscriptPath({ ...q, larkAppId: 'cli_other' })).toBeNull();
+      sessions.set('custom', { larkAppId: 'cli_owner', cliConfigDir: join(root, 'missing') });
+      vi.stubEnv('CODEX_HOME', profile);
+      expect(resolveSessionTranscriptPath(q)).toBeNull();
+    } finally {
+      sessions.clear(); vi.unstubAllEnvs(); __resetTranscriptResolverCacheForTest();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

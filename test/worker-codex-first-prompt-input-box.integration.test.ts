@@ -47,6 +47,7 @@ const DRAFT_HOLD_MS = 4_000;
 type Step = { atMs: number; frame: string };
 
 interface Scenario {
+  customHome?: boolean;
   /** Frames by time since the fake CLI started. */
   steps: Step[];
   /** Frame redrawn 300ms after each paste-submit's turn events, returning to
@@ -98,7 +99,7 @@ async function withWorker(
   writeFileSync(fakeCli, `#!/usr/bin/env node
 const fs = require('node:fs');
 const path = require('node:path');
-const codexDir = path.join(require('node:os').homedir(), '.codex');
+const codexDir = process.env.CODEX_HOME || path.join(require('node:os').homedir(), '.codex');
 fs.mkdirSync(path.join(codexDir, 'sessions'), {recursive:true});
 const sid = ${JSON.stringify(SID)};
 const rolloutFd = fs.openSync(path.join(codexDir, 'sessions', 'rollout-2026-09-14T00-00-00-' + sid + '.jsonl'), 'a');
@@ -208,6 +209,7 @@ run(args);
       workingDir: dataDir, cliId: 'codex', cliPathOverride: fakeCli, backendType: 'tmux',
       prompt: 'first-prompt', turnId: 'om_first', larkAppId: 'app_test', larkAppSecret: 'secret',
       ...scenario.init,
+      ...(scenario.customHome ? { cliConfigDir: join(root, 'custom-codex') } : {}),
     } satisfies DaemonToWorker);
     await body({
       messages,
@@ -403,3 +405,15 @@ describe('Codex first-prompt input-box readiness', () => {
     });
   }, 60_000);
 });
+
+it.skipIf(!tmuxAvailable)('confirms first and follow-up inputs from an explicit Codex Home', async () => {
+  await withWorker({ customHome: true, steps: [0, 200, 500].map(atMs => ({ atMs, frame: READY })) }, async h => {
+    await h.waitFor(() => committed(h.messages, 'om_first'), 20_000);
+    expect(pasted(h.input(), 'first-prompt')).toBe(1);
+    h.send({ type: 'message', content: 'custom-home-follow-up', turnId: 'om_custom_followup' });
+    await h.waitFor(() => committed(h.messages, 'om_custom_followup'), 15_000);
+    expect(pasted(h.input(), 'custom-home-follow-up')).toBe(1);
+    expect(h.logs()).not.toContain('submit not confirmed');
+    expect(h.messages.filter(m => m.type === 'user_notify'), h.logs()).toEqual([]);
+  });
+}, 45_000);

@@ -5,6 +5,7 @@
  * one-shot CLI process on a bot's behalf, so every path composes the same
  * layers with the same lock context.
  */
+import { validateCodexConfigHome } from '../services/codex-config-home.js';
 import type { BackendType } from '../adapters/backend/types.js';
 import { readRawGlobalSessionEnv } from '../global-config.js';
 import type { Session } from '../types.js';
@@ -24,6 +25,8 @@ import { capabilityOn, type TriggerUserAuthConfig } from '../services/trigger-us
 
 /** The bot-config fields the overlay depends on. */
 export interface SessionEnvBotInput {
+  cliId?: string;
+  cliConfigDir?: string;
   env?: Record<string, string>;
   envUnset?: string[];
   envPolicy?: EnvPolicy;
@@ -149,10 +152,13 @@ export function botOneShotProbeEnv(base: NodeJS.ProcessEnv, bot: SessionEnvBotIn
   const resolved = resolveSessionEnv({ bot, backendType: bot.backendType ?? 'pty', facts: { unwrapped: true } });
   const inherited = buildSessionChildEnv(base, bot.envPolicy, resolved.envUnset);
   const settingsEnv = botInjectedEnv(resolved.env, bot.envPolicy);
+  const codexHome = validateCodexConfigHome(bot);
   return {
-    env: { ...inherited, ...settingsEnv },
+    env: { ...inherited, ...settingsEnv, ...(codexHome ? { CODEX_HOME: codexHome } : {}) },
     settingsEnv,
-    fingerprint: resolved.fingerprint,
+    fingerprint: codexHome ? sessionEnvFingerprint({
+      ...resolved.composed, set: { ...resolved.composed.set, CODEX_HOME: codexHome },
+    }, bot.envPolicy) : resolved.fingerprint,
   };
 }
 

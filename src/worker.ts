@@ -308,7 +308,7 @@ import { CodexModelMigrationDialogGuard, codexModelMigrationSafeKeys, isCodexMod
 import { ClaudeSwitchConfirmGuard, claudeSwitchKindForCommand, type ClaudeSwitchKind } from './utils/claude-switch-confirm.js';
 import { applyCodexEffortMenu, hasEmptyCodexComposer, parseCodexEffortMenu } from './utils/codex-effort-menu.js';
 import { detectCodexChoiceModal } from './utils/codex-choice-modal.js';
-import { sandboxBoolValue, resolveSpawnNetworkShape } from './adapters/cli/sandbox-mode.js';
+import { sandboxBoolValue, resolveSpawnNetworkShape, envSandboxMode } from './adapters/cli/sandbox-mode.js';
 import {
   ClaudeBtwCaptureGuard,
   claudeBtwOverlayVisible,
@@ -374,6 +374,7 @@ import {
 } from './core/startup-command-recovery.js';
 import { RETIRED_RUNTIME_EXIT_GRACE_MS, WORKER_EXIT_RUNTIME_RETIRED } from './core/retired-runtime-exit.js';
 import { spawnHasStartupWork } from './core/initial-native-rename.js';
+import { validateCodexConfigHome } from './services/codex-config-home.js';
 import { botInjectedEnv, buildSessionChildEnv } from './core/env-policy.js';
 import { planChildSpawnEnv } from './core/child-spawn-env.js';
 import { DSH_TUI_RESUME_ENV_KEYS, dshTuiResumeScope } from './core/dsh-tui-env.js';
@@ -2319,6 +2320,8 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     applySessionTagPathEnv(engineEnv, cfg.sessionTag);
     if (cfg.promptInjection === 'none') clearBotmuxPromptEnv(engineEnv);
     applyCodexInstanceEnv(engineEnv, cfg.cliInstanceBinding);
+    const configuredHome = validateCodexConfigHome(cfg);
+    if (configuredHome) engineEnv.CODEX_HOME = configuredHome;
     if (cfg.cliId === 'codex') {
       const home = prepareIsolatedCodexRpcHome(cfg);
       if (home) engineEnv.CODEX_HOME = home;
@@ -5527,7 +5530,7 @@ async function autoUpgradeCodex(target: CodexExecutable, running: CodexProcess[]
     adoptPendingLaunchConvergence();
     let pluginGenerationPrepared = false;
     if (codexRpcEligible(restartCfg, { sandboxForced: sandboxEnabled() })) {
-      await prepareCliPluginGenerationAndGateway(restartCfg, createCliAdapterSync(restartCfg.cliId as CliId, upgradeContext.executable), false, true);
+      await prepareCliPluginGenerationAndGateway(restartCfg, createCliAdapterSync(restartCfg.cliId as CliId, upgradeContext.executable, { configDir: restartCfg.cliConfigDir }), false, true);
       pluginGenerationPrepared = true;
       const outcome = await engageCodexRpc(restartCfg);
       if (outcome !== 'resumed' || remoteThreadId !== upgradeContext.threadId) {
@@ -42207,6 +42210,12 @@ async function spawnCliBody(
   // Probed once at the early gate and reused at the final child-env gate so a
   // launch runs --version/--help only once; profile FILES are re-read at both
   // gates (the late scan still catches a deletion mid-setup).
+  // This worker owns one session. Pin its observers before profile probes,
+  // transcript discovery and any child spawn use the frozen directory.
+  const configuredCodexHome = cfg.cliId === 'codex' && cfg.cliConfigDir ? validateCodexConfigHome({
+    ...cfg, sandbox: envSandboxMode(process.env.BOTMUX_SANDBOX) === 'off' ? cfg.sandbox : 'oncall',
+  }) : undefined;
+  if (configuredCodexHome) process.env.CODEX_HOME = configuredCodexHome;
   let codexProfileReady: { home: string; capability: CodexProfileCapability } | undefined;
   if (cfg.codexProfile) {
     if (cfg.adoptMode || cfg.existingAppServerEndpoint || isWorkflowWorker() || !cfg.codexProfileHome) {
@@ -52163,7 +52172,7 @@ async function restartCliProcess(
             // remote* on success, else spawnCli falls back to paste.
             let rpcPluginGenerationPrepared = false;
             if (codexRpcEligible(restartCfg, { sandboxForced: sandboxEnabled() })) {
-              const adapter = createCliAdapterSync(restartCfg.cliId as CliId, restartCfg.cliPathOverride);
+              const adapter = createCliAdapterSync(restartCfg.cliId as CliId, restartCfg.cliPathOverride, { configDir: restartCfg.cliConfigDir });
               await prepareCliPluginGenerationAndGateway(restartCfg, adapter, false, true);
               if (restartEpoch !== cliRestartEpoch) { settleRespawn('superseded'); return; }
               rpcPluginGenerationPrepared = true;
@@ -57663,6 +57672,12 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         throw new Error('Codex instance binding is incompatible with this worker init');
       }
       applyCodexInstanceEnv(process.env, msg.cliInstanceBinding);
+      // RPC can own the first turn before spawnCliBody starts its viewer. Pin
+      // the shared observers and plugin paths before either launch path runs.
+      const configuredCodexHome = validateCodexConfigHome({
+        ...msg, sandbox: envSandboxMode(process.env.BOTMUX_SANDBOX) === 'off' ? msg.sandbox : 'oncall',
+      });
+      if (configuredCodexHome) process.env.CODEX_HOME = configuredCodexHome;
       if (!codexUpgradeTimer && isCodexFamilyCliId(msg.cliId)
           && !msg.adoptMode && !msg.existingAppServerEndpoint) {
         codexUpgradeTimer = setInterval(() => { void codexUpgradeMonitor.tick(); }, 60 * 60_000);
@@ -57835,7 +57850,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           paneInfo: (sid) => persistentPaneInfo(rpcBackendType, sid, rpcPersistentTarget()),
           paneIsRemote: (name) => paneRunsRemoteTui(name, rpcPaneProbes(), msg.cliRuntime?.executable),
           prepare: async () => {
-            const adapter = createCliAdapterSync(msg.cliId as CliId, msg.cliPathOverride);
+            const adapter = createCliAdapterSync(msg.cliId as CliId, msg.cliPathOverride, { configDir: msg.cliConfigDir });
             await prepareCliPluginGenerationAndGateway(msg, adapter, false, true);
             rpcPluginGenerationPrepared = true;
           },

@@ -400,10 +400,11 @@ export interface CliAdapterOptions {
   /** Opt-in ACP transport; absent retains the native Antigravity terminal. */
   readonly antigravityTransport?: 'terminal' | 'acp';
   /**
-   * CLI config profile dir (`cliConfigDir`). Claude Code only: launched with
+   * CLI config profile dir (`cliConfigDir`). Claude Code is launched with
    * `CLAUDE_CONFIG_DIR=<dir>`, and the adapter's data root, hook target,
    * `.claude.json` and MCP gateway entry all follow it. Ignored for CLIs that do
-   * not support it (see `cliSupportsConfigDir`).
+   * not support it (see `cliSupportsConfigDir`). Codex uses CODEX_HOME for
+   * config, history, skills and transcripts, with the worker pinned to the same root.
    */
   readonly configDir?: string;
 }
@@ -445,7 +446,7 @@ export function createCliAdapterSync(id: CliId, pathOverride?: string, opts?: Cl
     case 'relay': return createRelayAdapter(pathOverride);
     case 'aiden': return createAidenAdapter(pathOverride);
     case 'coco': return createCocoAdapter(pathOverride);
-    case 'codex': return createCodexAdapter(pathOverride);
+    case 'codex': return createCodexAdapter(pathOverride, opts?.configDir || undefined);
     case 'codex-app': return createCodexAppAdapter(pathOverride);
     case 'cursor': return createCursorAdapter(pathOverride);
     case 'genius': return createGeniusAdapter(pathOverride);

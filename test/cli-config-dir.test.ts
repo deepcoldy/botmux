@@ -23,9 +23,10 @@ describe('normalizeCliConfigDir', () => {
     expect(() => normalizeCliConfigDir('/a\0b')).toThrow(/NUL/);
   });
 
-  it('is limited to Claude Code for now', () => {
+  it('supports Claude Code and Codex without enabling unrelated CLIs', () => {
     expect(cliSupportsConfigDir('claude-code')).toBe(true);
-    expect(cliSupportsConfigDir('codex')).toBe(false);
+    expect(cliSupportsConfigDir('codex')).toBe(true);
+    expect(cliConfigDirEnvKey('codex')).toBe('CODEX_HOME');
     expect(cliSupportsConfigDir('relay')).toBe(false);
     expect(cliConfigDirEnvKey('claude-code')).toBe('CLAUDE_CONFIG_DIR');
   });
@@ -80,7 +81,7 @@ describe('bots.json cliConfigDir', () => {
   });
 
   it('drops it for a CLI without profile support, like other CLI-specific fields', () => {
-    const [bot] = parseBotConfigsFromText(entry({ cliId: 'codex', cliConfigDir: '~/.claude-api' }));
+    const [bot] = parseBotConfigsFromText(entry({ cliId: 'relay', cliConfigDir: '~/.claude-api' }));
     expect(bot!.cliConfigDir).toBeUndefined();
   });
 

@@ -87,7 +87,10 @@ export function buildClosedSessionCard(
     : undefined;
   const cliResumeCommand = (() => {
     try {
-      const adapter = createCliAdapterSync(closedCliId, frozenPath);
+      const adapter = createCliAdapterSync(closedCliId, frozenPath, {
+        configDir: session.adoptedFrom ? undefined : session.cliConfigDir
+          ?? (closedCliId === 'codex' ? session.codexProfileHome : undefined),
+      });
       const raw = adapter.buildResumeCommand?.({
         sessionId: closedSessionId,
         cliSessionId: session.cliSessionId,

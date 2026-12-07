@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
+import { expandHomePath } from '../utils/working-dir.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { botHomePath } from '../adapters/cli/read-isolation.js';
 import { assistantUserHome, isValidAssistantOpenId } from '../core/assistant-mode.js';
@@ -695,10 +696,15 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
     }
     case 'codex': {
       const session = getSession(q.sessionId);
-      if (session?.cliInstanceBinding && q.larkAppId && q.larkAppId !== session.larkAppId) return null;
+      const frozenHome = !session?.adoptedFrom ? session?.cliConfigDir ?? session?.codexProfileHome : undefined;
+      if ((session?.cliInstanceBinding || frozenHome) && q.larkAppId && q.larkAppId !== session?.larkAppId) return null;
       const binding = (!q.larkAppId || q.larkAppId === session?.larkAppId) ? session?.cliInstanceBinding : undefined;
       if (binding) {
         const path = codexRolloutInHome(q, binding.codexHome, binding.source !== 'legacy');
+        return path ? { path, kind: 'codex' } : null;
+      }
+      if (frozenHome) {
+        const path = codexRolloutInHome(q, resolve(expandHomePath(frozenHome)), false);
         return path ? { path, kind: 'codex' } : null;
       }
       // Resolve on every call: CODEX_HOME is intentionally dynamic, and the

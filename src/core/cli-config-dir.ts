@@ -9,8 +9,11 @@
  * at `~/.claude`. Declaring the dir lets the adapter (see
  * `claudeConfigProfileVariant`) move every derived path with it.
  *
- * Compatible with the file sandbox: a sandboxed bot still gets its own
+ * Claude is compatible with the file sandbox: a sandboxed bot still gets its own
  * BOT_HOME data root, provisioned FROM this profile instead of `~/.claude`.
+ * Local Codex pty/tmux also supports this field, through CODEX_HOME. Its
+ * profile, input receipts and rollouts share that directory; competing
+ * home owners and sandbox launchers are rejected by codex-config-home.
  *
  * Pure and dependency-free: shared by the loader, adapter registry, daemon IPC
  * and the Dashboard bundle.
@@ -18,12 +21,12 @@
 
 /** CLIs whose launch honors `cliConfigDir`. */
 export function cliSupportsConfigDir(cliId: string | undefined): boolean {
-  return cliId === 'claude-code';
+  return cliId === 'claude-code' || cliId === 'codex';
 }
 
 /** Environment variable that carries the profile into the CLI process. */
 export function cliConfigDirEnvKey(cliId: string | undefined): string | undefined {
-  return cliId === 'claude-code' ? 'CLAUDE_CONFIG_DIR' : undefined;
+  return cliId === 'claude-code' ? 'CLAUDE_CONFIG_DIR' : cliId === 'codex' ? 'CODEX_HOME' : undefined;
 }
 
 export const CLI_CONFIG_DIR_MAX = 1024;
