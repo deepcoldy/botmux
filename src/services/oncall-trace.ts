@@ -791,10 +791,18 @@ export async function recordOncallTraceTurn({
             : traceAttempt('read transcript artifacts', () => withTraceTranscript(resolved, (path, kind, transcriptFd) => {
               const end = traceTranscriptEnd(path, transcriptFd);
               const boundary = meta.artifactCursor;
-              const canRead = !baselineRequired
-                && (!gap || !!boundary && sameArtifactFile(boundary, end) && boundary.offset <= end.offset);
+              // Every settlement must validate the persisted checkpoint against
+              // the transcript actually read: a rotated/replaced file (new
+              // dev/ino) or a shrunk offset must not reopen scan-zero
+              // attribution. The only scan-zero exception is a confirmed-empty
+              // first generation (no cursor + artifactBaselineEmpty).
+              const boundaryMatches = !boundary
+                ? meta.artifactBaselineEmpty === true
+                : sameArtifactFile(boundary, end) && boundary.offset <= end.offset;
+              const canRead = !baselineRequired && boundaryMatches
+                && (!gap || (!!boundary && sameArtifactFile(boundary, end) && boundary.offset <= end.offset));
               const captured = capturedInputs.get(captureKey);
-              return { end, canRead, artifacts: canRead
+              return { end, canRead, boundaryValid: boundaryMatches, artifacts: canRead
                 ? readTranscriptArtifacts(path, kind, transcriptFd, boundary, turnId, captured?.text) : undefined };
             }));
           const projection = redacted || alreadyRecorded && gap ? undefined : traceAttempt('read conversation delta', () =>
@@ -810,6 +818,12 @@ export async function recordOncallTraceTurn({
           const nativeReadFailed = !!resolved
             && (resolved.kind === 'claude' || resolved.kind === 'codex')
             && !native;
+          // A persisted checkpoint that no longer matches the readable transcript
+          // (rotation/shrink between refresh and settlement) forbids native
+          // selection. Persist the baseline-required state so a later refresh
+          // rebuilds the checkpoint, and mark this event truncated.
+          const boundaryInvalid = native?.boundaryValid === false;
+          if (boundaryInvalid) progressBase.artifactBaselineRequired = true;
 
           const publish = () => {
             if (redacted || protectedNow()) {
@@ -844,10 +858,11 @@ export async function recordOncallTraceTurn({
               const artifacts = publishTurnArtifacts(files, turn, at, capturedInputs.get(captureKey), native?.artifacts);
               firstHeader = {
                 ...turnHeader, ...artifacts,
-                toolFilesTruncated: baselineRequired || (gap && !native?.canRead) || nativeReadFailed || artifacts.toolFilesTruncated || undefined,
+                toolFilesTruncated: baselineRequired || boundaryInvalid
+                  || (gap && !native?.canRead) || nativeReadFailed || artifacts.toolFilesTruncated || undefined,
               };
               progressBase.transcriptPath = native?.end.path;
-              if (native && !baselineRequired) {
+              if (native && !baselineRequired && native.canRead) {
                 progressBase.artifactCursor = native.artifacts?.cursor ?? native.end;
                 progressBase.artifactBaselineEmpty = undefined;
               }

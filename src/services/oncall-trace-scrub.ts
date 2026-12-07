@@ -12,7 +12,7 @@ const sensitiveKey = /^(?:api[-_]?key|auth(?:orization)?|key|pass(?:word|wd)|pwd
 // Bearer/Basic credentials may follow on the next line (LF/CRLF), matching the
 // pre-#4805 scrubTraceText \s+ semantics.
 const direct = /\b(?:sk-[\w-]{6}|xox[baprs]-[\w-]{10}|(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[\da-zA-Z]{20}|github_pat_[\w]{20}|[ut]-[\w-]{12}|eyJ[\w-]{8}|(?:Bearer|Basic)\s+)/;
-const assignment = /(?<![\w-])(?:--?([\w-]{1,128})(?=[\s=:])|["']?([a-zA-Z][\w-]{0,127})["']?(?=[ \t]{0,64}[=:]))/;
+const assignment = /(?<![\w-])(?:--?([\w-]{1,128})(?=[\s=:])|["']?([a-zA-Z][\w-]{0,127})["']?(?=\s{0,64}[=:]))/;
 const tokenChar = /[\w-]/;
 const authChar = /[^\s<>"'`&,;\])}]/;
 const urlChar = /[^\s<>"'`]/;

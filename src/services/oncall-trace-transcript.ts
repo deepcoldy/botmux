@@ -196,8 +196,21 @@ export function readTranscriptArtifacts(
   const byText = expected === undefined ? [] : available.filter(group => group.prompt?.text === expected);
   // A transcript-only recovery is safe when one native turn is visible. If
   // several turns arrived together, require an ID or unambiguous prompt match.
+  // Cross-turn mis-attribution guard: when re-processing a revisit window that
+  // already has assigned groups (a leftover native turn from an earlier batch,
+  // e.g. B settled first and C re-reads the leftover A), a sole remaining
+  // group whose prompt conflicts with the current dispatch text must not be
+  // claimed by the single-group fallback — keep it unresolved and signal
+  // truncation. On a fresh scan the sole group is the current turn's own
+  // evidence, so the fallback (and truncation-tolerant capture comparison)
+  // stays available; a prompt-less pure tool group or recovery without dispatch
+  // text also keeps the fallback.
+  const sole = available.length === 1 ? available[0] : undefined;
+  const leftoverScan = continuing && (assigned.size > 0 || previous?.revisitFrom !== undefined);
+  const promptConflict = !!sole?.prompt?.text && expected !== undefined
+    && sole.prompt.text !== expected && leftoverScan;
   const selected = byId.length === 1 ? byId[0] : byText.length === 1 ? byText[0]
-    : available.length === 1 ? available[0] : undefined;
+    : sole && !promptConflict ? sole : undefined;
   if (selected) {
     assigned.add(selected.from);
     result.prompt = selected.prompt?.text;

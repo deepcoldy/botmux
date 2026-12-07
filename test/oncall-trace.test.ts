@@ -870,6 +870,45 @@ describe('Oncall session trace files', () => {
     expect(artifact(path, 'tools/om_after_recovery-001.json')).toMatchObject({ callId: 'recovered-call' });
   });
 
+  it('R6 P2-2: a readable transcript rotation after settlement fails closed without a refresh', async () => {
+    const path = prepare();
+    appendTranscript([user('generation A prompt'), ...claudeTool('gen-a-call', { command: 'a' }, 'A result')]);
+    await record('om_gen_a');
+    expect(artifact(path, 'tools/om_gen_a-001.json')).toMatchObject({ callId: 'gen-a-call' });
+
+    // Rotate to a readable generation B at the same path (new inode), with no ensure in between.
+    renameSync(transcript, transcript + '.gen-a');
+    appendTranscript([user('generation B prompt'), ...claudeTool('gen-b-call', { command: 'b' }, 'B result')]);
+    await record('om_generation_b_without_refresh');
+
+    const event = readEvents(path).at(-1)!;
+    expect(event).toMatchObject({ type: 'turn', toolFilesTruncated: true });
+    expect(event).not.toHaveProperty('toolFiles');
+    expect(existsSync(join(path, 'tools', 'om_generation_b_without_refresh-001.json'))).toBe(false);
+    // The rotated generation B call must not be published under the current turn.
+    expect(readdirSync(join(path, 'tools'))).toEqual(['om_gen_a-001.json']);
+  });
+
+  it('R6 P2-3: with known dispatch text, a conflicting sole remaining native group stays unresolved', async () => {
+    const path = prepare();
+    appendTranscript([
+      user('incident A prompt'), ...claudeTool('call-a', { command: 'a' }, 'A result'),
+      user('incident B prompt'), ...claudeTool('call-b', { command: 'b' }, 'B result'),
+    ]);
+    captureOncallTraceInput(session, 'om_b', 'incident B prompt', 1);
+    await record('om_b');
+    expect(artifact(path, 'tools/om_b-001.json')).toMatchObject({ callId: 'call-b' });
+
+    // C settles with no new native lines; its captured text differs from the only remaining group A.
+    captureOncallTraceInput(session, 'om_c', 'completely different C prompt', 1);
+    await record('om_c');
+    const cEvent = readEvents(path).at(-1)!;
+    expect(cEvent).toMatchObject({ type: 'turn', toolFilesTruncated: true });
+    expect(cEvent).not.toHaveProperty('toolFiles');
+    expect(existsSync(join(path, 'tools', 'om_c-001.json'))).toBe(false);
+    expect(readdirSync(join(path, 'tools'))).toEqual(['om_b-001.json']);
+  });
+
   it('bounds each UTF-8 event, drains every message, and closes only once', async () => {
     const path = prepare();
     appendTranscript(Array.from({ length: 150 }, (_, i) => user(`${i} ${'长'.repeat(350)}`)));
@@ -1346,6 +1385,17 @@ it('R4 P2: trace credential/signature/authorization families normalize camelCase
   // Empty value at end of input must be a no-op (no crash, no over-consumption).
   expect(scrubTraceArtifactText('accessToken=')).toBe('accessToken=');
   expect(scrubTraceArtifactText('userCredential:')).toBe('userCredential:');
+});
+
+it('R6 P2: whitespace before the assignment separator may cross LF/CRLF', () => {
+  // The assignment key lookahead must accept bounded \s between the key/quote and the separator.
+  expect(scrubTraceArtifactText('"accessToken"\n: "opaque-access"')).toBe('"accessToken"\n: "<redacted>"');
+  expect(scrubTraceArtifactText('userCredential\r\n= "opaque-user"')).toBe('userCredential\r\n= "<redacted>"');
+  // A separator with no value after a line break stays a no-op.
+  expect(scrubTraceArtifactText('accessToken\n:')).toBe('accessToken\n:');
+  // Dense whitespace-dense ordinary text stays linear and unchanged.
+  const dense = 'keyword\n:\nkeypoint\r\n=\n'.repeat(20_000);
+  expect(scrubTraceArtifactText(dense)).toBe(dense);
 });
 
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
