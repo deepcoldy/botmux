@@ -12,6 +12,58 @@
 
 const KEY = '(?:token|secret|key|password|passwd|pwd)';
 
+const SECRET_WORD_SEGMENTS = new Set([
+  'token', 'tokens', 'secret', 'secrets', 'key', 'keys',
+  'password', 'passwords', 'passwd', 'pwd',
+]);
+/** Trailing credential-family suffixes for the non-`key` families. The `key`
+ *  family is handled structurally by the trailing-`key(s)` rule in
+ *  isSecretIdentifier, which fails closed for unknown concatenations
+ *  (`mykey`, `dbkey`, `sshkey`, `hmackey`, `sharedkey`, `serverkey`, `passkey`…). */
+const SECRET_COMPOUND_SUFFIX = /(?:token|tokens|secret|secrets|password|passwords|passwd|pwd)$/;
+/** Ordinary English/UI words that happen to end in `-key` but do not name a
+ *  credential field. The trailing-`key` rule defaults to secret; this is the
+ *  finite exemption list for the ordinary words the word-boundary fix exists
+ *  to keep clean (the documented `monkey=banana` case, common nouns, and the
+ *  keyboard-shortcut term `hotkey`). Any unlisted `*key` concatenation stays
+ *  blocked at the sensitive-content gate. */
+const ORDINARY_KEY_WORDS = new Set([
+  'monkey', 'monkeys',
+  'donkey', 'donkeys',
+  'turkey', 'turkeys',
+  'hockey', 'hockeys',
+  'jockey', 'jockeys',
+  'whiskey', 'whiskeys',
+  'mickey', 'mickeys',
+  'hotkey', 'hotkeys',
+  'flakey',
+]);
+const TRAILING_KEY_SUFFIX = /keys?$/;
+
+/** Whether an identifier or CLI flag denotes a secret/credential field rather
+ *  than an unrelated word containing "key"/"token" as a substring (e.g.
+ *  `--keyword`, `keypoint`, `keyframe`, `keyboard`, `tokenizer`, `monkey`).
+ *  Unknown lowercase concatenations ending in `key` are treated as secret
+ *  (fail closed) so the sensitive-target gate cannot be bypassed by an
+ *  unlisted credential compound (R2 P2-1). */
+export function isSecretIdentifier(raw: string): boolean {
+  const stripped = raw.replace(/^-+/, '');
+  if (!stripped) return false;
+  const normalized = stripped
+    .replace(/([a-z])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .replace(/([A-Za-z])([0-9])/g, '$1_$2')
+    .replace(/([0-9])([A-Za-z])/g, '$1_$2');
+  for (const part of normalized.split(/[-_]+/)) {
+    const lower = part.toLowerCase();
+    if (!lower) continue;
+    if (SECRET_WORD_SEGMENTS.has(lower)) return true;
+    if (SECRET_COMPOUND_SUFFIX.test(lower)) return true;
+    if (TRAILING_KEY_SUFFIX.test(lower) && !ORDINARY_KEY_WORDS.has(lower)) return true;
+  }
+  return false;
+}
+
 /** Whole-token secret shapes that can be redacted wholesale (no key=value). */
 const DIRECT_SECRET_PATTERNS: RegExp[] = [
   /\bsk-[A-Za-z0-9_-]{6,}\b/g,
@@ -22,31 +74,67 @@ const DIRECT_SECRET_PATTERNS: RegExp[] = [
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}\b/g, // JWT (header.payload.sig)
 ];
 
-/** key=value / --flag value / url?query shapes. Separator allows surrounding
- *  whitespace ("KEY = value"). The KEYWORD prefix/suffix is bounded ({0,48}) —
- *  that overlap was the ReDoS source — but the VALUE/query capture stays
- *  unbounded greedy: it sits at the tail (nothing required after it), so it can't
- *  backtrack quadratically, and it MUST consume the whole secret to its delimiter
- *  — a bound there would redact only the first N chars and leak the tail. */
-const KEY_VALUE_SECRET_PATTERNS: RegExp[] = [
-  new RegExp(`\\b([A-Za-z0-9_-]{0,48}${KEY}[A-Za-z0-9_-]{0,48})\\s*(=|:)\\s*([^\\s&]+)`, 'gi'),
-  /\b(BOTMUX_[A-Z0-9_]{0,64}|LARK_APP_SECRET|OPENAI_API_KEY|ANTHROPIC_API_KEY)\s*(=|:)\s*([^\s&]+)/g,
-  new RegExp(`(--?[A-Za-z0-9_-]{0,48}${KEY}[A-Za-z0-9_-]{0,48})\\s+([^\\s]+)`, 'gi'),
-  /(https?:\/\/[^\s?]+)\?([^\s]+)/gi,
-];
+/** Candidate prefixes match ONLY the identifier plus its separator and the
+ *  surrounding whitespace — never the value. The scan is one forward pass:
+ *  a non-secret candidate is skipped at its prefix end so the value slot is
+ *  still scanned for nested secrets (`keyword: api_key=real`); a secret
+ *  candidate consumes its whole value run exactly once. Matching a greedy
+ *  value inside the candidate and then rewinding lastIndex to the identifier
+ *  end (the R1 implementation) made whitespace-free chains such as
+ *  `'keyword:'.repeat(n)` O(n²) — ~3s at 256KiB in the daemon's synchronous
+ *  path (R2 P2-2). The identifier core stays bounded ({0,48}) so per-start
+ *  cost is constant and the whole scan is linear. */
+const IDENT_CORE = `[A-Za-z0-9_-]{0,48}${KEY}[A-Za-z0-9_-]{0,48}`;
+const ASSIGN_CANDIDATE_PATTERN = new RegExp(`\\b(${IDENT_CORE})\\s*([=:])\\s*`, 'gi');
+const FLAG_CANDIDATE_PATTERN = new RegExp(`(--?${IDENT_CORE})(\\s+)`, 'gi');
+const EXPLICIT_ENV_PATTERN = /\b(BOTMUX_[A-Z0-9_]{0,64}|LARK_APP_SECRET|OPENAI_API_KEY|ANTHROPIC_API_KEY)\s*(=|:)\s*([^\s&]+)/g;
+const URL_QUERY_PATTERN = /(https?:\/\/[^\s?]+)\?([^\s]+)/gi;
 
-/** Scrub known secret shapes. Linear in input length (bounded quantifiers).
- *  Callers should bound input length first (see safeScrubAndTruncate). */
+/** Scan key=value / --flag value candidates linearly. `valueIsDelimiter`
+ *  defines the value run boundary (assign: whitespace or `&`; flag: any
+ *  whitespace). Redaction output keeps the identifier and (for assignments)
+ *  the separator, matching the historical replacement shape. */
+function redactKeyCandidates(
+  text: string,
+  candidate: RegExp,
+  valueIsDelimiter: (ch: string) => boolean,
+  format: (ident: string, separator: string) => string,
+): string {
+  const re = new RegExp(candidate.source, candidate.flags);
+  let out = '';
+  let last = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const ident = match[1]!;
+    const prefixEnd = re.lastIndex; // right after identifier + separator + ws
+    if (!isSecretIdentifier(ident)) {
+      // re.lastIndex already sits at the value start; the next exec scans the
+      // value slot for nested candidates without re-consuming a greedy value.
+      continue;
+    }
+    // Consume the complete value run once. It stays unbounded to the
+    // delimiter: bounding it would redact only the first N chars and leak
+    // the tail (regression covered by the long-value test).
+    let valueEnd = prefixEnd;
+    while (valueEnd < text.length && !valueIsDelimiter(text[valueEnd]!)) valueEnd++;
+    if (valueEnd === prefixEnd) continue; // separator at end / no value
+    out += text.slice(last, match.index) + format(ident, match[2] ?? '');
+    last = valueEnd;
+    re.lastIndex = valueEnd;
+  }
+  return last === 0 ? text : out + text.slice(last);
+}
+
+/** Scrub known secret shapes. Linear in input length (bounded quantifiers and
+ *  a single forward candidate scan). Callers should bound input length first
+ *  (see safeScrubAndTruncate). */
 export function scrubSecrets(text: string): string {
   let out = text;
   for (const re of DIRECT_SECRET_PATTERNS) out = out.replace(re, '<redacted>');
-  for (const re of KEY_VALUE_SECRET_PATTERNS) {
-    out = out.replace(re, (_m, a: string, sepOrValue: string) => {
-      if (typeof a === 'string' && a.startsWith('http')) return `${a}?<redacted>`;
-      if (typeof a === 'string' && a.startsWith('-')) return `${a} <redacted>`;
-      return `${a}${sepOrValue}<redacted>`;
-    });
-  }
+  out = redactKeyCandidates(out, ASSIGN_CANDIDATE_PATTERN, ch => /[\s&]/.test(ch), (ident, sep) => `${ident}${sep}<redacted>`);
+  out = out.replace(EXPLICIT_ENV_PATTERN, (_m, a: string, sep: string) => `${a}${sep}<redacted>`);
+  out = redactKeyCandidates(out, FLAG_CANDIDATE_PATTERN, ch => /\s/.test(ch), ident => `${ident} <redacted>`);
+  out = out.replace(URL_QUERY_PATTERN, (_m, a: string) => `${a}?<redacted>`);
   return out;
 }
 

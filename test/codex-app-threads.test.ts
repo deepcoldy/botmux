@@ -22,7 +22,7 @@ afterEach(() => {
 function fakeCodexEnv(
   dir: string,
   extra: Record<string, string> = {},
-): NodeJS.ProcessEnv {
+): NodeJS.ProcessEnv & { CODEX_HOME: string } {
   const sourceCodexHome = join(dir, 'source-codex-home');
   mkdirSync(sourceCodexHome, { recursive: true });
   writeFileSync(join(sourceCodexHome, 'auth.json'), '{}');
@@ -198,6 +198,26 @@ describe('generateCodexAppThreadTitle', () => {
         http_headers: { 'x-gw-key': 'inline-secret' },
       },
     });
+  });
+
+  it('keeps the built-in OpenAI provider endpoint in the isolated title home', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-title-endpoint-'));
+    tempDirs.push(dir);
+    const envLogPath = join(dir, 'env.json');
+    const env = fakeCodexEnv(dir, { FAKE_CODEX_ENV_LOG: envLogPath });
+    const endpoint = 'https://gw.example/v1';
+    writeFileSync(join(env.CODEX_HOME, 'config.toml'), `openai_base_url = "${endpoint}"\n`);
+
+    const title = await generateCodexAppThreadTitle({
+      sourceText: '请排查支付链路超时',
+      codexBin: FAKE_CODEX,
+      env,
+      timeoutMs: 5000,
+    });
+
+    expect(title).toBeDefined();
+    const isolated = JSON.parse(readFileSync(envLogPath, 'utf8')) as { configText: string | null };
+    expect(isolated.configText && parse(isolated.configText)).toEqual({ openai_base_url: endpoint });
   });
 
   it('refuses to generate under codex defaults when the source config is unusable', async () => {

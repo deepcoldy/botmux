@@ -211,6 +211,7 @@ export function publishAttentionPatch(ds: DaemonSession): void {
               ...(ds.agentAttention.source ? { source: ds.agentAttention.source } : {}),
             }
           : null,
+        ...(ds.session.turnDeliveryBlocks ? { turnDeliveryBlocks: ds.session.turnDeliveryBlocks } : {}),
       },
     },
   });

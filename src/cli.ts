@@ -106,7 +106,7 @@ import {
 } from './core/dispatch-lifecycle.js';
 import { withBotSteerDirective } from './core/bot-steer-directive.js';
 import { withBotSessionDirective } from './core/topic-session-continuity.js';
-import { pickTurnReplyTarget, collectTurnWindowParticipants, dedupeParticipants } from './core/reply-target.js';
+import { pickTurnReplyRequester, pickTurnReplyTarget, collectTurnWindowParticipants, dedupeParticipants } from './core/reply-target.js';
 import {
   consumeAutostartUnitMarker,
   enableAutostart,
@@ -5576,6 +5576,9 @@ interface SessionData {
    *  进来，据此拦住「顶层 @ 之后那条消息才被开成话题」时 quote 把回复带进话题。 */
   turnReplyContexts?: Record<string, {
     target?: { mode?: string; chatId?: string; rootMessageId?: string };
+    requesterOpenId?: string;
+    requesterIsBot?: boolean;
+    sourceMessageId?: string;
     quoteTargetId?: string;
     inThread?: boolean;
     replyTargetSenderOpenId?: string;
@@ -14914,6 +14917,13 @@ async function cmdSend(
       })
     : undefined;
   const sendingToOriginSessionChat = (!overrideChatId || overrideChatId === s.chatId) && !sendInto;
+  const replyingToFollowedThread = !!currentTurnId?.startsWith('om_') && originSessionId === sid
+    && !!currentTurnCrossChatOrigin && !sendTopLevel && explicitQuote === undefined
+    && overrideChatId === currentTurnCrossChatOrigin.followedChatId
+    && sendInto === currentTurnCrossChatOrigin.followedRootMessageId;
+  const followedThreadRequester = replyingToFollowedThread && currentTurnId
+    ? pickTurnReplyRequester(s, currentTurnId) : undefined;
+  const defaultFollowedThreadMention = replyingToFollowedThread && !mentionBack && !noMention && mentionArgs.length === 0;
   // #750: legacySender is consulted only for a true no-turn send. A turn-scoped
   // map miss never borrows the mutable latest quote slot for mention-back.
   const replyTargetSenderOpenId = explicitVcMeetingImOrigin?.replyTargetSenderOpenId
@@ -16249,12 +16259,12 @@ async function cmdSend(
   // model to make an explicit @ decision before sending. --top-level publish
   // is exempt. The error text adapts to who is being replied to (人 / bot).
   const mentionGate = validateMentionDecision({
-    enabled: config.send.requireMentionDecision,
+    enabled: config.send.requireMentionDecision && !defaultFollowedThreadMention,
     sendTopLevel,
     hasMentionArgs: mentionArgs.length > 0,
     mentionBack,
     noMention,
-    hasQuoteTargetSender: !!replyTargetSenderOpenId,
+    hasQuoteTargetSender: replyingToFollowedThread ? !!followedThreadRequester : !!replyTargetSenderOpenId,
   });
   if (!mentionGate.ok) { console.error(mentionGate.error); process.exit(2); }
   const { resolveRegularGroupMode } = await import('./services/chat-reply-mode-store.js');
@@ -16439,8 +16449,10 @@ async function cmdSend(
   // and hand the model the exact candidates so it can --mention <open_id> the
   // right one instead of guessing (or mis-@-ing the lone human). Reads the
   // persisted per-turn participant window — no group-stats round-trip. Explicit
-  // VC turns carry their own single-target origin, so they skip this gate.
-  if (mentionBack && !explicitVcMeetingImOrigin && !sendTopLevel && !(currentTurnCrossChatOrigin && sendingToOriginSessionChat)) {
+  // VC turns and explicit replies to the followed thread have a single
+  // inbound sender bound to the exact destination, so they skip this gate.
+  if (mentionBack && !explicitVcMeetingImOrigin && !sendTopLevel && !replyingToFollowedThread
+    && !(currentTurnCrossChatOrigin && sendingToOriginSessionChat)) {
     const window = collectTurnWindowParticipants(s, currentTurnId);
     const selectedWindow = selectedReplyContext ? collectTurnWindowParticipants(s, replyMessageId) : window;
     window.participants = dedupeParticipants([...window.participants, ...selectedWindow.participants]);
@@ -16455,10 +16467,14 @@ async function cmdSend(
   // --mention-back: @ the sender of the message this turn is replying to
   // (open_id from the session — model needn't know it). Bare-name form so it
   // renders as a trailing <at>.
-  const mentionReplySender = selectedReplyContext
-    ? turnReplyTarget?.senderOpenId ?? selectedReplyContext.replyTargetSenderOpenId
-    : replyTargetSenderOpenId;
-  if (mentionBack && mentionReplySender
+  const mentionReplySender = replyingToFollowedThread
+    ? followedThreadRequester?.openId
+    : selectedReplyContext ? turnReplyTarget?.senderOpenId ?? selectedReplyContext.replyTargetSenderOpenId
+      : replyTargetSenderOpenId;
+  if (defaultFollowedThreadMention && followedThreadRequester?.isBot === undefined) {
+    console.error(`botmux send: 跨群轮次 ${currentTurnId} 无法确认真人触发者，回复将静默发送。`);
+  }
+  if ((mentionBack || (defaultFollowedThreadMention && followedThreadRequester?.isBot === false)) && mentionReplySender
       && !mentions.some(m => m.open_id === mentionReplySender)) {
     mentions.push({ open_id: mentionReplySender, name: '' });
   }
@@ -16723,11 +16739,16 @@ async function cmdSend(
   ): import('./services/turn-send-ledger.js').TurnSendLedgerMarkerInput => {
     const markerSessionId = originSessionId ?? sid;
     const detoured = !!sendTopLevel || !!overrideChatId || !!sendInto || markerSessionId !== sid;
+    // 举手的消息报的是本轮的阻碍；之后另发的 auxiliary 才是解除阻碍的结果。
+    const taskDelivery = detoured ? undefined
+      : attention.requested ? 'blocked' as const
+        : effectiveResponseKind === 'auxiliary' ? 'result' as const : undefined;
     return {
       deliveryKind: detoured ? 'detoured_send' : 'current_session_send',
       ...(attachmentsExpected !== undefined ? { attachmentsExpected } : {}),
       content: sentContent,
       responseKind: effectiveResponseKind,
+      ...(taskDelivery ? { taskDelivery } : {}),
       dispatchAttempt: originDispatchAttempt,
       replyCardResponseKind: unifiedReply ? effectiveResponseKind : undefined,
       terminalIndependent: remoteRunnerOutbound && effectiveResponseKind !== 'final' ? true : undefined,
@@ -17350,7 +17371,7 @@ async function cmdSend(
               lastCallerIsBot: frozenTurnDispatch.replyTargetSenderIsBot,
             }
           : s;
-    const footerAddressing = (sendTopLevel || noMention || topicMentions.muteAddressing)
+    const footerAddressing = (sendTopLevel || noMention || replyingToFollowedThread || topicMentions.muteAddressing)
       ? { sendTo: undefined as string | undefined, cc: [] as string[] }
       : buildFooterAddressing(frozenFooterAddressingSource, {
           isOncall: !!oncallEntry,
@@ -17361,6 +17382,13 @@ async function cmdSend(
         });
     let replyRenderSnapshot: ReplyCardRenderSnapshot | undefined;
     const readReplyRenderSnapshot = async () => replyRenderSnapshot ??= await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt);
+    // Hiding the footer must not discard the recipient of an exact cross-chat reply.
+    // The implicit/default recipient additionally needs confirmed-human evidence;
+    // explicit --mention/--mention-back directives keep their existing semantics.
+    const followedThreadMentionsInBody = replyingToFollowedThread && mentions.length > 0
+      && (!defaultFollowedThreadMention || followedThreadRequester?.isBot === false)
+      && !resolveReplyFooterPolicy((await readReplyRenderSnapshot()).footerPreferences).recipients;
+    const renderMentionInBody = (openId: string) => followedThreadMentionsInBody || bodyBotOpenIds.has(openId);
     let customCardUsedIds = new Set<string>();
     if (customCard) {
       if (!noAutoMention) {
@@ -17376,7 +17404,7 @@ async function cmdSend(
       // --mention args for the same open_id render exactly one body @.
       const bodyBotMentions = [...new Map(mentions
         .filter(mention =>
-          bodyBotOpenIds.has(mention.open_id) && !customCardUsedIds.has(mention.open_id))
+          renderMentionInBody(mention.open_id) && !customCardUsedIds.has(mention.open_id))
         .map(mention => [mention.open_id, mention] as const))
         .values()];
       const customBody = customCard.body as { elements?: unknown } | undefined;
@@ -17562,7 +17590,7 @@ async function cmdSend(
       // do not render the same bot @ twice in the body prefix.
       const bodyBotMentions = customCard ? [] : [...new Map(mentions
         .filter(mention =>
-          bodyBotOpenIds.has(mention.open_id) && !inlineLayoutMentions.usedIds.has(mention.open_id))
+          renderMentionInBody(mention.open_id) && !inlineLayoutMentions.usedIds.has(mention.open_id))
         .map(mention => [mention.open_id, mention] as const))
         .values()];
       const bodyBotPrefix = bodyBotMentions.map(mention => `<at id=${mention.open_id}></at>`).join(' ');
@@ -18261,6 +18289,8 @@ async function cmdSend(
             originCapability,
             originTurnId: attentionOrigin?.turnId,
             originDispatchAttempt: attentionOrigin?.dispatchAttempt,
+            messageId,
+            sentAtMs: primarySentAtMs,
           }),
         } satisfies RequestInit;
         let secret: string | undefined;
@@ -18269,8 +18299,10 @@ async function cmdSend(
           ? await fetchDaemonIpc(attentionPort, '/api/attention', request, secret)
           : await loopbackFetch(`http://127.0.0.1:${attentionPort}/api/attention`, request);
         if (!res.ok) throw new Error(`daemon HTTP ${res.status}`);
-        attentionRaised = true;
-        console.error(`🙋 已举手：本会话已进 dashboard「需要你」列（用户回复后自动撤下）`);
+        const result = await res.json().catch(() => ({})) as { attentionRaised?: boolean };
+        // 旧 daemon 不回这个字段，按已举手算。
+        attentionRaised = result.attentionRaised !== false;
+        if (attentionRaised) console.error(`🙋 已举手：本会话已进 dashboard「需要你」列（用户回复后自动撤下）`);
       } catch (err) {
         attentionRaised = false;
         attentionError = err instanceof Error ? err.message : String(err);

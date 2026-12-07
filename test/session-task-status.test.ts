@@ -97,6 +97,46 @@ describe('deriveSessionTaskStatus', () => {
     })).toEqual({ kind: 'needs_you', reason: 'interrupted', detail: 'api_error', at: T0 });
   });
 
+  it.each(['idle', 'dormant'])('a persisted task blocker needs you without in-memory attention (%s)', status => {
+    const facts = { status, lastMessageAt: T0 - 10, lastTurn: { turnId: 't1', outcome: 'no_output', at: T0, errorCode: 'task_blocked' } };
+    expect(deriveSessionTaskStatus(facts, T0 + 1))
+      .toEqual({ kind: 'needs_you', reason: 'interrupted', detail: 'task_blocked', at: T0 });
+    expect(deriveKanbanColumn(facts, T0 + 1)).toBe('in_review');
+    expect(deriveSessionTaskStatus({ ...facts, lastMessageAt: T0 + 1 }, T0 + 2).kind).toBe('idle');
+    expect(deriveSessionTaskStatus(facts, T0 + RECENT_TURN_WINDOW_MS).kind)
+      .toBe(status === 'dormant' ? 'idle' : 'needs_you');
+  });
+
+  it('restores a live blocker before its terminal, then honors human and newer-attempt supersession', () => {
+    const previous = { ...delivered(T0 - 100, '上一轮'), dispatchAttempt: 1 };
+    const block = { at: T0, dispatchAttempt: 1, messageId: 'om_block', reason: '缺生产库权限' };
+    const facts = {
+      status: 'idle', lastMessageAt: T0 - 200, lastTurn: previous,
+      turnDeliveryBlocks: { current: block },
+    };
+    expect(deriveSessionTaskStatus(facts, T0 + 1)).toEqual({
+      kind: 'needs_you', reason: 'attention', detail: '缺生产库权限', at: T0,
+    });
+    // A human reply clears the durable hand without inventing an agent result.
+    expect(deriveSessionTaskStatus({ ...facts, lastMessageAt: T0 + 1 }, T0 + 2).kind).toBe('idle');
+    expect(deriveSessionTaskStatus({
+      ...facts, turnDeliveryBlocks: { current: { ...block, resolvedBy: 'om_human', resolvedByHuman: true } },
+    }, T0 + 1).kind).toBe('delivered');
+    // The same turnId's newer attempt no longer inherits the old block.
+    expect(deriveSessionTaskStatus({
+      ...facts,
+      lastTurn: { turnId: 'current', outcome: 'delivered', at: T0 + 100, dispatchAttempt: 2 },
+    }, T0 + 101).kind).toBe('delivered');
+  });
+
+  it('a resolved block does not leave a stale task_blocked projection behind', () => {
+    expect(deriveSessionTaskStatus({
+      status: 'idle', lastMessageAt: T0 - 10,
+      lastTurn: { turnId: 't1', outcome: 'no_output', at: T0, errorCode: 'task_blocked' },
+      turnDeliveryBlocks: { t1: { at: T0 - 10, resolvedBy: 'om_human', resolvedByHuman: true } },
+    }, T0 + 1).kind).toBe('idle');
+  });
+
   it('idle after a delivered turn is delivered, with time and first line', () => {
     expect(deriveSessionTaskStatus({ status: 'idle', lastMessageAt: T0 - 10, lastTurn: delivered(T0, 'PR 已开') }))
       .toEqual({ kind: 'delivered', at: T0, summary: 'PR 已开' });
@@ -184,6 +224,7 @@ describe('deriveSessionTaskStatus', () => {
     expect(taskStatusChangedAt({})).toBe(0);
     expect(taskStatusChangedAt({ lastMessageAt: T0, busySinceAt: T0 + 1, lastTurn: delivered(T0 + 2) })).toBe(T0 + 2);
     expect(taskStatusChangedAt({ lastMessageAt: T0, agentAttention: { kind: 'x', reason: 'y', at: T0 + 5 } })).toBe(T0 + 5);
+    expect(taskStatusChangedAt({ lastMessageAt: T0, turnDeliveryBlocks: { t1: { at: T0 + 6 } } })).toBe(T0 + 6);
   });
 });
 

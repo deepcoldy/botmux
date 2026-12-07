@@ -6,7 +6,8 @@ vi.mock('../src/core/managed-origin-capability.js', () => ({ readManagedOriginCa
 vi.mock('../src/utils/daemon-discovery.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/utils/daemon-discovery.js')>(), findOnlineDaemon: mocks.daemon,
 }));
-import { bridgeCodexUserInput, postCodexAsk, codexUserInputAnswer, parseCodexUserInputQuestions } from '../src/services/codex-user-input.js';
+import { bridgeCodexPermissionRequest, bridgeCodexUserInput, postCodexAsk, codexUserInputAnswer, parseCodexUserInputQuestions } from '../src/services/codex-user-input.js';
+import { parseAskBody } from '../src/core/ask-api.js';
 import { NATIVE_STANDALONE_ASK_ORIGIN } from '../src/core/ask-types.js';
 import { CODEX_ASYNC_ASK_ORIGIN, CODEX_ASYNC_RESTORE_ASK_ORIGIN } from '../src/services/codex-async-user-input.js';
 const params = { threadId: 'native-thread', turnId: 'native-turn', questions: [
@@ -24,6 +25,52 @@ beforeEach(() => {
   mocks.loopback.mockResolvedValue(Response.json(result));
 });
 describe('Codex native user input bridge', () => {
+  it.each(['allow', 'deny', 'other-answerer', 'timedOut', 'invalidated', 'malformed', 'missing-answerer', 'comment', 'custom', 'note'])(
+    'turns only a clean human allow into a single-operation accept: %s', async mode => {
+      mocks.post.mockImplementation(async () => Response.json(mode === 'timedOut' || mode === 'invalidated' ? { kind: mode }
+        : { kind: 'answered', by: mode === 'missing-answerer' ? undefined : mode === 'other-answerer' ? 'ou_other' : 'ou_owner',
+          ...(mode === 'comment' ? { comment: 'Not this operation' } : {}),
+          ...(mode === 'custom' ? { customAnswers: ['Not this operation'] } : {}),
+          ...(mode === 'note' ? { notes: ['only in staging'] } : {}),
+          answers: mode === 'malformed' ? [['allow', 'deny']] : [[mode === 'deny' ? 'deny' : 'allow']] }));
+      const decision = await bridgeCodexPermissionRequest(context, 'item/commandExecution/requestApproval',
+        { threadId: 'thread', turnId: 'turn', itemId: 'item', command: 'echo request' });
+      // Never acceptForSession: every later operation needs its own answer.
+      expect(decision).toEqual({ decision: ['allow', 'other-answerer'].includes(mode) ? 'accept' : 'decline' });
+      const body = JSON.parse(mocks.post.mock.calls[0][2].body);
+      expect(body).toMatchObject({ originKind: 'native-permission', originTurnId: 'reply-turn', timeoutMs: 600_000,
+        questions: [{ multiSelect: false, allowCustom: false, options: [{ key: 'allow' }, { key: 'deny' }] }] });
+      expect(body.questions[0].prompt).toContain('echo request');
+      expect(body).not.toHaveProperty('answererOpenId');
+      expect(parseAskBody(body)).not.toHaveProperty('error');
+    });
+
+  it('requires the exact file diff before asking for a file permission', async () => {
+    mocks.post.mockImplementation(async () => Response.json({ kind: 'answered', by: 'ou_owner', answers: [['allow']] }));
+    const request = { threadId: 'thread', turnId: 'turn', itemId: 'item' };
+    await expect(bridgeCodexPermissionRequest(context, 'item/fileChange/requestApproval', request))
+      .rejects.toThrow('missing the proposed diff');
+    await expect(bridgeCodexPermissionRequest(context, 'item/fileChange/requestApproval', { ...request, proposedChanges: [] }))
+      .rejects.toThrow('missing the proposed diff');
+    expect(mocks.post).not.toHaveBeenCalled();
+    expect(await bridgeCodexPermissionRequest(context, 'item/fileChange/requestApproval', { ...request,
+      proposedChanges: [{ path: '/tmp/review.txt', diff: '-old\n+new' }] })).toEqual({ decision: 'accept' });
+    expect(JSON.parse(mocks.post.mock.calls[0][2].body).questions[0].prompt).toContain('/tmp/review.txt');
+  });
+
+  it('rejects incomplete native operation identities and oversized requests before posting', async () => {
+    const request = { threadId: 'thread', turnId: 'turn', itemId: 'item', command: 'echo request' };
+    for (const field of ['threadId', 'turnId', 'itemId']) {
+      await expect(bridgeCodexPermissionRequest(context, 'item/commandExecution/requestApproval', { ...request, [field]: undefined }))
+        .rejects.toThrow('exact operation identity');
+    }
+    await expect(bridgeCodexPermissionRequest(context, 'item/permissions/requestApproval', request))
+      .rejects.toThrow('exact operation identity');
+    await expect(bridgeCodexPermissionRequest(context, 'item/commandExecution/requestApproval',
+      { ...request, command: 'x'.repeat(25_000) })).rejects.toThrow('too large');
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
+
   it('marks standalone native questions without changing their authenticated origin or recipient', async () => {
     await postCodexAsk({ ...context, standalone: true, requestId: 'native-question-request' }, [{ prompt: 'Native question', multiSelect: false,
       options: [{ key: '1', label: 'A' }, { key: '2', label: 'B' }] }]);
