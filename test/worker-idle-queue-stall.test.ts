@@ -905,6 +905,53 @@ describe('interactive selection preserves queue boundaries', () => {
     expect(pending).toEqual([schedule, impersonatingHint, human]);
   });
 
+  it('does not treat a hint-shaped item carrying the steeredBot marker as a transparent notice', () => {
+    const peerBot = { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app', senderType: 'bot' as const };
+    const heldBot = {
+      turnId: 'om_held_bot', content: 'held bot', foreignBotInput: true as const,
+      queueAfterActiveTurn: true as const, trustedCaller: peerBot,
+    };
+    // Callerless hint-shaped item that anomalously carries the #4771 steer marker.
+    const anomalousHint = {
+      turnId: 'board:app:hint-1', content: 'decision-board hint', steeredBotInput: true as const,
+    };
+    const steeredBot = {
+      turnId: 'om_steer', content: 'stop now', steeredBotInput: true as const, trustedCaller: peerBot,
+    };
+    const pending = [heldBot, anomalousHint, steeredBot];
+    expect(promoteInteractiveInputPastSchedules(pending, () => true, () => true, true)).toBe(false);
+    expect(pending.map((x: any) => x.turnId)).toEqual(['om_held_bot', 'board:app:hint-1', 'om_steer']);
+  });
+
+  it('does not let a bot @steer candidate cross a transparent board hint in the prefix', () => {
+    const peerBot = { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app', senderType: 'bot' as const };
+    const heldBot = {
+      turnId: 'om_held_bot', content: 'held bot', foreignBotInput: true as const,
+      queueAfterActiveTurn: true as const, trustedCaller: peerBot,
+    };
+    const hint = { turnId: 'board:app:hint-1', content: 'decision-board hint' };
+    const steeredBot = {
+      turnId: 'om_steer', content: 'stop now', steeredBotInput: true as const, trustedCaller: peerBot,
+    };
+    const pending = [heldBot, hint, steeredBot];
+    expect(promoteInteractiveInputPastSchedules(pending, () => true, () => true, true)).toBe(false);
+    expect(pending.map((x: any) => x.turnId)).toEqual(['om_held_bot', 'board:app:hint-1', 'om_steer']);
+  });
+
+  it('still lets a bot @steer cross a bot-only held prefix without any board hint', () => {
+    const peerBot = { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app', senderType: 'bot' as const };
+    const heldBot = {
+      turnId: 'om_held_bot', content: 'held bot', foreignBotInput: true as const,
+      queueAfterActiveTurn: true as const, trustedCaller: peerBot,
+    };
+    const steeredBot = {
+      turnId: 'om_steer', content: 'stop now', steeredBotInput: true as const, trustedCaller: peerBot,
+    };
+    const pending = [heldBot, steeredBot];
+    expect(promoteInteractiveInputPastSchedules(pending, () => true, () => true, true)).toBe(true);
+    expect(pending.map((x: any) => x.turnId)).toEqual(['om_steer', 'om_held_bot']);
+  });
+
   it('applies the same transparent-notice rule to a quota-held automatic schedule', () => {
     const h = harness();
     const human = h.pendingMessages[1];

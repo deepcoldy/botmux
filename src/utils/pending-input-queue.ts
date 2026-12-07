@@ -503,6 +503,7 @@ function isTransparentBoardHint(item: PendingCliInput): boolean {
     && !!item.turnId && parseHintTurnId(item.turnId) !== null
     && !item.queueAfterActiveTurn && !item.foreignBotInput
     && !item.activeTurnSteer && !item.codexAppSteerable && !item.steerSenderOpenId
+    && !item.steeredBotInput
     && !item.turnCallerOpenId && !item.scheduledRun && !item.traexAutoModelPreflightDone
     // Per-turn credential snapshots make order semantically visible: an older
     // hint written after a newer human could restore a rotated/cleared credential.
@@ -519,6 +520,10 @@ function promoteInteractiveInputPastPrefix(
   onPromoted?: (info: { fromIndex: number; prefixLength: number }) => void,
 ): boolean {
   let index = 0;
+  // A transparent hint is skipped only on the human-interactive promotion path.
+  // A steeredBot candidate must cross the bot-only held prefix only, so remember
+  // whether the scan crossed a hint and deny that composition in the guard below.
+  let crossedTransparentHint = false;
   while (index < pending.length) {
     const item = pending[index]!;
     if (isBlockedSchedule(item)) {
@@ -529,6 +534,7 @@ function promoteInteractiveInputPastPrefix(
     // Keep scanning through a known system hint only when a real blocked prefix
     // precedes it. Unknown/callerless non-board items remain fail-closed walls.
     if (index > 0 && isTransparentBoardHint(item)) {
+      crossedTransparentHint = true;
       index++;
       continue;
     }
@@ -543,6 +549,7 @@ function promoteInteractiveInputPastPrefix(
   if ((input.trustedCaller?.senderType !== 'user' && !steeredBot) || input.trustedCaller?.source !== undefined
     || !!(input.turnId && parseHintTurnId(input.turnId))
     || input.queueAfterActiveTurn || hasHardPromotionBarrier(input)
+    || (steeredBot && crossedTransparentHint)
     || !mayControlActiveTurn(input)) return false;
   pending.splice(index, 1);
   pending.unshift(input);
@@ -611,8 +618,9 @@ export function heldBotInputAllowsTypeAhead(
  * (`mayControlActiveTurn`); a prefix of only bot inputs uses `mayJoinPastHeldBots`,
  * the gate the human would have met without them. With `steeredBotsMayJoin`, a
  * foreign bot's `@steer` message (`steeredBotInput`) may pass a prefix of only
- * bot inputs the same way, since `@steer` is how a bot asks into the running
- * turn; it never passes a schedule. The prefix keeps its own order. */
+ * held bot inputs the same way, since `@steer` is how a bot asks into the running
+ * turn; it never passes a schedule or a transparent board hint (the hint-skip
+ * surface belongs to the human-interactive path). The prefix keeps its own order. */
 export function promoteInteractiveInputPastSchedules(
   pending: PendingCliInput[],
   mayControlActiveTurn: (input: PendingCliInput) => boolean,
