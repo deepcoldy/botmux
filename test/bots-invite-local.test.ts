@@ -746,6 +746,25 @@ describe('runLocalInvite R10 count verification + conservative pre-skip', () => 
     expect(r.countCorroborated).toBe(true);
     expect(localInviteJsonStatus(r)).toMatchObject({ ok: true, added: ['cli_a'], countCorroborated: true });
   });
+
+  it('does not mark countCorroborated when zero targets were ACK-accepted (R14 observation A)', async () => {
+    // The only target is definitively rejected; the count reads are available
+    // and flat, but there is no accepted join to corroborate. The CLI must not
+    // print the "increment covers accepted count" note.
+    const addBots = vi.fn(async (_p: string, _c: string, ids: string[]) => ids.map(id => ({
+      id, ok: false, error: 'invalid_id', outcome: 'rejected' as const,
+    })));
+    const counts = scriptedCounts([3, 3]);
+    const r = await runLocalInvite(
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_bad')] },
+      deps({ addBots, readBackBotCount: counts, readBackDelay: vi.fn(async () => {}) }),
+    );
+    if (!('added' in r)) throw new Error('unexpected refusal');
+    expect(r.ok).toBe(false);
+    expect(r.failed[0].outcome).toBe('rejected');
+    expect(r.countCorroborated).toBeUndefined();
+    expect(localInviteJsonStatus(r).countCorroborated).toBeUndefined();
+  });
 });
 
 describe('resolveInviteBotRefs excludedAppIds (R5 P2)', () => {

@@ -13,6 +13,7 @@ import { getBot, getBotClient, getOwnerOpenId } from '../bot-registry.js';
 import { withLarkCallTimeout } from '../im/lark/lark-get.js';
 import { larkGet, listChatBotMembers, getLarkErrorCode } from '../im/lark/client.js';
 import { logger } from '../utils/logger.js';
+import { classifyThrownAddOutcome, describeThrownAddError, type InviteAddOutcome } from '../utils/invite-outcome.js';
 
 export interface ChatBrief {
   chatId: string;
@@ -650,10 +651,10 @@ export async function addBotToChat(
   proxyLarkAppId: string,
   chatId: string,
   targetLarkAppIds: string[],
-): Promise<Array<{ id: string; ok: boolean; error?: string; outcome?: 'rejected' | 'unknown' }>> {
+): Promise<Array<{ id: string; ok: boolean; error?: string; outcome?: InviteAddOutcome }>> {
   if (targetLarkAppIds.length === 0) return [];
   const client = getBotClient(proxyLarkAppId);
-  const out: { id: string; ok: boolean; error?: string; outcome?: 'rejected' | 'unknown' }[] = [];
+  const out: { id: string; ok: boolean; error?: string; outcome?: InviteAddOutcome }[] = [];
   try {
     const res: any = await (client as any).im.v1.chatMembers.create({
       path: { chat_id: chatId },
@@ -672,10 +673,13 @@ export async function addBotToChat(
         : { id, ok: true });
     }
   } catch (e: any) {
-    // No definitive per-id response reached us: the add may have committed
-    // server-side (timeout / connection reset / HTTP 5xx / abort).
-    const msg = e?.message ?? String(e);
-    for (const id of targetLarkAppIds) out.push({ id, ok: false, error: msg, outcome: 'unknown' });
+    // Classify the thrown SDK/HTTP error structurally: an explicit 4xx or a
+    // numeric business rejection is a definitive `rejected` (preserve the
+    // response's code/msg); network loss / timeout / abort / 5xx are `unknown`
+    // because the add may have committed server-side.
+    const outcome = classifyThrownAddOutcome(e);
+    const msg = describeThrownAddError(e);
+    for (const id of targetLarkAppIds) out.push({ id, ok: false, error: msg, outcome });
   }
   return out;
 }

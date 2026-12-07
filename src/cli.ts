@@ -23749,7 +23749,7 @@ async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; js
   // the bots are confirmed members.
   if (result.added.length > 0) console.error(`✅ 加群请求已受理（飞书 ACK 成功）：${result.added.map(label).join('、')}`);
   if (result.countCorroborated) {
-    console.error('   计数回读：群 bot 总数增量与受理数一致（总量层面；个别 bot 的实际入群可用 botmux bots list 核对）。');
+    console.error('   计数回读：群 bot 总数增量覆盖本次受理数（总量层面；增量可能包含同期其它入群，个别 bot 的实际入群可用 botmux bots list 核对）。');
   }
   if (result.already.length > 0) console.error(`ℹ️  已在群内：${result.already.map(label).join('、')}`);
   for (const f of result.failed) {

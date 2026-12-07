@@ -27,6 +27,10 @@
  */
 
 import { SESSION_TURN_MARKER_ENV_KEYS } from '../utils/child-env.js';
+import { classifyInviteFailureOutcome, type InviteAddOutcome } from '../utils/invite-outcome.js';
+
+export { classifyInviteFailureOutcome };
+export type { InviteAddOutcome };
 
 export type BotsInviteMode =
   | { kind: 'platform' }
@@ -236,54 +240,6 @@ export interface LocalInviteDeps {
   readExistingMembers?(proxyAppId: string, chatId: string): Promise<{ rows: ReadBackMember[]; reliable: boolean }>;
   /** Delay between count reads for visibility lag (tests inject immediate). */
   readBackDelay?(ms: number): Promise<void>;
-}
-
-/**
- * Outcome class of one add-members call. `rejected` = the API answered with a
- * definitive per-id rejection (non-zero business code / invalid id); `unknown`
- * = the response was lost (timeout, abort, connection/network failure, HTTP 5xx)
- * so the server may already have committed the join.
- */
-export type InviteAddOutcome = 'rejected' | 'unknown';
-
-/**
- * Classify a per-id add failure from its error text when the transport layer
- * did not propagate a structured {@link InviteAddOutcome}. The production
- * `addBotToChat` stamps the outcome structurally; this is the shared fallback
- * for injected deps and keeps human wording and the JSON protocol on one
- * classification. Patterns cover the observed transport shapes:
- * `Request failed with status code 500`, `connect ETIMEDOUT`, `AbortError`, …
- */
-export function classifyInviteFailureOutcome(error: string | undefined): InviteAddOutcome {
-  const e = (error ?? '').toLowerCase();
-  if (!e) return 'rejected';
-  const unknownPatterns: readonly RegExp[] = [
-    /timeout/,
-    /timed out/,
-    /etimedout/,
-    /esockettimedout/,
-    /socket hang up/,
-    /aborterror/,
-    /aborted/,
-    /operation was aborted/,
-    /fetch failed/,
-    /network/,
-    /econn/,
-    /enotfound/,
-    /eai_again/,
-    /ehostunreach/,
-    /gateway/,
-    /status code 5\d\d/,
-    /\b500\b/,
-    /\b502\b/,
-    /\b503\b/,
-    /\b504\b/,
-    /bad gateway/,
-    /service unavailable/,
-    /gateway timeout/,
-    /internal server error/,
-  ];
-  return unknownPatterns.some(re => re.test(e)) ? 'unknown' : 'rejected';
 }
 
 /** One membership row used by the pre-write idempotent name skip. */
@@ -582,7 +538,7 @@ export async function runLocalInvite(
       if (secondAvailable) {
         const second = reconcileInviteCount({ beforeCount, afterCount: secondCount, ackedNewCount });
         if (second) readback = { ...second, certainty };
-        else countCorroborated = true;
+        else if (ackedNewCount > 0) countCorroborated = true;
       } else {
         readback = { ...firstShortfall, certainty };
         deps.warn?.('写后计数的延迟重读失败或未返回计数，保留首次短缺判定（不确定即失败）；请用 botmux bots list 核对。');
@@ -591,9 +547,10 @@ export async function runLocalInvite(
       readback = { ...firstShortfall, certainty };
     } else {
       // No arithmetic shortfall: either both counts are present and the delta
-      // covers the ACKs (aggregate corroboration), or a count was unavailable
-      // (stay silent — the ACK ledger stands).
-      countCorroborated = beforeCount !== undefined && afterCount !== undefined;
+      // covers the ACKs (aggregate corroboration — only meaningful when at
+      // least one target was ACK-accepted), or a count was unavailable (stay
+      // silent — the ACK ledger stands).
+      countCorroborated = ackedNewCount > 0 && beforeCount !== undefined && afterCount !== undefined;
     }
     if (readback?.shortfall) {
       if (certainty === 'uncertain') {

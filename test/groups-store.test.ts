@@ -246,6 +246,47 @@ describe('groups-store wrappers', () => {
     expect(r.find(x => x.id === 'cli_X')).toMatchObject({ ok: false, error: 'invalid_id', outcome: 'rejected' });
   });
 
+  it('addBotToChat classifies an SDK-thrown HTTP 400 with a business body as rejected and preserves the reason', async () => {
+    // R14 P2: the SDK throws on explicit 4xx; the response reached us and the
+    // server gave a definitive business refusal (code 230003).
+    const thrown = Object.assign(new Error('Request failed with status code 400'), {
+      response: { status: 400, data: { code: 230003, msg: 'bot cannot be added' } },
+    });
+    chatMembersCreateStub.mockRejectedValueOnce(thrown);
+    const r = await addBotToChat('appA', 'c1', ['cli_Y']);
+    expect(r).toHaveLength(1);
+    expect(r[0]).toMatchObject({ id: 'cli_Y', ok: false, outcome: 'rejected' });
+    expect(r[0].error).toContain('230003');
+    expect(r[0].error).toContain('bot cannot be added');
+    expect(r[0].error).toContain('400');
+  });
+
+  it('addBotToChat classifies a plain HTTP 400 throw (no business body) as rejected', async () => {
+    const thrown = Object.assign(new Error('Request failed with status code 400'), {
+      response: { status: 400, data: {} },
+    });
+    chatMembersCreateStub.mockRejectedValueOnce(thrown);
+    const r = await addBotToChat('appA', 'c1', ['cli_Y']);
+    expect(r[0].outcome).toBe('rejected');
+  });
+
+  it('addBotToChat keeps an SDK-thrown HTTP 500 as unknown even with a business body', async () => {
+    const thrown = Object.assign(new Error('Request failed with status code 500'), {
+      response: { status: 500, data: { code: 99991663, msg: 'internal error' } },
+    });
+    chatMembersCreateStub.mockRejectedValueOnce(thrown);
+    const r = await addBotToChat('appA', 'c1', ['cli_Y']);
+    expect(r[0].outcome).toBe('unknown');
+  });
+
+  it('addBotToChat classifies a thrown numeric Lark business code without an HTTP response as rejected', async () => {
+    const thrown = Object.assign(new Error('business error'), { code: 230003, msg: 'bot cannot be added' });
+    chatMembersCreateStub.mockRejectedValueOnce(thrown);
+    const r = await addBotToChat('appA', 'c1', ['cli_Y']);
+    expect(r[0].outcome).toBe('rejected');
+    expect(r[0].error).toContain('230003');
+  });
+
   it('createChat returns chatId and forwards bot list (excluding creator)', async () => {
     chatCreateStub.mockResolvedValueOnce({
       code: 0,
