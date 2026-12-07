@@ -238,16 +238,74 @@ describe('mcode ACP wire client', () => {
     expect(attach.message.params.sessionId).toBe('native-existing');
     expect(f.calls().some(c => c.message?.method === 'session/new')).toBe(false);
   });
+  it('explains how to recover a missing saved session without replaying in a fresh session', async () => {
+    const f = fixture(); f.options.env.MCODE_ACP_SCENARIO = 'resume-not-found';
+    await expect(runMinimaxAcp({ ...f.options, nativeSessionId: 'stale-id' }, bounded()))
+      .rejects.toThrow(/Resource not found: stale-id[\s\S]*关闭当前 BotMux 会话/);
+    expect(f.calls().filter(c => c.message?.method?.startsWith('session/')).map(c => c.message.method))
+      .toEqual(['session/resume']);
+  });
   it('preserves an explicit provider/model#variant instead of choosing the default variant', async () => {
     const f = fixture();
     await runMinimaxAcp({ ...f.options, model: 'custom_provider:test/model#fast mode' }, bounded());
     expect(f.calls().find(c => c.message?.params?.configId === 'model').message.params.value)
       .toBe('m:custom_provider%3Atest:model:v:fast%20mode');
   });
+  it.each([
+    ['custom_provider:test/model', 'custom_provider:test/model#thinking'],
+    ['custom_provider:test/model#none-thinking', 'custom_provider:test/model#none-thinking'],
+    ['custom_provider:test/single', 'custom_provider:test/single'],
+    ['custom_provider:test/single#thinking', 'custom_provider:test/single'],
+    ['custom_provider:test/quiet#none-thinking', 'custom_provider:test/quiet'],
+  ])('sets %s using the advertised ACP value %s', async (model, expected) => {
+    const f = fixture(); f.options.env.MCODE_ACP_SCENARIO = 'canonical-models';
+    const result = await runMinimaxAcp({ ...f.options, model, effort: 'high' }, bounded());
+    expect(result.content).toBe('answer:hello');
+    expect(f.calls().find(c => c.message?.params?.configId === 'model').message.params.value).toBe(expected);
+  });
+  it('maps a legacy empty variant segment to the requested none-thinking variant', async () => {
+    const f = fixture();
+    await runMinimaxAcp({ ...f.options, model: 'custom_provider:test/quiet#none-thinking' }, bounded());
+    expect(f.calls().find(c => c.message?.params?.configId === 'model').message.params.value)
+      .toBe('m:custom_provider%3Atest:quiet:v:');
+  });
+  it('retains the current ACP variant when no variant was requested', async () => {
+    const f = fixture(); f.options.env.MCODE_ACP_SCENARIO = 'canonical-models-current-variant';
+    await runMinimaxAcp({ ...f.options, model: 'custom_provider:test/model' }, bounded());
+    expect(f.calls().some(c => c.message?.params?.configId === 'model')).toBe(false);
+  });
   it.each(['unknown', ''])('rejects an unavailable or empty explicit model variant: %s', async variant => {
     const f = fixture();
-    await expect(runMinimaxAcp({ ...f.options, model: `custom_provider:test/model#${variant}` }, bounded())).rejects.toThrow();
+    const onSession = vi.fn();
+    await expect(runMinimaxAcp({ ...f.options, model: `custom_provider:test/model#${variant}`, onSession }, bounded())).rejects.toThrow();
     expect(f.calls().some(c => c.message?.method === 'session/prompt')).toBe(false);
+    expect(onSession).not.toHaveBeenCalled();
+  });
+  it('does not publish a new session when mcode rejects the prompt before starting it', async () => {
+    const f = fixture(); const onSession = vi.fn();
+    await expect(runMinimaxAcp({ ...f.options, content: 'prompt-error-before-start', onSession }, bounded()))
+      .rejects.toThrow('prompt rejected before start');
+    expect(onSession).not.toHaveBeenCalled();
+  });
+  it('retains a session that reached native storage before its prompt failed', async () => {
+    const f = durableFixture(); const onSession = vi.fn();
+    try {
+      f.db.exec('CREATE TABLE local_runtime_sessions (session_id TEXT PRIMARY KEY, history_relative_dir TEXT)');
+      await expect(runMinimaxAcp({ ...f.options, content: 'prompt-error-before-start', onSession,
+        onUpdate: () => f.db.exec("INSERT INTO local_runtime_sessions VALUES ('session_fixture', NULL)"),
+      }, bounded())).rejects.toThrow('prompt rejected before start');
+      expect(onSession.mock.calls).toEqual([['session_fixture']]);
+    } finally { f.db.close(); }
+  });
+  it('publishes a newly started session before waiting for human input', async () => {
+    const f = fixture(); const onSession = vi.fn();
+    const onUserInput = vi.fn(async () => {
+      expect(onSession.mock.calls).toEqual([['session_fixture']]);
+      return { action: 'accept', content: {} };
+    });
+    await runMinimaxAcp({ ...f.options, content: 'ask', onSession, onUserInput }, bounded());
+    expect(onUserInput).toHaveBeenCalledOnce();
+    expect(onSession).toHaveBeenCalledOnce();
   });
   it('waits for the exact human response before allowing prompt completion', async () => {
     const f = fixture(); const waiting = vi.fn(); let release: (value: unknown) => void = () => {};
@@ -486,7 +544,10 @@ it('settles only the second large ACP answer across the real runner control chan
   } finally { child.kill('SIGTERM'); await closed; }
 });
 
-it('reports native ACP failure with its cause and resumes the next turn', async () => {
+it.each([
+  ['crash', [], 2],
+  ['crash-after-start', ['session_fixture'], 1],
+])('reports %s and only resumes a session that started', async (failure, resumed, newSessions) => {
   const f = fixture();
   const child = spawnTsScript(resolve('src/minimax-runner.ts'), ['--mcode-bin', f.options.executable,
     '--cwd', f.root, '--data-dir', join(f.root, 'data')], { env: f.options.env }) as ChildProcessWithoutNullStreams;
@@ -496,7 +557,7 @@ it('reports native ACP failure with its cause and resumes the next turn', async 
     .map(m => JSON.parse(Buffer.from(m[1], 'base64').toString()));
   const send = (content: string, replyTurnId: string) => child.stdin.write(`::botmux-minimax:${Buffer.from(JSON.stringify({ type: 'message', content, replyTurnId })).toString('base64')}\n`);
   try {
-    send('crash', 'failed');
+    send(failure, 'failed');
     await waitFor(() => finals().length === 1);
     expect(finals()[0]).toMatchObject({ turnId: 'failed', errorCode: 'execution_failed',
       content: expect.stringContaining('mcode_acp_process_exited') });
@@ -505,7 +566,8 @@ it('reports native ACP failure with its cause and resumes the next turn', async 
     expect(finals()[1]).toMatchObject({ turnId: 'next', content: 'answer:healthy' });
     expect(finals()[1].errorCode).toBeUndefined();
     expect(f.calls().filter(c => c.message?.method === 'session/resume').map(c => c.message.params.sessionId))
-      .toEqual(['session_fixture']);
+      .toEqual(resumed);
+    expect(f.calls().filter(c => c.message?.method === 'session/new')).toHaveLength(newSessions);
   } finally { child.kill('SIGTERM'); await closed; }
 });
 
