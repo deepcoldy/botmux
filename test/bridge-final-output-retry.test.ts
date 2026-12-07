@@ -4604,6 +4604,36 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
+  it('the bridge queue callback emits user-typed local turn starts in default prompt mode', () => {
+    // R3 wiring regression: notifyTerminalTurnStarted is the callback handed to
+    // BridgeTurnQueue/CodexBridgeQueue. Its zero-prompt early return must not
+    // swallow the start frame of a genuine user-typed local turn in default
+    // prompt-injection mode — the daemon tracks activeTerminalLocalTurn only
+    // from this frame, and permission claims must match that exact turn.
+    const send = vi.fn();
+    const scope: Record<string, unknown> = {
+      zeroPromptTerminalSync: () => false,
+      sentTerminalTurnStarts: new WeakSet<object>(),
+      send,
+      log: () => {},
+      isSuppressedNonTerminalMonitorWake: () => false,
+      backgroundAuthorityHold: { isBackgroundHeld: () => false },
+    };
+    scope.sendTerminalTurnStarted = productionFunction('src/worker.ts', 'sendTerminalTurnStarted', scope);
+    const notify = productionFunction('src/worker.ts', 'notifyTerminalTurnStarted', scope);
+
+    notify({ turnId: 'local-user', isLocal: true, userUuid: 'u1' });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'terminal_turn_started', turnId: 'local-user' }));
+
+    // Headless Monitor micro-turns and scheduled/background wakes keep the
+    // previous suppression in default mode.
+    send.mockClear();
+    notify({ turnId: 'local-headless-mon1', isLocal: true, wakeNonTerminalMonitor: true });
+    notify({ turnId: 'scheduled-fire-1', isLocal: true, isScheduled: true });
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it('tracks the exact terminal-local execution in default prompt mode and clears only its own terminal', async () => {
     initWorkerPool({ sessionReply: vi.fn(async () => 'om_reply'), getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
     const ds = makeDs();
