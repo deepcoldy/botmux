@@ -6531,7 +6531,9 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const skillChoices: ImprovementView['candidates'] = [...(view?.candidates ?? []), ...draft.skillPaths.filter(path => !view?.candidates.some(item => item.path === path)).map(path => ({ name: path.split('/').at(-2) ?? path, path }))]
     .filter(item => !excludedManaged(item.path));
   const selectedExistingCount = draft.skillPaths.filter(path => !excludedManaged(path)).length;
-  const maxExistingSkills = playbookEnabled && !playbookBound ? 11 : 12;
+  // 自动建手册开启时，托管手册路径始终占后端 skillPaths 12 条上限中的 1 席
+  // （已绑定状态下它也在 draft.skillPaths 里，只是不计入 selectedExistingCount）。
+  const maxExistingSkills = playbookEnabled ? 11 : 12;
   const normalizedSkillQuery = skillQuery.trim().toLowerCase();
   const visibleSkills = skillChoices
     .filter(item => !normalizedSkillQuery

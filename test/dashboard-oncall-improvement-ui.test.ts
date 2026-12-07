@@ -221,3 +221,41 @@ it('filters and selects existing user-level skills even when auto-playbook is un
   });
   expect((savedBody as { config?: Record<string, unknown> })?.config).not.toHaveProperty('playbookSkillName');
 });
+
+it('counts the bound auto-playbook as occupying one of the 12 skill slots (cap 11 existing)', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const managedPath = '/tmp/.botmux/skills/oncall-playbook/SKILL.md';
+  const selectedExisting = '/home/u/.agents/skills/already-linked/SKILL.md';
+  const boundBot = {
+    ...bot,
+    oncallSelfImprovement: {
+      enabled: true, time: '18:00', timezone: 'UTC', teamRole: false,
+      analyzer: { kind: 'isolated-cli' },
+      skillPaths: [managedPath, selectedExisting],
+      playbookSkillName: 'oncall-playbook',
+    },
+  } as Parameters<typeof OncallImprovementSection>[0]['bot'];
+  const candidates = [
+    { name: 'already-linked', path: selectedExisting, scope: 'user' as const, sourceLabel: '~/.agents/skills' },
+    ...Array.from({ length: 12 }, (_, i) => ({
+      name: `extra-${i}`, path: `/home/u/.agents/skills/extra-${i}/SKILL.md`, scope: 'user' as const, sourceLabel: '~/.agents/skills',
+    })),
+    { name: 'oncall-playbook', path: managedPath, scope: 'project' as const, sourceLabel: '.botmux/skills' },
+  ];
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ config: boundBot.oncallSelfImprovement, candidates, proposals: [] })));
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot: boundBot, active: true, patchBot: vi.fn() })); });
+  const root = mounted!.root;
+  const countNode = () => root.findAllByType('small').find(node => node.props.className === 'oncall-v2-existing-count');
+  // The managed playbook path is excluded from the existing-skill count; with it bound,
+  // only 11 non-managed skills may be selected (backend normalizes skillPaths to at most 12).
+  expect(countNode()?.children.join('')).toBe(t('botDefaults.oncallV2SelectedSkills', { count: 1, max: 11 }));
+  const checkboxByPath = (path: string) => root.findByProps({ className: 'oncall-v2-existing-list' })
+    .findAllByType('label').find(label => label.props.title === path)!.findAllByType('input')[0]!;
+  for (let i = 0; i < 10; i++) {
+    await act(async () => { checkboxByPath(`/home/u/.agents/skills/extra-${i}/SKILL.md`).props.onChange({ currentTarget: { checked: true } }); });
+  }
+  expect(countNode()?.children.join('')).toBe(t('botDefaults.oncallV2SelectedSkills', { count: 11, max: 11 }));
+  expect(checkboxByPath('/home/u/.agents/skills/extra-10/SKILL.md').props.disabled).toBe(true);
+  expect(checkboxByPath('/home/u/.agents/skills/extra-11/SKILL.md').props.disabled).toBe(true);
+  expect(checkboxByPath(selectedExisting).props.disabled).toBe(false);
+});
