@@ -213,4 +213,51 @@ describe('lark-cli argv metadata', () => {
     expect(() => parse(['docs', '+fetch', '--version'])).toThrow('Unknown lark-cli flag');
     expect(() => parse(['docs', '+fetch', '-v'])).toThrow('Unknown lark-cli flag');
   });
+
+  describe('apps git-credential-helper hidden flag & user identity', () => {
+    const readAppsHelp = (cmd: readonly string[]) => {
+      const key = cmd.join(' ');
+      if (key === '') return `${readLarkToolHelp(cmd).replace('  docs      Documents', '  apps      Apps\n  docs      Documents')}`;
+      if (key === 'apps') return 'Usage:\n  lark-cli apps [command]\nAvailable Commands:\n  +git-credential-init   Init git credential\nFlags:\n  -h, --help   help\n';
+      if (key === 'apps git-credential-helper') return 'Git credential helper for app repositories\n\nUsage:\n  lark-cli apps git-credential-helper get|store|erase [flags]\n\nFlags:\n  -h, --help   help for git-credential-helper\n';
+      return readLarkToolHelp(cmd);
+    };
+
+    it.each([
+      [['apps', 'git-credential-helper', '--app-id', 'app_123', 'get']],
+      [['apps', 'git-credential-helper', '--app-id=app_123', 'store']],
+      [['apps', 'git-credential-helper', 'erase', '--app-id', 'app_123']],
+    ])('accepts hidden --app-id and routes to user identity without appending --as: %s', (args) => {
+      const invocation = parseLarkToolInvocation(args, binding, readAppsHelp);
+      expect(invocation.mode).toBe('user');
+      expect(invocation.sawAs).toBe(false);
+      expect(invocation.supportsAs).toBe(false);
+      expect(invocation.offline).toBe(false);
+      expect(larkToolExecutionArgs(invocation)).toEqual(args);
+    });
+
+    it('preserves a flag-shaped --app-id value and still rejects missing or unknown flags', () => {
+      const flagVal = parseLarkToolInvocation(
+        ['apps', 'git-credential-helper', '--app-id', '--as=bot', 'get'], binding, readAppsHelp,
+      );
+      expect(flagVal.mode).toBe('user');
+      expect(larkToolExecutionArgs(flagVal)).toEqual(['apps', 'git-credential-helper', '--app-id', '--as=bot', 'get']);
+      expect(() => parseLarkToolInvocation(['apps', 'git-credential-helper', '--app-id'], binding, readAppsHelp))
+        .toThrow('requires a value');
+      expect(() => parseLarkToolInvocation(['apps', 'git-credential-helper', '--unknown', 'get'], binding, readAppsHelp))
+        .toThrow('Unknown lark-cli flag');
+      expect(() => parseLarkToolInvocation(['apps', 'git-credential-helper', '--as', 'user', '--app-id', 'app_123', 'get'], binding, readAppsHelp))
+        .toThrow('does not accept --as');
+      expect(() => parseLarkToolInvocation(['docs', '+fetch', '--app-id', 'app_123'], binding, readAppsHelp))
+        .toThrow('Unknown lark-cli flag');
+    });
+
+    it('keeps --help offline for apps git-credential-helper', () => {
+      const invocation = parseLarkToolInvocation(
+        ['apps', 'git-credential-helper', '--app-id', 'app_123', '--help'], binding, readAppsHelp,
+      );
+      expect(invocation.offline).toBe(true);
+      expect(invocation.showHelp).toBe(true);
+    });
+  });
 });
