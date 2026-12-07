@@ -3081,6 +3081,11 @@ export const messages: Record<string, string> = {
 
   // Scheduler announcements
   'decisionBoard.batch_banner': '📥 决策看板：收到 {count} 项决定（批次 #{id}），管家开始处理',
+  'decisionBoard.steps.progress': '步骤 {done}/{total}',
+  'decisionBoard.steps.current': '{summary} · 当前：{label}',
+  'decisionBoard.steps.currentBlocked': '{summary} · 当前阻塞：{label}',
+  'decisionBoard.steps.allDone': '{summary} · 全部完成',
+  'decisionBoard.steps.allFinished': '{summary} · 全部结束',
   'scheduler.task_started': '🕐 定时任务「{name}」开始执行',
   'scheduler.task_triggered_target_chat': '🕐 定时任务「{name}」已在目标群聊触发\n打开目标群聊：{link}',
   'scheduler.task_triggered_target_thread': '🕐 定时任务「{name}」已在目标话题触发\n打开目标话题：{link}',
