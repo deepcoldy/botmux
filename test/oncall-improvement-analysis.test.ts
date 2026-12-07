@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
-import { analyzeImprovement, httpAnalyzer, validateImprovementOutput } from '../src/services/oncall-improvement/analyzer.js';
+import { analyzeImprovement, httpAnalyzer, prepareImprovementTargets, SensitiveTargetContentError, validateImprovementOutput } from '../src/services/oncall-improvement/analyzer.js';
 import { collectImprovementEvidence, type Evidence, type ReadLark } from '../src/services/oncall-improvement/collector.js';
 import { readImprovementTargets } from '../src/services/oncall-improvement/apply.js';
 import { normalizeOncallSelfImprovementConfig } from '../src/services/oncall-improvement/policy.js';
@@ -247,5 +247,55 @@ describe('Oncall analyzer boundary', () => {
     const analyzer = httpAnalyzer({ kind: 'openai-compatible', endpoint: 'https://example.test/v1/chat/completions',
       model: 'test', apiKeyEnv: 'BOTMUX_ONCALL_MODEL_TEST' }, { BOTMUX_ONCALL_MODEL_TEST: 'fixture' }, request);
     await expect(analyzer.analyze('system', '{}', signal)).rejects.toThrow('invalid_model_response');
+  });
+
+  it('allows --keyword flags in SKILL.md and reports target label + line on real secrets without leaking content', () => {
+    const cleanSkill = {
+      id: 'skill-clean', kind: 'skill' as const,
+      path: '/home/u/.agents/skills/vca-meeting-summary-ai/SKILL.md',
+      content: '---\nname: vca-meeting-summary-ai\n---\n\n也不要用 `search-psm-log --keyword <logid>` 搜 `lark.ai.llpp`\nkeypoint: normal note\n',
+    };
+    expect(() => prepareImprovementTargets([cleanSkill])).not.toThrow();
+
+    const secretSkill = {
+      id: 'skill-secret', kind: 'skill' as const,
+      path: '/home/u/.agents/skills/vca-meeting-summary-ai/SKILL.md',
+      content: 'line 1\nline 2\nline 3\nrun --api-key REAL_SECRET_VALUE\nline 5\n',
+    };
+    let caught: unknown;
+    try { prepareImprovementTargets([secretSkill]); } catch (err) { caught = err; }
+    expect(caught).toBeInstanceOf(SensitiveTargetContentError);
+    const sensitive = caught as SensitiveTargetContentError;
+    expect(sensitive.message).toBe('sensitive_target_content');
+    expect(sensitive.detail).toEqual({
+      targetId: 'skill-secret',
+      targetKind: 'skill',
+      targetLabel: 'vca-meeting-summary-ai/SKILL.md',
+      line: 4,
+    });
+    expect(JSON.stringify(sensitive.detail)).not.toContain('REAL_SECRET_VALUE');
+  });
+
+  it('blocks unknown concatenated *key credentials at the target gate but keeps ordinary -key words (R2 P2-1)', () => {
+    for (const name of ['mykey', 'dbkey', 'sshkey', 'hmackey', 'sharedkey', 'serverkey']) {
+      const target = {
+        id: `skill-${name}`, kind: 'skill' as const,
+        path: `/home/u/.agents/skills/${name}/SKILL.md`,
+        content: `run tool --${name} DO_NOT_USE_REAL_VALUE\n`,
+      };
+      let caught: unknown;
+      try { prepareImprovementTargets([target]); } catch (err) { caught = err; }
+      expect(caught).toBeInstanceOf(SensitiveTargetContentError);
+      if (caught instanceof SensitiveTargetContentError) {
+        expect(JSON.stringify(caught.detail)).not.toContain('DO_NOT_USE_REAL_VALUE');
+      }
+    }
+
+    const ordinary = {
+      id: 'skill-ordinary-key-words', kind: 'skill' as const,
+      path: '/home/u/.agents/skills/notes/SKILL.md',
+      content: 'docs: monkey=banana, hotkey=Ctrl+C, turkey=food, and `--keyword <logid>`\n',
+    };
+    expect(() => prepareImprovementTargets([ordinary])).not.toThrow();
   });
 });
