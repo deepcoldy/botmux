@@ -9600,6 +9600,30 @@ const SEND_HELP_BODY = [
   '    （可设 BOTMUX_REQUIRE_MENTION_DECISION=false 关闭硬门）',
 ].join('\n');
 
+/**
+ * `botmux ask` 的帮助正文（单一来源），全局 `botmux --help` 与 `botmux ask --help` 共用。
+ * 之前 `ask --help` 没有拦截：会话外报缺环境变量退出 2，会话内 `--help` 被当成
+ * 普通 flag 跳过，问题照常发成卡片。
+ */
+const ASK_HELP_BODY = [
+  '  ask buttons --questions-file <file>   多题/文本/数值表单，支持预选；一次提交，返回 answers/inputs JSON',
+  '  ask buttons --answerer <ou_id>       指定答题人；有管理权限的任务主人也可答（不授予业务批准权）',
+  '  ask buttons --timeout 0              显式无限等待（需 CLI/daemon 同时支持）；省略仍默认 300 秒',
+  '  ask buttons --request-id <id>        显式稳定调用身份，重连同参数不创建第二张卡',
+  '  ask control describe|inspect|retire|release --control-file <file>   宿主受管控制，精确绑定原请求/轮/代次',
+  '  ask buttons --mention <ou_id>        在卡片里 @ 该成员。仅本应用通讯录查得到的真人有效，',
+  '                                       否则只丢掉 @，卡片照发',
+  '  ask buttons [--multi] --options "a,b" "<问题>"',
+  '                                       把选择题做成按钮卡片抛给飞书；--multi 返回逗号分隔的多个 key',
+  '                                       （无 hook 的 CLI 用它把决策引到人；也可省略 buttons 走裸别名）',
+].join('\n');
+
+/** `botmux interaction-context` 的帮助正文（单一来源），同上。 */
+const INTERACTION_CONTEXT_HELP_BODY = [
+  '  interaction-context --bot <appId> --session <id> [--actor <openId>]',
+  '              宿主只读查询真实会话来源及当前回答权限（不恢复会话）',
+].join('\n');
+
 function showHelp(): void {
   console.log(`
 botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
@@ -9669,8 +9693,7 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
               只读查询当前会话的归属标签；经 daemon 实时 IPC，不使用旧缓存兜底
   owner-board boards|list|show|decide --bot <appId> …
               本机外部客户端读管家的决策看板、提交决定（JSON，宿主机 host HMAC；见 botmux owner-board --help）
-  interaction-context --bot <appId> --session <id> [--actor <openId>]
-              宿主只读查询真实会话来源及当前回答权限（不恢复会话）
+${INTERACTION_CONTEXT_HELP_BODY}
   delete <id>      关闭指定会话（支持 ID 前缀匹配）
   delete all       关闭所有活跃会话
   delete stopped   清理所有进程已退出的僵尸会话
@@ -9772,16 +9795,7 @@ ${SEND_HELP_BODY}
   topic status                       查看话题索引状态
   topic reindex [--rebuild]           同步或重建话题索引
   input-capture register|inspect|revoke|revoke-set --bot <appId> --session <id> ...
-  ask buttons --questions-file <file>   多题/文本/数值表单，支持预选；一次提交，返回 answers/inputs JSON
-  ask buttons --answerer <ou_id>       指定答题人；有管理权限的任务主人也可答（不授予业务批准权）
-  ask buttons --timeout 0              显式无限等待（需 CLI/daemon 同时支持）；省略仍默认 300 秒
-  ask buttons --request-id <id>        显式稳定调用身份，重连同参数不创建第二张卡
-  ask control describe|inspect|retire|release --control-file <file>   宿主受管控制，精确绑定原请求/轮/代次
-  ask buttons --mention <ou_id>        在卡片里 @ 该成员。仅本应用通讯录查得到的真人有效，
-                                       否则只丢掉 @，卡片照发
-  ask buttons [--multi] --options "a,b" "<问题>"
-                                       把选择题做成按钮卡片抛给飞书；--multi 返回逗号分隔的多个 key
-                                       （无 hook 的 CLI 用它把决策引到人；也可省略 buttons 走裸别名）
+${ASK_HELP_BODY}
   skill list [--json]                  列出本会话可用的技能（用户自定义 + botmux 内置）及其描述
   skill show <name>                    读取某技能的完整 SKILL.md 说明（prompt 注入模式下按需拉取内置技能全文）
 
@@ -22007,6 +22021,10 @@ const CLI_RESOLVED_UNKNOWN_ASK_RETRY_MS = 3_000;
 const CLI_RESOLVED_UNKNOWN_ASK_POLL_MS = 200;
 
 async function cmdAsk(sub: string, rest: string[]): Promise<void> {
+  if (sub === '--help' || sub === '-h' || rest.includes('--help') || rest.includes('-h')) {
+    console.log(`用法:\n${ASK_HELP_BODY}`);
+    return;
+  }
   if (sub === 'control') {
     const action = rest[0];
     const controlFile = argValue(rest, '--control-file');
@@ -25438,6 +25456,10 @@ switch (command) {
     break;
   }
   case 'interaction-context': {
+    if (process.argv.slice(3).some(arg => arg === '--help' || arg === '-h')) {
+      console.log(`用法:\n${INTERACTION_CONTEXT_HELP_BODY}`);
+      break;
+    }
     try {
       const { parseInteractionContextCommand } = await import('./cli/interaction-context.js');
       const command = parseInteractionContextCommand(process.argv.slice(3));
