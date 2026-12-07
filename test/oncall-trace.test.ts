@@ -4,7 +4,7 @@ import {
   rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, parse, sep } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildBotmuxEnvAssignments } from '../src/adapters/backend/tmux-backend.js';
 import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
@@ -132,8 +132,10 @@ describe('Oncall trace selection and path validation', () => {
     symlinkSync(git, gitLink);
     symlinkSync(join(dir, 'gone'), dangling);
     symlinkSync('/', join(dir, 'linked-root'));
+    const rootEscape = join(dir, ...dir.split(sep).filter(Boolean).map(() => '..'));
+    expect(rootEscape).toBe(parse(dir).root);
     for (const path of [
-      'relative', '/', dir + '/../..', dir + '/bad\0path', git, join(git, 'logs'), file,
+      'relative', '/', rootEscape, dir + '/bad\0path', git, join(git, 'logs'), file,
       link, join(link, 'new'), gitLink, join(gitLink, 'new'), dangling, join(dangling, 'new'),
       join(dir, 'linked-root'),
     ]) {
