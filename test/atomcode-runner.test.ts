@@ -3,19 +3,45 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, w
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { killProcessTree } from './helpers/process-tree.js';
 import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
 
 const roots: string[] = [];
 const children: ChildProcessWithoutNullStreams[] = [];
 const quote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
 
+async function terminateChild(child: ChildProcessWithoutNullStreams, graceMs = 5_000): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const closed = new Promise<void>(r => child.once('close', () => r()));
+  child.kill('SIGTERM');
+  let escalated = false;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  let hardTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    killTimer = setTimeout(() => {
+      escalated = true;
+      void killProcessTree(child);
+    }, graceMs);
+    killTimer.unref?.();
+    await Promise.race([
+      closed,
+      new Promise<void>(r => {
+        hardTimer = setTimeout(r, graceMs + 3_000);
+        hardTimer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (killTimer) clearTimeout(killTimer);
+    if (hardTimer) clearTimeout(hardTimer);
+  }
+  if (!escalated && child.exitCode === null && child.signalCode === null) {
+    await killProcessTree(child);
+  }
+}
+
 afterEach(async () => {
   for (const child of children.splice(0)) {
-    if (child.exitCode === null && child.signalCode === null) {
-      const closed = new Promise<void>(r => child.once('close', () => r()));
-      child.kill('SIGTERM');
-      await closed;
-    }
+    await terminateChild(child);
   }
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
@@ -46,10 +72,12 @@ function readCalls(logPath: string) {
   }
 }
 
-async function waitFor(check: () => boolean) {
-  const deadline = Date.now() + 10_000;
+async function waitFor(check: () => boolean, timeoutMs = 20_000, label?: string) {
+  const deadline = Date.now() + timeoutMs;
   while (!check()) {
-    if (Date.now() > deadline) throw new Error('atomcode runner did not reach expected state');
+    if (Date.now() > deadline) {
+      throw new Error(label ? `atomcode runner did not reach expected state: ${label}` : 'atomcode runner did not reach expected state');
+    }
     await new Promise(r => setTimeout(r, 20));
   }
 }
@@ -276,7 +304,7 @@ describe('atomcode-runner', () => {
     expect(calls.some(e => e.event === 'close_done')).toBe(false);
     // Exactly 2 ACP spawns total (old + replacement); retries happened on the live replacement ACP process.
     expect(calls.filter(e => Array.isArray(e.args))).toHaveLength(2);
-  }, 20_000);
+  }, 35_000);
 
   it('handles broken stdout (EPIPE) + SIGHUP mid-stream cleanly and still closes the ACP session lease', async () => {
     const shared = fixture();

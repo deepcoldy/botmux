@@ -34,6 +34,16 @@ export interface UserBridgeFeatures {
   file?: boolean;
   quote?: boolean;
   react?: boolean;
+  mentions?: boolean;
+  emojis?: boolean;
+  richText?: boolean;
+  postTitle?: boolean;
+  inlineImages?: boolean;
+  endpoints?: {
+    members?: string;
+    emojis?: string;
+    media?: string;
+  };
   maxImageBytes?: number;
   maxFileBytes?: number;
   maxAttachments?: number;
@@ -66,6 +76,36 @@ export interface UserBridgeAttachment {
   size?: number;
   width?: number;
   height?: number;
+  inlineId?: string;
+}
+
+export interface UserBridgeMention {
+  id: string;
+  name: string;
+  isAll?: boolean;
+}
+
+export interface UserBridgeEmoji {
+  key: string;
+  label: string;
+}
+
+export type UserBridgeEditorType = 'simple' | 'rich' | 'markdown' | 'post';
+
+export interface UserBridgeMember extends UserBridgeMention {
+  enName?: string;
+  pinyin?: string;
+  kind: 'bot' | 'user';
+}
+
+export interface UserBridgeEmojiDescriptor extends UserBridgeEmoji {
+  iconKey?: string;
+  skinKeys?: string[];
+}
+
+export interface UserBridgeEmojiGroup {
+  id: string;
+  keys: string[];
 }
 
 export interface UserBridgeReplyTarget {
@@ -76,11 +116,11 @@ export interface UserBridgeReplyTarget {
 
 export function userBridgeFeatureEnabled(
   bridge: UserBridgeInfo | null | undefined,
-  feature: 'image' | 'file' | 'react' | 'quote',
+  feature: 'image' | 'file' | 'react' | 'quote' | 'mentions' | 'emojis' | 'richText' | 'postTitle' | 'inlineImages',
 ): boolean {
   if (!bridge?.ready || !bridge.authenticated) return false;
-  // Uploads are new wire behavior and always require an explicit opt-in.
-  if (feature === 'image' || feature === 'file') return bridge.features?.[feature] === true;
+  // Uploads and all v0.3 wire behavior require an explicit runtime opt-in.
+  if (feature !== 'react' && feature !== 'quote') return bridge.features?.[feature] === true;
   // v1 already supports replies, and reactions only when the manifest/runtime
   // capability includes react. A features object may narrow those behaviors,
   // but partial feature descriptors must not accidentally disable them.
