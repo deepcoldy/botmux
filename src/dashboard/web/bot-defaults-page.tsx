@@ -866,6 +866,7 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     replyCardRecap: body.replyCardRecap,
     taskProgressInCard: body.taskProgressInCard,
     taskProgressMinSteps: body.taskProgressMinSteps,
+    botToBotSerialInput: body.botToBotSerialInput,
     cotEnabled: body.cotEnabled,
     replyCardShowTools: body.replyCardShowTools,
     replyCardNativeCot: body.replyCardNativeCot,
@@ -10653,10 +10654,16 @@ export function LocalAddressSection(props: { bot: BotDefaultsRow; patchBot: Patc
 function CrossBotSection(props: { bot: BotDefaultsRow; putCardPref(patch: CardPrefPatch): Promise<JsonResponse> }) {
   const tr = useT();
   const [sameDir, setSameDir] = useState(props.bot.botToBotSameDir !== false);
+  const toSerialChoice = (v: boolean | null | undefined): 'inherit' | 'on' | 'off' =>
+    v === true ? 'on' : v === false ? 'off' : 'inherit';
+  const [serialChoice, setSerialChoice] = useState<'inherit' | 'on' | 'off'>(
+    () => toSerialChoice(props.bot.botToBotSerialInput),
+  );
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => setSameDir(props.bot.botToBotSameDir !== false), [props.bot.botToBotSameDir]);
+  useEffect(() => setSerialChoice(toSerialChoice(props.bot.botToBotSerialInput)), [props.bot.botToBotSerialInput]);
 
   async function save(next: boolean): Promise<void> {
     setSameDir(next);
@@ -10669,6 +10676,15 @@ function CrossBotSection(props: { bot: BotDefaultsRow; putCardPref(patch: CardPr
     });
   }
 
+  const globalSerialState = tr(props.bot.botToBotSerialInputDefault === false
+    ? 'botDefaults.botToBotSerialStateOff'
+    : 'botDefaults.botToBotSerialStateOn');
+  const serialOptions: DropdownFieldOption<'inherit' | 'on' | 'off'>[] = [
+    { value: 'inherit', label: tr('botDefaults.botToBotSerialInherit', { state: globalSerialState }) },
+    { value: 'on', label: tr('botDefaults.botToBotSerialOn') },
+    { value: 'off', label: tr('botDefaults.botToBotSerialOff') },
+  ];
+
   return (
     <section className="bd-section">
       <h3 className="bd-section-title">{tr('botDefaults.sectionCrossBot')}</h3>
@@ -10680,6 +10696,31 @@ function CrossBotSection(props: { bot: BotDefaultsRow; putCardPref(patch: CardPr
         help={tr('botDefaults.botToBotSameDirHelp')}
         onChange={checked => void save(checked)}
       />
+      <div className="bd-row" style={{ marginTop: 10 }}>
+        <div className="bd-field">
+          <FieldTitle help={tr('botDefaults.botToBotSerialInputHelp')}>{tr('botDefaults.botToBotSerialInput')}</FieldTitle>
+          <DropdownField
+            dataInput="botToBotSerialInput"
+            ariaLabel={tr('botDefaults.botToBotSerialInput')}
+            value={serialChoice}
+            disabled={busy}
+            options={serialOptions}
+            onChange={next => {
+              const previous = serialChoice;
+              setSerialChoice(next);
+              const wireValue = next === 'on' ? true : next === 'off' ? false : null;
+              void saveBotField({
+                request: () => props.putCardPref({ botToBotSerialInput: wireValue }),
+                strict: false,
+                setStatus,
+                setBusy,
+                saved: tr('botDefaults.cardPrefSaved'),
+                rollback: () => setSerialChoice(previous),
+              });
+            }}
+          />
+        </div>
+      </div>
       <div className="actions"><StatusSpan status={status} attr={{ 'data-crossbot-status': '' }} /></div>
     </section>
   );
