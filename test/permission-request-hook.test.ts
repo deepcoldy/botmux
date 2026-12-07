@@ -158,6 +158,36 @@ describe('runHook — PermissionRequest 裁决', () => {
     expect(d.message).toMatch(/ask the user in chat/);
   });
 
+  it.each(['permission_origin_changed', 'origin_unproven'])('daemon 以 %s 拒收 → deny 并说明身份无法核实，不重试、不说成未送达', async code => {
+    const bodies: unknown[] = [];
+    const { stdout } = await runHook(dangerousRmPayload, FULL_ENV, async body => {
+      bodies.push(body);
+      throw Object.assign(new Error('rejected'), { askErrorCode: code, retryable: false });
+    }, 'claude-code', async () => null, undefined, noOrigin);
+    const d = decisionOf(stdout);
+    expect(d.behavior).toBe('deny');
+    expect(d.message).toContain(`[${code}]`);
+    expect(d.message).toMatch(/identity of this permission request could not be verified/);
+    expect(d.message).not.toMatch(/could not deliver/);
+    expect(bodies).toHaveLength(1);
+  });
+
+  it('其它 daemon 错误码仍按未送达拒绝', async () => {
+    const d = decisionOf((await run(async () => {
+      throw Object.assign(new Error('rejected'), { askErrorCode: 'card_delivery_failed', retryable: false });
+    })).stdout);
+    expect(d).toMatchObject({ behavior: 'deny', message: expect.stringMatching(/could not deliver/) });
+  });
+
+  it('卡片已作答但 daemon 发现提问的会话/回合已变（permission_origin_changed）→ deny，不放行', async () => {
+    const d = decisionOf((await run({
+      kind: 'invalidated', reason: 'permission origin changed', failureCode: 'permission_origin_changed',
+      selected: null, by: null, comment: null, timedOut: false,
+    })).stdout);
+    expect(d.behavior).toBe('deny');
+    expect(d.message).toContain('[permission_origin_changed]');
+  });
+
   it('默认等 10 分钟；BOTMUX_PERMISSION_TIMEOUT_MS 可覆盖但被钳在 hook 进程超时之内', async () => {
     expect((await run(answered([['allow']]))).bodies[0]!.timeoutMs).toBe(600_000);
     expect((await run(answered([['allow']]), { ...FULL_ENV, BOTMUX_PERMISSION_TIMEOUT_MS: '120000' })).bodies[0]!.timeoutMs).toBe(120_000);

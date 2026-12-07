@@ -49,6 +49,7 @@ import * as sessionControllers from '../src/core/session-controller.js';
 import { SessionContractStore } from '../src/services/session-contract-store.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { NATIVE_STANDALONE_ASK_ORIGIN } from '../src/core/ask-types.js';
+import { isHookPermissionAsk } from '../src/core/ask-hook/types.js';
 
 // 执行 daemon.ts 里真实的 handleAskRequest，配真实 broker / 显式 ask 回执 / 飞书发卡器，
 // 只把飞书发送接口换成记录器：断言卡片实际发到哪、文字答复能否结算。
@@ -115,6 +116,7 @@ describe('chat-scope 会话里 ask 卡片跟随发起 turn 的冻结回复目标
       jsonRes: (_res: unknown, status: number, payload: unknown) => { responses.push({ status, payload }); },
       parseAskBody,
       NATIVE_STANDALONE_ASK_ORIGIN,
+      isHookPermissionAsk,
       findActiveBySessionId: (id: string) => id === ds.session.sessionId ? ds : undefined,
       shouldReturnAskStartupNotReady: () => false,
       isTrustedHostIpcRequest: () => true,

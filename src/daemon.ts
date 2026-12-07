@@ -1415,6 +1415,7 @@ import { resolveDocumentAskDelivery } from './core/doc-comment-ask.js';
 import { isHumanOpenId } from './im/lark/client.js';
 import { submitDocumentAskReply } from './core/ask-broker.js';
 import { shouldReturnAskStartupNotReady, isNativeAsyncAskOrigin, NATIVE_STANDALONE_ASK_ORIGIN } from './core/ask-types.js';
+import { isHookPermissionAsk } from './core/ask-hook/types.js';
 import { computeCocoPickerKeys } from './core/coco-picker-keys.js';
 import { createLarkAskCardDispatcher } from './im/lark/ask-card.js';
 import { replyCardAskTarget } from './core/turn-reply-ask.js';
@@ -13621,6 +13622,30 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
   const askWorker = askSession?.worker;
   const askOrigin = askSession?.managedTurnOrigin;
   const askWorkerGeneration = askSession?.workerGeneration;
+  // A hook permission card approves one tool call of one live execution. Bind
+  // it to the session, routing generation, worker and turn seen here: a card
+  // left by an earlier worker, restart or turn must not be registered, and its
+  // answer must not reach the hook once any of them changed while it waited.
+  const permissionAsk = isHookPermissionAsk(boundAsk);
+  const permissionOwner = askSession?.session.ownerOpenId;
+  const permissionTurnId = askOrigin?.turnId;
+  const permissionAttempt = askOrigin?.dispatchAttempt;
+  const permissionAskIsCurrent = () => !!askSession && !!askGeneration
+    && findActiveBySessionId(boundAsk.sessionId) === askSession
+    && isCurrentRoutingGeneration(askGeneration)
+    && askSession.larkAppId === boundAsk.larkAppId && askSession.chatId === boundAsk.chatId
+    && (askSession.session.scope === 'chat' ? null : askSession.session.rootMessageId) === boundAsk.rootMessageId
+    && askSession.session.ownerOpenId === permissionOwner
+    && !!askWorker && !askWorker.killed && askSession.worker === askWorker
+    && askSession.workerGeneration === askWorkerGeneration
+    // A claimed turn must be the live one whenever a managed turn is live (input
+    // typed in the terminal can run without one); a claimed dispatch attempt must
+    // always be the live attempt, so a hook from before a restart or dispatch
+    // retry cannot attach to the next execution.
+    && (typeof body.originTurnId !== 'string' || !permissionTurnId || body.originTurnId === permissionTurnId)
+    && (body.originDispatchAttempt === undefined || body.originDispatchAttempt === permissionAttempt)
+    && askSession.managedTurnOrigin?.turnId === permissionTurnId
+    && askSession.managedTurnOrigin?.dispatchAttempt === permissionAttempt;
   try {
     documentDelivery = askSession
       ? await resolveDocumentAskDelivery(askSession, body.originTurnId,
@@ -13718,6 +13743,9 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
     logger.warn(`[ask:${boundAsk.sessionId.slice(0, 8)}] --mention ${requestedMention.slice(0, 12)} is not a human of this app; card sent without the mention`);
   }
   const presentation = { ...cardRoot, ...(mentionedOpenId ? { mentionedOpenId } : {}) };
+  if (permissionAsk && !permissionAskIsCurrent()) {
+    return jsonRes(res, 409, { ok: false, error: 'permission_origin_changed' });
+  }
   const managedExplicit = askInput.originKind === 'explicit' && !!askInput.requestId && !!askSession;
   const explicitInput = { ...askInput, originKind: 'host_explicit', requestId: askInput.requestId! };
   if (body.acknowledge === true) {
@@ -13742,6 +13770,10 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
       : undefined, presentation)
     : await registerAskForResponse({ ...askInput, ...presentation }, res);
   if (res.destroyed) return;
+  if (permissionAsk && result.kind === 'answered' && !permissionAskIsCurrent()) {
+    return jsonRes(res, 200, { kind: 'invalidated', reason: 'permission origin changed',
+      failureCode: 'permission_origin_changed', selected: null, by: null, comment: null, timedOut: false });
+  }
 
   if (boundAsk.originKind === NATIVE_STANDALONE_ASK_ORIGIN && askSession && result.kind === 'answered') {
     const actor = askAnswerActorFor(result);

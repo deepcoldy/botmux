@@ -139,8 +139,12 @@ export type AskResult =
        *  execution_ended (native gateway asks only): the exact turn execution that
        *  asked — turn, dispatch attempt and worker generation — is no longer
        *  live (the turn finished, its worker was replaced, or the daemon
-       *  restarted), so the gateway can no longer show or deliver the ask. */
-      failureCode?: 'card_delivery_failed' | 'claimant_gone' | 'answer_undelivered' | 'cli_resolved' | 'execution_ended';
+       *  restarted), so the gateway can no longer show or deliver the ask.
+       *  permission_origin_changed (hook permission asks only): the session,
+       *  worker or turn that asked changed before the answer was returned, so
+       *  the answer is not applied. */
+      failureCode?: 'card_delivery_failed' | 'claimant_gone' | 'answer_undelivered' | 'cli_resolved' | 'execution_ended'
+        | 'permission_origin_changed';
       cliOutcome?: CliPermissionOutcome;
       selected: null;
       by: null;
@@ -150,6 +154,7 @@ export type AskResult =
 
 const ASK_FAILURE_CODES: ReadonlySet<string> = new Set([
   'card_delivery_failed', 'claimant_gone', 'answer_undelivered', 'cli_resolved', 'execution_ended',
+  'permission_origin_changed',
 ]);
 function askNullableStringArray(value: unknown, questionCount?: number): boolean {
   return value === undefined || (Array.isArray(value) && value.every(item => item === null || typeof item === 'string')
