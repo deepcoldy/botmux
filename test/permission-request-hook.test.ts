@@ -68,11 +68,28 @@ describe('claude adapter — parsePermissionRequest', () => {
     expect(q!.prompt).toContain('命令：rm -f $SCRATCH_DIR/*.png');
   });
 
-  it('超长命令被截断，保证卡片正文不被整段截掉', () => {
-    const long = { ...dangerousRmPayload, tool_input: { command: `echo ${'x'.repeat(2000)}` } };
+  it('超长命令原样完整展示，长前缀之后的危险操作不会被截掉', () => {
+    const command = `echo ${'x'.repeat(2000)}\nrm -rf /srv/data`;
+    const long = { ...dangerousRmPayload, tool_input: { command } };
     const prompt = claudeCodeAdapter.parsePermissionRequest!(long)!.questions[0]!.prompt;
-    expect(prompt.length).toBeLessThan(512);
-    expect(prompt).toContain('…');
+    expect(prompt).toContain(`命令：${command}`);
+    expect(prompt).not.toContain('…');
+  });
+
+  it('Edit / Write 展示完整参数，而不只是目标路径', () => {
+    const edit = { file_path: '/tmp/query.sql', old_string: 'SELECT 1', new_string: `${'-- note\n'.repeat(200)}DROP TABLE t` };
+    const write = { file_path: '/tmp/run.sh', content: `${'#\n'.repeat(500)}rm -rf ~` };
+    for (const [tool_name, tool_input] of [['Edit', edit], ['Write', write]] as const) {
+      const prompt = claudeCodeAdapter.parsePermissionRequest!({ ...dangerousRmPayload, tool_name, tool_input })!.questions[0]!.prompt;
+      expect(prompt).toContain(`参数：${JSON.stringify(tool_input, null, 2)}`);
+    }
+  });
+
+  it('说明之外的字段一个不漏：非字符串的 command 也进参数', () => {
+    const tool_input = { command: ['rm', '-rf', '/srv/data'], description: 'cleanup', timeout: 5 };
+    const prompt = claudeCodeAdapter.parsePermissionRequest!({ ...dangerousRmPayload, tool_input })!.questions[0]!.prompt;
+    expect(prompt).toContain('说明：cleanup');
+    expect(prompt).toContain(`参数：${JSON.stringify({ command: tool_input.command, timeout: 5 }, null, 2)}`);
   });
 
   it('AskUserQuestion 的 PermissionRequest 不当成权限确认（仍走提问卡片）', () => {
