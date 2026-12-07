@@ -22,6 +22,7 @@ import { type Brand, chatAppLink, threadAppLink } from '../im/lark/lark-hosts.js
 import { getSessionUsageWithContext, type SessionTokenUsage } from './cost-calculator.js';
 import { buildContextUsage } from './session-context-usage.js';
 import { sanitizeSessionUsageCredits } from './dashboard-usage-patch.js';
+import { mergeQoderLiveUsageWithRowUsage } from '../services/qoder-live-notifications.js';
 import type { ObserveContext } from '../services/session-observe.js';
 import { readStatuslineSnapshot } from '../services/statusline-snapshot.js';
 import { config } from '../config.js';
@@ -444,9 +445,15 @@ function maybeSessionRowUsage(
   workingDir: string | undefined,
   opts?: DashboardRowOptions,
   opts2?: { usePersistedSnapshot?: boolean },
+  ds?: DaemonSession,
 ): SessionRowUsage {
   if (opts2?.usePersistedSnapshot && s.tokenUsage !== undefined) return { tokenUsage: s.tokenUsage };
-  return opts?.includeTokenUsage === false ? { tokenUsage: null } : readSessionRowUsage(s, workingDir, opts);
+  if (opts?.includeTokenUsage === false) return { tokenUsage: null };
+  const base = readSessionRowUsage(s, workingDir, opts);
+  if (ds?.qoderLiveUsage && (!s.cliId || s.cliId === 'qodercli')) {
+    return mergeQoderLiveUsageWithRowUsage(base, ds.qoderLiveUsage, s.cliSessionId);
+  }
+  return base;
 }
 
 export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptions): SessionRow {
@@ -552,7 +559,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     ...(ds.backgroundTaskCount !== undefined ? { backgroundTaskCount: ds.backgroundTaskCount } : {}),
     ...(activeTurnSilentSchedule ? { activeTurnSilentSchedule: true } : {}),
     ...(ds.busySinceAt !== undefined ? { busySinceAt: ds.busySinceAt } : {}),
-    ...maybeSessionRowUsage(ds.session, ds.workingDir, opts),
+    ...maybeSessionRowUsage(ds.session, ds.workingDir, opts, undefined, ds),
     openTodos: sessionOpenTodos(ds.session, ds.workingDir, opts),
     ...(ds.worker?.pid !== undefined ? { workerPid: ds.worker.pid } : {}),
     ...(ds.adoptedFrom?.originalCliPid !== undefined ? { adoptCliPid: ds.adoptedFrom.originalCliPid } : {}),

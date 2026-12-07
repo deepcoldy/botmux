@@ -3126,6 +3126,9 @@ export type WorkerToDaemonBase =
   | ({ type: 'atomcode_config_result'; requestId: string } & CodexAppEffortResult)
   | ({ type: 'qoder_effort_result'; requestId: string } & CodexAppEffortResult)
   | ({ type: 'qoder_config_result'; requestId: string } & QoderConfigResult)
+  | { type: 'qoder_usage_update'; nativeSessionId: string; usage: import('./services/qoder-acp.js').QoderAcpUsageUpdate }
+  | { type: 'qoder_session_info'; nativeSessionId: string; info: import('./services/qoder-acp.js').QoderAcpSessionInfo }
+  | { type: 'qoder_available_commands'; nativeSessionId: string; commands: import('./services/qoder-acp.js').QoderAcpAvailableCommand[] }
   | { type: 'codex_app_interrupt_target'; target?: { guide?: { count: number; tailId: string }; generation: string; turnEpoch: number; replyTurnId: string; dispatchAttempt?: number } }
   | { type: 'codex_app_interrupt_result'; requestId: string; status: 'delivered' | 'stale_turn' | 'delivery_failed' }
   | ({ type: 'codex_cli_effort_result'; requestId: string } & CodexAppEffortResult)
@@ -3348,6 +3351,8 @@ export type WorkerToDaemonBase =
       type: 'active_runtime';
       model: string | null;
       reasoningEffort: string | null;
+      /** Live ACP/runner execution mode (e.g. Qoder 'yolo' | 'default'). */
+      mode?: string;
       modelBackendVariant?: 'standard' | 'max' | null;
       traexAutoModelRuntime?: import('./services/traex-auto-model.js').TraexAutoModelRuntimeState;
       /** True when re-seeded from historical pre-spawn conversation metadata rather than a live post-spawn turn. */
