@@ -23407,31 +23407,110 @@ async function tryAutoAddPlatformBot(
   }
 }
 
-/** The authenticated caller of this turn must be an allowed operator of the
- *  session bot: the daemon's attested verdict when it supplies one, otherwise the
- *  host's bots.json allowlist (same rule as schedule mutations). Fails closed. */
-async function assertBotsInviteCallerIsOperator(authed: CurrentSession): Promise<void> {
-  const callerOpenId = authed.ownerOpenId;
-  const larkAppId = authed.larkAppId;
-  if (!callerOpenId || !larkAppId) throw new Error('current turn caller is unknown');
+/** Session-routing variables a botmux worker exports into the agent's shell. Any
+ *  of them on a process that is not an attested session means "agent shell with
+ *  some variables stripped", never "host terminal". */
+const BOTS_INVITE_SESSION_ENV = [
+  'BOTMUX_SESSION_ID', 'BOTMUX_LARK_APP_ID', 'BOTMUX_TURN_ID', 'BOTMUX_ORIGIN_CHANNEL_ID',
+  'BOTMUX_SEND_RELAY', 'BOTMUX_DISPATCH_ATTEMPT', 'BOTMUX_CHAT_ID', 'BOTMUX_DAEMON_IPC_PORT',
+] as const;
+
+interface BotsInviteTurn {
+  sessionId: string;
+  larkAppId: string;
+  chatId: string;
+  chatType?: 'group' | 'p2p';
+  callerOpenId: string;
+  attested?: ManagedOriginAttestation;
+}
+
+/**
+ * The verified caller of THIS turn and the session it runs in. Unlike
+ * detectAuthenticatedCurrentSession (schedule ownership), it does not require
+ * caller === session owner: in a group the session owner can be whoever spoke
+ * first, and the bot's real owner must still be able to invite there. Who may
+ * invite is decided separately by {@link assertBotsInviteCallerIsOperator}.
+ * Returns null only when there is no botmux turn at all.
+ */
+async function authenticateBotsInviteTurn(): Promise<BotsInviteTurn | null> {
   const dataDir = resolveDataDir();
   let attested: ManagedOriginAttestation | undefined;
-  try { attested = await attestCurrentManagedOrigin(dataDir); } catch { attested = undefined; }
+  let provenance: { sessionId: string; turnId: string; callerOpenId: string; larkAppId: string } | null;
+  try {
+    provenance = resolveCurrentTurnProvenance({ dataDir, envSessionId: process.env.BOTMUX_SESSION_ID });
+  } catch (hostError) {
+    // Linux bwrap hides host ancestry; exchange this turn's managed-origin
+    // capability for the daemon's proof instead.
+    attested = await attestCurrentManagedOrigin(dataDir);
+    if (!attested?.callerOpenId || !attested.larkAppId) throw hostError;
+    provenance = {
+      sessionId: attested.sessionId,
+      turnId: attested.turnId,
+      callerOpenId: attested.callerOpenId,
+      larkAppId: attested.larkAppId,
+    };
+  }
+  if (!provenance) {
+    attested = await attestCurrentManagedOrigin(dataDir).catch(() => undefined);
+    if (!attested) return null;
+    if (!attested.callerOpenId || !attested.larkAppId) throw new Error('current turn caller is unknown');
+    provenance = {
+      sessionId: attested.sessionId,
+      turnId: attested.turnId,
+      callerOpenId: attested.callerOpenId,
+      larkAppId: attested.larkAppId,
+    };
+  }
+  let s: { status?: string; larkAppId?: string; chatId?: string; chatType?: 'group' | 'p2p' } | undefined;
+  try { s = loadSessions().get(provenance.sessionId); } catch { /* confined store: use the proof */ }
+  if (!s) {
+    attested ??= await attestCurrentManagedOrigin(dataDir).catch(() => undefined);
+    const location = attested?.session;
+    if (location && attested!.sessionId === provenance.sessionId && attested!.turnId === provenance.turnId
+      && attested!.larkAppId === provenance.larkAppId && attested!.callerOpenId === provenance.callerOpenId) {
+      s = { larkAppId: provenance.larkAppId, ...location };
+    }
+  }
+  if (!s || s.status !== 'active') throw new Error('current session is not active');
+  if (s.larkAppId !== provenance.larkAppId) throw new Error('turn bot does not match the session');
+  if (!s.chatId) throw new Error('current session has no chat');
+  return {
+    sessionId: provenance.sessionId,
+    larkAppId: provenance.larkAppId,
+    chatId: s.chatId,
+    chatType: s.chatType,
+    callerOpenId: provenance.callerOpenId,
+    attested,
+  };
+}
+
+/** The verified caller must be an allowed operator of the session bot: the
+ *  daemon's attested verdict when it supplies one, otherwise the host's bots.json
+ *  allowlist (same rule as schedule mutations). Fails closed; bot turns and
+ *  non-allowlisted members are refused. */
+async function assertBotsInviteCallerIsOperator(turn: BotsInviteTurn): Promise<void> {
+  const dataDir = resolveDataDir();
+  let attested = turn.attested;
+  if (!attested) {
+    try { attested = await attestCurrentManagedOrigin(dataDir); } catch { attested = undefined; }
+  }
   if (attested) {
-    if (attested.sessionId !== authed.sessionId || attested.larkAppId !== larkAppId
-      || attested.callerOpenId !== callerOpenId) {
+    if (attested.sessionId !== turn.sessionId || attested.larkAppId !== turn.larkAppId
+      || attested.callerOpenId !== turn.callerOpenId) {
       throw new Error('caller provenance changed during authorization');
     }
     requireScheduleOperatorAuthorization(attested.scheduleOperator);
     return;
   }
-  const configuredBot = loadBotsJson().find(bot => bot?.larkAppId === larkAppId);
+  let bots: any[] = [];
+  try { bots = loadBotsJson(); } catch { bots = []; }
+  const configuredBot = bots.find(bot => bot?.larkAppId === turn.larkAppId);
   requireScheduleOperatorAuthorization(authorizeScheduleOperator({
-    callerOpenId,
+    callerOpenId: turn.callerOpenId,
     allowedUsers: configuredBot && (Array.isArray(configuredBot.allowedUsers)
       ? configuredBot.allowedUsers.filter((entry: unknown): entry is string => typeof entry === 'string')
       : []),
-    resolutionCache: readAllowedUsersResolveCache(dataDir, larkAppId),
+    resolutionCache: readAllowedUsersResolveCache(dataDir, turn.larkAppId),
   }));
 }
 
@@ -23441,14 +23520,14 @@ async function assertBotsInviteCallerIsOperator(authed: CurrentSession): Promise
  * bots to an EXISTING chat through Feishu's native add-member API.
  *
  * Who may run it:
- *  - Inside a botmux session: only a turn whose daemon-attested caller is an
- *    allowed operator of the session bot (same proof as schedule mutations), so a
- *    non-owner in the group cannot talk the agent into inviting bots. The proxy is
- *    always the session's own bot and the target is always the session's chat;
- *    another --chat is refused instead of borrowing a sibling bot on this host.
- *  - Outside a session (host terminal): --chat is required and a local bot that is
- *    already in that chat acts as proxy. A process that carries a botmux session
- *    environment but cannot be attested is refused rather than treated as a
+ *  - Inside a botmux turn: only when the daemon-verified caller of this turn is
+ *    an allowed operator of the session bot, so a non-owner in the group (or a
+ *    bot) cannot talk the agent into inviting bots. The proxy is the session's
+ *    own bot, the target is the session's chat, and that bot's credentials are
+ *    registered only after authorization succeeds.
+ *  - Host terminal: --chat is required and a local bot (from bots.json only) that
+ *    is already in that chat acts as proxy. A process inside a sandbox or carrying
+ *    any session-routing variable is refused instead of being treated as a
  *    terminal.
  */
 async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; jsonStatus: boolean }): Promise<void> {
@@ -23460,53 +23539,52 @@ async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; js
     process.exit(1);
   };
 
-  await registerSelfFromCredFile();
   const { loadBotConfigs, registerBot } = await import('./bot-registry.js');
   let configs: ReturnType<typeof loadBotConfigs> = [];
-  try { configs = loadBotConfigs(); } catch { /* read-isolated: self cred only */ }
+  try { configs = loadBotConfigs(); } catch { /* read-isolated */ }
+  // apiOnly bots have no Feishu transport: they can neither proxy nor be invited.
+  const apiOnlyIds = new Set(configs.filter(c => c.apiOnly === true).map(c => c.larkAppId));
+  configs = configs.filter(c => c.apiOnly !== true);
 
   let proxyAppId: string;
   let chatId: string;
-  const ambient = await detectCurrentSession() ?? await detectConfinedCurrentSession();
-  if (ambient) {
-    let authed: CurrentSession | null = null;
+  let turn: BotsInviteTurn | null = null;
+  try {
+    turn = await authenticateBotsInviteTurn();
+  } catch (err: any) {
+    fail(`无法核验本轮的发起人，拒绝补人（${err?.message ?? err}）。`);
+  }
+  if (turn) {
     try {
-      authed = await detectAuthenticatedCurrentSession('operate');
+      await assertBotsInviteCallerIsOperator(turn);
     } catch (err: any) {
       fail(`会话内补人只允许由本 bot 的 owner / 授权用户发起的回合执行（${err?.message ?? err}）。`
         + '\n请让 owner 本人在群里提出，或在宿主终端执行 botmux bots invite --chat <chatId> --bot ...');
     }
-    if (!authed?.larkAppId || !authed.chatId) {
-      fail('无法核验当前会话的发起人，拒绝补人。会话外请在宿主终端执行 botmux bots invite --chat <chatId> --bot ...');
-    }
-    // detectAuthenticatedCurrentSession only checks caller === session owner when
-    // the session has one, and a group session's owner can be any member who
-    // spoke first. Require the caller to be an allowed operator of the bot too.
-    try {
-      await assertBotsInviteCallerIsOperator(authed!);
-    } catch (err: any) {
-      fail(`会话内补人只允许由本 bot 的 owner / 授权用户发起的回合执行（${err?.message ?? err}）。`);
-    }
-    assertSessionTransportOrExit({ chatId: authed!.chatId, larkAppId: authed!.larkAppId }, 'bots invite');
-    if (authed!.chatType === 'p2p') fail('私聊里不能补人：bots invite 只能往群里补 bot。');
-    if (mode.chatId && mode.chatId !== authed!.chatId) {
-      fail(`会话内只能往当前群补人（当前群 ${authed!.chatId}，你传的是 ${mode.chatId}）。`
+    assertSessionTransportOrExit({ chatId: turn.chatId, larkAppId: turn.larkAppId }, 'bots invite');
+    if (turn.chatType === 'p2p') fail('私聊里不能补人：bots invite 只能往群里补 bot。');
+    if (mode.chatId && mode.chatId !== turn.chatId) {
+      fail(`会话内只能往当前群补人（当前群 ${turn.chatId}，你传的是 ${mode.chatId}）。`
         + '往别的群补人请在宿主终端执行 botmux bots invite --chat <chatId> --bot ...');
     }
-    proxyAppId = authed!.larkAppId!;
-    chatId = authed!.chatId;
+    proxyAppId = turn.larkAppId;
+    chatId = turn.chatId;
+    // Credentials only after authorization, and only for the session's own bot.
     const cfg = configs.find(c => c.larkAppId === proxyAppId);
     if (cfg) {
-      try { registerBot(cfg); } catch { /* already registered from the cred file */ }
+      try { registerBot(cfg); } catch { /* fall back to the cred file below */ }
     }
+    if (process.env.BOTMUX_LARK_APP_ID === proxyAppId) await registerSelfFromCredFile();
   } else {
-    if (process.env.BOTMUX_SESSION_ID) {
-      fail('检测到 botmux 会话环境，但无法核验当前会话（可能是脱离会话的后台进程），拒绝补人。');
+    const leaked = BOTS_INVITE_SESSION_ENV.filter(k => process.env[k]?.trim());
+    if (leaked.length > 0 || detectSandboxContext().inSandbox) {
+      fail('当前进程带有 botmux 会话环境或运行在沙箱里，但核验不到本轮会话，拒绝补人。'
+        + '会话外请在宿主终端直接执行。');
     }
     if (!mode.chatId) fail(`会话外必须用 --chat <chatId> 指定目标群。\n${'用法: botmux bots invite [--chat <chatId>] --bot <name|larkAppId> [--bot ...] [--json-status]'}`);
     chatId = mode.chatId!;
     for (const cfg of configs) {
-      try { registerBot(cfg); } catch { /* apiOnly / broken entry: cannot act as proxy */ }
+      try { registerBot(cfg); } catch { /* broken entry: cannot act as proxy */ }
     }
     const { findLocalBotInChat } = await import('./im/lark/client.js');
     const proxy = await findLocalBotInChat(chatId);
@@ -23520,7 +23598,7 @@ async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; js
   const teamDirectory = hasAnyTeamDirectorySource(dataDir) ? await fetchTeamBotDirectory(dataDir) : [];
   const resolved = resolveInviteBotRefs(mode.botRefs, {
     localConfigs: configs.map(c => ({ larkAppId: c.larkAppId, cliId: c.cliId })),
-    localBotInfo: readBotsInfoEntries(),
+    localBotInfo: readBotsInfoEntries().filter(b => !apiOnlyIds.has(b.larkAppId)),
     teamDirectory,
   });
   if (resolved.ambiguous.length > 0 || resolved.invalid.length > 0) {

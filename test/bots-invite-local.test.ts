@@ -15,8 +15,8 @@ describe('parseBotsInviteMode', () => {
   });
 
   it('parses local mode with dedup, optional --chat and --json-status', () => {
-    expect(parseBotsInviteMode(['--bot', 'Alex', '--bot=Steve', '--bot', 'Alex', '--json-status'])).toEqual({
-      kind: 'local', chatId: undefined, botRefs: ['Alex', 'Steve'], jsonStatus: true,
+    expect(parseBotsInviteMode(['--bot', 'Nova', '--bot=Atlas', '--bot', 'Nova', '--json-status'])).toEqual({
+      kind: 'local', chatId: undefined, botRefs: ['Nova', 'Atlas'], jsonStatus: true,
     });
     expect(parseBotsInviteMode(['--chat', 'oc_9', '--bot', 'cli_x'])).toEqual({
       kind: 'local', chatId: 'oc_9', botRefs: ['cli_x'], jsonStatus: false,
@@ -24,8 +24,8 @@ describe('parseBotsInviteMode', () => {
   });
 
   it('rejects mixing --bot with --team or --agent', () => {
-    expect(parseBotsInviteMode(['--bot', 'Alex', '--team', 't']).kind).toBe('error');
-    expect(parseBotsInviteMode(['--bot', 'Alex', '--agent=cli_a']).kind).toBe('error');
+    expect(parseBotsInviteMode(['--bot', 'Nova', '--team', 't']).kind).toBe('error');
+    expect(parseBotsInviteMode(['--bot', 'Nova', '--agent=cli_a']).kind).toBe('error');
   });
 
   it('rejects a --bot or --chat without value and conflicting --chat', () => {
@@ -43,30 +43,30 @@ describe('resolveInviteBotRefs', () => {
       { larkAppId: 'cli_local_b', cliId: 'codex' },
     ],
     localBotInfo: [
-      { larkAppId: 'cli_local_a', botName: 'Steve' },
-      { larkAppId: 'cli_local_b', botName: 'Alex' },
+      { larkAppId: 'cli_local_a', botName: 'Atlas' },
+      { larkAppId: 'cli_local_b', botName: 'Nova' },
     ],
     teamDirectory: [
-      { larkAppId: 'cli_remote_e', botName: 'Evoker', source: 'http://hub/jum' },
-      { larkAppId: 'cli_remote_dup', botName: 'Alex', source: 'http://hub/other' },
+      { larkAppId: 'cli_remote_e', botName: 'Orion', source: 'http://hub/host-b' },
+      { larkAppId: 'cli_remote_dup', botName: 'Nova', source: 'http://hub/other' },
       // the same local app also listed by the federation roster
-      { larkAppId: 'cli_local_a', botName: 'Steve', source: 'http://hub/Mac' },
+      { larkAppId: 'cli_local_a', botName: 'Atlas', source: 'http://hub/host-a' },
     ],
   };
 
   it('resolves local names, remote names and app ids', () => {
-    const r = resolveInviteBotRefs(['steve', 'Evoker', 'cli_local_b'], rosters);
+    const r = resolveInviteBotRefs(['atlas', 'Orion', 'cli_local_b'], rosters);
     expect(r.invalid).toEqual([]);
     expect(r.ambiguous).toEqual([]);
     expect(r.targets).toEqual([
-      { larkAppId: 'cli_local_a', botName: 'Steve', source: 'local' },
-      { larkAppId: 'cli_remote_e', botName: 'Evoker', source: 'http://hub/jum' },
-      { larkAppId: 'cli_local_b', botName: 'Alex', source: 'local' },
+      { larkAppId: 'cli_local_a', botName: 'Atlas', source: 'local' },
+      { larkAppId: 'cli_remote_e', botName: 'Orion', source: 'http://hub/host-b' },
+      { larkAppId: 'cli_local_b', botName: 'Nova', source: 'local' },
     ]);
   });
 
   it('reports a name shared by a local and a remote app as ambiguous', () => {
-    const r = resolveInviteBotRefs(['Alex'], rosters);
+    const r = resolveInviteBotRefs(['Nova'], rosters);
     expect(r.targets).toEqual([]);
     expect(r.ambiguous).toHaveLength(1);
     expect(r.ambiguous[0].candidates.map(c => c.larkAppId).sort()).toEqual(['cli_local_b', 'cli_remote_dup']);
@@ -74,7 +74,7 @@ describe('resolveInviteBotRefs', () => {
 
   it('an explicit app id settles the ambiguity', () => {
     const r = resolveInviteBotRefs(['cli_remote_dup'], rosters);
-    expect(r.targets).toEqual([{ larkAppId: 'cli_remote_dup', botName: 'Alex', source: 'http://hub/other' }]);
+    expect(r.targets).toEqual([{ larkAppId: 'cli_remote_dup', botName: 'Nova', source: 'http://hub/other' }]);
   });
 
   it('rejects unknown names and app ids that are in no roster', () => {
@@ -84,13 +84,13 @@ describe('resolveInviteBotRefs', () => {
   });
 
   it('falls back to a local cliId and dedups repeated targets', () => {
-    const r = resolveInviteBotRefs(['codex', 'Alex-not', 'cli_local_b'], {
+    const r = resolveInviteBotRefs(['codex', 'Nova-not', 'cli_local_b'], {
       ...rosters,
-      localBotInfo: [{ larkAppId: 'cli_local_a', botName: 'Steve' }],
+      localBotInfo: [{ larkAppId: 'cli_local_a', botName: 'Atlas' }],
       teamDirectory: [],
     });
     expect(r.targets.map(t => t.larkAppId)).toEqual(['cli_local_b']);
-    expect(r.invalid).toEqual(['Alex-not']);
+    expect(r.invalid).toEqual(['Nova-not']);
   });
 
   it('does not resolve a cliId against remote bots', () => {
