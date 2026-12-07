@@ -57561,21 +57561,25 @@ function unattendedRawInputRefusal(
 ): { refusal: PromptCacheKeepaliveRefusal; screen: UnattendedComposerScreen | undefined } | undefined {
   if (!msg.requireSafeComposer) return undefined;
   if (deferAutoCompactForAwaySummary(msg)) return { refusal: 'away_summary_pending', screen: undefined };
+  const isFramedRunner = cliAdapter?.runnerFramedInput === true;
   const isCodex = lastInitConfig?.cliId === 'codex';
-  const screen = isCodex ? undefined : unattendedComposerScreen();
+  const screen = isFramedRunner || isCodex ? undefined : unattendedComposerScreen();
   let codexInputState: ReturnType<NonNullable<PtyHandle['captureInputState']>> | undefined;
-  if (isCodex && backend && backendScreenEvidenceIsAuthoritativeForMutation()) {
+  if (!isFramedRunner && isCodex && backend && backendScreenEvidenceIsAuthoritativeForMutation()) {
     try { codexInputState = backend.captureInputState?.(); } catch { codexInputState = undefined; }
   }
   const refusal = promptCacheKeepaliveRefusal({
-    hasBackend: !!backend && !!cliAdapter,
+    hasBackend: !!backend && !!cliAdapter && !(typeof closeRequested === 'boolean' && closeRequested),
     restarting: cliRestartInProgress,
     promptReady: isPromptReady,
     tuiPromptOpen: tuiPromptBlocking,
     bareShell: bareShellLaunchBlocked,
     inputPending: isFlushing || injectionFlushing || pendingMessages.length > 0
       || pendingRawInputs.length > 0 || pendingInjections.length > 0
-      || pendingSessionRename !== null,
+      || pendingSessionRename !== null
+      || (typeof commandLineWritesPending === 'number' && commandLineWritesPending > 0)
+      || (typeof cliSubmissionInFlight !== 'undefined' && !!cliSubmissionInFlight),
+    ...(isFramedRunner ? { runnerFramedInput: true } : {}),
     screen: screen?.rows,
     readyPattern: cliAdapter?.readyPattern,
     cliId: lastInitConfig?.cliId,

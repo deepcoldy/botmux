@@ -163,6 +163,21 @@ export function cliSupportsCompactAction(
   return cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || !cliHasNoRawPassthroughSurface(cliId, opts);
 }
 
+/** Framed runner CLIs with no general raw-passthrough TUI surface that still
+ * accept a narrow fixed set of slash commands via their framed stdin protocol
+ * (bypassing BotMux's `<sender><user_message>` XML envelope). Kept alongside
+ * {@link NO_RAW_PASSTHROUGH_CLI_IDS} so `resolvePassthroughCommands` and
+ * `/list-slash-command` stay in lockstep while preserving
+ * `cliHasNoRawPassthroughSurface(cliId) === true` for TUI-only surfaces. */
+const NARROW_FRAMED_PASSTHROUGH_COMMANDS: Readonly<Record<string, readonly string[]>> = {
+  qodercli: ['/compact'],
+};
+
+export function narrowFramedPassthroughCommands(cliId: string | undefined): readonly string[] {
+  if (!cliId) return [];
+  return NARROW_FRAMED_PASSTHROUGH_COMMANDS[cliId] ?? [];
+}
+
 /**
  * Normalize a single custom passthrough command: lowercase, must match the
  * slash-command shape, and must not shadow a daemon command (passthrough is

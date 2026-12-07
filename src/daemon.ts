@@ -686,6 +686,7 @@ import {
   getDaemonStreamingCardUsageSnapshot,
   getDaemonSessionUsageSnapshot,
   sessionSupportsIdleAutoCompact,
+  sessionAcceptsDirectCommand,
   postTurnStartingCard,
   reconcileBotStreamingCardPins,
   reconcileRestoredStreamingCardPins,
@@ -29343,6 +29344,8 @@ function deliverPassthroughToExistingSession(
     // store error while persisting card state) cannot make the caller believe
     // the input never landed — the idle auto-compact sweep would otherwise
     // release its claim and compact the same idle stretch again.
+    const compactCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? passthroughBotCfg.cliId;
+    if (compactCliId === 'qodercli' && cmd === '/compact') ds.cliReady = false;
     turn.onDelivered?.();
     // A locally answered CLI command (/model, /cost, …) sends no request, so it
     // must not arm a warm idle-auto-compact stretch or cancel a pending retry.
@@ -36678,6 +36681,16 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
         // tasks). Other passthrough commands are unaffected.
         if (cmd === '/fast' && fastToggleUnsupportedBackend(ds)) {
           await invocationDeps.sessionReply(anchor, tr('daemon.fast_unsupported_backend', undefined, localeForBot(larkAppId)), 'text', larkAppId);
+          return true;
+        }
+        // Qoder CLI ACP compaction is a framed turn, not interactive steering:
+        // mirror the compact card action guard so chat `/compact` (including
+        // `/compact <instructions>`) does not rotate reply ownership while a
+        // business turn is still active.
+        if (passthroughCliId === 'qodercli' && cmd === '/compact'
+          && ds.worker && !ds.worker.killed && !isSessionTransferring(ds)
+          && (!ds.cliReady || !sessionAcceptsDirectCommand(ds))) {
+          await invocationDeps.sessionReply(anchor, tr('card.action.compact_busy', undefined, localeForBot(larkAppId)), 'text', larkAppId);
           return true;
         }
         deliverPassthroughToExistingSession(ds, cmd, commandContent, anchor, larkAppId, {
