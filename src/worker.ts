@@ -10397,8 +10397,11 @@ async function preflightTraexAutoModelBeforeSpawn(
         || controller.awaitingModelActivity() || controller.capacityCurrentlyBlocking());
     const token = { controller, generation: options.spawnGeneration, turnId: ownerTurnId };
     traexCatalogRetryPending = token;
-    send({ type: 'user_notify', ...(ownerTurnId ? { turnId: ownerTurnId } : {}),
-      message: t('worker.traex_auto_model.catalog_query_retry') });
+    log(
+      `TraeX initial model catalog read unavailable before spawn; keeping ${controller.currentModel()} `
+      + `and retrying in background while startup or selection remains unresolved`
+      + (ownerTurnId ? ` (turn=${ownerTurnId.slice(0, 12)})` : ''),
+    );
     void readTraexCatalogWithRetry({ read, isCurrent: stillNeeded, firstReadFailed: true })
       .then(async result => {
         if (!stillNeeded()) return;
@@ -10743,7 +10746,9 @@ function observeTraexAutoModelCapacity(screen: string): void {
       && !controller.recoveryStopped(action.turnId) && controller.capacityCurrentlyBlocking();
     void readTraexCatalogWithRetry({
       isCurrent: current,
-      read: () => currentTraexLoadSnapshot(TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS, config),
+      read: () => currentTraexLoadSnapshot(
+        controller.config.preflightTimeoutMs ?? TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS, config,
+      ),
     }).then(async snapshot => {
       const active = activeTurnAuthority.snapshot();
       if (backend !== target || generation !== cliSpawnGeneration
@@ -11045,7 +11050,9 @@ function recoverTraexQuotaTurn(turn: CodexPendingTurn): boolean {
     if (traexModelAccessSwitchNotice?.action.turnId === turn.turnId) traexModelAccessSwitchNotice = undefined;
   }
   const evidence = capacityRecovery
-    ? currentTraexLoadSnapshot(TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS).catch(() => null)
+    ? currentTraexLoadSnapshot(
+      controller.config.preflightTimeoutMs ?? TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS,
+    ).catch(() => null)
       .then(snapshot => ({ kind: 'access' as const, snapshot }))
     : currentTraexQuotas().catch(() => null).then(quotas => ({ kind: 'quota' as const, quotas }));
   void evidence.then(result => {
