@@ -10474,6 +10474,22 @@ async function preflightTraexAutoModelBeforeSpawn(
           if (ownerTurnId && controller.capacityCurrentlyBlocking()) {
             const choice = controller.resolveModelLoads(ownerTurnId, result.snapshot?.loads ?? null);
             if (choice.kind === 'switch') executeTraexAutoModelSwitch(choice, { resumeCurrentTurn: true });
+            else if (choice.kind === 'exhausted') {
+              publishActiveRuntime({ model: controller.currentModel(), reasoningEffort: lastInitConfig?.reasoningEffort });
+              send({
+                type: 'user_notify',
+                turnId: choice.turnId,
+                message: t(choice.restrictionRecovery
+                  ? 'worker.traex_auto_model.access_wait'
+                  : choice.loadPercent !== undefined
+                    ? 'worker.traex_auto_model.exhausted_with_load'
+                    : 'worker.traex_auto_model.exhausted', {
+                  count: choice.modelCount,
+                  model: choice.model,
+                  load: choice.loadPercent ?? '?',
+                }),
+              });
+            }
           }
         } else {
           if (ownerTurnId) controller.catalogQueryFailed(ownerTurnId);
@@ -10691,16 +10707,14 @@ function executeTraexAutoModelSwitch(
           : action.reason === 'preflight_lowest_load'
             ? 'worker.traex_auto_model.preflight_lowest_load'
         : action.reason === 'capacity_timeout'
-        ? 'worker.traex_auto_model.capacity_switch'
+          ? action.loadPercent !== undefined
+            ? 'worker.traex_auto_model.capacity_switch_with_load'
+            : 'worker.traex_auto_model.capacity_switch'
         : action.reason === 'queued_backup'
-          ? 'worker.traex_auto_model.queued_backup'
-        : action.reason === 'available_model'
-          ? 'worker.traex_auto_model.available_model'
-        : action.reason === 'shortest_queue'
-          ? 'worker.traex_auto_model.shortest_queue'
-          : action.reason === 'lowest_load'
-            ? 'worker.traex_auto_model.lowest_load'
-            : 'worker.traex_auto_model.new_turn_switch',
+          ? action.loadPercent !== undefined
+            ? 'worker.traex_auto_model.queued_backup_with_load'
+            : 'worker.traex_auto_model.queued_backup'
+        : 'worker.traex_auto_model.new_turn_switch',
       {
         fromModel: action.fromModel,
         toModel: action.toModel,
@@ -10860,10 +10874,21 @@ function observeTraexAutoModelCapacity(screen: string): void {
       else if (choice.kind === 'exhausted') {
         publishActiveRuntime({ model: controller.currentModel(), reasoningEffort: lastInitConfig?.reasoningEffort });
         send({ type: 'user_notify', turnId: choice.turnId,
-          message: t(choice.restrictionRecovery ? 'worker.traex_auto_model.access_wait'
-            : 'worker.traex_auto_model.lowest_load_hold', {
-            model: choice.model, load: choice.loadPercent ?? '?',
+          message: t(choice.restrictionRecovery
+            ? 'worker.traex_auto_model.access_wait'
+            : choice.loadPercent !== undefined
+              ? 'worker.traex_auto_model.exhausted_with_load'
+              : 'worker.traex_auto_model.exhausted', {
+            count: choice.modelCount,
+            model: choice.model,
+            load: choice.loadPercent ?? '?',
           }) });
+        log(
+          `TraeX auto-model pool exhausted at ${choice.model} `
+          + `(turn=${choice.turnId.slice(0, 12)}, count=${choice.modelCount}`
+          + (choice.loadPercent !== undefined ? `, load=${choice.loadPercent}%` : '')
+          + ')',
+        );
       } else {
         log('TraeX model load incomplete or queue ended; using bounded ordered fallback');
       }
