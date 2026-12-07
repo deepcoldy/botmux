@@ -87,6 +87,11 @@ describe('model access recovery Worker boundary', () => {
     expect(f.scope.pendingMessages[0]).toMatchObject({ turnId: 'turn', traexAutoModelRecovery: true });
     expect(f.scope.emitReadyCodexTurns).not.toHaveBeenCalled();
     expect(f.scope.log).toHaveBeenCalledWith(expect.stringContaining('capacity_error'));
+    // The 3004 refusal must take the dedicated capacity notice, not fall through
+    // to the generic new-turn switch copy when the branch wiring regresses.
+    expect(f.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'user_notify', turnId: 'turn', message: 'card.model_fallback.unavailable',
+    }));
   });
 
   it.each(['cancel', 'generation', 'disabled'])('does not rotate a 3004 after %s during catalog IO', async change => {

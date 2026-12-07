@@ -10598,7 +10598,8 @@ function executeTraexAutoModelSwitch(
   if (action.reason === 'capacity_error') {
     send({ type: 'user_notify', turnId: action.turnId,
       message: t('card.model_fallback.unavailable', {
-        originalModel: action.fromModel, fallbackModel: action.toModel, reason: ' (3004)',
+        originalModel: action.fromModel, fallbackModel: action.toModel,
+        reason: t('card.model_fallback.reason', { reason: '3004' }),
       }) });
   } else if (action.restrictionRecovery) {
     traexModelAccessSwitchNotice = { action, nativeSessionId };
