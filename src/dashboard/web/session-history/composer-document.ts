@@ -4,9 +4,14 @@ import type {
   UserBridgeMention,
 } from './types.js';
 
+export type ComposerMention = UserBridgeMention & {
+  /** True only for a pill inserted from a member with kind === 'bot'. */
+  isBot?: boolean;
+};
+
 export interface ComposerDocument {
   text: string;
-  mentions: UserBridgeMention[];
+  mentions: ComposerMention[];
   emojis: UserBridgeEmoji[];
   inlineImageIds: string[];
   hasFormatting: boolean;
@@ -42,19 +47,27 @@ function applyMarks(text: string, marks: readonly string[]): string {
     if (mark === 'bold') result = `**${result}**`;
     else if (mark === 'italic') result = `*${result}*`;
     else if (mark === 'strike') result = `~~${result}~~`;
-    else if (mark === 'code') result = `\`${result.replace(/`/g, '\\`')}\``;
+    else if (mark === 'code') {
+      // Code spans must preserve content byte-for-byte. Pick a backtick
+      // delimiter longer than any run inside the content; escaping inner
+      // backticks with a backslash is wrong because backslashes are literal
+      // inside code spans (e.g. `a`b` must serialize as `` ``a`b`` ``).
+      const longestRun = Math.max(0, ...Array.from(result.matchAll(/`+/g), match => match[0].length));
+      const fence = '`'.repeat(longestRun + 1);
+      result = `${fence}${result}${fence}`;
+    }
   }
   return result;
 }
 
 interface SerializationState {
-  mentions: UserBridgeMention[];
+  mentions: ComposerMention[];
   emojis: UserBridgeEmoji[];
   inlineImageIds: string[];
   hasFormatting: boolean;
 }
 
-function pushUniqueMention(target: UserBridgeMention[], mention: UserBridgeMention): void {
+function pushUniqueMention(target: ComposerMention[], mention: ComposerMention): void {
   if (!target.some(item => item.id === mention.id && item.name === mention.name && item.isAll === mention.isAll)) {
     target.push(mention);
   }
@@ -84,7 +97,12 @@ function serializeNode(node: Node, marks: readonly string[], state: Serializatio
     const name = elementData(element, 'mention-name') ?? element.textContent?.replace(/^@/, '') ?? '';
     if (!id || !name) return '';
     const isAll = element.getAttribute('data-mention-all') === 'true';
-    pushUniqueMention(state.mentions, { id, name, ...(isAll ? { isAll: true } : {}) });
+    const isBot = element.getAttribute('data-mention-bot') === 'true';
+    pushUniqueMention(state.mentions, {
+      id, name,
+      ...(isAll ? { isAll: true } : {}),
+      ...(isBot ? { isBot: true } : {}),
+    });
     return `@${name}`;
   }
   if (element.hasAttribute('data-emoji-label')) {
@@ -147,10 +165,27 @@ export function readComposerDocument(root: ParentNode): ComposerDocument {
     inlineImageIds: [],
     hasFormatting: false,
   };
-  const text = Array.from(root.childNodes).map(child => serializeNode(child, [], state)).join('')
-    .replace(/\n{3,}/g, '\n\n')
-    .replace(/^\n+|\n+$/g, '');
+  const raw = Array.from(root.childNodes).map(child => serializeNode(child, [], state)).join('');
+  const text = normalizeSerializedText(raw);
   return { text, ...state };
+}
+
+/**
+ * Collapse runs of 3+ newlines that only exist as block spacing between
+ * serialized blocks. Content inside fenced code blocks is byte-preserved:
+ * splitting on the fence delimiters and skipping normalization while inside a
+ * fence keeps blank lines inside `<pre>` intact.
+ */
+function normalizeSerializedText(text: string): string {
+  const parts = text.split(/(```)/);
+  let insideFence = false;
+  return parts.map(part => {
+    if (part === '```') {
+      insideFence = !insideFence;
+      return part;
+    }
+    return insideFence ? part : part.replace(/\n{3,}/g, '\n\n');
+  }).join('').replace(/^\n+|\n+$/g, '');
 }
 
 function currentRange(root: HTMLElement, supplied?: Range | null): Range | null {
@@ -239,6 +274,7 @@ export function insertMentionAtCursor(
   pill.setAttribute('data-mention-id', member.id);
   pill.setAttribute('data-mention-name', member.name);
   if (member.isAll) pill.setAttribute('data-mention-all', 'true');
+  pill.setAttribute('data-mention-bot', member.kind === 'bot' ? 'true' : 'false');
   pill.textContent = `@${member.name}`;
   range.insertNode(pill);
   const space = root.ownerDocument.createTextNode(' ');

@@ -40,6 +40,7 @@ import {
   AssistantComposer,
   AssistantEditor,
   AssistantQueueStrip,
+  useAssistantDraft,
   type AssistantHistory,
 } from './AssistantComposer.js';
 import './UserBridgeComposer.css';
@@ -286,6 +287,10 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   const [emojiLoading, setEmojiLoading] = useState(false);
   const [nativeEmojiLoaded, setNativeEmojiLoaded] = useState(false);
 
+  // Shared private-assistant draft so the fallback composer shown while the
+  // bridge status loads and the shell's embedded editor are the same state.
+  const assistantDraft = useAssistantDraft();
+
   const sendingRef = useRef(false);
   const sendEpochRef = useRef(0);
   const attachmentSeqRef = useRef(0);
@@ -373,7 +378,12 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     setNativeEmojiLoaded(false);
     setEmojiItems(FALLBACK_EMOJIS);
     setEmojiGroups([]);
+    setEmojiLoading(false);
     clearAttachments();
+    assistantDraft.setText('');
+    assistantDraft.setAttachments([]);
+    assistantDraft.setAllowPublish(false);
+    assistantDraft.setAttachmentError('');
     setSending(false);
     sendingRef.current = false;
     if (richEditorRef.current) richEditorRef.current.replaceChildren();
@@ -472,10 +482,18 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     setNativeEmojiLoaded(false);
     setEmojiItems(FALLBACK_EMOJIS);
     setEmojiGroups([]);
+    setEmojiLoading(false);
     setLegacyEmojis([]);
     if (richEditorRef.current) richEditorRef.current.replaceChildren();
     setText('');
   }, [selectedBridge?.pluginId, clearAttachments]);
+
+  // If the private-assistant mode becomes unavailable (e.g. the session closes
+  // while the user is in that mode), return to the bridge editor so neither
+  // panel is left hidden.
+  useEffect(() => {
+    if (!assistantEnabled && mode === 'assistant') setMode('bridge');
+  }, [assistantEnabled, mode]);
   useEffect(() => {
     if (props.replyTo && selectedBridge && !userBridgeFeatureEnabled(selectedBridge, 'quote')) {
       props.onReplyTargetChange?.(null);
@@ -673,6 +691,14 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
 
   const scheduleMemberQuery = useCallback((query: string) => {
     if (memberQueryTimerRef.current) clearTimeout(memberQueryTimerRef.current);
+    // A new query supersedes any in-flight lookup immediately: bump the
+    // generation and abort it BEFORE the debounce window. Otherwise the old
+    // request can resolve during the 160ms debounce (before the new load
+    // starts and bumps the seq) and its results would populate/select under
+    // the new query.
+    memberRequestSeqRef.current += 1;
+    memberRequestAbortRef.current?.abort();
+    memberRequestAbortRef.current = null;
     memberQueryTimerRef.current = setTimeout(() => {
       memberQueryTimerRef.current = null;
       void loadMembers(query);
@@ -775,6 +801,9 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     setEmojiQuery('');
     if (canNativeEmoji) void loadNativeEmojis();
     else {
+      // Degraded/fallback catalog: clear any loading flag left by a stale
+      // native catalog request whose generation was invalidated on bridge switch.
+      setEmojiLoading(false);
       setEmojiItems(FALLBACK_EMOJIS);
       setEmojiGroups([]);
       setActiveEmojiGroup('all');
@@ -840,17 +869,20 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     const outgoingForSignature = outgoingAttachments.map(attachment => (
       `${attachment.id}:${attachment.inlineId && encodedInlineIds.has(attachment.inlineId) ? attachment.inlineId : ''}`
     )).join(',');
-    const hasBotPill = documentValue.mentions.some(mention => (
-      mention.name === (sessionContext?.botName || 'Bot')
-    ));
+    // Bot identity comes from the pill's kind marker (set at insertion from the
+    // member record), never from the display name: a human member sharing the
+    // bot's name must not flip the legacy mentionBot flag and notify the bot.
+    const hasBotPill = documentValue.mentions.some(mention => mention.isBot === true);
     const effectiveMention = canMention
       ? hasBotPill || Boolean(sessionContext?.requireMention)
       : showMentionToggle ? mentionBot : Boolean(sessionContext?.requireMention);
     const editorType: UserBridgeEditorType = expanded && canPostTitle
       ? 'post'
-      : documentValue.hasFormatting ? 'markdown' : 'simple';
+      : documentValue.hasFormatting && canRichText ? 'markdown' : 'simple';
     const outgoingTitle = expanded && canPostTitle ? title.trim() : '';
-    const outgoingMentions: UserBridgeMention[] = canMention ? documentValue.mentions : [];
+    const outgoingMentions: UserBridgeMention[] = canMention
+      ? documentValue.mentions.map(({ id, name, isAll }) => ({ id, name, ...(isAll ? { isAll: true } : {}) }))
+      : [];
     const outgoingEmojis: UserBridgeEmoji[] = canNativeEmoji ? documentValue.emojis : [];
     const signature = JSON.stringify({
       text: trimmed,
@@ -1092,7 +1124,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   if (!props.open || !props.sessionId) return null;
 
   const assistantFallback = assistantEnabled && props.assistantHistory
-    ? <AssistantComposer key={props.sessionId} history={props.assistantHistory} />
+    ? <AssistantComposer key={props.sessionId} history={props.assistantHistory} draft={assistantDraft} />
     : null;
   if (!status || !status.available || status.bridges.length === 0) return assistantFallback;
   if (sessionContext && sessionContext.supported === false) return assistantFallback;
@@ -1191,11 +1223,11 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
             data-testid="assistant-mode-panel"
             hidden={mode !== 'assistant'}
           >
-            <AssistantEditor history={props.assistantHistory} embedded />
+            <AssistantEditor history={props.assistantHistory} embedded draft={assistantDraft} />
             <div className="ub-toolbar ub-assistant-mode-toolbar">{mode === 'assistant' ? modeSwitch : null}</div>
           </div>
         ) : null}
-        <div className="ub-mode-panel" data-testid="bridge-mode-panel" hidden={mode === 'assistant'}>
+        <div className="ub-mode-panel" data-testid="bridge-mode-panel" hidden={mode === 'assistant' && assistantEnabled}>
             {showPrivateStatus && props.assistantHistory ? (
               <div className="ub-private-status" data-testid="private-queue-strip">
                 <span>{privateView?.busy ? '助手正在回复' : '助手正在处理'} · {privateView?.active?.queued ?? 0} 条待引导</span>
@@ -1314,7 +1346,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
                   }
                 }}
                 onPaste={event => {
-                  if (!canImage || sending) return;
+                  if (sending) return;
                   const directFiles = Array.from(event.clipboardData?.files ?? []).filter(file => file.type.toLowerCase().startsWith('image/'));
                   const files = directFiles.length > 0 ? directFiles : Array.from(event.clipboardData?.items ?? []).flatMap(item => {
                     if (item.kind !== 'file') return [];
@@ -1322,8 +1354,22 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
                     return file && file.type.toLowerCase().startsWith('image/') ? [file] : [];
                   });
                   if (files.length > 0) {
-                    event.preventDefault();
-                    addAttachments(files, 'image');
+                    if (canImage) {
+                      event.preventDefault();
+                      addAttachments(files, 'image');
+                    }
+                    return;
+                  }
+                  // A bridge without richText cannot render markdown: force
+                  // plain-text paste so the editor never keeps formatting that
+                  // would serialize to an editorType the gateway rejects.
+                  if (!canRichText) {
+                    const plain = event.clipboardData?.getData('text/plain') ?? '';
+                    if (plain) {
+                      event.preventDefault();
+                      if (richEditorRef.current) insertComposerText(richEditorRef.current, plain);
+                      syncRichEditor();
+                    }
                   }
                 }}
                 onCompositionStart={() => { composingRef.current = true; }}

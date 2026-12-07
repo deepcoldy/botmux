@@ -49,8 +49,10 @@ describe('unified history composer in Chromium', () => {
           import React, { useState } from 'react';
           import { createRoot } from 'react-dom/client';
           import { UserBridgeComposer } from './src/dashboard/web/session-history/UserBridgeComposer.tsx';
+          import { readComposerDocument } from './src/dashboard/web/session-history/composer-document.ts';
           const privateCalls = [];
           window.__privateCalls = privateCalls;
+          window.__readComposerDocument = readComposerDocument;
           const history = {
             view: {
               revision: 'rev-browser', canAgentPublish: true, busy: true,
@@ -135,26 +137,31 @@ describe('unified history composer in Chromium', () => {
         });
       }
       if (url.pathname === '/api/im-user-bridge/status') {
-        return route.fulfill({ json: {
-          ok: true,
-          available: true,
-          bridges: [{
-            pluginId: 'bridge-browser', displayName: 'User bridge', platform: 'lark', ready: true, authenticated: true,
-            capabilities: ['status', 'send'], user: { id: 'user-browser', name: 'Operator' },
-            features: {
-              image: true, file: true, quote: true, mentions: true, emojis: true,
-              richText: true, postTitle: true, inlineImages: true,
-              endpoints: {
-                members: '/botmux/im-user-bridge/members', emojis: '/botmux/im-user-bridge/emojis',
-                media: '/botmux/im-user-bridge/emoji-media',
-              },
+        const statusSession = url.searchParams.get('sessionId') ?? 'session-browser';
+        const fullBridge = {
+          pluginId: 'bridge-browser', displayName: 'User bridge', platform: 'lark', ready: true, authenticated: true,
+          capabilities: ['status', 'send'], user: { id: 'user-browser', name: 'Operator' },
+          features: {
+            image: true, file: true, quote: true, mentions: true, emojis: true,
+            richText: true, postTitle: true, inlineImages: true,
+            endpoints: {
+              members: '/botmux/im-user-bridge/members', emojis: '/botmux/im-user-bridge/emojis',
+              media: '/botmux/im-user-bridge/emoji-media',
             },
-          }],
-          sessionContext: {
-            supported: true, platform: 'lark', scope: 'chat', chatType: 'group', chatMode: 'group',
-            requireMention: true, botName: 'Assistant bot', canSend: true,
           },
-        } });
+        };
+        let sessionContext: Record<string, unknown> = {
+          supported: true, platform: 'lark', scope: 'chat', chatType: 'group', chatMode: 'group',
+          requireMention: true, botName: 'Assistant bot', canSend: true,
+        };
+        let bridges: unknown[] = [fullBridge];
+        if (statusSession === 'session-nomention') {
+          sessionContext = { ...sessionContext, requireMention: false };
+        } else if (statusSession === 'session-plainpaste') {
+          // Mentions supported but richText is not: paste must degrade to plain text.
+          bridges = [{ ...fullBridge, features: { mentions: true, endpoints: { members: '/botmux/im-user-bridge/members' } } }];
+        }
+        return route.fulfill({ json: { ok: true, available: true, bridges, sessionContext } });
       }
       if (url.pathname === '/api/im-user-bridge/members') {
         const body = route.request().postDataJSON() as Record<string, unknown>;
@@ -172,6 +179,7 @@ describe('unified history composer in Chromium', () => {
           ok: true,
           members: [
             { id: 'ou_bot', name: 'Assistant bot', kind: 'bot', pinyin: 'assistantbot' },
+            { id: 'ou_samename', name: 'Assistant bot', kind: 'user' },
             sessionMember,
             { id: 'ou_three', name: 'Member Three', enName: 'MemberThree', pinyin: 'memberthree', kind: 'user' },
           ],
@@ -402,5 +410,57 @@ describe('unified history composer in Chromium', () => {
     await page.setViewportSize({ width: 390, height: 740 });
     await page.screenshot({ path: join(SCREENSHOT_DIR, 'mobile-compact.png'), fullPage: true });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  });
+
+  it('does not enable legacy mentionBot when selecting a human sharing the bot name', async () => {
+    await page.evaluate(() => (window as any).__setComposerSession('session-nomention'));
+    await page.getByTestId('user-bridge-input').waitFor();
+    await page.getByTestId('toggle-mention').click();
+    await page.getByTestId('mention-option-ou_samename').waitFor();
+    await page.getByTestId('mention-option-ou_samename').click();
+    await page.getByTestId('user-bridge-send').click();
+    await expect.poll(() => sends.length).toBe(1);
+    expect(sendUrls[0]).toBe('/api/sessions/session-nomention/send-as-user');
+    expect(sends[0].mentionBot).toBe(false);
+    expect(sends[0].mentions).toContainEqual({ id: 'ou_samename', name: 'Assistant bot' });
+    expect(sends[0].mentions).not.toContainEqual(expect.objectContaining({ id: 'ou_bot' }));
+  });
+
+  it('pastes plain text only for a mentions-only bridge without richText', async () => {
+    await page.evaluate(() => (window as any).__setComposerSession('session-plainpaste'));
+    const editor = page.getByTestId('user-bridge-input');
+    await editor.waitFor();
+    await editor.click();
+    await editor.evaluate((element) => {
+      const dt = new DataTransfer();
+      dt.setData('text/html', '<b>pasted bold</b>');
+      dt.setData('text/plain', 'pasted bold');
+      element.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    });
+    await playwrightExpect(editor).toHaveText('pasted bold');
+    await playwrightExpect(editor.locator('strong, b')).toHaveCount(0);
+    await page.getByTestId('user-bridge-send').click();
+    await expect.poll(() => sends.length).toBe(1);
+    expect(sends[0].editorType).toBeUndefined();
+    expect(sends[0].text).toBe('pasted bold');
+    expect(sends[0].text).not.toContain('**');
+  });
+
+  it('serializes code block blank lines and inline code backticks without altering content', async () => {
+    const result = await page.evaluate(() => {
+      const read = (window as any).__readComposerDocument as (root: ParentNode) => { text: string };
+      const block = document.createElement('div');
+      block.innerHTML = '<pre>a\n\n\nb</pre>';
+      const blockText = read(block).text;
+      const inline = document.createElement('div');
+      const backtick = String.fromCharCode(96);
+      inline.innerHTML = `<code>a${backtick}b</code>`;
+      const inlineText = read(inline).text;
+      return { blockText, inlineText };
+    });
+    expect(result.blockText).toContain('```\na\n\n\nb\n```');
+    expect(result.blockText).not.toContain('a\n\nb');
+    expect(result.inlineText).toBe('``a`b``');
+    expect(result.inlineText).not.toContain('\\`');
   });
 });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { isDutyOwnerTurn } from '../../../utils/duty-turn.js';
 import { controlCsrfHeaders } from '../control-csrf.js';
 import { CREATE_IMAGE_TYPES, CREATE_IMAGE_MAX_COUNT, CREATE_IMAGE_MAX_BYTES, CREATE_IMAGE_MAX_TOTAL_BYTES, imageFileDataUrl } from '../image-upload.js';
@@ -134,14 +134,38 @@ function AttachmentPreview({ file, disabled, remove }: { file: File; disabled: b
 
 export type AssistantHistory = ReturnType<typeof usePrivateHistory>;
 
-export function AssistantEditor({ history, embedded = false }: {
-  history: AssistantHistory;
-  embedded?: boolean;
-}) {
+/**
+ * Draft state for the private-assistant editor. Lifted to the unified composer
+ * so the draft survives the transition between the status-loading fallback
+ * `AssistantComposer` and the shell's embedded `AssistantEditor` (different
+ * tree positions would otherwise remount the editor and lose unsent text).
+ */
+export interface AssistantDraft {
+  text: string;
+  setText: (value: string) => void;
+  attachments: File[];
+  setAttachments: Dispatch<SetStateAction<File[]>>;
+  allowPublish: boolean;
+  setAllowPublish: (value: boolean) => void;
+  attachmentError: string;
+  setAttachmentError: (value: string) => void;
+}
+
+export function useAssistantDraft(): AssistantDraft {
   const [text, setText] = useState('');
   const [attachments, setAttachments] = useState<File[]>([]);
   const [allowPublish, setAllowPublish] = useState(false);
   const [attachmentError, setAttachmentError] = useState('');
+  return { text, setText, attachments, setAttachments, allowPublish, setAllowPublish, attachmentError, setAttachmentError };
+}
+
+export function AssistantEditor({ history, embedded = false, draft }: {
+  history: AssistantHistory;
+  embedded?: boolean;
+  draft?: AssistantDraft;
+}) {
+  const internalDraft = useAssistantDraft();
+  const { text, setText, attachments, setAttachments, allowPublish, setAllowPublish, attachmentError, setAttachmentError } = draft ?? internalDraft;
   const [reading, setReading] = useState(false);
   const composer = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
@@ -238,7 +262,7 @@ export function AssistantQueueStrip({ history, compact = false }: {
   </div>;
 }
 
-export function AssistantComposer({ history }: { history: AssistantHistory }) {
+export function AssistantComposer({ history, draft }: { history: AssistantHistory; draft?: AssistantDraft }) {
   const { view, sending, request } = history;
   return <div className="user-bridge-composer">
     <div className="user-bridge-header guidance-header">
@@ -253,6 +277,6 @@ export function AssistantComposer({ history }: { history: AssistantHistory }) {
           onClick={() => void request('guide', { target: view.active!.target })}>↑</button>
       </div>}
     </div>
-    <AssistantEditor history={history} />
+    <AssistantEditor history={history} draft={draft} />
   </div>;
 }

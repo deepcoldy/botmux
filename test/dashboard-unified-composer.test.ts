@@ -397,4 +397,160 @@ describe('unified history composer', () => {
     expect(sentBodies[0].mentions).toBeUndefined();
     expect(sentBodies[0].emojis).toBeUndefined();
   });
+
+  it('clears emoji loading when switching from a native-emoji bridge to a degraded bridge', async () => {
+    let resolveBridgeAEmojis: (response: Response) => void = () => {};
+    const bridgeAEmojisPending = new Promise<Response>((resolve) => {
+      resolveBridgeAEmojis = resolve;
+    });
+    const nativeEndpoints = {
+      emojis: '/botmux/im-user-bridge/emojis',
+      media: '/botmux/im-user-bridge/emoji-media',
+    };
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/api/im-user-bridge/status')) {
+        return jsonResponse({
+          ok: true, available: true,
+          bridges: [
+            { ...bridge(), pluginId: 'bridge-native', displayName: 'Native', features: { emojis: true, endpoints: nativeEndpoints } },
+            { ...bridge(), pluginId: 'bridge-plain', displayName: 'Plain', features: { image: true } },
+          ],
+          sessionContext: statusBody().sessionContext,
+        });
+      }
+      if (url.startsWith('/api/im-user-bridge/emojis') && url.includes('pluginId=bridge-native')) {
+        return bridgeAEmojisPending;
+      }
+      throw new Error(`unexpected ${url}`);
+    }));
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(UserBridgeComposer, { sessionId: 'session-emoji-switch', open: true }));
+    });
+    await flush();
+    expect(renderer!.root.findByProps({ 'data-testid': 'user-bridge-select' }).props.value).toBe('bridge-native');
+    await act(async () => renderer!.root.findByProps({ 'data-testid': 'toggle-emoji' }).props.onClick());
+    await flush();
+    expect(renderer!.root.findAllByProps({ children: '正在加载表情…' })).toHaveLength(1);
+
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'user-bridge-select' }).props.onChange({ currentTarget: { value: 'bridge-plain' } });
+    });
+    await flush();
+    await act(async () => renderer!.root.findByProps({ 'data-testid': 'toggle-emoji' }).props.onClick());
+    await flush();
+    expect(renderer!.root.findAllByProps({ children: '正在加载表情…' })).toHaveLength(0);
+    expect(renderer!.root.findByProps({ 'aria-label': '插入表情 微笑' })).toBeDefined();
+
+    await act(async () => {
+      resolveBridgeAEmojis(jsonResponse({ ok: true, emojis: [{ key: 'emoji_a.png', label: 'A Emoji' }], groups: [] }));
+      await flush();
+    });
+    expect(renderer!.root.findAllByProps({ 'aria-label': '插入表情 A Emoji' })).toHaveLength(0);
+    expect(renderer!.root.findByProps({ 'aria-label': '插入表情 微笑' })).toBeDefined();
+  });
+
+  it('ignores a stale member query response landing inside the next debounce window', async () => {
+    vi.useFakeTimers();
+    let resolveQueryA: (response: Response) => void = () => {};
+    const queryAPending = new Promise<Response>((resolve) => { resolveQueryA = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith('/api/im-user-bridge/status')) {
+        return jsonResponse(statusBody({ mentions: true, endpoints: { members: '/botmux/im-user-bridge/members' } }));
+      }
+      if (url === '/api/im-user-bridge/members') {
+        const body = init?.body ? JSON.parse(String(init.body)) as { q?: string } : {};
+        if (body.q === 'A') return queryAPending;
+        if (body.q === 'AB') {
+          return jsonResponse({ ok: true, members: [{ id: 'ou_new_ab', name: 'New AB', kind: 'user' }], supportsMentionAll: false });
+        }
+        return jsonResponse({ ok: true, members: [{ id: 'ou_init', name: 'Init', kind: 'user' }], supportsMentionAll: false });
+      }
+      throw new Error(`unexpected ${url}`);
+    }));
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(UserBridgeComposer, { sessionId: 'session-member-debounce', open: true }));
+    });
+    await flush();
+    await act(async () => renderer!.root.findByProps({ 'data-testid': 'toggle-mention' }).props.onClick());
+    await act(async () => vi.advanceTimersByTime(170));
+    await flush();
+
+    const search = () => renderer!.root.findByProps({ 'data-testid': 'mention-search' });
+    await act(async () => search().props.onChange({ currentTarget: { value: 'A' } }));
+    await act(async () => vi.advanceTimersByTime(170));
+    await flush();
+
+    // Type the next query; its debounce has not fired yet.
+    await act(async () => search().props.onChange({ currentTarget: { value: 'AB' } }));
+    await flush();
+
+    // The previous query's late response lands inside the AB debounce window.
+    await act(async () => {
+      resolveQueryA(jsonResponse({ ok: true, members: [{ id: 'ou_old_a', name: 'Old A', kind: 'user' }], supportsMentionAll: false }));
+      await flush();
+    });
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'mention-option-ou_old_a' })).toHaveLength(0);
+
+    await act(async () => vi.advanceTimersByTime(170));
+    await flush();
+    expect(renderer!.root.findByProps({ 'data-testid': 'mention-option-ou_new_ab' })).toBeDefined();
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'mention-option-ou_old_a' })).toHaveLength(0);
+    vi.useRealTimers();
+  });
+
+  it('preserves the private assistant draft across the status-loading to ready transition', async () => {
+    let resolveStatus: (response: Response) => void = () => {};
+    const statusPending = new Promise<Response>((resolve) => { resolveStatus = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/api/im-user-bridge/status')) return statusPending;
+      throw new Error(`unexpected ${url}`);
+    }));
+    const history = assistantHistory();
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(UserBridgeComposer, {
+        sessionId: 'session-draft-lift', open: true, assistantEnabled: true, assistantHistory: history,
+      }));
+    });
+    await flush();
+    expect(renderer!.root.findByProps({ id: 'history-assistant-input' }).props.value).toBe('');
+    await act(async () => {
+      renderer!.root.findByProps({ id: 'history-assistant-input' }).props.onChange({ target: { value: 'unfinished private draft' } });
+    });
+    expect(renderer!.root.findByProps({ id: 'history-assistant-input' }).props.value).toBe('unfinished private draft');
+
+    await act(async () => {
+      resolveStatus(jsonResponse(statusBody({
+        emojis: true,
+        endpoints: { emojis: '/botmux/im-user-bridge/emojis', media: '/botmux/im-user-bridge/emoji-media' },
+      })));
+      await flush();
+    });
+    expect(renderer!.root.findByProps({ id: 'history-assistant-input' }).props.value).toBe('unfinished private draft');
+  });
+
+  it('shows the bridge panel when private assistant mode becomes unavailable', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(statusBody({
+      mentions: true, richText: true, endpoints: { members: '/botmux/im-user-bridge/members' },
+    }))));
+    const history = assistantHistory();
+    const props = { sessionId: 'session-mode-gone', open: true, assistantEnabled: true, assistantHistory: history };
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(UserBridgeComposer, props));
+    });
+    await flush();
+    await act(async () => renderer!.root.findByProps({ 'data-testid': 'mode-assistant' }).props.onClick());
+    expect(renderer!.root.findByProps({ 'data-testid': 'assistant-mode-panel' }).props.hidden).toBe(false);
+    expect(renderer!.root.findByProps({ 'data-testid': 'bridge-mode-panel' }).props.hidden).toBe(true);
+
+    await act(async () => {
+      renderer!.update(React.createElement(UserBridgeComposer, { ...props, assistantEnabled: false }));
+    });
+    await flush();
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'assistant-mode-panel' })).toHaveLength(0);
+    expect(renderer!.root.findByProps({ 'data-testid': 'bridge-mode-panel' }).props.hidden).toBe(false);
+    expect(renderer!.root.findByProps({ 'data-testid': 'user-bridge-input' })).toBeDefined();
+  });
 });
