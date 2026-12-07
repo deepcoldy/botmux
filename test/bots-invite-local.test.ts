@@ -275,6 +275,28 @@ describe('findNameAlreadyPresent (unique-name positive pre-skip)', () => {
     expect(findNameAlreadyPresent([x], members)).toEqual(new Set(['cli_x']));
   });
 
+  it('does not name-skip when the live snapshot has multiple same-name rows (distinct openIds)', () => {
+    // R11 P2-2: one target cli_remote/Nova but two live Nova rows seen under
+    // different observer open_ids (two distinct bots share the display name;
+    // the builder keeps both unbound). Name presence cannot identify the target.
+    const remoteNova = remote('cli_remote', 'Nova');
+    const twoRows: ReadBackMember[] = [
+      { larkAppId: undefined, displayName: 'Nova' },
+      { larkAppId: undefined, displayName: 'Nova' },
+    ];
+    expect(findNameAlreadyPresent([remoteNova], twoRows)).toEqual(new Set());
+    // Positive control: a single unique row still skips.
+    expect(findNameAlreadyPresent([remoteNova], [{ displayName: 'Nova' }]))
+      .toEqual(new Set(['cli_remote']));
+    // A duplicate name where one row is bound to the target app is still not a
+    // NAME-only skip here; the authoritative appId pre-read handles that row.
+    const mixed: ReadBackMember[] = [
+      { larkAppId: 'cli_remote', displayName: 'Nova' },
+      { larkAppId: undefined, displayName: 'Nova' },
+    ];
+    expect(findNameAlreadyPresent([remoteNova], mixed)).toEqual(new Set());
+  });
+
   it('ignores unrelated names and trims surrounding whitespace', () => {
     expect(findNameAlreadyPresent(
       [remote('cli_a', 'Nova')],
@@ -370,6 +392,68 @@ describe('runLocalInvite R10 count verification + conservative pre-skip', () => 
     if (!('added' in r2)) throw new Error('unexpected refusal');
     expect(r2.ok).toBe(true);
     expect(r2.readback).toBeUndefined();
+  });
+
+  it('retains the first definite shortfall when the delayed re-read throws (R11 P2-1)', async () => {
+    const delay = vi.fn(async () => {});
+    const warn = vi.fn();
+    const counts = vi.fn()
+      .mockResolvedValueOnce(3)   // beforeCount
+      .mockResolvedValueOnce(3)   // first afterCount → shortfall 1
+      .mockRejectedValueOnce(new Error('delayed read 500')); // delayed re-read fails
+    const r = await runLocalInvite(
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_a', 'A')] },
+      deps({ readBackBotCount: counts, readBackDelay: delay, warn }),
+    );
+    expect(counts).toHaveBeenCalledTimes(3);
+    expect(delay).toHaveBeenCalledTimes(1);
+    if (!('added' in r)) throw new Error('unexpected refusal');
+    expect(r.ok).toBe(false);
+    expect(r.readback).toEqual({
+      beforeCount: 3, afterCount: 3, expectedDelta: 1, actualDelta: 0, shortfall: 1,
+    });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('延迟重读失败'));
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('计数回读'));
+    expect(localInviteJsonStatus(r).ok).toBe(false);
+  });
+
+  it('retains the first shortfall when the delayed re-read returns no count (R11 P2-1 non-throwing dep)', async () => {
+    // Production getChatBotCount swallows errors and resolves undefined.
+    const delay = vi.fn(async () => {});
+    const counts = vi.fn()
+      .mockResolvedValueOnce(3)
+      .mockResolvedValueOnce(3)
+      .mockResolvedValueOnce(undefined);
+    const r = await runLocalInvite(
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_a', 'A')] },
+      deps({ readBackBotCount: counts, readBackDelay: delay }),
+    );
+    if (!('added' in r)) throw new Error('unexpected refusal');
+    expect(r.ok).toBe(false);
+    expect(r.readback?.shortfall).toBe(1);
+  });
+
+  it('does not skip a single target facing two same-name live rows; writes and count-verifies (R11 P2-2)', async () => {
+    const remoteNova: InviteTarget = { larkAppId: 'cli_remote', botName: 'Nova', source: 'federation:x' };
+    const readExistingMembers = vi.fn(async () => ({
+      // Two distinct observer open_ids behind the same display name (builder
+      // keeps both unbound after the live-name uniqueness guard).
+      rows: [{ displayName: 'Nova' }, { displayName: 'Nova' }],
+      reliable: true,
+    }));
+    const addBots = vi.fn(async (_p: string, _c: string, ids: string[]) => ids.map(id => ({ id, ok: true })));
+    const counts = scriptedCounts([3, 4]);
+    const r = await runLocalInvite(
+      { proxyAppId: 'cli_p', chatId: 'oc_1', targets: [remoteNova] },
+      deps({ readExistingMembers, addBots, readBackBotCount: counts, readBackDelay: vi.fn(async () => {}) }),
+    );
+    if (!('added' in r)) throw new Error('unexpected refusal');
+    expect(r.already).toEqual([]);
+    expect(r.added.map(x => x.larkAppId)).toEqual(['cli_remote']);
+    expect(addBots).toHaveBeenCalledTimes(1);
+    expect(addBots).toHaveBeenCalledWith('cli_p', 'oc_1', ['cli_remote']);
+    expect(r.ok).toBe(true);
+    expect(r.readback).toBeUndefined();
   });
 
   it('idempotently skips a pure remote bot already present under a unique unbound name (R9 finding #3)', async () => {

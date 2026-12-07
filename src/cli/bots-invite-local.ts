@@ -304,8 +304,12 @@ export function reconcileInviteCount(input: {
  *  - the name is not shared by several apps in the FULL merged roster
  *    (`ambiguousNames`, e.g. an explicit appId ref whose display name collides
  *    with another roster app that may own the unbound live row);
- *  - a member row has the exact trimmed name and is either unbound or bound to
- *    this same appId (a row explicitly bound to a different app is not evidence).
+ *  - the name is unique among the LIVE member rows: two distinct observer
+ *    open_ids can carry the same display name (different bots), so a duplicate
+ *    live name cannot prove which row is this target — the skip is vetoed and
+ *    the appId/write+count path decides;
+ *  - the single matching row is either unbound or bound to this same appId (a
+ *    row explicitly bound to a different app is not evidence).
  */
 export function findNameAlreadyPresent(
   targets: readonly InviteTarget[],
@@ -313,14 +317,24 @@ export function findNameAlreadyPresent(
   ambiguousNames: ReadonlySet<string> = new Set(),
 ): Set<string> {
   const present = new Set<string>();
-  const nameCounts = new Map<string, number>();
+  const targetNameCounts = new Map<string, number>();
   for (const t of targets) {
     const name = t.botName.trim();
-    if (name) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+    if (name) targetNameCounts.set(name, (targetNameCounts.get(name) ?? 0) + 1);
+  }
+  const memberNameCounts = new Map<string, number>();
+  for (const m of members) {
+    const name = (m.displayName ?? '').trim();
+    if (name) memberNameCounts.set(name, (memberNameCounts.get(name) ?? 0) + 1);
   }
   for (const t of targets) {
     const name = t.botName.trim();
-    if (!name || (nameCounts.get(name) ?? 0) > 1 || ambiguousNames.has(name)) continue;
+    if (!name
+      || (targetNameCounts.get(name) ?? 0) > 1
+      || ambiguousNames.has(name)
+      || (memberNameCounts.get(name) ?? 0) !== 1) {
+      continue;
+    }
     const hit = members.some(m => (m.displayName ?? '').trim() === name
       && (!m.larkAppId || m.larkAppId === t.larkAppId));
     if (hit) present.add(t.larkAppId);
@@ -418,17 +432,34 @@ export async function runLocalInvite(
     } catch {
       afterCount = undefined;
     }
-    let shortfall = reconcileInviteCount({ beforeCount, afterCount, ackedNewCount });
-    if (shortfall && beforeCount !== undefined) {
+    const firstShortfall = reconcileInviteCount({ beforeCount, afterCount, ackedNewCount });
+    if (firstShortfall && beforeCount !== undefined) {
+      // A definite shortfall was already observed. The delayed re-read only
+      // rides out visibility lag: a SUCCESSFUL count whose delta now covers the
+      // ACKs may clear it. If the re-read throws or returns no count, the first
+      // evidence stands — a failed confirmation window must never erase an
+      // observed shortfall and turn the result into ok:true.
       await delay(LOCAL_INVITE_READBACK_DELAY_MS);
+      let secondCount: number | undefined;
+      let secondAvailable = false;
       try {
-        afterCount = await deps.readBackBotCount(proxyAppId, chatId);
+        const reread = await deps.readBackBotCount(proxyAppId, chatId);
+        if (typeof reread === 'number') {
+          secondCount = reread;
+          secondAvailable = true;
+        }
       } catch {
-        afterCount = undefined;
+        secondAvailable = false;
       }
-      shortfall = reconcileInviteCount({ beforeCount, afterCount, ackedNewCount });
+      if (secondAvailable) {
+        readback = reconcileInviteCount({ beforeCount, afterCount: secondCount, ackedNewCount }) ?? undefined;
+      } else {
+        readback = firstShortfall;
+        deps.warn?.('写后计数的延迟重读失败或未返回计数，保留首次短缺判定（不确定即失败）；请用 botmux bots list 核对。');
+      }
+    } else {
+      readback = firstShortfall ?? undefined;
     }
-    readback = shortfall ?? undefined;
     if (readback?.shortfall) {
       deps.warn?.(`写后 bot 计数回读：预期新增 ${readback.expectedDelta} 个，实际计数增加 ${readback.actualDelta}（${readback.beforeCount}→${readback.afterCount}）；可能有 bot 未真正入群或存在可见延迟，请用 botmux bots list 核对。`);
     }
