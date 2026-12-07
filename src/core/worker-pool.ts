@@ -445,7 +445,7 @@ import {
   TRAEX_AUTO_MODEL_MIN_PREFLIGHT_TIMEOUT_MS,
   type TraexAutoModelConfig,
 } from '../services/traex-auto-model.js';
-import { withCardRuntimeIdentity } from './card-runtime-identity.js';
+import { withCardRuntimeIdentity, resolveStaleWindowLaunchModel } from './card-runtime-identity.js';
 import { withModelDisplayName } from '../services/model-display-name.js';
 import { applyClaudeEffortObservation } from './claude-effort-observation.js';
 import { applyNativeReasoningObservation } from './native-reasoning-observation.js';
@@ -938,11 +938,10 @@ function resolveExpectedStatuslineModel(ds: DaemonSession): string | undefined {
     ? ds.activeModel?.trim()
     : undefined;
   if (liveActive) return liveActive;
-  const override = ds.spawnModelOverride?.trim();
-  if (override) return override;
-  return ds.session.model?.trim()
-    || (ds.statuslineActiveModelStale ? undefined : ds.initConfig?.model?.trim())
-    || undefined;
+  // Same effective launch resolution as the card identity path, so the
+  // statusline quota compatibility check and the card never disagree about
+  // which model the fresh spawn actually launched with.
+  return resolveStaleWindowLaunchModel(ds);
 }
 
 function readDaemonSessionUsageSnapshot(
@@ -32061,6 +32060,12 @@ function setupWorkerHandlers(
           if (msg.statuslineLaunchGen) ds.statuslineLaunchGen = msg.statuslineLaunchGen;
         }
         let retiredReasoning = false;
+        // Compare against the same effective launch model the card resolves:
+        // a one-shot spawnModelOverride is the real restart model even though
+        // recordLaunchModel never stamps it into session.model.
+        const freshLaunchModel = isFreshSpawn && !msg.statuslineReattach
+          ? resolveStaleWindowLaunchModel(ds)
+          : undefined;
         if (isFreshSpawn && ds.nativeReasoningObservation) {
           if (ds.nativeReasoningObservation.cliSpawnGeneration !== msg.cliSpawnGeneration) {
             ds.nativeReasoningObservation = undefined;
@@ -32080,6 +32085,9 @@ function setupWorkerHandlers(
         // launch model (withCardRuntimeIdentity's ds.session.model fallback).
         if (isFreshSpawn && (effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') && ds.activeModel !== undefined) {
           ds.activeModel = undefined;
+          retiredReasoning = true;
+        } else if (!msg.statuslineReattach && isFreshSpawn && ds.activeModel && freshLaunchModel
+          && ds.activeModel.trim() !== freshLaunchModel.trim()) {
           retiredReasoning = true;
         }
         if (retiredReasoning) scheduleActiveRuntimePatch(ds);
