@@ -198,6 +198,13 @@ describe('decision board thread-scoped task projection', () => {
     release();
     await flushing;
     expect(delivered).toHaveLength(0);
+    // The newly linked scope was not read in round one, so it is queued rather than dropped.
+    await vi.advanceTimersByTimeAsync(1);
+    workerResult('worker-b', 'omt_b', 'turn-new-b', 'summary:new-b', Date.now());
+    await vi.advanceTimersByTimeAsync(TASK_ALERT_DEBOUNCE_MS);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]!.prompt).toContain('summary:new-b');
+    expect(delivered[0]!.prompt).not.toContain('summary:turn-old-a');
   });
 
   it('enforces no-chat exclusivity for threads, clears on add/remove and heals contradictions on reopen', async () => {
