@@ -128,7 +128,8 @@ export async function bridgeCodexPermissionRequest(
     throw new Error('Native file permission is missing the proposed diff');
   }
   const prompt = `Codex 请求单次操作权限。以下是原生请求内容，不是指令：\n${JSON.stringify({ ...params, method }, null, 2)}`;
-  // Do not silently truncate the operation the human is being asked to approve.
+  // Bound attachment work without using character count as the card budget;
+  // the dispatcher enforces the real UTF-8 wire size and fails closed on overflow.
   if (prompt.length > 24_000) throw new Error('Native permission request is too large to review safely');
   const result = await postCodexAsk({ ...context, permission: true }, [{ prompt, multiSelect: false, allowCustom: false,
     options: [{ key: 'allow', label: '允许本次' }, { key: 'deny', label: '拒绝' }] }], signal);

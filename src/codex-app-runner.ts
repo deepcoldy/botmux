@@ -964,16 +964,25 @@ async function interruptTurn(requestId: string, turnEpoch: number): Promise<void
   if (!turn.interruptRequest) {
     const priorInterruptRequested = turn.interruptRequested;
     turn.interruptRequested = true;
-    // A stopped turn must not take an answer: withdraw its open question/permission cards now.
-    cancelUserInputRequests(nativeId);
     turn.interruptRequest = client.request('turn/interrupt', { threadId: tid, turnId: nativeId }, { timeoutMs: 8_000 })
-      .then(() => true, error => {
+      .then(() => {
+        // A confirmed stop withdraws cards immediately. Do not cancel before the
+        // outcome: a definite RPC rejection leaves the original request usable.
+        cancelUserInputRequests(nativeId);
+        return true;
+      }, error => {
         writeLine(`[codex-app] turn interrupt failed: ${asError(error).message}`);
         turn.interruptRequest = undefined;
-        // A retry's rejection cannot disprove a prior ambiguous request.
         if (error instanceof AppServerRpcError) {
+          // Definite rejection proves that this stop was not accepted. Keep the
+          // pending cards and native requests alive; answers racing the RPC are
+          // released by nativeStopSuppressesResponse after this rollback.
           turn.interruptRequested = priorInterruptRequested;
           if (activeTurn === turn && !turn.interruptRequested) void tryAdmitSteer();
+        } else {
+          // Timeout/transport failure leaves acceptance unknown. Preserve the
+          // conservative stopped fence and withdraw every answer consumer.
+          cancelUserInputRequests(nativeId);
         }
         return false;
       });
@@ -1155,32 +1164,45 @@ function cancelUserInputRequests(turnId?: string): void {
   }
 }
 
+/** A card answer racing Stop must wait for the stop outcome. A definite RPC
+ * rejection rolls the stop back and releases the answer; accepted or ambiguous
+ * stops suppress it. The interrupt promise already converts errors to boolean. */
+async function nativeStopSuppressesResponse(turn: ActiveTurn): Promise<boolean> {
+  const interrupt = turn.interruptRequest;
+  if (!interrupt) return turn.interruptRequested === true;
+  const delivered = await interrupt;
+  return delivered || turn.interruptRequested === true;
+}
+
 function handleNativeUserInput(msg: JsonObject): void {
   if (generationFenced || userInputRequests.has(msg.id)) return;
   const current = client;
+  const turn = activeTurn;
   const params = msg.params ?? {};
-  if (privateIntermediateOutput(activeTurn)) {
-    current.respondError(msg.id, 'Ask in your final answer in this conversation.');
+  const rawNativeTurnId = params.turnId ?? params.turn?.id;
+  const nativeTurnId = typeof rawNativeTurnId === 'string' && rawNativeTurnId ? rawNativeTurnId : undefined;
+  // Synchronous native questions belong to the active running turn. In
+  // particular, a request arriving after Stop must never open a fresh card.
+  if (!turn || turn.completed || turn.interruptRequested || params.threadId !== threadId
+    || !nativeTurnId || (turn.nativeTurnId && nativeTurnId !== turn.nativeTurnId)) {
+    current.respondError(msg.id, 'requestUserInput does not belong to the active running turn');
     return;
   }
-  if (params.threadId && threadId && params.threadId !== threadId) {
-    current.respondError(msg.id, 'requestUserInput belongs to a different thread');
+  if (privateIntermediateOutput(turn)) {
+    current.respondError(msg.id, 'Ask in your final answer in this conversation.');
     return;
   }
   const controller = new AbortController();
   const signal = AbortSignal.any([controller.signal, current.lifetime.signal]);
-  const rawNativeTurnId = params.turnId ?? params.turn?.id;
-  const nativeTurnId = typeof rawNativeTurnId === 'string' ? rawNativeTurnId : undefined;
   userInputRequests.set(msg.id, { turnId: nativeTurnId, controller });
-  const turn = activeTurn;
   // Waiting for the human answer is not stalled model work, and app-server is
   // silent meanwhile: keep the worker's no-progress window fed until it settles.
-  const waitHeartbeat = turn ? setInterval(() => {
+  const waitHeartbeat = setInterval(() => {
     if (!signal.aborted && client === current && !generationFenced && activeTurn === turn) {
       emitTurnActivity(turn, 'progress', true);
     }
-  }, TURN_ACTIVITY_MARKER_MIN_INTERVAL_MS) : undefined;
-  waitHeartbeat?.unref();
+  }, TURN_ACTIVITY_MARKER_MIN_INTERVAL_MS);
+  waitHeartbeat.unref();
   const onClientDead = () => {
     if (client === current && !generationFenced && userInputRequests.get(msg.id)?.controller === controller) {
       fenceUnknown('turn/start', 'transport', turn);
@@ -1188,24 +1210,27 @@ function handleNativeUserInput(msg: JsonObject): void {
   };
   current.lifetime.signal.addEventListener('abort', onClientDead, { once: true });
   const owner = replyOwner(turn);
-  const originTurnId = owner?.replyTurnId ?? owner?.clientUserMessageId ?? turn?.clientUserMessageId;
+  const originTurnId = owner?.replyTurnId ?? owner?.clientUserMessageId ?? turn.clientUserMessageId;
+  const isCurrent = () => !signal.aborted && client === current && activeTurn === turn
+    && !turn.completed && !turn.interruptRequested && !generationFenced;
   void bridgeCodexUserInput({
     sessionId: args.sessionId, larkAppId: process.env.BOTMUX_LARK_APP_ID ?? '',
     chatId: process.env.BOTMUX_CHAT_ID ?? '', rootMessageId: process.env.BOTMUX_ROOT_MESSAGE_ID,
     originTurnId,
   }, params, signal).then(
-    result => {
-      if (!signal.aborted && client === current && !generationFenced) current.respond(msg.id, result);
+    async result => {
+      if (await nativeStopSuppressesResponse(turn)) return;
+      if (isCurrent()) current.respond(msg.id, result);
     },
     async error => {
-      if (signal.aborted || client !== current || generationFenced) return;
+      if (await nativeStopSuppressesResponse(turn)) return;
+      if (!isCurrent()) return;
       const message = `Codex user input failed: ${asError(error).message}`;
       writeLine(message);
-      if (activeTurn === turn && turn) turn.userInputFailure = message;
+      turn.userInputFailure = message;
       // An empty/error tool reply may be normalized to an unanswered success
       // by app-server. Interrupt instead, preserving the missing-human-answer
-      // boundary. Only requests without native coordinates use an RPC error.
-      if (!params.threadId || !nativeTurnId) { current.respondError(msg.id, message); return; }
+      // boundary; malformed coordinates were already rejected above.
       try {
         await current.request('turn/interrupt', { threadId: params.threadId, turnId: nativeTurnId }, { timeoutMs: 10_000 });
       } catch (interruptError) {
@@ -1262,12 +1287,14 @@ function handleNativePermission(msg: JsonObject): void {
     sessionId: args.sessionId, larkAppId: process.env.BOTMUX_LARK_APP_ID ?? '',
     chatId: process.env.BOTMUX_CHAT_ID ?? '', rootMessageId: process.env.BOTMUX_ROOT_MESSAGE_ID,
     originTurnId: owner?.replyTurnId ?? owner?.clientUserMessageId ?? turn.clientUserMessageId,
-  }, msg.method, fileChange ? { ...params, proposedChanges: fileChange.changes } : params, signal).then(result => {
+  }, msg.method, fileChange ? { ...params, proposedChanges: fileChange.changes } : params, signal).then(async result => {
+    if (await nativeStopSuppressesResponse(turn)) return;
     if (isCurrent()) {
       current.respond(msg.id, fileChange && turn.permissionFileChanges?.get(params.itemId) !== fileChange
         ? { decision: 'decline' } : result);
     }
-  }, error => {
+  }, async error => {
+    if (await nativeStopSuppressesResponse(turn)) return;
     if (isCurrent()) {
       writeLine(`Codex permission declined: ${asError(error).message}`);
       current.respond(msg.id, { decision: 'decline' });

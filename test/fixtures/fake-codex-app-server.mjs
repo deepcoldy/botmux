@@ -539,6 +539,37 @@ function handle(request) {
     }
     return;
   }
+  if (request.method === 'turn/interrupt' && behavior === 'permission-interrupt-timeout') return;
+  if (request.method === 'turn/interrupt' && (behavior === 'permission-interrupt-reject' || behavior === 'permission-interrupt-reject-race')) {
+    const rejectStop = () => reject(request.id, -32000, 'interrupt rejected; original approval remains live');
+    if (behavior.endsWith('-race')) setTimeout(rejectStop, 200);
+    else rejectStop();
+    return;
+  }
+  if (request.method === 'turn/interrupt' && behavior === 'permission-late-after-stop') {
+    const { threadId, turnId } = request.params;
+    pendingUserInput = undefined;
+    respond(request.id, {});
+    setTimeout(() => write({ id: 9302, method: 'item/commandExecution/requestApproval',
+      params: { threadId, turnId, itemId: 'late-permission', command: 'echo late', cwd: process.cwd() } }), 100);
+    return;
+  }
+  if (request.method === 'turn/interrupt' && behavior === 'user-input-late-after-stop') {
+    const { threadId, turnId } = request.params;
+    pendingUserInput = undefined;
+    respond(request.id, {});
+    setTimeout(() => write({ id: 9202, method: 'item/tool/requestUserInput', params: { threadId, turnId,
+      itemId: 'late-question', isBlocking: true,
+      questions: [{ id: 'late', question: 'Late stopped-turn question',
+        options: [{ label: 'Staging' }, { label: 'Production' }] }] } }), 100);
+    return;
+  }
+  if (request.method === 'turn/interrupt' && (behavior === 'user-input-operator-reject' || behavior === 'user-input-operator-reject-race')) {
+    const rejectStop = () => reject(request.id, -32000, 'interrupt rejected; original question remains live');
+    if (behavior.endsWith('-race')) setTimeout(rejectStop, 200);
+    else rejectStop();
+    return;
+  }
   if (request.method === 'turn/interrupt' && behavior.startsWith('user-input')) {
     if (behavior === 'user-input-interrupt-error') { reject(request.id, -32000, 'interrupt failed'); return; }
     // Acknowledge, but keep the turn open like an app-server still aborting its tools.
