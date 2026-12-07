@@ -428,8 +428,18 @@ import { normalizeReplyFooter } from '../services/reply-footer.js';
 import { measureReplyTiming, type ReplyCardRenderSnapshot } from '../services/reply-card-render.js';
 import { buildDashboardUrl, buildReplyConsoleUrl } from './dashboard-url.js';
 import { pruneSavedTraexModelPool, traexCatalogConfigKey } from '../services/traex-model-pool-prune.js';
+import {
+  TraexModelLoadCache,
+  serializeTraexModelLoadSnapshot,
+  traexExecutableFingerprint,
+} from '../services/traex-model-load-cache.js';
 import { fixedTraexUnavailableModelNotice } from '../services/traex-model-unavailable-notice.js';
-import type { TraexAutoModelConfig } from '../services/traex-auto-model.js';
+import {
+  TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS,
+  TRAEX_AUTO_MODEL_MAX_PREFLIGHT_TIMEOUT_MS,
+  TRAEX_AUTO_MODEL_MIN_PREFLIGHT_TIMEOUT_MS,
+  type TraexAutoModelConfig,
+} from '../services/traex-auto-model.js';
 import { withCardRuntimeIdentity } from './card-runtime-identity.js';
 import { withModelDisplayName } from '../services/model-display-name.js';
 import { applyClaudeEffortObservation } from './claude-effort-observation.js';
@@ -531,6 +541,7 @@ const topicEffortRestartReadiness = new Map<string, { attemptId: string; worker:
  * the synchronous start-failure catch.
  */
 const untouchedRestartReadiness = new Map<string, { workerReady: boolean; cliReady: boolean }>();
+const traexModelLoadCache = new TraexModelLoadCache();
 
 /** The worker emits a successful pin receipt once. A transient checkpoint write
  * failure therefore needs a daemon-owned, bounded retry rather than relying on
@@ -27621,6 +27632,7 @@ function forkWorkerPrepared(
     launchShell: agentCfg.launchShell,
     model: agentCfg.model,
     traexAutoModel: agentCfg.traexAutoModel,
+    ...(agentCfg.traexAutoModel?.enabled ? { traexModelLoadCache: true as const } : {}),
     traexAutoModelRuntime: ds.session.traexAutoModelRuntime,
     modelBackendVariant: agentCfg.modelBackendVariant,
     reasoningEffort: agentCfg.reasoningEffort,
@@ -29848,6 +29860,7 @@ function setupWorkerHandlers(
     if (!chainOwnsLimit) notifyOwnerAndHandOff();
   };
   const traexCatalogContextKey = traexCatalogConfigKey(botCfg);
+  const pendingTraexLoadReadAborts = new Map<string, AbortController>();
   ensureOrdinaryTurnRecoveryAttached(ds, botCfg);
   ensureReadonlyTaskContinuationAttached(ds, botCfg);
   resumeTurnNotices(ds);
@@ -30715,6 +30728,115 @@ function setupWorkerHandlers(
         if (current() && worker.connected) worker.send({
           type: 'traex_model_pool_prune_result', requestId: msg.requestId, result,
         } satisfies DaemonToWorker);
+        break;
+      }
+      case 'traex_model_load_abort': {
+        const ac = pendingTraexLoadReadAborts.get(msg.requestId);
+        if (ac) {
+          pendingTraexLoadReadAborts.delete(msg.requestId);
+          ac.abort();
+        }
+        break;
+      }
+      case 'traex_model_load_read': {
+        const eligible = ownsWorkerSession()
+          && ds.workerGeneration === workerGeneration
+          && effectiveCliId === 'traex'
+          && !ds.initConfig?.adoptMode
+          && !ds.initConfig?.wrapperCli
+          && !ds.initConfig?.existingAppServerEndpoint
+          && !isRemoteBackendSession(ds);
+        if (!eligible) {
+          if (worker.connected) worker.send({
+            type: 'traex_model_load_result',
+            requestId: msg.requestId,
+            snapshot: null,
+            source: 'unavailable',
+            unavailableReason: 'not_eligible',
+          } satisfies DaemonToWorker);
+          break;
+        }
+        const purpose = msg.purpose === 'catalog' ? 'catalog' : 'load';
+        const rawTimeout = Number.isFinite(msg.timeoutMs)
+          ? Math.floor(msg.timeoutMs)
+          : TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS;
+        const timeoutMs = Math.min(
+          TRAEX_AUTO_MODEL_MAX_PREFLIGHT_TIMEOUT_MS,
+          Math.max(TRAEX_AUTO_MODEL_MIN_PREFLIGHT_TIMEOUT_MS, rawTimeout),
+        );
+        const initCfg = ds.initConfig;
+        const liveBotCfg = (() => {
+          try { return getBot(ds.larkAppId).config; } catch { return botCfg; }
+        })();
+        const liveContextKey = traexCatalogConfigKey(liveBotCfg);
+        let cliBin: string;
+        try {
+          cliBin = createCliAdapterSync(
+            'traex',
+            initCfg?.cliRuntime?.executable
+              ?? initCfg?.cliPathOverride
+              ?? liveBotCfg.cliRuntime?.executable
+              ?? liveBotCfg.cliPathOverride,
+          ).resolvedBin;
+        } catch {
+          if (worker.connected) worker.send({
+            type: 'traex_model_load_result',
+            requestId: msg.requestId,
+            snapshot: null,
+            source: 'unavailable',
+            unavailableReason: 'adapter_unavailable',
+          } satisfies DaemonToWorker);
+          break;
+        }
+        const cacheKey = `${liveContextKey}\0${traexExecutableFingerprint(cliBin)}\0${initCfg?.envFingerprint ?? ''}`;
+        const env: NodeJS.ProcessEnv = {
+          ...buildSessionChildEnv(
+            process.env,
+            initCfg?.envPolicy ?? liveBotCfg.envPolicy,
+            initCfg?.envUnset,
+            initCfg?.protectedMcpPolicy,
+          ),
+          ...botInjectedEnv(
+            initCfg?.env,
+            initCfg?.envPolicy ?? liveBotCfg.envPolicy,
+            initCfg?.protectedMcpPolicy,
+          ),
+        };
+        const ac = new AbortController();
+        pendingTraexLoadReadAborts.set(msg.requestId, ac);
+        void traexModelLoadCache.read({
+          cacheKey,
+          purpose,
+          timeoutMs,
+          cliBin,
+          env,
+          cwd: initCfg?.workingDir ?? ds.workingDir,
+          signal: ac.signal,
+          onUnavailable: reason => logger.info(`[${t}] TraeX model load cache unavailable (${purpose}): ${reason}`),
+        }).then(result => {
+          pendingTraexLoadReadAborts.delete(msg.requestId);
+          if (ac.signal.aborted) return;
+          if (!ownsWorkerSession() || ds.workerGeneration !== workerGeneration || !worker.connected) return;
+          worker.send({
+            type: 'traex_model_load_result',
+            requestId: msg.requestId,
+            snapshot: result.snapshot ? serializeTraexModelLoadSnapshot(result.snapshot) : null,
+            source: result.source,
+            ...(result.unavailableReason ? { unavailableReason: result.unavailableReason } : {}),
+          } satisfies DaemonToWorker);
+        }).catch(error => {
+          pendingTraexLoadReadAborts.delete(msg.requestId);
+          if (ac.signal.aborted) return;
+          logger.warn(`[${t}] TraeX model load cache read failed: ${String(error)}`);
+          if (!ownsWorkerSession() || ds.workerGeneration !== workerGeneration || !worker.connected) return;
+          worker.send({
+            type: 'traex_model_load_result',
+            requestId: msg.requestId,
+            snapshot: null,
+            source: 'unavailable',
+            unavailableReason: 'cache_read_error',
+          } satisfies DaemonToWorker);
+        });
         break;
       }
       case 'codex_app_interrupt_target': {
@@ -38761,7 +38883,10 @@ function setupWorkerHandlers(
     // Catalog maintenance precedes native spawn, so it cannot require an
     // executor binding. The private child channel, current worker generation,
     // account/config fingerprint and locked policy CAS authorize it instead.
-    if (msg.type === 'traex_model_pool_prune' || msg.type === 'admit_scheduled_input') return handleLegacyWorkerMessage(msg);
+    if (msg.type === 'traex_model_pool_prune'
+      || msg.type === 'traex_model_load_read'
+      || msg.type === 'traex_model_load_abort'
+      || msg.type === 'admit_scheduled_input') return handleLegacyWorkerMessage(msg);
     // V1 recovery authenticates its frozen offer/token in the existing host
     // store. It cannot acquire executor control from a new worker envelope.
     if (msg.type === 'final_output_offer') return handleLegacyWorkerMessage(msg);
@@ -39431,6 +39556,8 @@ function setupWorkerHandlers(
   });
 
   worker.on('exit', (code, signal) => {
+    for (const ac of pendingTraexLoadReadAborts.values()) ac.abort();
+    pendingTraexLoadReadAborts.clear();
     cliAutoTitlePoller.dispose();
     if (ds.cliAutoTitleControl === cliAutoTitlePoller) ds.cliAutoTitleControl = undefined;
     const currentWorker = ds.worker === worker;
