@@ -19,6 +19,7 @@ import { BotMultiSelect } from './bot-multi-select.js';
 import { confirm } from './confirm-modal.js';
 import { toast } from './toast.js';
 import {
+  catalogModelLabels,
   createRefreshGate,
   cliSearchTerms,
   fallbackCliOptionsState,
@@ -30,6 +31,7 @@ import {
   selectedCliOption,
   type BotDefaultsRow,
   type CliOptionsState,
+  type ModelCapabilities,
 } from './bot-defaults.js';
 import { lookupCliSelection } from '../../setup/cli-selection.js';
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
@@ -1082,11 +1084,25 @@ export function ExecFields(props: {
 }) {
   const tr = useT();
   const { draft, cliState } = props;
-  const [detected, setDetected] = useState<{ key: string; models: string[]; live: number; replace: boolean } | null>(null);
+  const [detected, setDetected] = useState<{
+    key: string;
+    models: string[];
+    modelCapabilities?: ModelCapabilities[];
+    live: number;
+    replace: boolean;
+  } | null>(null);
   useEffect(() => {
     let stale = false;
     void fetchDetectedModels(draft.cliId).then(result => {
-      if (!stale) setDetected({ key: draft.cliId, models: result?.models ?? [], live: result?.source === 'live' ? result.models.length : 0, replace: result?.claudePickerReplace === true });
+      if (!stale) {
+        setDetected({
+          key: draft.cliId,
+          models: result?.models ?? [],
+          modelCapabilities: result?.modelCapabilities,
+          live: result?.source === 'live' ? result.models.length : 0,
+          replace: result?.claudePickerReplace === true,
+        });
+      }
     });
     return () => { stale = true; };
   }, [draft.cliId]);
@@ -1138,6 +1154,11 @@ export function ExecFields(props: {
             key={draft.cliId}
             value={draft.model}
             options={candidates}
+            modelLabels={catalogModelLabels(
+              candidates,
+              detected?.key === draft.cliId ? detected.modelCapabilities : undefined,
+              draft.cliId,
+            )}
             disabled={props.disabled || (option?.gateway === 'ttadk' && option.acceptsModel === false)}
             busy={detected?.key !== draft.cliId}
             dataInput="agentExecModel"

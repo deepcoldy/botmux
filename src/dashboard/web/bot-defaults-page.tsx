@@ -3580,6 +3580,7 @@ export function QuotaFallbackChainSection(props: { bot: BotDefaultsRow; cliState
                 value={step.model}
                 onChange={model => updateStep(index, { model })}
                 options={modelOptions(step.cliId)}
+                modelLabels={catalogModelLabels(modelOptions(step.cliId), undefined, step.cliId)}
                 disabled={busy || !enabled || !step.cliId}
                 dataInput={`quotaFallbackChainModel${index}`}
                 ariaLabel={`${index + 1}. ${tr('botDefaults.quotaFallbackChainStepModel')}`}
@@ -4868,7 +4869,7 @@ export function BotAgentSection(props: {
     : mergeModelCandidates(suggestions, detectedModels?.models ?? null);
   const catalogCapabilities = detectedModels?.modelCapabilities
     ?.filter(entry => modelCandidates.includes(entry.slug));
-  const modelLabels = catalogModelLabels(modelCandidates, catalogCapabilities);
+  const modelLabels = catalogModelLabels(modelCandidates, catalogCapabilities, cliKey);
   const detectedLiveCount = (!customLauncherMode || launcherCatalogReady) && detectedModels?.source === 'live' ? detectedModels.models.length : 0;
   const modelName = model.trim().toLowerCase();
   const modelCapabilities = detectedModels?.modelCapabilities
@@ -6065,6 +6066,7 @@ export function BotAgentSection(props: {
                     }
                   }}
                   options={modelCandidates}
+                  modelLabels={modelLabels}
                   disabled={agentBusy}
                   busy={detectingModels}
                   dataInput="nativeSubagentModel"
