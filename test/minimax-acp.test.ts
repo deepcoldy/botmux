@@ -256,11 +256,18 @@ describe('mcode ACP wire client', () => {
     ['custom_provider:test/model#none-thinking', 'custom_provider:test/model#none-thinking'],
     ['custom_provider:test/single', 'custom_provider:test/single'],
     ['custom_provider:test/single#thinking', 'custom_provider:test/single'],
+    ['custom_provider:test/quiet#none-thinking', 'custom_provider:test/quiet'],
   ])('sets %s using the advertised ACP value %s', async (model, expected) => {
     const f = fixture(); f.options.env.MCODE_ACP_SCENARIO = 'canonical-models';
     const result = await runMinimaxAcp({ ...f.options, model, effort: 'high' }, bounded());
     expect(result.content).toBe('answer:hello');
     expect(f.calls().find(c => c.message?.params?.configId === 'model').message.params.value).toBe(expected);
+  });
+  it('maps a legacy empty variant segment to the requested none-thinking variant', async () => {
+    const f = fixture();
+    await runMinimaxAcp({ ...f.options, model: 'custom_provider:test/quiet#none-thinking' }, bounded());
+    expect(f.calls().find(c => c.message?.params?.configId === 'model').message.params.value)
+      .toBe('m:custom_provider%3Atest:quiet:v:');
   });
   it('retains the current ACP variant when no variant was requested', async () => {
     const f = fixture(); f.options.env.MCODE_ACP_SCENARIO = 'canonical-models-current-variant';

@@ -7,7 +7,7 @@ const send = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...v
 const scenario = process.env.MCODE_ACP_SCENARIO;
 const control = { configOptions: [
   { id: 'permissionMode', currentValue: 'auto', options: [{ value: 'auto' }, { value: 'bypassPermissions' }] },
-  { id: 'model', currentValue: 'm:minimax:fixture:v:thinking', options: [{ value: 'm:minimax:fixture:v:thinking' }, { value: 'm:custom_provider%3Atest:model:v:thinking' }, { value: 'm:custom_provider%3Atest:model:v:fast%20mode' }] },
+  { id: 'model', currentValue: 'm:minimax:fixture:v:thinking', options: [{ value: 'm:minimax:fixture:v:thinking' }, { value: 'm:custom_provider%3Atest:model:v:thinking' }, { value: 'm:custom_provider%3Atest:model:v:fast%20mode' }, { value: 'm:custom_provider%3Atest:quiet:v:' }] },
   { id: 'thinkingEffort', currentValue: 'medium', options: ['low', 'medium', 'high'].map(value => ({ value })) },
 ] };
 if (scenario?.startsWith('canonical-models')) {
@@ -19,6 +19,7 @@ if (scenario?.startsWith('canonical-models')) {
     { value: 'custom_provider:test/model#none-thinking' },
     { value: 'custom_provider:test/model#thinking' },
     { value: 'custom_provider:test/single', _meta: { 'minimax-code/model': { variant: 'thinking' } } },
+    { value: 'custom_provider:test/quiet', _meta: { 'minimax-code/model': { variant: '' } } },
   ];
 }
 let sessionId;
