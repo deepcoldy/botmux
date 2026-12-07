@@ -389,11 +389,14 @@ describe('TraeX model catalog single-flight, deferred retry, and reconciliation'
     const preflight = loadWorkerFunction<any>('preflightTraexAutoModelBeforeSpawn', scope);
     await preflight(cfg, { spawnGeneration: 1, willReattachPersistent: false });
     expect(read).toHaveBeenCalledOnce();
+    expect(scope.send).not.toHaveBeenCalled();
+    expect(scope.log).toHaveBeenCalledWith(expect.stringContaining('retrying in background'));
     await vi.advanceTimersByTimeAsync(30_000);
     expect(read).toHaveBeenCalledTimes(2);
     scope.backend = {};
     await vi.advanceTimersByTimeAsync(90_000);
     expect(read).toHaveBeenCalledTimes(2);
+    expect(scope.send).not.toHaveBeenCalled();
     expect(scope.traexCatalogRetryPending).toBeUndefined();
   });
 
