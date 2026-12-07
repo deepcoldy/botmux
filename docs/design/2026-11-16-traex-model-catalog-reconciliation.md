@@ -15,7 +15,8 @@
 - 受支持的 Auto 新启动、冷恢复在启动真实 CLI 前校验将要启动的模型；未启用 `preflightLoadCheck` 时按 `catalog` 用途复用 Daemon 侧共享缓存（5 分钟新鲜命中、5–30 分钟命中旧快照并立即放行同时后台单飞刷新），仅冷启动无缓存时同步等待一次。
 - 启用 `preflightLoadCheck`、排队达到持续排队阈值准备换模以及 3004/访问受限恢复时，按 `load` 用途读取（15 秒短窗口新鲜复用 + 跨会话同飞合并）。
 - 短暂排队、逐帧终端刷新、忙碌回合追加消息不额外触发查询。
-- 同一 Bot 相同配置、环境、已认证 session owner 与 CLI 可执行文件指纹下，跨会话并发查询在 Daemon 侧合并为一次只读 `app-server` 读取；owner 在全部可配置 env 合并后由宿主注入，ownerless 会话明确删除继承标记。Worker 内 `catalog` 与 `load` 不共享单飞结果，避免负载读取复用旧目录快照；live-worker restart 实际派发的 env/envUnset/envFingerprint 与 cwd 同步镜像到 Daemon 会话快照。单个会话超时或取消不影响其他等待会话，所有等待方退出且无后台刷新时立即中止底层 helper。仅缓存完整非空快照，失败、超时、中止及被取代 flight 的迟到结果绝不覆盖已有成功快照；旧宿主或无宿主支持时 Worker 自动回退本地直读。
+- 同一 Bot 相同配置、环境、已认证 session owner、protected redaction 集合、规范化 cwd 与实际 CLI 可执行文件指纹下，跨会话并发查询在 Daemon 侧合并为一次只读 `app-server` 读取；owner 在全部可配置 env 合并后由宿主注入，ownerless 会话明确删除继承标记。Worker 经私有 IPC 携带 runtime gate 后的 `cliAdapter.resolvedBin`（宿主只接受绝对路径；旧 Worker 缺省时才回退配置解析），不再把 live 配置路径误当实际运行版本。live-worker restart 实际派发的 env/envUnset/envFingerprint 与 cwd 同步镜像到 Daemon 会话快照。
+- Worker 内 `catalog` 与 `load` 不共享单飞结果，避免负载读取复用旧目录快照。宿主把本次完整读取上下文作为 `readContextKey` 回显；后续 prune 必须携带该 key 和实际二进制，宿主重新计算并比对，任一上下文变化均拒绝旧目录写回。单个会话超时或取消不影响其他等待会话，所有等待方退出且无后台刷新时立即中止底层 helper。仅缓存完整非空快照，失败、超时、中止及被取代 flight 的迟到结果绝不覆盖已有成功快照；旧宿主或无宿主支持时 Worker 自动回退本地直读。
 
 ## 通知
 
@@ -41,4 +42,4 @@
 - 单飞查询、30 秒间隔与三次总上限、人工取消及配置世代失效。
 - 通知去重、查询失败保留配置、模型重新出现后不自动加回。
 - 永久配置写回只修改目标 Bot 和已确认缺失条目；并发人工修改不得被旧目录结果覆盖，stale 快照不得触发写回。
-- 不同 owner、环境指纹和 restart 前后 cwd 的宿主读取保持隔离；被取代 flight 不得倒写较新缓存。
+- 不同 owner、环境指纹、protected redaction、规范化 cwd、实际 executable 的宿主读取保持隔离；restart 后旧 readContextKey 不得写回，被取代 flight 不得倒写较新缓存。

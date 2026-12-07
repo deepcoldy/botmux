@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import {
   TraexModelLoadCache,
   TRAEX_MODEL_CATALOG_FRESH_TTL_MS,
@@ -27,6 +27,7 @@ import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-f
 import { loadWorkerPoolClosure, loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 import { applyRespawnConfigPatch } from '../src/core/respawn-config-patch.js';
 import { applySessionOwnerEnv } from '../src/utils/child-env.js';
+import { protectedMcpRedactedEnvKeys } from '../src/core/protected-mcp-capabilities.js';
 import {
   __testOnly_resetRestartCoordinator,
   requestSessionRestart,
@@ -379,13 +380,16 @@ describe('Worker <-> Host TraeX model load cache IPC boundary', () => {
     botEnv?: Record<string, string>;
     ownerOpenId?: string;
     daemonEnv?: NodeJS.ProcessEnv;
+    cliPathOverride?: string;
+    workingDir?: string;
+    protectedRedactEnv?: string[];
   }) {
     const botAppId = options.botAppId ?? 'cli_cache_test';
     const botCfg: Record<string, any> = {
       larkAppId: botAppId,
       larkAppSecret: 'synthetic',
       cliId: options.cliId ?? 'traex',
-      cliPathOverride: '/synthetic/traex',
+      cliPathOverride: options.cliPathOverride ?? '/synthetic/traex',
       env: options.botEnv,
     };
     const worker: any = { connected: true, send: vi.fn() };
@@ -393,16 +397,17 @@ describe('Worker <-> Host TraeX model load cache IPC boundary', () => {
       larkAppId: botAppId,
       chatId: 'oc_cache',
       rootMessageId: `om_${options.sessionId}`,
-      workingDir: '/synthetic/work',
+      workingDir: options.workingDir ?? '/synthetic/work',
       worker,
       workerGeneration: 1,
       initConfig: {
         cliId: options.cliId ?? 'traex',
-        cliPathOverride: '/synthetic/traex',
-        workingDir: '/synthetic/work',
+        cliPathOverride: options.cliPathOverride ?? '/synthetic/traex',
+        workingDir: options.workingDir ?? '/synthetic/work',
         env: options.botEnv,
         envFingerprint: options.envFingerprint ?? 'fp-1',
         ownerOpenId: options.ownerOpenId,
+        protectedMcpPolicy: options.protectedRedactEnv ? { redactEnv: options.protectedRedactEnv } : undefined,
         adoptMode: options.adoptMode,
         wrapperCli: options.wrapperCli,
         traexModelLoadCache: true as const,
@@ -415,6 +420,9 @@ describe('Worker <-> Host TraeX model load cache IPC boundary', () => {
         workerGeneration: 1,
       },
     };
+    const pruneSpy = vi.fn(async (input: any) => ({
+      status: input.isCurrent() ? 'unchanged' : 'superseded', removedModels: [] as string[],
+    }));
     const scope: Record<string, any> = {
       ds, worker, workerGeneration: 1, botCfg, t: `cache:${options.sessionId}`,
       handlerSession: ds.session, handlerAnchor: sessionAnchorId(ds), handlerLarkAppId: ds.larkAppId,
@@ -429,7 +437,11 @@ describe('Worker <-> Host TraeX model load cache IPC boundary', () => {
       TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS,
       TRAEX_AUTO_MODEL_MIN_PREFLIGHT_TIMEOUT_MS,
       TRAEX_AUTO_MODEL_MAX_PREFLIGHT_TIMEOUT_MS,
-      createCliAdapterSync: (_id: string, override?: string) => ({ resolvedBin: override ?? '/synthetic/traex' }),
+      createCliAdapterSync: (_id: string, override?: string) => ({ resolvedBin: override ?? options.cliPathOverride ?? '/synthetic/traex' }),
+      isAbsolute,
+      resolve,
+      protectedMcpRedactedEnvKeys,
+      pruneSavedTraexModelPool: pruneSpy,
       buildSessionChildEnv,
       botInjectedEnv,
       applySessionOwnerEnv,
@@ -440,9 +452,10 @@ describe('Worker <-> Host TraeX model load cache IPC boundary', () => {
     };
     scope.sessionCliId = loadWorkerPoolFunction('sessionCliId', scope);
     scope.ownsWorkerSession = loadWorkerPoolClosure('ownsWorkerSession', scope);
+    scope.traexModelReadContext = loadWorkerPoolClosure('traexModelReadContext', scope);
     scope.handleLegacyWorkerMessage = loadWorkerPoolClosure('handleLegacyWorkerMessage', scope);
     const handle = loadWorkerPoolClosure<(msg: any) => Promise<void>>('handleWorkerMessage', scope);
-    return { ds, worker, scope, handle };
+    return { ds, worker, scope, handle, pruneSpy };
   }
 
   function makeWorkerSide(host: ReturnType<typeof hostEndpoint>, preflightLoadCheck: boolean) {
@@ -592,6 +605,10 @@ describe('Worker <-> Host TraeX model load cache IPC boundary', () => {
     const freshWorker = makeWorkerSide(freshHost, false);
     await expect(freshWorker.run()).rejects.toThrow();
     expect(freshWorker.sentToHost.some(msg => msg.type === 'traex_model_pool_prune')).toBe(true);
+    const prune = freshWorker.sentToHost.find(msg => msg.type === 'traex_model_pool_prune');
+    expect(prune).toMatchObject({
+      expectedReadContextKey: expect.any(String), readCliBin: '/synthetic/traex',
+    });
   });
 
   it('rejects ineligible workers, clamps timeout, and propagates worker generation abort to host', async () => {
@@ -745,6 +762,81 @@ describe('Worker <-> Host TraeX model load cache IPC boundary', () => {
     expect(ownerlessEnv?.__OWNER_OPEN_ID).toBeUndefined();
   });
 
+  it('uses the gate-selected executable rather than re-resolving the configured install', async () => {
+    const reader = vi.fn(async ({ cliBin }: { cliBin: string }) => (
+      makeSnapshot(cliBin === '/runtime/lease-snapshot-v1' ? 80 : 10)
+    ));
+    const cache = new TraexModelLoadCache({ reader });
+    caches.push(cache);
+    const host = hostEndpoint({ cache, sessionId: 'gated-bin', cliPathOverride: '/configured/current' });
+    const worker = makeWorkerSide(host, false);
+    worker.scope.cliAdapter.resolvedBin = '/runtime/lease-snapshot-v1';
+
+    await worker.run();
+
+    expect(worker.sentToHost[0]).toMatchObject({
+      type: 'traex_model_load_read', cliBin: '/runtime/lease-snapshot-v1',
+    });
+    expect(reader).toHaveBeenCalledWith(expect.objectContaining({ cliBin: '/runtime/lease-snapshot-v1' }));
+    expect(host.worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'traex_model_load_result', source: 'live',
+      snapshot: expect.objectContaining({ loads: expect.arrayContaining([['gpt-6.1-sol', 80]]) }),
+    }));
+  });
+
+  it('isolates shared cache entries by protected redaction and normalized cwd', async () => {
+    const reader = vi.fn(async ({ env, cwd }: { env?: NodeJS.ProcessEnv; cwd?: string }) => {
+      if (cwd === '/synthetic/work-b') return makeSnapshot(90);
+      return makeSnapshot(env?.TRAEX_PROFILE ? 10 : 80);
+    });
+    const cache = new TraexModelLoadCache({ reader });
+    caches.push(cache);
+    const common = {
+      cache, envFingerprint: 'fp-shared', botEnv: { TRAEX_PROFILE: 'account-a' },
+    } as const;
+    const unredacted = hostEndpoint({ ...common, sessionId: 'redaction-a' });
+    const redacted = hostEndpoint({
+      ...common, sessionId: 'redaction-b', protectedRedactEnv: ['TRAEX_PROFILE'],
+    });
+    const otherCwd = hostEndpoint({
+      ...common, sessionId: 'cwd-b', workingDir: '/synthetic/other/../work-b',
+    });
+
+    await unredacted.handle({ type: 'traex_model_load_read', requestId: 'redaction-a-read', purpose: 'catalog', timeoutMs: 20_000 });
+    await redacted.handle({ type: 'traex_model_load_read', requestId: 'redaction-b-read', purpose: 'catalog', timeoutMs: 20_000 });
+    await otherCwd.handle({ type: 'traex_model_load_read', requestId: 'cwd-b-read', purpose: 'catalog', timeoutMs: 20_000 });
+
+    await vi.waitFor(() => expect(otherCwd.worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'traex_model_load_result', requestId: 'cwd-b-read', source: 'live',
+      snapshot: expect.objectContaining({ loads: expect.arrayContaining([['gpt-6.1-sol', 90]]) }),
+    })));
+    expect(reader).toHaveBeenCalledTimes(3);
+    expect(reader.mock.calls.map(([input]) => [input.env?.TRAEX_PROFILE, input.cwd])).toEqual([
+      ['account-a', '/synthetic/work'],
+      [undefined, '/synthetic/work'],
+      ['account-a', '/synthetic/work-b'],
+    ]);
+  });
+
+  it('contains IPC reply failures without an unhandled rejection or a second send', async () => {
+    const cache = new TraexModelLoadCache({ reader: async () => makeSnapshot(10) });
+    caches.push(cache);
+    const host = hostEndpoint({ cache, sessionId: 'closed-reply' });
+    host.worker.send.mockImplementation(() => { throw new Error('ERR_IPC_CHANNEL_CLOSED'); });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (error: unknown) => { unhandled.push(error); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      await host.handle({ type: 'traex_model_load_read', requestId: 'closed-reply-read', purpose: 'catalog', timeoutMs: 20_000 });
+      await new Promise(resolve => setImmediate(resolve));
+      await new Promise(resolve => setImmediate(resolve));
+      expect(host.worker.send).toHaveBeenCalledOnce();
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
   it('reads with the environment and fingerprint carried by a live-worker restart', async () => {
     const reader = vi.fn(async ({ env }: { env?: NodeJS.ProcessEnv }) => (
       makeSnapshot(env?.TRAEX_PROFILE === 'new-account' ? 80 : 10)
@@ -756,6 +848,16 @@ describe('Worker <-> Host TraeX model load cache IPC boundary', () => {
       cache, sessionId: 'restart-env', envFingerprint: 'fp-old',
       botEnv: { TRAEX_PROFILE: 'old-account' },
     });
+    await host.handle({
+      type: 'traex_model_load_read', requestId: 'before-restart', purpose: 'catalog', timeoutMs: 20_000,
+    });
+    await vi.waitFor(() => expect(host.worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'traex_model_load_result', requestId: 'before-restart', source: 'live',
+    })));
+    const oldReadContextKey = host.worker.send.mock.calls
+      .map(([message]) => message)
+      .find(message => message.requestId === 'before-restart')?.readContextKey;
+    expect(typeof oldReadContextKey).toBe('string');
     const traexAutoModel = { enabled: true as const, models: ['gpt-6.1-sol'] };
     Object.assign(host.scope.botCfg, {
       model: 'auto', traexAutoModel, env: { TRAEX_PROFILE: 'new-account' }, envUnset: ['OLD_ENDPOINT'],
@@ -785,10 +887,24 @@ describe('Worker <-> Host TraeX model load cache IPC boundary', () => {
       snapshot: expect.objectContaining({ loads: expect.arrayContaining([['gpt-6.1-sol', 80]]) }),
     })));
 
-    const hostRead = readSpy.mock.calls[0]?.[0];
+    const hostRead = readSpy.mock.calls.at(-1)?.[0];
     expect(hostRead?.env?.TRAEX_PROFILE).toBe('new-account');
     expect(hostRead?.env?.OLD_ENDPOINT).toBeUndefined();
     expect(hostRead?.cwd).toBe('/synthetic/new-work');
-    expect(hostRead?.cacheKey.split('\0').slice(-2)).toEqual([workerInit.envFingerprint, '']);
+    const keyParts = hostRead?.cacheKey.split('\0');
+    expect(keyParts?.[2]).toBe(workerInit.envFingerprint);
+    expect(keyParts?.[3]).toBe('');
+    expect(keyParts?.at(-1)).toBe('/synthetic/new-work');
+    expect(host.worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      requestId: 'after-restart', readContextKey: hostRead?.cacheKey,
+    }));
+
+    await host.handle({
+      type: 'traex_model_pool_prune', requestId: 'stale-context-prune',
+      expectedPolicyKey: 'policy', availableModels: ['gpt-6.1-sol'],
+      expectedReadContextKey: oldReadContextKey, readCliBin: '/synthetic/traex',
+    });
+    expect(host.pruneSpy).toHaveBeenCalledOnce();
+    await expect(host.pruneSpy.mock.results[0]!.value).resolves.toMatchObject({ status: 'superseded' });
   });
 });

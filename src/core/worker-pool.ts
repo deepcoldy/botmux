@@ -184,7 +184,7 @@ import { sandboxBoolValue, normalizeScratchStorage, frozenSessionSandboxMode, se
  * Extracted from daemon.ts for modularity.
  */
 import { execSync, type ChildProcess } from 'node:child_process';
-import { join, dirname, basename, resolve } from 'node:path';
+import { join, dirname, basename, resolve, isAbsolute } from 'node:path';
 import { homedir } from 'node:os';
 import { installCursorUsageHook } from '../services/cursor-usage-hook.js';
 import { statSync, lstatSync, readFileSync, readdirSync, mkdirSync, existsSync, realpathSync, unlinkSync } from 'node:fs';
@@ -305,6 +305,7 @@ import {
   PROTECTED_MCP_SECRET_FD_ENV,
   prepareProtectedMcpWorkerProvisioning,
   protectedMcpCurrentRedactedEnvKeys,
+  protectedMcpRedactedEnvKeys,
   protectedMcpContainmentConfigured,
   serveProtectedMcpSecrets,
 } from './protected-mcp-capabilities.js';
@@ -30659,6 +30660,67 @@ function setupWorkerHandlers(
   };
   if (journal) universalOutputProcessors.set(outputProcessorKey(ds), { worker, run: runOutput });
 
+  const traexModelReadContext = (requestedCliBin?: string): {
+    cliBin: string;
+    cwd?: string;
+    cacheKey: string;
+    env: NodeJS.ProcessEnv;
+  } => {
+    const initCfg = ds.initConfig;
+    const liveBotCfg = (() => {
+      try { return getBot(ds.larkAppId).config; } catch { return botCfg; }
+    })();
+    let cliBin: string;
+    if (requestedCliBin !== undefined) {
+      // The adapter path arrives on the private parent<->Worker IPC channel,
+      // which the CLI itself cannot write. It may name the gate's verified
+      // snapshot rather than the mutable configured entry. Keep the absolute
+      // path boundary; session/worker eligibility is enforced by the caller.
+      if (!isAbsolute(requestedCliBin) || requestedCliBin.includes('\0')) {
+        throw new Error('TraeX model reader requires an absolute executable path');
+      }
+      cliBin = requestedCliBin;
+    } else {
+      // Compatibility with an older Worker that predates the path carrier.
+      cliBin = createCliAdapterSync(
+        'traex',
+        initCfg?.cliRuntime?.executable
+          ?? initCfg?.cliPathOverride
+          ?? liveBotCfg.cliRuntime?.executable
+          ?? liveBotCfg.cliPathOverride,
+      ).resolvedBin;
+    }
+    const rawCwd = initCfg?.workingDir ?? ds.workingDir;
+    const cwd = rawCwd ? resolve(rawCwd) : undefined;
+    const redactedEnvKeys = protectedMcpRedactedEnvKeys(initCfg?.protectedMcpPolicy).sort();
+    const cacheKey = [
+      traexCatalogConfigKey(liveBotCfg),
+      traexExecutableFingerprint(cliBin),
+      initCfg?.envFingerprint ?? '',
+      initCfg?.ownerOpenId ?? '',
+      JSON.stringify(redactedEnvKeys),
+      cwd ?? '',
+    ].join('\0');
+    const env: NodeJS.ProcessEnv = {
+      ...buildSessionChildEnv(
+        process.env,
+        initCfg?.envPolicy ?? liveBotCfg.envPolicy,
+        initCfg?.envUnset,
+        initCfg?.protectedMcpPolicy,
+      ),
+      ...botInjectedEnv(
+        initCfg?.env,
+        initCfg?.envPolicy ?? liveBotCfg.envPolicy,
+        initCfg?.protectedMcpPolicy,
+      ),
+    };
+    // Match the previous worker-local helper boundary: the authenticated
+    // session owner is host authority, applied only after configurable env
+    // merges, and ownerless sessions must clear both inherited spellings.
+    applySessionOwnerEnv(env, initCfg?.ownerOpenId);
+    return { cliBin, cwd, cacheKey, env };
+  };
+
   const handleLegacyWorkerMessage = async (msg: WorkerToDaemon): Promise<void> => {
     // Every IPC message is scoped to the child generation that emitted it.
     // A replaced worker can drain queued messages after the new child has been
@@ -30706,10 +30768,20 @@ function setupWorkerHandlers(
             && matching.every(execution => !execution.cancelRequested && !execution.terminal
               && !['succeeded', 'failed', 'cancelled'].includes(execution.phase));
         };
+        const readContextCurrent = () => {
+          if (!msg.expectedReadContextKey) return true;
+          if (!msg.readCliBin) return false;
+          try {
+            return traexModelReadContext(msg.readCliBin).cacheKey === msg.expectedReadContextKey;
+          } catch {
+            return false;
+          }
+        };
         const current = () => ownsWorkerSession()
           && ds.workerGeneration === workerGeneration && effectiveCliId === 'traex'
           && !ds.initConfig?.adoptMode && !ds.initConfig?.wrapperCli
           && !ds.initConfig?.existingAppServerEndpoint && !isRemoteBackendSession(ds)
+          && readContextCurrent()
           && (!msg.turnId || executionCurrent());
         let result: import('../services/traex-model-pool-prune.js').TraexModelPoolPruneResult;
         try {
@@ -30752,6 +30824,18 @@ function setupWorkerHandlers(
         break;
       }
       case 'traex_model_load_read': {
+        const reply = (
+          result: Omit<Extract<DaemonToWorker, { type: 'traex_model_load_result' }>, 'type' | 'requestId'>,
+        ): void => {
+          if (!worker.connected) return;
+          try {
+            worker.send({ type: 'traex_model_load_result', requestId: msg.requestId, ...result });
+          } catch (error) {
+            // The channel may close after the connected check. A failed success
+            // reply must not cascade into another unprotected send/rejection.
+            logger.info(`[${t}] TraeX model load result send failed: ${String(error)}`);
+          }
+        };
         const eligible = ownsWorkerSession()
           && ds.workerGeneration === workerGeneration
           && effectiveCliId === 'traex'
@@ -30760,13 +30844,7 @@ function setupWorkerHandlers(
           && !ds.initConfig?.existingAppServerEndpoint
           && !isRemoteBackendSession(ds);
         if (!eligible) {
-          if (worker.connected) worker.send({
-            type: 'traex_model_load_result',
-            requestId: msg.requestId,
-            snapshot: null,
-            source: 'unavailable',
-            unavailableReason: 'not_eligible',
-          } satisfies DaemonToWorker);
+          reply({ snapshot: null, source: 'unavailable', unavailableReason: 'not_eligible' });
           break;
         }
         const purpose = msg.purpose === 'catalog' ? 'catalog' : 'load';
@@ -30777,48 +30855,14 @@ function setupWorkerHandlers(
           TRAEX_AUTO_MODEL_MAX_PREFLIGHT_TIMEOUT_MS,
           Math.max(TRAEX_AUTO_MODEL_MIN_PREFLIGHT_TIMEOUT_MS, rawTimeout),
         );
-        const initCfg = ds.initConfig;
-        const liveBotCfg = (() => {
-          try { return getBot(ds.larkAppId).config; } catch { return botCfg; }
-        })();
-        const liveContextKey = traexCatalogConfigKey(liveBotCfg);
-        let cliBin: string;
+        let context: ReturnType<typeof traexModelReadContext>;
         try {
-          cliBin = createCliAdapterSync(
-            'traex',
-            initCfg?.cliRuntime?.executable
-              ?? initCfg?.cliPathOverride
-              ?? liveBotCfg.cliRuntime?.executable
-              ?? liveBotCfg.cliPathOverride,
-          ).resolvedBin;
+          context = traexModelReadContext(msg.cliBin);
         } catch {
-          if (worker.connected) worker.send({
-            type: 'traex_model_load_result',
-            requestId: msg.requestId,
-            snapshot: null,
-            source: 'unavailable',
-            unavailableReason: 'adapter_unavailable',
-          } satisfies DaemonToWorker);
+          reply({ snapshot: null, source: 'unavailable', unavailableReason: 'adapter_unavailable' });
           break;
         }
-        const cacheKey = `${liveContextKey}\0${traexExecutableFingerprint(cliBin)}\0${initCfg?.envFingerprint ?? ''}\0${initCfg?.ownerOpenId ?? ''}`;
-        const env: NodeJS.ProcessEnv = {
-          ...buildSessionChildEnv(
-            process.env,
-            initCfg?.envPolicy ?? liveBotCfg.envPolicy,
-            initCfg?.envUnset,
-            initCfg?.protectedMcpPolicy,
-          ),
-          ...botInjectedEnv(
-            initCfg?.env,
-            initCfg?.envPolicy ?? liveBotCfg.envPolicy,
-            initCfg?.protectedMcpPolicy,
-          ),
-        };
-        // Match the previous worker-local helper boundary: the authenticated
-        // session owner is host authority, applied only after configurable env
-        // merges, and ownerless sessions must clear both inherited spellings.
-        applySessionOwnerEnv(env, initCfg?.ownerOpenId);
+        const { cacheKey, cliBin, cwd, env } = context;
         const ac = new AbortController();
         pendingTraexLoadReadAborts.set(msg.requestId, ac);
         void traexModelLoadCache.read({
@@ -30827,32 +30871,28 @@ function setupWorkerHandlers(
           timeoutMs,
           cliBin,
           env,
-          cwd: initCfg?.workingDir ?? ds.workingDir,
+          cwd,
           signal: ac.signal,
           onUnavailable: reason => logger.info(`[${t}] TraeX model load cache unavailable (${purpose}): ${reason}`),
         }).then(result => {
           pendingTraexLoadReadAborts.delete(msg.requestId);
           if (ac.signal.aborted) return;
-          if (!ownsWorkerSession() || ds.workerGeneration !== workerGeneration || !worker.connected) return;
-          worker.send({
-            type: 'traex_model_load_result',
-            requestId: msg.requestId,
+          if (!ownsWorkerSession() || ds.workerGeneration !== workerGeneration) return;
+          reply({
             snapshot: result.snapshot ? serializeTraexModelLoadSnapshot(result.snapshot) : null,
             source: result.source,
             ...(result.unavailableReason ? { unavailableReason: result.unavailableReason } : {}),
-          } satisfies DaemonToWorker);
+            readContextKey: cacheKey,
+          });
         }).catch(error => {
           pendingTraexLoadReadAborts.delete(msg.requestId);
           if (ac.signal.aborted) return;
           logger.warn(`[${t}] TraeX model load cache read failed: ${String(error)}`);
-          if (!ownsWorkerSession() || ds.workerGeneration !== workerGeneration || !worker.connected) return;
-          worker.send({
-            type: 'traex_model_load_result',
-            requestId: msg.requestId,
-            snapshot: null,
-            source: 'unavailable',
-            unavailableReason: 'cache_read_error',
-          } satisfies DaemonToWorker);
+          if (!ownsWorkerSession() || ds.workerGeneration !== workerGeneration) return;
+          reply({
+            snapshot: null, source: 'unavailable', unavailableReason: 'cache_read_error',
+            readContextKey: cacheKey,
+          });
         });
         break;
       }
