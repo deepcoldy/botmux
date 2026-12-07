@@ -23,6 +23,7 @@ export type TranscriptArtifacts = {
   prompt?: string;
   tools: NativeCall[];
   truncated: boolean;
+  boundaryChanged?: true;
 };
 
 export function withTraceTranscript<T>(
@@ -70,9 +71,9 @@ function unwrappedPrompt(text: string): string {
 }
 
 export function readTranscriptArtifacts(
-  path: string, kind: string, fd: number, previous: ArtifactCursor | undefined, turnId: string, dispatchText?: string,
+  kind: string, fd: number, end: ArtifactCursor, previous: ArtifactCursor | undefined, turnId: string, dispatchText?: string,
 ): TranscriptArtifacts {
-  const end = traceTranscriptEnd(path, fd);
+  const { path } = end;
   const continuing = previous?.path === path && previous.dev === end.dev && previous.ino === end.ino
     && previous.offset <= end.offset;
   const start = continuing ? previous.revisitFrom ?? previous.offset : 0;
@@ -191,6 +192,9 @@ export function readTranscriptArtifacts(
     pos += bytes;
   }
   if (skip) { cursor.offset = pos; cursor.skipLine = true; }
+  // The caller validated the boundary at the supplied EOF. If the file
+  // shrank during the scan, none of the bytes in this window can be assigned.
+  if (fstatSync(fd).size < end.offset) return { ...result, truncated: true, boundaryChanged: true };
   const available = groups.filter(group => !assigned.has(group.from));
   const byId = available.filter(group => group.prompt?.id === turnId);
   const byText = expected === undefined ? [] : available.filter(group => group.prompt?.text === expected);

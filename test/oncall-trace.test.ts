@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
-  appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync,
+  appendFileSync, closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync,
   readdirSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -17,6 +17,7 @@ import {
 } from '../src/services/oncall-trace.js';
 import { scrubTraceArtifactText, isTraceSecretKey } from '../src/services/oncall-trace-scrub.js';
 import { encodeTraceArtifact } from '../src/services/oncall-trace-artifact.js';
+import { readTranscriptArtifacts, traceTranscriptEnd } from '../src/services/oncall-trace-transcript.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { applyOncallTraceDirEnv, scrubSessionTurnMarkerEnv } from '../src/utils/child-env.js';
 import { acquireFileLockSync } from '../src/utils/file-lock.js';
@@ -780,6 +781,22 @@ describe('Oncall session trace files', () => {
     expect(artifact(path, 'inputs/om_first_while_refresh_waits.json').text).toBe('first prompt');
     expect(readEvents(path)[0]).toMatchObject({ toolFiles: [{ callId: 'first-call' }] });
     expect(readEvents(path)[0]).not.toHaveProperty('toolFilesTruncated');
+  });
+
+  it('rejects a native scan if the file shrinks after the validated EOF snapshot', () => {
+    appendTranscript([user('original transcript ' + 'x'.repeat(1500))]);
+    const fd = openSync(transcript, 'r');
+    try {
+      const checkpoint = traceTranscriptEnd(transcript, fd);
+      appendTranscript([user('previously readable turn')]);
+      const end = traceTranscriptEnd(transcript, fd);
+      truncateSync(transcript, 0);
+      appendTranscript([user('replacement history'), ...claudeTool('replacement-call', {}, 'old')]);
+
+      const artifacts = readTranscriptArtifacts('claude', fd, end, checkpoint, 'om_during_shrink');
+      expect(artifacts).toMatchObject({ boundaryChanged: true, truncated: true, tools: [] });
+      expect(artifacts).not.toHaveProperty('prompt');
+    } finally { closeSync(fd); }
   });
 
   it('P2-1: keeps the existing artifact cursor offset on refresh for the same transcript', async () => {

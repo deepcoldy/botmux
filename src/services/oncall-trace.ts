@@ -802,8 +802,13 @@ export async function recordOncallTraceTurn({
               const canRead = !baselineRequired && boundaryMatches
                 && (!gap || (!!boundary && sameArtifactFile(boundary, end) && boundary.offset <= end.offset));
               const captured = capturedInputs.get(captureKey);
-              return { end, canRead, boundaryValid: boundaryMatches, artifacts: canRead
-                ? readTranscriptArtifacts(path, kind, transcriptFd, boundary, turnId, captured?.text) : undefined };
+              const artifacts = canRead
+                ? readTranscriptArtifacts(kind, transcriptFd, end, boundary, turnId, captured?.text) : undefined;
+              const readValid = artifacts?.boundaryChanged !== true;
+              return {
+                end, canRead: canRead && readValid, boundaryValid: boundaryMatches && readValid,
+                artifacts: readValid ? artifacts : undefined,
+              };
             }));
           const projection = redacted || alreadyRecorded && gap ? undefined : traceAttempt('read conversation delta', () =>
             buildSafeInsightConversation(query, {
