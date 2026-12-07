@@ -1057,6 +1057,21 @@ describe('TmuxPipeBackend input addressing', () => {
     expect(pasteArgs).toContain('-p');
   });
 
+  it('sendBracketedPaste wraps payload in explicit ESC[200~ / ESC[201~ without pressing Enter', () => {
+    const be = new TmuxPipeBackend('0:5.0');
+    be.spawn('', [], spawnOpts());
+    mockedExecFileSync.mockClear();
+    expect(be.sendBracketedPaste('@Claude\n\nline two')).toBe(true);
+    const calls = getExecFileCalls();
+    expect(calls).toHaveLength(2);
+    expect((calls[0][2] as any).input).toBe('@Claude\n\nline two');
+    expect(pasteBufferArgv(calls[1][1] as string[])).toContain('-r');
+    expect(pasteBufferArgv(calls[1][1] as string[])).not.toContain('-p');
+    expect(calls[1][1]).toContain('\x1b[200~');
+    expect((calls[1][1] as string[]).slice(-7)).toEqual([';', 'send-keys', '-t', '0:5.0', '-l', '--', '\x1b[201~']);
+    expect(calls.some(call => (call[1] as string[]).includes('\r'))).toBe(false);
+  });
+
   it('submits the framed Codex paste in one tmux batch and Enter as the next tmux call', () => {
     const be = new TmuxPipeBackend('0:5.0');
     be.spawn('', [], spawnOpts());
