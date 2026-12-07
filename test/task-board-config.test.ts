@@ -82,7 +82,8 @@ describe('default guide consumes the dispatch entry config', () => {
         'botmux bots list --chat-id oc_dispatch',
         '--top-level',
         '--into <om_…>',
-        'botmux quoted <om_…>',
+        'botmux topic show <om_…> --format json',
+        'open_thread_id',
         '--key thread:<omt_…>',
         '--link thread=oc_dispatch/<omt_…>',
       ];

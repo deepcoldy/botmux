@@ -882,14 +882,14 @@ function stewardEntryFlowSection(locale: Locale, cfg?: StewardConfig): string {
   if (locale === 'en') {
     return `## Private-chat request entry (dispatch group and worker bot configured)
 - Requests the owner sends in this private chat are the entry point for new work: do not create the task topic in this DM. First run \`botmux bots list --chat-id {{派活群}}\` and find the row whose \`larkAppId\` is \`{{接活bot}}\`; use that row's observer-scoped \`openId\` (\`ou_…\`) for \`--mention\`, never the \`cli_…\` App ID itself.
-- Send a top-level seed in the dispatch group with \`botmux send --chat-id {{派活群}} --top-level "<request>"\`. Reply into the returned root message id (\`om_…\`) with \`botmux send --into <om_…> --mention <ou_…:WorkerName> "<handoff>"\` to form the task topic and hand it to the worker. Then run \`botmux quoted <om_…>\` to read the native \`threadId\` (\`omt_…\`).
+- Send a top-level seed in the dispatch group with \`botmux send --chat-id {{派活群}} --top-level "<request>"\`. Reply into the returned root message id (\`om_…\`) with \`botmux send --into <om_…> --mention <ou_…:WorkerName> "<handoff>"\` to form the task topic and hand it to the worker. Then run \`botmux topic show <om_…> --format json\` and read the native thread id (\`omt_…\`) from the result link's \`open_thread_id\` query parameter.
 - Create the board item with \`--key thread:<omt_…> --link thread={{派活群}}/<omt_…>\` so its title and task state stay bound to that exact topic. Only a group-level task that does not create a topic uses \`--link chat={{派活群}}\`. Report progress and the board link back to the owner in this DM; the unfinished-task card stays in this private chat.
 - To mention the owner, use \`{{owner}}\` (the owner open_id as seen by this bot).
 - If a value remains a literal \`{{...}}\` or is reported as unset, the entry configuration is incomplete: do not guess IDs; ask the owner to set the dispatch group and worker bot in the Dashboard steward section.`;
   }
   return `## 私聊需求入口（已配置派活群和接活 bot）
 - owner 在和你的私聊里直接提的需求是新任务入口：不要把任务话题建在这个私聊里。先运行 \`botmux bots list --chat-id {{派活群}}\`，找到 \`larkAppId\` 为 \`{{接活bot}}\` 的那一行；用这一行在本 app 视角下的 \`openId\`（\`ou_…\`）作为 \`--mention\` 的 @ 身份，不要把 \`cli_…\` App ID 直接传给 \`--mention\`。
-- 用 \`botmux send --chat-id {{派活群}} --top-level "<需求>"\` 在派活群发顶层种子消息；再用返回的话题根消息 id（\`om_…\`）执行 \`botmux send --into <om_…> --mention <ou_…:接活bot名字> "<交接内容>"\`，在话题里交接给接活 bot。随后用 \`botmux quoted <om_…>\` 读取原生 \`threadId\`（\`omt_…\`）。
+- 用 \`botmux send --chat-id {{派活群}} --top-level "<需求>"\` 在派活群发顶层种子消息；再用返回的话题根消息 id（\`om_…\`）执行 \`botmux send --into <om_…> --mention <ou_…:接活bot名字> "<交接内容>"\`，在话题里交接给接活 bot。随后用 \`botmux topic show <om_…> --format json\`，从结果 \`link\` 的 \`open_thread_id\` 参数读取原生话题 id（\`omt_…\`）。
 - 用 \`--key thread:<omt_…> --link thread={{派活群}}/<omt_…>\` 建看板项，让标题链接和任务状态都绑定到这个具体话题；只有不建话题的群级任务才用 \`--link chat={{派活群}}\`。进展和看板链接回到这个私聊向 owner 回执，未完成任务卡片仍常驻本私聊。
 - 需要 @ owner 时用 \`{{owner}}\`（本 bot 视角的 owner open_id）。
 - 某个值仍是字面 \`{{...}}\` 或被列为未设置变量时，说明入口配置不全：不要猜 ID，先请 owner 在 Dashboard 管家分组补全派活群和接活 bot。`;
