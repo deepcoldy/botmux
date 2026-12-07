@@ -1,18 +1,21 @@
-// 平台绑定状态：存在 ~/.botmux/platform.json，记录这台机器绑到了哪个平台。
+// 平台绑定状态：存在 ~/.botmux/platform.json。
+// v1 是单平台对象；v2 同时保存多平台列表与主平台镜像，旧版本仍能读顶层字段。
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import {
   readSecureHostFileSync,
   unlinkSecureHostFileSync,
   UnsafeHostAuthorityFileError,
+  withSecureHostParentSync,
   writeSecureHostFileSync,
+  type SecureHostParentHandle,
 } from './secure-host-file.js';
 import { clearPlatformClientDefaults, clearPlatformClientDefaultsForRebind } from './client-defaults.js';
 
 export interface PlatformBinding {
   /** 平台对外地址 */
   platformUrl: string;
-  /** 本机稳定标识（重绑保持不变） */
+  /** 本机稳定标识（在同一平台内重绑保持不变） */
   machineId: string;
   /** 隧道凭证（自包含签名，平台验签） */
   machineToken: string;
@@ -20,9 +23,7 @@ export interface PlatformBinding {
   name?: string;
   /** 本机所属的平台团队（成员关系下沉到部署本地，平台零存储靠各机上报重组） */
   teams?: PlatformTeam[];
-  /** @deprecated 遗留字段：仅为兼容旧 platform.json 而保留解析，运行期已不再读取。
-   *  隧道与所有平台连接现在都不传 family，交给 Node happy-eyeballs 自动选族；
-   *  bind 也不再把兜底成功的协议族落盘。 */
+  /** @deprecated 遗留字段：仅为兼容旧 platform.json 而保留解析，运行期已不再读取。 */
   ipFamily?: 4 | 6;
 }
 
@@ -31,163 +32,427 @@ export interface PlatformTeam {
   teamName: string;
 }
 
-export const PLATFORM_BINDING_PATH = join(homedir(), '.botmux', 'platform.json');
+interface PlatformBindingState {
+  /** Monotonic local mutation marker used to reject late device-auth completions. */
+  revision: number;
+  primary: string | null;
+  bindings: PlatformBinding[];
+}
 
-export function readPlatformBinding(): PlatformBinding | null {
+type NonThenable<T> = T extends PromiseLike<unknown> ? never : T;
+
+export const PLATFORM_BINDING_PATH = join(homedir(), '.botmux', 'platform.json');
+/** Survives deletion of the last binding, cancelling late device-auth approvals. */
+export const PLATFORM_BINDING_REVISION_PATH = join(homedir(), '.botmux', 'platform-binding-revision');
+
+function isLocalHttpHostname(hostname: string): boolean {
+  const normalized = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  return normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '::1';
+}
+
+/** 规范化平台根地址；非本机 HTTP、凭证、子路径、query 与 hash 一律拒绝。 */
+export function normalizePlatformUrl(input: string): string {
+  const raw = input.trim();
+  if (!raw) throw new Error('平台地址不能为空');
+  let url: URL;
   try {
-    const raw = readSecureHostFileSync(PLATFORM_BINDING_PATH);
-    if (raw === null) return null;
-    const obj = JSON.parse(raw);
-    if (obj && typeof obj.platformUrl === 'string' && typeof obj.machineToken === 'string' && typeof obj.machineId === 'string') {
-      return obj as PlatformBinding;
-    }
+    url = new URL(raw);
+  } catch {
+    throw new Error('平台地址不是合法 URL');
+  }
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLocalHttpHostname(url.hostname))) {
+    throw new Error('平台地址必须使用 https://（仅本机测试可使用 http://localhost、127.0.0.1 或 [::1]）');
+  }
+  if (!url.hostname || url.username || url.password) throw new Error('平台地址不能包含用户名或密码');
+  if (url.pathname !== '/' || url.search || url.hash) {
+    throw new Error('平台地址只能是根地址，不能包含路径、查询参数或片段');
+  }
+  return url.origin;
+}
+
+function normalizeTeams(raw: unknown): PlatformTeam[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.flatMap((entry): PlatformTeam[] => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return [];
+    const team = entry as Record<string, unknown>;
+    return typeof team.teamId === 'string' && typeof team.teamName === 'string'
+      ? [{ teamId: team.teamId, teamName: team.teamName }]
+      : [];
+  });
+}
+
+function normalizeBinding(raw: unknown): PlatformBinding | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const value = raw as Record<string, unknown>;
+  if (typeof value.platformUrl !== 'string' || typeof value.machineId !== 'string' || typeof value.machineToken !== 'string') {
+    return null;
+  }
+  const machineId = value.machineId.trim();
+  if (!machineId || !value.machineToken) return null;
+  try {
+    const binding: PlatformBinding = {
+      platformUrl: normalizePlatformUrl(value.platformUrl),
+      machineId,
+      machineToken: value.machineToken,
+    };
+    if (typeof value.name === 'string') binding.name = value.name;
+    const teams = normalizeTeams(value.teams);
+    if (teams) binding.teams = teams;
+    return binding;
+  } catch {
+    return null;
+  }
+}
+
+function parseBindingState(raw: string | null): PlatformBindingState {
+  if (raw === null) return { revision: 0, primary: null, bindings: [] };
+  const value = JSON.parse(raw) as Record<string, unknown>;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return { revision: 0, primary: null, bindings: [] };
+
+  const candidates = value.version === 2 && Array.isArray(value.bindings) ? value.bindings : [value];
+  const bindings: PlatformBinding[] = [];
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    const binding = normalizeBinding(candidate);
+    if (!binding || seen.has(binding.platformUrl)) continue;
+    seen.add(binding.platformUrl);
+    bindings.push(binding);
+  }
+  // 损坏或手工编辑过的 v2 若列表全部不可用，仍尝试兼容顶层旧镜像。
+  if (bindings.length === 0 && value.version === 2 && Array.isArray(value.bindings)) {
+    const mirror = normalizeBinding(value);
+    if (mirror) bindings.push(mirror);
+  }
+  let primary: string | null = null;
+  if (typeof value.primary === 'string') {
+    try {
+      const normalized = normalizePlatformUrl(value.primary);
+      if (bindings.some(binding => binding.platformUrl === normalized)) primary = normalized;
+    } catch { /* fall back to the first valid binding */ }
+  }
+  primary ??= bindings[0]?.platformUrl ?? null;
+  const revision = typeof value.revision === 'number' && Number.isSafeInteger(value.revision) && value.revision >= 0
+    ? value.revision
+    : 0;
+  return { revision, primary, bindings };
+}
+
+function readPersistedRevision(): number {
+  const raw = readSecureHostFileSync(PLATFORM_BINDING_REVISION_PATH);
+  if (raw === null) return 0;
+  const revision = Number(raw.trim());
+  if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('平台绑定代际文件损坏');
+  return revision;
+}
+
+function withPersistedRevision(state: PlatformBindingState): PlatformBindingState {
+  return { ...state, revision: Math.max(state.revision, readPersistedRevision()) };
+}
+
+/** Advance the tombstone before the corresponding binding mutation commits. */
+function advanceRevision(state: PlatformBindingState): number {
+  const revision = state.revision + 1;
+  writeSecureHostFileSync(PLATFORM_BINDING_REVISION_PATH, `${revision}\n`);
+  return revision;
+}
+
+function readBindingState(): PlatformBindingState {
+  try {
+    return withPersistedRevision(parseBindingState(readSecureHostFileSync(PLATFORM_BINDING_PATH)));
   } catch (error) {
-    // File-missing / parse failures still mean "unbound". Permission/symlink
-    // failures are different: treat as unbound for callers, but log a clear
-    // recovery hint so a hand-copied platform.json does not look like a silent
-    // drop-binding mystery.
+    // JSON parse failures still mean "unbound". Permission/symlink failures are
+    // also fail-closed for callers, but carry a clear recovery hint.
     if (error instanceof UnsafeHostAuthorityFileError) {
       console.error(
         `[platform-binding] 拒绝读取 ${PLATFORM_BINDING_PATH}: ${error.message}`
         + '（请确保文件权限为 0600、路径不是符号链接，且 ~/.botmux 不可被组/其他用户写入；例: chmod 600 ~/.botmux/platform.json）',
       );
     }
+    return { revision: 0, primary: null, bindings: [] };
   }
-  return null;
 }
 
-export function writePlatformBinding(b: PlatformBinding): void {
-  const previous = readPlatformBinding();
-  const identityChanged = !previous
-    || previous.platformUrl !== b.platformUrl
-    || previous.machineId !== b.machineId;
-  if (identityChanged) {
-    // 先清旧平台的默认基址缓存（清理失败会抛错中止），再提交新绑定：
-    // 消除「新绑定 B 已落盘、旧平台 A 缓存未清」的两步写入中断窗口。
-    // 缓存内另带 owning identity 校验（见 lark-runtime-hosts）作为兜底。
-    clearPlatformClientDefaultsForRebind();
+function primaryOf(state: PlatformBindingState): PlatformBinding | null {
+  return state.bindings.find(binding => binding.platformUrl === state.primary) ?? state.bindings[0] ?? null;
+}
+
+function serializedState(state: PlatformBindingState): string {
+  const primary = primaryOf(state);
+  if (!primary) throw new Error('不能写入空的平台绑定状态');
+  const bindings = state.bindings.map(binding => ({ ...binding, ...(binding.teams ? { teams: binding.teams.map(team => ({ ...team })) } : {}) }));
+  const mirrored = bindings.find(binding => binding.platformUrl === primary.platformUrl)!;
+  return `${JSON.stringify({
+    version: 2,
+    revision: state.revision,
+    primary: mirrored.platformUrl,
+    bindings,
+    // v1 镜像：旧版本与未迁移调用方仍只读这些顶层字段。
+    platformUrl: mirrored.platformUrl,
+    machineId: mirrored.machineId,
+    machineToken: mirrored.machineToken,
+    ...(mirrored.name !== undefined ? { name: mirrored.name } : {}),
+    ...(mirrored.teams !== undefined ? { teams: mirrored.teams } : {}),
+  }, null, 2)}\n`;
+}
+
+function sameIdentity(left: PlatformBinding | null, right: PlatformBinding | null): boolean {
+  return !!left && !!right && left.platformUrl === right.platformUrl && left.machineId === right.machineId;
+}
+
+function withLockedBindingState<T>(
+  mutate: (state: PlatformBindingState, parent: SecureHostParentHandle) => NonThenable<T>,
+): T {
+  return withSecureHostParentSync<T>(PLATFORM_BINDING_PATH, parent => parent.withLeafLock<T>(() => {
+    let state: PlatformBindingState;
+    try {
+      state = withPersistedRevision(parseBindingState(parent.readLeaf()));
+    } catch (error) {
+      // Match the legacy write behaviour: malformed JSON can be repaired by a
+      // fresh bind, while unsafe host-file shapes have already thrown above.
+      if (error instanceof SyntaxError) state = { revision: 0, primary: null, bindings: [] };
+      else throw error;
+    }
+    return mutate(state, parent);
+  }) as NonThenable<T>);
+}
+
+/** 返回 primary 主平台；未显式指定或 primary 无效时回退到首个合法绑定。 */
+export function readPlatformBinding(): PlatformBinding | null {
+  return primaryOf(readBindingState());
+}
+
+/** 返回全部合法绑定，按 platformUrl 去重。 */
+export function readPlatformBindings(): PlatformBinding[] {
+  return readBindingState().bindings;
+}
+
+export function readPlatformBindingByUrl(platformUrl: string): PlatformBinding | null {
+  let normalized: string;
+  try {
+    normalized = normalizePlatformUrl(platformUrl);
+  } catch {
+    return null;
   }
-  writeSecureHostFileSync(PLATFORM_BINDING_PATH, `${JSON.stringify(b, null, 2)}\n`);
+  return readPlatformBindings().find(binding => binding.platformUrl === normalized) ?? null;
+}
+
+export function readPlatformBindingSnapshot(): {
+  revision: number;
+  primary: PlatformBinding | null;
+  bindings: PlatformBinding[];
+} {
+  // Device-auth commit relies on identity + revision coming from one generation.
+  // Hold the same leaf lock as mutations across BOTH file reads.
+  return withLockedBindingState(state => ({
+    revision: state.revision,
+    primary: primaryOf(state),
+    bindings: state.bindings,
+  }));
+}
+
+export function readPlatformBindingRevision(): number {
+  return readBindingState().revision;
 }
 
 /**
- * 解绑：删除本地平台绑定文件（~/.botmux/platform.json）。
- * 平台侧 owner 点了「解绑」并吊销了 machine token 后，daemon 收到 unbound 消息时调用，
- * 把本地凭证清干净——下次 `botmux bind` 重新写入即可重新绑定。文件不存在视为已清理。
+ * 旧写入接口：仍以传入绑定替换整个文件。新流程应使用 upsertPlatformBinding，
+ * 避免追加平台时覆盖既有绑定。写出的 v2 文件保留 v1 顶层镜像。
  */
+export function writePlatformBinding(binding: PlatformBinding): void {
+  const normalized = normalizeBinding(binding);
+  if (!normalized) throw new Error('平台绑定字段无效');
+  const previousState = readBindingState();
+  const previous = primaryOf(previousState);
+  if (!sameIdentity(previous, normalized)) {
+    // 先清旧平台默认基址，再提交新身份，消除跨平台缓存污染的中断窗口。
+    clearPlatformClientDefaultsForRebind();
+  }
+  writeSecureHostFileSync(
+    PLATFORM_BINDING_PATH,
+    serializedState({ revision: advanceRevision(previousState), primary: normalized.platformUrl, bindings: [normalized] }),
+  );
+}
+
+/** 按规范化 platformUrl 新增或覆盖一个平台；默认不改变已有主平台。 */
+export function upsertPlatformBinding(
+  binding: PlatformBinding,
+  opts: { makePrimary?: boolean; expectedRevision?: number } = {},
+): { primary: string; bindings: PlatformBinding[] } {
+  const normalized = normalizeBinding(binding);
+  if (!normalized) throw new Error('平台绑定字段无效');
+  return withLockedBindingState((state, parent) => {
+    if (opts.expectedRevision !== undefined && state.revision !== opts.expectedRevision) {
+      throw new Error('平台绑定状态已在 URL 登录期间变化；本次未覆盖其他操作，请重新执行 bind');
+    }
+    const previousPrimary = primaryOf(state);
+    const index = state.bindings.findIndex(item => item.platformUrl === normalized.platformUrl);
+    const existing = index >= 0 ? state.bindings[index] : undefined;
+    const next: PlatformBinding = {
+      ...normalized,
+      ...(normalized.name === undefined && existing?.name !== undefined ? { name: existing.name } : {}),
+      ...(normalized.teams === undefined && existing?.teams !== undefined ? { teams: existing.teams } : {}),
+    };
+    const bindings = [...state.bindings];
+    if (index >= 0) bindings[index] = next;
+    else bindings.push(next);
+    const primary = opts.makePrimary || !previousPrimary ? next.platformUrl : previousPrimary.platformUrl;
+    const nextPrimary = bindings.find(item => item.platformUrl === primary)!;
+    if (!sameIdentity(previousPrimary, nextPrimary)) clearPlatformClientDefaultsForRebind();
+    parent.writeLeaf(serializedState({ revision: advanceRevision(state), primary, bindings }));
+    return { primary, bindings };
+  });
+}
+
+/** 切换主平台；只改变 primary 与 v1 镜像，不重排或丢弃其他平台。 */
+export function setPrimaryPlatformBinding(platformUrl: string): PlatformBinding {
+  const normalized = normalizePlatformUrl(platformUrl);
+  return withLockedBindingState((state, parent) => {
+    const nextPrimary = state.bindings.find(binding => binding.platformUrl === normalized);
+    if (!nextPrimary) throw new Error(`平台尚未绑定: ${normalized}`);
+    const previousPrimary = primaryOf(state);
+    if (previousPrimary?.platformUrl !== nextPrimary.platformUrl) {
+      clearPlatformClientDefaultsForRebind();
+      parent.writeLeaf(serializedState({ revision: advanceRevision(state), primary: nextPrimary.platformUrl, bindings: state.bindings }));
+    }
+    return nextPrimary;
+  });
+}
+
+/**
+ * 解绑一个平台；省略 URL 表示全部解绑。删除主平台后首个剩余平台自动顺延。
+ * 空绑定会删除 platform.json，并清理平台下发的客户端默认值。
+ */
+export function removePlatformBinding(
+  platformUrl?: string,
+  expected: { machineId?: string; machineToken?: string } = {},
+): { removed: PlatformBinding[]; remaining: PlatformBinding[] } {
+  const normalized = platformUrl === undefined ? undefined : normalizePlatformUrl(platformUrl);
+  return withLockedBindingState((state, parent) => {
+    const previousPrimary = primaryOf(state);
+    const candidate = normalized === undefined
+      ? undefined
+      : state.bindings.find(binding => binding.platformUrl === normalized);
+    // A delayed frame from a replaced tunnel must not delete the new identity.
+    if (candidate && ((expected.machineId !== undefined && candidate.machineId !== expected.machineId)
+      || (expected.machineToken !== undefined && candidate.machineToken !== expected.machineToken))) {
+      return { removed: [], remaining: state.bindings };
+    }
+    const removed = normalized === undefined
+      ? [...state.bindings]
+      : state.bindings.filter(binding => binding.platformUrl === normalized);
+    if (normalized !== undefined && removed.length === 0) {
+      return { removed: [], remaining: state.bindings };
+    }
+    const remaining = normalized === undefined
+      ? []
+      : state.bindings.filter(binding => binding.platformUrl !== normalized);
+    if (remaining.length === 0) {
+      advanceRevision(state); // durable tombstone even when platform.json is already absent
+      parent.removeLeaf();
+      clearPlatformClientDefaults();
+      return { removed, remaining };
+    }
+    const primary = previousPrimary && remaining.some(binding => binding.platformUrl === previousPrimary.platformUrl)
+      ? previousPrimary.platformUrl
+      : remaining[0].platformUrl;
+    const nextPrimary = remaining.find(binding => binding.platformUrl === primary)!;
+    if (!sameIdentity(previousPrimary, nextPrimary)) clearPlatformClientDefaultsForRebind();
+    parent.writeLeaf(serializedState({ revision: advanceRevision(state), primary, bindings: remaining }));
+    return { removed, remaining };
+  });
+}
+
+/** 旧的全量解绑接口：文件不存在或删除失败均按已清理处理。 */
 export function clearPlatformBinding(): void {
   try {
-    unlinkSecureHostFileSync(PLATFORM_BINDING_PATH);
+    removePlatformBinding();
   } catch {
-    /* ignore */
+    // Preserve the legacy best-effort cleanup contract on unsafe/broken stores.
+    try { unlinkSecureHostFileSync(PLATFORM_BINDING_PATH); } catch { /* ignore */ }
   }
-  // Platform defaults are valid only during a binding. Clearing them here covers
-  // both a remote `unbound` frame and local unbind flows without touching config.json.
   clearPlatformClientDefaults();
 }
 
-/**
- * 绑定平台后，本机对外可达的「机器子域」基址 `https://m-<machineId>.<平台域名>`，
- * 平台会把该子域经隧道反代回本机 dashboard。域名从 binding.platformUrl 运行时推导
- * （公开仓库不写死平台域名）；前缀 `m-` 是平台约定。未绑定返回 null。
- */
+/** 主平台的管理 Dashboard 子域。 */
 export function platformMachineBaseUrl(): string | null {
-  const b = readPlatformBinding();
-  if (!b) return null;
+  const binding = readPlatformBinding();
+  if (!binding) return null;
   try {
-    const u = new URL(b.platformUrl);
-    return `${u.protocol}//m-${b.machineId}.${u.host}`;
+    const url = new URL(binding.platformUrl);
+    return `${url.protocol}//m-${binding.machineId}.${url.host}`;
   } catch {
     return null;
   }
 }
 
-/**
- * 绑定平台后，Web 终端对外可达的「终端子域」基址
- * `https://t-<machineId>.<平台域名>`。管理 Dashboard 继续走 m-，但平台把
- * `/s/<sessionId>` 终端页挂在独立的 t- 子域；把卡片终端链接发到 m- 会在平台前门
- * 被拒，表现为浏览器打开后 Forbidden。
- */
+/** 主平台的 Web 终端子域。 */
 export function platformTerminalBaseUrl(): string | null {
-  const b = readPlatformBinding();
-  if (!b) return null;
+  const binding = readPlatformBinding();
+  if (!binding) return null;
   try {
-    const u = new URL(b.platformUrl);
-    return `${u.protocol}//t-${b.machineId}.${u.host}`;
+    const url = new URL(binding.platformUrl);
+    return `${url.protocol}//t-${binding.machineId}.${url.host}`;
   } catch {
     return null;
   }
 }
 
-/**
- * 平台面向浏览器的、本机可信子域 authority 列表（`host` 形式，不含 scheme）。
- *
- * 中心平台把本机放在 `<前缀>-<machineId>.<平台域名>` 子域下,再经隧道反代回本机
- * dashboard——反代时把 `Host` 改写成回环上游、且**不带 `X-Forwarded-Host`**,于是
- * 浏览器发的管理类 WS/请求携带的 `Origin: https://<前缀>-<machineId>.<平台域名>`
- * 在 dashboard 的同源校验里找不到匹配的候选 authority(见 dashboard/control-csrf.ts
- * 的 `requestAuthorities`),被判跨站拒掉——平台浏览器终端 disconnected。
- *
- * 这里由本机 `platform.json`(0600 host-authority,machineId 平台签发、跨站页面
- * **伪造不进**)派生出**精确前缀**的可信 authority,交给 `requestAuthorities` 并入
- * 候选。为什么**枚举** `m-`/`t-` 精确前缀而非通配 `<任意前缀>-<machineId>`:
- *   • 安全门须 fail-closed。枚举只依赖「这 2 个前缀反代到本机」这条弱不变量;通配
- *     `*-<machineId>` 依赖「**任何**前缀标签都不会落到攻击者可控源」——强得多、且
- *     本进程无从验证(平台路由表不在部署机上)。
- *   • 失败方向相反:枚举漏一个前缀 = 那种终端连不上(响、加一行前缀即修);通配一旦
- *     平台某天把某 `<label>-<machineId>` 挂到多租户/共享源上 = **静默把跨源认成同源**
- *     的 CSRF 洞。宁可响不可哑。
- * `m-` 是仓库既有约定(`platformMachineBaseUrl`);`t-` 是平台给浏览器分享链接实际使用
- * 的独立终端子域(仓库无此字面量,故 #933 的同源门漏了它)。未绑定平台 → 返回空数组,
- * 不放行任何平台 authority(fail-closed)。
- *
- * 每次调用都重读 `platform.json`(不缓存):`botmux bind|unbind` 热重载不重启 daemon
- * (见 worker.ts 亦每请求 uncached 读),缓存会在解绑+machineToken 吊销后仍放行 stale
- * 平台 authority = fail-open;每请求读天然 fail-closed(解绑→文件没了→空数组)。
- *
- * **两个子域不是一个用途**,所以按 surface 分开给:
- *   • `terminal-upgrade`(终端 WebSocket 升级)= `m-` + `t-`。业务上就是这一条需要
- *     `t-`:平台分享出去的终端页挂在 `t-` 子域下,它的 WS 握手 Origin 就是 `t-`
- *     (#933/#960 修的正是这条)。
- *   • `management`(有副作用的管理类 POST:接管/释放、预览解锁、locate)= 只给 `m-`。
- *     Dashboard SPA 只在 `m-` 子域下渲染,CSRF 票据也只注入到那张壳页里;`t-` 上的
- *     终端页既没有票据、也没有任何管理请求要发。把它一并算作「同源」只会让一条本
- *     不需要的子域凭空具备发起写操作的资格——收窄不影响任何现有链路,却把面缩小。
- */
 export type PlatformBrowserSurface = 'management' | 'terminal-upgrade';
 
-export function platformBrowserAuthorities(surface: PlatformBrowserSurface = 'management'): string[] {
-  const b = readPlatformBinding();
-  if (!b) return [];
-  try {
-    const host = new URL(b.platformUrl).host;
-    if (!host) return [];
-    const machine = `m-${b.machineId}.${host}`;
-    return surface === 'terminal-upgrade' ? [machine, `t-${b.machineId}.${host}`] : [machine];
-  } catch {
-    return [];
+/**
+ * 枚举所有已绑定平台的精确 m-/t- authority，绝不通配；每次调用重读以 fail-closed。
+ * management 仅放行管理壳所在的 m-，terminal-upgrade 额外放行终端页所在的 t-。
+ */
+export function platformTrustedAuthorities(surface: PlatformBrowserSurface = 'management'): string[] {
+  const authorities: string[] = [];
+  const seen = new Set<string>();
+  for (const binding of readPlatformBindings()) {
+    try {
+      const host = new URL(binding.platformUrl).host;
+      if (!host) continue;
+      const values = surface === 'terminal-upgrade'
+        ? [`m-${binding.machineId}.${host}`, `t-${binding.machineId}.${host}`]
+        : [`m-${binding.machineId}.${host}`];
+      for (const value of values) {
+        if (seen.has(value)) continue;
+        seen.add(value);
+        authorities.push(value);
+      }
+    } catch { /* invalid entries are ignored by the reader as well */ }
   }
+  return authorities;
 }
 
-/**
- * 自建反代对外基址（`BOTMUX_PUBLIC_URL`）：没接中心平台、但自己用 nginx 等反代把
- * dashboard 暴露到单一公网/内网域名时，设成 `http://botmux.example.com`
- * （scheme + host[:port]，尾部斜杠会被去掉）。设了之后 dashboard / 卡片终端链接改吐
- * `<基址>/…`、`<基址>/s/<sessionId>`，走 dashboard 前门、无需 per-bot 端口。未设返回
- * null → 调用方回退本地 `host:port`。它与 {@link platformMachineBaseUrl} 是「中心平台
- * vs 自建反代」两条对外基址来源；优先级由调用方定（平台 > 本函数 > 本地）。
- */
+/** 既有调用名保持不变。 */
+export function platformBrowserAuthorities(surface: PlatformBrowserSurface = 'management'): string[] {
+  return platformTrustedAuthorities(surface);
+}
+
+/** 自建反代对外基址（BOTMUX_PUBLIC_URL）。 */
 export function publicReverseProxyBaseUrl(): string | null {
   const raw = process.env.BOTMUX_PUBLIC_URL?.trim();
   if (!raw) return null;
   return raw.replace(/\/+$/, '');
 }
 
-/** 更新本机平台团队列表并落盘（读最新 binding 防覆盖其它字段）。返回更新后的列表。 */
-export function setPlatformTeams(teams: PlatformTeam[]): PlatformTeam[] {
-  const b = readPlatformBinding();
-  if (!b) return [];
-  b.teams = teams;
-  writePlatformBinding(b);
-  return teams;
+/** 更新指定平台（缺省为主平台）的团队列表；不会重建已解绑条目或覆盖其他平台。 */
+export function setPlatformTeams(
+  teams: PlatformTeam[],
+  platformUrl?: string,
+  expected: { machineId?: string; machineToken?: string } = {},
+): PlatformTeam[] {
+  const normalized = platformUrl === undefined ? undefined : normalizePlatformUrl(platformUrl);
+  const normalizedTeams = normalizeTeams(teams) ?? [];
+  return withLockedBindingState((state, parent) => {
+    const targetUrl = normalized ?? primaryOf(state)?.platformUrl;
+    const index = state.bindings.findIndex(binding => binding.platformUrl === targetUrl);
+    if (index < 0) return [];
+    const current = state.bindings[index]!;
+    if ((expected.machineId !== undefined && current.machineId !== expected.machineId)
+      || (expected.machineToken !== undefined && current.machineToken !== expected.machineToken)) return [];
+    const bindings = [...state.bindings];
+    bindings[index] = { ...current, teams: normalizedTeams };
+    parent.writeLeaf(serializedState({ revision: advanceRevision(state), primary: primaryOf(state)?.platformUrl ?? null, bindings }));
+    return normalizedTeams;
+  });
 }

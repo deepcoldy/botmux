@@ -83,8 +83,10 @@ export interface DashboardIdentityInput {
   scopesHeader: string | string[] | undefined;
   /** 已绑定平台的 machineId；未绑定为 null。 */
   platformMachineId: string | null;
-  /** machineId → 平台 actor 作用域（HMAC，调用方与 liveness 检查共用同一实现）。 */
-  platformActorScope: (machineId: string) => string;
+  /** 发起本请求的平台 URL（多平台时用于隔离 actor scope）。 */
+  platformUrl?: string | null;
+  /** machineId + 可选平台 URL → 平台 actor 作用域。 */
+  platformActorScope: (machineId: string, platformUrl?: string) => string;
   /** 活跃 token → legacy authSessionId（HMAC）。 */
   legacyAuthSessionId: (token: string) => string;
   /** 已解析的 H5 会话身份（无则 null）。 */
@@ -176,7 +178,7 @@ export function resolveDashboardIdentity(input: DashboardIdentityInput): Dashboa
       ? rawRole
       : undefined;
     if (platformRole && input.platformMachineId) {
-      const machineScope = input.platformActorScope(input.platformMachineId);
+      const machineScope = input.platformActorScope(input.platformMachineId, input.platformUrl ?? undefined);
       // 操作者 union_id：数组头（重复注入）视为缺失，与 roleHeader 同一 fail-safe。
       // 平台未注入时（老版本平台、或免登录只读）退回 machine+role，保持原行为。
       const rawActor = input.actorHeader;

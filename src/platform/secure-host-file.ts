@@ -350,6 +350,8 @@ export interface SecureHostParentHandle {
    * `maxBytes` must match the caller's read ceiling when a structured store can
    * legitimately exceed the 64 KiB single-credential default. */
   writeLeaf(data: string, maxBytes?: number): void;
+  /** Remove the pinned leaf after validating its secure shape; false if absent. */
+  removeLeaf(): boolean;
   /**
    * Run `fn` while holding a cross-process advisory lock on the pinned leaf,
    * serialized against other processes doing the same get-or-create. The lock
@@ -411,6 +413,25 @@ export function withSecureHostParentSync<T>(
       writeLeaf: (data: string, maxBytes = 64 * 1024) => {
         assertActive();
         writeSecureLeafFromParentSync(parent, leafName, data, maxBytes);
+      },
+      removeLeaf: () => {
+        assertActive();
+        const resolved = join(parent.path, leafName);
+        try {
+          readSecureHostFileFromParentSync(parent, leafName, 64 * 1024);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+          throw error;
+        }
+        // readSecureHostFileFromParentSync returns null for an absent leaf.
+        try {
+          unlinkSync(resolved);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+          throw error;
+        }
+        if (parent.fd !== undefined) fsyncSync(parent.fd);
+        return true;
       },
       withLeafLock: <R>(inner: () => NonThenable<R>): R => {
         assertActive();

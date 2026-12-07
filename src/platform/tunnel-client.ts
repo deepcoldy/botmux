@@ -4,7 +4,7 @@
 import net from 'node:net';
 import { hostname, networkInterfaces } from 'node:os';
 import { WebSocket, type RawData } from 'ws';
-import { setPlatformTeams, clearPlatformBinding, type PlatformBinding, type PlatformTeam } from './binding.js';
+import { setPlatformTeams, removePlatformBinding, type PlatformBinding, type PlatformTeam } from './binding.js';
 import { registerPlatformTunnelBridge } from './tunnel-peers.js';
 import { registerWebhookUserKey, clearWebhookUserKey } from './webhook-user.js';
 import { applyPlatformClientDefaults } from './client-defaults.js';
@@ -50,6 +50,10 @@ export interface TunnelClientOptions {
   /** 平台下发 team-sync（团队 bot roster + 团队群清单）时回调；落盘与公告由
    *  dashboard 侧处理，tunnel-client 只做传输。 */
   onTeamSync?: (payload: PlatformTeamSyncMessage) => void;
+  /** Remote unbound is scoped to this exact binding identity (URL + machine + token). */
+  onUnbound?: (binding: PlatformBinding) => void;
+  /** Only the primary tunnel applies process-wide platform client defaults. */
+  applyClientDefaults?: boolean;
   log: (msg: string, extra?: Record<string, unknown>) => void;
 }
 
@@ -265,14 +269,17 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
       } catch {
         return;
       }
-      if (msg.type === 'registered' && ws === sock && !stopped && msg.machineId === opts.binding.machineId) {
+      // A stopped/replaced control socket has no authority left: reject every
+      // late frame uniformly, not just registered/unbound.
+      if (stopped || ws !== sock) return;
+      if (msg.type === 'registered' && msg.machineId === opts.binding.machineId) {
         registerWebhookUserKey(sock, opts.binding.machineId, msg.webhookIdentityKey);
         dataEncoding = msg.dataEncoding === 'base64' ? 'base64' : 'binary';
         // Absent means an older/no-defaults server; an explicit empty value
         // clears platform-owned state. Never merge this into user config.json.
         // Stamp the active binding identity so a stale cache from a previous
         // platform/machine cannot survive a rebind.
-        if (Object.hasOwn(msg, 'clientDefaults')) {
+        if (Object.hasOwn(msg, 'clientDefaults') && opts.applyClientDefaults !== false) {
           applyPlatformClientDefaults(msg.clientDefaults, {
             platformUrl: opts.binding.platformUrl,
             machineId: opts.binding.machineId,
@@ -293,7 +300,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
         }
         // 立即回一拍心跳带上新 rev，平台好知道已收敛（否则等下个 30s 周期）。
         sendHeartbeat(sock);
-      } else if (msg.type === 'unbound') {
+      } else if (msg.type === 'unbound' && ws === sock && !stopped) {
         handleUnbound(sock);
       }
     });
@@ -387,7 +394,15 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
-    clearPlatformBinding();
+    try {
+      if (opts.onUnbound) opts.onUnbound(opts.binding);
+      else removePlatformBinding(opts.binding.platformUrl, {
+        machineId: opts.binding.machineId,
+        machineToken: opts.binding.machineToken,
+      });
+    } catch (error) {
+      opts.log('远端解绑落盘失败', { err: String(error) });
+    }
     try {
       sock.close(4005, 'unbound');
     } catch {
@@ -397,7 +412,10 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
 
   function persistTeams(): void {
     try {
-      setPlatformTeams(teams);
+      setPlatformTeams(teams, opts.binding.platformUrl, {
+        machineId: opts.binding.machineId,
+        machineToken: opts.binding.machineToken,
+      });
     } catch (e) {
       opts.log('团队落盘失败', { err: String(e) });
     }
@@ -421,7 +439,11 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
       }
       inflight.clear();
       // 数据流必须关 permessage-deflate（连接创建时已设），否则大文件帧经网关压缩协商错位 → RSV1 断流。
-      bridgeDataChannel(winner, opts.getDashboardPort(), { encoding });
+      bridgeDataChannel(winner, opts.getDashboardPort(), {
+        encoding,
+        machineId: opts.binding.machineId,
+        platformUrl: opts.binding.platformUrl,
+      });
     };
 
     // 每波并行拨 DATA_DIAL_PARALLEL 条，谁先 open 谁胜出；一波全黑洞/失败才进下一波（有界）。
@@ -528,14 +550,20 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
 export function bridgeDataChannel(
   winner: WebSocket,
   dashboardPort: number,
-  options?: { encoding?: TunnelDataEncoding },
+  options?: { encoding?: TunnelDataEncoding; machineId?: string; platformUrl?: string },
 ): void {
   const textBase64 = options?.encoding === 'base64';
   const tcp = net.connect(dashboardPort, '127.0.0.1');
   // Lets the dashboard recognise requests that really came through the
   // platform (and only those) as carrying platform-injected identity headers.
   let forgetBridge = (): void => {};
-  tcp.on('connect', () => { forgetBridge = registerPlatformTunnelBridge(tcp.localPort, { textFrames: textBase64 }); });
+  tcp.on('connect', () => {
+    forgetBridge = registerPlatformTunnelBridge(tcp.localPort, {
+      textFrames: textBase64,
+      machineId: options?.machineId,
+      platformUrl: options?.platformUrl,
+    });
+  });
   tcp.on('close', () => forgetBridge());
   // 交互式终端关 Nagle：终端输出常被拆成「回显字符 + 光标/颜色控制序列」这类分帧小包，
   // Nagle 会把紧随其后的小包扣到对端 delayed-ACK(~40ms)才发出。网页终端经平台隧道中转时

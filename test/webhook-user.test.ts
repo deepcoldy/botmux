@@ -186,4 +186,16 @@ describe('verifyWebhookUserProof (platform Ed25519 assertion gate)', () => {
     const result = verifyWebhookUserProof(withoutFlag.assertion, withoutFlag.target, withoutFlag.headers, withoutFlag.body);
     expect(result?.credential).toBe(false);
   });
+
+  test('same-machine audiences on two platforms retain both candidate keys', () => {
+    const secondConnection = {};
+    const second = ed25519KeyPair();
+    registerWebhookUserKey(secondConnection, 'machine-1', second.publicX);
+    const firstSigned = signedAssertion({ signKey: keyPair.privateKey, machine: 'machine-1' });
+    const secondSigned = signedAssertion({ signKey: second.privateKey, machine: 'machine-1' });
+    expect(verifyWebhookUserProof(firstSigned.assertion, firstSigned.target, firstSigned.headers, firstSigned.body)).toBeDefined();
+    expect(verifyWebhookUserProof(secondSigned.assertion, secondSigned.target, secondSigned.headers, secondSigned.body)).toBeDefined();
+    clearWebhookUserKey(secondConnection);
+    expect(verifyWebhookUserProof(firstSigned.assertion, firstSigned.target, firstSigned.headers, firstSigned.body)).toBeDefined();
+  });
 });
