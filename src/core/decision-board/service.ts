@@ -445,7 +445,7 @@ export class DecisionBoardService {
   guide(): { effective: string; preset: string } {
     const locale = this.deps.locale();
     const steward = this.deps.steward();
-    return { effective: composeStewardGuide(steward, locale), preset: stewardGuidePreset(locale, steward) };
+    return { effective: composeStewardGuide(steward, locale, this.deps.ownerOpenId()), preset: stewardGuidePreset(locale, steward) };
   }
 
   // ─── CLI ─────────────────────────────────────────────────────────────────

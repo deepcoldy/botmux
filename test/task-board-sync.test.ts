@@ -7,11 +7,14 @@ import { TASK_BOARD_ACTION_DONE } from '../src/core/decision-board/card.js';
 import { handleDecisionCardAction, setDecisionCardService } from '../src/core/decision-board/card-action.js';
 import { isBotmuxCardAction } from '../src/core/card-action-namespace.js';
 import type { StewardConfig } from '../src/core/decision-board/model.js';
+import { resolveStewardChat } from '../src/core/decision-board/steward-chat.js';
+import type { Session } from '../src/types.js';
 
 const APP = 'cli_board';
 let dir: string;
 let service: DecisionBoardService;
 let steward: StewardConfig;
+let ownerSessions: Session[] | undefined;
 let sent: Array<{ chatId: string; card: any; uuid: string; id: string }>;
 let updated: Array<{ id: string; card: any }>;
 let attempts: string[];
@@ -24,10 +27,11 @@ class Gone extends Error {}
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'task-board-sync-'));
   steward = { enabled: true, chatId: 'oc_dm', taskBoardCard: true, decisionCards: false };
+  ownerSessions = undefined;
   sent = []; updated = []; attempts = []; currentAtUpdate = []; failSend = false; failPatch = undefined;
   deliver = vi.fn(async () => ({ sessionId: 'unused' }));
   const deps: DecisionBoardServiceDeps = {
-    dataDir: dir, larkAppId: () => APP, steward: () => steward, locale: () => 'zh', brand: () => 'feishu',
+    dataDir: dir, larkAppId: () => APP, steward: () => ownerSessions ? resolveStewardChat(APP, steward, { owner: () => 'ou_owner', sessions: () => ownerSessions! }) : steward, locale: () => 'zh', brand: () => 'feishu',
     dashboardOrigin: () => 'https://example.test', ownerOpenId: () => 'ou_owner', ownerName: async () => 'Owner',
     timeZone: () => 'UTC', batchAttachmentsDir: () => dir, banner: () => '', deliver, log: () => {},
     lookupChat: async chatId => ({ ok: true, chatId, appId: APP, name: 'test' }),
@@ -54,6 +58,15 @@ function click(seq: number, messageId: string, operatorOpenId = 'ou_owner') {
 }
 
 describe('task board synchronization', () => {
+  it('waits for a verified owner DM and then sends the task card there', async () => {
+    steward = { enabled: true, taskBoardCard: true, decisionCards: false };
+    ownerSessions = [];
+    await service.taskBoardCard!.refresh();
+    expect(sent).toHaveLength(0);
+    ownerSessions = [{ chatId: 'oc_dm', chatType: 'p2p', larkAppId: APP, ownerOpenId: 'ou_owner', creatorOpenId: 'ou_owner' } as Session];
+    await service.taskBoardCard!.refresh();
+    expect(sent.map(card => card.chatId)).toEqual(['oc_dm']);
+  });
   it('reserves seq zero, renders all unfinished items and updates on content or elapsed time changes', async () => {
     let clock = 1_800_000_000_000;
     vi.spyOn(Date, 'now').mockImplementation(() => clock);

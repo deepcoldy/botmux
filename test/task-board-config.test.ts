@@ -43,3 +43,23 @@ describe('task board steward configuration', () => {
     expect(normalizeStewardConfig(stewardPayload(stewardFormFrom(config)))).toEqual({ ok: true, value: config });
   });
 });
+
+describe('steward entry fields and automatic variables', () => {
+  it('validates optional fields and round trips through the Dashboard form', () => {
+    const config = { enabled: true, taskBoardCard: true, dispatchChatId: 'oc_dispatch', workerBot: 'cli_worker' };
+    expect(normalizeStewardConfig(config)).toEqual({ ok: true, value: config });
+    expect(stewardPayload(stewardFormFrom(config))).toEqual(config);
+    expect(normalizeStewardConfig({ enabled: true, dispatchChatId: '', workerBot: '' })).toEqual({ ok: true, value: { enabled: true } });
+    for (const input of [{ dispatchChatId: 'group' }, { dispatchChatId: 1 }, { workerBot: 'ou_worker' }, { workerBot: 1 }]) {
+      expect(normalizeStewardConfig(input).ok).toBe(false);
+    }
+  });
+  it('uses fixed sources over vars, falls back to vars and reports missing values', () => {
+    const cfg = { enabled: true, guideMode: 'replace' as const, guideText: '{{派活群}} {{接活bot}} {{owner}}', dispatchChatId: 'oc_real', workerBot: 'cli_real', vars: { 派活群: 'oc_old', 接活bot: 'cli_old', owner: 'ou_old' } };
+    expect(composeStewardGuide(cfg, 'zh', 'ou_real')).toBe('oc_real cli_real ou_real');
+    expect(composeStewardGuide({ ...cfg, dispatchChatId: undefined, workerBot: undefined }, 'zh')).toBe('oc_old cli_old ou_old');
+    expect(composeStewardGuide({ ...cfg, dispatchChatId: undefined, workerBot: undefined, vars: undefined }, 'zh')).toContain('未设置的变量：派活群、接活bot、owner');
+    const unchanged = { enabled: true, guideMode: 'replace' as const, guideText: '普通规则 {{custom}}', vars: { custom: '保留' } };
+    expect(composeStewardGuide(unchanged, 'zh', 'ou_real')).toBe('普通规则 保留');
+  });
+});

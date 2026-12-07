@@ -36,6 +36,7 @@ import { buildSessionChatContext, handleSessionChatTool, SESSION_CHAT_TOOLS_ROUT
 import { sessionChatAuthority } from './core/session-chat-authority.js';
 import { createBotAdminUnionsPublisher, readBotAdminUnions } from './services/bot-admin-unions-store.js';
 import { DecisionBoardService } from './core/decision-board/service.js';
+import { resolveStewardChat } from './core/decision-board/steward-chat.js';
 import { peerSessions, type ChatSessionRef, type ChatTaskReaderDeps } from './core/decision-board/chat-task-reader.js';
 import { stewardTaskBoardCardOn, stewardTaskHintsOn } from './core/decision-board/model.js';
 import { composeRowFromActive, composeRowFromPersistedActive } from './core/dashboard-rows.js';
@@ -42701,7 +42702,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   const decisionBoard = new DecisionBoardService({
     dataDir: config.session.dataDir,
     larkAppId: () => cfg.larkAppId,
-    steward: () => getBot(cfg.larkAppId).config.steward,
+    steward: () => resolveStewardChat(cfg.larkAppId, getBot(cfg.larkAppId).config.steward),
     locale: () => localeForBot(cfg.larkAppId),
     brand: () => getBotBrand(cfg.larkAppId),
     dashboardOrigin: () => resolveDashboardOrigin(),
@@ -42802,7 +42803,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // （本 bot 直接调用，其他 bot 走本机 IPC）。管家端防抖、重新核对、去重。
   onSessionTaskEvent(({ chatId, sessionId }) => {
     try {
-      const steward = getBot(cfg.larkAppId).config.steward;
+      const steward = resolveStewardChat(cfg.larkAppId, getBot(cfg.larkAppId).config.steward);
       if (stewardTaskBoardCardOn(steward) && steward.chatId === chatId) {
         const ds = findActiveBySessionId(sessionId);
         void decisionBoard.taskBoardCard?.bottom({
@@ -42817,7 +42818,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     let bots: readonly BotConfig[];
     try { bots = loadBotConfigsCached(); } catch { return; }
     for (const bot of bots) {
-      if (!stewardTaskHintsOn(bot.steward) || bot.steward.chatId === chatId) continue;
+      const steward = resolveStewardChat(bot.larkAppId, bot.steward);
+      // A daemon registers only its own bot, so a peer's owner may not be
+      // resolvable here. Forward this existing event to that peer and let its
+      // noteTaskEvent() resolve and validate the peer's own steward session.
+      const peerNeedsResolution = bot.larkAppId !== cfg.larkAppId && steward?.enabled === true
+        && !steward.chatId && steward.taskBoardCard === true && steward.taskHints === true;
+      if ((!stewardTaskHintsOn(steward) && !peerNeedsResolution) || steward?.chatId === chatId) continue;
       if (bot.larkAppId === cfg.larkAppId) {
         decisionBoard.noteTaskEvent(chatId);
         continue;

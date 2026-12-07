@@ -822,6 +822,8 @@ export function boardErrorText(body: unknown, status: number, tr: Translate, loc
 export interface StewardForm {
   enabled: boolean;
   chatId: string;
+  dispatchChatId?: string;
+  workerBot?: string;
   guideMode: StewardGuideMode;
   guideText: string;
   taskBoardCard?: boolean;
@@ -842,6 +844,8 @@ export function stewardFormFrom(cfg: StewardConfig | null | undefined): StewardF
   return {
     enabled: cfg?.enabled === true,
     chatId: cfg?.chatId ?? '',
+    dispatchChatId: cfg?.dispatchChatId ?? '',
+    workerBot: cfg?.workerBot ?? '',
     guideMode: cfg?.guideMode === 'replace' ? 'replace' : 'append',
     guideText: cfg?.guideText ?? '',
     taskBoardCard: cfg?.taskBoardCard === true,
@@ -865,6 +869,8 @@ export function stewardPayload(form: StewardForm): StewardConfig | null {
   const value: StewardConfig = {
     enabled: form.enabled,
     ...(chatId ? { chatId } : {}),
+    ...(form.dispatchChatId?.trim() ? { dispatchChatId: form.dispatchChatId.trim() } : {}),
+    ...(form.workerBot?.trim() ? { workerBot: form.workerBot.trim() } : {}),
     ...(form.guideMode === 'replace' ? { guideMode: 'replace' as const } : {}),
     ...(guideText ? { guideText } : {}),
     ...(form.taskBoardCard ? { taskBoardCard: true } : {}),
@@ -875,7 +881,7 @@ export function stewardPayload(form: StewardForm): StewardConfig | null {
     ...(form.closeHints ? { closeHints: true } : {}),
     ...(form.taskHints ? { taskHints: true } : {}),
   };
-  if (!value.enabled && !value.chatId && !value.guideMode && !value.guideText
+  if (!value.enabled && !value.chatId && !value.dispatchChatId && !value.workerBot && !value.guideMode && !value.guideText
     && value.autoJoinNewGroups !== false && value.autoJoinSoloGroups !== true && value.closeHints !== true
     && value.decisionCards !== false && value.taskHints !== true && value.taskBoardCard !== true && !value.vars) return null;
   return value;

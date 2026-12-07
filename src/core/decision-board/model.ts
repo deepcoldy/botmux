@@ -442,6 +442,8 @@ export interface StewardConfig {
   enabled: boolean;
   /** 管家所在群：owner 在这里交代任务，批次也送进这个群的 chat 级会话。 */
   chatId?: string;
+  dispatchChatId?: string;
+  workerBot?: string;
   guideMode?: StewardGuideMode;
   guideText?: string;
   taskBoardCard?: boolean;
@@ -488,7 +490,7 @@ export function normalizeStewardConfig(raw: unknown):
   if (raw === null || raw === undefined) return { ok: true, value: null };
   if (typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'steward 必须是对象' };
   const r = raw as Record<string, unknown>;
-  const known = new Set(['enabled', 'chatId', 'guideMode', 'guideText', 'autoJoinNewGroups', 'autoJoinSoloGroups', 'closeHints', 'decisionCards', 'taskHints', 'taskBoardCard', 'vars']);
+  const known = new Set(['enabled', 'chatId', 'dispatchChatId', 'workerBot', 'guideMode', 'guideText', 'autoJoinNewGroups', 'autoJoinSoloGroups', 'closeHints', 'decisionCards', 'taskHints', 'taskBoardCard', 'vars']);
   const unknown = Object.keys(r).filter(k => !known.has(k));
   if (unknown.length) return { ok: false, reason: `steward 有未知字段：${unknown.join(', ')}` };
   if (r.enabled !== undefined && typeof r.enabled !== 'boolean') return { ok: false, reason: 'steward.enabled 必须是布尔值' };
@@ -530,6 +532,20 @@ export function normalizeStewardConfig(raw: unknown):
     }
     chatId = r.chatId;
   }
+  let dispatchChatId: string | undefined;
+  if (r.dispatchChatId !== undefined && r.dispatchChatId !== null && r.dispatchChatId !== '') {
+    if (typeof r.dispatchChatId !== 'string' || !/^oc_[A-Za-z0-9_-]{1,128}$/.test(r.dispatchChatId)) {
+      return { ok: false, reason: 'steward.dispatchChatId 必须是 oc_ 开头的群 ID' };
+    }
+    dispatchChatId = r.dispatchChatId;
+  }
+  let workerBot: string | undefined;
+  if (r.workerBot !== undefined && r.workerBot !== null && r.workerBot !== '') {
+    if (typeof r.workerBot !== 'string' || !/^cli_[A-Za-z0-9_-]{1,128}$/.test(r.workerBot)) {
+      return { ok: false, reason: 'steward.workerBot 必须是 cli_ 开头的 App ID' };
+    }
+    workerBot = r.workerBot;
+  }
   let guideMode: StewardGuideMode | undefined;
   if (r.guideMode !== undefined && r.guideMode !== null) {
     if (r.guideMode !== 'append' && r.guideMode !== 'replace') return { ok: false, reason: 'steward.guideMode 只能是 append 或 replace' };
@@ -548,6 +564,8 @@ export function normalizeStewardConfig(raw: unknown):
   const value: StewardConfig = {
     enabled,
     ...(chatId ? { chatId } : {}),
+    ...(dispatchChatId ? { dispatchChatId } : {}),
+    ...(workerBot ? { workerBot } : {}),
     ...(guideMode && guideMode !== 'append' ? { guideMode } : {}),
     ...(guideText ? { guideText } : {}),
     ...(r.autoJoinNewGroups === false ? { autoJoinNewGroups: false } : {}),
@@ -558,7 +576,7 @@ export function normalizeStewardConfig(raw: unknown):
     ...(r.taskBoardCard === true ? { taskBoardCard: true } : {}),
     ...(vars ? { vars } : {}),
   };
-  if (!value.enabled && !value.chatId && !value.guideMode && !value.guideText
+  if (!value.enabled && !value.chatId && !value.dispatchChatId && !value.workerBot && !value.guideMode && !value.guideText
     && value.autoJoinNewGroups !== false && value.autoJoinSoloGroups !== true && value.closeHints !== true
     && value.decisionCards !== false && value.taskHints !== true && value.taskBoardCard !== true && !value.vars) {
     return { ok: true, value: null };
@@ -837,7 +855,7 @@ export function stewardGuidePreset(locale: Locale, cfg?: StewardConfig): string 
  * guide 输出 = 预置 +（追加 | 替换）。追加时去掉预置里「owner 没有写推进标准」那一节的
  * 占位正文，让自定义整段接在后面——通常自定义里写的就是推进标准。
  */
-export function composeStewardGuide(cfg: StewardConfig | undefined, locale: Locale): string {
+export function composeStewardGuide(cfg: StewardConfig | undefined, locale: Locale, ownerOpenId?: string): string {
   const preset = stewardGuidePreset(locale, cfg);
   const custom = cfg?.guideText?.trim();
   let text: string;
@@ -849,7 +867,13 @@ export function composeStewardGuide(cfg: StewardConfig | undefined, locale: Loca
     text = `${head}\n\n${CUSTOM_HEADING[locale]}\n${custom}`;
   }
   const missing = new Set<string>();
+  const automatic: Record<string, string | undefined> = {
+    '派活群': cfg?.dispatchChatId,
+    '接活bot': cfg?.workerBot,
+    owner: ownerOpenId,
+  };
   const rendered = text.replace(STEWARD_VAR_PLACEHOLDER, (match, key: string) => {
+    if (Object.hasOwn(automatic, key) && automatic[key]) return automatic[key]!;
     if (cfg?.vars && Object.hasOwn(cfg.vars, key)) return cfg.vars[key]!;
     missing.add(key);
     return match;

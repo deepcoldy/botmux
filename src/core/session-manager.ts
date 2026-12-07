@@ -11,6 +11,7 @@ import { deploymentContinuationCandidate, claimDeploymentContinuation, deploymen
 import { canTalk } from '../im/lark/event-dispatcher.js';
 import { isSessionGroup, touchSessionGroup } from '../services/session-groups-store.js';
 import { renderStewardHintBlock } from './decision-board/model.js';
+import { resolveStewardChat } from './decision-board/steward-chat.js';
 import { buildZeroPromptInput, zeroPromptInjectionForBot, sessionPromptInjection, type PromptInjection } from './prompt-injection.js';
 /**
  * Session manager — session helper functions extracted from daemon.ts.
@@ -1136,7 +1137,7 @@ export function renderProjectGroupModeBlock(
 export function renderStewardContextBlock(larkAppId: string | undefined, chatId: string | undefined): string {
   if (!larkAppId || !chatId) return '';
   try {
-    const steward = getBot(larkAppId).config.steward;
+    const steward = resolveStewardChat(larkAppId, getBot(larkAppId).config.steward);
     if (steward?.enabled !== true || steward.chatId !== chatId) return '';
     return renderStewardHintBlock(chatId);
   } catch {
