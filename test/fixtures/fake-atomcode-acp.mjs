@@ -77,12 +77,27 @@ const control = {
 let sessionId;
 let promptId;
 let promptText;
+let pendingCancelTimer;
 const update = u => send({ method: 'session/update', params: { sessionId, update: u } });
 const complete = (text, stopReason = 'end_turn', messageId = 'm-final') => {
   const id = promptId;
   promptId = undefined;
+  clearTimeout(pendingCancelTimer);
+  pendingCancelTimer = undefined;
   update({ sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } });
   if (id !== undefined) send({ id, result: { stopReason } });
+};
+const replyPromptCancelled = (delayMs = 0) => {
+  const idToCancel = promptId;
+  if (idToCancel === undefined) return;
+  promptId = undefined;
+  clearTimeout(pendingCancelTimer);
+  pendingCancelTimer = undefined;
+  if (delayMs > 0) {
+    setTimeout(() => send({ id: idToCancel, result: { stopReason: 'cancelled' } }), delayMs);
+  } else {
+    send({ id: idToCancel, result: { stopReason: 'cancelled' } });
+  }
 };
 
 for await (const line of createInterface({ input: process.stdin })) {
@@ -222,16 +237,10 @@ for await (const line of createInterface({ input: process.stdin })) {
   } else if (method === 'session/cancel') {
     log({ event: 'cancel_received', pid: process.pid });
     const cancelDelay = Number(process.env.ATOMCODE_ACP_CANCEL_DELAY_MS ?? '0');
-    const idToCancel = promptId;
-    promptId = undefined;
-    if (idToCancel !== undefined) {
-      if (cancelDelay > 0) {
-        setTimeout(() => send({ id: idToCancel, result: { stopReason: 'cancelled' } }), cancelDelay);
-      } else {
-        send({ id: idToCancel, result: { stopReason: 'cancelled' } });
-      }
-    }
+    replyPromptCancelled(cancelDelay);
   } else if (method === 'session/prompt') {
+    clearTimeout(pendingCancelTimer);
+    pendingCancelTimer = undefined;
     promptId = id;
     promptText = params.prompt[0].text;
     if (promptText === 'hang') continue;
@@ -446,18 +455,20 @@ for await (const line of createInterface({ input: process.stdin })) {
   } else if (id === 'form-1') {
     if (message.result?.action === 'cancel') {
       log({ event: 'interaction_cancelled', id, result: message.result });
-      const idToCancel = promptId;
-      promptId = undefined;
-      if (idToCancel !== undefined) setTimeout(() => send({ id: idToCancel, result: { stopReason: 'cancelled' } }), 0);
+      if (promptId !== undefined && !pendingCancelTimer) {
+        // Yield briefly so an immediately following session/cancel frame is read and
+        // logged before settling the prompt and letting the parent SIGTERM this child.
+        pendingCancelTimer = setTimeout(() => replyPromptCancelled(0), 50);
+      }
     } else {
       complete(`form:${JSON.stringify(message.result)}`);
     }
   } else if (id === 'perm-1') {
     if (message.result?.outcome?.outcome === 'cancelled') {
       log({ event: 'interaction_cancelled', id, result: message.result });
-      const idToCancel = promptId;
-      promptId = undefined;
-      if (idToCancel !== undefined) setTimeout(() => send({ id: idToCancel, result: { stopReason: 'cancelled' } }), 0);
+      if (promptId !== undefined && !pendingCancelTimer) {
+        pendingCancelTimer = setTimeout(() => replyPromptCancelled(0), 50);
+      }
     } else {
       complete(`perm:${JSON.stringify(message.result)}`);
     }

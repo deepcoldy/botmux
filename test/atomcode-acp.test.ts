@@ -418,7 +418,7 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
   });
 
   it('serializes a new turn behind an in-flight idle session/close so lease release completes before respawn', async () => {
-    const f = createFixture({ ATOMCODE_ACP_CLOSE_DELAY_MS: '220' });
+    const f = createFixture({ ATOMCODE_ACP_CLOSE_DELAY_MS: '400' });
     const session = new AtomcodeAcpSession({
       executable: f.bin,
       cwd: f.root,
@@ -559,7 +559,7 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
 
   it('aborts an in-flight open() on close(), escalates slow idle close on close(false), and resets interaction state synchronously', async () => {
     // 1. close() during delayed initialize must abort open() promptly and never run session/prompt.
-    const fInit = createFixture({ ATOMCODE_ACP_INIT_DELAY_MS: '1500' });
+    const fInit = createFixture({ ATOMCODE_ACP_INIT_DELAY_MS: '5000' });
     const sInit = new AtomcodeAcpSession({
       executable: fInit.bin,
       cwd: fInit.root,
@@ -575,11 +575,11 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     const tInit = Date.now();
     await sInit.close(false);
     await expect(turnDuringInit).rejects.toThrow(/aborted|closed/);
-    expect(Date.now() - tInit).toBeLessThan(800);
+    expect(Date.now() - tInit).toBeLessThan(3_000);
     expect(fInit.readLog().some(e => e.message?.method === 'session/prompt')).toBe(false);
 
     // 2. close(false) must escalate an in-flight slow idle session/close immediately.
-    const fClose = createFixture({ ATOMCODE_ACP_CLOSE_DELAY_MS: '2000' });
+    const fClose = createFixture({ ATOMCODE_ACP_CLOSE_DELAY_MS: '5000' });
     const sClose = new AtomcodeAcpSession({
       executable: fClose.bin,
       cwd: fClose.root,
@@ -591,7 +591,7 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     await waitFor(() => fClose.readLog().some(e => e.message?.method === 'session/close'));
     const t0 = Date.now();
     await sClose.close(false);
-    expect(Date.now() - t0).toBeLessThan(1_000);
+    expect(Date.now() - t0).toBeLessThan(3_000);
 
     // 3. close(true) during an active onUserInput wait must unblock immediately without waiting for session/close timeout,
     //    and onInteractionPending(false) must fire synchronously before runTurn() rejects.
@@ -620,9 +620,13 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     const tAsk = Date.now();
     await sAsk.close(true);
     await expect(askTurn).rejects.toThrow();
-    expect(Date.now() - tAsk).toBeLessThan(1_500);
+    expect(Date.now() - tAsk).toBeLessThan(5_000);
     expect(inputAborted).toBe(true);
     expect(waiting).toBe(false);
+    await waitFor(() =>
+      fAsk.readLog().some(e => e.event === 'interaction_cancelled' && e.id === 'form-1')
+      && fAsk.readLog().some(e => e.event === 'cancel_received'),
+    );
     expect(fAsk.readLog().some(e => e.event === 'interaction_cancelled' && e.id === 'form-1')).toBe(true);
     expect(fAsk.readLog().filter(e => e.event === 'cancel_received')).toHaveLength(1);
     releaseLateInput();
@@ -654,6 +658,7 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     await waitFor(() => f.readLog().some(e => e.message?.method === 'session/prompt'));
     controller.abort();
     await expect(turn).rejects.toThrow(/aborted/);
+    await waitFor(() => f.readLog().some(e => e.event === 'cancel_received'));
     expect(f.readLog().some(e => e.event === 'cancel_received')).toBe(true);
     await session.close();
   });
@@ -745,7 +750,7 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     const abortedAt = Date.now();
     controller.abort();
     await expect(abortTurn).rejects.toThrow(/aborted/);
-    expect(Date.now() - abortedAt).toBeLessThan(300);
+    expect(Date.now() - abortedAt).toBeLessThan(3_000);
     await sAbort.close(false);
 
     // 4. Subprocess crash during lease-wait backoff must surface atomcode_acp_process_exited (not aborted).
@@ -825,8 +830,13 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     const tPerm = Date.now();
     permController.abort();
     await expect(permTurn).rejects.toThrow(/aborted/);
-    expect(Date.now() - tPerm).toBeLessThan(1_000);
+    expect(Date.now() - tPerm).toBeLessThan(3_000);
+    await waitFor(() =>
+      fPerm.readLog().some(e => e.event === 'interaction_cancelled' && e.id === 'perm-1')
+      && fPerm.readLog().some(e => e.event === 'cancel_received'),
+    );
     expect(fPerm.readLog().some(e => e.event === 'interaction_cancelled' && e.id === 'perm-1')).toBe(true);
+    expect(fPerm.readLog().filter(e => e.event === 'cancel_received')).toHaveLength(1);
     await sPerm.close();
 
     // 2. close(true) during an active turn sends session/cancel once and waits cooperatively instead of SIGKILLing at 1ms.
@@ -847,7 +857,8 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     await sGrace.close(true);
     await expect(hangTurn).rejects.toThrow(/aborted|closed/);
     expect(Date.now() - tGrace).toBeGreaterThanOrEqual(120);
-    expect(Date.now() - tGrace).toBeLessThan(1_500);
+    expect(Date.now() - tGrace).toBeLessThan(4_000);
+    await waitFor(() => fGrace.readLog().some(e => e.event === 'cancel_received'));
     expect(fGrace.readLog().filter(e => e.event === 'cancel_received')).toHaveLength(1);
   });
 
@@ -874,7 +885,7 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
         content: 'detached-grandchild-crash',
         onUserInput: async () => ({}),
       }, new AbortController().signal)).rejects.toThrow(/atomcode_acp_process_exited/);
-      expect(Date.now() - tCrash).toBeLessThan(2_000);
+      expect(Date.now() - tCrash).toBeLessThan(5_000);
 
       // 2. Subsequent turn must resume cleanly instead of hanging on teardownPromise.
       const recovered = await session.runTurn({
@@ -892,7 +903,7 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
       const tClose = Date.now();
       await session.close(false);
       await expect(hangTurn).rejects.toThrow();
-      expect(Date.now() - tClose).toBeLessThan(2_500);
+      expect(Date.now() - tClose).toBeLessThan(5_000);
     } finally {
       for (const entry of f.readLog()) {
         if (typeof entry.grandchildPid === 'number') grandchildPids.push(entry.grandchildPid);

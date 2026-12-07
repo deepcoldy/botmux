@@ -597,18 +597,22 @@ class AtomcodeAcpConnection {
         try {
           // Unpark any server-initiated permission/form RPC before session/cancel so
           // AtomCode's inline turn loop does not stay blocked until CANCEL_GRACE_TIMEOUT_MS.
+          // Coalesce into a single stdin write so the child receives both frames together
+          // instead of racing prompt settlement against reading session/cancel.
+          const cancelFrames: string[] = [];
           for (const [reqId, reqMethod] of state.incoming) {
             const cancelResult = reqMethod === 'session/request_permission'
               ? { outcome: { outcome: 'cancelled' } }
               : { action: 'cancel' };
-            this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: reqId, result: cancelResult })}\n`);
+            cancelFrames.push(`${JSON.stringify({ jsonrpc: '2.0', id: reqId, result: cancelResult })}\n`);
           }
           state.incoming.clear();
-          this.child.stdin.write(`${JSON.stringify({
+          cancelFrames.push(`${JSON.stringify({
             jsonrpc: '2.0',
             method: 'session/cancel',
             params: { sessionId: this.sessionId },
           })}\n`);
+          this.child.stdin.write(cancelFrames.join(''));
           // Allow AtomCode to process `session/cancel` and drop `setsid()` bash
           // children before escalating to SIGTERM on the ACP process group.
           cancelTimer = setTimeout(() => this.fail(new Error('atomcode_acp_aborted')), CANCEL_GRACE_TIMEOUT_MS);
