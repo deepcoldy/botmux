@@ -187,6 +187,12 @@ export const BUN_ISOLATED_FILES = new Set([
   // case hit the 180s timeout only alongside token-store siblings; every file
   // passed its isolated retry. Keep the process-spawn suite out of shared batches.
   'test/cli-root-help.test.ts',
+  // Spawns 14+ real qoder-runner processes with nested ACP subprocesses,
+  // loopback Ask HTTP servers, and 8 MiB stdin framing under tight turn-budget
+  // and OSC 7501/777 timing checks; 50-file Bun batch contention caused
+  // waitFor timeouts and stdout framing flakes in shard 1/3 while isolated runs
+  // passed (#4654). Keep its process boundary like the other real-CLI suites.
+  'test/qoder-runner.test.ts',
 ]);
 
 const GLOBAL_ROOTS = new Set([
