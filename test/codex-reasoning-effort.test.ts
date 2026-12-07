@@ -79,9 +79,15 @@ describe('Codex model-aware reasoning efforts', () => {
     expect(codexReasoningEffortsForModel('custom.gpt-6-luna')).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
     expect(codexModelSupportsReasoningEffort('custom.gpt-6-luna', 'max')).toBe(true);
     expect(codexModelSupportsReasoningEffort('custom.gpt-6-luna', 'ultra')).toBe(false);
-    // The keep-rule runs where no catalogue is available; it must agree.
+    // The keep-rule runs where no catalogue is available. A prefix-mapped row
+    // is only a fallback inference about the bare suffix, so a saved level on
+    // the full prefixed slug is kept (a catalogue-backed save may have
+    // verified it); the launch gate adjudicates with the live catalogue. A
+    // direct bare-name row still enforces its verified ceiling.
     expect(cliModelMayKeepReasoningEffort('codex', 'custom.gateway/gpt-6-luna', 'max')).toBe(true);
-    expect(cliModelMayKeepReasoningEffort('codex', 'custom.gateway/gpt-6-luna', 'ultra')).toBe(false);
+    expect(cliModelMayKeepReasoningEffort('codex', 'custom.gateway/gpt-6-luna', 'ultra')).toBe(true);
+    expect(cliModelMayKeepReasoningEffort('codex-app', 'gateway/gpt-6-luna', 'ultra')).toBe(true);
+    expect(cliModelMayKeepReasoningEffort('codex', 'gpt-6-luna', 'ultra')).toBe(false);
   });
 
   it('keeps catalogue lookups on the verbatim slug, not the stripped key', () => {
@@ -90,6 +96,36 @@ describe('Codex model-aware reasoning efforts', () => {
       { slug: 'gpt-6-luna', reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
     ];
     expect(codexReasoningEffortsForModel('gateway/gpt-6-luna', catalog)).toEqual(['low', 'medium', 'high']);
+  });
+
+  it('lets an exact catalogue answer for the full prefixed slug stay catalog-first', () => {
+    // R2 P2 regression: a gateway catalogue may advertise MORE levels for the
+    // exact prefixed slug than the bare model's static row. Prefix normalization
+    // must not turn the inferred fallback row into a cap over that verdict;
+    // catalogue-verified saved levels (e.g. ultra) must survive save and reload.
+    const widePrefixedCatalog = [
+      { slug: 'gateway/gpt-6-luna', reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
+    ];
+    const six = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+    const five = ['low', 'medium', 'high', 'xhigh', 'max'];
+    expect(codexReasoningEffortsForModel('gateway/gpt-6-luna', widePrefixedCatalog)).toEqual(six);
+    expect(codexModelSupportsReasoningEffort('gateway/gpt-6-luna', 'ultra', widePrefixedCatalog)).toBe(true);
+    expect(cliModelMayKeepReasoningEffort('codex', 'gateway/gpt-6-luna', 'ultra')).toBe(true);
+
+    // The direct bare-name row still caps a catalogue that tries to widen it.
+    const wideBareCatalog = [
+      { slug: 'gpt-6-luna', reasoningEfforts: six },
+    ];
+    expect(codexReasoningEffortsForModel('gpt-6-luna', wideBareCatalog)).toEqual(five);
+    expect(codexModelSupportsReasoningEffort('gpt-6-luna', 'ultra', wideBareCatalog)).toBe(false);
+
+    // A catalogue that narrows the prefixed slug still narrows; without any
+    // catalogue answer the stripped fallback row restores the max fix.
+    const narrowPrefixedCatalog = [
+      { slug: 'gateway/gpt-6-luna', reasoningEfforts: ['low', 'medium', 'high'] },
+    ];
+    expect(codexReasoningEffortsForModel('gateway/gpt-6-luna', narrowPrefixedCatalog)).toEqual(['low', 'medium', 'high']);
+    expect(codexReasoningEffortsForModel('gateway/gpt-6-luna')).toEqual(five);
   });
 
   it('fails closed to the four-level common intersection for unknown models', () => {
