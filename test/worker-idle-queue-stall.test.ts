@@ -990,6 +990,83 @@ describe('held bot→bot input at the real worker drain', () => {
     }
   });
 
+  // R2 P2 (PR #4771): the flush-start promotion targets the active turn. The
+  // async settleInputBox check can span that turn's terminal; the stale reorder
+  // must be rolled back so the earlier held bot dequeues first.
+  const controllableSettle = (h: Record<string, any>) => {
+    let resolveSettle: () => void = () => {};
+    const settled = new Promise<void>((resolve) => { resolveSettle = resolve; });
+    let entered: () => void = () => {};
+    const enteredP = new Promise<void>((resolve) => { entered = resolve; });
+    const settleMock = vi.fn(async () => {
+      entered();
+      await settled;
+      return undefined;
+    });
+    h.openingInputBoxSettled = false;
+    h.inputBoxJudgeable = () => true;
+    h.adapterInputHandle = (target: unknown) => target;
+    h.cliAdapter = { settleInputBox: settleMock };
+    return { entered: () => enteredP, resolve: () => resolveSettle(), mock: settleMock };
+  };
+  const recordDequeueBoundary = (h: Record<string, any>) => {
+    const dequeued: string[] = [];
+    h.freshnessInputQueue = {
+      takeNormal: vi.fn(() => {
+        const head = h.pendingMessages.shift();
+        if (head) dequeued.push(head.turnId);
+        return undefined; // record selection at the real dequeue seam, no CLI write
+      }),
+    };
+    return dequeued;
+  };
+
+  it('rolls back a promoted bot @steer when the target turn ends during the settle await, keeping held bots first', async () => {
+    const h = harness('claude-code');
+    h.isPromptReady = false;
+    h.backgroundWaitTasks = 1;
+    h.pendingMessages = [heldBot(), steeredBot()];
+    const settle = controllableSettle(h);
+    const dequeued = recordDequeueBoundary(h);
+    const flushP = h.flushPending();
+    await vi.waitFor(() => expect(settle.mock).toHaveBeenCalledOnce(), { timeout: 5000 });
+    await settle.entered();
+    // The running turn terminates while the settle async check is in flight.
+    h.activeTurnAuthority.clear();
+    h.isPromptReady = false;
+    settle.resolve();
+    await flushP;
+    expect(dequeued).toEqual(['om_bot']);
+    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_steer']);
+  });
+
+  it('keeps the promoted bot @steer ahead when the target turn stays active through the settle await', async () => {
+    const h = harness('claude-code');
+    h.isPromptReady = false;
+    h.pendingMessages = [heldBot(), steeredBot()];
+    const settle = controllableSettle(h);
+    const dequeued = recordDequeueBoundary(h);
+    const flushP = h.flushPending();
+    await vi.waitFor(() => expect(settle.mock).toHaveBeenCalledOnce(), { timeout: 5000 });
+    await settle.entered();
+    settle.resolve(); // the authority on 'old-attribution' stays active
+    await flushP;
+    expect(dequeued).toEqual(['om_steer']);
+    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_bot']);
+  });
+
+  it('selects the earlier held bot first when the turn already ended before the flush', async () => {
+    const h = harness('claude-code');
+    h.isPromptReady = false;
+    h.backgroundWaitTasks = 1;
+    h.activeTurnAuthority.clear();
+    h.pendingMessages = [heldBot(), steeredBot()];
+    const dequeued = recordDequeueBoundary(h);
+    await h.flushPending();
+    expect(dequeued).toEqual(['om_bot']);
+    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_steer']);
+  });
+
   it('keeps the principal gate when cross-principal isolation is on', async () => {
     const h = harness('claude-code');
     h.crossPrincipalIsolationOn = () => true;

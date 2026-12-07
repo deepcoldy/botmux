@@ -37093,6 +37093,29 @@ function traexPersistentReattachSteeringFence(item?: PendingCliInput):
   return physical ? { ...physical, item } : undefined;
 }
 
+/**
+ * Descriptor for the most recent flush-start promotion of an interactive input
+ * (a human follow-up or an authorized foreign-bot `@steer`) past a held
+ * bot/schedule prefix, plus the prefix length it crossed. The reorder is only
+ * valid while the turn it targets is still alive: flushPending awaits several
+ * async admission checks (settleInputBox, the TraeX question page, scheduled
+ * admission) after promoting, and a turn terminal can land inside that window.
+ * The pre-dequeue re-validation rolls a STALE BOT @steer reorder back so the
+ * earlier held bot inputs keep FIFO order instead of the late steer opening
+ * its own turn out of order (PR #4771 R2 P2). Human/schedule promotions keep
+ * their existing boundary semantics and are recorded but never rolled back by
+ * this guard. Module state in production; the worker-function harness resolves
+ * this free variable through its scope proxy.
+ */
+let pendingInterruptionPromotion: {
+  targetTurnId?: string;
+  movedTurnId?: string;
+  prefixLength: number;
+  /** Only the new foreign-bot @steer crossing gets the stale-reorder rollback;
+   *  human/schedule promotions keep their existing boundary semantics. */
+  steeredBot: boolean;
+} | null = null;
+
 /** Reorder only an authorized interactive steer, never settle its host turn. */
 function promotePendingHumanInterruption(): boolean {
   if (!backend || !cliAdapter || cliRestartInProgress || currentInputDeliveryQuarantine()) return false;
@@ -37140,9 +37163,19 @@ function promotePendingHumanInterruption(): boolean {
     // change a human's delivery); any schedule in it keeps the principal gate.
     // A Codex RPC native turn takes only a human steer (hybridRpcInputMaySteer),
     // so a bot's @steer moved to the head there would only overtake the held bots.
+    const promotionTarget = activeTurnAuthority.snapshot();
     return promoteInteractiveInputPastSchedules(pendingMessages, input =>
       !activeTurnAuthority.blocks(turnAuthorityIdentity(input)),
-    input => !activeTurnBlocks(input), !codexRpcEngine);
+    input => !activeTurnBlocks(input), !codexRpcEngine,
+    info => {
+      pendingInterruptionPromotion = {
+        targetTurnId: promotionTarget?.turnId,
+        // The pure function has already unshifted the moved item to the head.
+        movedTurnId: pendingMessages[0]?.turnId,
+        prefixLength: info.prefixLength,
+        steeredBot: pendingMessages[0]?.steeredBotInput === true,
+      };
+    });
   }
   return false;
 }
@@ -38016,6 +38049,25 @@ async function flushPending(): Promise<void> {
         && !hybridRpcInputMaySteer(catalogAdmissionHead, codexRpcEngine.activeNativeTurnId)) {
         keepPromptReadyAfterHold();
         break;
+      }
+      // Re-validate the flush-start promotion after every async admission await
+      // above (settleInputBox / question page / scheduled admission). If the
+      // active turn the promoted interactive input was meant to steer has
+      // already closed (a turn terminal landed mid-await), the reorder is stale:
+      // move the promoted head back behind the prefix it crossed so the
+      // restored FIFO head — the earlier held bot input — is what takeNormal
+      // dequeues first. Without this the late steer would open its own turn
+      // ahead of messages that arrived before it (PR #4771 R2 P2).
+      const stalePromotion = pendingInterruptionPromotion;
+      pendingInterruptionPromotion = null;
+      if (stalePromotion
+        && stalePromotion.steeredBot
+        && stalePromotion.prefixLength > 0
+        && pendingMessages[0]?.turnId === stalePromotion.movedTurnId
+        && activeTurnAuthority.snapshot()?.turnId !== stalePromotion.targetTurnId) {
+        const promotedHead = pendingMessages.shift()!;
+        const restoreAt = Math.min(stalePromotion.prefixLength, pendingMessages.length);
+        pendingMessages.splice(restoreAt, 0, promotedHead);
       }
       const item = freshnessInputQueue.takeNormal();
       if (!item) break;

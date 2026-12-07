@@ -489,6 +489,7 @@ function promoteInteractiveInputPastPrefix(
   isBlockedSchedule: (item: PendingCliInput) => boolean,
   requireSerialSchedule = true,
   admitsSteeredBot: () => boolean = () => false,
+  onPromoted?: (info: { fromIndex: number; prefixLength: number }) => void,
 ): boolean {
   let index = 0;
   while (index < pending.length) {
@@ -509,6 +510,10 @@ function promoteInteractiveInputPastPrefix(
     || input.traexAutoModelRecovery || !mayControlActiveTurn(input)) return false;
   pending.splice(index, 1);
   pending.unshift(input);
+  // `index` is both the moved item's original position and the length of the
+  // prefix it crossed; callers use it to roll the reorder back if the targeted
+  // turn closes during the flush's async admission checks.
+  onPromoted?.({ fromIndex: index, prefixLength: index });
   return true;
 }
 
@@ -574,6 +579,7 @@ export function promoteInteractiveInputPastSchedules(
   mayControlActiveTurn: (input: PendingCliInput) => boolean,
   mayJoinPastHeldBots?: (input: PendingCliInput) => boolean,
   steeredBotsMayJoin = false,
+  onPromoted?: (info: { fromIndex: number; prefixLength: number }) => void,
 ): boolean {
   let prefixHasSchedule = false;
   return promoteInteractiveInputPastPrefix(pending,
@@ -586,7 +592,8 @@ export function promoteInteractiveInputPastSchedules(
       return !!mayJoinPastHeldBots && isHeldBotInput(item);
     },
     true,
-    () => steeredBotsMayJoin && !!mayJoinPastHeldBots && !prefixHasSchedule);
+    () => steeredBotsMayJoin && !!mayJoinPastHeldBots && !prefixHasSchedule,
+    onPromoted);
 }
 
 /** A quota hold applies only to automatic ticks, not to an owner's urgent input.
