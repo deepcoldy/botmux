@@ -188,6 +188,13 @@ function supervisorMayBeActive(result: PluginSupervisorResult | undefined): bool
   return ownerLockMayBeActive();
 }
 
+export function supervisorIdentityConflict(result: PluginSupervisorResult | undefined): boolean {
+  if (supervisorProvenActive()) return false;
+  if (!result || supervisorProcessExited(result.pid)) return false;
+  // A live but unverified or contradictory identity is never a recovery host.
+  return true;
+}
+
 function externalEnvInheritanceHostRequired(): Error {
   return new Error('plugin_supervisor_env_inheritance_unsupported: '
     + 'a legacy or unverified plugin supervisor may be active; '

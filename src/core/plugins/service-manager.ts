@@ -37,7 +37,7 @@ import {
 import { PLUGIN_WEBHOOK_TOKEN_ENV } from './webhooks/protocol.js';
 import { loadPluginServiceDefinition, type PluginServiceDefinition } from './runtime.js';
 import { resolvePluginServiceRuntime, PLUGIN_SERVICE_RUNTIME_PLACEHOLDER_COMMAND } from './service-runtime.js';
-import { changeAllPluginServicesStopped, changePluginService, pluginSupervisorAlive, readPluginProcesses, shutdownPluginSupervisor, type PluginProcessInfo } from './supervisor-client.js';
+import { changeAllPluginServicesStopped, changePluginService, pluginSupervisorAlive, readPluginProcesses, shutdownPluginSupervisor, supervisorIdentityConflict, type PluginProcessInfo } from './supervisor-client.js';
 import {
   ensurePluginServicePreload, pluginServiceName, pluginSupervisorDir,
   readPluginSupervisorDesired, readPluginSupervisorResult, readPluginSupervisorState, type PluginServiceSpec,
@@ -567,18 +567,35 @@ export async function stopPluginServices(
   options: { autoOnly?: boolean; shutdownSupervisor?: boolean } = {},
 ): Promise<PluginServiceReport[]> {
   return withPluginServiceLock(async () => {
-    const beforeShutdown = options.shutdownSupervisor ? readPluginProcesses() : undefined;
+    const beforeShutdown = options.shutdownSupervisor ? (() => {
+      try { return readPluginProcesses(); } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        // A dead result may have lost its process projection. Recovery below
+        // reconstructs it; corrupt rows and identity conflicts remain fatal.
+        if (message === 'plugin_supervisor_missing_process_state'
+          || message.startsWith('plugin_supervisor_missing_process:')) return [];
+        throw error;
+      }
+    })() : undefined;
     const desired = options.shutdownSupervisor ? readPluginSupervisorDesired() : undefined;
     const result = options.shutdownSupervisor ? readPluginSupervisorResult() : undefined;
+    const hostState = options.shutdownSupervisor ? readPluginSupervisorState() : undefined;
     const recoveryEvidence = result !== undefined
       || existsSync(join(pluginSupervisorDir(), 'owner.lock'))
-      || (readPluginSupervisorState()?.supervisorPid ?? 0) > 0;
-    const atomicRecovery = !!desired && Object.values(desired.services).some(item => item.running)
-      && !pluginSupervisorAlive(result) && recoveryEvidence;
+      || (hostState?.supervisorPid ?? 0) > 0;
+    const shutdownIncomplete = !!desired && (
+      Object.values(desired.services).some(item => item.running)
+      || existsSync(join(pluginSupervisorDir(), 'owner.lock'))
+      || (hostState?.supervisorPid ?? 0) > 0
+      || !!hostState?.procs.some(proc => proc.pid > 1 || proc.status === 'online' || proc.status === 'launching')
+      || (result !== undefined && !hostState)
+    );
+    const atomicRecovery = shutdownIncomplete && !pluginSupervisorAlive(result)
+      && recoveryEvidence && !supervisorIdentityConflict(result);
     if (atomicRecovery) {
-      // Cover every running desired BEFORE any per-member stopped shortcut or
-      // recovery launch. A dead but fully identified result must not bypass
-      // this atomic stop and resurrect siblings on a later single start.
+      // Cover running desired AND unfinished owner state BEFORE any per-member
+      // stopped shortcut or recovery launch. Even desired.running=false must
+      // not strand a live owner lock / supervisorPid / process projection.
       await changeAllPluginServicesStopped();
     }
     const reports: PluginServiceReport[] = [];

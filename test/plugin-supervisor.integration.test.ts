@@ -522,6 +522,44 @@ describe('plugin services on the built-in supervisor', () => {
     expect(JSON.parse(readFileSync(join(home, 'dead-result-b.ready'), 'utf8')).pid).toBe(childPids[1]);
   }, 45_000);
 
+  it.each(['full-result', 'missing-result', 'missing-process-start', 'empty-owner-missing-result'])(
+    'recovers a half-shutdown state twice without resurrecting a sibling: %s', async mode => {
+      const ids = ['half-a', 'half-b'];
+      for (const id of ids) fixture(id, { envInheritance: 'system' });
+      await startPluginServices(ids);
+      for (const id of ids) {
+        await ready(id);
+        await changePluginService(id, 'stop');
+      }
+      const owner = readPluginSupervisorResult()!.pid;
+      process.kill(owner, 'SIGKILL');
+      await until(() => !pidAlive(owner), 'half-shutdown host exit');
+      const ownerLock = join(pluginSupervisorDir(), 'owner.lock');
+      if (mode === 'missing-result' || mode === 'empty-owner-missing-result') {
+        rmSync(pluginSupervisorResultPath(), { force: true });
+      } else if (mode === 'missing-process-start') {
+        const current = readPluginSupervisorResult()!;
+        writeFileSync(pluginSupervisorResultPath(), JSON.stringify({ ...current, processStart: undefined }));
+      } else if (mode === 'empty-owner-missing-result') {
+        writeFileSync(ownerLock, '');
+        const old = new Date(Date.now() - 2_000);
+        utimesSync(ownerLock, old, old);
+      }
+
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        await stopPluginServices(undefined, { shutdownSupervisor: true });
+      }
+      const desired = readPluginSupervisorDesired();
+      for (const id of ids) expect(desired.services[id].running).toBe(false);
+      expect(existsSync(ownerLock)).toBe(false);
+      expect(readFleetState(pluginSupervisorStatePath())!.supervisorPid).toBe(0);
+
+      await startPluginServices([ids[0]]);
+      await ready(ids[0]);
+      expect(proc(ids[1])?.pid).toBeUndefined();
+      expect(proc(ids[1])?.status).toBe('stopped');
+    }, 60_000);
+
   it('rejects a legacy ACK and rolls back the admitted system service', async () => {
     const { record } = fixture('downgraded-ack');
     const definition = (await loadPluginServiceDefinition(record))!;
