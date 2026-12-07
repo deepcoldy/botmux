@@ -191,6 +191,7 @@ describe('screen_update working -> idle CoT finalization (real adapter registry)
     ['kimi', { cliId: 'kimi' }],
     ['dsh-tui without a runner terminal', { cliId: 'dsh', dshRuntime: 'tui' }],
     ['cursor with scratch disabling the host bridge', { cliId: 'cursor', scratch: true }],
+    ['opencode2 with scratch disabling the host bridge', { cliId: 'opencode2', scratch: true }],
     ['antigravity with scratch hiding the transcript', { cliId: 'antigravity', scratch: true }],
     ['adopted seed without a spawned Claude-family bridge', { cliId: 'seed', adopted: true }],
   ])('finalizes CoT on working -> idle for %s', (_label, opts) => {
