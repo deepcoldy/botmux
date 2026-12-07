@@ -1,0 +1,174 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  localInviteJsonStatus,
+  parseBotsInviteMode,
+  resolveInviteBotRefs,
+  runLocalInvite,
+  type InviteTarget,
+  type LocalInviteDeps,
+} from '../src/cli/bots-invite-local.js';
+
+describe('parseBotsInviteMode', () => {
+  it('keeps platform mode when --bot is absent', () => {
+    expect(parseBotsInviteMode(['--chat', 'oc_1', '--team', 't', '--agent', 'cli_a'])).toEqual({ kind: 'platform' });
+    expect(parseBotsInviteMode([])).toEqual({ kind: 'platform' });
+  });
+
+  it('parses local mode with dedup, optional --chat and --json-status', () => {
+    expect(parseBotsInviteMode(['--bot', 'Alex', '--bot=Steve', '--bot', 'Alex', '--json-status'])).toEqual({
+      kind: 'local', chatId: undefined, botRefs: ['Alex', 'Steve'], jsonStatus: true,
+    });
+    expect(parseBotsInviteMode(['--chat', 'oc_9', '--bot', 'cli_x'])).toEqual({
+      kind: 'local', chatId: 'oc_9', botRefs: ['cli_x'], jsonStatus: false,
+    });
+  });
+
+  it('rejects mixing --bot with --team or --agent', () => {
+    expect(parseBotsInviteMode(['--bot', 'Alex', '--team', 't']).kind).toBe('error');
+    expect(parseBotsInviteMode(['--bot', 'Alex', '--agent=cli_a']).kind).toBe('error');
+  });
+
+  it('rejects a --bot or --chat without value and conflicting --chat', () => {
+    expect(parseBotsInviteMode(['--bot']).kind).toBe('error');
+    expect(parseBotsInviteMode(['--bot', '--json-status']).kind).toBe('error');
+    expect(parseBotsInviteMode(['--bot', 'A', '--chat']).kind).toBe('error');
+    expect(parseBotsInviteMode(['--bot', 'A', '--chat', 'oc_1', '--chat', 'oc_2']).kind).toBe('error');
+  });
+});
+
+describe('resolveInviteBotRefs', () => {
+  const rosters = {
+    localConfigs: [
+      { larkAppId: 'cli_local_a', cliId: 'claude-code' },
+      { larkAppId: 'cli_local_b', cliId: 'codex' },
+    ],
+    localBotInfo: [
+      { larkAppId: 'cli_local_a', botName: 'Steve' },
+      { larkAppId: 'cli_local_b', botName: 'Alex' },
+    ],
+    teamDirectory: [
+      { larkAppId: 'cli_remote_e', botName: 'Evoker', source: 'http://hub/jum' },
+      { larkAppId: 'cli_remote_dup', botName: 'Alex', source: 'http://hub/other' },
+      // the same local app also listed by the federation roster
+      { larkAppId: 'cli_local_a', botName: 'Steve', source: 'http://hub/Mac' },
+    ],
+  };
+
+  it('resolves local names, remote names and app ids', () => {
+    const r = resolveInviteBotRefs(['steve', 'Evoker', 'cli_local_b'], rosters);
+    expect(r.invalid).toEqual([]);
+    expect(r.ambiguous).toEqual([]);
+    expect(r.targets).toEqual([
+      { larkAppId: 'cli_local_a', botName: 'Steve', source: 'local' },
+      { larkAppId: 'cli_remote_e', botName: 'Evoker', source: 'http://hub/jum' },
+      { larkAppId: 'cli_local_b', botName: 'Alex', source: 'local' },
+    ]);
+  });
+
+  it('reports a name shared by a local and a remote app as ambiguous', () => {
+    const r = resolveInviteBotRefs(['Alex'], rosters);
+    expect(r.targets).toEqual([]);
+    expect(r.ambiguous).toHaveLength(1);
+    expect(r.ambiguous[0].candidates.map(c => c.larkAppId).sort()).toEqual(['cli_local_b', 'cli_remote_dup']);
+  });
+
+  it('an explicit app id settles the ambiguity', () => {
+    const r = resolveInviteBotRefs(['cli_remote_dup'], rosters);
+    expect(r.targets).toEqual([{ larkAppId: 'cli_remote_dup', botName: 'Alex', source: 'http://hub/other' }]);
+  });
+
+  it('rejects unknown names and app ids that are in no roster', () => {
+    const r = resolveInviteBotRefs(['Nobody', 'cli_stranger'], rosters);
+    expect(r.targets).toEqual([]);
+    expect(r.invalid).toEqual(['Nobody', 'cli_stranger']);
+  });
+
+  it('falls back to a local cliId and dedups repeated targets', () => {
+    const r = resolveInviteBotRefs(['codex', 'Alex-not', 'cli_local_b'], {
+      ...rosters,
+      localBotInfo: [{ larkAppId: 'cli_local_a', botName: 'Steve' }],
+      teamDirectory: [],
+    });
+    expect(r.targets.map(t => t.larkAppId)).toEqual(['cli_local_b']);
+    expect(r.invalid).toEqual(['Alex-not']);
+  });
+
+  it('does not resolve a cliId against remote bots', () => {
+    const r = resolveInviteBotRefs(['claude-code'], {
+      localConfigs: [],
+      localBotInfo: [],
+      teamDirectory: [{ larkAppId: 'cli_r', botName: 'R', source: 'hub' }],
+    });
+    expect(r.invalid).toEqual(['claude-code']);
+  });
+});
+
+describe('runLocalInvite', () => {
+  const t = (id: string, name = id): InviteTarget => ({ larkAppId: id, botName: name, source: 'local' });
+  const deps = (over: Partial<LocalInviteDeps> = {}): LocalInviteDeps => ({
+    chatMode: vi.fn(async () => 'group' as const),
+    isHallChat: vi.fn(() => false),
+    botAppIdsInChat: vi.fn(async () => new Set<string>()),
+    addBots: vi.fn(async (_p: string, _c: string, ids: string[]) => ids.map(id => ({ id, ok: true }))),
+    ...over,
+  });
+
+  it('refuses hall, p2p and unknown chats before any write', async () => {
+    for (const [over, refused] of [
+      [{ isHallChat: () => true }, 'hall'],
+      [{ chatMode: async () => 'p2p' as const }, 'p2p'],
+      [{ chatMode: async () => 'unknown' as const }, 'chat_unknown'],
+    ] as const) {
+      const d = deps(over as Partial<LocalInviteDeps>);
+      const r = await runLocalInvite({ proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_a')] }, d);
+      expect(r).toEqual({ ok: false, refused, chatId: 'oc_1' });
+      expect(d.addBots).not.toHaveBeenCalled();
+    }
+  });
+
+  it('skips the proxy and bots already in the chat', async () => {
+    const d = deps({ botAppIdsInChat: async () => new Set(['cli_in']) });
+    const r = await runLocalInvite({
+      proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_p'), t('cli_in'), t('cli_new')],
+    }, d);
+    expect(r).toMatchObject({ ok: true, added: [t('cli_new')], already: [t('cli_p'), t('cli_in')], failed: [] });
+    expect(d.addBots).toHaveBeenCalledTimes(1);
+    expect(d.addBots).toHaveBeenCalledWith('cli_p', 'oc_1', ['cli_new']);
+  });
+
+  it('still invites when the member list cannot be read', async () => {
+    const warn = vi.fn();
+    const d = deps({ botAppIdsInChat: async () => { throw new Error('boom'); }, warn });
+    const r = await runLocalInvite({ proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_a')] }, d);
+    expect(r).toMatchObject({ ok: true, added: [t('cli_a')] });
+    expect(warn).toHaveBeenCalled();
+  });
+
+  it('batches by 5 and retries one by one when a whole batch fails', async () => {
+    const ids = ['a', 'b', 'c', 'd', 'e', 'f'].map(x => `cli_${x}`);
+    const addBots = vi.fn(async (_p: string, _c: string, batch: string[]) => {
+      if (batch.length > 1 && batch.includes('cli_c')) return batch.map(id => ({ id, ok: false, error: 'bad batch' }));
+      return batch.map(id => (id === 'cli_c' ? { id, ok: false, error: 'invalid_id' } : { id, ok: true }));
+    });
+    const r = await runLocalInvite({ proxyAppId: 'cli_p', chatId: 'oc_1', targets: ids.map(id => t(id)) }, deps({ addBots }));
+    expect(addBots.mock.calls.map(c => c[2])).toEqual([
+      ['cli_a', 'cli_b', 'cli_c', 'cli_d', 'cli_e'],
+      ['cli_a'], ['cli_b'], ['cli_c'], ['cli_d'], ['cli_e'],
+      ['cli_f'],
+    ]);
+    if (!('added' in r)) throw new Error('unexpected refusal');
+    expect(r.ok).toBe(false);
+    expect(r.added.map(x => x.larkAppId)).toEqual(['cli_a', 'cli_b', 'cli_d', 'cli_e', 'cli_f']);
+    expect(r.failed).toEqual([{ target: t('cli_c'), error: 'invalid_id' }]);
+    expect(localInviteJsonStatus(r)).toEqual({
+      ok: false,
+      chatId: 'oc_1',
+      invalidBotIds: ['cli_c'],
+      invalidOwnerUnionIds: [],
+      teamId: null,
+      mode: 'local',
+      added: ['cli_a', 'cli_b', 'cli_d', 'cli_e', 'cli_f'],
+      already: [],
+    });
+  });
+});

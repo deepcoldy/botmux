@@ -1,0 +1,250 @@
+/**
+ * `botmux bots invite --bot <name|larkAppId>...` — the local + federation mode of
+ * "add bots to an EXISTING chat", mirroring `create-group --bot`.
+ *
+ * The platform mode (`--team` + `--agent`) needs a central-platform binding; a
+ * LAN federation without one could create a new group with remote bots
+ * (`create-group --bot`, team-bot-directory) but could not add them to the group
+ * it is already in. This module holds the pure pieces of that path so they can be
+ * tested without Lark or a daemon:
+ *
+ *  - {@link parseBotsInviteMode}: picks platform vs local mode; `--bot` together
+ *    with `--team`/`--agent` is an error, never a guess.
+ *  - {@link resolveInviteBotRefs}: resolves refs against the local roster
+ *    (bots.json + bots-info.json) and the team directory (platform team +
+ *    federation rosters) MERGED and de-duplicated by appId, exactly like in-group
+ *    `/invite`: one app → target; several apps under one name → ambiguous (the
+ *    caller must use the larkAppId); nothing → invalid. A bare `cli_…` id that is
+ *    in neither roster is rejected — this command is not a way to add arbitrary
+ *    apps.
+ *  - {@link runLocalInvite}: refuses p2p / unknown chat modes and the bot hall,
+ *    skips bots already in the chat, then adds the rest through the proxy bot in
+ *    batches, retrying one by one when a whole batch fails (same fallback as
+ *    `/invite` and group-creator).
+ *
+ * Authorization (who may run it, which bot acts as proxy, which chat) is decided
+ * by the CLI glue in cli.ts before any of this runs.
+ */
+
+export type BotsInviteMode =
+  | { kind: 'platform' }
+  | { kind: 'local'; chatId?: string; botRefs: string[]; jsonStatus: boolean }
+  | { kind: 'error'; error: string };
+
+function flagValues(args: readonly string[], flag: string): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === flag) {
+      const next = args[i + 1];
+      if (next === undefined || next.startsWith('--')) out.push('');
+      else { out.push(next); i++; }
+    } else if (a.startsWith(flag + '=')) {
+      out.push(a.slice(flag.length + 1));
+    }
+  }
+  return out;
+}
+
+function hasFlag(args: readonly string[], flag: string): boolean {
+  return args.some(a => a === flag || a.startsWith(flag + '='));
+}
+
+export const BOTS_INVITE_LOCAL_USAGE =
+  '用法: botmux bots invite [--chat <chatId>] --bot <name|larkAppId> [--bot ...] [--json-status]';
+
+/** Platform mode stays the default; `--bot` selects the local/federation mode. */
+export function parseBotsInviteMode(rest: readonly string[]): BotsInviteMode {
+  if (!hasFlag(rest, '--bot')) return { kind: 'platform' };
+  if (hasFlag(rest, '--team') || hasFlag(rest, '--agent')) {
+    return {
+      kind: 'error',
+      error: '--bot（本机/联邦模式）不能和 --team / --agent（平台模式）一起用，请二选一。',
+    };
+  }
+  const rawRefs = flagValues(rest, '--bot');
+  if (rawRefs.some(r => !r.trim())) {
+    return { kind: 'error', error: `--bot 后面要跟 bot 名字或 larkAppId。\n${BOTS_INVITE_LOCAL_USAGE}` };
+  }
+  const botRefs = [...new Set(rawRefs.map(r => r.trim()))];
+  const chats = flagValues(rest, '--chat').map(c => c.trim());
+  if (chats.some(c => !c)) {
+    return { kind: 'error', error: `--chat 后面要跟群 chatId（oc_…）。\n${BOTS_INVITE_LOCAL_USAGE}` };
+  }
+  if (new Set(chats).size > 1) {
+    return { kind: 'error', error: '--chat 只能指定一个群。' };
+  }
+  return {
+    kind: 'local',
+    chatId: chats[0],
+    botRefs,
+    jsonStatus: rest.includes('--json-status'),
+  };
+}
+
+export interface InviteTarget {
+  larkAppId: string;
+  botName: string;
+  /** `local` for this deployment; otherwise the team-directory source label. */
+  source: string;
+}
+
+export interface ResolvedInviteRefs {
+  targets: InviteTarget[];
+  ambiguous: Array<{ ref: string; candidates: InviteTarget[] }>;
+  invalid: string[];
+}
+
+export interface InviteRosters {
+  /** bots.json of this deployment (may be empty when the CLI is read-isolated). */
+  localConfigs: ReadonlyArray<{ larkAppId: string; cliId?: string }>;
+  /** bots-info.json of this deployment. */
+  localBotInfo: ReadonlyArray<{ larkAppId: string; botName: string | null }>;
+  /** Platform team + federation rosters (team-bot-directory). */
+  teamDirectory: ReadonlyArray<{ larkAppId: string; botName: string; source: string }>;
+}
+
+/**
+ * Resolve `--bot` refs. Local and team candidates are merged before deciding, so
+ * a same-named bot on another machine is reported as ambiguous instead of the
+ * local one being picked silently.
+ */
+export function resolveInviteBotRefs(refs: readonly string[], rosters: InviteRosters): ResolvedInviteRefs {
+  const localName = new Map<string, string>();
+  for (const b of rosters.localBotInfo) if (b.botName) localName.set(b.larkAppId, b.botName);
+
+  const candidates: InviteTarget[] = [];
+  for (const c of rosters.localConfigs) {
+    candidates.push({ larkAppId: c.larkAppId, botName: localName.get(c.larkAppId) ?? c.cliId ?? c.larkAppId, source: 'local' });
+  }
+  for (const b of rosters.localBotInfo) {
+    if (!b.botName) continue;
+    candidates.push({ larkAppId: b.larkAppId, botName: b.botName, source: 'local' });
+  }
+  for (const d of rosters.teamDirectory) {
+    candidates.push({ larkAppId: d.larkAppId, botName: d.botName, source: d.source });
+  }
+  const cliIdOf = new Map<string, string>();
+  for (const c of rosters.localConfigs) if (c.cliId) cliIdOf.set(c.larkAppId, c.cliId);
+
+  const out: ResolvedInviteRefs = { targets: [], ambiguous: [], invalid: [] };
+  const seen = new Set<string>();
+  for (const raw of refs) {
+    const ref = raw.trim();
+    if (!ref) continue;
+    let hits = candidates.filter(c => c.larkAppId === ref);
+    if (hits.length === 0) {
+      const lower = ref.toLowerCase();
+      hits = candidates.filter(c => c.botName.trim().toLowerCase() === lower);
+      if (hits.length === 0) {
+        // cliId is only a fallback for local bots whose name is not known yet.
+        hits = candidates.filter(c => c.source === 'local' && cliIdOf.get(c.larkAppId)?.toLowerCase() === lower);
+      }
+    }
+    // One entry per app; prefer the local label (this deployment knows it best).
+    const byApp = new Map<string, InviteTarget>();
+    for (const h of hits) {
+      const prev = byApp.get(h.larkAppId);
+      if (!prev || (prev.source !== 'local' && h.source === 'local')) byApp.set(h.larkAppId, h);
+    }
+    const apps = [...byApp.values()];
+    if (apps.length === 0) out.invalid.push(ref);
+    else if (apps.length > 1) out.ambiguous.push({ ref, candidates: apps });
+    else if (!seen.has(apps[0].larkAppId)) {
+      seen.add(apps[0].larkAppId);
+      out.targets.push(apps[0]);
+    }
+  }
+  return out;
+}
+
+export interface LocalInviteDeps {
+  /** Strict chat-mode lookup through the proxy bot; `unknown` when it cannot tell. */
+  chatMode(proxyAppId: string, chatId: string): Promise<'group' | 'topic' | 'p2p' | 'unknown'>;
+  isHallChat(chatId: string): boolean;
+  /** App ids of bots already in the chat. May throw — detection is best-effort. */
+  botAppIdsInChat(proxyAppId: string, chatId: string): Promise<Set<string>>;
+  addBots(proxyAppId: string, chatId: string, appIds: string[]): Promise<Array<{ id: string; ok: boolean; error?: string }>>;
+  warn?(message: string): void;
+}
+
+export type LocalInviteResult =
+  | { ok: false; refused: 'p2p' | 'hall' | 'chat_unknown'; chatId: string }
+  | {
+      ok: boolean;
+      chatId: string;
+      added: InviteTarget[];
+      already: InviteTarget[];
+      failed: Array<{ target: InviteTarget; error: string }>;
+    };
+
+/** Feishu's chatMembers.create rejects id lists above ~5 (see group-creator). */
+export const LOCAL_INVITE_BATCH_SIZE = 5;
+
+export async function runLocalInvite(
+  input: { proxyAppId: string; chatId: string; targets: readonly InviteTarget[] },
+  deps: LocalInviteDeps,
+): Promise<LocalInviteResult> {
+  const { proxyAppId, chatId } = input;
+  if (deps.isHallChat(chatId)) return { ok: false, refused: 'hall', chatId };
+  const mode = await deps.chatMode(proxyAppId, chatId);
+  if (mode === 'p2p') return { ok: false, refused: 'p2p', chatId };
+  if (mode === 'unknown') return { ok: false, refused: 'chat_unknown', chatId };
+
+  let present = new Set<string>();
+  try {
+    present = await deps.botAppIdsInChat(proxyAppId, chatId);
+  } catch (err) {
+    deps.warn?.(`读取群内 bot 列表失败，「已在群内」判断降级为由飞书加成员接口兜底：${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  const already: InviteTarget[] = [];
+  const toAdd: InviteTarget[] = [];
+  for (const t of input.targets) {
+    if (t.larkAppId === proxyAppId || present.has(t.larkAppId)) already.push(t);
+    else toAdd.push(t);
+  }
+
+  const byId = new Map(toAdd.map(t => [t.larkAppId, t]));
+  const results = new Map<string, { ok: boolean; error?: string }>();
+  for (let i = 0; i < toAdd.length; i += LOCAL_INVITE_BATCH_SIZE) {
+    const batch = toAdd.slice(i, i + LOCAL_INVITE_BATCH_SIZE).map(t => t.larkAppId);
+    const r = await deps.addBots(proxyAppId, chatId, batch);
+    if (batch.length > 1 && r.length > 0 && r.every(x => !x.ok)) {
+      // One bad id can fail the whole batch; retry individually so good ids land.
+      for (const id of batch) {
+        const one = await deps.addBots(proxyAppId, chatId, [id]);
+        const hit = one.find(x => x.id === id);
+        results.set(id, hit ? { ok: hit.ok, error: hit.error } : { ok: false, error: 'no result' });
+      }
+      continue;
+    }
+    for (const id of batch) {
+      const hit = r.find(x => x.id === id);
+      results.set(id, hit ? { ok: hit.ok, error: hit.error } : { ok: false, error: 'no result' });
+    }
+  }
+
+  const added: InviteTarget[] = [];
+  const failed: Array<{ target: InviteTarget; error: string }> = [];
+  for (const [id, r] of results) {
+    const target = byId.get(id)!;
+    if (r.ok) added.push(target);
+    else failed.push({ target, error: r.error ?? 'unknown' });
+  }
+  return { ok: failed.length === 0, chatId, added, already, failed };
+}
+
+/** `--json-status` line: same keys as platform mode, plus local-mode detail. */
+export function localInviteJsonStatus(result: Extract<LocalInviteResult, { added: InviteTarget[] }>) {
+  return {
+    ok: result.ok,
+    chatId: result.chatId,
+    invalidBotIds: result.failed.map(f => f.target.larkAppId),
+    invalidOwnerUnionIds: [] as string[],
+    teamId: null,
+    mode: 'local' as const,
+    added: result.added.map(t => t.larkAppId),
+    already: result.already.map(t => t.larkAppId),
+  };
+}
