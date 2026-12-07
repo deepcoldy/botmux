@@ -191,10 +191,7 @@ function supervisorMayBeActive(result: PluginSupervisorResult | undefined): bool
 export function supervisorIdentityConflict(result: PluginSupervisorResult | undefined): boolean {
   if (supervisorProvenActive()) return false;
   const state = readPluginSupervisorState();
-  if (state && liveOrUnverified(
-    state.supervisorPid, state.supervisorProcessStart,
-    readFleetDurableProcessIdentity(state.supervisorPid, state.supervisorProcessStart),
-  )) return true;
+  if (state && pidAlive(state.supervisorPid)) return true;
   if (!result || supervisorProcessExited(result.pid)) return false;
   // A live but unverified or contradictory identity is never a recovery host.
   return true;
@@ -340,7 +337,7 @@ export async function changePluginService(
   pluginId: string,
   operation: 'start' | 'stop' | 'remove' | 'stop-all',
   spec?: PluginServiceSpec,
-  options: { existingSupervisorOnly?: boolean } = {},
+  options: { existingSupervisorOnly?: boolean; allowSupervisorLaunch?: boolean } = {},
 ): Promise<void> {
   assertNoLegacyPluginPm2();
   const current = options.existingSupervisorOnly ? readPluginSupervisorResult() : undefined;
@@ -382,7 +379,10 @@ export async function changePluginService(
   desired.target = operation === 'stop-all' ? '' : pluginId;
   mkdirSync(pluginSupervisorDir(), { recursive: true, mode: 0o700 });
   atomicWriteFileSync(pluginSupervisorDesiredPath(), JSON.stringify(desired), { mode: 0o600, durable: true, followTargetSymlink: false });
-  if (shouldLaunchPluginSupervisor(!!current, pluginSupervisorAlive(), supervisorProvenActive())) launchSupervisor();
+  if (options.allowSupervisorLaunch !== false
+    && shouldLaunchPluginSupervisor(!!current, pluginSupervisorAlive(), supervisorProvenActive())) {
+    launchSupervisor();
+  }
   const timeoutMs = Math.max(30_000, killTimeoutMs + 10_000);
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -397,7 +397,7 @@ export async function changePluginService(
         && !supportsExternalService(result, spec)) {
         const capabilityError = externalEnvInheritanceHostRequired();
         try {
-          await changePluginService(pluginId, 'stop');
+          await changePluginService(pluginId, 'stop', undefined, { allowSupervisorLaunch: false });
         } catch (cleanupError) {
           throw new Error(`${capabilityError.message}; plugin_supervisor_env_inheritance_cleanup_failed:`
             + `${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`);

@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnTsScript, isBunRuntime } from './helpers/ts-runner.js';
@@ -173,7 +173,11 @@ describe('plugin services on the built-in supervisor', () => {
     expect(status, stderr).toBe(0);
   }
 
-  async function startLegacyAckHost(capabilities?: string[], stopError = false) {
+  async function startLegacyAckHost(
+    capabilities?: string[],
+    stopError = false,
+    options: { emptyOwnerLock?: boolean; tornAck?: boolean } = {},
+  ) {
     mkdirSync(pluginSupervisorDir(), { recursive: true });
     const child = spawn(process.execPath, ['-e', `
       const fs = require('node:fs');
@@ -183,7 +187,8 @@ describe('plugin services on the built-in supervisor', () => {
           const desired = JSON.parse(fs.readFileSync(${JSON.stringify(pluginSupervisorDesiredPath())}, 'utf8'));
           if (!desired.revision) return;
           const current = JSON.parse(fs.readFileSync(${JSON.stringify(pluginSupervisorResultPath())}, 'utf8'));
-          const ack = { revision: desired.revision, pid: process.pid, processStart: current.processStart,
+          const ack = { revision: desired.revision, pid: process.pid,
+            ...(${JSON.stringify(options.tornAck)} ? {} : { processStart: current.processStart }),
             ...(${JSON.stringify(stopError)} && desired.services[desired.target]?.running === false
               ? { error: 'synthetic_stop_failed' } : {}) };
           const tmp = ${JSON.stringify(pluginSupervisorResultPath())} + '.tmp';
@@ -198,11 +203,16 @@ describe('plugin services on the built-in supervisor', () => {
     writeFileSync(pluginSupervisorResultPath(), JSON.stringify({
       revision: 'legacy', pid: child.pid, processStart, ...(capabilities ? { capabilities } : {}),
     }));
-    writeFileSync(join(pluginSupervisorDir(), 'owner.lock'), JSON.stringify({
+    writeFileSync(join(pluginSupervisorDir(), 'owner.lock'), options.emptyOwnerLock ? '' : JSON.stringify({
       pid: child.pid,
       procStart: readProcessStartIdentity(child.pid!),
       bootId: readLinuxBootIdentity(),
     }));
+    if (options.emptyOwnerLock) {
+      const ownerLock = join(pluginSupervisorDir(), 'owner.lock');
+      const old = new Date(Date.now() - 2_000);
+      utimesSync(ownerLock, old, old);
+    }
     return {
       pid: child.pid!,
       processStart: processStart!,
@@ -590,7 +600,7 @@ describe('plugin services on the built-in supervisor', () => {
     expect(proc(ids[1])?.status).toBe('stopped');
   }, 60_000);
 
-  it('rejects live state with missing identity without launching a competing host', async () => {
+  it.each(['missing', 'mismatched'])('rejects live state with %s identity without launching a competing host', async mode => {
     const ids = ['triad-a', 'triad-b'];
     for (const id of ids) fixture(id, { envInheritance: 'system' });
     await startPluginServices(ids);
@@ -601,11 +611,15 @@ describe('plugin services on the built-in supervisor', () => {
     try {
       rmSync(pluginSupervisorResultPath(), { force: true });
       const state = readFleetState(pluginSupervisorStatePath())!;
-      delete state.supervisorProcessStart;
+      if (mode === 'mismatched') state.supervisorProcessStart = 'contradictory-identity';
+      else delete state.supervisorProcessStart;
       writeFileSync(pluginSupervisorStatePath(), JSON.stringify(state));
       writeFileSync(ownerLock, '');
       const old = new Date(Date.now() - 2_000);
       utimesSync(ownerLock, old, old);
+      const ownerInode = statSync(ownerLock).ino;
+      const ownerBefore = readFileSync(ownerLock, 'utf8');
+      const desiredBefore = readFileSync(pluginSupervisorDesiredPath(), 'utf8');
 
       for (let attempt = 0; attempt < 2; attempt += 1) {
         await expect(stopPluginServices(undefined, { shutdownSupervisor: true })).rejects.toThrow();
@@ -614,6 +628,9 @@ describe('plugin services on the built-in supervisor', () => {
         expect(readFleetState(pluginSupervisorStatePath())!.supervisorPid).toBe(owner);
         expect(readPluginSupervisorResult()).toBeUndefined();
         expect(existsSync(ownerLock)).toBe(true);
+        expect(statSync(ownerLock).ino).toBe(ownerInode);
+        expect(readFileSync(ownerLock, 'utf8')).toBe(ownerBefore);
+        expect(readFileSync(pluginSupervisorDesiredPath(), 'utf8')).toBe(desiredBefore);
         const desired = readPluginSupervisorDesired();
         for (const id of ids) expect(desired.services[id].running).toBe(true);
       }
@@ -645,6 +662,33 @@ describe('plugin services on the built-in supervisor', () => {
       // the admitted intent rather than leaving a failed start running.
       expect(readPluginSupervisorDesired().services['downgraded-ack'].spec.external.envInheritance).toBe('system');
       expect(readPluginSupervisorDesired().services['downgraded-ack'].running).toBe(false);
+    } finally {
+      await host.stop();
+    }
+  }, 30_000);
+
+  it('does not launch a recovery host during torn capability compensation', async () => {
+    const { record } = fixture('torn-capability-ack');
+    const definition = (await loadPluginServiceDefinition(record))!;
+    const system = resolvePluginServiceSpec(record, {
+      ...definition,
+      pm2: { ...definition.pm2, envInheritance: 'system' },
+    });
+    const host = await startLegacyAckHost([
+      PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE,
+      PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
+    ], false, { emptyOwnerLock: true, tornAck: true });
+    try {
+      const error = await changePluginService('torn-capability-ack', 'start', system).then(
+        () => undefined,
+        reason => reason as Error,
+      );
+      expect(error?.message).toContain('plugin_supervisor_env_inheritance_unsupported');
+      expect(readPluginSupervisorDesired().services['torn-capability-ack'].running).toBe(false);
+      expect(readPluginSupervisorResult()?.pid).toBe(host.pid);
+      expect(readPluginSupervisorResult()?.processStart).toBeUndefined();
+      await delay(1_500);
+      expect(readFleetState(pluginSupervisorStatePath())).toBeNull();
     } finally {
       await host.stop();
     }
