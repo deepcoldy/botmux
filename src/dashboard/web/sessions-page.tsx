@@ -151,8 +151,8 @@ type SessionRow = Record<string, any> & {
   backendType?: string;
   privateGuidanceAllowed?: boolean;
   tokenUsage?: SessionRowTokenUsage | null;
-  credits?: number;
-  contextUsage?: SessionRowContextUsage;
+  credits?: number | null;
+  contextUsage?: SessionRowContextUsage | null;
 };
 
 type FiltersState = SessionRowFilters;
