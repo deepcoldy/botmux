@@ -30,6 +30,7 @@ import {
 import { spawnHasStartupWork } from '../src/core/initial-native-rename.js';
 import { shouldSkipScratchResumeProbe } from '../src/services/atomcode-sessions.js';
 import { withCodexAppContext } from '../src/utils/codex-app-context.js';
+import { applyOncallTraceDirEnv } from '../src/utils/child-env.js';
 import type { CodexAppTurnInput } from '../src/types.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
@@ -88,6 +89,7 @@ function buildInitHandlerHarness(overrides: Record<string, any> = {}) {
     refreshTerminalWriteToken: noop,
     refreshTerminalCardViewToken: noop,
     applySessionOwnerEnv: noop,
+    applyOncallTraceDirEnv,
     setDefaultLocale: noop,
     registerPromptOverrideResolver: noop,
     // spawnCliBody 启动时经 sessionStore.getSessionFresh 重读会话行（attention

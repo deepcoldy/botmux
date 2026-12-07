@@ -372,6 +372,7 @@ import { buildTrustedResultDeliveryCard } from '../im/lark/trusted-result-delive
 import { resolvePluginResultAccessUrl } from './plugin-result-access-url.js';
 import { PluginResultArtifactStore } from './plugins/mcp/result-artifact-store.js';
 import { ProtectedResultStore } from '../services/protected-result-store.js';
+import { ensureSessionOncallTraceDir, recordOncallTraceClosed, recordOncallTraceTurn } from '../services/oncall-trace.js';
 import { deliverProtectedResult, ProtectedResultDeliveryError } from '../services/protected-result-delivery.js';
 import { replyWithImageFallback } from '../im/lark/card-image-fallback.js';
 import { resolveReplyImages, type ReplyImageState } from '../im/lark/reply-images.js';
@@ -1384,7 +1385,7 @@ export function mergeModelFallbackObservation(
 
 import { normalizeBrand } from '../im/lark/lark-hosts.js';
 import { dashboardEventBus } from './dashboard-events.js';
-import { publishTurnFinished } from './turn-finished-event.js';
+import { publishTurnFinished, turnFinishedSenderOpenId } from './turn-finished-event.js';
 import {
   publishSessionPreviewCleared,
   takeSessionPreviewTarget,
@@ -1724,6 +1725,75 @@ const TRANSFER_FORCE_EXIT_MS = 500;
 // core's credential (core/native-gateway-credential.ts) never reaches a worker
 // either; its entry already removed it from the daemon's own environment.
 const WORKER_REDACTED_ENV_KEYS = ['GITHUB_TOKEN', 'GH_TOKEN', 'BOTMUX_PM2_GRACEFUL_EXIT_CODE', 'BOTMUX_LINK_REFS_MODE', 'BOTMUX_LINK_REF_TURN_MODE', 'BOTMUX_HOST_RELAY_AUTHORIZED', PROTECTED_HTTP_EGRESS_SOCKET_ENV, PROTECTED_MCP_SECRET_FD_ENV, NATIVE_GATEWAY_CORE_CREDENTIAL_ENV] as const;
+
+function workerOncallTraceDir(
+  ds: DaemonSession,
+  bot: ReturnType<typeof getBot>['config'],
+  launch: Pick<Parameters<typeof ensureSessionOncallTraceDir>[0], 'cliId' | 'model' | 'workingDir'>,
+): string | undefined {
+  const prior = ds.session.oncallTraceDir;
+  const priorRoot = ds.session.oncallTraceRoot;
+  const trace = {
+    bot, session: ds.session, protection: new ProtectedResultStore(config.session.dataDir),
+    stillActive: () => sessionStore.getSessionFresh(ds.session.sessionId)?.status === 'active',
+    ...launch,
+  };
+  const path = ensureSessionOncallTraceDir(trace);
+  if (!path || path === prior && ds.session.oncallTraceRoot) return path;
+  try {
+    ds.session.oncallTraceDir = path;
+    ds.session.oncallTraceRoot = dirname(dirname(path));
+    sessionStore.updateSession(ds.session);
+    return ds.session.oncallTraceDir === path ? path : ensureSessionOncallTraceDir(trace);
+  } catch {
+    ds.session.oncallTraceDir = prior;
+    ds.session.oncallTraceRoot = priorRoot;
+    logger.warn('[oncall-trace] WARN persist session directory');
+    return undefined;
+  }
+}
+
+function queueOncallTraceTurn(
+  larkAppId: string,
+  session: Session | undefined,
+  turn: Parameters<typeof publishTurnFinished>[1],
+  workerlessSessionId?: string,
+): void {
+  if (!session?.oncallTraceDir && !workerlessSessionId) return;
+  const captured = session ? { ...session } : undefined;
+  const senderOpenId = turn.senderOpenId ?? (session && turnFinishedSenderOpenId(session, turn.turnId));
+  const now = new Date();
+  setImmediate(() => {
+    try {
+      const bot = getBot(larkAppId).config;
+      if (!bot.defaultOncall?.enabled || !bot.defaultOncall.traceDir) return;
+      const settled = captured ?? (workerlessSessionId ? sessionStore.getOwnedSession(workerlessSessionId) : undefined);
+      if (!settled?.oncallTraceDir) return;
+      void recordOncallTraceTurn({
+        bot, session: settled, now,
+        protection: new ProtectedResultStore(config.session.dataDir),
+        turn: { ...turn, senderOpenId },
+      });
+    } catch {
+      logger.warn('[oncall-trace] WARN resolve settled turn context');
+    }
+  });
+}
+
+function queueOncallTraceClose(larkAppId: string | undefined, session?: Session): void {
+  if (!larkAppId || !session?.oncallTraceDir) return;
+  const now = new Date();
+  setImmediate(() => {
+    try {
+      void recordOncallTraceClosed({
+        bot: getBot(larkAppId).config, session, reason: 'closed', now,
+        stillClosed: () => sessionStore.getSessionFresh(session.sessionId)?.status !== 'active',
+      });
+    } catch {
+      logger.warn('[oncall-trace] WARN resolve closed session context');
+    }
+  });
+}
 
 function workerForkEnv(base: NodeJS.ProcessEnv, protectedEnvKeys: readonly string[] = []): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
@@ -2623,8 +2693,10 @@ async function reconcileImDeliveryTerminals(journal: ReturnType<typeof outputDel
               finalizeCotMessage(ds, item.turnId, status, item.dispatchAttempt);
             }
           }
-          publishTurnFinished({ larkAppId: journal.appId, chatId: item.chatId, session: { sessionId: item.sessionId } },
-            { turnId: item.turnId, dispatchAttempt: item.dispatchAttempt, senderOpenId: item.senderOpenId, status });
+          const terminal = { turnId: item.turnId, dispatchAttempt: item.dispatchAttempt, senderOpenId: item.senderOpenId, status };
+          publishTurnFinished({ larkAppId: journal.appId, chatId: item.chatId, session: { sessionId: item.sessionId } }, terminal);
+          const traceSession = ds?.larkAppId === journal.appId ? ds.session : undefined;
+          queueOncallTraceTurn(journal.appId, traceSession, terminal, traceSession ? undefined : item.sessionId);
         }
       } catch (error) { logger.warn('[im-delivery] Feedback terminal waiting: ' + String(error)); }
       finally { settlingImDeliveryTerminals.delete(projection); }
@@ -18285,6 +18357,7 @@ async function closeSessionBody(
   if (wasOpen) {
     notifySessionClose(sessionId, 'closed');
     const after = sessionStore.getOwnedSession(sessionId);
+    queueOncallTraceClose(closeAppId, after ?? ds?.session ?? stored);
     publishClosedSessionPatch(
       sessionId,
       after?.closedAt ? Date.parse(after.closedAt) : undefined,
@@ -28174,6 +28247,8 @@ function forkWorkerPrepared(
     }
     if (initMsg.turnId) initMsg.sessionCommand = { version: 2, execution: runtimeController.admitInput(initMsg.turnId, initMsg.dispatchAttempt) };
   }
+  const oncallTraceDir = workerOncallTraceDir(ds, botCfg, { cliId: agentCfg.cliId, model: initMsg.model, workingDir: cwd });
+  if (oncallTraceDir) initMsg.oncallTraceDir = oncallTraceDir;
   ds.initConfig = initMsg;
   rememberCredentialRevision(ds);
   void preflightRequesterAuth(ds).catch(error => logger.debug(`Requester auth preflight unavailable: ${String(error)}`));
@@ -30529,12 +30604,14 @@ function setupWorkerHandlers(
                   // the attribution captured at acceptance; the live reply
                   // target may already belong to a later steer.
                   const frozenSender = preview.settledEntry.replyTargetSenderOpenId;
-                  publishTurnFinished(ds, {
+                  const terminal = {
                     turnId: msg.turnId,
                     dispatchAttempt: msg.dispatchAttempt,
                     ...codexAppSettlementOutcome(msg),
                     ...(frozenSender ? { senderOpenId: frozenSender } : {}),
-                  });
+                  };
+                  publishTurnFinished(ds, terminal);
+                  if (ds.session.oncallTraceDir) queueOncallTraceTurn(ds.larkAppId, ds.session, terminal);
                 }
                 return true;
               } catch (err) {
@@ -37457,7 +37534,11 @@ function setupWorkerHandlers(
         }
         if (terminalPersisted) {
           if (deferredDelivery) await reconcileImDeliveryTerminals(journal!, msg.sessionId, msg.turnId, ds);
-          else publishTurnFinished(ds, recovery && emptyRequiredReply && !answered() ? { ...msg, status: 'failed' } : msg);
+          else {
+            const terminal = recovery && emptyRequiredReply && !answered() ? { ...msg, status: 'failed' as const } : msg;
+            publishTurnFinished(ds, terminal);
+            if (ds.session.oncallTraceDir) queueOncallTraceTurn(ds.larkAppId, ds.session, terminal);
+          }
         }
         // A TRAE failed final is allowed to precede its terminal. Now that the
         // exact failed-turn record is durable, add its recovery controls to the
@@ -43271,6 +43352,8 @@ function forkAdoptWorkerUnmetered(
   }
   initMsg.scheduledRun = scheduledRunForWorker(ds, initMsg.turnId);
   initMsg.scheduledRuns = scheduledRunsForWorker(ds);
+  const oncallTraceDir = workerOncallTraceDir(ds, botCfg, { cliId: adoptedCliId, model: initMsg.model, workingDir: adopted.cwd });
+  if (oncallTraceDir) initMsg.oncallTraceDir = oncallTraceDir;
   // IPC handlers capture the contract at registration time, before the child
   // requests its first runtime reservation (including restored adopt sessions).
   ds.initConfig = initMsg;

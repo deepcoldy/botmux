@@ -1062,7 +1062,7 @@ import { CodexSubagentLimitTracker } from './services/codex-subagent-limit-track
 import { bridgeTurnOutcome, createUsageLimitTracker } from './utils/usage-limit-tracker.js';
 import { DirectSubmitBindingTracker } from './services/direct-submit-binding.js';
 import { uploadImageBuffer } from './utils/lark-upload.js';
-import { applySessionOwnerEnv, isManagedBotHomeQoderPath, redactChildEnv, scrubClaudeSessionMarkerEnv, scrubSessionCliHomeEnv } from './utils/child-env.js';
+import { applyOncallTraceDirEnv, applySessionOwnerEnv, isManagedBotHomeQoderPath, redactChildEnv, scrubClaudeSessionMarkerEnv, scrubSessionCliHomeEnv } from './utils/child-env.js';
 import {
   combineSubmitCurrentFences,
   decideSubmitConfirmationAction,
@@ -2332,6 +2332,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     // Session identity is host-owned. Pin it after the config-controlled merge,
     // matching every other backend and preventing stale owner resurrection.
     applySessionOwnerEnv(engineEnv, cfg.ownerOpenId);
+    applyOncallTraceDirEnv(engineEnv, cfg.oncallTraceDir);
     // RPC shell tools execute here, before the viewer CLI is even spawned.
     const boundLark = !!process.env.SESSION_DATA_DIR && usesLarkToolBinding(cfg, process.env.SESSION_DATA_DIR, isWorkflowWorker());
     if (!boundLark && process.env.SESSION_DATA_DIR) {
@@ -43476,6 +43477,8 @@ async function spawnCliBody(
     // merge so a stale or user-supplied backend env cannot impersonate another
     // owner (or resurrect an owner on an ownerless session).
     applySessionOwnerEnv(mergedEnv, cfg.ownerOpenId);
+    // Riff executes remotely. Only locally executed host tools can use this path.
+    applyOncallTraceDirEnv(mergedEnv, undefined);
     // Session attribution path is likewise host-owned: project the nonce-free
     // JSON path after the raw riff env merge so a stale/forged backendConfig.env
     // cannot drop or forge BOTMUX_SESSION_TAG_PATH in the remote sandbox.
@@ -43516,6 +43519,7 @@ async function spawnCliBody(
           BOTMUX_ROOT_MESSAGE_ID: cfg.rootMessageId, BOTMUX_SESSION_SCOPE: rootIsMessage || silentListener ? 'thread' : 'chat',
           BOTMUX_LINK_REF_TURN_MODE: currentBotmuxLinkRefMode };
         delete env.BOTMUX_LARK_TOOL_BINDING;
+        applyOncallTraceDirEnv(env, cfg.oncallTraceDir);
         if (cfg.larkToolBinding !== false) {
           prepareLarkToolEnv({ env, dataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
             sessionId, appId: cfg.larkAppId, brand: cfg.brand, userNative: larkUserNative(cfg.triggerUserAuth) });
@@ -43770,6 +43774,16 @@ async function spawnCliBody(
     if (!path) return '';
     try { return realpathSync(path); } catch { return path; }
   };
+  // The configured artifact directory is opt-in. Bind only this session's
+  // directory into a local sandbox, and retain all mandatory deny rules.
+  const sandboxOncallTraceDir = (() => {
+    const path = cfg.oncallTraceDir;
+    if (!sandboxRequested || !path || isRemoteBackendType(effectiveBackendType)) return undefined;
+    try {
+      if (realpathSync(path) === path && statSync(path).isDirectory()) return path;
+    } catch { /* The optional artifact directory must not gate CLI startup. */ }
+    return undefined;
+  })();
   const botmuxInstallRoot = canonicalPolicyPath(dirname(dirname(fileURLToPath(import.meta.url))));
   const nativeHookProtocolToken = cfg.cliId === 'traex' && !remoteWsUrl
     ? 'native-subagent-runtime-hook.v1'
@@ -43784,7 +43798,7 @@ async function spawnCliBody(
         ].map(canonicalPolicyPath),
         readOnlyExtraPaths: (cfg.sandboxPaths?.readOnly ?? []).map(canonicalPolicyPath),
         readWriteExtraPaths: (cfg.sandboxPaths?.readWrite ?? []).map(canonicalPolicyPath),
-        writeAllowExtraPaths: [canonicalPolicyPath(sessionScratchDir)],
+        writeAllowExtraPaths: [canonicalPolicyPath(sessionScratchDir), ...(sandboxOncallTraceDir ? [sandboxOncallTraceDir] : [])],
         workingDir: canonicalPolicyPath(cfg.workingDir),
         homeDir: canonicalPolicyPath(homedir()),
         osUserHomeDir: canonicalPolicyPath(userInfo().homedir),
@@ -45922,6 +45936,7 @@ async function spawnCliBody(
     BOTMUX_LARK_APP_ID: cfg.larkAppId,
     BOTMUX_SESSION_SCOPE: cfg.rootMessageId?.startsWith('om_') || isMessageListenerTaskAnchor(cfg.rootMessageId) ? 'thread' : 'chat',
   };
+  applyOncallTraceDirEnv(identityShellEnv, cfg.oncallTraceDir);
   if (cfg.chatType) identityShellEnv.BOTMUX_CHAT_TYPE = cfg.chatType;
   if (cfg.rootMessageId?.startsWith('om_') || isMessageListenerTaskAnchor(cfg.rootMessageId)) identityShellEnv.BOTMUX_ROOT_MESSAGE_ID = cfg.rootMessageId;
   if ((cfg.triggerUserAuth?.enabled || cfg.bytedcliContainment || boundLark) && process.env.SESSION_DATA_DIR) {
@@ -46457,6 +46472,7 @@ async function spawnCliBody(
   // Ask/browser approval require this anchor for both thread and chat sessions.
   childEnv.BOTMUX_ROOT_MESSAGE_ID = cfg.rootMessageId;
   applySessionOwnerEnv(childEnv, cfg.ownerOpenId);
+  applyOncallTraceDirEnv(childEnv, cfg.oncallTraceDir);
   // SessionStart local ready channel (workflow worker, Claude family, no
   // sandbox / credential boundary: an isolated CLI cannot write the worker's
   // private directory, so it keeps the daemon route and the gate's fallback).
@@ -47463,6 +47479,8 @@ async function spawnCliBody(
         existingRealpath: p => { try { return realpathSync(p); } catch { return undefined; } },
       },
     );
+    const traceWritePaths = sandboxOncallTraceDir && canonicalPolicyPath(sandboxOncallTraceDir) === sandboxOncallTraceDir
+      && existsSync(sandboxOncallTraceDir) ? [sandboxOncallTraceDir] : [];
     const fsPolicyCtx = {
       platform: process.platform as 'darwin' | 'linux',
       homeDir: sandboxHome,
@@ -47613,7 +47631,7 @@ async function spawnCliBody(
       botmuxInstallRootMaskPaths: installRootMasks.paths,
       outbox,
       withholdSendCredential: cfg.sandboxWithholdBotSecret === true,
-      extraWritePaths: keepExisting([sessionScratchDir, canonicalManagedSessionDir]),
+      extraWritePaths: [...keepExisting([sessionScratchDir, canonicalManagedSessionDir]), ...traceWritePaths],
       userPaths,
       serviceCredentialReadOnlyPaths,
       mandatoryDenyPaths,

@@ -19,6 +19,7 @@ import {
   writeSessionIdentity,
 } from '../src/core/cli-identity.js';
 import { capabilityOn } from '../src/services/trigger-user-auth.js';
+import { applyOncallTraceDirEnv } from '../src/utils/child-env.js';
 
 // worker.ts is a process entrypoint: execute its actual environment-assembly
 // block without starting a worker, rather than recreating that block in a fixture.
@@ -32,7 +33,7 @@ const assembly = ts.transpileModule(worker.slice(start, end), {
 const assemble = new Function('cfg', 'process', 'sessionIdentityBinDir', 'join', 'GIT_ASKPASS_BASENAME',
   'perBotInjectEnv', 'sandboxRequested', 'effectiveResume',
   'effectiveAdapterSessionId', 'boundLark', 'larkToolBindingPath', 'identityDataDir',
-  'isMessageListenerTaskAnchor', 'capabilityOn',
+  'isMessageListenerTaskAnchor', 'capabilityOn', 'applyOncallTraceDirEnv',
   // The extracted assembly's pre-buildArgs re-check reads the spawn-local
   // AtomCode isolation pin (worker.ts `isolatedAtomcodeHome`).
   'isolatedAtomcodeHome',
@@ -51,12 +52,12 @@ const assemble = new Function('cfg', 'process', 'sessionIdentityBinDir', 'join',
   'effectiveCliSessionId',
   `${assembly}\nreturn identityShellEnv;`);
 
-function workerShellEnv(sessionDataDir: string | undefined, enabled = true, tools = ['bytedcli'], boundLark = false, path?: string, sandboxRequested = false, launch: { cliId?: string; wrapperCli?: string; path?: string } = {}): Record<string, string> {
+function workerShellEnv(sessionDataDir: string | undefined, enabled = true, tools = ['bytedcli'], boundLark = false, path?: string, sandboxRequested = false, launch: { cliId?: string; wrapperCli?: string; path?: string; oncallTraceDir?: string } = {}): Record<string, string> {
   return assemble(
-    { sessionId: 'botmux-session', chatId: 'oc_chat', larkAppId: 'cli_app', cliId: launch.cliId ?? 'traex', wrapperCli: launch.wrapperCli, triggerUserAuth: { enabled, tools } },
+    { sessionId: 'botmux-session', chatId: 'oc_chat', larkAppId: 'cli_app', cliId: launch.cliId ?? 'traex', wrapperCli: launch.wrapperCli, oncallTraceDir: launch.oncallTraceDir, triggerUserAuth: { enabled, tools } },
     { env: { PATH: path, ...(sessionDataDir === undefined ? {} : { SESSION_DATA_DIR: sessionDataDir, BOTMUX_DAEMON_IPC_PORT: '12345' }) } },
     sessionIdentityBinDir, join, GIT_ASKPASS_BASENAME, { PATH: launch.path }, sandboxRequested, false, 'native-session', boundLark, larkToolBindingPath, sessionDataDir,
-    isMessageListenerTaskAnchor, capabilityOn,
+    isMessageListenerTaskAnchor, capabilityOn, applyOncallTraceDirEnv,
     // These shell-env contract scenarios never launch AtomCode read isolation;
     // the `isolatedAtomcodeHome && ...` guard short-circuits on undefined.
     undefined,
@@ -82,6 +83,12 @@ function shellOverrides(args: string[]): Record<string, string> {
 const routingEnv = { BOTMUX_SESSION_ID: 'botmux-session', BOTMUX_CHAT_ID: 'oc_chat', BOTMUX_LARK_APP_ID: 'cli_app', BOTMUX_SESSION_SCOPE: 'chat' };
 
 describe('worker trigger-user shell contract', () => {
+  it('passes the assigned Oncall trace path to Codex tools even without trigger-user auth', () => {
+    const oncallTraceDir = '/tmp/oncall trace/session';
+    const shellSubprocessEnv = workerShellEnv(undefined, false, [], false, undefined, false, { cliId: 'codex', oncallTraceDir });
+    const args = createCodexAdapter('/bin/cli').buildArgs({ sessionId: 'native-session', resume: false, shellSubprocessEnv });
+    expect(shellOverrides(args).BOTMUX_ONCALL_TRACE_DIR).toBe(oncallTraceDir);
+  });
   it('uses the configured per-bot PATH ahead of the daemon PATH', () => {
     const env = workerShellEnv('/tmp/data', false, [], true, '/daemon/bin', false, { path: '/bot/bin:/usr/bin' });
     expect(env.PATH).toBe(env.BOTMUX_IDENTITY_BIN + ':/bot/bin:/usr/bin');
