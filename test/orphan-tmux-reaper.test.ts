@@ -442,6 +442,49 @@ describe('ensureServerThenReapOrphanTmuxServers (multi-socket orchestrator)', ()
     expect(n).toBe(0);
   });
 
+  it('darwin: inconclusive probe after SIGUSR1 recovery skips the socket — no bootstrap, no SIGTERM of the recovered server', () => {
+    // Overlap regression: SIGUSR1 was sent to the attested newest listener R
+    // (pid 200), but the 200 ms follow-up probe meets a busy server and is
+    // classified unknown (ECONNREFUSED / timeout). The stale pre-recovery
+    // `down` must not drive the bootstrap + reap chain, which would SIGTERM R
+    // — the server the recovery was meant to preserve.
+    const PATH = namedSocket('botmux');
+    const booted: string[] = [];
+    const recreated: number[] = [];
+    const killed: Array<[number, string]> = [];
+    let calls = 0;
+    const n = ensureServerThenReapOrphanTmuxServers({
+      socketNames: ['botmux'],
+      procs: [
+        tmuxServer(200),
+        { pid: 300, ppid: 1, cmd: 'tmux new-session -d -s bmx-reap-bootstrap-7 -x 80 -y 24' },
+      ],
+      socketBindings: [{ pid: 200, path: PATH }],
+      env: process.env,
+      platform: 'darwin',
+      uid: process.getuid(),
+      probeOwner: () => {
+        calls += 1;
+        if (calls === 1) return { kind: 'down' as const };      // initial probe: displaced listener
+        if (calls === 2) return { kind: 'unknown' as const };   // post-SIGUSR1: busy/inconclusive
+        return { kind: 'reachable' as const, pid: 300 };        // would-be bootstrap owner / reap TOCTOU
+      },
+      listeningServerPids: () => [200],
+      socketFilePresent: () => false,
+      startTicks: p => (p === 200 ? 1796614283000123 : null),
+      recreateSocket: (pid) => { recreated.push(pid); },
+      bootstrap: () => { booted.push('boot'); return true; },
+      cleanupBootstrap: () => {},
+      kill: (pid, signal) => { killed.push([pid, signal]); },
+      ...DEAD_ON_SIGNAL,
+    });
+    expect(recreated).toEqual([200]); // non-destructive recovery was attempted
+    expect(calls).toBe(2);           // no post-bootstrap probe or reap TOCTOU re-probe
+    expect(booted).toEqual([]);       // inconclusive outcome never bootstraps a competitor
+    expect(killed).toEqual([]);       // the recovered server is never SIGTERM’d
+    expect(n).toBe(0);
+  });
+
   it('skips a socket whose owner probe is unknown (never boots, never kills)', () => {
     const PATH = namedSocket('botmux');
     const r = harness({

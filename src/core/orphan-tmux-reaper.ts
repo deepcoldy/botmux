@@ -655,7 +655,24 @@ export function ensureServerThenReapOrphanTmuxServers(
             // Give the server a beat to re-bind, then see if it now answers.
             sleep(200);
             const afterRecovery = probeOwner(socketName);
-            if (afterRecovery.kind === 'reachable') owner = afterRecovery;
+            if (afterRecovery.kind === 'reachable') {
+              owner = afterRecovery;
+            } else if (afterRecovery.kind === 'unknown') {
+              // The SIGUSR1 recovery was sent but the owner is still
+              // inconclusive (a busy accept backlog can answer ECONNREFUSED,
+              // or the probe can time out). Leaving the stale pre-recovery
+              // `down` in `owner` would fall through to the bootstrap below and
+              // then reap the very server the recovery just preserved (the
+              // stale census still lists it as a displaced listener). The
+              // reaper's standing invariant is "uncertain reachability means no
+              // kill": skip this socket for this pass. The worker boot gate
+              // retries session spawns on its own bounded cycle, and the next
+              // daemon startup runs this reaper again.
+              logger.warn(`[tmux-reaper] SIGUSR1 recovery on ${socketName ?? 'default'} left the owner probe inconclusive; skipping this socket instead of bootstrapping against a possibly-live recovered server`);
+              continue;
+            }
+            // `down` is tmux's authoritative absence answer; fall through to
+            // the bootstrap fallback below (the original recovery-failed path).
           }
         }
       }
