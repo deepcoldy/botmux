@@ -1068,6 +1068,8 @@ export interface DaemonSession {
   modelFallback?: ModelFallbackState;
   /** Runtime change arrived while a streaming-card POST was in flight. */
   pendingActiveRuntimeCardRefresh?: boolean;
+  /** Latest live usage observation pushed by AtomCode ACP `usage_update` notifications. */
+  atomcodeLiveUsage?: import('../services/atomcode-live-notifications.js').AtomcodeLiveUsageState;
   /** Queued suspend: the request arrived while the session was producing
    *  (working/analyzing), where killing the worker would drop that turn's reply.
    *  Record the reason instead and cash it in once screen_update settles into
