@@ -228,6 +228,39 @@ describe('useFeedGroups — 授权', () => {
     h.unmount();
   });
 
+  it('先成功留下旧 appId、reload 后混合失败带新 loginAppId 时，openLogin 以当前失败目标为准', async () => {
+    // R5 P2（review 6241781976）：appId 只在成功加载时更新、失败不清空；
+    // 旧成功 appId 不得覆盖本次失败响应的 loginAppId，否则 OAuth 会发给旧 bot。
+    const onAuthError = vi.fn();
+    let phase: 'ok' | 'fail' = 'ok';
+    handler = call => {
+      if (call.url.startsWith('/api/feed-groups/auth-url')) return jsonResponse({ authUrl: 'https://feishu.test/auth' });
+      if (phase === 'ok') return jsonResponse(listBody([{ groupId: 'g1', name: '旧标签' }], 'cli_previous'));
+      return jsonResponse(
+        { ok: false, error: 'user_login_required', message: '请授权', loginAppId: 'cli_current' },
+        false,
+        401,
+      );
+    };
+    const h = mountHook({ onAuthError });
+    await flush();
+    expect(h.feed.appId).toBe('cli_previous');
+    expect(h.feed.groups).toHaveLength(1);
+
+    phase = 'fail';
+    act(() => h.feed.reload());
+    await flush();
+    expect(h.feed.appId).toBe('cli_previous'); // 旧成功值在失败后保留
+    expect(h.feed.needsFeishuAuth).toBe(true);
+    expect(h.feed.failure?.kind === 'http' && h.feed.failure.authAppId).toBe('cli_current');
+
+    await act(async () => { await h.feed.openLogin(); });
+    expect(calls.at(-1)!.url).toBe('/api/feed-groups/auth-url?larkAppId=cli_current');
+    expect(h.feed.authUrl).toBe('https://feishu.test/auth');
+    expect(onAuthError).not.toHaveBeenCalled();
+    h.unmount();
+  });
+
   it('授权链接出现后每秒轮询，一旦读取成功就关闭弹层并刷新列表；轮询失败则弹层保留', async () => {
     vi.useFakeTimers();
     let listOk = false;

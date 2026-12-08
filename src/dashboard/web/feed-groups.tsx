@@ -107,11 +107,12 @@ export function useFeedGroups(options: UseFeedGroupsOptions) {
   }, [authUrl]);
 
   async function openLogin(): Promise<void> {
-    // 成功加载过的列表用其 appId；失败态（多 bot 混合失败的 user_login_required
-    // 401）用服务端回传的、真正需要重新授权的 bot loginAppId，避免 auth-url
-    // 默认选到配置顺序第一但属应用 scope 错误的 bot。
+    // 当前失败响应携带的 loginAppId 是服务端按本次失败选出的恢复目标，优先级
+    // 最高；appId 是上一次成功加载留下的旧值（失败时不清空），只能在响应未带
+    // loginAppId 时作兼容兜底。否则「先成功加载（appId=旧 bot）→ reload 进入
+    // 混合失败（loginAppId=当前 bot）→ 点授权」会把 OAuth 发给旧 bot。
     const failureAppId = failure?.kind === 'http' ? failure.authAppId : undefined;
-    const targetAppId = appId || failureAppId || '';
+    const targetAppId = failureAppId || appId || '';
     const query = targetAppId ? `?larkAppId=${encodeURIComponent(targetAppId)}` : '';
     const response = await fetch(`/api/feed-groups/auth-url${query}`);
     const body = await response.json().catch(() => ({}));
