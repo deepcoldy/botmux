@@ -45,17 +45,20 @@ export async function whileRunning(bridge: WecomBridge, task: Task, asks: AskDis
     && bridge.options.transport.sendCard) {
     await dispatchAsks(bridge, task, asks);
   }
-  const policy = bridge.policy();
-  // Fetch and prepare the turn's execution progress BEFORE model sends compose
-  // their card frames, so a model frame written this tick already carries the
-  // freshest progress text and the two writers do not emit two frames within
-  // the card interval in one tick.
+  // Fetch the turn's execution progress first. The policy snapshot is read
+  // ONLY after the await resolves: a Dashboard/config change landing while the
+  // progress API is in flight (the privacy/cot hot-switch timing test) must
+  // apply to the frame rendered this tick, not to a stale pre-await snapshot.
   let progress: WecomProgress | undefined;
   try {
     if (!task.peer) {
       progress = await bridge.options.core.progress?.(task.sessionId!, task.triggerId!);
     }
   } catch { /* external cores can lack this optional authenticated endpoint */ }
+  const policy = bridge.policy();
+  // Prepare the progress text BEFORE model sends compose their card frames, so
+  // a model frame written this tick already carries the freshest progress and
+  // the two writers do not emit two frames within the card interval in one tick.
   const progressValid = !!progress
     && progress.turnId === task.triggerId
     && (!task.progressGeneration || progress.workerGeneration >= task.progressGeneration);
