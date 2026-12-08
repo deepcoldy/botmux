@@ -3,7 +3,7 @@ import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
+import { useWorkerTestModulesCleanup, workerTestModules, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
 import { SessionController } from '../src/core/session-controller.js';
 import { SessionContractStore } from '../src/services/session-contract-store.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
@@ -19,7 +19,7 @@ const tmuxAvailable = (() => {
 
 beforeAll(() => {
   workerTestModules();
-}, 120_000);
+}, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS);
 useWorkerTestModulesCleanup();
 
 function spawnCompiledWorker(env: NodeJS.ProcessEnv): ChildProcess {

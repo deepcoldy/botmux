@@ -201,6 +201,12 @@ export const BUN_ISOLATED_FILES = new Set([
   // asserting OSC 7501 fast idle latency and bounded recovery timing; explicitly
   // pin it out of shared batches alongside the other real-CLI process suites.
   'test/worker-atomcode-program-status.integration.test.ts',
+  // The partition guard parses and scans every unit-test source. In CI job
+  // 146982765016 a 50-file batch doubled its CPU contention and pushed the real
+  // selector scan past the 30s per-test budget; all 50 isolated retries passed.
+  // Keep this whole-repo computation out of shared batches (the scan itself is
+  // now shared between its two cases rather than repeated).
+  'test/vitest-only-allowlist.test.ts',
 ]);
 
 const GLOBAL_ROOTS = new Set([

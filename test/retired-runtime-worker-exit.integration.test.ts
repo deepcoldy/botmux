@@ -27,7 +27,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { workerTestModules } from './helpers/worker-test-modules.js';
+import { workerTestModules, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
 
 vi.mock('../src/im/lark/client.js', async importOriginal => ({
   ...(await importOriginal<typeof import('../src/im/lark/client.js')>()),
@@ -71,7 +71,7 @@ let closeContract: (() => void) | undefined;
 
 beforeAll(() => {
   if (!process.env.BOTMUX_TEST_WORKER_BINARY) workerTestModules();
-}, 120_000);
+}, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS);
 
 afterEach(async () => {
   await cleanUpClaudeHarnesses();
