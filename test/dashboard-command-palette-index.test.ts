@@ -335,6 +335,7 @@ const NOT_CONFIG_LABELS: ReadonlyMap<string, string> = new Map([
   ['botDefaults.quotaFallbackKinds', '额度回退条件的小组标题；各条件行已经登记，标题不另增同义搜索项'],
   ['botDefaults.ownerReminderStates', '主人提醒状态的小组标题；搜索落到已登记的主人提醒配置行'],
   ['botDefaults.oncallImproveUseFollow', '自我改进筛选模式下的复用开关；搜索入口是已登记的扫描范围'],
+  ['botDefaults.oncallImproveBotCliHelp', 'CLI 来源的说明；搜索入口是已登记的 CLI 字段'],
 ]);
 
 const BOT_CONFIG_KEY_NAMESPACES = ['botDefaults.', 'sessionEnv.', 'quietPreset.', 'promptCache.', 'providerRecovery.', 'executionConcurrency.', 'roles.', 'blocked.'];
