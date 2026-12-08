@@ -777,7 +777,7 @@ function CopyButton(props: { value: string }): React.JSX.Element {
   );
 }
 
-function LocateButton(props: { row: any; locateSession: (row: any) => Promise<boolean> }): React.JSX.Element {
+function LocateButton(props: { row: any; locateSession: (row: any) => Promise<boolean>; className?: string }): React.JSX.Element {
   const [cooldown, setCooldown] = useState(0);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
@@ -789,6 +789,8 @@ function LocateButton(props: { row: any; locateSession: (row: any) => Promise<bo
     <button
       id="locate-btn"
       type="button"
+      className={props.className}
+      role="menuitem"
       disabled={busy || cooldown > 0}
       onClick={async () => {
         setBusy(true);
@@ -1875,6 +1877,7 @@ export function SessionDetailsDrawer(props: {
                 {sessionSupports(row, 'history') ? <button
                   id="history-drawer-btn"
                   type="button"
+                  className="drawer-more-item"
                   role="menuitem"
                   onClick={() => props.openHistory(row)}
                 >
@@ -1885,6 +1888,7 @@ export function SessionDetailsDrawer(props: {
                     <button
                       id="copy-cmd-btn"
                       type="button"
+                      className="drawer-more-item"
                       role="menuitem"
                       onClick={event => void copySpawnCommand(row, event.currentTarget)}
                     >
@@ -1895,13 +1899,14 @@ export function SessionDetailsDrawer(props: {
                 {sessionSupports(row, 'lock') ? <button
                   id="lock-btn"
                   type="button"
+                  className="drawer-more-item"
                   role="menuitem"
                   onClick={event => void props.setSessionLocked(row, !row.locked, event.currentTarget)}
                 >
                   {lockActionLabel(row)}
                 </button> : null}
                 {!sessionSupports(row, 'locate') ? null : !row.feishuChatLink || row.scope !== 'chat' ? (
-                  <span className="drawer-more-item"><LocateButton row={row} locateSession={props.locateSession} /></span>
+                  <LocateButton row={row} locateSession={props.locateSession} className="drawer-more-item" />
                 ) : (
                   <a
                     className="drawer-more-item drawer-more-link"
@@ -1917,6 +1922,7 @@ export function SessionDetailsDrawer(props: {
                   <button
                     id="start-btn"
                     type="button"
+                    className="drawer-more-item"
                     role="menuitem"
                     onClick={event => void dismissOnSuccess(props.startSession(row, event.currentTarget))}
                   >
@@ -1927,6 +1933,7 @@ export function SessionDetailsDrawer(props: {
                   <button
                     id="session-env-btn"
                     type="button"
+                    className="drawer-more-item"
                     role="menuitem"
                     data-action="open-session-env"
                     onClick={() => setEnvOpen(true)}

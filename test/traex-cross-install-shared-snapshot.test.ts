@@ -19,7 +19,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { materializeTraexSnapshot } from '../src/services/traex-runtime-snapshot.js';
+import { writeLegacyTraexSnapshot } from './helpers/traex-legacy-snapshot.js';
 import { resolveInstallIdentity, type ExecutableIdentity } from '../src/services/cli-install-identity.js';
 import { observeTraexInstall, __testOnly_resetTraexInstallWatch } from '../src/services/traex-install-watch.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -61,10 +61,10 @@ async function sharedTwoInstallFixture() {
   selectCurrent(root, 'installA', aV1);
   selectCurrent(root, 'installB', bV1);
   const snapshotsRoot = join(root, 'snapshots');
-  const snapA = await materializeTraexSnapshot({
+  const snapA = await writeLegacyTraexSnapshot({
     releaseDir: aV1, executablePath: join(aV1, 'traex'), snapshotsRoot,
   });
-  const snapB = await materializeTraexSnapshot({
+  const snapB = await writeLegacyTraexSnapshot({
     releaseDir: bV1, executablePath: join(bV1, 'traex'), snapshotsRoot,
   });
   expect(snapA.dir).toBe(snapB.dir); // content-addressed reuse across installs

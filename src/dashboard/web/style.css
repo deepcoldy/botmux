@@ -33342,6 +33342,28 @@ body:has(.workbench-route-host) { min-width: 0; }
   word-break: break-all;
 }
 
+/* 可点击的历史预览热区渲染成 <button>：清掉全局 button 基类的边框/居中/最小高度与
+   UA 文本居中，外观保持与只读预览框一致；透明 1px 边框常驻以免 hover 加边框时布局跳动，
+   hover 给浅底 + 边框反馈，键盘 focus 走全局 accent 轮廓。 */
+.kanban-card-preview-history {
+  width: 100%;
+  border: 1px solid transparent;
+  text-align: left;
+  justify-content: flex-start;
+  cursor: pointer;
+  transition: background var(--t-fast), border-color var(--t-fast);
+}
+
+.kanban-card-preview-history:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-soft);
+}
+
+.kanban-card-preview-history:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .kanban-card-foot {
   margin-top: 1px;
 }
@@ -33737,62 +33759,41 @@ a.card-menu-item {
   box-shadow: var(--sh-lg);
 }
 
-.drawer-more-pop > button,
-.drawer-more-item {
+/* 菜单内每一行（直接 <button>、LocateButton 的 <button id="locate-btn">、
+   以及「打开群聊」<a>）都带同一个 drawer-more-item class，且都是弹层的直接子项。
+   全局 button 基类带 justify-content:center，不显式写回 flex-start 会让按钮文案居中；
+   旧规则里的 .drawer-more-item{padding:0} 又把链接项（和定位按钮的包裹层）内边距清零，
+   导致 <a> 靠左贴边。这里与看板卡片菜单 .card-menu-item 用同一套下拉项口径。 */
+.drawer-more-pop > .drawer-more-item {
   display: flex;
   align-items: center;
+  justify-content: flex-start;
   width: 100%;
   min-height: 32px;
+  margin: 0;
   padding: 0 10px;
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--fg);
+  font: inherit;
   font-size: var(--fs-13);
+  line-height: 1.4;
   text-align: left;
+  text-decoration: none;
   cursor: pointer;
+  box-sizing: border-box;
   transition: background var(--t-fast);
 }
 
-.drawer-more-pop > button:hover:not(:disabled),
-.drawer-more-item:hover {
+.drawer-more-pop > .drawer-more-item:hover:not(:disabled),
+.drawer-more-pop > .drawer-more-item:focus-visible {
   background: var(--surface-hover);
 }
 
-.drawer-more-pop > button:disabled {
+.drawer-more-pop > .drawer-more-item:disabled {
   opacity: 0.5;
   cursor: not-allowed;
-}
-
-.drawer-more-item {
-  padding: 0;
-}
-
-.drawer-more-item > #locate-btn {
-  width: 100%;
-  min-height: 32px;
-  padding: 0 10px;
-  border: 0;
-  background: transparent;
-  color: var(--fg);
-  font-size: var(--fs-13);
-  text-align: left;
-  cursor: pointer;
-  border-radius: var(--radius-sm);
-}
-
-.drawer-more-item > #locate-btn:hover:not(:disabled) {
-  background: var(--surface-hover);
-}
-
-.drawer-more-item > #locate-btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.drawer-more-link {
-  text-decoration: none;
-  box-sizing: border-box;
 }
 
 /* ── 7. 骨架屏：首个快照到达前不闪「空」 ───────────────────────────── */

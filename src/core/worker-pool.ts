@@ -16879,12 +16879,6 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
 /** Queued-suspend reason for a CLI whose install changed under it. */
 const CLI_INSTALL_CHANGED_SUSPEND = 'cli_install_changed';
 
-/** Last TRAE gate blocker signature surfaced per session, so a worker that
- *  keeps polling the shared-cache domain notifies once per distinct blocker
- *  instead of every 500ms. Purely a notification dedupe — the worker holds the
- *  input itself; this never records delivery. */
-const traexRuntimeDeferredNotice = new Map<string, string>();
-
 type InstallClaimVerdict = 'stale' | 'replaced' | 'reverted' | 'unknown';
 
 /**
@@ -16916,9 +16910,14 @@ function revalidateInstallChangeClaim(
     if (att.cliSpawnGeneration === undefined) return 'unknown';
     if (att.cliSpawnGeneration !== claim.cliSpawnGeneration) return 'replaced';
   }
+  const claimUsesEngine = claim.cliPid !== undefined
+    && att.enginePid === claim.cliPid && att.engineInstallEntry === claim.entry;
+  const attestedPid = claimUsesEngine ? att.enginePid : att.cliPid;
+  const attestedProcStart = claimUsesEngine ? att.engineProcStart : att.cliProcStart;
+  const attestedRunning = claimUsesEngine ? att.engineExe : att.cliExe;
   if (claim.cliPid !== undefined) {
-    if (att.cliPid !== claim.cliPid) return 'replaced';
-    if (claim.cliProcStart !== undefined && att.cliProcStart !== claim.cliProcStart) return 'replaced';
+    if (attestedPid !== claim.cliPid) return 'replaced';
+    if (claim.cliProcStart !== undefined && attestedProcStart !== claim.cliProcStart) return 'replaced';
     const actual = readRunningExeIdentity(claim.cliPid, claim.cliProcStart);
     if (!actual) return 'unknown';
     if (!sameExecutableObject(actual, claim.running)) return 'replaced';
@@ -16929,8 +16928,8 @@ function revalidateInstallChangeClaim(
     // A missing proof is "unknown" (keep the claim) unless the frozen claim has
     // no pid block to bind the live process; classifying it as "replaced"
     // would cancel the reclaim and strand the stale runtime.
-    if (att.cliExe) {
-      if (!sameExecutableObject(att.cliExe, claim.running)) return 'replaced';
+    if (attestedRunning) {
+      if (!sameExecutableObject(attestedRunning, claim.running)) return 'replaced';
     } else if (claim.cliPid === undefined) {
       return 'unknown';
     }
@@ -17438,6 +17437,9 @@ export function requestInstallChangeSuspend(
     // Freeze the exact running object this request is about. The worker
     // generation alone is not enough: an in-worker CLI restart keeps it.
     const att = ds.localProcessAttestation;
+    const rpcEngineAttested = att?.enginePid !== undefined && att.engineInstallEntry !== undefined;
+    const claimPid = rpcEngineAttested ? att?.enginePid : att?.cliPid;
+    const claimProcStart = rpcEngineAttested ? att?.engineProcStart : att?.cliProcStart;
     ds.pendingSuspendInstallClaim = {
       entry: detail.entry,
       running: detail.running,
@@ -17448,8 +17450,8 @@ export function requestInstallChangeSuspend(
       ...(detail.snapshotContentKey ? { snapshotContentKey: detail.snapshotContentKey } : {}),
       workerGeneration: ds.workerGeneration ?? 0,
       ...(att?.cliSpawnGeneration !== undefined ? { cliSpawnGeneration: att.cliSpawnGeneration } : {}),
-      ...(att?.cliPid !== undefined ? { cliPid: att.cliPid } : {}),
-      ...(att?.cliProcStart !== undefined ? { cliProcStart: att.cliProcStart } : {}),
+      ...(claimPid !== undefined ? { cliPid: claimPid } : {}),
+      ...(claimProcStart !== undefined ? { cliProcStart: claimProcStart } : {}),
     };
     logger.warn(
       `[${tag(ds)}] TRAE install changed under the running process `
@@ -19370,7 +19372,6 @@ function clearWorkerRuntimeProvenance(ds: DaemonSession, worker?: ChildProcess |
   completedTerminalTurns.delete(ds);
   ds.lastTurnTerminalExecutionHost = undefined;
   ds.lastScreenStatusFromSuppressedFrame = undefined;
-  traexRuntimeDeferredNotice.delete(ds.session.sessionId);
   postTerminalDirectSubmitSessions.delete(ds);
   clearDedupReconcileRetryTimer(ds);
   activeReadyFallbackPosts.delete(ds);
@@ -32083,6 +32084,9 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Ignored stale local_process_attestation sequence=${ipcSequence} (current ${previous.ipcSequence})`);
           break;
         }
+        const sameRpcEngine = msg.enginePid !== undefined
+          && previous?.enginePid === msg.enginePid
+          && previous.engineProcStart === msg.engineProcStart;
         ds.localProcessAttestation = {
           backendType: msg.backendType,
           credentialIsolated: msg.credentialIsolated,
@@ -32101,6 +32105,16 @@ function setupWorkerHandlers(
           ...(msg.enginePid !== undefined ? { enginePid: msg.enginePid } : {}),
           ...(msg.engineProcStart !== undefined
             ? { engineProcStart: msg.engineProcStart }
+            : {}),
+          ...(msg.engineExe !== undefined ? { engineExe: msg.engineExe } : {}),
+          // Viewer publications do not repeat the engine's frozen install
+          // observation. Retain it only for the exact same app-server birth;
+          // never carry it across an engine replacement or an unreadable birth.
+          ...((msg.engineInstallEntry ?? (sameRpcEngine ? previous?.engineInstallEntry : undefined)) !== undefined
+            ? { engineInstallEntry: msg.engineInstallEntry ?? previous?.engineInstallEntry }
+            : {}),
+          ...((msg.engineInstallAtSpawn ?? (sameRpcEngine ? previous?.engineInstallAtSpawn : undefined)) !== undefined
+            ? { engineInstallAtSpawn: msg.engineInstallAtSpawn ?? previous?.engineInstallAtSpawn }
             : {}),
           ...(ds.workerGeneration !== undefined
             ? { workerGeneration: ds.workerGeneration }
@@ -33229,45 +33243,6 @@ function setupWorkerHandlers(
           runningVersion: msg.runningVersion, installedVersion: msg.installedVersion,
         });
         runPendingSuspendIfSettled(ds, ownsLifecycleMutation);
-        break;
-      }
-
-      case 'traex_runtime_deferred': {
-        if (!ownsLifecycleMutation()) break;
-        // The daemon may already have accounted this scheduled dispatch. The
-        // worker never reached the CLI, so keep a still-parked target waiting
-        // instead of letting it settle as dispatched. Best-effort: a settled
-        // run is intentionally left alone (the worker still holds the input).
-        if (msg.turnId) {
-          const taskId = parseScheduledTurnId(msg.turnId);
-          const run = scheduledSessionRun(ds.session, msg.turnId);
-          if (taskId && run) {
-            const turnId = msg.turnId;
-            void import('./scheduler.js')
-              .then(scheduler => scheduler.noteWorkerRuntimeDeferred(
-                taskId, run.runId, ds.chatId, turnId, ds.larkAppId,
-              ))
-              .catch(() => { /* correction is best-effort */ });
-          }
-        }
-        const noticeKey = `${ds.workerGeneration}:${msg.detail}`;
-        if (managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt) || ds.session.principalLane) {
-          traexRuntimeDeferredNotice.delete(ds.session.sessionId);
-          break;
-        }
-        if (traexRuntimeDeferredNotice.get(ds.session.sessionId) === noticeKey) break;
-        traexRuntimeDeferredNotice.set(ds.session.sessionId, noticeKey);
-        // The worker still owns the input and is waiting inside the start gate;
-        // this only explains the wait. It is NOT a delivery or run receipt.
-        logger.warn(`[${t}] TRAE runtime deferred: ${msg.detail}`);
-        void cb.sessionReply(
-          sessionAnchorId(ds),
-          tr('worker.traex_runtime_deferred', { detail: msg.detail }, localeForBot(ds.larkAppId)),
-          'text',
-          ds.larkAppId,
-          undefined,
-          { sourceSessionId: ds.session.sessionId },
-        ).catch(err => logger.warn(`[${t}] TRAE defer notice failed: ${err instanceof Error ? err.message : String(err)}`));
         break;
       }
 
@@ -39866,9 +39841,7 @@ function setupWorkerHandlers(
     };
     if (admission.kind === 'defer') { logDeferred('ingest'); return; }
     await sessionController.flushPrimary();
-    admission = msg.type === 'traex_runtime_deferred'
-      ? sessionController.revalidateTraexRuntimeDeferred(msg, admission.context, contractWorker, metadata)
-      : sessionController.gateway.admit(msg.type, admission.context, contractWorker, recoveredOrigin, isStructuredNoticeProtocolMessage(msg));
+    admission = sessionController.gateway.admit(msg.type, admission.context, contractWorker, recoveredOrigin, isStructuredNoticeProtocolMessage(msg));
     if (admission.kind === 'reject') {
       logRejected(admission.reason);
       applyLiveWorkerRevokeBackstop(admission.reason);
