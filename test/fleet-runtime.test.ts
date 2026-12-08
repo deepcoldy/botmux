@@ -3,8 +3,11 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  formatSupervisorStatusHeader,
+  isFleetStatusStoppedEmpty,
   projectFleetStatus,
   readFleetStatus,
+  readFleetStatusSnapshot,
   readFleetDaemonEnvFile,
   waitFleetOnline,
   resolveFleetDaemonEnv,
@@ -181,7 +184,66 @@ describe('readFleetStatus (path-injected)', () => {
     const status = readFleetStatus(join(tmp(), 'nope.json'));
     expect(status.supervisorPid).toBe(0);
     expect(status.supervisorAlive).toBe(false);
+    expect(status.supervisorVerification).toBe('stale');
     expect(status.rows).toEqual([]);
+  });
+
+  it('preserves unverifiable supervisor state instead of folding it into not-running', () => {
+    const p = join(tmp(), 'fleet.json');
+    writeFleetState(p, {
+      supervisorPid: process.pid,
+      supervisorStartedAt: '2026-12-07T00:00:00Z',
+      supervisorProcessStart: 'lstart-utc-v1:Mon Dec  7 00:00:00 2026',
+      supervisorCommand: '/opt/botmux __supervisor',
+      procs: [online('botmux-0', process.pid)],
+    });
+    const unverifiableRuntime = {
+      readIdentity: () => undefined,
+      readCommandLine: () => undefined,
+      readPidNamespace: () => undefined,
+      pidExists: () => true,
+    };
+
+    const { kind, status } = readFleetStatusSnapshot(p, unverifiableRuntime);
+    expect(kind).toBe('ready');
+    expect(status.supervisorAlive).toBe(false);
+    expect(status.supervisorVerification).toBe('unverifiable');
+    expect(isFleetStatusStoppedEmpty({ ...status, rows: [] })).toBe(false);
+
+    const header = formatSupervisorStatusHeader(status);
+    expect(header).toContain(`pid ${process.pid}`);
+    expect(header).not.toContain('未在运行');
+  });
+
+  it('formats distinct headers for exact, unverifiable, and stale supervisor states', () => {
+    expect(formatSupervisorStatusHeader({
+      supervisorPid: 72393,
+      supervisorAlive: true,
+      supervisorVerification: 'exact',
+      supervisorStartedAt: '2026-12-07T00:00:00Z',
+    })).toContain('pid 72393');
+
+    const unverifiable = formatSupervisorStatusHeader({
+      supervisorPid: 72393,
+      supervisorAlive: false,
+      supervisorVerification: 'unverifiable',
+      supervisorStartedAt: '2026-12-07T00:00:00Z',
+    });
+    expect(unverifiable).toContain('72393');
+    expect(unverifiable).not.toContain('未在运行');
+
+    const stale = formatSupervisorStatusHeader({
+      supervisorPid: 72393,
+      supervisorAlive: false,
+      supervisorVerification: 'stale',
+      supervisorStartedAt: '2026-12-07T00:00:00Z',
+    });
+    expect(stale).toContain('未在运行');
+    expect(isFleetStatusStoppedEmpty({
+      supervisorAlive: false,
+      supervisorVerification: 'stale',
+      rows: [],
+    })).toBe(true);
   });
 });
 
