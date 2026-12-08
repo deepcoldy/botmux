@@ -29,11 +29,13 @@ describe('task board steward configuration', () => {
     expect(normalizeStewardConfig({ enabled: true, boardCard: { headerTip: ' ' } })).toEqual({ ok: true, value: { enabled: true } });
     expect(normalizeBoardCardConfig({ layout: 'table', headerTip: ' header \n', footerTip: ' ' })).toEqual({ ok: true, value: { layout: 'table', headerTip: 'header' } });
   });
+  // 对象行：Bun 的 it.each 会把数组行展开成位置参数，空数组行会让回调收到零参并按 done 回调等待超时；
+  // 用 { boardCard } 行既保留空数组覆盖，又对 Node/Bun 双引擎稳定。
   it.each([
-    true, [], { columns: [] }, { columns: ['task', 'task'] }, { columns: ['cost'] },
-    { collapsedStates: ['done'] }, { sort: 'priority' }, { threadJumpMode: 0 },
-    { showAll: 'false' }, { headerTip: '字'.repeat(BOARD_CARD_TIP_MAX_LENGTH + 1) }, { extra: true },
-  ])('rejects invalid card settings %j', boardCard => {
+    { boardCard: true }, { boardCard: [] }, { boardCard: { columns: [] } }, { boardCard: { columns: ['task', 'task'] } }, { boardCard: { columns: ['cost'] } },
+    { boardCard: { collapsedStates: ['done'] } }, { boardCard: { sort: 'priority' } }, { boardCard: { threadJumpMode: 0 } },
+    { boardCard: { showAll: 'false' } }, { boardCard: { headerTip: '字'.repeat(BOARD_CARD_TIP_MAX_LENGTH + 1) } }, { boardCard: { extra: true } },
+  ])('rejects invalid card settings %j', ({ boardCard }) => {
     expect(normalizeStewardConfig({ boardCard })).toMatchObject({ ok: false, reason: expect.stringContaining('steward.boardCard') });
   });
   it('stores the opt-in only when true and requires an enabled steward with chat', () => {

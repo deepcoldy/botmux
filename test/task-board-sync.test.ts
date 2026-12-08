@@ -201,19 +201,23 @@ describe('task board synchronization', () => {
   });
 
   it('sends within the push deadline even when all visible position lookups time out', async () => {
-    vi.useFakeTimers();
+    // 真实计时器：Bun 的 vitest 兼容层下 fake timers 叠加永不结算的 loader 会让本用例挂到 180s 超时；
+    // 生产边界本就是真实的 1.5s 有界竞速，这里直接用真实时钟验证，Node/Bun 双引擎一致。
     steward.boardCard = { layout: 'table' };
     const item = add();
     service.store().updateItem(APP, item.seq, { links: Array.from({ length: 8 }, (_, i) => ({ kind: 'thread', ref: `oc_dispatch/omt_${i}` })) });
     loadPosition.mockImplementation(() => new Promise(() => {}));
     const pending = service.taskBoardCard!.refresh();
-    await vi.advanceTimersByTimeAsync(1_600);
     await pending;
     expect(sent).toHaveLength(1);
     expect(cardText(sent[0]!.card)).toContain('thread_position=-1');
-    await vi.advanceTimersByTimeAsync(1_600);
+    // 并发上限 4：首批 4 个请求在 1.5s 超时结算后，排队的 4 个才发起；轮询等齐 8 次调用。
+    const deadline = Date.now() + 10_000;
+    while (loadPosition.mock.calls.length < 8 && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
     expect(loadPosition).toHaveBeenCalledTimes(8);
-  });
+  }, 30_000);
   it('patches the initial card from late queued positions before TTL without another query or ledger edit', async () => {
     const { release, item, settled } = await startLatePosition();
     const before = service.store().detail(APP, item.seq);
