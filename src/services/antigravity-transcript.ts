@@ -1383,18 +1383,53 @@ function hasExactTaskIdToken(content: string, taskId: string): boolean {
   return false;
 }
 
+function genericToolName(obj: any): string | undefined {
+  const raw = obj?.tool_name ?? obj?.toolName ?? obj?.name ?? obj?.tool?.name;
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+}
+
 /** Strict structural correlation for stepless `manage_task(kill)` results.
- *  Never wildcard-consumes an unrelated tool's DONE result: requires the exact
- *  daemon task ID token, plus explicit termination phrasing on non-error DONE. */
-function steplessKillResultMatchesTask(content: string, taskId: string, isError: boolean): boolean {
-  if (!hasExactTaskIdToken(content, taskId)) return false;
+ *  Requires explicit structured tool identity (`manage_task`) + exact task ID;
+ *  for non-error DONE, additionally requires an anchored kill-success line so
+ *  arbitrary prose or negations ("was not stopped") never retire an active daemon. */
+function steplessManageTaskKillMatches(
+  obj: any,
+  content: string,
+  taskId: string,
+  isError: boolean,
+): boolean {
+  if (genericToolName(obj) !== 'manage_task') return false;
+  const rawAction = obj?.action ?? obj?.Action ?? obj?.tool_args?.Action ?? obj?.tool_args?.action;
+  if (typeof rawAction === 'string' && rawAction.trim() && rawAction.trim().toLowerCase() !== 'kill') {
+    return false;
+  }
+  const structuredTaskId = typeof obj?.task_id === 'string'
+    ? obj.task_id.trim()
+    : typeof obj?.taskId === 'string'
+      ? obj.taskId.trim()
+      : undefined;
+  const idMatched = structuredTaskId !== undefined
+    ? structuredTaskId === taskId
+    : hasExactTaskIdToken(content, taskId);
+  if (!idMatched) return false;
   if (isError) return true;
-  return /\b(?:killed|terminated|stopped|cancell?ed)\b/i.test(content);
+  const escapedId = taskId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const anchoredKillDoneRe = new RegExp(
+    `^\\s*(?:(?:killed|terminated|stopped|cancell?ed)\\s+(?:background\\s+)?task(?:\\s+id)?\\s*:?\\s*"?${escapedId}"?(?:[\\s.,;!]|$)|(?:background\\s+)?task(?:\\s+id)?\\s*:?\\s*"?${escapedId}"?\\s+(?:was\\s+|has\\s+been\\s+)?(?:killed|terminated|stopped|cancell?ed)(?:[\\s.,;!]|$))`,
+    'i',
+  );
+  return anchoredKillDoneRe.test(content);
 }
 
 function commandWaitCount(state: AntigravityTranscriptState | undefined): number {
   const identifiedAndAnonymous = (state?.pendingTaskIds?.length ?? 0) + (state?.hasPendingAnonymousTask ? 1 : 0);
   return identifiedAndAnonymous || (state?.hasPendingTask ? 1 : 0);
+}
+
+/** Count of ordinary (non-daemon) background command/timer tasks currently
+ *  tracked as pending in the transcript (excludes subagents). */
+export function antigravityPendingCommandCount(state: AntigravityTranscriptState | undefined): number {
+  return commandWaitCount(state);
 }
 
 function subagentState(ids: readonly string[] | undefined): AntigravityTranscriptState {
@@ -2532,7 +2567,7 @@ function foldRecord(
         : -1;
       if (killIdx < 0) {
         killIdx = pendingKills.findIndex(entry =>
-          entry.stepIndex === undefined && steplessKillResultMatchesTask(content, entry.taskId, isErrorGeneric));
+          entry.stepIndex === undefined && steplessManageTaskKillMatches(obj, content, entry.taskId, isErrorGeneric));
       }
       if (killIdx >= 0) {
         consumedPendingKill = true;

@@ -59,6 +59,7 @@ function rig() {
     foldReplyEnabled: () => scope.followUpReplyLive ?? scope.lastInitConfig?.followUpReply === true,
     send: vi.fn(),
     log: vi.fn(),
+    emitReadyCodexTurns: vi.fn(),
     codexBridgeIngest: vi.fn((options: any) => {
       const result = drainAntigravityTranscript(path, scope.codexBridgeOffset, scope.state, {
         flushTrailingFinal: options.flushAntigravityTrailingFinal,
@@ -787,7 +788,6 @@ describe('Antigravity replies while background work is still running', () => {
         count: 2,
         lastCount: 3,
         preExistingDaemonCap: 2,
-        lastAccountedDaemons: 2,
         observedCurrentPending: false,
         sawIncrease: true,
         daemonIdsAtStart: ['conv/task-8486', 'conv/task-8487'],
@@ -824,27 +824,44 @@ describe('Antigravity replies while background work is still running', () => {
         { turnId: 'om_mixed_turn', finalText: '普通任务已完成。' },
       ]);
 
-      // R3 P2-3: antigravity_interrupted must preserve pendingDaemonKills via
-      // clearAntigravityTranscriptTurnState so a delayed GENERIC DONE/ERROR
-      // still correlates after the interrupt.
+      // R3 P2-3 + R4 test fix: genuinely trigger the antigravity_interrupted
+      // cleanup branch (`isAntigravityInterruptedScreen` === true) and prove
+      // `clearAntigravityTranscriptTurnState` clears turn-local daemon state
+      // (`currentTurnDaemonTaskIds`) while preserving `pendingDaemonKills` and
+      // `activeDaemonTaskIds` so a delayed GENERIC DONE still correlates.
       const interruptDaemon = 'conv/task-interrupt-daemon';
+      h.queue.mark('om_interrupt_turn', '中断回合', Date.now());
+      h.append(user('中断回合'));
       h.scope.state = {
+        ...h.scope.state,
         ignoredDaemonTaskIds: [interruptDaemon],
         activeDaemonTaskIds: [interruptDaemon],
         currentTurnDaemonTaskIds: [interruptDaemon],
         pendingDaemonKills: [{ taskId: interruptDaemon, stepIndex: 5 }],
       };
       h.scope.structuredBridgeDriverState = h.scope.state;
-      h.queue.mark('om_interrupt_turn', '中断回合', Date.now());
-      h.append(user('中断回合'));
       const owner = h.queue.peek().find(t => t.turnId === 'om_interrupt_turn');
+      expect(owner?.started).toBe(true);
       h.scope.antigravityObservedWorkingOwner = owner;
-      h.scope.screen = '>\n────────\nRequest cancelled by user\n? for shortcuts';
+      h.scope.screen = '⎿ Interrupted · What should Antigravity CLI do instead?\n>\n────────\n? for shortcuts';
+      expect(isAntigravityInterruptedScreen(h.scope.screen)).toBe(true);
       h.tick();
+      expect(h.scope.emitReadyCodexTurns).toHaveBeenCalledTimes(1);
+      expect(h.queue.drainEmittable()).toMatchObject([
+        { turnId: 'om_interrupt_turn', terminalErrorCode: 'antigravity_interrupted' },
+      ]);
+      // Proves the real interrupted cleanup branch executed:
+      expect(h.scope.structuredBridgeDriverState.currentTurnDaemonTaskIds).toBeUndefined();
+      // Proves pendingDaemonKills + activeDaemonTaskIds survived the cleanup:
       expect(h.scope.structuredBridgeDriverState.pendingDaemonKills).toEqual([
         { taskId: interruptDaemon, stepIndex: 5 },
       ]);
       expect(h.scope.structuredBridgeDriverState.activeDaemonTaskIds).toEqual([interruptDaemon]);
+      // And a delayed GENERIC DONE for step 5 still retires the daemon:
+      h.scope.state = h.scope.structuredBridgeDriverState;
+      h.append({ step_index: 5, type: 'GENERIC', status: 'DONE', content: 'Killed.' });
+      expect(h.scope.state.activeDaemonTaskIds).toBeUndefined();
+      expect(h.scope.state.pendingDaemonKills).toBeUndefined();
     } finally { h.close(); }
   });
 

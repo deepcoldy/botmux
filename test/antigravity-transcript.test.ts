@@ -1825,36 +1825,58 @@ describe('hasAntigravityTranscriptPendingTasks & multi-task/daemon tracking', ()
     expect(d.state.ignoredDaemonTaskIds).toEqual([cron1, cron2, devServer, cron3]);
   });
 
-  it('never wildcard-settles stepless pendingDaemonKills on unrelated DONE and preserves pendingDaemonKills across USER_INPUT / clear', () => {
+  it('never wildcard-settles stepless pendingDaemonKills on unrelated DONE/ERROR and preserves pendingDaemonKills across USER_INPUT / clear', () => {
     const d1 = `${convId}/task-stepless-1`;
     const d2 = `${convId}/task-stepless-2`;
-    // 1) Stepless kill followed by unrelated read_file DONE, then true kill ERROR:
-    //    must NOT retire d1 on the unrelated DONE.
+    // 1) Stepless kill followed by:
+    //    - unrelated read_file DONE with negation prose ("the process was not stopped") (R4 P2-2A),
+    //    - manage_task(status) multi-line log dump with a mid-log kill line,
+    //    - unrelated read_file ERROR mentioning d1 (R4 P2-2B),
+    //    NONE of which may consume pendingDaemonKills or retire d1;
+    //    then a true structured manage_task ERROR clears pendingDaemonKills while keeping d1 active.
     writeFileSync(path, [
       line({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: d1 } }] }),
       line({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'read_file', args: { Path: '/tmp/a.txt' } }] }),
-      line({ source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'file contents without kill confirmation' }),
-      line({ source: 'MODEL', type: 'GENERIC', status: 'ERROR', content: `Failed to kill ${d1}: permission denied` }),
+      line({ source: 'MODEL', type: 'GENERIC', status: 'DONE', tool_name: 'read_file', content: `Documentation for ${d1}: the process was not stopped; it is still running.` }),
+      line({ source: 'MODEL', type: 'GENERIC', status: 'DONE', tool_name: 'manage_task', action: 'status', content: `Status: running\nKilled task ${d1}.` }),
+      line({ source: 'MODEL', type: 'GENERIC', status: 'ERROR', tool_name: 'read_file', content: `read_file failed for ${d1}: ENOENT` }),
+      line({ source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `Killed task ${d1}.` }),
     ].join(''));
     let d = drainAntigravityTranscript(path, 0, {
       ignoredDaemonTaskIds: [d1, d2],
       activeDaemonTaskIds: [d1, d2],
     });
     expect(d.state.activeDaemonTaskIds).toEqual([d1, d2]);
+    expect(d.state.pendingDaemonKills).toEqual([{ taskId: d1 }]);
+
+    appendFileSync(path, [
+      line({ source: 'MODEL', type: 'GENERIC', status: 'ERROR', tool_name: 'manage_task', content: `Failed to kill ${d1}: permission denied` }),
+    ].join(''));
+    d = drainAntigravityTranscript(path, d.newOffset, d.state);
+    expect(d.state.activeDaemonTaskIds).toEqual([d1, d2]);
     expect(d.state.pendingDaemonKills).toBeUndefined();
 
-    // 2) Two stepless pending kills: explicit DONE naming only d2 retires only d2.
+    // 2) Two stepless pending kills: unrelated read_file ERROR mentioning d1 does NOT
+    //    consume d1's pending kill, and structured manage_task DONE naming only d2 retires only d2;
+    //    a subsequent structured manage_task DONE naming d1 then retires d1.
     appendFileSync(path, [
       line({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
         { name: 'manage_task', args: { Action: 'kill', TaskId: d1 } },
         { name: 'manage_task', args: { Action: 'kill', TaskId: d2 } },
       ] }),
-      line({ source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'unrelated tool output' }),
-      line({ source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `Killed task ${d2}.` }),
+      line({ source: 'MODEL', type: 'GENERIC', status: 'ERROR', tool_name: 'read_file', content: `read_file failed for ${d1}` }),
+      line({ source: 'MODEL', type: 'GENERIC', status: 'DONE', tool_name: 'manage_task', content: `Killed task ${d2}.` }),
     ].join(''));
     d = drainAntigravityTranscript(path, d.newOffset, d.state);
     expect(d.state.activeDaemonTaskIds).toEqual([d1]);
     expect(d.state.pendingDaemonKills).toEqual([{ taskId: d1 }]);
+
+    appendFileSync(path, [
+      line({ source: 'MODEL', type: 'GENERIC', status: 'DONE', tool_name: 'manage_task', content: `Killed task ${d1}.` }),
+    ].join(''));
+    d = drainAntigravityTranscript(path, d.newOffset, d.state);
+    expect(d.state.activeDaemonTaskIds).toBeUndefined();
+    expect(d.state.pendingDaemonKills).toBeUndefined();
 
     // 3) Step-indexed pendingDaemonKills survives clearAntigravityTranscriptTurnState and
     //    a follow-up USER_INPUT so a physically late GENERIC DONE/ERROR still correlates.

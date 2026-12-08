@@ -1499,8 +1499,10 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
       expect(h.antigravityFooterBackgroundTasks).toBe(0);
     }
 
-    // Reverse of A1': same-turn IsDaemon `d` + transcript-tracked ordinary `o`
-    // (raw = 2 -> 1 after `o` settles in transcript, `d` remains running) => settles cleanly.
+    // Reverse of A1' + teardown-lag guard: same-turn IsDaemon `d` + transcript-tracked
+    // ordinary `o` (raw = 2 while `o` is in pendingTaskIds -> floor NEVER latches;
+    // even if `o` settles in transcript 1 tick before TUI repaints 2 -> 1, pending
+    // tracked drains absorb the lag so 2 -> 1 settles cleanly without deadlocking).
     {
       const twoTasksScreen = '>\n────────\n? for shortcuts · 2 task(s) · /tasks\n';
       let screen = cleanScreen;
@@ -1517,29 +1519,110 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
       queue.mark('turn-a', 'daemon plus tracked ordinary', Date.now());
       queue.ingest([{ uuid: 'u-rev', timestampMs: Date.now(), kind: 'user', text: 'daemon plus tracked ordinary' }]);
 
-      // Even if footer paints 2 slightly before `o`'s RUNNING reaches disk (latching floor=1),
-      // once `o` settles in transcript (`backgroundWorkSettledUuid` advances), 2 -> 1 releases cleanly.
       driverState = {
         ignoredDaemonTaskIds: [`${cid}/task-d`],
         activeDaemonTaskIds: [`${cid}/task-d`],
         scheduleDaemonTaskIds: [`${cid}/task-d`],
         currentTurnDaemonTaskIds: [`${cid}/task-d`],
+        pendingTaskIds: [`${cid}/task-ord`],
       };
       screen = twoTasksScreen;
       expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(true);
-      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(1);
+      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBeUndefined();
 
+      // Teardown-lag tick: `o` settles in transcript BEFORE TUI footer repaints 2 -> 1.
+      // Must hold during the lag tick without latching `untrackedOrdinaryExcessFloor`.
       driverState = {
-        ...driverState,
+        ignoredDaemonTaskIds: [`${cid}/task-d`],
+        activeDaemonTaskIds: [`${cid}/task-d`],
+        scheduleDaemonTaskIds: [`${cid}/task-d`],
+        currentTurnDaemonTaskIds: [`${cid}/task-d`],
         backgroundWorkSettledUuid: 'transcript.jsonl:450',
       };
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(true);
+      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBeUndefined();
+
+      // Next tick: TUI footer finishes repainting 2 -> 1 => settles cleanly.
       screen = oneTaskScreen;
       expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(false);
       expect(h.antigravityFooterBackgroundTasks).toBe(0);
     }
 
-    // Launch-lag guard: TUI footer paints `1 task(s)` before the daemon's RUNNING
-    // record lands in transcript; once the daemon RUNNING lands, excess floor relaxes to 0.
+    // R4 P2-1A + P2-1B + simultaneous daemon-exit/launch probes:
+    // Once a genuine footer-only ordinary task `F` latches `untrackedOrdinaryExcessFloor = 1`,
+    // neither (A) inode/CHECKPOINT replay changing `backgroundWorkSettledUuid`,
+    // nor (B) an unrelated tracked task `T2` starting and completing while `d` silently exits,
+    // nor (C) a simultaneous daemon exit + new daemon launch (`baseAccounted: 1 -> 2`)
+    // may clear or relax the floor until raw footer reaches 0.
+    {
+      const twoTasksScreen = '>\n────────\n? for shortcuts · 2 task(s) · /tasks\n';
+      const threeTasksScreen = '>\n────────\n? for shortcuts · 3 task(s) · /tasks\n';
+      let screen = oneTaskScreen;
+      const { h, cid } = sendModeHarness({ screen, records: [] });
+      h.captureBackendScreen = () => screen;
+      h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+      h.codexBridgeFallbackActive = () => true;
+      const queue = new CodexBridgeQueue(Date.now);
+      h.codexBridgeQueue = queue;
+      let driverState: AntigravityTranscriptState = {
+        ignoredDaemonTaskIds: [`${cid}/task-d1`],
+        activeDaemonTaskIds: [`${cid}/task-d1`],
+        scheduleDaemonTaskIds: [`${cid}/task-d1`],
+      };
+      h.antigravityBridgeState = () => driverState;
+
+      loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+      queue.mark('turn-a', 'footer-only F plus unrelated T2', Date.now());
+      queue.ingest([{ uuid: 'u-r4', timestampMs: Date.now(), kind: 'user', text: 'footer-only F plus unrelated T2' }]);
+
+      // Footer-only F starts alongside standing daemon d1 => latches floor = 1.
+      screen = twoTasksScreen;
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(true);
+      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(1);
+
+      // (A) Inode/CHECKPOINT replay changes backgroundWorkSettledUuid => floor stays 1.
+      driverState = { ...driverState, backgroundWorkSettledUuid: 'transcript.jsonl:1402' };
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(oneTaskScreen)).toBe(true);
+      expect(h.antigravityFooterBackgroundTasks).toBe(1);
+      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(1);
+
+      // (B) Unrelated tracked task T2 starts (raw=3, tracked=1) and completes while d1
+      //     silently exits (raw=1, tracked=0, settledUuid advances) => floor STILL stays 1.
+      driverState = { ...driverState, pendingTaskIds: [`${cid}/task-t2`] };
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(threeTasksScreen)).toBe(true);
+      driverState = {
+        ignoredDaemonTaskIds: [`${cid}/task-d1`],
+        activeDaemonTaskIds: [`${cid}/task-d1`],
+        scheduleDaemonTaskIds: [`${cid}/task-d1`],
+        backgroundWorkSettledUuid: 'transcript.jsonl:1988',
+      };
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(oneTaskScreen)).toBe(true);
+      expect(h.antigravityFooterBackgroundTasks).toBe(1);
+      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(1);
+
+      // (C) Simultaneous d1 silent exit + d2 launch while F still runs (raw=2, baseAccounted=2)
+      //     => floor STILL stays 1, so effective = 1 (held).
+      driverState = {
+        ignoredDaemonTaskIds: [`${cid}/task-d1`, `${cid}/task-d2`],
+        activeDaemonTaskIds: [`${cid}/task-d1`, `${cid}/task-d2`],
+        scheduleDaemonTaskIds: [`${cid}/task-d1`, `${cid}/task-d2`],
+        currentTurnDaemonTaskIds: [`${cid}/task-d2`],
+        backgroundWorkSettledUuid: 'transcript.jsonl:1988',
+      };
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(twoTasksScreen)).toBe(true);
+      expect(h.antigravityFooterBackgroundTasks).toBe(1);
+
+      // Only raw-zero clears the floor.
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(cleanScreen)).toBe(false);
+      expect(h.antigravityFooterBackgroundTasks).toBe(0);
+      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(0);
+    }
+
+    // Launch-lag guard (single daemon + 2nd daemon while busy):
+    // 1) Pure single daemon: footer paints `1 task(s)` before daemon RUNNING lands
+    //    (baseAccounted === 0) => holds without latching floor; settles once daemon lands.
+    // 2) 2nd daemon alongside existing d1: busy screen paints `2 task(s)` before d2 lands
+    //    => `screenBusy: true` skips latching floor; settles once d2 lands on ready screen.
     {
       let screen = cleanScreen;
       const { h, cid } = sendModeHarness({ screen, records: [] });
@@ -1557,7 +1640,7 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
 
       screen = oneTaskScreen;
       expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(true);
-      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(1);
+      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBeUndefined();
 
       driverState = {
         ignoredDaemonTaskIds: [`${cid}/task-d`],
@@ -1566,6 +1649,22 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
         currentTurnDaemonTaskIds: [`${cid}/task-d`],
       };
       expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(false);
+      expect(h.antigravityFooterBackgroundTasks).toBe(0);
+
+      // 2nd daemon launch-lag while CLI screen is busy:
+      h.busyProbeRegion = (s: string) => s;
+      h.cliAdapter.busyPattern = /esc to cancel/i;
+      const busyTwoTasksScreen = '⠋ Running tool… (esc to cancel)\n>\n────────\n? for shortcuts · 2 task(s) · /tasks\n';
+      const readyTwoTasksScreen = '>\n────────\n? for shortcuts · 2 task(s) · /tasks\n';
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(busyTwoTasksScreen)).toBe(true);
+      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBeUndefined();
+      driverState = {
+        ignoredDaemonTaskIds: [`${cid}/task-d`, `${cid}/task-d2`],
+        activeDaemonTaskIds: [`${cid}/task-d`, `${cid}/task-d2`],
+        scheduleDaemonTaskIds: [`${cid}/task-d`, `${cid}/task-d2`],
+        currentTurnDaemonTaskIds: [`${cid}/task-d`, `${cid}/task-d2`],
+      };
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(readyTwoTasksScreen)).toBe(false);
       expect(h.antigravityFooterBackgroundTasks).toBe(0);
     }
   });

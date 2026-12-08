@@ -53,6 +53,7 @@ import { readAttestedProcessStartIdentity, readProcessStartIdentity } from '../.
 import { AntigravityNativeQuotaLog, currentAntigravityNativeQuota } from '../../src/services/antigravity-native-quota.js';
 import { createAntigravityQuotaStateMachine } from '../../src/services/antigravity-quota-state.js';
 import {
+  antigravityPendingCommandCount,
   antigravityTurnAnsweredInTranscript,
   antigravityTurnFailedWithoutOutput,
   clearAntigravityTranscriptTurnState,
@@ -668,6 +669,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'findCompletedAntigravityTurnIdsPaired') return findCompletedAntigravityTurnIdsPaired;
     if (key === 'antigravityTurnFailedWithoutOutput') return antigravityTurnFailedWithoutOutput;
     if (key === 'antigravityTurnAnsweredInTranscript') return antigravityTurnAnsweredInTranscript;
+    if (key === 'antigravityPendingCommandCount') return antigravityPendingCommandCount;
     if (key === 'clearAntigravityTranscriptTurnState') return clearAntigravityTranscriptTurnState;
     if (key === 'inspectAntigravityConversationIdByPid') return inspectAntigravityConversationIdByPid;
     if (key === 'findAttestedAntigravityConversationId') return findAttestedAntigravityConversationId;

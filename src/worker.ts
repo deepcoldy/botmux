@@ -676,6 +676,7 @@ import {
 import { hasAntigravitySideQuestionComposer, isAntigravityIdleComposerScreen, isAntigravityInterruptedScreen, isAntigravityReadyComposerScreen, isAntigravityWorkingScreen, parseAntigravityFooterBackgroundTasks, parseAntigravityFooterCounts, parseAntigravityFooterEvidence, parseAntigravityFooterSubagents, supportsAntigravityReadyFooterQuota } from './adapters/cli/antigravity.js';
 import {
   ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE,
+  antigravityPendingCommandCount,
   antigravityTurnAnsweredInTranscript,
   antigravityTurnFailedWithoutOutput,
   clearAntigravityTranscriptTurnState,
@@ -15014,27 +15015,28 @@ interface AntigravityFooterTurnBaseline {
   observedScheduleDaemonIds?: readonly string[];
   /** Pending daemon kills observed by send-mode disk replay (carried to next turn). */
   observedPendingDaemonKills?: readonly { taskId: string; stepIndex?: number }[];
-  /** Latest transcript background settlement UUID observed by send-mode replay. */
-  observedTranscriptSettledUuid?: string;
-  /** Whether send-mode replay observed transcript-tracked pending tasks. */
-  observedTranscriptPending?: boolean;
+  /** Count of ordinary (non-daemon) command tasks currently tracked pending in
+   *  send-mode disk replay (used to distinguish tracked tasks from footer-only excess). */
+  observedTrackedPendingCommands?: number;
   /** True once `codexBridgeQueue` has observed this exact turn as started. */
   bridgeTurnObserved?: boolean;
   /** Distinct same-turn daemon IDs already counted toward `newDaemonCap`. */
   knownTurnDaemonIds?: readonly string[];
   /** Tightened upper bound on surviving same-turn daemons after a footer drop. */
   newDaemonCap?: number;
-  /** Latched floor of footer-only ordinary tasks proven when `raw > accounted`
-   *  with no transcript-tracked pending work. On ambiguous non-zero drops
-   *  (e.g. 2→1), stays fail-closed until raw-zero or transcript settlement
-   *  (or a newly landed daemon record explaining the exact launch lag). */
+  /** Monotonic latched floor of footer-only ordinary tasks proven when a
+   *  transcript-synced check observes `raw > baseAccounted + trackedPendingCommands`.
+   *  Never cleared by `backgroundWorkSettledUuid` changes or unrelated task
+   *  completions — only cleared when raw footer reaches 0. */
   untrackedOrdinaryExcessFloor?: number;
-  /** `backgroundWorkSettledUuid` at the moment `untrackedOrdinaryExcessFloor` was latched. */
-  excessLatchedSettledUuid?: string;
-  /** Latest `baseAccounted` daemon count seen on this baseline (used to relax
-   *  `untrackedOrdinaryExcessFloor` if a daemon's RUNNING lands right after the
-   *  footer first painted it). */
-  lastAccountedDaemons?: number;
+  /** Last transcript-synced count of tracked ordinary command tasks, used to
+   *  absorb transient teardown-lag (transcript settles before TUI repaints). */
+  lastObservedTrackedCommands?: number;
+  /** Last raw footer task count paired with `lastObservedTrackedCommands`. */
+  lastObservedRawForExcess?: number;
+  /** Tracked ordinary command completions still awaiting their matching TUI
+   *  footer decrement so teardown-lag does not falsely latch an excess floor. */
+  pendingTrackedFooterDrains?: number;
 }
 let antigravityFooterTurnBaseline: AntigravityFooterTurnBaseline | undefined;
 let antigravityFooterBackgroundTasks = 0;
@@ -15166,7 +15168,6 @@ function baselineAntigravityFooterTasksForActiveTurn(): void {
     count,
     lastCount: count,
     preExistingDaemonCap: count,
-    lastAccountedDaemons: accountedAtStart,
     transcriptPath,
     transcriptOffset,
     transcriptDev,
@@ -15240,6 +15241,13 @@ function noteAntigravityFooterTaskObservation(count: number): void {
   const prevCount = baseline.lastCount;
   if (count > prevCount) baseline.sawIncrease = true;
   baseline.preExistingDaemonCap = Math.min(baseline.preExistingDaemonCap ?? baseline.count, count);
+  if (count < prevCount && baseline.pendingTrackedFooterDrains) {
+    const consumedDrain = Math.min(baseline.pendingTrackedFooterDrains, prevCount - count);
+    baseline.pendingTrackedFooterDrains -= consumedDrain;
+    if (baseline.lastObservedRawForExcess !== undefined) {
+      baseline.lastObservedRawForExcess = Math.max(0, baseline.lastObservedRawForExcess - consumedDrain);
+    }
+  }
   if (count < prevCount && baseline.observedTurnDaemonIds?.length) {
     const startCount = baseline.observedSurvivingStartDaemonIds?.length ?? baseline.daemonIdsAtStart?.length ?? 0;
     const preCap = Math.min(baseline.preExistingDaemonCap, startCount);
@@ -15281,7 +15289,7 @@ function antigravityFooterTaskEvidenceForActiveTurn(): boolean {
  */
 function accountedAntigravityFooterDaemons(
   rawFooterTasks: number,
-  opts: { observe?: boolean } = {},
+  opts: { observe?: boolean; screenBusy?: boolean } = {},
 ): number {
   const observe = opts.observe !== false;
   const baseline = antigravityFooterTurnBaseline;
@@ -15291,8 +15299,11 @@ function accountedAntigravityFooterDaemons(
     && (active?.started !== true
       || (baseline.turnId === active.turnId && baseline.dispatchAttempt === active.dispatchAttempt));
   if (rawFooterTasks <= 0) {
-    if (observe && baselineMatchesCurrent && baseline.untrackedOrdinaryExcessFloor) {
-      baseline.untrackedOrdinaryExcessFloor = 0;
+    // Raw-zero proves every background task in the TUI footer is gone.
+    if (baselineMatchesCurrent) {
+      if (baseline.untrackedOrdinaryExcessFloor) baseline.untrackedOrdinaryExcessFloor = 0;
+      if (baseline.pendingTrackedFooterDrains) baseline.pendingTrackedFooterDrains = 0;
+      baseline.lastObservedRawForExcess = 0;
     }
     return 0;
   }
@@ -15306,8 +15317,7 @@ function accountedAntigravityFooterDaemons(
     const bridgeActive = typeof codexBridgeFallbackActive === 'function' && codexBridgeFallbackActive();
     const preCap = baseline.preExistingDaemonCap ?? baseline.count;
     let baseAccounted: number;
-    let currentSettledUuid: string | undefined;
-    let transcriptPending = false;
+    let trackedCommands = 0;
     if (bridgeActive) {
       if (typeof syncAntigravityBaselineTurnDaemons === 'function') syncAntigravityBaselineTurnDaemons();
       const activeSet = new Set(currentBridgeDaemons);
@@ -15319,9 +15329,9 @@ function accountedAntigravityFooterDaemons(
       const preExistingLive = currentBridgeDaemons.filter(id => !newIds.has(id)).length;
       const survivingPreExisting = Math.min(preCap, preExistingLive);
       baseAccounted = Math.min(rawFooterTasks, survivingPreExisting + survivingNew);
-      currentSettledUuid = bridgeState?.backgroundWorkSettledUuid;
-      transcriptPending = !!bridgeState && typeof hasAntigravityPendingTasks === 'function'
-        && hasAntigravityPendingTasks(bridgeState);
+      trackedCommands = bridgeState && typeof antigravityPendingCommandCount === 'function'
+        ? antigravityPendingCommandCount(bridgeState)
+        : 0;
     } else {
       const startIds = baseline.daemonIdsAtStart ?? [];
       const survivingPreExistingRaw = baseline.observedSurvivingStartDaemonIds !== undefined
@@ -15333,36 +15343,44 @@ function accountedAntigravityFooterDaemons(
         ? Math.min(baseline.newDaemonCap, survivingNewRaw)
         : survivingNewRaw;
       baseAccounted = Math.min(rawFooterTasks, survivingPreExisting + survivingNew);
-      currentSettledUuid = baseline.observedTranscriptSettledUuid;
-      transcriptPending = baseline.observedTranscriptPending === true;
+      trackedCommands = baseline.observedTrackedPendingCommands ?? 0;
     }
     if (observe) {
-      if ((baseline.untrackedOrdinaryExcessFloor ?? 0) > 0
-        && currentSettledUuid !== baseline.excessLatchedSettledUuid) {
-        baseline.untrackedOrdinaryExcessFloor = 0;
-        baseline.excessLatchedSettledUuid = currentSettledUuid;
-      }
-      const prevAccounted = baseline.lastAccountedDaemons ?? 0;
-      if (baseAccounted > prevAccounted && (baseline.untrackedOrdinaryExcessFloor ?? 0) > 0) {
-        // A daemon's RUNNING record landed after the TUI footer first painted it;
-        // relax only the slots just explained by that new daemon identity.
-        baseline.untrackedOrdinaryExcessFloor = Math.max(
-          0,
-          (baseline.untrackedOrdinaryExcessFloor ?? 0) - (baseAccounted - prevAccounted),
-        );
-      }
-      baseline.lastAccountedDaemons = baseAccounted;
       const hasOpenBridgeOwner = bridgeActive
         && typeof codexBridgeQueue?.peek === 'function'
         && codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined);
-      const rawExcess = Math.max(0, rawFooterTasks - baseAccounted);
-      if ((active?.started === true || hasOpenBridgeOwner) && rawExcess > 0 && !transcriptPending) {
-        if ((baseline.untrackedOrdinaryExcessFloor ?? 0) === 0) {
-          baseline.excessLatchedSettledUuid = currentSettledUuid;
-        }
+      // Track completed ordinary command tasks whose TUI footer decrement has
+      // not painted yet so teardown-lag (transcript settles before footer) does
+      // not falsely latch an excess floor.
+      const prevTracked = baseline.lastObservedTrackedCommands ?? 0;
+      const prevRaw = baseline.lastObservedRawForExcess ?? baseline.count;
+      const trackedDrop = Math.max(0, prevTracked - trackedCommands);
+      const rawDrop = Math.max(0, prevRaw - rawFooterTasks);
+      const maxUnexplained = Math.max(0, rawFooterTasks - baseAccounted - trackedCommands);
+      const nextPendingDrains = Math.min(
+        maxUnexplained,
+        Math.max(0, (baseline.pendingTrackedFooterDrains ?? 0) + trackedDrop - rawDrop),
+      );
+      baseline.pendingTrackedFooterDrains = nextPendingDrains;
+      baseline.lastObservedTrackedCommands = trackedCommands;
+      baseline.lastObservedRawForExcess = rawFooterTasks;
+      // Only slots exceeding accounted daemons + tracked pending commands +
+      // pending tracked drains prove genuinely footer-only ordinary work. Only
+      // latch while not mid-tool-call (`!screenBusy`) and when at least one
+      // daemon is credited (`baseAccounted > 0`, so single-daemon launch-lag
+      // never deadlocks). Once latched, the floor stays fail-closed across
+      // non-zero drops, inode replays, and unrelated tracked completions until
+      // raw-zero.
+      const untrackedExcess = Math.max(0, maxUnexplained - nextPendingDrains);
+      if (
+        !opts.screenBusy
+        && (active?.started === true || hasOpenBridgeOwner)
+        && baseAccounted > 0
+        && untrackedExcess > 0
+      ) {
         baseline.untrackedOrdinaryExcessFloor = Math.max(
           baseline.untrackedOrdinaryExcessFloor ?? 0,
-          rawExcess,
+          untrackedExcess,
         );
       }
     }
@@ -15401,8 +15419,11 @@ function observeAntigravityFooterBackgroundTasks(screen: string | undefined): vo
   if (typeof noteAntigravityFooterTaskObservation === 'function') {
     noteAntigravityFooterTaskObservation(tasksOnly);
   }
+  // Passive screen-update observer does not sync the transcript beforehand, so
+  // pass `observe: false` (never latch untracked excess floor from display lag;
+  // raw-zero still clears any previously latched floor).
   const effectiveTasksOnly = typeof accountedAntigravityFooterDaemons === 'function'
-    ? Math.max(0, tasksOnly - accountedAntigravityFooterDaemons(tasksOnly))
+    ? Math.max(0, tasksOnly - accountedAntigravityFooterDaemons(tasksOnly, { observe: false }))
     : tasksOnly;
   antigravityFooterBackgroundTasks = effectiveTasksOnly + (parsedSubagents ?? 0);
   let subagentCleared = false;
@@ -22891,17 +22912,21 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
                 probeBaseline.observedPendingDaemonKills = replay.state.pendingDaemonKills?.length
                   ? replay.state.pendingDaemonKills.map(entry => ({ ...entry }))
                   : undefined;
-                probeBaseline.observedTranscriptSettledUuid = replay.state.backgroundWorkSettledUuid;
-                probeBaseline.observedTranscriptPending = hasAntigravityPendingTasks(replay.state);
+                probeBaseline.observedTrackedPendingCommands = typeof antigravityPendingCommandCount === 'function'
+                  ? antigravityPendingCommandCount(replay.state)
+                  : (hasAntigravityPendingTasks(replay.state) ? 1 : 0);
               }
             }
           }
         } catch { /* Fail closed: keep daemon observations untouched. */ }
       }
     }
+    const footerScreenBusy = !!screen
+      && typeof busyProbeRegion === 'function'
+      && !!cliAdapter?.busyPattern?.test(busyProbeRegion(screen));
     const effectiveFooterTasksOnly = footerTasksOnly !== undefined
       ? (typeof accountedAntigravityFooterDaemons === 'function'
-        ? Math.max(0, footerTasksOnly - accountedAntigravityFooterDaemons(footerTasksOnly))
+        ? Math.max(0, footerTasksOnly - accountedAntigravityFooterDaemons(footerTasksOnly, { screenBusy: footerScreenBusy }))
         : footerTasksOnly)
       : undefined;
     if (footerTotal !== undefined) {
@@ -26027,7 +26052,7 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     ?? (footerTotal !== undefined ? Math.max(0, footerTotal - (parsedSubagents ?? 0)) : undefined);
   const footerTaskCount = rawFooterTaskCount !== undefined
     ? (typeof accountedAntigravityFooterDaemons === 'function'
-      ? Math.max(0, rawFooterTaskCount - accountedAntigravityFooterDaemons(rawFooterTaskCount))
+      ? Math.max(0, rawFooterTaskCount - accountedAntigravityFooterDaemons(rawFooterTaskCount, { screenBusy: busy }))
       : rawFooterTaskCount)
     : undefined;
   const effectiveInconclusiveTasks = inconclusiveVisibleCounts
