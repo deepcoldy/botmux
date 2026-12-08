@@ -37307,7 +37307,18 @@ function setupWorkerHandlers(
           // direct-submit live-work episode belongs to the previous window.
           ds.postTerminalLiveWorkAt = undefined;
           schedulePostTerminalStatusSettle(ds, msg);
-          syncBackgroundOnlyProjection(ds);
+          // The terminal can be the only boundary that flips the projection
+          // (e.g. a no-output scheduled turn retains the earlier delivered
+          // lastTurn, so commitLastTurn sends no patch, and later same-status
+          // frames report no edge). Fan the flip out here or an open SSE row
+          // stays on the old working projection while REST rows show delivered.
+          const backgroundOnlyChangedAtTerminal = syncBackgroundOnlyProjection(ds);
+          if (backgroundOnlyChangedAtTerminal) {
+            dashboardEventBus.publish({ type: 'session.update', body: {
+              sessionId: ds.session.sessionId,
+              patch: backgroundOnlyPatch(ds),
+            } });
+          }
         }
         // Cross-turn cleanup: if beginNewTurn(T2) advanced currentTurnId before
         // turn_terminal(T1) arrived, still revoke T1's live-working provenance

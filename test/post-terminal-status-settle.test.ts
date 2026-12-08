@@ -869,6 +869,40 @@ describe('stale post-terminal busy frame gate (screen_update)', () => {
       .toContainEqual(expect.objectContaining({ backgroundOnly: true }));
   });
 
+  it('fans out backgroundOnly at a no-output scheduled terminal that keeps the earlier delivered turn', async () => {
+    // The main managed turn already delivered; one background task keeps the
+    // screen busy. A scheduled wake then ends completed with no output:
+    // recordTurnOutcome retains the previous delivered lastTurn (no
+    // commitLastTurn patch), so the terminal handler itself must fan out the
+    // projection flip instead of dropping syncBackgroundOnlyProjection's result.
+    const ds = deliveredBackgroundDs({ backgroundTaskCount: 1 });
+    const scheduledTurn = 'scheduled-wake-42';
+    ds.currentTurnId = scheduledTurn;
+    const initialRow = taskProjectionRow(ds);
+    expect(deriveSessionTaskStatus(initialRow)).toMatchObject({ kind: 'working' });
+    vi.mocked(dashboardEventBus.publish).mockClear();
+
+    (ds.worker as any).emit('message', terminalMsg(scheduledTurn));
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(ds.backgroundOnly).toBe(true);
+    const terminalPatches = sessionUpdatePatches(vi.mocked(dashboardEventBus.publish).mock.calls);
+    expect(terminalPatches).toContainEqual(expect.objectContaining({ backgroundOnly: true }));
+
+    // A later same-status/same-count working frame changes nothing in the
+    // projection; the terminal patch is what keeps an open SSE row aligned.
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'scheduled background still running', status: 'working',
+      turnId: scheduledTurn, backgroundTasks: 1,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    const sseRow = applySessionPatches(initialRow, vi.mocked(dashboardEventBus.publish).mock.calls);
+    expect(deriveSessionTaskStatus(sseRow)).toEqual(deriveSessionTaskStatus(taskProjectionRow(ds)));
+    expect(deriveSessionTaskStatus(sseRow)).toMatchObject({ kind: 'delivered', background: 1 });
+  });
+
   it('P1 keepalive: an untagged busy frame WITHOUT directSubmit does not reopen the card', async () => {
     const ds = setupTerminalDs();
     (ds.worker as any).emit('message', terminalMsg(TURN));

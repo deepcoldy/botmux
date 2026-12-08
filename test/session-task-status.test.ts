@@ -355,7 +355,11 @@ describe('table and card views share the derivation', () => {
     const deliveredLine = sessionTaskCardLine({ kind: 'delivered', at: T0, summary: 'PR #12 已开' }, T0 + 12 * 60_000);
     expect(deliveredLine).toMatchObject({ tone: 'done', detail: 'PR #12 已开' });
     expect(deliveredLine!.label).toMatch(/12/);
-    expect(taskStatusLabel({ kind: 'delivered', at: T0, background: 2 })).toBe('已交付 · 后台 2 个仍在跑');
+    // 视图层只验证后台计数被带入短语且后缀按计数有无拼接；具体文案由 i18n 一致性测试覆盖，不钉整句。
+    const backgroundLabel = taskStatusLabel({ kind: 'delivered', at: T0, background: 2 });
+    expect(backgroundLabel).toContain('2');
+    expect(backgroundLabel).not.toBe(taskStatusLabel({ kind: 'delivered', at: T0 }));
+    expect(taskStatusLabel({ kind: 'delivered', at: T0, background: 1 })).toContain('1');
     const working = sessionTaskCardLine({ kind: 'working', since: T0 }, T0 + 3 * 60_000);
     expect(working).toMatchObject({ tone: 'work' });
     expect(`${working!.label} ${working!.detail ?? ''}`).toMatch(/3/);
