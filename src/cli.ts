@@ -25538,6 +25538,18 @@ const LARK_FACING_COMMANDS = new Set([
 // transport, so the gate below would refuse it — but its gateway delivers what
 // the model sends (cli/native-gateway-send.ts). Only plain text, only there.
 if (command === 'send' && inNativeGatewaySession()) {
+  // The native path deliberately bypasses the Feishu transport gate below (a
+  // WeCom core session is apiOnly/virtual by design), but it must NOT bypass
+  // the tamper-resistant ancestry-vs-env session conflict check: a CLI whose
+  // ancestor pid-marker names another live session while BOTMUX_SESSION_ID
+  // names this one would otherwise hand the body to the env-named turn's core
+  // queue (trusted-host HMAC passes the core auth). Refuse through the same
+  // path as every Lark-facing command; a honest native session has no conflict.
+  const nativeOriginVerdict = resolveManagedOriginTransport();
+  if (nativeOriginVerdict.sessionConflict) {
+    console.error(managedOriginConflictMessage('send', nativeOriginVerdict.sessionConflict));
+    process.exit(2);
+  }
   const { runNativeGatewaySend } = await import('./cli/native-gateway-send.js');
   const { readFileSync: readContentFile } = await import('node:fs');
   process.exit(await runNativeGatewaySend(process.argv.slice(3), {

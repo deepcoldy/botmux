@@ -61,6 +61,7 @@ function harness(policy: Partial<WecomBridgePolicy>, stateFile?: string) {
     trigger: vi.fn(async () => ({ ok: true, triggerId: 'turn', target: { kind: 'turn' as const, sessionId: 'sid' } })),
     result: vi.fn(async () => result),
     interrupt: vi.fn(async () => {}),
+    progress: vi.fn(async () => undefined),
     sends: async (sessionId: string, triggerId: string) => pendingNativeGatewaySends(sessionId, triggerId),
     settleSend: async (sessionId: string, s: { triggerId: string; id: string; outcome: any }) => settleNativeGatewaySend(sessionId, s.triggerId, s.id, s.outcome),
   };
@@ -298,12 +299,131 @@ describe('the end of the turn', () => {
     await h.bridge.tick();
     await h.bridge.tick();
     const task = Object.values(h.bridge.state.tasks)[0];
-    expect(task.silent).toBe(true);
+    // R2 P2-3: the delivered final is adopted as the observable result, so the
+    // settled turn is no longer flagged silent (summary/history/output see it).
+    expect(task.silent).toBe(false);
+    expect(task.result).toContain('最终答复');
     expect(task.modelSends?.final).toBe('delivered');
     const cardTaskIds = h.sendCard.mock.calls.map(call => (call[1] as { task_id?: string })?.task_id ?? '');
     expect(cardTaskIds.some(id => id.endsWith('-final'))).toBe(true);
     expect(cardTaskIds.some(id => id.endsWith('-controls'))).toBe(true);
     // The final answer itself went out as a separate message with the group head.
     expect(h.sends().some(e => e.text.includes('最终答复'))).toBe(true);
+  });
+});
+
+describe('R2 review fixes: long finals, privacy policy, shared card throttle, result adoption', () => {
+  it('sends an over-budget final as chunked separate messages instead of a clipped delivered card frame', async () => {
+    const h = harness(CARD);
+    await h.start();
+    const tail = 'TAIL_MARKER_4851_END';
+    const longFinal = `${'答'.repeat(8000)}${tail}`; // ~24KB UTF-8 + marker > 20KB card frame
+    const sent = h.model('final', longFinal);
+    await h.bridge.tick();
+    const outcome = await sent.outcome();
+    expect(outcome.status).toBe('delivered');
+    const task = Object.values(h.bridge.state.tasks)[0];
+    expect(task.modelSends?.final).toBe('delivered');
+    expect(task.modelSends?.finalText).toBe(longFinal);
+    expect(task.modelSends?.cardClosed).toBe(true);
+    // The full answer — including the tail that head-clipping would lose —
+    // reaches the platform in the separate chunked messages.
+    const separateText = h.sends().map(e => e.text).join('\n');
+    expect(separateText).toContain(tail);
+    expect((separateText.match(/答/g) ?? []).length).toBe(8000);
+    // The final body never went into a card frame (no silent truncation).
+    expect(h.frames().some(f => f.text.includes(tail))).toBe(false);
+    // The card was closed with a finish frame.
+    expect(h.frames().some(f => f.finish === true)).toBe(true);
+  });
+
+  it('re-sanitizes the composed card frame with the current policy after a privacy switch', async () => {
+    const policy: Partial<WecomBridgePolicy> & Record<string, unknown> = {
+      disableStreamingCard: false,
+      replyCardMode: 'unified',
+      hideLocalAddresses: false,
+    };
+    const h = harness(policy);
+    await h.start();
+    h.model('progress', '请看路径 /home/alice/secret-4851/log.txt 的内容');
+    await h.bridge.tick();
+    expect(h.frames().at(-1)!.text).toContain('secret-4851');
+    // Hot-switch the privacy policy mid-turn (Dashboard save while the turn runs).
+    policy.hideLocalAddresses = true;
+    h.later(WECOM_MODEL_SEND_CARD_INTERVAL_MS);
+    h.model('progress', '第二条进度 PROGRESS_TWO_4851');
+    await h.bridge.tick();
+    const frame = h.frames().at(-1)!.text;
+    expect(frame).toContain('PROGRESS_TWO_4851');
+    expect(frame).not.toContain('secret-4851');
+  });
+
+  it('defers the gateway progress frame that would write the same card right after a model frame in one tick', async () => {
+    const h = harness(CARD);
+    await h.start();
+    (h.core as any).progress = vi.fn(async () => ({
+      turnId: 'turn',
+      workerGeneration: 2,
+      entries: [{ kind: 'text', text: 'AUTO_PROGRESS_4851' }],
+    }));
+    h.model('progress', 'MODEL_PROGRESS_4851');
+    const framesBefore = h.frames().length;
+    await h.bridge.tick();
+    const newFrames = h.frames().slice(framesBefore);
+    // Exactly one card frame this tick: the model frame; the auto progress is
+    // deferred by the shared 2s interval instead of a second frame ~ms later.
+    expect(newFrames).toHaveLength(1);
+    expect(newFrames[0].text).toContain('MODEL_PROGRESS_4851');
+    expect(newFrames[0].text).not.toContain('AUTO_PROGRESS_4851');
+    const task = Object.values(h.bridge.state.tasks)[0];
+    expect(task.progressFramePending).toBe(true);
+    // After the interval the deferred progress frame is flushed and merges both parts.
+    h.later(WECOM_MODEL_SEND_CARD_INTERVAL_MS);
+    await h.bridge.tick();
+    const last = h.frames().at(-1)!.text;
+    expect(last).toContain('AUTO_PROGRESS_4851');
+    expect(last).toContain('MODEL_PROGRESS_4851');
+    expect(Object.values(h.bridge.state.tasks)[0].progressFramePending).toBe(false);
+  });
+
+  it('adopts a delivered model final into task.result so summary/history/output see the answer', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    h.model('final', '最终答复正文_ADOPT_4851');
+    await h.bridge.tick();
+    h.end(''); // model ended with BOTMUX_NOTHING_TO_SEND -> empty core output
+    await h.bridge.tick();
+    const task = Object.values(h.bridge.state.tasks)[0];
+    expect(task.silent).toBe(false);
+    expect(task.result).toContain('最终答复正文_ADOPT_4851');
+  });
+
+  it('still sends feedback/controls cards for a legacy silent record whose delivered final has no finalText', async () => {
+    const h = harness({
+      disableStreamingCard: true,
+      replyCardActions: true,
+      feedback: {
+        enabled: true,
+        buttons: [
+          { key: 'up', label: '赞', style: 'primary' },
+          { key: 'down', label: '踩', style: 'danger' },
+        ],
+      },
+    } as Partial<WecomBridgePolicy>);
+    await h.start();
+    h.model('final', '旧记录里的最终答复');
+    await h.bridge.tick();
+    const task = Object.values(h.bridge.state.tasks)[0];
+    // Resumed/upgraded task shape: post-settlement delivered task with a silent
+    // flag and no adopted finalText (the results.ts silent-guard exception must
+    // still send the auxiliary cards).
+    task.delivered = true;
+    delete task.modelSends!.finalText;
+    task.silent = true;
+    h.sendCard.mockClear();
+    await h.bridge.auxiliaryCards(task);
+    const cardTaskIds = h.sendCard.mock.calls.map(call => (call[1] as { task_id?: string })?.task_id ?? '');
+    expect(cardTaskIds.some(id => id.endsWith('-final'))).toBe(true);
+    expect(cardTaskIds.some(id => id.endsWith('-controls'))).toBe(true);
   });
 });

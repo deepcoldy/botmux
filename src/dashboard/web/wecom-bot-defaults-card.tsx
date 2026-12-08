@@ -145,8 +145,13 @@ export function WecomBotDefaultsCard(props: WecomBotDefaultsCardProps) {
       config?.botConfig?.cliLaunchMode as any,
     ),
     defaultWorkingDir: config?.workingDirectory,
-    // As in Feishu: unset follows the CLI's default; the gateway always holds the turn's output.
+    // As in Feishu: unset follows the CLI's default. The toggle shows the
+    // EFFECTIVE mode (explicit value wins, otherwise the CLI default — doubao
+    // is transcript, every other CLI send), so a doubao connection with no
+    // stored value renders the switch on instead of the reverse state.
     replyDeliveryDefault: defaultReplyDeliveryFor(config?.cli),
+    replyDelivery: (config?.botConfig as { replyDelivery?: 'send' | 'transcript' } | undefined)?.replyDelivery
+      ?? defaultReplyDeliveryFor(config?.cli),
     replyDeliverySupported: true,
     codexBrowser: (config?.botConfig?.codexBrowser as any)?.enabled === true,
     codexBrowserAutoApproveOrigins: (config?.botConfig?.codexBrowser as any)?.autoApproveOrigins === true,

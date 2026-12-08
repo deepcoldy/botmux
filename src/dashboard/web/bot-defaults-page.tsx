@@ -10532,6 +10532,12 @@ export function ReplyDeliverySection(props: { bot: BotDefaultsRow; patchBot: Pat
   // card stores the setting in its own configuration (wecom-bot-config.tsx).
   const sendJson = useContext(BotProfileRequestContext);
   const wecom = providerOf(props.bot) === 'wecom';
+  // The promptInjection==='none' lock and its "zero-injection auto-forwards"
+  // copy are Feishu transcript-delivery semantics. A WeCom connection runs the
+  // same self-send path under zero injection (the per-turn self-send line is
+  // retained and the CLI route is independent of prompt injection), so its
+  // toggle stays configurable with the WeCom copy.
+  const zeroInjectionLocked = !wecom && props.bot.promptInjection === 'none';
   const [transcript, setTranscript] = useState(props.bot.replyDelivery === 'transcript');
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
@@ -10563,14 +10569,14 @@ export function ReplyDeliverySection(props: { bot: BotDefaultsRow; patchBot: Pat
       {wecom ? null : <TopicUnavailablePolicySection {...props} />}
       <ToggleRow
         checked={transcript}
-        disabled={busy || !supported || props.bot.promptInjection === 'none'}
+        disabled={busy || !supported || zeroInjectionLocked}
         dataAction="toggle-reply-delivery"
         title={tr('botDefaults.replyDeliveryTranscript')}
         help={tr(wecom ? 'botDefaults.wecom.replyDeliveryHelp' : 'botDefaults.replyDeliveryHelp')}
         onChange={checked => void save(checked)}
       />
       <small className="bd-section-note">
-        {props.bot.promptInjection === 'none' ? tr('botDefaults.replyDeliveryZeroPrompt')
+        {zeroInjectionLocked ? tr('botDefaults.replyDeliveryZeroPrompt')
           : !supported ? tr('botDefaults.replyDeliveryUnsupported')
           : tr(wecom ? 'botDefaults.wecom.replyDeliveryNote' : 'botDefaults.replyDeliveryNote', { defaultMode })}
       </small>

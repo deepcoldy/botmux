@@ -104,6 +104,10 @@ export async function runNativeGatewaySend(args: string[], deps: NativeGatewaySe
   }
   const origin = deps.sessionContext(sessionId);
   const body: Record<string, unknown> = {
+    // Carried in the body (the id is also in the URL) so the shared IPC helper
+    // can attach the session's rotating managed-origin capability for callers
+    // that cannot read the host IPC secret (sandboxed/read-isolated CLIs).
+    sessionId,
     text,
     responseKind: kind,
     ...(origin?.turnId ? { originTurnId: origin.turnId } : {}),

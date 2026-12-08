@@ -12,7 +12,7 @@ import { type WecomProgress, renderWecomProgress } from '../presentation.js';
 import { wecomProgressEnabled } from '../../config/message-config.js';
 import { splitWecomText, clipWecomStream } from '../text-chunks.js';
 import { deliverLatchedNotice } from './outbox.js';
-import { dispatchModelSends, wecomStreamFrame } from './model-sends.js';
+import { composeStreamFrame, dispatchModelSends, modelCardFrameDue } from './model-sends.js';
 import type { WecomBridge } from '../bridge.js';
 import type { Task, WecomBridgePolicy } from './types.js';
 
@@ -210,9 +210,15 @@ async function recordProgress(
   task.lastProgressAtMs = progress.lastProgressAtMs
     ?? (signature !== task.observedProgressSignature ? Date.now() : task.lastProgressAtMs);
   task.observedProgressSignature = signature;
-  // Once the model's final answer closed the stream card, nothing more is written to it.
-  if (text !== task.progressText && (text || task.progressText) && wecomProgressEnabled(policy)
-    && !task.modelSends?.finalInCard) {
+  // Once the model's final closed the stream card (in-card or via the
+  // overflow separate path), nothing more is written to it.
+  const cardClosed = task.modelSends?.finalInCard === true || task.modelSends?.cardClosed === true;
+  const progressChanged = text !== task.progressText;
+  const wantsCardFrame = wecomProgressEnabled(policy)
+    && !cardClosed
+    && (progressChanged || task.progressFramePending === true)
+    && Boolean(text || task.progressText);
+  if (wantsCardFrame) {
     if (policy.replyCardMode === 'legacy') {
       for (const part of splitWecomText(clipWecomStream(text || '正在处理…'))) {
         if (task.revoked || !bridge.taskAllowed(task)) {
@@ -220,12 +226,22 @@ async function recordProgress(
         }
         await bridge.options.transport.send(bridge.recipient(task), bridge.sanitize(part));
       }
+    } else if (!modelCardFrameDue(task)) {
+      // A model frame (dispatchModelSends earlier in this same tick) or a
+      // previous progress frame just wrote the shared card inside the 2s
+      // interval. Defer this frame; progressFramePending makes the next tick
+      // write it even if the rendered progress text did not change.
+      task.progressFramePending = true;
     } else {
-      // The card also carries the progress the model sent itself (model-sends.ts).
-      await bridge.replyTask(task, wecomStreamFrame({ ...task, progressText: text }), {
+      // The card also carries the progress the model sent itself (model-sends.ts);
+      // composition re-sanitizes with the current policy and tail-clips.
+      await bridge.replyTask(task, composeStreamFrame(bridge, { ...task, progressText: text }), {
         streamId: task.streamId,
         finish: false,
       });
+      task.progressFramePending = false;
+      task.modelSends ??= { settled: {}, card: [], separate: [] };
+      task.modelSends.lastCardAt = Date.now();
       // An acknowledged frame on the task's stream: the card exists
       // and the end of the turn must close it (confirmedAdmissionNotice).
       if (!task.streamFrameAcknowledged) {

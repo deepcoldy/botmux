@@ -38,7 +38,7 @@ describe('what it hands the core', () => {
   it('posts the text, the kind and the turn it froze, to its own session\'s route', async () => {
     const h = harness();
     expect(await runNativeGatewaySend(['--response-kind', 'final', '完整', '答复'], h.deps)).toBe(0);
-    expect(h.calls).toEqual([{ path: nativeGatewayCliSendPath('sid'), body: { text: '完整 答复', responseKind: 'final', originTurnId: 'turn', originDispatchAttempt: 2 } }]);
+    expect(h.calls).toEqual([{ path: nativeGatewayCliSendPath('sid'), body: { sessionId: 'sid', text: '完整 答复', responseKind: 'final', originTurnId: 'turn', originDispatchAttempt: 2 } }]);
   });
 
   it('defaults to progress and reads the text from --content-file or stdin', async () => {

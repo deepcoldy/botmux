@@ -142,6 +142,10 @@ export interface Task {
    * turn's final answer is out — the end of the turn reads it (answer-delivery.ts).
    */
   modelSends?: ModelSends;
+  /** A gateway progress frame was deferred by the shared 2s card throttle
+   *  (a model frame wrote the same card moments earlier in the same tick);
+   *  the next tick must write it even if the rendered text is unchanged. */
+  progressFramePending?: boolean;
 }
 
 /** A task's own record of the messages its model sent (Task.modelSends). */
@@ -164,8 +168,15 @@ export interface ModelSends {
   lastCardAt?: number;
   /** The turn's final answer is out (`delivered`) or may be (`uncertain`). */
   final?: 'delivered' | 'uncertain';
-  /** The final answer closed the stream card. */
+  /** The final answer closed the stream card itself (a finish frame). */
   finalInCard?: boolean;
+  /** The final answer was too long for one card frame and went out as separate
+   *  messages after the card was closed on its progress frame. */
+  cardClosed?: boolean;
+  /** The model's raw final-answer text when the final was confirmed delivered
+   *  (not the rendered card/message form). Adopted into `task.result` at turn
+   *  settlement so summary / history / output-summary see the answer. */
+  finalText?: string;
 }
 
 /**

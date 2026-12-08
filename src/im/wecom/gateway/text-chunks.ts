@@ -11,6 +11,29 @@ export function clipWecomStream(text: string): string {
   return chars.join('');
 }
 
+/**
+ * Tail-preserving byte budget for a stream card frame: the card is replaced
+ * wholesale on every frame, so when the composed content exceeds the platform's
+ * 20,000-byte frame bound the NEWEST content (the latest progress / final) must
+ * survive — clipping the head (clipWecomStream) would silently drop the end of
+ * a long answer. Breaks only at character boundaries.
+ */
+export function clipWecomStreamTail(text: string, maxBytes = 20000): string {
+  const chars = Array.from(text);
+  let total = 0;
+  for (const char of chars) total += Buffer.byteLength(char, 'utf8');
+  if (total <= maxBytes) return text;
+  const kept: string[] = [];
+  let bytes = 0;
+  for (let index = chars.length - 1; index >= 0; index--) {
+    const size = Buffer.byteLength(chars[index], 'utf8');
+    if (bytes + size > maxBytes) break;
+    bytes += size;
+    kept.push(chars[index]);
+  }
+  return kept.reverse().join('');
+}
+
 export function splitWecomText(text: string): string[] {
   const chunks: string[] = [];
   let current = '';
