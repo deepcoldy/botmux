@@ -115,6 +115,14 @@ export interface TriggerUserAuthConfig {
    */
   allowSpeakerSwitch?: boolean;
   allowOwnerActor?: boolean;
+  /**
+   * Whether a positively identified bot turn whose caller matched this bot's
+   * canonical `botActorOwnerBindings` (`trustedCaller.botOwner` with
+   * `source: 'bot_config'`) may act as that verified human owner for
+   * `actor current`, `auth request/status`, and governed personal-tool
+   * credentials. Default off; only an explicit `true` is stored.
+   */
+  allowBotActorOwner?: boolean;
   /** Extra tools signed for a direct human's dispatch, or allowed to pass
    * through from an already verified delegation, into the exact listed chat
    * and target apps. They never govern this bot's own CLI calls. */
@@ -282,6 +290,10 @@ export function parseTriggerUserAuthConfig(raw: unknown): TriggerUserAuthConfig 
   if (rec.allowOwnerActor !== undefined && typeof rec.allowOwnerActor !== 'boolean') {
     throw new TriggerUserAuthConfigError('triggerUserAuth.allowOwnerActor must be a boolean');
   }
+  if (rec.allowBotActorOwner !== undefined && rec.allowBotActorOwner !== null
+    && typeof rec.allowBotActorOwner !== 'boolean') {
+    throw new TriggerUserAuthConfigError('triggerUserAuth.allowBotActorOwner must be a boolean');
+  }
 
   if (rec.gitCommitIdentity !== undefined && typeof rec.gitCommitIdentity !== 'boolean') {
     throw new TriggerUserAuthConfigError('triggerUserAuth.gitCommitIdentity must be a boolean');
@@ -332,6 +344,7 @@ export function parseTriggerUserAuthConfig(raw: unknown): TriggerUserAuthConfig 
     ...(rec.delegateOnMention === false ? { delegateOnMention: false } : {}),
     ...(rec.allowSpeakerSwitch === true ? { allowSpeakerSwitch: true } : {}),
     ...(rec.allowOwnerActor === true ? { allowOwnerActor: true } : {}),
+    ...(rec.allowBotActorOwner === true ? { allowBotActorOwner: true } : {}),
     ...(dispatchOnly ? { dispatchOnly } : {}),
     ...(rec.gitCommitIdentity === true ? { gitCommitIdentity: true } : {}),
     ...(gitHost ? { gitHost } : {}),

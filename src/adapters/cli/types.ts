@@ -1556,6 +1556,9 @@ export interface StructuredBridgeDrainResult {
   /** Driver-owned incremental state. The worker hands it back verbatim as
    *  {@link StructuredBridgeDrainContext.state} and never looks inside. */
   state?: unknown;
+  /** Driver re-anchored into a new byte coordinate system (Antigravity).
+   *  Recovery must discard old-generation byte-floor comparisons. */
+  reanchored?: boolean;
   /** Background tasks started / stopped in this byte range (Grok). */
   backgroundTasks?: BackgroundTaskSignals;
 }

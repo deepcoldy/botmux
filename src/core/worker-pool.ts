@@ -3568,6 +3568,10 @@ function publishWaitingPatch(ds: DaemonSession): void {
     patch: { waiting: sessionWaiting(ds) ?? null } } });
 }
 
+function backgroundOnlyPatch(ds: DaemonSession): { backgroundOnly: true | null } {
+  return { backgroundOnly: ds.backgroundOnly === true ? true : null };
+}
+
 /** Presentation-only edge fan-out. A telemetry/repaint failure must never block admission. */
 function publishWaitingStateChange(ds: DaemonSession): void {
   try { publishWaitingPatch(ds); }
@@ -9196,6 +9200,26 @@ function sessionHasLiveWorkAfterTerminal(ds: DaemonSession): boolean {
     && ds.postTerminalLiveWorkAt >= ds.lastTurnTerminalAt;
 }
 
+function backgroundOnlyTerminalBoundary(ds: DaemonSession): boolean {
+  if (ds.lastTurnTerminalStatus !== 'completed' || !ds.lastTurnTerminalTurnId) return false;
+  if (!ds.currentTurnId || ds.currentTurnId === ds.lastTurnTerminalTurnId) return true;
+  return isTerminalTypedTurnId(ds.lastTurnTerminalTurnId)
+    || isSynthesizedBackgroundTurnId(ds.lastTurnTerminalTurnId);
+}
+
+function syncBackgroundOnlyProjection(ds: DaemonSession): boolean {
+  const next = (ds.backgroundTaskCount ?? 0) > 0
+    && backgroundOnlyTerminalBoundary(ds)
+    && !sessionHasLiveWorkAfterTerminal(ds)
+    && !hasUnsettledAcceptedInput(ds)
+    && ds.session.queuedActivationPending !== true
+    && (ds.session.queuedActivationTail?.length ?? 0) === 0
+    && !hasPendingSessionTurns(ds.session.sessionId);
+  const previous = ds.backgroundOnly === true;
+  ds.backgroundOnly = next ? true : undefined;
+  return previous !== next;
+}
+
 /** Whether a frame explicitly names a turn whose completed terminal was already
  * observed (either as `lastTurnTerminalTurnId` or in `completedTerminalTurns`
  * when `beginNewTurn` advanced `currentTurnId` before `turn_terminal` arrived)
@@ -9368,6 +9392,13 @@ function markDirectSubmitEpisode(ds: DaemonSession): void {
   if (ds.lastTurnTerminalStatus !== 'completed') return;
   if (ds.postTerminalLiveWorkAt === undefined) ds.postTerminalLiveWorkAt = Date.now();
   postTerminalDirectSubmitSessions.add(ds);
+  const backgroundOnlyChanged = syncBackgroundOnlyProjection(ds);
+  if (backgroundOnlyChanged) {
+    dashboardEventBus.publish({ type: 'session.update', body: {
+      sessionId: ds.session.sessionId,
+      patch: backgroundOnlyPatch(ds),
+    } });
+  }
   const receipt = postTerminalCardSettles.get(ds);
   if (receipt && receipt.cardId === ds.streamCardId) receipt.repaintRequested = true;
 }
@@ -11793,7 +11824,7 @@ export function retireWorkerProcessOnly(ds: DaemonSession, reason: string): void
         patch: {
           status: 'dormant',
           ...(wasSilentSchedule ? { activeTurnSilentSchedule: false } : {}),
-          ...(hadBackgroundTasks ? { backgroundTaskCount: null } : {}),
+          ...(hadBackgroundTasks ? { backgroundTaskCount: null, backgroundOnly: null } : {}),
         },
       },
     });
@@ -16556,6 +16587,7 @@ function failRequiredReplyCotHolds(ds: DaemonSession): void {
 function settleBackgroundStateOnCliLoss(ds: DaemonSession): boolean {
   const hadBackgroundTaskCount = ds.backgroundTaskCount !== undefined;
   ds.backgroundTaskCount = undefined;
+  ds.backgroundOnly = undefined;
   ds.turnReactionsDeferredForBackground = undefined;
   const held = ds.cotHeldForBackground;
   if (held) {
@@ -16569,7 +16601,7 @@ function settleBackgroundStateOnCliLoss(ds: DaemonSession): boolean {
 function publishBackgroundTaskCountCleared(ds: DaemonSession): void {
   dashboardEventBus.publish({ type: 'session.update', body: {
     sessionId: ds.session.sessionId,
-    patch: { backgroundTaskCount: null },
+    patch: { backgroundTaskCount: null, backgroundOnly: null },
   } });
 }
 
@@ -16733,6 +16765,7 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
   ds.latestSilentScheduledTurn = undefined;
   ds.lastPublishedActiveTurnSilentSchedule = false;
   ds.backgroundTaskCount = undefined;
+  ds.backgroundOnly = undefined;
   ds.turnReactionsDeferredForBackground = undefined;
   releaseHeldCotMessage(ds);
   failRequiredReplyCotHolds(ds);
@@ -16781,7 +16814,7 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
           status: 'dormant',
           webPort: null,
           workerPid: null,
-          ...(hadBackgroundTasks ? { backgroundTaskCount: null } : {}),
+          ...(hadBackgroundTasks ? { backgroundTaskCount: null, backgroundOnly: null } : {}),
           ...(wasSilentSchedule ? { activeTurnSilentSchedule: false } : {}),
         },
       },
@@ -34039,6 +34072,7 @@ function setupWorkerHandlers(
         const prevStatus = ul.prevStatus;
         const prevStatusFromSuppressed = ds.lastScreenStatusFromSuppressedFrame === true;
         const prevBackgroundTaskCount = ds.backgroundTaskCount;
+        const prevBackgroundOnly = ds.backgroundOnly === true;
         const prevActiveTurnSilentSchedule = ds.lastPublishedActiveTurnSilentSchedule === true;
         const prevLabel = streamCardLabel(ds);
         const prevWaiting = sessionWaiting(ds);
@@ -34121,6 +34155,7 @@ function setupWorkerHandlers(
           && typeof msg.backgroundTasks === 'number' && msg.backgroundTasks > 0
           ? Math.floor(msg.backgroundTasks)
           : undefined;
+        const backgroundOnlyChanged = syncBackgroundOnlyProjection(ds);
         // Only the worker's raw working/idle frame uses omission as the same
         // tracker's explicit zero. A stalled/limited frame (including sticky
         // usage-limit projection) cannot turn a positive count into zero, and
@@ -34246,6 +34281,7 @@ function setupWorkerHandlers(
                 // Live background work is also a kanban keep-on-board fact.
                 // Null clears an earlier count when the worker stops reporting it.
                 backgroundTaskCount: ds.backgroundTaskCount ?? null,
+                backgroundOnly: ds.backgroundOnly === true ? true : null,
                 activeTurnSilentSchedule: nextActiveTurnSilentSchedule,
               },
             },
@@ -34329,6 +34365,7 @@ function setupWorkerHandlers(
         // which also covers hold-only frames and limited→idle recovery.
         } else if (
           prevBackgroundTaskCount !== ds.backgroundTaskCount
+          || backgroundOnlyChanged
           || prevActiveTurnSilentSchedule !== nextActiveTurnSilentSchedule
         ) {
           if (prevActiveTurnSilentSchedule !== nextActiveTurnSilentSchedule) {
@@ -34341,6 +34378,9 @@ function setupWorkerHandlers(
               patch: {
                 ...(prevBackgroundTaskCount !== ds.backgroundTaskCount
                   ? { backgroundTaskCount: ds.backgroundTaskCount ?? null }
+                  : {}),
+                ...(prevBackgroundOnly !== (ds.backgroundOnly === true)
+                  ? backgroundOnlyPatch(ds)
                   : {}),
                 ...(prevActiveTurnSilentSchedule !== nextActiveTurnSilentSchedule
                   ? { activeTurnSilentSchedule: nextActiveTurnSilentSchedule }
@@ -35617,7 +35657,7 @@ function setupWorkerHandlers(
               status: exitStatus,
               // Background work dies with this CLI. Clear it with the physical
               // loss publication; a stopped sampler cannot provide a zero frame.
-              ...(hadBackgroundTaskCount ? { backgroundTaskCount: null } : {}),
+              ...(hadBackgroundTaskCount ? { backgroundTaskCount: null, backgroundOnly: null } : {}),
               ...(wasSilentSchedule ? { activeTurnSilentSchedule: false } : {}),
             },
           } });
@@ -37267,6 +37307,18 @@ function setupWorkerHandlers(
           // direct-submit live-work episode belongs to the previous window.
           ds.postTerminalLiveWorkAt = undefined;
           schedulePostTerminalStatusSettle(ds, msg);
+          // The terminal can be the only boundary that flips the projection
+          // (e.g. a no-output scheduled turn retains the earlier delivered
+          // lastTurn, so commitLastTurn sends no patch, and later same-status
+          // frames report no edge). Fan the flip out here or an open SSE row
+          // stays on the old working projection while REST rows show delivered.
+          const backgroundOnlyChangedAtTerminal = syncBackgroundOnlyProjection(ds);
+          if (backgroundOnlyChangedAtTerminal) {
+            dashboardEventBus.publish({ type: 'session.update', body: {
+              sessionId: ds.session.sessionId,
+              patch: backgroundOnlyPatch(ds),
+            } });
+          }
         }
         // Cross-turn cleanup: if beginNewTurn(T2) advanced currentTurnId before
         // turn_terminal(T1) arrived, still revoke T1's live-working provenance
@@ -40430,6 +40482,7 @@ function setupWorkerHandlers(
       ds.latestSilentScheduledTurn = undefined;
       ds.lastPublishedActiveTurnSilentSchedule = false;
       ds.backgroundTaskCount = undefined;
+      ds.backgroundOnly = undefined;
       ds.turnReactionsDeferredForBackground = undefined;
       if (exitedPreviewTarget !== undefined) publishSessionPreviewCleared(ds.session.sessionId);
       dashboardEventBus.publish({
@@ -40439,7 +40492,7 @@ function setupWorkerHandlers(
           patch: {
             webPort: null,
             workerPid: null,
-            ...(hadBackgroundTasksOnExit ? { backgroundTaskCount: null } : {}),
+            ...(hadBackgroundTasksOnExit ? { backgroundTaskCount: null, backgroundOnly: null } : {}),
             ...(wasSilentScheduleOnExit ? { activeTurnSilentSchedule: false } : {}),
           },
         },

@@ -515,7 +515,7 @@ describe('CoT message of a turn that ended with background tasks running', () =>
     expect(ds.backgroundTaskCount).toBeUndefined();
     expect(dashboardEventBus.publish).toHaveBeenCalledWith({
       type: 'session.update',
-      body: { sessionId: ds.session.sessionId, patch: { status: 'interrupted', backgroundTaskCount: null } },
+      body: { sessionId: ds.session.sessionId, patch: { status: 'interrupted', backgroundTaskCount: null, backgroundOnly: null } },
     });
   });
 
@@ -561,7 +561,7 @@ describe('CoT message of a turn that ended with background tasks running', () =>
     expect(finalizeCotMessageMock).toHaveBeenCalledWith(ds, 'om_turn', 'failed', 1);
     expect(dashboardEventBus.publish).toHaveBeenCalledWith({
       type: 'session.update',
-      body: { sessionId: ds.session.sessionId, patch: { backgroundTaskCount: null } },
+      body: { sessionId: ds.session.sessionId, patch: { backgroundTaskCount: null, backgroundOnly: null } },
     });
   });
 
