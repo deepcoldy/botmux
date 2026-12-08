@@ -250,6 +250,30 @@ describe('Card 2.0 forms with behaviors-based submit and reset', () => {
       .not.toBeNull();
   });
 
+  it.each([
+    ['null', null],
+    ['a string', 'junk'],
+    ['a number', 42],
+    ['a boolean', true],
+    ['an array', ['nested']],
+  ] as const)('rejects a non-object behavior sibling (%s) at its own index', (_label, junk) => {
+    const allowed = { type: 'callback', value: { action: 'demo.form_submit' } };
+    const buttonAt = (behaviors: unknown[]): Record<string, unknown> => ({
+      tag: 'button',
+      form_action_type: 'submit',
+      behaviors,
+    });
+    // A non-object sibling after an allowed callback must not be masked.
+    expect(findDisallowedCardCallback(buttonAt([allowed, junk]), 'card', pluginPolicy))
+      .toBe('card.behaviors[1]');
+    // The same malformed item at index 0 is reported at its own index.
+    expect(findDisallowedCardCallback(buttonAt([junk, allowed]), 'card', pluginPolicy))
+      .toBe('card.behaviors[0]');
+    // Form admission does not rescue a non-object sibling inside the form.
+    expect(findDisallowedCardCallback(formCard([buttonAt([allowed, null])]), 'card', pluginPolicy))
+      .toBe('card.body.elements[0].elements[0].behaviors[1]');
+  });
+
   it.each(['key', 'root_id'] as const)(
     'seals reserved %s inside a behaviors submit even when the action is allowed',
     field => {
