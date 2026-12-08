@@ -447,6 +447,33 @@ function sessionHasCustomOnlyCatalogue(ds: DaemonSession): boolean {
 }
 
 /**
+ * 空模型目录时卡片该显示哪条指引。
+ *
+ * - `customModelsOnly` 下候选被配置收敛为空：指引去更新 Bot 配置（既有文案）。
+ * - 普通受管 Relay 话题没有内置候选（Relay 是 Claude Code 分支，模型由网关
+ *   公布，适配器不提供 modelChoices）：给出话题内 `/modelpin <模型 ID>` 的
+ *   固定路径，而不是让用户去终端找原生 `/model`——飞书话题里的用户不接触 TTY。
+ * - 接管（/adopt）或独立启动的会话与 Bot 配置形态不匹配（matchesBot=false），
+ *   customModels 不继承，仍提示终端内原生 `/model`，切换逻辑不变。
+ */
+export function resolveEmptyModelHintKey(ds: DaemonSession): string {
+  if (sessionHasCustomOnlyCatalogue(ds)) {
+    return 'card.reply_actions.custom_models_empty';
+  }
+  if (sessionCliId(ds) === 'relay') {
+    try {
+      const config = getBot(ds.larkAppId).config;
+      if (sessionModelCatalogueContext(ds, config).matchesBot) {
+        return 'card.reply_actions.model_empty_relay_pin';
+      }
+    } catch {
+      // 配置读取异常时回退通用指引，卡片仍可渲染。
+    }
+  }
+  return 'card.reply_actions.model_empty';
+}
+
+/**
  * Bot 默认菜单的单次目录解析（默认菜单另有 defaultModelPickerData 的多轮
  * 代际重试与 resolveConsistentDefaultPickerData 最终收敛）。
  */
@@ -846,8 +873,7 @@ export function buildSessionModelPickerCard(
           })),
           value: { action, ...binding },
         }],
-      }] : [{ tag: 'markdown', content: t(sessionHasCustomOnlyCatalogue(ds)
-        ? 'card.reply_actions.custom_models_empty' : 'card.reply_actions.model_empty', undefined, loc) }]),
+      }] : [{ tag: 'markdown', content: t(resolveEmptyModelHintKey(ds), undefined, loc) }]),
       ...(startupModelOverride ? [{ tag: 'div', text: { tag: 'plain_text',
         content: t('card.session_settings.startup_model_override', undefined, loc) } }] : []),
       ...(pin ? [

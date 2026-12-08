@@ -2045,6 +2045,7 @@ export const messages: Record<string, string> = {
   'card.reply_actions.model_title': '切换当前会话模型',
   'card.reply_actions.model_current': '（当前）',
   'card.reply_actions.model_empty': '⚠️ 该 CLI 没有可用的模型枚举，请在终端内使用 /model 切换',
+  'card.reply_actions.model_empty_relay_pin': '⚠️ 该 Relay 会话没有可枚举的模型候选。请在话题内发送 /modelpin <模型 ID> 固定模型；模型 ID 以网关公布的完整 ID 为准（支持含 / 的 ID），固定后在空闲重启或下次启动时生效。',
   'card.reply_actions.custom_models_empty': '⚠️ 自定义模型候选列表为空，请更新 Bot 配置；已有话题固定仍可在下方解除',
   'card.reply_actions.model_sent': '已向会话发送：/model {model}',
   'card.reply_actions.model_failed': '模型切换命令未被接纳，请稍后重试',
