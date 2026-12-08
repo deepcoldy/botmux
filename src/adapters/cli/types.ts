@@ -1594,6 +1594,10 @@ export interface StructuredBridgeDrainContext {
   flushTrailingFinal?: boolean;
   /** Candidate observed by a quiet viewport probe (Antigravity only). */
   expectedTrailingFinal?: { uuid: string; offset: number };
+  /** Known CLI-native scheduled daemon task IDs restored from the durable
+   *  anchor store or observed earlier in this session, so a restarted worker
+   *  still recognizes their wakeups even after baselining to EOF. */
+  knownScheduledTaskIds?: ReadonlySet<string>;
   /** Number of turns the ATTRIBUTION QUEUE currently holds as started with no
    *  terminal yet, measured by the worker immediately before the drain.
    *  Drivers whose user and final records live in SEPARATE files (doubao:

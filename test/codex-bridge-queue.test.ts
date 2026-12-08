@@ -2384,3 +2384,124 @@ describe('preStartAttributionLeaseRemainingMs', () => {
     expect(preStartAttributionLeaseRemainingMs({ ...pending, passedBySuccessor: true, submitConfirmedAtMs: now }, now)).toBeUndefined();
   });
 });
+
+describe('CodexBridgeQueue native scheduled turns', () => {
+  it('anchors created scheduled tasks to their originating Lark turn, synthesizes scheduled turns ahead of queued user marks, and retires anchors', () => {
+    let now = 10_000;
+    const anchored: Array<{ taskId: string; anchor: string | undefined }> = [];
+    const retired: string[] = [];
+    const localStarts: string[] = [];
+    const queue = new CodexBridgeQueue(() => now, turn => localStarts.push(turn.turnId));
+    queue.setScheduledTaskAnchorObserver(
+      (taskId, anchor) => anchored.push({ taskId, anchor }),
+      taskId => retired.push(taskId),
+    );
+
+    // 1) Lark turn creates a recurring scheduled task and finishes.
+    queue.mark('om_topic_a', '每30分钟巡检一次', 10_000);
+    queue.ingest([
+      { uuid: 'u1', timestampMs: 10_001, kind: 'user', text: '每30分钟巡检一次' },
+      { uuid: 'c1', timestampMs: 10_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: 'cid/task-8486' },
+      { uuid: 'f1', timestampMs: 10_005, kind: 'assistant_final', text: '已配置好定时任务。' },
+    ]);
+    expect(anchored).toEqual([{ taskId: 'cid/task-8486', anchor: 'om_topic_a' }]);
+    expect(queue.scheduledTaskAnchor('cid/task-8486')).toBe('om_topic_a');
+    expect(queue.scheduledTaskAnchorsSnapshot()).toEqual([{ taskId: 'cid/task-8486', turnId: 'om_topic_a' }]);
+    expect(queue.drainEmittable().map(t => t.turnId)).toEqual(['om_topic_a']);
+
+    // 2) Another Lark turn is queued (not started yet) when the scheduled task fires.
+    //    The scheduled turn must synthesize ahead of the queued mark without consuming it.
+    now = 20_000;
+    queue.mark('om_topic_b', '等下帮我看看 PR', 20_000);
+    queue.ingest([
+      {
+        uuid: 's1',
+        timestampMs: 20_001,
+        kind: 'scheduled_turn_start',
+        text: '',
+        scheduledTaskId: 'cid/task-8486',
+        scheduledFireId: 'cid/task-8486@step-5',
+      },
+      { uuid: 'sf1', timestampMs: 20_010, kind: 'assistant_final', text: '【巡检 20:01】全区正常。' },
+    ]);
+    expect(localStarts).toEqual(['scheduled-cid/task-8486@step-5']);
+    const drainedScheduled = queue.drainEmittable();
+    expect(drainedScheduled).toHaveLength(1);
+    expect(drainedScheduled[0]).toMatchObject({
+      turnId: 'scheduled-cid/task-8486@step-5',
+      isLocal: true,
+      isScheduled: true,
+      scheduledTaskId: 'cid/task-8486',
+      replyAnchorTurnId: 'om_topic_a',
+      finalText: '【巡检 20:01】全区正常。',
+    });
+    // The queued user turn remains untouched and ready for its own user record.
+    expect(queue.peek().map(t => ({ id: t.turnId, started: t.started }))).toEqual([
+      { id: 'om_topic_b', started: false },
+    ]);
+
+    // 3) Retiring the task clears its anchor and notifies the observer.
+    queue.ingest([
+      { uuid: 'r1', timestampMs: 30_000, kind: 'scheduled_task_retired', text: '', scheduledTaskId: 'cid/task-8486' },
+    ]);
+    expect(retired).toEqual(['cid/task-8486']);
+    expect(queue.scheduledTaskAnchor('cid/task-8486')).toBeUndefined();
+    expect(queue.scheduledTaskIds().size).toBe(0);
+  });
+
+  it('never borrows a Lark topic for local-created or absorbed pre-attach tasks, and never replays absorbed scheduled fires', () => {
+    const queue = new CodexBridgeQueue(() => 50_000);
+    queue.setLocalTurns(true, 50_000);
+
+    // Pre-existing anchor restored from disk survives absorb() of historical creation.
+    queue.restoreScheduledTaskAnchors(new Map([['cid/task-restored', 'om_restored']]));
+    queue.absorb([
+      { uuid: 'h1', timestampMs: 1_000, kind: 'scheduled_task_created', text: '', scheduledTaskId: 'cid/task-restored' },
+      { uuid: 'h2', timestampMs: 1_001, kind: 'scheduled_task_created', text: '', scheduledTaskId: 'cid/task-preattach' },
+      { uuid: 'h3', timestampMs: 1_002, kind: 'scheduled_turn_start', text: '', scheduledTaskId: 'cid/task-preattach', scheduledFireId: 'old-fire' },
+      { uuid: 'h4', timestampMs: 1_003, kind: 'assistant_final', text: 'old report' },
+    ]);
+    expect(queue.drainEmittable()).toEqual([]);
+    expect(queue.scheduledTaskAnchor('cid/task-restored')).toBe('om_restored');
+    expect(queue.scheduledTaskIds().has('cid/task-preattach')).toBe(true);
+    expect(queue.scheduledTaskAnchor('cid/task-preattach')).toBeUndefined();
+
+    // A task created during a local terminal turn gets an explicit undefined anchor even after a Lark turn ran earlier.
+    queue.mark('om_earlier', 'hello', 50_000);
+    queue.ingest([
+      { uuid: 'u1', timestampMs: 50_001, kind: 'user', text: 'hello' },
+      { uuid: 'f1', timestampMs: 50_002, kind: 'assistant_final', text: 'hi' },
+      { uuid: 'lu1', timestampMs: 50_010, kind: 'user', text: 'local terminal prompt' },
+      { uuid: 'lc1', timestampMs: 50_011, kind: 'scheduled_task_created', text: '', scheduledTaskId: 'cid/task-local' },
+      { uuid: 'lf1', timestampMs: 50_012, kind: 'assistant_final', text: 'local ok' },
+    ]);
+    expect(queue.scheduledTaskIds().has('cid/task-local')).toBe(true);
+    expect(queue.scheduledTaskAnchor('cid/task-local')).toBeUndefined();
+  });
+
+  it('never splices an actively collecting explicit Lark turn on scheduled_turn_start and never erases a restored anchor with undefined', () => {
+    const queue = new CodexBridgeQueue(() => 60_000);
+    queue.restoreScheduledTaskAnchors(new Map([['cid/task-1', 'om_origin']]));
+
+    // A replayed/path-upgraded scheduled_task_created with no active turn must not erase the restored anchor.
+    queue.ingest([
+      { uuid: 'c-replay', timestampMs: 60_001, kind: 'scheduled_task_created', text: '', scheduledTaskId: 'cid/task-1' },
+    ]);
+    expect(queue.scheduledTaskAnchor('cid/task-1')).toBe('om_origin');
+
+    // An actively collecting explicit Lark turn must NOT be spliced/discarded by a scheduled_turn_start.
+    queue.mark('om_active', '查下线上日志', 60_010);
+    queue.ingest([
+      { uuid: 'u-active', timestampMs: 60_011, kind: 'user', text: '查下线上日志' },
+      { uuid: 's-interleave', timestampMs: 60_012, kind: 'scheduled_turn_start', text: '', scheduledTaskId: 'cid/task-1', scheduledFireId: 'fire-interleave' },
+      { uuid: 'f-active', timestampMs: 60_020, kind: 'assistant_final', text: '线上日志正常。' },
+    ]);
+    const drained = queue.drainEmittable();
+    expect(drained).toHaveLength(1);
+    expect(drained[0]).toMatchObject({
+      turnId: 'om_active',
+      finalText: '线上日志正常。',
+    });
+    expect(drained[0]?.isLocal).toBeUndefined();
+  });
+});

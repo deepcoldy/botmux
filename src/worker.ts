@@ -421,6 +421,7 @@ import {
   writeBridgeTurnJournal,
 } from './services/bridge-turn-journal.js';
 import {
+  deleteScheduledTaskAnchor,
   readScheduledTaskAnchors,
   upsertScheduledTaskAnchor,
 } from './services/bridge-scheduled-anchors.js';
@@ -15022,7 +15023,7 @@ function antigravityFooterTaskEvidenceForActiveTurn(): boolean {
  */
 function accountedAntigravityFooterDaemons(
   rawFooterTasks: number,
-  opts: { observe?: boolean; screenBusy?: boolean } = {},
+  opts: { observe?: boolean; screenBusy?: boolean; allowScheduledOwnerCredit?: boolean } = {},
 ): number {
   const observe = opts.observe !== false;
   const baseline = antigravityFooterTurnBaseline;
@@ -15040,12 +15041,21 @@ function accountedAntigravityFooterDaemons(
     }
     return 0;
   }
-  if ((backend as (SessionBackend & { isReattach?: boolean }) | undefined)?.isReattach === true) {
-    return 0;
-  }
   const bridgeState = typeof antigravityBridgeState === 'function' ? antigravityBridgeState() : undefined;
   const currentBridgeDaemons = bridgeState?.activeDaemonTaskIds ?? [];
   const currentTurnBridgeDaemons = bridgeState?.currentTurnDaemonTaskIds ?? [];
+  const scheduledOwnerLiveDaemonIds = (): ReadonlySet<string> | undefined => {
+    if (opts.allowScheduledOwnerCredit !== true || active?.started === true) return undefined;
+    const live = new Set<string>(currentBridgeDaemons);
+    if (typeof codexBridgeQueue !== 'undefined' && typeof codexBridgeQueue?.scheduledTaskIds === 'function') {
+      for (const id of codexBridgeQueue.scheduledTaskIds()) live.add(id);
+    }
+    return live;
+  };
+  if ((backend as (SessionBackend & { isReattach?: boolean }) | undefined)?.isReattach === true) {
+    const scheduledLive = scheduledOwnerLiveDaemonIds();
+    return scheduledLive ? Math.min(rawFooterTasks, scheduledLive.size) : 0;
+  }
   if (baselineMatchesCurrent) {
     const bridgeActive = typeof codexBridgeFallbackActive === 'function' && codexBridgeFallbackActive();
     const preCap = baseline.preExistingDaemonCap ?? baseline.count;
@@ -15065,7 +15075,14 @@ function accountedAntigravityFooterDaemons(
       const survivingNew = baseline.newDaemonCap !== undefined
         ? Math.min(baseline.newDaemonCap, survivingNewRaw)
         : survivingNewRaw;
-      const preExistingLive = currentBridgeDaemons.filter(id => !newIds.has(id)).length;
+      const scheduledLive = scheduledOwnerLiveDaemonIds();
+      const preExistingIds = new Set(currentBridgeDaemons.filter(id => !newIds.has(id)));
+      if (scheduledLive) {
+        for (const id of scheduledLive) {
+          if (!newIds.has(id)) preExistingIds.add(id);
+        }
+      }
+      const preExistingLive = preExistingIds.size;
       const survivingPreExisting = Math.min(preCap, preExistingLive);
       baseAccounted = Math.min(rawFooterTasks, survivingPreExisting + survivingNew);
       trackedCommands = bridgeState && typeof antigravityPendingCommandCount === 'function'
@@ -15171,9 +15188,11 @@ function accountedAntigravityFooterDaemons(
   }
   // Without a matching baseline: active turns (e.g. reattach) must fail closed.
   // Non-active /adopt turns may credit only daemons proven launched in the
-  // current turn, never stale pre-existing IDs from prior turns.
+  // current turn; autonomous scheduled turns (explicitly opted in) also credit
+  // known live standing daemons so restored crons do not self-deadlock.
   if (active?.started === true) return 0;
-  return Math.min(rawFooterTasks, currentTurnBridgeDaemons.length);
+  const scheduledLive = scheduledOwnerLiveDaemonIds();
+  return Math.min(rawFooterTasks, Math.max(currentTurnBridgeDaemons.length, scheduledLive?.size ?? 0));
 }
 
 function observeAntigravityFooterBackgroundTasks(screen: string | undefined): void {
@@ -17134,6 +17153,16 @@ codexBridgeQueue.setCotObserver((entries, turn) => {
 codexBridgeQueue.setTurnStartObserver((turn, evidence) => {
   observeAuthoritativeStructuredTurnStart(turn, evidence);
 });
+codexBridgeQueue.setScheduledTaskAnchorObserver(
+  (taskId, anchor) => {
+    persistScheduledTaskAnchor(taskId, anchor);
+    syncCronTaskAnchorsToDaemon();
+  },
+  (taskId) => {
+    removePersistedScheduledTaskAnchor(taskId);
+    syncCronTaskAnchorsToDaemon();
+  },
+);
 // Codex mid-turn replies: whenever the model says something to a Lark turn and
 // goes back to work, post it under that message — progress, or for a same-turn
 // steer first the answer to the steered message. The final answer still comes
@@ -17747,6 +17776,16 @@ function persistScheduledTaskAnchor(taskId: string, anchor: string | undefined):
   }
 }
 
+function removePersistedScheduledTaskAnchor(taskId: string): void {
+  const path = scheduledTaskAnchorsFilePath();
+  if (!path) return;
+  try {
+    deleteScheduledTaskAnchor(path, taskId);
+  } catch (err: any) {
+    log(`Scheduled task anchor delete failed (${err.message}) for task ${taskId.substring(0, 8)}`);
+  }
+}
+
 /** Push the worker's full task→turnId anchor snapshot to the daemon, which
  *  mirrors it onto the session and pins the referenced replyTargets records
  *  against its 32-entry eviction. Full snapshot (not deltas) keeps the two
@@ -17754,7 +17793,15 @@ function persistScheduledTaskAnchor(taskId: string, anchor: string | undefined):
  *  only loses the eviction exemption; the worker file stays authoritative. */
 function syncCronTaskAnchorsToDaemon(): void {
   try {
-    send({ type: 'cron_task_anchors_sync', anchors: bridgeQueue.scheduledTaskAnchorsSnapshot() });
+    const merged = new Map<string, string | null>();
+    for (const entry of bridgeQueue.scheduledTaskAnchorsSnapshot()) {
+      merged.set(entry.taskId, entry.turnId);
+    }
+    for (const entry of codexBridgeQueue.scheduledTaskAnchorsSnapshot()) {
+      merged.set(entry.taskId, entry.turnId);
+    }
+    const anchors = [...merged.entries()].map(([taskId, turnId]) => ({ taskId, turnId }));
+    send({ type: 'cron_task_anchors_sync', anchors });
   } catch (err: any) {
     log(`Cron task anchor sync failed (${err.message})`);
   }
@@ -17762,16 +17809,21 @@ function syncCronTaskAnchorsToDaemon(): void {
 
 /** One-shot: seed the queue's task→anchor map from disk before any live
  *  transcript events are ingested, so a worker re-attaching to a long-lived
- *  Claude process keeps the create-time topic for every surviving cron task. */
+ *  CLI process keeps the create-time topic for every surviving cron task. */
 let scheduledAnchorsRestored = false;
-function restoreScheduledTaskAnchorsOnce(): void {
+function restoreScheduledTaskAnchorsOnce(target?: 'claude' | 'structured'): void {
   if (scheduledAnchorsRestored) return;
   scheduledAnchorsRestored = true;
   const path = scheduledTaskAnchorsFilePath();
   if (!path) return;
   const restored = readScheduledTaskAnchors(path);
   if (restored.size > 0) {
-    bridgeQueue.restoreScheduledTaskAnchors(restored);
+    const resolvedTarget = target ?? (lastInitConfig?.cliId === 'claude' ? 'claude' : 'structured');
+    if (resolvedTarget === 'claude') {
+      bridgeQueue.restoreScheduledTaskAnchors(restored);
+    } else {
+      codexBridgeQueue.restoreScheduledTaskAnchors(restored);
+    }
     log(`Bridge restored ${restored.size} scheduled task anchor(s) from disk`);
   }
   // Re-assert the pins on the daemon even when the file is empty: a fresh
@@ -18581,7 +18633,7 @@ function bridgeAbsorbBaseline(backgroundTasksCursor?: JsonlCursor | null): void 
   // Restore CronCreate task→topic anchors before ANY transcript ingest on
   // every attach path (journal-restore below, normal baseline, /adopt), so a
   // re-attached worker keeps routing surviving scheduled jobs correctly.
-  restoreScheduledTaskAnchorsOnce();
+  restoreScheduledTaskAnchorsOnce('claude');
   if (!lastInitConfig?.adoptMode) {
     scanRestartInterruption(bridgeJsonlPath, 'claude');
     // Before any ingest (the restore below ingests too): the first turn after a
@@ -23104,6 +23156,9 @@ function structuredBridgeIngestPath(
       // under its own structuredBridgeIs('oh-my-pi' | 'antigravity') guard.
       flushTrailingFinal: opts.flushOmpTrailingFinal || opts.flushAntigravityTrailingFinal,
       expectedTrailingFinal: opts.expectedAntigravityTrailingFinal,
+      ...(typeof codexBridgeQueue?.scheduledTaskIds === 'function' && codexBridgeQueue.scheduledTaskIds().size > 0
+        ? { knownScheduledTaskIds: codexBridgeQueue.scheduledTaskIds() }
+        : {}),
     });
     if (spec.stateCommit === 'drain') structuredBridgeDriverState = result.state;
     if ((nativeGoalSourcePath !== path || nativeGoalGeneration !== cliSpawnGeneration) && nativeGoalCardEnabled()) {
@@ -23707,6 +23762,7 @@ function mtrBridgeIngest(): void {
 
 function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'baseline-existing-skip-tail' | 'fresh-empty' | 'split-live', freshOffset = 0): void {
   if (nativeSessionForkPending()) return;
+  if (typeof restoreScheduledTaskAnchorsOnce === 'function') restoreScheduledTaskAnchorsOnce('structured');
   structuredBridgeDriverState = undefined;
   ompQuietCandidateKey = undefined;
   ompQuietCandidateCompleteOffset = undefined;
@@ -23784,7 +23840,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
     codexBridgeQueue.absorb(history);
     codexBridgeQueue.ingest(live);
     if (traexSplit) codexBridgeQueue.setLocalTurns(true, codexAdoptStartMs ?? Date.now());
-    if (antigravity && live.some(event => event.kind === 'user')) {
+    if (antigravity && live.some(event => event.kind === 'user' || event.kind === 'scheduled_turn_start')) {
       // The submit and its provisional final can both precede late binding.
       structuredBridgeDriverState = result.state;
     }
@@ -26054,14 +26110,21 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   const hasSubagentHold = antigravityFooterSubagents > 0 || antigravityHeldForFooterSubagents;
   const rawFooterTaskCount = footerCounts?.tasks
     ?? (footerTotal !== undefined ? Math.max(0, footerTotal - (parsedSubagents ?? 0)) : undefined);
+  const allowScheduledOwnerCredit = owner?.isScheduled === true;
   const footerTaskCount = rawFooterTaskCount !== undefined
     ? (typeof accountedAntigravityFooterDaemons === 'function'
-      ? Math.max(0, rawFooterTaskCount - accountedAntigravityFooterDaemons(rawFooterTaskCount, { screenBusy: busy }))
+      ? Math.max(0, rawFooterTaskCount - accountedAntigravityFooterDaemons(rawFooterTaskCount, {
+        screenBusy: busy,
+        ...(allowScheduledOwnerCredit ? { allowScheduledOwnerCredit: true } : {}),
+      }))
       : rawFooterTaskCount)
     : undefined;
   const effectiveInconclusiveTasks = inconclusiveVisibleCounts
     ? (typeof accountedAntigravityFooterDaemons === 'function'
-      ? Math.max(0, inconclusiveVisibleCounts.tasks - accountedAntigravityFooterDaemons(inconclusiveVisibleCounts.tasks, { observe: false }))
+      ? Math.max(0, inconclusiveVisibleCounts.tasks - accountedAntigravityFooterDaemons(inconclusiveVisibleCounts.tasks, {
+        observe: false,
+        ...(allowScheduledOwnerCredit ? { allowScheduledOwnerCredit: true } : {}),
+      }))
       : inconclusiveVisibleCounts.tasks)
     : 0;
   const effectiveFooterTotal = footerTotal !== undefined
@@ -27310,6 +27373,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     const gateReady = ready.map(turn => bridgeGateInputForTurn(sessionId, turn, {
       markTimeMs: turn.markTimeMs,
       isLocal: turn.isLocal,
+      isScheduled: turn.isScheduled,
       forwardLocalFinal: zeroPromptTerminalSync(),
       finalText: turn.finalText,
       terminalStatus: turn.terminalStatus,
@@ -27394,7 +27458,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     // no pending Lark fingerprint and must be forwarded like terminal
     // `/adopt`, including both the App prompt and its final reply.
     const adoptMode = terminalAdoptMode
-      || (sharedAppServerBridge && turn.isLocal === true && !zeroPromptTerminalSync());
+      || (sharedAppServerBridge && turn.isLocal === true && !turn.isScheduled && !zeroPromptTerminalSync());
     const replyRuntime = adoptMode && turn.replyModel
       ? { replyModel: turn.replyModel, ...(turn.replyReasoningEffort ? { replyReasoningEffort: turn.replyReasoningEffort } : {}) }
       : {};
@@ -27408,6 +27472,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     const gateInput = bridgeGateInputForTurn(sessionId, turn, {
       markTimeMs: turn.markTimeMs,
       isLocal: turn.isLocal,
+      isScheduled: turn.isScheduled,
       forwardLocalFinal: zeroPromptTerminalSync(),
       finalText: turn.finalText,
       terminalStatus: removalAbort ? 'failed' : turn.terminalStatus,
@@ -27581,7 +27646,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       usageLimitTracker.noteTurnCompleted(turnOutcome);
       continue;
     }
-    if (turn.isLocal && !zeroPromptTerminalSync()) {
+    if (turn.isLocal && !turn.isScheduled && !zeroPromptTerminalSync()) {
       // Local turn (adopt only): user typed in iTerm. Surface both sides
       // so the Lark thread sees a complete exchange instead of an orphan
       // reply. formatLocalTurnFields caps both texts to keep within
@@ -27613,7 +27678,11 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       ...replyRuntime,
       lastUuid: turn.turnId,
       turnId: turn.turnId,
-      ...(turn.isLocal && zeroPromptTerminalSync() ? { terminalLocal: true } : {}),
+      // Built-in scheduled turns (`scheduled-*`) route back to the originating
+      // topic captured at task creation and omit `terminalLocal` (daemon treats
+      // `scheduled-*` as non-zeroPromptReply and would drop `terminalLocal`).
+      ...(turn.isScheduled && turn.replyAnchorTurnId ? { replyTurnId: turn.replyAnchorTurnId } : {}),
+      ...(turn.isLocal && !turn.isScheduled && zeroPromptTerminalSync() ? { terminalLocal: true } : {}),
       ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
       // Failure-fallback notice (not a model answer): lets the daemon add a
       // human @mention so e.g. a model-gateway outage doesn't scroll by
@@ -27633,6 +27702,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
   checkpointCodexAdoptRecovery();
   checkpointStructuredBridgeRecovery();
   for (const turn of ready) {
+    if (turn.isScheduled) continue;
     releaseInputDeliveryQuarantineForStructuredTerminal(
       turn.turnId,
       turn.dispatchAttempt,
@@ -27702,7 +27772,9 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     // for an older attempt cannot remove a newer attempt's receipt.
     modelRemovalReceipts.delete(modelRemovalReceiptKey(turn.turnId, turn.dispatchAttempt, cliSpawnGeneration));
   }
-  retireStructuredTurnAttribution(ready.flatMap(turn => [...(turn.supersededTurns ?? []), turn]));
+  retireStructuredTurnAttribution(
+    ready.filter(turn => !turn.isScheduled).flatMap(turn => [...(turn.supersededTurns ?? []), turn]),
+  );
 }
 
 function stopCodexBridge(): void {
