@@ -34,6 +34,42 @@ const BARE_URL_SPECIAL_RE = /[_*~[\](){}|\\^]/;
  *  intact and existing `%XX` sequences are never double-encoded). */
 const DEST_ENCODE_RE = /[_*~()[\]{}\\|^\s<>"`]/g;
 
+/** Markdown-link-breaking characters encoded inside the authority component.
+ *  The square brackets that delimit an IPv6 literal host (`http://[::1]:8080`)
+ *  are deliberately excluded: they must stay raw. Encoding the rest matters
+ *  because a bare-URL candidate can absorb an unmatched `(`/`{` sitting in the
+ *  authority region (e.g. a clipped token `https://host(`); leaving it raw
+ *  makes the generated `[label](href)` swallow the link's own closing paren on
+ *  the next parse and breaks idempotency. */
+const AUTHORITY_ENCODE_RE = /[\s_*~(){}|\\^<>"`]/g;
+
+function percentEncodeChar(ch: string): string {
+  return `%${ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`;
+}
+
+/** For every offset `i`, the nearest hard-terminator offset strictly before
+ *  `i` (or -1). Built in one linear pass so the bare-URL prefix check does not
+ *  walk backwards per `[` (which was quadratic on long bracket runs). */
+function buildPrevHardTerminator(text: string): number[] {
+  const prev = new Array<number>(text.length);
+  let last = -1;
+  for (let i = 0; i < text.length; i += 1) {
+    prev[i] = last;
+    if (HARD_TERMINATOR_RE.test(text[i]!)) last = i;
+  }
+  return prev;
+}
+
+/** All case-insensitive `http://`/`https://` scheme start offsets in one
+ *  linear scan (used by the bare-URL prefix check). */
+function collectSchemeStarts(text: string): number[] {
+  const starts: number[] = [];
+  URL_SCHEME_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = URL_SCHEME_RE.exec(text)) !== null) starts.push(match.index);
+  return starts;
+}
+
 /** Characters disallowed inside an auto-generated short link label so the
  *  label never needs backslash escapes and never triggers emphasis or breaks
  *  Markdown link syntax. */
@@ -221,16 +257,60 @@ function collectTagAndAutolinkRanges(text: string, codeRanges: readonly Range[])
 
 /** True when `[` at `index` sits inside an active bare HTTP(S) URL token
  *  (e.g. `https://example.com/plot#a[y](z)`), so `[y](z)` must not be treated
- *  as a separate Markdown link. */
-function insideBareUrlPrefix(text: string, index: number, excluded: readonly Range[]): boolean {
-  let cursor = index - 1;
-  while (cursor >= 0) {
-    if (HARD_TERMINATOR_RE.test(text[cursor]!)) break;
-    if (findContainingRange(excluded, cursor)) break;
-    cursor -= 1;
+ *  as a separate Markdown link.
+ *
+ *  Fast path: the token starts right after the nearest hard terminator and a
+ *  scheme start in that interval proves the URL. The precomputed arrays make
+ *  this O(log n) per `[` instead of walking back across a long terminator-free
+ *  run (the old walk was O(n^2) on inputs like 200k consecutive `[`).
+ *  When an exclusion span (code/tag/earlier link) lies inside the interval,
+ *  fall back to the original character walk to preserve its heuristic. */
+function insideBareUrlPrefix(
+  text: string,
+  index: number,
+  excludedLists: readonly (readonly Range[])[],
+  prevHardTerminator: readonly number[],
+  schemeStarts: readonly number[],
+): boolean {
+  const termPos = prevHardTerminator[index] ?? -1;
+
+  // Each exclusion list is sorted and non-overlapping. The only range in a
+  // list that can intersect (termPos, index) is its last range starting
+  // before `index`.
+  const segmentHasRange = (list: readonly Range[]): boolean => {
+    let lo = 0;
+    let hi = list.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (list[mid]!.start < index) lo = mid + 1;
+      else hi = mid;
+    }
+    const candidateRange = list[lo - 1];
+    return !!candidateRange && candidateRange.end > termPos;
+  };
+
+  if (excludedLists.some(segmentHasRange)) {
+    // Preserve the original character walk when an exclusion span (code/tag/
+    // earlier link) sits inside the current token.
+    let cursor = index - 1;
+    while (cursor >= 0) {
+      if (HARD_TERMINATOR_RE.test(text[cursor]!)) break;
+      if (excludedLists.some(list => findContainingRange(list, cursor) !== undefined)) break;
+      cursor -= 1;
+    }
+    const prefix = text.slice(cursor + 1, index);
+    return /https?:\/\//i.test(prefix);
   }
-  const prefix = text.slice(cursor + 1, index);
-  return /https?:\/\//i.test(prefix);
+
+  let sLo = 0;
+  let sHi = schemeStarts.length;
+  while (sLo < sHi) {
+    const mid = (sLo + sHi) >>> 1;
+    if (schemeStarts[mid]! < index) sLo = mid + 1;
+    else sHi = mid;
+  }
+  const schemeStart = schemeStarts[sLo - 1];
+  return schemeStart !== undefined && schemeStart > termPos;
 }
 
 function isValidHttpUrl(value: string): boolean {
@@ -251,17 +331,17 @@ function splitUrlAuthority(url: string): { authority: string; rest: string } {
 
 function encodeLinkDestination(url: string): string {
   const { authority, rest } = splitUrlAuthority(url);
-  const encodedRest = rest.replace(
-    DEST_ENCODE_RE,
-    ch => `%${ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`,
-  );
-  return authority + encodedRest;
+  const encodedAuthority = authority.replace(AUTHORITY_ENCODE_RE, percentEncodeChar);
+  const encodedRest = rest.replace(DEST_ENCODE_RE, percentEncodeChar);
+  return encodedAuthority + encodedRest;
 }
 
 function destinationNeedsEncoding(url: string): boolean {
-  const { rest } = splitUrlAuthority(url);
+  const { authority, rest } = splitUrlAuthority(url);
   DEST_ENCODE_RE.lastIndex = 0;
-  return DEST_ENCODE_RE.test(rest);
+  if (DEST_ENCODE_RE.test(rest)) return true;
+  AUTHORITY_ENCODE_RE.lastIndex = 0;
+  return AUTHORITY_ENCODE_RE.test(authority);
 }
 
 function safeDecodeSegment(segment: string): string {
@@ -308,28 +388,36 @@ function collectMarkdownLinks(
   text: string,
   baseExcluded: readonly Range[],
   env: MarkdownEnv,
+  prevHardTerminator: readonly number[],
+  schemeStarts: readonly number[],
 ): { ranges: Range[]; edits: TextEdit[] } {
   if (!text.includes('[')) return { ranges: [], edits: [] };
   const state = new md.inline.State(text, md, env, []);
   const references = env.references;
+  // Link ranges are appended in scan order (non-overlapping); keeping them in
+  // a separate sorted list avoids rebuilding/merging the whole exclusion set
+  // per discovered link (which was O(n^2 log n) on documents with thousands
+  // of links).
   const ranges: Range[] = [];
   const edits: TextEdit[] = [];
-  let combined = baseExcluded;
+  const excludedLists: readonly (readonly Range[])[] = [baseExcluded, ranges];
 
   for (let i = 0; i < text.length; i += 1) {
-    const blocked = findContainingRange(combined, i);
+    const blocked = findContainingRange(baseExcluded, i)
+      ?? findContainingRange(ranges, i);
     if (blocked) {
       i = blocked.end - 1;
       continue;
     }
     if (text[i] !== '[' || isEscaped(text, i)) continue;
-    if (insideBareUrlPrefix(text, i, combined)) continue;
+    if (insideBareUrlPrefix(text, i, excludedLists, prevHardTerminator, schemeStarts)) continue;
 
     const labelEnd = md.helpers.parseLinkLabel(state, i, true);
     if (labelEnd < 0) continue;
 
     const isImage = i > 0 && text[i - 1] === '!' && !isEscaped(text, i - 1)
-      && !findContainingRange(combined, i - 1);
+      && findContainingRange(baseExcluded, i - 1) === undefined
+      && findContainingRange(ranges, i - 1) === undefined;
     const linkStart = isImage ? i - 1 : i;
     let end = -1;
     let inlineDest: { start: number; end: number; url: string } | undefined;
@@ -378,7 +466,6 @@ function collectMarkdownLinks(
 
     if (end > linkStart) {
       ranges.push({ start: linkStart, end });
-      combined = mergeRanges([...combined, { start: linkStart, end }]);
       if (inlineDest && isValidHttpUrl(inlineDest.url) && destinationNeedsEncoding(inlineDest.url)) {
         const encoded = encodeLinkDestination(inlineDest.url);
         const rawSlice = text.slice(inlineDest.start, inlineDest.end);
@@ -477,7 +564,11 @@ export function protectCardMarkdownUrls(input: string): string {
   const refDefs = collectLinkRefDefRanges(input, mergedCodeBlocks, env.references);
   const tagsAndAutolinks = collectTagAndAutolinkRanges(input, codeRanges);
   const baseExcluded = mergeRanges([...codeRanges, ...refDefs, ...tagsAndAutolinks]);
-  const { ranges: markdownLinks, edits } = collectMarkdownLinks(input, baseExcluded, env);
+  const prevHardTerminator = buildPrevHardTerminator(input);
+  const schemeStarts = collectSchemeStarts(input);
+  const { ranges: markdownLinks, edits } = collectMarkdownLinks(
+    input, baseExcluded, env, prevHardTerminator, schemeStarts,
+  );
   const excluded = mergeRanges([...baseExcluded, ...markdownLinks]);
 
   const chars = input.split('');

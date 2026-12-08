@@ -196,6 +196,42 @@ describe('protectCardMarkdownUrls: protects Feishu Card 2.0 HTTP(S) links withou
     expect(output).toContain('](http://[2001:db8::1]:8080/metrics?a%5Fb=1)');
   });
 
+  it('encodes Markdown-breaking chars absorbed into the authority and stays idempotent', () => {
+    // A bare-URL scan can absorb an unmatched opening bracket sitting right
+    // after the host (clipped text or unpaired prose punctuation). Leaving it
+    // raw made the generated `[label](href)` swallow the link's own closing
+    // paren on the next pass and produced nested links.
+    const cases: Array<[string, string]> = [
+      ['https://example.com(', '[link](https://example.com%28)'],
+      [',https://example.com(', ',[link](https://example.com%28)'],
+      ['https://example.com(a_b)', '[link](https://example.com%28a%5Fb%29)'],
+      ['see https://example.com(a_b', 'see [link](https://example.com%28a%5Fb)'],
+    ];
+    for (const [input, expected] of cases) {
+      const output = protectCardMarkdownUrls(input);
+      expect(output).toBe(expected);
+      expect(protectCardMarkdownUrls(output)).toBe(output);
+      const links = parsedLinks(output);
+      expect(links).toHaveLength(1);
+      expect(links[0]!.hasEm).toBe(false);
+      expect(hasAnyEmphasis(output)).toBe(false);
+    }
+    // The IPv6 literal brackets in the authority stay raw even though other
+    // authority characters are now encoded.
+    const ipv6 = protectCardMarkdownUrls('http://[2001:db8::1]:8080/metrics?a_b=1');
+    expect(ipv6).toContain('](http://[2001:db8::1]:8080/metrics?a%5Fb=1)');
+    expect(protectCardMarkdownUrls(ipv6)).toBe(ipv6);
+  });
+
+  it('stays correct and idempotent on long runs of unmatched brackets', () => {
+    const input = `${'['.repeat(4000)} https://example.com/a_b ${']'.repeat(4000)}`;
+    const output = protectCardMarkdownUrls(input);
+    expect(protectCardMarkdownUrls(output)).toBe(output);
+    expect(output.startsWith('['.repeat(4000))).toBe(true);
+    expect(output).toContain('[example.com/…](https://example.com/a%5Fb)');
+    expect(parsedLinks(output)).toHaveLength(1);
+  });
+
   it('does not double-encode already percent-encoded sequences', () => {
     const url = 'https://example.com/search?q=hello%20world&filter=a_b(1)';
     const output = protectCardMarkdownUrls(url);
