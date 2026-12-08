@@ -1029,6 +1029,59 @@ describe('drainCursorTranscript', () => {
     expect(isBridgeNothingToSendFinal(rm.events[0].text)).toBe(true);
   });
 
+  it('R8 supplemental 6251031999/6250995849: Markdown boundaries, exhaustive blocks, sentinel prefix', () => {
+    // P2-1: an ATX heading immediately after the mirror body (no blank line)
+    // starts a retained answer block; the run must stop at the boundary.
+    const mdBoundary = [
+      'BOTMUX_NOTHING_TO_SEND',
+      '',
+      '**Confirming Response Status**',
+      'My internal monologue confirms the response.',
+      '## Answer',
+      '42',
+    ].join('\n');
+    writeFileSync(path, line(assistantFinal(mdBoundary)));
+    const rm = drainCursorTranscript(path, 0);
+    expect(rm.events).toHaveLength(1);
+    expect(rm.events[0].text).toBe('## Answer\n42');
+    expect(shouldSuppressBridgeEmit(
+      { markTimeMs: Date.now(), isLocal: false, finalText: rm.events[0].text },
+      undefined, [], false, 'send')).toBe(false);
+
+    // P2-2: 9 consecutive qualifying meta blocks are all removed (no 8-round cap
+    // residue); result is the bare silence sentinel.
+    const nineBlocks = [
+      'BOTMUX_NOTHING_TO_SEND',
+      ...Array.from({ length: 9 }, (_, n) => [
+        '',
+        '**Confirming Response Status**',
+        `My internal monologue confirms response ${n + 1}.`,
+      ]).flat(),
+    ].join('\n');
+    writeFileSync(path, line(assistantFinal(nineBlocks)));
+    const r9 = drainCursorTranscript(path, 0);
+    expect(r9.events).toHaveLength(1);
+    expect(r9.events[0].text).toBe('BOTMUX_NOTHING_TO_SEND');
+    expect(isBridgeNothingToSendFinal(r9.events[0].text)).toBe(true);
+
+    // Main R8 P3: blank-separated mixed sentinel prefixes are all dropped when
+    // a real answer suffix remains; no protocol token reaches post text.
+    const multiSentinel = 'BOTMUX_NOTHING_TO_SEND\n\nBOTMUX_NO_REPLY\n\n**Confirming Response Status**\n\nMy internal monologue confirms the response.\n\nThe session id is abc-123.';
+    writeFileSync(path, line(assistantFinal(multiSentinel)));
+    const rms = drainCursorTranscript(path, 0);
+    expect(rms.events).toHaveLength(1);
+    expect(rms.events[0].text).toBe('The session id is abc-123.');
+    expect(bridgePostText(rms.events[0].text, false)).not.toContain('BOTMUX_');
+
+    // Main R8 P2-2: a cross-BLANK-line alert inside Rule 2's span is caught by
+    // the 3-line window and preserves the whole text.
+    const rule2CrossBlank = 'Here is the answer.\n\n**Considering user response**\n\nThis paragraph is internal reasoning.\n\nNo\n\nfinal response was delivered.';
+    writeFileSync(path, line(assistantFinal(rule2CrossBlank)));
+    const r2 = drainCursorTranscript(path, 0);
+    expect(r2.events).toHaveLength(1);
+    expect(r2.events[0].text).toBe(rule2CrossBlank);
+  });
+
   it('keeps sentinel-prefixed real delivery/status answers visible in non-adopt and adopt post text', () => {
     // R2/R3 review findings: a genuine delivery or status report that happens
     // to use a Title Case bold heading plus first-person outcome / ongoing

@@ -535,6 +535,15 @@ function sentinelLineUnsafe(rawLine: string): boolean {
   return SENTINEL_FAIL_OPEN_GUARD_RE.test(rawLine) || SENTINEL_ENGINEERING_REPORT_RE.test(rawLine);
 }
 
+/** A line that starts a new Markdown block which may belong to the retained
+ *  answer even without a preceding blank line (ATX heading, list item, fenced
+ *  code, blockquote, horizontal rule). The Rule 1 body run must stop here so
+ *  such structure is not swallowed as a soft-wrapped mirror continuation
+ *  (R8 supplemental P2, review 6251031999). */
+function isMarkdownBlockBoundary(rawLine: string): boolean {
+  return /^\s{0,3}(?:#{1,6}(?:\s|$)|(?:[-*+]|\d+[.)])\s|(?:`{3,}|~{3,})|>|(?:[-*_]\s*){3,}$)/.test(rawLine);
+}
+
 /** Rule 1 positive evidence on the candidate heading's immediate body line.
  *  v7 contract (R7 reviews 6250753346 / 6250829927):
  *  - EXPANDED heading words (the 22 added by this PR): first-person mirror
@@ -600,18 +609,29 @@ function stripCursorReasoningLeakOnce(text: string, adoptMode = false): string {
   // plus a suffix flag so each candidate heading's deletion span is checked in
   // O(1) (the per-candidate slice+regex was O(n^2), R5 perf review).
   const unsafeLine = new Uint8Array(n);
+  // Rule 2 deletes heading-to-EOF, so its suffix safety also includes cross-line
+  // windows; Rule 1's block range uses the pure per-line flags so a later
+  // retained paragraph cannot pollute the proven block (R7 supp P3b).
+  const unsafeRule2Line = new Uint8Array(n);
   for (let k = 0; k < n; k++) {
-    if (sentinelLineUnsafe(lines[k].raw)) unsafeLine[k] = 1;
+    if (sentinelLineUnsafe(lines[k].raw)) {
+      unsafeLine[k] = 1;
+      unsafeRule2Line[k] = 1;
+    }
     // Cross-line constructs (e.g. `No\nfinal response was delivered.`,
     // `NAME=\nvalue`) are invisible to per-line tests; check adjacent pairs in
     // O(n) so Rule 2's EOF span keeps whole-span signal equivalence (R7 P2-2).
     if (k + 1 < n && sentinelLineUnsafe(lines[k].raw + '\n' + lines[k + 1].raw)) {
-      unsafeLine[k] = 1;
+      unsafeRule2Line[k] = 1;
+    }
+    // Three-line window covers a cross-blank construct (`No\n\nfinal …`).
+    if (k + 2 < n && sentinelLineUnsafe(lines[k].raw + '\n' + lines[k + 1].raw + '\n' + lines[k + 2].raw)) {
+      unsafeRule2Line[k] = 1;
     }
   }
   const unsafeSuffix = new Uint8Array(n + 1);
   for (let k = n - 1; k >= 0; k--) {
-    unsafeSuffix[k] = unsafeSuffix[k + 1] || unsafeLine[k];
+    unsafeSuffix[k] = unsafeSuffix[k + 1] || unsafeRule2Line[k];
   }
 
   let inFence = false;
@@ -690,7 +710,9 @@ function stripCursorReasoningLeakOnce(text: string, adoptMode = false): string {
           // only over this block; later paragraphs are retained and cannot
           // veto the proven cleanup.
           let blockLast = bodyIdx;
-          while (blockLast + 1 < n && lines[blockLast + 1].trimmed.length > 0) {
+          while (blockLast + 1 < n
+              && lines[blockLast + 1].trimmed.length > 0
+              && !isMarkdownBlockBoundary(lines[blockLast + 1].raw)) {
             blockLast++;
           }
           let blockUnsafe = false;
@@ -744,18 +766,30 @@ function stripCursorReasoningLeak(text: string, adoptMode = false): string {
   if (adoptMode) return stripCursorReasoningLeakOnce(text, true);
   let current = text;
   let changed = false;
-  for (let round = 0; round < 8; round++) {
+  // Each successful round removes at least one block and shortens the text, so
+  // iteration terminates; the cap only guards pathological inputs (R8 P2: an
+  // 9-block probe must all be removed).
+  for (let round = 0; round < 64; round++) {
     const next = stripCursorReasoningLeakOnce(current, false);
     if (next === current) break;
     current = next;
     changed = true;
   }
   if (changed) {
-    const lead = /^(?:[ \t]*(?:BOTMUX_NOTHING_TO_SEND|BOTMUX_NO_REPLY)[ \t]*\r?\n)+/.exec(current);
-    if (lead) {
-      const restLines = current.slice(lead[0].length).split('\n');
-      while (restLines.length > 0 && restLines[0].trim() === '') restLines.shift();
-      const rest = restLines.join('\n');
+    // Drop a mixed prefix of blank lines and standalone sentinel lines (current
+    // + legacy token, possibly separated by blanks) until the first real content
+    // line; that line's own indentation is preserved (R8 main P3 / supp P2).
+    const outLines = current.split('\n');
+    let p = 0;
+    let sawSentinel = false;
+    while (p < outLines.length) {
+      const t = outLines[p].trim();
+      if (t === '') { p++; continue; }
+      if (BRIDGE_SENTINEL_LINE_RE.test(t)) { sawSentinel = true; p++; continue; }
+      break;
+    }
+    if (sawSentinel && p < outLines.length) {
+      const rest = outLines.slice(p).join('\n');
       if (rest.trim().length > 0) return rest;
     }
   }
