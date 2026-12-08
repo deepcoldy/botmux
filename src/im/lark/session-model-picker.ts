@@ -20,7 +20,7 @@ import { deliverEphemeralOrReply, isSessionTransferring, sessionReasoningControl
 import { readTraexModelLoads } from '../../services/traex-model-load.js';
 import { isRemoteBackendId } from '../../core/remote-cli-ids.js';
 import { runtimePathOverride } from '../../adapters/cli/runtime.js';
-import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, isSessionModelPickerValue, limitModelOptions } from '../../core/model-value-pattern.js';
+import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, isSessionModelPickerValue, limitModelOptions, normalizeCustomModels } from '../../core/model-value-pattern.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from './turn-reply-card-size.js';
 
 export interface ModelPickerLoad {
@@ -746,10 +746,13 @@ export function readSessionStrictModels(ds: DaemonSession): readonly string[] | 
 
 /**
  * 会话 modelPin 写入的统一授权（R24）：供 /modelpin 直接命令与卡片路径复用。
- * 严格遵循会话自身的 adopt/绑定/冻结 profile 形态——非原生 Claude、
- * ctx.canProbe=false（adopt/隔离/目录不匹配）一律放行给 pin 写入器既有的
- * 校验；customModelsOnly 仅在会话形态与 Bot 匹配时套用 Bot custom 名单，
- * 避免对 adopt 会话误约束。返回 null 表示放行，否则返回拒绝原因。
+ * 严格遵循会话自身的 adopt/绑定/冻结 profile 形态——customModelsOnly 是 Bot
+ * 级独占名单轴，卡片目录（pickerModels）对所有 CLI 选择键都只给 customModels，
+ * 命令写入必须同源约束（Relay/Cursor 等非 Claude 键此前在原生 Claude 分支前
+ * 直接放行，可绕过管理员配置的候选名单）；该轴只在会话形态与 Bot 匹配时生效，
+ * 避免对 adopt 会话误约束。原生 Claude 键在此之外还过 settings modelPicker
+ * 严格名单。任何配置读取异常 fail-open 给 pin 写入器既有的语法/能力校验。
+ * 返回 null 表示放行，否则返回拒绝原因。
  */
 export function authorizeSessionPinModel(
   ds: DaemonSession,
@@ -758,11 +761,20 @@ export function authorizeSessionPinModel(
   try {
     const config = getBot(ds.larkAppId).config;
     const ctx = sessionModelCatalogueContext(ds, config);
-    if (ctx.key !== 'claude-code' || !ctx.canProbe) return null;
-    if (config.customModelsOnly === true && pickerUsesBotModels(config, ctx.matchesBot)) {
-      const decision = authorizeClaudeModelWrite(config, ctx.key, model);
-      return decision.allowed ? null : { reason: decision.reason };
+    const customOnlyMatchesBot = config.customModelsOnly === true
+      && pickerUsesBotModels(config, ctx.matchesBot);
+    if (customOnlyMatchesBot) {
+      // 原生 Claude 键沿用 authorizeClaudeModelWrite 的完整决策（custom 名单
+      // 与 settings replace，拒绝原因映射不变）；其它选择键没有 settings
+      // 严格名单，直接按归一化后的 Bot customModels 判定。
+      if (ctx.key === 'claude-code' && ctx.canProbe) {
+        const decision = authorizeClaudeModelWrite(config, ctx.key, model);
+        return decision.allowed ? null : { reason: decision.reason };
+      }
+      const allowedCustom = normalizeCustomModels(config.customModels);
+      return allowedCustom?.includes(model) ? null : { reason: 'model_not_in_custom_picker' };
     }
+    if (ctx.key !== 'claude-code' || !ctx.canProbe) return null;
     const strict = readSessionStrictModels(ds);
     if (strict && !strict.includes(model)) return { reason: 'config_selection_changed' };
     return null;

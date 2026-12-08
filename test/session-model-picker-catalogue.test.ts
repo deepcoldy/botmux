@@ -900,4 +900,38 @@ describe('Relay 空模型卡的 /modelpin 指引', () => {
     expect(selectOptions(card).map((option: any) => option.value))
       .toEqual(['model_api/seed-a', 'model_api/gateway-b']);
   });
+
+  it('Relay 未开 customModelsOnly 时 /modelpin 接受网关公布的任意完整 ID（含 /）', () => {
+    const ds = relaySession();
+    expect(authorizeSessionPinModel(ds, 'model_api/seed-serving-20261128')).toBeNull();
+  });
+
+  it('Relay 在 customModelsOnly 下 /modelpin 授权与卡片名单同源：名单内放行、名单外拒绝', () => {
+    const ds = relaySession();
+    bot.customModelsOnly = true;
+    bot.customModels = ['model_api/seed-a', 'model_api/gateway-b'];
+    expect(authorizeSessionPinModel(ds, 'model_api/seed-a')).toBeNull();
+    expect(authorizeSessionPinModel(ds, 'model_api/gateway-b')).toBeNull();
+    expect(authorizeSessionPinModel(ds, 'model_api/evil-gateway'))
+      .toEqual({ reason: 'model_not_in_custom_picker' });
+  });
+
+  it('Cursor 等非 Claude 选择键在 customModelsOnly 下同样按 Bot 名单约束 /modelpin', () => {
+    bot.cliId = 'cursor';
+    bot.customModelsOnly = true;
+    bot.customModels = ['cursor-model-a'];
+    const ds = sessionFixture();
+    ds.session.cliId = 'cursor';
+    expect(authorizeSessionPinModel(ds, 'cursor-model-a')).toBeNull();
+    expect(authorizeSessionPinModel(ds, 'other-gateway-model'))
+      .toEqual({ reason: 'model_not_in_custom_picker' });
+  });
+
+  it('接管的 Relay 会话即使 Bot 开了 customModelsOnly 也不套用 Bot 名单（沿用 adopt 边界）', () => {
+    const ds = relaySession();
+    bot.customModelsOnly = true;
+    bot.customModels = ['model_api/seed-a'];
+    ds.adoptedFrom = { cliId: 'relay' };
+    expect(authorizeSessionPinModel(ds, 'model_api/anything-else')).toBeNull();
+  });
 });
