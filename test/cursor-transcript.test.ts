@@ -886,6 +886,66 @@ describe('drainCursorTranscript', () => {
     expect(r2.events[0].text).toBe(rule2Alert);
   });
 
+  it('R6 review 6249264996: anchored signatures and block-scoped Rule 1 deletion', () => {
+    // P2-1: a strict marker in an imperative CLI instruction or a definitional
+    // sentence without first-person mirror narration is ordinary protocol
+    // documentation and must stay verbatim.
+    const documented = [
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nRun botmux send --response-kind final to deliver the answer.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Acknowledging Receipt**\n\nThe term "internal reasoning" describes the model\'s private analysis.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nBOTMUX_NOTHING_TO_SEND is a sentinel that tells the bridge to stay silent.',
+    ];
+    for (const raw of documented) {
+      writeFileSync(path, line(assistantFinal(raw)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe(raw);
+      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(false);
+    }
+
+    // P2-2: a qualifying mirror block followed by a clean answer paragraph
+    // deletes ONLY the mirror block; the later answer survives in the event.
+    const mixed = 'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nMy internal monologue confirms the response.\n\nThe session id is abc-123.';
+    writeFileSync(path, line(assistantFinal(mixed)));
+    const rm = drainCursorTranscript(path, 0);
+    expect(rm.events).toHaveLength(1);
+    expect(rm.events[0].text).toBe('BOTMUX_NOTHING_TO_SEND\n\nThe session id is abc-123.');
+    expect(isBridgeNothingToSendFinal(rm.events[0].text)).toBe(false);
+    expect(shouldSuppressBridgeEmit(
+      { markTimeMs: Date.now(), isLocal: false, finalText: rm.events[0].text },
+      undefined,
+      [],
+      false,
+      'send',
+    )).toBe(false);
+
+    // P2-3: cross-line signal constructs sit on later lines outside the
+    // immediate evidence block and are retained untouched.
+    const crossLine = [
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nBOTMUX_TURN_ID=\nturn-123',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nNo\nfinal response was delivered.',
+    ];
+    for (const raw of crossLine) {
+      writeFileSync(path, line(assistantFinal(raw)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe(raw);
+    }
+
+    // Anchored high-confidence samples still strip (recall guard for v6).
+    const stillLeaks = [
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Task Completion**\n\nI\'ve confirmed the synthetic background task for `980538` has finished.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'ve confirmed the `--response-kind final` transmission completed.',
+    ];
+    for (const raw of stillLeaks) {
+      writeFileSync(path, line(assistantFinal(raw)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe('BOTMUX_NOTHING_TO_SEND');
+      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(true);
+    }
+  });
+
   it('keeps sentinel-prefixed real delivery/status answers visible in non-adopt and adopt post text', () => {
     // R2/R3 review findings: a genuine delivery or status report that happens
     // to use a Title Case bold heading plus first-person outcome / ongoing

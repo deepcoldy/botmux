@@ -501,6 +501,14 @@ const INTERNAL_REASONING_BODY_RE = new RegExp([
 const SENTINEL_EXPANDED_STRICT_RE =
   /internal\s+monologue|internal\s+reasoning|paragraph\s+is\s+internal|BOTMUX_NOTHING_TO_SEND|BOTMUX_NO_REPLY|--response-kind\s+final|synthetic\s+(?:background|notification|cursor)/i;
 
+/** R6 anchoring (review 6249264996 P2-1): the strict signature must occur in
+ *  the model's OWN first-person mirror narration. A bare CLI instruction
+ *  ("Run botmux send --response-kind final ..."), a definition of the term
+ *  "internal reasoning", or a sentinel explanation is ordinary protocol
+ *  documentation, not a mirror leak, and must stay visible. */
+const SENTINEL_FIRST_PERSON_NARRATION_RE =
+  /^(?:(?:Okay|Alright|Hmm|Wait|Whoa|Wow|Now|Next|First|Finally|Great|Good|Actually|So|Well),\s*)?(?:I(?:['’]m|['’]ve|\s+am|\s+have)\b|My\s+[A-Za-z])/i;
+
 /** High-precision alert / failure constructions scanned over the EXACT span
  *  that Rule 1/2 would delete (heading line through EOF). These require a
  *  failure/negation predicate, an HTTP status, or a Chinese failure signal;
@@ -528,16 +536,20 @@ function sentinelLineUnsafe(rawLine: string): boolean {
 }
 
 /** Rule 1 positive evidence on the candidate heading's immediate body line.
- *  v5 two-tier contract (R5 convergence, review 6247293797):
- *  - EXPANDED heading words (the 22 added by this PR): only the explicit
- *    mirror signature in `SENTINEL_EXPANDED_STRICT_RE`.
+ *  v6 contract (R6 review 6249264996):
+ *  - EXPANDED heading words (the 22 added by this PR): the explicit mirror
+ *    signature must be anchored in first-person narration
+ *    (`SENTINEL_FIRST_PERSON_NARRATION_RE` + `SENTINEL_EXPANDED_STRICT_RE`),
+ *    so CLI instructions / protocol definitions that merely mention a marker
+ *    are not stripped.
  *  - LEGACY heading words (the original released 22): the released broad
  *    `INTERNAL_REASONING_BODY_RE` gate only.
- *  The whole deletion span is safety-checked via the precomputed unsafe
- *  suffix at the call site. */
+ *  Deletion is block-scoped at the call site and the unsafe suffix is checked
+ *  via the precomputed O(n) flags. */
 function isSentinelRule1Evidence(bodyTrimmed: string, expandedHeading: boolean): boolean {
   if (expandedHeading) {
-    return SENTINEL_EXPANDED_STRICT_RE.test(bodyTrimmed);
+    return SENTINEL_FIRST_PERSON_NARRATION_RE.test(bodyTrimmed)
+      && SENTINEL_EXPANDED_STRICT_RE.test(bodyTrimmed);
   }
   return INTERNAL_REASONING_BODY_RE.test(bodyTrimmed);
 }
@@ -670,7 +682,13 @@ function stripCursorReasoningLeak(text: string, adoptMode = false): string {
           && isSentinelRule1Evidence(bodyTrimmed, REASONING_EXPANDED_HEADING_WORDS.has(sentinelHeadingMatch[1]));
         if (!adoptMode && onlySentinelsSoFar && rule1Evidence
             && unsafeSuffix[i] === 0) {
-          return text.slice(0, start).trimEnd();
+          // R6 P2-2: delete only the proven mirror block (heading line through
+          // its immediate body line), retaining any later paragraphs (e.g. a
+          // clean answer value). Single-block-to-EOF cases trim to the sentinel.
+          const blockEnd = lines[bodyIdx].start + lines[bodyIdx].raw.length;
+          const prefix = text.slice(0, start).trimEnd();
+          const suffix = text.slice(blockEnd).trimStart();
+          return suffix.length > 0 ? `${prefix}\n\n${suffix}` : prefix;
         }
 
         // 2) Normal reply followed by a paragraph-separated reasoning summary
