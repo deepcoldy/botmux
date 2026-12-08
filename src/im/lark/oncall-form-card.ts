@@ -165,7 +165,7 @@ export function buildOncallFormCard(draft: OncallFormDraft): string {
       { tag: 'column_set', flex_mode: 'none', horizontal_spacing: 'default', columns: [
         select('region', '选择问题区域', Object.keys(draft.choices.regions).map(region => ({ value: region, label: oncallRegionLabel(region) })), draft.region),
         categories.length
-          ? select('category', '选择问题分类', categories.map(category => ({ value: String(category.id), label: category.name })), draft.typeId ? String(draft.typeId) : undefined)
+          ? select('category', '请选择问题分类', categories.map(category => ({ value: String(category.id), label: category.name })), draft.typeId ? String(draft.typeId) : undefined)
           : { tag: 'div', text: { tag: 'plain_text', content: draft.region ? '此区域暂无分类，请重新选择' : '请先选择问题区域' } },
         select('priority', '问题等级', [{ value: 'P2', label: 'P2 一般问题' },
           { value: 'P1', label: 'P1 阻塞离线业务／有潜在重大影响' }, { value: 'P0', label: 'P0 用户可感知／阻塞在线业务（谨慎选择）' }], draft.priority),

@@ -486,6 +486,25 @@ describe('SettingsBody switches, nav order, and SettingsPage task-routing reconc
     expect(renderBody({ maintenance: { notifyOnNewVersion: false }, localDevInstall: true, autoUpdateSupported: false }, true, 'notifyOnNewVersion').renderer.root.findByProps({ 'data-action': 'toggle-new-version-notify' }).props.disabled).toBe(true);
   });
 
+  it('trustLocalPeer toggle defaults off, saves the key with optimistic update, and respects readonly/saving', () => {
+    const toggleOf = (r: TestRenderer.ReactTestRenderer) =>
+      r.root.findByProps({ 'data-action': 'toggle-trust-local-peer' });
+
+    const off = renderBody({});
+    expect(toggleOf(off.renderer).props.checked).toBe(false);
+    expect(toggleOf(off.renderer).props.disabled).toBe(false);
+
+    act(() => toggleOf(off.renderer).props.onChange({ currentTarget: { checked: true } }));
+    expect(off.onSave).toHaveBeenCalledWith('trustLocalPeer', { trustLocalPeer: true }, expect.any(Function));
+    expect(off.onSave.mock.calls[0][2](off.settings).trustLocalPeer).toBe(true);
+
+    const on = renderBody({ trustLocalPeer: true });
+    expect(toggleOf(on.renderer).props.checked).toBe(true);
+
+    expect(toggleOf(renderBody({}, false).renderer).props.disabled).toBe(true);
+    expect(toggleOf(renderBody({}, true, 'trustLocalPeer').renderer).props.disabled).toBe(true);
+  });
+
   describe('built-in Codex update source', () => {
     const sourceInstall = { localDevInstall: true, autoUpdateSupported: false };
 
