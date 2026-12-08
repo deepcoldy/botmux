@@ -1956,7 +1956,7 @@ export function SessionDetailsDrawer(props: {
   );
 }
 
-function CreateSessionDialog(props: {
+export function CreateSessionDialog(props: {
   dialog: HTMLDialogElement;
   state: CreateSessionState | null;
   onClose: () => void;
