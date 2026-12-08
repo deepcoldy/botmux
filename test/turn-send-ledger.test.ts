@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -749,10 +750,72 @@ describe('TurnSendLedger legacy identity fingerprint bridge', () => {
         legacyRenderedContent: legacyIdentity,
       });
       expect(result).toMatchObject({ messageId: 'om_recovered', replayed: false });
+      // R16: a recovery grounded in a legacy publication must signal
+      // matchedLegacy so the CLI does not claim the old card's owner from the
+      // retry plugin argument (LEGACY_PUBLICATION_OWNER_TAKEOVER).
+      expect(result.matchedLegacy).toBe(true);
       expect(dispatch).toHaveBeenCalledOnce();
       // The persisted provider UUID (idempotency key) is reused, not minted anew.
       expect(dispatch.mock.calls[0]?.[0]).toBe(providerUuid);
       expect(ledger.read(key)?.final?.messageId).toBe('om_recovered');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('resumes a partial document-comment sequence across the identity upgrade via legacy fingerprint', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ledger-seq-legacy-'));
+    try {
+      const ledger = new TurnSendLedger(root);
+      const legacyIdentity = JSON.stringify({ version: 1, content: 'doc comment chunks' });
+      const newIdentity = JSON.stringify({ version: 2, content: 'doc comment chunks' });
+      const seqKey = { ...key, turnId: 'turn_doc_seq_legacy' };
+      const recordPath = ledger.recordPath(seqKey);
+      // The session directory is normally created by an execute call; create it
+      // directly so the hand-crafted upgrade-era partial record can be written.
+      mkdirSync(join(root, 'turn-send-ledger', seqKey.sessionId), { recursive: true });
+      // Upgrade-era durable state: chunk 1 (index 0) completed, chunk 2 pending
+      // with no in-flight marker (the response was lost after acceptance).
+      const legacyFp = createHash('sha256').update(legacyIdentity).digest('hex');
+      writeFileSync(recordPath, JSON.stringify({
+        ...seqKey,
+        version: 1,
+        nonIdempotentSequence: {
+          fingerprint: legacyFp,
+          target: 'doc:comment-1',
+          stepCount: 2,
+          completedSteps: 1,
+          sentAtMs: Date.now(),
+        },
+      }), { mode: 0o600 });
+
+      // Without the legacy serialization the v2 identity is rejected as a
+      // different sequence (R15 documentSequenceResumeRejected).
+      const freshLedger = new TurnSendLedger(root);
+      await expect(freshLedger.executeNonIdempotentSequence(
+        seqKey, 'final', newIdentity, 2, async () => {}, 'doc:comment-1',
+      )).rejects.toThrow(/另一组文档评论分块/);
+
+      // With the legacy base the resume continues at chunk 2 only and completes.
+      const called: number[] = [];
+      const result = await ledger.executeNonIdempotentSequence(
+        seqKey, 'final', newIdentity, 2,
+        async (index) => { called.push(index); },
+        'doc:comment-1',
+        { legacyRenderedContent: legacyIdentity },
+      );
+      expect(called).toEqual([1]);
+      expect(result).toMatchObject({ messageId: 'doc:comment-1', replayed: false });
+      expect(ledger.read(seqKey)?.final?.messageId).toBe('doc:comment-1');
+      // The completed sequence checkpoint is retained (existing behavior); a
+      // subsequent replay is served from the final, not re-running chunks.
+      expect(ledger.read(seqKey)?.nonIdempotentSequence?.completedSteps).toBe(2);
+      const replay = await ledger.executeNonIdempotentSequence(
+        seqKey, 'final', newIdentity, 2, async () => { throw new Error('must not re-run'); },
+        'doc:comment-1',
+        { legacyRenderedContent: legacyIdentity },
+      );
+      expect(replay).toMatchObject({ messageId: 'doc:comment-1', replayed: true });
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

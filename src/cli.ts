@@ -16053,7 +16053,7 @@ async function cmdSend(
           }
         }
         return deliveredMessageId;
-      }, sentAtMs, voiceMarkerMetadata);
+      }, sentAtMs, voiceMarkerMetadata, legacyTurnRequestIdentity);
       const messageId = voiceDelivery.messageId;
       recordVcMeetingPrimaryOutput(messageId, voicePrimaryOutputChatId);
       // 语音也是一次可见回复。当前会话和具备精确 source turn 的 detour
@@ -16228,7 +16228,7 @@ async function cmdSend(
               );
             },
             docMessageId,
-            { sentAtMs, marker: docMarkerMetadata },
+            { sentAtMs, marker: docMarkerMetadata, legacyRenderedContent: legacyTurnRequestIdentity },
           )
         : await (async () => {
             for (let i = 0; i < chunks.length; i++) {
@@ -17585,7 +17585,7 @@ async function cmdSend(
           false,
           providerUuid,
         );
-      }, sentAtMs, () => primaryMarkerMetadata(text, 'non_patchable'));
+      }, sentAtMs, () => primaryMarkerMetadata(text, 'non_patchable'), legacyTurnRequestIdentity);
       if (fileDelivery.replayed) {
         turnPrimaryReplayed = true;
         turnPrimaryReplayedSentAtMs ??= fileDelivery.sentAtMs;

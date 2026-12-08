@@ -594,14 +594,21 @@ export class TurnSendLedger {
       const legacyFingerprint = options.legacyRenderedContent !== undefined
         ? this.fingerprint(options.legacyRenderedContent)
         : undefined;
-      const fingerprintMatchesRequest = (stored: string): boolean =>
-        stored === fingerprint
-        || (legacyFingerprint !== undefined && stored === legacyFingerprint);
       const publication = record.publication;
+      // True when the recovery is grounded in a pre-identity-schema-v2
+      // publication fingerprint (upgrade-era in-flight send retried with the
+      // new identity). The recovered message is the OLD delivery; callers must
+      // not claim its provenance from the retry's plugin argument.
+      let legacyGrounding = false;
       if (publication && kind !== 'auxiliary') {
-        if (kind !== 'final' || !fingerprintMatchesRequest(publication.fingerprint)) {
+        const publicationMatchesCurrent = publication.fingerprint === fingerprint;
+        const publicationMatchesLegacy = !publicationMatchesCurrent
+          && legacyFingerprint !== undefined
+          && publication.fingerprint === legacyFingerprint;
+        if (kind !== 'final' || (!publicationMatchesCurrent && !publicationMatchesLegacy)) {
           throw new Error('本轮 final 投递结果未知，不能发布另一份正文或 progress；请先核对 turn-send-ledger');
         }
+        if (publicationMatchesLegacy) legacyGrounding = true;
         // The persisted publication.providerUuid is reused below, so an
         // upgrade-era in-flight send retried with the new identity shape keeps
         // its idempotency key instead of minting a second provider effect.
@@ -661,6 +668,7 @@ export class TurnSendLedger {
         ...(options.sentAtMs !== undefined && normalizedSentAtMs !== undefined
           ? { sentAtMs: normalizedSentAtMs }
           : {}),
+        ...(legacyGrounding ? { matchedLegacy: true as const } : {}),
       };
     }, { maxWaitMs: 60_000 });
   }
@@ -686,7 +694,7 @@ export class TurnSendLedger {
     stepCount: number,
     dispatchStep: (index: number, effects: NonIdempotentStepEffects) => Promise<void>,
     messageId: string,
-    options: { sentAtMs?: number; marker?: TurnSendLedgerMarkerSource } = {},
+    options: { sentAtMs?: number; marker?: TurnSendLedgerMarkerSource; legacyRenderedContent?: string } = {},
   ): Promise<TurnSendLedgerResult> {
     if (kind !== 'final') throw new Error('分块投递只允许 final 回复；请使用 --response-kind final');
     if (!Number.isSafeInteger(stepCount) || stepCount <= 0) throw new Error('Non-idempotent delivery sequence must contain at least one step');
@@ -696,8 +704,14 @@ export class TurnSendLedger {
       const record = this.read(key) ?? { ...key, version: 1 as const };
       if (!record.final && record.publication) throw new Error('本轮已有结果未知的 final 投递，请先核对 turn-send-ledger');
       const fingerprint = this.fingerprint(renderedContent);
+      const legacyFingerprint = options.legacyRenderedContent !== undefined
+        ? this.fingerprint(options.legacyRenderedContent)
+        : undefined;
+      const fingerprintMatches = (stored: string): boolean =>
+        stored === fingerprint
+        || (legacyFingerprint !== undefined && stored === legacyFingerprint);
       if (record.final) {
-        if (record.final.fingerprint !== fingerprint) {
+        if (!fingerprintMatches(record.final.fingerprint)) {
           throw new Error('本轮 final 已投递，但本次请求的目标、提及或附件与已投递请求不同；如需补充消息，请使用 --response-kind auxiliary');
         }
         return {
@@ -714,7 +728,7 @@ export class TurnSendLedger {
         completedSteps: 0,
         sentAtMs: Date.now(),
       };
-      if (sequence.fingerprint !== fingerprint
+      if (!fingerprintMatches(sequence.fingerprint)
         || sequence.target !== messageId
         || sequence.stepCount !== stepCount) {
         throw new Error('本轮已开始另一组文档评论分块；请勿更换正文、目标或分块方式。先运行 botmux turn-send-ledger inspect 查看状态');
