@@ -1,8 +1,29 @@
 import { describe, expect, it } from 'vitest';
 import { composeStewardGuide, normalizeStewardConfig, stewardTaskBoardCardOn } from '../src/core/decision-board/model.js';
+import { BOARD_CARD_TIP_MAX_LENGTH, resolveBoardCardConfig } from '../src/core/decision-board/task-board-config.js';
 import { stewardFormFrom, stewardPayload } from '../src/dashboard/web/decision-board-model.js';
 
 describe('task board steward configuration', () => {
+  it('defaults old configs to compact and derives table-only defaults without writing them', () => {
+    expect(normalizeStewardConfig({ boardCard: {} })).toEqual({ ok: true, value: null });
+    expect(resolveBoardCardConfig()).toMatchObject({ layout: 'compact', threadJumpMode: 'top', showStats: false });
+    expect(normalizeStewardConfig({ boardCard: { layout: 'table' } })).toEqual({
+      ok: true, value: { enabled: false, boardCard: { layout: 'table' } },
+    });
+    expect(resolveBoardCardConfig({ layout: 'table' })).toMatchObject({
+      threadJumpMode: 'latest', collapsedStates: ['active', 'waiting'], sort: 'updatedDesc', showStats: true,
+    });
+    expect(resolveBoardCardConfig({ layout: 'table', collapsedStates: [], showStats: false, threadJumpMode: 'top' })).toMatchObject({
+      collapsedStates: [], showStats: false, threadJumpMode: 'top',
+    });
+  });
+  it.each([
+    true, [], { columns: [] }, { columns: ['task', 'task'] }, { columns: ['cost'] },
+    { collapsedStates: ['done'] }, { sort: 'priority' }, { threadJumpMode: 0 },
+    { showAll: 'false' }, { headerTip: '字'.repeat(BOARD_CARD_TIP_MAX_LENGTH + 1) }, { extra: true },
+  ])('rejects invalid card settings %j', boardCard => {
+    expect(normalizeStewardConfig({ boardCard })).toMatchObject({ ok: false, reason: expect.stringContaining('steward.boardCard') });
+  });
   it('stores the opt-in only when true and requires an enabled steward with chat', () => {
     expect(normalizeStewardConfig({ taskBoardCard: false })).toEqual({ ok: true, value: null });
     expect(normalizeStewardConfig({ taskBoardCard: null })).toEqual({ ok: true, value: null });

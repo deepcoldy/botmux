@@ -121,9 +121,9 @@ export function appCenterAppLink(targetUrl: string, brand: Brand = 'feishu'): st
  *  `omt_...` topic id, not the `om_...` root-message id used for routing.
  *  Lark's own message AppLinks use `thread_position=-1`; large positive values
  *  stop opening once a topic grows beyond the client's clamp range. */
-export function threadAppLink(chatId: string, threadId: string, brand: Brand = 'feishu'): string {
+export function threadAppLink(chatId: string, threadId: string, brand: Brand = 'feishu', mode: 'top' | 'latest' = 'top'): string {
   const host = larkHosts(brand).applink;
   const chat = encodeURIComponent(chatId);
   const thread = encodeURIComponent(threadId);
-  return `https://${host}/client/thread/open?open_chat_id=${chat}&open_thread_id=${thread}&openchatid=${chat}&openthreadid=${thread}&thread_position=-1`;
+  return `https://${host}/client/thread/open?open_chat_id=${chat}&open_thread_id=${thread}&openchatid=${chat}&openthreadid=${thread}&thread_position=${mode === 'latest' ? 0 : -1}`;
 }

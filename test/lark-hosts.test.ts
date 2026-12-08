@@ -92,6 +92,15 @@ describe('lark-hosts', () => {
       expect(link.searchParams.get('open_thread_id')).toBe('omt_topic');
       expect(link.searchParams.get('thread_position')).toBe('-1');
     });
+    it('opts into the latest reply while preserving encoded topic ids and both client aliases', () => {
+      const link = new URL(threadAppLink('oc a/b', 'omt a/b', 'feishu', 'latest'));
+      expect(link.searchParams.get('thread_position')).toBe('0');
+      expect(link.searchParams.get('open_chat_id')).toBe('oc a/b');
+      expect(link.searchParams.get('openchatid')).toBe('oc a/b');
+      expect(link.searchParams.get('open_thread_id')).toBe('omt a/b');
+      expect(link.searchParams.get('openthreadid')).toBe('omt a/b');
+      expect(threadAppLink('oc_x', 'omt_y', 'lark', 'top')).toBe(threadAppLink('oc_x', 'omt_y', 'lark'));
+    });
   });
 
   describe('appCenterAppLink', () => {

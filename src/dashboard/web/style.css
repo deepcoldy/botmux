@@ -36761,6 +36761,8 @@ button.dboard-add-image { min-height: 28px; padding: 0 10px; font-size: var(--fs
 .bd-steward-mode label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 .bd-steward-mode input { width: auto; margin: 0; }
 .bd-steward-guide-input { width: 100%; min-height: 96px; resize: vertical; }
+.bd-steward-card-settings { margin: 8px 0 16px; padding: 0 12px 12px; border: 1px solid var(--border-soft); border-radius: var(--radius-md); }
+.bd-steward-card-tip { width: 100%; resize: vertical; }
 .bd-steward-vars { margin-top: 12px; }
 .bd-steward-var-row { display: flex; align-items: flex-start; gap: 8px; margin: 6px 0; }
 .bd-steward-var-row input { width: 30%; min-width: 0; }

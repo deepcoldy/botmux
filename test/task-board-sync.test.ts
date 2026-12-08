@@ -58,6 +58,18 @@ function click(seq: number, messageId: string, operatorOpenId = 'ou_owner') {
 }
 
 describe('task board synchronization', () => {
+  it('uses the current card jump mode for board links without changing their destination', () => {
+    const links = [{ kind: 'thread' as const, ref: 'oc_dispatch/omt_topic' }];
+    const position = () => new URL(service.renderLinks(links)[0]!.url!);
+    expect(position().searchParams.get('thread_position')).toBe('-1');
+    steward.boardCard = { layout: 'table' };
+    const latest = position();
+    expect(latest.searchParams.get('thread_position')).toBe('0');
+    expect(latest.searchParams.get('open_chat_id')).toBe('oc_dispatch');
+    expect(latest.searchParams.get('open_thread_id')).toBe('omt_topic');
+    steward.boardCard.threadJumpMode = 'top';
+    expect(position().searchParams.get('thread_position')).toBe('-1');
+  });
   it('waits for a verified owner DM and then sends the task card there', async () => {
     steward = { enabled: true, taskBoardCard: true, decisionCards: false };
     ownerSessions = [];
@@ -169,14 +181,17 @@ describe('task board synchronization', () => {
     await service.cardsIdle();
     expect(refresh).toHaveBeenCalledTimes(1);
   });
-  it('routes the task callback through the existing card action handler', async () => {
+  it('routes the table button inside a collapsed group through the existing card action handler', async () => {
+    steward.boardCard = { layout: 'table' };
     add(); await service.taskBoardCard!.refresh();
     setDecisionCardService(service);
-    const value = { action: TASK_BOARD_ACTION_DONE, app: APP, kind: 'task_done', card: 'task_board', seq: 1 };
+    const panel = sent[0]!.card.body.elements.find((element: { tag: string }) => element.tag === 'collapsible_panel');
+    const value = panel.elements[0].columns.at(-1).elements[0].behaviors[0].value;
     expect(isBotmuxCardAction(value.action)).toBe(true);
     const result = await handleDecisionCardAction({ operator: { open_id: 'ou_owner' }, action: { value }, context: { open_message_id: 'om_1' } } as any, APP);
     expect(result.card.type).toBe('raw');
     expect(service.store().getItem(APP, 1)?.state).toBe('done');
+    expect(deliver).not.toHaveBeenCalled();
     expect(service.store().getCard(APP, 0)?.hash).toBeTruthy();
     expect(result.afterAck).toBeUndefined();
   });

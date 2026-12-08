@@ -204,6 +204,15 @@ import { AGENT_SECTIONS, parseStartupCommands, type AgentStartupConfig } from '.
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
 import { fetchBoards, fetchStewardGuide } from './decision-board-api.js';
 import {
+  BOARD_CARD_COLUMNS,
+  BOARD_CARD_SORTS,
+  BOARD_CARD_TIP_MAX_LENGTH,
+  TASK_BOARD_STATES,
+  resolveBoardCardConfig,
+  type BoardCardConfig,
+} from '../../core/decision-board/task-board-config.js';
+import {
+  BOARD_STATE_LABEL_KEYS,
   DECISION_BOARD_CHANGED_EVENT,
   boardSummaryHash,
   stewardErrorText,
@@ -11669,6 +11678,8 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
   const [autoJoinSolo, setAutoJoinSolo] = useState(savedForm.autoJoinSoloGroups);
   const [decisionCards, setDecisionCards] = useState(savedForm.decisionCards);
   const [taskBoardCard, setTaskBoardCard] = useState(savedForm.taskBoardCard === true);
+  const [boardCard, setBoardCard] = useState<BoardCardConfig>(savedForm.boardCard ?? {});
+  const savedBoardCardKey = JSON.stringify(savedForm.boardCard ?? {});
   const [closeHints, setCloseHints] = useState(savedForm.closeHints);
   const [taskHints, setTaskHints] = useState(savedForm.taskHints);
   const [guideMode, setGuideMode] = useState<StewardGuideMode>(savedForm.guideMode);
@@ -11678,6 +11689,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [guideStatus, setGuideStatus] = useState<StatusMessage>(null);
+  const [boardCardStatus, setBoardCardStatus] = useState<StatusMessage>(null);
   const [chats, setChats] = useState<GroupChat[] | null>(null);
   const [guide, setGuide] = useState<{ preset: string; effective: string } | 'offline' | null>(null);
   // 群列表要完整矩阵（memberBots），很大：只在「会话」分类打开、且开了管家时每 bot 拉一次。
@@ -11697,6 +11709,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
   useEffect(() => { setAutoJoinSolo(savedForm.autoJoinSoloGroups); }, [appId, savedForm.autoJoinSoloGroups]);
   useEffect(() => { setDecisionCards(savedForm.decisionCards); }, [appId, savedForm.decisionCards]);
   useEffect(() => { setTaskBoardCard(savedForm.taskBoardCard === true); }, [appId, savedForm.taskBoardCard]);
+  useEffect(() => { setBoardCard(JSON.parse(savedBoardCardKey)); }, [appId, savedBoardCardKey]);
   useEffect(() => { setCloseHints(savedForm.closeHints); }, [appId, savedForm.closeHints]);
   useEffect(() => { setTaskHints(savedForm.taskHints); }, [appId, savedForm.taskHints]);
   useEffect(() => {
@@ -11704,7 +11717,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
     setGuideText(savedForm.guideText);
   }, [appId, savedForm.guideMode, savedForm.guideText]);
   useEffect(() => { setVarRows(Object.entries(JSON.parse(savedVarsKey) as Record<string, string>)); }, [appId, savedVarsKey]);
-  useEffect(() => { setStatus(null); setGuideStatus(null); }, [appId]);
+  useEffect(() => { setStatus(null); setGuideStatus(null); setBoardCardStatus(null); }, [appId]);
 
   useEffect(() => {
     if (!props.active || !enabled) return;
@@ -11833,6 +11846,8 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
 
   const guideDirty = guideMode !== savedForm.guideMode || guideText.trim() !== savedForm.guideText.trim()
     || JSON.stringify(varRows) !== JSON.stringify(Object.entries(savedForm.vars ?? {}));
+  const card = resolveBoardCardConfig(boardCard);
+  const boardCardDirty = JSON.stringify(boardCard) !== savedBoardCardKey;
   const chatOptions = chats
     ? [...chats, ...(chatId && !chats.some(chat => chat.chatId === chatId) ? [{ chatId }] : [])]
     : (chatId ? [{ chatId }] : []);
@@ -11919,6 +11934,81 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
             help={tr('botDefaults.stewardTaskBoardCardHelp')}
             onChange={toggleTaskBoardCard}
           />
+          {taskBoardCard ? (
+            <div className="bd-steward-card-settings" data-steward-card-settings>
+              <div className="bd-row"><div className="bd-field">
+                <FieldTitle>{tr('botDefaults.boardCardLayout')}</FieldTitle>
+                <DropdownField dataInput="boardCardLayout" ariaLabel={tr('botDefaults.boardCardLayout')}
+                  value={card.layout} disabled={busy}
+                  options={(['compact', 'table'] as const).map(value => ({ value, label: tr(`botDefaults.boardCardLayout.${value}`) }))}
+                  onChange={layout => setBoardCard(current => ({ ...current, layout }))} />
+              </div></div>
+              {card.layout === 'table' ? (
+                <>
+                  <div className="bd-row"><div className="bd-field">
+                    <FieldTitle help={tr('botDefaults.boardCardColumnsHelp')}>{tr('botDefaults.boardCardColumns')}</FieldTitle>
+                    <div className="bd-steward-mode" role="group" aria-label={tr('botDefaults.boardCardColumns')}>
+                      {BOARD_CARD_COLUMNS.map(column => <label className="bd-inline-check" key={column}>
+                        <input type="checkbox" data-board-card-column={column} checked={card.columns.includes(column)}
+                          disabled={busy || (card.columns.length === 1 && card.columns.includes(column))}
+                          onChange={event => {
+                            const checked = event.currentTarget.checked;
+                            setBoardCard(current => ({ ...current, columns: checked ? [...card.columns, column] : card.columns.filter(value => value !== column) }));
+                          }} />
+                        <span>{tr(`botDefaults.boardCardColumn.${column}`)}</span>
+                      </label>)}
+                    </div>
+                  </div></div>
+                  <div className="bd-row"><div className="bd-field">
+                    <FieldTitle>{tr('botDefaults.boardCardCollapsed')}</FieldTitle>
+                    <div className="bd-steward-mode" role="group" aria-label={tr('botDefaults.boardCardCollapsed')}>
+                      {TASK_BOARD_STATES.map(state => <label className="bd-inline-check" key={state}>
+                        <input type="checkbox" data-board-card-collapse={state} checked={card.collapsedStates.includes(state)} disabled={busy}
+                          onChange={event => {
+                            const checked = event.currentTarget.checked;
+                            setBoardCard(current => ({ ...current, collapsedStates: checked ? [...card.collapsedStates, state] : card.collapsedStates.filter(value => value !== state) }));
+                          }} />
+                        <span>{tr(BOARD_STATE_LABEL_KEYS[state])}</span>
+                      </label>)}
+                    </div>
+                  </div></div>
+                  <div className="bd-row"><div className="bd-field">
+                    <FieldTitle>{tr('botDefaults.boardCardSort')}</FieldTitle>
+                    <DropdownField dataInput="boardCardSort" ariaLabel={tr('botDefaults.boardCardSort')}
+                      value={card.sort} disabled={busy}
+                      options={BOARD_CARD_SORTS.map(value => ({ value, label: tr(`botDefaults.boardCardSort.${value}`) }))}
+                      onChange={sort => setBoardCard(current => ({ ...current, sort }))} />
+                  </div></div>
+                </>
+              ) : null}
+              <div className="bd-row"><div className="bd-field">
+                <FieldTitle>{tr('botDefaults.boardCardThreadJump')}</FieldTitle>
+                <DropdownField dataInput="boardCardThreadJumpMode" ariaLabel={tr('botDefaults.boardCardThreadJump')}
+                  value={card.threadJumpMode} disabled={busy}
+                  options={(['latest', 'top'] as const).map(value => ({ value, label: tr(`botDefaults.boardCardThreadJump.${value}`) }))}
+                  onChange={threadJumpMode => setBoardCard(current => ({ ...current, threadJumpMode }))} />
+              </div></div>
+              <ToggleRow checked={card.showStats} disabled={busy} dataAction="toggle-board-card-stats"
+                title={tr('botDefaults.boardCardStats')} onChange={showStats => setBoardCard(current => ({ ...current, showStats }))} />
+              <ToggleRow checked={card.showAll} disabled={busy} dataAction="toggle-board-card-all"
+                title={tr('botDefaults.boardCardAll')} onChange={showAll => setBoardCard(current => ({ ...current, showAll }))} />
+              {(['headerTip', 'footerTip'] as const).map(key => <div className="bd-row" key={key}>
+                <div className="bd-field">
+                  {key === 'headerTip'
+                    ? <FieldTitle help={tr('botDefaults.boardCardTipHelp', { max: BOARD_CARD_TIP_MAX_LENGTH })}>{tr('botDefaults.boardCard.headerTip')}</FieldTitle>
+                    : <FieldTitle help={tr('botDefaults.boardCardTipHelp', { max: BOARD_CARD_TIP_MAX_LENGTH })}>{tr('botDefaults.boardCard.footerTip')}</FieldTitle>}
+                  <textarea className="bd-steward-card-tip" data-input={`boardCard-${key}`} aria-label={tr(`botDefaults.boardCard.${key}`)}
+                    value={card[key]} rows={2} maxLength={BOARD_CARD_TIP_MAX_LENGTH} disabled={busy}
+                    onChange={event => { const value = event.currentTarget.value; setBoardCard(current => ({ ...current, [key]: value })); }} />
+                </div>
+              </div>)}
+              <div className="actions bd-steward-guide-actions">
+                <button type="button" className="primary" data-action="save-board-card" disabled={busy || !boardCardDirty}
+                  onClick={() => void save({ ...savedForm, boardCard }, setBoardCardStatus)}>{tr('botDefaults.boardCardSave')}</button>
+                <StatusSpan status={boardCardStatus} attr={{ 'data-steward-card-status': '' }} />
+              </div>
+            </div>
+          ) : null}
           <ToggleRow
             checked={autoJoin}
             disabled={busy}

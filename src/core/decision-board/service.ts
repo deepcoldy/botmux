@@ -121,6 +121,7 @@ import {
   parseBoardStepUpdateSpec,
   summarizeBoardSteps,
 } from './model.js';
+import { resolveBoardCardConfig } from './task-board-config.js';
 
 export interface DecisionBoardServiceDeps {
   dataDir: string;
@@ -353,6 +354,7 @@ export class DecisionBoardService {
       this.taskBoardCard = new TaskBoardCard({
         store: () => this.store(), appId: () => this.appId, locale: () => this.deps.locale(),
         steward: () => this.deps.steward(), links: seq => this.itemLinks(seq),
+        timeZone: () => this.deps.timeZone(),
         summaryUrl: () => {
           const origin = this.deps.dashboardOrigin();
           return origin ? `${origin}/${boardSummaryHash({ appId: this.appId, view: 'all' })}` : undefined;
@@ -425,7 +427,10 @@ export class DecisionBoardService {
 
   /** 关联 → 带展示文字和链接；chat 关联里的主群标 `primary: true`（主群按 effectivePrimaryChat 推导）。 */
   renderLinks(links: BoardLink[], primaryChat?: string): Array<BoardLink & { url?: string; text: string; primary?: true }> {
-    const ctx = { brand: this.deps.brand(), dashboardBase: this.deps.dashboardOrigin() };
+    const ctx = {
+      brand: this.deps.brand(), dashboardBase: this.deps.dashboardOrigin(),
+      threadJumpMode: resolveBoardCardConfig(this.deps.steward()?.boardCard).threadJumpMode,
+    };
     const locale = this.deps.locale();
     const primary = effectivePrimaryChat(links, primaryChat);
     return links.map(l => {
