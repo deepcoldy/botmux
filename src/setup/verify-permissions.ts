@@ -115,7 +115,7 @@ export const BOTMUX_REQUIRED_SCOPES: RequiredScope[] = [
  */
 export const CONTACT_USER_ID_LOOKUP_SCOPE: RequiredScope = {
   name: 'contact:user.id:readonly',
-  desc: '通过邮箱/手机号获取用户 ID（allowedUsers/blockedUsers 含邮箱或手机号时必需；缺失会让白名单解析为空、所有消息被拒）',
+  desc: '通过邮箱/手机号获取用户 ID（allowedUsers 含此类条目且缺失时会解析为空、所有消息被拒；blockedUsers 含此类条目时对应否决不生效）',
   critical: true,
 };
 

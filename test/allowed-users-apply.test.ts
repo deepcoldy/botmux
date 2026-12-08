@@ -3,6 +3,7 @@ import {
   applyAllowedUsersResolve,
   shouldSilenceAllowedUsersOwnerDm,
   classifyAllowedUsersTerminalNotice,
+  shouldOfferUserIdLookupGuidance,
 } from '../src/utils/allowed-users-apply.js';
 import type { EntryResolveStatus } from '../src/im/lark/client.js';
 
@@ -241,6 +242,19 @@ describe('applyAllowedUsersResolve', () => {
     // 只有 on_ 条目时这项权限无关；纯瞬时故障也不该把人引向权限。
     expect(failedLookup(['on_owner'], true).notice).not.toContain(USER_ID_LOOKUP);
     expect(failedLookup(['owner@example.com'], false).notice).not.toContain(USER_ID_LOOKUP);
+  });
+});
+
+describe('shouldOfferUserIdLookupGuidance — terminal diagnostic routing', () => {
+  it.each([
+    { entries: ['owner@example.com'], permanent: true, expected: true },
+    { entries: ['+86 130-1111-2222'], permanent: true, expected: true },
+    { entries: ['on_owner'], permanent: true, expected: false },
+    { entries: ['ou_owner'], permanent: true, expected: false },
+    { entries: ['owner@example.com'], permanent: false, expected: false },
+    { entries: [''], permanent: true, expected: false },
+  ])('entries=$entries permanent=$permanent → $expected', ({ entries, permanent, expected }) => {
+    expect(shouldOfferUserIdLookupGuidance(entries, permanent)).toBe(expected);
   });
 });
 
