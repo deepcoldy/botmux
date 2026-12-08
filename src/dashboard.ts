@@ -401,7 +401,7 @@ import {
   normalizeQuotaFallbackBotConfig,
   type QuotaFallbackBotConfig,
 } from './services/quota-fallback.js';
-import { addChatToFeedGroup, createFeedGroup, FEED_GROUP_SCOPES, FeedGroupApiError, listFeedGroups } from './dashboard/feed-groups.js';
+import { addChatToFeedGroup, createFeedGroup, FEED_GROUP_SCOPES, FeedGroupApiError, isFeedGroupUserAuthError, listFeedGroups } from './dashboard/feed-groups.js';
 import { generateAuthUrl, handleCallbackUrl, handleCallbackUrlDetailed, isCallbackUrl, callbackOrigin } from './utils/user-token.js';
 import { answerOAuthLoopbackCallback, dashboardOAuthCallbackBody } from './utils/oauth-loopback-page.js';
 import { findEntryIndex, readRawConfig, requireConfigPath, rmwBotEntry, writeRawConfigAtomic } from './services/config-store.js';
@@ -9374,7 +9374,11 @@ const server = createServer(async (req, res) => {
           const groups = await listFeedGroups(withFeedGroupOwner(bot));
           return jsonRes(res, 200, { ok: true, larkAppId: bot.larkAppId, groups });
         } catch (error) {
-          if (error instanceof FeedGroupApiError && error.code === 'user_login_required') {
+          // 本地无 token（user_login_required）或上游拒绝已保存的 owner token
+          // （feishu_99991672 等高置信授权码，token 被吊销/缺 scope）都归一为
+          // 「需要重新做飞书标签授权」。否则前端只剩「重试」，用户拿失效 token
+          // 反复重试也无法恢复——这是新错误分类收窄按钮条件后必须补上的服务端归一。
+          if (isFeedGroupUserAuthError(error)) {
             loginRequired = true;
             continue;
           }
@@ -9384,6 +9388,9 @@ const server = createServer(async (req, res) => {
           }
         }
       }
+      // 这个 401 是「飞书标签用户授权」缺失，Dashboard 登录本身有效；打 scope
+      // 让 SPA 全局 fetch 包装不要弹 Dashboard 登录失效遮罩（见 fetch-auth-guard）。
+      if (loginRequired) res.setHeader('x-botmux-auth-scope', 'feishu-user');
       return jsonRes(res, loginRequired ? 401 : 503, {
         ok: false,
         error: loginRequired ? 'user_login_required' : 'feed_group_api_unavailable',

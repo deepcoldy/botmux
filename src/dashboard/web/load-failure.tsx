@@ -5,7 +5,8 @@ import { t } from './ui.js';
  * Dashboard 前端「读取接口失败」的统一分类，让对话框把失败如实画成失败，而不是
  * 画成「空列表」或交给与原因无关的补救按钮：
  *
- * - `network`：请求根本没发出去 / 没回来（断网、Dashboard 地址变了、服务停了）。
+ * - `network`：请求根本没发出去 / 没回来，或响应体下载途中断流（断网、Dashboard
+ *   地址变了、服务停了、连接中途断开）。
  * - `dashboard-auth`：Dashboard 自己的登录层拒绝了请求。未登录 / 登录过期时鉴权层回的是
  *   HTML「Token expired」页（没有 JSON 错误码），部分处理器回 `unauthorized` /
  *   `authentication_required`。补救是重新登录 Dashboard，不是业务授权。
@@ -40,8 +41,26 @@ export function classifyHttpFailure(status: number, body: unknown): LoadFailure 
 }
 
 /**
- * GET 一个 JSON 接口，**不抛错**：网络失败、非 2xx、`ok:false`、2xx 却不是 JSON 都以
- * `{ ok: false, failure }` 返回，由调用方决定怎么展示。
+ * 读取 JSON 响应体，区分两种 `response.json()` 拒绝：
+ * - `SyntaxError`：响应体完整但不是 JSON（如鉴权层的 HTML 页）→ 返回
+ *   `{ body: undefined }`，交给调用方按 HTTP 状态或 `invalid_response` 分类；
+ * - 其它异常（典型是 body 流在下载途中断开，如 undici 的 `TypeError: terminated`）：
+ *   连接在响应体传输中死掉，属于网络失败 → 返回 `{ streamFailure: true }`。
+ * 不能用一个 `.catch(() => undefined)` 把两者合并，否则流中断会被误报成
+ * 「服务返回非法响应」，引导用户去查一个不存在的格式问题。
+ */
+async function readJsonBody(response: Response): Promise<{ body: unknown } | { streamFailure: true }> {
+  try {
+    return { body: await response.json() };
+  } catch (error) {
+    if (error instanceof SyntaxError) return { body: undefined };
+    return { streamFailure: true };
+  }
+}
+
+/**
+ * GET 一个 JSON 接口，**不抛错**：网络失败、非 2xx、`ok:false`、2xx 却不是 JSON
+ * 都以 `{ ok: false, failure }` 返回，由调用方决定怎么展示。
  */
 export async function loadJson<T = any>(url: string): Promise<LoadResult<T>> {
   let response: Response;
@@ -50,7 +69,9 @@ export async function loadJson<T = any>(url: string): Promise<LoadResult<T>> {
   } catch {
     return { ok: false, failure: { kind: 'network' } };
   }
-  const body: unknown = await response.json().catch(() => undefined);
+  const read = await readJsonBody(response);
+  if ('streamFailure' in read) return { ok: false, failure: { kind: 'network' } };
+  const body: unknown = read.body;
   if (!response.ok) return { ok: false, failure: classifyHttpFailure(response.status, body) };
   if (!body || typeof body !== 'object') {
     return { ok: false, failure: { kind: 'http', status: response.status, code: 'invalid_response' } };

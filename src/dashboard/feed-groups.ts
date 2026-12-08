@@ -21,6 +21,37 @@ export class FeedGroupApiError extends Error {
   }
 }
 
+/**
+ * 飞书标签（feed group）owner 用户授权类业务码：owner 的 user token 被吊销/
+ * 过期，或该 token 缺少标签 scope 时，飞书在 HTTP 200 信封里返回这些码
+ * （`userApi` 会把它们包成 `FeedGroupApiError('feishu_<code>', 200)`）。
+ * 码表与 `src/services/feed-group-tagger.ts` 的 AUTH_ERROR_CODES 同源——
+ * 同一业务域里那张表用于标签自愈时区分「授权失败」与「标签不存在」。
+ * 只放高置信度授权码；99991663 这类语境敏感码（应用凭据无效/限流）不放，
+ * 避免把应用级或瞬时问题误导向「用户重新授权飞书标签」。
+ */
+export const FEED_GROUP_USER_AUTH_CODES: readonly number[] = [99991672, 99991679, 20027, 20005];
+
+/**
+ * 一个 feed-groups 错误码是否表示「需要 owner 重新做飞书标签用户授权」。
+ * 覆盖两种形态：本地无 token 的 `user_login_required`，以及上游信封码
+ * `feishu_<数字>` 命中高置信授权码集合。
+ */
+export function isFeedGroupUserAuthCode(code: unknown): boolean {
+  if (code === 'user_login_required') return true;
+  if (typeof code === 'number') return FEED_GROUP_USER_AUTH_CODES.includes(code);
+  if (typeof code === 'string') {
+    const match = /^feishu_(\d+)$/.exec(code);
+    return !!match && FEED_GROUP_USER_AUTH_CODES.includes(Number(match[1]));
+  }
+  return false;
+}
+
+/** 一个抛出值是否为「需要重新授权飞书标签」的 FeedGroupApiError。 */
+export function isFeedGroupUserAuthError(error: unknown): error is FeedGroupApiError {
+  return error instanceof FeedGroupApiError && isFeedGroupUserAuthCode(error.code);
+}
+
 type ApiEnvelope = {
   code?: number;
   msg?: string;

@@ -7,7 +7,7 @@ vi.mock('../src/utils/user-token.js', () => ({
 }));
 
 import { resolveOwnerUserToken } from '../src/utils/user-token.js';
-import { addChatToFeedGroup, createFeedGroup, FeedGroupApiError, listFeedGroups } from '../src/dashboard/feed-groups.js';
+import { addChatToFeedGroup, createFeedGroup, FeedGroupApiError, isFeedGroupUserAuthCode, isFeedGroupUserAuthError, listFeedGroups } from '../src/dashboard/feed-groups.js';
 
 const bot = { larkAppId: 'cli_test', larkAppSecret: 'secret', brand: 'feishu' as const };
 
@@ -59,5 +59,40 @@ describe('dashboard native Feishu feed groups', () => {
       code: 'feed_group_add_failed',
       message: 'feed_id is invalid',
     });
+  });
+
+  it('maps a revoked owner token envelope (99991672 over HTTP 200) to feishu_99991672', async () => {
+    // R2 P2-1 链路起点：飞书对被吊销的 user token 回 HTTP 200 + 业务码，
+    // userApi 必须把它包成带 feishu_ 前缀和原始 status 的 FeedGroupApiError。
+    const fetcher = vi.fn().mockResolvedValue(response(
+      { code: 99991672, msg: 'user access token rejected' },
+      200,
+    ));
+    await expect(listFeedGroups(bot, fetcher)).rejects.toMatchObject<Partial<FeedGroupApiError>>({
+      code: 'feishu_99991672',
+      status: 200,
+      message: 'user access token rejected',
+    });
+  });
+
+  it('recognizes only high-confidence Feishu label user-auth codes', () => {
+    expect(isFeedGroupUserAuthCode('user_login_required')).toBe(true);
+    expect(isFeedGroupUserAuthCode('feishu_99991672')).toBe(true);
+    expect(isFeedGroupUserAuthCode('feishu_99991679')).toBe(true);
+    expect(isFeedGroupUserAuthCode('feishu_20027')).toBe(true);
+    expect(isFeedGroupUserAuthCode('feishu_20005')).toBe(true);
+    expect(isFeedGroupUserAuthCode(99991672)).toBe(true);
+    // 语境敏感/限流/应用凭据码与普通业务失败不得被误导向重新授权
+    expect(isFeedGroupUserAuthCode('feishu_99991663')).toBe(false);
+    expect(isFeedGroupUserAuthCode('feishu_99991400')).toBe(false);
+    expect(isFeedGroupUserAuthCode('feed_group_api_unavailable')).toBe(false);
+    expect(isFeedGroupUserAuthCode('feed_group_list_failed')).toBe(false);
+    expect(isFeedGroupUserAuthCode(undefined)).toBe(false);
+    expect(isFeedGroupUserAuthCode(null)).toBe(false);
+
+    expect(isFeedGroupUserAuthError(new FeedGroupApiError('rejected', 'feishu_99991672', 200))).toBe(true);
+    expect(isFeedGroupUserAuthError(new FeedGroupApiError('no token', 'user_login_required', 401))).toBe(true);
+    expect(isFeedGroupUserAuthError(new FeedGroupApiError('boom', 'feed_group_list_failed', 502))).toBe(false);
+    expect(isFeedGroupUserAuthError(new Error('network'))).toBe(false);
   });
 });

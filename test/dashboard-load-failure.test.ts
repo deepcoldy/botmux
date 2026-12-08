@@ -92,6 +92,44 @@ describe('loadJson — 失败分类', () => {
       ok: false, failure: { kind: 'http', status: 200, code: 'invalid_response' },
     });
   });
+
+  it('2xx 响应体下载中途断流（真实 ReadableStream error）→ network，不是 invalid_response', async () => {
+    // R2 P2 回归：连接在 body 传输途中断开时 response.json() 以 TypeError 拒绝，
+    // 旧实现 .catch(() => undefined) 把它和 JSON 语法错误合并，误报 invalid_response。
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"ok":true,"bots":['));
+        controller.error(new TypeError('terminated'));
+      },
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })));
+    await expect(loadJson('/api/x')).resolves.toEqual({ ok: false, failure: { kind: 'network' } });
+  });
+
+  it('2xx 完整响应但内容不是 JSON（真实 Response，SyntaxError 路径）→ http/invalid_response', async () => {
+    // 正对照：同样是 response.json() 拒绝，完整 HTML 体的 JSON 解析失败必须仍归
+    // invalid_response，证明上面的 network 判定针对的是流中断而非所有解析失败。
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('<h1>Token expired</h1>', {
+      status: 200,
+      headers: { 'content-type': 'text/html; charset=utf-8' },
+    })));
+    await expect(loadJson('/api/x')).resolves.toEqual({
+      ok: false, failure: { kind: 'http', status: 200, code: 'invalid_response' },
+    });
+  });
+
+  it('401 HTML 页（真实 Response）仍归 dashboard-auth', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('<h1>Token expired</h1>', {
+      status: 401,
+      headers: { 'content-type': 'text/html; charset=utf-8' },
+    })));
+    await expect(loadJson('/api/x')).resolves.toEqual({
+      ok: false, failure: { kind: 'dashboard-auth' },
+    });
+  });
 });
 
 describe('fetchPickerBots — 失败不能折叠成空列表', () => {

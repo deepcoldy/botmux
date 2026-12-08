@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { once } from 'node:events';
@@ -101,6 +101,16 @@ beforeAll(async () => {
     globalThis.fetch = async (input, init) => {
       const url = new URL(typeof input === 'string' ? input : input.url ?? String(input));
       if (url.hostname === 'open.feishu.cn' && url.pathname === '/open-apis/im/v1/groups') {
+        // 测试可在隔离 HOME 的 .botmux 下写 feishu-mock-mode=stale-user-auth，
+        // 让所有标签读取返回「owner token 被吊销」的高置信授权码（HTTP 200 信封）。
+        try {
+          const fs = await import('node:fs');
+          const path = await import('node:path');
+          const mode = fs.readFileSync(path.join(process.env.HOME ?? '', '.botmux', 'feishu-mock-mode'), 'utf8').trim();
+          if (mode === 'stale-user-auth') {
+            return new Response(JSON.stringify({ code: 99991672, msg: 'user access token rejected' }), { status: 200 });
+          }
+        } catch { /* 无标记文件时走默认夹具 */ }
         const auth = new Headers(init?.headers).get('authorization');
         const name = {
           'Bearer first': 'first-owner-label', 'Bearer second': 'second-owner-label',
@@ -202,6 +212,23 @@ describe('Dashboard feed groups with per-person OAuth tokens', () => {
     const state = new URL(body.authUrl).searchParams.get('state')!;
     const pending = JSON.parse(readFileSync(join(dataDir, 'oauth-pending', `${state}.json`), 'utf8'));
     expect({ appId: pending.appId, openId: pending.openId }).toEqual({ appId: fixture.appId, openId: fixture.owner });
+  });
+
+  it('normalizes a revoked owner Feishu token (99991672) to the user_login_required 401 with feishu-user scope', async () => {
+    // R2 P2-1 端到端：所有 bot 的 owner token 都被上游以 99991672 拒绝时，
+    // 路由必须把这类高置信授权失败归一为前端已懂的 user_login_required 契约，
+    // 并打 feishu-user scope 让全局 fetch 包装豁免 Dashboard 登录遮罩。
+    const marker = join(botmuxDir, 'feishu-mock-mode');
+    writeFileSync(marker, 'stale-user-auth');
+    try {
+      const response = await request('/api/feed-groups');
+      const body = await response.json();
+      expect(response.status).toBe(401);
+      expect(response.headers.get('x-botmux-auth-scope')).toBe('feishu-user');
+      expect(body).toMatchObject({ ok: false, error: 'user_login_required' });
+    } finally {
+      rmSync(marker, { force: true });
+    }
   });
 
   it.each(['/api/feed-groups', '/api/feed-groups/auth-url'])('rejects %s without a descriptor or configured owner', async path => {
