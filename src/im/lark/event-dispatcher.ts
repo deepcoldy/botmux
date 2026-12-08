@@ -8006,12 +8006,8 @@ export function createLarkEventDispatcherRuntime(
       // A root lease makes this bot a mentionless participant for arbitration,
       // not just at the final @ gate. The final gate below re-checks ownership,
       // anchor equality and expiry before admitting the turn.
-      const topicLeaseRootForAlias = routing.scope === 'thread'
-        && typeof message.root_id === 'string'
-        && message.root_id.length > 0
-        && !!message.thread_id
-        && chatType === 'group'
-        ? message.root_id
+      const topicLeaseRootForAlias = routing.scope === 'thread' && chatType === 'group'
+        ? larkThreadReply(message)?.rootMessageId
         : undefined;
       const ownsTopicLeaseRootForAlias = !!topicLeaseRootForAlias
         && (handlers.isSessionOwner?.(topicLeaseRootForAlias, larkAppId) ?? false);
@@ -8049,6 +8045,7 @@ export function createLarkEventDispatcherRuntime(
       const canAnswerGroupUnmentioned = mentionModeForAlias !== 'always'
         || getBot(larkAppId).config.chatManagerEnabled === true
         || topicLeaseForAlias;
+      const unmentionedThreadReply = larkThreadReply(message);
       if (isAllowed
           && sender?.sender_type === 'user'
           && !!senderOpenId
@@ -8058,10 +8055,9 @@ export function createLarkEventDispatcherRuntime(
           && !substituteTrigger
           && canAnswerGroupUnmentioned
           && routing.scope === 'thread'
-          && message.root_id
-          && message.thread_id
+          && unmentionedThreadReply
           && chatType === 'group') {
-        const rootId: string = message.root_id;
+        const rootId: string = unmentionedThreadReply.rootMessageId;
         const priorClaim = readTopicLeaseMessageClaim(messageId);
         if (priorClaim === 'claimed') return;
         if (priorClaim === 'unknown') {
