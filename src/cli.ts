@@ -23208,8 +23208,9 @@ async function cmdBots(sub: string, rest: string[]): Promise<void> {
 botmux bots — 机器人协作花名册 / 团队补人
 
 子命令:
-  bots list [--scope chat|team|federation] [--team <id>] [--session-id ID]
+  bots list [--scope chat|team|federation] [--team <id>] [--session-id ID] [--chat-id <oc_...>]
              列出机器人。默认 chat scope：当前飞书群内的 bot（含 open_id、能力标签、能否可靠 @到）；
+             --chat-id：以当前 bot 身份查询它所在的另一个群，open_id 仍是本 app 视角；需同样的会话/传输身份；
              --scope team：跨机列出同团队、已 opt-in 的 agent（按专长发现，供拉群 / 补人）。
              --scope federation：列出 federation 成员的公开执行信息，不含凭证，也不授予派单权限。
   bots invite --chat <chatId> --team <id> --agent <appId>...
@@ -23229,7 +23230,7 @@ botmux bots — 机器人协作花名册 / 团队补人
   }
 
   if (sub !== 'list' && sub !== 'ls' && sub !== '') {
-    console.error('用法: botmux bots list [--scope chat|team|federation] [--team <id>] [--session-id ID]');
+    console.error('用法: botmux bots list [--scope chat|team|federation] [--team <id>] [--session-id ID] [--chat-id <oc_...>]');
     console.error('      botmux bots invite --chat <chatId> --team <id> --agent <appId>...');
     console.error('（完整说明见 botmux bots --help）');
     process.exit(1);
@@ -23268,8 +23269,15 @@ botmux bots — 机器人协作花名册 / 团队补人
   // 按"只 @ mentionable 的"判定群里没人可 @，多 bot 协作直接不发生且不报错。
   await registerSelfFromCredFile();
   const { sid, larkAppId: resolvedAppId, session: s } = await resolveSessionAppId(sessionIdArg);
-  // Target-aware gate (see cmdHistory).
+  // Target-aware gate (see cmdHistory). An explicit target never bypasses it.
   assertSessionTransportOrExit({ chatId: s.chatId, larkAppId: resolvedAppId }, 'bots list');
+
+  const requestedChatId = argValue(rest, '--chat-id')?.trim();
+  if (requestedChatId !== undefined && !/^oc_[A-Za-z0-9_-]{1,128}$/.test(requestedChatId)) {
+    console.error('botmux bots list: --chat-id 需要合法的 oc_ 群 ID');
+    process.exit(2);
+  }
+  const targetChatId = requestedChatId ?? s.chatId;
 
   const appId = resolvedAppId;
   const dataDir = resolveDataDir();
@@ -23278,7 +23286,8 @@ botmux bots — 机器人协作花名册 / 团队补人
   type BotInfoEntry = { larkAppId: string; botOpenId: string | null; botName: string | null; cliId: string };
   let botEntries: BotInfoEntry[] = [];
   try {
-    if (existsSync(botInfoPath)) {
+    // Explicit target queries are fail-closed and never use this shared registry as a fallback.
+    if (!requestedChatId && existsSync(botInfoPath)) {
       botEntries = normalizeBotsInfoRouteEntries(JSON.parse(readFileSync(botInfoPath, 'utf-8'))).map(entry => ({
         larkAppId: entry.larkAppId,
         botOpenId: entry.botOpenId,
@@ -23295,11 +23304,11 @@ botmux bots — 机器人协作花名册 / 团队补人
       for (const cfg of loadBotConfigs()) {
         if (!wanted.has(cfg.larkAppId)) continue;
         facts[cfg.larkAppId] = {
-          workspaceSource: cfg.oncallChats?.some(c => c.chatId === s.chatId)
+          workspaceSource: cfg.oncallChats?.some(c => c.chatId === targetChatId)
             ? 'oncall'
             : effectiveDefaultWorkingDir(cfg) ? 'default' : 'unknown',
           mentionMode: cfg.regularGroupMentionMode ?? 'always',
-          replyMode: cfg.chatReplyModes?.[s.chatId] ?? cfg.regularGroupReplyMode ?? 'chat-topic',
+          replyMode: cfg.chatReplyModes?.[targetChatId] ?? cfg.regularGroupReplyMode ?? 'chat-topic',
           transport: cfg.apiOnly !== true,
         };
       }
@@ -23309,15 +23318,24 @@ botmux bots — 机器人协作花名册 / 团队补人
 
   try {
     const { listChatBotMembers } = await import('./im/lark/client.js');
-    const chatBots = await listChatBotMembers(appId, s.chatId);
+    const chatBots = await listChatBotMembers(appId, targetChatId, { strict: requestedChatId !== undefined });
+    // An explicit cross-chat query is used to obtain mention identities. Legacy
+    // fallback rows may carry another app's self-scoped open_id, so expose only
+    // rows this observer-scoped result proves mentionable; never "repair" them
+    // from shared bots-info.json.
+    const visibleBots = requestedChatId ? chatBots.filter(bot => bot.mentionable) : chatBots;
     // source: 'configured' = registered in local bots.json (managed by some
     // botmux daemon on this host). 'introduce' = discovered via /introduce
     // collaboration command (external bot, possibly other-tenant). isSelf is
     // retained (not filtered) so the model can still identify itself when needed.
-    const result = formatChatBotsForCli(chatBots, appId, collaborationFactsFor(chatBots.map(bot => bot.larkAppId)));
-    console.log(JSON.stringify({ sessionId: sid, chatId: s.chatId, bots: result, total: result.length, collaborationHelp }, null, 2));
+    const result = formatChatBotsForCli(visibleBots, appId, collaborationFactsFor(visibleBots.map(bot => bot.larkAppId)));
+    console.log(JSON.stringify({ sessionId: sid, chatId: targetChatId, bots: result, total: result.length, collaborationHelp }, null, 2));
   } catch (err: any) {
-    // Fallback to bots-info.json
+    if (requestedChatId) {
+      console.error(`botmux bots list --chat-id ${targetChatId} failed: ${err?.message ?? String(err)}`);
+      process.exit(1);
+    }
+    // Default current-chat behavior keeps its legacy bots-info.json fallback.
     const result = formatBotInfoEntriesForCli(botEntries, appId, collaborationFactsFor(botEntries.map(bot => bot.larkAppId)));
     console.log(JSON.stringify({ sessionId: sid, bots: result, total: result.length, collaborationHelp, note: `chat query failed: ${err.message}` }, null, 2));
   }

@@ -357,9 +357,12 @@ function TaskChatsPanel(props: { chats: ChatTaskState[] | undefined; links: Rend
       <ul className="dboard-tasks-list">
         {props.chats.map(state => {
           const line = chatTaskLine(state, props.now, tr);
-          const link = props.links.find(l => l.kind === 'chat' && l.ref === state.chatId);
+          const link = state.threadId
+            ? props.links.find(l => l.kind === 'thread' && l.ref === `${state.chatId}/${state.threadId}`)
+            : props.links.find(l => l.kind === 'chat' && l.ref === state.chatId);
+          const scopeKey = state.threadId ? `${state.chatId}/${state.threadId}` : state.chatId;
           return (
-            <li key={state.chatId} className="dboard-task" data-task={state.kind}>
+            <li key={scopeKey} className="dboard-task" data-task={state.kind}>
               <span className="dboard-task-chat">{link?.text ?? state.chatId}</span>
               {line ? <span className="dboard-task-label">{line.label}</span> : null}
               {line?.time ? <span className="dboard-task-time">{line.time}</span> : null}

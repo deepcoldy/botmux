@@ -37,7 +37,8 @@ import { buildSessionChatContext, handleSessionChatTool, SESSION_CHAT_TOOLS_ROUT
 import { sessionChatAuthority } from './core/session-chat-authority.js';
 import { createBotAdminUnionsPublisher, readBotAdminUnions } from './services/bot-admin-unions-store.js';
 import { DecisionBoardService } from './core/decision-board/service.js';
-import { peerSessions, type ChatSessionRef, type ChatTaskReaderDeps } from './core/decision-board/chat-task-reader.js';
+import { resolveStewardChat } from './core/decision-board/steward-chat.js';
+import { chatSessionRefFromSession, peerSessions, type ChatSessionRef, type ChatTaskReaderDeps } from './core/decision-board/chat-task-reader.js';
 import { stewardTaskBoardCardOn, stewardTaskHintsOn } from './core/decision-board/model.js';
 import { composeRowFromActive, composeRowFromPersistedActive } from './core/dashboard-rows.js';
 import { onSessionTaskEvent } from './core/session-task-events.js';
@@ -32074,6 +32075,9 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
       }
       session.larkAppId = larkAppId;
       session.ownerOpenId = senderOpenId;
+      // 与普通建会话路径一致补上遗留 creator 字段：预建命令（首条 /status 等）
+      // 也会成为真实会话，缺 creatorOpenId 会让依赖双字段核验的管家私聊解析漏判。
+      session.creatorOpenId = senderOpenId;
       session.ownerUnionId = senderUnionId;
       session.lastCallerOpenId = senderOpenId;
       session.lastMessageAt = new Date(now).toISOString();
@@ -42773,8 +42777,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         if (!s.chatId || !wanted.has(s.chatId)) return;
         const list = out.get(s.chatId) ?? [];
         out.set(s.chatId, list);
-        const closedAt = s.closedAt ? Date.parse(s.closedAt) : NaN;
-        list.push({ sessionId: s.sessionId, larkAppId: appId, status: s.status, ...(Number.isFinite(closedAt) ? { closedAt } : {}) });
+        list.push(chatSessionRefFromSession(s, appId));
       };
       for (const s of sessionStore.listSessionsStrict()) add(s, cfg.larkAppId);
       const now = Date.now();
@@ -42808,7 +42811,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   const decisionBoard = new DecisionBoardService({
     dataDir: config.session.dataDir,
     larkAppId: () => cfg.larkAppId,
-    steward: () => getBot(cfg.larkAppId).config.steward,
+    steward: () => resolveStewardChat(cfg.larkAppId, getBot(cfg.larkAppId).config.steward),
     locale: () => localeForBot(cfg.larkAppId),
     brand: () => getBotBrand(cfg.larkAppId),
     dashboardOrigin: () => resolveDashboardOrigin(),
@@ -42909,7 +42912,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // （本 bot 直接调用，其他 bot 走本机 IPC）。管家端防抖、重新核对、去重。
   onSessionTaskEvent(({ chatId, sessionId }) => {
     try {
-      const steward = getBot(cfg.larkAppId).config.steward;
+      const steward = resolveStewardChat(cfg.larkAppId, getBot(cfg.larkAppId).config.steward);
       if (stewardTaskBoardCardOn(steward) && steward.chatId === chatId) {
         const ds = findActiveBySessionId(sessionId);
         void decisionBoard.taskBoardCard?.bottom({
@@ -42924,7 +42927,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     let bots: readonly BotConfig[];
     try { bots = loadBotConfigsCached(); } catch { return; }
     for (const bot of bots) {
-      if (!stewardTaskHintsOn(bot.steward) || bot.steward.chatId === chatId) continue;
+      const steward = resolveStewardChat(bot.larkAppId, bot.steward);
+      // A daemon registers only its own bot, so a peer's owner may not be
+      // resolvable here. Forward this existing event to that peer and let its
+      // noteTaskEvent() resolve and validate the peer's own steward session.
+      const peerNeedsResolution = bot.larkAppId !== cfg.larkAppId && steward?.enabled === true
+        && !steward.chatId && steward.taskBoardCard === true && steward.taskHints === true;
+      if ((!stewardTaskHintsOn(steward) && !peerNeedsResolution) || steward?.chatId === chatId) continue;
       if (bot.larkAppId === cfg.larkAppId) {
         decisionBoard.noteTaskEvent(chatId);
         continue;

@@ -62,6 +62,7 @@ import {
 import { TaskRoutingStore } from '../services/task-routing-store.js';
 import { parseOwnerBoardStates } from './decision-board/owner-api.js';
 import { BOARD_STATES } from './decision-board/model.js';
+import { resolveStewardChat } from './decision-board/steward-chat.js';
 import {
   BOARD_HTML_CSP,
   BOARD_UPLOAD_HEADERS,
@@ -7431,7 +7432,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/task-routing', async (req, res, param
         chatType: ds.chatType,
         scope: ds.scope,
         session: ds.session,
-        steward: botCfg.steward,
+        steward: resolveStewardChat(ds.larkAppId, botCfg.steward),
         transportDisabled: sessionTransportDisabled(ds),
         turnId: ds.managedTurnOrigin?.turnId,
         liveTrustedCaller: ds.managedTurnOrigin?.trustedCaller ?? undefined,
