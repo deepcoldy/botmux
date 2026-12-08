@@ -76,12 +76,11 @@ export { larkGet, type LarkRequestOptions };
 /** One descending page contains the exact latest native topic position. */
 export async function getLatestThreadPosition(larkAppId: string, threadId: string, options?: LarkRequestOptions): Promise<number | undefined> {
   if (!/^omt_[\w-]+$/.test(threadId)) return undefined;
-  try {
-    const res = await larkGet(getBotClient(larkAppId), '/open-apis/im/v1/messages', {
-      container_id_type: 'thread', container_id: threadId, sort_type: 'ByCreateTimeDesc', page_size: 1,
-    }, options);
-    return res?.code === 0 ? parseThreadMessagePosition(res.data?.items?.[0]?.thread_message_position) : undefined;
-  } catch { return undefined; }
+  const res = await larkGet(getBotClient(larkAppId), '/open-apis/im/v1/messages', {
+    container_id_type: 'thread', container_id: threadId, sort_type: 'ByCreateTimeDesc', page_size: 1,
+  }, options);
+  if (res?.code !== 0) throw larkApiError('get latest thread position', res);
+  return parseThreadMessagePosition(res.data?.items?.[0]?.thread_message_position);
 }
 
 // Cached lightweight Lark clients for all configured bots (for isInChat checks).

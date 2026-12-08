@@ -11766,6 +11766,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
       saved: tr('botDefaults.stewardSaved'),
       errorText: res => stewardErrorText(res.body?.error ?? res.status, tr),
       onSaved: body => {
+        if (setSlot === setBoardCardStatus) setBoardCard(body.steward?.boardCard ?? {});
         props.patchBot(appId, { steward: body.steward ?? null });
         // 侧边栏的「决策看板」按有没有管家决定显示与否。
         window.dispatchEvent(new Event(DECISION_BOARD_CHANGED_EVENT));
@@ -11977,7 +11978,11 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
                           disabled={busy || (card.columns.length === 1 && card.columns.includes(column))}
                           onChange={event => {
                             const checked = event.currentTarget.checked;
-                            setBoardCard(current => ({ ...current, columns: checked ? [...card.columns, column] : card.columns.filter(value => value !== column) }));
+                            setBoardCard(current => {
+                              const selected = resolveBoardCardConfig(current).columns;
+                              const columns = BOARD_CARD_COLUMNS.filter(value => value === column ? checked : selected.includes(value));
+                              return columns.length ? { ...current, columns } : current;
+                            });
                           }} />
                         <span>{tr(`botDefaults.boardCardColumn.${column}`)}</span>
                       </label>)}
@@ -11990,7 +11995,10 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
                         <input type="checkbox" data-board-card-collapse={state} checked={card.collapsedStates.includes(state)} disabled={busy}
                           onChange={event => {
                             const checked = event.currentTarget.checked;
-                            setBoardCard(current => ({ ...current, collapsedStates: checked ? [...card.collapsedStates, state] : card.collapsedStates.filter(value => value !== state) }));
+                            setBoardCard(current => {
+                              const selected = resolveBoardCardConfig(current).collapsedStates;
+                              return { ...current, collapsedStates: TASK_BOARD_STATES.filter(value => value === state ? checked : selected.includes(value)) };
+                            });
                           }} />
                         <span>{tr(BOARD_STATE_LABEL_KEYS[state])}</span>
                       </label>)}
@@ -12030,7 +12038,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
                 <button type="button" className="primary" data-action="save-board-card" disabled={busy || !boardCardDirty}
                   onClick={() => void save({ ...savedForm, boardCard }, setBoardCardStatus)}>{tr('botDefaults.boardCardSave')}</button>
                 <button type="button" data-action="reset-board-card" disabled={busy || (!savedForm.boardCard && !boardCardDirty)}
-                  onClick={() => { void save({ ...savedForm, boardCard: undefined }, setBoardCardStatus).then(saved => { if (saved) setBoardCard({}); }); }}>{tr('botDefaults.boardCardReset')}</button>
+                  onClick={() => { void save({ ...savedForm, boardCard: undefined }, setBoardCardStatus); }}>{tr('botDefaults.boardCardReset')}</button>
                 <StatusSpan status={boardCardStatus} attr={{ 'data-steward-card-status': '' }} />
               </div>
             </div> : null}

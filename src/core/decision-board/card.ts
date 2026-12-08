@@ -386,34 +386,52 @@ function compactTaskBoardCard(input: TaskBoardCardInput): Record<string, unknown
     : (en ? '📋 Board disabled' : '📋 看板已停用'))]);
   const active = input.items.filter(({ item }) => item.state !== 'done' && item.state !== 'closed')
     .sort((a, b) => a.item.createdAt - b.item.createdAt);
-  if (!active.length) return shell([line(en ? '📋 No unfinished tasks' : '📋 没有未完成的任务')]);
-  const all = input.summaryUrl && input.boardCard?.showAll !== false ? ` · [${en ? 'All' : '全部'}](${input.summaryUrl})` : '';
-  const elements: unknown[] = [line(`📋 ${en ? `Unfinished ${active.length}` : `未完成 ${active.length}`}${all}`)];
-  const positions = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣', '6️⃣', '7️⃣', '8️⃣'];
-  for (const [index, { item, links }] of active.slice(0, 8).entries()) {
-    const thread = links.find(link => link.kind === 'thread');
-    const [chatId, threadId] = thread?.ref.split('/') ?? [];
-    const title = md(oneLine(item.title));
-    const latest = input.boardCard?.threadJumpMode === 'latest';
-    const displayTitle = chatId && threadId ? `[${title}](${threadAppLink(chatId, threadId, input.brand, input.boardCard?.threadJumpMode, latest ? input.threadPosition?.(threadId) : undefined)})` : title;
-    const titleCell = taskLine(`${positions[index]} ${displayTitle} · ${taskDuration(item.createdAt, input.now, input.locale)}`);
-    if (latest && chatId && threadId) taskThreadRefs.set(titleCell, [threadId]);
-    elements.push({
-      tag: 'column_set', flex_mode: 'none',
-      columns: [
-        { tag: 'column', width: 'weighted', weight: 1, elements: [titleCell] },
-        { tag: 'column', width: 'auto', elements: [taskDoneButton(input, item)] },
-      ],
-    });
+  const config = resolveBoardCardConfig(input.boardCard);
+  const customEmpty = !active.length && (config.headerTip || config.showStats || config.footerTip);
+  const render = (rowLimit: number, bounded = false): Record<string, unknown> => {
+    const summaryUrl = bounded ? taskUrl(input.summaryUrl) : input.summaryUrl;
+    const all = config.showAll && summaryUrl ? ` · [${en ? 'All' : '全部'}](${summaryUrl})` : '';
+    const elements: unknown[] = [line(active.length || customEmpty ? `📋 ${en ? `Unfinished ${active.length}` : `未完成 ${active.length}`}${all}`
+      : (en ? '📋 No unfinished tasks' : '📋 没有未完成的任务'))];
+    if (config.headerTip) elements.push(line(escapeNoticeMarkdown(clip(config.headerTip, BOARD_CARD_TIP_MAX_LENGTH))));
+    if (config.showStats) elements.push(line(taskStats(active, input.locale)));
+    if (customEmpty) elements.push(line(en ? 'No unfinished tasks' : '没有未完成的任务'));
+    const positions = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣', '6️⃣', '7️⃣', '8️⃣'];
+    for (const [index, { item, links }] of active.slice(0, rowLimit).entries()) {
+      const thread = links.find(link => link.kind === 'thread' && /^oc_[\w-]{1,128}\/omt_[\w-]{1,128}$/.test(link.ref));
+      const [chatId, threadId] = thread?.ref.split('/') ?? [];
+      const text = bounded ? clip(oneLine(item.title), 160) : oneLine(item.title);
+      const title = md(text);
+      const latest = config.threadJumpMode === 'latest';
+      const displayTitle = chatId && threadId ? noticeMarkdownLink(text, threadAppLink(chatId, threadId, input.brand, config.threadJumpMode, latest ? input.threadPosition?.(threadId) : undefined)) : title;
+      const titleCell = taskLine(`${positions[index]} ${displayTitle} · ${taskDuration(item.createdAt, input.now, input.locale)}`);
+      if (latest && chatId && threadId) taskThreadRefs.set(titleCell, [threadId]);
+      elements.push({
+        tag: 'column_set', flex_mode: 'none',
+        columns: [
+          { tag: 'column', width: 'weighted', weight: 1, elements: [titleCell] },
+          { tag: 'column', width: 'auto', elements: [taskDoneButton(input, item)] },
+        ],
+      });
+    }
+    if (active.length > rowLimit) elements.push(line(en
+      ? `${active.length - rowLimit} more${rowLimit < 8 ? '; open the Dashboard board.' : ''}`
+      : `还有 ${active.length - rowLimit} 项${rowLimit < 8 ? '；到 Dashboard 看板查看。' : ''}`));
+    if (config.footerTip) elements.push(line(escapeNoticeMarkdown(clip(config.footerTip, BOARD_CARD_TIP_MAX_LENGTH))));
+    return shell(elements);
+  };
+  const card = render(8);
+  if (taskCardFits(card, input)) return card;
+  for (let rowLimit = 8; rowLimit >= 0; rowLimit--) {
+    const bounded = render(rowLimit, true);
+    if (taskCardFits(bounded, input)) return bounded;
   }
-  if (active.length > 8) elements.push(line(en ? `${active.length - 8} more` : `还有 ${active.length - 8} 项`));
-  return shell(elements);
+  return shell([line(en ? `Unfinished ${active.length}; open the Dashboard board.` : `未完成 ${active.length} 项；到 Dashboard 看板查看。`)]);
 }
 
 const TASK_BOARD_MAX_COMPONENTS = 180;
 const TASK_BOARD_MAX_BYTES = 28_000;
 type TaskEntry = TaskBoardCardInput['items'][number];
-type TaskCard = { body: { elements: Array<{ tag?: string; content?: string }> } } & Record<string, unknown>;
 const taskLine = (content: string) => ({ tag: 'markdown', content });
 const taskThreadRefs = new WeakMap<object, readonly string[]>();
 
@@ -551,35 +569,7 @@ export function buildTaskBoardCard(input: TaskBoardCardInput): Record<string, un
   if (input.retired) return compactTaskBoardCard(input);
   const config = resolveBoardCardConfig(input.boardCard);
   if (config.layout === 'table') return tableTaskBoardCard(input, config);
-  const render = (value: TaskBoardCardInput): TaskCard => {
-    const card = compactTaskBoardCard(value) as TaskCard;
-    if (input.boardCard) {
-      const active = input.items.filter(({ item }) => item.state !== 'done' && item.state !== 'closed');
-      if (config.headerTip) card.body.elements.unshift(taskLine(escapeNoticeMarkdown(clip(config.headerTip, BOARD_CARD_TIP_MAX_LENGTH))));
-      if (config.showStats) card.body.elements.push(taskLine(taskStats(active, input.locale)));
-      if (config.footerTip) card.body.elements.push(taskLine(escapeNoticeMarkdown(clip(config.footerTip, BOARD_CARD_TIP_MAX_LENGTH))));
-    }
-    return card;
-  };
-  const card = render(input);
-  if (taskCardFits(card, input)) return card;
-  const bounded = render({ ...input, boardCard: config, summaryUrl: taskUrl(input.summaryUrl), items: input.items.map(entry => ({ ...entry,
-    item: { ...entry.item, title: clip(oneLine(entry.item.title), 160) },
-    links: entry.links.filter(link => link.kind !== 'thread' || /^oc_[\w-]{1,128}\/omt_[\w-]{1,128}$/.test(link.ref)),
-  })) });
-  let omitted = 0;
-  const notice = taskLine('');
-  bounded.body.elements.push(notice);
-  while (!taskCardFits(bounded, input)) {
-    let index = bounded.body.elements.length - 1;
-    while (index >= 0 && bounded.body.elements[index]?.tag !== 'column_set') index--;
-    if (index < 0) return taskShell([taskLine(input.locale === 'en' ? `Unfinished ${input.items.length}; open the Dashboard board.` : `未完成 ${input.items.length} 项；到 Dashboard 看板查看。`)]);
-    bounded.body.elements.splice(index, 1);
-    omitted++;
-    notice.content = input.locale === 'en' ? `${omitted} more; open the Dashboard board.` : `还有 ${omitted} 项；到 Dashboard 看板查看。`;
-  }
-  if (!omitted) bounded.body.elements.pop();
-  return bounded;
+  return compactTaskBoardCard(input);
 }
 
 /** 卡片内容指纹：没变就不 PATCH。 */

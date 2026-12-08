@@ -5,6 +5,8 @@ import { StewardSection } from '../src/dashboard/web/bot-defaults-page.js';
 import { stewardFormFrom, stewardPayload, type StewardConfig } from '../src/dashboard/web/decision-board-model.js';
 import { DropdownField } from '../src/dashboard/web/field-controls.js';
 import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
+import { normalizeStewardConfig } from '../src/core/decision-board/model.js';
+import { BOARD_CARD_COLUMNS, TASK_BOARD_STATES } from '../src/core/decision-board/task-board-config.js';
 
 let renderer: TestRenderer.ReactTestRenderer | undefined;
 let failSave = false;
@@ -20,9 +22,10 @@ beforeEach(() => {
     if (init?.method === 'PUT') {
       const body = JSON.parse(String(init.body));
       puts.push({ url: String(url), body });
-      return failSave
+      const normalized = normalizeStewardConfig(body.steward);
+      return failSave || !normalized.ok
         ? Response.json({ ok: false, error: 'invalid_steward: invalid card' }, { status: 400 })
-        : Response.json({ ok: true, steward: body.steward });
+        : Response.json({ ok: true, steward: normalized.value });
     }
     return Response.json({});
   }));
@@ -159,6 +162,46 @@ describe('Dashboard task board card settings', () => {
     expect(input('boardCard-headerTip').props.value).toBe('draft');
     await save();
     expect(puts.at(-1)!.body.steward).toEqual({ ...initial, decisionCards: false, boardCard: { layout: 'table', headerTip: 'draft' } });
+  });
+
+  it.each([undefined, { headerTip: 'saved' }])('synchronizes the draft with a normalized response even when saved settings stay the same (%j)', async boardCard => {
+    const initial: StewardConfig = { enabled: true, taskBoardCard: true, ...(boardCard ? { boardCard } : {}) };
+    const h = await mount(initial);
+    await open();
+    await type('boardCard-headerTip', boardCard ? ' saved \n' : ' \n ');
+    await type('boardCard-footerTip', '\t ');
+    expect(saveButton().props.disabled).toBe(false);
+    await save();
+    expect(h.saved()).toEqual(initial);
+    expect(input('boardCard-headerTip').props.value).toBe(boardCard?.headerTip ?? '');
+    expect(input('boardCard-footerTip').props.value).toBe('');
+    expect(saveButton().props.disabled).toBe(true);
+  });
+
+  it('combines same-batch checkbox changes in canonical order without duplicates', async () => {
+    const h = await mount({ enabled: true, taskBoardCard: true, boardCard: { layout: 'table', columns: ['done'], collapsedStates: [] } });
+    await open();
+    await act(async () => {
+      for (const key of ['threads', 'task', 'status', 'threads']) column(key).props.onChange({ currentTarget: { checked: true } });
+      for (const key of ['waiting', 'accept', 'decide', 'active', 'waiting']) collapse(key).props.onChange({ currentTarget: { checked: true } });
+    });
+    await save();
+    expect(h.saved().boardCard?.columns).toEqual(BOARD_CARD_COLUMNS.filter(value => value !== 'time'));
+    expect(h.saved().boardCard?.collapsedStates).toEqual(TASK_BOARD_STATES);
+  });
+
+  it('retains the last remaining column after same-batch removals', async () => {
+    const h = await mount({ enabled: true, taskBoardCard: true, boardCard: { layout: 'table', columns: ['task', 'status'] } });
+    await open();
+    await act(async () => {
+      column('task').props.onChange({ currentTarget: { checked: false } });
+      column('status').props.onChange({ currentTarget: { checked: false } });
+    });
+    expect(column('status').props.checked).toBe(true);
+    expect(column('status').props.disabled).toBe(true);
+    await check(column('status'), false);
+    await save();
+    expect(h.saved().boardCard?.columns).toEqual(['status']);
   });
 
   it('retains the draft and saved state when the server rejects a card save', async () => {

@@ -33,17 +33,23 @@ describe('latest native topic position lookup', () => {
     { code: 0, data: { items: [{ thread_message_position: '9007199254740992' }] } },
     { code: 0, data: { items: [{ thread_message_position: '1.2' }] } },
     { code: 0, data: { items: [] } },
-    { code: 99991672 },
   ])('falls back for unavailable or invalid native data %j', async ({ expected, ...response }) => {
     setup('position_fallback', response);
     expect(await getLatestThreadPosition('position_fallback', 'omt_native')).toBe(expected);
   });
-  it('swallows transport errors and refuses non-native thread IDs without a request', async () => {
+  it.each([230002, 232011, 99991672, undefined])('preserves nonzero or missing API codes (%s) for cache retry policy', async code => {
+    setup('position_code', { code });
+    await expect(getLatestThreadPosition('position_code', 'omt_native')).rejects.toMatchObject({ code });
+  });
+  it('propagates transport and SDK errors and refuses non-native thread IDs without a request', async () => {
     const { request } = setup('position_error', undefined);
-    request.mockRejectedValue(new Error('timeout'));
-    expect(await getLatestThreadPosition('position_error', 'omt_native')).toBeUndefined();
+    const errors = [new Error('timeout'), { response: { data: { code: 99991672 } } }];
+    for (const error of errors) {
+      request.mockRejectedValueOnce(error);
+      await expect(getLatestThreadPosition('position_error', 'omt_native')).rejects.toBe(error);
+    }
     expect(await getLatestThreadPosition('position_error', 'om_root')).toBeUndefined();
-    expect(request).toHaveBeenCalledOnce();
+    expect(request).toHaveBeenCalledTimes(errors.length);
   });
   it.each(['send', 'reply', 'user'] as const)('marks tracked topics dirty after a successful %s receipt with no extra read', async kind => {
     const app = `position_${kind}`;

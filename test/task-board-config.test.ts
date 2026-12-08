@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { composeStewardGuide, normalizeStewardConfig, stewardTaskBoardCardOn } from '../src/core/decision-board/model.js';
-import { BOARD_CARD_TIP_MAX_LENGTH, resolveBoardCardConfig } from '../src/core/decision-board/task-board-config.js';
+import { BOARD_CARD_TIP_MAX_LENGTH, normalizeBoardCardConfig, resolveBoardCardConfig } from '../src/core/decision-board/task-board-config.js';
 import { stewardFormFrom, stewardPayload } from '../src/dashboard/web/decision-board-model.js';
 
 describe('task board steward configuration', () => {
@@ -23,6 +23,11 @@ describe('task board steward configuration', () => {
     expect(resolveBoardCardConfig({ layout: 'table', collapsedStates: [], showStats: false, threadJumpMode: 'top' })).toMatchObject({
       collapsedStates: [], showStats: false, threadJumpMode: 'top',
     });
+  });
+  it('trims tips and omits blank tips, including an otherwise empty card config', () => {
+    expect(normalizeBoardCardConfig({ headerTip: ' \n ', footerTip: '\t' })).toEqual({ ok: true });
+    expect(normalizeStewardConfig({ enabled: true, boardCard: { headerTip: ' ' } })).toEqual({ ok: true, value: { enabled: true } });
+    expect(normalizeBoardCardConfig({ layout: 'table', headerTip: ' header \n', footerTip: ' ' })).toEqual({ ok: true, value: { layout: 'table', headerTip: 'header' } });
   });
   it.each([
     true, [], { columns: [] }, { columns: ['task', 'task'] }, { columns: ['cost'] },

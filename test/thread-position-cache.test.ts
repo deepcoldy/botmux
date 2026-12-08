@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseThreadMessagePosition, ThreadPositionCache } from '../src/im/lark/thread-position-cache.js';
+import { larkApiError } from '../src/im/lark/lark-errors.js';
 
 afterEach(() => vi.useRealTimers());
 
@@ -46,19 +47,75 @@ describe('thread positions', () => {
     expect(next).toHaveBeenCalledTimes(1);
     expect(cache.get('app', 'omt_a')).toBe(18);
   });
-  it('keeps stale positions on errors/missing data and retries on the next push', async () => {
+  it.each(['error', 'missing'] as const)('keeps stale positions and cools down %s results before retrying', async kind => {
+    vi.useFakeTimers();
     const cache = new ThreadPositionCache();
     await cache.refresh('app', ['omt_a'], async () => 19);
     cache.markDirty('app', 'omt_a');
-    await cache.refresh('app', ['omt_a', 'omt_b'], async () => { throw new Error('scope'); });
+    await cache.refresh('app', ['omt_a', 'omt_b'], async () => {
+      if (kind === 'error') throw new Error('network');
+      return undefined;
+    });
     expect(cache.get('app', 'omt_a')).toBe(19);
     expect(cache.get('app', 'omt_b')).toBeUndefined();
-    const missing = vi.fn(async () => undefined);
-    await cache.refresh('app', ['omt_a', 'omt_b'], missing);
-    expect(missing).toHaveBeenCalledTimes(2);
     const retry = vi.fn(async () => 20);
     await cache.refresh('app', ['omt_a', 'omt_b'], retry);
+    await vi.advanceTimersByTimeAsync(29_000);
+    await cache.refresh('app', ['omt_a', 'omt_b'], retry);
+    expect(retry).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(32_000);
+    await cache.refresh('app', ['omt_a', 'omt_b'], retry);
     expect(retry).toHaveBeenCalledTimes(2);
+    expect(cache.get('app', 'omt_a')).toBe(20);
+  });
+  it.each([230002, 232011, 99991672])('gives unavailable code %s a long cooldown for API and SDK errors', async code => {
+    vi.useFakeTimers();
+    const cache = new ThreadPositionCache();
+    const errors = [larkApiError('lookup', { code }), { response: { data: { code } } }];
+    const load = vi.fn(async (_app: string, thread: string) => { throw errors[thread === 'omt_api' ? 0 : 1]; });
+    await cache.refresh('app', ['omt_api', 'omt_sdk'], load);
+    await vi.advanceTimersByTimeAsync(9 * 60_000);
+    await cache.refresh('app', ['omt_api', 'omt_sdk'], load);
+    expect(load).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(61_000);
+    const retry = vi.fn(async () => 27);
+    await cache.refresh('app', ['omt_api', 'omt_sdk'], retry);
+    expect(retry).toHaveBeenCalledTimes(2);
+  });
+  it('allows newer observations to refresh after failures, including observations during a failed request', async () => {
+    const cache = new ThreadPositionCache();
+    let fail!: (error: Error) => void;
+    const pending = cache.refresh('app', ['omt_a'], () => new Promise<number>((_resolve, reject) => { fail = reject; }));
+    await Promise.resolve();
+    cache.markDirty('app', 'omt_a');
+    fail(new Error('network'));
+    await pending;
+    const retry = vi.fn(async () => 23);
+    await cache.refresh('app', ['omt_a'], retry);
+    expect(retry).toHaveBeenCalledOnce();
+    cache.markDirty('app', 'omt_a');
+    await cache.refresh('app', ['omt_a'], async () => undefined);
+    cache.markDirty('app', 'omt_a');
+    await cache.refresh('app', ['omt_a'], retry);
+    expect(retry).toHaveBeenCalledTimes(2);
+  });
+  it('skips four cooling slow topics before scheduling a healthy topic on the next refresh', async () => {
+    vi.useFakeTimers();
+    const cache = new ThreadPositionCache();
+    const slow = Array.from({ length: 4 }, (_, i) => `omt_slow${i}`);
+    const first = cache.refresh('app', slow, () => new Promise<number>(() => {}));
+    await vi.advanceTimersByTimeAsync(1_600);
+    await first;
+    const load = vi.fn(async (_app: string, thread: string) => thread === 'omt_healthy' ? 31 : new Promise<number>(() => {}));
+    const next = cache.refresh('app', [...slow, 'omt_healthy'], load);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(load).toHaveBeenCalledExactlyOnceWith('app', 'omt_healthy', expect.anything());
+    await next;
+    expect(cache.get('app', 'omt_healthy')).toBe(31);
+    expect(cache.get('app', slow[0]!)).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(61_000);
+    await cache.refresh('app', slow, async () => 32);
+    expect(cache.get('app', slow[0]!)).toBe(32);
   });
   it('caps concurrent requests across pushes, bounds the push wait, and lets queued topics progress', async () => {
     vi.useFakeTimers();
@@ -84,6 +141,9 @@ describe('thread positions', () => {
     expect(active).toBe(0);
     expect(cache.get('app', 'omt_0')).toBeUndefined();
     const retry = vi.fn(async () => 23);
+    await cache.refresh('app', ['omt_0'], retry);
+    expect(retry).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(61_000);
     await cache.refresh('app', ['omt_0'], retry);
     expect(retry).toHaveBeenCalledOnce();
   });

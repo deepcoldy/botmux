@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { buildTaskBoardCard, taskBoardThreadIds, TaskBoardCard, TASK_BOARD_ACTION_DONE, type TaskBoardCardDeps } from '../src/core/decision-board/card.js';
-import type { BoardItem, BoardLink, BoardState } from '../src/core/decision-board/model.js';
+import { BOARD_STATE_LABELS, type BoardItem, type BoardLink, type BoardState } from '../src/core/decision-board/model.js';
 import { stampBotmuxCallbackMarkers } from '../src/im/lark/callback-button-marker.js';
 
 const now = 1_800_000_000_000;
@@ -154,6 +154,29 @@ describe('task board card', () => {
     expect(taskBoardThreadIds(top)).toEqual([]);
   });
 
+  it('uses the first valid compact topic and ignores malformed refs before generating or tracking links', () => {
+    const position = vi.fn(() => 73);
+    const task = entry(1, 20, 'active', [
+      { kind: 'thread', ref: 'oc_bad/omt_bad)' },
+      { kind: 'thread', ref: 'oc_bad)/omt_bad' },
+      { kind: 'thread', ref: 'oc_good/omt_good' },
+      { kind: 'thread', ref: 'oc_other/omt_other' },
+    ]);
+    task.item.title = 'task (literal) [label]';
+    const result = card([task, entry(2, 10, 'active', [{ kind: 'thread', ref: 'oc_bad/omt_bad)' }])], {
+      boardCard: { threadJumpMode: 'latest' }, threadPosition: position,
+    });
+    const content = left(rows(result)[0]);
+    const url = new URL(/\]\((https:[^)]+)\)/.exec(content)![1]!);
+    expect(url.searchParams.get('open_chat_id')).toBe('oc_good');
+    expect(url.searchParams.get('open_thread_id')).toBe('omt_good');
+    expect(url.searchParams.get('thread_position')).toBe('73');
+    expect(content).toContain('task \\(literal\\) \\[label\\]');
+    expect(left(rows(result)[1])).not.toContain('https:');
+    expect(taskBoardThreadIds(result)).toEqual(['omt_good']);
+    expect(position).toHaveBeenCalledExactlyOnceWith('omt_good');
+  });
+
   it('collects only retained generated topics after hidden columns, row overflow and size fitting', () => {
     const tasks = Array.from({ length: 60 }, (_, i) => entry(i + 1, i, 'decide', Array.from({ length: 20 }, (_, j) => ({
       kind: 'thread' as const, ref: `oc_worker/omt_${i}_${j}`, label: 'topic '.repeat(15),
@@ -257,9 +280,49 @@ describe('task board card', () => {
     expect(rows(result)).toHaveLength(8);
     expect(callbacks(result).map(value => value.seq)).toEqual([12, 11, 10, 9, 8, 7, 6, 5]);
     expect(JSON.stringify(result)).not.toContain('dash.example');
-    expect(result.body.elements[0].content).toContain('&lt;at id=all&gt;');
+    expect(result.body.elements[0].content).toContain('12');
+    expect(result.body.elements[1].content).toContain('&lt;at id=all&gt;');
+    expect(result.body.elements[2].content).toContain(`${BOARD_STATE_LABELS.zh.active} 12`);
+    expect(result.body.elements[3].tag).toBe('column_set');
     expect(result.body.elements.at(-1).content).toBe('Footer');
     expect(left(rows(result)[0])).toContain('thread_position=-1');
+  });
+
+  it('combines the eight-row overflow and size-pruned rows in one notice before the compact footer', () => {
+    const result = card([
+      ...Array.from({ length: 12 }, (_, index) => entry(index + 1, index + 1)),
+      entry(13, 20, 'done'), entry(14, 20, 'closed'),
+    ], { appId: `cli_${'x'.repeat(4_000)}`, locale: 'en', stewardChatId: 'oc_steward',
+      boardCard: { headerTip: 'Header', footerTip: 'Footer', showStats: true } });
+    const displayed = rows(result).length;
+    const notices = result.body.elements.filter((element: any) => /^\d+ more(?:;|$)/.test(element.content ?? ''));
+    expect(displayed).toBeGreaterThan(0);
+    expect(displayed).toBeLessThan(8);
+    expect(notices).toHaveLength(1);
+    expect(Number.parseInt(notices[0].content)).toBe(12 - displayed);
+    expect(result.body.elements[0].content).toContain('12');
+    expect(result.body.elements[1].content).toBe('Header');
+    expect(result.body.elements[2].content).toContain(`${BOARD_STATE_LABELS.en.active} 12`);
+    expect(result.body.elements.at(-2)).toBe(notices[0]);
+    expect(result.body.elements.at(-1).content).toBe('Footer');
+    expect(componentCount(result)).toBeLessThanOrEqual(180);
+    expect(requestBytes(result)).toBeLessThanOrEqual(28_000);
+  });
+
+  it('counts only active items when even the compact envelope requires the final fallback', () => {
+    const result = card([entry(1, 10), entry(2, 20, 'decide'), entry(3, 30, 'done'), entry(4, 40, 'closed')], {
+      locale: 'en', stewardChatId: `oc_${'x'.repeat(30_000)}`,
+    });
+    expect(result.body.elements).toHaveLength(1);
+    expect(rows(result)).toHaveLength(0);
+    expect(result.body.elements[0].content.match(/\d+/g)).toEqual(['2']);
+  });
+
+  it('places configured empty compact content in the same order as table content and preserves the default empty form', () => {
+    const options = { headerTip: 'Header', showStats: true, footerTip: 'Footer' };
+    const compact = card([], { boardCard: options });
+    expect(compact.body.elements).toEqual(table([], options).body.elements);
+    expect(card([], { boardCard: { layout: 'compact' } })).toEqual(card([]));
   });
 
   it('uses live steward config and item URLs when TaskBoardCard renders from the store', () => {

@@ -56,5 +56,7 @@ export function normalizeBoardCardConfig(raw: unknown):
     const path = ['steward', 'boardCard', ...issue.path].join('.');
     return { ok: false, reason: `${path}: ${issue.message}` };
   }
+  if (!parsed.data.headerTip) delete parsed.data.headerTip;
+  if (!parsed.data.footerTip) delete parsed.data.footerTip;
   return Object.keys(parsed.data).length ? { ok: true, value: parsed.data } : { ok: true };
 }
