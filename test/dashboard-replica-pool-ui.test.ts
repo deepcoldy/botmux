@@ -2,7 +2,11 @@ import React from 'react';
 import TestRenderer, { act, type ReactTestInstance } from 'react-test-renderer';
 import { describe, expect, it } from 'vitest';
 import { MonitoringPage } from '../src/dashboard/web/monitoring-page.js';
-import { ReplicaPoolPanel, type ReplicaPoolApiSnapshot } from '../src/dashboard/web/replica-pool-panel.js';
+import {
+  ReplicaPoolPanel,
+  type ClusterOverviewApiSnapshot,
+  type ReplicaPoolApiSnapshot,
+} from '../src/dashboard/web/replica-pool-panel.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -291,6 +295,140 @@ describe('dashboard replica pool panel', () => {
       expect(afterStale).toContain('pod-1');
       expect(afterStale).not.toContain('STALE-OLD-TARGET');
 
+      act(() => {
+        renderer.unmount();
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window: unknown }).window = originalWindow;
+      }
+    }
+  });
+
+  it('renders cluster observability overview, degraded sections banner, and recent schedule claims', () => {
+    const overview: ClusterOverviewApiSnapshot = {
+      ok: true,
+      coordinationMode: 'primary',
+      localReplicaId: 'pod-1',
+      observedAt: 10_000,
+      resources: {
+        onlineReplicas: 2,
+        reportingCpuReplicas: 2,
+        avgCpuPercent: 28.4,
+        maxCpuPercent: 45.9,
+        reportingMemoryReplicas: 2,
+        totalMemoryUsedBytes: 4 * 1024 ** 3,
+        totalMemoryLimitBytes: 16 * 1024 ** 3,
+      },
+      sessions: {
+        supported: true,
+        total: 42,
+        active: 9,
+        closed: 33,
+        quarantined: 1,
+        truncated: true,
+      },
+      schedules: {
+        supported: true,
+        liveFenceClaims: 3,
+        settledRetainedClaims: 12,
+        reclaimableClaims: 1,
+        gcEligibleClaims: 0,
+        quarantined: 2,
+        truncated: false,
+        recentClaims: [
+          {
+            larkAppId: 'cli_a',
+            taskId: 'daily-brief',
+            occurrenceKey: '2026-12-08T09:00',
+            ownerReplicaId: 'pod-1',
+            runId: 'run-1',
+            claimedAt: 9_000,
+            expiresAt: 19_000,
+            state: 'live_fence',
+            gcEligible: false,
+          },
+          {
+            larkAppId: 'cli_a',
+            taskId: 'nightly-audit',
+            occurrenceKey: '2026-12-08T01:00',
+            ownerReplicaId: 'pod-2',
+            runId: 'run-2',
+            claimedAt: 5_000,
+            expiresAt: 8_000,
+            state: 'reclaimable',
+            gcEligible: false,
+          },
+        ],
+      },
+      degradedSections: [{ section: 'schedules', reason: 'timeout' }],
+    };
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(ReplicaPoolPanel, {
+        snapshot: makePrimarySnapshot(),
+        overview,
+      }));
+    });
+
+    const obsRow = renderer.root.findAllByProps({ 'data-cluster-observability': '' });
+    expect(obsRow).toHaveLength(1);
+    const obsText = textContent(obsRow[0]!);
+    expect(obsText).toContain('9/42+');
+    expect(obsText).toContain('28.4% / 45.9%');
+    expect(obsText).toContain('4.0 GiB / 16.0 GiB');
+    // Quarantined total = 0 (replicas) + 1 (sessions) + 2 (schedules) = 3.
+    expect(obsText).toContain('3');
+
+    const degraded = renderer.root.findAllByProps({ 'data-cluster-degraded': '' });
+    expect(degraded).toHaveLength(1);
+    expect(textContent(degraded[0]!)).toContain('schedules (timeout)');
+
+    const claims = renderer.root.findAllByProps({ 'data-cluster-schedule-claims': '' });
+    expect(claims).toHaveLength(1);
+    expect(textContent(claims[0]!)).toContain('daily-brief');
+    expect(textContent(claims[0]!)).toContain('nightly-audit');
+
+    const hint = renderer.root.findAllByProps({ 'data-cluster-metrics-hint': '' });
+    expect(hint).toHaveLength(1);
+    expect(textContent(hint[0]!)).toContain('/api/cluster/metrics?format=prometheus');
+  });
+
+  it('never fetches /api/cluster/overview in single-host disabled mode', async () => {
+    const requestedUrls: string[] = [];
+    const originalFetch = globalThis.fetch;
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window: unknown }).window = {
+      setInterval: () => 0,
+      clearInterval: () => undefined,
+    };
+    globalThis.fetch = (async (url: string) => {
+      const target = String(url);
+      requestedUrls.push(target);
+      if (target.includes('/api/replicas')) {
+        return {
+          ok: true,
+          json: async () => ({ ...makePrimarySnapshot(), coordinationMode: 'disabled', replicas: [] }),
+        };
+      }
+      if (target.includes('/api/resources/current') || target.includes('/api/resources/history')) {
+        return { ok: true, json: async () => ({ supported: true, bots: [], sessions: [] }) };
+      }
+      return { ok: false, json: async () => ({}) };
+    }) as unknown as typeof fetch;
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(React.createElement(MonitoringPage, { poll: true }));
+        await new Promise(resolve => setTimeout(resolve, 10));
+      });
+      expect(requestedUrls.some(u => u.includes('/api/replicas'))).toBe(true);
+      expect(requestedUrls.some(u => u.includes('/api/cluster/overview'))).toBe(false);
       act(() => {
         renderer.unmount();
       });

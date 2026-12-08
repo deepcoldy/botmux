@@ -13,7 +13,11 @@ import {
   OverviewListTail,
   SectionHeader,
 } from './dashboard-components.js';
-import { ReplicaPoolPanel, type ReplicaPoolApiSnapshot } from './replica-pool-panel.js';
+import {
+  ReplicaPoolPanel,
+  type ClusterOverviewApiSnapshot,
+  type ReplicaPoolApiSnapshot,
+} from './replica-pool-panel.js';
 
 type ResourceCurrent = {
   supported?: boolean;
@@ -125,6 +129,7 @@ type MonitoringPageProps = {
   initialCurrent?: ResourceCurrent | null;
   initialHistory?: ResourceHistory | null;
   initialReplicas?: ReplicaPoolApiSnapshot | null;
+  initialClusterOverview?: ClusterOverviewApiSnapshot | null;
   poll?: boolean;
 };
 
@@ -577,12 +582,14 @@ export function MonitoringPage({
   initialCurrent = null,
   initialHistory = null,
   initialReplicas = null,
+  initialClusterOverview = null,
   poll = true,
 }: MonitoringPageProps = {}) {
   const tr = useT();
   const [current, setCurrent] = useState<ResourceCurrent | null>(initialCurrent);
   const [history, setHistory] = useState<ResourceHistory | null>(initialHistory);
   const [replicas, setReplicas] = useState<ReplicaPoolApiSnapshot | null>(initialReplicas);
+  const [clusterOverview, setClusterOverview] = useState<ClusterOverviewApiSnapshot | null>(initialClusterOverview);
   const [sort, setSort] = useState<SortKey>('cpu');
   const [resourceDetail, setResourceDetail] = useState<ResourceDetail | null>(null);
   // Monotonic token for replica snapshots: only the latest initiated load may
@@ -601,6 +608,17 @@ export function MonitoringPage({
     }
   };
 
+  const loadClusterOverview = async (): Promise<ClusterOverviewApiSnapshot | null> => {
+    try {
+      const res = await fetch('/api/cluster/overview', { cache: 'no-store' });
+      if (!res.ok) return null;
+      const body = await res.json() as ClusterOverviewApiSnapshot;
+      return body && body.coordinationMode === 'primary' ? body : null;
+    } catch {
+      return null;
+    }
+  };
+
   useEffect(() => {
     if (!poll) return;
     let disposed = false;
@@ -612,11 +630,22 @@ export function MonitoringPage({
           fetch('/api/resources/history?range=3h', { cache: 'no-store' }),
           loadReplicas(),
         ]);
-        const [nextCurrent, nextHistory] = await Promise.all([currentRes.json(), historyRes.json()]);
+        const [nextCurrent, nextHistory, nextOverview] = await Promise.all([
+          currentRes.json(),
+          historyRes.json(),
+          nextReplicas?.coordinationMode === 'primary' ? loadClusterOverview() : Promise.resolve(null),
+        ]);
         if (!disposed) {
           setCurrent(nextCurrent);
           setHistory(nextHistory);
-          if (nextReplicas && replicaSeq === replicaLoadSeq.current) setReplicas(nextReplicas);
+          if (replicaSeq === replicaLoadSeq.current && nextReplicas) {
+            setReplicas(nextReplicas);
+            if (nextReplicas.coordinationMode !== 'primary') {
+              setClusterOverview(null);
+            } else if (nextOverview) {
+              setClusterOverview(nextOverview);
+            }
+          }
         }
       } catch {
         if (!disposed) {
@@ -661,10 +690,19 @@ export function MonitoringPage({
       {current?.larkConnections?.length ? <LarkConnectionList rows={current.larkConnections} /> : null}
       <ReplicaPoolPanel
         snapshot={replicas}
+        overview={clusterOverview}
         onMutated={async () => {
           const seq = ++replicaLoadSeq.current;
           const next = await loadReplicas();
-          if (next && seq === replicaLoadSeq.current) setReplicas(next);
+          const nextOverview = next?.coordinationMode === 'primary' ? await loadClusterOverview() : null;
+          if (next && seq === replicaLoadSeq.current) {
+            setReplicas(next);
+            if (next.coordinationMode !== 'primary') {
+              setClusterOverview(null);
+            } else if (nextOverview) {
+              setClusterOverview(nextOverview);
+            }
+          }
         }}
       />
 
