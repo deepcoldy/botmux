@@ -237,6 +237,7 @@ describe('task board synchronization', () => {
   it('discards a queued lookup invalidated by receive and recall without publishing the recalled position', async () => {
     const { release, settled } = await startLatePosition(false, 73);
     const render = vi.spyOn(service.taskBoardCard!, 'render');
+    loadPosition.mockResolvedValue(73);
     positions.markDirty(APP, 'omt_late_4');
     positions.observeMessage(APP, 'omt_late_4', 'om_recalled_during_lookup');
     positions.markMessageRecalled(APP, 'om_recalled_during_lookup');
@@ -248,10 +249,53 @@ describe('task board synchronization', () => {
     expect(render).not.toHaveBeenCalled();
     expect(updated).toHaveLength(0);
     expect(sent).toHaveLength(1);
-    expect(loadPosition).toHaveBeenCalledTimes(5);
+    expect(loadPosition).toHaveBeenCalledTimes(6);
     const retry = vi.fn(async () => 73);
-    await positions.refresh(APP, ['omt_late_4'], retry)?.wait;
-    expect(retry).toHaveBeenCalledOnce();
+    expect(positions.refresh(APP, ['omt_late_4'], retry)).toBeUndefined();
+    expect(retry).not.toHaveBeenCalled();
+  });
+  it.each([{ late: false }, { late: true }])('automatically replaces an in-flight 74 with 75 and patches a cached 73 card (late: $late)', async ({ late }) => {
+    vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+    steward.boardCard = { layout: 'table', columns: ['task', 'threads'] };
+    const item = add('Moving topic');
+    service.store().updateItem(APP, item.seq, { links: [{ kind: 'thread', ref: 'oc_dispatch/omt_moving' }] });
+    await service.taskBoardCard!.refresh();
+    expect(cardThreadPosition(sent[0]!.card, 'omt_moving')).toBe('73');
+    const before = service.store().detail(APP, item.seq);
+    const putCard = vi.spyOn(service.store(), 'putCard');
+    const releases: Array<(position: number) => void> = [];
+    loadPosition.mockImplementation(() => new Promise(resolve => { releases.push(resolve); }));
+    positions.markDirty(APP, 'omt_moving');
+    const refresh = vi.spyOn(positions, 'refresh');
+    const pending = service.taskBoardCard!.refresh();
+    await vi.waitFor(() => expect(releases).toHaveLength(1));
+    // Leave the replacement its own request budget after the shared render deadline.
+    if (late) await new Promise(resolve => setTimeout(resolve, 250));
+    positions.markDirty(APP, 'omt_moving');
+    positions.observeMessage(APP, 'omt_moving', 'om_position_75');
+    releases[0]!(74);
+    await vi.waitFor(() => expect(releases).toHaveLength(2));
+    expect(positions.get(APP, 'omt_moving')).toBe(73);
+    const refreshing = refresh.mock.results[0]!.value!;
+    if (late) {
+      await pending;
+      expect(await refreshing.wait).toBe(false);
+      expect(updated).toHaveLength(0);
+    }
+    releases[1]!(75);
+    await pending;
+    expect(await refreshing.wait).toBe(!late);
+    expect(await refreshing.settled).toBe(true);
+    await service.cardsIdle();
+    expect(positions.get(APP, 'omt_moving')).toBe(75);
+    expect(updated).toHaveLength(1);
+    expect(updated[0]!.id).toBe('om_1');
+    expect(cardThreadPosition(updated[0]!.card, 'omt_moving')).toBe('75');
+    expect(service.store().detail(APP, item.seq)).toEqual(before);
+    expect(service.store().listBatches(APP)).toEqual([]);
+    expect(loadPosition).toHaveBeenCalledTimes(3);
+    expect(sent).toHaveLength(1);
+    expect(putCard).toHaveBeenCalledOnce();
   });
   it.each(['stopped', 'disabled', 'moved', 'top', 'app', 'record', 'generation', 'expired'] as const)('skips a late position patch for a %s card', async kind => {
     const { release, settled } = await startLatePosition(kind === 'expired');

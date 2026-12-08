@@ -40,13 +40,17 @@ export class ThreadPositionCache {
     if (entry) { entry.dirty = true; entry.retryAfter = 0; entry.revision++; }
   }
 
-  observeMessage(appId: string, threadId: unknown, messageId: unknown): void {
-    if (typeof threadId !== 'string' || typeof messageId !== 'string' || !messageId) return;
+  /** True when a tracked topic has not observed this message in its current entry. */
+  observeMessage(appId: string, threadId: unknown, messageId: unknown): boolean {
+    if (typeof threadId !== 'string') return false;
     const entry = this.apps.get(appId)?.get(threadId);
-    if (!entry) return;
+    if (!entry) return false;
+    if (typeof messageId !== 'string' || !messageId) return true;
     let messages = this.messages.get(appId);
     if (!messages) this.messages.set(appId, messages = new BoundedMap(16_384));
+    const observed = messages.get(messageId);
     messages.set(messageId, { threadId, entry });
+    return observed?.threadId !== threadId || observed.entry !== entry;
   }
 
   markMessageRecalled(appId: string, messageId: unknown): void {
@@ -76,13 +80,16 @@ export class ThreadPositionCache {
       if (existing) { jobs.push(existing); continue; }
       if (!entry.dirty && Date.now() - entry.fetchedAt < TTL_MS) continue;
       const job = new Promise<boolean>(resolve => {
-        this.pending.push(() => {
+        let attempts = 0;
+        const attempt = async () => {
+          attempts++;
           const revision = entry.revision;
           let changed = false;
           const controller = new AbortController();
-          void withLarkCallTimeout(Promise.resolve().then(() => load(appId, threadId, {
-            timeoutMs: REQUEST_MS, signal: controller.signal,
-          })), REQUEST_MS, 'latest thread position').then(position => {
+          try {
+            const position = await withLarkCallTimeout(Promise.resolve().then(() => load(appId, threadId, {
+              timeoutMs: REQUEST_MS, signal: controller.signal,
+            })), REQUEST_MS, 'latest thread position');
             const valid = parseThreadMessagePosition(position);
             if (valid === undefined) throw new Error('Latest thread position unavailable');
             if (this.apps.get(appId)?.get(threadId) !== entry || entry.revision !== revision) return;
@@ -91,21 +98,26 @@ export class ThreadPositionCache {
             entry.fetchedAt = Date.now();
             entry.dirty = false;
             entry.retryAfter = 0;
-          }).catch(error => {
+          } catch (error) {
             // A newer observation must still trigger a fresh read after this request.
             if (entry.revision !== revision) return;
             const code = structuredLarkCode(error);
             const unavailable = code === LARK_CODE_BOT_NOT_IN_CHAT || code === 232011 || code === LARK_CODE_APP_SCOPE_MISSING;
             entry.retryAfter = Date.now() + (unavailable ? UNAVAILABLE_RETRY_MS : RETRY_MS);
             // Keep a stale position, or the default top link.
-          }).finally(() => {
+          } finally {
             controller.abort();
-            this.inFlight.delete(entry);
             this.active--;
-            resolve(changed);
+            if (attempts < 3 && this.apps.get(appId)?.get(threadId) === entry && entry.dirty && entry.revision !== revision) {
+              this.pending.push(attempt);
+            } else {
+              this.inFlight.delete(entry);
+              resolve(changed);
+            }
             this.drain();
-          });
-        });
+          }
+        };
+        this.pending.push(attempt);
       });
       this.inFlight.set(entry, job);
       jobs.push(job);
