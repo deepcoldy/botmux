@@ -557,7 +557,7 @@ describe('normalizeInteractiveCardInput', () => {
   });
 
   it('rejects a name-only native reset whose name is another plugin selector', () => {
-    // R2 P2-1 regression: a reset button with no callback but a top-level
+    // A reset button with no callback but a top-level
     // `name` equal to another plugin's action would be routed by the click
     // gateway through its `action.name` fallback; the send policy must reject it.
     const card = {
@@ -595,7 +595,7 @@ describe('normalizeInteractiveCardInput', () => {
   });
 
   it('accepts display cards whose opaque data contains a behaviors field', () => {
-    // R2/R3 P2-2 regression: chart_spec is opaque display data; nested
+    // chart_spec is opaque display data; nested
     // `behaviors` arrays of plain strings must not be read as interaction
     // schema, including when the data row carries its own string `tag`.
     const card = {
@@ -615,7 +615,7 @@ describe('normalizeInteractiveCardInput', () => {
   });
 
   it('binds form control names that are foreign plugin selectors via classifyName', () => {
-    // R4 P2-A: input/select/date controls inside an admitted form carry field
+    // input/select/date controls inside an admitted form carry field
     // names; a name that classifies as another plugin's selector is rejected,
     // while a plain field name like `note` is accepted.
     const policy = {
@@ -653,7 +653,7 @@ describe('normalizeInteractiveCardInput', () => {
   });
 
   it('accepts behavior-shaped objects with string siblings inside chart_spec', () => {
-    // R4 P2-C: opaque chart data may contain a callback/open_url-shaped object
+    // Opaque chart data may contain a callback/open_url-shaped object
     // next to plain string data; the generic walk owns callback validation.
     const card = {
       schema: '2.0',
@@ -675,7 +675,7 @@ describe('normalizeInteractiveCardInput', () => {
   });
 
   it('accepts a schema-required named plain reset under a classifier policy', () => {
-    // R5 P2-1: the canonical Card 2.0 form reset carries a unique plain name
+    // The canonical Card 2.0 form reset carries a unique plain name
     // (`reset`); classifyName returns undefined for it and the gateway falls
     // back to built-in. A foreign selector name is still rejected.
     const classifierPolicy = {
@@ -711,7 +711,7 @@ describe('normalizeInteractiveCardInput', () => {
   });
 
   it('accepts behaviors data inside a callback value payload', () => {
-    // R5 P2-2: `value.behaviors` / `value.metadata.behaviors` are developer
+    // `value.behaviors` / `value.metadata.behaviors` are developer
     // callback data, not the component's behaviors interaction array.
     const policy = { callbackPolicy: { allowsAction: (action: string) => action.startsWith('demo.') } };
     const flat = normalizeInteractiveCardInput(JSON.stringify({

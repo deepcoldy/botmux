@@ -351,7 +351,7 @@ describe('Card 2.0 forms with behaviors-based submit and reset', () => {
   );
 
   it('keeps opaque component data with a behaviors field on the accepted path', () => {
-    // R2/R3 P2-2: `chart_spec` is free-form display data; a nested field named
+    // `chart_spec` is free-form display data; a nested field named
     // `behaviors` holding plain strings is not a Card 2.0 interaction array.
     // The data rows may themselves carry a string `tag` (e.g. `tag: 'prod'`),
     // so the component/opaque boundary cannot be inferred from `tag` alone.
@@ -415,7 +415,7 @@ describe('Card 2.0 forms with behaviors-based submit and reset', () => {
   );
 
   it('rejects malformed-only behaviors arrays admitted by another parent attribute', () => {
-    // R4 P2-B: the parent button may be admitted via top-level value.action
+    // The parent button may be admitted via top-level value.action
     // or URL; the behaviors array itself still gets every-item validation even
     // when it contains no known callback/open_url item.
     const malformedItems = [
@@ -450,7 +450,7 @@ describe('Card 2.0 forms with behaviors-based submit and reset', () => {
   });
 
   it('does not strict-check behavior-shaped arrays inside opaque chart data', () => {
-    // R4 P2-C: an allowed callback/open_url object plus a plain-string sibling
+    // An allowed callback/open_url object plus a plain-string sibling
     // inside chart_spec is free-form data; the generic walk verifies the
     // callback ownership, so the card is accepted with baseline semantics.
     const callbackSibling = {
@@ -517,7 +517,7 @@ describe('Card 2.0 forms with behaviors-based submit and reset', () => {
   );
 
   it('treats a behaviors field inside a callback value payload as data', () => {
-    // R5 P2-2: `value` is developer-defined callback data; `value.behaviors`
+    // `value` is developer-defined callback data; `value.behaviors`
     // (and deeper `value.metadata.behaviors`) is not the component's behaviors
     // list. The payload action/key fences and the generic callback walk remain.
     const flatPayload = {

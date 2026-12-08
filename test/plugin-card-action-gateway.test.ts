@@ -119,7 +119,7 @@ describe('plugin card action gateway', () => {
   });
 
   it('does not route name-only events via action.name; explicit value.action keeps operator identity', async () => {
-    // R6 P2 closure: a bare component `name` is a schema identifier and may be
+    // A bare component `name` is a schema identifier and may be
     // late-bound to a plugin enabled after the card was sent, so name-only
     // events (no value.action) fall through to the built-in handler. The
     // explicit value.action channel remains the plugin selector.
@@ -164,7 +164,7 @@ describe('plugin card action gateway', () => {
   });
 
   it('closes the unmatched reset name late-plugin-routing TOCTOU', async () => {
-    // Kimi R6 P2 end-to-end timing regression: at send time only `demo` is
+    // End-to-end late-plugin name-routing TOCTOU regression: at send time only `demo` is
     // enabled and the reset name `victim.reboot` is unmatched (the send policy
     // accepts the schema-required plain name). Before the click, `victim` is
     // enabled and declares the colliding selector. The old name-fallback path
@@ -199,7 +199,7 @@ describe('plugin card action gateway', () => {
   });
 
   it('does not route form-control name events through the action.name fallback', async () => {
-    // R4 P2-A runtime half: input/select/date-picker events carry the control
+    // Runtime half of the form-control name boundary: input/select/date-picker events carry the control
     // tag and a field `name`; that name is a form field key, not a selector.
     const victim = makeRecord('victim', { actions: ['victim.reboot'] });
     const request = vi.fn(async () => successResponse());
@@ -221,7 +221,7 @@ describe('plugin card action gateway', () => {
   });
 
   it('falls back to built-in for a named reset button whose name is no plugin selector', async () => {
-    // R5 P2-1 positive control: the schema-required plain reset name (`reset`)
+    // Positive control: the schema-required plain reset name (`reset`)
     // is a button label; plugin routing resolves it unmatched and the event
     // reaches the built-in handler with zero plugin requests.
     const record = makeRecord('demo', { actions: ['demo.submit'] });
