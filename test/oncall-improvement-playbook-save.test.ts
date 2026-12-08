@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import * as registry from '../src/bot-registry.js';
-import { saveOncallImprovementConfig } from '../src/services/oncall-improvement/runtime.js';
+import { saveOncallImprovementConfig, switchOncallImprovementToBotCli } from '../src/services/oncall-improvement/runtime.js';
 import { withFileLock } from '../src/utils/file-lock.js';
 
 // 行为测试：保存 Oncall 自我改进草稿时，带 playbookSkillName 的配置必须在
@@ -207,4 +207,41 @@ it.each([false, true])('rejects stale project skills when the working directory 
 
   await expect(pending).rejects.toThrow('configuration_changed');
   expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].oncallSelfImprovement).toBeUndefined();
+});
+
+it.each(['rescheduled', 'disabled', 'different analyzer'] as const)('applies a card switch against the locked config when the owner has %s', async change => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'oncall-card-switch-')));
+  configPath = join(root, 'bots.json');
+  const initial = {
+    enabled: true, time: '18:00', timezone: 'UTC', teamRole: true,
+    skillPaths: [], analyzer: { kind: 'isolated-cli' },
+  };
+  const newest = {
+    ...initial, time: '23:10', enabled: change !== 'disabled',
+    analyzer: change === 'different analyzer'
+      ? { kind: 'openai-compatible', endpoint: 'https://llm.example.test/v1/chat/completions', model: 'fixture' }
+      : initial.analyzer,
+  };
+  const entry = {
+    larkAppId: appId, larkAppSecret: 'fixture-secret', brand: 'feishu', cliId: 'codex', allowedUsers: [owner],
+    defaultOncall: { enabled: true, workingDir: root }, oncallSelfImprovement: initial,
+  };
+  writeFileSync(configPath, JSON.stringify([entry]));
+  vi.stubEnv('BOTS_CONFIG', configPath);
+  registry.__testOnly_resetBotRegistry();
+  registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+
+  let switching!: ReturnType<typeof switchOncallImprovementToBotCli>;
+  await withFileLock(configPath, async () => {
+    switching = switchOncallImprovementToBotCli(appId, owner);
+    writeFileSync(configPath, JSON.stringify([{ ...entry, oncallSelfImprovement: newest }]));
+  });
+  const saved = JSON.parse(readFileSync(configPath, 'utf8'))[0].oncallSelfImprovement;
+  if (change === 'rescheduled') {
+    expect(await switching).toBe('switched');
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].oncallSelfImprovement).toEqual({ ...newest, analyzer: { kind: 'bot-cli' } });
+  } else {
+    expect(await switching).toBe('unchanged');
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].oncallSelfImprovement).toEqual(saved);
+  }
 });

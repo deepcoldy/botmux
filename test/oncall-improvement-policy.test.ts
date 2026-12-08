@@ -19,7 +19,7 @@ describe('Oncall improvement policy', () => {
     expect(late.dueAt).toBe(Date.parse('2026-07-13T23:00:00Z'));
     const next = windowAt('19:00', '2026-07-14T04:01:00Z');
     expect(next.date).toBe('2026-07-14');
-    expect(next.startAt).toBe(Date.parse('2026-07-14T04:00:00Z'));
+    expect(next.startAt).toBe(late.dueAt);
   });
 
   it('runs only on chosen weekdays and reviews everything since the previous chosen day', () => {
@@ -28,15 +28,15 @@ describe('Oncall improvement policy', () => {
     const weekly = (now: string) => improvementWindow({ ...shanghai, weekdays: [1] }, Date.parse(now));
     const monday = weekly('2026-12-07T15:00:00Z');
     expect(monday.dueAt).toBe(Date.parse('2026-12-07T14:00:00Z'));
-    expect(monday.startAt).toBe(Date.parse('2026-11-30T16:00:00Z'));
+    expect(monday.startAt).toBe(weekly('2026-11-30T15:00:00Z').dueAt);
     expect(monday.nextAt).toBe(Date.parse('2026-12-14T14:00:00Z'));
     const tuesday = weekly('2026-12-08T15:00:00Z');
     expect(tuesday.dueAt).toBeUndefined();
     expect(tuesday.nextAt).toBe(Date.parse('2026-12-14T14:00:00Z'));
-    // Workdays: Monday covers the weekend, Tuesday covers only itself.
+    // Consecutive cutoffs cover the Friday evening and the weekend as well.
     const workdays = (now: string) => improvementWindow({ ...shanghai, weekdays: [1, 2, 3, 4, 5] }, Date.parse(now));
-    expect(workdays('2026-12-07T15:00:00Z').startAt).toBe(Date.parse('2026-12-04T16:00:00Z'));
-    expect(workdays('2026-12-08T15:00:00Z').startAt).toBe(Date.parse('2026-12-07T16:00:00Z'));
+    expect(workdays('2026-12-07T15:00:00Z').startAt).toBe(workdays('2026-12-04T15:00:00Z').dueAt);
+    expect(workdays('2026-12-08T15:00:00Z').startAt).toBe(monday.dueAt);
     expect(workdays('2026-12-12T15:00:00Z').dueAt).toBeUndefined();
     expect(workdays('2026-12-12T15:00:00Z').nextAt).toBe(Date.parse('2026-12-14T14:00:00Z'));
   });

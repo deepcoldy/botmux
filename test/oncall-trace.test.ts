@@ -16,6 +16,7 @@ import {
   captureOncallTraceInput, clearOncallTraceInputs, ensureSessionOncallTraceDir, isOncallTraceEligible, recordOncallTraceClosed, recordOncallTraceTurn,
   suggestOncallTraceDir, validateOncallTraceDir, type OncallTraceMeta,
 } from '../src/services/oncall-trace.js';
+import * as traceRepos from '../src/services/oncall-trace-repo.js';
 import { scrubTraceArtifactText, isTraceSecretKey } from '../src/services/oncall-trace-scrub.js';
 import { encodeTraceArtifact } from '../src/services/oncall-trace-artifact.js';
 import { readTranscriptArtifacts, traceTranscriptEnd, traceTranscriptSnapshot } from '../src/services/oncall-trace-transcript.js';
@@ -758,6 +759,54 @@ describe('Oncall session trace files', () => {
     expect(existsSync(join(path, 'events.jsonl'))).toBe(false);
   });
 
+  it('keeps the latest launch version when an older Git scan finishes late', async () => {
+    const prior = session.workingDir!;
+    const next = join(dir, 'next-project');
+    mkdirSync(next);
+    let complete!: (versions: traceRepos.TraceRepoVersion[]) => void;
+    const older = new Promise<traceRepos.TraceRepoVersion[]>(resolve => { complete = resolve; });
+    vi.spyOn(traceRepos, 'traceRepoVersions')
+      .mockReturnValueOnce(older)
+      .mockResolvedValue([{ root: next, dirty: false, changedFiles: 0 }]);
+    const path = prepare();
+    expect(ensureSessionOncallTraceDir({ bot, session, protection, workingDir: next, now: later })).toBe(path);
+    await vi.waitFor(() => expect(readMeta(path).startVersions).toMatchObject({ at: later.toISOString(), repos: [{ root: next }] }));
+    complete([{ root: prior, dirty: false, changedFiles: 0 }]);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(readMeta(path).startVersions?.repos?.[0]?.root).toBe(next);
+  });
+
+  it('writes turns and close in order while a repository version is still pending', async () => {
+    let complete!: (versions: traceRepos.TraceRepoVersion[]) => void;
+    const heldGit = new Promise<traceRepos.TraceRepoVersion[]>(resolve => { complete = resolve; });
+    const snapshot = { root: session.workingDir!, dirty: false, changedFiles: 0 };
+    vi.spyOn(traceRepos, 'traceRepoVersions')
+      .mockResolvedValueOnce([snapshot])
+      .mockReturnValueOnce(heldGit)
+      .mockResolvedValue([snapshot]);
+    const path = prepare();
+    try {
+      appendTranscript([user('first trace turn')]);
+      const first = record('om_order_first');
+      await vi.waitFor(() => expect(readEvents(path)[0]?.turnId).toBe('om_order_first'));
+      appendTranscript([user('second trace turn', later)]);
+      await record('om_order_second');
+      await recordOncallTraceClosed({ bot, session, reason: 'closed' });
+      const [firstEvent, secondEvent, closeEvent] = readEvents(path);
+      expect([firstEvent?.turnId, secondEvent?.turnId, closeEvent?.type]).toEqual([
+        'om_order_first', 'om_order_second', 'session_closed',
+      ]);
+      expect(JSON.stringify(firstEvent?.conversationDelta)).toContain('first trace turn');
+      expect(JSON.stringify(firstEvent?.conversationDelta)).not.toContain('second trace turn');
+      expect(JSON.stringify(secondEvent?.conversationDelta)).toContain('second trace turn');
+      const manifest = join(path, String(firstEvent?.repoVersionsFile));
+      expect(existsSync(manifest)).toBe(false);
+      complete([snapshot]);
+      await first;
+      expect(JSON.parse(readFileSync(manifest, 'utf8')).repos).toEqual([snapshot]);
+    } finally { complete([snapshot]); }
+  });
+
   it('records git checkouts with submodules, user-level Skill hashes and content-addressed Skill snapshots', async () => {
     const git = (cwd: string, ...args: string[]) => execFileSync('git',
       ['-c', 'user.name=t', '-c', 'user.email=t@example.test', '-c', 'protocol.file.allow=always', '-C', cwd, ...args],
@@ -789,13 +838,14 @@ describe('Oncall session trace files', () => {
     await record('om_versions_changed');
     const [first, same, changed] = readEvents(path);
 
-    expect(first!.repos).toEqual([{ root: realpathSync(work), head, branch: 'feature', dirty: false }]);
     expect(same!.versionsFile).toBe(first!.versionsFile);
     expect(changed!.versionsFile).not.toBe(first!.versionsFile);
     const manifest = JSON.parse(readFileSync(join(path, first!.versionsFile as string), 'utf8'));
-    expect(manifest.repos[0]).toMatchObject({ head, branch: 'feature', remote: 'https://git.example.test/team/repo.git',
-      submodules: [{ path: 'vendor/lib', commit: libHead, state: 'clean' }] });
-    expect(JSON.stringify(manifest)).not.toContain('secret-token');
+    const repoManifest = artifact(path, first!.repoVersionsFile as string);
+    expect(repoManifest.repos).toMatchObject([{ root: realpathSync(work), head, branch: 'feature', dirty: false,
+      remote: 'https://git.example.test/team/repo.git',
+      submodules: [{ path: 'vendor/lib', commit: libHead, state: 'clean' }] }]);
+    expect(JSON.stringify(repoManifest)).not.toContain('secret-token');
     expect(manifest.userSkills).toContainEqual({ name: 'global-helper', path: realpathSync(join(global, 'SKILL.md')),
       scope: 'entrypoint', fileSha256: createHash('sha256').update('global v1').digest('hex') });
     const playbook = manifest.skills.find((entry: { name: string }) => entry.name === 'playbook');
@@ -805,8 +855,7 @@ describe('Oncall session trace files', () => {
       { path: 'notes.md', omitted: 'possible_secret' },
     ]);
     expect(playbook.snapshot).toBe(`skills/${playbook.dirSha256}.json`);
-    const changedManifest = JSON.parse(readFileSync(join(path, changed!.versionsFile as string), 'utf8'));
-    expect(changedManifest.repos[0]).toMatchObject({ dirty: true, changedFiles: 1 });
+    expect(artifact(path, changed!.repoVersionsFile as string).repos).toMatchObject([{ dirty: true, changedFiles: 1 }]);
     expect(readdirSync(join(path, 'skills'))).toHaveLength(2);
   });
 

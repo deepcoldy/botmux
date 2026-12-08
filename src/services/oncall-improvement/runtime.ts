@@ -220,7 +220,8 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     const old = store.read();
     if (!current.config && !old.authority) return { ...current, state: old };
     const config = current.config;
-    const activeSchedule = current.available && config?.enabled ? `${config.time}:${config.timezone}` : '';
+    const activeSchedule = current.available && config?.enabled
+      ? `${config.time}:${config.timezone}${config.weekdays ? ':' + config.weekdays.join(',') : ''}` : '';
     const state = store.syncAuthority(current.fingerprint, activeSchedule, deps.now());
     if (state.configEpoch !== old.configEpoch || readiness && readinessEpoch !== state.configEpoch) {
       readiness = undefined;
@@ -377,7 +378,8 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
         const initial = reconcile();
         controller = cancel;
         if (!initial.owner || (actor && initial.owner !== actor) || !initial.available || !initial.config?.enabled) { respond({ status: 'paused' }); return; }
-        const window = improvementWindow(initial.config, deps.now());
+        const settings = initial.config;
+        const window = improvementWindow(settings, deps.now());
         const dueAt = window.dueAt;
         const oldRun = initial.state.run;
         const resume = oldRun?.state === 'running' && oldRun.date === window.date && oldRun.epoch === initial.state.configEpoch;
@@ -392,9 +394,9 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
           respond({ status: 'not_due' }); return;
         }
         // A one-shot CLI starts a full agent per batch and is much slower than a bare model call.
-        const budget = initial.config.analyzer.kind === 'bot-cli'
-          ? 600_000 + 300_000 * initial.config.skillPaths.length
-          : 150_000 + 90_000 * initial.config.skillPaths.length;
+        const budget = settings.analyzer.kind === 'bot-cli'
+          ? 600_000 + 300_000 * settings.skillPaths.length
+          : 150_000 + 90_000 * settings.skillPaths.length;
         const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(budget)]);
         const check = await permission(initial, signal);
         if (!check.read) { respond({ status: check.readiness.state }); return; }
@@ -423,12 +425,14 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
         if (key !== undefined && !currentResume) void deps.notifyStarted?.(owner, runId, () => valid(epoch, owner))?.catch(() => {});
         progress({ stage: 'reading' });
         try {
-          const settings = initial.config;
           const analyzer = deps.analyzer(settings.analyzer, current.bot, dataDir);
           const targets = readImprovementTargets(appId, dataDir, settings.teamRole, settings.skillPaths.filter(path => applyOptions.allowedSkills().has(path)));
           if (targets.length !== settings.skillPaths.length + Number(settings.teamRole)) throw new Error('skill_not_allowed');
+          const manual = currentResume ? initial.state.daily[oldRun.date] !== oldRun.id : key !== undefined;
+          // The next automatic window owns the scheduled boundary itself.
+          const end = !manual && dueAt !== undefined ? dueAt - 1 : deps.now();
           const { evidence, coverage } = await deps.collect({ appId, owner, from: window.startAt,
-            to: deps.now(), groups: deps.groups(), sessions: deps.sessions(), expansion: expansionFor(settings, current.bot),
+            to: end, groups: deps.groups(), sessions: deps.sessions(), expansion: expansionFor(settings, current.bot),
             read: check.read, protection, signal });
           if (!valid(epoch, owner)) throw new Error('authority_changed');
           const dropped: DroppedEdit[] = [];
@@ -465,16 +469,28 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
                 JSON.stringify({ runId, at: deps.now(), error: failure, output: output.slice(0, 250_000) }, null, 1), { mode: 0o600 });
             } catch { /* Diagnostics must never change the run outcome. */ }
           }
-          const recorded = store.transaction(state => {
-            if (closed || state.run?.id !== runId || state.run.state !== 'running') return { value: false, changed: false };
+          const noticeId = store.transaction(state => {
+            if (closed || state.run?.id !== runId || state.run.state !== 'running') return { value: undefined, changed: false };
             state.run.state = valid(epoch, owner) ? 'failed' : 'superseded';
             state.run.error = failure;
-            return { value: state.run.state === 'failed' };
+            if (state.run.state !== 'failed' || settings.analyzer.kind !== 'isolated-cli' || !isolatedAnalyzerRefusal(failure)) {
+              return { value: undefined };
+            }
+            if (state.switchNotice?.epoch !== epoch || state.switchNotice.error !== failure) {
+              state.switchNotice = { epoch, error: failure, runId };
+            }
+            return { value: state.switchNotice.sent ? undefined : state.switchNotice.runId };
           });
-          // Once per cause: a nightly run failing the same way again stays quiet.
-          const repeated = oldRun?.id !== runId && oldRun?.state === 'failed' && oldRun.error === failure && oldRun.epoch === epoch;
-          if (recorded && initial.config.analyzer.kind === 'isolated-cli' && isolatedAnalyzerRefusal(failure) && !repeated) {
-            void deps.suggestSwitch?.(owner, failure, runId, () => valid(epoch, owner))?.catch(() => {});
+          // Reuse the delivery ID on retry. A failed send must not silence later runs.
+          if (noticeId) {
+            void deps.suggestSwitch?.(owner, failure, noticeId, () => valid(epoch, owner)).then(() => {
+              store.transaction(state => {
+                const notice = state.switchNotice;
+                if (notice?.runId !== noticeId || notice.sent) return { value: undefined, changed: false };
+                notice.sent = true;
+                return { value: undefined };
+              });
+            }).catch(() => { /* A later refusal can retry the same delivery. */ });
           }
         }
       }, { maxWaitMs: 20, minStaleAgeMs: 1000 }).catch(error => {
@@ -822,11 +838,6 @@ export async function saveOncallImprovementConfig(appId: string, owner: string, 
 }
 
 /**
- * The switch button on the isolated-analyzer failure card: move this bot to
- * the `bot-cli` analyzer and start a run. A stale card is a no-op once the
- * owner has picked another analyzer.
- */
-/**
  * Where the card buttons open this bot's self-improvement section. The central
  * platform's login link when remote access is on; otherwise the Dashboard's
  * own address (LAN, Devbox or reverse proxy). Neither carries the Dashboard
@@ -843,9 +854,23 @@ export function improvementDashboardUrl(appId: string,
 
 export async function switchOncallImprovementToBotCli(appId: string, operator: string): Promise<'switched' | 'unchanged'> {
   if (getStrictOwnerOpenId(appId) !== operator) throw new Error('owner_required');
-  const current = getBot(appId).config.oncallSelfImprovement;
-  if (!current || current.analyzer.kind !== 'isolated-cli') return 'unchanged';
-  await saveOncallImprovementConfig(appId, operator, { ...current, analyzer: { kind: 'bot-cli' } });
-  void getOncallImprovementRuntime(appId)?.run(randomUUID(), operator).catch(() => {});
+  const bot = getBot(appId);
+  const result = await rmwBotEntry<OncallSelfImprovementConfig | undefined>(appId, entry => {
+    if (getStrictOwnerOpenId(appId) !== operator || !eligible(entry)) throw new Error('owner_required');
+    const current = normalizeOncallSelfImprovementConfig(entry.oncallSelfImprovement);
+    if (!current?.enabled || current.analyzer.kind !== 'isolated-cli' || entry.defaultOncall?.enabled !== true) {
+      return { write: false, result: undefined };
+    }
+    if (!supportsBotCliAnalyzer({ ...bot.config, ...entry })) throw new Error('bot_cli_unsupported');
+    const next: OncallSelfImprovementConfig = { ...current, analyzer: { kind: 'bot-cli' } };
+    entry.oncallSelfImprovement = next;
+    return { write: true, result: next };
+  });
+  if (!result.ok) throw new Error('config_save_failed');
+  if (!result.result) return 'unchanged';
+  bot.config.oncallSelfImprovement = result.result;
+  const runtime = getOncallImprovementRuntime(appId);
+  runtime?.configChanged();
+  void runtime?.run(randomUUID(), operator).catch(() => {});
   return 'switched';
 }

@@ -33,7 +33,7 @@ export interface OncallSelfImprovementConfig {
   /**
    * Days of the week the scheduled run happens on (0 = Sunday ... 6 =
    * Saturday). Absent means every day. Each run reviews everything since the
-   * previous scheduled day, so a weekly run covers the whole week.
+   * previous scheduled time, so a weekly run covers the whole week.
    */
   weekdays?: number[];
   analyzer: AnalyzerConfig;
@@ -171,11 +171,10 @@ export function improvementWindow(
   for (let offset = 1; nextAt === undefined || nextAt <= now; offset++) {
     nextAt = scheduled(localMidnight + offset * day) ? instantForWall(timezone, target + offset * day) : undefined;
   }
-  // Review everything since the previous scheduled day: today alone when
-  // running daily, the whole week for a weekly run.
-  let back = 1;
-  while (back < 7 && !scheduled(localMidnight - back * day)) back++;
-  const since = localMidnight - (back - 1) * day;
+  let startAt: number | undefined;
+  for (let offset = 1; startAt === undefined; offset++) {
+    if (scheduled(localMidnight - offset * day)) startAt = instantForWall(timezone, target - offset * day);
+  }
   return { date: new Date(localMidnight).toISOString().slice(0, 10),
-    startAt: instantForWall(timezone, since) ?? now, dueAt, nextAt };
+    startAt, dueAt, nextAt };
 }

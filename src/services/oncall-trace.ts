@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync, constants, fchmodSync, fstatSync, fsyncSync, ftruncateSync, lstatSync,
   mkdirSync, openSync, readdirSync, readSync, realpathSync, statSync, writeFileSync,
@@ -88,6 +88,7 @@ const clearedProgressFields = [
 ] as const;
 
 type DiskMeta = OncallTraceMeta & TraceCursors & {
+  startVersionsCaptureId?: string;
   // The checkpoint is enough to reconcile a crashed append without copying any
   // message body into meta.json or rescanning the entire events file.
   pendingAppend?: {
@@ -458,8 +459,9 @@ export function ensureSessionOncallTraceDir({
 }: TraceContext & {
   protection: Protection; cliId?: BotConfig['cliId']; model?: string; workingDir?: string; stillActive?: () => boolean;
 }): string | undefined {
-  const path = prepareSessionOncallTraceDir({ bot, session, protection, now, cliId, model, workingDir, stillActive });
-  if (path) void recordStartVersions(bot, session, protection, path, cliId, workingDir);
+  const captureId = randomUUID();
+  const path = prepareSessionOncallTraceDir({ bot, session, protection, now, cliId, model, workingDir, stillActive, captureId });
+  if (path) void recordStartVersions(bot, session, protection, path, cliId, workingDir, captureId, now);
   return path;
 }
 
@@ -469,7 +471,7 @@ export function ensureSessionOncallTraceDir({
  */
 async function recordStartVersions(
   bot: BotConfig, session: TraceSession, protection: Protection, path: string,
-  cliId: BotConfig['cliId'], workingDir: string | undefined,
+  cliId: BotConfig['cliId'], workingDir: string | undefined, captureId: string, now: Date,
 ): Promise<void> {
   try {
     if (isProtected(bot, session, protection)) return;
@@ -477,18 +479,20 @@ async function recordStartVersions(
     await withQueuedTraceLock(traceLockTarget(bot, session), () => {
       if (session.status === 'closed' || !isOncallTraceEligible(bot, session) || isProtected(bot, session, protection)) return;
       withTraceFiles(sessionTraceRoot(bot, session), path, files => {
-        const meta = readMeta(files, bot, session);
+        const { startVersionsCaptureId, ...meta } = readMeta(files, bot, session);
+        if (meta.status === 'closed' || startVersionsCaptureId !== captureId) return;
         const versions = publishVersions(files, repos, snapshotSkills(bot, workingDir, cliId, true));
-        writeMeta(files, { ...meta, startVersions: { at: new Date().toISOString(), ...versions } });
+        writeMeta(files, { ...meta, startVersions: { at: now.toISOString(), ...versions } });
       });
     });
   } catch (error) { warn('record start versions', error); }
 }
 
 function prepareSessionOncallTraceDir({
-  bot, session, protection, now, cliId, model, workingDir, stillActive,
+  bot, session, protection, now, cliId, model, workingDir, stillActive, captureId,
 }: TraceContext & {
-  protection: Protection; now: Date; cliId: BotConfig['cliId']; model?: string; workingDir?: string; stillActive?: () => boolean;
+  protection: Protection; now: Date; cliId: BotConfig['cliId']; model?: string; workingDir?: string;
+  stillActive?: () => boolean; captureId: string;
 }): string | undefined {
   return traceAttempt('prepare session directory', () => {
     if (session.status === 'closed' || !isOncallTraceEligible(bot, session)) return undefined;
@@ -530,6 +534,7 @@ function prepareSessionOncallTraceDir({
         const at = now.toISOString();
         meta = {
           schemaVersion: 1,
+          startVersionsCaptureId: captureId,
           sessionId: session.sessionId,
           larkAppId: bot.larkAppId,
           cliId,
@@ -592,32 +597,27 @@ function prepareSessionOncallTraceDir({
         artifactBaselineRequired = establishBaseline && !checkpoint || undefined;
         artifactBaselineEmpty = !establishBaseline ? meta.artifactBaselineEmpty : undefined;
       }
-      if (meta.status === 'closed' || meta.cliId !== cliId || meta.model !== model || meta.workingDir !== workingDir
-        || meta.cliSessionId !== cliSessionId || meta.transcriptPath !== transcriptPath
-        || artifactCursor !== previous || artifactBaselineRequired !== (meta.artifactBaselineRequired || undefined)
-        || artifactBaselineEmpty !== meta.artifactBaselineEmpty
-        || JSON.stringify(meta.loadedSkills) !== JSON.stringify(loadedSkills)) {
-        writeMeta(files, {
-          ...meta, cliId, cliSessionId, transcriptPath, model, workingDir, loadedSkills, artifactCursor,
-          artifactBaselineRequired, artifactBaselineEmpty,
-          status: 'active', closedAt: null, updatedAt: now.toISOString(),
-        });
-      }
+      writeMeta(files, {
+        ...meta, cliId, cliSessionId, transcriptPath, model, workingDir, loadedSkills, artifactCursor,
+        artifactBaselineRequired, artifactBaselineEmpty, startVersionsCaptureId: captureId, startVersions: undefined,
+        status: 'active', closedAt: null, updatedAt: now.toISOString(),
+      });
       return path;
     });
-    try { return withFileLockSync(target, prepare, { maxWaitMs: 0 }); }
-    catch (error) {
-      if (!(error instanceof FileLockTimeoutError) || !session.oncallTraceDir) throw error;
-      // Reuse the durable directory without stalling launch. Queue metadata
-      // refresh/reactivation ahead of upcoming turns, including when the
-      // current writer is about to finalize a close.
-      withTraceFiles(root, path, files => readMeta(files, bot, session));
-      void withQueuedTraceLock(target, () => {
-        if (session.status !== 'active' || stillActive && !stillActive() || !isOncallTraceEligible(bot, session)) return;
-        prepare();
-      }).catch(error => warn('refresh session directory', error));
-      return path;
+    if (!pendingTraceWrites.has(target)) {
+      try { return withFileLockSync(target, prepare, { maxWaitMs: 0 }); }
+      catch (error) {
+        if (!(error instanceof FileLockTimeoutError) || !session.oncallTraceDir) throw error;
+      }
     }
+    // Reuse the durable directory without stalling launch. Queue metadata
+    // refresh/reactivation ahead of upcoming turns and later launches.
+    withTraceFiles(root, path, files => readMeta(files, bot, session));
+    void withQueuedTraceLock(target, () => {
+      if (session.status !== 'active' || stillActive && !stillActive() || !isOncallTraceEligible(bot, session)) return;
+      prepare();
+    }).catch(error => warn('refresh session directory', error));
+    return path;
   });
 }
 
@@ -917,13 +917,14 @@ export async function recordOncallTraceTurn({
 }: TraceContext & { protection: Protection; turn: TraceTurn; isSessionProtected?: () => boolean }): Promise<void> {
   const captureKey = inputKey(session.sessionId, turn.turnId, turn.dispatchAttempt);
   const protectedNow = () => isProtected(bot, session, protection) || isSessionProtected?.() === true;
+  let repoWrite: Promise<TraceRepoVersion[]> | undefined;
+  let repoLeaf: string | undefined;
+  let repoReferenced = false;
+  const path = session.oncallTraceDir;
   try {
-    const path = session.oncallTraceDir;
     if (!path || !isOncallTraceEligible(bot, session)) return;
-    // git runs outside the lock and off the event loop; a slow repository
-    // delays only this trace write, never the daemon.
-    const repos = await traceRepoVersions(traceRepoDirs(bot, session.workingDir)).catch(() => []);
-    await withQueuedTraceLock(traceLockTarget(bot, session), () => {
+    const target = traceLockTarget(bot, session);
+    await withQueuedTraceLock(target, () => {
       if (!isOncallTraceEligible(bot, session)) return;
       withTraceFiles(sessionTraceRoot(bot, session), path, files => {
         const stored = readMeta(files, bot, session);
@@ -1043,9 +1044,17 @@ export async function recordOncallTraceTurn({
             let firstHeader: object | undefined;
             if (!alreadyRecorded) {
               const artifacts = publishTurnArtifacts(files, turn, at, capturedInputs.get(captureKey), native?.artifacts);
-              const versions = traceAttempt('write version manifest', () => publishVersions(files, repos, skillSnapshot));
+              const versions = traceAttempt('write Skill version manifest', () => publishVersions(files, [], skillSnapshot));
+              const dirs = traceRepoDirs(bot, workingDir);
+              if (dirs.length) {
+                // The optional sidecar may be absent if a shutdown or
+                // protection change prevents the background write.
+                repoLeaf = `repo-${sha256(Buffer.from(key)).slice(0, 32)}.json`;
+                repoWrite = traceRepoVersions(dirs).catch(() => []);
+              }
               firstHeader = {
                 ...turnHeader, ...artifacts, ...versions,
+                ...(repoLeaf ? { repoVersionsFile: `versions/${repoLeaf}` } : {}),
                 toolFilesTruncated: baselineRequired || boundaryInvalid
                   || (gap && !native?.canRead) || nativeReadFailed || artifacts.toolFilesTruncated || undefined,
               };
@@ -1077,6 +1086,7 @@ export async function recordOncallTraceTurn({
               // receipt. Retried continuations never reassign native tools.
               const progress = { ...progressBase, messageCursor: cursor };
               appendEvent(files, fd, currentMeta, batch.event, progress);
+              if (firstHeader && repoLeaf) repoReferenced = true;
               currentMeta = { ...currentMeta, ...progress };
               firstHeader = undefined;
             }
@@ -1089,6 +1099,26 @@ export async function recordOncallTraceTurn({
     });
   } catch (error) { warn('record settled turn', error); }
   finally { capturedInputs.delete(captureKey); }
+
+  if (!path || !repoReferenced || !repoWrite || !repoLeaf) return;
+  // A slow Git probe must not delay sampling the transcript or a later close.
+  // The turn points at a separate immutable manifest, even if it arrives after close.
+  const leaf = repoLeaf;
+  try {
+    const repos = await repoWrite;
+    await withQueuedTraceLock(traceLockTarget(bot, session), () => {
+      const persist = () => {
+        if (!isOncallTraceEligible(bot, session) || protectedNow()) return;
+        withTraceFiles(sessionTraceRoot(bot, session), path, files => {
+          withArtifactDir(files, 'versions', dir => {
+            persistTraceArtifact(dir.dir, dir.fd, leaf, () => JSON.stringify({ schemaVersion: 1, repos }) + '\n');
+          });
+        });
+      };
+      if (protection.withTraceProtectionFence) protection.withTraceProtectionFence(session.chatId, persist);
+      else persist();
+    });
+  } catch (error) { warn('record turn repository versions', error); }
 }
 
 export async function recordOncallTraceClosed({

@@ -92,6 +92,7 @@ export interface ImprovementState {
   readySource?: 'local' | 'platform';
   daily: Record<string, string>;
   run?: ImprovementRun;
+  switchNotice?: { epoch: number; error: string; runId: string; sent?: true };
   manual: ManualClaim[];
   proposals: ProposalIndex[];
 }

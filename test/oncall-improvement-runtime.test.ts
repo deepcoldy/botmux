@@ -42,11 +42,15 @@ function fixture() {
   let ready = true;
   let deferredAnalysis: ReturnType<typeof heldOperation> | undefined;
   let deferredNotification: ReturnType<typeof heldOperation> | undefined;
+  let deferredSwitch: ReturnType<typeof heldOperation> | undefined;
   let deferredPair: ReturnType<typeof heldOperation> | undefined;
   let notifications = 0;
   let analysisError: Error | undefined;
   let analysisOutput: string | undefined;
   const switchSuggestions: string[] = [];
+  const switchAttempts: string[] = [];
+  const collectionWindows: Array<{ from: number; to: number }> = [];
+  let failSwitch = false;
   const startNotices: string[] = [];
   let pairingNonce = '';
   const refreshed: ImprovementProposal[] = [];
@@ -63,8 +67,11 @@ function fixture() {
     credential: async () => ready
       ? { readiness: { state: 'ready', source: 'local', checkedAt: now }, read: async () => ({ code: 0 }) }
       : { readiness: { state: 'user_authorization_required', source: 'local', checkedAt: now, missingScopes: ['im:message:readonly'] } },
-    collect: async () => ({ coverage: { chatsRead: 1, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false },
-      evidence: [{ id: 'observed', source: 'oncall', text: 'Please repeat the reproduction step.', at: now }] }),
+    collect: async ({ from, to }) => {
+      collectionWindows.push({ from, to });
+      return { coverage: { chatsRead: 1, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false },
+        evidence: [{ id: 'observed', source: 'oncall', text: 'Please repeat the reproduction step.', at: to }] };
+    },
     analyzer: () => ({ analyze: async () => {
       await deferredAnalysis?.wait();
       if (analysisError) throw analysisError;
@@ -87,8 +94,12 @@ function fixture() {
     refreshCard: async (proposal, current) => {
       if (current()) refreshed.push(proposal);
     },
-    suggestSwitch: async (recipient, error, _runId, current) => {
-      if (current()) switchSuggestions.push(`${recipient}:${error}`);
+    suggestSwitch: async (recipient, error, runId, current) => {
+      if (!current()) throw new Error('stale');
+      switchAttempts.push(runId);
+      if (failSwitch) throw new Error('send_failed');
+      switchSuggestions.push(`${recipient}:${error}`);
+      await deferredSwitch?.wait();
     },
     notifyStarted: async (recipient, runId, current) => {
       if (current()) startNotices.push(`${recipient}:${runId}`);
@@ -96,8 +107,10 @@ function fixture() {
   });
   const runtime = create();
   const store = new ImprovementStore(dataDir, appId, () => now);
-  return { dataDir, runtime, store, create, bot, config, refreshed, pairOwners, switchSuggestions, startNotices,
+  return { dataDir, runtime, store, create, bot, config, refreshed, pairOwners, switchSuggestions, switchAttempts, startNotices, collectionWindows,
     failAnalysis: (error: Error | undefined) => { analysisError = error; },
+    failSwitch: (value: boolean) => { failSwitch = value; },
+    blockSwitch: () => deferredSwitch = heldOperation(),
     answerWith: (output: string | undefined) => { analysisOutput = output; },
     setTime: (value: number) => { now = value; }, setOwner: (value: string) => { currentOwner = value; },
     pairingNonce: () => pairingNonce, setReady: (value: boolean) => { ready = value; }, blockAnalyzer: () => deferredAnalysis = heldOperation(),
@@ -106,6 +119,7 @@ function fixture() {
       runtime.stop();
       deferredAnalysis?.complete();
       deferredNotification?.complete();
+      deferredSwitch?.complete();
       deferredPair?.complete();
       rmSync(dataDir, { recursive: true, force: true });
     },
@@ -419,6 +433,69 @@ it('does not offer the switch when the bot already reviews with its CLI', async 
     await waitForRunToSettle(f.runtime);
     expect(f.store.read().run?.state).toBe('failed');
     expect(f.switchSuggestions).toEqual([]);
+  } finally { f.dispose(); }
+});
+
+it('retries a failed switch delivery after restart and reuses its delivery ID', async () => {
+  const f = fixture();
+  let resumed: ReturnType<typeof f.create> | undefined;
+  try {
+    f.failAnalysis(new Error('isolated_cli_unsupported'));
+    f.failSwitch(true);
+    await claimRun(f.runtime, 'switch-first');
+    await waitForRunToSettle(f.runtime);
+    expect(f.switchSuggestions).toEqual([]);
+    const noticeId = f.switchAttempts[0];
+    expect(noticeId).toBeTruthy();
+    f.runtime.stop();
+
+    f.failSwitch(false);
+    resumed = f.create();
+    await claimRun(resumed, 'switch-retry');
+    await waitForRunToSettle(resumed);
+    await claimRun(resumed, 'switch-repeat');
+    await waitForRunToSettle(resumed);
+    expect(f.switchAttempts).toEqual([noticeId, noticeId]);
+    expect(f.switchSuggestions).toEqual([`${owner}:isolated_cli_unsupported`]);
+  } finally { resumed?.stop(); f.dispose(); }
+});
+
+it('allows a manual rerun while the switch card delivery awaits its receipt', async () => {
+  const f = fixture();
+  try {
+    const delivery = f.blockSwitch();
+    f.failAnalysis(new Error('isolated_cli_unsupported'));
+    await claimRun(f.runtime, 'before-switch');
+    await delivery.entered;
+    f.bot.oncallSelfImprovement = { ...f.config, analyzer: { kind: 'bot-cli' } };
+    f.runtime.configChanged();
+    f.failAnalysis(undefined);
+    await vi.waitFor(async () => expect((await f.runtime.run('after-switch')).status).toBe('claimed'));
+    await waitForRunToSettle(f.runtime);
+    expect(f.store.read().run).toMatchObject({ key: 'after-switch', state: 'done' });
+    delivery.complete();
+    await vi.waitFor(() => expect(f.store.read().switchNotice?.sent).toBe(true));
+  } finally { f.dispose(); }
+});
+
+it('uses consecutive scheduled cutoffs even when a weekly run starts late', async () => {
+  const f = fixture();
+  try {
+    f.bot.oncallSelfImprovement = { ...f.config, weekdays: [2] };
+    expect((await f.runtime.check()).state).toBe('ready');
+    const due = day + 60 * 60_000;
+    const week = 7 * 24 * 60 * 60_000;
+    f.setTime(due + 5 * 60_000);
+    await vi.waitFor(async () => {
+      await f.runtime.tick();
+      expect(f.store.read().run).toMatchObject({ date: '2026-07-14', state: 'done' });
+    });
+    f.setTime(due + week + 10 * 60_000);
+    await vi.waitFor(async () => {
+      await f.runtime.tick();
+      expect(f.store.read().run).toMatchObject({ date: '2026-07-21', state: 'done' });
+    });
+    expect(f.collectionWindows).toEqual([{ from: due - week, to: due - 1 }, { from: due, to: due + week - 1 }]);
   } finally { f.dispose(); }
 });
 
