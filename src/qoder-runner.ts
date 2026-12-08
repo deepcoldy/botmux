@@ -455,6 +455,7 @@ async function drain(): Promise<void> {
           chatId: nativeEnv.BOTMUX_CHAT_ID ?? '',
           rootMessageId: nativeEnv.BOTMUX_ROOT_MESSAGE_ID,
           originTurnId: turn.turnId,
+          originDispatchAttempt: turn.dispatchAttempt,
           env: nativeEnv,
         });
         const budgetInteractionHandler = bindQoderTurnBudget(budget, controller.signal);

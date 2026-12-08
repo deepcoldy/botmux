@@ -63,7 +63,15 @@ export function parseCodexUserInputQuestions(params: unknown): Array<{ id: strin
     });
     // AskOption has no description field. Include native descriptions in the
     // question text so users see the tradeoffs before choosing a label.
-    return { id, question: { prompt: [prompt, ...details].join('\n\n'), multiSelect: q.multiSelect === true, options } };
+    return {
+      id,
+      question: {
+        prompt: [prompt, ...details].join('\n\n'),
+        multiSelect: q.multiSelect === true,
+        ...(q.allowCustom === false ? { allowCustom: false } : {}),
+        options,
+      },
+    };
   });
 }
 
@@ -90,6 +98,23 @@ export function codexUserInputAnswer(
     const custom = result.customAnswers?.[index]?.trim();
     // Codex's own picker sends a note typed next to an option as one more entry, `user_note: …`.
     const note = result.notes?.[index]?.trim();
+    if (entry.question.allowCustom === false) {
+      const hasAnyCustom = result.customAnswers?.some(value => value?.trim()) ?? false;
+      const hasAnyNote = result.notes?.some(value => value?.trim()) ?? false;
+      if (
+        typeof result.by !== 'string'
+        || !result.by.trim()
+        || comment
+        || custom
+        || note
+        || hasAnyCustom
+        || hasAnyNote
+        || (!selected.length && !entry.question.multiSelect)
+      ) {
+        throw new Error('ask not answered (cancelled: custom input disallowed)');
+      }
+      return [entry.id, { answers: [...selected] }];
+    }
     const values = custom ? [custom] : selected.length ? [...selected, ...(note ? [`user_note: ${note}`] : [])]
       : comment ? [comment] : [];
     if (!values.length && !entry.question.multiSelect) {
