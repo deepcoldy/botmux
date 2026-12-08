@@ -12761,6 +12761,24 @@ describe('handleCommand', () => {
     expect(deps.sessionReply).toHaveBeenCalledTimes(1);
   });
 
+  it('does not add the /btw receipt reaction when the bot disables status reactions', async () => {
+    const { sendCodexAppBtw } = await import('../src/core/worker-pool.js');
+    const previousGetBot = vi.mocked(getBot).getMockImplementation()!;
+    vi.mocked(getBot).mockImplementation(((id?: string) => {
+      const bot = previousGetBot(id as any) as any;
+      return { ...bot, config: { ...bot.config, silentTurnReactions: true } };
+    }) as any);
+    onTestFinished(() => { vi.mocked(getBot).mockImplementation(previousGetBot); });
+    const ds = makeLegacyLarkSession({ session: makeSession({ cliId: 'codex-app', cliSessionId: 'native-parent' }) });
+    const deps = { ...makeDeps(ds), admitTaskPrompt: vi.fn(async () => true) };
+    const message = makeLarkMessage('/btw Where is the report?', { chatId: CHAT_ID, messageId: 'om_side_silent_reactions' });
+
+    await handleCommand('/btw', ROOT_ID, message, deps, LARK_APP_ID);
+
+    expect(sendCodexAppBtw).toHaveBeenCalledTimes(1);
+    expect(addReaction).not.toHaveBeenCalled();
+  });
+
   it('rejects a /btw post that includes an embedded image', async () => {
     const { sendCodexAppBtw } = await import('../src/core/worker-pool.js');
     const { parseApiMessage } = await import('../src/im/lark/message-parser.js');
