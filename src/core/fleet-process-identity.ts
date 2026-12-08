@@ -2,7 +2,6 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readlinkSync } from 'node:fs';
 import {
   DEFAULT_PROCESS_IDENTITY_TIMEOUT_MS,
-  RETRY_PROCESS_IDENTITY_TIMEOUT_MS,
   readFleetDurableProcessIdentity,
   readPosixFleetProcessSnapshot,
 } from '../utils/process-identity.js';
@@ -33,7 +32,16 @@ export interface FleetProcessIdentityRuntime {
 
 export interface InspectFleetProcessOptions {
   timeoutMs?: number;
-  /** Retry once with a longer timeout when the first probe is `unverifiable` while PID exists. Set 0 to disable. */
+  /**
+   * Opt-in: when the first inspection is `unverifiable` but the PID still
+   * exists, run the whole inspection once more with this timeout (the
+   * `botmux status` snapshot passes `RETRY_PROCESS_IDENTITY_TIMEOUT_MS`).
+   * Omit or set `<= 0` for the shared default of a single inspection: list
+   * scanners (Dashboard connection lists, gateway generation checks, the
+   * retire kill loop) bind each PID once per scan and count every probe as a
+   * `ps` fork, so an implicit second round doubles their call count and
+   * breaks the once-per-list contract.
+   */
   retryTimeoutMs?: number;
 }
 
@@ -212,8 +220,8 @@ export function inspectFleetProcess(
     options?.timeoutMs,
   );
   if (firstResult.status !== 'unverifiable') return firstResult;
-  const retryTimeoutMs = options?.retryTimeoutMs ?? RETRY_PROCESS_IDENTITY_TIMEOUT_MS;
-  if (retryTimeoutMs <= 0) return firstResult;
+  const retryTimeoutMs = options?.retryTimeoutMs;
+  if (retryTimeoutMs === undefined || retryTimeoutMs <= 0) return firstResult;
   if (!runtime.pidExists(pid)) return { status: 'stale' };
   return inspectFleetProcessOnce(
     pid,

@@ -4886,8 +4886,14 @@ async function cmdStatus(): Promise<void> {
     isFleetStatusStoppedEmpty,
     readFleetStatusSnapshot,
   } = await import('./core/fleet-runtime.js');
+  const { RETRY_PROCESS_IDENTITY_TIMEOUT_MS } = await import('./utils/process-identity.js');
   const { formatLarkConnectionStatus } = await import('./cli/lark-connection-status.js');
-  const { kind, status } = readFleetStatusSnapshot();
+  // The longer retry is opt-in for the one-shot status command only: shared
+  // list/scan callers keep a single inspection per PID (see
+  // InspectFleetProcessOptions).
+  const { kind, status } = readFleetStatusSnapshot(undefined, undefined, {
+    retryTimeoutMs: RETRY_PROCESS_IDENTITY_TIMEOUT_MS,
+  });
   if (kind === 'unreadable') {
     console.error('❌ 无法读取 fleet-state.json，当前无法确认 daemon 状态。请检查状态文件是否可读且包含有效 JSON。');
     process.exit(1);

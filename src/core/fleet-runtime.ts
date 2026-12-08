@@ -50,6 +50,7 @@ import {
   type FleetProcessAttestation,
   type FleetProcessIdentityRuntime,
   type FleetProcessInspection,
+  type InspectFleetProcessOptions,
   fleetProcessIdentityRuntime,
   inspectSupervisorState,
 } from './fleet-process-identity.js';
@@ -707,11 +708,12 @@ export function readFleetStatus(
 export function readFleetStatusSnapshot(
   statePath: string = fleetStatePath(),
   runtime: FleetProcessIdentityRuntime = fleetProcessIdentityRuntime,
+  options?: InspectFleetProcessOptions,
 ) {
   const { kind, state } = readFleetStateSnapshot(statePath);
   const status = projectFleetStatus(state);
   if (state && state.supervisorPid > 1) {
-    const inspection = inspectSupervisorState(state, runtime);
+    const inspection = inspectSupervisorState(state, runtime, options);
     status.supervisorVerification = inspection.status;
     status.supervisorAlive = inspection.status === 'exact';
   } else {

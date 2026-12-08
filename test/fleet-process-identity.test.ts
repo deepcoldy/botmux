@@ -210,6 +210,8 @@ describe('fleet process identity', () => {
       undefined,
       cmd => cmd.includes('__supervisor'),
       deps,
+      true,
+      { retryTimeoutMs: 5_000 },
     );
     expect(result.status).toBe('exact');
     expect(timeouts[0]).toBeUndefined();
@@ -226,7 +228,32 @@ describe('fleet process identity', () => {
       pidExists: () => ++existsCalls === 1,
     };
 
-    expect(inspectFleetProcess(61, 'boot-a:123', undefined, () => true, deps)).toEqual({ status: 'stale' });
+    expect(inspectFleetProcess(61, 'boot-a:123', undefined, () => true, deps, true, { retryTimeoutMs: 5_000 })).toEqual({ status: 'stale' });
+    expect(readIdentity).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a single inspection by default; the longer retry is opt-in', () => {
+    const readIdentity = vi.fn(() => undefined);
+    const deps: FleetProcessIdentityRuntime = {
+      readIdentity,
+      readCommandLine: () => undefined,
+      readPidNamespace: () => undefined,
+      pidExists: () => true,
+    };
+
+    // Shared list/scan callers pass no options: an unverifiable alive PID is
+    // probed once per scan (the WeCom dashboard process-probes list pins this
+    // call count because every identity read is a `ps` fork on macOS).
+    expect(inspectFleetProcess(61, 'lstart-utc-v1:Tue Dec  8 07:27:50 2026', undefined, () => true, deps)).toEqual({
+      status: 'unverifiable',
+    });
+    expect(readIdentity).toHaveBeenCalledOnce();
+
+    // An explicit non-positive retry timeout also keeps the single inspection.
+    readIdentity.mockClear();
+    expect(inspectFleetProcess(61, 'lstart-utc-v1:Tue Dec  8 07:27:50 2026', undefined, () => true, deps, true, {
+      retryTimeoutMs: 0,
+    })).toEqual({ status: 'unverifiable' });
     expect(readIdentity).toHaveBeenCalledOnce();
   });
 
