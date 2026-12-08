@@ -38,7 +38,7 @@ vi.mock('../src/bot-registry.js', () => ({
   effectiveDefaultWorkingDir: vi.fn(() => '/tmp'),
 }));
 
-vi.mock('../src/services/groups-store.js', () => ({ isInChat: vi.fn(async () => true) }));
+vi.mock('../src/services/groups-store.js', () => ({ botInChat: vi.fn(async () => true) }));
 vi.mock('../src/services/oncall-store.js', () => ({ getOncallStatus: vi.fn(() => undefined) }));
 
 let sessionSeq = 0;

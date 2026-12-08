@@ -14,6 +14,7 @@ const chatUpdateStub = vi.fn();
 const chatLinkStub = vi.fn();
 // chatMembers.create mocks the bot-add call (configurable per test).
 const chatMembersCreateStub = vi.fn();
+const chatMembershipStub = vi.fn();
 let chatListItems: Array<Record<string, unknown>>;
 
 // Mock bot-registry's getBotClient — that's where groups-store imports from.
@@ -24,7 +25,7 @@ vi.mock('../src/bot-registry.js', () => ({
   getBotClient: vi.fn().mockImplementation(() => ({
     request: vi.fn().mockImplementation(async ({ url }: { url: string }) => {
       if (url.includes('/members/is_in_chat')) {
-        return { code: 0, data: { is_in_chat: true } };
+        return chatMembershipStub();
       }
       if (/\/open-apis\/im\/v1\/chats$/.test(url)) {
         return {
@@ -64,6 +65,7 @@ const chatManagersAddStub = vi.fn();
 import {
   listChats,
   isInChat,
+  botInChat,
   addBotToChat,
   createChat,
   transferChatOwner,
@@ -79,6 +81,7 @@ describe('groups-store wrappers', () => {
     chatLinkStub.mockReset();
     chatManagersAddStub.mockReset();
     chatMembersCreateStub.mockReset();
+    chatMembershipStub.mockReset().mockResolvedValue({ code: 0, data: { is_in_chat: true } });
     chatMembersCreateStub.mockResolvedValue({
       code: 0,
       data: { invalid_id_list: ['cli_X'] },
@@ -127,6 +130,32 @@ describe('groups-store wrappers', () => {
 
   it('isInChat returns boolean', async () => {
     expect(await isInChat('appA', 'c1')).toBe(true);
+  });
+
+  it.each([
+    [{ code: 0, data: { is_in_chat: true } }, true],
+    [{ code: 0, data: { is_in_chat: false } }, false],
+    [{ code: 230002 }, false],
+    [{ code: 232009 }, false],
+    [{ code: 99991672 }, undefined],
+    [null, undefined],
+    [{ code: 0 }, undefined],
+    [{ code: 0, data: {} }, undefined],
+    [{ code: 0, data: { is_in_chat: 'false' } }, undefined],
+    [{ data: { is_in_chat: true } }, undefined],
+  ])('interprets membership response %j as %s', async (response, expected) => {
+    chatMembershipStub.mockResolvedValueOnce(response);
+    await expect(botInChat('appA', 'c1')).resolves.toBe(expected);
+  });
+
+  it.each([
+    [{ response: { status: 403 } }, undefined],
+    [{ response: { status: 429 } }, undefined],
+    [new Error('ETIMEDOUT'), undefined],
+    [{ response: { status: 400, data: { code: 230002 } } }, false],
+  ])('interprets failed membership lookup %j as %s', async (error, expected) => {
+    chatMembershipStub.mockRejectedValueOnce(error);
+    await expect(botInChat('appA', 'c1')).resolves.toBe(expected);
   });
 
   it('renameChat reads the current chat then updates its name with the same bot identity', async () => {

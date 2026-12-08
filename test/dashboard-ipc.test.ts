@@ -14129,7 +14129,7 @@ describe('role profile IPC routes', () => {
         sender: { id: 'ou_allowed', sender_type: 'user', sender_name: '张三' },
       },
     ]);
-    const inChatSpy = vi.spyOn(groupsStore, 'isInChat').mockResolvedValue(true);
+    const inChatSpy = vi.spyOn(groupsStore, 'botInChat').mockResolvedValue(true);
     const chatModeSpy = vi.spyOn(larkClient, 'getChatMode').mockResolvedValue('topic');
     const messageChatSpy = vi.spyOn(larkClient, 'getMessageChatId').mockResolvedValue('oc_alerts');
     const forkSpy = vi.spyOn(workerPool, 'forkWorker').mockImplementation(() => {});
@@ -14206,7 +14206,7 @@ describe('role profile IPC routes', () => {
         sender: { id: 'ou_allowed', sender_type: 'user', sender_name: '张三' },
       },
     ]);
-    const inChatSpy = vi.spyOn(groupsStore, 'isInChat').mockResolvedValue(true);
+    const inChatSpy = vi.spyOn(groupsStore, 'botInChat').mockResolvedValue(true);
     const chatModeSpy = vi.spyOn(larkClient, 'getChatMode').mockResolvedValue('topic');
     const messageChatSpy = vi.spyOn(larkClient, 'getMessageChatId').mockResolvedValue('oc_alerts');
     const forkSpy = vi.spyOn(workerPool, 'forkWorker').mockImplementation(() => true);
@@ -14283,7 +14283,7 @@ describe('role profile IPC routes', () => {
       message_id: 'om_silent_source', create_time: String(Date.now() - 5_000), msg_type: 'text',
       body: { content: JSON.stringify({ text: 'CPU alert' }) }, sender: { id: 'ou_sender', sender_type: 'user' },
     }]);
-    const inChatSpy = vi.spyOn(groupsStore, 'isInChat').mockResolvedValue(true);
+    const inChatSpy = vi.spyOn(groupsStore, 'botInChat').mockResolvedValue(true);
     const chatModeSpy = vi.spyOn(larkClient, 'getChatMode').mockResolvedValue('topic');
     const messageChatSpy = vi.spyOn(larkClient, 'getMessageChatId').mockResolvedValue('oc_alerts');
     const topicSpy = vi.spyOn(larkClient, 'sendMessage');
@@ -14351,7 +14351,7 @@ describe('role profile IPC routes', () => {
         mentions: [{ key: '@_user_1', id: recipient, id_type: 'open_id', name: 'bot' }],
       },
     ]);
-    const inChatSpy = vi.spyOn(groupsStore, 'isInChat').mockResolvedValue(true);
+    const inChatSpy = vi.spyOn(groupsStore, 'botInChat').mockResolvedValue(true);
     const chatModeSpy = vi.spyOn(larkClient, 'getChatMode').mockResolvedValue('topic');
     const messageChatSpy = vi.spyOn(larkClient, 'getMessageChatId').mockResolvedValue('oc_alerts');
     const forkSpy = vi.spyOn(workerPool, 'forkWorker').mockImplementation(() => {});
@@ -14419,7 +14419,7 @@ describe('role profile IPC routes', () => {
         sender: { id: 'ou_allowed', sender_type: 'user', sender_name: '张三' },
       },
     ]);
-    const inChatSpy = vi.spyOn(groupsStore, 'isInChat').mockResolvedValue(true);
+    const inChatSpy = vi.spyOn(groupsStore, 'botInChat').mockResolvedValue(true);
     const chatModeSpy = vi.spyOn(larkClient, 'getChatMode').mockResolvedValue('topic');
     const messageChatSpy = vi.spyOn(larkClient, 'getMessageChatId').mockResolvedValue('oc_alerts');
     const forkSpy = vi.spyOn(workerPool, 'forkWorker').mockImplementation(() => {});
@@ -14477,7 +14477,7 @@ describe('role profile IPC routes', () => {
         sender: { id: 'ou_allowed', sender_type: 'user', sender_name: '张三' },
       },
     ]);
-    const inChatSpy = vi.spyOn(groupsStore, 'isInChat').mockResolvedValue(true);
+    const inChatSpy = vi.spyOn(groupsStore, 'botInChat').mockResolvedValue(true);
     const chatModeSpy = vi.spyOn(larkClient, 'getChatMode').mockResolvedValue('topic');
     const messageChatSpy = vi.spyOn(larkClient, 'getMessageChatId').mockResolvedValue('oc_alerts');
     const forkSpy = vi.spyOn(workerPool, 'forkWorker').mockImplementation(() => {});
@@ -15209,7 +15209,7 @@ describe('core-only public routes + readiness barrier (behavioral)', () => {
     registerBot({ larkAppId: 'local_smoke', larkAppSecret: 'fixture', cliId: 'codex', workingDir: process.cwd() });
     handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
     const admission = vi.spyOn(runAsModule, 'resolveRunAs').mockResolvedValue({ ok: false, reason });
-    const inChat = vi.spyOn(groupsStore, 'isInChat').mockResolvedValue(true);
+    const inChat = vi.spyOn(groupsStore, 'botInChat').mockResolvedValue(true);
     const previousSessions = workerPool.getActiveSessionsRegistry();
     const ds: any = { larkAppId: 'local_smoke', chatId: 'oc_runas_chat', chatType: 'group', scope: 'thread',
       session: { sessionId: 'runas-session', status: 'active', chatId: 'oc_runas_chat' } };
