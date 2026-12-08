@@ -65,7 +65,7 @@ describe('bots.json steward', () => {
     expect(readFileSync(configPath, 'utf8')).toBe(before);
   });
 
-  it.each([true, [], { layout: 'future' }, { layout: 'table', foreign: true }, { columns: [] }])(
+  it.each([true, [[]], { layout: 'future' }, { layout: 'table', foreign: true }, { columns: [] }])(
     'ignores unreadable nested or sibling card settings %j without disabling the steward', async boardCard => {
       writeBots([
         { larkAppId: 'app_nested', steward: { ...classicSteward, boardCard } },
