@@ -1,5 +1,5 @@
 import { accessSync, constants, existsSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { runBoundedBytedcliChild, BytedcliBrokerError } from '../core/bytedcli-broker-process.js';
 import { GIT_PUSH_COMMAND, validGitPushHost, validGitPushBranch, validGitPushRepo } from '../core/git-push-operation.js';
@@ -66,20 +66,52 @@ function defaultGlobalConfigPaths(env: NodeJS.ProcessEnv, effectiveCwd: string):
   ];
 }
 /**
+ * Remove include* keys from the inherited GIT_CONFIG_COUNT/KEY/VALUE block.
+ * Numbered pairs are the turn's authoritative identity channel (worker-authored
+ * credential.helper / core.askPass / identity pairs), but an `include.path` or
+ * `includeIf.*.path` pair would make Git follow a (possibly broken) chain and
+ * die with exit 128. The block is re-encoded with contiguous indices.
+ */
+function stripIncludeConfigPairs(env: NodeJS.ProcessEnv): void {
+  const count = Number.parseInt(env.GIT_CONFIG_COUNT ?? '', 10);
+  if (!Number.isSafeInteger(count) || count <= 0) return;
+  const pairs: Array<[string, string]> = [];
+  for (let i = 0; i < count; i++) {
+    const key = env[`GIT_CONFIG_KEY_${i}`];
+    if (typeof key !== 'string') continue;
+    if (/^include(?:If\.)?\./i.test(key)) continue;
+    pairs.push([key, env[`GIT_CONFIG_VALUE_${i}`] ?? '']);
+  }
+  delete env.GIT_CONFIG_COUNT;
+  for (const key of Object.keys(env)) {
+    if (/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/.test(key)) delete env[key];
+  }
+  if (pairs.length) {
+    env.GIT_CONFIG_COUNT = String(pairs.length);
+    pairs.forEach(([key, value], i) => {
+      env[`GIT_CONFIG_KEY_${i}`] = key;
+      env[`GIT_CONFIG_VALUE_${i}`] = value;
+    });
+  }
+}
+/**
  * Environment for the client's local Git preparation children. The client only
  * parses the workspace repository and reconstructs the push resources; the
  * host broker performs the write with its own clean environment.
  *
  * Healthy system/global config keeps participating so remote/branch resolution
  * matches a normal `git push` (remote.pushDefault, push.default, ...); only a
- * config location Git cannot read is degraded.
+ * config location Git cannot read is degraded. The full include chain of the
+ * selected file sources is validated asynchronously by
+ * {@link hardenConfigChains} after this synchronous construction.
  *
- * GIT_CONFIG_PARAMETERS is an ambient `-c` channel that can carry
- * include.path to the same broken sources or override resolution past the
- * file scopes; it is dropped for these children. The turn's authoritative Git
- * config pairs travel via GIT_CONFIG_COUNT / GIT_CONFIG_KEY_<n> /
- * GIT_CONFIG_VALUE_<n> (injected by the worker) and are preserved. The
- * caller's process.env is never mutated.
+ * Ambient config-injection channels are removed or constrained:
+ *  - `GIT_CONFIG_PARAMETERS` (shell `-c` channel, can carry include.path): deleted.
+ *  - `GIT_CONFIG` (makes `git config` reads use one file while other Git
+ *    commands merge normal scopes, desynchronizing the client's parsing): deleted.
+ *  - `GIT_CONFIG_COUNT` numbered pairs: include* keys filtered, identity pairs kept.
+ * `GIT_CONFIG_GLOBAL` presence is distinguished from an empty value (empty means
+ * Git disables the global scope). The caller's process.env is never mutated.
  *
  * @param effectiveCwd working directory the Git child ends up in after the
  *   leading `-C` chain (spawn cwd plus each `-C` directory, resolved in order).
@@ -90,17 +122,17 @@ export function gitPushLocalChildEnv(
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base, GIT_TERMINAL_PROMPT: '0' };
   delete env.GIT_CONFIG_PARAMETERS;
-  const explicitGlobal = env.GIT_CONFIG_GLOBAL;
-  if (typeof explicitGlobal === 'string' && explicitGlobal.length > 0) {
-    // An explicit GIT_CONFIG_GLOBAL replaces the default global sources.
+  delete env.GIT_CONFIG;
+  stripIncludeConfigPairs(env);
+  if (env.GIT_CONFIG_GLOBAL !== undefined) {
+    // An explicit selector (including '' which Git treats as "no global file")
+    // replaces the default global sources.
     sanitizeConfigLocation(env, 'GIT_CONFIG_GLOBAL', effectiveCwd);
   } else {
     // The default global scope is two files (~/.gitconfig and the XDG file).
-    // When one source is unreadable (a directory/permissions make Git exit
-    // 128), point GIT_CONFIG_GLOBAL at the sole healthy source instead of
-    // masking the whole scope with /dev/null, which would silently drop the
-    // other healthy source's settings. With no bad source, leave the variable
-    // unset so Git merges both defaults with its normal precedence.
+    // When one source is unreadable at the top level, point GIT_CONFIG_GLOBAL
+    // at the sole healthy source instead of masking the whole scope with
+    // /dev/null; chain-level breakage is handled by hardenConfigChains.
     const healthy: string[] = [];
     let hasUnreadable = false;
     for (const path of defaultGlobalConfigPaths(env, effectiveCwd)) {
@@ -112,6 +144,65 @@ export function gitPushLocalChildEnv(
   // GIT_CONFIG_NOSYSTEM=1 already makes Git skip the system scope entirely.
   if (env.GIT_CONFIG_NOSYSTEM !== '1') sanitizeConfigLocation(env, 'GIT_CONFIG_SYSTEM', effectiveCwd, '/etc/gitconfig');
   return env;
+}
+/**
+ * Bounded real-Git probe of a config file's full include chain. `git config
+ * --file` lists the raw file without following includes, so the candidate is
+ * installed as GIT_CONFIG_GLOBAL/SYSTEM and `git config --list` is run with a
+ * minimal environment; a broken include makes Git exit 128.
+ */
+async function configChainHealthy(
+  file: string,
+  scope: 'global' | 'system',
+  realGit: string,
+  signal: AbortSignal,
+): Promise<boolean> {
+  try {
+    const probeEnv: NodeJS.ProcessEnv = {
+      PATH: '/usr/bin:/bin', HOME: process.env.HOME || homedir(), GIT_TERMINAL_PROMPT: '0',
+    };
+    if (scope === 'global') probeEnv.GIT_CONFIG_GLOBAL = file;
+    else { probeEnv.GIT_CONFIG_SYSTEM = file; probeEnv.GIT_CONFIG_GLOBAL = '/dev/null'; }
+    const result = await runBoundedBytedcliChild({
+      executable: realGit, argv: ['config', '--list'], cwd: tmpdir(), env: probeEnv,
+      signal, timeoutMs: 5_000, outputLimitBytes: 131_072,
+    });
+    return result.exitCode === 0;
+  } catch { return false; }
+}
+/**
+ * Validate the include chains of the file sources selected by
+ * {@link gitPushLocalChildEnv} and downgrade any source whose chain is broken,
+ * preserving a healthy sibling where possible. Runs once per push so every
+ * local child shares the same finalized environment.
+ */
+async function hardenConfigChains(
+  env: NodeJS.ProcessEnv,
+  effectiveCwd: string,
+  realGit: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const globalValue = env.GIT_CONFIG_GLOBAL;
+  if (typeof globalValue === 'string' && globalValue.length > 0 && globalValue !== '/dev/null') {
+    if (!await configChainHealthy(globalValue, 'global', realGit, signal)) env.GIT_CONFIG_GLOBAL = '/dev/null';
+  } else if (globalValue === undefined) {
+    const paths = defaultGlobalConfigPaths(env, effectiveCwd);
+    const healthy: string[] = [];
+    let broken = false;
+    for (const path of paths) {
+      if (!existsSync(path)) continue;
+      if (await configChainHealthy(path, 'global', realGit, signal)) healthy.push(path); else broken = true;
+    }
+    if (broken) env.GIT_CONFIG_GLOBAL = healthy.length === 1 ? healthy[0]! : '/dev/null';
+  }
+  if (env.GIT_CONFIG_NOSYSTEM !== '1') {
+    const systemValue = env.GIT_CONFIG_SYSTEM;
+    if (typeof systemValue === 'string' && systemValue.length > 0 && systemValue !== '/dev/null') {
+      if (!await configChainHealthy(systemValue, 'system', realGit, signal)) env.GIT_CONFIG_SYSTEM = '/dev/null';
+    } else if (systemValue === undefined && existsSync('/etc/gitconfig')) {
+      if (!await configChainHealthy('/etc/gitconfig', 'system', realGit, signal)) env.GIT_CONFIG_SYSTEM = '/dev/null';
+    }
+  }
 }
 function repoFromUrl(value: string, host: string): string {
   let repo: string;
@@ -147,6 +238,10 @@ export async function runGitPushClient(options: GitPushClientOptions): Promise<n
     // Git applies the leading -C chain before resolving relative config paths.
     let effectiveGitCwd = spawnCwd;
     for (const dir of cwdDirs) effectiveGitCwd = resolve(effectiveGitCwd, dir);
+    // Build the child environment once and validate every selected config
+    // source's include chain so all local children share the same sanitized env.
+    const childEnv = gitPushLocalChildEnv(process.env, effectiveGitCwd);
+    await hardenConfigChains(childEnv, effectiveGitCwd, options.realGit, controller.signal);
     let setUpstream = false; const positionals: string[] = []; let separator = false;
     for (; index < argv.length; index++) {
       const arg = argv[index]!;
@@ -160,7 +255,7 @@ export async function runGitPushClient(options: GitPushClientOptions): Promise<n
     const local = async (args: readonly string[], max = BYTEDCLI_EXEC_LIMITS.inputBytes, allowMissing = false) => {
       const result = await runBoundedBytedcliChild({ executable: options.realGit, argv: [...globals,
         '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], cwd: spawnCwd,
-        env: gitPushLocalChildEnv(process.env, effectiveGitCwd),
+        env: childEnv,
         signal: controller.signal, timeoutMs: 30_000, outputLimitBytes: max });
       if (result.exitCode !== 0 && !(allowMissing && result.exitCode === 1)) fail('git_push_local_preparation_failed');
       return result;

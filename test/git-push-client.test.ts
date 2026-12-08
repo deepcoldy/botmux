@@ -271,6 +271,99 @@ describe.skipIf(process.platform === 'win32')('mixed-mode Git push client', () =
     expect(parseBytedcliOperation(request.argv, request.inputs).resources)
       .toEqual({ repo: 'ecom/backup', branch: 'topic/test', commit: f.base });
   });
+  it('keeps an empty GIT_CONFIG_GLOBAL as global-disabled instead of enumerating defaults', async () => {
+    const f = fixture();
+    f.git('remote', 'add', 'backup', 'git@code.example.com:ecom/backup.git');
+    const fakeHome = join(f.root, 'empty-global-home'); mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(join(fakeHome, '.gitconfig'));
+    const xdgHome = join(f.root, 'empty-global-xdg');
+    mkdirSync(join(xdgHome, 'git'), { recursive: true });
+    writeFileSync(join(xdgHome, 'git', 'config'), '[remote]\n\tpushDefault = backup\n');
+    vi.stubEnv('HOME', fakeHome);
+    vi.stubEnv('XDG_CONFIG_HOME', xdgHome);
+    vi.stubEnv('GIT_CONFIG_GLOBAL', '');
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    let request: any;
+    const port = await host((body, _req, res) => { request = body; reply(body, res); });
+    const invocation = run(f, port, ['push']);
+    expect(await invocation.result).toBe(0);
+    expect(parseBytedcliOperation(request.argv, request.inputs).resources)
+      .toEqual({ repo: 'ecom/mix', branch: 'topic/test', commit: f.base });
+  });
+  it('detects a broken nested include in the default HOME config and keeps the healthy XDG source', async () => {
+    const f = fixture();
+    f.git('remote', 'add', 'backup', 'git@code.example.com:ecom/backup.git');
+    const badInclude = join(f.root, 'bad-include-dir'); mkdirSync(badInclude);
+    const fakeHome = join(f.root, 'include-home'); mkdirSync(fakeHome, { recursive: true });
+    writeFileSync(join(fakeHome, '.gitconfig'), `[include]\n\tpath = ${badInclude}\n`);
+    const xdgHome = join(f.root, 'include-xdg');
+    mkdirSync(join(xdgHome, 'git'), { recursive: true });
+    writeFileSync(join(xdgHome, 'git', 'config'), '[remote]\n\tpushDefault = backup\n');
+    vi.stubEnv('HOME', fakeHome);
+    vi.stubEnv('XDG_CONFIG_HOME', xdgHome);
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    let request: any;
+    const port = await host((body, _req, res) => { request = body; reply(body, res); });
+    const invocation = run(f, port, ['push']);
+    expect(await invocation.result).toBe(0);
+    expect(invocation.stderr()).toBe('');
+    expect(parseBytedcliOperation(request.argv, request.inputs).resources)
+      .toEqual({ repo: 'ecom/backup', branch: 'topic/test', commit: f.base });
+  });
+  it('degrades an explicit GIT_CONFIG_GLOBAL whose readable file has a broken nested include', async () => {
+    const f = fixture();
+    const badInclude = join(f.root, 'explicit-bad-include'); mkdirSync(badInclude);
+    const globalConfig = join(f.root, 'global-with-bad-include.gitconfig');
+    writeFileSync(globalConfig, `[include]\n\tpath = ${badInclude}\n`);
+    vi.stubEnv('GIT_CONFIG_GLOBAL', globalConfig);
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    let request: any;
+    const port = await host((body, _req, res) => { request = body; reply(body, res); });
+    const invocation = run(f, port, ['push']);
+    expect(await invocation.result).toBe(0);
+    expect(parseBytedcliOperation(request.argv, request.inputs).resources)
+      .toEqual({ repo: 'ecom/mix', branch: 'topic/test', commit: f.base });
+  });
+  it('filters include.path pairs from the inherited GIT_CONFIG_COUNT block', async () => {
+    const f = fixture();
+    const badInclude = join(f.root, 'count-bad-include'); mkdirSync(badInclude);
+    vi.stubEnv('GIT_CONFIG_COUNT', '1');
+    vi.stubEnv('GIT_CONFIG_KEY_0', 'include.path');
+    vi.stubEnv('GIT_CONFIG_VALUE_0', badInclude);
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    let request: any;
+    const port = await host((body, _req, res) => { request = body; reply(body, res); });
+    const invocation = run(f, port, ['push']);
+    expect(await invocation.result).toBe(0);
+    expect(invocation.stderr()).toBe('');
+    expect(parseBytedcliOperation(request.argv, request.inputs).resources)
+      .toEqual({ repo: 'ecom/mix', branch: 'topic/test', commit: f.base });
+  });
+  it('removes an inherited GIT_CONFIG directory selector so config queries do not fail', async () => {
+    const f = fixture();
+    mkdirSync(join(f.root, 'git-config-dir'));
+    vi.stubEnv('GIT_CONFIG', join(f.root, 'git-config-dir'));
+    const port = await host((_body, _req, res) => reply(_body, res));
+    const invocation = run(f, port, ['push']);
+    expect(await invocation.result).toBe(0);
+  });
+  it('ignores a valid GIT_CONFIG single file that would otherwise retarget resolution', async () => {
+    const f = fixture();
+    f.git('remote', 'add', 'backup', 'git@code.example.com:ecom/backup.git');
+    const singleConfig = join(f.root, 'single.gitconfig');
+    writeFileSync(singleConfig, '[remote]\n\tpushDefault = backup\n');
+    vi.stubEnv('GIT_CONFIG', singleConfig);
+    let request: any;
+    const port = await host((body, _req, res) => { request = body; reply(body, res); });
+    const invocation = run(f, port, ['push']);
+    expect(await invocation.result).toBe(0);
+    expect(parseBytedcliOperation(request.argv, request.inputs).resources)
+      .toEqual({ repo: 'ecom/mix', branch: 'topic/test', commit: f.base });
+  });
   it.each([
     ['push', '--force', 'origin'], ['push', '--delete', 'origin', 'master'], ['push', '--mirror'],
     ['-c', 'remote.origin.url=https://elsewhere/repo', 'push'], ['push', 'https://elsewhere/repo'],
@@ -398,5 +491,28 @@ describe('gitPushLocalChildEnv', () => {
     writeFileSync(join(cleanHome, '.gitconfig'), '[user]\n\tname = T\n');
     const clean = gitPushLocalChildEnv({ HOME: cleanHome });
     expect(clean.GIT_CONFIG_GLOBAL).toBeUndefined();
+  });
+  it('drops the GIT_CONFIG selector and include* COUNT pairs while keeping identity pairs', () => {
+    const env = gitPushLocalChildEnv({
+      GIT_CONFIG: '/etc/other.gitconfig',
+      GIT_CONFIG_PARAMETERS: "'x=y'",
+      GIT_CONFIG_COUNT: '3',
+      GIT_CONFIG_KEY_0: 'include.path', GIT_CONFIG_VALUE_0: '/bad/dir',
+      GIT_CONFIG_KEY_1: 'credential.helper', GIT_CONFIG_VALUE_1: '',
+      GIT_CONFIG_KEY_2: 'core.askPass', GIT_CONFIG_VALUE_2: '/bin/true',
+    });
+    expect(env.GIT_CONFIG).toBeUndefined();
+    expect(env.GIT_CONFIG_PARAMETERS).toBeUndefined();
+    expect(env.GIT_CONFIG_COUNT).toBe('2');
+    expect(env.GIT_CONFIG_KEY_0).toBe('credential.helper');
+    expect(env.GIT_CONFIG_VALUE_0).toBe('');
+    expect(env.GIT_CONFIG_KEY_1).toBe('core.askPass');
+    expect(env.GIT_CONFIG_VALUE_1).toBe('/bin/true');
+    expect(env.GIT_CONFIG_KEY_2).toBeUndefined();
+    expect(env.GIT_CONFIG_VALUE_2).toBeUndefined();
+  });
+  it('keeps an empty GIT_CONFIG_GLOBAL as an explicit disabled selector', () => {
+    const env = gitPushLocalChildEnv({ GIT_CONFIG_GLOBAL: '', HOME: '/nonexistent-home-pr4870' });
+    expect(env.GIT_CONFIG_GLOBAL).toBe('');
   });
 });
