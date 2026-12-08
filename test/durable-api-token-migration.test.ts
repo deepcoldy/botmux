@@ -6,9 +6,11 @@ import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-c
 import { createApiToken, revokeApiToken } from '../src/dashboard/api-tokens.js';
 import {
   DURABLE_API_TOKEN_PREFIX,
+  DURABLE_API_TOKEN_MIGRATION_SEEN_PREFIX,
   createDurableApiTokenStore,
   migrateLocalApiTokensIntoDurable,
 } from '../src/services/durable-api-token-store.js';
+import { createDurableAuxiliaryGc } from '../src/services/durable-auxiliary-gc.js';
 
 const dirs: string[] = [];
 
@@ -139,5 +141,75 @@ describe('migrateLocalApiTokensIntoDurable (R2-P2-3 upgrade path)', () => {
     });
     expect(page.records).toHaveLength(2);
     second.store.close();
+  });
+
+  it('R3-P1: a revoked token removed by GC is not re-imported from the frozen local file', async () => {
+    const { store, tokensPath, clock } = setup();
+    const legacy = createApiToken({
+      name: 'never-expires', scopes: ['status:read'], ttl: 'never',
+      tokensPath, now: () => clock.value,
+    });
+
+    const first = await migrateLocalApiTokensIntoDurable({ store, ownerId: 'm:1', tokensPath });
+    expect(first.imported).toBe(1);
+    const durable = createDurableApiTokenStore({
+      store, ownerId: 'dashboard:1', now: () => clock.value, sleep: async () => undefined,
+    });
+    expect(await durable.verify(legacy.token)).toMatchObject({ ok: true });
+
+    await durable.revoke(legacy.record.id);
+    const second = await migrateLocalApiTokensIntoDurable({ store, ownerId: 'm:2', tokensPath });
+    expect(second.imported).toBe(0);
+    expect(await durable.verify(legacy.token)).toEqual({ ok: false, reason: 'revoked' });
+
+    // Advance past the 30-day retention grace and run the unified GC.
+    clock.value += 31 * 24 * 60 * 60_000;
+    const gc = createDurableAuxiliaryGc({ store, ownerId: 'gc:1', now: () => clock.value });
+    const sweep = await gc.sweepOnce();
+    expect(sweep.byNamespace['api-token']?.deleted ?? 0).toBe(1);
+    expect(await store.readAuxiliaryState(`${DURABLE_API_TOKEN_PREFIX}${legacy.record.id}`)).toBeUndefined();
+
+    // Simulate a Dashboard restart / another primary CLI invocation re-running migration.
+    const third = await migrateLocalApiTokensIntoDurable({ store, ownerId: 'm:3', tokensPath });
+    // The persistent seen-ID ledger must remember this local id even though the
+    // token row was GC'd; the frozen local active record must not resurrect it.
+    expect(third.imported).toBe(0);
+    const restarted = createDurableApiTokenStore({
+      store, ownerId: 'dashboard:2', now: () => clock.value, sleep: async () => undefined,
+    });
+    expect(await restarted.verify(legacy.token)).toEqual({ ok: false, reason: 'invalid' });
+
+    store.close();
+  });
+
+  it('R3-P1b: a missing receipt for an existing token row is repaired on re-migration', async () => {
+    const { store, tokensPath, clock } = setup();
+    const legacy = createApiToken({
+      name: 'repair-window', scopes: ['status:read'], ttl: 'never',
+      tokensPath, now: () => clock.value,
+    });
+
+    const first = await migrateLocalApiTokensIntoDurable({ store, ownerId: 'm:1', tokensPath });
+    expect(first.imported).toBe(1);
+    const receiptKey = `${DURABLE_API_TOKEN_MIGRATION_SEEN_PREFIX}${legacy.record.id}`;
+    expect(await store.readAuxiliaryState(receiptKey)).toBeDefined();
+
+    // Simulate the half-write window: token row committed, receipt lost.
+    const lease = await store.acquireSessionLease({
+      sessionKey: receiptKey, ownerId: 'repair-writer', leaseDurationMs: 10_000,
+    });
+    if (lease.kind !== 'acquired') throw new Error('expected receipt lease');
+    const deleted = await store.deleteAuxiliaryState!({ lease: lease.lease, expectedRevision: 1 });
+    expect(deleted.kind).toBe('deleted');
+    await store.releaseSessionLease(lease.lease);
+    expect(await store.readAuxiliaryState(receiptKey)).toBeUndefined();
+
+    const second = await migrateLocalApiTokensIntoDurable({ store, ownerId: 'm:2', tokensPath });
+    expect(second.imported).toBe(0);
+    expect(second.existing).toBe(1);
+    // The ledger is repaired without re-importing the token.
+    expect(await store.readAuxiliaryState(receiptKey)).toBeDefined();
+
+    store.close();
   });
 });

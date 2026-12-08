@@ -603,4 +603,169 @@ describe('durable-api-token-store', () => {
 
     store.close();
   });
+
+  it('R3-P2-corrupt: a corrupt newer read keeps the mirror fenced against a stale active read', async () => {
+    const clock = { value: 1_750_000_000_000 };
+    const store = createTempStore(clock);
+    const seeded = createDurableApiTokenStore({
+      store, ownerId: 'seed:1', now: () => clock.value, sleep: async () => undefined,
+    });
+    const victim = createDurableApiTokenStore({
+      store, ownerId: 'replica-b:2', now: () => clock.value, sleep: async () => undefined,
+    });
+
+    const created = await seeded.create({ name: 'sse-corrupt', scopes: ['sessions:read'], ttl: '24h' });
+    const id = created.record.id;
+    const key = durableApiTokenKey(id);
+    const activeRowBeforeCorrupt = await store.readAuxiliaryState(key);
+    expect(activeRowBeforeCorrupt?.revision).toBe(1);
+
+    let resolveStaleRead: (row: unknown) => void = () => undefined;
+    const staleRead = new Promise<unknown>(resolve => { resolveStaleRead = resolve; });
+    const baseRead = store.readAuxiliaryState.bind(store);
+    let intercepted = false;
+    store.readAuxiliaryState = (async (k: string) => {
+      if (k === key && !intercepted) {
+        intercepted = true;
+        return staleRead;
+      }
+      return baseRead(k);
+    }) as typeof store.readAuxiliaryState;
+
+    const staleVerify = victim.verify(created.token);
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    // Overwrite the row with a corrupt revision-2 envelope.
+    const lease = await store.acquireSessionLease({
+      sessionKey: key, ownerId: 'corrupt-writer', leaseDurationMs: 10_000,
+    });
+    if (lease.kind !== 'acquired') throw new Error('expected gate lease');
+    await store.writeAuxiliaryState({
+      lease: lease.lease,
+      expectedRevision: 1,
+      value: { version: 1, type: 'botmux.api-token', id: 'tok_0000000000000000' } as DurableJson,
+    });
+    await store.releaseSessionLease(lease.lease);
+
+    const newerVerify = await victim.verify(created.token);
+    expect(newerVerify).toEqual({ ok: false, reason: 'invalid' });
+
+    resolveStaleRead(activeRowBeforeCorrupt);
+    const staleResult = await staleVerify;
+    expect(staleResult.ok).toBe(true);
+    // The corrupt fail-closed observation must not have deleted the fence; the
+    // stale revision-1 active snapshot must not resurrect the mirror.
+    expect(victim.isCachedTokenLive(id)).toBe(false);
+
+    store.close();
+  });
+
+  it('R3-P2-missing: a missing newer read keeps the mirror fenced against a stale active read', async () => {
+    const clock = { value: 1_750_000_000_000 };
+    const store = createTempStore(clock);
+    const seeded = createDurableApiTokenStore({
+      store, ownerId: 'seed:1', now: () => clock.value, sleep: async () => undefined,
+    });
+    const victim = createDurableApiTokenStore({
+      store, ownerId: 'replica-b:2', now: () => clock.value, sleep: async () => undefined,
+    });
+
+    const created = await seeded.create({ name: 'sse-missing', scopes: ['sessions:read'], ttl: '24h' });
+    const id = created.record.id;
+    const key = durableApiTokenKey(id);
+    const activeRowBeforeDelete = await store.readAuxiliaryState(key);
+    expect(activeRowBeforeDelete?.revision).toBe(1);
+
+    let resolveStaleRead: (row: unknown) => void = () => undefined;
+    const staleRead = new Promise<unknown>(resolve => { resolveStaleRead = resolve; });
+    const baseRead = store.readAuxiliaryState.bind(store);
+    let intercepted = false;
+    store.readAuxiliaryState = (async (k: string) => {
+      if (k === key && !intercepted) {
+        intercepted = true;
+        return staleRead;
+      }
+      return baseRead(k);
+    }) as typeof store.readAuxiliaryState;
+
+    const staleVerify = victim.verify(created.token);
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    // Delete the row (e.g. post-retention removal) at revision 1.
+    const lease = await store.acquireSessionLease({
+      sessionKey: key, ownerId: 'gc-writer', leaseDurationMs: 10_000,
+    });
+    if (lease.kind !== 'acquired') throw new Error('expected gate lease');
+    const deleted = await store.deleteAuxiliaryState!({
+      lease: lease.lease, expectedRevision: 1,
+    });
+    expect(deleted.kind).toBe('deleted');
+    await store.releaseSessionLease(lease.lease);
+
+    const newerVerify = await victim.verify(created.token);
+    expect(newerVerify).toEqual({ ok: false, reason: 'invalid' });
+
+    resolveStaleRead(activeRowBeforeDelete);
+    const staleResult = await staleVerify;
+    expect(staleResult.ok).toBe(true);
+    expect(victim.isCachedTokenLive(id)).toBe(false);
+
+    store.close();
+  });
+
+  it('R3-sticky: a local revoke mark at revision 0 survives a later active row revision 1', async () => {
+    const clock = { value: 1_750_000_000_000 };
+    const store = createTempStore(clock);
+    const backend = createDurableApiTokenStore({
+      store, ownerId: 'dashboard:1', now: () => clock.value, sleep: async () => undefined,
+    });
+    const created = await backend.create({ name: 'sticky-only', scopes: ['status:read'] });
+    const id = created.record.id;
+
+    // Local revocation intent without a row revision (peer tombstone teardown).
+    backend.markRevokedLocally(id);
+    expect(backend.isCachedTokenLive(id)).toBe(false);
+
+    // The durable row is still active at revision 1; a verify reads it and would
+    // otherwise overwrite the mirror. The sticky terminal bit must win.
+    const verified = await backend.verify(created.token);
+    expect(verified.ok).toBe(true);
+    expect(backend.isCachedTokenLive(id)).toBe(false);
+
+    store.close();
+  });
+
+  it('R3-gate-renewal: the create-gate lease is renewed while a slow scan is in flight', async () => {
+    const clock = { value: 1_750_000_000_000 };
+    const store = createTempStore(clock);
+
+    let renewCalls = 0;
+    const baseRenew = store.renewSessionLease.bind(store);
+    store.renewSessionLease = (async (input: Parameters<DurableCoordinationStore['renewSessionLease']>[0]) => {
+      if (input.lease.sessionKey === DURABLE_API_TOKEN_CREATE_GATE_KEY) renewCalls += 1;
+      return baseRenew(input);
+    }) as typeof store.renewSessionLease;
+
+    const baseList = store.listAuxiliaryStates!.bind(store);
+    store.listAuxiliaryStates = (async (input: Parameters<NonNullable<DurableCoordinationStore['listAuxiliaryStates']>>[0]) => {
+      if (input.prefix.startsWith(DURABLE_API_TOKEN_PREFIX)) {
+        await new Promise(resolve => setTimeout(resolve, 1300)); // slower than the 1s renewal tick
+      }
+      return baseList(input);
+    }) as typeof store.listAuxiliaryStates;
+
+    const backend = createDurableApiTokenStore({
+      store,
+      ownerId: 'dashboard-renew:1',
+      now: () => clock.value,
+      sleep: async () => undefined,
+      leaseDurationMs: 3000,
+    });
+
+    const created = await backend.create({ name: 'slow-scan', scopes: ['status:read'] });
+    expect(created.record.id).toMatch(/^tok_[a-f0-9]{16}$/);
+    expect(renewCalls).toBeGreaterThanOrEqual(1);
+
+    store.close();
+  }, 30_000);
 });

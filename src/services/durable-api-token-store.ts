@@ -30,6 +30,15 @@ export const DURABLE_API_TOKEN_TYPE = 'botmux.api-token' as const;
 export const DURABLE_API_TOKEN_PREFIX = 'auxiliary::api-token::id::' as const;
 /** Outside `DURABLE_API_TOKEN_PREFIX` so token listing and retention GC never see it. */
 export const DURABLE_API_TOKEN_CREATE_GATE_KEY = 'auxiliary::api-token::create-gate' as const;
+/**
+ * Persistent ledger of local token ids already imported from a host file. This
+ * prefix is deliberately OUTSIDE `DURABLE_API_TOKEN_PREFIX` (`...::id::`), so
+ * the api-token retention GC never removes receipts: a revoked token row is
+ * pruned 30 days after revocation, but the receipt keeps the id "seen" and a
+ * later migration run must not re-import the frozen local (still-active) record
+ * and resurrect the revoked plaintext token.
+ */
+export const DURABLE_API_TOKEN_MIGRATION_SEEN_PREFIX = 'auxiliary::api-token::migration-seen::id::' as const;
 
 export const DURABLE_API_TOKEN_LEASE_DEFAULT_MS = 10_000;
 export const DURABLE_API_TOKEN_POLL_DEFAULT_MS = 5_000;
@@ -329,7 +338,11 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
     });
   }
 
-  async function withKeyLease<T>(stateKey: string, fn: (lease: SessionLease) => Promise<T>): Promise<T> {
+  async function withKeyLease<T>(
+    stateKey: string,
+    fn: (lease: SessionLease) => Promise<T>,
+    options: { renew?: boolean } = {},
+  ): Promise<T> {
     let lastOccupiedOwner = '';
     for (let attempt = 0; attempt < MAX_LEASE_ATTEMPTS; attempt += 1) {
       let acquired;
@@ -346,9 +359,25 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
         );
       }
       if (acquired.kind === 'acquired') {
+        // Keep long critical sections (e.g. the create-gate scan over many pages
+        // on a slow provider) from expiring while the work is in flight; otherwise
+        // another replica could acquire the gate and bypass the active cap.
+        let renewTimer: ReturnType<typeof setInterval> | undefined;
+        if (options.renew) {
+          const renewIntervalMs = Math.max(1_000, Math.floor(leaseDurationMs / 3));
+          renewTimer = setInterval(() => {
+            void input.store.renewSessionLease({ lease: acquired.lease, leaseDurationMs }).then(result => {
+              if (result.kind === 'stale') {
+                input.onWarn?.(`durable api token lease renewal lost for ${stateKey}`);
+              }
+            }).catch(() => undefined);
+          }, renewIntervalMs);
+          renewTimer.unref?.();
+        }
         try {
           return await fn(acquired.lease);
         } finally {
+          if (renewTimer) clearInterval(renewTimer);
           await input.store.releaseSessionLease(acquired.lease).catch(() => undefined);
         }
       }
@@ -510,7 +539,7 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
         );
       }
       throw new DurableApiTokenStoreError('store_unavailable', 'failed to allocate unique api token id');
-    });
+    }, { renew: true });
   }
 
   async function list(): Promise<ApiTokenPublicRecord[]> {
@@ -619,14 +648,20 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
       return { ok: false, reason: 'store_error' };
     }
     if (!current) {
-      liveMirror.delete(tokenId);
+      // Do NOT delete the mirror entry here: deleting drops the revision
+      // high-water and the sticky revoked bit, so a stale active snapshot
+      // resolving afterwards could resurrect the mirror. A missing row is a
+      // terminal fail-closed observation (unknown or post-retention credential).
+      markRevokedLocally(tokenId);
       return { ok: false, reason: 'invalid' };
     }
     let rec: DurableApiTokenRecord;
     try {
       rec = parseDurableApiTokenRecord(current.value, tokenId);
     } catch (error) {
-      liveMirror.delete(tokenId);
+      // Keep the fence with the corrupt row's revision so an older in-flight
+      // active read cannot downgrade the mirror after this fail-closed verdict.
+      markRevokedLocally(tokenId, current.revision);
       input.onWarn?.(`corrupt durable api token record for ${tokenId}: ${error instanceof Error ? error.message : String(error)}`);
       return { ok: false, reason: 'invalid' };
     }
@@ -853,6 +888,82 @@ export interface MigrateLocalApiTokensResult {
  *   back to the local file (that would re-introduce split-brain and revoked-token
  *   resurrection across replicas).
  */
+async function listAuxiliaryKeyIds(
+  store: DurableCoordinationStore,
+  prefix: string,
+  onWarn?: (message: string) => void,
+): Promise<Set<string>> {
+  const ids = new Set<string>();
+  let afterStateKey: string | undefined;
+  for (let pageIndex = 0; pageIndex < 1024; pageIndex += 1) {
+    let page: { records: DurableAuxiliaryStateRecord[]; nextStateKey?: string };
+    try {
+      page = await store.listAuxiliaryStates!({
+        prefix,
+        ...(afterStateKey !== undefined ? { afterStateKey } : {}),
+        limit: DURABLE_API_TOKEN_PAGE_LIMIT_DEFAULT,
+      });
+    } catch (error) {
+      throw new DurableApiTokenStoreError(
+        'store_unavailable',
+        `failed to list auxiliary keys under ${prefix}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    for (const row of page.records) {
+      if (row.stateKey.startsWith(prefix)) ids.add(row.stateKey.slice(prefix.length));
+    }
+    const next = page.nextStateKey;
+    if (!next) break;
+    if (afterStateKey !== undefined && next <= afterStateKey) {
+      onWarn?.(`durable scan under ${prefix} cursor stalled; stopping pagination`);
+      break;
+    }
+    afterStateKey = next;
+  }
+  return ids;
+}
+
+/** Create-only (`expectedRevision: null`) write under a per-key lease with bounded retries. */
+async function createOnlyAuxiliaryWrite(
+  store: DurableCoordinationStore,
+  key: string,
+  ownerId: string,
+  value: DurableJson,
+): Promise<'written' | 'conflict' | 'failed'> {
+  for (let attempt = 0; attempt < MAX_REVOKE_CAS_ATTEMPTS; attempt += 1) {
+    let acquired;
+    try {
+      acquired = await store.acquireSessionLease({
+        sessionKey: key,
+        ownerId,
+        leaseDurationMs: DURABLE_API_TOKEN_LEASE_DEFAULT_MS,
+      });
+    } catch {
+      return 'failed';
+    }
+    if (acquired.kind !== 'acquired') {
+      await new Promise(resolve => setTimeout(resolve, LEASE_RETRY_DELAY_MS * (attempt + 1)));
+      continue;
+    }
+    try {
+      const written = await store.writeAuxiliaryState({
+        lease: acquired.lease,
+        expectedRevision: null,
+        value,
+      });
+      if (written.kind === 'written') return 'written';
+      if (written.kind === 'conflict') return 'conflict';
+      if (written.kind === 'stale_lease' || written.kind === 'fenced') continue;
+      return 'failed';
+    } catch {
+      return 'failed';
+    } finally {
+      await store.releaseSessionLease(acquired.lease).catch(() => undefined);
+    }
+  }
+  return 'failed';
+}
+
 export async function migrateLocalApiTokensIntoDurable(input: {
   store: DurableCoordinationStore;
   ownerId: string;
@@ -868,38 +979,29 @@ export async function migrateLocalApiTokensIntoDurable(input: {
   };
   if (localRecords.length === 0) return result;
 
-  // Discover durable ids already present so restart migrations issue no writes.
-  const existingIds = new Set<string>();
-  let afterStateKey: string | undefined;
-  for (let pageIndex = 0; pageIndex < 1024; pageIndex += 1) {
-    let page: { records: DurableAuxiliaryStateRecord[]; nextStateKey?: string };
-    try {
-      page = await input.store.listAuxiliaryStates!({
-        prefix: DURABLE_API_TOKEN_PREFIX,
-        ...(afterStateKey !== undefined ? { afterStateKey } : {}),
-        limit: DURABLE_API_TOKEN_PAGE_LIMIT_DEFAULT,
-      });
-    } catch (error) {
-      // Listing failure is fatal for this migration pass; callers log and the
-      // next Dashboard/CLI start retries. The request gate still fails closed.
-      throw new DurableApiTokenStoreError(
-        'store_unavailable',
-        `failed to list durable api tokens during migration: ${error instanceof Error ? error.message : String(error)}`,
-      );
+  // Two independent id sets: live token rows (GC'd after retention for revoked
+  // credentials) and the persistent migration-seen ledger (never GC'd). The
+  // ledger is the authoritative "this local id was already imported" evidence.
+  const [tokenIds, seenIds] = await Promise.all([
+    listAuxiliaryKeyIds(input.store, DURABLE_API_TOKEN_PREFIX, input.onWarn),
+    listAuxiliaryKeyIds(input.store, DURABLE_API_TOKEN_MIGRATION_SEEN_PREFIX, input.onWarn),
+  ]);
+
+  const writeReceipt = async (id: string): Promise<void> => {
+    const receiptKey = `${DURABLE_API_TOKEN_MIGRATION_SEEN_PREFIX}${id}`;
+    const receiptValue = {
+      version: DURABLE_API_TOKEN_VERSION,
+      type: 'botmux.api-token-migration-seen',
+      id,
+      migratedAt: Date.now(),
+    } as unknown as DurableJson;
+    const outcome = await createOnlyAuxiliaryWrite(
+      input.store, receiptKey, `${input.ownerId}:receipt`, receiptValue,
+    );
+    if (outcome === 'failed') {
+      input.onWarn?.(`migration receipt for local token ${id} could not be persisted; next run repairs it`);
     }
-    for (const row of page.records) {
-      if (row.stateKey.startsWith(DURABLE_API_TOKEN_PREFIX)) {
-        existingIds.add(row.stateKey.slice(DURABLE_API_TOKEN_PREFIX.length));
-      }
-    }
-    const next = page.nextStateKey;
-    if (!next) break;
-    if (afterStateKey !== undefined && next <= afterStateKey) {
-      input.onWarn?.('durable api token migration pagination cursor stalled; relying on create-only writes');
-      break;
-    }
-    afterStateKey = next;
-  }
+  };
 
   for (const rec of localRecords) {
     if (!API_TOKEN_ID_PATTERN.test(rec.id)) {
@@ -907,11 +1009,26 @@ export async function migrateLocalApiTokensIntoDurable(input: {
       input.onWarn?.(`skip local api token with invalid id during migration: ${String(rec.id)}`);
       continue;
     }
-    const key = durableApiTokenKey(rec.id);
-    if (existingIds.has(rec.id)) {
+    const id = rec.id;
+
+    if (seenIds.has(id)) {
+      // The ledger remembers this id even if its token row was later GC'd after
+      // the 30-day retention. The frozen local file may still hold an active
+      // record (revocations after migration live only in durable), so importing
+      // again would resurrect a revoked token. Never re-import.
       result.existing += 1;
       continue;
     }
+
+    if (tokenIds.has(id)) {
+      // Token row exists from an earlier import but its receipt is missing
+      // (crash between the token write and the receipt). Repair the ledger.
+      await writeReceipt(id);
+      seenIds.add(id);
+      result.existing += 1;
+      continue;
+    }
+
     let envelope: DurableApiTokenRecord;
     try {
       envelope = parseDurableApiTokenRecord({
@@ -932,58 +1049,30 @@ export async function migrateLocalApiTokensIntoDurable(input: {
       continue;
     }
 
-    let outcome: 'written' | 'conflict' | 'failed' = 'failed';
-    let detail = 'lease unavailable';
-    for (let attempt = 0; attempt < MAX_REVOKE_CAS_ATTEMPTS; attempt += 1) {
-      let acquired;
-      try {
-        acquired = await input.store.acquireSessionLease({
-          sessionKey: key,
-          ownerId: input.ownerId,
-          leaseDurationMs: DURABLE_API_TOKEN_LEASE_DEFAULT_MS,
-        });
-      } catch (error) {
-        detail = `lease error: ${error instanceof Error ? error.message : String(error)}`;
-        break;
-      }
-      if (acquired.kind !== 'acquired') {
-        detail = `lease occupied by ${acquired.ownerId}`;
-        await new Promise(resolve => setTimeout(resolve, LEASE_RETRY_DELAY_MS * (attempt + 1)));
-        continue;
-      }
-      try {
-        const written = await input.store.writeAuxiliaryState({
-          lease: acquired.lease,
-          expectedRevision: null,
-          value: envelope as unknown as DurableJson,
-        });
-        if (written.kind === 'written') {
-          outcome = 'written';
-          break;
-        }
-        if (written.kind === 'conflict') {
-          outcome = 'conflict';
-          break;
-        }
-        detail = `write rejected (${written.kind})`;
-        if (written.kind === 'stale_lease' || written.kind === 'fenced') continue;
-        break;
-      } catch (error) {
-        detail = `write error: ${error instanceof Error ? error.message : String(error)}`;
-        break;
-      } finally {
-        await input.store.releaseSessionLease(acquired.lease).catch(() => undefined);
-      }
+    const outcome = await createOnlyAuxiliaryWrite(
+      input.store,
+      durableApiTokenKey(id),
+      input.ownerId,
+      envelope as unknown as DurableJson,
+    );
+    if (outcome === 'failed') {
+      result.failed += 1;
+      input.onWarn?.(`migrate local api token ${id} failed: durable write rejected; safe to retry on next start`);
+      continue;
     }
-
     if (outcome === 'written') {
       result.imported += 1;
-    } else if (outcome === 'conflict') {
-      result.existing += 1;
     } else {
-      result.failed += 1;
-      input.onWarn?.(`migrate local api token ${rec.id} failed: ${detail}`);
+      // Create-only conflict: a racing migrator (another replica/CLI) imported it.
+      result.existing += 1;
     }
+
+    // Receipt is written only AFTER the token row is committed. If this write
+    // is lost (process crash / outage), the next run finds the token id in
+    // tokenIds and repairs the receipt via the branch above.
+    await writeReceipt(id);
+    seenIds.add(id);
+    tokenIds.add(id);
   }
 
   return result;
