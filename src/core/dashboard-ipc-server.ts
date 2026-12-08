@@ -308,7 +308,8 @@ import type {
 } from '../services/open-platform-rename.js';
 import { findConfigField, applyConfigField, applyPerBotEnvChange, applyBotSessionEnvRequest, coerceConfigValue, setChatFeedbackPolicy, setBotBlockedUsers, removeBlockedUsers, type SetBlockedUsersResult, type ConfigFieldSpec } from '../services/bot-config-store.js';
 import { defaultReplyDeliveryFor, effectiveReplyDelivery, supportsTranscriptReplyDeliveryForBot } from './reply-delivery.js';
-import { resolveFeedbackTeamId, traceFeedbackPolicyForDelivery } from '../services/feedback-policy-resolver.js';
+import { resolveFeedbackTeamId, traceFeedbackPolicyForDelivery, type FeedbackPolicyLayer } from '../services/feedback-policy-resolver.js';
+import { isResolvableReviewerEntry, validateReviewerEntries, type FeedbackReviewerWarnings } from '../services/feedback-policy.js';
 import { prepareReplyCardNativeThinking, replyCardDispatchAttempt } from './turn-reply-card.js';
 import { recordRelayedTurnDelivery, RELAYED_TURN_DELIVERY_MAX_BYTES, RELAYED_TURN_DELIVERY_ROUTE } from './relayed-turn-delivery.js';
 import {
@@ -16106,18 +16107,62 @@ botConfigPutRoute<{ executionConcurrency?: unknown }>('/api/bot-execution-concur
   respond: value => ({ ok: true, executionConcurrency: value ?? null }),
 });
 
+async function inspectFeedbackReviewerWarnings(
+  appId: string,
+  feedback: FeedbackPolicyLayer | null,
+  chatId?: string,
+): Promise<FeedbackReviewerWarnings | undefined> {
+  if (!feedback?.reviewers?.length) return;
+  let emails = validateReviewerEntries(feedback.reviewers).filter(isResolvableReviewerEntry);
+  if (!emails.length) return;
+
+  try {
+    const bot = getBot(appId).config;
+    if (bot.apiOnly) return;
+    if (chatId) {
+      // The chat layer can inherit enablement and audience. Only inspect the
+      // saved list entries that still come from this chat's effective layer.
+      const trace = traceFeedbackPolicyForDelivery({ dataDir: config.session.dataDir, larkAppId: appId, chatId, bot });
+      if (trace.effective?.audience !== 'reviewers' || trace.sources.reviewers !== 'chat') return;
+      const effectiveReviewers = new Set(trace.effective.reviewers);
+      emails = emails.filter(email => effectiveReviewers.has(email));
+      if (!emails.length) return;
+    } else if (feedback.enabled !== true || feedback.audience !== 'reviewers') {
+      return;
+    }
+
+    // The config has already been written. Bound the time spent waiting for
+    // the advisory lookup independently of the contact client's retry policy.
+    const result = await runWithAbortDeadline('feedback reviewer lookup', 3000,
+      () => resolveAllowedUsersWithMap(appId, emails));
+    const definitive = new Set(result.definitiveMisses);
+    const unresolved = emails.filter(email => definitive.has(email));
+    const transient = emails.filter(email => !definitive.has(email) && result.entryStatus.get(email) === 'transient');
+    if (unresolved.length || transient.length) return { unresolved, transient };
+  } catch {
+    return { unresolved: [], transient: emails };
+  }
+}
+
+async function feedbackSaveResponse(appId: string, feedback: FeedbackPolicyLayer | null, chatId?: string) {
+  const reviewerWarnings = await inspectFeedbackReviewerWarnings(appId, feedback, chatId);
+  return { ok: true, feedback, ...(reviewerWarnings && { reviewerWarnings }) };
+}
+
 botConfigPutRoute<{ feedback?: unknown }>('/api/bot-feedback', 'feedback', {
   normalize: (body, spec) => optionalTextField(spec, body.feedback),
-  respond: value => ({ ok: true, feedback: value }),
+  respond: value => feedbackSaveResponse(cachedLarkAppId, value as FeedbackPolicyLayer | null),
 });
 
 ipcRoute('PUT', '/api/chat-feedback/:chatId', requireBoundBot(async (req, res, params) => {
-  const body = await readJsonBodyOrBadJson<{ feedback?: unknown }>(req, res);
+  const appId = cachedLarkAppId;
+  const body = await readJsonBodyOrBadJson<{ feedback?: FeedbackPolicyLayer | null }>(req, res);
   if (body === BAD_JSON) return;
-  const feedback = body.feedback === null || body.feedback === undefined ? null : body.feedback;
-  const result = await setChatFeedbackPolicy(cachedLarkAppId, decodeURIComponent(params.chatId), feedback as any);
+  const feedback = body.feedback ?? null;
+  const chatId = decodeURIComponent(params.chatId);
+  const result = await setChatFeedbackPolicy(appId, chatId, feedback);
   if (!result.ok) return jsonRes(res, result.reason === 'bot_not_registered' ? 404 : 400, { ok: false, error: result.reason });
-  jsonRes(res, 200, { ok: true, feedback });
+  jsonRes(res, 200, await feedbackSaveResponse(appId, feedback, chatId));
 }, NOT_BOUND_BODY.okFalse));
 
 ipcRoute('PUT', '/api/chat-pin-streaming-card/:chatId', requireBoundBot(async (req, res, params) => {
