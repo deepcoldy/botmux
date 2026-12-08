@@ -1,6 +1,6 @@
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { join } from 'node:path';
 import { runBoundedBytedcliChild, BytedcliBrokerError } from '../core/bytedcli-broker-process.js';
 import { GIT_PUSH_COMMAND, validGitPushHost, validGitPushBranch, validGitPushRepo } from '../core/git-push-operation.js';
 import { BYTEDCLI_EXEC_LIMITS } from './bytedcli-exec-protocol.js';
@@ -101,39 +101,14 @@ interface ChainProbeContext {
   readonly signal: AbortSignal;
 }
 /**
- * Physical working directory after applying the leading `-C` chain the way the
- * OS resolves it (symlinks and `..` included), so a relative config selector
- * is classified against the same directory Git enters. Pure lexical
- * `resolve()` would misfold `link/../repo` across a symlink.
- */
-function physicalCwd(spawnCwd: string, globals: readonly string[]): string {
-  let cwd = spawnCwd;
-  for (let i = 0; i < globals.length; i++) {
-    if (globals[i] !== '-C') continue;
-    const dir = globals[++i]!;
-    try { cwd = realpathSync(isAbsolute(dir) ? dir : join(cwd, dir)); }
-    catch { cwd = isAbsolute(dir) ? dir : join(cwd, dir); }
-  }
-  return cwd;
-}
-/** Classify a selector's top-level path using physical filesystem semantics.
- * Only ENOENT means absent; ELOOP/EACCES/EIO etc. are unreadable and must be
- * degraded rather than treated as a healthy missing selector. */
-function classifyTopLevel(file: string, physicalBase: string): 'file' | 'dir' | 'missing' | 'unreadable' {
-  const path = isAbsolute(file) ? file : join(physicalBase, file);
-  try { return statSync(path).isFile() ? 'file' : 'dir'; }
-  catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unreadable'; }
-}
-/**
- * Probe one config file's full include chain in the SAME repository/option
- * context as the real local children (same spawn cwd and leading `-C` chain,
- * same environment selectors). The candidate is installed as
- * GIT_CONFIG_GLOBAL/SYSTEM; `git config --get-regexp` with a non-matching
- * pattern forces a full config-chain load (including conditional includes)
- * while emitting almost no output, so a large healthy configuration cannot
- * trip the output limit. Exit 0/1 means the chain is readable (1 = no match);
- * exit 128 is a config-chain fatal. Runner/timeout/spawn failures are 'error'
- * and must fail closed, not be read as a broken config.
+ * Probe one config file's full chain in the SAME repository/option context as
+ * the real local children (same spawn cwd and leading `-C` chain, same env
+ * selectors). The candidate is installed as GIT_CONFIG_GLOBAL/SYSTEM and
+ * `git config --list` loads the complete chain (conditional includes and
+ * direct-directory selectors included); exit 0 is healthy, 128 is a
+ * config-chain fatal. The output cap is generous because only a handful of
+ * sources are probed; runner/timeout/spawn failures are 'error' and fail
+ * closed rather than being read as a broken config.
  */
 async function probeConfigChain(
   file: string,
@@ -146,60 +121,43 @@ async function probeConfigChain(
     else { probeEnv.GIT_CONFIG_SYSTEM = file; probeEnv.GIT_CONFIG_GLOBAL = '/dev/null'; }
     const result = await runBoundedBytedcliChild({
       executable: ctx.realGit,
-      argv: [...ctx.globals, 'config', '--get-regexp', '^__botmux_chain_probe__$'],
+      argv: [...ctx.globals, 'config', '--list'],
       cwd: ctx.cwd, env: probeEnv,
-      signal: ctx.signal, timeoutMs: 5_000, outputLimitBytes: 65_536,
+      signal: ctx.signal, timeoutMs: 5_000, outputLimitBytes: 2 * 1024 * 1024,
     });
-    if (result.exitCode === 0 || result.exitCode === 1) return 'healthy';
-    return 'broken';
+    return result.exitCode === 0 ? 'healthy' : 'broken';
   } catch { return 'error'; }
 }
 /**
- * Assess one selector: a direct directory is broken without a probe; a missing
- * selector file is ignored by Git (healthy); a regular file is chain-probed.
- */
-async function assessSelector(
-  file: string,
-  scope: 'global' | 'system',
-  ctx: ChainProbeContext,
-  physicalBase: string,
-): Promise<ChainVerdict> {
-  const top = classifyTopLevel(file, physicalBase);
-  if (top === 'dir' || top === 'unreadable') return 'broken';
-  if (top === 'missing') return 'healthy';
-  return probeConfigChain(file, scope, ctx);
-}
-/**
  * Single authority for config-source chain hardening, run once per push over
- * the shared child environment. The SYSTEM scope is purified FIRST so global
- * probes inherit the same system isolation as the real children (a broken
- * system chain must not poison a healthy global verdict). Chain-broken
- * sources are downgraded to /dev/null or to the sole healthy sibling; probe
- * infrastructure errors throw and fail the push closed (never silently push
- * to a different destination).
+ * the shared child environment. Node never resolves `-C`/relative config
+ * paths itself (its realpath handling of symlink+`..` differs from the
+ * kernel/Git); every candidate is validated by a Git probe in the faithful
+ * context. SYSTEM is purified FIRST so global probes inherit the same system
+ * isolation as the real children. Chain-broken sources are downgraded to
+ * /dev/null or to the sole healthy sibling; probe infrastructure errors
+ * throw and fail the push closed.
  */
 async function hardenConfigChains(env: NodeJS.ProcessEnv, ctx: ChainProbeContext): Promise<void> {
   const failClosed = (): never => { throw new Error('git_push_config_probe_unavailable'); };
-  const physicalBase = physicalCwd(ctx.cwd, ctx.globals);
+  const assess = async (file: string, scope: 'global' | 'system'): Promise<boolean> => {
+    const verdict = await probeConfigChain(file, scope, { ...ctx, baseEnv: env });
+    if (verdict === 'error') failClosed();
+    return verdict === 'healthy';
+  };
   // 1) System scope first.
   if (env.GIT_CONFIG_NOSYSTEM !== '1') {
     const sys = env.GIT_CONFIG_SYSTEM;
     let candidate: string | undefined;
     if (typeof sys === 'string' && sys.length > 0 && sys !== '/dev/null') candidate = sys;
     else if (sys === undefined && existsSync('/etc/gitconfig')) candidate = '/etc/gitconfig';
-    if (candidate) {
-      const verdict = await assessSelector(candidate, 'system', { ...ctx, baseEnv: env }, physicalBase);
-      if (verdict === 'error') failClosed();
-      if (verdict === 'broken') env.GIT_CONFIG_SYSTEM = '/dev/null';
-    }
+    if (candidate && !(await assess(candidate, 'system'))) env.GIT_CONFIG_SYSTEM = '/dev/null';
   }
   // 2) Global scope (probe env now inherits the purified system selector).
   const g = env.GIT_CONFIG_GLOBAL;
   if (g !== undefined) {
     if (typeof g === 'string' && g.length > 0 && g !== '/dev/null') {
-      const verdict = await assessSelector(g, 'global', { ...ctx, baseEnv: env }, physicalBase);
-      if (verdict === 'error') failClosed();
-      if (verdict === 'broken') env.GIT_CONFIG_GLOBAL = '/dev/null';
+      if (!(await assess(g, 'global'))) env.GIT_CONFIG_GLOBAL = '/dev/null';
     }
     // '' (empty) is Git's "disable global" and '/dev/null' is already inert.
   } else {
@@ -207,14 +165,9 @@ async function hardenConfigChains(env: NodeJS.ProcessEnv, ctx: ChainProbeContext
     const healthy: string[] = [];
     let broken = false;
     for (const path of paths) {
-      // Classify against the physical -C cwd (not the Node process cwd) and
-      // let classifyTopLevel distinguish absent / directory / unreadable.
-      const top = classifyTopLevel(path, physicalBase);
-      if (top === 'missing') continue;
-      if (top === 'dir' || top === 'unreadable') { broken = true; continue; }
-      const verdict = await probeConfigChain(path, 'global', { ...ctx, baseEnv: env });
-      if (verdict === 'error') failClosed();
-      if (verdict === 'healthy') healthy.push(path); else broken = true;
+      // Probe each default source in the faithful -C context; a missing file
+      // exits 0 (Git ignores it), a directory/bad chain exits 128.
+      if (await assess(path, 'global')) healthy.push(path); else broken = true;
     }
     if (broken) env.GIT_CONFIG_GLOBAL = healthy.length === 1 ? healthy[0]! : '/dev/null';
   }

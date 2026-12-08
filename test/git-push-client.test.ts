@@ -566,6 +566,38 @@ describe.skipIf(process.platform === 'win32')('mixed-mode Git push client', () =
     expect(parseBytedcliOperation(request.argv, request.inputs).resources)
       .toEqual({ repo: 'ecom/mix', branch: 'topic/test', commit: f.base });
   });
+  it('keeps the physical -C target config when a lexical .. position holds a distractor directory', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'pr4870-r9-')); roots.push(root);
+    const physicalActual = join(root, 'physical', 'actual'); mkdirSync(physicalActual, { recursive: true });
+    const repo = join(root, 'physical', 'repo'); mkdirSync(repo, { recursive: true });
+    const git = (...args: string[]) => spawnSync('/usr/bin/git',
+      ['-c', 'user.name=Test', '-c', 'user.email=t@e', '-c', 'commit.gpgsign=false', ...args],
+      { cwd: repo, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_COUNT: '0', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } });
+    git('init', '-b', 'master'); writeFileSync(join(repo, 'file.txt'), 'base'); git('add', '.'); git('commit', '-m', 'base');
+    const base = git('rev-parse', 'HEAD').stdout.trim();
+    git('remote', 'add', 'origin', 'git@code.example.com:ecom/mix.git');
+    git('remote', 'add', 'backup', 'git@code.example.com:ecom/backup.git');
+    git('update-ref', 'refs/remotes/origin/master', base);
+    git('checkout', '-b', 'topic/test');
+    writeFileSync(join(repo, 'relative.gitconfig'), '[remote]\n\tpushDefault = backup\n');
+    symlinkSync(physicalActual, join(root, 'link'), 'dir');
+    // Distractor at the LEXICAL folding position `<cwd>/repo/relative.gitconfig`
+    // (a directory), which a lexical join-before-realpath classification would
+    // mistake for the real config and downgrade.
+    mkdirSync(join(root, 'repo', 'relative.gitconfig'), { recursive: true });
+    vi.stubEnv('GIT_CONFIG_GLOBAL', 'relative.gitconfig');
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    let request: any;
+    const port = await host((body, _req, res) => { request = body; reply(body, res); });
+    let stderr = '';
+    const code = await runGitPushClient({ realGit: '/usr/bin/git', gitHost: 'code.example.com', cwd: root, sessionId: 's', port,
+      argv: ['-C', 'link/../repo', 'push'], stdout: () => undefined, stderr: b => { stderr += b; } });
+    expect(code).toBe(0);
+    expect(stderr).toBe('');
+    expect(parseBytedcliOperation(request.argv, request.inputs).resources)
+      .toEqual({ repo: 'ecom/backup', branch: 'topic/test', commit: base });
+  });
   it.each([
     ['push', '--force', 'origin'], ['push', '--delete', 'origin', 'master'], ['push', '--mirror'],
     ['-c', 'remote.origin.url=https://elsewhere/repo', 'push'], ['push', 'https://elsewhere/repo'],
