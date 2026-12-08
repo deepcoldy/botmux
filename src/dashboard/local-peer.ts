@@ -24,6 +24,17 @@ function normalizePeerAddress(addr: string): string {
   return out;
 }
 
+/**
+ * IPv4 loopback is the whole `127.0.0.0/8` block on Linux/macOS/Windows, not
+ * only `127.0.0.1`. `networkInterfaces()` only reports the primary loopback
+ * literal, so the range is matched explicitly; IPv6 loopback is `::1`.
+ */
+function isLoopbackLiteral(normalized: string): boolean {
+  if (normalized === '::1') return true;
+  const firstOctet = /^(\d{1,3})\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.exec(normalized)?.[1];
+  return firstOctet === '127';
+}
+
 let cachedAt = 0;
 let cachedAddresses: ReadonlySet<string> = new Set();
 
@@ -43,7 +54,21 @@ function hostAddresses(): ReadonlySet<string> {
 /** True when `remoteAddress` (a raw `req.socket.remoteAddress`) names this host. */
 export function isLocalPeer(remoteAddress: string | undefined): boolean {
   if (!remoteAddress) return false;
-  return hostAddresses().has(normalizePeerAddress(remoteAddress));
+  const normalized = normalizePeerAddress(remoteAddress);
+  return isLoopbackLiteral(normalized) || hostAddresses().has(normalized);
+}
+
+/**
+ * Switch-gated composition for every auth seam (HTTP identity/gate and the
+ * host-terminal WS upgrade share it). The feature is default-off: only an
+ * explicit `true` from the Dashboard setting / config enables the local-peer
+ * trust signal. Any other value (`undefined`, `false`) fails closed.
+ */
+export function localPeerRequestAllowed(
+  trustLocalPeer: boolean | undefined,
+  remoteAddress: string | undefined,
+): boolean {
+  return trustLocalPeer === true && isLocalPeer(remoteAddress);
 }
 
 /** Test hook: drop the interface-address cache. */

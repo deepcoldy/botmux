@@ -1,5 +1,6 @@
 import { describe, expect, it, beforeEach } from 'vitest';
-import { isLocalPeer, __resetLocalPeerCacheForTest } from '../src/dashboard/local-peer.js';
+import { networkInterfaces } from 'node:os';
+import { isLocalPeer, localPeerRequestAllowed, __resetLocalPeerCacheForTest } from '../src/dashboard/local-peer.js';
 import {
   resolveDashboardIdentity,
   resolveDashboardRequestGate,
@@ -30,9 +31,44 @@ describe('isLocalPeer', () => {
     expect(isLocalPeer('::ffff:127.0.0.1')).toBe(true);
   });
 
+  it('accepts the whole 127.0.0.0/8 loopback range, not only 127.0.0.1', () => {
+    // Linux/macOS/Windows route every 127/8 address to loopback; a local client
+    // dialing 127.1.2.3 presents that address as its TCP peer.
+    for (const addr of ['127.0.0.2', '127.1.2.3', '127.255.255.255', '::ffff:127.9.8.7']) {
+      expect(isLocalPeer(addr), addr).toBe(true);
+    }
+  });
+
+  it('accepts a real non-loopback IPv4 address configured on a host interface', () => {
+    const nicV4 = Object.values(networkInterfaces())
+      .flat()
+      .find(entry => entry && entry.family === 'IPv4' && !entry.internal);
+    // CI/dev hosts always have at least one non-loopback IPv4 interface.
+    expect(nicV4, 'expected a non-loopback IPv4 interface').toBeTruthy();
+    expect(isLocalPeer(nicV4!.address)).toBe(true);
+  });
+
   it('rejects a non-local peer and a missing address', () => {
     expect(isLocalPeer('192.0.2.1')).toBe(false); // TEST-NET-1, never a local interface
+    expect(isLocalPeer('8.8.8.8')).toBe(false);
     expect(isLocalPeer(undefined)).toBe(false);
+  });
+});
+
+describe('localPeerRequestAllowed (switch-gated composition)', () => {
+  beforeEach(() => __resetLocalPeerCacheForTest());
+
+  it('is fail-closed unless the switch is explicitly true', () => {
+    expect(localPeerRequestAllowed(undefined, '127.0.0.1')).toBe(false);
+    expect(localPeerRequestAllowed(false, '127.0.0.1')).toBe(false);
+    expect(localPeerRequestAllowed('true' as unknown as boolean, '127.0.0.1')).toBe(false);
+    expect(localPeerRequestAllowed(true, undefined)).toBe(false);
+    expect(localPeerRequestAllowed(true, '192.0.2.1')).toBe(false);
+  });
+
+  it('enables the local signal only for an explicit opt-in plus a local peer', () => {
+    expect(localPeerRequestAllowed(true, '127.0.0.1')).toBe(true);
+    expect(localPeerRequestAllowed(true, '::1')).toBe(true);
   });
 });
 

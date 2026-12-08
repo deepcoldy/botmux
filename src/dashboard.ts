@@ -60,7 +60,7 @@ import {
   resolvePlatformRequestBinding,
   type DashboardRequestIdentity,
 } from './dashboard/request-identity.js';
-import { isLocalPeer } from './dashboard/local-peer.js';
+import { localPeerRequestAllowed } from './dashboard/local-peer.js';
 import { AuthSessionConnectionRegistry } from './dashboard/auth-session-connections.js';
 import { createDashboardEventsStream, type DashboardEventAudience } from './dashboard/events-sse.js';
 import {
@@ -719,6 +719,16 @@ function previewContentCapabilityAuthSession(capability: string, sessionId: stri
   return verified.ok ? verified.claims.authSessionId : null;
 }
 
+/**
+ * 「本机直连免 token」开关（`dashboard.trustLocalPeer`，默认关）。
+ * `~/.botmux/config.json` 里由 Dashboard 设置页写入的值优先；缺省回落到
+ * config.ts 的环境变量默认（`BOTMUX_DASHBOARD_TRUST_LOCAL_PEER`，默认 false）。
+ * 每次请求现读全局配置，设置页翻转后无需重启 dashboard。
+ */
+function dashboardTrustLocalPeerEnabled(): boolean {
+  return readGlobalConfig().dashboard?.trustLocalPeer ?? config.dashboard.trustLocalPeer;
+}
+
 /** P1-7：身份判定只此一处（legacy > 平台角色 > H5），门禁选择也只读它的结论。 */
 function dashboardRequestIdentity(req: IncomingMessage): DashboardRequestIdentity | null {
   const peer = platformTunnelIdentityForPeer(req.socket);
@@ -748,8 +758,9 @@ function dashboardRequestIdentity(req: IncomingMessage): DashboardRequestIdentit
     platformActorScope: platformDashboardActorScope,
     legacyAuthSessionId: legacyDashboardAuthSessionId,
     h5: dashboardH5Auth.resolve(req),
-    // 本机直连（loopback / 本机网卡地址）视为 owner，无需管理 cookie。
-    localPeer: isLocalPeer(req.socket.remoteAddress),
+    // 本机直连免 token 是默认关的信任面扩张：只有开关显式开启且 TCP 对端是本机时，
+    // 才把 localPeer 信号交给身份解析合成 legacy owner。
+    localPeer: localPeerRequestAllowed(dashboardTrustLocalPeerEnabled(), req.socket.remoteAddress),
   });
 }
 
@@ -1580,6 +1591,8 @@ interface ResolvedDashboardSettings {
   worktreeRoot: string;
   larkOpenApiBaseUrls: { feishu: string; lark: string };
   publicReadOnly: boolean;
+  /** Default-OFF switch: local TCP peers (loopback / host NIC addresses) auto-owner. */
+  trustLocalPeer: boolean;
   openTerminalInFeishu: boolean;
   taskProgressInCard: boolean;
   taskProgressMinSteps: number;
@@ -2379,6 +2392,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       lark: global.larkOpenApiBaseUrls?.lark ?? '',
     },
     publicReadOnly: dashboard.publicReadOnly ?? config.dashboard.publicReadOnly,
+    trustLocalPeer: dashboard.trustLocalPeer ?? config.dashboard.trustLocalPeer,
     openTerminalInFeishu: dashboard.openTerminalInFeishu === true,
     taskProgressInCard: dashboard.taskProgressInCard === true,
     taskProgressMinSteps: dashboard.taskProgressMinSteps ?? 3,
@@ -5147,7 +5161,7 @@ const server = createServer(async (req, res) => {
           tokenFromRequest: authedToken(req, url, activeToken),
           activeToken,
           publicReadOnly,
-          localPeer: isLocalPeer(req.socket.remoteAddress),
+          localPeer: localPeerRequestAllowed(dashboardTrustLocalPeerEnabled(), req.socket.remoteAddress),
         });
     const { legacyAuthed, allowOwnerActor, canManageHost, workbenchOnlyIdentity, decision } = gateResult;
     // Private platform diagnostics have a JSON 403 gate even when the generic
