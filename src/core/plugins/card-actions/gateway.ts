@@ -283,6 +283,15 @@ const forwardPluginCardAction = async (
           const callbackRoute = resolvePluginCardActionRoute(enabledRecords, candidate);
           return callbackRoute.kind === 'matched' && callbackRoute.record.id === record.id;
         },
+        classifyName(candidate) {
+          if (isBotmuxCardAction(candidate)) return 'other';
+          const nameRoute = resolvePluginCardActionRoute(enabledRecords, candidate);
+          if (nameRoute.kind === 'matched') {
+            return nameRoute.record.id === record.id ? 'self' : 'other';
+          }
+          if (nameRoute.kind === 'conflict') return 'other';
+          return undefined;
+        },
       },
     });
   } finally {

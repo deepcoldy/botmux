@@ -614,6 +614,66 @@ describe('normalizeInteractiveCardInput', () => {
     expect(result.ok).toBe(true);
   });
 
+  it('binds form control names that are foreign plugin selectors via classifyName', () => {
+    // R4 P2-A: input/select/date controls inside an admitted form carry field
+    // names; a name that classifies as another plugin's selector is rejected,
+    // while a plain field name like `note` is accepted.
+    const policy = {
+      allowsAction: (action: string) => action.startsWith('demo.'),
+      classifyName: (name: string): 'self' | 'other' | undefined => {
+        if (name.startsWith('victim.')) return 'other';
+        if (name.startsWith('demo.')) return 'self';
+        return undefined;
+      },
+    };
+    for (const tag of ['input', 'select_static', 'date_picker'] as const) {
+      const card = {
+        schema: '2.0',
+        body: { elements: [{
+          tag: 'form', name: 'plugin_form',
+          elements: [
+            {
+              tag: 'button', name: 'submit', form_action_type: 'submit',
+              text: { tag: 'plain_text', content: 'submit' },
+              behaviors: [{ type: 'callback', value: { action: 'demo.form_submit' } }],
+            },
+            { tag, name: 'victim.reboot' },
+          ],
+        }] },
+      };
+      const denied = normalizeInteractiveCardInput(JSON.stringify(card), { callbackPolicy: policy });
+      expect(denied.ok, `${tag} foreign name`).toBe(false);
+      if (!denied.ok) expect(denied.error).toContain('elements[1].name');
+
+      const plain = JSON.parse(JSON.stringify(card)) as typeof card;
+      (plain.body.elements[0].elements[1] as { name: string }).name = 'note';
+      const accepted = normalizeInteractiveCardInput(JSON.stringify(plain), { callbackPolicy: policy });
+      expect(accepted.ok, `${tag} plain field name`).toBe(true);
+    }
+  });
+
+  it('accepts behavior-shaped objects with string siblings inside chart_spec', () => {
+    // R4 P2-C: opaque chart data may contain a callback/open_url-shaped object
+    // next to plain string data; the generic walk owns callback validation.
+    const card = {
+      schema: '2.0',
+      body: { elements: [{
+        tag: 'chart',
+        chart_spec: { data: { values: [{
+          tag: 'prod',
+          behaviors: [
+            { type: 'callback', value: { action: 'demo.hover' } },
+            'hover',
+          ],
+        }] } },
+      }] },
+    };
+    const result = normalizeInteractiveCardInput(JSON.stringify(card), {
+      callbackPolicy: { allowsAction: (action: string) => action.startsWith('demo.') },
+    });
+    expect(result.ok).toBe(true);
+  });
+
   it('keeps built-in key/root routing sealed in plugin-card mode', () => {
     const res = normalizeInteractiveCardInput(JSON.stringify({
       schema: '2.0',

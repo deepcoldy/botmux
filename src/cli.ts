@@ -14719,7 +14719,10 @@ async function cmdSend(
       if (!existsSync(cardFile)) { console.error(`文件不存在: ${cardFile}`); process.exit(1); }
       rawCard = readFileSync(cardFile, 'utf-8');
     }
-    let callbackPolicy: { allowsAction(action: string): boolean } | undefined;
+    let callbackPolicy: {
+      allowsAction(action: string): boolean;
+      classifyName?(name: string): 'self' | 'other' | undefined;
+    } | undefined;
     if (pluginCardActionId) {
       const {
         parsePluginCardActionCapabilitiesSnapshot,
@@ -14777,6 +14780,15 @@ async function cmdSend(
           if (isBotmuxCardAction(action)) return false;
           const route = resolvePluginCardActionRoute(enabledRecords, action);
           return route.kind === 'matched' && route.record.id === pluginCardActionId;
+        },
+        classifyName(name: string): 'self' | 'other' | undefined {
+          if (isBotmuxCardAction(name)) return 'other';
+          const route = resolvePluginCardActionRoute(enabledRecords, name);
+          if (route.kind === 'matched') {
+            return route.record.id === pluginCardActionId ? 'self' : 'other';
+          }
+          if (route.kind === 'conflict') return 'other';
+          return undefined;
         },
       };
     }

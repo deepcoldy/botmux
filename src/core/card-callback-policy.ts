@@ -1,6 +1,16 @@
 export interface InteractiveCardCallbackPolicy {
   /** True only when this callback action belongs to the selected plugin. */
   allowsAction(action: string): boolean;
+  /**
+   * Classify a component `name` that the click gateway may use as a selector
+   * fallback (`pluginCardActionName` falls back from `value.action` to
+   * `action.name`). Return `'self'` when the name is owned by the card's
+   * sending plugin, `'other'` when it is a Botmux built-in selector or another
+   * enabled plugin's selector, and `undefined` when it is not a routable
+   * selector (e.g. a form field key such as `note`). Optional: policies that
+   * omit it keep the historical name handling.
+   */
+  classifyName?(name: string): 'self' | 'other' | undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -9,13 +19,23 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 // Interactive inputs fire card.action.trigger even when no value payload is
 // present. Buttons are handled separately because open_url buttons are safe.
-const CALLBACK_CONTROL_TAGS = new Set([
+// These tags are form controls whose `name` is a field key, not a plugin
+// action selector; the click gateway must not route their name via the
+// action.name fallback.
+export const CARD_CALLBACK_CONTROL_TAGS = new Set([
   'select_static', 'multi_select_static',
   'select_person', 'multi_select_person',
   'select_img', 'multi_select_img',
   'overflow', 'input',
   'date_picker', 'picker_time', 'picker_datetime',
 ]);
+
+// Component data payloads that are free-form, schema-agnostic data rather than
+// Card interaction elements. The strict per-item `behaviors` validation does
+// not run inside these subtrees (a data field may legitimately be named
+// `behaviors` with arbitrary contents); the unconditional recursive callback
+// checks (action whitelist, key/root_id fences) still apply there.
+const OPAQUE_DATA_KEYS = new Set(['chart_spec']);
 
 function isOpenUrlButton(element: Record<string, unknown>): boolean {
   if (typeof element.url === 'string' && element.url.trim() !== '') return true;
@@ -85,33 +105,16 @@ function findDisallowedBehavior(
   return null;
 }
 
-// Card 2.0 `behaviors` interaction arrays are lists of behavior objects
-// discriminated by `type` (`callback` / `open_url`). Opaque component data
-// (for example a chart's `chart_spec`) may reuse the field name `behaviors` for
-// arbitrary values — plain strings, tagged data rows, etc. — so the strict
-// per-item schema check below only applies to arrays that actually look like a
-// behavior list. Every callback-shaped record anywhere in the tree is still
-// validated unconditionally by the recursive walk (action whitelist and
-// key/root_id fences), so this scope narrowing does not weaken the callback
-// security boundary; the mixed-sibling masking closure still triggers because
-// every masked attack array contains the allowed `callback` item.
-const BEHAVIOR_LIST_ITEM_TYPES = new Set(['callback', 'open_url']);
-function isBehaviorList(value: unknown): value is unknown[] {
-  return Array.isArray(value)
-    && value.some(item => isRecord(item)
-      && typeof item.type === 'string'
-      && BEHAVIOR_LIST_ITEM_TYPES.has(item.type));
-}
-
 function walkCardCallback(
   value: unknown,
   path: string,
   policy: InteractiveCardCallbackPolicy | undefined,
   inAllowedPluginForm: boolean,
+  inOpaqueData: boolean,
 ): string | null {
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) {
-      const found = walkCardCallback(value[i], `${path}[${i}]`, policy, inAllowedPluginForm);
+      const found = walkCardCallback(value[i], `${path}[${i}]`, policy, inAllowedPluginForm, inOpaqueData);
       if (found) return found;
     }
     return null;
@@ -157,8 +160,20 @@ function walkCardCallback(
     return `${path}.action_type`;
   }
   if (typeof value.tag === 'string') {
-    if (CALLBACK_CONTROL_TAGS.has(value.tag) && !allowedPluginAction && !allowedPluginForm) {
+    if (CARD_CALLBACK_CONTROL_TAGS.has(value.tag) && !allowedPluginAction && !allowedPluginForm) {
       return `${path}.tag(${value.tag})`;
+    }
+    // A form control inside an admitted form normally carries a field `name`
+    // (e.g. `note`) that is not a plugin selector. When that name is instead a
+    // routable selector owned by Botmux or another plugin, the click gateway's
+    // action.name fallback would cross the card-to-plugin boundary.
+    if (CARD_CALLBACK_CONTROL_TAGS.has(value.tag) && !allowedPluginAction && allowedPluginForm) {
+      const controlName = typeof value.name === 'string' && value.name.trim()
+        ? value.name.trim()
+        : undefined;
+      if (controlName && policy?.classifyName?.(controlName) === 'other') {
+        return `${path}.name`;
+      }
     }
     if (value.tag === 'button') {
       if ('value' in value && value.value !== undefined && !allowedPluginAction) return `${path}.value`;
@@ -174,14 +189,16 @@ function walkCardCallback(
   if (action && !allowedPluginAction) return `${path}.value.action`;
 
   for (const [key, child] of Object.entries(value)) {
-    // Strict per-item validation only for genuine Card 2.0 behavior arrays;
-    // opaque data subtrees that happen to use a `behaviors` field are left to
-    // the generic recursive checks (see isBehaviorList).
-    if (key === 'behaviors' && isBehaviorList(child)) {
+    const childOpaqueData = inOpaqueData || OPAQUE_DATA_KEYS.has(key);
+    // Strict per-item behaviors validation for Card interaction components
+    // outside opaque data payloads. Inside opaque subtrees (e.g. chart_spec)
+    // a field named `behaviors` is free-form data; callback ownership there is
+    // still enforced by the recursive walk below.
+    if (key === 'behaviors' && !inOpaqueData) {
       const behaviorViolation = findDisallowedBehavior(child, `${path}.behaviors`, policy);
       if (behaviorViolation) return behaviorViolation;
     }
-    const found = walkCardCallback(child, `${path}.${key}`, policy, allowedPluginForm);
+    const found = walkCardCallback(child, `${path}.${key}`, policy, allowedPluginForm, childOpaqueData);
     if (found) return found;
   }
   return null;
@@ -201,5 +218,5 @@ export function findDisallowedCardCallback(
   path = 'card',
   policy?: InteractiveCardCallbackPolicy,
 ): string | null {
-  return walkCardCallback(value, path, policy, false);
+  return walkCardCallback(value, path, policy, false, false);
 }

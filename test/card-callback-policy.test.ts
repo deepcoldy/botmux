@@ -378,4 +378,118 @@ describe('Card 2.0 forms with behaviors-based submit and reset', () => {
     };
     expect(findDisallowedCardCallback(maliciousChart, 'card', pluginPolicy)).not.toBeNull();
   });
+
+  // Classifier-aware policy mirroring the real per-sending-plugin closures:
+  // `demo.*` belongs to the card's sending plugin; `victim.*` and Botmux
+  // selectors are owned by others; bare field names are not routable.
+  const routingPolicy: InteractiveCardCallbackPolicy = {
+    allowsAction: action => action.startsWith('demo.'),
+    classifyName: name => {
+      if (name.startsWith('victim.') || name.startsWith('oncall_group_form_')) return 'other';
+      if (name.startsWith('demo.')) return 'self';
+      return undefined;
+    },
+  };
+
+  it.each(['input', 'select_static', 'date_picker'] as const)(
+    'binds a form control %s name that is another plugin selector',
+    tag => {
+      const control: Record<string, unknown> = tag === 'select_static'
+        ? { tag, name: 'victim.reboot', options: [{ text: { tag: 'plain_text', content: 'x' }, value: 'x' }] }
+        : tag === 'input'
+          ? { tag, name: 'victim.reboot', input_type: 'multiline_text' }
+          : { tag, name: 'victim.reboot' };
+      // form elements: behaviors submit at index 0, the control at index 1.
+      const foreignCard = formCard([behaviorsSubmit(), control]);
+      expect(findDisallowedCardCallback(foreignCard, 'card', routingPolicy))
+        .toBe('card.body.elements[0].elements[1].name');
+
+      // A plain form field name is not a selector and stays accepted.
+      const plainField = formCard([behaviorsSubmit(), { tag, name: 'note' }]);
+      expect(findDisallowedCardCallback(plainField, 'card', routingPolicy)).toBeNull();
+
+      // A name owned by the sending plugin is accepted.
+      const selfNamed = formCard([behaviorsSubmit(), { tag, name: 'demo.field' }]);
+      expect(findDisallowedCardCallback(selfNamed, 'card', routingPolicy)).toBeNull();
+    },
+  );
+
+  it('rejects malformed-only behaviors arrays admitted by another parent attribute', () => {
+    // R4 P2-B: the parent button may be admitted via top-level value.action
+    // or URL; the behaviors array itself still gets every-item validation even
+    // when it contains no known callback/open_url item.
+    const malformedItems = [
+      null, 'junk', 42, true, ['nested'],
+      { type: 'unknown_interaction' },
+      { type: 'unknown_interaction', value: { action: 'demo.submit' } },
+    ];
+    for (const item of malformedItems) {
+      const card = { tag: 'button', value: { action: 'demo.submit' }, behaviors: [item] };
+      expect(
+        findDisallowedCardCallback(card, 'card', pluginPolicy),
+        `item=${JSON.stringify(item)}`,
+      ).not.toBeNull();
+    }
+    // URL-admitted button with a malformed behaviors sibling is checked too.
+    expect(findDisallowedCardCallback(
+      { tag: 'button', url: 'https://example.com', behaviors: [null] },
+      'card', pluginPolicy,
+    )).not.toBeNull();
+
+    // Positive controls: well-formed self/foreign behavior siblings.
+    expect(findDisallowedCardCallback(
+      { tag: 'button', value: { action: 'demo.submit' },
+        behaviors: [{ type: 'callback', value: { action: 'demo.other' } }] },
+      'card', pluginPolicy,
+    )).toBeNull();
+    expect(findDisallowedCardCallback(
+      { tag: 'button', value: { action: 'demo.submit' },
+        behaviors: [{ type: 'callback', value: { action: 'other.evil' } }] },
+      'card', pluginPolicy,
+    )).not.toBeNull();
+  });
+
+  it('does not strict-check behavior-shaped arrays inside opaque chart data', () => {
+    // R4 P2-C: an allowed callback/open_url object plus a plain-string sibling
+    // inside chart_spec is free-form data; the generic walk verifies the
+    // callback ownership, so the card is accepted with baseline semantics.
+    const callbackSibling = {
+      schema: '2.0',
+      body: { elements: [{
+        tag: 'chart',
+        chart_spec: { data: { values: [{
+          tag: 'prod',
+          behaviors: [
+            { type: 'callback', value: { action: 'demo.hover' } },
+            'hover',
+          ],
+        }] } },
+      }] },
+    };
+    expect(findDisallowedCardCallback(callbackSibling, 'card', pluginPolicy)).toBeNull();
+
+    const openUrlSibling = {
+      schema: '2.0',
+      body: { elements: [{
+        tag: 'chart',
+        chart_spec: { data: { values: [{
+          tag: 'prod',
+          behaviors: [{ type: 'open_url', label: 'hover', default_url: 'https://x' }, 'hover'],
+        }] } },
+      }] },
+    };
+    expect(findDisallowedCardCallback(openUrlSibling, 'card', pluginPolicy)).toBeNull();
+
+    // A foreign callback inside the same opaque data is still rejected.
+    const foreignCallback = {
+      schema: '2.0',
+      body: { elements: [{
+        tag: 'chart',
+        chart_spec: { data: { values: [{
+          behaviors: [{ type: 'callback', value: { action: 'other.evil' } }, 'hover'],
+        }] } },
+      }] },
+    };
+    expect(findDisallowedCardCallback(foreignCallback, 'card', pluginPolicy)).not.toBeNull();
+  });
 });

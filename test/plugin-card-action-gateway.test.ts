@@ -176,6 +176,28 @@ describe('plugin card action gateway', () => {
     expect(body.actionName).toBe('victim.reboot');
   });
 
+  it('does not route form-control name events through the action.name fallback', async () => {
+    // R4 P2-A runtime half: input/select/date-picker events carry the control
+    // tag and a field `name`; that name is a form field key, not a selector.
+    const victim = makeRecord('victim', { actions: ['victim.reboot'] });
+    const request = vi.fn(async () => successResponse());
+    const fallback = vi.fn(async () => ({ toast: { type: 'info', content: 'builtin' } }));
+    const gateway = createPluginCardActionGateway({
+      resolvePluginIds: () => ['victim'],
+      readRegistry: () => registryOf(victim),
+      readServiceState: pluginId => onlineState(pluginId, 43211),
+      readToken: () => 'secret',
+      request,
+      fallback,
+    });
+
+    for (const tag of ['input', 'select_static', 'date_picker']) {
+      await gateway.dispatch({ action: { tag, name: 'victim.reboot' } }, 'cli_a');
+    }
+    expect(request).not.toHaveBeenCalled();
+    expect(fallback).toHaveBeenCalledTimes(3);
+  });
+
   it('forwards host-computed privileges and degrades a failing resolver to no authority', async () => {
     const record = makeRecord('privileged', { actions: ['example.priv.submit'] });
     const request = vi.fn(async () => successResponse());
