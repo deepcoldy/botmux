@@ -629,6 +629,7 @@ describe('target daemon consumes signed message authority', () => {
     const { rememberLarkToolDelegation } = await import('../src/core/lark-tool-delegation.js');
     const { releaseActiveIdentityTurn } = await import('../src/core/active-identity-turns.js');
     const { TRIGGER_USER_AUTH_TOOLS } = await import('../src/services/trigger-user-auth.js');
+    const { resolveConfiguredBotOwnerActor, botActorOwnerAuditLine } = await import('../src/core/bot-actor-owner-actor.js');
     const code = ['triggerUserAuthEnabledFor', 'prepareTurnCliIdentity', 'prepareNativeScheduledControlIdentity',
       'dispatchUserForTurn', 'targetUserForDelegation', 'checkDelegationRecipient', 'delegatedScheduleRuntimeDeps',
       'talkerScheduleRuntimeDeps', 'talkerSchedulePolicyFor',
@@ -730,6 +731,9 @@ describe('target daemon consumes signed message authority', () => {
       streamingCardDisabledFor: () => false,
       // This harness isolates identity; Oncall acceptance has no configured source.
       registerOncallTurn: () => {},
+      // refreshTurnCliIdentity's bot-actor owner promotion binds the real helpers.
+      resolveConfiguredBotOwnerActor,
+      botActorOwnerAuditLine,
     };
     const handlers = new Function('scope', 'with (scope) { ' + code
       + '; return { refreshTurnCliIdentity, prepareTurnCliIdentity, handleIdentityDecisionFlip, noteTurnReceived, talkerScheduleRuntimeDeps }; }')(scopeValues);

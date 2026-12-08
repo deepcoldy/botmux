@@ -46,6 +46,7 @@ const { parseTriggerUserAuthConfig } = await import('../src/services/trigger-use
 const { isHumanInboundTurnId, pickTurnReplyTarget } = await import('../src/core/reply-target.js');
 const { allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId, isUnattendedIdentityTurnId } = await import('../src/core/workflow-event-turn.js');
 const { parseScheduledTurnId } = await import('../src/core/scheduled-turn-provenance.js');
+const { resolveConfiguredBotOwnerActor, botActorOwnerAuditLine } = await import('../src/core/bot-actor-owner-actor.js');
 
 const OWNER = 'ou_old_owner';
 const OWNER_TURN = 'trg_owner_adversarial';
@@ -95,6 +96,16 @@ function world(opts: {
   previouslyPublished?: boolean;
   storageModel?: 'proven' | 'single';
   turn?: string;
+  /** triggerUserAuth.allowBotActorOwner for the daemon refresh branch. */
+  allowBotActorOwner?: boolean;
+  /** The reply target records a bot participant as its sender (peer-bot turn shape). */
+  botReplyParticipant?: boolean;
+  /** Host-attested bot caller carrying a minted botOwner for the bot-actor branch. */
+  botActor?: {
+    trustedCaller: unknown;
+    speakers?: Array<{ openId: string; turnId: string }>;
+    provenanceIncomplete?: boolean;
+  };
 } = {}) {
   const TURN = opts.turn ?? (opts.runAs ? RUN_AS_TURN : OWNER_TURN);
   const SENDER = opts.runAs?.person ?? OWNER;
@@ -111,6 +122,7 @@ function world(opts: {
       tools: ['lark-cli'],
       credentialSource: 'local',
       allowOwnerActor: opts.allowOwnerActor ?? true,
+      ...(opts.allowBotActorOwner ? { allowBotActorOwner: true } : {}),
     }),
   };
   const ds: any = {
@@ -118,13 +130,23 @@ function world(opts: {
     chatId: 'oc_probe',
     chatType: 'p2p',
     workerGeneration: 2,
-    managedTurnOrigin: { turnId: TURN },
+    managedTurnOrigin: {
+      turnId: TURN,
+      ...(opts.botActor ? {
+        callerOpenId: 'ou_sourcebot',
+        trustedCaller: opts.botActor.trustedCaller,
+        ...(opts.botActor.speakers ? { speakers: opts.botActor.speakers } : {}),
+        ...(opts.botActor.provenanceIncomplete ? { provenanceIncomplete: true } : {}),
+      } : {}),
+    },
     worker: { killed: false },
     session: {
       sessionId: SESSION,
       status: 'active',
       replyTargets: {
-        [TURN]: { senderOpenId: SENDER, participants: [{ openId: SENDER, isBot: false }] },
+        [TURN]: opts.botReplyParticipant
+          ? { senderOpenId: 'ou_sourcebot', participants: [{ openId: 'ou_sourcebot', isBot: true }] }
+          : { senderOpenId: SENDER, participants: [{ openId: SENDER, isBot: false }] },
       },
     },
     reportedIdentityModel: { model: 'proven' },
@@ -161,6 +183,10 @@ function world(opts: {
     clearRestoredLapses: () => {},
     unattendedTask: () => ({ taskId: 'probe-task' }),
     logger: { error: () => {}, warn: () => {}, info: () => {}, debug: () => {} },
+    // refreshTurnCliIdentity gained the bot-actor owner promotion; bind the real
+    // pure resolver/audit helpers so the extracted production function runs.
+    resolveConfiguredBotOwnerActor,
+    botActorOwnerAuditLine,
   };
   const { restoreTurnCliIdentity, prepareTurnCliIdentity } = new Function('deps',
     `with (deps) { ${livenessFunction}; ${daemonFunctions}; return { restoreTurnCliIdentity, prepareTurnCliIdentity }; }`)(deps);
@@ -437,6 +463,63 @@ describe('person turns in a session that already published for an earlier turn',
     const w = world({ turn: 'trg_plain_trigger', previouslyPublished: true });
     await w.restore();
     expect(w.material()).toBeUndefined();
+    expect(resolveLarkCliHomeForTurn).not.toHaveBeenCalled();
+  });
+});
+
+describe('botActorOwnerBindings promotion inside refreshTurnCliIdentity', () => {
+  // IDs must satisfy the same strict ou_/on_ charset the resolver enforces
+  // (real Feishu ids are ou_/on_ plus alphanumerics, no extra underscores).
+  const botCaller = {
+    requestUserOpenId: 'ou_sourcebot',
+    requestUserUnionId: 'on_sourcebot',
+    requestLarkAppId: 'cli_owner_probe',
+    senderType: 'bot' as const,
+    botOwner: {
+      openId: 'ou_boundowner',
+      unionId: 'on_boundowner',
+      email: 'bound@example.com',
+      source: 'bot_config' as const,
+    },
+  };
+
+  it('publishes the verified bound owner identity for an opted-in peer-bot turn', async () => {
+    resolveLarkCliHomeForTurn.mockImplementation(async openId => `/home/${openId}`);
+    const w = world({
+      turn: 'om_bot_actor_turn',
+      allowBotActorOwner: true,
+      botReplyParticipant: true,
+      botActor: { trustedCaller: botCaller },
+    });
+    await w.restore();
+    expect(w.material()).toContain('/home/ou_boundowner');
+    expect(w.material()).not.toContain('/home/ou_sourcebot');
+    expect(resolveLarkCliHomeForTurn).toHaveBeenCalledWith('ou_boundowner');
+  });
+
+  it('does not promote the bound owner when allowBotActorOwner is absent', async () => {
+    resolveLarkCliHomeForTurn.mockImplementation(async openId => `/home/${openId}`);
+    const w = world({
+      turn: 'om_bot_actor_turn',
+      allowBotActorOwner: false,
+      botReplyParticipant: true,
+      botActor: { trustedCaller: botCaller },
+    });
+    await w.restore();
+    expect(w.material()).not.toContain('/home/ou_boundowner');
+    expect(resolveLarkCliHomeForTurn).not.toHaveBeenCalled();
+  });
+
+  it('refuses the promotion when another human spoke into the bot turn', async () => {
+    resolveLarkCliHomeForTurn.mockImplementation(async openId => `/home/${openId}`);
+    const w = world({
+      turn: 'om_bot_actor_turn',
+      allowBotActorOwner: true,
+      botReplyParticipant: true,
+      botActor: { trustedCaller: botCaller, speakers: [{ openId: 'ou_otherhuman', turnId: 'om_interject' }] },
+    });
+    await w.restore();
+    expect(w.material()).not.toContain('/home/ou_boundowner');
     expect(resolveLarkCliHomeForTurn).not.toHaveBeenCalled();
   });
 });
