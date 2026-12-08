@@ -498,4 +498,109 @@ describe('durable-api-token-store', () => {
 
     store.close();
   });
+
+  it('R2-P2-1: a stale active verify cannot resurrect a revoked mirror entry', async () => {
+    const clock = { value: 1_750_000_000_000 };
+    const store = createTempStore(clock);
+    const revoker = createDurableApiTokenStore({
+      store, ownerId: 'replica-a:1', now: () => clock.value, sleep: async () => undefined,
+    });
+    const victim = createDurableApiTokenStore({
+      store, ownerId: 'replica-b:2', now: () => clock.value, sleep: async () => undefined,
+    });
+
+    const created = await revoker.create({ name: 'sse-race', scopes: ['sessions:read'], ttl: '24h' });
+    const id = created.record.id;
+    const key = durableApiTokenKey(id);
+    const activeRowBeforeRevoke = await store.readAuxiliaryState(key);
+    expect(activeRowBeforeRevoke?.revision).toBe(1);
+
+    // Hold the victim's first read of the key until after the revocation and the
+    // newer revoked observation, then release it with the old active snapshot.
+    let resolveStaleRead: (row: unknown) => void = () => undefined;
+    const staleRead = new Promise<unknown>(resolve => { resolveStaleRead = resolve; });
+    const baseRead = store.readAuxiliaryState.bind(store);
+    let intercepted = false;
+    store.readAuxiliaryState = (async (k: string) => {
+      if (k === key && !intercepted) {
+        intercepted = true;
+        return staleRead;
+      }
+      return baseRead(k);
+    }) as typeof store.readAuxiliaryState;
+
+    const staleVerify = victim.verify(created.token);
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    const rev = await revoker.revoke(id);
+    expect(rev.alreadyRevoked).toBe(false);
+
+    const newerVerify = await victim.verify(created.token);
+    expect(newerVerify).toEqual({ ok: false, reason: 'revoked' });
+    expect(victim.isCachedTokenLive(id)).toBe(false);
+
+    resolveStaleRead(activeRowBeforeRevoke);
+    const staleResult = await staleVerify;
+    // The stale one-shot auth may still resolve ok (its read started before the
+    // revoke), but its older row revision must not downgrade the mirror: the
+    // synchronous SSE liveness gate must stay closed.
+    expect(staleResult.ok).toBe(true);
+    expect(victim.isCachedTokenLive(id)).toBe(false);
+
+    const polled = await victim.pollActiveTokens([id], () => undefined);
+    expect(polled.revoked).toBe(1);
+    expect(victim.isCachedTokenLive(id)).toBe(false);
+
+    store.close();
+  });
+
+  it('R2-P2-2: concurrent same-owner creates serialize and enforce the active cap', async () => {
+    const clock = { value: 1_750_000_000_000 };
+    const store = createTempStore(clock);
+    const backend = createDurableApiTokenStore({
+      store,
+      ownerId: 'dashboard-same-owner:1',
+      now: () => clock.value,
+      sleep: async () => undefined,
+      maxActiveRecords: 1,
+    });
+
+    const outcomes = await Promise.allSettled([
+      backend.create({ name: 'c1', scopes: ['status:read'] }),
+      backend.create({ name: 'c2', scopes: ['status:read'] }),
+    ]);
+    const fulfilled = outcomes.filter(o => o.status === 'fulfilled');
+    const rejected = outcomes.filter(o => o.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    if (rejected[0]?.status === 'rejected') {
+      expect((rejected[0].reason as DurableApiTokenStoreError).code).toBe('limit_reached');
+    }
+    const list = await backend.list();
+    expect(list.filter(r => r.status === 'active')).toHaveLength(1);
+
+    store.close();
+  });
+
+  it('R2-P3: list() fails closed when pagination reaches the scan ceiling', async () => {
+    const clock = { value: 1_750_000_000_000 };
+    const store = createTempStore(clock);
+    const seeded = createDurableApiTokenStore({
+      store, ownerId: 'seed:1', now: () => clock.value, sleep: async () => undefined,
+    });
+    await seeded.create({ name: 'one', scopes: ['status:read'] });
+    await seeded.create({ name: 'two', scopes: ['status:read'] });
+
+    const truncated = createDurableApiTokenStore({
+      store,
+      ownerId: 'lister:1',
+      now: () => clock.value,
+      sleep: async () => undefined,
+      pageLimit: 1,
+      maxPages: 1,
+    });
+    await expect(truncated.list()).rejects.toMatchObject({ code: 'store_unavailable' });
+
+    store.close();
+  });
 });

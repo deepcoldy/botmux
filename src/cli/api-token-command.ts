@@ -15,7 +15,7 @@ import {
   initializeDurableCoordinationRuntime,
   type DurableCoordinationRuntime,
 } from '../services/durable-coordination-runtime.js';
-import { createDurableApiTokenStore } from '../services/durable-api-token-store.js';
+import { createDurableApiTokenStore, migrateLocalApiTokensIntoDurable } from '../services/durable-api-token-store.js';
 import { createDurableDashboardSessionStore } from '../services/durable-dashboard-session.js';
 import { callDashboard } from './dashboard-endpoint.js';
 import { config } from '../config.js';
@@ -121,6 +121,22 @@ export async function runApiTokenCommand(
       ownerId: cliOwnerId,
       now: deps.now,
     });
+    // Same idempotent local->durable import as the Dashboard startup path, so an
+    // operator running the CLI on a host that still has the legacy local file
+    // upgrades its tokens even before that replica's Dashboard restarts.
+    try {
+      const migration = await migrateLocalApiTokensIntoDurable({
+        store: runtime.store,
+        ownerId: `${cliOwnerId}:migration`,
+        tokensPath,
+        onWarn: message => err(`[token-migration] ${message}`),
+      });
+      if (migration.imported > 0) {
+        err(`已将本机 .api-tokens.json 的 ${migration.imported} 个 token 迁移到集群存储（已存在 ${migration.existing}，失败 ${migration.failed}）`);
+      }
+    } catch (migrationError) {
+      err(`本地 token 迁移未完成（不影响本次命令，可重试）：${migrationError instanceof Error ? migrationError.message : String(migrationError)}`);
+    }
     if (!publishRevocationIntent) {
       const sessionStore = createDurableDashboardSessionStore({
         store: runtime.store,

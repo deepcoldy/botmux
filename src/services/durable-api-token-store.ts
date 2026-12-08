@@ -8,12 +8,14 @@ import {
   parseApiTokenScopes,
   parseApiTokenTtlMs,
   parseTokenIdFromBearer,
+  readLocalApiTokenRecords,
   sanitizeApiTokenName,
   hashApiTokenSecret,
   toApiTokenPublicRecord,
   type ApiTokenBackend,
   type ApiTokenPublicRecord,
   type ApiTokenScope,
+  type StoredApiTokenRecord,
   type VerifyApiTokenResult,
 } from '../dashboard/api-tokens.js';
 import type {
@@ -197,7 +199,7 @@ export interface DurableApiTokenStore extends ApiTokenBackend {
   /** Synchronous fail-closed check against the local liveness mirror for active connections. */
   isCachedTokenLive(tokenId: string): boolean;
   /** Immediately mark a token revoked in the local liveness mirror (e.g. via peer revocation event). */
-  markRevokedLocally(tokenId: string): void;
+  markRevokedLocally(tokenId: string, revision?: number): void;
   /** Re-verify active token IDs against the durable store and invoke `onInactive` on revoked/expired tokens. */
   pollActiveTokens(
     tokenIds: readonly string[],
@@ -231,7 +233,10 @@ export interface CreateDurableApiTokenStoreInput {
 
 interface LiveMirrorEntry {
   expiresAt: number | null;
+  /** Sticky terminal flag: once a token is observed revoked/expired it never goes back to live. */
   revoked: boolean;
+  /** Durable auxiliary row revision the state was observed at (monotonic high-water mark). */
+  revision: number;
   seenAt: number;
 }
 
@@ -252,6 +257,19 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
   const maxPages = input.maxPages ?? DURABLE_API_TOKEN_MAX_PAGES_DEFAULT;
 
   const liveMirror = new Map<string, LiveMirrorEntry>();
+  // Same-process create serialization. The coordination lease is re-entrant for an
+  // unexpired lease owned by the SAME ownerId (the SQLite reference returns the same
+  // epoch), and every Dashboard request shares one ownerId, so concurrent create()
+  // calls in this process could otherwise both pass the active-count scan. Chaining
+  // the critical section per store instance makes the count-check-and-write serial;
+  // different replicas/processes use distinct ownerIds and stay mutually excluded by
+  // the lease.
+  let createChain: Promise<unknown> = Promise.resolve();
+  function enqueueCreate<T>(task: () => Promise<T>): Promise<T> {
+    const run = createChain.then(task, task);
+    createChain = run.catch(() => undefined);
+    return run;
+  }
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   let pollConfig: {
     listActiveTokenIds: () => readonly string[];
@@ -260,19 +278,55 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
   let inFlightPoll: Promise<{ checked: number; revoked: number; errors: number }> | undefined;
   let stopped = false;
 
-  function setMirrorEntry(tokenId: string, entry: LiveMirrorEntry): void {
-    if (liveMirror.has(tokenId)) {
+  /**
+   * Apply a mirror observation with a monotonic revision fence. All three read paths
+   * (verify/isLive/poll) await the store before writing; an older snapshot resolving
+   * after a newer revoked observation must not downgrade the mirror, otherwise a
+   * long-lived SSE connection could pass its per-frame liveness check after revoke.
+   * Revocation is monotonic per token id (records only move active -> revoked and
+   * ids are random), so the sticky revoked bit plus the row-revision high-water mark
+   * is sufficient.
+   */
+  function applyMirrorObservation(
+    tokenId: string,
+    observation: { revision: number; revoked: boolean; expiresAt: number | null },
+  ): void {
+    const ts = now();
+    const existing = liveMirror.get(tokenId);
+    if (existing) {
+      if (observation.revision < existing.revision) return; // stale snapshot: ignore
+      const revoked = existing.revoked || observation.revoked;
+      existing.revoked = revoked;
+      existing.expiresAt = revoked ? null : observation.expiresAt;
+      existing.revision = Math.max(existing.revision, observation.revision);
+      existing.seenAt = ts;
+      // Refresh LRU insertion order for the touched key.
       liveMirror.delete(tokenId);
-    } else if (liveMirror.size >= MAX_MIRROR_ENTRIES) {
+      liveMirror.set(tokenId, existing);
+      return;
+    }
+    if (liveMirror.size >= MAX_MIRROR_ENTRIES) {
       const oldest = liveMirror.keys().next().value;
       if (oldest !== undefined) liveMirror.delete(oldest);
     }
-    liveMirror.set(tokenId, entry);
+    liveMirror.set(tokenId, {
+      expiresAt: observation.revoked ? null : observation.expiresAt,
+      revoked: observation.revoked,
+      revision: observation.revision,
+      seenAt: ts,
+    });
   }
 
-  function markRevokedLocally(tokenId: string): void {
+  function markRevokedLocally(tokenId: string, revision?: number): void {
     if (!API_TOKEN_ID_PATTERN.test(tokenId)) return;
-    setMirrorEntry(tokenId, { expiresAt: null, revoked: true, seenAt: now() });
+    const existing = liveMirror.get(tokenId);
+    // Local revocation intent (revoke commit, peer tombstone teardown, poll hit) is
+    // sticky even when no row revision is available; keep the known high-water mark.
+    applyMirrorObservation(tokenId, {
+      revision: revision ?? existing?.revision ?? 0,
+      revoked: true,
+      expiresAt: null,
+    });
   }
 
   async function withKeyLease<T>(stateKey: string, fn: (lease: SessionLease) => Promise<T>): Promise<T> {
@@ -368,7 +422,17 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
     return parsed;
   }
 
-  async function create(opts: {
+  function create(opts: {
+    name: string;
+    scopes?: unknown;
+    ttl?: unknown;
+  }): Promise<{ token: string; record: ApiTokenPublicRecord }> {
+    // Serialize the count-scan + gate-write critical section within this process so
+    // same-owner lease reentrancy cannot let concurrent requests bypass the cap.
+    return enqueueCreate(() => createSerialized(opts));
+  }
+
+  async function createSerialized(opts: {
     name: string;
     scopes?: unknown;
     ttl?: unknown;
@@ -434,7 +498,7 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
         });
 
         if (written.kind === 'written') {
-          setMirrorEntry(id, { expiresAt, revoked: false, seenAt: ts });
+          applyMirrorObservation(id, { revision: written.record.revision, revoked: false, expiresAt });
           return { token, record: toApiTokenPublicRecord(record, ts) };
         }
         if (written.kind === 'conflict' && idAttempt === 0) {
@@ -451,7 +515,10 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
 
   async function list(): Promise<ApiTokenPublicRecord[]> {
     const ts = now();
-    const records = await scanTokenRecords({ failOnTruncated: false });
+    // A truncated scan must not present a partial management list as complete:
+    // surface store_unavailable (HTTP 503) so the UI/CLI can retry instead of
+    // silently omitting credentials.
+    const records = await scanTokenRecords({ failOnTruncated: true });
     return records
       .filter(rec => !isBeyondRetention(rec, ts, retentionMs))
       .map(rec => toApiTokenPublicRecord(rec, ts))
@@ -491,7 +558,7 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
           );
         }
         if (parsed.revokedAt !== null) {
-          markRevokedLocally(id);
+          markRevokedLocally(id, current.revision);
           return { kind: 'done', result: { found: true, revoked: true, alreadyRevoked: true, id } };
         }
         const ts = now();
@@ -513,7 +580,7 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
           );
         }
         if (written.kind === 'written') {
-          markRevokedLocally(id);
+          markRevokedLocally(id, written.record.revision);
           return { kind: 'done', result: { found: true, revoked: true, alreadyRevoked: false, id } };
         }
         if (written.kind === 'conflict' || written.kind === 'stale_lease') {
@@ -569,15 +636,19 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
       return { ok: false, reason: 'invalid' };
     }
     if (rec.revokedAt !== null) {
-      markRevokedLocally(tokenId);
+      markRevokedLocally(tokenId, current.revision);
       return { ok: false, reason: 'revoked' };
     }
     const ts = now();
     if (rec.expiresAt !== null && rec.expiresAt <= ts) {
-      markRevokedLocally(tokenId);
+      markRevokedLocally(tokenId, current.revision);
       return { ok: false, reason: 'expired' };
     }
-    setMirrorEntry(tokenId, { expiresAt: rec.expiresAt, revoked: false, seenAt: ts });
+    applyMirrorObservation(tokenId, {
+      revision: current.revision,
+      revoked: false,
+      expiresAt: rec.expiresAt,
+    });
     return {
       ok: true,
       token: {
@@ -611,10 +682,14 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
     }
     const ts = now();
     if (!isActiveRecord(rec, ts)) {
-      markRevokedLocally(tokenId);
+      markRevokedLocally(tokenId, current.revision);
       return false;
     }
-    setMirrorEntry(tokenId, { expiresAt: rec.expiresAt, revoked: false, seenAt: ts });
+    applyMirrorObservation(tokenId, {
+      revision: current.revision,
+      revoked: false,
+      expiresAt: rec.expiresAt,
+    });
     return true;
   }
 
@@ -676,12 +751,16 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
       }
       const checkNow = now();
       if (!isActiveRecord(rec, checkNow)) {
-        markRevokedLocally(tokenId);
+        markRevokedLocally(tokenId, current.revision);
         revoked += 1;
         onInactive(tokenId);
         continue;
       }
-      setMirrorEntry(tokenId, { expiresAt: rec.expiresAt, revoked: false, seenAt: checkNow });
+      applyMirrorObservation(tokenId, {
+        revision: current.revision,
+        revoked: false,
+        expiresAt: rec.expiresAt,
+      });
     }
 
     return { checked, revoked, errors };
@@ -739,4 +818,173 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
     pollNow,
     stop,
   };
+}
+
+export interface MigrateLocalApiTokensResult {
+  /** Records read from the local `.api-tokens.json`. */
+  total: number;
+  /** Records newly written into the durable namespace. */
+  imported: number;
+  /** Records already present in the durable namespace (including raced writers). */
+  existing: number;
+  /** Records that could not be imported (logged via onWarn); safe to retry on next start. */
+  failed: number;
+}
+
+/**
+ * One-time, idempotent import of the legacy per-host `~/.botmux/.api-tokens.json`
+ * records into the durable `auxiliary::api-token::id::` namespace when a
+ * `primary` deployment upgrades.
+ *
+ * Semantics that make the rolling upgrade safe:
+ * - The local file already stores only SHA-256 hashes + metadata, so records are
+ *   copied verbatim into the durable envelope; existing token plaintext keeps
+ *   working because `hashApiTokenSecret` is the same digest over the full token.
+ * - Writes are create-only (`expectedRevision: null`) under the per-token lease:
+ *   a durable key that already exists is never overwritten, so a revocation that
+ *   happened in the durable store after migration cannot be resurrected by a
+ *   re-run against the frozen local file.
+ * - Each replica host runs this against its OWN local file at Dashboard/CLI start;
+ *   distinct hosts may hold disjoint token sets in a non-shared-storage
+ *   deployment, and the shared durable store converges to the union. Concurrent
+ *   migrators are deduped by create-only conflict.
+ * - The local file is left untouched as a backup; primary-mode code never writes
+ *   it afterwards. There is deliberately no runtime fallback from durable storage
+ *   back to the local file (that would re-introduce split-brain and revoked-token
+ *   resurrection across replicas).
+ */
+export async function migrateLocalApiTokensIntoDurable(input: {
+  store: DurableCoordinationStore;
+  ownerId: string;
+  tokensPath?: string;
+  onWarn?: (message: string) => void;
+}): Promise<MigrateLocalApiTokensResult> {
+  const localRecords: StoredApiTokenRecord[] = readLocalApiTokenRecords(input.tokensPath);
+  const result: MigrateLocalApiTokensResult = {
+    total: localRecords.length,
+    imported: 0,
+    existing: 0,
+    failed: 0,
+  };
+  if (localRecords.length === 0) return result;
+
+  // Discover durable ids already present so restart migrations issue no writes.
+  const existingIds = new Set<string>();
+  let afterStateKey: string | undefined;
+  for (let pageIndex = 0; pageIndex < 1024; pageIndex += 1) {
+    let page: { records: DurableAuxiliaryStateRecord[]; nextStateKey?: string };
+    try {
+      page = await input.store.listAuxiliaryStates!({
+        prefix: DURABLE_API_TOKEN_PREFIX,
+        ...(afterStateKey !== undefined ? { afterStateKey } : {}),
+        limit: DURABLE_API_TOKEN_PAGE_LIMIT_DEFAULT,
+      });
+    } catch (error) {
+      // Listing failure is fatal for this migration pass; callers log and the
+      // next Dashboard/CLI start retries. The request gate still fails closed.
+      throw new DurableApiTokenStoreError(
+        'store_unavailable',
+        `failed to list durable api tokens during migration: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    for (const row of page.records) {
+      if (row.stateKey.startsWith(DURABLE_API_TOKEN_PREFIX)) {
+        existingIds.add(row.stateKey.slice(DURABLE_API_TOKEN_PREFIX.length));
+      }
+    }
+    const next = page.nextStateKey;
+    if (!next) break;
+    if (afterStateKey !== undefined && next <= afterStateKey) {
+      input.onWarn?.('durable api token migration pagination cursor stalled; relying on create-only writes');
+      break;
+    }
+    afterStateKey = next;
+  }
+
+  for (const rec of localRecords) {
+    if (!API_TOKEN_ID_PATTERN.test(rec.id)) {
+      result.failed += 1;
+      input.onWarn?.(`skip local api token with invalid id during migration: ${String(rec.id)}`);
+      continue;
+    }
+    const key = durableApiTokenKey(rec.id);
+    if (existingIds.has(rec.id)) {
+      result.existing += 1;
+      continue;
+    }
+    let envelope: DurableApiTokenRecord;
+    try {
+      envelope = parseDurableApiTokenRecord({
+        version: DURABLE_API_TOKEN_VERSION,
+        type: DURABLE_API_TOKEN_TYPE,
+        id: rec.id,
+        name: rec.name,
+        tokenHash: rec.tokenHash,
+        tokenHint: rec.tokenHint,
+        scopes: rec.scopes,
+        createdAt: rec.createdAt,
+        expiresAt: rec.expiresAt,
+        revokedAt: rec.revokedAt,
+      }, rec.id);
+    } catch (error) {
+      result.failed += 1;
+      input.onWarn?.(`skip local api token ${rec.id} that fails durable record validation: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
+    }
+
+    let outcome: 'written' | 'conflict' | 'failed' = 'failed';
+    let detail = 'lease unavailable';
+    for (let attempt = 0; attempt < MAX_REVOKE_CAS_ATTEMPTS; attempt += 1) {
+      let acquired;
+      try {
+        acquired = await input.store.acquireSessionLease({
+          sessionKey: key,
+          ownerId: input.ownerId,
+          leaseDurationMs: DURABLE_API_TOKEN_LEASE_DEFAULT_MS,
+        });
+      } catch (error) {
+        detail = `lease error: ${error instanceof Error ? error.message : String(error)}`;
+        break;
+      }
+      if (acquired.kind !== 'acquired') {
+        detail = `lease occupied by ${acquired.ownerId}`;
+        await new Promise(resolve => setTimeout(resolve, LEASE_RETRY_DELAY_MS * (attempt + 1)));
+        continue;
+      }
+      try {
+        const written = await input.store.writeAuxiliaryState({
+          lease: acquired.lease,
+          expectedRevision: null,
+          value: envelope as unknown as DurableJson,
+        });
+        if (written.kind === 'written') {
+          outcome = 'written';
+          break;
+        }
+        if (written.kind === 'conflict') {
+          outcome = 'conflict';
+          break;
+        }
+        detail = `write rejected (${written.kind})`;
+        if (written.kind === 'stale_lease' || written.kind === 'fenced') continue;
+        break;
+      } catch (error) {
+        detail = `write error: ${error instanceof Error ? error.message : String(error)}`;
+        break;
+      } finally {
+        await input.store.releaseSessionLease(acquired.lease).catch(() => undefined);
+      }
+    }
+
+    if (outcome === 'written') {
+      result.imported += 1;
+    } else if (outcome === 'conflict') {
+      result.existing += 1;
+    } else {
+      result.failed += 1;
+      input.onWarn?.(`migrate local api token ${rec.id} failed: ${detail}`);
+    }
+  }
+
+  return result;
 }

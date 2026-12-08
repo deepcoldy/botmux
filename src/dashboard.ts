@@ -510,6 +510,7 @@ import { startDurableAuxiliaryGcRuntime } from './services/durable-auxiliary-gc.
 import { createDurableWebhookIdempotency } from './services/durable-webhook-idempotency.js';
 import {
   createDurableApiTokenStore,
+  migrateLocalApiTokensIntoDurable,
   type DurableApiTokenStore,
 } from './services/durable-api-token-store.js';
 import { readPluginRegistry } from './services/plugin-registry-store.js';
@@ -1290,6 +1291,29 @@ durableApiTokenStore = dashboardCoordinationRuntime?.mode === 'primary'
       onWarn: message => logger.warn(`[api-token-store] ${message}`),
     })
   : undefined;
+if (durableApiTokenStore && dashboardCoordinationRuntime) {
+  // Upgrade path for primary deployments that already issued tokens through the
+  // per-host ~/.botmux/.api-tokens.json store (the pre-PR primary wiring still
+  // used the local file). Idempotent and create-only; each replica imports its
+  // own host's file into the shared namespace. Failure is logged and does not
+  // block startup (the request gate fails closed on durable outages; the CLI
+  // runs the same migration on invocation).
+  try {
+    const migration = await migrateLocalApiTokensIntoDurable({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `api-token-migration:${replicaPoolConfig.replicaId}:${process.pid}`,
+      tokensPath: API_TOKENS_PATH,
+      onWarn: message => logger.warn(`[api-token-store] ${message}`),
+    });
+    if (migration.total > 0) {
+      logger.info(
+        `[api-token-store] local token migration: total=${migration.total} imported=${migration.imported} existing=${migration.existing} failed=${migration.failed}`,
+      );
+    }
+  } catch (error) {
+    logger.warn(`[api-token-store] local API token migration failed; durable store remains authoritative: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
 durableApiTokenStore?.startPolling({
   listActiveTokenIds: () => {
     const ids: string[] = [];

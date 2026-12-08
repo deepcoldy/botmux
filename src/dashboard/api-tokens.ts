@@ -54,7 +54,7 @@ const SCOPE_SET: ReadonlySet<string> = new Set(API_TOKEN_SCOPES);
 
 export const DEFAULT_API_TOKEN_SCOPES: readonly ApiTokenScope[] = ['status:read', 'trigger'];
 
-interface StoredApiTokenRecord {
+export interface StoredApiTokenRecord {
   id: string;
   name: string;
   tokenHash: string;
@@ -226,6 +226,16 @@ function parseStoreContent(raw: string | null): StoredApiTokenRecord[] {
     throw new Error('corrupt api-tokens store');
   }
   return parsed.tokens.filter(isValidStoredRecord);
+}
+
+/**
+ * Read the raw local token records (including SHA-256 hashes) for the one-time
+ * primary-mode migration into the durable namespace. A missing file yields [];
+ * a corrupt envelope throws so the migration caller can log and continue.
+ */
+export function readLocalApiTokenRecords(tokensPath?: string): StoredApiTokenRecord[] {
+  const path = tokensPath ?? resolveApiTokensPath();
+  return parseStoreContent(readSecureHostFileSync(path, MAX_STORE_BYTES));
 }
 
 function serializeStore(tokens: StoredApiTokenRecord[]): string {
