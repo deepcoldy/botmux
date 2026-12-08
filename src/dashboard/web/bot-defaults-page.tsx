@@ -7909,6 +7909,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
   const delegateOnMention = policy?.delegateOnMention !== false;
   const allowSpeakerSwitch = policy?.allowSpeakerSwitch === true;
   const gitCommitIdentity = policy?.gitCommitIdentity === true;
+  const allowBotActorOwner = policy?.allowBotActorOwner === true;
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [info, setInfo] = useState<{
@@ -8043,7 +8044,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
     if (!applied) setPolicyRefresh(value => value + 1);
   }
 
-  function policyWith(next: { capabilities?: typeof capabilities; credentialSource?: typeof credentialSource; delegateOnMention?: boolean; allowSpeakerSwitch?: boolean; gitCommitIdentity?: boolean; bytecloudExecution?: typeof execution }) {
+  function policyWith(next: { capabilities?: typeof capabilities; credentialSource?: typeof credentialSource; delegateOnMention?: boolean; allowSpeakerSwitch?: boolean; gitCommitIdentity?: boolean; allowBotActorOwner?: boolean; bytecloudExecution?: typeof execution }) {
     const { legacyCapabilities: _legacy, ...preserved } = policy ?? {};
     return {
       ...preserved,
@@ -8054,6 +8055,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
       delegateOnMention: next.delegateOnMention ?? delegateOnMention,
       allowSpeakerSwitch: next.allowSpeakerSwitch ?? allowSpeakerSwitch,
       gitCommitIdentity: next.gitCommitIdentity ?? gitCommitIdentity,
+      allowBotActorOwner: next.allowBotActorOwner ?? allowBotActorOwner,
       ...(legacyScope && !next.capabilities ? { legacyCapabilities: true } : {}),
     };
   }
@@ -8385,6 +8387,14 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
             title={tr('botDefaults.triggerUserAuthGitCommitIdentity')}
             help={tr('botDefaults.triggerUserAuthGitCommitIdentityHelp')}
             onChange={checked => saveWith({ gitCommitIdentity: checked })}
+          />
+          <ToggleRow
+            checked={allowBotActorOwner}
+            disabled={busy}
+            dataAction="toggle-trigger-user-auth-allow-bot-actor-owner"
+            title={tr('botDefaults.triggerUserAuthAllowBotActorOwner')}
+            help={tr('botDefaults.triggerUserAuthAllowBotActorOwnerHelp')}
+            onChange={checked => saveWith({ allowBotActorOwner: checked })}
           />
           <p className="bd-section-note">{tr(strict ? 'botDefaults.bytecloudBrokerAuthNote' : 'botDefaults.triggerUserAuthCapabilityNote')}</p>
           {capabilities.includes('bytecloud') && !strict ? (
