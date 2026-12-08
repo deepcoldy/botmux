@@ -315,6 +315,45 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     });
   });
 
+  it('checks a chat reviewer-only override using the inherited audience and enablement', async () => {
+    const resolve = vi.mocked(resolveAllowedUsersWithMap);
+    const botFeedback = { enabled: true, audience: 'reviewers', reviewers: ['base@example.test'] };
+    resolve.mockResolvedValueOnce({
+      resolved: ['ou_base'], map: new Map([['base@example.test', 'ou_base']]),
+      definitiveMisses: [], entryStatus: new Map([['base@example.test', 'resolved']]),
+    });
+    const botResponse = await put('/api/bot-feedback', JSON.stringify({ feedback: JSON.stringify(botFeedback) }));
+    expect(botResponse.status).toBe(200);
+    expect(await botResponse.json()).not.toHaveProperty('reviewerWarnings');
+    const path = '/api/chat-feedback/oc_fixture';
+    const save = (feedback: FeedbackPolicyLayer) => put(path, JSON.stringify({ feedback }));
+
+    // Unrelated partial edits continue to inherit the default reviewers.
+    const unrelated = await save({ allowReselect: true });
+    expect(unrelated.status).toBe(200);
+    expect(await unrelated.json()).not.toHaveProperty('reviewerWarnings');
+    expect(resolve).toHaveBeenCalledExactlyOnceWith(APP_ID, ['base@example.test']);
+
+    resolve.mockResolvedValueOnce({
+      resolved: [], map: new Map(), definitiveMisses: ['missing@example.test'],
+      entryStatus: new Map([['missing@example.test', 'definitive']]),
+    });
+    const feedback = { reviewers: ['missing@example.test', 'on_direct'] };
+    const chatResponse = await save(feedback);
+    expect(chatResponse.status).toBe(200);
+    expect(await chatResponse.json()).toEqual({
+      ok: true, feedback, reviewerWarnings: { unresolved: ['missing@example.test'], transient: [] },
+    });
+    expect(resolve).toHaveBeenLastCalledWith(APP_ID, ['missing@example.test']);
+    const effective = await fetch(`http://127.0.0.1:${handle!.port}/api/feedback-effective?chatId=oc_fixture`);
+    expect(await effective.json()).toMatchObject({ trace: { effective: { ...botFeedback, ...feedback } } });
+
+    const disabled = await save({ ...feedback, enabled: false });
+    expect(disabled.status).toBe(200);
+    expect(await disabled.json()).not.toHaveProperty('reviewerWarnings');
+    expect(resolve).toHaveBeenCalledTimes(2);
+  });
+
   it('returns a successful bot save when the advisory contact lookup times out', async () => {
     const resolve = vi.mocked(resolveAllowedUsersWithMap);
     resolve.mockImplementationOnce(() => new Promise(() => {}));

@@ -236,7 +236,7 @@ it('loads a chat override on selection and keeps both JSON editors independent',
   const chatId = 'oc_first';
   const otherChat = 'oc_second';
   const originalOverride = { allowReselect: true };
-  const presetPolicy = normalizeFeedbackPolicy(defaultPolicy);
+  const presetPolicy = normalizeFeedbackPolicy({ ...defaultPolicy, audience: 'reviewers', reviewers: ['on_default'] });
   let returnedOverride: object | null = originalOverride;
   const fetcher = vi.fn(async (request: unknown) => {
     const path = String(request);
@@ -245,7 +245,7 @@ it('loads a chat override on selection and keeps both JSON editors independent',
     });
     if (path.includes('/feedback/effective?')) return Response.json({ ok: true, trace: {
       reason: 'enabled', effective: presetPolicy, sources: { enabled: 'bot', allowReselect: 'chat' },
-      layers: { bot: defaultPolicy, ...(path.endsWith(chatId) && returnedOverride ? { chat: returnedOverride } : {}) },
+      layers: { bot: presetPolicy, ...(path.endsWith(chatId) && returnedOverride ? { chat: returnedOverride } : {}) },
     } });
     throw new Error(`Unexpected fetch: ${path}`);
   });
@@ -282,7 +282,7 @@ it('loads a chat override on selection and keeps both JSON editors independent',
   expect(patchBot).not.toHaveBeenCalled();
   expect(defaultJson()).toBe(savedDefault);
 
-  const chatReviewers = { enabled: true, audience: 'reviewers', reviewers: ['reviewer@example.com', 'busy@example.com'] };
+  const chatReviewers = { reviewers: ['reviewer@example.com', 'busy@example.com'] };
   await change(input(root, 'feedback-chat-json'), JSON.stringify(chatReviewers));
   await act(async () => action(root, 'save-chat-feedback').props.onClick());
   expect(warningLines(root)).toEqual([
@@ -309,23 +309,39 @@ it('saves native WeCom reviewers while leaving chat overrides and extensions hid
     const normalized = validateWecomMessageConfig({ feedback: JSON.parse(feedback) }).feedback;
     return { ok: true, status: 200, body: { ok: true, feedback: normalized } };
   });
-  await act(async () => {
-    mounted = TestRenderer.create(createElement(BotProfileRequestContext.Provider, { value: request },
+  function WecomProfile() {
+    const [bot, setBot] = useState<BotDefaultsRow>({ ...initialBot, provider: 'wecom' });
+    const applyPatch: PatchBot = (id, patch) => {
+      patchBot(id, patch);
+      setBot(current => typeof patch === 'function' ? patch(current) : { ...current, ...patch });
+    };
+    return createElement(BotProfileRequestContext.Provider, { value: request },
       createElement(BOT_PROFILE_SHARED_PARTS.FeedbackSettingsSection, {
-        active: true, bot: { ...initialBot, provider: 'wecom' }, patchBot, supportsChatOverrides: false, supportsExtensions: false,
-      })));
-  });
+        active: true, bot, patchBot: applyPatch, supportsChatOverrides: false, supportsExtensions: false,
+      }));
+  }
+  await act(async () => { mounted = TestRenderer.create(createElement(WecomProfile)); });
   const root = mounted!.root;
   await act(async () => action(root, 'toggle-feedback').props.onChange({ currentTarget: { checked: true } }));
   expect(JSON.parse(input(root, 'feedback-default-json').props.value)).toMatchObject({ enabled: true, audience: 'requester' });
   const reviewers = root.findByProps({ 'data-field': 'feedback-audience' }).findByProps({ value: 'reviewers' });
   await act(async () => reviewers.props.onChange());
-  await change(input(root, 'feedback-reviewer'), 'native_reviewer');
-  await act(async () => action(root, 'add-feedback-reviewers').parent!.props.onSubmit({ preventDefault() {} }));
+  const reviewer = input(root, 'feedback-reviewer');
+  const add = () => act(async () => action(root, 'add-feedback-reviewers').parent!.props.onSubmit({ preventDefault() {} }));
+  await change(reviewer, 'native,withcomma native;withsemicolon');
+  await add();
+  await act(async () => reviewer.props.onPaste({
+    clipboardData: { getData: () => 'pasted,withcomma\r\npasted;withsemicolon' },
+    currentTarget: { selectionStart: 0, selectionEnd: 0 },
+    preventDefault() {},
+  }));
+  await add();
+  const reviewerIds = ['native,withcomma', 'native;withsemicolon', 'pasted,withcomma', 'pasted;withsemicolon'];
   await act(async () => action(root, 'save-feedback-policy').props.onClick());
   expect(patchBot).toHaveBeenCalledWith(expect.any(String), {
-    feedback: expect.objectContaining({ enabled: true, audience: 'reviewers', reviewers: ['native_reviewer'] }),
+    feedback: expect.objectContaining({ enabled: true, audience: 'reviewers', reviewers: reviewerIds }),
   });
+  expect(JSON.parse(input(root, 'feedback-default-json').props.value).reviewers).toEqual(reviewerIds);
   expect(root.findAllByProps({ 'data-input': 'feedback-chat' })).toHaveLength(0);
   expect(fetcher).not.toHaveBeenCalled();
 });

@@ -52,7 +52,7 @@ import { FeedbackExtensionPanel } from './feedback-extension-panel.js';
 import type { FeedbackPolicyLayer, FeedbackPolicyTrace } from '../../services/feedback-policy-resolver.js';
 import type { FeedbackReviewerWarnings } from '../../services/feedback-policy.js';
 import {
-  addReviewersFromInput, applyOncallFeedbackPreset, buildFeedbackPolicyPayload, feedbackDraftPolicy, filterFeedbackReviewerWarnings, makeReasonKey, parseFeedbackDraft, validateWecomReviewerToken,
+  addReviewersFromInput, applyOncallFeedbackPreset, buildFeedbackPolicyPayload, feedbackDraftPolicy, filterFeedbackReviewerWarnings, makeReasonKey, parseFeedbackDraft,
   MAX_FEEDBACK_REASONS, MAX_FEEDBACK_REVIEWERS, MAX_NEW_FEEDBACK_REASON_LENGTH, ONCALL_FEEDBACK_PRESET_REASONS, type FeedbackDraft,
 } from './feedback-policy-editor.js';
 import { CodexProfilePicker } from './codex-profile-picker.js';
@@ -3269,7 +3269,7 @@ function FeedbackSection(props: {
   }
 
   function addReviewers() {
-    const result = addReviewersFromInput(draft.reviewers, reviewerInput, wecom ? validateWecomReviewerToken : undefined);
+    const result = addReviewersFromInput(draft.reviewers, reviewerInput, wecom ? 'wecom' : 'lark');
     if (result.reviewers.length > draft.reviewers.length) edit({ reviewers: result.reviewers });
     setReviewerErrors(result);
     setReviewerInput(result.invalid.join(', '));
@@ -3396,12 +3396,12 @@ function FeedbackSection(props: {
                 const input = event.currentTarget;
                 const start = input.selectionStart ?? reviewerInput.length;
                 const end = input.selectionEnd ?? start;
-                setReviewerInput(reviewerInput.slice(0, start) + pasted.trim().replace(/[\r\n]+/g, ', ') + reviewerInput.slice(end));
+                setReviewerInput(reviewerInput.slice(0, start) + pasted.trim().replace(/[\r\n]+/g, ' ') + reviewerInput.slice(end));
                 setReviewerErrors({ invalid: [], limitExceeded: false });
               }} />
             <button type="submit" data-action="add-feedback-reviewers" disabled={busy || !reviewerInput.trim()}>{tr('botDefaults.feedbackAdd')}</button>
           </form>
-          <p id={reviewerHelpId} className="bd-feedback-note">{tr('botDefaults.feedbackReviewerBatchHint')}</p>
+          <p id={reviewerHelpId} className="bd-feedback-note">{tr(wecom ? 'botDefaults.feedbackWecomReviewerBatchHint' : 'botDefaults.feedbackReviewerBatchHint')}</p>
           <div id={reviewerErrorId} className="bd-feedback-error" aria-live="polite">
             {reviewerErrors.invalid.length > 0 && <p>{tr(wecom ? 'botDefaults.feedbackWecomReviewersInvalid' : 'botDefaults.feedbackReviewersInvalid', { entries: reviewerErrors.invalid.join(', ') })}</p>}
             {reviewerErrors.limitExceeded && <p>{tr('botDefaults.feedbackReviewerLimit', { max: MAX_FEEDBACK_REVIEWERS })}</p>}
@@ -3516,8 +3516,12 @@ function ChatFeedbackEditor({ appId, chatId, savedJson }: { appId: string; chatI
   const warnings = useMemo(() => {
     if (!reviewerWarnings) return;
     try {
-      const draft = parseFeedbackDraft(JSON.parse(json));
-      if (draft.enabled && draft.audience === 'reviewers') return filterFeedbackReviewerWarnings(reviewerWarnings, draft.reviewers);
+      const layer = JSON.parse(json) as FeedbackPolicyLayer | null;
+      // The saved layer may inherit enabled and audience. Only explicit
+      // overrides that turn reviewing off should suppress its receipt.
+      if (layer && layer.enabled !== false && (layer.audience === undefined || layer.audience === 'reviewers')) {
+        return filterFeedbackReviewerWarnings(reviewerWarnings, parseFeedbackDraft(layer).reviewers);
+      }
     } catch {
       // The save control reports invalid JSON when the user submits it.
     }

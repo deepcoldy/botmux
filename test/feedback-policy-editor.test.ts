@@ -77,6 +77,12 @@ describe('final answer feedback drafts', () => {
     expect(validateReviewerToken('ou_more than one')).toBe(false);
   });
 
+  it('preserves punctuation in native WeCom IDs and splits them on whitespace', () => {
+    expect(addReviewersFromInput([], 'native,withcomma native;withsemicolon\nthird_id', 'wecom')).toEqual({
+      reviewers: ['native,withcomma', 'native;withsemicolon', 'third_id'], invalid: [], limitExceeded: false,
+    });
+  });
+
   it('caps the allowlist at 50 unique entries', () => {
     const existing = Array.from({ length: 49 }, (_, index) => `ou_${index}`);
     expect(addReviewersFromInput(existing, 'ou_0 on_first on_second')).toEqual({

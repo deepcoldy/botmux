@@ -92,14 +92,14 @@ export function validateReviewerToken(raw: string): boolean {
   }
 }
 
-export function validateWecomReviewerToken(token: string): boolean {
+function validateWecomReviewerToken(token: string): boolean {
   return token.length > 0 && token.length <= 256 && token !== '*' && !/[\s\0]/.test(token);
 }
 
 export function addReviewersFromInput(
   existing: readonly string[],
   rawInput: string,
-  validate = validateReviewerToken,
+  provider: 'lark' | 'wecom' = 'lark',
 ): {
   reviewers: string[];
   invalid: string[];
@@ -108,7 +108,9 @@ export function addReviewersFromInput(
   const reviewers = new Set(existing);
   const invalid = new Set<string>();
   let limitExceeded = false;
-  for (const token of rawInput.split(/[\s,;]+/).filter(Boolean)) {
+  const separator = provider === 'wecom' ? /\s+/ : /[\s,;]+/;
+  const validate = provider === 'wecom' ? validateWecomReviewerToken : validateReviewerToken;
+  for (const token of rawInput.split(separator).filter(Boolean)) {
     if (!validate(token)) invalid.add(token);
     else if (reviewers.has(token)) continue;
     else if (reviewers.size >= MAX_FEEDBACK_REVIEWERS) limitExceeded = true;
