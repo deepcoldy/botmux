@@ -1284,7 +1284,10 @@ export class IdleDetector {
     this.programStatusErrorMsg = undefined;
     this.predecessorHold = undefined;
     this.clearProgramStatusFallback();
-    if (opts.clearLastRootReport) {
+    // reset() only rehydrates busy roots. Preserve terminal reports as native
+    // readiness evidence: TraeX first-input admission still consumes them.
+    if (opts.clearLastRootReport
+      && (this.lastRootReport?.state === 'working' || this.lastRootReport?.state === 'blocked')) {
       this.lastRootReport = undefined;
       this.rootDoneAvailableForWrite = false;
       this.previousClaudeDone = undefined;

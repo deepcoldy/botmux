@@ -6,6 +6,7 @@ import { createCodexAdapter } from '../src/adapters/cli/codex.js';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
 import { cliVersionAtLeast, programStatusBlockHoldsTypeAhead, programStatusEnabledForLaunch, startupIdleReportScreenAdmits } from '../src/core/program-status-gate.js';
+import { traexStartupInputReady } from '../src/core/traex-startup-input.js';
 import { TerminalRenderer } from '../src/utils/terminal-renderer.js';
 import type { CliAdapter } from '../src/adapters/cli/types.js';
 
@@ -344,6 +345,48 @@ describe('transcript terminal vs a held working report', () => {
       detector.dispose();
     });
   }
+
+  it('traex: stale question release preserves a root done needed by first-input admission', () => {
+    vi.useFakeTimers({ now: 0 });
+    const detector = new IdleDetector(createTraexAdapter('/bin/traex'));
+    const unknownFooter = [
+      '  █ ◆ ◆ █  TRAE CLI (v0.214.1)',
+      '  /tmp/native-control', '  permissions: YOLO mode',
+      '──────────────────────────────────────────────────────────',
+      '❯ Ask TRAE CLI to do anything',
+      '──────────────────────────────────────────────────────────',
+      '  ⓘ Plan mode · new footer layout',
+    ].join('\n');
+    const admission = () => traexStartupInputReady({
+      screen: unknownFooter,
+      readyPattern: createTraexAdapter('/bin/traex').readyPattern,
+      nativeState: detector.lastProgramStatusReport(),
+      webInputUnchanged: true,
+      blockingOwner: false,
+    });
+    try {
+      detector.reset({ inputCycle: true });
+      detector.observeProgramStatus({ state: 'working', app: 'traecli' });
+      detector.observeProgramStatus({ state: 'blocked', id: 'ask', kind: 'question', app: 'traecli' });
+      detector.observeProgramStatus({ state: 'done', app: 'traecli' });
+      expect(detector.lastProgramStatusReport()).toBe('done');
+      expect(admission()).toBe(true);
+
+      detector.noteTranscriptTerminal();
+      vi.advanceTimersByTime(5_000);
+      expect(detector.releaseStaleQuestionStatus()).toBe(true);
+
+      // Only busy roots can be resurrected by the next input cycle. Retire the
+      // stale question without erasing terminal native readiness evidence.
+      expect(admission()).toBe(true);
+      expect(detector.lastProgramStatusReport()).toBe('done');
+      detector.reset({ inputCycle: true });
+      expect(detector.programStatusActive()).toBe(false);
+      expect(detector.programStatusHeldBusy()).toBe(false);
+    } finally {
+      detector.dispose();
+    }
+  });
 
   it('other CLIs keep the held working over a transcript terminal', () => {
     const detector = new IdleDetector(createClaudeCodeAdapter('/bin/claude'));
