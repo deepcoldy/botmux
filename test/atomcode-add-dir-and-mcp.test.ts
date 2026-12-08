@@ -23,7 +23,7 @@ import {
   resolveAtomcodeLaunchAdditionalDirs,
 } from '../src/adapters/cli/atomcode.js';
 import { resolveCommandEntry } from '../src/adapters/cli/registry.js';
-import { teardownScratchSession } from '../src/adapters/backend/scratch-sandbox.js';
+import { prepareScratchSandboxDetailed, teardownScratchSession } from '../src/adapters/backend/scratch-sandbox.js';
 import { buildBotmuxEnvAssignments } from '../src/adapters/backend/tmux-backend.js';
 import { BOTMUX_INJECTED_ENV_KEYS } from '../src/utils/child-env.js';
 import {
@@ -913,19 +913,46 @@ setInterval(() => {}, 1000);
       expect(sseFallback?.mcpServersEnv).toBeNull();
       expect(sseLogs).toContain('atomcode_acp_mcp_sse_unsupported');
 
-      // Scratch mode never forwards --add-dir or dynamic MCP servers
+      // Scratch mode never forwards --add-dir or dynamic MCP servers. The scratch
+      // sandbox needs mount/bwrap privileges (root or a working fuse path); in
+      // unprivileged CI / `nobody` environments the worker fails closed by design
+      // (it never runs the CLI bare). Probe the real prepare path once with
+      // guaranteed cleanup and branch the assertions: supported environments
+      // must capture the probe and verify isolation; unsupported ones must show
+      // the fail-closed scratch error instead of a silent null capture.
+      const capProbe = prepareScratchSandboxDetailed({
+        sessionId: 'atom-scratch-cap-probe',
+        dataDir: join(root, 'scratch-cap-data'),
+        storage: 'disk',
+        chdir: workDir,
+        home,
+        cliBin: '/bin/true',
+        cliArgs: [],
+      });
+      const scratchSupported = capProbe.ok;
+      if (capProbe.ok) {
+        try { capProbe.spawn.cleanup(); } catch { /* best-effort unmount */ }
+      }
+      try { rmSync(join(root, 'scratch-cap-data'), { recursive: true, force: true }); } catch { /* best-effort */ }
+
       const { captured: scratch, logs: scratchLogs } = await launchWorkerAndCapture({
         sessionId: 'atom-scratch-1',
         scratch: true,
       });
-      const spawnLogLine = scratchLogs.split('\n').find(l => l.includes('Spawning fresh CLI:'));
-      expect(spawnLogLine).toBeDefined();
-      expect(spawnLogLine).not.toContain('--add-dir');
-      expect(scratch).not.toBeNull();
-      if (scratch) {
-        expect(scratch.argv).not.toContain('--add-dir');
-        expect(scratch.mcpServersEnv).toBeNull();
-        expect(scratch.rawHttpTokenPresent).toBe(false);
+
+      if (scratchSupported) {
+        const spawnLogLine = scratchLogs.split('\n').find(l => l.includes('Spawning fresh CLI:'));
+        expect(spawnLogLine, `missing spawn log; worker logs:\n${scratchLogs}`).toBeDefined();
+        expect(spawnLogLine).not.toContain('--add-dir');
+        expect(scratch, `scratch capture missing; worker logs:\n${scratchLogs}`).not.toBeNull();
+        expect(scratch!.argv).not.toContain('--add-dir');
+        expect(scratch!.mcpServersEnv).toBeNull();
+        expect(scratch!.rawHttpTokenPresent).toBe(false);
+      } else {
+        expect(scratch).toBeNull();
+        expect(scratchLogs).toMatch(
+          /\[scratch-sandbox\]|scratch sandbox|could not be established|cwd-cow-probe|cwd-not-writable|setup failed|fail closed|deps-missing|bubblewrap|EPERM|EACCES/i,
+        );
       }
     }, 60_000);
   });
