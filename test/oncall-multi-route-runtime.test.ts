@@ -1,3 +1,4 @@
+import { selectOncallCategory } from './helpers/oncall-category.js';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { logger } from '../src/utils/logger.js';
 import { tmpdir } from 'node:os';
@@ -210,7 +211,8 @@ describe('oncall multi-route runtime, form isolation, private intake and recover
       action: { value: { action: 'oncall_group_create' } },
     } as any, 'app');
     expect(opened.toast.type).toBe('info');
-    const formCard = JSON.parse(mocks.reply.mock.calls[0]![2]);
+    await selectOncallCategory(mocks.reply.mock.calls[0]![2], 'app', 'ou_owner', 'oc_corp', 'om_formcard', '101');
+    const formCard = JSON.parse(mocks.update.mock.calls.at(-1)![2]);
     const formEl = formCard.body.elements.find((e: any) => e.tag === 'form');
     const submitValue = formEl.elements.at(-1).columns[0].elements[0].behaviors[0].value;
 
