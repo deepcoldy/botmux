@@ -278,6 +278,7 @@ import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
 import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
 import { feedbackPolicyForScheduledSend, ScheduleSendAttempt, scheduledSessionRun } from './core/scheduled-send.js';
 import { buildTurnRequestIdentity, buildLegacyTurnRequestIdentity, type TurnRequestIdentityInput } from './core/turn-request-identity.js';
+import { recordUnifiedReplyCardProvenance } from './core/plugins/card-action-provenance.js';
 import { buildTurnReplyCard, replyCardPresentation } from './im/lark/turn-reply-card.js';
 import { readRenderableSessionTaskProgress } from './core/task-progress-display.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
@@ -15639,7 +15640,7 @@ async function cmdSend(
   // handler rather than exposing a self-reported write primitive.
   const recordCliCardProvenance = async (
     messageId: string,
-    opts: { legacyBridge?: boolean; rebind?: boolean } = {},
+    opts: { legacyBridge?: boolean } = {},
   ): Promise<void> => {
     if (!pluginCardActionId || !messageId.startsWith('om_')) return;
     if (opts.legacyBridge === true) return;
@@ -15650,12 +15651,6 @@ async function cmdSend(
         larkAppId: appId ?? s.larkAppId ?? '',
         pluginId: pluginCardActionId,
         source: 'cli-send',
-        // The unified reply-card lifecycle PATCHes the SAME turn message with
-        // the final card content; when a later plugin's final replaces an
-        // earlier plugin's card in that message, the visible content owner moves
-        // and the binding must rebind after the successful delivery. Fresh
-        // standalone sends/replays keep first-owner immutability.
-        ...(opts.rebind === true ? { rebind: true } : {}),
       });
       if (result?.conflict) {
         console.error(
@@ -17926,16 +17921,20 @@ async function cmdSend(
         messageId = replyDelivery.messageId;
         // The unified reply-card lifecycle (create OR PATCH of the turn card)
         // delivers through replyStore.update's send/patch callbacks and bypasses
-        // dispatchPrimary's provenance write. Record the card-sender binding
-        // here for plugin-card sends so legacy action.name clicks route back to
-        // this plugin after a create or an existing-card content replacement.
-        // A final delivery replaces the turn card content, so use rebind
-        // semantics (a later plugin's final PATCH moves ownership); progress
-        // deliveries and legacy replays keep the immutable/skip behavior.
-        await recordCliCardProvenance(messageId, {
-          legacyBridge: replyDelivery.matchedLegacy === true,
-          rebind: effectiveResponseKind === 'final',
-        });
+        // dispatchPrimary's provenance write. Record the card-sender binding via
+        // the tested seam: a final delivery replaces the turn card content and
+        // therefore rebinds to this plugin (a later plugin's final PATCH moves
+        // ownership); progress keeps first-owner immutability; legacy replays
+        // skip. Best-effort: a provenance failure must not fail the delivery.
+        try {
+          recordUnifiedReplyCardProvenance({
+            messageId,
+            pluginId: pluginCardActionId,
+            larkAppId: appId ?? s.larkAppId ?? '',
+            responseKind: effectiveResponseKind,
+            legacyBridge: replyDelivery.matchedLegacy === true,
+          });
+        } catch { /* absence fails closed at click */ }
       } else {
         const standaloneCard = responseKind === undefined ? replyCardJson
           : markGroupContextCardPurpose(replyCardJson, responseKind === 'progress' ? 'runtime' : 'message');

@@ -314,3 +314,47 @@ export function getCardActionProvenanceStore(): CardActionProvenanceStore {
 export function setCardActionProvenanceStoreForTest(store: CardActionProvenanceStore | undefined): void {
   singleton = store;
 }
+
+export interface RecordUnifiedReplyCardProvenanceInput {
+  /** Delivered turn-card message id (create or PATCH target). */
+  messageId: string;
+  /** Attributed sending plugin (`--plugin-card-action`); absent for plain sends. */
+  pluginId?: string;
+  larkAppId?: string;
+  /**
+   * The send response kind. Only a `final` unified delivery replaces the turn
+   * card's content with the plugin card, so it uses rebind semantics (a later
+   * plugin's final PATCH moves ownership to the new content). Progress
+   * deliveries keep first-owner immutability.
+   */
+  responseKind?: string;
+  /** A legacy identity-schema replay: suppress the owner write entirely. */
+  legacyBridge?: boolean;
+  /** Inject a store (tests); defaults to the process singleton. */
+  store?: CardActionProvenanceStore;
+}
+
+/**
+ * Record card-sender provenance for the unified reply-card lifecycle
+ * (`replyStore` create/PATCH branch in cli.ts). This is the tested seam for
+ * the wiring that previously lived as an inline `recordCliCardProvenance(...,
+ * { rebind: effectiveResponseKind === 'final' })` call. Best-effort at the
+ * call site; the click path fails closed to the built-in fallback when no
+ * host-visible record exists.
+ */
+export function recordUnifiedReplyCardProvenance(
+  input: RecordUnifiedReplyCardProvenanceInput,
+): CardActionProvenanceRecordResult | undefined {
+  const messageId = input.messageId?.trim() ?? '';
+  const pluginId = input.pluginId?.trim() ?? '';
+  if (!pluginId || !messageId.startsWith('om_')) return undefined;
+  if (input.legacyBridge === true) return undefined;
+  const store = input.store ?? getCardActionProvenanceStore();
+  return store.record({
+    messageId,
+    larkAppId: input.larkAppId ?? '',
+    pluginId,
+    source: 'cli-send',
+    rebind: input.responseKind === 'final',
+  });
+}
