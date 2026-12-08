@@ -173,7 +173,7 @@ import { buildCloseResultMessage, normalizeDestroyResult, mayRestoreWriteAdmissi
 import { isRemoteBackendType, killOwnedPersistentBackendTarget, killPersistentBackendTarget, killPersistentSession, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentSession, resolvePersistentBackendTarget, shouldRejectPersistentPostKillProbe, type PersistentBackendType } from './core/persistent-backend.js';
 import { finalizeRawCommandDelivery, typeRawCommandLine, writeRawCommandLine } from './core/raw-command-writer.js';
 import { LocalPassthroughTurnTracker, isLocalPassthroughTurnEligible } from './core/local-passthrough-turn.js';
-import { isLocalCliCommand } from './core/passthrough-commands.js';
+import { isCompactCommandContent, isLocalCliCommand } from './core/passthrough-commands.js';
 import {
   decodeTerminalWriteFrameSource,
   terminalWriteFrame,
@@ -9469,7 +9469,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
   // Daemon/card readiness can lag behind a committed ordinary input. MiniMax
   // queues native turns, so changing capture ownership while it is busy would
   // discard that ordinary turn's final. Keep ownership until the real prompt.
-  if ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli') && msg.content.trim() === '/compact'
+  if ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli') && isCompactCommandContent(msg.content)
     && (!isPromptReady || commandLineWritesPending > 0)) {
     pendingRawInputs.push(msg);
     return;
@@ -9607,7 +9607,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
       // (the notice below says so), and reannouncing ready would invite the
       // very input that backend now refuses.
       const untouchedCompact = (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli')
-        && msg.content.trim() === '/compact'
+        && isCompactCommandContent(msg.content)
         && err instanceof SubmissionWriteError && !err.submissionStarted
         && !recoveryFailureReason
         && !!msg.turnId && currentBotmuxTurnId === msg.turnId
@@ -57892,21 +57892,25 @@ function unattendedRawInputRefusal(
 ): { refusal: PromptCacheKeepaliveRefusal; screen: UnattendedComposerScreen | undefined } | undefined {
   if (!msg.requireSafeComposer) return undefined;
   if (deferAutoCompactForAwaySummary(msg)) return { refusal: 'away_summary_pending', screen: undefined };
+  const isFramedRunner = cliAdapter?.runnerFramedInput === true;
   const isCodex = lastInitConfig?.cliId === 'codex';
-  const screen = isCodex ? undefined : unattendedComposerScreen();
+  const screen = isFramedRunner || isCodex ? undefined : unattendedComposerScreen();
   let codexInputState: ReturnType<NonNullable<PtyHandle['captureInputState']>> | undefined;
-  if (isCodex && backend && backendScreenEvidenceIsAuthoritativeForMutation()) {
+  if (!isFramedRunner && isCodex && backend && backendScreenEvidenceIsAuthoritativeForMutation()) {
     try { codexInputState = backend.captureInputState?.(); } catch { codexInputState = undefined; }
   }
   const refusal = promptCacheKeepaliveRefusal({
-    hasBackend: !!backend && !!cliAdapter,
+    hasBackend: !!backend && !!cliAdapter && !(typeof closeRequested === 'boolean' && closeRequested),
     restarting: cliRestartInProgress,
     promptReady: isPromptReady,
     tuiPromptOpen: tuiPromptBlocking,
     bareShell: bareShellLaunchBlocked,
     inputPending: isFlushing || injectionFlushing || pendingMessages.length > 0
       || pendingRawInputs.length > 0 || pendingInjections.length > 0
-      || pendingSessionRename !== null,
+      || pendingSessionRename !== null
+      || (typeof commandLineWritesPending === 'number' && commandLineWritesPending > 0)
+      || (typeof cliSubmissionInFlight !== 'undefined' && !!cliSubmissionInFlight),
+    ...(isFramedRunner ? { runnerFramedInput: true } : {}),
     screen: screen?.rows,
     readyPattern: cliAdapter?.readyPattern,
     cliId: lastInitConfig?.cliId,
@@ -59912,7 +59916,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         || injectionFlushing || shouldDeferUserFlush(pendingInjections)
         || bareShellCheckInProgress || bareShellLaunchBlocked
         || startupInputGateHolds
-        || ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli') && msg.content.trim() === '/compact'
+        || ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli') && isCompactCommandContent(msg.content)
           && isFlushing)
         || hookReviewInputHold || traexQuestionDraftWaiting || codexModelMigrationHoldsRawInput()) {
         freshnessInputQueue.enqueueRaw(msg);

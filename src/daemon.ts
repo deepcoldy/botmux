@@ -687,6 +687,7 @@ import {
   getDaemonStreamingCardUsageSnapshot,
   getDaemonSessionUsageSnapshot,
   sessionSupportsIdleAutoCompact,
+  sessionAcceptsDirectCommand,
   postTurnStartingCard,
   reconcileBotStreamingCardPins,
   reconcileRestoredStreamingCardPins,
@@ -29132,6 +29133,9 @@ async function runPassthroughCascade(args: {
   const remainingAfter = (i: number) => items.length - i;
   let delivered = 0;
   let timedOut = false;
+  // The compact-busy notice is emitted at most once per cascade even if
+  // several compact items are refused at their delivery points.
+  let compactBusyNoticeSent = false;
   try {
     for (let i = 0; i < items.length; i += 1) {
       const item = items[i]!;
@@ -29151,6 +29155,23 @@ async function runPassthroughCascade(args: {
         }
       }
       if (item.kind === 'passthrough') {
+        // Re-check the compact busy guard immediately before EVERY delivery.
+        // The executeThreadSlash pre-flight only sees the entry state: after
+        // an earlier compact item the session can stay working and the settle
+        // wait can time out, which sets timedOut and makes the loop skip the
+        // idle wait for later items. A non-idempotent qoder compact must not
+        // be submitted on that busy/timeout path (R3 P2). The item is skipped
+        // (not the whole cascade) so a following body item still goes through
+        // the normal reply path.
+        const cascadeCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
+        if (qoderChatCompactBusy(ds, cascadeCliId, item.cmd)) {
+          if (!compactBusyNoticeSent) {
+            compactBusyNoticeSent = true;
+            await notify(tr('card.action.compact_busy', undefined, loc));
+          }
+          logger.warn(`[${tag8}] cascade: compact item ${i + 1}/${items.length} refused while session busy`);
+          continue;
+        }
         const sentAt = ds.cliReadyGeneration ?? 0;
         deliverPassthroughToExistingSession(ds, item.cmd, item.content, anchor, larkAppId, {
           messageId: parsed.messageId,
@@ -29397,6 +29418,8 @@ function deliverPassthroughToExistingSession(
     // store error while persisting card state) cannot make the caller believe
     // the input never landed — the idle auto-compact sweep would otherwise
     // release its claim and compact the same idle stretch again.
+    const compactCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? passthroughBotCfg.cliId;
+    if (compactCliId === 'qodercli' && cmd === '/compact') ds.cliReady = false;
     turn.onDelivered?.();
     // A locally answered CLI command (/model, /cost, …) sends no request, so it
     // must not arm a warm idle-auto-compact stretch or cancel a pending retry.
@@ -36249,6 +36272,28 @@ async function handleThreadReplyAdmittedInner(
  * 搬出，零行为变化）。比新话题入口多了三样：按 existingDs 推导相位、runtime 级联的派发与在飞
  * 推迟、透传送进已有会话。返回 true 表示已处理，入口应直接 return。
  */
+/**
+ * Chat `/compact` on the qoder framed runner mirrors the compact card button
+ * guard (card-handler `compact_session`): ACP compaction is a separate turn,
+ * not interactive steering. While a business turn is active or the session
+ * cannot accept a direct command, the chat path must reply `compact_busy` and
+ * deliver nothing — otherwise reply ownership and the cliReady fence are
+ * rotated for a non-idempotent compaction that would queue behind the active
+ * turn. Shared by the single-command passthrough branch and the runtime
+ * cascade pre-flight so a `/compact\n/compact` message cannot bypass the guard
+ * through the cascade's busy-delivery path. `cmd` is the router's normalized
+ * first token, so `/compact <instructions>` matches as well.
+ */
+function qoderChatCompactBusy(
+  ds: DaemonSession | undefined,
+  cliId: string | undefined,
+  cmd: string,
+): boolean {
+  if (cliId !== 'qodercli' || cmd !== '/compact' || !ds) return false;
+  if (!ds.worker || ds.worker.killed || isSessionTransferring(ds)) return false;
+  return !ds.cliReady || !sessionAcceptsDirectCommand(ds);
+}
+
 export interface ThreadSlashContext {
   getOpeningSnapshot?: () => Session['cliLaunchSnapshot'];
   trustedCaller?: TrustedCaller;
@@ -36452,6 +36497,15 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
         await cascadeDeps.sessionReply(anchor, argRequiredReply, 'text', larkAppId);
         return true;
       }
+    }
+    // The single-command compact busy guard must cover cascades too: a
+    // `/compact\n/compact` message would otherwise enter runPassthroughCascade
+    // and its busy/timeout delivery path could submit several non-idempotent
+    // compactions to a session that cannot accept a direct command.
+    if (slashDecision.items.some(item => item.kind === 'passthrough'
+      && qoderChatCompactBusy(cascadeDs, passthroughCliId, item.cmd))) {
+      await cascadeDeps.sessionReply(anchor, tr('card.action.compact_busy', undefined, localeForBot(larkAppId)), 'text', larkAppId);
+      return true;
     }
     // 消息已被 detached 的定序器接管：之后的失败由它自己在话题里提示，不再诱导重发。
     markIngressAdmitted(ctx);
@@ -36735,6 +36789,14 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
         // tasks). Other passthrough commands are unaffected.
         if (cmd === '/fast' && fastToggleUnsupportedBackend(ds)) {
           await invocationDeps.sessionReply(anchor, tr('daemon.fast_unsupported_backend', undefined, localeForBot(larkAppId)), 'text', larkAppId);
+          return true;
+        }
+        // Qoder CLI ACP compaction is a framed turn, not interactive steering:
+        // mirror the compact card action guard (same predicate as the cascade
+        // pre-flight) so chat `/compact` (including `/compact <instructions>`)
+        // does not rotate reply ownership while a business turn is active.
+        if (qoderChatCompactBusy(ds, passthroughCliId, cmd)) {
+          await invocationDeps.sessionReply(anchor, tr('card.action.compact_busy', undefined, localeForBot(larkAppId)), 'text', larkAppId);
           return true;
         }
         deliverPassthroughToExistingSession(ds, cmd, commandContent, anchor, larkAppId, {

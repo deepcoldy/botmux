@@ -142,7 +142,7 @@ import {
 import { sanitizeClaudeInput } from '../../src/adapters/cli/claude-code.js';
 import { removePromptContextForTurn, rekeyPromptContextWithFallback, writePromptContext } from '../../src/services/prompt-context-store.js';
 import { LocalPassthroughTurnTracker, isLocalPassthroughTurnEligible } from '../../src/core/local-passthrough-turn.js';
-import { isLocalCliCommand } from '../../src/core/passthrough-commands.js';
+import { isCompactCommandContent, isLocalCliCommand } from '../../src/core/passthrough-commands.js';
 
 /** Failed-turn rewind wiring that emitTurnTerminal, flushPending and
  *  handleTermAction call into (see src/worker.ts startFailedTurnRewind):
@@ -563,6 +563,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'localPassthroughTurnTracker') return scope.localPassthroughTurnTracker ??= new LocalPassthroughTurnTracker();
     if (key === 'isLocalPassthroughTurnEligible') return isLocalPassthroughTurnEligible;
     if (key === 'isLocalCliCommand') return isLocalCliCommand;
+    if (key === 'isCompactCommandContent') return isCompactCommandContent;
     // Module-level keep-alive provenance state shared with the message-handler
     // proxy; explicit scope stubs still take precedence.
     const keepaliveDefault = defaultScopedWorkerState(scope, key);

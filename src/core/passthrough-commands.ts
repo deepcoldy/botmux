@@ -163,6 +163,37 @@ export function cliSupportsCompactAction(
   return cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || !cliHasNoRawPassthroughSurface(cliId, opts);
 }
 
+/** Framed runner CLIs with no general raw-passthrough TUI surface that still
+ * accept a narrow fixed set of slash commands via their framed stdin protocol
+ * (bypassing BotMux's `<sender><user_message>` XML envelope). Kept alongside
+ * {@link NO_RAW_PASSTHROUGH_CLI_IDS} so `resolvePassthroughCommands` and
+ * `/list-slash-command` stay in lockstep while preserving
+ * `cliHasNoRawPassthroughSurface(cliId) === true` for TUI-only surfaces. */
+const NARROW_FRAMED_PASSTHROUGH_COMMANDS: Readonly<Record<string, readonly string[]>> = {
+  qodercli: ['/compact'],
+};
+
+export function narrowFramedPassthroughCommands(cliId: string | undefined): readonly string[] {
+  if (!cliId) return [];
+  return NARROW_FRAMED_PASSTHROUGH_COMMANDS[cliId] ?? [];
+}
+
+/**
+ * True when raw CLI input is a `/compact` command-family invocation: the first
+ * whitespace-delimited token is `/compact` (case-insensitive), so the argument
+ * form `/compact focus on auth` is recognized as the same command as the bare
+ * `/compact` maintenance line. The worker's compact-specific safety gates
+ * (busy queue hold, prompt-ready suppression, untouched-write recovery) keyed
+ * on an exact bare-string comparison and otherwise let the argument form —
+ * which the qoder narrow chat route permits — bypass those gates. Matching by
+ * first token also avoids prefix false positives such as `/compactness`.
+ */
+export function isCompactCommandContent(content: string | undefined | null): boolean {
+  if (!content) return false;
+  const firstToken = content.trim().split(/\s+/, 1)[0] ?? '';
+  return firstToken.toLowerCase() === '/compact';
+}
+
 /**
  * Normalize a single custom passthrough command: lowercase, must match the
  * slash-command shape, and must not shadow a daemon command (passthrough is
