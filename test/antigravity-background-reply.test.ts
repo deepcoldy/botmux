@@ -1218,4 +1218,267 @@ describe('Antigravity replies while background work is still running', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  it('suppresses a verbatim repeated final after an acknowledged wakeup preview (general wake branch)', () => {
+    // R3 P2: the wakeup preservation event delivers the held conclusion as an
+    // acknowledged background progress card; when the post-wakeup planner step
+    // restates the SAME text (new uuid) it becomes an independent assistant_final.
+    // The identical text must not be posted again as final_output.
+    const root = mkdtempSync(join(tmpdir(), 'agy-same-text-'));
+    const path = join(root, 'transcript.jsonl');
+    const queue = new CodexBridgeQueue();
+    const preview = new AntigravityBackgroundReplyPreview();
+    const markers: BridgeSendMarker[] = [];
+    const sentFinals: Array<{ turnId: string; content: string }> = [];
+    const absorbed: Array<{ turnId: string; answer: string; replyUuid?: string }> = [];
+    const terminals: Array<{ turnId: string; status: string }> = [];
+    const BODY = '同一份完整结论：根因、复现步骤与修复建议，逐字一致。';
+    const baseMs = 1_796_000_000_000;
+    let step = 0;
+    const rec = (r: object) => JSON.stringify({ step_index: step++, created_at: new Date(baseMs + step * 100).toISOString(), ...r }) + '\n';
+    const scope: Record<string, any> = {
+      sessionId: 'sid-same-text',
+      cliSpawnGeneration: 1,
+      structuredBridgeIs: (id: string) => id === 'antigravity',
+      bridgeSpecFor: (id?: string) => (id === 'antigravity' ? { stateCommit: 'ingest' } : undefined),
+      codexBridgeFallbackActive: () => true,
+      codexBridgeBaselineDone: true,
+      codexBridgeRolloutPath: path,
+      codexBridgeOffset: 0,
+      codexBridgePendingTail: '',
+      structuredBridgeDriverState: {},
+      antigravityBridgeState: () => scope.structuredBridgeDriverState,
+      codexBridgeQueue: queue,
+      antigravityBackgroundReplyPreview: preview,
+      rpcTurnsAwaitingActivation: new Map(),
+      rpcTranscriptIngestBlockedByAwaitingActivation: () => false,
+      lastInitConfig: { cliId: 'antigravity', adoptMode: false, chatId: 'oc_test', rootMessageId: 'om_root' },
+      cliAdapter: { id: 'antigravity', postTerminalPromptFence: false },
+      replyDeliveryMode: () => 'send',
+      zeroPromptTerminalSync: () => false,
+      isExistingAppServerSharedBridge: () => false,
+      universalOutputHandoff: false,
+      workerSessionEventScope: undefined,
+      recoverTraexQuotaTurn: () => false,
+      traexNativeContinuation: { hasTranscriptContinuation: () => false },
+      modelRemovalReceipts: new Map(),
+      deliveredFinalFailureNoticeSuppressed: () => false,
+      usageLimitTracker: { noteTurnCompleted: () => {} },
+      ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE: 'antigravity_turn_superseded',
+      frozenImReplyTurn: () => false,
+      readSendMarkers: () => markers,
+      bridgeGateInputForTurn,
+      structuredFallbackKind,
+      attributableBridgeReplyMarkers,
+      attributableSupersededFinalMarkers,
+      composeFailedBridgeFallbackContent,
+      failedBridgeFailureText: (code?: string, summary?: string) => summary ?? code ?? 'failed',
+      emptyCompletedBridgeFallbackContent: () => 'empty',
+      bridgeTurnOutcome: (turn: { terminalStatus?: string }) =>
+        !turn.terminalStatus || turn.terminalStatus === 'completed' ? 'answered' : 'none',
+      isFinalBridgeSendMarker,
+      resolveAntigravityFoldedHostDeliveredFinalMarkers,
+      antigravitySupersededHostDeferIndex,
+      shouldDeferAntigravitySupersededHostEmit,
+      shouldSuppressStructuredFallback,
+      isBridgeNothingToSendFinal,
+      bridgePostText,
+      formatLocalTurnFields: (u: string, c: string) => ({ userText: u, content: c }),
+      attributableExplicitReplyMarkersForTurnWindow: loadWorkerFunction('attributableExplicitReplyMarkersForTurnWindow', {}),
+      notifyExplicitRepliesObserved: () => {},
+      armPostTerminalInputFence: vi.fn(),
+      checkpointCodexAdoptRecovery: vi.fn(),
+      checkpointStructuredBridgeRecovery: vi.fn(),
+      releaseInputDeliveryQuarantineForStructuredTerminal: vi.fn(),
+      retireRpcLifecycleFromStructuredTerminal: vi.fn(),
+      retireStructuredTurnAttribution: vi.fn(),
+      emitTurnTerminal: (turnId: string, status: string) => { terminals.push({ turnId, status }); },
+      send: (msg: any) => {
+        if (msg?.type === 'final_output') sentFinals.push({ turnId: msg.turnId, content: msg.content });
+        if (msg?.type === 'absorbed_reply') absorbed.push({ turnId: msg.turnId, answer: msg.answer, replyUuid: msg.replyUuid });
+      },
+      structuredBridgeIngestPath: (p: string, offset: number, opts?: { flushAntigravityTrailingFinal?: boolean }) =>
+        drainAntigravityTranscript(p, offset, scope.structuredBridgeDriverState ?? {}, {
+          flushTrailingFinal: opts?.flushAntigravityTrailingFinal,
+          adoptMode: scope.lastInitConfig?.adoptMode === true,
+        }),
+      observeStructuredBackgroundTasks: () => {},
+      noteSpawnArgvTurnStartTranscriptEvidence: () => {},
+      pruneExpiredStructuredHeadsAndEmit: () => {},
+      refreshBackgroundWait: () => {},
+      idleDetector: undefined,
+      OrcaBackend: class {},
+      backend: null,
+      isPromptReady: false,
+      log: () => {},
+    };
+    try {
+      scope.publishAntigravityBackgroundReply = loadWorkerFunction('publishAntigravityBackgroundReply', scope);
+      const observe = loadWorkerFunction('observeCodexMidTurnReply', scope);
+      queue.setMidTurnReplyObserver(observe);
+      scope.emitReadyCodexTurns = loadWorkerFunction('emitReadyCodexTurns', scope);
+      const ingest = loadWorkerFunction<(opts?: any) => void>('codexBridgeIngest', scope);
+      queue.mark('om_same_text', '同文重复场景', baseMs);
+      appendFileSync(path, [
+        rec(user('同文重复场景')),
+        rec(running),
+        rec(answer(BODY)),
+        rec({ type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' }),
+        rec(answer(BODY)),
+      ].join(''));
+
+      ingest();
+      expect(absorbed).toHaveLength(1);
+      expect(absorbed[0]!.answer).toBe(BODY);
+      // Daemon confirms the background card delivery (the real IPC ack path).
+      preview.acknowledge('om_same_text', 0, absorbed[0]!.replyUuid!);
+
+      // The verbatim restatement is released as the turn's trailing final.
+      ingest({ flushAntigravityTrailingFinal: true });
+      scope.emitReadyCodexTurns();
+
+      expect(sentFinals).toEqual([]);
+      expect(terminals.some(t => t.turnId === 'om_same_text' && t.status === 'completed')).toBe(true);
+      // The fingerprint is text-specific: a different final text still matches nothing.
+      expect(preview.hasAcknowledgedText({ turnId: 'om_same_text', dispatchAttempt: 0 }, BODY)).toBe(true);
+      expect(preview.hasAcknowledgedText({ turnId: 'om_same_text', dispatchAttempt: 0 }, `${BODY}补充`)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('covers the same-text final dedup through the ignored-daemon preemption preservation branch', () => {
+    // Site A (ignoredDaemonCompletion + preempted timer) emits the same
+    // preservation event shape; the acked-text fingerprint must dedup the
+    // verbatim repeated final there too.
+    const root = mkdtempSync(join(tmpdir(), 'agy-same-text-daemon-'));
+    const path = join(root, 'transcript.jsonl');
+    const queue = new CodexBridgeQueue();
+    const preview = new AntigravityBackgroundReplyPreview();
+    const markers: BridgeSendMarker[] = [];
+    const sentFinals: Array<{ turnId: string; content: string }> = [];
+    const absorbed: Array<{ turnId: string; answer: string; replyUuid?: string }> = [];
+    const terminals: Array<{ turnId: string; status: string }> = [];
+    const BODY = 'daemon 抢占回调前后逐字相同的完整结论。';
+    const baseMs = 1_796_000_000_000;
+    let step = 0;
+    const rec = (r: object) => JSON.stringify({ step_index: step++, created_at: new Date(baseMs + step * 100).toISOString(), ...r }) + '\n';
+    const scope: Record<string, any> = {
+      sessionId: 'sid-same-text-daemon',
+      cliSpawnGeneration: 1,
+      structuredBridgeIs: (id: string) => id === 'antigravity',
+      bridgeSpecFor: (id?: string) => (id === 'antigravity' ? { stateCommit: 'ingest' } : undefined),
+      codexBridgeFallbackActive: () => true,
+      codexBridgeBaselineDone: true,
+      codexBridgeRolloutPath: path,
+      codexBridgeOffset: 0,
+      codexBridgePendingTail: '',
+      structuredBridgeDriverState: {},
+      antigravityBridgeState: () => scope.structuredBridgeDriverState,
+      codexBridgeQueue: queue,
+      antigravityBackgroundReplyPreview: preview,
+      rpcTurnsAwaitingActivation: new Map(),
+      rpcTranscriptIngestBlockedByAwaitingActivation: () => false,
+      lastInitConfig: { cliId: 'antigravity', adoptMode: false, chatId: 'oc_test', rootMessageId: 'om_root' },
+      cliAdapter: { id: 'antigravity', postTerminalPromptFence: false },
+      replyDeliveryMode: () => 'send',
+      zeroPromptTerminalSync: () => false,
+      isExistingAppServerSharedBridge: () => false,
+      universalOutputHandoff: false,
+      workerSessionEventScope: undefined,
+      recoverTraexQuotaTurn: () => false,
+      traexNativeContinuation: { hasTranscriptContinuation: () => false },
+      modelRemovalReceipts: new Map(),
+      deliveredFinalFailureNoticeSuppressed: () => false,
+      usageLimitTracker: { noteTurnCompleted: () => {} },
+      ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE: 'antigravity_turn_superseded',
+      frozenImReplyTurn: () => false,
+      readSendMarkers: () => markers,
+      bridgeGateInputForTurn,
+      structuredFallbackKind,
+      attributableBridgeReplyMarkers,
+      attributableSupersededFinalMarkers,
+      composeFailedBridgeFallbackContent,
+      failedBridgeFailureText: (code?: string, summary?: string) => summary ?? code ?? 'failed',
+      emptyCompletedBridgeFallbackContent: () => 'empty',
+      bridgeTurnOutcome: (turn: { terminalStatus?: string }) =>
+        !turn.terminalStatus || turn.terminalStatus === 'completed' ? 'answered' : 'none',
+      isFinalBridgeSendMarker,
+      resolveAntigravityFoldedHostDeliveredFinalMarkers,
+      antigravitySupersededHostDeferIndex,
+      shouldDeferAntigravitySupersededHostEmit,
+      shouldSuppressStructuredFallback,
+      isBridgeNothingToSendFinal,
+      bridgePostText,
+      formatLocalTurnFields: (u: string, c: string) => ({ userText: u, content: c }),
+      attributableExplicitReplyMarkersForTurnWindow: loadWorkerFunction('attributableExplicitReplyMarkersForTurnWindow', {}),
+      notifyExplicitRepliesObserved: () => {},
+      armPostTerminalInputFence: vi.fn(),
+      checkpointCodexAdoptRecovery: vi.fn(),
+      checkpointStructuredBridgeRecovery: vi.fn(),
+      releaseInputDeliveryQuarantineForStructuredTerminal: vi.fn(),
+      retireRpcLifecycleFromStructuredTerminal: vi.fn(),
+      retireStructuredTurnAttribution: vi.fn(),
+      emitTurnTerminal: (turnId: string, status: string) => { terminals.push({ turnId, status }); },
+      send: (msg: any) => {
+        if (msg?.type === 'final_output') sentFinals.push({ turnId: msg.turnId, content: msg.content });
+        if (msg?.type === 'absorbed_reply') absorbed.push({ turnId: msg.turnId, answer: msg.answer, replyUuid: msg.replyUuid });
+      },
+      structuredBridgeIngestPath: (p: string, offset: number, opts?: { flushAntigravityTrailingFinal?: boolean }) =>
+        drainAntigravityTranscript(p, offset, scope.structuredBridgeDriverState ?? {}, {
+          flushTrailingFinal: opts?.flushAntigravityTrailingFinal,
+          adoptMode: scope.lastInitConfig?.adoptMode === true,
+        }),
+      observeStructuredBackgroundTasks: () => {},
+      noteSpawnArgvTurnStartTranscriptEvidence: () => {},
+      pruneExpiredStructuredHeadsAndEmit: () => {},
+      refreshBackgroundWait: () => {},
+      idleDetector: undefined,
+      OrcaBackend: class {},
+      backend: null,
+      isPromptReady: false,
+      log: () => {},
+    };
+    try {
+      scope.publishAntigravityBackgroundReply = loadWorkerFunction('publishAntigravityBackgroundReply', scope);
+      const observe = loadWorkerFunction('observeCodexMidTurnReply', scope);
+      queue.setMidTurnReplyObserver(observe);
+      scope.emitReadyCodexTurns = loadWorkerFunction('emitReadyCodexTurns', scope);
+      const ingest = loadWorkerFunction<(opts?: any) => void>('codexBridgeIngest', scope);
+      queue.mark('om_daemon_same', 'daemon 同文场景', baseMs);
+
+      // Phase 0: the explicit user input starts the queue turn.
+      appendFileSync(path, rec(user('daemon 同文场景')));
+      ingest();
+
+      // Phase 1: mid-turn folded state with an ignored-daemon completion that
+      // preempts a scheduled timer; the held conclusion is written at step 197,
+      // the daemon wake at 198 emits the site-A preservation event, and the
+      // post-wakeup planner restates the identical text at 199.
+      Object.assign(scope.structuredBridgeDriverState, {
+        ignoredDaemonTaskIds: ['conv-d/task-daemon7'],
+        pendingTaskIds: ['conv-d/task-timer196'],
+        taskRuns: [{ taskId: 'conv-d/task-timer196', runningStep: 196, timerCondition: { kind: 'any' } }],
+      });
+      step = 197;
+      appendFileSync(path, [
+        rec(answer(BODY)),
+        rec({ type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T12:00:10Z sender=conv-d/task-daemon7 priority=MESSAGE_PRIORITY_HIGH content=daemon callback preempts timer\n</SYSTEM_MESSAGE>' }),
+        rec(answer(BODY)),
+      ].join(''));
+      ingest();
+
+      expect(absorbed).toHaveLength(1);
+      expect(absorbed[0]!.answer).toBe(BODY);
+      preview.acknowledge('om_daemon_same', 0, absorbed[0]!.replyUuid!);
+
+      ingest({ flushAntigravityTrailingFinal: true });
+      scope.emitReadyCodexTurns();
+
+      expect(sentFinals).toEqual([]);
+      expect(terminals.some(t => t.turnId === 'om_daemon_same' && t.status === 'completed')).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
 });

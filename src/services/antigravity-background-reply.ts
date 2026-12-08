@@ -118,6 +118,24 @@ export class AntigravityBackgroundReplyPreview {
       }
     }
   }
+
+  /**
+   * Whether the exact visible text was already delivered as an acknowledged
+   * background preview for this same turn attempt (within the ack TTL). The
+   * wakeup preservation path can post the held conclusion as a progress card;
+   * when the post-wakeup planner step restates that conclusion verbatim it
+   * becomes a fresh `assistant_final`, and the final emission must not post the
+   * identical text a second time. Text is compared post-render (same
+   * normalization as `take`); a different wording or another turn attempt misses.
+   */
+  hasAcknowledgedText(
+    owner: { turnId: string; dispatchAttempt?: number },
+    text: string,
+    now: number = Date.now(),
+  ): boolean {
+    if (`${owner.turnId}:${owner.dispatchAttempt ?? 0}` !== this.ownerKey) return false;
+    return this.acknowledgedTextHas(text, now);
+  }
 }
 
 /**
